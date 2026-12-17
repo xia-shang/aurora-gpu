@@ -663,7 +663,8 @@ bool edge_inside(double e0, double e1, double e2, bool positive) {
 }
 
 bool interp_uv_for_tri(uint32_t tri, uint32_t px, uint32_t py, UV* out,
-                       uint32_t size = kW) {
+                       uint32_t size = kW, float span_u = 1.0f,
+                       float span_v = 1.0f) {
     double sx[3], sy[3];
     for (int k = 0; k < 3; ++k) {
         const Vertex& vert = kQuad[tri * 3 + static_cast<uint32_t>(k)];
@@ -688,27 +689,29 @@ bool interp_uv_for_tri(uint32_t tri, uint32_t px, uint32_t py, UV* out,
     const double l2 = e2 / area2;
     const double denom = l0 + l1 + l2;
     if (std::fabs(denom) < 1e-12) return false;
-    out->u = static_cast<float>(
+    out->u = span_u * static_cast<float>(
         (l0 * kQuad[tri * 3 + 0].uv[0] + l1 * kQuad[tri * 3 + 1].uv[0] +
          l2 * kQuad[tri * 3 + 2].uv[0]) /
         denom);
-    out->v = static_cast<float>(
+    out->v = span_v * static_cast<float>(
         (l0 * kQuad[tri * 3 + 0].uv[1] + l1 * kQuad[tri * 3 + 1].uv[1] +
          l2 * kQuad[tri * 3 + 2].uv[1]) /
         denom);
     return true;
 }
 
-UV interp_uv(uint32_t px, uint32_t py, uint32_t size = kW) {
+UV interp_uv(uint32_t px, uint32_t py, uint32_t size = kW,
+             float span_u = 1.0f, float span_v = 1.0f) {
     UV uv{0.0f, 0.0f};
     // The rasterizer covers the two triangles independently; the shared
     // diagonal is written twice, with triangle 1 last.
-    if (interp_uv_for_tri(0, px, py, &uv, size)) {
+    if (interp_uv_for_tri(0, px, py, &uv, size, span_u, span_v)) {
         UV second{};
-        if (interp_uv_for_tri(1, px, py, &second, size)) uv = second;
+        if (interp_uv_for_tri(1, px, py, &second, size, span_u, span_v))
+            uv = second;
         return uv;
     }
-    if (interp_uv_for_tri(1, px, py, &uv, size)) return uv;
+    if (interp_uv_for_tri(1, px, py, &uv, size, span_u, span_v)) return uv;
     return uv;
 }
 
@@ -1017,9 +1020,48 @@ std::vector<uint8_t> cpu_shadow_reference(
     return out;
 }
 
-std::vector<uint8_t> cpu_aniso_reference(uint32_t aniso, bool linear) {
+// Bounded major-axis anisotropy CPU model shared with the RTL TMU and
+// RefBackend.  The full-screen quad maps u = span_u * x and v = span_v * y,
+// so the per-pixel derivatives are span_u/size and span_v/size.  Returns the
+// exact 8-bit filtered texel words the render target receives.
+std::vector<uint8_t> cpu_aniso_reference(uint32_t aniso, bool linear,
+                                         uint32_t size = kW,
+                                         float span_u = 1.0f,
+                                         float span_v = 1.0f) {
     const int32_t offs2[2] = {-16384, 16384};
     const int32_t offs4[4] = {-24576, -8192, 8192, 24576};
+    auto deriv_mag = [](uint32_t bits) -> uint32_t {
+        const uint32_t exp = (bits >> 23) & 0xffu;
+        const uint32_t frac = bits & 0x007fffffu;
+        if (exp == 0xffu) return frac == 0 ? 0x400000u : 0u;
+        uint64_t mant = exp == 0 ? frac : (frac | 0x00800000u);
+        const int shift = exp == 0 ? -133 : static_cast<int>(exp) - 134;
+        uint64_t val = shift >= 0 ? (mant << shift) : (mant >> -shift);
+        return static_cast<uint32_t>(std::min<uint64_t>(val, 0x400000u));
+    };
+    auto scaled_deriv = [&](float d, uint32_t dim) -> uint64_t {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &d, 4);
+        return std::min<uint64_t>(
+            static_cast<uint64_t>(deriv_mag(bits)) * dim, 0xffffffffull);
+    };
+    const uint64_t a = scaled_deriv(span_u / static_cast<float>(size),
+                                    kTex);
+    const uint64_t b = 0;
+    const uint64_t c = 0;
+    const uint64_t d = scaled_deriv(span_v / static_cast<float>(size),
+                                    kTex);
+    const uint64_t ulen = std::max(a, c);
+    const uint64_t vlen = std::max(b, d);
+    const bool axis_v = vlen > ulen;
+    const uint64_t major = std::max(ulen, vlen);
+    const uint64_t minor = std::min(ulen, vlen);
+    uint32_t eff = aniso;
+    if (aniso <= 1 || major == 0) eff = 1;
+    else if (minor == 0) eff = aniso;
+    else if (aniso >= 4 && major >= 4 * minor) eff = 4;
+    else if (aniso >= 2 && major >= 2 * minor) eff = 2;
+    else eff = 1;
     auto texel = [](int64_t x, int64_t y, uint8_t out[4]) {
         if (x < 0) x = 0;
         if (y < 0) y = 0;
@@ -1027,18 +1069,19 @@ std::vector<uint8_t> cpu_aniso_reference(uint32_t aniso, bool linear) {
         if (y >= static_cast<int64_t>(kTex)) y = kTex - 1;
         cpu_texel(static_cast<uint32_t>(x), static_cast<uint32_t>(y), out);
     };
-    std::vector<uint8_t> out(kW * kH * 4, 0);
-    for (uint32_t py = 0; py < kH; ++py) {
-        for (uint32_t px = 0; px < kW; ++px) {
-            const UV uv = interp_uv(px, py);
+    std::vector<uint8_t> out(static_cast<size_t>(size) * size * 4, 0);
+    for (uint32_t py = 0; py < size; ++py) {
+        for (uint32_t px = 0; px < size; ++px) {
+            const UV uv = interp_uv(px, py, size, span_u, span_v);
             const uint32_t qu = q16c(uv.u), qv = q16c(uv.v);
             uint32_t sum[4] = {0, 0, 0, 0};
-            const uint32_t n = aniso;
-            for (uint32_t s = 0; s < n; ++s) {
+            for (uint32_t s = 0; s < eff; ++s) {
                 const int32_t off =
-                    aniso == 2 ? offs2[s] : (aniso == 4 ? offs4[s] : 0);
-                const int64_t sx = static_cast<int64_t>(qu) * kTex + off;
-                const int64_t sy = static_cast<int64_t>(qv) * kTex;
+                    eff == 2 ? offs2[s] : (eff == 4 ? offs4[s] : 0);
+                const int64_t sx = static_cast<int64_t>(qu) * kTex +
+                                   (axis_v ? 0 : off);
+                const int64_t sy = static_cast<int64_t>(qv) * kTex +
+                                   (axis_v ? off : 0);
                 uint8_t c[4] = {0, 0, 0, 0};
                 if (!linear) {
                     texel(sx >> 16, sy >> 16, c);
@@ -1066,10 +1109,10 @@ std::vector<uint8_t> cpu_aniso_reference(uint32_t aniso, bool linear) {
                 }
                 for (int ch = 0; ch < 4; ++ch) sum[ch] += c[ch];
             }
-            const size_t off = (static_cast<size_t>(py) * kW + px) * 4;
+            const size_t off = (static_cast<size_t>(py) * size + px) * 4;
             for (int ch = 0; ch < 4; ++ch)
                 out[off + ch] =
-                    static_cast<uint8_t>((sum[ch] + n / 2) / n);
+                    static_cast<uint8_t>((sum[ch] + eff / 2) / eff);
         }
     }
     return out;
@@ -2063,6 +2106,176 @@ bool test_lod(Ctx& ctx, const char* out_path) {
 }
 
 // ---------------------------------------------------------------------------
+// G6.6i: bounded major-axis anisotropy pixel test.  Runs on RefBackend and the
+// RTL SimBackend.  A stretched full-screen quad drives the fragment UV
+// derivatives so the derivative ratio selects the major axis (U or V) and the
+// 1/2/4 tap tier; the 8x8 pattern varies by column and row so U-major and
+// V-major selection produce visibly different images.  Exact fixed-point
+// reference matches both backends; case images go to AURORA_VK_ANISO_OUT for
+// byte-exact RefBackend-vs-RTL comparison.  Negative sampler checks reject
+// compare+anisotropy and maxAnisotropy above 4.
+// ---------------------------------------------------------------------------
+bool test_aniso(Ctx& ctx, const char* out_path) {
+    constexpr uint32_t kS = 16;
+    struct Case {
+        const char* name;
+        float span_u;
+        float span_v;
+        VkFilter filter;
+        float max_aniso;
+    };
+    const Case cases[] = {
+        {"aniso 4x nearest U-major", 1.0f, 0.125f, VK_FILTER_NEAREST, 4.0f},
+        {"aniso 4x nearest V-major", 0.125f, 1.0f, VK_FILTER_NEAREST, 4.0f},
+        {"aniso 4x linear U-major", 1.0f, 0.125f, VK_FILTER_LINEAR, 4.0f},
+        {"aniso 4x linear V-major", 0.125f, 1.0f, VK_FILTER_LINEAR, 4.0f},
+        {"aniso 4x ratio3 U -> 2 taps", 0.375f, 0.125f,
+         VK_FILTER_LINEAR, 4.0f},
+        {"aniso 4x ratio3 V -> 2 taps", 0.125f, 0.375f,
+         VK_FILTER_LINEAR, 4.0f},
+        {"aniso 2x cap U -> 2 taps", 1.0f, 0.125f, VK_FILTER_LINEAR, 2.0f},
+        {"aniso 1x isotropic -> 1 tap", 0.125f, 0.125f,
+         VK_FILTER_LINEAR, 1.0f},
+    };
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (!create_render_pass(ctx, &rp)) return false;
+    Image tex{}, target{};
+    bool ok = true;
+    ok = ok && create_image_format(ctx, &tex, kTex, kTex,
+                                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    ok = ok && create_image_format(ctx, &target, kS, kS,
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    ok = ok && create_framebuffer(ctx, rp, target, &fb, kS);
+    ok = ok && upload_texture(ctx, tex);
+    Pipeline pipe;
+    ok = ok && create_texture_pipeline(ctx, rp, "texture_sample", &pipe, kS);
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    VkBuffer rb = make_buffer(ctx, kS * kS * 4ull,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    ok = ok && rb;
+    if (!ok) {
+        destroy_pipeline(ctx, &pipe);
+        if (rb) destroy_buffer(ctx, rb, rb_mem);
+        if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        destroy_image(ctx, &tex);
+        destroy_image(ctx, &target);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        return false;
+    }
+
+    std::vector<uint8_t> all;
+    std::vector<uint8_t> u_linear, v_linear, u_nearest, v_nearest;
+    for (const Case& c : cases) {
+        Vertex verts[6];
+        for (int i = 0; i < 6; ++i) {
+            std::memcpy(&verts[i], &kQuad[i], sizeof(Vertex));
+            verts[i].uv[0] *= c.span_u;
+            verts[i].uv[1] *= c.span_v;
+        }
+        VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+        VkBuffer vb = make_buffer(ctx, sizeof verts,
+                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+        if (!vb) { ok = false; break; }
+        void* vb_map = nullptr;
+        vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map);
+        std::memcpy(vb_map, verts, sizeof verts);
+        vkUnmapMemory(ctx.device, vb_mem);
+        VkSampler sampler = VK_NULL_HANDLE;
+        const bool aniso_en = c.max_aniso > 1.0f;
+        if (!create_sampler(ctx, c.filter,
+                            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &sampler,
+                            VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false,
+                            VK_COMPARE_OP_NEVER, aniso_en, c.max_aniso)) {
+            ok = false;
+            destroy_buffer(ctx, vb, vb_mem);
+            break;
+        }
+        std::vector<uint8_t> got;
+        VkResult submit = VK_SUCCESS;
+        bool g = draw_textured(ctx, &pipe, rp, fb, target, tex, sampler, vb,
+                               rb, rb_mem, &got, &submit, kS) &&
+                 submit == VK_SUCCESS;
+        const uint32_t aniso = aniso_en
+                                   ? (c.max_aniso >= 4.0f ? 4u
+                                      : c.max_aniso >= 2.0f ? 2u : 1u)
+                                   : 1u;
+        const std::vector<uint8_t> want =
+            cpu_aniso_reference(aniso, c.filter == VK_FILTER_LINEAR, kS,
+                                c.span_u, c.span_v);
+        uint32_t mm = 0;
+        g = g && compare_images(got, want, 0, c.name, &mm) && mm == 0;
+        EXPECT(g, c.name);
+        if (g)
+            std::printf("ok   %s: %u/%u pixels exact\n", c.name,
+                        kS * kS, kS * kS);
+        ok = ok && g;
+        all.insert(all.end(), got.begin(), got.end());
+        if (std::string(c.name).find("nearest U-major") != std::string::npos)
+            u_nearest = got;
+        if (std::string(c.name).find("nearest V-major") != std::string::npos)
+            v_nearest = got;
+        if (std::string(c.name).find("linear U-major") != std::string::npos)
+            u_linear = got;
+        if (std::string(c.name).find("linear V-major") != std::string::npos)
+            v_linear = got;
+        if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+        destroy_buffer(ctx, vb, vb_mem);
+    }
+    if (!u_nearest.empty() && !v_nearest.empty())
+        EXPECT(image_difference(u_nearest, v_nearest) > 32,
+               "major-axis U vs V selection changes nearest results");
+    if (!u_linear.empty() && !v_linear.empty())
+        EXPECT(image_difference(u_linear, v_linear) > 32,
+               "major-axis U vs V selection changes linear results");
+
+    if (ok && out_path && *out_path) {
+        std::ofstream out(out_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(all.data()),
+                  static_cast<std::streamsize>(all.size()));
+        ok = static_cast<bool>(out);
+    }
+
+    // Limits and loud rejection of unsupported anisotropy ratios/combinations.
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.phys, &props);
+    EXPECT(props.limits.maxSamplerAnisotropy == 4.0f,
+           "maxSamplerAnisotropy reports 4x");
+    {
+        VkSamplerCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+        si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        si.addressModeU = si.addressModeV = si.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        VkSampler bad = VK_NULL_HANDLE;
+        si.anisotropyEnable = VK_TRUE;
+        si.maxAnisotropy = 8.0f;
+        EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "maxAnisotropy above 4 rejected loudly");
+        si.maxAnisotropy = 2.0f;
+        si.compareEnable = VK_TRUE;
+        si.compareOp = VK_COMPARE_OP_LESS;
+        EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "compare + anisotropy rejected loudly");
+    }
+    if (all.size() != static_cast<size_t>(sizeof(cases) / sizeof(cases[0])) *
+                          kS * kS * 4)
+        ok = false;
+    destroy_pipeline(ctx, &pipe);
+    destroy_buffer(ctx, rb, rb_mem);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    destroy_image(ctx, &tex);
+    destroy_image(ctx, &target);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
 // G6.6h: bounded ASTC LDR Vulkan coverage.  Runs on RefBackend and on the RTL
 // SimBackend in AURORA_VK_ASTC_ONLY mode.  The 16x16 target keeps the RTL row
 // bounded: sampled ASTC 4x4 nearest/linear, explicit mip selection, full-level
@@ -2526,6 +2739,35 @@ int main() {
     if (!ctx.init()) {
         std::fprintf(stderr, "test_textures: setup failed\n");
         return 1;
+    }
+
+    // G6.6i targeted row: bounded major-axis anisotropy pixel test, with
+    // case images written for a RefBackend/RTL byte comparison.
+    if (const char* aniso_out = std::getenv("AURORA_VK_ANISO_OUT")) {
+        const bool aniso_ok = test_aniso(ctx, aniso_out);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "aniso test leaves no live ICD objects");
+        if (!aniso_ok || g_failures) {
+            std::fprintf(stderr, "test_textures aniso: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures aniso: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_ANISO_ONLY")) {
+        const bool aniso_ok = test_aniso(ctx, nullptr);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "aniso test leaves no live ICD objects");
+        if (!aniso_ok || g_failures) {
+            std::fprintf(stderr, "test_textures aniso: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures aniso: PASS\n");
+        return 0;
     }
 
     // G6.6f targeted row: only the implicit-LOD pixel test, with the case

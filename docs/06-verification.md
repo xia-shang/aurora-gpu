@@ -367,11 +367,16 @@ Implemented in the RTL rasterizer, the Python model and the host reference:
   bias and applies the integer-quantized `[minLod, maxLod]` clamp before the
   mip-pair/trilinear selection. A coordinate with no fragment-input gradient
   and MSAA derivatives are rejected loudly; `TEX`/`TXL`/`TLD` stay
-  explicit/no-LOD. The 1/2/4-tap anisotropy runs at this LOD but remains
-  axis-aligned.
+  explicit/no-LOD. G6.6i reuses the same four derivatives for bounded
+  major-axis anisotropy: `TEX.GRAD` compares the L-infinity U/V axis lengths
+  (`uLen=max(|ddx_u|·w,|ddy_u|·w)`, `vLen=max(|ddx_v|·h,|ddy_v|·h)`), selects
+  the longer axis (ties pick U), and picks 1/2/4 taps from ratio tiers
+  `major >= 2*minor` / `major >= 4*minor` capped by `maxAnisotropy`, sampled
+  at this LOD; `TEX`/`TXL` retain the fixed U-axis maximum. This is a bounded
+  major-axis filter, not a full rotated/elliptical footprint.
 - Still deferred: fractional/centroid sample shading, `gl_FragCoord` sample
   offsets, more than two RTL-interpolated non-flat varying locations,
-  elliptical anisotropy and MSAA derivatives.
+  full rotated elliptical anisotropy and MSAA derivatives.
   RTL depth and 2×2 quads are implemented; the 2×2 scan is the emission order
   and the quad mask is explicit at box/viewport edges.
 
