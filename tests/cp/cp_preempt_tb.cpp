@@ -54,6 +54,7 @@ struct RingCfg {
   uint32_t ptEnable = 0;
   uint64_t ptSatp = 0;
   uint32_t ptVmid = 0;
+  uint32_t engine = 0;
 };
 
 static VCommandProcessor *dut;
@@ -183,6 +184,7 @@ static void driveInputs() {
   dut->io_rings_0_ptEnable = cfg[0].ptEnable;
   dut->io_rings_0_ptSatp = cfg[0].ptSatp;
   dut->io_rings_0_ptVmid = cfg[0].ptVmid;
+  dut->io_rings_0_engine = cfg[0].engine;
 
   dut->io_rings_1_enable = cfg[1].enable;
   dut->io_rings_1_base = cfg[1].base;
@@ -199,6 +201,7 @@ static void driveInputs() {
   dut->io_rings_1_ptEnable = cfg[1].ptEnable;
   dut->io_rings_1_ptSatp = cfg[1].ptSatp;
   dut->io_rings_1_ptVmid = cfg[1].ptVmid;
+  dut->io_rings_1_engine = cfg[1].engine;
 
   dut->io_rings_2_enable = cfg[2].enable;
   dut->io_rings_2_base = cfg[2].base;
@@ -215,6 +218,7 @@ static void driveInputs() {
   dut->io_rings_2_ptEnable = cfg[2].ptEnable;
   dut->io_rings_2_ptSatp = cfg[2].ptSatp;
   dut->io_rings_2_ptVmid = cfg[2].ptVmid;
+  dut->io_rings_2_engine = cfg[2].engine;
 
   dut->io_rings_3_enable = cfg[3].enable;
   dut->io_rings_3_base = cfg[3].base;
@@ -231,6 +235,7 @@ static void driveInputs() {
   dut->io_rings_3_ptEnable = cfg[3].ptEnable;
   dut->io_rings_3_ptSatp = cfg[3].ptSatp;
   dut->io_rings_3_ptVmid = cfg[3].ptVmid;
+  dut->io_rings_3_engine = cfg[3].engine;
 
   dut->io_clockCount = cycles;
 

@@ -48,6 +48,7 @@ struct RingCfg {
   uint32_t ptEnable = 0;
   uint64_t ptSatp = 0;
   uint32_t ptVmid = 0;
+  uint32_t engine = 0; // A1c: 0 shared/legacy, 1 graphics, 2 compute
 };
 
 static VCommandProcessor *dut;
@@ -173,6 +174,7 @@ static void driveInputs() {
   dut->io_rings_0_ptEnable = cfg[0].ptEnable;
   dut->io_rings_0_ptSatp = cfg[0].ptSatp;
   dut->io_rings_0_ptVmid = cfg[0].ptVmid;
+  dut->io_rings_0_engine = cfg[0].engine;
 
   dut->io_rings_1_enable = cfg[1].enable;
   dut->io_rings_1_base = cfg[1].base;
@@ -189,6 +191,7 @@ static void driveInputs() {
   dut->io_rings_1_ptEnable = cfg[1].ptEnable;
   dut->io_rings_1_ptSatp = cfg[1].ptSatp;
   dut->io_rings_1_ptVmid = cfg[1].ptVmid;
+  dut->io_rings_1_engine = cfg[1].engine;
 
   dut->io_rings_2_enable = cfg[2].enable;
   dut->io_rings_2_base = cfg[2].base;
@@ -205,6 +208,7 @@ static void driveInputs() {
   dut->io_rings_2_ptEnable = cfg[2].ptEnable;
   dut->io_rings_2_ptSatp = cfg[2].ptSatp;
   dut->io_rings_2_ptVmid = cfg[2].ptVmid;
+  dut->io_rings_2_engine = cfg[2].engine;
 
   dut->io_rings_3_enable = cfg[3].enable;
   dut->io_rings_3_base = cfg[3].base;
@@ -221,6 +225,7 @@ static void driveInputs() {
   dut->io_rings_3_ptEnable = cfg[3].ptEnable;
   dut->io_rings_3_ptSatp = cfg[3].ptSatp;
   dut->io_rings_3_ptVmid = cfg[3].ptVmid;
+  dut->io_rings_3_engine = cfg[3].engine;
 
   dut->io_clockCount = cycles;
 
@@ -1070,6 +1075,199 @@ int main(int argc, char **argv) {
         "both stable-ASID contexts drained");
   check(flushAsidPulses == flushBefore3,
         "stable distinct ASIDs switch without a shootdown");
+
+  // ---- phase 12: A1c dedicated engines, cross-engine pending/fence wait ----
+  // Context 1 is a dedicated compute engine, context 3 a dedicated graphics
+  // engine. Each owns its ring/head/fence; the single shared command datapath
+  // arbitrates at command boundaries. Submit compute first with WAIT_OTHER on
+  // the graphics fence: it must block/yield (head unchanged) until graphics
+  // retires FENCE 0x101, then resume and reach its own FENCE 0x201.
+  cfg[0].enable = false; cfg[0].tail = 0;
+  cfg[1].enable = false; cfg[1].tail = 0;
+  cfg[2].enable = false; cfg[2].tail = 0;
+  cfg[3].enable = false; cfg[3].tail = 0;
+  cfg[0].preempt = false; cfg[1].preempt = false;
+  cfg[0].ptEnable = 0; cfg[1].ptEnable = 0;
+  cfg[0].watchdog = 0; cfg[1].watchdog = 0;
+  cfg[2].watchdog = 0; cfg[3].watchdog = 0;
+  pulseReset(0); pulseReset(1); pulseReset(2); pulseReset(3);
+  const uint32_t B3 = 0x6000;
+  const uint64_t TSG = 0x4300, TSC = 0x4310;
+  cfg[1].engine = 2; // compute
+  cfg[3].engine = 1; // graphics
+  cfg[3].base = B3;
+  cfg[3].size = 0x100;
+  cfg[1].priority = 3; cfg[3].priority = 3;
+  cfg[1].fenceSeq = 0x201; cfg[3].fenceSeq = 0x101;
+  // Compute: NOP, WAIT_OTHER(0x101), FENCE 0x201, TIMESTAMP.
+  putCmd(B1, 0x00, 0, 0, 0, 0);
+  putCmd(B1, 0x10, 13, 0, 0, 0x101); // WAIT_OTHER
+  putCmd(B1, 0x20, 5, 0, 0, 0x201);
+  putCmd(B1, 0x30, 7, 0, 0, TSC);
+  // Graphics: NOP, FENCE 0x101, TIMESTAMP.
+  putCmd(B3, 0x00, 0, 0, 0, 0);
+  putCmd(B3, 0x10, 5, 0, 0, 0x101);
+  putCmd(B3, 0x20, 7, 0, 0, TSG);
+  cfg[1].tail = 0x40;
+  cfg[3].tail = 0x30;
+  cfg[1].enable = true;
+  bool cmpBlocked = false;
+  for (uint64_t i = 0; i < 8000 && !cmpBlocked; i++) {
+    step();
+    cmpBlocked = head(1) == 0x10 && !dut->io_ringStatus_1_busy;
+  }
+  check(cmpBlocked, "compute WAIT_OTHER yielded without advancing its head");
+  check(head(3) == 0 && fenceAck(3) == 0,
+        "graphics ring stayed pending while compute yielded");
+  cfg[3].enable = true;
+  for (uint64_t i = 0; i < 40000 &&
+       !(head(1) == 0x40 && head(3) == 0x30 && !dut->io_busy); i++) step();
+  check(head(1) == 0x40 && head(3) == 0x30,
+        "both dedicated-engine rings drained after the cross-engine wait");
+  check(fenceAck(1) == 0x201 && fenceAck(3) == 0x101,
+        "compute and graphics fences are independent");
+  check(get64(TSC) != 0 && get64(TSG) != 0,
+        "compute and graphics TIMESTAMP destinations both written");
+  check(!fault(1) && !fault(3), "cross-engine wait produced no fault");
+
+  // Reverse cross-engine wait: graphics WAIT_OTHER on compute fence 0x201.
+  cfg[1].enable = false; cfg[3].enable = false;
+  cfg[1].tail = 0; cfg[3].tail = 0;
+  pulseReset(1); pulseReset(3);
+  cfg[1].fenceSeq = 0x201; cfg[3].fenceSeq = 0x101;
+  putCmd(B3, 0x00, 13, 0, 0, 0x201); // graphics WAIT_OTHER compute fence
+  putCmd(B3, 0x10, 0, 0, 0, 0);
+  putCmd(B3, 0x20, 5, 0, 0, 0x101);
+  putCmd(B1, 0x00, 0, 0, 0, 0);
+  putCmd(B1, 0x10, 5, 0, 0, 0x201);
+  cfg[3].tail = 0x30;
+  cfg[1].tail = 0x20;
+  cfg[3].enable = true;
+  bool gfxBlocked = false;
+  for (uint64_t i = 0; i < 8000 && !gfxBlocked; i++) {
+    step();
+    gfxBlocked = head(3) == 0 && !dut->io_ringStatus_3_busy;
+  }
+  check(gfxBlocked, "graphics WAIT_OTHER yielded at head with no progress");
+  cfg[1].enable = true;
+  for (uint64_t i = 0; i < 40000 &&
+       !(head(1) == 0x20 && head(3) == 0x30 && !dut->io_busy); i++) step();
+  check(head(1) == 0x20 && head(3) == 0x30,
+        "reverse cross-engine wait drained both rings");
+  check(fenceAck(1) == 0x201 && fenceAck(3) == 0x101,
+        "reverse wait kept independent fence acks");
+  check(dut->io_engineStats_gfxRetired > 0 &&
+        dut->io_engineStats_cmpRetired > 0,
+        "per-engine retired counters advanced");
+  check(dut->io_engineStats_gfxPendingCycles > 0 &&
+        dut->io_engineStats_cmpPendingCycles > 0 &&
+        dut->io_engineStats_bothPendingCycles > 0,
+        "both engine classes reported pending cycles");
+  check(dut->io_engineStats_switches > 0,
+        "arbiter switched between engine classes");
+
+  // Both engine classes runnable at once: per-engine round-robin alternates
+  // command boundaries and the shared execution resource serializes them.
+  cfg[1].enable = false; cfg[3].enable = false;
+  cfg[1].tail = 0; cfg[3].tail = 0;
+  pulseReset(1); pulseReset(3);
+  const uint32_t bothBefore = dut->io_engineStats_bothPendingCycles;
+  const uint32_t serialBefore = dut->io_engineStats_serialBlockCycles;
+  const uint32_t swBefore = dut->io_engineStats_switches;
+  putCmd(B1, 0x00, 0, 0, 0, 0);
+  putCmd(B1, 0x10, 0, 0, 0, 0);
+  putCmd(B1, 0x20, 5, 0, 0, 0x201);
+  putCmd(B3, 0x00, 0, 0, 0, 0);
+  putCmd(B3, 0x10, 0, 0, 0, 0);
+  putCmd(B3, 0x20, 5, 0, 0, 0x101);
+  cfg[1].tail = 0x30; cfg[3].tail = 0x30;
+  cfg[1].fenceSeq = 0x201; cfg[3].fenceSeq = 0x101;
+  cfg[1].enable = true; cfg[3].enable = true;
+  for (uint64_t i = 0; i < 40000 &&
+       !(head(1) == 0x30 && head(3) == 0x30 && !dut->io_busy); i++) step();
+  check(head(1) == 0x30 && head(3) == 0x30,
+        "simultaneous graphics+compute rings both drained");
+  check(fenceAck(1) == 0x201 && fenceAck(3) == 0x101,
+        "simultaneous engines kept independent fences");
+  check(dut->io_engineStats_bothPendingCycles > bothBefore,
+        "both-pending cycle counter advanced");
+  check(dut->io_engineStats_serialBlockCycles > serialBefore,
+        "serialized execution-resource evidence advanced");
+  check(dut->io_engineStats_switches > swBefore,
+        "engine arbitration switched at command boundaries");
+
+  // ---- phase 13: wrong-engine opcode faults and reserved engine class ------
+  cfg[1].enable = false; cfg[3].enable = false;
+  cfg[1].tail = 0; cfg[3].tail = 0;
+  pulseReset(1); pulseReset(3);
+  // Graphics engine rejects compute DISPATCH with precise fault 0x55.
+  cfg[1].engine = 1;
+  putCmd(B1, 0x00, 1, 0, 64, 0x5000);
+  cfg[1].tail = 0x10;
+  cfg[1].enable = true;
+  for (uint64_t i = 0; i < 8000 && !fault(1); i++) step();
+  check(fault(1) && faultCode(1) == 0x55,
+        "graphics engine rejected DISPATCH with WrongEngine");
+  check(head(1) == 0, "wrong-engine fault preserved head");
+  cfg[1].tail = 0;
+  pulseClearFault(1);
+  check(!fault(1), "graphics WrongEngine clearFault recovered");
+  // Compute engine rejects graphics DRAW with precise fault 0x55.
+  cfg[1].enable = false;
+  pulseReset(1);
+  cfg[1].engine = 2;
+  putCmd(B1, 0x00, 2, 0, 128, 0x5000);
+  cfg[1].tail = 0x10;
+  cfg[1].enable = true;
+  for (uint64_t i = 0; i < 8000 && !fault(1); i++) step();
+  check(fault(1) && faultCode(1) == 0x55,
+        "compute engine rejected DRAW with WrongEngine");
+  check(head(1) == 0, "compute DRAW fault preserved head");
+  cfg[1].enable = false; cfg[1].tail = 0;
+  pulseReset(1);
+  // Reserved engine class value 3 faults at schedule time with 0x56.
+  cfg[1].engine = 3;
+  putCmd(B1, 0x00, 0, 0, 0, 0);
+  cfg[1].tail = 0x10;
+  cfg[1].enable = true;
+  for (uint64_t i = 0; i < 8000 && !fault(1); i++) step();
+  check(fault(1) && faultCode(1) == 0x56,
+        "reserved engine class faulted BadEngine");
+  check(head(1) == 0, "bad engine class did not run the ring");
+  cfg[1].enable = false; cfg[1].tail = 0;
+  pulseClearFault(1);
+  cfg[1].engine = 0;
+
+  // ---- phase 14: preempt/reset isolation between the two engine classes ----
+  cfg[1].enable = false; cfg[1].tail = 0;
+  cfg[3].enable = false; cfg[3].tail = 0;
+  pulseReset(1); pulseReset(3);
+  cfg[1].engine = 2; cfg[3].engine = 1;
+  cfg[1].preempt = true; // compute held out of runnable set
+  cfg[3].fenceSeq = 0x101;
+  putCmd(B1, 0x00, 5, 0, 0, 0x201); // compute FENCE
+  putCmd(B1, 0x10, 0, 0, 0, 0);
+  putCmd(B3, 0x00, 5, 0, 0, 0x101); // graphics FENCE
+  putCmd(B3, 0x10, 0, 0, 0, 0);
+  cfg[1].tail = 0x20; cfg[3].tail = 0x20;
+  cfg[1].enable = true; cfg[3].enable = true;
+  for (uint64_t i = 0; i < 40000 && head(3) != 0x20; i++) step();
+  check(head(3) == 0x20 && head(1) == 0,
+        "preempting compute left graphics draining independently");
+  check(fenceAck(3) == 0x101 && fenceAck(1) == 0,
+        "compute preempt preserved independent fences");
+  cfg[1].preempt = false;
+  for (uint64_t i = 0; i < 40000 && head(1) != 0x20; i++) step();
+  check(head(1) == 0x20 && fenceAck(1) == 0x201,
+        "releasing compute preempt drained it without disturbing graphics");
+  // Reset graphics only: compute head/fence must survive.
+  cfg[3].enable = false; cfg[3].tail = 0;
+  pulseReset(3);
+  check(head(3) == 0 && fenceAck(3) == 0, "graphics reset cleared its state");
+  check(head(1) == 0x20 && fenceAck(1) == 0x201 && !fault(1),
+        "graphics reset did not touch the compute engine");
+  cfg[1].engine = 0; cfg[3].engine = 0;
+  cfg[1].enable = false; cfg[1].tail = 0;
 
   check(mmuWalkLines > 0, "translated CP contexts walked page tables through mmuMem");
   std::printf("CP context test: %d failure(s), %llu cycles, %d mem writes, "

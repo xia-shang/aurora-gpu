@@ -457,6 +457,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cpPtVmid = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(8.W))))
   // A1b additive packet-stream framing mode per context (reset default legacy).
   val cpRingMode = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  // A1c dedicated queue-engine class per context (reset default shared/legacy).
+  val cpEngine = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(2.W))))
   for (i <- 0 until nCpCtx) {
     cpIrqClear(i) := false.B
     cpClearFault(i) := false.B
@@ -489,6 +491,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     cp.io.rings(i).ptVmid := Mux(mcuOwnsCp, mcu.io.cp.rings(i).ptVmid, cpPtVmid(i))
     cp.io.rings(i).packetMode :=
       Mux(mcuOwnsCp, mcu.io.cp.rings(i).packetMode, cpRingMode(i))
+    cp.io.rings(i).engine :=
+      Mux(mcuOwnsCp, mcu.io.cp.rings(i).engine, cpEngine(i))
   }
   // The ring path owns launch/raster/ROP when any hardware context is
   // enabled; with all contexts disabled the legacy host path is selected,
@@ -669,7 +673,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     (io.host.addr >= HostRegs.MCU_EXT_BASE.U(16.W) &&
       io.host.addr < HostRegs.MCU_EXT_END.U(16.W)) ||
     (io.host.addr >= HostRegs.MCU_SCHED_BASE.U(16.W) &&
-      io.host.addr < HostRegs.MCU_SCHED_END.U(16.W))
+      io.host.addr < HostRegs.MCU_SCHED_END.U(16.W)) ||
+    (io.host.addr >= HostRegs.KCMD_BASE.U(16.W) &&
+      io.host.addr < HostRegs.KCMD_END.U(16.W))
   mcu.io.host.valid := io.host.valid && mcuSel
   mcu.io.host.write := io.host.write
   mcu.io.host.addr := io.host.addr
@@ -868,6 +874,21 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.CP_CTX_COND.U(16.W) ->
         Cat(0.U(28.W), cpSelStatus.condPredicate, cpSelStatus.condInverted,
             cpSelStatus.condSkip, cpSelStatus.condActive),
+      HostRegs.CP_CTX_ENGINE.U(16.W) -> Cat(0.U(30.W), cpEngine(cpCtxSel)),
+      HostRegs.CP_ENG_STATE.U(16.W) ->
+        Cat(0.U(8.W), cp.io.engineStats.cmpPendingMask.pad(8),
+            cp.io.engineStats.gfxPendingMask.pad(8), 5.U(5.W),
+            cp.io.engineStats.activeIsCompute, cp.io.engineStats.cmpRunnable,
+            cp.io.engineStats.gfxRunnable),
+      HostRegs.CP_ENG_GFX_RETIRED.U(16.W) -> cp.io.engineStats.gfxRetired,
+      HostRegs.CP_ENG_CMP_RETIRED.U(16.W) -> cp.io.engineStats.cmpRetired,
+      HostRegs.CP_ENG_GFX_PENDING_CYCLES.U(16.W) -> cp.io.engineStats.gfxPendingCycles,
+      HostRegs.CP_ENG_CMP_PENDING_CYCLES.U(16.W) -> cp.io.engineStats.cmpPendingCycles,
+      HostRegs.CP_ENG_BOTH_PENDING_CYCLES.U(16.W) -> cp.io.engineStats.bothPendingCycles,
+      HostRegs.CP_ENG_SWITCHES.U(16.W) -> cp.io.engineStats.switches,
+      HostRegs.CP_ENG_SERIAL_CYCLES.U(16.W) -> cp.io.engineStats.serialBlockCycles,
+      HostRegs.CP_ENG_GFX_FAULTS.U(16.W) -> cp.io.engineStats.gfxFaults,
+      HostRegs.CP_ENG_CMP_FAULTS.U(16.W) -> cp.io.engineStats.cmpFaults,
       // G7.6b precise fault evidence (CP per context, CU0 sticky).
       HostRegs.CP_CTX_FAULT_PC.U(16.W) -> cpSelFaultEv.pc,
       HostRegs.CP_CTX_FAULT_ADDR_LO.U(16.W) -> cpSelFaultEv.addr(31, 0),
@@ -1212,6 +1233,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.CP_CTX_RING_MODE.U(16.W)) {
         cpRingMode(cpCtxSel) := io.host.wdata(0)
+      }
+      is(HostRegs.CP_CTX_ENGINE.U(16.W)) {
+        cpEngine(cpCtxSel) := io.host.wdata(1, 0)
       }
       is(HostRegs.MMU_ENABLE.U(16.W)) { mmuEnable := io.host.wdata(0) }
       is(HostRegs.MMU_SATP_LO.U(16.W)) { mmuSatpLo := io.host.wdata }

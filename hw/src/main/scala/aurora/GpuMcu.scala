@@ -109,6 +109,7 @@ object McuMmio {
   val CP_CTX_RESUME = 0x10c          // W1P bit0: clear selected ctx preempt
   val CP_CTX_WG_PROGRESS = 0x110     // RO selected ctx WG progress
   val CP_CTX_SAVED_WG = 0x114        // RO selected ctx saved WG cursor
+  val CP_CTX_ENGINE = 0x118          // RW selected ctx queue-engine class
   val SCHED_STATE = 0x120            // RW packed scheduler state word
   val SCHED_SUBMITS = 0x124          // RW queue doorbells accepted
   val SCHED_DISPATCHES = 0x128       // RW queue dispatches
@@ -121,6 +122,19 @@ object McuMmio {
   val SCHED_LAST_FAULT = 0x144       // RW last fault queue/code
   val SCHED_PREEMPT_INFO = 0x148     // RW last preempt queue/saved WG/status
   val SCHED_PREEMPT_CYCLES = 0x14c   // RW last preempt drain cycles
+  // A1c kernel command-interface ring evidence mirrors (firmware-owned).
+  val KCMD_STATE = 0x150             // RW packed ring/fault/active state
+  val KCMD_HEAD = 0x154              // RW ring consumer offset
+  val KCMD_TAIL = 0x158              // RW ring producer tail
+  val KCMD_DOORBELLS = 0x15c         // RW accepted doorbells
+  val KCMD_CMDS = 0x160              // RW commands processed
+  val KCMD_FAULTS = 0x164            // RW command faults latched
+  val KCMD_LAST_FAULT = 0x168        // RW last processed/fault info
+  val KCMD_FAULT_OFF = 0x16c         // RW faulted command ring offset
+  val KCMD_ENGINE_ACTIVE = 0x170     // RW active queue masks per engine
+  val KCMD_RING_BASE = 0x174         // RW configured ring base low
+  val KCMD_RING_SIZE = 0x178         // RW configured ring size
+  val KCMD_LAST_QID = 0x17c          // RW last qid/opcode
 }
 
 /** GPU firmware/front-end processor subsystem.
@@ -208,6 +222,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val cpPriority = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(2.W))))
   val cpPreempt = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpRingMode = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpEngine = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(2.W))))
   val cpPtEnable = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpPtSatp = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(64.W))))
   val cpPtVmid = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(8.W))))
@@ -245,6 +260,19 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val schedLastFault = RegInit(0.U(32.W))
   val schedPreemptInfo = RegInit(0.U(32.W))
   val schedPreemptCycles = RegInit(0.U(32.W))
+  // A1c kernel command interface ring evidence mirrors.
+  val kcmdState = RegInit(0.U(32.W))
+  val kcmdHead = RegInit(0.U(32.W))
+  val kcmdTail = RegInit(0.U(32.W))
+  val kcmdDoorbells = RegInit(0.U(32.W))
+  val kcmdCmds = RegInit(0.U(32.W))
+  val kcmdFaults = RegInit(0.U(32.W))
+  val kcmdLastFault = RegInit(0.U(32.W))
+  val kcmdFaultOff = RegInit(0.U(32.W))
+  val kcmdEngineActive = RegInit(0.U(32.W))
+  val kcmdRingBase = RegInit(0.U(32.W))
+  val kcmdRingSize = RegInit(0.U(32.W))
+  val kcmdLastQid = RegInit(0.U(32.W))
 
   // The host drives RAM_WE while the core is held in reset; the MCU owns the
   // RAM while running.  This wire is asserted by the host write decode below.
@@ -321,6 +349,8 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.host.addr < HostRegs.MCU_EXT_END.U(16.W)
   val hostSchedSel = io.host.addr >= HostRegs.MCU_SCHED_BASE.U(16.W) &&
     io.host.addr < HostRegs.MCU_SCHED_END.U(16.W)
+  val hostKcmdSel = io.host.addr >= HostRegs.KCMD_BASE.U(16.W) &&
+    io.host.addr < HostRegs.KCMD_END.U(16.W)
 
   val idleState = Mux(!fwIdle, 0.U(4.W),
     Mux(wakePending, 2.U(4.W), 1.U(4.W)))
@@ -396,6 +426,22 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       HostRegs.MCU_SCHED_PREEMPT_CYCLES.U(16.W) -> schedPreemptCycles
     ))
   }
+  when(hostKcmdSel) {
+    hostRdata := MuxLookup(io.host.addr, 0.U(32.W))(Seq(
+      HostRegs.KCMD_STATE.U(16.W) -> kcmdState,
+      HostRegs.KCMD_HEAD.U(16.W) -> kcmdHead,
+      HostRegs.KCMD_TAIL.U(16.W) -> kcmdTail,
+      HostRegs.KCMD_DOORBELLS.U(16.W) -> kcmdDoorbells,
+      HostRegs.KCMD_CMDS.U(16.W) -> kcmdCmds,
+      HostRegs.KCMD_FAULTS.U(16.W) -> kcmdFaults,
+      HostRegs.KCMD_LAST_FAULT.U(16.W) -> kcmdLastFault,
+      HostRegs.KCMD_FAULT_OFF.U(16.W) -> kcmdFaultOff,
+      HostRegs.KCMD_ENGINE_ACTIVE.U(16.W) -> kcmdEngineActive,
+      HostRegs.KCMD_RING_BASE.U(16.W) -> kcmdRingBase,
+      HostRegs.KCMD_RING_SIZE.U(16.W) -> kcmdRingSize,
+      HostRegs.KCMD_LAST_QID.U(16.W) -> kcmdLastQid
+    ))
+  }
   io.host.rdata := hostRdata
   io.host.ready := true.B
 
@@ -447,6 +493,18 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
           schedLastFault := 0.U
           schedPreemptInfo := 0.U
           schedPreemptCycles := 0.U
+          kcmdState := 0.U
+          kcmdHead := 0.U
+          kcmdTail := 0.U
+          kcmdDoorbells := 0.U
+          kcmdCmds := 0.U
+          kcmdFaults := 0.U
+          kcmdLastFault := 0.U
+          kcmdFaultOff := 0.U
+          kcmdEngineActive := 0.U
+          kcmdRingBase := 0.U
+          kcmdRingSize := 0.U
+          kcmdLastQid := 0.U
         }
         when(io.host.wdata(2)) { trapSeen := false.B }
         cpOwner := io.host.wdata(3)
@@ -599,6 +657,19 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       io.cpStatus.preemptProgress(cpCtxSel),
     McuMmio.CP_CTX_SAVED_WG.U(9.W) ->
       io.cpStatus.preemptSavedWg(cpCtxSel),
+    McuMmio.CP_CTX_ENGINE.U(9.W) -> Cat(0.U(30.W), cpEngine(cpCtxSel)),
+    McuMmio.KCMD_STATE.U(9.W) -> kcmdState,
+    McuMmio.KCMD_HEAD.U(9.W) -> kcmdHead,
+    McuMmio.KCMD_TAIL.U(9.W) -> kcmdTail,
+    McuMmio.KCMD_DOORBELLS.U(9.W) -> kcmdDoorbells,
+    McuMmio.KCMD_CMDS.U(9.W) -> kcmdCmds,
+    McuMmio.KCMD_FAULTS.U(9.W) -> kcmdFaults,
+    McuMmio.KCMD_LAST_FAULT.U(9.W) -> kcmdLastFault,
+    McuMmio.KCMD_FAULT_OFF.U(9.W) -> kcmdFaultOff,
+    McuMmio.KCMD_ENGINE_ACTIVE.U(9.W) -> kcmdEngineActive,
+    McuMmio.KCMD_RING_BASE.U(9.W) -> kcmdRingBase,
+    McuMmio.KCMD_RING_SIZE.U(9.W) -> kcmdRingSize,
+    McuMmio.KCMD_LAST_QID.U(9.W) -> kcmdLastQid,
     McuMmio.SCHED_STATE.U(9.W) -> schedState,
     McuMmio.SCHED_SUBMITS.U(9.W) -> schedSubmits,
     McuMmio.SCHED_DISPATCHES.U(9.W) -> schedDispatches,
@@ -768,6 +839,21 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       is(McuMmio.CP_CTX_RESUME.U(9.W)) {
         when(core.io.mem_wdata(0)) { cpPreempt(cpCtxSel) := false.B }
       }
+      is(McuMmio.CP_CTX_ENGINE.U(9.W)) {
+        cpEngine(cpCtxSel) := core.io.mem_wdata(1, 0)
+      }
+      is(McuMmio.KCMD_STATE.U(9.W)) { kcmdState := core.io.mem_wdata }
+      is(McuMmio.KCMD_HEAD.U(9.W)) { kcmdHead := core.io.mem_wdata }
+      is(McuMmio.KCMD_TAIL.U(9.W)) { kcmdTail := core.io.mem_wdata }
+      is(McuMmio.KCMD_DOORBELLS.U(9.W)) { kcmdDoorbells := core.io.mem_wdata }
+      is(McuMmio.KCMD_CMDS.U(9.W)) { kcmdCmds := core.io.mem_wdata }
+      is(McuMmio.KCMD_FAULTS.U(9.W)) { kcmdFaults := core.io.mem_wdata }
+      is(McuMmio.KCMD_LAST_FAULT.U(9.W)) { kcmdLastFault := core.io.mem_wdata }
+      is(McuMmio.KCMD_FAULT_OFF.U(9.W)) { kcmdFaultOff := core.io.mem_wdata }
+      is(McuMmio.KCMD_ENGINE_ACTIVE.U(9.W)) { kcmdEngineActive := core.io.mem_wdata }
+      is(McuMmio.KCMD_RING_BASE.U(9.W)) { kcmdRingBase := core.io.mem_wdata }
+      is(McuMmio.KCMD_RING_SIZE.U(9.W)) { kcmdRingSize := core.io.mem_wdata }
+      is(McuMmio.KCMD_LAST_QID.U(9.W)) { kcmdLastQid := core.io.mem_wdata }
       is(McuMmio.SCHED_STATE.U(9.W)) { schedState := core.io.mem_wdata }
       is(McuMmio.SCHED_SUBMITS.U(9.W)) { schedSubmits := core.io.mem_wdata }
       is(McuMmio.SCHED_DISPATCHES.U(9.W)) { schedDispatches := core.io.mem_wdata }
@@ -932,6 +1018,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     // CP_CTX_RING_MODE so scheduler-owned queue descriptors can select
     // legacy or packet-stream rings.
     io.cp.rings(i).packetMode := cpRingMode(i)
+    io.cp.rings(i).engine := cpEngine(i)
     // G7.6: the MCU-owned CP does not program a hang threshold yet, so the
     // watchdog is disabled while the firmware owns the scheduler. The host
     // bank configures it whenever the host owns the CP.

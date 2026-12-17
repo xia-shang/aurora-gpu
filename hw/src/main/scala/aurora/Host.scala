@@ -637,6 +637,42 @@ object HostRegs {
   val CP_CTX_COND = 0x1660            // RO: [0] active, [1] skipping,
                                       //     [2] inverted, [3] predicate != 0
   val CP_COND_END = 0x1664
+  // A1c dedicated queue-engine class per context (selected by CP_CTX_SEL) and
+  // free-running per-engine evidence window.
+  val CP_CTX_ENGINE = 0x1668         // RW: selected ctx engine class: 0 shared/legacy, 1 graphics, 2 compute
+  val CP_ENG_BASE = 0x16e0
+  val CP_ENG_STATE = 0x16e0          // RO: [0] gfx runnable, [1] cmp runnable, [2] active is compute,
+                                     // [15:8] gfx pending ctx mask, [23:16] cmp pending ctx mask
+  val CP_ENG_GFX_RETIRED = 0x16e4    // RO graphics-class commands retired
+  val CP_ENG_CMP_RETIRED = 0x16e8    // RO compute-class commands retired
+  val CP_ENG_GFX_PENDING_CYCLES = 0x16ec // RO cycles with a runnable graphics command
+  val CP_ENG_CMP_PENDING_CYCLES = 0x16f0 // RO cycles with a runnable compute command
+  val CP_ENG_BOTH_PENDING_CYCLES = 0x16f4 // RO cycles both engine classes had runnable work
+  val CP_ENG_SWITCHES = 0x16f8       // RO arbitration switches between engine classes
+  val CP_ENG_SERIAL_CYCLES = 0x16fc  // RO cycles the active engine blocked the pending other engine
+  val CP_ENG_GFX_FAULTS = 0x1700     // RO graphics-class context faults
+  val CP_ENG_CMP_FAULTS = 0x1704     // RO compute-class context faults
+  val CP_ENG_END = 0x1708
+
+  // A1c kernel command-interface ring evidence mirrors (firmware-owned, host
+  // read-only). The window is disjoint from the CP engine and MCU windows.
+  val KCMD_BASE = 0x1710
+  val KCMD_STATE = 0x1710            // RO [0] configured, [1] pending, [2] fault,
+                                     // [7:4] active-engine mask, [15:8] active q mask
+  val KCMD_HEAD = 0x1714             // RO ring consumer byte offset
+  val KCMD_TAIL = 0x1718             // RO ring producer tail
+  val KCMD_DOORBELLS = 0x171c        // RO mailbox doorbells accepted
+  val KCMD_CMDS = 0x1720             // RO kernel ring commands processed
+  val KCMD_FAULTS = 0x1724           // RO kernel ring command faults latched
+  val KCMD_LAST_FAULT = 0x1728       // RO [7:0] fault code, [15:8] last processed opcode,
+                                     // [23:16] last processed qid, [31:24] reserved
+  val KCMD_FAULT_OFF = 0x172c        // RO ring offset of last faulted command
+  val KCMD_ENGINE_ACTIVE = 0x1730    // RO active queue mask per engine: [7:0] shared,
+                                     // [15:8] graphics, [23:16] compute
+  val KCMD_RING_BASE = 0x1734        // RO configured ring base low 32 bits
+  val KCMD_RING_SIZE = 0x1738        // RO configured ring size bytes
+  val KCMD_LAST_QID = 0x173c         // RO [7:0] qid, [15:8] opcode of last processed cmd
+  val KCMD_END = 0x1740
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The
   // per-slice slots at 0x1460 also expose words 5..7 (busy cycles, peak
