@@ -472,7 +472,7 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 | GLSL.std.450 | `FAbs`, `Sqrt`, `FMax`, `FMin`, `FClamp`, `Floor`, `Ceil`, `Trunc`, `Fract`, `SAbs`, signed/unsigned `Min`/`Max`/`Clamp` | `Fma`, transcendentals, rounding modes, mix/step, pack/unpack |
 | Control flow | structured branches/loops/`OpPhi`, uniform `OpSwitch`, constant folding of branch conditions | lane-varying `OpSwitch`, helper functions, multiple entry functions |
 | Fragment control | `OpKill`/`discard`, `OpDemoteToHelperInvocation` (approximated as kill); `FragCoord`, `FrontFacing`; `dFdx`/`dFdy`/`fwidth` on the two interpolated inputs | derivatives of computed expressions or flat/third inputs, 4× MSAA derivatives, early-Z discard interaction |
-| Builtins | `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`, `NumWorkGroups`, `SubgroupSize` (32) | `LocalInvocationIndex`, subgroup ops, all graphics builtins |
+| Builtins | `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`, `NumWorkGroups`, `WorkgroupSize`, `LocalInvocationIndex`, `SubgroupSize` (32) | all graphics builtins, broader subgroup ops |
 | Composite | construct/extract/shuffle/copy-object (32-bit lanes) | insert, dynamic vector indexing, matrices |
 | Barriers | `OpControlBarrier` / `OpMemoryBarrier` → `MEMBAR.GPU` + `BAR.SYNC` | atomics (not emitted) |
 
@@ -818,8 +818,9 @@ device memory ──relocate──▶ 256 MiB image.bin ──aurora_sim──�
 - Sampled images (`TEX`/`TLD`) are **host-RefBackend only**: the A20 has no
   TMU, so `vkCreateGraphicsPipelines` rejects a graphics pipeline whose shader
   binds a sampled image when `AURORA_VK_BACKEND=sim` is selected.
-- 1-D dispatch only (`grid = gx × 1 × 1`, `block = n × 1 × 1`), n ≤ 128
-  threads, ≤65535 workgroups, ≤32 KiB shared memory, no 64/128-bit memory
+- bounded 3-D dispatch: each grid axis ≤65535 with total workgroups ≤2^32-1
+  in x-fastest order, each block axis ≤128 with total ≤128 threads, ≤32 KiB
+  shared memory, no 64/128-bit memory
   accesses and no per-access bounds checking.
 - Slow by design: ≈1.5–2 × 10^3 RTL cycles/s on the reference `-O0` build
   plus a 256 MiB image round trip per pass (vecadd ≈19.4k cycles / ≈13 s,

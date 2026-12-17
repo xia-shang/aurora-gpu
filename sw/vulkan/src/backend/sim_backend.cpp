@@ -843,34 +843,37 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
 
     uint32_t grid[3], block[3];
     for (int n = 0; n < 3; ++n) {
-        grid[n] = kernel.launch.grid[n] ? kernel.launch.grid[n] : 1;
-        block[n] = kernel.launch.block[n] ? kernel.launch.block[n] : 1;
+        grid[n] = kernel.launch.grid[n];
+        block[n] = kernel.launch.block[n];
+        if (grid[n] == 0 || grid[n] > kMaxGrid) {
+            return failure(FaultCode::IllegalInstruction,
+                           "dispatch grid axis " + std::to_string(n) + " = " +
+                               std::to_string(grid[n]) +
+                               " is outside the RTL range 1.." +
+                               std::to_string(kMaxGrid));
+        }
+        if (block[n] == 0 || block[n] > kMaxThreads) {
+            return failure(FaultCode::IllegalInstruction,
+                           "workgroup axis " + std::to_string(n) + " = " +
+                               std::to_string(block[n]) +
+                               " is outside the RTL range 1.." +
+                               std::to_string(kMaxThreads));
+        }
     }
-    if (grid[1] != 1 || grid[2] != 1) {
+    const uint64_t block_total =
+        static_cast<uint64_t>(block[0]) * block[1] * block[2];
+    if (block_total == 0 || block_total > kMaxThreads) {
         return failure(FaultCode::IllegalInstruction,
-                       "the RTL host-launch path is 1-D: dispatch grid " +
-                           std::to_string(grid[0]) + "x" +
-                           std::to_string(grid[1]) + "x" +
-                           std::to_string(grid[2]) + " is not supported");
-    }
-    if (block[1] != 1 || block[2] != 1) {
-        return failure(FaultCode::IllegalInstruction,
-                       "the RTL launch path is 1-D: workgroup " +
-                           std::to_string(block[0]) + "x" +
-                           std::to_string(block[1]) + "x" +
-                           std::to_string(block[2]) + " is not supported");
-    }
-    if (block[0] > kMaxThreads) {
-        return failure(FaultCode::IllegalInstruction,
-                       "workgroup size " + std::to_string(block[0]) +
+                       "workgroup size " + std::to_string(block_total) +
                            " exceeds the RTL's " + std::to_string(kMaxThreads) +
-                           " threads (4 warps x 32 lanes); larger blocks "
-                           "silently drop workgroups");
+                           " threads (4 warps x 32 lanes)");
     }
-    if (grid[0] > kMaxGrid) {
+    const uint64_t grid_total =
+        static_cast<uint64_t>(grid[0]) * grid[1] * grid[2];
+    if (grid_total > 0xFFFFFFFFull) {
         return failure(FaultCode::IllegalInstruction,
-                       "grid " + std::to_string(grid[0]) +
-                           " exceeds the RTL 16-bit GRID register");
+                       "total workgroup count overflows the RTL 32-bit "
+                       "workgroup index");
     }
     // ---- Relocate every live allocation into the simulator image -----------
     Relocated rel;
@@ -888,10 +891,20 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
     std::memcpy(rel.image.data() + kCodeBase, kernel.code.data(),
                 static_cast<size_t>(code_bytes));
 
-    const std::string script = "L " + hex64(kCodeBase) + " " +
-                               std::to_string(grid[0]) + " " +
-                               std::to_string(block[0]) + " " + hex64(kConstBase) +
-                               " " + std::to_string(kernel.entry_pc) + "\n";
+    std::string script;
+    if (grid[1] == 1 && grid[2] == 1 && block[1] == 1 && block[2] == 1) {
+        script = "L " + hex64(kCodeBase) + " " +
+                 std::to_string(grid[0]) + " " +
+                 std::to_string(block[0]) + " " + hex64(kConstBase) +
+                 " " + std::to_string(kernel.entry_pc) + "\n";
+    } else {
+        script = "L3 " + hex64(kCodeBase) + " " +
+                 std::to_string(grid[0]) + " " + std::to_string(grid[1]) +
+                 " " + std::to_string(grid[2]) + " " +
+                 std::to_string(block[0]) + " " + std::to_string(block[1]) +
+                 " " + std::to_string(block[2]) + " " + hex64(kConstBase) +
+                 " " + std::to_string(kernel.entry_pc) + "\n";
+    }
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
@@ -907,10 +920,13 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
                  "aurora-sim: kernel '%s': %u workgroup(s) x %u thread(s), "
                  "cycles=%llu, image=%zu bytes\n",
                  kernel.name.empty() ? "<unnamed>" : kernel.name.c_str(),
-                 grid[0], block[0], static_cast<unsigned long long>(cycles),
+                 static_cast<unsigned>(grid_total),
+                 static_cast<unsigned>(block_total),
+                 static_cast<unsigned long long>(cycles),
                  rel.image.size());
 
-    DispatchResult result = DispatchResult::success(cycles, grid[0]);
+    DispatchResult result =
+        DispatchResult::success(cycles, static_cast<uint32_t>(grid_total));
     result.cycles = cycles;
     return result;
 }

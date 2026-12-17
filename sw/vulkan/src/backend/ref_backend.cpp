@@ -2414,12 +2414,28 @@ DispatchResult RefBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
     ctx.kernel = &k;
     ctx.memory = &memory;
     for (int n = 0; n < 3; ++n) {
-        ctx.grid[n] = k.launch.grid[n] ? k.launch.grid[n] : 1;
-        ctx.block[n] = k.launch.block[n] ? k.launch.block[n] : 1;
+        ctx.grid[n] = k.launch.grid[n];
+        ctx.block[n] = k.launch.block[n];
+        if (ctx.grid[n] == 0 || ctx.grid[n] > kAisaMaxWorkgroupCountAxis) {
+            Fault f;
+            f.code = FaultCode::IllegalInstruction;
+            f.message = "grid axis " + std::to_string(n) + " = " +
+                        std::to_string(ctx.grid[n]) + " outside the AISA range 1.." +
+                        std::to_string(kAisaMaxWorkgroupCountAxis);
+            return DispatchResult::failure(f);
+        }
+        if (ctx.block[n] == 0 || ctx.block[n] > kAisaMaxWorkgroupSizeAxis) {
+            Fault f;
+            f.code = FaultCode::IllegalInstruction;
+            f.message = "workgroup axis " + std::to_string(n) + " = " +
+                        std::to_string(ctx.block[n]) + " outside the AISA range 1.." +
+                        std::to_string(kAisaMaxWorkgroupSizeAxis);
+            return DispatchResult::failure(f);
+        }
     }
     const uint64_t total =
         static_cast<uint64_t>(ctx.block[0]) * ctx.block[1] * ctx.block[2];
-    if (total == 0 || total > 128) {
+    if (total == 0 || total > kAisaMaxWorkgroupInvocations) {
         Fault f;
         f.code = FaultCode::IllegalInstruction;
         f.message =
@@ -2431,6 +2447,12 @@ DispatchResult RefBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
 
     const uint64_t workgroups =
         static_cast<uint64_t>(ctx.grid[0]) * ctx.grid[1] * ctx.grid[2];
+    if (workgroups > kAisaMaxTotalWorkgroups) {
+        Fault f;
+        f.code = FaultCode::IllegalInstruction;
+        f.message = "total workgroup count overflows the 32-bit workgroup index";
+        return DispatchResult::failure(f);
+    }
     for (uint64_t wg = 0; wg < workgroups; ++wg) {
         if (!run_workgroup(ctx, static_cast<uint32_t>(wg)))
             return DispatchResult::failure(ctx.fault);

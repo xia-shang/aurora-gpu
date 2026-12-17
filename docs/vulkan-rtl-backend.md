@@ -141,15 +141,17 @@ the RTL.
 
 ## 4. How a dispatch runs
 
-1. Validate the launch: 1-D grid/block, ≤128 threads, ≤65535 workgroups,
-   ≤32 KiB shared memory, code ≤512 KiB, 8-byte-aligned entry, non-empty
-   constant bank.  Rejections are `FaultCode::IllegalInstruction` with an
-   explanatory message; nothing is silently clamped.
+1. Validate the launch: bounded 3-D grid/block (grid axes 1..65535, total
+   workgroups 1..2^32-1; block axes 1..128 and total ≤128 threads), ≤32 KiB
+   shared memory, code ≤512 KiB, 8-byte-aligned entry, non-empty constant
+   bank.  Rejections are `FaultCode::IllegalInstruction` with an explanatory
+   message; nothing is silently clamped.
 2. Build `image.bin` (relocated allocations + code + constant bank).
 3. Emit `script.sim` with one line:
-   `L <code> <grid> <block> <const> <entry>` — `L` performs a 1-D grid launch
-   and waits for `STATUS.done`.  `LF` is the fragment-shader variant and is not
-   used for compute.
+   `L <code> <grid> <block> <const> <entry>` for a legacy 1-D launch, or
+   `L3 <code> <gx> <gy> <gz> <bx> <by> <bz> <const> <entry>` for a 2-D/3-D
+   shape (per-axis host registers `GRID_X..BLOCK_Z` at `0x1664..0x1678`).
+   Both wait for `STATUS.done`; the 1-D script/register path is unchanged.
 4. Run `aurora_sim --image … --script … --save device.bin` with stdout/stderr
    captured to `sim.log`.  `AURORA_SIM_TIMEOUT_MS` (default 300000) bounds the
    wall clock; `AURORA_SIM_MAX_CYCLES` is forwarded as `--max-cycles`.
@@ -1295,9 +1297,9 @@ Useful environment knobs:
 |---|---|
 | Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/colour and per-attachment exact resolves, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 RGBA8 targets + shared D32 depth, and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded axis-aligned 1/2/4-tap anisotropy at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results. No MSAA derivatives or elliptical anisotropy; derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. No per-sample shading, MSAA+stencil, MSAA with non-RGBA8, ROP MSAA fast-clear, MRT+dynamic rendering, MRT with an RGBA16 secondary target, partial per-attachment render-pass resolves (use vkCmdResolveImage per attachment), depth/stencil resolve, MSAA derivatives, elliptical anisotropy, cube/array/3D, ASTC HDR/3-4-partition/other footprints, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
 | Indirect commands | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect` and the bounded `vkCmdDraw*IndirectCount` forms read the argument block from the UMA image on the host at submit time (the RTL CP has no indirect fetch); the existing direct draw/dispatch path then runs in the model. `maxDrawIndirectCount = 64`; instancing supports `instanceCount` 1..64 and any 32-bit `firstInstance` whose range does not overflow. |
-| Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
-| Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
-| Grid | ≤65535 workgroups (16-bit `GRID` register). |
+| Dispatch shape | Bounded 2-D/3-D: grid axes 1..65535 with total workgroups 1..2^32-1 in x-fastest order; blocks axes 1..128 with total ≤128 threads. Legacy 1-D `GRID`/`BLOCK` registers remain totals; the per-axis `GRID_X..BLOCK_Z` window `0x1664..0x1678` carries 2-D/3-D. Zero axes, over-limit axes and total-count overflow are rejected loudly. |
+| Workgroup size | ≤128 threads (4 warps × 32 lanes) with each axis ≤128.  Larger blocks are rejected because the RTL would silently drop the extra threads. |
+| Grid | Each axis ≤65535 workgroups with total ≤2^32-1. |
 | Shared memory | ≤32 KiB; barriers work (warp-synchronous release); 32-bit `ATOMS`/`ATOM`/`RED` exist in the RTL, but the Vulkan compiler subset does not emit them.  The RTL `MMAUnit` implements both INT8 `MMA.M16N8K16` and `MMA.M16N8K16.F16`; the Vulkan cooperative-matrix lowering still runs on the reference backend because the `SimBackend` staging sequence is not implemented yet. |
 | Memory ops | 32-bit and smaller loads/stores only.  64/128-bit (`vec2`/`vec4` at 8/16 bytes per thread) memory operations fault in the RTL.  The bounded 64-bit integer ALU slice executes in the RTL; the default simulator compile mode still uses 32-bit narrow addressing for unchanged behavior. |
 | Bounds checking | The RTL does not bounds-check against Vulkan allocations.  An out-of-range access lands somewhere in the 256 MiB image; only live allocations are copied back, so corruption can be silent.  `RefBackend` remains the bounds-checked reference. |

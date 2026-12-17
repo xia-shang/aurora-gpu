@@ -79,6 +79,15 @@ struct LaunchConfig {
     uint32_t block[3] = {32, 1, 1};
 };
 
+// Bounded compute dispatch shape shared by the compiler, ICD and backends:
+// - each grid axis is 1..65535, total workgroups 1..2^32-1 (overflow rejected);
+// - each block axis is 1..128 and the product is 1..128 threads (max 4 warps
+//   x 32 lanes); workgroup ID order is x fastest, then y, then z.
+constexpr uint32_t kAisaMaxWorkgroupCountAxis = 65535;
+constexpr uint64_t kAisaMaxTotalWorkgroups = 0xFFFFFFFFull;
+constexpr uint32_t kAisaMaxWorkgroupSizeAxis = 128;
+constexpr uint32_t kAisaMaxWorkgroupInvocations = 128;
+
 struct Kernel {
     std::string name;
     std::vector<uint64_t> code;       // AISA instruction words

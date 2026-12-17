@@ -3,7 +3,7 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, the LLVM-based SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
-Vulkan loader (74 CTest entries, of which the RTL rows and the tracked CTS row
+Vulkan loader (90 CTest entries, of which the RTL rows and the tracked CTS row
 skip when `aurora_sim`/`DEQP_VK_BIN` is absent; vecadd + saxpy + triangle +
 depth-tested cube + textured cube demos, plus compute **and a 64×64
 triangle/cube graphics slice** on the Verilator RTL model when `aurora_sim` is
@@ -107,8 +107,8 @@ ray tracing, video, or display engine.
 | Limit | v1 target | Basis |
 |---|---|---|
 | `maxComputeWorkGroupInvocations` | 128 | AISA CTA is 1–128 threads |
-| `maxComputeWorkGroupSize` | `128,1,1` | 1-D blocks in v1 |
-| `maxComputeWorkGroupCount` | `65535,65535,65535` | 16-bit grid register |
+| `maxComputeWorkGroupSize` | `128,128,128` | per-axis 1..128; product must also be ≤128 invocations |
+| `maxComputeWorkGroupCount` | `65535,65535,65535` | per-axis 16-bit launch fields; total product must be 1..2^32-1 workgroups |
 | `maxComputeSharedMemorySize` | 32768 | `smemBytes` |
 | `maxImageDimension2D` | 4096 | linear images, no tiling |
 | `maxFramebufferWidth/Height` | 4096 | rasterizer target |
@@ -201,10 +201,15 @@ The compiler is the LLVM pipeline documented in
    provably non-uniform branch can be rejected with
    `CompileOptions::reject_non_uniform_branches`; the runtime still faults on a
    divergent warp branch.
-5. Lower LLVM IR to AISA (`sw/vulkan/llvm/llvm_ir_to_aisa.cpp`): builtins from
-   `TID/CTAID/NTID/NCTAID`, address pairs from the constant bank, `LDS/STS` for
-   workgroup memory, `BAR.SYNC` for barriers, `TEX`/`TLD` for image
-   sampling/fetch, `LDG`/`STG` for staging and buffers.
+5. Lower LLVM IR to AISA (`sw/vulkan/llvm/llvm_ir_to_aisa.cpp`): 3-D
+   dispatch builtins (`WorkgroupId`, `NumWorkgroups`, `LocalInvocationId`,
+   `GlobalInvocationId`, `WorkgroupSize`, `LocalInvocationIndex`) lower to the
+   `CTAID/NCTAID/TID/NTID` special registers plus the workgroup-size constant
+   and warp/lane linear index, address pairs from the constant bank, `LDS/STS`
+   for workgroup memory, `BAR.SYNC` for barriers, `TEX`/`TLD` for image
+   sampling/fetch, `LDG`/`STG` for staging and buffers. LocalSize is limited
+   to 128 per axis and 128 invocations total; larger pipelines fail at
+   compilation/creation.
 6. Emit AISA plus the existing `CompileResult` metadata (bindings, local size,
    `smem_bytes`, `GraphicsInfo`).
 
@@ -669,7 +674,7 @@ argument block after recording and before submission is observed.
 | Piece | Implemented | Rejected loudly |
 |---|---|---|
 | Draw indirect | `VkDrawIndirectCommand` (`vertexCount`, `instanceCount`, `firstVertex`, `firstInstance`) and the indexed `VkDrawIndexedIndirectCommand` (`indexCount`, `instanceCount`, `firstIndex`, `vertexOffset`, `firstInstance`); indexed draws reuse the same index fetch, primitive-restart and vertex-staging path, and instancing runs through the same direct-draw path (same images as `vkCmdDraw*`) | `instanceCount > 64`, `firstInstance + instanceCount` overflowing 32 bits, or instance staging above 1,048,576 records |
-| Dispatch indirect | `VkDispatchIndirectCommand` (`x`, `y`, `z`) through the normal compute pipeline; zero dimensions are a legal no-op | a group count above the advertised `maxComputeWorkGroupCount` |
+| Dispatch shape | Bounded 2-D/3-D `vkCmdDispatch(gx,gy,gz)` and indirect dispatch: each grid axis 1..65535, total workgroups 1..2^32-1 (x-fastest order), each block axis 1..128 with product 1..128 threads; direct zero dimensions, over-limit axes, total-count overflow and over-size pipelines are rejected loudly; indirect zero dimensions are a legal no-op | a group count above the advertised `maxComputeWorkGroupCount`, total-count overflow, zero direct count, or a local size above the advertised limits |
 | Indirect count | `vkCmdDraw*IndirectCount` reads a `uint32` count from the count buffer, clamps it to `maxDrawCount`, and executes at most `maxDrawIndirectCount` structures | count-buffer/usage/range errors and `maxDrawCount > maxDrawIndirectCount` |
 | Buffer rules | `VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT`, 4-byte aligned offset, stride multiple of 4 and at least the argument-structure size when more than one structure is read, full range inside the bound buffer | missing usage, unbound buffer, misaligned offset, short stride, out-of-range block, `drawCount > 64` |
 | Counts | `drawCount = 0`, `vertexCount/indexCount = 0`, `instanceCount = 0` and a zero dispatch dimension draw/dispatch nothing | — |
@@ -780,6 +785,15 @@ vkCmdDispatch(cmd, 64, 1, 1);                       /* 64 groups of 32 */
 vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                      VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
 ```
+
+2-D and 3-D shapes use the same entry points, e.g.
+`vkCmdDispatch(cmd, 3, 2, 2)` with a `local_size_x = 4, local_size_y = 2`
+pipeline (12 workgroups x 8 threads) or `local_size = 2x2x2`. All six
+invocation builtins (WorkgroupId, NumWorkgroups, LocalInvocationId,
+WorkgroupSize, GlobalInvocationId, LocalInvocationIndex) are available on the
+RefBackend and the RTL SimBackend; `dispatch3d_host` and `dispatch3d_rtl`
+compare the 1-D/2-D/3-D direct and indirect outputs word-exactly against the
+CPU model.
 
 ## 9. Conformance roadmap
 0. ICD enumerates; `vkCreateDevice` succeeds; validation layers clean.

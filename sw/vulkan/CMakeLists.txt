@@ -568,6 +568,20 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_geometry_stage ALL
   DEPENDS "${DEMO_SPV_DIR}/geometry_stage.spv")
+
+# ----- 2-D/3-D dispatch builtin differential shaders ------------------------
+foreach(shader dispatch3d_1d dispatch3d dispatch3d_2x2x2 dispatch3d_bad)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
   list(GET parts 0 ext)
@@ -855,6 +869,15 @@ add_test(NAME indirect_compute_host COMMAND test_indirect compute)
 add_test(NAME indirect_negative_host COMMAND test_indirect negative)
 add_test(NAME indirect_compute_negative_host
   COMMAND test_indirect compute-negative)
+
+add_executable(test_dispatch3d tests/test_dispatch3d.cpp)
+target_include_directories(test_dispatch3d PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_dispatch3d PRIVATE vulkan_aurora)
+target_compile_definitions(test_dispatch3d PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_dispatch3d shader_dispatch3d_1d shader_dispatch3d
+  shader_dispatch3d_2x2x2 shader_dispatch3d_bad)
+add_test(NAME dispatch3d_host COMMAND test_dispatch3d)
 
 add_executable(test_msaa tests/test_msaa.cpp)
 target_include_directories(test_msaa PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1503,6 +1526,32 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/geometry_staging_rtl"
             "${AURORA_ROOT}")
   set_tests_properties(geometry_staging_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # 2-D/3-D compute dispatch and invocation builtins: RefBackend vs RTL
+  # output buffers byte-exact against the CPU model, indirect 2-D/3-D and
+  # negative shape/limit rejection. Skips (77) without AURORA_SIM.
+  add_test(NAME dispatch3d_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_dispatch3d_rtl.py"
+            "$<TARGET_FILE:test_dispatch3d>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/dispatch3d_rtl"
+            "${AURORA_ROOT}")
+  set_tests_properties(dispatch3d_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # CP ring DISPATCH path with 3-D descriptors and workgroup-boundary preempt/
+  # resume in x-fastest order; skips (77) without aurora_sim.
+  add_test(NAME dispatch3d_cp_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_dispatch3d_cp_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(dispatch3d_cp_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

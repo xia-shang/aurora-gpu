@@ -190,11 +190,24 @@ int main() {
     CHECK(bad.fault.code == aurora::FaultCode::IllegalInstruction);
     CHECK(bad.fault.message.find("128") != std::string::npos);
 
-    aurora::Kernel two_d = kernel;
-    two_d.launch.grid[1] = 2;
-    bad = backend->dispatch(two_d, memory);
+    // Multi-dimensional launches and invalid shapes: 2-D is accepted, zero or
+    // over-limit axes are rejected before any simulator process runs.
+    aurora::Kernel zero_axis = kernel;
+    zero_axis.launch.grid[1] = 0;
+    bad = backend->dispatch(zero_axis, memory);
     CHECK(!bad.ok);
-    CHECK(bad.fault.message.find("1-D") != std::string::npos);
+    CHECK(bad.fault.message.find("grid axis") != std::string::npos);
+    aurora::Kernel block_over = kernel;
+    block_over.launch.block[1] = 2;
+    block_over.launch.block[0] = 128;
+    bad = backend->dispatch(block_over, memory);
+    CHECK(!bad.ok);
+    CHECK(bad.fault.message.find("128") != std::string::npos);
+    aurora::Kernel grid_over = kernel;
+    grid_over.launch.grid[0] = 70000;
+    bad = backend->dispatch(grid_over, memory);
+    CHECK(!bad.ok);
+    CHECK(bad.fault.message.find("grid axis") != std::string::npos);
 
     // The default (64-bit addressing) compilation contains IMAD.WIDE.  The
     // RTL now implements the v1 64-bit ALU words, so this kernel must execute

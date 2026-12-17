@@ -1,0 +1,8 @@
+#version 450
+// Negative case: 16x16x1 = 256 invocations exceeds the 128-thread workgroup
+// and per-axis limits; pipeline creation must reject it loudly.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) buffer OutBuf {
+    uint words[];
+};
+void main() { words[gl_GlobalInvocationID.x] = 1u; }
