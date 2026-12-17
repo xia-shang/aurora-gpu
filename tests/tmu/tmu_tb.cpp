@@ -340,16 +340,46 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   const uint32_t qu = coord_q16(u, d.wrapU);
   const uint32_t qv = coord_q16(v, d.wrapV);
 
-  // Bounded fixed-LOD anisotropy: N sub-samples along U inside one texel.
-  int32_t offsets[4] = {0, 0, 0, 0};
+  // G6.6f derivative conversion shared with the RTL/emulator/RefBackend.
+  auto deriv_mag = [](uint32_t bits) -> uint32_t {
+    const uint32_t exp = (bits >> 23) & 0xffu;
+    const uint32_t frac = bits & 0x007fffffu;
+    if (exp == 0xffu) return frac == 0 ? 0x400000u : 0u;
+    uint64_t mant = exp == 0 ? frac : (frac | 0x00800000u);
+    const int shift = exp == 0 ? -133 : static_cast<int>(exp) - 134;
+    uint64_t val = shift >= 0 ? (mant << shift) : (mant >> -shift);
+    return static_cast<uint32_t>(std::min<uint64_t>(val, 0x400000u));
+  };
+  auto scaled = [&](uint32_t bits, uint32_t dim) -> uint64_t {
+    return std::min<uint64_t>(
+        static_cast<uint64_t>(deriv_mag(bits)) * dim, 0xffffffffull);
+  };
+  // Bounded major-axis anisotropy: TEX/TXL keep the descriptor maximum
+  // along U; TEX.GRAD picks the longer axis length (ties -> U) and a
+  // ratio-tiered tap count capped by the descriptor maximum.
   const uint32_t an = aniso_n(d);
-  if (an == 2) { offsets[0] = -16384; offsets[1] = 16384; }
-  if (an == 4) { offsets[0] = -24576; offsets[1] = -8192;
-                 offsets[2] = 8192; offsets[3] = 24576; }
+  uint32_t eff_taps = an;
+  bool axis_v = false;
+  if (op == 6) {
+    const uint64_t da = scaled(dxuBits, d.width);
+    const uint64_t db = scaled(dxvBits, d.height);
+    const uint64_t dc = scaled(dyuBits, d.width);
+    const uint64_t dd = scaled(dyvBits, d.height);
+    const uint64_t ulen = std::max(da, dc);
+    const uint64_t vlen = std::max(db, dd);
+    axis_v = vlen > ulen;
+    const uint64_t major = std::max(ulen, vlen);
+    const uint64_t minor = std::min(ulen, vlen);
+    if (an <= 1 || major == 0) eff_taps = 1;
+    else if (minor == 0) eff_taps = an;
+    else if (an >= 4 && major >= 4 * minor) eff_taps = 4;
+    else if (an >= 2 && major >= 2 * minor) eff_taps = 2;
+    else eff_taps = 1;
+  }
   auto sampleMip = [&](uint32_t mip, int32_t off) {
     Level l = levelOf(d, mip);
-    const int64_t sx = static_cast<int64_t>(qu) * l.w + off;
-    const int64_t sy = static_cast<int64_t>(qv) * l.h;
+    const int64_t sx = static_cast<int64_t>(qu) * l.w + (axis_v ? 0 : off);
+    const int64_t sy = static_cast<int64_t>(qv) * l.h + (axis_v ? off : 0);
     if (!bilinear) {
       uint32_t x = clampIndex(sx >> 16, l.w);
       uint32_t y = clampIndex(sy >> 16, l.h);
@@ -397,14 +427,19 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     return out;
   };
   auto anisoMip = [&](uint32_t mip) {
+    const int32_t offs[4] = {
+        eff_taps == 4 ? -24576 : eff_taps == 2 ? -16384 : 0,
+        eff_taps == 4 ? -8192 : eff_taps == 2 ? 16384 : 0,
+        eff_taps == 4 ? 8192 : 0,
+        eff_taps == 4 ? 24576 : 0};
     std::array<uint8_t, 4> out{};
     uint32_t sum[4] = {0, 0, 0, 0};
-    for (uint32_t s = 0; s < an; s++) {
-      auto c = sampleMip(mip, offsets[s]);
+    for (uint32_t s = 0; s < eff_taps; s++) {
+      auto c = sampleMip(mip, offs[s]);
       for (int ch = 0; ch < 4; ch++) sum[ch] += c[ch];
     }
     for (int ch = 0; ch < 4; ch++)
-      out[ch] = static_cast<uint8_t>((sum[ch] + an / 2) / an);
+      out[ch] = static_cast<uint8_t>((sum[ch] + eff_taps / 2) / eff_taps);
     return out;
   };
 
@@ -417,19 +452,6 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   if (op == 6) {
     // G6.6f: rho = max(|ddx_u|*w, |ddx_v|*h, |ddy_u|*w, |ddy_v|*h) in Q16.16,
     // then piecewise-linear log2 with eight fractional bits.
-    auto deriv_mag = [](uint32_t bits) -> uint32_t {
-      const uint32_t exp = (bits >> 23) & 0xffu;
-      const uint32_t frac = bits & 0x007fffffu;
-      if (exp == 0xffu) return frac == 0 ? 0x400000u : 0u;
-      uint64_t mant = exp == 0 ? frac : (frac | 0x00800000u);
-      const int shift = exp == 0 ? -133 : static_cast<int>(exp) - 134;
-      uint64_t val = shift >= 0 ? (mant << shift) : (mant >> -shift);
-      return static_cast<uint32_t>(std::min<uint64_t>(val, 0x400000u));
-    };
-    auto scaled = [&](uint32_t bits, uint32_t dim) -> uint64_t {
-      return std::min<uint64_t>(
-          static_cast<uint64_t>(deriv_mag(bits)) * dim, 0xffffffffull);
-    };
     const uint64_t rho = std::max(
         std::max(scaled(dxuBits, d.width), scaled(dxvBits, d.height)),
         std::max(scaled(dyuBits, d.width), scaled(dyvBits, d.height)));
@@ -1405,6 +1427,30 @@ int main(int argc, char **argv) {
                      refs);
       }
     }
+    // TEX.GRAD keeps the compare/2x2-PCF path unchanged at 1 tap (anisotropy
+    // off): implicit LOD with a compare reference in ra+6.
+    {
+      Desc dc = dd16;
+      dc.flags = (1u << 6) | (3u << 16);  // LEQUAL
+      writeDesc(0x900, dc);
+      pulseInvalidate();
+      uint32_t gdxu[32]{}, gdxv[32]{}, gdyu[32]{}, gdyv[32]{};
+      for (int l = 0; l < 8; l++) {
+        float m = 0.03125f;
+        std::memcpy(&gdxu[l], &m, 4);
+        std::memcpy(&gdyv[l], &m, 4);
+      }
+      runModelCase("TEX.GRAD compare nearest implicit LOD", dc, false,
+                   false, 0x7f, u, v, false, nullptr, refs, true,
+                   gdxu, gdxv, gdyu, gdyv);
+      Desc dcl = dc;
+      dcl.filter = 1;
+      writeDesc(0x900, dcl);
+      pulseInvalidate();
+      runModelCase("TEX.GRAD compare linear implicit LOD", dcl, false,
+                   true, 0x7f, u, v, false, nullptr, refs, true,
+                   gdxu, gdxv, gdyu, gdyv);
+    }
 
     // CLAMP_TO_BORDER interaction: compare against the border depth.
     for (uint32_t border = 0; border < 3; border++) {
@@ -1505,6 +1551,122 @@ int main(int argc, char **argv) {
       std::snprintf(name, sizeof name, "aniso %ux trilinear", 1u << code);
       runModelCase(name, dat, false, true, 0xff, u, v, true, lodBits);
     }
+
+    // G6.6i: TEX.GRAD derivative-ratio major-axis selection.  Horizontal
+    // (U major) and vertical (V major) stretch, 1/2/4 tap ratio tiers,
+    // diagonal derivatives, clamp/repeat/border and trilinear interaction.
+    {
+      uint32_t dxu[32]{}, dxv[32]{}, dyu[32]{}, dyv[32]{};
+      auto setf = [](uint32_t *arr, int l, float val) {
+        std::memcpy(&arr[l], &val, 4);
+      };
+      // Lane 0: U-stretch ratio 4 (ddx_u = 0.125, ddy_v = 0.03125) -> U, 4
+      // taps, rho = 1 (LOD 0).
+      setf(dxu, 0, 0.125f); setf(dyv, 0, 0.03125f);
+      // Lane 1: V-stretch ratio 4 (ddx_v = 0.125, ddy_u = 0.03125) -> V, 4
+      // taps.
+      setf(dxv, 1, 0.125f); setf(dyu, 1, 0.03125f);
+      // Lane 2: U-stretch ratio 2 -> U, 2 taps.
+      setf(dxu, 2, 0.125f); setf(dyv, 2, 0.0625f);
+      // Lane 3: V-stretch ratio 2 -> V, 2 taps.
+      setf(dxv, 3, 0.125f); setf(dyu, 3, 0.0625f);
+      // Lane 4: isotropic ratio 1 -> 1 tap (ties do not matter).
+      setf(dxu, 4, 0.125f); setf(dyv, 4, 0.125f);
+      // Lane 5: diagonal equal axis lengths -> 1 tap (bounded major-axis
+      // filter does not attempt a rotated/elliptical footprint).
+      setf(dxu, 5, 0.125f); setf(dxv, 5, 0.125f);
+      setf(dyu, 5, 0.125f); setf(dyv, 5, 0.125f);
+      // Lane 6: diagonal with U length 4x V length -> U, 4 taps.
+      setf(dxu, 6, 0.125f); setf(dxv, 6, 0.03125f);
+      setf(dyu, 6, 0.125f); setf(dyv, 6, 0.03125f);
+      // Lane 7: zero minor axis (V derivative zero) -> sampler maximum.
+      setf(dxu, 7, 0.125f);
+      // Lanes 8..15 mirror 0..7 for 2x/4x clamp/linear variants.
+      for (int l = 8; l < 16; l++) {
+        dxu[l] = dxu[l - 8]; dxv[l] = dxv[l - 8];
+        dyu[l] = dyu[l - 8]; dyv[l] = dyv[l - 8];
+      }
+      float gu[16] = {0.3f, 0.3f, 0.3f, 0.3f, 0.3f, 0.3f, 0.3f, 0.3f,
+                      0.7f, 0.7f, 0.7f, 0.7f, 0.7f, 0.7f, 0.7f, 0.7f};
+      float gv[16] = {0.7f, 0.7f, 0.7f, 0.7f, 0.2f, 0.2f, 0.2f, 0.2f,
+                      0.2f, 0.2f, 0.2f, 0.2f, 0.7f, 0.7f, 0.7f, 0.7f};
+      for (int l = 0; l < 16; l++) {
+        std::memcpy(&u[l], &gu[l], 4);
+        std::memcpy(&v[l], &gv[l], 4);
+      }
+      Desc dg = da;
+      dg.flags = 15u << 23;  // no maxLod clamp
+      dg.filter = 0;
+      writeDesc(0x900, dg);
+      pulseInvalidate();
+      runModelCase("TEX.GRAD aniso 4x nearest U/V/diag", dg, false, false,
+                   0xffff, u, v, false, nullptr, nullptr, true,
+                   dxu, dxv, dyu, dyv);
+
+      Desc dg2 = dg;
+      dg2.flags = (1u << 4) | (15u << 23);  // sampler max 2x caps ratio 4
+      writeDesc(0x900, dg2);
+      pulseInvalidate();
+      runModelCase("TEX.GRAD aniso 2x cap nearest", dg2, false, false,
+                   0xffff, u, v, false, nullptr, nullptr, true,
+                   dxu, dxv, dyu, dyv);
+
+      Desc dglin = dg;
+      dglin.filter = 1;
+      writeDesc(0x900, dglin);
+      pulseInvalidate();
+      runModelCase("TEX.GRAD aniso 4x linear", dglin, false, true,
+                   0xffff, u, v, false, nullptr, nullptr, true,
+                   dxu, dxv, dyu, dyv);
+
+      // Repeat and clamp-to-border with vertical-stretch derivatives.
+      Desc dgr = dg2;
+      dgr.wrapU = 1; dgr.wrapV = 1;
+      writeDesc(0x900, dgr);
+      pulseInvalidate();
+      float ru[4] = {-0.25f, 1.25f, 0.5f, 0.5f};
+      float rv[4] = {0.5f, 0.5f, -0.25f, 1.25f};
+      for (int l = 0; l < 4; l++) {
+        std::memcpy(&u[l], &ru[l], 4);
+        std::memcpy(&v[l], &rv[l], 4);
+      }
+      runModelCase("TEX.GRAD aniso 2x repeat V/U", dgr, false, false, 0xf,
+                   u, v, false, nullptr, nullptr, true, dxu, dxv, dyu, dyv);
+
+      Desc dgb = dg;
+      dgb.wrapU = 3; dgb.wrapV = 3;
+      dgb.flags = (2u << 2) | (15u << 23);
+      writeDesc(0x900, dgb);
+      pulseInvalidate();
+      float bu[4] = {-0.2f, 1.2f, 0.4f, 0.6f};
+      float bv[4] = {0.4f, 0.4f, -0.3f, 1.3f};
+      for (int l = 0; l < 4; l++) {
+        std::memcpy(&u[l], &bu[l], 4);
+        std::memcpy(&v[l], &bv[l], 4);
+      }
+      runModelCase("TEX.GRAD aniso 4x border white", dgb, false, false, 0xf,
+                   u, v, false, nullptr, nullptr, true, dxu, dxv, dyu, dyv);
+
+      // LOD interaction: ddx_u = 0.375 (rho=3 -> LOD 1.5) with a 4x V-major
+      // ratio via ddy_u = 0.03125; trilinear blends taps on both mips.
+      uint32_t ldxu[4]{}, ldxv[4]{}, ldyu[4]{}, ldyv[4]{};
+      setf(ldxu, 0, 0.375f); setf(ldyu, 0, 0.03125f);
+      setf(ldxv, 1, 0.375f); setf(ldyv, 1, 0.03125f);
+      setf(ldxu, 2, 0.25f); setf(ldyv, 2, 0.0625f);   // rho 2, ratio 4
+      setf(ldxv, 3, 0.25f); setf(ldyu, 3, 0.0625f);   // rho 2, ratio 4 V
+      for (int l = 0; l < 4; l++) {
+        std::memcpy(&u[l], &mu, 4);
+        std::memcpy(&v[l], &mv, 4);
+      }
+      Desc dgt = dm;
+      dgt.filter = 1;
+      dgt.flags = 2u | (2u << 4) | (15u << 23);
+      writeDesc(0x900, dgt);
+      pulseInvalidate();
+      runModelCase("TEX.GRAD aniso 4x trilinear LOD interaction", dgt,
+                   false, true, 0xf, u, v, false, nullptr, nullptr, true,
+                   ldxu, ldxv, ldyu, ldyv);
+    }
   }
   writeDesc(0x900, d);
   pulseInvalidate();
@@ -1550,6 +1712,15 @@ int main(int argc, char **argv) {
                        nullptr, true, u, v, u, v);
     check(rg.fault && rg.code == 1,
           "integer format with implicit LOD faults");
+    // compare+aniso is rejected on TEX.GRAD as well as TEX/TXL.
+    Desc dcga = dnc;
+    dcga.flags = (1u << 6) | (1u << 4);
+    writeDesc(0x900, dcga);
+    pulseInvalidate();
+    Sample rga = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                        nullptr, true, u, v, u, v);
+    check(rga.fault && rga.code == 1,
+          "TEX.GRAD compare with anisotropy faults");
   }
 
   // Loud rejection of unsupported formats, mip counts, strides and flags.

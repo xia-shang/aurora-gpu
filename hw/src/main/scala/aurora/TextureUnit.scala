@@ -546,8 +546,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
     * ceiling and therefore means "no clamp". */
   val texMinLod = RegInit(0.U(4.W))
   val texMaxLod = RegInit(15.U(4.W))
-  /** G6.6e: depth-compare sampling (formats 12..15) and bounded fixed-LOD
-    * anisotropy (1/2/4 taps along U). */
+  /** G6.6e: depth-compare sampling (formats 12..15) and bounded
+    * major-axis anisotropy.  `texAniso` is the descriptor maximum (1/2/4
+    * taps); TEX.GRAD selects the per-lane axis/tap count from the derivative
+    * ratio, while TEX/TXL keep the fixed U-axis maximum. */
   val texCompare = RegInit(false.B)
   val texCmpOp = RegInit(0.U(3.W))
   val texAniso = RegInit(1.U(3.W))
@@ -566,10 +568,15 @@ class TextureUnit(c: AuroraConfig) extends Module {
   // Current lane's sampling coordinates.
   val tapCount = RegInit(1.U(5.W))
   val tapIdx = RegInit(0.U(4.W))
+  /** Per-lane anisotropy selection for the active lane: effective tap count
+    * (1/2/4) and major-axis flag (false = U, true = V). */
+  val laneTaps = RegInit(1.U(3.W))
+  val laneAxisV = RegInit(false.B)
   val tapX = Reg(Vec(16, UInt(32.W)))
   val tapY = Reg(Vec(16, UInt(32.W)))
-  /** Per-sub-sample fractional U weight for the anisotropic taps. */
+  /** Per-sub-sample fractional U/V weights for the anisotropic taps. */
   val tapTx = Reg(Vec(4, UInt(16.W)))
+  val tapTy = Reg(Vec(4, UInt(16.W)))
   val tx = Reg(UInt(16.W))
   val ty = Reg(UInt(16.W))
   val curX = Reg(UInt(32.W))
@@ -827,30 +834,44 @@ class TextureUnit(c: AuroraConfig) extends Module {
   }
 
   // ---------------------------------------------------------------------
-  // G6.6e: bounded fixed-LOD anisotropy.
+  // G6.6e: bounded major-axis anisotropy.
   //
-  // The RTL has no derivative source, so true anisotropic filtering (an
-  // elliptical footprint derived from dFdx/dFdy) cannot be implemented.  The
-  // bounded contract instead takes 1, 2 or 4 filtered sub-samples spaced
-  // inside one texel along the U axis (the documented major axis):
+  // Shared integer contract (RTL / Python emulator / RefBackend):
+  //   components (Q16.16 texels, saturated to 0xffffffff):
+  //     a = mag(ddx_u)*width   b = mag(ddx_v)*height
+  //     c = mag(ddy_u)*width   d = mag(ddy_v)*height
+  //   axis lengths (L-infinity over the screen axes):
+  //     uLen = max(a, c)   vLen = max(b, d)
+  //   major axis: V when vLen > uLen, otherwise U (ties -> U).
+  //   ratio tiers (major = max(uLen,vLen), minor = min(uLen,vLen)):
+  //     taps = 1                         when maxAniso == 1, or major == 0
+  //     taps = maxAniso                  when minor == 0 (infinite ratio)
+  //     taps = 4                         when maxAniso >= 4 and major >= 4*minor
+  //     taps = 2                         when maxAniso >= 2 and major >= 2*minor
+  //     taps = 1                         otherwise
+  // TEX/TXL carry no derivatives, so they keep the fixed U axis with
+  // `texAniso` taps (the pre-existing G6.6e contract).  TEX.GRAD samples
+  // along the selected major axis with the ratio-selected tap count capped by
+  // the descriptor maximum.  Bounded sub-sample offsets (Q16.16, applied
+  // before the index clamp; REPEAT/MIRROR tap offsets do not wrap):
   //   N=1  offset 0
   //   N=2  -0.25, +0.25 texels
   //   N=4  -0.375, -0.125, +0.125, +0.375 texels
-  // Offsets are Q16.16 and applied before the index clamp; at a REPEAT or
-  // MIRROR boundary a tap clamps to the edge texel instead of wrapping.
+  // This is a bounded major-axis filter, not a full rotated/elliptical
+  // anisotropic footprint.
   // ---------------------------------------------------------------------
-  val anisoOffV = VecInit((0 until 4).map { s =>
+  def anisoOffset(taps: UInt, s: Int): SInt = {
     val n2 = Seq(-16384, 16384, 0, 0)(s)
     val n4 = Seq(-24576, -8192, 8192, 24576)(s)
-    Mux(texAniso === 2.U, n2.S(18.W),
-      Mux(texAniso === 4.U, n4.S(18.W), 0.S(18.W)))
-  })
+    Mux(taps === 2.U, n2.S(18.W),
+      Mux(taps === 4.U, n4.S(18.W), 0.S(18.W)))
+  }
 
-  /** Average the first `texAniso` values with round-to-nearest. */
+  /** Average the first `laneTaps` values with round-to-nearest. */
   def anisoAvg(v: Seq[UInt]): UInt = {
     val w = v.map(_.getWidth).max
     val p = v.map(_.pad(w + 2))
-    MuxLookup(texAniso, p(0)(w - 1, 0)) (Seq(
+    MuxLookup(laneTaps, p(0)(w - 1, 0)) (Seq(
       2.U -> ((p(0) +& p(1) +& 1.U) >> 1)(w - 1, 0),
       4.U -> ((p(0) +& p(1) +& p(2) +& p(3) +& 2.U) >> 2)(w - 1, 0)))
   }
@@ -1031,26 +1052,30 @@ class TextureUnit(c: AuroraConfig) extends Module {
     Mux(texMipStride =/= 0.U, strided, packed)(addrBits - 1, 0)
   })
 
-  def setupTaps(level: UInt, lane: UInt): Unit = {
+  def setupTaps(level: UInt, lane: UInt, taps: UInt, axisV: Bool): Unit = {
     val w = mipW(level)
     val h = mipH(level)
     val qu = coordQ16(reqReg.u(lane(4, 0)), texWrapU)
     val qv = coordQ16(reqReg.v(lane(4, 0)), texWrapV)
     val sx = qu * w
     val sy = qv * h
-    val syS = sy.asSInt.pad(51)
-    val fys = syS - 32768.S(51.W)
-    val fy0 = fys >> 16
-    val ny = syS >> 16
-    val fty = fys(15, 0)
-    ty := fty
     val sxS = sx.asSInt.pad(51)
+    val syS = sy.asSInt.pad(51)
     for (s <- 0 until 4) {
-      // Each sub-sample shifts the U coordinate by a Q16.16 texel offset.
-      val fxs = sxS + anisoOffV(s) - 32768.S(51.W)
+      // Each sub-sample shifts the selected major axis by a Q16.16 offset.
+      val off = anisoOffset(taps, s)
+      val offX = Mux(axisV, 0.S(18.W), off)
+      val offY = Mux(axisV, off, 0.S(18.W))
+      val fxs = sxS + offX - 32768.S(51.W)
+      val fxsA = sxS + offX
       val fx0 = fxs >> 16
       val ftx = fxs(15, 0)
-      val nx = (sxS + anisoOffV(s)) >> 16
+      val nx = fxsA >> 16
+      val fys = syS + offY - 32768.S(51.W)
+      val fysA = syS + offY
+      val fy0 = fys >> 16
+      val fty = fys(15, 0)
+      val ny = fysA >> 16
       when(nearest) {
         tapX(s) := clampIndex(nx, w)
         tapY(s) := clampIndex(ny, h)
@@ -1064,6 +1089,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         tapY(4 * s + 2) := clampIndex(fy0 + 1.S, h)
         tapY(4 * s + 3) := clampIndex(fy0 + 1.S, h)
         tapTx(s) := ftx
+        tapTy(s) := fty
       }
     }
     when(nearest) { tx := 0.U }
@@ -1098,12 +1124,28 @@ class TextureUnit(c: AuroraConfig) extends Module {
       Mux(msb >= 16.U, intPart | frac.pad(20), 0.U(20.W)))
   }
 
-  val gradRho: UInt = Seq(
-    scaledDeriv(reqReg.dxu(nextLane(4, 0)), texWidth),
-    scaledDeriv(reqReg.dxv(nextLane(4, 0)), texHeight),
-    scaledDeriv(reqReg.dyu(nextLane(4, 0)), texWidth),
-    scaledDeriv(reqReg.dyv(nextLane(4, 0)), texHeight)
-  ).reduce((a: UInt, b: UInt) => Mux(a > b, a, b))
+  val gradA: UInt = scaledDeriv(reqReg.dxu(nextLane(4, 0)), texWidth)
+  val gradB: UInt = scaledDeriv(reqReg.dxv(nextLane(4, 0)), texHeight)
+  val gradC: UInt = scaledDeriv(reqReg.dyu(nextLane(4, 0)), texWidth)
+  val gradD: UInt = scaledDeriv(reqReg.dyv(nextLane(4, 0)), texHeight)
+  val gradRho: UInt = Seq(gradA, gradB, gradC, gradD)
+    .reduce((a: UInt, b: UInt) => Mux(a > b, a, b))
+  val gradULen: UInt = Mux(gradA > gradC, gradA, gradC)
+  val gradVLen: UInt = Mux(gradB > gradD, gradB, gradD)
+  val gradAxisV: Bool = gradVLen > gradULen
+  val gradMajor: UInt = Mux(gradAxisV, gradVLen, gradULen)
+  val gradMinor: UInt = Mux(gradAxisV, gradULen, gradVLen)
+  val gradMajorW = gradMajor.pad(34)
+  val gradMinorW = gradMinor.pad(34)
+  val gradRatio2: Bool = gradMajorW >= (gradMinorW << 1)
+  val gradRatio4: Bool = gradMajorW >= (gradMinorW << 2)
+  val gradTaps: UInt = Mux(texAniso <= 1.U, 1.U(3.W),
+    Mux(gradMajor === 0.U, 1.U(3.W),
+      Mux(gradMinor === 0.U, texAniso,
+        Mux((texAniso >= 4.U) && gradRatio4, 4.U(3.W),
+          Mux((texAniso >= 2.U) && gradRatio2, 2.U(3.W), 1.U(3.W))))))
+  val effTaps: UInt = Mux(reqReg.grad, gradTaps, texAniso)
+  val effAxisV: Bool = reqReg.grad && gradAxisV
 
   val lodBitsN: UInt = Mux(reqReg.txl, reqReg.lod(nextLane(4, 0)), 0.U(32.W))
   val lodRaw: UInt = Mux(reqReg.grad, lodFromRho(gradRho).pad(32),
@@ -1143,10 +1185,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val nearest = !texFilter
   val bilinear = texFilter && !reqReg.tld
 
-  // G6.6e: the tap loop covers `texAniso` sub-samples, each one nearest or
-  // four bilinear taps (max 4 * 4 = 16).
+  // The tap loop covers `effTaps` sub-samples, each one nearest or four
+  // bilinear taps (max 4 * 4 = 16).  `effTaps` is per-lane for TEX.GRAD and
+  // the descriptor maximum for TEX/TXL.
   val tapsPerSample = Mux(reqReg.tld || nearest, 1.U(5.W), 4.U(5.W))
-  val tapCountNext = tapsPerSample * texAniso
+  val tapCountNext = tapsPerSample * effTaps
 
   def blockCoord(x: UInt, isY: Boolean): (UInt, UInt) = {
     val blockDim = if (isY) texBlockH else texBlockW
@@ -1409,6 +1452,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
       }.otherwise {
         laneCur := nextLane
         tapCount := tapCountNext
+        laneTaps := effTaps
+        laneAxisV := effAxisV
         tapIdx := 0.U
         passIdx := 0.U
         when(reqReg.tld) {
@@ -1430,7 +1475,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           mipHi := selB
           mipFrac := mipFracUse
           when(isTri && selA =/= selB) { stTrilinear := stTrilinear + 1.U }
-          setupTaps(selA, nextLane)
+          setupTaps(selA, nextLane, effTaps, effAxisV)
         }
         state := sTapAddr
       }
@@ -1486,41 +1531,48 @@ class TextureUnit(c: AuroraConfig) extends Module {
     }
     is(sBlend) {
       val isBilinear = texFilter && !reqReg.tld
-      val invy = 65536.U - ty
       def blend8At(s: Int): UInt = {
         val txv = tapTx(s)
+        val tyv = tapTy(s)
         val invx = 65536.U - txv
+        val invy = 65536.U - tyv
         def h(c00: UInt, c10: UInt): UInt = c00 * invx + c10 * txv
         val h0 = h(cR(4 * s + 0), cR(4 * s + 1))
         val h1 = h(cR(4 * s + 2), cR(4 * s + 3))
-        val v = h0 * invy + h1 * ty
+        val v = h0 * invy + h1 * tyv
         ((v + (1.U << 31)) >> 32)(7, 0)
       }
       def blend8G(s: Int): UInt = {
         val txv = tapTx(s)
+        val tyv = tapTy(s)
         val invx = 65536.U - txv
+        val invy = 65536.U - tyv
         def h(c00: UInt, c10: UInt): UInt = c00 * invx + c10 * txv
         val h0 = h(cG(4 * s + 0), cG(4 * s + 1))
         val h1 = h(cG(4 * s + 2), cG(4 * s + 3))
-        val v = h0 * invy + h1 * ty
+        val v = h0 * invy + h1 * tyv
         ((v + (1.U << 31)) >> 32)(7, 0)
       }
       def blend8B(s: Int): UInt = {
         val txv = tapTx(s)
+        val tyv = tapTy(s)
         val invx = 65536.U - txv
+        val invy = 65536.U - tyv
         def h(c00: UInt, c10: UInt): UInt = c00 * invx + c10 * txv
         val h0 = h(cB(4 * s + 0), cB(4 * s + 1))
         val h1 = h(cB(4 * s + 2), cB(4 * s + 3))
-        val v = h0 * invy + h1 * ty
+        val v = h0 * invy + h1 * tyv
         ((v + (1.U << 31)) >> 32)(7, 0)
       }
       def blend8A(s: Int): UInt = {
         val txv = tapTx(s)
+        val tyv = tapTy(s)
         val invx = 65536.U - txv
+        val invy = 65536.U - tyv
         def h(c00: UInt, c10: UInt): UInt = c00 * invx + c10 * txv
         val h0 = h(cA(4 * s + 0), cA(4 * s + 1))
         val h1 = h(cA(4 * s + 2), cA(4 * s + 3))
-        val v = h0 * invy + h1 * ty
+        val v = h0 * invy + h1 * tyv
         ((v + (1.U << 31)) >> 32)(7, 0)
       }
       def channel(near: Seq[UInt], far: Seq[UInt]): UInt =
@@ -1543,12 +1595,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
         firstA := a
         passIdx := 1.U
         tapIdx := 0.U
-        tapCount := 4.U * texAniso
+        tapCount := 4.U * laneTaps
         curBase := mipBaseV(mipHi)
         curW := mipW(mipHi)
         curH := mipH(mipHi)
         curPitch := mipPitchV(mipHi)
-        setupTaps(mipHi, laneCur)
+        setupTaps(mipHi, laneCur, laneTaps, laneAxisV)
         state := sTapAddr
       }.otherwise {
         def mipBlend(c0: UInt, c1: UInt): UInt =

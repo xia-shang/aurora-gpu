@@ -33,6 +33,7 @@ from aurora_asm import assembler, astc, bc, emu, srgb  # noqa: E402
 SRC = os.path.join(ROOT, "tests/programs/tex_sample.s")
 MIP_SRC = os.path.join(ROOT, "tests/programs/tex_mip.s")
 GRAD_SRC = os.path.join(ROOT, "tests/programs/tex_grad.s")
+ANISO_SRC = os.path.join(ROOT, "tests/programs/tex_aniso.s")
 DREF_SRC = os.path.join(ROOT, "tests/programs/tex_dref.s")
 NONUNIF_SRC = os.path.join(ROOT, "tests/programs/tex_nonuniform.s")
 DESC_IMAGE = 0x1000       # descriptor address in the flat image
@@ -55,6 +56,7 @@ GRAD_TEX = 0x1800         # packed 8x8..1x1 solid-colour ladder
 GRAD_DESC = 0x1000        # first of five 48-byte descriptors in the image
 GRAD_BANK = 0x900         # matching constant-bank offsets
 GRAD_OUT = 0x2000         # five 16-byte records per lane (80 B/lane)
+ANISO_OUT = 0x2000        # one 16-byte record per lane (512 B total)
 DUMP_SIZE = 0xC00
 M32 = 0xFFFFFFFF
 
@@ -342,6 +344,62 @@ def encode_grad(level: float, weight: float) -> tuple[int, int, int, int]:
                   for k in range(4))
     return tuple(struct.unpack("<I", struct.pack("<f", c[k] / 255.0))[0]
                  for k in range(4))
+
+
+def build_aniso_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
+    """TEX.GRAD anisotropy kernel over a patterned 4-level ladder."""
+    prog = assembler.assemble_file(ANISO_SRC)
+    image = bytearray(prog.image())
+    need = max(ANISO_OUT + DUMP_SIZE, GRAD_TEX + 0x200)
+    if len(image) < need:
+        image.extend(b"\0" * (need - len(image)))
+    off = 0
+    for level, (w, h, pitch) in enumerate(
+            [(8, 8, 32), (4, 4, 16), (2, 2, 8), (1, 1, 4)]):
+        base = GRAD_TEX + off
+        for y in range(h):
+            for x in range(w):
+                put_rgba(image, base, pitch, x, y,
+                         20 + level * 55 + x * 21 + y * 3,
+                         210 - level * 35 - x * 5 - y * 17,
+                         40 + level * 40 + x * 7 + y * 23,
+                         255 - level * 20 - x * 2)
+        off += pitch * h
+    bank = bytearray(0x10000)
+    struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+    struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+    struct.pack_into("<I", bank, 0x20, 32 * 1024)
+    return prog, bytes(image), bank
+
+
+# Derivative scenarios for the raw TEX.GRAD anisotropy cases:
+# (ddx_u, ddx_v, ddy_u, ddy_v).  On the 8x8 level these pick major U/V,
+# ratio tiers 1/2/4 and diagonal footprints.
+ANISO_DERIVS = [
+    (0.125, 0.0, 0.0, 0.03125),    # U-major, ratio 4, rho 1
+    (0.0, 0.125, 0.03125, 0.0),    # V-major, ratio 4, rho 1
+    (0.125, 0.0, 0.0, 0.0625),     # U-major, ratio 2
+    (0.0, 0.125, 0.0625, 0.0),     # V-major, ratio 2
+    (0.125, 0.0, 0.0, 0.125),      # isotropic -> 1 tap
+    (0.125, 0.125, 0.125, 0.125),  # diagonal, equal axis lengths -> 1 tap
+    (0.125, 0.03125, 0.125, 0.03125),  # diagonal, U length 4x -> 4 taps U
+    (0.125, 0.0, 0.0, 0.0),        # zero minor axis -> sampler maximum
+]
+
+
+def fill_aniso_lanes(image: bytearray, derivs, uvs=None, scale=1.0):
+    """Fill 32 lane UVs and derivatives (scenario cycles every 8 lanes)."""
+    if uvs is None:
+        uvs = [(0.31, 0.67), (0.63, 0.29), (0.47, 0.81), (0.83, 0.43)]
+    for i in range(32):
+        u, v = uvs[i % len(uvs)]
+        struct.pack_into("<II", image, GRAD_UV + i * 8, f32_bits(u),
+                         f32_bits(v))
+        dxu, dxv, dyu, dyv = derivs[i % len(derivs)]
+        struct.pack_into("<II", image, GRAD_DX + i * 8,
+                         f32_bits(dxu * scale), f32_bits(dxv * scale))
+        struct.pack_into("<II", image, GRAD_DY + i * 8,
+                         f32_bits(dyu * scale), f32_bits(dyv * scale))
 
 
 def build_mip_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
@@ -735,6 +793,8 @@ def main() -> int:
                                          flags=(0x10 << 8))),
         ("sRGB nearest mip decode", dict(filt=0, mip_count=4, fmt=1)),
         ("sRGB trilinear decode", dict(filt=1, mip_count=4, fmt=1, flags=2)),
+        ("aniso 1x nearest", dict(filt=0, mip_count=1, wu=0, wv=0,
+                                  flags=0)),
         ("aniso 2x nearest", dict(filt=0, mip_count=1, wu=0, wv=0,
                                   flags=1 << 4)),
         ("aniso 4x nearest repeat", dict(filt=0, mip_count=1, wu=1, wv=1,
@@ -840,6 +900,154 @@ def main() -> int:
     check("minLod above maxLod faults", status & 0x4 != 0 and code == 1,
           f"cycles={cycles} status=0x{status:x} fault={code}")
     faults += 1
+
+    # G6.6i: raw TEX.GRAD major-axis anisotropy differential.  The kernel
+    # runs one TEX.GRAD per lane over the patterned 4-level ladder; each case
+    # varies descriptor state and the per-lane derivative scenarios.  Every
+    # result word must match the fixed-point emulator (and therefore the RTL
+    # TMU contract).
+    aprog, abase_image, abase_bank = build_aniso_data()
+    aniso_cases = [
+        ("aniso 4x nearest U/V/ratio/diag",
+         dict(filt=0, wu=0, wv=0, flags=(2 << 4) | (15 << 23)),
+         ANISO_DERIVS, None, 1.0),
+        ("aniso 2x cap nearest",
+         dict(filt=0, wu=0, wv=0, flags=(1 << 4) | (15 << 23)),
+         ANISO_DERIVS, None, 1.0),
+        ("aniso 4x linear U/V/ratio/diag",
+         dict(filt=1, wu=0, wv=0, flags=(2 << 4) | (15 << 23)),
+         ANISO_DERIVS, None, 1.0),
+        ("aniso 4x repeat",
+         dict(filt=0, wu=1, wv=1, flags=(2 << 4) | (15 << 23)),
+         ANISO_DERIVS,
+         [(-0.25, 0.5), (1.25, 0.5), (0.5, -0.25), (0.5, 1.25)], 1.0),
+        ("aniso 4x border white",
+         dict(filt=0, wu=3, wv=3,
+              flags=(2 << 4) | (2 << 2) | (15 << 23)),
+         ANISO_DERIVS,
+         [(-0.2, 0.5), (1.2, 0.5), (0.5, -0.2), (0.5, 1.2)], 1.0),
+        ("aniso 1x ratio ignored",
+         dict(filt=0, wu=0, wv=0, flags=(15 << 23)),
+         ANISO_DERIVS, None, 1.0),
+        ("aniso 4x trilinear LOD 0.585",
+         dict(filt=1, wu=0, wv=0,
+              mip_count=4, flags=2 | (2 << 4) | (15 << 23)),
+         ANISO_DERIVS, None, 1.5),
+        ("aniso 4x trilinear LOD 1.585",
+         dict(filt=1, wu=0, wv=0,
+              mip_count=4, flags=2 | (2 << 4) | (15 << 23)),
+         ANISO_DERIVS, None, 3.0),
+    ]
+    for cname, desc, derivs, uvs, scale in aniso_cases:
+        image = bytearray(abase_image)
+        bank = bytearray(abase_bank)
+        fill_aniso_lanes(image, derivs, uvs, scale)
+        kw = dict(width=8, height=8, pitch=32, mip_count=4, base=GRAD_TEX)
+        kw.update(desc)
+        put_desc(image, bank, **kw)
+        ref = run_emulator(aprog, bytes(image), bank, expect_fault=False,
+                           tld_oob=False)
+        dump = os.path.join(build, "tex_aniso.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(image), dump,
+                                            build)
+        total_cycles += cycles
+        check(cname + " RTL completes",
+              status & 0x2 != 0 and status & 0x4 == 0,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        with open(dump, "rb") as fh:
+            got = fh.read()
+        want = bytes(ref.memory[ANISO_OUT:ANISO_OUT + DUMP_SIZE])
+        if got != want:
+            for off in range(0, DUMP_SIZE, 4):
+                g = int.from_bytes(got[off:off + 4], "little")
+                w = int.from_bytes(want[off:off + 4], "little")
+                if g != w:
+                    raise SystemExit(
+                        f"FAIL {cname}: RTL/emulator mismatch at "
+                        f"0x{ANISO_OUT + off:04x}: {g:08x} != {w:08x}")
+        check(cname + " exact", True,
+              f"0x{len(got):x} bytes match the fixed model")
+        positive += 1
+
+    # Directed contract checks on the first aniso case's emulator output:
+    # construct the exact tap-averaged colours for a plain nearest sample so
+    # the axis selection and 1/2/4 tap ratio tiers are pinned independently of
+    # any one implementation.
+    image = bytearray(abase_image)
+    bank = bytearray(abase_bank)
+    fill_aniso_lanes(image, ANISO_DERIVS)
+    put_desc(image, bank, wu=0, wv=0, width=8, height=8, pitch=32,
+             mip_count=4, base=GRAD_TEX, filt=0,
+             flags=(2 << 4) | (15 << 23))
+    ref = run_emulator(aprog, bytes(image), bank, expect_fault=False,
+                       tld_oob=False)
+    for lane in range(32):
+        scenario = lane % 8
+        u, v = [(0.31, 0.67), (0.63, 0.29), (0.47, 0.81),
+                (0.83, 0.43)][lane % 4]
+        qu = int(u * 65536.0)
+        qv = int(v * 65536.0)
+        offs = ([0] if scenario in (4, 5) else
+                [-24576, -8192, 8192, 24576] if scenario in (0, 1, 6, 7)
+                else [-16384, 16384])
+        axis_v = scenario in (1, 3)
+        acc = [0, 0, 0, 0]
+        for off in offs:
+            sx = qu * 8 + (0 if axis_v else off)
+            sy = qv * 8 + (off if axis_v else 0)
+            x = min(max(sx >> 16, 0), 7)
+            y = min(max(sy >> 16, 0), 7)
+            # Level 0 texel formula matching build_aniso_data.
+            acc[0] += 20 + 0 * 55 + x * 21 + y * 3
+            acc[1] += 210 - 0 * 35 - x * 5 - y * 17
+            acc[2] += 40 + 0 * 40 + x * 7 + y * 23
+            acc[3] += 255 - 0 * 20 - x * 2
+        n = len(offs)
+        want_c = ((acc[0] + n // 2) // n, (acc[1] + n // 2) // n,
+                  (acc[2] + n // 2) // n, (acc[3] + n // 2) // n)
+        words = struct.unpack_from("<IIII", ref.memory,
+                                   ANISO_OUT + lane * 16)
+        want_words = tuple(
+            struct.unpack("<I", struct.pack("<f", c / 255.0))[0]
+            for c in want_c)
+        if words != want_words:
+            raise SystemExit(
+                f"FAIL anisotropic directed lane {lane} scenario {scenario}: "
+                f"{words} != {want_words} (want {want_c})")
+    check("aniso directed U/V axis and 1/2/4 tap tiers", True,
+          "U-major/V-major ratio 4 -> 4 taps, ratio 2 -> 2 taps, "
+          "ratio 1/diagonal -> 1 tap, zero minor -> 4 taps")
+
+    # TEX.GRAD anisotropy negatives: reserved code 3 and compare+aniso fault.
+    for bname, desc in [
+        ("TEX.GRAD anisotropy code 3",
+         dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
+              flags=3 << 4)),
+        ("TEX.GRAD compare plus anisotropy",
+         dict(filt=0, wu=0, wv=0, width=4, height=4, pitch=8, fmt=14,
+              base=DEPTH_BASES[14], flags=(1 << 6) | (1 << 4))),
+        ("TEX.GRAD reserved descriptor flags",
+         dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
+              flags=0x80)),
+    ]:
+        image = bytearray(abase_image)
+        bank = bytearray(abase_bank)
+        fill_aniso_lanes(image, ANISO_DERIVS)
+        if desc.get("fmt") == 14:
+            if len(image) < max(DEPTH_BASES.values()) + 0x100:
+                image.extend(b"\0" * (max(DEPTH_BASES.values()) + 0x100 -
+                                       len(image)))
+            fill_depth(image)
+        put_desc(image, bank, **desc)
+        run_emulator(aprog, bytes(image), bank, expect_fault=True,
+                     tld_oob=False)
+        dump = os.path.join(build, "tex_aniso_bad.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(image), dump,
+                                            build)
+        total_cycles += cycles
+        check(bname + " faults", status & 0x4 != 0 and code == 1,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        faults += 1
 
     # Integer formats reject implicit-LOD (TEX.GRAD) sampling loudly.
     image = bytearray(gbase_image)
