@@ -417,7 +417,11 @@ descriptor address (32-bit shared offset in v1); `rd..rd+3` = RGBA F32.
 `TEX.GRAD` additionally reads the UV derivatives from `ra+2..ra+5`
 (`ddx_u, ddx_v, ddy_u, ddy_v`, F32); a compare-enabled `TEX.GRAD` reads the
 depth reference from `ra+6`.  `TEX`/`TXL` keep their explicit/no-gradient
-semantics (`TXL` LOD in `ra+2`, `TEX` compare reference in `ra+2`).
+semantics (`TXL` LOD in `ra+2`, `TEX` compare reference in `ra+2`).  G6.6j
+adds an additive array-layer operand at `ra+7` for arrayed descriptors
+(F32 layer coordinate for `TEX`/`TXL`/`TEX.GRAD`, signed i32 layer for `TLD`);
+non-arrayed 2D descriptors ignore `ra+7` and keep the original register
+encodings.
 
 ## 10. MMA class (6)
 
