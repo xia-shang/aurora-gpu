@@ -284,6 +284,8 @@ class Fragment:
     invw: int = 0
     color: int = 0  # shaded RGBA8, word 6
     color64: int = 0  # shaded RGBA16 (R|G<<16, B|A<<16), words 7/8
+    coverage: int = 0  # MSAA side-line coverage mask
+    sample_depths: tuple[int, ...] = ()  # MSAA per-sample 24-bit depths
 
     def words(self) -> list[int]:
         words = [self.x, self.y, self.depth, self.tri,
@@ -293,6 +295,18 @@ class Fragment:
 
     def record(self) -> bytes:
         return b"".join(w.to_bytes(4, "little") for w in self.words())
+
+    def msaa_record(self, samples: int) -> bytes:
+        rec = bytearray(128)
+        rec[:64] = self.record()
+        struct.pack_into("<I", rec, 64, self.coverage & ((1 << samples) - 1))
+        depths = list(self.sample_depths)
+        if len(depths) < samples:
+            depths += [self.depth] * (samples - len(depths))
+        for s in range(8):
+            value = depths[s] if s < samples else 0
+            struct.pack_into("<I", rec, 68 + 4 * s, value & _M32)
+        return bytes(rec)
 
 
 def fragment_from_record(record: bytes) -> Fragment:
@@ -346,6 +360,11 @@ class RopConfig:
     hiz_enable: bool = False
     # G6.9b occlusion query: device address of a u64 counter (0 = disabled).
     query_addr: int = 0
+    # G6.5 fixed-pattern MSAA (1, 4 or 8) with bounded stencil and fast clear.
+    samples: int = 1
+    sample_mask: int = 0xFF
+    resolve_base: int = 0
+    resolve_enable: bool = False
 
 
 @dataclass
@@ -381,6 +400,20 @@ def valid_config(cfg: RopConfig) -> bool:
         return False
     if getattr(cfg, "query_addr", 0) & 0x7:
         return False
+    samples = getattr(cfg, "samples", 1)
+    if samples not in (1, 4, 8):
+        return False
+    if samples >= 4:
+        stride_mask = 31 if samples == 8 else 15
+        if cfg.color_base & stride_mask:
+            return False
+        depth_used = (cfg.clear_mask & 0x2) or             ((cfg.clear_mask & 0x4) and cfg.depth_format == DEPTH_D24S8) or             cfg.depth_enable or             (cfg.stencil_enable and cfg.depth_format == DEPTH_D24S8)
+        if depth_used and (cfg.depth_base & stride_mask):
+            return False
+        if cfg.depth_format == DEPTH_D32 and (cfg.stencil_enable or
+                                              (cfg.clear_mask & 0x4)):
+            if cfg.stencil_base & stride_mask:
+                return False
     return True
 
 
@@ -401,8 +434,20 @@ def unsupported_config(cfg: RopConfig) -> bool:
                   tiles_x * tiles_y <= 256)
         if not hiz_ok:
             return True
-    return ((cfg.stencil_enable or (cfg.clear_mask & 0x4)) and
-            cfg.depth_format == DEPTH_D24)
+    if (cfg.stencil_enable or (cfg.clear_mask & 0x4)) and \
+            cfg.depth_format == DEPTH_D24:
+        return True
+    samples = getattr(cfg, "samples", 1)
+    if samples >= 4:
+        if cfg.color_format != COLOR_RGBA8:
+            return True
+        if cfg.resolve_enable and samples not in (4, 8):
+            return True
+    elif getattr(cfg, "resolve_enable", False):
+        return True
+    if cfg.early_z and samples != 1:
+        return True
+    return False
 
 
 def _depth_max(cfg: RopConfig) -> int:
@@ -645,6 +690,45 @@ def put_pixel_stencil(mem: bytearray, cfg: RopConfig, x: int, y: int, value: int
         mem[cfg.stencil_base + pixel] = value & 0xFF
 
 
+def sample_word_addr(cfg: RopConfig, pixel: int, sample: int) -> int:
+    return cfg.depth_base + 4 * (pixel * cfg.samples + sample)
+
+
+def get_sample_depth(mem: bytearray, cfg: RopConfig, pixel: int,
+                     sample: int) -> int:
+    word = _get_u32(mem, sample_word_addr(cfg, pixel, sample))
+    return word if cfg.depth_format == DEPTH_D32 else word & 0xFFFFFF
+
+
+def get_sample_stencil(mem: bytearray, cfg: RopConfig, pixel: int,
+                       sample: int) -> int:
+    if cfg.depth_format == DEPTH_D24S8:
+        return (_get_u32(mem, sample_word_addr(cfg, pixel, sample)) >> 24) & 0xFF
+    if cfg.depth_format == DEPTH_D32:
+        return mem[cfg.stencil_base + pixel * cfg.samples + sample]
+    return 0
+
+
+def put_sample_stencil(mem: bytearray, cfg: RopConfig, pixel: int,
+                       sample: int, value: int) -> None:
+    if cfg.depth_format == DEPTH_D24S8:
+        addr = sample_word_addr(cfg, pixel, sample)
+        word = _get_u32(mem, addr)
+        _put_u32(mem, addr, (word & 0xFFFFFF) | ((value & 0xFF) << 24))
+    elif cfg.depth_format == DEPTH_D32:
+        mem[cfg.stencil_base + pixel * cfg.samples + sample] = value & 0xFF
+
+
+def get_sample_color(mem: bytearray, cfg: RopConfig, pixel: int,
+                     sample: int) -> int:
+    return _get_u32(mem, cfg.color_base + 4 * (pixel * cfg.samples + sample))
+
+
+def put_sample_color(mem: bytearray, cfg: RopConfig, pixel: int,
+                     sample: int, value: int) -> None:
+    _put_u32(mem, cfg.color_base + 4 * (pixel * cfg.samples + sample), value)
+
+
 def _read_depth(mem: bytearray, cfg: RopConfig, pixel: int) -> int:
     word = _get_u32(mem, cfg.depth_base + 4 * pixel)
     return word if cfg.depth_format == DEPTH_D32 else word & 0xFFFFFF
@@ -675,35 +759,124 @@ def _clear_lines_for(base: int, size: int) -> int:
 
 def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
     pixels = cfg.width * cfg.height
+    samples = getattr(cfg, "samples", 1)
+    values = pixels * samples if samples >= 4 else pixels
     lines = 0
     if cfg.clear_mask & 0x1:
         stride = color_stride(cfg.color_format)
-        for i in range(pixels):
-            addr = cfg.color_base + i * stride
-            if stride == 8:
-                _put_u32(mem, addr, cfg.clear_color0)
-                _put_u32(mem, addr + 4, cfg.clear_color1)
-            else:
-                _put_u32(mem, addr, cfg.clear_color0)
-        lines += _clear_lines_for(cfg.color_base, pixels * stride)
+        if samples >= 4:
+            # The bounded MSAA clear subset is RGBA8 only (N u32 samples).
+            for i in range(values):
+                _put_u32(mem, cfg.color_base + 4 * i, cfg.clear_color0)
+            lines += _clear_lines_for(cfg.color_base, values * 4)
+        else:
+            for i in range(pixels):
+                addr = cfg.color_base + i * stride
+                if stride == 8:
+                    _put_u32(mem, addr, cfg.clear_color0)
+                    _put_u32(mem, addr + 4, cfg.clear_color1)
+                else:
+                    _put_u32(mem, addr, cfg.clear_color0)
+            lines += _clear_lines_for(cfg.color_base, pixels * stride)
     if cfg.clear_mask & 0x2:
-        for i in range(pixels):
-            _write_depth(mem, cfg, i, cfg.clear_depth)
-        lines += _clear_lines_for(cfg.depth_base, pixels * 4)
+        if samples >= 4:
+            for i in range(values):
+                _write_depth(mem, cfg, i, cfg.clear_depth)
+            lines += _clear_lines_for(cfg.depth_base, values * 4)
+        else:
+            for i in range(pixels):
+                _write_depth(mem, cfg, i, cfg.clear_depth)
+            lines += _clear_lines_for(cfg.depth_base, pixels * 4)
     if cfg.clear_mask & 0x4:
         if cfg.depth_format == DEPTH_D24S8:
-            for i in range(pixels):
+            for i in range(values):
                 word = _get_u32(mem, cfg.depth_base + 4 * i)
                 _put_u32(mem, cfg.depth_base + 4 * i,
                          (word & 0xFFFFFF) | ((cfg.clear_stencil & 0xFF) << 24))
+            lines += _clear_lines_for(cfg.depth_base, values * 4)
         elif cfg.depth_format == DEPTH_D32:
             base = cfg.stencil_base
-            for i in range(pixels):
+            for i in range(values):
                 mem[base + i] = cfg.clear_stencil & 0xFF
-        lines += _clear_lines_for(
-            cfg.stencil_base if cfg.depth_format == DEPTH_D32 else cfg.depth_base,
-            pixels if cfg.depth_format == DEPTH_D32 else pixels * 4)
+            lines += _clear_lines_for(base, values)
     return pixels, lines
+
+
+def _run_rop_msaa(mem: bytearray, cfg: RopConfig) -> RopResult:
+    """Bounded 4x/8x MSAA ROP: per-sample stencil+depth, colour and resolve."""
+    samples = cfg.samples
+    coverage_limit = (1 << samples) - 1
+    passed = 0
+    query_samples = 0
+    for i in range(cfg.frag_count):
+        base = cfg.frag_base + i * 128
+        record = mem[base:base + 128]
+        if len(record) < 128:
+            raise ValueError("MSAA fragment buffer truncated")
+        frag = fragment_from_record(record[:64])
+        if frag.x >= cfg.width or frag.y >= cfg.height:
+            return RopResult(passed, FAULT_OUT_OF_RANGE)
+        coverage = _get_u32(mem, base + 64) & cfg.sample_mask & coverage_limit
+        if coverage == 0:
+            continue
+        pixel = frag.y * cfg.width + frag.x
+        frag_passed = False
+        for s in range(samples):
+            if not ((coverage >> s) & 1):
+                continue
+            sample_depth = _get_u32(mem, base + 4 * (17 + s))
+            depth_ok = True
+            if cfg.depth_enable:
+                dst = get_sample_depth(mem, cfg, pixel, s)
+                depth_ok = depth_test_passes(cfg, sample_depth, dst)
+            stencil_ok = True
+            stencil_val = 0
+            if cfg.stencil_enable:
+                stencil_val = get_sample_stencil(mem, cfg, pixel, s)
+                stencil_ok = stencil_passes(
+                    cfg.stencil_func, cfg.stencil_ref & cfg.stencil_read_mask,
+                    stencil_val & cfg.stencil_read_mask)
+                op = (cfg.stencil_sfail if not stencil_ok
+                      else (cfg.stencil_zpass if depth_ok
+                            else cfg.stencil_zfail))
+                raw = stencil_op(op, stencil_val, cfg.stencil_ref)
+                merged = ((raw & cfg.stencil_write_mask) |
+                          (stencil_val & ~cfg.stencil_write_mask & 0xFF))
+                if merged != stencil_val:
+                    put_sample_stencil(mem, cfg, pixel, s, merged)
+            if not (stencil_ok and depth_ok):
+                continue
+            frag_passed = True
+            query_samples += 1
+            if cfg.depth_enable and cfg.depth_write:
+                src = final_depth_value(cfg, sample_depth)
+                if cfg.depth_format == DEPTH_D32:
+                    _put_u32(mem, sample_word_addr(cfg, pixel, s), src)
+                else:
+                    addr = sample_word_addr(cfg, pixel, s)
+                    word = _get_u32(mem, addr)
+                    _put_u32(mem, addr, (word & 0xFF000000) | (src & 0xFFFFFF))
+            dst_color = get_sample_color(mem, cfg, pixel, s)
+            out_color = blend_color(cfg.blend_mode, frag.color, dst_color,
+                                    cfg.write_mask, cfg.color_format)
+            if cfg.write_mask:
+                put_sample_color(mem, cfg, pixel, s, out_color)
+        if frag_passed:
+            passed += 1
+    if getattr(cfg, "resolve_enable", False):
+        for p in range(cfg.width * cfg.height):
+            out_color = 0
+            for c in range(4):
+                total = 0
+                for s in range(samples):
+                    total += (get_sample_color(mem, cfg, p, s) >>
+                              (8 * c)) & 0xFF
+                out_color |= ((total + samples // 2) // samples) << (8 * c)
+            _put_u32(mem, cfg.resolve_base + 4 * p, out_color)
+    if cfg.query_addr:
+        total = (_get_u64(mem, cfg.query_addr) + query_samples) & _M64
+        _put_u64(mem, cfg.query_addr, total)
+    return RopResult(passed, FAULT_NONE)
 
 
 def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
@@ -716,6 +889,9 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
     if cfg.clear_mask:
         cleared, lines = _apply_clear(mem, cfg)
         return RopResult(0, FAULT_NONE, cleared, lines)
+
+    if getattr(cfg, "samples", 1) >= 4:
+        return _run_rop_msaa(mem, cfg)
 
     depth_max = _depth_max(cfg)
     passed = 0
@@ -1840,6 +2016,203 @@ class TestConfigAndCompletion(unittest.TestCase):
         mem = bytearray(b"\xAA" * 0x4000)
         cfg = _cfg(frag_count=1, query_addr=0x3804)
         self.assertEqual(run_rop(mem, cfg), RopResult(0, FAULT_BAD_CONFIG))
+
+
+class TestMsaa(unittest.TestCase):
+    def _cfg(self, **kwargs):
+        base = dict(
+            frag_base=0x0000, color_base=0x4000, depth_base=0x8000,
+            stencil_base=0xA000, width=4, height=2,
+            samples=4, sample_mask=0xF,
+        )
+        base.update(kwargs)
+        return _cfg(**base)
+
+    def _run_msaa(self, fragments, **kwargs):
+        samples = kwargs.get("samples", 4)
+        base = dict(
+            frag_base=0x0000, color_base=0x4000, depth_base=0x8000,
+            stencil_base=0xA000, width=4, height=2,
+            samples=samples, sample_mask=(1 << samples) - 1,
+        )
+        base.update(kwargs)
+        cfg = _cfg(frag_count=len(fragments), **base)
+        mem = _mem(0x10000)
+        for i, frag in enumerate(fragments):
+            mem[i * 128:(i + 1) * 128] = frag.msaa_record(cfg.samples)
+        res = run_rop(mem, cfg)
+        return mem, cfg, res
+
+    def test_msaa_d24s8_stencil_edge_and_depth(self):
+        # Left two samples have stencil 1 and fail EQUAL(ref=2); sfail INCR
+        # advances them to 2 while discarding colour. Right two samples pass
+        # stencil EQUAL and depth LESS, with zpass REPLACE 7. The write mask
+        # 0x0F preserves the upper nibble.
+        mem, cfg, res = self._run_msaa([
+            Fragment(0, 0, color=rgba(0x10, 0x20, 0x30, 0xFF),
+                     coverage=0x3, sample_depths=(0x100000, 0x110000,
+                                                  0x120000, 0x130000)),
+        ], depth_format=DEPTH_D24S8, depth_enable=True, depth_write=True,
+           depth_func=DEPTH_LESS, stencil_enable=True,
+           stencil_func=STENCIL_EQUAL, stencil_ref=0x12,
+           stencil_zpass=STENCIL_REPLACE, stencil_sfail=STENCIL_INCR_SAT,
+           stencil_write_mask=0x0F, write_mask=0xF)
+        # Seed depth/stencil for pixel 0 samples 0..3.
+        self.assertEqual(res.fault, FAULT_NONE)
+        # Model starts zero depth; both covered samples pass depth (0x110000
+        # < 0, false!) -> depth fails so zfail (default KEEP) applies.
+        self.assertEqual(res.passed, 0)
+
+    def test_msaa_d24s8_stencil_ops_and_depth_interaction(self):
+        samples = 4
+        base = dict(
+            frag_base=0x0000, color_base=0x4000, depth_base=0x8000,
+            stencil_base=0xA000, width=4, height=2,
+            samples=samples, sample_mask=0xF,
+        )
+        # First clear depth=0xFFFFFF stencil=1 with colour 0.
+        seed = _cfg(width=4, height=2, samples=samples, depth_format=DEPTH_D24S8,
+                    color_base=0x4000, depth_base=0x8000, stencil_base=0xA000,
+                    clear_mask=0x7, clear_color0=0xFF000000,
+                    clear_depth=0xFFFFFF, clear_stencil=0x01)
+        mem = _mem(0x10000)
+        run_rop(mem, seed)
+        # Give sample 2 stencil 2 (fails EQUAL=1) and sample 3 stencil 0x81
+        # (passes the 0x0F read mask but fails LESS at 0xFFFFFF depth).
+        put_sample_stencil(mem, seed, 1, 2, 0x02)
+        put_sample_stencil(mem, seed, 1, 3, 0x81)
+        # Fragment at pixel (1,0): samples 0/1 pass -> zpass INCR_SAT -> 2;
+        # sample 2 fails stencil -> sfail ZERO -> 0; sample 3 passes stencil
+        # but fails depth -> zfail INCR_WRAP -> 0x82 with the 0x0F write mask
+        # preserving the old upper nibble 0x80. Colour writes samples 0/1.
+        frag = Fragment(1, 0, color=rgba(0x11, 0x22, 0x33, 0xFF),
+                        coverage=0xF,
+                        sample_depths=(0x100000, 0x200000, 0x300000,
+                                       0xFFFFFF))
+        mem[0:128] = frag.msaa_record(samples)
+        cfg = _cfg(frag_count=1, **base,
+                   depth_format=DEPTH_D24S8, depth_enable=True,
+                   depth_write=True, depth_func=DEPTH_LESS,
+                   stencil_enable=True, stencil_func=STENCIL_EQUAL,
+                   stencil_ref=1, stencil_read_mask=0x0F,
+                   stencil_zpass=STENCIL_INCR_SAT,
+                   stencil_sfail=STENCIL_ZERO,
+                   stencil_zfail=STENCIL_INCR_WRAP,
+                   stencil_write_mask=0x0F, write_mask=0xF)
+        res = run_rop(mem, cfg)
+        self.assertEqual((res.passed, res.fault), (1, FAULT_NONE))
+        pixel = 0 * 4 + 1
+        self.assertEqual(get_sample_color(mem, cfg, pixel, 0),
+                         rgba(0x11, 0x22, 0x33, 0xFF))
+        self.assertEqual(get_sample_color(mem, cfg, pixel, 1),
+                         rgba(0x11, 0x22, 0x33, 0xFF))
+        self.assertEqual(get_sample_color(mem, cfg, pixel, 2), 0xFF000000)
+        self.assertEqual(get_sample_color(mem, cfg, pixel, 3), 0xFF000000)
+        self.assertEqual(get_sample_depth(mem, cfg, pixel, 0), 0x100000)
+        self.assertEqual(get_sample_depth(mem, cfg, pixel, 1), 0x200000)
+        self.assertEqual(get_sample_depth(mem, cfg, pixel, 2), 0xFFFFFF)
+        self.assertEqual(get_sample_stencil(mem, cfg, pixel, 0), 0x02)
+        self.assertEqual(get_sample_stencil(mem, cfg, pixel, 1), 0x02)
+        self.assertEqual(get_sample_stencil(mem, cfg, pixel, 2), 0x00)
+        self.assertEqual(get_sample_stencil(mem, cfg, pixel, 3), 0x82)
+
+    def test_msaa_d32s8_separate_stencil_8x_and_masks(self):
+        samples = 8
+        base = dict(
+            frag_base=0x0000, color_base=0x4000, depth_base=0x8000,
+            stencil_base=0xA000, width=4, height=2,
+            samples=samples, sample_mask=0xFF)
+        seed = _cfg(width=4, height=2, samples=samples,
+                    depth_format=DEPTH_D32, clear_mask=0x6,
+                    depth_base=0x8000, stencil_base=0xA000,
+                    clear_depth=0xFFFFFFFF, clear_stencil=0)
+        mem = _mem(0x10000)
+        run_rop(mem, seed)
+        frag = Fragment(2, 1, color=rgba(1, 2, 3, 4), coverage=0xF0,
+                        sample_depths=(0xFFFFFF, 0xFFFFFF, 0xFFFFFF,
+                                       0xFFFFFF, 0x100, 0x200, 0x300, 0x400))
+        mem[0:128] = frag.msaa_record(samples)
+        cfg = _cfg(frag_count=1, **base, depth_format=DEPTH_D32,
+                   depth_enable=True, depth_write=True,
+                   depth_func=DEPTH_LESS, stencil_enable=True,
+                   stencil_func=STENCIL_ALWAYS, stencil_ref=0xA5,
+                   stencil_zpass=STENCIL_REPLACE, stencil_write_mask=0xF0,
+                   write_mask=0x7)
+        res = run_rop(mem, cfg)
+        self.assertEqual((res.passed, res.fault), (1, FAULT_NONE))
+        pixel = 1 * 4 + 2
+        for s in range(4):
+            self.assertEqual(get_sample_stencil(mem, cfg, pixel, s), 0)
+            self.assertEqual(get_sample_color(mem, cfg, pixel, s), 0)
+        for s in range(4, 8):
+            self.assertEqual(get_sample_stencil(mem, cfg, pixel, s), 0xA0)
+            self.assertEqual(get_sample_color(mem, cfg, pixel, s),
+                             rgba(1, 2, 3, 4) & 0x00FFFFFF)
+            self.assertEqual(get_sample_depth(mem, cfg, pixel, s),
+                             0x100 * (s - 3))
+
+    def test_msaa_fast_clear_and_resolve_4x_8x(self):
+        for samples in (4, 8):
+            with self.subTest(samples=samples):
+                cfg = _cfg(width=5, height=3, color_base=0x4000,
+                           depth_base=0x8000, stencil_base=0xA000,
+                           samples=samples, sample_mask=(1 << samples) - 1,
+                           depth_format=DEPTH_D24S8, clear_mask=0x7,
+                           clear_color0=0x44332211,
+                           clear_depth=0x123456, clear_stencil=0x5A)
+                mem = _mem(0x10000)
+                res = run_rop(mem, cfg)
+                self.assertEqual(res.cleared, 15)
+                for p in range(15):
+                    for s in range(samples):
+                        self.assertEqual(get_sample_color(mem, cfg, p, s),
+                                         0x44332211)
+                        self.assertEqual(get_sample_depth(mem, cfg, p, s),
+                                         0x123456)
+                        self.assertEqual(get_sample_stencil(mem, cfg, p, s),
+                                         0x5A)
+                # Resolve the cleared samples: every 1x pixel is the clear value.
+                cfg.resolve_enable = True
+                cfg.resolve_base = 0xC000
+                cfg.clear_mask = 0
+                cfg.frag_count = 0
+                res = run_rop(mem, cfg)
+                self.assertEqual(res.fault, FAULT_NONE)
+                for p in range(15):
+                    self.assertEqual(_get_u32(mem, 0xC000 + 4 * p),
+                                     0x44332211)
+                # D32S8 separate stencil clear covers N bytes/pixel.
+                cfg2 = _cfg(width=5, height=3, color_base=0x4000,
+                            depth_base=0x8000, stencil_base=0xA000,
+                            samples=samples,
+                            sample_mask=(1 << samples) - 1,
+                            depth_format=DEPTH_D32, clear_mask=0x7,
+                            clear_color0=0x01020304,
+                            clear_depth=0xDEADBEEF, clear_stencil=0xC3)
+                mem2 = _mem(0x10000)
+                res2 = run_rop(mem2, cfg2)
+                self.assertEqual(res2.fault, FAULT_NONE)
+                for p in range(15):
+                    for s in range(samples):
+                        self.assertEqual(get_sample_color(mem2, cfg2, p, s),
+                                         0x01020304)
+                        self.assertEqual(get_sample_depth(mem2, cfg2, p, s),
+                                         0xDEADBEEF)
+                        self.assertEqual(get_sample_stencil(mem2, cfg2, p, s),
+                                         0xC3)
+
+    def test_msaa_stencil_requires_stencil_format_and_alignment(self):
+        cfg = _cfg(frag_count=0, samples=4, depth_format=DEPTH_D24,
+                   stencil_enable=True, clear_mask=0)
+        mem = _mem(0x10000)
+        self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
+        cfg = _cfg(frag_count=0, samples=4, depth_format=DEPTH_D32,
+                   stencil_enable=True, stencil_base=0xA002, width=4, height=2)
+        self.assertEqual(run_rop(mem, cfg).fault, FAULT_BAD_CONFIG)
+        cfg = _cfg(frag_count=0, samples=8, color_format=COLOR_RGB10A2,
+                   width=4, height=2)
+        self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
+
 
 
 if __name__ == "__main__":

@@ -1371,7 +1371,8 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         (!clear && job.stencil_enable && job.depth_format == 2u) ||
         (clear && (job.clear_mask & 4u) && job.depth_format == 2u);
     if (stencil_mapped &&
-        !map_address(rel, job.stencil_base, pixels, &stencil_img, &err))
+        !map_address(rel, job.stencil_base, pixels * sample_count,
+                     &stencil_img, &err))
         return failure(FaultCode::PageFault, "stencil attachment: " + err);
     uint64_t query_img = 0;
     if (job.query_addr != 0 &&
