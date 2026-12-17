@@ -71,8 +71,9 @@ uses the existing G7.7 workgroup-boundary `CP_CTX_PREEMPT`/`CP_CTX_RESUME`
 mechanism and resumes the saved cursor. The CP command datapath, ring formats
 and legacy direct-ring ABI are unchanged. Evidence lives in the host
 `MCU_SCHED_*` window `0x1680..0x16af` (see `docs/11-gpu-mcu.md` and
-`docs/perf.md`). Time-slicing, dedicated queue engines (A1c) and an
-MCU firmware packet builder remain future work.
+`docs/perf.md`). A1c adds dedicated queue engines and the kernel
+command-interface ring; A2b adds bounded time-slicing and host doorbell MMIO
+(below); an MCU firmware packet builder remains future work.
 
 **A1c dedicated queue engines and kernel command interface ring.**
 Each hardware ring context now has a 2-bit queue-engine class
@@ -98,12 +99,37 @@ independent active graphics and compute queues per engine class. The direct
 4-context CSR ABI and legacy ring remain fully usable. Details are in §6.3,
 §9.5, §9.9 and [`11-gpu-mcu.md`](11-gpu-mcu.md) §4.10.
 
+**A2b bounded time-slice quantum and host/user-mode doorbell MMIO.** The MCU
+firmware scheduler adds a configurable quantum in MCU clock cycles
+(`MCU_CMD_SCHED_QUANTUM`, mailbox `0x48`; reset default 0 = off). With a
+nonzero quantum, strict priority still dominates within an engine class: a
+higher-priority READY queue preempts the runner at the next safe point, and
+equal-priority READY peers are round-robin time-sliced when the running
+queue's quantum expires. The preemption request reuses the existing
+`CP_CTX_PREEMPT` input: compute DISPATCH pauses at a workgroup boundary with
+G7.7 save/restore; DRAW and other commands without a mid-command boundary run
+to command completion and report deferred/unsupported preemption, which the
+firmware treats as a command-boundary pause before the next ring command.
+There is no mid-workgroup/mid-DRAW preemption and no simultaneous execution;
+paused queues retain CP contexts (four total). The firmware exposes quantum/
+slice/expiry/cycle and command-boundary-fallback counters plus a host/user
+doorbell MMIO trigger at `A2B_BASE` `0x1760..0x178f` (`A2B_DOORBELL_RING` =
+queue bitmask + engine class + owner token, `A2B_DOORBELL_PENDING` latched
+bitmask and accepted/invalid/fault/last evidence). The firmware services
+doorbells in its loop, validates queue existence/state/enable/owner/engine,
+arms a valid configured queue READY and reports precise rejection reasons;
+the mailbox doorbell (`0x41`) and kernel command-interface ring (`0x71` /
+record op 4) remain unchanged and functional. Details are in
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1d/§4.8/§4.11 and [`perf.md`](perf.md)
+§3.12.
+
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines, two-stage (first-level/second-level) translation, remote/device TLB
-shootdown, an ATS/PRI path, DMA/copy engines, packet indirect buffers and
-instruction/warp/triangle preemption or full context save/restore of
-RF/shared/scores. Rasterizer/ROP traffic also remains physical. The policy and
-remaining work are in
+shootdown, an ATS/PRI path, DMA/copy engines, hardware completion queues,
+hardware-protected per-user doorbells, packet indirect buffers, a firmware
+packet producer and instruction/warp/triangle preemption or full context
+save/restore of RF/shared/scores. Rasterizer/ROP traffic also remains
+physical. The policy and remaining work are in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware).
 
 Files:
@@ -1404,7 +1430,9 @@ firmware mirrors are `KCMD_STATE 0x1710`, `KCMD_HEAD 0x1714`, `KCMD_TAIL
 0x1730`, `KCMD_RING_BASE 0x1734`, `KCMD_RING_SIZE 0x1738` and `KCMD_LAST_QID
 0x173c`. `MCU_CMD_SCHED_CONFIG`/existing direct CSR context programming remain
 supported; the kernel ring is an additive control path, not a security
-boundary.
+boundary. A2b adds the `A2B_BASE` window at `0x1760..0x178f` for quantum/
+time-slice evidence and the host/user doorbell MMIO trigger; see
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1d/§4.11 and [`perf.md`](perf.md) §3.12.
 
 ## 10. Build and verification
 

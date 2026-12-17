@@ -23,27 +23,33 @@ the kernel command-interface control ring (service mailbox `0x70..0x73`,
 evidence window at `0x1710..0x173f`, per-queue engine-class fields and
 independent active graphics/compute queues (one active queue per engine class,
 up to four CP contexts), and precise ring-command fault/recovery semantics;
-the legacy direct-ring and A2 mailbox paths remain green. The gem5 overlay
-models the original host window functionally (it does not execute RV32I and
-does not model the newer evidence windows); the RTL firmware is the
-end-to-end implementation. See [§9](#9-build-and-verification-status).
+the legacy direct-ring and A2 mailbox paths remain green. **A2b** adds a
+firmware-scheduler time-slice quantum with workgroup-boundary preemption for
+compute DISPATCH (command-boundary completion fallback for DRAW/unsupported
+commands), a host/user-mode doorbell MMIO register window (`0x1760..0x178f`)
+serviced by the firmware with validation/fault evidence, and cycle/slice/
+doorbell counters in the same window. The gem5 overlay models the original
+host window functionally (it does not execute RV32I and does not model the
+newer evidence windows); the RTL firmware is the end-to-end implementation.
+See [§9](#9-build-and-verification-status).
 
-**Scope.** This is the **A1c bounded queue-engine/kernel-interface ring
-increment over the A2 firmware scheduler + G7 hardware multi-ring slice**: the
-CP exposes four hardware ring contexts with independent heads/tails/fences/
-IRQs/faults, per-context graphics/compute/shared engine classes (plus a
-cross-engine `WAIT_OTHER` fence wait), and the firmware owns the queue-
-descriptor table, independent per-engine-class dispatch and a kernel command
-control ring on top of them (legacy direct CP programming remains available
-while the scheduler is disabled). Production front-end work still missing:
-true overlapping graphics+compute execution on separate physical engines,
-shared CP/DMA IOMMU
-translation, two-stage/ATS translation, full CU state save/restore for DRAW,
-CU/raster/ROP drain on reset, host-coherent (or uncached) ring publication,
-MCU I-cache/MPU/ECC, real clock/power-domain gating (G7.4/A2 provide the
-functional idle state/counters and separated service opcode space only),
-bounded time-slicing, an MCU packet-ring builder, and authenticated
-boot/update verification with rollback. It is defined in
+**Scope.** This is the **A2b bounded time-slice quantum + host/user doorbell
+MMIO increment over the A1c queue-engine classes / kernel-interface ring and
+A2 firmware scheduler + G7 hardware multi-ring slice**: the CP exposes four
+hardware ring contexts with independent heads/tails/fences/IRQs/faults,
+per-context graphics/compute/shared engine classes (plus a cross-engine
+`WAIT_OTHER` fence wait), and the firmware owns the queue-descriptor table,
+independent per-engine-class dispatch, a kernel command control ring and a
+host/user doorbell MMIO latch with time-slice policy on top of them (legacy
+direct CP programming remains available while the scheduler is disabled).
+Production front-end work still missing: true overlapping graphics+compute
+execution on separate physical engines, hardware completion queues, shared
+CP/DMA IOMMU translation, two-stage/ATS translation, full CU state save/
+restore for DRAW, CU/raster/ROP drain on reset, host-coherent (or uncached)
+ring publication, MCU I-cache/MPU/ECC, real clock/power-domain gating
+(G7.4/A2 provide the functional idle state/counters and separated service
+opcode space only), an MCU packet-ring builder, and authenticated boot/update
+verification with rollback. It is defined in
 [`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware)
 and [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) A2; its
 full-system evidence is V1/V2 in
@@ -197,13 +203,42 @@ all earlier blocks (checked by `tests/test_host_regs.py`). They are not part of
 | `0x1738` | `KCMD_RING_SIZE` | RO | configured control ring size in bytes |
 | `0x173c` | `KCMD_LAST_QID` | RO | `[7:0]` last processed queue id, `[15:8]` last processed opcode |
 
+### 3.1d A2b time-slice quantum and host doorbell window (`0x1760..0x178f`)
+
+Firmware-owned time-slice quantum/evidence mirrors and the host/user-mode
+doorbell register live in the free tail after `CP_CTX_ENGINE` (`0x1740`) and
+before the primitive-assembler window (`0x2000`). They are disjoint from all
+earlier blocks (checked by `tests/test_host_regs.py`) and are not part of
+`PERF_CTL.clear`. The firmware writes the mirrors through MCU MMIO
+`0x4194..0x41b8`; `A2B_DOORBELL_PENDING` is the RTL-latched pending mask and
+`A2B_DOORBELL_RING` is the host write trigger.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1760` | `A2B_SCHED_QUANTUM` | RO | configured quantum in MCU clock cycles (`0` = time-slicing off) |
+| `0x1764` | `A2B_SCHED_SLICES` | RO | time-slice dispatch/resume starts under a nonzero quantum |
+| `0x1768` | `A2B_SCHED_QUANTUM_EXPIRIES` | RO | quantum expiry decisions with an equal-priority same-class peer ready |
+| `0x176c` | `A2B_SCHED_SLICE_CYCLES` | RO | measured MCU cycles of the last slice expiry/priority-preempt decision |
+| `0x1770` | `A2B_SCHED_MAX_SLICE_CYCLES` | RO | worst observed slice length |
+| `0x1774` | `A2B_SCHED_PREEMPT_DEFERRED` | RO | command-boundary fallback pauses (DRAW/unsupported commands) |
+| `0x1778` | `A2B_DOORBELL_ACCEPTED` | RO | host doorbell requests accepted and armed to READY |
+| `0x177c` | `A2B_DOORBELL_INVALID` | RO | well-formed doorbells rejected by queue validation |
+| `0x1780` | `A2B_DOORBELL_FAULTS` | RO | malformed doorbell requests (empty queue mask / reserved bits) |
+| `0x1784` | `A2B_DOORBELL_LAST` | RO | `[3:0]` queue id (8 = malformed slot), `[7:4]` reason, `[15:8]` owner, `[17:16]` engine |
+| `0x1788` | `A2B_DOORBELL_PENDING` | RO | RTL-latched pending mask: bits `0..7` queues, bit `8` malformed request |
+| `0x178c` | `A2B_DOORBELL_RING` | W | `[7:0]` queue bitmask, `[9:8]` engine class (0/1/2), `[23:16]` owner token; reserved bits fault |
+
+Reasons in `A2B_DOORBELL_LAST[7:4]`: `0` accepted, `1` malformed bits/fault,
+`2` empty/unmapped queue, `3` queue not in CONFIGURED state, `4` disabled,
+`5` owner-token mismatch, `6` engine-class mismatch/invalid class. See §4.11.
+
 ### 3.2 MCU (PicoRV32) address map
 ### 3.2 MCU (PicoRV32) address map
 
 | Range | Size | Use |
 |---|---|---|
 | `0x0000_0000..0x0000_3fff` | 16 KiB | private firmware SRAM, boot vector at 0, stack top `0x3f00` |
-| `0x0000_4000..0x0000_417f` | 384 B | MCU control/status, CP shadow, A2 scheduler/CP-extension registers (table below) |
+| `0x0000_4000..0x0000_41ff` | 512 B | MCU control/status, CP shadow, A2/A2b scheduler/doorbell registers (table below) |
 | `0x8000_0000..0x8fff_ffff` | 256 MiB | GPU/system-memory aperture; IOVA = `MCU_MEM_BASE + (addr & 0x0fff_ffff)`. When the G4.5 IOMMU is enabled the IOVA is translated through the selected PASID; otherwise it bypasses to `PA = IOVA` |
 
 The aperture is **not** a separate memory: the MCU memory master joins the
@@ -289,6 +324,21 @@ the same UMA path as every other GPU master.
 | `0x4174` | `KCMD_RING_BASE` | RW | configured control ring base low mirror |
 | `0x4178` | `KCMD_RING_SIZE` | RW | configured control ring size mirror |
 | `0x417c` | `KCMD_LAST_QID` | RW | last processed queue id/opcode mirror |
+| `0x4180` | `CYCLE_COUNT` | RO | free-running MCU clock cycle counter (quantum accounting) |
+| `0x4184` | `DOORBELL_PENDING` | RO | pending host doorbell mask (queues `0..7`, bit8 malformed) |
+| `0x4188` | `DOORBELL_SEL` | RW | doorbell info selector `0..8` |
+| `0x418c` | `DOORBELL_INFO` | RO | `[7:0]` owner, `[9:8]` engine, `[10]` malformed |
+| `0x4190` | `DOORBELL_ACK` | W1P | clear selected pending bitmask |
+| `0x4194` | `A2B_SCHED_QUANTUM` | RW | configured quantum cycles mirror |
+| `0x4198` | `A2B_SCHED_SLICES` | RW | time-slice start count mirror |
+| `0x419c` | `A2B_SCHED_QUANTUM_EXPIRIES` | RW | quantum expiry count mirror |
+| `0x41a0` | `A2B_SCHED_SLICE_CYCLES` | RW | last slice cycle count mirror |
+| `0x41a4` | `A2B_SCHED_MAX_SLICE_CYCLES` | RW | worst slice cycle count mirror |
+| `0x41a8` | `A2B_SCHED_PREEMPT_DEFERRED` | RW | command-boundary fallback count mirror |
+| `0x41ac` | `A2B_DOORBELL_ACCEPTED` | RW | accepted host doorbells mirror |
+| `0x41b0` | `A2B_DOORBELL_INVALID` | RW | invalid host doorbells mirror |
+| `0x41b4` | `A2B_DOORBELL_FAULTS` | RW | malformed host doorbell faults mirror |
+| `0x41b8` | `A2B_DOORBELL_LAST` | RW | last doorbell result mirror |
 
 The `CP_CTX_SEL` default is 0, so firmware that never writes it keeps the
 pre-G7 single-ring view: all `CP_RING_*`/`CP_FENCE_*`/`CP_STATUS`/`CP_FAULT`
@@ -378,6 +428,7 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x45` | `SCHED_MODE` | bit0 enable scheduler, bit1 clear counters/order | new enable bit |
 | `0x46` | `SCHED_STATUS` | 0 | packed scheduler state (`MCU_SCHED_STATE` format) |
 | `0x47` | `SCHED_RESUME` | queue id of a paused queue | queue id; clears CP preemption and makes the queue ready to resume its saved cursor |
+| `0x48` | `SCHED_QUANTUM` | quantum in MCU clock cycles (`0` disables time-slicing) | written quantum value; published at `A2B_SCHED_QUANTUM` |
 | `0x50` | `PWR_CTL` | new `PWR_CTL` value | written value (firmware-visible idle policy control) |
 | `0x51` | `PWR_STATUS` | 0 | `[15:0]` PWR_CTL, `[16]` idle state, `[17]` IRQ mailbox mode |
 | `0x52` | `PWR_IRQ_MODE` | bit0 | new mailbox IRQ/poll mode (alias of `IRQ_MODE`) |
@@ -622,14 +673,45 @@ existing G7.7 save/restore mechanism (head/fence/descriptor/cursor preserved).
 `resume_pending`, so the next dispatch re-issues the saved cursor.
 `SCHED_RESET(q)` disables/resets only that queue's CP context, clears its
 fault/IRQ/preemption state and frees the context; other queues and legacy
-contexts are untouched. The current scheduler enforces one firmware-dispatched
-running queue at a time (a paused queue may hold another CP context while
-another queue runs); strict CP priority is also programmed per context but
-firmware selection is the scheduling policy. There is no time-slicing or
-quantum timer in this increment. The kernel command interface ring described
-in §4.10 uses the same queue table and validation path; it is an additive
-control path, not a privilege boundary (the owner token is functional
-metadata and all firmware executes on the same MCU).
+contexts are untouched. The scheduler enforces one firmware-dispatched
+running queue per engine class (a paused queue may hold another CP context
+while another queue runs); strict CP priority is also programmed per context
+but firmware selection is the scheduling policy.
+
+**A2b time-slice quantum.** `SCHED_QUANTUM` (`0x48`) configures a nonzero
+quantum in MCU clock cycles (`0`, the reset default, disables time-slicing
+and preserves the strict-priority A2/A1c behavior). The firmware scheduler
+uses `CYCLE_COUNT` (`0x4180`) to measure the current slice. Policy: priority
+is strict within an engine class; a higher-priority READY queue causes the
+running queue to request preemption at the next safe point immediately when a
+quantum is configured, and among equal-priority READY queues the runner-up is
+chosen round-robin after the running queue's quantum expires. A queue is only
+preempted for an equal-priority peer when one exists; with no same-class peer
+the slice window restarts so a later arrival still receives a full quantum.
+On a quantum/priority preemption the firmware sets the selected CP context's
+`CP_CTX_PREEMPT` bit. For a compute DISPATCH the CP pauses at the next
+workgroup boundary (bounded by one workgroup drain, recorded in
+`MCU_SCHED_PREEMPT_CYCLES`); for DRAW and other commands without a mid-command
+boundary the current command finishes and the CP reports deferred/unsupported
+preemption, which the firmware treats as a command-boundary pause
+(`A2B_SCHED_PREEMPT_DEFERRED`) with the next ring head preserved. An
+auto-requeued time-slice pause keeps the queue's CP context/saved cursor,
+returns it to `READY` with `resume_pending`, and the scheduler dispatches the
+peer; resuming clears `CP_CTX_PREEMPT` and re-issues the saved cursor (or the
+next command for a command-boundary pause). This is bounded workgroup-boundary
+(or command-boundary fallback) time-slicing, not mid-workgroup / mid-DRAW
+preemption and not simultaneous execution: each engine class still has one
+firmware-running queue and the shared execution datapath still serializes
+commands. Since paused queues retain their CP contexts (four total), at most
+four suspended compute queues can hold saved cursors at once; additional
+READY queues wait for a context to be freed. `A2B_SCHED_SLICES`,
+`A2B_SCHED_QUANTUM_EXPIRIES`, `A2B_SCHED_SLICE_CYCLES`,
+`A2B_SCHED_MAX_SLICE_CYCLES` and `A2B_SCHED_PREEMPT_DEFERRED` expose the
+evidence; manual `SCHED_PREEMPT`/`SCHED_RESUME` retain the `PAUSED` state and
+do not auto-requeue. The kernel command interface ring described in §4.10
+uses the same queue table and validation path; it is an additive control
+path, not a privilege boundary (the owner token is functional metadata and
+all firmware executes on the same MCU).
 
 Legacy `CTX_CONFIG`/`DOORBELL`/`FENCE_WAIT`/`LAUNCH` and the four software
 contexts continue to work while the scheduler is disabled (the boot default);
@@ -712,6 +794,38 @@ state, head, tail, doorbell count, command count, fault count, last-fault or
 fault offset for fields 0..7. The legacy direct CSR context programming,
 `CTX_CONFIG`/`DOORBELL`/`LAUNCH`, and A2 `SCHED_*` mailbox commands remain
 available; the kernel ring is an additive control path.
+
+### 4.11 A2b host/user-mode doorbell MMIO (firmware-serviced queue doorbells)
+
+The host/user doorbell window `0x1760..0x178f` (see §3.1d) adds a direct
+MMIO doorbell trigger alongside the existing mailbox `SCHED_DOORBELL` (`0x41`)
+and kernel-ring `QUEUE_DOORBELL` record (`0x4`). A host write to
+`A2B_DOORBELL_RING` (`0x178c`) encodes `[7:0]` queue bitmask, `[9:8]` engine
+class (0 shared, 1 graphics, 2 compute) and `[23:16]` owner token; other bits
+are reserved and mark the request malformed. The RTL latches one pending bit
+per selected queue (bits `0..7`) with that owner/engine, or pending bit `8`
+with the malformed flag when the queue mask is zero; reserved bits with a
+nonempty mask mark the selected queue slot malformed. A malformed request
+with an empty mask latches slot `8` (latest malformed request collapses into
+that slot). The firmware polls `DOORBELL_PENDING` in its main scheduler loop
+(and it is a wake event from the functional idle state), selects each bit
+through `DOORBELL_SEL`, reads `DOORBELL_INFO`, validates it against the queue
+table, reports evidence, and acknowledges the bit through `DOORBELL_ACK`.
+
+Validation order and `A2B_DOORBELL_LAST[7:4]` reason codes: malformed
+protocol (`1`, counted as a fault) or unmapped/EMPTY slot (`2`) or disabled
+queue (`4`) or owner mismatch (`5`) or engine-class mismatch/invalid class
+(`6`) or a present queue not in `CONFIGURED` state (`3`), all counted as
+invalid; a valid request arms the queue `READY`, increments
+`MCU_SCHED_SUBMITS` and increments accepted. The accepted queue then follows
+the normal scheduler dispatch/quantum path. Accepted, invalid and fault
+counters plus the last result and pending mask are host-readable in the A2b
+window. The mailbox doorbell (`0x41`) and kernel command-interface ring
+(`0x71`/record op `4`) keep their existing semantics and share the same queue
+table/submits counter; the doorbell MMIO is a functional firmware-serviced
+register, not a hardware-protected user/kernel boundary (there is no MMU/PMEM
+between host and firmware), and host writes to an already-pending bit update
+the latched owner/engine for that queue.
 
 ## 5. Boot flow
 
@@ -817,22 +931,30 @@ without touching another context.
   the MCU aperture PASID isolation, but the CP still fetches rings and
   descriptors by physical address and has no VMID/PASID field, so contexts
   remain a scheduling foundation, not a security boundary for CP traffic.
-- **A2/A1c scheduler is priority-based with one running queue per engine
-  class.** The firmware owns eight queue descriptors, allocates four CP
-  contexts and now supports a graphics/compute/shared class per queue with one
-  active firmware queue per class; the CP serializes one command at a time on
-  its shared execution datapath (fair alternation, independent heads/fences,
-  no overlapping execution claim). Still missing: time-slicing/quantum timer,
-  true concurrent graphics+compute execution on separate physical engines,
-  indirect command buffers inside packets, a firmware packet builder/encoder,
-  and kernel-ring doorbells via a hardware doorbell register rather than the
-  mailbox. Queue descriptors and evidence windows are functional-model state
-  in MCU SRAM; they are lost on MCU reset unless the host reloads the
+- **A2/A1c/A2b scheduler is priority-based with one running queue per engine
+  class and bounded time-slicing.** The firmware owns eight queue descriptors,
+  allocates four CP contexts and supports a graphics/compute/shared class per
+  queue with one active firmware queue per class; the CP serializes one
+  command at a time on its shared execution datapath (fair alternation,
+  independent heads/fences, no overlapping execution claim). The A2b quantum
+  preempts compute DISPATCH at workgroup boundaries (G7.7 save/restore) and
+  falls back to command-boundary completion for DRAW/unsupported commands;
+  there is no mid-workgroup or mid-DRAW preemption, and paused queues consume
+  the four CP contexts (at most four suspended queues). Still missing: true
+  concurrent graphics+compute execution on separate physical engines,
+  hardware completion queues, indirect command buffers inside packets, a
+  firmware packet builder/encoder, shared GPU MMU/TLB hierarchy, and
+  per-queue hardware doorbells with user/kernel protection (the A2b doorbell
+  is a firmware-serviced MMIO latch; the mailbox and kernel ring remain
+  additive paths). Queue descriptors and evidence windows are functional-model
+  state in MCU SRAM; they are lost on MCU reset unless the host reloads the
   firmware/descriptors.
 - **Launch spec is deliberately small.** `MCU_CMD_LAUNCH` takes one x-dimension
   grid/block pair (no 2-D/3-D dispatch, no shared-memory size, no priority)
   and submits into the current context ring. Extending the spec to the full
-  DISPATCH descriptor is future work, as is a hardware doorbell per ring.
+  DISPATCH descriptor is future work. A2b provides a firmware-serviced host
+  doorbell MMIO window over the queue table; hardware-protected per-ring user
+  doorbells remain future work.
 - **Mailbox is single-outstanding; nesting is bounded and cooperative.** The
   default path polls; `IRQ_MODE` installs a real PicoRV32 IRQ handler. G7.4
   saves q0..q3, dispatches fence IRQs inside long commands at depth 2, and
@@ -883,34 +1005,36 @@ without touching another context.
 | `tests/run_gpu_mcu_sim.py` | Verilator end-to-end MCU runner; asserts every stage |
 | `tests/programs/sched_grid.s` | A2 scheduler preemption two-grid compute kernel |
 | `tests/run_a1c_engine_sim.py` | A1c dedicated graphics/compute engine + kernel-ring RTL system test |
+| `tests/run_a2b_sched_sim.py` | A2b directed simulator-script test for mailbox quantum config, MMIO doorbells and time-slicing |
 | `tests/iommu/` | standalone device-IOMMU Verilator TB + differential runner |
 | `tests/test_iommu_model.py` | independent Python model of the PASID table and translation |
 | `thirdparty/aurora-gem5/` | functional MCU model + `mcu-mailbox` smoke test |
 
 ## 9. Build and verification status
 
-Verified in this worktree (branch `feature/a1c`, based on master `6a24f39`)
+Verified in this worktree (branch `feature/tsched`, based on master `379dabf`)
 with the serial, memory-capped build flow:
 
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32I firmware build (`scripts/build_gpu_fw.sh`, `-Os`) | pass, `gpu_fw.bin` = 13,207 B (16 KiB limit) |
-| Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass, block ABI check OK (`L2 132`, `GpuMcu 215`, `CP 356`, `ROP 94`, `CU 167` ports) |
-| Verilator model (`SKIP_RTL=1 scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 426.7 s Verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
-| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 139 named stages, **408,735 cycles** |
-| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 139 stages |
-| Targeted CTest rows (`preempt_rtl`, `cp_vm_rtl`, `packet_ring_rtl`, `a1c_engines_rtl`, `mcu_fw_rtl`) | pass (full RTL rows; `mcu_fw_rtl` runs the 139-stage test) |
-| Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl' -j4`) | 39 pass + `cts_deqp_api` skip (40 tests) |
-| Python suite (`PYTHONPATH=sw python3 -m unittest discover -s tests`) | 520 tests, 5 skipped, OK |
+| RV32I firmware build (`scripts/build_gpu_fw.sh`, `-Os`) | pass, `gpu_fw.bin` = 14,279 B (16 KiB limit) |
+| Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass, block ABI check OK (`L2 132`, `GpuMcu 215`, `CP 362`, `ROP 94`, `CU 173` ports) |
+| Verilator model (`SKIP_RTL=1 scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 431.6 s incremental-verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 153 named stages, **615,866 cycles** |
+| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 153 stages |
+| Targeted CTest rows (`preempt_rtl`, `cp_vm_rtl`, `packet_ring_rtl`, `a1c_engines_rtl`, `a2b_sched_rtl`, `mcu_fw_rtl`) | pass (full RTL rows; `mcu_fw_rtl` runs the 153-stage test; `a2b_sched_rtl` passes the directed script in 110,279 cycles) |
+| Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl' -j4`) | 41 pass + `cts_deqp_api` skip (42 tests) |
+| Python suite (`PYTHONPATH=sw python3 -m unittest discover -s tests`) | 523 tests, 5 skipped, OK |
 | CP benches (`tests/cp/run.sh`, `run_ctx.sh`, `run_preempt.sh`, `run_vm.sh`, `run_pkt.sh`) | all PASS; A1c adds phases 12–14 to `cp_ctx_tb` (1,681 cycles) |
+| A2b directed script RTL (`tests/run_a2b_sched_sim.py` / CTest `a2b_sched_rtl`) | **PASS** 336.5 s: 110,279 cycles, `quantum=1000`, compute `slices=3`/`expiries=2`/`slice_cycles=2579`, graphics `deferred=2`/`pixels=72/72`, doorbell `accepted=2`/`invalid=3`/`faults=1` |
 | A1c engine RTL (`tests/run_a1c_engine_sim.py` / CTest `a1c_engines_rtl`) | **PASS** 50.35 s: real triangle DRAW + vecadd on dedicated graphics/compute engines in both submission orders, cross-engine `WAIT_OTHER`, preempt/reset isolation, wrong-engine `0x55`/reserved `0x56`, legacy shared ring; `both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass |
 | SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | historical G7/A1a measurements retained: `--mmu` 198,946 cycles, default 10,697, `--ring` 12,004, `--ring-multi` 231,565, `--triangle32` 108,530 |
 | gem5 functional MCU model | not rebuilt/run; the new queue-engine and kernel command ring evidence windows/opcodes are RTL/firmware only. The RTL test above is the end-to-end reference. |
 
-The 139 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
+The 153 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
 bitmap, live status, remapped/read-only IOVA reads, contained fault
 code/address, clear), the G7 two-context group (`ctx1`
 config/doorbell/fence/head/timestamp, `ctx-count`/`ctx-state`, `ctx0`
@@ -940,6 +1064,17 @@ group, and the G7.4 groups:
   vecadd/TIMESTAMP/FENCE, precise `KCMD_ERR_ENGINE/RING/VM/PERM` faults and
   repair/clear-fault recovery, enable/disable/query/reset/preempt ops and
   legacy direct-ring regression);
+- A2b time-slice quantum + host doorbell MMIO: `mcu-a2b-init`,
+  `mcu-a2b-db-config`, `mcu-a2b-db-unmapped`, `mcu-a2b-db-owner`,
+  `mcu-a2b-db-engine`, `mcu-a2b-db-fault`, `mcu-a2b-db-reserved`,
+  `mcu-a2b-db-disabled`, `mcu-a2b-db-accepted`, `mcu-a2b-db-state`,
+  `mcu-a2b-ts-ready`, `mcu-a2b-quantum-config`, `mcu-a2b-timeslice-done`
+  (two equal-priority compute queues armed via the MMIO doorbell window with
+  real multi-WG DISPATCHes time-sliced under a 1,000-cycle quantum, word-exact
+  outputs and bounded slice/preempt cycle evidence), and
+  `mcu-a2b-graphics-fallback` (two real triangle DRAWs pause at command
+  boundaries with deferred/unsupported preemption evidence and exact colour
+  buffers);
 - A2 queue scheduler: `mcu-sched-init`, `mcu-sched-bad-desc` (validation
   reject), `mcu-sched-q0/q1-config` + `-doorbell`, `mcu-sched-ready`,
   `mcu-sched-priority-enable`/`-done`/`-order` (priority-3 queue dispatched
@@ -963,7 +1098,7 @@ The priority/dispatch launch executes 32 threads of the `vecadd` kernel
 (`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`); the preempt stage uses
 `tests/programs/sched_grid.s` (64-WG grid A at `0x10000`, 16-WG grid B at
 `0x18000`) and checks all 2560 output words. The wall time is dominated by the
-`-O0` Verilator model for the 408,735-cycle run, not by the firmware.
+`-O0` Verilator model for the 615,866-cycle run, not by the firmware.
 
 ### 9.1 Defects found by the end-to-end test
 

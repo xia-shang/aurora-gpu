@@ -99,6 +99,10 @@ struct hw_queue {
     u32 irq_latched;
     u32 engine;
     u32 enabled;
+    u32 slice_start;
+    u32 slice_active;
+    u32 auto_requeue;
+    u32 preempt_requested;
 };
 
 #define NUM_QUEUES MCU_SCHED_QUEUES
@@ -153,6 +157,16 @@ static u32 sched_last_preempt_q;
 static u32 sched_last_preempt_saved_wg;
 static u32 sched_last_preempt_cycles;
 static u32 sched_last_preempt_status;
+static u32 sched_quantum;
+static u32 sched_slices;
+static u32 sched_quantum_expiries;
+static u32 sched_slice_cycles;
+static u32 sched_max_slice_cycles;
+static u32 sched_preempt_deferred;
+static u32 db_accepted;
+static u32 db_invalid;
+static u32 db_faults;
+static u32 db_last;
 
 /* A1c kernel command-interface ring state (firmware-owned control queue). */
 static u32 kcmd_configured;
@@ -593,6 +607,18 @@ static u32 sched_pack_qstate(void)
 
 static void sched_publish(void)
 {
+    /* Publish the A2b mirrors before the scheduler state/qstate words so a
+     * host polling qstate observes the matching quantum/doorbell evidence. */
+    MCU_MMIO(MCU_REG_A2B_SCHED_QUANTUM) = sched_quantum;
+    MCU_MMIO(MCU_REG_A2B_SCHED_SLICES) = sched_slices;
+    MCU_MMIO(MCU_REG_A2B_SCHED_QUANTUM_EXPIRIES) = sched_quantum_expiries;
+    MCU_MMIO(MCU_REG_A2B_SCHED_SLICE_CYCLES) = sched_slice_cycles;
+    MCU_MMIO(MCU_REG_A2B_SCHED_MAX_SLICE_CYCLES) = sched_max_slice_cycles;
+    MCU_MMIO(MCU_REG_A2B_SCHED_PREEMPT_DEFERRED) = sched_preempt_deferred;
+    MCU_MMIO(MCU_REG_A2B_DOORBELL_ACCEPTED) = db_accepted;
+    MCU_MMIO(MCU_REG_A2B_DOORBELL_INVALID) = db_invalid;
+    MCU_MMIO(MCU_REG_A2B_DOORBELL_FAULTS) = db_faults;
+    MCU_MMIO(MCU_REG_A2B_DOORBELL_LAST) = db_last;
     MCU_MMIO(MCU_REG_SCHED_STATE) = sched_pack_state();
     MCU_MMIO(MCU_REG_SCHED_SUBMITS) = sched_submits;
     MCU_MMIO(MCU_REG_SCHED_DISPATCHES) = sched_dispatches;
@@ -630,6 +656,15 @@ static void sched_clear_stats(void)
     sched_last_preempt_saved_wg = 0u;
     sched_last_preempt_cycles = 0u;
     sched_last_preempt_status = 0u;
+    sched_slices = 0u;
+    sched_quantum_expiries = 0u;
+    sched_slice_cycles = 0u;
+    sched_max_slice_cycles = 0u;
+    sched_preempt_deferred = 0u;
+    db_accepted = 0u;
+    db_invalid = 0u;
+    db_faults = 0u;
+    db_last = 0u;
     for (u32 i = 0; i < NUM_QUEUES; i++)
         queues[i].dispatch_seq = 0u;
 }
@@ -656,7 +691,12 @@ static void sched_init(void)
         queues[i].irq_latched = 0u;
         queues[i].engine = MCU_QUEUE_ENGINE_SHARED;
         queues[i].enabled = 1u;
+        queues[i].slice_start = 0u;
+        queues[i].slice_active = 0u;
+        queues[i].auto_requeue = 0u;
+        queues[i].preempt_requested = 0u;
     }
+    sched_quantum = 0u;
     kcmd_configured = 0u;
     kcmd_base_lo = 0u;
     kcmd_base_hi = 0u;
@@ -759,6 +799,15 @@ static void sched_start_queue(u32 qid, u32 enable_now)
     sched_dispatches++;
     sched_order = (sched_order << 4) | (qid & 0xfu);
     sched_rr = qid;
+    q->preempt_requested = 0u;
+    q->auto_requeue = 0u;
+    if (sched_quantum != 0u) {
+        q->slice_start = MCU_MMIO(MCU_REG_CYCLE_COUNT);
+        q->slice_active = 1u;
+        sched_slices++;
+    } else {
+        q->slice_active = 0u;
+    }
 }
 
 static int sched_engine_running(u32 eng)
@@ -835,6 +884,25 @@ static int sched_dispatch(void)
     return nstarted != 0u;
 }
 
+static int sched_competing_ready(u32 qid)
+{
+    struct hw_queue *q = &queues[qid];
+    int equal = 0;
+    for (u32 i = 0u; i < NUM_QUEUES; i++) {
+        if (i == qid)
+            continue;
+        struct hw_queue *o = &queues[i];
+        if (o->state != MCU_QUEUE_READY || !o->enabled ||
+            o->engine != q->engine)
+            continue;
+        if (o->priority > q->priority)
+            return 2;
+        if (o->priority == q->priority)
+            equal = 1;
+    }
+    return equal;
+}
+
 static void sched_tick(void)
 {
     if (!sched_enabled)
@@ -851,6 +919,7 @@ static void sched_tick(void)
         u32 ack_lo = MCU_MMIO(MCU_REG_CP_FENCE_ACK_LO);
         u32 ack_hi = MCU_MMIO(MCU_REG_CP_FENCE_ACK_HI);
         u32 irq = MCU_MMIO(MCU_REG_CP_IRQ_STATUS);
+        u32 pst = MCU_MMIO(MCU_REG_CP_CTX_PREEMPT_STATUS);
         q->last_head = head;
         q->last_fence_lo = ack_lo;
         q->last_fence_hi = ack_hi;
@@ -865,6 +934,9 @@ static void sched_tick(void)
             q->fault_code = MCU_MMIO(MCU_REG_CP_FAULT) & 0xffu;
             q->state = MCU_QUEUE_FAULT;
             q->resume_pending = 0u;
+            q->preempt_requested = 0u;
+            q->auto_requeue = 0u;
+            q->slice_active = 0u;
             sched_faults++;
             sched_last_fault_q = qid;
             sched_last_fault_code = q->fault_code;
@@ -877,10 +949,8 @@ static void sched_tick(void)
             if (sched_active_q == qid)
                 sched_active_q = CP_CTX_NONE;
             changed = 1u;
-        } else if ((MCU_MMIO(MCU_REG_CP_CTX_PREEMPT_STATUS) & 1u) != 0u) {
-            q->state = MCU_QUEUE_PAUSED;
-            q->preempt_status =
-                MCU_MMIO(MCU_REG_CP_CTX_PREEMPT_STATUS) & 0xffu;
+        } else if ((pst & 1u) != 0u && q->preempt_requested != 0u) {
+            q->preempt_status = pst & 0xffu;
             q->preempt_saved_wg =
                 MCU_MMIO(MCU_REG_CP_CTX_SAVED_WG) & 0xffu;
             q->preempt_cycles = MCU_MMIO(MCU_REG_CP_CTX_PREEMPT_CYCLES);
@@ -889,6 +959,16 @@ static void sched_tick(void)
             sched_last_preempt_saved_wg = q->preempt_saved_wg;
             sched_last_preempt_cycles = q->preempt_cycles;
             sched_last_preempt_status = q->preempt_status;
+            q->preempt_requested = 0u;
+            q->slice_active = 0u;
+            if (q->auto_requeue) {
+                q->state = MCU_QUEUE_READY;
+                q->resume_pending = 1u;
+                q->auto_requeue = 0u;
+            } else {
+                q->state = MCU_QUEUE_PAUSED;
+                q->resume_pending = 0u;
+            }
             if (sched_active_q == qid)
                 sched_active_q = CP_CTX_NONE;
             changed = 1u;
@@ -897,6 +977,9 @@ static void sched_tick(void)
                    queue_fence_reached(q, ack_lo, ack_hi)) {
             q->state = MCU_QUEUE_DONE;
             q->resume_pending = 0u;
+            q->preempt_requested = 0u;
+            q->auto_requeue = 0u;
+            q->slice_active = 0u;
             sched_completions++;
             sched_last_done_q = qid;
             MCU_MMIO(MCU_REG_CP_ENABLE) = 0;
@@ -907,6 +990,61 @@ static void sched_tick(void)
             if (sched_active_q == qid)
                 sched_active_q = CP_CTX_NONE;
             changed = 1u;
+        } else if ((st & CP_STATUS_BUSY) == 0u &&
+                   q->preempt_requested != 0u &&
+                   (pst & 0x0cu) != 0u) {
+            /* Command-boundary fallback: DRAW and other commands without a
+             * mid-command boundary finish the current command, preserve the
+             * next ring head, and report deferred/unsupported status. */
+            q->preempt_status = pst & 0xffu;
+            q->preempt_saved_wg = 0u;
+            q->preempt_cycles = MCU_MMIO(MCU_REG_CP_CTX_PREEMPT_CYCLES);
+            sched_preempt_deferred++;
+            sched_preemptions++;
+            sched_last_preempt_q = qid;
+            sched_last_preempt_saved_wg = 0u;
+            sched_last_preempt_cycles = q->preempt_cycles;
+            sched_last_preempt_status = q->preempt_status;
+            q->slice_active = 0u;
+            q->preempt_requested = 0u;
+            if (q->auto_requeue) {
+                q->state = MCU_QUEUE_READY;
+                q->resume_pending = 1u;
+                q->auto_requeue = 0u;
+            } else {
+                q->state = MCU_QUEUE_PAUSED;
+                q->resume_pending = 0u;
+            }
+            if (sched_active_q == qid)
+                sched_active_q = CP_CTX_NONE;
+            changed = 1u;
+        } else if (sched_quantum != 0u && q->preempt_requested == 0u) {
+            u32 now = MCU_MMIO(MCU_REG_CYCLE_COUNT);
+            if (!q->slice_active) {
+                q->slice_start = now;
+                q->slice_active = 1u;
+                sched_slices++;
+                changed = 1u;
+            }
+            u32 peer = (u32)sched_competing_ready(qid);
+            u32 elapsed = now - q->slice_start;
+            int trigger = (peer == 2u);
+            if (peer == 1u && elapsed >= sched_quantum) {
+                trigger = 1;
+                sched_quantum_expiries++;
+                changed = 1u;
+            } else if (peer == 0u && elapsed >= sched_quantum) {
+                q->slice_start = now;
+            }
+            if (trigger) {
+                q->preempt_requested = 1u;
+                q->auto_requeue = 1u;
+                sched_slice_cycles = elapsed;
+                if (elapsed > sched_max_slice_cycles)
+                    sched_max_slice_cycles = elapsed;
+                MCU_MMIO(MCU_REG_CP_CTX_PREEMPT) = 1u;
+                changed = 1u;
+            }
         }
     }
     changed |= (u32)sched_dispatch();
@@ -924,6 +1062,63 @@ static int sched_work_pending(void)
             return 1;
     }
     return 0;
+}
+
+static void doorbell_publish_last(u32 qid, u32 reason, u32 owner, u32 engine)
+{
+    db_last = (qid & 0xfu) | ((reason & 0xfu) << 4) |
+              ((owner & 0xffu) << 8) | ((engine & 0x3u) << 16);
+}
+
+/* Service host/user-mode doorbell MMIO writes latched by the RTL. Each
+ * pending queue bit carries the owner token and expected engine class. */
+static void doorbell_service(void)
+{
+    u32 pending = MCU_MMIO(MCU_REG_DOORBELL_PENDING);
+    if (pending == 0u)
+        return;
+    u32 ack_mask = 0u;
+    for (u32 bit = 0u; bit < 9u; bit++) {
+        u32 mask = 1u << bit;
+        if ((pending & mask) == 0u)
+            continue;
+        MCU_MMIO(MCU_REG_DOORBELL_SEL) = bit;
+        u32 info = MCU_MMIO(MCU_REG_DOORBELL_INFO);
+        u32 owner = info & 0xffu;
+        u32 engine = (info >> 8) & 3u;
+        u32 malformed = (info >> 10) & 1u;
+        u32 reason = MCU_DB_REASON_OK;
+        if (malformed || bit >= NUM_QUEUES) {
+            db_faults++;
+            reason = MCU_DB_REASON_BAD_BITS;
+        } else {
+            struct hw_queue *q = &queues[bit];
+            if (q->state == MCU_QUEUE_EMPTY)
+                reason = MCU_DB_REASON_EMPTY;
+            else if (!q->enabled)
+                reason = MCU_DB_REASON_DISABLED;
+            else if (q->owner != owner)
+                reason = MCU_DB_REASON_OWNER;
+            else if (engine > MCU_QUEUE_ENGINE_COMPUTE ||
+                     q->engine != engine)
+                reason = MCU_DB_REASON_ENGINE;
+            else if (q->state != MCU_QUEUE_CONFIGURED)
+                reason = MCU_DB_REASON_STATE;
+            if (reason == MCU_DB_REASON_OK) {
+                q->state = MCU_QUEUE_READY;
+                sched_submits++;
+                db_accepted++;
+            } else {
+                db_invalid++;
+            }
+        }
+        doorbell_publish_last(bit, reason, owner, engine);
+        ack_mask |= mask;
+    }
+    /* Publish the updated queue/evidence state before clearing the RTL
+     * pending bits so a host that sees pending==0 also sees the result. */
+    sched_publish();
+    MCU_MMIO(MCU_REG_DOORBELL_ACK) = ack_mask;
 }
 
 static int queue_size_ok(u32 size)
@@ -1123,6 +1318,10 @@ static u32 queue_desc_apply(u32 arg, u32 *qerr)
     q->irq_latched = 0u;
     q->engine = engine;
     q->enabled = 1u;
+    q->slice_start = 0u;
+    q->slice_active = 0u;
+    q->auto_requeue = 0u;
+    q->preempt_requested = 0u;
     *qerr = 0u;
     return 0;
 }
@@ -1168,6 +1367,8 @@ static void sched_cmd_preempt(u32 arg)
         respond(QERR_STATE, 1);
         return;
     }
+    q->preempt_requested = 1u;
+    q->auto_requeue = 0u;
     select_ctx(q->cp_ctx);
     MCU_MMIO(MCU_REG_CP_CTX_PREEMPT) = 1;
     respond(id, 0);
@@ -1239,6 +1440,10 @@ static void sched_cmd_reset(u32 arg)
     q->irq_latched = 0u;
     q->engine = MCU_QUEUE_ENGINE_SHARED;
     q->enabled = 1u;
+    q->slice_start = 0u;
+    q->slice_active = 0u;
+    q->auto_requeue = 0u;
+    q->preempt_requested = 0u;
     sched_publish();
     respond(0u, 0);
 }
@@ -1306,6 +1511,13 @@ static void sched_cmd_mode(u32 arg)
     respond(sched_enabled, 0);
 }
 
+static void sched_cmd_quantum(u32 arg)
+{
+    sched_quantum = arg;
+    sched_publish();
+    respond(sched_quantum, 0);
+}
+
 static void handle_sched_command(u32 op, u32 arg)
 {
     switch (op) {
@@ -1332,6 +1544,9 @@ static void handle_sched_command(u32 op, u32 arg)
         break;
     case MCU_CMD_SCHED_RESUME:
         sched_cmd_resume(arg);
+        break;
+    case MCU_CMD_SCHED_QUANTUM:
+        sched_cmd_quantum(arg);
         break;
     default:
         respond(0xdead0000u | op, 1);
@@ -1600,6 +1815,8 @@ static void kcmd_poll(void)
                     kcmd_fault_set(KCMD_ERR_STATE, op, qid, off);
                     break;
                 }
+                q->preempt_requested = 1u;
+                q->auto_requeue = 0u;
                 select_ctx(q->cp_ctx);
                 MCU_MMIO(MCU_REG_CP_CTX_PREEMPT) = 1u;
             } else if (op == KCMD_OP_QUEUE_RESET) {
@@ -1643,6 +1860,10 @@ static void kcmd_poll(void)
                 q->irq_latched = 0u;
                 q->engine = MCU_QUEUE_ENGINE_SHARED;
                 q->enabled = 1u;
+                q->slice_start = 0u;
+                q->slice_active = 0u;
+                q->auto_requeue = 0u;
+                q->preempt_requested = 0u;
                 sched_publish();
             } else { /* KCMD_OP_QUEUE_QUERY */
                 if (phi != 0u || (plo != 0u &&
@@ -2012,8 +2233,10 @@ int main(void)
         u32 cpbusy = MCU_MMIO(MCU_REG_CP_STATUS) & CP_STATUS_BUSY;
         u32 sched_busy = (u32)sched_work_pending();
         u32 kcmd_work = kcmd_pending_work();
+        u32 db_work = MCU_MMIO(MCU_REG_DOORBELL_PENDING);
 
-        if ((ctl & 1u) || preempt || cpirq || cpbusy || sched_busy || kcmd_work) {
+        if ((ctl & 1u) || preempt || cpirq || cpbusy || sched_busy ||
+            kcmd_work || db_work) {
             quiet = 0;
             /* A polled wake: the RTL counted the event, now leave idle. */
             if ((MCU_MMIO(MCU_REG_PWR_CTL) & 1u) &&
@@ -2024,6 +2247,7 @@ int main(void)
              * queue completion/preemption before draining sticky CP IRQ
              * status so the scheduler observes the fence event. */
             kcmd_poll();
+            doorbell_service();
             if (sched_enabled)
                 sched_tick();
             if (irq_mode) {
@@ -2050,6 +2274,7 @@ int main(void)
                 MCU_MMIO(MCU_REG_MBOX_IN_ACK) = 1;
                 handle_command(ctl);
                 kcmd_poll();
+                doorbell_service();
                 if (sched_enabled)
                     sched_tick();
             }
@@ -2078,6 +2303,8 @@ int main(void)
                     if (MCU_MMIO(MCU_REG_IRQ_STATUS) & IRQ_STATUS_CP)
                         break;
                     if (!(MCU_MMIO(MCU_REG_PWR_CTL) & 1u))
+                        break;
+                    if (MCU_MMIO(MCU_REG_DOORBELL_PENDING) != 0u)
                         break;
                     if (sched_work_pending() || kcmd_pending_work())
                         break;

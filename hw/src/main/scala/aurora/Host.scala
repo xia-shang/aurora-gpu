@@ -693,6 +693,27 @@ object HostRegs {
   val KCMD_RING_SIZE = 0x1738        // RO configured ring size bytes
   val KCMD_LAST_QID = 0x173c         // RO [7:0] qid, [15:8] opcode of last processed cmd
   val KCMD_END = 0x1740
+  // A2b time-slice quantum and host/user-mode doorbell window
+  // (0x1760..0x178f), in the free tail after CP_CTX_ENGINE and before the
+  // primitive-assembler window at 0x2000. The scheduler quantum and evidence
+  // counters are firmware-owned host read-only mirrors; DOORBELL_PENDING is
+  // the RTL-latched service mask and DOORBELL_RING is the host write trigger.
+  val A2B_BASE = 0x1760
+  val A2B_SCHED_QUANTUM = 0x1760       // RO configured quantum cycles (0 = off)
+  val A2B_SCHED_SLICES = 0x1764        // RO time-slice dispatch/resume events
+  val A2B_SCHED_QUANTUM_EXPIRIES = 0x1768 // RO quantum expiry decisions
+  val A2B_SCHED_SLICE_CYCLES = 0x176c  // RO measured cycles of the last slice
+  val A2B_SCHED_MAX_SLICE_CYCLES = 0x1770 // RO worst measured slice cycles
+  val A2B_SCHED_PREEMPT_DEFERRED = 0x1774 // RO command-boundary fallback pauses
+  val A2B_DOORBELL_ACCEPTED = 0x1778   // RO accepted host doorbell requests
+  val A2B_DOORBELL_INVALID = 0x177c    // RO validation-rejected doorbells
+  val A2B_DOORBELL_FAULTS = 0x1780     // RO malformed host doorbell faults
+  val A2B_DOORBELL_LAST = 0x1784       // RO [3:0] qid, [7:4] reason,
+                                       //    [15:8] owner, [17:16] engine
+  val A2B_DOORBELL_PENDING = 0x1788    // RO RTL-latched pending bitmask
+  val A2B_DOORBELL_RING = 0x178c       // W [7:0] queue bitmask, [9:8] engine,
+                                       //   [23:16] owner token
+  val A2B_END = 0x1790
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The
   // per-slice slots at 0x1460 also expose words 5..7 (busy cycles, peak

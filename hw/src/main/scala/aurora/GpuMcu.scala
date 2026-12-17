@@ -135,6 +135,22 @@ object McuMmio {
   val KCMD_RING_BASE = 0x174         // RW configured ring base low
   val KCMD_RING_SIZE = 0x178         // RW configured ring size
   val KCMD_LAST_QID = 0x17c          // RW last qid/opcode
+  // A2b host/user doorbell service and time-slice quantum evidence mirrors.
+  val CYCLE_COUNT = 0x180                // RO free-running MCU clock cycles
+  val DOORBELL_PENDING = 0x184           // RO pending bitmask (queues 0..7, bit8 malformed)
+  val DOORBELL_SEL = 0x188               // RW doorbell info selector (0..8)
+  val DOORBELL_INFO = 0x18c              // RO [7:0] owner, [9:8] engine, [10] malformed
+  val DOORBELL_ACK = 0x190               // W1P clear pending bitmask
+  val A2B_SCHED_QUANTUM = 0x194          // RW configured quantum cycles mirror
+  val A2B_SCHED_SLICES = 0x198           // RW time-slice events mirror
+  val A2B_SCHED_QUANTUM_EXPIRIES = 0x19c // RW quantum expiries mirror
+  val A2B_SCHED_SLICE_CYCLES = 0x1a0     // RW last slice cycles mirror
+  val A2B_SCHED_MAX_SLICE_CYCLES = 0x1a4 // RW max slice cycles mirror
+  val A2B_SCHED_PREEMPT_DEFERRED = 0x1a8 // RW command-boundary fallback mirror
+  val A2B_DOORBELL_ACCEPTED = 0x1ac      // RW accepted doorbells mirror
+  val A2B_DOORBELL_INVALID = 0x1b0       // RW invalid doorbells mirror
+  val A2B_DOORBELL_FAULTS = 0x1b4        // RW malformed doorbell faults mirror
+  val A2B_DOORBELL_LAST = 0x1b8          // RW last doorbell result mirror
 }
 
 /** GPU firmware/front-end processor subsystem.
@@ -273,6 +289,23 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val kcmdRingBase = RegInit(0.U(32.W))
   val kcmdRingSize = RegInit(0.U(32.W))
   val kcmdLastQid = RegInit(0.U(32.W))
+  // A2b scheduler quantum/doorbell evidence mirrors and RTL doorbell latch.
+  val mcuCycleCount = RegInit(0.U(32.W))
+  val dbPending = RegInit(0.U(9.W))
+  val dbSel = RegInit(0.U(4.W))
+  val dbOwner = RegInit(VecInit(Seq.fill(16)(0.U(8.W))))
+  val dbEngine = RegInit(VecInit(Seq.fill(16)(0.U(2.W))))
+  val dbMalformed = RegInit(VecInit(Seq.fill(16)(false.B)))
+  val a2bSchedQuantum = RegInit(0.U(32.W))
+  val a2bSchedSlices = RegInit(0.U(32.W))
+  val a2bSchedQuantumExpiries = RegInit(0.U(32.W))
+  val a2bSchedSliceCycles = RegInit(0.U(32.W))
+  val a2bSchedMaxSliceCycles = RegInit(0.U(32.W))
+  val a2bSchedPreemptDeferred = RegInit(0.U(32.W))
+  val a2bDoorbellAccepted = RegInit(0.U(32.W))
+  val a2bDoorbellInvalid = RegInit(0.U(32.W))
+  val a2bDoorbellFaults = RegInit(0.U(32.W))
+  val a2bDoorbellLast = RegInit(0.U(32.W))
 
   // The host drives RAM_WE while the core is held in reset; the MCU owns the
   // RAM while running.  This wire is asserted by the host write decode below.
@@ -351,6 +384,8 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.host.addr < HostRegs.MCU_SCHED_END.U(16.W)
   val hostKcmdSel = io.host.addr >= HostRegs.KCMD_BASE.U(16.W) &&
     io.host.addr < HostRegs.KCMD_END.U(16.W)
+  val hostA2bSel = io.host.addr >= HostRegs.A2B_BASE.U(16.W) &&
+    io.host.addr < HostRegs.A2B_END.U(16.W)
 
   val idleState = Mux(!fwIdle, 0.U(4.W),
     Mux(wakePending, 2.U(4.W), 1.U(4.W)))
@@ -442,6 +477,22 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       HostRegs.KCMD_LAST_QID.U(16.W) -> kcmdLastQid
     ))
   }
+  when(hostA2bSel) {
+    hostRdata := MuxLookup(io.host.addr, 0.U(32.W))(Seq(
+      HostRegs.A2B_SCHED_QUANTUM.U(16.W) -> a2bSchedQuantum,
+      HostRegs.A2B_SCHED_SLICES.U(16.W) -> a2bSchedSlices,
+      HostRegs.A2B_SCHED_QUANTUM_EXPIRIES.U(16.W) -> a2bSchedQuantumExpiries,
+      HostRegs.A2B_SCHED_SLICE_CYCLES.U(16.W) -> a2bSchedSliceCycles,
+      HostRegs.A2B_SCHED_MAX_SLICE_CYCLES.U(16.W) -> a2bSchedMaxSliceCycles,
+      HostRegs.A2B_SCHED_PREEMPT_DEFERRED.U(16.W) -> a2bSchedPreemptDeferred,
+      HostRegs.A2B_DOORBELL_ACCEPTED.U(16.W) -> a2bDoorbellAccepted,
+      HostRegs.A2B_DOORBELL_INVALID.U(16.W) -> a2bDoorbellInvalid,
+      HostRegs.A2B_DOORBELL_FAULTS.U(16.W) -> a2bDoorbellFaults,
+      HostRegs.A2B_DOORBELL_LAST.U(16.W) -> a2bDoorbellLast,
+      HostRegs.A2B_DOORBELL_PENDING.U(16.W) -> Cat(0.U(23.W), dbPending),
+      HostRegs.A2B_DOORBELL_RING.U(16.W) -> 0.U(32.W)
+    ))
+  }
   io.host.rdata := hostRdata
   io.host.ready := true.B
 
@@ -505,6 +556,16 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
           kcmdRingBase := 0.U
           kcmdRingSize := 0.U
           kcmdLastQid := 0.U
+          a2bSchedQuantum := 0.U
+          a2bSchedSlices := 0.U
+          a2bSchedQuantumExpiries := 0.U
+          a2bSchedSliceCycles := 0.U
+          a2bSchedMaxSliceCycles := 0.U
+          a2bSchedPreemptDeferred := 0.U
+          a2bDoorbellAccepted := 0.U
+          a2bDoorbellInvalid := 0.U
+          a2bDoorbellFaults := 0.U
+          a2bDoorbellLast := 0.U
         }
         when(io.host.wdata(2)) { trapSeen := false.B }
         cpOwner := io.host.wdata(3)
@@ -562,7 +623,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val memAddr = core.io.mem_addr
   val memValid = core.io.mem_valid
   val isLocal = memAddr < ramBytesU
-  val isMmio = memAddr >= 0x4000.U(32.W) && memAddr < 0x4180.U(32.W)
+  val isMmio = memAddr >= 0x4000.U(32.W) && memAddr < 0x4200.U(32.W)
   val isExt = memAddr >= "h80000000".U(32.W)
   val isUnknown = !isLocal && !isMmio && !isExt
 
@@ -681,7 +742,23 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     McuMmio.SCHED_CP_IRQS.U(9.W) -> schedCpIrqs,
     McuMmio.SCHED_LAST_FAULT.U(9.W) -> schedLastFault,
     McuMmio.SCHED_PREEMPT_INFO.U(9.W) -> schedPreemptInfo,
-    McuMmio.SCHED_PREEMPT_CYCLES.U(9.W) -> schedPreemptCycles
+    McuMmio.SCHED_PREEMPT_CYCLES.U(9.W) -> schedPreemptCycles,
+    McuMmio.CYCLE_COUNT.U(9.W) -> mcuCycleCount,
+    McuMmio.DOORBELL_PENDING.U(9.W) -> Cat(0.U(23.W), dbPending),
+    McuMmio.DOORBELL_SEL.U(9.W) -> Cat(0.U(28.W), dbSel),
+    McuMmio.DOORBELL_INFO.U(9.W) ->
+      Cat(0.U(21.W), dbMalformed(dbSel), dbEngine(dbSel), dbOwner(dbSel)),
+    McuMmio.DOORBELL_ACK.U(9.W) -> 0.U(32.W),
+    McuMmio.A2B_SCHED_QUANTUM.U(9.W) -> a2bSchedQuantum,
+    McuMmio.A2B_SCHED_SLICES.U(9.W) -> a2bSchedSlices,
+    McuMmio.A2B_SCHED_QUANTUM_EXPIRIES.U(9.W) -> a2bSchedQuantumExpiries,
+    McuMmio.A2B_SCHED_SLICE_CYCLES.U(9.W) -> a2bSchedSliceCycles,
+    McuMmio.A2B_SCHED_MAX_SLICE_CYCLES.U(9.W) -> a2bSchedMaxSliceCycles,
+    McuMmio.A2B_SCHED_PREEMPT_DEFERRED.U(9.W) -> a2bSchedPreemptDeferred,
+    McuMmio.A2B_DOORBELL_ACCEPTED.U(9.W) -> a2bDoorbellAccepted,
+    McuMmio.A2B_DOORBELL_INVALID.U(9.W) -> a2bDoorbellInvalid,
+    McuMmio.A2B_DOORBELL_FAULTS.U(9.W) -> a2bDoorbellFaults,
+    McuMmio.A2B_DOORBELL_LAST.U(9.W) -> a2bDoorbellLast
   ))
 
   when(memValid && isMmio && (core.io.mem_wstrb =/= 0.U) && !core.io.mem_instr) {
@@ -866,14 +943,74 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       is(McuMmio.SCHED_LAST_FAULT.U(9.W)) { schedLastFault := core.io.mem_wdata }
       is(McuMmio.SCHED_PREEMPT_INFO.U(9.W)) { schedPreemptInfo := core.io.mem_wdata }
       is(McuMmio.SCHED_PREEMPT_CYCLES.U(9.W)) { schedPreemptCycles := core.io.mem_wdata }
+      is(McuMmio.DOORBELL_SEL.U(9.W)) {
+        when(core.io.mem_wdata(3, 0) <= 8.U) { dbSel := core.io.mem_wdata(3, 0) }
+      }
+      is(McuMmio.DOORBELL_ACK.U(9.W)) { /* W1P clear handled below */ }
+      is(McuMmio.A2B_SCHED_QUANTUM.U(9.W)) { a2bSchedQuantum := core.io.mem_wdata }
+      is(McuMmio.A2B_SCHED_SLICES.U(9.W)) { a2bSchedSlices := core.io.mem_wdata }
+      is(McuMmio.A2B_SCHED_QUANTUM_EXPIRIES.U(9.W)) {
+        a2bSchedQuantumExpiries := core.io.mem_wdata
+      }
+      is(McuMmio.A2B_SCHED_SLICE_CYCLES.U(9.W)) { a2bSchedSliceCycles := core.io.mem_wdata }
+      is(McuMmio.A2B_SCHED_MAX_SLICE_CYCLES.U(9.W)) {
+        a2bSchedMaxSliceCycles := core.io.mem_wdata
+      }
+      is(McuMmio.A2B_SCHED_PREEMPT_DEFERRED.U(9.W)) {
+        a2bSchedPreemptDeferred := core.io.mem_wdata
+      }
+      is(McuMmio.A2B_DOORBELL_ACCEPTED.U(9.W)) { a2bDoorbellAccepted := core.io.mem_wdata }
+      is(McuMmio.A2B_DOORBELL_INVALID.U(9.W)) { a2bDoorbellInvalid := core.io.mem_wdata }
+      is(McuMmio.A2B_DOORBELL_FAULTS.U(9.W)) { a2bDoorbellFaults := core.io.mem_wdata }
+      is(McuMmio.A2B_DOORBELL_LAST.U(9.W)) { a2bDoorbellLast := core.io.mem_wdata }
     }
+  }
+
+  // ------------------------------------------ A2b host doorbell latch and tick
+  mcuCycleCount := mcuCycleCount + 1.U
+  val resetMcuPulse = io.host.valid && io.host.write && hostSel &&
+    io.host.addr === HostRegs.MCU_CTL.U(16.W) && io.host.wdata(1)
+  val dbHostWr = io.host.valid && io.host.write && hostA2bSel &&
+    io.host.addr === HostRegs.A2B_DOORBELL_RING.U(16.W)
+  val dbHostQmask = io.host.wdata(7, 0)
+  val dbHostEngine = io.host.wdata(9, 8)
+  val dbHostOwner = io.host.wdata(23, 16)
+  val dbHostReserved = io.host.wdata(31, 24).orR ||
+    io.host.wdata(15, 10).orR
+  val dbAckPulse = memValid && isMmio && (core.io.mem_wstrb =/= 0.U) &&
+    !core.io.mem_instr && mmioOff === McuMmio.DOORBELL_ACK.U(9.W)
+  val dbAckMask = Mux(dbAckPulse, core.io.mem_wdata(8, 0), 0.U(9.W))
+  val dbSetMask = WireDefault(0.U(9.W))
+  when(dbHostWr) {
+    when(dbHostQmask === 0.U) {
+      dbSetMask := (1.U(9.W) << 8)
+      dbOwner(8) := dbHostOwner
+      dbEngine(8) := dbHostEngine
+      dbMalformed(8) := true.B
+    }.otherwise {
+      dbSetMask := Cat(0.U(1.W), dbHostQmask)
+      for (i <- 0 until 8) {
+        when(dbHostQmask(i)) {
+          dbOwner(i) := dbHostOwner
+          dbEngine(i) := dbHostEngine
+          dbMalformed(i) := dbHostReserved
+        }
+      }
+    }
+  }
+  when(resetMcuPulse) {
+    dbPending := 0.U
+    dbSel := 0.U
+  }.otherwise {
+    dbPending := (dbPending & ~dbAckMask) | dbSetMask
   }
 
   // G7.4 functional idle/clock-gating counters. Firmware declares idle through
   // PWR_STATE; a mailbox command (including DOORBELL), host preemption or a CP
   // IRQ is a wake event. `wakeCycleCount` measures from first event to the
   // firmware clearing PWR_STATE, so the host can see a real wake latency.
-  val wakeEvent = mboxInValid || preemptReq || cpIrqPending
+  val wakeEvent = mboxInValid || preemptReq || cpIrqPending ||
+    dbPending.orR
   when(fwIdle) {
     idleCycles := idleCycles + 1.U
     when(wakeEvent) {
