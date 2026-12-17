@@ -766,6 +766,8 @@ VkPhysicalDevice_T* physical_device() {
         l.maxDrawIndexedIndexValue = 0xFFFFFFFFu;
         l.maxDrawIndirectCount = kMaxDrawIndirectCount;
         l.maxSamplerLodBias = 8.0f;
+        // Bounded major-axis anisotropy: the TMU supports 1/2/4 taps and the
+        // TEX.GRAD derivative ratio selects the actual count up to this cap.
         l.maxSamplerAnisotropy = 4.0f;
         l.maxViewportDimensions[0] = 4096;
         l.maxViewportDimensions[1] = 4096;
@@ -9968,6 +9970,9 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
     uint32_t max_aniso = 1;
     if (pCreateInfo->anisotropyEnable != VK_FALSE) {
         const float a = pCreateInfo->maxAnisotropy;
+        // Reject NaN/inf and ratios outside the advertised [1, 4] bound, then
+        // quantize to the bounded 1/2/4 sampler maximum encoded in descriptor
+        // flags bits 4..5 (TEX.GRAD selects a ratio-tier tap count <= this).
         if (!(a >= 1.0f && a <= 4.0f)) {
             ICD_ERROR("vkCreateSampler: maxAnisotropy %.3f is outside the "
                       "[1, 4] bound",
