@@ -99,6 +99,7 @@ struct RingCfg {
   uint64_t ptSatp = 0;
   uint32_t ptVmid = 0;
   uint32_t packetMode = 0;
+  uint32_t engine = 0;
 };
 
 struct LaunchRec {
@@ -352,6 +353,7 @@ static void driveInputs() {
       dut->io_rings_0_ptSatp = c.ptSatp;
       dut->io_rings_0_ptVmid = c.ptVmid;
       dut->io_rings_0_packetMode = c.packetMode;
+      dut->io_rings_0_engine = c.engine;
       break;
     case 1:
       dut->io_rings_1_enable = c.enable;
@@ -370,6 +372,7 @@ static void driveInputs() {
       dut->io_rings_1_ptSatp = c.ptSatp;
       dut->io_rings_1_ptVmid = c.ptVmid;
       dut->io_rings_1_packetMode = c.packetMode;
+      dut->io_rings_1_engine = c.engine;
       break;
     case 2:
       dut->io_rings_2_enable = c.enable;
@@ -388,6 +391,7 @@ static void driveInputs() {
       dut->io_rings_2_ptSatp = c.ptSatp;
       dut->io_rings_2_ptVmid = c.ptVmid;
       dut->io_rings_2_packetMode = c.packetMode;
+      dut->io_rings_2_engine = c.engine;
       break;
     default:
       dut->io_rings_3_enable = c.enable;
@@ -406,6 +410,7 @@ static void driveInputs() {
       dut->io_rings_3_ptSatp = c.ptSatp;
       dut->io_rings_3_ptVmid = c.ptVmid;
       dut->io_rings_3_packetMode = c.packetMode;
+      dut->io_rings_3_engine = c.engine;
       break;
     }
   }
@@ -862,7 +867,7 @@ int main(int argc, char **argv) {
   // Check the A1b capability outputs before packet traffic.
   check(dut->io_pktCap_version == 1 && dut->io_pktCap_headerType == 3 &&
             dut->io_pktCap_maxPayloadDwords == 16 &&
-            dut->io_pktCap_opcodeBitmap == 0x1fe7u,
+            dut->io_pktCap_opcodeBitmap == 0x3fe7u,
         "packet capability/version/opcode bitmap");
   check(dut->io_pktStats_packets == 0 && dut->io_pktStats_payloadDwords == 0 &&
             dut->io_pktStats_faults == 0,

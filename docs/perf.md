@@ -707,7 +707,7 @@ selected context's live conditional state.
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x1640` | `CP_PKT_CAP` | RO | capability/version: `[7:0]` version 1, `[11:8]` header type 3, `[19:12]` max payload dwords 16 (`0x00010301`) |
-| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet opcode bitmap `0x1fe7` (NOP/DISPATCH/DRAW/FENCE/WAIT/TIMESTAMP/WRITE_REG/QUERY_BEGIN/QUERY_END/COND_BEGIN/COND_END) |
+| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet opcode bitmap `0x3fe7` (NOP/DISPATCH/DRAW/FENCE/WAIT/TIMESTAMP/WRITE_REG/QUERY_BEGIN/QUERY_END/COND_BEGIN/COND_END/WAIT_OTHER) |
 | `0x1648` | `CP_CTX_RING_MODE` | RW | selected context framing: bit0 0 = legacy ring (reset default), 1 = packet stream |
 | `0x164c` | `CP_PKT_PACKETS` | RO | decoded packet commands (header+payload accepted into decode) |
 | `0x1650` | `CP_PKT_PAYLOAD_DWORDS` | RO | payload dwords consumed by decoded packets |
@@ -773,6 +773,61 @@ edges. Doorbell-to-completion wall cycles can be measured by the host/sim
 around the doorbell/query sequence, while `MCU_SCHED_PREEMPT_CYCLES` records
 the CP's request-to-pause drain in CP cycles (bounded by one workgroup for a
 compute DISPATCH; G7.7 evidence).
+
+### 3.10 Command-processor queue-engine evidence window (`0x16e0..0x1704`, A1c)
+
+The A1c CP window exposes the two engine classes (graphics = shared/legacy 0
+plus dedicated graphics 1; compute = dedicated compute 2) and the fair
+command-boundary arbiter over the shared single-`DrawEngine` execution path.
+Counters are free-running since block reset and are not cleared by
+`PERF_CTL.clear`. `CP_CTX_ENGINE` at `0x1740` (selected by `CP_CTX_SEL`) holds
+the per-context class (`0` shared/legacy reset default, `1` graphics, `2`
+compute, `3` reserved faults `0x56`).
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1740` | `CP_CTX_ENGINE` | RW | selected context engine class: 0 shared/legacy, 1 graphics, 2 compute |
+| `0x16e0` | `CP_ENG_STATE` | RO | bit0 graphics runnable, bit1 compute runnable, bit2 active command is compute; `[15:8]` graphics pending context mask, `[23:16]` compute pending context mask |
+| `0x16e4` | `CP_ENG_GFX_RETIRED` | RO | graphics-class commands retired |
+| `0x16e8` | `CP_ENG_CMP_RETIRED` | RO | compute-class commands retired |
+| `0x16ec` | `CP_ENG_GFX_PENDING_CYCLES` | RO | cycles with a runnable graphics-class context |
+| `0x16f0` | `CP_ENG_CMP_PENDING_CYCLES` | RO | cycles with a runnable compute-class context |
+| `0x16f4` | `CP_ENG_BOTH_PENDING_CYCLES` | RO | cycles both engine classes had runnable work |
+| `0x16f8` | `CP_ENG_SWITCHES` | RO | arbitration switches between engine classes at command boundaries |
+| `0x16fc` | `CP_ENG_SERIAL_CYCLES` | RO | cycles the active engine blocked a pending command of the other class on the shared execution resource |
+| `0x1700` | `CP_ENG_GFX_FAULTS` | RO | graphics-class context faults |
+| `0x1704` | `CP_ENG_CMP_FAULTS` | RO | compute-class context faults |
+
+`tests/test_host_regs.py` checks this window is disjoint from the earlier
+CP/L2/MCU/L1 windows and that `sim/main.cpp` mirrors every offset. These are
+event/occupancy counters, not a calibrated throughput model; the A1c RTL
+system test (`tests/run_a1c_engine_sim.py`) proves independent pending, head
+and fence progress while documenting that execution still serializes on the
+shared `DrawEngine`/raster/ROP path. In that run (`cycles=17871` total) the evidence shows
+`both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` with
+real triangle DRAW and vecadd completion in both submission orders.
+
+### 3.11 Kernel command-interface ring evidence window (`0x1710..0x173f`, A1c)
+
+Firmware-owned, host read-only mirrors of the A1c control ring (configured
+through MCU mailbox service opcodes `0x70..0x73` over the A2 queue table).
+They reset with MCU reset, are not part of `PERF_CTL.clear`, and sit in the
+free tail after the CP queue-engine window.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1710` | `KCMD_STATE` | RO | bit0 configured, bit1 pending (`head != tail`), bit2 fault latched, `[7:4]` active-engine mask (bit0 shared, bit1 graphics, bit2 compute), `[15:8]` active queue mask |
+| `0x1714` | `KCMD_HEAD` | RO | control ring consumer byte offset |
+| `0x1718` | `KCMD_TAIL` | RO | host-committed control ring producer tail |
+| `0x171c` | `KCMD_DOORBELLS` | RO | accepted control-ring doorbells |
+| `0x1720` | `KCMD_CMDS` | RO | control records processed |
+| `0x1724` | `KCMD_FAULTS` | RO | control-record faults latched |
+| `0x1728` | `KCMD_LAST_FAULT` | RO | `[7:0]` last fault code, `[15:8]` last processed opcode, `[23:16]` last processed queue id |
+| `0x172c` | `KCMD_FAULT_OFF` | RO | ring offset of the last faulted control record |
+| `0x1730` | `KCMD_ENGINE_ACTIVE` | RO | active queue mask per engine: `[7:0]` shared, `[15:8]` graphics, `[23:16]` compute |
+| `0x1734` | `KCMD_RING_BASE` | RO | configured control ring base low 32 bits |
+| `0x1738` | `KCMD_RING_SIZE` | RO | configured control ring size in bytes |
+| `0x173c` | `KCMD_LAST_QID` | RO | `[7:0]` last processed queue id, `[15:8]` last processed opcode |
 
 ## 4. Commands
 

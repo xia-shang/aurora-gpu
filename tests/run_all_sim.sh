@@ -268,6 +268,7 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "preempt-rtl" "fast" python3 tests/run_preempt_sim.py --sim "$SIM"
   run_step "cpvm-rtl" "fast" python3 tests/run_cpvm_sim.py --sim "$SIM"
   run_step "packet-rtl" "fast" python3 tests/run_packet_sim.py --sim "$SIM"
+  run_step "a1c-engines-rtl" "fast" python3 tests/run_a1c_engine_sim.py --sim "$SIM"
   run_step "mmu-unit" "fast" python3 tests/mmu/run_mmu.py
   run_step "rop-unit" "fast" python3 tests/rop/run_rop.py
   run_step "iommu-unit" "fast" python3 tests/iommu/run_iommu.py

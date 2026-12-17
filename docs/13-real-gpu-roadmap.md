@@ -143,7 +143,7 @@ names the shortcut, the production technique, and the tradeoff.
 | gem5 | Functional interpreter + analytical timing, atomic DMA, fixed adders | Functional → timing → cycle-level calibrated model; timing DMA, MSHRs/queues, cache models, DRAM model; stats and calibration against RTL | The current model can validate semantics, not performance. A calibrated model needs a microbenchmark suite, RTL traces and a maintained error budget |
 | RTL verification | Verilator system tests, a few module benches, Python models | UVM/constrained-random for blocks, formal for MMU/coherence/arbiters, random ISA differential RTL-vs-emulator, functional coverage, assertion-based verification | System tests alone cannot find corner-case bugs in caches/coherence/preemption. UVM/formal is a large but unavoidable investment |
 | Performance | Functional counters and an analyzer | PMU-style counters (issue, stalls, occupancy, sectors, DRAM bytes, queue depth), reproducible workloads, roofline-style analysis with stated assumptions | Counters without workloads are decoration. Never publish a FLOPS/bandwidth number without the workload, configuration and measurement method |
-| Vulkan | Compute + headless graphics subset; 93 CTest entries (51 skip without `aurora_sim`/`DEQP_VK_BIN`); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
+| Vulkan | Compute + headless graphics subset; 94 CTest entries (52 skip without `aurora_sim`/`DEQP_VK_BIN`); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
 | Driver/OS | User-space `libaurora` with mock/simulator backend; no ioctl | User-space driver + kernel shim for contexts/VM/queues/fences; SoC/UMA memory management; no PCIe/DRM for the SoC target | Without a kernel interface there are no real contexts, no isolation, and no multi-process |
 
 ## 3. Technique selection
@@ -528,8 +528,8 @@ semaphores, descriptor indexing, buffer device address), the
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression + opt-in 1/2/4 hashed slices with per-slice counters, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; 16+ slices/framebuffer-DCC-lossy compression/controller/ECC-scrub/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial (bounded 2-D/3-D compute dispatch and invocation builtins on RefBackend+RTL; INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; storage-buffer descriptor arrays on RefBackend+RTL; BDA on RefBackend; BF16 integration in progress; async/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube, RTL TMU/texture cache, rasterizer/ROP v2, RTL 4×/8× MSAA with per-sample shading at minSampleShading=1.0; fractional/centroid shading and geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
-| G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware; contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
-| G8 Validation, performance, conformance, release | partial (release gate, gem5 L0 + L1 v2, seeded random int/FP/memory differentials, 93 registered CTest rows with every simulator row green; V1–V5/formal/FPGA/CTS open) | G0–G7 | G0–G7 | V0–V5 + release gate |
+| G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware, A1c graphics/compute engine classes/WAIT_OTHER/kernel command-interface ring; true overlapping execution, contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
+| G8 Validation, performance, conformance, release | partial (release gate, gem5 L0 + L1 v2, seeded random int/FP/memory differentials, 94 registered CTest rows with every simulator row green; V1–V5/formal/FPGA/CTS open) | G0–G7 | G0–G7 | V0–V5 + release gate |
 
 `partial` always means "a bring-up foundation exists"; it never means the
 phase's scope is complete.
@@ -2083,7 +2083,8 @@ compression.
 
 **Status:** partial (multi-ring + per-context hang watchdog + G7.5 user-space
 ABI slice + G7.4a nested-IRQ/idle firmware + G7.7 compute workgroup-boundary
-preemption/restore). The `CommandProcessor` now
+preemption/restore + A1c bounded dedicated queue-engine classes/cross-engine
+wait/kernel command-interface control ring). The `CommandProcessor` now
 has four hardware ring contexts: per-context base/size/head/tail, doorbell,
 fence sequence/ack, IRQ status/mask, fault latch, debug scratch, reset and
 priority/preempt controls. A command-boundary scheduler applies strict 2-bit
@@ -2188,9 +2189,18 @@ coherence); see cp-abi §9.2.
 
 **Slice status (verified).** G7.1 is **partial**: four independent hardware
 rings retire at command boundaries, each with its own doorbell, head, fence,
-IRQ status/mask, fault and priority/preempt control. Missing from G7.1: more
-than four queues, per-queue type tags (graphics/compute/copy) and ring-wrap
-stress beyond the directed tests. G7.3 is **partial**: boundary-first
+IRQ status/mask, fault and priority/preempt control. A1c adds per-context
+queue-engine class tags (`CP_CTX_ENGINE`: shared/legacy, graphics, compute,
+reserved), fair per-class arbitration with independent pending/head/fence
+progress, cross-engine `WAIT_OTHER` (legacy/packet opcode 13), CP engine
+evidence at `0x16e0..0x1704`, and a firmware-owned kernel command-interface
+control ring (mailbox `0x70..0x73`, records over the A2 queue table, evidence
+`0x1710..0x173f`) with engine/ring/VM/permission/state validation and fault
+recovery. Execution still serializes at the single shared
+`DrawEngine`/raster/ROP/CU path; there is no overlapping graphics+compute
+execution, more than four hardware queues, a copy engine, host-mmio user
+doorbell/packet queue hardware, or indirect packet buffers, and ring-wrap
+stress beyond the directed tests remains limited. G7.3 is **partial**: boundary-first
 preemption is implemented and tested in RTL; `reset(i)` also aborts an
 in-flight CP command without disturbing other contexts (cp_ctx_tb phase 7).
 G7.7 adds workgroup-boundary preemption and bounded drain for compute
@@ -2237,11 +2247,18 @@ validates a staged image header (magic/length/checksum) as a safe-boot
 handshake; live/A/B/signed update, real clock or power-domain gating,
 per-context power states, MCU I-cache/MPU/ECC and a reset sequencer remain
 missing. Evidence: the G7.4 test was 84 stages / 65,376 cycles; A2 extends the same
-`--mcu-test` to **120 stages / 165,556 cycles** including nested
+`--mcu-test` to 120 stages / 165,556 cycles including nested
 hold/tail-chain, depth-2 fence dispatch, idle→wake latency/counters, update
 accept/reject and the firmware queue scheduler (priority, packet-mode queue,
 workgroup-boundary preempt/resume, fault isolation/reset, legacy regression,
-service split); `tests/run_gpu_mcu_sim.py` asserts every stage.
+service split); A1c extends it to **139 stages / 408,735 cycles** with the kernel command
+interface ring (configure/bad-ring/bad-doorbell, independent graphics/compute
+queue dispatch with real vecadd/TIMESTAMP/FENCE, engine/ring/VM/permission/
+state faults and clear-fault recovery, enable/disable/query/reset/preempt
+controls) and adds `tests/run_a1c_engine_sim.py` (`a1c_engines_rtl`) for real
+triangle DRAW + vecadd DISPATCH on dedicated engine classes in both submission
+orders, cross-engine waits and preempt/reset isolation; `tests/run_gpu_mcu_sim.py`
+asserts every stage.
 The remaining named work for this phase is: a shared GPU
 MMU/PASID and two-stage translation, a kernel shim and a simulator/gem5
 `CP_CTX` submission path, per-context reset/drain of in-flight CU/raster/ROP

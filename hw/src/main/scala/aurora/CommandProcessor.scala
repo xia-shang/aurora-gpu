@@ -26,6 +26,11 @@ object CpOpcode {
     * Flags bit 2 (`COND_INVERTED`) inverts the predicate test. */
   val COND_BEGIN = 11
   val COND_END = 12
+  /** A1c cross-engine fence wait: wait until any context belonging to the
+    * opposite queue-engine class has retired a fence >= the payload sequence.
+    * The waiting context yields at the command boundary so the other engine
+    * can run; a bounded timer faults 0x44 if the sequence never arrives. */
+  val WAIT_OTHER = 13
 }
 
 /** Additive packet-stream ring ABI (`docs/cp-abi.md` §2.1).
@@ -47,7 +52,7 @@ object CpPacket {
     CpOpcode.NOP, CpOpcode.DISPATCH, CpOpcode.DRAW, CpOpcode.FENCE,
     CpOpcode.WAIT, CpOpcode.TIMESTAMP, CpOpcode.WRITE_REG,
     CpOpcode.QUERY_BEGIN, CpOpcode.QUERY_END,
-    CpOpcode.COND_BEGIN, CpOpcode.COND_END)
+    CpOpcode.COND_BEGIN, CpOpcode.COND_END, CpOpcode.WAIT_OTHER)
   val OpcodeBitmap: Int =
     SupportedOpcodes.map(o => 1 << o).foldLeft(0)(_ | _)
   def header(opcode: Int, count: Int): Int =
@@ -96,6 +101,25 @@ object CpFault {
   val VmCond = 0x53
   /** G6.9c bad COND_BEGIN predicate address (out of range/misaligned). */
   val CondAddr = 0x54
+  /** A1c command is not legal on this dedicated queue-engine class. */
+  val WrongEngine = 0x55
+  /** A1c reserved/invalid queue-engine class field value (3). */
+  val BadEngine = 0x56
+}
+
+/** Dedicated queue-engine class per hardware ring context (A1c).
+  *
+  * 0 = shared/legacy compatibility class (the reset default for contexts
+  * 0..3, accepting both graphics and compute commands so the pre-A1c four-
+  * context ring ABI is unchanged); 1 = dedicated graphics queue engine
+  * (DRAW and graphics control commands; DISPATCH faults 0x55); 2 = dedicated
+  * compute queue engine (DISPATCH and compute control commands; DRAW/query
+  * commands fault 0x55). Value 3 is reserved and faults 0x56 at schedule time.
+  */
+object CpEngine {
+  val Shared = 0
+  val Graphics = 1
+  val Compute = 2
 }
 
 /** IRQ_STATUS bits. */
@@ -150,6 +174,9 @@ class CpRingConfig(c: AuroraConfig) extends Bundle {
     * a context clears runtime state but leaves this configuration bit alone.
     */
   val packetMode = Bool()
+  /** A1c queue-engine class (0 shared/legacy, 1 graphics, 2 compute; 3 is
+    * rejected at schedule time). */
+  val engine = UInt(2.W)
 }
 
 /** CP-side translation unit: the shared [[MMU]] under a distinct block-flow
@@ -263,6 +290,24 @@ class CpPacketStats extends Bundle {
   val faults = UInt(32.W)
 }
 
+/** Free-running A1c queue-engine evidence (counters reset with the block). */
+class CpEngineStats(c: AuroraConfig) extends Bundle {
+  val gfxRetired = UInt(32.W)
+  val cmpRetired = UInt(32.W)
+  val gfxPendingCycles = UInt(32.W)
+  val cmpPendingCycles = UInt(32.W)
+  val bothPendingCycles = UInt(32.W)
+  val switches = UInt(32.W)
+  val serialBlockCycles = UInt(32.W)
+  val gfxRunnable = Bool()
+  val cmpRunnable = Bool()
+  val activeIsCompute = Bool()
+  val gfxPendingMask = UInt(c.cpContexts.W)
+  val cmpPendingMask = UInt(c.cpContexts.W)
+  val gfxFaults = UInt(32.W)
+  val cmpFaults = UInt(32.W)
+}
+
 /** Host-visible configuration and data ports of the command processor.
   *
   * There is intentionally no AXI/MMIO bus here: an integrator maps these
@@ -321,6 +366,8 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   /** A1b packet-stream ABI capability and free-running counters. */
   val pktCap = Output(new CpPacketCap)
   val pktStats = Output(new CpPacketStats)
+  /** A1c dedicated queue-engine evidence. */
+  val engineStats = Output(new CpEngineStats(c))
   /** Host/MCU shootdown requests for the CP-side translation unit. */
   val vmFlush = Input(Bool())
   val vmFlushAsid = Input(Bool())
@@ -524,6 +571,25 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // preempted DISPATCH that resumes after another context's packet still
   // advances the head by its own packet length (A1b).
   val pktLenReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  // A1c cross-engine WAIT_OTHER: a blocked context leaves the runnable set
+  // until the opposite engine class retires a fence >= its sequence, or the
+  // bounded wait timer faults 0x44 for that context only.
+  val waitOtherActive = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val waitOtherSeq = RegInit(VecInit(Seq.fill(nCtx)(0.U(64.W))))
+  val waitOtherCycles = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  // A1c per-engine arbitration/evidence counters.
+  val gfxRetiredCnt = RegInit(0.U(32.W))
+  val cmpRetiredCnt = RegInit(0.U(32.W))
+  val gfxPendingCnt = RegInit(0.U(32.W))
+  val cmpPendingCnt = RegInit(0.U(32.W))
+  val bothPendingCnt = RegInit(0.U(32.W))
+  val engineSwitchCnt = RegInit(0.U(32.W))
+  val serialBlockCnt = RegInit(0.U(32.W))
+  val gfxFaultCnt = RegInit(0.U(32.W))
+  val cmpFaultCnt = RegInit(0.U(32.W))
+  val lastWasCompute = RegInit(true.B)
+  val lastCmdValid = RegInit(false.B)
+  val lastCmdWasCompute = RegInit(false.B)
 
   // G7.7 per-context mid-grid save area. Only a Dispatch is paused between
   // workgroups; the saved record is the already-validated descriptor plus the
@@ -749,27 +815,56 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // faults below so the reason is visible.
   val runnable = VecInit((0 until nCtx).map { i =>
     io.rings(i).enable && !faultReg(i) && !io.rings(i).preempt &&
-      !io.rings(i).reset &&
+      !io.rings(i).reset && !waitOtherActive(i) &&
       (heads(i) =/= io.rings(i).tail || svValid(i))
   })
-  val anyRunnable = runnable.asUInt.orR
-
-  // Strict priority first; equal priorities are served round-robin from the
-  // context after `lastServed`.
-  val bestPrio = (0 until nCtx).map { i =>
-    Mux(runnable(i), io.rings(i).priority, 0.U(2.W))
-  }.reduce((a, b) => Mux(a > b, a, b))
-
-  // Circular order after `lastServed`; PriorityEncoder picks the first entry
-  // in that order. Keeping this a pure expression (no combinational feedback
-  // through a `found` wire) avoids a FIRRTL cycle.
-  val servedOrder = VecInit((1 to nCtx).map { k =>
-    val idx = (lastServed + k.U)(ctxBits - 1, 0)
-    runnable(idx) && io.rings(idx).priority === bestPrio
+  // Two logical engine schedulers: graphics class includes shared/legacy (0)
+  // and dedicated graphics (1); compute class is dedicated compute (2).
+  // Each selects the highest-priority runnable context of its class with
+  // round-robin ties. A shared execution resource (one DrawEngine) means at
+  // most one engine owns a command at a time; when both have work the
+  // arbiter alternates command-by-command (fair round-robin).
+  val runnableG = VecInit((0 until nCtx).map { i =>
+    runnable(i) && io.rings(i).engine =/= CpEngine.Compute.U
   })
-  val schedFound = servedOrder.asUInt.orR
-  val orderPick = PriorityEncoder(servedOrder)
-  val schedSel = ((lastServed +& 1.U +& orderPick) & (nCtx - 1).U)(ctxBits - 1, 0)
+  val runnableC = VecInit((0 until nCtx).map { i =>
+    runnable(i) && io.rings(i).engine === CpEngine.Compute.U
+  })
+  val anyRunnableG = runnableG.asUInt.orR
+  val anyRunnableC = runnableC.asUInt.orR
+  val anyRunnable = anyRunnableG || anyRunnableC
+  val bestPrioG = (0 until nCtx).map { i =>
+    Mux(runnableG(i), io.rings(i).priority, 0.U(2.W))
+  }.reduce((a, b) => Mux(a > b, a, b))
+  val servedOrderG = VecInit((1 to nCtx).map { k =>
+    val idx = (lastServed + k.U)(ctxBits - 1, 0)
+    runnableG(idx) && io.rings(idx).priority === bestPrioG
+  })
+  val orderPickG = PriorityEncoder(servedOrderG)
+  val selG = ((lastServed +& 1.U +& orderPickG) & (nCtx - 1).U)(ctxBits - 1, 0)
+  val bestPrioC = (0 until nCtx).map { i =>
+    Mux(runnableC(i), io.rings(i).priority, 0.U(2.W))
+  }.reduce((a, b) => Mux(a > b, a, b))
+  val servedOrderC = VecInit((1 to nCtx).map { k =>
+    val idx = (lastServed + k.U)(ctxBits - 1, 0)
+    runnableC(idx) && io.rings(idx).priority === bestPrioC
+  })
+  val orderPickC = PriorityEncoder(servedOrderC)
+  val selC = ((lastServed +& 1.U +& orderPickC) & (nCtx - 1).U)(ctxBits - 1, 0)
+  val chooseCompute = Mux(anyRunnableG && anyRunnableC, !lastWasCompute,
+    anyRunnableC)
+  val schedSel = Mux(chooseCompute, selC, selG)
+  // Highest fence acknowledgement from the opposite engine class (WAIT_OTHER).
+  val curIsCompute = io.rings(curCtx).engine === CpEngine.Compute.U
+  val otherMaxAck = Wire(Vec(nCtx, UInt(64.W)))
+  for (i <- 0 until nCtx) {
+    val clsC = io.rings(i).engine === CpEngine.Compute.U
+    val vals = (0 until nCtx).map { j =>
+      val otherCls = (io.rings(j).engine === CpEngine.Compute.U) =/= clsC
+      Mux((j.U =/= i.U) && otherCls, fenceAckReg(j), 0.U(64.W))
+    }
+    otherMaxAck(i) := vals.reduce((a, b) => Mux(a > b, a, b))
+  }
 
   // Initial pulse value; the sIdle scheduler below raises it for one cycle
   // when the incoming context needs an address-space shootdown.
@@ -789,7 +884,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           val ptrBad = Mux(r.packetMode,
             h(1, 0) =/= 0.U || r.tail(1, 0) =/= 0.U,
             h(3, 0) =/= 0.U || r.tail(3, 0) =/= 0.U)
-          when(!isPow2(r.size) || r.size < 64.U ||
+          when(r.engine === 3.U) {
+            // Reserved queue-engine class value: reject the ring config.
+            faultCtx := schedSel
+            curOpcode := 0.U
+            fail(CpFault.BadEngine)
+          }.elsewhen(!isPow2(r.size) || r.size < 64.U ||
                r.base(5, 0) =/= 0.U || ptrBad ||
                (r.tail - h) > r.size) {
             // A malformed ring faults only its own context; the scheduler can
@@ -846,6 +946,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         }
         curCtx := schedSel
         lastServed := schedSel
+        lastWasCompute := chooseCompute
+        when(lastCmdValid && chooseCompute =/= lastCmdWasCompute) {
+          engineSwitchCnt := engineSwitchCnt + 1.U
+        }
+        lastCmdWasCompute := chooseCompute
+        lastCmdValid := true.B
       }
     }
 
@@ -953,7 +1059,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
             hdrOp === CpOpcode.QUERY_BEGIN.U(16.W) ||
             hdrOp === CpOpcode.QUERY_END.U(16.W) ||
             hdrOp === CpOpcode.COND_BEGIN.U(16.W) ||
-            hdrOp === CpOpcode.COND_END.U(16.W)
+            hdrOp === CpOpcode.COND_END.U(16.W) ||
+            hdrOp === CpOpcode.WAIT_OTHER.U(16.W)
           val expectedCnt = Mux(hdrOp === CpOpcode.NOP.U(16.W),
             1.U, 3.U)
           val countBad = hdrCount === 0.U ||
@@ -1026,6 +1133,16 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
 
     is(sDecode) {
       val skipping = condActive(curCtx) && condSkip(curCtx)
+      val eng = io.rings(curCtx).engine
+      val engineMismatch =
+        (eng === CpEngine.Graphics.U && curOpcode === CpOpcode.DISPATCH.U) ||
+        (eng === CpEngine.Compute.U &&
+          (curOpcode === CpOpcode.DRAW.U ||
+           curOpcode === CpOpcode.QUERY_BEGIN.U ||
+           curOpcode === CpOpcode.QUERY_END.U))
+      when(engineMismatch) {
+        fail(CpFault.WrongEngine)
+      }.otherwise {
       when(curOpcode === CpOpcode.COND_BEGIN.U) {
         when(curSize =/= 0.U || curFlags(15, 3) =/= 0.U) {
           fail(CpFault.BadCommand)
@@ -1117,6 +1234,18 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           queryAddr(curCtx) := 0.U
           stateNextRaw := sRetire
         }
+      }.elsewhen(curOpcode === CpOpcode.WAIT_OTHER.U) {
+        when(curSize =/= 0.U) { fail(CpFault.BadCommand) }
+        .elsewhen(otherMaxAck(curCtx) >= curPayload) { stateNextRaw := sRetire }
+        .otherwise {
+          // Yield the shared execution resource to the opposite engine class
+          // without advancing this context's head; the context re-fetches
+          // WAIT_OTHER after the target fence is acknowledged.
+          waitOtherActive(curCtx) := true.B
+          waitOtherSeq(curCtx) := curPayload
+          waitOtherCycles(curCtx) := 0.U
+          stateNextRaw := sIdle
+        }
       }.elsewhen(curOpcode === CpOpcode.WRITE_REG.U) {
         when(curSize =/= 0.U) { fail(CpFault.BadCommand) }
         .otherwise {
@@ -1129,6 +1258,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         // COPY (3) and FILL (4) are reserved but not implemented in this
         // revision; unknown opcodes are rejected the same way.
         fail(CpFault.BadCommand)
+      }
       }
     }
 
@@ -1520,6 +1650,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
 
     is(sRetire) {
+      when(curIsCompute) { cmpRetiredCnt := cmpRetiredCnt + 1.U }
+      .otherwise { gfxRetiredCnt := gfxRetiredCnt + 1.U }
       heads(curCtx) := heads(curCtx) +
         Mux(io.rings(curCtx).packetMode, pktLenReg(curCtx), 16.U)
       // The command has fully retired (including any resumed workgroups), so
@@ -1658,6 +1790,43 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       vmLastFaultCode := faultVmCode
       vmLastFaultAddr := vmVaddr64
     }
+    when(io.rings(faultCtx).engine === CpEngine.Compute.U) {
+      cmpFaultCnt := cmpFaultCnt + 1.U
+    }.otherwise { gfxFaultCnt := gfxFaultCnt + 1.U }
+  }
+  // A1c cross-engine WAIT_OTHER: unblock when the opposite engine class has
+  // retired the requested fence; a bounded timer faults only that context.
+  for (i <- 0 until nCtx) {
+    when(waitOtherActive(i)) {
+      when(otherMaxAck(i) >= waitOtherSeq(i)) {
+        waitOtherActive(i) := false.B
+        waitOtherCycles(i) := 0.U
+      }.otherwise {
+        when(waitOtherCycles(i) >= (timeoutCycles - 1).U(32.W)) {
+          waitOtherActive(i) := false.B
+          waitOtherCycles(i) := 0.U
+          faultReg(i) := true.B
+          faultCodeReg(i) := CpFault.WaitTimeout.U(8.W)
+          irqStatusReg(i) := irqStatusReg(i) | CpIrq.Fault.U(4.W)
+          evValidReg(i) := true.B
+          evCtxIdReg(i) := i.U
+          evPcReg(i) := 0.U
+          evLaneReg(i) := 0.U
+          evWarpReg(i) := 0.U
+          evAddrReg(i) := 0.U
+          evAccessReg(i) := 0.U
+          evOpcodeReg(i) := CpOpcode.WAIT_OTHER.U
+          evMmuCodeReg(i) := 0.U
+          evPktHeaderReg(i) := 0.U
+          evPktOffReg(i) := 0.U
+          when(io.rings(i).engine === CpEngine.Compute.U) {
+            cmpFaultCnt := cmpFaultCnt + 1.U
+          }.otherwise { gfxFaultCnt := gfxFaultCnt + 1.U }
+        }.otherwise {
+          waitOtherCycles(i) := waitOtherCycles(i) + 1.U
+        }
+      }
+    }
   }
   // Latch the hang evidence at trip time. `heads` does not advance until
   // retirement, so it is the head of the hung command; `curOpcode` is the
@@ -1718,8 +1887,41 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       condSkip(i) := false.B
       condInverted(i) := false.B
       condPredicate(i) := false.B
+      waitOtherActive(i) := false.B
+      waitOtherSeq(i) := 0.U
+      waitOtherCycles(i) := 0.U
     }
   }
+
+  // A1c queue-engine evidence counters and physical-style pending masks.
+  val pendingMaskG = VecInit((0 until nCtx).map { i =>
+    heads(i) =/= io.rings(i).tail && io.rings(i).engine =/= CpEngine.Compute.U
+  }).asUInt
+  val pendingMaskC = VecInit((0 until nCtx).map { i =>
+    heads(i) =/= io.rings(i).tail && io.rings(i).engine === CpEngine.Compute.U
+  }).asUInt
+  when(anyRunnableG) { gfxPendingCnt := gfxPendingCnt + 1.U }
+  when(anyRunnableC) { cmpPendingCnt := cmpPendingCnt + 1.U }
+  when(anyRunnableG && anyRunnableC) { bothPendingCnt := bothPendingCnt + 1.U }
+  when(state =/= sIdle && curIsCompute && anyRunnableG) {
+    serialBlockCnt := serialBlockCnt + 1.U
+  }.elsewhen(state =/= sIdle && !curIsCompute && anyRunnableC) {
+    serialBlockCnt := serialBlockCnt + 1.U
+  }
+  io.engineStats.gfxRetired := gfxRetiredCnt
+  io.engineStats.cmpRetired := cmpRetiredCnt
+  io.engineStats.gfxPendingCycles := gfxPendingCnt
+  io.engineStats.cmpPendingCycles := cmpPendingCnt
+  io.engineStats.bothPendingCycles := bothPendingCnt
+  io.engineStats.switches := engineSwitchCnt
+  io.engineStats.serialBlockCycles := serialBlockCnt
+  io.engineStats.gfxRunnable := anyRunnableG
+  io.engineStats.cmpRunnable := anyRunnableC
+  io.engineStats.activeIsCompute := state =/= sIdle && curIsCompute
+  io.engineStats.gfxPendingMask := pendingMaskG
+  io.engineStats.cmpPendingMask := pendingMaskC
+  io.engineStats.gfxFaults := gfxFaultCnt
+  io.engineStats.cmpFaults := cmpFaultCnt
 
   // ------------------------------------------------------------------ outputs
   io.busy := state =/= sIdle

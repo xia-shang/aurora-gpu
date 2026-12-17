@@ -32,7 +32,9 @@ fi
 
 mkdir -p "$OUT"
 ARCH=(-march=rv32i -mabi=ilp32 -mno-relax)
-CFLAGS=(-O2 -g -ffreestanding -fno-builtin -nostdlib -nostartfiles
+# The MCU has a 16 KiB private SRAM; -Os keeps the control-plane image
+# (scheduler + kernel command interface ring + IOMMU self-test) bounded.
+CFLAGS=(-Os -g -ffreestanding -fno-builtin -nostdlib -nostartfiles
         -Wall -Wextra -Werror -I"$SRC")
 LDFLAGS=(-T "$SRC/link.ld" -nostdlib -nostartfiles -Wl,--no-relax)
 

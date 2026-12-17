@@ -74,6 +74,30 @@ and legacy direct-ring ABI are unchanged. Evidence lives in the host
 `docs/perf.md`). Time-slicing, dedicated queue engines (A1c) and an
 MCU firmware packet builder remain future work.
 
+**A1c dedicated queue engines and kernel command interface ring.**
+Each hardware ring context now has a 2-bit queue-engine class
+(`CP_CTX_ENGINE`, reset 0): 0 is the shared/legacy compatibility class that
+accepts every pre-A1c command, 1 is the dedicated graphics queue engine
+(DRAW plus graphics control/fence/query commands; DISPATCH faults `0x55`) and
+2 is the dedicated compute queue engine (DISPATCH plus compute
+control/fence/timestamp commands; DRAW and QUERY_BEGIN/QUERY_END fault
+`0x55`). Value 3 is reserved and faults `0x56` at schedule time. Two logical
+engine schedulers pick runnable contexts per class with priority/RR and a fair
+command-boundary arbiter alternates classes when both have work; the shared
+single-`DrawEngine` execution resource still serializes one command at a time
+(no matching hardware overlap claim). Per-context heads, fences, IRQs,
+faults, reset/preempt state and packed/legacy framing remain independent, and
+the new `WAIT_OTHER` command (legacy and packet opcode 13) lets one engine
+context yield and wait for a fence sequence retired by the opposite engine
+class. The CP also exposes a per-engine evidence window (`0x16e0..0x1704`).
+The MCU firmware adds a kernel command-interface ring (configured through
+service mailbox opcodes `0x70..0x73`, with host evidence at `0x1700..0x173f`)
+through which the host submits queue configure/enable/disable/doorbell/
+preempt/reset/query control records; firmware owns the queue table and supports
+independent active graphics and compute queues per engine class. The direct
+4-context CSR ABI and legacy ring remain fully usable. Details are in §6.3,
+§9.5, §9.9 and [`11-gpu-mcu.md`](11-gpu-mcu.md) §4.10.
+
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines, two-stage (first-level/second-level) translation, remote/device TLB
 shootdown, an ATS/PRI path, DMA/copy engines, packet indirect buffers and
@@ -137,6 +161,7 @@ instantiated once per context and has no cross-context side effect.
 | `rings[i].clearFault` | in | 1 | Clear context `i`'s fault and resume it at the saved head |
 | `rings[i].irqClear` | in | 1 | Clear context `i`'s sticky `irqStatus` (one-cycle pulse or level) |
 | `rings[i].packetMode` | in | 1 | A1b framing mode: 0 = legacy 16-byte command ring (reset default), 1 = packet stream (§2.1) |
+| `rings[i].engine` | in | 2 | A1c queue-engine class: 0 shared/legacy (reset default), 1 dedicated graphics, 2 dedicated compute; 3 reserved and faults `0x56` |
 | `ringStatus[i].head` | out | 32 | Consumer byte offset written back for context `i`; free-running |
 | `ringStatus[i].fenceAck` | out | 64 | Monotonic completed-fence sequence for context `i` |
 | `ringStatus[i].irqStatus` | out | 4 | Sticky IRQ status for context `i`, see §7 |
@@ -370,9 +395,9 @@ struct AuroraPacketHeader {  /* 32-bit little-endian */
   `0x4e`.
 - The 16-bit packet opcode uses the same numeric values as the legacy
   command opcodes. Unsupported opcodes (including legacy COPY/FILL) fault
-  `0x4d`. Supported opcode bitmap: bits 0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12
-  (`0x1fe7`; G6.9b adds `QUERY_BEGIN`/`QUERY_END`, G6.9c adds
-  `COND_BEGIN`/`COND_END`).
+  `0x4d`. Supported opcode bitmap: bits 0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13
+  (`0x3fe7`; G6.9b adds `QUERY_BEGIN`/`QUERY_END`, G6.9c adds
+  `COND_BEGIN`/`COND_END`, A1c adds `WAIT_OTHER`).
 - The final payload dword is the flags word: bit 0 is legacy `fence-after`
   and bit 1 is `irq-on-complete`; bit 2 is legal only on `COND_BEGIN` and
   selects the inverted-predicate test. Bits `[31:3]` are reserved and must be
@@ -409,6 +434,7 @@ value split into low/high dwords):
 | 10 | `QUERY_END` | 3 | `[addr_lo, addr_hi, flags]` | Clear the active range (idempotent; result was already accumulated by the ROP) |
 | 11 | `COND_BEGIN` | 3 | `[pred_lo, pred_hi, flags]` | Read the 32-bit predicate at `pred`, evaluate run/skip and arm conditional skip until `COND_END` (flag bit 2 inverts) |
 | 12 | `COND_END` | 3 | `[0, 0, flags]` | Clear the context's conditional state (idempotent) |
+| 13 | `WAIT_OTHER` | 3 | `[seq_lo, seq_hi, flags]` | Yield until the opposite engine class retires `fenceAck >= seq`; bounded timer faults `0x44` |
 | other | — | — | — | Fault `0x4d` |
 
 For DISPATCH/DRAW the descriptor address must still be 32-byte aligned and
@@ -451,6 +477,7 @@ context and restarts from head 0. Legacy fault codes are unchanged.
 | 10 | `QUERY_END` | 0 | 8-byte-aligned u64 result address; clear the context's active occlusion query range |
 | 11 | `COND_BEGIN` | 0 | 4-byte-aligned 32-bit predicate address; read/evaluate run/skip and arm conditional skip until `COND_END` |
 | 12 | `COND_END` | 0 | Clear the context's conditional state (idempotent) |
+| 13 | `WAIT_OTHER` | 0 | 64-bit fence sequence; yield until any context of the opposite engine class retires `fenceAck >= seq` (bounded timeout `0x44`) |
 | other | — | — | Fault `0x40` |
 
 `flags` bit 0 (`fence-after`) makes any command retire by setting
@@ -630,11 +657,24 @@ context's fence IRQ. It retires immediately because all preceding commands in
 that context are synchronous.
 
 `WAIT seq` stalls until the *same context's* `fenceAck >= seq`. A context
-cannot wait on another context's fence; producer-side ordering between rings
-is the host/MCU scheduler's responsibility (program the dependent context's
-tail only after observing the other fence). Because one context owns the only
-producer of its `fenceAck`, a WAIT for a future sequence would deadlock; the
-watchdog faults it with `0x44` after `timeoutCycles`.
+cannot wait on another same-class context's fence; producer-side ordering
+between same-class rings is the host/MCU scheduler's responsibility (program
+the dependent context's tail only after observing the other fence). Because
+one context owns the only producer of its `fenceAck`, a WAIT for a future
+sequence would deadlock; the watchdog faults it with `0x44` after
+`timeoutCycles`.
+
+`WAIT_OTHER seq` is the A1c cross-engine-class ordering primitive. A context
+of the graphics class (shared/legacy 0 or graphics 1) waits for the maximum
+`fenceAck` among enabled compute-class (2) contexts; a compute-class context
+waits for the maximum `fenceAck` among graphics-class contexts. If the target
+is not yet retired, the waiting context leaves the runnable set **without
+advancing its head**, letting the opposite engine class run; when the target
+fence is acknowledged it is re-scheduled, re-fetches the same `WAIT_OTHER`
+command and retires it. A bounded per-context timer faults only the waiting
+context with `0x44` if the sequence never arrives; `reset` clears the blocked
+state. This is a scheduler yield, not concurrent execution of two commands on
+the shared execution resource.
 
 ### 6.4 TIMESTAMP, QUERY_BEGIN/END and WRITE_REG
 
@@ -739,6 +779,8 @@ Fault codes:
 | `0x52` | CP-VM fault on `QUERY_BEGIN` result-address translation (G6.9b, §1.2.1/§6.4) |
 | `0x53` | CP-VM fault on `COND_BEGIN` predicate-address translation (G6.9c, §1.2.1/§6.5) |
 | `0x54` | bad `COND_BEGIN` predicate address (out of range or not 4-byte aligned; G6.9c, §6.5) |
+| `0x55` | command is not legal on this dedicated queue-engine class (A1c, e.g. DISPATCH on graphics, DRAW/query on compute) |
+| `0x56` | reserved queue-engine class value 3 (A1c, rejected at schedule time) |
 
 The CP-VM fault codes are separate from CU/AISA faults and from the CU MMU
 `MMU_FAULT` window. Their detailed walker code is latched in the per-context
@@ -945,9 +987,11 @@ live hand-over.
   lines (fault repair at `0x40`, final `0x60`/`0x70` commands) and checks that
   the CP observes them without the flush/invalidate sequence.
 - **No COPY/FILL yet.** Opcodes 3 and 4 are reserved and fault with `0x40`.
-- **WAIT is single-producer per context.** See §6.3; a WAIT for a sequence
-  this context cannot produce times out. Cross-ring dependencies are the
-  scheduler's job.
+- **WAIT is single-producer per context; WAIT_OTHER is cross-class only.**
+  See §6.3; a same-context WAIT for a sequence this context cannot produce
+  times out, and WAIT_OTHER waits only on the opposite engine class (not an
+  arbitrary named context). Cross-ring dependencies within one class remain
+  the scheduler's job.
 - **Fault recovery.** `clearFault(i)` only clears context `i`'s CP state.
   In-flight CU work for that context is not cancelled; reset/drain it first if
   a clean restart is required. `reset(i)` clears the same CP runtime state
@@ -1056,6 +1100,7 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 | `0x13b4` | `CP_CTX_PT_SATP_LO` | R/W | `satp[31:0]`: root PPN for the selected context |
 | `0x13b8` | `CP_CTX_PT_SATP_HI` | R/W | `satp[63:32]`: MODE `[31:28]`, ASID `[27:12]` |
 | `0x13bc` | `CP_CTX_PT_VMID` | R/W | software VMID tag `[7:0]`; not consumed by the per-CU/CP MMUs yet |
+| `0x1740` | `CP_CTX_ENGINE` | R/W | selected context queue-engine class: 0 shared/legacy (reset default), 1 graphics, 2 compute, 3 reserved (faults `0x56`) (A1c) |
 | `0x13ec` | `CP_CTX_WATCHDOG` | R/W | hang threshold in CP clock cycles; 0 disables (G7.6) |
 | `0x13f0` | `CP_CTX_HANG_HEAD` | RO | head of the command that tripped the watchdog |
 | `0x13f4` | `CP_CTX_HANG_OPCODE` | RO | opcode at that head; 0 = header never arrived |
@@ -1080,10 +1125,17 @@ and before the G7.4 MCU extension (`0x1520`).
 - A context is **runnable** when `enable=1`, `fault=0`, `preempt=0`,
   `reset=0` and `head != tail`.
 - Every command is executed to completion for one context; the scheduler runs
-  only at the command boundary. It picks the highest `priority` among the
-  runnable contexts and, among equal priorities, the next context after the
-  last served one (round-robin). With the default priority 0 this is plain
-  round-robin; priority 3 can starve lower priorities.
+  only at the command boundary. A1c splits contexts into two engine classes:
+  the graphics class (shared/legacy 0 and dedicated graphics 1) and the
+  compute class (dedicated compute 2). Within each class the scheduler picks
+  the highest `priority`, with round-robin ties from `lastServed` (priority 3
+  can starve lower priorities). When both classes have runnable work a fair
+  command-boundary arbiter alternates classes (one command from each in turn);
+  only one command owns the shared `DrawEngine`/raster/ROP/CU execution path at
+  a time, so execution serializes at that resource while each engine's
+  doorbell/head/fence/IRQ/fault state stays independent. The evidence window
+  §9.9 counts per-class pending/both-pending/serial-block cycles, retired
+  commands, arbitration switches and class faults.
 - Head, fence ack, IRQ status, fault latch/status, scratch and the GPU
   page-table record are per-context registers, so a context switch never loses
   ring or address-space state; a YIELD only needs the scheduler to choose
@@ -1265,7 +1317,7 @@ at the end of this block (packet window ends at `0x1660`, condition window
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x1640` | `CP_PKT_CAP` | RO | packet ABI capability/version: `[7:0]` version (`1`), `[11:8]` header type (`3`), `[19:12]` max payload dwords (`16`). Reset value `0x00010301` |
-| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet-opcode bitmap: bits 0,1,2,5,6,7,8,9,10,11,12 = `0x1fe7` |
+| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet-opcode bitmap: bits 0,1,2,5,6,7,8,9,10,11,12,13 = `0x3fe7` |
 | `0x1648` | `CP_CTX_RING_MODE` | RW | selected context framing mode: bit0 `0` = legacy 16-byte ring (reset default), `1` = packet stream |
 | `0x164c` | `CP_PKT_PACKETS` | RO | free-running count of decoded packet commands (header+payload accepted into command decode) |
 | `0x1650` | `CP_PKT_PAYLOAD_DWORDS` | RO | free-running count of payload dwords consumed by decoded packets |
@@ -1295,6 +1347,65 @@ is still no firmware packet builder or packet-mailbox producer, and the
 `MCU_CMD_LAUNCH` shortcut remains legacy-framed; host-side packet production
 and indirect buffers in packets are unchanged future work.
 
+### 9.9 Dedicated queue-engine evidence and kernel command interface ring (A1c)
+
+`CP_CTX_ENGINE` (`0x1740`, selected by `CP_CTX_SEL`) holds the 2-bit context
+engine class. Reset value 0 keeps every existing four-context ring on the
+shared/legacy graphics-capable class, so the pre-A1c single-ring and
+four-context ABIs are unchanged. Dedicated class 1 accepts DRAW/NOP/FENCE/
+WAIT/WAIT_OTHER/TIMESTAMP/WRITE_REG/QUERY/COND and rejects DISPATCH with
+`0x55`; class 2 accepts DISPATCH/NOP/FENCE/WAIT/WAIT_OTHER/TIMESTAMP/
+WRITE_REG/COND and rejects DRAW/QUERY_BEGIN/QUERY_END with `0x55`. Class 3
+faults `0x56` before any ring access. Both classes share the same ring
+formats, CP-VM translation, packet-stream framing, fence/IRQ/fault semantics
+and mid-grid preemption mechanism.
+
+The free-running A1c CP evidence window sits at `0x16e0..0x1704` and is
+disjoint from the earlier CP/L2/MCU/L1 windows:
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x16e0` | `CP_ENG_STATE` | RO | bit0 graphics runnable, bit1 compute runnable, bit2 active command is compute; bits `[15:8]` graphics pending context mask, `[23:16]` compute pending context mask |
+| `0x16e4` | `CP_ENG_GFX_RETIRED` | RO | graphics-class commands retired |
+| `0x16e8` | `CP_ENG_CMP_RETIRED` | RO | compute-class commands retired |
+| `0x16ec` | `CP_ENG_GFX_PENDING_CYCLES` | RO | cycles with a runnable graphics-class context |
+| `0x16f0` | `CP_ENG_CMP_PENDING_CYCLES` | RO | cycles with a runnable compute-class context |
+| `0x16f4` | `CP_ENG_BOTH_PENDING_CYCLES` | RO | cycles both classes had runnable work |
+| `0x16f8` | `CP_ENG_SWITCHES` | RO | command-boundary arbitration switches between classes |
+| `0x16fc` | `CP_ENG_SERIAL_CYCLES` | RO | cycles the active engine blocked a pending command of the other class on the shared execution resource |
+| `0x1700` | `CP_ENG_GFX_FAULTS` | RO | graphics-class context faults |
+| `0x1704` | `CP_ENG_CMP_FAULTS` | RO | compute-class context faults |
+
+The **kernel command interface ring** is the firmware-owned control queue
+introduced with A1c (detailed in [`11-gpu-mcu.md`](11-gpu-mcu.md) §4.10). The
+host configures a 64-byte-aligned power-of-two control ring with mailbox
+opcode `MCU_CMD_KCMD_RING_CTL` (`0x70`, a 4-word GPU-memory descriptor:
+base_lo/base_hi/size/tail), submits new producer tails with
+`MCU_CMD_KCMD_DOORBELL` (`0x71`), clears a latched command fault with
+`MCU_CMD_KCMD_CLEAR_FAULT` (`0x72`) and queries packed state with
+`MCU_CMD_KCMD_QUERY` (`0x73`). The ring contains 16-byte control records:
+word0 `opcode[15:0] | flags[31:16]` (flags low byte is the caller owner token,
+high byte reserved zero), word1 `arg0`, words 2/3 little-endian 64-bit
+payload. Opcodes are `NOP 0`, `QUEUE_CONFIG 1` (payload = 16-word hardware
+queue descriptor address; extends the A2 descriptor with word 13 engine class
+and validates ring/VM/owner fields), `QUEUE_ENABLE 2`, `QUEUE_DISABLE 3`,
+`QUEUE_DOORBELL 4` (arg0 = queue id, payload = tail bytes), `QUEUE_PREEMPT 5`,
+`QUEUE_RESET 6` and `QUEUE_QUERY 7` (payload = output GPU address, 0 = no
+write; writes a packed status word with state `[3:0]`, CP context `[7:4]`,
+engine `[9:8]`, priority `[11:10]`, packet `[12]`, PT `[13]`, enabled `[14]`,
+resume-pending `[15]`, fault code `[23:16]`, dispatch sequence `[31:24]`).
+Malformed records latch precise firmware faults `KCMD_ERR_CMD 1`, `QID 2`,
+`ENGINE 3`, `RING 4`, `VM 5`, `PERM 6`, `STATE 7`, `ADDR 8` with opcode,
+queue id and ring-offset evidence; the ring head does not advance until the
+record is repaired and `MCU_CMD_KCMD_CLEAR_FAULT` is issued. The host-visible
+firmware mirrors are `KCMD_STATE 0x1710`, `KCMD_HEAD 0x1714`, `KCMD_TAIL
+0x1718`, `KCMD_DOORBELLS 0x171c`, `KCMD_CMDS 0x1720`, `KCMD_FAULTS 0x1724`,
+`KCMD_LAST_FAULT 0x1728`, `KCMD_FAULT_OFF 0x172c`, `KCMD_ENGINE_ACTIVE
+0x1730`, `KCMD_RING_BASE 0x1734`, `KCMD_RING_SIZE 0x1738` and `KCMD_LAST_QID
+0x173c`. `MCU_CMD_SCHED_CONFIG`/existing direct CSR context programming remain
+supported; the kernel ring is an additive control path, not a security
+boundary.
+
 ## 10. Build and verification
 
 ```sh
@@ -1309,6 +1420,7 @@ JOBS=2 tests/cp/run_pkt.sh      # A1b packet-stream ring bench
 python3 tests/run_preempt_sim.py --sim build/obj_dir/aurora_sim
 python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim  # A1a system test
 python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim  # A1b system test
+python3 tests/run_a1c_engine_sim.py --sim build/obj_dir/aurora_sim  # A1c engine/control test
 
 # Full GPU + CP integration in the RV32I SoC (DISPATCH and DRAW through the ring)
 scripts/build_soc.sh

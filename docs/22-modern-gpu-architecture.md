@@ -87,15 +87,17 @@ Design notes:
   buffers (command processor, DMA/copy, shaders, rasterizer, ROP) uses the
   same per-context page tables with VMID/PASID tags, so a context's
   descriptors and data share one address space and fault isolation is
-  uniform. The current implementation translates shader accesses and the MCU
-  aperture only; command-processor metadata is still physical.
+  uniform. A1a translates shader accesses, MCU aperture traffic and
+  (per-context, opt-in) command-processor rings/descriptors/TIMESTAMP/query/
+  predicate metadata; rasterizer/ROP traffic, a shared GPU MMU/TLB hierarchy,
+  two-stage translation and cross-engine shootdown remain future work.
 
 ## 2. Block-by-block mapping and gaps
 
 | Target block | Aurora today | Gap / target | Phase |
 |---|---|---|---|
-| Graphics/compute command engines | `CommandProcessor.scala`: 4 hardware ring contexts, legacy 16-byte commands plus additive packet-stream mode (type-3-style opcode/count/payload header), fences/IRQ/watchdog, priority + workgroup-boundary preemption | separate graphics vs compute queue engines; indirect buffers inside packets | A1 |
-| Firmware scheduler, hardware queue descriptors, kernel command interface ring, user-mode queues/doors | `GpuMcu.scala` + `sw/gpu-fw`: boot/mailbox, CP context setup, nested IRQ, idle/wake, safe-boot, MCU aperture IOMMU self-test; host ABI has context/queue/fence ioctls | firmware owns the queue-descriptor table and runnable scheduling policy; doorbell → firmware dispatch; kernel command interface ring; multiple queue types; reset/flush by VMID/PASID | A1/A2 |
+| Graphics/compute command engines | `CommandProcessor.scala`: 4 hardware ring contexts, legacy 16-byte commands plus additive packet-stream mode (type-3-style opcode/count/payload header), fences/IRQ/watchdog, priority + workgroup-boundary preemption; A1c adds per-context shared/graphics/compute engine classes, fair per-class arbitration, cross-engine `WAIT_OTHER` and engine evidence | separate physical execution pipelines with true overlap; indirect buffers inside packets | A1 |
+| Firmware scheduler, hardware queue descriptors, kernel command interface ring, user-mode queues/doors | `GpuMcu.scala` + `sw/gpu-fw`: boot/mailbox, CP context setup, nested IRQ, idle/wake, safe-boot, MCU aperture IOMMU self-test; host ABI has context/queue/fence ioctls; A1c adds a firmware-owned kernel command-interface control ring and per-engine-class queue dispatch with owner/state/VM validation | host-mapped user-mode doorbells + hardware completion queues; reset/flush by VMID/PASID; time-slicing | A1/A2 |
 | Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; CP ring/descriptors physical | CP/packet/descriptor/TIMESTAMP/DMA translation; shared GPU MMU/TLB hierarchy; flush-by-PASID across engines; per-context fault reporting | A1 |
 | Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, safe-boot/update handshake, debug | isolated service mailboxes: queue scheduling vs power/clock vs boot/update; real clock/power-domain gating model; firmware image verification/update rollback; autonomous reset/recovery | A2/A5 |
 | Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: fast sim 1 CU × 2 warps, wide sim 2 CU cluster × 4 wave32 streams (`warpsPerCU=4`, `clusterCUs=2`, `lsuSlots=4`), 32 lanes, GTO/round-robin ready mask, GPR file, 32-bank LDS, divergence; one time-multiplexed SIMD32 datapath per CU | per-SIMD32 datapaths, independent scalar unit/SGPR file, vector RF banking, export path, wave64 compute-only option; shared cluster resource beyond CU grouping | A3 |
@@ -218,10 +220,11 @@ for scheduler/VM paths.
   (legacy 131-cycle regression, legacy/packet output equivalence, line
   crossing, wrap, translated ring, mixed contexts, negative matrix) and
   `packet_ring_rtl` (`tests/run_packet_sim.py`: physical + translated vecadd
-  packet rings, bad-type fault/evidence/clearFault recovery). Remaining for
-  A1: A1c dedicated graphics/compute queue engines and kernel command
-  interface ring, indirect command buffers inside packets, MCU firmware
-  packet producer/mailbox, and shared TLB hierarchy/cross-engine shootdown.
+  packet rings, bad-type fault/evidence/clearFault recovery). A1c (below) adds
+  the bounded engine-class split and kernel command-interface ring; remaining
+  for A1: true overlapping graphics/compute execution, indirect command
+  buffers inside packets, MCU firmware packet producer/mailbox, and shared TLB
+  hierarchy/cross-engine shootdown.
   Descriptor formats remain the legacy 64/128-byte DISPATCH/DRAW layouts.
   **Bounded graphics query primitive (G6.9b):** the CP adds per-context
   occlusion-query range commands (`QUERY_BEGIN` zeroes a little-endian u64
@@ -256,11 +259,40 @@ for scheduler/VM paths.
   the reset default and stay green. Evidence: extended `--mcu-test` stages
   (priority-ordered two-queue vecadd, packet-mode queue, mid-grid preempt/resume
   of real compute grids, fault isolation/reset, legacy direct ring, service
-  aliases) and the RTL build/Python suite. Remaining for A2/A1: A1c dedicated
-  graphics/compute queue engines and kernel command interface ring, bounded
-  time-slicing/quantum, firmware packet-ring producer, shared TLB hierarchy,
-  authenticated update/rollback policy, and queue-state persistence across
-  MCU reset.
+  aliases) and the RTL build/Python suite. A1c (below) adds the bounded
+  graphics/compute queue classes and kernel command-interface ring; remaining
+  for A2/A1: true overlapping execution, bounded time-slicing/quantum,
+  firmware packet-ring producer, shared TLB hierarchy, authenticated
+  update/rollback policy, and queue-state persistence across MCU reset.
+* **A1c first increment — landed (bounded queue-engine split + kernel command
+  interface ring).** Hardware ring contexts gain a 2-bit engine class
+  (`CP_CTX_ENGINE`, reset 0 = shared/legacy): class 1 dedicated graphics
+  accepts DRAW/query/FENCE/TIMESTAMP and rejects DISPATCH with fault `0x55`;
+  class 2 dedicated compute accepts DISPATCH/FENCE/TIMESTAMP and rejects
+  DRAW/query with `0x55`; class 3 faults `0x56`. The CP runs two logical
+  per-class schedulers (priority/RR) with a fair command-boundary arbiter and
+  exposes per-engine pending/retired/switch/serial-block counters at
+  `0x16e0..0x1704`; `WAIT_OTHER` (legacy and packet opcode 13, bitmap
+  `0x3fe7`) yields a context until the opposite engine class retires a fence
+  sequence. Ring heads/fences/IRQs/faults/preempt/reset remain independent,
+  but a single shared `DrawEngine`/raster/ROP/CU execution path still executes
+  one command at a time, so this is honest independent pending/progress plus
+  serialization at the execution resource, not simultaneous graphics+compute
+  execution. The MCU firmware adds a kernel command-interface control ring
+  (mailbox service `0x70..0x73`, 16-byte records over the same queue table,
+  host evidence `0x1710..0x173f`) supporting queue configure (ring/mode/
+  priority/VM/engine/owner), enable/disable, doorbell, preempt, reset, query,
+  precise fault/recovery and independent active graphics/compute queues on
+  distinct CP contexts. The legacy four-context CSR/ring ABI and A2 mailbox
+  scheduler remain green. Evidence: `tests/cp/run_ctx.sh` A1c phases,
+  `tests/run_a1c_engine_sim.py` (`a1c_engines_rtl`: real triangle DRAW on
+  graphics + real vecadd on compute in both submission orders, cross-engine
+  waits, mid-grid compute preempt/graphics reset isolation, engine faults,
+  legacy shared ring), and the 139-stage `--mcu-test` (408,735 cycles). Remaining A1c/A1 work:
+  true overlapping execution on separate physical engines, host/user doorbell
+  MMIO and hardware packet queues, time-slicing/quantum, firmware packet
+  builder, indirect command buffers inside packets, shared GPU MMU/TLB
+  hierarchy/cross-engine shootdown, and ATS/two-stage/DMA translation.
 * **A3 first increment — landed (parameterised shader cluster / wide build).**
   `AuroraConfig.clusterCUs` groups contiguous complete CUs into a shader
   cluster (`numCU` must be a multiple); the architectural default is 2 CUs per
@@ -312,3 +344,4 @@ for scheduler/VM paths.
 * **Next:** A1c (dedicated queue engines + kernel command interface ring) and
   the remaining A2 policy items (time-slicing, firmware packet producer,
   verified boot/update rollback).
+* **A1c first increment — landed (queue-engine classes + kernel command-interface ring).** Hardware ring contexts gain shared/graphics/compute engine classes, fair per-class arbitration, cross-engine `WAIT_OTHER`, and per-engine evidence; the MCU firmware adds a kernel command-interface control ring over the queue-descriptor table (queue configure/enable/disable/doorbell/preempt/reset/query, precise fault/recovery). The shared execution path still serializes commands; remaining A1c/A2/A1 work is true overlap on separate physical engines, host/user-mode doorbell MMIO, time-slicing, firmware packet builder, indirect command buffers inside packets, shared GPU MMU/TLB hierarchy/cross-engine shootdown, and verified boot/update rollback.

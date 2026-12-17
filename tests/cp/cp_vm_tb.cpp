@@ -88,6 +88,7 @@ struct RingCfg {
   uint32_t ptEnable = 0;
   uint64_t ptSatp = 0;
   uint32_t ptVmid = 0;
+  uint32_t engine = 0;
 };
 
 struct LaunchRec {
@@ -237,6 +238,7 @@ static void driveInputs() {
       dut->io_rings_0_ptEnable = c.ptEnable;
       dut->io_rings_0_ptSatp = c.ptSatp;
       dut->io_rings_0_ptVmid = c.ptVmid;
+      dut->io_rings_0_engine = c.engine;
       break;
     case 1:
       dut->io_rings_1_enable = c.enable;
@@ -254,6 +256,7 @@ static void driveInputs() {
       dut->io_rings_1_ptEnable = c.ptEnable;
       dut->io_rings_1_ptSatp = c.ptSatp;
       dut->io_rings_1_ptVmid = c.ptVmid;
+      dut->io_rings_1_engine = c.engine;
       break;
     case 2:
       dut->io_rings_2_enable = c.enable;
@@ -271,6 +274,7 @@ static void driveInputs() {
       dut->io_rings_2_ptEnable = c.ptEnable;
       dut->io_rings_2_ptSatp = c.ptSatp;
       dut->io_rings_2_ptVmid = c.ptVmid;
+      dut->io_rings_2_engine = c.engine;
       break;
     default:
       dut->io_rings_3_enable = c.enable;
@@ -288,6 +292,7 @@ static void driveInputs() {
       dut->io_rings_3_ptEnable = c.ptEnable;
       dut->io_rings_3_ptSatp = c.ptSatp;
       dut->io_rings_3_ptVmid = c.ptVmid;
+      dut->io_rings_3_engine = c.engine;
       break;
     }
   }

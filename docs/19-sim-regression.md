@@ -73,6 +73,7 @@ tests/cp/run.sh
 tests/cp/run_ctx.sh
 tests/cp/run_pkt.sh
 python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim
+python3 tests/run_a1c_engine_sim.py --sim build/obj_dir/aurora_sim
 python3 tests/mmu/run_mmu.py
 python3 tests/rop/run_rop.py
 python3 tests/iommu/run_iommu.py
@@ -162,7 +163,7 @@ functional RTL cycles, not performance claims.
 | l2-on-off (9 kernels) | PASS | `l2_bench` 78842 on / 73722 off; `l2_zero` 2042 on / 1018 off |
 | g3-scoreboard-smem | PASS | 1016 per kernel |
 | g3-unit (6 Chisel benches) | PASS | — |
-| mcu (120 stages, A2 scheduler) | PASS | 165556 |
+| mcu (139 stages, A2 scheduler + A1c kernel ring) | PASS | 408735 |
 | cp-unit / cp-context | PASS | 131 / 338 |
 | mmu-unit | PASS | 3219 (331 requests, 165 fault cases) |
 | rop-unit | PASS | 10/10 jobs |
