@@ -1646,8 +1646,33 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         }
         return pass ? 255u : 0u;
     };
+    // G6.6f implicit-LOD contract shared with the RTL TMU and the Python
+    // emulator: mag(x) = floor(min(|x|,64)*65536), rho is the largest
+    // axis-aligned derivative scaled to texels, and log2 is piecewise linear
+    // with eight fractional bits.
+    auto deriv_mag = [](uint32_t bits) -> uint32_t {
+        const uint32_t exp = (bits >> 23) & 0xffu;
+        const uint32_t frac = bits & 0x007fffffu;
+        if (exp == 0xffu) return frac == 0 ? 0x400000u : 0u;
+        uint64_t mant = exp == 0 ? frac : (frac | 0x00800000u);
+        const int shift = exp == 0 ? -133 : static_cast<int>(exp) - 134;
+        uint64_t val = shift >= 0 ? (mant << shift) : (mant >> -shift);
+        return static_cast<uint32_t>(std::min<uint64_t>(val, 0x400000u));
+    };
+    auto scaled_deriv = [&](uint32_t bits, uint32_t dim) -> uint64_t {
+        return std::min<uint64_t>(static_cast<uint64_t>(deriv_mag(bits)) * dim,
+                                  0xffffffffull);
+    };
+    auto lod_from_rho = [](uint64_t rho) -> int64_t {
+        if (rho < (1ull << 16)) return 0;
+        int msb = 0;
+        for (uint64_t t = rho; t > 1; t >>= 1) ++msb;
+        const uint64_t idx = (rho >> (msb - 8)) & 0xffu;
+        return (static_cast<int64_t>(msb - 16) << 16) |
+               static_cast<int64_t>(idx << 8);
+    };
     auto exact_level = [&](uint32_t level, uint32_t qu, uint32_t qv,
-                           int32_t off, uint32_t lane,
+                           int32_t off_u, int32_t off_v, uint32_t lane,
                            uint32_t ref_bits) -> std::array<uint8_t, 4> {
         const uint32_t lw = level_width(level);
         const uint32_t lh = level_height(level);
@@ -1656,8 +1681,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             if (static_cast<uint64_t>(i) >= n) i = n - 1;
             return static_cast<uint32_t>(i);
         };
-        const int64_t sx = static_cast<int64_t>(qu) * lw + off;
-        const int64_t sy = static_cast<int64_t>(qv) * lh;
+        const int64_t sx = static_cast<int64_t>(qu) * lw + off_u;
+        const int64_t sy = static_cast<int64_t>(qv) * lh + off_v;
         if (filter == 0) {
             const uint32_t x = clamp_index(sx >> 16, lw);
             const uint32_t y = clamp_index(sy >> 16, lh);
@@ -1706,23 +1731,30 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         }
         return out;
     };
-    const int32_t aniso_offsets[4] = {
-        aniso == 4 ? -24576 : aniso == 2 ? -16384 : 0,
-        aniso == 4 ? -8192 : aniso == 2 ? 16384 : 0,
-        aniso == 4 ? 8192 : 0,
-        aniso == 4 ? 24576 : 0};
+    // Bounded major-axis anisotropy contract shared with the RTL/emulator:
+    // axis lengths are L-infinity over the two screen-axis derivative
+    // components scaled to texels; ties pick U; tap count follows the ratio
+    // tiers major >= 2*minor (2 taps) and major >= 4*minor (4 taps), capped
+    // by the descriptor maximum, with a zero minor length using the maximum.
     auto exact_aniso = [&](uint32_t level, uint32_t qu, uint32_t qv,
-                           uint32_t lane,
+                           uint32_t lane, bool axis_v, uint32_t taps,
                            uint32_t ref_bits) -> std::array<uint8_t, 4> {
+        const int32_t offs[4] = {
+            taps == 4 ? -24576 : taps == 2 ? -16384 : 0,
+            taps == 4 ? -8192 : taps == 2 ? 16384 : 0,
+            taps == 4 ? 8192 : 0,
+            taps == 4 ? 24576 : 0};
         uint32_t sum[4] = {0, 0, 0, 0};
-        for (uint32_t s = 0; s < aniso; ++s) {
-            const auto c = exact_level(level, qu, qv, aniso_offsets[s], lane,
+        for (uint32_t s = 0; s < taps; ++s) {
+            const int32_t off_u = axis_v ? 0 : offs[s];
+            const int32_t off_v = axis_v ? offs[s] : 0;
+            const auto c = exact_level(level, qu, qv, off_u, off_v, lane,
                                        ref_bits);
             for (int ch = 0; ch < 4; ++ch) sum[ch] += c[ch];
         }
         std::array<uint8_t, 4> out{};
         for (int ch = 0; ch < 4; ++ch)
-            out[ch] = static_cast<uint8_t>((sum[ch] + aniso / 2) / aniso);
+            out[ch] = static_cast<uint8_t>((sum[ch] + taps / 2) / taps);
         return out;
     };
     auto wrap_byte = [&](float encoded) -> uint8_t {
@@ -1794,32 +1826,6 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return as_bits(0.0f);
     };
 
-    // G6.6f implicit-LOD contract shared with the RTL TMU and the Python
-    // emulator: mag(x) = floor(min(|x|,64)*65536), rho is the largest
-    // axis-aligned derivative scaled to texels, and log2 is piecewise linear
-    // with eight fractional bits.
-    auto deriv_mag = [](uint32_t bits) -> uint32_t {
-        const uint32_t exp = (bits >> 23) & 0xffu;
-        const uint32_t frac = bits & 0x007fffffu;
-        if (exp == 0xffu) return frac == 0 ? 0x400000u : 0u;
-        uint64_t mant = exp == 0 ? frac : (frac | 0x00800000u);
-        const int shift = exp == 0 ? -133 : static_cast<int>(exp) - 134;
-        uint64_t val = shift >= 0 ? (mant << shift) : (mant >> -shift);
-        return static_cast<uint32_t>(std::min<uint64_t>(val, 0x400000u));
-    };
-    auto scaled_deriv = [&](uint32_t bits, uint32_t dim) -> uint64_t {
-        return std::min<uint64_t>(static_cast<uint64_t>(deriv_mag(bits)) * dim,
-                                  0xffffffffull);
-    };
-    auto lod_from_rho = [](uint64_t rho) -> int64_t {
-        if (rho < (1ull << 16)) return 0;
-        int msb = 0;
-        for (uint64_t t = rho; t > 1; t >>= 1) ++msb;
-        const uint64_t idx = (rho >> (msb - 8)) & 0xffu;
-        return (static_cast<int64_t>(msb - 16) << 16) |
-               static_cast<int64_t>(idx << 8);
-    };
-
     for (uint32_t lane = 0; lane < 32; ++lane) {
         if (!(mask & (1u << lane))) continue;
         uint32_t r[4] = {0, 0, 0, 0};
@@ -1872,13 +1878,35 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const uint32_t qu = q16_coord(raw_u, wrap_u);
             const uint32_t qv = q16_coord(raw_v, wrap_v);
             int64_t lq = 0;
+            uint32_t eff_taps = aniso;
+            bool axis_v = false;
             if (op == aisa::tex::TEX_GRAD) {
-                const uint64_t rho = std::max(
-                    std::max(scaled_deriv(w.r[(i.ra + 2) & 31][lane], width),
-                             scaled_deriv(w.r[(i.ra + 3) & 31][lane], height)),
-                    std::max(scaled_deriv(w.r[(i.ra + 4) & 31][lane], width),
-                             scaled_deriv(w.r[(i.ra + 5) & 31][lane], height)));
+                const uint64_t da =
+                    scaled_deriv(w.r[(i.ra + 2) & 31][lane], width);
+                const uint64_t db =
+                    scaled_deriv(w.r[(i.ra + 3) & 31][lane], height);
+                const uint64_t dc =
+                    scaled_deriv(w.r[(i.ra + 4) & 31][lane], width);
+                const uint64_t dd =
+                    scaled_deriv(w.r[(i.ra + 5) & 31][lane], height);
+                const uint64_t rho =
+                    std::max(std::max(da, db), std::max(dc, dd));
                 lq = lod_from_rho(rho);
+                const uint64_t ulen = std::max(da, dc);
+                const uint64_t vlen = std::max(db, dd);
+                axis_v = vlen > ulen;
+                const uint64_t major = std::max(ulen, vlen);
+                const uint64_t minor = std::min(ulen, vlen);
+                if (aniso <= 1 || major == 0)
+                    eff_taps = 1;
+                else if (minor == 0)
+                    eff_taps = aniso;
+                else if (aniso >= 4 && major >= 4 * minor)
+                    eff_taps = 4;
+                else if (aniso >= 2 && major >= 2 * minor)
+                    eff_taps = 2;
+                else
+                    eff_taps = 1;
             } else if (op == aisa::tex::TXL) {
                 float lodf = as_float(w.r[(i.ra + 2) & 31][lane]);
                 if (!std::isfinite(lodf)) lodf = 0.0f;
@@ -1903,8 +1931,10 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 const uint32_t b = std::min(a + 1, mips - 1);
                 if (a == b) wgt = 0;
                 if (exact) {
-                    const auto ca = exact_aniso(a, qu, qv, lane, ref_bits);
-                    const auto cb = exact_aniso(b, qu, qv, lane, ref_bits);
+                    const auto ca = exact_aniso(a, qu, qv, lane, axis_v,
+                                                eff_taps, ref_bits);
+                    const auto cb = exact_aniso(b, qu, qv, lane, axis_v,
+                                                eff_taps, ref_bits);
                     for (int n = 0; n < 4; ++n)
                         c[n] = static_cast<uint8_t>(
                             (ca[n] * (65536 - wgt) + cb[n] * wgt + 32768) >>
@@ -1923,7 +1953,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 const uint32_t mip = std::min<uint32_t>(
                     static_cast<uint32_t>((lq + 0x8000) >> 16), mips - 1);
                 if (exact) {
-                    const auto e = exact_aniso(mip, qu, qv, lane, ref_bits);
+                    const auto e = exact_aniso(mip, qu, qv, lane, axis_v,
+                                               eff_taps, ref_bits);
                     for (int n = 0; n < 4; ++n) c[n] = e[n];
                 } else if (!filtered8(mip, u, v, lane, c)) {
                     return false;

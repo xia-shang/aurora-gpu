@@ -1737,8 +1737,11 @@ class _Sim:
         LOD from ra+2.  RGBA8 UNORM/sRGB, RGBA8 UINT/SINT (nearest only) and
         BC1..BC5 block-compressed formats are supported; CLAMP_TO_EDGE,
         REPEAT, MIRRORED_REPEAT and CLAMP_TO_BORDER (three border colours) are
-        the address modes.  Anisotropy, cube/array images and depth compare are
-        rejected loudly.
+        the address modes.  Depth compare (all eight VkCompareOp values) and
+        bounded major-axis anisotropy (TEX.GRAD selects the U/V major axis and
+        1/2/4 taps from the derivative ratio; TEX/TXL keep the fixed U-axis
+        maximum; compare+aniso is rejected) are implemented.  Cube/array
+        images are rejected loudly.
         """
         op = inst.op_base
         if op not in (0, 1, 3, 6):
@@ -2049,11 +2052,71 @@ class _Sim:
         ref_bits = 0
         ref_float = 0.0
 
+        # G6.6f implicit-LOD contract, shared word-for-word with the RTL TMU
+        # and RefBackend:
+        #   mag(x) = floor(min(|x|, 64) * 65536)
+        #   rho    = max(mag(dx_u)*width, mag(dx_v)*height,
+        #                mag(dy_u)*width, mag(dy_v)*height)
+        #   lodQ   = (msb(rho)-16)<<16 + ((rho >> (msb(rho)-8)) & 0xff)<<8
+        # (axis-aligned major derivative, piecewise-linear log2).
+        def deriv_mag(bits: int) -> int:
+            exp = (bits >> 23) & 0xFF
+            frac = bits & 0x7FFFFF
+            if exp == 0xFF:
+                return 0 if frac else 0x400000
+            mant = frac if exp == 0 else frac | 0x800000
+            shift = -133 if exp == 0 else exp - 134
+            val = mant << shift if shift >= 0 else mant >> -shift
+            return min(val, 0x400000)
+
+        def scaled_deriv(bits: int, dim: int) -> int:
+            return min(deriv_mag(bits) * dim, 0xFFFFFFFF)
+
+        def grad_components(lane: int) -> tuple[int, int, int, int]:
+            def reg(k: int) -> int:
+                return self._read_reg(warp, lane, inst.ra + k, inst.ra_uni)
+            return (scaled_deriv(reg(2), width),
+                    scaled_deriv(reg(3), height),
+                    scaled_deriv(reg(4), width),
+                    scaled_deriv(reg(5), height))
+
+        def aniso_selection(lane: int) -> tuple[bool, int]:
+            """Bounded major-axis anisotropy contract (shared with RTL/C++).
+
+            TEX/TXL have no derivative source and keep the descriptor's fixed
+            U-axis tap count.  TEX.GRAD compares the U and V axis derivative
+            lengths (L-infinity over the two screen axes) and selects the
+            longer axis (ties -> U); taps are capped by the sampler maximum
+            and the ratio tiers 2x (major >= 2*minor) and 4x (major >=
+            4*minor); a zero minor length is an unbounded ratio and uses the
+            sampler maximum.
+            """
+            if not grad:
+                return False, aniso
+            a, b, c, d = grad_components(lane)
+            ulen = max(a, c)
+            vlen = max(b, d)
+            axis_v = vlen > ulen
+            major = max(ulen, vlen)
+            minor = min(ulen, vlen)
+            if aniso <= 1 or major == 0:
+                n = 1
+            elif minor == 0:
+                n = aniso
+            elif aniso >= 4 and major >= 4 * minor:
+                n = 4
+            elif aniso >= 2 and major >= 2 * minor:
+                n = 2
+            else:
+                n = 1
+            return axis_v, n
+
         def sample_level(i: int, qu: int, qv: int, lane: int,
-                         off: int = 0) -> tuple[int, int, int, int]:
+                         off: int = 0, axis_v: bool = False
+                         ) -> tuple[int, int, int, int]:
             w, h = level_dims(i)
-            sx = qu * w + off
-            sy = qv * h
+            sx = qu * w + (0 if axis_v else off)
+            sy = qv * h + (off if axis_v else 0)
             if filt == 0:
                 x = clamp_index(sx >> 16, w)
                 y = clamp_index(sy >> 16, h)
@@ -2092,41 +2155,6 @@ class _Sim:
                 out.append((val + (1 << 31)) >> 32)
             return tuple(out)  # type: ignore[return-value]
 
-        aniso_offsets = ([0] if aniso == 1 else
-                         [-16384, 16384] if aniso == 2 else
-                         [-24576, -8192, 8192, 24576])
-
-        def aniso_level(i: int, qu: int, qv: int,
-                        lane: int) -> tuple[int, int, int, int]:
-            samples = [sample_level(i, qu, qv, lane, o)
-                       for o in aniso_offsets]
-            return tuple(
-                (sum(v[ch] for v in samples) + aniso // 2) // aniso
-                for ch in range(4))  # type: ignore[return-value]
-
-        def outside01(x: float) -> bool:
-            return not math.isfinite(x) or x < 0.0 or x > 1.0
-
-        # G6.6f implicit-LOD contract, shared word-for-word with the RTL TMU
-        # and RefBackend:
-        #   mag(x) = floor(min(|x|, 64) * 65536)
-        #   rho    = max(mag(dx_u)*width, mag(dx_v)*height,
-        #                mag(dy_u)*width, mag(dy_v)*height)
-        #   lodQ   = (msb(rho)-16)<<16 + ((rho >> (msb(rho)-8)) & 0xff)<<8
-        # (axis-aligned major derivative, piecewise-linear log2).
-        def deriv_mag(bits: int) -> int:
-            exp = (bits >> 23) & 0xFF
-            frac = bits & 0x7FFFFF
-            if exp == 0xFF:
-                return 0 if frac else 0x400000
-            mant = frac if exp == 0 else frac | 0x800000
-            shift = -133 if exp == 0 else exp - 134
-            val = mant << shift if shift >= 0 else mant >> -shift
-            return min(val, 0x400000)
-
-        def scaled_deriv(bits: int, dim: int) -> int:
-            return min(deriv_mag(bits) * dim, 0xFFFFFFFF)
-
         def lod_from_rho(rho: int) -> int:
             if rho < (1 << 16):
                 return 0
@@ -2135,13 +2163,24 @@ class _Sim:
             return ((msb - 16) << 16) | (idx << 8)
 
         def grad_rho(lane: int) -> int:
-            def reg(k: int) -> int:
-                return self._read_reg(warp, lane, inst.ra + k, inst.ra_uni)
-            return max(
-                scaled_deriv(reg(2), width),
-                scaled_deriv(reg(3), height),
-                scaled_deriv(reg(4), width),
-                scaled_deriv(reg(5), height))
+            return max(grad_components(lane))
+
+        def aniso_offsets(n: int) -> list[int]:
+            return ([0] if n == 1 else
+                    [-16384, 16384] if n == 2 else
+                    [-24576, -8192, 8192, 24576])
+
+        def aniso_level(i: int, qu: int, qv: int, lane: int,
+                        axis_v: bool, n: int
+                        ) -> tuple[int, int, int, int]:
+            samples = [sample_level(i, qu, qv, lane, o, axis_v)
+                       for o in aniso_offsets(n)]
+            return tuple(
+                (sum(v[ch] for v in samples) + n // 2) // n
+                for ch in range(4))  # type: ignore[return-value]
+
+        def outside01(x: float) -> bool:
+            return not math.isfinite(x) or x < 0.0 or x > 1.0
 
         def border_rgba() -> tuple[int, int, int, int]:
             if compare:
@@ -2215,20 +2254,21 @@ class _Sim:
                         lq = min(max(lq, min(lo, hi)), hi)
                     else:
                         lq = min(max(lq, 0), max_lq)
+                    axis_v, aniso_taps = aniso_selection(lane)
                     if trilinear:
                         a = lq >> 16
                         wgt = lq & 0xFFFF
                         b = min(a + 1, mips - 1)
                         if a == b:
                             wgt = 0
-                        ca = aniso_level(a, qu, qv, lane)
-                        cb = aniso_level(b, qu, qv, lane)
+                        ca = aniso_level(a, qu, qv, lane, axis_v, aniso_taps)
+                        cb = aniso_level(b, qu, qv, lane, axis_v, aniso_taps)
                         c = tuple(
                             (ca[ch] * (65536 - wgt) + cb[ch] * wgt + 32768)
                             >> 16 for ch in range(4))  # type: ignore[assignment]
                     else:
                         mip = min((lq + 0x8000) >> 16, mips - 1)
-                        c = aniso_level(mip, qu, qv, lane)
+                        c = aniso_level(mip, qu, qv, lane, axis_v, aniso_taps)
                     out = [encode(v) for v in c]
             for n in range(4):
                 self._write_reg(warp, lane, inst.rd + n, out[n])

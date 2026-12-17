@@ -196,8 +196,12 @@ constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
 constexpr uint32_t TEXTURE_BORDER_SHIFT = 2;
 constexpr uint32_t TEXTURE_BORDER_MASK = 0x3u;
 // Bits 4..5: anisotropy exponent (0 = 1x, 1 = 2x, 2 = 4x; 3 reserved).
-// Anisotropy is the bounded fixed-LOD U-axis filter: 1/2/4 filtered taps
-// inside one texel.  It is not derivative-based elliptical filtering.
+// This is the sampler maximum.  TEX.GRAD selects the U or V major axis and a
+// 1/2/4 tap tier from the derivative ratio (L-infinity axis lengths; ties
+// pick U; tiers major >= 2*minor and major >= 4*minor, zero minor uses the
+// maximum); TEX/TXL have no derivatives and keep the fixed U-axis maximum.
+// The truncation is a bounded major-axis filter inside one texel, not a full
+// rotated elliptical footprint.
 constexpr uint32_t TEXTURE_ANISO_SHIFT = 4;
 constexpr uint32_t TEXTURE_ANISO_MASK = 0x3u;
 constexpr uint32_t TEXTURE_ANISO_MAX = 4;

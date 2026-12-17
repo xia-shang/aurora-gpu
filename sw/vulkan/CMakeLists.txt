@@ -927,6 +927,11 @@ add_test(NAME texture_sampling COMMAND test_textures)
 add_test(NAME texture_lod COMMAND test_textures)
 set_tests_properties(texture_lod PROPERTIES
   ENVIRONMENT "AURORA_VK_LOD_OUT=${CMAKE_CURRENT_BINARY_DIR}/texture_lod.bin")
+# G6.6i: bounded major-axis anisotropy host pixel row (derivative-ratio axis
+# selection and 1/2/4 tap tiers).
+add_test(NAME texture_anisotropy_host COMMAND test_textures)
+set_tests_properties(texture_anisotropy_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_ANISO_ONLY=1")
 add_test(NAME texture_astc_host COMMAND test_textures)
 set_tests_properties(texture_astc_host PROPERTIES
   ENVIRONMENT "AURORA_VK_ASTC_ONLY=1")
@@ -1528,6 +1533,21 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/lod_rtl")
   set_tests_properties(texture_lod_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # G6.6i: bounded major-axis anisotropy pixel test.  A stretched quad drives
+  # the derivative ratio to select U or V major axis and 1/2/4 taps; RefBackend
+  # and RTL images must be byte-identical, with loud rejection of unsupported
+  # anisotropy ratios and compare+anisotropy.  Skips (77) without AURORA_SIM.
+  add_test(NAME texture_anisotropy_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_aniso_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/aniso_rtl")
+  set_tests_properties(texture_anisotropy_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
