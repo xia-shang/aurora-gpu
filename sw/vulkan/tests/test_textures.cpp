@@ -2738,6 +2738,763 @@ bool test_astc(Ctx& ctx, const char* out_path) {
     return ok;
 }
 
+
+// ---------------------------------------------------------------------------
+// G6.6j: bounded 2D array texture Vulkan test (host RefBackend and RTL).
+// ---------------------------------------------------------------------------
+bool create_image_array(Ctx& ctx, Image* out, uint32_t w, uint32_t h,
+                        uint32_t mips, uint32_t layers, VkFormat format,
+                        VkImageUsageFlags usage, VkImageViewType view_type,
+                        uint32_t base_layer, uint32_t layer_count) {
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = format;
+    ii.extent = {w, h, 1};
+    ii.mipLevels = mips;
+    ii.arrayLayers = layers;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.usage = usage;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) != VK_SUCCESS) {
+        EXPECT(false, "array image create");
+        return false;
+    }
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = 0;
+    if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
+            VK_SUCCESS ||
+        vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
+            VK_SUCCESS) {
+        EXPECT(false, "array image bind");
+        return false;
+    }
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = out->image;
+    vi.viewType = view_type;
+    vi.format = format;
+    vi.subresourceRange = {
+        format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                       : VK_IMAGE_ASPECT_COLOR_BIT,
+        0, mips, base_layer, layer_count};
+    if (vkCreateImageView(ctx.device, &vi, nullptr, &out->view) != VK_SUCCESS) {
+        EXPECT(false, "array image view create");
+        return false;
+    }
+    return true;
+}
+
+bool test_array(Ctx& ctx, const char* out_path) {
+    constexpr uint32_t kSize = 16;
+    constexpr uint32_t kTex = 8;
+    constexpr uint32_t kLayers = 3;
+    constexpr uint32_t kMips = 3;
+    constexpr size_t kCompOutBytes = 32 * 16;
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.phys, &props);
+    EXPECT(props.limits.maxImageArrayLayers == 64,
+           "maxImageArrayLayers advertises the bounded 64-layer limit");
+    VkImageFormatProperties ifp{};
+    const VkImageUsageFlags array_usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+               VK_IMAGE_TILING_LINEAR, array_usage, 0,
+               &ifp) == VK_SUCCESS &&
+               ifp.maxArrayLayers == 64,
+           "format properties advertise 64 array layers for sampled/transfer");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+               VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0,
+               &ifp) == VK_SUCCESS &&
+               ifp.maxArrayLayers == 1,
+           "colour-attachment format properties stay single-layer");
+
+    auto pixel = [](uint32_t layer, uint32_t mip, uint32_t x, uint32_t y,
+                    uint32_t c) -> uint8_t {
+        const uint32_t v = 13u + layer * 71u + mip * 37u + x * 19u +
+                           y * 29u + c * 53u + (((x + y) & 1u) ? 23u : 0u);
+        return static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto mip_dim = [](uint32_t mip) {
+        return std::max(1u, kTex >> mip);
+    };
+    uint64_t layer_size = 0;
+    for (uint32_t m = 0; m < kMips; ++m)
+        layer_size += static_cast<uint64_t>(mip_dim(m)) * mip_dim(m) * 4;
+    const uint64_t image_bytes = layer_size * kLayers;
+
+    auto submit_cb = [&](const char* what) -> bool {
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        const VkResult r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) {
+            EXPECT(false, what);
+            return false;
+        }
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+        return true;
+    };
+
+    Image tex{};
+    bool ok = create_image_array(ctx, &tex, kTex, kTex, kMips, kLayers,
+                                 VK_FORMAT_R8G8B8A8_UNORM, array_usage,
+                                 VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, kLayers);
+    if (!ok) return false;
+
+    // Dense layer-major layout: each layer holds its complete mip ladder.
+    for (uint32_t l = 0; l < kLayers; ++l) {
+        for (uint32_t m = 0; m < kMips; ++m) {
+            VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, m, l};
+            VkSubresourceLayout lay{};
+            vkGetImageSubresourceLayout(ctx.device, tex.image, &sub, &lay);
+            uint64_t mip_off = 0;
+            for (uint32_t j = 0; j < m; ++j)
+                mip_off += static_cast<uint64_t>(mip_dim(j)) * mip_dim(j) * 4;
+            const uint32_t w = mip_dim(m);
+            EXPECT(lay.offset == l * layer_size + mip_off &&
+                       lay.rowPitch == w * 4 &&
+                       lay.size == static_cast<uint64_t>(w) * w * 4 &&
+                       lay.arrayPitch == layer_size &&
+                       lay.depthPitch == layer_size,
+                   "array subresource layout is tightly packed layer-major");
+        }
+    }
+    std::printf("ok   array image layout: %u layers x %u mips, layer stride "
+                "%llu bytes\n",
+                kLayers, kMips, static_cast<unsigned long long>(layer_size));
+
+    std::vector<std::vector<uint8_t>> mip_packed(kMips);
+    std::vector<uint8_t> staging;
+    std::vector<uint64_t> mip_off(kMips, 0);
+    for (uint32_t m = 0; m < kMips; ++m) {
+        const uint32_t w = mip_dim(m);
+        mip_off[m] = staging.size();
+        mip_packed[m].resize(static_cast<size_t>(kLayers) * w * w * 4);
+        for (uint32_t l = 0; l < kLayers; ++l)
+            for (uint32_t y = 0; y < w; ++y)
+                for (uint32_t x = 0; x < w; ++x)
+                    for (uint32_t c = 0; c < 4; ++c)
+                        mip_packed[m][((static_cast<size_t>(l) * w * w +
+                                        y * w + x) * 4) + c] =
+                            pixel(l, m, x, y, c);
+        staging.insert(staging.end(), mip_packed[m].begin(),
+                       mip_packed[m].end());
+    }
+    VkDeviceMemory stage_mem = VK_NULL_HANDLE;
+    VkBuffer stage = make_buffer(ctx, staging.size(),
+                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                 &stage_mem);
+    if (!stage) return false;
+    {
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, stage_mem, 0, VK_WHOLE_SIZE, 0,
+                             &map));
+        std::memcpy(map, staging.data(), staging.size());
+        vkUnmapMemory(ctx.device, stage_mem);
+    }
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    for (uint32_t m = 0; m < kMips; ++m) {
+        const uint32_t w = mip_dim(m);
+        VkBufferImageCopy r{};
+        r.bufferOffset = mip_off[m];
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, kLayers};
+        r.imageExtent = {w, w, 1};
+        vkCmdCopyBufferToImage(ctx.cb, stage, tex.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    }
+    VkImageMemoryBarrier bar{};
+    bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    bar.image = tex.image;
+    bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0, kLayers};
+    vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &bar);
+    ok = ok && submit_cb("array upload submit");
+    destroy_buffer(ctx, stage, stage_mem);
+
+    // Per-layer/per-mip readback and one multi-layer readback.
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    VkBuffer rb = make_buffer(ctx, image_bytes,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    if (!rb) return false;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    uint64_t boff = 0;
+    for (uint32_t l = 0; l < kLayers; ++l) {
+        for (uint32_t m = 0; m < kMips; ++m) {
+            const uint32_t w = mip_dim(m);
+            VkBufferImageCopy r{};
+            r.bufferOffset = boff;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, l, 1};
+            r.imageExtent = {w, w, 1};
+            vkCmdCopyImageToBuffer(ctx.cb, tex.image, VK_IMAGE_LAYOUT_GENERAL,
+                                   rb, 1, &r);
+            boff += static_cast<uint64_t>(w) * w * 4;
+        }
+    }
+    ok = ok && submit_cb("array per-layer readback submit");
+    {
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, rb_mem, 0, VK_WHOLE_SIZE, 0, &map));
+        const uint8_t* got = static_cast<const uint8_t*>(map);
+        size_t off = 0;
+        bool exact = true;
+        for (uint32_t l = 0; l < kLayers; ++l) {
+            for (uint32_t m = 0; m < kMips; ++m) {
+                const uint32_t w = mip_dim(m);
+                for (uint32_t y = 0; y < w; ++y)
+                    for (uint32_t x = 0; x < w; ++x)
+                        for (uint32_t c = 0; c < 4; ++c) {
+                            const uint8_t want = pixel(l, m, x, y, c);
+                            if (got[off++] != want) exact = false;
+                        }
+            }
+        }
+        vkUnmapMemory(ctx.device, rb_mem);
+        EXPECT(exact, "array per-layer/mip readback matches upload");
+        if (exact)
+            std::printf("ok   array transfer readback: %llu bytes across %u "
+                        "layers x %u mips\n",
+                        static_cast<unsigned long long>(image_bytes), kLayers,
+                        kMips);
+        ok = ok && exact;
+    }
+    {
+        const uint64_t mip0_bytes =
+            static_cast<uint64_t>(kLayers) * kTex * kTex * 4;
+        VkDeviceMemory ml_mem = VK_NULL_HANDLE;
+        VkBuffer ml = make_buffer(ctx, mip0_bytes,
+                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT, &ml_mem);
+        if (!ml) return false;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        VkBufferImageCopy r{};
+        r.bufferOffset = 0;
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, kLayers};
+        r.imageExtent = {kTex, kTex, 1};
+        vkCmdCopyImageToBuffer(ctx.cb, tex.image, VK_IMAGE_LAYOUT_GENERAL, ml,
+                               1, &r);
+        ok = ok && submit_cb("array multi-layer readback submit");
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, ml_mem, 0, VK_WHOLE_SIZE, 0, &map));
+        const bool exact =
+            std::memcmp(map, mip_packed[0].data(), mip_packed[0].size()) == 0;
+        vkUnmapMemory(ctx.device, ml_mem);
+        EXPECT(exact, "array layerCount=3 readback matches packed slices");
+        if (exact)
+            std::printf("ok   array multi-layer copy: region layerCount=3 "
+                        "-> %llu dense bytes\n",
+                        static_cast<unsigned long long>(mip0_bytes));
+        ok = ok && exact;
+        destroy_buffer(ctx, ml, ml_mem);
+    }
+    // Transition the sampled array image to SHADER_READ_ONLY_OPTIMAL.
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bar.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
+                         0, nullptr, 1, &bar);
+    ok = ok && submit_cb("array sample transition submit");
+    destroy_buffer(ctx, rb, rb_mem);
+
+    // ---- layered integer texelFetch (usampler2DArray/isampler2DArray) with
+    // ---- a baseArrayLayer=1, layerCount=2 subset view.
+    auto int_pixel = [](uint32_t layer, uint32_t x, uint32_t y,
+                        uint32_t c) -> uint8_t {
+        return static_cast<uint8_t>((layer * 67u + x * 11u + y * 17u +
+                                     c * 31u + 5u) & 0xFFu);
+    };
+    const uint32_t kIntW = 8, kIntH = 4;
+    std::vector<uint8_t> int_data(static_cast<size_t>(kLayers) * kIntW *
+                                  kIntH * 4);
+    for (uint32_t l = 0; l < kLayers; ++l)
+        for (uint32_t y = 0; y < kIntH; ++y)
+            for (uint32_t x = 0; x < kIntW; ++x)
+                for (uint32_t c = 0; c < 4; ++c)
+                    int_data[((static_cast<size_t>(l) * kIntW * kIntH +
+                               y * kIntW + x) * 4) + c] =
+                        int_pixel(l, x, y, c);
+    Image itex_u{}, itex_i{};
+    ok = ok && create_image_array(ctx, &itex_u, kIntW, kIntH, 1, kLayers,
+                                  VK_FORMAT_R8G8B8A8_UINT, array_usage,
+                                  VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, kLayers);
+    ok = ok && create_image_array(ctx, &itex_i, kIntW, kIntH, 1, kLayers,
+                                  VK_FORMAT_R8G8B8A8_SINT, array_usage,
+                                  VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, kLayers);
+    VkImageView sub_u = VK_NULL_HANDLE, sub_i = VK_NULL_HANDLE;
+    {
+        VkDeviceMemory is_mem = VK_NULL_HANDLE;
+        VkBuffer is_buf = make_buffer(ctx, int_data.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                      &is_mem);
+        if (!is_buf) return false;
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, is_mem, 0, VK_WHOLE_SIZE, 0, &map));
+        std::memcpy(map, int_data.data(), int_data.size());
+        vkUnmapMemory(ctx.device, is_mem);
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        VkBufferImageCopy r{};
+        r.bufferOffset = 0;
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, kLayers};
+        r.imageExtent = {kIntW, kIntH, 1};
+        vkCmdCopyBufferToImage(ctx.cb, is_buf, itex_u.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        vkCmdCopyBufferToImage(ctx.cb, is_buf, itex_i.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        for (Image* img : {&itex_u, &itex_i}) {
+            VkImageMemoryBarrier b2{};
+            b2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b2.image = img->image;
+            b2.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                   kLayers};
+            vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &b2);
+        }
+        ok = ok && submit_cb("integer array upload submit");
+        destroy_buffer(ctx, is_buf, is_mem);
+    }
+    for (Image* img : {&itex_u, &itex_i}) {
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = img->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        vi.format = img->image ? (img == &itex_u
+                                      ? VK_FORMAT_R8G8B8A8_UINT
+                                      : VK_FORMAT_R8G8B8A8_SINT)
+                               : VK_FORMAT_UNDEFINED;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, 2};
+        VkImageView* dst = img == &itex_u ? &sub_u : &sub_i;
+        VK_CHECK(vkCreateImageView(ctx.device, &vi, nullptr, dst));
+    }
+    VkSampler ismp = VK_NULL_HANDLE;
+    ok = ok && create_int_sampler(ctx, VK_FILTER_NEAREST,
+                                  VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                  VK_BORDER_COLOR_INT_TRANSPARENT_BLACK,
+                                  &ismp);
+    VkDeviceMemory comp_mem = VK_NULL_HANDLE;
+    VkBuffer comp_buf = make_buffer(ctx, kCompOutBytes,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                    &comp_mem);
+    if (!comp_buf) return false;
+    std::vector<uint8_t> out_all;
+    for (int is_signed = 0; is_signed < 2; ++is_signed) {
+        IntPipeline ip{};
+        const char* spv = is_signed ? "array_fetch_i.spv" : "array_fetch.spv";
+        ok = ok && create_int_pipeline(ctx, spv, &ip);
+        if (!ok) break;
+        update_int_desc(ctx, ip, is_signed ? sub_i : sub_u, ismp, comp_buf,
+                        kCompOutBytes);
+        VkResult sr = VK_SUCCESS;
+        ok = ok && dispatch_int(ctx, ip, &sr);
+        EXPECT(sr == VK_SUCCESS, "array integer fetch dispatch");
+        std::vector<uint8_t> got(kCompOutBytes, 0);
+        {
+            void* map = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, comp_mem, 0, VK_WHOLE_SIZE, 0,
+                                 &map));
+            std::memcpy(got.data(), map, kCompOutBytes);
+            vkUnmapMemory(ctx.device, comp_mem);
+        }
+        uint32_t mismatches = 0;
+        for (uint32_t i = 0; i < 32; ++i) {
+            const uint32_t x = i & 7u;
+            const uint32_t y = (i >> 3) & 3u;
+            const uint32_t layer = 1u + (i & 1u);  // view baseArrayLayer=1
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint8_t b = int_pixel(layer, x, y, c);
+                const uint32_t w = is_signed
+                    ? static_cast<uint32_t>(static_cast<int32_t>(
+                          static_cast<int8_t>(b)))
+                    : static_cast<uint32_t>(b);
+                uint32_t g = 0;
+                std::memcpy(&g, got.data() + i * 16 + c * 4, 4);
+                if (g != w) ++mismatches;
+            }
+        }
+        EXPECT(mismatches == 0, "array integer fetch matches CPU reference");
+        if (mismatches == 0)
+            std::printf("ok   array %s 2D_ARRAY subset view texelFetch: "
+                        "32/32 records exact\n",
+                        is_signed ? "RGBA8_SINT" : "RGBA8_UINT");
+        ok = ok && mismatches == 0;
+        out_all.insert(out_all.end(), got.begin(), got.end());
+        destroy_int_pipeline(ctx, &ip);
+    }
+    destroy_buffer(ctx, comp_buf, comp_mem);
+    if (ismp) vkDestroySampler(ctx.device, ismp, nullptr);
+    if (sub_u) vkDestroyImageView(ctx.device, sub_u, nullptr);
+    if (sub_i) vkDestroyImageView(ctx.device, sub_i, nullptr);
+    destroy_image(ctx, &itex_u);
+    destroy_image(ctx, &itex_i);
+
+    // ---- graphics: nearest, linear and trilinear/mip sampling of the array.
+    VkRenderPass rp = VK_NULL_HANDLE;
+    ok = ok && create_render_pass(ctx, &rp);
+    Image target{};
+    ok = ok && create_image_format(ctx, &target, kSize, kSize,
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    ok = ok && create_framebuffer(ctx, rp, target, &fb, kSize);
+    Pipeline pipe{};
+    ok = ok && create_texture_pipeline(ctx, rp, "array_sample", &pipe, kSize);
+    VkDeviceMemory rbmem = VK_NULL_HANDLE;
+    VkBuffer rb16 = make_buffer(ctx, kSize * kSize * 4ull,
+                                VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rbmem);
+    if (!rb16) return false;
+    if (!ok) return false;
+
+    auto texf = [&](uint32_t layer, uint32_t mip, int x, int y,
+                    uint32_t c) -> float {
+        const int w = static_cast<int>(mip_dim(mip));
+        x = std::min(std::max(x, 0), w - 1);
+        y = std::min(std::max(y, 0), w - 1);
+        return static_cast<float>(pixel(layer, mip,
+                                        static_cast<uint32_t>(x),
+                                        static_cast<uint32_t>(y), c));
+    };
+    auto cpu_sample = [&](uint32_t layer, uint32_t mip, float u, float v,
+                          bool linear, float out[4]) {
+        u = wrap_coord_mode(u, 0);
+        v = wrap_coord_mode(v, 0);
+        const float w = static_cast<float>(mip_dim(mip));
+        if (!linear) {
+            const int x = static_cast<int>(std::floor(u * w));
+            const int y = static_cast<int>(std::floor(v * w));
+            for (uint32_t c = 0; c < 4; ++c) out[c] = texf(layer, mip, x, y, c);
+            return;
+        }
+        const float fx = u * w - 0.5f;
+        const float fy = v * w - 0.5f;
+        const float x0f = std::floor(fx);
+        const float y0f = std::floor(fy);
+        const float tx = fx - x0f;
+        const float ty = fy - y0f;
+        const int x0 = static_cast<int>(x0f), y0 = static_cast<int>(y0f);
+        for (uint32_t c = 0; c < 4; ++c) {
+            const float top = lerp(texf(layer, mip, x0, y0, c),
+                                   texf(layer, mip, x0 + 1, y0, c), tx);
+            const float bot = lerp(texf(layer, mip, x0, y0 + 1, c),
+                                   texf(layer, mip, x0 + 1, y0 + 1, c), tx);
+            out[c] = lerp(top, bot, ty);
+        }
+    };
+
+    struct SampleCase {
+        const char* name;
+        float span;
+        VkFilter filter;
+        VkSamplerMipmapMode mipmode;
+        float bias;
+        int tolerance;
+        bool trilinear;
+    } sample_cases[] = {
+        {"array nearest level0", 1.0f, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0, false},
+        {"array linear level0", 1.0f, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 1, false},
+        {"array trilinear mip blend", 4.0f, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, -0.5f, 2, true},
+    };
+    std::vector<uint8_t> nearest_image;
+    for (const SampleCase& sc : sample_cases) {
+        Vertex verts[6];
+        for (int i = 0; i < 6; ++i) {
+            std::memcpy(&verts[i], &kQuad[i], sizeof(Vertex));
+            verts[i].uv[0] *= sc.span;
+            verts[i].uv[1] *= sc.span;
+        }
+        VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+        VkBuffer vb = make_buffer(ctx, sizeof verts,
+                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                  &vb_mem);
+        if (!vb) return false;
+        void* vb_map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0,
+                             &vb_map));
+        std::memcpy(vb_map, verts, sizeof verts);
+        vkUnmapMemory(ctx.device, vb_mem);
+        VkSamplerCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        si.magFilter = sc.filter;
+        si.minFilter = sc.filter;
+        si.mipmapMode = sc.mipmode;
+        si.addressModeU = si.addressModeV = si.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.mipLodBias = sc.bias;
+        si.minLod = 0.0f;
+        si.maxLod = 3.0f;
+        VkSampler sampler = VK_NULL_HANDLE;
+        ok = ok && vkCreateSampler(ctx.device, &si, nullptr, &sampler) ==
+                       VK_SUCCESS;
+        std::vector<uint8_t> got;
+        if (ok)
+            ok = draw_textured(ctx, &pipe, rp, fb, target, tex, sampler, vb,
+                               rb16, rbmem, &got, nullptr, kSize);
+        std::vector<uint8_t> want(kSize * kSize * 4, 0);
+        for (uint32_t py = 0; py < kSize; ++py) {
+            const uint32_t layer = static_cast<uint32_t>(
+                std::floor((static_cast<float>(py) + 0.5f) * 0.1875f));
+            for (uint32_t px = 0; px < kSize; ++px) {
+                const UV uv = interp_uv(px, py, kSize, sc.span, sc.span);
+                float c0[4] = {0, 0, 0, 0};
+                if (sc.trilinear) {
+                    float a[4], b[4];
+                    cpu_sample(layer, 0, uv.u, uv.v, true, a);
+                    cpu_sample(layer, 1, uv.u, uv.v, true, b);
+                    for (int c = 0; c < 4; ++c) c0[c] = 0.5f * (a[c] + b[c]);
+                } else {
+                    cpu_sample(layer, 0, uv.u, uv.v, sc.filter == VK_FILTER_LINEAR,
+                               c0);
+                }
+                for (int c = 0; c < 4; ++c)
+                    want[(py * kSize + px) * 4 + c] =
+                        static_cast<uint8_t>(std::min(
+                            255.0f, std::max(0.0f, std::floor(c0[c] + 0.5f))));
+            }
+        }
+        uint32_t mismatches = 0;
+        if (ok)
+            ok = compare_images(got, want, sc.tolerance, sc.name, &mismatches) &&
+                 ok;
+        EXPECT(mismatches == 0, sc.name);
+        if (ok && mismatches == 0)
+            std::printf("ok   %s: %u/%u pixels match the CPU reference\n",
+                        sc.name, kSize * kSize, kSize * kSize);
+        if (sc.filter == VK_FILTER_NEAREST) nearest_image = got;
+        out_all.insert(out_all.end(), got.begin(), got.end());
+        if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+        destroy_buffer(ctx, vb, vb_mem);
+    }
+    if (nearest_image.size() == kSize * kSize * 4) {
+        auto band = [&](uint32_t y) {
+            return std::array<uint8_t, 4>{
+                nearest_image[(y * kSize + 4) * 4 + 0],
+                nearest_image[(y * kSize + 4) * 4 + 1],
+                nearest_image[(y * kSize + 4) * 4 + 2],
+                nearest_image[(y * kSize + 4) * 4 + 3]};
+        };
+        const auto a = band(2), b = band(7), c = band(13);
+        EXPECT(a != b && b != c && a != c,
+               "array bands sample distinct per-layer content");
+        if (a != b && b != c && a != c)
+            std::printf("ok   array layer bands distinct: 0=(%u,%u,%u,%u) "
+                        "1=(%u,%u,%u,%u) 2=(%u,%u,%u,%u)\n",
+                        a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
+                        c[0], c[1], c[2], c[3]);
+    }
+
+    if (ok && out_path && *out_path) {
+        std::ofstream out(out_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(out_all.data()),
+                  static_cast<std::streamsize>(out_all.size()));
+        ok = static_cast<bool>(out);
+    }
+
+    // ---- negative matrix: cube/3D, flags, layer counts, view mismatch,
+    // ---- attachment/storage/multisample arrays and shader/view mismatches.
+    {
+        auto expect_image_fail = [&](const char* what, VkImageType type,
+                                     uint32_t layers, VkSampleCountFlagBits
+                                         samples,
+                                     VkImageCreateFlags flags,
+                                     VkImageUsageFlags usage,
+                                     VkFormat fmt) -> bool {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = type;
+            ii.format = fmt;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = layers;
+            ii.samples = samples;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = usage;
+            ii.flags = flags;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+            EXPECT(r != VK_SUCCESS, what);
+            if (r != VK_SUCCESS)
+                std::printf("ok   %s rejected loudly (VkResult %d)\n", what,
+                            static_cast<int>(r));
+            return r != VK_SUCCESS;
+        };
+        const VkImageType k2D = VK_IMAGE_TYPE_2D;
+        const VkImageUsageFlags base_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        expect_image_fail("cube create flag", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
+                          VK_FORMAT_R8G8B8A8_UNORM);
+        expect_image_fail("3D image type", VK_IMAGE_TYPE_3D, 1,
+                          VK_SAMPLE_COUNT_1_BIT, 0, base_usage,
+                          VK_FORMAT_R8G8B8A8_UNORM);
+        expect_image_fail("2D_ARRAY_COMPATIBLE flag", k2D, 3,
+                          VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, base_usage,
+                          VK_FORMAT_R8G8B8A8_UNORM);
+        expect_image_fail("arrayLayers 0", k2D, 0, VK_SAMPLE_COUNT_1_BIT, 0,
+                          base_usage, VK_FORMAT_R8G8B8A8_UNORM);
+        expect_image_fail("arrayLayers 65", k2D, 65, VK_SAMPLE_COUNT_1_BIT, 0,
+                          base_usage, VK_FORMAT_R8G8B8A8_UNORM);
+        expect_image_fail("multisampled array", k2D, 2,
+                          VK_SAMPLE_COUNT_4_BIT, 0, base_usage,
+                          VK_FORMAT_R8G8B8A8_UNORM);
+        expect_image_fail("array colour attachment", k2D, 2,
+                          VK_SAMPLE_COUNT_1_BIT, 0,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                          VK_FORMAT_R8G8B8A8_UNORM);
+        expect_image_fail("array storage usage", k2D, 2,
+                          VK_SAMPLE_COUNT_1_BIT, 0,
+                          VK_IMAGE_USAGE_STORAGE_BIT,
+                          VK_FORMAT_R8G8B8A8_UNORM);
+
+        auto expect_view_fail = [&](const char* what, VkImageViewType vt,
+                                    uint32_t base, uint32_t count,
+                                    uint32_t levels) -> bool {
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = tex.image;
+            vi.viewType = vt;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, base,
+                                   count};
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r =
+                vkCreateImageView(ctx.device, &vi, nullptr, &v);
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            EXPECT(r != VK_SUCCESS, what);
+            if (r != VK_SUCCESS)
+                std::printf("ok   %s rejected loudly (VkResult %d)\n", what,
+                            static_cast<int>(r));
+            return r != VK_SUCCESS;
+        };
+        expect_view_fail("cube image view", VK_IMAGE_VIEW_TYPE_CUBE, 0, 1, 1);
+        expect_view_fail("cube-array image view", VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+                         0, 6, 1);
+        expect_view_fail("3D image view", VK_IMAGE_VIEW_TYPE_3D, 0, 1, 1);
+        expect_view_fail("2D_ARRAY view base layer out of range",
+                         VK_IMAGE_VIEW_TYPE_2D_ARRAY, 3, 1, kMips);
+        expect_view_fail("2D_ARRAY view layerCount overrun",
+                         VK_IMAGE_VIEW_TYPE_2D_ARRAY, 2, 2, kMips);
+        expect_view_fail("2D_ARRAY view layerCount 0",
+                         VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, 0, kMips);
+        expect_view_fail("2D_ARRAY view partial mip range",
+                         VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0, 3, 2);
+        expect_view_fail("2D view with layerCount 2", VK_IMAGE_VIEW_TYPE_2D, 0,
+                         2, kMips);
+        expect_view_fail("2D view with layer base 3", VK_IMAGE_VIEW_TYPE_2D, 3,
+                         1, 1);
+        {
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = tex.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 1, 2};
+            VkImageView good = VK_NULL_HANDLE;
+            const VkResult r =
+                vkCreateImageView(ctx.device, &vi, nullptr, &good);
+            EXPECT(r == VK_SUCCESS, "2D_ARRAY subset view accepted");
+            if (good) vkDestroyImageView(ctx.device, good, nullptr);
+            if (r == VK_SUCCESS)
+                std::printf("ok   2D_ARRAY subset view (baseArrayLayer=1, "
+                            "layerCount=2) accepted\n");
+        }
+
+        auto expect_dispatch_reject = [&](const char* name, const char* spv,
+                                          VkFormat fmt,
+                                          VkImageViewType vt,
+                                          uint32_t count) -> bool {
+            Ctx n;
+            if (!n.init(false)) {
+                EXPECT(false, name);
+                n.destroy();
+                return false;
+            }
+            Image img{};
+            bool good = create_image_array(n, &img, kIntW, kIntH, 1, kLayers,
+                                           fmt, array_usage, vt, 0, count);
+            VkSampler smp = VK_NULL_HANDLE;
+            good = good && create_int_sampler(
+                               n, VK_FILTER_NEAREST,
+                               VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                               VK_BORDER_COLOR_INT_TRANSPARENT_BLACK, &smp);
+            VkDeviceMemory om = VK_NULL_HANDLE;
+            VkBuffer ob = make_buffer(n, kCompOutBytes,
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &om);
+            IntPipeline ip{};
+            good = good && ob != VK_NULL_HANDLE &&
+                   create_int_pipeline(n, spv, &ip);
+            if (good) {
+                update_int_desc(n, ip, img.view, smp, ob, kCompOutBytes);
+                VkResult sr = VK_SUCCESS;
+                dispatch_int(n, ip, &sr);
+                EXPECT(sr != VK_SUCCESS, name);
+                if (sr != VK_SUCCESS)
+                    std::printf("ok   %s rejected loudly (VkResult %d)\n", name,
+                                static_cast<int>(sr));
+                good = sr != VK_SUCCESS;
+            } else {
+                EXPECT(false, name);
+                good = false;
+            }
+            destroy_int_pipeline(n, &ip);
+            destroy_buffer(n, ob, om);
+            if (smp) vkDestroySampler(n.device, smp, nullptr);
+            destroy_image(n, &img);
+            n.destroy();
+            return good;
+        };
+        ok = ok && expect_dispatch_reject(
+                       "sampler2DArray with 2D view rejected", "array_fetch.spv",
+                       VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_VIEW_TYPE_2D, 1);
+        ok = ok && expect_dispatch_reject(
+                       "sampler2D with 2D_ARRAY view rejected",
+                       "integer_fetch_u.spv", VK_FORMAT_R8G8B8A8_UINT,
+                       VK_IMAGE_VIEW_TYPE_2D_ARRAY, kLayers);
+    }
+
+    destroy_pipeline(ctx, &pipe);
+    destroy_buffer(ctx, rb16, rbmem);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    destroy_image(ctx, &target);
+    destroy_image(ctx, &tex);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    return ok;
+}
+
 int main() {
     Ctx ctx;
     if (!ctx.init()) {
@@ -2802,6 +3559,23 @@ int main() {
             return 1;
         }
         std::printf("test_textures integer: PASS\n");
+        return 0;
+    }
+
+    // G6.6j targeted row: bounded 2D array textures (host and RTL).
+    if (std::getenv("AURORA_VK_ARRAY_ONLY") ||
+        std::getenv("AURORA_VK_ARRAY_OUT")) {
+        const char* array_out = std::getenv("AURORA_VK_ARRAY_OUT");
+        const bool array_ok = test_array(ctx, array_out);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "array test leaves no live ICD objects");
+        if (!array_ok || g_failures) {
+            std::fprintf(stderr, "test_textures array: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures array: PASS\n");
         return 0;
     }
 

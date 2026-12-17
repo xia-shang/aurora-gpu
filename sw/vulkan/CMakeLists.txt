@@ -486,6 +486,32 @@ foreach(shader texture_sample texture_wrap texture_fetch shadow discard frontfac
     DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
 endforeach()
 
+# ----- G6.6j bounded 2D array texture shaders ------------------------------
+foreach(shader array_sample array_shadow array_bad_cube array_bad_3d)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+            -o "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+    COMMENT "glslangValidator ${shader}.frag (fragment)"
+    VERBATIM)
+  add_custom_target(shader_${shader}_frag ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
+endforeach()
+foreach(shader array_fetch array_fetch_i array_bad_storage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # ----- textured cube demo shaders -----------------------------------------
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -771,6 +797,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_deriv_frag shader_deriv_bad_frag
   shader_sample_shade_frag shader_sample_mask_frag
   shader_texture_lod_bad_frag
+  shader_array_sample_frag shader_array_shadow_frag shader_array_bad_cube_frag
+  shader_array_bad_3d_frag shader_array_fetch shader_array_fetch_i
+  shader_array_bad_storage
   shader_bda shader_descriptor_indexing)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
@@ -929,7 +958,8 @@ target_compile_definitions(test_textures PRIVATE
 add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_texture_wrap_frag shader_texture_fetch_frag shader_shadow_frag
   shader_integer_fetch_u shader_integer_fetch_i shader_integer_sample_u
-  shader_integer_sample_i shader_integer_implicit)
+  shader_integer_sample_i shader_integer_implicit
+  shader_array_sample_frag shader_array_fetch shader_array_fetch_i)
 add_test(NAME texture_sampling COMMAND test_textures)
 add_test(NAME texture_lod COMMAND test_textures)
 set_tests_properties(texture_lod PROPERTIES
@@ -942,6 +972,12 @@ set_tests_properties(texture_anisotropy_host PROPERTIES
 add_test(NAME texture_astc_host COMMAND test_textures)
 set_tests_properties(texture_astc_host PROPERTIES
   ENVIRONMENT "AURORA_VK_ASTC_ONLY=1")
+# G6.6j: bounded 2D array textures (arrayLayers, 2D_ARRAY views, per-layer
+# transfer copies and mip staging, layer selection, compute fetch, negative
+# matrix).
+add_test(NAME texture_array_host COMMAND test_textures)
+set_tests_properties(texture_array_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_ARRAY_ONLY=1")
 
 add_executable(test_storage_images tests/test_storage_images.cpp)
 target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1606,6 +1642,20 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/integer_rtl")
   set_tests_properties(texture_integer_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # G6.6j: bounded 2D array textures through the ICD/RefBackend and RTL
+  # SimBackend.  16x16 array sampling cases (nearest/linear/trilinear) and a
+  # small layered integer fetch dispatch must match byte-exact.
+  add_test(NAME texture_array_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_array_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/array_rtl")
+  set_tests_properties(texture_array_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
