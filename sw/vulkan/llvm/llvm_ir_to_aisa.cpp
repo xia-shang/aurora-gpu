@@ -1854,6 +1854,119 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         free_regs(yc, 1);
         return true;
     }
+    // G6.6j: 2D array sampled-image intrinsics.  The layer coordinate is
+    // passed in the additive AISA operand slot ra+7; slots ra..ra+6 keep the
+    // existing TEX/TLD/TEX.GRAD meanings.  The 8-register contiguous operand
+    // block uses the reserved backend scratch window R24..R31 (ra = R24,
+    // rd = R28..R31 overlaps source slots captured before writeback) and the
+    // single live result is moved into an allocated SSA register.  That keeps
+    // array sampling within the 23-GPR SSA budget; non-array encodings are
+    // unchanged.
+    auto put_arg = [&](int dst, size_t i) -> bool {
+        if (i >= args.size())
+            return fail("LLVM backend: missing array TEX operand");
+        const Val& v = args[i];
+        if (v.kind == Val::Reg || v.kind == Val::Ptr) {
+            if (v.reg < 0)
+                return fail("LLVM backend: array TEX operand has no register");
+            b_.emit(aisa::make_mov(dst, v.reg));
+            return true;
+        }
+        if (v.kind == Val::ImmInt) {
+            materialize_u32(dst, static_cast<uint32_t>(v.imm));
+            return true;
+        }
+        if (v.kind == Val::ImmFloat) {
+            const float f = static_cast<float>(v.fimm);
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, 4);
+            materialize_u32(dst, bits);
+            return true;
+        }
+        return fail("LLVM backend: array TEX operand has no value");
+    };
+    const int kArrBlock = 24;  // R24..R31 contiguous operand block
+    const int kArrRd = 28;     // destination tuple R28..R31
+    if (name == "@aurora.texture_sample_array" ||
+        name == "@aurora.texture_fetch_array" ||
+        name == "@aurora.texture_sample_i32_array" ||
+        name == "@aurora.texture_fetch_i32_array") {
+        const bool sample = name == "@aurora.texture_sample_array" ||
+                            name == "@aurora.texture_sample_i32_array";
+        int64_t desc = 0, comp = 0;
+        if (!int_arg(0, &desc) || !int_arg(4, &comp)) return false;
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: TEX array descriptor offset out of range");
+        if (comp < 0 || comp > 3)
+            return fail("LLVM backend: TEX array component out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 7, 3))
+            return false;
+        materialize_u32(kArrBlock + 2, static_cast<uint32_t>(desc));
+        b_.emit(sample
+                    ? aisa::make_tex(aisa::tex::TEX, kArrRd, kArrBlock,
+                                     kArrBlock + 2, aisa::TYP_F32)
+                    : aisa::make_tld(kArrRd, kArrBlock, kArrBlock + 2));
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.texture_sample_grad_array" ||
+        name == "@aurora.texture_sample_dref_grad_array") {
+        // ra+0=u, +1=v, +2..+5=gradients, +6=reference (dref), +7=layer.
+        const bool dref = name == "@aurora.texture_sample_dref_grad_array";
+        int64_t desc = 0, comp = 0;
+        if (!int_arg(0, &desc)) return false;
+        if (!dref && !int_arg(8, &comp)) return false;
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: TEX.GRAD array descriptor offset out of range");
+        if (!dref && (comp < 0 || comp > 3))
+            return fail("LLVM backend: TEX.GRAD array component out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 7, 3) || !put_arg(kArrBlock + 2, 4) ||
+            !put_arg(kArrBlock + 3, 5) || !put_arg(kArrBlock + 4, 6) ||
+            !put_arg(kArrBlock + 5, 7))
+            return false;
+        int desc_reg = kArrBlock + 6;
+        if (dref) {
+            if (!put_arg(kArrBlock + 6, 8)) return false;
+            desc_reg = alloc_regs(1);
+            if (desc_reg < 0) return false;
+            materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+        } else {
+            materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+        }
+        b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd, kArrBlock,
+                               desc_reg, aisa::TYP_F32));
+        if (dref) free_regs(desc_reg, 1);
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        const int src = dref ? kArrRd : kArrRd + static_cast<int>(comp);
+        b_.emit(aisa::make_mov(out, src));
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.texture_sample_dref_array") {
+        // ra+0=u, +1=v, +2=reference, +7=layer; ra+3 holds descriptor offset.
+        int64_t desc = 0;
+        if (!int_arg(0, &desc))
+            return fail("LLVM backend: Dref array descriptor argument");
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: Dref array descriptor offset out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 2, 4) || !put_arg(kArrBlock + 7, 3))
+            return false;
+        materialize_u32(kArrBlock + 3, static_cast<uint32_t>(desc));
+        b_.emit(aisa::make_tex(aisa::tex::TEX, kArrRd, kArrBlock,
+                               kArrBlock + 3, aisa::TYP_F32));
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd));
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.texture_sample" ||
         name == "@aurora.texture_fetch" ||
         name == "@aurora.texture_sample_i32" ||

@@ -1395,6 +1395,83 @@ void test_textures() {
     std::printf("  textures/LLVM: sampler2D sample + texelFetch -> TEX/TLD\n");
 }
 
+void test_array_textures() {
+    // G6.6j: SPIR-V OpTypeImage arrayed dimension, vec3/ivec3/vec4
+    // coordinates, and additive arrayed intrinsics (layer in ra+7).
+    struct Case {
+        const char* spv;
+        bool comp;
+        bool arrayed;
+        const char* intrinsic;
+        const char* opcode;
+        aurora::BindingSlot::SampledType sampled;
+    } cases[] = {
+        {"array_sample.frag.spv", false, true,
+         "@aurora.texture_sample_grad_array", "TEX.GRAD",
+         aurora::BindingSlot::SampledType::Float},
+        {"array_shadow.frag.spv", false, true,
+         "@aurora.texture_sample_dref_grad_array", "TEX.GRAD",
+         aurora::BindingSlot::SampledType::Float},
+        {"array_fetch.spv", true, true,
+         "@aurora.texture_fetch_i32_array", "TLD",
+         aurora::BindingSlot::SampledType::Uint},
+        {"array_fetch_i.spv", true, true,
+         "@aurora.texture_fetch_i32_array", "TLD",
+         aurora::BindingSlot::SampledType::Sint},
+        {"texture_sample.frag.spv", false, false,
+         "@aurora.texture_sample_grad", "TEX.GRAD",
+         aurora::BindingSlot::SampledType::Float},
+    };
+    for (const Case& c : cases) {
+        aurora::LlvmCompileResult lr = llvm_compile(shader(c.spv));
+        CHECK(lr.result.ok, (std::string(c.spv) + ": " +
+                             lr.result.error).c_str());
+        if (!lr.result.ok) continue;
+        CHECK(lr.spirv_ir.find(c.intrinsic) != std::string::npos,
+              "array texture intrinsic selected");
+        CHECK(lr.result.listing.find(c.opcode) != std::string::npos,
+              "array texture lowers to TEX/TLD/TEX.GRAD");
+        bool found = false;
+        for (const auto& b : lr.result.bindings) {
+            if (b.binding != 0) continue;
+            found = true;
+            CHECK(b.kind == aurora::BindingSlot::Kind::SampledImage,
+                  "array texture binding kind");
+            CHECK(b.sampled_arrayed == c.arrayed,
+                  "sampler2DArray metadata matches SPIR-V arrayed bit");
+            CHECK(b.sampled == c.sampled,
+                  "sampler2DArray sampled type recorded");
+        }
+        CHECK(found, "array texture binding 0 present");
+        if (std::string(c.spv) == "array_sample.frag.spv") {
+            CHECK(lr.result.graphics.has_derivatives,
+                  "array implicit LOD reserves the derivative area");
+            CHECK(lr.result.graphics.input_stride == 80,
+                  "array implicit LOD fragment record stride");
+        }
+    }
+
+    // Negative SPIR-V image dimensions fail loudly.
+    for (const char* bad : {"array_bad_cube.frag.spv", "array_bad_3d.frag.spv"}) {
+        aurora::LlvmCompileResult lr = llvm_compile(shader(bad));
+        CHECK(!lr.result.ok, "cube/3D sampled image rejected");
+        CHECK(lr.result.error.find("outside the sampled 2D subset") !=
+                  std::string::npos,
+              "cube/3D rejection names the sampled 2D subset");
+    }
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("array_bad_storage.spv"));
+        CHECK(!lr.result.ok, "arrayed storage image rejected");
+        CHECK(lr.result.error.find("non-arrayed") != std::string::npos &&
+                  lr.result.error.find("storage image") != std::string::npos,
+              "arrayed storage image rejection is explicit");
+    }
+    std::printf("  array textures/LLVM: sampler2DArray/usampler2DArray/"
+                "isampler2DArray + shadow -> TEX/TLD/TEX.GRAD array "
+                "intrinsics; cube/3D/storage arrays rejected\n");
+}
+
 void test_integer_textures() {
     constexpr uint32_t kW = 8, kH = 8;
     constexpr size_t kImgBytes = kW * kH * 4;
@@ -2508,6 +2585,7 @@ int main() {
     test_llm();
     test_graphics();
     test_textures();
+    test_array_textures();
     test_integer_textures();
     test_coopmat();
     test_diagnostics();

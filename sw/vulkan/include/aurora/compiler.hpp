@@ -43,6 +43,10 @@ struct BindingSlot {
     uint32_t count = 1;
     Kind kind = Kind::Buffer;
     SampledType sampled = SampledType::Float;
+    // G6.6j: sampled image declared as a 2D array (sampler2DArray /
+    // usampler2DArray / isampler2DArray, or sampler2DArrayShadow).  The ICD
+    // requires this to match the bound VkImageView type (2D vs 2D_ARRAY).
+    bool sampled_arrayed = false;
 };
 
 struct CompileOptions {
