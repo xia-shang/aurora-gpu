@@ -1375,6 +1375,19 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.local_index") {
+        // gl_LocalInvocationIndex is the linear thread index inside the
+        // workgroup. AISA maps threads to (warp, lane) with lane fastest, so
+        // this is warp * 32 + lane for both 1-D and multi-dimensional blocks.
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_s2r(rd, aisa::SR_WARPGID));
+        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, rd, rd, 5));
+        b_.emit(aisa::make_s2r(kImplScratch0, aisa::SR_LANEID));
+        b_.emit(aisa::make_alu(aisa::alu::IADD, rd, rd, kImplScratch0));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.vertex_index") {
         int rd = alloc_regs(1);
         if (rd < 0) return false;

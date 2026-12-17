@@ -120,7 +120,7 @@ AISA GPR holds one 32-bit value.  Mapping:
 | workgroup variable | `call ptr @aurora.shared(i32 smem-offset)` |
 | `OpVariable PushConstant` | `call i32 @aurora.push_i32(i32 off)` / `@aurora.push_f32` |
 | vertex/fragment `Input`/`Output` | `@aurora.stage_in`/`@aurora.stage_out` + scalar loads/stores at the canonical staging offsets |
-| builtins | `@aurora.global_id_x/y/z`, `local_id_*`, `workgroup_id_*`, `num_workgroups_*`, `@aurora.vertex_index` |
+| builtins | `@aurora.global_id_x/y/z`, `local_id_*`, `workgroup_id_*`, `num_workgroups_*`, `@aurora.local_index`, `@aurora.vertex_index` |
 | arithmetic/compare/convert | `add`, `mul`, `fadd`, `fmul`, `icmp`, `fcmp`, `sext`/`zext`/`trunc`, … |
 | `OpControlBarrier`/`OpMemoryBarrier` | `call void @aurora.barrier()` |
 | fp16 load/store | raw `i16`; arithmetic goes `i16 -> f32 -> op -> f32 -> i16` through `@aurora.f16_to_f32`/`@aurora.f32_to_f16` |
@@ -259,7 +259,7 @@ Executed and tested (all through the LLVM path):
   divergence (`if`/`else`, nested selects, loops with per-lane `break`);
 - workgroup memory and barriers;
 - builtins `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`,
-  `NumWorkGroups`;
+  `NumWorkgroups`, `WorkgroupSize`, `LocalInvocationIndex` (all 3-D);
 - `OpSDot`/`OpUDot`/`OpSUDot`, their `AccSat` forms, packed 4x8 and vector
   forms;
 - vertex and fragment stages: location attributes/varyings (0–15), `gl_Position`
