@@ -529,7 +529,7 @@ The ROP exposes the outcome and cost of its last job. The counters reset on
 | `0x0408` | `ROP_STENCIL_ENABLE` | RW | bit0 |
 | `0x040c` | `ROP_STENCIL_FUNC` | RW | func[2:0], ref[10:3], read mask[18:11], write mask[26:19] |
 | `0x0410` | `ROP_STENCIL_OPS` | RW | sfail[2:0], zfail[5:3], zpass[8:6] |
-| `0x0414` | `ROP_STENCIL_BASE` | RW | u8/pixel stencil buffer (D32) |
+| `0x0414` | `ROP_STENCIL_BASE` | RW | separate u8 stencil buffer (D32; u8/sample at 4×/8×, N-byte aligned) |
 | `0x0418` | `ROP_CLEAR` | RW | bit0 colour, bit1 depth, bit2 stencil |
 | `0x041c` | `ROP_CLEAR_COLOR0` | RW | raw storage word (RGBA16: `R|G<<16`) |
 | `0x0420` | `ROP_CLEAR_COLOR1` | RW | raw storage word (RGBA16: `B|A<<16`) |
@@ -560,7 +560,9 @@ and no reads, instead of `P` fragment iterations. In the directed
 three attachments; the per-fragment path costs 8–10 cycles/pixel. The
 delivered fragment-path throughput is still one pixel per iteration (the
 4–8 px/cycle target is open, §9). With `ROP_SAMPLES = 4` or `8` the colour
-and depth arrays are N × 4 bytes/pixel (N interleaved u32 samples), one
+and depth arrays are N × 4 bytes/pixel (N interleaved u32 samples); D24S8 packs
+depth+stencil in each sample word and D32S8's separate u8 stencil buffer is N
+bytes/pixel at `ROP_STENCIL_BASE` (which must be N-byte aligned at 4×/8×), one
 fragment record is 128 bytes (the 64-byte A20 record plus a coverage/sample-
 depth side line), and `ROP_RESOLVE_*` appends one exact-average read/write pass
 over the `width × height` resolve targets. With `ROP_COLOR_COUNT > 1` the ROP
@@ -577,11 +579,16 @@ colour accesses per surviving fragment. At 4×/8× MSAA all active targets must
 be RGBA8 (`ROP_COLOR_FORMAT* = 0`), share the per-sample depth attachment, and
 each target applies its own blend mode and write mask per sample. A resolve
 may cover all active targets (per-attachment bases); a resolve with
-`ROP_SAMPLES = 1`, an RGBA16 secondary target, non-RGBA8 MSAA colour,
-MSAA+stencil or the ROP `ROP_CLEAR` fast-clear with MSAA faults (3) rather
-than silently degrading. ICD render-pass clears for MSAA use the host clear
-path separately per attachment; a single batched ROP job writes all targets
-for a draw.
+`ROP_SAMPLES = 1`, an RGBA16 secondary target or non-RGBA8 MSAA colour faults
+(3) rather than silently degrading. At 4×/8× the ROP also supports per-sample
+stencil (`ROP_STENCIL_*`, `ROP_DEPTH_FORMAT = 1` packed D24S8 or `2` D32S8
+separate N-byte stencil) and `ROP_CLEAR` fast clear of 1..4 RGBA8 colour
+targets and D32_SFLOAT/D24S8/D32S8 depth/stencil; clear line count scales with
+the N-sample arrays (`ceil((base mod 64 + P*N*4)/64)` for RGBA8/depth,
+`ceil((base mod 64 + P*N)/64)` for D32S8 stencil). ICD render-pass clears,
+`vkCmdClear*Image` and dynamic-rendering clears all use the ROP fast-clear on
+the RTL path at 4×/8× as well as 1×; a single batched ROP job writes all
+targets for a draw.
 
 G6.8 drives these registers from the Vulkan ICD: `vkCmdDraw` copies the
 render-pass colour/depth formats and the pipeline blend/stencil/write-mask
