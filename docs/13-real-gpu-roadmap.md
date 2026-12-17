@@ -143,7 +143,7 @@ names the shortcut, the production technique, and the tradeoff.
 | gem5 | Functional interpreter + analytical timing, atomic DMA, fixed adders | Functional → timing → cycle-level calibrated model; timing DMA, MSHRs/queues, cache models, DRAM model; stats and calibration against RTL | The current model can validate semantics, not performance. A calibrated model needs a microbenchmark suite, RTL traces and a maintained error budget |
 | RTL verification | Verilator system tests, a few module benches, Python models | UVM/constrained-random for blocks, formal for MMU/coherence/arbiters, random ISA differential RTL-vs-emulator, functional coverage, assertion-based verification | System tests alone cannot find corner-case bugs in caches/coherence/preemption. UVM/formal is a large but unavoidable investment |
 | Performance | Functional counters and an analyzer | PMU-style counters (issue, stalls, occupancy, sectors, DRAM bytes, queue depth), reproducible workloads, roofline-style analysis with stated assumptions | Counters without workloads are decoration. Never publish a FLOPS/bandwidth number without the workload, configuration and measurement method |
-| Vulkan | Compute + headless graphics subset; 94 CTest entries (52 skip without `aurora_sim`/`DEQP_VK_BIN`); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
+| Vulkan | Compute + headless graphics subset; 96 CTest entries (53 skip without `aurora_sim`/`DEQP_VK_BIN`); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
 | Driver/OS | User-space `libaurora` with mock/simulator backend; no ioctl | User-space driver + kernel shim for contexts/VM/queues/fences; SoC/UMA memory management; no PCIe/DRM for the SoC target | Without a kernel interface there are no real contexts, no isolation, and no multi-process |
 
 ## 3. Technique selection
@@ -1884,6 +1884,30 @@ at creation (the supported 2/4-target 4x/8x path is covered by
 `mrt_msaa_rtl`). Missing
 shader outputs are deterministic: the fragment output staging is zeroed, so an
 unwritten location becomes transparent black, never stale memory.
+
+**Dynamic-rendering MRT (G6.9) evidence.** `dynamic_rendering_mrt_host` and
+`dynamic_rendering_mrt_rtl` run the depth-tested near/far scene through both
+`vkCmdBeginRendering`/`vkCmdEndRendering` and the equivalent render pass for
+2 colour attachments (RGBA8 + RGB10A2, CLEAR/LOAD) and 4 colour attachments
+(RGBA16 target 0 + RGB10A2 + sRGB + RGBA8, CLEAR/CLEAR/LOAD/DONT_CARE, mixed
+per-target blend/mask) with a shared D32 depth attachment, plus 2×RGBA8 4×
+MSAA MRT. Dynamic rendering and the render pass match byte-for-byte on colour
+and depth on both backends (0 differences; near/far depth counts 512/1,288 at
+64×64 1× and 2,048/5,393 at 4×). The RTL run at 16×16 writes 22 dumps: all 16
+colour dumps are byte-identical RefBackend vs RTL, and the 6 depth dumps differ
+only at 1 24-bit depth step (96 bytes at 1×, 384 bytes at 4× from the existing
+RTL primitive-assembler floor vs host round); the RTL row passes in 1226.14 s.
+RTL batched draws: 1× 160 fragments (128 passed) raster 2,973 / FS 30,697 /
+ROP 9,120 cycles (2 targets) and 13,216 cycles (4 targets), early-Z on with
+160 tested / 0 rejected and 4 Hi-Z tiles; 4× MSAA 167 fragments (143 passed,
+192 FS invocations) raster 3,997 / FS 36,841 / ROP 12,192 cycles; each
+per-attachment clear job is 928 ROP cycles. The validation matrix rejects
+0/5 attachments, mismatched extents/sample counts/formats/pipeline counts,
+RGBA16 secondary targets, D24S8 depth, stencil attachments, dynamic resolve,
+non-full render areas, multiview/layers, secondary/suspend/resume flags, bad
+layout/load/store/sType, active rendering at `vkEndCommandBuffer`, start/end
+outside recording and secondary command-buffer allocation, and mismatched
+draws leave the cleared targets unchanged.
 
 **RTL TMU increment 1 (G6.6b) evidence.** `tests/tmu/run.sh` builds the
 standalone `TextureUnit`/`TextureCache` benches: sampling (nearest/bilinear,

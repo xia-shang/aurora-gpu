@@ -12523,10 +12523,13 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
 }
 
 // Dynamic rendering is a second front end onto the same attachment machinery:
-// a colour view, an optional D32 depth view, load/store ops and the clear
-// values are validated here and executed by the BeginRendering/EndRendering
-// commands.  The render area must cover the whole attachment because the
-// existing RTL/RefBackend path renders the full framebuffer extent.
+// 1..4 colour views, an optional shared D32 depth view, per-attachment
+// load/store ops and clear values are validated here and carried on the
+// BeginRendering/EndRendering commands. It never synthesizes a render pass or
+// framebuffer and never falls back to another backend: draws use the same
+// attachment lists and batched MRT ROP engine as render passes. The render
+// area must cover the whole attachment because the RTL/RefBackend path
+// renders the full attachment extent.
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                     const VkRenderingInfo* pRenderingInfo) {
