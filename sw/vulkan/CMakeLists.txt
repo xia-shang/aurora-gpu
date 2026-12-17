@@ -815,7 +815,7 @@ add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
   shader_frontfacing_frag shader_flat_varying_vert shader_flat_varying_frag
   shader_persp_vert shader_persp_frag shader_persp2_vert shader_persp2_frag
   shader_deriv_vert shader_deriv_frag shader_rop_style_frag
-  shader_mrt_frag)
+  shader_mrt_frag shader_mrt_depth_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
 
 # Dynamic rendering: a triangle and a clear through VkRenderingInfo must match
@@ -840,6 +840,13 @@ set_tests_properties(rop_v2_host PROPERTIES
 add_test(NAME mrt_host COMMAND test_graphics)
 set_tests_properties(mrt_host PROPERTIES
   ENVIRONMENT "AURORA_VK_MRT=1")
+
+# G6.9 dynamic-rendering MRT: 2 and 4 colour attachments sharing D32 depth,
+# per-attachment clear/load/store, mixed formats, 4x MSAA, byte-exact against
+# the equivalent render pass, plus the loud validation matrix.
+add_test(NAME dynamic_rendering_mrt_host COMMAND test_graphics)
+set_tests_properties(dynamic_rendering_mrt_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_DYNAMIC_MRT=1")
 
 # G6.9b occlusion queries: exact fragment/sample counts, early-Z/Hi-Z,
 # MSAA 4x/8x, multi-draw accumulation, discard, reset/availability and the
@@ -1438,6 +1445,19 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "AURORA_VK_DYNAMIC_RENDERING=1")
+  # G6.9 dynamic-rendering MRT host/RTL differential: 2 and 4 colour
+  # attachments + shared D32 depth + 4x MSAA, byte-exact dynamic-vs-render-
+  # pass and RefBackend-vs-RTL. Skips (77) without AURORA_SIM.
+  add_test(NAME dynamic_rendering_mrt_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_dynamic_rendering_mrt_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(dynamic_rendering_mrt_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV};AURORA_VK_GRAPHICS_SIZE=16")
   add_test(NAME queries_rtl
     COMMAND Python3::Interpreter
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"

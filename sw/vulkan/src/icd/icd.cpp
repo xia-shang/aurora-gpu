@@ -436,7 +436,7 @@ struct VkPipeline_T {
     // from VkPipelineRenderingCreateInfo are checked against the active
     // VkRenderingInfo at draw time.
     bool dynamic_rendering = false;
-    VkFormat dynamic_color_format = VK_FORMAT_UNDEFINED;
+    std::vector<VkFormat> dynamic_color_formats;
     VkFormat dynamic_depth_format = VK_FORMAT_UNDEFINED;
     VkSampleCountFlagBits dynamic_samples = VK_SAMPLE_COUNT_1_BIT;
     GraphicsPipelineState graphics;
@@ -517,14 +517,14 @@ struct Cmd {
     // render-pass/framebuffer pair and are validated against the same backend
     // subset.  has_depth also covers a pipeline-created depth attachment.
     bool dynamic_rendering = false;
-    VkImageView_T* color_view = nullptr;
+    std::vector<VkImageView_T*> color_views;  // 1..4 colour attachment views
     VkImageView_T* depth_view = nullptr;
     bool has_depth = false;
-    VkFormat color_format = VK_FORMAT_UNDEFINED;
+    std::vector<VkFormat> color_formats;
     VkFormat depth_format = VK_FORMAT_UNDEFINED;
-    VkAttachmentLoadOp color_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+    std::vector<VkAttachmentLoadOp> color_load_ops;
     VkAttachmentLoadOp depth_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
-    VkAttachmentStoreOp color_store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    std::vector<VkAttachmentStoreOp> color_store_ops;
     VkAttachmentStoreOp depth_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     VkClearValue clear_value{};
     VkClearValue depth_clear{};  // clear value for the depth attachment
@@ -593,10 +593,10 @@ struct VkCommandBuffer_T {
     VkRenderPass_T* active_render_pass = nullptr;
     VkFramebuffer_T* active_framebuffer = nullptr;
     bool active_dynamic_rendering = false;
-    VkImageView_T* active_color_view = nullptr;
+    std::vector<VkImageView_T*> active_color_views;
+    std::vector<VkFormat> active_color_formats;
     VkImageView_T* active_depth_view = nullptr;
     bool active_has_depth = false;
-    VkFormat active_color_format = VK_FORMAT_UNDEFINED;
     VkFormat active_depth_format = VK_FORMAT_UNDEFINED;
     VkClearValue active_clear{};
     VkClearValue active_depth_clear{};
@@ -4307,21 +4307,38 @@ struct RenderTarget {
 bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
                            std::string* error) {
     if (cmd.dynamic_rendering) {
-        if (!cmd.color_view ||
-            !is_obj(&cmd.color_view->h, ObjType::ImageView) ||
-            !cmd.color_view->image ||
-            !is_obj(&cmd.color_view->image->h, ObjType::Image)) {
-            *error = "vkCmdDraw: dynamic rendering has no valid colour "
-                     "attachment view";
-            return false;
-        }
-        t->color = cmd.color_view->image;
-        if (!t->color->bound) {
-            *error = "vkCmdDraw: dynamic colour attachment image is not bound";
+        if (cmd.color_views.empty()) {
+            *error = "vkCmdDraw: dynamic rendering has no colour attachment "
+                     "views";
             return false;
         }
         t->colors.clear();
-        t->colors.push_back(t->color);
+        for (size_t i = 0; i < cmd.color_views.size(); ++i) {
+            VkImageView_T* v = cmd.color_views[i];
+            if (!v || !is_obj(&v->h, ObjType::ImageView) || !v->image ||
+                !is_obj(&v->image->h, ObjType::Image)) {
+                *error = "vkCmdDraw: dynamic rendering has no valid colour "
+                         "attachment view " + std::to_string(i);
+                return false;
+            }
+            if (!v->image->bound) {
+                *error = "vkCmdDraw: dynamic colour attachment " +
+                         std::to_string(i) + " image is not bound";
+                return false;
+            }
+            if (!t->colors.empty() &&
+                (v->image->info.extent.width !=
+                     t->colors[0]->info.extent.width ||
+                 v->image->info.extent.height !=
+                     t->colors[0]->info.extent.height)) {
+                *error = "vkCmdDraw: dynamic colour attachment " +
+                         std::to_string(i) + " extent differs from attachment "
+                         "0";
+                return false;
+            }
+            t->colors.push_back(v->image);
+        }
+        t->color = t->colors[0];
         t->width = t->color->info.extent.width;
         t->height = t->color->info.extent.height;
         t->has_depth = cmd.has_depth;
@@ -6639,33 +6656,45 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::BeginRendering: {
-                if (!c.color_view ||
-                    !is_obj(&c.color_view->h, ObjType::ImageView) ||
-                    !c.color_view->image ||
-                    !is_obj(&c.color_view->image->h, ObjType::Image)) {
-                    *error = "vkCmdBeginRendering: invalid colour attachment "
-                             "view";
+                if (c.color_views.empty()) {
+                    *error = "vkCmdBeginRendering: no colour attachments";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                VkImage_T* img = c.color_view->image;
-                if (!img->bound) {
-                    *error = "vkCmdBeginRendering: colour attachment image is "
-                             "not bound";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (c.color_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-                    VkResult r;
-                    if (device->backend->rtl_graphics() &&
-                        image_sample_count(img) == 1) {
-                        r = execute_rtl_clear_color(device, img, c.clear_value.color,
-                                                    error);
-                    } else {
-                        r = execute_clear_color(device, img, c.clear_value.color,
-                                                error);
+                for (size_t i = 0; i < c.color_views.size(); ++i) {
+                    VkImageView_T* view = c.color_views[i];
+                    if (!view ||
+                        !is_obj(&view->h, ObjType::ImageView) ||
+                        !view->image ||
+                        !is_obj(&view->image->h, ObjType::Image)) {
+                        *error = "vkCmdBeginRendering: invalid colour "
+                                 "attachment " + std::to_string(i) + " view";
+                        return VK_ERROR_INITIALIZATION_FAILED;
                     }
-                    if (r != VK_SUCCESS) return r;
+                    VkImage_T* img = view->image;
+                    if (!img->bound) {
+                        *error = "vkCmdBeginRendering: colour attachment " +
+                                 std::to_string(i) + " image is not bound";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (i < c.color_load_ops.size() &&
+                        c.color_load_ops[i] == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                        const VkClearColorValue clear =
+                            i < c.clear_values.size()
+                                ? c.clear_values[i].color
+                                : c.clear_value.color;
+                        VkResult r;
+                        if (device->backend->rtl_graphics() &&
+                            image_sample_count(img) == 1) {
+                            r = execute_rtl_clear_color(device, img, clear,
+                                                        error);
+                        } else {
+                            r = execute_clear_color(device, img, clear,
+                                                    error);
+                        }
+                        if (r != VK_SUCCESS) return r;
+                    }
+                    img->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 }
-                img->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 if (c.has_depth) {
                     if (!c.depth_view ||
                         !is_obj(&c.depth_view->h, ObjType::ImageView) ||
@@ -6703,12 +6732,13 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::EndRendering: {
-                if (c.color_view &&
-                    is_obj(&c.color_view->h, ObjType::ImageView) &&
-                    c.color_view->image &&
-                    is_obj(&c.color_view->image->h, ObjType::Image)) {
-                    c.color_view->image->layout =
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                for (VkImageView_T* view : c.color_views) {
+                    if (view && is_obj(&view->h, ObjType::ImageView) &&
+                        view->image &&
+                        is_obj(&view->image->h, ObjType::Image)) {
+                        view->image->layout =
+                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    }
                 }
                 if (c.has_depth && c.depth_view &&
                     is_obj(&c.depth_view->h, ObjType::ImageView) &&
@@ -10748,7 +10778,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         VkPipelineLayout_T* layout =
             reinterpret_cast<VkPipelineLayout_T*>(ci.layout);
         const bool dynamic_pipeline = ci.renderPass == VK_NULL_HANDLE;
-        VkFormat pipeline_color_format = VK_FORMAT_UNDEFINED;
+        std::vector<VkFormat> pipeline_color_formats;
         VkFormat pipeline_depth_format = VK_FORMAT_UNDEFINED;
         bool pipeline_has_depth = false;
         if (dynamic_pipeline) {
@@ -10775,22 +10805,39 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
             }
-            if (ri->colorAttachmentCount != 1 ||
+            if (ri->colorAttachmentCount < 1 ||
+                ri->colorAttachmentCount > 4 ||
                 !ri->pColorAttachmentFormats) {
                 ICD_ERROR("vkCreateGraphicsPipelines: dynamic rendering "
-                          "supports exactly one colour attachment (got %u)",
+                          "supports 1..4 colour attachments (got %u)",
                           ri->colorAttachmentCount);
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
             }
-            pipeline_color_format = ri->pColorAttachmentFormats[0];
-            if (!is_color_attachment_format(pipeline_color_format)) {
-                ICD_ERROR("vkCreateGraphicsPipelines: dynamic colour format "
-                          "%d is not a ROP v2 colour attachment",
-                          static_cast<int>(pipeline_color_format));
-                overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
-                continue;
+            bool formats_ok = true;
+            for (uint32_t c = 0; c < ri->colorAttachmentCount; ++c) {
+                const VkFormat f = ri->pColorAttachmentFormats[c];
+                if (!is_color_attachment_format(f)) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: dynamic colour "
+                              "format %d (attachment %u) is not a ROP v2 "
+                              "colour attachment",
+                              static_cast<int>(f), c);
+                    overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                    formats_ok = false;
+                    break;
+                }
+                if (c > 0 && f == VK_FORMAT_R16G16B16A16_UNORM) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: RGBA16 dynamic "
+                              "colour attachment %u is not supported (the "
+                              "batched ROP keeps RGBA16 at attachment 0 only)",
+                              c);
+                    overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                    formats_ok = false;
+                    break;
+                }
+                pipeline_color_formats.push_back(f);
             }
+            if (!formats_ok) continue;
             if (ri->stencilAttachmentFormat != VK_FORMAT_UNDEFINED) {
                 ICD_ERROR("vkCreateGraphicsPipelines: dynamic rendering "
                           "stencil attachments are not supported in this "
@@ -10831,7 +10878,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_INITIALIZATION_FAILED;
                 continue;
             }
-            pipeline_color_format = rp->format;
+            pipeline_color_formats = rp->color_formats;
             pipeline_depth_format = rp->depth_format;
             pipeline_has_depth = rp->has_depth;
         }
@@ -11204,6 +11251,31 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
+        if (pipeline_samples != VK_SAMPLE_COUNT_1_BIT) {
+            bool msaa_formats_ok = true;
+            for (uint32_t c = 0; c < pipeline_color_formats.size(); ++c) {
+                if (pipeline_color_formats[c] !=
+                    VK_FORMAT_R8G8B8A8_UNORM) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: MSAA colour "
+                              "attachment %u format %d is not supported "
+                              "(only VK_FORMAT_R8G8B8A8_UNORM colour targets "
+                              "are multisampled)", c,
+                              static_cast<int>(pipeline_color_formats[c]));
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    msaa_formats_ok = false;
+                    break;
+                }
+            }
+            if (!msaa_formats_ok) continue;
+            if (pipeline_has_depth &&
+                pipeline_depth_format != VK_FORMAT_D32_SFLOAT) {
+                ICD_ERROR("vkCreateGraphicsPipelines: MSAA depth format %d "
+                          "is not supported (D32_SFLOAT only)",
+                          static_cast<int>(pipeline_depth_format));
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
         // G6.5: the RTL path implements fixed-pattern 4x/8x for the same
         // RGBA8 colour / D32 depth attachments as the host reference. The
         // format combination is checked when the draw runs (the pipeline
@@ -11456,7 +11528,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->layout = layout;
         p->render_pass = dynamic_pipeline ? nullptr : rp;
         p->dynamic_rendering = dynamic_pipeline;
-        p->dynamic_color_format = pipeline_color_format;
+        p->dynamic_color_formats = pipeline_color_formats;
         p->dynamic_depth_format = pipeline_depth_format;
         p->dynamic_samples = pipeline_samples;
         p->graphics.bindings.assign(vis.pVertexBindingDescriptions,
@@ -11683,6 +11755,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->index_type = VK_INDEX_TYPE_UINT16;
         cb->active_render_pass = nullptr;
         cb->active_framebuffer = nullptr;
+        cb->active_dynamic_rendering = false;
+        cb->active_color_views.clear();
+        cb->active_color_formats.clear();
+        cb->active_depth_view = nullptr;
+        cb->active_has_depth = false;
         cb->active_conditional = false;
         std::memset(cb->push, 0, sizeof cb->push);
         cb->cmds.clear();
@@ -11752,6 +11829,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
+    cb->active_dynamic_rendering = false;
+    cb->active_color_views.clear();
+    cb->active_color_formats.clear();
+    cb->active_depth_view = nullptr;
+    cb->active_has_depth = false;
     cb->active_query_pool = nullptr;
     cb->active_query_index = 0;
     cb->active_query_flags = 0;
@@ -11777,6 +11859,10 @@ vkEndCommandBuffer(VkCommandBuffer commandBuffer) {
     }
     if (cb->active_render_pass) {
         ICD_ERROR("vkEndCommandBuffer: a render pass is still active");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (cb->active_dynamic_rendering) {
+        ICD_ERROR("vkEndCommandBuffer: dynamic rendering is still active");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (cb->active_query_pool) {
@@ -11810,6 +11896,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
+    cb->active_dynamic_rendering = false;
+    cb->active_color_views.clear();
+    cb->active_color_formats.clear();
+    cb->active_depth_view = nullptr;
+    cb->active_has_depth = false;
     cb->active_query_pool = nullptr;
     cb->active_query_index = 0;
     cb->active_query_flags = 0;
@@ -11845,12 +11936,24 @@ bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
                       what);
             return false;
         }
-        if (p->dynamic_color_format != cb->active_color_format) {
-            ICD_ERROR("%s: pipeline colour format %d does not match the "
-                      "dynamic colour attachment format %d",
-                      what, static_cast<int>(p->dynamic_color_format),
-                      static_cast<int>(cb->active_color_format));
+        if (p->dynamic_color_formats.size() !=
+            cb->active_color_formats.size()) {
+            ICD_ERROR("%s: pipeline declares %zu dynamic colour attachment(s) "
+                      "but the active rendering has %zu",
+                      what, p->dynamic_color_formats.size(),
+                      cb->active_color_formats.size());
             return false;
+        }
+        for (size_t i = 0; i < p->dynamic_color_formats.size(); ++i) {
+            if (p->dynamic_color_formats[i] != cb->active_color_formats[i]) {
+                ICD_ERROR("%s: pipeline colour format %d for attachment %zu "
+                          "does not match the dynamic colour attachment format "
+                          "%d",
+                          what,
+                          static_cast<int>(p->dynamic_color_formats[i]), i,
+                          static_cast<int>(cb->active_color_formats[i]));
+                return false;
+            }
         }
         const VkFormat want_depth = cb->active_has_depth
                                         ? cb->active_depth_format
@@ -11862,13 +11965,25 @@ bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
                       static_cast<int>(want_depth));
             return false;
         }
-        if (cb->active_color_view && cb->active_color_view->image &&
-            cb->active_color_view->image->info.samples != p->dynamic_samples) {
+        for (size_t i = 0; i < cb->active_color_views.size(); ++i) {
+            VkImageView_T* v = cb->active_color_views[i];
+            if (v && v->image &&
+                v->image->info.samples != p->dynamic_samples) {
+                ICD_ERROR("%s: pipeline sample count %d does not match the "
+                          "dynamic colour attachment %zu sample count %d",
+                          what, static_cast<int>(p->dynamic_samples), i,
+                          static_cast<int>(v->image->info.samples));
+                return false;
+            }
+        }
+        if (cb->active_has_depth && cb->active_depth_view &&
+            cb->active_depth_view->image &&
+            cb->active_depth_view->image->info.samples != p->dynamic_samples) {
             ICD_ERROR("%s: pipeline sample count %d does not match the dynamic "
-                      "colour attachment sample count %d",
+                      "depth attachment sample count %d",
                       what, static_cast<int>(p->dynamic_samples),
                       static_cast<int>(
-                          cb->active_color_view->image->info.samples));
+                          cb->active_depth_view->image->info.samples));
             return false;
         }
         return true;
@@ -11889,10 +12004,10 @@ void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
     c->render_pass = cb->active_render_pass;
     c->framebuffer = cb->active_framebuffer;
     c->dynamic_rendering = cb->active_dynamic_rendering;
-    c->color_view = cb->active_color_view;
+    c->color_views = cb->active_color_views;
+    c->color_formats = cb->active_color_formats;
     c->depth_view = cb->active_depth_view;
     c->has_depth = cb->active_has_depth;
-    c->color_format = cb->active_color_format;
     c->depth_format = cb->active_depth_format;
 }
 
@@ -12460,76 +12575,141 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                   pRenderingInfo->layerCount);
         return;
     }
-    if (pRenderingInfo->colorAttachmentCount != 1 ||
+    if (pRenderingInfo->colorAttachmentCount < 1 ||
+        pRenderingInfo->colorAttachmentCount > 4 ||
         !pRenderingInfo->pColorAttachments) {
-        ICD_ERROR("vkCmdBeginRendering: exactly one colour attachment is "
-                  "supported (got %u)",
+        ICD_ERROR("vkCmdBeginRendering: 1..4 colour attachments are supported "
+                  "(got %u)",
                   pRenderingInfo->colorAttachmentCount);
         return;
     }
-    const VkRenderingAttachmentInfo& ca =
-        pRenderingInfo->pColorAttachments[0];
-    if (ca.sType != VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO) {
-        ICD_ERROR("vkCmdBeginRendering: bad colour attachment sType");
-        return;
-    }
-    VkImageView_T* color_view =
-        reinterpret_cast<VkImageView_T*>(ca.imageView);
-    if (!is_obj(&color_view->h, ObjType::ImageView) || !color_view->image ||
-        !is_obj(&color_view->image->h, ObjType::Image)) {
-        ICD_ERROR("vkCmdBeginRendering: invalid colour attachment view");
-        return;
-    }
-    VkImage_T* color_image = color_view->image;
-    if (!color_image->bound) {
-        ICD_ERROR("vkCmdBeginRendering: colour attachment image is not bound");
-        return;
-    }
-    if (ca.resolveMode != VK_RESOLVE_MODE_NONE ||
-        ca.resolveImageView != VK_NULL_HANDLE) {
-        ICD_ERROR("vkCmdBeginRendering: dynamic-resolve attachments are not "
-                  "supported");
-        return;
-    }
-    if (ca.imageLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-        ICD_ERROR("vkCmdBeginRendering: colour layout %d is outside the "
-                  "subset (COLOR_ATTACHMENT_OPTIMAL only)",
-                  static_cast<int>(ca.imageLayout));
-        return;
-    }
-    if (ca.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-        ca.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-        ca.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
-        ICD_ERROR("vkCmdBeginRendering: unsupported colour loadOp %d",
-                  static_cast<int>(ca.loadOp));
-        return;
-    }
-    if (ca.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
-        ca.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-        ICD_ERROR("vkCmdBeginRendering: unsupported colour storeOp %d",
-                  static_cast<int>(ca.storeOp));
-        return;
-    }
-    if (!is_color_attachment_format(color_image->info.format)) {
-        ICD_ERROR("vkCmdBeginRendering: colour format %d is not a ROP v2 "
-                  "colour attachment",
-                  static_cast<int>(color_image->info.format));
-        return;
-    }
-    if (color_image->info.samples != VK_SAMPLE_COUNT_1_BIT &&
-        color_image->info.samples != VK_SAMPLE_COUNT_4_BIT &&
-        color_image->info.samples != VK_SAMPLE_COUNT_8_BIT) {
-        ICD_ERROR("vkCmdBeginRendering: colour sample count %d is outside the "
-                  "1x/4x/8x subset",
-                  static_cast<int>(color_image->info.samples));
-        return;
+    const uint32_t color_count = pRenderingInfo->colorAttachmentCount;
+    std::vector<VkImageView_T*> color_views;
+    std::vector<VkImage_T*> color_images;
+    std::vector<VkFormat> color_formats;
+    std::vector<VkAttachmentLoadOp> color_load_ops;
+    std::vector<VkAttachmentStoreOp> color_store_ops;
+    std::vector<VkClearValue> color_clears;
+    color_views.reserve(color_count);
+    color_images.reserve(color_count);
+    color_formats.reserve(color_count);
+    color_load_ops.reserve(color_count);
+    color_store_ops.reserve(color_count);
+    color_clears.reserve(color_count);
+    for (uint32_t i = 0; i < color_count; ++i) {
+        const VkRenderingAttachmentInfo& ca =
+            pRenderingInfo->pColorAttachments[i];
+        if (ca.sType != VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO) {
+            ICD_ERROR("vkCmdBeginRendering: bad colour attachment %u sType", i);
+            return;
+        }
+        VkImageView_T* color_view =
+            reinterpret_cast<VkImageView_T*>(ca.imageView);
+        if (!is_obj(&color_view->h, ObjType::ImageView) ||
+            !color_view->image ||
+            !is_obj(&color_view->image->h, ObjType::Image)) {
+            ICD_ERROR("vkCmdBeginRendering: invalid colour attachment %u view",
+                      i);
+            return;
+        }
+        VkImage_T* color_image = color_view->image;
+        if (!color_image->bound) {
+            ICD_ERROR("vkCmdBeginRendering: colour attachment %u image is not "
+                      "bound",
+                      i);
+            return;
+        }
+        if (ca.resolveMode != VK_RESOLVE_MODE_NONE ||
+            ca.resolveImageView != VK_NULL_HANDLE) {
+            ICD_ERROR("vkCmdBeginRendering: dynamic-resolve attachments are "
+                      "not supported (colour attachment %u)",
+                      i);
+            return;
+        }
+        if (ca.imageLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+            ICD_ERROR("vkCmdBeginRendering: colour attachment %u layout %d is "
+                      "outside the subset (COLOR_ATTACHMENT_OPTIMAL only)",
+                      i, static_cast<int>(ca.imageLayout));
+            return;
+        }
+        if (ca.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+            ca.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+            ca.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+            ICD_ERROR("vkCmdBeginRendering: unsupported colour attachment %u "
+                      "loadOp %d",
+                      i, static_cast<int>(ca.loadOp));
+            return;
+        }
+        if (ca.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+            ca.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+            ICD_ERROR("vkCmdBeginRendering: unsupported colour attachment %u "
+                      "storeOp %d",
+                      i, static_cast<int>(ca.storeOp));
+            return;
+        }
+        if (!is_color_attachment_format(color_image->info.format)) {
+            ICD_ERROR("vkCmdBeginRendering: colour attachment %u format %d is "
+                      "not a ROP v2 colour attachment",
+                      i, static_cast<int>(color_image->info.format));
+            return;
+        }
+        if (i > 0 &&
+            color_image->info.format == VK_FORMAT_R16G16B16A16_UNORM) {
+            ICD_ERROR("vkCmdBeginRendering: RGBA16 colour attachment %u is not "
+                      "supported (the batched ROP keeps RGBA16 at attachment 0 "
+                      "only)", i);
+            return;
+        }
+        if (color_image->info.samples != VK_SAMPLE_COUNT_1_BIT &&
+            color_image->info.samples != VK_SAMPLE_COUNT_4_BIT &&
+            color_image->info.samples != VK_SAMPLE_COUNT_8_BIT) {
+            ICD_ERROR("vkCmdBeginRendering: colour attachment %u sample count "
+                      "%d is outside the 1x/4x/8x subset",
+                      i, static_cast<int>(color_image->info.samples));
+            return;
+        }
+        if (i > 0) {
+            if (color_image->info.extent.width !=
+                    color_images[0]->info.extent.width ||
+                color_image->info.extent.height !=
+                    color_images[0]->info.extent.height) {
+                ICD_ERROR("vkCmdBeginRendering: colour attachment %u extent "
+                          "%ux%u does not match attachment 0 %ux%u",
+                          i, color_image->info.extent.width,
+                          color_image->info.extent.height,
+                          color_images[0]->info.extent.width,
+                          color_images[0]->info.extent.height);
+                return;
+            }
+            if (color_image->info.samples != color_images[0]->info.samples) {
+                ICD_ERROR("vkCmdBeginRendering: colour attachment %u sample "
+                          "count %d does not match attachment 0 %d",
+                          i, static_cast<int>(color_image->info.samples),
+                          static_cast<int>(color_images[0]->info.samples));
+                return;
+            }
+        }
+        if (color_image->info.samples != VK_SAMPLE_COUNT_1_BIT &&
+            color_image->info.format != VK_FORMAT_R8G8B8A8_UNORM) {
+            ICD_ERROR("vkCmdBeginRendering: MSAA colour attachment %u format "
+                      "%d is not supported (only VK_FORMAT_R8G8B8A8_UNORM "
+                      "colour targets are multisampled)",
+                      i, static_cast<int>(color_image->info.format));
+            return;
+        }
+        color_views.push_back(color_view);
+        color_images.push_back(color_image);
+        color_formats.push_back(color_image->info.format);
+        color_load_ops.push_back(ca.loadOp);
+        color_store_ops.push_back(ca.storeOp);
+        color_clears.push_back(ca.clearValue);
     }
     if (pRenderingInfo->renderArea.offset.x != 0 ||
         pRenderingInfo->renderArea.offset.y != 0 ||
         pRenderingInfo->renderArea.extent.width !=
-            color_image->info.extent.width ||
+            color_images[0]->info.extent.width ||
         pRenderingInfo->renderArea.extent.height !=
-            color_image->info.extent.height) {
+            color_images[0]->info.extent.height) {
         ICD_ERROR("vkCmdBeginRendering: renderArea %dx%d+%d+%d must cover the "
                   "whole %ux%u attachment (the backend renders the framebuffer "
                   "extent)",
@@ -12537,12 +12717,15 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                   pRenderingInfo->renderArea.extent.height,
                   pRenderingInfo->renderArea.offset.x,
                   pRenderingInfo->renderArea.offset.y,
-                  color_image->info.extent.width,
-                  color_image->info.extent.height);
+                  color_images[0]->info.extent.width,
+                  color_images[0]->info.extent.height);
         return;
     }
     VkImageView_T* depth_view = nullptr;
     VkImage_T* depth_image = nullptr;
+    VkAttachmentLoadOp depth_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+    VkAttachmentStoreOp depth_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    VkClearValue depth_clear{};
     if (pRenderingInfo->pDepthAttachment &&
         pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) {
         const VkRenderingAttachmentInfo& da =
@@ -12578,17 +12761,18 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         }
         if (depth_image->info.format != VK_FORMAT_D32_SFLOAT) {
             ICD_ERROR("vkCmdBeginRendering: depth format %d is not supported "
-                      "(D32_SFLOAT only; combined depth/stencil formats are "
-                      "rejected loudly)",
+                      "(D32_SFLOAT only; combined D24S8/D32S8 depth/stencil "
+                      "formats are rejected loudly)",
                       static_cast<int>(depth_image->info.format));
             return;
         }
-        if (depth_image->info.extent.width != color_image->info.extent.width ||
+        if (depth_image->info.extent.width !=
+                color_images[0]->info.extent.width ||
             depth_image->info.extent.height !=
-                color_image->info.extent.height ||
-            depth_image->info.samples != color_image->info.samples) {
+                color_images[0]->info.extent.height ||
+            depth_image->info.samples != color_images[0]->info.samples) {
             ICD_ERROR("vkCmdBeginRendering: depth attachment extent/samples "
-                      "must match the colour attachment");
+                      "must match colour attachment 0");
             return;
         }
         if (da.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
@@ -12604,6 +12788,9 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       static_cast<int>(da.storeOp));
             return;
         }
+        depth_load_op = da.loadOp;
+        depth_store_op = da.storeOp;
+        depth_clear = da.clearValue;
     }
     if (pRenderingInfo->pStencilAttachment &&
         pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE) {
@@ -12614,27 +12801,24 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     Cmd c;
     c.kind = Cmd::Kind::BeginRendering;
     c.dynamic_rendering = true;
-    c.color_view = color_view;
+    c.color_views = color_views;
+    c.color_formats = color_formats;
+    c.color_load_ops = color_load_ops;
+    c.color_store_ops = color_store_ops;
+    c.clear_values = color_clears;
+    c.clear_value = color_clears[0];
     c.depth_view = depth_view;
     c.has_depth = depth_image != nullptr;
-    c.color_format = color_image->info.format;
     c.depth_format = depth_image ? depth_image->info.format
                                  : VK_FORMAT_UNDEFINED;
-    c.color_load_op = ca.loadOp;
-    c.depth_load_op = depth_image && pRenderingInfo->pDepthAttachment
-                          ? pRenderingInfo->pDepthAttachment->loadOp
-                          : VK_ATTACHMENT_LOAD_OP_LOAD;
-    c.color_store_op = ca.storeOp;
-    c.depth_store_op = depth_image && pRenderingInfo->pDepthAttachment
-                           ? pRenderingInfo->pDepthAttachment->storeOp
-                           : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    c.clear_value = ca.clearValue;
-    if (c.has_depth) c.depth_clear = pRenderingInfo->pDepthAttachment->clearValue;
+    c.depth_load_op = depth_load_op;
+    c.depth_store_op = depth_store_op;
+    c.depth_clear = depth_clear;
     commandBuffer->active_dynamic_rendering = true;
-    commandBuffer->active_color_view = color_view;
+    commandBuffer->active_color_views = color_views;
+    commandBuffer->active_color_formats = color_formats;
     commandBuffer->active_depth_view = depth_view;
     commandBuffer->active_has_depth = c.has_depth;
-    commandBuffer->active_color_format = c.color_format;
     commandBuffer->active_depth_format = c.depth_format;
     commandBuffer->active_clear = c.clear_value;
     commandBuffer->active_depth_clear = c.depth_clear;
@@ -12661,14 +12845,15 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     Cmd c;
     c.kind = Cmd::Kind::EndRendering;
     c.dynamic_rendering = true;
-    c.color_view = commandBuffer->active_color_view;
+    c.color_views = commandBuffer->active_color_views;
+    c.color_formats = commandBuffer->active_color_formats;
     c.depth_view = commandBuffer->active_depth_view;
     c.has_depth = commandBuffer->active_has_depth;
-    c.color_format = commandBuffer->active_color_format;
     c.depth_format = commandBuffer->active_depth_format;
     commandBuffer->cmds.push_back(std::move(c));
     commandBuffer->active_dynamic_rendering = false;
-    commandBuffer->active_color_view = nullptr;
+    commandBuffer->active_color_views.clear();
+    commandBuffer->active_color_formats.clear();
     commandBuffer->active_depth_view = nullptr;
     commandBuffer->active_has_depth = false;
 }
