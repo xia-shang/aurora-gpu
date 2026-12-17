@@ -253,9 +253,11 @@ enum SpvBuiltIn : uint32_t {
     BuiltInVertexIndex = 42,
     BuiltInInstanceIndex = 43,
     BuiltInNumWorkGroups = 24,
+    BuiltInWorkgroupSize = 25,
     BuiltInWorkgroupId = 26,
     BuiltInLocalInvocationId = 27,
     BuiltInGlobalInvocationId = 28,
+    BuiltInLocalInvocationIndex = 29,
 };
 
 // GLSL.std.450 extended-instruction opcodes used by the supported subset.
@@ -1367,6 +1369,18 @@ private:
             if (!finalize_graphics(error)) return false;
         } else if (local_size_[0] * local_size_[1] * local_size_[2] == 0) {
             return fail(error, "LocalSize must be non-zero");
+        } else if (!graphics_ &&
+                   (local_size_[0] > 128 || local_size_[1] > 128 ||
+                    local_size_[2] > 128 ||
+                    uint64_t(local_size_[0]) * local_size_[1] *
+                            local_size_[2] > 128)) {
+            return fail(error, "LocalSize (" +
+                                   std::to_string(local_size_[0]) + "x" +
+                                   std::to_string(local_size_[1]) + "x" +
+                                   std::to_string(local_size_[2]) +
+                                   ") exceeds the AISA limits (max 128 per "
+                                   "axis and max 128 invocations per "
+                                   "workgroup)");
         }
         if (has_coop_) {
             if (local_size_[0] != 32)
@@ -1671,6 +1685,18 @@ private:
                     return fail(error, "compute builtin " +
                                            std::to_string(builtin) +
                                            " used in a graphics stage");
+                input_builtins_[id] = builtin;
+                return true;
+            }
+            if (builtin == BuiltInLocalInvocationIndex) {
+                if (graphics_)
+                    return fail(error, "compute builtin " +
+                                           std::to_string(builtin) +
+                                           " used in a graphics stage");
+                if (!pt || pt->kind != Type::Int || pt->width != 32 ||
+                    pt->is_signed)
+                    return fail(error, "LocalInvocationIndex must be a "
+                                       "32-bit unsigned scalar");
                 input_builtins_[id] = builtin;
                 return true;
             }
@@ -1982,6 +2008,7 @@ private:
                  "declare i32 @aurora.num_workgroups_x()",
                  "declare i32 @aurora.num_workgroups_y()",
                  "declare i32 @aurora.num_workgroups_z()",
+                 "declare i32 @aurora.local_index()",
                  "declare i32 @aurora.vertex_index()",
                  "declare i32 @aurora.instance_index()",
                  "declare i32 @aurora.push_i32(i32)",
@@ -2706,6 +2733,11 @@ private:
                 return true;
             case BuiltInNumWorkGroups:
                 *fn = std::string("aurora.num_workgroups_") + axis[component];
+                return true;
+            case BuiltInLocalInvocationIndex:
+                if (component != 0)
+                    return fail(error, "LocalInvocationIndex is scalar");
+                *fn = "aurora.local_index";
                 return true;
             case BuiltInVertexIndex:
                 if (component != 0)

@@ -28,6 +28,12 @@ class DrawRequest(c: AuroraConfig) extends Bundle {
   val entryPc = UInt(32.W)
   val gridDim = UInt(16.W)
   val blockDim = UInt(10.W)
+  val gridX = UInt(16.W)
+  val gridY = UInt(16.W)
+  val gridZ = UInt(16.W)
+  val blockX = UInt(10.W)
+  val blockY = UInt(10.W)
+  val blockZ = UInt(10.W)
   val wgCount = UInt(32.W)
 
   val vertexBase = UInt(c.addrBits.W)
@@ -230,6 +236,14 @@ class DrawEngine(c: AuroraConfig) extends Module {
   io.launch.bits.wgId := launchIdx
   io.launch.bits.gridDim := Mux(phase === pFs, fsCount(15, 0), reqReg.gridDim)
   io.launch.bits.blockDim := Mux(phase === pFs, 32.U(10.W), reqReg.blockDim)
+  // The dispatch / vertex stage carries the descriptor's 3-D shape; the
+  // derived fragment stage stays the legacy 1-D grid of 32-thread blocks.
+  io.launch.bits.gridX := Mux(phase === pFs, fsCount(15, 0), reqReg.gridX)
+  io.launch.bits.gridY := Mux(phase === pFs, 1.U(16.W), reqReg.gridY)
+  io.launch.bits.gridZ := Mux(phase === pFs, 1.U(16.W), reqReg.gridZ)
+  io.launch.bits.blockX := Mux(phase === pFs, 32.U(10.W), reqReg.blockX)
+  io.launch.bits.blockY := Mux(phase === pFs, 1.U(10.W), reqReg.blockY)
+  io.launch.bits.blockZ := Mux(phase === pFs, 1.U(10.W), reqReg.blockZ)
   io.launch.bits.entryPc := Mux(phase === pFs, reqReg.fsEntryPc, reqReg.entryPc)
 
   io.wgDone.ready := state === sWait

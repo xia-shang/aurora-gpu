@@ -3033,6 +3033,17 @@ def run(program_words: Any = None, grid: Sequence[int] | int = (1, 1, 1),
     words, image = load_program_words(program_words)
     grid = _normalise_dim(grid, "grid")
     block = _normalise_dim(block, "block")
+    if any(v > 65535 for v in grid):
+        raise ValueError(
+            f"grid axes {grid} exceed the 16-bit AISA limit 65535")
+    total_workgroups = grid[0] * grid[1] * grid[2]
+    if total_workgroups > 0xFFFFFFFF:
+        raise ValueError(
+            f"grid {grid} has {total_workgroups} workgroups; the total "
+            "overflows the 32-bit workgroup index")
+    if any(v > 128 for v in block):
+        raise ValueError(
+            f"block axes {block} exceed the AISA per-axis limit 128")
     nthreads = block[0] * block[1] * block[2]
     if nthreads > 128:
         raise ValueError(f"block has {nthreads} threads; AISA v1 supports <= 128")

@@ -743,13 +743,16 @@ VkPhysicalDevice_T* physical_device() {
         l.maxFragmentOutputAttachments = 4;
         l.maxFragmentCombinedOutputResources = 4;
         l.maxComputeSharedMemorySize = 32 * 1024;
-        l.maxComputeWorkGroupCount[0] = 65535;
-        l.maxComputeWorkGroupCount[1] = 65535;
-        l.maxComputeWorkGroupCount[2] = 65535;
-        l.maxComputeWorkGroupInvocations = 128;
-        l.maxComputeWorkGroupSize[0] = 128;
-        l.maxComputeWorkGroupSize[1] = 128;
-        l.maxComputeWorkGroupSize[2] = 128;
+        // Bounded 3-D dispatch shape matching the AISA/CP/RTL ABI: each grid
+        // axis up to 16 bits (total product must fit the 32-bit workgroup
+        // index), max 128 threads per workgroup and per axis.
+        l.maxComputeWorkGroupCount[0] = aurora::kAisaMaxWorkgroupCountAxis;
+        l.maxComputeWorkGroupCount[1] = aurora::kAisaMaxWorkgroupCountAxis;
+        l.maxComputeWorkGroupCount[2] = aurora::kAisaMaxWorkgroupCountAxis;
+        l.maxComputeWorkGroupInvocations = aurora::kAisaMaxWorkgroupInvocations;
+        l.maxComputeWorkGroupSize[0] = aurora::kAisaMaxWorkgroupSizeAxis;
+        l.maxComputeWorkGroupSize[1] = aurora::kAisaMaxWorkgroupSizeAxis;
+        l.maxComputeWorkGroupSize[2] = aurora::kAisaMaxWorkgroupSizeAxis;
         l.subPixelPrecisionBits = 4;
         l.subTexelPrecisionBits = 0;
         l.mipmapPrecisionBits = 0;
@@ -2867,6 +2870,15 @@ VkResult resolve_indirect_dispatch(VkDevice_T* device, const Cmd& cmd,
                  std::to_string(l.maxComputeWorkGroupCount[0]) + ", " +
                  std::to_string(l.maxComputeWorkGroupCount[1]) + ", " +
                  std::to_string(l.maxComputeWorkGroupCount[2]) + ")";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const uint64_t total_workgroups =
+        static_cast<uint64_t>(a.x) * a.y * a.z;
+    if (total_workgroups > aurora::kAisaMaxTotalWorkgroups) {
+        *error = "vkCmdDispatchIndirect: total workgroup count " +
+                 std::to_string(total_workgroups) +
+                 " overflows the 32-bit workgroup index (max " +
+                 std::to_string(aurora::kAisaMaxTotalWorkgroups) + ")";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     out->gx = a.x;
@@ -10529,6 +10541,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
+        const uint64_t local_invocations =
+            static_cast<uint64_t>(cr.local_size[0]) * cr.local_size[1] *
+            cr.local_size[2];
+        if (cr.local_size[0] == 0 || cr.local_size[0] > aurora::kAisaMaxWorkgroupSizeAxis ||
+            cr.local_size[1] == 0 || cr.local_size[1] > aurora::kAisaMaxWorkgroupSizeAxis ||
+            cr.local_size[2] == 0 || cr.local_size[2] > aurora::kAisaMaxWorkgroupSizeAxis ||
+            local_invocations == 0 ||
+            local_invocations > aurora::kAisaMaxWorkgroupInvocations) {
+            ICD_ERROR("compute pipeline for '%s' rejected: local size "
+                      "%ux%ux%u exceeds maxComputeWorkGroupSize 128 per axis "
+                      "/ maxComputeWorkGroupInvocations 128",
+                      stage.pName, cr.local_size[0], cr.local_size[1],
+                      cr.local_size[2]);
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
         std::string binding_error;
         if (!validate_used_binding_kinds(layout, cr.bindings,
                                          &binding_error)) {
@@ -11942,6 +11970,26 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
     }
     if (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0) {
         ICD_ERROR("vkCmdDispatch: zero workgroup count");
+        return;
+    }
+    const VkPhysicalDeviceLimits& limits = physical_device()->props.limits;
+    if (groupCountX > limits.maxComputeWorkGroupCount[0] ||
+        groupCountY > limits.maxComputeWorkGroupCount[1] ||
+        groupCountZ > limits.maxComputeWorkGroupCount[2]) {
+        ICD_ERROR("vkCmdDispatch: groupCount (%u, %u, %u) exceeds "
+                  "maxComputeWorkGroupCount (%u, %u, %u)", groupCountX,
+                  groupCountY, groupCountZ, limits.maxComputeWorkGroupCount[0],
+                  limits.maxComputeWorkGroupCount[1],
+                  limits.maxComputeWorkGroupCount[2]);
+        return;
+    }
+    const uint64_t total_workgroups =
+        static_cast<uint64_t>(groupCountX) * groupCountY * groupCountZ;
+    if (total_workgroups > aurora::kAisaMaxTotalWorkgroups) {
+        ICD_ERROR("vkCmdDispatch: total workgroup count %llu overflows the "
+                  "32-bit workgroup index (max %llu)",
+                  static_cast<unsigned long long>(total_workgroups),
+                  static_cast<unsigned long long>(aurora::kAisaMaxTotalWorkgroups));
         return;
     }
     Cmd c;

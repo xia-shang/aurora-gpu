@@ -94,13 +94,26 @@ class SmemResp extends Bundle {
   val data = UInt(32.W)
 }
 
-/** Launch descriptor broadcast by the command processor to a CU. */
+/** Launch descriptor broadcast by the command processor to a CU.
+  *
+  * `gridDim`/`blockDim` keep their legacy 1-D meaning (total workgroups and
+  * total threads per workgroup). `gridX/Y/Z` and `blockX/Y/Z` carry the real
+  * 3-D shape: each grid axis is 1..65535, the total is 1..2^32-1 workgroups;
+  * each block axis is 1..128, the product is 1..128 threads. For a legacy
+  * 1-D launch the y/z axes are 1 and x equals the legacy total.
+  */
 class KernelLaunch(c: AuroraConfig) extends Bundle {
   val codeAddr = UInt(32.W)
   val constAddr = UInt(c.addrBits.W)
   val wgId = UInt(32.W)
   val gridDim = UInt(16.W)
   val blockDim = UInt(10.W)
+  val gridX = UInt(16.W)
+  val gridY = UInt(16.W)
+  val gridZ = UInt(16.W)
+  val blockX = UInt(10.W)
+  val blockY = UInt(10.W)
+  val blockZ = UInt(10.W)
   val entryPc = UInt(32.W)
 }
 

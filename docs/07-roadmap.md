@@ -103,7 +103,7 @@ continues the work in G0–G8.
 |---|---|---|
 | M0 Skeleton | ✅ bring-up | Specs and subsystem docs, rootless toolchain bootstrap, Chisel elaboration, Verilator harness, assembler/emulator, Python suite |
 | M1 SIMT core | ✅ bring-up | ALU/FP/MEM/CTRL/MISC subset matches the emulator for the tested kernels; vecadd and branch_loop complete with `STATUS.done` |
-| M2 Compute | ✅ bring-up (1-D dispatch) | Workgroup dispatch, 32 KiB shared memory, `BAR.SYNC`, 32-bit atomics, conservative coalescer; vecadd/SAXPY/reduction/atomics pass in RTL |
+| M2 Compute | ✅ bring-up (bounded 2-D/3-D dispatch) | Workgroup dispatch with bounded 2-D/3-D grids/blocks and 3-D invocation builtins, 32 KiB shared memory, `BAR.SYNC`, 32-bit atomics, conservative coalescer; vecadd/SAXPY/reduction/atomics pass in RTL |
 | M3 Graphics | ✅ bring-up core path | VS → rasterizer → FS → ROP with depth/blend, triangle and depth/cube demos, 32×32 SoC triangle; rasterizer gaps in §5 |
 | M4 Vulkan | ✅ bring-up subset | ICD through the system loader, compute + headless graphics, `SimBackend` compute on RTL, FP16/INT8 storage and arithmetic, timeline/sync2, tracing |
 | M6 Host / SoC | 🟡 partial | RV32I + GPU SoC (4 MiB SRAM) passes vecadd, triangle, CP ring and Sv39 MMU; in-GPU PicoRV32 firmware processor RTL-verified (contexts, CP ownership, command-boundary preemption). Target: UMA system memory; PCIe/DRM are not planned |
@@ -190,7 +190,7 @@ analysis (what a real GPU does instead, and the tradeoffs) is
 | 13 | Host platform / UMA | The SoC shares 4 MiB on-chip SRAM; general-purpose system memory (DRAM/UMA), its coherence policy and the SoC interrupt controller are not implemented (G4/G7) |
 | 14 | Verification depth | No Chisel module unit tests, no random ISA differential RTL-vs-emulator, no functional coverage, no formal, no CI (per project direction) (G8) |
 | 15 | Product claims | No Vulkan CTS, benchmark or hardware-FLOPS claim; the perf counters are a functional snapshot, not a PMU (G8) |
-| 16 | Launch geometry | The RTL launch registers and `SimBackend` are 1-D (`GRID`/`BLOCK` scalars); 2-D/3-D dispatch descriptors are target (`docs/cp-abi.md` reserves the fields) (G7) |
+| 16 | Launch geometry | Bounded 2-D/3-D dispatch landed across the AISA/CP/host/CU path (per-axis grid/block fields, x-fastest order, 3-D invocation builtins, `dispatch3d_host`/`dispatch3d_rtl`); larger limits remain future work (G7) |
 | 17 | GPU firmware processor | Implemented and RTL-verified for the bring-up scope: PicoRV32, four contexts, mailbox, CP ownership, command-boundary preemption, context restore (`--mcu-test`, 26 stages). Production gaps: MCU I-cache/MPU/ECC, hardware multi-ring contexts, mid-command preemption, IOMMU on the aperture, interrupt-driven mailbox, power/clock gating — see [docs/11-gpu-mcu.md](11-gpu-mcu.md) (G7) |
 
 ## 6. Non-goals

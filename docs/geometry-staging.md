@@ -177,7 +177,9 @@ vkCmdEndRenderPass(cb);
 The compute-staging path inherits the documented compute and graphics limits;
 none are silently clamped:
 
-- compute launches are 1-D on RTL: grid Y/Z = 1, block Y/Z = 1, block X
+- the dispatch-shape contract is bounded 2-D/3-D (see `docs/05-vulkan.md`);
+  the geometry-staging kernel itself uses a 1-D shape (grid Y/Z = 1,
+  block Y/Z = 1, block X
   <= 128 threads, grid X <= 65,535, shared memory <= 32 KiB (the shipped
   kernel is 1 workgroup x 16 threads, 1 workgroup, no shared memory);
 - RTL code <= 512 KiB, no 64/128-bit memory widths, no `IMAD.WIDE`/64-bit ALU,

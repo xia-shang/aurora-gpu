@@ -637,6 +637,21 @@ object HostRegs {
   val CP_CTX_COND = 0x1660            // RO: [0] active, [1] skipping,
                                       //     [2] inverted, [3] predicate != 0
   val CP_COND_END = 0x1664
+  // Host-path 3-D launch shape window (0x1664..0x1678), in the free slots
+  // between the conditional-status word and the firmware scheduler evidence.
+  // Legacy GRID/BLOCK (0x0018/0x001c) stay 1-D totals: writing GRID sets
+  // (grid_x, 1, 1) and writing BLOCK sets (block_x, 1, 1), so old 1-D
+  // programs are unchanged. Each axis is validated at CONTROL.start: grid
+  // axes 1..65535 with a total product <= 2^32-1, block axes 1..128 with a
+  // product in 1..128.
+  val LAUNCH3D_BASE = 0x1664
+  val GRID_X = 0x1664                 // RW launch workgroups in x (1..65535)
+  val GRID_Y = 0x1668                 // RW launch workgroups in y (1..65535)
+  val GRID_Z = 0x166c                 // RW launch workgroups in z (1..65535)
+  val BLOCK_X = 0x1670                // RW threads per workgroup in x (1..128)
+  val BLOCK_Y = 0x1674                // RW threads per workgroup in y (1..128)
+  val BLOCK_Z = 0x1678                // RW threads per workgroup in z (1..128)
+  val LAUNCH3D_END = 0x167c
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The
   // per-slice slots at 0x1460 also expose words 5..7 (busy cycles, peak

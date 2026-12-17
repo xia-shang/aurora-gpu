@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x = 2, local_size_y = 2, local_size_z = 2) in;
+layout(std430, set = 0, binding = 0) buffer OutBuf {
+    uint words[];
+};
+
+void main() {
+    uvec3 wg = gl_WorkGroupID;
+    uvec3 nwg = gl_NumWorkGroups;
+    uvec3 lid = gl_LocalInvocationID;
+    uvec3 gid = gl_GlobalInvocationID;
+    uvec3 lsize = gl_WorkGroupSize;
+    uint li = gl_LocalInvocationIndex;
+
+    uint width = nwg.x * lsize.x;
+    uint height = nwg.y * lsize.y;
+    uint idx = (gid.z * height + gid.y) * width + gid.x;
+    uint base = idx * 8u;
+
+    words[base + 0u] = wg.x | (wg.y << 8) | (wg.z << 16) | (nwg.x << 24);
+    words[base + 1u] = nwg.y | (nwg.z << 8) | (lid.x << 16) | (lid.y << 24);
+    words[base + 2u] = lid.z | (li << 8) | (lsize.x << 16) | (lsize.y << 24);
+    words[base + 3u] = lsize.z | (gid.x << 8) | (gid.y << 16) | (gid.z << 24);
+    words[base + 4u] = (wg.z * nwg.y + wg.y) * nwg.x + wg.x;
+    words[base + 5u] = idx;
+    words[base + 6u] = li;
+    words[base + 7u] = lsize.x * 100u + lsize.y * 10u + lsize.z;
+}

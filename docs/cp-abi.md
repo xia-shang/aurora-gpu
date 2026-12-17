@@ -224,7 +224,7 @@ translated before the physical `mem` request is issued:
 | Port | Dir | Width | Meaning |
 |---|---|---|---|
 | `launch.valid` | out | 1 | A workgroup launch is offered |
-| `launch.bits` | out | — | `KernelLaunch`: `codeAddr[32]`, `constAddr[40]`, `wgId[32]`, `gridDim[16]`, `blockDim[10]`, `entryPc[32]` |
+| `launch.bits` | out | — | `KernelLaunch`: `codeAddr[32]`, `constAddr[40]`, `wgId[32]`, legacy `gridDim[16]`/`blockDim[10]` totals, per-axis `gridX/Y/Z[16]`, `blockX/Y/Z[10]`, `entryPc[32]` |
 | `launch.ready` | in | 1 | Scheduler accepted the launch |
 | `wgDone.valid` | in | 1 | A workgroup completed |
 | `wgDone.bits.wgId` | in | 32 | Must match the workgroup the engine launched |
@@ -238,8 +238,13 @@ after the previous `WgDone` is accepted. A scheduler that can overlap
 workgroups can queue launches outside the CP, but the CP itself is
 single-outstanding.
 
-`wgId` is the linear workgroup index within the current grid, starting at 0.
-For the VS stage the existing SIMT core derives `VERTEXID` as
+`wgId` is the linear workgroup index within the current grid, starting at 0,
+in x-fastest order (`x` then `y` then `z`). The per-axis fields carry the
+bounded 3-D shape: each grid axis is 1..65535 with a total product in
+1..2^32-1 workgroups, and each block axis is 1..128 with a block product in
+1..128 threads. For a legacy 1-D launch the y/z axes are 1, x equals the
+legacy total, and `gridDim`/`blockDim` keep that total unchanged. For the VS
+stage the existing SIMT core derives `VERTEXID` as
 `wgId * blockDim + warp * 32 + lane`, so a VS grid of
 `ceil(vertex_count / blockDim)` workgroups covers the vertex range.
 
@@ -479,16 +484,25 @@ Little-endian; all addresses are device physical addresses.
 | `0x38` | 4 | `num_gprs` | Informational |
 | `0x3c` | 4 | `flags` | Reserved; ignored |
 
-Validation:
+Validation (faults `0x41` on any failure):
 
-- total workgroups `grid[0]*grid[1]*grid[2]` is in `1..65535` (the
-  `KernelLaunch.gridDim` port is 16 bits); the linear `wgId` runs 0..N-1,
-- total threads per workgroup `block[0]*block[1]*block[2]` is in `1..128`
-  (`blockDim` is 10 bits),
-- `code_addr < 2^32` and `const_addr < 2^addrBits`.
+- each grid axis is in `1..65535` and the total workgroups
+  `grid[0]*grid[1]*grid[2]` is in `1..2^32-1` (the linear `wgId` runs
+  0..N-1 in x-fastest order); a total that overflows 32 bits is rejected,
+- each block axis is in `1..128` and total threads per workgroup
+  `block[0]*block[1]*block[2]` is in `1..128`,
+- `code_addr < 2^32` and `const_addr < 2^addrBits`,
+- `flags` (word 15) must be zero: descriptor version 0 is the only supported
+  version and reserved flags are rejected loudly rather than ignored.
 
-`code_size`, `const_size`, `smem_bytes`, `num_gprs` and `flags` are part of the
-64-byte ABI for the driver but are not yet used by the launch port.
+`code_size`, `const_size`, `smem_bytes` and `num_gprs` are part of the
+64-byte ABI for the driver but are not yet used by the launch port. The
+SHADER ABI exposes per-axis workgroup/local IDs through the AISA special
+registers (`CTAID_X/Y/Z`, `NTID_X/Y/Z`, `NCTAID_X/Y/Z`, `TID_X/Y/Z`), and the
+compiler's `WorkgroupId`, `NumWorkgroups`, `LocalInvocationId`,
+`WorkgroupSize`, `GlobalInvocationId` and `LocalInvocationIndex` builtins
+lower to them; the RTL, reference emulator and RefBackend implement the same
+3-D mapping.
 
 ## 5. DRAW descriptor (128 bytes)
 
@@ -519,7 +533,9 @@ Validation:
 
 Validation:
 
-- `vs_grid` total in `1..65535`; `vs_block` total in `1..128`;
+- each `vs_grid` axis in `1..65535` with total in `1..2^32-1`; each
+  `vs_block` axis in `1..128` with total in `1..128` (3-D vertex-stage
+  grids/blocks follow the same mapping as DISPATCH);
 - `vs_code_addr`/`fs_code_addr` fit in 32 bits, all other addresses fit in
   `addrBits`;
 - `vertex_base` and `frag_base` are 64-byte aligned; `count_addr` is 4-byte
@@ -576,8 +592,10 @@ the `P` script block gains an optional trailing restart word.
 ### 6.1 DISPATCH
 
 1. Fetch the 64-byte descriptor.
-2. Launch workgroups `n = 0 .. total_grid-1` sequentially. Each launch carries
-   `gridDim = total_grid`, `blockDim = total_block`, and `wgId = n`.
+2. Launch workgroups `n = 0 .. total_grid-1` sequentially in x-fastest order.
+   Each launch carries the legacy `gridDim = total_grid`,
+   `blockDim = total_block`, the per-axis `gridX/Y/Z` and `blockX/Y/Z`, and
+   `wgId = n`; the SIMT core derives `CTAID_X/Y/Z` and `TID_X/Y/Z` from them.
 3. Wait for each matching `WgDone`; propagate a CU fault immediately.
 4. Retire: apply `flags`, advance `ringHead`.
 
@@ -892,13 +910,14 @@ live hand-over.
 - **Code addresses are 32-bit.** `KernelLaunch.codeAddr`/`entryPc` are 32-bit
   in the current CU. Descriptors carry a 64-bit field but the upper 32 bits
   must be zero. Data addresses are 40-bit.
-- **Grid/block limits.** Total grid ≤ 65535 workgroups; total threads per
-  workgroup ≤ 128. These are `KernelLaunch` field widths, not CP choices.
-- **3D grids are flattened.** `grid[0..2]` and `block[0..2]` are multiplied
-  into `gridDim`/`blockDim`; the current `KernelLaunch`/CU interface only
-  carries a linear `wgId` and a total block size, so `CTAID_Y/Z` and
-  `TID_Y/Z` are not derived from the descriptor. A future 3D launch port can
-  extend the ABI without changing the ring.
+- **Grid/block limits.** Bounded 3-D dispatch is supported: each grid axis is
+  `1..65535` with total workgroups `1..2^32-1` (overflow rejected), and each
+  block axis is `1..128` with a total of `1..128` threads per workgroup. The
+  legacy `gridDim`/`blockDim` totals remain 16/10-bit outputs for 1-D
+  consumers; the per-axis `gridX/Y/Z` and `blockX/Y/Z` fields carry the full
+  shape. Workgroup IDs are x-fastest, and CP preemption saves/restores the
+  same linear next-workgroup cursor, so a paused 3-D grid resumes at the exact
+  next workgroup.
 - **Ring constraints.** Power-of-two size, 64-byte base alignment, 16-byte
   pointer alignment in the legacy mode and 4-byte (dword) pointer alignment
   in packet mode. These are checked and fault rather than silently
