@@ -2253,15 +2253,19 @@ bool test_aniso(Ctx& ctx, const char* out_path) {
         VkSampler bad = VK_NULL_HANDLE;
         si.anisotropyEnable = VK_TRUE;
         si.maxAnisotropy = 8.0f;
-        EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &bad) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
+        VkResult r_bad = vkCreateSampler(ctx.device, &si, nullptr, &bad);
+        EXPECT(r_bad == VK_ERROR_FEATURE_NOT_PRESENT,
                "maxAnisotropy above 4 rejected loudly");
+        if (r_bad == VK_ERROR_FEATURE_NOT_PRESENT)
+            std::printf("ok   maxAnisotropy above 4 rejected loudly\n");
         si.maxAnisotropy = 2.0f;
         si.compareEnable = VK_TRUE;
         si.compareOp = VK_COMPARE_OP_LESS;
-        EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &bad) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
+        r_bad = vkCreateSampler(ctx.device, &si, nullptr, &bad);
+        EXPECT(r_bad == VK_ERROR_FEATURE_NOT_PRESENT,
                "compare + anisotropy rejected loudly");
+        if (r_bad == VK_ERROR_FEATURE_NOT_PRESENT)
+            std::printf("ok   compare + anisotropy rejected loudly\n");
     }
     if (all.size() != static_cast<size_t>(sizeof(cases) / sizeof(cases[0])) *
                           kS * kS * 4)
