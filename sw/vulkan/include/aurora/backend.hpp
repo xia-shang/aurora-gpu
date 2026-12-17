@@ -529,7 +529,7 @@ struct RopJob {
     uint32_t stencil_sfail = 0;
     uint32_t stencil_zfail = 0;
     uint32_t stencil_zpass = 0;
-    uint64_t stencil_base = 0;    // u8/pixel, used by D32
+    uint64_t stencil_base = 0;    // u8/pixel (u8/sample at 4x/8x), used by D32
     uint32_t clear_mask = 0;      // bit0 colour, bit1 depth, bit2 stencil
     uint32_t clear_color0 = 0;
     uint32_t clear_color1 = 0;

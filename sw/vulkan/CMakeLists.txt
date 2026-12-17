@@ -911,6 +911,18 @@ add_dependencies(test_msaa shader_triangle_vert shader_triangle_frag
   shader_depth_tri_vert shader_depth_tri_frag)
 add_test(NAME msaa_pipeline COMMAND test_msaa)
 
+# G6.5b: 4x/8x MSAA per-sample stencil (D24S8/D32S8) and fast clears
+# (render-pass, dynamic rendering, vkCmdClear*Image) on a bounded 16x16 target.
+add_executable(test_msaa_stencil tests/test_msaa_stencil.cpp)
+target_include_directories(test_msaa_stencil PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_msaa_stencil PRIVATE vulkan_aurora)
+target_compile_definitions(test_msaa_stencil PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_msaa_stencil shader_depth_tri_vert
+  shader_triangle_frag)
+add_test(NAME msaa_stencil_host COMMAND test_msaa_stencil)
+
 add_executable(test_sample_shading tests/test_sample_shading.cpp)
 target_include_directories(test_sample_shading PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -1431,6 +1443,19 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G6.5b: 4x/8x MSAA stencil (D24S8/D32S8) and fast clears (render-pass,
+  # dynamic rendering, vkCmdClear*Image) byte-exact RefBackend vs RTL;
+  # bounded 16x16, skips (77) without AURORA_SIM.
+  add_test(NAME msaa_stencil_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_msaa_stencil_rtl.py"
+            "$<TARGET_FILE:test_msaa_stencil>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(msaa_stencil_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.12: 2 and 4 RGBA8 targets at 4x/8x MSAA with per-attachment resolves
   # byte-exact RefBackend vs RTL; skips (77) without AURORA_SIM.
   add_test(NAME mrt_msaa_rtl
