@@ -1183,6 +1183,29 @@ footprints (`5x4`/`8x6`/`10x10`/`12x12`), attachment/storage usage and an HDR
 CEM2 block fail loudly.  The existing `texture_lod_rtl` and
 `texture_integer_rtl` rows remain green with the ASTC decoder in the TMU.
 
+**Increment 8 (G6.6i, bounded major-axis anisotropy) evidence.**
+`tests/tmu/run.sh` passes with the sampling bench at 13,580 cycles / 620 line
+reads / 237 instructions / 48 TLD / 13 TXL / 4,006 texel fetches / 67
+bilinear + 63 trilinear lanes / 37 faults / 3,860 hits / 620 misses (cache
+bench unchanged 91 cycles).  New TEX.GRAD cases cover U/V major-axis
+selection, ratio 1/2/4 tiers, diagonal derivatives, zero-minor maximum,
+sampler 2x cap, nearest/linear, repeat/border, trilinear LOD 1.5, compare+aniso
+rejection and TEX.GRAD compare/2x2 PCF regression.  `tests/run_tex_sim.py`
+passes in 769.48 s with 98 positive cases and 37 fault cases, 220,374 counted
+cycles and zero mismatched words; the new `tex_aniso.s` kernel supplies
+TEX.GRAD u/v/ddx/ddy over a patterned 4-level ladder, directed Python checks
+pin the tap-averaged words for U/V axis and 1/2/4 tiers, and code-3,
+compare+aniso and reserved-flag descriptors fault code 1.  On Vulkan,
+`texture_anisotropy_host` passes in 0.06 s (8 16x16 cases, 8,192 bytes; host
+suite 43 tests 42 pass + CTS skip in 4.63 s) and `texture_anisotropy_rtl`
+passes in 1,191.78 s with 0/8,192 RefBackend-vs-RTL byte differences
+(eight 16x16 draws, 256/256 pixels each: raster 5,021 / ROP 8,096 cycles
+each, FS 21,481 for U/V 4x nearest and 1x isotropic, 33,769 for U/V 4x
+linear, 25,577 for ratio-3 U/V 2 taps and 2x cap U); the negative checks
+reject maxAnisotropy 8 and
+compare+anisotropy.  Targeted regressions remain green: `texture_lod_rtl`
+926.97 s, `texture_astc_rtl` 402.68 s, `texture_integer_rtl` 34.59 s.
+
 ### 5.9 ROP v2 through the host window (G6.4)
 
 `tests/graphics/run_rop_v2.py` drives the ROP v2 surface through the
