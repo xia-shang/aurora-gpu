@@ -360,6 +360,7 @@ struct PipelineOptions {
     bool depth_write = false;
     uint32_t samples = 4;
     bool sample_shading = false;
+    float min_sample_shading = 1.0f;
 };
 
 VkResult create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
@@ -433,6 +434,7 @@ VkResult create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = sample_bits(o.samples);
     ms.sampleShadingEnable = o.sample_shading ? VK_TRUE : VK_FALSE;
+    ms.minSampleShading = o.min_sample_shading;
     VkPipelineDepthStencilStateCreateInfo ds{};
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     ds.depthTestEnable = o.depth_test ? VK_TRUE : VK_FALSE;
@@ -632,8 +634,8 @@ bool test_capabilities(GfxContext& ctx) {
            "framebufferDepthSampleCounts advertises 8x");
     VkPhysicalDeviceFeatures features{};
     vkGetPhysicalDeviceFeatures(ctx.phys, &features);
-    EXPECT(features.sampleRateShading == VK_FALSE,
-           "sampleRateShading stays false (no sample shading)");
+    EXPECT(features.sampleRateShading == VK_TRUE,
+           "sampleRateShading advertised (4x/8x, minSampleShading 1.0)");
 
     VkImageFormatProperties ifp{};
     VkResult r = vkGetPhysicalDeviceImageFormatProperties(
@@ -660,7 +662,7 @@ bool test_capabilities(GfxContext& ctx) {
                (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0,
            "sampled image format properties advertise 1x only");
     std::printf("msaa: caps: colour/depth 4x+8x advertised, sampleRateShading "
-                "false\n");
+                "true (minSampleShading=1.0)\n");
     return true;
 }
 
@@ -1212,9 +1214,20 @@ bool test_validation(GfxContext& ctx) {
     bad = PipelineOptions{};
     bad.samples = 4;
     bad.sample_shading = true;
+    bad.min_sample_shading = 0.5f;
     EXPECT(create_graphics_pipeline(ctx, rp4, bad, &p) ==
                VK_ERROR_FEATURE_NOT_PRESENT,
-           "sample shading rejected");
+           "fractional minSampleShading rejected");
+    bad = PipelineOptions{};
+    bad.samples = 4;
+    bad.sample_shading = true;
+    bad.min_sample_shading = 1.0f;
+    EXPECT(create_graphics_pipeline(ctx, rp4, bad, &p) == VK_SUCCESS,
+           "sample shading with minSampleShading=1.0 accepted");
+    if (p) {
+        vkDestroyPipeline(ctx.device, p, nullptr);
+        p = VK_NULL_HANDLE;
+    }
     vkDestroyRenderPass(ctx.device, rp4, nullptr);
 
     // Framebuffer attachments must match the render pass sample count.
@@ -1244,7 +1257,7 @@ bool test_validation(GfxContext& ctx) {
         vkDestroyRenderPass(ctx.device, rp_ms, nullptr);
     }
     std::printf("msaa: validation: 2x/16x, 4x/8x sampled/transfer, sample "
-                "mismatch and sample shading rejected loudly\n");
+                "mismatch and fractional sample shading rejected loudly\n");
     return true;
 }
 

@@ -266,6 +266,10 @@ object HostRegs {
   // Width 1.0 keeps the diamond-exit path; wider lines use the fixed-point
   // butt-capped rectangle test. Ignored for points/triangles.
   val RASTER_LINEWIDTH = 0x0524     // 16.16, 1.0..8.0, multiple of 1/16
+  // G6.5 sample-rate shading: bit0 emits one fragment record per covered
+  // sample at 4x/8x MSAA with sample-position interpolation and sample id /
+  // full coverage metadata. Other sample counts fault (2).
+  val RASTER_SAMPLE_SHADING = 0x0528 // RW bit0
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
   // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the
   // hardware but this 32-bit CSR file exposes only the low 32 bits, which is

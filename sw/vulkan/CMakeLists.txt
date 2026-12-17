@@ -435,6 +435,21 @@ foreach(pair "vert:vertex" "frag:fragment")
   add_custom_target(shader_deriv_${ext} ALL
     DEPENDS "${DEMO_SPV_DIR}/deriv.${ext}.spv")
 endforeach()
+# G6.5 sample-rate shading builtins (gl_SampleID/gl_SamplePosition and
+# gl_SampleMask/gl_SampleMaskIn).
+foreach(shader sample_shade sample_mask)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+            -o "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+    COMMENT "glslangValidator ${shader}.frag"
+    VERBATIM)
+  add_custom_target(shader_${shader}_frag ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
+endforeach()
+
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/deriv_bad.frag.spv"
   COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -754,6 +769,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_storage_image_robust shader_integer_fetch_u shader_integer_fetch_i
   shader_integer_sample_u shader_integer_sample_i shader_integer_implicit
   shader_deriv_frag shader_deriv_bad_frag
+  shader_sample_shade_frag shader_sample_mask_frag
   shader_texture_lod_bad_frag
   shader_bda shader_descriptor_indexing)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
@@ -887,6 +903,16 @@ target_compile_definitions(test_msaa PRIVATE
 add_dependencies(test_msaa shader_triangle_vert shader_triangle_frag
   shader_depth_tri_vert shader_depth_tri_frag)
 add_test(NAME msaa_pipeline COMMAND test_msaa)
+
+add_executable(test_sample_shading tests/test_sample_shading.cpp)
+target_include_directories(test_sample_shading PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_sample_shading PRIVATE vulkan_aurora)
+target_compile_definitions(test_sample_shading PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_sample_shading shader_triangle_vert shader_depth_tri_vert
+  shader_depth_tri_frag shader_sample_shade_frag shader_sample_mask_frag)
+add_test(NAME sample_shading_host COMMAND test_sample_shading)
 
 add_executable(test_textures tests/test_textures.cpp)
 target_include_directories(test_textures PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1349,6 +1375,14 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
             "${AURORA_SIM_BIN}"
             "$<TARGET_FILE:test_msaa>")
+  # G6.5 sample-rate shading host/RTL pixel differential: sample builtins,
+  # sample-position interpolation, per-sample depth/colour and exact resolve.
+  add_test(NAME sample_shading_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sample_shading_rtl.py"
+            "$<TARGET_FILE:test_sample_shading>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
   # G6.8: ROP v2 formats/blend/stencil/fast-clear/write-mask differential.
   add_test(NAME rop_v2_rtl
     COMMAND Python3::Interpreter
@@ -1428,8 +1462,8 @@ if(Python3_Interpreter_FOUND)
                        primitives_rtl wide_lines_rtl adjacency_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
                        indexed_rtl earlyz_rtl hiz_rtl msaa_rtl instancing_rtl
-                       msaa_pipeline_rtl rop_v2_rtl mrt_rtl mrt_msaa_rtl
-                       indirect_rtl PROPERTIES
+                       msaa_pipeline_rtl sample_shading_rtl rop_v2_rtl mrt_rtl
+                       mrt_msaa_rtl indirect_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

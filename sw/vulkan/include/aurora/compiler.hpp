@@ -96,6 +96,23 @@ struct GraphicsInfo {
     // location it does not interpolate in the RTL (or host) path.
     bool has_derivatives = false;
     std::vector<uint32_t> derivative_input_locations;
+    // Sample-rate shading builtins. When a fragment shader reads gl_SampleID,
+    // gl_SamplePosition or gl_SampleMaskIn, the fragment input record ends
+    // with a 16-byte block at `sample_builtins_offset`:
+    //   +0 u32 sample id, +4 f32 sample position x, +8 f32 position y,
+    //   +12 u32 sample mask in.
+    // `sample_builtins_offset` is zero when the block is absent, so shaders
+    // that do not use these builtins keep their existing input stride.
+    bool has_sample_builtins = false;
+    uint32_t sample_builtins_offset = 0;
+    bool uses_sample_id = false;
+    bool uses_sample_position = false;
+    bool uses_sample_mask_in = false;
+    // Fragment shader writes gl_SampleMask. The fragment output record then
+    // carries a 32-bit sample mask word at `sample_mask_offset` in its own
+    // 16-byte output slot (like the discard status word).
+    bool has_sample_mask = false;
+    uint32_t sample_mask_offset = 0;
     bool has_position = false;
     // Fragment shader executes OpKill/OpDemoteToHelperInvocation.  The
     // fragment output record then carries a 32-bit discard status word at

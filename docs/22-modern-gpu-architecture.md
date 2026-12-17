@@ -100,7 +100,7 @@ Design notes:
 | Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, safe-boot/update handshake, debug | isolated service mailboxes: queue scheduling vs power/clock vs boot/update; real clock/power-domain gating model; firmware image verification/update rollback; autonomous reset/recovery | A2/A5 |
 | Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: fast sim 1 CU × 2 warps, wide sim 2 CU cluster × 4 wave32 streams (`warpsPerCU=4`, `clusterCUs=2`, `lsuSlots=4`), 32 lanes, GTO/round-robin ready mask, GPR file, 32-bank LDS, divergence; one time-multiplexed SIMD32 datapath per CU | per-SIMD32 datapaths, independent scalar unit/SGPR file, vector RF banking, export path, wave64 compute-only option; shared cluster resource beyond CU grouping | A3 |
 | Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4 with sectors/ECC/compression, opt-in A3b pipelined multi-outstanding L1D/arbiter/L2 fabric, UMA | shared L0/L1T texture/instruction cache, 16+ L2 slices/banked ports, GPU/TLB hierarchy, cache-policy hints, coherent host/device policy | A3 |
-| Fixed-function graphics | primitive assembly (list/strip/fan/point/line, restart, instancing, adjacency in progress), clipping/culling/viewport, raster rules, derivatives, 1× early-Z + Hi-Z, 4×/8× MSAA, MRT+MSAA, ROP v2, TMU (BC/mips/LOD/compare/integer) | geometry staging first, then decision on hardware geometry/tessellation; per-sample shading; line width; depth/stencil resolve; ROP throughput; ray tracing deferred | A4 |
+| Fixed-function graphics | primitive assembly (list/strip/fan/point/line, restart, instancing, adjacency), clipping/culling/viewport, raster rules, derivatives, 1× early-Z + Hi-Z, 4×/8× MSAA with sample-rate shading at minSampleShading=1.0 and SampleID/SamplePosition/SampleMask builtins, MRT+MSAA, ROP v2, TMU (BC/ASTC/mips/LOD/compare/integer) | geometry staging landed (compute path); hardware geometry/tessellation decision pending; centroid/fractional shading, depth/stencil resolve, ROP throughput; ray tracing deferred | A4 |
 | Compute execution / memory model | SIMT compute with bounded 2-D/3-D dispatch (grid axes ≤65535, total ≤2^32-1, block axes ≤128/product ≤128, x-fastest order), 3-D invocation builtins, LDS, atomics, storage images, fences/litmus, timeline semaphores, indirect dispatch, divergence/subgroups | packet compute queues, async copy engine, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
 | Verification / tooling | emulator + RTL differentials, 83 CTest rows, random ISA int/FP/mem 32 seeds, gem5 timing, tracked CTS subset (no real dEQP run) | ISA-level differential against public generic ISA test vectors for the implemented subset, real CTS run, perf counters aligned to the blocks/queues above | A6 |
 
@@ -181,7 +181,7 @@ RTL + reference model → targeted CTest → docs.
 ### A4 — graphics fixed-function completeness
 
 Continue docs/21 G6: geometry staging (G6.7) first, then decide on hardware
-geometry/tessellation; per-sample shading, line width, resolve/depth-stencil
+geometry/tessellation; fractional/centroid sample shading, resolve/depth-stencil
 completeness, ROP throughput; ray tracing documented as deferred.
 
 ### A5 — compute queue/breadth (no tensor)

@@ -268,6 +268,30 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             return false;
         }
     }
+    if (config.sample_shading &&
+        (config.samples != 4 && config.samples != 8)) {
+        *error = "per-sample shading requires 4x or 8x MSAA (got " +
+                 std::to_string(config.samples) + "x)";
+        return false;
+    }
+    if (config.sample_shading && !config.varying_deriv_offsets.empty()) {
+        for (uint32_t off : config.varying_deriv_offsets) {
+            if (off != 0) {
+                *error = "fragment derivatives with per-sample shading are "
+                         "not supported";
+                return false;
+            }
+        }
+    }
+    if (config.sample_builtins_offset != 0 &&
+        (config.sample_builtins_offset < 32 ||
+         (config.sample_builtins_offset % 4) != 0 ||
+         config.sample_builtins_offset + 16u > fragment_stride)) {
+        *error = "sample builtins offset " +
+                 std::to_string(config.sample_builtins_offset) +
+                 " is outside the fragment record";
+        return false;
+    }
     if (vertex_count > vertices.size()) {
         *error = "vertex_count exceeds the supplied vertex array";
         return false;
@@ -666,6 +690,12 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     uint32_t coverage = 0;
                     double sample_depth[8] = {0.0, 0.0, 0.0, 0.0,
                                               0.0, 0.0, 0.0, 0.0};
+                    double sample_l0[8] = {0.0, 0.0, 0.0, 0.0,
+                                           0.0, 0.0, 0.0, 0.0};
+                    double sample_l1[8] = {0.0, 0.0, 0.0, 0.0,
+                                           0.0, 0.0, 0.0, 0.0};
+                    double sample_l2[8] = {0.0, 0.0, 0.0, 0.0,
+                                           0.0, 0.0, 0.0, 0.0};
                     if (config.samples == 1) {
                         if (!center_inside) continue;
                         coverage = 1;
@@ -685,16 +715,92 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                                     sv[1].y, sx, sy);
                             if (!inside_test(se0, se1, se2)) continue;
                             coverage |= 1u << s;
+                            sample_l0[s] = se0 / area2;
+                            sample_l1[s] = se1 / area2;
+                            sample_l2[s] = se2 / area2;
                             sample_depth[s] = viewport_depth(
-                                (se0 / area2) * sv[0].z +
-                                (se1 / area2) * sv[1].z +
-                                (se2 / area2) * sv[2].z);
+                                sample_l0[s] * sv[0].z +
+                                sample_l1[s] * sv[1].z +
+                                sample_l2[s] * sv[2].z);
                         }
                         if (coverage == 0) continue;
                     }
 
+                    // G6.5 per-sample shading: one fragment record per covered
+                    // sample, with depth and varyings at the sample position.
+                    if (config.sample_shading) {
+                        const uint32_t nsamples = config.samples;
+                        for (uint32_t s = 0; s < nsamples; ++s) {
+                            if ((coverage & (1u << s)) == 0) continue;
+                            const float* pos = config.samples == 8
+                                ? kSamplePositions8[s]
+                                : kSamplePositions4[s];
+                            const double qx = static_cast<double>(px) + pos[0];
+                            const double qy = static_cast<double>(py) + pos[1];
+                            const double sl0 = sample_l0[s];
+                            const double sl1 = sample_l1[s];
+                            const double sl2 = sample_l2[s];
+                            const double sdenom =
+                                sl0 * invw0 + sl1 * invw1 + sl2 * invw2;
+                            if (std::fabs(sdenom) < 1e-12) continue;
+                            if (local.fragments >= config.max_fragments) {
+                                *error = "fragment budget " +
+                                         std::to_string(config.max_fragments) +
+                                         " exceeded; reduce the draw size";
+                                return false;
+                            }
+                            const float sdepth = static_cast<float>(
+                                viewport_depth(sl0 * sv[0].z +
+                                               sl1 * sv[1].z +
+                                               sl2 * sv[2].z));
+                            const size_t base = fragments->size();
+                            fragments->resize(base + fragment_stride, 0);
+                            uint8_t* rec = fragments->data() + base;
+                            const uint32_t ux = static_cast<uint32_t>(px);
+                            const uint32_t uy = static_cast<uint32_t>(py);
+                            std::memcpy(rec + 0, &ux, 4);
+                            std::memcpy(rec + 4, &uy, 4);
+                            std::memcpy(rec + 8, &sdepth, 4);
+                            const float frag_w =
+                                static_cast<float>(sdenom);
+                            std::memcpy(rec + 12, &frag_w, 4);
+                            const uint32_t facing = front ? 1u : 0u;
+                            std::memcpy(rec + 16, &facing, 4);
+                            for (uint32_t v = 0; v < varying_count; ++v) {
+                                for (uint32_t c = 0; c < 4; ++c) {
+                                    const float value =
+                                        varying_value(v, c, qx, qy);
+                                    std::memcpy(rec + varying_offsets[v] +
+                                                    4 * c,
+                                                &value, 4);
+                                }
+                            }
+                            if (config.sample_builtins_offset != 0) {
+                                const uint32_t off =
+                                    config.sample_builtins_offset;
+                                const uint32_t sid = s;
+                                const float sx = pos[0];
+                                const float sy = pos[1];
+                                const uint32_t mask_in =
+                                    coverage & config.sample_mask;
+                                std::memcpy(rec + off + 0, &sid, 4);
+                                std::memcpy(rec + off + 4, &sx, 4);
+                                std::memcpy(rec + off + 8, &sy, 4);
+                                std::memcpy(rec + off + 12, &mask_in, 4);
+                            }
+                            if (sample_info) {
+                                RasterSampleInfo info;
+                                info.coverage_mask = 1u << s;
+                                info.depth[s] = sdepth;
+                                sample_info->push_back(info);
+                            }
+                            local.fragments++;
+                        }
+                        continue;
+                    }
+
                     // One shading invocation per pixel: centre barycentrics
-                    // for the varyings (sample shading is not supported).
+                    // for the varyings.
                     const double l0 = e0 / area2;
                     const double l1 = e1 / area2;
                     const double l2 = e2 / area2;
@@ -752,6 +858,18 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                             &ddy, 4);
                             }
                         }
+                    }
+                    if (config.sample_builtins_offset != 0) {
+                        const uint32_t off = config.sample_builtins_offset;
+                        const uint32_t sid = 0;
+                        const float sx = 0.5f;
+                        const float sy = 0.5f;
+                        const uint32_t mask_in =
+                            coverage & config.sample_mask;
+                        std::memcpy(rec + off + 0, &sid, 4);
+                        std::memcpy(rec + off + 4, &sx, 4);
+                        std::memcpy(rec + off + 8, &sy, 4);
+                        std::memcpy(rec + off + 12, &mask_in, 4);
                     }
                     if (sample_info) {
                         RasterSampleInfo info;

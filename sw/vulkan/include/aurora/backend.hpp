@@ -434,6 +434,10 @@ struct RasterJob {
     // 24-bit sample depths (words 17..20 at 4x, words 17..24 at 8x).
     // Unsupported counts are rejected by the backend.
     uint32_t samples = 1;
+    // G6.5 sample-rate shading (4x/8x only): one fragment record per covered
+    // sample, with sample-position depth/varyings and the sample id/full
+    // coverage metadata in the side record.
+    bool sample_shading = false;
 
     // G6.1b input assembly. `topology` follows the Vulkan primitive order:
     // 0 triangle list, 1 triangle strip, 2 triangle fan, 3 point list,
