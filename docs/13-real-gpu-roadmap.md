@@ -529,7 +529,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G5 Compute/tensor and LLM | partial (bounded 2-D/3-D compute dispatch and invocation builtins on RefBackend+RTL; INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; storage-buffer descriptor arrays on RefBackend+RTL; BDA on RefBackend; BF16 integration in progress; async/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube, RTL TMU/texture cache, rasterizer/ROP v2, RTL 4×/8× MSAA with per-sample shading at minSampleShading=1.0; fractional/centroid shading and geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware; contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
-| G8 Validation, performance, conformance, release | partial (release gate, gem5 L0 + L1 v2, seeded random int/FP/memory differentials, 92 registered CTest rows with every simulator row green; V1–V5/formal/FPGA/CTS open) | G0–G7 | G0–G7 | V0–V5 + release gate |
+| G8 Validation, performance, conformance, release | partial (release gate, gem5 L0 + L1 v2, seeded random int/FP/memory differentials, 93 registered CTest rows with every simulator row green; V1–V5/formal/FPGA/CTS open) | G0–G7 | G0–G7 | V0–V5 + release gate |
 
 `partial` always means "a bring-up foundation exists"; it never means the
 phase's scope is complete.
