@@ -101,7 +101,7 @@ Design notes:
 | Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: fast sim 1 CU × 2 warps, wide sim 2 CU cluster × 4 wave32 streams (`warpsPerCU=4`, `clusterCUs=2`, `lsuSlots=4`), 32 lanes, GTO/round-robin ready mask, GPR file, 32-bank LDS, divergence; one time-multiplexed SIMD32 datapath per CU | per-SIMD32 datapaths, independent scalar unit/SGPR file, vector RF banking, export path, wave64 compute-only option; shared cluster resource beyond CU grouping | A3 |
 | Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4 with sectors/ECC/compression, opt-in A3b pipelined multi-outstanding L1D/arbiter/L2 fabric, UMA | shared L0/L1T texture/instruction cache, 16+ L2 slices/banked ports, GPU/TLB hierarchy, cache-policy hints, coherent host/device policy | A3 |
 | Fixed-function graphics | primitive assembly (list/strip/fan/point/line, restart, instancing, adjacency in progress), clipping/culling/viewport, raster rules, derivatives, 1× early-Z + Hi-Z, 4×/8× MSAA, MRT+MSAA, ROP v2, TMU (BC/mips/LOD/compare/integer) | geometry staging first, then decision on hardware geometry/tessellation; per-sample shading; line width; depth/stencil resolve; ROP throughput; ray tracing deferred | A4 |
-| Compute execution / memory model | SIMT compute, LDS, atomics, storage images, fences/litmus, timeline semaphores, indirect dispatch, divergence/subgroups | packet compute queues, async copy engine, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
+| Compute execution / memory model | SIMT compute with bounded 2-D/3-D dispatch (grid axes ≤65535, total ≤2^32-1, block axes ≤128/product ≤128, x-fastest order), 3-D invocation builtins, LDS, atomics, storage images, fences/litmus, timeline semaphores, indirect dispatch, divergence/subgroups | packet compute queues, async copy engine, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
 | Verification / tooling | emulator + RTL differentials, 83 CTest rows, random ISA int/FP/mem 32 seeds, gem5 timing, tracked CTS subset (no real dEQP run) | ISA-level differential against public generic ISA test vectors for the implemented subset, real CTS run, perf counters aligned to the blocks/queues above | A6 |
 
 ## 3. Phased plan
@@ -296,6 +296,19 @@ for scheduler/VM paths.
   table (not a general fabric/memory controller), a lone fast CU is capped by
   its two resident warps, and shared L0/L1T, 16+ slices, banked L2 ports,
   MMU/TLB hierarchy, cache-policy hints and wave64 remain open.
+* **A5 compute dispatch-shape increment — landed.** Bounded 2-D/3-D compute
+  dispatch runs through the same AISA/CP/host/CU path: per-axis grid/block
+  fields (`gx,gy,gz,bx,by,bz`) extend the descriptor and `KernelLaunch`
+  additively while legacy 1-D totals remain unchanged; workgroups schedule
+  once each in x-fastest order and the SIMT core derives 3-D workgroup/local/
+  global IDs and `LocalInvocationIndex`/`WorkgroupSize` from the existing
+  special registers. The CP preemption cursor stays the linear next-WG index,
+  so a paused grid resumes in the same 3-D order; the compiler, reference
+  emulator, RefBackend and RTL SimBackend share the exact limits (grid axes
+  1..65535 with total 1..2^32-1, block axes 1..128 with product 1..128).
+  Evidence: `dispatch3d_host`/`dispatch3d_rtl` (CPU-verified word-exact
+  direct/indirect 1-D/2-D/3-D plus negative shape/limit cases) and the
+  unchanged 1-D cycle contracts.
 * **Next:** A1c (dedicated queue engines + kernel command interface ring) and
   the remaining A2 policy items (time-slicing, firmware packet producer,
   verified boot/update rollback).
