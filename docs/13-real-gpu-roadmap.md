@@ -2024,8 +2024,33 @@ differences, 64/65 fragments per draw, ROP 6,049 cycles for 2 targets and
 (301.13 s), `rop_v2_rtl` (221.97 s) and `earlyz_rtl` (265.81 s). Render-pass
 `pResolveAttachments` accepts one 1× resolve per colour attachment in
 canonical index order (all-or-none); partial resolves use
-`vkCmdResolveImage` per attachment. Remaining G6 MSAA work: per-sample
-shading, MSAA+stencil, non-RGBA8 MSAA colour, ROP MSAA fast-clear and a
+`vkCmdResolveImage` per attachment. **G6.5 sample-rate shading evidence:** `sample_shading_host` passes in
+0.30 s: 4×/8× per-sample shading with `gl_SampleID`/`gl_SamplePosition`/
+`gl_SampleMaskIn`/`gl_SampleMask`, sample-position smooth interpolation,
+per-sample depth pass/fail at the edge (2/4 and 4/8 samples), exact N×→1×
+resolve, pipeline sample masks, the non-sample-shaded regression, and loud
+fractional-`minSampleShading`/alpha-to-coverage/non-RGBA8-target rejections.
+`sample_shading_rtl` passes in 1087.78 s with 16 attachment dumps and 0
+RefBackend-vs-RTL byte differences over eight 8×8 draws: 4× shaded 400
+fragments / 416 FS invocations (raster 8,093 / FS 20,457 / ROP 21,408
+cycles), 8× shaded 800 fragments / 800 invocations (raster 12,189 / FS 39,913
+/ ROP 41,888), 4×/8× non-sample-shaded 132/134 fragments at 160 invocations
+(raster 5,021 / FS 8,169 / ROP 8,096 and 9,120), 4×/8× sample-mask 144/288
+fragments with 80/136 passed (raster 2,973 / 5,021, FS 9,193 / 16,361,
+ROP 4,000 / 6,048), and 4×/8× pipeline-mask 256/512 fragments with 128/256
+passed (raster 5,021 / 8,093, FS 13,289 / 25,577, ROP 8,096 / 16,288).
+The extended raw `msaa_rtl` sample-shaded cases also pass (bounded raw
+subset: 4× 1,568 sample records, raster 20,434 / FS 64,499 / ROP 69,536
+cycles; 8× 3,136 records, raster 38,866 / FS 124,915 / ROP 156,576 cycles;
+every per-sample colour/depth byte and exact resolve matches the model), and
+the targeted `msaa_pipeline_rtl` (3,331.00 s), `mrt_msaa_rtl` (351.27 s),
+`rop_v2_rtl` (250.98 s), `earlyz_rtl` (281.17 s) and `occlusion_rtl`
+(1,264.32 s) rows stay green. The full 64×64 raw `msaa_rtl` row was not
+rerun after the new raw sample cases were added because the legacy 4×/8×
+raw draws alone exceed an hour on the `-O0` model; the existing non-sample
+MSAA paths are covered by the targeted ICD rows above. Remaining G6 MSAA
+work: fractional/centroid sample shading, `gl_FragCoord` sample offsets,
+MSAA+stencil, non-RGBA8 MSAA colour, ROP MSAA fast-clear and a
 depth-resolve extension path.
 
 **Deliverables:** primitive assembly; rasterizer v2; ROP v2; MSAA; TMU;

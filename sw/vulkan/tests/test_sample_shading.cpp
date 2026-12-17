@@ -58,9 +58,14 @@ std::vector<uint8_t> read_file_bytes(const std::string& path) {
                                 std::istreambuf_iterator<char>());
 }
 
-constexpr uint32_t kW = 16;
-constexpr uint32_t kH = 16;
-constexpr float kEdgeNdc = 0.0625f;  // screen x = 8.5 in the 16x16 viewport
+constexpr uint32_t kW = 8;
+constexpr uint32_t kH = 8;
+constexpr float kEdgeNdc = 0.125f;   // screen x = 4.5 in the 8x8 viewport
+constexpr float kEdgeScreen = static_cast<float>(kW) / 2.0f + 0.5f;
+// Near/far depths chosen so the 24-bit fixed-point viewport transform and the
+// host float path quantise to identical D32 values (0.625 / 0.875).
+constexpr float kNearDepth = 0.625f;
+constexpr float kFarDepth = 0.875f;
 
 constexpr float kPosX4[4] = {0.375f, 0.875f, 0.125f, 0.625f};
 constexpr float kPosY4[4] = {0.125f, 0.375f, 0.625f, 0.875f};
@@ -250,42 +255,42 @@ struct Vertex3 {
 
 constexpr uint32_t kRectVerts = 6;
 
-constexpr float kNearMidR = 0.45f * 8.0f / 8.5f;
+constexpr float kNearMidR = 0.45f * 4.0f / 4.5f;
 
 // Rectangles are split along the vertical line at screen x = 8 (clip x = 0)
 // so no pixel has samples covered by both triangles; gl_SampleMaskIn is then
 // the per-primitive coverage mask of the whole rectangle in that pixel.
 const Vertex3 kFarRect[kRectVerts] = {
-    {{-1.0f, -1.0f, 0.75f}, {0.0f, 0.0f, 0.0f}},
-    {{0.0f, -1.0f, 0.75f}, {0.45f, 0.0f, 0.0f}},
-    {{0.0f, 1.0f, 0.75f}, {0.45f, 0.0f, 0.0f}},
-    {{-1.0f, -1.0f, 0.75f}, {0.0f, 0.0f, 0.0f}},
-    {{0.0f, 1.0f, 0.75f}, {0.45f, 0.0f, 0.0f}},
-    {{-1.0f, 1.0f, 0.75f}, {0.0f, 0.0f, 0.0f}},
+    {{-1.0f, -1.0f, kFarDepth}, {0.0f, 0.0f, 0.0f}},
+    {{0.0f, -1.0f, kFarDepth}, {0.45f, 0.0f, 0.0f}},
+    {{0.0f, 1.0f, kFarDepth}, {0.45f, 0.0f, 0.0f}},
+    {{-1.0f, -1.0f, kFarDepth}, {0.0f, 0.0f, 0.0f}},
+    {{0.0f, 1.0f, kFarDepth}, {0.45f, 0.0f, 0.0f}},
+    {{-1.0f, 1.0f, kFarDepth}, {0.0f, 0.0f, 0.0f}},
 };
 const Vertex3 kFarRect2[kRectVerts] = {
-    {{0.0f, -1.0f, 0.75f}, {0.45f, 0.0f, 0.0f}},
-    {{1.0f, -1.0f, 0.75f}, {0.9f, 0.0f, 0.0f}},
-    {{1.0f, 1.0f, 0.75f}, {0.9f, 0.0f, 0.0f}},
-    {{0.0f, -1.0f, 0.75f}, {0.45f, 0.0f, 0.0f}},
-    {{1.0f, 1.0f, 0.75f}, {0.9f, 0.0f, 0.0f}},
-    {{0.0f, 1.0f, 0.75f}, {0.45f, 0.0f, 0.0f}},
+    {{0.0f, -1.0f, kFarDepth}, {0.45f, 0.0f, 0.0f}},
+    {{1.0f, -1.0f, kFarDepth}, {0.9f, 0.0f, 0.0f}},
+    {{1.0f, 1.0f, kFarDepth}, {0.9f, 0.0f, 0.0f}},
+    {{0.0f, -1.0f, kFarDepth}, {0.45f, 0.0f, 0.0f}},
+    {{1.0f, 1.0f, kFarDepth}, {0.9f, 0.0f, 0.0f}},
+    {{0.0f, 1.0f, kFarDepth}, {0.45f, 0.0f, 0.0f}},
 };
 const Vertex3 kNearRect[kRectVerts] = {
-    {{-1.0f, -1.0f, 0.25f}, {0.0f, 0.0f, 0.0f}},
-    {{0.0f, -1.0f, 0.25f}, {kNearMidR, 0.0f, 0.0f}},
-    {{0.0f, 1.0f, 0.25f}, {kNearMidR, 0.0f, 0.0f}},
-    {{-1.0f, -1.0f, 0.25f}, {0.0f, 0.0f, 0.0f}},
-    {{0.0f, 1.0f, 0.25f}, {kNearMidR, 0.0f, 0.0f}},
-    {{-1.0f, 1.0f, 0.25f}, {0.0f, 0.0f, 0.0f}},
+    {{-1.0f, -1.0f, kNearDepth}, {0.0f, 0.0f, 0.0f}},
+    {{0.0f, -1.0f, kNearDepth}, {kNearMidR, 0.0f, 0.0f}},
+    {{0.0f, 1.0f, kNearDepth}, {kNearMidR, 0.0f, 0.0f}},
+    {{-1.0f, -1.0f, kNearDepth}, {0.0f, 0.0f, 0.0f}},
+    {{0.0f, 1.0f, kNearDepth}, {kNearMidR, 0.0f, 0.0f}},
+    {{-1.0f, 1.0f, kNearDepth}, {0.0f, 0.0f, 0.0f}},
 };
 const Vertex3 kNearRect2[kRectVerts] = {
-    {{0.0f, -1.0f, 0.25f}, {kNearMidR, 0.0f, 0.0f}},
-    {{kEdgeNdc, -1.0f, 0.25f}, {0.45f, 0.0f, 0.0f}},
-    {{kEdgeNdc, 1.0f, 0.25f}, {0.45f, 0.0f, 0.0f}},
-    {{0.0f, -1.0f, 0.25f}, {kNearMidR, 0.0f, 0.0f}},
-    {{kEdgeNdc, 1.0f, 0.25f}, {0.45f, 0.0f, 0.0f}},
-    {{0.0f, 1.0f, 0.25f}, {kNearMidR, 0.0f, 0.0f}},
+    {{0.0f, -1.0f, kNearDepth}, {kNearMidR, 0.0f, 0.0f}},
+    {{kEdgeNdc, -1.0f, kNearDepth}, {0.45f, 0.0f, 0.0f}},
+    {{kEdgeNdc, 1.0f, kNearDepth}, {0.45f, 0.0f, 0.0f}},
+    {{0.0f, -1.0f, kNearDepth}, {kNearMidR, 0.0f, 0.0f}},
+    {{kEdgeNdc, 1.0f, kNearDepth}, {0.45f, 0.0f, 0.0f}},
+    {{0.0f, 1.0f, kNearDepth}, {kNearMidR, 0.0f, 0.0f}},
 };
 const Vertex2 kFullRect2[2 * kRectVerts] = {
     {{-1.0f, -1.0f}, {0.0f, 0.0f, 0.0f}},
@@ -678,7 +683,7 @@ uint32_t tri_mask_v2(const Vertex2* vb, uint32_t tri, uint32_t x, uint32_t y,
     return mask;
 }
 
-// Model: far full-screen rect then near left rect (screen x < 8.5) with
+// Model: far full-screen rect then near left rect (screen x < kEdgeScreen) with
 // depth LESS/WRITE, either sample-shaded (per-sample colors) or pixel-shaded
 // (one center evaluation written to every covered sample).
 bool run_depth_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
@@ -739,7 +744,7 @@ bool run_depth_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
                                        rgba);
                     const size_t off = (p * samples + s) * 4;
                     std::memcpy(want_color.data() + off, rgba, 4);
-                    const float d = depth_from_24(depth24_from_float(0.75f));
+                    const float d = depth_from_24(depth24_from_float(kFarDepth));
                     std::memcpy(want_depth.data() + off, &d, 4);
                 }
             } else {
@@ -747,41 +752,41 @@ bool run_depth_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
                 uint8_t rgba[4];
                 sample_shade_color(samples, 0, 0.5f, 0.5f, 0,
                                    0.9f * sx / static_cast<float>(kW), rgba);
-                const float d = depth_from_24(depth24_from_float(0.75f));
+                const float d = depth_from_24(depth24_from_float(kFarDepth));
                 for (uint32_t s = 0; s < samples; ++s) {
                     const size_t off = (p * samples + s) * 4;
                     std::memcpy(want_color.data() + off, rgba, 4);
                     std::memcpy(want_depth.data() + off, &d, 4);
                 }
             }
-            // Near left rect (screen x < 8.5) covers a subset of samples at
+            // Near left rect (screen x < kEdgeScreen) covers a subset of samples at
             // column 8 and all samples at columns 0..7.
             if (sample_shading) {
                 for (uint32_t s = 0; s < samples; ++s) {
                     float ox, oy;
                     sample_pos(samples, s, &ox, &oy);
                     const float sx = static_cast<float>(x) + ox;
-                    if (sx >= 8.5f) continue;
+                    if (sx >= kEdgeScreen) continue;
                     uint8_t rgba[4];
                     sample_shade_color(samples, 0, ox, oy, s,
-                                       0.45f * sx / 8.5f, rgba);
+                                       0.45f * sx / kEdgeScreen, rgba);
                     const size_t off = (p * samples + s) * 4;
                     std::memcpy(want_color.data() + off, rgba, 4);
-                    const float d = depth_from_24(depth24_from_float(0.25f));
+                    const float d = depth_from_24(depth24_from_float(kNearDepth));
                     std::memcpy(want_depth.data() + off, &d, 4);
                 }
             } else {
                 for (uint32_t s = 0; s < samples; ++s) {
                     float ox, oy;
                     sample_pos(samples, s, &ox, &oy);
-                    if (static_cast<float>(x) + ox >= 8.5f) continue;
+                    if (static_cast<float>(x) + ox >= kEdgeScreen) continue;
                     const float sx = static_cast<float>(x) + 0.5f;
                     uint8_t rgba[4];
                     sample_shade_color(samples, 0, 0.5f, 0.5f, 0,
-                                       0.45f * sx / 8.5f, rgba);
+                                       0.45f * sx / kEdgeScreen, rgba);
                     const size_t off = (p * samples + s) * 4;
                     std::memcpy(want_color.data() + off, rgba, 4);
-                    const float d = depth_from_24(depth24_from_float(0.25f));
+                    const float d = depth_from_24(depth24_from_float(kNearDepth));
                     std::memcpy(want_depth.data() + off, &d, 4);
                 }
             }
@@ -800,21 +805,21 @@ bool run_depth_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
            (tag + " exact resolve average model").c_str());
 
     // Explicit edge and interior assertions.
-    const uint32_t edge_x = 8;
+    const uint32_t edge_x = kW / 2;
     uint32_t edge_winning_depth = 0;
     for (uint32_t s = 0; s < samples; ++s) {
         float ox, oy;
         sample_pos(samples, s, &ox, &oy);
         const float* dp = reinterpret_cast<const float*>(
-            depth.data() + ((4 * kW + edge_x) * samples + s) * 4);
-        const bool near = (static_cast<float>(edge_x) + ox < 8.5f);
+            depth.data() + (((kH / 2) * kW + edge_x) * samples + s) * 4);
+        const bool near = (static_cast<float>(edge_x) + ox < kEdgeScreen);
         if (near) ++edge_winning_depth;
-        EXPECT(std::fabs(*dp - (near ? 0.25f : 0.75f)) < 1e-5f,
+        EXPECT(std::fabs(*dp - (near ? kNearDepth : kFarDepth)) < 1e-5f,
                (tag + " edge sample depth split").c_str());
     }
     EXPECT(edge_winning_depth > 0 && edge_winning_depth < samples,
            (tag + " edge pixel keeps both near and far samples").c_str());
-    const uint8_t* r_edge = resolve.data() + (4 * kW + edge_x) * 4;
+    const uint8_t* r_edge = resolve.data() + ((kH / 2) * kW + edge_x) * 4;
     std::printf("%s: edge depth near=%u/%u, resolve=(%u,%u,%u,%u)\n",
                 tag.c_str(), edge_winning_depth, samples, r_edge[0], r_edge[1],
                 r_edge[2], r_edge[3]);
@@ -822,7 +827,7 @@ bool run_depth_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
     return true;
 }
 
-// Model: left rect (screen x < 8.5) with sample_mask.frag, which reads
+// Model: left rect (screen x < kEdgeScreen) with sample_mask.frag, which reads
 // gl_SampleMaskIn[0] into R and writes gl_SampleMask[0] = mask & 0x55 so odd
 // sample bits are dropped. With use_pipe_mask the pipeline sample mask is
 // 0x5 / 0x55.

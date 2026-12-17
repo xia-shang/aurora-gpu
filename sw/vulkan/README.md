@@ -710,13 +710,13 @@ VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
 ```
 
 ```
-msaa: caps: colour/depth 4x+8x advertised, sampleRateShading false
+msaa: caps: colour/depth 4x+8x advertised, sampleRateShading true (minSampleShading=1.0)
 msaa: edge: interior=2048 exterior=1984 partial=64, pixel(32,32) samples=G,0,G,0 resolve=(0,128,0,255)
 msaa: 1x comparison: green=2048 intermediate=0
 msaa: 8x edge: resolved=(128,128,0,255), near samples 1,3,4,5; interior 31 green, 33 red
 msaa: depth-resolve: edge depth samples = 0.250,0.750,0.250,0.750; resolved = 128,128,0; interior near=0.25 far=0.75
 msaa: explicit vkCmdResolveImage matches the resolve attachment (16384 bytes)
-msaa: validation: 2x/16x, 4x/8x sampled/transfer, sample mismatch and sample shading rejected loudly
+msaa: validation: 2x/16x, 4x/8x sampled/transfer, sample mismatch and fractional sample shading rejected loudly
 test_msaa: PASS
 
 msaa_triangle: 256x256 flat triangle, 1x vs 4x resolve attachment

@@ -5070,8 +5070,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         }
         if (sample_shading) {
             uint32_t sid = 0, full = 0;
-            std::memcpy(&sid, rec + 64 + 100, 4);
-            std::memcpy(&full, rec + 64 + 104, 4);
+            std::memcpy(&sid, rec + 100, 4);
+            std::memcpy(&full, rec + 104, 4);
             rec_sample_id = sid & 7u;
             rec_full_cov = full & (samples == 8 ? 0xFFu : 0xFu);
             if (rec_sample_id >= samples ||
