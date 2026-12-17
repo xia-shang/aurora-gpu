@@ -2,8 +2,7 @@
 Status: **partial verification of the bring-up baseline.** The Python suite is
 green (520 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 88 CTest entries (48 skip without `aurora_sim`/LLVM or
-`DEQP_VK_BIN`), including `vecadd`/`saxpy` compute dispatches on
+the Vulkan suite has 89 CTest entries (48 skip without `aurora_sim`/LLVM or
 `DEQP_VK_BIN`), including `vecadd`/`saxpy` compute dispatches on
 the Verilator RTL model (`AURORA_VK_BACKEND=sim`); the tracked dEQP-VK harness
 (`tests/cts/run_cts.py`, 43 exact cases) runs only when the operator supplies a
@@ -37,7 +36,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, A1a CP-VM ring/descriptor/TIMESTAMP translation, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
 | gem5 timing | L0 architecture gate green; `g8timing-v3` analytical queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM latency/bandwidth/concurrency) fit worst 7.9% and held-out 4 PASS/1 WARN/0 FAIL (MAPE 7.6%, worst −13.2%) on recorded current-RTL tables; not a full gem5 cache event hierarchy | Cycle-level cached/queued model with direction checks |
 | Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 88 CTest entries (48 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); dynamic rendering, timestamp/occlusion query pools and conditional rendering on host + RTL; G6.7 compute geometry staging on host + RTL; G6.11 wide lines, bounded ASTC 4x4/6x6/8x8 textures and bounded 64-bit integer ALU on host + RTL; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
+| Vulkan tests | 89 CTest entries (48 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); dynamic rendering, timestamp/occlusion query pools and conditional rendering on host + RTL; G6.5 sample-rate shading (builtins, per-sample depth/colour/resolve, sample masks) on host + RTL; G6.7 compute geometry staging on host + RTL; G6.11 wide lines, bounded ASTC 4x4/6x6/8x8 textures and bounded 64-bit integer ALU on host + RTL; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -324,10 +323,19 @@ Implemented in the RTL rasterizer, the Python model and the host reference:
   windings.
 - G6.5 adds fixed-pattern 4×/8× MSAA on the RTL rasterizer/ROP: per-sample
   coverage, per-sample depth test/write, per-sample RGBA8 colour and an exact
-  N×→1× resolve. `msaa_rtl` checks edge/interior coverage, the per-sample
-  depth split and the resolve average against the host reference model for
-  both counts; `msaa_pipeline_rtl` runs the ICD suite on
-  `AURORA_VK_BACKEND=sim`.
+  N×→1× resolve. With `sampleShadingEnable` and `minSampleShading = 1.0` the
+  rasterizer emits one record per covered sample with sample-position depth
+  and smooth/noperspective interpolation; the fragment shader runs once per
+  covered sample, reads `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`
+  and may write `gl_SampleMask`, and the ROP updates only that sample.
+  Fractional `minSampleShading`, alpha-to-coverage and MSAA derivatives fail
+  loudly. `msaa_rtl` checks edge/interior coverage, the per-sample depth split
+  and the resolve average against the host reference model for both counts
+  plus raw sample-shaded records; `sample_shading_host`/`sample_shading_rtl`
+  check the builtins, sample-position interpolation, per-sample depth pass/fail,
+  sample masks and exact resolve against an independent model and a
+  RefBackend-vs-RTL byte differential; `msaa_pipeline_rtl` runs the ICD suite
+  on `AURORA_VK_BACKEND=sim`.
 - G6.2d adds bounded fragment derivatives (`OpDPdx`/`OpDPdy`/`OpFwidth`) for
   the two RTL-interpolated varyings. The rasterizer appends a second 64-byte
   line with forward differences to the helper-extrapolated `(x+1, y)` and
@@ -346,8 +354,9 @@ Implemented in the RTL rasterizer, the Python model and the host reference:
   and MSAA derivatives are rejected loudly; `TEX`/`TXL`/`TLD` stay
   explicit/no-LOD. The 1/2/4-tap anisotropy runs at this LOD but remains
   axis-aligned.
-- Still deferred: per-sample shading, more than two RTL-interpolated non-flat
-  varying locations, elliptical anisotropy and MSAA derivatives.
+- Still deferred: fractional/centroid sample shading, `gl_FragCoord` sample
+  offsets, more than two RTL-interpolated non-flat varying locations,
+  elliptical anisotropy and MSAA derivatives.
   RTL depth and 2×2 quads are implemented; the 2×2 scan is the emission order
   and the quad mask is explicit at box/viewport edges.
 
@@ -606,8 +615,8 @@ early-Z path; the existing `earlyz_rtl` row still runs with Hi-Z enabled and
 must remain byte-identical.
 
 **Deferred:** 4–8 pixels/cycle throughput (one fragment per iteration, one
-outstanding memory request), per-sample-shading MSAA and depth/stencil
-resolve attachments (G6.5), multi-level and per-sample Hi-Z, the
+outstanding memory request), fractional/centroid sample shading and
+depth/stencil resolve attachments (G6.5), multi-level and per-sample Hi-Z, the
 EQUAL/NOTEQUAL/NEVER Hi-Z compares, stencil+early-Z, slope-scaled depth bias,
 compression, MSAA combined with stencil or a non-RGBA8 colour format, partial
 render-pass resolves (all-or-none per attachment; use `vkCmdResolveImage` per

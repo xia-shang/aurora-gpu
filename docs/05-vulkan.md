@@ -124,11 +124,12 @@ ray tracing, video, or display engine.
 
 Core `VkPhysicalDeviceFeatures` are false except
 `shaderStorageBufferArrayDynamicIndexing` (required for the implemented
-storage-buffer descriptor-array indexing) and `occlusionQueryPrecise` (G6.9b:
-the occlusion counter is exact and accumulated in a 64-bit device counter).
+storage-buffer descriptor-array indexing), `occlusionQueryPrecise` (G6.9b:
+the occlusion counter is exact and accumulated in a 64-bit device counter),
+and `sampleRateShading` (G6.5: 4×/8× MSAA with `minSampleShading = 1.0`).
 Every other optional core feature (`geometryShader`, `tessellationShader`,
 `sparseBinding`, `shaderFloat64`, `shaderInt64`, `shaderInt16`,
-`imageCubeArray`, `sampleRateShading`, `dualSrcBlend`, `logicOp`, `depthClamp`,
+`imageCubeArray`, `dualSrcBlend`, `logicOp`, `depthClamp`,
 `samplerAnisotropy`, robust buffer access and vertex/fragment stage
 atomics/stores) reports false.  The implemented
 optional features are advertised through extension structures too -- see the
@@ -377,19 +378,23 @@ depth attachment**. The `samples` field accepts `VK_SAMPLE_COUNT_1_BIT`,
 `VK_SAMPLE_COUNT_4_BIT` and `VK_SAMPLE_COUNT_8_BIT`; every other count is
 rejected with `VK_ERROR_FEATURE_NOT_PRESENT`.
 `VkPipelineMultisampleStateCreateInfo::rasterizationSamples` must equal the
-render pass sample count, and
-`sampleShadingEnable`/`alphaToCoverageEnable`/`alphaToOneEnable` must be
-`VK_FALSE` (the core `sampleRateShading` feature stays false).
+render pass sample count. `alphaToCoverageEnable`/`alphaToOneEnable` must be
+`VK_FALSE`. `sampleShadingEnable = VK_TRUE` is supported at 4×/8× with
+`minSampleShading = 1.0` only (one fragment invocation per covered sample);
+fractional `minSampleShading` values are rejected with
+`VK_ERROR_FEATURE_NOT_PRESENT` rather than silently shaded at the pixel
+centre. The core `sampleRateShading` feature is advertised true.
 
 | Piece | Implemented subset |
 |---|---|
 | 4×/8× sample positions | Fixed standard patterns: 4× `(3/8,1/8)`, `(7/8,3/8)`, `(1/8,5/8)`, `(5/8,7/8)`; 8× `(9/16,5/16)`, `(7/16,11/16)`, `(13/16,9/16)`, `(5/16,3/16)`, `(3/16,13/16)`, `(1/16,7/16)`, `(11/16,15/16)`, `(15/16,1/16)` in pixel space, top-left origin |
 | Image layout | Linear, N samples per pixel stored contiguously: sample `s` of pixel `(x,y)` at `y*rowPitch + (x*N+s)*4`; `rowPitch = width*N*4`. 4×/8× images are render-pass attachments only (no `SAMPLED`, `TRANSFER_SRC`, `TRANSFER_DST`); only `VK_FORMAT_R8G8B8A8_UNORM` colour and `VK_FORMAT_D32_SFLOAT` depth are multisampled |
-| Coverage | One edge-function test per sample; a pixel emits one fragment when ≥1 sample is covered. The fragment shader is invoked once per pixel at the pixel centre (no sample shading) and its colour is written to every covered sample |
-| Depth | Per-sample depth test/write into the shared N× D32 attachment (stored through the RTL's 24-bit depth precision, exactly as the 1× D32 path); each target shares the same per-sample depth decision |
+| Coverage | One edge-function test per sample. With `sampleShadingEnable = VK_FALSE` a pixel emits one fragment when ≥1 sample is covered, shaded once at the pixel centre, and the colour is written to every covered sample. With `sampleShadingEnable = VK_TRUE` and `minSampleShading = 1.0` the rasterizer emits one fragment per covered sample; depth and smooth/noperspective varyings are evaluated at that sample position and flat inputs use the provoking vertex. RTL and RefBackend use the same fixed sample positions |
+| Sample builtins | `gl_SampleID` (sample index), `gl_SamplePosition` (2D sample position within the pixel matching the fixed 4×/8× pattern), `gl_SampleMaskIn` (coverage AND pipeline sample mask), and `gl_SampleMask` output (ANDed with coverage and the pipeline sample mask before the ROP write). These lower to a 16-byte sample-builtins block at the end of the fragment input record; shaders that do not use them keep the existing record stride. Derivatives with 4×/8× MSAA (including per-sample shading) remain rejected loudly |
+| Depth | Per-sample depth test/write into the shared N× D32 attachment (stored through the RTL's 24-bit depth precision, exactly as the 1× D32 path); each target shares the same per-sample depth decision. Under sample-rate shading each sample record carries its own sample-indexed depth and colour result |
 | Colour/MRT | 1..4 RGBA8 colour attachments in one batched fragment stream/ROP job; each active target applies its own per-sample blend mode and channel write mask (1× MRT keeps its RGBA8/RGB10A2/sRGB8_ALPHA8 formats and RGBA16 target-0 option) |
 | Resolve | Render-pass `pResolveAttachments` accepts a full 1× matching-format resolve for every colour attachment in canonical attachment-index order (`color_count + has_depth + i`, all-or-none); `vkCmdResolveImage` resolves any single N× attachment to a 1× image. Every resolved texel is `round((s0+...+sN-1)/N)` per channel; uncovered samples keep the clear/load value. A render-pass partial resolve (some attachments resolved, others not) is not supported; use `vkCmdResolveImage` per attachment. Single-target render-pass resolve keeps the legacy layout |
-| Validation | Colour/depth sample counts must match; a resolve requires a 4×/8× colour attachment; all colour targets must be RGBA8 for MSAA; MSAA+stencil, non-RGBA8 MSAA colour, MSAA points/lines, MSAA derivatives, depth bounds/bias with MSAA, MRT dynamic rendering and empty sample masks are rejected loudly; framebuffer views must match the render-pass sample count; `rasterizationSamples` must match the render pass |
+| Validation | Colour/depth sample counts must match; a resolve requires a 4×/8× colour attachment; all colour targets must be RGBA8 for MSAA; fractional `minSampleShading`, MSAA+stencil, non-RGBA8 MSAA colour, MSAA points/lines, MSAA derivatives, depth bounds/bias with MSAA, MRT dynamic rendering and empty sample masks are rejected loudly; framebuffer views must match the render-pass sample count; `rasterizationSamples` must match the render pass |
 
 The rasterizer still has no top-left rule on the host path (a shared edge can
 cover a sample twice; the depth test disambiguates when a depth attachment is
@@ -398,11 +403,13 @@ in core Vulkan (`vkCmdResolveImage` rejects depth/stencil and there is no depth
 resolve attachment); `test_msaa` and `test_mrt_msaa` verify per-sample depth by
 reading the linear N× depth attachment directly.
 
-Limits: fixed-pattern 4×/8× only, no coverage masks beyond the pipeline sample
-mask, no alpha-to-coverage, no sample shading/centroid interpolation, no
-multisampled sampling or copy paths, no MSAA stencil/clear on the raw ROP
-(via `vkCmdDraw` render-pass clears run on the host clear path per attachment),
-and no per-sample shading. Exact commands and results are in
+Limits: fixed-pattern 4×/8× only, sample-rate shading only with
+`minSampleShading = 1.0` (no fractional/centroid shading), no
+alpha-to-coverage/alpha-to-one, no multisampled sampling or copy paths, no
+MSAA stencil/clear on the raw ROP (via `vkCmdDraw` render-pass clears run on
+the host clear path per attachment), no MSAA derivatives, and `gl_FragCoord`
+remains the pixel-centre coordinate while per-sample interpolation and
+`gl_SamplePosition` identify the sample offset. Exact commands and results are in
 [`../sw/vulkan/README.md`](../sw/vulkan/README.md#multisample-antialiasing-g65).
 
 ### 5.4 Buffer device address and descriptor arrays (G5 increment)
