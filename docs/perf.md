@@ -756,7 +756,7 @@ calibrated scheduler model; the one cycle measurement is the CP's own
 | `0x1684` | `MCU_SCHED_SUBMITS` | RO | queue doorbells accepted |
 | `0x1688` | `MCU_SCHED_DISPATCHES` | RO | queue dispatches/resumes programmed into CP contexts |
 | `0x168c` | `MCU_SCHED_COMPLETIONS` | RO | queues completed (head=tail, fence ack reached) |
-| `0x1690` | `MCU_SCHED_PREEMPTIONS` | RO | preemption requests honored at a workgroup boundary |
+| `0x1690` | `MCU_SCHED_PREEMPTIONS` | RO | preemption requests honored at a safe point (workgroup boundary for compute DISPATCH, command-boundary fallback for DRAW/unsupported commands) |
 | `0x1694` | `MCU_SCHED_FAULTS` | RO | queues removed after a CP fault |
 | `0x1698` | `MCU_SCHED_QSTATE` | RO | 4-bit per-queue state for eight queues |
 | `0x169c` | `MCU_SCHED_ORDER` | RO | last eight dispatched queue ids, 4 bits each (newest in `[3:0]`) |
@@ -828,6 +828,46 @@ free tail after the CP queue-engine window.
 | `0x1734` | `KCMD_RING_BASE` | RO | configured control ring base low 32 bits |
 | `0x1738` | `KCMD_RING_SIZE` | RO | configured control ring size in bytes |
 | `0x173c` | `KCMD_LAST_QID` | RO | `[7:0]` last processed queue id, `[15:8]` last processed opcode |
+
+### 3.12 A2b time-slice quantum and host doorbell window (`0x1760..0x178f`)
+
+Firmware-owned time-slice quantum/evidence mirrors and the host/user-mode
+doorbell register sit in the free tail between `CP_CTX_ENGINE` (`0x1740`)
+and the primitive-assembler window (`0x2000`). The mirrors are written by the
+firmware through MCU MMIO `0x4194..0x41b8`; `DOORBELL_PENDING` is the
+RTL-latched pending bitmask and `DOORBELL_RING` is the host write trigger.
+None of these registers are part of `PERF_CTL.clear`; firmware counters/mirrors
+clear with MCU reset and with the scheduler `SCHED_MODE` clear-stats bit.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1760` | `A2B_SCHED_QUANTUM` | RO | configured quantum in MCU clock cycles (`0` = time-slicing off) |
+| `0x1764` | `A2B_SCHED_SLICES` | RO | time-slice dispatch/resume events started under a nonzero quantum |
+| `0x1768` | `A2B_SCHED_QUANTUM_EXPIRIES` | RO | quantum expiry decisions with an equal-priority same-class peer ready |
+| `0x176c` | `A2B_SCHED_SLICE_CYCLES` | RO | measured MCU cycles from slice start to the last expiry/priority-preempt decision |
+| `0x1770` | `A2B_SCHED_MAX_SLICE_CYCLES` | RO | worst observed slice length |
+| `0x1774` | `A2B_SCHED_PREEMPT_DEFERRED` | RO | command-boundary fallback pauses (DRAW/unsupported commands) |
+| `0x1778` | `A2B_DOORBELL_ACCEPTED` | RO | host doorbell requests accepted and armed to READY |
+| `0x177c` | `A2B_DOORBELL_INVALID` | RO | well-formed doorbells rejected by queue validation |
+| `0x1780` | `A2B_DOORBELL_FAULTS` | RO | malformed doorbell requests (empty queue mask / reserved bits) |
+| `0x1784` | `A2B_DOORBELL_LAST` | RO | `[3:0]` queue id (8 = malformed slot), `[7:4]` reason, `[15:8]` owner, `[17:16]` engine |
+| `0x1788` | `A2B_DOORBELL_PENDING` | RO | RTL-latched pending mask: bits `0..7` queues, bit `8` malformed request |
+| `0x178c` | `A2B_DOORBELL_RING` | W | ring doorbell(s): `[7:0]` queue bitmask, `[9:8]` engine class (0/1/2), `[23:16]` owner token; reserved bits fault |
+
+`A2B_DOORBELL_LAST[7:4]` reasons are `0` accepted, `1` malformed bits/fault,
+`2` empty/unmapped queue, `3` queue not in CONFIGURED state, `4` disabled,
+`5` owner-token mismatch and `6` engine-class mismatch/invalid class. The
+firmware services pending bits from its scheduler loop (and wakes from the
+functional idle state), selects each queue's latched owner/engine through the
+MCU-internal doorbell registers and acknowledges the bit after service.
+Host-visible evidence for time-slicing uses the firmware's `CYCLE_COUNT`
+at MCU MMIO `0x4180` for elapsed cycle accounting; the quantum itself is
+configured by mailbox `MCU_CMD_SCHED_QUANTUM` (`0x48`). The existing direct
+mailbox doorbell (`0x41`) and kernel command-interface ring (`0x71` /
+`0x4` record) remain unchanged and share the same queue table and
+`SCHED_SUBMITS` counter. The simulator script supports `MB <op> <arg>`
+(mailbox command) and `DB <queue-mask> <engine> <owner>` (host doorbell MMIO
+write); `tests/run_a2b_sched_sim.py` uses both to drive and verify time-slicing.
 
 ## 4. Commands
 

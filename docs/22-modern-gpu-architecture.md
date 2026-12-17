@@ -97,7 +97,7 @@ Design notes:
 | Target block | Aurora today | Gap / target | Phase |
 |---|---|---|---|
 | Graphics/compute command engines | `CommandProcessor.scala`: 4 hardware ring contexts, legacy 16-byte commands plus additive packet-stream mode (type-3-style opcode/count/payload header), fences/IRQ/watchdog, priority + workgroup-boundary preemption; A1c adds per-context shared/graphics/compute engine classes, fair per-class arbitration, cross-engine `WAIT_OTHER` and engine evidence | separate physical execution pipelines with true overlap; indirect buffers inside packets | A1 |
-| Firmware scheduler, hardware queue descriptors, kernel command interface ring, user-mode queues/doors | `GpuMcu.scala` + `sw/gpu-fw`: boot/mailbox, CP context setup, nested IRQ, idle/wake, safe-boot, MCU aperture IOMMU self-test; host ABI has context/queue/fence ioctls; A1c adds a firmware-owned kernel command-interface control ring and per-engine-class queue dispatch with owner/state/VM validation | host-mapped user-mode doorbells + hardware completion queues; reset/flush by VMID/PASID; time-slicing | A1/A2 |
+| Firmware scheduler, hardware queue descriptors, kernel command interface ring, user-mode queues/doors | `GpuMcu.scala` + `sw/gpu-fw`: boot/mailbox, CP context setup, nested IRQ, idle/wake, safe-boot, MCU aperture IOMMU self-test; host ABI has context/queue/fence ioctls; A1c adds a firmware-owned kernel command-interface control ring and per-engine-class queue dispatch with owner/state/VM validation; A2b adds bounded time-slice quantum (workgroup-boundary compute preempt, command-boundary fallback) and firmware-serviced host/user doorbell MMIO with validation/fault evidence | hardware-protected per-user doorbells + hardware completion queues; reset/flush by VMID/PASID; deeper per-queue preemption (no mid-WG/mid-DRAW) | A1/A2 |
 | Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; CP ring/descriptors physical | CP/packet/descriptor/TIMESTAMP/DMA translation; shared GPU MMU/TLB hierarchy; flush-by-PASID across engines; per-context fault reporting | A1 |
 | Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, safe-boot/update handshake, debug | isolated service mailboxes: queue scheduling vs power/clock vs boot/update; real clock/power-domain gating model; firmware image verification/update rollback; autonomous reset/recovery | A2/A5 |
 | Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: fast sim 1 CU × 2 warps, wide sim 2 CU cluster × 4 wave32 streams (`warpsPerCU=4`, `clusterCUs=2`, `lsuSlots=4`), 32 lanes, GTO/round-robin ready mask, GPR file, 32-bank LDS, divergence; one time-multiplexed SIMD32 datapath per CU | per-SIMD32 datapaths, independent scalar unit/SGPR file, vector RF banking, export path, wave64 compute-only option; shared cluster resource beyond CU grouping | A3 |
@@ -260,10 +260,14 @@ for scheduler/VM paths.
   (priority-ordered two-queue vecadd, packet-mode queue, mid-grid preempt/resume
   of real compute grids, fault isolation/reset, legacy direct ring, service
   aliases) and the RTL build/Python suite. A1c (below) adds the bounded
-  graphics/compute queue classes and kernel command-interface ring; remaining
-  for A2/A1: true overlapping execution, bounded time-slicing/quantum,
-  firmware packet-ring producer, shared TLB hierarchy, authenticated
-  update/rollback policy, and queue-state persistence across MCU reset.
+  graphics/compute queue classes and kernel command-interface ring; **A2b**
+  adds the bounded time-slice quantum (compute DISPATCH preempts at workgroup
+  boundaries; DRAW/unsupported commands fall back to command-boundary
+  completion) and a host/user doorbell MMIO window (`0x1760..0x178f`)
+  serviced by firmware with validation/fault evidence. Remaining for A2/A1:
+  true overlapping execution, hardware completion queues, firmware packet-ring
+  producer, shared TLB hierarchy, authenticated update/rollback policy, and
+  queue-state persistence across MCU reset.
 * **A1c first increment — landed (bounded queue-engine split + kernel command
   interface ring).** Hardware ring contexts gain a 2-bit engine class
   (`CP_CTX_ENGINE`, reset 0 = shared/legacy): class 1 dedicated graphics
@@ -288,11 +292,12 @@ for scheduler/VM paths.
   `tests/run_a1c_engine_sim.py` (`a1c_engines_rtl`: real triangle DRAW on
   graphics + real vecadd on compute in both submission orders, cross-engine
   waits, mid-grid compute preempt/graphics reset isolation, engine faults,
-  legacy shared ring), and the 139-stage `--mcu-test` (408,735 cycles). Remaining A1c/A1 work:
-  true overlapping execution on separate physical engines, host/user doorbell
-  MMIO and hardware packet queues, time-slicing/quantum, firmware packet
-  builder, indirect command buffers inside packets, shared GPU MMU/TLB
-  hierarchy/cross-engine shootdown, and ATS/two-stage/DMA translation.
+  legacy shared ring), and the A2b extension; remaining A1c/A1 work:
+  true overlapping execution on separate physical engines, hardware completion
+  queues, hardware-protected per-user doorbells, deeper per-queue preemption
+  (mid-workgroup/mid-DRAW), firmware packet builder, indirect command buffers
+  inside packets, shared GPU MMU/TLB hierarchy/cross-engine shootdown, and
+  ATS/two-stage/DMA translation.
 * **A3 first increment — landed (parameterised shader cluster / wide build).**
   `AuroraConfig.clusterCUs` groups contiguous complete CUs into a shader
   cluster (`numCU` must be a multiple); the architectural default is 2 CUs per
@@ -341,7 +346,5 @@ for scheduler/VM paths.
   Evidence: `dispatch3d_host`/`dispatch3d_rtl` (CPU-verified word-exact
   direct/indirect 1-D/2-D/3-D plus negative shape/limit cases) and the
   unchanged 1-D cycle contracts.
-* **Next:** A1c (dedicated queue engines + kernel command interface ring) and
-  the remaining A2 policy items (time-slicing, firmware packet producer,
-  verified boot/update rollback).
-* **A1c first increment — landed (queue-engine classes + kernel command-interface ring).** Hardware ring contexts gain shared/graphics/compute engine classes, fair per-class arbitration, cross-engine `WAIT_OTHER`, and per-engine evidence; the MCU firmware adds a kernel command-interface control ring over the queue-descriptor table (queue configure/enable/disable/doorbell/preempt/reset/query, precise fault/recovery). The shared execution path still serializes commands; remaining A1c/A2/A1 work is true overlap on separate physical engines, host/user-mode doorbell MMIO, time-slicing, firmware packet builder, indirect command buffers inside packets, shared GPU MMU/TLB hierarchy/cross-engine shootdown, and verified boot/update rollback.
+* **A2b first increment — landed (bounded time-slice quantum + host/user doorbell MMIO).** The MCU firmware scheduler (`MCU_CMD_SCHED_QUANTUM`, mailbox `0x48`) accepts a configurable quantum in MCU clock cycles (`0` reset default disables time-slicing). Priority remains strict within each engine class: higher-priority READY work preempts at the next safe point, and equal-priority READY peers round-robin after quantum expiry. Compute DISPATCH preempts at workgroup boundaries through the existing CP G7.7 save/restore; DRAW and unsupported commands fall back honestly to command-boundary completion (deferred/unsupported status, next ring head preserved), counted separately. A host/user doorbell MMIO trigger (`A2B_DOORBELL_RING` at `0x178c`, queue bitmask + engine class + owner token) latches into RTL pending bits and is serviced by firmware, which validates existence/state/enable/owner/engine and reports accepted/invalid/fault/last evidence in the `0x1760..0x178f` window; existing mailbox doorbell and A1c kernel command-interface ring remain functional over the same queue table. No true overlap, mid-workgroup or mid-DRAW preemption, or hardware-protected per-user doorbells are claimed. Evidence: extended `--mcu-test` stages (two equal-priority compute queues armed via MMIO doorbells, real multi-WG DISPATCHes time-sliced with word-exact outputs and bounded slice/preempt cycle evidence; real triangle DRAW command-boundary fallback; unmapped/owner/engine/disabled/state/malformed doorbell rejection and fault evidence), RTL regressions, and the Python/host suites.
+* **A1c first increment — landed (queue-engine classes + kernel command-interface ring).** Hardware ring contexts gain shared/graphics/compute engine classes, fair per-class arbitration, cross-engine `WAIT_OTHER`, and per-engine evidence; the MCU firmware adds a kernel command-interface control ring over the queue-descriptor table (queue configure/enable/disable/doorbell/preempt/reset/query, precise fault/recovery). The shared execution path still serializes commands; remaining A1c/A2/A1 work is true overlap on separate physical engines, hardware completion queues, hardware-protected per-user doorbells, per-queue preemption beyond bounded workgroup/command boundaries, firmware packet builder, indirect command buffers inside packets, shared GPU MMU/TLB hierarchy/cross-engine shootdown, and verified boot/update rollback.
