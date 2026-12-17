@@ -171,6 +171,21 @@ REQUIRED_STAGES = [
     "mcu-svc-pwr-restore",
     "mcu-svc-boot-info",
     "mcu-svc-update-check",
+    # A2b time-slice quantum + host/user doorbell MMIO
+    "mcu-a2b-init",
+    "mcu-a2b-db-config",
+    "mcu-a2b-db-unmapped",
+    "mcu-a2b-db-owner",
+    "mcu-a2b-db-engine",
+    "mcu-a2b-db-fault",
+    "mcu-a2b-db-reserved",
+    "mcu-a2b-db-disabled",
+    "mcu-a2b-db-accepted",
+    "mcu-a2b-db-state",
+    "mcu-a2b-ts-ready",
+    "mcu-a2b-quantum-config",
+    "mcu-a2b-timeslice-done",
+    "mcu-a2b-graphics-fallback",
 ]
 
 

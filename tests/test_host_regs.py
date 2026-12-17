@@ -95,6 +95,12 @@ class TestHostMmioWindows(unittest.TestCase):
             "KCMD_LAST_FAULT", "KCMD_FAULT_OFF", "KCMD_ENGINE_ACTIVE",
             "KCMD_RING_BASE", "KCMD_RING_SIZE", "KCMD_LAST_QID",
             "KCMD_END",
+            "A2B_BASE", "A2B_SCHED_QUANTUM", "A2B_SCHED_SLICES",
+            "A2B_SCHED_QUANTUM_EXPIRIES", "A2B_SCHED_SLICE_CYCLES",
+            "A2B_SCHED_MAX_SLICE_CYCLES", "A2B_SCHED_PREEMPT_DEFERRED",
+            "A2B_DOORBELL_ACCEPTED", "A2B_DOORBELL_INVALID",
+            "A2B_DOORBELL_FAULTS", "A2B_DOORBELL_LAST",
+            "A2B_DOORBELL_PENDING", "A2B_DOORBELL_RING", "A2B_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -239,11 +245,30 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["CP_CTX_ENGINE"] & 3, 0)
         self.assertNotIn(self.regs["CP_CTX_ENGINE"], cp_eng | kcmd)
         self.assertNotIn(self.regs["CP_CTX_ENGINE"], cp_eng | kcmd | launch3d)
+        # A2b time-slice quantum and host doorbell window sits after
+        # CP_CTX_ENGINE in the free tail before the assembler window at 0x2000.
+        a2b = set(self.window("A2B_BASE", "A2B_END"))
+        self.assertEqual(len(a2b), 48)  # twelve 32-bit registers
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm),
+                            ("CP packet", cp_pkt),
+                            ("MCU scheduler", mcu_sched),
+                            ("L2 pipe", l2_pipe),
+                            ("launch3d", launch3d), ("CP engine", cp_eng),
+                            ("kernel ring", kcmd)):
+            self.assertFalse(a2b & block,
+                             f"A2b window overlaps {name}")
+        self.assertFalse(a2b & depth_state,
+                         "A2b window overlaps depth state")
+        self.assertNotIn(self.regs["CP_CTX_ENGINE"], a2b)
+        self.assertTrue(all(0x1760 <= a < 0x2000 for a in a2b))
         # The blocks sit inside the documented tail of the aperture.
-        self.assertTrue(all(0x1400 <= a < 0x1740
+        self.assertTrue(all(0x1400 <= a < 0x1790
                             for a in slices | earlyz | mcu | l1 | l1i | g77 |
                             cp_vm | cp_pkt | mcu_sched | l2_pipe | launch3d |
-                            cp_eng | kcmd))
+                            cp_eng | kcmd | a2b))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -408,6 +433,18 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_KCMD_RING_BASE": "KCMD_RING_BASE",
             "REG_KCMD_RING_SIZE": "KCMD_RING_SIZE",
             "REG_KCMD_LAST_QID": "KCMD_LAST_QID",
+            "REG_A2B_SCHED_QUANTUM": "A2B_SCHED_QUANTUM",
+            "REG_A2B_SCHED_SLICES": "A2B_SCHED_SLICES",
+            "REG_A2B_SCHED_QUANTUM_EXPIRIES": "A2B_SCHED_QUANTUM_EXPIRIES",
+            "REG_A2B_SCHED_SLICE_CYCLES": "A2B_SCHED_SLICE_CYCLES",
+            "REG_A2B_SCHED_MAX_SLICE_CYCLES": "A2B_SCHED_MAX_SLICE_CYCLES",
+            "REG_A2B_SCHED_PREEMPT_DEFERRED": "A2B_SCHED_PREEMPT_DEFERRED",
+            "REG_A2B_DOORBELL_ACCEPTED": "A2B_DOORBELL_ACCEPTED",
+            "REG_A2B_DOORBELL_INVALID": "A2B_DOORBELL_INVALID",
+            "REG_A2B_DOORBELL_FAULTS": "A2B_DOORBELL_FAULTS",
+            "REG_A2B_DOORBELL_LAST": "A2B_DOORBELL_LAST",
+            "REG_A2B_DOORBELL_PENDING": "A2B_DOORBELL_PENDING",
+            "REG_A2B_DOORBELL_RING": "A2B_DOORBELL_RING",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

@@ -236,6 +236,7 @@ static constexpr uint32_t MCU_CMD_SCHED_RESET = 0x44;
 static constexpr uint32_t MCU_CMD_SCHED_MODE = 0x45;
 static constexpr uint32_t MCU_CMD_SCHED_STATUS = 0x46;
 static constexpr uint32_t MCU_CMD_SCHED_RESUME = 0x47;
+static constexpr uint32_t MCU_CMD_SCHED_QUANTUM = 0x48;
 static constexpr uint32_t MCU_CMD_PWR_CTL = 0x50;
 static constexpr uint32_t MCU_CMD_PWR_STATUS = 0x51;
 static constexpr uint32_t MCU_CMD_PWR_IRQ_MODE = 0x52;
@@ -286,6 +287,14 @@ static constexpr uint32_t KCMD_ERR_VM = 5;
 static constexpr uint32_t KCMD_ERR_PERM = 6;
 static constexpr uint32_t KCMD_ERR_STATE = 7;
 static constexpr uint32_t KCMD_ERR_ADDR = 8;
+/* A2b host doorbell reason codes. */
+static constexpr uint32_t MCU_DB_REASON_OK = 0;
+static constexpr uint32_t MCU_DB_REASON_BAD_BITS = 1;
+static constexpr uint32_t MCU_DB_REASON_EMPTY = 2;
+static constexpr uint32_t MCU_DB_REASON_STATE = 3;
+static constexpr uint32_t MCU_DB_REASON_DISABLED = 4;
+static constexpr uint32_t MCU_DB_REASON_OWNER = 5;
+static constexpr uint32_t MCU_DB_REASON_ENGINE = 6;
 static constexpr uint32_t MCU_QUEUE_EMPTY = 0;
 static constexpr uint32_t MCU_QUEUE_CONFIGURED = 1;
 static constexpr uint32_t MCU_QUEUE_READY = 2;
@@ -427,6 +436,19 @@ static constexpr uint16_t REG_KCMD_ENGINE_ACTIVE = 0x1730;
 static constexpr uint16_t REG_KCMD_RING_BASE = 0x1734;
 static constexpr uint16_t REG_KCMD_RING_SIZE = 0x1738;
 static constexpr uint16_t REG_KCMD_LAST_QID = 0x173c;
+// A2b time-slice quantum and host doorbell window (HostRegs.A2B_*).
+static constexpr uint16_t REG_A2B_SCHED_QUANTUM = 0x1760;
+static constexpr uint16_t REG_A2B_SCHED_SLICES = 0x1764;
+static constexpr uint16_t REG_A2B_SCHED_QUANTUM_EXPIRIES = 0x1768;
+static constexpr uint16_t REG_A2B_SCHED_SLICE_CYCLES = 0x176c;
+static constexpr uint16_t REG_A2B_SCHED_MAX_SLICE_CYCLES = 0x1770;
+static constexpr uint16_t REG_A2B_SCHED_PREEMPT_DEFERRED = 0x1774;
+static constexpr uint16_t REG_A2B_DOORBELL_ACCEPTED = 0x1778;
+static constexpr uint16_t REG_A2B_DOORBELL_INVALID = 0x177c;
+static constexpr uint16_t REG_A2B_DOORBELL_FAULTS = 0x1780;
+static constexpr uint16_t REG_A2B_DOORBELL_LAST = 0x1784;
+static constexpr uint16_t REG_A2B_DOORBELL_PENDING = 0x1788;
+static constexpr uint16_t REG_A2B_DOORBELL_RING = 0x178c;
 static constexpr uint16_t REG_PERF_I_REQS = 0x0290;
 static constexpr uint16_t REG_PERF_I_HITS = 0x0294;
 static constexpr uint16_t REG_PERF_I_MEM_REQS = 0x0298;
@@ -870,6 +892,120 @@ static void put_kcmd_record(uint32_t ring, uint32_t off, uint32_t opcode,
 static bool sched_query_cmd(uint32_t qid, uint32_t field, uint32_t *out,
                             uint32_t *st) {
   return mcu_cmd(MCU_CMD_SCHED_QUERY, (field << 8) | qid, out, st);
+}
+
+static void put_cmd16(uint32_t ring, uint32_t off, uint32_t opcode,
+                      uint32_t size, uint32_t payload) {
+  put_word(ring + off + 0x0, opcode);
+  put_word(ring + off + 0x4, (size & 0xffffu) << 16);
+  put_word(ring + off + 0x8, payload);
+  put_word(ring + off + 0xc, 0);
+}
+
+static void put_draw_desc_a2b(uint32_t base, uint32_t fb) {
+  const uint32_t vs_code = 0x20000u;
+  const uint32_t fs_code = 0x20800u;
+  const uint32_t vs_const = 0x21400u;
+  const uint32_t fs_const = 0x21480u;
+  const uint32_t vertex_in = 0x21000u;
+  const uint32_t vertex_out = 0x22000u;
+  const uint32_t frag_base = 0x10000u;
+  const uint32_t count_addr = 0x3000u;
+  put_word64(base + 0x00, vs_code);
+  put_word64(base + 0x08, vs_const);
+  put_word(base + 0x10, 1);
+  put_word(base + 0x14, 1);
+  put_word(base + 0x18, 1);
+  put_word(base + 0x1c, 3);
+  put_word(base + 0x20, 1);
+  put_word(base + 0x24, 1);
+  put_word(base + 0x28, 3);
+  put_word(base + 0x2c, 1);
+  put_word64(base + 0x30, vertex_out);
+  put_word64(base + 0x38, frag_base);
+  put_word64(base + 0x40, fb);
+  put_word64(base + 0x48, 0);
+  put_word64(base + 0x50, count_addr);
+  put_word64(base + 0x58, fs_code);
+  put_word64(base + 0x60, fs_const);
+  put_word(base + 0x68, 0);
+  put_word(base + 0x6c, 0xFu << 6);
+  put_word(base + 0x70, 16);
+  put_word(base + 0x74, 16);
+  put_word64(base + 0x78, 0);
+  (void)vertex_in;
+}
+
+static void stage_a2b_graphics_kernel() {
+  static const uint64_t vs[] = {
+    0x4040080000001100ull, 0x09c0102000000400ull, 0x2180d00000001880ull,
+    0x2180d80000001c80ull, 0x4000234000000000ull, 0x4800280000000000ull,
+    0x0000208100000000ull, 0x2000508000000080ull, 0x2000588000000480ull,
+    0x2000608000000880ull, 0x2000688000000c80ull, 0x2180a00000000080ull,
+    0x2180a80000000480ull, 0x2180b00000000880ull, 0x2180b80000000c80ull,
+    0x2180c00000001080ull, 0x1080714a00000000ull, 0x100071ca00000000ull,
+    0x108071cb00000000ull, 0x108071cb80000000ull, 0x120071c000000000ull,
+    0x1080796a80000000ull, 0x100079ea00000000ull, 0x108079eb00000000ull,
+    0x108079eb80000000ull, 0x120079e000000000ull, 0x108081ac00000000ull,
+    0x1200820000000000ull, 0x4800880001000000ull, 0x4000236000000000ull,
+    0x4800280000000000ull, 0x09c0382000000500ull, 0x0000208380000000ull,
+    0x2040008700000080ull, 0x2040008780000480ull, 0x2040008800000880ull,
+    0x2040008880000c80ull, 0x2040008600001080ull, 0x30c0000000000000ull
+  };
+  static const uint64_t fs[] = {
+    0x4040080000000500ull, 0x4040100000000200ull, 0x09c0182000000500ull,
+    0x0000186100000000ull, 0x4800200000300000ull, 0x4800280000000000ull,
+    0x2000308000000080ull, 0x02c0006300000000ull, 0x09c0386000000600ull,
+    0x4800400001000000ull, 0x4800480000000000ull, 0x0000410380000000ull,
+    0x2020510000000080ull, 0x2020590000000480ull, 0x2020610000001080ull,
+    0x09c0694000000100ull, 0x090069a00000ff00ull, 0x09c0716000000100ull,
+    0x090071c00000ff00ull, 0x09c071c000000800ull, 0x014069a700000000ull,
+    0x090079800000ff00ull, 0x09c079e000001000ull, 0x014069a780000000ull,
+    0x480080000000ff00ull, 0x09c0820000001800ull, 0x014069a800000000ull,
+    0x2180a00000000080ull, 0x0b800a8000000000ull, 0x4022698000000000ull,
+    0x2060010680001880ull, 0x30c0000000000000ull
+  };
+  for (size_t i = 0; i < sizeof(vs) / sizeof(vs[0]); i++)
+    put_word64(0x20000u + 8u * (uint32_t)i, vs[i]);
+  for (size_t i = 0; i < sizeof(fs) / sizeof(fs[0]); i++)
+    put_word64(0x20800u + 8u * (uint32_t)i, fs[i]);
+  auto put_f32 = [](uint32_t addr, float f) {
+    uint32_t v = 0;
+    std::memcpy(&v, &f, sizeof(v));
+    put_word(addr, v);
+  };
+  // VS constants: 0.5, -0.5, viewport 16, 65536, 16777215, 1.0, in, out.
+  put_f32(0x21400u, 0.5f);
+  put_f32(0x21404u, -0.5f);
+  put_f32(0x21408u, 16.0f);
+  put_f32(0x2140cu, 65536.0f);
+  put_f32(0x21410u, 16777215.0f);
+  put_f32(0x21414u, 1.0f);
+  put_word(0x21418u, 0x21000u);
+  put_word(0x2141cu, 0x22000u);
+  put_word(0x21480u, 1);  // flat shading
+  const float vx[3] = {-0.8f, 0.8f, 0.0f};
+  const float vy[3] = {-0.8f, -0.8f, 0.8f};
+  for (int i = 0; i < 3; i++) {
+    put_f32(0x21000u + 16u * (uint32_t)i + 0u, vx[i]);
+    put_f32(0x21000u + 16u * (uint32_t)i + 4u, vy[i]);
+    put_word(0x21000u + 16u * (uint32_t)i + 8u, 0xFF00FF00u);
+    put_f32(0x21000u + 16u * (uint32_t)i + 12u, 0.0f);
+  }
+  put_word(0x3000u, 0);
+}
+
+static bool a2b_color_ok(uint32_t base) {
+  int nonzero = 0;
+  for (int i = 0; i < 16 * 16; i++) {
+    const uint32_t w = get_word(base + 4u * (uint32_t)i);
+    if (w != 0u) {
+      if (w != 0xFF00FF00u) return false;
+      nonzero++;
+    }
+  }
+  return nonzero > 50 && get_word(base) == 0u &&
+         get_word(base + 4u * (8u + 8u * 16u)) == 0xFF00FF00u;
 }
 
 // ---------------------------------------------------------------- GPU MCU
@@ -2022,6 +2158,322 @@ static bool run_mcu_test() {
                 st == 0 && ((v >> 16) & 0xffffu) == 0x1000u &&
                     ((v >> 8) & 0xffu) == 0u, v, st);
 
+  // --- A2b host/user-mode doorbell MMIO validation and fault evidence.
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 && v == 0u;
+  for (uint32_t q = 0; q < 8u; q++)
+    all &= mcu_cmd(MCU_CMD_SCHED_RESET, q, &v, &st) && st == 0;
+  all &= report("mcu-a2b-init",
+                host_read(REG_MCU_SCHED_QSTATE) == 0u &&
+                    host_read(REG_A2B_SCHED_QUANTUM) == 0u &&
+                    host_read(REG_A2B_SCHED_SLICES) == 0u &&
+                    host_read(REG_A2B_SCHED_QUANTUM_EXPIRIES) == 0u &&
+                    host_read(REG_A2B_DOORBELL_ACCEPTED) == 0u &&
+                    host_read(REG_A2B_DOORBELL_INVALID) == 0u &&
+                    host_read(REG_A2B_DOORBELL_FAULTS) == 0u &&
+                    host_read(REG_A2B_DOORBELL_PENDING) == 0u,
+                host_read(REG_MCU_SCHED_QSTATE),
+                host_read(REG_A2B_DOORBELL_PENDING));
+  stage_begin();
+  put_word(0x1380u, 0);
+  put_timestamp_fence_ring(0x7000u, 0x1380u, 0x401u);
+  put_word(0x1388u, 0);
+  put_timestamp_fence_ring(0x7100u, 0x1388u, 0x402u);
+  put_queue_desc(0x7500u, 6u, 0x7000u, 0x100u, 0x20u, 0x401u,
+                 1u, 0u, 0x66u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_COMPUTE);
+  put_queue_desc(0x7540u, 7u, 0x7100u, 0x100u, 0x20u, 0x402u,
+                 1u, 0u, 0x77u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_GRAPHICS);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x7500u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x7540u, &v, &st) &&
+         report("mcu-a2b-db-config",
+                st == 0 && host_read(REG_MCU_SCHED_QSTATE) == 0x11000000u,
+                host_read(REG_MCU_SCHED_QSTATE), v);
+  // Unmapped queue 5 (EMPTY after reset) is rejected without side effects.
+  host_write(REG_A2B_DOORBELL_RING,
+             (1u << 5) | (MCU_QUEUE_ENGINE_COMPUTE << 8) | (0x55u << 16));
+  all &= mcu_wait(REG_A2B_DOORBELL_INVALID, 0xffffffffu, 1u, 1000000u,
+                  "doorbell unmapped invalid");
+  all &= mcu_wait(REG_A2B_DOORBELL_PENDING, 0x1ffu, 0u, 1000000u,
+                  "doorbell unmapped pending clear");
+  all &= report("mcu-a2b-db-unmapped",
+                host_read(REG_A2B_DOORBELL_INVALID) == 1u &&
+                    host_read(REG_A2B_DOORBELL_FAULTS) == 0u &&
+                    host_read(REG_A2B_DOORBELL_ACCEPTED) == 0u &&
+                    host_read(REG_A2B_DOORBELL_LAST) ==
+                        (5u | (MCU_DB_REASON_EMPTY << 4) |
+                         (0x55u << 8) | (MCU_QUEUE_ENGINE_COMPUTE << 16)),
+                host_read(REG_A2B_DOORBELL_LAST),
+                host_read(REG_A2B_DOORBELL_INVALID));
+  // Owner mismatch on configured queue 6.
+  host_write(REG_A2B_DOORBELL_RING,
+             (1u << 6) | (MCU_QUEUE_ENGINE_COMPUTE << 8) | (0x99u << 16));
+  all &= mcu_wait(REG_A2B_DOORBELL_INVALID, 0xffffffffu, 2u, 1000000u,
+                  "doorbell owner invalid");
+  all &= mcu_wait(REG_A2B_DOORBELL_PENDING, 0x1ffu, 0u, 1000000u,
+                  "doorbell owner pending clear");
+  all &= report("mcu-a2b-db-owner",
+                host_read(REG_A2B_DOORBELL_INVALID) == 2u &&
+                    host_read(REG_A2B_DOORBELL_LAST) ==
+                        (6u | (MCU_DB_REASON_OWNER << 4) |
+                         (0x99u << 8) | (MCU_QUEUE_ENGINE_COMPUTE << 16)) &&
+                    ((host_read(REG_MCU_SCHED_QSTATE) >> 24) & 0xfu) ==
+                        MCU_QUEUE_CONFIGURED,
+                host_read(REG_A2B_DOORBELL_LAST),
+                host_read(REG_MCU_SCHED_QSTATE));
+  // Engine-class mismatch on configured queue 6.
+  host_write(REG_A2B_DOORBELL_RING,
+             (1u << 6) | (MCU_QUEUE_ENGINE_GRAPHICS << 8) | (0x66u << 16));
+  all &= mcu_wait(REG_A2B_DOORBELL_INVALID, 0xffffffffu, 3u, 1000000u,
+                  "doorbell engine invalid");
+  all &= mcu_wait(REG_A2B_DOORBELL_PENDING, 0x1ffu, 0u, 1000000u,
+                  "doorbell engine pending clear");
+  all &= report("mcu-a2b-db-engine",
+                host_read(REG_A2B_DOORBELL_INVALID) == 3u &&
+                    host_read(REG_A2B_DOORBELL_LAST) ==
+                        (6u | (MCU_DB_REASON_ENGINE << 4) |
+                         (0x66u << 8) | (MCU_QUEUE_ENGINE_GRAPHICS << 16)),
+                host_read(REG_A2B_DOORBELL_LAST),
+                host_read(REG_A2B_DOORBELL_INVALID));
+  // Malformed write with an empty queue mask and one with a reserved bit.
+  host_write(REG_A2B_DOORBELL_RING,
+             (MCU_QUEUE_ENGINE_COMPUTE << 8) | (0x66u << 16));
+  all &= mcu_wait(REG_A2B_DOORBELL_FAULTS, 0xffffffffu, 1u, 1000000u,
+                  "doorbell malformed fault");
+  all &= mcu_wait(REG_A2B_DOORBELL_PENDING, 0x1ffu, 0u, 1000000u,
+                  "doorbell malformed pending clear");
+  all &= report("mcu-a2b-db-fault",
+                host_read(REG_A2B_DOORBELL_FAULTS) == 1u &&
+                    host_read(REG_A2B_DOORBELL_INVALID) == 3u &&
+                    host_read(REG_A2B_DOORBELL_LAST) ==
+                        (8u | (MCU_DB_REASON_BAD_BITS << 4) |
+                         (0x66u << 8) | (MCU_QUEUE_ENGINE_COMPUTE << 16)),
+                host_read(REG_A2B_DOORBELL_LAST),
+                host_read(REG_A2B_DOORBELL_FAULTS));
+  host_write(REG_A2B_DOORBELL_RING,
+             0x80000000u | (1u << 6) | (MCU_QUEUE_ENGINE_COMPUTE << 8) |
+                 (0x66u << 16));
+  all &= mcu_wait(REG_A2B_DOORBELL_FAULTS, 0xffffffffu, 2u, 1000000u,
+                  "doorbell reserved-bit fault");
+  all &= mcu_wait(REG_A2B_DOORBELL_PENDING, 0x1ffu, 0u, 1000000u,
+                  "doorbell reserved pending clear");
+  all &= report("mcu-a2b-db-reserved",
+                host_read(REG_A2B_DOORBELL_FAULTS) == 2u &&
+                    host_read(REG_A2B_DOORBELL_INVALID) == 3u &&
+                    host_read(REG_A2B_DOORBELL_LAST) ==
+                        (6u | (MCU_DB_REASON_BAD_BITS << 4) |
+                         (0x66u << 8) | (MCU_QUEUE_ENGINE_COMPUTE << 16)) &&
+                    ((host_read(REG_MCU_SCHED_QSTATE) >> 24) & 0xfu) ==
+                        MCU_QUEUE_CONFIGURED,
+                host_read(REG_A2B_DOORBELL_LAST),
+                host_read(REG_A2B_DOORBELL_FAULTS));
+  // Disable queue 7 through the kernel control ring, then reject its doorbell.
+  stage_begin();
+  put_kcmd_ring_ctl(KCFG, KCTL, 0x100u, 0x0u);
+  put_kcmd_record(KCTL, 0x00u, KCMD_OP_QUEUE_DISABLE, 0x77u, 7u, 0u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_KCMD_RING_CTL, KCFG, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x10u, &v, &st) && st == 0 &&
+         mcu_wait(REG_KCMD_HEAD, 0xffffffffu, 0x10u, 1000000u,
+                  "doorbell disable record drained");
+  host_write(REG_A2B_DOORBELL_RING,
+             (1u << 7) | (MCU_QUEUE_ENGINE_GRAPHICS << 8) | (0x77u << 16));
+  all &= mcu_wait(REG_A2B_DOORBELL_INVALID, 0xffffffffu, 4u, 1000000u,
+                  "doorbell disabled invalid");
+  all &= mcu_wait(REG_A2B_DOORBELL_PENDING, 0x1ffu, 0u, 1000000u,
+                  "doorbell disabled pending clear");
+  all &= report("mcu-a2b-db-disabled",
+                host_read(REG_A2B_DOORBELL_INVALID) == 4u &&
+                    host_read(REG_A2B_DOORBELL_LAST) ==
+                        (7u | (MCU_DB_REASON_DISABLED << 4) |
+                         (0x77u << 8) | (MCU_QUEUE_ENGINE_GRAPHICS << 16)),
+                host_read(REG_A2B_DOORBELL_LAST),
+                host_read(REG_A2B_DOORBELL_INVALID));
+  // Valid host doorbell for queue 6: arm READY and count the submit.
+  host_write(REG_A2B_DOORBELL_RING,
+             (1u << 6) | (MCU_QUEUE_ENGINE_COMPUTE << 8) | (0x66u << 16));
+  all &= mcu_wait(REG_A2B_DOORBELL_ACCEPTED, 0xffffffffu, 1u, 1000000u,
+                  "doorbell valid accepted");
+  all &= mcu_wait(REG_A2B_DOORBELL_PENDING, 0x1ffu, 0u, 1000000u,
+                  "doorbell valid pending clear");
+  all &= sched_query_cmd(6u, MCU_QUEUE_QUERY_STATUS, &q0st, &st) &&
+         report("mcu-a2b-db-accepted",
+                st == 0 && host_read(REG_A2B_DOORBELL_ACCEPTED) == 1u &&
+                    host_read(REG_A2B_DOORBELL_INVALID) == 4u &&
+                    host_read(REG_A2B_DOORBELL_FAULTS) == 2u &&
+                    host_read(REG_A2B_DOORBELL_LAST) ==
+                        (6u | (MCU_DB_REASON_OK << 4) |
+                         (0x66u << 8) | (MCU_QUEUE_ENGINE_COMPUTE << 16)) &&
+                    (q0st & 0xfu) == MCU_QUEUE_READY &&
+                    host_read(REG_MCU_SCHED_SUBMITS) == 1u &&
+                    ((host_read(REG_MCU_SCHED_QSTATE) >> 24) & 0xfu) ==
+                        MCU_QUEUE_READY,
+                q0st, host_read(REG_A2B_DOORBELL_LAST));
+  // A second doorbell on an already-READY queue is rejected in STATE.
+  host_write(REG_A2B_DOORBELL_RING,
+             (1u << 6) | (MCU_QUEUE_ENGINE_COMPUTE << 8) | (0x66u << 16));
+  all &= mcu_wait(REG_A2B_DOORBELL_INVALID, 0xffffffffu, 5u, 1000000u,
+                  "doorbell state invalid");
+  all &= mcu_wait(REG_A2B_DOORBELL_PENDING, 0x1ffu, 0u, 1000000u,
+                  "doorbell state pending clear");
+  all &= report("mcu-a2b-db-state",
+                host_read(REG_A2B_DOORBELL_INVALID) == 5u &&
+                    host_read(REG_A2B_DOORBELL_LAST) ==
+                        (6u | (MCU_DB_REASON_STATE << 4) |
+                         (0x66u << 8) | (MCU_QUEUE_ENGINE_COMPUTE << 16)) &&
+                    ((host_read(REG_MCU_SCHED_QSTATE) >> 24) & 0xfu) ==
+                        MCU_QUEUE_READY,
+                host_read(REG_A2B_DOORBELL_INVALID),
+                host_read(REG_A2B_DOORBELL_LAST));
+
+  // --- A2b time-sliced compute queues: two equal-priority compute queues with
+  // real multi-workgroup DISPATCHes are armed via MMIO doorbells and run under
+  // a bounded quantum. Both outputs must be word-exact and the firmware must
+  // report slices, quantum expiries, preemptions and bounded slice cycles.
+  all &= mcu_cmd(MCU_CMD_SCHED_RESET, 6u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_RESET, 7u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 && v == 0u;
+  const uint32_t A2B_QUANTUM = 1000u;
+  stage_begin();
+  stage_preempt_grid_kernel();
+  put_dispatch_desc(0x7600u, 0x8000u, 0u, 32u, 32u);
+  put_dispatch_fence_ring(0x7200u, 0x7600u, 0xA2u);
+  put_dispatch_desc(0x7640u, 0x8000u, 0x200u, 16u, 32u);
+  put_dispatch_fence_ring(0x7300u, 0x7640u, 0xB2u);
+  put_queue_desc(0x7680u, 0u, 0x7200u, 0x100u, 0x20u, 0xA2u,
+                 2u, 0u, 0x81u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_COMPUTE);
+  put_queue_desc(0x76c0u, 1u, 0x7300u, 0x100u, 0x20u, 0xB2u,
+                 2u, 0u, 0x82u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_COMPUTE);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x7680u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x76c0u, &v, &st) && st == 0;
+  host_write(REG_A2B_DOORBELL_RING,
+             (1u << 0) | (MCU_QUEUE_ENGINE_COMPUTE << 8) | (0x81u << 16));
+  host_write(REG_A2B_DOORBELL_RING,
+             (1u << 1) | (MCU_QUEUE_ENGINE_COMPUTE << 8) | (0x82u << 16));
+  all &= mcu_wait(REG_A2B_DOORBELL_ACCEPTED, 0xffffffffu, 2u, 1000000u,
+                  "timeslice doorbells accepted");
+  all &= mcu_wait(REG_A2B_DOORBELL_PENDING, 0x1ffu, 0u, 1000000u,
+                  "timeslice doorbells pending clear");
+  all &= report("mcu-a2b-ts-ready",
+                host_read(REG_A2B_DOORBELL_ACCEPTED) == 2u &&
+                    host_read(REG_A2B_DOORBELL_INVALID) == 0u &&
+                    host_read(REG_A2B_DOORBELL_FAULTS) == 0u &&
+                    host_read(REG_A2B_DOORBELL_PENDING) == 0u &&
+                    (host_read(REG_MCU_SCHED_QSTATE) & 0xffu) == 0x22u &&
+                    host_read(REG_MCU_SCHED_SUBMITS) == 2u,
+                host_read(REG_MCU_SCHED_QSTATE),
+                host_read(REG_A2B_DOORBELL_ACCEPTED));
+  all &= mcu_cmd(MCU_CMD_SCHED_QUANTUM, A2B_QUANTUM, &v, &st) &&
+         report("mcu-a2b-quantum-config",
+                st == 0 && v == A2B_QUANTUM &&
+                    host_read(REG_A2B_SCHED_QUANTUM) == A2B_QUANTUM,
+                v, host_read(REG_A2B_SCHED_QUANTUM));
+  const uint64_t ts_start = cycle_count;
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xffu, 0x55u, 2000000u,
+                  "timesliced compute queues done");
+  const uint64_t ts_cycles = cycle_count - ts_start;
+  bool ts_a_ok = true;
+  for (uint32_t wg = 0; wg < 32u; wg++)
+    for (uint32_t lane = 0; lane < 32u; lane++)
+      if (get_word(0x10000u + 4u * (wg * 32u + lane)) != wg * 69u + lane)
+        ts_a_ok = false;
+  bool ts_b_ok = true;
+  for (uint32_t wg = 0; wg < 16u; wg++)
+    for (uint32_t lane = 0; lane < 32u; lane++)
+      if (get_word(0x18000u + 4u * (wg * 32u + lane)) !=
+          wg * 85u + lane + 7u)
+        ts_b_ok = false;
+  all &= sched_query_cmd(0u, MCU_QUEUE_QUERY_FENCE_LO, &f0, &st) &&
+         sched_query_cmd(1u, MCU_QUEUE_QUERY_FENCE_LO, &f1, &st);
+  const uint32_t ts_slices = host_read(REG_A2B_SCHED_SLICES);
+  const uint32_t ts_expiries = host_read(REG_A2B_SCHED_QUANTUM_EXPIRIES);
+  const uint32_t ts_last_slice = host_read(REG_A2B_SCHED_SLICE_CYCLES);
+  const uint32_t ts_max_slice = host_read(REG_A2B_SCHED_MAX_SLICE_CYCLES);
+  const uint32_t ts_deferred =
+      host_read(REG_A2B_SCHED_PREEMPT_DEFERRED);
+  const uint32_t ts_drain = host_read(REG_MCU_SCHED_PREEMPT_CYCLES);
+  all &= report("mcu-a2b-timeslice-done",
+                ts_a_ok && ts_b_ok && f0 == 0xA2u && f1 == 0xB2u &&
+                    (host_read(REG_MCU_SCHED_QSTATE) & 0xffu) == 0x55u &&
+                    host_read(REG_MCU_SCHED_COMPLETIONS) == 2u &&
+                    host_read(REG_MCU_SCHED_FAULTS) == 0u &&
+                    host_read(REG_MCU_SCHED_DISPATCHES) >= 3u &&
+                    ts_slices >= 3u && ts_expiries >= 1u &&
+                    host_read(REG_MCU_SCHED_PREEMPTIONS) >= 1u &&
+                    ts_deferred == 0u &&
+                    ts_last_slice >= A2B_QUANTUM &&
+                    ts_max_slice >= A2B_QUANTUM &&
+                    ts_max_slice < A2B_QUANTUM + 20000u &&
+                    ts_drain > 0u && ts_drain < 200000u &&
+                    (host_read(REG_MCU_SCHED_PREEMPT_INFO) & 0xffu) < 2u &&
+                    (((host_read(REG_MCU_SCHED_PREEMPT_INFO) >> 16) & 1u) != 0u) &&
+                    ts_cycles < 5000000ull,
+                ts_slices, ts_expiries);
+  (void)ts_last_slice;
+
+  // --- A2b graphics command-boundary fallback: a real triangle DRAW cannot
+  // pause mid-command, so the quantum preemption finishes the DRAW, pauses at
+  // the command boundary before FENCE/TIMESTAMP, runs the peer graphics queue,
+  // and resumes both. Evidence reports deferred preemption cycles.
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 && v == 0u;
+  for (uint32_t q = 0; q < 8u; q++)
+    all &= mcu_cmd(MCU_CMD_SCHED_RESET, q, &v, &st) && st == 0;
+  stage_begin();
+  stage_a2b_graphics_kernel();
+  put_draw_desc_a2b(0x7A00u, 0x80000u);
+  put_draw_desc_a2b(0x7A80u, 0x80400u);
+  put_cmd16(0x7B00u, 0x00u, 2u, 128u, 0x7A00u);
+  put_cmd16(0x7B00u, 0x10u, 5u, 0u, 0x501u);
+  put_cmd16(0x7B00u, 0x20u, 7u, 0u, 0x13A0u);
+  put_cmd16(0x7C00u, 0x00u, 2u, 128u, 0x7A80u);
+  put_cmd16(0x7C00u, 0x10u, 5u, 0u, 0x502u);
+  put_cmd16(0x7C00u, 0x20u, 7u, 0u, 0x13A8u);
+  put_word(0x13A0u, 0);
+  put_word(0x13A8u, 0);
+  for (uint32_t i = 0; i < 256u; i++) {
+    put_word(0x80000u + 4u * i, 0);
+    put_word(0x80400u + 4u * i, 0);
+  }
+  put_queue_desc(0x7D00u, 2u, 0x7B00u, 0x100u, 0x30u, 0x501u,
+                 2u, 0u, 0x83u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_GRAPHICS);
+  put_queue_desc(0x7D40u, 3u, 0x7C00u, 0x100u, 0x30u, 0x502u,
+                 2u, 0u, 0x84u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_GRAPHICS);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x7D00u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x7D40u, &v, &st) && st == 0;
+  host_write(REG_A2B_DOORBELL_RING,
+             (1u << 2) | (MCU_QUEUE_ENGINE_GRAPHICS << 8) | (0x83u << 16));
+  host_write(REG_A2B_DOORBELL_RING,
+             (1u << 3) | (MCU_QUEUE_ENGINE_GRAPHICS << 8) | (0x84u << 16));
+  all &= mcu_wait(REG_A2B_DOORBELL_ACCEPTED, 0xffffffffu, 2u, 1000000u,
+                  "graphics doorbells accepted");
+  all &= mcu_wait(REG_A2B_DOORBELL_PENDING, 0x1ffu, 0u, 1000000u,
+                  "graphics doorbells pending clear");
+  all &= mcu_cmd(MCU_CMD_SCHED_QUANTUM, A2B_QUANTUM, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0x0000ff00u, 0x00005500u, 4000000u,
+                  "graphics command-boundary queues done");
+  all &= sched_query_cmd(2u, MCU_QUEUE_QUERY_FENCE_LO, &f0, &st) &&
+         sched_query_cmd(3u, MCU_QUEUE_QUERY_FENCE_LO, &f1, &st);
+  all &= report("mcu-a2b-graphics-fallback",
+                a2b_color_ok(0x80000u) && a2b_color_ok(0x80400u) &&
+                    get_word(0x13A0u) != 0u && get_word(0x13A8u) != 0u &&
+                    f0 == 0x501u && f1 == 0x502u &&
+                    (host_read(REG_MCU_SCHED_QSTATE) & 0x0000ff00u) ==
+                        0x00005500u &&
+                    host_read(REG_MCU_SCHED_COMPLETIONS) == 2u &&
+                    host_read(REG_MCU_SCHED_FAULTS) == 0u &&
+                    host_read(REG_MCU_SCHED_PREEMPTIONS) >= 1u &&
+                    host_read(REG_A2B_SCHED_QUANTUM_EXPIRIES) >= 1u &&
+                    host_read(REG_A2B_SCHED_PREEMPT_DEFERRED) >= 1u &&
+                    (((host_read(REG_MCU_SCHED_PREEMPT_INFO) >> 16) & 0x0cu) != 0u) &&
+                    host_read(REG_MCU_SCHED_PREEMPT_CYCLES) > 0u,
+                host_read(REG_A2B_SCHED_PREEMPT_DEFERRED),
+                host_read(REG_MCU_SCHED_PREEMPT_INFO));
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 && v == 0u &&
+         mcu_cmd(MCU_CMD_SCHED_QUANTUM, 0u, &v, &st) && st == 0 && v == 0u;
+
   return all;
 }
 
@@ -2329,6 +2781,28 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
     if (cmd == "W") {
       std::string a, v; if (!(ss >> a >> v)) { fprintf(stderr, "script %d: bad W\n", lineno); return false; }
       host_write((uint16_t)std::strtoull(a.c_str(), nullptr, 0), (uint32_t)std::strtoull(v.c_str(), nullptr, 0));
+    } else if (cmd == "MB") {
+      // MCU mailbox command from a directed script: MB <op> <arg> [maxCycles]
+      std::string ops, args, cs;
+      if (!(ss >> ops >> args)) { fprintf(stderr, "script %d: bad MB\n", lineno); return false; }
+      uint64_t limit = max_cycles;
+      if (ss >> cs) limit = std::strtoull(cs.c_str(), nullptr, 0);
+      uint32_t out = 0, st = 0;
+      const uint8_t op = (uint8_t)std::strtoul(ops.c_str(), nullptr, 0);
+      const uint32_t arg = (uint32_t)std::strtoul(args.c_str(), nullptr, 0);
+      if (!mcu_cmd(op, arg, &out, &st, limit)) return false;
+      fprintf(stderr, "script: mcu op=0x%x arg=0x%x reply=0x%x status=0x%x\n",
+              (unsigned)op, arg, out, st);
+    } else if (cmd == "DB") {
+      // Host/user doorbell MMIO: DB <queue bitmask> <engine class> <owner>
+      std::string qs, es, os;
+      if (!(ss >> qs >> es >> os)) { fprintf(stderr, "script %d: bad DB\n", lineno); return false; }
+      const uint32_t qmask = (uint32_t)std::strtoul(qs.c_str(), nullptr, 0) & 0xffu;
+      const uint32_t eng = (uint32_t)std::strtoul(es.c_str(), nullptr, 0) & 0x3u;
+      const uint32_t own = (uint32_t)std::strtoul(os.c_str(), nullptr, 0) & 0xffu;
+      host_write(REG_A2B_DOORBELL_RING, qmask | (eng << 8) | (own << 16));
+      fprintf(stderr, "script: doorbell qmask=0x%x engine=%u owner=0x%x\n",
+              qmask, eng, own);
     } else if (cmd == "S") {
       std::string a, v; if (!(ss >> a >> v)) { fprintf(stderr, "script %d: bad S\n", lineno); return false; }
       put_word(std::strtoull(a.c_str(), nullptr, 0), (uint32_t)std::strtoull(v.c_str(), nullptr, 0));

@@ -123,6 +123,7 @@ class TestHostMcpWindow(unittest.TestCase):
                    "MCU_CMD_SCHED_PREEMPT", "MCU_CMD_SCHED_QUERY",
                    "MCU_CMD_SCHED_RESET", "MCU_CMD_SCHED_MODE",
                    "MCU_CMD_SCHED_STATUS", "MCU_CMD_SCHED_RESUME",
+                   "MCU_CMD_SCHED_QUANTUM",
                    "MCU_CMD_PWR_CTL", "MCU_CMD_PWR_STATUS",
                    "MCU_CMD_SVC_BOOT_INFO", "MCU_CMD_SVC_UPDATE_CHECK"):
             self.assertIn("#define " + op, text)
@@ -171,6 +172,45 @@ class TestHostMcpWindow(unittest.TestCase):
                 value, f"{key} offset mismatch")
 
 
+class TestA2bWindows(unittest.TestCase):
+    def test_a2b_host_and_mmio_offsets_match(self):
+        hosts = read(HOST_SCALA)
+        host_regs = dict(re.findall(
+            r"val (A2B_\w+) = (0x[0-9a-fA-F]+)", hosts))
+        hdr = read(FW_HEADER)
+        hdr_a2b = {
+            name: value
+            for name, value in re.findall(
+                r"#define\s+(A2B_HOST_\w+)\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+        }
+        for name, value in hdr_a2b.items():
+            key = name.replace("A2B_HOST_", "A2B_", 1)
+            self.assertIn(key, host_regs, f"{key} missing from Host.scala")
+            self.assertEqual(int(host_regs[key], 16), int(value, 16), key)
+        rtl = read(GPU_MCU)
+        rtl_regs = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"val ((?:CYCLE_COUNT|DOORBELL_\w+|A2B_\w+)) = (0x[0-9a-fA-F]+)",
+                rtl,
+            )
+        }
+        for name, value in rtl_regs.items():
+            if name.startswith("DOORBELL_"):
+                continue  # host doorbell names live in the host A2B block
+            key = "MCU_REG_" + name
+            m = re.search(
+                r"#define\s+" + key + r"\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+            self.assertIsNotNone(m, f"{key} missing from gpu_mcu.h")
+            self.assertEqual(int(m.group(1), 16), value, key)
+        for name in ("CYCLE_COUNT", "DOORBELL_PENDING", "DOORBELL_SEL",
+                     "DOORBELL_INFO", "DOORBELL_ACK"):
+            key = "MCU_REG_" + name
+            self.assertIn("#define " + key, hdr, key)
+
+
 class TestFirmwareSources(unittest.TestCase):
     def test_firmware_files(self):
         for path in ("link.ld", "start.S", "main.c", "gpu_mcu.h"):
@@ -189,7 +229,11 @@ class TestFirmwareSources(unittest.TestCase):
                       "sched_tick", "sched_dispatch", "struct hw_queue",
                       "MCU_CMD_SCHED_CONFIG", "MCU_CMD_SCHED_QUERY",
                       "MCU_REG_CP_CTX_PREEMPT_STATUS",
-                      "MCU_REG_SCHED_QSTATE"):
+                      "MCU_REG_SCHED_QSTATE", "MCU_REG_CYCLE_COUNT",
+                      "MCU_REG_DOORBELL_PENDING", "MCU_REG_DOORBELL_INFO",
+                      "MCU_REG_DOORBELL_ACK", "doorbell_service",
+                      "sched_quantum", "MCU_CMD_SCHED_QUANTUM",
+                      "MCU_REG_A2B_SCHED_QUANTUM"):
             self.assertIn(token, main_c)
 
     def test_firmware_nested_irq_and_idle(self):

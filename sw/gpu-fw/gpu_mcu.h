@@ -17,7 +17,7 @@
 #define MCU_RAM_BASE        0x00000000u
 #define MCU_RAM_BYTES       0x00004000u   /* 16 KiB private firmware SRAM */
 #define MCU_MMIO_BASE       0x00004000u
-#define MCU_MMIO_BYTES      0x00000180u
+#define MCU_MMIO_BYTES      0x00000200u
 #define MCU_APERTURE_BASE   0x80000000u   /* 256 MiB GPU/system-memory window */
 
 #define MCU_MMIO(off)       (*(volatile unsigned int *)(MCU_MMIO_BASE + (off)))
@@ -129,6 +129,23 @@
 #define MCU_REG_KCMD_RING_BASE           0x174u
 #define MCU_REG_KCMD_RING_SIZE           0x178u
 #define MCU_REG_KCMD_LAST_QID            0x17cu
+/* A2b host doorbell service, MCU cycle counter and time-slice evidence
+ * mirrors (docs/11-gpu-mcu.md §4.11). */
+#define MCU_REG_CYCLE_COUNT              0x180u /* RO free-running MCU cycles */
+#define MCU_REG_DOORBELL_PENDING         0x184u /* RO queue bitmask, bit8 malformed */
+#define MCU_REG_DOORBELL_SEL             0x188u /* RW info selector 0..8 */
+#define MCU_REG_DOORBELL_INFO            0x18cu /* RO owner/engine/malformed */
+#define MCU_REG_DOORBELL_ACK             0x190u /* W1P clear pending bitmask */
+#define MCU_REG_A2B_SCHED_QUANTUM        0x194u
+#define MCU_REG_A2B_SCHED_SLICES         0x198u
+#define MCU_REG_A2B_SCHED_QUANTUM_EXPIRIES 0x19cu
+#define MCU_REG_A2B_SCHED_SLICE_CYCLES   0x1a0u
+#define MCU_REG_A2B_SCHED_MAX_SLICE_CYCLES 0x1a4u
+#define MCU_REG_A2B_SCHED_PREEMPT_DEFERRED 0x1a8u
+#define MCU_REG_A2B_DOORBELL_ACCEPTED    0x1acu
+#define MCU_REG_A2B_DOORBELL_INVALID     0x1b0u
+#define MCU_REG_A2B_DOORBELL_FAULTS      0x1b4u
+#define MCU_REG_A2B_DOORBELL_LAST        0x1b8u
 
 /* Host-visible MCU window (AuroraTop BAR0, host map). */
 #define MCU_HOST_CTL            0x02c0u
@@ -197,6 +214,22 @@
 #define KCMD_HOST_LAST_QID          0x173cu
 #define KCMD_HOST_END               0x1740u
 
+/* A2b time-slice quantum and host/user-mode doorbell window (0x1760..0x178f). */
+#define A2B_HOST_BASE               0x1760u
+#define A2B_HOST_SCHED_QUANTUM      0x1760u
+#define A2B_HOST_SCHED_SLICES       0x1764u
+#define A2B_HOST_SCHED_QUANTUM_EXPIRIES 0x1768u
+#define A2B_HOST_SCHED_SLICE_CYCLES 0x176cu
+#define A2B_HOST_SCHED_MAX_SLICE_CYCLES 0x1770u
+#define A2B_HOST_SCHED_PREEMPT_DEFERRED 0x1774u
+#define A2B_HOST_DOORBELL_ACCEPTED  0x1778u
+#define A2B_HOST_DOORBELL_INVALID   0x177cu
+#define A2B_HOST_DOORBELL_FAULTS    0x1780u
+#define A2B_HOST_DOORBELL_LAST      0x1784u
+#define A2B_HOST_DOORBELL_PENDING   0x1788u
+#define A2B_HOST_DOORBELL_RING      0x178cu
+#define A2B_HOST_END                0x1790u
+
 /* Host MCU_STATUS bits. */
 #define MCU_STATUS_ENABLED      0x00000001u
 #define MCU_STATUS_FW_READY     0x00000002u
@@ -248,6 +281,7 @@
 #define MCU_CMD_SCHED_MODE      0x45u  /* arg bit0 enable, bit1 clear stats */
 #define MCU_CMD_SCHED_STATUS    0x46u  /* arg = 0; packed scheduler state */
 #define MCU_CMD_SCHED_RESUME    0x47u  /* arg = queue id */
+#define MCU_CMD_SCHED_QUANTUM   0x48u  /* arg = quantum cycles (0 disables) */
 
 #define MCU_CMD_PWR_CTL         0x50u  /* arg = PWR_CTL value */
 #define MCU_CMD_PWR_STATUS      0x51u  /* arg = 0; control/idle/irq-mode word */
@@ -327,6 +361,15 @@
 #define MCU_QUEUE_QUERY_FENCE_LO  1u
 #define MCU_QUEUE_QUERY_IRQ       2u
 #define MCU_QUEUE_QUERY_PREEMPT   3u
+
+/* A2b doorbell service reason codes (A2B_HOST_DOORBELL_LAST[7:4]). */
+#define MCU_DB_REASON_OK        0u
+#define MCU_DB_REASON_BAD_BITS  1u  /* malformed reserved bits / empty queue mask */
+#define MCU_DB_REASON_EMPTY     2u  /* queue slot not configured / unmapped */
+#define MCU_DB_REASON_STATE     3u  /* queue present but not CONFIGURED */
+#define MCU_DB_REASON_DISABLED  4u  /* queue disabled */
+#define MCU_DB_REASON_OWNER     5u  /* owner token mismatch */
+#define MCU_DB_REASON_ENGINE    6u  /* engine class mismatch or invalid class */
 
 /* MCU_CMD_UPDATE_CHECK header (8 words in GPU memory). */
 #define MCU_UPD_MAGIC           0x47505546u  /* "GPUF" */
