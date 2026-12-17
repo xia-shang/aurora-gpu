@@ -1021,7 +1021,7 @@ with the serial, memory-capped build flow:
 | RV32I firmware build (`scripts/build_gpu_fw.sh`, `-Os`) | pass, `gpu_fw.bin` = 14,279 B (16 KiB limit) |
 | Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass, block ABI check OK (`L2 132`, `GpuMcu 215`, `CP 362`, `ROP 94`, `CU 173` ports) |
 | Verilator model (`SKIP_RTL=1 scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 431.6 s incremental-verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
-| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 153 named stages, **615,867 cycles** |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 153 named stages, **615,866 cycles** |
 | `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 153 stages |
 | Targeted CTest rows (`preempt_rtl`, `cp_vm_rtl`, `packet_ring_rtl`, `a1c_engines_rtl`, `a2b_sched_rtl`, `mcu_fw_rtl`) | pass (full RTL rows; `mcu_fw_rtl` runs the 153-stage test; `a2b_sched_rtl` passes the directed script in 110,279 cycles) |
 | Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl' -j4`) | 41 pass + `cts_deqp_api` skip (42 tests) |
@@ -1098,7 +1098,7 @@ The priority/dispatch launch executes 32 threads of the `vecadd` kernel
 (`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`); the preempt stage uses
 `tests/programs/sched_grid.s` (64-WG grid A at `0x10000`, 16-WG grid B at
 `0x18000`) and checks all 2560 output words. The wall time is dominated by the
-`-O0` Verilator model for the 615,867-cycle run, not by the firmware.
+`-O0` Verilator model for the 615,866-cycle run, not by the firmware.
 
 ### 9.1 Defects found by the end-to-end test
 
