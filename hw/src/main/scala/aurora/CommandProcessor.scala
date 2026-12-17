@@ -1172,11 +1172,30 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       when(curOpcode === CpOpcode.DISPATCH.U) {
         val code64 = u64(0)
         val const64 = u64(4)
-        val gridTotal = word(8).pad(64) * word(9).pad(64) * word(10).pad(64)
-        val blockTotal = word(11).pad(64) * word(12).pad(64) * word(13).pad(64)
+        val gx = word(8)
+        val gy = word(9)
+        val gz = word(10)
+        val bx = word(11)
+        val by = word(12)
+        val bz = word(13)
+        // Descriptor grid/block dimensions are 3-D: each grid axis is
+        // 1..65535 and the total product fits a 32-bit workgroup index; each
+        // block axis is 1..128 and the product is 1..128 threads. Non-zero
+        // reserved flags are rejected loudly (descriptor version 0 only).
+        val gridTotal = Wire(UInt(48.W))
+        gridTotal := gx(15, 0) * gy(15, 0) * gz(15, 0)
+        val blockTotal = Wire(UInt(32.W))
+        blockTotal := bx(9, 0) * by(9, 0) * bz(9, 0)
         val ok = fitsCode(code64) && fitsAddr(const64) &&
-                 gridTotal > 0.U && gridTotal <= 65535.U &&
-                 blockTotal > 0.U && blockTotal <= 128.U
+                 gx >= 1.U && gx <= 65535.U &&
+                 gy >= 1.U && gy <= 65535.U &&
+                 gz >= 1.U && gz <= 65535.U &&
+                 gridTotal <= "hFFFFFFFF".U &&
+                 bx >= 1.U && bx <= 128.U &&
+                 by >= 1.U && by <= 128.U &&
+                 bz >= 1.U && bz <= 128.U &&
+                 blockTotal > 0.U && blockTotal <= 128.U &&
+                 word(15) === 0.U
         when(!ok) {
           fail(CpFault.BadDescriptor)
         }.otherwise {
@@ -1191,6 +1210,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           reqReg.entryPc := word(3)
           reqReg.gridDim := gridTotal(15, 0)
           reqReg.blockDim := blockTotal(9, 0)
+          reqReg.gridX := gx(15, 0)
+          reqReg.gridY := gy(15, 0)
+          reqReg.gridZ := gz(15, 0)
+          reqReg.blockX := bx(9, 0)
+          reqReg.blockY := by(9, 0)
+          reqReg.blockZ := bz(9, 0)
           reqReg.wgCount := gridTotal(31, 0)
           reqReg.vertexBase := 0.U
           reqReg.triCount := 0.U
@@ -1215,8 +1240,16 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       }.elsewhen(curOpcode === CpOpcode.DRAW.U) {
         val vsCode64 = u64(0)
         val vsConst64 = u64(2)
-        val vsGridTotal = word(4).pad(64) * word(5).pad(64) * word(6).pad(64)
-        val vsBlockTotal = word(7).pad(64) * word(8).pad(64) * word(9).pad(64)
+        val vsGx = word(4)
+        val vsGy = word(5)
+        val vsGz = word(6)
+        val vsBx = word(7)
+        val vsBy = word(8)
+        val vsBz = word(9)
+        val vsGridTotal = Wire(UInt(48.W))
+        vsGridTotal := vsGx(15, 0) * vsGy(15, 0) * vsGz(15, 0)
+        val vsBlockTotal = Wire(UInt(32.W))
+        vsBlockTotal := vsBx(9, 0) * vsBy(9, 0) * vsBz(9, 0)
         val vertexBase64 = u64(12)
         val fragBase64 = u64(14)
         val fbBase64 = u64(16)
@@ -1242,7 +1275,13 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
                  countAddr64(3, 0) === 0.U &&
                  fbBase64(1, 0) === 0.U &&
                  (!depthEnable || depthBase64(1, 0) === 0.U) &&
-                 vsGridTotal > 0.U && vsGridTotal <= 65535.U &&
+                 vsGx >= 1.U && vsGx <= 65535.U &&
+                 vsGy >= 1.U && vsGy <= 65535.U &&
+                 vsGz >= 1.U && vsGz <= 65535.U &&
+                 vsGridTotal <= "hFFFFFFFF".U &&
+                 vsBx >= 1.U && vsBx <= 128.U &&
+                 vsBy >= 1.U && vsBy <= 128.U &&
+                 vsBz >= 1.U && vsBz <= 128.U &&
                  vsBlockTotal > 0.U && vsBlockTotal <= 128.U &&
                  width >= 1.U && width <= 4096.U &&
                  height >= 1.U && height <= 4096.U
@@ -1260,6 +1299,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           reqReg.entryPc := 0.U // the DRAW ABI fixes the VS entry PC at zero
           reqReg.gridDim := vsGridTotal(15, 0)
           reqReg.blockDim := vsBlockTotal(9, 0)
+          reqReg.gridX := vsGx(15, 0)
+          reqReg.gridY := vsGy(15, 0)
+          reqReg.gridZ := vsGz(15, 0)
+          reqReg.blockX := vsBx(9, 0)
+          reqReg.blockY := vsBy(9, 0)
+          reqReg.blockZ := vsBz(9, 0)
           reqReg.wgCount := vsGridTotal(31, 0)
           reqReg.vertexBase := vertexBase64(c.addrBits - 1, 0)
           reqReg.triCount := word(11)

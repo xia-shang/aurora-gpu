@@ -190,6 +190,13 @@ static constexpr uint16_t REG_MCU_SCHED_LAST_FAULT = 0x16a4;
 static constexpr uint16_t REG_MCU_SCHED_PREEMPT_INFO = 0x16a8;
 static constexpr uint16_t REG_MCU_SCHED_PREEMPT_CYCLES = 0x16ac;
 static constexpr uint16_t REG_CP_CTX_SEL = 0x1350;
+// Host-path 3-D launch shape (HostRegs.GRID_X..BLOCK_Z).
+static constexpr uint16_t REG_GRID_X = 0x1664;
+static constexpr uint16_t REG_GRID_Y = 0x1668;
+static constexpr uint16_t REG_GRID_Z = 0x166c;
+static constexpr uint16_t REG_BLOCK_X = 0x1670;
+static constexpr uint16_t REG_BLOCK_Y = 0x1674;
+static constexpr uint16_t REG_BLOCK_Z = 0x1678;
 static constexpr uint16_t REG_CP_CTX_WG_PROGRESS = 0x14f8;
 
 static constexpr uint32_t MCU_RAM_BYTES = 16 * 1024;
@@ -503,8 +510,8 @@ struct Options {
   uint64_t dump_size = 0;
   std::string dump_fb;
   uint64_t max_cycles = 20000000;
-  uint32_t grid = 1;
-  uint32_t block = 32;
+  uint32_t grid[3] = {1, 1, 1};
+  uint32_t block[3] = {32, 1, 1};
   uint32_t code = 0;
   uint32_t cconst = 0;
   uint32_t entry = 0;
@@ -1913,6 +1920,31 @@ static void launch_kernel(uint32_t code, uint32_t grid, uint32_t block,
   host_write(0x0c, 0x3);
 }
 
+// 3-D host launch: program the per-axis shape registers directly. The
+// 1-D-only `L` script command above keeps its exact legacy register writes.
+static void launch_kernel3(uint32_t code, uint32_t gx, uint32_t gy,
+                           uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz,
+                           uint32_t cconst, uint32_t entry) {
+  host_write(0x10, code);
+  host_write(0x14, cconst);
+  host_write(REG_GRID_X, gx);
+  host_write(REG_GRID_Y, gy);
+  host_write(REG_GRID_Z, gz);
+  host_write(REG_BLOCK_X, bx);
+  host_write(REG_BLOCK_Y, by);
+  host_write(REG_BLOCK_Z, bz);
+  host_write(0x20, entry);
+  host_write(0x0c, 0x3);
+}
+
+static void parse_launch_dims(const std::string &text, uint32_t *dims) {
+  std::stringstream ss(text);
+  std::string item;
+  int i = 0;
+  while (i < 3 && std::getline(ss, item, ','))
+    dims[i++] = (uint32_t)std::strtoul(item.c_str(), nullptr, 0);
+}
+
 static bool run_script(const std::string &path, uint64_t max_cycles) {
   std::ifstream f(path);
   if (!f) { fprintf(stderr, "cannot open script %s\n", path.c_str()); return false; }
@@ -1940,6 +1972,25 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       uint64_t t0 = cycle_count;
       if (!wait_status(0x08, 0x2, 0x4, t0, max_cycles, "kernel")) return false;
       fprintf(stderr, "script: kernel done in %llu cycles\n", (unsigned long long)(cycle_count - t0));
+    } else if (cmd == "L3") {
+      std::string c, gx, gy, gz, bx, by, bz, k, e;
+      if (!(ss >> c >> gx >> gy >> gz >> bx >> by >> bz >> k >> e)) {
+        fprintf(stderr, "script %d: bad L3\n", lineno);
+        return false;
+      }
+      launch_kernel3(std::strtoul(c.c_str(), nullptr, 0),
+                     std::strtoul(gx.c_str(), nullptr, 0),
+                     std::strtoul(gy.c_str(), nullptr, 0),
+                     std::strtoul(gz.c_str(), nullptr, 0),
+                     std::strtoul(bx.c_str(), nullptr, 0),
+                     std::strtoul(by.c_str(), nullptr, 0),
+                     std::strtoul(bz.c_str(), nullptr, 0),
+                     std::strtoul(k.c_str(), nullptr, 0),
+                     std::strtoul(e.c_str(), nullptr, 0));
+      uint64_t t0 = cycle_count;
+      if (!wait_status(0x08, 0x2, 0x4, t0, max_cycles, "kernel")) return false;
+      fprintf(stderr, "script: kernel done in %llu cycles\n",
+              (unsigned long long)(cycle_count - t0));
     } else if (cmd == "LF") {
       std::string c, b, k, e, cm;
       if (!(ss >> c >> b >> k >> e >> cm)) { fprintf(stderr, "script %d: bad LF\n", lineno); return false; }
@@ -3260,8 +3311,8 @@ int main(int argc, char **argv) {
     else if (a == "--dump-addr") opt.dump_addr = std::strtoull(next().c_str(), nullptr, 0);
     else if (a == "--dump-size") opt.dump_size = std::strtoull(next().c_str(), nullptr, 0);
     else if (a == "--dump-fb") { opt.dump_fb = next(); opt.dump = ""; }
-    else if (a == "--grid") opt.grid = std::strtoul(next().c_str(), nullptr, 0);
-    else if (a == "--block") opt.block = std::strtoul(next().c_str(), nullptr, 0);
+    else if (a == "--grid") parse_launch_dims(next(), opt.grid);
+    else if (a == "--block") parse_launch_dims(next(), opt.block);
     else if (a == "--code") opt.code = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--const") opt.cconst = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--entry") opt.entry = std::strtoul(next().c_str(), nullptr, 0);
@@ -3285,7 +3336,7 @@ int main(int argc, char **argv) {
     else { std::cerr << "unknown arg " << a << "\n"; return 1; }
   }
   if (opt.image.empty() && !opt.mcu_test) {
-    std::cerr << "usage: aurora_sim --image img.bin [--script path] [--grid N] [--block N]\n"
+    std::cerr << "usage: aurora_sim --image img.bin [--script path] [--grid N[,Y[,Z]]] [--block N[,Y[,Z]]]\n"
                  "                  [--coalesce 0|1] [--l2 0|1] [--perf] [--perf-trace out.json]\n"
                  "                  [--host-coh 0|1] [--gpu-fw fw.bin] [--mcu-test]\n";
     return 1;
@@ -3371,8 +3422,18 @@ int main(int argc, char **argv) {
   } else {
     host_write(0x10, opt.code);
     host_write(0x14, opt.cconst);
-    host_write(0x18, opt.grid);
-    host_write(0x1c, opt.block);
+    if (opt.grid[1] == 1 && opt.grid[2] == 1 &&
+        opt.block[1] == 1 && opt.block[2] == 1) {
+      host_write(0x18, opt.grid[0]);
+      host_write(0x1c, opt.block[0]);
+    } else {
+      host_write(REG_GRID_X, opt.grid[0]);
+      host_write(REG_GRID_Y, opt.grid[1]);
+      host_write(REG_GRID_Z, opt.grid[2]);
+      host_write(REG_BLOCK_X, opt.block[0]);
+      host_write(REG_BLOCK_Y, opt.block[1]);
+      host_write(REG_BLOCK_Z, opt.block[2]);
+    }
     host_write(0x20, opt.entry);
     host_write(0x24, 1);            // fence sequence
     host_write(0x0c, 0x2);          // irq enable

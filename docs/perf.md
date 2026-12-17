@@ -243,8 +243,8 @@ Nsight PC-sampling replacement.
 | `0x023c` | `PERF_KERNELS` | RO | completed legacy grids |
 | `0x0240` | `PERF_LAST_KERNEL_CYCLES` | RO | last grid duration |
 | `0x0244` | `PERF_FENCE_CYCLES` | RO | last grid start -> fence ack |
-| `0x0248` | `PERF_LAST_GRID` | RO | last grid dimension |
-| `0x024c` | `PERF_LAST_BLOCK` | RO | last block dimension |
+| `0x0248` | `PERF_LAST_GRID` | RO | last grid workgroup total (product of the x/y/z axes) |
+| `0x024c` | `PERF_LAST_BLOCK` | RO | last block thread total |
 | `0x0250` | `PERF_NUM_CU` | RO | instantiated CUs |
 | `0x0254` | `PERF_WARPS_PER_CU` | RO | warps per CU |
 | `0x0258` | `PERF_LANES` | RO | lanes per warp |
@@ -719,6 +719,26 @@ enters command decode (so a preempted/resumed DISPATCH is counted once);
 `CP_PKT_FAULTS` counts validation faults only, not CP-VM faults on packet
 fetches (those are in `CP_VM_FAULTS`). Legacy rings leave all three at zero and
 pay no packet cycles. No per-packet latency or byte counters exist yet.
+
+### 3.8a Host 3-D launch-shape window (`0x1664..0x1678`)
+
+These six RW registers sit in the free tail between `CP_CTX_COND` and the
+firmware scheduler window. They are launch configuration, not counters. The
+legacy `GRID`/`BLOCK` words at `0x0018`/`0x001c` stay 1-D totals; writing
+`GRID` sets `(GRID_X,1,1)` and writing `BLOCK` sets `(BLOCK_X,1,1)`, so
+existing 1-D programs are unchanged. `CONTROL.start` validates the shape
+loudly: grid axes `1..65535` with a total product `1..2^32-1`, block axes
+`1..128` with a product `1..128`; an invalid start sets the host fault bit
+instead of truncating.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1664` | `GRID_X` | RW | workgroups in x (1..65535) |
+| `0x1668` | `GRID_Y` | RW | workgroups in y (1..65535) |
+| `0x166c` | `GRID_Z` | RW | workgroups in z (1..65535) |
+| `0x1670` | `BLOCK_X` | RW | threads per workgroup in x (1..128) |
+| `0x1674` | `BLOCK_Y` | RW | threads per workgroup in y (1..128) |
+| `0x1678` | `BLOCK_Z` | RW | threads per workgroup in z (1..128) |
 
 ### 3.9 GPU MCU firmware queue-scheduler window (`0x1680..0x16ac`, A2)
 
@@ -1332,7 +1352,9 @@ stall categories partition the 1,255 active cycles exactly.
   the job-level window in §3.4 (cycles, passed fragments, cleared pixels and
   clear line writes) but no per-fragment stall breakdown. The fragment
   workgroup count is `ceil(fragments/32)` and is visible in the trace.
-* The grid/kernel lifetime registers track the legacy MMIO launch path. In
+* The grid/kernel lifetime registers track the legacy MMIO launch path. For a
+  2-D/3-D host launch `PERF_LAST_GRID`/`PERF_LAST_BLOCK` report the total
+  product over the axes (for 1-D this equals the legacy value). In
   command-processor mode the workgroup trace and CU counters still work, but
   `PERF_KERNELS`/kernel ids do not advance.
 

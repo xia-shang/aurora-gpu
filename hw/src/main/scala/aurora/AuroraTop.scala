@@ -270,6 +270,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val constAddr = RegInit(0.U(32.W))
   val gridReg = RegInit(0.U(32.W))
   val blockReg = RegInit(32.U(32.W))
+  val gridXReg = RegInit(0.U(32.W))
+  val gridYReg = RegInit(1.U(32.W))
+  val gridZReg = RegInit(1.U(32.W))
+  val blockXReg = RegInit(32.U(32.W))
+  val blockYReg = RegInit(1.U(32.W))
+  val blockZReg = RegInit(1.U(32.W))
   val entryReg = RegInit(0.U(32.W))
   val fenceSeq = RegInit(0.U(32.W))
   val fenceAck = RegInit(0.U(32.W))
@@ -614,6 +620,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val launchConst = RegInit(0.U(32.W))
   val launchGrid = RegInit(0.U(32.W))
   val launchBlock = RegInit(32.U(32.W))
+  val launchGridX = RegInit(0.U(16.W))
+  val launchGridY = RegInit(1.U(16.W))
+  val launchGridZ = RegInit(1.U(16.W))
+  val launchBlockX = RegInit(32.U(10.W))
+  val launchBlockY = RegInit(1.U(10.W))
+  val launchBlockZ = RegInit(1.U(10.W))
   val launchEntry = RegInit(0.U(32.W))
 
   // ----------------------------------------------------- L2 boundary release
@@ -692,6 +704,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.CONST_ADDR.U(16.W) -> constAddr,
       HostRegs.GRID.U(16.W) -> gridReg,
       HostRegs.BLOCK.U(16.W) -> blockReg,
+      HostRegs.GRID_X.U(16.W) -> gridXReg,
+      HostRegs.GRID_Y.U(16.W) -> gridYReg,
+      HostRegs.GRID_Z.U(16.W) -> gridZReg,
+      HostRegs.BLOCK_X.U(16.W) -> blockXReg,
+      HostRegs.BLOCK_Y.U(16.W) -> blockYReg,
+      HostRegs.BLOCK_Z.U(16.W) -> blockZReg,
       HostRegs.ENTRY.U(16.W) -> entryReg,
       HostRegs.FENCE_SEQ.U(16.W) -> fenceSeq,
       HostRegs.FENCE_ACK.U(16.W) -> fenceAck,
@@ -963,8 +981,24 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.CODE_ADDR.U(16.W)) { codeAddr := io.host.wdata }
       is(HostRegs.CONST_ADDR.U(16.W)) { constAddr := io.host.wdata }
-      is(HostRegs.GRID.U(16.W)) { gridReg := io.host.wdata }
-      is(HostRegs.BLOCK.U(16.W)) { blockReg := io.host.wdata }
+      is(HostRegs.GRID.U(16.W)) {
+        gridReg := io.host.wdata
+        gridXReg := io.host.wdata
+        gridYReg := 1.U
+        gridZReg := 1.U
+      }
+      is(HostRegs.BLOCK.U(16.W)) {
+        blockReg := io.host.wdata
+        blockXReg := io.host.wdata
+        blockYReg := 1.U
+        blockZReg := 1.U
+      }
+      is(HostRegs.GRID_X.U(16.W)) { gridXReg := io.host.wdata }
+      is(HostRegs.GRID_Y.U(16.W)) { gridYReg := io.host.wdata }
+      is(HostRegs.GRID_Z.U(16.W)) { gridZReg := io.host.wdata }
+      is(HostRegs.BLOCK_X.U(16.W)) { blockXReg := io.host.wdata }
+      is(HostRegs.BLOCK_Y.U(16.W)) { blockYReg := io.host.wdata }
+      is(HostRegs.BLOCK_Z.U(16.W)) { blockZReg := io.host.wdata }
       is(HostRegs.ENTRY.U(16.W)) { entryReg := io.host.wdata }
       is(HostRegs.FENCE_SEQ.U(16.W)) { fenceSeq := io.host.wdata }
       is(HostRegs.COALESCE_CTL.U(16.W)) { coalesceEn := io.host.wdata(0) }
@@ -1306,23 +1340,48 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val hostStart = io.host.valid && io.host.write &&
     (io.host.addr === HostRegs.CONTROL.U(16.W)) && io.host.wdata(0)
   val mcuStart = mcu.io.gpuLaunch && !cpEnableSrc
+  // Host launch-geometry validation. The legacy 1-D GRID/BLOCK writes mirror
+  // into these axes, so old programs hit the same valid path; malformed 2-D or
+  // 3-D shapes latch the host fault bit instead of truncating.
+  val hostGridTotal = Wire(UInt(48.W))
+  hostGridTotal := gridXReg(15, 0) * gridYReg(15, 0) * gridZReg(15, 0)
+  val hostBlockTotal = Wire(UInt(32.W))
+  hostBlockTotal := blockXReg(9, 0) * blockYReg(9, 0) * blockZReg(9, 0)
+  val hostGridOk = gridXReg >= 1.U && gridXReg <= 65535.U &&
+    gridYReg >= 1.U && gridYReg <= 65535.U &&
+    gridZReg >= 1.U && gridZReg <= 65535.U &&
+    hostGridTotal <= "hFFFFFFFF".U
+  val hostBlockOk = blockXReg >= 1.U && blockXReg <= 128.U &&
+    blockYReg >= 1.U && blockYReg <= 128.U &&
+    blockZReg >= 1.U && blockZReg <= 128.U &&
+    hostBlockTotal >= 1.U && hostBlockTotal <= 128.U
   when(hostStart || mcuStart) {
-    running := true.B
     doneReg := false.B
-    faultReg := false.B
+    faultReg := !(hostGridOk && hostBlockOk)
     faultCode := 0.U
     nextWg := 0.U
     doneCnt := 0.U
     for (i <- 0 until c.numCU) { cuBusy(i) := false.B }
-    launchCode := codeAddr
-    launchConst := constAddr
-    launchGrid := gridReg
-    launchBlock := blockReg
-    launchEntry := entryReg
-    kernelSeq := kernelSeq + 1.U
-    perfGridStart := cycle
-    perfLastGrid := gridReg
-    perfLastBlock := blockReg(9, 0)
+    when(hostGridOk && hostBlockOk) {
+      running := true.B
+      launchCode := codeAddr
+      launchConst := constAddr
+      launchGrid := hostGridTotal(31, 0)
+      launchBlock := hostBlockTotal(31, 0)
+      launchGridX := gridXReg(15, 0)
+      launchGridY := gridYReg(15, 0)
+      launchGridZ := gridZReg(15, 0)
+      launchBlockX := blockXReg(9, 0)
+      launchBlockY := blockYReg(9, 0)
+      launchBlockZ := blockZReg(9, 0)
+      launchEntry := entryReg
+      kernelSeq := kernelSeq + 1.U
+      perfGridStart := cycle
+      perfLastGrid := hostGridTotal(31, 0)
+      perfLastBlock := hostBlockTotal(9, 0)
+    }.otherwise {
+      running := false.B
+    }
   }
 
   // ---------------------------------------------------------- launch source
@@ -1335,6 +1394,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   hostLaunch.bits.wgId := nextWg
   hostLaunch.bits.gridDim := launchGrid(15, 0)
   hostLaunch.bits.blockDim := launchBlock(9, 0)
+  hostLaunch.bits.gridX := launchGridX
+  hostLaunch.bits.gridY := launchGridY
+  hostLaunch.bits.gridZ := launchGridZ
+  hostLaunch.bits.blockX := launchBlockX
+  hostLaunch.bits.blockY := launchBlockY
+  hostLaunch.bits.blockZ := launchBlockZ
   hostLaunch.bits.entryPc := launchEntry
 
   val launchSrc = Wire(Decoupled(new KernelLaunch(c)))
@@ -1344,6 +1409,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   launchSrc.bits.wgId := Mux(cpEnableSrc, cp.io.launch.bits.wgId, hostLaunch.bits.wgId)
   launchSrc.bits.gridDim := Mux(cpEnableSrc, cp.io.launch.bits.gridDim, hostLaunch.bits.gridDim)
   launchSrc.bits.blockDim := Mux(cpEnableSrc, cp.io.launch.bits.blockDim, hostLaunch.bits.blockDim)
+  launchSrc.bits.gridX := Mux(cpEnableSrc, cp.io.launch.bits.gridX, hostLaunch.bits.gridX)
+  launchSrc.bits.gridY := Mux(cpEnableSrc, cp.io.launch.bits.gridY, hostLaunch.bits.gridY)
+  launchSrc.bits.gridZ := Mux(cpEnableSrc, cp.io.launch.bits.gridZ, hostLaunch.bits.gridZ)
+  launchSrc.bits.blockX := Mux(cpEnableSrc, cp.io.launch.bits.blockX, hostLaunch.bits.blockX)
+  launchSrc.bits.blockY := Mux(cpEnableSrc, cp.io.launch.bits.blockY, hostLaunch.bits.blockY)
+  launchSrc.bits.blockZ := Mux(cpEnableSrc, cp.io.launch.bits.blockZ, hostLaunch.bits.blockZ)
   launchSrc.bits.entryPc := Mux(cpEnableSrc, cp.io.launch.bits.entryPc, hostLaunch.bits.entryPc)
 
   // Workgroup dispatch: at most one new workgroup per cycle, lowest idle CU.

@@ -70,6 +70,8 @@ class TestHostMmioWindows(unittest.TestCase):
             "CP_PKT_PAYLOAD_DWORDS", "CP_PKT_FAULTS",
             "CP_CTX_FAULT_PKT_HDR", "CP_CTX_FAULT_PKT_OFF", "CP_PKT_END",
             "CP_COND_BASE", "CP_CTX_COND", "CP_COND_END",
+            "LAUNCH3D_BASE", "GRID_X", "GRID_Y", "GRID_Z", "BLOCK_X",
+            "BLOCK_Y", "BLOCK_Z", "LAUNCH3D_END",
             "MCU_SCHED_BASE", "MCU_SCHED_STATE", "MCU_SCHED_SUBMITS",
             "MCU_SCHED_DISPATCHES", "MCU_SCHED_COMPLETIONS",
             "MCU_SCHED_PREEMPTIONS", "MCU_SCHED_FAULTS", "MCU_SCHED_QSTATE",
@@ -190,10 +192,19 @@ class TestHostMmioWindows(unittest.TestCase):
                              f"L2 pipe window overlaps {name}")
         self.assertFalse(l2_pipe & depth_state,
                          "L2 pipe window overlaps depth state")
+        # The host-path 3-D launch shape window (0x1664..0x167b) sits between
+        # the packet conditional status and the firmware scheduler window.
+        launch3d = set(self.window("LAUNCH3D_BASE", "LAUNCH3D_END"))
+        self.assertEqual(len(launch3d), 24)  # six 32-bit registers
+        for name, block in (("CP packet", cp_pkt), ("MCU scheduler", mcu_sched),
+                            ("L2 pipe", l2_pipe), ("CP-VM", cp_vm),
+                            ("L1D", l1), ("MCU", mcu)):
+            self.assertFalse(launch3d & block,
+                             f"3-D launch window overlaps {name}")
         # The blocks sit inside the documented tail of the aperture.
         self.assertTrue(all(0x1400 <= a < 0x1700
                             for a in slices | earlyz | mcu | l1 | l1i | g77 |
-                            cp_vm | cp_pkt | mcu_sched | l2_pipe))
+                            cp_vm | cp_pkt | mcu_sched | l2_pipe | launch3d))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -308,6 +319,12 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_CP_PKT_FAULTS": "CP_PKT_FAULTS",
             "REG_CP_CTX_FAULT_PKT_HDR": "CP_CTX_FAULT_PKT_HDR",
             "REG_CP_CTX_FAULT_PKT_OFF": "CP_CTX_FAULT_PKT_OFF",
+            "REG_GRID_X": "GRID_X",
+            "REG_GRID_Y": "GRID_Y",
+            "REG_GRID_Z": "GRID_Z",
+            "REG_BLOCK_X": "BLOCK_X",
+            "REG_BLOCK_Y": "BLOCK_Y",
+            "REG_BLOCK_Z": "BLOCK_Z",
             "REG_MCU_SCHED_STATE": "MCU_SCHED_STATE",
             "REG_MCU_SCHED_SUBMITS": "MCU_SCHED_SUBMITS",
             "REG_MCU_SCHED_DISPATCHES": "MCU_SCHED_DISPATCHES",

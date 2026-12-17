@@ -716,22 +716,52 @@ class SIMTCore(c: AuroraConfig) extends Module {
   }
 
   // Special registers --------------------------------------------------------
-  def sreg(id: UInt, l: Int): UInt = MuxLookup(id, 0.U(32.W))(
-    Seq(
-      ISA.SR.LANEID.U(32.W) -> l.U(32.W),
-      ISA.SR.WARPGID.U(32.W) -> w.pad(32),
-      ISA.SR.TID_X.U(32.W) -> (w * L.U + l.U).pad(32),
-      ISA.SR.CTAID_X.U(32.W) -> launchReg.wgId,
-      ISA.SR.NTID_X.U(32.W) -> launchReg.blockDim.pad(32),
-      ISA.SR.NCTAID_X.U(32.W) -> launchReg.gridDim.pad(32),
-      ISA.SR.CLOCK_LO.U(32.W) -> io.clockCount(31, 0),
-      ISA.SR.CLOCK_HI.U(32.W) -> io.clockCount(63, 32),
-      ISA.SR.GRIDID.U(32.W) -> launchReg.wgId,
-      ISA.SR.VERTEXID.U(32.W) -> (launchReg.wgId * launchReg.blockDim + w * L.U + l.U),
-      ISA.SR.LANEMASK.U(32.W) -> activeMask,
-      ISA.SR.EXITCODE.U(32.W) -> exitCodes(w)(l)
+  // 3-D workgroup and local invocation IDs. The launch order is linear with
+  // x fastest, then y, then z, matching the reference emulator, RefBackend
+  // and CP workgroup cursor. For a legacy 1-D launch the y/z axes are 1 and
+  // these reduce to the original values (and the original cycle behavior).
+  val sregGridX = Mux(launchReg.gridX === 0.U, 1.U(32.W), launchReg.gridX.pad(32))
+  val sregGridY = Mux(launchReg.gridY === 0.U, 1.U(32.W), launchReg.gridY.pad(32))
+  val sregGridZ = Mux(launchReg.gridZ === 0.U, 1.U(32.W), launchReg.gridZ.pad(32))
+  val sregBlockX = Mux(launchReg.blockX === 0.U, 1.U(32.W), launchReg.blockX.pad(32))
+  val sregBlockY = Mux(launchReg.blockY === 0.U, 1.U(32.W), launchReg.blockY.pad(32))
+  val sregBlockZ = Mux(launchReg.blockZ === 0.U, 1.U(32.W), launchReg.blockZ.pad(32))
+  val sregWg = launchReg.wgId
+  val sregWgOverX = sregWg / sregGridX
+  val sregCtaX = sregWg % sregGridX
+  val sregCtaY = sregWgOverX % sregGridY
+  val sregCtaZ = sregWgOverX / sregGridY
+  def sreg(id: UInt, l: Int): UInt = {
+    val linTid = (w * L.U + l.U).pad(32)
+    val tidOverX = linTid / sregBlockX
+    val tidX = linTid % sregBlockX
+    val tidY = tidOverX % sregBlockY
+    val tidZ = tidOverX / sregBlockY
+    MuxLookup(id, 0.U(32.W))(
+      Seq(
+        ISA.SR.LANEID.U(32.W) -> l.U(32.W),
+        ISA.SR.WARPGID.U(32.W) -> w.pad(32),
+        ISA.SR.TID_X.U(32.W) -> tidX,
+        ISA.SR.TID_Y.U(32.W) -> tidY,
+        ISA.SR.TID_Z.U(32.W) -> tidZ,
+        ISA.SR.CTAID_X.U(32.W) -> sregCtaX,
+        ISA.SR.CTAID_Y.U(32.W) -> sregCtaY,
+        ISA.SR.CTAID_Z.U(32.W) -> sregCtaZ,
+        ISA.SR.NTID_X.U(32.W) -> sregBlockX,
+        ISA.SR.NTID_Y.U(32.W) -> sregBlockY,
+        ISA.SR.NTID_Z.U(32.W) -> sregBlockZ,
+        ISA.SR.NCTAID_X.U(32.W) -> sregGridX,
+        ISA.SR.NCTAID_Y.U(32.W) -> sregGridY,
+        ISA.SR.NCTAID_Z.U(32.W) -> sregGridZ,
+        ISA.SR.CLOCK_LO.U(32.W) -> io.clockCount(31, 0),
+        ISA.SR.CLOCK_HI.U(32.W) -> io.clockCount(63, 32),
+        ISA.SR.GRIDID.U(32.W) -> sregWg,
+        ISA.SR.VERTEXID.U(32.W) -> (launchReg.wgId * launchReg.blockDim + w * L.U + l.U),
+        ISA.SR.LANEMASK.U(32.W) -> activeMask,
+        ISA.SR.EXITCODE.U(32.W) -> exitCodes(w)(l)
+      )
     )
-  )
+  }
 
   // Execute ------------------------------------------------------------------
   val wrData = Wire(Vec(L, UInt(32.W)))
