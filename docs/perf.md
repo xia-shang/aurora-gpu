@@ -781,7 +781,7 @@ CP/L2/MCU/L1 windows and that `sim/main.cpp` mirrors every offset. These are
 event/occupancy counters, not a calibrated throughput model; the A1c RTL
 system test (`tests/run_a1c_engine_sim.py`) proves independent pending, head
 and fence progress while documenting that execution still serializes on the
-shared `DrawEngine`/raster/ROP path. In that run the evidence shows
+shared `DrawEngine`/raster/ROP path. In that run (`cycles=17871` total) the evidence shows
 `both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` with
 real triangle DRAW and vecadd completion in both submission orders.
 

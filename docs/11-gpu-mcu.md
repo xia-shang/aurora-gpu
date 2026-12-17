@@ -17,17 +17,27 @@ queue descriptor table in MCU SRAM, a firmware queue scheduler loop (doorbell ->
 highest-priority ready queue -> CP context programming -> completion/fault/
 preemption), a kernel-facing scheduler/power/boot service opcode split, and a
 host `MCU_SCHED_*` evidence window at `0x1680..0x16af`; the legacy direct-ring
-and `LAUNCH` paths remain additive and green. The gem5 overlay models the
-original host window functionally (it does not execute RV32I and does not
-model the new 0x1520/0x1680 evidence windows); the RTL firmware is the
+and `LAUNCH` paths remain additive and green. **A1c (first increment)** adds
+the kernel command-interface control ring (service mailbox `0x70..0x73`,
+16-byte control records over the same firmware queue table) with a host
+evidence window at `0x1710..0x173f`, per-queue engine-class fields and
+independent active graphics/compute queues (one active queue per engine class,
+up to four CP contexts), and precise ring-command fault/recovery semantics;
+the legacy direct-ring and A2 mailbox paths remain green. The gem5 overlay
+models the original host window functionally (it does not execute RV32I and
+does not model the newer evidence windows); the RTL firmware is the
 end-to-end implementation. See [§9](#9-build-and-verification-status).
 
-**Scope.** This is the **A2 firmware scheduler + G7 hardware multi-ring
-slice**: the CP exposes four hardware ring contexts with independent
-heads/tails/fences/IRQs/faults and the firmware now owns the queue-descriptor
-table and dispatch policy on top of them (legacy direct CP programming remains
-available while the scheduler is disabled). Production front-end work still
-missing: dedicated graphics/compute queue engines (A1c), shared CP/DMA IOMMU
+**Scope.** This is the **A1c bounded queue-engine/kernel-interface ring
+increment over the A2 firmware scheduler + G7 hardware multi-ring slice**: the
+CP exposes four hardware ring contexts with independent heads/tails/fences/
+IRQs/faults, per-context graphics/compute/shared engine classes (plus a
+cross-engine `WAIT_OTHER` fence wait), and the firmware owns the queue-
+descriptor table, independent per-engine-class dispatch and a kernel command
+control ring on top of them (legacy direct CP programming remains available
+while the scheduler is disabled). Production front-end work still missing:
+true overlapping graphics+compute execution on separate physical engines,
+shared CP/DMA IOMMU
 translation, two-stage/ATS translation, full CU state save/restore for DRAW,
 CU/raster/ROP drain on reset, host-coherent (or uncached) ring publication,
 MCU I-cache/MPU/ECC, real clock/power-domain gating (G7.4/A2 provide the
@@ -164,6 +174,30 @@ model: cycle evidence for preemption comes from the CP's
 `CP_CTX_PREEMPT_CYCLES`, and the host benchmark/test measures
 doorbell-to-completion cycles in simulation.
 
+### 3.1c A1c kernel command-interface ring evidence window (`0x1710..0x173f`)
+
+Firmware-owned, host read-only mirrors of the A1c control ring and faults.
+They live in the free tail after the CP queue-engine window (`0x16e0..0x1704`)
+and before the primitive-assembler window (`0x2000`) and are disjoint from
+all earlier blocks (checked by `tests/test_host_regs.py`). They are not part of
+`PERF_CTL.clear` and reset with MCU reset.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1710` | `KCMD_STATE` | RO | bit0 ring configured, bit1 pending (`head != tail`), bit2 fault latched, `[7:4]` active-engine mask (bit0 shared, bit1 graphics, bit2 compute), `[15:8]` active queue mask |
+| `0x1714` | `KCMD_HEAD` | RO | control ring consumer byte offset |
+| `0x1718` | `KCMD_TAIL` | RO | host-committed control ring producer tail |
+| `0x171c` | `KCMD_DOORBELLS` | RO | accepted mailbox control-ring doorbells |
+| `0x1720` | `KCMD_CMDS` | RO | control records processed |
+| `0x1724` | `KCMD_FAULTS` | RO | control-record faults latched |
+| `0x1728` | `KCMD_LAST_FAULT` | RO | `[7:0]` last fault code, `[15:8]` last processed opcode, `[23:16]` last processed queue id |
+| `0x172c` | `KCMD_FAULT_OFF` | RO | ring offset of the last faulted control record |
+| `0x1730` | `KCMD_ENGINE_ACTIVE` | RO | active queue mask per engine: `[7:0]` shared, `[15:8]` graphics, `[23:16]` compute |
+| `0x1734` | `KCMD_RING_BASE` | RO | configured control ring base low 32 bits |
+| `0x1738` | `KCMD_RING_SIZE` | RO | configured control ring size in bytes |
+| `0x173c` | `KCMD_LAST_QID` | RO | `[7:0]` last processed queue id, `[15:8]` last processed opcode |
+
+### 3.2 MCU (PicoRV32) address map
 ### 3.2 MCU (PicoRV32) address map
 
 | Range | Size | Use |
@@ -230,6 +264,7 @@ the same UMA path as every other GPU master.
 | `0x410c` | `CP_CTX_RESUME` | W1P | write bit0=1 to clear the selected context's preempt request and resume its saved cursor |
 | `0x4110` | `CP_CTX_WG_PROGRESS` | RO | selected context live/saved next workgroup index |
 | `0x4114` | `CP_CTX_SAVED_WG` | RO | selected context saved next workgroup cursor while paused |
+| `0x4118` | `CP_CTX_ENGINE` | RW | selected context queue-engine class (0 shared/legacy, 1 graphics, 2 compute; 3 reserved) |
 | `0x4120` | `SCHED_STATE` | RW | packed scheduler state mirror (`MCU_SCHED_STATE`) |
 | `0x4124` | `SCHED_SUBMITS` | RW | queue doorbell count mirror |
 | `0x4128` | `SCHED_DISPATCHES` | RW | queue dispatch count mirror |
@@ -242,6 +277,18 @@ the same UMA path as every other GPU master.
 | `0x4144` | `SCHED_LAST_FAULT` | RW | last faulted queue/CP fault code mirror |
 | `0x4148` | `SCHED_PREEMPT_INFO` | RW | last preempted queue/saved WG/status mirror |
 | `0x414c` | `SCHED_PREEMPT_CYCLES` | RW | last preempt drain cycles mirror |
+| `0x4150` | `KCMD_STATE` | RW | kernel command ring packed state mirror (`KCMD_STATE`) |
+| `0x4154` | `KCMD_HEAD` | RW | control ring consumer offset mirror |
+| `0x4158` | `KCMD_TAIL` | RW | control ring producer tail mirror |
+| `0x415c` | `KCMD_DOORBELLS` | RW | accepted doorbell count mirror |
+| `0x4160` | `KCMD_CMDS` | RW | processed control record count mirror |
+| `0x4164` | `KCMD_FAULTS` | RW | control-record fault count mirror |
+| `0x4168` | `KCMD_LAST_FAULT` | RW | last fault/opcode/queue mirror |
+| `0x416c` | `KCMD_FAULT_OFF` | RW | faulted record offset mirror |
+| `0x4170` | `KCMD_ENGINE_ACTIVE` | RW | active queue masks per engine mirror |
+| `0x4174` | `KCMD_RING_BASE` | RW | configured control ring base low mirror |
+| `0x4178` | `KCMD_RING_SIZE` | RW | configured control ring size mirror |
+| `0x417c` | `KCMD_LAST_QID` | RW | last processed queue id/opcode mirror |
 
 The `CP_CTX_SEL` default is 0, so firmware that never writes it keeps the
 pre-G7 single-ring view: all `CP_RING_*`/`CP_FENCE_*`/`CP_STATUS`/`CP_FAULT`
@@ -336,6 +383,10 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x52` | `PWR_IRQ_MODE` | bit0 | new mailbox IRQ/poll mode (alias of `IRQ_MODE`) |
 | `0x60` | `SVC_BOOT_INFO` | 0 | boot/version/update word (alias of `BOOT_INFO`) |
 | `0x61` | `SVC_UPDATE_CHECK` | GPU address of an 8-word image header | update validation verdict (alias of `UPDATE_CHECK`) |
+| `0x70` | `KCMD_RING_CTL` | GPU address of a 4-word control-ring descriptor (base_lo/base_hi/size/tail) | 0, or `KCMD_ERR_RING`/`KCMD_ERR_ADDR` with status 1 |
+| `0x71` | `KCMD_DOORBELL` | new control ring producer tail (16-byte aligned, within head+size) | committed tail, or `KCMD_ERR_RING` with status 1 |
+| `0x72` | `KCMD_CLEAR_FAULT` | 0 | 0; clears the latched control-record fault so the repaired head record is retried |
+| `0x73` | `KCMD_QUERY` | field selector 0..7 | packed state / head / tail / doorbells / cmds / faults / last-fault / fault offset |
 
 The A2 service split gives scheduling (`0x40..0x47`), power/idle + mailbox
 IRQ (`0x50..0x52`) and boot/update (`0x60..0x61`) disjoint opcode spaces. The
@@ -528,10 +579,17 @@ status 1 with a nonzero error code and leaves the table unchanged.
 | 9 | owner/process tag `[7:0]` (software metadata) |
 | 10/11 | per-context `satp[31:0]` / `satp[63:32]` (root PPN, MODE/ASID) |
 | 12 | per-context VMID tag `[7:0]` |
+| 13 | queue-engine class `[1:0]` (A1c: 0 shared/legacy, 1 graphics, 2 compute; 3 rejected with `QERR_ENGINE=10`) |
 
 Queue states are `EMPTY 0`, `CONFIGURED 1`, `READY 2`, `RUNNING 3`,
 `PAUSED 4`, `DONE 5` and `FAULT 6`. `SCHED_CONFIG` stores the descriptor in
 `CONFIGURED`; `SCHED_DOORBELL` arms it to `READY` and increments submits.
+A1c validation adds `QERR_ENGINE=10` for an invalid engine class and
+`QERR_VM=11` for translation enabled with a `satp` MODE other than Sv39 (8);
+the engine/enable fields are mirrored in `SCHED_QUERY` field 0 at status bits
+`[30:29]` (engine) and bit 31 (enabled). The firmware tracks a per-queue
+`enabled` flag (config/reset set it to 1; the kernel control ring can clear or
+set it) and only dispatches enabled READY queues.
 
 When `SCHED_MODE.enable` is set, the scheduler loop:
 
@@ -542,12 +600,20 @@ When `SCHED_MODE.enable` is set, the scheduler loop:
 2. on a pause, stores the CP saved next-workgroup cursor, preempt status and
    drain cycles, marks the queue `PAUSED`, keeps its CP context reserved and
    increments preemptions;
-3. if no queue is `RUNNING`, picks the highest-priority `READY` queue (ties
-   round-robin from the last dispatched queue), allocates a free CP context,
-   resets/programs it from the descriptor (`base/size/tail/fence`, priority,
-   IRQ mask, packet mode, page-table record) and enables it. A resumed queue
+3. for each engine class that has no `RUNNING` queue, picks the highest-
+   priority enabled `READY` queue of that class (ties round-robin from the
+   last dispatched queue), allocates a free CP context, resets/programs it
+   from the descriptor (`base/size/tail/fence`, priority, IRQ mask, packet
+   mode, engine class, page-table record) and enables it. A resumed queue
    keeps its CP context and clears the CP preempt request without resetting
-   head/fence/page-table state.
+   head/fence/page-table state. One shared/legacy-class queue and one graphics
+   plus one compute queue can therefore be active on distinct CP contexts in
+   the same scheduler pass (up to four CP contexts); the CP still serializes
+   actual command execution on its shared datapath with fair per-class
+   alternation, so this is independent pending/head/fence progress rather than
+   overlapping execution. `sched_tick` monitors every `RUNNING` queue each
+   pass and dispatches newly runnable queues without waiting for an unrelated
+   class to finish.
 
 `SCHED_PREEMPT(q)` sets the selected CP context's `CP_CTX_PREEMPT` bit; for a
 compute DISPATCH the CP stops at the next workgroup boundary using the
@@ -560,7 +626,10 @@ contexts are untouched. The current scheduler enforces one firmware-dispatched
 running queue at a time (a paused queue may hold another CP context while
 another queue runs); strict CP priority is also programmed per context but
 firmware selection is the scheduling policy. There is no time-slicing or
-quantum timer in this increment.
+quantum timer in this increment. The kernel command interface ring described
+in §4.10 uses the same queue table and validation path; it is an additive
+control path, not a privilege boundary (the owner token is functional
+metadata and all firmware executes on the same MCU).
 
 Legacy `CTX_CONFIG`/`DOORBELL`/`FENCE_WAIT`/`LAUNCH` and the four software
 contexts continue to work while the scheduler is disabled (the boot default);
@@ -583,6 +652,66 @@ gating. Boot/update service exposes the same header/magic/length/additive
 checksum validation as before; it rejects a tampered header but provides no
 signature verification, A/B slots, rollback counter or authenticated boot
 chain. No cryptographic strength is claimed.
+
+### 4.10 A1c kernel command-interface ring (firmware-owned control queue)
+
+The service mailbox space `0x70..0x73` configures and rings a dedicated
+kernel command interface ring in GPU memory. This is a control queue handled
+by the firmware main loop (polling, like the rest of the firmware), not an
+MMIO register bank and not a hardware protection boundary.
+
+Ring configuration (`KCMD_RING_CTL`, mailbox `0x70`) reads four words from GPU
+memory: `base_lo`, `base_hi`, `size` and `tail`. `base_lo` is 64-byte aligned
+and non-zero, `base_hi` must be zero (the firmware reads the ring through its
+256 MiB aperture), `size` is a power of two in `64..0x1000000` and
+`base_lo + size` must stay inside the aperture, and the initial 16-byte-aligned
+tail must be `<= size`. Reconfiguring resets the consumer head to zero and
+clears the fault latch/evidence but keeps the free-running doorbell/command/
+fault counters. `KCMD_DOORBELL` (`0x71`) commits a new 16-byte-aligned tail
+with `0 <= tail - head <= size` and increments `KCMD_DOORBELLS`. The firmware
+processes up to eight records per main-loop turn whenever the ring is
+configured, not faulted and `head != tail`.
+
+Each record is 16 bytes (four little-endian dwords): word0 is
+`opcode[15:0] | flags[31:16]` where `flags[7:0]` is the caller owner token and
+`flags[15:8]` is reserved zero; word1 is `arg0`; words 2/3 are the low/high
+halves of a 64-bit payload.
+
+| Opcode | Name | `arg0` | Payload | Action |
+|---|---|---|---|---|
+| 0 | `NOP` | ignored | ignored | Retire |
+| 1 | `QUEUE_CONFIG` | 0 | 32-bit GPU address of a 16-word hardware queue descriptor | Validate/apply via the same path as `SCHED_CONFIG` (including engine class/VM checks); caller owner must equal descriptor owner word 9 before applying |
+| 2 | `QUEUE_ENABLE` | queue id | — | Set the queue's enabled flag (rejected when EMPTY/FAULT) |
+| 3 | `QUEUE_DISABLE` | queue id | — | Clear the enabled flag (rejected while RUNNING/PAUSED) |
+| 4 | `QUEUE_DOORBELL` | queue id | new tail (low 32 bits; high must be 0) | Validate enabled/state/alignment/size and arm the queue `READY`, incrementing submits |
+| 5 | `QUEUE_PREEMPT` | queue id | — | Request CP workgroup-boundary preemption for a RUNNING queue's CP context |
+| 6 | `QUEUE_RESET` | queue id | — | Disable/reset only that queue's CP context and clear its queue record/enabled flag; other queues/contexts are untouched |
+| 7 | `QUEUE_QUERY` | queue id | optional 32-bit GPU output address (0 = no write) | Write the packed queue status word to GPU memory (state `[3:0]`, CP context `[7:4]`, engine `[9:8]`, priority `[11:10]`, packet `[12]`, PT `[13]`, enabled `[14]`, resume-pending `[15]`, fault code `[23:16]`, dispatch sequence `[31:24]`) |
+
+Every control record with a queue argument checks the caller owner token
+against the queue's owner tag (mismatch faults `KCMD_ERR_PERM`). Malformed
+records latch a precise fault and leave the ring head unchanged:
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | `KCMD_ERR_NONE` | no error |
+| 1 | `KCMD_ERR_CMD` | unknown opcode, reserved flag bits, or malformed operation/descriptor |
+| 2 | `KCMD_ERR_QID` | queue id outside `0..7` |
+| 3 | `KCMD_ERR_ENGINE` | invalid queue-engine class (3) |
+| 4 | `KCMD_ERR_RING` | invalid ring geometry/alignment/size/tail/overlap or control-ring doorbell overrun |
+| 5 | `KCMD_ERR_VM` | translation enabled with a non-Sv39 `satp` MODE |
+| 6 | `KCMD_ERR_PERM` | owner-token mismatch |
+| 7 | `KCMD_ERR_STATE` | operation illegal in the queue's current state |
+| 8 | `KCMD_ERR_ADDR` | descriptor/output address out of aperture/alignment constraints |
+
+The fault latch records the code, opcode, queue id and ring offset in
+`KCMD_LAST_FAULT`/`KCMD_FAULT_OFF` and increments `KCMD_FAULTS`. The host
+repairs the record/descriptor, sends `KCMD_CLEAR_FAULT` (`0x72`) and the
+firmware retries the same head record; `KCMD_QUERY` (`0x73`) returns packed
+state, head, tail, doorbell count, command count, fault count, last-fault or
+fault offset for fields 0..7. The legacy direct CSR context programming,
+`CTX_CONFIG`/`DOORBELL`/`LAUNCH`, and A2 `SCHED_*` mailbox commands remain
+available; the kernel ring is an additive control path.
 
 ## 5. Boot flow
 
@@ -642,6 +771,13 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   disjoint scheduler/power/boot mailbox opcode split with host evidence
   mirrors at `0x1680..0x16ac`. Queue submission executes real vecadd and
   multi-workgroup compute grids through the CP with exact outputs.
+- A1c kernel command-interface ring and dedicated engine scheduling:
+  four-word ring configuration/control records with owner checks, precise
+  faults and recovery, positive enable/disable/doorbell/query/reset/preempt
+  operations over the queue table, independent graphics and compute queue
+  dispatch to distinct CP contexts, and real vecadd/TIMESTAMP/FENCE
+  completion; CP engine classes, cross-engine `WAIT_OTHER` and the A1c CP +
+  KCMD evidence windows are covered by the A1c RTL system test.
 - Firmware-built `DISPATCH` submission: the host supplies a small launch spec;
   the firmware writes the ring header/descriptor through the aperture,
   programs the CP, rings the doorbell and waits for launch+fence. The
@@ -681,12 +817,17 @@ without touching another context.
   the MCU aperture PASID isolation, but the CP still fetches rings and
   descriptors by physical address and has no VMID/PASID field, so contexts
   remain a scheduling foundation, not a security boundary for CP traffic.
-- **A2 scheduler is priority-based and one-running-at-a-time.** The firmware
-  owns eight queue descriptors and allocates four CP contexts, but this
-  increment has no time-slicing/quantum timer, no per-engine graphics/compute
-  queue split (A1c), no indirect packet buffers, and no firmware packet
-  builder. Queue descriptors and the evidence window are functional-model
-  state in MCU SRAM; they are lost on MCU reset unless the host reloads the
+- **A2/A1c scheduler is priority-based with one running queue per engine
+  class.** The firmware owns eight queue descriptors, allocates four CP
+  contexts and now supports a graphics/compute/shared class per queue with one
+  active firmware queue per class; the CP serializes one command at a time on
+  its shared execution datapath (fair alternation, independent heads/fences,
+  no overlapping execution claim). Still missing: time-slicing/quantum timer,
+  true concurrent graphics+compute execution on separate physical engines,
+  indirect command buffers inside packets, a firmware packet builder/encoder,
+  and kernel-ring doorbells via a hardware doorbell register rather than the
+  mailbox. Queue descriptors and evidence windows are functional-model state
+  in MCU SRAM; they are lost on MCU reset unless the host reloads the
   firmware/descriptors.
 - **Launch spec is deliberately small.** `MCU_CMD_LAUNCH` takes one x-dimension
   grid/block pair (no 2-D/3-D dispatch, no shared-memory size, no priority)
@@ -741,30 +882,35 @@ without touching another context.
 | `sim/main.cpp` | `--gpu-fw`, `--mcu-test`, `FW` script command |
 | `tests/run_gpu_mcu_sim.py` | Verilator end-to-end MCU runner; asserts every stage |
 | `tests/programs/sched_grid.s` | A2 scheduler preemption two-grid compute kernel |
+| `tests/run_a1c_engine_sim.py` | A1c dedicated graphics/compute engine + kernel-ring RTL system test |
 | `tests/iommu/` | standalone device-IOMMU Verilator TB + differential runner |
 | `tests/test_iommu_model.py` | independent Python model of the PASID table and translation |
 | `thirdparty/aurora-gem5/` | functional MCU model + `mcu-mailbox` smoke test |
 
 ## 9. Build and verification status
 
-Verified in this worktree (branch `feature/sched`, based on master `14a84b5`)
+Verified in this worktree (branch `feature/a1c`, based on master `6a24f39`)
 with the serial, memory-capped build flow:
 
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 11,080 B (16 KiB limit) |
-| Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass, block ABI check OK |
-| Verilator model (`SKIP_RTL=1 scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 289.7 s Verilator walltime (8-compile job); see [08-build.md](08-build.md) for the `-O0` default |
-| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 120 named stages, **165,556 cycles** |
-| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 120 stages |
-| Targeted CTest rows (`preempt_rtl`, `cp_vm_rtl`, `packet_ring_rtl`, `mcu_fw_rtl`) | pass (full RTL rows; `mcu_fw_rtl` runs the 120-stage test) |
+| RV32I firmware build (`scripts/build_gpu_fw.sh`, `-Os`) | pass, `gpu_fw.bin` = 13,207 B (16 KiB limit) |
+| Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass, block ABI check OK (`L2 132`, `GpuMcu 215`, `CP 356`, `ROP 94`, `CU 167` ports) |
+| Verilator model (`SKIP_RTL=1 scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 426.7 s Verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 139 named stages, **408,735 cycles** |
+| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 139 stages |
+| Targeted CTest rows (`preempt_rtl`, `cp_vm_rtl`, `packet_ring_rtl`, `a1c_engines_rtl`, `mcu_fw_rtl`) | pass (full RTL rows; `mcu_fw_rtl` runs the 139-stage test) |
+| Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl' -j4`) | 39 pass + `cts_deqp_api` skip (40 tests) |
+| Python suite (`PYTHONPATH=sw python3 -m unittest discover -s tests`) | 520 tests, 5 skipped, OK |
+| CP benches (`tests/cp/run.sh`, `run_ctx.sh`, `run_preempt.sh`, `run_vm.sh`, `run_pkt.sh`) | all PASS; A1c adds phases 12–14 to `cp_ctx_tb` (1,681 cycles) |
+| A1c engine RTL (`tests/run_a1c_engine_sim.py` / CTest `a1c_engines_rtl`) | **PASS** 50.35 s: real triangle DRAW + vecadd on dedicated graphics/compute engines in both submission orders, cross-engine `WAIT_OTHER`, preempt/reset isolation, wrong-engine `0x55`/reserved `0x56`, legacy shared ring; `both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass |
 | SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | historical G7/A1a measurements retained: `--mmu` 198,946 cycles, default 10,697, `--ring` 12,004, `--ring-multi` 231,565, `--triangle32` 108,530 |
-| gem5 functional MCU model | not rebuilt/run; new scheduler evidence window and service opcodes are RTL/firmware only. The RTL test above is the end-to-end reference. |
+| gem5 functional MCU model | not rebuilt/run; the new queue-engine and kernel command ring evidence windows/opcodes are RTL/firmware only. The RTL test above is the end-to-end reference. |
 
-The 120 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
+The 139 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
 bitmap, live status, remapped/read-only IOVA reads, contained fault
 code/address, clear), the G7 two-context group (`ctx1`
 config/doorbell/fence/head/timestamp, `ctx-count`/`ctx-state`, `ctx0`
@@ -783,6 +929,17 @@ group, and the G7.4 groups:
   `-wake-doorbell-count`, `-disabled`, `-final-counters`;
 - safe boot: `mcu-boot-info`, `mcu-update-bad` (bad magic rejected),
   `mcu-update-good` (length/checksum accepted) and `mcu-update-status`;
+- A1c kernel command-interface ring: `mcu-kcmd-config`,
+  `mcu-kcmd-bad-ring-cfg`, `mcu-kcmd-bad-doorbell`, `mcu-kcmd-doorbell`,
+  `mcu-kcmd-ring-drain`, `mcu-kcmd-queues-ready`, `mcu-kcmd-parallel-done`,
+  `mcu-kcmd-parallel-output`, `mcu-kcmd-bad-engine`, `mcu-kcmd-fault-recovery`,
+  `mcu-kcmd-bad-ring`, `mcu-kcmd-bad-vm`, `mcu-kcmd-bad-perm`,
+  `mcu-kcmd-enable-ops`, `mcu-kcmd-query-status`, `mcu-kcmd-reset`,
+  `mcu-kcmd-preempt-running`, `mcu-kcmd-preempt-paused`, `mcu-kcmd-preempt-reset`
+  (control-ring configure/doorbell/drain, engine-class queue config with real
+  vecadd/TIMESTAMP/FENCE, precise `KCMD_ERR_ENGINE/RING/VM/PERM` faults and
+  repair/clear-fault recovery, enable/disable/query/reset/preempt ops and
+  legacy direct-ring regression);
 - A2 queue scheduler: `mcu-sched-init`, `mcu-sched-bad-desc` (validation
   reject), `mcu-sched-q0/q1-config` + `-doorbell`, `mcu-sched-ready`,
   `mcu-sched-priority-enable`/`-done`/`-order` (priority-3 queue dispatched
@@ -806,7 +963,7 @@ The priority/dispatch launch executes 32 threads of the `vecadd` kernel
 (`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`); the preempt stage uses
 `tests/programs/sched_grid.s` (64-WG grid A at `0x10000`, 16-WG grid B at
 `0x18000`) and checks all 2560 output words. The wall time is dominated by the
-`-O0` Verilator model for the 165,556-cycle run, not by the firmware.
+`-O0` Verilator model for the 408,735-cycle run, not by the firmware.
 
 ### 9.1 Defects found by the end-to-end test
 

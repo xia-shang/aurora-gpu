@@ -232,6 +232,10 @@ static constexpr uint32_t MCU_CMD_PWR_STATUS = 0x51;
 static constexpr uint32_t MCU_CMD_PWR_IRQ_MODE = 0x52;
 static constexpr uint32_t MCU_CMD_SVC_BOOT_INFO = 0x60;
 static constexpr uint32_t MCU_CMD_SVC_UPDATE_CHECK = 0x61;
+static constexpr uint32_t MCU_CMD_KCMD_RING_CTL = 0x70;
+static constexpr uint32_t MCU_CMD_KCMD_DOORBELL = 0x71;
+static constexpr uint32_t MCU_CMD_KCMD_CLEAR_FAULT = 0x72;
+static constexpr uint32_t MCU_CMD_KCMD_QUERY = 0x73;
 
 static constexpr uint32_t MCU_QUEUE_DESC_RING_BASE_LO = 0;
 static constexpr uint32_t MCU_QUEUE_DESC_RING_BASE_HI = 1;
@@ -246,8 +250,33 @@ static constexpr uint32_t MCU_QUEUE_DESC_OWNER = 9;
 static constexpr uint32_t MCU_QUEUE_DESC_PT_SATP_LO = 10;
 static constexpr uint32_t MCU_QUEUE_DESC_PT_SATP_HI = 11;
 static constexpr uint32_t MCU_QUEUE_DESC_PT_VMID = 12;
+static constexpr uint32_t MCU_QUEUE_DESC_ENGINE = 13;
 static constexpr uint32_t MCU_QUEUE_FLAG_PACKET = 0x1;
 static constexpr uint32_t MCU_QUEUE_FLAG_PT_ENABLE = 0x2;
+static constexpr uint32_t MCU_QUEUE_ENGINE_SHARED = 0;
+static constexpr uint32_t MCU_QUEUE_ENGINE_GRAPHICS = 1;
+static constexpr uint32_t MCU_QUEUE_ENGINE_COMPUTE = 2;
+static constexpr uint32_t KCMD_RING_CTL_BASE_LO = 0;
+static constexpr uint32_t KCMD_RING_CTL_BASE_HI = 1;
+static constexpr uint32_t KCMD_RING_CTL_SIZE = 2;
+static constexpr uint32_t KCMD_RING_CTL_TAIL = 3;
+static constexpr uint32_t KCMD_OP_NOP = 0;
+static constexpr uint32_t KCMD_OP_QUEUE_CONFIG = 1;
+static constexpr uint32_t KCMD_OP_QUEUE_ENABLE = 2;
+static constexpr uint32_t KCMD_OP_QUEUE_DISABLE = 3;
+static constexpr uint32_t KCMD_OP_QUEUE_DOORBELL = 4;
+static constexpr uint32_t KCMD_OP_QUEUE_PREEMPT = 5;
+static constexpr uint32_t KCMD_OP_QUEUE_RESET = 6;
+static constexpr uint32_t KCMD_OP_QUEUE_QUERY = 7;
+static constexpr uint32_t KCMD_ERR_NONE = 0;
+static constexpr uint32_t KCMD_ERR_CMD = 1;
+static constexpr uint32_t KCMD_ERR_QID = 2;
+static constexpr uint32_t KCMD_ERR_ENGINE = 3;
+static constexpr uint32_t KCMD_ERR_RING = 4;
+static constexpr uint32_t KCMD_ERR_VM = 5;
+static constexpr uint32_t KCMD_ERR_PERM = 6;
+static constexpr uint32_t KCMD_ERR_STATE = 7;
+static constexpr uint32_t KCMD_ERR_ADDR = 8;
 static constexpr uint32_t MCU_QUEUE_EMPTY = 0;
 static constexpr uint32_t MCU_QUEUE_CONFIGURED = 1;
 static constexpr uint32_t MCU_QUEUE_READY = 2;
@@ -365,6 +394,30 @@ static constexpr uint16_t REG_CP_PKT_FAULTS = 0x1654;
 static constexpr uint16_t REG_CP_CTX_FAULT_PKT_HDR = 0x1658;
 static constexpr uint16_t REG_CP_CTX_FAULT_PKT_OFF = 0x165c;
 static constexpr uint16_t REG_CP_CTX_COND = 0x1660;
+// A1c dedicated queue-engine class + evidence and kernel command ring mirrors.
+static constexpr uint16_t REG_CP_CTX_ENGINE = 0x1668;
+static constexpr uint16_t REG_CP_ENG_STATE = 0x16e0;
+static constexpr uint16_t REG_CP_ENG_GFX_RETIRED = 0x16e4;
+static constexpr uint16_t REG_CP_ENG_CMP_RETIRED = 0x16e8;
+static constexpr uint16_t REG_CP_ENG_GFX_PENDING_CYCLES = 0x16ec;
+static constexpr uint16_t REG_CP_ENG_CMP_PENDING_CYCLES = 0x16f0;
+static constexpr uint16_t REG_CP_ENG_BOTH_PENDING_CYCLES = 0x16f4;
+static constexpr uint16_t REG_CP_ENG_SWITCHES = 0x16f8;
+static constexpr uint16_t REG_CP_ENG_SERIAL_CYCLES = 0x16fc;
+static constexpr uint16_t REG_CP_ENG_GFX_FAULTS = 0x1700;
+static constexpr uint16_t REG_CP_ENG_CMP_FAULTS = 0x1704;
+static constexpr uint16_t REG_KCMD_STATE = 0x1710;
+static constexpr uint16_t REG_KCMD_HEAD = 0x1714;
+static constexpr uint16_t REG_KCMD_TAIL = 0x1718;
+static constexpr uint16_t REG_KCMD_DOORBELLS = 0x171c;
+static constexpr uint16_t REG_KCMD_CMDS = 0x1720;
+static constexpr uint16_t REG_KCMD_FAULTS = 0x1724;
+static constexpr uint16_t REG_KCMD_LAST_FAULT = 0x1728;
+static constexpr uint16_t REG_KCMD_FAULT_OFF = 0x172c;
+static constexpr uint16_t REG_KCMD_ENGINE_ACTIVE = 0x1730;
+static constexpr uint16_t REG_KCMD_RING_BASE = 0x1734;
+static constexpr uint16_t REG_KCMD_RING_SIZE = 0x1738;
+static constexpr uint16_t REG_KCMD_LAST_QID = 0x173c;
 static constexpr uint16_t REG_PERF_I_REQS = 0x0290;
 static constexpr uint16_t REG_PERF_I_HITS = 0x0294;
 static constexpr uint16_t REG_PERF_I_MEM_REQS = 0x0298;
@@ -768,11 +821,19 @@ static void put_timestamp_fence_ring(uint32_t ring, uint32_t dst, uint32_t fence
   put_word(ring + 0x1c, 0);
 }
 
+static void put_kcmd_ring_ctl(uint32_t addr, uint32_t base, uint32_t size,
+                              uint32_t tail) {
+  put_word(addr + 4 * KCMD_RING_CTL_BASE_LO, base);
+  put_word(addr + 4 * KCMD_RING_CTL_BASE_HI, 0);
+  put_word(addr + 4 * KCMD_RING_CTL_SIZE, size);
+  put_word(addr + 4 * KCMD_RING_CTL_TAIL, tail);
+}
+
 static void put_queue_desc(uint32_t addr, uint32_t qid, uint32_t ring_base,
                            uint32_t size, uint32_t tail, uint32_t fence,
                            uint32_t priority, uint32_t flags, uint32_t owner,
                            uint32_t satp_lo = 0, uint32_t satp_hi = 0,
-                           uint32_t vmid = 0) {
+                           uint32_t vmid = 0, uint32_t engine = 0) {
   put_word(addr + 4 * MCU_QUEUE_DESC_RING_BASE_LO, ring_base);
   put_word(addr + 4 * MCU_QUEUE_DESC_RING_BASE_HI, 0);
   put_word(addr + 4 * MCU_QUEUE_DESC_RING_SIZE, size);
@@ -786,6 +847,15 @@ static void put_queue_desc(uint32_t addr, uint32_t qid, uint32_t ring_base,
   put_word(addr + 4 * MCU_QUEUE_DESC_PT_SATP_LO, satp_lo);
   put_word(addr + 4 * MCU_QUEUE_DESC_PT_SATP_HI, satp_hi);
   put_word(addr + 4 * MCU_QUEUE_DESC_PT_VMID, vmid);
+  put_word(addr + 4 * MCU_QUEUE_DESC_ENGINE, engine);
+}
+
+static void put_kcmd_record(uint32_t ring, uint32_t off, uint32_t opcode,
+                            uint32_t owner, uint32_t arg0, uint64_t payload) {
+  put_word(ring + off + 0x0, (opcode & 0xffffu) | ((owner & 0xffu) << 16));
+  put_word(ring + off + 0x4, arg0);
+  put_word(ring + off + 0x8, (uint32_t)(payload & 0xffffffffu));
+  put_word(ring + off + 0xc, (uint32_t)((payload >> 32) & 0xffffffffu));
 }
 
 static bool sched_query_cmd(uint32_t qid, uint32_t field, uint32_t *out,
@@ -1625,6 +1695,303 @@ static bool run_mcu_test() {
                     (host_read(REG_MCU_SCHED_STATE) & 1u) == 0u &&
                     (host_read(REG_MCU_SCHED_QSTATE) & 0xffu) == 0u,
                 v, host_read(REG_MCU_SCHED_QSTATE));
+
+  // ------------------------------------ A1c kernel command-interface ring
+  // A control ring configured through the kernel service mailbox (0x70..0x73)
+  // drives engine/queue/ring operations on the firmware-owned hardware queue
+  // table: graphics and compute engine classes are dispatched independently,
+  // queue state changes are observed through the scheduler and KCMD windows,
+  // and malformed records (bad engine/ring/VM/permission) latch precise fault
+  // evidence without advancing the head. Fault recovery repairs the record in
+  // place and clears the latch. Preempt/reset act on the compute engine while
+  // other queues/engines keep their state.
+  const uint32_t KCTL = 0x5C00u;
+  const uint32_t KCFG = 0x5A00u;
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 && v == 0u;
+  // Stage graphics queue 3 (TIMESTAMP+FENCE) and compute queue 4 (real vecadd
+  // DISPATCH+FENCE) plus their descriptors, zero the output/timestamp, and
+  // stage the control-ring configuration + four control records.
+  stage_begin();
+  for (int i = 0; i < 32; i++) put_word(0x1200u + 4u * (uint32_t)i, 0u);
+  put_word(0x1320u, 0u);
+  put_word(0x1324u, 0u);
+  put_dispatch_desc(0x5100u, 0u, 0u, 1u, 32u);
+  put_dispatch_fence_ring(0x6100u, 0x5100u, 0x302u);
+  // Graphics queue 3 carries 11 NOPs + TIMESTAMP + FENCE (0xd0 bytes) so it
+  // remains pending while the compute queue is armed/enabled: both engine
+  // classes then have runnable work in overlapping CP cycles.
+  for (int i = 0; i < 11; i++) {
+    put_word(0x6000u + 0x10u * (uint32_t)i + 0x0u, 0u);
+    put_word(0x6000u + 0x10u * (uint32_t)i + 0x4u, 0u);
+    put_word(0x6000u + 0x10u * (uint32_t)i + 0x8u, 0u);
+    put_word(0x6000u + 0x10u * (uint32_t)i + 0xcu, 0u);
+  }
+  put_timestamp_fence_ring(0x6000u + 0xb0u, 0x1320u, 0x301u);
+  put_queue_desc(0x5400u, 3u, 0x6000u, 0x100u, 0xd0u, 0x301u,
+                 2u, 0u, 0x33u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_GRAPHICS);
+  put_queue_desc(0x5440u, 4u, 0x6100u, 0x100u, 0x20u, 0x302u,
+                 2u, 0u, 0x44u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_COMPUTE);
+  put_kcmd_ring_ctl(KCFG, KCTL, 0x100u, 0x0u);
+  put_kcmd_ring_ctl(0x5A40u, KCTL, 0x30u, 0x0u);  // bad size (negative)
+  put_kcmd_record(KCTL, 0x00u, KCMD_OP_QUEUE_CONFIG, 0x33u, 0u, 0x5400u);
+  put_kcmd_record(KCTL, 0x10u, KCMD_OP_QUEUE_CONFIG, 0x44u, 0u, 0x5440u);
+  put_kcmd_record(KCTL, 0x20u, KCMD_OP_QUEUE_DOORBELL, 0x33u, 3u, 0xd0u);
+  put_kcmd_record(KCTL, 0x30u, KCMD_OP_QUEUE_DOORBELL, 0x44u, 4u, 0x20u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_KCMD_RING_CTL, KCFG, &v, &st) &&
+         report("mcu-kcmd-config",
+                st == 0 && v == 0u &&
+                    (host_read(REG_KCMD_STATE) & 1u) == 1u &&
+                    host_read(REG_KCMD_HEAD) == 0u &&
+                    host_read(REG_KCMD_TAIL) == 0u &&
+                    host_read(REG_KCMD_RING_BASE) == KCTL &&
+                    host_read(REG_KCMD_RING_SIZE) == 0x100u,
+                host_read(REG_KCMD_STATE), v);
+  all &= mcu_cmd(MCU_CMD_KCMD_RING_CTL, 0x5A40u, &v, &st) &&
+         report("mcu-kcmd-bad-ring-cfg",
+                st == 1u && v == KCMD_ERR_RING &&
+                    host_read(REG_KCMD_RING_SIZE) == 0x100u,
+                v, st);
+  all &= mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x200u, &v, &st) &&
+         report("mcu-kcmd-bad-doorbell",
+                st == 1u && v == KCMD_ERR_RING &&
+                    host_read(REG_KCMD_TAIL) == 0u,
+                v, st);
+  all &= mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x40u, &v, &st) &&
+         report("mcu-kcmd-doorbell",
+                st == 0 && v == 0x40u &&
+                    host_read(REG_KCMD_TAIL) == 0x40u &&
+                    host_read(REG_KCMD_DOORBELLS) >= 1u,
+                v, st);
+  all &= mcu_wait(REG_KCMD_HEAD, 0xffffffffu, 0x40u, 1000000u,
+                  "kernel ring records drained");
+  all &= report("mcu-kcmd-ring-drain",
+                host_read(REG_KCMD_HEAD) == 0x40u &&
+                    (host_read(REG_KCMD_STATE) & 0x6u) == 0u &&
+                    host_read(REG_KCMD_FAULTS) == 0u &&
+                    host_read(REG_KCMD_CMDS) == 4u &&
+                    (host_read(REG_KCMD_LAST_QID) & 0xffu) == 4u &&
+                    ((host_read(REG_KCMD_LAST_QID) >> 8) & 0xffu) ==
+                        KCMD_OP_QUEUE_DOORBELL,
+                host_read(REG_KCMD_STATE), host_read(REG_KCMD_CMDS));
+  uint32_t q3st = 0, q4st = 0;
+  all &= sched_query_cmd(3u, MCU_QUEUE_QUERY_STATUS, &q3st, &st) &&
+         sched_query_cmd(4u, MCU_QUEUE_QUERY_STATUS, &q4st, &st) &&
+         report("mcu-kcmd-queues-ready",
+                (q3st & 0xfu) == MCU_QUEUE_READY &&
+                    (q4st & 0xfu) == MCU_QUEUE_READY &&
+                    ((q3st >> 29) & 3u) == MCU_QUEUE_ENGINE_GRAPHICS &&
+                    ((q4st >> 29) & 3u) == MCU_QUEUE_ENGINE_COMPUTE &&
+                    host_read(REG_MCU_SCHED_SUBMITS) == 2u,
+                q3st, q4st);
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xff000u, 0x55000u, 1000000u,
+                  "kernel ring graphics+compute queues done");
+  all &= report("mcu-kcmd-parallel-done",
+                (host_read(REG_MCU_SCHED_QSTATE) & 0xff000u) == 0x55000u &&
+                    host_read(REG_MCU_SCHED_DISPATCHES) == 2u &&
+                    host_read(REG_MCU_SCHED_COMPLETIONS) == 2u &&
+                    host_read(REG_MCU_SCHED_FAULTS) == 0u &&
+                    (host_read(REG_MCU_SCHED_ORDER) & 0xffu) == 0x34u &&
+                    host_read(REG_CP_ENG_GFX_RETIRED) > 0u &&
+                    host_read(REG_CP_ENG_CMP_RETIRED) > 0u &&
+                    host_read(REG_CP_ENG_BOTH_PENDING_CYCLES) > 0u &&
+                    host_read(REG_CP_ENG_SWITCHES) > 0u,
+                host_read(REG_MCU_SCHED_ORDER),
+                host_read(REG_CP_ENG_BOTH_PENDING_CYCLES));
+  uint32_t f3 = 0, f4 = 0;
+  all &= sched_query_cmd(3u, MCU_QUEUE_QUERY_FENCE_LO, &f3, &st) &&
+         sched_query_cmd(4u, MCU_QUEUE_QUERY_FENCE_LO, &f4, &st);
+  bool kcmd_out_ok = true;
+  for (int i = 0; i < 32; i++)
+    if (get_word(0x1200u + 4u * (uint32_t)i) != 100u + 2u * (uint32_t)i)
+      kcmd_out_ok = false;
+  all &= report("mcu-kcmd-parallel-output",
+                kcmd_out_ok && f3 == 0x301u && f4 == 0x302u &&
+                    get_word(0x1320u) != 0u,
+                get_word(0x1200u), get_word(0x1320u));
+
+  // Negative matrix on a second control ring pass working on queue 5. Each
+  // malformed record leaves head unchanged and latches the precise fault.
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 && v == 0u;
+  stage_begin();
+  put_kcmd_ring_ctl(KCFG, KCTL, 0x100u, 0x0u);
+  put_queue_desc(0x5480u, 5u, 0x6200u, 0x100u, 0x20u, 0x305u,
+                 1u, 0u, 0x55u, 0u, 0u, 0u, 3u);  // invalid engine 3
+  put_kcmd_record(KCTL, 0x00u, KCMD_OP_QUEUE_CONFIG, 0x55u, 0u, 0x5480u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_KCMD_RING_CTL, KCFG, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x10u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_KCMD_STATE, 0x4u, 0x4u, 1000000u,
+                  "kernel ring bad-engine fault");
+  all &= report("mcu-kcmd-bad-engine",
+                (host_read(REG_KCMD_STATE) & 0x4u) != 0u &&
+                    host_read(REG_KCMD_HEAD) == 0u &&
+                    (host_read(REG_KCMD_LAST_FAULT) & 0xffu) ==
+                        KCMD_ERR_ENGINE &&
+                    ((host_read(REG_KCMD_LAST_FAULT) >> 8) & 0xffu) ==
+                        KCMD_OP_QUEUE_CONFIG &&
+                    host_read(REG_KCMD_FAULT_OFF) == 0u &&
+                    host_read(REG_KCMD_FAULTS) == 1u,
+                host_read(REG_KCMD_LAST_FAULT), host_read(REG_KCMD_HEAD));
+  // Repair the descriptor engine to graphics and clear the fault latch; the
+  // firmware retries the same record and advances the head exactly 16 bytes.
+  put_word(0x5480u + 4u * MCU_QUEUE_DESC_ENGINE, MCU_QUEUE_ENGINE_GRAPHICS);
+  all &= mcu_cmd(MCU_CMD_KCMD_CLEAR_FAULT, 0u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x10u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_KCMD_HEAD, 0xffffffffu, 0x10u, 1000000u,
+                  "kernel ring fault recovery head");
+  all &= sched_query_cmd(5u, MCU_QUEUE_QUERY_STATUS, &q3st, &st) &&
+         report("mcu-kcmd-fault-recovery",
+                host_read(REG_KCMD_HEAD) == 0x10u &&
+                    (host_read(REG_KCMD_STATE) & 0x4u) == 0u &&
+                    (q3st & 0xfu) == MCU_QUEUE_CONFIGURED &&
+                    ((q3st >> 29) & 3u) == MCU_QUEUE_ENGINE_GRAPHICS,
+                q3st, host_read(REG_KCMD_HEAD));
+
+  // Invalid ring geometry (size 0x30) faults KCMD_ERR_RING at head 0.
+  stage_begin();
+  put_kcmd_ring_ctl(KCFG, KCTL, 0x100u, 0x0u);
+  put_queue_desc(0x5480u, 5u, 0x6200u, 0x30u, 0x20u, 0x305u,
+                 1u, 0u, 0x55u, 0u, 0u, 0u, 0u);
+  put_kcmd_record(KCTL, 0x00u, KCMD_OP_QUEUE_CONFIG, 0x55u, 0u, 0x5480u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_KCMD_RING_CTL, KCFG, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x10u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_KCMD_STATE, 0x4u, 0x4u, 1000000u,
+                  "kernel ring bad-ring fault");
+  all &= report("mcu-kcmd-bad-ring",
+                (host_read(REG_KCMD_LAST_FAULT) & 0xffu) == KCMD_ERR_RING &&
+                    host_read(REG_KCMD_HEAD) == 0u &&
+                    host_read(REG_KCMD_FAULT_OFF) == 0u,
+                host_read(REG_KCMD_LAST_FAULT), host_read(REG_KCMD_HEAD));
+
+  // Invalid VM descriptor: translation enabled with a non-Sv39 satp MODE.
+  stage_begin();
+  put_kcmd_ring_ctl(KCFG, KCTL, 0x100u, 0x0u);
+  put_queue_desc(0x5480u, 5u, 0x6200u, 0x100u, 0x20u, 0x305u,
+                 1u, MCU_QUEUE_FLAG_PT_ENABLE, 0x55u, 0u, 0u, 0u,
+                 MCU_QUEUE_ENGINE_COMPUTE);
+  put_kcmd_record(KCTL, 0x00u, KCMD_OP_QUEUE_CONFIG, 0x55u, 0u, 0x5480u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_KCMD_RING_CTL, KCFG, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x10u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_KCMD_STATE, 0x4u, 0x4u, 1000000u,
+                  "kernel ring bad-vm fault");
+  all &= report("mcu-kcmd-bad-vm",
+                (host_read(REG_KCMD_LAST_FAULT) & 0xffu) == KCMD_ERR_VM &&
+                    host_read(REG_KCMD_HEAD) == 0u,
+                host_read(REG_KCMD_LAST_FAULT), host_read(REG_KCMD_HEAD));
+
+  // Permission/ownership: valid config owned by 0x55 retires at head 0x10;
+  // the following doorbell with a different owner token faults KCMD_ERR_PERM.
+  stage_begin();
+  put_kcmd_ring_ctl(KCFG, KCTL, 0x100u, 0x0u);
+  put_queue_desc(0x5480u, 5u, 0x6200u, 0x100u, 0x20u, 0x305u,
+                 1u, 0u, 0x55u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_GRAPHICS);
+  put_kcmd_record(KCTL, 0x00u, KCMD_OP_QUEUE_CONFIG, 0x55u, 0u, 0x5480u);
+  put_kcmd_record(KCTL, 0x10u, KCMD_OP_QUEUE_DOORBELL, 0x66u, 5u, 0x20u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_KCMD_RING_CTL, KCFG, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x20u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_KCMD_STATE, 0x4u, 0x4u, 1000000u,
+                  "kernel ring permission fault");
+  all &= report("mcu-kcmd-bad-perm",
+                (host_read(REG_KCMD_LAST_FAULT) & 0xffu) == KCMD_ERR_PERM &&
+                    ((host_read(REG_KCMD_LAST_FAULT) >> 8) & 0xffu) ==
+                        KCMD_OP_QUEUE_DOORBELL &&
+                    ((host_read(REG_KCMD_LAST_FAULT) >> 16) & 0xffu) == 5u &&
+                    host_read(REG_KCMD_HEAD) == 0x10u &&
+                    host_read(REG_KCMD_FAULT_OFF) == 0x10u,
+                host_read(REG_KCMD_LAST_FAULT), host_read(REG_KCMD_HEAD));
+
+  // Positive enable/disable/doorbell/query sequence on the configured queue 5.
+  stage_begin();
+  put_kcmd_ring_ctl(KCFG, KCTL, 0x100u, 0x0u);
+  put_kcmd_record(KCTL, 0x00u, KCMD_OP_QUEUE_DISABLE, 0x55u, 5u, 0u);
+  put_kcmd_record(KCTL, 0x10u, KCMD_OP_QUEUE_ENABLE, 0x55u, 5u, 0u);
+  put_kcmd_record(KCTL, 0x20u, KCMD_OP_QUEUE_DOORBELL, 0x55u, 5u, 0x20u);
+  put_kcmd_record(KCTL, 0x30u, KCMD_OP_QUEUE_QUERY, 0x55u, 5u, 0x1340u);
+  put_word(0x1340u, 0u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_KCMD_RING_CTL, KCFG, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x40u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_KCMD_HEAD, 0xffffffffu, 0x40u, 1000000u,
+                  "kernel ring control ops drained");
+  uint32_t q5word = 0;
+  all &= mcu_cmd(MCU_CMD_MEM_READ, 0x1340u, &q5word, &st) && st == 0 &&
+         report("mcu-kcmd-enable-ops",
+                host_read(REG_KCMD_HEAD) == 0x40u &&
+                    (host_read(REG_KCMD_STATE) & 0x4u) == 0u,
+                host_read(REG_KCMD_STATE), host_read(REG_KCMD_HEAD));
+  all &= report("mcu-kcmd-query-status",
+                (q5word & 0x4f0fu) ==
+                    (MCU_QUEUE_READY | (MCU_QUEUE_ENGINE_GRAPHICS << 8) |
+                     (1u << 10) | (1u << 14)) &&
+                    ((q5word >> 4) & 0xfu) == 0xfu,
+                q5word, host_read(REG_KCMD_HEAD));
+
+  // Kernel-ring reset of queue 5 clears only that queue record.
+  stage_begin();
+  put_kcmd_ring_ctl(KCFG, KCTL, 0x100u, 0x0u);
+  put_kcmd_record(KCTL, 0x00u, KCMD_OP_QUEUE_RESET, 0x55u, 5u, 0u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_KCMD_RING_CTL, KCFG, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x10u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_KCMD_HEAD, 0xffffffffu, 0x10u, 1000000u,
+                  "kernel ring reset record drained");
+  all &= sched_query_cmd(5u, MCU_QUEUE_QUERY_STATUS, &q3st, &st) &&
+         report("mcu-kcmd-reset",
+                (q3st & 0xfu) == MCU_QUEUE_EMPTY &&
+                    (host_read(REG_MCU_SCHED_QSTATE) & 0x00f00000u) == 0u,
+                q3st, host_read(REG_MCU_SCHED_QSTATE));
+
+  // Kernel-ring PREEMPT/RESET of a long compute grid on the compute engine:
+  // the queue pauses at a workgroup boundary, then the kernel ring resets
+  // that queue while the paused record is isolated from the rest of the table.
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 && v == 0u;
+  stage_begin();
+  put_dispatch_desc(0x6500u, 0x8000u, 0u, 512u, 32u);
+  put_dispatch_fence_ring(0x6400u, 0x6500u, 0x306u);
+  put_queue_desc(0x6480u, 6u, 0x6400u, 0x100u, 0x20u, 0x306u,
+                 3u, 0u, 0x66u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_COMPUTE);
+  put_kcmd_ring_ctl(KCFG, KCTL, 0x100u, 0x0u);
+  put_kcmd_record(KCTL, 0x00u, KCMD_OP_QUEUE_CONFIG, 0x66u, 0u, 0x6480u);
+  put_kcmd_record(KCTL, 0x10u, KCMD_OP_QUEUE_DOORBELL, 0x66u, 6u, 0x20u);
+  put_kcmd_record(KCTL, 0x20u, KCMD_OP_QUEUE_PREEMPT, 0x66u, 6u, 0u);
+  put_kcmd_record(KCTL, 0x30u, KCMD_OP_QUEUE_RESET, 0x66u, 6u, 0u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_KCMD_RING_CTL, KCFG, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x20u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_KCMD_HEAD, 0xffffffffu, 0x20u, 1000000u,
+                  "kernel ring compute queue armed");
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  q4st = 0;
+  for (int i = 0; i < 200 && (q4st & 0xfu) != MCU_QUEUE_RUNNING; i++)
+    all &= sched_query_cmd(6u, MCU_QUEUE_QUERY_STATUS, &q4st, &st);
+  const bool kpre_run = (q4st & 0xfu) == MCU_QUEUE_RUNNING;
+  all &= report("mcu-kcmd-preempt-running", kpre_run, q4st, 0);
+  all &= mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x30u, &v, &st) && st == 0;
+  q4st = 0;
+  for (int i = 0; i < 200 && (q4st & 0xfu) != MCU_QUEUE_PAUSED; i++)
+    all &= sched_query_cmd(6u, MCU_QUEUE_QUERY_STATUS, &q4st, &st);
+  all &= report("mcu-kcmd-preempt-paused",
+                (q4st & 0xfu) == MCU_QUEUE_PAUSED &&
+                    host_read(REG_KCMD_HEAD) == 0x30u &&
+                    (host_read(REG_KCMD_LAST_QID) & 0xffu) == 6u &&
+                    host_read(REG_MCU_SCHED_PREEMPTIONS) >= 1u,
+                q4st, host_read(REG_KCMD_HEAD));
+  all &= mcu_cmd(MCU_CMD_KCMD_DOORBELL, 0x40u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_KCMD_HEAD, 0xffffffffu, 0x40u, 1000000u,
+                  "kernel ring pause record reset drained");
+  all &= sched_query_cmd(6u, MCU_QUEUE_QUERY_STATUS, &q4st, &st) &&
+         report("mcu-kcmd-preempt-reset",
+                (q4st & 0xfu) == MCU_QUEUE_EMPTY &&
+                    host_read(REG_KCMD_FAULTS) == 4u,
+                q4st, host_read(REG_KCMD_HEAD));
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_RESET, 3u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_RESET, 4u, &v, &st) && st == 0;
 
   // --- service split: isolated power/idle and boot/update opcode spaces.
   all &= mcu_cmd(MCU_CMD_PWR_CTL, 0x0101u, &v, &st) &&

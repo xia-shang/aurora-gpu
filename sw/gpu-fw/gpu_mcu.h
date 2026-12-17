@@ -103,6 +103,7 @@
 #define MCU_REG_CP_CTX_RESUME            0x10cu /* W1P clear selected ctx preempt */
 #define MCU_REG_CP_CTX_WG_PROGRESS       0x110u /* RO selected ctx WG progress */
 #define MCU_REG_CP_CTX_SAVED_WG          0x114u /* RO selected ctx saved WG */
+#define MCU_REG_CP_CTX_ENGINE            0x118u /* RW selected ctx engine class */
 #define MCU_REG_SCHED_STATE              0x120u /* RW packed scheduler state */
 #define MCU_REG_SCHED_SUBMITS            0x124u
 #define MCU_REG_SCHED_DISPATCHES         0x128u
@@ -115,6 +116,19 @@
 #define MCU_REG_SCHED_LAST_FAULT         0x144u
 #define MCU_REG_SCHED_PREEMPT_INFO       0x148u
 #define MCU_REG_SCHED_PREEMPT_CYCLES     0x14cu
+/* A1c kernel command-interface ring evidence mirrors. */
+#define MCU_REG_KCMD_STATE               0x150u
+#define MCU_REG_KCMD_HEAD                0x154u
+#define MCU_REG_KCMD_TAIL                0x158u
+#define MCU_REG_KCMD_DOORBELLS           0x15cu
+#define MCU_REG_KCMD_CMDS                0x160u
+#define MCU_REG_KCMD_FAULTS              0x164u
+#define MCU_REG_KCMD_LAST_FAULT          0x168u
+#define MCU_REG_KCMD_FAULT_OFF           0x16cu
+#define MCU_REG_KCMD_ENGINE_ACTIVE       0x170u
+#define MCU_REG_KCMD_RING_BASE           0x174u
+#define MCU_REG_KCMD_RING_SIZE           0x178u
+#define MCU_REG_KCMD_LAST_QID            0x17cu
 
 /* Host-visible MCU window (AuroraTop BAR0, host map). */
 #define MCU_HOST_CTL            0x02c0u
@@ -166,6 +180,22 @@
 #define MCU_HOST_SCHED_PREEMPT_INFO 0x16a8u
 #define MCU_HOST_SCHED_PREEMPT_CYCLES 0x16acu
 #define MCU_HOST_SCHED_END          0x16b0u
+
+/* A1c kernel command-interface ring evidence window (0x1710..0x173f). */
+#define KCMD_HOST_BASE              0x1710u
+#define KCMD_HOST_STATE             0x1710u
+#define KCMD_HOST_HEAD              0x1714u
+#define KCMD_HOST_TAIL              0x1718u
+#define KCMD_HOST_DOORBELLS         0x171cu
+#define KCMD_HOST_CMDS              0x1720u
+#define KCMD_HOST_FAULTS            0x1724u
+#define KCMD_HOST_LAST_FAULT        0x1728u
+#define KCMD_HOST_FAULT_OFF         0x172cu
+#define KCMD_HOST_ENGINE_ACTIVE     0x1730u
+#define KCMD_HOST_RING_BASE         0x1734u
+#define KCMD_HOST_RING_SIZE         0x1738u
+#define KCMD_HOST_LAST_QID          0x173cu
+#define KCMD_HOST_END               0x1740u
 
 /* Host MCU_STATUS bits. */
 #define MCU_STATUS_ENABLED      0x00000001u
@@ -226,6 +256,12 @@
 #define MCU_CMD_SVC_BOOT_INFO    0x60u /* arg = 0; boot/update word */
 #define MCU_CMD_SVC_UPDATE_CHECK 0x61u /* arg = 8-word image header; validate */
 
+/* A1c kernel command-interface ring service space (0x70..0x7f). */
+#define MCU_CMD_KCMD_RING_CTL    0x70u /* arg = 4-word ring config descriptor */
+#define MCU_CMD_KCMD_DOORBELL    0x71u /* arg = new producer tail bytes */
+#define MCU_CMD_KCMD_CLEAR_FAULT 0x72u /* clear latched ring-command fault */
+#define MCU_CMD_KCMD_QUERY       0x73u /* arg = field selector (0..7) */
+
 /* Firmware-owned hardware queue descriptor table (MCU SRAM). */
 #define MCU_SCHED_QUEUES        8u
 #define MCU_QUEUE_DESC_WORDS    16u
@@ -242,8 +278,40 @@
 #define MCU_QUEUE_DESC_PT_SATP_LO   10u
 #define MCU_QUEUE_DESC_PT_SATP_HI   11u
 #define MCU_QUEUE_DESC_PT_VMID      12u
+#define MCU_QUEUE_DESC_ENGINE       13u
 #define MCU_QUEUE_FLAG_PACKET       0x1u
 #define MCU_QUEUE_FLAG_PT_ENABLE    0x2u
+/* Queue-engine classes (word 13 bits[1:0]). */
+#define MCU_QUEUE_ENGINE_SHARED     0u
+#define MCU_QUEUE_ENGINE_GRAPHICS   1u
+#define MCU_QUEUE_ENGINE_COMPUTE    2u
+/* Kernel command-interface ring config descriptor (4 words in GPU memory). */
+#define KCMD_RING_CTL_WORDS         4u
+#define KCMD_RING_CTL_BASE_LO       0u
+#define KCMD_RING_CTL_BASE_HI       1u
+#define KCMD_RING_CTL_SIZE          2u
+#define KCMD_RING_CTL_TAIL          3u
+/* Kernel command-interface ring record (16 bytes): w0 opcode[15:0] |
+ * flags[31:16] (flags[7:0] caller owner token, flags[15:8] reserved zero),
+ * w1 arg0, w2/w3 little-endian u64 payload. */
+#define KCMD_OP_NOP                 0u
+#define KCMD_OP_QUEUE_CONFIG        1u
+#define KCMD_OP_QUEUE_ENABLE        2u
+#define KCMD_OP_QUEUE_DISABLE       3u
+#define KCMD_OP_QUEUE_DOORBELL      4u
+#define KCMD_OP_QUEUE_PREEMPT       5u
+#define KCMD_OP_QUEUE_RESET         6u
+#define KCMD_OP_QUEUE_QUERY         7u
+/* Kernel ring command fault codes (KCMD_FAULT / LAST_FAULT low byte). */
+#define KCMD_ERR_NONE               0u
+#define KCMD_ERR_CMD                1u
+#define KCMD_ERR_QID                2u
+#define KCMD_ERR_ENGINE             3u
+#define KCMD_ERR_RING               4u
+#define KCMD_ERR_VM                 5u
+#define KCMD_ERR_PERM               6u
+#define KCMD_ERR_STATE              7u
+#define KCMD_ERR_ADDR               8u
 
 /* Queue states (4 bits in MCU_SCHED_QSTATE and SCHED_QUERY field 0). */
 #define MCU_QUEUE_EMPTY       0u

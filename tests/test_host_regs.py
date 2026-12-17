@@ -81,6 +81,17 @@ class TestHostMmioWindows(unittest.TestCase):
             "L2_PIPE_RESP_COUNT", "L2_PIPE_INFLIGHT_CYCLES",
             "L2_PIPE_CONFLICT_STALLS", "L2_PIPE_DEPTH_STALLS",
             "L2_PIPE_END",
+            "CP_CTX_ENGINE", "CP_ENG_BASE", "CP_ENG_STATE",
+            "CP_ENG_GFX_RETIRED", "CP_ENG_CMP_RETIRED",
+            "CP_ENG_GFX_PENDING_CYCLES", "CP_ENG_CMP_PENDING_CYCLES",
+            "CP_ENG_BOTH_PENDING_CYCLES", "CP_ENG_SWITCHES",
+            "CP_ENG_SERIAL_CYCLES", "CP_ENG_GFX_FAULTS",
+            "CP_ENG_CMP_FAULTS", "CP_ENG_END",
+            "KCMD_BASE", "KCMD_STATE", "KCMD_HEAD", "KCMD_TAIL",
+            "KCMD_DOORBELLS", "KCMD_CMDS", "KCMD_FAULTS",
+            "KCMD_LAST_FAULT", "KCMD_FAULT_OFF", "KCMD_ENGINE_ACTIVE",
+            "KCMD_RING_BASE", "KCMD_RING_SIZE", "KCMD_LAST_QID",
+            "KCMD_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -190,10 +201,36 @@ class TestHostMmioWindows(unittest.TestCase):
                              f"L2 pipe window overlaps {name}")
         self.assertFalse(l2_pipe & depth_state,
                          "L2 pipe window overlaps depth state")
+        # A1c CP queue-engine and kernel command ring evidence windows sit in
+        # the free tail after the A3b pipelined-L2 window and are disjoint from
+        # every earlier block.
+        cp_eng = set(self.window("CP_ENG_BASE", "CP_ENG_END"))
+        self.assertEqual(len(cp_eng), 40)  # ten 32-bit registers
+        kcmd = set(self.window("KCMD_BASE", "KCMD_END"))
+        self.assertEqual(len(kcmd), 48)  # twelve 32-bit registers
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm),
+                            ("CP packet", cp_pkt),
+                            ("MCU scheduler", mcu_sched),
+                            ("L2 pipe", l2_pipe)):
+            self.assertFalse(cp_eng & block,
+                             f"CP engine window overlaps {name}")
+            self.assertFalse(kcmd & block,
+                             f"kernel command ring window overlaps {name}")
+        self.assertFalse(cp_eng & kcmd,
+                         "CP engine window overlaps the kernel command ring")
+        for name, block in (("CP engine", cp_eng), ("kernel ring", kcmd)):
+            self.assertFalse(block & depth_state,
+                             f"{name} window overlaps depth state")
+        self.assertEqual(self.regs["CP_CTX_ENGINE"] & 3, 0)
+        self.assertNotIn(self.regs["CP_CTX_ENGINE"], cp_eng | kcmd)
         # The blocks sit inside the documented tail of the aperture.
-        self.assertTrue(all(0x1400 <= a < 0x1700
+        self.assertTrue(all(0x1400 <= a < 0x1740
                             for a in slices | earlyz | mcu | l1 | l1i | g77 |
-                            cp_vm | cp_pkt | mcu_sched | l2_pipe))
+                            cp_vm | cp_pkt | mcu_sched | l2_pipe |
+                            cp_eng | kcmd))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -328,6 +365,29 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_L2_PIPE_INFLIGHT_CYCLES": "L2_PIPE_INFLIGHT_CYCLES",
             "REG_L2_PIPE_CONFLICT_STALLS": "L2_PIPE_CONFLICT_STALLS",
             "REG_L2_PIPE_DEPTH_STALLS": "L2_PIPE_DEPTH_STALLS",
+            "REG_CP_CTX_ENGINE": "CP_CTX_ENGINE",
+            "REG_CP_ENG_STATE": "CP_ENG_STATE",
+            "REG_CP_ENG_GFX_RETIRED": "CP_ENG_GFX_RETIRED",
+            "REG_CP_ENG_CMP_RETIRED": "CP_ENG_CMP_RETIRED",
+            "REG_CP_ENG_GFX_PENDING_CYCLES": "CP_ENG_GFX_PENDING_CYCLES",
+            "REG_CP_ENG_CMP_PENDING_CYCLES": "CP_ENG_CMP_PENDING_CYCLES",
+            "REG_CP_ENG_BOTH_PENDING_CYCLES": "CP_ENG_BOTH_PENDING_CYCLES",
+            "REG_CP_ENG_SWITCHES": "CP_ENG_SWITCHES",
+            "REG_CP_ENG_SERIAL_CYCLES": "CP_ENG_SERIAL_CYCLES",
+            "REG_CP_ENG_GFX_FAULTS": "CP_ENG_GFX_FAULTS",
+            "REG_CP_ENG_CMP_FAULTS": "CP_ENG_CMP_FAULTS",
+            "REG_KCMD_STATE": "KCMD_STATE",
+            "REG_KCMD_HEAD": "KCMD_HEAD",
+            "REG_KCMD_TAIL": "KCMD_TAIL",
+            "REG_KCMD_DOORBELLS": "KCMD_DOORBELLS",
+            "REG_KCMD_CMDS": "KCMD_CMDS",
+            "REG_KCMD_FAULTS": "KCMD_FAULTS",
+            "REG_KCMD_LAST_FAULT": "KCMD_LAST_FAULT",
+            "REG_KCMD_FAULT_OFF": "KCMD_FAULT_OFF",
+            "REG_KCMD_ENGINE_ACTIVE": "KCMD_ENGINE_ACTIVE",
+            "REG_KCMD_RING_BASE": "KCMD_RING_BASE",
+            "REG_KCMD_RING_SIZE": "KCMD_RING_SIZE",
+            "REG_KCMD_LAST_QID": "KCMD_LAST_QID",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(
