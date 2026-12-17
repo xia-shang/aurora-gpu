@@ -36,6 +36,9 @@ GRAD_SRC = os.path.join(ROOT, "tests/programs/tex_grad.s")
 ANISO_SRC = os.path.join(ROOT, "tests/programs/tex_aniso.s")
 DREF_SRC = os.path.join(ROOT, "tests/programs/tex_dref.s")
 NONUNIF_SRC = os.path.join(ROOT, "tests/programs/tex_nonuniform.s")
+ARRAY_SRC = os.path.join(ROOT, "tests/programs/tex_array.s")
+ARRAY_BASIC_SRC = os.path.join(ROOT, "tests/programs/tex_array_basic.s")
+ARRAY_DREF_SRC = os.path.join(ROOT, "tests/programs/tex_array_dref.s")
 DESC_IMAGE = 0x1000       # descriptor address in the flat image
 DESC_BANK = 0x900         # rb value (const+0x900)
 CONST_RTL = 0x700         # --const so 0x700 + 0x900 == DESC_IMAGE
@@ -113,11 +116,14 @@ def build_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
 def put_desc(image: bytearray, bank: bytearray, *, filt: int, wu: int, wv: int,
              width: int = 8, height: int = 8, pitch: int = 32,
              fmt: int = 0, mip_count: int = 0, mip_stride: int = 0,
-             flags: int = 0, base: int = TEX_ADDR,
+             flags: int = 0, base: int = TEX_ADDR, layer_count: int = 0,
              desc_image: int = DESC_IMAGE, desc_bank: int = DESC_BANK) -> None:
+    # Low 16 bits of MIP_COUNT hold the mip count; high 16 bits hold the
+    # additive array layer count (1..64 when flag bit 7 is set).
+    mip_word = (mip_count & 0xFFFF) | ((layer_count & 0xFFFF) << 16)
     d = bytearray(48)
     struct.pack_into("<QIIIIIIIIII", d, 0, base, width, height, pitch, filt,
-                     wu, wv, fmt, mip_count, mip_stride, flags)
+                     wu, wv, fmt, mip_word, mip_stride, flags)
     image[desc_image:desc_image + 48] = d
     bank[desc_bank:desc_bank + 48] = d
 
@@ -190,6 +196,135 @@ def build_dref_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
         struct.pack_into("<I", image, REF_ADDR + i * 4, f32_bits(ref))
     struct.pack_into("<I", image, REF_ADDR + 6 * 4, 0x7FC00000)  # NaN ref
     fill_depth(image)
+    bank = bytearray(0x10000)
+    struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+    struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+    struct.pack_into("<I", bank, 0x20, 32 * 1024)
+    return prog, bytes(image), bank
+
+
+ARRAY_TEX = 0x3000
+ARRAY_INT = 0x4000
+ARRAY_DEPTH = 0x4400
+ARRAY_BC = 0x4800
+ARRAY_ASTC = 0x4A00
+LAYER_F = 0x1600
+LAYER_I = 0x1680
+ARRAY_REF = 0x1700
+DX_ADDR = 0x1400
+DY_ADDR = 0x1500
+
+
+def array_layer_stride(width: int, height: int, pitch: int, mips: int,
+                       bpp: int = 4) -> int:
+    total = 0
+    for i in range(mips):
+        w = max(1, width >> i)
+        h = max(1, height >> i)
+        p = pitch if i == 0 else w * bpp
+        total += p * h
+    return total
+
+
+def build_array_data():
+    prog = assembler.assemble_file(ARRAY_SRC)
+    image = bytearray(prog.image())
+    if len(image) < 0x5000:
+        image.extend(b"\0" * (0x5000 - len(image)))
+    # 8x8 RGBA8, 3 mips, 4 layers at ARRAY_TEX; every layer/mip distinct.
+    stride = array_layer_stride(8, 8, 32, 3)
+    levels = [(8, 8, 32), (4, 4, 16), (2, 2, 8)]
+    for layer in range(4):
+        off = 0
+        for mip, (w, h, pitch) in enumerate(levels):
+            base = ARRAY_TEX + layer * stride + off
+            for y in range(h):
+                for x in range(w):
+                    put_rgba(image, base, pitch, x, y,
+                             20 + layer * 53 + mip * 17 + x * 7 + y * 3,
+                             210 - layer * 31 - mip * 9 - x * 5 + y * 11,
+                             40 + layer * 19 + mip * 23 + x * 13 + y * 2,
+                             255 - layer * 20 - mip * 10)
+            off += pitch * h
+    uvs = [(-0.25, 0.3), (1.25, 0.5), (0.4, -0.2), (0.5, 1.2),
+           (0.31, 0.67), (0.62, 0.29), (0.17, 0.53), (0.83, 0.11),
+           (0.44, 0.72), (0.55, 0.39), (0.28, 0.81), (0.71, 0.24),
+           (0.05, 0.95), (0.95, 0.05), (0.5, 0.5), (0.33, 0.66)] * 2
+    for i, (u, v) in enumerate(uvs[:32]):
+        struct.pack_into("<II", image, UV_ADDR + i * 8, f32_bits(u),
+                         f32_bits(v))
+    for i in range(32):
+        x = (i * 3) % 8
+        y = (i * 5) % 8
+        struct.pack_into("<ii", image, XY_ADDR + i * 8, x, y)
+    lods = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 0.25, 1.75] * 4
+    for i, lod in enumerate(lods[:32]):
+        struct.pack_into("<I", image, LOD_ADDR + i * 4, f32_bits(lod))
+    layer_f = [0.0, 1.0, 2.0, 3.0, 0.49, 0.5, 1.5, 2.5,
+               -0.5, 0.75, 1.49, 2.51, 3.49, 1.0, 2.0, 0.0] * 2
+    for i, l in enumerate(layer_f[:32]):
+        struct.pack_into("<I", image, LAYER_F + i * 4, f32_bits(l))
+        struct.pack_into("<i", image, LAYER_I + i * 4, i % 4)
+    # Gradients whose texel-space rho selects LOD 0/0.5/1/1.5/2/2.5/3.
+    mags = [0.0625, 0.125, 0.1875, 0.25, 0.375, 0.5, 0.75, 1.0]
+    for i in range(32):
+        struct.pack_into("<II", image, DX_ADDR + i * 8,
+                         f32_bits(mags[i % 8]), f32_bits(0.0))
+        struct.pack_into("<II", image, DY_ADDR + i * 8,
+                         f32_bits(0.0), f32_bits(mags[(i + 3) % 8]))
+    # Integer RGBA8 arrays: 4x4, one mip, 3 layers per format at ARRAY_INT.
+    for fmt, base in ((2, ARRAY_INT), (3, ARRAY_INT + 0x100)):
+        for layer in range(3):
+            lb = base + layer * 64
+            for y in range(4):
+                for x in range(4):
+                    put_rgba(image, lb, 16, x, y,
+                             10 + layer * 70 + x * 11,
+                             200 - layer * 40 - y * 9,
+                             30 + x * 30 + layer * 5,
+                             250 - layer * 20 - y * 3)
+    # R8 depth array: 4x4, 2 layers at ARRAY_DEPTH (16 bytes/layer).
+    for layer in range(2):
+        lb = ARRAY_DEPTH + layer * 16
+        for y in range(4):
+            for x in range(4):
+                v = (10 + x * 40 + y * 80) if layer == 0 else \
+                    (230 - x * 40 - y * 80)
+                image[lb + y * 4 + x] = v & 0xFF
+    refs = [0.0, 0.05, 0.2, 0.4, 0.6, 0.8, 1.0, 0.333] * 4
+    for i, ref in enumerate(refs[:32]):
+        struct.pack_into("<I", image, ARRAY_REF + i * 4, f32_bits(ref))
+    # BC1 array: 8x8, 2 layers (32 bytes each) at ARRAY_BC.
+    for layer in range(2):
+        blk = bc1_block(0xF800 if layer == 0 else 0x001F,
+                        0x07FF if layer == 0 else 0xFFE0,
+                        0xE4E4E4E4 if layer == 0 else 0x9C9C9C9C)
+        for by in range(2):
+            for bx in range(2):
+                off = ARRAY_BC + layer * 32 + by * 16 + bx * 8
+                image[off:off + 8] = blk
+    # ASTC 4x4 void-extent array: 2 layers of 16 bytes at ARRAY_ASTC.
+    for layer in range(2):
+        r, g, b, a = (0x30, 0x60, 0x90, 0xFF) if layer == 0 else \
+                     (0xC0, 0x90, 0x60, 0x80)
+        block = (0x1FC | (1 << 10) | (1 << 11) | (0x1FFF << 12) |
+                 (0x1FFF << 25) | (0x1FFF << 38) | (0x1FFF << 51) |
+                 ((r * 0x101) << 64) | ((g * 0x101) << 80) |
+                 ((b * 0x101) << 96) | ((a * 0x101) << 112))
+        image[ARRAY_ASTC + layer * 16:ARRAY_ASTC + layer * 16 + 16] = \
+            block.to_bytes(16, "little")
+    bank = bytearray(0x10000)
+    struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+    struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+    struct.pack_into("<I", bank, 0x20, 32 * 1024)
+    return prog, bytes(image), bank
+
+
+def make_array_files(src: str) -> tuple[assembler.AssembledProgram, bytes, bytearray]:
+    prog = assembler.assemble_file(src)
+    image = bytearray(prog.image())
+    if len(image) < 0x5000:
+        image.extend(b"\0" * (0x5000 - len(image)))
     bank = bytearray(0x10000)
     struct.pack_into("<III", bank, 0x00, 1, 1, 1)
     struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
@@ -1028,7 +1163,7 @@ def main() -> int:
               base=DEPTH_BASES[14], flags=(1 << 6) | (1 << 4))),
         ("TEX.GRAD reserved descriptor flags",
          dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
-              flags=0x80)),
+              flags=1 << 27)),
     ]:
         image = bytearray(abase_image)
         bank = bytearray(abase_bank)
@@ -1193,7 +1328,7 @@ def main() -> int:
         ("ASTC unaligned row pitch", dict(filt=0, fmt=16, pitch=20)),
         ("ASTC unsupported format", dict(filt=0, fmt=22)),
         ("mip count above 13", dict(filt=0, mip_count=14)),
-        ("reserved descriptor flags", dict(filt=0, flags=0x80)),
+        ("reserved descriptor flags", dict(filt=0, flags=1 << 27)),
         ("unaligned mip stride", dict(filt=0, mip_stride=2)),
     ]
     for name, desc in bad_mip:
@@ -1210,6 +1345,218 @@ def main() -> int:
         check(name + " faults", status & 0x4 != 0 and code == 1,
               f"cycles={cycles} status=0x{status:x} fault={code}")
         faults += 1
+
+    # ------------------------------------------------------------------
+    # G6.6j: bounded 2D array differential (TEX/TXL/TEX.GRAD/TLD with the
+    # layer operand in ra+7, layer-major mip ladders, layer rounding and
+    # deterministic out-of-range layer faults).
+    # ------------------------------------------------------------------
+    def set_array_layers(img, n):
+        vals = [0.0, 1.0, 2.0, 3.0, 0.49, 0.5, 1.5, 2.5,
+                -0.5, 0.75, 1.49, 2.51, 3.49, 1.0, 2.0, 0.0] * 2
+        for i in range(32):
+            lf = vals[i] if vals[i] < n - 0.5 else float(i % n)
+            struct.pack_into("<I", img, LAYER_F + i * 4, f32_bits(lf))
+            struct.pack_into("<i", img, LAYER_I + i * 4, i % n)
+
+    def overlay_array_data(prog, data_image):
+        img = bytearray(prog.image())
+        if len(img) < len(data_image):
+            img.extend(b"\0" * (len(data_image) - len(img)))
+        img[0x1000:] = data_image[0x1000:]
+        return img
+
+    def diff_array_case(cname, prog, img, bank):
+        ref = run_emulator(prog, bytes(img), bank, expect_fault=False,
+                           tld_oob=False)
+        dump = os.path.join(build, "tex_array.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(img), dump, build)
+        check(cname + " RTL completes",
+              status & 0x2 != 0 and status & 0x4 == 0,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        with open(dump, "rb") as fh:
+            got = fh.read()
+        want = bytes(ref.memory[OUT_TEX:OUT_TEX + DUMP_SIZE])
+        if got != want:
+            for off in range(0, DUMP_SIZE, 4):
+                g = int.from_bytes(got[off:off + 4], "little")
+                w = int.from_bytes(want[off:off + 4], "little")
+                if g != w:
+                    raise SystemExit(
+                        f"FAIL {cname}: RTL/emulator mismatch at "
+                        f"0x{OUT_TEX + off:04x}: {g:08x} != {w:08x}")
+        check(cname + " exact", True,
+              f"0x{len(got):x} bytes match the fixed model")
+        return cycles
+
+    aprog, aimage, abank = build_array_data()
+    array_cases = [
+        ("array rgba8 nearest", dict(filt=0, wu=0, wv=0, width=8,
+                                     height=8, pitch=32, mip_count=3,
+                                     layer_count=4, base=ARRAY_TEX,
+                                     flags=(1 << 7) | (15 << 23))),
+        ("array rgba8 linear", dict(filt=1, wu=0, wv=0, width=8,
+                                    height=8, pitch=32, mip_count=3,
+                                    layer_count=4, base=ARRAY_TEX,
+                                    flags=(1 << 7) | (15 << 23))),
+        ("array rgba8 trilinear", dict(filt=1, wu=0, wv=0, width=8,
+                                       height=8, pitch=32, mip_count=3,
+                                       layer_count=4, base=ARRAY_TEX,
+                                       flags=(1 << 7) | 2 | (15 << 23))),
+        ("array rgba8 linear repeat", dict(filt=1, wu=1, wv=1, width=8,
+                                           height=8, pitch=32, mip_count=3,
+                                           layer_count=4, base=ARRAY_TEX,
+                                           flags=(1 << 7) | (15 << 23))),
+        ("array rgba8 border white", dict(filt=0, wu=3, wv=3, width=8,
+                                          height=8, pitch=32, mip_count=3,
+                                          layer_count=4, base=ARRAY_TEX,
+                                          flags=(1 << 7) | (2 << 2) |
+                                                (15 << 23))),
+    ]
+    array_cycles = 0
+    for cname, desc in array_cases:
+        image = bytearray(aimage)
+        bank = bytearray(abank)
+        set_array_layers(image, 4)
+        put_desc(image, bank, **desc)
+        array_cycles += diff_array_case(cname, aprog, image, bank)
+        positive += 1
+
+    # Integer arrays (RGBA8_UINT/SINT): TEX nearest + TLD per layer.
+    bprog, _bimage, bbank = make_array_files(ARRAY_BASIC_SRC)
+    for fmt, base, label in ((2, ARRAY_INT, "UINT"),
+                             (3, ARRAY_INT + 0x100, "SINT")):
+        image = bytearray(bprog.image())
+        if len(image) < len(aimage):
+            image.extend(b"\0" * (len(aimage) - len(image)))
+        image[0x1000:] = aimage[0x1000:]
+        set_array_layers(image, 3)
+        for i in range(32):
+            struct.pack_into("<ii", image, XY_ADDR + i * 8, i % 4, (i // 4) % 4)
+        bank = bytearray(bbank)
+        put_desc(image, bank, filt=0, wu=0, wv=0, width=4, height=4,
+                 pitch=16, fmt=fmt, mip_count=1, layer_count=3, base=base,
+                 flags=1 << 7)
+        array_cycles += diff_array_case("array RGBA8_%s tex/tld" % label,
+                                        bprog, image, bank)
+        positive += 1
+
+    # Depth compare array: TEX only (dref in ra+2), nearest + linear PCF.
+    dprog, _dimage, dbank = make_array_files(ARRAY_DREF_SRC)
+    for filt, label in ((0, "nearest"), (1, "linear")):
+        image = bytearray(dprog.image())
+        if len(image) < len(aimage):
+            image.extend(b"\0" * (len(aimage) - len(image)))
+        image[0x1000:] = aimage[0x1000:]
+        set_array_layers(image, 2)
+        bank = bytearray(dbank)
+        put_desc(image, bank, filt=filt, wu=0, wv=0, width=4, height=4,
+                 pitch=4, fmt=12, mip_count=1, layer_count=2,
+                 base=ARRAY_DEPTH,
+                 flags=(1 << 7) | (1 << 6) | (3 << 16))
+        array_cycles += diff_array_case("array R8 compare " + label, dprog,
+                                        image, bank)
+        positive += 1
+
+    # BC1 and ASTC array: basic TEX/TLD kernel proves compressed layer bases.
+    for filt, label in ((0, "nearest"), (1, "linear")):
+        image = bytearray(bprog.image())
+        if len(image) < len(aimage):
+            image.extend(b"\0" * (len(aimage) - len(image)))
+        image[0x1000:] = aimage[0x1000:]
+        set_array_layers(image, 2)
+        bank = bytearray(bbank)
+        put_desc(image, bank, filt=filt, wu=0, wv=0, width=8, height=8,
+                 pitch=16, fmt=4, mip_count=1, layer_count=2,
+                 base=ARRAY_BC, flags=1 << 7)
+        array_cycles += diff_array_case("array BC1 " + label, bprog, image,
+                                        bank)
+        positive += 1
+    for filt, label in ((0, "nearest"), (1, "linear")):
+        image = bytearray(bprog.image())
+        if len(image) < len(aimage):
+            image.extend(b"\0" * (len(aimage) - len(image)))
+        image[0x1000:] = aimage[0x1000:]
+        set_array_layers(image, 2)
+        for i in range(32):
+            struct.pack_into("<ii", image, XY_ADDR + i * 8, i % 4, (i // 4) % 4)
+        bank = bytearray(bbank)
+        put_desc(image, bank, filt=filt, wu=0, wv=0, width=4, height=4,
+                 pitch=16, fmt=16, mip_count=1, layer_count=2,
+                 base=ARRAY_ASTC, flags=1 << 7)
+        array_cycles += diff_array_case("array ASTC 4x4 " + label, bprog,
+                                        image, bank)
+        positive += 1
+
+    # Array validation and out-of-range layer faults (code 1 descriptors,
+    # code 3 layer coordinates).
+    def expect_array_fault(label, prog, image, bank, code, dump_name):
+        run_emulator(prog, bytes(image), bank, expect_fault=True,
+                     tld_oob=False)
+        dump = os.path.join(build, dump_name)
+        cycles, status, fault_code, out = run_rtl(args.sim, bytes(image),
+                                                  dump, build)
+        check(label, status & 0x4 != 0 and fault_code == code,
+              f"cycles={cycles} status=0x{status:x} fault={fault_code}")
+        return cycles
+
+    base_img = bytearray(aimage)
+    base_bank = bytearray(abank)
+    set_array_layers(base_img, 4)
+    base_desc = dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
+                     mip_count=1, layer_count=4, base=ARRAY_TEX,
+                     flags=1 << 7)
+    bad_desc_cases = [
+        ("array layer count 0 faults code 1", dict(layer_count=0)),
+        ("array layer count 65 faults code 1", dict(layer_count=65)),
+        ("non-array descriptor with layer count faults code 1",
+         dict(layer_count=2, flags=0)),
+    ]
+    for label, over in bad_desc_cases:
+        image = bytearray(base_img)
+        bank = bytearray(base_bank)
+        desc = dict(base_desc)
+        desc.update(over)
+        put_desc(image, bank, **desc)
+        array_cycles += expect_array_fault(label, aprog, image, bank, 1,
+                                           "tex_array_bad_desc.dump")
+        faults += 1
+    layer_bad = [
+        ("sample layer 4 of 4 faults code 3", "f", f32_bits(4.0)),
+        ("sample layer -1 faults code 3", "f", f32_bits(-1.0)),
+        ("sample NaN layer faults code 3", "f", 0x7FC00000),
+        ("sample inf layer faults code 3", "f", 0x7F800000),
+        ("TLD layer 4 of 4 faults code 3", "i", 4),
+        ("TLD layer -1 faults code 3", "i", 0xFFFFFFFF),
+    ]
+    for label, kind, bits in layer_bad:
+        image = bytearray(base_img)
+        bank = bytearray(base_bank)
+        set_array_layers(image, 4)
+        if kind == "f":
+            struct.pack_into("<I", image, LAYER_F, bits)
+        else:
+            struct.pack_into("<I", image, LAYER_I, bits & 0xFFFFFFFF)
+        put_desc(image, bank, **base_desc)
+        array_cycles += expect_array_fault(label, bprog, image, bank, 3,
+                                           "tex_array_bad_layer.dump")
+        faults += 1
+    # Compare array layer boundary: layer 2 of 2 faults code 3.
+    image = bytearray(dprog.image())
+    if len(image) < len(aimage):
+        image.extend(b"\0" * (len(aimage) - len(image)))
+    image[0x1000:] = aimage[0x1000:]
+    set_array_layers(image, 2)
+    struct.pack_into("<I", image, LAYER_F, f32_bits(2.0))
+    bank = bytearray(dbank)
+    put_desc(image, bank, filt=0, wu=0, wv=0, width=4, height=4, pitch=4,
+             fmt=12, mip_count=1, layer_count=2, base=ARRAY_DEPTH,
+             flags=(1 << 7) | (1 << 6) | (3 << 16))
+    array_cycles += expect_array_fault("compare array layer out of range faults code 3",
+                                       dprog, image, bank, 3,
+                                       "tex_array_bad_cmp_layer.dump")
+    faults += 1
+    print(f"info: array differential cycles={array_cycles}")
 
     # Negative cases: TLD (8,0) is out of range; filter=2 is invalid.
     image = bytearray(base_image)

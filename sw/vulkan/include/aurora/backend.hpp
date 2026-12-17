@@ -152,7 +152,10 @@ constexpr uint32_t TEXTURE_FILTER = 0x14;       // u32 0 nearest, 1 linear
 constexpr uint32_t TEXTURE_ADDRESS_U = 0x18;    // u32 0 clamp, 1 repeat
 constexpr uint32_t TEXTURE_ADDRESS_V = 0x1c;    // u32 0 clamp, 1 repeat
 constexpr uint32_t TEXTURE_FORMAT = 0x20;       // u32 0 UNORM, 1 sRGB
-constexpr uint32_t TEXTURE_MIP_COUNT = 0x24;    // u32 0/1 = one level, <=13
+// u32: low 16 bits = mip count (0/1 = one level, <=13); high 16 bits =
+// array layer count (1..64 when TEXTURE_FLAG_ARRAYED is set, else 0).  Older
+// 2D descriptors write 0 here and keep the unchanged non-arrayed contract.
+constexpr uint32_t TEXTURE_MIP_COUNT = 0x24;
 constexpr uint32_t TEXTURE_MIP_STRIDE = 0x28;   // u32 bytes/level, 0 = packed
 constexpr uint32_t TEXTURE_FLAGS = 0x2c;        // u32 see TEXTURE_FLAG_*
 
@@ -207,6 +210,16 @@ constexpr uint32_t TEXTURE_ANISO_MASK = 0x3u;
 constexpr uint32_t TEXTURE_ANISO_MAX = 4;
 // Bit 6: depth compare enable (needs format 12..15, TEX only, 1x anisotropy).
 constexpr uint32_t TEXTURE_FLAG_COMPARE = 1u << 6;
+// Bit 7: 2D array texture.  The high 16 bits of TEXTURE_MIP_COUNT carry the
+// layer count (1..64); each layer holds a complete mip ladder at
+// base + layer * layerStride, where layerStride is mipStride*mipCount for a
+// strided ladder or the packed total of all levels for mipStride == 0.  The
+// layer coordinate is passed per lane in the AISA operand register ra+7 (F32
+// for TEX/TXL/TEX.GRAD, signed i32 for TLD); out-of-range layers fault with
+// code 3 (deterministic policy for Vulkan's undefined/robust case).
+constexpr uint32_t TEXTURE_FLAG_ARRAYED = 1u << 7;
+constexpr uint32_t TEXTURE_LAYER_SHIFT = 16;
+constexpr uint32_t TEXTURE_MAX_LAYERS = 64;
 // Bits 16..18: VkCompareOp (0 NEVER .. 7 ALWAYS); the reference is the left
 // operand, matching GLSL texture(sampler2DShadow, vec3).
 constexpr uint32_t TEXTURE_COMPARE_OP_SHIFT = 16;
@@ -219,7 +232,7 @@ constexpr uint32_t TEXTURE_LOD_BIAS_SHIFT = 8;
 constexpr uint32_t TEXTURE_MIN_LOD_SHIFT = 19;
 constexpr uint32_t TEXTURE_MAX_LOD_SHIFT = 23;
 constexpr uint32_t TEXTURE_LOD_CLAMP_MASK = 0xfu;
-constexpr uint32_t TEXTURE_FLAG_VALID = 0x07ffff7fu;
+constexpr uint32_t TEXTURE_FLAG_VALID = 0x07ffffffu;
 // Maximum mip count for a 4096-wide base level (log2(4096)+1).
 constexpr uint32_t TEXTURE_MAX_MIPS = 13;
 
@@ -228,6 +241,40 @@ constexpr uint32_t TEXTURE_ADDRESS_CLAMP = 0;
 constexpr uint32_t TEXTURE_ADDRESS_REPEAT = 1;
 constexpr uint32_t TEXTURE_ADDRESS_MIRROR = 2;
 constexpr uint32_t TEXTURE_ADDRESS_BORDER = 3;
+
+// Exact array-layer coordinate conversion shared by the RefBackend, the
+// Python emulator, the RTL TMU and the TMU testbench: round-to-nearest with
+// ties toward +infinity, implemented with the same integer bit contract as the
+// sampler's Q16.16 coordinate conversion:
+//   layer = floor(x + 0.5)
+// NaN and infinities are invalid; |x| >= 128 is out of the bounded layer range.
+// Returns false when the rounded layer is outside [0, layer_count).
+inline bool texture_layer_from_f32(uint32_t bits, uint32_t layer_count,
+                                   uint32_t* layer) {
+    const uint32_t sign = bits >> 31;
+    const uint32_t exp = (bits >> 23) & 0xffu;
+    const uint32_t frac = bits & 0x7fffffu;
+    if (exp == 0xffu || exp >= 134u) return false;
+    const uint64_t mant = exp == 0 ? frac : (0x800000ull | frac);
+    const uint32_t sh = exp == 0 ? 133u : (134u - exp);
+    uint64_t abs_floor = 0;
+    bool discarded = false;
+    if (sh >= 80u) {
+        discarded = mant != 0;
+    } else {
+        abs_floor = mant >> sh;
+        discarded = (mant & ((1ull << sh) - 1ull)) != 0;
+    }
+    const int64_t q = sign
+        ? -static_cast<int64_t>(abs_floor + (discarded ? 1ull : 0ull))
+        : static_cast<int64_t>(abs_floor);
+    const int64_t rounded = q + 32768;
+    const int64_t l = rounded >= 0 ? (rounded >> 16)
+                                   : -(((-rounded) + 65535) >> 16);
+    if (l < 0 || l >= static_cast<int64_t>(layer_count)) return false;
+    *layer = static_cast<uint32_t>(l);
+    return true;
+}
 
 // Byte offset of mip level `level` when the descriptor uses a packed ladder
 // (TEXTURE_MIP_STRIDE == 0).  Level 0 occupies TEXTURE_ROW_PITCH * height;

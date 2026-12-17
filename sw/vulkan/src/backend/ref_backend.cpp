@@ -1332,9 +1332,13 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const uint32_t wrap_u = bank_u32(desc_off + abi::TEXTURE_ADDRESS_U);
     const uint32_t wrap_v = bank_u32(desc_off + abi::TEXTURE_ADDRESS_V);
     const uint32_t format = bank_u32(desc_off + abi::TEXTURE_FORMAT);
-    const uint32_t mip_count_raw = bank_u32(desc_off + abi::TEXTURE_MIP_COUNT);
+    const uint32_t mip_count_word =
+        bank_u32(desc_off + abi::TEXTURE_MIP_COUNT);
+    const uint32_t mip_count_raw = mip_count_word & 0xffffu;
+    const uint32_t layer_count_raw = mip_count_word >> 16;
     const uint32_t mip_stride = bank_u32(desc_off + abi::TEXTURE_MIP_STRIDE);
     const uint32_t flags = bank_u32(desc_off + abi::TEXTURE_FLAGS);
+    const bool arrayed = (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
     const bool integer_fmt = format == abi::TEXTURE_FORMAT_RGBA8_UINT ||
                              format == abi::TEXTURE_FORMAT_RGBA8_SINT;
     const bool astc_fmt = tex::is_astc_format(format);
@@ -1409,6 +1413,20 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "TEX compressed base/rowPitch/mipStride must be "
                      "aligned to " + std::to_string(block_bytes) + " bytes");
     }
+    if (arrayed) {
+        if (layer_count_raw < 1 || layer_count_raw > abi::TEXTURE_MAX_LAYERS) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX array layer count " +
+                             std::to_string(layer_count_raw) +
+                             " is outside 1.." +
+                             std::to_string(abi::TEXTURE_MAX_LAYERS));
+        }
+    } else if (layer_count_raw != 0) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX layer count must be 0 for a non-arrayed "
+                     "descriptor");
+    }
+    const uint32_t layer_count = arrayed ? layer_count_raw : 1u;
     const uint32_t mips = mip_count_raw <= 1 ? 1 : mip_count_raw;
     if (integer_fmt &&
         (filter != 0 ||
@@ -1474,14 +1492,28 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return compressed ? ((lw + block_w - 1) / block_w) * block_bytes
                           : lw * bpp;
     };
-    auto level_base = [&](uint32_t l) -> uint64_t {
-        if (mip_stride != 0)
-            return base + static_cast<uint64_t>(l) * mip_stride;
-        if (compressed)
-            return base + abi::texture_mip_offset_compressed(
-                              width, height, row_pitch, block_w, block_h,
-                              block_bytes, l);
-        return base + abi::texture_mip_offset(width, height, row_pitch, l);
+    // Array layout: each layer holds a complete mip ladder at
+    // base + layer * layerStride (mipStride*mips for a strided ladder or the
+    // packed total of all levels for mipStride == 0).
+    const uint64_t packed_layer_bytes =
+        compressed
+            ? abi::texture_mip_offset_compressed(width, height, row_pitch,
+                                                 block_w, block_h, block_bytes,
+                                                 mips)
+            : abi::texture_mip_offset(width, height, row_pitch, mips);
+    const uint64_t layer_stride =
+        mip_stride != 0 ? static_cast<uint64_t>(mip_stride) * mips
+                        : packed_layer_bytes;
+    auto level_base = [&](uint32_t l, uint32_t layer) -> uint64_t {
+        const uint64_t off =
+            mip_stride != 0
+                ? static_cast<uint64_t>(l) * mip_stride
+                : (compressed
+                       ? abi::texture_mip_offset_compressed(
+                             width, height, row_pitch, block_w, block_h,
+                             block_bytes, l)
+                       : abi::texture_mip_offset(width, height, row_pitch, l));
+        return base + static_cast<uint64_t>(layer) * layer_stride + off;
     };
 
     // Wrap one normalized coordinate: repeat uses the fractional part, mirror
@@ -1503,9 +1535,9 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return std::isnan(x) || std::isinf(x) || x < 0.0f || x > 1.0f;
     };
     auto load_texel = [&](uint32_t level, uint32_t x, uint32_t y,
-                          uint32_t lane, uint8_t* out) {
+                          uint32_t lane, uint32_t layer, uint8_t* out) {
         const uint64_t addr =
-            level_base(level) +
+            level_base(level, layer) +
             (compressed
                  ? static_cast<uint64_t>(y / block_h) * level_pitch(level) +
                        static_cast<uint64_t>(x / block_w) * block_bytes
@@ -1551,8 +1583,9 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     // by the same Q16.16 integer contract as the RTL TMU and the Python
     // emulator, so host and RTL results are word-for-word equal.
     auto load_raw = [&](uint32_t level, uint32_t x, uint32_t y,
-                        uint32_t lane, uint32_t* out) -> bool {
-        const uint64_t addr = level_base(level) +
+                        uint32_t lane, uint32_t layer,
+                        uint32_t* out) -> bool {
+        const uint64_t addr = level_base(level, layer) +
                               static_cast<uint64_t>(y) * level_pitch(level) +
                               static_cast<uint64_t>(x) * bpp;
         uint8_t bytes[4] = {0};
@@ -1673,6 +1706,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     };
     auto exact_level = [&](uint32_t level, uint32_t qu, uint32_t qv,
                            int32_t off_u, int32_t off_v, uint32_t lane,
+                           uint32_t layer,
                            uint32_t ref_bits) -> std::array<uint8_t, 4> {
         const uint32_t lw = level_width(level);
         const uint32_t lh = level_height(level);
@@ -1688,13 +1722,13 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const uint32_t y = clamp_index(sy >> 16, lh);
             if (compare) {
                 uint32_t raw = 0;
-                if (!load_raw(level, x, y, lane, &raw))
+                if (!load_raw(level, x, y, lane, layer, &raw))
                     return {0, 0, 0, 0};
                 const uint8_t b = cmp_bit(raw, ref_bits);
                 return {b, b, b, b};
             }
             uint8_t c[4];
-            if (!load_texel(level, x, y, lane, c)) return {0, 0, 0, 0};
+            if (!load_texel(level, x, y, lane, layer, c)) return {0, 0, 0, 0};
             return {c[0], c[1], c[2], c[3]};
         }
         const int64_t fxs = sx - 32768;
@@ -1708,12 +1742,12 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         auto tap = [&](uint32_t x, uint32_t y) {
             if (compare) {
                 uint32_t raw = 0;
-                if (!load_raw(level, x, y, lane, &raw)) return std::array<uint8_t, 4>{0,0,0,0};
+                if (!load_raw(level, x, y, lane, layer, &raw)) return std::array<uint8_t, 4>{0,0,0,0};
                 const uint8_t b = cmp_bit(raw, ref_bits);
                 return std::array<uint8_t, 4>{b, b, b, b};
             }
             uint8_t c[4] = {0, 0, 0, 0};
-            if (!load_texel(level, x, y, lane, c)) return std::array<uint8_t, 4>{0,0,0,0};
+            if (!load_texel(level, x, y, lane, layer, c)) return std::array<uint8_t, 4>{0,0,0,0};
             return std::array<uint8_t, 4>{c[0], c[1], c[2], c[3]};
         };
         const auto c00 = tap(ix0, iy0), c10 = tap(ix1, iy0);
@@ -1737,7 +1771,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     // tiers major >= 2*minor (2 taps) and major >= 4*minor (4 taps), capped
     // by the descriptor maximum, with a zero minor length using the maximum.
     auto exact_aniso = [&](uint32_t level, uint32_t qu, uint32_t qv,
-                           uint32_t lane, bool axis_v, uint32_t taps,
+                           uint32_t lane, uint32_t layer, bool axis_v,
+                           uint32_t taps,
                            uint32_t ref_bits) -> std::array<uint8_t, 4> {
         const int32_t offs[4] = {
             taps == 4 ? -24576 : taps == 2 ? -16384 : 0,
@@ -1749,7 +1784,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const int32_t off_u = axis_v ? 0 : offs[s];
             const int32_t off_v = axis_v ? offs[s] : 0;
             const auto c = exact_level(level, qu, qv, off_u, off_v, lane,
-                                       ref_bits);
+                                       layer, ref_bits);
             for (int ch = 0; ch < 4; ++ch) sum[ch] += c[ch];
         }
         std::array<uint8_t, 4> out{};
@@ -1766,7 +1801,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     // result (the same bounded contract as the RTL/emulator: filtering happens
     // in encoded space).
     auto filtered8 = [&](uint32_t level, float u, float v, uint32_t lane,
-                         uint8_t* out) {
+                         uint32_t layer, uint8_t* out) {
         const uint32_t lw = level_width(level);
         const uint32_t lh = level_height(level);
         auto clamp_index = [](float f, uint32_t n) -> uint32_t {
@@ -1778,7 +1813,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if (filter == 0) {
             const uint32_t x = clamp_index(u * static_cast<float>(lw), lw);
             const uint32_t y = clamp_index(v * static_cast<float>(lh), lh);
-            return load_texel(level, x, y, lane, out);
+            return load_texel(level, x, y, lane, layer, out);
         }
         const float fx = u * static_cast<float>(lw) - 0.5f;
         const float fy = v * static_cast<float>(lh) - 0.5f;
@@ -1788,13 +1823,13 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const float ty = fy - y0f;
         uint8_t c00[4], c10[4], c01[4], c11[4];
         if (!load_texel(level, clamp_index(x0f, lw), clamp_index(y0f, lh),
-                        lane, c00) ||
+                        lane, layer, c00) ||
             !load_texel(level, clamp_index(x0f + 1.0f, lw),
-                        clamp_index(y0f, lh), lane, c10) ||
+                        clamp_index(y0f, lh), lane, layer, c10) ||
             !load_texel(level, clamp_index(x0f, lw),
-                        clamp_index(y0f + 1.0f, lh), lane, c01) ||
+                        clamp_index(y0f + 1.0f, lh), lane, layer, c01) ||
             !load_texel(level, clamp_index(x0f + 1.0f, lw),
-                        clamp_index(y0f + 1.0f, lh), lane, c11))
+                        clamp_index(y0f + 1.0f, lh), lane, layer, c11))
             return false;
         for (int c = 0; c < 4; ++c) {
             const float top = static_cast<float>(c00[c]) *
@@ -1829,9 +1864,21 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     for (uint32_t lane = 0; lane < 32; ++lane) {
         if (!(mask & (1u << lane))) continue;
         uint32_t r[4] = {0, 0, 0, 0};
+        uint32_t layer = 0;
         if (op == aisa::tex::TLD) {
             const int32_t x = static_cast<int32_t>(w.r[i.ra][lane]);
             const int32_t y = static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
+            if (arrayed) {
+                const int32_t l = static_cast<int32_t>(
+                    w.r[(i.ra + 7) & 31][lane]);
+                if (l < 0 || static_cast<uint32_t>(l) >= layer_count) {
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "TLD layer " + std::to_string(l) +
+                                     " outside 0.." +
+                                     std::to_string(layer_count - 1));
+                }
+                layer = static_cast<uint32_t>(l);
+            }
             if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= width ||
                 static_cast<uint32_t>(y) >= height) {
                 return fault(ctx, w, pc, FaultCode::PageFault, lane,
@@ -1842,10 +1889,20 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             }
             uint8_t c[4] = {0, 0, 0, 0};
             if (!load_texel(0, static_cast<uint32_t>(x),
-                            static_cast<uint32_t>(y), lane, c))
+                            static_cast<uint32_t>(y), lane, layer, c))
                 return false;
             for (int n = 0; n < 4; ++n) r[n] = encode(c[n]);
         } else {
+            if (arrayed) {
+                const uint32_t bits = w.r[(i.ra + 7) & 31][lane];
+                if (!abi::texture_layer_from_f32(bits, layer_count, &layer)) {
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "TEX array layer coordinate 0x" +
+                                     std::to_string(bits) +
+                                     " is outside 0.." +
+                                     std::to_string(layer_count - 1));
+                }
+            }
             const float raw_u = as_float(w.r[i.ra][lane]);
             const float raw_v = as_float(w.r[(i.ra + 1) & 31][lane]);
             const uint32_t ref_reg =
@@ -1873,7 +1930,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             }
             const float u = wrap_coord(raw_u, wrap_u);
             const float v = wrap_coord(raw_v, wrap_v);
-            const bool exact = compare || aniso > 1 ||
+            const bool exact = compare || aniso > 1 || arrayed ||
                                op == aisa::tex::TEX_GRAD || integer_fmt;
             const uint32_t qu = q16_coord(raw_u, wrap_u);
             const uint32_t qv = q16_coord(raw_v, wrap_v);
@@ -1931,18 +1988,18 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 const uint32_t b = std::min(a + 1, mips - 1);
                 if (a == b) wgt = 0;
                 if (exact) {
-                    const auto ca = exact_aniso(a, qu, qv, lane, axis_v,
-                                                eff_taps, ref_bits);
-                    const auto cb = exact_aniso(b, qu, qv, lane, axis_v,
-                                                eff_taps, ref_bits);
+                    const auto ca = exact_aniso(a, qu, qv, lane, layer,
+                                                axis_v, eff_taps, ref_bits);
+                    const auto cb = exact_aniso(b, qu, qv, lane, layer,
+                                                axis_v, eff_taps, ref_bits);
                     for (int n = 0; n < 4; ++n)
                         c[n] = static_cast<uint8_t>(
                             (ca[n] * (65536 - wgt) + cb[n] * wgt + 32768) >>
                             16);
                 } else {
                     uint8_t ca[4], cb[4];
-                    if (!filtered8(a, u, v, lane, ca) ||
-                        !filtered8(b, u, v, lane, cb))
+                    if (!filtered8(a, u, v, lane, layer, ca) ||
+                        !filtered8(b, u, v, lane, layer, cb))
                         return false;
                     for (int n = 0; n < 4; ++n)
                         c[n] = static_cast<uint8_t>(
@@ -1953,10 +2010,10 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 const uint32_t mip = std::min<uint32_t>(
                     static_cast<uint32_t>((lq + 0x8000) >> 16), mips - 1);
                 if (exact) {
-                    const auto e = exact_aniso(mip, qu, qv, lane, axis_v,
-                                               eff_taps, ref_bits);
+                    const auto e = exact_aniso(mip, qu, qv, lane, layer,
+                                               axis_v, eff_taps, ref_bits);
                     for (int n = 0; n < 4; ++n) c[n] = e[n];
-                } else if (!filtered8(mip, u, v, lane, c)) {
+                } else if (!filtered8(mip, u, v, lane, layer, c)) {
                     return false;
                 }
             }

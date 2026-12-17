@@ -1740,8 +1740,10 @@ class _Sim:
         the address modes.  Depth compare (all eight VkCompareOp values) and
         bounded major-axis anisotropy (TEX.GRAD selects the U/V major axis and
         1/2/4 taps from the derivative ratio; TEX/TXL keep the fixed U-axis
-        maximum; compare+aniso is rejected) are implemented.  Cube/array
-        images are rejected loudly.
+        maximum; compare+aniso is rejected) are implemented.  G6.6j adds
+        bounded 2D array images (TEXTURE_FLAG_ARRAYED, layer count in the high
+        16 bits of MIP_COUNT, layer coordinate in ra+7); cube/3D images are
+        still rejected loudly.
         """
         op = inst.op_base
         if op not in (0, 1, 3, 6):
@@ -1775,9 +1777,13 @@ class _Sim:
         wrap_u = int.from_bytes(bank[desc_off + 24:desc_off + 28], "little")
         wrap_v = int.from_bytes(bank[desc_off + 28:desc_off + 32], "little")
         fmt = int.from_bytes(bank[desc_off + 32:desc_off + 36], "little")
-        mip_count = int.from_bytes(bank[desc_off + 36:desc_off + 40], "little")
+        mip_count_word = int.from_bytes(
+            bank[desc_off + 36:desc_off + 40], "little")
+        mip_count = mip_count_word & 0xFFFF
+        layer_count_raw = (mip_count_word >> 16) & 0xFFFF
         mip_stride = int.from_bytes(bank[desc_off + 40:desc_off + 44], "little")
         flags = int.from_bytes(bank[desc_off + 44:desc_off + 48], "little")
+        arrayed = bool(flags & (1 << 7))
         integer = bc.is_integer(fmt)
         astc_fmt = astc.is_astc(fmt)
         compressed = bc.is_compressed(fmt) or astc_fmt
@@ -1853,13 +1859,23 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
-        if flags & ~0x07FFFF7F:
+        if flags & ~0x07FFFFFF:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX descriptor flags 0x{flags:08x} use reserved "
                          "bits (valid: bit0 sRGB, bit1 trilinear, "
                          "bits2..3 border colour, 4..5 anisotropy, bit6 "
-                         "compare, 8..15 bias, 16..18 compare op, "
-                         "19..22 minLod, 23..26 maxLod)")
+                         "compare, bit7 arrayed, 8..15 bias, 16..18 compare "
+                         "op, 19..22 minLod, 23..26 maxLod)")
+        if arrayed:
+            if layer_count_raw < 1 or layer_count_raw > 64:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"TEX array layer count {layer_count_raw} is "
+                             "outside 1..64")
+        elif layer_count_raw != 0:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX layer count must be 0 for a non-arrayed "
+                         "descriptor")
+        layer_count = layer_count_raw if arrayed else 1
         if ((flags >> 2) & 0x3) > 2:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX border colour {((flags >> 2) & 0x3)} is not "
@@ -1929,21 +1945,25 @@ class _Sim:
         for i in range(1, mips):
             level_off[i] = level_off[i - 1] + level_pitch(i - 1) * \
                 level_rows(i - 1)
+        packed_layer_bytes = (level_off[-1] +
+                              level_pitch(mips - 1) * level_rows(mips - 1))
+        layer_stride = (mip_stride * mips if mip_stride
+                        else packed_layer_bytes)
 
-        def level_base(i: int) -> int:
-            if mip_stride:
-                return base + i * mip_stride
-            return base + level_off[i]
+        def level_base(i: int, layer: int = 0) -> int:
+            off = (i * mip_stride) if mip_stride else level_off[i]
+            return base + layer * layer_stride + off
 
-        def texel_addr(i: int, x: int, y: int) -> int:
+        def texel_addr(i: int, x: int, y: int, layer: int = 0) -> int:
             if compressed:
-                return (level_base(i) + (y // bh) * level_pitch(i) +
+                return (level_base(i, layer) + (y // bh) * level_pitch(i) +
                         (x // bw) * block_bytes)
-            return level_base(i) + y * level_pitch(i) + bpp * x
+            return level_base(i, layer) + y * level_pitch(i) + bpp * x
 
-        def texel_raw(i: int, x: int, y: int, lane: int) -> int:
+        def texel_raw(i: int, x: int, y: int, lane: int,
+                      layer: int = 0) -> int:
             """Single-channel raw value of R8/R16/D16/D32."""
-            addr = texel_addr(i, x, y)
+            addr = texel_addr(i, x, y, layer)
             if addr < 0 or addr + bpp > len(self.memory):
                 raise _Fault(FaultCode.PAGE_FAULT,
                              f"TEX mip {i} texel ({x},{y}) is outside memory",
@@ -1951,10 +1971,10 @@ class _Sim:
             return int.from_bytes(self.memory[addr:addr + bpp], "little")
 
         def texel(i: int, x: int, y: int,
-                  lane: int) -> tuple[int, int, int, int]:
+                  lane: int, layer: int = 0) -> tuple[int, int, int, int]:
             if compressed:
                 bs = block_bytes
-                addr = texel_addr(i, x, y)
+                addr = texel_addr(i, x, y, layer)
                 if addr < 0 or addr + bs > len(self.memory):
                     raise _Fault(
                         FaultCode.PAGE_FAULT,
@@ -1970,7 +1990,7 @@ class _Sim:
                             f"ASTC block at mip {i} ({x // bw},{y // bh}): "
                             f"{exc}", lane)
                 return bc.decode(fmt, rawblk, (y & 3) * 4 + (x & 3))
-            addr = texel_addr(i, x, y)
+            addr = texel_addr(i, x, y, layer)
             if addr < 0 or addr + 4 > len(self.memory):
                 raise _Fault(FaultCode.PAGE_FAULT,
                              f"TEX mip {i} texel ({x},{y}) is outside memory",
@@ -2111,8 +2131,32 @@ class _Sim:
                 n = 1
             return axis_v, n
 
+        def layer_from_f32_bits(bits: int) -> int:
+            sign = (bits >> 31) & 1
+            exp = (bits >> 23) & 0xFF
+            frac = bits & 0x7FFFFF
+            if exp == 0xFF or exp >= 134:
+                raise _Fault(FaultCode.PAGE_FAULT,
+                             f"TEX array layer coordinate 0x{bits:08x} is "
+                             "outside the image", lane)
+            mant = frac if exp == 0 else (0x800000 | frac)
+            sh = 133 if exp == 0 else (134 - exp)
+            if sh >= 80:
+                abs_floor = 0
+                discarded = mant != 0
+            else:
+                abs_floor = mant >> sh
+                discarded = (mant & ((1 << sh) - 1)) != 0
+            q = -(abs_floor + (1 if discarded else 0)) if sign else abs_floor
+            layer = (q + 32768) >> 16
+            if layer < 0 or layer >= layer_count:
+                raise _Fault(FaultCode.PAGE_FAULT,
+                             f"TEX array layer {layer} outside 0.."
+                             f"{layer_count - 1}", lane)
+            return layer
+
         def sample_level(i: int, qu: int, qv: int, lane: int,
-                         off: int = 0, axis_v: bool = False
+                         layer: int, off: int = 0, axis_v: bool = False
                          ) -> tuple[int, int, int, int]:
             w, h = level_dims(i)
             sx = qu * w + (0 if axis_v else off)
@@ -2121,9 +2165,10 @@ class _Sim:
                 x = clamp_index(sx >> 16, w)
                 y = clamp_index(sy >> 16, h)
                 if compare:
-                    b = cmp_bit(texel_raw(i, x, y, lane), ref_bits, ref_float)
+                    b = cmp_bit(texel_raw(i, x, y, lane, layer), ref_bits,
+                                ref_float)
                     return (b, b, b, b)
-                return texel(i, x, y, lane)
+                return texel(i, x, y, lane, layer)
             fxs = sx - 32768
             fys = sy - 32768
             x0 = fxs >> 16
@@ -2136,17 +2181,18 @@ class _Sim:
             iy1 = clamp_index(y0 + 1, h)
             if compare:
                 def bit(x: int, y: int) -> tuple[int, int, int, int]:
-                    b = cmp_bit(texel_raw(i, x, y, lane), ref_bits, ref_float)
+                    b = cmp_bit(texel_raw(i, x, y, lane, layer), ref_bits,
+                                ref_float)
                     return (b, b, b, b)
                 c00 = bit(ix0, iy0)
                 c10 = bit(ix1, iy0)
                 c01 = bit(ix0, iy1)
                 c11 = bit(ix1, iy1)
             else:
-                c00 = texel(i, ix0, iy0, lane)
-                c10 = texel(i, ix1, iy0, lane)
-                c01 = texel(i, ix0, iy1, lane)
-                c11 = texel(i, ix1, iy1, lane)
+                c00 = texel(i, ix0, iy0, lane, layer)
+                c10 = texel(i, ix1, iy0, lane, layer)
+                c01 = texel(i, ix0, iy1, lane, layer)
+                c11 = texel(i, ix1, iy1, lane, layer)
             out = []
             for ch in range(4):
                 h0 = c00[ch] * (65536 - tx) + c10[ch] * tx
@@ -2170,10 +2216,10 @@ class _Sim:
                     [-16384, 16384] if n == 2 else
                     [-24576, -8192, 8192, 24576])
 
-        def aniso_level(i: int, qu: int, qv: int, lane: int,
+        def aniso_level(i: int, qu: int, qv: int, lane: int, layer: int,
                         axis_v: bool, n: int
                         ) -> tuple[int, int, int, int]:
-            samples = [sample_level(i, qu, qv, lane, o, axis_v)
+            samples = [sample_level(i, qu, qv, lane, layer, o, axis_v)
                        for o in aniso_offsets(n)]
             return tuple(
                 (sum(v[ch] for v in samples) + n // 2) // n
@@ -2202,20 +2248,34 @@ class _Sim:
             return zero, zero, zero, (zero if border_mode == 0 else one)
 
         for lane in _lanes(mask):
+            layer = 0
             if tld:
                 x = isa.sign_extend(
                     self._read_reg(warp, lane, inst.ra, inst.ra_uni), 32)
                 y = isa.sign_extend(
                     self._read_reg(warp, lane, inst.ra + 1, inst.ra_uni), 32)
+                if arrayed:
+                    layer = isa.sign_extend(
+                        self._read_reg(warp, lane, inst.ra + 7,
+                                       inst.ra_uni), 32)
+                    if layer < 0 or layer >= layer_count:
+                        raise _Fault(FaultCode.PAGE_FAULT,
+                                     f"TLD layer {layer} outside 0.."
+                                     f"{layer_count - 1}", lane)
                 if x < 0 or y < 0 or x >= width or y >= height:
                     raise _Fault(FaultCode.PAGE_FAULT,
                                  f"TLD texel ({x},{y}) outside "
                                  f"{width}x{height}", lane)
-                c = texel(0, x, y, lane)
+                c = texel(0, x, y, lane, layer)
                 out = [encode(v) for v in c]
             else:
                 u = _f32(self._read_reg(warp, lane, inst.ra, inst.ra_uni))
                 v = _f32(self._read_reg(warp, lane, inst.ra + 1, inst.ra_uni))
+                if arrayed:
+                    layer_bits = (
+                        self._read_reg(warp, lane, inst.ra + 7,
+                                       inst.ra_uni) & MASK32)
+                    layer = layer_from_f32_bits(layer_bits)
                 if compare:
                     ref_reg = inst.ra + (6 if grad else (3 if txl else 2))
                     ref_bits = (self._read_reg(warp, lane, ref_reg,
@@ -2261,14 +2321,14 @@ class _Sim:
                         b = min(a + 1, mips - 1)
                         if a == b:
                             wgt = 0
-                        ca = aniso_level(a, qu, qv, lane, axis_v, aniso_taps)
-                        cb = aniso_level(b, qu, qv, lane, axis_v, aniso_taps)
+                        ca = aniso_level(a, qu, qv, lane, layer, axis_v, aniso_taps)
+                        cb = aniso_level(b, qu, qv, lane, layer, axis_v, aniso_taps)
                         c = tuple(
                             (ca[ch] * (65536 - wgt) + cb[ch] * wgt + 32768)
                             >> 16 for ch in range(4))  # type: ignore[assignment]
                     else:
                         mip = min((lq + 0x8000) >> 16, mips - 1)
-                        c = aniso_level(mip, qu, qv, lane, axis_v, aniso_taps)
+                        c = aniso_level(mip, qu, qv, lane, layer, axis_v, aniso_taps)
                     out = [encode(v) for v in c]
             for n in range(4):
                 self._write_reg(warp, lane, inst.rd + n, out[n])

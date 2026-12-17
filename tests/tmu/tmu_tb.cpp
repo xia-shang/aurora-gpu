@@ -97,6 +97,7 @@ struct Desc {
   uint32_t width = 4, height = 4, pitch = 16;
   uint32_t filter = 0, wrapU = 0, wrapV = 0, format = 0;
   uint32_t mipCount = 0, mipStride = 0, flags = 0;
+  uint32_t layerCount = 0;  // high 16 bits of the MIP_COUNT word
 };
 static void writeDesc(uint64_t addr, const Desc &d) {
   put64(addr + 0x00, d.base);
@@ -107,7 +108,7 @@ static void writeDesc(uint64_t addr, const Desc &d) {
   put32(addr + 0x18, d.wrapU);
   put32(addr + 0x1c, d.wrapV);
   put32(addr + 0x20, d.format);
-  put32(addr + 0x24, d.mipCount);
+  put32(addr + 0x24, (d.mipCount & 0xffffu) | (d.layerCount << 16));
   put32(addr + 0x28, d.mipStride);
   put32(addr + 0x2c, d.flags);
 }
@@ -139,7 +140,25 @@ static void block_dims(uint32_t fmt, uint32_t *bw, uint32_t *bh) {
   if (is_astc(fmt)) aurora::tex::astc_block_dims(fmt, bw, bh);
   else { *bw = 4; *bh = 4; }
 }
-static Level levelOf(const Desc &d, uint32_t i) {
+static uint64_t layerStrideOf(const Desc &d) {
+  const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
+  if (d.mipStride) return static_cast<uint64_t>(d.mipStride) * mips;
+  const bool comp = is_comp(d.format);
+  uint32_t bw = 4, bh = 4;
+  block_dims(d.format, &bw, &bh);
+  uint64_t total = 0;
+  for (uint32_t j = 0; j < mips; j++) {
+    const uint32_t w = std::max(1u, d.width >> j);
+    const uint32_t h = std::max(1u, d.height >> j);
+    const uint32_t p = j == 0 ? d.pitch
+                              : (comp ? ((w + bw - 1) / bw) * block_bytes(d.format)
+                                      : w * fmt_bpp(d.format));
+    const uint32_t rows = comp ? (h + bh - 1) / bh : h;
+    total += static_cast<uint64_t>(p) * rows;
+  }
+  return total;
+}
+static Level levelOf(const Desc &d, uint32_t i, uint32_t layer = 0) {
   Level l;
   l.w = std::max(1u, d.width >> i);
   l.h = std::max(1u, d.height >> i);
@@ -153,10 +172,10 @@ static Level levelOf(const Desc &d, uint32_t i) {
                    : l.w * fmt_bpp(d.format);
   }
   l.rows = comp ? (l.h + bh - 1) / bh : l.h;
+  uint64_t off = 0;
   if (d.mipStride) {
-    l.base = d.base + static_cast<uint64_t>(i) * d.mipStride;
+    off = static_cast<uint64_t>(i) * d.mipStride;
   } else {
-    uint64_t off = 0;
     for (uint32_t j = 0; j < i; j++) {
       const uint32_t w = std::max(1u, d.width >> j);
       const uint32_t h = std::max(1u, d.height >> j);
@@ -166,8 +185,8 @@ static Level levelOf(const Desc &d, uint32_t i) {
       const uint32_t rows = comp ? (h + bh - 1) / bh : h;
       off += static_cast<uint64_t>(p) * rows;
     }
-    l.base = d.base + off;
   }
+  l.base = d.base + static_cast<uint64_t>(layer) * layerStrideOf(d) + off;
   return l;
 }
 static void putTexel(uint64_t base, uint32_t pitch, uint32_t x, uint32_t y,
@@ -248,6 +267,31 @@ static uint32_t cmp_bit(const Desc &d, uint32_t raw, uint32_t refBits) {
   return pass ? 255u : 0u;
 }
 
+static bool layerFromBits(uint32_t bits, uint32_t count, uint32_t *out) {
+  const uint32_t sign = bits >> 31;
+  const uint32_t exp = (bits >> 23) & 0xffu;
+  const uint32_t frac = bits & 0x7fffffu;
+  if (exp == 0xffu || exp >= 134u) return false;
+  const uint64_t mant = exp == 0 ? frac : (0x800000ull | frac);
+  const uint32_t sh = exp == 0 ? 133u : (134u - exp);
+  uint64_t absFloor = 0;
+  bool discarded = false;
+  if (sh >= 80u) {
+    discarded = mant != 0;
+  } else {
+    absFloor = mant >> sh;
+    discarded = (mant & ((1ull << sh) - 1ull)) != 0;
+  }
+  const int64_t q = sign
+      ? -static_cast<int64_t>(absFloor + (discarded ? 1ull : 0ull))
+      : static_cast<int64_t>(absFloor);
+  const int64_t rounded = q + 32768;
+  const int64_t l = rounded >= 0 ? (rounded >> 16)
+                                 : -(((-rounded) + 65535) >> 16);
+  if (l < 0 || l >= static_cast<int64_t>(count)) return false;
+  *out = static_cast<uint32_t>(l);
+  return true;
+}
 static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t uBits, uint32_t vBits,
                                            uint32_t lodBits = 0,
@@ -255,7 +299,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t dxuBits = 0,
                                            uint32_t dxvBits = 0,
                                            uint32_t dyuBits = 0,
-                                           uint32_t dyvBits = 0) {
+                                           uint32_t dyvBits = 0,
+                                           uint32_t layerBits = 0) {
   const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
   const bool bc = is_bc(d.format);
   const bool astc = is_astc(d.format);
@@ -281,8 +326,16 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     if (srgb) return aurora::tex::kSrgb8ToLinearBits[c];
     return f2b(c / 255.0f);
   };
+  uint32_t layer = 0;
+  if ((d.flags & 0x80u) != 0) {
+    if (op == 3) {
+      layer = static_cast<uint32_t>(static_cast<int32_t>(layerBits));
+    } else if (!layerFromBits(layerBits, d.layerCount, &layer)) {
+      layer = 0;
+    }
+  }
   auto fetch = [&](uint32_t mip, uint32_t x, uint32_t y) {
-    Level l = levelOf(d, mip);
+    Level l = levelOf(d, mip, layer);
     if (comp) {
       uint64_t p = l.base + static_cast<uint64_t>(y / bh) * l.pitch +
                    static_cast<uint64_t>(x / bw) * bb;
@@ -303,7 +356,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     return std::array<uint8_t, 4>{mem[p], mem[p + 1], mem[p + 2], mem[p + 3]};
   };
   auto fetch_raw = [&](uint32_t mip, uint32_t x, uint32_t y) -> uint32_t {
-    Level l = levelOf(d, mip);
+    Level l = levelOf(d, mip, layer);
     uint64_t p = l.base + static_cast<uint64_t>(y) * l.pitch + bpp * x;
     if (bpp == 1) return mem[p];
     if (bpp == 2) return mem[p] | (static_cast<uint32_t>(mem[p + 1]) << 8);
@@ -377,7 +430,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     else eff_taps = 1;
   }
   auto sampleMip = [&](uint32_t mip, int32_t off) {
-    Level l = levelOf(d, mip);
+    Level l = levelOf(d, mip, layer);
     const int64_t sx = static_cast<int64_t>(qu) * l.w + (axis_v ? 0 : off);
     const int64_t sy = static_cast<int64_t>(qv) * l.h + (axis_v ? off : 0);
     if (!bilinear) {
@@ -547,6 +600,7 @@ static uint32_t *rregs[32];
 static uint32_t *gregs[32];
 static uint32_t *bregs[32];
 static uint32_t *aregs[32];
+static uint32_t *layregs[32];
 
 #define PTRS(name, field)                                                   \
   do {                                                                      \
@@ -581,6 +635,7 @@ static void initPointers() {
   PTRS(gregs, resp_bits_g);
   PTRS(bregs, resp_bits_b);
   PTRS(aregs, resp_bits_a);
+  PTRS(layregs, req_bits_layer);
 }
 
 struct Sample {
@@ -599,7 +654,8 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
                      const uint32_t *dxu = nullptr,
                      const uint32_t *dxv = nullptr,
                      const uint32_t *dyu = nullptr,
-                     const uint32_t *dyv = nullptr) {
+                     const uint32_t *dyv = nullptr,
+                     const uint32_t *layer = nullptr) {
   dut->io_req_valid = 1;
   dut->io_req_bits_tld = tld;
   dut->io_req_bits_txl = txl;
@@ -615,6 +671,7 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
     *gxvregs[l] = dxv ? dxv[l] : 0;
     *gyuregs[l] = dyu ? dyu[l] : 0;
     *gyvregs[l] = dyv ? dyv[l] : 0;
+    *layregs[l] = layer ? layer[l] : 0;
   }
   dut->io_resp_ready = 1;
   bool fired = false;
@@ -637,6 +694,7 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
         *gxvregs[l] = dxv ? dxv[l] : 0;
         *gyuregs[l] = dyu ? dyu[l] : 0;
         *gyvregs[l] = dyv ? dyv[l] : 0;
+        *layregs[l] = layer ? layer[l] : 0;
       }
     } else {
       dut->io_req_valid = 0;
@@ -692,9 +750,10 @@ static void runModelCase(const char *name, const Desc &d, bool tld,
                          const uint32_t *dxu = nullptr,
                          const uint32_t *dxv = nullptr,
                          const uint32_t *dyu = nullptr,
-                         const uint32_t *dyv = nullptr) {
+                         const uint32_t *dyv = nullptr,
+                         const uint32_t *layer = nullptr) {
   Sample got = runTmu(tld, 0x900, mask, u, v, 200000, txl, lod, dref,
-                      grad, dxu, dxv, dyu, dyv);
+                      grad, dxu, dxv, dyu, dyv, layer);
   check(!got.fault, name);
   const int op = tld ? 3 : (txl ? 1 : (grad ? 6 : 0));
   bool all = true;
@@ -703,7 +762,8 @@ static void runModelCase(const char *name, const Desc &d, bool tld,
     auto want = modelSample(d, op, bilinear, u[l], v[l], lod ? lod[l] : 0,
                             dref ? dref[l] : 0,
                             dxu ? dxu[l] : 0, dxv ? dxv[l] : 0,
-                            dyu ? dyu[l] : 0, dyv ? dyv[l] : 0);
+                            dyu ? dyu[l] : 0, dyv ? dyv[l] : 0,
+                            layer ? layer[l] : 0);
     if (got.r[l] != want[0] || got.g[l] != want[1] ||
         got.b[l] != want[2] || got.a[l] != want[3]) {
       std::printf("FAIL %s lane %d: got (%08x %08x %08x %08x) want "
@@ -1728,7 +1788,7 @@ int main(int argc, char **argv) {
   Desc df = d; df.format = 12;  // beyond the BC1..BC5 range
   Desc dmi = d; dmi.mipCount = 14;
   Desc dst = d; dst.mipStride = 2;
-  Desc dfl = d; dfl.flags = 0x80;  // reserved bit 7
+  Desc dfl = d; dfl.flags = 1u << 27;  // reserved bit 27
   Desc dfl2 = d; dfl2.flags = 3u << 2;  // border colour 3 is unsupported
   Desc dil = d; dil.format = 2; dil.filter = 1;  // integer + linear
   Bad bads[] = {{df, "unsupported format faults"},
@@ -1779,6 +1839,323 @@ int main(int argc, char **argv) {
   pulseInvalidate();
   (void)runTmu(false, 0x900, hitMask, u, v);
   check(memReqs > afterSecond, "invalidate drops the line (next sample misses)");
+
+  // ------------------------------------------------------------------
+  // G6.6j: bounded 2D array layers (flag bit 7, layer count in MIP_COUNT
+  // high 16 bits, layer coordinate in ra+7, layer-major mip ladders).
+  // ------------------------------------------------------------------
+  {
+    Desc da;
+    da.base = 0x50000; da.width = 8; da.height = 8; da.pitch = 32;
+    da.mipCount = 3; da.layerCount = 4; da.flags = 1u << 7;
+    da.format = 0; da.filter = 0;
+    for (uint32_t layer = 0; layer < 4; layer++) {
+      for (uint32_t mip = 0; mip < 3; mip++) {
+        Level l = levelOf(da, mip, layer);
+        for (uint32_t y = 0; y < l.h; y++)
+          for (uint32_t x = 0; x < l.w; x++)
+            putTexel(l.base, l.pitch, x, y,
+                     static_cast<uint8_t>(20 + layer * 53 + mip * 17 +
+                                          x * 7 + y * 3),
+                     static_cast<uint8_t>(210 - layer * 31 - mip * 9 -
+                                          x * 5 + y * 11),
+                     static_cast<uint8_t>(40 + layer * 19 + mip * 23 +
+                                          x * 13 + y * 2),
+                     static_cast<uint8_t>(255 - layer * 20 - mip * 10));
+      }
+    }
+    writeDesc(0x900, da);
+    pulseInvalidate();
+
+    uint32_t layerF[32]{};
+    float lf[8] = {0.0f, 1.0f, 2.0f, 3.0f, 0.49f, 0.5f, 1.5f, 2.5f};
+    for (int l = 0; l < 8; l++) layerF[l] = f2b(lf[l]);
+    float au[8] = {0.31f, 0.62f, 0.17f, 0.83f, 0.44f, 0.55f, 0.28f, 0.71f};
+    float av[8] = {0.67f, 0.29f, 0.53f, 0.11f, 0.72f, 0.39f, 0.81f, 0.24f};
+    for (int l = 0; l < 8; l++) {
+      std::memcpy(&u[l], &au[l], 4);
+      std::memcpy(&v[l], &av[l], 4);
+    }
+    runModelCase("array nearest clamp layer selection", da, false, false,
+                 0xff, u, v, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, layerF);
+    Desc dal = da;
+    dal.filter = 1;
+    writeDesc(0x900, dal);
+    pulseInvalidate();
+    runModelCase("array linear clamp layer selection", dal, false, true,
+                 0xff, u, v, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, layerF);
+
+    // Layer conversion boundaries: -0.5 -> 0 (valid), -0.51 -> -1 (fault);
+    // 0.5 -> 1 and 1.5 -> 2 (half-up).
+    uint32_t roundL[32]{};
+    float rl[8] = {-0.5f, -0.49f, 0.0f, 0.5f, 1.0f, 1.5f, 2.5f, 3.49f};
+    for (int l = 0; l < 8; l++) roundL[l] = f2b(rl[l]);
+    float ru[8] = {0.25f, 0.25f, 0.25f, 0.25f,
+                   0.25f, 0.25f, 0.25f, 0.25f};
+    float rv[8] = {0.75f, 0.75f, 0.75f, 0.75f,
+                   0.75f, 0.75f, 0.75f, 0.75f};
+    for (int l = 0; l < 8; l++) {
+      std::memcpy(&u[l], &ru[l], 4);
+      std::memcpy(&v[l], &rv[l], 4);
+    }
+    writeDesc(0x900, da);
+    pulseInvalidate();
+    runModelCase("array layer rounding floor(x+0.5)", da, false, false,
+                 0xff, u, v, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, roundL);
+
+    // Repeat and border modes do not cross layers.
+    Desc dar = dal;
+    dar.wrapU = 1; dar.wrapV = 1;
+    writeDesc(0x900, dar);
+    pulseInvalidate();
+    float rpu[4] = {-0.25f, 1.25f, 0.5f, 2.75f};
+    float rpv[4] = {0.5f, -0.25f, 1.25f, 0.75f};
+    for (int l = 0; l < 4; l++) {
+      std::memcpy(&u[l], &rpu[l], 4);
+      std::memcpy(&v[l], &rpv[l], 4);
+      layerF[l] = f2b(static_cast<float>(l));
+    }
+    runModelCase("array linear repeat per layer", dar, false, true, 0xf,
+                 u, v, false, nullptr, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, layerF);
+
+    Desc dab = da;
+    dab.wrapU = 3; dab.wrapV = 3; dab.flags = (1u << 7) | (2u << 2);
+    writeDesc(0x900, dab);
+    pulseInvalidate();
+    float bpu[8] = {-0.2f, 1.2f, 0.4f, 0.6f, -0.2f, 1.2f, 0.4f, 0.6f};
+    float bpv[8] = {0.4f, 0.4f, -0.3f, 1.3f, 0.4f, 0.4f, 0.4f, 0.4f};
+    for (int l = 0; l < 8; l++) {
+      std::memcpy(&u[l], &bpu[l], 4);
+      std::memcpy(&v[l], &bpv[l], 4);
+      layerF[l] = f2b(static_cast<float>(l & 3));
+    }
+    runModelCase("array border per layer", dab, false, false, 0xff, u, v,
+                 false, nullptr, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, layerF);
+
+    // TXL trilinear across each layer's packed mip ladder.
+    Desc datri = da;
+    datri.filter = 1;
+    datri.flags = (1u << 7) | 2u | (15u << 23);
+    writeDesc(0x900, datri);
+    pulseInvalidate();
+    uint32_t lods[32]{};
+    float lt[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 0.25f, 1.75f};
+    for (int l = 0; l < 8; l++) lods[l] = f2b(lt[l]);
+    for (int l = 0; l < 8; l++) {
+      std::memcpy(&u[l], &au[l], 4);
+      std::memcpy(&v[l], &av[l], 4);
+      layerF[l] = f2b(static_cast<float>(l & 3));
+    }
+    runModelCase("array TXL trilinear mip per layer", datri, false, true,
+                 0xff, u, v, true, lods, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, layerF);
+
+    // TEX.GRAD implicit LOD per layer.
+    uint32_t gdxu[32]{}, gdyv[32]{};
+    float gm[8] = {0.0625f, 0.125f, 0.1875f, 0.25f,
+                   0.375f, 0.5f, 0.75f, 1.0f};
+    for (int l = 0; l < 8; l++) {
+      gdxu[l] = f2b(gm[l]);
+      gdyv[l] = f2b(gm[(l + 3) & 7]);
+    }
+    Desc dag = da;
+    dag.flags = (1u << 7) | (15u << 23);
+    writeDesc(0x900, dag);
+    pulseInvalidate();
+    runModelCase("array TEX.GRAD implicit LOD per layer", dag, false, false,
+                 0xff, u, v, false, nullptr, nullptr, true, gdxu, nullptr,
+                 nullptr, gdyv, layerF);
+
+    // TLD per layer (signed integer layer in ra+7).
+    uint32_t layerI[32]{};
+    int lxy[4] = {3, 1};
+    for (int l = 0; l < 4; l++) {
+      layerI[l] = static_cast<uint32_t>(l);
+      std::memcpy(&u[l], &lxy[l & 1], 4);
+      std::memcpy(&v[l], &lxy[(l & 1) ^ 1], 4);
+    }
+    writeDesc(0x900, da);
+    pulseInvalidate();
+    runModelCase("array TLD layer fetch", da, true, false, 0xf, u, v, false,
+                 nullptr, nullptr, false, nullptr, nullptr, nullptr,
+                 nullptr, layerI);
+
+    // Integer RGBA8_UINT/SINT arrays (one mip, nearest/TLD).
+    for (uint32_t ifmt = 2; ifmt <= 3; ifmt++) {
+      Desc di;
+      di.base = 0x52000; di.width = 4; di.height = 4; di.pitch = 16;
+      di.mipCount = 1; di.layerCount = 3; di.flags = 1u << 7;
+      di.format = ifmt;
+      for (uint32_t layer = 0; layer < 3; layer++) {
+        Level l = levelOf(di, 0, layer);
+        for (uint32_t y = 0; y < 4; y++)
+          for (uint32_t x = 0; x < 4; x++)
+            putTexel(l.base, l.pitch, x, y,
+                     static_cast<uint8_t>(10 + layer * 70 + x * 11),
+                     static_cast<uint8_t>(200 - layer * 40 - y * 9),
+                     static_cast<uint8_t>(30 + x * 30 + layer * 5),
+                     static_cast<uint8_t>(250 - layer * 20 - y * 3));
+      }
+      writeDesc(0x900, di);
+      pulseInvalidate();
+      for (int l = 0; l < 3; l++) {
+        layerI[l] = static_cast<uint32_t>(l);
+        int x = l, y = 2 - l;
+        std::memcpy(&u[l], &x, 4);
+        std::memcpy(&v[l], &y, 4);
+      }
+      runModelCase(ifmt == 2 ? "array RGBA8_UINT TLD per layer"
+                             : "array RGBA8_SINT TLD per layer",
+                   di, true, false, 0x7, u, v, false, nullptr, nullptr,
+                   false, nullptr, nullptr, nullptr, nullptr, layerI);
+      for (int l = 0; l < 3; l++) {
+        float fu = 0.2f + 0.13f * l, fv = 0.76f - 0.17f * l;
+        std::memcpy(&u[l], &fu, 4);
+        std::memcpy(&v[l], &fv, 4);
+        layerF[l] = f2b(static_cast<float>(l));
+      }
+      runModelCase(ifmt == 2 ? "array RGBA8_UINT nearest per layer"
+                             : "array RGBA8_SINT nearest per layer",
+                   di, false, false, 0x7, u, v, false, nullptr, nullptr,
+                   false, nullptr, nullptr, nullptr, nullptr, layerF);
+    }
+
+    // Depth compare arrays: R8 two layers, nearest and 2x2 linear PCF.
+    {
+      uint32_t drefs[32]{};
+      Desc dd;
+      dd.base = 0x54000; dd.width = 4; dd.height = 4; dd.pitch = 4;
+      dd.mipCount = 1; dd.layerCount = 2;
+      dd.flags = (1u << 7) | (1u << 6) | (3u << 16);  // LEQUAL
+      dd.format = 12;
+      for (uint32_t layer = 0; layer < 2; layer++) {
+        Level l = levelOf(dd, 0, layer);
+        for (uint32_t y = 0; y < 4; y++)
+          for (uint32_t x = 0; x < 4; x++)
+            mem[l.base + y * l.pitch + x] = static_cast<uint8_t>(
+                (layer == 0 ? 10 + x * 40 + y * 80
+                            : 230 - x * 40 - y * 80) & 0xff);
+      }
+      for (int l = 0; l < 4; l++) {
+        float fu = 0.1f + 0.24f * l, fv = 0.86f - 0.19f * l;
+        float ref = 0.25f + 0.15f * l;
+        std::memcpy(&u[l], &fu, 4);
+        std::memcpy(&v[l], &fv, 4);
+        std::memcpy(&drefs[l], &ref, 4);
+        layerF[l] = f2b(static_cast<float>(l & 1));
+      }
+      writeDesc(0x900, dd);
+      pulseInvalidate();
+      runModelCase("array R8 compare nearest per layer", dd, false, false,
+                   0x7, u, v, false, nullptr, drefs, false, nullptr,
+                   nullptr, nullptr, nullptr, layerF);
+      Desc ddl = dd;
+      ddl.filter = 1;
+      writeDesc(0x900, ddl);
+      pulseInvalidate();
+      runModelCase("array R8 compare linear per layer", ddl, false, true,
+                   0x7, u, v, false, nullptr, drefs, false, nullptr,
+                   nullptr, nullptr, nullptr, layerF);
+    }
+
+    // BC1 array: each layer is a complete block ladder (32 bytes for 8x8).
+    {
+      Desc dbc;
+      dbc.base = 0x56000; dbc.width = 8; dbc.height = 8;
+      dbc.pitch = 16; dbc.format = 4; dbc.mipCount = 1;
+      dbc.layerCount = 2; dbc.flags = 1u << 7;
+      uint8_t blk[8];
+      for (uint32_t layer = 0; layer < 2; layer++) {
+        for (uint32_t by = 0; by < 2; by++)
+          for (uint32_t bx = 0; bx < 2; bx++) {
+            const uint16_t c0 = static_cast<uint16_t>(
+                layer ? 0x001F : 0xF800);
+            const uint16_t c1 = static_cast<uint16_t>(
+                layer ? 0xFFE0 : 0x07FF);
+            makeBc1Block(c0, c1,
+                         layer ? 0x9C9C9C9Cu : 0xE4E4E4E4u, blk);
+            putBlock(dbc.base, dbc.pitch, bx, by + layer * 2, 8, blk);
+          }
+      }
+      writeDesc(0x900, dbc);
+      pulseInvalidate();
+      for (int l = 0; l < 2; l++) {
+        layerI[l] = static_cast<uint32_t>(l);
+        int x = l ? 6 : 1, y = l ? 5 : 2;
+        std::memcpy(&u[l], &x, 4);
+        std::memcpy(&v[l], &y, 4);
+      }
+      runModelCase("array BC1 TLD per layer", dbc, true, false, 0x3, u, v,
+                   false, nullptr, nullptr, false, nullptr, nullptr,
+                   nullptr, nullptr, layerI);
+      for (int l = 0; l < 4; l++) {
+        float fu = 0.15f + 0.2f * l, fv = 0.7f - 0.14f * l;
+        std::memcpy(&u[l], &fu, 4);
+        std::memcpy(&v[l], &fv, 4);
+        layerF[l] = f2b(static_cast<float>(l & 1));
+      }
+      Desc dbcb = dbc;
+      dbcb.filter = 1;
+      writeDesc(0x900, dbcb);
+      pulseInvalidate();
+      runModelCase("array BC1 bilinear per layer", dbcb, false, true, 0xf,
+                   u, v, false, nullptr, nullptr, false, nullptr,
+                   nullptr, nullptr, nullptr, layerF);
+    }
+
+    // Loud array validation and deterministic out-of-range layer faults.
+    Desc dz = da; dz.layerCount = 0;
+    writeDesc(0x900, dz);
+    pulseInvalidate();
+    {
+      float fu = 0.25f, fv = 0.75f;
+      std::memcpy(&u[0], &fu, 4);
+      std::memcpy(&v[0], &fv, 4);
+      layerF[0] = f2b(0.0f);
+    }
+    Sample r0 = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                       nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                       layerF);
+    check(r0.fault && r0.code == 1, "array layer count 0 faults code 1");
+    Desc d65 = da; d65.layerCount = 65;
+    writeDesc(0x900, d65);
+    pulseInvalidate();
+    Sample r65 = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                        layerF);
+    check(r65.fault && r65.code == 1, "array layer count 65 faults code 1");
+    Desc dn = da; dn.layerCount = 2; dn.flags = 0;
+    writeDesc(0x900, dn);
+    pulseInvalidate();
+    Sample rn = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                       nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                       layerF);
+    check(rn.fault && rn.code == 1,
+          "non-array descriptor with layer count faults code 1");
+    writeDesc(0x900, da);
+    pulseInvalidate();
+    struct LayerBad { uint32_t bits; bool tld; const char *what; };
+    uint32_t nanBits = 0x7fc00000u, infBits = 0x7f800000u;
+    LayerBad lbads[] = {
+        {f2b(4.0f), false, "sample layer 4 of 4 faults code 3"},
+        {f2b(-1.0f), false, "sample layer -1 faults code 3"},
+        {nanBits, false, "sample NaN layer faults code 3"},
+        {infBits, false, "sample inf layer faults code 3"},
+        {4u, true, "TLD layer 4 of 4 faults code 3"},
+        {static_cast<uint32_t>(-1), true, "TLD layer -1 faults code 3"}};
+    for (const LayerBad &b : lbads) {
+      layerF[0] = b.bits;
+      Sample r = runTmu(b.tld, 0x900, 0x1, u, v, 200000, false, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                        layerF);
+      check(r.fault && r.code == 3, b.what);
+    }
+  }
 
   std::printf("tmu-tb summary: cycles=%llu mem=%llu insts=%u tlds=%u "
               "txl=%u texels=%u bilinear=%u trilinear=%u faults=%u hits=%u "
