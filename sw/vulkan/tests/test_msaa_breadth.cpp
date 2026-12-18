@@ -1264,14 +1264,18 @@ void test_validation(GfxContext& ctx) {
                        "D24S8 depth average + stencil sample-zero accepted");
     expect_pass_create(4, VK_FORMAT_D24_UNORM_S8_UINT,
                        VK_RESOLVE_MODE_NONE, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-                       false, "NONE depthResolveMode rejected");
+                       true, "stencil-only resolve with NONE depth accepted");
+    expect_pass_create(4, VK_FORMAT_D32_SFLOAT,
+                       VK_RESOLVE_MODE_NONE, VK_RESOLVE_MODE_NONE,
+                       false, "both resolve modes NONE rejected");
     expect_pass_create(4, VK_FORMAT_D24_UNORM_S8_UINT,
                        VK_RESOLVE_MODE_AVERAGE_BIT,
                        VK_RESOLVE_MODE_AVERAGE_BIT, false,
                        "stencil AVERAGE resolve mode rejected");
     expect_pass_create(4, VK_FORMAT_D24_UNORM_S8_UINT,
                        VK_RESOLVE_MODE_AVERAGE_BIT, VK_RESOLVE_MODE_NONE,
-                       false, "missing stencil mode on D24S8 rejected");
+                       true, "depth-only D24S8 resolve with NONE stencil "
+                       "accepted (stencil preserved)");
     expect_pass_create(4, VK_FORMAT_D32_SFLOAT,
                        VK_RESOLVE_MODE_AVERAGE_BIT,
                        VK_RESOLVE_MODE_MAX_BIT, false,

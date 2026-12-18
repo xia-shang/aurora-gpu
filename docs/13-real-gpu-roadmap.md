@@ -2188,6 +2188,40 @@ because their -O0 simulator time exceeds the bounded test budget (the host
 counterparts and the bounded 16x16 `msaa_stencil_rtl` row own the regression
 proof).
 
+**G6.5c MSAA colour breadth and depth/stencil resolve evidence.** The ROP
+gains RGB10A2/sRGB8_ALPHA8/RGBA16 per-sample MSAA colour storage (RGBA16 is
+two u32 words per sample, 8 bytes/sample; target-0 only in MRT), exact
+per-field colour resolves (stored 8-bit channel bytes for RGBA8/sRGB8, 10:10:10:2
+fields for RGB10A2, four 16-bit fields for RGBA16), per-target blend/mask and
+fast clear in every format, and separate depth/stencil resolve mode/base
+registers at `0x049c..0x04a8` (depth SAMPLE_ZERO/AVERAGE/MIN/MAX on raw depth
+with 24-bit quantization in the ICD path; stencil SAMPLE_ZERO/MIN/MAX, stencil
+AVERAGE and both-NONE loud; mode NONE for one aspect preserves that aspect).
+The ICD adds mixed-format 4×/8× MRT colour validation and allocation/readback,
+`vkCreateRenderPass2` + `VkSubpassDescriptionDepthStencilResolve` depth/stencil
+resolve attachments (with 1× matching-format/extent/usage checks and an RTL
+resolve-only ROP path), dynamic-rendering D32 depth resolve
+(`resolveMode`/`resolveImageView`), per-format `vkCmdResolveImage` colour
+resolve, and loud validation for unsupported resolve modes, mismatched/bad
+attachments, secondary RGBA16 targets and invalid MSAA usage. `test_msaa_breadth`
+passes on the host in 0.25 s (8×4 mixed-format MRT at 4×/8×, four render-pass2
+depth/stencil resolve cases across D24S8/D32S8/D32, dynamic D32 resolve,
+negative matrix) and `msaa_breadth_rtl` passes in 631.61 s with 23 dumps and
+0 RefBackend-vs-RTL byte differences (`test_msaa_breadth: PASS`; mixed MRT
+draws 64/65 fragments, FS 12,265/18,409, ROP 9,112 cycles; resolve draws
+24-25 fragments, FS 2,025, ROP 1,944 cycles; resolve-only ROP jobs 920
+cycles). `PYTHONPATH=sw:tests python3 tests/graphics/run_rop_v2.py --sim
+build/obj_dir/aurora_sim` passes 15/15 cases including 4× RGB10A2, 8× sRGB8
+and 4× RGBA16 MSAA blends/resolves plus D24S8 depth-average/stencil-max and
+D32S8 sample-zero/min resolve; `tests.test_rop_model` passes 86 tests (full
+Python suite 534 tests / 5 skipped in 6.88 s). Targeted RTL regressions stay
+green: `rop_v2_rtl` 260.03 s, `earlyz_rtl` 284.16 s, `mrt_msaa_rtl` 532.02 s;
+host CTest `-E 'rtl|sim'` passes 46 tests + 1 CTS skip in 4.86 s (including
+`msaa_stencil_host`, `msaa_breadth_host`, `rop_v2_host`, `msaa_pipeline`).
+Long legacy rows (`msaa_stencil_rtl`, `msaa_pipeline_rtl`,
+`sample_shading_rtl`, 64×64 raw `msaa_rtl`) were not rerun because their
+`-O0` simulator time exceeds the bounded test budget.
+
 **Deliverables:** primitive assembly; rasterizer v2; ROP v2; MSAA; TMU;
 RTL graphics through the ICD. **Exit criteria:** (a) triangle/cube/textured/
 MSAA demos are pixel-exact against the reference and run on RTL; (b) top-left

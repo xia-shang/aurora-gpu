@@ -778,9 +778,10 @@ have a 3600 s timeout.
   the 32-bit ROP compare/write. Depth/stencil resolve is bounded to
   `VkSubpassDescriptionDepthStencilResolve` render-pass resolve attachments
   (depth SAMPLE_ZERO/AVERAGE/MIN/MAX, stencil SAMPLE_ZERO/MIN/MAX, 24-bit
-  depth quantization and 8-bit stencil) and dynamic-rendering D32 depth
-  resolve; stencil AVERAGE, depth NONE, bad/mismatched resolve attachments
-  and dynamic stencil/colour resolve are rejected loudly. No MSAA derivatives,
+  depth quantization and 8-bit stencil; NONE for one aspect preserves that
+  aspect, both NONE is rejected) and dynamic-rendering D32 depth resolve;
+  stencil AVERAGE, both-NONE, bad/mismatched resolve attachments and dynamic
+  stencil/colour resolve are rejected loudly. No MSAA derivatives,
   full rotated elliptical anisotropy (G6.6i provides bounded derivative-ratio
   major-axis U/V selection and 1/2/4 taps for `TEX.GRAD`; `TEX`/`TXL` keep
   the fixed U axis), cube/3D/multisample-array or ASTC HDR/3-4-partition

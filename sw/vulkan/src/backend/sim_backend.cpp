@@ -1388,17 +1388,21 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     // D24S8 keeps the stencil byte beside the depth word, so a stencil-only
     // draw/clear still needs the depth line mapped. D32 + separate stencil
     // maps its own u8 buffer below.
+    const bool resolve_depth = (job.resolve_depth_mode & 7u) != 0;
+    const bool resolve_stencil = (job.resolve_stencil_mode & 7u) != 0;
     const bool depth_mapped =
         job.depth_enable || (clear && (job.clear_mask & 2u)) ||
         (!clear && job.stencil_enable && job.depth_format == 1u) ||
-        (clear && (job.clear_mask & 4u) && job.depth_format == 1u);
+        (clear && (job.clear_mask & 4u) && job.depth_format == 1u) ||
+        (!clear && (resolve_depth || resolve_stencil));
     if (depth_mapped &&
         !map_address(rel, job.depth_base, pixels * 4 * sample_count,
                      &depth_img, &err))
         return failure(FaultCode::PageFault, "depth attachment: " + err);
     const bool stencil_mapped =
         (!clear && job.stencil_enable && job.depth_format == 2u) ||
-        (clear && (job.clear_mask & 4u) && job.depth_format == 2u);
+        (clear && (job.clear_mask & 4u) && job.depth_format == 2u) ||
+        (!clear && resolve_stencil && job.depth_format == 2u);
     if (stencil_mapped &&
         !map_address(rel, job.stencil_base, pixels * sample_count,
                      &stencil_img, &err))

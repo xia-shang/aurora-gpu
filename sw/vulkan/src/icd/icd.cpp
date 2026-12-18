@@ -532,6 +532,7 @@ struct Cmd {
     // render-pass/framebuffer pair and are validated against the same backend
     // subset.  has_depth also covers a pipeline-created depth attachment.
     bool dynamic_rendering = false;
+    bool render_pass_drew = false;  // any draw executed in the active pass
     std::vector<VkImageView_T*> color_views;  // 1..4 colour attachment views
     VkImageView_T* depth_view = nullptr;
     bool has_depth = false;
@@ -613,6 +614,7 @@ struct VkCommandBuffer_T {
     VkIndexType index_type = VK_INDEX_TYPE_UINT16;
     VkRenderPass_T* active_render_pass = nullptr;
     VkFramebuffer_T* active_framebuffer = nullptr;
+    bool active_render_pass_drew = false;
     bool active_dynamic_rendering = false;
     std::vector<VkImageView_T*> active_color_views;
     std::vector<VkFormat> active_color_formats;
@@ -3278,21 +3280,30 @@ void resolve_raw_depth_stencil(const VkImage_T* src, const uint8_t* sp,
 
 void write_resolved_depth_stencil(const VkImage_T* dst, uint8_t* dp,
                                   uint32_t x, uint32_t y, uint32_t q,
-                                  uint8_t st) {
+                                  uint8_t st, bool apply_depth,
+                                  bool apply_stencil) {
     const VkFormat fmt = dst->info.format;
     uint8_t* row = dp + static_cast<uint64_t>(y) * dst->row_pitch;
     if (fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
-        const uint32_t w = (q & 0xFFFFFFu) |
-                           (static_cast<uint32_t>(st) << 24);
+        uint32_t old = 0;
+        std::memcpy(&old, row + 4ull * x, 4);
+        const uint32_t depth_bits =
+            apply_depth ? (q & 0xFFFFFFu) : (old & 0xFFFFFFu);
+        const uint32_t stencil_byte =
+            apply_stencil ? static_cast<uint32_t>(st) : (old >> 24);
+        const uint32_t w = depth_bits | (stencil_byte << 24);
         std::memcpy(row + 4ull * x, &w, 4);
     } else if (fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-        const float f = depth_from_24(q);
-        std::memcpy(row + 8ull * x, &f, 4);
-        row[8ull * x + 4] = st;
-        row[8ull * x + 5] = 0;
-        row[8ull * x + 6] = 0;
-        row[8ull * x + 7] = 0;
-    } else {
+        uint8_t* p = row + 8ull * x;
+        if (apply_depth) {
+            const float f = depth_from_24(q);
+            std::memcpy(p, &f, 4);
+        }
+        if (apply_stencil) p[4] = st;
+        p[5] = 0;
+        p[6] = 0;
+        p[7] = 0;
+    } else if (apply_depth) {
         const float f = depth_from_24(q);
         std::memcpy(row + 4ull * x, &f, 4);
     }
@@ -3323,7 +3334,9 @@ VkResult execute_resolve_depth_stencil_host(VkDevice_T* device,
             uint8_t st = 0;
             resolve_raw_depth_stencil(src, sp, samples, x, y, depth_mode,
                                       stencil_mode, &q, &st);
-            write_resolved_depth_stencil(dst, dp, x, y, q, st);
+            write_resolved_depth_stencil(dst, dp, x, y, q, st,
+                                         depth_mode != 0,
+                                         stencil_mode != 0);
         }
     }
     return VK_SUCCESS;
@@ -3441,7 +3454,77 @@ VkResult execute_resolve_depth_stencil_rtl(VkDevice_T* device, VkImage_T* src,
         for (uint32_t x = 0; x < width; ++x)
             write_resolved_depth_stencil(dst, dp, x, y,
                                          q_out[y * width + x],
-                                         st_out[y * width + x]);
+                                         st_out[y * width + x],
+                                         depth_mode != 0,
+                                         stencil_mode != 0);
+    return VK_SUCCESS;
+}
+
+// RTL path for a colour resolve with no draw in the pass (for example a
+// clear-only render pass with resolve attachments): run the ROP resolve phase
+// as a zero-fragment job over the source attachments.
+VkResult execute_rtl_resolve_color_job(
+    VkDevice_T* device, const std::vector<VkImage_T*>& colors,
+    const std::vector<VkImage_T*>& resolves, uint32_t samples,
+    std::string* error) {
+    const uint32_t width = colors[0]->info.extent.width;
+    const uint32_t height = colors[0]->info.extent.height;
+    std::string err;
+    ScratchAllocation frag_alloc;
+    if (!frag_alloc.alloc(&device->memory, 192, &err, 64)) {
+        *error = "RTL colour resolve staging: " + err;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    std::vector<uint8_t> zeros(192, 0);
+    if (!device->memory.write(frag_alloc.base, zeros.data(), zeros.size(),
+                              &err)) {
+        *error = "RTL colour resolve staging write: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    aurora::RopJob job;
+    job.width = width;
+    job.height = height;
+    job.samples = samples;
+    job.sample_mask = samples == 8 ? 0xFFu : 0xFu;
+    job.color_count = static_cast<uint32_t>(colors.size());
+    job.fragment_base = frag_alloc.base;
+    job.count_addr = frag_alloc.base + 128;
+    uint32_t fmt0 = 0;
+    if (!rtl_color_format(colors[0]->info.format, &fmt0)) {
+        *error = "RTL colour resolve: unsupported format";
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    job.color_base = colors[0]->device_address;
+    job.color_format = fmt0;
+    job.resolve_base = resolves[0]->device_address;
+    if (colors.size() > 1) {
+        job.color_base1 = colors[1]->device_address;
+        uint32_t f = 0;
+        rtl_color_format(colors[1]->info.format, &f);
+        job.color_format1 = f;
+        job.resolve_base1 = resolves[1]->device_address;
+    }
+    if (colors.size() > 2) {
+        job.color_base2 = colors[2]->device_address;
+        uint32_t f = 0;
+        rtl_color_format(colors[2]->info.format, &f);
+        job.color_format2 = f;
+        job.resolve_base2 = resolves[2]->device_address;
+    }
+    if (colors.size() > 3) {
+        job.color_base3 = colors[3]->device_address;
+        uint32_t f = 0;
+        rtl_color_format(colors[3]->info.format, &f);
+        job.color_format3 = f;
+        job.resolve_base3 = resolves[3]->device_address;
+    }
+    job.resolve_enable = true;
+    const aurora::DispatchResult result =
+        device->backend->rop(job, device->memory);
+    if (!result.ok) {
+        *error = "RTL colour resolve: " + result.fault.message;
+        return VK_ERROR_DEVICE_LOST;
+    }
     return VK_SUCCESS;
 }
 
@@ -3477,16 +3560,19 @@ VkResult execute_resolve_depth_stencil(VkDevice_T* device, VkImage_T* src,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     const bool has_stencil = is_stencil_image_format(src->info.format);
-    if (depth_mode == 0 || depth_mode > 4) {
+    if (depth_mode > 4) {
         *error = "depth/stencil resolve: invalid depth resolve mode";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (stencil_mode > 4 || stencil_mode == 2 ||
-        (has_stencil && stencil_mode == 0) ||
         (!has_stencil && stencil_mode != 0)) {
         *error = "depth/stencil resolve: unsupported stencil resolve mode "
-                 "(SAMPLE_ZERO/MIN/MAX only; stencil formats need a stencil "
-                 "mode; depth-only formats need NONE)";
+                 "(SAMPLE_ZERO/MIN/MAX only; depth-only formats need NONE)";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (depth_mode == 0 && stencil_mode == 0) {
+        *error = "depth/stencil resolve: at least one aspect must have a "
+                 "non-NONE resolve mode";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (device->backend->rtl_graphics())
@@ -7174,7 +7260,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         }
                         // On the RTL backend the ROP has already written each
                         // target's exact per-sample average into its own
-                        // resolve attachment as part of the draw job.
+                        // resolve attachment as part of the draw job. A
+                        // clear-only pass (no draw) runs the same ROP resolve
+                        // phase once over all colour targets here.
                         if (!device->backend->rtl_graphics()) {
                             VkResult r = execute_resolve_color(
                                 device, color_img, resolve_img, error);
@@ -7182,6 +7270,42 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         }
                         resolve_img->layout =
                             c.render_pass->resolve_final_layouts[i];
+                    }
+                }
+                if (device->backend->rtl_graphics() && c.framebuffer &&
+                    c.render_pass && c.render_pass->has_resolve &&
+                    !c.render_pass_drew) {
+                    const std::vector<VkImageView_T*>& fb_colors =
+                        c.framebuffer->color_views.empty()
+                            ? std::vector<VkImageView_T*>{
+                                  c.framebuffer->color_view}
+                            : c.framebuffer->color_views;
+                    const uint32_t rc = static_cast<uint32_t>(
+                        c.render_pass->resolve_formats.size());
+                    if ((rc != 0 && rc != fb_colors.size()) ||
+                        c.framebuffer->resolve_views.size() != rc) {
+                        *error = "vkCmdEndRenderPass: invalid resolve "
+                                 "attachments";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    std::vector<VkImage_T*> srcs, dsts;
+                    for (uint32_t i = 0; i < rc; ++i) {
+                        if (!fb_colors[i] || !fb_colors[i]->image ||
+                            !c.framebuffer->resolve_views[i] ||
+                            !c.framebuffer->resolve_views[i]->image) {
+                            *error = "vkCmdEndRenderPass: invalid resolve "
+                                     "attachment " + std::to_string(i);
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        srcs.push_back(fb_colors[i]->image);
+                        dsts.push_back(c.framebuffer->resolve_views[i]->image);
+                    }
+                    if (!srcs.empty()) {
+                        const uint32_t msaa_samples =
+                            image_sample_count(srcs[0]);
+                        VkResult r = execute_rtl_resolve_color_job(
+                            device, srcs, dsts, msaa_samples, error);
+                        if (r != VK_SUCCESS) return r;
                     }
                 }
                 if (c.framebuffer && c.render_pass &&
@@ -9937,6 +10061,22 @@ vkDestroyImage(VkDevice device, VkImage image,
     if (is_obj(&img->h, ObjType::Image)) free_obj(img);
 }
 
+static VkDeviceSize image_bind_alignment(const VkImage_T* img) {
+    const uint32_t samples = image_sample_count(img);
+    if (samples == 4 || samples == 8) {
+        if (!is_depth_image_format(img->info.format)) {
+            // The ROP addresses MSAA colour tables directly from the image
+            // base; every pixel's N samples must stay inside one 64-byte line.
+            return static_cast<VkDeviceSize>(samples) *
+                   format_bytes_per_pixel(img->info.format);
+        }
+        if (img->info.format == VK_FORMAT_D24_UNORM_S8_UINT) {
+            return static_cast<VkDeviceSize>(samples) * 4;
+        }
+    }
+    return 16;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(
     VkDevice device, VkImage image, VkMemoryRequirements* pMemoryRequirements) {
     if (!valid_device(device) || !pMemoryRequirements) return;
@@ -9944,7 +10084,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(
     VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
     if (!is_obj(&img->h, ObjType::Image)) return;
     pMemoryRequirements->size = img->size;
-    pMemoryRequirements->alignment = 16;
+    pMemoryRequirements->alignment = image_bind_alignment(img);
     pMemoryRequirements->memoryTypeBits = 1;
 }
 
@@ -9958,8 +10098,11 @@ vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory,
     if (!is_obj(&img->h, ObjType::Image) ||
         !is_obj(&m->h, ObjType::DeviceMemory))
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (memoryOffset % 16 != 0) {
-        ICD_ERROR("vkBindImageMemory: offset must be 16-byte aligned");
+    const VkDeviceSize required_alignment = image_bind_alignment(img);
+    if (memoryOffset % required_alignment != 0) {
+        ICD_ERROR("vkBindImageMemory: offset must be %llu-byte aligned for "
+                  "this image format/sample count",
+                  static_cast<unsigned long long>(required_alignment));
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (memoryOffset > m->size || img->size > m->size - memoryOffset) {
@@ -10325,11 +10468,6 @@ static VkResult create_render_pass_impl(
         }
         const bool src_has_stencil =
             is_stencil_image_format(depth_att->format);
-        if (ds_resolve->depthResolveMode == VK_RESOLVE_MODE_NONE) {
-            ICD_ERROR("vkCreateRenderPass: depthResolveMode NONE is not "
-                      "valid for a depth/stencil resolve attachment");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
         if (!resolve_mode_code(ds_resolve->depthResolveMode, false,
                                &rp_depth_mode_tmp)) {
             ICD_ERROR("vkCreateRenderPass: unsupported depthResolveMode 0x%x",
@@ -10344,9 +10482,9 @@ static VkResult create_render_pass_impl(
                       static_cast<unsigned>(ds_resolve->stencilResolveMode));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (src_has_stencil && rp_stencil_mode_tmp == 0) {
-            ICD_ERROR("vkCreateRenderPass: a stencil depth/stencil format "
-                      "requires a non-NONE stencilResolveMode");
+        if (rp_depth_mode_tmp == 0 && rp_stencil_mode_tmp == 0) {
+            ICD_ERROR("vkCreateRenderPass: depthResolveMode and "
+                      "stencilResolveMode must not both be NONE");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (!src_has_stencil && rp_stencil_mode_tmp != 0) {
@@ -12782,6 +12920,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->index_type = VK_INDEX_TYPE_UINT16;
         cb->active_render_pass = nullptr;
         cb->active_framebuffer = nullptr;
+        cb->active_render_pass_drew = false;
         cb->active_dynamic_rendering = false;
         cb->active_color_views.clear();
         cb->active_color_formats.clear();
@@ -12856,6 +12995,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
+    cb->active_render_pass_drew = false;
     cb->active_dynamic_rendering = false;
     cb->active_color_views.clear();
     cb->active_color_formats.clear();
@@ -12927,6 +13067,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
+    cb->active_render_pass_drew = false;
     cb->active_dynamic_rendering = false;
     cb->active_color_views.clear();
     cb->active_color_formats.clear();
@@ -13039,6 +13180,7 @@ void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
     c->render_pass = cb->active_render_pass;
     c->framebuffer = cb->active_framebuffer;
     c->dynamic_rendering = cb->active_dynamic_rendering;
+    if (cb->active_render_pass) cb->active_render_pass_drew = true;
     c->color_views = cb->active_color_views;
     c->color_formats = cb->active_color_formats;
     c->depth_view = cb->active_depth_view;
@@ -13526,6 +13668,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         c.depth_clear = pBeginInfo->pClearValues[color_count];
     commandBuffer->active_render_pass = rp;
     commandBuffer->active_framebuffer = fb;
+    commandBuffer->active_render_pass_drew = false;
     commandBuffer->active_clear = c.clear_value;
     commandBuffer->active_depth_clear = c.depth_clear;
     commandBuffer->cmds.push_back(std::move(c));
@@ -13552,9 +13695,11 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     c.kind = Cmd::Kind::EndRenderPass;
     c.render_pass = commandBuffer->active_render_pass;
     c.framebuffer = commandBuffer->active_framebuffer;
+    c.render_pass_drew = commandBuffer->active_render_pass_drew;
     commandBuffer->cmds.push_back(std::move(c));
     commandBuffer->active_render_pass = nullptr;
     commandBuffer->active_framebuffer = nullptr;
+    commandBuffer->active_render_pass_drew = false;
 }
 
 // Dynamic rendering is a second front end onto the same attachment machinery:

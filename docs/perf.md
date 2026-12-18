@@ -585,7 +585,8 @@ separate 1× raw-depth u32 and 1× u8 stencil outputs (`ROP_RESOLVE_DEPTH_BASE`/
 `ROP_RESOLVE_STENCIL_BASE`) for 4×/8× jobs, including zero-fragment resolve
 jobs; the depth modes are sample-zero, average, min and max over the storage
 raw depth field (24-bit for D24/D24S8, 32-bit for D32), and stencil supports
-sample-zero, min and max (average faults 3). The ICD depth/stencil resolve
+sample-zero, min and max (average faults 3); mode 0 for one aspect leaves that
+resolve output array untouched. The ICD depth/stencil resolve
 path stages per-sample depths to the 24-bit domain and re-encodes D32 outputs
 with `depth_from_24`, which is the byte-exact RefBackend/RTL contract.
 
