@@ -38,6 +38,13 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   val interp2    = Input(Bool())
   val noPersp0   = Input(Bool())
   val noPersp1   = Input(Bool())
+  // G6.5 centroid interpolation flags for the two RTL-interpolated varying
+  // blocks: evaluate the block at the first (lowest-id) covered sample
+  // position when MSAA is active; sample shading still evaluates every
+  // non-flat input at the shaded sample position.  Valid with interp/interp2
+  // only; derivatives with centroid fault loudly.
+  val centroid0  = Input(Bool())
+  val centroid1  = Input(Bool())
   // G6.5: fixed-pattern sample count. 1x, 4x and 8x are implemented; any
   // other value faults with code 2 rather than silently rasterizing 1x.
   // Four bits: 8 does not fit in the legacy three-bit field.
@@ -63,6 +70,9 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   // word 26) with depth and varyings evaluated at that sample position.
   // Rejected when samples is not 4 or 8.
   val sampleShading = Input(Bool())
+  // Fractional sample shading: number of covered samples shaded per pixel
+  // (0 = all).  Must be 1..samples when sampleShading is set.
+  val shadedSamples = Input(UInt(4.W))
   val busy       = Output(Bool())
   val done       = Output(Bool())      // one-cycle pulse
   val fragCount  = Output(UInt(32.W))
@@ -91,9 +101,12 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "interp2"    -> interp2,
     "noPersp0"   -> noPersp0,
     "noPersp1"   -> noPersp1,
+    "centroid0"  -> centroid0,
+    "centroid1"  -> centroid1,
     "samples"    -> samples,
     "derivatives" -> derivatives,
     "sampleShading" -> sampleShading,
+    "shadedSamples" -> shadedSamples,
     "primKind"   -> primKind,
     "pointSize"  -> pointSize,
     "lineWidth"  -> lineWidth,
@@ -234,6 +247,9 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val lineWidth = RegInit(65536.U(32.W))
   val derivEn = RegInit(false.B)
   val sampleShading = RegInit(false.B)
+  val shadedSamples = RegInit(0.U(4.W))
+  val centroid0 = RegInit(false.B)
+  val centroid1 = RegInit(false.B)
   val scissorX = RegInit(0.S(32.W))
   val scissorY = RegInit(0.S(32.W))
   val scissorW = RegInit(0xFFFF.U(32.W))  // full-screen until programmed
@@ -262,6 +278,11 @@ class Rasterizer(c: AuroraConfig) extends Module {
   // sampRem holds the remaining covered samples of the current pixel.
   val sampIdx = RegInit(0.U(3.W))
   val sampRem = RegInit(0.U(8.W))
+  // Fractional sample shading: first selected (lowest-id) sample and the
+  // covered samples replicated from it (all higher selected samples keep
+  // their own single-bit records).
+  val firstSampIdx = RegInit(0.U(3.W))
+  val unshadedMask = RegInit(0.U(8.W))
 
   io.busy := busy
   io.done := done
@@ -307,6 +328,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val msaa4 = samples === 4.U
   val msaa8 = samples === 8.U
   val msaa = msaa4 || msaa8
+  val sampleCount = Mux(msaa8, 8.U(4.W), 4.U(4.W))
   val perSample = sampleShading && msaa
   // G6.2d derivatives use the same second 64-byte line (line 1) as MSAA, so a
   // job is either MSAA or derivative-producing. The host rejects the
@@ -615,6 +637,20 @@ class Rasterizer(c: AuroraConfig) extends Module {
     Mux(msaa8, full, full & 0xF.U(8.W))
   }
 
+  /** Select the lowest `n` set bits of an 8-bit sample mask (n >= 1).
+    * Used by fractional sample shading: shaded samples are the first n
+    * covered sample ids; remaining covered samples are unshaded and are
+    * replicated from the lowest selected sample.
+    */
+  def selectLowest(mask: UInt, n: UInt): UInt = {
+    val bits = (0 until 8).map { s =>
+      val lower = (0 until s).map(i => mask(i).asUInt).foldLeft(0.U(4.W))(
+        (a, b) => a + b)
+      mask(s) && (lower < n)
+    }
+    VecInit(bits).asUInt
+  }
+
   def pixelCovered(x: UInt, y: UInt): Bool =
     Mux(msaa, sampleMaskAt(x, y).orR, coveredAt(x, y))
 
@@ -728,8 +764,28 @@ class Rasterizer(c: AuroraConfig) extends Module {
   }
 
   val interpInvw = satU32(signedDiv(S, area))
-  val interpAttrs = interpSlot(io.noPersp0, av0, av1, av2)
-  val interpAttrs2 = interpSlot(io.noPersp1, bv0, bv1, bv2)
+  val fragMaskFull = sampleMaskAt(fragX, fragY)
+  // Shared centroid position: first (lowest-id) covered sample when MSAA is
+  // active and not in per-sample shading.  Sample shading always evaluates
+  // all non-flat varyings at the current shaded sample position; at 1x the
+  // single sample is the pixel centre (`se*`), so centroid is a no-op.
+  val firstCovIdx = PriorityEncoder(fragMaskFull)
+  val (cc0, cc1, cc2) = sampleEdgeValuesDyn(fragX, fragY, firstCovIdx)
+  val centRaw0 = Mux(perSample, use0, Mux(msaa, cc0, use0))
+  val centRaw1 = Mux(perSample, use1, Mux(msaa, cc1, use1))
+  val centRaw2 = Mux(perSample, use2, Mux(msaa, cc2, use2))
+  val attr0E0 = Mux(centroid0, centRaw0, use0)
+  val attr0E1 = Mux(centroid0, centRaw1, use1)
+  val attr0E2 = Mux(centroid0, centRaw2, use2)
+  val attr1E0 = Mux(centroid1, centRaw0, use0)
+  val attr1E1 = Mux(centroid1, centRaw1, use1)
+  val attr1E2 = Mux(centroid1, centRaw2, use2)
+  val interpAttrs = Mux(io.interp,
+    interpSlotAt(attr0E0, attr0E1, attr0E2, io.noPersp0, av0, av1, av2),
+    VecInit(Seq.fill(4)(0.U(32.W))))
+  val interpAttrs2 = Mux(io.interp2,
+    interpSlotAt(attr1E0, attr1E1, attr1E2, io.noPersp1, bv0, bv1, bv2),
+    VecInit(Seq.fill(4)(0.U(32.W))))
 
   // ------------------------------------------- point/line interpolation
   // Points take every attribute from their single vertex. Lines use the
@@ -867,10 +923,16 @@ class Rasterizer(c: AuroraConfig) extends Module {
     satU24(signedDiv(n, area))
   }
 
-  val fragMaskFull = sampleMaskAt(fragX, fragY)
-  val fragCoverage = Mux(perSample,
-    (1.U(8.W) << sampIdx), fragMaskFull)
+  val unshMaskEff = Mux(perSample, unshadedMask, 0.U(8.W))
+  val perSampleWriteCov = (1.U(8.W) << sampIdx) |
+    Mux(sampIdx === firstSampIdx, unshMaskEff, 0.U(8.W))
+  val fragCoverage = Mux(perSample, perSampleWriteCov, fragMaskFull)
   val fragSampleDepths = VecInit((0 until 8).map(s => sampleDepthAt(fragX, fragY, s)))
+  // Unshaded covered samples take the lowest selected sample's depth; their
+  // record coverage is owned by that selected sample's fragment record.
+  val fragSampleDepthsEff = VecInit((0 until 8).map { s =>
+    Mux(unshMaskEff(s), fragSampleDepths(firstSampIdx), fragSampleDepths(s))
+  })
 
   // ------------------------------------------------------- fragment record
   // Little-endian 512-bit write payload; word 0 is in bits 31:0.
@@ -907,8 +969,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val fragWords2 = VecInit(Seq(
     fragCoverage.pad(32)
   ) ++ (0 until 8).map { s =>
-    if (s < 4) fragSampleDepths(s).pad(32)
-    else Mux(msaa8, fragSampleDepths(s), 0.U(32.W)).pad(32)
+    if (s < 4) fragSampleDepthsEff(s).pad(32)
+    else Mux(msaa8, fragSampleDepthsEff(s), 0.U(32.W)).pad(32)
   } ++ Seq(
     Mux(perSample, sampIdx.pad(32), 0.U(32.W)),
     Mux(perSample, fragMaskFull.pad(32), 0.U(32.W))
@@ -924,6 +986,16 @@ class Rasterizer(c: AuroraConfig) extends Module {
                   // G6.5 sample-rate shading is defined for 4x/8x MSAA only.
                   (io.sampleShading && io.samples =/= 4.U &&
                    io.samples =/= 8.U) ||
+                  // Fractional sample shading count is 1..samples (0 = all);
+                  // reject out-of-range or count without sample shading.
+                  (io.shadedSamples =/= 0.U && !io.sampleShading) ||
+                  (io.sampleShading && io.shadedSamples =/= 0.U &&
+                   io.shadedSamples > io.samples) ||
+                  // Centroid flags require the corresponding interpolated
+                  // block and cannot be combined with derivatives.
+                  (io.centroid0 && !io.interp) ||
+                  (io.centroid1 && !io.interp2) ||
+                  (io.derivatives && (io.centroid0 || io.centroid1)) ||
                   // G6.11: point/line rasterization is 1x only. MSAA lines
                   // and points and derivatives on them are rejected loudly
                   // (fault 2) instead of silently using the triangle path.
@@ -990,8 +1062,13 @@ class Rasterizer(c: AuroraConfig) extends Module {
         lineWidth := io.lineWidth
         derivEn := io.derivatives
         sampleShading := io.sampleShading
+        shadedSamples := io.shadedSamples
+        centroid0 := io.centroid0
+        centroid1 := io.centroid1
         sampIdx := 0.U
         sampRem := 0.U
+        firstSampIdx := 0.U
+        unshadedMask := 0.U
         scissorX := io.scissorX
         scissorY := io.scissorY
         scissorW := io.scissorW
@@ -1089,9 +1166,15 @@ class Rasterizer(c: AuroraConfig) extends Module {
           fragY := rowY
           when(perSample) {
             val cov = sampleMaskAt(nextX, rowY)
-            val first = PriorityEncoder(cov)
+            val nReq = Mux(shadedSamples === 0.U ||
+                           shadedSamples >= sampleCount,
+                           sampleCount, shadedSamples)
+            val sel = selectLowest(cov, nReq)
+            val first = PriorityEncoder(sel)
             sampIdx := first
-            sampRem := cov & ~(1.U(8.W) << first)
+            sampRem := sel & ~(1.U(8.W) << first)
+            firstSampIdx := first
+            unshadedMask := cov & ~sel
           }
           state := sFrag
         }

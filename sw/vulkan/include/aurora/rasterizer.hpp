@@ -66,8 +66,14 @@ struct RasterConfig {
     uint32_t max_fragments = 1u << 22;
     // Supported sample counts: 1 (pixel centre), 4 and 8 (fixed patterns).
     uint32_t samples = 1;
-    // Per-sample shading (4x/8x only): one fragment record per covered sample.
+    // Per-sample shading (4x/8x only): one fragment record per shaded sample.
     bool sample_shading = false;
+    // Fractional sample shading: number of covered samples to shade per pixel
+    // in 1..samples (0 = all samples). Selection is the lowest N covered
+    // sample ids at each pixel; unshaded covered samples are replicated from
+    // the lowest selected sample (the record emitted for it carries their
+    // coverage and depth). Ignored when sample_shading is false.
+    uint32_t shaded_samples = 0;
     // Pipeline sample mask used for gl_SampleMaskIn; 0xFFFFFFFF means all.
     uint32_t sample_mask = 0xFFFFFFFFu;
     // Byte offset of the optional sample-builtins block in the fragment
@@ -91,6 +97,12 @@ struct RasterConfig {
     // 0 = smooth (perspective-correct), 1 = flat (provoking vertex),
     // 2 = noperspective (linear in screen space).  Empty means all smooth.
     std::vector<uint8_t> varying_mode;
+    // Per-varying centroid qualifier, parallel to `varying_offsets`.  Empty
+    // means no centroid interpolation.  When set, the varying is evaluated at
+    // the lowest-id covered sample position of the pixel (with MSAA; at 1x or
+    // under sample shading it is the pixel-centre / shaded-sample position,
+    // matching the shared centroid rule).  Flat slots ignore the qualifier.
+    std::vector<uint8_t> varying_centroid;
     // G6.2d: optional per-varying staging byte offset for ddx/ddy.  A zero
     // entry means no derivative is produced for that varying; non-zero writes
     // ddx at the offset and ddy 16 bytes later.  The derivative is the forward
@@ -116,7 +128,10 @@ struct RasterStats {
 };
 
 // Per-fragment MSAA coverage.  `sample_info[i]` describes the fragment record
-// `i` written to the fragments vector (one entry per shaded pixel).
+// `i` written to the fragments vector (one entry per shaded pixel or per
+// shaded sample).  Under fractional sample shading a record's coverage_mask
+// also includes the unshaded covered samples replicated from that record;
+// depth[] holds the replicated depth for every covered bit in coverage_mask.
 struct RasterSampleInfo {
     // Bit s is set when fixed sample position s is inside the triangle.
     uint32_t coverage_mask = 0;

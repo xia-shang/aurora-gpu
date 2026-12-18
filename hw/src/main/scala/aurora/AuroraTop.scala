@@ -310,12 +310,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rInterp2 = RegInit(false.B)
   val rNoPersp0 = RegInit(false.B)
   val rNoPersp1 = RegInit(false.B)
+  val rCentroid0 = RegInit(false.B)
+  val rCentroid1 = RegInit(false.B)
   val rSamples = RegInit(1.U(4.W))
   val rDeriv = RegInit(false.B)
   val rPrimKind = RegInit(0.U(2.W))
   val rPointSize = RegInit(65536.U(32.W))
   val rLineWidth = RegInit(65536.U(32.W))
   val rSampleShading = RegInit(false.B)
+  val rShadedSamples = RegInit(0.U(4.W))
   val rasterStart = RegInit(false.B)
   rasterStart := false.B
   val rasterDone = RegInit(false.B)
@@ -819,7 +822,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_SCISSOR_Y.U(16.W) -> rScissorY.asUInt,
       HostRegs.RASTER_SCISSOR_W.U(16.W) -> rScissorW,
       HostRegs.RASTER_SCISSOR_H.U(16.W) -> rScissorH,
-      HostRegs.RASTER_INTERP.U(16.W) -> Cat(0.U(28.W), rNoPersp1, rNoPersp0, rInterp2, rInterp),
+      HostRegs.RASTER_INTERP.U(16.W) -> Cat(0.U(26.W), rCentroid1, rCentroid0, rNoPersp1, rNoPersp0, rInterp2, rInterp),
       HostRegs.RASTER_STATUS.U(16.W) -> Cat(0.U(29.W), rasterFault =/= 0.U, rasterDone, raster.io.busy),
       HostRegs.RASTER_COUNT.U(16.W) -> raster.io.fragCount,
       HostRegs.RASTER_DBG0.U(16.W) -> Cat(0.U(10.W), raster.io.dbgPending, raster.io.dbgState, 0.U(1.W)),
@@ -832,6 +835,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_POINTSIZE.U(16.W) -> rPointSize,
       HostRegs.RASTER_LINEWIDTH.U(16.W) -> rLineWidth,
       HostRegs.RASTER_SAMPLE_SHADING.U(16.W) -> Cat(0.U(31.W), rSampleShading),
+      HostRegs.RASTER_SHADED_SAMPLES.U(16.W) -> Cat(0.U(28.W), rShadedSamples),
       HostRegs.ASM_STATUS.U(16.W) -> Cat(0.U(29.W), asmFault =/= 0.U, asmDone, asm.io.busy),
       HostRegs.ASM_TRI_COUNT.U(16.W) -> asm.io.triCount,
       HostRegs.ASM_DBG.U(16.W) -> Cat(0.U(26.W), asm.io.dbgState),
@@ -1169,6 +1173,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         rInterp2 := io.host.wdata(1)
         rNoPersp0 := io.host.wdata(2)
         rNoPersp1 := io.host.wdata(3)
+        rCentroid0 := io.host.wdata(4)
+        rCentroid1 := io.host.wdata(5)
       }
       is(HostRegs.RASTER_SAMPLES.U(16.W)) { rSamples := io.host.wdata(3, 0) }
       is(HostRegs.RASTER_DERIV.U(16.W)) { rDeriv := io.host.wdata(0) }
@@ -1177,6 +1183,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.RASTER_LINEWIDTH.U(16.W)) { rLineWidth := io.host.wdata }
       is(HostRegs.RASTER_SAMPLE_SHADING.U(16.W)) {
         rSampleShading := io.host.wdata(0)
+      }
+      is(HostRegs.RASTER_SHADED_SAMPLES.U(16.W)) {
+        rShadedSamples := io.host.wdata(3, 0)
       }
       is(HostRegs.RASTER_START.U(16.W)) {
         when(io.host.wdata(0)) {
@@ -1692,6 +1701,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   raster.io.interp2 := rInterp2
   raster.io.noPersp0 := rNoPersp0
   raster.io.noPersp1 := rNoPersp1
+  raster.io.centroid0 := Mux(cpEnableSrc, false.B, rCentroid0)
+  raster.io.centroid1 := Mux(cpEnableSrc, false.B, rCentroid1)
   // The CP DRAW descriptor is still the 1x layout; host MMIO selects MSAA.
   raster.io.samples := Mux(cpEnableSrc, 1.U, rSamples)
   // The CP DRAW descriptor has no derivative bit either; host MMIO owns it.
@@ -1704,6 +1715,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // The CP DRAW descriptor remains the legacy 1x path; host MMIO selects
   // per-sample shading for raw 4x/8x raster jobs.
   raster.io.sampleShading := Mux(cpEnableSrc, false.B, rSampleShading)
+  raster.io.shadedSamples := Mux(cpEnableSrc, 0.U, rShadedSamples)
   cp.io.raster.busy := raster.io.busy
   cp.io.raster.done := raster.io.done
   cp.io.raster.fragCount := raster.io.fragCount

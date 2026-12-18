@@ -998,6 +998,15 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        "fragment derivatives with sample-rate shading are not "
                        "supported");
     }
+    if (job.shaded_samples != 0 && !job.sample_shading) {
+        return failure(FaultCode::IllegalInstruction,
+                       "a shaded sample count requires sample-rate shading");
+    }
+    if (job.sample_shading && job.shaded_samples > job.samples) {
+        return failure(FaultCode::IllegalInstruction,
+                       "the shaded sample count cannot exceed the sample "
+                       "count");
+    }
     if (job.topology > 9) {
         return failure(FaultCode::IllegalInstruction,
                        "primitive assembly supports triangle/point/line "
@@ -1166,7 +1175,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.interp_mode) + " " +
                   std::to_string(job.samples) + " " +
                   std::to_string(job.derivatives ? 1 : 0) + " " +
-                  std::to_string(job.sample_shading ? 1 : 0) + " K " +
+                  std::to_string(job.sample_shading ? 1 : 0) + " " +
+                  std::to_string(job.shaded_samples) + " K " +
                   std::to_string(job.prim_kind) + " " +
                   std::to_string(job.point_size) + " " +
                   std::to_string(job.line_width) + " P " +
@@ -1195,7 +1205,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.interp_mode) + " " +
                   std::to_string(job.samples) + " " +
                   std::to_string(job.derivatives ? 1 : 0) + " " +
-                  std::to_string(job.sample_shading ? 1 : 0) + " K " +
+                  std::to_string(job.sample_shading ? 1 : 0) + " " +
+                  std::to_string(job.shaded_samples) + " K " +
                   std::to_string(job.prim_kind) + " " +
                   std::to_string(job.point_size) + " " +
                   std::to_string(job.line_width) + "\n";

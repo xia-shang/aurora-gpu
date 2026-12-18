@@ -570,6 +570,12 @@ public:
             r.graphics.noperspective_input_locations.assign(
                 noperspective_input_locations_.begin(),
                 noperspective_input_locations_.end());
+            r.graphics.centroid_input_locations.assign(
+                centroid_input_locations_.begin(),
+                centroid_input_locations_.end());
+            r.graphics.sample_input_locations.assign(
+                sample_input_locations_.begin(),
+                sample_input_locations_.end());
             r.graphics.has_derivatives = has_derivatives_;
             r.graphics.derivative_input_locations.assign(
                 derivative_locations_.begin(), derivative_locations_.end());
@@ -1838,10 +1844,20 @@ private:
                 return fail(error, "integer fragment input '" + label +
                                        "' must use a flat interpolation "
                                        "qualifier");
-            if (dec->has_flat)
+            if (dec->has_flat) {
                 flat_input_locations_.insert(dec->location);
-            if (dec->has_noperspective)
-                noperspective_input_locations_.insert(dec->location);
+            } else {
+                if (dec->has_centroid && dec->has_sample)
+                    return fail(error, "fragment input '" + label +
+                                           "' combines Centroid and Sample "
+                                           "interpolation decorations");
+                if (dec->has_noperspective)
+                    noperspective_input_locations_.insert(dec->location);
+                if (dec->has_centroid)
+                    centroid_input_locations_.insert(dec->location);
+                if (dec->has_sample)
+                    sample_input_locations_.insert(dec->location);
+            }
         }
         input_locations_.insert(dec->location);
         max_in_location_ = std::max(max_in_location_, dec->location);
@@ -5900,6 +5916,12 @@ private:
                             std::to_string(loc) +
                             " is not supported (flat inputs have no "
                             "interpolated gradient)");
+        if (centroid_input_locations_.count(loc))
+            return fail(error,
+                        "dFdx/dFdy/fwidth of centroid-qualified fragment "
+                        "input location " +
+                            std::to_string(loc) +
+                            " is not supported in this increment");
         derivative_locations_.insert(loc);
         if (comp > 3)
             return fail(error, "derivative component is outside the vec4");
@@ -5936,23 +5958,29 @@ private:
             std::string gx, gy;
             if (!fwidth) {
                 const bool ok = value_derivative(c, ddy, &gx, error);
-                if (!ok)
-                    return fail(error,
-                                "dFdx/dFdy/fwidth of an expression that is not "
-                                "a direct fragment input (or a linear "
-                                "expression of one) is not supported by the "
-                                "Aurora front-end");
+                if (!ok) {
+                    if (error->empty())
+                        return fail(error,
+                                    "dFdx/dFdy/fwidth of an expression that is "
+                                    "not a direct fragment input (or a linear "
+                                    "expression of one) is not supported by "
+                                    "the Aurora front-end");
+                    return false;
+                }
                 out->ty = "float";
                 out->uniform = false;
                 out->text = gx;
                 return true;
             }
             if (!value_derivative(c, false, &gx, error) ||
-                !value_derivative(c, true, &gy, error))
-                return fail(error,
-                            "fwidth of an expression with no known "
-                            "fragment-input gradient is not supported by the "
-                            "Aurora front-end");
+                !value_derivative(c, true, &gy, error)) {
+                if (error->empty())
+                    return fail(error,
+                                "fwidth of an expression with no known "
+                                "fragment-input gradient is not supported by "
+                                "the Aurora front-end");
+                return false;
+            }
             out->ty = "float";
             out->uniform = false;
             const std::string absx =
@@ -6370,6 +6398,8 @@ private:
     std::set<uint32_t> output_locations_;
     std::set<uint32_t> flat_input_locations_;
     std::set<uint32_t> noperspective_input_locations_;
+    std::set<uint32_t> centroid_input_locations_;
+    std::set<uint32_t> sample_input_locations_;
     std::set<uint32_t> derivative_locations_;
 
     uint32_t smem_bytes_ = 0;

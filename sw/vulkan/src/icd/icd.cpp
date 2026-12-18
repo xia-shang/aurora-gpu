@@ -4131,6 +4131,21 @@ bool sample_position(uint32_t samples, uint32_t sample_id, float* x,
     return false;
 }
 
+// Vulkan fractional sample shading: number of unique sample locations shaded
+// per covered pixel is max(1, ceil(minSampleShading * rasterizationSamples)),
+// capped at the sample count.  The RTL/host rasterizers deterministically
+// select the lowest N covered sample ids and replicate the lowest selected
+// sample's result to the remaining covered samples.
+uint32_t shaded_sample_count(float min_sample_shading, uint32_t samples) {
+    if (!(min_sample_shading > 0.0f)) return 1u;
+    const double product = static_cast<double>(min_sample_shading) *
+                           static_cast<double>(samples);
+    long long n = static_cast<long long>(std::ceil(product));
+    if (n < 1) n = 1;
+    if (n > static_cast<long long>(samples)) n = samples;
+    return static_cast<uint32_t>(n);
+}
+
 // Maps a Vulkan compare op to the RTL 2-bit depth function.
 bool rtl_depth_function(VkCompareOp op, uint32_t* out) {
     // ROP v2 order: 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER, 4 GREATER,
@@ -5286,7 +5301,17 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // blocks. The two features share line 1, so the ICD rejects their
     // combination before the job (see the derivative validation below).
     const bool msaa = samples >= 4;
-    const bool sample_shading = msaa && p->graphics.sample_shading;
+    const bool force_sample_shading =
+        msaa && !fi.sample_input_locations.empty();
+    const bool sample_shading =
+        msaa && (p->graphics.sample_shading || force_sample_shading);
+    const uint32_t shaded_samples =
+        sample_shading
+            ? (force_sample_shading
+                   ? samples
+                   : shaded_sample_count(p->graphics.min_sample_shading,
+                                         samples))
+            : 0u;
     const uint32_t frag_stride =
         (msaa || fi.has_derivatives) ? 128u : 64u;
     // The derivative line is consumed by the host glue below; the RTL ROP
@@ -5419,6 +5444,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                          fi.noperspective_input_locations.end(),
                          loc) != fi.noperspective_input_locations.end();
     };
+    auto is_centroid = [&](uint32_t loc) {
+        return std::find(fi.centroid_input_locations.begin(),
+                         fi.centroid_input_locations.end(),
+                         loc) != fi.centroid_input_locations.end();
+    };
     std::vector<uint32_t> rtl_locs;
     uint32_t flat_loc = 0;
     bool have_flat = false;
@@ -5435,9 +5465,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.attr_offset = rtl_interp ? 16u + 16u * rtl_locs[0] : 0u;
     rj.attr2_offset = rtl_interp2 ? 16u + 16u * rtl_locs[1] : 0u;
     rj.interp_mode = (uint32_t)(rtl_interp && is_noperspective(rtl_locs[0]))
-                   | ((uint32_t)(rtl_interp2 && is_noperspective(rtl_locs[1])) << 1);
+                   | ((uint32_t)(rtl_interp2 && is_noperspective(rtl_locs[1])) << 1)
+                   | ((uint32_t)(rtl_interp && is_centroid(rtl_locs[0])) << 2)
+                   | ((uint32_t)(rtl_interp2 && is_centroid(rtl_locs[1])) << 3);
     rj.samples = samples;
     rj.sample_shading = sample_shading;
+    rj.shaded_samples = shaded_samples;
     // G6.2d: derivatives are available for exactly the locations the
     // rasterizer interpolates (the first two non-flat inputs). Everything
     // else -- a flat input, or a third smooth input that stays on the host --
@@ -5452,6 +5485,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      "supported in this increment (derivatives share the "
                      "rasterizer's second record line with MSAA coverage)";
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        for (uint32_t loc : fi.centroid_input_locations) {
+            if (!is_flat(loc)) {
+                *error = "vkCmdDraw: fragment derivatives with centroid-"
+                         "qualified fragment input location " +
+                         std::to_string(loc) + " are not supported";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         }
         for (uint32_t loc : fi.derivative_input_locations) {
             const bool supported =
@@ -5771,6 +5812,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         const bool is_point = rj.prim_kind == 1;
         const bool is_line = rj.prim_kind == 2;
         double l0 = 0.0, l1 = 0.0, l2 = 0.0, denom = 0.0;
+        double area2 = 0.0;
         bool front = true;
         if (is_point) {
             // A point's fragment carries the single vertex's data.
@@ -5791,8 +5833,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             if (!(std::fabs(denom) >= 1e-12)) continue;
             front = true;
         } else {
-            const double area2 =
-                edge(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
+            area2 = edge(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
             if (!(std::fabs(area2) >= 1e-12)) continue;
             front = front_ccw ? (area2 < 0.0) : (area2 > 0.0);
             l0 = edge(sx[1], sy[1], sx[2], sy[2], px, py) / area2;
@@ -5800,6 +5841,38 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             l2 = 1.0 - l0 - l1;
             denom = l0 * iw[0] + l1 * iw[1] + l2 * iw[2];
             if (!(std::fabs(denom) >= 1e-12)) continue;
+        }
+        // Host-interpolated (third and later) centroid varyings evaluate at
+        // the same shared centroid position: the lowest-id covered sample
+        // when MSAA is active and sample shading is off; under sample shading
+        // the base l/denom already point at the shaded sample position, and
+        // at 1x the pixel centre is the centroid.
+        bool centroid_point = false;
+        double cl0 = l0, cl1 = l1, cl2 = l2, cdenom = denom;
+        if (msaa && !sample_shading && !is_point && !is_line &&
+            !fi.centroid_input_locations.empty() &&
+            std::fabs(area2) >= 1e-12) {
+            uint32_t first_cov = 0;
+            bool found_cov = false;
+            for (uint32_t s = 0; s < samples; ++s) {
+                if ((rec_full_cov & (1u << s)) != 0) {
+                    first_cov = s;
+                    found_cov = true;
+                    break;
+                }
+            }
+            if (found_cov) {
+                float ox = 0.5f, oy = 0.5f;
+                if (!sample_position(samples, first_cov, &ox, &oy))
+                    continue;
+                const double cx = static_cast<double>(x) + ox;
+                const double cy = static_cast<double>(y) + oy;
+                cl0 = edge(sx[1], sy[1], sx[2], sy[2], cx, cy) / area2;
+                cl1 = edge(sx[2], sy[2], sx[0], sy[0], cx, cy) / area2;
+                cl2 = 1.0 - cl0 - cl1;
+                cdenom = cl0 * iw[0] + cl1 * iw[1] + cl2 * iw[2];
+                centroid_point = std::fabs(cdenom) >= 1e-12;
+            }
         }
 
         uint32_t rtl_depth = 0;
@@ -5891,7 +5964,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             }
             float value[4];
             const bool flat = is_flat(loc);
+            const bool centroid = !flat && is_centroid(loc);
             const bool noperspective = is_noperspective(loc);
+            const double ql0 = centroid && centroid_point ? cl0 : l0;
+            const double ql1 = centroid && centroid_point ? cl1 : l1;
+            const double ql2 = centroid && centroid_point ? cl2 : l2;
+            const double qdenom = centroid && centroid_point ? cdenom : denom;
             for (int c = 0; c < 4; ++c) {
                 if (flat) {
                     // Vulkan default LAST_VERTEX: a line's provoking vertex
@@ -5900,15 +5978,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                     value[c] = (is_line && rj.provoking_last) ? v[1][c]
                                                               : v[0][c];
                 } else if (noperspective) {
-                    const double a = l0 * v[0][c];
-                    const double b = l1 * v[1][c];
-                    const double d = l2 * v[2][c];
+                    const double a = ql0 * v[0][c];
+                    const double b = ql1 * v[1][c];
+                    const double d = ql2 * v[2][c];
                     value[c] = static_cast<float>(a + b + d);
                 } else {
-                    const double a = l0 * iw[0] * v[0][c];
-                    const double b = l1 * iw[1] * v[1][c];
-                    const double d = l2 * iw[2] * v[2][c];
-                    value[c] = static_cast<float>((a + b + d) / denom);
+                    const double a = ql0 * iw[0] * v[0][c];
+                    const double b = ql1 * iw[1] * v[1][c];
+                    const double d = ql2 * iw[2] * v[2][c];
+                    value[c] = static_cast<float>((a + b + d) / qdenom);
                 }
             }
             std::memcpy(fin_rec + 32 + 16 * loc, value, 16);
@@ -6614,7 +6692,19 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
     cfg.cull_back = (p->graphics.cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
     cfg.max_fragments = 1u << 20;
     cfg.samples = image_sample_count(image);
-    cfg.sample_shading = cfg.samples >= 4 && p->graphics.sample_shading;
+    const bool host_msaa = cfg.samples >= 4;
+    const bool host_force_sample =
+        host_msaa && !fi.sample_input_locations.empty();
+    const bool host_sample_shading =
+        host_msaa && (p->graphics.sample_shading || host_force_sample);
+    cfg.sample_shading = host_sample_shading;
+    cfg.shaded_samples =
+        host_sample_shading
+            ? (host_force_sample
+                   ? cfg.samples
+                   : shaded_sample_count(p->graphics.min_sample_shading,
+                                         cfg.samples))
+            : 0u;
     cfg.sample_mask = p->graphics.sample_mask;
     cfg.sample_builtins_offset = fi.sample_builtins_offset;
     cfg.prim_kind =
@@ -6634,11 +6724,21 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
     std::vector<uint32_t> varying_offsets;
     varying_offsets.reserve(frag_locs.size());
     for (uint32_t loc : frag_locs) varying_offsets.push_back(32u + 16u * loc);
+    auto host_is_flat = [&](uint32_t loc) {
+        return std::find(fi.flat_input_locations.begin(),
+                         fi.flat_input_locations.end(),
+                         loc) != fi.flat_input_locations.end();
+    };
+    auto host_is_centroid = [&](uint32_t loc) {
+        return std::find(fi.centroid_input_locations.begin(),
+                         fi.centroid_input_locations.end(),
+                         loc) != fi.centroid_input_locations.end();
+    };
     cfg.varying_mode.reserve(frag_locs.size());
+    cfg.varying_centroid.reserve(frag_locs.size());
     for (uint32_t loc : frag_locs) {
-        if (std::find(fi.flat_input_locations.begin(),
-                      fi.flat_input_locations.end(),
-                      loc) != fi.flat_input_locations.end())
+        const bool flat = host_is_flat(loc);
+        if (flat)
             cfg.varying_mode.push_back(1);
         else if (std::find(fi.noperspective_input_locations.begin(),
                            fi.noperspective_input_locations.end(),
@@ -6646,6 +6746,8 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
             cfg.varying_mode.push_back(2);
         else
             cfg.varying_mode.push_back(0);
+        cfg.varying_centroid.push_back(
+            (!flat && host_is_centroid(loc)) ? 1u : 0u);
     }
     const uint32_t frag_stride = fi.input_stride;
     // G6.2d: the host rasterizer consumes the same derivative offsets the RTL
@@ -6660,6 +6762,14 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                      "implicit texture LOD) with 4x/8x MSAA are not "
                      "supported in this increment";
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        for (uint32_t loc : fi.centroid_input_locations) {
+            if (!host_is_flat(loc)) {
+                *error = "vkCmdDraw: fragment derivatives with centroid-"
+                         "qualified fragment input location " +
+                         std::to_string(loc) + " are not supported";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         }
         std::vector<uint32_t> deriv_locs;
         for (uint32_t loc : frag_locs) {
@@ -12715,14 +12825,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             continue;
         }
         if (ms.sampleShadingEnable != VK_FALSE) {
-            // The bounded sample-rate shading contract runs one invocation
-            // per covered sample: minSampleShading must be exactly 1.0.
-            // Fractional rates (or non-finite values) are rejected loudly
-            // instead of silently rounding to pixel shading.
-            if (!(ms.minSampleShading == ms.minSampleShading) ||
-                ms.minSampleShading != 1.0f) {
-                ICD_ERROR("vkCreateGraphicsPipelines: sample shading supports "
-                          "only minSampleShading = 1.0 (got %f)",
+            // G6.5 fractional sample-rate shading: minSampleShading must be
+            // finite and in (0, 1].  The number of samples shaded per covered
+            // pixel is max(1, ceil(minSampleShading * rasterizationSamples)),
+            // selecting the lowest N covered sample ids.
+            if (!(ms.minSampleShading > 0.0f) ||
+                ms.minSampleShading > 1.0f) {
+                ICD_ERROR("vkCreateGraphicsPipelines: sample shading requires "
+                          "minSampleShading in (0, 1] (got %f)",
                           static_cast<double>(ms.minSampleShading));
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
