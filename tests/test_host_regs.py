@@ -47,6 +47,9 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_DEPTH_BOUNDS_MAX", "ROP_DEPTH_BIAS", "ROP_HIZ",
             "ROP_HIZ_TILES", "ROP_HIZ_TILES_REJECTED",
             "ROP_HIZ_FRAGS_SKIPPED", "ROP_HIZ_CYCLES",
+            "ROP_HIZ_L1_TILES", "ROP_HIZ_L1_TILES_REJECTED",
+            "ROP_HIZ_L2_TILES", "ROP_HIZ_L2_TILES_REJECTED",
+            "ROP_HIZ_LEVELS",
             "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
             "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
             "L1_V2_END", "L1I_V2_BASE", "L1I_REQS", "L1I_LINE_BYTES",
@@ -159,6 +162,15 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(l1i & hiz, "the L1I window overlaps Hi-Z")
         self.assertFalse(l1i & mcu, "the L1I window overlaps the MCU window")
         self.assertFalse(l1i & earlyz, "the L1I window overlaps early-Z")
+        hiz_levels = set(range(self.regs["ROP_HIZ_L1_TILES"],
+                               self.regs["ROP_HIZ_LEVELS"] + 4))
+        self.assertFalse(hiz_levels & l1i, "Hi-Z level counters overlap L1I")
+        self.assertFalse(hiz_levels & earlyz,
+                         "Hi-Z level counters overlap early-Z")
+        self.assertFalse(hiz_levels & depth_state,
+                         "Hi-Z level counters overlap depth state")
+        self.assertFalse(hiz_levels & hiz,
+                         "Hi-Z level counters overlap base Hi-Z counters")
         pre = set(range(self.regs["CP_CTX_WG_PROGRESS"],
                         self.regs["CP_CTX_RESUME"] + 4))
         self.assertFalse(pre & earlyz, "the preemption window overlaps early-Z")
@@ -192,7 +204,7 @@ class TestHostMmioWindows(unittest.TestCase):
         for name, block in (("L2 slices", slices), ("early-Z", earlyz),
                             ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
                             ("preemption", pre), ("Hi-Z", hiz),
-                            ("MRT", mrt)):
+                            ("Hi-Z levels", hiz_levels), ("MRT", mrt)):
             self.assertFalse(cp_vm & block,
                              f"CP-VM window overlaps {name}")
         self.assertFalse(cp_vm & depth_state,
@@ -361,6 +373,11 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_HIZ_TILES_REJECTED": "ROP_HIZ_TILES_REJECTED",
             "REG_ROP_HIZ_FRAGS_SKIPPED": "ROP_HIZ_FRAGS_SKIPPED",
             "REG_ROP_HIZ_CYCLES": "ROP_HIZ_CYCLES",
+            "REG_ROP_HIZ_L1_TILES": "ROP_HIZ_L1_TILES",
+            "REG_ROP_HIZ_L1_TILES_REJECTED": "ROP_HIZ_L1_TILES_REJECTED",
+            "REG_ROP_HIZ_L2_TILES": "ROP_HIZ_L2_TILES",
+            "REG_ROP_HIZ_L2_TILES_REJECTED": "ROP_HIZ_L2_TILES_REJECTED",
+            "REG_ROP_HIZ_LEVELS": "ROP_HIZ_LEVELS",
             "REG_MCU_EXT_IDLE_CTL": "MCU_EXT_IDLE_CTL",
             "REG_MCU_EXT_IDLE_STATUS": "MCU_EXT_IDLE_STATUS",
             "REG_MCU_EXT_IDLE_COUNT": "MCU_EXT_IDLE_COUNT",
@@ -415,6 +432,11 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_HIZ_TILES_REJECTED": "ROP_HIZ_TILES_REJECTED",
             "REG_ROP_HIZ_FRAGS_SKIPPED": "ROP_HIZ_FRAGS_SKIPPED",
             "REG_ROP_HIZ_CYCLES": "ROP_HIZ_CYCLES",
+            "REG_ROP_HIZ_L1_TILES": "ROP_HIZ_L1_TILES",
+            "REG_ROP_HIZ_L1_TILES_REJECTED": "ROP_HIZ_L1_TILES_REJECTED",
+            "REG_ROP_HIZ_L2_TILES": "ROP_HIZ_L2_TILES",
+            "REG_ROP_HIZ_L2_TILES_REJECTED": "ROP_HIZ_L2_TILES_REJECTED",
+            "REG_ROP_HIZ_LEVELS": "ROP_HIZ_LEVELS",
             "REG_ASM_DEPTH_CLAMP": "ASM_DEPTH_CLAMP",
             "REG_ROP_COLOR_COUNT": "ROP_COLOR_COUNT",
             "REG_ROP_RESOLVE_BASE1": "ROP_RESOLVE_BASE1",

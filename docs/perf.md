@@ -65,7 +65,8 @@ AuroraTop
 All performance counters live in the `0x0200..0x12ff`, `0x1300..0x1348`,
 `0x13b0..0x13e8`, `0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df`,
 `0x14e0..0x14f4`, `0x1520..0x1558`, `0x1560..0x1598` (L1D v2),
-`0x15b0..0x15e8` (L1I v2) and `0x16c0..0x16dc` (A3b L2 pipe) MMIO windows,
+`0x15b0..0x15e8` (L1I v2), `0x15ec..0x15fc` (multi-level Hi-Z evidence) and
+`0x16c0..0x16dc` (A3b L2 pipe) MMIO windows,
 are cleared by `PERF_CTL.clear`, and
 are free-running between clears. A script that runs several kernels can
 therefore be sampled once at the end (all counters aggregate) while the trace
@@ -648,17 +649,18 @@ performs no query memory access. The CP DRAW path supplies the active
 per-context query address through `rop.queryAddr`; host-dispatched SimBackend
 draws pass the mapped image address as the final `O` script token (index 57).
 
-### 3.6 Early-Z and Hi-Z pass (`0x14e0..0x14f4`, `0x150c..0x151c`, `0x15a0..0x15ac`, G6.3)
+### 3.6 Early-Z and Hi-Z pass (`0x14e0..0x14f4`, `0x150c..0x151c`, `0x15a0..0x15ac`, `0x15ec..0x15fc`, G6.3)
 
-The ROP's depth-test-only early-Z pass has its own control/counter window.
-It sits at `0x14e0` because the earlier windows are occupied
-reads in the `0x4xx` range; the G6.4 ROP v2 registers there stay write-only.
+The ROP's test-only early-Z pass has its own control/counter window. It sits at
+`0x14e0` because the earlier windows are occupied; the G6.4 ROP v2 registers in
+the `0x4xx` range are shadowed by the per-CU perf aperture, so read-back
+counters live here.
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
-| `0x14e0` | `ROP_EARLY_Z` | RW | bit0: next ROP job is a depth-test-only early-Z pass |
+| `0x14e0` | `ROP_EARLY_Z` | RW | bit0: next ROP job is a test-only early-Z pass |
 | `0x14e4` | `ROP_EZ_COUNT_OUT` | RW | u32 address receiving the survivor count (0 = none) |
-| `0x14e8` | `ROP_EZ_TESTED` | RO | fragments depth-tested by the last early-Z pass |
+| `0x14e8` | `ROP_EZ_TESTED` | RO | fragments tested by the last early-Z pass |
 | `0x14ec` | `ROP_EZ_REJECTED` | RO | fragments rejected before fragment shading |
 | `0x14f0` | `ROP_EZ_SHADED` | RO | fragments surviving to the fragment shader |
 | `0x14f4` | `ROP_EZ_CYCLES` | RO | cycles of the last early-Z pass |
@@ -666,32 +668,42 @@ reads in the `0x4xx` range; the G6.4 ROP v2 registers there stay write-only.
 | `0x1510` | `ROP_DEPTH_BOUNDS_MIN` | RW | inclusive lower bound in raw attachment units |
 | `0x1514` | `ROP_DEPTH_BOUNDS_MAX` | RW | inclusive upper bound in raw attachment units |
 | `0x1518` | `ROP_DEPTH_BIAS` | RW | signed constant depth bias in storage units |
-| `0x151c` | `ROP_HIZ` | RW | bit0: build/use the conservative 8×8 Hi-Z table |
-| `0x15a0` | `ROP_HIZ_TILES` | RO | 8×8 tiles built by the last early-Z job |
-| `0x15a4` | `ROP_HIZ_TILES_REJECTED` | RO | distinct tiles rejected by Hi-Z |
+| `0x151c` | `ROP_HIZ` | RW | bit0: build/use the conservative multi-level Hi-Z pyramid |
+| `0x15a0` | `ROP_HIZ_TILES` | RO | 8×8 base tiles built by the last early-Z job |
+| `0x15a4` | `ROP_HIZ_TILES_REJECTED` | RO | distinct 8×8 base tiles with fragments skipped by Hi-Z |
 | `0x15a8` | `ROP_HIZ_FRAGS_SKIPPED` | RO | fragments skipped by a tile rejection |
-| `0x15ac` | `ROP_HIZ_CYCLES` | RO | early-Z cycles with Hi-Z enabled |
+| `0x15ac` | `ROP_HIZ_CYCLES` | RO | early-Z cycles with Hi-Z enabled (build + lookup) |
+| `0x15ec` | `ROP_HIZ_L1_TILES` | RO | 16×16 level-1 tiles built |
+| `0x15f0` | `ROP_HIZ_L1_TILES_REJECTED` | RO | distinct 16×16 tiles rejected by Hi-Z |
+| `0x15f4` | `ROP_HIZ_L2_TILES` | RO | 32×32 level-2 tiles built |
+| `0x15f8` | `ROP_HIZ_L2_TILES_REJECTED` | RO | distinct 32×32 tiles rejected by Hi-Z |
+| `0x15fc` | `ROP_HIZ_LEVELS` | RO | pyramid levels built for the last early-Z job (3 when Hi-Z ran) |
 
-The pass reads each 64-byte fragment record, depth-tests it against the
-current depth attachment, compacts survivors in place, and writes the
-survivor count to `ROP_EZ_COUNT_OUT` when non-zero. It writes no colour or
-depth, so the normal ROP job still owns every write (late-Z policy) and the
-image is unchanged. It is restricted to 1×, no stencil, no fast clear/resolve
-(fault 3 otherwise). The counters persist across a following normal ROP job
-so the host can read them after the draw completes; they are replaced by the
-next early-Z job.
+The pass reads each 64-byte fragment record and applies the enabled stencil
+compare/read mask (on D24S8/D32S8) and depth/bounds compare, compacts survivors
+in place, and writes the survivor count to `ROP_EZ_COUNT_OUT` when non-zero. It
+never writes colour, depth or stencil, so the normal ROP job still owns every
+write (late-Z policy) and the image is unchanged. Stencil-aware early-Z is
+restricted to 1× and requires the stencil attachment to be invariant across the
+pass (`stencilWriteMask == 0` or all three stencil operations `KEEP`); mutating
+stencil combinations, clear/resolve and MSAA fault with code 3 loudly. The
+counters persist across a following normal ROP job so the host can read them
+after the draw completes; they are replaced by the next early-Z job.
 
-With `ROP_HIZ` set, the same job first rebuilds a one-level 8×8 tile min/max
-table from the current depth attachment. The table is job-local: it is never
-reused across draws, so an attachment change or a prior depth write cannot
-leave a stale bound. Only monotone LESS/LEQUAL/GREATER/GEQUAL compares are
-eligible; tile rejection is conservative (LESS/LEQUAL against the tile
-maximum, GREATER/GEQUAL against the minimum). EQUAL/NOTEQUAL/NEVER, stencil,
-clear/resolve, MSAA, a depth-writing job, or a tile grid larger than 256
-entries (128×128) fault loudly (`ROP_FAULT=3`). `ROP_EZ_TESTED`,
-`ROP_EZ_REJECTED` and `ROP_EZ_SHADED` stay exact; the Hi-Z counters are
-additional evidence. Rebuild/rejection costs are included in
-`ROP_EZ_CYCLES`/`ROP_HIZ_CYCLES`.
+With `ROP_HIZ` set, the same job first rebuilds a job-local conservative
+pyramid from the current depth attachment: 8×8 base (up to 256 entries,
+128×128), reduced by 2×2 into 16×16 (up to 64) and 32×32 (up to 16) levels
+(336 entries total). The tables never cross jobs, so attachment changes and
+prior depth writes cannot leave a stale bound. Lookup checks the coarsest
+level first and accepts only monotone LESS/LEQUAL/GREATER/GEQUAL compares:
+LESS/LEQUAL reject when the final source depth is at/above the tile maximum;
+GREATER/GEQUAL reject when it is at/below the tile minimum. Unresolved tiles
+fall back to the exact per-fragment test. EQUAL/NOTEQUAL/NEVER, stencil,
+clear/resolve, MSAA, a depth-writing job, or a base grid larger than 256 entries
+(128×128) fault loudly (`ROP_FAULT=3`). `ROP_EZ_TESTED`, `ROP_EZ_REJECTED` and
+`ROP_EZ_SHADED` stay exact; `ROP_HIZ_TILES`/`TILES_REJECTED` keep their 8×8
+base semantics and the L1/L2 counters add per-level evidence. Rebuild,
+reduction and rejection costs are included in `ROP_EZ_CYCLES`/`ROP_HIZ_CYCLES`.
 
 `ROP_DEPTH_BOUNDS_MIN`/`MAX` are compared inclusively against the final
 (format-masked, biased, saturated) depth in both early-Z and the late ROP. The

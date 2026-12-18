@@ -1334,9 +1334,9 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
                            std::to_string(job.samples) + ")");
     }
     if (job.early_z &&
-        (job.samples != 1 || job.stencil_enable || (job.clear_mask & 7u) != 0)) {
+        (job.samples != 1 || (job.clear_mask & 7u) != 0)) {
         return failure(FaultCode::IllegalInstruction,
-                       "the RTL early-Z pass is 1x, no-stencil, no-clear only");
+                       "the RTL early-Z pass is 1x, no-clear only");
     }
     std::string err;
     Relocated rel;
@@ -1566,6 +1566,28 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
                 result.ez_hz_frags_skipped = hs;
                 result.ez_hz_cycles = hc;
             }
+        }
+        const size_t hz1 = log.rfind("hz1=");
+        if (hz1 != std::string::npos) {
+            unsigned long long lt = 0, lr = 0;
+            if (std::sscanf(log.c_str() + hz1, "hz1=%llu/%llu", &lt, &lr) == 2) {
+                result.ez_hz_l1_tiles = lt;
+                result.ez_hz_l1_tiles_rejected = lr;
+            }
+        }
+        const size_t hz2 = log.rfind("hz2=");
+        if (hz2 != std::string::npos) {
+            unsigned long long mt = 0, mr = 0;
+            if (std::sscanf(log.c_str() + hz2, "hz2=%llu/%llu", &mt, &mr) == 2) {
+                result.ez_hz_l2_tiles = mt;
+                result.ez_hz_l2_tiles_rejected = mr;
+            }
+        }
+        const size_t hzl = log.rfind("hzl=");
+        if (hzl != std::string::npos) {
+            unsigned long long lv = 0;
+            if (std::sscanf(log.c_str() + hzl, "hzl=%llu", &lv) == 1)
+                result.ez_hz_levels = lv;
         }
     }
     return result;

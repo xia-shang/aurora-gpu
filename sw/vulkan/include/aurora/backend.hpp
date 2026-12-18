@@ -542,6 +542,12 @@ struct DispatchResult {
     uint64_t ez_hz_tiles_rejected = 0;
     uint64_t ez_hz_frags_skipped = 0;
     uint64_t ez_hz_cycles = 0;
+    // G6.3c multi-level Hi-Z pyramid counters (16x16 L1 and 32x32 L2 levels).
+    uint64_t ez_hz_l1_tiles = 0;
+    uint64_t ez_hz_l1_tiles_rejected = 0;
+    uint64_t ez_hz_l2_tiles = 0;
+    uint64_t ez_hz_l2_tiles_rejected = 0;
+    uint64_t ez_hz_levels = 0;
     Fault fault;
 
     static DispatchResult success(uint64_t instructions, uint32_t workgroups);
@@ -750,14 +756,17 @@ struct RopJob {
     uint64_t resolve_base2 = 0;
     uint64_t resolve_base3 = 0;
     bool resolve_enable = false;
-    // G6.3: depth-test-only pass. The ROP compacts surviving fragment records
-    // in place and writes the survivor count to `count_addr`. The normal ROP
-    // job must still run to write colour/depth (late-Z policy).
+    // G6.3: test-only pass. The ROP tests depth and (with stencil enabled,
+    // and the stencil attachment invariant across the pass) stencil, compacts
+    // surviving fragment records in place and writes the survivor count to
+    // `count_addr`. The normal ROP job must still run to write colour/depth/
+    // stencil (late-Z policy).
     bool early_z = false;
     // G6.3b depth state. Bounds are raw attachment values and inclusive; the
     // bias is a signed integer offset in depth-storage units applied once
     // before the test/write. `hiz_enable` is only valid with `early_z` on the
-    // 1x, no-stencil, no-clear, monotone-less-than path.
+    // 1x, no-stencil, no-clear, monotone-less-than path (multi-level pyramid
+    // 8x8/16x16/32x32).
     bool depth_bounds_enable = false;
     uint32_t depth_bounds_min = 0;
     uint32_t depth_bounds_max = 0xFFFFFFFFu;
