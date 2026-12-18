@@ -523,7 +523,13 @@ centre. The core `sampleRateShading` feature is advertised true.
 
 The rasterizer still has no top-left rule on the host path (a shared edge can
 cover a sample twice; the depth test disambiguates when a depth attachment is
-present), no far-plane clip and no early-Z at MSAA. Core Vulkan has no
+present), no far-plane clip and no early-Z at MSAA. On the RTL 1× path the
+test-only early-Z pass is stencil-aware on D24S8/D32S8 when the stencil
+attachment is invariant across the pass (write mask zero or all stencil ops
+`KEEP`); mutating stencil pipelines are deferred loudly to the late-Z ROP, and
+the conservative Hi-Z pyramid (8×8 base plus 16×16/32×32 reductions) applies
+only to monotone LESS/LEQUAL/GREATER/GEQUAL depth compares without stencil.
+Core Vulkan has no
 depth/stencil `vkCmdResolveImage`, so depth/stencil resolve uses the render-pass
 `VkSubpassDescriptionDepthStencilResolve` extension path (available through
 `vkCreateRenderPass2`) or dynamic-rendering depth resolve; `test_msaa`,
@@ -612,7 +618,7 @@ Exact counting rule (host and RTL agree byte-for-byte):
   the host increments per passing covered sample). `sampleMask` is honoured.
 - Discarded fragments (OpKill) never contribute because the fragment stage
   filters them before the final ROP; the RTL early-Z/Hi-Z pass is
-  depth-test-only and never receives the query address, while the final ROP
+  test-only (depth and, when eligible, stencil) and never receives the query address, while the final ROP
   re-tests only survivors, so occluded/tile-skipped fragments add zero and a
   fully occluded draw adds zero.
 - Multi-draw accumulation between `vkCmdBeginQuery`/`vkCmdEndQuery` is exact
