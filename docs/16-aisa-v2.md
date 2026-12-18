@@ -1478,20 +1478,26 @@ Implementation notes:
   and 64-bit `phi`/loops on aligned register pairs.  SPIR-V `OpSMod` (GLSL
   signed `%`) is lowered as `SRem` plus a sign correction.  Constants are
   materialized with positive 18-bit `MOV`/`SHL`/`IADD` sequences so all three
-  models agree.  The Vulkan ICD does **not** advertise `shaderInt64`: the
-  bounded compiler path covers straight-line ALU and loop/phi kernels with
-  32-bit memory accesses (`int64_alu` and `int64_wide`), but 64-bit memory
-  access/atomics, saturating/widening ops and the RTL narrow-address path's
-  64-bit memory restrictions remain gaps.  Keep rejection loud rather than
-  advertising a partial feature.
+  models agree.  The bounded scalar 64-bit global memory slice (G2.8) adds
+  naturally aligned `LDG.U64`/`STG.U64` (and generic `LD`/`ST`) with
+  little-endian low/high word split/merge into aligned GPR pairs, dynamic
+  indexing, predication/divergence, aligned/misaligned fault checks and 64-bit
+  line coalescing; `int64_mem.comp` (`uint64_t`/`int64_t` storage buffers) runs
+  on RefBackend and the narrow-address RTL `SimBackend`.  The contract is
+  non-atomic split-store: each 8-byte access is two 32-bit word transactions.
+  The Vulkan ICD does **not** advertise `shaderInt64`: 64-bit atomics,
+  64-bit shared-memory compiler lowering, vector 128-bit memory, bit
+  saturating/widening ops and the remaining v2-L 64-bit forms remain gaps.
+  Keep rejection loud rather than advertising a partial feature.
 
 **Deferred (not part of this slice):** 128-bit multiply/divide results and
 saturating min/max/abs forms, class-7 compare/select immediate forms,
-v1/v2-C access to `R32..R63` (v2-L only), 64-bit memory/atomics in the RTL
-narrow-address path, 64-bit vector/type conversions beyond the bounded scalar
-set, v2-L 64-bit classes and `FP64` (spec-only), and gem5 interpreter coverage
-for the new class-7 64-bit ALU ops (the gem5 interpreter is not updated in
-this increment).  Verification evidence for the RTL differential and the
+v1/v2-C access to `R32..R63` (v2-L only), 64-bit atomics and 128-bit vector
+memory in the RTL narrow-address path, 64-bit shared-memory compiler lowering,
+64-bit vector/type conversions beyond the bounded scalar set, v2-L 64-bit
+classes and `FP64` (spec-only), and gem5 interpreter coverage for the new
+class-7 64-bit ALU/memory ops (the gem5 interpreter is not updated in this
+slice).  Verification evidence for the RTL differential and the
 compiler vectors is recorded in `docs/06-verification.md` and
 `docs/13-real-gpu-roadmap.md` (G1/G2/G3).
 

@@ -1329,12 +1329,33 @@ class SIMTCore(c: AuroraConfig) extends Module {
           // 8-byte, even-pair and shared-space rules.
           val isStoreOp = d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.ST.U ||
             d.opBase === ISA.Mem.STS.U || d.opBase === ISA.Mem.STS64.U
-          val loadWindowOk = Mux(isWide128, d.rd <= 28.U,
-            Mux(isWide64, !d.rd(0) && d.rd <= 30.U, true.B))
-          val storeWindowOk = Mux(isWide128, d.rb <= 28.U,
-            Mux(isWide64, !d.rb(0) && d.rb <= 30.U, true.B))
-          val windowOk = Mux(isStoreOp, storeWindowOk, loadWindowOk)
-          when(!windowOk) {
+          val isLoadOp = d.opBase === ISA.Mem.LDG.U || d.opBase === ISA.Mem.LD.U ||
+            d.opBase === ISA.Mem.LDS.U || d.opBase === ISA.Mem.LDS64.U ||
+            d.opBase === ISA.Mem.LDC.U
+          val isGlobalBaseOp = d.opBase === ISA.Mem.LDG.U ||
+            d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.LD.U ||
+            d.opBase === ISA.Mem.ST.U || d.opBase === ISA.Mem.ATOM.U ||
+            d.opBase === ISA.Mem.RED.U
+          val isScalarBaseOp = d.opBase === ISA.Mem.LDS.U ||
+            d.opBase === ISA.Mem.STS.U || d.opBase === ISA.Mem.LDS64.U ||
+            d.opBase === ISA.Mem.STS64.U || d.opBase === ISA.Mem.ATOMS.U
+          // 64/128-bit destinations/sources are aligned GPR pairs/windows; a
+          // narrow load/store/atomic destination uses a GPR or UR field. Global
+          // bases are always aligned even pairs (GPR or uniform); shared bases
+          // are scalar GPR/UR operands.
+          val loadWindowOk = Mux(isWide128,
+            !d.rdUni && d.rd <= 28.U,
+            Mux(isWide64, !d.rdUni && !d.rd(0) && d.rd <= 30.U,
+              !isLoadOp || Mux(d.rdUni, d.rd <= 15.U, true.B)))
+          val storeWindowOk = Mux(isWide128,
+            !d.rbUni && d.rb <= 28.U,
+            Mux(isWide64, pairOk(d.rb, d.rbUni),
+              scalarOk(d.rb, d.rbUni)))
+          val windowOk = Mux(isStoreOp, storeWindowOk,
+            Mux(isLoadOp, loadWindowOk, true.B))
+          val baseOk = (!isGlobalBaseOp || pairOk(d.ra, d.raUni)) &&
+            (!isScalarBaseOp || !d.raUni || d.ra <= 15.U)
+          when(!windowOk || !baseOk) {
             faultThis := true.B
             faultCodeThis := 1.U
           }.elsewhen(badAtomic || badAtomicOffset) {
@@ -2006,28 +2027,37 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
       // Group coalescing eligibility. Size is uniform for the instruction, but
       // alignment is per lane, so one unaligned member forces the group back to
-      // the serialised path (the RTL has no byte-masked word loads).
+      // the serialised path (the RTL has no byte-masked word loads). Both
+      // 32-bit and aligned 64-bit global accesses line-coalesce; a 64-bit
+      // group spans two adjacent 32-bit words per lane.
+      val wide64Group = mTyp(s) === ISA.TYP_U64.U
       val lineGroup = if (c.coalesce) {
         val opOk = io.coalesceEn && !mIsShared(s) && !mIsConst(s) && !mAtomic(s) &&
-          (mTyp(s) === ISA.TYP_U32.U || mTyp(s) === ISA.TYP_S32.U)
-        val aligned4 = (0 until L).map { l =>
-          !member(l) || (mAddr(s)(l)(1, 0) === 0.U)
+          (mTyp(s) === ISA.TYP_U32.U || mTyp(s) === ISA.TYP_S32.U ||
+            mTyp(s) === ISA.TYP_U64.U)
+        val aligned = (0 until L).map { l =>
+          !member(l) || Mux(wide64Group,
+            mAddr(s)(l)(2, 0) === 0.U, mAddr(s)(l)(1, 0) === 0.U)
         }.reduce(_ && _)
         // A masked line write cannot express "later lane wins" for two lanes
-        // writing the same word, so v1 serialises such groups lane by lane.
-        // Loads may share a word freely (every member reads the same data).
+        // writing the same word. For naturally aligned 64-bit accesses two
+        // lanes overlap iff their 8-byte start word matches, so the same start
+        // check covers both widths. Loads may share words freely.
         val dupWord = (0 until L).map { l =>
           member(l) && (0 until l).map { m =>
             member(m) && (mAddr(s)(m)(5, 2) === mAddr(s)(l)(5, 2))
           }.reduceOption(_ || _).getOrElse(false.B)
         }.reduce(_ || _)
         val uniqueWords = !isStore || !dupWord
-        opOk && (PopCount(member) > 1.U) && aligned4 && uniqueWords
+        opOk && (PopCount(member) > 1.U) && aligned && uniqueWords
       } else {
         false.B
       }
 
       // Full 512-bit data and 64-bit byte strobes of a coalesced line write.
+      // A 64-bit lane contributes its low word at addr[5:2] and high word at
+      // addr[5:2]+1 (little-endian; the register pair is already low/high so
+      // the merge is a direct word copy).
       val (lineData, lineStrb) = if (c.coalesce) {
         val lineWords = Wire(Vec(c.dataBits / 32, UInt(32.W)))
         val lineStrbs = Wire(Vec(c.dataBits / 32, UInt(4.W)))
@@ -2037,8 +2067,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }
         for (w <- 0 until c.dataBits / 32) {
           for (l <- 0 until L) {
-            when(member(l) && (mAddr(s)(l)(5, 2) === w.U)) {
-              lineWords(w) := mStore(s)(l)
+            val laneWord = mAddr(s)(l)(5, 2)
+            val hits = member(l) && Mux(wide64Group,
+              laneWord === w.U || (laneWord +& 1.U)(3, 0) === w.U,
+              laneWord === w.U)
+            when(hits) {
+              lineWords(w) := Mux(wide64Group,
+                Mux(laneWord === w.U, mStoreW(s)(l)(0),
+                  mStoreW(s)(l)(1)),
+                mStore(s)(l))
               lineStrbs(w) := "hf".U(4.W)
             }
           }
@@ -2065,7 +2102,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 for (l <- 0 until L) {
                   when(member(l)) {
                     mServed(s)(l) := true.B
-                    when(!isStore) { mLd(s)(l) := fill(mAddr(s)(l)(5, 2)) }
+                    when(!isStore) {
+                      val laneWord = mAddr(s)(l)(5, 2)
+                      when(wide64Group) {
+                        mLdW(s)(l)(0) := fill(laneWord)
+                        mLdW(s)(l)(1) := fill((laneWord +& 1.U)(3, 0))
+                      }.otherwise {
+                        mLd(s)(l) := fill(laneWord)
+                      }
+                    }
                   }
                 }
                 mXlValid(s) := false.B

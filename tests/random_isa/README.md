@@ -24,6 +24,10 @@ python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
 python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
   --seeds 32 --instructions 200 --kind mem
 
+# Scalar 64-bit global-memory corpus (LDG.U64/STG.U64 + aligned-pair ALU)
+python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
+  --seeds 8 --instructions 80 --kind mem64
+
 # Bounded 64-bit integer ALU corpus (mul/div/rem/min/max/neg/not + immediates)
 python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
   --seeds 16 --instructions 150 --kind i64
@@ -50,6 +54,12 @@ truncated image or a skipped body cannot silently pass.
   The epilogue dumps R1..R27 and P0..P7 at `0x2000` and the runner compares the
   whole `0x2000..0x5fff` window against the emulator, so both the register file
   and the data region (untouched words and surviving stores) are checked.
+- `--kind mem64`: seeded `LDG.U64`/`STG.U64` with aligned offsets 0..248 in
+  steps of 8 over the same initialized 8 KiB window (each lane owns a 256-byte
+  region), optional predication, load-use into 64-bit add/sub/bitwise/unary
+  operations and compares. The epilogue dumps R1..R27/P0..P7 and the runner
+  compares the whole register/predicate and memory windows against the
+  emulator.
 - `--kind i64`: aligned pair operations over `R2:R3..R26:R27` covering the
   v1 64-bit words, class-7 bitwise/shifts/compares/select/extend/LEA.64,
   `NEG64`/`NOT64`, the op-31 `MUL64`/`DIV64`/`REM64`/`MIN64`/`MAX64`
@@ -58,7 +68,7 @@ truncated image or a skipped body cannot silently pass.
   the bounded fixed-64-step RTL unit; the watchdog is enlarged for this kind.
 - Nothing in this corpus is performance evidence; cycles are recorded to show
   the RTL run and to detect a runaway.
-- Not covered yet: 64/128-bit memory accesses, unaligned/byte/half-word lanes,
+- Not covered yet: 128-bit memory accesses, unaligned/byte/half-word lanes,
   atomics, shared/constant/local memory, cache operators, MMU translation,
   miss-driven eviction/coalescing stress, control flow/divergence, fault
   injection, uniform registers, FP conversions, MMA, and a coverage report.

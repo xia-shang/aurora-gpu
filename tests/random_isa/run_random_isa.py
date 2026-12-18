@@ -285,6 +285,109 @@ def build_mem_source(seed: int,
     return "\n".join(lines) + "\n", schedule
 
 
+MEM64_OFFSETS = tuple(range(0, MEM_LANE_STRIDE, 8))
+
+
+def mem64_access(rng: random.Random) -> tuple[str, str, int]:
+    prefix = pred(rng) if rng.random() < 0.30 else ""
+    sep = " " if prefix else ""
+    return prefix, sep, rng.choice(MEM64_OFFSETS)
+
+
+def mem64_instruction(rng: random.Random,
+                      last_pair: int | None) -> tuple[str, int | None]:
+    """One 64-bit global-memory instruction plus the pair it last loaded."""
+    pairs = list(range(DEST_LO, DEST_HI, 2))
+    roll = rng.random()
+    if roll < 0.38:
+        rd = rng.choice(pairs)
+        prefix, sep, off = mem64_access(rng)
+        return (f"    {prefix}{sep}LDG.U64 R{rd}, [R{BASE}+0x{off:x}]",
+                rd)
+    if roll < 0.74:
+        rs = (last_pair
+              if last_pair is not None and rng.random() < 0.5
+              else rng.choice(pairs))
+        prefix, sep, off = mem64_access(rng)
+        return (f"    {prefix}{sep}STG.U64 [R{BASE}+0x{off:x}], R{rs}",
+                None)
+    if roll < 0.86:
+        rd = rng.choice(pairs)
+        ra = (last_pair
+              if last_pair is not None and rng.random() < 0.6
+              else rng.choice(pairs))
+        rb = rng.choice(pairs)
+        op = rng.choice(("IADD64", "ISUB64"))
+        prefix = pred(rng) if rng.random() < 0.30 else ""
+        sep = " " if prefix else ""
+        return (f"    {prefix}{sep}{op} R{rd}, R{ra}, R{rb}",
+                None)
+    if roll < 0.93:
+        rd = rng.choice(pairs)
+        ra = (last_pair
+              if last_pair is not None and rng.random() < 0.6
+              else rng.choice(pairs))
+        op = rng.choice(("NOT64", "MOV64"))
+        prefix = pred(rng) if rng.random() < 0.30 else ""
+        sep = " " if prefix else ""
+        return (f"    {prefix}{sep}{op} R{rd}, R{ra}",
+                None)
+    comp = rng.choice(("SETP.EQ64", "SETP.NE64", "SETP.LT64", "SETP.GE64",
+                       "SETP.LT64.U64", "SETP.GE64.U64"))
+    return (f"    {comp} P{rng.randrange(8)}, R{rng.choice(pairs)}, "
+            f"R{rng.choice(pairs)}", None)
+
+
+def build_mem64_source(seed: int,
+                       count: int) -> tuple[str, list[str]]:
+    """Seeded straight-line 64-bit global LDG/STG corpus.
+
+    R30:R31 is the per-lane 64-bit base into an initialized 8 KiB window,
+    R29 is the lane offset and R28 the seeding scratch.  Random instructions
+    use aligned pairs R2:R3..R26:R27 and offsets 0..248 in steps of 8 (each
+    lane owns a 256-byte region), with random predication and load-use.
+    """
+    rng = random.Random(seed)
+    lines = [
+        "    .isa v2",
+        "    .text",
+        f"    .kernel random_isa_mem64_{seed}",
+        "    S2R R1, %laneid",
+        f"    SHL R{OFFSET}, R1, 8",
+        f"    MOV R{BASE}, 0x{MEM_BASE:x}",
+        f"    IADD R{BASE}, R{BASE}, R{OFFSET}",
+        f"    MOV R{BASE_HI}, 0",
+    ]
+    for r in range(DEST_LO, DEST_HI + 1):
+        lines.extend(seed_register(rng, r))
+    for p in range(8):
+        lines.append(f"    SETP.EQ.U32 P{p}, R{2 + p}, R{10 + p}")
+
+    schedule: list[str] = []
+    last_pair: int | None = None
+    for _ in range(count):
+        inst, last_pair = mem64_instruction(rng, last_pair)
+        schedule.append(inst.strip())
+        lines.append(inst)
+
+    lines.append(f"    MOV R{BASE}, 0x{REGION_BASE:x}")
+    lines.append(f"    IADD R{BASE}, R{BASE}, R{OFFSET}")
+    for r in range(1, DEST_HI + 1):
+        lines.append(f"    STG [R{BASE}+0x{4 * (r - 1):x}], R{r}")
+    for p in range(8):
+        lines.append(f"    P2R R{TEMP}, P{p}")
+        lines.append(f"    STG [R{BASE}+0x{0x80 + 4 * p:x}], R{TEMP}")
+    lines.append("    EXIT")
+
+    words = mem_initial_words(rng)
+    lines.append("    .data")
+    lines.append(f"    .org 0x{MEM_BASE:x}")
+    for i in range(0, len(words), 8):
+        chunk = ", ".join(f"0x{word:08x}" for word in words[i:i + 8])
+        lines.append(f"    .word {chunk}")
+    return "\n".join(lines) + "\n", schedule
+
+
 I64_CORNERS = (
     0x00000000, 0x00000001, 0x00000002, 0x0000001F, 0x00000020,
     0x0000003F, 0x00000040, 0x00000041, 0x0000007F, 0x000000FF,
@@ -484,6 +587,8 @@ def build_alu64_source(seed: int,
 def build_source(seed: int, count: int, kind: str = "int") -> tuple[str, list[str]]:
     if kind == "mem":
         return build_mem_source(seed, count)
+    if kind == "mem64":
+        return build_mem64_source(seed, count)
     if kind == "i64":
         return build_alu64_source(seed, count)
     rng = random.Random(seed)
@@ -579,7 +684,7 @@ def check_seed(sim: str, build: str, seed: int, count: int,
         cwd=ROOT, env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "sw")))
     dump = os.path.join(build, f"random_isa_{kind}_{seed}.out")
     trace = os.path.join(build, f"random_isa_{kind}_{seed}_perf.json")
-    dump_size = MEM_DUMP_SIZE if kind == "mem" else REGION_SIZE
+    dump_size = MEM_DUMP_SIZE if kind in ("mem", "mem64") else REGION_SIZE
     got, cycles, executed = run_sim(sim, img, dump, trace, max_cycles,
                                     dump_size)
     expected = len(prog.text_words)
@@ -605,7 +710,7 @@ def check_seed(sim: str, build: str, seed: int, count: int,
                 f"RTL 0x{have:08x} != emulator 0x{want:08x}",
                 schedule)
 
-    if kind == "mem":
+    if kind in ("mem", "mem64"):
         for off in range(0, MEM_SIZE, 4):
             want = int.from_bytes(
                 ref[MEM_BASE + off:MEM_BASE + off + 4], "little")
@@ -632,7 +737,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
     ap.add_argument("--seeds", type=int, default=16)
-    ap.add_argument("--kind", choices=("int", "fp", "mem", "i64"),
+    ap.add_argument("--kind", choices=("int", "fp", "mem", "mem64", "i64"),
                     default="int")
     ap.add_argument("--instructions", type=int, default=120)
     ap.add_argument("--max-cycles", type=int, default=20000)
@@ -646,7 +751,7 @@ def main() -> int:
             return 77
         raise SystemExit(f"FAIL simulator not found: {args.sim} "
                          "(run scripts/build_sim.sh)")
-    if args.kind == "mem" and args.max_cycles == 20000:
+    if args.kind in ("mem", "mem64") and args.max_cycles == 20000:
         # Every lane has its own line, so 32-lane LDG/STG bodies are slow in the
         # lane-serialised path; the watchdog is generous only for this corpus.
         args.max_cycles = 2_000_000
@@ -657,8 +762,9 @@ def main() -> int:
     cycles = [check_seed(args.sim, build, seed, args.instructions,
                          args.max_cycles, args.kind)
               for seed in range(args.seeds)]
-    compared = "register/predicate and memory words" if args.kind == "mem" \
-        else "register/predicate words"
+    compared = ("register/predicate and memory words"
+                if args.kind in ("mem", "mem64")
+                else "register/predicate words")
     print(f"\nPASS random {args.kind} ISA differential: {args.seeds} seeds x "
           f"{args.instructions} instructions, all {compared} match "
           f"(max {max(cycles)} RTL cycles)")

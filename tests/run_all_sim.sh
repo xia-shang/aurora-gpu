@@ -260,6 +260,10 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "alu64-rtl" "fast" python3 tests/run_alu64_sim.py --sim "$SIM"
   run_step "random-isa-i64" "fast" python3 tests/random_isa/run_random_isa.py \
     --sim "$SIM" --seeds 16 --instructions 150 --kind i64
+  # G2.8 scalar 64-bit global memory: directed differential + seeded random.
+  run_step "mem64-rtl" "fast" python3 tests/run_mem64_sim.py --sim "$SIM"
+  run_step "random-isa-mem64" "fast" python3 tests/random_isa/run_random_isa.py \
+    --sim "$SIM" --seeds 8 --instructions 80 --kind mem64
   run_step "g3-unit" "fast" "$ROOT/scripts/sbt.sh" hw test
   run_step "mcu" "fast" python3 tests/run_gpu_mcu_sim.py --sim "$SIM"
   run_step "a2b-sched-rtl" "fast" python3 tests/run_a2b_sched_sim.py --sim "$SIM"

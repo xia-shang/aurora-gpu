@@ -11,14 +11,15 @@ decomposition, gap table and A0–A6 evolution phases are in
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md).
 
 **Snapshot (2026-12-19).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-de-tensor) is complete. The earlier combined post-merge rebuild and targeted
-regression batch passed (21/21 RTL/host CTest rows). The G6.5h
-alpha-to-coverage/alpha-to-one increment adds `alpha_coverage_host` and
-`alpha_coverage_rtl` (23-attachment bounded 8×4 RefBackend-vs-RTL differential,
-0 differences; ROP model 96 tests) with 128 CTest entries / 72 skipped
-without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'`
-54 rows (52 passed + 2 skipped), and Python 547 tests / 5 skipped; the
-checked-in default contracts are unchanged (vecadd 1,018 /
+**Snapshot (2026-12-19).** P0 (scope freeze, docs de-tensor, release-gate/CTS
+de-tensor) is complete. The G6.5h alpha-to-coverage/alpha-to-one increment,
+G2.8 narrow-address 64-bit global memory, G6.6n seamless cross-face cube
+filtering and A2e hardware completion-queue writer/DMA are merged on master
+pending the next combined rebuild/regression batch; base verification was
+21/21 targeted RTL/host rows with 128 CTest entries / 73 skipped,
+Python 551 tests / 5 skipped, and unchanged checked-in default contracts
+(vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem`
+297 grid cycles / `max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles).
 saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
 `max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Merged on master:
 - **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
@@ -67,8 +68,9 @@ save/restore and mid-WG/mid-DRAW preemption, rasterizer/ROP/DMA MMU
 translation plus two-stage/ATS and coherence, hardware geometry/tessellation,
 per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives and averaged-centroid
 subsets, full rotated elliptical anisotropy, 128 B L2 lines/write-back/sector-fill MSHRs/ECC
-scrub/cache-policy hints/full memory controller, 8/16-bit/FP64/R32..R63 and
-narrow-address 64-bit memory, real CTS/FPGA/timing updates for new features.
+scrub/cache-policy hints/full memory controller, 8/16-bit/FP64/R32..R63,
+64-bit atomics/vector memory and 64-bit shared-memory compiler lowering, real
+CTS/FPGA/timing updates for new features.
 The checked-in default remains 1 CU x 2 warps.
 
 ## 1. Product scope

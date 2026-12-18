@@ -571,7 +571,7 @@ bench below. Evidence on the block-flow build:
 | L2 integration differential | `python3 tests/run_l2_sim.py` | **PASS**: 9 kernels (vecadd, saxpy_f32, shared_reduce, atomic_sum, l2_wbstore, coalesce_contig, l2_bench, l2_assoc, l2_zero), L2 on/off data byte-identical, counters/geometry/hit-miss benchmark/compression as expected |
 | L2 unit bench (MSHRs, hit-under-miss, flush/invalidate, coherence, atomics) | `tests/l2/run.sh` | **PASS**: 44 checks, cycle-identical 349 cycles |
 | Atomics | `python3 tests/run_atomics_sim.py` | **PASS**: 1 344 words match the emulator (RTL 3 066 cycles) |
-| Coalescer | `python3 tests/run_coalesce_sim.py` | **PASS**: 7 kernels, coalesced vs serialised byte-identical |
+| Coalescer | `python3 tests/run_coalesce_sim.py` | **PASS**: 9 kernels (7 existing + 2 64-bit), coalesced vs serialised byte-identical |
 | Smoke (vecadd/saxpy/shared reduce) | `python3 tests/run_smoke_sim.py` | **PASS**: 1 536 words each, 1 018/7 162/3 066 cycles |
 | G3 slice | `python3 tests/run_g3_sim.py` | **PASS**: two-warp scheduler and shared-bank probe counters |
 | MCU firmware (CP ring via MCU, IOMMU, preemption, A2 queue scheduler) | `python3 tests/run_gpu_mcu_sim.py` | **PASS**: 120 stages, 165 556 cycles |

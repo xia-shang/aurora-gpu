@@ -1,8 +1,9 @@
-; coalesce_wordsize.s -- non-32-bit accesses must use the per-lane path.
+; coalesce_wordsize.s -- sub-32-bit accesses must use the per-lane path.
 ;
 ; Launch: grid (1,1,1), block (32,1,1).
 ; Each lane loads a u16 from 0x1000 + 2*lane, adds 3 and stores the low byte
-; to 0x2000 + 4*lane. Both instructions are 1/2-byte accesses, so the
+; to 0x2000 + 4*lane. Both instructions are 1/2-byte accesses (the 64-bit
+; coalescer path only covers aligned 32/64-bit global accesses), so the
 ; coalescer must not group them: the L1 request and memory transaction
 ; counts are identical to the non-coalesced build, and the data matches the
 ; reference emulator.

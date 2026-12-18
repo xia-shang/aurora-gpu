@@ -17,9 +17,11 @@
 //      into host memory.
 //
 // Only the compute path is supported: the RTL build has no rasterizer/ROP.
-// The RTL implements the bounded 64-bit integer ALU slice; unsupported
-// encodings and 64/128-bit memory operations are still rejected.  The backend reports
-// requires_narrow_addresses() and the compiler emits 32-bit address
+// The RTL implements the bounded 64-bit integer ALU slice and the bounded
+// narrow-address scalar 64-bit memory slice (aligned non-atomic global/shared
+// LDG/STG/LDS/STS); 128-bit/vector memory, 64-bit atomics and unsupported
+// encodings are still rejected before launching the simulator.  The backend
+// reports requires_narrow_addresses() and the compiler emits 32-bit address
 // arithmetic for kernels targeting it.
 #include <algorithm>
 #include <cerrno>
@@ -486,11 +488,30 @@ bool SimBackendImpl::validate_program(const Kernel& kernel,
                 // implemented by SIMTCore.  Unsupported encodings still
                 // fault in hardware with ILLEGAL_INSTRUCTION.
                 break;
-            case aisa::CLS_MEM:
-                if (in.typ == aisa::TYP_U64 || in.typ == aisa::TYP_128)
-                    return reject(i, "a 64/128-bit memory access is not "
-                                     "implemented by the RTL");
+            case aisa::CLS_MEM: {
+                const uint8_t mop = in.op_base();
+                if (in.typ == aisa::TYP_128)
+                    return reject(i, "a 128-bit (vector) memory access is not "
+                                     "implemented by the RTL subset");
+                if (in.typ == aisa::TYP_U64) {
+                    // Bounded narrow-address contract: scalar, non-atomic
+                    // 64-bit global/shared loads and stores (LDG/STG/LD/ST,
+                    // LDS/STS, the dedicated LDS.64/STS.64 opcodes and LDC).
+                    // Atomics and async copies are not implemented in RTL.
+                    const bool scalar64 =
+                        mop == aisa::mem::LDG || mop == aisa::mem::STG ||
+                        mop == aisa::mem::LD || mop == aisa::mem::ST ||
+                        mop == aisa::mem::LDS || mop == aisa::mem::STS ||
+                        mop == aisa::mem::LDS64 || mop == aisa::mem::STS64 ||
+                        mop == aisa::mem::LDC;
+                    if (!scalar64)
+                        return reject(i, "64-bit atomic/async memory access "
+                                         "is not implemented by the RTL "
+                                         "subset (scalar LDG/STG/LDS/STS "
+                                         "only)");
+                }
                 break;
+            }
             case aisa::CLS_TEX:
                 // G6.6f: the RTL TMU implements TEX, TXL, TLD and TEX.GRAD.
                 // Everything else in class 5 (bias/cube/query) still fails

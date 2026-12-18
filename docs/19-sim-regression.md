@@ -65,6 +65,9 @@ Individual steps can be rerun from the repository root; all runners accept
 ```sh
 python3 tests/run_smoke_sim.py --sim build/obj_dir/aurora_sim
 python3 tests/run_atomics_sim.py
+python3 tests/run_mem64_sim.py --sim build/obj_dir/aurora_sim
+python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
+    --kind mem64 --seeds 8 --instructions 80
 python3 tests/run_coalesce_sim.py
 python3 tests/run_l2_sim.py
 python3 tests/run_g3_sim.py
@@ -97,6 +100,7 @@ it.  "Slow" means the step is only in `--slow`.
 | Script commands `W S L LF R O D P C G FW` | `triangle-rtl`/`cube-rtl` (`L`, `LF`, `R`, `O`, `D`, `P`), `vulkan-*_sim`/`sim-backend-unit` (`L`), ROP scenario runner (`O` via the ROP unit), `C`/`G`/`FW` parsed by `sim/main.cpp` |
 | vecadd, saxpy, shared reduction | `smoke-vecadd`, `smoke-saxpy`, `smoke-shared-reduce` |
 | Global/shared atomics, CAS, RED | `atomics`, `smem-unit` |
+| Scalar 64-bit global memory (`LDG.U64`/`STG.U64`, little-endian split/merge, predication/divergence, alignment faults, seeded random, 64-bit line coalescing) | `mem64-rtl`, `random-isa-mem64`, `coalescer` |
 | SIMT lane coalescer on/off (A/B transaction counts) | `coalescer` |
 | Shared L2 on/off, hit/miss/writeback/MSHR/associativity | `l2-on-off`, `l2-unit` |
 | G3 per-warp scoreboard and banked shared memory | `g3-scoreboard-smem`, `g3-unit` (Chisel benches) |
@@ -160,7 +164,7 @@ functional RTL cycles, not performance claims.
 | smoke-saxpy | PASS | 7162 |
 | smoke-shared-reduce | PASS | 3066 |
 | atomics | PASS | 3066 |
-| coalescer (7 kernels) | PASS | 1018–3066 per kernel |
+| coalescer (9 kernels) | PASS | 1018–2042 per kernel (64-bit sameword off 2042) |
 | l2-on-off (9 kernels) | PASS | `l2_bench` 78842 on / 73722 off; `l2_zero` 2042 on / 1018 off |
 | g3-scoreboard-smem | PASS | 1016 per kernel |
 | g3-unit (6 Chisel benches) | PASS | — |

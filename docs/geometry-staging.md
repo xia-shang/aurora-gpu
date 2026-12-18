@@ -182,9 +182,8 @@ none are silently clamped:
   block Y/Z = 1, block X
   <= 128 threads, grid X <= 65,535, shared memory <= 32 KiB (the shipped
   kernel is 1 workgroup x 16 threads, 1 workgroup, no shared memory);
-- RTL code <= 512 KiB, no 64/128-bit memory widths, no `IMAD.WIDE`/64-bit ALU,
-  no MMA/SYS; the compiler's narrow-address mode is selected automatically for
-  SimBackend;
+- RTL code <= 512 KiB, no 128-bit vector memory and no TEX/MMA/SYS; the
+  compiler's narrow-address mode is selected automatically for SimBackend;
 - staged vertex/index buffers must fit in the 256 MiB UMA heap and inside the
   relocated simulator image (2 MiB reserved for code/constant bank);
 - draws are bounded by the existing limits: 1..4 colour attachments, RTL

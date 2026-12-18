@@ -74,6 +74,13 @@ CASES = [
     Case("coalesce_halfmixed", 32, emulator=False, fewer=True, max_l1=21),
     # 1/2-byte accesses: always the per-lane path.
     Case("coalesce_wordsize", 32, fewer=False),
+    # 32 lanes x 64-bit contiguous: four line loads + four line stores = 8
+    # L1 requests (vs 128 word requests serialised).
+    Case("coalesce_64_contig", 32, fewer=True, max_l1=8),
+    # 64-bit broadcast load (1 line), same-address 64-bit store fallback
+    # (64 word stores) and contiguous 64-bit store (4 line stores): 69 L1
+    # requests vs 192 serialised.
+    Case("coalesce_64_sameword", 32, fewer=True, max_l1=69),
 ]
 
 CYCLES_RE = re.compile(r"cycles=(\d+) status=0x([0-9a-fA-F]+)")

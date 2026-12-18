@@ -2891,7 +2891,14 @@ bool Backend::lower_store(const std::string& rest) {
     if (size == 0 || size > 8)
         return fail("LLVM backend: unsupported store type " + ty);
     int vr = -1;
-    if (!reg_of(val, kScratchA, &vr)) return false;
+    if (size == 8) {
+        // A 64-bit store consumes an aligned GPR pair; use reg_pair_of so an
+        // immediate/constant is materialised into both words and a stale
+        // single-word constant can never be emitted as a pair source.
+        if (!reg_pair_of(val, kScratchA, &vr)) return false;
+    } else {
+        if (!reg_of(val, kScratchA, &vr)) return false;
+    }
     uint8_t typ = aisa::TYP_U32;
     if (size == 1) typ = aisa::TYP_U8;
     else if (size == 2) typ = aisa::TYP_U16;
