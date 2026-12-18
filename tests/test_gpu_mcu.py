@@ -300,6 +300,48 @@ class TestA2dWindows(unittest.TestCase):
         self.assertIn("HostRegs.A2D_END", sel)
 
 
+class TestA2eWindows(unittest.TestCase):
+    def test_a2e_host_and_mmio_offsets_match(self):
+        hosts = read(HOST_SCALA)
+        host_regs = dict(re.findall(
+            r"val (HWCQ_\w+) = (0x[0-9a-fA-F]+)", hosts))
+        hdr = read(FW_HEADER)
+        hdr_host = {
+            name: value
+            for name, value in re.findall(
+                r"#define\s+(HWCQ_HOST_\w+)\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+        }
+        self.assertTrue(host_regs)
+        for name, value in hdr_host.items():
+            key = name.replace("HWCQ_HOST_", "HWCQ_", 1)
+            self.assertIn(key, host_regs, f"{key} missing from Host.scala")
+            self.assertEqual(int(host_regs[key], 16), int(value, 16), key)
+        for name in ("MCU_HWCQ_BASE", "MCU_REG_HWCQ_CTL",
+                     "MCU_REG_HWCQ_CMD", "MCU_REG_HWCQ_STATUS",
+                     "MCU_REG_HWCQ_TAIL", "MCU_REG_HWCQ_COUNT",
+                     "MCU_REG_HWCQ_SEQ", "MCU_REG_HWCQ_IRQ_STATUS",
+                     "MCU_REG_HWCQ_EV_W1", "MCU_REG_HWCQ_EV_SUBMIT",
+                     "MCU_HWCQ_STATUS_ENABLED", "MCU_HWCQ_STATUS_EVENT_DONE",
+                     "MCU_HWCQ_ERR_DMA"):
+            self.assertIn("#define " + name, hdr, name)
+        # The push side must be at 0x5000 absolute (MCU_MMIO offset 0x1000)
+        # and the top-level decoder must route the new host window.
+        rtl = read(GPU_MCU)
+        self.assertIn("isHwcq", rtl)
+        self.assertIn("0x5000.U(32.W)", rtl)
+        self.assertIn("0x5100.U(32.W)", rtl)
+        main_c = read(os.path.join(ROOT, "sw", "gpu-fw", "main.c"))
+        for tok in ("hw_cq_write_record", "MCU_REG_HWCQ_STATUS",
+                    "MCU_REG_HWCQ_EV_SUBMIT"):
+            self.assertIn(tok, main_c, tok)
+        top = read(os.path.join(ROOT, "hw", "src", "main", "scala", "aurora",
+                                "AuroraTop.scala"))
+        sel = top[top.index("val mcuSel ="):top.index("mcu.io.host.valid")]
+        self.assertIn("HostRegs.HWCQ_BASE", sel)
+        self.assertIn("HostRegs.HWCQ_END", sel)
+
+
 class TestFirmwareSources(unittest.TestCase):
     def test_firmware_files(self):
         for path in ("link.ld", "start.S", "main.c", "gpu_mcu.h"):

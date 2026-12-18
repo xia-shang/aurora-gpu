@@ -1049,10 +1049,40 @@ host-window counters; the directed test dumps device memory to verify exact
 record contents in completion/fault/preempt/reset order. Exact field
 encodings, status/flags/payload values, validation error codes and restore
 semantics are in [`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1f/§4.14 and
-[`cp-abi.md`](cp-abi.md) §9.10. The directed A2d script records 260,205 RTL
-cycles covering seven completion records (six 32-byte phase-1 records for
+[`cp-abi.md`](cp-abi.md) §9.10. The directed A2d script records 259,629 RTL
+cycles (850.01 s direct on the A2e firmware build; one added HWCQ status read
+per record) covering seven completion records (six 32-byte phase-1 records for
 completion/reset/completion/fault/preempt/resumed-completion and one 64-byte
 post-reset record) plus restore/wipe/in-flight-fault evidence.
+
+### 3.15 A2e hardware completion-queue writer window (`0x1a00..0x1a7f`)
+
+This 32-register window sits in the free tail between A2d (`0x197f`) and the
+extended L2 slice window (`0x1b00..0x1cff`); it is not part of
+`PERF_CTL.clear`. It configures and observes the bounded `GpuMcu` hardware
+record writer/DMA path. Host-visible staging/active config (`CFG_*`/active
+`BASE_LO/HI`, `SIZE`, `ENTRY_SIZE`), `CTL` enable, `CMD` apply/wipe/reset,
+status (`configured`/`enabled`/`busy`/`fault`/`event_done`/`irq_any`/
+`irq_line`), ring progress (`TAIL`, `COUNT`, `SEQ`, `LAST_RECORD`), precise
+fault evidence (`FAULTS`, `LAST_FAULT` code/source/field,
+`FAULT_ADDR_LO/HI`, `FAULT_DATA`), sticky interrupt status/mask/clear, and
+DMA/commit diagnostics (`WRITES`, `LAST_CYCLES`, `COMMITS`, `CFG_COUNT`,
+`ABORTS`) follow [`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1g/§4.15. The engine
+writes the same little-endian 32/64-byte records as A2d (64-byte entries
+zero-pad words 8..15) through the existing MCU aperture master and device
+IOMMU, one dword per aperture transaction, and raises completion/fault IRQ
+status plus the top-level host `io.irq` line when masked (`HWCQ_STATUS.bit7`
+reports that line); raw pending is also `MCU_IRQ_STATUS` bit5. Firmware
+scheduler events are staged through the MCU mirror block at
+`0x5000..0x50ff` when `STATUS.enabled` is set; otherwise the legacy A2d
+firmware-written path is unchanged. The contract is explicitly one outstanding
+event at a time, no scatter/gather, no multiple rings and no MSI; aborts can
+leave partial record bytes but never advance tail/count/sequence/IRQ. The
+directed script `tests/run_a2e_hwcq_sim.py` verifies config fault evidence,
+exact 32/64-byte records, IRQ status/line, wipe/reconfig/abort and warm-reset
+clearing with 207,187 RTL cycles (677.52 s direct), five config faults, 89 DMA
+dword writes and one busy-wipe abort; full evidence is recorded in
+[`06-verification.md`](06-verification.md).
 
 ## 4. Commands
 

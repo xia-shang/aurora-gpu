@@ -876,6 +876,50 @@ object HostRegs {
   val A2D_CQ_LAST_RECORD = 0x1978     // RO packed w1 of the last completion record
   val A2D_RESERVED_1 = 0x197c         // RO reserved zero
   val A2D_END = 0x1980
+  // A2e hardware completion-queue writer/DMA window (0x1a00..0x1a7f), in the
+  // free tail between A2d and the extended L2 slice window at 0x1b00. The
+  // engine has its own DMA path on the MCU aperture master/device IOMMU and
+  // writes little-endian 32/64-byte completion records from host-configured
+  // base/size/entry registers. Firmware submits scheduler completion events
+  // through a mirrored MCU MMIO block when this window's enabled status bit is
+  // set; otherwise the legacy A2d firmware-write path is used. See
+  // docs/11-gpu-mcu.md section 3.1g and section 4.15.
+  val HWCQ_BASE = 0x1a00
+  val HWCQ_CTL = 0x1a00           // RW bit0 enable the hardware CQ engine
+  val HWCQ_CMD = 0x1a04           // W1P: bit0 apply cfg, bit1 wipe state,
+                                  //    bit2 reset/abort engine (reads 0)
+  val HWCQ_CFG_BASE_LO = 0x1a08   // RW staged completion-ring base low
+  val HWCQ_CFG_BASE_HI = 0x1a0c   // RW staged base high (must be 0)
+  val HWCQ_CFG_SIZE = 0x1a10      // RW staged ring size bytes (pow2 64..16MiB)
+  val HWCQ_CFG_ENTRY_SIZE = 0x1a14 // RW staged entry stride (32 or 64)
+  val HWCQ_BASE_LO = 0x1a18       // RO active completion-ring base low
+  val HWCQ_BASE_HI = 0x1a1c       // RO active completion-ring base high
+  val HWCQ_SIZE = 0x1a20          // RO active completion-ring size bytes
+  val HWCQ_ENTRY_SIZE = 0x1a24    // RO active entry stride bytes
+  val HWCQ_STATUS = 0x1a28        // RO bit0 configured, bit1 enabled,
+                                  //    bit2 DMA busy, bit3 fault latched,
+                                  //    bit4 event done, bit5 IRQ pending,
+                                  //    bit7 masked IRQ line asserted
+  val HWCQ_TAIL = 0x1a2c          // RO next completion record write offset
+  val HWCQ_COUNT = 0x1a30         // RO records committed since apply/wipe
+  val HWCQ_SEQ = 0x1a34           // RO next completion record sequence
+  val HWCQ_LAST_RECORD = 0x1a38   // RO packed w1 of last committed record
+  val HWCQ_FAULTS = 0x1a3c        // RO config/event/DMA fault count
+  val HWCQ_LAST_FAULT = 0x1a40    // RO [7:0] code, [15:8] source
+                                  //    (0 host config, 1 firmware event,
+                                  //    2 DMA/engine), [23:16] field
+  val HWCQ_FAULT_ADDR_LO = 0x1a44 // RO failing base/target low or event w1
+  val HWCQ_FAULT_ADDR_HI = 0x1a48 // RO failing base/target high
+  val HWCQ_FAULT_DATA = 0x1a4c    // RO offending size/entry/value/word index
+  val HWCQ_IRQ_STATUS = 0x1a50    // RO bit0 completion pending, bit1 fault
+  val HWCQ_IRQ_MASK = 0x1a54      // RW bit0 completion IRQ, bit1 fault IRQ
+  val HWCQ_IRQ_CLEAR = 0x1a58     // W1P clear IRQ status bits [1:0]
+  val HWCQ_WRITES = 0x1a5c        // RO completed DMA dword writes
+  val HWCQ_LAST_CYCLES = 0x1a60   // RO cycles of last committed record
+  val HWCQ_COMMITS = 0x1a64       // RO total committed records
+  val HWCQ_CFG_COUNT = 0x1a68     // RO valid configs applied
+  val HWCQ_ABORTS = 0x1a6c        // RO active records aborted by cmd/disable
+  val HWCQ_END = 0x1a80
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The
   // per-slice slots at 0x1460 also expose words 5..7 (busy cycles, peak

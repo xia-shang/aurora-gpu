@@ -1,8 +1,8 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (547 tests, 5 skipped); the Verilator harness runs
+green (548 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 128 CTest entries (72 skip without `aurora_sim`/special
+the Vulkan suite has 129 CTest entries (73 skip without `aurora_sim`/special
 L2 build/LLVM or `DEQP_VK_BIN`), including `vecadd`/`saxpy` compute dispatches on
 the Verilator RTL model (`AURORA_VK_BACKEND=sim`); the tracked dEQP-VK harness
 (`tests/cts/run_cts.py`, 43 exact cases) runs only when the operator supplies a
@@ -30,13 +30,13 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 543, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 544, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/` including the A1a CP-side virtual-memory bench, A1b packet bench and A1c engine/WAIT_OTHER phases), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`), G3.5 L1D v2 (`tests/l1/`) and L1I v2 (`tests/l1i/`) | ALU/FPU/LSU benches; formal checks |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, A1a CP-VM ring/descriptor/TIMESTAMP translation, A1b packet ring, A1c graphics/compute engine + kernel-ring control tests, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
 | gem5 timing | L0 architecture gate green; `g8timing-v3` analytical queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM latency/bandwidth/concurrency) fit worst 7.9% and held-out 4 PASS/1 WARN/0 FAIL (MAPE 7.6%, worst −13.2%) on recorded current-RTL tables; not a full gem5 cache event hierarchy | Cycle-level cached/queued model with direction checks |
 | Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 128 CTest entries (72 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); dynamic rendering (including 1–4 colour MRT + shared depth), timestamp/occlusion query pools and conditional rendering on host + RTL; G6.5 fractional sample-rate and centroid shading (builtins, per-sample depth/colour/resolve, sample masks) plus G6.5h alpha-to-coverage/alpha-to-one (4×/8× ordered threshold masks, format-max source alpha, MRT/blend/sample-shading interactions, negative matrix) on host + RTL; G6.7 compute geometry staging on host + RTL; bounded 2-D/3-D compute dispatch on host, RTL SimBackend and CP ring; G6.11 wide lines, bounded ASTC 4x4/6x6/8x8 textures and bounded 64-bit integer ALU on host + RTL; A1c dedicated graphics/compute engine classes, cross-engine WAIT_OTHER and firmware kernel command-interface ring; A2b firmware time-slice quantum and host doorbell MMIO; MSAA D24S8/D32S8 stencil and 4x/8x ROP fast-clear; G6.6j bounded 2D array textures (up to 64 layers) on host and RTL; A2c firmware packet producer and SHA-256 verified boot/update rollback; non-RGBA8 MSAA colour targets and depth/stencil resolve breadth; bounded cube/cube-array textures (up to 60 face layers) with G6.6n seamless cross-face cube filtering on host/RTL/raw; G6.6l bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W, integer/shadow formats); 64-bit integer multiply/divide/remainder, negate/not and i64 phi/loop compiler lowering; opt-in shared GPU TLB/PWC hierarchy with VMID/PASID cross-engine shootdown; A2d queue-state persistence and completion records; bounded wave32 subgroup ops (vote/ballot/shuffle/quad/reductions/scans) on host and RTL; stencil-aware early-Z and multi-level Hi-Z; 8/16 hashed L2 slices, banked slice ports and pipelined QoS scheduler; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
+| Vulkan tests | 129 CTest entries (73 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); dynamic rendering (including 1–4 colour MRT + shared depth), timestamp/occlusion query pools and conditional rendering on host + RTL; G6.5 fractional sample-rate and centroid shading (builtins, per-sample depth/colour/resolve, sample masks) plus G6.5h alpha-to-coverage/alpha-to-one (4×/8× ordered threshold masks, format-max source alpha, MRT/blend/sample-shading interactions, negative matrix) on host + RTL; G6.7 compute geometry staging on host + RTL; bounded 2-D/3-D compute dispatch on host, RTL SimBackend and CP ring; G6.11 wide lines, bounded ASTC 4x4/6x6/8x8 textures and bounded 64-bit integer ALU on host + RTL; A1c dedicated graphics/compute engine classes, cross-engine WAIT_OTHER and firmware kernel command-interface ring; A2b firmware time-slice quantum and host doorbell MMIO; MSAA D24S8/D32S8 stencil and 4x/8x ROP fast-clear; G6.6j bounded 2D array textures (up to 64 layers) on host and RTL; A2c firmware packet producer and SHA-256 verified boot/update rollback; non-RGBA8 MSAA colour targets and depth/stencil resolve breadth; bounded cube/cube-array textures (up to 60 face layers) with G6.6n seamless cross-face cube filtering on host/RTL/raw; G6.6l bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W, integer/shadow formats); 64-bit integer multiply/divide/remainder, negate/not and i64 phi/loop compiler lowering; opt-in shared GPU TLB/PWC hierarchy with VMID/PASID cross-engine shootdown; A2d queue-state persistence and completion records; A2e hardware completion-queue writer/DMA and IRQ/status evidence; bounded wave32 subgroup ops (vote/ballot/shuffle/quad/reductions/scans) on host and RTL; stencil-aware early-Z and multi-level Hi-Z; 8/16 hashed L2 slices, banked slice ports and pipelined QoS scheduler; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -81,7 +81,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ```sh
 source scripts/env.sh
 mkdir -p build
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 543 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 544 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -353,8 +353,10 @@ stays responsive. The separate directed script `tests/run_a2c_fw_sim.py`
 additionally covers a firmware-built DRAW packet stream + 128-byte DRAW
 descriptor rendering an exact 16x16 triangle colour buffer and cold `FW`
 reload activation/recovery to version 0x76. The firmware image is built as
-RV32IC (`COMPRESSED_ISA=1`, `gpu_fw.bin` = 14,696 B) to keep the full SHA-256,
-A2c and A2d control plane inside the 16 KiB SRAM.
+RV32IC (`COMPRESSED_ISA=1`, `gpu_fw.bin` = 14,579 B, `.bss` end `0x3d04` /
+764-byte stack headroom; the unused `.eh_frame` table is discarded by
+`link.ld`) to keep the full SHA-256, A2c, A2d and A2e control plane inside the
+16 KiB SRAM.
 
 A2d extends the MCU control plane with queue-state persistence across MCU
 reset/reload and firmware-written device-memory completion records. The
@@ -379,17 +381,60 @@ compute DISPATCH + triangle DRAW work, warm reset descriptor persistence and
 re-arm of a READY packet queue, in-flight cold-reload fault restore, exact
 device-memory completion/fault/preempt/reset records, invalid completion-ring
 fault evidence, explicit firmware/host persist wipe, and legacy mailbox/
-kernel-ring/A2b/A2c paths. The complete 202-stage `mcu_fw_rtl` run passes in
-1,337,984 cycles with all A2/A1c/A2b/A2c stages retained.
+kernel-ring/A2b/A2c paths. On the A2d firmware build the complete 202-stage
+`mcu_fw_rtl` run passed in 1,337,984 cycles with all A2/A1c/A2b/A2c stages
+retained; on the A2e firmware build the bounded A2d-only stage subset was
+rerun (`AURORA_MCU_A2D_ONLY=1`, 25 `mcu-a2d-*` stages PASS, 259,387 cycles),
+while the new A2e directed script completed in 207,187 cycles (full 202-stage
+rerun intentionally omitted under the bounded-regression rule).
 
-Remaining A2/A1 gaps: true overlapping graphics+compute execution, a full
-hardware DMA completion queue ring with completion interrupt, hardware-
-protected per-user doorbells, per-queue preemption beyond workgroup/command
-boundaries, general/indirect packet buffers beyond the bounded A2c producer,
-power-fail/flash persistence (A2d is bounded MCU-reset persistence in model
-registers and faults in-flight work rather than resuming it), hardware
-root-of-trust/signed live flash update (A2c is a functional SHA-256/A-B
-metadata model), and real clock/power-domain gating.
+A2e extends the same firmware/MCU path with a bounded **hardware
+completion-queue writer/DMA engine** inside `GpuMcu` and a new disjoint host
+window `HWCQ_*` at `0x1a00..0x1a7f`. The host stages/validates ring
+base/size/entry config (`apply`/`wipe`/`reset` commands) and reads precise
+fault code/source/field/address/data evidence, tail/count/sequence/last-record,
+DMA-write/last-cycle/commit/abort diagnostics, sticky completion/fault IRQ
+status/mask/clear and the masked IRQ-line bit (`io.irq` contribution). When
+the engine is enabled, the firmware scheduler's existing `cq_write_record`
+path stages completion/fault/preempt/reset events through the MCU mirror/event
+block at `0x5000..0x50ff`; the RTL validates the event fields, builds the same
+32/64-byte little-endian record (64-byte zero padding) and DMA-writes it
+through the shared MCU aperture master and device IOMMU in 32-bit strobed
+dwords, committing tail/count/sequence/last-record and completion IRQ only
+after every dword succeeds. Reconfig/wipe/disable/reset abort an in-flight
+record cleanly (`HWCQ_ABORTS`, no ring-state/IRQ advance, at most one partial
+word may remain); MCU reset clears all HWCQ state/evidence. Legacy A2d
+firmware-written records remain the default whenever the window is not
+enabled. `json-v1` confirmed 127 rows / 72 `SKIP_RETURN_CODE` entries with `AURORA_SIM` configured (base 126/71 + `a2e_hwcq_rtl`), and host `ctest -E 'sim|rtl'` is 53 rows: 51 passed + 2 skipped (`shared_mmu_unit`, `cts_deqp_api`) in 7.23 s; Python suite 544 tests / 5 skipped OK. Firmware remains RV32IC and the linker drops the unused `.eh_frame` table so `.bss` ends at `0x3d04` (764-byte stack headroom below `_stack_top=0x4000`). The new directed script `tests/run_a2e_hwcq_sim.py` (`a2e_hwcq_rtl`)
+covers host-window config faults (base alignment/high/range, size, entry),
+real compute DISPATCH + graphics DRAW completion, DONE-queue reset, bad-ring
+fault, 128-WG preemption/resumed completion records via the hardware DMA path,
+exact device-memory 32-byte and zero-padded 64-byte record dumps, completion
+and fault IRQ status/line/mask/W1C behavior, wipe/reconfig/restart,
+busy-abort/wipe recovery, and warm-reset clearing; it also confirms legacy
+mailbox responsiveness. Measured directed run: **PASS** 207,187 cycles /
+677.52 s (`PASS a2e_hwcq: cycles=207187 records=6+1+1+1 writes=89 faults=5
+aborts=1`), with config-fault status/IRQ evidence `0xA8`/`0x2`/MCU bit5,
+completion IRQ `0x1`/status `0xB3`/MCU bit5 then W1C clear, 32-byte records
+bit-exact with tail `0xC0`/count 6/seq 6/writes 48, 64-byte records zero-padded
+with tail `0x40`/count 1/seq 1/writes 72, busy-wipe `aborts=1` with tail/count
+0 then a clean 64-byte restart record (cumulative writes 89/commits 9), and
+all HWCQ/IRQ state zero after warm reset. The A2d directed row was also rerun
+on this firmware: **PASS** 259,629 cycles / 850.01 s (`cycles=259629
+records=6+1 restored=5 wipe_count=2 inflight_fault=0x30002`; the +1 HWCQ
+status read per completion record preserves all A2d record/restore evidence
+and default behavior).
+
+Remaining A2/A1 gaps: true overlapping graphics+compute execution, full
+scatter/gather or multi-entry hardware completion queues with MSI/protected
+consumer doorbells (A2e is one outstanding record writer with IRQ/status
+evidence, not a general DMA ring), hardware-protected per-user doorbells,
+per-queue preemption beyond workgroup/command boundaries, general/indirect
+packet buffers beyond the bounded A2c producer, power-fail/flash persistence
+(A2d is bounded MCU-reset persistence in model registers and faults in-flight
+work rather than resuming it), hardware root-of-trust/signed live flash update
+(A2c is a functional SHA-256/A-B metadata model), and real clock/power-domain
+gating.
 
 `scripts/build_sim.sh` re-elaborates unless `SKIP_RTL=1`. `--dump-fb` writes a
 P6 PPM. Current RTL snapshot: the Verilator `vecadd` writes all 32 values
@@ -841,10 +886,12 @@ Measured results (Verilator, 1 CU / 2 warps / MMA off, 4 MiB SRAM + 16 MiB UMA/D
 | A1b packet-stream directed bench | `tests/cp/run_pkt.sh`: `CP packet test: 0 failure(s), 959 cycles, legacy=127 cycles, 76 packets, 110 payload dwords, 8 faults — PASS`; legacy cp_tb ring 131 cycles / 19 mem reqs (109-cycle ring alone); 7-command packet ring is 104 B / 119 cycles vs legacy 112 B / 109 cycles for identical launch/raster/ROP/fence/scratch outputs; covers multi-packet, 64-byte line crossing, ring wrap, translated VA packet ring with second-line payload fetch, mixed legacy+packet contexts, and fault codes `0x4c`/`0x4d`/`0x4e`/`0x4f`/`0x50`/`0x51`/`0x42` with header/offset/opcode evidence and clearFault/reset recovery |
 | A1b packet-stream full RTL | `python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim` / CTest `packet_ring_rtl`: `PASS packet: vecadd 32/32 (physical+translated), cap=0x10301 opcodes=0x3fe7, c0 packets=5 payloads=11, c1 vm req=7 walks=3, fault=0x4c recovered head=0x8`; 1,224 simulator cycles total including script staging; `ctest --test-dir build/vulkan -R '^(packet_ring_rtl|cp_vm_rtl|preempt_rtl)$'` 3/3 pass; Python suite 509 tests, 5 skipped, OK; MCU 84 stages / 65,298 cycles, smoke (1,018 / 6,138 / 3,066), G3 slice (`g3_dual_mem` 297 grid cycles, max_pending=2) and Chisel 13/13 benches pass |
 | A2/A1c/A2b/A2c firmware queue scheduler + kernel command interface ring + time-slice/doorbell + packet producer/verified rollback (full RTL) | `python3 tests/run_gpu_mcu_sim.py --sim build/obj_dir/aurora_sim` / CTest `mcu_fw_rtl` (runner PASS, 177 stages, **940,851 cycles**, `gpu_fw.bin` 14,743 B, RV32IC `-Os` + `COMPRESSED_ISA=1`, 676-byte SRAM stack headroom after `.bss` (640-byte worst static main+IRQ chain)). A2/A1c/A2b evidence retained as above. A2c extension: firmware-built packet control job (NOP/TIMESTAMP/FENCE, header/ring evidence, timestamp and fence, CP `CP_PKT_*` counters), DISPATCH job (firmware-built 64-byte descriptor + DISPATCH/FENCE packets execute real vecadd 32/32 outputs, fence 0x602, ring head 0x20), with `A2C_PKT_*` jobs/built/dwords/last/base/tail/bytes/head/fence evidence; SHA-256 verified update (host digest accepted, pending slot B metadata/digest), reboot activation to version 0x75 with slot flags A=0x09/B=0x0b and floor 0x75, explicit rollback to A (version 0x74, floor unchanged, rollback count 1), downgrade 0x75 rejected BAD_VERSION, corrupted payload rejected BAD_HASH, tampered-pending-payload reboot rejected BAD_HASH with rollback to A and fault evidence (code 4/slot 1/source 1), no-alternate rollback rejected NO_ROLLBACK_SLOT, fresh 0x76 update accepted and control plane responsive to ping (warm MCU reset between boots; the directed script covers cold firmware reload, firmware-built DRAW and recovery reboot/activation); A2C host window `0x17a0..0x184f` disjoint. |
-| A2/A1c/A2b/A2c/A2d firmware queue scheduler + kernel command interface ring + time-slice/doorbell + packet producer/verified rollback + queue persistence/completion records (full RTL) | `python3 tests/run_gpu_mcu_sim.py --sim build/obj_dir/aurora_sim` / CTest `mcu_fw_rtl` (runner PASS, **202 stages**, **1,337,984 cycles**, `gpu_fw.bin` 14,696 B, RV32IC `-Os -mrelax -msave-restore` + `COMPRESSED_ISA=1`, `.bss` end `0x3d78` / 648-byte stack headroom, SHA-256 `0053d3f0f11c206c902391aaa9f0ccfdcf14a5a5984ff57dd4cf9c9936267b5d`). Retains all A2/A1c/A2b/A2c evidence above and adds the 25 `mcu-a2d-*` stages: invalid completion-ring config codes/evidence, valid CQ config, real compute DISPATCH completion + DONE-queue reset + bad-ring fault + 128-WG workgroup-boundary preempt/resumed-completion records (exact 32-byte little-endian words, CQ tail/count/sequence/last-record), persisted slots across warm MCU reset (`valid=0x3c`, restored READY/VM-root/DONE/FAULT descriptors, QSTATE `0x00126500`), rearmed READY packet completion, explicit firmware `SCHED_PERSIST` and host `A2D_PERSIST_CTL` W1P wipes plus wipe reboot, cold-reload in-flight RUNNING queue restored as FAULT with `MCU_QUEUE_FAULT_RESTORE=0x60`/restore-fault evidence, and final ping. |
+| A2/A1c/A2b/A2c/A2d firmware queue scheduler + kernel command interface ring + time-slice/doorbell + packet producer/verified rollback + queue persistence/completion records (historical full RTL run on A2d firmware build) | `python3 tests/run_gpu_mcu_sim.py --sim build/obj_dir/aurora_sim` / CTest `mcu_fw_rtl` | PASS (historical A2d build): **202 stages**, **1,337,984 cycles**, `gpu_fw.bin` 14,696 B, RV32IC `-Os -mrelax -msave-restore` + `COMPRESSED_ISA=1`, `.bss` end `0x3d78` / 648-byte stack headroom, SHA-256 `0053d3f0f11c206c902391aaa9f0ccfdcf14a5a5984ff57dd4cf9c9936267b5d`. On the A2e firmware build (14,579 B / SHA-256 `a6228b4a0095a3ac19fc8d72c555228f8eba3cb07d350429ebdb3ca9ff25d264`, `.bss` `0x3d04` / 764-byte headroom) the bounded `AURORA_MCU_A2D_ONLY=1` rerun passed all 25 `mcu-a2d-*` stages / 259,387 cycles; full 202-stage rerun not repeated on the bounded budget. Retains all A2/A1c/A2b/A2c evidence above and adds the 25 `mcu-a2d-*` stages: invalid completion-ring config codes/evidence, valid CQ config, real compute DISPATCH completion + DONE-queue reset + bad-ring fault + 128-WG workgroup-boundary preempt/resumed-completion records (exact 32-byte little-endian words, CQ tail/count/sequence/last-record), persisted slots across warm MCU reset (`valid=0x3c`, restored READY/VM-root/DONE/FAULT descriptors, QSTATE `0x00126500`), rearmed READY packet completion, explicit firmware `SCHED_PERSIST` and host `A2D_PERSIST_CTL` W1P wipes plus wipe reboot, cold-reload in-flight RUNNING queue restored as FAULT with `MCU_QUEUE_FAULT_RESTORE=0x60`/restore-fault evidence, and final ping. |
 | A2b directed simulator script (MMIO doorbell + time-slice + graphics fallback) | `python3 tests/run_a2b_sched_sim.py --sim build/obj_dir/aurora_sim` / CTest `a2b_sched_rtl` | PASS: `quantum=1000, compute slices=3 expiries=2 slice_cycles=2754, graphics deferred=2 pixels=72/72, accepted=2 invalid=3 faults=1`; uses the simulator `MB` (mailbox) and `DB` (host doorbell MMIO) script commands, checks word-exact 32-WG + 16-WG compute outputs, 16x16 colour buffers/timestamps, and doorbell rejection last/reason fields. |
 | A2c directed simulator script (firmware packet producer + verified boot/rollback) | `python3 tests/run_a2c_fw_sim.py --sim build/obj_dir/aurora_sim` / CTest `a2c_fw_rtl` | PASS: 309,001 cycles; `PASS a2c_fw: cycles=309001 firmware-built packets=2 bytes=32 cp_packets=2 rollback_count=2 floor=0x76 active_ver=0x76`; uses `S`/`MB`/`FW`/`RG`/`D` script commands and Python `hashlib.sha256` as an independent host digest; checks firmware-built ring/descriptor dumps (DISPATCH and DRAW), word-exact 4-WG compute output formula, exact 16x16 triangle colour buffer from the firmware-built DRAW packet, pending/apply/explicit rollback/downgrade/corrupt-payload/bad-boot-rollback/recovery evidence across three cold firmware reloads. |
-| A2d directed simulator script (queue-state persistence + device-memory completion records) | `python3 tests/run_a2d_qpersist_sim.py --sim build/obj_dir/aurora_sim` / CTest `a2d_qpersist_rtl` | PASS: 260,205 cycles; `PASS a2d_qpersist: cycles=260205 records=6+1 restored=5 wipe_count=2 inflight_fault=0x30002`; exercises kernel-ring CQ config + invalid address/size faults, real 4-WG compute DISPATCH + 16x16 triangle DRAW, exact device-memory 32-byte completion/reset/fault/preempt records in completion order (6 records), 128-WG compute grid host-doorbell preempt/resume, warm-reset restore of READY packet/DONE/FAULT/VM-root descriptors (`valid=0x3e`, `restored=5`), 64-byte-stride post-reset packet DISPATCH completion with zero padding, firmware and host W1P wipes (`wipe_count=2`) with no restore, in-flight RUNNING queue cold-reload fault (`last_fault=0x30002`, fault aux `0x60`), and legacy mailbox/kernel-ring/A2b/A2c paths. |
+| A2d directed simulator script (queue-state persistence + device-memory completion records) | `python3 tests/run_a2d_qpersist_sim.py --sim build/obj_dir/aurora_sim` / CTest `a2d_qpersist_rtl` | PASS: 259,629 cycles (850.01 s direct on the A2e firmware build; prior A2d build 260,205); `PASS a2d_qpersist: cycles=259629 records=6+1 restored=5 wipe_count=2 inflight_fault=0x30002`; exercises kernel-ring CQ config + invalid address/size faults, real 4-WG compute DISPATCH + 16x16 triangle DRAW, exact device-memory 32-byte completion/reset/fault/preempt records in completion order (6 records), 128-WG compute grid host-doorbell preempt/resume, warm-reset restore of READY packet/DONE/FAULT/VM-root descriptors (`valid=0x3e`, `restored=5`), 64-byte-stride post-reset packet DISPATCH completion with zero padding, firmware and host W1P wipes (`wipe_count=2`) with no restore, in-flight RUNNING queue cold-reload fault (`last_fault=0x30002`, fault aux `0x60`), and legacy mailbox/kernel-ring/A2b/A2c paths. |
+| A2e directed simulator script (hardware completion-queue writer/DMA + host window/IRQ) | `python3 tests/run_a2e_hwcq_sim.py --sim build/obj_dir/aurora_sim` / CTest `a2e_hwcq_rtl` | PASS: 207,187 cycles in 677.52 s direct; `PASS a2e_hwcq: cycles=207187 records=6+1+1+1 writes=89 faults=5 aborts=1`; host-window config faults (base misalign/high/range code 1, size code 2, entry code 3; fault status `0xA8`, exact code/source/field/addr/data, IRQ status `2` + masked `io.irq` line via STATUS bit7/MCU_IRQ_STATUS bit5, W1C keeps latch); valid apply/enable; hardware-DMA completion (`STATUS=0xB3`, `IRQ_STATUS=1`, clear→`0x13`, last record 0x200, writes 8/payload cycle 72), reset, fault, preempt, resumed completion and graphics completion records (32-byte phase 1: records bit-exact, tail `0xC0`, count/seq 6, writes 48); wipe state and 32-byte restart record (`tail 0x20`, count/seq 1, writes 56); reconfig to 64-byte stride (`STATUS=0x03`, writes 72) with zero-padded record; busy-wipe abort (`ABORTS=1`, tail/count/seq 0, no commit) then clean 64-byte restart record (`COMMITS=9`, writes 89); warm MCU reset clears every HWCQ config/state/fault/IRQ register and legacy mailbox ping passes. |
+| A2e bounded MCU + regression batch | `AURORA_MCU_A2D_ONLY=1 ./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test --max-cycles 20000000`; `python3 tests/run_smoke_sim.py --sim build/obj_dir/aurora_sim`; `python3 tests/run_g3_sim.py --sim build/obj_dir/aurora_sim`; `PYTHONPATH=sw python3 -m unittest discover -s tests`; `ctest --test-dir build/vulkan -E 'sim|rtl' -j2`; `ctest --test-dir build/vulkan-sim --show-only=json-v1` (with `-DAURORA_SIM`) | PASS: bounded MCU 25 `mcu-a2d-*` stages / 259,387 cycles `GPU MCU TEST PASS`; default contracts smoke vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 (1,536 words each), G3 `g3_warp_dual` 1,016 / `g3_dual_mem` 297 grid cycles / `max_pending=2` / `g3_smem_bank` 1,016 / divergence/peel 1,016 / fault code 1; Python 544 tests / 5 skipped OK (5.59 s); host CTest 53 rows 51 pass + 2 skip (7.23 s); CTest 127 rows / 72 SKIP entries (base 126/71 + new row). Default `build_sim.sh` Verilator walltime 416.725 s (66 modules, 246.367 MB sources, 284 C++ files, 2.2 GB alloc). L1D/L1I/L2 RTL files were untouched; their standalone benches were not rebuilt under the single-build rule (existing 410/306/1,064-cycle contracts remain unchanged). |
 | A2c host CTest + Python suite + regression rows | `ctest --test-dir build/vulkan -E 'sim|rtl' -j2`: 43 pass + `cts_deqp_api` skip (44 tests); targeted `ctest -R '^(preempt_rtl|cp_vm_rtl|packet_ring_rtl|a1c_engines_rtl|a2b_sched_rtl)$'`: 5/5 PASS (11.41 / 3.50 / 4.93 / 46.50 / 420.37 s); `ctest -R '^a2c_fw_rtl$'`: PASS (917.48 s); smoke vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 cycles, 1,536 words each match; G3 slice exact (`g3_warp_dual` 1,016, `g3_dual_mem` 297 grid cycles / `max_pending=2`, `g3_smem_bank` 1,016, divergence/peel/fault code 1); CP benches all PASS (unit 131, context 1,681, preempt 831, VM 926, packet 1,501 cycles); Python suite 524 tests / 5 skipped, OK; `gpu_fw.bin` 14,743 B, SHA-256 `3a1a3c0480f45c7a5a2bea6cec85dcef1cebfd3981190601e45aa7445955d6fd`. |
 | A2d host CTest + Python suite + regression rows | `ctest --test-dir build/vulkan -E 'sim|rtl' -j2`: 45 pass + `cts_deqp_api` skip (46 tests); Python suite 530 tests / 5 skipped, OK; `gpu_fw.bin` 14,696 B, SHA-256 `0053d3f0f11c206c902391aaa9f0ccfdcf14a5a5984ff57dd4cf9c9936267b5d`; CP benches all PASS (unit 131 context 1,681 preempt 831 VM 926 packet 1,501 cycles); smoke vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 and G3/fence rows PASS; A2c directed 309,001 cycles, A2b directed `slice_cycles=2754`, A1c engine 17,871 cycles; A2d directed PASS 260,205 cycles; full 202-stage `mcu_fw_rtl` run PASS 1,337,984 cycles. |
 | A2b host CTest + Python suite + regression rows | `ctest --test-dir build/vulkan -E 'sim|rtl' -j4`: 41 pass + `cts_deqp_api` skip (42 tests); `ctest --test-dir build/vulkan -R '^(a1c_engines_rtl|preempt_rtl|cp_vm_rtl|packet_ring_rtl)$'`: 4/4 PASS (71.22 s); `ctest --test-dir build/vulkan -R '^a2b_sched_rtl$'`: PASS (336.48 s); smoke vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 cycles, 1,536 words each match; G3 slice `g3_warp_dual` 1,016, `g3_dual_mem` 297 grid cycles / `max_pending=2`, `g3_smem_bank` 1,016, divergence/peel/fault exact; CP benches all PASS (unit 131, context 1,681, preempt 831, VM 926, packet 1,501 cycles); Python suite 523 tests / 5 skipped, OK. |

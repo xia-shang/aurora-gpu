@@ -190,6 +190,20 @@ data. The old discipline in `sim/main.cpp` (flush the L2, apply the host
 store, invalidate everything) is kept only as the `--host-coh 0` diagnostic
 fallback.
 
+**A2e hardware completion writer.** The A2e host window `HWCQ_*`
+(`0x1a00..0x1a7f`) configures one bounded hardware completion-record writer
+inside `GpuMcu`. Its DMA writes use the normal MCU aperture master and device
+IOMMU, so they are device memory traffic subject to the same L2/write-back and
+fence/flush rules as firmware aperture stores; the host sees committed records
+through the coherent host memory path and the separate IRQ/status evidence.
+There is no new cache-coherence protocol or separate DMA master: the MCU core
+has aperture priority over the single-event hardware writer, 64-byte entries
+are written as 32-bit strobed dwords with zero padding, and an aborted in-flight
+event can leave partial bytes in device memory while its tail/count/sequence
+and IRQ evidence stay uncommitted. Legacy A2d firmware-written records remain
+the default when the HWCQ window is not enabled; see
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1g/§4.15.
+
 The MSHR table has `AuroraConfig.l2MshrEntries` entries (default 4, max 8). A
 request that misses a line already covered by an entry attaches to it instead
 of issuing a second fill (merging), and a request that hits while a fill is

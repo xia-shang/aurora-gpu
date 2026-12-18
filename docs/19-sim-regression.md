@@ -164,10 +164,11 @@ functional RTL cycles, not performance claims.
 | l2-on-off (9 kernels) | PASS | `l2_bench` 78842 on / 73722 off; `l2_zero` 2042 on / 1018 off |
 | g3-scoreboard-smem | PASS | 1016 per kernel |
 | g3-unit (6 Chisel benches) | PASS | — |
-| mcu (202 stages, A2/A1c/A2b/A2c/A2d scheduler + kernel ring + doorbell/quantum + packet producer/boot rollback + persistence/CQ records) | PASS | 1337984 |
+| mcu (202 stages, A2/A1c/A2b/A2c/A2d scheduler + kernel ring + doorbell/quantum + packet producer/boot rollback + persistence/CQ records; historical full run on A2d build; A2e firmware bounded 25-stage mcu-a2d subset PASS 259387) | PASS | 1337984 |
 | a2b-sched-rtl (directed script: MMIO doorbell + time-slice + graphics fallback) | PASS | slice_cycles=2754 |
 | a2c-fw-rtl (directed script: firmware packet producer + SHA-256 update/rollback/reboot) | PASS | 309001 |
-| a2d-qpersist-rtl (directed script: persisted queue state across reset + device-memory completion records + wipes) | PASS | 260205 |
+| a2d-qpersist-rtl (directed script: persisted queue state across reset + device-memory completion records + wipes; 259629 on A2e firmware) | PASS | 260205 |
+| a2e-hwcq-rtl (directed script: hardware completion-queue writer/DMA window faults/IRQ + exact 32/64-byte records + wipe/reconfig/abort/reset) | PASS | 207187 |
 | cp-unit / cp-context | PASS | 131 / 338 |
 | mmu-unit | PASS | 3219 (331 requests, 165 fault cases) |
 | rop-unit | PASS | 10/10 jobs |

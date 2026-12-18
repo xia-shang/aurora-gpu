@@ -30,5 +30,9 @@ SECTIONS
 
     _stack_top = 0x00004000;
 
+    /* Bare-metal firmware uses no C unwind tables; keep them out of the
+     * 16 KiB SRAM image to preserve stack headroom. */
+    /DISCARD/ : { *(.eh_frame*) *(.comment) }
+
     ASSERT(. <= 0x00004000, "gpu firmware image exceeds the 16 KiB MCU SRAM")
 }
