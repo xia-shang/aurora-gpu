@@ -241,6 +241,13 @@ object HostRegs {
   val ROP_HIZ_TILES_REJECTED = 0x15a4 // RO distinct tiles rejected by Hi-Z
   val ROP_HIZ_FRAGS_SKIPPED = 0x15a8  // RO fragments skipped by a tile reject
   val ROP_HIZ_CYCLES = 0x15ac         // RO early-Z cycles with Hi-Z enabled
+  // G6.3c multi-level conservative Hi-Z pyramid evidence (0x15ec..0x15fc),
+  // in the free tail between the L1I v2 window end and the CP-VM window.
+  val ROP_HIZ_L1_TILES = 0x15ec          // RO 16x16 tiles built
+  val ROP_HIZ_L1_TILES_REJECTED = 0x15f0 // RO distinct 16x16 tiles rejected
+  val ROP_HIZ_L2_TILES = 0x15f4          // RO 32x32 tiles built
+  val ROP_HIZ_L2_TILES_REJECTED = 0x15f8 // RO distinct 32x32 tiles rejected
+  val ROP_HIZ_LEVELS = 0x15fc            // RO pyramid levels built (0 or 3)
 
   // G6.2 rasterizer scissor window (0x0500..0x050c). The rectangle is a
   // signed framebuffer offset plus a non-negative extent, like VkRect2D; the

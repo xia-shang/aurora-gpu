@@ -1,8 +1,8 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (537 tests, 5 skipped); the Verilator harness runs
+green (543 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 113 CTest entries (64 skip without `aurora_sim`/LLVM or
+the Vulkan suite has 118 CTest entries (67 skip without `aurora_sim`/LLVM or
 `DEQP_VK_BIN`), including `vecadd`/`saxpy` compute dispatches on
 the Verilator RTL model (`AURORA_VK_BACKEND=sim`); the tracked dEQP-VK harness
 (`tests/cts/run_cts.py`, 43 exact cases) runs only when the operator supplies a
@@ -30,13 +30,13 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 537, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 543, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/` including the A1a CP-side virtual-memory bench, A1b packet bench and A1c engine/WAIT_OTHER phases), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`), G3.5 L1D v2 (`tests/l1/`) and L1I v2 (`tests/l1i/`) | ALU/FPU/LSU benches; formal checks |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, A1a CP-VM ring/descriptor/TIMESTAMP translation, A1b packet ring, A1c graphics/compute engine + kernel-ring control tests, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
 | gem5 timing | L0 architecture gate green; `g8timing-v3` analytical queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM latency/bandwidth/concurrency) fit worst 7.9% and held-out 4 PASS/1 WARN/0 FAIL (MAPE 7.6%, worst −13.2%) on recorded current-RTL tables; not a full gem5 cache event hierarchy | Cycle-level cached/queued model with direction checks |
 | Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 113 CTest entries (64 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); dynamic rendering (including 1–4 colour MRT + shared depth), timestamp/occlusion query pools and conditional rendering on host + RTL; G6.5 sample-rate shading (builtins, per-sample depth/colour/resolve, sample masks) on host + RTL; G6.7 compute geometry staging on host + RTL; bounded 2-D/3-D compute dispatch on host, RTL SimBackend and CP ring; G6.11 wide lines, bounded ASTC 4x4/6x6/8x8 textures and bounded 64-bit integer ALU on host + RTL; A1c dedicated graphics/compute engine classes, cross-engine WAIT_OTHER and firmware kernel command-interface ring; A2b firmware time-slice quantum and host doorbell MMIO; MSAA D24S8/D32S8 stencil and 4x/8x ROP fast-clear; G6.6j bounded 2D array textures (up to 64 layers) on host and RTL; A2c firmware packet producer and SHA-256 verified boot/update rollback; non-RGBA8 MSAA colour targets and depth/stencil resolve breadth; bounded cube/cube-array textures (up to 60 face layers); G6.6l bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W, integer/shadow formats); 64-bit integer multiply/divide/remainder, negate/not and i64 phi/loop compiler lowering; opt-in shared GPU TLB/PWC hierarchy with VMID/PASID cross-engine shootdown; A2d queue-state persistence and completion records; bounded wave32 subgroup ops (vote/ballot/shuffle/quad/reductions/scans) on host and RTL; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
+| Vulkan tests | 118 CTest entries (67 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); dynamic rendering (including 1–4 colour MRT + shared depth), timestamp/occlusion query pools and conditional rendering on host + RTL; G6.5 sample-rate shading (builtins, per-sample depth/colour/resolve, sample masks) on host + RTL; G6.7 compute geometry staging on host + RTL; bounded 2-D/3-D compute dispatch on host, RTL SimBackend and CP ring; G6.11 wide lines, bounded ASTC 4x4/6x6/8x8 textures and bounded 64-bit integer ALU on host + RTL; A1c dedicated graphics/compute engine classes, cross-engine WAIT_OTHER and firmware kernel command-interface ring; A2b firmware time-slice quantum and host doorbell MMIO; MSAA D24S8/D32S8 stencil and 4x/8x ROP fast-clear; G6.6j bounded 2D array textures (up to 64 layers) on host and RTL; A2c firmware packet producer and SHA-256 verified boot/update rollback; non-RGBA8 MSAA colour targets and depth/stencil resolve breadth; bounded cube/cube-array textures (up to 60 face layers); G6.6l bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W, integer/shadow formats); 64-bit integer multiply/divide/remainder, negate/not and i64 phi/loop compiler lowering; opt-in shared GPU TLB/PWC hierarchy with VMID/PASID cross-engine shootdown; A2d queue-state persistence and completion records; bounded wave32 subgroup ops (vote/ballot/shuffle/quad/reductions/scans) on host and RTL; stencil-aware early-Z and multi-level Hi-Z; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -81,7 +81,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ```sh
 source scripts/env.sh
 mkdir -p build
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 537 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 543 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -599,8 +599,8 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G5 legacy MMA system differential (opt-in) | `AURORA_MMA_SIM=1 JOBS=1 scripts/build_sim.sh`; `tests/run_g5_mma_system.sh` | Legacy/out of product scope; retained as regression: INT8/FP16/BF16 GEMM kernels word-match the emulator |
 | triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | PASS after G6.2: single triangle VS 1,001 · raster 48,105 (5,832 frags) · FS 220,146 · ROP 154,581 (all 5,832 passed); depth/blend demo raster 52,201 (6,382 frags) · FS 240,626 · ROP 239,573 (5,832 depth-passed, 550 rejected). All 16,384 colour pixels, all 16,384 depth words and packed vertices match the models |
 | cube pipeline, 128×128 | `python3 tests/graphics/run_cube.py` | PASS after G6.1: all 16,384 pixels match, 6,650 covered, no hidden-face colour wins |
-| G6.4 ROP v2 unit TB | `python3 tests/rop/run_rop.py --random 100` | PASS: 54/54 directed (plus 100/100 seeded random trials) covering RGBA8/RGB10A2/sRGB8A8/RGBA16, 9 blends, write masks, D24/D24S8/D32, stencil, fast clear, early-Z/Hi-Z, depth bounds and constant bias, plus G6.5b 4×/8× D24S8/D32S8 stencil and MSAA fast-clear/resolve jobs; 6,881 ROP cycles (354 fragment-path fragments in 5,305 cycles, 2,159 clear target-pixels in 1,576 cycles) |
-| G6.5b ROP MSAA model/host-window | `PYTHONPATH=sw:tests python3 -m unittest tests.test_rop_model`; `python3 tests/graphics/run_rop_v2.py --sim build/obj_dir/aurora_sim` | PASS: model suite 86 tests (G6.5c adds non-RGBA8 MSAA storage/format clear/resolve, RGBA16 32/64-byte alignment, depth/stencil resolve modes and validation); host-window differential 15/15 cases including the prior 10 plus 4× MSAA RGB10A2 additive mask+resolve, 8× MSAA sRGB8 additive mask+resolve, 4× MSAA RGBA16 src-alpha mask+resolve, 4× MSAA D24S8 depth average+stencil max resolve and 8× MSAA D32S8 depth sample-zero+stencil min resolve |
+| G6.4 ROP v2 unit TB | `python3 tests/rop/run_rop.py --random 100` | PASS: 82/82 directed (plus 100/100 seeded random trials) covering RGBA8/RGB10A2/sRGB8A8/RGBA16, 9 blends, write masks, D24/D24S8/D32, stencil, fast clear, early-Z/Hi-Z, depth bounds and constant bias, G6.3c stencil-aware early-Z (D24S8/D32S8 mixed/all-pass/all-reject) and multi-level Hi-Z (32×32/64×64 L2 reject, L1-only reject, mixed boundary, loud fault 3 matrix), plus G6.5b 4×/8× D24S8/D32S8 stencil and MSAA fast-clear/resolve jobs; 26,344 ROP cycles (665 fragment-path fragments in 22,457 cycles, 9,455 clear target-pixels in 3,887 cycles) |
+| G6.5b ROP MSAA model/host-window | `PYTHONPATH=sw:tests python3 -m unittest tests.test_rop_model`; `python3 tests/graphics/run_rop_v2.py --sim build/obj_dir/aurora_sim` | PASS: model suite 92 tests (G6.3c adds stencil-aware early-Z D24S8/D32S8 direct-vs-late differential, multi-level Hi-Z per-level counters/L1/L2 rejections, partial-boundary and negative fault-3 tests; G6.5c adds non-RGBA8 MSAA storage/format clear/resolve, RGBA16 32/64-byte alignment, depth/stencil resolve modes and validation); host-window differential 15/15 cases including the prior 10 plus 4× MSAA RGB10A2 additive mask+resolve, 8× MSAA sRGB8 additive mask+resolve, 4× MSAA RGBA16 src-alpha mask+resolve, 4× MSAA D24S8 depth average+stencil max resolve and 8× MSAA D32S8 depth sample-zero+stencil min resolve |
 | G6.5c non-RGBA8 MSAA + depth/stencil resolve host | `ctest --test-dir build/vulkan -R '^msaa_breadth_host$'` | PASS 0.25 s on the bounded 8×4 target: mixed-format 4×/8× MRT (RGBA16 target 0, RGB10A2/sRGB8_ALPHA8/RGBA8 targets 1..3) matches the independent per-sample edge/interior/depth/additive-blend/mask/clear/resolve model byte-for-byte for all per-sample colour (1,024/2,048 B), depth (512/1,024 B) and 1× resolves (256/128/128/128 B); render-pass2 depth/stencil resolve cases (4× D24S8 average+stencil max, 8× D24S8 sample-zero+stencil min, 4× D32S8 min+stencil sample-zero, 8× D32 depth max) and dynamic-rendering 4× D32 average match the exact 24-bit-depth/8-bit-stencil model; validation rejects unsupported resolve modes/combinations, mismatched/bad resolve attachments, secondary RGBA16 MRT and bad MSAA usage/format loudly |
 | G6.5c non-RGBA8 MSAA + depth/stencil resolve RTL | `ctest --test-dir build/vulkan -R '^msaa_breadth_rtl$'` (with `AURORA_SIM`) | PASS 631.61 s: 23 attachment dumps have 0 RefBackend-vs-RTL byte differences and `test_msaa_breadth: PASS`; RTL mixed 4×/8× MRT draws ran 64/65 fragments (FS 12,265/18,409, ROP 9,112 cycles each; raster 1,010, assembler+raster 1,949), the five resolve draws ran 24-25 fragments (FS 2,025, ROP 1,944 cycles each) plus 920-cycle resolve-only ROP jobs, and all depth/stencil-resolve outputs match the host model byte-for-byte |
 | G6.9b/G6.9c CP query/conditional unit paths | `tests/cp/run.sh`; `tests/cp/run_pkt.sh`; `python3 -m unittest tests.test_rop_model tests.test_packet_builder tests.test_host_regs` | PASS: CP unit 0 failures at legacy 131 cycles / 19 mem requests; packet unit 0 failures with capability bitmap `0x3fe7`, legacy 127-cycle regression unchanged, and the conditional phase proving predicate-0 DRAW/DISPATCH skip with no launch/raster/ROP, query commands/fences/head progression, predicate-1/inverted run, nested `0x40`, misaligned predicate `0x54` address/load evidence, CP-VM predicate fault `0x53`, and a CP-VM translated predicate read that runs the following DISPATCH (1,501 cycles, 116 packets, 230 payload dwords, 8 faults); ROP model 76 tests; Python packet builder + host-register windows 8 tests green |
@@ -617,6 +617,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G6.12 MRT+MSAA RTL | `ctest --test-dir build/vulkan -R '^mrt_msaa_rtl$'` | PASS 429.29 s: 28 dumps (2/4 targets × 4×/8× colour, depth and per-attachment resolves) have 0 RefBackend-vs-RTL byte differences. RTL batched draws: 4×2-target/8×2-target raster 1,010 / FS 12,265 / ROP 6,049 cycles (64/65 fragments) and 4×4-target/8×4-target ROP 9,121 cycles (FS 12,265/18,409) with the same single batched job per draw over 64/65 fragments; assembler+raster 1,953 cycles; early-Z/Hi-Z off for MSAA |
 | G6.12 MRT+MSAA raw RTL | `PYTHONPATH=sw:tests python3 tests/graphics/run_msaa.py --sim build/obj_dir/aurora_sim` | PASS: existing 4×/8× single-target regressions still byte-match (raster 89,046 / FS 168,947 / ROP 385,965 at 4×; raster 89,046 / FS 169,971 / ROP 412,589 at 8×; 6,328/6,344 fragments), plus 2- and 4-target RGBA8 MRT cases at both counts with per-target blend/mask and per-target resolves: 224/226 fragments, raster 4,054, FS 13,299/14,323, ROP 17,313/31,649 (4×) and 18,337/32,673 (8×) cycles; every per-sample colour (4,096/8,192 B), depth (4,096 B) and resolve (1,024/2,048 B) matches the independent model byte-for-byte; RGBA16 secondary-target MRT MSAA faults loudly |
 | G6.3b Hi-Z + depth state RTL | `ctest --test-dir build/vulkan -R '^hiz_rtl$'` | PASS (~1000 s): fully occluded far draw keeps colour byte-identical and adds no depth change (<=1 24-bit ULP vs the host, the pre-existing fixed-point viewport difference), `hiz_rejected=4` tiles / `hiz_skipped=256` fragments of 512 tested; partial draw keeps 322/450 survivors with 0 colour differences; depth-bound, clamp and constant-bias colour/depth dumps match the RefBackend |
+| G6.3c stencil-aware early-Z + multi-level Hi-Z | `python3 tests/rop/run_rop.py --random 100`; `PYTHONPATH=sw:tests python3 -m unittest tests.test_rop_model`; `ctest --test-dir build/vulkan -E 'rtl\|sim'`; `ctest --test-dir build/vulkan -R '^(earlyz_stencil_rtl\|hiz_multi_rtl)$'` (with `AURORA_SIM`) | PASS: standalone ROP bench 82/82 directed jobs + 100/100 seeded random jobs match the independent model (D24S8/D32S8 stencil-aware mixed `6/2/4`, all-reject `4/4/0`, all-pass `4/0/4` with no attachment mutation and late-Z image byte-identical to direct; 32×32 L2 reject `hz_l2=1/1`, 64×64 four-L2-tile reject `hz_l2=4/4`, L1-only reject `hz_l1=4/1` with uncertain L2, mixed boundary; mutating stencil/stencil+Hi-Z/non-monotone/clear/resolve/MSAA/>128×128 fault 3). Python suite 542 tests / 5 skipped (model 92 incl. new tests); host CTest 52 rows (50 passed + 2 skipped) incl. `earlyz_stencil_host` 0.32 s and `hiz_multi_host` 0.09 s. `earlyz_stencil_rtl` PASS 582.75 s at 16×16: D24S8 and D32S8 colour/stencil byte-identical to RefBackend, depth within 1 24-bit ULP (worst 5.96e-8 D24, 4.47e-8 D32); RTL stencil-aware draws (D24S8 mixed tested=256 rejected=32 shaded=224 ez_cycles=6278, all-reject 256/256/0 cycles=4934, all-pass 32/0/32 cycles=834; D32S8 256/32/224 cycles=7830, 256/256/0 cycles=6486, 32/0/32 cycles=1034), seed stencil-write pipeline deferred loudly to late-Z. `hiz_multi_rtl` PASS 385.28 s at 16×16: full near quad 256 fragments (tested 256/rejected 0/shaded 256), far quad all rejected (tested 256/rejected 256/shaded 0, 0 FS, 0 ROP) by the 32×32 L2 tile (`hiz_l2=1/1`, `hiz_l1=1/0`, base `hiz=4/4`, skipped 256, levels 3, 3,843 ez cycles); partial triangle pair 96 survivors of 128 tested (32 rejected, 96 FS invocations, base `hiz=4/0`, L1/L2 `1/0`, levels 3, 3,779 ez cycles); colour byte-identical and D32 depth within fixed-point ULP vs RefBackend. Targeted RTL regressions on the same build: `earlyz_rtl` 331.64 s, `hiz_rtl` 1,060.22 s, `rop_v2_rtl` 333.99 s, `mrt_msaa_rtl` 583.55 s, `occlusion_rtl` 1,610.75 s all PASS; `msaa_stencil_host` 0.53 s PASS; `python3 tests/graphics/run_rop_v2.py --sim` 15/15 PASS (2m49 s). Baseline `tests/graphics/run_triangle.py --only earlyz` 56,331 total cycles (450 tested/128 rejected/322 shaded, FS grid 11 vs 15, all 1024 colour/depth words match the late-Z model). |
 | G6.8 ICD ROP v2 RTL | `ctest --test-dir build/vulkan -R '^rop_v2_rtl$'` | PASS 201.3 s: ref and RTL attachments byte-identical; each 32×32 fast clear 973 ROP cycles, styled draw 338 fragments with ROP 14,285 (blend+stencil) and 12,237 (R-only mask) cycles |
 | G6.9 MRT RTL | `ctest --test-dir build/vulkan -R '^mrt_rtl$'` | PASS 386.2 s: 4×32×32 colour attachments byte-identical (0 differences each); one batched MRT ROP job over 338 fragments takes 31,661 cycles, while early-Z/Hi-Z is on (tested 338, rejected 0, 16 tiles, 11,069 cycles) and the image still matches RefBackend |
 | G6.7 compute geometry staging host | `ctest --test-dir build/vulkan -R '^geometry_staging_host$'` | PASS: `geometryShader`/`tessellationShader` false, geometry/TES/TCS/pTessellationState pipelines rejected with `VK_ERROR_FEATURE_NOT_PRESENT`, and plain adjacency VS/FS pipelines accepted (G6.1f); a 1×16 compute dispatch expands a 4-point control quad into 64 vertices + 96 UINT32 indices in device buffers, a compute→vertex-input buffer barrier orders them, and `vkCmdDrawIndexed` renders 32×32 (580 covered pixels, 8 cell colours); all staged vertex/index words match the CPU bilinear expansion and the staged image matches the equivalent host-filled direct draw with 0 byte differences |
@@ -741,30 +742,39 @@ normal ROP), so the graphics CTest stage accounting sees one raster per draw,
 at least one ROP and at most one FS launch. 4×/8× MSAA skips the pass with a
 loud one-line fallback.
 
-**G6.3b Hi-Z and depth state.**  The standalone ROP bench now also builds a
-one-level 8×8 tile min/max table at the start of an eligible early-Z job. The
-directed jobs prove a fully occluded 8×8 tile (`hz_tiles=1`,
-`hz_rejected=1`, `hz_skipped=4`, tested/rejected/shaded `4/4/0`) and an
-uncertain mixed tile where only the occluded half is skipped
-(tested/rejected/shaded `4/2/2`, `hz_skipped=2`); the model checks both. The
-same bench adds inclusive depth bounds (`min <= z <= max`, both endpoints
-kept) and a constant bias applied once before the late depth write, including
-negative-bias saturation at zero, and the 76-case `tests.test_rop_model`
-suite adds occlusion-query accumulation/alignment plus the loud rejection
-matrix (EQUAL/NOTEQUAL/NEVER, stencil,
-clear, depth write, non-early-Z, >256 tiles).  `hiz_rtl` drives the ICD on
-both backends at 32x32: a fully occluded far draw must produce byte-identical
-colour and no depth change (depth is compared within the one-ULP fixed-point
-viewport difference that predates Hi-Z) with Hi-Z tile rejections, a partially
-visible far draw must keep every survivor, and the depth-bounds plus clamp/bias
-image/depth dumps must match the RefBackend.  `AURORA_VK_HIZ=0` restores the per-fragment-only
-early-Z path; the existing `earlyz_rtl` row still runs with Hi-Z enabled and
-must remain byte-identical.
+**G6.3b/G6.3c Hi-Z, stencil-aware early-Z and depth state.**  The standalone
+ROP bench builds the three-level conservative pyramid (8×8 base plus 16×16 and
+32×32 reductions) at the start of an eligible early-Z job. Directed jobs prove
+a fully occluded 8×8 tile (`hz_tiles=1`, `hz_rejected=1`, `hz_skipped=4`,
+tested/rejected/shaded `4/4/0`), an uncertain mixed tile where only the
+occluded half is skipped (`4/2/2`, `hz_skipped=2`), a 32×32 L2 rejection
+(`hz_l2_tiles=1`, `hz_l2_rejected=1`, `hz_skipped=4`), a 64×64 four-L2-tile
+rejection (`hz_l2=4/4`, base 64 tiles, skipped 4), an L1-only rejection where
+the 32×32 L2 tile stays uncertain (`hz_l1=4/1`, `hz_l2=1/0`, skipped 1) and a
+mixed 32×32 boundary keeping the two survivors exactly. Stencil-aware early-Z
+is tested on D24S8 and D32S8 with mixed pass/reject (`6/2/4`), all-reject
+(`4/4/0`) and all-pass (`4/0/4`) patterns while asserting no depth/stencil
+memory write; the late ROP over the compacted survivors reproduces the direct
+late-Z image byte-for-byte. Mutating stencil ops, stencil+Hi-Z, non-monotone
+compares, clear/resolve, MSAA, depth-writing Hi-Z and >128×128 pyramids fault
+3 loudly. The same bench adds inclusive depth bounds (`min <= z <= max`, both
+endpoints kept) and a constant bias applied once before the late depth write,
+including negative-bias saturation at zero. `hiz_rtl` drives the ICD on both
+backends at 32x32: a fully occluded far draw produces byte-identical colour
+and no depth change (depth compared within the one-ULP fixed-point viewport
+difference that predates Hi-Z) with Hi-Z tile rejections, a partially visible
+far draw keeps every survivor, and the depth-bounds plus clamp/bias image/depth
+dumps match the RefBackend. `AURORA_VK_HIZ=0` restores the per-fragment-only
+early-Z path; `earlyz_rtl` still runs with Hi-Z enabled and remains
+byte-identical. D32/D32S8 1× fragment depths are scaled once from the
+rasterizer's 24-bit domain to the full 32-bit ROP domain before early-Z and the
+late ROP.
 
 **Deferred:** 4–8 pixels/cycle throughput (one fragment per iteration, one
-outstanding memory request), fractional/centroid sample shading, multi-level
-and per-sample Hi-Z, the EQUAL/NOTEQUAL/NEVER Hi-Z compares, stencil+early-Z,
-slope-scaled depth bias, compression, partial render-pass colour resolves
+outstanding memory request), fractional/centroid sample shading, per-sample
+MSAA early-Z/Hi-Z, the EQUAL/NOTEQUAL depth early-Z and EQUAL/NOTEQUAL/NEVER Hi-Z
+compares, stencil-mutating early-Z (needs shadow stencil state), slope-scaled depth bias,
+compression, partial render-pass colour resolves
 (all-or-none per attachment; use `vkCmdResolveImage` per attachment),
 dynamic-render colour resolve/stencil/combined depth-stencil attachments
 (dynamic D32 depth resolve is implemented by G6.5c), second/resolve breadth

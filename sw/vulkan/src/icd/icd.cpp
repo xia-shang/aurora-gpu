@@ -5521,6 +5521,32 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_DEVICE_LOST;
     }
 
+    // D32 (and D32S8) compare and write full 32-bit depth words, but the RTL
+    // rasterizer emits 24-bit depths. Scale each 1x fragment record's depth
+    // word once before the early-Z pass and the host glue/late ROP so both
+    // passes use the same 32-bit domain as the staged depth attachment.
+    if (depth_format == 2 && samples == 1 && produced != 0) {
+        const size_t bytes = static_cast<size_t>(produced) * frag_stride;
+        std::vector<uint8_t> frecs(bytes);
+        if (!device->memory.read(frag_buf.base, frecs.data(), bytes, &err) ||
+            !device->memory.write(frag_buf.base, frecs.data(), bytes, &err)) {
+            *error = "RTL D32 fragment depth staging: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        for (uint32_t i = 0; i < produced; ++i) {
+            const size_t off =
+                static_cast<size_t>(i) * frag_stride + 8;
+            uint32_t d24 = 0;
+            std::memcpy(&d24, frecs.data() + off, 4);
+            const uint32_t d32 = depth24_to_32(d24);
+            std::memcpy(frecs.data() + off, &d32, 4);
+        }
+        if (!device->memory.write(frag_buf.base, frecs.data(), bytes, &err)) {
+            *error = "RTL D32 fragment depth write: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+    }
+
     // ---- RTL depth/stencil staging ----------------------------------------
     // D24S8 is already the packed ROP layout, so it is used in place. D32 is
     // compared as a 24-bit integer (legacy path) or as a full u32 with a
@@ -5593,20 +5619,34 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             : static_cast<int32_t>(
                   std::llround(p->graphics.depth_bias_constant));
 
-    // ---- early-Z: depth-test-only pass before the fragment shader ---------
-    // The supported 1x depth path runs a test-only ROP pass over the
-    // rasterized fragments. It compacts the survivors in place (survivor
-    // count in count_buf) and never writes colour or depth, so the normal ROP
+    // ---- early-Z: test-only pass before the fragment shader ---------------
+    // The supported 1x path runs a test-only ROP pass over the rasterized
+    // fragments. It compacts the survivors in place (survivor count in
+    // count_buf) and never writes colour, depth or stencil, so the normal ROP
     // below still owns every write and the image is unchanged. EQUAL and
-    // NOTEQUAL are excluded: they are not monotone, so an earlier fragment in
-    // the same draw could make a later one pass after early-Z rejected it.
+    // NOTEQUAL depth compares are excluded: they are not monotone, so an
+    // earlier fragment in the same draw could make a later one pass after
+    // early-Z rejected it. Stencil-aware early-Z is enabled when the stencil
+    // attachment is invariant across the pass (write mask zero or every
+    // stencil op KEEP); with a mutating stencil state the pass is deferred
+    // loudly to the late-Z ROP instead of dropping stencil writes.
+    const VkStencilOpState& ez_stencil = p->graphics.stencil;
+    const bool stencil_ops_noop =
+        ez_stencil.writeMask == 0 ||
+        (ez_stencil.failOp == VK_STENCIL_OP_KEEP &&
+         ez_stencil.depthFailOp == VK_STENCIL_OP_KEEP &&
+         ez_stencil.passOp == VK_STENCIL_OP_KEEP);
+    const bool stencil_early_z_safe = !stencil_used || stencil_ops_noop;
     uint64_t ez_tested = 0, ez_rejected = 0, ez_shaded = 0, ez_cycles = 0;
     uint64_t ez_hz_tiles = 0, ez_hz_tiles_rejected = 0,
              ez_hz_frags_skipped = 0, ez_hz_cycles = 0;
+    uint64_t ez_hz_l1_tiles = 0, ez_hz_l1_rejected = 0,
+             ez_hz_l2_tiles = 0, ez_hz_l2_rejected = 0, ez_hz_levels = 0;
     bool early_z_used = false;
     const bool ez_eligible =
         produced != 0 && samples == 1 && depth_image != nullptr &&
-        p->graphics.depth_test_enable && !stencil_used &&
+        (p->graphics.depth_test_enable || stencil_used) &&
+        stencil_early_z_safe &&
         // G6.6f: a derivative-producing fragment record is two 64-byte lines,
         // but the early-Z ROP walks 64-byte records; keep it on the late-Z
         // path (the image is unchanged) instead of misreading line 1.
@@ -5620,7 +5660,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ez.color_base = image->device_address;
         ez.width = width;
         ez.height = height;
-        ez.depth_enable = true;
+        ez.depth_enable = p->graphics.depth_test_enable;
         ez.depth_write = false;
         ez.depth_func = depth_func;
         ez.depth_format = depth_format;
@@ -5632,11 +5672,27 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ez.depth_bounds_min = depth_bounds_min_raw;
         ez.depth_bounds_max = depth_bounds_max_raw;
         ez.depth_bias = depth_bias_units;
-        // Hi-Z is useful only for the four monotone compares; NEVER/ALWAYS
-        // stay on the per-fragment path (no tile can be proven).
-        ez.hiz_enable = rtl_graphics_hiz() &&
-                        (depth_func == 0u || depth_func == 1u ||
-                         depth_func == 4u || depth_func == 5u);
+        if (stencil_used) {
+            ez.stencil_enable = true;
+            ez.stencil_func = static_cast<uint32_t>(ez_stencil.compareOp);
+            ez.stencil_ref = ez_stencil.reference;
+            ez.stencil_read_mask = ez_stencil.compareMask;
+            ez.stencil_write_mask = ez_stencil.writeMask;
+            ez.stencil_sfail = static_cast<uint32_t>(ez_stencil.failOp);
+            ez.stencil_zfail = static_cast<uint32_t>(ez_stencil.depthFailOp);
+            ez.stencil_zpass = static_cast<uint32_t>(ez_stencil.passOp);
+            if (depth_format == 2)
+                ez.stencil_base = stencil_scratch.base;
+        }
+        // Hi-Z is useful only for the four monotone depth compares without
+        // stencil; the per-fragment path handles stencil-aware rejection.
+        const bool hz_monotone = depth_func == 0u || depth_func == 1u ||
+                                 depth_func == 4u || depth_func == 5u;
+        ez.hiz_enable = rtl_graphics_hiz() && hz_monotone && !stencil_used;
+        if (stencil_used && rtl_graphics_hiz() && hz_monotone)
+            std::fprintf(stderr,
+                         "aurora-gfx-rtl: Hi-Z deferred for stencil-aware "
+                         "early-Z; using the exact per-fragment test\n");
         const aurora::DispatchResult ez_result =
             device->backend->rop(ez, device->memory);
         if (!ez_result.ok) {
@@ -5651,6 +5707,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ez_hz_tiles_rejected = ez_result.ez_hz_tiles_rejected;
         ez_hz_frags_skipped = ez_result.ez_hz_frags_skipped;
         ez_hz_cycles = ez_result.ez_hz_cycles;
+        ez_hz_l1_tiles = ez_result.ez_hz_l1_tiles;
+        ez_hz_l1_rejected = ez_result.ez_hz_l1_tiles_rejected;
+        ez_hz_l2_tiles = ez_result.ez_hz_l2_tiles;
+        ez_hz_l2_rejected = ez_result.ez_hz_l2_tiles_rejected;
+        ez_hz_levels = ez_result.ez_hz_levels;
         produced = static_cast<uint32_t>(ez_result.passed);
         early_z_used = true;
         if (produced > frag_cap) {
@@ -5659,6 +5720,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      std::to_string(frag_cap);
             return VK_ERROR_DEVICE_LOST;
         }
+    } else if (produced != 0 && samples == 1 && stencil_used &&
+               !stencil_early_z_safe && rtl_graphics_early_z()) {
+        std::fprintf(stderr,
+                     "aurora-gfx-rtl: early-Z deferred for stencil write "
+                     "operations (writeMask=0x%02x fail/depthFail/pass=%u/%u/%u); "
+                     "shading every rasterized fragment\n",
+                     ez_stencil.writeMask,
+                     static_cast<unsigned>(ez_stencil.failOp),
+                     static_cast<unsigned>(ez_stencil.depthFailOp),
+                     static_cast<unsigned>(ez_stencil.passOp));
     } else if (produced != 0 && msaa && depth_test_used) {
         std::fprintf(stderr,
                      "aurora-gfx-rtl: early-Z deferred for %ux MSAA depth "
@@ -5677,7 +5748,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      "fs=0 fs_invocations=0 rop=0 cycles, "
                      "early_z=%s tested=%llu rejected=%llu shaded=%llu "
                      "ez_cycles=%llu hiz_tiles=%llu hiz_rejected=%llu "
-                     "hiz_skipped=%llu hiz_cycles=%llu\n",
+                     "hiz_skipped=%llu hiz_cycles=%llu "
+                     "hiz_l1_tiles=%llu hiz_l1_rejected=%llu "
+                     "hiz_l2_tiles=%llu hiz_l2_rejected=%llu "
+                     "hiz_levels=%llu\n",
                      vcount, assembled_tris, total_input_tris,
                      static_cast<unsigned long long>(vs_result.cycles),
                      static_cast<unsigned long long>(raster_result.cycles),
@@ -5689,7 +5763,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      static_cast<unsigned long long>(ez_hz_tiles),
                      static_cast<unsigned long long>(ez_hz_tiles_rejected),
                      static_cast<unsigned long long>(ez_hz_frags_skipped),
-                     static_cast<unsigned long long>(ez_hz_cycles));
+                     static_cast<unsigned long long>(ez_hz_cycles),
+                     static_cast<unsigned long long>(ez_hz_l1_tiles),
+                     static_cast<unsigned long long>(ez_hz_l1_rejected),
+                     static_cast<unsigned long long>(ez_hz_l2_tiles),
+                     static_cast<unsigned long long>(ez_hz_l2_rejected),
+                     static_cast<unsigned long long>(ez_hz_levels));
         return VK_SUCCESS;
     }
     std::vector<uint8_t> frags(static_cast<size_t>(produced) * frag_stride);
@@ -5816,6 +5895,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         uint32_t rtl_depth = 0;
         std::memcpy(&rtl_depth, rec + 8, 4);
         const uint32_t d24 = rtl_depth & 0xFFFFFFu;
+        const bool depth_word_is_d32 = (depth_format == 2) && !msaa;
 
         uint8_t* out = kept.data() + static_cast<size_t>(kept_count) * rop_stride;
         std::memcpy(out, rec, rop_stride);
@@ -5836,7 +5916,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         uint8_t* fin_rec = fin_data.data() + static_cast<size_t>(kept_count) * fs_stride;
         std::memcpy(fin_rec + 0, &x, 4);
         std::memcpy(fin_rec + 4, &y, 4);
-        const float frag_depth = depth_from_24(d24);
+        const float frag_depth = depth_word_is_d32
+                                     ? depth_from_32(rtl_depth)
+                                     : depth_from_24(d24);
         std::memcpy(fin_rec + 8, &frag_depth, 4);
         uint32_t rtl_invw_q = 0;
         std::memcpy(&rtl_invw_q, rec + 20, 4);
@@ -6243,7 +6325,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "fs=%llu fs_invocations=%u rop=%llu cycles, "
                  "early_z=%s tested=%llu rejected=%llu shaded=%llu "
                  "ez_cycles=%llu hiz_tiles=%llu hiz_rejected=%llu "
-                 "hiz_skipped=%llu hiz_cycles=%llu\n",
+                 "hiz_skipped=%llu hiz_cycles=%llu "
+                 "hiz_l1_tiles=%llu hiz_l1_rejected=%llu "
+                 "hiz_l2_tiles=%llu hiz_l2_rejected=%llu "
+                 "hiz_levels=%llu\n",
                  vcount, assembled_tris, total_input_tris, kept_count,
                  static_cast<unsigned long long>(rop_result.passed),
                  static_cast<unsigned long long>(vs_result.cycles),
@@ -6259,7 +6344,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  static_cast<unsigned long long>(ez_hz_tiles),
                  static_cast<unsigned long long>(ez_hz_tiles_rejected),
                  static_cast<unsigned long long>(ez_hz_frags_skipped),
-                 static_cast<unsigned long long>(ez_hz_cycles));
+                 static_cast<unsigned long long>(ez_hz_cycles),
+                 static_cast<unsigned long long>(ez_hz_l1_tiles),
+                 static_cast<unsigned long long>(ez_hz_l1_rejected),
+                 static_cast<unsigned long long>(ez_hz_l2_tiles),
+                 static_cast<unsigned long long>(ez_hz_l2_rejected),
+                 static_cast<unsigned long long>(ez_hz_levels));
     return VK_SUCCESS;
 }
 

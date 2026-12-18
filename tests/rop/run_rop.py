@@ -967,6 +967,193 @@ def build_jobs(mem: bytearray) -> list[Job]:
     ))
     base += 0x100
 
+    # Place the new directed jobs in the free tail of the image so their
+    # fragment records cannot collide with the legacy 0x4000 colour window.
+    base = 0x1C000
+
+    # G6.3c stencil-aware early-Z (D24S8 and D32S8). The stencil attachment
+    # must be invariant across the early-Z pass: all three ops are KEEP, so the
+    # late ROP's stencil write is a guaranteed no-op. The seed jobs clear depth
+    # and stencil, then a normal job patches two pixels to stencil 0x02 so the
+    # early-Z EQUAL-0x01 pass rejects a mixed subset without touching memory.
+    for label, dfmt in (("D24S8", DEPTH_D24S8), ("D32S8", DEPTH_D32)):
+        jobs.append(Job(
+            label=f"{label} stencil early-Z seed depth+stencil",
+            frag_base=base, fragments=[], frag_count=0, width=8, height=8,
+            depth_format=dfmt, stencil_base=STENCIL_BASE,
+            clear_mask=0x6, clear_depth=100, clear_stencil=0x01,
+        ))
+        base += 0x100
+        jobs.append(Job(
+            label=f"{label} stencil early-Z patch two pixels to 0x02",
+            frag_base=base,
+            fragments=[
+                Fragment(2, 2, depth=100, color=rgba(0, 0, 0, 0)),
+                Fragment(3, 2, depth=100, color=rgba(0, 0, 0, 0)),
+            ],
+            width=8, height=8, depth_format=dfmt, stencil_base=STENCIL_BASE,
+            depth_enable=False, depth_func=DEPTH_ALWAYS,
+            stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+            stencil_ref=0x02, stencil_write_mask=0xFF,
+            stencil_zpass=STENCIL_REPLACE, write_mask=0x0,
+        ))
+        base += 0x100
+        ez_stencil_frags = [
+            Fragment(x, 2, depth=50, color=rgba(x, 0, 0, 0xFF))
+            for x in range(6)
+        ]
+        jobs.append(Job(
+            label=f"{label} stencil-aware early-Z mixed pass/reject",
+            frag_base=base, fragments=ez_stencil_frags,
+            width=8, height=8, depth_format=dfmt, stencil_base=STENCIL_BASE,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            stencil_enable=True, stencil_func=STENCIL_EQUAL,
+            stencil_ref=0x01, stencil_read_mask=0xFF,
+            stencil_write_mask=0xFF, early_z=True, count_out=0x1F800,
+        ))
+        base += 0x100
+        # All-fail stencil compare (reference 0x09 never equals 0x01/0x02).
+        jobs.append(Job(
+            label=f"{label} stencil-aware early-Z all reject",
+            frag_base=base,
+            fragments=[Fragment(x, 3, depth=50,
+                                color=rgba(x, 0, 0, 0xFF))
+                       for x in range(4)],
+            width=8, height=8, depth_format=dfmt, stencil_base=STENCIL_BASE,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            stencil_enable=True, stencil_func=STENCIL_EQUAL,
+            stencil_ref=0x09, stencil_write_mask=0xFF,
+            early_z=True, count_out=0x1F800,
+        ))
+        base += 0x100
+        # All pass: reference matches the cleared 0x01 on four pixels.
+        jobs.append(Job(
+            label=f"{label} stencil-aware early-Z all pass",
+            frag_base=base,
+            fragments=[Fragment(x, 4, depth=50, color=rgba(x, 0, 0, 0xFF))
+                       for x in range(4)],
+            width=8, height=8, depth_format=dfmt, stencil_base=STENCIL_BASE,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+            stencil_ref=0x01, stencil_write_mask=0xFF,
+            early_z=True, count_out=0x1F800,
+        ))
+        base += 0x100
+
+    # G6.3c multi-level Hi-Z: a fully occluded 32x32 rectangle rejects in the
+    # 32x32 L2 tile, a fully occluded 64x64 rectangle rejects across four L2
+    # tiles, and a mixed-depth 32x32 job keeps the surviving fragments exactly.
+    # The L1-only case clears depth=100, lowers the left 16x16 region to 50 via
+    # a 256-fragment ROP job (placed in the free 0x8000 region), then tests a
+    # src=75 fragment: the 32x32 L2 tile stays uncertain (min 50, max 100) but
+    # the left 16x16 L1 tile rejects (75 >= max 50).
+    jobs.append(Job(
+        label="Hi-Z L1 seed 32x32 clear depth 100",
+        frag_base=base, fragments=[], frag_count=0, width=32, height=32,
+        clear_mask=2, clear_depth=100,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="Hi-Z L1 seed left 16x16 depth 50",
+        frag_base=0x8000,
+        fragments=[Fragment(x, y, depth=50)
+                   for y in range(16) for x in range(16)],
+        width=32, height=32, depth_enable=True, depth_write=True,
+        depth_func=DEPTH_ALWAYS, write_mask=0,
+    ))
+    jobs.append(Job(
+        label="Hi-Z multi-level L1 tile reject",
+        frag_base=base, fragments=[Fragment(5, 5, depth=75)],
+        width=32, height=32, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+        count_out=0x1F800,
+    ))
+    base += 0x100
+
+    jobs.append(Job(
+        label="Hi-Z multi-level seed 32x32 fully occluded",
+        frag_base=base, fragments=[], frag_count=0, width=32, height=32,
+        clear_mask=2, clear_depth=50,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="Hi-Z multi-level 32x32 L2 tile reject",
+        frag_base=base,
+        fragments=[Fragment(0, 0, depth=80), Fragment(31, 0, depth=80),
+                   Fragment(0, 31, depth=80), Fragment(31, 31, depth=80)],
+        width=32, height=32, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+        count_out=0x1F800,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="Hi-Z multi-level seed 64x64 four L2 tiles",
+        frag_base=base, fragments=[], frag_count=0, width=64, height=64,
+        clear_mask=2, clear_depth=60,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="Hi-Z multi-level 64x64 rejects four L2 tiles",
+        frag_base=base,
+        fragments=[Fragment(1, 1, depth=90), Fragment(62, 1, depth=90),
+                   Fragment(1, 62, depth=90), Fragment(62, 62, depth=90)],
+        width=64, height=64, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+        count_out=0x1F800,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="Hi-Z multi-level seed 32x32 partially visible",
+        frag_base=base, fragments=[], frag_count=0, width=32, height=32,
+        clear_mask=2, clear_depth=100,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="Hi-Z multi-level 32x32 mixed pass/L2 reject",
+        frag_base=base,
+        fragments=[Fragment(0, 0, depth=50), Fragment(1, 0, depth=50),
+                   Fragment(30, 30, depth=150), Fragment(31, 31, depth=150)],
+        width=32, height=32, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+        count_out=0x1F800,
+    ))
+    base += 0x100
+
+    # Negative loud matrix: mutating stencil ops with early-Z and any stencil
+    # with Hi-Z must fault 3 (no memory change).
+    jobs.append(Job(
+        label="stencil early-Z mutating op rejected",
+        frag_base=base, fragments=[Fragment(0, 0, depth=10)],
+        width=8, height=8, depth_format=DEPTH_D24S8,
+        stencil_base=STENCIL_BASE, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_LESS, early_z=True,
+        stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+        stencil_ref=0x01, stencil_write_mask=0xFF,
+        stencil_zpass=STENCIL_INCR_SAT,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="stencil early-Z write mask mutating op rejected",
+        frag_base=base, fragments=[Fragment(0, 0, depth=10)],
+        width=8, height=8, depth_format=DEPTH_D32,
+        stencil_base=STENCIL_BASE, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_LESS, early_z=True,
+        stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+        stencil_ref=0x01, stencil_write_mask=0x0F,
+        stencil_sfail=STENCIL_REPLACE,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="Hi-Z with stencil-aware early-Z rejected",
+        frag_base=base, fragments=[Fragment(0, 0, depth=10)],
+        width=8, height=8, depth_format=DEPTH_D24S8,
+        stencil_base=STENCIL_BASE, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+        stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+        stencil_write_mask=0x00,
+    ))
+    base += 0x100
+
     return jobs
 
 
@@ -1056,9 +1243,10 @@ def run() -> int:
         m = re.match(
             r"job (\d+) passed=(\d+) fault=(\d+) cleared=(\d+) lines=(\d+) "
             r"cycles=(\d+) ez=(\d+)/(\d+)/(\d+) ezcycles=(\d+) "
-            r"hz=(\d+)/(\d+)/(\d+)/(\d+)", line)
+            r"hz=(\d+)/(\d+)/(\d+)/(\d+) "
+            r"hz1=(\d+)/(\d+) hz2=(\d+)/(\d+) hzl=(\d+)", line)
         if m:
-            reported[int(m.group(1))] = tuple(int(m.group(k)) for k in range(2, 15))
+            reported[int(m.group(1))] = tuple(int(m.group(k)) for k in range(2, 20))
 
     expected = bytearray(mem)
     failures = 0
@@ -1073,6 +1261,9 @@ def run() -> int:
         passed, fault, cleared, lines_out, cycles = reported[i][:5]
         z_tested, z_rejected, z_shaded = reported[i][5:8]
         hz_tiles, hz_rej, hz_skip, hz_cycles = reported[i][9:13]
+        hz_l1_tiles, hz_l1_rej = reported[i][13:15]
+        hz_l2_tiles, hz_l2_rej = reported[i][15:17]
+        hz_levels = reported[i][17]
         want = (result.passed, result.fault, result.cleared, result.clear_lines)
         ok = (passed, fault, cleared, lines_out) == want
         if cfg.early_z:
@@ -1091,6 +1282,18 @@ def run() -> int:
                       f"{hz_tiles}/{hz_rej}/{hz_skip} want "
                       f"{result.hz_tiles}/{result.hz_tiles_rejected}/"
                       f"{result.hz_frags_skipped}")
+            lv_ok = (hz_l1_tiles, hz_l1_rej, hz_l2_tiles, hz_l2_rej,
+                     hz_levels) == (
+                result.hz_l1_tiles, result.hz_l1_tiles_rejected,
+                result.hz_l2_tiles, result.hz_l2_tiles_rejected,
+                result.hz_levels)
+            if not lv_ok:
+                print(f"[rop] job {i} ({job.label}): Hi-Z level counters "
+                      f"{hz_l1_tiles}/{hz_l1_rej}/{hz_l2_tiles}/{hz_l2_rej}/"
+                      f"{hz_levels} want {result.hz_l1_tiles}/"
+                      f"{result.hz_l1_tiles_rejected}/{result.hz_l2_tiles}/"
+                      f"{result.hz_l2_tiles_rejected}/{result.hz_levels}")
+            ok = ok and lv_ok
         actual_mem = open(DUMP.format(i), "rb").read() if os.path.exists(DUMP.format(i)) else b""
         mem_ok = actual_mem == bytes(expected)
         detail = ""

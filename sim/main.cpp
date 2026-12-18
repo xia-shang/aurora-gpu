@@ -146,6 +146,11 @@ static constexpr uint16_t REG_ROP_HIZ_TILES = 0x15a0;
 static constexpr uint16_t REG_ROP_HIZ_TILES_REJECTED = 0x15a4;
 static constexpr uint16_t REG_ROP_HIZ_FRAGS_SKIPPED = 0x15a8;
 static constexpr uint16_t REG_ROP_HIZ_CYCLES = 0x15ac;
+static constexpr uint16_t REG_ROP_HIZ_L1_TILES = 0x15ec;
+static constexpr uint16_t REG_ROP_HIZ_L1_TILES_REJECTED = 0x15f0;
+static constexpr uint16_t REG_ROP_HIZ_L2_TILES = 0x15f4;
+static constexpr uint16_t REG_ROP_HIZ_L2_TILES_REJECTED = 0x15f8;
+static constexpr uint16_t REG_ROP_HIZ_LEVELS = 0x15fc;
 
 // GPU firmware / front-end processor window (keep in sync with Host.scala and
 // sw/gpu-fw/gpu_mcu.h). The MCU boots from its private 16 KiB SRAM; the host
@@ -4270,7 +4275,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       }
       fprintf(stderr, "script: rop done in %llu cycles, passed=%u/%u, "
               "cleared=%u lines=%u, ez=%u/%u/%u ezcycles=%u "
-              "hz=%u/%u/%u/%u q=%u\n",
+              "hz=%u/%u/%u/%u hz1=%u/%u hz2=%u/%u hzl=%u q=%u\n",
               (unsigned long long)(cycle_count - t0), host_read(REG_ROP_PASSED), count,
               host_read(REG_ROP_CLEARED), host_read(REG_ROP_CLEAR_LINES),
               host_read(REG_ROP_EZ_TESTED), host_read(REG_ROP_EZ_REJECTED),
@@ -4279,6 +4284,11 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               host_read(REG_ROP_HIZ_TILES_REJECTED),
               host_read(REG_ROP_HIZ_FRAGS_SKIPPED),
               host_read(REG_ROP_HIZ_CYCLES),
+              host_read(REG_ROP_HIZ_L1_TILES),
+              host_read(REG_ROP_HIZ_L1_TILES_REJECTED),
+              host_read(REG_ROP_HIZ_L2_TILES),
+              host_read(REG_ROP_HIZ_L2_TILES_REJECTED),
+              host_read(REG_ROP_HIZ_LEVELS),
               host_read(REG_ROP_QUERY_LAST));
     } else if (cmd == "Q") {
       // G6.9b commit a CP QUERY_BEGIN/QUERY_END command:

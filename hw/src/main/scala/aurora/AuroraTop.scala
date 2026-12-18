@@ -411,6 +411,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropHizTilesRejected = RegInit(0.U(32.W))
   val ropHizFragsSkipped = RegInit(0.U(32.W))
   val ropHizCycles = RegInit(0.U(32.W))
+  val ropHizL1Tiles = RegInit(0.U(32.W))
+  val ropHizL1TilesRejected = RegInit(0.U(32.W))
+  val ropHizL2Tiles = RegInit(0.U(32.W))
+  val ropHizL2TilesRejected = RegInit(0.U(32.W))
+  val ropHizLevels = RegInit(0.U(32.W))
   // G6.9 MRT state (target 0 uses the legacy registers above).
   val ropColorCount = RegInit(1.U(3.W))
   val ropColorBase1 = RegInit(0.U(32.W))
@@ -874,6 +879,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_HIZ_TILES_REJECTED.U(16.W) -> ropHizTilesRejected,
       HostRegs.ROP_HIZ_FRAGS_SKIPPED.U(16.W) -> ropHizFragsSkipped,
       HostRegs.ROP_HIZ_CYCLES.U(16.W) -> ropHizCycles,
+      HostRegs.ROP_HIZ_L1_TILES.U(16.W) -> ropHizL1Tiles,
+      HostRegs.ROP_HIZ_L1_TILES_REJECTED.U(16.W) -> ropHizL1TilesRejected,
+      HostRegs.ROP_HIZ_L2_TILES.U(16.W) -> ropHizL2Tiles,
+      HostRegs.ROP_HIZ_L2_TILES_REJECTED.U(16.W) -> ropHizL2TilesRejected,
+      HostRegs.ROP_HIZ_LEVELS.U(16.W) -> ropHizLevels,
       HostRegs.ROP_SAMPLES.U(16.W) -> Cat(0.U(28.W), ropSamples),
       HostRegs.ROP_SAMPLE_MASK.U(16.W) -> Cat(0.U(24.W), ropSampleMask),
       HostRegs.ROP_COLOR_COUNT.U(16.W) -> Cat(0.U(29.W), ropColorCount),
@@ -1861,6 +1871,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     ropHizTilesRejected := rop.io.zHzTilesRejected
     ropHizFragsSkipped := rop.io.zHzFragsSkipped
     ropHizCycles := rop.io.zHzCycles
+    ropHizL1Tiles := rop.io.zHzL1Tiles
+    ropHizL1TilesRejected := rop.io.zHzL1TilesRejected
+    ropHizL2Tiles := rop.io.zHzL2Tiles
+    ropHizL2TilesRejected := rop.io.zHzL2TilesRejected
+    ropHizLevels := rop.io.zHzLevels
     ropQueryLast := rop.io.queryLast
     when(l2Active) { l2PendRop := true.B }.otherwise { ropDone := true.B }
   }

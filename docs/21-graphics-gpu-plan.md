@@ -31,8 +31,7 @@ L1/L2/MSHR/DRAM timing v3, and seeded int/FP/memory random differentials.
 A tracked dEQP-VK CTS harness exists but has no real run. The two-slot LSU has
 flow-through queues (shared_reduce back to 3,066 cycles). In progress:
 instanced draws/per-instance vertex fetch and L1I v2. Next: line/point
-topologies, geometry staging or a hardware geometry stage, multi-level and
-per-sample Hi-Z, dynamic-render resolve/stencil attachments, MSAA derivatives and
+topologies, geometry staging or a hardware geometry stage, per-sample Hi-Z, dynamic-render resolve/stencil attachments, MSAA derivatives and
 full rotated elliptical anisotropy, true multi-queue overlap, RF/shared-memory save and
 mid-DRAW preemption, adjacency topologies, a real CTS subset, and P1
 SM/memory scale-out. The checked-in default remains 1 CU x 2 warps.
@@ -231,7 +230,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 |---|---|---|---|
 | M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans/points/lines + four adjacency topologies + UINT16/UINT32 `vkCmdDrawIndexed`, indexed strip/fan/adjacency-strip primitive restart; adjacency without a geometry/tessellation stage | `assembler_rtl` list/strip/fan/point/line/adjacency/indexed/restart differential + `indexed_rtl`/`primitives_rtl`/`adjacency_rtl` byte-exact pixel tests + negative index/type/range/restart/cull/MSAA matrix |
 | M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Edge functions at pixel centres only | Shared-edge owned-once test, random corpus vs reference, quad/derivative tests |
-| M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | 1× early-Z + one-level 8×8 Hi-Z + inclusive bounds/constant bias/clamp landed; multi-level/per-sample Hi-Z and EQUAL/NOTEQUAL Hi-Z open | `earlyz_rtl`/`hiz_rtl` byte-exact colour+depth; conservative tile differential; loud rejection matrix |
+| M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | 1× stencil-aware early-Z (invariant stencil) + multi-level 8×8/16×16/32×32 Hi-Z + inclusive bounds/constant bias/clamp landed; per-sample MSAA Hi-Z and EQUAL/NOTEQUAL/NEVER depth early-Z open | `earlyz_rtl`/`hiz_rtl`/`earlyz_stencil_rtl`/`hiz_multi_rtl` byte-exact colour+depth; conservative tile differential; loud rejection matrix |
 | M4 | Stencil + D24S8/D32S8 and stencil ops | No stencil; D32 only | Per-op TB + stencil CTS subset |
 | M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | 24-bit depth, RGBA8 replace, 3 blends | Format × blend matrix exact vs reference |
 | M6 | 4× MSAA on RTL + resolve; 8× important | Host 4× only; RTL rejects 4× | RTL 4× sample/coverage/depth/resolve pixel tests |

@@ -938,6 +938,15 @@ add_test(NAME rop_v2_host COMMAND test_graphics)
 set_tests_properties(rop_v2_host PROPERTIES
   ENVIRONMENT "AURORA_VK_ROP_V2=1")
 
+# G6.3c: stencil-aware 1x early-Z on D24S8/D32S8 and multi-level Hi-Z
+# (8x8 base + 16x16/32x32 levels) on the host reference backend at 16x16.
+add_test(NAME earlyz_stencil_host COMMAND test_graphics)
+set_tests_properties(earlyz_stencil_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_GRAPHICS_SIZE=16;AURORA_VK_EARLYZ_STENCIL=1")
+add_test(NAME hiz_multi_host COMMAND test_graphics)
+set_tests_properties(hiz_multi_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_GRAPHICS_SIZE=16;AURORA_VK_HIZ_MULTI=both")
+
 # G6.9: four colour attachments, per-target blend/mask, per-attachment
 # clear/load and the bounded negative matrix on the host reference backend.
 add_test(NAME mrt_host COMMAND test_graphics)
@@ -1604,6 +1613,22 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G6.3c: stencil-aware early-Z on D24S8/D32S8 and multi-level Hi-Z
+  # (8x8/16x16/32x32 pyramid) at 16x16, RefBackend vs RTL byte differential.
+  add_test(NAME earlyz_stencil_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_earlyz_refine_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/earlyz_refine_stencil"
+            "stencil")
+  add_test(NAME hiz_multi_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_earlyz_refine_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/earlyz_refine_hiz"
+            "hiz")
   # G6.5: raw RTL 4x MSAA edge/interior/per-sample-depth/resolve test, plus
   # an ICD SimBackend draw (4x attachment allocation + ROP resolve), the 1x
   # regression and the loud 2x/8x/sample-shading rejection matrix.
@@ -1740,7 +1765,8 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
                        primitives_rtl wide_lines_rtl adjacency_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
-                       indexed_rtl earlyz_rtl hiz_rtl msaa_rtl instancing_rtl
+                       indexed_rtl earlyz_rtl hiz_rtl earlyz_stencil_rtl
+                       hiz_multi_rtl msaa_rtl instancing_rtl
                        msaa_pipeline_rtl sample_shading_rtl rop_v2_rtl mrt_rtl
                        mrt_msaa_rtl indirect_rtl PROPERTIES
     SKIP_RETURN_CODE 77
@@ -1754,6 +1780,8 @@ if(Python3_Interpreter_FOUND)
     ENVIRONMENT "${AURORA_SIM_TEST_ENV};AURORA_VK_GRAPHICS_SIZE=32")
   set_tests_properties(earlyz_rtl PROPERTIES TIMEOUT 1800)
   set_tests_properties(hiz_rtl PROPERTIES TIMEOUT 2400)
+  set_tests_properties(earlyz_stencil_rtl PROPERTIES TIMEOUT 2400)
+  set_tests_properties(hiz_multi_rtl PROPERTIES TIMEOUT 2400)
   # The -O0 RTL model is slow; the raw msaa_rtl row owns the per-sample-depth
   # proof, so the ICD row runs one 4x draw plus the rejection matrix.
   set_tests_properties(msaa_pipeline_rtl PROPERTIES

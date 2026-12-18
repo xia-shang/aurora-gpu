@@ -260,7 +260,10 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
                     uint32_t &z_tested, uint32_t &z_rejected,
                     uint32_t &z_shaded, uint32_t &z_cycles,
                     uint32_t &hz_tiles, uint32_t &hz_tiles_rejected,
-                    uint32_t &hz_frags_skipped, uint32_t &hz_cycles) {
+                    uint32_t &hz_frags_skipped, uint32_t &hz_cycles,
+                    uint32_t &hz_l1_tiles, uint32_t &hz_l1_rejected,
+                    uint32_t &hz_l2_tiles, uint32_t &hz_l2_rejected,
+                    uint32_t &hz_levels) {
   dut->io_cfg_fragBase = job.frag_base;
   dut->io_cfg_colorBase = job.color_base;
   dut->io_cfg_depthBase = job.depth_base;
@@ -330,6 +333,11 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
       hz_tiles_rejected = dut->io_zHzTilesRejected;
       hz_frags_skipped = dut->io_zHzFragsSkipped;
       hz_cycles = dut->io_zHzCycles;
+      hz_l1_tiles = dut->io_zHzL1Tiles;
+      hz_l1_rejected = dut->io_zHzL1TilesRejected;
+      hz_l2_tiles = dut->io_zHzL2Tiles;
+      hz_l2_rejected = dut->io_zHzL2TilesRejected;
+      hz_levels = dut->io_zHzLevels;
       job_cycles = cycle_count - start;
       step();  // consume the one-cycle done pulse, settle back in idle
       return true;
@@ -472,19 +480,24 @@ int main(int argc, char **argv) {
       uint32_t z_tested = 0, z_rejected = 0, z_shaded = 0, z_cycles = 0;
       uint32_t hz_tiles = 0, hz_tiles_rejected = 0, hz_skipped = 0,
                hz_cycles = 0;
+      uint32_t hz_l1_tiles = 0, hz_l1_rejected = 0, hz_l2_tiles = 0,
+               hz_l2_rejected = 0, hz_levels = 0;
       uint64_t job_cycles = 0;
       if (!run_job(job, passed, fault, cleared, lines, job_cycles,
                    z_tested, z_rejected, z_shaded, z_cycles, hz_tiles,
-                   hz_tiles_rejected, hz_skipped, hz_cycles)) {
+                   hz_tiles_rejected, hz_skipped, hz_cycles, hz_l1_tiles,
+                   hz_l1_rejected, hz_l2_tiles, hz_l2_rejected, hz_levels)) {
         std::printf("job %d timeout\n", job_index);
         return 3;
       }
       std::printf("job %d passed=%u fault=%u cleared=%u lines=%u cycles=%llu "
-                  "ez=%u/%u/%u ezcycles=%u hz=%u/%u/%u/%u\n",
+                  "ez=%u/%u/%u ezcycles=%u hz=%u/%u/%u/%u "
+                  "hz1=%u/%u hz2=%u/%u hzl=%u\n",
                   job_index, passed, fault, cleared, lines,
                   (unsigned long long)job_cycles, z_tested, z_rejected,
                   z_shaded, z_cycles, hz_tiles, hz_tiles_rejected, hz_skipped,
-                  hz_cycles);
+                  hz_cycles, hz_l1_tiles, hz_l1_rejected, hz_l2_tiles,
+                  hz_l2_rejected, hz_levels);
       std::fflush(stdout);
       job_index++;
     } else if (cmd == "dump") {
