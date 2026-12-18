@@ -1354,8 +1354,47 @@ void test_graphics() {
         CHECK(smask.result.listing.find("STG") != std::string::npos,
               "gl_SampleMask store lowers to STG");
     }
+    // G6.5 centroid interpolation metadata and Sample input qualifiers.
+    aurora::LlvmCompileResult cent =
+        llvm_compile(shader("centroid.frag.spv"));
+    CHECK(cent.result.ok,
+          ("centroid.frag: " + cent.result.error).c_str());
+    if (cent.result.ok) {
+        CHECK(cent.result.graphics.centroid_input_locations.size() == 3 &&
+                  cent.result.graphics.centroid_input_locations[0] == 0 &&
+                  cent.result.graphics.centroid_input_locations[1] == 1 &&
+                  cent.result.graphics.centroid_input_locations[2] == 3,
+              "centroid smooth/noperspective/host locations recorded");
+        CHECK(cent.result.graphics.noperspective_input_locations.size() == 1 &&
+                  cent.result.graphics.noperspective_input_locations[0] == 1,
+              "centroid+noperspective retains noperspective metadata");
+        CHECK(cent.result.graphics.flat_input_locations.size() == 1 &&
+                  cent.result.graphics.flat_input_locations[0] == 4,
+              "flat location metadata recorded beside centroid");
+        CHECK(cent.result.graphics.input_stride == 112,
+              "centroid shader input stride covers locations 0..4");
+    }
+    aurora::LlvmCompileResult qualify =
+        llvm_compile(shader("sample_qual.frag.spv"));
+    CHECK(qualify.result.ok,
+          ("sample_qual.frag: " + qualify.result.error).c_str());
+    if (qualify.result.ok) {
+        CHECK(qualify.result.graphics.sample_input_locations.size() == 1 &&
+                  qualify.result.graphics.sample_input_locations[0] == 0,
+              "Sample input decoration location recorded");
+        CHECK(qualify.result.graphics.has_sample_builtins &&
+                  qualify.result.graphics.sample_builtins_offset == 48 &&
+                  qualify.result.graphics.input_stride == 64,
+              "Sample-qualified shader keeps builtin staging layout");
+    }
+    aurora::LlvmCompileResult centbad =
+        llvm_compile(shader("centroid_deriv_bad.frag.spv"));
+    CHECK(!centbad.result.ok,
+          "derivatives of a centroid input are rejected loudly");
+    CHECK(centbad.result.error.find("centroid-qualified") != std::string::npos,
+          "centroid derivative rejection names the qualifier");
     std::printf("  graphics/LLVM: 8 vertex/fragment stages, staging ABI, "
-                "sample builtins\n");
+                "sample builtins, centroid metadata\n");
 }
 
 void test_textures() {
