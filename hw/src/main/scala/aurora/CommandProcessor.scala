@@ -372,6 +372,12 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   val vmFlush = Input(Bool())
   val vmFlushAsid = Input(Bool())
   val vmFlushAsidVal = Input(UInt(MMU.ASID_BITS.W))
+  /** Shared GPU translation-service client ports (A1d, c.sharedMmu only). */
+  val sharedMmuReq = if (c.sharedMmu) Some(Decoupled(new SharedMmuReq)) else None
+  val sharedMmuResp =
+    if (c.sharedMmu) Some(Flipped(Decoupled(new SharedMmuResp))) else None
+  val sharedMmuStats =
+    if (c.sharedMmu) Some(Input(new SharedMmuPortStats)) else None
 
   // Timestamp source (device cycle counter or nanoseconds).
   val clockCount = Input(UInt(64.W))
@@ -636,12 +642,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val ptFlushAsidPulse = RegInit(false.B)
   val ptFlushAsidVal = RegInit(0.U(MMU.ASID_BITS.W))
 
-  // A1a CP-side Sv39 translation unit. It reuses the shared MMU walker/TLB
-  // and follows the active context's page-table record just like the CU MMUs.
-  // Logical CP accesses are translated before the physical `mem` request;
-  // page-table line reads leave on the separate `mmuMem` master into the same
-  // shared L2 path as every other device master.
-  val vmMmu = Module(new CpVMU(c))
+  // A1a CP-side Sv39 translation unit. In the default build it is the private
+  // [[CpVMU]] instance; with c.sharedMmu the CP is a client of the top-level
+  // [[SharedMmu]] hierarchy (a central ASID/VMID-tagged TLB/PWC/walker) and
+  // the internal instance is not elaborated. `vmReq*`/`vmResp*` abstract both.
   // 0 ring header, 1 descriptor, 2 timestamp, 3 packet line, 4 query begin.
   val xPurpose = RegInit(0.U(3.W))
   val xVaddr = RegInit(0.U(c.addrBits.W))
@@ -654,6 +658,89 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val vmLastFaultValid = RegInit(false.B)
   val vmLastFaultCode = RegInit(0.U(8.W))
   val vmLastFaultAddr = RegInit(0.U(64.W))
+
+  val vmReqValid = WireDefault(false.B)
+  val vmReqWrite = WireDefault(xPurpose === 2.U || xPurpose === 4.U)
+  val vmReqReady = WireDefault(false.B)
+  val vmRespValid = WireDefault(false.B)
+  val vmRespFault = WireDefault(false.B)
+  val vmRespCode = WireDefault(0.U(8.W))
+  val vmRespPaddr = WireDefault(0.U(c.addrBits.W))
+  val vmStatHits = WireDefault(0.U(32.W))
+  val vmStatMisses = WireDefault(0.U(32.W))
+  val vmStatWalks = WireDefault(0.U(32.W))
+  val vmStatWalkLines = WireDefault(0.U(32.W))
+  val vmStatFaults = WireDefault(0.U(32.W))
+  val vmStatRequests = WireDefault(0.U(32.W))
+
+  if (c.sharedMmu) {
+    val sreq = io.sharedMmuReq.get
+    val sresp = io.sharedMmuResp.get
+    val st = io.sharedMmuStats.get
+    sreq.valid := state === sXlateReq
+    sreq.bits.vaddr := vmVaddr64
+    sreq.bits.write := vmReqWrite
+    sreq.bits.exec := false.B
+    sreq.bits.user := false.B
+    sreq.bits.satp := io.rings(curCtx).ptSatp
+    sreq.bits.enable := io.rings(curCtx).ptEnable
+    sreq.bits.sum := true.B
+    sreq.bits.mxr := false.B
+    sreq.bits.vmid := io.rings(curCtx).ptVmid
+    sreq.bits.context := curCtx.pad(8)
+    sreq.bits.engine := SharedMmuEngine.CP.U(2.W)
+    sresp.ready := state === sXlateWait
+    vmReqValid := sreq.valid
+    vmReqReady := sreq.ready
+    vmRespValid := sresp.valid
+    vmRespFault := sresp.bits.fault
+    vmRespCode := sresp.bits.faultCode
+    vmRespPaddr := sresp.bits.paddr(c.addrBits - 1, 0)
+    vmStatHits := st.tlbHits
+    vmStatMisses := st.tlbMisses
+    vmStatWalks := st.walks
+    vmStatWalkLines := st.walkLines
+    vmStatFaults := st.faults
+    vmStatRequests := st.requests
+    // The shared service owns the walker memory master; tie the unused
+    // per-CP walker port off in this configuration.
+    io.mmuMem.req.valid := false.B
+    io.mmuMem.req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+    io.mmuMem.resp.ready := false.B
+  } else {
+    val vmMmu = Module(new CpVMU(c))
+    vmMmu.io.req.valid := state === sXlateReq
+    vmMmu.io.req.bits.vaddr := vmVaddr64
+    vmMmu.io.req.bits.write := vmReqWrite
+    vmMmu.io.req.bits.exec := false.B
+    vmMmu.io.req.bits.user := false.B
+    vmMmu.io.resp.ready := state === sXlateWait
+    vmMmu.io.satp := io.rings(curCtx).ptSatp
+    vmMmu.io.enable := io.rings(curCtx).ptEnable
+    vmMmu.io.flush := io.vmFlush
+    vmMmu.io.flushAsid := ptFlushAsidPulse || io.vmFlushAsid
+    vmMmu.io.flushAsidVal := Mux(ptFlushAsidPulse, ptFlushAsidVal, io.vmFlushAsidVal)
+    vmMmu.io.sum := true.B
+    vmMmu.io.mxr := false.B
+    vmReqValid := vmMmu.io.req.valid
+    vmReqReady := vmMmu.io.req.ready
+    vmRespValid := vmMmu.io.resp.valid
+    vmRespFault := vmMmu.io.resp.bits.fault
+    vmRespCode := vmMmu.io.resp.bits.faultCode
+    vmRespPaddr := vmMmu.io.resp.bits.paddr(c.addrBits - 1, 0)
+    io.mmuMem.req.valid := vmMmu.io.mem.req.valid
+    io.mmuMem.req.bits := vmMmu.io.mem.req.bits
+    vmMmu.io.mem.req.ready := io.mmuMem.req.ready
+    vmMmu.io.mem.resp.valid := io.mmuMem.resp.valid
+    vmMmu.io.mem.resp.bits := io.mmuMem.resp.bits
+    io.mmuMem.resp.ready := vmMmu.io.mem.resp.ready
+    vmStatHits := vmMmu.io.statTlbHits
+    vmStatMisses := vmMmu.io.statTlbMisses
+    vmStatWalks := vmMmu.io.statWalks
+    vmStatWalkLines := vmWalkLineCnt
+    vmStatFaults := vmMmu.io.statFaults
+    vmStatRequests := vmRequestCnt
+  }
 
   // A1b packet-stream fetch/decode state. A validated packet spans at most two
   // 64-byte lines (header + up to 16 payload dwords = 68 bytes), so two line
@@ -669,38 +756,17 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val pktPayloadCnt = RegInit(0.U(32.W))
   val pktFaultCnt = RegInit(0.U(32.W))
 
-  vmMmu.io.req.valid := state === sXlateReq
-  vmMmu.io.req.bits.vaddr := vmVaddr64
-  vmMmu.io.req.bits.write := xPurpose === 2.U || xPurpose === 4.U
-  vmMmu.io.req.bits.exec := false.B
-  vmMmu.io.req.bits.user := false.B
-  vmMmu.io.resp.ready := state === sXlateWait
-  vmMmu.io.satp := io.rings(curCtx).ptSatp
-  vmMmu.io.enable := io.rings(curCtx).ptEnable
-  vmMmu.io.flush := io.vmFlush
-  vmMmu.io.flushAsid := ptFlushAsidPulse || io.vmFlushAsid
-  vmMmu.io.flushAsidVal := Mux(ptFlushAsidPulse, ptFlushAsidVal, io.vmFlushAsidVal)
-  vmMmu.io.sum := true.B
-  vmMmu.io.mxr := false.B
-
-  io.mmuMem.req.valid := vmMmu.io.mem.req.valid
-  io.mmuMem.req.bits := vmMmu.io.mem.req.bits
-  vmMmu.io.mem.req.ready := io.mmuMem.req.ready
-  vmMmu.io.mem.resp.valid := io.mmuMem.resp.valid
-  vmMmu.io.mem.resp.bits := io.mmuMem.resp.bits
-  io.mmuMem.resp.ready := vmMmu.io.mem.resp.ready
-
-  when(vmMmu.io.req.fire) { vmRequestCnt := vmRequestCnt + 1.U }
-  when(io.mmuMem.req.fire) { vmWalkLineCnt := vmWalkLineCnt + 1.U }
+  when(vmReqValid && vmReqReady) { vmRequestCnt := vmRequestCnt + 1.U }
+  when(io.mmuMem.req.fire && (!c.sharedMmu).B) { vmWalkLineCnt := vmWalkLineCnt + 1.U }
   when(ptFlushAsidPulse || io.vmFlushAsid) { vmFlushAsidCnt := vmFlushAsidCnt + 1.U }
   when(io.vmFlush) { vmFlushAllCnt := vmFlushAllCnt + 1.U }
 
-  io.vmStats.requests := vmRequestCnt
-  io.vmStats.tlbHits := vmMmu.io.statTlbHits
-  io.vmStats.tlbMisses := vmMmu.io.statTlbMisses
-  io.vmStats.walks := vmMmu.io.statWalks
-  io.vmStats.walkLines := vmWalkLineCnt
-  io.vmStats.faults := vmMmu.io.statFaults
+  io.vmStats.requests := Mux(c.sharedMmu.B, vmStatRequests, vmRequestCnt)
+  io.vmStats.tlbHits := vmStatHits
+  io.vmStats.tlbMisses := vmStatMisses
+  io.vmStats.walks := vmStatWalks
+  io.vmStats.walkLines := Mux(c.sharedMmu.B, vmStatWalkLines, vmWalkLineCnt)
+  io.vmStats.faults := vmStatFaults
   io.vmStats.flushAsid := vmFlushAsidCnt
   io.vmStats.flushAll := vmFlushAllCnt
   io.vmStats.lastFaultValid := vmLastFaultValid
@@ -971,23 +1037,23 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
 
     is(sXlateReq) {
-      // vmMmu.io.req.valid is asserted for this state; ready can be low during
-      // an automatic flush-by-ASID pulse, so wait for acceptance.
-      when(vmMmu.io.req.ready) { stateNextRaw := sXlateWait }
+      // The translation request is asserted for this state; ready can be low
+      // during a shootdown/drain, so wait for acceptance.
+      when(vmReqReady) { stateNextRaw := sXlateWait }
     }
 
     is(sXlateWait) {
-      when(vmMmu.io.resp.valid) {
-        when(vmMmu.io.resp.bits.fault) {
+      when(vmRespValid) {
+        when(vmRespFault) {
           faultFromVm := true.B
-          faultVmCode := vmMmu.io.resp.bits.faultCode
+          faultVmCode := vmRespCode
           fail(Mux(xPurpose === 1.U, CpFault.VmDesc.U(8.W),
             Mux(xPurpose === 2.U, CpFault.VmTimestamp.U(8.W),
               Mux(xPurpose === 4.U, CpFault.VmQuery.U(8.W),
                 Mux(xPurpose === 5.U, CpFault.VmCond.U(8.W),
                   CpFault.VmRing.U(8.W))))))
         }.otherwise {
-          xPaddr := vmMmu.io.resp.bits.paddr(c.addrBits - 1, 0)
+          xPaddr := vmRespPaddr
           stateNextRaw := Mux(xPurpose === 0.U, sFetchMem,
             Mux(xPurpose === 1.U, sDescMem,
               Mux(xPurpose === 2.U, sTimestampMem,

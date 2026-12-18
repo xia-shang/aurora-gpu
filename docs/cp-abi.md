@@ -1149,7 +1149,7 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 | `0x13b0` | `CP_CTX_PT_ENABLE` | R/W | bit0: 1 = this context runs with CP and CU translation (G7.2/A1a) |
 | `0x13b4` | `CP_CTX_PT_SATP_LO` | R/W | `satp[31:0]`: root PPN for the selected context |
 | `0x13b8` | `CP_CTX_PT_SATP_HI` | R/W | `satp[63:32]`: MODE `[31:28]`, ASID `[27:12]` |
-| `0x13bc` | `CP_CTX_PT_VMID` | R/W | software VMID tag `[7:0]`; not consumed by the per-CU/CP MMUs yet |
+| `0x13bc` | `CP_CTX_PT_VMID` | R/W | VMID tag `[7:0]`; consumed as a shared-TLB/PWC tag in `sharedMmu=true` builds (stored/provenance otherwise) |
 | `0x1740` | `CP_CTX_ENGINE` | R/W | selected context queue-engine class: 0 shared/legacy (reset default), 1 graphics, 2 compute, 3 reserved (faults `0x56`) (A1c) |
 | `0x13ec` | `CP_CTX_WATCHDOG` | R/W | hang threshold in CP clock cycles; 0 disables (G7.6) |
 | `0x13f0` | `CP_CTX_HANG_HEAD` | RO | head of the command that tripped the watchdog |
@@ -1331,6 +1331,21 @@ The counters are free-running since reset (the per-context fault evidence is
 cleared by `clearFault`/`reset`; the `CP_VM_LAST_FAULT_*` registers are
 post-mortem state). `tests/test_host_regs.py` checks this window is disjoint
 from the L1D/L1I/early-Z/Hi-Z/MCU/preemption blocks.
+
+**Shared hierarchy (`sharedMmu=true`, A1d).** The CP becomes port 0 of the
+top-level shared translation service (`docs/mmu-integration.md` §8). Its
+requests carry `CP_CTX_PT_SATP` ASID(PASID) plus `CP_CTX_PT_VMID`, the CP
+context index and engine class, and the `CP_VM_*` counter fields reflect the
+service's port-0 counters. `CP_VM_FLUSH*`, `MMU_FLUSH*`, the automatic
+same-ASID root-change flush and the new `SH_MMU_FLUSH_ALL/ASID/VMID` controls
+all reach the service; a shootdown drains the hierarchy and invalidates
+matching entries filled by the CP or any CU. The shared evidence/control
+window is `0x1880..0x18e7` (`SH_MMU_*`: requests, TLB hits/misses/walks, PWC
+hits, walk lines, faults, shootdown/flush/invalidation/drain counters,
+engine/context/ASID/VMID last-fault attribution, and the three flush controls
+plus `SH_MMU_VMID` for the legacy host CU path; see `docs/perf.md` and
+`docs/mmu-integration.md` §8.3). With the default `sharedMmu=false` build this
+window reads zero and the existing per-engine behavior is unchanged.
 
 **Precise CP-VM faults.** A CP-VM fault latches the faulting context's
 `CP_CTX_FAULT` as `0x49` (ring header), `0x4a` (descriptor), `0x4b`

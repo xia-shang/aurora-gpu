@@ -87,6 +87,14 @@ case class AuroraConfig(
       * accesses. When false the RTL keeps the original physical-address path
       * (no MMU state, no extra memory master, no added latency). */
     useMmu: Boolean = false,
+    /** Opt-in shared GPU MMU/TLB hierarchy (`AURORA_SHARED_MMU=1`,
+      * requires `useMmu = true`). The command processor and every compute
+      * unit route their translation requests through one top-level
+      * [[SharedMmu]] service with a central ASID/VMID-tagged TLB/PWC and one
+      * walker, so a fill by one engine is reusable by another and a shootdown
+      * invalidates all engines together. The default `false` keeps the
+      * per-CU/per-CP MMU instances and every checked-in cycle contract. */
+    sharedMmu: Boolean = false,
     /** Instantiate the conservative lane coalescer in the SIMT global LSU
       * (docs/03-memory-model.md §3.2). When false the LSU keeps the original
       * serialised one-lane-per-L1-request path and none of the line-mode
@@ -143,6 +151,7 @@ case class AuroraConfig(
   require(l2Bytes % (64 * l2Ways) == 0, "l2Bytes must divide into 64 B x l2Ways")
   require(l2MshrEntries >= 1 && l2MshrEntries <= 8,
     "l2MshrEntries must be between 1 and 8")
+  require(!sharedMmu || useMmu, "sharedMmu requires useMmu=true")
   require(l2Slices == 1 || l2Slices == 2 || l2Slices == 4,
     "l2Slices must be 1, 2 or 4")
   require(l2Bytes % l2Slices == 0, "l2Bytes must divide evenly across l2Slices")

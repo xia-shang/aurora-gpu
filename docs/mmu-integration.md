@@ -26,6 +26,14 @@ walker/TLB/PWC as `CpVMU` and joins its page-table master (`mmuMem`) to the
 same merged L2 path as every other device master; context 0's legacy
 `ptEnable=0` physical path is unchanged. The architecture reference is
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) (A1a).
+**A1d (shared GPU MMU/TLB hierarchy)** adds an opt-in top-level translation
+service shared by the CP and every CU (§8). With `AuroraConfig.sharedMmu=true`
+(`AURORA_SHARED_MMU=1`) both engines route every request through one
+ASID/VMID-tagged 64-entry TLB, 16-entry page-walk cache and single walker;
+shootdowns pause the hierarchy, drain the accepted request, invalidate
+matching entries across all engines and broadcast applied flush pulses. The
+default `sharedMmu=false` build keeps the existing per-CU and CP-VM units and
+all checked-in cycle contracts unchanged.
 **A1b (packet stream)** reuses the same `CpVMU` for additive packet-stream
 rings: each 64-byte line containing a packet header or payload is translated
 through the active context's page table when `ptEnable=1`, and a translation
@@ -62,6 +70,8 @@ Verification status (this branch):
 | MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 120 stages, 165,556 cycles on the A2 tree; boot self-test bitmap `0xff` |
 | A1a CP-VM directed bench | `tests/cp/run_vm.sh` | PASS, 0 failures, 926 cycles, 10 mem writes, 49 walk lines, 5 flush-asid pulses: legacy physical, VA!=PA ring/descriptor/TIMESTAMP, same-VA isolation, TLB/ASID shootdown, precise faults and recovery |
 | A1a CP-VM full RTL | `python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim` | PASS, vecadd 32/32, ctx0 req=6 hit=3 miss=3 walks=3 lines=5 flushAsid=2, ctx2 fault `0x49`/MMU code 2 + clearFault recovery; `CP_VM_*` window `0x1600..0x1630` |
+| A1d shared MMU/TLB unit | `python3 tests/shared_mmu/run_shared_mmu.py` | PASS, 26 requests (CP/CU sharing, PWC reuse, ASID/VMID isolation, global, flush-all/asid/vmid, concurrent drain 20/16 cycles, faults CP=2 CU-data=3 CU-fetch=1) |
+| A1d shared MMU/TLB full RTL | `AURORA_SHARED_MMU=1 JOBS=2 scripts/build_sim.sh` + `python3 tests/run_shared_mmu_sim.py --sim build/obj_dir_shared/aurora_sim` | PASS, 4,769 cycles; two contexts same-VA private pages, remap+flush-by-ASID, fault/recovery, legacy physical bypass; shared req=31 hit=25 miss=6 walks=6 pwc=8 lines=8 shootdowns=5 invalidated=37 drain=5/1 |
 | Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 391 tests, 5 skipped, OK (host-register layout test updated for the `CP_VM_*` window) |
 | SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (Verilator walltime 250.6 s, 1.35 GB allocated) |
 | SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 211,244 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` / `IFETCH OK` / `IFETCH FAULT OK` / `MMU 2WARP OK` (see §4) |
@@ -930,3 +940,160 @@ JOBS=2 scripts/build_sim.sh
 python3 tests/run_gpu_mcu_sim.py
 PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu
 ```
+
+
+## 8. Shared GPU MMU/TLB hierarchy and cross-engine shootdown (A1d)
+
+Status: **opt-in integration landed and RTL/unit verified.** The default
+Aurora simulator keeps `AuroraConfig.sharedMmu=false`, so the existing
+per-CU `MMU` instances, the internal `CpVMU` and the MCU device IOMMU are
+unchanged and every checked-in cycle contract (vecadd 1,018, g3 1,016/297,
+l1/l1i/l2 benches, physical CP context) is bit-identical. Setting
+`sharedMmu=true` (which requires `useMmu=true`; `AURORA_SHARED_MMU=1` selects
+it in `SimConfig`) replaces the CP and CU translation units with clients of
+one shared `SharedMmu` service. Build it into separate outputs with:
+
+```bash
+AURORA_SHARED_MMU=1 JOBS=2 scripts/build_sim.sh   # build/obj_dir_shared/aurora_sim
+python3 tests/shared_mmu/run_shared_mmu.py        # directed 3-port differential
+python3 tests/run_shared_mmu_sim.py --sim build/obj_dir_shared/aurora_sim
+```
+
+### 8.1 Module, ports and request tags
+
+`SharedMmu(c, ports)` in `hw/src/main/scala/aurora/SharedMmu.scala` owns the
+central 64-entry fully associative TLB, 16-entry page-walk cache, Sv39 walker
+and one `AuroraMemPort` page-table master (joined to the existing top
+arbiter/L2 slot used by the CP-VM walker). It exposes one Decoupled request
+and response port per engine; `AuroraTop` connects port 0 to the CP and ports
+`1..numCU` to the CUs (one port per CU after the existing LSU/fetch
+`MmuPortArbiter`). `SharedMmuReq` contains the same `vaddr`/`write`/`exec`/
+`user` access fields as `MmuReq`, plus:
+
+| Field | Meaning |
+|---|---|
+| `satp` | Sv39 MODE/ASID(PASID)/root of the owning context |
+| `enable`, `sum`, `mxr` | per-context translation enable and SUM/MXR privilege bits |
+| `vmid` (8-bit) | per-context VMID cache tag (from `CP_CTX_PT_VMID` for CP-owned contexts or `SH_MMU_VMID` for the legacy host CU path) |
+| `context` (8-bit) | CP context index or CU index for attribution |
+| `engine` (2-bit) | 0 = CP, 1 = CU (LSU data vs instruction fetch is distinguished by `exec`) |
+
+TLB entries cache `VPN/PPN/page-size`, `ASID(PASID)`, `VMID`, global, and
+`U/R/W/X/A/D`; they also store the filling engine/context as provenance.
+Non-global entries match only when **both** ASID and VMID match, so two
+contexts on the same VA cannot alias even when they share a root. Global
+leaves (`G=1`, or descending from a global non-leaf) match every ASID and
+VMID. Privilege, permissions and A/D are re-checked on every hit exactly as in
+`MMU.scala`; the PTE walk and fault codes (`0..8`) are the same Sv39 model
+(including fault-and-software-manage A/D). PWC entries are keyed by
+`(ASID, VMID, PTE address)` with the same global rule.
+
+Requests are accepted one at a time in round-robin port order; a response is
+returned only to the accepted port. A fill by one engine is therefore visible
+to another engine with the same ASID/VMID/root, and the shared walker cannot
+race itself across engines.
+
+### 8.2 Shootdown, drain and cross-engine ordering
+
+`flush` (flush-all), `flushAsid`/`flushAsidVal` (flush-by-ASID/PASID; only
+non-global entries) and `flushVmid`/`flushVmidVal` (flush-by-VMID; only
+non-global entries) can arrive at any time. The service:
+
+1. stops accepting new requests (`req.ready` low) as soon as a flush is
+   pending;
+2. drains the accepted request through its response handshake (the flush
+   remains pending while a walk or unconsumed response is in flight);
+3. invalidates the matching TLB and PWC entries, advances the flush epoch and
+   records the number of invalidated entries, drain cycles and worst-case
+   drain in the evidence window;
+4. emits one-cycle `appliedFlush`/`appliedFlushAsid`/`appliedFlushVmid`
+   pulses. `AuroraTop` broadcasts these to the CU `mmuCfg` so the L1I is
+   flushed and the sticky fault record is cleared, while the CP counts the
+   same shootdown in `CP_VM_*`.
+
+A second distinct ASID/VMID while one is already pending conservatively widens
+to flush-all. The CP's automatic flush-by-ASID on a same-ASID root change,
+the host `CP_VM_FLUSH*`/`MMU_FLUSH*` controls, and the explicit
+`SH_MMU_FLUSH_ALL`/`SH_MMU_FLUSH_ASID`/`SH_MMU_FLUSH_VMID` registers all feed
+the same service, so one pulse invalidates matching entries filled by either
+the CP or a CU. An already accepted pre-flush request still receives its
+pre-flush response before the invalidation applies; software must quiesce
+work that cannot tolerate that, matching the per-CU MMU contract. A request
+that arrives during the drain waits and then walks/fills against the new
+mapping; the directed concurrent-drain test verifies this with a root change.
+
+### 8.3 Host window (`0x1880..0x18e7`)
+
+Free tail after the A2c block, before the assembler window; checked disjoint by
+`tests/test_host_regs.py` and mirrored in `sim/main.cpp`. In a
+`sharedMmu=false` build the read-only fields are zero and the controls are
+aliases only for the existing per-CU/CP-VM shootdowns.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1880` | `SH_MMU_REQUESTS` | RO | accepted translation requests across all engines |
+| `0x1884` | `SH_MMU_TLB_HITS` | RO | shared TLB hits |
+| `0x1888` | `SH_MMU_TLB_MISSES` | RO | TLB misses that enter the walker |
+| `0x188c` | `SH_MMU_WALKS` | RO | page-walk sequences started |
+| `0x1890` | `SH_MMU_PWC_HITS` | RO | page-walk-cache level hits |
+| `0x1894` | `SH_MMU_WALK_LINES` | RO | PTE line reads issued by the shared walker |
+| `0x1898` | `SH_MMU_FAULTS` | RO | translation faults delivered |
+| `0x189c` | `SH_MMU_SHOOTDOWNS` | RO | applied shootdown commands (all + ASID + VMID) |
+| `0x18a0` | `SH_MMU_FLUSH_ALL_COUNT` | RO | applied flush-all commands |
+| `0x18a4` | `SH_MMU_FLUSH_ASID_COUNT` | RO | applied flush-by-ASID commands |
+| `0x18a8` | `SH_MMU_FLUSH_VMID_COUNT` | RO | applied flush-by-VMID commands |
+| `0x18ac` | `SH_MMU_INVALIDATED` | RO | TLB+PWC entries invalidated by shootdowns |
+| `0x18b0` | `SH_MMU_DRAIN_CYCLES` | RO | summed cycles from shootdown request to application |
+| `0x18b4` | `SH_MMU_MAX_DRAIN` | RO | worst observed drain episode |
+| `0x18b8` | `SH_MMU_LAST_FAULT_INFO` | RO | bit8 valid, `[7:0]` detailed MMU code, bit9 write, bit10 exec |
+| `0x18bc` | `SH_MMU_LAST_FAULT_TAGS` | RO | `[8:0]` ASID/PASID, `[16:9]` VMID, `[21:17]` context, `[23:22]` engine |
+| `0x18c0` | `SH_MMU_LAST_FAULT_ADDR_LO` | RO | last faulting virtual address `[31:0]` |
+| `0x18c4` | `SH_MMU_LAST_FAULT_ADDR_HI` | RO | last faulting virtual address `[63:32]` |
+| `0x18c8` | `SH_MMU_FAULT_CP` | RO | faults attributed to CP requests |
+| `0x18cc` | `SH_MMU_FAULT_CU_DATA` | RO | faults attributed to CU load/store requests |
+| `0x18d0` | `SH_MMU_FAULT_CU_FETCH` | RO | faults attributed to CU instruction fetch (`exec=1`) |
+| `0x18d4` | `SH_MMU_STATUS` | RO | bit0 flush/drain busy, bit1 `sharedMmu` configured |
+| `0x18d8` | `SH_MMU_FLUSH_ALL` | W1P | bit0: shared flush-all |
+| `0x18dc` | `SH_MMU_FLUSH_ASID` | W | flush-by-ASID/PASID `wdata[8:0]` |
+| `0x18e0` | `SH_MMU_FLUSH_VMID` | W | flush-by-VMID `wdata[7:0]` |
+| `0x18e4` | `SH_MMU_VMID` | RW | VMID for the legacy host-path CU MMU config |
+
+Per-requester port counters (`requests/hits/misses/walks/pwcHits/walkLines/
+faults`) feed `CP_VM_*` for port 0 in shared mode, so the A1a window keeps
+working (`tests/run_cpvm_sim.py` passes on the shared build). Existing
+`CP_CTX_FAULT_*` and `CU_FAULT*` records still provide per-engine PC/lane/warp/
+opcode evidence; `SH_MMU_LAST_FAULT_*` adds VMID/ASID/context/engine and the
+fault-class counters distinguish CP, CU data and CU fetch.
+
+### 8.4 Verification evidence and honest limits
+
+- Directed `tests/shared_mmu/run_shared_mmu.py` (3 ports: CP, CU0, CU1)
+  passes 26 requests: CP fill/CU hit sharing, PWC reuse across engines
+  (2 upper-level hits, 1 line read), same-VA ASID/VMID isolation, global
+  survival and flush-all, flush-by-ASID/flush-by-VMID invalidation counting,
+  concurrent drain/root-change (drain 20 total, max 16 cycles on the fixed
+  test memory), and CP/CU-data/CU-fetch fault attribution.
+- Full `shared_mmu_rtl` (`tests/run_shared_mmu_sim.py`) passes on
+  `build/obj_dir_shared/aurora_sim`: two contexts execute the same
+  `vecadd_mmu` kernel through private Sv39 trees (CP ring/descriptor/
+  TIMESTAMP and CU fetch/load/store all through `SharedMmu`), a leaf remap plus
+  explicit `SH_MMU_FLUSH_ASID` is observed by the next run, a CU data fault is
+  isolated and recovered after repair+flush, and a `ptEnable=0` legacy context
+  adds zero shared requests. Evidence summary: shared req=31, hits=25, misses=6,
+  walks=6, PWC hits=8, walk lines=8, shootdowns=5, invalidated=37, drain=5/1,
+  faults=1 (CU data=1).
+- Existing MMU differential (`tests/mmu/run_mmu.py` 331/331), CP benches,
+  `cp_vm_rtl`, `packet_ring_rtl`, `preempt_rtl`, `a1c_engines_rtl`, smoke/G3/
+  L1/L1I/L2/random memory stay green on the default build with the checked-in
+  cycle counts unchanged (vecadd 1,018, saxpy 6,138, shared_reduce 3,066,
+  g3_dual_mem 297 / max_pending 2, physical CP 131 cycles).
+
+**Remaining gaps (not claimed):** ATS/PRI and remote/device TLB invalidation
+(no device TLB protocol); two-stage (first-level + second-level) translation
+or nested page tables; DMA/copy-engine and rasterizer/ROP translation; unified
+MCU `DeviceIommu`/PASID table with this shared hierarchy (the MCU aperture
+keeps its private IOTLB); hardware A/D updates; per-dispatch PASID/VMID fields
+(the CP applies per-context records at command boundaries); hardware-protected
+per-user page-table roots; and a true multi-walker/multi-outstanding shared
+hierarchy (the service is one bounded single-outstanding walker with
+round-robin clients).

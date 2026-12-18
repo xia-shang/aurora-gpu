@@ -2,7 +2,7 @@
 Status: **partial verification of the bring-up baseline.** The Python suite is
 green (536 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 110 CTest entries (61 skip without `aurora_sim`/LLVM or
+the Vulkan suite has 112 CTest entries (63 skip without `aurora_sim`/LLVM or
 `DEQP_VK_BIN`), including `vecadd`/`saxpy` compute dispatches on
 the Verilator RTL model (`AURORA_VK_BACKEND=sim`); the tracked dEQP-VK harness
 (`tests/cts/run_cts.py`, 43 exact cases) runs only when the operator supplies a
@@ -36,7 +36,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, A1a CP-VM ring/descriptor/TIMESTAMP translation, A1b packet ring, A1c graphics/compute engine + kernel-ring control tests, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
 | gem5 timing | L0 architecture gate green; `g8timing-v3` analytical queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM latency/bandwidth/concurrency) fit worst 7.9% and held-out 4 PASS/1 WARN/0 FAIL (MAPE 7.6%, worst −13.2%) on recorded current-RTL tables; not a full gem5 cache event hierarchy | Cycle-level cached/queued model with direction checks |
 | Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 110 CTest entries (61 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); dynamic rendering (including 1–4 colour MRT + shared depth), timestamp/occlusion query pools and conditional rendering on host + RTL; G6.5 sample-rate shading (builtins, per-sample depth/colour/resolve, sample masks) on host + RTL; G6.7 compute geometry staging on host + RTL; bounded 2-D/3-D compute dispatch on host, RTL SimBackend and CP ring; G6.11 wide lines, bounded ASTC 4x4/6x6/8x8 textures and bounded 64-bit integer ALU on host + RTL; A1c dedicated graphics/compute engine classes, cross-engine WAIT_OTHER and firmware kernel command-interface ring; A2b firmware time-slice quantum and host doorbell MMIO; MSAA D24S8/D32S8 stencil and 4x/8x ROP fast-clear; G6.6j bounded 2D array textures (up to 64 layers) on host and RTL; A2c firmware packet producer and SHA-256 verified boot/update rollback; non-RGBA8 MSAA colour targets and depth/stencil resolve breadth; bounded cube/cube-array textures (up to 60 face layers); G6.6l bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W, integer/shadow formats); 64-bit integer multiply/divide/remainder, negate/not and i64 phi/loop compiler lowering; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
+| Vulkan tests | 112 CTest entries (63 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); dynamic rendering (including 1–4 colour MRT + shared depth), timestamp/occlusion query pools and conditional rendering on host + RTL; G6.5 sample-rate shading (builtins, per-sample depth/colour/resolve, sample masks) on host + RTL; G6.7 compute geometry staging on host + RTL; bounded 2-D/3-D compute dispatch on host, RTL SimBackend and CP ring; G6.11 wide lines, bounded ASTC 4x4/6x6/8x8 textures and bounded 64-bit integer ALU on host + RTL; A1c dedicated graphics/compute engine classes, cross-engine WAIT_OTHER and firmware kernel command-interface ring; A2b firmware time-slice quantum and host doorbell MMIO; MSAA D24S8/D32S8 stencil and 4x/8x ROP fast-clear; G6.6j bounded 2D array textures (up to 64 layers) on host and RTL; A2c firmware packet producer and SHA-256 verified boot/update rollback; non-RGBA8 MSAA colour targets and depth/stencil resolve breadth; bounded cube/cube-array textures (up to 60 face layers); G6.6l bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W, integer/shadow formats); 64-bit integer multiply/divide/remainder, negate/not and i64 phi/loop compiler lowering; opt-in shared GPU TLB/PWC hierarchy with VMID/PASID cross-engine shootdown; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -245,6 +245,35 @@ its physical path adds no CP-VM requests. The CP-VM counters/evidence live in
 the free window `0x1600..0x1630`, checked disjoint by `tests/test_host_regs.py`.
 Remaining gaps: shared GPU MMU/TLB hierarchy, ATS/PRI, two-stage translation,
 DMA/copy-engine translation and dedicated queue engines (A1c).
+
+A1d evidence markers (opt-in shared GPU MMU/TLB hierarchy; concept in
+`docs/22-modern-gpu-architecture.md` A1d, integration/ABI in
+`docs/mmu-integration.md` §8, host window in `docs/perf.md` §3.7b):
+`python3 tests/shared_mmu/run_shared_mmu.py` is the directed 3-port Verilator
+differential (CP+CU0+CU1: CP fill/CU hit sharing, PWC upper-level reuse, same
+VA ASID/VMID isolation, global survival, flush-all/by-ASID/by-VMID,
+invalidation/drain counters and concurrent root-change drain, and
+CP/CU-data/CU-fetch fault attribution). `AURORA_SHARED_MMU=1 JOBS=2
+scripts/build_sim.sh` builds `build/obj_dir_shared/aurora_sim`; `python3
+tests/run_shared_mmu_sim.py --sim build/obj_dir_shared/aurora_sim` runs two CP
+contexts executing the same `vecadd_mmu` kernel over private Sv39 trees
+(CP ring/descriptor/TIMESTAMP and CU fetch/load/store all through the shared
+service), remaps a leaf and verifies explicit flush-by-ASID visibility, faults
+a context's CU load and recovers it after repair+flush, and checks a
+`ptEnable=0` legacy physical context adds no shared translation requests.
+Measured evidence (this branch): shared_mmu 26 requests — hits=8, misses=18,
+walks=18, PWC hits=14, lines=40, shootdowns=5, invalidated=40, drain=20 total /
+16 max, faults=6 (CP=2, CU-data=3, CU-fetch=1); shared_mmu_rtl 4,769 cycles —
+shared req=31, hits=25, misses=6, walks=6, PWC hits=8, lines=8, shootdowns=5,
+invalidated=37, drain=5/1, faults=1 (CU-data=1), vecadd outputs 32/32 for both
+contexts and recovered context, fault VA `0x40000000`/ASID 5/VMID 0x30/code 2.
+The default build keeps `sharedMmu=false` and all checked-in cycle contracts
+(vecadd 1,018, saxpy 6,138, shared_reduce 3,066, g3_dual_mem 297/max_pending 2,
+CP unit 131 cycles, MMU differential 331/331). New CTest rows
+`shared_mmu_unit` and `shared_mmu_rtl` skip with exit 77 when their builds are
+absent. Remaining gaps: ATS/PRI and remote/device TLB invalidation, two-stage
+translation, DMA/copy-engine and rasterizer/ROP translation, MCU device-IOMMU
+unification, hardware A/D, and multi-outstanding walkers.
 
 A1b evidence markers (additive packet-stream ring; concept in
 `docs/22-modern-gpu-architecture.md` A1b, ABI in `docs/cp-abi.md` §2.1/§9.8,

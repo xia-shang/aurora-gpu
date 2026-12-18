@@ -198,16 +198,8 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.perf.tmuTexels := tmu.io.stats.texels
 
   if (c.useMmu) {
-    val mmu = Module(new MMU(c))
     val mmuArb = Module(new MmuPortArbiter)
     val cfg = io.mmuCfg.get
-    mmu.io.satp := cfg.satp
-    mmu.io.enable := cfg.enable
-    mmu.io.flush := cfg.flush
-    mmu.io.flushAsid := cfg.flushAsid
-    mmu.io.flushAsidVal := cfg.flushAsidVal
-    mmu.io.sum := cfg.sum
-    mmu.io.mxr := cfg.mxr
     core.io.mmuFlush.get := cfg.flush
     core.io.mmuUser.get := cfg.user
     core.io.mmuEnable.get := cfg.enable
@@ -218,22 +210,63 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     mmuArb.io.dataResp <> core.io.mmuResp.get
     core.io.ifMmuReq.get <> mmuArb.io.ifReq
     mmuArb.io.ifResp <> core.io.ifMmuResp.get
-    mmuArb.io.mmuReq <> mmu.io.req
-    mmu.io.resp <> mmuArb.io.mmuResp
 
     // A new kernel or a host TLB shootdown may have rewritten code or page
     // tables; drop the L1I (PA-tagged, so this is not needed for VA aliasing).
     l1i.io.flush := cfg.flush || cfg.flushAsid || io.launch.fire
 
-    // Page-table walker master. Both sides are masters, so connect field by
-    // field (bulk `<>` would fight over the response-channel direction).
-    val walk = io.mmuMem.get
-    walk.req.valid := mmu.io.mem.req.valid
-    walk.req.bits := mmu.io.mem.req.bits
-    mmu.io.mem.req.ready := walk.req.ready
-    mmu.io.mem.resp.valid := walk.resp.valid
-    mmu.io.mem.resp.bits := walk.resp.bits
-    walk.resp.ready := mmu.io.mem.resp.ready
+    if (c.sharedMmu) {
+      // A1d: route both LSU and I-fetch translations through the top-level
+      // [[SharedMmu]] service. The request carries this context's ASID/root,
+      // VMID, CU context id and engine class so the central TLB/PWC can be
+      // shared with other engines while keeping contexts isolated.
+      val sreq = io.sharedMmuReq.get
+      val sresp = io.sharedMmuResp.get
+      sreq.valid := mmuArb.io.mmuReq.valid
+      sreq.bits.vaddr := mmuArb.io.mmuReq.bits.vaddr
+      sreq.bits.write := mmuArb.io.mmuReq.bits.write
+      sreq.bits.exec := mmuArb.io.mmuReq.bits.exec
+      sreq.bits.user := mmuArb.io.mmuReq.bits.user
+      sreq.bits.satp := cfg.satp
+      sreq.bits.enable := cfg.enable
+      sreq.bits.sum := cfg.sum
+      sreq.bits.mxr := cfg.mxr
+      sreq.bits.vmid := cfg.vmid
+      sreq.bits.context := cfg.context
+      sreq.bits.engine := SharedMmuEngine.CU.U(2.W)
+      mmuArb.io.mmuReq.ready := sreq.ready
+      sresp.ready := mmuArb.io.mmuResp.ready
+      mmuArb.io.mmuResp.valid := sresp.valid
+      mmuArb.io.mmuResp.bits.paddr := sresp.bits.paddr
+      mmuArb.io.mmuResp.bits.fault := sresp.bits.fault
+      mmuArb.io.mmuResp.bits.faultCode := sresp.bits.faultCode
+      // The shared service owns the page-table walker master.
+      val walk = io.mmuMem.get
+      walk.req.valid := false.B
+      walk.req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+      walk.resp.ready := false.B
+    } else {
+      val mmu = Module(new MMU(c))
+      mmu.io.satp := cfg.satp
+      mmu.io.enable := cfg.enable
+      mmu.io.flush := cfg.flush
+      mmu.io.flushAsid := cfg.flushAsid
+      mmu.io.flushAsidVal := cfg.flushAsidVal
+      mmu.io.sum := cfg.sum
+      mmu.io.mxr := cfg.mxr
+      mmuArb.io.mmuReq <> mmu.io.req
+      mmu.io.resp <> mmuArb.io.mmuResp
+
+      // Page-table walker master. Both sides are masters, so connect field by
+      // field (bulk `<>` would fight over the response direction).
+      val walk = io.mmuMem.get
+      walk.req.valid := mmu.io.mem.req.valid
+      walk.req.bits := mmu.io.mem.req.bits
+      mmu.io.mem.req.ready := walk.req.ready
+      mmu.io.mem.resp.valid := walk.resp.valid
+      mmu.io.mem.resp.bits := walk.resp.bits
+      walk.resp.ready := mmu.io.mem.resp.ready
+    }
 
     // Fault telemetry passthrough.
     val fault = io.mmuFault.get

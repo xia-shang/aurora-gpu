@@ -116,6 +116,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // the L2 (this is also the "L2 off" A/B path, so both configurations route
   // identically and differ only by the cache).
   val cuMasters = if (c.useMmu) 2 * c.numCU else c.numCU
+  // A1d: optional shared GPU MMU/TLB hierarchy (docs/mmu-integration.md §8).
+  // It owns the central TLB/PWC/walker for the CP and all CUs; its walker
+  // uses the same CP-VM arbiter slot as the A1a CpVMU.
+  val sharedMmuOpt =
+    if (c.sharedMmu) Some(Module(new SharedMmu(c, 1 + c.numCU))) else None
   // G4.5: the MCU aperture adds a device-IOMMU page walker and a PASID-table
   // loader master (the aperture data itself still leaves on `mcu.io.mem`).
   val arb = Module(new MemArbiter(c, cuMasters + 8))
@@ -130,8 +135,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   arb.io.in(cuMasters + 4) <> mcu.io.iommuMem
   arb.io.in(cuMasters + 5) <> mcu.io.iommuPtMem
   arb.io.in(cuMasters + 6) <> asm.io.mem
-  // A1a: the CP-VM page-table walker shares the same merged L2 path.
-  arb.io.in(cuMasters + 7) <> cp.io.mmuMem
+  // A1a/A1d: the CP-VM (or shared-hierarchy) page-table walker shares the
+  // same merged L2 path.
+  if (c.sharedMmu) {
+    arb.io.in(cuMasters + 7) <> sharedMmuOpt.get.io.mem
+    cp.io.mmuMem.req.ready := false.B
+    cp.io.mmuMem.resp.valid := false.B
+    cp.io.mmuMem.resp.bits := 0.U.asTypeOf(new AuroraMemResp(c))
+  } else {
+    arb.io.in(cuMasters + 7) <> cp.io.mmuMem
+  }
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
@@ -544,15 +557,72 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val mmuFlushAsid = RegInit(false.B)
   mmuFlushAsid := false.B
   val mmuFlushAsidVal = RegInit(0.U(MMU.ASID_BITS.W))
+  // A1d shared-hierarchy control pulses and global host-path VMID.
+  val shFlushAllPulse = RegInit(false.B)
+  shFlushAllPulse := false.B
+  val shFlushAsidPulse = RegInit(false.B)
+  shFlushAsidPulse := false.B
+  val shFlushAsidVal = RegInit(0.U(MMU.ASID_BITS.W))
+  val shFlushVmidPulse = RegInit(false.B)
+  shFlushVmidPulse := false.B
+  val shFlushVmidVal = RegInit(0.U(8.W))
+  val mmuVmid = RegInit(0.U(8.W))
+  val anyMmuFlush = mmuFlush || shFlushAllPulse
+  val anyMmuFlushAsid = mmuFlushAsid || shFlushAsidPulse
+  val anyMmuFlushAsidVal =
+    Mux(shFlushAsidPulse, shFlushAsidVal, mmuFlushAsidVal)
+  val cpAutoFlushAsid = cp.io.mmuFlushAsid
+  val cpAutoFlushAsidVal = cp.io.mmuFlushAsidVal
+  val shAppliedFlush = WireDefault(false.B)
+  val shAppliedFlushAsid = WireDefault(false.B)
+  val shAppliedFlushAsidVal = WireDefault(0.U(MMU.ASID_BITS.W))
+  val shStats = WireDefault(0.U.asTypeOf(new SharedMmuStats))
+  val shFlushBusy = WireDefault(false.B)
 
   // A1a CP-VM unit shootdowns: host CP_VM_FLUSH/CP_VM_FLUSH_ASID, plus the
   // legacy global MMU_FLUSH/MMU_FLUSH_ASID pulses so a driver that keeps
   // using the old address-space shootdown window also invalidates CP TLB
-  // entries for that ASID.
-  cp.io.vmFlush := cpVmFlushPulse || mmuFlush
-  cp.io.vmFlushAsid := cpVmFlushAsidPulse || mmuFlushAsid
+  // entries for that ASID. A1d shared-window controls are aliases too.
+  cp.io.vmFlush := cpVmFlushPulse || anyMmuFlush
+  cp.io.vmFlushAsid := cpVmFlushAsidPulse || anyMmuFlushAsid
   cp.io.vmFlushAsidVal :=
-    Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, mmuFlushAsidVal)
+    Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, anyMmuFlushAsidVal)
+
+  // A1d shared translation-service wiring: port 0 is the CP, ports 1..N are
+  // the CUs. The service drains, invalidates and reports applied shootdowns;
+  // its applied pulses broadcast back to the engines for I-cache/fault state.
+  sharedMmuOpt.foreach { sh =>
+    sh.io.flush := cpVmFlushPulse || anyMmuFlush
+    sh.io.flushAsid := cpAutoFlushAsid || cpVmFlushAsidPulse || anyMmuFlushAsid
+    sh.io.flushAsidVal := Mux(cpAutoFlushAsid, cpAutoFlushAsidVal,
+      Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, anyMmuFlushAsidVal))
+    sh.io.flushVmid := shFlushVmidPulse
+    sh.io.flushVmidVal := shFlushVmidVal
+    val cpsreq = cp.io.sharedMmuReq.get
+    val cpsresp = cp.io.sharedMmuResp.get
+    sh.io.req(0).valid := cpsreq.valid
+    sh.io.req(0).bits := cpsreq.bits
+    cpsreq.ready := sh.io.req(0).ready
+    cpsresp.valid := sh.io.resp(0).valid
+    cpsresp.bits := sh.io.resp(0).bits
+    sh.io.resp(0).ready := cpsresp.ready
+    cp.io.sharedMmuStats.get := sh.io.portStats(0)
+    for (i <- 0 until c.numCU) {
+      val creq = cus(i).io.sharedMmuReq.get
+      val cresp = cus(i).io.sharedMmuResp.get
+      sh.io.req(1 + i).valid := creq.valid
+      sh.io.req(1 + i).bits := creq.bits
+      creq.ready := sh.io.req(1 + i).ready
+      cresp.valid := sh.io.resp(1 + i).valid
+      cresp.bits := sh.io.resp(1 + i).bits
+      sh.io.resp(1 + i).ready := cresp.ready
+    }
+    shAppliedFlush := sh.io.appliedFlush
+    shAppliedFlushAsid := sh.io.appliedFlushAsid
+    shAppliedFlushAsidVal := sh.io.appliedFlushAsidVal
+    shStats := sh.io.stats
+    shFlushBusy := sh.io.flushBusy
+  }
 
   // Sticky first page fault (cleared by MMU_FLUSH).
   val mmuFaultValid = RegInit(false.B)
@@ -580,7 +650,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     mmuFaultWrite := cuMmuFaultWrite(cuMmuFaultSel)
     mmuFaultExec := cuMmuFaultExec(cuMmuFaultSel)
   }
-  when(mmuFlush) { mmuFaultValid := false.B }
+  when(anyMmuFlush || shAppliedFlush) { mmuFaultValid := false.B }
 
   // G7.2: when a hardware ring is enabled *and* at least one context has
   // translation enabled, the CP owns the MMU address space and drives the
@@ -590,20 +660,26 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // `ptEnable=0` preserves the legacy physical-address CP ABI.
   val cpPtAnyEnable = cp.io.rings.map(_.ptEnable).reduce(_ || _)
   val cpOwnsMmu = cpEnableSrc && cpPtAnyEnable
+  val cuFlushAsidPulse = WireDefault(false.B)
+  cuFlushAsidPulse := Mux(cpOwnsMmu,
+    cpAutoFlushAsid || anyMmuFlushAsid, anyMmuFlushAsid) ||
+    shAppliedFlushAsid
+  val cuFlushAsidVal = Mux(shAppliedFlushAsid, shAppliedFlushAsidVal,
+    Mux(cpOwnsMmu && cpAutoFlushAsid,
+      cpAutoFlushAsidVal, anyMmuFlushAsidVal))
   for (i <- 0 until c.numCU) {
     if (c.useMmu) {
       val cfg = cus(i).io.mmuCfg.get
       cfg.enable := Mux(cpOwnsMmu, cp.io.mmuEnable, mmuEnable)
       cfg.satp := Mux(cpOwnsMmu, cp.io.mmuSatp, mmuSatp)
-      cfg.flush := mmuFlush
+      cfg.flush := anyMmuFlush || shAppliedFlush
       cfg.user := mmuPriv(0)
       cfg.sum := mmuPriv(1)
       cfg.mxr := mmuPriv(2)
-      cfg.flushAsid := Mux(cpOwnsMmu,
-        cp.io.mmuFlushAsid || mmuFlushAsid, mmuFlushAsid)
-      cfg.flushAsidVal :=
-        Mux(cpOwnsMmu && cp.io.mmuFlushAsid,
-          cp.io.mmuFlushAsidVal, mmuFlushAsidVal)
+      cfg.flushAsid := cuFlushAsidPulse
+      cfg.flushAsidVal := cuFlushAsidVal
+      cfg.vmid := Mux(cpOwnsMmu, cp.io.mmuVmid, mmuVmid)
+      cfg.context := i.U(8.W)
     }
   }
 
@@ -895,6 +971,40 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         cp.io.vmStats.lastFaultAddr(63, 32),
       HostRegs.CP_VM_FLUSH.U(16.W) -> 0.U(32.W),
       HostRegs.CP_VM_FLUSH_ASID.U(16.W) -> 0.U(32.W),
+      // A1d shared GPU MMU/TLB hierarchy evidence and shootdown control.
+      HostRegs.SH_MMU_REQUESTS.U(16.W) -> shStats.requests,
+      HostRegs.SH_MMU_TLB_HITS.U(16.W) -> shStats.tlbHits,
+      HostRegs.SH_MMU_TLB_MISSES.U(16.W) -> shStats.tlbMisses,
+      HostRegs.SH_MMU_WALKS.U(16.W) -> shStats.walks,
+      HostRegs.SH_MMU_PWC_HITS.U(16.W) -> shStats.pwcHits,
+      HostRegs.SH_MMU_WALK_LINES.U(16.W) -> shStats.walkLines,
+      HostRegs.SH_MMU_FAULTS.U(16.W) -> shStats.faults,
+      HostRegs.SH_MMU_SHOOTDOWNS.U(16.W) -> shStats.shootdowns,
+      HostRegs.SH_MMU_FLUSH_ALL_COUNT.U(16.W) -> shStats.flushAll,
+      HostRegs.SH_MMU_FLUSH_ASID_COUNT.U(16.W) -> shStats.flushAsid,
+      HostRegs.SH_MMU_FLUSH_VMID_COUNT.U(16.W) -> shStats.flushVmid,
+      HostRegs.SH_MMU_INVALIDATED.U(16.W) -> shStats.invalidated,
+      HostRegs.SH_MMU_DRAIN_CYCLES.U(16.W) -> shStats.drainCycles,
+      HostRegs.SH_MMU_MAX_DRAIN.U(16.W) -> shStats.maxDrainCycles,
+      HostRegs.SH_MMU_LAST_FAULT_INFO.U(16.W) ->
+        Cat(0.U(21.W), shStats.lastFaultExec, shStats.lastFaultWrite,
+            shStats.lastFaultValid, shStats.lastFaultCode),
+      HostRegs.SH_MMU_LAST_FAULT_TAGS.U(16.W) ->
+        Cat(0.U(8.W), shStats.lastFaultEngine, shStats.lastFaultContext(4, 0),
+            shStats.lastFaultVmid, shStats.lastFaultAsid),
+      HostRegs.SH_MMU_LAST_FAULT_ADDR_LO.U(16.W) ->
+        shStats.lastFaultAddr(31, 0),
+      HostRegs.SH_MMU_LAST_FAULT_ADDR_HI.U(16.W) ->
+        shStats.lastFaultAddr(63, 32),
+      HostRegs.SH_MMU_FAULT_CP.U(16.W) -> shStats.faultCP,
+      HostRegs.SH_MMU_FAULT_CU_DATA.U(16.W) -> shStats.faultCUData,
+      HostRegs.SH_MMU_FAULT_CU_FETCH.U(16.W) -> shStats.faultCUFetch,
+      HostRegs.SH_MMU_STATUS.U(16.W) ->
+        Cat(0.U(30.W), c.sharedMmu.B, shFlushBusy),
+      HostRegs.SH_MMU_FLUSH_ALL.U(16.W) -> 0.U(32.W),
+      HostRegs.SH_MMU_FLUSH_ASID.U(16.W) -> 0.U(32.W),
+      HostRegs.SH_MMU_FLUSH_VMID.U(16.W) -> 0.U(32.W),
+      HostRegs.SH_MMU_VMID.U(16.W) -> Cat(0.U(24.W), mmuVmid),
       // A1b packet-stream capability/mode/counters and fault evidence.
       HostRegs.CP_PKT_CAP.U(16.W) ->
         Cat(0.U(12.W), cp.io.pktCap.maxPayloadDwords,
@@ -1317,6 +1427,18 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         mmuFlushAsidVal := io.host.wdata(MMU.ASID_BITS - 1, 0)
         mmuFlushAsid := true.B
       }
+      is(HostRegs.SH_MMU_FLUSH_ALL.U(16.W)) {
+        when(io.host.wdata(0)) { shFlushAllPulse := true.B }
+      }
+      is(HostRegs.SH_MMU_FLUSH_ASID.U(16.W)) {
+        shFlushAsidVal := io.host.wdata(MMU.ASID_BITS - 1, 0)
+        shFlushAsidPulse := true.B
+      }
+      is(HostRegs.SH_MMU_FLUSH_VMID.U(16.W)) {
+        shFlushVmidVal := io.host.wdata(7, 0)
+        shFlushVmidPulse := true.B
+      }
+      is(HostRegs.SH_MMU_VMID.U(16.W)) { mmuVmid := io.host.wdata(7, 0) }
       is(HostRegs.L2_CTL.U(16.W)) {
         // Runtime L2 enable for the on/off differential. Flush/invalidate are
         // one-cycle requests latched by the L2; the host polls L2_STATUS. The

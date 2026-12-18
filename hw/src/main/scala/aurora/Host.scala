@@ -760,6 +760,37 @@ object HostRegs {
   val A2C_BOOT_LAST_FAULT = 0x1840
   val A2C_BOOT_COUNT = 0x1844
   val A2C_END = 0x1850
+  // A1d shared GPU MMU/TLB hierarchy evidence and shootdown control window
+  // (0x1880..0x18e7), in the free tail between A2c and the assembler window.
+  // Zero/read-only in builds without `sharedMmu`; controls are W1P/W writes.
+  val SH_MMU_BASE = 0x1880
+  val SH_MMU_REQUESTS = 0x1880
+  val SH_MMU_TLB_HITS = 0x1884
+  val SH_MMU_TLB_MISSES = 0x1888
+  val SH_MMU_WALKS = 0x188c
+  val SH_MMU_PWC_HITS = 0x1890
+  val SH_MMU_WALK_LINES = 0x1894
+  val SH_MMU_FAULTS = 0x1898
+  val SH_MMU_SHOOTDOWNS = 0x189c
+  val SH_MMU_FLUSH_ALL_COUNT = 0x18a0
+  val SH_MMU_FLUSH_ASID_COUNT = 0x18a4
+  val SH_MMU_FLUSH_VMID_COUNT = 0x18a8
+  val SH_MMU_INVALIDATED = 0x18ac
+  val SH_MMU_DRAIN_CYCLES = 0x18b0
+  val SH_MMU_MAX_DRAIN = 0x18b4
+  val SH_MMU_LAST_FAULT_INFO = 0x18b8
+  val SH_MMU_LAST_FAULT_TAGS = 0x18bc
+  val SH_MMU_LAST_FAULT_ADDR_LO = 0x18c0
+  val SH_MMU_LAST_FAULT_ADDR_HI = 0x18c4
+  val SH_MMU_FAULT_CP = 0x18c8
+  val SH_MMU_FAULT_CU_DATA = 0x18cc
+  val SH_MMU_FAULT_CU_FETCH = 0x18d0
+  val SH_MMU_STATUS = 0x18d4
+  val SH_MMU_FLUSH_ALL = 0x18d8
+  val SH_MMU_FLUSH_ASID = 0x18dc
+  val SH_MMU_FLUSH_VMID = 0x18e0
+  val SH_MMU_VMID = 0x18e4
+  val SH_MMU_END = 0x18e8
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The
   // per-slice slots at 0x1460 also expose words 5..7 (busy cycles, peak

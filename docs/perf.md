@@ -174,6 +174,7 @@ encodings still fault but are counted as executed.
 | `smsp__membar_gpu_ops` | Completed GPU/SYS-scope `MEMBAR`/`FENCE` handshakes (each one drained and wrote back the L2 and invalidated the L1Ds). CTA-only fences do not increment it. |
 | `smsp__membar_gpu_wait_cycles` | Cycles a GPU/SYS fence request was pending for the L2 flush + L1D invalidate. |
 | CP-VM counters (`CP_VM_*`, `0x1600..0x1630`) | CP-side page-table translation evidence: requests, TLB hits/misses, walks, walk lines, faults, shootdowns and last-fault code/address. Not part of the `PERF_CTL` clear set; see §3.7. |
+| Shared-MMU counters (`SH_MMU_*`, `0x1880..0x18e7`) | Opt-in shared GPU MMU/TLB hierarchy evidence: cross-engine requests, TLB hits/misses, walks, PWC hits, walk lines, faults by CP/CU-data/CU-fetch, shootdowns/flush-all/asid/vmid, invalidated entries, drain cycles/max and last-fault engine/context/ASID/VMID/VA/access. Not cleared by `PERF_CTL.clear`; see §3.7b. |
 | `l1tex__data_bank_conflicts_pipe_lsu` | Extra shared-memory bank cycles from the warp-level bank probe (G3.6): `sum(bank_cycles - 1)` over shared instructions. |
 | `lts__t_requests` | Requests accepted by the shared L2 from the device masters. With `--l2 0` this degenerates to the external port count (pre-G4 semantics). |
 | `lts__t_hit_count` / `_miss_count` | L2 read hits / read misses. A miss is a line fill; a dirty-victim writeback may add an external write. |
@@ -724,6 +725,48 @@ are not cleared by `PERF_CTL.clear`.
 
 The legacy physical context path (`ptEnable=0`) bypasses the CP-VM unit, so
 these counters stay at zero for existing physical ring traffic.
+
+### 3.7b Shared GPU MMU/TLB hierarchy window (`0x1880..0x18e7`, A1d)
+
+These free-running counters/controls are active when `AuroraConfig.sharedMmu`
+(`AURORA_SHARED_MMU=1`) routes CP and CU translation through one central
+ASID/VMID-tagged TLB/PWC/walker (`docs/mmu-integration.md` §8). The window is
+disjoint from all earlier blocks; `tests/test_host_regs.py` pins every offset
+and `sim/main.cpp` constants. Read-only fields are zero in the default
+`sharedMmu=false` build; the write controls then only alias the legacy
+shootdown controls.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1880` | `SH_MMU_REQUESTS` | RO | accepted requests across CP and CU ports |
+| `0x1884` | `SH_MMU_TLB_HITS` | RO | shared TLB hits (including cross-engine hits) |
+| `0x1888` | `SH_MMU_TLB_MISSES` | RO | TLB misses entering the walker |
+| `0x188c` | `SH_MMU_WALKS` | RO | page-walk sequences started |
+| `0x1890` | `SH_MMU_PWC_HITS` | RO | page-walk-cache level hits |
+| `0x1894` | `SH_MMU_WALK_LINES` | RO | PTE line reads on the shared walker master |
+| `0x1898` | `SH_MMU_FAULTS` | RO | translation faults delivered |
+| `0x189c` | `SH_MMU_SHOOTDOWNS` | RO | applied shootdown commands (all/ASID/VMID) |
+| `0x18a0` | `SH_MMU_FLUSH_ALL_COUNT` | RO | applied flush-all commands |
+| `0x18a4` | `SH_MMU_FLUSH_ASID_COUNT` | RO | applied flush-by-ASID/PASID commands |
+| `0x18a8` | `SH_MMU_FLUSH_VMID_COUNT` | RO | applied flush-by-VMID commands |
+| `0x18ac` | `SH_MMU_INVALIDATED` | RO | TLB+PWC entries invalidated |
+| `0x18b0` | `SH_MMU_DRAIN_CYCLES` | RO | summed request-to-application drain cycles |
+| `0x18b4` | `SH_MMU_MAX_DRAIN` | RO | worst observed drain episode |
+| `0x18b8` | `SH_MMU_LAST_FAULT_INFO` | RO | bit8 valid, `[7:0]` detailed code, bit9 write, bit10 exec |
+| `0x18bc` | `SH_MMU_LAST_FAULT_TAGS` | RO | `[8:0]` ASID/PASID, `[16:9]` VMID, `[21:17]` context, `[23:22]` engine |
+| `0x18c0` | `SH_MMU_LAST_FAULT_ADDR_LO` | RO | last faulting VA `[31:0]` |
+| `0x18c4` | `SH_MMU_LAST_FAULT_ADDR_HI` | RO | last faulting VA `[63:32]` |
+| `0x18c8` | `SH_MMU_FAULT_CP` | RO | CP-attributed faults |
+| `0x18cc` | `SH_MMU_FAULT_CU_DATA` | RO | CU load/store-attributed faults |
+| `0x18d0` | `SH_MMU_FAULT_CU_FETCH` | RO | CU instruction-fetch-attributed faults |
+| `0x18d4` | `SH_MMU_STATUS` | RO | bit0 flush/drain busy, bit1 sharedMmu enabled |
+| `0x18d8` | `SH_MMU_FLUSH_ALL` | W1P | bit0: shared flush-all |
+| `0x18dc` | `SH_MMU_FLUSH_ASID` | W | shared flush-by-ASID/PASID `wdata[8:0]` |
+| `0x18e0` | `SH_MMU_FLUSH_VMID` | W | shared flush-by-VMID `wdata[7:0]` |
+| `0x18e4` | `SH_MMU_VMID` | RW | VMID for the legacy host-path CU MMU config |
+
+Per-port counters also drive `CP_VM_*` for the CP port in shared mode; see
+`docs/mmu-integration.md` §8.3.
 
 ### 3.8 Command-processor packet-stream and conditional-status window (`0x1640..0x1663`, A1b/G6.9c)
 
