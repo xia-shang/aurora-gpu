@@ -544,7 +544,7 @@ fragment output record vec4 colour at 0, discard status at 16 (when used)
 |---|---|---|
 | Vertex inputs | `Location`-decorated float vectors 1–4, locations 0–15, `VertexIndex` builtin | integer vertex formats, other builtins |
 | Vertex outputs | `gl_Position` (vec4), `Location`-decorated 32-bit float/integer vectors or scalars, locations 0–15 | clip/cull distance, point size, multiple position outputs |
-| Fragment inputs | `Location`-decorated 32-bit float/integer vectors 1–4, locations 0–15; `FragCoord` and `FrontFacing`; smooth, flat (required for integers) and noperspective interpolation | 8/16-bit varyings, clip/cull distance |
+| Fragment inputs | `Location`-decorated 32-bit float/integer vectors 1–4, locations 0–15; `FragCoord` and `FrontFacing`; smooth, flat (required for integers), noperspective, centroid (optionally noperspective) and sample interpolation | 8/16-bit varyings, clip/cull distance |
 | Fragment outputs | one `vec4` at location 0; `discard`/`OpKill` (and demote-as-kill) | multiple outputs, non-vec4 outputs |
 | Storage | `Input`, `Output`, `PushConstant`, `Private`, `Function`, `UniformConstant` combined image samplers | storage buffers, shared memory, storage images, separate samplers |
 | Images | `sampler2D` (combined image sampler) with `texture()`/`texelFetch()`, linear/nearest, clamp/repeat, packed mips with fixed LOD/bias and trilinear, sRGB decode | derivative/explicit-LOD shader ops, gradients/offsets, integer formats, cube/array/MS images, depth compare, swizzle, sRGB targets |
@@ -676,25 +676,32 @@ any other count are rejected with `VK_ERROR_FEATURE_NOT_PRESENT`.  A 4×/8×
 image is attachment-only (no sampled/transfer usage).  The pipeline's
 `rasterizationSamples` must match the render pass; `alphaToCoverageEnable`
 and `alphaToOneEnable` must be `VK_FALSE`. `sampleShadingEnable = VK_TRUE`
-is supported at 4×/8× with `minSampleShading = 1.0` (one fragment invocation
-per covered sample, sample-position depth/varying interpolation, and the
-`gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask`
-builtins); fractional/other `minSampleShading` values are rejected loudly.
-`sampleRateShading` is advertised true. `pSampleMask`, when supplied, masks
-the fixed coverage bits.
+is supported at 4×/8× with `minSampleShading` in `(0, 1]`: the lowest
+`max(1, ceil(minSampleShading * samples))` covered sample ids are shaded per
+pixel (sample-position depth/varying interpolation and the
+`gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask` builtins)
+and the first selected sample's result is replicated to the remaining covered
+samples. `Centroid`/`NoPerspective` inputs evaluate at the lowest covered
+sample (or the shaded sample under sample shading), `Flat` ignores
+centroid/sample, and a SPIR-V `Sample` input forces per-sample shading;
+`minSampleShading <= 0`/`> 1`/NaN/infinity, derivatives of centroid inputs and
+alpha-to-coverage are rejected loudly. `sampleRateShading` is advertised true.
+`pSampleMask`, when supplied, masks the fixed coverage bits.
 
 | Piece | Implemented subset |
 |---|---|
 | Sample positions | Four or eight fixed positions per pixel, top-left origin: 4× `(3/8,1/8)`, `(7/8,3/8)`, `(1/8,5/8)`, `(5/8,7/8)` (`aurora::kRasterSamplePositions4`); 8× the standard `(9/16,5/16)`, `(7/16,11/16)`, `(13/16,9/16)`, `(5/16,3/16)`, `(3/16,13/16)`, `(1/16,7/16)`, `(11/16,15/16)`, `(15/16,1/16)` (`kRasterSamplePositions8`) |
 | Image layout | Linear, sample-contiguous: sample `s` of pixel `(x,y)` is at `(x*N+s)` samples in the target format — 4 bytes/sample for RGBA8/RGB10A2/sRGB8_ALPHA8 and 8 bytes/sample for RGBA16 (`rowPitch = width*N*4` or `width*N*8`); depth is 4 bytes/sample for D32_SFLOAT/D24S8 (D32S8 stores an 8-byte `{float depth, u8 stencil}` record per sample, `rowPitch = width*N*8`). D24S8 packs depth bits 23:0 and stencil bits 31:24 per sample; D32S8 keeps per-sample depth plus separate N-byte-per-pixel stencil staging |
-| Raster/FS | One edge test per sample. Without sample shading: one fragment per pixel with ≥1 covered sample, shaded once at the pixel centre, colour written to every covered sample. With `sampleShadingEnable = VK_TRUE` and `minSampleShading = 1.0`: one fragment per covered sample, sample-position depth/varying interpolation, sample-id/position/sample-mask builtins, and per-sample ROP depth test/write and colour writes |
+| Raster/FS | One edge test per sample. Without sample shading: one fragment per pixel with ≥1 covered sample, shaded once at the pixel centre (centroid inputs at the lowest covered sample), colour written to every covered sample. With `sampleShadingEnable = VK_TRUE` and `minSampleShading` in `(0, 1]`: one fragment per selected covered sample (`N = max(1, ceil(minSampleShading * samples))`, lowest N covered ids), sample-position depth/smooth/noperspective/centroid interpolation, sample-id/position/sample-mask builtins, per-sample ROP depth test/write and colour writes, and replication of the first selected sample to the remaining covered samples |
 | Stencil / clear | Per-sample 8-bit stencil on D24S8/D32S8 (all compare ops, pass/fail/depth-fail ops, read/write masks) and MSAA fast clear for 1..4 colour targets in any supported format and D24/D24S8/D32/D32S8 depth/stencil; render-pass, `vkCmdClear*Image` and dynamic-rendering clears use the ROP fast-clear on RTL |
 | Resolve | `VkSubpassDescription::pResolveAttachments` (1× matching format, after the colour/depth attachments) resolves at `vkCmdEndRenderPass`; `vkCmdResolveImage` performs the same full-image colour resolve. Every 1× colour texel is the exact per-field average `round((s0+...+sN-1)/N)` in the stored format: RGBA8/sRGB8_ALPHA8 average each stored 8-bit channel byte (sRGB stays encoded), RGB10A2 its 10:10:10:2 fields, RGBA16 its four 16-bit fields. `vkCreateRenderPass2` with `VkSubpassDescriptionDepthStencilResolve` resolves depth/stencil into a 1× matching-format attachment (depth SAMPLE_ZERO/AVERAGE/MIN/MAX on the 24-bit depth quantization, stencil SAMPLE_ZERO/MIN/MAX on 8-bit storage; stencil AVERAGE is rejected); dynamic rendering supports D32 depth resolve via `resolveMode`/`resolveImageView`. Uncovered samples keep the clear/load value |
-| Validation | Colour/depth sample counts must match; colour and depth/stencil resolves require 4×/8× attachments; RGBA16 is target 0 only; resolve attachments must be 1× matching format/extent and bound; framebuffer views must match the render-pass samples; fractional `minSampleShading`, alpha-to-coverage, unsupported resolve modes, mismatched/bad resolve attachments, stencil on D24/D32_SFLOAT or MSAA derivatives are rejected loudly |
+| Validation | Colour/depth sample counts must match; colour and depth/stencil resolves require 4×/8× attachments; RGBA16 is target 0 only; resolve attachments must be 1× matching format/extent and bound; framebuffer views must match the render-pass samples; `minSampleShading <= 0`/`> 1`/NaN/infinity, derivatives of centroid inputs, alpha-to-coverage/one, unsupported resolve modes, mismatched/bad resolve attachments, stencil on D24/D32_SFLOAT or MSAA derivatives are rejected loudly |
 
 The 1× path is unchanged (one fragment per covered pixel centre, no resolve).
-Limits: no 2×, no fractional `minSampleShading`/centroid interpolation, no
-alpha-to-coverage, no multisampled sampling or copies, no MSAA derivatives,
+Limits: no 2×, fractional shading and centroid use the deterministic
+lowest-covered-sample subset/position rather than arbitrary subsets or an
+averaged centroid, no alpha-to-coverage, no multisampled sampling or copies,
+no MSAA derivatives and no centroid-input derivatives,
 no RGBA16 secondary MRT target, no dynamic colour/stencil resolve, and
 depth/stencil resolve is bounded to the render-pass depth/stencil resolve
 attachment path and dynamic D32 depth resolve described above (core Vulkan has
@@ -713,13 +720,13 @@ VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
 ```
 
 ```
-msaa: caps: colour/depth 4x+8x advertised, sampleRateShading true (minSampleShading=1.0)
+msaa: caps: colour/depth 4x+8x advertised, sampleRateShading true (minSampleShading in (0,1])
 msaa: edge: interior=2048 exterior=1984 partial=64, pixel(32,32) samples=G,0,G,0 resolve=(0,128,0,255)
 msaa: 1x comparison: green=2048 intermediate=0
 msaa: 8x edge: resolved=(128,128,0,255), near samples 1,3,4,5; interior 31 green, 33 red
 msaa: depth-resolve: edge depth samples = 0.250,0.750,0.250,0.750; resolved = 128,128,0; interior near=0.25 far=0.75
 msaa: explicit vkCmdResolveImage matches the resolve attachment (16384 bytes)
-msaa: validation: 2x/16x, 4x/8x sampled/transfer, sample mismatch and fractional sample shading rejected loudly
+msaa: validation: 2x/16x, 4x/8x sampled/transfer, sample mismatch and out-of-range minSampleShading rejected; fractional accepted
 test_msaa: PASS
 
 msaa_triangle: 256x256 flat triangle, 1x vs 4x resolve attachment

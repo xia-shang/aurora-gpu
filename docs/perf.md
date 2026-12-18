@@ -511,13 +511,19 @@ controls:
 | `0x051c` | `RASTER_PRIMKIND` | RW | 0 triangle, 1 point, 2 line record coverage/interpolation |
 | `0x0520` | `RASTER_POINTSIZE` | RW | 16.16 point square side, 1.0..64.0 in 1/16 steps |
 | `0x0524` | `RASTER_LINEWIDTH` | RW | 16.16 wide-line width, 1.0..8.0 in 1/16 steps (width 1.0 keeps diamond-exit) |
-| `0x0528` | `RASTER_SAMPLE_SHADING` | RW | bit0: per-sample shading at 4×/8× MSAA (one fragment record per covered sample; 1×/other counts fault 2) |
+| `0x0528` | `RASTER_SAMPLE_SHADING` | RW | bit0: per-sample shading at 4×/8× MSAA (one fragment record per covered/selected sample; 1×/other counts fault 2) |
+| `0x052c` | `RASTER_SHADED_SAMPLES` | RW | 4-bit count of covered samples shaded per pixel under sample shading (0 = all; 1..samples valid; > samples or non-zero without `RASTER_SAMPLE_SHADING` faults 2) |
 
-All four are draw configuration, not counters, and are reset by the next
-job's `RASTER_START` programming; they do not appear in `PERF_CTL.clear`.
-`RASTER_SAMPLE_SHADING` (`0x0528`) sits in the free slot after `RASTER_LINEWIDTH`
-and does not overlap the `0x14e0..0x16ac` counter/state tail. The sample
-mask is still the ROP's `ROP_SAMPLE_MASK` (`0x043c`).
+`RASTER_INTERP` (`0x0510`) bits 4/5 select centroid interpolation for the two
+RTL-interpolated varying blocks (first/lowest-id covered sample; sample
+shading overrides centroid with the shaded sample position); centroid with
+derivatives, or centroid without the corresponding interpolation block,
+faults 2. All six registers are draw configuration, not counters, and are
+reset by the next job's `RASTER_START` programming; they do not appear in
+`PERF_CTL.clear`. `RASTER_SAMPLE_SHADING` (`0x0528`) and
+`RASTER_SHADED_SAMPLES` (`0x052c`) sit in the free slots after
+`RASTER_LINEWIDTH` and do not overlap the `0x14e0..0x16ac` counter/state
+tail. The sample mask is still the ROP's `ROP_SAMPLE_MASK` (`0x043c`).
 
 ### 3.5 ROP v2 window (`ROP_BASE = 0x0400`, G6.4)
 

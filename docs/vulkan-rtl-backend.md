@@ -181,9 +181,9 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 | Vertex shader | **RTL** | AISA kernel via `L`; `GRAPHICS_IN/OUT_BASE` + `STRIDE` |
 | Primitive assembly (lists/strips/fans), optional UINT16/UINT32 index fetch, primitive restart for indexed strips/fans, near/far + guard-band clip, culling, perspective divide, viewport transform, provoking vertex | **RTL** | `PrimitiveAssembler`, driven by the `A` script command (G6.1/G6.1b/G6.1c); indexed draws fetch indices in the assembler |
 | Rasterization (coverage) | **RTL** | `A`/`R`; 128-byte triangle/point/line records → 64-byte fragment records (128 bytes at 4×/8×), scanned as 2×2 pixel quads with a partial-quad mask at box/viewport edges. Lines: width 1 diamond-exit, widths 1..8/16-step fixed-point butt-capped rectangle |
-| MSAA (G6.5) | **RTL** | fixed-pattern 4×/8× sample coverage in the 2×2 scan; one fragment per covered pixel with a 4-/8-bit coverage mask and four/eight per-sample depths in the second 64-byte line. With `RASTER_SAMPLE_SHADING=1` (`sampleShadingEnable`, `minSampleShading=1.0`) one fragment record is emitted per covered sample: depth and smooth/noperspective varyings are evaluated at the sample position, coverage is the single sample bit, and side-record words 25/26 carry the sample id and full pixel coverage for `gl_SampleID`/`gl_SampleMaskIn` |
+| MSAA (G6.5) | **RTL** | fixed-pattern 4×/8× sample coverage in the 2×2 scan; one fragment per covered pixel with a 4-/8-bit coverage mask and four/eight per-sample depths in the second 64-byte line. With `RASTER_SAMPLE_SHADING=1` (`sampleShadingEnable`) the rasterizer shades the lowest `N = max(1, ceil(minSampleShading * samples))` covered sample ids (or all with `N=0`): depth and smooth/noperspective/centroid varyings are evaluated at each selected sample position, coverage is that sample's bit, the lowest selected sample's record also owns the remaining unshaded covered samples (replicated colour/depth), and side-record words 25/26 carry the selected sample id and full pixel coverage for `gl_SampleID`/`gl_SampleMaskIn`. `RASTER_SHADED_SAMPLES` (`0x052c`) selects `N` (1..samples; 0 = all); `RASTER_INTERP` bits 4/5 select centroid interpolation for the two RTL varying blocks (first covered sample) |
 | Derivatives (G6.2d/G6.6f) | **RTL** | `ddx`/`ddy` for both interpolated varying blocks in a second 64-byte line (words 16..31), as forward differences to the helper-extrapolated `(x+1, y)`/`(x, y+1)` pixel centres; the fragment shader reads them through the staging derivative area. G6.6f reserves this area for `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod` even when the shader never spells out `dFdx`, lowers the sample to `TEX.GRAD` and lets the TMU select the mip |
-| Varying interpolation | **RTL** (up to two non-flat locations) | the assembler carries four signed Q8.24 attributes per vertex (plus a second block in the 192-byte record); the rasterizer emits perspective-correct 1/w (fragment word 5), RTL-interpolated depth (word 2) and two blocks (words 8..11 and 12..15). Each block is smooth or noperspective per the pipeline metadata; flat inputs still use the provoking payload, and any further location remains host-side in this bounded slice |
+| Varying interpolation | **RTL** (up to two non-flat locations) | the assembler carries four signed Q8.24 attributes per vertex (plus a second block in the 192-byte record); the rasterizer emits perspective-correct 1/w (fragment word 5), RTL-interpolated depth (word 2) and two blocks (words 8..11 and 12..15). Each block is smooth, noperspective or centroid (centroid evaluates at the lowest-id covered sample when MSAA is active, overridden by the shaded sample position under sample shading) per the pipeline metadata; flat inputs still use the provoking payload, and any further location remains host-side in this bounded slice with the same centroid/sample-position rule |
 | Scissor | **RTL** | `RASTER_SCISSOR_*` (`0x0500..0x050c`); signed offset + non-negative extent (G6.2) |
 | Fragment shader | **RTL** | AISA kernel via `L`; canonical fragment input staging, including an optional 16-byte sample-builtins block (`gl_SampleID`, `gl_SamplePosition`, `gl_SampleMaskIn`) and a sample-mask output slot for `gl_SampleMask` when the shader uses them |
 | Early-Z + Hi-Z (G6.3/G6.3b) | **RTL** | before the fragment-shader pass the ICD runs an `O` job with `earlyZ=1` and (by default) `hizEnable=1`: the ROP rebuilds a job-local 8×8 tile min/max table from the current depth attachment, conservatively rejects whole tiles for monotone LESS/LEQUAL/GREATER/GEQUAL, then per-fragment-tests uncertain tiles and compacts survivors in place. The FS launches only `ceil(shaded/32)` workgroups. 1× depth path, no stencil/clear; the normal `O` still writes colour/depth (late-Z policy) |
@@ -215,10 +215,18 @@ quad scan evaluates the fixed sample positions and raises a pixel's quad bit
 when any sample is covered; the fragment record grows to 128 bytes, whose
 second line carries the 4- or 8-bit coverage mask and the four/eight
 per-sample depths.  With `RASTER_SAMPLE_SHADING = 1` (4×/8× only; other
-sample counts fault 2) the scan emits one record per covered sample, evaluating
-depth and smooth/noperspective varying interpolation at that sample position;
-side-record word 25 is the sample id and word 26 is the full pixel coverage,
-while the coverage word is just that sample's bit.  The ROP tests and writes
+sample counts fault 2) the scan emits one record per selected covered sample
+(`N = max(1, ceil(minSampleShading * samples))`, selected as the lowest covered
+sample ids; `RASTER_SHADED_SAMPLES = 0` selects all), evaluating depth and
+smooth/noperspective/centroid varying interpolation at that sample position;
+side-record word 25 is the selected sample id and word 26 is the full pixel
+coverage. For fractional shading the lowest selected sample's record also
+carries the unshaded covered samples' bits in its coverage word and replicates
+its depth/result to them, so every covered sample is updated and the shader
+runs only N times per pixel. `RASTER_INTERP` bits 4/5 evaluate a centroid
+varying block at the first (lowest-id) covered sample for non-sample-shaded
+MSAA (sample shading uses the selected sample position); centroid without the
+matching block or with derivatives faults 2.  The ROP tests and writes
 depth per sample, writes the per-sample colour in the target format (RGBA8,
 RGB10A2, sRGB8_ALPHA8, or 64-bit RGBA16), and resolves N×→1× with the exact
 per-format average.  With
@@ -256,7 +264,7 @@ pass 2  L <EXIT> 1 1 <const> 0
           [<scissor x> <scissor y> <scissor w> <scissor h>
            [<attribute byte offset> [<second attribute offset>
             <interp mode> [<samples> [<derivative flag>
-             [<sample-shading flag>]]]]]]
+             [<sample-shading flag> [<shaded-sample count>]]]]]]]
           [K <prim kind> <point size 16.16> [<line width 16.16>]]
           [P <topology> <prim count> <indexed> <index base> <index format>
              <first index> <vertex offset> <vertex base index> [<restart>]]
@@ -272,18 +280,25 @@ pass 4  L <EXIT> 1 1 <const> 0
            depth-bounds-enable bounds-min bounds-max depth-bias hiz-enable]
 ```
 
-`<samples>` is 1 (default), 4 or 8.  At 4×/8× the rasterizer consumes the
-same triangle records and emits 128-byte fragment records (the A20 record plus
-the MSAA side line).  Without sample shading the fragment shader still runs
-once per pixel; with `<sample-shading flag>` (or `RASTER_SAMPLE_SHADING = 1`)
-the rasterizer emits one record per covered sample and the fragment shader
-runs once per covered sample (sample-level workgroup count and ROP writes).
+`<samples>` is 1 (default), 4 or 8.  `<interp mode>` bit0/bit1 select
+noperspective for the two varying blocks, bit2/bit3 centroid (first covered
+sample, MSAA non-sample shading).  At 4×/8× the rasterizer consumes the same
+triangle records and emits 128-byte fragment records (the A20 record plus the
+MSAA side line).  Without sample shading the fragment shader still runs once
+per pixel; with `<sample-shading flag>` (or `RASTER_SAMPLE_SHADING = 1`) the
+rasterizer emits one record per selected covered sample and the fragment
+shader runs once per selected sample (sample-level workgroup count and ROP
+writes). The optional `<shaded-sample count>` (0 = all, 1..samples) selects
+the lowest N covered sample ids and replicates the first selected sample to
+the remaining covered samples.
 The ROP uses an N×4-byte-per-pixel depth array, N×4 or N×8-byte-per-pixel
 colour arrays depending on the target format (RGBA16 is 8 bytes/sample), and
 optional 1× colour/depth/stencil resolve outputs.  Unsupported sample counts
 fault instead of falling back to 1×. `<derivative flag>` (G6.2d) is 1 to append the derivative line; it is
 only valid with `<samples> = 1` and requires interpolation mode. The optional
-sample-shading flag is valid only with `<samples> = 4` or `8`; 1× or a
+sample-shading flag is valid only with `<samples> = 4` or `8`; a non-zero
+shaded-sample count without sample shading, a count above `<samples>`, centroid
+with derivatives or without its interpolation block, 1× sample shading or a
 derivative/sample-shading combination faults 2.
 
 **Early-Z (G6.3).**  For the supported 1× depth path the ICD inserts one extra
@@ -594,7 +609,7 @@ against the host double path.
 | device memory not fitting 256 MiB | `VK_ERROR_DEVICE_LOST` naming the allocation count |
 | more than 2^20 fragments | RTL rasterizer fault 1 → `VK_ERROR_DEVICE_LOST` |
 | derivative of a flat input, a third varying location, a non-input expression, or any derivative with 4×/8× MSAA | `VK_ERROR_FEATURE_NOT_PRESENT` (front-end/ICD) naming the location/feature; raw RTL jobs fault 2 |
-| fractional/other `minSampleShading` (sample shading only supports exactly 1.0), alpha-to-coverage, alpha-to-one, sample shading with an empty mask / non-D32 depth / unsupported colour format or usage, or unsupported MSAA resolve modes/attachments | `VK_ERROR_FEATURE_NOT_PRESENT`/`VK_ERROR_FORMAT_NOT_SUPPORTED` at image/render-pass/pipeline/draw validation; raw 1× sample-shading raster jobs fault 2 |
+| `minSampleShading <= 0`/`> 1`/NaN/infinity, derivative of a centroid-qualified input, centroid without its interpolation block or with derivatives (raw), alpha-to-coverage, alpha-to-one, sample shading with an empty mask / non-D32 depth / unsupported colour format or usage, or unsupported MSAA resolve modes/attachments | `VK_ERROR_FEATURE_NOT_PRESENT` at image/render-pass/pipeline/draw validation; raw 1× sample-shading, invalid shaded-sample count or centroid/derivative configuration faults 2 |
 
 `AURORA_VK_BACKEND=ref` remains the only path for anything outside the subset
 (including framebuffers larger than 128×128).  Nothing re-renders a rejected
@@ -769,9 +784,10 @@ have a 3600 s timeout.
   RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 (RGBA16 attachment 0 only) with a shared
   D24/D24S8/D32/D32S8 depth/stencil attachment, per-target blend/mask,
   per-attachment resolves, per-sample 8-bit stencil and ROP fast clear of
-  colour/depth/stencil are supported; sample-rate shading is bounded to
-  `minSampleShading = 1.0` (no fractional/centroid shading), and
-  `gl_FragCoord` stays at the pixel centre. D24S8 packs per-sample words,
+  colour/depth/stencil are supported; sample-rate shading supports fractional
+  `minSampleShading` in `(0, 1]` (lowest N covered sample ids shaded,
+  replicated to the remaining covered samples), `Centroid`/`Sample` input
+  qualifiers and `gl_FragCoord` stays at the pixel centre. D24S8 packs per-sample words,
   D32S8 uses a separate N-byte-per-pixel stencil array at `stencilBase`
   (the ICD stages it into and out of the linear image), and D32S8 sample
   depths are quantised through the RTL rasterizer's 24-bit depth domain before
@@ -852,13 +868,17 @@ have a 3600 s timeout.
   G6.5 adds fixed-pattern 4×/8× MSAA on this path: the quad scan evaluates
   the four or eight sample positions, the ROP tests/writes depth and colour
   per sample, and resolves exactly into the render-pass resolve attachment.
-  Sample-rate shading with `minSampleShading = 1.0` emits one record per
-  covered sample (sample id/position/mask builtins; smooth and noperspective
-  interpolation and depth evaluated at the sample position), one FS
-  invocation per sample, and per-sample ROP depth/colour updates. Fractional
-  `minSampleShading` and centroid shading remain rejected; bounded derivatives
-  (G6.2d) are implemented, and wiring them into implicit texture LOD is the
-  next raster slice.
+  Sample-rate shading with `minSampleShading` in `(0, 1]` shades the lowest
+  `max(1, ceil(minSampleShading * samples))` covered sample ids per pixel
+  (sample id/position/mask builtins; smooth, noperspective or centroid
+  interpolation and depth evaluated at each selected sample position), one FS
+  invocation per selected sample, replication of the first selected sample to
+  the remaining covered samples, and per-sample ROP depth/colour updates.
+  Centroid inputs evaluate at the first covered sample for non-sample-shaded
+  MSAA; centroid with derivatives, centroid without its interpolation block,
+  and invalid shaded-sample counts fault 2. Bounded derivatives (G6.2d) are
+  implemented, and wiring them into implicit texture LOD is the next raster
+  slice.
 - Depth is quantised to 24 bits; a depth-writing draw rewrites the whole
   `D32_SFLOAT` attachment from the 24-bit buffer (`q / 16777215`).
 - The colour write mask, top-left/scissor coverage, first varying
@@ -1509,7 +1529,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops (1× and 4×/8× MSAA); static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/stencil/colour, MSAA fast clear and per-attachment exact resolves, sample-rate shading at `minSampleShading = 1.0` with `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask`, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 mixed-format colour targets (RGBA16 attachment 0 only) + shared D24/D24S8/D32/D32S8 depth through render passes and dynamic rendering, bounded depth/stencil resolve attachments/dynamic D32 depth resolve, and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded major-axis derivative-ratio 1/2/4-tap anisotropy for `TEX.GRAD` (fixed U-axis for `TEX`/`TXL`) at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results; bounded 2D arrays (up to 64 layers, layer-major mip ladders, additive `ra+7` layer operand, deterministic code-3 out-of-range layer faults) and cube/cube-array images (6 faces per cube up to 60 face layers, face-local filtering without seamless cross-face taps, explicit-Lod0 shadow compare, cube-array layer = face + cubeIndex*6) run through the same TMU. No MSAA derivatives or full rotated elliptical anisotropy (equal-length diagonal derivatives select one tap); derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. Fractional/centroid sample shading is rejected; `gl_FragCoord` remains the pixel centre. No dynamic-render colour resolve/stencil/combined depth-stencil, MRT with an RGBA16 secondary target, partial per-attachment render-pass resolves (use vkCmdResolveImage per attachment), MSAA derivatives, full rotated elliptical anisotropy, 3D/multisample arrays and cube-array attachments/storage; seamless cross-face cube filtering, ASTC HDR/3-4-partition/other footprints, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops (1× and 4×/8× MSAA); static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective/centroid interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/stencil/colour, MSAA fast clear and per-attachment exact resolves, fractional sample-rate shading with `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask` and `Sample`/`Centroid` input qualifiers (centroid at the lowest covered sample; lowest N covered samples shaded and replicated), 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 mixed-format colour targets (RGBA16 attachment 0 only) + shared D24/D24S8/D32/D32S8 depth through render passes and dynamic rendering, bounded depth/stencil resolve attachments/dynamic D32 depth resolve, and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded major-axis derivative-ratio 1/2/4-tap anisotropy for `TEX.GRAD` (fixed U-axis for `TEX`/`TXL`) at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results; bounded 2D arrays (up to 64 layers, layer-major mip ladders, additive `ra+7` layer operand, deterministic code-3 out-of-range layer faults) and cube/cube-array images (6 faces per cube up to 60 face layers, face-local filtering without seamless cross-face taps, explicit-Lod0 shadow compare, cube-array layer = face + cubeIndex*6) run through the same TMU. No MSAA derivatives or full rotated elliptical anisotropy (equal-length diagonal derivatives select one tap); derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. Centroid with derivatives and MSAA derivatives are rejected; `gl_FragCoord` remains the pixel centre. No dynamic-render colour resolve/stencil/combined depth-stencil, MRT with an RGBA16 secondary target, partial per-attachment render-pass resolves (use vkCmdResolveImage per attachment), MSAA derivatives, full rotated elliptical anisotropy, 3D/multisample arrays and cube-array attachments/storage; seamless cross-face cube filtering, ASTC HDR/3-4-partition/other footprints, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
 | Indirect commands | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect` and the bounded `vkCmdDraw*IndirectCount` forms read the argument block from the UMA image on the host at submit time (the RTL CP has no indirect fetch); the existing direct draw/dispatch path then runs in the model. `maxDrawIndirectCount = 64`; instancing supports `instanceCount` 1..64 and any 32-bit `firstInstance` whose range does not overflow. |
 | Dispatch shape | Bounded 2-D/3-D: grid axes 1..65535 with total workgroups 1..2^32-1 in x-fastest order; blocks axes 1..128 with total ≤128 threads. Legacy 1-D `GRID`/`BLOCK` registers remain totals; the per-axis `GRID_X..BLOCK_Z` window `0x1664..0x1678` carries 2-D/3-D. Zero axes, over-limit axes and total-count overflow are rejected loudly. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes) with each axis ≤128.  Larger blocks are rejected because the RTL would silently drop the extra threads. |
