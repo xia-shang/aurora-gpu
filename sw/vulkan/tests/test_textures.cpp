@@ -17,6 +17,7 @@
 #include "../src/backend/bc_decode.h"
 #include "../../../tests/astc_test_blocks.h"
 #include "../src/backend/srgb_lut.h"
+#include "../include/aurora/backend.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2745,9 +2746,11 @@ bool test_astc(Ctx& ctx, const char* out_path) {
 bool create_image_array(Ctx& ctx, Image* out, uint32_t w, uint32_t h,
                         uint32_t mips, uint32_t layers, VkFormat format,
                         VkImageUsageFlags usage, VkImageViewType view_type,
-                        uint32_t base_layer, uint32_t layer_count) {
+                        uint32_t base_layer, uint32_t layer_count,
+                        VkImageCreateFlags flags = 0) {
     VkImageCreateInfo ii{};
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.flags = flags;
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = format;
     ii.extent = {w, h, 1};
@@ -3354,7 +3357,8 @@ bool test_array(Ctx& ctx, const char* out_path) {
         const VkImageType k2D = VK_IMAGE_TYPE_2D;
         const VkImageUsageFlags base_usage =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        expect_image_fail("cube create flag", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
+        expect_image_fail("cube flag with 5 layers", k2D, 5,
+                          VK_SAMPLE_COUNT_1_BIT,
                           VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
                           VK_FORMAT_R8G8B8A8_UNORM);
         expect_image_fail("3D image type", VK_IMAGE_TYPE_3D, 1,
@@ -3495,6 +3499,758 @@ bool test_array(Ctx& ctx, const char* out_path) {
     return ok;
 }
 
+
+// ---------------------------------------------------------------------------
+// G6.6k: bounded cube / cube-array texture Vulkan test (host RefBackend + RTL).
+// ---------------------------------------------------------------------------
+bool test_cube(Ctx& ctx, const char* out_path) {
+    constexpr uint32_t kSize = 16;
+    constexpr uint32_t kTexDim = 8;
+    constexpr uint32_t kMips = 3;
+    constexpr uint32_t kCubeLayers = 6;
+    constexpr uint32_t kArrayLayers = 12;
+    const VkImageUsageFlags cube_usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.phys, &props);
+    EXPECT(props.limits.maxImageDimensionCube == 4096,
+           "maxImageDimensionCube advertises the 4096 cube limit");
+    EXPECT(props.limits.maxImageArrayLayers == 64,
+           "maxImageArrayLayers remains the bounded 64-layer limit");
+    VkImageFormatProperties ifp{};
+    const VkResult cube_query = vkGetPhysicalDeviceImageFormatProperties(
+        ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_LINEAR, cube_usage,
+        VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ifp);
+    EXPECT(cube_query == VK_SUCCESS && ifp.maxArrayLayers == 60,
+           "cube format properties advertise 60 face layers");
+    const VkResult cube_attach_query =
+        vkGetPhysicalDeviceImageFormatProperties(
+            ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ifp);
+    EXPECT(cube_attach_query != VK_SUCCESS,
+           "cube format properties reject colour-attachment usage");
+
+    auto cube_pixel = [](uint32_t layer, uint32_t mip, uint32_t x, uint32_t y,
+                         uint32_t c) -> uint8_t {
+        const uint32_t v = 17u + layer * 29u + mip * 11u + x * 7u + y * 5u +
+                           c * 47u;
+        return static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto mip_dim = [](uint32_t mip) {
+        return std::max(1u, kTexDim >> mip);
+    };
+    uint64_t layer_size = 0;
+    for (uint32_t m = 0; m < kMips; ++m)
+        layer_size += static_cast<uint64_t>(mip_dim(m)) * mip_dim(m) * 4;
+    auto mip_off_bytes = [&](uint32_t m) {
+        uint64_t off = 0;
+        for (uint32_t j = 0; j < m; ++j)
+            off += static_cast<uint64_t>(mip_dim(j)) * mip_dim(j) * 4;
+        return off;
+    };
+
+    auto submit_cb = [&](const char* what) -> bool {
+        VkResult er = vkEndCommandBuffer(ctx.cb);
+        if (er != VK_SUCCESS) {
+            EXPECT(false, what);
+            return false;
+        }
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        const VkResult r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) {
+            EXPECT(false, what);
+            return false;
+        }
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+        return true;
+    };
+
+    Image cube{}, carray{};
+    bool ok = create_image_array(ctx, &cube, kTexDim, kTexDim, kMips,
+                                 kCubeLayers, VK_FORMAT_R8G8B8A8_UNORM,
+                                 cube_usage, VK_IMAGE_VIEW_TYPE_CUBE, 0,
+                                 kCubeLayers, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+    ok = ok && create_image_array(ctx, &carray, kTexDim, kTexDim, kMips,
+                                  kArrayLayers, VK_FORMAT_R8G8B8A8_UNORM,
+                                  cube_usage, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+                                  0, kArrayLayers,
+                                  VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+    if (!ok) return false;
+
+    // Layer-major face layout matches the 2D-array contract (each face has a
+    // complete packed mip ladder at layer * layer_size).
+    bool layout_ok = true;
+    for (uint32_t l = 0; l < kArrayLayers; ++l) {
+        for (uint32_t m = 0; m < kMips; ++m) {
+            VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, m, l};
+            VkSubresourceLayout lay{};
+            vkGetImageSubresourceLayout(ctx.device, carray.image, &sub, &lay);
+            const uint32_t w = mip_dim(m);
+            if (lay.offset != l * layer_size + mip_off_bytes(m) ||
+                lay.rowPitch != static_cast<uint64_t>(w) * 4 ||
+                lay.size != static_cast<uint64_t>(w) * w * 4 ||
+                lay.arrayPitch != layer_size ||
+                lay.depthPitch != layer_size)
+                layout_ok = false;
+        }
+    }
+    EXPECT(layout_ok, "cube/cube-array subresource layout is layer-major");
+    if (layout_ok)
+        std::printf("ok   cube image layout: %u faces x %u mips, layer stride "
+                    "%llu bytes\n", kArrayLayers, kMips,
+                    static_cast<unsigned long long>(layer_size));
+
+    auto upload_layers = [&](Image& img, uint32_t layers) -> bool {
+        std::vector<uint8_t> staging;
+        std::vector<uint64_t> offsets(kMips, 0);
+        for (uint32_t m = 0; m < kMips; ++m) {
+            const uint32_t w = mip_dim(m);
+            offsets[m] = staging.size();
+            for (uint32_t l = 0; l < layers; ++l)
+                for (uint32_t y = 0; y < w; ++y)
+                    for (uint32_t x = 0; x < w; ++x)
+                        for (uint32_t c = 0; c < 4; ++c)
+                            staging.push_back(cube_pixel(l, m, x, y, c));
+        }
+        VkDeviceMemory sm = VK_NULL_HANDLE;
+        VkBuffer sb = make_buffer(ctx, staging.size(),
+                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+        if (!sb) return false;
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0, &map));
+        std::memcpy(map, staging.data(), staging.size());
+        vkUnmapMemory(ctx.device, sm);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        for (uint32_t m = 0; m < kMips; ++m) {
+            const uint32_t w = mip_dim(m);
+            VkBufferImageCopy r{};
+            r.bufferOffset = offsets[m];
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
+            r.imageExtent = {w, w, 1};
+            vkCmdCopyBufferToImage(ctx.cb, sb, img.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        }
+        VkImageMemoryBarrier bar{};
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT |
+                            VK_ACCESS_SHADER_READ_BIT;
+        bar.image = img.image;
+        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0,
+                                layers};
+        vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &bar);
+        const bool submitted = submit_cb("cube upload submit");
+        destroy_buffer(ctx, sb, sm);
+        return submitted;
+    };
+    ok = ok && upload_layers(cube, kCubeLayers);
+    ok = ok && upload_layers(carray, kArrayLayers);
+
+    auto readback_layers = [&](Image& img, uint32_t base, uint32_t layers,
+                               uint32_t mip, uint32_t mip_count) -> bool {
+        const uint32_t w = mip_dim(mip);
+        const uint64_t bytes = static_cast<uint64_t>(layers) * w * w * 4;
+        VkDeviceMemory rm = VK_NULL_HANDLE;
+        VkBuffer rb = make_buffer(ctx, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  &rm);
+        if (!rb) return false;
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, base, layers};
+        r.imageExtent = {w, w, 1};
+        vkCmdCopyImageToBuffer(ctx.cb, img.image, VK_IMAGE_LAYOUT_GENERAL, rb,
+                               1, &r);
+        const bool submitted = submit_cb("cube readback submit");
+        bool exact = submitted;
+        if (exact) {
+            void* map = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0, &map));
+            const uint8_t* got = static_cast<const uint8_t*>(map);
+            size_t off = 0;
+            for (uint32_t l = 0; l < layers && exact; ++l)
+                for (uint32_t y = 0; y < w && exact; ++y)
+                    for (uint32_t x = 0; x < w && exact; ++x)
+                        for (uint32_t c = 0; c < 4; ++c)
+                            if (got[off++] !=
+                                cube_pixel(base + l, mip, x, y, c))
+                                exact = false;
+            vkUnmapMemory(ctx.device, rm);
+        }
+        destroy_buffer(ctx, rb, rm);
+        (void)mip_count;
+        return exact;
+    };
+    bool read_ok = readback_layers(cube, 0, kCubeLayers, 0, kMips);
+    EXPECT(read_ok, "cube transfer readback matches upload (6 faces)");
+    if (read_ok)
+        std::printf("ok   cube transfer readback: %u faces x %llu bytes "
+                    "exact\n", kCubeLayers,
+                    static_cast<unsigned long long>(layer_size));
+    bool array_read_ok = readback_layers(carray, 6, kCubeLayers, 0, kMips);
+    EXPECT(array_read_ok,
+           "cube array subset readback matches baseArrayLayer=6");
+    if (array_read_ok)
+        std::printf("ok   cube array transfer/readback: baseArrayLayer=6 "
+                    "layerCount=6 exact\n");
+    ok = ok && read_ok && array_read_ok;
+
+    // Positive view matrix: 2D face, 2D_ARRAY, subset CUBE/CUBE_ARRAY.
+    auto make_view = [&](Image& img, VkImageViewType vt, uint32_t base,
+                         uint32_t count, uint32_t levels,
+                         VkImageView* out) -> VkResult {
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = img.image;
+        vi.viewType = vt;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, base,
+                               count};
+        return vkCreateImageView(ctx.device, &vi, nullptr, out);
+    };
+    {
+        VkImageView face_view = VK_NULL_HANDLE, arr_view = VK_NULL_HANDLE;
+        VkImageView sub_cube_array = VK_NULL_HANDLE, sub_cube = VK_NULL_HANDLE;
+        VkResult r1 = make_view(cube, VK_IMAGE_VIEW_TYPE_2D, 3, 1, kMips,
+                                &face_view);
+        VkResult r2 = make_view(cube, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0,
+                                kCubeLayers, kMips, &arr_view);
+        VkResult r3 = make_view(carray, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 6,
+                                kCubeLayers, kMips, &sub_cube_array);
+        VkResult r4 = make_view(carray, VK_IMAGE_VIEW_TYPE_CUBE, 6,
+                                kCubeLayers, kMips, &sub_cube);
+        EXPECT(r1 == VK_SUCCESS && r2 == VK_SUCCESS &&
+                   r3 == VK_SUCCESS && r4 == VK_SUCCESS,
+               "2D face, 2D_ARRAY, subset CUBE/CUBE_ARRAY views accepted");
+        if (r1 == VK_SUCCESS && r2 == VK_SUCCESS && r3 == VK_SUCCESS &&
+            r4 == VK_SUCCESS)
+            std::printf("ok   cube views: 2D face, 2D_ARRAY, subset CUBE_ARRAY "
+                        "and CUBE accepted\n");
+        if (face_view) vkDestroyImageView(ctx.device, face_view, nullptr);
+        if (arr_view) vkDestroyImageView(ctx.device, arr_view, nullptr);
+        if (sub_cube_array)
+            vkDestroyImageView(ctx.device, sub_cube_array, nullptr);
+        if (sub_cube) vkDestroyImageView(ctx.device, sub_cube, nullptr);
+    }
+
+    // ---- graphics sampling: six-face direction field and cube array ------
+    VkRenderPass rp = VK_NULL_HANDLE;
+    Image target{};
+    ok = ok && create_render_pass(ctx, &rp);
+    ok = ok && create_image_format(ctx, &target, kSize, kSize,
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    ok = ok && create_framebuffer(ctx, rp, target, &fb, kSize);
+    Pipeline p_cube{}, p_array{}, p_lod{}, p_shadow{}, p_2d{};
+    ok = ok && create_texture_pipeline(ctx, rp, "cube_sample", &p_cube, kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "cube_array_sample",
+                                       &p_array, kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "cube_lod", &p_lod, kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "cube_shadow", &p_shadow,
+                                       kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "texture_sample", &p_2d,
+                                       kSize);
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof kQuad, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                              &vb_mem);
+    ok = ok && vb != VK_NULL_HANDLE;
+    if (ok) {
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &map));
+        std::memcpy(map, kQuad, sizeof kQuad);
+        vkUnmapMemory(ctx.device, vb_mem);
+    }
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    VkBuffer rb = make_buffer(ctx, kSize * kSize * 4ull,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    ok = ok && rb != VK_NULL_HANDLE;
+    if (!ok) return false;
+
+    auto cpu_cube_sample = [&](uint32_t cube_idx, float u, float v, bool linear,
+                               uint8_t out[4]) {
+        const float dx = u * 8.0f - 4.0f;
+        const float dy = v * 8.0f - 4.0f;
+        const float dz = (9.0f - u * 8.0f) - v * 8.0f;
+        uint32_t xb = 0, yb = 0, zb = 0;
+        std::memcpy(&xb, &dx, 4);
+        std::memcpy(&yb, &dy, 4);
+        std::memcpy(&zb, &dz, 4);
+        aurora::abi::TextureCubeCoord cc{};
+        if (!aurora::abi::texture_cube_map(xb, yb, zb, &cc)) {
+            out[0] = out[1] = out[2] = out[3] = 0;
+            return;
+        }
+        const uint32_t layer = cc.face + cube_idx * 6u;
+        const uint32_t w = mip_dim(0);
+        auto clamp_i = [](int64_t i, uint32_t n) -> uint32_t {
+            if (i < 0) i = 0;
+            if (static_cast<uint64_t>(i) >= n) i = static_cast<int64_t>(n) - 1;
+            return static_cast<uint32_t>(i);
+        };
+        const int64_t sx = static_cast<int64_t>(cc.s_q16) * w;
+        const int64_t sy = static_cast<int64_t>(cc.t_q16) * w;
+        if (!linear) {
+            const uint32_t x = clamp_i(sx >> 16, w);
+            const uint32_t y = clamp_i(sy >> 16, w);
+            for (uint32_t c = 0; c < 4; ++c)
+                out[c] = cube_pixel(layer, 0, x, y, c);
+            return;
+        }
+        const int64_t fxs = sx - 32768;
+        const int64_t fys = sy - 32768;
+        const int64_t x0 = fxs >> 16;
+        const int64_t y0 = fys >> 16;
+        const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
+        const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
+        const uint32_t ix0 = clamp_i(x0, w), ix1 = clamp_i(x0 + 1, w);
+        const uint32_t iy0 = clamp_i(y0, w), iy1 = clamp_i(y0 + 1, w);
+        const uint32_t invx = 65536u - tx, invy = 65536u - ty;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint64_t h0 =
+                static_cast<uint64_t>(cube_pixel(layer, 0, ix0, iy0, c)) *
+                    invx +
+                static_cast<uint64_t>(cube_pixel(layer, 0, ix1, iy0, c)) * tx;
+            const uint64_t h1 =
+                static_cast<uint64_t>(cube_pixel(layer, 0, ix0, iy1, c)) *
+                    invx +
+                static_cast<uint64_t>(cube_pixel(layer, 0, ix1, iy1, c)) * tx;
+            const uint64_t val = h0 * invy + h1 * ty;
+            out[c] = static_cast<uint8_t>((val + (1ull << 31)) >> 32);
+        }
+    };
+
+    struct SampleCase {
+        const char* name;
+        Pipeline* pipe;
+        const Image* src;
+        VkFilter filter;
+        bool array;
+        bool lod_shader;
+    } sample_cases[] = {
+        {"cube nearest six faces", &p_cube, &cube, VK_FILTER_NEAREST, false,
+         false},
+        {"cube linear face-local edges", &p_cube, &cube, VK_FILTER_LINEAR,
+         false, false},
+        {"cube explicit Lod0", &p_lod, &cube, VK_FILTER_NEAREST, false, true},
+        {"cube array nearest two cubes", &p_array, &carray,
+         VK_FILTER_NEAREST, true, false},
+        {"cube array linear two cubes", &p_array, &carray, VK_FILTER_LINEAR,
+         true, false},
+    };
+    std::vector<uint8_t> out_all;
+    std::array<uint32_t, 6> face_counts{};
+    for (const SampleCase& sc : sample_cases) {
+        VkSampler sampler = VK_NULL_HANDLE;
+        ok = ok && create_sampler(ctx, sc.filter,
+                                  VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                  &sampler);
+        std::vector<uint8_t> got;
+        if (ok)
+            ok = draw_textured(ctx, sc.pipe, rp, fb, target, *sc.src, sampler,
+                               vb, rb, rb_mem, &got, nullptr, kSize);
+        std::vector<uint8_t> want(kSize * kSize * 4, 0);
+        for (uint32_t py = 0; py < kSize; ++py) {
+            for (uint32_t px = 0; px < kSize; ++px) {
+                const UV uv = interp_uv(px, py, kSize, 1.0f, 1.0f);
+                uint8_t rgba[4] = {0, 0, 0, 0};
+                if (sc.lod_shader) {
+                    // cube_lod.frag: dir = (1, vUV.y*2-1, 1 - vUV.x*2).
+                    const float dx = 1.0f;
+                    const float dy = uv.v * 2.0f - 1.0f;
+                    const float dz = 1.0f - uv.u * 2.0f;
+                    // Reuse the exact CPU cube sample through a tiny wrapper
+                    // matching the same contract.
+                    uint32_t xb = 0, yb = 0, zb = 0;
+                    std::memcpy(&xb, &dx, 4);
+                    std::memcpy(&yb, &dy, 4);
+                    std::memcpy(&zb, &dz, 4);
+                    aurora::abi::TextureCubeCoord cc{};
+                    aurora::abi::texture_cube_map(xb, yb, zb, &cc);
+                    const uint32_t x = std::min<uint32_t>(
+                        static_cast<uint32_t>(
+                            (static_cast<int64_t>(cc.s_q16) * kTexDim) >>
+                            16),
+                        kTexDim - 1);
+                    const uint32_t y = std::min<uint32_t>(
+                        static_cast<uint32_t>(
+                            (static_cast<int64_t>(cc.t_q16) * kTexDim) >>
+                            16),
+                        kTexDim - 1);
+                    for (uint32_t c = 0; c < 4; ++c)
+                        rgba[c] = cube_pixel(cc.face, 0, x, y, c);
+                } else {
+                    const uint32_t cube_idx =
+                        sc.array && py >= ((kSize + 1) / 2) ? 1u : 0u;
+                    cpu_cube_sample(cube_idx, uv.u, uv.v,
+                                    sc.filter == VK_FILTER_LINEAR, rgba);
+                }
+                std::memcpy(want.data() +
+                                (static_cast<size_t>(py) * kSize + px) * 4,
+                            rgba, 4);
+                if (std::string(sc.name) == "cube nearest six faces") {
+                    const float dx = uv.u * 8.0f - 4.0f;
+                    const float dy = uv.v * 8.0f - 4.0f;
+                    const float dz = (9.0f - uv.u * 8.0f) - uv.v * 8.0f;
+                    uint32_t xb = 0, yb = 0, zb = 0;
+                    std::memcpy(&xb, &dx, 4);
+                    std::memcpy(&yb, &dy, 4);
+                    std::memcpy(&zb, &dz, 4);
+                    aurora::abi::TextureCubeCoord cc{};
+                    if (aurora::abi::texture_cube_map(xb, yb, zb, &cc))
+                        face_counts[cc.face]++;
+                }
+            }
+        }
+        uint32_t mm = 0;
+        if (ok) {
+            ok = compare_images(got, want, 1, sc.name, &mm) && mm == 0 && ok;
+            EXPECT(mm == 0, sc.name);
+            if (ok && mm == 0)
+                std::printf("ok   %s: %u/%u pixels match the exact CPU "
+                            "reference\n", sc.name, kSize * kSize,
+                            kSize * kSize);
+            out_all.insert(out_all.end(), got.begin(), got.end());
+        }
+        if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+    }
+    bool all_faces = true;
+    for (uint32_t f = 0; f < 6; ++f)
+        if (face_counts[f] == 0) all_faces = false;
+    EXPECT(all_faces, "cube direction field hits all six faces");
+    if (all_faces)
+        std::printf("ok   cube six face coverage: +X=%u -X=%u +Y=%u -Y=%u "
+                    "+Z=%u -Z=%u pixels\n", face_counts[0], face_counts[1],
+                    face_counts[2], face_counts[3], face_counts[4],
+                    face_counts[5]);
+
+    // ---- cube shadow (explicit Lod 0, samplerCubeShadow + R8 faces) ------
+    {
+        Image shadow{};
+        bool sok = create_image_array(ctx, &shadow, kTexDim, kTexDim, 1,
+                                      kCubeLayers, VK_FORMAT_R8_UNORM,
+                                      cube_usage, VK_IMAGE_VIEW_TYPE_CUBE, 0,
+                                      kCubeLayers,
+                                      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+        ok = ok && sok;
+        if (sok) {
+            auto depth_pixel = [](uint32_t layer, uint32_t x,
+                                  uint32_t y) -> uint8_t {
+                return static_cast<uint8_t>((17u + layer * 29u + x * 7u +
+                                             y * 5u) & 0xFFu);
+            };
+            std::vector<uint8_t> staging(kCubeLayers * kTexDim * kTexDim, 0);
+            for (uint32_t l = 0; l < kCubeLayers; ++l)
+                for (uint32_t y = 0; y < kTexDim; ++y)
+                    for (uint32_t x = 0; x < kTexDim; ++x)
+                        staging[(l * kTexDim + y) * kTexDim + x] =
+                            depth_pixel(l, x, y);
+            VkDeviceMemory sm = VK_NULL_HANDLE;
+            VkBuffer sb = make_buffer(ctx, staging.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+            sok = sb != VK_NULL_HANDLE;
+            if (sok) {
+                void* map = nullptr;
+                vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0, &map);
+                std::memcpy(map, staging.data(), staging.size());
+                vkUnmapMemory(ctx.device, sm);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                vkBeginCommandBuffer(ctx.cb, &bi);
+                VkBufferImageCopy r{};
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0,
+                                      kCubeLayers};
+                r.imageExtent = {kTexDim, kTexDim, 1};
+                vkCmdCopyBufferToImage(ctx.cb, sb, shadow.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                       &r);
+                VkImageMemoryBarrier bar{};
+                bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                bar.image = shadow.image;
+                bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                        kCubeLayers};
+                vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                                     0, nullptr, 0, nullptr, 1, &bar);
+                sok = submit_cb("cube shadow upload submit");
+            }
+            destroy_buffer(ctx, sb, sm);
+            VkSampler ssamp = VK_NULL_HANDLE;
+            sok = sok &&
+                  create_sampler(ctx, VK_FILTER_NEAREST,
+                                 VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                 &ssamp, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+                                 true, VK_COMPARE_OP_LESS_OR_EQUAL);
+            std::vector<uint8_t> got;
+            if (sok)
+                sok = draw_textured(ctx, &p_shadow, rp, fb, target, shadow,
+                                    ssamp, vb, rb, rb_mem, &got, nullptr,
+                                    kSize);
+            std::vector<uint8_t> want(kSize * kSize * 4, 0);
+            for (uint32_t py = 0; py < kSize; ++py) {
+                for (uint32_t px = 0; px < kSize; ++px) {
+                    const UV uv = interp_uv(px, py, kSize, 1.0f, 1.0f);
+                    const float dx = uv.u * 8.0f - 4.0f;
+                    const float dy = uv.v * 8.0f - 4.0f;
+                    const float dz = (9.0f - uv.u * 8.0f) - uv.v * 8.0f;
+                    uint32_t xb = 0, yb = 0, zb = 0;
+                    std::memcpy(&xb, &dx, 4);
+                    std::memcpy(&yb, &dy, 4);
+                    std::memcpy(&zb, &dz, 4);
+                    aurora::abi::TextureCubeCoord cc{};
+                    uint8_t pass = 0;
+                    if (aurora::abi::texture_cube_map(xb, yb, zb, &cc)) {
+                        const uint32_t x = std::min<uint32_t>(
+                            static_cast<uint32_t>(
+                                (static_cast<int64_t>(cc.s_q16) * kTexDim) >>
+                                16), kTexDim - 1);
+                        const uint32_t y = std::min<uint32_t>(
+                            static_cast<uint32_t>(
+                                (static_cast<int64_t>(cc.t_q16) * kTexDim) >>
+                                16), kTexDim - 1);
+                        // reference 0.5 quantises to 128 in R8; LEQUAL.
+                        pass = 128u <= depth_pixel(cc.face, x, y) ? 1u : 0u;
+                    }
+                    const uint8_t v = pass ? 255u : 0u;
+                    const size_t off = (static_cast<size_t>(py) * kSize + px) * 4;
+                    for (uint32_t c = 0; c < 4; ++c) want[off + c] = v;
+                }
+            }
+            uint32_t mm = 0;
+            if (sok)
+                sok = compare_images(got, want, 0, "cube shadow compare",
+                                     &mm) && mm == 0;
+            EXPECT(sok && mm == 0, "cube shadow compare nearest");
+            if (sok && mm == 0) {
+                std::printf("ok   cube shadow compare nearest: %u/%u pixels "
+                            "match the exact CPU reference\n", kSize * kSize,
+                            kSize * kSize);
+                out_all.insert(out_all.end(), got.begin(), got.end());
+            }
+            ok = ok && sok && mm == 0;
+            if (ssamp) vkDestroySampler(ctx.device, ssamp, nullptr);
+        }
+        destroy_image(ctx, &shadow);
+    }
+
+    // ---- negative matrix: create flags/layers/usage, views, dispatch ------
+    {
+        auto expect_image_fail = [&](const char* what, VkImageType type,
+                                     uint32_t layers,
+                                     VkSampleCountFlagBits samples,
+                                     VkImageCreateFlags flags,
+                                     VkImageUsageFlags usage,
+                                     VkFormat fmt) -> bool {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = type;
+            ii.format = fmt;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = layers;
+            ii.samples = samples;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = usage;
+            ii.flags = flags;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+            EXPECT(r != VK_SUCCESS, what);
+            if (r != VK_SUCCESS)
+                std::printf("ok   %s rejected loudly (VkResult %d)\n", what,
+                            static_cast<int>(r));
+            return r != VK_SUCCESS;
+        };
+        const VkImageType k2D = VK_IMAGE_TYPE_2D;
+        const VkImageUsageFlags base_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ok = ok && expect_image_fail(
+            "cube flag with 5 layers", k2D, 5, VK_SAMPLE_COUNT_1_BIT,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
+            VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "cube flag with 8 layers", k2D, 8, VK_SAMPLE_COUNT_1_BIT,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
+            VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "cube flag with 64 layers", k2D, 64, VK_SAMPLE_COUNT_1_BIT,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
+            VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "cube flag with 66 layers", k2D, 66, VK_SAMPLE_COUNT_1_BIT,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
+            VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "cube flag with 4x MSAA", k2D, 6, VK_SAMPLE_COUNT_4_BIT,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
+            VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "cube colour attachment usage", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "cube storage usage", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+            VK_IMAGE_USAGE_STORAGE_BIT, VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "cube combined create flags", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+                VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
+            base_usage, VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "cube 3D image type", VK_IMAGE_TYPE_3D, 6, VK_SAMPLE_COUNT_1_BIT,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
+            VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "cube numeric colour format", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
+            VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+
+        auto expect_view_fail = [&](const char* what, Image& img,
+                                    VkImageViewType vt, uint32_t base,
+                                    uint32_t count,
+                                    uint32_t levels) -> bool {
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r =
+                make_view(img, vt, base, count, levels, &v);
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            EXPECT(r != VK_SUCCESS, what);
+            if (r != VK_SUCCESS)
+                std::printf("ok   %s rejected loudly (VkResult %d)\n", what,
+                            static_cast<int>(r));
+            return r != VK_SUCCESS;
+        };
+        ok = ok && expect_view_fail(
+            "CUBE view base layer not multiple of 6", cube,
+            VK_IMAGE_VIEW_TYPE_CUBE, 1, 6, kMips);
+        ok = ok && expect_view_fail(
+            "CUBE view layerCount 12", cube, VK_IMAGE_VIEW_TYPE_CUBE, 0, 12,
+            kMips);
+        ok = ok && expect_view_fail(
+            "CUBE view layerCount 1", cube, VK_IMAGE_VIEW_TYPE_CUBE, 0, 1,
+            kMips);
+        ok = ok && expect_view_fail(
+            "CUBE view partial mip range", cube, VK_IMAGE_VIEW_TYPE_CUBE, 0,
+            6, kMips - 1);
+        ok = ok && expect_view_fail(
+            "CUBE_ARRAY view layerCount 8", cube,
+            VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 8, kMips);
+        ok = ok && expect_view_fail(
+            "CUBE_ARRAY view base layer not multiple of 6", carray,
+            VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 3, 6, kMips);
+        ok = ok && expect_view_fail(
+            "CUBE_ARRAY view partial mip range", carray,
+            VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 6, kMips - 1);
+        ok = ok && expect_view_fail(
+            "CUBE_ARRAY view layerCount 0", carray,
+            VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 0, kMips);
+        ok = ok && expect_view_fail(
+            "3D view unsupported", cube, VK_IMAGE_VIEW_TYPE_3D, 0, 1, 1);
+        // Missing CUBE_COMPATIBLE image flag rejects cube views.
+        Image noncube{};
+        bool made = create_image_array(ctx, &noncube, kTexDim, kTexDim, 1,
+                                       kCubeLayers, VK_FORMAT_R8G8B8A8_UNORM,
+                                       cube_usage, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                       0, kCubeLayers);
+        ok = ok && made;
+        if (made) {
+            ok = ok && expect_view_fail(
+                "CUBE view without cube-compatible flag", noncube,
+                VK_IMAGE_VIEW_TYPE_CUBE, 0, 6, 1);
+            ok = ok && expect_view_fail(
+                "CUBE_ARRAY view without cube-compatible flag", noncube,
+                VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 6, 1);
+            destroy_image(ctx, &noncube);
+        }
+
+        auto expect_draw_reject = [&](const char* what, Pipeline* pipe,
+                                      Image* img_wrap) -> bool {
+            VkSampler samp = VK_NULL_HANDLE;
+            bool good = create_sampler(
+                ctx, VK_FILTER_NEAREST,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &samp);
+            VkResult sr = VK_SUCCESS;
+            std::vector<uint8_t> tmp;
+            good = good && draw_textured(ctx, pipe, rp, fb, target, *img_wrap,
+                                         samp, vb, rb, rb_mem, &tmp, &sr,
+                                         kSize);
+            if (samp) vkDestroySampler(ctx.device, samp, nullptr);
+            EXPECT(sr != VK_SUCCESS, what);
+            if (sr != VK_SUCCESS)
+                std::printf("ok   %s rejected loudly (VkResult %d)\n", what,
+                            static_cast<int>(sr));
+            return good && sr != VK_SUCCESS;
+        };
+        // samplerCube with a CUBE_ARRAY view and samplerCubeArray with CUBE.
+        ok = ok && expect_draw_reject(
+            "samplerCube with CUBE_ARRAY view rejected", &p_cube, &carray);
+        ok = ok && expect_draw_reject(
+            "samplerCubeArray with CUBE view rejected", &p_array, &cube);
+        // sampler2D with a CUBE view rejected.
+        {
+            Image tmp = cube;
+            VkImageView face_view = VK_NULL_HANDLE;
+            if (make_view(cube, VK_IMAGE_VIEW_TYPE_CUBE, 0, 6, kMips,
+                          &face_view) == VK_SUCCESS) {
+                tmp.view = face_view;
+                ok = ok && expect_draw_reject(
+                    "sampler2D with CUBE view rejected", &p_2d, &tmp);
+                vkDestroyImageView(ctx.device, face_view, nullptr);
+            } else {
+                EXPECT(false, "temporary CUBE view for mismatch test");
+                ok = false;
+            }
+        }
+    }
+
+    if (ok && out_path && *out_path) {
+        std::ofstream out(out_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(out_all.data()),
+                  static_cast<std::streamsize>(out_all.size()));
+        ok = static_cast<bool>(out);
+    }
+
+    destroy_pipeline(ctx, &p_cube);
+    destroy_pipeline(ctx, &p_array);
+    destroy_pipeline(ctx, &p_lod);
+    destroy_pipeline(ctx, &p_shadow);
+    destroy_pipeline(ctx, &p_2d);
+    destroy_buffer(ctx, vb, vb_mem);
+    destroy_buffer(ctx, rb, rb_mem);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    destroy_image(ctx, &target);
+    destroy_image(ctx, &cube);
+    destroy_image(ctx, &carray);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    return ok;
+}
+
 int main() {
     Ctx ctx;
     if (!ctx.init()) {
@@ -3559,6 +4315,23 @@ int main() {
             return 1;
         }
         std::printf("test_textures integer: PASS\n");
+        return 0;
+    }
+
+    // G6.6k targeted row: bounded cube / cube-array textures (host and RTL).
+    if (std::getenv("AURORA_VK_CUBE_ONLY") ||
+        std::getenv("AURORA_VK_CUBE_OUT")) {
+        const char* cube_out = std::getenv("AURORA_VK_CUBE_OUT");
+        const bool cube_ok = test_cube(ctx, cube_out);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "cube test leaves no live ICD objects");
+        if (!cube_ok || g_failures) {
+            std::fprintf(stderr, "test_textures cube: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures cube: PASS\n");
         return 0;
     }
 

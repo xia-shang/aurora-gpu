@@ -1339,6 +1339,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const uint32_t mip_stride = bank_u32(desc_off + abi::TEXTURE_MIP_STRIDE);
     const uint32_t flags = bank_u32(desc_off + abi::TEXTURE_FLAGS);
     const bool arrayed = (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
+    const bool cube = (flags & abi::TEXTURE_FLAG_CUBE) != 0;
     const bool integer_fmt = format == abi::TEXTURE_FORMAT_RGBA8_UINT ||
                              format == abi::TEXTURE_FORMAT_RGBA8_SINT;
     const bool astc_fmt = tex::is_astc_format(format);
@@ -1406,6 +1407,15 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "TEX depth compare supports TEX and TEX.GRAD only "
                      "(no TLD/TXL)");
     }
+    if (cube && op == aisa::tex::TLD) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "cube texture descriptors do not support TLD fetches");
+    }
+    if (cube && compare && op == aisa::tex::TEX_GRAD) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "cube depth compare does not support implicit-LOD "
+                     "TEX.GRAD (use explicit Lod 0 TEX)");
+    }
     if (compressed &&
         ((row_pitch % block_bytes) != 0 || (base % block_bytes) != 0 ||
          (mip_stride != 0 && (mip_stride % block_bytes) != 0))) {
@@ -1413,7 +1423,22 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "TEX compressed base/rowPitch/mipStride must be "
                      "aligned to " + std::to_string(block_bytes) + " bytes");
     }
-    if (arrayed) {
+    if (cube) {
+        if (arrayed) {
+            if (layer_count_raw < abi::TEXTURE_CUBE_FACES ||
+                layer_count_raw > abi::TEXTURE_CUBE_MAX_LAYERS ||
+                (layer_count_raw % abi::TEXTURE_CUBE_FACES) != 0) {
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX cube array layer count " +
+                                 std::to_string(layer_count_raw) +
+                                 " must be 6..60 and a multiple of 6");
+            }
+        } else if (layer_count_raw != abi::TEXTURE_CUBE_FACES) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX single-cube descriptor layer count must be 6 "
+                         "(got " + std::to_string(layer_count_raw) + ")");
+        }
+    } else if (arrayed) {
         if (layer_count_raw < 1 || layer_count_raw > abi::TEXTURE_MAX_LAYERS) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX array layer count " +
@@ -1426,7 +1451,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "TEX layer count must be 0 for a non-arrayed "
                      "descriptor");
     }
-    const uint32_t layer_count = arrayed ? layer_count_raw : 1u;
+    const uint32_t layer_count = (cube || arrayed) ? layer_count_raw : 1u;
     const uint32_t mips = mip_count_raw <= 1 ? 1 : mip_count_raw;
     if (integer_fmt &&
         (filter != 0 ||
@@ -1893,7 +1918,37 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 return false;
             for (int n = 0; n < 4; ++n) r[n] = encode(c[n]);
         } else {
-            if (arrayed) {
+            const uint32_t raw_u_bits = w.r[i.ra][lane];
+            const uint32_t raw_v_bits = w.r[(i.ra + 1) & 31][lane];
+            const uint32_t raw_z_bits = w.r[(i.ra + 6) & 31][lane];
+            abi::TextureCubeCoord cube_coord{};
+            bool cube_valid = true;
+            if (cube) {
+                cube_valid = abi::texture_cube_map(raw_u_bits, raw_v_bits,
+                                                   raw_z_bits, &cube_coord);
+                if (!cube_valid) {
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "cube direction is zero/NaN");
+                }
+                if (arrayed) {
+                    uint32_t cube_index = 0;
+                    const uint32_t bits = w.r[(i.ra + 7) & 31][lane];
+                    const uint32_t cube_count =
+                        layer_count / abi::TEXTURE_CUBE_FACES;
+                    if (!abi::texture_layer_from_f32(bits, cube_count,
+                                                     &cube_index)) {
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "cube array index 0x" +
+                                         std::to_string(bits) +
+                                         " is outside 0.." +
+                                         std::to_string(cube_count - 1));
+                    }
+                    layer = cube_coord.face +
+                            cube_index * abi::TEXTURE_CUBE_FACES;
+                } else {
+                    layer = cube_coord.face;
+                }
+            } else if (arrayed) {
                 const uint32_t bits = w.r[(i.ra + 7) & 31][lane];
                 if (!abi::texture_layer_from_f32(bits, layer_count, &layer)) {
                     return fault(ctx, w, pc, FaultCode::PageFault, lane,
@@ -1903,15 +1958,17 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                      std::to_string(layer_count - 1));
                 }
             }
-            const float raw_u = as_float(w.r[i.ra][lane]);
-            const float raw_v = as_float(w.r[(i.ra + 1) & 31][lane]);
+            const float raw_u = as_float(raw_u_bits);
+            const float raw_v = as_float(raw_v_bits);
             const uint32_t ref_reg =
                 op == aisa::tex::TEX_GRAD ? (i.ra + 6) & 31
                 : op == aisa::tex::TXL    ? (i.ra + 3) & 31
                                           : (i.ra + 2) & 31;
             const uint32_t ref_bits = compare ? w.r[ref_reg][lane] : 0u;
-            if ((wrap_u == abi::TEXTURE_ADDRESS_BORDER && outside01(raw_u)) ||
-                (wrap_v == abi::TEXTURE_ADDRESS_BORDER && outside01(raw_v))) {
+            if (!cube &&
+                ((wrap_u == abi::TEXTURE_ADDRESS_BORDER && outside01(raw_u)) ||
+                 (wrap_v == abi::TEXTURE_ADDRESS_BORDER &&
+                  outside01(raw_v)))) {
                 if (compare) {
                     const uint32_t white = border_mode == 2 ? 1u : 0u;
                     uint32_t raw;
@@ -1930,10 +1987,13 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             }
             const float u = wrap_coord(raw_u, wrap_u);
             const float v = wrap_coord(raw_v, wrap_v);
-            const bool exact = compare || aniso > 1 || arrayed ||
+            const bool exact = compare || aniso > 1 || arrayed || cube ||
                                op == aisa::tex::TEX_GRAD || integer_fmt;
-            const uint32_t qu = q16_coord(raw_u, wrap_u);
-            const uint32_t qv = q16_coord(raw_v, wrap_v);
+            const uint32_t qu = cube ? cube_coord.s_q16
+                                     : q16_coord(raw_u, wrap_u);
+            const uint32_t qv = cube ? cube_coord.t_q16
+                                     : q16_coord(raw_v, wrap_v);
+            (void)cube_valid;
             int64_t lq = 0;
             uint32_t eff_taps = aniso;
             bool axis_v = false;

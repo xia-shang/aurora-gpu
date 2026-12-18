@@ -47,6 +47,11 @@ struct BindingSlot {
     // usampler2DArray / isampler2DArray, or sampler2DArrayShadow).  The ICD
     // requires this to match the bound VkImageView type (2D vs 2D_ARRAY).
     bool sampled_arrayed = false;
+    // G6.6k: sampled image declared as a cube/cube-array (samplerCube,
+    // samplerCubeArray, usamplerCube/isamplerCube and shadows).  The ICD
+    // requires the matching VkImageView type (CUBE vs CUBE_ARRAY) and the
+    // image's VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT.
+    bool sampled_cube = false;
 };
 
 struct CompileOptions {

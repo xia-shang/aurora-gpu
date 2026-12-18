@@ -40,6 +40,10 @@ ARRAY_SRC = os.path.join(ROOT, "tests/programs/tex_array.s")
 ARRAY_BASIC_SRC = os.path.join(ROOT, "tests/programs/tex_array_basic.s")
 ARRAY_DREF_SRC = os.path.join(ROOT, "tests/programs/tex_array_dref.s")
 ARRAY_ANISO_SRC = os.path.join(ROOT, "tests/programs/tex_array_aniso.s")
+CUBE_SRC = os.path.join(ROOT, "tests/programs/tex_cube.s")
+CUBE_BASIC_SRC = os.path.join(ROOT, "tests/programs/tex_cube_basic.s")
+CUBE_DREF_SRC = os.path.join(ROOT, "tests/programs/tex_cube_dref.s")
+CUBE_TLD_SRC = os.path.join(ROOT, "tests/programs/tex_cube_tld.s")
 DESC_IMAGE = 0x1000       # descriptor address in the flat image
 DESC_BANK = 0x900         # rb value (const+0x900)
 CONST_RTL = 0x700         # --const so 0x700 + 0x900 == DESC_IMAGE
@@ -215,6 +219,41 @@ LAYER_I = 0x1680
 ARRAY_REF = 0x1700
 DX_ADDR = 0x1400
 DY_ADDR = 0x1500
+# G6.6k cube/cube-array raw differential layout (all within the 0x8000 flat
+# emulator image; descriptors at 0x1000, outputs 0x2000..0x2c00).
+CUBE_FLAG = 1 << 27
+CUBE_XY = 0x1100
+CUBE_Z = 0x1200
+CUBE_LAYER = 0x1300
+CUBE_LOD = 0x1400
+CUBE_DX = 0x1500
+CUBE_DY = 0x1600
+CUBE_REF = 0x1700
+CUBE_TEX = 0x3000
+CUBE_ARRAY_TEX = 0x4000
+CUBE_BC = 0x5000
+CUBE_ASTC = 0x5100
+CUBE_INT_U = 0x5200
+CUBE_INT_I = 0x5400
+CUBE_INT_ARRAY_U = 0x5800
+CUBE_INT_ARRAY_I = 0x5C00
+CUBE_DEPTH = {12: 0x6000, 13: 0x6200, 14: 0x6400, 15: 0x6800}
+CUBE_DEPTH_PITCH = {12: 4, 13: 8, 14: 8, 15: 16}
+CUBE_STRIDE = 336         # 8x8 + 4x4 + 2x2 RGBA8 packed layer ladder
+CUBE_DIRS = [
+    (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
+    (0.0, -1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0, -1.0),
+    (1.0, 1.0, 0.0), (1.0, -1.0, 0.0), (-1.0, 1.0, 0.0),
+    (-1.0, -1.0, 0.0), (1.0, 0.0, 1.0), (1.0, 0.0, -1.0),
+    (-1.0, 0.0, 1.0), (-1.0, 0.0, -1.0), (0.0, 1.0, 1.0),
+    (0.0, 1.0, -1.0), (0.0, -1.0, 1.0), (0.0, -1.0, -1.0),
+    (1.0, 1.0, 1.0), (1.0, 1.0, -1.0), (1.0, -1.0, 1.0),
+    (-1.0, 1.0, 1.0), (-1.0, -1.0, -1.0), (1.0, -1.0, -1.0),
+    (0.25, 0.5, 0.125), (-2.5, 1.25, 0.75), (0.5, 0.5, 0.25),
+    (0.25, 0.5, 0.5), (0.5, 0.25, 0.5), (3.0, 2.0, 1.0),
+    (-0.75, -0.5, 1.0), (0.125, 0.25, 0.5),
+]
+CUBE_LAYERS = [0.0, 1.0, 0.49, 0.5, 1.49, -0.5, 0.75, 1.0] * 4
 
 
 def array_layer_stride(width: int, height: int, pitch: int, mips: int,
@@ -335,6 +374,128 @@ def make_array_files(src: str) -> tuple[assembler.AssembledProgram, bytes, bytea
     image = bytearray(prog.image())
     if len(image) < 0x5000:
         image.extend(b"\0" * (0x5000 - len(image)))
+    bank = bytearray(0x10000)
+    struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+    struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+    struct.pack_into("<I", bank, 0x20, 32 * 1024)
+    return prog, bytes(image), bank
+
+
+def build_cube_data():
+    """Fill cube/cube-array/cube-format test images and per-lane inputs."""
+    prog = assembler.assemble_file(CUBE_SRC)
+    image = bytearray(prog.image())
+    if len(image) < 0x8000:
+        image.extend(b"\0" * (0x8000 - len(image)))
+
+    def face_pixel(layer, mip, x, y, c):
+        return (17 + layer * 29 + mip * 11 + x * 7 + y * 5 + c * 47) & 0xFF
+
+    for base, layers, tag in ((CUBE_TEX, 6, 0),
+                              (CUBE_ARRAY_TEX, 12, 1)):
+        for layer in range(layers):
+            off = 0
+            for mip, (w, h, pitch) in enumerate(
+                    [(8, 8, 32), (4, 4, 16), (2, 2, 8)]):
+                lb = base + layer * CUBE_STRIDE + off
+                cube_i = layer // 6
+                face = layer % 6
+                for y in range(h):
+                    for x in range(w):
+                        put_rgba(image, lb, pitch, x, y,
+                                 face_pixel(face + cube_i * 6 + tag * 13,
+                                            mip, x, y, 0),
+                                 face_pixel(face + cube_i * 6 + tag * 13,
+                                            mip, x, y, 1),
+                                 face_pixel(face + cube_i * 6 + tag * 13,
+                                            mip, x, y, 2),
+                                 face_pixel(face + cube_i * 6 + tag * 13,
+                                            mip, x, y, 3))
+                off += pitch * h
+
+    # BC1 8x8 per face (32 bytes/layer).
+    for face in range(6):
+        blk = bc1_block(0xF800 if (face & 1) == 0 else 0x07E0,
+                        0x001F if (face & 2) == 0 else 0xFFFF,
+                        0xE4E4E4E4 if face < 3 else 0x9C9C9C9C)
+        for by in range(2):
+            for bx in range(2):
+                off = CUBE_BC + face * 32 + by * 16 + bx * 8
+                image[off:off + 8] = blk
+
+    # ASTC 4x4 void-extent per face (16 bytes/layer).
+    for face in range(6):
+        r, g, b, a = (0x20 + face * 0x25) & 0xFF, \
+            (0xE0 - face * 0x1D) & 0xFF, (0x40 + face * 0x13) & 0xFF, \
+            (0xFF - face * 5) & 0xFF
+        block = (0x1FC | (1 << 10) | (1 << 11) | (0x1FFF << 12) |
+                 (0x1FFF << 25) | (0x1FFF << 38) | (0x1FFF << 51) |
+                 ((r * 0x101) << 64) | ((g * 0x101) << 80) |
+                 ((b * 0x101) << 96) | ((a * 0x101) << 112))
+        image[CUBE_ASTC + face * 16:CUBE_ASTC + face * 16 + 16] = \
+            block.to_bytes(16, "little")
+
+    # RGBA8 UINT/SINT cube and cube-array faces (4x4, 64 bytes/layer).
+    for base, layers in ((CUBE_INT_U, 6), (CUBE_INT_I, 6),
+                         (CUBE_INT_ARRAY_U, 12),
+                         (CUBE_INT_ARRAY_I, 12)):
+        for layer in range(layers):
+            lb = base + layer * 64
+            for y in range(4):
+                for x in range(4):
+                    put_rgba(image, lb, 16, x, y,
+                             (10 + layer * 13 + x * 11) & 0xFF,
+                             (200 - layer * 7 - y * 9) & 0xFF,
+                             (30 + x * 17 + layer * 5) & 0xFF,
+                             (250 - layer * 3 - y * 5) & 0xFF)
+
+    # Depth cube/cube-array faces for R8/R16/D16/D32 (12 layers, 4x4).
+    for fmt, base in CUBE_DEPTH.items():
+        pitch = CUBE_DEPTH_PITCH[fmt]
+        bpp = 1 if fmt == 12 else (2 if fmt in (13, 14) else 4)
+        for layer in range(12):
+            lb = base + layer * pitch * 4
+            for y in range(4):
+                for x in range(4):
+                    if bpp == 1:
+                        image[lb + y * pitch + x] = (
+                            10 + layer * 9 + x * 31 + y * 53) & 0xFF
+                    elif bpp == 2:
+                        v = (1000 + layer * 1777 + x * 4000 + y * 8000) \
+                            & 0xFFFF
+                        struct.pack_into("<H", image,
+                                         lb + y * pitch + 2 * x, v)
+                    else:
+                        v = float((layer + 1) * 0.07 +
+                                  x * 0.11 + y * 0.09)
+                        struct.pack_into("<f", image,
+                                         lb + y * pitch + 4 * x, v)
+
+    for i, (x, y, z) in enumerate(CUBE_DIRS[:32]):
+        struct.pack_into("<II", image, CUBE_XY + i * 8,
+                         f32_bits(x), f32_bits(y))
+        struct.pack_into("<I", image, CUBE_Z + i * 4, f32_bits(z))
+        struct.pack_into("<I", image, CUBE_LAYER + i * 4,
+                         f32_bits(CUBE_LAYERS[i % len(CUBE_LAYERS)]))
+    lods = [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75,
+            2.0, 2.25, 2.5, 2.75, 3.0, 3.4, 0.1, 0.9] * 2
+    for i, l in enumerate(lods[:32]):
+        struct.pack_into("<I", image, CUBE_LOD + i * 4, f32_bits(l))
+    mags = [0.0625, 0.125, 0.1875, 0.25, 0.375, 0.5, 0.75, 1.0]
+    for i in range(32):
+        m = mags[i % 8]
+        axis = (i // 8) % 4
+        dxu = m if axis == 0 else 0.0
+        ddyv = -m if axis == 1 else 0.0
+        dxv = m if axis == 2 else 0.0
+        ddyu = -m if axis == 3 else 0.0
+        struct.pack_into("<II", image, CUBE_DX + i * 8, f32_bits(dxu),
+                         f32_bits(dxv))
+        struct.pack_into("<II", image, CUBE_DY + i * 8, f32_bits(ddyu),
+                         f32_bits(ddyv))
+        ref = [0.05, 0.25, 0.5, 0.75, 0.95, 0.33, 0.66, 1.241][i % 8]
+        struct.pack_into("<I", image, CUBE_REF + i * 4, f32_bits(ref))
+
     bank = bytearray(0x10000)
     struct.pack_into("<III", bank, 0x00, 1, 1, 1)
     struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
@@ -1596,6 +1757,253 @@ def main() -> int:
     faults += 1
     print(f"info: array differential cycles={array_cycles}")
 
+    # ------------------------------------------------------------------
+    # G6.6k: bounded cube / cube-array differential.  Directions cover all
+    # six faces, edges, corners, tie ordering and scaled magnitudes; cube
+    # arrays use two cubes (12 face layers) with layer rounding.  The
+    # RefBackend/TMU contract is face-local exact Q16.16 S/T mapping.
+    # ------------------------------------------------------------------
+    cprog, cimage, cbank = build_cube_data()
+    cbprog = assembler.assemble_file(CUBE_BASIC_SRC)
+    cdprog = assembler.assemble_file(CUBE_DREF_SRC)
+    ctprog = assembler.assemble_file(CUBE_TLD_SRC)
+
+    def overlay_cube(program):
+        img = bytearray(program.image())
+        if len(img) < 0x8000:
+            img.extend(b"\0" * (0x8000 - len(img)))
+        img[0x1000:] = cimage[0x1000:]
+        return img
+
+    def cube_desc(**kw):
+        base = dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
+                    fmt=0, mip_count=3, mip_stride=0, flags=0,
+                    base=CUBE_TEX, layer_count=6)
+        base.update(kw)
+        return base
+
+    single_nearest = cube_desc(flags=CUBE_FLAG | (15 << 23))
+    single_linear = cube_desc(filt=1, flags=CUBE_FLAG | (15 << 23))
+    single_trilinear = cube_desc(
+        filt=1, flags=CUBE_FLAG | 2 | (15 << 23))
+    array_base = dict(base=CUBE_ARRAY_TEX, layer_count=12)
+    array_nearest = cube_desc(
+        flags=CUBE_FLAG | (1 << 7) | (15 << 23), **array_base)
+    array_linear = cube_desc(
+        filt=1, flags=CUBE_FLAG | (1 << 7) | (15 << 23), **array_base)
+    array_trilinear = cube_desc(
+        filt=1, flags=CUBE_FLAG | (1 << 7) | 2 | (15 << 23), **array_base)
+    array_aniso = cube_desc(
+        filt=0, flags=CUBE_FLAG | (1 << 7) | (2 << 4) | (15 << 23),
+        **array_base)
+
+    cube_cases = [
+        ("cube rgba8 nearest", single_nearest, "cube"),
+        ("cube rgba8 linear", single_linear, "cube"),
+        ("cube rgba8 linear repeat", cube_desc(
+            filt=1, wu=1, wv=1, flags=CUBE_FLAG | (15 << 23)), "cube"),
+        ("cube rgba8 trilinear txl/grad", single_trilinear, "cube"),
+        ("cube array rgba8 nearest", array_nearest, "cube"),
+        ("cube array rgba8 linear", array_linear, "cube"),
+        ("cube array rgba8 trilinear", array_trilinear, "cube"),
+        ("cube array rgba8 grad aniso", array_aniso, "cube"),
+        ("cube BC1 nearest", cube_desc(
+            filt=0, width=8, height=8, pitch=16, fmt=4, mip_count=1,
+            base=CUBE_BC, flags=CUBE_FLAG), "basic"),
+        ("cube BC1 linear", cube_desc(
+            filt=1, width=8, height=8, pitch=16, fmt=4, mip_count=1,
+            base=CUBE_BC, flags=CUBE_FLAG), "basic"),
+        ("cube ASTC 4x4 nearest", cube_desc(
+            filt=0, width=4, height=4, pitch=16, fmt=16, mip_count=1,
+            base=CUBE_ASTC, flags=CUBE_FLAG), "basic"),
+        ("cube ASTC 4x4 linear", cube_desc(
+            filt=1, width=4, height=4, pitch=16, fmt=16, mip_count=1,
+            base=CUBE_ASTC, flags=CUBE_FLAG), "basic"),
+        ("cube RGBA8_UINT nearest", cube_desc(
+            filt=0, width=4, height=4, pitch=16, fmt=2, mip_count=1,
+            base=CUBE_INT_U, flags=CUBE_FLAG), "basic"),
+        ("cube RGBA8_SINT nearest", cube_desc(
+            filt=0, width=4, height=4, pitch=16, fmt=3, mip_count=1,
+            base=CUBE_INT_I, flags=CUBE_FLAG), "basic"),
+        ("cube array RGBA8_UINT nearest", cube_desc(
+            filt=0, width=4, height=4, pitch=16, fmt=2, mip_count=1,
+            base=CUBE_INT_ARRAY_U, layer_count=12,
+            flags=CUBE_FLAG | (1 << 7)), "basic"),
+        ("cube array RGBA8_SINT nearest", cube_desc(
+            filt=0, width=4, height=4, pitch=16, fmt=3, mip_count=1,
+            base=CUBE_INT_ARRAY_I, layer_count=12,
+            flags=CUBE_FLAG | (1 << 7)), "basic"),
+    ]
+    for fmt in (12, 13, 14, 15):
+        for filt, label in ((0, "nearest"), (1, "linear")):
+            cube_cases.append((
+                "cube format %d compare %s" % (fmt, label),
+                cube_desc(filt=filt, width=4, height=4,
+                          pitch=CUBE_DEPTH_PITCH[fmt], fmt=fmt, mip_count=1,
+                          base=CUBE_DEPTH[fmt], layer_count=6,
+                          flags=CUBE_FLAG | (1 << 6) | (3 << 16)),
+                "dref"))
+    cube_cases.append((
+        "cube array R8 compare linear",
+        cube_desc(filt=1, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+                  base=CUBE_DEPTH[12], layer_count=12,
+                  flags=CUBE_FLAG | (1 << 7) | (1 << 6) | (3 << 16)),
+        "dref"))
+
+    cube_cycles = 0
+    for cname, desc, pkind in cube_cases:
+        if pkind == "cube":
+            prog_i, image = cprog, bytearray(cimage)
+        elif pkind == "basic":
+            prog_i, image = cbprog, overlay_cube(cbprog)
+        else:
+            prog_i, image = cdprog, overlay_cube(cdprog)
+        bank = bytearray(cbank)
+        put_desc(image, bank, **desc)
+        cube_cycles += diff_array_case(cname, prog_i, image, bank)
+        positive += 1
+
+    # Direct face mapping evidence: +X,-X,+Y,-Y,+Z,-Z axis directions sample
+    # the exact center texel (4,4) of their face layer at mip 0.
+    def face_pixel(layer, mip, x, y, c):
+        return (17 + layer * 29 + mip * 11 + x * 7 + y * 5 + c * 47) & 0xFF
+    image = bytearray(cimage)
+    bank = bytearray(cbank)
+    put_desc(image, bank, **single_nearest)
+    ref = run_emulator(cprog, bytes(image), bank, expect_fault=False,
+                       tld_oob=False)
+    face_ok = True
+    for face in range(6):
+        for ch in range(4):
+            got = int.from_bytes(
+                ref.memory[OUT_TEX + face * 16 + ch * 4:
+                           OUT_TEX + face * 16 + ch * 4 + 4], "little")
+            want = f32_bits(face_pixel(face, 0, 4, 4, ch) / 255.0)
+            if got != want:
+                face_ok = False
+    check("cube six face axis mapping centers exact", face_ok,
+          "faces 0..5 (+X,-X,+Y,-Y,+Z,-Z) sample texel (4,4) of layer 0..5")
+
+    # Direct cube-array layer selection: cube index 0.0/0.5/1.0/-0.5 rounds
+    # to faces 0/6/6/0 for the +X direction.
+    image = bytearray(cimage)
+    bank = bytearray(cbank)
+    dirs_idx = [(1.0, 0.0, 0.0)] * 32
+    layers_idx = [0.0, 0.5, 1.0, -0.5] + [0.0] * 28
+    for i, (x, y, z) in enumerate(dirs_idx):
+        struct.pack_into("<II", image, CUBE_XY + i * 8,
+                         f32_bits(x), f32_bits(y))
+        struct.pack_into("<I", image, CUBE_Z + i * 4, f32_bits(z))
+        struct.pack_into("<I", image, CUBE_LAYER + i * 4,
+                         f32_bits(layers_idx[i]))
+    put_desc(image, bank, **array_nearest)
+    ref = run_emulator(cprog, bytes(image), bank, expect_fault=False,
+                       tld_oob=False)
+    want_layers = [0, 6, 6, 0]
+    layer_ok = True
+    for lane, layer in enumerate(want_layers):
+        for ch in range(4):
+            got = int.from_bytes(
+                ref.memory[OUT_TEX + lane * 16 + ch * 4:
+                           OUT_TEX + lane * 16 + ch * 4 + 4], "little")
+            # Array-image fill used the tag=1 face offset (layer + 13).
+            want = f32_bits(face_pixel(layer + 13, 0, 4, 4, ch) / 255.0)
+            if got != want:
+                layer_ok = False
+    check("cube array layer = face + cubeIndex*6 exact", layer_ok,
+          "cube indices 0.0/0.5/1.0/-0.5 select layers 0/6/6/0")
+
+    def expect_cube_fault(label, prog_i, image, bank, code, dump_name):
+        run_emulator(prog_i, bytes(image), bank, expect_fault=True,
+                     tld_oob=False)
+        dump = os.path.join(build, dump_name)
+        cyc, status, fc, out = run_rtl(args.sim, bytes(image), dump, build)
+        check(label, status & 0x4 != 0 and fc == code,
+              f"cycles={cyc} status=0x{status:x} fault={fc}")
+        return cyc
+
+    cube_bad_desc = [
+        ("cube single layer count 0", dict(layer_count=0)),
+        ("cube single layer count 5", dict(layer_count=5)),
+        ("cube single layer count 7", dict(layer_count=7)),
+        ("cube single layer count 12", dict(layer_count=12)),
+        ("cube array layer count 5",
+         dict(layer_count=5, flags=CUBE_FLAG | (1 << 7))),
+        ("cube array layer count 7",
+         dict(layer_count=7, flags=CUBE_FLAG | (1 << 7))),
+        ("cube array layer count 64",
+         dict(layer_count=64, flags=CUBE_FLAG | (1 << 7))),
+        ("non-cube descriptor with layer count",
+         dict(layer_count=6, flags=0)),
+    ]
+    for label, over in cube_bad_desc:
+        image = bytearray(cimage)
+        bank = bytearray(cbank)
+        desc = single_nearest.copy()
+        desc.update(over)
+        put_desc(image, bank, **desc)
+        cube_cycles += expect_cube_fault(label, cprog, image, bank, 1,
+                                         "tex_cube_bad_desc.dump")
+        faults += 1
+    # Cube TLD is rejected loudly at descriptor validation.
+    image = overlay_cube(ctprog)
+    bank = bytearray(cbank)
+    put_desc(image, bank, **single_nearest)
+    cube_cycles += expect_cube_fault("cube descriptor with TLD faults code 1",
+                                     ctprog, image, bank, 1,
+                                     "tex_cube_tld.dump")
+    faults += 1
+    # Cube compare + implicit-LOD TEX.GRAD is rejected loudly.
+    gprog_c = assembler.assemble_file(GRAD_SRC)
+    image = bytearray(gprog_c.image())
+    if len(image) < 0x8000:
+        image.extend(b"\0" * (0x8000 - len(image)))
+    image[0x1000:] = cimage[0x1000:]
+    bank = bytearray(cbank)
+    put_desc(image, bank, **cube_desc(
+        filt=0, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+        base=CUBE_DEPTH[12], layer_count=6,
+        flags=CUBE_FLAG | (1 << 6) | (3 << 16)))
+    cube_cycles += expect_cube_fault(
+        "cube compare implicit-LOD TEX.GRAD faults code 1",
+        gprog_c, image, bank, 1, "tex_cube_cmp_grad.dump")
+    faults += 1
+    # Zero/NaN directions and out-of-range cube array indices fault code 3.
+    image = bytearray(cimage)
+    bank = bytearray(cbank)
+    struct.pack_into("<II", image, CUBE_XY, f32_bits(0.0), f32_bits(0.0))
+    struct.pack_into("<I", image, CUBE_Z, f32_bits(0.0))
+    put_desc(image, bank, **single_nearest)
+    cube_cycles += expect_cube_fault("cube zero direction faults code 3",
+                                     cprog, image, bank, 3,
+                                     "tex_cube_zero.dump")
+    faults += 1
+    image = bytearray(cimage)
+    bank = bytearray(cbank)
+    struct.pack_into("<I", image, CUBE_XY, 0x7FC00000)  # NaN x
+    struct.pack_into("<I", image, CUBE_XY + 4, 0)
+    struct.pack_into("<I", image, CUBE_Z, 0)
+    put_desc(image, bank, **single_nearest)
+    cube_cycles += expect_cube_fault("cube NaN direction faults code 3",
+                                     cprog, image, bank, 3,
+                                     "tex_cube_nan_dir.dump")
+    faults += 1
+    cube_layer_bad = [
+        ("cube array index 2 of 2 faults code 3", f32_bits(2.0)),
+        ("cube array index -1 faults code 3", f32_bits(-1.0)),
+        ("cube array index NaN faults code 3", 0x7FC00000),
+        ("cube array index inf faults code 3", 0x7F800000),
+    ]
+    for label, bits in cube_layer_bad:
+        image = bytearray(cimage)
+        bank = bytearray(cbank)
+        struct.pack_into("<I", image, CUBE_LAYER, bits)
+        put_desc(image, bank, **array_nearest)
+        cube_cycles += expect_cube_fault(label, cprog, image, bank, 3,
+                                         "tex_cube_bad_layer.dump")
+        faults += 1
+    print(f"info: cube differential cycles={cube_cycles}")
+
     # Negative cases: TLD (8,0) is out of range; filter=2 is invalid.
     image = bytearray(base_image)
     bank = bytearray(base_bank)
@@ -1652,7 +2060,7 @@ def main() -> int:
           f"cycles={cycles} status=0x{status:x} fault={code}")
 
     faults += 3  # TLD out-of-range, invalid descriptor, non-uniform rb
-    total_cycles += array_cycles
+    total_cycles += array_cycles + cube_cycles
     print(f"tex-sim summary: {positive} positive cases exact, {faults} "
           f"fault cases, cycles={total_cycles}")
     return 0

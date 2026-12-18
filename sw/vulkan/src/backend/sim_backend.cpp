@@ -634,8 +634,10 @@ bool SimBackendImpl::relocate_constant_addresses(
         if (base == 0) continue;
         const uint32_t mips_raw = mip_word & 0xffffu;
         const uint32_t mips = mips_raw <= 1 ? 1u : mips_raw;
+        const bool arrayed = (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
+        const bool cube = (flags & abi::TEXTURE_FLAG_CUBE) != 0;
         const uint32_t layers =
-            (flags & abi::TEXTURE_FLAG_ARRAYED) != 0 ? (mip_word >> 16) : 1u;
+            (arrayed || cube) ? (mip_word >> 16) : 1u;
         const bool compressed = (format >= 4 && format <= 11) ||
                                 (format >= 16 && format <= 21);
         uint32_t bw = 4, bh = 4, block_bytes = 0, bpp = 4;

@@ -739,7 +739,7 @@ VkPhysicalDevice_T* physical_device() {
         l.maxImageDimension1D = 1;
         l.maxImageDimension2D = 4096;
         l.maxImageDimension3D = 1;
-        l.maxImageDimensionCube = 1;
+        l.maxImageDimensionCube = 4096;
         l.maxImageArrayLayers = 64;
         l.maxTexelBufferElements = 0;
         l.maxUniformBufferRange = 65536;
@@ -2328,22 +2328,46 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             VkImage_T* image = img.view->image;
+            const bool view_cube =
+                img.view->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+                img.view->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
             const bool view_arrayed =
-                img.view->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+                img.view->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
+                img.view->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+            if (b.sampled_cube != view_cube) {
+                *error = "descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         (b.sampled_cube
+                              ? " is a cube sampler and requires a "
+                                "VK_IMAGE_VIEW_TYPE_CUBE/CUBE_ARRAY view"
+                              : " is a non-cube sampler and cannot sample a "
+                                "VK_IMAGE_VIEW_TYPE_CUBE/CUBE_ARRAY view");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if (b.sampled_arrayed != view_arrayed) {
                 *error = "descriptor set " + std::to_string(b.set) +
                          " binding " + std::to_string(b.binding) +
                          (b.sampled_arrayed
-                              ? " is a 2D array sampler and requires a "
-                                "VK_IMAGE_VIEW_TYPE_2D_ARRAY view"
+                              ? " is an arrayed sampler and requires a "
+                                "matching 2D_ARRAY/CUBE_ARRAY view"
                               : " is a non-arrayed sampler and requires a "
-                                "VK_IMAGE_VIEW_TYPE_2D view");
+                                "matching 2D/CUBE view");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (view_arrayed &&
                 (img.view->layer_count == 0 ||
                  img.view->layer_count > 64)) {
-                *error = "2D array view layer count is outside 1..64";
+                *error = "array view layer count is outside 1..64";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (view_cube &&
+                ((image->info.flags &
+                  VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) == 0 ||
+                 (view_arrayed ? ((img.view->layer_count % 6) != 0 ||
+                                  img.view->layer_count > 60)
+                               : img.view->layer_count != 6))) {
+                *error = "cube sampler requires a cube-compatible image and "
+                         "a 6-layer CUBE view or 6*N-layer CUBE_ARRAY view";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if ((image->info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0) {
@@ -2593,13 +2617,14 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                            ? img.view->mip_levels
                                            : 1u;
             const uint32_t layer_count =
-                view_arrayed ? img.view->layer_count : 0u;
+                (view_cube || view_arrayed) ? img.view->layer_count : 0u;
             const uint32_t mip_word =
                 (mip_count & 0xFFFFu) | (layer_count << 16);
             const uint32_t mip_stride = 0;  // packed ladder (ICD layout)
             std::memcpy(d + aurora::abi::TEXTURE_MIP_COUNT, &mip_word, 4);
             std::memcpy(d + aurora::abi::TEXTURE_MIP_STRIDE, &mip_stride, 4);
             uint32_t flags = 0;
+            if (view_cube) flags |= aurora::abi::TEXTURE_FLAG_CUBE;
             if (view_arrayed) flags |= aurora::abi::TEXTURE_FLAG_ARRAYED;
             if (srgb) flags |= aurora::abi::TEXTURE_FLAG_SRGB;
             if (img.sampler &&
@@ -8046,10 +8071,12 @@ vkGetPhysicalDeviceImageFormatProperties(
     (void)physicalDevice;
     if (!pImageFormatProperties) return VK_ERROR_INITIALIZATION_FAILED;
     std::memset(pImageFormatProperties, 0, sizeof *pImageFormatProperties);
+    const VkImageCreateFlags allowed_flags =
+        VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (!is_supported_image_format(format) || type != VK_IMAGE_TYPE_2D ||
         tiling != VK_IMAGE_TILING_LINEAR ||
         !is_supported_image_usage(format, usage) ||
-        flags != 0) {
+        (flags & ~allowed_flags) != 0) {
         ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: format %d / "
                  "tiling %d / usage 0x%x is outside the graphics subset",
                  static_cast<int>(format), static_cast<int>(tiling),
@@ -8062,14 +8089,29 @@ vkGetPhysicalDeviceImageFormatProperties(
          is_integer_sampled_format(format))
             ? 1u
             : max_mip_levels_for(4096, 4096);
-    // 2D array images are sampled/transfer-only (up to 64 layers); attachment
-    // and storage usages stay single-layer.
+    // 2D array/cube-compatible images are sampled/transfer-only (up to 64
+    // layers, or 60 face layers for cubes); attachment and storage usages
+    // stay single-layer.
     const bool array_capable =
         (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                   VK_IMAGE_USAGE_STORAGE_BIT)) == 0 &&
         !is_numeric_color_format(format);
-    pImageFormatProperties->maxArrayLayers = array_capable ? 64u : 1u;
+    const bool cube_query =
+        (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
+    if (cube_query) {
+        const VkImageUsageFlags cube_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (!array_capable || (usage & ~cube_usage) != 0) {
+            ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: cube query "
+                     "for format %d / usage 0x%x is not sampled/transfer-only",
+                     static_cast<int>(format), static_cast<unsigned>(usage));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
+    pImageFormatProperties->maxArrayLayers =
+        cube_query ? 60u : (array_capable ? 64u : 1u);
     // 4x/8x images exist only as render-pass attachments: transfer/copy and
     // sampling paths are single-sample.
     const bool attachment_only =
@@ -9997,23 +10039,46 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         }
     }
     if (pCreateInfo->flags != 0) {
-        if ((pCreateInfo->flags &
-             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0) {
-            ICD_ERROR("vkCreateImage: cube images/views are not supported "
-                      "(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT rejected)");
+        if (pCreateInfo->flags != VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) {
+            if ((pCreateInfo->flags &
+                 VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0) {
+                ICD_ERROR("vkCreateImage: "
+                          "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT is only "
+                          "meaningful for 3D images, which are not supported; "
+                          "create a 2D image with arrayLayers > 1 for a 2D "
+                          "array");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            ICD_ERROR("vkCreateImage: image create flags 0x%x are not "
+                      "supported (only VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT "
+                      "alone is accepted)",
+                      static_cast<unsigned>(pCreateInfo->flags));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if ((pCreateInfo->flags &
-             VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0) {
-            ICD_ERROR("vkCreateImage: VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT "
-                      "is only meaningful for 3D images, which are not "
-                      "supported; create a 2D image with arrayLayers > 1 "
-                      "for a 2D array");
+        // G6.6k: cube-compatible images are 2D images with a face layer count
+        // that is a non-zero multiple of 6 up to the bounded 60-layer limit.
+        if (array_layers < 6 || array_layers > 60 ||
+            (array_layers % 6) != 0) {
+            ICD_ERROR("vkCreateImage: cube-compatible arrayLayers %u must be "
+                      "6..60 and a multiple of 6",
+                      array_layers);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        ICD_ERROR("vkCreateImage: image create flags 0x%x are not supported",
-                  static_cast<unsigned>(pCreateInfo->flags));
-        return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (multisampled) {
+            ICD_ERROR("vkCreateImage: cube-compatible images cannot be "
+                      "multisampled (samples=%d)",
+                      static_cast<int>(pCreateInfo->samples));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        const VkImageUsageFlags cube_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if ((pCreateInfo->usage & ~cube_usage) != 0) {
+            ICD_ERROR("vkCreateImage: cube-compatible images support only "
+                      "SAMPLED/TRANSFER_SRC/TRANSFER_DST usage (no colour/"
+                      "depth attachment or storage usage)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     const bool depth_format = is_depth_image_format(pCreateInfo->format);
     if (depth_format
@@ -10128,17 +10193,12 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImageView: invalid image");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_CUBE ||
-        pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
-        ICD_ERROR("vkCreateImageView: cube/cube-array views are not supported "
-                  "(cube texture types are rejected loudly)");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
     if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D &&
-        pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D_ARRAY) {
-        ICD_ERROR("vkCreateImageView: only VK_IMAGE_VIEW_TYPE_2D and "
-                  "VK_IMAGE_VIEW_TYPE_2D_ARRAY are supported (got %d; 1D/3D "
-                  "rejected)",
+        pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
+        pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_CUBE &&
+        pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+        ICD_ERROR("vkCreateImageView: only 2D, 2D_ARRAY, CUBE and CUBE_ARRAY "
+                  "views are supported (got %d; 1D/3D rejected)",
                   static_cast<int>(pCreateInfo->viewType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -10155,8 +10215,12 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     const uint32_t image_mips =
         img->info.mipLevels ? img->info.mipLevels : 1;
     const uint32_t image_layers = image_array_layers(img);
+    const bool cube_view = pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_CUBE;
+    const bool cube_array_view =
+        pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
     const bool array_view =
-        pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
+        cube_view || cube_array_view;
     if (r.aspectMask != expected_aspect || r.baseMipLevel != 0 ||
         r.levelCount == 0 || r.levelCount > image_mips ||
         r.baseArrayLayer >= image_layers || r.layerCount == 0 ||
@@ -10165,12 +10229,32 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         (!array_view && r.layerCount != 1)) {
         ICD_ERROR("vkCreateImageView: unsupported %s subresource (base mip 0, "
                   "levels 1..%u, layers %u..%u of %u; 2D views select one "
-                  "layer; 2D_ARRAY views need the full mip range)",
+                  "layer; 2D_ARRAY/CUBE/CUBE_ARRAY views need the full mip "
+                  "range)",
                   expected_aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? "depth"
                                                                : "colour",
                   image_mips, r.baseArrayLayer,
                   static_cast<unsigned>(r.layerCount), image_layers);
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (cube_view || cube_array_view) {
+        const bool cube_image =
+            (img->info.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
+        if (!cube_image) {
+            ICD_ERROR("vkCreateImageView: CUBE/CUBE_ARRAY views require an "
+                      "image created with "
+                      "VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((r.baseArrayLayer % 6) != 0 ||
+            (cube_view && r.layerCount != 6) ||
+            (cube_array_view && (r.layerCount % 6) != 0)) {
+            ICD_ERROR("vkCreateImageView: cube view baseArrayLayer %u must be "
+                      "a multiple of 6; CUBE layerCount must be 6 and "
+                      "CUBE_ARRAY layerCount a multiple of 6 (got %u)",
+                      r.baseArrayLayer, static_cast<unsigned>(r.layerCount));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     const VkComponentMapping& cm = pCreateInfo->components;
     if (cm.r != VK_COMPONENT_SWIZZLE_IDENTITY ||

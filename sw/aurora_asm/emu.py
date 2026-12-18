@@ -1742,8 +1742,10 @@ class _Sim:
         1/2/4 taps from the derivative ratio; TEX/TXL keep the fixed U-axis
         maximum; compare+aniso is rejected) are implemented.  G6.6j adds
         bounded 2D array images (TEXTURE_FLAG_ARRAYED, layer count in the high
-        16 bits of MIP_COUNT, layer coordinate in ra+7); cube/3D images are
-        still rejected loudly.
+        16 bits of MIP_COUNT, layer coordinate in ra+7); G6.6k adds bounded
+        cube/cube-array descriptors (flag bit 27; face mapping from direction
+        x/y/z in ra+0/1/6 and cube index in ra+7), while 3D images remain
+        outside the AISA descriptor ABI.
         """
         op = inst.op_base
         if op not in (0, 1, 3, 6):
@@ -1784,6 +1786,7 @@ class _Sim:
         mip_stride = int.from_bytes(bank[desc_off + 40:desc_off + 44], "little")
         flags = int.from_bytes(bank[desc_off + 44:desc_off + 48], "little")
         arrayed = bool(flags & (1 << 7))
+        cube = bool(flags & (1 << 27))
         integer = bc.is_integer(fmt)
         astc_fmt = astc.is_astc(fmt)
         compressed = bc.is_compressed(fmt) or astc_fmt
@@ -1859,23 +1862,43 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
-        if flags & ~0x07FFFFFF:
+        if flags & ~0x0FFFFFFF:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX descriptor flags 0x{flags:08x} use reserved "
                          "bits (valid: bit0 sRGB, bit1 trilinear, "
                          "bits2..3 border colour, 4..5 anisotropy, bit6 "
                          "compare, bit7 arrayed, 8..15 bias, 16..18 compare "
-                         "op, 19..22 minLod, 23..26 maxLod)")
-        if arrayed:
+                         "op, 19..22 minLod, 23..26 maxLod, bit27 cube)")
+        if cube:
+            if tld:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX cube descriptors do not support TLD "
+                             "fetches")
+            if compare and grad:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX cube depth compare does not support "
+                             "implicit-LOD TEX.GRAD (use explicit Lod 0 TEX)")
+            if arrayed:
+                if (layer_count_raw < 6 or layer_count_raw > 60 or
+                        layer_count_raw % 6 != 0):
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 f"TEX cube array layer count "
+                                 f"{layer_count_raw} must be 6..60 and a "
+                                 "multiple of 6")
+            elif layer_count_raw != 6:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"TEX single-cube descriptor layer count must "
+                             f"be 6 (got {layer_count_raw})")
+        elif arrayed:
             if layer_count_raw < 1 or layer_count_raw > 64:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                             f"TEX array layer count {layer_count_raw} is "
-                             "outside 1..64")
+                             "TEX array layer count "
+                             f"{layer_count_raw} is outside 1..64")
         elif layer_count_raw != 0:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX layer count must be 0 for a non-arrayed "
                          "descriptor")
-        layer_count = layer_count_raw if arrayed else 1
+        layer_count = (layer_count_raw if (cube or arrayed) else 1)
         if ((flags >> 2) & 0x3) > 2:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX border colour {((flags >> 2) & 0x3)} is not "
@@ -2131,7 +2154,7 @@ class _Sim:
                 n = 1
             return axis_v, n
 
-        def layer_from_f32_bits(bits: int) -> int:
+        def layer_from_f32_bits(bits: int, count: int) -> int:
             sign = (bits >> 31) & 1
             exp = (bits >> 23) & 0xFF
             frac = bits & 0x7FFFFF
@@ -2149,11 +2172,54 @@ class _Sim:
                 discarded = (mant & ((1 << sh) - 1)) != 0
             q = -(abs_floor + (1 if discarded else 0)) if sign else abs_floor
             layer = (q + 32768) >> 16
-            if layer < 0 or layer >= layer_count:
+            if layer < 0 or layer >= count:
                 raise _Fault(FaultCode.PAGE_FAULT,
-                             f"TEX array layer {layer} outside 0.."
-                             f"{layer_count - 1}", lane)
+                             f"TEX array layer {layer} outside 0..{count - 1}",
+                             lane)
             return layer
+
+        def dir_magnitude(bits: int) -> int:
+            exp = (bits >> 23) & 0xFF
+            frac = bits & 0x7FFFFF
+            if exp == 0xFF:
+                return 0 if frac else 0x400000
+            mant = frac if exp == 0 else (0x800000 | frac)
+            shift = -133 if exp == 0 else exp - 134
+            if shift >= 0:
+                if shift > 22:
+                    return 0x400000
+                val = mant << shift
+                return min(val, 0x400000)
+            rs = -shift
+            if rs > 63:
+                rs = 63
+            val = mant >> rs
+            return min(val, 0x400000)
+
+        def cube_map_dir(xb: int, yb: int, zb: int) -> tuple[int, int, int]:
+            mx, my, mz = dir_magnitude(xb), dir_magnitude(yb), \
+                dir_magnitude(zb)
+            if (mx | my | mz) == 0:
+                raise _Fault(FaultCode.PAGE_FAULT,
+                             "cube direction is zero/NaN", lane)
+            nx, ny, nz = bool(xb >> 31), bool(yb >> 31), bool(zb >> 31)
+            if mx >= my and mx >= mz:
+                face = 1 if nx else 0
+                ma, sc_mag, sc_neg = mx, mz, (nz != (not nx))
+                tc_mag, tc_neg = my, (ny != True)
+            elif my >= mz:
+                face = 3 if ny else 2
+                ma, sc_mag, sc_neg = my, mx, nx
+                tc_mag, tc_neg = mz, (nz != ny)
+            else:
+                face = 5 if nz else 4
+                ma, sc_mag, sc_neg = mz, mx, (nx != nz)
+                tc_mag, tc_neg = my, ny
+
+            def axis_q16(mag: int, neg: bool) -> int:
+                signed_sc = -mag if neg else mag
+                return ((ma + signed_sc) << 15) // ma
+            return face, axis_q16(sc_mag, sc_neg), axis_q16(tc_mag, tc_neg)
 
         def sample_level(i: int, qu: int, qv: int, lane: int,
                          layer: int, off: int = 0, axis_v: bool = False
@@ -2269,27 +2335,49 @@ class _Sim:
                 c = texel(0, x, y, lane, layer)
                 out = [encode(v) for v in c]
             else:
-                u = _f32(self._read_reg(warp, lane, inst.ra, inst.ra_uni))
-                v = _f32(self._read_reg(warp, lane, inst.ra + 1, inst.ra_uni))
-                if arrayed:
+                u_bits = (
+                    self._read_reg(warp, lane, inst.ra, inst.ra_uni) & MASK32)
+                v_bits = (
+                    self._read_reg(warp, lane, inst.ra + 1,
+                                   inst.ra_uni) & MASK32)
+                u = _f32(u_bits)
+                v = _f32(v_bits)
+                cube_qu = cube_qv = 0
+                if cube:
+                    z_bits = (
+                        self._read_reg(warp, lane, inst.ra + 6,
+                                       inst.ra_uni) & MASK32)
+                    face, cube_qu, cube_qv = cube_map_dir(
+                        u_bits, v_bits, z_bits)
+                    if arrayed:
+                        layer_bits = (
+                            self._read_reg(warp, lane, inst.ra + 7,
+                                           inst.ra_uni) & MASK32)
+                        cube_index = layer_from_f32_bits(
+                            layer_bits, layer_count // 6)
+                        layer = face + cube_index * 6
+                    else:
+                        layer = face
+                elif arrayed:
                     layer_bits = (
                         self._read_reg(warp, lane, inst.ra + 7,
                                        inst.ra_uni) & MASK32)
-                    layer = layer_from_f32_bits(layer_bits)
+                    layer = layer_from_f32_bits(layer_bits, layer_count)
                 if compare:
                     ref_reg = inst.ra + (6 if grad else (3 if txl else 2))
                     ref_bits = (self._read_reg(warp, lane, ref_reg,
                                                inst.ra_uni) & MASK32)
                     ref_float = _f32(ref_bits)
-                if ((wrap_u == 3 and outside01(u)) or
-                        (wrap_v == 3 and outside01(v))):
+                if (not cube and
+                        ((wrap_u == 3 and outside01(u)) or
+                         (wrap_v == 3 and outside01(v)))):
                     if compare:
                         out = [encode(v) for v in border_rgba()]
                     else:
                         out = list(border_rgba())
                 else:
-                    qu = coord_q16(u, wrap_u)
-                    qv = coord_q16(v, wrap_v)
+                    qu = cube_qu if cube else coord_q16(u, wrap_u)
+                    qv = cube_qv if cube else coord_q16(v, wrap_v)
                     lodf = 0.0
                     if txl:
                         lodf = _f32(self._read_reg(warp, lane, inst.ra + 2,

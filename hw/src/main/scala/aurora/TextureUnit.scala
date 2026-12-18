@@ -210,6 +210,9 @@ class TexReq(c: AuroraConfig) extends Bundle {
   val laneMask = UInt(c.lanes.W)
   val u = Vec(c.lanes, UInt(32.W))
   val v = Vec(c.lanes, UInt(32.W))
+  /** Cube direction Z component (F32 bits), supplied per lane in AISA operand
+    * ra+6 for cube descriptors.  Ignored for non-cube descriptors. */
+  val z = Vec(c.lanes, UInt(32.W))
   val lod = Vec(c.lanes, UInt(32.W))
   val dxu = Vec(c.lanes, UInt(32.W))
   val dxv = Vec(c.lanes, UInt(32.W))
@@ -594,6 +597,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
     * count in the high 16 bits of MIP_COUNT. */
   val texArrayed = RegInit(false.B)
   val texLayerCount = RegInit(1.U(16.W))
+  /** G6.6k: cube descriptor (flags bit 27) with face-local exact mapping. */
+  val texCube = RegInit(false.B)
   val descBad = RegInit(false.B)
 
   // Current mip level geometry (set per pass).
@@ -614,6 +619,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val laneTaps = RegInit(1.U(3.W))
   val laneAxisV = RegInit(false.B)
   val laneLayer = RegInit(0.U(16.W))
+  /** Derived per-lane face-local Q16.16 S/T coordinates (0..65536). */
+  val laneQu = RegInit(0.U(17.W))
+  val laneQv = RegInit(0.U(17.W))
   val tapX = Reg(Vec(16, UInt(32.W)))
   val tapY = Reg(Vec(16, UInt(32.W)))
   /** Per-sub-sample fractional U/V weights for the anisotropic taps. */
@@ -1107,11 +1115,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
     addr(addrBits - 1, 0)
   }
 
-  def setupTaps(level: UInt, lane: UInt, taps: UInt, axisV: Bool): Unit = {
+  def setupTaps(level: UInt, lane: UInt, taps: UInt, axisV: Bool,
+                qu: UInt, qv: UInt): Unit = {
     val w = mipW(level)
     val h = mipH(level)
-    val qu = coordQ16(reqReg.u(lane(4, 0)), texWrapU)
-    val qv = coordQ16(reqReg.v(lane(4, 0)), texWrapV)
     val sx = qu * w
     val sy = qv * h
     val sxS = sx.asSInt.pad(51)
@@ -1227,30 +1234,73 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val selB: UInt = Mux(isTri, mipB, nearestMip)
   val mipFracUse: UInt = Mux(isTri && mipA =/= mipB, lodQ(15, 0), 0.U(16.W))
 
-  // Q16 coordinates for the current lane.  The destination `rd..rd+3` is not
-  // used here; TEX/TLD read (u,v) from ra/ra+1.
-  val uBits = reqReg.u(nextLane(4, 0))
-  val vBits = reqReg.v(nextLane(4, 0))
-
-  val tldX = uBits.asSInt
-  val tldY = vBits.asSInt
-  val tldOob = tldX < 0.S || tldY < 0.S ||
-    tldX >= texWidth.pad(33).asSInt || tldY >= texHeight.pad(33).asSInt
-
   // G6.6j array layer selection.  TLD carries a signed integer layer index;
   // normalized sampling converts the F32 layer coordinate with the exact
   // floor(x+0.5) contract.  Out-of-range layers deterministically fault code 3
   // (Vulkan leaves this undefined/robust).  Non-array descriptors ignore the
   // operand and always select layer 0.
+  //
+  // G6.6k cube mapping: direction components (u,v,z) are converted with the
+  // exact texture_dir_magnitude/cube_map contract shared with the emulator,
+  // RefBackend and TMU testbench.  The face layer is face + cubeIndex*6 for
+  // cube arrays (cubeIndex rounded with floor(x+0.5) against layerCount/6) or
+  // just face for a single cube.  The derived S/T Q16.16 coordinates feed the
+  // existing nearest/bilinear/trilinear/anisotropy tap loop face-locally.
   val layerBits = reqReg.layer(nextLane(4, 0))
-  val (fLayerValid, fLayerVal) = FloatToLayer.select(layerBits, texLayerCount)
+  val uBitsLane = reqReg.u(nextLane(4, 0))
+  val vBitsLane = reqReg.v(nextLane(4, 0))
+  val zBitsLane = reqReg.z(nextLane(4, 0))
+  val cubeMx = FloatToQ16.magnitude(uBitsLane)(22, 0)
+  val cubeMy = FloatToQ16.magnitude(vBitsLane)(22, 0)
+  val cubeMz = FloatToQ16.magnitude(zBitsLane)(22, 0)
+  val cubeNx = uBitsLane(31) === 1.U
+  val cubeNy = vBitsLane(31) === 1.U
+  val cubeNz = zBitsLane(31) === 1.U
+  val cubeMajorX = cubeMx >= cubeMy && cubeMx >= cubeMz
+  val cubeMajorY = !cubeMajorX && cubeMy >= cubeMz
+  val cubeValid = (cubeMx | cubeMy | cubeMz) =/= 0.U
+  val cubeFace = Mux(cubeMajorX, Mux(cubeNx, 1.U(3.W), 0.U(3.W)),
+    Mux(cubeMajorY, Mux(cubeNy, 3.U(3.W), 2.U(3.W)),
+      Mux(cubeNz, 5.U(3.W), 4.U(3.W))))
+  val cubeMa = Mux(cubeMajorX, cubeMx, Mux(cubeMajorY, cubeMy, cubeMz))
+  val cubeScMag = Mux(cubeMajorX, cubeMz, cubeMx)
+  val cubeTcMag = Mux(cubeMajorX, cubeMy, Mux(cubeMajorY, cubeMz, cubeMy))
+  val cubeScNeg = Mux(cubeMajorX, cubeNz =/= !cubeNx,
+    Mux(cubeMajorY, cubeNx, cubeNx =/= cubeNz))
+  val cubeTcNeg = Mux(cubeMajorX, !cubeNy,
+    Mux(cubeMajorY, cubeNz =/= cubeNy, cubeNy))
+  val cubeDen = Mux(cubeMa === 0.U, 1.U(23.W), cubeMa).pad(40)
+  def cubeAxisQ(mag: UInt, neg: Bool): UInt = {
+    val ma24 = cubeMa.pad(24)
+    val m24 = mag.pad(24)
+    val sum = Mux(neg, ma24 - m24, ma24 + m24)
+    val num = Cat(sum, 0.U(15.W)).pad(40)
+    (num / cubeDen)(16, 0)
+  }
+  val cubeQu = cubeAxisQ(cubeScMag, cubeScNeg)
+  val cubeQv = cubeAxisQ(cubeTcMag, cubeTcNeg)
+  val cubeCount = texLayerCount / 6.U
+  val layerLimit = Mux(texCube, cubeCount, texLayerCount)
+  val (fLayerValid, fLayerVal) =
+    FloatToLayer.select(layerBits, layerLimit)
   val tldLayerS = layerBits.asSInt
   val tldLayerValid = tldLayerS >= 0.S &&
     tldLayerS < texLayerCount.pad(33).asSInt
-  val rawLayerValid = !texArrayed ||
-    Mux(reqReg.tld, tldLayerValid, fLayerValid)
-  val rawLayerSel = Mux(texArrayed,
-    Mux(reqReg.tld, tldLayerS(15, 0), fLayerVal), 0.U(16.W))
+  val rawLayerValid = Mux(texCube,
+    Mux(texArrayed, fLayerValid, true.B),
+    Mux(texArrayed, Mux(reqReg.tld, tldLayerValid, fLayerValid), true.B))
+  val rawLayerSel = Mux(texCube,
+    Mux(texArrayed,
+      cubeFace.pad(16) + (fLayerVal * 6.U)(15, 0), cubeFace.pad(16)),
+    Mux(texArrayed,
+      Mux(reqReg.tld, tldLayerS(15, 0), fLayerVal), 0.U(16.W)))
+
+  // Q16 coordinates for the current lane.  The destination `rd..rd+3` is not
+  // used here; TEX/TLD read (u,v) from ra/ra+1.
+  val tldX = uBitsLane.asSInt
+  val tldY = vBitsLane.asSInt
+  val tldOob = tldX < 0.S || tldY < 0.S ||
+    tldX >= texWidth.pad(33).asSInt || tldY >= texHeight.pad(33).asSInt
 
   val nearest = !texFilter
   val bilinear = texFilter && !reqReg.tld
@@ -1385,9 +1435,15 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val mipStride = desc(351, 320)
       val flags = desc(383, 352)
       val arrayed = flags(7)
+      val cube = flags(27)
       val mips = Mux(mipCountRaw <= 1.U, 1.U(4.W), mipCountRaw(3, 0))
-      val layerCountOk = Mux(arrayed,
-        layerCountRaw >= 1.U && layerCountRaw <= 64.U, layerCountRaw === 0.U)
+      val cubeArrayOk = layerCountRaw >= 6.U && layerCountRaw <= 60.U &&
+        (layerCountRaw % 6.U) === 0.U
+      val layerCountOk = Mux(cube,
+        Mux(arrayed, cubeArrayOk, layerCountRaw === 6.U),
+        Mux(arrayed,
+          layerCountRaw >= 1.U && layerCountRaw <= 64.U,
+          layerCountRaw === 0.U))
       val integer = format === 2.U || format === 3.U
       val astcFmt = format >= 16.U && format <= 21.U
       val compressed = (format >= 4.U && format <= 11.U) || astcFmt
@@ -1447,8 +1503,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
         // select the border colour (0 transparent black, 1 opaque black,
         // 2 opaque white) and bits 19..26 carry the G6.6f integer [minLod,
         // maxLod] clamp.
-        (flags & "hf8000000".U(32.W)) =/= 0.U || flags(3, 2) > 2.U ||
-        flags(22, 19) > flags(26, 23)
+        (flags & "hf0000000".U(32.W)) =/= 0.U || flags(3, 2) > 2.U ||
+        flags(22, 19) > flags(26, 23) ||
+        (cube && reqReg.tld) || (cube && flags(6) && reqReg.grad)
       texBase := base
       texWidth := width
       texHeight := height
@@ -1479,7 +1536,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texCmpOp := cmpOp
       texAniso := aniso
       texArrayed := arrayed
-      texLayerCount := Mux(arrayed, layerCountRaw, 1.U)
+      texLayerCount := Mux(cube, layerCountRaw,
+        Mux(arrayed, layerCountRaw, 1.U))
+      texCube := cube
       descBad := bad
       when(bad) {
         respFault := true.B
@@ -1494,7 +1553,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     is(sLane) {
       when(!haveLane) {
         state := sResp
-      }.elsewhen(!rawLayerValid) {
+      }.elsewhen(!rawLayerValid || (texCube && !cubeValid)) {
         respFault := true.B
         respFaultCode := 3.U
         respFaultLane := nextLane
@@ -1504,9 +1563,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
         respFaultCode := 3.U
         respFaultLane := nextLane
         state := sResp
-      }.elsewhen(!reqReg.tld &&
-          ((texWrapU === 3.U && outside01(uBits)) ||
-           (texWrapV === 3.U && outside01(vBits)))) {
+      }.elsewhen(!reqReg.tld && !texCube &&
+          ((texWrapU === 3.U && outside01(uBitsLane)) ||
+           (texWrapV === 3.U && outside01(vBitsLane)))) {
         // CLAMP_TO_BORDER: any coordinate strictly outside [0,1] returns the
         // border colour without filtering.  Modes 0/1/2 from descriptor flags
         // bits 2..3: transparent black, opaque black, opaque white.  A compare
@@ -1551,6 +1610,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
           tapX(0) := tldX.asUInt
           tapY(0) := tldY.asUInt
         }.otherwise {
+          val startQu = Mux(texCube, cubeQu,
+            coordQ16(uBitsLane, texWrapU))
+          val startQv = Mux(texCube, cubeQv,
+            coordQ16(vBitsLane, texWrapV))
+          laneQu := startQu
+          laneQv := startQv
           curBase := mipBaseFor(selA, rawLayerSel)
           curW := mipW(selA)
           curH := mipH(selA)
@@ -1559,7 +1624,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           mipHi := selB
           mipFrac := mipFracUse
           when(isTri && selA =/= selB) { stTrilinear := stTrilinear + 1.U }
-          setupTaps(selA, nextLane, effTaps, effAxisV)
+          setupTaps(selA, nextLane, effTaps, effAxisV, startQu, startQv)
         }
         state := sTapAddr
       }
@@ -1684,7 +1749,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         curW := mipW(mipHi)
         curH := mipH(mipHi)
         curPitch := mipPitchV(mipHi)
-        setupTaps(mipHi, laneCur, laneTaps, laneAxisV)
+        setupTaps(mipHi, laneCur, laneTaps, laneAxisV, laneQu, laneQv)
         state := sTapAddr
       }.otherwise {
         def mipBlend(c0: UInt, c1: UInt): UInt =
