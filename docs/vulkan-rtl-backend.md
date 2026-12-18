@@ -903,11 +903,13 @@ port was added.  The SIMT core treats it as a second single-outstanding unit
 beside the LSU (`texActive`, per-warp `texBlocked`, scoreboard dispatch/complete,
 and a done latch that waits for it).
 
-**Supported.**  One sampled 2D image, bounded 2D array image or bounded
-cube/cube-array image (RGBA8 UNORM/sRGB/UINT/SINT, BC1/BC2/BC3 UNORM/sRGB,
-BC4/BC5 UNORM, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB, and
-R8/R16/D16/D32 shadow formats), up to 13 packed or strided mip levels, up to
-64 array layers (G6.6j) or 6..60 cube face layers in multiples of 6 (G6.6k),
+**Supported.**  One sampled 2D image, bounded 2D array image, bounded
+cube/cube-array image or bounded 3D volume image (RGBA8 UNORM/sRGB/UINT/SINT,
+BC1/BC2/BC3 UNORM/sRGB, BC4/BC5 UNORM, bounded ASTC LDR 4x4/6x6/8x8
+UNORM/sRGB, and R8/R16/D16/D32 shadow formats; G6.6l volumes accept the
+uncompressed RGBA8 and shadow formats only and reject BC/ASTC loudly), up to
+13 packed or strided mip levels, up to 64 array layers (G6.6j), 6..60 cube
+face layers in multiples of 6 (G6.6k), or depth 1..256 for a volume (G6.6l),
 a 48-byte descriptor at constant-bank offset `rb` (`0x900 + slot*48` from the
 ICD), warp-uniform `rb`, `TEX` sample with nearest/bilinear filtering (LOD 0
 for explicit/no-mip sampling, descriptor bias), `TXL` with an explicit
@@ -926,8 +928,20 @@ strided, otherwise the packed total of all levels, including BC/ASTC block
 rows); filtering/clamping/anisotropy/compare never cross into another layer.
 An out-of-range layer or cube index deterministically faults with code 3 (the
 Vulkan undefined/robust case), as does a zero/NaN cube direction; non-arrayed
-descriptors ignore `ra+7` and always select layer 0.  Cube TLD, cube
-compare+`TEX.GRAD`, and bad cube layer counts fault with descriptor code 1.
+non-volume descriptors ignore `ra+7` and always select layer 0.  Cube TLD,
+cube compare+`TEX.GRAD`, and bad cube layer counts fault with descriptor
+code 1.  Volume descriptors set flag bit 28, carry base depth in the
+`MIP_COUNT` high 16 bits (must have bits 7/27 clear), put the W address mode
+in flags bits 29..30, and read normalized W / signed TLD z from `ra+7`; mip
+levels halve depth (minimum 1) and pack `depth_i` z-slices per level.  W uses
+the same exact `FloatToQ16` transform as U/V, nearest selects one texel,
+linear filters U/V bilinearly per z slice for the two clamped slices and
+blends the two 8-bit results by `(b0*(65536-tz)+b1*tz+32768)>>16` (8 taps
+maximum), `CLAMP_TO_BORDER` in W returns the border colour, integer volumes
+stay nearest/TLD raw, `TEX.GRAD` uses only U/V derivatives (W derivative not
+carried), and TLD z out of `[0, depth)` faults code 3.  Volume compressed
+formats, volume anisotropy, array/cube flags on volume descriptors, and
+out-of-range volume depth fault descriptor code 1.
 Nearest/bilinear, nearest-mip or trilinear mip selection,
 CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (transparent black,
 opaque black or opaque white), and per-lane RGBA F32 in `rd..rd+3`.  RGBA8
@@ -948,21 +962,24 @@ on depth formats and only for TEX/TEX.GRAD, compare+anisotropy rejected,
 anisotropy only on colour formats and not TLD, format 0..21, compressed
 base/pitch/stride alignment to the 8/16-byte block size, mip count <= 13, mip
 stride 0 or a multiple of 4, `minLod <= maxLod`, arrayed layer count 1..64
-with flag bit 7 and exactly 0 without it, reserved flag bits 27..31 and
+with flag bit 7 and exactly 0 without it, cube face count 6 or 6*N up to 60
+with bit 27, volume depth 1..256 with bit 28 (and no array/cube/compressed/
+anisotropy), W address bits 29..30 zero without bit 28, reserved bit 31 and
 border colour 0..2); a bad descriptor or unsupported/illegal ASTC block faults
 with code 1, TLD outside the image with code 3, non-uniform `rb` with code 1.
 Integer CLAMP_TO_BORDER yields integer words (0/0/0/0, 0/0/0/1 or 1/1/1/1),
 matching the emulator and RefBackend.
 `useMmu=true` faults loudly because the TMU samples physical image addresses.
 
-**Descriptor flags (G6.6f/G6.6j/G6.6k).**  In addition to the existing bit 0
-sRGB, bit 1 trilinear, bits 2..3 border colour, bits 4..5 anisotropy, bit 6
-compare, bit 7 arrayed (G6.6j 2D array / G6.6k cube array; layer or face
-count in `MIP_COUNT` bits 16..31), bits 8..15 signed Q4.4 bias, bits 16..18
-compare op, bits 19..22 / 23..26 implicit-LOD `minLod` / `maxLod` clamp
-(each quantized to an integer mip level 0..15, 15 saturating to
+**Descriptor flags (G6.6f/G6.6j/G6.6k/G6.6l).**  In addition to the existing
+bit 0 sRGB, bit 1 trilinear, bits 2..3 border colour, bits 4..5 anisotropy,
+bit 6 compare, bit 7 arrayed (G6.6j 2D array / G6.6k cube array; layer or
+face count in `MIP_COUNT` bits 16..31), bits 8..15 signed Q4.4 bias, bits
+16..18 compare op, bits 19..22 / 23..26 implicit-LOD `minLod` / `maxLod`
+clamp (each quantized to an integer mip level 0..15, 15 saturating to
 `mipCount-1` = `VK_LOD_CLAMP_NONE`), and bit 27 cube descriptor (G6.6k),
-bits 28..31 remain reserved.  The ICD writes `round(clamp(VkSampler
+**bit 28 is the G6.6l volume descriptor**, **bits 29..30 are its W address
+mode (clamp/repeat/mirror/border)**, and bit 31 remains reserved.  The ICD writes `round(clamp(VkSampler
 minLod/maxLod, 0, 15))`; the clamp is applied after the bias and only for
 `TEX.GRAD`.
 
@@ -1110,16 +1127,39 @@ RefBackend/ICD and the Python emulator execute the same integer contract.
 
 **Deferred in the TMU.**  Full rotated elliptical anisotropy (arbitrary
 eigenvector direction and minor-axis filtering), seamless cross-face cube
-filtering, implicit-LOD cube shadows, 3D/multisample-array sampling (bounded
-2D arrays up to 64 layers and cube/cube arrays up to 60 face layers are
-implemented face-locally), ASTC HDR endpoint modes, 3/4 partitions, ASTC 3D
+filtering, implicit-LOD cube shadows, multisample-array sampling (bounded 2D
+arrays up to 64 layers, cube/cube arrays up to 60 face layers and 3D volumes
+up to depth 256 are implemented slice/face-locally), compressed/anisotropic
+3D volumes and 3D shadow sampling via a GLSL surface (no `sampler3DShadow`
+type; the shared TMU/emulator/RefBackend/compiler implement the SPIR-V
+`OpImageSampleDref*` path), ASTC HDR endpoint modes, 3/4 partitions, ASTC 3D
 and footprints other than 4x4/6x6/8x8, four TMUs/SM, a shared L1T,
 MMU-translated texture addresses, MSAA fragment derivatives, and sRGB
 render-target encode.  Vulkan
 exposes RGBA8 UINT/SINT only (nearest-only, one mip, TEX/TLD; no filtering or
 LOD sampling); R8/RG8 integer formats and integer render targets/storage
 images are rejected loudly, and BC1..BC5 plus the bounded ASTC subset above
-are implemented.
+are implemented (uncompressed 3D volumes additionally support RGBA8
+UNORM/sRGB/UINT/SINT and R8/R16/D16/D32 shadow formats).
+
+**G6.6l volume evidence.**  `tests/tmu/run.sh` reports the sampling bench at
+18,118 cycles / 948 line reads / 300 instructions / 59 TLD / 16 TXL / 5,143
+texel fetches / 83 bilinear + 89 trilinear lanes / 63 expected faults /
+4,795 hits / 948 misses, adding volume nearest/trilinear, TXL and TEX.GRAD
+mip-depth-halving, W repeat/mirror/white-border, TLD z fetch, RGBA8_UINT
+nearest/TLD, R8 compare trilinear and volume descriptor/depth/z faults
+(cache bench unchanged at 91 cycles / 12 checks).  `tests/run_tex_sim.py`
+reports 148 positive cases and 72 fault cases matched word-for-word in
+353,092 counted cycles (volume section 41,876 cycles: RGBA8 nearest/linear/
+trilinear/W-repeat/mirror/border, UINT nearest/TLD, R8 compare nearest/linear,
+seven code-1 descriptor faults and two code-3 TLD z faults).  The Vulkan
+`texture_volume_host` row passes with 1,168-byte layout/readback across 3
+mips (depths 4/2/1), z-offset and padded slice copies, four shadow-format
+transfers, four 16x16 draws (nearest/linear/trilinear/explicit Lod0), four
+32-lane integer compute records and the negative matrix; `texture_volume_rtl`
+reports 0/6,144 RefBackend-vs-RTL byte differences, four 2,025-cycle compute
+dispatches and four 16x16 draws (raster 5,021 / ROP 8,088 cycles, FS 21,481 /
+28,649 / 37,865 / 15,337 cycles).
 
 **Texture cache.**  4 KiB per CU, 64-byte lines, 2-way, 32 sets
 (`addr[10:6]` index, `addr[39:11]` tag), 4x16-byte sector-valid bits, LRU,

@@ -637,6 +637,8 @@ bool SimBackendImpl::relocate_constant_addresses(
         const uint32_t mips = mips_raw <= 1 ? 1u : mips_raw;
         const bool arrayed = (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
         const bool cube = (flags & abi::TEXTURE_FLAG_CUBE) != 0;
+        const bool volume = (flags & abi::TEXTURE_FLAG_VOLUME) != 0;
+        const uint32_t depth = volume ? (mip_word >> 16) : 1u;
         const uint32_t layers =
             (arrayed || cube) ? (mip_word >> 16) : 1u;
         const bool compressed = (format >= 4 && format <= 11) ||
@@ -659,6 +661,8 @@ bool SimBackendImpl::relocate_constant_addresses(
         for (uint32_t m = 0; m < mips; ++m) {
             const uint32_t w = std::max(1u, width >> m);
             const uint32_t h = std::max(1u, height >> m);
+            const uint32_t d =
+                volume ? std::max(1u, depth >> m) : 1u;
             const uint32_t row_pitch =
                 m == 0 ? pitch
                        : (compressed
@@ -666,7 +670,7 @@ bool SimBackendImpl::relocate_constant_addresses(
                               : w * bpp);
             const uint32_t rows =
                 compressed ? (h + bh - 1) / bh : h;
-            layer_bytes += static_cast<uint64_t>(row_pitch) * rows;
+            layer_bytes += static_cast<uint64_t>(row_pitch) * rows * d;
         }
         const uint64_t range =
             layer_bytes * (layers ? static_cast<uint64_t>(layers) : 1ull);

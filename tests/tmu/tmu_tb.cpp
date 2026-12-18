@@ -118,8 +118,11 @@ static void writeDesc(uint64_t addr, const Desc &d) {
 // tightly packed.  A non-zero mipStride places level i at base + i*stride.
 struct Level {
   uint64_t base = 0;
-  uint32_t w = 1, h = 1, pitch = 4, rows = 1;
+  uint32_t w = 1, h = 1, d = 1, pitch = 4, rows = 1;
+  uint64_t slice = 4;
 };
+static bool is_volume(const Desc &d) { return (d.flags & (1u << 28)) != 0; }
+static uint32_t wrap_w(const Desc &d) { return (d.flags >> 29) & 3u; }
 static bool is_bc(uint32_t fmt) { return fmt >= 4 && fmt <= 11; }
 static bool is_astc(uint32_t fmt) { return fmt >= 16 && fmt <= 21; }
 static bool is_comp(uint32_t fmt) { return is_bc(fmt) || is_astc(fmt); }
@@ -150,11 +153,12 @@ static uint64_t layerStrideOf(const Desc &d) {
   for (uint32_t j = 0; j < mips; j++) {
     const uint32_t w = std::max(1u, d.width >> j);
     const uint32_t h = std::max(1u, d.height >> j);
+    const uint32_t dd = is_volume(d) ? std::max(1u, d.layerCount >> j) : 1u;
     const uint32_t p = j == 0 ? d.pitch
                               : (comp ? ((w + bw - 1) / bw) * block_bytes(d.format)
                                       : w * fmt_bpp(d.format));
     const uint32_t rows = comp ? (h + bh - 1) / bh : h;
-    total += static_cast<uint64_t>(p) * rows;
+    total += static_cast<uint64_t>(p) * rows * dd;
   }
   return total;
 }
@@ -162,6 +166,7 @@ static Level levelOf(const Desc &d, uint32_t i, uint32_t layer = 0) {
   Level l;
   l.w = std::max(1u, d.width >> i);
   l.h = std::max(1u, d.height >> i);
+  l.d = is_volume(d) ? std::max(1u, d.layerCount >> i) : 1u;
   const bool comp = is_comp(d.format);
   uint32_t bw = 4, bh = 4;
   block_dims(d.format, &bw, &bh);
@@ -172,6 +177,7 @@ static Level levelOf(const Desc &d, uint32_t i, uint32_t layer = 0) {
                    : l.w * fmt_bpp(d.format);
   }
   l.rows = comp ? (l.h + bh - 1) / bh : l.h;
+  l.slice = static_cast<uint64_t>(l.pitch) * l.rows;
   uint64_t off = 0;
   if (d.mipStride) {
     off = static_cast<uint64_t>(i) * d.mipStride;
@@ -179,11 +185,12 @@ static Level levelOf(const Desc &d, uint32_t i, uint32_t layer = 0) {
     for (uint32_t j = 0; j < i; j++) {
       const uint32_t w = std::max(1u, d.width >> j);
       const uint32_t h = std::max(1u, d.height >> j);
+      const uint32_t dd = is_volume(d) ? std::max(1u, d.layerCount >> j) : 1u;
       const uint32_t p = j == 0 ? d.pitch
                                 : (comp ? ((w + bw - 1) / bw) * block_bytes(d.format)
                                         : w * fmt_bpp(d.format));
       const uint32_t rows = comp ? (h + bh - 1) / bh : h;
-      off += static_cast<uint64_t>(p) * rows;
+      off += static_cast<uint64_t>(p) * rows * dd;
     }
   }
   l.base = d.base + static_cast<uint64_t>(layer) * layerStrideOf(d) + off;
@@ -389,6 +396,9 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     return f2b(c / 255.0f);
   };
   const bool cube = (d.flags & (1u << 27)) != 0;
+  const bool volume = is_volume(d);
+  const uint32_t ww = wrap_w(d);
+  const uint32_t volDepth = volume ? d.layerCount : 1u;
   uint32_t layer = 0;
   uint32_t cubeQu = 0, cubeQv = 0;
   if (cube) {
@@ -410,7 +420,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       layer = 0;
     }
   }
-  auto fetch = [&](uint32_t mip, uint32_t x, uint32_t y) {
+  auto fetch = [&](uint32_t mip, uint32_t x, uint32_t y,
+                   uint32_t z = 0) {
     Level l = levelOf(d, mip, layer);
     if (comp) {
       uint64_t p = l.base + static_cast<uint64_t>(y / bh) * l.pitch +
@@ -428,26 +439,38 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       }
       return std::array<uint8_t, 4>{c.r, c.g, c.b, c.a};
     }
-    uint64_t p = l.base + static_cast<uint64_t>(y) * l.pitch + bpp * x;
+    uint64_t p = l.base + (volume ? static_cast<uint64_t>(z) * l.slice : 0) +
+                 static_cast<uint64_t>(y) * l.pitch + bpp * x;
     return std::array<uint8_t, 4>{mem[p], mem[p + 1], mem[p + 2], mem[p + 3]};
   };
-  auto fetch_raw = [&](uint32_t mip, uint32_t x, uint32_t y) -> uint32_t {
+  auto fetch_raw = [&](uint32_t mip, uint32_t x, uint32_t y,
+                       uint32_t z = 0) -> uint32_t {
     Level l = levelOf(d, mip, layer);
-    uint64_t p = l.base + static_cast<uint64_t>(y) * l.pitch + bpp * x;
+    uint64_t p = l.base + (volume ? static_cast<uint64_t>(z) * l.slice : 0) +
+                 static_cast<uint64_t>(y) * l.pitch + bpp * x;
     if (bpp == 1) return mem[p];
     if (bpp == 2) return mem[p] | (static_cast<uint32_t>(mem[p + 1]) << 8);
     return mem32(p);
   };
   if (op == 3) {
+    uint32_t z = 0;
+    if (volume) {
+      if (static_cast<int32_t>(layerBits) < 0 ||
+          static_cast<int32_t>(layerBits) >= static_cast<int32_t>(volDepth))
+        return {0, 0, 0, 0};
+      z = layerBits;
+    }
     auto c = fetch(0, static_cast<uint32_t>(static_cast<int32_t>(uBits)),
-                   static_cast<uint32_t>(static_cast<int32_t>(vBits)));
+                   static_cast<uint32_t>(static_cast<int32_t>(vBits)), z);
     return {encode(c[0]), encode(c[1]), encode(c[2]), encode(c[3])};
   }
-  float u, v;
+  float u, v, w = 0.0f;
   std::memcpy(&u, &uBits, 4);
   std::memcpy(&v, &vBits, 4);
+  if (volume) std::memcpy(&w, &layerBits, 4);
   if (!cube && ((d.wrapU == 3 && outside01(u)) ||
-                (d.wrapV == 3 && outside01(v)))) {
+                (d.wrapV == 3 && outside01(v)) ||
+                (volume && ww == 3 && outside01(w)))) {
     if (cmp) {
       const uint32_t border = (d.flags >> 2) & 0x3;
       const uint32_t white = border == 2 ? 1u : 0u;
@@ -469,6 +492,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   }
   const uint32_t qu = cube ? cubeQu : coord_q16(u, d.wrapU);
   const uint32_t qv = cube ? cubeQv : coord_q16(v, d.wrapV);
+  const uint32_t qw = volume ? coord_q16(w, ww) : 0u;
 
   // G6.6f derivative conversion shared with the RTL/emulator/RefBackend.
   auto deriv_mag = [](uint32_t bits) -> uint32_t {
@@ -508,6 +532,72 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   }
   auto sampleMip = [&](uint32_t mip, int32_t off) {
     Level l = levelOf(d, mip, layer);
+    if (volume) {
+      const int64_t sx = static_cast<int64_t>(qu) * l.w;
+      const int64_t sy = static_cast<int64_t>(qv) * l.h;
+      const int64_t sz = static_cast<int64_t>(qw) * l.d;
+      if (!bilinear) {
+        const uint32_t x = clampIndex(sx >> 16, l.w);
+        const uint32_t y = clampIndex(sy >> 16, l.h);
+        const uint32_t z = clampIndex(sz >> 16, l.d);
+        if (cmp) {
+          const uint32_t b =
+              cmp_bit(d, fetch_raw(mip, x, y, z), refBits);
+          return std::array<uint8_t, 4>{static_cast<uint8_t>(b),
+                                        static_cast<uint8_t>(b),
+                                        static_cast<uint8_t>(b), 255};
+        }
+        return fetch(mip, x, y, z);
+      }
+      const int64_t fxs = sx - 32768;
+      const int64_t fys = sy - 32768;
+      const int64_t fzs = sz - 32768;
+      const int64_t x0 = fxs >> 16, y0 = fys >> 16, z0 = fzs >> 16;
+      const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
+      const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
+      const uint32_t tz = static_cast<uint32_t>(fzs) & 0xffffu;
+      const uint32_t ix0 = clampIndex(x0, l.w),
+                     ix1 = clampIndex(x0 + 1, l.w);
+      const uint32_t iy0 = clampIndex(y0, l.h),
+                     iy1 = clampIndex(y0 + 1, l.h);
+      const uint32_t iz0 = clampIndex(z0, l.d),
+                     iz1 = clampIndex(z0 + 1, l.d);
+      const int64_t invx = 65536 - tx, invy = 65536 - ty;
+      auto bilin = [&](uint32_t z) {
+        std::array<uint8_t, 4> c00, c10, c01, c11;
+        if (cmp) {
+          auto bit = [&](uint32_t xi, uint32_t yi) {
+            const uint32_t b =
+                cmp_bit(d, fetch_raw(mip, xi, yi, z), refBits);
+            return std::array<uint8_t, 4>{static_cast<uint8_t>(b),
+                                          static_cast<uint8_t>(b),
+                                          static_cast<uint8_t>(b), 255};
+          };
+          c00 = bit(ix0, iy0); c10 = bit(ix1, iy0);
+          c01 = bit(ix0, iy1); c11 = bit(ix1, iy1);
+        } else {
+          c00 = fetch(mip, ix0, iy0, z); c10 = fetch(mip, ix1, iy0, z);
+          c01 = fetch(mip, ix0, iy1, z); c11 = fetch(mip, ix1, iy1, z);
+        }
+        std::array<uint8_t, 4> o{};
+        for (int c = 0; c < 4; c++) {
+          int64_t h0 = static_cast<int64_t>(c00[c]) * invx +
+                       static_cast<int64_t>(c10[c]) * tx;
+          int64_t h1 = static_cast<int64_t>(c01[c]) * invx +
+                       static_cast<int64_t>(c11[c]) * tx;
+          uint64_t val = static_cast<uint64_t>(h0) * invy +
+                         static_cast<uint64_t>(h1) * ty;
+          o[c] = static_cast<uint8_t>((val + (1ull << 31)) >> 32);
+        }
+        return o;
+      };
+      const auto b0 = bilin(iz0), b1 = bilin(iz1);
+      std::array<uint8_t, 4> out{};
+      for (int c = 0; c < 4; c++)
+        out[c] = static_cast<uint8_t>(
+            (b0[c] * (65536 - tz) + b1[c] * tz + 32768) >> 16);
+      return out;
+    }
     const int64_t sx = static_cast<int64_t>(qu) * l.w + (axis_v ? 0 : off);
     const int64_t sy = static_cast<int64_t>(qv) * l.h + (axis_v ? off : 0);
     if (!bilinear) {
@@ -1871,7 +1961,7 @@ int main(int argc, char **argv) {
   Desc df = d; df.format = 12;  // beyond the BC1..BC5 range
   Desc dmi = d; dmi.mipCount = 14;
   Desc dst = d; dst.mipStride = 2;
-  Desc dfl = d; dfl.flags = 1u << 28;  // reserved bit 28
+  Desc dfl = d; dfl.flags = 1u << 31;  // reserved bit 31
   Desc dfl2 = d; dfl2.flags = 3u << 2;  // border colour 3 is unsupported
   Desc dil = d; dil.format = 2; dil.filter = 1;  // integer + linear
   Bad bads[] = {{df, "unsupported format faults"},
@@ -2487,6 +2577,249 @@ int main(int argc, char **argv) {
       check(rb.fault && rb.code == 3,
             "cube array out-of-range/NaN/inf index faults code 3");
     }
+  }
+  // ------------------------------------------------------------------
+  // G6.6l: bounded 3D/volume sampling (flag bit 28, depth in MIP_COUNT high
+  // 16 bits, W in ra+7, W address mode in flags bits 29..30).
+  // ------------------------------------------------------------------
+  {
+    const uint32_t kMask = 0xff;
+    Desc dv;
+    dv.base = 0x80000; dv.width = 8; dv.height = 8; dv.pitch = 32;
+    dv.mipCount = 3; dv.layerCount = 4;
+    dv.flags = (1u << 28) | (15u << 23);
+    for (uint32_t mip = 0; mip < 3; mip++) {
+      Level l = levelOf(dv, mip, 0);
+      for (uint32_t z = 0; z < l.d; z++)
+        for (uint32_t y = 0; y < l.h; y++)
+          for (uint32_t x = 0; x < l.w; x++)
+            putTexel(l.base + z * l.slice, l.pitch, x, y,
+                     static_cast<uint8_t>(15 + z * 53 + mip * 17 +
+                                          x * 7 + y * 3),
+                     static_cast<uint8_t>(210 - z * 29 - mip * 9 -
+                                          x * 5 + y * 11),
+                     static_cast<uint8_t>(40 + z * 19 + mip * 23 +
+                                          x * 13 + y * 2),
+                     static_cast<uint8_t>(255 - z * 25 - mip * 10));
+    }
+    uint32_t wF[32]{};
+    float us[8] = {0.13f, 0.37f, 0.61f, 0.84f,
+                   0.22f, 0.48f, 0.71f, 0.93f};
+    float vs[8] = {0.67f, 0.29f, 0.53f, 0.11f,
+                   0.72f, 0.39f, 0.81f, 0.24f};
+    float ws[8] = {0.0f, 0.24f, 0.25f, 0.49f,
+                   0.51f, 0.75f, 0.99f, 1.0f};
+    for (int l = 0; l < 8; l++) {
+      std::memcpy(&u[l], &us[l], 4);
+      std::memcpy(&v[l], &vs[l], 4);
+      wF[l] = f2b(ws[l]);
+    }
+    writeDesc(0x900, dv);
+    pulseInvalidate();
+    runModelCase("volume nearest clamp z slices", dv, false, false, kMask,
+                 u, v, false, nullptr, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, wF);
+    Desc dvl = dv;
+    dvl.filter = 1;
+    writeDesc(0x900, dvl);
+    pulseInvalidate();
+    runModelCase("volume trilinear U/V/W", dvl, false, true, kMask, u, v,
+                 false, nullptr, nullptr, false, nullptr, nullptr, nullptr,
+                 nullptr, wF);
+
+    // Mip selection halves depth: level 0 depth 4, level 1 depth 2,
+    // level 2 depth 1.  Explicit TXL and implicit TEX.GRAD.
+    uint32_t lodV[32]{};
+    float lv[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 0.25f, 1.75f};
+    for (int l = 0; l < 8; l++) lodV[l] = f2b(lv[l]);
+    Desc dvt = dv;
+    dvt.filter = 1;
+    dvt.flags = (1u << 28) | 2u | (15u << 23);
+    writeDesc(0x900, dvt);
+    pulseInvalidate();
+    runModelCase("volume TXL trilinear mip depth halving", dvt, false, true,
+                 kMask, u, v, true, lodV, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, wF);
+
+    uint32_t gdxu[32]{}, gdyv[32]{};
+    float gm[8] = {0.0625f, 0.125f, 0.1875f, 0.25f,
+                   0.375f, 0.5f, 0.75f, 1.0f};
+    for (int l = 0; l < 8; l++) {
+      gdxu[l] = f2b(gm[l]);
+      gdyv[l] = f2b(gm[(l + 3) & 7]);
+    }
+    runModelCase("volume TEX.GRAD implicit LOD mip halving", dvt, false,
+                 true, kMask, u, v, false, nullptr, nullptr, true, gdxu,
+                 nullptr, nullptr, gdyv, wF);
+
+    // W repeat/mirror/border address modes.
+    Desc dvr = dvl;
+    dvr.flags = (1u << 28) | (1u << 29) | (15u << 23);
+    writeDesc(0x900, dvr);
+    pulseInvalidate();
+    float wr[8] = {-0.25f, 1.25f, 0.5f, 2.75f,
+                   -1.75f, 3.5f, 0.125f, 1.875f};
+    for (int l = 0; l < 8; l++) wF[l] = f2b(wr[l]);
+    runModelCase("volume linear W repeat", dvr, false, true, kMask, u, v,
+                 false, nullptr, nullptr, false, nullptr, nullptr, nullptr,
+                 nullptr, wF);
+
+    Desc dvm = dvl;
+    dvm.flags = (1u << 28) | (2u << 29) | (15u << 23);
+    writeDesc(0x900, dvm);
+    pulseInvalidate();
+    runModelCase("volume linear W mirror", dvm, false, true, kMask, u, v,
+                 false, nullptr, nullptr, false, nullptr, nullptr, nullptr,
+                 nullptr, wF);
+
+    Desc dvb = dv;
+    dvb.flags = (1u << 28) | (3u << 29) | (2u << 2) | (15u << 23);
+    writeDesc(0x900, dvb);
+    pulseInvalidate();
+    float wb[8] = {-0.2f, 1.2f, 0.4f, 0.6f,
+                   -0.2f, 1.2f, 0.4f, 0.6f};
+    for (int l = 0; l < 8; l++) wF[l] = f2b(wb[l]);
+    runModelCase("volume border W opaque white", dvb, false, false, kMask,
+                 u, v, false, nullptr, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, wF);
+
+    // TLD volume fetch (signed z in ra+7), including integer format.
+    {
+      uint32_t zI[32]{};
+      writeDesc(0x900, dv);
+      pulseInvalidate();
+      for (int l = 0; l < 8; l++) {
+        int x = l, y = (l * 3) & 7, z = l & 3;
+        std::memcpy(&u[l], &x, 4);
+        std::memcpy(&v[l], &y, 4);
+        zI[l] = static_cast<uint32_t>(z);
+      }
+      runModelCase("volume TLD fetch z slices", dv, true, false, kMask, u, v,
+                   false, nullptr, nullptr, false, nullptr, nullptr,
+                   nullptr, nullptr, zI);
+
+      Desc dvi;
+      dvi.base = 0x84000; dvi.width = 4; dvi.height = 4; dvi.pitch = 16;
+      dvi.mipCount = 1; dvi.layerCount = 3; dvi.format = 2;
+      dvi.flags = 1u << 28;
+      for (uint32_t z = 0; z < 3; z++) {
+        Level l = levelOf(dvi, 0, 0);
+        for (uint32_t y = 0; y < 4; y++)
+          for (uint32_t x = 0; x < 4; x++)
+            putTexel(l.base + z * l.slice, l.pitch, x, y,
+                     static_cast<uint8_t>(10 + z * 70 + x * 11),
+                     static_cast<uint8_t>(200 - z * 40 - y * 9),
+                     static_cast<uint8_t>(30 + x * 30 + z * 5),
+                     static_cast<uint8_t>(250 - z * 20 - y * 3));
+      }
+      writeDesc(0x900, dvi);
+      pulseInvalidate();
+      for (int l = 0; l < 6; l++) {
+        int x = l & 3, y = (l >> 1) & 3, z = l % 3;
+        std::memcpy(&u[l], &x, 4);
+        std::memcpy(&v[l], &y, 4);
+        zI[l] = static_cast<uint32_t>(z);
+      }
+      runModelCase("volume RGBA8_UINT TLD fetch", dvi, true, false, 0x3f, u,
+                   v, false, nullptr, nullptr, false, nullptr, nullptr,
+                   nullptr, nullptr, zI);
+      for (int l = 0; l < 6; l++) {
+        float fu = 0.12f + 0.14f * l, fv = 0.71f - 0.11f * l;
+        float fw = 0.08f + 0.16f * l;
+        std::memcpy(&u[l], &fu, 4);
+        std::memcpy(&v[l], &fv, 4);
+        wF[l] = f2b(fw);
+      }
+      runModelCase("volume RGBA8_UINT nearest", dvi, false, false, 0x3f, u, v,
+                   false, nullptr, nullptr, false, nullptr, nullptr, nullptr,
+                   nullptr, wF);
+    }
+
+    // 3D shadow compare (R8 volume, nearest + trilinear PCF).
+    {
+      Desc dd;
+      dd.base = 0x85000; dd.width = 4; dd.height = 4; dd.pitch = 4;
+      dd.mipCount = 1; dd.layerCount = 2; dd.format = 12; dd.filter = 1;
+      dd.flags = (1u << 28) | (1u << 6) | (3u << 16);  // LEQUAL
+      for (uint32_t z = 0; z < 2; z++) {
+        Level l = levelOf(dd, 0, 0);
+        for (uint32_t y = 0; y < 4; y++)
+          for (uint32_t x = 0; x < 4; x++)
+            mem[l.base + z * l.slice + y * l.pitch + x] =
+                static_cast<uint8_t>((z ? 230 - x * 40 - y * 80
+                                        : 10 + x * 40 + y * 80) & 0xff);
+      }
+      uint32_t refs[32]{};
+      for (int l = 0; l < 8; l++) {
+        float fu = 0.1f + 0.11f * l, fv = 0.86f - 0.09f * l;
+        float fw = 0.1f + 0.12f * l, ref = 0.25f + 0.07f * l;
+        std::memcpy(&u[l], &fu, 4);
+        std::memcpy(&v[l], &fv, 4);
+        wF[l] = f2b(fw);
+        refs[l] = f2b(ref);
+      }
+      writeDesc(0x900, dd);
+      pulseInvalidate();
+      runModelCase("volume R8 compare trilinear", dd, false, true, kMask, u,
+                   v, false, nullptr, refs, false, nullptr, nullptr, nullptr,
+                   nullptr, wF);
+    }
+
+    // Descriptor validation and deterministic W/z faults.
+    Desc badv = dv;
+    badv.layerCount = 0;
+    writeDesc(0x900, badv);
+    pulseInvalidate();
+    Sample rv0 = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                        wF);
+    check(rv0.fault && rv0.code == 1, "volume depth 0 faults code 1");
+    badv = dv; badv.layerCount = 257;
+    writeDesc(0x900, badv);
+    pulseInvalidate();
+    Sample rv257 = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                          nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                          wF);
+    check(rv257.fault && rv257.code == 1, "volume depth 257 faults code 1");
+    badv = dv; badv.layerCount = 4; badv.flags |= (1u << 7);
+    writeDesc(0x900, badv);
+    pulseInvalidate();
+    Sample rva = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                        wF);
+    check(rva.fault && rva.code == 1, "volume arrayed flag faults code 1");
+    badv = dv; badv.layerCount = 4; badv.flags = (1u << 28) | (1u << 4);
+    writeDesc(0x900, badv);
+    pulseInvalidate();
+    Sample rvan = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         wF);
+    check(rvan.fault && rvan.code == 1,
+          "volume anisotropy descriptor faults code 1");
+    badv = dv; badv.layerCount = 4; badv.format = 4;
+    writeDesc(0x900, badv);
+    pulseInvalidate();
+    Sample rvc = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                        wF);
+    check(rvc.fault && rvc.code == 1, "volume BC format faults code 1");
+    // TLD z out of range / negative faults code 3.
+    writeDesc(0x900, dv);
+    pulseInvalidate();
+    uint32_t zbad[32]{};
+    int xb = 1, yb = 2;
+    std::memcpy(&u[0], &xb, 4);
+    std::memcpy(&v[0], &yb, 4);
+    zbad[0] = 4;
+    Sample rtz4 = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         zbad);
+    check(rtz4.fault && rtz4.code == 3, "volume TLD z 4 of 4 faults code 3");
+    zbad[0] = static_cast<uint32_t>(-1);
+    Sample rtzm = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         zbad);
+    check(rtzm.fault && rtzm.code == 3, "volume TLD z -1 faults code 3");
   }
   std::printf("tmu-tb summary: cycles=%llu mem=%llu insts=%u tlds=%u "
               "txl=%u texels=%u bilinear=%u trilinear=%u faults=%u hits=%u "

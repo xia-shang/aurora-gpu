@@ -238,6 +238,36 @@ constexpr uint32_t TEXTURE_MAX_LAYERS = 64;
 constexpr uint32_t TEXTURE_FLAG_CUBE = 1u << 27;
 constexpr uint32_t TEXTURE_CUBE_FACES = 6;
 constexpr uint32_t TEXTURE_CUBE_MAX_LAYERS = 60;
+// Bit 28: 3D (volume) descriptor (G6.6l).  The image is a single-layer volume
+// with tightly packed z-slices inside every mip level; the high 16 bits of
+// TEXTURE_MIP_COUNT carry the base depth (1..TEXTURE_MAX_DEPTH) instead of an
+// array layer count, and bit 7 (arrayed) / bit 27 (cube) must be clear.  The
+// normalized W coordinate is passed per lane in ra+7 (F32 for TEX/TXL/
+// TEX.GRAD, signed i32 for TLD), using the same operand slot as 2D array
+// layers.  Bits 29..30 carry the 2-bit W address mode (0 clamp, 1 repeat,
+// 2 mirrored, 3 border) and must be zero on non-volume descriptors.  BC/ASTC
+// compression and anisotropy are rejected loudly for volumes.  Mip levels
+// halve width, height and depth (minimum 1); each level stores depth_i slices
+// of pitch_i * rows_i bytes.
+constexpr uint32_t TEXTURE_FLAG_VOLUME = 1u << 28;
+constexpr uint32_t TEXTURE_ADDRESS_W_SHIFT = 29;
+constexpr uint32_t TEXTURE_ADDRESS_W_MASK = 0x3u;
+constexpr uint32_t TEXTURE_MAX_DEPTH = 256;
+// W sampling uses the same fixed-point coordinate contract as U/V:
+// clamp/mirror/border produce Q16.16 in [0, 65536] and repeat produces the
+// fractional part; nearest selects floor(q * depth / 65536) clamped to
+// [0, depth-1] and linear interpolates the two clamped z slices with the
+// Q16.16 fraction of (q * depth - 0.5).  CLAMP_TO_BORDER returns the border
+// colour when W is outside [0,1], matching U/V.  TLD requires 0 <= z < depth
+// and faults with code 3 otherwise.  Linear filtering is trilinear (four UV
+// taps per slice x two slices = 8 taps): each slice is bilinearly filtered
+// with the exact 2D contract and the two slice results are blended by the W
+// fraction with round-to-nearest.  TEX.GRAD uses only the U/V derivative
+// contract above (the W derivative is not part of the bounded AISA operand
+// block); mip selection still halves depth.
+constexpr uint32_t TEXTURE_MAX_MIP_DEPTH = 256;
+constexpr uint32_t TEXTURE_MAX_W = 4096;
+constexpr uint32_t TEXTURE_MAX_H = 4096;
 // Bits 16..18: VkCompareOp (0 NEVER .. 7 ALWAYS); the reference is the left
 // operand, matching GLSL texture(sampler2DShadow, vec3).
 constexpr uint32_t TEXTURE_COMPARE_OP_SHIFT = 16;
@@ -250,7 +280,9 @@ constexpr uint32_t TEXTURE_LOD_BIAS_SHIFT = 8;
 constexpr uint32_t TEXTURE_MIN_LOD_SHIFT = 19;
 constexpr uint32_t TEXTURE_MAX_LOD_SHIFT = 23;
 constexpr uint32_t TEXTURE_LOD_CLAMP_MASK = 0xfu;
-constexpr uint32_t TEXTURE_FLAG_VALID = 0x0fffffffu;
+// Bits 0..27 are valid for 2D/array/cube descriptors; bit 28 and bits 29..30
+// are valid only together with the volume flag (bit 31 stays reserved).
+constexpr uint32_t TEXTURE_FLAG_VALID = 0x7fffffffu;
 // Maximum mip count for a 4096-wide base level (log2(4096)+1).
 constexpr uint32_t TEXTURE_MAX_MIPS = 13;
 

@@ -524,6 +524,32 @@ foreach(shader array_fetch array_fetch_i array_bad_storage)
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# ----- G6.6l bounded 3D/volume texture shaders ------------------------------
+foreach(shader volume_sample volume_lod)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+            -o "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+    COMMENT "glslangValidator ${shader}.frag (G6.6l volume)"
+    VERBATIM)
+  add_custom_target(shader_${shader}_frag ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
+endforeach()
+foreach(shader volume_fetch_u volume_fetch_i volume_sample_u volume_sample_i)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp (G6.6l volume)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # ----- textured cube demo shaders -----------------------------------------
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -815,6 +841,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_cube_array_sample_frag shader_cube_lod_frag shader_cube_shadow_frag
   shader_cube_array_shadow_frag shader_cube_integer_lod_frag
   shader_cube_bad_implicit_shadow_frag
+  shader_volume_sample_frag shader_volume_lod_frag
+  shader_volume_fetch_u shader_volume_fetch_i
+  shader_volume_sample_u shader_volume_sample_i
   shader_bda shader_descriptor_indexing)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
@@ -1000,7 +1029,10 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_integer_sample_i shader_integer_implicit
   shader_array_sample_frag shader_array_fetch shader_array_fetch_i
   shader_cube_sample_frag shader_cube_array_sample_frag
-  shader_cube_lod_frag shader_cube_shadow_frag)
+  shader_cube_lod_frag shader_cube_shadow_frag
+  shader_volume_sample_frag shader_volume_lod_frag
+  shader_volume_fetch_u shader_volume_fetch_i
+  shader_volume_sample_u shader_volume_sample_i)
 add_test(NAME texture_sampling COMMAND test_textures)
 add_test(NAME texture_lod COMMAND test_textures)
 set_tests_properties(texture_lod PROPERTIES
@@ -1024,6 +1056,11 @@ set_tests_properties(texture_array_host PROPERTIES
 add_test(NAME texture_cube_host COMMAND test_textures)
 set_tests_properties(texture_cube_host PROPERTIES
   ENVIRONMENT "AURORA_VK_CUBE_ONLY=1")
+# G6.6l: bounded 3D (volume) textures (z-slice layout/transfers, nearest/
+# linear/trilinear sampling, integer fetch/nearest, 3D shadow, negative).
+add_test(NAME texture_volume_host COMMAND test_textures)
+set_tests_properties(texture_volume_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_VOLUME_ONLY=1")
 
 add_executable(test_storage_images tests/test_storage_images.cpp)
 target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1754,6 +1791,20 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/cube_rtl")
   set_tests_properties(texture_cube_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # G6.6l: bounded 3D (volume) textures through the ICD/RefBackend and RTL
+  # SimBackend.  16x16 per-slice nearest/linear/trilinear plus 3D shadow and
+  # integer compute cases must match byte-exact.
+  add_test(NAME texture_volume_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_volume_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/volume_rtl")
+  set_tests_properties(texture_volume_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

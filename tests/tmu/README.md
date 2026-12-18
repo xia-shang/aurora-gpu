@@ -35,13 +35,19 @@ anisotropy, cube-array layer selection (`face + cubeIndex*6`), explicit cube
 R8 compare nearest/2x2 PCF, cube BC1 bilinear, cube RGBA8_UINT nearest, and
 code-1 faults for bad cube layer counts/TLD/compare `TEX.GRAD` plus code-3
 faults for zero directions and out-of-range/NaN/inf cube indices.
+G6.6l adds bounded 3D volume coverage: flag bit 28 with depth in `MIP_COUNT`
+high 16 bits and W address mode in flags bits 29..30, W (or signed TLD z) in
+`ra+7`; nearest slices, trilinear U/V/W (8 taps across two slices), TXL and
+`TEX.GRAD` mip depth halving (4/2/1), W repeat/mirror/opaque-white border,
+TLD z fetch, RGBA8_UINT nearest/TLD, R8 compare trilinear, plus descriptor
+faults (depth 0/257, arrayed, anisotropy, BC) and TLD z code-3 faults.
 
 Last run (one-CU/two-warp SimConfig, 32 lanes, 40-bit addresses):
 
 ```text
-tmu-tb summary: cycles=16607 mem=843 insts=282 tlds=55 txl=15 texels=4663
-                bilinear=77 trilinear=81 faults=56 hits=4384 misses=843
-                memReqs=843
+tmu-tb summary: cycles=18118 mem=948 insts=300 tlds=59 txl=16 texels=5143
+                bilinear=83 trilinear=89 faults=63 hits=4795 misses=948
+                memReqs=948
 cache-tb summary: cycles=91 mem=9 reqs=12 hits=2 misses=9 merge=1 full=4
                   fill=9 evict=2 inv=1
 ```
