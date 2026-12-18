@@ -623,24 +623,50 @@ bool SimBackendImpl::relocate_constant_addresses(
         if (off + abi::TEXTURE_DESCRIPTOR_BYTES > constants->size()) break;
         uint64_t base = 0;
         uint32_t width = 0, height = 0, pitch = 0, format = 0;
+        uint32_t mip_word = 0, flags = 0;
         std::memcpy(&base, constants->data() + off + abi::TEXTURE_TEXEL_BASE, 8);
         std::memcpy(&width, constants->data() + off + abi::TEXTURE_WIDTH, 4);
         std::memcpy(&height, constants->data() + off + abi::TEXTURE_HEIGHT, 4);
         std::memcpy(&pitch, constants->data() + off + abi::TEXTURE_ROW_PITCH, 4);
         std::memcpy(&format, constants->data() + off + abi::TEXTURE_FORMAT, 4);
+        std::memcpy(&mip_word, constants->data() + off + abi::TEXTURE_MIP_COUNT, 4);
+        std::memcpy(&flags, constants->data() + off + abi::TEXTURE_FLAGS, 4);
         if (base == 0) continue;
-        (void)width;
-        uint32_t rows = height;
+        const uint32_t mips_raw = mip_word & 0xffffu;
+        const uint32_t mips = mips_raw <= 1 ? 1u : mips_raw;
+        const uint32_t layers =
+            (flags & abi::TEXTURE_FLAG_ARRAYED) != 0 ? (mip_word >> 16) : 1u;
+        const bool compressed = (format >= 4 && format <= 11) ||
+                                (format >= 16 && format <= 21);
+        uint32_t bw = 4, bh = 4, block_bytes = 0, bpp = 4;
         if (format >= 4 && format <= 11) {
-            // BC rows are 4 texel rows; BC2/BC3/BC5 carry 16-byte blocks.
-            rows = (height + 3) / 4;
+            block_bytes = (format == 6 || format == 7 || format == 8 ||
+                           format == 9 || format == 11) ? 16u : 8u;
         } else if (format >= 16 && format <= 21) {
-            // Bounded ASTC 4x4/6x6/8x8 block rows.
-            const uint32_t bh = (format == 18 || format == 19) ? 6u
-                              : (format == 20 || format == 21) ? 8u : 4u;
-            rows = (height + bh - 1) / bh;
+            block_bytes = 16;
+            bw = bh = (format == 18 || format == 19) ? 6u
+                               : (format == 20 || format == 21) ? 8u : 4u;
+        } else if (format == abi::TEXTURE_FORMAT_R8_UNORM) {
+            bpp = 1;
+        } else if (format == abi::TEXTURE_FORMAT_R16_UNORM ||
+                   format == abi::TEXTURE_FORMAT_D16_UNORM) {
+            bpp = 2;
         }
-        const uint64_t range = static_cast<uint64_t>(pitch) * rows;
+        uint64_t layer_bytes = 0;
+        for (uint32_t m = 0; m < mips; ++m) {
+            const uint32_t w = std::max(1u, width >> m);
+            const uint32_t h = std::max(1u, height >> m);
+            const uint32_t row_pitch =
+                m == 0 ? pitch
+                       : (compressed
+                              ? ((w + bw - 1) / bw) * block_bytes
+                              : w * bpp);
+            const uint32_t rows =
+                compressed ? (h + bh - 1) / bh : h;
+            layer_bytes += static_cast<uint64_t>(row_pitch) * rows;
+        }
+        const uint64_t range =
+            layer_bytes * (layers ? static_cast<uint64_t>(layers) : 1ull);
         uint64_t mapped = 0;
         if (!map_address(rel, base, range, &mapped, error)) {
             if (error)

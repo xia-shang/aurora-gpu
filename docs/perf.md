@@ -361,6 +361,8 @@ Nsight PC-sampling replacement.
 | `0x0f8` | texture misses | RO | TMU cache line allocations |
 | `0x0fc` | texture texels | RO | TEX/TLD texel fetches |
 
+G6.6j array layers reuse the same TMU/cache counters and path (the layer
+offset is added to the mip base address; no new performance register).
 Reading a trace entry: write the entry index to `0x074`, then read
 `0x078..0x08c`. Reading a PC entry: write `0x090`, read `0x094/0x098`.
 

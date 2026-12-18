@@ -233,8 +233,12 @@ struct VkImageView_T {
     VkDevice_T* device = nullptr;
     VkImage_T* image = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
     // Mip levels visible through this view (base mip is always 0).
     uint32_t mip_levels = 1;
+    // G6.6j: array subresource range selected by the view.
+    uint32_t base_array_layer = 0;
+    uint32_t layer_count = 1;
 };
 
 struct VkRenderPass_T {
@@ -713,7 +717,7 @@ VkPhysicalDevice_T* physical_device() {
         l.maxImageDimension2D = 4096;
         l.maxImageDimension3D = 1;
         l.maxImageDimensionCube = 1;
-        l.maxImageArrayLayers = 1;
+        l.maxImageArrayLayers = 64;
         l.maxTexelBufferElements = 0;
         l.maxUniformBufferRange = 65536;
         l.maxStorageBufferRange = kHeapSize;
@@ -1251,9 +1255,18 @@ uint64_t image_mip_offset(const VkImage_T* image, uint32_t mip) {
                                 image_mip_height(image, i));
     return off;
 }
-uint64_t image_mip_size(const VkImage_T* image) {
+// Per-layer packed mip ladder size (level 0 plus all finer levels).
+uint64_t image_layer_size(const VkImage_T* image) {
     const uint32_t mips = image->info.mipLevels ? image->info.mipLevels : 1;
     return image_mip_offset(image, mips);
+}
+uint32_t image_array_layers(const VkImage_T* image) {
+    return image->info.arrayLayers ? image->info.arrayLayers : 1;
+}
+uint64_t image_subresource_offset(const VkImage_T* image, uint32_t layer,
+                                  uint32_t mip) {
+    return static_cast<uint64_t>(layer) * image_layer_size(image) +
+           image_mip_offset(image, mip);
 }
 uint32_t max_mip_levels_for(uint32_t width, uint32_t height) {
     uint32_t n = 1;
@@ -2205,6 +2218,12 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             VkImage_T* image = img.view->image;
+            if (img.view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+                image->info.arrayLayers != 1) {
+                *error = "storage image descriptor requires a non-arrayed 2D "
+                         "view";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if ((image->info.usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0) {
                 *error = "image for descriptor set " + std::to_string(b.set) +
                          " binding " + std::to_string(b.binding) +
@@ -2282,6 +2301,24 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             VkImage_T* image = img.view->image;
+            const bool view_arrayed =
+                img.view->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            if (b.sampled_arrayed != view_arrayed) {
+                *error = "descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         (b.sampled_arrayed
+                              ? " is a 2D array sampler and requires a "
+                                "VK_IMAGE_VIEW_TYPE_2D_ARRAY view"
+                              : " is a non-arrayed sampler and requires a "
+                                "VK_IMAGE_VIEW_TYPE_2D view");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (view_arrayed &&
+                (img.view->layer_count == 0 ||
+                 img.view->layer_count > 64)) {
+                *error = "2D array view layer count is outside 1..64";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if ((image->info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0) {
                 *error = "image for descriptor set " + std::to_string(b.set) +
                          " binding " + std::to_string(b.binding) +
@@ -2403,7 +2440,10 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 *error = "TEX descriptor offset is outside the constant bank";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const uint64_t base = image->device_address;
+            const uint64_t base =
+                image->device_address +
+                static_cast<uint64_t>(img.view->base_array_layer) *
+                    image_layer_size(image);
             const uint32_t width = image->info.extent.width;
             const uint32_t height = image->info.extent.height;
             const uint32_t row_pitch = static_cast<uint32_t>(image->row_pitch);
@@ -2525,10 +2565,15 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             const uint32_t mip_count = img.view->mip_levels
                                            ? img.view->mip_levels
                                            : 1u;
+            const uint32_t layer_count =
+                view_arrayed ? img.view->layer_count : 0u;
+            const uint32_t mip_word =
+                (mip_count & 0xFFFFu) | (layer_count << 16);
             const uint32_t mip_stride = 0;  // packed ladder (ICD layout)
-            std::memcpy(d + aurora::abi::TEXTURE_MIP_COUNT, &mip_count, 4);
+            std::memcpy(d + aurora::abi::TEXTURE_MIP_COUNT, &mip_word, 4);
             std::memcpy(d + aurora::abi::TEXTURE_MIP_STRIDE, &mip_stride, 4);
             uint32_t flags = 0;
+            if (view_arrayed) flags |= aurora::abi::TEXTURE_FLAG_ARRAYED;
             if (srgb) flags |= aurora::abi::TEXTURE_FLAG_SRGB;
             if (img.sampler &&
                 img.sampler->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR)
@@ -2588,10 +2633,13 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             flags |= min_lod << aurora::abi::TEXTURE_MIN_LOD_SHIFT;
             flags |= max_lod << aurora::abi::TEXTURE_MAX_LOD_SHIFT;
             std::memcpy(d + aurora::abi::TEXTURE_FLAGS, &flags, 4);
-            // Keep the descriptor-table slot populated with the image range
-            // too, so a shader that loads the slot as a buffer address sees a
-            // valid (if unused) range rather than a stale value.
-            std::memcpy(constants->data() + b.const_bank_offset, &base, 8);
+            // Keep the descriptor-table slot populated with the whole image
+            // range (base of layer 0, not the view's layer offset) too, so a
+            // shader that loads the slot as a buffer address sees a valid (if
+            // unused) range rather than a stale value.
+            const uint64_t image_base = image->device_address;
+            std::memcpy(constants->data() + b.const_bank_offset, &image_base,
+                        8);
             std::memcpy(constants->data() + b.const_bank_offset + 8,
                         &image->size, 8);
             continue;
@@ -5681,8 +5729,9 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     const uint32_t width = r.imageExtent.width;
     const uint32_t height = r.imageExtent.height;
     const uint32_t mip = r.imageSubresource.mipLevel;
+    const uint32_t base_layer = r.imageSubresource.baseArrayLayer;
+    const uint32_t layer_count = r.imageSubresource.layerCount;
     const uint64_t mip_pitch = image_mip_pitch(image, mip);
-    const uint64_t mip_base = image_mip_offset(image, mip);
     const bool compressed = is_compressed_image_format(image->info.format);
     const uint32_t bpp = format_bytes_per_pixel(image->info.format);
     uint32_t block_w = 4, block_h = 4;
@@ -5700,28 +5749,38 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
             : static_cast<uint64_t>(r.bufferRowLength ? r.bufferRowLength
                                                       : width) *
                   bpp;
-    for (uint64_t y = 0; y < rows; ++y) {
-        const uint64_t img_off =
-            mip_base +
-            (compressed
-                 ? y * mip_pitch +
-                       static_cast<uint64_t>(r.imageOffset.x / block_w) *
-                           compressed_block_bytes(image->info.format)
-                 : static_cast<uint64_t>(r.imageOffset.y + y) * mip_pitch +
-                       static_cast<uint64_t>(r.imageOffset.x) * bpp);
-        const uint64_t buf_off =
-            r.bufferOffset + y * buffer_row_bytes;
-        if (image_to_buffer) {
-            if (!device->memory.write(buffer->device_address + buf_off,
-                                      pixels + img_off, row_bytes, &err)) {
-                *error = "image copy: " + err;
-                return VK_ERROR_DEVICE_LOST;
-            }
-        } else {
-            if (!device->memory.read(buffer->device_address + buf_off,
-                                     pixels + img_off, row_bytes, &err)) {
-                *error = "image copy: " + err;
-                return VK_ERROR_DEVICE_LOST;
+    const uint64_t slice_stride =
+        compressed ? buffer_row_bytes * rows
+                   : buffer_row_bytes *
+                         static_cast<uint64_t>(r.bufferImageHeight
+                                                   ? r.bufferImageHeight
+                                                   : height);
+    for (uint32_t layer = 0; layer < layer_count; ++layer) {
+        const uint64_t mip_base =
+            image_subresource_offset(image, base_layer + layer, mip);
+        const uint64_t layer_buf = r.bufferOffset + layer * slice_stride;
+        for (uint64_t y = 0; y < rows; ++y) {
+            const uint64_t img_off =
+                mip_base +
+                (compressed
+                     ? y * mip_pitch +
+                           static_cast<uint64_t>(r.imageOffset.x / block_w) *
+                               compressed_block_bytes(image->info.format)
+                     : static_cast<uint64_t>(r.imageOffset.y + y) * mip_pitch +
+                           static_cast<uint64_t>(r.imageOffset.x) * bpp);
+            const uint64_t buf_off = layer_buf + y * buffer_row_bytes;
+            if (image_to_buffer) {
+                if (!device->memory.write(buffer->device_address + buf_off,
+                                          pixels + img_off, row_bytes, &err)) {
+                    *error = "image copy: " + err;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+            } else {
+                if (!device->memory.read(buffer->device_address + buf_off,
+                                         pixels + img_off, row_bytes, &err)) {
+                    *error = "image copy: " + err;
+                    return VK_ERROR_DEVICE_LOST;
+                }
             }
         }
     }
@@ -7450,7 +7509,14 @@ vkGetPhysicalDeviceImageFormatProperties(
          is_integer_sampled_format(format))
             ? 1u
             : max_mip_levels_for(4096, 4096);
-    pImageFormatProperties->maxArrayLayers = 1;
+    // 2D array images are sampled/transfer-only (up to 64 layers); attachment
+    // and storage usages stay single-layer.
+    const bool array_capable =
+        (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_STORAGE_BIT)) == 0 &&
+        !is_numeric_color_format(format);
+    pImageFormatProperties->maxArrayLayers = array_capable ? 64u : 1u;
     // 4x/8x images exist only as render-pass attachments: transfer/copy and
     // sampling paths are single-sample.
     const bool attachment_only =
@@ -9229,9 +9295,10 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   pCreateInfo->extent.depth);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (pCreateInfo->arrayLayers != 1) {
-        ICD_ERROR("vkCreateImage: arrayLayers must be 1 (got %u)",
-                  pCreateInfo->arrayLayers);
+    const uint32_t array_layers = pCreateInfo->arrayLayers;
+    if (array_layers == 0 || array_layers > 64) {
+        ICD_ERROR("vkCreateImage: arrayLayers %u is outside 1..64",
+                  array_layers);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const uint32_t max_mips = max_mip_levels_for(pCreateInfo->extent.width,
@@ -9285,7 +9352,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         // Storage images are single-layer, single-level, single-sample RGBA8:
         // the shader path addresses mip 0/layer 0 with a row-pitch descriptor.
         if (pCreateInfo->format != VK_FORMAT_R8G8B8A8_UNORM ||
-            pCreateInfo->mipLevels != 1 || multisampled) {
+            pCreateInfo->mipLevels != 1 || multisampled ||
+            array_layers != 1) {
             ICD_ERROR("vkCreateImage: STORAGE usage requires a 1x, mipLevels=1 "
                       "VK_FORMAT_R8G8B8A8_UNORM image (format %d, %u mips, "
                       "4x=%d)",
@@ -9319,7 +9387,47 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
+    if (array_layers > 1) {
+        if (multisampled) {
+            ICD_ERROR("vkCreateImage: multisampled array images are not "
+                      "supported (arrayLayers=%u, samples=%d)",
+                      array_layers, static_cast<int>(pCreateInfo->samples));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        const VkImageUsageFlags array_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if ((pCreateInfo->usage & ~array_usage) != 0) {
+            ICD_ERROR("vkCreateImage: 2D array images support only "
+                      "SAMPLED/TRANSFER_SRC/TRANSFER_DST usage (no colour/"
+                      "depth attachment or storage usage)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (pCreateInfo->mipLevels != 1 &&
+            (is_numeric_color_format(pCreateInfo->format) ||
+             is_depth_image_format(pCreateInfo->format) ||
+             is_integer_sampled_format(pCreateInfo->format))) {
+            ICD_ERROR("vkCreateImage: arrayed %d images do not support mip "
+                      "levels (mipLevels must be 1)",
+                      static_cast<int>(pCreateInfo->format));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
     if (pCreateInfo->flags != 0) {
+        if ((pCreateInfo->flags &
+             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0) {
+            ICD_ERROR("vkCreateImage: cube images/views are not supported "
+                      "(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT rejected)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((pCreateInfo->flags &
+             VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0) {
+            ICD_ERROR("vkCreateImage: VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT "
+                      "is only meaningful for 3D images, which are not "
+                      "supported; create a 2D image with arrayLayers > 1 "
+                      "for a 2D array");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         ICD_ERROR("vkCreateImage: image create flags 0x%x are not supported",
                   static_cast<unsigned>(pCreateInfo->flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -9352,7 +9460,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
               pCreateInfo->format, pCreateInfo->extent.width))
         : static_cast<VkDeviceSize>(pCreateInfo->extent.width) *
               format_bytes_per_pixel(pCreateInfo->format) * samples;
-    img->size = image_mip_size(img);
+    img->size = image_layer_size(img) * array_layers;
     img->layout = pCreateInfo->initialLayout;
     *pImage = reinterpret_cast<VkImage>(img);
     trace_span.arg(aurora::trace::Args()
@@ -9418,8 +9526,18 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImageView: invalid image");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D) {
-        ICD_ERROR("vkCreateImageView: only VK_IMAGE_VIEW_TYPE_2D is supported");
+    if (pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_CUBE ||
+        pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+        ICD_ERROR("vkCreateImageView: cube/cube-array views are not supported "
+                  "(cube texture types are rejected loudly)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D &&
+        pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D_ARRAY) {
+        ICD_ERROR("vkCreateImageView: only VK_IMAGE_VIEW_TYPE_2D and "
+                  "VK_IMAGE_VIEW_TYPE_2D_ARRAY are supported (got %d; 1D/3D "
+                  "rejected)",
+                  static_cast<int>(pCreateInfo->viewType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pCreateInfo->format != img->info.format) {
@@ -9434,14 +9552,22 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                                                 : VK_IMAGE_ASPECT_COLOR_BIT;
     const uint32_t image_mips =
         img->info.mipLevels ? img->info.mipLevels : 1;
+    const uint32_t image_layers = image_array_layers(img);
+    const bool array_view =
+        pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     if (r.aspectMask != expected_aspect || r.baseMipLevel != 0 ||
         r.levelCount == 0 || r.levelCount > image_mips ||
-        r.baseArrayLayer != 0 || r.layerCount != 1) {
-        ICD_ERROR("vkCreateImageView: only the full %s subresource is "
-                  "supported (base mip 0, up to %u levels, layer 0)",
+        r.baseArrayLayer >= image_layers || r.layerCount == 0 ||
+        r.layerCount > image_layers - r.baseArrayLayer ||
+        (array_view && r.levelCount != image_mips) ||
+        (!array_view && r.layerCount != 1)) {
+        ICD_ERROR("vkCreateImageView: unsupported %s subresource (base mip 0, "
+                  "levels 1..%u, layers %u..%u of %u; 2D views select one "
+                  "layer; 2D_ARRAY views need the full mip range)",
                   expected_aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? "depth"
                                                                : "colour",
-                  image_mips);
+                  image_mips, r.baseArrayLayer,
+                  static_cast<unsigned>(r.layerCount), image_layers);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const VkComponentMapping& cm = pCreateInfo->components;
@@ -9457,7 +9583,10 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     v->device = reinterpret_cast<VkDevice_T*>(device);
     v->image = img;
     v->format = pCreateInfo->format;
+    v->view_type = pCreateInfo->viewType;
     v->mip_levels = r.levelCount ? r.levelCount : 1;
+    v->base_array_layer = r.baseArrayLayer;
+    v->layer_count = r.layerCount ? r.layerCount : 1;
     *pView = reinterpret_cast<VkImageView>(v);
     return VK_SUCCESS;
 }
@@ -9482,20 +9611,25 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
         is_depth_image_format(img->info.format) ? VK_IMAGE_ASPECT_DEPTH_BIT
                                                 : VK_IMAGE_ASPECT_COLOR_BIT;
     const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
+    const uint32_t layers = image_array_layers(img);
     if (pSubresource->aspectMask != expected_aspect ||
-        pSubresource->mipLevel >= mips || pSubresource->arrayLayer != 0) {
+        pSubresource->mipLevel >= mips ||
+        pSubresource->arrayLayer >= layers) {
         ICD_ERROR("vkGetImageSubresourceLayout: mip level must be 0..%u and "
-                  "layer 0 of the image's aspect",
-                  mips - 1);
+                  "layer 0..%u of the image's aspect",
+                  mips - 1, layers - 1);
         return;
     }
-    const uint64_t off = image_mip_offset(img, pSubresource->mipLevel);
+    const uint64_t off = image_subresource_offset(img,
+                                                  pSubresource->arrayLayer,
+                                                  pSubresource->mipLevel);
     pLayout->offset = off;
     pLayout->size = image_mip_pitch(img, pSubresource->mipLevel) *
-                    image_mip_height(img, pSubresource->mipLevel);
+                    format_row_count(img->info.format,
+                                     image_mip_height(img, pSubresource->mipLevel));
     pLayout->rowPitch = image_mip_pitch(img, pSubresource->mipLevel);
-    pLayout->arrayPitch = img->size;
-    pLayout->depthPitch = img->size;
+    pLayout->arrayPitch = image_layer_size(img);
+    pLayout->depthPitch = image_layer_size(img);
 }
 
 // ---------------------------------------------------------------------------
@@ -9878,6 +10012,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
                       "not bound to memory", i);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        if (cv->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+            cv->image->info.arrayLayers != 1) {
+            ICD_ERROR("vkCreateFramebuffer: colour attachment %u must be a "
+                      "non-arrayed 2D view", i);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         if (cv->format != rp->color_formats[i]) {
             ICD_ERROR("vkCreateFramebuffer: colour view %u format %d does not "
                       "match the render pass colour format %d", i,
@@ -9919,6 +10059,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
             ICD_ERROR("vkCreateFramebuffer: depth attachment image is not "
                       "bound to memory");
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (depth_view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+            depth_view->image->info.arrayLayers != 1) {
+            ICD_ERROR("vkCreateFramebuffer: depth attachment must be a "
+                      "non-arrayed 2D view");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (depth_view->format != rp->depth_format) {
             ICD_ERROR("vkCreateFramebuffer: depth view format %d does not "
@@ -9962,6 +10108,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
                 ICD_ERROR("vkCreateFramebuffer: resolve attachment %u image "
                           "is not bound to memory", i);
                 return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (resolve_view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+                resolve_view->image->info.arrayLayers != 1) {
+                ICD_ERROR("vkCreateFramebuffer: resolve attachment %u must be "
+                          "a non-arrayed 2D view", i);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             if (resolve_view->format != rp->resolve_formats[i]) {
                 ICD_ERROR("vkCreateFramebuffer: resolve view %u format %d does "
@@ -12712,6 +12864,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             return;
         }
         VkImage_T* color_image = color_view->image;
+        if (color_view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+            color_image->info.arrayLayers != 1) {
+            ICD_ERROR("vkCmdBeginRendering: colour attachment %u must be a "
+                      "non-arrayed 2D view", i);
+            return;
+        }
         if (!color_image->bound) {
             ICD_ERROR("vkCmdBeginRendering: colour attachment %u image is not "
                       "bound",
@@ -12840,6 +12998,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             return;
         }
         depth_image = depth_view->image;
+        if (depth_view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+            depth_image->info.arrayLayers != 1) {
+            ICD_ERROR("vkCmdBeginRendering: depth attachment must be a "
+                      "non-arrayed 2D view");
+            return;
+        }
         if (!depth_image->bound) {
             ICD_ERROR("vkCmdBeginRendering: depth attachment image is not "
                       "bound");
@@ -13307,6 +13471,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
         ICD_ERROR("vkCmdClearColorImage: image is not a bound VkImage");
         return;
     }
+    if (image_array_layers(img) != 1) {
+        ICD_ERROR("vkCmdClearColorImage: array images are not render targets "
+                  "and cannot be cleared");
+        return;
+    }
     if (!is_color_attachment_format(img->info.format)) {
         ICD_ERROR("vkCmdClearColorImage: image format %d is not a ROP v2 "
                   "colour attachment format",
@@ -13348,6 +13517,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
     VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
     if (!is_obj(&img->h, ObjType::Image) || !img->bound) {
         ICD_ERROR("vkCmdClearDepthStencilImage: image is not a bound VkImage");
+        return;
+    }
+    if (image_array_layers(img) != 1) {
+        ICD_ERROR("vkCmdClearDepthStencilImage: array images are not render "
+                  "targets and cannot be cleared");
         return;
     }
     if (!is_depth_image_format(img->info.format)) {
@@ -13436,11 +13610,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
         if ((r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT &&
              !shadow_aspect) ||
             mip >= mips ||
-            r.imageSubresource.baseArrayLayer != 0 ||
-            r.imageSubresource.layerCount != 1 ||
+            r.imageSubresource.baseArrayLayer >= image_array_layers(img) ||
+            r.imageSubresource.layerCount == 0 ||
+            r.imageSubresource.layerCount >
+                image_array_layers(img) - r.imageSubresource.baseArrayLayer ||
             r.imageOffset.z != 0 || r.imageExtent.depth != 1) {
-            ICD_ERROR("vkCmdCopyImageToBuffer: only 2D colour subresource "
-                      "regions (mip < %u) are supported",
+            ICD_ERROR("vkCmdCopyImageToBuffer: 2D subresource regions need "
+                      "mip < %u and a layer range inside the image",
                       mips);
             return;
         }
@@ -13472,9 +13648,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
                       "the full mip level with bufferRowLength=0");
             return;
         }
-        if (r.bufferOffset + row_bytes * rows > buf->size) {
-            ICD_ERROR("vkCmdCopyImageToBuffer: region %u overruns the buffer",
-                      i);
+        const uint64_t slice_stride =
+            is_compressed_image_format(img->info.format)
+                ? row_bytes * rows
+                : row_bytes * static_cast<uint64_t>(
+                                  r.bufferImageHeight ? r.bufferImageHeight
+                                                      : r.imageExtent.height);
+        if (r.bufferOffset + slice_stride * r.imageSubresource.layerCount >
+            buf->size) {
+            ICD_ERROR("vkCmdCopyImageToBuffer: region %u (with %u array "
+                      "layer(s)) overruns the buffer",
+                      i, r.imageSubresource.layerCount);
             return;
         }
         c.regions.push_back(r);
@@ -13532,11 +13716,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
         if ((r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT &&
              !shadow_aspect) ||
             mip >= mips ||
-            r.imageSubresource.baseArrayLayer != 0 ||
-            r.imageSubresource.layerCount != 1 || r.imageOffset.z != 0 ||
-            r.imageExtent.depth != 1) {
-            ICD_ERROR("vkCmdCopyBufferToImage: only 2D colour subresource "
-                      "regions (mip < %u) are supported",
+            r.imageSubresource.baseArrayLayer >= image_array_layers(img) ||
+            r.imageSubresource.layerCount == 0 ||
+            r.imageSubresource.layerCount >
+                image_array_layers(img) - r.imageSubresource.baseArrayLayer ||
+            r.imageOffset.z != 0 || r.imageExtent.depth != 1) {
+            ICD_ERROR("vkCmdCopyBufferToImage: 2D subresource regions need "
+                      "mip < %u and a layer range inside the image",
                       mips);
             return;
         }
@@ -13570,9 +13756,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
                       "the full mip level with bufferRowLength=0");
             return;
         }
-        if (r.bufferOffset + row_bytes * rows > buf->size) {
-            ICD_ERROR("vkCmdCopyBufferToImage: region %u overruns the buffer",
-                      i);
+        const uint64_t slice_stride =
+            is_compressed_image_format(img->info.format)
+                ? row_bytes * rows
+                : row_bytes * static_cast<uint64_t>(
+                                  r.bufferImageHeight ? r.bufferImageHeight
+                                                      : r.imageExtent.height);
+        if (r.bufferOffset + slice_stride * r.imageSubresource.layerCount >
+            buf->size) {
+            ICD_ERROR("vkCmdCopyBufferToImage: region %u (with %u array "
+                      "layer(s)) overruns the buffer",
+                      i, r.imageSubresource.layerCount);
             return;
         }
         c.regions.push_back(r);
@@ -13593,6 +13787,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage(
         !is_obj(&dst->h, ObjType::Image) || !dst->bound) {
         ICD_ERROR("vkCmdResolveImage: invalid or unbound source/destination "
                   "image");
+        return;
+    }
+    if (image_array_layers(src) != 1 || image_array_layers(dst) != 1) {
+        ICD_ERROR("vkCmdResolveImage: array images cannot be multisampled "
+                  "resolve sources or destinations");
         return;
     }
     const uint32_t resolve_samples = image_sample_count(src);
@@ -13751,12 +13950,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
             depth_image ? VK_IMAGE_ASPECT_DEPTH_BIT
                         : VK_IMAGE_ASPECT_COLOR_BIT;
         const uint32_t bar_mips = img->info.mipLevels ? img->info.mipLevels : 1;
+        const uint32_t bar_layers = image_array_layers(img);
         if (r.aspectMask != expected_aspect || r.baseMipLevel != 0 ||
             (r.levelCount != 1 && r.levelCount != bar_mips) ||
-            r.baseArrayLayer != 0 || r.layerCount != 1) {
-            ICD_ERROR("vkCmdPipelineBarrier: only full-aspect image barriers "
-                      "(1 or all %u mips) are supported",
-                      bar_mips);
+            r.baseArrayLayer != 0 ||
+            (r.layerCount != 1 && r.layerCount != bar_layers)) {
+            ICD_ERROR("vkCmdPipelineBarrier: image barriers need base mip 0, "
+                      "1 or all %u mips, base layer 0 and 1 or all %u "
+                      "layers",
+                      bar_mips, bar_layers);
             return;
         }
         // Layout transitions are validated no-ops: every supported layout
@@ -13863,12 +14065,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
                         : VK_IMAGE_ASPECT_COLOR_BIT;
         const uint32_t bar2_mips =
             img->info.mipLevels ? img->info.mipLevels : 1;
+        const uint32_t bar2_layers = image_array_layers(img);
         if (r.aspectMask != expected_aspect || r.baseMipLevel != 0 ||
             (r.levelCount != 1 && r.levelCount != bar2_mips) ||
-            r.baseArrayLayer != 0 || r.layerCount != 1) {
-            ICD_ERROR("vkCmdPipelineBarrier2: only full-aspect image barriers "
-                      "(1 or all %u mips) are supported",
-                      bar2_mips);
+            r.baseArrayLayer != 0 ||
+            (r.layerCount != 1 && r.layerCount != bar2_layers)) {
+            ICD_ERROR("vkCmdPipelineBarrier2: image barriers need base mip 0, "
+                      "1 or all %u mips, base layer 0 and 1 or all %u "
+                      "layers",
+                      bar2_mips, bar2_layers);
             return;
         }
         img->layout = ib.newLayout;

@@ -158,6 +158,39 @@ object FloatToQ16 {
   }
 }
 
+/** Exact F32 -> array-layer index conversion shared with the emulator,
+  * RefBackend and TMU testbench:
+  *
+  *   layer = floor(x + 0.5)
+  *
+  * NaN/infinities and magnitudes >= 128 are invalid; the caller checks the
+  * rounded layer against the descriptor layer count and faults code 3 when it
+  * is outside [0, layerCount).  The implementation uses the same integer
+  * mantissa/shift contract as FloatToQ16 (no F32 arithmetic).
+  */
+object FloatToLayer {
+  def select(bits: UInt, layerCount: UInt): (Bool, UInt) = {
+    val sign = bits(31)
+    val exp = bits(30, 23)
+    val frac = bits(22, 0)
+    val mant = Mux(exp === 0.U, frac, Cat(1.U(1.W), frac))
+    val shRaw = Mux(exp === 0.U, 133.U(8.W), 134.U(8.W) - exp)
+    val sh = Mux(shRaw > 80.U, 80.U, shRaw)
+    val mantW = mant.pad(80)
+    val absFloor = mantW >> sh
+    val mask = (1.U(80.W) << sh) - 1.U
+    val discarded = (mantW & mask) =/= 0.U
+    val absW = absFloor.pad(40)
+    val inc = Mux(discarded, absW + 1.U, absW)
+    val q = Mux(sign, -inc.asSInt, absW.asSInt)
+    val rounded = q + 32768.S
+    val layerS = rounded >> 16
+    val valid = exp < 134.U && layerS >= 0.S &&
+      layerS < layerCount.pad(40).asSInt
+    (valid, layerS(15, 0))
+  }
+}
+
 /** Texture-unit request: one warp's TEX/TLD instruction.
   *
   * `u`/`v` carry F32 bits for TEX and signed integer bits for TLD.  The
@@ -186,6 +219,10 @@ class TexReq(c: AuroraConfig) extends Bundle {
     * ra+2 for TEX, ra+3 for TXL (the explicit LOD occupies ra+2) and ra+6 for
     * TEX.GRAD (ra+2..ra+5 are the gradients). */
   val dref = Vec(c.lanes, UInt(32.W))
+  /** Array-layer coordinate: F32 bits for TEX/TXL/TEX.GRAD or signed i32 for
+    * TLD, supplied per lane in AISA operand ra+7 when the descriptor's
+    * arrayed flag is set.  Ignored for non-arrayed descriptors. */
+  val layer = Vec(c.lanes, UInt(32.W))
 }
 
 class TexResp(c: AuroraConfig) extends Bundle {
@@ -553,6 +590,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texCompare = RegInit(false.B)
   val texCmpOp = RegInit(0.U(3.W))
   val texAniso = RegInit(1.U(3.W))
+  /** G6.6j: bounded 2D array descriptors (flag bit 7) carry their layer
+    * count in the high 16 bits of MIP_COUNT. */
+  val texArrayed = RegInit(false.B)
+  val texLayerCount = RegInit(1.U(16.W))
   val descBad = RegInit(false.B)
 
   // Current mip level geometry (set per pass).
@@ -572,6 +613,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     * (1/2/4) and major-axis flag (false = U, true = V). */
   val laneTaps = RegInit(1.U(3.W))
   val laneAxisV = RegInit(false.B)
+  val laneLayer = RegInit(0.U(16.W))
   val tapX = Reg(Vec(16, UInt(32.W)))
   val tapY = Reg(Vec(16, UInt(32.W)))
   /** Per-sub-sample fractional U/V weights for the anisotropic taps. */
@@ -1042,15 +1084,28 @@ class TextureUnit(c: AuroraConfig) extends Module {
         texBlockBytes.pad(32))(31, 0)), mipW(i) * texBpp)
   })
   val mipOffAcc = scala.collection.mutable.ArrayBuffer[UInt](0.U(64.W))
-  for (i <- 0 until 12) {
+  for (i <- 0 until 13) {
     mipOffAcc += mipOffAcc(i) + (mipPitchV(i).pad(64) * mipRowsV(i).pad(64))
   }
-  val mipOffV = VecInit(mipOffAcc.toSeq)
-  val mipBaseV = VecInit((0 until 13).map { i =>
-    val strided = texBase.pad(64) + (i.U(64.W) * texMipStride.pad(64))
-    val packed = texBase.pad(64) + mipOffV(i)
-    Mux(texMipStride =/= 0.U, strided, packed)(addrBits - 1, 0)
-  })
+  // Offsets 0..12 for levels 0..12, entry 13 is the packed total for 13
+  // levels.  Indexing by mips (1..13) gives the total packed layer size.
+  val mipOffAll = VecInit(mipOffAcc.toSeq)
+  val mipOffV = VecInit(mipOffAcc.take(13).toSeq)
+  // G6.6j array layout: each layer holds a complete mip ladder starting at
+  // base + layer * layerStride.  A strided ladder (mipStride != 0) advances
+  // layerStride by mipStride * mips; the packed layout uses the total bytes
+  // of all levels (0..mips-1).  Level i is then at layerBase plus either
+  // i*mipStride or mipOffV(i).  Non-arrayed descriptors always use layer 0.
+  val packedLayerBytes = mipOffAll(texMips)
+  val stridedLayerBytes = texMipStride.pad(64) * texMips.pad(64)
+  val layerStride = Mux(texMipStride =/= 0.U, stridedLayerBytes,
+    packedLayerBytes)
+  def mipBaseFor(level: UInt, layer: UInt): UInt = {
+    val inLayer = Mux(texMipStride =/= 0.U,
+      level.pad(64) * texMipStride.pad(64), mipOffV(level).pad(64))
+    val addr = texBase.pad(64) + layer.pad(64) * layerStride + inLayer
+    addr(addrBits - 1, 0)
+  }
 
   def setupTaps(level: UInt, lane: UInt, taps: UInt, axisV: Bool): Unit = {
     val w = mipW(level)
@@ -1182,6 +1237,21 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val tldOob = tldX < 0.S || tldY < 0.S ||
     tldX >= texWidth.pad(33).asSInt || tldY >= texHeight.pad(33).asSInt
 
+  // G6.6j array layer selection.  TLD carries a signed integer layer index;
+  // normalized sampling converts the F32 layer coordinate with the exact
+  // floor(x+0.5) contract.  Out-of-range layers deterministically fault code 3
+  // (Vulkan leaves this undefined/robust).  Non-array descriptors ignore the
+  // operand and always select layer 0.
+  val layerBits = reqReg.layer(nextLane(4, 0))
+  val (fLayerValid, fLayerVal) = FloatToLayer.select(layerBits, texLayerCount)
+  val tldLayerS = layerBits.asSInt
+  val tldLayerValid = tldLayerS >= 0.S &&
+    tldLayerS < texLayerCount.pad(33).asSInt
+  val rawLayerValid = !texArrayed ||
+    Mux(reqReg.tld, tldLayerValid, fLayerValid)
+  val rawLayerSel = Mux(texArrayed,
+    Mux(reqReg.tld, tldLayerS(15, 0), fLayerVal), 0.U(16.W))
+
   val nearest = !texFilter
   val bilinear = texFilter && !reqReg.tld
 
@@ -1310,10 +1380,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val wrapU = desc(223, 192)
       val wrapV = desc(255, 224)
       val format = desc(287, 256)
-      val mipCountRaw = desc(319, 288)
+      val mipCountRaw = desc(303, 288)
+      val layerCountRaw = desc(319, 304)
       val mipStride = desc(351, 320)
       val flags = desc(383, 352)
+      val arrayed = flags(7)
       val mips = Mux(mipCountRaw <= 1.U, 1.U(4.W), mipCountRaw(3, 0))
+      val layerCountOk = Mux(arrayed,
+        layerCountRaw >= 1.U && layerCountRaw <= 64.U, layerCountRaw === 0.U)
       val integer = format === 2.U || format === 3.U
       val astcFmt = format >= 16.U && format <= 21.U
       val compressed = (format >= 4.U && format <= 11.U) || astcFmt
@@ -1367,11 +1441,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (anisoCode =/= 0.U && reqReg.tld) ||
         // Anisotropy is bounded to 1/2/4 taps (code 3 is reserved).
         anisoCode === 3.U ||
-        mipCountRaw > 13.U || (mipStride =/= 0.U && mipStride(1, 0) =/= 0.U) ||
-        // Reserved flags: bit 7 and bits 27..31; bits 2..3 select the border
-        // colour (0 transparent black, 1 opaque black, 2 opaque white) and
-        // bits 19..26 carry the G6.6f integer [minLod, maxLod] clamp.
-        (flags & "hf8000080".U(32.W)) =/= 0.U || flags(3, 2) > 2.U ||
+        mipCountRaw > 13.U || !layerCountOk ||
+        (mipStride =/= 0.U && mipStride(1, 0) =/= 0.U) ||
+        // Reserved flags: bits 27..31; bit 7 is the arrayed flag, bits 2..3
+        // select the border colour (0 transparent black, 1 opaque black,
+        // 2 opaque white) and bits 19..26 carry the G6.6f integer [minLod,
+        // maxLod] clamp.
+        (flags & "hf8000000".U(32.W)) =/= 0.U || flags(3, 2) > 2.U ||
         flags(22, 19) > flags(26, 23)
       texBase := base
       texWidth := width
@@ -1402,6 +1478,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texCompare := flags(6)
       texCmpOp := cmpOp
       texAniso := aniso
+      texArrayed := arrayed
+      texLayerCount := Mux(arrayed, layerCountRaw, 1.U)
       descBad := bad
       when(bad) {
         respFault := true.B
@@ -1415,6 +1493,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
     }
     is(sLane) {
       when(!haveLane) {
+        state := sResp
+      }.elsewhen(!rawLayerValid) {
+        respFault := true.B
+        respFaultCode := 3.U
+        respFaultLane := nextLane
         state := sResp
       }.elsewhen(reqReg.tld && tldOob) {
         respFault := true.B
@@ -1454,10 +1537,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
         tapCount := tapCountNext
         laneTaps := effTaps
         laneAxisV := effAxisV
+        laneLayer := rawLayerSel
         tapIdx := 0.U
         passIdx := 0.U
         when(reqReg.tld) {
-          curBase := mipBaseV(0)
+          curBase := mipBaseFor(0.U, rawLayerSel)
           curW := texWidth
           curH := texHeight
           curPitch := texRowPitch
@@ -1467,7 +1551,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           tapX(0) := tldX.asUInt
           tapY(0) := tldY.asUInt
         }.otherwise {
-          curBase := mipBaseV(selA)
+          curBase := mipBaseFor(selA, rawLayerSel)
           curW := mipW(selA)
           curH := mipH(selA)
           curPitch := mipPitchV(selA)
@@ -1596,7 +1680,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         passIdx := 1.U
         tapIdx := 0.U
         tapCount := 4.U * laneTaps
-        curBase := mipBaseV(mipHi)
+        curBase := mipBaseFor(mipHi, laneLayer)
         curW := mipW(mipHi)
         curH := mipH(mipHi)
         curPitch := mipPitchV(mipHi)

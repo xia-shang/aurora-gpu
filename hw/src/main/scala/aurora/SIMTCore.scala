@@ -1696,6 +1696,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     io.treq.bits.lod(l) := 0.U; io.treq.bits.dref(l) := 0.U
     io.treq.bits.dxu(l) := 0.U; io.treq.bits.dxv(l) := 0.U
     io.treq.bits.dyu(l) := 0.U; io.treq.bits.dyv(l) := 0.U
+    io.treq.bits.layer(l) := 0.U
   }
   io.tresp.ready := false.B
   when(state === sTex) {
@@ -1719,6 +1720,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
         d.raUni, l))(Seq(
           ISA.Tex.TXL.U -> srcVal((d.ra +& 3.U)(4, 0), d.raUni, l),
           ISA.Tex.TEX_GRAD.U -> srcVal((d.ra +& 6.U)(4, 0), d.raUni, l)))
+      // G6.6j array layer coordinate: additive slot ra+7 (F32 for TEX/TXL/
+      // TEX.GRAD, signed i32 for TLD).  Non-arrayed descriptors ignore it.
+      io.treq.bits.layer(l) := srcVal((d.ra +& 7.U)(4, 0), d.raUni, l)
     }
     io.tresp.ready := true.B
     when(io.treq.fire) { texIssued := true.B }
