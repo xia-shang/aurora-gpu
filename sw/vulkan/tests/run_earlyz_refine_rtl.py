@@ -231,31 +231,31 @@ def run_hiz(test: str, icd: str, outdir: str) -> list[str]:
             failures.append(f"{tag}: no RTL draw lines")
             continue
         if sub == "full":
-            hl = [d for d in draws if d[1] == "on" and int(d[12]) > 0]
+            hl = [d for d in draws if d[1] == "on" and int(d[13]) > 0]
             if not hl:
                 failures.append("hiz full: no draw reported L2 tile rejections")
             else:
                 d = hl[-1]
-                print(f"info: hiz_full L2 tiles={d[11]} L2 rejected={d[12]} "
-                      f"L1 tiles={d[9]} L1 rejected={d[10]} "
+                print(f"info: hiz_full L2 tiles={d[12]} L2 rejected={d[13]} "
+                      f"L1 tiles={d[10]} L1 rejected={d[11]} "
                       f"base tiles={d[6]} base rejected={d[7]} "
-                      f"skipped={d[8]} levels={d[13]} tested={d[2]} "
+                      f"skipped={d[8]} levels={d[14]} tested={d[2]} "
                       f"rejected={d[3]} shaded={d[4]}")
                 if int(d[8]) <= 0:
                     failures.append("hiz full: L2 reject skipped no fragments")
-                if int(d[13]) != 3:
+                if int(d[14]) != 3:
                     failures.append("hiz full: multi-level pyramid not built")
         else:
             d = draws[-1]
             tested, rejected, shaded = int(d[2]), int(d[3]), int(d[4])
             print(f"info: hiz_partial tested={tested} rejected={rejected} "
                   f"shaded={shaded} base tiles={d[6]} base rejected={d[7]} "
-                  f"L1 rejected={d[10]} L2 rejected={d[12]} levels={d[13]}")
+                  f"L1 rejected={d[11]} L2 rejected={d[13]} levels={d[14]}")
             if d[1] != "on" or shaded <= 0:
                 failures.append("hiz partial: early-Z did not keep survivors")
             if tested != rejected + shaded:
                 failures.append("hiz partial: tested != rejected + shaded")
-            if int(d[13]) != 3:
+            if int(d[14]) != 3:
                 failures.append("hiz partial: multi-level pyramid not built")
     return failures
 

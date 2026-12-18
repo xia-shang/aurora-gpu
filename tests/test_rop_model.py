@@ -1079,7 +1079,7 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
         hz_l1_rejected: set[int] = set()
         hz_l2_rejected: set[int] = set()
         hz_skipped = 0
-        if cfg.hiz_enable:
+        if cfg.hiz_enable and cfg.frag_count:
             mins, maxs, tx, ty = _hiz_tiles(cfg, mem)
             mins1, maxs1, tx1, ty1 = _reduce_hiz(mins, maxs, tx, ty)
             mins2, maxs2, tx2, ty2 = _reduce_hiz(mins1, maxs1, tx1, ty1)
@@ -1648,6 +1648,15 @@ class TestEarlyZStencilAndMultiLevelHz(unittest.TestCase):
         self.assertEqual(res2.hz_l2_tiles_rejected, 1)
         self.assertEqual(res2.hz_frags_skipped, 4)
         self.assertEqual(res2.hz_tiles_rejected, 4)
+
+    def test_multilevel_hiz_zero_fragments_builds_nothing(self) -> None:
+        cfg = _cfg(frag_count=0, width=32, height=32, depth_enable=True,
+                   depth_write=False, depth_func=DEPTH_LESS, early_z=True,
+                   hiz_enable=True)
+        res = run_rop(_mem(0x20000), cfg)
+        self.assertEqual(res.fault, FAULT_NONE)
+        self.assertEqual((res.hz_tiles, res.hz_l1_tiles, res.hz_l2_tiles,
+                          res.hz_levels), (0, 0, 0, 0))
 
     def test_multilevel_hiz_partial_boundary_matches_late_z(self) -> None:
         mem = _mem(0x20000)
