@@ -1338,6 +1338,130 @@ int main() {
         }
     }
 
+    // SPIR-V subgroup lowering on the RTL model: compile the same wave32
+    // kernels as the host test with the RTL narrow-address subset, execute on
+    // both SimBackend and RefBackend, and require byte-identical output words.
+    {
+        struct SubgroupCase {
+            const char* name;
+            uint32_t block;
+            size_t words;
+            int input_kind;  // 0 zero, 1 int pattern, 2 float pattern, 3 lane values
+        } cases[] = {
+            {"subgroup_vote.spv", 32, 4096, 0},
+            {"subgroup_arith.spv", 32, 4096, 1},
+            {"subgroup_float.spv", 32, 4096, 2},
+            {"subgroup_shuffle.spv", 32, 4096, 3},
+            {"subgroup_divergent.spv", 32, 4096, 0},
+            {"subgroup_workgroup48.spv", 48, 2048, 0},
+        };
+        auto run_one = [&](aurora::AuroraBackend* be,
+                           const aurora::CompileResult& cr,
+                           const std::vector<uint32_t>& input, uint32_t block,
+                           size_t words, std::vector<uint32_t>* out,
+                           uint64_t* cycles, const char* label) -> bool {
+            aurora::Memory mem;
+            std::string lerr;
+            const uint64_t buf = mem.allocate(words * 4, 16, &lerr);
+            if (!buf) return false;
+            std::vector<uint8_t> bytes(words * 4, 0);
+            for (size_t i = 0; i < input.size() && (i + 1) * 4 <= bytes.size();
+                 ++i)
+                std::memcpy(bytes.data() + i * 4, &input[i], 4);
+            if (!mem.write(buf, bytes.data(), bytes.size(), &lerr)) return false;
+            aurora::Kernel k;
+            k.name = label;
+            k.code = cr.code;
+            k.entry_pc = cr.entry_pc[0];
+            k.smem_bytes = cr.smem_bytes;
+            k.num_gprs = cr.num_gprs;
+            k.launch.grid[0] = 1;
+            k.launch.grid[1] = 1;
+            k.launch.grid[2] = 1;
+            k.launch.block[0] = block;
+            k.launch.block[1] = 1;
+            k.launch.block[2] = 1;
+            k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+            put(&k.constants, aurora::abi::HEADER_GRID, 1u);
+            put(&k.constants, aurora::abi::HEADER_GRID + 4, 1u);
+            put(&k.constants, aurora::abi::HEADER_GRID + 8, 1u);
+            put(&k.constants, aurora::abi::HEADER_BLOCK, block);
+            put(&k.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+            put(&k.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+            put(&k.constants, aurora::abi::HEADER_SMEM, k.smem_bytes);
+            CHECK(cr.bindings.size() == 1);
+            if (cr.bindings.size() != 1) return false;
+            put(&k.constants, cr.bindings[0].const_bank_offset, buf);
+            const uint64_t range = words * 4;
+            put(&k.constants, cr.bindings[0].const_bank_offset + 8, range);
+            aurora::DispatchResult r = be->dispatch(k, mem);
+            if (!r.ok) {
+                std::fprintf(stderr, "test_sim_backend: subgroup %s: %s\n",
+                             label, r.fault.message.c_str());
+                return false;
+            }
+            if (cycles) *cycles = r.cycles;
+            std::vector<uint8_t> got(words * 4, 0);
+            if (!mem.read(buf, got.data(), got.size(), &lerr)) return false;
+            out->assign(words, 0);
+            for (size_t i = 0; i < words; ++i)
+                std::memcpy(&(*out)[i], got.data() + i * 4, 4);
+            return true;
+        };
+        auto ref = aurora::make_ref_backend();
+        for (const SubgroupCase& c : cases) {
+            std::vector<uint8_t> spv;
+            const std::string path = std::string(AURORA_SPV_DIR) + "/" + c.name;
+            CHECK(read_file(path.c_str(), &spv));
+            if (spv.empty()) continue;
+            aurora::CompileResult cr =
+                aurora::compile_spirv(spv.data(), spv.size(), opts);
+            CHECK(cr.ok);
+            if (!cr.ok) {
+                std::fprintf(stderr, "test_sim_backend: subgroup %s compile: %s\n",
+                             c.name, cr.error.c_str());
+                continue;
+            }
+            std::vector<uint32_t> input(c.words, 0);
+            if (c.input_kind == 1) {
+                for (int i = 0; i < 32; ++i) {
+                    const int32_t v =
+                        ((i % 5) - 2) * 37 + i * 3 + 1;
+                    std::memcpy(&input[i], &v, 4);
+                }
+            } else if (c.input_kind == 2) {
+                for (int i = 0; i < 32; ++i) {
+                    const float f = static_cast<float>(i) * 0.25f - 2.0f;
+                    std::memcpy(&input[i], &f, 4);
+                }
+            } else if (c.input_kind == 3) {
+                for (uint32_t i = 0; i < 32; ++i) input[i] = 1000u + 7u * i;
+            }
+            std::vector<uint32_t> rtl, cpu;
+            uint64_t cycles = 0, ref_cycles = 0;
+            CHECK(run_one(backend.get(), cr, input, c.block, c.words, &rtl,
+                          &cycles, c.name));
+            CHECK(run_one(ref.get(), cr, input, c.block, c.words, &cpu,
+                          &ref_cycles, c.name));
+            uint32_t bad = 0;
+            for (size_t i = 0; i < c.words; ++i)
+                if (rtl[i] != cpu[i]) {
+                    if (bad < 8)
+                        std::fprintf(stderr,
+                                     "test_sim_backend: subgroup %s word %zu: "
+                                     "RTL %#x Ref %#x\n",
+                                     c.name, i, rtl[i], cpu[i]);
+                    ++bad;
+                }
+            CHECK(bad == 0);
+            if (bad == 0)
+                std::printf("subgroup RTL %s: %llu cycles, %zu words, "
+                            "RefBackend byte-identical\n",
+                            c.name,
+                            static_cast<unsigned long long>(cycles), c.words);
+        }
+    }
+
     if (failures) {
         std::fprintf(stderr, "test_sim_backend: FAIL (%d/%d checks)\n",
                      failures, checks);

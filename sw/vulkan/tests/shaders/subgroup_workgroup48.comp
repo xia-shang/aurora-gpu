@@ -1,0 +1,29 @@
+#version 450
+// Two 32-lane waves in one workgroup (block 48): warp 0 is full (lanes
+// 0..31), warp 1 is partial (16 active lanes 0..15).  Each wave is an
+// independent subgroup; the test checks per-warp reductions/ballots and the
+// partial active mask of the second subgroup.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 48) in;
+
+layout(std430, set = 0, binding = 0) buffer B { uint v[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationIndex;
+    uint lane = gl_SubgroupInvocationID;
+    v[i] = lid;
+    v[128u + i] = gl_SubgroupID;
+    v[256u + i] = lane;
+    v[384u + i] = gl_SubgroupSize;
+    v[512u + i] = gl_NumSubgroups;
+    v[640u + i] = uint(subgroupElect());
+    v[768u + i] = subgroupBallot((lane & 1u) == 0u).x;
+    v[896u + i] = subgroupAdd(lid);
+    v[1024u + i] = uint(subgroupAny(lane == 5u));
+    v[1152u + i] = subgroupBroadcastFirst(lid);
+    v[1280u + i] = uint(subgroupInclusiveAdd(int(lid)));
+}

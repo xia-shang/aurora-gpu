@@ -129,9 +129,14 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
     ap.add_argument("--max-cycles", default="200000")
+    ap.add_argument("--skip-if-missing", action="store_true",
+                    help="exit 77 when the simulator binary is absent")
     args = ap.parse_args()
 
     if not os.path.exists(args.sim):
+        if args.skip_if_missing:
+            print(f"SKIP: simulator not found: {args.sim}")
+            return 77
         raise SystemExit(f"FAIL simulator not found: {args.sim} "
                          "(run scripts/build_sim.sh)")
     build = os.path.join(ROOT, "build")
