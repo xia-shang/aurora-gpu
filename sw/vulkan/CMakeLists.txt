@@ -1439,6 +1439,16 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A2e directed simulator script: host-configured hardware completion-queue
+  # writer/DMA path with precise config faults, exact 32/64-byte device-memory
+  # records, IRQ status, clean wipe/reconfig/abort and MCU-reset handling.
+  add_test(NAME a2e_hwcq_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_a2e_hwcq_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(a2e_hwcq_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # Feed the compiler's AISA words to the reference assembler's static
   # divergence checker (BSSY target/nesting/PBREAK/depth), and pin the loud
   # rejection of a conditional-guard loop preheader.

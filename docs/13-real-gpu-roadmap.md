@@ -528,7 +528,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression + opt-in 1/2/4/8/16 hashed slices with per-slice counters, opt-in A3b pipelined/banked-slice external scheduler, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; 128 B lines/sector-fill MSHRs/ECC-scrub/cache-policy hints/full controller with refresh-DRAM timing/framebuffer-DCC-lossy compression/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial (bounded 2-D/3-D compute dispatch and invocation builtins on RefBackend+RTL; INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; storage-buffer descriptor arrays on RefBackend+RTL; BDA on RefBackend; BF16 integration in progress; async/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube, RTL TMU/texture cache, rasterizer/ROP v2, RTL 4×/8× MSAA with fractional per-sample and centroid shading; geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
-| G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware, A1c graphics/compute engine classes/WAIT_OTHER/kernel command-interface ring; true overlapping execution, contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
+| G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware, A1c graphics/compute engine classes/WAIT_OTHER/kernel command-interface ring, A2d queue persistence/completion records, A2e bounded hardware completion-queue writer/DMA with IRQ; true overlapping execution, scatter/gather+MSI completion rings, contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
 | G8 Validation, performance, conformance, release | partial (release gate, gem5 L0 + L1 v2, seeded random int/FP/memory differentials, 126 registered CTest rows with every simulator row green; V1–V5/formal/FPGA/CTS open) | G0–G7 | G0–G7 | V0–V5 + release gate |
 
 `partial` always means "a bring-up foundation exists"; it never means the
@@ -2391,7 +2391,9 @@ compression.
 **Status:** partial (multi-ring + per-context hang watchdog + G7.5 user-space
 ABI slice + G7.4a nested-IRQ/idle firmware + G7.7 compute workgroup-boundary
 preemption/restore + A1c bounded dedicated queue-engine classes/cross-engine
-wait/kernel command-interface control ring). The `CommandProcessor` now
+wait/kernel command-interface control ring + A2d queue-state persistence/
+device-memory completion records + A2e bounded hardware completion-queue
+writer/DMA with IRQ/status evidence). The `CommandProcessor` now
 has four hardware ring contexts: per-context base/size/head/tail, doorbell,
 fence sequence/ack, IRQ status/mask, fault latch, debug scratch, reset and
 priority/preempt controls. A command-boundary scheduler applies strict 2-bit
@@ -2571,7 +2573,18 @@ MMU/PASID and two-stage translation, a kernel shim and a simulator/gem5
 `CP_CTX` submission path, per-context reset/drain of in-flight CU/raster/ROP
 state, full context save/restore, replay from a first-fault record,
 host-coherent (or uncached) ring publication, real power/clock gating, and a
-live firmware-update/boot-ROM protocol.
+live firmware-update/boot-ROM protocol. A2d queues persist bounded state in
+MCU-surviving model registers and write completion records from firmware; A2e
+replaces that write path with one host-configured hardware completion-queue
+writer/DMA engine (32/64-byte little-endian records, precise config fault
+evidence, completion/fault IRQ status and top-level host IRQ line) integrated
+with the firmware scheduler's existing event flow while keeping A2d as the
+default when disabled. Remaining completion-queue gaps are explicit: one
+outstanding event at a time rather than a multi-entry/scatter-gather ring, no
+MSI/message-signalled interrupt or protected consumer doorbell, no separate
+top-level DMA master/engine-cache maintenance beyond the MCU aperture/device
+IOMMU path, and partial at-most-one-word residue possible on abort; see
+`docs/11-gpu-mcu.md` §3.1g/§4.15 and `docs/06-verification.md`.
 
 **Deliverables:** multi-ring CP; context save/restore; preemption; production
 firmware; driver ABI; per-context reset. **Exit criteria:** (a) multi-context

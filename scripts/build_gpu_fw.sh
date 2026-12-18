@@ -35,9 +35,13 @@ ARCH=(-march=rv32ic -mabi=ilp32 -mrelax)
 # The MCU has a 16 KiB private SRAM; the PicoRV32 core enables the compact
 # instruction extension (RV32IC) and -Os keeps the control-plane image
 # (scheduler + control ring + IOMMU self-test + SHA-256/rollback + packet
-# producer) inside the 16 KiB image limit.
-CFLAGS=(-Os -fno-optimize-sibling-calls -msave-restore -g -ffreestanding
-        -fno-builtin -nostdlib -nostartfiles -Wall -Wextra -Werror -I"$SRC")
+# producer + hardware CQ integration) inside the 16 KiB image limit.
+# The firmware is freestanding and uses no C++ exceptions/unwinding, so drop
+# the unused .eh_frame table (248 B) to preserve SRAM stack headroom.
+CFLAGS=(-Os -fno-optimize-sibling-calls -msave-restore
+        -fno-asynchronous-unwind-tables -fno-unwind-tables -g
+        -ffreestanding -fno-builtin -nostdlib -nostartfiles -Wall -Wextra
+        -Werror -I"$SRC")
 LDFLAGS=(-T "$SRC/link.ld" -nostdlib -nostartfiles)
 # -msave-restore uses the toolchain's tiny RV32 save/restore millicode.
 GCCLIB="$("$CC" "${ARCH[@]}" -print-libgcc-file-name)"

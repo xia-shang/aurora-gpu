@@ -786,7 +786,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     (io.host.addr >= HostRegs.A2C_BASE.U(16.W) &&
       io.host.addr < HostRegs.A2C_END.U(16.W)) ||
     (io.host.addr >= HostRegs.A2D_BASE.U(16.W) &&
-      io.host.addr < HostRegs.A2D_END.U(16.W))
+      io.host.addr < HostRegs.A2D_END.U(16.W)) ||
+    (io.host.addr >= HostRegs.HWCQ_BASE.U(16.W) &&
+      io.host.addr < HostRegs.HWCQ_END.U(16.W))
   mcu.io.host.valid := io.host.valid && mcuSel
   mcu.io.host.write := io.host.write
   mcu.io.host.addr := io.host.addr

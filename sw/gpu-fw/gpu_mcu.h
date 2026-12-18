@@ -374,6 +374,97 @@
 #define A2D_HOST_RESERVED_1         0x197cu
 #define A2D_HOST_END                0x1980u
 
+/* A2e hardware completion-queue writer evidence/control mirrors. The firmware
+ * mirror block lives at absolute CPU address 0x5000..0x50ff (MCU_MMIO offset
+ * 0x1000..0x10ff): registers 0x00..0x7c mirror the host HWCQ window and
+ * 0x80..0x94 stage/submit a queue-scheduler completion event. The hardware
+ * engine validates config/event fields, builds the little-endian 32/64-byte
+ * record and writes it through the MCU aperture/device IOMMU DMA path. */
+#define MCU_HWCQ_BASE                     0x1000u
+#define MCU_REG_HWCQ_CTL                  0x1000u
+#define MCU_REG_HWCQ_CMD                  0x1004u
+#define MCU_REG_HWCQ_CFG_BASE_LO          0x1008u
+#define MCU_REG_HWCQ_CFG_BASE_HI          0x100cu
+#define MCU_REG_HWCQ_CFG_SIZE             0x1010u
+#define MCU_REG_HWCQ_CFG_ENTRY_SIZE       0x1014u
+#define MCU_REG_HWCQ_BASE_LO              0x1018u
+#define MCU_REG_HWCQ_BASE_HI              0x101cu
+#define MCU_REG_HWCQ_SIZE                 0x1020u
+#define MCU_REG_HWCQ_ENTRY_SIZE           0x1024u
+#define MCU_REG_HWCQ_STATUS               0x1028u
+#define MCU_REG_HWCQ_TAIL                 0x102cu
+#define MCU_REG_HWCQ_COUNT                0x1030u
+#define MCU_REG_HWCQ_SEQ                  0x1034u
+#define MCU_REG_HWCQ_LAST_RECORD          0x1038u
+#define MCU_REG_HWCQ_FAULTS               0x103cu
+#define MCU_REG_HWCQ_LAST_FAULT           0x1040u
+#define MCU_REG_HWCQ_FAULT_ADDR_LO        0x1044u
+#define MCU_REG_HWCQ_FAULT_ADDR_HI        0x1048u
+#define MCU_REG_HWCQ_FAULT_DATA           0x104cu
+#define MCU_REG_HWCQ_IRQ_STATUS           0x1050u
+#define MCU_REG_HWCQ_IRQ_MASK             0x1054u
+#define MCU_REG_HWCQ_IRQ_CLEAR            0x1058u
+#define MCU_REG_HWCQ_WRITES               0x105cu
+#define MCU_REG_HWCQ_LAST_CYCLES           0x1060u
+#define MCU_REG_HWCQ_COMMITS              0x1064u
+#define MCU_REG_HWCQ_CFG_COUNT            0x1068u
+#define MCU_REG_HWCQ_ABORTS               0x106cu
+#define MCU_REG_HWCQ_EV_W1                0x1080u
+#define MCU_REG_HWCQ_EV_HEAD              0x1084u
+#define MCU_REG_HWCQ_EV_PAYLOAD           0x1088u
+#define MCU_REG_HWCQ_EV_FENCE_LO          0x108cu
+#define MCU_REG_HWCQ_EV_FENCE_HI          0x1090u
+#define MCU_REG_HWCQ_EV_SUBMIT            0x1094u
+#define MCU_HWCQ_STATUS_CONFIGURED        0x1u
+#define MCU_HWCQ_STATUS_ENABLED           0x2u
+#define MCU_HWCQ_STATUS_BUSY              0x4u
+#define MCU_HWCQ_STATUS_FAULT             0x8u
+#define MCU_HWCQ_STATUS_EVENT_DONE        0x10u
+#define MCU_HWCQ_STATUS_IRQ_PENDING       0x20u
+#define MCU_HWCQ_STATUS_IRQ_LINE          0x80u
+#define MCU_HWCQ_IRQ_COMPLETE             0x1u
+#define MCU_HWCQ_IRQ_FAULT                0x2u
+#define MCU_HWCQ_ERR_NONE                 0u
+#define MCU_HWCQ_ERR_ADDR                 1u
+#define MCU_HWCQ_ERR_SIZE                 2u
+#define MCU_HWCQ_ERR_ENTRY                3u
+#define MCU_HWCQ_ERR_NOT_READY            4u
+#define MCU_HWCQ_ERR_BUSY                 5u
+#define MCU_HWCQ_ERR_EVENT                6u
+#define MCU_HWCQ_ERR_DMA                  8u
+
+/* A2e hardware completion-queue host window (0x1a00..0x1a7f). */
+#define HWCQ_HOST_BASE              0x1a00u
+#define HWCQ_HOST_CTL               0x1a00u
+#define HWCQ_HOST_CMD               0x1a04u
+#define HWCQ_HOST_CFG_BASE_LO       0x1a08u
+#define HWCQ_HOST_CFG_BASE_HI       0x1a0cu
+#define HWCQ_HOST_CFG_SIZE          0x1a10u
+#define HWCQ_HOST_CFG_ENTRY_SIZE    0x1a14u
+#define HWCQ_HOST_BASE_LO           0x1a18u
+#define HWCQ_HOST_BASE_HI           0x1a1cu
+#define HWCQ_HOST_SIZE              0x1a20u
+#define HWCQ_HOST_ENTRY_SIZE        0x1a24u
+#define HWCQ_HOST_STATUS            0x1a28u
+#define HWCQ_HOST_TAIL              0x1a2cu
+#define HWCQ_HOST_COUNT             0x1a30u
+#define HWCQ_HOST_SEQ               0x1a34u
+#define HWCQ_HOST_LAST_RECORD       0x1a38u
+#define HWCQ_HOST_FAULTS            0x1a3cu
+#define HWCQ_HOST_LAST_FAULT        0x1a40u
+#define HWCQ_HOST_FAULT_ADDR_LO     0x1a44u
+#define HWCQ_HOST_FAULT_ADDR_HI     0x1a48u
+#define HWCQ_HOST_FAULT_DATA        0x1a4cu
+#define HWCQ_HOST_IRQ_STATUS        0x1a50u
+#define HWCQ_HOST_IRQ_MASK          0x1a54u
+#define HWCQ_HOST_IRQ_CLEAR         0x1a58u
+#define HWCQ_HOST_WRITES            0x1a5cu
+#define HWCQ_HOST_LAST_CYCLES       0x1a60u
+#define HWCQ_HOST_COMMITS           0x1a64u
+#define HWCQ_HOST_CFG_COUNT         0x1a68u
+#define HWCQ_HOST_ABORTS            0x1a6cu
+#define HWCQ_HOST_END               0x1a80u
+
 /* Host MCU_STATUS bits. */
 #define MCU_STATUS_ENABLED      0x00000001u
 #define MCU_STATUS_FW_READY     0x00000002u

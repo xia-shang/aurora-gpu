@@ -421,6 +421,101 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val a2dPersistRestoreFaults = RegInit(0.U(32.W))
   val a2dPersistLastFault = RegInit(0.U(32.W))
   val a2dQdescSel = RegInit(0.U(4.W))
+  // A2e hardware completion-queue writer/DMA engine. Host-configured active
+  // ring plus staging config; firmware submits scheduler events through the
+  // MCU-side mirror block at 0x5000. All state clears on MCU_CTL.reset.
+  val hwCqCfgBaseLo = RegInit(0.U(32.W))
+  val hwCqCfgBaseHi = RegInit(0.U(32.W))
+  val hwCqCfgSize = RegInit(0.U(32.W))
+  val hwCqCfgEntry = RegInit(0.U(32.W))
+  val hwCqConfigured = RegInit(false.B)
+  val hwCqBaseLo = RegInit(0.U(32.W))
+  val hwCqBaseHi = RegInit(0.U(32.W))
+  val hwCqSize = RegInit(0.U(32.W))
+  val hwCqEntry = RegInit(0.U(32.W))
+  val hwCqEnable = RegInit(false.B)
+  val hwCqIrqMask = RegInit(0.U(2.W))
+  val hwCqIrqStatus = RegInit(0.U(2.W))
+  val hwCqFaultLatched = RegInit(false.B)
+  val hwCqTail = RegInit(0.U(32.W))
+  val hwCqCount = RegInit(0.U(32.W))
+  val hwCqSeq = RegInit(0.U(32.W))
+  val hwCqLastRecord = RegInit(0.U(32.W))
+  val hwCqFaults = RegInit(0.U(32.W))
+  val hwCqLastFault = RegInit(0.U(32.W))
+  val hwCqFaultAddrLo = RegInit(0.U(32.W))
+  val hwCqFaultAddrHi = RegInit(0.U(32.W))
+  val hwCqFaultData = RegInit(0.U(32.W))
+  val hwCqWrites = RegInit(0.U(32.W))
+  val hwCqLastCycles = RegInit(0.U(32.W))
+  val hwCqCommits = RegInit(0.U(32.W))
+  val hwCqCfgCount = RegInit(0.U(32.W))
+  val hwCqAborts = RegInit(0.U(32.W))
+  // Firmware event staging + submit registers in the MCU mirror block.
+  val hwCqEvW1 = RegInit(0.U(32.W))
+  val hwCqEvHead = RegInit(0.U(32.W))
+  val hwCqEvPayload = RegInit(0.U(32.W))
+  val hwCqEvFenceLo = RegInit(0.U(32.W))
+  val hwCqEvFenceHi = RegInit(0.U(32.W))
+  val hwCqEvDone = RegInit(false.B)
+  // Active hardware record snapshot and DMA FSM.
+  val hwCqDmaIdle :: hwCqDmaReq :: hwCqDmaBusy :: Nil = Enum(3)
+  val hwCqDmaState = RegInit(hwCqDmaIdle)
+  val hwCqDmaWord = RegInit(0.U(5.W))
+  val hwCqDmaTotal = RegInit(8.U(5.W))
+  val hwCqDmaAbort = RegInit(false.B)
+  val hwCqDmaBase = RegInit(0.U(32.W))
+  val hwCqDmaEntry = RegInit(0.U(32.W))
+  val hwCqDmaSize = RegInit(0.U(32.W))
+  val hwCqDmaW1 = RegInit(0.U(32.W))
+  val hwCqDmaSeq = RegInit(0.U(32.W))
+  val hwCqDmaFenceLo = RegInit(0.U(32.W))
+  val hwCqDmaFenceHi = RegInit(0.U(32.W))
+  val hwCqDmaHead = RegInit(0.U(32.W))
+  val hwCqDmaPayload = RegInit(0.U(32.W))
+  val hwCqDmaStartCycle = RegInit(0.U(32.W))
+  val hwCqIrqAny = hwCqIrqStatus.orR
+  val hwCqIrqLine = (hwCqIrqStatus(0) && hwCqIrqMask(0)) ||
+    (hwCqIrqStatus(1) && hwCqIrqMask(1))
+  val hwCqEnabled = hwCqConfigured && hwCqEnable && !hwCqFaultLatched
+  def hwCqReadData(off: UInt): UInt = MuxLookup(off, 0.U(32.W))(Seq(
+    0x00.U(8.W) -> Cat(0.U(31.W), hwCqEnable),
+    0x04.U(8.W) -> 0.U(32.W),
+    0x08.U(8.W) -> hwCqCfgBaseLo,
+    0x0c.U(8.W) -> hwCqCfgBaseHi,
+    0x10.U(8.W) -> hwCqCfgSize,
+    0x14.U(8.W) -> hwCqCfgEntry,
+    0x18.U(8.W) -> hwCqBaseLo,
+    0x1c.U(8.W) -> hwCqBaseHi,
+    0x20.U(8.W) -> hwCqSize,
+    0x24.U(8.W) -> hwCqEntry,
+    0x28.U(8.W) -> Cat(hwCqIrqLine, 0.U(1.W), hwCqIrqAny, hwCqEvDone,
+      hwCqFaultLatched, hwCqDmaState =/= hwCqDmaIdle, hwCqEnabled,
+      hwCqConfigured),
+    0x2c.U(8.W) -> hwCqTail,
+    0x30.U(8.W) -> hwCqCount,
+    0x34.U(8.W) -> hwCqSeq,
+    0x38.U(8.W) -> hwCqLastRecord,
+    0x3c.U(8.W) -> hwCqFaults,
+    0x40.U(8.W) -> hwCqLastFault,
+    0x44.U(8.W) -> hwCqFaultAddrLo,
+    0x48.U(8.W) -> hwCqFaultAddrHi,
+    0x4c.U(8.W) -> hwCqFaultData,
+    0x50.U(8.W) -> Cat(0.U(30.W), hwCqIrqStatus),
+    0x54.U(8.W) -> Cat(0.U(30.W), hwCqIrqMask),
+    0x58.U(8.W) -> 0.U(32.W),
+    0x5c.U(8.W) -> hwCqWrites,
+    0x60.U(8.W) -> hwCqLastCycles,
+    0x64.U(8.W) -> hwCqCommits,
+    0x68.U(8.W) -> hwCqCfgCount,
+    0x6c.U(8.W) -> hwCqAborts,
+    0x80.U(8.W) -> hwCqEvW1,
+    0x84.U(8.W) -> hwCqEvHead,
+    0x88.U(8.W) -> hwCqEvPayload,
+    0x8c.U(8.W) -> hwCqEvFenceLo,
+    0x90.U(8.W) -> hwCqEvFenceHi,
+    0x94.U(8.W) -> 0.U(32.W)
+  ))
 
   // The host drives RAM_WE while the core is held in reset; the MCU owns the
   // RAM while running.  This wire is asserted by the host write decode below.
@@ -505,9 +600,13 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.host.addr < HostRegs.A2C_END.U(16.W)
   val hostA2dSel = io.host.addr >= HostRegs.A2D_BASE.U(16.W) &&
     io.host.addr < HostRegs.A2D_END.U(16.W)
+  val hostHwcqSel = io.host.addr >= HostRegs.HWCQ_BASE.U(16.W) &&
+    io.host.addr < HostRegs.HWCQ_END.U(16.W)
   val hostA2dWr = io.host.valid && io.host.write && hostA2dSel
   val hostPersistWipePulse = hostA2dWr &&
     io.host.addr === HostRegs.A2D_PERSIST_CTL.U(16.W) && io.host.wdata(0)
+  val mcuResetPulse = io.host.valid && io.host.write && hostSel &&
+    io.host.addr === HostRegs.MCU_CTL.U(16.W) && io.host.wdata(1)
   val a2dPersistValidMask = VecInit((0 until 8).map(i =>
     persistSlots(i * McuMmio.PERSIST_SLOT_WORDS + 8)(31))).asUInt
   val a2dSlotIdx = a2dQdescSel(2, 0)
@@ -536,8 +635,8 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       HostRegs.MCU_MBOX_OUT_CTL.U(16.W) ->
         Cat(0.U(16.W), mboxOutStatus, 0.U(6.W), mboxOutError, mboxOutValid),
       HostRegs.MCU_IRQ_STATUS.U(16.W) ->
-        Cat(0.U(27.W), cpIrqPending, preemptReq, trapSeen, irqToHost,
-            mboxInValid),
+        Cat(0.U(26.W), hwCqIrqAny, cpIrqPending, preemptReq, trapSeen,
+            irqToHost, mboxInValid),
       HostRegs.MCU_IRQ_MASK.U(16.W) -> irqMask,
       HostRegs.MCU_RAM_ADDR.U(16.W) -> hostRamAddr,
       HostRegs.MCU_RAM_DATA.U(16.W) -> hostRamData,
@@ -700,6 +799,9 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       HostRegs.A2D_RESERVED_1.U(16.W) -> 0.U(32.W)
     ))
   }
+  when(hostHwcqSel) {
+    hostRdata := hwCqReadData((io.host.addr - HostRegs.HWCQ_BASE.U(16.W))(7, 0))
+  }
   io.host.rdata := hostRdata
   io.host.ready := true.B
 
@@ -850,8 +952,10 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val memValid = core.io.mem_valid
   val isLocal = memAddr < ramBytesU
   val isMmio = memAddr >= 0x4000.U(32.W) && memAddr < 0x4400.U(32.W)
+  // A2e hardware CQ firmware mirror/event block at 0x5000..0x50ff.
+  val isHwcq = memAddr >= 0x5000.U(32.W) && memAddr < 0x5100.U(32.W)
   val isExt = memAddr >= "h80000000".U(32.W)
-  val isUnknown = !isLocal && !isMmio && !isExt
+  val isUnknown = !isLocal && !isMmio && !isHwcq && !isExt
 
   val ramIdx = memAddr(idxBits + 1, 2)
   val ramRdata = Cat(ram3.read(ramIdx), ram2.read(ramIdx),
@@ -859,6 +963,8 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
 
   // ------------------------------------------------------------ MCU MMIO
   val mmioOff = memAddr(9, 0)
+  val hwcqMmioOff = memAddr(7, 0)
+  val hwcqFwRdata = hwCqReadData(hwcqMmioOff)
   val fwPersistWipePulse = memValid && isMmio && (core.io.mem_wstrb =/= 0.U) &&
     !core.io.mem_instr && mmioOff === McuMmio.PERSIST_CTL.U(10.W) &&
     core.io.mem_wdata(0)
@@ -877,8 +983,8 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     McuMmio.MBOX_IN_CTL.U(10.W) -> Cat(0.U(16.W), mboxInOpcode, 0.U(7.W), mboxInValid),
     McuMmio.MBOX_OUT.U(10.W) -> mboxOutData,
     McuMmio.IRQ_STATUS.U(10.W) ->
-      Cat(0.U(27.W), cpIrqPending, preemptReq, trapSeen, irqToHost,
-          mboxInValid),
+      Cat(0.U(26.W), hwCqIrqAny, cpIrqPending, preemptReq, trapSeen,
+          irqToHost, mboxInValid),
     McuMmio.MEM_BASE_LO.U(10.W) -> memBase(31, 0),
     McuMmio.MEM_BASE_HI.U(10.W) ->
       Cat(0.U((32 - hiBaseBits).W), memBase(c.addrBits - 1, 32)),
@@ -1335,8 +1441,6 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
 
   // ------------------------------------------ A2b host doorbell latch and tick
   mcuCycleCount := mcuCycleCount + 1.U
-  val resetMcuPulse = io.host.valid && io.host.write && hostSel &&
-    io.host.addr === HostRegs.MCU_CTL.U(16.W) && io.host.wdata(1)
   val dbHostWr = io.host.valid && io.host.write && hostA2bSel &&
     io.host.addr === HostRegs.A2B_DOORBELL_RING.U(16.W)
   val dbHostQmask = io.host.wdata(7, 0)
@@ -1365,7 +1469,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       }
     }
   }
-  when(resetMcuPulse) {
+  when(mcuResetPulse) {
     dbPending := 0.U
     dbSel := 0.U
   }.otherwise {
@@ -1404,13 +1508,50 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     when(wrStrb(3)) { ram3.write(wrIdx, wrData(31, 24)) }
   }
 
+  // --------------------------------------- A2e hardware completion queue
+  // Host window writes and firmware mirror-block writes share one register
+  // update path (host wins if both arrive on the same cycle). The firmware
+  // block also carries the event staging/submit registers at +0x80..+0x94.
+  val hwCqHostWr = io.host.valid && io.host.write && hostHwcqSel
+  val hwCqFwWr = memValid && isHwcq && (core.io.mem_wstrb =/= 0.U) &&
+    !core.io.mem_instr
+  val hwCqWrEn = hwCqHostWr || hwCqFwWr
+  val hwCqWrOff = Mux(hwCqHostWr,
+    (io.host.addr - HostRegs.HWCQ_BASE.U(16.W))(7, 0), hwcqMmioOff)
+  val hwCqWrData = Mux(hwCqHostWr, io.host.wdata, core.io.mem_wdata)
+  val hwCqCmdApply = hwCqWrEn && hwCqWrOff === 0x04.U && hwCqWrData(0)
+  val hwCqCmdWipe = hwCqWrEn && hwCqWrOff === 0x04.U && hwCqWrData(1)
+  val hwCqCmdReset = hwCqWrEn && hwCqWrOff === 0x04.U && hwCqWrData(2)
+  val hwCqCtlDisable = hwCqWrEn && hwCqWrOff === 0x00.U &&
+    !hwCqWrData(0)
+  val hwCqEvSubmitPulse = hwCqWrEn && hwCqWrOff === 0x94.U &&
+    hwCqWrData(0)
+  val hwCqAbortNow = hwCqCmdApply || hwCqCmdWipe || hwCqCmdReset ||
+    hwCqCtlDisable
+
+  val hwCqRecWord = WireDefault(0.U(32.W))
+  switch(hwCqDmaWord) {
+    is(0.U) { hwCqRecWord := "hA2D0C001".U(32.W) }
+    is(1.U) { hwCqRecWord := hwCqDmaW1 }
+    is(2.U) { hwCqRecWord := hwCqDmaSeq }
+    is(3.U) { hwCqRecWord := hwCqDmaFenceLo }
+    is(4.U) { hwCqRecWord := hwCqDmaFenceHi }
+    is(5.U) { hwCqRecWord := hwCqDmaHead }
+    is(6.U) { hwCqRecWord := hwCqDmaPayload }
+  }
+  val hwCqDmaWordAddr = hwCqDmaBase + (hwCqDmaWord << 2)
+  val hwCqDmaWant = (hwCqDmaState === hwCqDmaReq) && !hwCqDmaAbort &&
+    !hwCqAbortNow
+
   // ------------------------------------------------------- external aperture
   // One outstanding line request.  Reads fetch a 64-byte line and return the
   // selected 32-bit word; writes emit a strobed 64-byte beat with only the
   // target word's bytes enabled.  The aperture offset is 28 bits (256 MiB)
   // added to MCU_MEM_BASE, which forms the IOVA that the G4.5 device IOMMU
   // translates (the low word bits are preserved so the fault address is the
-  // exact IOVA, not the line base).
+  // exact IOVA, not the line base).  The MCU core has priority over the A2e
+  // hardware completion-queue DMA writer, which shares this single aperture
+  // port and device IOMMU.
   val eIdle :: eTReq :: eTWait :: eMemReq :: eMemWait :: Nil = Enum(5)
   val extState = RegInit(eIdle)
   val extAddr = Reg(UInt(32.W))
@@ -1420,6 +1561,9 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val extWdata = Reg(UInt(32.W))
   val extRdata = Reg(UInt(32.W))
   val extPaddr = Reg(UInt(c.addrBits.W))
+  val extOwnerDma = RegInit(false.B)
+  val extDmaAccept = (extState === eIdle) && !(memValid && isExt) &&
+    hwCqDmaWant
 
   // Exact IOVA handed to the IOMMU. `extWord` selects the word from the
   // returned 64-byte line; the physical line sent to the arbiter is aligned
@@ -1442,11 +1586,20 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   switch(extState) {
     is(eIdle) {
       when(memValid && isExt) {
+        extOwnerDma := false.B
         extAddr := memAddr
         extWord := memAddr(5, 2)
         extWrite := core.io.mem_wstrb =/= 0.U
         extWstrb := core.io.mem_wstrb
         extWdata := core.io.mem_wdata
+        extState := eTReq
+      }.elsewhen(hwCqDmaWant) {
+        extOwnerDma := true.B
+        extAddr := hwCqDmaWordAddr
+        extWord := hwCqDmaWordAddr(5, 2)
+        extWrite := true.B
+        extWstrb := "hF".U(4.W)
+        extWdata := hwCqRecWord
         extState := eTReq
       }
     }
@@ -1494,13 +1647,280 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val extRespNow = (extState === eMemWait) && io.mem.resp.valid
   val extFaultNow = (extState === eTWait) && iommu.io.resp.valid &&
     iommu.io.resp.bits.fault
+  val extDmaResp = extRespNow && extOwnerDma
+  val extDmaFault = extFaultNow && extOwnerDma
+  val extCoreResp = extRespNow && !extOwnerDma
+  val extCoreFault = extFaultNow && !extOwnerDma
   core.io.mem_rdata := Mux(isLocal, ramRdata,
     Mux(isMmio, mmioRdata,
-      Mux(extRespNow, extRespWord,
-        Mux(extFaultNow, "hffffffff".U,
-          Mux(isUnknown, 0.U(32.W), extRdata)))))
-  core.io.mem_ready := (memValid && (isLocal || isMmio || isUnknown)) ||
-    extRespNow || extFaultNow
+      Mux(isHwcq, hwcqFwRdata,
+        Mux(extCoreResp, extRespWord,
+          Mux(extCoreFault, "hffffffff".U,
+            Mux(isUnknown, 0.U(32.W), extRdata))))))
+  core.io.mem_ready := (memValid &&
+    (isLocal || isMmio || isHwcq || isUnknown)) ||
+    extCoreResp || extCoreFault
+
+  // --------------------------------- A2e hardware completion-queue engine
+  val hwCqCfgBaseBad = (hwCqCfgBaseHi =/= 0.U(32.W)) ||
+    (hwCqCfgBaseLo === 0.U(32.W)) || hwCqCfgBaseLo(5, 0).orR
+  val hwCqCfgSizeBad = (hwCqCfgSize < 64.U(32.W)) ||
+    (hwCqCfgSize > 0x1000000.U(32.W)) ||
+    ((hwCqCfgSize & (hwCqCfgSize - 1.U(32.W))) =/= 0.U(32.W))
+  val hwCqCfgEnd = Cat(0.U(1.W), hwCqCfgBaseLo) +
+    Cat(0.U(1.W), hwCqCfgSize)
+  val hwCqCfgRangeBad = hwCqCfgEnd > 0x10000000.U(33.W)
+  val hwCqCfgEntryBad =
+    ((hwCqCfgEntry =/= 32.U(32.W)) && (hwCqCfgEntry =/= 64.U(32.W))) ||
+    (hwCqCfgEntry > hwCqCfgSize)
+  val hwCqEvBad = (hwCqEvW1(7, 0) >= 8.U(8.W)) ||
+    (hwCqEvW1(9, 8) === 3.U(2.W)) || hwCqEvW1(15, 10).orR ||
+    (hwCqEvW1(23, 16) > 3.U(8.W)) || hwCqEvW1(31, 28).orR
+
+  def hwCqSetFault(code: Int, source: Int, field: Int, addrLo: UInt,
+                    addrHi: UInt, data: UInt): Unit = {
+    hwCqFaults := hwCqFaults + 1.U
+    hwCqFaultLatched := true.B
+    hwCqLastFault := Cat(0.U(8.W), field.U(8.W), source.U(8.W),
+      code.U(8.W))
+    hwCqFaultAddrLo := addrLo
+    hwCqFaultAddrHi := addrHi
+    hwCqFaultData := data
+    hwCqIrqStatus := hwCqIrqStatus | 2.U(2.W)
+  }
+
+  when(mcuResetPulse) {
+    hwCqCfgBaseLo := 0.U
+    hwCqCfgBaseHi := 0.U
+    hwCqCfgSize := 0.U
+    hwCqCfgEntry := 0.U
+    hwCqConfigured := false.B
+    hwCqBaseLo := 0.U
+    hwCqBaseHi := 0.U
+    hwCqSize := 0.U
+    hwCqEntry := 0.U
+    hwCqEnable := false.B
+    hwCqIrqMask := 0.U
+    hwCqIrqStatus := 0.U
+    hwCqFaultLatched := false.B
+    hwCqTail := 0.U
+    hwCqCount := 0.U
+    hwCqSeq := 0.U
+    hwCqLastRecord := 0.U
+    hwCqFaults := 0.U
+    hwCqLastFault := 0.U
+    hwCqFaultAddrLo := 0.U
+    hwCqFaultAddrHi := 0.U
+    hwCqFaultData := 0.U
+    hwCqWrites := 0.U
+    hwCqLastCycles := 0.U
+    hwCqCommits := 0.U
+    hwCqCfgCount := 0.U
+    hwCqAborts := 0.U
+    hwCqEvW1 := 0.U
+    hwCqEvHead := 0.U
+    hwCqEvPayload := 0.U
+    hwCqEvFenceLo := 0.U
+    hwCqEvFenceHi := 0.U
+    hwCqEvDone := false.B
+    hwCqDmaState := hwCqDmaIdle
+    hwCqDmaWord := 0.U
+    hwCqDmaTotal := 8.U
+    hwCqDmaAbort := false.B
+    hwCqDmaBase := 0.U
+    hwCqDmaEntry := 0.U
+    hwCqDmaSize := 0.U
+    hwCqDmaW1 := 0.U
+    hwCqDmaSeq := 0.U
+    hwCqDmaFenceLo := 0.U
+    hwCqDmaFenceHi := 0.U
+    hwCqDmaHead := 0.U
+    hwCqDmaPayload := 0.U
+    hwCqDmaStartCycle := 0.U
+  }.otherwise {
+    // Plain register writes (config staging, IRQ mask, event staging).
+    when(hwCqWrEn) {
+      switch(hwCqWrOff) {
+        is(0x00.U(8.W)) { hwCqEnable := hwCqWrData(0) }
+        is(0x08.U(8.W)) { hwCqCfgBaseLo := hwCqWrData }
+        is(0x0c.U(8.W)) { hwCqCfgBaseHi := hwCqWrData }
+        is(0x10.U(8.W)) { hwCqCfgSize := hwCqWrData }
+        is(0x14.U(8.W)) { hwCqCfgEntry := hwCqWrData }
+        is(0x54.U(8.W)) { hwCqIrqMask := hwCqWrData(1, 0) }
+        is(0x58.U(8.W)) {
+          hwCqIrqStatus := hwCqIrqStatus & ~hwCqWrData(1, 0)
+        }
+        is(0x80.U(8.W)) { hwCqEvW1 := hwCqWrData }
+        is(0x84.U(8.W)) { hwCqEvHead := hwCqWrData }
+        is(0x88.U(8.W)) { hwCqEvPayload := hwCqWrData }
+        is(0x8c.U(8.W)) { hwCqEvFenceLo := hwCqWrData }
+        is(0x90.U(8.W)) { hwCqEvFenceHi := hwCqWrData }
+      }
+    }
+
+    // Abort/reset path or normal DMA/enqueue state machine.
+    when(hwCqAbortNow) {
+      when(hwCqDmaState =/= hwCqDmaIdle && !hwCqDmaAbort) {
+        hwCqAborts := hwCqAborts + 1.U
+      }
+      when(hwCqDmaState === hwCqDmaReq) {
+        hwCqDmaState := hwCqDmaIdle
+        hwCqDmaAbort := false.B
+        hwCqEvDone := true.B
+      }.elsewhen(hwCqDmaState === hwCqDmaBusy) {
+        when(extDmaResp) {
+          hwCqWrites := hwCqWrites + 1.U
+          hwCqDmaState := hwCqDmaIdle
+          hwCqDmaAbort := false.B
+          hwCqEvDone := true.B
+        }.elsewhen(extDmaFault) {
+          hwCqDmaState := hwCqDmaIdle
+          hwCqDmaAbort := false.B
+          hwCqEvDone := true.B
+        }.otherwise {
+          hwCqDmaAbort := true.B
+        }
+      }.otherwise {
+        hwCqDmaAbort := false.B
+      }
+    }.otherwise {
+      when(hwCqDmaState === hwCqDmaIdle) {
+        when(hwCqEvSubmitPulse) {
+          when(!hwCqEnabled) {
+            hwCqSetFault(4, 1, 4, hwCqEvW1, 0.U, hwCqEvW1)
+            hwCqEvDone := true.B
+          }.elsewhen(hwCqEvBad) {
+            hwCqSetFault(6, 1, 4, hwCqEvW1, 0.U, hwCqEvW1)
+            hwCqEvDone := true.B
+          }.otherwise {
+            hwCqDmaState := hwCqDmaReq
+            hwCqDmaWord := 0.U
+            hwCqDmaTotal :=
+              Mux(hwCqEntry === 64.U(32.W), 16.U(5.W), 8.U(5.W))
+            hwCqDmaAbort := false.B
+            hwCqDmaBase := hwCqBaseLo + hwCqTail
+            hwCqDmaEntry := hwCqEntry
+            hwCqDmaSize := hwCqSize
+            hwCqDmaW1 := hwCqEvW1
+            hwCqDmaSeq := hwCqSeq
+            hwCqDmaFenceLo := hwCqEvFenceLo
+            hwCqDmaFenceHi := hwCqEvFenceHi
+            hwCqDmaHead := hwCqEvHead
+            hwCqDmaPayload := hwCqEvPayload
+            hwCqDmaStartCycle := mcuCycleCount
+            hwCqEvDone := false.B
+          }
+        }
+      }.elsewhen(hwCqDmaState === hwCqDmaReq) {
+        when(extDmaAccept) { hwCqDmaState := hwCqDmaBusy }
+      }.elsewhen(hwCqDmaState === hwCqDmaBusy) {
+        when(extDmaResp) {
+          hwCqWrites := hwCqWrites + 1.U
+          when(hwCqDmaAbort) {
+            hwCqDmaState := hwCqDmaIdle
+            hwCqDmaAbort := false.B
+            hwCqEvDone := true.B
+          }.elsewhen(hwCqDmaWord === (hwCqDmaTotal - 1.U)) {
+            hwCqTail := (hwCqTail + hwCqDmaEntry) & (hwCqDmaSize - 1.U)
+            hwCqCount := hwCqCount + 1.U
+            hwCqSeq := hwCqSeq + 1.U
+            hwCqLastRecord := hwCqDmaW1
+            hwCqCommits := hwCqCommits + 1.U
+            hwCqLastCycles := mcuCycleCount - hwCqDmaStartCycle
+            hwCqIrqStatus := hwCqIrqStatus | 1.U
+            hwCqDmaState := hwCqDmaIdle
+            hwCqDmaAbort := false.B
+            hwCqEvDone := true.B
+          }.otherwise {
+            hwCqDmaWord := hwCqDmaWord + 1.U
+            hwCqDmaState := hwCqDmaReq
+          }
+        }.elsewhen(extDmaFault) {
+          when(hwCqDmaAbort) {
+            hwCqDmaState := hwCqDmaIdle
+            hwCqDmaAbort := false.B
+            hwCqEvDone := true.B
+          }.otherwise {
+            hwCqSetFault(8, 2, 5, hwCqDmaWordAddr, 0.U, hwCqDmaWord)
+            hwCqDmaState := hwCqDmaIdle
+            hwCqDmaAbort := false.B
+            hwCqEvDone := true.B
+          }
+        }
+      }
+      // A second submit while a record is active is rejected loudly.
+      when(hwCqEvSubmitPulse && hwCqDmaState =/= hwCqDmaIdle) {
+        hwCqSetFault(5, 1, 4, hwCqEvW1, 0.U, hwCqEvW1)
+        hwCqEvDone := true.B
+      }
+    }
+
+    // Host commands (reset has priority over wipe/apply if combined).
+    when(hwCqCmdReset) {
+      hwCqConfigured := false.B
+      hwCqEnable := false.B
+      hwCqBaseLo := 0.U
+      hwCqBaseHi := 0.U
+      hwCqSize := 0.U
+      hwCqEntry := 0.U
+      hwCqCfgBaseLo := 0.U
+      hwCqCfgBaseHi := 0.U
+      hwCqCfgSize := 0.U
+      hwCqCfgEntry := 0.U
+      hwCqTail := 0.U
+      hwCqCount := 0.U
+      hwCqSeq := 0.U
+      hwCqLastRecord := 0.U
+      hwCqLastCycles := 0.U
+      hwCqFaultLatched := false.B
+      hwCqIrqStatus := 0.U
+      hwCqEvW1 := 0.U
+      hwCqEvHead := 0.U
+      hwCqEvPayload := 0.U
+      hwCqEvFenceLo := 0.U
+      hwCqEvFenceHi := 0.U
+      hwCqEvDone := hwCqDmaState =/= hwCqDmaIdle
+      hwCqDmaState := hwCqDmaIdle
+      hwCqDmaAbort := false.B
+    }.elsewhen(hwCqCmdWipe) {
+      hwCqTail := 0.U
+      hwCqCount := 0.U
+      hwCqSeq := 0.U
+      hwCqLastRecord := 0.U
+      hwCqLastCycles := 0.U
+      hwCqIrqStatus := 0.U
+      hwCqEvDone := true.B
+    }.elsewhen(hwCqCmdApply) {
+      when(hwCqCfgBaseBad) {
+        hwCqSetFault(1, 0, 1, hwCqCfgBaseLo, hwCqCfgBaseHi,
+          hwCqCfgBaseLo)
+      }.elsewhen(hwCqCfgSizeBad) {
+        hwCqSetFault(2, 0, 2, hwCqCfgBaseLo, hwCqCfgBaseHi, hwCqCfgSize)
+      }.elsewhen(hwCqCfgRangeBad) {
+        hwCqSetFault(1, 0, 1, hwCqCfgBaseLo, hwCqCfgBaseHi,
+          hwCqCfgBaseLo)
+      }.elsewhen(hwCqCfgEntryBad) {
+        hwCqSetFault(3, 0, 3, hwCqCfgBaseLo, hwCqCfgBaseHi, hwCqCfgEntry)
+      }.otherwise {
+        hwCqConfigured := true.B
+        hwCqBaseLo := hwCqCfgBaseLo
+        hwCqBaseHi := hwCqCfgBaseHi
+        hwCqSize := hwCqCfgSize
+        hwCqEntry := hwCqCfgEntry
+        hwCqTail := 0.U
+        hwCqCount := 0.U
+        hwCqSeq := 0.U
+        hwCqLastRecord := 0.U
+        hwCqLastCycles := 0.U
+        hwCqFaultLatched := false.B
+        hwCqIrqStatus := 0.U
+        hwCqCfgCount := hwCqCfgCount + 1.U
+        // An apply while idle presents a clean event-done=0; if it aborted an
+        // active event, keep event-done set so the firmware submitter exits.
+        when(hwCqDmaState === hwCqDmaIdle) { hwCqEvDone := false.B }
+      }
+    }
+  }
 
   // ---------------------------------------------------------- status / CP wiring
   for (i <- 0 until nCpCtx) {
@@ -1532,5 +1952,6 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   io.cpOwner := cpOwner
   io.gpuLaunch := gpuLaunchPulse
   io.dbgTrap := core.io.trap
-  io.irq := (irqToHost && irqMask(1)) || (trapSeen && irqMask(2))
+  io.irq := (irqToHost && irqMask(1)) || (trapSeen && irqMask(2)) ||
+    hwCqIrqLine
 }

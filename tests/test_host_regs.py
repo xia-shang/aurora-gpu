@@ -149,6 +149,15 @@ class TestHostMmioWindows(unittest.TestCase):
             "A2D_CQ_TAIL", "A2D_CQ_COUNT", "A2D_CQ_SEQ", "A2D_CQ_FAULTS",
             "A2D_CQ_STATUS", "A2D_CQ_LAST_FAULT", "A2D_CQ_LAST_RECORD",
             "A2D_RESERVED_1", "A2D_END",
+            "HWCQ_BASE", "HWCQ_CTL", "HWCQ_CMD", "HWCQ_CFG_BASE_LO",
+            "HWCQ_CFG_BASE_HI", "HWCQ_CFG_SIZE", "HWCQ_CFG_ENTRY_SIZE",
+            "HWCQ_BASE_LO", "HWCQ_BASE_HI", "HWCQ_SIZE", "HWCQ_ENTRY_SIZE",
+            "HWCQ_STATUS", "HWCQ_TAIL", "HWCQ_COUNT", "HWCQ_SEQ",
+            "HWCQ_LAST_RECORD", "HWCQ_FAULTS", "HWCQ_LAST_FAULT",
+            "HWCQ_FAULT_ADDR_LO", "HWCQ_FAULT_ADDR_HI", "HWCQ_FAULT_DATA",
+            "HWCQ_IRQ_STATUS", "HWCQ_IRQ_MASK", "HWCQ_IRQ_CLEAR",
+            "HWCQ_WRITES", "HWCQ_LAST_CYCLES", "HWCQ_COMMITS",
+            "HWCQ_CFG_COUNT", "HWCQ_ABORTS", "HWCQ_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -401,6 +410,33 @@ class TestHostMmioWindows(unittest.TestCase):
                             for a in slice_ex | qos))
         self.assertFalse(slice_ex & a2d, "extended L2 slice window overlaps A2d")
         self.assertFalse(qos & a2d, "L2 QoS window overlaps A2d")
+        # A2e hardware completion-queue window (0x1a00..0x1a7f) sits between
+        # A2d and the extended L2 window and is disjoint from every prior block.
+        hwcq = set(self.window("HWCQ_BASE", "HWCQ_END"))
+        self.assertEqual(len(hwcq), 0x80)  # 32 32-bit registers
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm),
+                            ("CP packet", cp_pkt),
+                            ("MCU scheduler", mcu_sched),
+                            ("L2 pipe", l2_pipe), ("launch3d", launch3d),
+                            ("CP engine", cp_eng), ("kernel ring", kcmd),
+                            ("A2b", a2b), ("A2c", a2c),
+                            ("shared MMU", sh_mmu), ("A2d", a2d),
+                            ("extended L2 slices", slice_ex),
+                            ("L2 QoS", qos)):
+            self.assertFalse(hwcq & block,
+                             f"hardware CQ window overlaps {name}")
+        self.assertFalse(hwcq & depth_state,
+                         "hardware CQ window overlaps depth state")
+        self.assertTrue(all(0x1a00 <= a < 0x1b00 for a in hwcq))
+        self.assertEqual(self.regs["HWCQ_BASE"], 0x1a00)
+        self.assertEqual(self.regs["HWCQ_CMD"], 0x1a04)
+        self.assertEqual(self.regs["HWCQ_STATUS"], 0x1a28)
+        self.assertEqual(self.regs["HWCQ_IRQ_STATUS"], 0x1a50)
+        self.assertEqual(self.regs["HWCQ_ABORTS"], 0x1a6c)
+        self.assertEqual(self.regs["HWCQ_END"], 0x1a80)
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -692,6 +728,36 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_A2D_CQ_LAST_RECORD": "A2D_CQ_LAST_RECORD",
             "REG_A2D_RESERVED_1": "A2D_RESERVED_1",
             "REG_A2D_END": "A2D_END",
+            "REG_HWCQ_BASE": "HWCQ_BASE",
+            "REG_HWCQ_CTL": "HWCQ_CTL",
+            "REG_HWCQ_CMD": "HWCQ_CMD",
+            "REG_HWCQ_CFG_BASE_LO": "HWCQ_CFG_BASE_LO",
+            "REG_HWCQ_CFG_BASE_HI": "HWCQ_CFG_BASE_HI",
+            "REG_HWCQ_CFG_SIZE": "HWCQ_CFG_SIZE",
+            "REG_HWCQ_CFG_ENTRY_SIZE": "HWCQ_CFG_ENTRY_SIZE",
+            "REG_HWCQ_BASE_LO": "HWCQ_BASE_LO",
+            "REG_HWCQ_BASE_HI": "HWCQ_BASE_HI",
+            "REG_HWCQ_SIZE": "HWCQ_SIZE",
+            "REG_HWCQ_ENTRY_SIZE": "HWCQ_ENTRY_SIZE",
+            "REG_HWCQ_STATUS": "HWCQ_STATUS",
+            "REG_HWCQ_TAIL": "HWCQ_TAIL",
+            "REG_HWCQ_COUNT": "HWCQ_COUNT",
+            "REG_HWCQ_SEQ": "HWCQ_SEQ",
+            "REG_HWCQ_LAST_RECORD": "HWCQ_LAST_RECORD",
+            "REG_HWCQ_FAULTS": "HWCQ_FAULTS",
+            "REG_HWCQ_LAST_FAULT": "HWCQ_LAST_FAULT",
+            "REG_HWCQ_FAULT_ADDR_LO": "HWCQ_FAULT_ADDR_LO",
+            "REG_HWCQ_FAULT_ADDR_HI": "HWCQ_FAULT_ADDR_HI",
+            "REG_HWCQ_FAULT_DATA": "HWCQ_FAULT_DATA",
+            "REG_HWCQ_IRQ_STATUS": "HWCQ_IRQ_STATUS",
+            "REG_HWCQ_IRQ_MASK": "HWCQ_IRQ_MASK",
+            "REG_HWCQ_IRQ_CLEAR": "HWCQ_IRQ_CLEAR",
+            "REG_HWCQ_WRITES": "HWCQ_WRITES",
+            "REG_HWCQ_LAST_CYCLES": "HWCQ_LAST_CYCLES",
+            "REG_HWCQ_COMMITS": "HWCQ_COMMITS",
+            "REG_HWCQ_CFG_COUNT": "HWCQ_CFG_COUNT",
+            "REG_HWCQ_ABORTS": "HWCQ_ABORTS",
+            "REG_HWCQ_END": "HWCQ_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

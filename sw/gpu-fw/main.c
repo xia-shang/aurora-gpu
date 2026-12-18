@@ -920,9 +920,41 @@ static u32 cq_config_desc(u32 arg, u32 source)
     return MCU_CQ_OK;
 }
 
+/* A2e hardware completion-queue path. When the host-configured HWCQ window
+ * is enabled (STATUS bit1), the scheduler stages the event descriptor here
+ * and the RTL engine builds and DMA-writes the record through the MCU
+ * aperture/device IOMMU. The legacy A2d firmware-write path below remains the
+ * default when the hardware engine is not enabled. */
+static void hw_cq_write_record(u32 qid, u32 status, u32 flags, u32 head,
+                               u32 payload)
+{
+    struct hw_queue *q = &queues[qid];
+    u32 w1 = (qid & 0xffu) | ((q->engine & 3u) << 8) |
+             ((status & 0xffu) << 16) | ((flags & 0xffu) << 24);
+    for (u32 i = 0; i < 100000u; i++) {
+        if ((MCU_MMIO(MCU_REG_HWCQ_STATUS) & MCU_HWCQ_STATUS_BUSY) == 0u)
+            break;
+    }
+    MCU_MMIO(MCU_REG_HWCQ_EV_W1) = w1;
+    MCU_MMIO(MCU_REG_HWCQ_EV_HEAD) = head;
+    MCU_MMIO(MCU_REG_HWCQ_EV_PAYLOAD) = payload;
+    MCU_MMIO(MCU_REG_HWCQ_EV_FENCE_LO) = q->fence_lo;
+    MCU_MMIO(MCU_REG_HWCQ_EV_FENCE_HI) = q->fence_hi;
+    MCU_MMIO(MCU_REG_HWCQ_EV_SUBMIT) = 1u;
+    for (u32 i = 0; i < 100000u; i++) {
+        if ((MCU_MMIO(MCU_REG_HWCQ_STATUS) &
+             MCU_HWCQ_STATUS_EVENT_DONE) != 0u)
+            break;
+    }
+}
+
 static void cq_write_record(u32 qid, u32 status, u32 flags, u32 head,
                             u32 payload)
 {
+    if ((MCU_MMIO(MCU_REG_HWCQ_STATUS) & MCU_HWCQ_STATUS_ENABLED) != 0u) {
+        hw_cq_write_record(qid, status, flags, head, payload);
+        return;
+    }
     if ((cq[CQ_STATUS_E] & 3u) != 1u)
         return;
     struct hw_queue *q = &queues[qid];
