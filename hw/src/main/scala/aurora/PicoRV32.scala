@@ -24,10 +24,10 @@ class PicoRV32Core extends BlackBox(Map(
   "ENABLE_REGS_DUALPORT" -> IntParam(1),
   "LATCHED_MEM_RDATA" -> IntParam(0),
   "TWO_STAGE_SHIFT" -> IntParam(1),
-  "BARREL_SHIFTER" -> IntParam(0),
+  "BARREL_SHIFTER" -> IntParam(1),
   "TWO_CYCLE_COMPARE" -> IntParam(0),
   "TWO_CYCLE_ALU" -> IntParam(0),
-  "COMPRESSED_ISA" -> IntParam(0),
+  "COMPRESSED_ISA" -> IntParam(1),
   "CATCH_MISALIGN" -> IntParam(1),
   "CATCH_ILLINSN" -> IntParam(1),
   "ENABLE_PCPI" -> IntParam(0),
@@ -43,7 +43,7 @@ class PicoRV32Core extends BlackBox(Map(
   "LATCHED_IRQ" -> IntParam(BigInt("ffffffff", 16)),
   "PROGADDR_RESET" -> IntParam(BigInt(0)),
   "PROGADDR_IRQ" -> IntParam(BigInt(0x10)),
-  "STACKADDR" -> IntParam(BigInt(0x3f00))
+  "STACKADDR" -> IntParam(BigInt(0x4000))
 )) {
   override def desiredName = "picorv32"
 

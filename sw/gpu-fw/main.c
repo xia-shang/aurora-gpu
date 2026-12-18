@@ -71,38 +71,40 @@ struct gpu_ctx {
 /* Firmware-owned hardware queue descriptor table (A2). The descriptor lives
  * in MCU SRAM; the CP hardware ring contexts remain the execution datapath. */
 struct hw_queue {
-    u32 state;
-    u32 owner;
+    /* Hot 32-bit fields first, then packed 8-bit metadata to keep the
+     * firmware-owned eight-slot table compact in the 16 KiB SRAM. */
     u32 base_lo;
     u32 base_hi;
     u32 size;
     u32 tail;
     u32 fence_lo;
     u32 fence_hi;
-    u32 priority;
-    u32 packet_mode;
-    u32 pt_enable;
     u32 satp_lo;
     u32 satp_hi;
-    u32 vmid;
-    u32 cp_ctx;
-    u32 resume_pending;
-    u32 dispatch_seq;
-    u32 fault_code;
     u32 last_head;
     u32 last_fence_lo;
     u32 last_fence_hi;
-    u32 last_irq_status;
-    u32 preempt_status;
-    u32 preempt_saved_wg;
     u32 preempt_cycles;
-    u32 irq_latched;
-    u32 engine;
-    u32 enabled;
     u32 slice_start;
-    u32 slice_active;
-    u32 auto_requeue;
-    u32 preempt_requested;
+    unsigned char state;
+    unsigned char owner;
+    unsigned char priority;
+    unsigned char packet_mode;
+    unsigned char pt_enable;
+    unsigned char vmid;
+    unsigned char cp_ctx;
+    unsigned char resume_pending;
+    unsigned char dispatch_seq;
+    unsigned char fault_code;
+    unsigned char last_irq_status;
+    unsigned char preempt_status;
+    unsigned char preempt_saved_wg;
+    unsigned char irq_latched;
+    unsigned char engine;
+    unsigned char enabled;
+    unsigned char slice_active;
+    unsigned char auto_requeue;
+    unsigned char preempt_requested;
 };
 
 #define NUM_QUEUES MCU_SCHED_QUEUES
@@ -184,6 +186,17 @@ static u32 kcmd_last_op;
 static u32 kcmd_last_qid;
 static u32 kcmd_fault_off;
 
+/* A2c firmware packet-producer evidence (published through the A2C window). */
+static u32 pkt_jobs;
+static u32 pkt_built;
+static u32 pkt_dwords;
+static u32 pkt_last;
+static u32 pkt_tail;
+static u32 pkt_head;
+static u32 pkt_base;
+static u32 pkt_bytes;
+static u32 pkt_fence;
+
 /* G7.4 nested-IRQ accounting. `irq_depth` is > 1 only when a long command
  * calls irq_service_nested() at a safe point; hardware entries are serialised
  * by PicoRV32's irq_active latch, so a new command that arrives during a
@@ -218,6 +231,92 @@ static void delay(u32 n)
 static void put_heartbeat(void)
 {
     MCU_MMIO(MCU_REG_HEARTBEAT) = heartbeat;
+}
+
+/* --------------------------------------------------------- A2c SHA-256
+ * Compact one-shot SHA-256 over `len` bytes at GPU address `addr` (len must
+ * be 4-byte aligned; payload max 16 KiB). Output words are the standard
+ * SHA-256 digest words (big-endian byte significance). This is a real hash
+ * gate in the firmware image, not a checksum; it has no hardware root of
+ * trust and no live-SRAM update claim. */
+static const u32 sha_k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcFu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+static const u32 sha_iv[8] = {
+    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+};
+static u32 sha_rr(u32 x, u32 n) { return (x >> n) | (x << (32u - n)); }
+static u32 sha_bswap(u32 x)
+{
+    return (x << 24) | ((x & 0xff00u) << 8) | ((x >> 8) & 0xff00u) |
+           (x >> 24);
+}
+static void sha_comp(u32 *h, u32 *w)
+{
+    u32 a = h[0], b = h[1], c = h[2], d = h[3];
+    u32 e = h[4], f = h[5], g = h[6], q = h[7];
+    for (u32 i = 0; i < 64u; i++) {
+        u32 x;
+        if (i < 16u) {
+            x = w[i];
+        } else {
+            u32 w15 = w[(i - 15u) & 15u], w2 = w[(i - 2u) & 15u];
+            u32 s0 = sha_rr(w15, 7) ^ sha_rr(w15, 18) ^ (w15 >> 3);
+            u32 s1 = sha_rr(w2, 17) ^ sha_rr(w2, 19) ^ (w2 >> 10);
+            x = w[i & 15u] = w[(i - 16u) & 15u] + s0 +
+                w[(i - 7u) & 15u] + s1;
+        }
+        u32 t1 = q + (sha_rr(e, 6) ^ sha_rr(e, 11) ^ sha_rr(e, 25)) +
+                 ((e & f) ^ (~e & g)) + sha_k[i] + x;
+        u32 t2 = (sha_rr(a, 2) ^ sha_rr(a, 13) ^ sha_rr(a, 22)) +
+                 ((a & b) ^ (a & c) ^ (b & c));
+        q = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += q;
+}
+static void sha256(u32 addr, u32 len, u32 *out)
+{
+    u32 h[8], w[16];
+    for (u32 i = 0; i < 8u; i++)
+        h[i] = sha_iv[i];
+    u32 n = len >> 6, rem = len & 63u;
+    for (u32 b = 0; b < n; b++) {
+        for (u32 i = 0; i < 16u; i++)
+            w[i] = sha_bswap(MCU_APERTURE(addr + (b << 6) + (i << 2)));
+        sha_comp(h, w);
+    }
+    for (u32 i = 0; i < 16u; i++)
+        w[i] = 0u;
+    for (u32 i = 0; i < (rem >> 2); i++)
+        w[i] = sha_bswap(MCU_APERTURE(addr + (n << 6) + (i << 2)));
+    w[rem >> 2] = 0x80000000u;
+    if (rem >= 56u) {
+        sha_comp(h, w);
+        for (u32 i = 0; i < 16u; i++)
+            w[i] = 0u;
+    }
+    w[15] = len << 3;
+    sha_comp(h, w);
+    for (u32 i = 0; i < 8u; i++)
+        out[i] = h[i];
 }
 
 /* ---------------------------------------------------------------- G4.5 IOMMU
@@ -619,6 +718,15 @@ static void sched_publish(void)
     MCU_MMIO(MCU_REG_A2B_DOORBELL_INVALID) = db_invalid;
     MCU_MMIO(MCU_REG_A2B_DOORBELL_FAULTS) = db_faults;
     MCU_MMIO(MCU_REG_A2B_DOORBELL_LAST) = db_last;
+    MCU_MMIO(MCU_REG_PKT_JOBS) = pkt_jobs;
+    MCU_MMIO(MCU_REG_PKT_BUILT) = pkt_built;
+    MCU_MMIO(MCU_REG_PKT_DWORDS) = pkt_dwords;
+    MCU_MMIO(MCU_REG_PKT_LAST) = pkt_last;
+    MCU_MMIO(MCU_REG_PKT_TAIL) = pkt_tail;
+    MCU_MMIO(MCU_REG_PKT_HEAD) = pkt_head;
+    MCU_MMIO(MCU_REG_PKT_BASE) = pkt_base;
+    MCU_MMIO(MCU_REG_PKT_BYTES) = pkt_bytes;
+    MCU_MMIO(MCU_REG_PKT_FENCE) = pkt_fence;
     MCU_MMIO(MCU_REG_SCHED_STATE) = sched_pack_state();
     MCU_MMIO(MCU_REG_SCHED_SUBMITS) = sched_submits;
     MCU_MMIO(MCU_REG_SCHED_DISPATCHES) = sched_dispatches;
@@ -665,37 +773,34 @@ static void sched_clear_stats(void)
     db_invalid = 0u;
     db_faults = 0u;
     db_last = 0u;
+    pkt_jobs = 0u;
+    pkt_built = 0u;
+    pkt_dwords = 0u;
+    pkt_last = 0u;
+    pkt_tail = 0u;
+    pkt_head = 0u;
+    pkt_base = 0u;
+    pkt_bytes = 0u;
+    pkt_fence = 0u;
     for (u32 i = 0; i < NUM_QUEUES; i++)
         queues[i].dispatch_seq = 0u;
 }
 
+static void queue_clear(struct hw_queue *q)
+{
+    u32 *p = (u32 *)q;
+    for (u32 i = 0; i < sizeof(*q) / 4u; i++)
+        p[i] = 0u;
+    q->state = MCU_QUEUE_EMPTY;
+    q->cp_ctx = CP_CTX_NONE;
+    q->engine = MCU_QUEUE_ENGINE_SHARED;
+    q->enabled = 1u;
+}
+
 static void sched_init(void)
 {
-    for (u32 i = 0; i < NUM_QUEUES; i++) {
-        queues[i].state = MCU_QUEUE_EMPTY;
-        queues[i].cp_ctx = CP_CTX_NONE;
-        queues[i].owner = 0u;
-        queues[i].priority = 0u;
-        queues[i].packet_mode = 0u;
-        queues[i].pt_enable = 0u;
-        queues[i].resume_pending = 0u;
-        queues[i].dispatch_seq = 0u;
-        queues[i].fault_code = 0u;
-        queues[i].last_head = 0u;
-        queues[i].last_fence_lo = 0u;
-        queues[i].last_fence_hi = 0u;
-        queues[i].last_irq_status = 0u;
-        queues[i].preempt_status = 0u;
-        queues[i].preempt_saved_wg = 0u;
-        queues[i].preempt_cycles = 0u;
-        queues[i].irq_latched = 0u;
-        queues[i].engine = MCU_QUEUE_ENGINE_SHARED;
-        queues[i].enabled = 1u;
-        queues[i].slice_start = 0u;
-        queues[i].slice_active = 0u;
-        queues[i].auto_requeue = 0u;
-        queues[i].preempt_requested = 0u;
-    }
+    for (u32 i = 0; i < NUM_QUEUES; i++)
+        queue_clear(&queues[i]);
     sched_quantum = 0u;
     kcmd_configured = 0u;
     kcmd_base_lo = 0u;
@@ -982,6 +1087,7 @@ static void sched_tick(void)
             q->slice_active = 0u;
             sched_completions++;
             sched_last_done_q = qid;
+            pkt_head = head;
             MCU_MMIO(MCU_REG_CP_ENABLE) = 0;
             MCU_MMIO(MCU_REG_CP_CTX_PREEMPT) = 0;
             if (sched_cp_owner[q->cp_ctx] == qid)
@@ -1290,6 +1396,7 @@ static u32 queue_desc_apply(u32 arg, u32 *qerr)
         return 1;
     }
 
+    queue_clear(q);
     q->state = MCU_QUEUE_CONFIGURED;
     q->owner = owner & 0xffu;
     q->base_lo = base_lo;
@@ -1304,24 +1411,7 @@ static u32 queue_desc_apply(u32 arg, u32 *qerr)
     q->satp_lo = satp_lo;
     q->satp_hi = satp_hi;
     q->vmid = vmid & 0xffu;
-    q->cp_ctx = CP_CTX_NONE;
-    q->resume_pending = 0u;
-    q->dispatch_seq = 0u;
-    q->fault_code = 0u;
-    q->last_head = 0u;
-    q->last_fence_lo = 0u;
-    q->last_fence_hi = 0u;
-    q->last_irq_status = 0u;
-    q->preempt_status = 0u;
-    q->preempt_saved_wg = 0u;
-    q->preempt_cycles = 0u;
-    q->irq_latched = 0u;
     q->engine = engine;
-    q->enabled = 1u;
-    q->slice_start = 0u;
-    q->slice_active = 0u;
-    q->auto_requeue = 0u;
-    q->preempt_requested = 0u;
     *qerr = 0u;
     return 0;
 }
@@ -1412,38 +1502,7 @@ static void sched_cmd_reset(u32 arg)
     }
     if (sched_active_q == id)
         sched_active_q = CP_CTX_NONE;
-    q->state = MCU_QUEUE_EMPTY;
-    q->owner = 0u;
-    q->base_lo = 0u;
-    q->base_hi = 0u;
-    q->size = 0u;
-    q->tail = 0u;
-    q->fence_lo = 0u;
-    q->fence_hi = 0u;
-    q->priority = 0u;
-    q->packet_mode = 0u;
-    q->pt_enable = 0u;
-    q->satp_lo = 0u;
-    q->satp_hi = 0u;
-    q->vmid = 0u;
-    q->cp_ctx = CP_CTX_NONE;
-    q->resume_pending = 0u;
-    q->dispatch_seq = 0u;
-    q->fault_code = 0u;
-    q->last_head = 0u;
-    q->last_fence_lo = 0u;
-    q->last_fence_hi = 0u;
-    q->last_irq_status = 0u;
-    q->preempt_status = 0u;
-    q->preempt_saved_wg = 0u;
-    q->preempt_cycles = 0u;
-    q->irq_latched = 0u;
-    q->engine = MCU_QUEUE_ENGINE_SHARED;
-    q->enabled = 1u;
-    q->slice_start = 0u;
-    q->slice_active = 0u;
-    q->auto_requeue = 0u;
-    q->preempt_requested = 0u;
+    queue_clear(q);
     sched_publish();
     respond(0u, 0);
 }
@@ -1518,6 +1577,153 @@ static void sched_cmd_quantum(u32 arg)
     respond(sched_quantum, 0);
 }
 
+/* ------------------------------------------------ A2c firmware packet producer
+ * MCU_CMD_PKT_JOB reads a compact job spec from GPU memory, constructs the
+ * bounded packet stream (type-3 headers + payload dwords) and, for DISPATCH
+ * or DRAW, the descriptor itself in GPU memory, then installs a packet-mode
+ * queue descriptor in the firmware table and arms it READY for the normal
+ * scheduler/CP path. The host never writes packet headers or payloads. */
+static void pkt_emit(u32 ring, u32 *off, u32 *np, u32 *nd, u32 op,
+                     u32 count, u32 a, u32 b, u32 c)
+{
+    u32 o = *off;
+    MCU_APERTURE(ring + o) =
+        (3u << 30) | ((count & 0x3fffu) << 16) | (op & 0xffffu);
+    if (count >= 1u)
+        MCU_APERTURE(ring + o + 4u) = a;
+    if (count >= 2u)
+        MCU_APERTURE(ring + o + 8u) = b;
+    if (count >= 3u)
+        MCU_APERTURE(ring + o + 12u) = c;
+    *off = o + 4u * (1u + count);
+    (*np)++;
+    *nd += 1u + count;
+}
+
+static __attribute__((noinline)) void pkt_job_cmd(u32 arg)
+{
+    u32 job = arg & 0x0ffffffcu;
+    if ((arg & 3u) != 0u || job == 0u ||
+        job > 0x10000000u - 4u * MCU_PKT_JOB_WORDS) {
+        respond(MCU_PKT_ERR_DESC, 1);
+        return;
+    }
+    u32 j[MCU_PKT_JOB_WORDS];
+    for (u32 i = 0; i < MCU_PKT_JOB_WORDS; i++)
+        j[i] = MCU_APERTURE(job + 4u * i);
+    u32 kind = j[MCU_PKT_JOB_KIND];
+    u32 qid = j[MCU_PKT_JOB_QID];
+    u32 ring = j[MCU_PKT_JOB_RING_BASE];
+    u32 size = j[MCU_PKT_JOB_RING_SIZE];
+    u32 prio = j[MCU_PKT_JOB_PRIORITY];
+    u32 owner = j[MCU_PKT_JOB_OWNER];
+    u32 engine = j[MCU_PKT_JOB_ENGINE];
+    u32 desc = j[MCU_PKT_JOB_DESC];
+    u32 ts = j[MCU_PKT_JOB_TS_ADDR];
+    u32 err = MCU_PKT_OK;
+    if (kind > MCU_PKT_KIND_DRAW)
+        err = MCU_PKT_ERR_KIND;
+    else if (qid >= NUM_QUEUES)
+        err = MCU_PKT_ERR_QID;
+    else if ((ring & 63u) != 0u || ring == 0u || !queue_size_ok(size) ||
+             ring > 0x10000000u - size)
+        err = MCU_PKT_ERR_RING;
+    else if (prio > 3u || engine > MCU_QUEUE_ENGINE_COMPUTE)
+        err = MCU_PKT_ERR_FLAGS;
+    else if (queues[qid].state == MCU_QUEUE_RUNNING ||
+             queues[qid].state == MCU_QUEUE_PAUSED)
+        err = MCU_PKT_ERR_STATE;
+    else if (ts != 0u && ((ts & 7u) != 0u || ts >= 0x10000000u ||
+                          (ts & 63u) > 56u))
+        err = MCU_PKT_ERR_DESC;
+    if (err == MCU_PKT_OK && kind != MCU_PKT_KIND_CONTROL) {
+        u32 dsz = (kind == MCU_PKT_KIND_DISPATCH) ? 64u : 128u;
+        if ((desc & 31u) != 0u || desc == 0u ||
+            desc > 0x10000000u - dsz)
+            err = MCU_PKT_ERR_DESC;
+    }
+    u32 bytes = (kind == MCU_PKT_KIND_CONTROL) ? 24u : 32u;
+    if (ts != 0u)
+        bytes += 16u;
+    if (err == MCU_PKT_OK && bytes > size)
+        err = MCU_PKT_ERR_RING;
+    if (err != MCU_PKT_OK) {
+        pkt_last = (kind & 0xffu) | ((qid & 0xffu) << 8) | (err << 16);
+        sched_publish();
+        respond(err, 1);
+        return;
+    }
+
+    if (kind == MCU_PKT_KIND_DISPATCH) {
+        for (u32 i = 0; i < 16u; i++)
+            MCU_APERTURE(desc + 4u * i) = 0u;
+        MCU_APERTURE(desc + 0u) = j[MCU_PKT_DISP_CODE];
+        MCU_APERTURE(desc + 12u) = j[MCU_PKT_DISP_ENTRY];
+        MCU_APERTURE(desc + 16u) = j[MCU_PKT_DISP_CONST];
+        for (u32 i = 0; i < 6u; i++)
+            MCU_APERTURE(desc + 32u + 4u * i) =
+                j[MCU_PKT_DISP_GX + i];
+    } else if (kind == MCU_PKT_KIND_DRAW) {
+        for (u32 i = 0; i < 32u; i++)
+            MCU_APERTURE(desc + 4u * i) = 0u;
+        u32 jb = MCU_PKT_DRAW_VS_CODE;
+        MCU_APERTURE(desc + 0u) = j[jb + 0u];
+        MCU_APERTURE(desc + 8u) = j[jb + 1u];
+        for (u32 i = 0; i < 6u; i++)
+            MCU_APERTURE(desc + 16u + 4u * i) = j[jb + 2u + i];
+        MCU_APERTURE(desc + 40u) = j[jb + 19u];
+        MCU_APERTURE(desc + 44u) = j[jb + 8u];
+        MCU_APERTURE(desc + 48u) = j[jb + 9u];
+        MCU_APERTURE(desc + 56u) = j[jb + 10u];
+        MCU_APERTURE(desc + 64u) = j[jb + 11u];
+        MCU_APERTURE(desc + 72u) = j[jb + 18u];
+        MCU_APERTURE(desc + 80u) = j[jb + 12u];
+        MCU_APERTURE(desc + 88u) = j[jb + 13u];
+        MCU_APERTURE(desc + 96u) = j[jb + 14u];
+        MCU_APERTURE(desc + 108u) = j[jb + 15u];
+        MCU_APERTURE(desc + 112u) = j[jb + 16u];
+        MCU_APERTURE(desc + 116u) = j[jb + 17u];
+    }
+
+    u32 off = 0u, np = 0u, nd = 0u;
+    u32 f_lo = j[MCU_PKT_JOB_FENCE_LO];
+    u32 f_hi = j[MCU_PKT_JOB_FENCE_HI];
+    if (kind == MCU_PKT_KIND_CONTROL)
+        pkt_emit(ring, &off, &np, &nd, 0u, 1u, 0u, 0u, 0u);
+    else
+        pkt_emit(ring, &off, &np, &nd,
+                 (kind == MCU_PKT_KIND_DISPATCH) ? 1u : 2u, 3u,
+                 desc, 0u, 0u);
+    if (ts != 0u)
+        pkt_emit(ring, &off, &np, &nd, 7u, 3u, ts, 0u, 0u);
+    pkt_emit(ring, &off, &np, &nd, 5u, 3u, f_lo, f_hi, 0u);
+
+    struct hw_queue *q = &queues[qid];
+    queue_clear(q);
+    q->state = MCU_QUEUE_READY;
+    q->owner = owner & 0xffu;
+    q->base_lo = ring;
+    q->size = size;
+    q->tail = off;
+    q->fence_lo = f_lo;
+    q->fence_hi = f_hi;
+    q->priority = prio;
+    q->packet_mode = 1u;
+    q->engine = engine;
+    sched_submits++;
+    pkt_jobs++;
+    pkt_built += np;
+    pkt_dwords += nd;
+    pkt_last = (kind & 0xffu) | ((qid & 0xffu) << 8);
+    pkt_tail = off;
+    pkt_head = 0u;
+    pkt_base = ring;
+    pkt_bytes = off;
+    pkt_fence = f_lo;
+    sched_publish();
+    respond(((np & 0xffu) << 8) | (qid & 0xffu), 0);
+}
+
 static void handle_sched_command(u32 op, u32 arg)
 {
     switch (op) {
@@ -1547,6 +1753,9 @@ static void handle_sched_command(u32 op, u32 arg)
         break;
     case MCU_CMD_SCHED_QUANTUM:
         sched_cmd_quantum(arg);
+        break;
+    case MCU_CMD_PKT_JOB:
+        pkt_job_cmd(arg);
         break;
     default:
         respond(0xdead0000u | op, 1);
@@ -1580,6 +1789,132 @@ static void handle_power_command(u32 op, u32 arg)
     }
 }
 
+static u32 boot_slot_base(u32 slot)
+{
+    return MCU_REG_BOOT_SLOT0 + (slot ? (MCU_REG_BOOT_SLOT1 -
+                                         MCU_REG_BOOT_SLOT0) : 0u);
+}
+static u32 boot_slot_flags(u32 slot)
+{
+    return MCU_MMIO(boot_slot_base(slot) + MCU_BOOT_SLOT_FLAGS);
+}
+static void boot_slot_set_flags(u32 slot, u32 flags)
+{
+    MCU_MMIO(boot_slot_base(slot) + MCU_BOOT_SLOT_FLAGS) = flags;
+}
+static u32 boot_slot_ver(u32 slot)
+{
+    return MCU_MMIO(boot_slot_base(slot) + MCU_BOOT_SLOT_VERSION);
+}
+static u32 boot_slot_len(u32 slot)
+{
+    return MCU_MMIO(boot_slot_base(slot) + MCU_BOOT_SLOT_LEN);
+}
+static u32 boot_slot_addr(u32 slot)
+{
+    return MCU_MMIO(boot_slot_base(slot) + MCU_BOOT_SLOT_ADDR);
+}
+static int boot_slot_hash_eq(u32 slot, const u32 *digest)
+{
+    u32 b = boot_slot_base(slot) + MCU_BOOT_SLOT_HASH;
+    for (u32 i = 0; i < 8u; i++) {
+        if (MCU_MMIO(b + 4u * i) != digest[i])
+            return 0;
+    }
+    return 1;
+}
+static void boot_slot_stage(u32 slot, u32 flags, u32 ver, u32 len,
+                            u32 addr, const u32 *digest)
+{
+    u32 b = boot_slot_base(slot);
+    MCU_MMIO(b + MCU_BOOT_SLOT_FLAGS) = flags;
+    MCU_MMIO(b + MCU_BOOT_SLOT_VERSION) = ver;
+    MCU_MMIO(b + MCU_BOOT_SLOT_LEN) = len;
+    MCU_MMIO(b + MCU_BOOT_SLOT_ADDR) = addr;
+    for (u32 i = 0; i < 8u; i++)
+        MCU_MMIO(b + MCU_BOOT_SLOT_HASH + 4u * i) = digest[i];
+}
+static void boot_fault(u32 status, u32 slot, u32 source, u32 version)
+{
+    MCU_MMIO(MCU_REG_BOOT_LAST_STATUS) = status & 0xffu;
+    MCU_MMIO(MCU_REG_BOOT_LAST_VERSION) = version;
+    MCU_MMIO(MCU_REG_BOOT_LAST_FAULT) =
+        (status & 0xffu) | ((slot & 0xffu) << 8) |
+        ((source & 0xffu) << 16);
+}
+static u32 boot_info_pack(u32 ver, u32 status, u32 len)
+{
+    boot_info = (ver & 0xffu) | ((status & 0xffu) << MCU_BOOT_STATUS_SHIFT) |
+                ((len & 0xffffu) << MCU_BOOT_LEN_SHIFT);
+    MCU_MMIO(MCU_REG_BOOT_INFO) = boot_info;
+    return boot_info;
+}
+
+/* Called once at firmware entry. Persistent slot metadata lives in RTL
+ * registers that survive MCU_CTL reset. A pending slot is re-hashed from its
+ * stored payload; an invalid pending image is rejected and the previous
+ * valid/active slot stays in control (failed-boot rollback). */
+static __attribute__((noinline)) void boot_start(void)
+{
+    MCU_MMIO(MCU_REG_BOOT_COUNT) = MCU_MMIO(MCU_REG_BOOT_COUNT) + 1u;
+    u32 f0 = boot_slot_flags(0);
+    u32 f1 = boot_slot_flags(1);
+    u32 active = (f1 & MCU_BOOT_F_ACTIVE) ? 1u : 0u;
+    u32 status = MCU_UPD_OK;
+    if (f0 & MCU_BOOT_F_PENDING)
+        active = 0u; /* pending is handled below; active for info is old */
+    (void)active;
+    u32 pending_slot = CP_CTX_NONE;
+    if (f0 & MCU_BOOT_F_PENDING)
+        pending_slot = 0u;
+    else if (f1 & MCU_BOOT_F_PENDING)
+        pending_slot = 1u;
+    u32 cur_active = (f1 & MCU_BOOT_F_ACTIVE) ? 1u : 0u;
+    if (pending_slot != CP_CTX_NONE) {
+        u32 p = pending_slot, o = p ^ 1u;
+        u32 pf = p ? f1 : f0;
+        u32 ver = boot_slot_ver(p);
+        u32 len = boot_slot_len(p);
+        u32 addr = boot_slot_addr(p);
+        u32 digest[8];
+        status = MCU_UPD_OK;
+        if (!(pf & MCU_BOOT_F_VALID) || len == 0u ||
+            len > MCU_RAM_BYTES || (len & 3u) != 0u ||
+            addr >= 0x10000000u) {
+            status = MCU_UPD_BAD_LENGTH;
+        } else if (ver <= MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR)) {
+            status = MCU_UPD_BAD_VERSION;
+        } else {
+            sha256(addr, len, digest);
+            if (!boot_slot_hash_eq(p, digest))
+                status = MCU_UPD_BAD_HASH;
+        }
+        if (status == MCU_UPD_OK) {
+            boot_slot_set_flags(o, (o ? f1 : f0) & ~MCU_BOOT_F_ACTIVE);
+            boot_slot_set_flags(p, (pf | MCU_BOOT_F_ACTIVE |
+                                    MCU_BOOT_F_BOOT_OK |
+                                    MCU_BOOT_F_VALID) & ~MCU_BOOT_F_PENDING);
+            MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR) = ver;
+            cur_active = p;
+            boot_fault(MCU_UPD_OK, p, 1u, ver);
+        } else {
+            /* Failed boot verification: discard pending image, roll back to
+             * the previous active slot. The rollback floor is unchanged. */
+            boot_slot_set_flags(p, 0u);
+            boot_slot_set_flags(o, (o ? f1 : f0) | MCU_BOOT_F_ACTIVE |
+                                    MCU_BOOT_F_VALID | MCU_BOOT_F_BOOT_OK);
+            MCU_MMIO(MCU_REG_BOOT_ROLLBACK_COUNT) =
+                MCU_MMIO(MCU_REG_BOOT_ROLLBACK_COUNT) + 1u;
+            boot_fault(status, p, 1u, ver);
+            cur_active = o;
+        }
+    } else {
+        boot_fault(MCU_UPD_OK, cur_active, 1u, boot_slot_ver(cur_active));
+    }
+    (void)boot_info_pack(boot_slot_ver(cur_active), status,
+                         boot_slot_len(cur_active));
+}
+
 static void do_update_check(u32 arg)
 {
     u32 hdr = arg & 0x0ffffffcu;
@@ -1589,17 +1924,89 @@ static void do_update_check(u32 arg)
     u32 entry = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_ENTRY);
     u32 checksum = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_CHECKSUM);
     u32 status = MCU_UPD_OK;
+    u32 f0 = boot_slot_flags(0), f1 = boot_slot_flags(1);
+    u32 active = (f1 & MCU_BOOT_F_ACTIVE) ? 1u : 0u;
+    u32 target = active ^ 1u;
+    u32 digest[8];
     if (magic != MCU_UPD_MAGIC)
         status = MCU_UPD_BAD_MAGIC;
-    else if (length == 0u || length > MCU_RAM_BYTES)
+    else if (length == 0u || length > MCU_RAM_BYTES ||
+             (length & 3u) != 0u)
         status = MCU_UPD_BAD_LENGTH;
+    else if (MCU_APERTURE(hdr + 20u) != 0u ||
+             MCU_APERTURE(hdr + 24u) != 0u ||
+             MCU_APERTURE(hdr + 28u) != 0u)
+        status = MCU_UPD_BAD_HDR;
     else if ((magic + version + length + entry) != checksum)
         status = MCU_UPD_BAD_CHECKSUM;
-    boot_info = (boot_info & 0xffu) |
-                ((status & 0xffu) << MCU_BOOT_STATUS_SHIFT) |
-                ((length & 0xffffu) << MCU_BOOT_LEN_SHIFT);
-    MCU_MMIO(MCU_REG_BOOT_INFO) = boot_info;
-    respond(boot_info, status == MCU_UPD_OK ? 0 : 1);
+    else if (version <= MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR))
+        status = MCU_UPD_BAD_VERSION;
+    else {
+        sha256(hdr + MCU_UPD_PAYLOAD_OFFSET, length, digest);
+        for (u32 i = 0; i < 8u; i++) {
+            if (MCU_APERTURE(hdr + 4u * (MCU_UPD_HDR_HASH + i)) !=
+                digest[i]) {
+                status = MCU_UPD_BAD_HASH;
+                break;
+            }
+        }
+    }
+    if (status == MCU_UPD_OK) {
+        boot_slot_stage(target, MCU_BOOT_F_VALID | MCU_BOOT_F_PENDING,
+                        version, length, hdr + MCU_UPD_PAYLOAD_OFFSET,
+                        digest);
+        /* keep the active slot's flags but clear any stale pending bit on it */
+        boot_slot_set_flags(active, (active ? f1 : f0) & ~MCU_BOOT_F_PENDING);
+        MCU_MMIO(MCU_REG_BOOT_UPDATE_ACCEPTED) =
+            MCU_MMIO(MCU_REG_BOOT_UPDATE_ACCEPTED) + 1u;
+        boot_fault(MCU_UPD_OK, target, 0u, version);
+        boot_info_pack(boot_slot_ver(active), MCU_UPD_OK, length);
+        respond(boot_info, 0);
+    } else {
+        MCU_MMIO(MCU_REG_BOOT_UPDATE_REJECTED) =
+            MCU_MMIO(MCU_REG_BOOT_UPDATE_REJECTED) + 1u;
+        if (status == MCU_UPD_BAD_VERSION)
+            MCU_MMIO(MCU_REG_BOOT_DOWNGRADE_REJECTED) =
+                MCU_MMIO(MCU_REG_BOOT_DOWNGRADE_REJECTED) + 1u;
+        boot_fault(status, target, 0u, version);
+        boot_info_pack(boot_slot_ver(active), status, length);
+        respond(boot_info, 1);
+    }
+}
+
+static void do_boot_rollback(void)
+{
+    u32 f0 = boot_slot_flags(0), f1 = boot_slot_flags(1);
+    u32 active = (f1 & MCU_BOOT_F_ACTIVE) ? 1u : 0u;
+    u32 other = active ^ 1u;
+    u32 of = other ? f1 : f0;
+    if (!(of & MCU_BOOT_F_VALID) || !(of & MCU_BOOT_F_BOOT_OK)) {
+        boot_fault(MCU_UPD_NO_ROLLBACK_SLOT, other, 2u,
+                   boot_slot_ver(active));
+        u32 v = boot_info_pack(boot_slot_ver(active),
+                               MCU_UPD_NO_ROLLBACK_SLOT,
+                               boot_slot_len(active));
+        respond(v, 1);
+        return;
+    }
+    /* Clear boot_ok on the slot being left so explicit rollback cannot
+     * ping-pong back to an unconfirmed slot; the rollback floor does not
+     * decrease. */
+    if (active)
+        boot_slot_set_flags(1, f1 & ~(MCU_BOOT_F_ACTIVE |
+                                      MCU_BOOT_F_BOOT_OK));
+    else
+        boot_slot_set_flags(0, f0 & ~(MCU_BOOT_F_ACTIVE |
+                                      MCU_BOOT_F_BOOT_OK));
+    boot_slot_set_flags(other, (of | MCU_BOOT_F_ACTIVE |
+                                MCU_BOOT_F_BOOT_OK | MCU_BOOT_F_VALID) &
+                               ~MCU_BOOT_F_PENDING);
+    MCU_MMIO(MCU_REG_BOOT_ROLLBACK_COUNT) =
+        MCU_MMIO(MCU_REG_BOOT_ROLLBACK_COUNT) + 1u;
+    boot_fault(MCU_UPD_ROLLED_BACK, other, 2u, boot_slot_ver(other));
+    u32 v = boot_info_pack(boot_slot_ver(other), MCU_UPD_ROLLED_BACK,
+                           boot_slot_len(other));
+    respond(v, 0);
 }
 
 static void handle_boot_command(u32 op, u32 arg)
@@ -1610,6 +2017,9 @@ static void handle_boot_command(u32 op, u32 arg)
         break;
     case MCU_CMD_SVC_UPDATE_CHECK:
         do_update_check(arg);
+        break;
+    case MCU_CMD_SVC_BOOT_ROLLBACK:
+        do_boot_rollback();
         break;
     default:
         respond(0xdead0000u | op, 1);
@@ -1832,38 +2242,7 @@ static void kcmd_poll(void)
                 }
                 if (sched_active_q == id)
                     sched_active_q = CP_CTX_NONE;
-                q->state = MCU_QUEUE_EMPTY;
-                q->owner = 0u;
-                q->base_lo = 0u;
-                q->base_hi = 0u;
-                q->size = 0u;
-                q->tail = 0u;
-                q->fence_lo = 0u;
-                q->fence_hi = 0u;
-                q->priority = 0u;
-                q->packet_mode = 0u;
-                q->pt_enable = 0u;
-                q->satp_lo = 0u;
-                q->satp_hi = 0u;
-                q->vmid = 0u;
-                q->cp_ctx = CP_CTX_NONE;
-                q->resume_pending = 0u;
-                q->dispatch_seq = 0u;
-                q->fault_code = 0u;
-                q->last_head = 0u;
-                q->last_fence_lo = 0u;
-                q->last_fence_hi = 0u;
-                q->last_irq_status = 0u;
-                q->preempt_status = 0u;
-                q->preempt_saved_wg = 0u;
-                q->preempt_cycles = 0u;
-                q->irq_latched = 0u;
-                q->engine = MCU_QUEUE_ENGINE_SHARED;
-                q->enabled = 1u;
-                q->slice_start = 0u;
-                q->slice_active = 0u;
-                q->auto_requeue = 0u;
-                q->preempt_requested = 0u;
+                queue_clear(q);
                 sched_publish();
             } else { /* KCMD_OP_QUEUE_QUERY */
                 if (phi != 0u || (plo != 0u &&
@@ -2211,11 +2590,11 @@ int main(void)
         iommu_bits = iommu_selftest();
     MCU_MMIO(MCU_REG_IOMMU_TEST_RESULT) = iommu_bits;
 
-    /* G7.4 boot/update identity. Boot is always the last-resort image; the
-     * host may stage and validate a replacement header with UPDATE_CHECK and
-     * only then reset/reload through the RAM window. */
-    boot_info = MCU_BOOT_VERSION | ((u32)MCU_UPD_OK << MCU_BOOT_STATUS_SHIFT);
-    MCU_MMIO(MCU_REG_BOOT_INFO) = boot_info;
+    /* A2c verified boot/update entry: re-verify a staged pending slot, apply
+     * or roll back, and derive the active version/length from persistent
+     * metadata. This is a functional verification model, not a hardware root
+     * of trust or live SRAM updater. */
+    boot_start();
     irq_publish();
 
     /* Publish the first heartbeat before telling the host we are ready, so a

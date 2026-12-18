@@ -878,6 +878,47 @@ mailbox doorbell (`0x41`) and kernel command-interface ring (`0x71` /
 (mailbox command) and `DB <queue-mask> <engine> <owner>` (host doorbell MMIO
 write); `tests/run_a2b_sched_sim.py` uses both to drive and verify time-slicing.
 
+### 3.13 A2c firmware packet-producer and boot/rollback window (`0x17a0..0x184f`)
+
+Firmware-owned packet-producer evidence mirrors and persistent boot/update
+metadata sit in the free tail after the A2b window and before the assembler
+window at `0x2000`; they are not part of `PERF_CTL.clear`. Packet counters
+are cleared by firmware boot init and by `SCHED_MODE` clear-stats; boot
+slot/rollback metadata
+is modeled in RTL registers that survive `MCU_CTL.reset` (firmware reboot)
+and initialize only on block/chip reset (factory slot A active/valid/boot_ok,
+version `0x74`, rollback floor `0x74`). They are functional evidence, not
+latency or secure-boot performance claims.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x17a0` | `A2C_PKT_JOBS` | RO | accepted firmware packet jobs |
+| `0x17a4` | `A2C_PKT_BUILT` | RO | packet headers+payloads built by firmware |
+| `0x17a8` | `A2C_PKT_DWORDS` | RO | header+payload dwords written by firmware |
+| `0x17ac` | `A2C_PKT_LAST` | RO | `[7:0]` kind, `[15:8]` queue id, `[23:16]` error code |
+| `0x17b0` | `A2C_PKT_TAIL` | RO | last job committed packet-stream tail bytes |
+| `0x17b4` | `A2C_PKT_HEAD` | RO | last observed CP head bytes at a scheduled queue completion |
+| `0x17b8` | `A2C_PKT_BASE` | RO | last job ring base low 32 bits |
+| `0x17bc` | `A2C_PKT_BYTES` | RO | last job packet-stream byte length |
+| `0x17c0` | `A2C_PKT_FENCE` | RO | last job fence sequence low 32 bits |
+| `0x17c4..0x17f0` | `A2C_BOOT_SLOT0_*` | RO | slot A flags/version/length/address (0x17c4..0x17d0) and SHA-256 digest words 0..7 (`0x17d4..0x17f0`) |
+| `0x17f4..0x1820` | `A2C_BOOT_SLOT1_*` | RO | slot B flags/version/length/address and SHA-256 digest words 0..7 |
+| `0x1824` | `A2C_BOOT_ROLLBACK_CTR` | RO | monotonic anti-rollback version floor (highest booted slot version) |
+| `0x1828` | `A2C_BOOT_ROLLBACK_COUNT` | RO | rollback events (failed-boot + explicit) |
+| `0x182c` | `A2C_BOOT_UPDATE_ACCEPTED` | RO | accepted/staged updates |
+| `0x1830` | `A2C_BOOT_UPDATE_REJECTED` | RO | rejected update checks |
+| `0x1834` | `A2C_BOOT_DOWNGRADE_REJECTED` | RO | version <= floor rejections |
+| `0x1838` | `A2C_BOOT_LAST_STATUS` | RO | `[7:0]` last update/boot status code |
+| `0x183c` | `A2C_BOOT_LAST_VERSION` | RO | version of the last update/boot event |
+| `0x1840` | `A2C_BOOT_LAST_FAULT` | RO | `[7:0]` code, `[15:8]` slot, `[23:16]` source (0 check, 1 boot, 2 rollback) |
+| `0x1844` | `A2C_BOOT_COUNT` | RO | firmware boot entries observed |
+
+Slot flags are bit0 valid, bit1 active, bit2 pending and bit3 boot_ok;
+`tests/test_host_regs.py` checks the window is disjoint from all earlier
+blocks and that `sim/main.cpp` mirrors the offsets. Firmware packet job,
+update-status and rollback semantics are in
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §4.7/§4.12/§4.13.
+
 ## 4. Commands
 
 Build the model (about five minutes; one CU, two warps, MMA off):

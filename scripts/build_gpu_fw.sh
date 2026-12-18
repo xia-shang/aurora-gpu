@@ -4,7 +4,7 @@
 #   scripts/build_gpu_fw.sh [--clean]
 #
 # Outputs:
-#   build/gpu-fw/gpu_fw.elf   linked RV32I ELF
+#   build/gpu-fw/gpu_fw.elf   linked RV32IC ELF
 #   build/gpu-fw/gpu_fw.bin   flat image loaded into the 16 KiB MCU SRAM
 #   build/gpu-fw/gpu_fw.lst   disassembly
 #
@@ -31,14 +31,16 @@ if [[ ! -x "$CC" ]]; then
 fi
 
 mkdir -p "$OUT"
-ARCH=(-march=rv32i -mabi=ilp32 -mno-relax)
-# The MCU has a 16 KiB private SRAM; -Os keeps the control-plane image
-# (scheduler + kernel command interface ring + IOMMU self-test) bounded.
+ARCH=(-march=rv32ic -mabi=ilp32 -mno-relax)
+# The MCU has a 16 KiB private SRAM; the PicoRV32 core enables the compact
+# instruction extension (RV32IC) and -Os keeps the control-plane image
+# (scheduler + control ring + IOMMU self-test + SHA-256/rollback + packet
+# producer) inside the 16 KiB image limit.
 CFLAGS=(-Os -g -ffreestanding -fno-builtin -nostdlib -nostartfiles
         -Wall -Wextra -Werror -I"$SRC")
 LDFLAGS=(-T "$SRC/link.ld" -nostdlib -nostartfiles -Wl,--no-relax)
 
-echo "== building GPU firmware (RV32I) =="
+echo "== building GPU firmware (RV32IC) =="
 "$CC" "${ARCH[@]}" "${CFLAGS[@]}" "${LDFLAGS[@]}" \
     "$SRC/start.S" "$SRC/main.c" -o "$OUT/gpu_fw.elf"
 "$OBJCOPY" -O binary "$OUT/gpu_fw.elf" "$OUT/gpu_fw.bin"

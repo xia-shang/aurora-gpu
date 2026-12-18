@@ -1,7 +1,7 @@
 /*
  * Aurora GPU firmware / front-end processor ABI.
  *
- * The MCU is a PicoRV32 (RV32I) core inside AuroraTop.  It boots from a
+ * The MCU is a PicoRV32 (RV32IC: RV32I + compact extension) core inside AuroraTop.  It boots from a
  * private 16 KiB SRAM, owns the GPU context/scheduler state, and drives the
  * command processor ring.  This header is shared by the bare-metal firmware
  * and the host-side tests; keep the offsets in sync with
@@ -17,7 +17,7 @@
 #define MCU_RAM_BASE        0x00000000u
 #define MCU_RAM_BYTES       0x00004000u   /* 16 KiB private firmware SRAM */
 #define MCU_MMIO_BASE       0x00004000u
-#define MCU_MMIO_BYTES      0x00000200u
+#define MCU_MMIO_BYTES      0x00000400u
 #define MCU_APERTURE_BASE   0x80000000u   /* 256 MiB GPU/system-memory window */
 
 #define MCU_MMIO(off)       (*(volatile unsigned int *)(MCU_MMIO_BASE + (off)))
@@ -146,6 +146,38 @@
 #define MCU_REG_A2B_DOORBELL_INVALID     0x1b0u
 #define MCU_REG_A2B_DOORBELL_FAULTS      0x1b4u
 #define MCU_REG_A2B_DOORBELL_LAST        0x1b8u
+/* A2c firmware packet-producer evidence mirrors (0x1c0..0x1e0). */
+#define MCU_REG_PKT_JOBS                 0x1c0u
+#define MCU_REG_PKT_BUILT                0x1c4u
+#define MCU_REG_PKT_DWORDS               0x1c8u
+#define MCU_REG_PKT_LAST                 0x1ccu
+#define MCU_REG_PKT_TAIL                 0x1d0u
+#define MCU_REG_PKT_HEAD                 0x1d4u
+#define MCU_REG_PKT_BASE                 0x1d8u
+#define MCU_REG_PKT_BYTES                0x1dcu
+#define MCU_REG_PKT_FENCE                0x1e0u
+/* A2c persistent boot/update metadata (0x1e4..0x264). Slot block layout:
+ * flags, version, length, payload GPU address, SHA-256 digest words 0..7. */
+#define MCU_REG_BOOT_SLOT0               0x1e4u
+#define MCU_REG_BOOT_SLOT1               0x214u
+#define MCU_BOOT_SLOT_FLAGS              0x0u
+#define MCU_BOOT_SLOT_VERSION            0x4u
+#define MCU_BOOT_SLOT_LEN                0x8u
+#define MCU_BOOT_SLOT_ADDR               0xcu
+#define MCU_BOOT_SLOT_HASH               0x10u
+#define MCU_BOOT_F_VALID                 0x1u
+#define MCU_BOOT_F_ACTIVE                0x2u
+#define MCU_BOOT_F_PENDING               0x4u
+#define MCU_BOOT_F_BOOT_OK               0x8u
+#define MCU_REG_BOOT_ROLLBACK_CTR        0x244u
+#define MCU_REG_BOOT_ROLLBACK_COUNT      0x248u
+#define MCU_REG_BOOT_UPDATE_ACCEPTED     0x24cu
+#define MCU_REG_BOOT_UPDATE_REJECTED     0x250u
+#define MCU_REG_BOOT_DOWNGRADE_REJECTED  0x254u
+#define MCU_REG_BOOT_LAST_STATUS         0x258u
+#define MCU_REG_BOOT_LAST_VERSION        0x25cu
+#define MCU_REG_BOOT_LAST_FAULT          0x260u
+#define MCU_REG_BOOT_COUNT               0x264u
 
 /* Host-visible MCU window (AuroraTop BAR0, host map). */
 #define MCU_HOST_CTL            0x02c0u
@@ -230,6 +262,39 @@
 #define A2B_HOST_DOORBELL_RING      0x178cu
 #define A2B_HOST_END                0x1790u
 
+/* A2c packet-producer evidence and persistent boot/update metadata window
+ * (0x17a0..0x184f). */
+#define A2C_HOST_BASE               0x17a0u
+#define A2C_HOST_PKT_JOBS           0x17a0u
+#define A2C_HOST_PKT_BUILT          0x17a4u
+#define A2C_HOST_PKT_DWORDS         0x17a8u
+#define A2C_HOST_PKT_LAST           0x17acu
+#define A2C_HOST_PKT_TAIL           0x17b0u
+#define A2C_HOST_PKT_HEAD           0x17b4u
+#define A2C_HOST_PKT_BASE           0x17b8u
+#define A2C_HOST_PKT_BYTES          0x17bcu
+#define A2C_HOST_PKT_FENCE          0x17c0u
+#define A2C_HOST_BOOT_SLOT0_FLAGS   0x17c4u
+#define A2C_HOST_BOOT_SLOT0_VERSION 0x17c8u
+#define A2C_HOST_BOOT_SLOT0_LEN     0x17ccu
+#define A2C_HOST_BOOT_SLOT0_ADDR    0x17d0u
+#define A2C_HOST_BOOT_SLOT0_HASH    0x17d4u
+#define A2C_HOST_BOOT_SLOT1_FLAGS   0x17f4u
+#define A2C_HOST_BOOT_SLOT1_VERSION 0x17f8u
+#define A2C_HOST_BOOT_SLOT1_LEN     0x17fcu
+#define A2C_HOST_BOOT_SLOT1_ADDR    0x1800u
+#define A2C_HOST_BOOT_SLOT1_HASH    0x1804u
+#define A2C_HOST_BOOT_ROLLBACK_CTR  0x1824u
+#define A2C_HOST_BOOT_ROLLBACK_COUNT 0x1828u
+#define A2C_HOST_BOOT_UPDATE_ACCEPTED 0x182cu
+#define A2C_HOST_BOOT_UPDATE_REJECTED 0x1830u
+#define A2C_HOST_BOOT_DOWNGRADE_REJECTED 0x1834u
+#define A2C_HOST_BOOT_LAST_STATUS   0x1838u
+#define A2C_HOST_BOOT_LAST_VERSION  0x183cu
+#define A2C_HOST_BOOT_LAST_FAULT    0x1840u
+#define A2C_HOST_BOOT_COUNT         0x1844u
+#define A2C_HOST_END                0x1850u
+
 /* Host MCU_STATUS bits. */
 #define MCU_STATUS_ENABLED      0x00000001u
 #define MCU_STATUS_FW_READY     0x00000002u
@@ -288,13 +353,73 @@
 #define MCU_CMD_PWR_IRQ_MODE    0x52u  /* arg bit0 IRQ vs polled mailbox */
 
 #define MCU_CMD_SVC_BOOT_INFO    0x60u /* arg = 0; boot/update word */
-#define MCU_CMD_SVC_UPDATE_CHECK 0x61u /* arg = 8-word image header; validate */
+#define MCU_CMD_SVC_UPDATE_CHECK 0x61u /* arg = 16-word image header; validate */
+#define MCU_CMD_SVC_BOOT_ROLLBACK 0x62u /* arg = 0; explicit rollback to prior valid slot */
 
 /* A1c kernel command-interface ring service space (0x70..0x7f). */
 #define MCU_CMD_KCMD_RING_CTL    0x70u /* arg = 4-word ring config descriptor */
 #define MCU_CMD_KCMD_DOORBELL    0x71u /* arg = new producer tail bytes */
 #define MCU_CMD_KCMD_CLEAR_FAULT 0x72u /* clear latched ring-command fault */
 #define MCU_CMD_KCMD_QUERY       0x73u /* arg = field selector (0..7) */
+
+/* A2c firmware packet-producer job (scheduler service space). arg is the GPU
+ * address of a little-endian job spec built by the firmware into packets and
+ * descriptors in GPU memory; the spec layout is documented in
+ * docs/11-gpu-mcu.md §4.12 and implemented by MCU_CMD_PKT_JOB. */
+#define MCU_CMD_PKT_JOB          0x49u
+#define MCU_PKT_KIND_CONTROL     0u
+#define MCU_PKT_KIND_DISPATCH    1u
+#define MCU_PKT_KIND_DRAW        2u
+#define MCU_PKT_JOB_WORDS        31u
+#define MCU_PKT_JOB_KIND         0u
+#define MCU_PKT_JOB_QID          1u
+#define MCU_PKT_JOB_RING_BASE    2u
+#define MCU_PKT_JOB_RING_SIZE    3u
+#define MCU_PKT_JOB_FENCE_LO     4u
+#define MCU_PKT_JOB_FENCE_HI     5u
+#define MCU_PKT_JOB_PRIORITY     6u
+#define MCU_PKT_JOB_OWNER        7u
+#define MCU_PKT_JOB_ENGINE       8u
+#define MCU_PKT_JOB_DESC         9u
+#define MCU_PKT_JOB_TS_ADDR      10u
+/* DISPATCH layout words 11..19; DRAW layout words 11..30. */
+#define MCU_PKT_DISP_CODE        11u
+#define MCU_PKT_DISP_CONST       12u
+#define MCU_PKT_DISP_ENTRY       13u
+#define MCU_PKT_DISP_GX          14u
+#define MCU_PKT_DISP_GY          15u
+#define MCU_PKT_DISP_GZ          16u
+#define MCU_PKT_DISP_BX          17u
+#define MCU_PKT_DISP_BY          18u
+#define MCU_PKT_DISP_BZ          19u
+#define MCU_PKT_DRAW_VS_CODE     11u
+#define MCU_PKT_DRAW_VS_CONST    12u
+#define MCU_PKT_DRAW_VS_GX       13u
+#define MCU_PKT_DRAW_VS_GY       14u
+#define MCU_PKT_DRAW_VS_GZ       15u
+#define MCU_PKT_DRAW_VS_BX       16u
+#define MCU_PKT_DRAW_VS_BY       17u
+#define MCU_PKT_DRAW_VS_BZ       18u
+#define MCU_PKT_DRAW_TRI_COUNT   19u
+#define MCU_PKT_DRAW_VERTEX_BASE 20u
+#define MCU_PKT_DRAW_FRAG_BASE   21u
+#define MCU_PKT_DRAW_FB_BASE     22u
+#define MCU_PKT_DRAW_COUNT_ADDR  23u
+#define MCU_PKT_DRAW_FS_CODE     24u
+#define MCU_PKT_DRAW_FS_CONST    25u
+#define MCU_PKT_DRAW_FLAGS       26u
+#define MCU_PKT_DRAW_VIEW_W      27u
+#define MCU_PKT_DRAW_VIEW_H      28u
+#define MCU_PKT_DRAW_DEPTH_BASE  29u
+#define MCU_PKT_DRAW_VERTEX_COUNT 30u
+/* Packet fault/status codes returned by MCU_CMD_PKT_JOB. */
+#define MCU_PKT_OK               0u
+#define MCU_PKT_ERR_KIND         1u
+#define MCU_PKT_ERR_QID          2u
+#define MCU_PKT_ERR_STATE        3u
+#define MCU_PKT_ERR_RING         4u
+#define MCU_PKT_ERR_DESC         5u
+#define MCU_PKT_ERR_FLAGS        6u
 
 /* Firmware-owned hardware queue descriptor table (MCU SRAM). */
 #define MCU_SCHED_QUEUES        8u
@@ -371,18 +496,29 @@
 #define MCU_DB_REASON_OWNER     5u  /* owner token mismatch */
 #define MCU_DB_REASON_ENGINE    6u  /* engine class mismatch or invalid class */
 
-/* MCU_CMD_UPDATE_CHECK header (8 words in GPU memory). */
+/* MCU_CMD_UPDATE_CHECK extended header (16 words = 64 bytes in GPU memory).
+ * Words 0..4 keep the G7.4 header; words 5..7 are reserved zero; words 8..15
+ * carry the SHA-256 digest of the payload (length bytes at header+64), each
+ * word the big-endian 32-bit SHA-256 digest word. The payload length must be
+ * 4-byte aligned and <= MCU_RAM_BYTES. */
 #define MCU_UPD_MAGIC           0x47505546u  /* "GPUF" */
 #define MCU_UPD_HDR_MAGIC       0u
 #define MCU_UPD_HDR_VERSION     1u
 #define MCU_UPD_HDR_LENGTH      2u
 #define MCU_UPD_HDR_ENTRY       3u
 #define MCU_UPD_HDR_CHECKSUM    4u
-#define MCU_UPD_HDR_WORDS       8u
+#define MCU_UPD_HDR_HASH        8u
+#define MCU_UPD_HDR_WORDS       16u
+#define MCU_UPD_PAYLOAD_OFFSET  64u
 #define MCU_UPD_OK              0u
 #define MCU_UPD_BAD_MAGIC       1u
 #define MCU_UPD_BAD_LENGTH      2u
 #define MCU_UPD_BAD_CHECKSUM    3u
+#define MCU_UPD_BAD_HASH        4u
+#define MCU_UPD_BAD_VERSION     5u
+#define MCU_UPD_ROLLED_BACK     6u
+#define MCU_UPD_NO_ROLLBACK_SLOT 7u
+#define MCU_UPD_BAD_HDR         8u
 
 /* MCU_REG_BOOT_INFO fields. */
 #define MCU_BOOT_VERSION        0x74u   /* G7.4 firmware version */

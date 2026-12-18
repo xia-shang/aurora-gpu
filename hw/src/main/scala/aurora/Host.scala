@@ -714,6 +714,44 @@ object HostRegs {
   val A2B_DOORBELL_RING = 0x178c       // W [7:0] queue bitmask, [9:8] engine,
                                        //   [23:16] owner token
   val A2B_END = 0x1790
+
+  // A2c firmware packet-producer evidence and persistent boot/update/rollback
+  // metadata window (0x17a0..0x184f). It lives in the free tail between the
+  // A2b window and the assembler window at 0x2000. Packet registers mirror
+  // firmware counters for ring base/tail/head/count evidence; boot slot blocks
+  // are 12 words each (flags, version, length, payload address, SHA-256
+  // digest words 0..7) and the rollback floor is monotonic. See
+  // docs/11-gpu-mcu.md §3.1e/§4.12/§4.13.
+  val A2C_BASE = 0x17a0
+  val A2C_PKT_JOBS = 0x17a0
+  val A2C_PKT_BUILT = 0x17a4
+  val A2C_PKT_DWORDS = 0x17a8
+  val A2C_PKT_LAST = 0x17ac
+  val A2C_PKT_TAIL = 0x17b0
+  val A2C_PKT_HEAD = 0x17b4
+  val A2C_PKT_BASE = 0x17b8
+  val A2C_PKT_BYTES = 0x17bc
+  val A2C_PKT_FENCE = 0x17c0
+  val A2C_BOOT_SLOT0_FLAGS = 0x17c4
+  val A2C_BOOT_SLOT0_VERSION = 0x17c8
+  val A2C_BOOT_SLOT0_LEN = 0x17cc
+  val A2C_BOOT_SLOT0_ADDR = 0x17d0
+  val A2C_BOOT_SLOT0_HASH = 0x17d4
+  val A2C_BOOT_SLOT1_FLAGS = 0x17f4
+  val A2C_BOOT_SLOT1_VERSION = 0x17f8
+  val A2C_BOOT_SLOT1_LEN = 0x17fc
+  val A2C_BOOT_SLOT1_ADDR = 0x1800
+  val A2C_BOOT_SLOT1_HASH = 0x1804
+  val A2C_BOOT_ROLLBACK_CTR = 0x1824
+  val A2C_BOOT_ROLLBACK_COUNT = 0x1828
+  val A2C_BOOT_UPDATE_ACCEPTED = 0x182c
+  val A2C_BOOT_UPDATE_REJECTED = 0x1830
+  val A2C_BOOT_DOWNGRADE_REJECTED = 0x1834
+  val A2C_BOOT_LAST_STATUS = 0x1838
+  val A2C_BOOT_LAST_VERSION = 0x183c
+  val A2C_BOOT_LAST_FAULT = 0x1840
+  val A2C_BOOT_COUNT = 0x1844
+  val A2C_END = 0x1850
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The
   // per-slice slots at 0x1460 also expose words 5..7 (busy cycles, peak

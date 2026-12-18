@@ -1215,7 +1215,7 @@ if(Python3_Interpreter_FOUND)
             --sim "${AURORA_SIM_BIN}")
   set_tests_properties(mcu_fw_rtl PROPERTIES
     SKIP_RETURN_CODE 77
-    TIMEOUT 3600
+    TIMEOUT 5400
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A2b directed simulator script: MCU firmware boot, scheduler mailbox
   # configuration, host/user doorbell MMIO submission and time-slice quantum
@@ -1224,6 +1224,17 @@ if(Python3_Interpreter_FOUND)
     COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_a2b_sched_sim.py"
             --sim "${AURORA_SIM_BIN}")
   set_tests_properties(a2b_sched_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A2c directed simulator script: firmware-built packet-stream job executing
+  # a real compute grid, plus verified boot/update SHA-256 gate, explicit and
+  # failed-boot rollback, downgrade rejection and recovery across firmware
+  # reboots. Skips (77) when the simulator/firmware image is not built.
+  add_test(NAME a2c_fw_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_a2c_fw_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(a2c_fw_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

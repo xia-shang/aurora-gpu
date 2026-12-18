@@ -261,6 +261,7 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "g3-unit" "fast" "$ROOT/scripts/sbt.sh" hw test
   run_step "mcu" "fast" python3 tests/run_gpu_mcu_sim.py --sim "$SIM"
   run_step "a2b-sched-rtl" "fast" python3 tests/run_a2b_sched_sim.py --sim "$SIM"
+  run_step "a2c-fw-rtl" "fast" python3 tests/run_a2c_fw_sim.py --sim "$SIM"
   run_step "cp-unit" "fast" tests/cp/run.sh
   run_step "cp-context" "fast" tests/cp/run_ctx.sh
   run_step "cp-preempt" "fast" tests/cp/run_preempt.sh

@@ -211,6 +211,46 @@ class TestA2bWindows(unittest.TestCase):
             self.assertIn("#define " + key, hdr, key)
 
 
+class TestA2cWindows(unittest.TestCase):
+    def test_a2c_host_and_mmio_offsets_match(self):
+        hosts = read(HOST_SCALA)
+        host_regs = dict(re.findall(
+            r"val (A2C_\w+) = (0x[0-9a-fA-F]+)", hosts))
+        hdr = read(FW_HEADER)
+        hdr_host = {
+            name: value
+            for name, value in re.findall(
+                r"#define\s+(A2C_HOST_\w+)\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+        }
+        self.assertTrue(host_regs)
+        for name, value in hdr_host.items():
+            key = name.replace("A2C_HOST_", "A2C_", 1)
+            self.assertIn(key, host_regs, f"{key} missing from Host.scala")
+            self.assertEqual(int(host_regs[key], 16), int(value, 16), key)
+        rtl = read(GPU_MCU)
+        mmio = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"val (PKT_\w+|BOOT_\w+) = (0x[0-9a-fA-F]+)", rtl
+            )
+        }
+        for name in ("PKT_JOBS", "PKT_BUILT", "PKT_HEAD", "PKT_FENCE",
+                     "BOOT_SLOT0", "BOOT_SLOT1", "BOOT_ROLLBACK_CTR",
+                     "BOOT_ROLLBACK_COUNT", "BOOT_LAST_STATUS", "BOOT_COUNT"):
+            self.assertIn(name, mmio, name)
+            key = "MCU_REG_" + name
+            m = re.search(
+                r"#define\s+" + key + r"\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+            self.assertIsNotNone(m, f"{key} missing from gpu_mcu.h")
+            self.assertEqual(int(m.group(1), 16), mmio[name], key)
+        self.assertIn("MCU_MMIO_BYTES      0x00000400u", hdr)
+        for op in ("MCU_CMD_PKT_JOB", "MCU_CMD_SVC_BOOT_ROLLBACK",
+                   "MCU_UPD_BAD_HASH", "MCU_UPD_BAD_VERSION"):
+            self.assertIn("#define " + op, hdr)
+
+
 class TestFirmwareSources(unittest.TestCase):
     def test_firmware_files(self):
         for path in ("link.ld", "start.S", "main.c", "gpu_mcu.h"):
@@ -234,6 +274,13 @@ class TestFirmwareSources(unittest.TestCase):
                       "MCU_REG_DOORBELL_ACK", "doorbell_service",
                       "sched_quantum", "MCU_CMD_SCHED_QUANTUM",
                       "MCU_REG_A2B_SCHED_QUANTUM"):
+            self.assertIn(token, main_c)
+        for token in ("sha256", "pkt_job_cmd", "MCU_CMD_PKT_JOB",
+                      "MCU_PKT_KIND_DISPATCH", "MCU_PKT_KIND_DRAW",
+                      "boot_start", "MCU_CMD_SVC_BOOT_ROLLBACK",
+                      "MCU_BOOT_F_PENDING", "MCU_UPD_BAD_HASH",
+                      "MCU_UPD_BAD_VERSION", "MCU_REG_PKT_BUILT",
+                      "MCU_REG_BOOT_ROLLBACK_CTR"):
             self.assertIn(token, main_c)
 
     def test_firmware_nested_irq_and_idle(self):
@@ -291,6 +338,11 @@ class TestFirmwareSources(unittest.TestCase):
             "mcu-idle-enter", "mcu-idle-wake-ping",
             "mcu-idle-wake-doorbell", "mcu-idle-latency",
             "mcu-boot-info", "mcu-update-good",
+            "mcu-a2c-pkt-control-job", "mcu-a2c-pkt-dispatch-done",
+            "mcu-a2c-boot-pending", "mcu-a2c-update-applied",
+            "mcu-a2c-explicit-rollback", "mcu-a2c-downgrade-rejected",
+            "mcu-a2c-bad-payload", "mcu-a2c-boot-rollback",
+            "mcu-a2c-recovery-update", "mcu-a2c-recovery-ping",
         ):
             self.assertIn(f'"{stage}"', sim)
 

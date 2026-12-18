@@ -163,8 +163,9 @@ functional RTL cycles, not performance claims.
 | l2-on-off (9 kernels) | PASS | `l2_bench` 78842 on / 73722 off; `l2_zero` 2042 on / 1018 off |
 | g3-scoreboard-smem | PASS | 1016 per kernel |
 | g3-unit (6 Chisel benches) | PASS | — |
-| mcu (153 stages, A2/A1c/A2b scheduler + kernel ring + doorbell/quantum) | PASS | 615866 |
-| a2b-sched-rtl (directed script: MMIO doorbell + time-slice + graphics fallback) | PASS | 110279 |
+| mcu (177 stages, A2/A1c/A2b/A2c scheduler + kernel ring + doorbell/quantum + packet producer/boot rollback) | PASS | 940851 |
+| a2b-sched-rtl (directed script: MMIO doorbell + time-slice + graphics fallback) | PASS | slice_cycles=2799 |
+| a2c-fw-rtl (directed script: firmware packet producer + SHA-256 update/rollback/reboot) | PASS | 282003 |
 | cp-unit / cp-context | PASS | 131 / 338 |
 | mmu-unit | PASS | 3219 (331 requests, 165 fault cases) |
 | rop-unit | PASS | 10/10 jobs |

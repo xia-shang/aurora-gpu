@@ -151,6 +151,38 @@ object McuMmio {
   val A2B_DOORBELL_INVALID = 0x1b0       // RW invalid doorbells mirror
   val A2B_DOORBELL_FAULTS = 0x1b4        // RW malformed doorbell faults mirror
   val A2B_DOORBELL_LAST = 0x1b8          // RW last doorbell result mirror
+  // A2c firmware packet-producer evidence mirrors (firmware-owned). The
+  // firmware builds packet headers/payloads/descriptors through its aperture
+  // and publishes counters plus the last job's ring base/tail/head/bytes.
+  val PKT_JOBS = 0x1c0                   // RW firmware packet jobs accepted
+  val PKT_BUILT = 0x1c4                  // RW packets built by firmware
+  val PKT_DWORDS = 0x1c8                 // RW header+payload dwords written
+  val PKT_LAST = 0x1cc                   // RW [7:0] kind, [15:8] qid, [23:16] status
+  val PKT_TAIL = 0x1d0                   // RW last job producer tail bytes
+  val PKT_HEAD = 0x1d4                   // RW last job observed CP head bytes
+  val PKT_BASE = 0x1d8                   // RW last job ring base low
+  val PKT_BYTES = 0x1dc                  // RW last job packet-stream bytes
+  val PKT_FENCE = 0x1e0                  // RW last job fence sequence
+  // A2c persistent boot/update metadata (modeled as MCU-surviving RTL
+  // registers). Slot blocks are 12 words: flags, version, length, payload
+  // address, SHA-256 digest words 0..7. flags: bit0 valid, bit1 active,
+  // bit2 pending, bit3 boot_ok. The rollback floor is monotonic.
+  val BOOT_SLOT0 = 0x1e4
+  val BOOT_SLOT1 = 0x214
+  val BOOT_SLOT_FLAGS = 0x0              // offset within slot block
+  val BOOT_SLOT_VERSION = 0x4
+  val BOOT_SLOT_LEN = 0x8
+  val BOOT_SLOT_ADDR = 0xc
+  val BOOT_SLOT_HASH = 0x10
+  val BOOT_ROLLBACK_CTR = 0x244          // RW monotonic anti-rollback version floor
+  val BOOT_ROLLBACK_COUNT = 0x248        // RW rollback events (failed boot + explicit)
+  val BOOT_UPDATE_ACCEPTED = 0x24c       // RW accepted staged updates
+  val BOOT_UPDATE_REJECTED = 0x250       // RW rejected update checks
+  val BOOT_DOWNGRADE_REJECTED = 0x254    // RW version <= floor rejections
+  val BOOT_LAST_STATUS = 0x258           // RW [7:0] last update/boot status code
+  val BOOT_LAST_VERSION = 0x25c          // RW version associated with last event
+  val BOOT_LAST_FAULT = 0x260            // RW [7:0] code, [15:8] slot, [23:16] source
+  val BOOT_COUNT = 0x264                 // RW firmware boot entries observed
 }
 
 /** GPU firmware/front-end processor subsystem.
@@ -291,7 +323,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val kcmdLastQid = RegInit(0.U(32.W))
   // A2b scheduler quantum/doorbell evidence mirrors and RTL doorbell latch.
   val mcuCycleCount = RegInit(0.U(32.W))
-  val dbPending = RegInit(0.U(9.W))
+  val dbPending = RegInit(0.U(10.W))
   val dbSel = RegInit(0.U(4.W))
   val dbOwner = RegInit(VecInit(Seq.fill(16)(0.U(8.W))))
   val dbEngine = RegInit(VecInit(Seq.fill(16)(0.U(2.W))))
@@ -306,6 +338,36 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val a2bDoorbellInvalid = RegInit(0.U(32.W))
   val a2bDoorbellFaults = RegInit(0.U(32.W))
   val a2bDoorbellLast = RegInit(0.U(32.W))
+
+  // A2c firmware packet-producer evidence (host read-only mirrors).
+  val pktJobs = RegInit(0.U(32.W))
+  val pktBuilt = RegInit(0.U(32.W))
+  val pktDwords = RegInit(0.U(32.W))
+  val pktLast = RegInit(0.U(32.W))
+  val pktTail = RegInit(0.U(32.W))
+  val pktHead = RegInit(0.U(32.W))
+  val pktBase = RegInit(0.U(32.W))
+  val pktBytes = RegInit(0.U(32.W))
+  val pktFence = RegInit(0.U(32.W))
+
+  // A2c persistent boot/update metadata. These registers are deliberately not
+  // cleared by MCU_CTL.reset: they model a persistent slot store and
+  // anti-rollback counter that survive an MCU reboot. Only chip reset
+  // initializes the factory slot 0 (version 0x74, valid/active/boot_ok).
+  val bootSlotFlags = RegInit(VecInit(Seq(0x0b.U(32.W), 0.U(32.W))))
+  val bootSlotVer = RegInit(VecInit(Seq(0x74.U(32.W), 0.U(32.W))))
+  val bootSlotLen = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
+  val bootSlotAddr = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
+  val bootSlotHash = RegInit(VecInit(Seq.fill(16)(0.U(32.W))))
+  val bootRollbackCtr = RegInit(0x74.U(32.W))
+  val bootRollbackCount = RegInit(0.U(32.W))
+  val bootUpdateAccepted = RegInit(0.U(32.W))
+  val bootUpdateRejected = RegInit(0.U(32.W))
+  val bootDowngradeRejected = RegInit(0.U(32.W))
+  val bootLastStatus = RegInit(0.U(32.W))
+  val bootLastVersion = RegInit(0x74.U(32.W))
+  val bootLastFault = RegInit(0.U(32.W))
+  val bootCount = RegInit(0.U(32.W))
 
   // The host drives RAM_WE while the core is held in reset; the MCU owns the
   // RAM while running.  This wire is asserted by the host write decode below.
@@ -386,6 +448,8 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.host.addr < HostRegs.KCMD_END.U(16.W)
   val hostA2bSel = io.host.addr >= HostRegs.A2B_BASE.U(16.W) &&
     io.host.addr < HostRegs.A2B_END.U(16.W)
+  val hostA2cSel = io.host.addr >= HostRegs.A2C_BASE.U(16.W) &&
+    io.host.addr < HostRegs.A2C_END.U(16.W)
 
   val idleState = Mux(!fwIdle, 0.U(4.W),
     Mux(wakePending, 2.U(4.W), 1.U(4.W)))
@@ -492,6 +556,46 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       HostRegs.A2B_DOORBELL_PENDING.U(16.W) -> Cat(0.U(23.W), dbPending),
       HostRegs.A2B_DOORBELL_RING.U(16.W) -> 0.U(32.W)
     ))
+  }
+  when(hostA2cSel) {
+    val a2cPkt = Seq(
+      HostRegs.A2C_PKT_JOBS.U(16.W) -> pktJobs,
+      HostRegs.A2C_PKT_BUILT.U(16.W) -> pktBuilt,
+      HostRegs.A2C_PKT_DWORDS.U(16.W) -> pktDwords,
+      HostRegs.A2C_PKT_LAST.U(16.W) -> pktLast,
+      HostRegs.A2C_PKT_TAIL.U(16.W) -> pktTail,
+      HostRegs.A2C_PKT_HEAD.U(16.W) -> pktHead,
+      HostRegs.A2C_PKT_BASE.U(16.W) -> pktBase,
+      HostRegs.A2C_PKT_BYTES.U(16.W) -> pktBytes,
+      HostRegs.A2C_PKT_FENCE.U(16.W) -> pktFence
+    )
+    val a2cSlot0 = Seq(
+      HostRegs.A2C_BOOT_SLOT0_FLAGS.U(16.W) -> bootSlotFlags(0),
+      HostRegs.A2C_BOOT_SLOT0_VERSION.U(16.W) -> bootSlotVer(0),
+      HostRegs.A2C_BOOT_SLOT0_LEN.U(16.W) -> bootSlotLen(0),
+      HostRegs.A2C_BOOT_SLOT0_ADDR.U(16.W) -> bootSlotAddr(0)
+    ) ++ (0 until 8).map(i =>
+      (HostRegs.A2C_BOOT_SLOT0_HASH + (4 * i)).U(16.W) -> bootSlotHash(i))
+    val a2cSlot1 = Seq(
+      HostRegs.A2C_BOOT_SLOT1_FLAGS.U(16.W) -> bootSlotFlags(1),
+      HostRegs.A2C_BOOT_SLOT1_VERSION.U(16.W) -> bootSlotVer(1),
+      HostRegs.A2C_BOOT_SLOT1_LEN.U(16.W) -> bootSlotLen(1),
+      HostRegs.A2C_BOOT_SLOT1_ADDR.U(16.W) -> bootSlotAddr(1)
+    ) ++ (0 until 8).map(i =>
+      (HostRegs.A2C_BOOT_SLOT1_HASH + (4 * i)).U(16.W) -> bootSlotHash(8 + i))
+    val a2cBoot = Seq(
+      HostRegs.A2C_BOOT_ROLLBACK_CTR.U(16.W) -> bootRollbackCtr,
+      HostRegs.A2C_BOOT_ROLLBACK_COUNT.U(16.W) -> bootRollbackCount,
+      HostRegs.A2C_BOOT_UPDATE_ACCEPTED.U(16.W) -> bootUpdateAccepted,
+      HostRegs.A2C_BOOT_UPDATE_REJECTED.U(16.W) -> bootUpdateRejected,
+      HostRegs.A2C_BOOT_DOWNGRADE_REJECTED.U(16.W) -> bootDowngradeRejected,
+      HostRegs.A2C_BOOT_LAST_STATUS.U(16.W) -> bootLastStatus,
+      HostRegs.A2C_BOOT_LAST_VERSION.U(16.W) -> bootLastVersion,
+      HostRegs.A2C_BOOT_LAST_FAULT.U(16.W) -> bootLastFault,
+      HostRegs.A2C_BOOT_COUNT.U(16.W) -> bootCount
+    )
+    hostRdata := MuxLookup(io.host.addr, 0.U(32.W))(
+      a2cPkt ++ a2cSlot0 ++ a2cSlot1 ++ a2cBoot)
   }
   io.host.rdata := hostRdata
   io.host.ready := true.B
@@ -623,7 +727,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val memAddr = core.io.mem_addr
   val memValid = core.io.mem_valid
   val isLocal = memAddr < ramBytesU
-  val isMmio = memAddr >= 0x4000.U(32.W) && memAddr < 0x4200.U(32.W)
+  val isMmio = memAddr >= 0x4000.U(32.W) && memAddr < 0x4400.U(32.W)
   val isExt = memAddr >= "h80000000".U(32.W)
   val isUnknown = !isLocal && !isMmio && !isExt
 
@@ -632,144 +736,182 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
                      ram1.read(ramIdx), ram0.read(ramIdx))
 
   // ------------------------------------------------------------ MCU MMIO
-  val mmioOff = memAddr(8, 0)
+  val mmioOff = memAddr(9, 0)
   val cpSelStatus = io.cpStatus.rings(cpCtxSel)
   val anyCpBusy = io.cpStatus.rings.map(_.busy).reduce(_ || _)
   val iommuStatus = Cat(0.U(13.W), iommu.io.fault.pasid, iommu.io.fault.code,
     iommuTableSize, iommu.io.fault.write, iommu.io.fault.valid,
     iommu.io.tableLoaded, iommuEnable)
   val mmioRdata = MuxLookup(mmioOff, 0.U(32.W))(Seq(
-    McuMmio.STATUS.U(9.W) ->
+    McuMmio.STATUS.U(10.W) ->
       Cat(0.U(26.W), cpOwner, preemptReq, trapSeen, mboxOutValid,
           mboxInValid, fwReady),
-    McuMmio.HEARTBEAT.U(9.W) -> heartbeat,
-    McuMmio.MBOX_IN.U(9.W) -> mboxInData,
-    McuMmio.MBOX_IN_CTL.U(9.W) -> Cat(0.U(16.W), mboxInOpcode, 0.U(7.W), mboxInValid),
-    McuMmio.MBOX_OUT.U(9.W) -> mboxOutData,
-    McuMmio.IRQ_STATUS.U(9.W) ->
+    McuMmio.HEARTBEAT.U(10.W) -> heartbeat,
+    McuMmio.MBOX_IN.U(10.W) -> mboxInData,
+    McuMmio.MBOX_IN_CTL.U(10.W) -> Cat(0.U(16.W), mboxInOpcode, 0.U(7.W), mboxInValid),
+    McuMmio.MBOX_OUT.U(10.W) -> mboxOutData,
+    McuMmio.IRQ_STATUS.U(10.W) ->
       Cat(0.U(27.W), cpIrqPending, preemptReq, trapSeen, irqToHost,
           mboxInValid),
-    McuMmio.MEM_BASE_LO.U(9.W) -> memBase(31, 0),
-    McuMmio.MEM_BASE_HI.U(9.W) ->
+    McuMmio.MEM_BASE_LO.U(10.W) -> memBase(31, 0),
+    McuMmio.MEM_BASE_HI.U(10.W) ->
       Cat(0.U((32 - hiBaseBits).W), memBase(c.addrBits - 1, 32)),
-    McuMmio.GPU_STATUS.U(9.W) -> io.gpuStatus,
-    McuMmio.CONTEXT_ID.U(9.W) -> Cat(0.U(16.W), contextId),
-    McuMmio.CONTEXT_SWITCHES.U(9.W) -> Cat(0.U(16.W), contextSwitches),
-    McuMmio.PREEMPT.U(9.W) -> Cat(0.U(31.W), preemptReq),
-    McuMmio.CP_ENABLE.U(9.W) -> Cat(0.U(31.W), cpEnable(cpCtxSel)),
-    McuMmio.CP_RING_BASE.U(9.W) -> cpRingBase(cpCtxSel)(31, 0),
-    McuMmio.CP_RING_BASE_HI.U(9.W) ->
+    McuMmio.GPU_STATUS.U(10.W) -> io.gpuStatus,
+    McuMmio.CONTEXT_ID.U(10.W) -> Cat(0.U(16.W), contextId),
+    McuMmio.CONTEXT_SWITCHES.U(10.W) -> Cat(0.U(16.W), contextSwitches),
+    McuMmio.PREEMPT.U(10.W) -> Cat(0.U(31.W), preemptReq),
+    McuMmio.CP_ENABLE.U(10.W) -> Cat(0.U(31.W), cpEnable(cpCtxSel)),
+    McuMmio.CP_RING_BASE.U(10.W) -> cpRingBase(cpCtxSel)(31, 0),
+    McuMmio.CP_RING_BASE_HI.U(10.W) ->
       Cat(0.U((32 - hiBaseBits).W), cpRingBase(cpCtxSel)(c.addrBits - 1, 32)),
-    McuMmio.CP_RING_SIZE.U(9.W) -> cpRingSize(cpCtxSel),
-    McuMmio.CP_RING_TAIL.U(9.W) -> cpRingTail(cpCtxSel),
-    McuMmio.CP_RING_HEAD.U(9.W) -> cpSelStatus.head,
-    McuMmio.CP_FENCE_SEQ_LO.U(9.W) -> cpFenceSeq(cpCtxSel)(31, 0),
-    McuMmio.CP_FENCE_SEQ_HI.U(9.W) -> cpFenceSeq(cpCtxSel)(63, 32),
-    McuMmio.CP_FENCE_ACK_LO.U(9.W) -> cpSelStatus.fenceAck(31, 0),
-    McuMmio.CP_FENCE_ACK_HI.U(9.W) -> cpSelStatus.fenceAck(63, 32),
-    McuMmio.CP_IRQ_STATUS.U(9.W) -> Cat(0.U(28.W), cpSelStatus.irqStatus),
-    McuMmio.CP_IRQ_MASK.U(9.W) -> Cat(0.U(28.W), cpIrqMask(cpCtxSel)),
-    McuMmio.CP_STATUS.U(9.W) ->
+    McuMmio.CP_RING_SIZE.U(10.W) -> cpRingSize(cpCtxSel),
+    McuMmio.CP_RING_TAIL.U(10.W) -> cpRingTail(cpCtxSel),
+    McuMmio.CP_RING_HEAD.U(10.W) -> cpSelStatus.head,
+    McuMmio.CP_FENCE_SEQ_LO.U(10.W) -> cpFenceSeq(cpCtxSel)(31, 0),
+    McuMmio.CP_FENCE_SEQ_HI.U(10.W) -> cpFenceSeq(cpCtxSel)(63, 32),
+    McuMmio.CP_FENCE_ACK_LO.U(10.W) -> cpSelStatus.fenceAck(31, 0),
+    McuMmio.CP_FENCE_ACK_HI.U(10.W) -> cpSelStatus.fenceAck(63, 32),
+    McuMmio.CP_IRQ_STATUS.U(10.W) -> Cat(0.U(28.W), cpSelStatus.irqStatus),
+    McuMmio.CP_IRQ_MASK.U(10.W) -> Cat(0.U(28.W), cpIrqMask(cpCtxSel)),
+    McuMmio.CP_STATUS.U(10.W) ->
       Cat(0.U(28.W), cpSelStatus.pending, cpSelStatus.enable,
           cpSelStatus.fault, anyCpBusy),
-    McuMmio.CP_FAULT.U(9.W) -> Cat(0.U(24.W), cpSelStatus.faultCode),
-    McuMmio.CP_ROP_PASSED.U(9.W) -> io.cpStatus.ropPassed,
-    McuMmio.CP_OWNER.U(9.W) -> Cat(0.U(31.W), cpOwner),
-    McuMmio.LEGACY_SCRATCH.U(9.W) -> 0.U(32.W),
-    McuMmio.CP_CTX_SEL.U(9.W) -> Cat(0.U((32 - cpCtxBits).W), cpCtxSel),
-    McuMmio.CP_CTX_PRIORITY.U(9.W) ->
+    McuMmio.CP_FAULT.U(10.W) -> Cat(0.U(24.W), cpSelStatus.faultCode),
+    McuMmio.CP_ROP_PASSED.U(10.W) -> io.cpStatus.ropPassed,
+    McuMmio.CP_OWNER.U(10.W) -> Cat(0.U(31.W), cpOwner),
+    McuMmio.LEGACY_SCRATCH.U(10.W) -> 0.U(32.W),
+    McuMmio.CP_CTX_SEL.U(10.W) -> Cat(0.U((32 - cpCtxBits).W), cpCtxSel),
+    McuMmio.CP_CTX_PRIORITY.U(10.W) ->
       Cat(0.U(30.W), cpPriority(cpCtxSel)),
-    McuMmio.CP_CTX_PREEMPT.U(9.W) ->
+    McuMmio.CP_CTX_PREEMPT.U(10.W) ->
       Cat(0.U(31.W), cpPreempt(cpCtxSel)),
-    McuMmio.CP_CTX_RESET.U(9.W) -> 0.U(32.W),
-    McuMmio.CP_CTX_COUNT.U(9.W) -> nCpCtx.U(32.W),
-    McuMmio.CP_CTX_PT_ENABLE.U(9.W) -> Cat(0.U(31.W), cpPtEnable(cpCtxSel)),
-    McuMmio.CP_CTX_PT_SATP_LO.U(9.W) -> cpPtSatp(cpCtxSel)(31, 0),
-    McuMmio.CP_CTX_PT_SATP_HI.U(9.W) -> cpPtSatp(cpCtxSel)(63, 32),
-    McuMmio.CP_CTX_PT_VMID.U(9.W) -> Cat(0.U(24.W), cpPtVmid(cpCtxSel)),
-    McuMmio.IOMMU_CTL.U(9.W) -> Cat(0.U(31.W), iommuEnable),
-    McuMmio.IOMMU_PASID.U(9.W) -> Cat(0.U(29.W), iommuPasid),
-    McuMmio.IOMMU_TABLE_BASE_LO.U(9.W) -> iommuTableBase(31, 0),
-    McuMmio.IOMMU_TABLE_BASE_HI.U(9.W) ->
+    McuMmio.CP_CTX_RESET.U(10.W) -> 0.U(32.W),
+    McuMmio.CP_CTX_COUNT.U(10.W) -> nCpCtx.U(32.W),
+    McuMmio.CP_CTX_PT_ENABLE.U(10.W) -> Cat(0.U(31.W), cpPtEnable(cpCtxSel)),
+    McuMmio.CP_CTX_PT_SATP_LO.U(10.W) -> cpPtSatp(cpCtxSel)(31, 0),
+    McuMmio.CP_CTX_PT_SATP_HI.U(10.W) -> cpPtSatp(cpCtxSel)(63, 32),
+    McuMmio.CP_CTX_PT_VMID.U(10.W) -> Cat(0.U(24.W), cpPtVmid(cpCtxSel)),
+    McuMmio.IOMMU_CTL.U(10.W) -> Cat(0.U(31.W), iommuEnable),
+    McuMmio.IOMMU_PASID.U(10.W) -> Cat(0.U(29.W), iommuPasid),
+    McuMmio.IOMMU_TABLE_BASE_LO.U(10.W) -> iommuTableBase(31, 0),
+    McuMmio.IOMMU_TABLE_BASE_HI.U(10.W) ->
       Cat(0.U((32 - hiBaseBits).W), iommuTableBase(c.addrBits - 1, 32)),
-    McuMmio.IOMMU_TABLE_SIZE.U(9.W) -> Cat(0.U(28.W), iommuTableSize),
-    McuMmio.IOMMU_TABLE_LOAD.U(9.W) -> 0.U(32.W),
-    McuMmio.IOMMU_FLUSH.U(9.W) -> 0.U(32.W),
-    McuMmio.IOMMU_FLUSH_PASID.U(9.W) -> 0.U(32.W),
-    McuMmio.IOMMU_STATUS.U(9.W) -> iommuStatus,
-    McuMmio.IOMMU_FAULT_ADDR_LO.U(9.W) -> iommu.io.fault.addr(31, 0),
-    McuMmio.IOMMU_FAULT_ADDR_HI.U(9.W) ->
+    McuMmio.IOMMU_TABLE_SIZE.U(10.W) -> Cat(0.U(28.W), iommuTableSize),
+    McuMmio.IOMMU_TABLE_LOAD.U(10.W) -> 0.U(32.W),
+    McuMmio.IOMMU_FLUSH.U(10.W) -> 0.U(32.W),
+    McuMmio.IOMMU_FLUSH_PASID.U(10.W) -> 0.U(32.W),
+    McuMmio.IOMMU_STATUS.U(10.W) -> iommuStatus,
+    McuMmio.IOMMU_FAULT_ADDR_LO.U(10.W) -> iommu.io.fault.addr(31, 0),
+    McuMmio.IOMMU_FAULT_ADDR_HI.U(10.W) ->
       Cat(0.U((32 - hiBaseBits).W), iommu.io.fault.addr(c.addrBits - 1, 32)),
-    McuMmio.IOMMU_FAULT_CLEAR.U(9.W) -> 0.U(32.W),
-    McuMmio.IOMMU_TEST_RESULT.U(9.W) -> iommuTestResult,
-    McuMmio.PWR_CTL.U(9.W) -> pwrCtl,
-    McuMmio.PWR_STATE.U(9.W) -> Cat(0.U(31.W), fwIdle),
-    McuMmio.IRQ_STATS0.U(9.W) -> irqStats0,
-    McuMmio.IRQ_STATS1.U(9.W) -> irqStats1,
-    McuMmio.IRQ_ORDER.U(9.W) -> irqOrder,
-    McuMmio.BOOT_INFO.U(9.W) -> bootInfo,
-    McuMmio.CP_CTX_RING_MODE.U(9.W) -> Cat(0.U(31.W), cpRingMode(cpCtxSel)),
-    McuMmio.CP_CTX_PREEMPT_STATUS.U(9.W) ->
+    McuMmio.IOMMU_FAULT_CLEAR.U(10.W) -> 0.U(32.W),
+    McuMmio.IOMMU_TEST_RESULT.U(10.W) -> iommuTestResult,
+    McuMmio.PWR_CTL.U(10.W) -> pwrCtl,
+    McuMmio.PWR_STATE.U(10.W) -> Cat(0.U(31.W), fwIdle),
+    McuMmio.IRQ_STATS0.U(10.W) -> irqStats0,
+    McuMmio.IRQ_STATS1.U(10.W) -> irqStats1,
+    McuMmio.IRQ_ORDER.U(10.W) -> irqOrder,
+    McuMmio.BOOT_INFO.U(10.W) -> bootInfo,
+    McuMmio.CP_CTX_RING_MODE.U(10.W) -> Cat(0.U(31.W), cpRingMode(cpCtxSel)),
+    McuMmio.CP_CTX_PREEMPT_STATUS.U(10.W) ->
       Cat(0.U(24.W), io.cpStatus.preemptStatus(cpCtxSel)),
-    McuMmio.CP_CTX_PREEMPT_CYCLES.U(9.W) ->
+    McuMmio.CP_CTX_PREEMPT_CYCLES.U(10.W) ->
       io.cpStatus.preemptCycles(cpCtxSel),
-    McuMmio.CP_CTX_RESUME.U(9.W) -> 0.U(32.W),
-    McuMmio.CP_CTX_WG_PROGRESS.U(9.W) ->
+    McuMmio.CP_CTX_RESUME.U(10.W) -> 0.U(32.W),
+    McuMmio.CP_CTX_WG_PROGRESS.U(10.W) ->
       io.cpStatus.preemptProgress(cpCtxSel),
-    McuMmio.CP_CTX_SAVED_WG.U(9.W) ->
+    McuMmio.CP_CTX_SAVED_WG.U(10.W) ->
       io.cpStatus.preemptSavedWg(cpCtxSel),
-    McuMmio.CP_CTX_ENGINE.U(9.W) -> Cat(0.U(30.W), cpEngine(cpCtxSel)),
-    McuMmio.KCMD_STATE.U(9.W) -> kcmdState,
-    McuMmio.KCMD_HEAD.U(9.W) -> kcmdHead,
-    McuMmio.KCMD_TAIL.U(9.W) -> kcmdTail,
-    McuMmio.KCMD_DOORBELLS.U(9.W) -> kcmdDoorbells,
-    McuMmio.KCMD_CMDS.U(9.W) -> kcmdCmds,
-    McuMmio.KCMD_FAULTS.U(9.W) -> kcmdFaults,
-    McuMmio.KCMD_LAST_FAULT.U(9.W) -> kcmdLastFault,
-    McuMmio.KCMD_FAULT_OFF.U(9.W) -> kcmdFaultOff,
-    McuMmio.KCMD_ENGINE_ACTIVE.U(9.W) -> kcmdEngineActive,
-    McuMmio.KCMD_RING_BASE.U(9.W) -> kcmdRingBase,
-    McuMmio.KCMD_RING_SIZE.U(9.W) -> kcmdRingSize,
-    McuMmio.KCMD_LAST_QID.U(9.W) -> kcmdLastQid,
-    McuMmio.SCHED_STATE.U(9.W) -> schedState,
-    McuMmio.SCHED_SUBMITS.U(9.W) -> schedSubmits,
-    McuMmio.SCHED_DISPATCHES.U(9.W) -> schedDispatches,
-    McuMmio.SCHED_COMPLETIONS.U(9.W) -> schedCompletions,
-    McuMmio.SCHED_PREEMPTIONS.U(9.W) -> schedPreemptions,
-    McuMmio.SCHED_FAULTS.U(9.W) -> schedFaults,
-    McuMmio.SCHED_QSTATE.U(9.W) -> schedQstate,
-    McuMmio.SCHED_ORDER.U(9.W) -> schedOrder,
-    McuMmio.SCHED_CP_IRQS.U(9.W) -> schedCpIrqs,
-    McuMmio.SCHED_LAST_FAULT.U(9.W) -> schedLastFault,
-    McuMmio.SCHED_PREEMPT_INFO.U(9.W) -> schedPreemptInfo,
-    McuMmio.SCHED_PREEMPT_CYCLES.U(9.W) -> schedPreemptCycles,
-    McuMmio.CYCLE_COUNT.U(9.W) -> mcuCycleCount,
-    McuMmio.DOORBELL_PENDING.U(9.W) -> Cat(0.U(23.W), dbPending),
-    McuMmio.DOORBELL_SEL.U(9.W) -> Cat(0.U(28.W), dbSel),
-    McuMmio.DOORBELL_INFO.U(9.W) ->
+    McuMmio.CP_CTX_ENGINE.U(10.W) -> Cat(0.U(30.W), cpEngine(cpCtxSel)),
+    McuMmio.KCMD_STATE.U(10.W) -> kcmdState,
+    McuMmio.KCMD_HEAD.U(10.W) -> kcmdHead,
+    McuMmio.KCMD_TAIL.U(10.W) -> kcmdTail,
+    McuMmio.KCMD_DOORBELLS.U(10.W) -> kcmdDoorbells,
+    McuMmio.KCMD_CMDS.U(10.W) -> kcmdCmds,
+    McuMmio.KCMD_FAULTS.U(10.W) -> kcmdFaults,
+    McuMmio.KCMD_LAST_FAULT.U(10.W) -> kcmdLastFault,
+    McuMmio.KCMD_FAULT_OFF.U(10.W) -> kcmdFaultOff,
+    McuMmio.KCMD_ENGINE_ACTIVE.U(10.W) -> kcmdEngineActive,
+    McuMmio.KCMD_RING_BASE.U(10.W) -> kcmdRingBase,
+    McuMmio.KCMD_RING_SIZE.U(10.W) -> kcmdRingSize,
+    McuMmio.KCMD_LAST_QID.U(10.W) -> kcmdLastQid,
+    McuMmio.SCHED_STATE.U(10.W) -> schedState,
+    McuMmio.SCHED_SUBMITS.U(10.W) -> schedSubmits,
+    McuMmio.SCHED_DISPATCHES.U(10.W) -> schedDispatches,
+    McuMmio.SCHED_COMPLETIONS.U(10.W) -> schedCompletions,
+    McuMmio.SCHED_PREEMPTIONS.U(10.W) -> schedPreemptions,
+    McuMmio.SCHED_FAULTS.U(10.W) -> schedFaults,
+    McuMmio.SCHED_QSTATE.U(10.W) -> schedQstate,
+    McuMmio.SCHED_ORDER.U(10.W) -> schedOrder,
+    McuMmio.SCHED_CP_IRQS.U(10.W) -> schedCpIrqs,
+    McuMmio.SCHED_LAST_FAULT.U(10.W) -> schedLastFault,
+    McuMmio.SCHED_PREEMPT_INFO.U(10.W) -> schedPreemptInfo,
+    McuMmio.SCHED_PREEMPT_CYCLES.U(10.W) -> schedPreemptCycles,
+    McuMmio.CYCLE_COUNT.U(10.W) -> mcuCycleCount,
+    McuMmio.DOORBELL_PENDING.U(10.W) -> Cat(0.U(23.W), dbPending),
+    McuMmio.DOORBELL_SEL.U(10.W) -> Cat(0.U(28.W), dbSel),
+    McuMmio.DOORBELL_INFO.U(10.W) ->
       Cat(0.U(21.W), dbMalformed(dbSel), dbEngine(dbSel), dbOwner(dbSel)),
-    McuMmio.DOORBELL_ACK.U(9.W) -> 0.U(32.W),
-    McuMmio.A2B_SCHED_QUANTUM.U(9.W) -> a2bSchedQuantum,
-    McuMmio.A2B_SCHED_SLICES.U(9.W) -> a2bSchedSlices,
-    McuMmio.A2B_SCHED_QUANTUM_EXPIRIES.U(9.W) -> a2bSchedQuantumExpiries,
-    McuMmio.A2B_SCHED_SLICE_CYCLES.U(9.W) -> a2bSchedSliceCycles,
-    McuMmio.A2B_SCHED_MAX_SLICE_CYCLES.U(9.W) -> a2bSchedMaxSliceCycles,
-    McuMmio.A2B_SCHED_PREEMPT_DEFERRED.U(9.W) -> a2bSchedPreemptDeferred,
-    McuMmio.A2B_DOORBELL_ACCEPTED.U(9.W) -> a2bDoorbellAccepted,
-    McuMmio.A2B_DOORBELL_INVALID.U(9.W) -> a2bDoorbellInvalid,
-    McuMmio.A2B_DOORBELL_FAULTS.U(9.W) -> a2bDoorbellFaults,
-    McuMmio.A2B_DOORBELL_LAST.U(9.W) -> a2bDoorbellLast
-  ))
+    McuMmio.DOORBELL_ACK.U(10.W) -> 0.U(32.W),
+    McuMmio.A2B_SCHED_QUANTUM.U(10.W) -> a2bSchedQuantum,
+    McuMmio.A2B_SCHED_SLICES.U(10.W) -> a2bSchedSlices,
+    McuMmio.A2B_SCHED_QUANTUM_EXPIRIES.U(10.W) -> a2bSchedQuantumExpiries,
+    McuMmio.A2B_SCHED_SLICE_CYCLES.U(10.W) -> a2bSchedSliceCycles,
+    McuMmio.A2B_SCHED_MAX_SLICE_CYCLES.U(10.W) -> a2bSchedMaxSliceCycles,
+    McuMmio.A2B_SCHED_PREEMPT_DEFERRED.U(10.W) -> a2bSchedPreemptDeferred,
+    McuMmio.A2B_DOORBELL_ACCEPTED.U(10.W) -> a2bDoorbellAccepted,
+    McuMmio.A2B_DOORBELL_INVALID.U(10.W) -> a2bDoorbellInvalid,
+    McuMmio.A2B_DOORBELL_FAULTS.U(10.W) -> a2bDoorbellFaults,
+    McuMmio.A2B_DOORBELL_LAST.U(10.W) -> a2bDoorbellLast
+  ) ++ Seq(
+    McuMmio.PKT_JOBS.U(10.W) -> pktJobs,
+    McuMmio.PKT_BUILT.U(10.W) -> pktBuilt,
+    McuMmio.PKT_DWORDS.U(10.W) -> pktDwords,
+    McuMmio.PKT_LAST.U(10.W) -> pktLast,
+    McuMmio.PKT_TAIL.U(10.W) -> pktTail,
+    McuMmio.PKT_HEAD.U(10.W) -> pktHead,
+    McuMmio.PKT_BASE.U(10.W) -> pktBase,
+    McuMmio.PKT_BYTES.U(10.W) -> pktBytes,
+    McuMmio.PKT_FENCE.U(10.W) -> pktFence,
+    McuMmio.BOOT_ROLLBACK_CTR.U(10.W) -> bootRollbackCtr,
+    McuMmio.BOOT_ROLLBACK_COUNT.U(10.W) -> bootRollbackCount,
+    McuMmio.BOOT_UPDATE_ACCEPTED.U(10.W) -> bootUpdateAccepted,
+    McuMmio.BOOT_UPDATE_REJECTED.U(10.W) -> bootUpdateRejected,
+    McuMmio.BOOT_DOWNGRADE_REJECTED.U(10.W) -> bootDowngradeRejected,
+    McuMmio.BOOT_LAST_STATUS.U(10.W) -> bootLastStatus,
+    McuMmio.BOOT_LAST_VERSION.U(10.W) -> bootLastVersion,
+    McuMmio.BOOT_LAST_FAULT.U(10.W) -> bootLastFault,
+    McuMmio.BOOT_COUNT.U(10.W) -> bootCount
+  ) ++ (Seq(
+    McuMmio.BOOT_SLOT0 + McuMmio.BOOT_SLOT_FLAGS,
+    McuMmio.BOOT_SLOT0 + McuMmio.BOOT_SLOT_VERSION,
+    McuMmio.BOOT_SLOT0 + McuMmio.BOOT_SLOT_LEN,
+    McuMmio.BOOT_SLOT0 + McuMmio.BOOT_SLOT_ADDR
+  ).zipWithIndex.map { case (off, i) => off.U(10.W) -> Seq(
+    bootSlotFlags(0), bootSlotVer(0), bootSlotLen(0), bootSlotAddr(0))(i) }
+    ++ (0 until 8).map(i =>
+      (McuMmio.BOOT_SLOT0 + McuMmio.BOOT_SLOT_HASH + 4 * i).U(10.W) ->
+        bootSlotHash(i))
+    ++ Seq(
+      McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_FLAGS,
+      McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_VERSION,
+      McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_LEN,
+      McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_ADDR
+    ).zipWithIndex.map { case (off, i) => off.U(10.W) -> Seq(
+      bootSlotFlags(1), bootSlotVer(1), bootSlotLen(1), bootSlotAddr(1))(i) }
+    ++ (0 until 8).map(i =>
+      (McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_HASH + 4 * i).U(10.W) ->
+        bootSlotHash(8 + i))))
 
   when(memValid && isMmio && (core.io.mem_wstrb =/= 0.U) && !core.io.mem_instr) {
     switch(mmioOff) {
-      is(McuMmio.STATUS.U(9.W)) { when(core.io.mem_wdata(0)) { fwReady := true.B } }
-      is(McuMmio.HEARTBEAT.U(9.W)) { heartbeat := core.io.mem_wdata }
-      is(McuMmio.MBOX_IN_ACK.U(9.W)) {
+      is(McuMmio.STATUS.U(10.W)) { when(core.io.mem_wdata(0)) { fwReady := true.B } }
+      is(McuMmio.HEARTBEAT.U(10.W)) { heartbeat := core.io.mem_wdata }
+      is(McuMmio.MBOX_IN_ACK.U(10.W)) {
         when(core.io.mem_wdata(0)) { mboxInValid := false.B }
       }
-      is(McuMmio.MBOX_OUT.U(9.W)) { mboxOutData := core.io.mem_wdata }
-      is(McuMmio.MBOX_OUT_SET.U(9.W)) {
+      is(McuMmio.MBOX_OUT.U(10.W)) { mboxOutData := core.io.mem_wdata }
+      is(McuMmio.MBOX_OUT_SET.U(10.W)) {
         when(core.io.mem_wdata(0)) {
           mboxOutValid := true.B
           mboxOutError := core.io.mem_wdata(1)
@@ -779,112 +921,112 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
           mboxOutValid := false.B
         }
       }
-      is(McuMmio.IRQ_CLEAR.U(9.W)) {
+      is(McuMmio.IRQ_CLEAR.U(10.W)) {
         when(core.io.mem_wdata(0)) { mboxInValid := false.B }
         when(core.io.mem_wdata(1)) { irqToHost := false.B }
       }
-      is(McuMmio.MEM_BASE_LO.U(9.W)) {
+      is(McuMmio.MEM_BASE_LO.U(10.W)) {
         memBase := Cat(memBase(c.addrBits - 1, 32), core.io.mem_wdata)
       }
-      is(McuMmio.MEM_BASE_HI.U(9.W)) {
+      is(McuMmio.MEM_BASE_HI.U(10.W)) {
         memBase := Cat(core.io.mem_wdata(hiBaseBits - 1, 0), memBase(31, 0))
       }
-      is(McuMmio.GPU_LAUNCH.U(9.W)) {
+      is(McuMmio.GPU_LAUNCH.U(10.W)) {
         when(core.io.mem_wdata(0)) { gpuLaunchPulse := true.B }
       }
-      is(McuMmio.CONTEXT_ID.U(9.W)) { contextId := core.io.mem_wdata(15, 0) }
-      is(McuMmio.CONTEXT_SWITCHES.U(9.W)) {
+      is(McuMmio.CONTEXT_ID.U(10.W)) { contextId := core.io.mem_wdata(15, 0) }
+      is(McuMmio.CONTEXT_SWITCHES.U(10.W)) {
         contextSwitches := core.io.mem_wdata(15, 0)
       }
-      is(McuMmio.PREEMPT_ACK.U(9.W)) {
+      is(McuMmio.PREEMPT_ACK.U(10.W)) {
         when(core.io.mem_wdata(0)) {
           preemptReq := false.B
           preemptAck := true.B
         }
       }
-      is(McuMmio.CP_ENABLE.U(9.W)) { cpEnable(cpCtxSel) := core.io.mem_wdata(0) }
-      is(McuMmio.CP_RING_BASE.U(9.W)) {
+      is(McuMmio.CP_ENABLE.U(10.W)) { cpEnable(cpCtxSel) := core.io.mem_wdata(0) }
+      is(McuMmio.CP_RING_BASE.U(10.W)) {
         cpRingBase(cpCtxSel) :=
           Cat(cpRingBase(cpCtxSel)(c.addrBits - 1, 32), core.io.mem_wdata)
       }
-      is(McuMmio.CP_RING_BASE_HI.U(9.W)) {
+      is(McuMmio.CP_RING_BASE_HI.U(10.W)) {
         cpRingBase(cpCtxSel) :=
           Cat(core.io.mem_wdata(hiBaseBits - 1, 0), cpRingBase(cpCtxSel)(31, 0))
       }
-      is(McuMmio.CP_RING_SIZE.U(9.W)) { cpRingSize(cpCtxSel) := core.io.mem_wdata }
-      is(McuMmio.CP_RING_TAIL.U(9.W)) { cpRingTail(cpCtxSel) := core.io.mem_wdata }
-      is(McuMmio.CP_FENCE_SEQ_LO.U(9.W)) {
+      is(McuMmio.CP_RING_SIZE.U(10.W)) { cpRingSize(cpCtxSel) := core.io.mem_wdata }
+      is(McuMmio.CP_RING_TAIL.U(10.W)) { cpRingTail(cpCtxSel) := core.io.mem_wdata }
+      is(McuMmio.CP_FENCE_SEQ_LO.U(10.W)) {
         cpFenceSeq(cpCtxSel) :=
           Cat(cpFenceSeq(cpCtxSel)(63, 32), core.io.mem_wdata)
       }
-      is(McuMmio.CP_FENCE_SEQ_HI.U(9.W)) {
+      is(McuMmio.CP_FENCE_SEQ_HI.U(10.W)) {
         cpFenceSeq(cpCtxSel) :=
           Cat(core.io.mem_wdata, cpFenceSeq(cpCtxSel)(31, 0))
       }
-      is(McuMmio.CP_IRQ_MASK.U(9.W)) { cpIrqMask(cpCtxSel) := core.io.mem_wdata(3, 0) }
-      is(McuMmio.CP_IRQ_CLEAR.U(9.W)) {
+      is(McuMmio.CP_IRQ_MASK.U(10.W)) { cpIrqMask(cpCtxSel) := core.io.mem_wdata(3, 0) }
+      is(McuMmio.CP_IRQ_CLEAR.U(10.W)) {
         when(core.io.mem_wdata(0)) { cpIrqClearPulse(cpCtxSel) := true.B }
       }
-      is(McuMmio.CP_CLEAR_FAULT.U(9.W)) {
+      is(McuMmio.CP_CLEAR_FAULT.U(10.W)) {
         when(core.io.mem_wdata(0)) { cpClearFaultPulse(cpCtxSel) := true.B }
       }
-      is(McuMmio.LEGACY_SCRATCH.U(9.W)) { /* legacy software scratch; no hardware state */ }
-      is(McuMmio.CP_CTX_SEL.U(9.W)) {
+      is(McuMmio.LEGACY_SCRATCH.U(10.W)) { /* legacy software scratch; no hardware state */ }
+      is(McuMmio.CP_CTX_SEL.U(10.W)) {
         when(core.io.mem_wdata(cpCtxBits - 1, 0) <= (nCpCtx - 1).U) {
           cpCtxSel := core.io.mem_wdata(cpCtxBits - 1, 0)
         }
       }
-      is(McuMmio.CP_CTX_PRIORITY.U(9.W)) {
+      is(McuMmio.CP_CTX_PRIORITY.U(10.W)) {
         cpPriority(cpCtxSel) := core.io.mem_wdata(1, 0)
       }
-      is(McuMmio.CP_CTX_PREEMPT.U(9.W)) {
+      is(McuMmio.CP_CTX_PREEMPT.U(10.W)) {
         cpPreempt(cpCtxSel) := core.io.mem_wdata(0)
       }
-      is(McuMmio.CP_CTX_RESET.U(9.W)) {
+      is(McuMmio.CP_CTX_RESET.U(10.W)) {
         when(core.io.mem_wdata(0)) { cpResetPulse(cpCtxSel) := true.B }
       }
-      is(McuMmio.CP_CTX_PT_ENABLE.U(9.W)) {
+      is(McuMmio.CP_CTX_PT_ENABLE.U(10.W)) {
         cpPtEnable(cpCtxSel) := core.io.mem_wdata(0)
       }
-      is(McuMmio.CP_CTX_PT_SATP_LO.U(9.W)) {
+      is(McuMmio.CP_CTX_PT_SATP_LO.U(10.W)) {
         cpPtSatp(cpCtxSel) := Cat(cpPtSatp(cpCtxSel)(63, 32), core.io.mem_wdata)
       }
-      is(McuMmio.CP_CTX_PT_SATP_HI.U(9.W)) {
+      is(McuMmio.CP_CTX_PT_SATP_HI.U(10.W)) {
         cpPtSatp(cpCtxSel) := Cat(core.io.mem_wdata, cpPtSatp(cpCtxSel)(31, 0))
       }
-      is(McuMmio.CP_CTX_PT_VMID.U(9.W)) {
+      is(McuMmio.CP_CTX_PT_VMID.U(10.W)) {
         cpPtVmid(cpCtxSel) := core.io.mem_wdata(7, 0)
       }
-      is(McuMmio.IOMMU_CTL.U(9.W)) { iommuEnable := core.io.mem_wdata(0) }
-      is(McuMmio.IOMMU_PASID.U(9.W)) { iommuPasid := core.io.mem_wdata(2, 0) }
-      is(McuMmio.IOMMU_TABLE_BASE_LO.U(9.W)) {
+      is(McuMmio.IOMMU_CTL.U(10.W)) { iommuEnable := core.io.mem_wdata(0) }
+      is(McuMmio.IOMMU_PASID.U(10.W)) { iommuPasid := core.io.mem_wdata(2, 0) }
+      is(McuMmio.IOMMU_TABLE_BASE_LO.U(10.W)) {
         iommuTableBase :=
           Cat(iommuTableBase(c.addrBits - 1, 32), core.io.mem_wdata)
       }
-      is(McuMmio.IOMMU_TABLE_BASE_HI.U(9.W)) {
+      is(McuMmio.IOMMU_TABLE_BASE_HI.U(10.W)) {
         iommuTableBase :=
           Cat(core.io.mem_wdata(hiBaseBits - 1, 0), iommuTableBase(31, 0))
       }
-      is(McuMmio.IOMMU_TABLE_SIZE.U(9.W)) {
+      is(McuMmio.IOMMU_TABLE_SIZE.U(10.W)) {
         iommuTableSize := core.io.mem_wdata(3, 0)
       }
-      is(McuMmio.IOMMU_TABLE_LOAD.U(9.W)) {
+      is(McuMmio.IOMMU_TABLE_LOAD.U(10.W)) {
         when(core.io.mem_wdata(0)) { iommuLoadPulse := true.B }
       }
-      is(McuMmio.IOMMU_FLUSH.U(9.W)) {
+      is(McuMmio.IOMMU_FLUSH.U(10.W)) {
         when(core.io.mem_wdata(0)) { iommuFlushPulse := true.B }
       }
-      is(McuMmio.IOMMU_FLUSH_PASID.U(9.W)) {
+      is(McuMmio.IOMMU_FLUSH_PASID.U(10.W)) {
         when(core.io.mem_wdata(0)) { iommuFlushPasidPulse := true.B }
       }
-      is(McuMmio.IOMMU_FAULT_CLEAR.U(9.W)) {
+      is(McuMmio.IOMMU_FAULT_CLEAR.U(10.W)) {
         when(core.io.mem_wdata(0)) { iommuFaultClearPulse := true.B }
       }
-      is(McuMmio.IOMMU_TEST_RESULT.U(9.W)) {
+      is(McuMmio.IOMMU_TEST_RESULT.U(10.W)) {
         iommuTestResult := core.io.mem_wdata
       }
-      is(McuMmio.PWR_CTL.U(9.W)) { pwrCtl := core.io.mem_wdata }
-      is(McuMmio.PWR_STATE.U(9.W)) {
+      is(McuMmio.PWR_CTL.U(10.W)) { pwrCtl := core.io.mem_wdata }
+      is(McuMmio.PWR_STATE.U(10.W)) {
         when(core.io.mem_wdata(0)) {
           when(!fwIdle) {
             fwIdle := true.B
@@ -906,63 +1048,97 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
           }
         }
       }
-      is(McuMmio.IRQ_STATS0.U(9.W)) { irqStats0 := core.io.mem_wdata }
-      is(McuMmio.IRQ_STATS1.U(9.W)) { irqStats1 := core.io.mem_wdata }
-      is(McuMmio.IRQ_ORDER.U(9.W)) { irqOrder := core.io.mem_wdata }
-      is(McuMmio.BOOT_INFO.U(9.W)) { bootInfo := core.io.mem_wdata }
-      is(McuMmio.CP_CTX_RING_MODE.U(9.W)) {
+      is(McuMmio.IRQ_STATS0.U(10.W)) { irqStats0 := core.io.mem_wdata }
+      is(McuMmio.IRQ_STATS1.U(10.W)) { irqStats1 := core.io.mem_wdata }
+      is(McuMmio.IRQ_ORDER.U(10.W)) { irqOrder := core.io.mem_wdata }
+      is(McuMmio.BOOT_INFO.U(10.W)) { bootInfo := core.io.mem_wdata }
+      is(McuMmio.CP_CTX_RING_MODE.U(10.W)) {
         cpRingMode(cpCtxSel) := core.io.mem_wdata(0)
       }
-      is(McuMmio.CP_CTX_RESUME.U(9.W)) {
+      is(McuMmio.CP_CTX_RESUME.U(10.W)) {
         when(core.io.mem_wdata(0)) { cpPreempt(cpCtxSel) := false.B }
       }
-      is(McuMmio.CP_CTX_ENGINE.U(9.W)) {
+      is(McuMmio.CP_CTX_ENGINE.U(10.W)) {
         cpEngine(cpCtxSel) := core.io.mem_wdata(1, 0)
       }
-      is(McuMmio.KCMD_STATE.U(9.W)) { kcmdState := core.io.mem_wdata }
-      is(McuMmio.KCMD_HEAD.U(9.W)) { kcmdHead := core.io.mem_wdata }
-      is(McuMmio.KCMD_TAIL.U(9.W)) { kcmdTail := core.io.mem_wdata }
-      is(McuMmio.KCMD_DOORBELLS.U(9.W)) { kcmdDoorbells := core.io.mem_wdata }
-      is(McuMmio.KCMD_CMDS.U(9.W)) { kcmdCmds := core.io.mem_wdata }
-      is(McuMmio.KCMD_FAULTS.U(9.W)) { kcmdFaults := core.io.mem_wdata }
-      is(McuMmio.KCMD_LAST_FAULT.U(9.W)) { kcmdLastFault := core.io.mem_wdata }
-      is(McuMmio.KCMD_FAULT_OFF.U(9.W)) { kcmdFaultOff := core.io.mem_wdata }
-      is(McuMmio.KCMD_ENGINE_ACTIVE.U(9.W)) { kcmdEngineActive := core.io.mem_wdata }
-      is(McuMmio.KCMD_RING_BASE.U(9.W)) { kcmdRingBase := core.io.mem_wdata }
-      is(McuMmio.KCMD_RING_SIZE.U(9.W)) { kcmdRingSize := core.io.mem_wdata }
-      is(McuMmio.KCMD_LAST_QID.U(9.W)) { kcmdLastQid := core.io.mem_wdata }
-      is(McuMmio.SCHED_STATE.U(9.W)) { schedState := core.io.mem_wdata }
-      is(McuMmio.SCHED_SUBMITS.U(9.W)) { schedSubmits := core.io.mem_wdata }
-      is(McuMmio.SCHED_DISPATCHES.U(9.W)) { schedDispatches := core.io.mem_wdata }
-      is(McuMmio.SCHED_COMPLETIONS.U(9.W)) { schedCompletions := core.io.mem_wdata }
-      is(McuMmio.SCHED_PREEMPTIONS.U(9.W)) { schedPreemptions := core.io.mem_wdata }
-      is(McuMmio.SCHED_FAULTS.U(9.W)) { schedFaults := core.io.mem_wdata }
-      is(McuMmio.SCHED_QSTATE.U(9.W)) { schedQstate := core.io.mem_wdata }
-      is(McuMmio.SCHED_ORDER.U(9.W)) { schedOrder := core.io.mem_wdata }
-      is(McuMmio.SCHED_CP_IRQS.U(9.W)) { schedCpIrqs := core.io.mem_wdata }
-      is(McuMmio.SCHED_LAST_FAULT.U(9.W)) { schedLastFault := core.io.mem_wdata }
-      is(McuMmio.SCHED_PREEMPT_INFO.U(9.W)) { schedPreemptInfo := core.io.mem_wdata }
-      is(McuMmio.SCHED_PREEMPT_CYCLES.U(9.W)) { schedPreemptCycles := core.io.mem_wdata }
-      is(McuMmio.DOORBELL_SEL.U(9.W)) {
+      is(McuMmio.KCMD_STATE.U(10.W)) { kcmdState := core.io.mem_wdata }
+      is(McuMmio.KCMD_HEAD.U(10.W)) { kcmdHead := core.io.mem_wdata }
+      is(McuMmio.KCMD_TAIL.U(10.W)) { kcmdTail := core.io.mem_wdata }
+      is(McuMmio.KCMD_DOORBELLS.U(10.W)) { kcmdDoorbells := core.io.mem_wdata }
+      is(McuMmio.KCMD_CMDS.U(10.W)) { kcmdCmds := core.io.mem_wdata }
+      is(McuMmio.KCMD_FAULTS.U(10.W)) { kcmdFaults := core.io.mem_wdata }
+      is(McuMmio.KCMD_LAST_FAULT.U(10.W)) { kcmdLastFault := core.io.mem_wdata }
+      is(McuMmio.KCMD_FAULT_OFF.U(10.W)) { kcmdFaultOff := core.io.mem_wdata }
+      is(McuMmio.KCMD_ENGINE_ACTIVE.U(10.W)) { kcmdEngineActive := core.io.mem_wdata }
+      is(McuMmio.KCMD_RING_BASE.U(10.W)) { kcmdRingBase := core.io.mem_wdata }
+      is(McuMmio.KCMD_RING_SIZE.U(10.W)) { kcmdRingSize := core.io.mem_wdata }
+      is(McuMmio.KCMD_LAST_QID.U(10.W)) { kcmdLastQid := core.io.mem_wdata }
+      is(McuMmio.SCHED_STATE.U(10.W)) { schedState := core.io.mem_wdata }
+      is(McuMmio.SCHED_SUBMITS.U(10.W)) { schedSubmits := core.io.mem_wdata }
+      is(McuMmio.SCHED_DISPATCHES.U(10.W)) { schedDispatches := core.io.mem_wdata }
+      is(McuMmio.SCHED_COMPLETIONS.U(10.W)) { schedCompletions := core.io.mem_wdata }
+      is(McuMmio.SCHED_PREEMPTIONS.U(10.W)) { schedPreemptions := core.io.mem_wdata }
+      is(McuMmio.SCHED_FAULTS.U(10.W)) { schedFaults := core.io.mem_wdata }
+      is(McuMmio.SCHED_QSTATE.U(10.W)) { schedQstate := core.io.mem_wdata }
+      is(McuMmio.SCHED_ORDER.U(10.W)) { schedOrder := core.io.mem_wdata }
+      is(McuMmio.SCHED_CP_IRQS.U(10.W)) { schedCpIrqs := core.io.mem_wdata }
+      is(McuMmio.SCHED_LAST_FAULT.U(10.W)) { schedLastFault := core.io.mem_wdata }
+      is(McuMmio.SCHED_PREEMPT_INFO.U(10.W)) { schedPreemptInfo := core.io.mem_wdata }
+      is(McuMmio.SCHED_PREEMPT_CYCLES.U(10.W)) { schedPreemptCycles := core.io.mem_wdata }
+      is(McuMmio.DOORBELL_SEL.U(10.W)) {
         when(core.io.mem_wdata(3, 0) <= 8.U) { dbSel := core.io.mem_wdata(3, 0) }
       }
-      is(McuMmio.DOORBELL_ACK.U(9.W)) { /* W1P clear handled below */ }
-      is(McuMmio.A2B_SCHED_QUANTUM.U(9.W)) { a2bSchedQuantum := core.io.mem_wdata }
-      is(McuMmio.A2B_SCHED_SLICES.U(9.W)) { a2bSchedSlices := core.io.mem_wdata }
-      is(McuMmio.A2B_SCHED_QUANTUM_EXPIRIES.U(9.W)) {
+      is(McuMmio.DOORBELL_ACK.U(10.W)) { /* W1P clear handled below */ }
+      is(McuMmio.A2B_SCHED_QUANTUM.U(10.W)) { a2bSchedQuantum := core.io.mem_wdata }
+      is(McuMmio.A2B_SCHED_SLICES.U(10.W)) { a2bSchedSlices := core.io.mem_wdata }
+      is(McuMmio.A2B_SCHED_QUANTUM_EXPIRIES.U(10.W)) {
         a2bSchedQuantumExpiries := core.io.mem_wdata
       }
-      is(McuMmio.A2B_SCHED_SLICE_CYCLES.U(9.W)) { a2bSchedSliceCycles := core.io.mem_wdata }
-      is(McuMmio.A2B_SCHED_MAX_SLICE_CYCLES.U(9.W)) {
+      is(McuMmio.A2B_SCHED_SLICE_CYCLES.U(10.W)) { a2bSchedSliceCycles := core.io.mem_wdata }
+      is(McuMmio.A2B_SCHED_MAX_SLICE_CYCLES.U(10.W)) {
         a2bSchedMaxSliceCycles := core.io.mem_wdata
       }
-      is(McuMmio.A2B_SCHED_PREEMPT_DEFERRED.U(9.W)) {
+      is(McuMmio.A2B_SCHED_PREEMPT_DEFERRED.U(10.W)) {
         a2bSchedPreemptDeferred := core.io.mem_wdata
       }
-      is(McuMmio.A2B_DOORBELL_ACCEPTED.U(9.W)) { a2bDoorbellAccepted := core.io.mem_wdata }
-      is(McuMmio.A2B_DOORBELL_INVALID.U(9.W)) { a2bDoorbellInvalid := core.io.mem_wdata }
-      is(McuMmio.A2B_DOORBELL_FAULTS.U(9.W)) { a2bDoorbellFaults := core.io.mem_wdata }
-      is(McuMmio.A2B_DOORBELL_LAST.U(9.W)) { a2bDoorbellLast := core.io.mem_wdata }
+      is(McuMmio.A2B_DOORBELL_ACCEPTED.U(10.W)) { a2bDoorbellAccepted := core.io.mem_wdata }
+      is(McuMmio.A2B_DOORBELL_INVALID.U(10.W)) { a2bDoorbellInvalid := core.io.mem_wdata }
+      is(McuMmio.A2B_DOORBELL_FAULTS.U(10.W)) { a2bDoorbellFaults := core.io.mem_wdata }
+      is(McuMmio.A2B_DOORBELL_LAST.U(10.W)) { a2bDoorbellLast := core.io.mem_wdata }
+      is(McuMmio.PKT_JOBS.U(10.W)) { pktJobs := core.io.mem_wdata }
+      is(McuMmio.PKT_BUILT.U(10.W)) { pktBuilt := core.io.mem_wdata }
+      is(McuMmio.PKT_DWORDS.U(10.W)) { pktDwords := core.io.mem_wdata }
+      is(McuMmio.PKT_LAST.U(10.W)) { pktLast := core.io.mem_wdata }
+      is(McuMmio.PKT_TAIL.U(10.W)) { pktTail := core.io.mem_wdata }
+      is(McuMmio.PKT_HEAD.U(10.W)) { pktHead := core.io.mem_wdata }
+      is(McuMmio.PKT_BASE.U(10.W)) { pktBase := core.io.mem_wdata }
+      is(McuMmio.PKT_BYTES.U(10.W)) { pktBytes := core.io.mem_wdata }
+      is(McuMmio.PKT_FENCE.U(10.W)) { pktFence := core.io.mem_wdata }
+      is(McuMmio.BOOT_ROLLBACK_CTR.U(10.W)) { bootRollbackCtr := core.io.mem_wdata }
+      is(McuMmio.BOOT_ROLLBACK_COUNT.U(10.W)) { bootRollbackCount := core.io.mem_wdata }
+      is(McuMmio.BOOT_UPDATE_ACCEPTED.U(10.W)) { bootUpdateAccepted := core.io.mem_wdata }
+      is(McuMmio.BOOT_UPDATE_REJECTED.U(10.W)) { bootUpdateRejected := core.io.mem_wdata }
+      is(McuMmio.BOOT_DOWNGRADE_REJECTED.U(10.W)) { bootDowngradeRejected := core.io.mem_wdata }
+      is(McuMmio.BOOT_LAST_STATUS.U(10.W)) { bootLastStatus := core.io.mem_wdata }
+      is(McuMmio.BOOT_LAST_VERSION.U(10.W)) { bootLastVersion := core.io.mem_wdata }
+      is(McuMmio.BOOT_LAST_FAULT.U(10.W)) { bootLastFault := core.io.mem_wdata }
+      is(McuMmio.BOOT_COUNT.U(10.W)) { bootCount := core.io.mem_wdata }
+      is((McuMmio.BOOT_SLOT0 + McuMmio.BOOT_SLOT_FLAGS).U(10.W)) { bootSlotFlags(0) := core.io.mem_wdata }
+      is((McuMmio.BOOT_SLOT0 + McuMmio.BOOT_SLOT_VERSION).U(10.W)) { bootSlotVer(0) := core.io.mem_wdata }
+      is((McuMmio.BOOT_SLOT0 + McuMmio.BOOT_SLOT_LEN).U(10.W)) { bootSlotLen(0) := core.io.mem_wdata }
+      is((McuMmio.BOOT_SLOT0 + McuMmio.BOOT_SLOT_ADDR).U(10.W)) { bootSlotAddr(0) := core.io.mem_wdata }
+      is((McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_FLAGS).U(10.W)) { bootSlotFlags(1) := core.io.mem_wdata }
+      is((McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_VERSION).U(10.W)) { bootSlotVer(1) := core.io.mem_wdata }
+      is((McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_LEN).U(10.W)) { bootSlotLen(1) := core.io.mem_wdata }
+      is((McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_ADDR).U(10.W)) { bootSlotAddr(1) := core.io.mem_wdata }
+    }
+    for (i <- 0 until 8) {
+      when(mmioOff === (McuMmio.BOOT_SLOT0 + McuMmio.BOOT_SLOT_HASH + 4 * i).U(10.W)) {
+        bootSlotHash(i) := core.io.mem_wdata
+      }
+      when(mmioOff === (McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_HASH + 4 * i).U(10.W)) {
+        bootSlotHash(8 + i) := core.io.mem_wdata
+      }
     }
   }
 
@@ -978,12 +1154,12 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val dbHostReserved = io.host.wdata(31, 24).orR ||
     io.host.wdata(15, 10).orR
   val dbAckPulse = memValid && isMmio && (core.io.mem_wstrb =/= 0.U) &&
-    !core.io.mem_instr && mmioOff === McuMmio.DOORBELL_ACK.U(9.W)
-  val dbAckMask = Mux(dbAckPulse, core.io.mem_wdata(8, 0), 0.U(9.W))
-  val dbSetMask = WireDefault(0.U(9.W))
+    !core.io.mem_instr && mmioOff === McuMmio.DOORBELL_ACK.U(10.W)
+  val dbAckMask = Mux(dbAckPulse, core.io.mem_wdata(8, 0), 0.U(10.W))
+  val dbSetMask = WireDefault(0.U(10.W))
   when(dbHostWr) {
     when(dbHostQmask === 0.U) {
-      dbSetMask := (1.U(9.W) << 8)
+      dbSetMask := (1.U(10.W) << 8)
       dbOwner(8) := dbHostOwner
       dbEngine(8) := dbHostEngine
       dbMalformed(8) := true.B
