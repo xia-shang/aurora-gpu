@@ -210,16 +210,34 @@ constexpr uint32_t TEXTURE_ANISO_MASK = 0x3u;
 constexpr uint32_t TEXTURE_ANISO_MAX = 4;
 // Bit 6: depth compare enable (needs format 12..15, TEX only, 1x anisotropy).
 constexpr uint32_t TEXTURE_FLAG_COMPARE = 1u << 6;
-// Bit 7: 2D array texture.  The high 16 bits of TEXTURE_MIP_COUNT carry the
-// layer count (1..64); each layer holds a complete mip ladder at
-// base + layer * layerStride, where layerStride is mipStride*mipCount for a
-// strided ladder or the packed total of all levels for mipStride == 0.  The
-// layer coordinate is passed per lane in the AISA operand register ra+7 (F32
-// for TEX/TXL/TEX.GRAD, signed i32 for TLD); out-of-range layers fault with
-// code 3 (deterministic policy for Vulkan's undefined/robust case).
+// Bit 7: arrayed descriptor coordinate.  For a 2D descriptor this is a 2D
+// array sampler with a per-lane layer coordinate in ra+7; for a cube
+// descriptor (bit 27) it selects cube-array mode with a per-lane cube index in
+// ra+7.  The high 16 bits of TEXTURE_MIP_COUNT carry the layer count (1..64
+// for 2D arrays, 6..60 faces in multiples of 6 for cubes); each layer holds a
+// complete mip ladder at base + layer * layerStride, where layerStride is
+// mipStride*mipCount for a strided ladder or the packed total of all levels
+// for mipStride == 0.  The layer coordinate is passed per lane in the AISA
+// operand register ra+7 (F32 for TEX/TXL/TEX.GRAD, signed i32 for TLD);
+// out-of-range layers fault with code 3 (deterministic policy for Vulkan's
+// undefined/robust case).
 constexpr uint32_t TEXTURE_FLAG_ARRAYED = 1u << 7;
 constexpr uint32_t TEXTURE_LAYER_SHIFT = 16;
 constexpr uint32_t TEXTURE_MAX_LAYERS = 64;
+// Bit 27: cube descriptor (G6.6k).  The image has six face layers ordered
+// +X, -X, +Y, -Y, +Z, -Z (Vulkan cube view order); a single cube view carries
+// layer count 6 with bit 7 clear, and a cube-array view carries 6*N layers
+// with bit 7 set.  Direction components x/y/z are F32 bits in ra+0, ra+1 and
+// ra+6; cube-array index (when bit 7 is set) is F32 bits in ra+7.  The direction
+// is converted with the exact fixed-point contract texture_cube_map() below,
+// selecting face + (sc,tc), and the layer is face + cubeIndex*6.  Cube sampling
+// is face-local (no cross-face seamless taps); zero/NaN directions and
+// out-of-range cube indices deterministically fault with code 3.  Cube TLD,
+// cube compare implicit-LOD sampling and cube shadow TEX.GRAD are rejected
+// loudly with descriptor code 1.
+constexpr uint32_t TEXTURE_FLAG_CUBE = 1u << 27;
+constexpr uint32_t TEXTURE_CUBE_FACES = 6;
+constexpr uint32_t TEXTURE_CUBE_MAX_LAYERS = 60;
 // Bits 16..18: VkCompareOp (0 NEVER .. 7 ALWAYS); the reference is the left
 // operand, matching GLSL texture(sampler2DShadow, vec3).
 constexpr uint32_t TEXTURE_COMPARE_OP_SHIFT = 16;
@@ -232,7 +250,7 @@ constexpr uint32_t TEXTURE_LOD_BIAS_SHIFT = 8;
 constexpr uint32_t TEXTURE_MIN_LOD_SHIFT = 19;
 constexpr uint32_t TEXTURE_MAX_LOD_SHIFT = 23;
 constexpr uint32_t TEXTURE_LOD_CLAMP_MASK = 0xfu;
-constexpr uint32_t TEXTURE_FLAG_VALID = 0x07ffffffu;
+constexpr uint32_t TEXTURE_FLAG_VALID = 0x0fffffffu;
 // Maximum mip count for a 4096-wide base level (log2(4096)+1).
 constexpr uint32_t TEXTURE_MAX_MIPS = 13;
 
@@ -273,6 +291,93 @@ inline bool texture_layer_from_f32(uint32_t bits, uint32_t layer_count,
                                    : -(((-rounded) + 65535) >> 16);
     if (l < 0 || l >= static_cast<int64_t>(layer_count)) return false;
     *layer = static_cast<uint32_t>(l);
+    return true;
+}
+
+// G6.6k exact cube direction contract shared by the RefBackend, the Python
+// emulator, the RTL TMU and the TMU testbench.  Each F32 direction component
+// is converted to an unsigned Q22.16-ish magnitude with the same integer
+// contract as the sampler's derivative magnitude (floor(min(|x|, 64) * 65536),
+// NaN -> 0, infinity -> 64.0) and retains its sign bit.  The major axis is
+// selected by the unsigned magnitudes with ties ordered X, then Y, then Z; the
+// two minor components are signed two's-complement sc/tc values per the public
+// Vulkan/GLSL cube face table:
+//   +X: face 0, sc=-z, tc=-y      -X: face 1, sc=+z, tc=-y
+//   +Y: face 2, sc=+x, tc=+z      -Y: face 3, sc=+x, tc=-z
+//   +Z: face 4, sc=+x, tc=+y      -Z: face 5, sc=-x, tc=+y
+// The returned S/T coordinates are Q16.16 in [0, 65536]:
+//   sQ = floor(((ma + sc_fixed) * 32768) / ma)
+//   tQ = floor(((ma + tc_fixed) * 32768) / ma)
+// where ma = |major component| in the fixed-point domain and sc_fixed/tc_fixed
+// are the signed minor components.  A zero direction (all three magnitudes 0,
+// including NaN components) is invalid and returns false; callers fault code 3.
+struct TextureCubeCoord {
+    uint32_t face = 0;
+    uint32_t s_q16 = 0;
+    uint32_t t_q16 = 0;
+};
+
+inline uint32_t texture_dir_magnitude(uint32_t bits) {
+    const uint32_t exp = (bits >> 23) & 0xffu;
+    const uint32_t frac = bits & 0x7fffffu;
+    if (exp == 0xffu) return frac == 0 ? 0x400000u : 0u;
+    const uint64_t mant = exp == 0 ? frac : (0x800000ull | frac);
+    const int shift = exp == 0 ? -133 : static_cast<int>(exp) - 134;
+    if (shift >= 0) {
+        if (shift > 22) return 0x400000u;
+        const uint64_t val = mant << shift;
+        return val > 0x400000ull ? 0x400000u : static_cast<uint32_t>(val);
+    }
+    uint32_t rs = static_cast<uint32_t>(-shift);
+    if (rs > 63u) rs = 63u;
+    const uint64_t val = mant >> rs;
+    return val > 0x400000ull ? 0x400000u : static_cast<uint32_t>(val);
+}
+
+inline bool texture_cube_map(uint32_t xb, uint32_t yb, uint32_t zb,
+                             TextureCubeCoord* out) {
+    const uint32_t mx = texture_dir_magnitude(xb);
+    const uint32_t my = texture_dir_magnitude(yb);
+    const uint32_t mz = texture_dir_magnitude(zb);
+    if ((mx | my | mz) == 0) return false;
+    const bool nx = (xb >> 31) != 0;
+    const bool ny = (yb >> 31) != 0;
+    const bool nz = (zb >> 31) != 0;
+    const bool major_x = mx >= my && mx >= mz;
+    const bool major_y = !major_x && my >= mz;
+    uint32_t ma = 0, sc_mag = 0, tc_mag = 0;
+    bool sc_neg = false, tc_neg = false;
+    if (major_x) {
+        ma = mx;
+        out->face = nx ? 1u : 0u;
+        sc_mag = mz;
+        sc_neg = nz ^ !nx;  // +X: sc=-z; -X: sc=+z
+        tc_mag = my;
+        tc_neg = ny ^ true;  // tc=-y on both X faces
+    } else if (major_y) {
+        ma = my;
+        out->face = ny ? 3u : 2u;
+        sc_mag = mx;
+        sc_neg = nx;         // sc=+x on both Y faces
+        tc_mag = mz;
+        tc_neg = nz ^ ny;    // +Y: tc=+z; -Y: tc=-z
+    } else {
+        ma = mz;
+        out->face = nz ? 5u : 4u;
+        sc_mag = mx;
+        sc_neg = nx ^ nz;    // +Z: sc=+x; -Z: sc=-x
+        tc_mag = my;
+        tc_neg = ny;         // tc=+y on both Z faces
+    }
+    auto axis_q16 = [&](uint32_t mag, bool neg) -> uint32_t {
+        const uint64_t signed_sc = neg ? -static_cast<int64_t>(mag)
+                                       : static_cast<int64_t>(mag);
+        const uint64_t num =
+            static_cast<uint64_t>(static_cast<int64_t>(ma) + signed_sc) << 15;
+        return static_cast<uint32_t>(num / ma);
+    };
+    out->s_q16 = axis_q16(sc_mag, sc_neg);
+    out->t_q16 = axis_q16(tc_mag, tc_neg);
     return true;
 }
 

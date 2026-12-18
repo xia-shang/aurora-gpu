@@ -292,6 +292,67 @@ static bool layerFromBits(uint32_t bits, uint32_t count, uint32_t *out) {
   *out = static_cast<uint32_t>(l);
   return true;
 }
+// G6.6k exact cube direction contract (shared with backend.hpp/emu/RTL).
+static uint32_t dirMagnitude(uint32_t bits) {
+  const uint32_t exp = (bits >> 23) & 0xffu;
+  const uint32_t frac = bits & 0x7fffffu;
+  if (exp == 0xffu) return frac == 0 ? 0x400000u : 0u;
+  const uint64_t mant = exp == 0 ? frac : (0x800000ull | frac);
+  const int shift = exp == 0 ? -133 : static_cast<int>(exp) - 134;
+  if (shift >= 0) {
+    if (shift > 22) return 0x400000u;
+    const uint64_t val = mant << shift;
+    return val > 0x400000ull ? 0x400000u : static_cast<uint32_t>(val);
+  }
+  uint32_t rs = static_cast<uint32_t>(-shift);
+  if (rs > 63u) rs = 63u;
+  const uint64_t val = mant >> rs;
+  return val > 0x400000ull ? 0x400000u : static_cast<uint32_t>(val);
+}
+static bool cubeMap(uint32_t xb, uint32_t yb, uint32_t zb,
+                    uint32_t *face, uint32_t *sq, uint32_t *tq) {
+  const uint32_t mx = dirMagnitude(xb), my = dirMagnitude(yb),
+                 mz = dirMagnitude(zb);
+  if ((mx | my | mz) == 0) return false;
+  const bool nx = (xb >> 31) != 0, ny = (yb >> 31) != 0,
+             nz = (zb >> 31) != 0;
+  const bool majorX = mx >= my && mx >= mz;
+  const bool majorY = !majorX && my >= mz;
+  uint32_t ma = 0, scMag = 0, tcMag = 0;
+  bool scNeg = false, tcNeg = false;
+  if (majorX) {
+    ma = mx;
+    *face = nx ? 1u : 0u;
+    scMag = mz;
+    scNeg = nz != !nx;
+    tcMag = my;
+    tcNeg = !ny;
+  } else if (majorY) {
+    ma = my;
+    *face = ny ? 3u : 2u;
+    scMag = mx;
+    scNeg = nx;
+    tcMag = mz;
+    tcNeg = nz != ny;
+  } else {
+    ma = mz;
+    *face = nz ? 5u : 4u;
+    scMag = mx;
+    scNeg = nx != nz;
+    tcMag = my;
+    tcNeg = ny;
+  }
+  auto axisQ = [&](uint32_t mag, bool neg) -> uint32_t {
+    const int64_t sc = neg ? -static_cast<int64_t>(mag)
+                           : static_cast<int64_t>(mag);
+    const uint64_t num =
+        static_cast<uint64_t>(static_cast<int64_t>(ma) + sc) << 15;
+    return static_cast<uint32_t>(num / ma);
+  };
+  *sq = axisQ(scMag, scNeg);
+  *tq = axisQ(tcMag, tcNeg);
+  return true;
+}
 static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t uBits, uint32_t vBits,
                                            uint32_t lodBits = 0,
@@ -300,7 +361,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t dxvBits = 0,
                                            uint32_t dyuBits = 0,
                                            uint32_t dyvBits = 0,
-                                           uint32_t layerBits = 0) {
+                                           uint32_t layerBits = 0,
+                                           uint32_t zBits = 0) {
   const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
   const bool bc = is_bc(d.format);
   const bool astc = is_astc(d.format);
@@ -326,8 +388,22 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     if (srgb) return aurora::tex::kSrgb8ToLinearBits[c];
     return f2b(c / 255.0f);
   };
+  const bool cube = (d.flags & (1u << 27)) != 0;
   uint32_t layer = 0;
-  if ((d.flags & 0x80u) != 0) {
+  uint32_t cubeQu = 0, cubeQv = 0;
+  if (cube) {
+    uint32_t face = 0, sq = 0, tq = 0;
+    if (!cubeMap(uBits, vBits, zBits, &face, &sq, &tq)) return {0, 0, 0, 0};
+    cubeQu = sq;
+    cubeQv = tq;
+    if ((d.flags & 0x80u) != 0) {
+      uint32_t idx = 0;
+      if (!layerFromBits(layerBits, d.layerCount / 6u, &idx)) idx = 0;
+      layer = face + idx * 6u;
+    } else {
+      layer = face;
+    }
+  } else if ((d.flags & 0x80u) != 0) {
     if (op == 3) {
       layer = static_cast<uint32_t>(static_cast<int32_t>(layerBits));
     } else if (!layerFromBits(layerBits, d.layerCount, &layer)) {
@@ -370,7 +446,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   float u, v;
   std::memcpy(&u, &uBits, 4);
   std::memcpy(&v, &vBits, 4);
-  if ((d.wrapU == 3 && outside01(u)) || (d.wrapV == 3 && outside01(v))) {
+  if (!cube && ((d.wrapU == 3 && outside01(u)) ||
+                (d.wrapV == 3 && outside01(v)))) {
     if (cmp) {
       const uint32_t border = (d.flags >> 2) & 0x3;
       const uint32_t white = border == 2 ? 1u : 0u;
@@ -390,8 +467,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     if (border == 2) return {one, one, one, one};
     return {zero, zero, zero, border == 0 ? zero : one};
   }
-  const uint32_t qu = coord_q16(u, d.wrapU);
-  const uint32_t qv = coord_q16(v, d.wrapV);
+  const uint32_t qu = cube ? cubeQu : coord_q16(u, d.wrapU);
+  const uint32_t qv = cube ? cubeQv : coord_q16(v, d.wrapV);
 
   // G6.6f derivative conversion shared with the RTL/emulator/RefBackend.
   auto deriv_mag = [](uint32_t bits) -> uint32_t {
@@ -601,6 +678,7 @@ static uint32_t *gregs[32];
 static uint32_t *bregs[32];
 static uint32_t *aregs[32];
 static uint32_t *layregs[32];
+static uint32_t *zregs[32];
 
 #define PTRS(name, field)                                                   \
   do {                                                                      \
@@ -636,6 +714,7 @@ static void initPointers() {
   PTRS(bregs, resp_bits_b);
   PTRS(aregs, resp_bits_a);
   PTRS(layregs, req_bits_layer);
+  PTRS(zregs, req_bits_z);
 }
 
 struct Sample {
@@ -655,7 +734,8 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
                      const uint32_t *dxv = nullptr,
                      const uint32_t *dyu = nullptr,
                      const uint32_t *dyv = nullptr,
-                     const uint32_t *layer = nullptr) {
+                     const uint32_t *layer = nullptr,
+                     const uint32_t *z = nullptr) {
   dut->io_req_valid = 1;
   dut->io_req_bits_tld = tld;
   dut->io_req_bits_txl = txl;
@@ -672,6 +752,7 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
     *gyuregs[l] = dyu ? dyu[l] : 0;
     *gyvregs[l] = dyv ? dyv[l] : 0;
     *layregs[l] = layer ? layer[l] : 0;
+    *zregs[l] = z ? z[l] : 0;
   }
   dut->io_resp_ready = 1;
   bool fired = false;
@@ -695,6 +776,7 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
         *gyuregs[l] = dyu ? dyu[l] : 0;
         *gyvregs[l] = dyv ? dyv[l] : 0;
         *layregs[l] = layer ? layer[l] : 0;
+        *zregs[l] = z ? z[l] : 0;
       }
     } else {
       dut->io_req_valid = 0;
@@ -751,9 +833,10 @@ static void runModelCase(const char *name, const Desc &d, bool tld,
                          const uint32_t *dxv = nullptr,
                          const uint32_t *dyu = nullptr,
                          const uint32_t *dyv = nullptr,
-                         const uint32_t *layer = nullptr) {
+                         const uint32_t *layer = nullptr,
+                         const uint32_t *z = nullptr) {
   Sample got = runTmu(tld, 0x900, mask, u, v, 200000, txl, lod, dref,
-                      grad, dxu, dxv, dyu, dyv, layer);
+                      grad, dxu, dxv, dyu, dyv, layer, z);
   check(!got.fault, name);
   const int op = tld ? 3 : (txl ? 1 : (grad ? 6 : 0));
   bool all = true;
@@ -763,7 +846,7 @@ static void runModelCase(const char *name, const Desc &d, bool tld,
                             dref ? dref[l] : 0,
                             dxu ? dxu[l] : 0, dxv ? dxv[l] : 0,
                             dyu ? dyu[l] : 0, dyv ? dyv[l] : 0,
-                            layer ? layer[l] : 0);
+                            layer ? layer[l] : 0, z ? z[l] : 0);
     if (got.r[l] != want[0] || got.g[l] != want[1] ||
         got.b[l] != want[2] || got.a[l] != want[3]) {
       std::printf("FAIL %s lane %d: got (%08x %08x %08x %08x) want "
@@ -1788,7 +1871,7 @@ int main(int argc, char **argv) {
   Desc df = d; df.format = 12;  // beyond the BC1..BC5 range
   Desc dmi = d; dmi.mipCount = 14;
   Desc dst = d; dst.mipStride = 2;
-  Desc dfl = d; dfl.flags = 1u << 27;  // reserved bit 27
+  Desc dfl = d; dfl.flags = 1u << 28;  // reserved bit 28
   Desc dfl2 = d; dfl2.flags = 3u << 2;  // border colour 3 is unsupported
   Desc dil = d; dil.format = 2; dil.filter = 1;  // integer + linear
   Bad bads[] = {{df, "unsupported format faults"},
@@ -2157,6 +2240,254 @@ int main(int argc, char **argv) {
     }
   }
 
+
+  // ------------------------------------------------------------------
+  // G6.6k: bounded cube / cube-array sampling with the shared exact
+  // direction mapping, face layers, face-local filtering and faults.
+  // ------------------------------------------------------------------
+  {
+    const uint32_t kMask = 0xffff;
+    uint32_t zF[32]{}, layerC[32]{}, refC[32]{}, lodC[32]{};
+    uint32_t gdxuC[32]{}, gdxvC[32]{}, gdyuC[32]{}, gdyvC[32]{};
+    struct Dir { float x, y, z; };
+    const Dir dirs[16] = {
+        {1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f},
+        {1.0f, 1.0f, 0.0f}, {1.0f, -1.0f, 0.0f},
+        {-1.0f, 1.0f, 0.0f}, {-1.0f, -1.0f, 0.0f},
+        {1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, -1.0f},
+        {1.0f, -1.0f, 1.0f}, {-1.0f, 1.0f, 1.0f},
+        {0.5f, 0.5f, 0.25f}, {0.25f, 0.5f, 0.5f}};
+    const float layerVals[16] = {
+        0.0f, 1.0f, 0.49f, 0.5f, 1.49f, -0.5f, 0.75f, 1.0f,
+        0.0f, 1.0f, 0.5f, 0.0f, 1.0f, 0.0f, 0.5f, 1.0f};
+    const float lodsVals[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 0.25f, 1.75f,
+        0.75f, 1.25f, 0.0f, 2.0f, 1.0f, 0.5f, 1.5f, 2.5f};
+    for (int l = 0; l < 16; l++) {
+      float x = dirs[l].x, y = dirs[l].y, z = dirs[l].z;
+      std::memcpy(&u[l], &x, 4);
+      std::memcpy(&v[l], &y, 4);
+      zF[l] = f2b(z);
+      layerC[l] = f2b(layerVals[l]);
+      lodC[l] = f2b(lodsVals[l]);
+      float ref = 0.1f + 0.05f * l;
+      refC[l] = f2b(ref);
+      gdxuC[l] = f2b((l & 1) ? 0.125f : 0.0f);
+      gdxvC[l] = f2b((l & 2) ? 0.125f : 0.0625f);
+      gdyuC[l] = f2b(0.0f);
+      gdyvC[l] = f2b((l & 4) ? 0.25f : 0.0f);
+    }
+
+    Desc dc;
+    dc.base = 0x70000; dc.width = 8; dc.height = 8; dc.pitch = 32;
+    dc.mipCount = 3; dc.layerCount = 6;
+    dc.flags = (1u << 27) | (15u << 23);
+    for (uint32_t layer = 0; layer < 6; layer++) {
+      for (uint32_t mip = 0; mip < 3; mip++) {
+        Level l = levelOf(dc, mip, layer);
+        for (uint32_t y = 0; y < l.h; y++)
+          for (uint32_t x = 0; x < l.w; x++)
+            putTexel(l.base, l.pitch, x, y,
+                     static_cast<uint8_t>(17 + layer * 29 + mip * 11 +
+                                          x * 7 + y * 5),
+                     static_cast<uint8_t>(31 + layer * 17 + mip * 5 +
+                                          x * 3 + y * 7),
+                     static_cast<uint8_t>(47 + layer * 11 + mip * 19 +
+                                          x * 9 + y * 2),
+                     static_cast<uint8_t>(200 - layer * 13 - mip * 7));
+      }
+    }
+    writeDesc(0x900, dc);
+    pulseInvalidate();
+    runModelCase("cube nearest six faces/edges/corners", dc, false, false,
+                 kMask, u, v, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, layerC, zF);
+    Desc dcl = dc;
+    dcl.filter = 1;
+    writeDesc(0x900, dcl);
+    pulseInvalidate();
+    runModelCase("cube face-local linear box seam", dcl, false, true,
+                 kMask, u, v, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, layerC, zF);
+    Desc dct = dc;
+    dct.filter = 1; dct.flags = (1u << 27) | 2u | (15u << 23);
+    writeDesc(0x900, dct);
+    pulseInvalidate();
+    runModelCase("cube TXL trilinear mip blend", dct, false, true, kMask,
+                 u, v, true, lodC, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, layerC, zF);
+    Desc dcga = dc;
+    dcga.flags = (1u << 27) | (2u << 4) | (15u << 23);
+    writeDesc(0x900, dcga);
+    pulseInvalidate();
+    runModelCase("cube TEX.GRAD aniso implicit LOD", dcga, false, false,
+                 kMask, u, v, false, nullptr, nullptr, true, gdxuC, gdxvC,
+                 gdyuC, gdyvC, layerC, zF);
+
+    // Cube array: 2 cubes (12 face layers), layer = face + cubeIndex*6.
+    Desc da2 = dc;
+    da2.base = 0x74000; da2.layerCount = 12;
+    da2.flags = (1u << 27) | (1u << 7) | (15u << 23);
+    for (uint32_t layer = 0; layer < 12; layer++) {
+      for (uint32_t mip = 0; mip < 3; mip++) {
+        Level l = levelOf(da2, mip, layer);
+        for (uint32_t y = 0; y < l.h; y++)
+          for (uint32_t x = 0; x < l.w; x++)
+            putTexel(l.base, l.pitch, x, y,
+                     static_cast<uint8_t>(21 + layer * 13 + mip * 7 +
+                                          x * 5 + y * 3),
+                     static_cast<uint8_t>(180 - layer * 7 - mip * 3 +
+                                          x * 2 + y * 5),
+                     static_cast<uint8_t>(60 + layer * 9 + mip * 11 +
+                                          x * 3 + y * 7),
+                     static_cast<uint8_t>(240 - layer * 5 - mip * 2));
+      }
+    }
+    writeDesc(0x900, da2);
+    pulseInvalidate();
+    runModelCase("cube array nearest two cubes", da2, false, false, kMask,
+                 u, v, false, nullptr, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, layerC, zF);
+    Desc da2l = da2;
+    da2l.filter = 1;
+    writeDesc(0x900, da2l);
+    pulseInvalidate();
+    runModelCase("cube array linear two cubes", da2l, false, true, kMask,
+                 u, v, false, nullptr, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, layerC, zF);
+
+    // Cube shadow explicit TEX compare (R8) nearest + linear PCF and BC1.
+    Desc dd;
+    dd.base = 0x78000; dd.width = 4; dd.height = 4; dd.pitch = 4;
+    dd.mipCount = 1; dd.layerCount = 6;
+    dd.flags = (1u << 27) | (1u << 6) | (3u << 16);
+    dd.format = 12;
+    for (uint32_t layer = 0; layer < 6; layer++) {
+      Level l = levelOf(dd, 0, layer);
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++)
+          mem[l.base + y * l.pitch + x] = static_cast<uint8_t>(
+              (layer * 37 + x * 41 + y * 57 + 9) & 0xff);
+    }
+    writeDesc(0x900, dd);
+    pulseInvalidate();
+    runModelCase("cube R8 compare nearest", dd, false, false, kMask, u, v,
+                 false, nullptr, refC, false, nullptr, nullptr, nullptr,
+                 nullptr, layerC, zF);
+    Desc ddl = dd;
+    ddl.filter = 1;
+    writeDesc(0x900, ddl);
+    pulseInvalidate();
+    runModelCase("cube R8 compare linear PCF", ddl, false, true, kMask, u,
+                 v, false, nullptr, refC, false, nullptr, nullptr, nullptr,
+                 nullptr, layerC, zF);
+
+    Desc dbc;
+    dbc.base = 0x7a000; dbc.width = 8; dbc.height = 8; dbc.pitch = 16;
+    dbc.mipCount = 1; dbc.layerCount = 6;
+    dbc.flags = 1u << 27; dbc.format = 4;
+    uint8_t blk[8];
+    for (uint32_t face = 0; face < 6; face++) {
+      makeBc1Block(static_cast<uint16_t>((face & 1) ? 0x07E0 : 0xF800),
+                   static_cast<uint16_t>((face & 2) ? 0xFFFF : 0x001F),
+                   (face < 3) ? 0xE4E4E4E4u : 0x9C9C9C9Cu, blk);
+      for (uint32_t by = 0; by < 2; by++)
+        for (uint32_t bx = 0; bx < 2; bx++)
+          putBlock(dbc.base, dbc.pitch, bx, by + face * 2, 8, blk);
+    }
+    dbc.filter = 1;
+    writeDesc(0x900, dbc);
+    pulseInvalidate();
+    runModelCase("cube BC1 bilinear six faces", dbc, false, true, kMask, u,
+                 v, false, nullptr, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, layerC, zF);
+
+    Desc dint = dc;
+    dint.base = 0x7c000; dint.width = 4; dint.height = 4; dint.pitch = 16;
+    dint.mipCount = 1; dint.format = 2;
+    dint.flags = 1u << 27;
+    for (uint32_t layer = 0; layer < 6; layer++) {
+      Level l = levelOf(dint, 0, layer);
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++)
+          putTexel(l.base, l.pitch, x, y,
+                   static_cast<uint8_t>(layer * 11 + x * 17 + 3),
+                   static_cast<uint8_t>(200 - layer * 7 - y * 5),
+                   static_cast<uint8_t>(30 + x * 13 + layer * 3),
+                   static_cast<uint8_t>(250 - layer * 2));
+    }
+    writeDesc(0x900, dint);
+    pulseInvalidate();
+    runModelCase("cube RGBA8_UINT nearest six faces", dint, false, false,
+                 kMask, u, v, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, layerC, zF);
+
+    // Descriptor faults: TLD on cube, compare+TEX.GRAD on cube, bad layer
+    // counts; deterministic code-3 zero/NaN direction and cube-index faults.
+    Desc dc_bad = dc;
+    dc_bad.layerCount = 0;
+    writeDesc(0x900, dc_bad);
+    pulseInvalidate();
+    Sample rdc0 = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         layerC, zF);
+    check(rdc0.fault && rdc0.code == 1, "cube layer count 0 faults code 1");
+    dc_bad = dc; dc_bad.layerCount = 5;
+    writeDesc(0x900, dc_bad);
+    pulseInvalidate();
+    Sample rdc5 = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         layerC, zF);
+    check(rdc5.fault && rdc5.code == 1, "cube layer count 5 faults code 1");
+    dc_bad = da2; dc_bad.layerCount = 7;
+    writeDesc(0x900, dc_bad);
+    pulseInvalidate();
+    Sample rda7 = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         layerC, zF);
+    check(rda7.fault && rda7.code == 1,
+          "cube array layer count 7 faults code 1");
+    writeDesc(0x900, dc);
+    pulseInvalidate();
+    Sample rtldc = runTmu(true, 0x900, 0x1, u, v, 200000, false, nullptr,
+                          nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                          layerC, zF);
+    check(rtldc.fault && rtldc.code == 1, "cube descriptor with TLD faults");
+    Desc dcg = dd;
+    writeDesc(0x900, dcg);
+    pulseInvalidate();
+    Sample rdcg = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         refC, true, u, v, u, v, layerC, zF);
+    check(rdcg.fault && rdcg.code == 1,
+          "cube compare implicit LOD faults code 1");
+    writeDesc(0x900, dc);
+    pulseInvalidate();
+    uint32_t zzero[32]{};
+    float zero3[3] = {0.0f, 0.0f, 0.0f};
+    for (int l = 0; l < 3; l++) std::memcpy(&u[l], &zero3[l], 4);
+    for (int l = 1; l < 3; l++) zzero[l] = 0;
+    Sample rzero = runTmu(false, 0x900, 0x7, u, v, 200000, false, nullptr,
+                          nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                          layerC, zzero);
+    check(rzero.fault && rzero.code == 3, "cube zero direction faults code 3");
+    writeDesc(0x900, da2);
+    pulseInvalidate();
+    float xa = 1.0f, ya = 0.0f, za = 0.0f;
+    std::memcpy(&u[0], &xa, 4); std::memcpy(&v[0], &ya, 4);
+    zF[0] = f2b(za);
+    uint32_t badLayers[4] = {f2b(2.0f), f2b(-1.0f), 0x7fc00000u,
+                             0x7f800000u};
+    for (uint32_t b : badLayers) {
+      layerC[0] = b;
+      Sample rb = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                         layerC, zF);
+      check(rb.fault && rb.code == 3,
+            "cube array out-of-range/NaN/inf index faults code 3");
+    }
+  }
   std::printf("tmu-tb summary: cycles=%llu mem=%llu insts=%u tlds=%u "
               "txl=%u texels=%u bilinear=%u trilinear=%u faults=%u hits=%u "
               "misses=%u memReqs=%u\n",

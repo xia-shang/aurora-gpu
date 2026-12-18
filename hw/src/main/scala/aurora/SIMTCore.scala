@@ -1693,6 +1693,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.treq.bits.laneMask := 0.U
   for (l <- 0 until L) {
     io.treq.bits.u(l) := 0.U; io.treq.bits.v(l) := 0.U
+    io.treq.bits.z(l) := 0.U
     io.treq.bits.lod(l) := 0.U; io.treq.bits.dref(l) := 0.U
     io.treq.bits.dxu(l) := 0.U; io.treq.bits.dxv(l) := 0.U
     io.treq.bits.dyu(l) := 0.U; io.treq.bits.dyv(l) := 0.U
@@ -1709,6 +1710,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
     for (l <- 0 until L) {
       io.treq.bits.u(l) := aVal(l)
       io.treq.bits.v(l) := srcVal((d.ra +& 1.U)(4, 0), d.raUni, l)
+      // G6.6k cube direction Z component: additive slot ra+6.  Ignored by
+      // non-cube descriptors (where TEX.GRAD compare still uses ra+6 as dref).
+      io.treq.bits.z(l) := srcVal((d.ra +& 6.U)(4, 0), d.raUni, l)
       io.treq.bits.lod(l) := srcVal((d.ra +& 2.U)(4, 0), d.raUni, l)
       io.treq.bits.dxu(l) := srcVal((d.ra +& 2.U)(4, 0), d.raUni, l)
       io.treq.bits.dxv(l) := srcVal((d.ra +& 3.U)(4, 0), d.raUni, l)
