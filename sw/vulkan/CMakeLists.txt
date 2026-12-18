@@ -476,6 +476,20 @@ foreach(shader sample_shade sample_mask)
     DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
 endforeach()
 
+# G6.5h alpha-to-coverage / alpha-to-one shaders.
+foreach(shader alpha_x alpha_const alpha_mrt alpha_sample)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+            -o "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+    COMMENT "glslangValidator ${shader}.frag"
+    VERBATIM)
+  add_custom_target(shader_${shader}_frag ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
+endforeach()
+
 # G6.5 centroid interpolation and Sample input qualifier shaders.
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -1087,6 +1101,18 @@ target_compile_definitions(test_sample_shading PRIVATE
 add_dependencies(test_sample_shading shader_triangle_vert shader_depth_tri_vert
   shader_depth_tri_frag shader_sample_shade_frag shader_sample_mask_frag)
 add_test(NAME sample_shading_host COMMAND test_sample_shading)
+
+# G6.5h alpha-to-coverage and alpha-to-one (host + RTL byte differential).
+add_executable(test_alpha_coverage tests/test_alpha_coverage.cpp)
+target_include_directories(test_alpha_coverage PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_alpha_coverage PRIVATE vulkan_aurora)
+target_compile_definitions(test_alpha_coverage PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_alpha_coverage shader_depth_tri_vert
+  shader_alpha_x_frag shader_alpha_const_frag shader_alpha_mrt_frag
+  shader_alpha_sample_frag)
+add_test(NAME alpha_coverage_host COMMAND test_alpha_coverage)
 
 # G6.5 centroid interpolation and fractional minSampleShading (host + RTL
 # byte exact differential).
@@ -1744,6 +1770,19 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(centroid_fractional_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.5h: alpha-to-coverage/alpha-to-one bounded 8x4 RefBackend-vs-RTL
+  # differential (4x/8x threshold sweep, all colour formats, MRT+blend,
+  # per-sample shading interaction and the negative validation matrix).
+  add_test(NAME alpha_coverage_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_alpha_coverage_rtl.py"
+            "$<TARGET_FILE:test_alpha_coverage>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(alpha_coverage_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

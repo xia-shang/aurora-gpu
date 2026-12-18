@@ -430,9 +430,14 @@ struct GraphicsPipelineState {
     // Fixed sample coverage mask (bit s = sample s enabled); 0xF for 4x.
     uint32_t sample_mask = 0xF;
     // G6.5 sample-rate shading: when enabled at 4x/8x the fragment shader
-    // runs once per covered sample. Only minSampleShading == 1.0 is accepted.
+    // runs once per selected covered sample (fractional minSampleShading in
+    // (0, 1], lowest N covered ids; Sample inputs force all samples).
     bool sample_shading = false;
     float min_sample_shading = 1.0f;
+    // G6.5h: 4x/8x MSAA alpha-to-coverage / alpha-to-one (1x pipelines are
+    // rejected at creation).
+    bool alpha_to_coverage = false;
+    bool alpha_to_one = false;
 };
 
 struct VkPipeline_T {
@@ -870,8 +875,10 @@ VkPhysicalDevice_T* physical_device() {
         // precise occlusion-query control flag is supported and advertised.
         f.occlusionQueryPrecise = VK_TRUE;
         // G6.5: sample-rate shading is supported for 4x/8x MSAA with
-        // minSampleShading = 1.0 (one fragment invocation per covered sample).
+        // minSampleShading in (0, 1] (lowest N covered samples, replicated).
         f.sampleRateShading = VK_TRUE;
+        // G6.5h: alpha-to-one is supported on the bounded 4x/8x MSAA path.
+        f.alphaToOne = VK_TRUE;
 
         VkPhysicalDeviceMemoryProperties& mp = g_physical.memory;
         std::memset(&mp, 0, sizeof mp);
@@ -1426,6 +1433,49 @@ void pack_color_storage(VkFormat format, const float rgba[4], uint32_t* w0,
                   (static_cast<uint32_t>(unorm8(rgba[2])) << 16) |
                   (static_cast<uint32_t>(unorm8(rgba[3])) << 24);
             *w1 = 0;
+            break;
+    }
+}
+
+// G6.5h alpha-to-coverage: sample s (0-based, lowest ids first) survives iff
+// alpha * N >= (s + 1) * alphaMax on the target-0 source alpha field in its
+// storage format. alpha = 0 drops every sample, alpha = 1 keeps all N. The
+// same integer rule runs in ROP.scala and tests/test_rop_model.py.
+uint32_t alpha_to_coverage_mask(uint32_t word0, uint32_t word1,
+                                uint32_t format, uint32_t samples) {
+    uint32_t alpha = 0, alpha_max = 255;
+    if (format == 3) {
+        alpha = (word1 >> 16) & 0xFFFFu;
+        alpha_max = 65535;
+    } else if (format == 1) {
+        alpha = (word0 >> 30) & 3u;
+        alpha_max = 3;
+    } else {
+        alpha = (word0 >> 24) & 0xFFu;
+        alpha_max = 255;
+    }
+    uint32_t mask = 0;
+    for (uint32_t s = 0; s < samples; ++s) {
+        if (static_cast<uint64_t>(alpha) * samples >=
+            static_cast<uint64_t>(s + 1) * alpha_max) {
+            mask |= 1u << s;
+        }
+    }
+    return mask;
+}
+
+// G6.5h alpha-to-one: replace a target's source alpha field with its format
+// maximum (1.0) before blending and storage.
+void apply_alpha_to_one(uint32_t format, uint32_t* word0, uint32_t* word1) {
+    switch (format) {
+        case 3:
+            *word1 |= 0xFFFF0000u;
+            break;
+        case 1:
+            *word0 |= 0xC0000000u;
+            break;
+        default:
+            *word0 |= 0xFF000000u;
             break;
     }
 }
@@ -6282,6 +6332,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.samples = samples;
     rj2.sample_mask = p->graphics.sample_mask &
                       (samples == 8 ? 0xFFu : (samples == 4 ? 0xFu : 0x1u));
+    rj2.alpha_to_coverage = p->graphics.alpha_to_coverage;
+    rj2.alpha_to_one = p->graphics.alpha_to_one;
     rj2.depth_bounds_enable = p->graphics.depth_bounds_enable;
     rj2.depth_bounds_min = depth_bounds_min_raw;
     rj2.depth_bounds_max = depth_bounds_max_raw;
@@ -7068,6 +7120,18 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                     info.coverage_mask & p->graphics.sample_mask;
                 if (fi.has_sample_mask)
                     coverage &= shader_sample_mask;
+                if (p->graphics.alpha_to_coverage) {
+                    // Target 0's source alpha (in its storage format) drives
+                    // coverage for every active target; target-1..3 alpha is
+                    // not consulted.
+                    float c0[4] = {0, 0, 0, 0};
+                    std::memcpy(c0, out_rec, 16);
+                    uint32_t aw0 = 0, aw1 = 0;
+                    pack_color_storage(target.colors[0]->info.format, c0,
+                                       &aw0, &aw1);
+                    coverage &= alpha_to_coverage_mask(
+                        aw0, aw1, color_formats[0], samples);
+                }
                 if (coverage == 0) continue;
                 // Precompute every target's source word, blend and mask once
                 // per fragment; the same depth decision applies to all
@@ -7090,6 +7154,8 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                     uint32_t w0 = 0, w1 = 0;
                     pack_color_storage(target.colors[t]->info.format, c, &w0,
                                        &w1);
+                    if (p->graphics.alpha_to_one)
+                        apply_alpha_to_one(color_formats[t], &w0, &w1);
                     src_words[t] = w0;
                     src_word1s[t] = w1;
                     bmodes[t] = t < p->graphics.blend_enables.size() &&
@@ -12926,10 +12992,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
 
         if (ms.alphaToCoverageEnable != VK_FALSE ||
             ms.alphaToOneEnable != VK_FALSE) {
-            ICD_ERROR("vkCreateGraphicsPipelines: alpha-to-coverage and "
-                      "alpha-to-one are not supported");
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
-            continue;
+            // G6.5h: alpha-to-coverage/alpha-to-one are defined only for the
+            // bounded 4x/8x MSAA path; 1x (and any other count) is rejected
+            // loudly rather than silently ignored.
+            if (pipeline_samples != VK_SAMPLE_COUNT_4_BIT &&
+                pipeline_samples != VK_SAMPLE_COUNT_8_BIT) {
+                ICD_ERROR("vkCreateGraphicsPipelines: alpha-to-coverage and "
+                          "alpha-to-one require 4x or 8x MSAA (got %d "
+                          "samples)",
+                          static_cast<int>(pipeline_samples));
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
         }
         if (ms.sampleShadingEnable != VK_FALSE) {
             // G6.5 fractional sample-rate shading: minSampleShading must be
@@ -13219,6 +13293,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             (pipeline_samples == VK_SAMPLE_COUNT_4_BIT ||
              pipeline_samples == VK_SAMPLE_COUNT_8_BIT);
         p->graphics.min_sample_shading = ms.minSampleShading;
+        p->graphics.alpha_to_coverage =
+            ms.alphaToCoverageEnable != VK_FALSE;
+        p->graphics.alpha_to_one = ms.alphaToOneEnable != VK_FALSE;
         p->graphics.depth_clamp_enable = rs.depthClampEnable != VK_FALSE;
         p->graphics.depth_bias_constant =
             rs.depthBiasEnable != VK_FALSE ? rs.depthBiasConstantFactor : 0.0f;

@@ -17,7 +17,8 @@
 //        earlyZ countOut depthBoundsEnable depthBoundsMin depthBoundsMax
 //        depthBias hizEnable
 //        resolveBase1 resolveBase2 resolveBase3
-//        clearColor0_1 clearColor0_2 clearColor0_3]
+//        clearColor0_1 clearColor0_2 clearColor0_3
+//        alphaToCoverage alphaToOne]
 //   dump <path>             write the current 128 KiB memory image
 //
 // The optional job fields implement the G6.4 additions; missing fields keep
@@ -188,6 +189,8 @@ static void clear_cfg() {
   dut->io_cfg_resolveStencilMode = 0;
   dut->io_cfg_resolveDepthBase = 0;
   dut->io_cfg_resolveStencilBase = 0;
+  dut->io_cfg_alphaToCoverage = 0;
+  dut->io_cfg_alphaToOne = 0;
 }
 
 static void reset_dut() {
@@ -246,6 +249,8 @@ struct Job {
   uint32_t resolve_stencil_mode = 0;
   uint64_t resolve_depth_base = 0;
   uint64_t resolve_stencil_base = 0;
+  uint32_t alpha_to_coverage = 0;
+  uint32_t alpha_to_one = 0;
   uint32_t early_z = 0;
   uint64_t count_out = 0;
   uint32_t depth_bounds_enable = 0;
@@ -313,6 +318,8 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_resolveStencilMode = job.resolve_stencil_mode;
   dut->io_cfg_resolveDepthBase = job.resolve_depth_base;
   dut->io_cfg_resolveStencilBase = job.resolve_stencil_base;
+  dut->io_cfg_alphaToCoverage = job.alpha_to_coverage;
+  dut->io_cfg_alphaToOne = job.alpha_to_one;
   dut->io_start = 1;
   step();
   dut->io_start = 0;
@@ -429,6 +436,10 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   job.resolve_stencil_mode = (uint32_t)v;
   opt_u64(ss, job.resolve_depth_base);
   opt_u64(ss, job.resolve_stencil_base);
+  v = job.alpha_to_coverage; opt_u64(ss, v);
+  job.alpha_to_coverage = (uint32_t)v;
+  v = job.alpha_to_one; opt_u64(ss, v);
+  job.alpha_to_one = (uint32_t)v;
   return true;
 }
 

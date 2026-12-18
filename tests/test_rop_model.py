@@ -385,6 +385,9 @@ class RopConfig:
     resolve_stencil_mode: int = RESOLVE_NONE
     resolve_depth_base: int = 0
     resolve_stencil_base: int = 0
+    # G6.5h alpha-to-coverage / alpha-to-one (4x/8x MSAA fragment jobs only).
+    alpha_to_coverage: bool = False
+    alpha_to_one: bool = False
 
 
 @dataclass
@@ -486,6 +489,10 @@ def unsupported_config(cfg: RopConfig) -> bool:
             cfg.depth_format == DEPTH_D24:
         return True
     samples = getattr(cfg, "samples", 1)
+    if (getattr(cfg, "alpha_to_coverage", False) or
+            getattr(cfg, "alpha_to_one", False)):
+        if samples not in (4, 8) or cfg.clear_mask or cfg.early_z:
+            return True
     d_mode = getattr(cfg, "resolve_depth_mode", 0)
     s_mode = getattr(cfg, "resolve_stencil_mode", 0)
     if samples >= 4:
@@ -935,6 +942,39 @@ def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
     return pixels, lines
 
 
+def alpha_field(color_format: int, color: int) -> tuple[int, int]:
+    """Return (alpha value, alpha max) for one packed storage colour."""
+    if color_format == COLOR_RGBA16:
+        return (color >> 48) & 0xFFFF, 0xFFFF
+    if color_format == COLOR_RGB10A2:
+        return (color >> 30) & 0x3, 0x3
+    return (color >> 24) & 0xFF, 0xFF
+
+
+def alpha_to_coverage_mask(color_format: int, color: int,
+                           samples: int) -> int:
+    """Ordered threshold coverage from target-0 source alpha.
+
+    Sample s (lowest ids first) survives iff
+    ``alpha * samples >= (s + 1) * alpha_max``.
+    """
+    alpha, alpha_max = alpha_field(color_format, color)
+    mask = 0
+    for s in range(samples):
+        if alpha * samples >= (s + 1) * alpha_max:
+            mask |= 1 << s
+    return mask
+
+
+def apply_alpha_to_one(color_format: int, color: int) -> int:
+    """Force the stored alpha field to its format maximum (1.0)."""
+    if color_format == COLOR_RGBA16:
+        return color | (0xFFFF << 48)
+    if color_format == COLOR_RGB10A2:
+        return color | (0x3 << 30)
+    return color | (0xFF << 24)
+
+
 def _run_rop_msaa(mem: bytearray, cfg: RopConfig) -> RopResult:
     """Bounded 4x/8x MSAA ROP: per-sample stencil+depth, colour and resolve."""
     samples = cfg.samples
@@ -950,6 +990,11 @@ def _run_rop_msaa(mem: bytearray, cfg: RopConfig) -> RopResult:
         if frag.x >= cfg.width or frag.y >= cfg.height:
             return RopResult(passed, FAULT_OUT_OF_RANGE)
         coverage = _get_u32(mem, base + 64) & cfg.sample_mask & coverage_limit
+        if getattr(cfg, "alpha_to_coverage", False):
+            color0 = (frag.color64 if cfg.color_format == COLOR_RGBA16
+                      else frag.color)
+            coverage &= alpha_to_coverage_mask(cfg.color_format, color0,
+                                               samples)
         if coverage == 0:
             continue
         pixel = frag.y * cfg.width + frag.x
@@ -992,6 +1037,8 @@ def _run_rop_msaa(mem: bytearray, cfg: RopConfig) -> RopResult:
             dst_color = get_sample_color(mem, cfg, pixel, s)
             src_color = (frag.color64 if cfg.color_format == COLOR_RGBA16
                          else frag.color)
+            if getattr(cfg, "alpha_to_one", False):
+                src_color = apply_alpha_to_one(cfg.color_format, src_color)
             out_color = blend_color(cfg.blend_mode, src_color, dst_color,
                                     cfg.write_mask, cfg.color_format)
             if cfg.write_mask:
@@ -2776,6 +2823,116 @@ class TestMsaaBreadth(unittest.TestCase):
         cfg = _cfg(depth_format=DEPTH_D24S8,
                    resolve_depth_mode=RESOLVE_AVERAGE, **badbase)
         self.assertEqual(run_rop(_mem(0x10000), cfg).fault, FAULT_BAD_CONFIG)
+
+
+class TestAlphaToCoverage(unittest.TestCase):
+    FORMAT_ALPHA = {
+        COLOR_RGBA8: (24, 0xFF),
+        COLOR_SRGB8A8: (24, 0xFF),
+        COLOR_RGB10A2: (30, 0x3),
+        COLOR_RGBA16: (48, 0xFFFF),
+    }
+
+    def _color(self, fmt, alpha):
+        shift, amax = self.FORMAT_ALPHA[fmt]
+        if fmt == COLOR_SRGB8A8:
+            # Endpoint RGB codes keep the mode-0 sRGB round-trip exact.
+            base = 0x00FF00FF
+        elif fmt == COLOR_RGBA16:
+            base = 0x0001000200030004
+        else:
+            base = 0x00112233
+        return base | ((alpha & amax) << shift)
+
+    def test_alpha_to_coverage_thresholds(self):
+        for samples in (4, 8):
+            for fmt, (_, amax) in self.FORMAT_ALPHA.items():
+                for alpha in (0, amax // 4, amax // 2, (3 * amax) // 4,
+                              amax):
+                    with self.subTest(samples=samples, fmt=fmt,
+                                      alpha=alpha):
+                        cfg = _cfg(width=1, height=1, samples=samples,
+                                   frag_count=1,
+                                   sample_mask=(1 << samples) - 1,
+                                   color_format=fmt,
+                                   color_base=0x4000,
+                                   alpha_to_coverage=True)
+                        color = self._color(fmt, alpha)
+                        frag = Fragment(
+                            0, 0, color=color & _M32,
+                            color64=color if fmt == COLOR_RGBA16 else 0,
+                            coverage=(1 << samples) - 1)
+                        mem = _mem(0x8000)
+                        # Put the two-line fragment record at frag_base=0.
+                        mem[0:128] = frag.msaa_record(samples)
+                        res = run_rop(mem, cfg)
+                        self.assertEqual(res.fault, FAULT_NONE)
+                        want = alpha_to_coverage_mask(fmt, color, samples)
+                        for s in range(samples):
+                            got = get_sample_color(mem, cfg, 0, s)
+                            if (want >> s) & 1:
+                                self.assertEqual(got, color)
+                            else:
+                                self.assertEqual(got, 0)
+
+    def test_alpha_to_one_effects_and_both_flags(self):
+        for fmt, (_, amax) in self.FORMAT_ALPHA.items():
+            with self.subTest(fmt=fmt):
+                cfg = _cfg(width=1, height=1, samples=4, frag_count=1,
+                           sample_mask=0xF, color_format=fmt,
+                           color_base=0x4000, alpha_to_coverage=True,
+                           alpha_to_one=True)
+                color = self._color(fmt, (amax * 3) // 4)
+                frag = Fragment(
+                    0, 0, color=color & _M32,
+                    color64=color if fmt == COLOR_RGBA16 else 0,
+                    coverage=0xF)
+                mem = _mem(0x8000)
+                mem[0:128] = frag.msaa_record(4)
+                res = run_rop(mem, cfg)
+                self.assertEqual(res.fault, FAULT_NONE)
+                cov = alpha_to_coverage_mask(fmt, color, 4)
+                self.assertGreater(cov, 0)
+                self.assertLess(cov, 0xF)
+                stored = apply_alpha_to_one(fmt, color)
+                for s in range(4):
+                    got = get_sample_color(mem, cfg, 0, s)
+                    self.assertEqual(got, stored if (cov >> s) & 1 else 0)
+
+    def test_alpha_to_one_with_src_alpha_blend(self):
+        # Source alpha 0x40 (0.25): alpha-to-one forces 0xFF before blending,
+        # so src-alpha blend over an arbitrary destination becomes the source.
+        cfg = _cfg(width=1, height=1, samples=4, frag_count=1,
+                   sample_mask=0xF, color_format=COLOR_RGBA8,
+                   color_base=0x4000, blend_mode=BLEND_SRC_ALPHA,
+                   alpha_to_one=True)
+        color = self._color(COLOR_RGBA8, 0x40)
+        frag = Fragment(0, 0, color=color, coverage=0xF)
+        mem = _mem(0x8000)
+        mem[0:128] = frag.msaa_record(4)
+        for s in range(4):
+            _put_u32(mem, 0x4000 + 4 * s, 0x80A0B0C0)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.fault, FAULT_NONE)
+        for s in range(4):
+            self.assertEqual(get_sample_color(mem, cfg, 0, s),
+                             color | 0xFF000000)
+
+    def test_alpha_flags_unsupported_configurations(self):
+        base = dict(width=1, height=1, color_base=0x4000)
+        # 1x fragment job.
+        cfg = _cfg(samples=1, sample_mask=1, alpha_to_coverage=True, **base)
+        self.assertEqual(run_rop(_mem(0x8000), cfg).fault, FAULT_UNSUPPORTED)
+        cfg = _cfg(samples=1, sample_mask=1, alpha_to_one=True, **base)
+        self.assertEqual(run_rop(_mem(0x8000), cfg).fault, FAULT_UNSUPPORTED)
+        # Clear job.
+        cfg = _cfg(samples=4, sample_mask=0xF, clear_mask=1,
+                   alpha_to_coverage=True, **base)
+        self.assertEqual(run_rop(_mem(0x8000), cfg).fault, FAULT_UNSUPPORTED)
+        # Early-Z job.
+        cfg = _cfg(samples=4, sample_mask=0xF, early_z=True,
+                   alpha_to_one=True, **base)
+        self.assertEqual(run_rop(_mem(0x8000), cfg).fault, FAULT_UNSUPPORTED)
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,10 +11,14 @@ decomposition, gap table and A0–A6 evolution phases are in
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md).
 
 **Snapshot (2026-12-19).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-de-tensor) is complete. The latest combined post-merge rebuild and targeted
-regression batch passed (21/21 RTL/host CTest rows; 126 CTest entries / 71
-skipped without optional simulators or `DEQP_VK_BIN`; Python 543 tests / 5
-skipped), with the checked-in default contracts unchanged (vecadd 1,018 /
+de-tensor) is complete. The earlier combined post-merge rebuild and targeted
+regression batch passed (21/21 RTL/host CTest rows). The G6.5h
+alpha-to-coverage/alpha-to-one increment adds `alpha_coverage_host` and
+`alpha_coverage_rtl` (23-attachment bounded 8×4 RefBackend-vs-RTL differential,
+0 differences; ROP model 96 tests) with 128 CTest entries / 72 skipped
+without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'`
+54 rows (52 passed + 2 skipped), and Python 547 tests / 5 skipped; the
+checked-in default contracts are unchanged (vecadd 1,018 /
 saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
 `max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Merged on master:
 - **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
@@ -60,8 +64,8 @@ banking/export/wave64, 4 TMUs/SM and shared L0/L1T cache, true
 graphics/compute overlap with separate physical pipelines, RF/shared-memory
 save/restore and mid-WG/mid-DRAW preemption, rasterizer/ROP/DMA MMU
 translation plus two-stage/ATS and coherence, hardware geometry/tessellation,
-per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives, alpha-to-coverage and
-averaged-centroid subsets, seamless cross-face cube filtering, full rotated
+per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives and averaged-centroid
+subsets, seamless cross-face cube filtering, full rotated
 elliptical anisotropy, 128 B L2 lines/write-back/sector-fill MSHRs/ECC
 scrub/cache-policy hints/full memory controller, 8/16-bit/FP64/R32..R63 and
 narrow-address 64-bit memory, real CTS/FPGA/timing updates for new features.
@@ -225,7 +229,7 @@ Safe parallel bundles:
   pixel/reference differentials. Remaining product gaps are concentrated in
   throughput/scale-out (SIMD datapaths, RF/export, 4 TMUs/SM, L0/L1T, ROP
   rate), hardware geometry/tessellation, seamless cube/full anisotropy,
-  per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives, alpha-to-coverage,
+  per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives,
   true graphics/compute overlap, RF/mid-DRAW preemption, raster/ROP/DMA MMU
   translation/two-stage/ATS, wider L2/memory-controller features and a real CTS
   subset run.
@@ -283,7 +287,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | 1× stencil-aware early-Z (invariant stencil) + multi-level 8×8/16×16/32×32 Hi-Z + inclusive bounds/constant bias/clamp landed; per-sample MSAA early-Z/Hi-Z and EQUAL/NOTEQUAL/NEVER depth early-Z open | `earlyz_rtl`/`hiz_rtl`/`earlyz_stencil_rtl`/`hiz_multi_rtl` byte-exact colour+depth; conservative tile differential; loud rejection matrix |
 | M4 | Stencil + D24S8/D32S8 and stencil ops | D24S8/D32S8 stencil ops, write masks, fast clear, per-sample MSAA stencil and stencil-aware early-Z landed; mutating-stencil early-Z shadow state and full CTS subset remain open | ROP v2 format/stencil TB, `msaa_stencil_rtl`, `earlyz_stencil_rtl`; CTS subset |
 | M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | ROP v2 RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 formats, nine blend modes, write masks, fast clear, D24/D32 depth/stencil and 1-4 MRT landed; one fragment/iteration throughput, blend factor/op pairs outside the nine modes and full CTS subset open | ROP v2 TB/random model, `rop_v2_rtl`/`mrt_rtl`, format × blend matrix vs reference |
-| M6 | 4× MSAA on RTL + resolve; 8× important | 4×/8× RTL fixed-pattern MSAA, exact resolve, per-sample D24S8/D32S8 stencil, fast clear, non-RGBA8 colour/depth-stencil resolve breadth, per-sample/fractional/centroid shading landed; per-sample early-Z/Hi-Z, MSAA derivatives, alpha-to-coverage and averaged-centroid subsets open | `msaa_rtl`, `msaa_stencil_rtl`, `msaa_breadth_rtl`, `sample_shading_rtl`, `centroid_fractional_rtl` byte-exact differentials; negative matrix |
+| M6 | 4× MSAA on RTL + resolve; 8× important | 4×/8× RTL fixed-pattern MSAA, exact resolve, per-sample D24S8/D32S8 stencil, fast clear, non-RGBA8 colour/depth-stencil resolve breadth, per-sample/fractional/centroid shading, alpha-to-coverage ordered target-0 threshold masks and alpha-to-one format-max alpha landed; per-sample early-Z/Hi-Z, MSAA derivatives and averaged-centroid subsets open | `msaa_rtl`, `msaa_stencil_rtl`, `msaa_breadth_rtl`, `sample_shading_rtl`, `centroid_fractional_rtl`, `alpha_coverage_host`/`alpha_coverage_rtl` byte-exact differentials; negative matrix |
 | M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes and bounded major-axis anisotropy landed; 1 TMU/CU, seamless cross-face cube filtering, full rotated elliptical anisotropy, ASTC HDR/other block sizes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
 | M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), non-RGBA8 colour/depth-stencil resolve breadth landed; one subpass; dynamic render-pass resolve/stencil/combined depth-stencil attachments, input attachments and full CTS subset open | `vkCmdBeginRendering`/MRT/subpass tests, `dynamic_rendering_mrt_rtl`; negative matrix |
 | M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | Bounded storage-buffer descriptor arrays with dynamic push-constant indexing and host validation landed; broad update-after-bind/dynamic-offset/partially-bound/image-array coverage and CTS subset remain open | `llm_extensions`, `sim_backend_unit`, descriptor-indexing shader; negative matrix |
@@ -292,7 +296,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M12 | Robust access, null descriptors, image robustness | Core feature false; backend bounds-checks | CTS robustness subset + feature query |
 | M13 | Query/timestamp/occlusion/pipeline-statistics pools | 64-bit timestamps (CP `TIMESTAMP`/host clock) and bounded occlusion queries (CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit counter, exact fragment/sample counts); pipeline-statistics rejected | Query pool tests, timestamp monotonicity, occlusion counts and validation |
 | M14 | Real synchronization/memory model/barriers | RTL `MEMBAR`/`FENCE`, atomics/coalescing, multi-warp litmus, timeline semaphores and conditional/query ordering landed; the execution path remains largely host-synchronous and full Vulkan scope/memory-model semantics, async copy and wide litmus remain open | RTL MEMBAR/fence litmus, atomics/fence benches, timeline/conditional RTL rows + negative matrix |
-| M15 | Shader breadth: `FragCoord`, `FrontFacing`, flat/integer varyings, matrices, GLSL.std.450, `OpSwitch`, functions, storage images, atomics, 64-bit ALU, specialization constants, `discard` | Supported on host and/or RTL as covered in docs/06: FragCoord/FrontFacing/flat/integer varyings, matrices/helpers, GLSL.std.450, OpSwitch, discard, storage images, atomics, bounded 64-bit integer ALU/control flow, specialization constants, structured divergence and wave32 subgroup ops; 8/16-bit, FP64, R32..R63, extended/64-bit subgroup types, centroid/MSAA derivatives and alpha-to-coverage remain rejected/open | Per-feature compile+execute rows, `sim_backend_unit`, `llvm_compiler`, subgroup/storage-image/64-bit RTL tests; loud rejection matrix |
+| M15 | Shader breadth: `FragCoord`, `FrontFacing`, flat/integer varyings, matrices, GLSL.std.450, `OpSwitch`, functions, storage images, atomics, 64-bit ALU, specialization constants, `discard` | Supported on host and/or RTL as covered in docs/06: FragCoord/FrontFacing/flat/integer varyings, matrices/helpers, GLSL.std.450, OpSwitch, discard, storage images, atomics, bounded 64-bit integer ALU/control flow, specialization constants, structured divergence and wave32 subgroup ops; 8/16-bit, FP64, R32..R63, extended/64-bit subgroup types, centroid/MSAA derivatives and 1× alpha flags remain rejected/open | Per-feature compile+execute rows, `sim_backend_unit`, `llvm_compiler`, subgroup/storage-image/64-bit RTL tests; loud rejection matrix |
 | M16 | Instancing, multiple vertex bindings, integer formats, dynamic state | Instancing/divisors 1..32 with `gl_InstanceIndex`, indexed/instanced/indirect draws, point/line/wide lines and vertex-format subset landed; multiple vertex bindings, broader integer/vertex formats and full dynamic state remain partial/open | `instancing_rtl`, `indirect_rtl`, `wide_lines_rtl`, `primitives_rtl`; negative matrix |
 | M17 | Indirect draw/dispatch, multi-draw indirect, instancing | Core `vkCmdDrawIndirect`/`vkCmdDrawIndexedIndirect`/`vkCmdDispatchIndirect` + bounded `VK_KHR_draw_indirect_count` landed (maxDrawIndirectCount=64; instanceCount/firstInstance with divisor 1..32 and gl_InstanceIndex, backend cap 64 instances); multi-draw indirect and full CTS coverage remain open | `indirect_host`/`indirect_compute_host` direct-vs-indirect differential, negative matrix, `indirect_rtl` and `instancing_rtl` RefBackend/RTL byte-exact |
 | M18 | Correct format/limit feature queries | Partial; core features false | Format-property matrix test |

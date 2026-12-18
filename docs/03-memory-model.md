@@ -724,6 +724,20 @@ Target driver map (40-bit physical, v1 sizes):
 The ring base is 64-byte aligned and a power-of-two size. Framebuffer base is
 64-byte aligned; rows are `width × 4` bytes, 32-bit BGRA8, little-endian.
 
+**MSAA sample arrays and alpha-to-coverage/alpha-to-one (G6.5h).** 4×/8×
+colour and depth/stencil attachments keep the documented sample-contiguous
+layout (`(x*N+s)` samples in the target format; RGBA8/RGB10A2/sRGB8_ALPHA8
+and D24/D32 words are 4 bytes/sample, RGBA16 is two u32 words/sample, and
+D32S8 has its N-byte-per-pixel stencil array). Alpha-to-coverage does not move
+or reformat memory: it derives an ordered sample mask from the target-0
+source alpha field (bits 24..31 for RGBA8/sRGB8_ALPHA8, bits 30..31 for
+RGB10A2, bits 48..63 for RGBA16) and gates which sample words the ROP reads
+for depth/stencil and writes for colour. Alpha-to-one rewrites only each
+target's source alpha field to its format maximum before blending/storage;
+destination sample words, depth/stencil arrays and resolve outputs are
+unchanged in layout. Unwritten samples therefore keep their clear/load value,
+and the exact per-field resolve averages the resulting N samples as before.
+
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.
 - Global 1/2/4/8/16-byte accesses must be naturally aligned. The emulator

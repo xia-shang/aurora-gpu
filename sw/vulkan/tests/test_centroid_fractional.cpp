@@ -15,7 +15,7 @@
 //   * SPIR-V Sample input decoration forcing per-sample shading even when the
 //     pipeline's sampleShadingEnable is false;
 //   * loud validation of minSampleShading <= 0, > 1, NaN and infinity,
-//     alpha-to-coverage/one, and centroid + derivatives.
+//     1x alpha-to-coverage/one, and centroid + derivatives.
 //
 // Every case checks an independent model; AURORA_VK_CENTROID_OUT dumps every
 // attachment for the RefBackend-vs-RTL byte-exact differential driver.  When
@@ -1190,9 +1190,11 @@ bool test_validation(GfxContext& ctx) {
     vkGetPhysicalDeviceFeatures(ctx.phys, &features);
     EXPECT(features.sampleRateShading == VK_TRUE,
            "sampleRateShading advertised");
+    VkRenderPass rp1 = VK_NULL_HANDLE;
     VkRenderPass rp4 = VK_NULL_HANDLE;
     VkRenderPass rp8 = VK_NULL_HANDLE;
-    if (!create_render_pass(ctx, 4, false, false, &rp4) ||
+    if (!create_render_pass(ctx, 1, false, false, &rp1) ||
+        !create_render_pass(ctx, 4, false, false, &rp4) ||
         !create_render_pass(ctx, 8, false, false, &rp8))
         return false;
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -1239,9 +1241,15 @@ bool test_validation(GfxContext& ctx) {
         atc.sample_shading = false;
         atc.alpha_to_coverage = true;
         VkPipeline p = VK_NULL_HANDLE;
-        EXPECT(create_graphics_pipeline(ctx, rp4, atc, &p) ==
+        EXPECT(create_graphics_pipeline(ctx, rp4, atc, &p) == VK_SUCCESS,
+               "4x alpha-to-coverage accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        p = VK_NULL_HANDLE;
+        atc.samples = 1;
+        EXPECT(create_graphics_pipeline(ctx, rp1, atc, &p) ==
                    VK_ERROR_FEATURE_NOT_PRESENT,
-               "alpha-to-coverage still rejected loudly");
+               "1x alpha-to-coverage rejected loudly");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
     }
     {
         PipelineOptions ato;
@@ -1249,9 +1257,15 @@ bool test_validation(GfxContext& ctx) {
         ato.sample_shading = false;
         ato.alpha_to_one = true;
         VkPipeline p = VK_NULL_HANDLE;
-        EXPECT(create_graphics_pipeline(ctx, rp4, ato, &p) ==
+        EXPECT(create_graphics_pipeline(ctx, rp4, ato, &p) == VK_SUCCESS,
+               "4x alpha-to-one accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        p = VK_NULL_HANDLE;
+        ato.samples = 1;
+        EXPECT(create_graphics_pipeline(ctx, rp1, ato, &p) ==
                    VK_ERROR_FEATURE_NOT_PRESENT,
-               "alpha-to-one still rejected loudly");
+               "1x alpha-to-one rejected loudly");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
     }
     {
         PipelineOptions bad;
@@ -1274,6 +1288,7 @@ bool test_validation(GfxContext& ctx) {
                "SPIR-V Sample input qualifier accepted");
         if (p) vkDestroyPipeline(ctx.device, p, nullptr);
     }
+    vkDestroyRenderPass(ctx.device, rp1, nullptr);
     vkDestroyRenderPass(ctx.device, rp4, nullptr);
     vkDestroyRenderPass(ctx.device, rp8, nullptr);
     std::printf("centroid_fractional: validation matrix PASS\n");

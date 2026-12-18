@@ -716,8 +716,16 @@ render-pass colour and depth attachments.  `VkImageCreateInfo.samples` /
 `VkAttachmentDescription.samples` accept 1×, 4× or 8×; `samples=2`/16× and
 any other count are rejected with `VK_ERROR_FEATURE_NOT_PRESENT`.  A 4×/8×
 image is attachment-only (no sampled/transfer usage).  The pipeline's
-`rasterizationSamples` must match the render pass; `alphaToCoverageEnable`
-and `alphaToOneEnable` must be `VK_FALSE`. `sampleShadingEnable = VK_TRUE`
+`rasterizationSamples` must match the render pass. `alphaToCoverageEnable`
+and `alphaToOneEnable` are supported at 4×/8× (rejected with
+`VK_ERROR_FEATURE_NOT_PRESENT` at 1×/other counts; `alphaToOne` is advertised
+true). Alpha-to-coverage builds an ordered sample threshold mask from the
+target-0 source alpha quantised to attachment 0's storage format: sample `s`
+(0-based, lowest ids first) survives iff `a * N >= (s + 1) * amax`, then
+intersects raster coverage, the pipeline sample mask and `gl_SampleMask`.
+Alpha-to-one forces every active target's source alpha to its format maximum
+(1.0) before blending/storage; with both flags coverage uses the original
+alpha and the stored/blended alpha becomes 1.0. `sampleShadingEnable = VK_TRUE`
 is supported at 4×/8× with `minSampleShading` in `(0, 1]`: the lowest
 `max(1, ceil(minSampleShading * samples))` covered sample ids are shaded per
 pixel (sample-position depth/varying interpolation and the
@@ -726,9 +734,12 @@ and the first selected sample's result is replicated to the remaining covered
 samples. `Centroid`/`NoPerspective` inputs evaluate at the lowest covered
 sample (or the shaded sample under sample shading), `Flat` ignores
 centroid/sample, and a SPIR-V `Sample` input forces per-sample shading;
-`minSampleShading <= 0`/`> 1`/NaN/infinity, derivatives of centroid inputs and
-alpha-to-coverage are rejected loudly. `sampleRateShading` is advertised true.
-`pSampleMask`, when supplied, masks the fixed coverage bits.
+`minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one
+and derivatives of centroid inputs are rejected loudly. `alphaToOne` and
+`sampleRateShading` are advertised true. `pSampleMask`, when supplied, masks
+the fixed coverage bits; under fractional shading each record's alpha is
+thresholded against the ordered mask, so replicated unshaded samples are
+written only if their sample index is within the record's threshold mask.
 
 | Piece | Implemented subset |
 |---|---|
@@ -736,13 +747,15 @@ alpha-to-coverage are rejected loudly. `sampleRateShading` is advertised true.
 | Image layout | Linear, sample-contiguous: sample `s` of pixel `(x,y)` is at `(x*N+s)` samples in the target format — 4 bytes/sample for RGBA8/RGB10A2/sRGB8_ALPHA8 and 8 bytes/sample for RGBA16 (`rowPitch = width*N*4` or `width*N*8`); depth is 4 bytes/sample for D32_SFLOAT/D24S8 (D32S8 stores an 8-byte `{float depth, u8 stencil}` record per sample, `rowPitch = width*N*8`). D24S8 packs depth bits 23:0 and stencil bits 31:24 per sample; D32S8 keeps per-sample depth plus separate N-byte-per-pixel stencil staging |
 | Raster/FS | One edge test per sample. Without sample shading: one fragment per pixel with ≥1 covered sample, shaded once at the pixel centre (centroid inputs at the lowest covered sample), colour written to every covered sample. With `sampleShadingEnable = VK_TRUE` and `minSampleShading` in `(0, 1]`: one fragment per selected covered sample (`N = max(1, ceil(minSampleShading * samples))`, lowest N covered ids), sample-position depth/smooth/noperspective/centroid interpolation, sample-id/position/sample-mask builtins, per-sample ROP depth test/write and colour writes, and replication of the first selected sample to the remaining covered samples |
 | Stencil / clear | Per-sample 8-bit stencil on D24S8/D32S8 (all compare ops, pass/fail/depth-fail ops, read/write masks) and MSAA fast clear for 1..4 colour targets in any supported format and D24/D24S8/D32/D32S8 depth/stencil; render-pass, `vkCmdClear*Image` and dynamic-rendering clears use the ROP fast-clear on RTL |
-| Resolve | `VkSubpassDescription::pResolveAttachments` (1× matching format, after the colour/depth attachments) resolves at `vkCmdEndRenderPass`; `vkCmdResolveImage` performs the same full-image colour resolve. Every 1× colour texel is the exact per-field average `round((s0+...+sN-1)/N)` in the stored format: RGBA8/sRGB8_ALPHA8 average each stored 8-bit channel byte (sRGB stays encoded), RGB10A2 its 10:10:10:2 fields, RGBA16 its four 16-bit fields. `vkCreateRenderPass2` with `VkSubpassDescriptionDepthStencilResolve` resolves depth/stencil into a 1× matching-format attachment (depth SAMPLE_ZERO/AVERAGE/MIN/MAX on the 24-bit depth quantization, stencil SAMPLE_ZERO/MIN/MAX on 8-bit storage; stencil AVERAGE is rejected); dynamic rendering supports D32 depth resolve via `resolveMode`/`resolveImageView`. Uncovered samples keep the clear/load value |
-| Validation | Colour/depth sample counts must match; colour and depth/stencil resolves require 4×/8× attachments; RGBA16 is target 0 only; resolve attachments must be 1× matching format/extent and bound; framebuffer views must match the render-pass samples; `minSampleShading <= 0`/`> 1`/NaN/infinity, derivatives of centroid inputs, alpha-to-coverage/one, unsupported resolve modes, mismatched/bad resolve attachments, stencil on D24/D32_SFLOAT or MSAA derivatives are rejected loudly |
+| Alpha / coverage | `alphaToCoverageEnable`/`alphaToOneEnable` at 4×/8×: ordered target-0 alpha threshold mask `a*N >= (s+1)*amax` (RGBA8/sRGB8_ALPHA8 8-bit, RGB10A2 2-bit, RGBA16 16-bit), intersected with raster coverage, pipeline sample mask and `gl_SampleMask`; applied to every MRT target uniformly with target-0 alpha only. Under per-sample/fractional shading each record uses its own alpha; replicated unshaded bits and depth/colour updates follow the same intersection. `alphaToOneEnable` replaces each target's source alpha with its format maximum before blend/store (coverage still uses the original alpha when both are set) |
+| Resolve | `VkSubpassDescription::pResolveAttachments` (1× matching format, after the colour/depth attachments) resolves at `vkCmdEndRenderPass`; `vkCmdResolveImage` performs the same full-image colour resolve. Every 1× colour texel is the exact per-field average `round((s0+...+sN-1)/N)` in the stored format: RGBA8/sRGB8_ALPHA8 average each stored 8-bit channel byte (sRGB stays encoded), RGB10A2 its 10:10:10:2 fields, RGBA16 its four 16-bit fields. `vkCreateRenderPass2` with `VkSubpassDescriptionDepthStencilResolve` resolves depth/stencil into a 1× matching-format attachment (depth SAMPLE_ZERO/AVERAGE/MIN/MAX on the 24-bit depth quantization, stencil SAMPLE_ZERO/MIN/MAX on 8-bit storage; stencil AVERAGE is rejected); dynamic rendering supports D32 depth resolve via `resolveMode`/`resolveImageView`. Uncovered samples keep the clear/load value; alpha-to-coverage only changes which samples are updated before resolve |
+| Validation | Colour/depth sample counts must match; colour and depth/stencil resolves require 4×/8× attachments; RGBA16 is target 0 only; resolve attachments must be 1× matching format/extent and bound; framebuffer views must match the render-pass samples; `minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one, derivatives of centroid inputs, unsupported resolve modes, mismatched/bad resolve attachments, stencil on D24/D32_SFLOAT or MSAA derivatives are rejected loudly |
 
 The 1× path is unchanged (one fragment per covered pixel centre, no resolve).
 Limits: no 2×, fractional shading and centroid use the deterministic
 lowest-covered-sample subset/position rather than arbitrary subsets or an
-averaged centroid, no alpha-to-coverage, no multisampled sampling or copies,
+averaged centroid, alpha-to-coverage/alpha-to-one are bounded to the
+deterministic 4×/8× contract above, no multisampled sampling or copies,
 no MSAA derivatives and no centroid-input derivatives,
 no RGBA16 secondary MRT target, no dynamic colour/stencil resolve, and
 depth/stencil resolve is bounded to the render-pass depth/stencil resolve

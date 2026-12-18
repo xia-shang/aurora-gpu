@@ -11,7 +11,7 @@
 //     sample mask with per-sample shading;
 //   * the non-sample-shaded 4x/8x path (one fragment per pixel at the pixel
 //     centre) remains unchanged;
-//   * loud rejection of out-of-range minSampleShading and alpha-to-coverage.
+//   * loud rejection of out-of-range minSampleShading and 1x alpha flags.
 // Every case is checked against an independent fixed-pattern model. When
 // AURORA_VK_SAMPLE_SHADING_OUT is set, every attachment is dumped for the
 // RefBackend-vs-RTL byte differential driver.
@@ -347,6 +347,7 @@ struct PipelineOptions {
     bool sample_mask_state = false;
     uint32_t sample_mask = 0;
     bool alpha_to_coverage = false;
+    bool alpha_to_one = false;
     bool depth_test = false;
     bool depth_write = false;
 };
@@ -417,6 +418,7 @@ VkResult create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
     ms.minSampleShading = o.min_sample_shading;
     ms.pSampleMask = o.sample_mask_state ? &mask_word : nullptr;
     ms.alphaToCoverageEnable = o.alpha_to_coverage ? VK_TRUE : VK_FALSE;
+    ms.alphaToOneEnable = o.alpha_to_one ? VK_TRUE : VK_FALSE;
     VkPipelineDepthStencilStateCreateInfo ds{};
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     ds.depthTestEnable = o.depth_test ? VK_TRUE : VK_FALSE;
@@ -976,9 +978,36 @@ bool test_validation(GfxContext& ctx) {
     bad.samples = 4;
     bad.sample_shading = false;
     bad.alpha_to_coverage = true;
-    EXPECT(create_graphics_pipeline(ctx, rp, bad, &p) ==
-               VK_ERROR_FEATURE_NOT_PRESENT,
-           "alpha-to-coverage rejected loudly");
+    EXPECT(create_graphics_pipeline(ctx, rp, bad, &p) == VK_SUCCESS,
+           "4x alpha-to-coverage accepted");
+    if (p) {
+        vkDestroyPipeline(ctx.device, p, nullptr);
+        p = VK_NULL_HANDLE;
+    }
+    bad.alpha_to_coverage = false;
+    bad.alpha_to_one = true;
+    EXPECT(create_graphics_pipeline(ctx, rp, bad, &p) == VK_SUCCESS,
+           "4x alpha-to-one accepted");
+    if (p) {
+        vkDestroyPipeline(ctx.device, p, nullptr);
+        p = VK_NULL_HANDLE;
+    }
+    {
+        VkRenderPass rp1 = VK_NULL_HANDLE;
+        if (!create_render_pass(ctx, 1, false, false, &rp1)) return false;
+        bad.samples = 1;
+        bad.alpha_to_coverage = true;
+        bad.alpha_to_one = false;
+        EXPECT(create_graphics_pipeline(ctx, rp1, bad, &p) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "1x alpha-to-coverage rejected loudly");
+        bad.alpha_to_coverage = false;
+        bad.alpha_to_one = true;
+        EXPECT(create_graphics_pipeline(ctx, rp1, bad, &p) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "1x alpha-to-one rejected loudly");
+        vkDestroyRenderPass(ctx.device, rp1, nullptr);
+    }
     // G6.5c: non-RGBA8 4x MSAA colour targets are supported; multisampled
     // sampled/transfer usage stays rejected loudly.
     VkImageCreateInfo ii{};
@@ -1004,7 +1033,7 @@ bool test_validation(GfxContext& ctx) {
     if (img) vkDestroyImage(ctx.device, img, nullptr);
     vkDestroyRenderPass(ctx.device, rp, nullptr);
     std::printf("sample_shading: validation: fractional minSampleShading "
-                "accepted; <=0/>1, alpha-to-coverage and sampled MSAA target "
+                "accepted; <=0/>1, 1x alpha flags and sampled MSAA target "
                 "rejected\n");
     return true;
 }

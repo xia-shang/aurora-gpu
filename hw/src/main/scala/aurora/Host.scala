@@ -174,6 +174,12 @@ object HostRegs {
   val ROP_RESOLVE_STENCIL_MODE = 0x04a0 // RW stencil resolve mode (3 bits)
   val ROP_RESOLVE_DEPTH_BASE = 0x04a4   // RW 1x u32 raw-depth output base
   val ROP_RESOLVE_STENCIL_BASE = 0x04a8 // RW 1x u8 stencil output base
+  // G6.5h alpha-to-coverage / alpha-to-one: 4x/8x MSAA fragment jobs only.
+  // Coverage uses target-0 source alpha with ordered threshold sample masks;
+  // alpha-to-one forces each target's source alpha to its format maximum
+  // before blending/storage. Other configurations fault 3 in the ROP.
+  val ROP_ALPHA_TO_COVERAGE = 0x04ac    // RW bit0
+  val ROP_ALPHA_TO_ONE = 0x04b0         // RW bit0
   // G6.3 early-Z depth-test-only pass. The job reads the fragment records and
   // the depth attachment, compacts survivors in place, and writes the pass
   // count to ROP_EZ_COUNT_OUT (when non-zero). Counters are RO.

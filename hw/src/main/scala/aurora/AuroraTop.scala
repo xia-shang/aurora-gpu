@@ -395,6 +395,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropClearStencil = RegInit(0.U(8.W))
   val ropSamples = RegInit(1.U(4.W))
   val ropSampleMask = RegInit(0xFF.U(8.W))
+  val ropAlphaToCoverage = RegInit(false.B)
+  val ropAlphaToOne = RegInit(false.B)
   val ropResolveBase = RegInit(0.U(32.W))
   val ropResolveBase1 = RegInit(0.U(32.W))
   val ropResolveBase2 = RegInit(0.U(32.W))
@@ -920,6 +922,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         Cat(0.U(29.W), ropResolveStencilMode),
       HostRegs.ROP_RESOLVE_DEPTH_BASE.U(16.W) -> ropResolveDepthBase,
       HostRegs.ROP_RESOLVE_STENCIL_BASE.U(16.W) -> ropResolveStencilBase,
+      HostRegs.ROP_ALPHA_TO_COVERAGE.U(16.W) -> Cat(0.U(31.W), ropAlphaToCoverage),
+      HostRegs.ROP_ALPHA_TO_ONE.U(16.W) -> Cat(0.U(31.W), ropAlphaToOne),
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -1280,6 +1284,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_CLEAR_STENCIL.U(16.W)) { ropClearStencil := io.host.wdata(7, 0) }
       is(HostRegs.ROP_SAMPLES.U(16.W)) { ropSamples := io.host.wdata(3, 0) }
       is(HostRegs.ROP_SAMPLE_MASK.U(16.W)) { ropSampleMask := io.host.wdata(7, 0) }
+      is(HostRegs.ROP_ALPHA_TO_COVERAGE.U(16.W)) {
+        ropAlphaToCoverage := io.host.wdata(0)
+      }
+      is(HostRegs.ROP_ALPHA_TO_ONE.U(16.W)) {
+        ropAlphaToOne := io.host.wdata(0)
+      }
       is(HostRegs.ROP_RESOLVE_BASE.U(16.W)) { ropResolveBase := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_BASE1.U(16.W)) { ropResolveBase1 := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_BASE2.U(16.W)) { ropResolveBase2 := io.host.wdata }
@@ -1819,6 +1829,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.clearStencil := Mux(cpEnableSrc, 0.U, ropClearStencil)
   rop.io.cfg.samples := Mux(cpEnableSrc, 1.U, ropSamples)
   rop.io.cfg.sampleMask := Mux(cpEnableSrc, 0xF.U, ropSampleMask)
+  rop.io.cfg.alphaToCoverage := Mux(cpEnableSrc, false.B, ropAlphaToCoverage)
+  rop.io.cfg.alphaToOne := Mux(cpEnableSrc, false.B, ropAlphaToOne)
   rop.io.cfg.resolveBase :=
     Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropResolveBase))
   rop.io.cfg.resolveBase1 :=

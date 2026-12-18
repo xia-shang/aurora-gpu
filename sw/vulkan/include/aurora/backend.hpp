@@ -788,6 +788,12 @@ struct RopJob {
     uint32_t resolve_depth_mode = 0;
     uint32_t resolve_stencil_mode = 0;
     uint64_t resolve_depth_base = 0;
+    // G6.5h alpha-to-coverage/alpha-to-one: valid only on 4x/8x MSAA fragment
+    // jobs. Coverage is derived from target-0 source alpha with ordered
+    // threshold sample masks; alpha-to-one forces every target's source alpha
+    // to its format max before blending/storage. Other configurations fail.
+    bool alpha_to_coverage = false;
+    bool alpha_to_one = false;
     uint64_t resolve_stencil_base = 0;
 };
 

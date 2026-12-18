@@ -174,12 +174,14 @@ Result on the measured revision:
 | `L2` | 239 | 1 | — | match |
 | `GpuMcu` | 215 | 1 | — | match |
 | `CP` (`CommandProcessor`) | 362 | 1 | — | match |
-| `ROP` | 98 | 1 | — | match |
+| `ROP` | 105 | 1 | — | match |
 | `CU` (`ComputeUnit`, fast) | 173 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`) | 169 | 2 | — | pass |
 
-The standalone blocks keep ports that firtool drops from the monolithic
-instance (unused or optimised away in context); the top connects all of them,
+The `ROP` count includes the two G6.5h `RopConfig` inputs
+(`alphaToCoverage`/`alphaToOne`). The standalone blocks keep ports that
+firtool drops from the monolithic instance (unused or optimised away in
+context); the top connects all of them,
 leaving open the outputs it does not consume (`/* unused */`). That is the
 expected consequence of a block being a public top module rather than an
 internal instance, and it is the only documented ABI difference from the

@@ -1268,8 +1268,8 @@ bool test_validation(GfxContext& ctx) {
         vkDestroyRenderPass(ctx.device, rp_ms, nullptr);
     }
     std::printf("msaa: validation: 2x/16x, 4x/8x sampled/transfer, sample "
-                "mismatch, out-of-range minSampleShading and alpha-to-coverage "
-                "rejected; fractional minSampleShading accepted\n");
+                "mismatch and out-of-range minSampleShading rejected; "
+                "fractional minSampleShading accepted\n");
     return true;
 }
 
