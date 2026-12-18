@@ -68,6 +68,18 @@ class TestHostMmioWindows(unittest.TestCase):
             "CP_VM_FLUSH_ALL_COUNT", "CP_VM_LAST_FAULT_CODE",
             "CP_VM_LAST_FAULT_ADDR_LO", "CP_VM_LAST_FAULT_ADDR_HI",
             "CP_VM_FLUSH", "CP_VM_FLUSH_ASID", "CP_VM_END",
+            "SH_MMU_BASE", "SH_MMU_REQUESTS", "SH_MMU_TLB_HITS",
+            "SH_MMU_TLB_MISSES", "SH_MMU_WALKS", "SH_MMU_PWC_HITS",
+            "SH_MMU_WALK_LINES", "SH_MMU_FAULTS", "SH_MMU_SHOOTDOWNS",
+            "SH_MMU_FLUSH_ALL_COUNT", "SH_MMU_FLUSH_ASID_COUNT",
+            "SH_MMU_FLUSH_VMID_COUNT", "SH_MMU_INVALIDATED",
+            "SH_MMU_DRAIN_CYCLES", "SH_MMU_MAX_DRAIN",
+            "SH_MMU_LAST_FAULT_INFO", "SH_MMU_LAST_FAULT_TAGS",
+            "SH_MMU_LAST_FAULT_ADDR_LO", "SH_MMU_LAST_FAULT_ADDR_HI",
+            "SH_MMU_FAULT_CP", "SH_MMU_FAULT_CU_DATA",
+            "SH_MMU_FAULT_CU_FETCH", "SH_MMU_STATUS", "SH_MMU_FLUSH_ALL",
+            "SH_MMU_FLUSH_ASID", "SH_MMU_FLUSH_VMID", "SH_MMU_VMID",
+            "SH_MMU_END",
             "CP_PKT_BASE", "CP_PKT_CAP", "CP_PKT_OPCODES",
             "CP_CTX_RING_MODE", "CP_PKT_PACKETS",
             "CP_PKT_PAYLOAD_DWORDS", "CP_PKT_FAULTS",
@@ -308,6 +320,22 @@ class TestHostMmioWindows(unittest.TestCase):
                             for a in slices | earlyz | mcu | l1 | l1i | g77 |
                             cp_vm | cp_pkt | mcu_sched | l2_pipe | launch3d |
                             cp_eng | kcmd | a2b))
+        # A1d shared GPU MMU/TLB hierarchy window (0x1880..0x18e7), between
+        # the A2c block and the assembler window at 0x2000.
+        sh_mmu = set(self.window("SH_MMU_BASE", "SH_MMU_END"))
+        self.assertEqual(len(sh_mmu), 0x68)  # 26 32-bit registers
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm),
+                            ("CP packet", cp_pkt),
+                            ("MCU scheduler", mcu_sched),
+                            ("L2 pipe", l2_pipe),
+                            ("launch3d", launch3d), ("CP engine", cp_eng),
+                            ("kernel ring", kcmd), ("A2b", a2b), ("A2c", a2c)):
+            self.assertFalse(sh_mmu & block,
+                             f"shared-MMU window overlaps {name}")
+        self.assertTrue(all(0x1880 <= a < 0x2000 for a in sh_mmu))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -415,6 +443,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_CP_VM_LAST_FAULT_ADDR_HI": "CP_VM_LAST_FAULT_ADDR_HI",
             "REG_CP_VM_FLUSH": "CP_VM_FLUSH",
             "REG_CP_VM_FLUSH_ASID": "CP_VM_FLUSH_ASID",
+            "REG_SH_MMU_REQUESTS": "SH_MMU_REQUESTS",
+            "REG_SH_MMU_TLB_HITS": "SH_MMU_TLB_HITS",
+            "REG_SH_MMU_TLB_MISSES": "SH_MMU_TLB_MISSES",
+            "REG_SH_MMU_WALKS": "SH_MMU_WALKS",
+            "REG_SH_MMU_PWC_HITS": "SH_MMU_PWC_HITS",
+            "REG_SH_MMU_WALK_LINES": "SH_MMU_WALK_LINES",
+            "REG_SH_MMU_FAULTS": "SH_MMU_FAULTS",
+            "REG_SH_MMU_SHOOTDOWNS": "SH_MMU_SHOOTDOWNS",
+            "REG_SH_MMU_FLUSH_ALL_COUNT": "SH_MMU_FLUSH_ALL_COUNT",
+            "REG_SH_MMU_FLUSH_ASID_COUNT": "SH_MMU_FLUSH_ASID_COUNT",
+            "REG_SH_MMU_FLUSH_VMID_COUNT": "SH_MMU_FLUSH_VMID_COUNT",
+            "REG_SH_MMU_INVALIDATED": "SH_MMU_INVALIDATED",
+            "REG_SH_MMU_DRAIN_CYCLES": "SH_MMU_DRAIN_CYCLES",
+            "REG_SH_MMU_MAX_DRAIN": "SH_MMU_MAX_DRAIN",
+            "REG_SH_MMU_LAST_FAULT_INFO": "SH_MMU_LAST_FAULT_INFO",
+            "REG_SH_MMU_LAST_FAULT_TAGS": "SH_MMU_LAST_FAULT_TAGS",
+            "REG_SH_MMU_LAST_FAULT_ADDR_LO": "SH_MMU_LAST_FAULT_ADDR_LO",
+            "REG_SH_MMU_LAST_FAULT_ADDR_HI": "SH_MMU_LAST_FAULT_ADDR_HI",
+            "REG_SH_MMU_FAULT_CP": "SH_MMU_FAULT_CP",
+            "REG_SH_MMU_FAULT_CU_DATA": "SH_MMU_FAULT_CU_DATA",
+            "REG_SH_MMU_FAULT_CU_FETCH": "SH_MMU_FAULT_CU_FETCH",
+            "REG_SH_MMU_STATUS": "SH_MMU_STATUS",
+            "REG_SH_MMU_FLUSH_ALL": "SH_MMU_FLUSH_ALL",
+            "REG_SH_MMU_FLUSH_ASID": "SH_MMU_FLUSH_ASID",
+            "REG_SH_MMU_FLUSH_VMID": "SH_MMU_FLUSH_VMID",
+            "REG_SH_MMU_VMID": "SH_MMU_VMID",
             "REG_CP_PKT_CAP": "CP_PKT_CAP",
             "REG_CP_PKT_OPCODES": "CP_PKT_OPCODES",
             "REG_CP_CTX_RING_MODE": "CP_CTX_RING_MODE",

@@ -1219,6 +1219,28 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A1d shared GPU MMU/TLB hierarchy directed Verilator differential (three
+  # requester ports: CP + two CUs): cross-engine TLB/PWC sharing, ASID/VMID
+  # isolation, flush-all/asid/vmid, concurrent drain and fault attribution.
+  # Skips (77) when the Verilator toolchain is unavailable.
+  add_test(NAME shared_mmu_unit
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/shared_mmu/run_shared_mmu.py"
+            --skip-if-missing)
+  set_tests_properties(shared_mmu_unit PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
+  # A1d full-system shared hierarchy test: opt-in `AURORA_SHARED_MMU=1`
+  # AuroraTop build exercising CP+CU same-VA isolation, remap+flush-by-ASID,
+  # CU fault isolation/recovery and the legacy physical bypass. Skips (77)
+  # when the shared simulator build is absent.
+  add_test(NAME shared_mmu_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_shared_mmu_sim.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_shared/aurora_sim")
+  set_tests_properties(shared_mmu_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1b additive packet-stream ring system test (physical and translated packet
   # rings on real vecadd, capability/counters, fault evidence and recovery).
   add_test(NAME packet_ring_rtl

@@ -256,6 +256,9 @@ class CuMmuConfig extends Bundle {
   /** SFENCE.VMA-with-ASID style flush, pulsed for one cycle. */
   val flushAsid = Input(Bool())
   val flushAsidVal = Input(UInt(MMU.ASID_BITS.W))
+  /** Shared-hierarchy cache/fault tags: VMID and the engine context id. */
+  val vmid = Input(UInt(8.W))
+  val context = Input(UInt(8.W))
 }
 
 /** Per-CU cycle counters for the perf window (`docs/perf.md`). */
@@ -408,6 +411,10 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   val mmuMem = if (c.useMmu) Some(new AuroraMemPort(c)) else None
   val mmuCfg = if (c.useMmu) Some(new CuMmuConfig) else None
   val mmuFault = if (c.useMmu) Some(Output(new MmuFault)) else None
+  /** Shared GPU translation-service client ports (only with c.sharedMmu). */
+  val sharedMmuReq = if (c.sharedMmu) Some(Decoupled(new SharedMmuReq)) else None
+  val sharedMmuResp =
+    if (c.sharedMmu) Some(Flipped(Decoupled(new SharedMmuResp))) else None
   val clockCount = Input(UInt(64.W))
   /** Lane-coalescer enable, broadcast from the host CSR file. */
   val coalesceEn = Input(Bool())
