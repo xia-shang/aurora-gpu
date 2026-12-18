@@ -711,7 +711,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
       is(ISA.Misc.SHFL_DOWN.U) { src := Mux((l.U + delta) > 31.U, l.U, l.U + delta) }
       is(ISA.Misc.SHFL_XOR.U) { src := l.U ^ delta }
     }
-    shflVal(l) := Mux(d.raUni, uregs(w)(d.ra(3, 0)), regs(w)(src)(d.ra))
+    // The reference semantics keep the source-lane-valid check on the current
+    // active (path) mask: an inactive or out-of-range source reads the
+    // issuing lane's own value.
+    val srcActive = (0 until L).map(i =>
+      src === i.U && activeMask(i)).reduce(_ || _)
+    val ownVal = Mux(d.raUni, uregs(w)(d.ra(3, 0)), regs(w)(l)(d.ra))
+    val fromSrc = Mux(d.raUni, uregs(w)(d.ra(3, 0)), regs(w)(src)(d.ra))
+    shflVal(l) := Mux(srcActive, fromSrc, ownVal)
   }
 
   val prmtVal = Wire(Vec(L, UInt(32.W)))

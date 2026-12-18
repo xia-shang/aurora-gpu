@@ -330,11 +330,20 @@ std::string Instr::disasm(uint64_t pc) const {
             break;
         }
         case CLS_MISC: {
+            auto redux_name = [&](uint8_t sel) -> const char* {
+                static const char* n[] = {"REDUX.ADD", "REDUX.MIN",
+                                          "REDUX.MAX", "REDUX.AND",
+                                          "REDUX.OR", "REDUX.XOR"};
+                return sel < 6 ? n[sel] : "REDUX.?";
+            };
             switch (base) {
                 case misc::MOV:
                     if (imm_form()) {
                         std::snprintf(buf, sizeof buf, "MOV R%u, %d", rd,
-                                      simm18());
+                                      static_cast<uint32_t>(imm18));
+                    } else if (ra_uni) {
+                        std::snprintf(buf, sizeof buf, "MOV R%u, UR%u", rd,
+                                      ra);
                     } else {
                         std::snprintf(buf, sizeof buf, "MOV R%u, R%u", rd, ra);
                     }
@@ -347,6 +356,55 @@ std::string Instr::disasm(uint64_t pc) const {
                 case misc::S2R64:
                     std::snprintf(buf, sizeof buf, "S2R.64 R%u, SR%u", rd,
                                   imm18);
+                    out = buf;
+                    break;
+                case misc::VOTE_ALL:
+                case misc::VOTE_ANY:
+                    std::snprintf(buf, sizeof buf, "%s P%u, P%u",
+                                  base == misc::VOTE_ALL ? "VOTE.ALL"
+                                                         : "VOTE.ANY",
+                                  rd, pred);
+                    out = buf;
+                    break;
+                case misc::VOTE_BALLOT:
+                    std::snprintf(buf, sizeof buf, "VOTE.BALLOT R%u, P%u", rd,
+                                  pred);
+                    out = buf;
+                    break;
+                case misc::SHFL_IDX:
+                case misc::SHFL_UP:
+                case misc::SHFL_DOWN:
+                case misc::SHFL_XOR: {
+                    const char* nm = base == misc::SHFL_IDX ? "SHFL.IDX"
+                                     : base == misc::SHFL_UP ? "SHFL.UP"
+                                     : base == misc::SHFL_DOWN ? "SHFL.DOWN"
+                                                               : "SHFL.XOR";
+                    std::snprintf(buf, sizeof buf, "%s R%u, R%u, R%u", nm, rd,
+                                  ra, rb);
+                    out = buf;
+                    break;
+                }
+                case misc::P2R:
+                    std::snprintf(buf, sizeof buf, "P2R R%u, P%u", rd, pred);
+                    out = buf;
+                    break;
+                case misc::R2P:
+                    std::snprintf(buf, sizeof buf, "R2P P%u, R%u", rd, ra);
+                    out = buf;
+                    break;
+                case misc::BALLOT_SYNC:
+                    std::snprintf(buf, sizeof buf, "BALLOT.SYNC R%u, P%u", rd,
+                                  pred);
+                    out = buf;
+                    break;
+                case misc::MATCH_ANY:
+                    std::snprintf(buf, sizeof buf, "MATCH.ANY R%u, R%u", rd,
+                                  ra);
+                    out = buf;
+                    break;
+                case misc::REDUX:
+                    std::snprintf(buf, sizeof buf, "%s UR%u, R%u",
+                                  redux_name(imm18 & 7), rd, ra);
                     out = buf;
                     break;
                 default:
@@ -557,6 +615,91 @@ Instr make_s2r(int rd, uint32_t sr) {
     i.op = misc::S2R;
     i.rd = static_cast<uint8_t>(rd);
     i.imm18 = sr & 0x3FFFF;
+    return i;
+}
+
+Instr make_mov_ur(int rd, int ur) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = misc::MOV;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra_uni = true;
+    i.ra = static_cast<uint8_t>(ur);
+    return i;
+}
+
+Instr make_vote_all(int pred_dst, int pred_src) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = misc::VOTE_ALL;
+    i.rd = static_cast<uint8_t>(pred_dst);
+    i.pred = static_cast<uint8_t>(pred_src);
+    return i;
+}
+
+Instr make_vote_any(int pred_dst, int pred_src) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = misc::VOTE_ANY;
+    i.rd = static_cast<uint8_t>(pred_dst);
+    i.pred = static_cast<uint8_t>(pred_src);
+    return i;
+}
+
+Instr make_vote_ballot(int rd, int pred_src) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = misc::VOTE_BALLOT;
+    i.rd = static_cast<uint8_t>(rd);
+    i.pred = static_cast<uint8_t>(pred_src);
+    return i;
+}
+
+Instr make_shfl(uint8_t op, int rd, int ra, int rb) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = op;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    return i;
+}
+
+Instr make_p2r(int rd, int pred_src) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = misc::P2R;
+    i.rd = static_cast<uint8_t>(rd);
+    i.pred = static_cast<uint8_t>(pred_src);
+    return i;
+}
+
+Instr make_ballot_sync(int rd, int pred_src) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = misc::BALLOT_SYNC;
+    i.rd = static_cast<uint8_t>(rd);
+    i.pred = static_cast<uint8_t>(pred_src);
+    return i;
+}
+
+Instr make_match_any(int rd, int ra) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = misc::MATCH_ANY;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    return i;
+}
+
+Instr make_redux(int ur_rd, int ra, uint8_t selector) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = misc::REDUX;
+    i.rd_uni = true;
+    i.rd = static_cast<uint8_t>(ur_rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.imm18 = selector & 7u;
     return i;
 }
 

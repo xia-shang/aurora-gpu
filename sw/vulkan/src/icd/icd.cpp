@@ -1476,6 +1476,17 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_buffer_device_address", 1},
     {"VK_KHR_cooperative_matrix", 2},
 };
+// Subgroup operations executed by the bounded wave32 compiler/backends:
+// one 32-lane wave is one subgroup (compute stage only).  Clustered/partitioned
+// forms and 64-bit extended types are rejected by the compiler and are not
+// advertised.
+constexpr VkSubgroupFeatureFlags kSubgroupOperations =
+    VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+    VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+    VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+    VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
+constexpr VkShaderStageFlags kSubgroupStages = VK_SHADER_STAGE_COMPUTE_BIT;
+
 const ExtEntry* find_device_extension(const char* name) {
     for (const ExtEntry& e : kDeviceExtensions)
         if (std::strcmp(e.name, name) == 0) return &e;
@@ -8273,6 +8284,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // RefBackend implements; do not advertise it on the RTL path.
                 f->bufferDeviceAddress =
                     sim_backend_requested() ? VK_FALSE : VK_TRUE;
+                // OpGroupNonUniformBroadcast/Shuffle accept a non-constant
+                // per-lane source id through the AISA SHFL register form.
+                f->subgroupBroadcastDynamicId = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
@@ -8432,8 +8446,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->deviceNodeMask = 0;
                 p->deviceLUIDValid = VK_FALSE;
                 p->subgroupSize = 32;
-                p->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
-                p->subgroupSupportedOperations = 0;
+                p->subgroupSupportedStages = kSubgroupStages;
+                p->subgroupSupportedOperations = kSubgroupOperations;
                 p->subgroupQuadOperationsInAllStages = VK_FALSE;
                 p->pointClippingBehavior =
                     VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
@@ -8521,7 +8535,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
                 p->subgroupSize = 32;
-                p->supportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+                p->supportedStages = kSubgroupStages;
+                p->supportedOperations = kSubgroupOperations;
+                p->quadOperationsInAllStages = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES: {
@@ -8959,6 +8975,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.descriptorBindingVariableDescriptorCount = VK_TRUE;
                 allowed.bufferDeviceAddress =
                     sim_backend_requested() ? VK_FALSE : VK_TRUE;
+                allowed.subgroupBroadcastDynamicId = VK_TRUE;
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->samplerMirrorClampToEdge);  // first feature field
                 const auto* ok = reinterpret_cast<const VkBool32*>(
