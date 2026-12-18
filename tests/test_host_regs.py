@@ -128,6 +128,18 @@ class TestHostMmioWindows(unittest.TestCase):
             "A2C_BOOT_DOWNGRADE_REJECTED", "A2C_BOOT_LAST_STATUS",
             "A2C_BOOT_LAST_VERSION", "A2C_BOOT_LAST_FAULT",
             "A2C_BOOT_COUNT", "A2C_END",
+            "A2D_BASE", "A2D_PERSIST_CTL", "A2D_PERSIST_VALID",
+            "A2D_PERSIST_WIPE_COUNT", "A2D_QDESC_SEL", "A2D_QDESC_META",
+            "A2D_QDESC_BASE_LO", "A2D_QDESC_BASE_HI", "A2D_QDESC_SIZE",
+            "A2D_QDESC_TAIL", "A2D_QDESC_FENCE_LO", "A2D_QDESC_FENCE_HI",
+            "A2D_QDESC_SATP_LO", "A2D_QDESC_SATP_HI", "A2D_QDESC_AUX",
+            "A2D_PERSIST_RESTORED", "A2D_PERSIST_RESTORE_FAULTS",
+            "A2D_PERSIST_LAST_FAULT", "A2D_PERSIST_GSTATE",
+            "A2D_PERSIST_QUANTUM", "A2D_RESERVED_0", "A2D_CQ_BASE_LO",
+            "A2D_CQ_BASE_HI", "A2D_CQ_SIZE", "A2D_CQ_ENTRY_SIZE",
+            "A2D_CQ_TAIL", "A2D_CQ_COUNT", "A2D_CQ_SEQ", "A2D_CQ_FAULTS",
+            "A2D_CQ_STATUS", "A2D_CQ_LAST_FAULT", "A2D_CQ_LAST_RECORD",
+            "A2D_RESERVED_1", "A2D_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -324,6 +336,10 @@ class TestHostMmioWindows(unittest.TestCase):
         # the A2c block and the assembler window at 0x2000.
         sh_mmu = set(self.window("SH_MMU_BASE", "SH_MMU_END"))
         self.assertEqual(len(sh_mmu), 0x68)  # 26 32-bit registers
+        # A2d queue-state persistence and completion-queue window sits after
+        # A2c and before the assembler window at 0x2000 (32 registers).
+        a2d = set(self.window("A2D_BASE", "A2D_END"))
+        self.assertEqual(len(a2d), 0x80)  # 32 32-bit registers
         for name, block in (("L2 slices", slices), ("early-Z", earlyz),
                             ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
                             ("preemption", pre), ("Hi-Z", hiz),
@@ -335,7 +351,17 @@ class TestHostMmioWindows(unittest.TestCase):
                             ("kernel ring", kcmd), ("A2b", a2b), ("A2c", a2c)):
             self.assertFalse(sh_mmu & block,
                              f"shared-MMU window overlaps {name}")
+            self.assertFalse(a2d & block, f"A2d window overlaps {name}")
+        self.assertFalse(sh_mmu & a2d, "shared-MMU window overlaps A2d")
+        self.assertFalse(a2d & depth_state,
+                         "A2d window overlaps depth state")
         self.assertTrue(all(0x1880 <= a < 0x2000 for a in sh_mmu))
+        self.assertTrue(all(0x1900 <= a < 0x2000 for a in a2d))
+        self.assertEqual(self.regs["A2D_BASE"], 0x1900)
+        self.assertEqual(self.regs["A2D_QDESC_SEL"], 0x190C)
+        self.assertEqual(self.regs["A2D_CQ_BASE_LO"], 0x1950)
+        self.assertEqual(self.regs["A2D_CQ_LAST_RECORD"], 0x1978)
+        self.assertEqual(self.regs["A2D_END"], 0x1980)
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -570,6 +596,40 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_A2C_BOOT_LAST_VERSION": "A2C_BOOT_LAST_VERSION",
             "REG_A2C_BOOT_LAST_FAULT": "A2C_BOOT_LAST_FAULT",
             "REG_A2C_BOOT_COUNT": "A2C_BOOT_COUNT",
+            "REG_A2D_BASE": "A2D_BASE",
+            "REG_A2D_PERSIST_CTL": "A2D_PERSIST_CTL",
+            "REG_A2D_PERSIST_VALID": "A2D_PERSIST_VALID",
+            "REG_A2D_PERSIST_WIPE_COUNT": "A2D_PERSIST_WIPE_COUNT",
+            "REG_A2D_QDESC_SEL": "A2D_QDESC_SEL",
+            "REG_A2D_QDESC_META": "A2D_QDESC_META",
+            "REG_A2D_QDESC_BASE_LO": "A2D_QDESC_BASE_LO",
+            "REG_A2D_QDESC_BASE_HI": "A2D_QDESC_BASE_HI",
+            "REG_A2D_QDESC_SIZE": "A2D_QDESC_SIZE",
+            "REG_A2D_QDESC_TAIL": "A2D_QDESC_TAIL",
+            "REG_A2D_QDESC_FENCE_LO": "A2D_QDESC_FENCE_LO",
+            "REG_A2D_QDESC_FENCE_HI": "A2D_QDESC_FENCE_HI",
+            "REG_A2D_QDESC_SATP_LO": "A2D_QDESC_SATP_LO",
+            "REG_A2D_QDESC_SATP_HI": "A2D_QDESC_SATP_HI",
+            "REG_A2D_QDESC_AUX": "A2D_QDESC_AUX",
+            "REG_A2D_PERSIST_RESTORED": "A2D_PERSIST_RESTORED",
+            "REG_A2D_PERSIST_RESTORE_FAULTS": "A2D_PERSIST_RESTORE_FAULTS",
+            "REG_A2D_PERSIST_LAST_FAULT": "A2D_PERSIST_LAST_FAULT",
+            "REG_A2D_PERSIST_GSTATE": "A2D_PERSIST_GSTATE",
+            "REG_A2D_PERSIST_QUANTUM": "A2D_PERSIST_QUANTUM",
+            "REG_A2D_RESERVED_0": "A2D_RESERVED_0",
+            "REG_A2D_CQ_BASE_LO": "A2D_CQ_BASE_LO",
+            "REG_A2D_CQ_BASE_HI": "A2D_CQ_BASE_HI",
+            "REG_A2D_CQ_SIZE": "A2D_CQ_SIZE",
+            "REG_A2D_CQ_ENTRY_SIZE": "A2D_CQ_ENTRY_SIZE",
+            "REG_A2D_CQ_TAIL": "A2D_CQ_TAIL",
+            "REG_A2D_CQ_COUNT": "A2D_CQ_COUNT",
+            "REG_A2D_CQ_SEQ": "A2D_CQ_SEQ",
+            "REG_A2D_CQ_FAULTS": "A2D_CQ_FAULTS",
+            "REG_A2D_CQ_STATUS": "A2D_CQ_STATUS",
+            "REG_A2D_CQ_LAST_FAULT": "A2D_CQ_LAST_FAULT",
+            "REG_A2D_CQ_LAST_RECORD": "A2D_CQ_LAST_RECORD",
+            "REG_A2D_RESERVED_1": "A2D_RESERVED_1",
+            "REG_A2D_END": "A2D_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

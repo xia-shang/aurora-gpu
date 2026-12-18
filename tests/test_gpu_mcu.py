@@ -251,6 +251,55 @@ class TestA2cWindows(unittest.TestCase):
             self.assertIn("#define " + op, hdr)
 
 
+class TestA2dWindows(unittest.TestCase):
+    def test_a2d_host_and_mmio_offsets_match(self):
+        hosts = read(HOST_SCALA)
+        host_regs = dict(re.findall(
+            r"val (A2D_\w+) = (0x[0-9a-fA-F]+)", hosts))
+        hdr = read(FW_HEADER)
+        hdr_host = {
+            name: value
+            for name, value in re.findall(
+                r"#define\s+(A2D_HOST_\w+)\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+        }
+        self.assertTrue(host_regs)
+        for name, value in hdr_host.items():
+            key = name.replace("A2D_HOST_", "A2D_", 1)
+            self.assertIn(key, host_regs, f"{key} missing from Host.scala")
+            self.assertEqual(int(host_regs[key], 16), int(value, 16), key)
+        rtl = read(GPU_MCU)
+        mmio = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"val (PERSIST_\w+|CQ_\w+) = (0x[0-9a-fA-F]+)", rtl
+            )
+        }
+        for name in ("PERSIST_CTL", "PERSIST_GSTATE", "PERSIST_QUANTUM",
+                     "PERSIST_STATUS", "PERSIST_WIPE_COUNT",
+                     "PERSIST_SLOT_BASE", "CQ_BASE_LO", "CQ_LAST_RECORD",
+                     "PERSIST_RESTORED", "PERSIST_RESTORE_FAULTS",
+                     "PERSIST_LAST_FAULT"):
+            self.assertIn(name, mmio, name)
+            key = "MCU_REG_" + name
+            m = re.search(
+                r"#define\s+" + key + r"\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+            self.assertIsNotNone(m, f"{key} missing from gpu_mcu.h")
+            self.assertEqual(int(m.group(1), 16), mmio[name], key)
+        for tok in ("MCU_CMD_SCHED_PERSIST", "MCU_CMD_CQ_CONFIG",
+                    "KCMD_OP_CQ_CONFIG", "KCMD_ERR_CQ",
+                    "MCU_CQ_MAGIC", "MCU_PERSIST_META_VALID",
+                    "MCU_PERSIST_SLOT_STRIDE"):
+            self.assertIn("#define " + tok, hdr, tok)
+        # The top-level MCU host-window decoder must route the A2d window.
+        top = read(os.path.join(ROOT, "hw", "src", "main", "scala", "aurora",
+                                "AuroraTop.scala"))
+        sel = top[top.index("val mcuSel ="):top.index("mcu.io.host.valid")]
+        self.assertIn("HostRegs.A2D_BASE", sel)
+        self.assertIn("HostRegs.A2D_END", sel)
+
+
 class TestFirmwareSources(unittest.TestCase):
     def test_firmware_files(self):
         for path in ("link.ld", "start.S", "main.c", "gpu_mcu.h"):
@@ -269,7 +318,7 @@ class TestFirmwareSources(unittest.TestCase):
                       "sched_tick", "sched_dispatch", "struct hw_queue",
                       "MCU_CMD_SCHED_CONFIG", "MCU_CMD_SCHED_QUERY",
                       "MCU_REG_CP_CTX_PREEMPT_STATUS",
-                      "MCU_REG_SCHED_QSTATE", "MCU_REG_CYCLE_COUNT",
+                      "SR_QSTATE_E", "MCU_REG_CYCLE_COUNT",
                       "MCU_REG_DOORBELL_PENDING", "MCU_REG_DOORBELL_INFO",
                       "MCU_REG_DOORBELL_ACK", "doorbell_service",
                       "sched_quantum", "MCU_CMD_SCHED_QUANTUM",
@@ -279,8 +328,11 @@ class TestFirmwareSources(unittest.TestCase):
                       "MCU_PKT_KIND_DISPATCH", "MCU_PKT_KIND_DRAW",
                       "boot_start", "MCU_CMD_SVC_BOOT_ROLLBACK",
                       "MCU_BOOT_F_PENDING", "MCU_UPD_BAD_HASH",
-                      "MCU_UPD_BAD_VERSION", "MCU_REG_PKT_BUILT",
-                      "MCU_REG_BOOT_ROLLBACK_CTR"):
+                      "MCU_UPD_BAD_VERSION", "PKT_BUILT_E",
+                      "MCU_REG_BOOT_ROLLBACK_CTR", "persist_save_q",
+                      "persist_restore", "cq_write_record",
+                      "MCU_CMD_SCHED_PERSIST", "MCU_CMD_CQ_CONFIG",
+                      "MCU_REG_PERSIST_SLOT_BASE", "KCMD_OP_CQ_CONFIG"):
             self.assertIn(token, main_c)
 
     def test_firmware_nested_irq_and_idle(self):
@@ -343,6 +395,11 @@ class TestFirmwareSources(unittest.TestCase):
             "mcu-a2c-explicit-rollback", "mcu-a2c-downgrade-rejected",
             "mcu-a2c-bad-payload", "mcu-a2c-boot-rollback",
             "mcu-a2c-recovery-update", "mcu-a2c-recovery-ping",
+            "mcu-a2d-cq-config", "mcu-a2d-cq-record-complete",
+            "mcu-a2d-cq-record-fault", "mcu-a2d-cq-record-preempt",
+            "mcu-a2d-persist-restore", "mcu-a2d-rearm-done",
+            "mcu-a2d-persist-wipe", "mcu-a2d-host-wipe",
+            "mcu-a2d-inflight-fault", "mcu-a2d-final-ping",
         ):
             self.assertIn(f'"{stage}"', sim)
 

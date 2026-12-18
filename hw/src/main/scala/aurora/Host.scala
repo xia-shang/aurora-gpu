@@ -791,6 +791,51 @@ object HostRegs {
   val SH_MMU_FLUSH_VMID = 0x18e0
   val SH_MMU_VMID = 0x18e4
   val SH_MMU_END = 0x18e8
+  // A2d queue-state persistence and device-memory completion queue evidence
+  // (0x1900..0x197f), in the free tail after the shared MMU window and before the assembler
+  // window at 0x2000. Persistent queue slots and the global scheduler state
+  // are RTL registers that survive an MCU_CTL reset; the host selects one
+  // persisted slot with A2D_QDESC_SEL and may explicitly wipe the persisted
+  // state with A2D_PERSIST_CTL bit0 (W1P). Completion-ring configuration and
+  // the last-record/tail/count evidence are firmware-owned host read-only
+  // mirrors. See docs/11-gpu-mcu.md section 3.1f and section 4.14.
+  val A2D_BASE = 0x1900
+  val A2D_PERSIST_CTL = 0x1900        // W1P bit0: wipe persisted queue state
+  val A2D_PERSIST_VALID = 0x1904      // RO bitmask of valid persisted slots
+  val A2D_PERSIST_WIPE_COUNT = 0x1908 // RO explicit persist wipe events
+  val A2D_QDESC_SEL = 0x190c          // RW host selector for the slot readback
+  val A2D_QDESC_META = 0x1910         // RO [3:0] state, [4] enabled, [12:5] owner,
+                                      //    [14:13] priority, [15] packet, [16] pt,
+                                      //    [18:17] engine, [19] resume, [27:20] vmid,
+                                      //    [31] valid
+  val A2D_QDESC_BASE_LO = 0x1914      // RO persisted ring base [31:0]
+  val A2D_QDESC_BASE_HI = 0x1918      // RO persisted ring base [39:32]
+  val A2D_QDESC_SIZE = 0x191c         // RO persisted ring size bytes
+  val A2D_QDESC_TAIL = 0x1920         // RO persisted producer tail bytes
+  val A2D_QDESC_FENCE_LO = 0x1924     // RO persisted fence low
+  val A2D_QDESC_FENCE_HI = 0x1928     // RO persisted fence high
+  val A2D_QDESC_SATP_LO = 0x192c      // RO persisted VM root low
+  val A2D_QDESC_SATP_HI = 0x1930      // RO persisted VM root high
+  val A2D_QDESC_AUX = 0x1934          // RO [7:0] fault code, [15:8] dispatch seq
+  val A2D_PERSIST_RESTORED = 0x1938   // RO slots restored on the last boot
+  val A2D_PERSIST_RESTORE_FAULTS = 0x193c // RO slots rejected/faulted at boot
+  val A2D_PERSIST_LAST_FAULT = 0x1940 // RO [7:0] code, [15:8] qid, [23:16] state
+  val A2D_PERSIST_GSTATE = 0x1944     // RO persisted scheduler enabled bit
+  val A2D_PERSIST_QUANTUM = 0x1948    // RO persisted time-slice quantum cycles
+  val A2D_RESERVED_0 = 0x194c         // RO reserved zero
+  val A2D_CQ_BASE_LO = 0x1950         // RO completion ring base low
+  val A2D_CQ_BASE_HI = 0x1954         // RO completion ring base high
+  val A2D_CQ_SIZE = 0x1958            // RO completion ring size bytes
+  val A2D_CQ_ENTRY_SIZE = 0x195c      // RO completion record stride bytes (32/64)
+  val A2D_CQ_TAIL = 0x1960            // RO next completion record write offset
+  val A2D_CQ_COUNT = 0x1964           // RO completion records written
+  val A2D_CQ_SEQ = 0x1968             // RO next completion record sequence
+  val A2D_CQ_FAULTS = 0x196c          // RO completion config/address faults
+  val A2D_CQ_STATUS = 0x1970          // RO bit0 configured, bit1 fault latched
+  val A2D_CQ_LAST_FAULT = 0x1974      // RO [7:0] code, [15:8] source (0 mailbox, 1 kernel ring)
+  val A2D_CQ_LAST_RECORD = 0x1978     // RO packed w1 of the last completion record
+  val A2D_RESERVED_1 = 0x197c         // RO reserved zero
+  val A2D_END = 0x1980
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The
   // per-slice slots at 0x1460 also expose words 5..7 (busy cycles, peak

@@ -983,6 +983,29 @@ blocks and that `sim/main.cpp` mirrors the offsets. Firmware packet job,
 update-status and rollback semantics are in
 [`11-gpu-mcu.md`](11-gpu-mcu.md) §4.7/§4.12/§4.13.
 
+### 3.14 A2d queue-persistence and completion-queue window (`0x1900..0x197f`)
+
+This 32-register window sits after A2c and before the assembler window at
+`0x2000`; it is not part of `PERF_CTL.clear`. Persisted slot registers and the
+global scheduler enabled/quantum registers survive `MCU_CTL.reset`; completion
+config/tail/count/fault and restore evidence are firmware-owned mirrors reset
+with the firmware control plane. The window exposes a host slot selector
+(`A2D_QDESC_SEL`) for exact persisted-descriptor readback, a host W1P wipe
+(`A2D_PERSIST_CTL.bit0`), persistent validity/wipe-count/global-state fields,
+per-boot restore counters and last restore fault (`A2D_PERSIST_*`), and the
+completion ring configuration, tail/count/sequence, fault latch, last fault
+code/source and last record word-1 (`A2D_CQ_*`). Completion records themselves
+are little-endian 32-byte entries in device memory written by firmware through
+the MCU aperture (optional 64-byte entry stride zero-pads words 8..15), not
+host-window counters; the directed test dumps device memory to verify exact
+record contents in completion/fault/preempt/reset order. Exact field
+encodings, status/flags/payload values, validation error codes and restore
+semantics are in [`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1f/§4.14 and
+[`cp-abi.md`](cp-abi.md) §9.10. The directed A2d script records 260,205 RTL
+cycles covering seven completion records (six 32-byte phase-1 records for
+completion/reset/completion/fault/preempt/resumed-completion and one 64-byte
+post-reset record) plus restore/wipe/in-flight-fault evidence.
+
 ## 4. Commands
 
 Build the model (about five minutes; one CU, two warps, MMA off):

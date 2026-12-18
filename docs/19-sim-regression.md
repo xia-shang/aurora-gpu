@@ -74,6 +74,7 @@ tests/cp/run_ctx.sh
 tests/cp/run_pkt.sh
 python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim
 python3 tests/run_a1c_engine_sim.py --sim build/obj_dir/aurora_sim
+python3 tests/run_a2d_qpersist_sim.py --sim build/obj_dir/aurora_sim
 python3 tests/mmu/run_mmu.py
 python3 tests/rop/run_rop.py
 python3 tests/iommu/run_iommu.py
@@ -163,9 +164,10 @@ functional RTL cycles, not performance claims.
 | l2-on-off (9 kernels) | PASS | `l2_bench` 78842 on / 73722 off; `l2_zero` 2042 on / 1018 off |
 | g3-scoreboard-smem | PASS | 1016 per kernel |
 | g3-unit (6 Chisel benches) | PASS | — |
-| mcu (177 stages, A2/A1c/A2b/A2c scheduler + kernel ring + doorbell/quantum + packet producer/boot rollback) | PASS | 940851 |
-| a2b-sched-rtl (directed script: MMIO doorbell + time-slice + graphics fallback) | PASS | slice_cycles=2799 |
-| a2c-fw-rtl (directed script: firmware packet producer + SHA-256 update/rollback/reboot) | PASS | 282003 |
+| mcu (202 stages, A2/A1c/A2b/A2c/A2d scheduler + kernel ring + doorbell/quantum + packet producer/boot rollback + persistence/CQ records) | PASS | 1337984 |
+| a2b-sched-rtl (directed script: MMIO doorbell + time-slice + graphics fallback) | PASS | slice_cycles=2754 |
+| a2c-fw-rtl (directed script: firmware packet producer + SHA-256 update/rollback/reboot) | PASS | 309001 |
+| a2d-qpersist-rtl (directed script: persisted queue state across reset + device-memory completion records + wipes) | PASS | 260205 |
 | cp-unit / cp-context | PASS | 131 / 338 |
 | mmu-unit | PASS | 3219 (331 requests, 165 fault cases) |
 | rop-unit | PASS | 10/10 jobs |

@@ -1332,6 +1332,17 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A2d directed simulator script: persisted queue descriptors across MCU
+  # reset/reload, firmware-written device-memory completion records for
+  # completion/fault/preempt/reset, invalid completion-ring config faults,
+  # explicit firmware/host persist wipes, and legacy path regression.
+  add_test(NAME a2d_qpersist_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_a2d_qpersist_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(a2d_qpersist_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # Feed the compiler's AISA words to the reference assembler's static
   # divergence checker (BSSY target/nesting/PBREAK/depth), and pin the loud
   # rejection of a conditional-guard loop preheader.
