@@ -3827,57 +3827,50 @@ private:
                             t->width == 64;
         if (is_i64) {
             switch (op) {
-                case OpIAdd:
-                case OpISub:
-                case OpShiftLeftLogical:
-                case OpShiftRightLogical:
-                case OpShiftRightArithmetic:
-                case OpBitwiseAnd:
-                case OpBitwiseOr:
-                case OpBitwiseXor:
-                    break;
-                case OpIMul:
-                    return fail(error,
-                                "64-bit integer multiply is not supported "
-                                "(deferred: the AISA v2 64-bit integer ALU "
-                                "slice implements add/sub, bitwise, shifts, "
-                                "compares, selects and extend only)");
-                case OpUDiv:
-                case OpSDiv:
-                case OpUMod:
-                case OpSRem:
-                case OpSMod:
-                    return fail(error,
-                                "64-bit integer division/remainder is not "
-                                "supported (no AISA 64-bit divide)");
+                case OpIAdd: iop = "add"; break;
+                case OpISub: iop = "sub"; break;
+                case OpIMul: iop = "mul"; break;
+                case OpUDiv: iop = "udiv"; break;
+                case OpSDiv: iop = "sdiv"; break;
+                case OpUMod: iop = "urem"; break;
+                case OpSRem: iop = "srem"; break;
+                case OpSMod: iop = "smod"; break;
+                case OpShiftLeftLogical: iop = "shl"; break;
+                case OpShiftRightLogical: iop = "lshr"; break;
+                case OpShiftRightArithmetic: iop = "ashr"; break;
+                case OpBitwiseAnd: iop = "and"; break;
+                case OpBitwiseOr: iop = "or"; break;
+                case OpBitwiseXor: iop = "xor"; break;
                 default:
                     return fail(error,
                                 "unsupported 64-bit integer arithmetic "
                                 "opcode " + std::to_string(op) +
-                                " (add/sub, bitwise and shifts only)");
+                                " (add/sub/mul/div/rem, bitwise and shifts "
+                                "only)");
             }
-        }
-        switch (op) {
-            case OpIAdd: iop = "add"; break;
-            case OpISub: iop = "sub"; break;
-            case OpIMul: iop = "mul"; break;
-            case OpFAdd: iop = "fadd"; break;
-            case OpFSub: iop = "fsub"; break;
-            case OpFMul: iop = "fmul"; break;
-            case OpFDiv: iop = "fdiv"; break;
-            case OpShiftLeftLogical: iop = "shl"; break;
-            case OpShiftRightLogical: iop = "lshr"; break;
-            case OpShiftRightArithmetic: iop = "ashr"; break;
-            case OpBitwiseAnd: iop = "and"; break;
-            case OpBitwiseOr: iop = "or"; break;
-            case OpBitwiseXor: iop = "xor"; break;
-            case OpUDiv: case OpSDiv:
-            case OpUMod: case OpSRem: case OpSMod: case OpFRem:
-                return fail(error, "integer division/remainder has no AISA v1 "
-                                   "instruction; rewrite the shader");
-            default:
-                return fail(error, "unsupported arithmetic opcode " +
-                                       std::to_string(op));
+        } else {
+            switch (op) {
+                case OpIAdd: iop = "add"; break;
+                case OpISub: iop = "sub"; break;
+                case OpIMul: iop = "mul"; break;
+                case OpFAdd: iop = "fadd"; break;
+                case OpFSub: iop = "fsub"; break;
+                case OpFMul: iop = "fmul"; break;
+                case OpFDiv: iop = "fdiv"; break;
+                case OpShiftLeftLogical: iop = "shl"; break;
+                case OpShiftRightLogical: iop = "lshr"; break;
+                case OpShiftRightArithmetic: iop = "ashr"; break;
+                case OpBitwiseAnd: iop = "and"; break;
+                case OpBitwiseOr: iop = "or"; break;
+                case OpBitwiseXor: iop = "xor"; break;
+                case OpUDiv: case OpSDiv:
+                case OpUMod: case OpSRem: case OpSMod: case OpFRem:
+                    return fail(error, "integer division/remainder has no "
+                                       "AISA v1 instruction; rewrite the shader");
+                default:
+                    return fail(error, "unsupported arithmetic opcode " +
+                                           std::to_string(op));
+            }
         }
         if (is_float && t->width != 32)
             return fail(error, "only 32-bit float arithmetic is supported");
@@ -3902,6 +3895,26 @@ private:
                             "64-bit integer opcode " + std::to_string(op) +
                             " has a non-integer shift/right operand");
             }
+        }
+        if (is_i64 && op == OpSMod) {
+            // AISA REM64 truncates toward zero (sign of dividend, like C
+            // OpSRem).  OpSMod has the sign of the divisor, so adjust a
+            // non-zero remainder when the operand signs differ.
+            const std::string r = tmp_expr("srem i64 " + atext + ", " + btext);
+            const std::string sx = tmp_expr("xor i64 " + atext + ", " + btext);
+            const std::string diff = tmp_expr("icmp slt i64 " + sx + ", 0");
+            const std::string nz = tmp_expr("icmp ne i64 " + r + ", 0");
+            const std::string addend =
+                tmp_expr("select i1 " + diff + ", i64 " + btext + ", i64 0");
+            const std::string adj = tmp_expr("add i64 " + r + ", " + addend);
+            const std::string res =
+                tmp_expr("select i1 " + nz + ", i64 " + adj + ", i64 " + r);
+            Emitted e;
+            e.ty = "i64";
+            e.text = res;
+            e.uniform = a.uniform && b.uniform;
+            *out = e;
+            return true;
         }
         const std::string text = tmp_expr(
             std::string(iop) + " " + ty + " " + atext + ", " + btext);
@@ -4113,10 +4126,11 @@ private:
                 return true;
             }
             case OpSNegate:
-                if (a.ty == "i64")
-                    return fail(error,
-                                "64-bit OpSNegate is not supported (deferred; "
-                                "lower add/sub/bitwise/shift/compare instead)");
+                if (a.ty == "i64") {
+                    out->ty = "i64";
+                    out->text = tmp_expr("sub i64 0, " + a.text);
+                    return true;
+                }
                 out->ty = "i32";
                 out->text = tmp_expr("sub i32 0, " + a.text);
                 return true;
@@ -5952,13 +5966,15 @@ private:
             case OpNot: {
                 Emitted a;
                 if (!operand(ins.args[2], &a, error)) return false;
-                if (a.ty == "i64")
-                    return fail(error,
-                                "64-bit OpNot is not supported (deferred; "
-                                "lower OpBitwiseXor instead)");
                 Emitted e;
-                e.ty = "i32";
-                e.text = tmp_expr("xor i32 " + a.text + ", 4294967295");
+                e.uniform = a.uniform;
+                if (a.ty == "i64") {
+                    e.ty = "i64";
+                    e.text = tmp_expr("xor i64 " + a.text + ", -1");
+                } else {
+                    e.ty = "i32";
+                    e.text = tmp_expr("xor i32 " + a.text + ", 4294967295");
+                }
                 values_[ins.args[1]] = e;
                 return true;
             }

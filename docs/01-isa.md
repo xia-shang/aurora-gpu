@@ -205,27 +205,41 @@ their full semantics and field rules are in
 
 | Op | Mnemonic | Semantics |
 |---|---|---|
-| 21 | `AND64` | `Rd_pair = Ra_pair & Rb_pair` |
-| 22 | `OR64` | `Rd_pair = Ra_pair | Rb_pair` |
-| 23 | `XOR64` | `Rd_pair = Ra_pair ^ Rb_pair` |
-| 24 | `SHL64` | `Rd_pair = Ra_pair << (Rb & 63)` |
-| 25 | `SHR64` | logical `Ra_pair >> (Rb & 63)` |
-| 26 | `SAR64` | arithmetic `Ra_pair >> (Rb & 63)` |
+| 21 | `AND64` | `Rd_pair = Ra_pair & B`; `B` is `Rb_pair` or a sign-extended 18-bit immediate (op bit 5, `rb=0`) |
+| 22 | `OR64` | `Rd_pair = Ra_pair OR B`; same immediate form |
+| 23 | `XOR64` | `Rd_pair = Ra_pair ^ B`; same immediate form |
+| 24 | `SHL64` | `Rd_pair = Ra_pair << (count & 63)`; count is `Rb` or immediate `imm18 & 63` (op bit 5, `rb=0`) |
+| 25 | `SHR64` | logical `Ra_pair >> (count & 63)`; same immediate form |
+| 26 | `SAR64` | arithmetic `Ra_pair >> (count & 63)`; same immediate form |
 | 27 | `SETP.NE/LT/LE/GT/GE64` | 64-bit compare; `imm18[2:0]` selects the relation, `typ[0]` selects unsigned; writes `Pn` |
 | 28 | `SEL64` | per-lane `h = Pred(Ps) ? Ra_pair : Rb_pair`; `pred` is the selector |
-| 29 | `SEXT64` / `ZEXT64` | sign-/zero-extend the low 32 bits of `Ra` to `Rd_pair` |
+| 29 | `SEXT64`/`ZEXT64` (sel 0/1), `NEG64`/`NOT64` (sel 2/3) | extend low 32 bits of `Ra` to `Rd_pair`, or negate/complement `Ra_pair` (`-Ra`, `~Ra` mod 2^64) |
 | 30 | `MOV64` | `Rd_pair = Ra_pair` |
+| 31 | `MUL64`/`DIV64`/`REM64`/`MIN64`/`MAX64` | bounded wide-binary group: `rc[3:0]` selects the op (0..4), `rc[4]=1` selects a sign-extended 18-bit immediate with `rb=0`, `typ[0]` selects unsigned; register form has `imm18=0` |
 
 All 64-bit arithmetic wraps modulo 2^64; shifts mask the count with 63
-(no saturation).  `LEA.64` (class 7 op 4) adds a zero-extended 32-bit index to
-a 64-bit base pair.  Pair alignment/range, reserved fields, negative-form `rb`
-and illegal selectors raise fault code 1.  `SETP.*64` and `SEL64` cannot take
-an `@P` guard; the other class-7 64-bit ops follow the v1 predicate rule and
-leave inactive lanes unchanged.  Divergent regions update only active lanes and
-reconverge through the mask stack.  Explicitly deferred: 64-bit multiply
-except 32×32 `IMAD.WIDE`, divide/remainder, min/max/saturating forms, 64-bit
-immediate forms, access to `R32..R63` (v2-L only), and compiler `phi`/loop
-lowering for i64.
+(no saturation).  `MUL64` returns the low 64 bits of the product (signed,
+unsigned and mixed interpretations have the same low 64 bits; the 128-bit
+high product and widening multiply are deferred).  `DIV64`/`REM64` truncate
+toward zero with a remainder having the sign of the dividend; divisor zero
+deterministically yields quotient `0xFFFF_FFFF_FFFF_FFFF` and remainder equal
+to the dividend, and `INT64_MIN / -1` yields quotient `INT64_MIN` and remainder
+`0`.  `MIN64`/`MAX64` are signed or unsigned per `typ[0]`.  `LEA.64` (class 7
+op 4) adds a zero-extended 32-bit index to a 64-bit base pair.  Pair
+alignment/range, reserved fields, negative-form `rb`, invalid selectors and
+non-zero `rc` outside op 31 raise fault code 1.  Class-7 immediate forms use
+op bit 5 for op 21..26; op 31 cannot use that bit because `31 | 0x20` is the
+v2-L prefix, so `rc[4]` selects its immediate form.  `SETP.*64` and `SEL64`
+cannot take an `@P` guard; the other class-7 64-bit ops follow the v1
+predicate rule and leave inactive lanes unchanged.  Divergent regions update
+only active lanes and reconverge through the mask stack.
+
+Multiply/divide/remainder are bounded fixed-64-cycle iterative operations in
+RTL (`sAluIter`, then the existing two-cycle pair writeback); all other ops
+stay single-cycle combinational plus pair writeback.  Explicitly deferred:
+128-bit results, saturating forms, compare/select immediate forms, access to
+`R32..R63` (v2-L only), RTL narrow-address 64-bit memory/atomics, gem5
+interpreter updates for the new ops, and Vulkan `shaderInt64` advertisement.
 
 ## 5. FP class (1)
 

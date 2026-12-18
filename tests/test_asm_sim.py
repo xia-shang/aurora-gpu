@@ -74,13 +74,16 @@ def _sample_instruction(info: isa.OpInfo) -> isa.Instruction:
         inst = inst.replace(rd=info.fixed_rd)
     if info.fixed_imm18 is not None:
         inst = inst.replace(imm18=info.fixed_imm18)
+    if info.fixed_rc is not None:
+        inst = inst.replace(rc=info.fixed_rc)
     for opnd in info.operands:
         kind, role = opnd.kind, opnd.role
         if kind == "gpr":
             inst = inst.replace(**{role: 1 if role == "rd" else 3})
             if role in ("rd", "ra", "rb"):
                 inst = inst.replace(**{role + "_uni": False})
-        elif kind == "gpr_pair":
+        elif kind in ("gpr_pair", "pair_or_imm", "pair_or_imm_rc",
+                      "scalar_or_imm"):
             inst = inst.replace(**{role: 4})
             if role in ("rd", "ra", "rb"):
                 inst = inst.replace(**{role + "_uni": False})
@@ -220,10 +223,12 @@ class TestEncoding(unittest.TestCase):
         # 22 v1/v2-C misc ops + the 6 REDUX selector forms added by v2
         # (BALLOT.SYNC/MATCH.ANY reuse the existing reserved entries).
         self.assertEqual(by_class[isa.CLS_MISC], 28)
-        # 16 numeric v2-C ops + 300 scoped-memory forms + 15 64-bit ALU
+        # 16 numeric v2-C ops + 300 scoped-memory forms + 22 64-bit ALU
         # forms (AND/OR/XOR/SHL/SHR/SAR64, 5 SETP64 selectors, SEL64,
-        # SEXT64/ZEXT64, MOV64).
-        self.assertEqual(by_class[isa.CLS_SYS], 331)
+        # SEXT/ZEXT/NEG/NOT64, MOV64, and the 5 wide-binary ops MUL/DIV/
+        # REM/MIN/MAX64).  The wide-binary immediate variants reuse op 31
+        # through rc[4] and are not separate OpInfo rows.
+        self.assertEqual(by_class[isa.CLS_SYS], 338)
 
     def test_immediate_forms(self) -> None:
         cases: list[tuple[isa.OpInfo, str]] = []
@@ -232,9 +237,8 @@ class TestEncoding(unittest.TestCase):
                 continue
             operands = []
             for opnd in info.operands:
-                if opnd.kind == "gpr_or_imm":
-                    operands.append("-5")
-                elif opnd.kind == "ur_or_imm":
+                if opnd.kind in ("gpr_or_imm", "ur_or_imm", "pair_or_imm",
+                                 "scalar_or_imm"):
                     operands.append("-5")
                 elif opnd.kind == "pred":
                     operands.append("P2")
@@ -257,6 +261,22 @@ class TestEncoding(unittest.TestCase):
                 self.assertEqual(decoded.simm18, -5)
                 self.assertEqual(assembler.assemble(isa.disasm(word, 0))
                                  .text_words[0], word)
+
+    def test_wide64_immediate_forms(self) -> None:
+        cases = ("MUL64 R4, R6, -5", "DIV64.U64 R4, R6, 7",
+                 "REM64 R4, R6, 10000", "MIN64 R4, R6, -131072",
+                 "MAX64.U64 R4, R6, 131071")
+        for text in cases:
+            with self.subTest(text=text):
+                word = assembler.assemble(text, isa="v2").text_words[0]
+                inst = isa.decode(word)
+                self.assertEqual(inst.op_base, 31)
+                self.assertTrue(inst.rc & 0x10)
+                self.assertFalse(inst.imm_form)
+                self.assertEqual(inst.rb, 0)
+                self.assertEqual(inst.rb_uni, False)
+                rebuilt = assembler.assemble(isa.disasm(word, 0), isa="v2")
+                self.assertEqual(rebuilt.text_words[0], word)
 
     def test_register_helpers(self) -> None:
         self.assertEqual(isa.parse_gpr("r31"), 31)

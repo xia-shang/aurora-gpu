@@ -277,7 +277,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // bit7 = an ack was observed. Sticky until the next launch.
   val fenceDbgSeen = RegInit(0.U(3.W))
 
-  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: sPath :: sIFXlate :: sTex :: sFence :: sAluHi :: Nil = Enum(11)
+  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: sPath :: sIFXlate :: sTex :: sFence :: sAluHi :: sAluIter :: Nil = Enum(12)
   // NOTE: `sXlate`, `sIFXlate`, `sTex` and now `sFence` are appended so the
   // encoding of the original states is unchanged. `sFence` waits for the
   // single-outstanding LSU/TEX units (CTA scope) and, for GPU/SYS scope, for
@@ -578,6 +578,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // Execution units ----------------------------------------------------------
   val alu = Seq.fill(L)(Module(new ALU))
   val alu64 = Seq.fill(L)(Module(new ALU64))
+  // Signed 18-bit class-7 immediate widened to 64 bits for the 64-bit ALU.
+  val alu64Imm64 = Cat(Fill(46, d.imm(17)), d.imm.asUInt)
+  val alu64IterStart = WireDefault(false.B)
+  val alu64IterSel = d.immForm ||
+    (d.cls === ISA.CLS_SYS.U && d.opBase === ISA.Sys.WIDE64.U && d.rc(4))
   val fpu = Seq.fill(L)(Module(new FPU))
   val mma = if (c.useMMA) Some(Module(new MMAUnit(L))) else None
   val aluY = Wire(Vec(L, UInt(32.W)))
@@ -601,12 +606,16 @@ class SIMTCore(c: AuroraConfig) extends Module {
     alu64(l).io.op := d.opBase
     alu64(l).io.typ := d.typ
     alu64(l).io.sel3 := d.imm.asUInt(2, 0)
+    alu64(l).io.rc := d.rc
+    alu64(l).io.imm64 := alu64Imm64
+    alu64(l).io.immSel := alu64IterSel
     alu64(l).io.a := aVal(l)
     alu64(l).io.b := bVal(l)
     alu64(l).io.aPair := aPairVal(l)
     alu64(l).io.bPair := bPairVal(l)
     alu64(l).io.cPair := cPairVal(l)
     alu64(l).io.predSel := predMask(l)
+    alu64(l).io.iterStart := alu64IterStart
     alu64Y(l) := alu64(l).io.y
     alu64Cmp(l) := alu64(l).io.cmp
 
@@ -625,6 +634,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
     fpCmp(l) := fpu(l).io.cmp
     fpUnsupported(l) := fpu(l).io.unsupported
   }
+
+  val alu64Busy = (0 until L).map(l => alu64(l).io.busy).reduce(_ || _)
 
   // MMA operand wiring.  The fragment bases come from the decoded instruction;
   // all 8 A / 4 B / 4 D registers are forwarded so the unit matches the
@@ -1513,20 +1524,22 @@ class SIMTCore(c: AuroraConfig) extends Module {
           val isShift = op === ISA.Sys.SHL64.U ||
             op === ISA.Sys.SHR64.U || op === ISA.Sys.SAR64.U
           val isBits = op >= ISA.Sys.AND64.U && op <= ISA.Sys.XOR64.U
+          val allowImm = isBits || isShift
           val immOk = Mux(isCmp, !selUpper && sel3 <= ISA.Sys.CMP_GE.U,
-            Mux(isExt, !selUpper && sel3 <= ISA.Sys.EXT_ZEXT.U,
-              rawImm === 0.U))
+            Mux(isExt, !selUpper && sel3 <= ISA.Sys.EXT_NOT.U,
+              Mux(allowImm && d.immForm, true.B, rawImm === 0.U)))
+          val immFormOk = Mux(d.immForm, allowImm, true.B)
           val typOk = Mux(isCmp, d.typ <= 1.U, d.typ === 0.U)
-          val rbUnusedOk = Mux(isExt || isMov,
+          val rbUnusedOk = Mux(isExt || isMov || (allowImm && d.immForm),
             d.rb === 0.U && !d.rbUni, true.B)
           val peOk = Mux(isSel, !d.predEn && !d.predInv, true.B)
           val rdOk = Mux(isCmp, d.rd < 8.U, pairOk(d.rd, false.B))
-          val raOk = Mux(isExt, scalarOk(d.ra, d.raUni),
-            pairOk(d.ra, d.raUni))
+          val raOk = Mux(isExt && sel3 <= ISA.Sys.EXT_ZEXT.U,
+            scalarOk(d.ra, d.raUni), pairOk(d.ra, d.raUni))
           val rbOk = Mux(isBits || isCmp || isSel || isMov,
             pairOk(d.rb, d.rbUni),
             Mux(isShift, scalarOk(d.rb, d.rbUni), true.B))
-          val bad = d.immForm || d.rdUni || d.sat || d.absA || d.negA ||
+          val bad = !immFormOk || d.rdUni || d.sat || d.absA || d.negA ||
             d.absB || d.negB || d.rc =/= 0.U || !immOk || !typOk ||
             !rbUnusedOk || !peOk || !rdOk || !raOk || !rbOk
           when(bad) {
@@ -1534,6 +1547,24 @@ class SIMTCore(c: AuroraConfig) extends Module {
             faultCodeThis := 1.U
           }.elsewhen(isCmp) {
             writePred(d.rd, (0 until L).map(l => alu64Cmp(l)))
+          }.otherwise { writeAlu64Pair() }
+        }.elsewhen(op === ISA.Sys.WIDE64.U) {
+          val wideKind = d.rc(3, 0)
+          val wideImm = d.rc(4)
+          val isWideIter = wideKind <= ISA.Sys.WIDE_REM.U
+          val wideRbOk = Mux(wideImm,
+            d.rb === 0.U && !d.rbUni,
+            rawImm === 0.U && pairOk(d.rb, d.rbUni))
+          val bad = d.immForm || d.rdUni || d.sat || d.absA || d.negA ||
+            d.absB || d.negB || d.typ > 1.U ||
+            wideKind > ISA.Sys.WIDE_MAX.U ||
+            !pairOk(d.rd, false.B) || !pairOk(d.ra, d.raUni) || !wideRbOk
+          when(bad) {
+            faultThis := true.B
+            faultCodeThis := 1.U
+          }.elsewhen(isWideIter) {
+            alu64IterStart := true.B
+            state := sAluIter
           }.otherwise { writeAlu64Pair() }
         }.otherwise {
           faultThis := true.B
@@ -1584,9 +1615,21 @@ class SIMTCore(c: AuroraConfig) extends Module {
     // TEX/TLD advance in sTex when the TMU returns (or parks if it is busy);
     // advancing here would retire the instruction before sampling completes.
     when(!faultThis && d.cls =/= ISA.CLS_CTRL.U && d.cls =/= ISA.CLS_MEM.U &&
-      d.cls =/= ISA.CLS_MMA.U && d.cls =/= ISA.CLS_TEX.U && !wrEn) {
+      d.cls =/= ISA.CLS_MMA.U && d.cls =/= ISA.CLS_TEX.U && !wrEn &&
+      !alu64IterStart) {
       pc(w) := nextPc
       state := sIdle
+    }
+  }
+
+  // Bounded multi-cycle 64-bit multiply/divide/remainder.  ALU64 runs 64
+  // lockstep steps (busy high), then this cycle commits the low word and
+  // captures the high word for the existing sAluHi writeback cycle.
+  when(state === sAluIter) {
+    when(!alu64Busy) {
+      pairHiAddr := pairHiAddrNext
+      for (l <- 0 until L) { pairHiData(l) := alu64Y(l)(63, 32) }
+      state := sAluHi
     }
   }
 
@@ -1599,11 +1642,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
   }
 
   val wbHigh = state === sAluHi
-  val wbDo = (state === sExec && wrEn && !faultThis) || wbHigh
+  val wbAluIter = state === sAluIter && !alu64Busy && !faultThis
+  val wbDo = (state === sExec && wrEn && !faultThis) || wbHigh ||
+    wbAluIter
   val wbAddr = Mux(wbHigh, pairHiAddr, wrAddr)
   val wbData = Wire(Vec(L, UInt(32.W)))
   for (l <- 0 until L) {
-    wbData(l) := Mux(wbHigh, pairHiData(l), wrData(l))
+    wbData(l) := Mux(wbHigh, pairHiData(l),
+      Mux(wbAluIter, alu64Y(l)(31, 0), wrData(l)))
   }
   when(wbDo) {
     for (l <- 0 until L) {

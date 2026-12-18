@@ -88,6 +88,18 @@ int main() {
         {"MMA.M16N8K16.F16 R22,R16,R20,R22",
          make_mma(mma::M16N8K16_F16, 22, 16, 20, 22),
          0x6040b20a58000000ull},
+        // Class-7 64-bit wide-ALU / immediate / unary reference words from
+        // sw/aurora_asm/isa.py (docs/16-aisa-v2.md §9.9).
+        {"MUL64 R2,R4,R6", make_sys_mul64(2, 4, 6),
+         0x77c0108300000000ull},
+        {"DIV64.U64 R2,R4,R6", make_sys_div64(2, 4, 6, 1),
+         0x77c0108304000020ull},
+        {"NEG64 R2,R4", make_sys_neg64(2, 4), 0x7740108000000200ull},
+        {"NOT64 R2,R4", make_sys_not64(2, 4), 0x7740108000000300ull},
+        {"AND64 R2,R4,-1", make_sys_imm(sys::AND64, 2, 4, -1),
+         0x7d40108003ffff00ull},
+        {"MIN64 R2,R4,-5", make_sys_wide64_imm(sys::WIDE_MIN, 2, 4, -5),
+         0x77c010804ffffb00ull},
     };
 
     for (const Ref& r : refs) {
@@ -179,6 +191,14 @@ int main() {
           "disasm IADD");
     check(Instr::decode(refs[3].word).disasm(), "LDG.U32 R1, [R2+16]",
           "disasm LDG");
+    check(Instr::decode(0x77c0108304000020ull).disasm(),
+          "DIV64.U64 R2, R4, R6", "disasm DIV64.U64");
+    check(Instr::decode(0x7740108000000300ull).disasm(),
+          "NOT64 R2, R4", "disasm NOT64");
+    check(Instr::decode(0x7d40108003ffff00ull).disasm(),
+          "AND64 R2, R4, -1", "disasm AND64 imm");
+    check(Instr::decode(0x77c010804ffffb00ull).disasm(),
+          "MIN64 R2, R4, -5", "disasm MIN64 imm");
 
     if (g_failures) {
         std::fprintf(stderr, "test_aisa: %d failure(s)\n", g_failures);

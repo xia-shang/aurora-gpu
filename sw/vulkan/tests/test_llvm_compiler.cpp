@@ -2239,20 +2239,16 @@ std::vector<uint8_t> i64_bin_spirv(uint16_t opcode) {
 }
 
 void test_i64_alu() {
-    // Supported SPIR-V arithmetic is accepted by the front-end; multiply stays
-    // deferred with a diagnostic naming the width and operation.
-    const std::vector<uint8_t> add_blob = i64_bin_spirv(128);
-    aurora::LlvmCompileResult lr_add =
-        aurora::compile_spirv_llvm(add_blob.data(), add_blob.size(), {});
-    CHECK(lr_add.result.ok, ("i64 add SPIR-V: " + lr_add.result.error).c_str());
-    const std::vector<uint8_t> mul_blob = i64_bin_spirv(132);
-    aurora::LlvmCompileResult lr_mul =
-        aurora::compile_spirv_llvm(mul_blob.data(), mul_blob.size(), {});
-    CHECK(!lr_mul.result.ok, "64-bit integer multiply rejected");
-    CHECK(lr_mul.result.error.find("64-bit") != std::string::npos,
-          "64-bit multiply diagnostic names the width");
-    CHECK(lr_mul.result.error.find("multiply") != std::string::npos,
-          "64-bit multiply diagnostic names the operation");
+    // Supported SPIR-V 64-bit arithmetic is accepted by the front-end:
+    // add/sub/mul/div/rem (signed, unsigned and signed-mod).
+    for (const uint16_t opcode : {128, 132, 134, 135, 137, 138, 139}) {
+        const std::vector<uint8_t> blob = i64_bin_spirv(opcode);
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok,
+              ("i64 SPIR-V op " + std::to_string(opcode) + ": " +
+               lr.result.error).c_str());
+    }
 
     // Compiled 64-bit kernel: widen two signed and two unsigned 32-bit inputs,
     // run add/sub/bitwise/shifts/signed+unsigned compares/select, and store
@@ -2406,7 +2402,8 @@ void test_i64_alu() {
         CHECK(got == 9ull, "i64 compare/select result");
     }
 
-    // Direct LLVM IR: multiply and 64-bit phis remain deferred loudly.
+    // Direct LLVM IR: multiply and 64-bit phis now lower to MUL64 and pair
+    // MOV64/phi edges.
     const std::string mul_ir =
         "define void @main() {\n"
         "entry:\n"
@@ -2416,10 +2413,11 @@ void test_i64_alu() {
         "}\n";
     aurora::llvm_backend::BackendResult br =
         aurora::llvm_backend::llvm_ir_to_aisa(mul_ir, {}, {}, 0);
-    CHECK(!br.ok, "64-bit LLVM IR multiply rejected");
-    CHECK(br.error.find("64-bit") != std::string::npos &&
-              br.error.find("multiply") != std::string::npos,
-          "64-bit LLVM IR multiply diagnostic");
+    CHECK(br.ok, ("64-bit LLVM IR multiply: " + br.error).c_str());
+    if (br.ok) {
+        CHECK(br.listing.find("MUL64") != std::string::npos,
+              "64-bit LLVM IR multiply emits MUL64");
+    }
     const std::string phi_ir =
         "define void @main() {\n"
         "entry:\n"
@@ -2429,9 +2427,208 @@ void test_i64_alu() {
         "  ret void\n"
         "}\n";
     br = aurora::llvm_backend::llvm_ir_to_aisa(phi_ir, {}, {}, 0);
-    CHECK(!br.ok, "64-bit LLVM IR phi rejected");
-    CHECK(br.error.find("64-bit") != std::string::npos,
-          "64-bit phi diagnostic names the width");
+    CHECK(br.ok, ("64-bit LLVM IR phi: " + br.error).c_str());
+    if (br.ok) {
+        CHECK(br.listing.find("MOV64") != std::string::npos,
+              "64-bit phi edge emits MOV64");
+    }
+
+    // Direct LLVM IR: 64-bit negate/not plus signed remainder and phi all
+    // lower and execute on the RefBackend.
+    const std::string wide_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %p = call ptr @aurora.buffer(i32 256)\n"
+        "  br label %join\n"
+        "join:\n"
+        "  %x = phi i64 [ 11, %entry ]\n"
+        "  %a = add i64 100, 0\n"
+        "  %b = add i64 7, 0\n"
+        "  %m = mul i64 %a, %b\n"
+        "  %q = sdiv i64 %a, %b\n"
+        "  %r = srem i64 %a, %b\n"
+        "  %n = sub i64 0, %a\n"
+        "  %v = xor i64 %a, -1\n"
+        "  %s = add i64 %m, %x\n"
+        "  store i64 %s, ptr %p, align 8\n"
+        "  %p8 = getelementptr i8, ptr %p, i64 8\n"
+        "  store i64 %q, ptr %p8, align 8\n"
+        "  %p16 = getelementptr i8, ptr %p, i64 16\n"
+        "  store i64 %r, ptr %p16, align 8\n"
+        "  %p24 = getelementptr i8, ptr %p, i64 24\n"
+        "  store i64 %n, ptr %p24, align 8\n"
+        "  %p32 = getelementptr i8, ptr %p, i64 32\n"
+        "  store i64 %v, ptr %p32, align 8\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult wr =
+        aurora::llvm_backend::llvm_ir_to_aisa(wide_ir, {}, {}, 0);
+    CHECK(wr.ok, ("i64 wide IR: " + wr.error).c_str());
+    if (wr.ok) {
+        CHECK(wr.listing.find("MUL64") != std::string::npos,
+              "i64 wide IR emits MUL64");
+        CHECK(wr.listing.find("DIV64") != std::string::npos,
+              "i64 wide IR emits DIV64");
+        CHECK(wr.listing.find("REM64") != std::string::npos,
+              "i64 wide IR emits REM64");
+        CHECK(wr.listing.find("NEG64") != std::string::npos,
+              "i64 wide IR emits NEG64");
+        CHECK(wr.listing.find("NOT64") != std::string::npos,
+              "i64 wide IR emits NOT64");
+        std::vector<uint32_t> words;
+        CHECK(run_single_buffer(wr.code, {256}, 1, &words),
+              "i64 wide IR RefBackend run");
+        auto out64 = [&](size_t lo) -> uint64_t {
+            if (lo + 1 >= words.size()) return 0;
+            return static_cast<uint64_t>(words[lo]) |
+                   (static_cast<uint64_t>(words[lo + 1]) << 32);
+        };
+        CHECK(out64(0) == 711ull, "i64 wide IR mul+phi result");
+        CHECK(out64(2) == 14ull, "i64 wide IR sdiv result");
+        CHECK(out64(4) == 2ull, "i64 wide IR srem result");
+        CHECK(out64(6) == static_cast<uint64_t>(-100), "i64 wide IR neg result");
+        CHECK(out64(8) == ~uint64_t{100}, "i64 wide IR not result");
+    }
+
+    // Rejected cases stay loud: 32-bit division has no AISA v1 op and 64-bit
+    // shared-memory access is outside the RTL narrow-address subset.
+    const std::string div32_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %q = udiv i32 4, 2\n"
+        "  ret void\n"
+        "}\n";
+    br = aurora::llvm_backend::llvm_ir_to_aisa(div32_ir, {}, {}, 0);
+    CHECK(!br.ok, "32-bit LLVM IR division rejected");
+    const std::string sh64_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %p = call ptr @aurora.shared(i32 0)\n"
+        "  %x = load i64, ptr %p, align 8\n"
+        "  ret void\n"
+        "}\n";
+    br = aurora::llvm_backend::llvm_ir_to_aisa(sh64_ir, {}, {}, 0);
+    CHECK(!br.ok, "64-bit shared load rejected loudly");
+    CHECK(br.error.find("64-bit shared-memory") != std::string::npos,
+          "64-bit shared load diagnostic");
+
+    // Compiled 64-bit wide kernel: multiply, unsigned/signed divide and
+    // remainder (GLSL % emits OpSMod, lowered as SRem + sign correction),
+    // negate, not, and a loop with 64-bit phis.
+    const std::vector<uint8_t> wblob = read_file(shader("int64_wide.spv"));
+    CHECK(!wblob.empty(), "int64_wide.spv present");
+    if (!wblob.empty()) {
+        aurora::LlvmCompileResult wlr =
+            aurora::compile_spirv_llvm(wblob.data(), wblob.size(), {});
+        maybe_dump("int64_wide.before.ll", wlr.spirv_ir);
+        maybe_dump("int64_wide.after.ll", wlr.optimized_ir);
+        CHECK(wlr.result.ok, wlr.result.error.c_str());
+        if (wlr.result.ok) {
+            CHECK(wlr.result.bindings.size() == 1, "int64_wide binding count");
+            bool saw_mul = false, saw_div = false, saw_rem = false;
+            bool saw_neg = false, saw_not = false, saw_mov = false;
+            for (uint64_t word : wlr.result.code) {
+                const aurora::aisa::Instr in = aurora::aisa::Instr::decode(word);
+                if (in.cls != aurora::aisa::CLS_SYS) continue;
+                const uint8_t op = in.op_base();
+                if (op == aurora::aisa::sys::WIDE64) {
+                    const uint8_t kind = static_cast<uint8_t>(in.rc & 0x0F);
+                    if (kind == aurora::aisa::sys::WIDE_MUL) saw_mul = true;
+                    if (kind == aurora::aisa::sys::WIDE_DIV) saw_div = true;
+                    if (kind == aurora::aisa::sys::WIDE_REM) saw_rem = true;
+                } else if (op == aurora::aisa::sys::EXT64) {
+                    const uint8_t sel = static_cast<uint8_t>(in.imm18 & 7);
+                    if (sel == aurora::aisa::sys::EXT_NEG) saw_neg = true;
+                    if (sel == aurora::aisa::sys::EXT_NOT) saw_not = true;
+                } else if (op == aurora::aisa::sys::MOV64) {
+                    saw_mov = true;
+                }
+            }
+            CHECK(saw_mul, "int64_wide emits MUL64");
+            CHECK(saw_div, "int64_wide emits DIV64");
+            CHECK(saw_rem, "int64_wide emits REM64");
+            CHECK(saw_neg, "int64_wide emits NEG64");
+            CHECK(saw_not, "int64_wide emits NOT64");
+            CHECK(saw_mov, "int64_wide loop/phi emits MOV64");
+
+            aurora::Memory wmem;
+            std::string werr;
+            const uint64_t wbuf = wmem.allocate(256, 16, &werr);
+            CHECK(wbuf != 0, "int64_wide buffer allocation");
+            if (wbuf) {
+                const uint64_t ua = 0xFFFFFFFFFFFFFFF9ull;  // -7
+                const uint64_t ub = 3ull;
+                uint32_t win[4] = {
+                    static_cast<uint32_t>(ua),
+                    static_cast<uint32_t>(ua >> 32),
+                    static_cast<uint32_t>(ub),
+                    static_cast<uint32_t>(ub >> 32)};
+                std::vector<uint8_t> winit(256, 0);
+                std::memcpy(winit.data(), win, sizeof win);
+                CHECK(wmem.write(wbuf, winit.data(), winit.size(), &werr),
+                      werr.c_str());
+                aurora::Kernel wk;
+                wk.code = wlr.result.code;
+                wk.entry_pc = wlr.result.entry_pc[0];
+                wk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                wk.smem_bytes = 0;
+                wk.num_gprs = wlr.result.num_gprs;
+                wk.launch.grid[0] = 1;
+                wk.launch.grid[1] = 1;
+                wk.launch.grid[2] = 1;
+                wk.launch.block[0] = 1;
+                wk.launch.block[1] = 1;
+                wk.launch.block[2] = 1;
+                put_u64(wk.constants,
+                        wlr.result.bindings[0].const_bank_offset, wbuf);
+                put_u64(wk.constants,
+                        wlr.result.bindings[0].const_bank_offset + 8, 256);
+                auto wbackend = aurora::make_ref_backend();
+                const aurora::DispatchResult wd = wbackend->dispatch(wk, wmem);
+                CHECK(wd.ok, wd.fault.message.c_str());
+                if (wd.ok) {
+                    std::vector<uint8_t> wout(256, 0);
+                    CHECK(wmem.read(wbuf, wout.data(), wout.size(), &werr),
+                          werr.c_str());
+                    auto w32 = [&](size_t i) {
+                        uint32_t v = 0;
+                        std::memcpy(&v, wout.data() + 4 * i, 4);
+                        return v;
+                    };
+                    auto w64 = [&](size_t i) -> uint64_t {
+                        return static_cast<uint64_t>(w32(i)) |
+                               (static_cast<uint64_t>(w32(i + 1)) << 32);
+                    };
+                    const int64_t sa = static_cast<int64_t>(ua);
+                    const int64_t sb = static_cast<int64_t>(ub);
+                    uint64_t acc = 0, x = ua;
+                    for (int i = 0; i < 5; ++i) {
+                        acc += x * static_cast<uint64_t>(i + 1);
+                        x = x ^ (x >> 7);
+                    }
+                    const struct { uint64_t v; size_t lo; } wexp[] = {
+                        {ua * ub, 4},
+                        {ua / ub, 6},
+                        {ua % ub, 8},
+                        {static_cast<uint64_t>(sa / sb), 10},
+                        {static_cast<uint64_t>(
+                             (sa % sb != 0 && ((sa < 0) != (sb < 0)))
+                                 ? (sa % sb + sb)
+                                 : (sa % sb)), 12},
+                        {static_cast<uint64_t>(-sa), 14},
+                        {~ua, 16},
+                        {acc, 18},
+                    };
+                    uint32_t wbad = 0;
+                    for (const auto& c : wexp)
+                        if (w64(c.lo) != c.v) ++wbad;
+                    CHECK(wbad == 0,
+                          ("int64_wide mismatches: " +
+                           std::to_string(wbad)).c_str());
+                }
+            }
+        }
+    }
     std::printf("  i64 ALU: %zu AISA words, %u SYS words, bounded slice ok\n",
                 lr.result.code.size(), ops);
 }

@@ -622,6 +622,110 @@ int main() {
         }
     }
 
+    // 64-bit wide ALU breadth: multiply/divide/remainder/negate/not and a
+    // loop with 64-bit phis on the RTL model.
+    {
+        std::vector<uint8_t> wspv;
+        const std::string wpath =
+            std::string(AURORA_SPV_DIR) + "/int64_wide.spv";
+        CHECK(read_file(wpath.c_str(), &wspv));
+        if (!wspv.empty()) {
+            aurora::CompileResult wcr =
+                aurora::compile_spirv(wspv.data(), wspv.size(), opts);
+            CHECK(wcr.ok);
+            if (!wcr.ok) {
+                std::fprintf(stderr, "test_sim_backend: int64_wide: %s\n",
+                             wcr.error.c_str());
+            } else {
+                CHECK(wcr.bindings.size() == 1);
+                aurora::Memory wmem;
+                const uint64_t wbuf = wmem.allocate(256, 16, &err);
+                CHECK(wbuf != 0);
+                const uint64_t ua = 0xFFFFFFFFFFFFFFF9ull;  // -7
+                const uint64_t ub = 3ull;
+                uint32_t win[4] = {
+                    static_cast<uint32_t>(ua),
+                    static_cast<uint32_t>(ua >> 32),
+                    static_cast<uint32_t>(ub),
+                    static_cast<uint32_t>(ub >> 32)};
+                std::vector<uint8_t> winit(256, 0);
+                std::memcpy(winit.data(), win, sizeof win);
+                CHECK(wmem.write(wbuf, winit.data(), winit.size(), &err));
+                aurora::Kernel wk;
+                wk.name = "int64_wide";
+                wk.code = wcr.code;
+                wk.entry_pc = wcr.entry_pc[0];
+                wk.smem_bytes = wcr.smem_bytes;
+                wk.num_gprs = wcr.num_gprs;
+                wk.launch.grid[0] = 1;
+                wk.launch.grid[1] = 1;
+                wk.launch.grid[2] = 1;
+                wk.launch.block[0] = wcr.local_size[0];
+                wk.launch.block[1] = 1;
+                wk.launch.block[2] = 1;
+                wk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                put(&wk.constants, wcr.bindings[0].const_bank_offset, wbuf);
+                put(&wk.constants,
+                    wcr.bindings[0].const_bank_offset + 8, 256ull);
+                put(&wk.constants, aurora::abi::HEADER_GRID, 1u);
+                put(&wk.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                put(&wk.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                put(&wk.constants, aurora::abi::HEADER_BLOCK,
+                    wk.launch.block[0]);
+                put(&wk.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                put(&wk.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                put(&wk.constants, aurora::abi::HEADER_SMEM,
+                    wk.smem_bytes);
+                aurora::DispatchResult wd = backend->dispatch(wk, wmem);
+                CHECK(wd.ok);
+                if (wd.ok) {
+                    std::vector<uint8_t> wout(256, 0);
+                    CHECK(wmem.read(wbuf, wout.data(), wout.size(), &err));
+                    auto w32 = [&](size_t i) {
+                        uint32_t v = 0;
+                        std::memcpy(&v, wout.data() + 4 * i, 4);
+                        return v;
+                    };
+                    auto w64 = [&](size_t i) -> uint64_t {
+                        return static_cast<uint64_t>(w32(i)) |
+                               (static_cast<uint64_t>(w32(i + 1)) << 32);
+                    };
+                    const int64_t sa = static_cast<int64_t>(ua);
+                    const int64_t sb = static_cast<int64_t>(ub);
+                    uint64_t acc = 0, x = ua;
+                    for (int i = 0; i < 5; ++i) {
+                        acc += x * static_cast<uint64_t>(i + 1);
+                        x = x ^ (x >> 7);
+                    }
+                    const struct { uint64_t v; size_t lo; } wexp[] = {
+                        {ua * ub, 4},
+                        {ua / ub, 6},
+                        {ua % ub, 8},
+                        {static_cast<uint64_t>(sa / sb), 10},
+                        {static_cast<uint64_t>(
+                             (sa % sb != 0 && ((sa < 0) != (sb < 0)))
+                                 ? (sa % sb + sb)
+                                 : (sa % sb)), 12},
+                        {static_cast<uint64_t>(-sa), 14},
+                        {~ua, 16},
+                        {acc, 18},
+                    };
+                    uint32_t wbad = 0;
+                    for (const auto& c : wexp)
+                        if (w64(c.lo) != c.v) ++wbad;
+                    CHECK(wbad == 0);
+                    if (wbad)
+                        std::fprintf(stderr,
+                                     "test_sim_backend: int64_wide: %u "
+                                     "mismatches\n", wbad);
+                    std::printf("  int64_wide: %llu cycles, %u mismatches\n",
+                                static_cast<unsigned long long>(wd.cycles),
+                                wbad);
+                }
+            }
+        }
+    }
+
     // Matrix breadth: std430 mat4/mat3 storage buffers, matrix*vector,
     // vector*matrix, mat3*mat3, transpose and matrix*scalar on the RTL model.
     {

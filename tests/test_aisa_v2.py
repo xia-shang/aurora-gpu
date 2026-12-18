@@ -188,7 +188,19 @@ class TestAlu64Encoding(unittest.TestCase):
         "SEL64 R4, R6, R8, P2": (isa.CLS_SYS, 28),
         "SEXT64 R4, R6": (isa.CLS_SYS, 29),
         "ZEXT64 R4, R6": (isa.CLS_SYS, 29),
+        "NEG64 R4, R6": (isa.CLS_SYS, 29),
+        "NOT64 R4, R6": (isa.CLS_SYS, 29),
         "MOV64 R4, R6": (isa.CLS_SYS, 30),
+        "MUL64 R4, R6, R8": (isa.CLS_SYS, 31),
+        "MUL64.U64 R4, R6, R8": (isa.CLS_SYS, 31),
+        "DIV64 R4, R6, R8": (isa.CLS_SYS, 31),
+        "DIV64.U64 R4, R6, R8": (isa.CLS_SYS, 31),
+        "REM64 R4, R6, R8": (isa.CLS_SYS, 31),
+        "REM64.U64 R4, R6, R8": (isa.CLS_SYS, 31),
+        "MIN64 R4, R6, R8": (isa.CLS_SYS, 31),
+        "MIN64.U64 R4, R6, R8": (isa.CLS_SYS, 31),
+        "MAX64 R4, R6, R8": (isa.CLS_SYS, 31),
+        "MAX64.U64 R4, R6, R8": (isa.CLS_SYS, 31),
     }
 
     def test_round_trip(self) -> None:
@@ -227,6 +239,10 @@ class TestAlu64Encoding(unittest.TestCase):
             "SHL64 R4, R5, R6", "SHR64 R4, R7, R6",
             "SETP.LT64 P0, R5, R6", "SEL64 R4, R6, R9, P0",
             "SEXT64 R5, R6", "ZEXT64 R5, R7", "MOV64 R4, R7",
+            "NEG64 R5, R6", "NOT64 R4, R7",
+            "MUL64 R5, R4, R6", "DIV64 R4, R5, R6",
+            "REM64 R4, R4, R7", "MIN64 R5, R4, R6",
+            "MAX64 R4, R5, R6",
         ):
             with self.subTest(text=text):
                 with self.assertRaises(assembler.AssemblyError):
@@ -239,6 +255,11 @@ class TestAlu64Encoding(unittest.TestCase):
                     assembler.assemble(text, isa="v2")
         assembler.assemble("@P0 AND64 R4, R6, R8", isa="v2")
         assembler.assemble("@!P3 MOV64 R4, R6", isa="v2")
+        for text in ("@P0 MUL64 R4, R6, R8", "@P1 DIV64.U64 R4, R6, 7",
+                     "@!P2 REM64 R4, R6, R8", "@P3 NEG64 R4, R6",
+                     "@P4 NOT64 R4, R6", "@P5 MUL64 R4, R6, -9"):
+            with self.subTest(text=text):
+                assembler.assemble(text, isa="v2")
 
     def test_v1_rejects_new_64bit_alu(self) -> None:
         for text in self.CASES:
@@ -248,7 +269,9 @@ class TestAlu64Encoding(unittest.TestCase):
 
     def test_suffixes_rejected(self) -> None:
         for text in ("AND64.U64 R4, R6, R8", "SHL64.SAT R4, R6, R8",
-                     "SETP.LT64.SAT P0, R4, R6", "MOV64.T1 R4, R6"):
+                     "SETP.LT64.SAT P0, R4, R6", "MOV64.T1 R4, R6",
+                     "NEG64.U64 R4, R6", "NOT64.T1 R4, R6",
+                     "MUL64.SAT R4, R6, R8", "AND64.SAT R4, R6, R8"):
             with self.subTest(text=text):
                 with self.assertRaises(assembler.AssemblyError):
                     assembler.assemble(text, isa="v2")
@@ -415,6 +438,130 @@ class TestAlu64Semantics(unittest.TestCase):
         self.assertEqual(_u64(memory, 0x100),
                          (((-(1 << 31)) * (-(1 << 31))) - 1) & ((1 << 64) - 1))
 
+    def test_wide_binary_minmax_neg_not_and_immediates(self) -> None:
+        import random
+        M = (1 << 64) - 1
+        def u64(x: int) -> int:
+            return x & M
+        def s64(x: int) -> int:
+            x &= M
+            return x - (1 << 64) if x >> 63 else x
+
+        def set_pair(lo_reg: int, value: int) -> str:
+            value &= M
+            return (_mov32(f"R{lo_reg}", value & 0xFFFFFFFF) +
+                    _mov32(f"R{lo_reg + 1}", value >> 32))
+
+        src = ["            MOV R20, 0x4000\n",
+               "            MOV R21, 0\n"]
+        expected: list[int] = []
+        off = 0
+
+        def st() -> None:
+            nonlocal off
+            src.append("            STG.U64 [R20+%d], R8\n" % off)
+            off += 8
+
+        def pair_ops(text: str, a: int, b: int, want: int) -> None:
+            src.append(set_pair(4, a))
+            src.append(set_pair(6, b))
+            src.append("            " + text + "\n")
+            st()
+            expected.append(want & M)
+
+        imin = 1 << 63
+        imax = (1 << 63) - 1
+        # Multiply extremes (signed/unsigned low 64 bits).
+        for op in ("MUL64", "MUL64.U64"):
+            pair_ops(f"{op} R8, R4, R6", imin, imin, (imin * imin) & M)
+            pair_ops(f"{op} R8, R4, R6", imin, M, (imin * M) & M)
+            pair_ops(f"{op} R8, R4, R6", imax, imax, (imax * imax) & M)
+            pair_ops(f"{op} R8, R4, R6", M, M, 1)
+            pair_ops(f"{op} R8, R4, R6", 0x0000000100000002,
+                     0x0000000100000003,
+                     (0x0000000100000002 * 0x0000000100000003) & M)
+            pair_ops(f"{op} R8, R4, R6", 0xFFFFFFFF00000000,
+                     0x0000000100000000, 0)
+        # Signed/unsigned divide and remainder signs and truncation.
+        div_cases = [(7, 3), (u64(-7), 3), (7, u64(-3)),
+                     (u64(-7), u64(-3)), (imin, u64(-1)),
+                     (imin, 1), (0, u64(-5)), (imin, 0),
+                     (u64(-7), 0), (0x7FFFFFFFFFFFFFFF, 3)]
+        for a, b in div_cases:
+            if b == 0:
+                q, r = M, a
+            elif s64(a) == -(1 << 63) and s64(b) == -1:
+                q, r = imin, 0
+            else:
+                q = int(abs(s64(a)) // abs(s64(b)))
+                if (s64(a) < 0) != (s64(b) < 0):
+                    q = -q
+                r = s64(a) - q * s64(b)
+                q &= M
+                r &= M
+            pair_ops("DIV64 R8, R4, R6", a, b, q)
+            pair_ops("REM64 R8, R4, R6", a, b, r)
+        for a, b in ((M, 2), (0x8000000000000000, 3), (12345, 100),
+                     (M, 0), (0, 0)):
+            if b == 0:
+                q, r = M, a
+            else:
+                q, r = a // b, a % b
+            pair_ops("DIV64.U64 R8, R4, R6", a, b, q)
+            pair_ops("REM64.U64 R8, R4, R6", a, b, r)
+        # Signed/unsigned min/max.
+        for op, want in (("MIN64", imin), ("MIN64.U64", imax),
+                         ("MAX64", imax), ("MAX64.U64", imin)):
+            pair_ops(f"{op} R8, R4, R6", imin, imax, want)
+        # Negate / bitwise not.
+        for a, op, want in ((1, "NEG64", u64(-1)),
+                            (imin, "NEG64", imin),
+                            (0, "NEG64", 0),
+                            (0, "NOT64", M),
+                            (0x0123456789ABCDEF, "NOT64",
+                             u64(~0x0123456789ABCDEF))):
+            src.append(set_pair(4, a))
+            src.append(f"            {op} R8, R4\n")
+            st()
+            expected.append(want & M)
+        # Immediate forms: signed-18-bit payload sign-extended to 64.
+        a = 0x8521FEDCBA987654
+        pair_ops("AND64 R8, R4, -1", a, 0, a)
+        pair_ops("OR64 R8, R4, 0x1234", a, 0, a | 0x1234)
+        pair_ops("XOR64 R8, R4, -1", a, 0, u64(~a))
+        pair_ops("SHL64 R8, R4, 33", a, 0, u64(a << 33))
+        pair_ops("SHR64 R8, R4, 4", a, 0, a >> 4)
+        pair_ops("SAR64 R8, R4, 7", a, 0, u64(s64(a) >> 7))
+        pair_ops("MUL64 R8, R4, -7", a, 0, u64(a * u64(-7)))
+        pair_ops("MUL64.U64 R8, R4, 131071", a, 0, u64(a * 131071))
+        pair_ops("DIV64 R8, R4, -3", u64(-1000), 0, u64(333))
+        pair_ops("DIV64.U64 R8, R4, 5", 1000, 0, 200)
+        pair_ops("REM64 R8, R4, -3", u64(-1000), 0, u64(-1))
+        pair_ops("REM64.U64 R8, R4, 5", 1000, 0, 0)
+        pair_ops("MIN64 R8, R4, -100", 5, 0, u64(-100))
+        pair_ops("MAX64.U64 R8, R4, -1", 5, 0, M)
+        # Predication leaves inactive lanes untouched, including for the
+        # multi-cycle divide ops.
+        src.append(_mov32("R8", 42) + _mov32("R9", 0))
+        src.append(set_pair(6, u64(-1234)))
+        src.append("            SETP.EQ P0, R0, R0\n")
+        src.append("            @!P0 DIV64 R8, R6, R0\n")
+        st(); expected.append(42)
+        src.append("            @P0 MUL64 R8, R6, R0\n")
+        st(); expected.append(0)
+        # Uniform pair source.
+        src.append(set_pair(4, u64(-9)))
+        src.append("            MOV.U UR4, 3\n")
+        src.append("            MOV.U UR5, 0\n")
+        src.append("            MUL64 R8, R4, UR4\n")
+        st(); expected.append(u64(-27))
+        src.append("            EXIT\n")
+        memory = bytearray(0x10000)
+        result = _run_source("".join(src), memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        for i, want in enumerate(expected):
+            self.assertEqual(_u64(memory, 0x4000 + 8 * i), want, i)
+
     def test_uniform_operands_and_r0_pair(self) -> None:
         source = "            MOV R20, 0x100\n            MOV R21, 0\n"
         source += _mov32("R6", 0x89ABCDEF) + _mov32("R7", 0x01234567)
@@ -492,6 +639,38 @@ class TestAlu64Semantics(unittest.TestCase):
             isa.Instruction(cls=isa.CLS_ALU, op=28, rd=8, ra=4, rb=6),
             # LEA.64 odd pair.
             isa.Instruction(cls=isa.CLS_SYS, op=4, rd=4, ra=5, rb=1),
+            # Bounded wide-binary/minmax/negate/not and class-7 immediates.
+            isa.Instruction(cls=isa.CLS_SYS, op=29, rd=4, ra=5, imm18=2),
+            isa.Instruction(cls=isa.CLS_SYS, op=29, rd=5, ra=4, imm18=3),
+            isa.Instruction(cls=isa.CLS_SYS, op=29, rd=4, ra=5, imm18=0),
+            isa.Instruction(cls=isa.CLS_SYS, op=29, rd=4, ra=1, imm18=4),
+            isa.Instruction(cls=isa.CLS_SYS, op=29, rd=4, ra=4, rb=1,
+                            imm18=2),
+            isa.Instruction(cls=isa.CLS_SYS, op=21 | isa.OP_IMM_FORM,
+                            rd=4, ra=4, rb=6, imm18=1),
+            isa.Instruction(cls=isa.CLS_SYS, op=21 | isa.OP_IMM_FORM,
+                            rd=4, ra=4, imm18=1, typ=1),
+            isa.Instruction(cls=isa.CLS_SYS, op=24 | isa.OP_IMM_FORM,
+                            rd=4, ra=5, imm18=1),
+            isa.Instruction(cls=isa.CLS_SYS, op=31, rd=4, ra=4, rb=6,
+                            rc=5),
+            isa.Instruction(cls=isa.CLS_SYS, op=31, rd=4, ra=4, rb=6,
+                            rc=0x15),
+            isa.Instruction(cls=isa.CLS_SYS, op=31, rd=4, ra=4, rb=6,
+                            typ=2),
+            isa.Instruction(cls=isa.CLS_SYS, op=31, rd=5, ra=4, rb=6),
+            isa.Instruction(cls=isa.CLS_SYS, op=31, rd=4, ra=5, rb=6),
+            isa.Instruction(cls=isa.CLS_SYS, op=31, rd=4, ra=4, rb=5),
+            isa.Instruction(cls=isa.CLS_SYS, op=31, rd=4, ra=4, rb=6,
+                            imm18=1),
+            isa.Instruction(cls=isa.CLS_SYS, op=31, rd=4, ra=4, rb=6,
+                            rc=0x10),
+            isa.Instruction(cls=isa.CLS_SYS, op=31, rd=4, ra=4, rb=6,
+                            rc=0x11, imm18=1),
+            isa.Instruction(cls=isa.CLS_SYS, op=31, rd_uni=True, rd=4, ra=4,
+                            rb=6, rc=0),
+            isa.Instruction(cls=isa.CLS_SYS, op=31, rd=4, ra=4, rb=6,
+                            rc=0, sat=True),
         ]
         for inst in bad:
             with self.subTest(inst=inst):

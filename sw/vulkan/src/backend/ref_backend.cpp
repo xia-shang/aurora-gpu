@@ -2379,9 +2379,38 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
     };
     auto scalar_ok = [&](int idx, bool uni) { return !uni || idx <= 15; };
 
-    if (i.imm_form()) return illegal("class-7 immediate-form bit is reserved");
-    if (op != aisa::sys::LEA64 && !(op >= aisa::sys::AND64 &&
-                                    op <= aisa::sys::MOV64))
+    auto divrem64 = [](uint64_t a, uint64_t b, bool is_signed,
+                       uint64_t* q, uint64_t* r) {
+        if (!is_signed) {
+            if (b == 0) {
+                *q = ~uint64_t{0};
+                *r = a;
+            } else {
+                *q = a / b;
+                *r = a % b;
+            }
+            return;
+        }
+        const int64_t sa = static_cast<int64_t>(a);
+        const int64_t sb = static_cast<int64_t>(b);
+        constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+        if (sb == 0) {
+            *q = ~uint64_t{0};
+            *r = a;
+        } else if (sa == kMin && sb == -1) {
+            *q = static_cast<uint64_t>(kMin);
+            *r = 0;
+        } else {
+            *q = static_cast<uint64_t>(sa / sb);
+            *r = static_cast<uint64_t>(sa % sb);
+        }
+    };
+
+    const bool imm_form = i.imm_form();
+    if (imm_form && !(op >= aisa::sys::AND64 && op <= aisa::sys::SAR64))
+        return illegal("class-7 immediate-form bit is reserved");
+    if (op != aisa::sys::LEA64 && op != aisa::sys::WIDE64 &&
+        !(op >= aisa::sys::AND64 && op <= aisa::sys::MOV64))
         return illegal("unsupported SYS opcode in RefBackend");
 
     if (op == aisa::sys::LEA64) {
@@ -2398,13 +2427,72 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return true;
     }
 
-    if (i.rd_uni || i.sat || i.abs_a || i.neg_a || i.abs_b || i.neg_b ||
-        i.rc != 0)
+    if (i.rd_uni || i.sat || i.abs_a || i.neg_a || i.abs_b || i.neg_b)
         return illegal("reserved SYS 64-bit ALU field is non-zero");
+
+    if (op == aisa::sys::WIDE64) {
+        if (imm_form) return illegal("WIDE64 immediate-form bit is reserved");
+        if (i.typ > 1) return illegal("WIDE64 typ[2:1] is reserved");
+        const uint8_t kind = static_cast<uint8_t>(i.rc & 0x0F);
+        const bool imm_sel = (i.rc & aisa::sys::WIDE_IMM_BIT) != 0;
+        if (kind > aisa::sys::WIDE_MAX)
+            return illegal("WIDE64 selector is reserved");
+        if (imm_sel) {
+            if (i.rb != 0 || i.rb_uni)
+                return illegal("WIDE64 immediate form requires rb = 0");
+        } else {
+            if (i.imm18 != 0)
+                return illegal("reserved WIDE64 imm18 field is non-zero");
+            if (!pair_ok(i.rb, i.rb_uni))
+                return illegal("WIDE64 rb register pair is invalid");
+        }
+        if (!pair_ok(i.rd, false) || !pair_ok(i.ra, i.ra_uni))
+            return illegal("WIDE64 register pair is invalid");
+        const bool uns = (i.typ & 1) != 0;
+        const uint64_t imm_b =
+            static_cast<uint64_t>(static_cast<int64_t>(i.simm18()));
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
+            const uint64_t b =
+                imm_sel ? imm_b : read_pair(lane, i.rb, i.rb_uni);
+            uint64_t v = 0;
+            if (kind == aisa::sys::WIDE_MUL) {
+                v = a * b;
+            } else if (kind == aisa::sys::WIDE_DIV) {
+                uint64_t q = 0, r = 0;
+                divrem64(a, b, !uns, &q, &r);
+                v = q;
+            } else if (kind == aisa::sys::WIDE_REM) {
+                uint64_t q = 0, r = 0;
+                divrem64(a, b, !uns, &q, &r);
+                v = r;
+            } else if (kind == aisa::sys::WIDE_MIN) {
+                if (uns) v = a <= b ? a : b;
+                else v = static_cast<int64_t>(a) <= static_cast<int64_t>(b) ? a : b;
+            } else {
+                if (uns) v = a >= b ? a : b;
+                else v = static_cast<int64_t>(a) >= static_cast<int64_t>(b) ? a : b;
+            }
+            write_pair(lane, i.rd, v);
+        }
+        return true;
+    }
+
+    if (i.rc != 0)
+        return illegal("reserved SYS 64-bit ALU rc field is non-zero");
     const uint8_t sel = static_cast<uint8_t>(i.imm18 & 7);
+    const bool is_and_or_xor = op == aisa::sys::AND64 ||
+                               op == aisa::sys::OR64 ||
+                               op == aisa::sys::XOR64;
+    const bool is_shift = op == aisa::sys::SHL64 ||
+                          op == aisa::sys::SHR64 ||
+                          op == aisa::sys::SAR64;
     if (op == aisa::sys::SETP64 || op == aisa::sys::EXT64) {
         if (i.imm18 >> 3)
             return illegal("reserved SYS 64-bit ALU selector field");
+    } else if ((is_and_or_xor || is_shift) && imm_form) {
+        // imm18 is the signed immediate payload.
     } else if (i.imm18 != 0) {
         return illegal("reserved SYS 64-bit ALU imm18 field is non-zero");
     }
@@ -2443,20 +2531,34 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
     if (i.typ != 0) return illegal("reserved SYS 64-bit ALU typ field");
 
     if (op == aisa::sys::EXT64) {
-        if (sel > 1) return illegal("EXT64 selector is reserved");
+        if (sel > 3) return illegal("EXT64 selector is reserved");
         if (i.rb != 0 || i.rb_uni)
             return illegal("reserved SYS 64-bit ALU rb field is non-zero");
-        if (!pair_ok(i.rd, false) || !scalar_ok(i.ra, i.ra_uni))
-            return illegal("EXT64 register operand is invalid");
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
-            const uint32_t source = read_reg(lane, i.ra, i.ra_uni);
-            const uint64_t value = sel == aisa::sys::EXT_SEXT
-                                       ? static_cast<uint64_t>(static_cast<
-                                             int64_t>(static_cast<int32_t>(
-                                             source)))
-                                       : static_cast<uint64_t>(source);
-            write_pair(lane, i.rd, value);
+        if (!pair_ok(i.rd, false))
+            return illegal("EXT64 destination register pair is invalid");
+        if (sel <= aisa::sys::EXT_ZEXT) {
+            if (!scalar_ok(i.ra, i.ra_uni))
+                return illegal("EXT64 register operand is invalid");
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                if (!(mask & (1u << lane))) continue;
+                const uint32_t source = read_reg(lane, i.ra, i.ra_uni);
+                const uint64_t value = sel == aisa::sys::EXT_SEXT
+                                           ? static_cast<uint64_t>(static_cast<
+                                                 int64_t>(static_cast<int32_t>(
+                                                 source)))
+                                           : static_cast<uint64_t>(source);
+                write_pair(lane, i.rd, value);
+            }
+        } else {
+            if (!pair_ok(i.ra, i.ra_uni))
+                return illegal("EXT64 source register pair is invalid");
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                if (!(mask & (1u << lane))) continue;
+                const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
+                const uint64_t value =
+                    sel == aisa::sys::EXT_NEG ? (uint64_t{0} - a) : ~a;
+                write_pair(lane, i.rd, value);
+            }
         }
         return true;
     }
@@ -2489,15 +2591,22 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return true;
     }
 
-    if (op == aisa::sys::AND64 || op == aisa::sys::OR64 ||
-        op == aisa::sys::XOR64) {
-        if (!pair_ok(i.rd, false) || !pair_ok(i.ra, i.ra_uni) ||
-            !pair_ok(i.rb, i.rb_uni))
+    if (is_and_or_xor) {
+        if (!pair_ok(i.rd, false) || !pair_ok(i.ra, i.ra_uni))
             return illegal("ALU64 register pair is invalid");
+        if (imm_form) {
+            if (i.rb != 0 || i.rb_uni)
+                return illegal("ALU64 immediate form requires rb = 0");
+        } else if (!pair_ok(i.rb, i.rb_uni)) {
+            return illegal("ALU64 register pair is invalid");
+        }
+        const uint64_t imm64 =
+            static_cast<uint64_t>(static_cast<int64_t>(i.simm18()));
         for (uint32_t lane = 0; lane < 32; ++lane) {
             if (!(mask & (1u << lane))) continue;
             const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
-            const uint64_t b = read_pair(lane, i.rb, i.rb_uni);
+            const uint64_t b =
+                imm_form ? imm64 : read_pair(lane, i.rb, i.rb_uni);
             const uint64_t v = op == aisa::sys::AND64 ? (a & b)
                               : op == aisa::sys::OR64 ? (a | b) : (a ^ b);
             write_pair(lane, i.rd, v);
@@ -2505,15 +2614,21 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return true;
     }
 
-    if (op == aisa::sys::SHL64 || op == aisa::sys::SHR64 ||
-        op == aisa::sys::SAR64) {
-        if (!pair_ok(i.rd, false) || !pair_ok(i.ra, i.ra_uni) ||
-            !scalar_ok(i.rb, i.rb_uni))
+    if (is_shift) {
+        if (!pair_ok(i.rd, false) || !pair_ok(i.ra, i.ra_uni))
             return illegal("ALU64 shift register operand is invalid");
+        if (imm_form) {
+            if (i.rb != 0 || i.rb_uni)
+                return illegal("ALU64 immediate shift requires rb = 0");
+        } else if (!scalar_ok(i.rb, i.rb_uni)) {
+            return illegal("ALU64 shift register operand is invalid");
+        }
         for (uint32_t lane = 0; lane < 32; ++lane) {
             if (!(mask & (1u << lane))) continue;
             const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
-            const uint32_t sh = read_reg(lane, i.rb, i.rb_uni) & 63u;
+            const uint32_t sh =
+                (imm_form ? (i.imm18 & 63u)
+                          : read_reg(lane, i.rb, i.rb_uni)) & 63u;
             uint64_t v = 0;
             if (op == aisa::sys::SHL64) v = a << sh;
             else if (op == aisa::sys::SHR64) v = a >> sh;

@@ -23,6 +23,10 @@ python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
 # Global-memory corpus (LDG/STG .U32/.S32 over an initialized 8 KiB window)
 python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
   --seeds 32 --instructions 200 --kind mem
+
+# Bounded 64-bit integer ALU corpus (mul/div/rem/min/max/neg/not + immediates)
+python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
+  --seeds 16 --instructions 150 --kind i64
 ```
 
 The harness also asserts that the RTL executed exactly the assembled
@@ -46,9 +50,15 @@ truncated image or a skipped body cannot silently pass.
   The epilogue dumps R1..R27 and P0..P7 at `0x2000` and the runner compares the
   whole `0x2000..0x5fff` window against the emulator, so both the register file
   and the data region (untouched words and surviving stores) are checked.
+- `--kind i64`: aligned pair operations over `R2:R3..R26:R27` covering the
+  v1 64-bit words, class-7 bitwise/shifts/compares/select/extend/LEA.64,
+  `NEG64`/`NOT64`, the op-31 `MUL64`/`DIV64`/`REM64`/`MIN64`/`MAX64`
+  register and signed-18-bit immediate forms, uniform pairs and random
+  predication.  The multi-cycle multiply/divide/remainder instructions use
+  the bounded fixed-64-step RTL unit; the watchdog is enlarged for this kind.
 - Nothing in this corpus is performance evidence; cycles are recorded to show
   the RTL run and to detect a runaway.
-- Not covered yet: 64/128-bit accesses, unaligned/byte/half-word lanes,
+- Not covered yet: 64/128-bit memory accesses, unaligned/byte/half-word lanes,
   atomics, shared/constant/local memory, cache operators, MMU translation,
   miss-driven eviction/coalescing stress, control flow/divergence, fault
   injection, uniform registers, FP conversions, MMA, and a coverage report.

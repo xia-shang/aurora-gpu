@@ -883,9 +883,12 @@ class _Assembler:
             _fail(line, "instruction is not 8-byte aligned "
                         f"(address 0x{self._current_pc():x}); use .align 8")
 
-        # Immediate forms are only defined for ALU/MISC-style rb operands.
+        # Immediate forms are defined for ALU/MISC-style rb operands and for
+        # the class-7 64-bit AND/OR/XOR/shift ops 21..26.  Op 31's immediate
+        # variants select through rc[4] (see _encode_operand).
         if (not long and info.allows_imm_form
-                and info.cls not in (isa.CLS_ALU, isa.CLS_MISC)):
+                and info.cls not in (isa.CLS_ALU, isa.CLS_MISC)
+                and not (info.cls == isa.CLS_SYS and 21 <= info.op <= 26)):
             _fail(line, f"{info.mnemonic} does not support an immediate form")
 
         addr = self._current_pc()
@@ -976,6 +979,8 @@ class _Assembler:
         line = item.line
         self._encoding_addr = item.addr
         inst = isa.Instruction(cls=info.cls, op=info.op, typ=typ, sat=sat)
+        if info.fixed_rc is not None:
+            inst = inst.replace(rc=info.fixed_rc)
         if item.pe:
             if not info.predicable:
                 _fail(line, f"{info.mnemonic} is warp-convergent and cannot "
@@ -1082,6 +1087,31 @@ class _Assembler:
             except ValueError as exc:
                 _fail(line, str(exc))
             return inst.replace(pe=True, pi=inverted, pred=pred)
+        if kind in ("pair_or_imm", "scalar_or_imm", "pair_or_imm_rc"):
+            # The class-7 64-bit ALU immediate forms accept either a register
+            # operand or a signed 18-bit immediate.  pair_or_imm/scalar_or_imm
+            # use the class-7 immediate-form opcode bit; pair_or_imm_rc uses
+            # rc[4] because op 31 | 0x20 is the v2-L prefix.  Register-looking
+            # tokens always take the register path so misaligned pairs fail
+            # loudly instead of being parsed as symbols.
+            if re.fullmatch(r"(?:[Rr]\d+|[Uu][Rr]\d+|[Pp]\d+)", text):
+                uni, idx = self._parse_reg_operand(text, line)
+                if kind in ("pair_or_imm", "pair_or_imm_rc"):
+                    self._check_pair(idx, True, line, info.mnemonic)
+                self._check_v1_reg(idx, line, info.mnemonic)
+                if role == "rd" and uni:
+                    _fail(line, "uniform registers cannot be a destination here")
+                return self._set_reg(inst, role, idx, uni)
+            value = _eval_expr(text, self.symbols, self._dot_for(inst), line)
+            value = self._check_simm18(value, line)
+            if kind == "pair_or_imm_rc":
+                base_rc = info.fixed_rc if info.fixed_rc is not None else 0
+                return inst.replace(imm18=value & isa.MASK18,
+                                    rc=base_rc | 0x10,
+                                    rb=0, rb_uni=False)
+            return inst.replace(imm18=value & isa.MASK18, rb=0,
+                                rb_uni=False,
+                                op=inst.op | isa.OP_IMM_FORM)
         if kind == "gpr_or_imm":
             try:
                 uni, idx = self._parse_reg_operand(text, line)

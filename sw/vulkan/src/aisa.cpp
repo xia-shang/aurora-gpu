@@ -167,6 +167,17 @@ const char* sys_bin_name(uint8_t op) {
     }
 }
 
+const char* sys_wide_name(uint8_t kind) {
+    switch (kind) {
+        case sys::WIDE_MUL: return "MUL64";
+        case sys::WIDE_DIV: return "DIV64";
+        case sys::WIDE_REM: return "REM64";
+        case sys::WIDE_MIN: return "MIN64";
+        case sys::WIDE_MAX: return "MAX64";
+        default: return nullptr;
+    }
+}
+
 }  // namespace
 
 std::string Instr::disasm(uint64_t pc) const {
@@ -370,18 +381,41 @@ std::string Instr::disasm(uint64_t pc) const {
                               "SEL64 R%u, R%u, R%u, P%u", rd, ra, rb, pred);
                 out = buf;
             } else if (base == sys::EXT64) {
-                std::snprintf(buf, sizeof buf, "%s R%u, R%u",
-                              (imm18 & 7) == sys::EXT_ZEXT ? "ZEXT64"
-                                                           : "SEXT64",
-                              rd, ra);
+                const uint8_t xsel = static_cast<uint8_t>(imm18 & 7);
+                const char* xname = xsel == sys::EXT_SEXT ? "SEXT64"
+                                   : xsel == sys::EXT_ZEXT ? "ZEXT64"
+                                   : xsel == sys::EXT_NEG ? "NEG64"
+                                   : xsel == sys::EXT_NOT ? "NOT64"
+                                                          : "EXT?";
+                std::snprintf(buf, sizeof buf, "%s R%u, R%u", xname, rd, ra);
                 out = buf;
+            } else if (base == sys::WIDE64) {
+                const uint8_t kind = static_cast<uint8_t>(rc & 0x0F);
+                const bool imm = (rc & sys::WIDE_IMM_BIT) != 0;
+                const char* wn = sys_wide_name(kind);
+                if (!wn) {
+                    out = "SYS.31";
+                } else if (imm) {
+                    std::snprintf(buf, sizeof buf, "%s%s R%u, R%u, %d", wn,
+                                  (typ & 1) ? ".U64" : "", rd, ra, simm18());
+                    out = buf;
+                } else {
+                    std::snprintf(buf, sizeof buf, "%s%s R%u, R%u, R%u", wn,
+                                  (typ & 1) ? ".U64" : "", rd, ra, rb);
+                    out = buf;
+                }
             } else if (base == sys::LEA64) {
                 std::snprintf(buf, sizeof buf, "LEA.64 R%u, R%u, R%u", rd,
                               ra, rb);
                 out = buf;
             } else if (base >= sys::AND64 && base <= sys::MOV64) {
-                std::snprintf(buf, sizeof buf, "%s R%u, R%u, R%u",
-                              sys_bin_name(base), rd, ra, rb);
+                if (imm_form()) {
+                    std::snprintf(buf, sizeof buf, "%s R%u, R%u, %d",
+                                  sys_bin_name(base), rd, ra, simm18());
+                } else {
+                    std::snprintf(buf, sizeof buf, "%s R%u, R%u, R%u",
+                                  sys_bin_name(base), rd, ra, rb);
+                }
                 out = buf;
             } else {
                 std::snprintf(buf, sizeof buf, "SYS.%u", base);
@@ -728,6 +762,54 @@ Instr make_sys_mov64(int rd, int ra) {
 
 Instr make_sys_lea64(int rd, int ra, int rb) {
     return make_sys(sys::LEA64, rd, ra, rb);
+}
+
+Instr make_sys_wide64(uint8_t kind, int rd, int ra, int rb, uint8_t typ) {
+    Instr i = make_sys(sys::WIDE64, rd, ra, rb, typ, 0);
+    i.rc = static_cast<uint8_t>(kind & 0x0F);
+    return i;
+}
+
+Instr make_sys_wide64_imm(uint8_t kind, int rd, int ra, int32_t imm,
+                          uint8_t typ) {
+    Instr i = make_sys(sys::WIDE64, rd, ra, 0, typ,
+                       static_cast<uint32_t>(imm) & 0x3FFFF);
+    i.rc = static_cast<uint8_t>((kind & 0x0F) | sys::WIDE_IMM_BIT);
+    return i;
+}
+
+Instr make_sys_mul64(int rd, int ra, int rb, uint8_t typ) {
+    return make_sys_wide64(sys::WIDE_MUL, rd, ra, rb, typ);
+}
+
+Instr make_sys_div64(int rd, int ra, int rb, uint8_t typ) {
+    return make_sys_wide64(sys::WIDE_DIV, rd, ra, rb, typ);
+}
+
+Instr make_sys_rem64(int rd, int ra, int rb, uint8_t typ) {
+    return make_sys_wide64(sys::WIDE_REM, rd, ra, rb, typ);
+}
+
+Instr make_sys_min64(int rd, int ra, int rb, uint8_t typ) {
+    return make_sys_wide64(sys::WIDE_MIN, rd, ra, rb, typ);
+}
+
+Instr make_sys_max64(int rd, int ra, int rb, uint8_t typ) {
+    return make_sys_wide64(sys::WIDE_MAX, rd, ra, rb, typ);
+}
+
+Instr make_sys_neg64(int rd, int ra) {
+    return make_sys(sys::EXT64, rd, ra, 0, 0, sys::EXT_NEG);
+}
+
+Instr make_sys_not64(int rd, int ra) {
+    return make_sys(sys::EXT64, rd, ra, 0, 0, sys::EXT_NOT);
+}
+
+Instr make_sys_imm(uint8_t op, int rd, int ra, int32_t imm) {
+    Instr i = make_sys(op, rd, ra, 0, 0, static_cast<uint32_t>(imm) & 0x3FFFF);
+    i.op = static_cast<uint8_t>(op | OP_IMM_FORM);
+    return i;
 }
 
 // ---------------------------------------------------------------------------
