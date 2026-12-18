@@ -127,6 +127,10 @@ static constexpr uint16_t REG_ROP_RESOLVE_BASE2 = 0x048c;
 static constexpr uint16_t REG_ROP_RESOLVE_BASE3 = 0x0490;
 static constexpr uint16_t REG_ROP_QUERY_ADDR = 0x0494;
 static constexpr uint16_t REG_ROP_QUERY_LAST = 0x0498;
+static constexpr uint16_t REG_ROP_RESOLVE_DEPTH_MODE = 0x049c;
+static constexpr uint16_t REG_ROP_RESOLVE_STENCIL_MODE = 0x04a0;
+static constexpr uint16_t REG_ROP_RESOLVE_DEPTH_BASE = 0x04a4;
+static constexpr uint16_t REG_ROP_RESOLVE_STENCIL_BASE = 0x04a8;
 static constexpr uint16_t REG_ROP_EARLY_Z = 0x14e0;
 static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x14e4;
 static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
@@ -3741,6 +3745,12 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_CLEAR_COLOR0_3, (uint32_t)num(56, 0));
       // G6.9b optional token 57: occlusion-query result counter address.
       host_write(REG_ROP_QUERY_ADDR, (uint32_t)num(57, 0));
+      // G6.5 depth/stencil resolve: modes at tokens 58/59 and raw output
+      // bases at tokens 60/61.
+      host_write(REG_ROP_RESOLVE_DEPTH_MODE, (uint32_t)num(58, 0) & 7u);
+      host_write(REG_ROP_RESOLVE_STENCIL_MODE, (uint32_t)num(59, 0) & 7u);
+      host_write(REG_ROP_RESOLVE_DEPTH_BASE, (uint32_t)num(60, 0));
+      host_write(REG_ROP_RESOLVE_STENCIL_BASE, (uint32_t)num(61, 0));
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {

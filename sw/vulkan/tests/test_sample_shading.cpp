@@ -968,8 +968,8 @@ bool test_validation(GfxContext& ctx) {
     EXPECT(create_graphics_pipeline(ctx, rp, bad, &p) ==
                VK_ERROR_FEATURE_NOT_PRESENT,
            "alpha-to-coverage rejected loudly");
-    // A non-RGBA8 multisampled colour target is rejected at image/render-pass
-    // creation, with or without sample shading.
+    // G6.5c: non-RGBA8 4x MSAA colour targets are supported; multisampled
+    // sampled/transfer usage stays rejected loudly.
     VkImageCreateInfo ii{};
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ii.imageType = VK_IMAGE_TYPE_2D;
@@ -981,13 +981,19 @@ bool test_validation(GfxContext& ctx) {
     ii.tiling = VK_IMAGE_TILING_LINEAR;
     ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     VkImage img = VK_NULL_HANDLE;
+    EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
+           "RGB10A2 4x MSAA colour target accepted");
+    if (img) vkDestroyImage(ctx.device, img, nullptr);
+    ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT;
+    img = VK_NULL_HANDLE;
     EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
-               VK_ERROR_FORMAT_NOT_SUPPORTED,
-           "non-RGBA8 4x MSAA target rejected with sample shading");
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "sampled 4x MSAA colour target rejected");
     if (img) vkDestroyImage(ctx.device, img, nullptr);
     vkDestroyRenderPass(ctx.device, rp, nullptr);
     std::printf("sample_shading: validation: fractional minSampleShading, "
-                "alpha-to-coverage and non-RGBA8 MSAA target rejected\n");
+                "alpha-to-coverage and sampled MSAA target rejected\n");
     return true;
 }
 

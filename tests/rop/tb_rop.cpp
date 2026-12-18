@@ -184,6 +184,10 @@ static void clear_cfg() {
   dut->io_cfg_clearColor0_2 = 0;
   dut->io_cfg_clearColor0_3 = 0;
   dut->io_cfg_queryAddr = 0;
+  dut->io_cfg_resolveDepthMode = 0;
+  dut->io_cfg_resolveStencilMode = 0;
+  dut->io_cfg_resolveDepthBase = 0;
+  dut->io_cfg_resolveStencilBase = 0;
 }
 
 static void reset_dut() {
@@ -238,6 +242,10 @@ struct Job {
   uint32_t clear_color0_2 = 0;
   uint32_t clear_color0_3 = 0;
   uint64_t query_addr = 0;
+  uint32_t resolve_depth_mode = 0;
+  uint32_t resolve_stencil_mode = 0;
+  uint64_t resolve_depth_base = 0;
+  uint64_t resolve_stencil_base = 0;
   uint32_t early_z = 0;
   uint64_t count_out = 0;
   uint32_t depth_bounds_enable = 0;
@@ -298,6 +306,10 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_depthBoundsMax = job.depth_bounds_max;
   dut->io_cfg_depthBias = job.depth_bias;
   dut->io_cfg_hizEnable = job.hiz_enable;
+  dut->io_cfg_resolveDepthMode = job.resolve_depth_mode;
+  dut->io_cfg_resolveStencilMode = job.resolve_stencil_mode;
+  dut->io_cfg_resolveDepthBase = job.resolve_depth_base;
+  dut->io_cfg_resolveStencilBase = job.resolve_stencil_base;
   dut->io_start = 1;
   step();
   dut->io_start = 0;
@@ -403,6 +415,12 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   v = job.clear_color0_3; opt_u64(ss, v);
   job.clear_color0_3 = (uint32_t)v;
   opt_u64(ss, job.query_addr);
+  v = job.resolve_depth_mode; opt_u64(ss, v);
+  job.resolve_depth_mode = (uint32_t)v;
+  v = job.resolve_stencil_mode; opt_u64(ss, v);
+  job.resolve_stencil_mode = (uint32_t)v;
+  opt_u64(ss, job.resolve_depth_base);
+  opt_u64(ss, job.resolve_stencil_base);
   return true;
 }
 

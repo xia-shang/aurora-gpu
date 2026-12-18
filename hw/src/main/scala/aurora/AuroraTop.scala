@@ -418,6 +418,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // G6.9b occlusion-query counter address and last added count.
   val ropQueryAddr = RegInit(0.U(32.W))
   val ropQueryLast = RegInit(0.U(32.W))
+  // G6.5 depth/stencil resolve extension registers (0x049c..0x04a8).
+  val ropResolveDepthMode = RegInit(0.U(3.W))
+  val ropResolveStencilMode = RegInit(0.U(3.W))
+  val ropResolveDepthBase = RegInit(0.U(32.W))
+  val ropResolveStencilBase = RegInit(0.U(32.W))
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -814,6 +819,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_RESOLVE_BASE3.U(16.W) -> ropResolveBase3,
       HostRegs.ROP_QUERY_ADDR.U(16.W) -> ropQueryAddr,
       HostRegs.ROP_QUERY_LAST.U(16.W) -> ropQueryLast,
+      HostRegs.ROP_RESOLVE_DEPTH_MODE.U(16.W) ->
+        Cat(0.U(29.W), ropResolveDepthMode),
+      HostRegs.ROP_RESOLVE_STENCIL_MODE.U(16.W) ->
+        Cat(0.U(29.W), ropResolveStencilMode),
+      HostRegs.ROP_RESOLVE_DEPTH_BASE.U(16.W) -> ropResolveDepthBase,
+      HostRegs.ROP_RESOLVE_STENCIL_BASE.U(16.W) -> ropResolveStencilBase,
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -1164,6 +1175,18 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_CLEAR_COLOR0_2.U(16.W)) { ropClearColor0_2 := io.host.wdata }
       is(HostRegs.ROP_CLEAR_COLOR0_3.U(16.W)) { ropClearColor0_3 := io.host.wdata }
       is(HostRegs.ROP_QUERY_ADDR.U(16.W)) { ropQueryAddr := io.host.wdata }
+      is(HostRegs.ROP_RESOLVE_DEPTH_MODE.U(16.W)) {
+        ropResolveDepthMode := io.host.wdata(2, 0)
+      }
+      is(HostRegs.ROP_RESOLVE_STENCIL_MODE.U(16.W)) {
+        ropResolveStencilMode := io.host.wdata(2, 0)
+      }
+      is(HostRegs.ROP_RESOLVE_DEPTH_BASE.U(16.W)) {
+        ropResolveDepthBase := io.host.wdata
+      }
+      is(HostRegs.ROP_RESOLVE_STENCIL_BASE.U(16.W)) {
+        ropResolveStencilBase := io.host.wdata
+      }
       is(HostRegs.ROP_START.U(16.W)) {
         when(io.host.wdata(0)) {
           ropStart := true.B
@@ -1689,6 +1712,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.clearColor0_1 := Mux(cpEnableSrc, 0.U, ropClearColor0_1)
   rop.io.cfg.clearColor0_2 := Mux(cpEnableSrc, 0.U, ropClearColor0_2)
   rop.io.cfg.clearColor0_3 := Mux(cpEnableSrc, 0.U, ropClearColor0_3)
+  // G6.5 depth/stencil resolve is host-MMIO only (the CP DRAW descriptor
+  // stays legacy RGBA8/D24).
+  rop.io.cfg.resolveDepthMode := Mux(cpEnableSrc, 0.U, ropResolveDepthMode)
+  rop.io.cfg.resolveStencilMode := Mux(cpEnableSrc, 0.U, ropResolveStencilMode)
+  rop.io.cfg.resolveDepthBase :=
+    Mux(cpEnableSrc, 0.U,
+        Cat(0.U((c.addrBits - 32).W), ropResolveDepthBase))
+  rop.io.cfg.resolveStencilBase :=
+    Mux(cpEnableSrc, 0.U,
+        Cat(0.U((c.addrBits - 32).W), ropResolveStencilBase))
   cp.io.rop.busy := rop.io.busy
   cp.io.rop.done := rop.io.done
   cp.io.rop.fault := rop.io.fault

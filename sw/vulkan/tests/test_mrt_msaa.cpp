@@ -615,12 +615,16 @@ bool run_combo(GfxContext& ctx, uint32_t samples, uint32_t color_count,
 }
 
 bool test_validation(GfxContext& ctx) {
-    // Multisampled non-RGBA8 colour images and render passes stay loud.
-    {
+    // G6.5c: non-RGBA8 colour MSAA images/passes are supported for RGB10A2,
+    // sRGB8_ALPHA8 and RGBA16 (attachment 0 only); other combinations stay
+    // loud (sampled/transfer MSAA usage, RGBA16 at a secondary target).
+    for (VkFormat f : {VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                       VK_FORMAT_R8G8B8A8_SRGB,
+                       VK_FORMAT_R16G16B16A16_UNORM}) {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ii.imageType = VK_IMAGE_TYPE_2D;
-        ii.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        ii.format = f;
         ii.extent = {8, 8, 1};
         ii.mipLevels = 1;
         ii.arrayLayers = 1;
@@ -628,9 +632,15 @@ bool test_validation(GfxContext& ctx) {
         ii.tiling = VK_IMAGE_TILING_LINEAR;
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         VkImage img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
+               "4x MSAA non-RGBA8 colour image accepted");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        img = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
-                   VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "4x MSAA RGB10A2 colour image rejected");
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "4x MSAA non-RGBA8 colour with transfer usage rejected");
         if (img) vkDestroyImage(ctx.device, img, nullptr);
     }
     {
@@ -661,12 +671,19 @@ bool test_validation(GfxContext& ctx) {
         rpi.pSubpasses = &sub;
         VkRenderPass rp = VK_NULL_HANDLE;
         EXPECT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp) ==
+                   VK_SUCCESS,
+               "MRT 4x MSAA render pass with RGB10A2 secondary target "
+               "accepted");
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        att[1].format = VK_FORMAT_R16G16B16A16_UNORM;
+        rp = VK_NULL_HANDLE;
+        EXPECT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp) ==
                    VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "MRT 4x MSAA render pass with non-RGBA8 target rejected");
+               "MRT 4x MSAA RGBA16 secondary target rejected");
         if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
     }
-    std::printf("mrt_msaa: validation: non-RGBA8 4x MSAA target rejected "
-                "loudly\n");
+    std::printf("mrt_msaa: validation: non-RGBA8 4x MSAA targets accepted; "
+                "RGBA16 secondary and MSAA transfer usage rejected\n");
     return true;
 }
 

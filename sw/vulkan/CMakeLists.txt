@@ -952,6 +952,18 @@ add_dependencies(test_msaa_stencil shader_depth_tri_vert
   shader_triangle_frag)
 add_test(NAME msaa_stencil_host COMMAND test_msaa_stencil)
 
+# G6.5c: non-RGBA8 MSAA colour formats, mixed-format MRT, depth/stencil
+# resolve attachments and dynamic depth resolve on bounded 8x4 targets.
+add_executable(test_msaa_breadth tests/test_msaa_breadth.cpp)
+target_include_directories(test_msaa_breadth PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_msaa_breadth PRIVATE vulkan_aurora)
+target_compile_definitions(test_msaa_breadth PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_msaa_breadth shader_depth_tri_vert
+  shader_triangle_frag shader_mrt_depth_frag)
+add_test(NAME msaa_breadth_host COMMAND test_msaa_breadth)
+
 add_executable(test_sample_shading tests/test_sample_shading.cpp)
 target_include_directories(test_sample_shading PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -1500,6 +1512,19 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(msaa_stencil_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.5c: non-RGBA8 MSAA colour targets (mixed-format MRT) and bounded
+  # depth/stencil resolve attachments byte-exact RefBackend vs RTL; skips
+  # (77) without AURORA_SIM.
+  add_test(NAME msaa_breadth_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_msaa_breadth_rtl.py"
+            "$<TARGET_FILE:test_msaa_breadth>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(msaa_breadth_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

@@ -133,6 +133,10 @@ class Job:
     sample_mask: int = 0xFF
     resolve_base: int = 0
     resolve_enable: bool = False
+    resolve_depth_mode: int = 0
+    resolve_stencil_mode: int = 0
+    resolve_depth_base: int = 0
+    resolve_stencil_base: int = 0
 
     def config(self) -> RopConfig:
         count = len(self.fragments) if self.frag_count < 0 else self.frag_count
@@ -176,6 +180,10 @@ class Job:
             sample_mask=self.sample_mask,
             resolve_base=self.resolve_base,
             resolve_enable=self.resolve_enable,
+            resolve_depth_mode=self.resolve_depth_mode,
+            resolve_stencil_mode=self.resolve_stencil_mode,
+            resolve_depth_base=self.resolve_depth_base,
+            resolve_stencil_base=self.resolve_stencil_base,
         )
 
 
@@ -924,6 +932,8 @@ def scenario_line(cfg: RopConfig) -> str:
         # Remaining tb_rop fields: resolveBase1..3, clearColor0_1..3, then
         # queryAddr (keep in sync with tb_rop.cpp parse_job).
         0, 0, 0, 0, 0, 0, int(cfg.query_addr),
+        cfg.resolve_depth_mode, cfg.resolve_stencil_mode,
+        cfg.resolve_depth_base, cfg.resolve_stencil_base,
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 

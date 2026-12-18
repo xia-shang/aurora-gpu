@@ -166,6 +166,14 @@ object HostRegs {
   // device address. ROP_QUERY_LAST is the count added by the last ROP job.
   val ROP_QUERY_ADDR = 0x0494      // RW result counter address (0 = off)
   val ROP_QUERY_LAST = 0x0498      // RO count added by the last ROP job
+  // G6.5 depth/stencil resolve extension: raw 1x u32 depth output base and
+  // 1x u8 stencil output base, plus 3-bit mode fields (0 none, 1 sample-zero,
+  // 2 average (depth only), 3 min, 4 max). These occupy the free tail of the
+  // ROP v2 window before the rasterizer scissor window at 0x0500.
+  val ROP_RESOLVE_DEPTH_MODE = 0x049c   // RW depth resolve mode (3 bits)
+  val ROP_RESOLVE_STENCIL_MODE = 0x04a0 // RW stencil resolve mode (3 bits)
+  val ROP_RESOLVE_DEPTH_BASE = 0x04a4   // RW 1x u32 raw-depth output base
+  val ROP_RESOLVE_STENCIL_BASE = 0x04a8 // RW 1x u8 stencil output base
   // G6.3 early-Z depth-test-only pass. The job reads the fragment records and
   // the depth attachment, compacts survivors in place, and writes the pass
   // count to ROP_EZ_COUNT_OUT (when non-zero). Counters are RO.

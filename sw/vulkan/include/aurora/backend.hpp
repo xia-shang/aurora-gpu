@@ -630,6 +630,13 @@ struct RopJob {
     // counter (0 = disabled). The final ROP job adds its passed-fragment (1x)
     // or passed-sample (4x/8x) count to the counter via a 64-bit RMW.
     uint64_t query_addr = 0;
+    // G6.5 depth/stencil resolve extension: mode 0 none, 1 sample-zero,
+    // 2 average (depth only), 3 min, 4 max. Outputs are separate 1x arrays:
+    // raw u32 depth per pixel and u8 stencil per pixel.
+    uint32_t resolve_depth_mode = 0;
+    uint32_t resolve_stencil_mode = 0;
+    uint64_t resolve_depth_base = 0;
+    uint64_t resolve_stencil_base = 0;
 };
 
 struct AuroraBackend {

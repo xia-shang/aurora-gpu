@@ -919,8 +919,8 @@ bool run_cmd_clear_case(GfxContext& ctx, uint32_t samples) {
 }
 
 bool test_validation(GfxContext& ctx) {
-    // 4x/8x D24S8 and D32S8 images are accepted; non-stencil or non-RGBA8
-    // MSAA formats keep failing loudly.
+    // 4x/8x D24S8, D32S8 and all four ROP v2 colour formats (RGBA8,
+    // RGB10A2, sRGB8_ALPHA8, RGBA16) are accepted as MSAA attachments.
     for (uint32_t samples : {4u, 8u}) {
         for (VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT,
                            VK_FORMAT_D32_SFLOAT_S8_UINT}) {
@@ -954,8 +954,26 @@ bool test_validation(GfxContext& ctx) {
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         VkImage img = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
-                   VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "4x non-RGBA8 MSAA colour image stays rejected");
+                   VK_SUCCESS,
+               "4x RGB10A2 MSAA colour image accepted");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        ii.format = VK_FORMAT_R16G16B16A16_UNORM;
+        img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
+               "4x RGBA16 MSAA colour image accepted");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        ii.format = VK_FORMAT_R8G8B8A8_SRGB;
+        img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
+               "4x sRGB8 MSAA colour image accepted");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        ii.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "4x MSAA colour with transfer usage rejected");
         if (img) vkDestroyImage(ctx.device, img, nullptr);
     }
     // Stencil pipeline with MSAA D24S8 is accepted; with D32_SFLOAT rejected.

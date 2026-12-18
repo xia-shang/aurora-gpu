@@ -4968,10 +4968,10 @@ bool test_mrt(GfxContext& ctx, const char* outdir) {
                    VK_SUCCESS,
                "MRT framebuffer rejects a missing colour attachment");
     }
-    // G6.12: MRT + 4x MSAA is supported for RGBA8 targets with a D32 depth
-    // attachment, but a non-RGBA8 multisampled colour target stays rejected
-    // loudly at render-pass creation (and image creation rejects the image
-    // itself). The full 2/4-target 4x/8x differential is test_mrt_msaa.
+    // G6.12/G6.5c: MRT + 4x MSAA supports mixed RGBA8/RGB10A2/sRGB8_ALPHA8
+    // targets (RGBA16 is attachment 0 only); a secondary RGBA16 target stays
+    // rejected loudly at render-pass creation. The full differential is
+    // covered by test_mrt_msaa and test_msaa_breadth.
     {
         VkAttachmentDescription att[2]{};
         for (int i = 0; i < 2; ++i) {
@@ -4999,9 +4999,15 @@ bool test_mrt(GfxContext& ctx, const char* outdir) {
         mri.subpassCount = 1;
         mri.pSubpasses = &msd;
         VkRenderPass mrp = VK_NULL_HANDLE;
+        EXPECT(vkCreateRenderPass(ctx.device, &mri, nullptr, &mrp) ==
+                   VK_SUCCESS,
+               "MRT 4x MSAA with a mixed RGB10A2 target is accepted");
+        if (mrp) vkDestroyRenderPass(ctx.device, mrp, nullptr);
+        att[1].format = VK_FORMAT_R16G16B16A16_UNORM;
+        mrp = VK_NULL_HANDLE;
         EXPECT(vkCreateRenderPass(ctx.device, &mri, nullptr, &mrp) !=
                    VK_SUCCESS,
-               "MRT 4x MSAA with a non-RGBA8 target is rejected loudly");
+               "MRT 4x MSAA with an RGBA16 secondary target is rejected");
         if (mrp) vkDestroyRenderPass(ctx.device, mrp, nullptr);
     }
 
@@ -5692,8 +5698,13 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
                "dynamic pipeline rejects stencil attachments loudly");
         EXPECT(try_pipeline({VK_FORMAT_A2B10G10R10_UNORM_PACK32},
                             VK_SAMPLE_COUNT_4_BIT, VK_FORMAT_D32_SFLOAT,
+                            VK_FORMAT_UNDEFINED) == VK_SUCCESS,
+               "dynamic pipeline accepts 4x MSAA RGB10A2 colour");
+        EXPECT(try_pipeline({VK_FORMAT_R8G8B8A8_UNORM,
+                             VK_FORMAT_R16G16B16A16_UNORM},
+                            VK_SAMPLE_COUNT_4_BIT, VK_FORMAT_D32_SFLOAT,
                             VK_FORMAT_UNDEFINED) != VK_SUCCESS,
-               "dynamic pipeline rejects 4x MSAA non-RGBA8 colour");
+               "dynamic pipeline rejects 4x MSAA RGBA16 secondary target");
         VkResult good = try_pipeline(
             {VK_FORMAT_R8G8B8A8_UNORM,
              VK_FORMAT_A2B10G10R10_UNORM_PACK32},
@@ -6058,8 +6069,8 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
         if (!submit(ctx)) return false;
     }
 
-    // 4x MSAA with non-RGBA8 colour is rejected at image creation as well as
-    // at pipeline creation.
+    // G6.5c: 4x MSAA RGB10A2 colour is accepted; multisampled transfer
+    // usage remains rejected loudly.
     {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -6072,8 +6083,13 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
         ii.tiling = VK_IMAGE_TILING_LINEAR;
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         VkImage bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad) == VK_SUCCESS,
+               "4x MSAA RGB10A2 image is accepted");
+        if (bad) vkDestroyImage(ctx.device, bad, nullptr);
+        ii.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        bad = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad) != VK_SUCCESS,
-               "4x MSAA RGB10A2 image is rejected loudly");
+               "4x MSAA RGB10A2 transfer image is rejected loudly");
         if (bad) vkDestroyImage(ctx.device, bad, nullptr);
     }
     std::printf("dynamic_rendering_mrt: negative validation matrix PASS\n");

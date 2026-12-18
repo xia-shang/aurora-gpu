@@ -1355,19 +1355,22 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
                        "the RTL ROP accepts 1..4 colour attachments");
     // G6.8/G6.9/G6.12: colour formats other than RGBA8 are 1x render
     // targets. RGBA16 stores two u32 words per pixel. At 4x/8x every active
-    // target is N interleaved RGBA8 samples. Every active attachment is
-    // mapped; the ROP script receives each base address and format.
-    const uint64_t color_bpp =
-        job_msaa ? 4u : (job.color_format == 3u ? 8u : 4u);
+    // target is N interleaved samples in its own format (4 bytes/sample, or
+    // 8 bytes/sample for RGBA16). Every active attachment is mapped; the ROP
+    // script receives each base address and format.
+    auto msaa_bpp = [&](uint32_t fmt) -> uint64_t {
+        return job_msaa ? (fmt == 3u ? 8u : 4u)
+                        : (fmt == 3u ? 8u : 4u);
+    };
+    const uint64_t color_bpp = msaa_bpp(job.color_format);
     uint64_t color_img1 = 0, color_img2 = 0, color_img3 = 0;
     if ((!clear || (job.clear_mask & 1u)) &&
         !map_address(rel, job.color_base, pixels * color_bpp * sample_count,
                      &color_img, &err))
         return failure(FaultCode::PageFault, "colour attachment: " + err);
     const uint64_t color_bpps[4] = {
-        color_bpp, job_msaa ? 4u : (job.color_format1 == 3u ? 8u : 4u),
-        job_msaa ? 4u : (job.color_format2 == 3u ? 8u : 4u),
-        job_msaa ? 4u : (job.color_format3 == 3u ? 8u : 4u)};
+        color_bpp, msaa_bpp(job.color_format1),
+        msaa_bpp(job.color_format2), msaa_bpp(job.color_format3)};
     const uint64_t color_bases[4] = {job.color_base, job.color_base1,
                                      job.color_base2, job.color_base3};
     uint64_t* color_imgs[4] = {&color_img, &color_img1, &color_img2,
@@ -1411,13 +1414,31 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
                                  &resolve_img3};
     if (job.resolve_enable) {
         for (uint32_t t = 0; t < job.color_count; ++t) {
-            if (!map_address(rel, resolve_bases[t], pixels * 4,
+            const uint64_t rbpp =
+                (t == 0 ? job.color_format
+                        : (t == 1 ? job.color_format1
+                                  : (t == 2 ? job.color_format2
+                                            : job.color_format3))) == 3u
+                    ? 8u
+                    : 4u;
+            if (!map_address(rel, resolve_bases[t], pixels * rbpp,
                              resolve_imgs[t], &err))
                 return failure(FaultCode::PageFault,
                                "resolve attachment " + std::to_string(t) +
                                    ": " + err);
         }
     }
+    uint64_t resolve_depth_img = 0, resolve_stencil_img = 0;
+    if ((job.resolve_depth_mode & 7u) != 0 &&
+        !map_address(rel, job.resolve_depth_base, pixels * 4,
+                     &resolve_depth_img, &err))
+        return failure(FaultCode::PageFault,
+                       "depth resolve output: " + err);
+    if ((job.resolve_stencil_mode & 7u) != 0 &&
+        !map_address(rel, job.resolve_stencil_base, pixels,
+                     &resolve_stencil_img, &err))
+        return failure(FaultCode::PageFault,
+                       "stencil resolve output: " + err);
 
     // The ROP has no completion status of its own and the harness exits with
     // the kernel STATUS; prime it with a one-word EXIT kernel.
@@ -1482,7 +1503,11 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         std::to_string(job.clear_color0_1) + " " +
         std::to_string(job.clear_color0_2) + " " +
         std::to_string(job.clear_color0_3) + " " +
-        hex64(job.query_addr != 0 ? query_img : 0) + "\n";
+        hex64(job.query_addr != 0 ? query_img : 0) + " " +
+        std::to_string(job.resolve_depth_mode & 7u) + " " +
+        std::to_string(job.resolve_stencil_mode & 7u) + " " +
+        hex64(resolve_depth_img) + " " +
+        hex64(resolve_stencil_img) + "\n";
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
