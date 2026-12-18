@@ -625,6 +625,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val laneTaps = RegInit(1.U(3.W))
   val laneAxisV = RegInit(false.B)
   val laneLayer = RegInit(0.U(16.W))
+  /** G6.6n: cube face/cube-base of the lane's selected face layer.  Every
+    * seamless tap stays on laneCubeBase + mappedFace (same cube array layer). */
+  val laneCubeFace = RegInit(0.U(3.W))
+  val laneCubeBase = RegInit(0.U(16.W))
+  /** Active mip level of the current pass (for per-face tap base selection). */
+  val curLevel = RegInit(0.U(4.W))
   /** Derived per-lane face-local Q16.16 S/T coordinates (0..65536). */
   val laneQu = RegInit(0.U(17.W))
   val laneQv = RegInit(0.U(17.W))
@@ -1056,6 +1062,110 @@ class TextureUnit(c: AuroraConfig) extends Module {
     capped
   }
 
+  /** G6.6n seamless cube tap mapping (normative contract shared with
+    * sw/vulkan/include/aurora/backend.hpp texture_cube_seamless_tap, emu.py
+    * and tmu_tb.cpp).  Maps an out-of-face integer tap on `face` to the
+    * adjacent face at the same cube corner/edge and reorients x/y.  Corner
+    * taps cross the X edge first, then the remaining out-of-range edge. */
+  def mapCubeTap(rawX: SInt, rawY: SInt, face: UInt, size: UInt):
+      (UInt, UInt, UInt) = {
+    val m = size - 1.U(32.W)
+    val rawXU = rawX.asUInt
+    val rawYU = rawY.asUInt
+    val xl = rawX < 0.S
+    val xh = rawX >= size.asSInt
+    val yl = rawY < 0.S
+    val yh = rawY >= size.asSInt
+    val xOut = xl || xh
+    val yOut = yl || yh
+    val mx = m - rawXU
+    val my = m - rawYU
+
+    val ef = WireDefault(face)
+    val ex = WireDefault(rawXU)
+    val ey = WireDefault(rawYU)
+    when(xOut && !yOut) {
+      when(face === 0.U) {
+        ef := Mux(xl, 4.U(3.W), 5.U(3.W))
+        ex := Mux(xl, m, 0.U(32.W)); ey := my
+      }.elsewhen(face === 1.U) {
+        ef := Mux(xl, 5.U(3.W), 4.U(3.W))
+        ex := Mux(xl, m, 0.U(32.W)); ey := my
+      }.elsewhen(face === 2.U) {
+        ef := Mux(xl, 1.U(3.W), 0.U(3.W))
+        ex := Mux(xl, rawYU, my); ey := 0.U(32.W)
+      }.elsewhen(face === 3.U) {
+        ef := Mux(xl, 1.U(3.W), 0.U(3.W))
+        ex := Mux(xl, my, rawYU); ey := m
+      }.elsewhen(face === 4.U) {
+        ef := Mux(xl, 1.U(3.W), 0.U(3.W))
+        ex := Mux(xl, m, 0.U(32.W)); ey := my
+      }.otherwise {
+        ef := Mux(xl, 0.U(3.W), 1.U(3.W))
+        ex := Mux(xl, m, 0.U(32.W)); ey := my
+      }
+    }
+
+    val yf = WireDefault(face)
+    val yx = WireDefault(rawXU)
+    val yy = WireDefault(rawYU)
+    when(!xOut && yOut) {
+      when(face === 0.U) {
+        yf := Mux(yl, 2.U(3.W), 3.U(3.W))
+        yx := m; yy := Mux(yl, mx, rawXU)
+      }.elsewhen(face === 1.U) {
+        yf := Mux(yl, 2.U(3.W), 3.U(3.W))
+        yx := 0.U(32.W); yy := Mux(yl, rawXU, mx)
+      }.elsewhen(face === 2.U) {
+        yf := Mux(yl, 5.U(3.W), 4.U(3.W))
+        yx := Mux(yl, mx, rawXU); yy := m
+      }.elsewhen(face === 3.U) {
+        yf := Mux(yl, 4.U(3.W), 5.U(3.W))
+        yx := Mux(yl, rawXU, mx); yy := 0.U(32.W)
+      }.elsewhen(face === 4.U) {
+        yf := Mux(yl, 3.U(3.W), 2.U(3.W))
+        yx := rawXU; yy := Mux(yl, 0.U(32.W), m)
+      }.otherwise {
+        yf := Mux(yl, 3.U(3.W), 2.U(3.W))
+        yx := mx; yy := Mux(yl, m, 0.U(32.W))
+      }
+    }
+
+    val same = xl === yl
+    val cf = WireDefault(face)
+    val cx = WireDefault(rawXU)
+    val cy = WireDefault(rawYU)
+    when(xOut && yOut) {
+      when(face === 0.U) {
+        cf := Mux(yl, 2.U(3.W), 3.U(3.W))
+        cx := m; cy := Mux(same, m, 0.U(32.W))
+      }.elsewhen(face === 1.U) {
+        cf := Mux(yl, 2.U(3.W), 3.U(3.W))
+        cx := 0.U(32.W); cy := Mux(same, 0.U(32.W), m)
+      }.elsewhen(face === 2.U) {
+        cf := Mux(yl, 5.U(3.W), 4.U(3.W))
+        cx := Mux(same, m, 0.U(32.W)); cy := m
+      }.elsewhen(face === 3.U) {
+        cf := Mux(yl, 4.U(3.W), 5.U(3.W))
+        cx := Mux(same, 0.U(32.W), m); cy := 0.U(32.W)
+      }.elsewhen(face === 4.U) {
+        cf := Mux(yl, 3.U(3.W), 2.U(3.W))
+        cx := Mux(xl, 0.U(32.W), m); cy := Mux(yl, 0.U(32.W), m)
+      }.otherwise {
+        cf := Mux(yl, 3.U(3.W), 2.U(3.W))
+        cx := Mux(xl, m, 0.U(32.W)); cy := Mux(yl, m, 0.U(32.W))
+      }
+    }
+
+    val outF = Mux(xOut && yOut, cf,
+      Mux(xOut, ef, Mux(yOut, yf, face)))
+    val outX = Mux(xOut && yOut, cx,
+      Mux(xOut, ex, Mux(yOut, yx, rawXU)))
+    val outY = Mux(xOut && yOut, cy,
+      Mux(xOut, ey, Mux(yOut, yy, rawYU)))
+    (outF, outX, outY)
+  }
+
   // ---------------------------------------------------------------------
   // Main state machine
   // ---------------------------------------------------------------------
@@ -1204,18 +1314,38 @@ class TextureUnit(c: AuroraConfig) extends Module {
         val fy0 = fys >> 16
         val fty = fys(15, 0)
         val ny = fysA >> 16
+        // Cube filtered taps keep the unclamped signed integer index so the
+        // seamless mapper can cross face edges; single-tap nearest keeps the
+        // face-local edge clamp.
+        val cubeRaw = texCube && (!nearest || taps =/= 1.U)
         when(nearest) {
-          tapX(s) := clampIndex(nx, w)
-          tapY(s) := clampIndex(ny, h)
+          when(cubeRaw) {
+            tapX(s) := nx.asUInt(31, 0)
+            tapY(s) := ny.asUInt(31, 0)
+          }.otherwise {
+            tapX(s) := clampIndex(nx, w)
+            tapY(s) := clampIndex(ny, h)
+          }
         }.otherwise {
-          tapX(4 * s + 0) := clampIndex(fx0, w)
-          tapX(4 * s + 1) := clampIndex(fx0 + 1.S, w)
-          tapX(4 * s + 2) := clampIndex(fx0, w)
-          tapX(4 * s + 3) := clampIndex(fx0 + 1.S, w)
-          tapY(4 * s + 0) := clampIndex(fy0, h)
-          tapY(4 * s + 1) := clampIndex(fy0, h)
-          tapY(4 * s + 2) := clampIndex(fy0 + 1.S, h)
-          tapY(4 * s + 3) := clampIndex(fy0 + 1.S, h)
+          when(texCube) {
+            tapX(4 * s + 0) := fx0.asUInt(31, 0)
+            tapX(4 * s + 1) := (fx0 + 1.S).asUInt(31, 0)
+            tapX(4 * s + 2) := fx0.asUInt(31, 0)
+            tapX(4 * s + 3) := (fx0 + 1.S).asUInt(31, 0)
+            tapY(4 * s + 0) := fy0.asUInt(31, 0)
+            tapY(4 * s + 1) := fy0.asUInt(31, 0)
+            tapY(4 * s + 2) := (fy0 + 1.S).asUInt(31, 0)
+            tapY(4 * s + 3) := (fy0 + 1.S).asUInt(31, 0)
+          }.otherwise {
+            tapX(4 * s + 0) := clampIndex(fx0, w)
+            tapX(4 * s + 1) := clampIndex(fx0 + 1.S, w)
+            tapX(4 * s + 2) := clampIndex(fx0, w)
+            tapX(4 * s + 3) := clampIndex(fx0 + 1.S, w)
+            tapY(4 * s + 0) := clampIndex(fy0, h)
+            tapY(4 * s + 1) := clampIndex(fy0, h)
+            tapY(4 * s + 2) := clampIndex(fy0 + 1.S, h)
+            tapY(4 * s + 3) := clampIndex(fy0 + 1.S, h)
+          }
           tapTx(s) := ftx
           tapTy(s) := fty
         }
@@ -1393,6 +1523,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
     (b, l)
   }
 
+  val rawTapX = tapX(tapIdx)
+  val rawTapY = tapY(tapIdx)
+  val (tapMapFace, tapMapX, tapMapY) =
+    mapCubeTap(rawTapX.asSInt, rawTapY.asSInt, laneCubeFace, curW)
+  val curTapX = Mux(texCube, tapMapX, rawTapX)
+  val curTapY = Mux(texCube, tapMapY, rawTapY)
+  val curTapZ = tapZ(tapIdx)
+  val curTapLayer = laneCubeBase + tapMapFace.pad(16)
+  val curTapBase = Mux(texCube, mipBaseFor(curLevel, curTapLayer), curBase)
+
   def texelAddress(x: UInt, y: UInt, z: UInt): UInt = {
     val (bx, lx) = blockCoord(x, isY = false)
     val (by, ly) = blockCoord(y, isY = true)
@@ -1401,14 +1541,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
       (bx.pad(32) * texBlockBytes.pad(32))(31, 0),
       (x.pad(32) * texBpp.pad(32))(31, 0))
     val zOff = Mux(texVolume, z.pad(64) * curSlice, 0.U(64.W))
-    val wide = curBase.pad(64) + zOff + row.pad(64) * curPitch.pad(64) +
+    val wide = curTapBase.pad(64) + zOff + row.pad(64) * curPitch.pad(64) +
       col.pad(64)
     wide(addrBits - 1, 0)
   }
 
-  val curTapX = tapX(tapIdx)
-  val curTapY = tapY(tapIdx)
-  val curTapZ = tapZ(tapIdx)
   val curTapAddr = texelAddress(curTapX, curTapY, curTapZ)
   val curBlockXbd = blockCoord(curTapX, isY = false)
   val curBlockYbd = blockCoord(curTapY, isY = true)
@@ -1589,6 +1726,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         flags(31) || (!volume && flags(30, 28) =/= 0.U) ||
         flags(3, 2) > 2.U ||
         flags(22, 19) > flags(26, 23) ||
+        (cube && width =/= height) ||
         (cube && reqReg.tld) || (cube && flags(6) && reqReg.grad)
       texBase := base
       texWidth := width
@@ -1685,9 +1823,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
         laneTaps := effTaps
         laneAxisV := effAxisV
         laneLayer := rawLayerSel
+        laneCubeFace := cubeFace
+        laneCubeBase := Mux(texCube,
+          rawLayerSel - cubeFace.pad(16), rawLayerSel)
         tapIdx := 0.U
         passIdx := 0.U
         when(reqReg.tld) {
+          curLevel := 0.U
           curBase := mipBaseFor(0.U, rawLayerSel)
           curW := texWidth
           curH := texHeight
@@ -1709,6 +1851,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           laneQu := startQu
           laneQv := startQv
           laneQw := startQw
+          curLevel := selA
           curBase := mipBaseFor(selA, rawLayerSel)
           curW := mipW(selA)
           curH := mipH(selA)
@@ -1844,6 +1987,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         tapIdx := 0.U
         tapCount := Mux(texVolume && texFilter, 8.U(5.W),
           4.U(5.W) * laneTaps)
+        curLevel := mipHi
         curBase := mipBaseFor(mipHi, laneLayer)
         curW := mipW(mipHi)
         curH := mipH(mipHi)
