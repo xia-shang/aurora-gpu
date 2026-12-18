@@ -267,6 +267,59 @@ def array_layer_stride(width: int, height: int, pitch: int, mips: int,
     return total
 
 
+VOLUME_TEX = 0x3000
+VOLUME_INT = 0x4000
+VOLUME_SHADOW = 0x4400
+VOLUME_DEPTH_PITCH = {12: 4, 13: 8, 14: 8, 15: 16}
+
+
+def fill_volume_color(image: bytearray) -> None:
+    """8x8x4 RGBA8 volume, 3 mips (depths 4,2,1), tightly packed slices."""
+    levels = [(8, 8, 4, 32), (4, 4, 2, 16), (2, 2, 1, 8)]
+    off = 0
+    for mip, (w, h, d, pitch) in enumerate(levels):
+        for z in range(d):
+            for y in range(h):
+                for x in range(w):
+                    put_rgba(image, VOLUME_TEX + off + z * pitch * h, pitch,
+                             x, y,
+                             15 + z * 53 + mip * 17 + x * 7 + y * 3,
+                             210 - z * 29 - mip * 9 - x * 5 + y * 11,
+                             40 + z * 19 + mip * 23 + x * 13 + y * 2,
+                             255 - z * 25 - mip * 10)
+        off += pitch * h * d
+
+
+def fill_volume_int(image: bytearray) -> None:
+    for z in range(3):
+        lb = VOLUME_INT + z * 64
+        for y in range(4):
+            for x in range(4):
+                put_rgba(image, lb, 16, x, y,
+                         10 + z * 70 + x * 11,
+                         200 - z * 40 - y * 9,
+                         30 + x * 30 + z * 5,
+                         250 - z * 20 - y * 3)
+
+
+def fill_volume_shadow(image: bytearray) -> None:
+    for z in range(2):
+        lb = VOLUME_SHADOW + z * 16
+        for y in range(4):
+            for x in range(4):
+                image[lb + y * 4 + x] = (
+                    (10 + x * 40 + y * 80) if z == 0 else
+                    (230 - x * 40 - y * 80)) & 0xFF
+
+
+def set_volume_w(image: bytearray, vals) -> None:
+    vals = list(vals)
+    while len(vals) < 32:
+        vals = vals * 2
+    for i in range(32):
+        struct.pack_into("<I", image, LAYER_F + i * 4, f32_bits(vals[i]))
+
+
 def build_array_data():
     prog = assembler.assemble_file(ARRAY_SRC)
     image = bytearray(prog.image())
@@ -1756,6 +1809,138 @@ def main() -> int:
                                        "tex_array_bad_cmp_layer.dump")
     faults += 1
     print(f"info: array differential cycles={array_cycles}")
+
+    # ------------------------------------------------------------------
+    # G6.6l: bounded 3D/volume differential (flag bit 28, depth in the high
+    # 16 bits of MIP_COUNT, W in ra+7, W address mode in flags bits 29..30).
+    # The same raw kernels are reused: ra+7 carries W/z instead of a layer.
+    # ------------------------------------------------------------------
+    vimage = bytearray(aimage)
+    fill_volume_color(vimage)
+    fill_volume_int(vimage)
+    fill_volume_shadow(vimage)
+    volume_cases = [
+        ("volume rgba8 nearest slices",
+         dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (15 << 23))),
+        ("volume rgba8 trilinear U/V/W",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (15 << 23))),
+        ("volume rgba8 trilinear mip depth halving",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | 2 | (15 << 23))),
+        ("volume rgba8 W repeat",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (1 << 29) | (15 << 23))),
+        ("volume rgba8 W mirror",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (2 << 29) | (15 << 23))),
+        ("volume rgba8 W border white",
+         dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (3 << 29) | (2 << 2) | (15 << 23))),
+    ]
+    w_clamp = [0.0, 0.24, 0.25, 0.49, 0.51, 0.75, 0.99, 1.0,
+               0.13, 0.37, 0.61, 0.84, 0.22, 0.48, 0.71, 0.93]
+    w_wrap = [-0.25, 1.25, 0.5, 2.75, -1.75, 3.5, 0.125, 1.875,
+              0.33, 0.66, 0.17, 0.83, 1.4, -0.6, 2.2, 0.9]
+    w_border = [-0.2, 1.2, 0.4, 0.6, -0.2, 1.2, 0.4, 0.6,
+                0.1, 0.9, 1.05, -0.05, 0.5, 0.5, 0.25, 0.75]
+    volume_cycles = 0
+    for cname, desc in volume_cases:
+        image = bytearray(vimage)
+        bank = bytearray(abank)
+        ww = (desc["flags"] >> 29) & 3
+        if ww == 1 or ww == 2:
+            set_volume_w(image, w_wrap)
+        elif ww == 3:
+            set_volume_w(image, w_border)
+        else:
+            set_volume_w(image, w_clamp)
+        put_desc(image, bank, **desc)
+        volume_cycles += diff_array_case(cname, aprog, image, bank)
+        positive += 1
+
+    # Integer volume (RGBA8_UINT) nearest TEX + TLD z fetch.
+    vint_desc = dict(filt=0, wu=0, wv=0, width=4, height=4, pitch=16,
+                     fmt=2, mip_count=1, layer_count=3, base=VOLUME_INT,
+                     flags=1 << 28)
+    image = bytearray(bprog.image())
+    if len(image) < len(vimage):
+        image.extend(b"\0" * (len(vimage) - len(image)))
+    image[0x1000:] = vimage[0x1000:]
+    set_volume_w(image, w_clamp)
+    for i in range(32):
+        struct.pack_into("<ii", image, XY_ADDR + i * 8, i % 4, (i // 4) % 4)
+        struct.pack_into("<i", image, LAYER_I + i * 4, i % 3)
+    bank = bytearray(bbank)
+    put_desc(image, bank, **vint_desc)
+    volume_cycles += diff_array_case("volume RGBA8_UINT nearest/tld", bprog,
+                                     image, bank)
+    positive += 1
+
+    # 3D shadow compare (R8 volume, nearest + trilinear PCF).
+    for filt, label in ((0, "nearest"), (1, "linear")):
+        image = bytearray(dprog.image())
+        if len(image) < len(vimage):
+            image.extend(b"\0" * (len(vimage) - len(image)))
+        image[0x1000:] = vimage[0x1000:]
+        set_volume_w(image, w_clamp)
+        bank = bytearray(dbank)
+        put_desc(image, bank, filt=filt, wu=0, wv=0, width=4, height=4,
+                 pitch=4, fmt=12, mip_count=1, layer_count=2,
+                 base=VOLUME_SHADOW,
+                 flags=(1 << 28) | (1 << 6) | (3 << 16))
+        volume_cycles += diff_array_case("volume R8 compare " + label, dprog,
+                                         image, bank)
+        positive += 1
+
+    # Volume descriptor validation and deterministic z faults.
+    vbase = dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
+                 fmt=0, mip_count=1, layer_count=4, base=VOLUME_TEX,
+                 flags=1 << 28)
+    for label, over in [
+        ("volume depth 0 faults code 1", dict(layer_count=0)),
+        ("volume depth 257 faults code 1", dict(layer_count=257)),
+        ("volume compressed format faults code 1", dict(fmt=4)),
+        ("volume anisotropy faults code 1", dict(flags=(1 << 28) | (1 << 4))),
+        ("volume arrayed flag faults code 1",
+         dict(flags=(1 << 28) | (1 << 7))),
+        ("volume cube flag faults code 1", dict(flags=(1 << 28) | (1 << 27))),
+        ("volume reserved W bits on 2D faults code 1",
+         dict(flags=(1 << 29))),
+    ]:
+        image = bytearray(vimage)
+        bank = bytearray(abank)
+        desc = dict(vbase)
+        desc.update(over)
+        put_desc(image, bank, **desc)
+        volume_cycles += expect_array_fault(label, aprog, image, bank, 1,
+                                            "tex_volume_bad_desc.dump")
+        faults += 1
+    for label, zbits in [("volume TLD z 4 of 4 faults code 3", 4),
+                         ("volume TLD z -1 faults code 3", 0xFFFFFFFF)]:
+        image = bytearray(bprog.image())
+        if len(image) < len(vimage):
+            image.extend(b"\0" * (len(vimage) - len(image)))
+        image[0x1000:] = vimage[0x1000:]
+        set_volume_w(image, w_clamp)
+        struct.pack_into("<i", image, XY_ADDR, 1)
+        struct.pack_into("<i", image, XY_ADDR + 4, 2)
+        struct.pack_into("<I", image, LAYER_I, zbits & 0xFFFFFFFF)
+        bank = bytearray(bbank)
+        put_desc(image, bank, filt=0, wu=0, wv=0, width=8, height=8,
+                 pitch=32, fmt=0, mip_count=1, layer_count=4,
+                 base=VOLUME_TEX, flags=1 << 28)
+        volume_cycles += expect_array_fault(label, bprog, image, bank, 3,
+                                            "tex_volume_bad_z.dump")
+        faults += 1
+    print(f"info: volume differential cycles={volume_cycles}")
 
     # ------------------------------------------------------------------
     # G6.6k: bounded cube / cube-array differential.  Directions cover all
