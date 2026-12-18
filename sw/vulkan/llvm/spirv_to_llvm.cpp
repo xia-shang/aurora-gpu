@@ -427,6 +427,7 @@ struct Emitted {
     bool sampled_int = false;
     bool sampled_signed = false;
     bool sampled_arrayed = false;
+    bool sampled_cube = false;
     uint32_t tex_desc = 0;
     // Opaque storage-image handle (`layout(rgba8) uniform image2D`): the
     // constant-bank byte offset of the storage-image descriptor.
@@ -1276,14 +1277,17 @@ private:
                         break;
                     }
                     const Type* sample_img = nullptr;
+                    auto sampled_dim_ok = [](const Type* im) {
+                        return im->image_dim == 1 || im->image_dim == 3;
+                    };
                     if (pt->kind == Type::Image) {
                         sample_img = pt;
-                        if (pt->image_dim != 1 || pt->image_depth > 1 ||
+                        if (!sampled_dim_ok(pt) || pt->image_depth > 1 ||
                             pt->image_arrayed > 1 || pt->image_ms != 0 ||
                             pt->image_sampled != 1)
                             return fail(error,
                                         "image '" + label +
-                                            "' is outside the sampled 2D "
+                                            "' is outside the sampled 2D/cube "
                                             "subset");
                     } else {
                         const Type* it = type_of(pt->elem);
@@ -1292,12 +1296,12 @@ private:
                                         "sampled image '" + label +
                                             "' has a bad image type");
                         sample_img = it;
-                        if (it->image_dim != 1 || it->image_depth > 1 ||
+                        if (!sampled_dim_ok(it) || it->image_depth > 1 ||
                             it->image_arrayed > 1 || it->image_ms != 0 ||
                             it->image_sampled != 1)
                             return fail(error,
                                         "sampled image '" + label +
-                                            "' is outside the sampled 2D "
+                                            "' is outside the sampled 2D/cube "
                                             "subset");
                     }
                     bool sampled_int = false, sampled_signed = false;
@@ -1469,6 +1473,7 @@ private:
             aurora::BindingSlot::Kind kind;
             aurora::BindingSlot::SampledType sampled;
             bool sampled_arrayed = false;
+            bool sampled_cube = false;
             uint32_t count;
         };
         std::vector<D> descs;
@@ -1478,6 +1483,7 @@ private:
             aurora::BindingSlot::SampledType sampled =
                 aurora::BindingSlot::SampledType::Float;
             bool sampled_arrayed = false;
+            bool sampled_cube = false;
             if (v.storage == StorageUniformConstant) {
                 const Type* vt = type_of(v.type);
                 const Type* pt =
@@ -1499,6 +1505,7 @@ private:
                                            error))
                         return false;
                     sampled_arrayed = it && it->image_arrayed != 0;
+                    sampled_cube = it && it->image_dim == 3;
                     sampled = !is_int
                                   ? aurora::BindingSlot::SampledType::Float
                                   : (is_signed
@@ -1541,6 +1548,7 @@ private:
                                 "sampled image '" + v.name + "'", error))
                             return false;
                         sampled_arrayed = pt->image_arrayed != 0;
+                        sampled_cube = pt->image_dim == 3;
                         sampled =
                             !is_int
                                 ? aurora::BindingSlot::SampledType::Float
@@ -1603,7 +1611,8 @@ private:
                 return fail(error, "descriptor variable '" + v.name +
                                        "' is missing DescriptorSet/Binding");
             descs.push_back({dit->second.set, dit->second.binding, kv.first,
-                             kind, sampled, sampled_arrayed, count});
+                             kind, sampled, sampled_arrayed, sampled_cube,
+                             count});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
             if (a.set != b.set) return a.set < b.set;
@@ -1616,6 +1625,7 @@ private:
             slot.kind = descs[i].kind;
             slot.sampled = descs[i].sampled;
             slot.sampled_arrayed = descs[i].sampled_arrayed;
+            slot.sampled_cube = descs[i].sampled_cube;
             slot.count = descs[i].count;
             if (!opts_.binding_offsets.empty()) {
                 auto it = opts_.binding_offsets.find({slot.set, slot.binding});
@@ -2137,14 +2147,26 @@ private:
                  "declare float @aurora.texture_sample(i32, float, float, i32)",
                  "declare float @aurora.texture_sample_array"
                  "(i32, float, float, float, i32)",
+                 "declare float @aurora.texture_sample_cube"
+                 "(i32, float, float, float, i32)",
+                 "declare float @aurora.texture_sample_cube_array"
+                 "(i32, float, float, float, float, i32)",
                  "declare float @aurora.texture_sample_grad"
                  "(i32, float, float, float, float, float, float, i32)",
                  "declare float @aurora.texture_sample_grad_array"
                  "(i32, float, float, float, float, float, float, float, i32)",
+                 "declare float @aurora.texture_sample_grad_cube"
+                 "(i32, float, float, float, float, float, float, float, i32)",
+                 "declare float @aurora.texture_sample_grad_cube_array"
+                 "(i32, float, float, float, float, float, float, float, float, i32)",
                  "declare float @aurora.texture_sample_dref"
                  "(i32, float, float, float)",
                  "declare float @aurora.texture_sample_dref_array"
                  "(i32, float, float, float, float)",
+                 "declare float @aurora.texture_sample_dref_cube"
+                 "(i32, float, float, float, float)",
+                 "declare float @aurora.texture_sample_dref_cube_array"
+                 "(i32, float, float, float, float, float)",
                  "declare float @aurora.texture_sample_dref_grad"
                  "(i32, float, float, float, float, float, float, float)",
                  "declare float @aurora.texture_sample_dref_grad_array"
@@ -2156,6 +2178,10 @@ private:
                  "(i32, float, float, i32)",
                  "declare i32 @aurora.texture_sample_i32_array"
                  "(i32, float, float, float, i32)",
+                 "declare i32 @aurora.texture_sample_i32_cube"
+                 "(i32, float, float, float, i32)",
+                 "declare i32 @aurora.texture_sample_i32_cube_array"
+                 "(i32, float, float, float, float, i32)",
                  "declare i32 @aurora.texture_fetch_i32(i32, i32, i32, i32)",
                  "declare i32 @aurora.texture_fetch_i32_array"
                  "(i32, i32, i32, i32, i32)",
@@ -3106,6 +3132,7 @@ private:
             e.sampled_int = sampled_int;
             e.sampled_signed = sampled_signed;
             e.sampled_arrayed = img && img->image_arrayed != 0;
+            e.sampled_cube = img && img->image_dim == 3;
             e.tex_desc = p.tex_desc;
             e.uniform = true;
             values_[result_id] = e;
@@ -4617,11 +4644,14 @@ private:
                             "gradients, offsets) are not supported");
         }
         const bool arrayed = image.sampled_arrayed;
-        if (!coord.is_vector() ||
-            coord.count() < (arrayed ? 3u : 2u))
+        const bool cube = image.sampled_cube;
+        const uint32_t coord_min = (cube ? 3u : 2u) + (arrayed ? 1u : 0u);
+        if (!coord.is_vector() || coord.count() < coord_min)
             return fail(error,
                         std::string(what) + " coordinate must be a " +
-                            (arrayed ? "vec3 (u, v, layer)" : "vec2"));
+                            (cube ? (arrayed ? "vec4 (x, y, z, layer)"
+                                             : "vec3 (x, y, z)")
+                                  : (arrayed ? "vec3 (u, v, layer)" : "vec2")));
         // Integer formats have no filtering or mip LODs: implicit-LOD
         // sampling (TEX.GRAD) is rejected loudly instead of silently
         // returning floats or picking a mip level.
@@ -4634,6 +4664,9 @@ private:
         // They come from the fragment derivative staging area, so the sampled
         // coordinate must trace back to a smooth/noperspective fragment input
         // (directly or through add/sub/mul/negate and vector composition).
+        // G6.6k: cube implicit sampling uses the bounded TMU contract over the
+        // derivatives of the x/y direction components (z derivatives are not
+        // part of the bounded AISA operand block).
         std::string gxu, gxv, gyu, gyv;
         if (!explicit_lod) {
             const bool ok_grad =
@@ -4654,54 +4687,86 @@ private:
         const bool int_result = image.sampled_int;
         out.ty = int_result ? "i32" : "float";
         out.uniform = false;
+        const std::string desc = std::to_string(image.tex_desc);
+        const std::string cx = coord.comp(0).text;
+        const std::string cy = coord.comp(1).text;
+        const std::string cz = cube ? coord.comp(2).text : std::string();
+        const std::string layer =
+            arrayed ? coord.comp(cube ? 3u : 2u).text : std::string();
         for (uint32_t c = 0; c < 4; ++c) {
             Emitted ce;
             ce.ty = out.ty;
             ce.uniform = false;
+            const std::string ci = std::to_string(c);
             if (int_result) {
+                if (cube) {
+                    ce.text = tmp_expr(
+                        arrayed
+                            ? "call i32 @aurora.texture_sample_i32_cube_array"
+                              "(i32 " + desc + ", float " + cx + ", float " +
+                                  cy + ", float " + cz + ", float " + layer +
+                                  ", i32 " + ci + ")"
+                            : "call i32 @aurora.texture_sample_i32_cube"
+                              "(i32 " + desc + ", float " + cx + ", float " +
+                                  cy + ", float " + cz + ", i32 " + ci + ")");
+                } else {
+                    ce.text = tmp_expr(
+                        arrayed
+                            ? "call i32 @aurora.texture_sample_i32_array(i32 " +
+                                  desc + ", float " + cx + ", float " + cy +
+                                  ", float " + layer + ", i32 " + ci + ")"
+                            : "call i32 @aurora.texture_sample_i32(i32 " +
+                                  desc + ", float " + cx + ", float " + cy +
+                                  ", i32 " + ci + ")");
+                }
+            } else if (cube) {
                 ce.text = tmp_expr(
-                    arrayed
-                        ? "call i32 @aurora.texture_sample_i32_array(i32 " +
-                              std::to_string(image.tex_desc) + ", float " +
-                              coord.comp(0).text + ", float " +
-                              coord.comp(1).text + ", float " +
-                              coord.comp(2).text + ", i32 " +
-                              std::to_string(c) + ")"
-                        : "call i32 @aurora.texture_sample_i32(i32 " +
-                              std::to_string(image.tex_desc) + ", float " +
-                              coord.comp(0).text + ", float " +
-                              coord.comp(1).text + ", i32 " +
-                              std::to_string(c) + ")");
+                    explicit_lod
+                        ? (arrayed
+                               ? "call float @aurora.texture_sample_cube_array"
+                                 "(i32 " + desc + ", float " + cx +
+                                     ", float " + cy + ", float " + cz +
+                                     ", float " + layer + ", i32 " + ci + ")"
+                               : "call float @aurora.texture_sample_cube"
+                                 "(i32 " + desc + ", float " + cx +
+                                     ", float " + cy + ", float " + cz +
+                                     ", i32 " + ci + ")")
+                        : (arrayed
+                               ? "call float "
+                                 "@aurora.texture_sample_grad_cube_array(i32 " +
+                                     desc + ", float " + cx + ", float " + cy +
+                                     ", float " + cz + ", float " + layer +
+                                     ", float " + gxu + ", float " + gxv +
+                                     ", float " + gyu + ", float " + gyv +
+                                     ", i32 " + ci + ")"
+                               : "call float "
+                                 "@aurora.texture_sample_grad_cube(i32 " +
+                                     desc + ", float " + cx + ", float " + cy +
+                                     ", float " + cz + ", float " + gxu +
+                                     ", float " + gxv + ", float " + gyu +
+                                     ", float " + gyv + ", i32 " + ci + ")"));
             } else if (arrayed) {
-                const std::string layer = coord.comp(2).text;
                 ce.text = tmp_expr(
                     explicit_lod
                         ? "call float @aurora.texture_sample_array(i32 " +
-                              std::to_string(image.tex_desc) + ", float " +
-                              coord.comp(0).text + ", float " +
-                              coord.comp(1).text + ", float " + layer +
-                              ", i32 " + std::to_string(c) + ")"
+                              desc + ", float " + cx + ", float " + cy +
+                              ", float " + layer + ", i32 " + ci + ")"
                         : "call float @aurora.texture_sample_grad_array(i32 " +
-                              std::to_string(image.tex_desc) + ", float " +
-                              coord.comp(0).text + ", float " +
-                              coord.comp(1).text + ", float " + layer +
-                              ", float " + gxu + ", float " + gxv +
-                              ", float " + gyu + ", float " + gyv +
-                              ", i32 " + std::to_string(c) + ")");
+                              desc + ", float " + cx + ", float " + cy +
+                              ", float " + layer + ", float " + gxu +
+                              ", float " + gxv + ", float " + gyu +
+                              ", float " + gyv + ", i32 " + ci + ")");
             } else {
                 ce.text = tmp_expr(
                     explicit_lod
-                        ? "call float @aurora.texture_sample(i32 " +
-                              std::to_string(image.tex_desc) + ", float " +
-                              coord.comp(0).text + ", float " +
-                              coord.comp(1).text + ", i32 " + std::to_string(c) +
-                              ")"
+                        ? "call float @aurora.texture_sample(i32 " + desc +
+                              ", float " + cx + ", float " + cy + ", i32 " +
+                              ci + ")"
                         : "call float @aurora.texture_sample_grad(i32 " +
-                              std::to_string(image.tex_desc) + ", float " +
-                              coord.comp(0).text + ", float " +
-                              coord.comp(1).text + ", float " + gxu +
-                              ", float " + gxv + ", float " + gyu + ", float " +
-                              gyv + ", i32 " + std::to_string(c) + ")");
+                              desc + ", float " + cx + ", float " + cy +
+                              ", float " + gxu + ", float " + gxv +
+                              ", float " + gyu + ", float " + gyv +
+                              ", i32 " + ci + ")");
             }
             out.comps.push_back(ce);
         }
@@ -4734,15 +4799,23 @@ private:
                                    " requires a float sampled image "
                                    "(sampler2DShadow)");
         const bool arrayed = image.sampled_arrayed;
-        if (!coord.is_vector() ||
-            coord.count() < (arrayed ? 3u : 2u))
+        const bool cube = image.sampled_cube;
+        const uint32_t coord_min = (cube ? 3u : 2u) + (arrayed ? 1u : 0u);
+        if (!coord.is_vector() || coord.count() < coord_min)
             return fail(error, std::string(what) +
                                    " coordinate must be a " +
-                                   (arrayed ? "vec3/vec4 (u, v, layer...)"
-                                            : "vec2"));
+                                   (cube ? (arrayed ? "vec4 (x, y, z, layer)"
+                                                    : "vec3 (x, y, z)")
+                                         : (arrayed
+                                                ? "vec3/vec4 (u, v, layer...)"
+                                                : "vec2")));
         if (dref.ty != "float")
             return fail(error, std::string(what) +
                                    " reference must be a float");
+        if (cube && !explicit_lod)
+            return fail(error,
+                        "implicit-LOD cube shadow sampling is not supported; "
+                        "cube shadow supports explicit Lod 0 only");
         if (explicit_lod) {
             if (ins.args.size() < 7 || ins.args[5] != 2) {
                 *error = std::string(what) +
@@ -4764,17 +4837,34 @@ private:
         out.ty = "float";
         out.uniform = false;
         if (explicit_lod) {
-            out.text = tmp_expr(
-                arrayed
-                    ? "call float @aurora.texture_sample_dref_array(i32 " +
-                          std::to_string(image.tex_desc) + ", float " +
-                          coord.comp(0).text + ", float " +
-                          coord.comp(1).text + ", float " +
-                          coord.comp(2).text + ", float " + dref.text + ")"
-                    : "call float @aurora.texture_sample_dref(i32 " +
-                          std::to_string(image.tex_desc) + ", float " +
-                          coord.comp(0).text + ", float " +
-                          coord.comp(1).text + ", float " + dref.text + ")");
+            if (cube) {
+                const std::string desc = std::to_string(image.tex_desc);
+                const std::string cx = coord.comp(0).text;
+                const std::string cy = coord.comp(1).text;
+                const std::string cz = coord.comp(2).text;
+                out.text = tmp_expr(
+                    arrayed
+                        ? "call float @aurora.texture_sample_dref_cube_array("
+                          "i32 " + desc + ", float " + cx + ", float " + cy +
+                              ", float " + cz + ", float " + coord.comp(3).text +
+                              ", float " + dref.text + ")"
+                        : "call float @aurora.texture_sample_dref_cube("
+                          "i32 " + desc + ", float " + cx + ", float " + cy +
+                              ", float " + cz + ", float " + dref.text + ")");
+            } else {
+                out.text = tmp_expr(
+                    arrayed
+                        ? "call float @aurora.texture_sample_dref_array(i32 " +
+                              std::to_string(image.tex_desc) + ", float " +
+                              coord.comp(0).text + ", float " +
+                              coord.comp(1).text + ", float " +
+                              coord.comp(2).text + ", float " + dref.text + ")"
+                        : "call float @aurora.texture_sample_dref(i32 " +
+                              std::to_string(image.tex_desc) + ", float " +
+                              coord.comp(0).text + ", float " +
+                              coord.comp(1).text + ", float " + dref.text +
+                              ")");
+            }
         } else {
             std::string gxu, gxv, gyu, gyv;
             const bool ok_grad =
@@ -4820,6 +4910,10 @@ private:
             return fail(error,
                         "OpImageFetch requires a loaded 2D image "
                         "(`uniform texture2D`/`utexture2D`/`itexture2D`)");
+        if (image.sampled_cube)
+            return fail(error,
+                        "OpImageFetch is not supported for cube images "
+                        "(cube maps have no texelFetch; use textureLod)");
         if (!sampled_result_type(ins.args[0], image.sampled_int,
                                  image.sampled_signed, "OpImageFetch", error))
             return false;

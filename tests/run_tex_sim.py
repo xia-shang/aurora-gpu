@@ -1932,7 +1932,7 @@ def main() -> int:
          dict(layer_count=7, flags=CUBE_FLAG | (1 << 7))),
         ("cube array layer count 64",
          dict(layer_count=64, flags=CUBE_FLAG | (1 << 7))),
-        ("non-cube array missing arrayed bit",
+        ("non-cube descriptor with layer count",
          dict(layer_count=6, flags=0)),
     ]
     for label, over in cube_bad_desc:

@@ -1742,8 +1742,10 @@ class _Sim:
         1/2/4 taps from the derivative ratio; TEX/TXL keep the fixed U-axis
         maximum; compare+aniso is rejected) are implemented.  G6.6j adds
         bounded 2D array images (TEXTURE_FLAG_ARRAYED, layer count in the high
-        16 bits of MIP_COUNT, layer coordinate in ra+7); cube/3D images are
-        still rejected loudly.
+        16 bits of MIP_COUNT, layer coordinate in ra+7); G6.6k adds bounded
+        cube/cube-array descriptors (flag bit 27; face mapping from direction
+        x/y/z in ra+0/1/6 and cube index in ra+7), while 3D images remain
+        outside the AISA descriptor ABI.
         """
         op = inst.op_base
         if op not in (0, 1, 3, 6):

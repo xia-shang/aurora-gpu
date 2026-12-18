@@ -1887,6 +1887,87 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     };
     const int kArrBlock = 24;  // R24..R31 contiguous operand block
     const int kArrRd = 28;     // destination tuple R28..R31
+    // G6.6k: cube / cube-array intrinsics.  Direction x/y/z live in
+    // ra+0/ra+1/ra+6 (layer/cube-index in ra+7 when arrayed); the descriptor
+    // offset uses a free ra+2 (plain TEX), ra+3 (dref TEX) or a separately
+    // allocated register (TEX.GRAD, whose ra block is fully occupied by the
+    // four gradients plus z/layer).
+    if (name == "@aurora.texture_sample_cube" ||
+        name == "@aurora.texture_sample_cube_array" ||
+        name == "@aurora.texture_sample_i32_cube" ||
+        name == "@aurora.texture_sample_i32_cube_array") {
+        const bool arr = name == "@aurora.texture_sample_cube_array" ||
+                         name == "@aurora.texture_sample_i32_cube_array";
+        int64_t desc = 0, comp = 0;
+        if (!int_arg(0, &desc) || !int_arg(arr ? 5 : 4, &comp)) return false;
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: cube TEX descriptor offset out of range");
+        if (comp < 0 || comp > 3)
+            return fail("LLVM backend: cube TEX component out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 6, 3))
+            return false;
+        if (arr && !put_arg(kArrBlock + 7, 4)) return false;
+        materialize_u32(kArrBlock + 2, static_cast<uint32_t>(desc));
+        b_.emit(aisa::make_tex(aisa::tex::TEX, kArrRd, kArrBlock,
+                               kArrBlock + 2, aisa::TYP_F32));
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.texture_sample_dref_cube" ||
+        name == "@aurora.texture_sample_dref_cube_array") {
+        const bool arr = name == "@aurora.texture_sample_dref_cube_array";
+        int64_t desc = 0;
+        if (!int_arg(0, &desc))
+            return fail("LLVM backend: cube dref descriptor argument");
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: cube dref descriptor offset out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 6, 3) || !put_arg(kArrBlock + 2, arr ? 5 : 4))
+            return false;
+        if (arr && !put_arg(kArrBlock + 7, 4)) return false;
+        materialize_u32(kArrBlock + 3, static_cast<uint32_t>(desc));
+        b_.emit(aisa::make_tex(aisa::tex::TEX, kArrRd, kArrBlock,
+                               kArrBlock + 3, aisa::TYP_F32));
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd));
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.texture_sample_grad_cube" ||
+        name == "@aurora.texture_sample_grad_cube_array") {
+        const bool arr = name == "@aurora.texture_sample_grad_cube_array";
+        int64_t desc = 0, comp = 0;
+        if (!int_arg(0, &desc) || !int_arg(arr ? 9 : 8, &comp)) return false;
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: cube TEX.GRAD descriptor offset out of range");
+        if (comp < 0 || comp > 3)
+            return fail("LLVM backend: cube TEX.GRAD component out of range");
+        const int base = arr ? 1 : 0;  // array layer shifts gradient args
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 6, 3) ||
+            !put_arg(kArrBlock + 2, static_cast<size_t>(4 + base)) ||
+            !put_arg(kArrBlock + 3, static_cast<size_t>(5 + base)) ||
+            !put_arg(kArrBlock + 4, static_cast<size_t>(6 + base)) ||
+            !put_arg(kArrBlock + 5, static_cast<size_t>(7 + base)))
+            return false;
+        if (arr && !put_arg(kArrBlock + 7, 4)) return false;
+        const int desc_reg = alloc_regs(1);
+        if (desc_reg < 0) return false;
+        materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+        b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd, kArrBlock,
+                               desc_reg, aisa::TYP_F32));
+        free_regs(desc_reg, 1);
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.texture_sample_array" ||
         name == "@aurora.texture_fetch_array" ||
         name == "@aurora.texture_sample_i32_array" ||

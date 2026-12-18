@@ -487,7 +487,7 @@ foreach(shader texture_sample texture_wrap texture_fetch shadow discard frontfac
 endforeach()
 
 # ----- G6.6j bounded 2D array texture shaders ------------------------------
-foreach(shader array_sample array_shadow array_bad_cube array_bad_3d)
+foreach(shader array_sample array_shadow array_bad_3d)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -495,6 +495,18 @@ foreach(shader array_sample array_shadow array_bad_cube array_bad_3d)
             -o "${DEMO_SPV_DIR}/${shader}.frag.spv"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
     COMMENT "glslangValidator ${shader}.frag (fragment)"
+    VERBATIM)
+  add_custom_target(shader_${shader}_frag ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
+endforeach()
+foreach(shader cube_sample cube_array_sample cube_lod cube_shadow cube_bad_implicit_shadow)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+            -o "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+    COMMENT "glslangValidator ${shader}.frag (G6.6k cube)"
     VERBATIM)
   add_custom_target(shader_${shader}_frag ALL
     DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
@@ -797,9 +809,11 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_deriv_frag shader_deriv_bad_frag
   shader_sample_shade_frag shader_sample_mask_frag
   shader_texture_lod_bad_frag
-  shader_array_sample_frag shader_array_shadow_frag shader_array_bad_cube_frag
+  shader_array_sample_frag shader_array_shadow_frag
   shader_array_bad_3d_frag shader_array_fetch shader_array_fetch_i
-  shader_array_bad_storage
+  shader_array_bad_storage shader_cube_sample_frag
+  shader_cube_array_sample_frag shader_cube_lod_frag shader_cube_shadow_frag
+  shader_cube_bad_implicit_shadow_frag
   shader_bda shader_descriptor_indexing)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
@@ -971,7 +985,9 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_texture_wrap_frag shader_texture_fetch_frag shader_shadow_frag
   shader_integer_fetch_u shader_integer_fetch_i shader_integer_sample_u
   shader_integer_sample_i shader_integer_implicit
-  shader_array_sample_frag shader_array_fetch shader_array_fetch_i)
+  shader_array_sample_frag shader_array_fetch shader_array_fetch_i
+  shader_cube_sample_frag shader_cube_array_sample_frag
+  shader_cube_lod_frag shader_cube_shadow_frag)
 add_test(NAME texture_sampling COMMAND test_textures)
 add_test(NAME texture_lod COMMAND test_textures)
 set_tests_properties(texture_lod PROPERTIES
@@ -990,6 +1006,11 @@ set_tests_properties(texture_astc_host PROPERTIES
 add_test(NAME texture_array_host COMMAND test_textures)
 set_tests_properties(texture_array_host PROPERTIES
   ENVIRONMENT "AURORA_VK_ARRAY_ONLY=1")
+# G6.6k: bounded cube / cube-array textures (cube views, face-local sampling,
+# cube arrays, transfer/layout and negative matrix).
+add_test(NAME texture_cube_host COMMAND test_textures)
+set_tests_properties(texture_cube_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_CUBE_ONLY=1")
 
 add_executable(test_storage_images tests/test_storage_images.cpp)
 target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1692,6 +1713,20 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/array_rtl")
   set_tests_properties(texture_array_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # G6.6k: bounded cube / cube-array textures through the ICD/RefBackend and
+  # RTL SimBackend.  Face-local nearest/linear images (six-face direction field
+  # + two-cube array) and explicit-Lod images must match byte-exact.
+  add_test(NAME texture_cube_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_cube_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/cube_rtl")
+  set_tests_properties(texture_cube_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

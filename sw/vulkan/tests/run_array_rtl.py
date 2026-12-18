@@ -35,7 +35,7 @@ MARKERS = (
     "array linear level0",
     "array trilinear mip blend",
     "array layer bands distinct",
-    "cube create flag rejected loudly",
+    "cube flag with 5 layers rejected loudly",
     "3D image type rejected loudly",
     "arrayLayers 65 rejected loudly",
     "2D_ARRAY view layerCount overrun rejected loudly",

@@ -1452,12 +1452,59 @@ void test_array_textures() {
     }
 
     // Negative SPIR-V image dimensions fail loudly.
-    for (const char* bad : {"array_bad_cube.frag.spv", "array_bad_3d.frag.spv"}) {
-        aurora::LlvmCompileResult lr = llvm_compile(shader(bad));
-        CHECK(!lr.result.ok, "cube/3D sampled image rejected");
-        CHECK(lr.result.error.find("outside the sampled 2D subset") !=
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("array_bad_3d.frag.spv"));
+        CHECK(!lr.result.ok, "3D sampled image rejected");
+        CHECK(lr.result.error.find("outside the sampled 2D/cube subset") !=
                   std::string::npos,
-              "cube/3D rejection names the sampled 2D subset");
+              "3D rejection names the sampled 2D/cube subset");
+    }
+    // G6.6k cube / cube-array sampled image metadata and intrinsics.
+    {
+        struct CubeCase {
+            const char* spv;
+            bool arrayed;
+            const char* intrinsic;
+            const char* opcode;
+        } ccases[] = {
+            {"cube_sample.frag.spv", false,
+             "@aurora.texture_sample_grad_cube", "TEX.GRAD"},
+            {"cube_array_sample.frag.spv", true,
+             "@aurora.texture_sample_grad_cube_array", "TEX.GRAD"},
+            {"cube_lod.frag.spv", false,
+             "@aurora.texture_sample_cube", "TEX"},
+            {"cube_shadow.frag.spv", false,
+             "@aurora.texture_sample_dref_cube", "TEX"},
+        };
+        for (const CubeCase& c : ccases) {
+            aurora::LlvmCompileResult lr = llvm_compile(shader(c.spv));
+            CHECK(lr.result.ok, (std::string(c.spv) + ": " +
+                                 lr.result.error).c_str());
+            if (!lr.result.ok) continue;
+            CHECK(lr.spirv_ir.find(c.intrinsic) != std::string::npos,
+                  "cube texture intrinsic selected");
+            CHECK(lr.result.listing.find(c.opcode) != std::string::npos,
+                  "cube texture lowers to TEX/TEX.GRAD");
+            bool found = false;
+            for (const auto& b : lr.result.bindings) {
+                if (b.binding != 0) continue;
+                found = true;
+                CHECK(b.kind == aurora::BindingSlot::Kind::SampledImage,
+                      "cube texture binding kind");
+                CHECK(b.sampled_arrayed == c.arrayed,
+                      "cube sampler metadata matches SPIR-V arrayed bit");
+                CHECK(b.sampled_cube,
+                      "cube sampler metadata records SPIR-V Cube dimension");
+            }
+            CHECK(found, "cube texture binding 0 present");
+        }
+        aurora::LlvmCompileResult bad =
+            llvm_compile(shader("cube_bad_implicit_shadow.frag.spv"));
+        CHECK(!bad.result.ok, "implicit-LOD cube shadow rejected");
+        CHECK(bad.result.error.find("explicit Lod 0 only") !=
+                  std::string::npos,
+              "cube shadow rejection is explicit");
     }
     {
         aurora::LlvmCompileResult lr =
