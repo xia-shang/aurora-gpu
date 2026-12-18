@@ -39,6 +39,7 @@ NONUNIF_SRC = os.path.join(ROOT, "tests/programs/tex_nonuniform.s")
 ARRAY_SRC = os.path.join(ROOT, "tests/programs/tex_array.s")
 ARRAY_BASIC_SRC = os.path.join(ROOT, "tests/programs/tex_array_basic.s")
 ARRAY_DREF_SRC = os.path.join(ROOT, "tests/programs/tex_array_dref.s")
+ARRAY_ANISO_SRC = os.path.join(ROOT, "tests/programs/tex_array_aniso.s")
 DESC_IMAGE = 0x1000       # descriptor address in the flat image
 DESC_BANK = 0x900         # rb value (const+0x900)
 CONST_RTL = 0x700         # --const so 0x700 + 0x900 == DESC_IMAGE
@@ -208,6 +209,7 @@ ARRAY_INT = 0x4000
 ARRAY_DEPTH = 0x4400
 ARRAY_BC = 0x4800
 ARRAY_ASTC = 0x4A00
+ARRAY_D16 = 0x4B00
 LAYER_F = 0x1600
 LAYER_I = 0x1680
 ARRAY_REF = 0x1700
@@ -313,6 +315,14 @@ def build_array_data():
                  ((b * 0x101) << 96) | ((a * 0x101) << 112))
         image[ARRAY_ASTC + layer * 16:ARRAY_ASTC + layer * 16 + 16] = \
             block.to_bytes(16, "little")
+    # D16 array: 4x4, 2 layers (32 bytes per layer at pitch 8).
+    for layer in range(2):
+        lb = ARRAY_D16 + layer * 32
+        for y in range(4):
+            for x in range(4):
+                v16 = (1000 + x * 4000 + y * 8000) if layer == 0 else \
+                      (60000 - x * 4000 - y * 8000)
+                struct.pack_into("<H", image, lb + y * 8 + 2 * x, v16)
     bank = bytearray(0x10000)
     struct.pack_into("<III", bank, 0x00, 1, 1, 1)
     struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
@@ -1422,6 +1432,20 @@ def main() -> int:
         array_cycles += diff_array_case(cname, aprog, image, bank)
         positive += 1
 
+    aprog_aniso = assembler.assemble_file(ARRAY_ANISO_SRC)
+    image = bytearray(aprog_aniso.image())
+    if len(image) < len(aimage):
+        image.extend(b"\0" * (len(aimage) - len(image)))
+    image[0x1000:] = aimage[0x1000:]
+    bank = bytearray(abank)
+    set_array_layers(image, 4)
+    put_desc(image, bank, filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+             mip_count=3, layer_count=4, base=ARRAY_TEX,
+             flags=(1 << 7) | (2 << 4) | (15 << 23))
+    array_cycles += diff_array_case("array rgba8 aniso grad", aprog_aniso,
+                                    image, bank)
+    positive += 1
+
     # Integer arrays (RGBA8_UINT/SINT): TEX nearest + TLD per layer.
     bprog, _bimage, bbank = make_array_files(ARRAY_BASIC_SRC)
     for fmt, base, label in ((2, ARRAY_INT, "UINT"),
@@ -1455,6 +1479,20 @@ def main() -> int:
                  base=ARRAY_DEPTH,
                  flags=(1 << 7) | (1 << 6) | (3 << 16))
         array_cycles += diff_array_case("array R8 compare " + label, dprog,
+                                        image, bank)
+        positive += 1
+    for filt, label in ((0, "nearest"), (1, "linear")):
+        image = bytearray(dprog.image())
+        if len(image) < len(aimage):
+            image.extend(b"\0" * (len(aimage) - len(image)))
+        image[0x1000:] = aimage[0x1000:]
+        set_array_layers(image, 2)
+        bank = bytearray(dbank)
+        put_desc(image, bank, filt=filt, wu=0, wv=0, width=4, height=4,
+                 pitch=8, fmt=13, mip_count=1, layer_count=2,
+                 base=ARRAY_D16,
+                 flags=(1 << 7) | (1 << 6) | (3 << 16))
+        array_cycles += diff_array_case("array D16 compare " + label, dprog,
                                         image, bank)
         positive += 1
 
@@ -1614,6 +1652,7 @@ def main() -> int:
           f"cycles={cycles} status=0x{status:x} fault={code}")
 
     faults += 3  # TLD out-of-range, invalid descriptor, non-uniform rb
+    total_cycles += array_cycles
     print(f"tex-sim summary: {positive} positive cases exact, {faults} "
           f"fault cases, cycles={total_cycles}")
     return 0
