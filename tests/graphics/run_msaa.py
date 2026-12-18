@@ -13,8 +13,11 @@ The test compares every byte of the Nx colour attachment, the Nx depth
 attachment (the depth-resolve evidence) and the 1x resolve against an
 independent model of the fixed pattern and the per-sample ROP.  It also checks
 that the rasterizer and ROP reject unsupported sample counts, derivatives with
-MSAA, MSAA+stencil, MSAA+early-Z and non-RGBA8 MSAA loudly, and it re-runs the
-whole 4x case as a regression while 8x is added alongside it.
+MSAA, MSAA+stencil, MSAA+early-Z and unsupported resolve modes/RGBA16
+secondary targets loudly, and it re-runs the whole 4x case as a regression
+while 8x is added alongside it. G6.5c non-RGBA8 MSAA colour and depth/stencil
+resolve breadth are covered by `test_msaa_breadth`/`run_msaa_breadth_rtl.py`
+and the host-window `run_rop_v2.py` cases.
 
 Usage: PYTHONPATH=sw:tests python3 tests/graphics/run_msaa.py [--sim PATH]
 Exit codes: 0 pass, 1 failure, 77 skip (no simulator).
@@ -790,33 +793,41 @@ def main() -> int:
     expect_fault(args.sim, image8, rop_script(fields16) + "\n", args,
                  "msaa_bad_rop3x", "rop")
 
-    # 8x + stencil with the stencil-less D24 format, 8x + non-RGBA8,
-    # 8x + early-Z and a non-RGBA8 MSAA fast clear are outside this
-    # increment and must report the unsupported-config fault.
+    # 8x + stencil with the stencil-less D24 format, 8x + early-Z and the
+    # unsupported RGBA16 secondary MRT target must still report fault 3.
     stencil8 = rop_fields(8)
     stencil8[13] = 1
     expect_fault(args.sim, image8, rop_script(stencil8) + "\n", args,
                  "msaa8_stencil", "rop")
-    clear8 = rop_fields(8)
-    clear8[11] = 1
-    clear8[22] = 1
-    expect_fault(args.sim, image8, rop_script(clear8) + "\n", args,
-                 "msaa8_clear_rgb10a2", "rop")
-    fmt8 = rop_fields(8)
-    fmt8[11] = 1
-    expect_fault(args.sim, image8, rop_script(fmt8) + "\n", args,
-                 "msaa8_rgb10a2", "rop")
-    # G6.12: a secondary MSAA target may not be non-RGBA8 either; this must
-    # fault loudly instead of aliasing samples into a 32-bit format.
+    # G6.12/G6.5c: RGBA16 is target-0 only in the batched ROP path.
     mrt_fmt = mrt_rop_fields(4, 2)
-    mrt_fmt[40] = 1  # target 1 RGB10A2 with 4x MSAA
+    mrt_fmt[40] = 3  # target 1 RGBA16 with 4x MSAA
     mrt_bad_img, _ = mrt_build_image(mrt_code, 4)
     expect_fault(args.sim, mrt_bad_img, rop_script(mrt_fmt) + "\n", args,
-                 "mrt_msaa_nonrgba8", "rop")
+                 "mrt_msaa_rgba16_secondary", "rop")
     ez8 = rop_fields(8)
     ez8 += [1, 0]  # field 31 = earlyZ, field 32 = countOut
     expect_fault(args.sim, image8, rop_script(ez8) + "\n", args,
                  "msaa8_earlyz", "rop")
+    # G6.5c resolve validation: stencil AVERAGE, out-of-range depth mode and
+    # depth resolve on a non-MSAA job are loud configuration faults.
+    res_avg = rop_fields(4)
+    res_avg += [0] * (62 - len(res_avg))
+    res_avg[59] = 2  # stencil resolve AVERAGE
+    expect_fault(args.sim, image4, rop_script(res_avg) + "\n", args,
+                 "msaa_stencil_resolve_average", "rop")
+    res_bad = rop_fields(4)
+    res_bad += [0] * (62 - len(res_bad))
+    res_bad[58] = 5  # unsupported depth resolve mode encoding
+    expect_fault(args.sim, image4, rop_script(res_bad) + "\n", args,
+                 "msaa_depth_resolve_mode", "rop")
+    res_1x = rop_fields(4)
+    res_1x[27] = 1
+    res_1x += [0] * (62 - len(res_1x))
+    res_1x[58] = 2
+    res_1x[60] = RESOLVE_BASE
+    expect_fault(args.sim, image4, rop_script(res_1x) + "\n", args,
+                 "depth_resolve_1x", "rop")
 
     return 0
 

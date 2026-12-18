@@ -42,6 +42,11 @@ from test_rop_model import (  # noqa: E402
     DEPTH_D32,
     DEPTH_GREATER,
     DEPTH_LESS,
+    RESOLVE_AVERAGE,
+    RESOLVE_MAX,
+    RESOLVE_MIN,
+    RESOLVE_NONE,
+    RESOLVE_SAMPLE_ZERO,
     STENCIL_ALWAYS,
     STENCIL_EQUAL,
     STENCIL_INCR_SAT,
@@ -98,6 +103,10 @@ class Case:
     sample_mask: int = 0xFF
     resolve_base: int = 0
     resolve_enable: bool = False
+    resolve_depth_mode: int = RESOLVE_NONE
+    resolve_stencil_mode: int = RESOLVE_NONE
+    resolve_depth_base: int = 0x3C0000
+    resolve_stencil_base: int = 0x3D0000
 
     def config(self) -> RopConfig:
         return RopConfig(
@@ -118,6 +127,10 @@ class Case:
             samples=self.samples, sample_mask=self.sample_mask,
             resolve_base=self.resolve_base,
             resolve_enable=self.resolve_enable,
+            resolve_depth_mode=self.resolve_depth_mode,
+            resolve_stencil_mode=self.resolve_stencil_mode,
+            resolve_depth_base=self.resolve_depth_base,
+            resolve_stencil_base=self.resolve_stencil_base,
         )
 
 
@@ -247,6 +260,76 @@ def build_cases() -> list[Case]:
         write_mask=0x7,
     ))
 
+    # 11. G6.5c 4x MSAA RGB10A2 additive blend, mask 0xB and exact resolve.
+    cases.append(Case(
+        label="4x MSAA RGB10A2 additive mask + resolve",
+        width=4, height=2, samples=4, sample_mask=0xF,
+        fragments=[
+            Fragment(1, 0, depth=0x100,
+                     color=rgb10a2(700, 200, 900, 2), coverage=0xF,
+                     sample_depths=(0x100, 0x200, 0x300, 0x400)),
+            Fragment(2, 1, depth=0x080,
+                     color=rgb10a2(100, 1023, 5, 1), coverage=0x5,
+                     sample_depths=(0x080, 0x180, 0x280, 0x380)),
+        ],
+        color_format=COLOR_RGB10A2, depth_format=DEPTH_D24,
+        depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+        blend_mode=2, write_mask=0xB,
+        resolve_base=0x3E0000, resolve_enable=True,
+    ))
+
+    # 12. G6.5c 8x MSAA sRGB8_ALPHA8 additive blend, mask 0x7 and resolve.
+    cases.append(Case(
+        label="8x MSAA sRGB8 additive mask + resolve",
+        width=4, height=2, samples=8, sample_mask=0xFF,
+        fragments=[
+            Fragment(0, 0, depth=0x100,
+                     color=rgba(10, 200, 90, 255), coverage=0xFF,
+                     sample_depths=(0x100, 0x110, 0x120, 0x130,
+                                    0x140, 0x150, 0x160, 0x170)),
+        ],
+        color_format=COLOR_SRGB8A8, depth_format=DEPTH_D24,
+        depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+        blend_mode=2, write_mask=0x7,
+        resolve_base=0x3E0000, resolve_enable=True,
+    ))
+
+    # 13. G6.5c 4x MSAA RGBA16 src-alpha blend, mask 0x9 and 64-bit resolve.
+    cases.append(Case(
+        label="4x MSAA RGBA16 src-alpha mask + resolve",
+        width=4, height=2, samples=4, sample_mask=0xF,
+        fragments=[
+            Fragment(3, 1, depth=0x100,
+                     color64=rgba16(0x8000, 0x4000, 0x2000, 0xC000),
+                     coverage=0xF,
+                     sample_depths=(0x100, 0x200, 0x300, 0x400)),
+        ],
+        color_format=COLOR_RGBA16, depth_format=DEPTH_D24,
+        depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+        blend_mode=BLEND_SRC_ALPHA, write_mask=0x9,
+        resolve_base=0x3E0000, resolve_enable=True,
+    ))
+
+    # 14. G6.5c 4x MSAA D24S8 depth average + stencil max resolve.
+    cases.append(Case(
+        label="4x MSAA D24S8 depth average + stencil max resolve",
+        width=4, height=2, samples=4, sample_mask=0xF,
+        fragments=[],
+        depth_format=DEPTH_D24S8,
+        resolve_depth_mode=RESOLVE_AVERAGE,
+        resolve_stencil_mode=RESOLVE_MAX,
+    ))
+
+    # 15. G6.5c 8x MSAA D32S8 depth sample-zero + stencil min resolve.
+    cases.append(Case(
+        label="8x MSAA D32S8 depth sample-zero + stencil min resolve",
+        width=4, height=2, samples=8, sample_mask=0xFF,
+        fragments=[],
+        depth_format=DEPTH_D32,
+        resolve_depth_mode=RESOLVE_SAMPLE_ZERO,
+        resolve_stencil_mode=RESOLVE_MIN,
+    ))
+
     return cases
 
 
@@ -327,7 +410,11 @@ def run_case(sim: str, case: Case, out_dir: str) -> bool:
     lines.append(
         "O {frag:#x} {color:#x} {depth:#x} {count:#x} {w} {h} {de} {dw} {df} "
         "{bm} {wm} {cf} {zf} {se} {sf} {sr} {srm} {swm} {sfa} {szf} {szp} "
-        "{sb} {cm} {c0} {c1} {cd} {cs} {samples} {mask} {rb} {re}".format(
+        "{sb} {cm} {c0} {c1} {cd} {cs} {samples} {mask} {rb} {re} "
+        "0 0 0 0 4294967295 0 0 1 "
+        "0 0 0 15 0 0 0 15 0 0 0 15 "
+        "0 0 0 0 0 0 0 "
+        "{dm} {sm} {db} {dbs}".format(
             frag=FRAG_BASE, color=COLOR_BASE, depth=DEPTH_BASE,
             count=count_addr, w=case.width, h=case.height,
             de=int(case.depth_enable), dw=int(case.depth_write),
@@ -340,15 +427,29 @@ def run_case(sim: str, case: Case, out_dir: str) -> bool:
             sb=STENCIL_BASE, cm=case.clear_mask, c0=case.clear_color0,
             c1=case.clear_color1, cd=case.clear_depth, cs=case.clear_stencil,
             samples=case.samples, mask=case.sample_mask,
-            rb=case.resolve_base, re=int(case.resolve_enable)))
+            rb=case.resolve_base, re=int(case.resolve_enable),
+            dm=case.resolve_depth_mode, sm=case.resolve_stencil_mode,
+            db=case.resolve_depth_base, dbs=case.resolve_stencil_base))
     lines.append(f"D {COLOR_BASE:#x} {color_bytes} {color_path}")
     lines.append(f"D {DEPTH_BASE:#x} {depth_bytes} {depth_path}")
     if stencil_bytes:
         lines.append(f"D {STENCIL_BASE:#x} {stencil_bytes} {stencil_path}")
     resolve_bytes = pixels * 4 if case.resolve_enable else 0
+    if case.resolve_enable and case.color_format == COLOR_RGBA16:
+        resolve_bytes = pixels * 8
     resolve_path = os.path.join(out_dir, "resolve.bin")
     if resolve_bytes:
         lines.append(f"D {case.resolve_base:#x} {resolve_bytes} {resolve_path}")
+    depth_res_bytes = pixels * 4 if case.resolve_depth_mode else 0
+    depth_res_path = os.path.join(out_dir, "depth_resolve.bin")
+    if depth_res_bytes:
+        lines.append(f"D {case.resolve_depth_base:#x} {depth_res_bytes} "
+                     f"{depth_res_path}")
+    stencil_res_bytes = pixels if case.resolve_stencil_mode else 0
+    stencil_res_path = os.path.join(out_dir, "stencil_resolve.bin")
+    if stencil_res_bytes:
+        lines.append(f"D {case.resolve_stencil_base:#x} {stencil_res_bytes} "
+                     f"{stencil_res_path}")
     # The harness exits non-zero unless STATUS.done is set, so finish with a
     # one-instruction EXIT kernel (the ROP has no completion status of its own).
     exit_word = 0x30C0000000000000  # AISA EXIT (see test_aisa.cpp)
@@ -400,6 +501,18 @@ def run_case(sim: str, case: Case, out_dir: str) -> bool:
                                     case.resolve_base + resolve_bytes]):
             ok = False
             print(f"[ropv2] {case.label}: resolve diff")
+    if depth_res_bytes:
+        actual = open(depth_res_path, "rb").read()
+        if actual != bytes(expected[case.resolve_depth_base:
+                                    case.resolve_depth_base + depth_res_bytes]):
+            ok = False
+            print(f"[ropv2] {case.label}: depth resolve diff")
+    if stencil_res_bytes:
+        actual = open(stencil_res_path, "rb").read()
+        if actual != bytes(expected[case.resolve_stencil_base:
+                                    case.resolve_stencil_base + stencil_res_bytes]):
+            ok = False
+            print(f"[ropv2] {case.label}: stencil resolve diff")
     status = "PASS" if ok else "FAIL"
     print(f"[ropv2] {case.label}: {status} "
           f"(passed={result.passed} fault={result.fault} "

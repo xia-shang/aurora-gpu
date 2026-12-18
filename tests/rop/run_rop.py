@@ -53,6 +53,10 @@ from test_rop_model import (  # noqa: E402
     DEPTH_LESS,
     DEPTH_NEVER,
     FAULT_OUT_OF_RANGE,
+    RESOLVE_AVERAGE,
+    RESOLVE_MAX,
+    RESOLVE_MIN,
+    RESOLVE_SAMPLE_ZERO,
     STENCIL_ALWAYS,
     STENCIL_DECR_WRAP,
     STENCIL_EQUAL,
@@ -133,6 +137,10 @@ class Job:
     sample_mask: int = 0xFF
     resolve_base: int = 0
     resolve_enable: bool = False
+    resolve_depth_mode: int = 0
+    resolve_stencil_mode: int = 0
+    resolve_depth_base: int = 0
+    resolve_stencil_base: int = 0
 
     def config(self) -> RopConfig:
         count = len(self.fragments) if self.frag_count < 0 else self.frag_count
@@ -176,6 +184,10 @@ class Job:
             sample_mask=self.sample_mask,
             resolve_base=self.resolve_base,
             resolve_enable=self.resolve_enable,
+            resolve_depth_mode=self.resolve_depth_mode,
+            resolve_stencil_mode=self.resolve_stencil_mode,
+            resolve_depth_base=self.resolve_depth_base,
+            resolve_stencil_base=self.resolve_stencil_base,
         )
 
 
@@ -877,6 +889,83 @@ def build_jobs(mem: bytearray) -> list[Job]:
         write_mask=0xF, resolve_base=0x13000, resolve_enable=True,
     ))
     base += 0x100
+    jobs.append(Job(
+        label="4x RGB10A2 additive mask + exact resolve",
+        frag_base=base,
+        fragments=[Fragment(1, 0, color=rgb10a2(700, 200, 900, 2),
+                            coverage=0xF,
+                            sample_depths=(0x100, 0x200, 0x300, 0x400))],
+        width=4, height=2, samples=4, sample_mask=0xF,
+        color_format=COLOR_RGB10A2, depth_format=DEPTH_D24,
+        depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+        blend_mode=BLEND_ADDITIVE, write_mask=0xB,
+        resolve_base=0x18000, resolve_enable=True,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="8x sRGB8 additive mask + exact resolve",
+        frag_base=base,
+        fragments=[Fragment(0, 0, color=rgba(10, 200, 90, 255),
+                            coverage=0xFF,
+                            sample_depths=(0x100, 0x110, 0x120, 0x130,
+                                           0x140, 0x150, 0x160, 0x170))],
+        width=4, height=2, samples=8, sample_mask=0xFF,
+        color_format=COLOR_SRGB8A8, depth_format=DEPTH_D24,
+        depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+        blend_mode=BLEND_ADDITIVE, write_mask=0x7,
+        resolve_base=0x18000, resolve_enable=True,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="4x RGBA16 src-alpha mask + exact resolve",
+        frag_base=base,
+        fragments=[Fragment(3, 1, color64=rgba16(0x8000, 0x4000, 0x2000,
+                                                 0xC000),
+                            coverage=0xF,
+                            sample_depths=(0x100, 0x200, 0x300, 0x400))],
+        width=4, height=2, samples=4, sample_mask=0xF,
+        color_format=COLOR_RGBA16, depth_format=DEPTH_D24,
+        depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+        blend_mode=BLEND_SRC_ALPHA, write_mask=0x9,
+        resolve_base=0x18000, resolve_enable=True,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="4x D24S8 depth seed per sample",
+        frag_base=base,
+        fragments=[
+            Fragment(0, 0, color=rgba(1, 0, 0, 0xFF), coverage=1,
+                     sample_depths=(0x100000, 0, 0, 0)),
+            Fragment(0, 0, color=rgba(2, 0, 0, 0xFF), coverage=2,
+                     sample_depths=(0, 0x200000, 0, 0)),
+            Fragment(0, 0, color=rgba(3, 0, 0, 0xFF), coverage=4,
+                     sample_depths=(0, 0, 0x300000, 0)),
+            Fragment(0, 0, color=rgba(4, 0, 0, 0xFF), coverage=8,
+                     sample_depths=(0, 0, 0, 0x4FFFFF)),
+        ],
+        width=4, height=2, samples=4, sample_mask=0xF,
+        depth_format=DEPTH_D24S8, depth_enable=True, depth_write=True,
+        depth_func=DEPTH_ALWAYS, write_mask=0xF,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="4x D24S8 depth average + stencil max resolve",
+        frag_base=base, fragments=[], width=4, height=2, samples=4,
+        sample_mask=0xF, depth_format=DEPTH_D24S8,
+        resolve_depth_mode=RESOLVE_AVERAGE,
+        resolve_stencil_mode=RESOLVE_MAX,
+        resolve_depth_base=0x19000, resolve_stencil_base=0x1A000,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="8x D32S8 depth sample-zero + stencil min resolve",
+        frag_base=base, fragments=[], width=4, height=2, samples=8,
+        sample_mask=0xFF, depth_format=DEPTH_D32,
+        resolve_depth_mode=RESOLVE_SAMPLE_ZERO,
+        resolve_stencil_mode=RESOLVE_MIN,
+        resolve_depth_base=0x19000, resolve_stencil_base=0x1A000,
+    ))
+    base += 0x100
 
     return jobs
 
@@ -924,6 +1013,8 @@ def scenario_line(cfg: RopConfig) -> str:
         # Remaining tb_rop fields: resolveBase1..3, clearColor0_1..3, then
         # queryAddr (keep in sync with tb_rop.cpp parse_job).
         0, 0, 0, 0, 0, 0, int(cfg.query_addr),
+        cfg.resolve_depth_mode, cfg.resolve_stencil_mode,
+        cfg.resolve_depth_base, cfg.resolve_stencil_base,
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 

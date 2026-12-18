@@ -219,8 +219,9 @@ sample counts fault 2) the scan emits one record per covered sample, evaluating
 depth and smooth/noperspective varying interpolation at that sample position;
 side-record word 25 is the sample id and word 26 is the full pixel coverage,
 while the coverage word is just that sample's bit.  The ROP tests and writes
-depth per sample, writes the per-sample RGBA8 colour, and resolves N×→1× with
-the exact average.  With
+depth per sample, writes the per-sample colour in the target format (RGBA8,
+RGB10A2, sRGB8_ALPHA8, or 64-bit RGBA16), and resolves N×→1× with the exact
+per-format average.  With
 `RASTER_DERIV = 1` (G6.2d, MSAA off) the
 rasterizer appends a second 64-byte line with `ddx`/`ddy` for both varying
 blocks (words 16..31: ddx0, ddy0, ddx1, ddy1).  Each value is the forward
@@ -277,9 +278,10 @@ the MSAA side line).  Without sample shading the fragment shader still runs
 once per pixel; with `<sample-shading flag>` (or `RASTER_SAMPLE_SHADING = 1`)
 the rasterizer emits one record per covered sample and the fragment shader
 runs once per covered sample (sample-level workgroup count and ROP writes).
-The ROP uses N×4-byte-per-pixel colour/depth arrays plus the optional 1×
-resolve address.  Unsupported sample counts fault instead of falling back
-to 1×. `<derivative flag>` (G6.2d) is 1 to append the derivative line; it is
+The ROP uses an N×4-byte-per-pixel depth array, N×4 or N×8-byte-per-pixel
+colour arrays depending on the target format (RGBA16 is 8 bytes/sample), and
+optional 1× colour/depth/stencil resolve outputs.  Unsupported sample counts
+fault instead of falling back to 1×. `<derivative flag>` (G6.2d) is 1 to append the derivative line; it is
 only valid with `<samples> = 1` and requires interpolation mode. The optional
 sample-shading flag is valid only with `<samples> = 4` or `8`; 1× or a
 derivative/sample-shading combination faults 2.
@@ -508,19 +510,24 @@ RGBA8 source word for pass 4.
   flat inputs, third locations, and 4×/8× MSAA derivatives loudly.  Implicit
   texture LOD is still the descriptor's fixed LOD/bias (TMU LOD integration is
   next);
-- fixed-pattern 4×/8× MSAA (G6.5/G6.5b/G6.12) for 1..4 RGBA8 colour
-  attachments sharing per-sample D32/D24S8/D32S8 depth/stencil, with
-  per-sample depth/stencil test/write, per-sample colour storage per target,
-  per-target blend/mask, MSAA ROP fast clear and per-attachment exact-average
-  ROP resolves (`ROP_RESOLVE_BASE`/`base1..3`).  D24S8 packs each sample's
-  depth and stencil in one u32; D32S8 uses full 32-bit depth (scaled from the
-  RTL 24-bit sample depth) plus a separate N-byte-per-pixel stencil array.
+- fixed-pattern 4×/8× MSAA (G6.5/G6.5b/G6.5c/G6.12) for 1..4 colour
+  attachments in RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 (RGBA16 attachment 0 only)
+  sharing per-sample D32/D24S8/D32S8 depth/stencil, with per-sample
+  depth/stencil test/write, per-sample colour storage per target, per-target
+  blend/mask, MSAA ROP fast clear and per-attachment exact per-field colour
+  resolves (`ROP_RESOLVE_BASE`/`base1..3`).  D24S8 packs each sample's depth
+  and stencil in one u32; D32S8 uses full 32-bit depth (scaled from the RTL
+  24-bit sample depth) plus a separate N-byte-per-pixel stencil array.
   Without sample shading one fragment per pixel is shaded at the pixel centre;
   with `sampleShadingEnable` and `minSampleShading = 1.0` one fragment record
   per covered sample is shaded with sample-position depth/varyings and
   `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask`
-  builtins.  Fractional `minSampleShading`, alpha-to-coverage, non-RGBA8 MSAA
-  colour, MSAA derivatives and depth resolve are rejected; Vk `D32_SFLOAT` is
+  builtins.  Fractional `minSampleShading`, alpha-to-coverage, RGBA16 at a
+  secondary MRT target, MSAA derivatives and unsupported resolve modes are
+  rejected; depth/stencil resolve uses `vkCreateRenderPass2` with
+  `VkSubpassDescriptionDepthStencilResolve` or dynamic-rendering depth
+  resolve, with bounded sample-zero/average/min/max depth and
+  sample-zero/min/max stencil 24-bit-quantized behavior; Vk `D32_SFLOAT` is
   staged through the 24-bit ROP depth as in the 1x path;
 - lists/strips/fans, near (`z >= 0`) / far (`z <= w`) clip and a symmetric
   guard band `|x|,|y| <= 2w`; strips swap the first two vertices of every odd
@@ -587,7 +594,7 @@ against the host double path.
 | device memory not fitting 256 MiB | `VK_ERROR_DEVICE_LOST` naming the allocation count |
 | more than 2^20 fragments | RTL rasterizer fault 1 → `VK_ERROR_DEVICE_LOST` |
 | derivative of a flat input, a third varying location, a non-input expression, or any derivative with 4×/8× MSAA | `VK_ERROR_FEATURE_NOT_PRESENT` (front-end/ICD) naming the location/feature; raw RTL jobs fault 2 |
-| fractional/other `minSampleShading` (sample shading only supports exactly 1.0), alpha-to-coverage, alpha-to-one, or sample shading with an empty mask / non-D32 depth / non-RGBA8 target | `VK_ERROR_FEATURE_NOT_PRESENT` at pipeline/draw validation; raw 1× sample-shading raster jobs fault 2 |
+| fractional/other `minSampleShading` (sample shading only supports exactly 1.0), alpha-to-coverage, alpha-to-one, sample shading with an empty mask / non-D32 depth / unsupported colour format or usage, or unsupported MSAA resolve modes/attachments | `VK_ERROR_FEATURE_NOT_PRESENT`/`VK_ERROR_FORMAT_NOT_SUPPORTED` at image/render-pass/pipeline/draw validation; raw 1× sample-shading raster jobs fault 2 |
 
 `AURORA_VK_BACKEND=ref` remains the only path for anything outside the subset
 (including framebuffers larger than 128×128).  Nothing re-renders a rejected
@@ -758,7 +765,8 @@ have a 3600 s timeout.
 - Four simulator passes per draw; a synchronous `fork`/`exec` and a 256 MiB
   `--save` per pass.  This is a functional validation path, not a throughput
   path (use `AURORA_VK_BACKEND=ref` for iteration).
-- MSAA is fixed-pattern 4×/8× only: 1..4 RGBA8 colour targets with a shared
+- MSAA is fixed-pattern 4×/8× only: 1..4 colour targets in
+  RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 (RGBA16 attachment 0 only) with a shared
   D24/D24S8/D32/D32S8 depth/stencil attachment, per-target blend/mask,
   per-attachment resolves, per-sample 8-bit stencil and ROP fast clear of
   colour/depth/stencil are supported; sample-rate shading is bounded to
@@ -767,8 +775,13 @@ have a 3600 s timeout.
   D32S8 uses a separate N-byte-per-pixel stencil array at `stencilBase`
   (the ICD stages it into and out of the linear image), and D32S8 sample
   depths are quantised through the RTL rasterizer's 24-bit depth domain before
-  the 32-bit ROP compare/write. No non-RGBA8 MSAA colour or a depth-resolve
-  attachment. No MSAA derivatives,
+  the 32-bit ROP compare/write. Depth/stencil resolve is bounded to
+  `VkSubpassDescriptionDepthStencilResolve` render-pass resolve attachments
+  (depth SAMPLE_ZERO/AVERAGE/MIN/MAX, stencil SAMPLE_ZERO/MIN/MAX, 24-bit
+  depth quantization and 8-bit stencil; NONE for one aspect preserves that
+  aspect, both NONE is rejected) and dynamic-rendering D32 depth resolve;
+  stencil AVERAGE, both-NONE, bad/mismatched resolve attachments and dynamic
+  stencil/colour resolve are rejected loudly. No MSAA derivatives,
   full rotated elliptical anisotropy (G6.6i provides bounded derivative-ratio
   major-axis U/V selection and 1/2/4 taps for `TEX.GRAD`; `TEX`/`TXL` keep
   the fixed U axis), cube/3D/multisample-array or ASTC HDR/3-4-partition
@@ -789,20 +802,22 @@ have a 3600 s timeout.
   represent fail loudly.
 - G6.8 exposes the ROP v2 surface through `vkCmdDraw`: RGBA8/RGB10A2/sRGB/
   RGBA16 colour, D24S8/D32S8 depth+stencil, the nine encodable blend modes,
-  per-channel write masks and ROP fast clear. G6.12 adds 4x/8x MRT+MSAA for
-  1..4 RGBA8 targets sharing D32 depth with per-attachment resolves (Vulkan
+  per-channel write masks and ROP fast clear. G6.12/G6.5c add 4x/8x
+  MRT+MSAA for 1..4 mixed-format colour targets (RGBA16 attachment 0 only)
+  sharing D32/D24S8/D32S8 depth with per-attachment colour resolves (Vulkan
   render-pass `pResolveAttachments` requires one 1x resolve per colour target
   in attachment-index order; a partial resolve uses `vkCmdResolveImage` per
   attachment; the single-target render-pass resolve is unchanged). Dynamic
   rendering supports the same 1..4 colour attachments + shared D32 depth on
-  the 1x and 4x/8x RGBA8 MSAA paths; dynamic resolve/stencil/combined
-  depth-stencil/secondary/suspend-resume/non-full render areas stay rejected
-  loudly. MSAA non-RGBA8 colour stays rejected loudly; G6.5b adds MSAA
-  per-sample D24S8/D32S8 stencil and ROP fast clear for colour/depth/stencil.
-  Remaining gaps: 4–8 px/cycle throughput,
-  depth/stencil resolve, compression, arbitrary Vulkan blend factor/op pairs, different
-  front/back stencil state, logic ops, and `vkCmdClearDepthStencilImage` with
-  a stencil aspect. Unsupported format/blend/stencil combinations fail at
+  the 1x and 4x/8x MSAA paths, with optional D32 depth resolve; dynamic
+  colour resolve/stencil/combined depth-stencil/secondary/suspend-resume/
+  non-full render areas stay rejected loudly. G6.5b adds MSAA per-sample
+  D24S8/D32S8 stencil and ROP fast clear for colour/depth/stencil; G6.5c
+  adds bounded depth/stencil resolve attachments and the exact colour
+  format/resolve breadth. Remaining gaps: 4–8 px/cycle throughput,
+  compression, arbitrary Vulkan blend factor/op pairs, different front/back
+  stencil state, logic ops, and `vkCmdClearDepthStencilImage` with a stencil
+  aspect. Unsupported format/blend/stencil combinations fail at
   image/render-pass/pipeline creation; there is no host fallback.
 - G6.1 primitive assembly covers triangle lists, strips and fans, points,
   lines, the four adjacency topologies (full adjacency window fetched and
@@ -847,15 +862,19 @@ have a 3600 s timeout.
 - The fragment shader is launched as 32-thread blocks (one warp per block),
   because the ROP walks the same fragment stream; the host reference uses 64.
 - Instancing and dynamic state remain unsupported. Multiple colour
-  attachments are supported on the 1x render-pass path and, for 1..4 RGBA8
-  targets with shared D24/D24S8/D32/D32S8 depth/stencil, at fixed-pattern
-  4x/8x MSAA (including per-sample stencil and fast clears). The same MRT
-  attachments are accepted through dynamic rendering (1..4 colour + optional
-  shared D32 depth, 1x or 4x/8x RGBA8 MSAA); dynamic render attachments with
-  resolve mode, stencil/combined depth-stencil, secondary command buffers,
-  suspend/resume or a partial render area are rejected loudly. Per-attachment
-  render-pass resolves require a resolve target for every active colour
-  attachment, while `vkCmdResolveImage` remains per attachment.
+  attachments are supported on the 1x render-pass path and, for 1..4
+  RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 (RGBA16 attachment 0 only) targets with
+  shared D24/D24S8/D32/D32S8 depth/stencil, at fixed-pattern 4x/8x MSAA
+  (including per-sample stencil and fast clears). The same MRT attachments
+  are accepted through dynamic rendering (1..4 colour + optional shared D32
+  depth, 1x or 4x/8x MSAA); dynamic render attachments with colour resolve
+  mode, stencil/combined depth-stencil, secondary command buffers,
+  suspend/resume or a partial render area are rejected loudly, while D32
+  depth resolve is supported. Per-attachment render-pass colour resolves
+  require a resolve target for every active colour attachment, while
+  `vkCmdResolveImage` remains per colour attachment; depth/stencil resolve
+  uses a render-pass depth/stencil resolve attachment or dynamic depth
+  resolve.
 - Indirect draw/dispatch (`vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`,
   `vkCmdDispatchIndirect` and the bounded `*IndirectCount` forms) is supported
   from the ICD.  The RTL CP has no indirect-argument fetch command, so the host
@@ -1260,16 +1279,21 @@ factor/op pairs that map one-to-one onto them), per-channel colour write
 masks, single front=back stencil state with all eight compares and ops, and
 G6.9 MRT: up to four 1x colour attachments with per-target format/blend/mask
 read from fragment output locations 0..3 in one batched ROP pass. G6.12
-extends the same batched ROP job to 2..4 RGBA8 targets at 4x/8x MSAA with
-shared per-sample depth, per-target blend/mask and per-attachment resolves
-(registers `0x0488..0x0490` for resolve bases 1..3); a non-RGBA8 MSAA target
-is rejected loudly; dynamic rendering exposes the same 1..4 colour + shared
-D32 MRT path (including 4x/8x RGBA8 without a dynamic resolve attachment),
-while dynamic resolve/stencil or a partial render area is rejected loudly.
-G6.5b adds 4x/8x D24S8/D32S8
-per-sample stencil and MSAA fast clear (1..4 RGBA8 colour targets plus
-D24/D24S8/D32/D32S8 depth/stencil) through render passes, `vkCmdClear*Image`
-and dynamic-rendering clears. `mrt_msaa_host` and `mrt_msaa_rtl` compare every
+extends the same batched ROP job to 1..4 mixed-format targets at 4x/8x MSAA
+with shared per-sample depth, per-target blend/mask and per-attachment
+resolves (registers `0x0488..0x0490` for resolve bases 1..3); a secondary
+RGBA16 target or unsupported resolve mode/attachment is rejected loudly;
+dynamic rendering exposes the same 1..4 colour + shared D32 MRT path
+(including 4x/8x MSAA and optional D32 depth resolve), while dynamic colour
+resolve/stencil or a partial render area is rejected loudly. G6.5b adds
+4x/8x D24S8/D32S8 per-sample stencil and MSAA fast clear (1..4 colour targets
+in any supported format plus D24/D24S8/D32/D32S8 depth/stencil) through
+render passes, `vkCmdClear*Image` and dynamic-rendering clears. G6.5c adds
+depth/stencil resolve via `vkCreateRenderPass2` + `VkSubpassDescription
+DepthStencilResolve` and dynamic-rendering D32 depth resolve, with the
+bounded depth sample-zero/average/min/max and stencil sample-zero/min/max
+contracts exposed by `ROP_RESOLVE_DEPTH_MODE`/`ROP_RESOLVE_STENCIL_MODE`
+(registers `0x049c..0x04a8`). `mrt_msaa_host` and `mrt_msaa_rtl` compare every
 per-sample colour, depth and per-attachment resolve byte for byte between
 RefBackend and RTL; `msaa_stencil_host`/`msaa_stencil_rtl` compare the
 bounded 16x16 per-sample stencil/clear matrix byte for byte. Render-pass
@@ -1407,7 +1431,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops (1× and 4×/8× MSAA); static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/stencil/colour, MSAA fast clear and per-attachment exact resolves, sample-rate shading at `minSampleShading = 1.0` with `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask`, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 RGBA8 targets + shared D32 depth through render passes and dynamic rendering, and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded major-axis derivative-ratio 1/2/4-tap anisotropy for `TEX.GRAD` (fixed U-axis for `TEX`/`TXL`) at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results; bounded 2D arrays (up to 64 layers, layer-major mip ladders, additive `ra+7` layer operand, deterministic code-3 out-of-range layer faults) run through the same TMU. No MSAA derivatives or full rotated elliptical anisotropy (equal-length diagonal derivatives select one tap); derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. Fractional/centroid sample shading is rejected; `gl_FragCoord` remains the pixel centre. No non-RGBA8 MSAA colour, dynamic-render resolve/stencil/combined depth-stencil, MRT with an RGBA16 secondary target, partial per-attachment render-pass resolves (use vkCmdResolveImage per attachment), depth/stencil resolve, MSAA derivatives, full rotated elliptical anisotropy, cube/3D/multisample arrays (2D arrays up to 64 layers are supported), ASTC HDR/3-4-partition/other footprints, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops (1× and 4×/8× MSAA); static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/stencil/colour, MSAA fast clear and per-attachment exact resolves, sample-rate shading at `minSampleShading = 1.0` with `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask`, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 mixed-format colour targets (RGBA16 attachment 0 only) + shared D24/D24S8/D32/D32S8 depth through render passes and dynamic rendering, bounded depth/stencil resolve attachments/dynamic D32 depth resolve, and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded major-axis derivative-ratio 1/2/4-tap anisotropy for `TEX.GRAD` (fixed U-axis for `TEX`/`TXL`) at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results; bounded 2D arrays (up to 64 layers, layer-major mip ladders, additive `ra+7` layer operand, deterministic code-3 out-of-range layer faults) run through the same TMU. No MSAA derivatives or full rotated elliptical anisotropy (equal-length diagonal derivatives select one tap); derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. Fractional/centroid sample shading is rejected; `gl_FragCoord` remains the pixel centre. No dynamic-render colour resolve/stencil/combined depth-stencil, MRT with an RGBA16 secondary target, partial per-attachment render-pass resolves (use vkCmdResolveImage per attachment), MSAA derivatives, full rotated elliptical anisotropy, cube/3D/multisample arrays (2D arrays up to 64 layers are supported), ASTC HDR/3-4-partition/other footprints, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
 | Indirect commands | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect` and the bounded `vkCmdDraw*IndirectCount` forms read the argument block from the UMA image on the host at submit time (the RTL CP has no indirect fetch); the existing direct draw/dispatch path then runs in the model. `maxDrawIndirectCount = 64`; instancing supports `instanceCount` 1..64 and any 32-bit `firstInstance` whose range does not overflow. |
 | Dispatch shape | Bounded 2-D/3-D: grid axes 1..65535 with total workgroups 1..2^32-1 in x-fastest order; blocks axes 1..128 with total ≤128 threads. Legacy 1-D `GRID`/`BLOCK` registers remain totals; the per-axis `GRID_X..BLOCK_Z` window `0x1664..0x1678` carries 2-D/3-D. Zero axes, over-limit axes and total-count overflow are rejected loudly. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes) with each axis ≤128.  Larger blocks are rejected because the RTL would silently drop the extra threads. |
