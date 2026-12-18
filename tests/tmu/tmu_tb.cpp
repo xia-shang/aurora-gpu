@@ -360,6 +360,53 @@ static bool cubeMap(uint32_t xb, uint32_t yb, uint32_t zb,
   *tq = axisQ(tcMag, tcNeg);
   return true;
 }
+// G6.6n exact seamless cube tap mapping (shared with backend.hpp/emu/RTL).
+struct CubeTap { uint32_t face, x, y; };
+static CubeTap cubeSeamlessTap(uint32_t face, int64_t x, int64_t y,
+                               uint32_t size) {
+  const int64_t n = size, m = n - 1;
+  uint32_t f = face;
+  int64_t cx = x, cy = y;
+  for (int iter = 0; iter < 6; iter++) {
+    if (cx >= 0 && cx < n && cy >= 0 && cy < n) break;
+    uint32_t nf = f;
+    int64_t nx = cx, ny = cy;
+    const int side = (cx < 0) ? 0 : (cx >= n) ? 1 : (cy < 0) ? 2 : 3;
+    if (f == 0) {
+      if (side == 0) { nf = 4; nx = m; ny = m - cy; }
+      else if (side == 1) { nf = 5; nx = 0; ny = m - cy; }
+      else if (side == 2) { nf = 2; nx = m; ny = m - cx; }
+      else { nf = 3; nx = m; ny = cx; }
+    } else if (f == 1) {
+      if (side == 0) { nf = 5; nx = m; ny = m - cy; }
+      else if (side == 1) { nf = 4; nx = 0; ny = m - cy; }
+      else if (side == 2) { nf = 2; nx = 0; ny = cx; }
+      else { nf = 3; nx = 0; ny = m - cx; }
+    } else if (f == 2) {
+      if (side == 0) { nf = 1; nx = cy; ny = 0; }
+      else if (side == 1) { nf = 0; nx = m - cy; ny = 0; }
+      else if (side == 2) { nf = 5; nx = m - cx; ny = m; }
+      else { nf = 4; nx = cx; ny = m; }
+    } else if (f == 3) {
+      if (side == 0) { nf = 1; nx = m - cy; ny = m; }
+      else if (side == 1) { nf = 0; nx = cy; ny = m; }
+      else if (side == 2) { nf = 4; nx = cx; ny = 0; }
+      else { nf = 5; nx = m - cx; ny = 0; }
+    } else if (f == 4) {
+      if (side == 0) { nf = 1; nx = m; ny = m - cy; }
+      else if (side == 1) { nf = 0; nx = 0; ny = m - cy; }
+      else if (side == 2) { nf = 3; nx = cx; ny = 0; }
+      else { nf = 2; nx = cx; ny = m; }
+    } else {
+      if (side == 0) { nf = 0; nx = m; ny = m - cy; }
+      else if (side == 1) { nf = 1; nx = 0; ny = m - cy; }
+      else if (side == 2) { nf = 3; nx = m - cx; ny = m; }
+      else { nf = 2; nx = m - cx; ny = 0; }
+    }
+    f = nf; cx = nx; cy = ny;
+  }
+  return {f, static_cast<uint32_t>(cx), static_cast<uint32_t>(cy)};
+}
 static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t uBits, uint32_t vBits,
                                            uint32_t lodBits = 0,
@@ -420,9 +467,9 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       layer = 0;
     }
   }
-  auto fetch = [&](uint32_t mip, uint32_t x, uint32_t y,
+  auto fetch = [&](uint32_t mip, uint32_t x, uint32_t y, uint32_t lyr,
                    uint32_t z = 0) {
-    Level l = levelOf(d, mip, layer);
+    Level l = levelOf(d, mip, lyr);
     if (comp) {
       uint64_t p = l.base + static_cast<uint64_t>(y / bh) * l.pitch +
                    static_cast<uint64_t>(x / bw) * bb;
@@ -444,8 +491,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     return std::array<uint8_t, 4>{mem[p], mem[p + 1], mem[p + 2], mem[p + 3]};
   };
   auto fetch_raw = [&](uint32_t mip, uint32_t x, uint32_t y,
-                       uint32_t z = 0) -> uint32_t {
-    Level l = levelOf(d, mip, layer);
+                       uint32_t lyr, uint32_t z = 0) -> uint32_t {
+    Level l = levelOf(d, mip, lyr);
     uint64_t p = l.base + (volume ? static_cast<uint64_t>(z) * l.slice : 0) +
                  static_cast<uint64_t>(y) * l.pitch + bpp * x;
     if (bpp == 1) return mem[p];
@@ -461,7 +508,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       z = layerBits;
     }
     auto c = fetch(0, static_cast<uint32_t>(static_cast<int32_t>(uBits)),
-                   static_cast<uint32_t>(static_cast<int32_t>(vBits)), z);
+                   static_cast<uint32_t>(static_cast<int32_t>(vBits)), layer,
+                   z);
     return {encode(c[0]), encode(c[1]), encode(c[2]), encode(c[3])};
   }
   float u, v, w = 0.0f;
@@ -542,12 +590,12 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
         const uint32_t z = clampIndex(sz >> 16, l.d);
         if (cmp) {
           const uint32_t b =
-              cmp_bit(d, fetch_raw(mip, x, y, z), refBits);
+              cmp_bit(d, fetch_raw(mip, x, y, layer, z), refBits);
           return std::array<uint8_t, 4>{static_cast<uint8_t>(b),
                                         static_cast<uint8_t>(b),
                                         static_cast<uint8_t>(b), 255};
         }
-        return fetch(mip, x, y, z);
+        return fetch(mip, x, y, layer, z);
       }
       const int64_t fxs = sx - 32768;
       const int64_t fys = sy - 32768;
@@ -568,7 +616,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
         if (cmp) {
           auto bit = [&](uint32_t xi, uint32_t yi) {
             const uint32_t b =
-                cmp_bit(d, fetch_raw(mip, xi, yi, z), refBits);
+                cmp_bit(d, fetch_raw(mip, xi, yi, layer, z), refBits);
             return std::array<uint8_t, 4>{static_cast<uint8_t>(b),
                                           static_cast<uint8_t>(b),
                                           static_cast<uint8_t>(b), 255};
@@ -576,8 +624,10 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
           c00 = bit(ix0, iy0); c10 = bit(ix1, iy0);
           c01 = bit(ix0, iy1); c11 = bit(ix1, iy1);
         } else {
-          c00 = fetch(mip, ix0, iy0, z); c10 = fetch(mip, ix1, iy0, z);
-          c01 = fetch(mip, ix0, iy1, z); c11 = fetch(mip, ix1, iy1, z);
+          c00 = fetch(mip, ix0, iy0, layer, z);
+          c10 = fetch(mip, ix1, iy0, layer, z);
+          c01 = fetch(mip, ix0, iy1, layer, z);
+          c11 = fetch(mip, ix1, iy1, layer, z);
         }
         std::array<uint8_t, 4> o{};
         for (int c = 0; c < 4; c++) {
@@ -600,16 +650,34 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     }
     const int64_t sx = static_cast<int64_t>(qu) * l.w + (axis_v ? 0 : off);
     const int64_t sy = static_cast<int64_t>(qv) * l.h + (axis_v ? off : 0);
+    const uint32_t cubeFace = cube ? (layer % 6u) : 0u;
+    const uint32_t cubeBase = layer - cubeFace;
+    auto tapAddr = [&](int64_t tx, int64_t ty, uint32_t *ox, uint32_t *oy,
+                       uint32_t *ol) {
+      if (cube) {
+        CubeTap ct = cubeSeamlessTap(cubeFace, tx, ty, l.w);
+        *ox = ct.x; *oy = ct.y; *ol = cubeBase + ct.face;
+      } else {
+        *ox = clampIndex(tx, l.w);
+        *oy = clampIndex(ty, l.h);
+        *ol = layer;
+      }
+    };
     if (!bilinear) {
-      uint32_t x = clampIndex(sx >> 16, l.w);
-      uint32_t y = clampIndex(sy >> 16, l.h);
+      uint32_t x = 0, y = 0, tl = layer;
+      if (cube && off != 0) {
+        tapAddr(sx >> 16, sy >> 16, &x, &y, &tl);
+      } else {
+        x = clampIndex(sx >> 16, l.w);
+        y = clampIndex(sy >> 16, l.h);
+      }
       if (cmp) {
-        const uint32_t b = cmp_bit(d, fetch_raw(mip, x, y), refBits);
+        const uint32_t b = cmp_bit(d, fetch_raw(mip, x, y, tl), refBits);
         return std::array<uint8_t, 4>{static_cast<uint8_t>(b),
                                       static_cast<uint8_t>(b),
                                       static_cast<uint8_t>(b), 255};
       }
-      return fetch(mip, x, y);
+      return fetch(mip, x, y, tl);
     }
     const int64_t fxs = sx - 32768;
     const int64_t fys = sy - 32768;
@@ -620,18 +688,22 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     std::array<uint8_t, 4> c00, c10, c01, c11;
     if (cmp) {
       auto bit = [&](int64_t xi, int64_t yi) {
+        uint32_t mx = 0, my = 0, tl = layer;
+        tapAddr(xi, yi, &mx, &my, &tl);
         const uint8_t b = static_cast<uint8_t>(
-            cmp_bit(d, fetch_raw(mip, clampIndex(xi, l.w),
-                                 clampIndex(yi, l.h)), refBits));
+            cmp_bit(d, fetch_raw(mip, mx, my, tl), refBits));
         return std::array<uint8_t, 4>{b, b, b, 255};
       };
       c00 = bit(x0, y0); c10 = bit(x0 + 1, y0);
       c01 = bit(x0, y0 + 1); c11 = bit(x0 + 1, y0 + 1);
     } else {
-      c00 = fetch(mip, clampIndex(x0, l.w), clampIndex(y0, l.h));
-      c10 = fetch(mip, clampIndex(x0 + 1, l.w), clampIndex(y0, l.h));
-      c01 = fetch(mip, clampIndex(x0, l.w), clampIndex(y0 + 1, l.h));
-      c11 = fetch(mip, clampIndex(x0 + 1, l.w), clampIndex(y0 + 1, l.h));
+      auto tap = [&](int64_t xi, int64_t yi) {
+        uint32_t mx = 0, my = 0, tl = layer;
+        tapAddr(xi, yi, &mx, &my, &tl);
+        return fetch(mip, mx, my, tl);
+      };
+      c00 = tap(x0, y0); c10 = tap(x0 + 1, y0);
+      c01 = tap(x0, y0 + 1); c11 = tap(x0 + 1, y0 + 1);
     }
     std::array<uint8_t, 4> out{};
     const int64_t invx = 65536 - tx, invy = 65536 - ty;
@@ -2333,7 +2405,7 @@ int main(int argc, char **argv) {
 
   // ------------------------------------------------------------------
   // G6.6k: bounded cube / cube-array sampling with the shared exact
-  // direction mapping, face layers, face-local filtering and faults.
+  // direction mapping, face layers, seamless cross-face filtering and faults.
   // ------------------------------------------------------------------
   {
     const uint32_t kMask = 0xffff;
@@ -2398,7 +2470,7 @@ int main(int argc, char **argv) {
     dcl.filter = 1;
     writeDesc(0x900, dcl);
     pulseInvalidate();
-    runModelCase("cube face-local linear box seam", dcl, false, true,
+    runModelCase("cube seamless linear box seam", dcl, false, true,
                  kMask, u, v, false, nullptr, nullptr, false, nullptr,
                  nullptr, nullptr, nullptr, layerC, zF);
     Desc dct = dc;
@@ -2577,6 +2649,225 @@ int main(int argc, char **argv) {
       check(rb.fault && rb.code == 3,
             "cube array out-of-range/NaN/inf index faults code 3");
     }
+  }
+  // ------------------------------------------------------------------
+  // G6.6n: focused seamless cross-face cube filtering (edge, corner,
+  // cube-array same-cube taps, trilinear/compare/TEX.GRAD and faults).
+  // ------------------------------------------------------------------
+  {
+    const uint32_t kMask = 0xf;
+    uint32_t su[32]{}, sv[32]{}, sz[32]{}, sl[32]{}, slod[32]{};
+    uint32_t sgx[32]{}, sgy[32]{}, sref[32]{};
+    uint32_t szero[32]{};
+    const float dirs[4][3] = {{0.9f, 0.0f, 1.0f},
+                              {0.9f, 0.9f, 1.0f},
+                              {-0.9f, 0.0f, 1.0f},
+                              {0.0f, 0.9f, 1.0f}};
+    for (int l = 0; l < 32; l++) {
+      const auto &dv = dirs[l & 3];
+      su[l] = f2b(dv[0]); sv[l] = f2b(dv[1]); sz[l] = f2b(dv[2]);
+      sl[l] = f2b(0.0f); slod[l] = f2b(0.5f);
+      sgx[l] = f2b(0.125f); sgy[l] = f2b(0.0f);
+      sref[l] = f2b(0.4f);
+    }
+    auto seamPx = [](uint32_t layer, uint32_t mip, uint32_t x, uint32_t y,
+                     uint32_t c) -> uint8_t {
+      return static_cast<uint8_t>(
+          (13u + layer * 29u + mip * 17u + x * 11u + y * 7u + c * 41u) & 0xffu);
+    };
+    Desc ds;
+    ds.base = 0x90000; ds.width = 4; ds.height = 4; ds.pitch = 16;
+    ds.mipCount = 2; ds.layerCount = 6;
+    ds.flags = (1u << 27) | (15u << 23);
+    for (uint32_t layer = 0; layer < 6; layer++) {
+      for (uint32_t mip = 0; mip < 2; mip++) {
+        Level l = levelOf(ds, mip, layer);
+        for (uint32_t y = 0; y < l.h; y++)
+          for (uint32_t x = 0; x < l.w; x++)
+            putTexel(l.base, l.pitch, x, y,
+                     seamPx(layer, mip, x, y, 0),
+                     seamPx(layer, mip, x, y, 1),
+                     seamPx(layer, mip, x, y, 2),
+                     seamPx(layer, mip, x, y, 3));
+      }
+    }
+    Desc dsl = ds;
+    dsl.filter = 1;
+    writeDesc(0x900, dsl);
+    pulseInvalidate();
+    runModelCase("cube seamless linear edges/corners", dsl, false, true,
+                 kMask, su, sv, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, sl, sz);
+    auto blendSeam = [](uint8_t p00, uint8_t p10, uint8_t p01, uint8_t p11,
+                        uint32_t txv, uint32_t tyv) -> uint8_t {
+      const int64_t invx = 65536 - txv, invy = 65536 - tyv;
+      const int64_t h0 = static_cast<int64_t>(p00) * invx +
+                         static_cast<int64_t>(p10) * txv;
+      const int64_t h1 = static_cast<int64_t>(p01) * invx +
+                         static_cast<int64_t>(p11) * txv;
+      const uint64_t v = static_cast<uint64_t>(h0) * invy +
+                         static_cast<uint64_t>(h1) * tyv;
+      return static_cast<uint8_t>((v + (1ull << 31)) >> 32);
+    };
+    auto checkRgba = [&](const char *what, const Sample &got, uint32_t lane,
+                         uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+      check(!got.fault &&
+                got.r[lane] == f2b(r / 255.0f) &&
+                got.g[lane] == f2b(g / 255.0f) &&
+                got.b[lane] == f2b(b / 255.0f) &&
+                got.a[lane] == f2b(a / 255.0f), what);
+    };
+    // Explicit expected blends pin the +Z right-edge and corner tap mapping.
+    Sample se = runTmu(false, 0x900, kMask, su, sv, 200000, false, nullptr,
+                       nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                       sl, sz);
+    uint8_t er[4], ec[4];
+    for (uint32_t c = 0; c < 4; c++) {
+      er[c] = blendSeam(seamPx(4, 0, 3, 1, c),
+                        seamPx(0, 0, 0, 2, c),
+                        seamPx(4, 0, 3, 2, c),
+                        seamPx(0, 0, 0, 1, c),
+                        19660, 32768);
+      ec[c] = blendSeam(seamPx(4, 0, 3, 3, c),
+                        seamPx(0, 0, 0, 0, c),
+                        seamPx(2, 0, 3, 3, c),
+                        seamPx(2, 0, 3, 3, c),
+                        19660, 19660);
+    }
+    checkRgba("cube seamless edge blend exact", se, 0, er[0], er[1], er[2],
+              er[3]);
+    checkRgba("cube seamless corner blend exact", se, 1, ec[0], ec[1],
+              ec[2], ec[3]);
+
+    // Cube array: cube index 1 keeps taps inside cube 1 (layers 6..11).
+    Desc da;
+    da.base = 0x94000; da.width = 4; da.height = 4; da.pitch = 16;
+    da.mipCount = 1; da.layerCount = 12;
+    da.flags = (1u << 27) | (1u << 7) | (15u << 23);
+    for (uint32_t layer = 0; layer < 12; layer++) {
+      Level l = levelOf(da, 0, layer);
+      for (uint32_t y = 0; y < l.h; y++)
+        for (uint32_t x = 0; x < l.w; x++)
+          putTexel(l.base, l.pitch, x, y,
+                   seamPx(layer, 0, x, y, 0),
+                   seamPx(layer, 0, x, y, 1),
+                   seamPx(layer, 0, x, y, 2),
+                   seamPx(layer, 0, x, y, 3));
+    }
+    Desc dal = da;
+    dal.filter = 1;
+    writeDesc(0x900, dal);
+    pulseInvalidate();
+    for (int l = 0; l < 32; l++) sl[l] = f2b(1.0f);
+    runModelCase("cube array seamless linear same cube", dal, false, true,
+                 kMask, su, sv, false, nullptr, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, sl, sz);
+    Sample sa = runTmu(false, 0x900, kMask, su, sv, 200000, false, nullptr,
+                       nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                       sl, sz);
+    uint8_t ar[4];
+    for (uint32_t c = 0; c < 4; c++)
+      ar[c] = blendSeam(seamPx(10, 0, 3, 1, c), seamPx(6, 0, 0, 2, c),
+                        seamPx(10, 0, 3, 2, c), seamPx(6, 0, 0, 1, c),
+                        19660, 32768);
+    checkRgba("cube array seamless edge exact same cube", sa, 0, ar[0],
+              ar[1], ar[2], ar[3]);
+
+    // Trilinear TXL at LOD 0.5 blends mip 0 and mip 1, both seamless.
+    Desc dtx = ds;
+    dtx.filter = 1;
+    dtx.flags = (1u << 27) | 2u | (15u << 23);
+    writeDesc(0x900, dtx);
+    pulseInvalidate();
+    for (int l = 0; l < 32; l++) sl[l] = f2b(0.0f);
+    runModelCase("cube seamless TXL trilinear edges/corners", dtx, false,
+                 true, kMask, su, sv, true, slod, nullptr, false, nullptr,
+                 nullptr, nullptr, nullptr, sl, sz);
+    Sample st = runTmu(false, 0x900, kMask, su, sv, 200000, true, slod,
+                       nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                       sl, sz);
+    uint8_t tr[4];
+    for (uint32_t c = 0; c < 4; c++) {
+      const uint8_t b0 = blendSeam(seamPx(4, 0, 3, 1, c),
+                                   seamPx(0, 0, 0, 2, c),
+                                   seamPx(4, 0, 3, 2, c),
+                                   seamPx(0, 0, 0, 1, c), 19660, 32768);
+      const uint8_t b1 = blendSeam(seamPx(4, 1, 1, 0, c),
+                                   seamPx(0, 1, 0, 1, c),
+                                   seamPx(4, 1, 1, 1, c),
+                                   seamPx(0, 1, 0, 0, c), 26214, 32768);
+      tr[c] = static_cast<uint8_t>(
+          (b0 * 32768ull + b1 * 32768ull + 32768ull) >> 16);
+    }
+    checkRgba("cube seamless trilinear edge exact", st, 0, tr[0], tr[1],
+              tr[2], tr[3]);
+
+    // TEX.GRAD anisotropy with off-face taps follows the same mapping.
+    Desc dan = dtx;
+    dan.filter = 0;
+    dan.flags = (1u << 27) | (2u << 4) | (15u << 23);
+    writeDesc(0x900, dan);
+    pulseInvalidate();
+    runModelCase("cube seamless TEX.GRAD aniso edges", dan, false, false,
+                 kMask, su, sv, false, nullptr, nullptr, true, sgx, szero,
+                 szero, sgy, sl, sz);
+
+    // Cross-face shadow compare (R8, linear 2x2 PCF) at the +Z right edge.
+    Desc dcm;
+    dcm.base = 0x98000; dcm.width = 4; dcm.height = 4; dcm.pitch = 4;
+    dcm.mipCount = 1; dcm.layerCount = 6; dcm.format = 12; dcm.filter = 1;
+    dcm.flags = (1u << 27) | (1u << 6) | (3u << 16) | (15u << 23);
+    auto seamDepth = [](uint32_t layer, uint32_t x, uint32_t y) -> uint8_t {
+      return static_cast<uint8_t>((20u + layer * 33u + x * 19u + y * 41u) &
+                                  0xffu);
+    };
+    for (uint32_t layer = 0; layer < 6; layer++) {
+      Level l = levelOf(dcm, 0, layer);
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++)
+          mem[l.base + y * l.pitch + x] = seamDepth(layer, x, y);
+    }
+    writeDesc(0x900, dcm);
+    pulseInvalidate();
+    for (int l = 0; l < 32; l++) sl[l] = f2b(0.0f);
+    runModelCase("cube seamless R8 compare linear PCF", dcm, false, true,
+                 kMask, su, sv, false, nullptr, sref, false, nullptr, nullptr,
+                 nullptr, nullptr, sl, sz);
+    const uint32_t refi = ref_unorm(sref[0], 255u);
+    auto cbit = [&](uint32_t layer, uint32_t x, uint32_t y) -> uint8_t {
+      return refi <= seamDepth(layer, x, y) ? 255u : 0u;
+    };
+    uint8_t cr[4];
+    for (uint32_t c = 0; c < 4; c++) {
+      cr[c] = blendSeam(cbit(4, 3, 1), cbit(0, 0, 2), cbit(4, 3, 2),
+                        cbit(0, 0, 1), 19660, 32768);
+    }
+    Sample scmp = runTmu(false, 0x900, 0x1, su, sv, 200000, false, nullptr,
+                         sref, false, nullptr, nullptr, nullptr, nullptr, sl,
+                         sz);
+    checkRgba("cube seamless compare edge exact", scmp, 0, cr[0], cr[1],
+              cr[2], cr[3]);
+
+    // Negative/fault cases: non-square cube faces and compare+anisotropy.
+    Desc dns = dsl;
+    dns.height = 8;
+    writeDesc(0x900, dns);
+    pulseInvalidate();
+    Sample rns = runTmu(false, 0x900, 0x1, su, sv, 200000, false, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                        sl, sz);
+    check(rns.fault && rns.code == 1,
+          "non-square cube descriptor faults code 1");
+    Desc dca = dcm;
+    dca.flags = (1u << 27) | (1u << 6) | (1u << 4) | (3u << 16) |
+                (15u << 23);
+    writeDesc(0x900, dca);
+    pulseInvalidate();
+    Sample rca = runTmu(false, 0x900, 0x1, su, sv, 200000, false, nullptr,
+                        sref, false, nullptr, nullptr, nullptr, nullptr, sl,
+                        sz);
+    check(rca.fault && rca.code == 1,
+          "cube compare with anisotropy faults code 1");
   }
   // ------------------------------------------------------------------
   // G6.6l: bounded 3D/volume sampling (flag bit 28, depth in MIP_COUNT high

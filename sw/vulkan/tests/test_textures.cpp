@@ -3820,18 +3820,20 @@ bool test_cube(Ctx& ctx, const char* out_path) {
         const int64_t y0 = fys >> 16;
         const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
         const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
-        const uint32_t ix0 = clamp_i(x0, w), ix1 = clamp_i(x0 + 1, w);
-        const uint32_t iy0 = clamp_i(y0, w), iy1 = clamp_i(y0 + 1, w);
+        const uint32_t cube_base = layer - cc.face;
+        auto tap_pixel = [&](int64_t x, int64_t y, uint32_t c) -> uint8_t {
+            const auto ct = aurora::abi::texture_cube_seamless_tap(
+                cc.face, x, y, w);
+            return cube_pixel(cube_base + ct.face, 0, ct.x, ct.y, c);
+        };
         const uint32_t invx = 65536u - tx, invy = 65536u - ty;
         for (uint32_t c = 0; c < 4; ++c) {
             const uint64_t h0 =
-                static_cast<uint64_t>(cube_pixel(layer, 0, ix0, iy0, c)) *
-                    invx +
-                static_cast<uint64_t>(cube_pixel(layer, 0, ix1, iy0, c)) * tx;
+                static_cast<uint64_t>(tap_pixel(x0, y0, c)) * invx +
+                static_cast<uint64_t>(tap_pixel(x0 + 1, y0, c)) * tx;
             const uint64_t h1 =
-                static_cast<uint64_t>(cube_pixel(layer, 0, ix0, iy1, c)) *
-                    invx +
-                static_cast<uint64_t>(cube_pixel(layer, 0, ix1, iy1, c)) * tx;
+                static_cast<uint64_t>(tap_pixel(x0, y0 + 1, c)) * invx +
+                static_cast<uint64_t>(tap_pixel(x0 + 1, y0 + 1, c)) * tx;
             const uint64_t val = h0 * invy + h1 * ty;
             out[c] = static_cast<uint8_t>((val + (1ull << 31)) >> 32);
         }
@@ -3847,7 +3849,7 @@ bool test_cube(Ctx& ctx, const char* out_path) {
     } sample_cases[] = {
         {"cube nearest six faces", &p_cube, &cube, VK_FILTER_NEAREST, false,
          false},
-        {"cube linear face-local edges", &p_cube, &cube, VK_FILTER_LINEAR,
+        {"cube linear seamless edges", &p_cube, &cube, VK_FILTER_LINEAR,
          false, false},
         {"cube explicit Lod0", &p_lod, &cube, VK_FILTER_NEAREST, false, true},
         {"cube array nearest two cubes", &p_array, &carray,
@@ -4131,6 +4133,29 @@ bool test_cube(Ctx& ctx, const char* out_path) {
             "cube numeric colour format", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
             VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+        {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = k2D;
+            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.extent = {8, 4, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 6;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = base_usage;
+            ii.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+            EXPECT(r != VK_SUCCESS, "cube non-square extent rejected loudly");
+            if (r != VK_SUCCESS)
+                std::printf("ok   cube non-square extent rejected loudly "
+                            "(VkResult %d)\n", static_cast<int>(r));
+            ok = ok && r != VK_SUCCESS;
+        }
 
         auto expect_view_fail = [&](const char* what, Image& img,
                                     VkImageViewType vt, uint32_t base,
