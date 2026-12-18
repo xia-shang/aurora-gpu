@@ -4,6 +4,8 @@
 #
 #   tests/l2/run.sh              # elaborate if needed, then build and run
 #   SKIP_RTL=1 tests/l2/run.sh   # reuse hw/build/rtl-l2/L2.sv
+#   AURORA_L2_PIPE=1 AURORA_L2_SLICES=8 AURORA_L2_BANKED=1 AURORA_L2_QOS=1 \
+#     tests/l2/run.sh --random   # pipelined banked/QoS + reference-model mix
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT/scripts/env.sh"

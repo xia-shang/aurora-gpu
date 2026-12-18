@@ -101,7 +101,7 @@ Design notes:
 | Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; A1a CP ring/descriptor/TIMESTAMP translation; A1d opt-in shared CP+CU TLB/PWC/walker hierarchy with ASID(PASID)/VMID tags and cross-engine flush-all/by-ASID/by-VMID drain + fault attribution (`SH_MMU_*`) | two-stage translation; ATS/PRI and remote/device-TLB invalidation; DMA/copy-engine and rasterizer/ROP translation; unify MCU aperture IOMMU; per-dispatch PASID/VMID | A1 |
 | Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, separated service mailboxes, debug; A2c adds a real SHA-256 update/boot verification gate, persistent-modeled A/B slot flags and monotonic rollback floor with explicit/failed-boot rollback (functional model, no hardware root of trust/signature/flash) | real clock/power-domain gating model; hardware root of trust/signed boot, live flash/NVM update, power-fail atomicity, autonomous reset/recovery | A2/A5 |
 | Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: fast sim 1 CU × 2 warps, wide sim 2 CU cluster × 4 wave32 streams (`warpsPerCU=4`, `clusterCUs=2`, `lsuSlots=4`), 32 lanes, GTO/round-robin ready mask, GPR file, 32-bank LDS, divergence; one time-multiplexed SIMD32 datapath per CU | per-SIMD32 datapaths, independent scalar unit/SGPR file, vector RF banking, export path, wave64 compute-only option; shared cluster resource beyond CU grouping | A3 |
-| Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4 with sectors/ECC/compression, opt-in A3b pipelined multi-outstanding L1D/arbiter/L2 fabric, UMA | shared L0/L1T texture/instruction cache, 16+ L2 slices/banked ports, GPU/TLB hierarchy, cache-policy hints, coherent host/device policy | A3 |
+| Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4/8/16 with sectors/ECC/compression, opt-in A3b pipelined multi-outstanding L1D/arbiter/L2 fabric, opt-in banked slice storage and FR-FCFS-like external scheduler, UMA | shared L0/L1T texture/instruction cache, 128 B L2 lines/write-back, ECC scrub, cache-policy hints, full memory controller with refresh/QoS, coherent host/device policy | A3 |
 | Fixed-function graphics | primitive assembly (list/strip/fan/point/line, restart, instancing, adjacency), clipping/culling/viewport, raster rules, derivatives, 1× early-Z + Hi-Z, 4×/8× MSAA with per-sample D24S8/D32S8 stencil, non-RGBA8 colour breadth (RGB10A2/sRGB8_ALPHA8/RGBA16, mixed-format MRT), depth/stencil resolve (sample-zero/average/min/max depth, sample-zero/min/max stencil), fast clear and sample-rate shading at minSampleShading=1.0 with SampleID/SamplePosition/SampleMask builtins, MRT+MSAA, ROP v2, TMU (BC/ASTC/mips/LOD/compare/integer; bounded 2D arrays up to 64 layers, cube/cube arrays up to 60 face layers and 3D volumes up to depth 256 with z-slice mips and trilinear U/V/W, slice/face-local filtering) | geometry staging landed (compute path); hardware geometry/tessellation decision pending; centroid/fractional shading, ROP throughput; ray tracing deferred | A4 |
 | Compute execution / memory model | SIMT compute with bounded 2-D/3-D dispatch (grid axes ≤65535, total ≤2^32-1, block axes ≤128/product ≤128, x-fastest order), 3-D invocation builtins, LDS, atomics, storage images, fences/litmus, timeline semaphores, indirect dispatch, divergence/subgroups | packet compute queues, async copy engine, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
 | Verification / tooling | emulator + RTL differentials, 83 CTest rows, random ISA int/FP/mem 32 seeds, gem5 timing, tracked CTS subset (no real dEQP run) | ISA-level differential against public generic ISA test vectors for the implemented subset, real CTS run, perf counters aligned to the blocks/queues above | A6 |
@@ -328,16 +328,42 @@ for scheduler/VM paths.
   bounded multiple outstanding requests through the SIMT LSU global queue,
   per-CU L1D/L1I and `CuMemArbiter`, top `MemArbiter`, and per-slice L2
   external transaction tables/response queues; the sliced wrapper tags and
-  routes pipelined requests/responses across 1/2/4 hashed slices while the
-  default serial fast build keeps all checked-in cycle contracts. Same-line
+  routes pipelined requests/responses across hashed slices while the default
+  serial fast build keeps all checked-in cycle contracts. Same-line
   read/write/atomic order, MSHR merge/hit-under-miss semantics, ECC/sector/
   compression state, and fence/flush/coherence drains are preserved; evidence
   and measured scaling are in docs/06 §9 and `tests/l2/`, `tests/run_l2_sim.py`,
-  `tests/run_l2_pipe_sim.py`. Remaining gaps: the serial default still has one
-  in-flight line, A3b is a bounded 8-entry arbiter / 2-or-4-deep per-slice
-  table (not a general fabric/memory controller), a lone fast CU is capped by
-  its two resident warps, and shared L0/L1T, 16+ slices, banked L2 ports,
-  MMU/TLB hierarchy, cache-policy hints and wave64 remain open.
+  `tests/run_l2_pipe_sim.py`.
+  **A3b scale-out increment — landed.** Hashed slices now extend to **8 and
+  16** (`AURORA_L2_SLICES=2|4|8|16`, power-of-two), elaborated as 16 private
+  `L2Slice` cores when selected; the wrapper uses a 16-entry 4-bit external-id
+  table (cap `min(16, slices x depth)`) with per-entry slice + core-tag routing
+  and exposes all 16 per-slice counters in the extended `0x1900..0x1aff`
+  window (the old `0x1460` windows remain a slices-0..3 ABI alias; `L2_SLICES`
+  reads 1/2/4/8/16 and `L2_PIPE_CFG[12:8]` holds the 5-bit count). Two opt-in
+  features layer on the pipelined path: **banked slice storage**
+  (`AURORA_L2_BANKED=1`, requires `l2Pipe`; even/odd set banks with independent
+  state/data/compression ports, `L2_BANKS=2`, overlap of fill install with
+  opposite-bank slot actions, and bank parallel/conflict counters) and a
+  **bounded FR-FCFS-like external-port scheduler** (`AURORA_L2_QOS=1` or
+  `L2_QOS_CTL.bit0`: 1 KiB row hit > atomic/read/write class > wait age > RR,
+  across slice heads; per-slice same-line/atomic interlocks and flush/fence
+  drains preserved; counters at `0x1b00..0x1b27`). Directed evidence:
+  1/2/4/8/16-slice serial/pipe unit benches, same-line/atomic/fence/flush and
+  ECC/compression checks, randomized read/write/atomic mix vs a reference
+  model (`--random`), banked overlap, and a row-locality A/B (15 requests, 1
+  KiB row penalty 16: round-robin vs scheduler **76/35, 53/25, 50/22, 48/21
+  cycles** for 2/4/8/16 slices; 15-request cold burst 138/75/46/46/46 cycles
+  with peak external outstanding 4/8/15/15/15; exact matrix in docs/06 §9). Full-model ABI/build for 16-slice
+  pipelined+banked+QoS: `L2 239 / GpuMcu 215 / CP 362 / ROP 98 / CU 173`
+  ports, `L2.sv` 26.0 s / `CU.sv` 185.8 s, Verilator 303.8 MB sources, 82
+  modules, 430 C++ files, 474.1 s, 2.8 GB alloc. Remaining gaps: the serial
+  default still has one in-flight line and the scheduler is a bounded 16-id
+  wrapper arbiter over slice heads (single-slice pipe builds stay FIFO; no
+  refresh/DRAM-bank timing or per-request QoS sideband), a lone fast CU is
+  capped by its two resident warps, and shared L0/L1T, 128 B L2 lines,
+  sector-fill MSHRs, ECC scrub-on-read, cache-policy hints, a full memory
+  controller and wave64 remain open.
 * **A5 compute dispatch-shape increment — landed.** Bounded 2-D/3-D compute
   dispatch runs through the same AISA/CP/host/CU path: per-axis grid/block
   fields (`gx,gy,gz,bx,by,bz`) extend the descriptor and `KernelLaunch`

@@ -16,10 +16,10 @@ class L2Slice(c: AuroraConfig, sliceIdx: Int) extends L2(c, sliceIdx) {
 
 /** Hashed, sliced shared L2 (G4.2c).
   *
-  * `AuroraConfig.l2Slices` selects 2 or 4 independent [[L2Slice]] cores. A line
-  * address selects its slice from the low line-index bits (above the byte
-  * offset); the per-slice set index uses the next bits, and the tag carries all
-  * remaining high bits. Consequently:
+  * `AuroraConfig.l2Slices` selects a power of two in 2..16 independent
+  * [[L2Slice]] cores. A line address selects its slice from the low line-index
+  * bits (above the byte offset); the per-slice set index uses the next bits,
+  * and the tag carries all remaining high bits. Consequently:
   *
   *  - `l2Bytes` is split evenly, the number of lines is unchanged, and every
   *    address still maps to exactly one `(slice, set, tag)`;
@@ -32,18 +32,23 @@ class L2Slice(c: AuroraConfig, sliceIdx: Int) extends L2(c, sliceIdx) {
   *
   * The wrapper keeps the external ABI identical to the monolithic cache. It
   * dispatches `io.in` requests to the owning slice, arbitrates the slices'
-  * memory transactions onto one external port (the integration stream is
-  * single-outstanding), routes memory responses back to the issuing slice, and
-  * combines the counters. `flush`/`invalidate` are broadcast and a flush
-  * acknowledges only after every slice has written its dirty lines back. A
-  * host-coherent write and ECC fault injection are delivered only to the
-  * owning slice: lines are disjoint across slices, so quiescing one slice is
-  * sufficient for that line's coherence. Scalar counters are summed; the
-  * per-slice request/hit/miss/fill/eviction counters are exposed separately.
+  * memory transactions onto one external port (single-outstanding with
+  * `l2Pipe` off; a 16-entry 4-bit external-id table with `l2Pipe` on),
+  * routes memory responses back to the issuing slice/core slot, and combines
+  * the counters. With `l2Pipe` and `io.qosEnable` set it schedules slice heads
+  * with a bounded FR-FCFS-like row/priority/age policy. `flush`/`invalidate`
+  * are broadcast and a flush acknowledges only after every slice has written
+  * its dirty lines back. A host-coherent write and ECC fault injection are
+  * delivered only to the owning slice: lines are disjoint across slices, so
+  * quiescing one slice is sufficient for that line's coherence. Scalar
+  * counters are summed; the per-slice request/hit/miss/fill/eviction counters
+  * are exposed separately for all 16 slots.
   *
-  * This is deliberately not a banked multi-ported SRAM or a memory controller:
-  * the external stream remains one request at a time, so two slices do not by
-  * themselves reduce top-level cycles. See docs/13-real-gpu-roadmap.md G4.2c.
+  * The external stream is still one request per cycle at the port; `l2Pipe`
+  * overlaps the latency of up to 16 slice transactions and banked slice
+  * storage (`l2Banked`) adds independent even/odd bank ports inside a slice.
+  * This is not a full DRAM controller (no refresh/bank timing); see
+  * docs/13-real-gpu-roadmap.md G4.2c and docs/03-memory-model.md §3.
   */
 class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
   override def desiredName = "L2"

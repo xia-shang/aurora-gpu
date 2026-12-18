@@ -53,20 +53,25 @@ AuroraTop
   sectors and four MSHR fill entries (G3.5); its sector/MSHR counters are
   exact event counts. The L2 is 4-way set-associative with four
   MSHRs (G4.2), 32-byte sectors, SECDED ECC per 32-bit word and zero/constant
-  sector compression (G4.2b); G4.2c optionally elaborates 1, 2 or 4 hashed
-  slices with per-slice request/hit/miss/fill/eviction counters; A3b adds an
-  opt-in pipelined external port/response queue (`AURORA_L2_PIPE=1`) with
-  per-slice and cache-wide outstanding/busy/response/stall counters, while the
-  serial default keeps one single-outstanding external stream and there are no
-  banked SRAM counters (`L2_BANKS` stays 0). The ECC, sector, compression,
-  per-slice and A3b counters are real (no longer stubs). `lts__*` are the L2
-  boundary; `dram__*` are the external harness memory port.
+  sector compression (G4.2b); G4.2c optionally elaborates 1, 2, 4, 8 or 16
+  hashed slices with per-slice request/hit/miss/fill/eviction counters; A3b
+  adds an opt-in pipelined external port/response queue (`AURORA_L2_PIPE=1`)
+  with per-slice and cache-wide outstanding/busy/response/stall counters, an
+  opt-in banked even/odd slice storage (`AURORA_L2_BANKED=1`, `L2_BANKS=2` and
+  two bank-concurrency counters), and an opt-in FR-FCFS-like external-port
+  scheduler (`AURORA_L2_QOS=1` / `L2_QOS_CTL`) with row/priority/age/class
+  counters. The serial default keeps one single-outstanding external stream
+  and `L2_BANKS=0`. The ECC, sector, compression, per-slice, banked and A3b/QoS
+  counters are real (no longer stubs). `lts__*` are the L2 boundary; `dram__*`
+  are the external harness memory port.
 
 All performance counters live in the `0x0200..0x12ff`, `0x1300..0x1348`,
 `0x13b0..0x13e8`, `0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df`,
 `0x14e0..0x14f4`, `0x1520..0x1558`, `0x1560..0x1598` (L1D v2),
-`0x15b0..0x15e8` (L1I v2) and `0x16c0..0x16dc` (A3b L2 pipe) MMIO windows,
-are cleared by `PERF_CTL.clear`, and
+`0x15b0..0x15e8` (L1I v2), `0x16c0..0x16dc` (A3b L2 pipe),
+`0x1900..0x1aff` (extended 16-slice L2 counters) and `0x1b00..0x1b27`
+(A3b scheduler/bank counters) MMIO windows, are cleared by `PERF_CTL.clear`,
+and
 are free-running between clears. A script that runs several kernels can
 therefore be sampled once at the end (all counters aggregate) while the trace
 still contains every workgroup with its kernel id. The A1a CP-VM evidence
@@ -411,7 +416,7 @@ G4.3 host-coherence counters continue that window at `0x13d8`.
 | `0x13c8` | `L2_EVICTIONS` | RO | valid lines evicted by a new fill |
 | `0x13cc` | `L2_ECC_CORRECTED` | RO | SECDED single-bit corrections logged |
 | `0x13d0` | `L2_ECC_UNCORRECTED` | RO | SECDED uncorrectable (double-bit) errors |
-| `0x13d4` | `L2_BANKS` | RO | banked SRAM ports: 0 (slices are not banked ports) |
+| `0x13d4` | `L2_BANKS` | RO | banked SRAM ports: 0 single-port, 2 even/odd banks (`AURORA_L2_BANKED=1`) |
 | `0x13d8` | `L2_COH_WRITES` | RO | coherent host writes accepted (G4.3) |
 | `0x13dc` | `L2_COH_HITS` | RO | host writes that hit a cached line |
 | `0x13e0` | `L2_COH_WRITEBACKS` | RO | dirty lines cleaned before the host store |
@@ -428,8 +433,8 @@ G4.3 host-coherence counters continue that window at `0x13d8`.
 | `0x1448` | `L2_COMP_DECOMPRESSIONS` | RO | compressed sectors expanded by a store hit |
 | `0x144c` | `L2_COMP_AVOIDED_WRITES` | RO | sector data-array writes elided (metadata instead) |
 | `0x1450` | `L2_COMP_AVOIDED_READS` | RO | line data-array reads elided (all sectors metadata) |
-| `0x1458` | `L2_SLICES` | RO | configured hashed slices (1/2/4; `AURORA_L2_SLICES`) |
-| `0x1460+i*0x20` | `L2_SLICE*_REQUESTS` | RO | per-slice accepted requests |
+| `0x1458` | `L2_SLICES` | RO | configured hashed slices (1/2/4/8/16; `AURORA_L2_SLICES`) |
+| `0x1460+i*0x20` | `L2_SLICE*_REQUESTS` | RO | per-slice accepted requests (legacy slices 0..3 alias) |
 | `0x1464+i*0x20` | `L2_SLICE*_HITS` | RO | per-slice read+write hits |
 | `0x1468+i*0x20` | `L2_SLICE*_MISSES` | RO | per-slice read+write misses |
 | `0x146c+i*0x20` | `L2_SLICE*_FILLS` | RO | per-slice line-fill MSHR allocations |
@@ -438,7 +443,10 @@ G4.3 host-coherence counters continue that window at `0x13d8`.
 | `0x1478+i*0x20` | `L2_SLICE*_MAX_OUT` | RO | A3b peak external transactions in flight for this slice |
 | `0x147c+i*0x20` | `L2_SLICE*_RESP_CYCLES` | RO | A3b summed issue-to-response cycles for this slice |
 
-`i` is the slice index (0..3; slots above `L2_SLICES` read zero). The scalar
+`i` is the slice index (0..3 in the legacy window; 0..15 slots above
+`L2_SLICES` read zero). The extended 16-slot window `0x1900..0x1aff`
+(`L2_SLICE_EX_BASE`, stride `0x20`) exposes the same eight words for every
+slice 0..15, so 8/16-slice builds can read all per-slice counters. The scalar
 `L2_*` counters above are cache-wide sums, so the per-slice counters sum to
 them (except the peak `MAX_OUT`, which is a maximum). A sliced build sets
 `L2_SETS` to the global set count; each slice holds `L2_SETS / L2_SLICES` sets.
@@ -461,7 +469,7 @@ First word is the configuration readback, the rest are cache-wide counters
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
-| `0x16c0` | `L2_PIPE_CFG` | RO | bit0 pipe enabled, `[7:4]` configured depth (1 serial / 2 or 4 pipe), `[11:8]` configured slices |
+| `0x16c0` | `L2_PIPE_CFG` | RO | bit0 pipe enabled, `[7:4]` configured depth (1 serial / 2 or 4 pipe), `[12:8]` configured slices (5 bits, covers 16) |
 | `0x16c4` | `L2_PIPE_MAX_OUT` | RO | peak external transactions in flight |
 | `0x16c8` | `L2_PIPE_BUSY_CYCLES` | RO | cycles with >=1 external transaction in flight |
 | `0x16cc` | `L2_PIPE_RESP_CYCLES` | RO | summed issue-to-response latency over completed external transactions |
@@ -471,11 +479,34 @@ First word is the configuration readback, the rest are cache-wide counters
 | `0x16dc` | `L2_PIPE_DEPTH_STALLS` | RO | cycles the external head waited on a full pending table |
 
 `L2_PIPE_CFG` is 0x110 on the default serial build (`slices=1`, depth 1,
-enabled=0) and `0x141`/`0x241`/`0x441` for pipelined 1/2/4-slice builds at
-depth 4. The per-slice slots at `0x1460` also expose busy/max-out/resp-cycle
-words 5..7. The Verilator harness `--mem-latency N` option (default 1, the
-historical immediate-response timing) lets A3b runs apply a slower external
-memory so the pipelined port/response queue is measurably exercised.
+enabled=0), `0x141`/`0x241`/`0x441`/`0x841`/`0x1041` for pipelined 1/2/4/8/16-
+slice builds at depth 4. The per-slice slots at `0x1460` and the extended
+window at `0x1900` also expose busy/max-out/resp-cycle words 5..7. The
+Verilator harness `--mem-latency N` option (default 1, the historical
+immediate-response timing) lets A3b runs apply a slower external memory so the
+pipelined port/response queue is measurably exercised.
+
+**A3b scheduler/bank window (`0x1b00..0x1b27`, `L2_QOS_BASE`).** These
+free-running (cleared by `PERF_CTL.clear`) counters/controls expose the
+banked-slice and external-port scheduler evidence:
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1b00` | `L2_QOS_CTL` | RW | bit0 enable FR-FCFS-like external scheduler (reset follows `AURORA_L2_QOS`) |
+| `0x1b04` | `L2_QOS_GRANTS` | RO | external grants while scheduler enabled |
+| `0x1b08` | `L2_QOS_ROW_HITS` | RO | grants whose 1 KiB row matched the open row |
+| `0x1b0c` | `L2_QOS_ROW_MISSES` | RO | grants that opened a new row |
+| `0x1b10` | `L2_QOS_AGE_PICKS` | RO | grants decided by oldest wait age in the same row/class |
+| `0x1b14` | `L2_QOS_READ_PICKS` | RO | grants to fill/read transactions |
+| `0x1b18` | `L2_QOS_WRITE_PICKS` | RO | grants to writeback/write-through transactions |
+| `0x1b1c` | `L2_QOS_ATOMIC_PICKS` | RO | grants to atomic RMW transactions |
+| `0x1b20` | `L2_BANK_PARALLEL_CYCLES` | RO | cycles a fill/slot work overlapped in the two banks |
+| `0x1b24` | `L2_BANK_CONFLICT_CYCLES` | RO | cycles a slot action was blocked by a fill on the same bank |
+
+The scheduler is active only on the `L2Sliced` multi-slice external port
+(2..16 slices); single-slice builds have one FIFO core stream. The window is
+disjoint from the existing `0x1880..0x18e7` shared-MMU block and
+`tests/test_host_regs.py` pins every offset.
 
 `--l2 0` (or `AURORA_L2=0` in the environment) bypasses the cache at run time;
 the same binary then runs the pre-G4 path. `AURORA_L2=0` at **build** time

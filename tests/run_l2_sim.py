@@ -12,10 +12,12 @@ runner is the integration gate:
 3. the atomic kernel must forward every L1 atomic through the L2;
 4. ``l2_bench.s`` must show a cold pass of L2 misses followed by a warm pass
    of L2 hits, with external memory reads close to one line per cold miss;
-5. G4.2c: the same 9-kernel differential runs against a hashed-sliced build
-   (``--slices 2``): dumps stay byte-identical, per-slice counters sum to the
-   cache-wide counters, ``l2_bench`` reaches every slice, and ``l2_assoc``
-   keeps its associativity result.
+5. G4.2c/A3b: the same 9-kernel differential runs against hashed-sliced
+   builds (``--slices 1|2|4|8|16``, serial or pipelined): dumps stay
+   byte-identical, per-slice counters sum to the cache-wide counters across all
+   16 slots, ``l2_bench`` reaches every slice evenly, and ``l2_assoc`` keeps
+   its associativity result. ``--only`` selects kernels; ``--skip-if-missing``
+   exits 77 for CTest optional special-build rows.
 
 Usage (after ``scripts/build_sim.sh``)::
 
@@ -370,10 +372,17 @@ def main() -> int:
             if expected_slices > 1:
                 share = [s["slice_req"][i] for i in range(expected_slices)]
                 total = sum(share)
-                check("l2_bench hash balance",
-                      total > 0 and all(4 * v >= total for v in share),
-                      f"per-slice requests {share} (no slice below 25% of "
-                      f"{total})")
+                # Each slice should be within 2x/0.5x of the even share
+                # total/expected_slices (2-slice keeps the historical >=25%
+                # threshold, 16-slice requires >=3.1% and accepts the 98/97/96
+                # distribution of the 1,541-request stream).
+                balanced = total > 0 and all(
+                    2 * expected_slices * v >= total and
+                    2 * v <= 3 * total // expected_slices + 1
+                    for v in share)
+                check("l2_bench hash balance", balanced,
+                      f"per-slice requests {share} (even share "
+                      f"{total / expected_slices:.1f})")
         if case.name == "l2_assoc":
             # Four aliasing lines x 32 passes = 128 data reads. The cold pass
             # misses; every later pass must hit because all four lines fit

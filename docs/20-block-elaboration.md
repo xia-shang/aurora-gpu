@@ -171,11 +171,11 @@ Result on the measured revision:
 
 | Block | Ports | Top instances | Extra ports kept by the standalone block | Monolithic table |
 |---|---|---|---|---|
-| `L2` | 132 | 1 | — | match |
-| `GpuMcu` | 195 | 1 | — | match |
-| `CP` (`CommandProcessor`) | 322 | 1 | — | match |
-| `ROP` | 94 | 1 | — | match |
-| `CU` (`ComputeUnit`, fast) | 167 | 1 | — | match |
+| `L2` | 239 | 1 | — | match |
+| `GpuMcu` | 215 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 362 | 1 | — | match |
+| `ROP` | 98 | 1 | — | match |
+| `CU` (`ComputeUnit`, fast) | 173 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`) | 169 | 2 | — | pass |
 
 The standalone blocks keep ports that firtool drops from the monolithic
@@ -424,9 +424,23 @@ The behavioural model is `hw/rtl/l2_state_array.sv`; firtool treats it as an
 opaque `external module`, so the L2 block's firtool run is **459.3 s → 0.80 s
 (~575×; the branch's earlier run measured 414.2 s → 0.80 s, 518×)** and its
 output is 25.9 MB / 326 037 lines → 419 KB / 5 497 lines. With
-`AURORA_L2_SLICES=2|4` the wrapper instantiates one `L2Slice` (an `L2` with a
-fixed slice id) and therefore one `L2StateArray` macro per slice; the per-slice
-set count is `SETS / slices` and the port contract above is unchanged.
+`AURORA_L2_SLICES=2|4|8|16` the wrapper instantiates that many `L2Slice` cores
+(each an `L2` with a fixed slice id) and therefore one `L2StateArray` macro
+per slice, or two per slice when `AURORA_L2_BANKED=1` splits the set state
+into even/odd banks; the per-slice set count is `SETS / slices` and the port
+contract above is unchanged. The per-slice L2 counter vectors widened to 16
+slots (the L2 block now has 239 ports in the default build) and the top
+connects the extra ports; the ABI check passes for the default and 16-slice
+pipelined/banked/QoS builds. Measured elaboration/build cost for the opt-in
+16-slice pipelined+banked+QoS model (`AURORA_L2_SLICES=16 AURORA_L2_PIPE=1
+AURORA_L2_BANKED=1 AURORA_L2_QOS=1`, separate `build/rtl-blocks-l2pipe16` /
+`build/obj_dir_l2pipe16`): `L2.sv` 26.0 s (vs 6.6 s at 1 slice in the
+current default build), `CU.sv` 185.8 s (the `l2Pipe=true` CU), Verilator 303.8 MB sources in 82 modules ->
+276.4 MB in 430 C++ files, wall 474.1 s with `JOBS=2`, peak allocator usage
+2.8 GB. The default 1-slice build is 244.9 MB sources, 64 modules, 278 C++
+files, 445.6 s, 2.2 GB. Verilator always needs the `AURORA_VMEM_KB`
+address-space limit and the shared build flock; do not run multiple Verilator
+builds at once (see `scripts/build_sim.sh`).
 
 #### Why it was briefly reverted, and why it is kept
 
@@ -598,13 +612,21 @@ scope (see the MMU limitation below).
   error, not a silently smaller design. This file list is encoded in
   `scripts/build_sim.sh`; any other Verilator/ASIC flow must copy it.
 * **Config coupling.** A block `.sv` embeds its parameterisation (widths, L2
-  geometry, CP context count, CU count/cluster grouping, warp count, LSU slot
-  count, MMA/MMU presence). Changing `AuroraConfig` or the environment requires
-  regenerating every block; `SimConfig` is shared by both generators and
-  `build_blocks.sh` lists `Config.scala` and `SimConfig.scala` as dependencies.
-  The staleness check does not hash the environment, so use a separate output
-  directory per profile (as `AURORA_WIDE_SIM=1 scripts/build_sim.sh` does) or
-  pass `--force` when switching switches in place.
+  geometry/slice count/banked/QoS switches, CP context count, CU
+  count/cluster grouping, warp count, LSU slot count, MMA/MMU presence).
+  Changing `AuroraConfig` or the environment requires regenerating every
+  block; `SimConfig` is shared by both generators and `build_blocks.sh` lists
+  `Config.scala` and `SimConfig.scala` as dependencies. The staleness check
+  does not hash the environment, so use a separate output directory per
+  profile (`AURORA_L2_SLICES`/`AURORA_L2_PIPE`/`AURORA_L2_BANKED`/
+  `AURORA_L2_QOS` builds need their own RTL/block/object dirs; `build_sim.sh`
+  accepts `AURORA_RTL_DIR`/`AURORA_BLOCK_RTL_DIR`/`AURORA_OBJ_DIR`/
+  `AURORA_SIM_NAME`) or pass `--force` when switching switches in place.
+  Elaborating 16 L2 slices multiplies the L2 block generation time (~26 s
+  measured) and 2x state macros per slice when banked; Verilator source size
+  grows from 245 MB (default 1 slice) to 304 MB (16-slice pipe/banked/QoS) and
+  peak memory to ~2.8 GB with `JOBS=2` (safe within the 30 GB host, but do not
+  overlap builds; the shared flock serialises them).
 * **Shader cluster is a grouping, not a shared block.** `clusterCUs` groups
   complete CUs in `AuroraConfig`/`AuroraTop` for dispatch/telemetry; the CUs in
   a cluster do not share an LDS, register file, export path or SIMD datapath.
