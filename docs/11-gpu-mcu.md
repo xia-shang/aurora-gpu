@@ -1,7 +1,7 @@
 # GPU firmware processor (GPU MCU)
 
 Status: **RTL-verified control path.** The PicoRV32 submodule is pinned, the
-RV32I firmware image builds, the design elaborates, and the Verilator
+RV32IC (RV32I + compact-instruction extension) firmware image builds, the design elaborates, and the Verilator
 `--mcu-test` runs the complete boot → heartbeat/mailbox → aperture → CP
 ownership → TIMESTAMP+FENCE ring → head/fence readback → preemption → context
 restore → second ring sequence → firmware-built `DISPATCH` of a real `vecadd`
@@ -28,28 +28,41 @@ firmware-scheduler time-slice quantum with workgroup-boundary preemption for
 compute DISPATCH (command-boundary completion fallback for DRAW/unsupported
 commands), a host/user-mode doorbell MMIO register window (`0x1760..0x178f`)
 serviced by the firmware with validation/fault evidence, and cycle/slice/
-doorbell counters in the same window. The gem5 overlay models the original
-host window functionally (it does not execute RV32I and does not model the
-newer evidence windows); the RTL firmware is the end-to-end implementation.
+doorbell counters in the same window. **A2c** adds the firmware packet producer
+(MCU_CMD_PKT_JOB builds type-3-style packet streams and DISPATCH/DRAW/control
+descriptors in GPU memory from compact job specs and arms packet-mode queues),
+verified boot/update with a real SHA-256 payload digest, A/B slot metadata and
+a monotonic anti-rollback floor in persistent MCU-modeled registers, explicit
+and failed-boot rollback with precise fault/status evidence, and the host
+`A2C_*` window at `0x17a0..0x184f`. The firmware is now built with the
+PicoRV32 compact instruction extension (`COMPRESSED_ISA=1`, `-march=rv32ic`)
+so the full SHA-256/A2c control plane fits the 16 KiB SRAM image; this is a
+compact-encoding choice, not a reduction in verification strength. The gem5
+overlay models the original host window functionally (it does not execute
+RV32IC and does not model the newer evidence windows); the RTL firmware is the
+end-to-end implementation.
 See [§9](#9-build-and-verification-status).
 
-**Scope.** This is the **A2b bounded time-slice quantum + host/user doorbell
-MMIO increment over the A1c queue-engine classes / kernel-interface ring and
-A2 firmware scheduler + G7 hardware multi-ring slice**: the CP exposes four
+**Scope.** This is the **A2c firmware packet producer + verified boot/update
+rollback increment over the A2b time-slice/doorbell, A1c queue-engine classes /
+kernel-interface ring, A2 firmware scheduler and G7 hardware multi-ring
+slice**: the CP exposes four
 hardware ring contexts with independent heads/tails/fences/IRQs/faults,
 per-context graphics/compute/shared engine classes (plus a cross-engine
 `WAIT_OTHER` fence wait), and the firmware owns the queue-descriptor table,
 independent per-engine-class dispatch, a kernel command control ring and a
-host/user doorbell MMIO latch with time-slice policy on top of them (legacy
-direct CP programming remains available while the scheduler is disabled).
-Production front-end work still missing: true overlapping graphics+compute
-execution on separate physical engines, hardware completion queues, shared
-CP/DMA IOMMU translation, two-stage/ATS translation, full CU state save/
-restore for DRAW, CU/raster/ROP drain on reset, host-coherent (or uncached)
-ring publication, MCU I-cache/MPU/ECC, real clock/power-domain gating
+host/user doorbell MMIO latch with time-slice policy on top of them, plus a
+firmware packet producer and a SHA-256-verified A/B update/rollback model
+(legacy direct CP programming remains available while the scheduler is
+disabled). Production front-end work still missing: true overlapping
+graphics+compute execution on separate physical engines, hardware completion
+queues, shared CP/DMA IOMMU translation, two-stage/ATS translation, full CU
+state save/restore for DRAW, CU/raster/ROP drain on reset, host-coherent (or
+uncached) ring publication, MCU I-cache/MPU/ECC, real clock/power-domain gating
 (G7.4/A2 provide the functional idle state/counters and separated service
-opcode space only), an MCU packet-ring builder, and authenticated boot/update
-verification with rollback. It is defined in
+opcode space only), authenticated boot with a hardware root of trust/live
+flash update, indirect packet buffers, and full queue-state persistence across
+MCU reset. It is defined in
 [`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware)
 and [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) A2; its
 full-system evidence is V1/V2 in
@@ -89,9 +102,9 @@ its ISC license; the Aurora wrapper/sub-system remains Apache-2.0.
         │  boot / RAM load / mailbox / IRQ              ▲
         ▼                                               │
  ┌────────────────────────── GpuMcu ────────────────────┴─────────────┐
- │  PicoRV32 (RV32I) ── mem_valid/ready ── address decoder             │
+ │  PicoRV32 (RV32IC) ── mem_valid/ready ── address decoder            │
  │      │                                   ├─ 0x0000..0x3fff SRAM      │
- │      │                                   ├─ 0x4000..0x417f MCU MMIO  │
+ │      │                                   ├─ 0x4000..0x43ff MCU MMIO  │
  │      │                                   └─ 0x8000_0000+ aperture    │
  │      │                                                   │           │
  │  context table / scheduler / preemption hook             │           │
@@ -232,13 +245,52 @@ Reasons in `A2B_DOORBELL_LAST[7:4]`: `0` accepted, `1` malformed bits/fault,
 `2` empty/unmapped queue, `3` queue not in CONFIGURED state, `4` disabled,
 `5` owner-token mismatch, `6` engine-class mismatch/invalid class. See §4.11.
 
-### 3.2 MCU (PicoRV32) address map
+### 3.1e A2c firmware packet-producer and boot/rollback window (`0x17a0..0x184f`)
+
+Firmware-owned packet-producer evidence mirrors and persistent boot/update
+metadata live in the free tail after the A2b window and before the assembler
+window at `0x2000`. They are disjoint from all earlier blocks (checked by
+`tests/test_host_regs.py`) and reset only with block/chip reset; the boot
+metadata deliberately survives `MCU_CTL.reset` (firmware reboot) to model a
+persistent slot store and anti-rollback counter. They are not part of
+`PERF_CTL.clear`.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x17a0` | `A2C_PKT_JOBS` | RO | accepted firmware packet jobs |
+| `0x17a4` | `A2C_PKT_BUILT` | RO | packet headers+payloads built by firmware |
+| `0x17a8` | `A2C_PKT_DWORDS` | RO | packet header+payload dwords written by firmware |
+| `0x17ac` | `A2C_PKT_LAST` | RO | `[7:0]` last kind, `[15:8]` queue id, `[23:16]` error code (0 ok) |
+| `0x17b0` | `A2C_PKT_TAIL` | RO | last job packet-stream tail bytes (`ring_base + tail` is committed) |
+| `0x17b4` | `A2C_PKT_HEAD` | RO | last observed CP head bytes at a scheduled queue completion |
+| `0x17b8` | `A2C_PKT_BASE` | RO | last job ring base low 32 bits |
+| `0x17bc` | `A2C_PKT_BYTES` | RO | last job packet-stream byte length |
+| `0x17c0` | `A2C_PKT_FENCE` | RO | last job fence sequence low 32 bits |
+| `0x17c4`/`0x17c8`/`0x17cc`/`0x17d0` | `A2C_BOOT_SLOT0_{FLAGS,VERSION,LEN,ADDR}` | RO | slot A metadata: flags (bit0 valid, bit1 active, bit2 pending, bit3 boot_ok), version, length, payload GPU address |
+| `0x17d4..0x17f0` | `A2C_BOOT_SLOT0_HASH` | RO | slot A SHA-256 digest words 0..7 (big-endian digest words) |
+| `0x17f4`/`0x17f8`/`0x17fc`/`0x1800` | `A2C_BOOT_SLOT1_{FLAGS,VERSION,LEN,ADDR}` | RO | slot B metadata (same layout) |
+| `0x1804..0x1820` | `A2C_BOOT_SLOT1_HASH` | RO | slot B SHA-256 digest words 0..7 |
+| `0x1824` | `A2C_BOOT_ROLLBACK_CTR` | RO | monotonic anti-rollback version floor (highest booted slot version; initially `0x74`) |
+| `0x1828` | `A2C_BOOT_ROLLBACK_COUNT` | RO | rollback events (failed-boot rollback + explicit rollback) |
+| `0x182c` | `A2C_BOOT_UPDATE_ACCEPTED` | RO | update checks accepted and staged |
+| `0x1830` | `A2C_BOOT_UPDATE_REJECTED` | RO | update checks rejected |
+| `0x1834` | `A2C_BOOT_DOWNGRADE_REJECTED` | RO | update checks rejected for version <= rollback floor |
+| `0x1838` | `A2C_BOOT_LAST_STATUS` | RO | `[7:0]` last update/boot status code (`MCU_UPD_*`) |
+| `0x183c` | `A2C_BOOT_LAST_VERSION` | RO | version associated with the last update/boot event |
+| `0x1840` | `A2C_BOOT_LAST_FAULT` | RO | `[7:0]` fault code, `[15:8]` fault slot (0 or 1), `[23:16]` source (0 update check, 1 boot, 2 rollback) |
+| `0x1844` | `A2C_BOOT_COUNT` | RO | firmware boot entries observed |
+
+The write-side firmware view is at MCU MMIO `0x41c0..0x4264` (same order,
+packet counters at `0x41c0..0x41e0`, slot blocks at `0x41e4`/`0x4214`,
+boot counters/status at `0x4244..0x4264`); the firmware owns these registers
+and the host reads the window above.
+
 ### 3.2 MCU (PicoRV32) address map
 
 | Range | Size | Use |
 |---|---|---|
-| `0x0000_0000..0x0000_3fff` | 16 KiB | private firmware SRAM, boot vector at 0, stack top `0x3f00` |
-| `0x0000_4000..0x0000_41ff` | 512 B | MCU control/status, CP shadow, A2/A2b scheduler/doorbell registers (table below) |
+| `0x0000_0000..0x0000_3fff` | 16 KiB | private firmware SRAM, boot vector at 0, stack top `0x4000` (grows down from the top of SRAM) |
+| `0x0000_4000..0x0000_43ff` | 1 KiB | MCU control/status, CP shadow, A2/A2b/A2c scheduler, packet and boot registers (table below) |
 | `0x8000_0000..0x8fff_ffff` | 256 MiB | GPU/system-memory aperture; IOVA = `MCU_MEM_BASE + (addr & 0x0fff_ffff)`. When the G4.5 IOMMU is enabled the IOVA is translated through the selected PASID; otherwise it bypasses to `PA = IOVA` |
 
 The aperture is **not** a separate memory: the MCU memory master joins the
@@ -339,6 +391,10 @@ the same UMA path as every other GPU master.
 | `0x41b0` | `A2B_DOORBELL_INVALID` | RW | invalid host doorbells mirror |
 | `0x41b4` | `A2B_DOORBELL_FAULTS` | RW | malformed host doorbell faults mirror |
 | `0x41b8` | `A2B_DOORBELL_LAST` | RW | last doorbell result mirror |
+| `0x41c0..0x41e0` | `PKT_JOBS`/`PKT_BUILT`/`PKT_DWORDS`/`PKT_LAST`/`PKT_TAIL`/`PKT_HEAD`/`PKT_BASE`/`PKT_BYTES`/`PKT_FENCE` | RW | A2c firmware packet-producer evidence mirrors (`A2C_PKT_*`) |
+| `0x41e4..0x4210` | `BOOT_SLOT0` block (flags, version, length, addr, hash0..7) | RW | persistent slot A metadata (see §3.1e) |
+| `0x4214..0x4240` | `BOOT_SLOT1` block (flags, version, length, addr, hash0..7) | RW | persistent slot B metadata |
+| `0x4244..0x4264` | `BOOT_ROLLBACK_CTR`/`ROLLBACK_COUNT`/`UPDATE_ACCEPTED`/`UPDATE_REJECTED`/`DOWNGRADE_REJECTED`/`LAST_STATUS`/`LAST_VERSION`/`LAST_FAULT`/`BOOT_COUNT` | RW | A2c boot/update counters and precise status/fault evidence |
 
 The `CP_CTX_SEL` default is 0, so firmware that never writes it keeps the
 pre-G7 single-ring view: all `CP_RING_*`/`CP_FENCE_*`/`CP_STATUS`/`CP_FAULT`
@@ -418,8 +474,8 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x1a` | `IOMMU_REG` | MCU IOMMU MMIO offset (`0xa4..0xd4`) | the 32-bit IOMMU register, or `0xffff_ffff`/error for an out-of-range offset |
 | `0x1b` | `IOMMU_CLEAR` | 0 | 0, after clearing the sticky IOMMU fault record |
 | `0x1c` | `IRQ_HOLD` | bounded loop count (`& 0xffff`, 0 -> 1) | argument, after servicing nested sources at safe points |
-| `0x1d` | `BOOT_INFO` | 0 | boot/version/update word (`MCU_REG_BOOT_INFO`) |
-| `0x1e` | `UPDATE_CHECK` | GPU address of an 8-word image header | status word `[7:0]` version, `[15:8]` update status, `[31:16]` staged length |
+| `0x1d` | `BOOT_INFO` | 0 | `[7:0]` active slot version, `[15:8]` last update/boot status, `[31:16]` staged/active length |
+| `0x1e` | `UPDATE_CHECK` | GPU address of a 16-word extended image header (64 bytes) | status word: active version, verified/staged status, staged length; status 1 on rejection |
 | `0x40` | `SCHED_CONFIG` | GPU address of a 16-word queue descriptor | 0, or validation error code with status 1 |
 | `0x41` | `SCHED_DOORBELL` | queue id `0..7` | queue id on success; marks a configured queue ready and increments submits |
 | `0x42` | `SCHED_PREEMPT` | queue id of the running queue | queue id; requests CP workgroup-boundary preemption |
@@ -429,22 +485,25 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x46` | `SCHED_STATUS` | 0 | packed scheduler state (`MCU_SCHED_STATE` format) |
 | `0x47` | `SCHED_RESUME` | queue id of a paused queue | queue id; clears CP preemption and makes the queue ready to resume its saved cursor |
 | `0x48` | `SCHED_QUANTUM` | quantum in MCU clock cycles (`0` disables time-slicing) | written quantum value; published at `A2B_SCHED_QUANTUM` |
+| `0x49` | `PKT_JOB` | GPU address of a 31-word packet job spec (§4.12) | `(packets_built << 8) \| queue_id` on success, or `MCU_PKT_ERR_*` with status 1 |
 | `0x50` | `PWR_CTL` | new `PWR_CTL` value | written value (firmware-visible idle policy control) |
 | `0x51` | `PWR_STATUS` | 0 | `[15:0]` PWR_CTL, `[16]` idle state, `[17]` IRQ mailbox mode |
 | `0x52` | `PWR_IRQ_MODE` | bit0 | new mailbox IRQ/poll mode (alias of `IRQ_MODE`) |
 | `0x60` | `SVC_BOOT_INFO` | 0 | boot/version/update word (alias of `BOOT_INFO`) |
-| `0x61` | `SVC_UPDATE_CHECK` | GPU address of an 8-word image header | update validation verdict (alias of `UPDATE_CHECK`) |
+| `0x61` | `SVC_UPDATE_CHECK` | GPU address of a 16-word extended image header | update validation verdict (alias of `UPDATE_CHECK`) |
+| `0x62` | `SVC_BOOT_ROLLBACK` | 0 | explicit rollback to the valid known-good alternate slot; reply boot-info word, status 1 with `NO_ROLLBACK_SLOT` if none |
 | `0x70` | `KCMD_RING_CTL` | GPU address of a 4-word control-ring descriptor (base_lo/base_hi/size/tail) | 0, or `KCMD_ERR_RING`/`KCMD_ERR_ADDR` with status 1 |
 | `0x71` | `KCMD_DOORBELL` | new control ring producer tail (16-byte aligned, within head+size) | committed tail, or `KCMD_ERR_RING` with status 1 |
 | `0x72` | `KCMD_CLEAR_FAULT` | 0 | 0; clears the latched control-record fault so the repaired head record is retried |
 | `0x73` | `KCMD_QUERY` | field selector 0..7 | packed state / head / tail / doorbells / cmds / faults / last-fault / fault offset |
 
-The A2 service split gives scheduling (`0x40..0x47`), power/idle + mailbox
-IRQ (`0x50..0x52`) and boot/update (`0x60..0x61`) disjoint opcode spaces. The
+The A2 service split gives scheduling (`0x40..0x49`), power/idle + mailbox
+IRQ (`0x50..0x52`) and boot/update (`0x60..0x62`) disjoint opcode spaces. The
 legacy opcodes `0x10..0x1e` remain valid aliases and are still used by
 existing tests/firmware. These are firmware service boundaries on one MCU,
-not separate processors or hardware protection domains; boot/update remains a
-header/checksum validation handshake, not a cryptographic verifier.
+not separate processors or hardware protection domains; boot/update is a
+functional SHA-256 integrity gate and A/B metadata model, not a hardware root
+of trust or secure-boot implementation (§4.7).
 
 ### 4.1 Context descriptor
 
@@ -597,19 +656,75 @@ entries and event-driven exits. No power or energy numbers are fabricated.
 Default policy is disabled, preserving the always-on heartbeat behaviour for
 older hosts; `--mcu-test` enables it explicitly.
 
-### 4.7 G7.4 safe-boot / update handshake
+### 4.7 G7.4 safe-boot / update handshake, extended verified boot/update + rollback (A2c)
 
-`MCU_CMD_UPDATE_CHECK` validates an 8-word image header staged in GPU memory:
-magic `0x4750_5546` ("GPUF"), version, length (`1..16384`), entry and an
-additive checksum of the first four words. The verdict, version and accepted
-length are latched in `BOOT_INFO` (`0x40fc` and `MCU_EXT_BOOT_INFO`). Status 0
-means the image may be installed by the existing reset + RAM-window reload
-path; nonzero rejects it with `BAD_MAGIC`/`BAD_LENGTH`/`BAD_CHECKSUM`.
+The original G7.4 handshake validated an 8-word header (magic `0x4750_5546`
+"GPUF", version, length `1..16384`, entry and an additive checksum of the
+first four words) and latched the verdict/version/length in `BOOT_INFO`
+(`0x40fc`/`MCU_EXT_BOOT_INFO`). **A2c extends this into a real integrity gate
+and A/B rollback model** while keeping the same mailbox opcodes (`0x1e`,
+`0x1d`, service aliases `0x60..0x62`) and `BOOT_INFO` field layout:
 
-This is a bounded *safe-boot handshake*, not a live firmware update: the
-running firmware never overwrites its own SRAM, there is no A/B slot, rollback
-counter or authenticated image signature yet. A genuine update protocol needs a
-boot ROM/loader and a persistent slot, both out of scope for G7.4.
+- **Extended header (16 words = 64 bytes at the header GPU address).** Words
+  0..4 are unchanged (`magic`, `version`, `length`, `entry`, additive
+  `checksum`). Words 5..7 are reserved and must be zero (`BAD_HDR` otherwise).
+  Words 8..15 are the **SHA-256** digest of the payload at `header + 64`,
+  `length` bytes, each word the standard SHA-256 32-bit digest word
+  (big-endian byte significance, i.e. `int.from_bytes(digest[4i:4i+4], "big")`).
+  The payload length must be 4-byte aligned and `<= 16384`; firmware computes
+  SHA-256 in its own code over the aperture payload bytes and compares all
+  eight digest words (plus the legacy magic/length/checksum checks). Because
+  the boot IOMMU self-test leaves the aperture identity-mapped for the low
+  2 MiB, update headers/payloads (and A2c packet rings/descriptors) must live
+  in that low address window. This is a
+  real cryptographic-strength hash gate, not a checksum-only path.
+- **Persistent slot metadata (modeled in RTL registers that survive
+  `MCU_CTL.reset`/firmware reboot).** Two slots A/B each hold flags
+  (`valid`, `active`, `pending`, `boot_ok`), a 32-bit version, length, payload
+  GPU address and the 8-word SHA-256 digest; see §3.1e for the host/MCU
+  layout. Reset factory state is slot A `valid|active|boot_ok`, version
+  `0x74`; slot B invalid. A monotonic **anti-rollback floor**
+  (`BOOT_ROLLBACK_CTR`, initially `0x74`) is the minimum accepted update
+  version and never decreases.
+- **Update check (`UPDATE_CHECK` / `SVC_UPDATE_CHECK`).** Validation order:
+  magic (`BAD_MAGIC=1`), length/alignment (`BAD_LENGTH=2`), reserved header
+  words (`BAD_HDR=8`), legacy additive checksum (`BAD_CHECKSUM=3`),
+  `version > rollback_floor` (`BAD_VERSION=5`; increments
+  `DOWNGRADE_REJECTED`, checked before hashing so rejected downgrades need no
+  hash work), then SHA-256 payload digest (`BAD_HASH=4`). A valid update is
+  staged into the inactive slot with flags `valid|pending`, version/length/
+  address/digest, leaving the active slot and `BOOT_INFO` version unchanged
+  until reboot; `BOOT_INFO` reports status 0 and the staged length. On any
+  rejection the persistent slot metadata is unchanged, precise status/version/
+  fault-slot/source evidence is latched in the A2C window, and status 1 is
+  returned. Repeated staging is allowed; the inactive slot is overwritten.
+- **Boot verification and apply.** On every firmware entry `boot_start()`
+  increments `BOOT_COUNT` and, if a slot is pending, re-computes SHA-256 over
+  the stored payload address/length and re-checks the digest and version
+  floor (the payload is not trusted just because update-check accepted it).
+  On success the pending slot becomes active/boot_ok, the other slot keeps
+  valid/boot_ok without active, `BOOT_ROLLBACK_CTR` is raised to the new
+  version, and `BOOT_INFO` reports the new active version with status 0. On
+  failure the pending slot is invalidated (flags cleared), the previous
+  active slot remains in control, `BOOT_ROLLBACK_COUNT` increments, the
+  last status is the precise failure (`BAD_HASH` / `BAD_LENGTH` /
+  `BAD_VERSION`), and `A2C_BOOT_LAST_FAULT` records code/slot/source.
+- **Explicit rollback (`SVC_BOOT_ROLLBACK`, `0x62`).** Switches active back
+  to the alternate slot only if it is `valid|boot_ok`; clears the left slot's
+  active+boot_ok bits (it stays valid), increments `BOOT_ROLLBACK_COUNT`, sets
+  status `ROLLED_BACK=6`, and leaves the rollback floor unchanged (so the
+  rolled-back-to old version cannot be re-staged as an update). With no valid
+  known-good alternate slot it rejects with `NO_ROLLBACK_SLOT=7`, status 1.
+- **Honest limits.** This models slot metadata and persistent state in RTL
+  registers that survive MCU reset, and re-hashes a payload still present in
+  GPU memory; it is **not** a hardware root of trust, signed firmware chain,
+  one-way OTP/fuse anti-rollback, flash/NVM slot store, live SRAM update, or
+  power-loss-atomic update. The SHA-256 algorithm and firmware itself are
+  host-loaded through the existing RAM window, so an attacker with host RAM
+  access is outside the threat model. The original 8-word header and its
+  tests were extended to the 16-word header; an 8-word header with zero or
+  missing digest words is rejected as `BAD_HASH` (verification strength is not
+  silently reduced).
 
 ### 4.8 A2 hardware queue descriptor table and scheduler
 
@@ -718,22 +833,21 @@ contexts continue to work while the scheduler is disabled (the boot default);
 the scheduler owns CP contexts only after `SCHED_MODE` is enabled. The MCU
 now programs the CP's per-context framing mode through `CP_CTX_RING_MODE`, so
 a scheduler queue descriptor with the packet flag executes a packet-stream
-ring built in GPU memory; there is still no firmware packet builder/encoder
-in this increment.
+ring built in GPU memory; A2c adds the firmware packet producer (§4.12).
 
 ### 4.9 A2 service split (functional model)
 
 The mailbox service split is structural in firmware, not a security
 boundary: all three service spaces run on the same PicoRV32 MCU with the same
-privilege and SRAM. Scheduler commands are `0x40..0x47`, power/idle and
+privilege and SRAM. Scheduler commands are `0x40..0x49`, power/idle and
 mailbox IRQ commands are `0x50..0x52`, and boot/update commands are
-`0x60..0x61` (legacy opcodes remain aliases). Power/idle service writes the
+`0x60..0x62` (legacy opcodes remain aliases). Power/idle service writes the
 same functional `PWR_CTL` register the host window uses; the RTL still models
 idle/clock gating functionally with counters, not real clock/power-domain
-gating. Boot/update service exposes the same header/magic/length/additive
-checksum validation as before; it rejects a tampered header but provides no
-signature verification, A/B slots, rollback counter or authenticated boot
-chain. No cryptographic strength is claimed.
+gating. Boot/update service is the A2c SHA-256-verified A/B slot/rollback
+model (§4.7): it rejects bad headers/hashes and downgrades with precise
+evidence, but there is no signature, hardware root of trust, secure-boot ROM
+or live flash update, so no secure-boot strength is claimed.
 
 ### 4.10 A1c kernel command-interface ring (firmware-owned control queue)
 
@@ -827,14 +941,100 @@ register, not a hardware-protected user/kernel boundary (there is no MMU/PMEM
 between host and firmware), and host writes to an already-pending bit update
 the latched owner/engine for that queue.
 
+### 4.12 A2c firmware packet producer (`MCU_CMD_PKT_JOB`, `0x49`)
+
+`MCU_CMD_PKT_JOB` (`0x49`, scheduler service opcode space) takes the GPU
+address of a 31-word little-endian job spec. The host stages only the job
+spec, workload kernels/constants/vertex data and zeroed destination memory;
+the **firmware itself** writes every packet header, payload dword and (for
+DISPATCH/DRAW) the complete descriptor through its aperture, then installs a
+packet-mode queue record in its SRAM table and arms it `READY` for the normal
+scheduler/CP path. The host never writes packet headers or payloads.
+
+Job spec layout (word offsets, all 32-bit little-endian):
+
+| Word | Field | Notes |
+|---|---|---|
+| 0 | `kind` | 0 control, 1 `DISPATCH`, 2 `DRAW`; others rejected `MCU_PKT_ERR_KIND=1` |
+| 1 | `queue_id` | `0..7`, else `MCU_PKT_ERR_QID=2` |
+| 2 | `ring_base` | GPU address, 64-byte aligned, non-zero, `ring_base+size <= 256 MiB` |
+| 3 | `ring_size` | power of two in `64..0x1000000`; total stream must fit |
+| 4/5 | `fence_lo`/`fence_hi` | queue fence sequence; FENCE packet retires this sequence |
+| 6 | `priority` | `0..3` |
+| 7 | `owner` | `[7:0]` owner tag stored in the queue record |
+| 8 | `engine` | 0 shared, 1 graphics, 2 compute; 3 rejected `MCU_PKT_ERR_FLAGS=6` |
+| 9 | `descriptor_addr` | GPU address; 32-byte aligned, fits; required only for kinds 1/2 |
+| 10 | `timestamp_addr` | optional; if non-zero 8-byte aligned inside one 64-byte line; emits TIMESTAMP before FENCE |
+| 11..19 | DISPATCH fields | `code, const, entry, grid_x, grid_y, grid_z, block_x, block_y, block_z` (kind=1) |
+| 11..30 | DRAW fields | `vs_code, vs_const, vs_grid_{x,y,z}, vs_block_{x,y,z}, tri_count, vertex_base, frag_base, fb_base, count_addr, fs_code, fs_const, flags, viewport_w, viewport_h, depth_base, vertex_count` (kind=2) |
+
+Bounded packet subset and exact layout (all headers type `3`, payload counts
+as defined in `docs/cp-abi.md` §2.1; every final flags word is zero, ordering
+is enforced with an explicit FENCE packet rather than header flags):
+
+| kind | Firmware-built packets (ring order) | Firmware-built descriptor | Bytes |
+|---|---|---|---|
+| 0 control | `NOP(count=1,flags=0)`, optional `TIMESTAMP(count=3, addr_lo,0,0)`, `FENCE(count=3, seq_lo,seq_hi,0)` | none | 24 or 40 |
+| 1 DISPATCH | `DISPATCH(count=3, desc_lo,0,0)`, optional `TIMESTAMP`, `FENCE` | 64-byte DISPATCH descriptor at `descriptor_addr` (zeroed then code/entry/const/grid 3-D/block 3-D filled) | 32 or 48 |
+| 2 DRAW | `DRAW(count=3, desc_lo,0,0)`, optional `TIMESTAMP`, `FENCE` | 128-byte DRAW descriptor at `descriptor_addr` (zeroed then VS/FS code+const, 3-D grid/block, vertex_count/tri_count/vertex_base/frag_base/fb_base/depth_base/count_addr, ROP flags, viewport width/height filled) | 32 or 48 |
+
+Exact write/alignment/ring behavior:
+
+- Firmware writes the stream starting at ring offset `0` (one job per queue
+  arm), in little-endian 32-bit aperture stores: header word
+  `(3<<30)|((count&0x3fff)<<16)|opcode`, then `count` payload dwords. The
+  entire stream must fit in `ring_size` (no wrap inside a firmware job; total
+  bytes are 24/32/40/48 as above); a bad ring base/alignment/geometry or a
+  stream that does not fit returns `MCU_PKT_ERR_RING=4`. Descriptor
+  size/alignment failures return
+  `MCU_PKT_ERR_DESC=5`; busy (`RUNNING`/`PAUSED`) queues return
+  `MCU_PKT_ERR_STATE=3`. Validation errors leave the queue table unchanged
+  and return status 1; errors after the job spec has been fetched also publish
+  the error in `A2C_PKT_LAST[23:16]` (a malformed/out-of-range job-spec
+  pointer returns `MCU_PKT_ERR_DESC` before latching `PKT_LAST`).
+- The CP validates the resulting headers with the normal A1b rules: header
+  type 3 (`0x4c`), count 1/3/opcode fixed layout (`0x4e`), supported packet
+  opcodes (`0x4d`), ring wrap (`0x50`), truncation vs committed tail (`0x4f`),
+  and reserved flag bits (`0x51`). The queue tail is the exact byte length
+  written and the queue record selects packet framing (`CP_CTX_RING_MODE=1`).
+- The CP executes the firmware-built stream identically to a host-built
+  packet ring and the legacy path: DISPATCH launches the same kernel with
+  word-exact outputs, DRAW produces the same raster/FS/ROP colour buffer, and
+  TIMESTAMP/FENCE retire to the same destination/fence sequence. Evidence is
+  published in `A2C_PKT_*` (§3.1e): `PKT_JOBS`, cumulative `PKT_BUILT`
+  packets and `PKT_DWORDS`, and the last job's kind/queue/error, ring base,
+  stream bytes/tail, fence and observed CP head at queue completion (A2c test stages complete only the firmware packet queue before reading it). The CP's
+  own `CP_PKT_PACKETS`/`CP_PKT_PAYLOAD_DWORDS` counters also advance.
+- Bounded scope: only the three job kinds and packet layouts above; no
+  indirect command buffers, no COPY/FILL, no multi-job chaining in one ring,
+  and each job occupies the queue's ring from offset 0. Host-created packet
+  rings (A1b) and legacy rings remain available unchanged.
+
+### 4.13 A2c verified boot/update rollback model and evidence
+
+The boot/update protocol, 16-word header, SHA-256 digest, A/B slot flags,
+monotonic rollback floor and fault codes are specified in §4.7; the
+host-visible window is §3.1e. The SHA-256 compression and one-shot streaming
+over the aperture payload are in firmware (`sw/gpu-fw/main.c`), so the digest
+is recomputed over the actual payload bytes both at `UPDATE_CHECK` and again
+at the next boot for a pending slot; slot metadata is stored in persistent
+MCU-modeled RTL registers that are not cleared by `MCU_CTL.reset`, and the
+firmware loads/stores them through the MCU MMIO window `0x41e4..0x4264`.
+`BOOT_INFO` keeps its existing packing (`[7:0]` active version, `[15:8]`
+last status code, `[31:16]` staged/active length). No signature key,
+certificate, secure-boot ROM, live SRAM update, or power-fail atomicity is
+implemented or claimed.
+
 ## 5. Boot flow
 
 1. Host holds the MCU in reset (`MCU_CTL = 2`).
 2. Host streams `gpu_fw.bin` through `MCU_RAM_ADDR/DATA/WE` (auto-increment).
 3. Host writes `MCU_CTL = 1`: PicoRV32 leaves reset at `PROGADDR_RESET = 0`.
-4. `start.S` sets `sp = 0x3f00`, zeroes `.bss`, calls `main`.
-5. `main` writes `STATUS.fw_ready = 1`, initialises the heartbeat and enters
-   the scheduler loop.
+4. `start.S` sets `sp = 0x4000`, zeroes `.bss` (including `.sbss`), calls `main`.
+5. `main` initialises the IOMMU self-test, runs `boot_start()` (re-verifies
+   a pending update slot with SHA-256 and applies or rolls it back), writes
+   `STATUS.fw_ready = 1`, initialises the heartbeat and enters the scheduler
+   loop.
 6. Host polls `MCU_STATUS.fw_ready`, then uses the mailbox. For ring work it
    sets `MCU_CTL.cp_owner`, writes a context descriptor in GPU memory, sends
    `CTX_CONFIG`, then `DOORBELL`, then `FENCE_WAIT`/`CP_HEAD`/`CP_STATUS`.
@@ -850,7 +1050,7 @@ script asserts this.
 
 Implemented and exercised end-to-end in RTL by `--mcu-test`:
 
-- Real open-source RV32I core executing firmware from private SRAM.
+- Real open-source PicoRV32 RV32IC core executing firmware from private SRAM.
 - Host boot/RAM-download, reset, heartbeat, single-outstanding mailbox with
   explicit valid/error/status bits and a race-free ack-before-process order.
 - Four-entry GPU context table and four hardware CP contexts, context
@@ -896,6 +1096,20 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   the firmware writes the ring header/descriptor through the aperture,
   programs the CP, rings the doorbell and waits for launch+fence. The
   `--mcu-test` `vecadd` verifies all 32 output words.
+- A2c firmware packet producer: the host supplies compact job specs and
+  workload data; firmware builds valid type-3 packet streams and full
+  DISPATCH/DRAW descriptors in GPU memory and arms packet-mode queues. Real
+  vecadd and triangle DRAW jobs execute through the CP with word-exact
+  outputs, exact colour buffers, fences, timestamps, CP packet counters and
+  firmware ring base/tail/head/count evidence.
+- A2c verified boot/update + rollback: SHA-256 over the update payload
+  (host-computed digest checked by firmware), persistent A/B slot metadata in
+  MCU-modeled RTL registers surviving MCU reboot, monotonic anti-rollback
+  version floor, precise rejection at update-check (bad magic/length/header/
+  checksum/hash/version) and at boot-time re-verification, explicit rollback,
+  failed-boot rollback to the prior slot, and recovery with a fresh valid
+  update. All of this is a functional integrity model, not a hardware root of
+  trust or live flash updater.
 - Interrupt-driven mailbox mode: PicoRV32 `maskirq` + a real `retirq` handler
   in `start.S`; `IRQ_STATS` proves the command was serviced by the handler.
 - CP `TIMESTAMP` stores are line aligned internally, so timestamps at any
@@ -943,12 +1157,13 @@ without touching another context.
   the four CP contexts (at most four suspended queues). Still missing: true
   concurrent graphics+compute execution on separate physical engines,
   hardware completion queues, indirect command buffers inside packets, a
-  firmware packet builder/encoder, shared GPU MMU/TLB hierarchy, and
+  general multi-job packet encoder, shared GPU MMU/TLB hierarchy, and
   per-queue hardware doorbells with user/kernel protection (the A2b doorbell
   is a firmware-serviced MMIO latch; the mailbox and kernel ring remain
-  additive paths). Queue descriptors and evidence windows are functional-model
-  state in MCU SRAM; they are lost on MCU reset unless the host reloads the
-  firmware/descriptors.
+  additive paths). The firmware packet producer is bounded to the §4.12 job
+  kinds/layouts. Queue descriptors and scheduler evidence are functional-model
+  state in MCU SRAM and are lost on MCU reset; A2c boot slot/counter metadata
+  is modeled in RTL registers that survive MCU reset but not chip reset.
 - **Launch spec is deliberately small.** `MCU_CMD_LAUNCH` takes one x-dimension
   grid/block pair (no 2-D/3-D dispatch, no shared-memory size, no priority)
   and submits into the current context ring. Extending the spec to the full
@@ -965,7 +1180,7 @@ without touching another context.
 - **SRAM is a combinational-read `Mem` in Chisel.** Verilator-correct and
   synthesizable as distributed RAM; production should use a registered-read
   block RAM (the PicoRV32 ready handshake already supports the extra cycle).
-- **gem5 MCU model does not execute RV32I** and does not perform the aperture
+- **gem5 MCU model does not execute RV32IC** and does not perform the aperture
   DMA read from the mailbox path (it returns an error); it models the
   firmware-visible control plane and CP status. Mailbox commands are handled
   synchronously in the SimObject, so the RTL ack-ordering race cannot occur
@@ -979,12 +1194,24 @@ without touching another context.
   declares idle, counts gated cycles and measures wake latency, but the
   PicoRV32 clock is not physically stopped and there is no power/thermal
   telemetry or per-context power state. The A2 power/idle service opcode
-  space is a firmware-service split only. Firmware update is a
-  header/checksum validation handshake only (no live SRAM update, A/B slot,
-  rollback counter or signature); tampered headers are rejected, but this is
-  not authenticated boot. There is no autonomous reset sequencer in
-  firmware; per-context hang detection lives in the CP (G7.6), not in a
-  scheduler-level policy.
+  space is a firmware-service split only. A2c verification uses a real
+  SHA-256 hash gate over the update payload and persistent A/B slot flags plus
+  a monotonic rollback floor, but there is no signature/public key, hardware
+  root of trust, secure-boot ROM, OTP/fuse counter, flash/NVM slot store,
+  live SRAM overwrite, or power-loss atomicity; slot metadata and payloads
+  are modeled in RTL registers and GPU memory. There is no autonomous reset
+  sequencer in firmware; per-context hang detection lives in the CP (G7.6),
+  not in a scheduler-level policy.
+- **Compact instruction extension and stack budget.** The firmware core enables
+  PicoRV32 `COMPRESSED_ISA=1` and builds RV32IC (`-march=rv32ic`) so the full
+  SHA-256, A/B rollback and packet-producer control plane stays inside the
+  16 KiB private SRAM; the hand-written `start.S` uses `.option norvc` for
+  fixed 32-bit entry/IRQ instructions. This is an encoding/size choice, not a
+  reduction in the A2c verification gate. `.bss` ends at `0x3d5c`, leaving
+  `676` bytes to `_stack_top=0x4000`; the deepest static main+IRQ chain
+  (`main` 80 + `kcmd_poll` 80 + `queue_desc_apply` 96 + `_irq_entry` 80 +
+  `irq_handler` 16 + `do_update_check` 96 + `sha256` 160 + `sha_comp` 32 =
+  640 B) leaves 36 bytes of headroom.
 - **The direct `GPU_LAUNCH` doorbell** is a bring-up path for running a legacy
   kernel from firmware; it is ignored while the CP is enabled. Production
   firmware uses the CP ring.
@@ -999,42 +1226,44 @@ without touching another context.
 | `hw/src/main/scala/aurora/DeviceIommu.scala` | G4.5 per-PASID device IOMMU (PASID table, Sv39 wrapper, IOTLB flush, fault record) |
 | `hw/src/main/scala/aurora/AuroraTop.scala` | MCU integration, arbiter port, CP ownership mux |
 | `hw/src/main/scala/aurora/Host.scala` | host MCU window constants |
-| `sw/gpu-fw/` | `link.ld`, `start.S`, `main.c`, `gpu_mcu.h` (IOMMU self-test in `main.c`) |
-| `scripts/build_gpu_fw.sh` | RV32I firmware build |
+| `sw/gpu-fw/` | `link.ld`, `start.S`, `main.c`, `gpu_mcu.h` (IOMMU self-test, A2c SHA-256/boot/A-B/rollback and packet producer in `main.c`) |
+| `scripts/build_gpu_fw.sh` | RV32IC (RV32I + compact extension) firmware build |
 | `sim/main.cpp` | `--gpu-fw`, `--mcu-test`, `FW` script command |
 | `tests/run_gpu_mcu_sim.py` | Verilator end-to-end MCU runner; asserts every stage |
 | `tests/programs/sched_grid.s` | A2 scheduler preemption two-grid compute kernel |
 | `tests/run_a1c_engine_sim.py` | A1c dedicated graphics/compute engine + kernel-ring RTL system test |
 | `tests/run_a2b_sched_sim.py` | A2b directed simulator-script test for mailbox quantum config, MMIO doorbells and time-slicing |
+| `tests/run_a2c_fw_sim.py` | A2c directed simulator-script test for firmware-built packets, verified update, explicit/failed-boot rollback and recovery |
 | `tests/iommu/` | standalone device-IOMMU Verilator TB + differential runner |
 | `tests/test_iommu_model.py` | independent Python model of the PASID table and translation |
 | `thirdparty/aurora-gem5/` | functional MCU model + `mcu-mailbox` smoke test |
 
 ## 9. Build and verification status
 
-Verified in this worktree (branch `feature/tsched`, based on master `379dabf`)
+Verified in this worktree (branch `feature/fwprod`, based on `6bd7266`)
 with the serial, memory-capped build flow:
 
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32I firmware build (`scripts/build_gpu_fw.sh`, `-Os`) | pass, `gpu_fw.bin` = 14,279 B (16 KiB limit) |
+| RV32IC firmware build (`scripts/build_gpu_fw.sh`, `-Os`) | pass, `gpu_fw.bin` = 14,743 B (16 KiB limit; SHA-256 `3a1a3c0480f45c7a5a2bea6cec85dcef1cebfd3981190601e45aa7445955d6fd`) |
 | Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass, block ABI check OK (`L2 132`, `GpuMcu 215`, `CP 362`, `ROP 94`, `CU 173` ports) |
 | Verilator model (`SKIP_RTL=1 scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 431.6 s incremental-verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
-| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 153 named stages, **615,866 cycles** |
-| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 153 stages |
-| Targeted CTest rows (`preempt_rtl`, `cp_vm_rtl`, `packet_ring_rtl`, `a1c_engines_rtl`, `a2b_sched_rtl`, `mcu_fw_rtl`) | pass (full RTL rows; `mcu_fw_rtl` runs the 153-stage test; `a2b_sched_rtl` passes the directed script in 110,279 cycles) |
-| Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl' -j4`) | 41 pass + `cts_deqp_api` skip (42 tests) |
-| Python suite (`PYTHONPATH=sw python3 -m unittest discover -s tests`) | 523 tests, 5 skipped, OK |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 177 named stages, **940,851 cycles** |
+| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 177 stages |
+| Targeted CTest rows (`preempt_rtl`, `cp_vm_rtl`, `packet_ring_rtl`, `a1c_engines_rtl`, `a2b_sched_rtl`, `a2c_fw_rtl`, `mcu_fw_rtl`) | **PASS**: CTest `preempt_rtl` 11.41 s, `cp_vm_rtl` 3.50 s, `packet_ring_rtl` 4.93 s, `a1c_engines_rtl` 46.50 s, `a2b_sched_rtl` 420.37 s, `a2c_fw_rtl` 917.48 s; `mcu_fw_rtl` runner (`python3 tests/run_gpu_mcu_sim.py`) PASS 177 stages / 940,851 cycles (same script wrapped by the CTest row) |
+| Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl' -j2`) | 43 pass + `cts_deqp_api` skip (44 tests) |
+| Python suite (`PYTHONPATH=sw python3 -m unittest discover -s tests`) | 524 tests, 5 skipped, OK |
 | CP benches (`tests/cp/run.sh`, `run_ctx.sh`, `run_preempt.sh`, `run_vm.sh`, `run_pkt.sh`) | all PASS; A1c adds phases 12–14 to `cp_ctx_tb` (1,681 cycles) |
-| A2b directed script RTL (`tests/run_a2b_sched_sim.py` / CTest `a2b_sched_rtl`) | **PASS** 336.5 s: 110,279 cycles, `quantum=1000`, compute `slices=3`/`expiries=2`/`slice_cycles=2579`, graphics `deferred=2`/`pixels=72/72`, doorbell `accepted=2`/`invalid=3`/`faults=1` |
+| A2b directed script RTL (`tests/run_a2b_sched_sim.py` / CTest `a2b_sched_rtl`) | **PASS**: `quantum=1000`, compute `slices=3`/`expiries=2`/`slice_cycles=2799`, graphics `deferred=2`/`pixels=72/72`, doorbell `accepted=2`/`invalid=3`/`faults=1` |
+| A2c directed script RTL (`tests/run_a2c_fw_sim.py` / CTest `a2c_fw_rtl`) | **PASS**: 282,003 cycles, firmware-built packets=2/bytes=32, real 4-WG vecadd outputs exact, firmware-built DRAW descriptor/stream renders exact 16x16 colour buffer, SHA-256 update accepted/activated across cold firmware reload (v0x75), explicit rollback (v0x74, floor 0x75), downgrade/corrupt-payload rejected, failed-boot rollback (code 4/slot 1/source 1), recovery v0x76 active, independent Python `hashlib` digest |
 | A1c engine RTL (`tests/run_a1c_engine_sim.py` / CTest `a1c_engines_rtl`) | **PASS** 50.35 s: real triangle DRAW + vecadd on dedicated graphics/compute engines in both submission orders, cross-engine `WAIT_OTHER`, preempt/reset isolation, wrong-engine `0x55`/reserved `0x56`, legacy shared ring; `both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass |
 | SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | historical G7/A1a measurements retained: `--mmu` 198,946 cycles, default 10,697, `--ring` 12,004, `--ring-multi` 231,565, `--triangle32` 108,530 |
 | gem5 functional MCU model | not rebuilt/run; the new queue-engine and kernel command ring evidence windows/opcodes are RTL/firmware only. The RTL test above is the end-to-end reference. |
 
-The 153 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
+The 177 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
 bitmap, live status, remapped/read-only IOVA reads, contained fault
 code/address, clear), the G7 two-context group (`ctx1`
 config/doorbell/fence/head/timestamp, `ctx-count`/`ctx-state`, `ctx0`
@@ -1083,7 +1312,7 @@ group, and the G7.4 groups:
   fence IRQ bit), `mcu-sched-priority-output` (32/32 real vecadd words),
   `mcu-sched-packet-mode`/`-done` (descriptor selects packet framing; packet
   NOP/FENCE/TIMESTAMP executes and packet counters advance),
-  `mcu-sched-preempt-running`/`-launched`/`-request`/`-paused` (64-WG compute
+  `mcu-sched-preempt-running`/`-launched`/`-request`/`-paused` (128-WG compute
   grid pauses at a workgroup boundary with saved cursor and bounded CP drain
   cycles), `mcu-sched-preempt-paused-output`/`-b-output`/`-resume`/
   `-resumed` (16-WG second grid runs while the first is paused; explicit
@@ -1092,13 +1321,27 @@ group, and the G7.4 groups:
   queue still completes, reset clears only the faulted queue),
   `mcu-sched-legacy-doorbell`/`-direct`/`-regression` (legacy direct CP ring
   still works with scheduler disabled), and `mcu-svc-*` (power/idle and
-  boot/update service opcode spaces).
+  boot/update service opcode spaces);
+- A2c firmware packet producer + verified boot/update rollback:
+  `mcu-a2c-pkt-control-job`/`-ring-hdr`/`-ring-ts`/`-ring-fence`/`-done`
+  (firmware-built NOP/TIMESTAMP/FENCE stream, ring memory evidence,
+  timestamp/fence, CP packet counters and PKT_HEAD), `mcu-a2c-pkt-dispatch-*`
+  (firmware-built DISPATCH descriptor and packets execute real vecadd 32/32),
+  `mcu-a2c-boot-pending`/`-hash-evidence`
+  (persistent slot B metadata/digest), `mcu-a2c-reboot-ready`/
+  `-update-applied` (SHA-256 boot re-verification applies version 0x75 and
+  raises the floor), `mcu-a2c-explicit-rollback`, `-downgrade-rejected`,
+  `-bad-payload`, `-stage-076`, `-boot-failed-reboot`/`-boot-rollback`
+  (tampered pending payload rejected at boot with rollback to slot A),
+  `-rollback-none`, `-rollback-ping`, and `-recovery-update`/`-ping`
+  (fresh valid 0x76 update is accepted after rollback and the control plane
+  keeps responding).
 
 The priority/dispatch launch executes 32 threads of the `vecadd` kernel
 (`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`); the preempt stage uses
-`tests/programs/sched_grid.s` (64-WG grid A at `0x10000`, 16-WG grid B at
-`0x18000`) and checks all 2560 output words. The wall time is dominated by the
-`-O0` Verilator model for the 615,866-cycle run, not by the firmware.
+`tests/programs/sched_grid.s` (128-WG grid A at `0x10000`, 16-WG grid B at
+`0x18000`) and checks all 4608 output words. The wall time is dominated by the
+`-O0` Verilator model for the long MCU run, not by the firmware.
 
 ### 9.1 Defects found by the end-to-end test
 

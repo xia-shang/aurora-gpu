@@ -123,12 +123,36 @@ record op 4) remain unchanged and functional. Details are in
 [`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1d/§4.8/§4.11 and [`perf.md`](perf.md)
 §3.12.
 
+**A2c bounded firmware packet producer and verified boot/update rollback.**
+The MCU firmware gains a packet producer mailbox command (`MCU_CMD_PKT_JOB`,
+`0x49`) that reads a compact job spec from GPU memory and builds valid A1b
+type-3 packet streams (`NOP`/`TIMESTAMP`/`FENCE`, `DISPATCH`/`FENCE` and
+`DRAW`/`FENCE`, optional `TIMESTAMP` before `FENCE`; all flags zero, explicit
+`FENCE`) plus the complete 64-byte DISPATCH or 128-byte DRAW descriptor in
+GPU memory, then installs a packet-mode queue record in its SRAM table and
+arms it `READY`. The host never writes packet headers/payloads. The CP
+executes these firmware-produced packets through the normal packet path with
+word-exact compute/draw outputs and fences equal to the legacy/direct path;
+firmware evidence (`A2C_PKT_JOBS/BUILT/DWORDS/LAST/TAIL/HEAD/BASE/BYTES/
+FENCE`) and the CP's `CP_PKT_*` counters advance. The bounded job subset and
+exact alignment/ring-write layout are in
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §4.12. A2c also replaces the checksum-only
+update handshake with a real SHA-256 digest gate over the payload (16-word
+header with digest words 8..15), persistent A/B slot flags/version/length/
+address/digest in MCU-modeled RTL registers that survive firmware reboot, a
+monotonic anti-rollback version floor, explicit and failed-boot rollback,
+and precise rejection evidence in the `A2C_*` window `0x17a0..0x184f`; see
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1e/§4.7/§4.13. This is a functional
+integrity and metadata model, not a hardware root of trust, signature chain,
+live SRAM update or NVM/flash persistence claim.
+
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines, two-stage (first-level/second-level) translation, remote/device TLB
 shootdown, an ATS/PRI path, DMA/copy engines, hardware completion queues,
-hardware-protected per-user doorbells, packet indirect buffers, a firmware
-packet producer and instruction/warp/triangle preemption or full context
-save/restore of RF/shared/scores. Rasterizer/ROP traffic also remains
+hardware-protected per-user doorbells, packet indirect buffers, a general
+multi-job packet encoder, a hardware root of trust/secure boot, and
+instruction/warp/triangle preemption or full context save/restore of
+RF/shared/scores. Rasterizer/ROP traffic also remains
 physical. The policy and remaining work are in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware).
 
@@ -1368,10 +1392,15 @@ reference host-side helper (`header()`, `nop()`, `dispatch()`, `draw()`,
 own equivalent builders. A2 adds firmware-side packet framing control:
 the MCU `CP_CTX_RING_MODE` register (`0x100`, selected by `CP_CTX_SEL`) is
 programmed from a queue descriptor's framing flag, so a scheduler-owned queue
-can run a host/GPU-memory-built packet stream (covered by `--mcu-test`). There
-is still no firmware packet builder or packet-mailbox producer, and the
-`MCU_CMD_LAUNCH` shortcut remains legacy-framed; host-side packet production
-and indirect buffers in packets are unchanged future work.
+can run a host/GPU-memory-built packet stream (covered by `--mcu-test`). A2c
+adds the firmware packet producer: `MCU_CMD_PKT_JOB` (`0x49`) builds
+type-3 packet header+payload streams and DISPATCH/DRAW/control descriptors in
+GPU memory from a compact 31-word job spec, arms a packet-mode queue and
+publishes ring base/tail/head/count evidence in the `A2C_PKT_*` window; see
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §4.12 for the exact bounded subset,
+alignment and ring-write rules. The `MCU_CMD_LAUNCH` shortcut remains
+legacy-framed; host-side packet production, indirect buffers inside packets
+and multi-job firmware packet chaining are unchanged future work.
 
 ### 9.9 Dedicated queue-engine evidence and kernel command interface ring (A1c)
 
@@ -1433,6 +1462,10 @@ supported; the kernel ring is an additive control path, not a security
 boundary. A2b adds the `A2B_BASE` window at `0x1760..0x178f` for quantum/
 time-slice evidence and the host/user doorbell MMIO trigger; see
 [`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1d/§4.11 and [`perf.md`](perf.md) §3.12.
+A2c adds the `A2C_BASE` window at `0x17a0..0x184f` for firmware packet
+producer evidence and persistent A/B boot/update/rollback metadata; see
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1e/§4.7/§4.12/§4.13 and
+[`perf.md`](perf.md) §3.13.
 
 ## 10. Build and verification
 
