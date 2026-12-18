@@ -892,6 +892,12 @@ class OpInfo:
     default_typ: int = 0
     fixed_rd: int | None = None
     fixed_imm18: int | None = None
+    #: Fixed ``rc`` selector for opcode groups whose sub-operation lives in
+    #: the reserved ``rc`` field (class-7 op 31, the 64-bit wide-binary group).
+    fixed_rc: int | None = None
+    #: True when ``fixed_rc`` selects the register form and ``fixed_rc | 0x10``
+    #: selects the signed-18-bit immediate form.
+    rc_imm_bit: bool = False
     #: Scoped-memory class-7 ops encode scope/order in the abs/neg bits.
     scope: int | None = None
     order: int | None = None
@@ -909,7 +915,8 @@ class OpInfo:
 
     @property
     def allows_imm_form(self) -> bool:
-        return any(o.kind in ("gpr_or_imm", "ur_or_imm") for o in self.operands)
+        return any(o.kind in ("gpr_or_imm", "ur_or_imm", "pair_or_imm",
+                              "scalar_or_imm") for o in self.operands)
 
     @property
     def writes_predicate(self) -> bool:
@@ -939,6 +946,13 @@ RA = _o("gpr", "ra")
 RA_PAIR = _o("gpr_pair", "ra")
 RB = _o("gpr", "rb")
 RB_PAIR = _o("gpr_pair", "rb")
+# Class-7 64-bit ALU operands that accept a signed 18-bit immediate.  The
+# pair_or_imm form uses the class-7 immediate-form opcode bit (op bit 5) for
+# AND/OR/XOR; scalar_or_imm for the 64-bit shifts.  pair_or_imm_rc selects the
+# immediate variant through rc[4] because op 31 | 0x20 is the v2-L prefix.
+RB_PAIR_IMM = _o("pair_or_imm", "rb")
+RB_SCALAR_IMM = _o("scalar_or_imm", "rb")
+RB_PAIR_IMM_RC = _o("pair_or_imm_rc", "rb")
 RC = _o("gpr", "rc")
 RC_PAIR = _o("gpr_pair", "rc")
 RA_IMM = _o("gpr_or_imm", "ra")
@@ -1387,22 +1401,22 @@ _SYS_INFOS: list[OpInfo] = [
     # Opcodes 21..30 were reserved in the G1 slices; they keep the v1/v2-C
     # field layout and the 5-bit register fields (R0..R31), with aligned even
     # register pairs for 64-bit values, low word first.
-    OpInfo("AND64", CLS_SYS, 21, (RD_PAIR, RA_PAIR, RB_PAIR),
+    OpInfo("AND64", CLS_SYS, 21, (RD_PAIR, RA_PAIR, RB_PAIR_IMM),
            typ_mode=TM_FIXED,
            notes="v2: rd:rd+1 = ra:ra+1 & rb:rb+1"),
-    OpInfo("OR64", CLS_SYS, 22, (RD_PAIR, RA_PAIR, RB_PAIR),
+    OpInfo("OR64", CLS_SYS, 22, (RD_PAIR, RA_PAIR, RB_PAIR_IMM),
            typ_mode=TM_FIXED,
            notes="v2: rd:rd+1 = ra:ra+1 | rb:rb+1"),
-    OpInfo("XOR64", CLS_SYS, 23, (RD_PAIR, RA_PAIR, RB_PAIR),
+    OpInfo("XOR64", CLS_SYS, 23, (RD_PAIR, RA_PAIR, RB_PAIR_IMM),
            typ_mode=TM_FIXED,
            notes="v2: rd:rd+1 = ra:ra+1 ^ rb:rb+1"),
-    OpInfo("SHL64", CLS_SYS, 24, (RD_PAIR, RA_PAIR, RB),
+    OpInfo("SHL64", CLS_SYS, 24, (RD_PAIR, RA_PAIR, RB_SCALAR_IMM),
            typ_mode=TM_FIXED,
            notes="v2: 64-bit shift left; count = rb & 63"),
-    OpInfo("SHR64", CLS_SYS, 25, (RD_PAIR, RA_PAIR, RB),
+    OpInfo("SHR64", CLS_SYS, 25, (RD_PAIR, RA_PAIR, RB_SCALAR_IMM),
            typ_mode=TM_FIXED,
            notes="v2: logical 64-bit shift right; count = rb & 63"),
-    OpInfo("SAR64", CLS_SYS, 26, (RD_PAIR, RA_PAIR, RB),
+    OpInfo("SAR64", CLS_SYS, 26, (RD_PAIR, RA_PAIR, RB_SCALAR_IMM),
            typ_mode=TM_FIXED,
            notes="v2: arithmetic 64-bit shift right; count = rb & 63"),
 ]
@@ -1431,9 +1445,36 @@ _SYS_INFOS.extend([
     OpInfo("ZEXT64", CLS_SYS, 29, (RD_PAIR, RA), typ_mode=TM_FIXED,
            fixed_imm18=1,
            notes="v2: zero-extend low 32 bits of ra to a 64-bit pair"),
+    OpInfo("NEG64", CLS_SYS, 29, (RD_PAIR, RA_PAIR), typ_mode=TM_FIXED,
+           fixed_imm18=2,
+           notes="v2: rd pair = -ra pair mod 2^64"),
+    OpInfo("NOT64", CLS_SYS, 29, (RD_PAIR, RA_PAIR), typ_mode=TM_FIXED,
+           fixed_imm18=3,
+           notes="v2: rd pair = ~ra pair"),
     OpInfo("MOV64", CLS_SYS, 30, (RD_PAIR, RA_PAIR), typ_mode=TM_FIXED,
            notes="v2: copy an aligned 64-bit register pair"),
 ])
+
+# Class-7 op 31: bounded 64-bit binary operations whose sub-operation lives in
+# rc[3:0].  rc[4] selects the signed-18-bit immediate form (rb must be zero);
+# it cannot use the regular immediate-form opcode bit because 31 | 0x20 is the
+# v2-L prefix word.  For register forms imm18 must be zero.  typ[0] selects
+# signed (0) vs unsigned (1) for the operations where it matters.
+for _wide_rc, _wide_name, _wide_note in (
+        (0, "MUL64", "64x64->64 low product modulo 2^64; signedness does not "
+                     "change the low 64 bits"),
+        (1, "DIV64", "signed/unsigned quotient truncated toward zero; div-by-"
+                     "zero -> all ones, INT64_MIN/-1 -> INT64_MIN"),
+        (2, "REM64", "signed/unsigned remainder (sign of dividend); div-by-"
+                     "zero -> dividend, INT64_MIN%-1 -> 0"),
+        (3, "MIN64", "64-bit minimum (signed or unsigned)"),
+        (4, "MAX64", "64-bit maximum (signed or unsigned)")):
+    _SYS_INFOS.append(OpInfo(
+        _wide_name, CLS_SYS, 31, (RD_PAIR, RA_PAIR, RB_PAIR_IMM_RC),
+        typ_mode=TM_UNSIGNED, default_typ=0, fixed_rc=_wide_rc,
+        rc_imm_bit=True,
+        notes="v2: " + _wide_note +
+              "; register form or signed-18-bit immediate form"))
 
 # ---------------------------------------------------------------------------
 # G1.4 scoped-memory class-7 reference slice (docs/16-aisa-v2.md §5.4, §7.3)
@@ -1698,6 +1739,12 @@ def opinfo_for_instruction(inst: Instruction) -> OpInfo | None:
             continue
         if info.fixed_imm18 is not None and inst.imm18 != info.fixed_imm18:
             continue
+        if info.fixed_rc is not None:
+            if info.rc_imm_bit:
+                if (inst.rc & 0x0F) != info.fixed_rc:
+                    continue
+            elif inst.rc != info.fixed_rc:
+                continue
         if info.fixed_rd is not None and inst.rd != info.fixed_rd:
             continue
         if (info.cls == CLS_CTRL and info.op == 6
@@ -1811,11 +1858,20 @@ def _format_mem(inst: Instruction, base: str, offset: int) -> str:
     return f"[{base}]"
 
 
-def _format_operand(inst: Instruction, opnd: Operand) -> str | None:
+def _format_operand(inst: Instruction, opnd: Operand,
+                    info: OpInfo | None = None) -> str | None:
     kind = opnd.kind
     if kind == "gpr":
         return _format_absneg(inst, opnd)
     if kind == "gpr_pair":
+        return _format_register(inst, opnd.role)
+    if kind in ("pair_or_imm", "scalar_or_imm"):
+        if inst.imm_form:
+            return str(inst.simm18)
+        return _format_absneg(inst, opnd)
+    if kind == "pair_or_imm_rc":
+        if info is not None and (inst.rc & 0x10):
+            return str(inst.simm18)
         return _format_register(inst, opnd.role)
     if kind == "ur":
         return format_ur(int(getattr(inst, opnd.role)))
@@ -1883,7 +1939,7 @@ def disasm(word: int, pc: int = 0) -> str:
         elif opnd.kind == "label_abs":
             parts.append(f"0x{inst.imm18 * 8:x}")
         else:
-            text = _format_operand(inst, opnd)
+            text = _format_operand(inst, opnd, info)
             if text is not None:
                 parts.append(text)
 

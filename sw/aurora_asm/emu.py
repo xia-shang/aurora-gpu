@@ -2726,15 +2726,98 @@ class _Sim:
         return (base + isa.sign_extend(inst.imm32, 32)) & MASK64
 
     # -- v2 64-bit compatibility class ------------------------------------
+    @staticmethod
+    def _divrem64(a: int, b: int, signed: bool) -> tuple[int, int]:
+        """Bounded 64-bit divide/remainder with deterministic corner cases."""
+        a &= MASK64
+        b &= MASK64
+        if not signed:
+            if b == 0:
+                return MASK64, a
+            return a // b, a % b
+        sa = isa.sign_extend(a, 64)
+        sb = isa.sign_extend(b, 64)
+        if sb == 0:
+            return MASK64, a
+        if sa == -(1 << 63) and sb == -1:
+            return (1 << 63), 0
+        neg = (sa < 0) != (sb < 0)
+        q = abs(sa) // abs(sb)
+        if neg:
+            q = -q
+        r = sa - q * sb
+        return q & MASK64, r & MASK64
+
     def _exec_sys_alu64(self, warp: _Warp, inst: isa.Instruction,
                         mask: int) -> None:
         """Class-7 64-bit integer ALU extension (docs/16 §9.9)."""
         op = inst.op_base
         first = next(_lanes(mask), None)
+        imm_form = inst.imm_form
         if (inst.rd_uni or inst.sat or inst.abs_a or inst.neg_a or
                 inst.abs_b or inst.neg_b):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "reserved SYS 64-bit ALU field is non-zero", first)
+
+        if op == 31:
+            # Bounded wide-binary group (MUL/DIV/REM/MIN/MAX plus immediates).
+            if imm_form:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "class-7 op 31 immediate-form bit is reserved",
+                             first)
+            if inst.typ > 1:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "WIDE64 typ[2:1] is reserved", first)
+            kind = inst.rc & 0x0F
+            imm_select = bool(inst.rc & 0x10)
+            if kind > 4:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"WIDE64 selector {inst.rc} is reserved", first)
+            if imm_select:
+                if inst.rb != 0 or inst.rb_uni:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 "WIDE64 immediate form requires rb = 0",
+                                 first)
+            else:
+                if inst.imm18 != 0:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 "reserved WIDE64 imm18 field is non-zero",
+                                 first)
+                self._check_alu64_pair(warp, inst.rb, inst.rb_uni,
+                                       "WIDE64 rb", first)
+            self._check_alu64_pair(warp, inst.rd, False, "WIDE64 rd", first)
+            self._check_alu64_pair(warp, inst.ra, inst.ra_uni, "WIDE64 ra",
+                                   first)
+            unsigned = bool(inst.typ & 1)
+            for lane in _lanes(mask):
+                a = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
+                if imm_select:
+                    b = isa.sign_extend(inst.imm18, 18) & MASK64
+                else:
+                    b = self._read_pair(warp, lane, inst.rb, inst.rb_uni)
+                if kind == 0:  # MUL64
+                    value = (a * b) & MASK64
+                elif kind == 1:  # DIV64
+                    value, _ = self._divrem64(a, b, not unsigned)
+                elif kind == 2:  # REM64
+                    _, value = self._divrem64(a, b, not unsigned)
+                elif kind == 3:  # MIN64
+                    if unsigned:
+                        value = a if a <= b else b
+                    else:
+                        sa = isa.sign_extend(a, 64)
+                        sb = isa.sign_extend(b, 64)
+                        value = a if sa <= sb else b
+                else:  # MAX64
+                    if unsigned:
+                        value = a if a >= b else b
+                    else:
+                        sa = isa.sign_extend(a, 64)
+                        sb = isa.sign_extend(b, 64)
+                        value = a if sa >= sb else b
+                self._write_pair(warp, lane, inst.rd, value)
+            return
+
         if inst.rc != 0:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "reserved SYS 64-bit ALU rc field is non-zero", first)
@@ -2744,6 +2827,8 @@ class _Sim:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "reserved SYS 64-bit ALU selector field is "
                              "non-zero", first)
+        elif op in (21, 22, 23, 24, 25, 26) and imm_form:
+            pass  # imm18 is the signed immediate payload
         elif inst.imm18 != 0:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "reserved SYS 64-bit ALU imm18 field is non-zero",
@@ -2790,8 +2875,8 @@ class _Sim:
                          "reserved SYS 64-bit ALU typ field is non-zero",
                          first)
 
-        if op == 29:  # SEXT64 / ZEXT64
-            if sel > 1:
+        if op == 29:  # EXT64 group: SEXT/ZEXT/NEG/NOT
+            if sel > 3:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"EXT64 selector {sel} is reserved", first)
             if inst.rb != 0 or inst.rb_uni:
@@ -2799,15 +2884,27 @@ class _Sim:
                              "reserved SYS 64-bit ALU rb field is non-zero",
                              first)
             self._check_alu64_pair(warp, inst.rd, False, "EXT64 rd", first)
-            self._check_alu64_scalar(inst.ra, inst.ra_uni, "EXT64 ra",
-                                     first)
-            for lane in _lanes(mask):
-                source = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
-                if sel == 0:
-                    value = isa.sign_extend(source, 32) & MASK64
-                else:
-                    value = source & MASK32
-                self._write_pair(warp, lane, inst.rd, value)
+            if sel <= 1:
+                self._check_alu64_scalar(inst.ra, inst.ra_uni, "EXT64 ra",
+                                         first)
+                for lane in _lanes(mask):
+                    source = self._read_reg(warp, lane, inst.ra,
+                                            inst.ra_uni)
+                    if sel == 0:
+                        value = isa.sign_extend(source, 32) & MASK64
+                    else:
+                        value = source & MASK32
+                    self._write_pair(warp, lane, inst.rd, value)
+            else:
+                self._check_alu64_pair(warp, inst.ra, inst.ra_uni,
+                                       "EXT64 pair ra", first)
+                for lane in _lanes(mask):
+                    a = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
+                    if sel == 2:
+                        value = (-a) & MASK64
+                    else:
+                        value = (~a) & MASK64
+                    self._write_pair(warp, lane, inst.rd, value)
             return
 
         if op == 30:  # MOV64
@@ -2842,15 +2939,23 @@ class _Sim:
                 self._write_pair(warp, lane, inst.rd, value)
             return
 
-        if op in (21, 22, 23):  # AND64 / OR64 / XOR64
+        if op in (21, 22, 23):  # AND64 / OR64 / XOR64  (+ immediate form)
             self._check_alu64_pair(warp, inst.rd, False, "ALU64 rd", first)
             self._check_alu64_pair(warp, inst.ra, inst.ra_uni, "ALU64 ra",
                                    first)
-            self._check_alu64_pair(warp, inst.rb, inst.rb_uni, "ALU64 rb",
-                                   first)
+            if imm_form:
+                if inst.rb != 0 or inst.rb_uni:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 "ALU64 immediate form requires rb = 0",
+                                 first)
+            else:
+                self._check_alu64_pair(warp, inst.rb, inst.rb_uni,
+                                       "ALU64 rb", first)
+            imm64 = isa.sign_extend(inst.imm18, 18) & MASK64
             for lane in _lanes(mask):
                 a = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
-                b = self._read_pair(warp, lane, inst.rb, inst.rb_uni)
+                b = (imm64 if imm_form else
+                     self._read_pair(warp, lane, inst.rb, inst.rb_uni))
                 if op == 21:
                     value = a & b
                 elif op == 22:
@@ -2860,15 +2965,22 @@ class _Sim:
                 self._write_pair(warp, lane, inst.rd, value)
             return
 
-        if op in (24, 25, 26):  # SHL64 / SHR64 / SAR64
+        if op in (24, 25, 26):  # SHL64 / SHR64 / SAR64 (+ immediate form)
             self._check_alu64_pair(warp, inst.rd, False, "ALU64 rd", first)
             self._check_alu64_pair(warp, inst.ra, inst.ra_uni, "ALU64 ra",
                                    first)
-            self._check_alu64_scalar(inst.rb, inst.rb_uni, "ALU64 rb", first)
+            if imm_form:
+                if inst.rb != 0 or inst.rb_uni:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 "ALU64 immediate shift requires rb = 0",
+                                 first)
+            else:
+                self._check_alu64_scalar(inst.rb, inst.rb_uni, "ALU64 rb",
+                                         first)
             for lane in _lanes(mask):
                 a = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
-                count = self._read_reg(warp, lane, inst.rb,
-                                       inst.rb_uni) & 63
+                count = (inst.imm18 & 63) if imm_form else (
+                    self._read_reg(warp, lane, inst.rb, inst.rb_uni) & 63)
                 if op == 24:
                     value = (a << count) & MASK64
                 elif op == 25:
@@ -2888,14 +3000,14 @@ class _Sim:
         docs/16-aisa-v2.md §7 for the encoding and §9 for the slice.
         """
         op = inst.op_base
-        if inst.op & isa.OP_IMM_FORM:
+        if inst.op & isa.OP_IMM_FORM and not (21 <= op <= 26):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "class-7 immediate-form bit is reserved",
                          next(_lanes(mask), None))
         if 16 <= op <= 20:
             self._exec_scoped_mem(warp, inst, mask)
             return
-        if 21 <= op <= 30:
+        if (21 <= op <= 30) or op == 31:
             self._exec_sys_alu64(warp, inst, mask)
             return
         if (inst.rd_uni or inst.sat or inst.typ or inst.abs_a or inst.neg_a

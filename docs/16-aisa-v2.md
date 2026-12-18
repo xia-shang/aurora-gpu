@@ -1354,12 +1354,12 @@ and the RTL keeps the same per-lane registers internally.  An undefined
 ### 9.9 Bounded 64-bit integer ALU slice (RTL + emulator + toolchain)
 
 The class-0 v1 64-bit words (`IMAD.WIDE`, `IADD64`, `ISUB64`, `SETP.EQ64`)
-and class-7 opcodes 21..30 are implemented in the reference emulator, the
-assembler/disassembler, the C++ ISA/RefBackend, the RTL `SIMTCore`/`ALU64`
-datapath and a bounded LLVM compiler lowering.  The encodings keep the v1/v2-C
-field layout (5-bit register fields, `R0..R31`; pairs are aligned even/odd
-GPR bases, low word first).  `R0` remains hardwired zero: pair base `R0`
-reads `R0=0` and writes only `R1`.
+and class-7 opcodes 4 and 21..31 are implemented in the reference emulator,
+the assembler/disassembler, the C++ ISA/RefBackend, the RTL
+`SIMTCore`/`ALU64` datapath and a bounded LLVM compiler lowering.  The
+encodings keep the v1/v2-C field layout (5-bit register fields, `R0..R31`;
+pairs are aligned even/odd GPR bases, low word first).  `R0` remains
+hardwired zero: pair base `R0` reads `R0=0` and writes only `R1`.
 
 | Op | Mnemonic | Operands | Semantics |
 |---|---|---|---|
@@ -1368,61 +1368,126 @@ reads `R0=0` and writes only `R1`.
 | 0/27 | `ISUB64` | `Rd_pair, Ra_pair, Rb_pair` | `Rd pair = Ra pair - Rb pair` mod 2^64 |
 | 0/28 | `SETP.EQ64` | `Pn, Ra_pair, Rb_pair` | predicate bit = 64-bit equality |
 | 7/4 | `LEA.64` | `Rd_pair, Ra_pair, Rb` | base pair + zero-extended 32-bit index mod 2^64 |
-| 7/21 | `AND64` | `Rd_pair, Ra_pair, Rb_pair` | 64-bit bitwise AND |
-| 7/22 | `OR64` | `Rd_pair, Ra_pair, Rb_pair` | 64-bit bitwise OR |
-| 7/23 | `XOR64` | `Rd_pair, Ra_pair, Rb_pair` | 64-bit bitwise XOR |
-| 7/24 | `SHL64` | `Rd_pair, Ra_pair, Rb` | `Ra << (Rb & 63)` |
-| 7/25 | `SHR64` | `Rd_pair, Ra_pair, Rb` | logical `Ra >> (Rb & 63)` |
-| 7/26 | `SAR64` | `Rd_pair, Ra_pair, Rb` | arithmetic `Ra >> (Rb & 63)` |
+| 7/21 | `AND64` | `Rd_pair, Ra_pair, Rb_pair` / `Ra_pair, simm18` | 64-bit bitwise AND; immediate form uses op bit 5, `rb=0`, and the sign-extended 18-bit immediate |
+| 7/22 | `OR64` | `Rd_pair, Ra_pair, Rb_pair` / `Ra_pair, simm18` | 64-bit bitwise OR; same immediate form |
+| 7/23 | `XOR64` | `Rd_pair, Ra_pair, Rb_pair` / `Ra_pair, simm18` | 64-bit bitwise XOR; same immediate form |
+| 7/24 | `SHL64` | `Rd_pair, Ra_pair, Rb` / `Ra_pair, imm18` | `Ra << (Rb & 63)`; immediate form uses `imm18 & 63`, `rb=0` |
+| 7/25 | `SHR64` | `Rd_pair, Ra_pair, Rb` / `Ra_pair, imm18` | logical `Ra >> (Rb & 63)`; same immediate form |
+| 7/26 | `SAR64` | `Rd_pair, Ra_pair, Rb` / `Ra_pair, imm18` | arithmetic `Ra >> (Rb & 63)`; same immediate form |
 | 7/27 | `SETP.NE/LT/LE/GT/GE64` | `Pn, Ra_pair, Rb_pair` | compare; `imm18[2:0]` = selector 0..4 (`NE` ignores signedness), `typ[0]` = 1 unsigned / 0 signed; `.S64`/`.U64` suffixes; `typ[2:1]`, `imm18[17:3]` reserved |
 | 7/28 | `SEL64` | `Rd_pair, Ra_pair, Rb_pair, Ps` | per-lane `Pred(Ps) ? Ra : Rb`; the `pred` field is the selector and `PE/PI` must be zero (no `@P` guard) |
-| 7/29 | `SEXT64` / `ZEXT64` | `Rd_pair, Ra` | widen low 32 bits of `Ra` sign-/zero-extended; `imm18[2:0]` = 0/1, `rb` must be zero |
+| 7/29 sel 0/1 | `SEXT64` / `ZEXT64` | `Rd_pair, Ra` | widen low 32 bits of `Ra` sign-/zero-extended; `rb` must be zero |
+| 7/29 sel 2/3 | `NEG64` / `NOT64` | `Rd_pair, Ra_pair` | `-Ra_pair` mod 2^64 / `~Ra_pair`; `imm18[2:0]` = 2/3, `rb` must be zero |
 | 7/30 | `MOV64` | `Rd_pair, Ra_pair` | 64-bit pair copy; `rb` must be zero |
+| 7/31 sel 0..4 | `MUL64/DIV64/REM64/MIN64/MAX64` | `Rd_pair, Ra_pair, Rb_pair` / `Ra_pair, simm18` | bounded wide-binary group; `rc[3:0]` selects the operation, `rc[4]=1` selects the immediate form (`rb=0`, `simm18` sign-extended to 64), `typ[0]` = 1 unsigned / 0 signed for the operations that use signedness; register form requires `imm18=0` |
+
+The op-31 immediate-form bit in the opcode field is **not** usable: `31 | 0x20`
+is `0x3f`, the v2-L long-word prefix.  Op 31 therefore carries its immediate
+selector in `rc[4]`; `rc[4:0]` values outside the five defined operations
+fault.  The class-7 immediate-form bit (op bit 5) is valid only for opcodes
+21..26 (AND/OR/XOR/shifts); every other class-7 word with op bit 5 set
+faults (except the `0x3f` v2-L prefix, which is decoded as a long word).
+The 64-bit compare (`SETP.*64`), select (`SEL64`) and unary `NEG64`/`NOT64`
+have no immediate form.
+
+**64-bit operation semantics.**  All results wrap modulo 2^64.
+
+- **`MUL64` / `MUL64.U64`:** low 64 bits of the 64x64 product modulo 2^64.
+  Two's-complement multiplication has identical low 64 bits for signed,
+  unsigned and mixed signed×unsigned interpretations, so the `typ[0]`
+  selector is accepted and exported for assembler/compiler symmetry but does
+  not change the result.  The 128-bit high product and widening multiply are
+  deferred.
+- **`DIV64` / `DIV64.U64` and `REM64` / `REM64.U64`:** `typ[0]=0` is signed
+  division with truncation toward zero; remainder has the sign of the
+  dividend (`a - q*b`).  Unsigned selects `typ[0]=1`.  Deterministic corner
+  cases: divisor zero yields quotient `0xFFFF_FFFF_FFFF_FFFF` and remainder
+  equal to the dividend (both signed and unsigned); the signed overflow
+  `INT64_MIN / -1` yields quotient `INT64_MIN` and remainder `0`.  No trap
+  or saturation is raised; saturation is deferred.
+- **`MIN64` / `MAX64`:** signed or unsigned 64-bit minimum/maximum selected
+  by `typ[0]`.
+- **`NEG64` / `NOT64`:** two's-complement negate (including `INT64_MIN ->
+  INT64_MIN`) and bitwise complement.
+- **Immediate forms:** the 18-bit payload is sign-extended to 64 bits before
+  the operation; unsigned immediate operations interpret that sign-extended
+  bit pattern as unsigned.  Immediate shifts mask the payload with 63.
 
 Every 64-bit pair operand uses an aligned even base.  Per-lane pair bases are
 `0,2,...,30`; uniform pairs are `UR0:UR1..UR14:UR15` (base ≤ 14) and uniform
 scalar operands (shift counts, `LEA.64` index, `SEXT64`/`ZEXT64` source) are
-`UR0..UR15`.  An odd pair base, a pair out of range, a
-reserved field, an invalid selector or a non-zero `rc` on a class-7 64-bit ALU
-word is `ILLEGAL_INSTRUCTION` (fault code 1).  `SEL64`/`SETP.*64` cannot carry
-an `@P` guard; the other 64-bit ALU ops honour the v1 predicate rule and leave
+`UR0..UR15`.  An odd pair base, a pair out of range, a reserved field, an
+invalid selector, a non-zero `rb` on an immediate/unused form, or a non-zero
+`rc` on a class-7 64-bit ALU word other than the op-31 selector group is
+`ILLEGAL_INSTRUCTION` (fault code 1).  `SEL64`/`SETP.*64` cannot carry an `@P`
+guard; the other 64-bit ALU ops honour the v1 predicate rule and leave
 inactive lanes untouched.  Under divergence every operation applies only to
 the instruction's active/guarded lanes and reconverges via the mask stack.
 
+**RTL bounded multi-cycle execution.**  Combinational 64-bit ops keep the
+one-cycle `sExec` datapath plus the two-cycle pair writeback (`sExec` low word,
+`sAluHi` high word, advancing PC on `sAluHi`).  `MUL64`/`DIV64`/`REM64`
+(register or immediate form) use a fixed 64-step iterative unit in `ALU64`
+(shift-add multiply; restoring shift/subtract divide producing quotient and
+remainder together with signed pre/post negation).  `iterStart` latches the
+pair operands/opcode on the `sExec` cycle and raises `busy`; the warp stays in
+a dedicated `sAluIter` state for exactly 64 cycles with all 32 lanes stepping
+in lockstep.  When `busy` clears, `SIMTCore` writes the low word and captures
+the high word for the existing `sAluHi` cycle, then advances PC.  A single
+64-bit multiply/divide/remainder instruction therefore adds a fixed bounded
+64 cycles plus the normal writeback cycles and stalls new issue on the
+single-issue core for that bounded interval; the round-robin/GTO scheduler
+resumes immediately afterwards, so latency is finite and fair.  Predicates
+and active-lane masks are evaluated once on the instruction's execution mask;
+divergence/thread masking, uniform pair/scalar sources and fault checks are
+identical to the combinational path.  Faulting encodings never enter
+`sAluIter` and never commit a partial pair.  Average register-pair state is
+not shared across instructions, and no wide model is required.  Because only
+ops that explicitly use `sAluIter`/`sAluHi` enter those states, the default
+32-bit/FP/memory kernel cycle contracts are unchanged (vecadd 1,018, saxpy
+6,138, shared_reduce 3,066, g3_dual_mem 297 grid cycles).
+
 Implementation notes:
 
-- **Emulator (golden):** `sw/aurora_asm/emu.py` implements the semantics and
-  fault checks; `tests/test_aisa_v2.py` covers wraparound, bitwise, shifts
+- **Emulator (golden):** `sw/aurora_asm/emu.py` implements the semantics,
+  deterministic divide/remainder corner cases and fault checks;
+  `tests/test_aisa_v2.py` covers wraparound, bitwise, shifts
   0/31/32/63/64/65/127, signed/unsigned compares, selects, widen/extend,
+  negate/not, multiply/divide/remainder/min/max extremes, immediate forms,
   uniform operands, `R0` pair behaviour, predication and raw illegal words.
-- **Assembler/ISA:** `sw/aurora_asm/isa.py` has the class-7 opcode metadata
-  and suffix rules; `--isa v1` rejects the class-7 forms and v2-only range.
+- **Assembler/ISA:** `sw/aurora_asm/isa.py` has the class-7 opcode metadata,
+  op-31 selector/immediate rules and suffix rules; `--isa v1` rejects the
+  class-7 forms and v2-only range.
 - **RTL:** `hw/src/main/scala/aurora/ALU.scala` (`ALU64`) and `SIMTCore.scala`
-  decode/check the words, read pairs (including uniform sources), write the
-  low word in `sExec` and the high word in the second `sAluHi` cycle through
-  the single register write port, and update predicates per lane.  The extra
-  `sAluHi` cycle is only used by 64-bit pair destinations, so the default
-  32-bit/FP/memory kernel cycle contracts are unchanged.  `sAluHi` keeps the
-  warp in execution until both halves commit; faults never commit a partial
-  pair.  The default RTL model keeps the `ALU64` combinational datapath per
-  lane with explicit fixed-shift stages so elaboration stays bounded.
+  decode/check the words, read pairs (including uniform sources), run the
+  bounded iterative multiply/divide/remainder unit or the combinational
+  datapath, write the low word in `sExec`/the final `sAluIter` cycle and the
+  high word in `sAluHi` through the single register write port, and update
+  predicates per lane.  `sAluHi`/`sAluIter` keep the warp in execution until
+  both halves commit; faults never commit a partial pair.
 - **C++/compiler:** `sw/vulkan` decodes/encodes the class-7 ops in `aisa.hpp`/
   `aisa.cpp`, executes them in `RefBackend`, accepts them in the RTL
-  `SimBackend` validator, and the LLVM backend lowers straight-line 64-bit
-  `add/sub/and/or/xor/shift/compare/select`, `sext/zext` and `trunc` via
-  aligned register pairs and the pair scratch registers.  Constants are
+  `SimBackend` validator, and the LLVM backend lowers 64-bit
+  `add/sub/mul/udiv/sdiv/urem/srem`, `and/or/xor/shift`, signed/unsigned
+  `icmp`, `select`, `sext/zext/trunc`, `OpSNegate`/`OpNot` (`NEG64`/`NOT64`)
+  and 64-bit `phi`/loops on aligned register pairs.  SPIR-V `OpSMod` (GLSL
+  signed `%`) is lowered as `SRem` plus a sign correction.  Constants are
   materialized with positive 18-bit `MOV`/`SHL`/`IADD` sequences so all three
-  models agree.  The Vulkan ICD does not advertise `shaderInt64`; the bounded
-  compiler path is exercised by the `int64_alu` unit test.
+  models agree.  The Vulkan ICD does **not** advertise `shaderInt64`: the
+  bounded compiler path covers straight-line ALU and loop/phi kernels with
+  32-bit memory accesses (`int64_alu` and `int64_wide`), but 64-bit memory
+  access/atomics, saturating/widening ops and the RTL narrow-address path's
+  64-bit memory restrictions remain gaps.  Keep rejection loud rather than
+  advertising a partial feature.
 
-**Deferred (not part of this slice):** 64-bit multiply (the only multiply is
-the 32×32 signed `IMAD.WIDE`), 64-bit divide/remainder, min/max/saturating
-ops, 64-bit immediate-form words, v1/v2-C access to `R32..R63` (v2-L only),
-and compiler lowering of 64-bit `phi`/loops, `OpSNegate`/`OpNot` and 64-bit
-memory/atomics in the RTL narrow-address path.  The v2-L 64-bit classes and
-`FP64` remain spec-only, and the gem5 interpreter is not updated for this
-class-7 64-bit ALU slice in this increment.  Verification evidence for the RTL differential and
-the compiler vectors is recorded in `docs/06-verification.md` and
+**Deferred (not part of this slice):** 128-bit multiply/divide results and
+saturating min/max/abs forms, class-7 compare/select immediate forms,
+v1/v2-C access to `R32..R63` (v2-L only), 64-bit memory/atomics in the RTL
+narrow-address path, 64-bit vector/type conversions beyond the bounded scalar
+set, v2-L 64-bit classes and `FP64` (spec-only), and gem5 interpreter coverage
+for the new class-7 64-bit ALU ops (the gem5 interpreter is not updated in
+this increment).  Verification evidence for the RTL differential and the
+compiler vectors is recorded in `docs/06-verification.md` and
 `docs/13-real-gpu-roadmap.md` (G1/G2/G3).
 
 ## 10. Non-goals and explicitly deferred items
@@ -1486,15 +1551,19 @@ op    mnemonic      operands           notes
 26    SAR64        Rd_pair, Ra_pair, Rb           arithmetic shift right
 27    SETP.*64     Pn, Ra_pair, Rb_pair           64-bit compare; imm18[2:0]=NE/LT/LE/GT/GE, typ[0]=unsigned
 28    SEL64        Rd_pair, Ra_pair, Rb_pair, Ps  per-lane 64-bit select on predicate Ps
-29    SEXT64/ZEXT64 Rd_pair, Ra                   32->64 sign/zero extend; imm18[2:0]=0/1
+29    SEXT/ZEXT/NEG/NOT64 Rd_pair, Ra[_pair]     extend (imm18[2:0]=0/1) or negate/not (2/3)
 30    MOV64        Rd_pair, Ra_pair               64-bit pair copy
-31..62 reserved    —                  illegal instruction
+31    WIDE64       Rd_pair, Ra_pair, Rb_pair/simm18  rc[3:0]=MUL/DIV/REM/MIN/MAX, rc[4]=imm, typ[0]=unsigned
+32..62 reserved    —                  illegal instruction
 63    (v2-L prefix) —                  length 16, marker in word0
 ```
 
 All other fields follow `docs/01-isa.md` §3. For op 0..15 `typ`/`sat`/
 `abs/neg`/`rd_uni` are zero; for op 16..20 they carry the width and
-scope/order as specified in §7.3.
+scope/order as specified in §7.3.  For op 21..26 the immediate-form bit
+(op bit 5) selects a sign-extended `imm18` operand with `rb=0`; for op 31
+`rc[4]` selects the immediate form instead because `31 | 0x20` is the v2-L
+prefix.
 
 The v2 subgroup/warp ops do **not** use the class-7 escape: they reuse
 reserved AISA v1 class-4 MISC opcodes 18, 19 and 22 (Appendix F), which keeps
