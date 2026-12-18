@@ -230,11 +230,13 @@ constexpr uint32_t TEXTURE_MAX_LAYERS = 64;
 // with bit 7 set.  Direction components x/y/z are F32 bits in ra+0, ra+1 and
 // ra+6; cube-array index (when bit 7 is set) is F32 bits in ra+7.  The direction
 // is converted with the exact fixed-point contract texture_cube_map() below,
-// selecting face + (sc,tc), and the layer is face + cubeIndex*6.  Cube sampling
-// is face-local (no cross-face seamless taps); zero/NaN directions and
-// out-of-range cube indices deterministically fault with code 3.  Cube TLD,
-// cube compare implicit-LOD sampling and cube shadow TEX.GRAD are rejected
-// loudly with descriptor code 1.
+// selecting face + (sc,tc), and the layer is face + cubeIndex*6.  Cube faces
+// must be square (width == height).  Filter taps outside a face map across the
+// shared cube edge via texture_cube_seamless_tap() (seamless cross-face
+// filtering within the same cube, never across cube-array layers); zero/NaN
+// directions and out-of-range cube indices deterministically fault with code
+// 3.  Cube TLD, cube compare implicit-LOD sampling and cube shadow TEX.GRAD
+// are rejected loudly with descriptor code 1.
 constexpr uint32_t TEXTURE_FLAG_CUBE = 1u << 27;
 constexpr uint32_t TEXTURE_CUBE_FACES = 6;
 constexpr uint32_t TEXTURE_CUBE_MAX_LAYERS = 60;
@@ -411,6 +413,75 @@ inline bool texture_cube_map(uint32_t xb, uint32_t yb, uint32_t zb,
     out->s_q16 = axis_q16(sc_mag, sc_neg);
     out->t_q16 = axis_q16(tc_mag, tc_neg);
     return true;
+}
+
+// G6.6n exact seamless cube tap mapping shared by the RefBackend, Python
+// emulator, RTL TMU and TMU testbench.  A face-local integer tap `(x, y)` on
+// face `face` (0..5 in +X,-X,+Y,-Y,+Z,-Z order) is mapped to a texel on the
+// same cube when it falls outside the square face (`x<0`, `x>=size`, `y<0` or
+// `y>=size`).  The target face is an adjacent face at that edge/corner and the
+// coordinate is flipped/rotated to preserve cube-surface continuity.  Corner
+// taps cross the X edge first, then the remaining out-of-range edge, which is
+// deterministic and matches the RTL table.  The cube-array layer base is the
+// caller's responsibility: only the face offset changes, so a tap never
+// crosses to a different cube array layer.
+struct TextureCubeTap {
+    uint32_t face = 0;
+    uint32_t x = 0;
+    uint32_t y = 0;
+};
+
+inline TextureCubeTap texture_cube_seamless_tap(uint32_t face, int64_t x,
+                                                int64_t y, uint32_t size) {
+    const int64_t n = static_cast<int64_t>(size);
+    const int64_t m = n - 1;
+    uint32_t f = face;
+    int64_t cx = x, cy = y;
+    for (int iter = 0; iter < 6; ++iter) {
+        if (cx >= 0 && cx < n && cy >= 0 && cy < n) break;
+        uint32_t nf = f;
+        int64_t nx = cx, ny = cy;
+        const int side = (cx < 0) ? 0 : (cx >= n) ? 1 : (cy < 0) ? 2 : 3;
+        if (f == 0) {
+            if (side == 0) { nf = 4; nx = m; ny = m - cy; }
+            else if (side == 1) { nf = 5; nx = 0; ny = m - cy; }
+            else if (side == 2) { nf = 2; nx = m; ny = m - cx; }
+            else { nf = 3; nx = m; ny = cx; }
+        } else if (f == 1) {
+            if (side == 0) { nf = 5; nx = m; ny = m - cy; }
+            else if (side == 1) { nf = 4; nx = 0; ny = m - cy; }
+            else if (side == 2) { nf = 2; nx = 0; ny = cx; }
+            else { nf = 3; nx = 0; ny = m - cx; }
+        } else if (f == 2) {
+            if (side == 0) { nf = 1; nx = cy; ny = 0; }
+            else if (side == 1) { nf = 0; nx = m - cy; ny = 0; }
+            else if (side == 2) { nf = 5; nx = m - cx; ny = m; }
+            else { nf = 4; nx = cx; ny = m; }
+        } else if (f == 3) {
+            if (side == 0) { nf = 1; nx = m - cy; ny = m; }
+            else if (side == 1) { nf = 0; nx = cy; ny = m; }
+            else if (side == 2) { nf = 4; nx = cx; ny = 0; }
+            else { nf = 5; nx = m - cx; ny = 0; }
+        } else if (f == 4) {
+            if (side == 0) { nf = 1; nx = m; ny = m - cy; }
+            else if (side == 1) { nf = 0; nx = 0; ny = m - cy; }
+            else if (side == 2) { nf = 3; nx = cx; ny = 0; }
+            else { nf = 2; nx = cx; ny = m; }
+        } else {
+            if (side == 0) { nf = 0; nx = m; ny = m - cy; }
+            else if (side == 1) { nf = 1; nx = 0; ny = m - cy; }
+            else if (side == 2) { nf = 3; nx = m - cx; ny = m; }
+            else { nf = 2; nx = m - cx; ny = 0; }
+        }
+        f = nf;
+        cx = nx;
+        cy = ny;
+    }
+    TextureCubeTap out;
+    out.face = f;
+    out.x = static_cast<uint32_t>(cx);
+    out.y = static_cast<uint32_t>(cy);
+    return out;
 }
 
 // Byte offset of mip level `level` when the descriptor uses a packed ladder

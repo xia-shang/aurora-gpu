@@ -702,6 +702,30 @@ data; the larger L1 is why `l2_bench` now uses a 48 KiB working set (§6.1 of
 docs/perf).
 
 
+### 3.6 Texture unit memory and filtering contract (G6.6b–n)
+
+The texture unit (`TextureUnit.scala`) is a read-only client of the memory
+hierarchy through a per-CU 4 KiB 2-way 64-byte-line texture cache
+(`TextureCache.scala`, 32 sets, 2 MSHRs): every texel/block fetch is a
+64-byte line fill or hit, and `TMU_CTL` invalidates the cache. Sampling uses
+the exact Q16.16 fixed-point contract shared by the RTL, Python emulator,
+RefBackend and TMU testbench (`docs/05-vulkan.md` §"cube/cube-array
+contract"): point/bilinear/trilinear, 2×2 compare PCF, bounded major-axis
+anisotropy, integer nearest-only fetch and bounded BC/ASTC decode all load
+only addresses inside the descriptor's validated layer/mip geometry. Bounded
+2D arrays (1..64 layers) filter inside one layer; cube/cube-array descriptors
+(6..60 face layers) map a direction to `face + cubeIndex*6` and, since
+G6.6n, use seamless cross-face filtering: an out-of-face filter tap is
+mapped to the adjacent face at the cube edge/corner with flipped/rotated
+integer coordinates, keeping `cubeBase = cubeIndex*6` fixed so taps never
+cross cube-array layers. Cube faces must be square; non-square cube
+descriptors fault code 1 loudly. Single-tap nearest keeps face-edge clamping.
+The tap mapping table is shared by the RTL (`TextureUnit.scala`), emulator,
+RefBackend (`texture_cube_seamless_tap`) and TMU testbench. The TMU still has
+no shared L0/L1T hierarchy or MMU-translated texture addresses; its physical
+reads remain bounded by the descriptor fields like the rest of the bring-up
+memory paths.
+
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):
 

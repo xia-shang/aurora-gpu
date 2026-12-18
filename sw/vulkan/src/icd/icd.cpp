@@ -10434,6 +10434,12 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       array_layers);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
+        if (pCreateInfo->extent.width != pCreateInfo->extent.height) {
+            ICD_ERROR("vkCreateImage: cube-compatible images require square "
+                      "faces (got %ux%u)",
+                      pCreateInfo->extent.width, pCreateInfo->extent.height);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         if (multisampled) {
             ICD_ERROR("vkCreateImage: cube-compatible images cannot be "
                       "multisampled (samples=%d)",

@@ -1896,6 +1896,10 @@ class _Sim:
                              f"TEX 3D depth {layer_count_raw} is outside "
                              "1..256")
         if cube:
+            if width != height:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"TEX cube faces must be square (width == height, "
+                             f"got {width}x{height})")
             if tld:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX cube descriptors do not support TLD "
@@ -2262,6 +2266,50 @@ class _Sim:
                 return ((ma + signed_sc) << 15) // ma
             return face, axis_q16(sc_mag, sc_neg), axis_q16(tc_mag, tc_neg)
 
+        def cube_seamless_tap(face: int, x: int, y: int,
+                              size: int) -> tuple[int, int, int]:
+            """G6.6n exact seamless cube tap mapping (same contract as
+            backend.hpp texture_cube_seamless_tap and the RTL table)."""
+            m = size - 1
+            f, cx, cy = face, x, y
+            for _ in range(6):
+                if 0 <= cx < size and 0 <= cy < size:
+                    break
+                side = 0 if cx < 0 else (1 if cx >= size else
+                                         (2 if cy < 0 else 3))
+                if f == 0:
+                    if side == 0: nf, nx, ny = 4, m, m - cy
+                    elif side == 1: nf, nx, ny = 5, 0, m - cy
+                    elif side == 2: nf, nx, ny = 2, m, m - cx
+                    else: nf, nx, ny = 3, m, cx
+                elif f == 1:
+                    if side == 0: nf, nx, ny = 5, m, m - cy
+                    elif side == 1: nf, nx, ny = 4, 0, m - cy
+                    elif side == 2: nf, nx, ny = 2, 0, cx
+                    else: nf, nx, ny = 3, 0, m - cx
+                elif f == 2:
+                    if side == 0: nf, nx, ny = 1, cy, 0
+                    elif side == 1: nf, nx, ny = 0, m - cy, 0
+                    elif side == 2: nf, nx, ny = 5, m - cx, m
+                    else: nf, nx, ny = 4, cx, m
+                elif f == 3:
+                    if side == 0: nf, nx, ny = 1, m - cy, m
+                    elif side == 1: nf, nx, ny = 0, cy, m
+                    elif side == 2: nf, nx, ny = 4, cx, 0
+                    else: nf, nx, ny = 5, m - cx, 0
+                elif f == 4:
+                    if side == 0: nf, nx, ny = 1, m, m - cy
+                    elif side == 1: nf, nx, ny = 0, 0, m - cy
+                    elif side == 2: nf, nx, ny = 3, cx, 0
+                    else: nf, nx, ny = 2, cx, m
+                else:
+                    if side == 0: nf, nx, ny = 0, m, m - cy
+                    elif side == 1: nf, nx, ny = 1, 0, m - cy
+                    elif side == 2: nf, nx, ny = 3, m - cx, m
+                    else: nf, nx, ny = 2, m - cx, 0
+                f, cx, cy = nf, nx, ny
+            return f, cx, cy
+
         def sample_level(i: int, qu: int, qv: int, lane: int,
                          layer: int, off: int = 0, axis_v: bool = False,
                          qw: int = 0) -> tuple[int, int, int, int]:
@@ -2323,38 +2371,51 @@ class _Sim:
                     for ch in range(4))  # type: ignore[return-value]
             sx = qu * w + (0 if axis_v else off)
             sy = qv * h + (off if axis_v else 0)
+            cube_face = layer % 6 if cube else 0
+            cube_base = layer - cube_face if cube else layer
+
+            def tap_addr(tx: int, ty: int) -> tuple[int, int, int]:
+                if cube:
+                    nf, mx, my = cube_seamless_tap(cube_face, tx, ty, w)
+                    return mx, my, cube_base + nf
+                return clamp_index(tx, w), clamp_index(ty, h), layer
+
             if filt == 0:
-                x = clamp_index(sx >> 16, w)
-                y = clamp_index(sy >> 16, h)
+                if cube and off != 0:
+                    x, y, tl = tap_addr(sx >> 16, sy >> 16)
+                else:
+                    x = clamp_index(sx >> 16, w)
+                    y = clamp_index(sy >> 16, h)
+                    tl = layer
                 if compare:
-                    b = cmp_bit(texel_raw(i, x, y, lane, layer), ref_bits,
+                    b = cmp_bit(texel_raw(i, x, y, lane, tl), ref_bits,
                                 ref_float)
                     return (b, b, b, b)
-                return texel(i, x, y, lane, layer)
+                return texel(i, x, y, lane, tl)
             fxs = sx - 32768
             fys = sy - 32768
             x0 = fxs >> 16
             y0 = fys >> 16
             tx = fxs & 0xFFFF
             ty = fys & 0xFFFF
-            ix0 = clamp_index(x0, w)
-            ix1 = clamp_index(x0 + 1, w)
-            iy0 = clamp_index(y0, h)
-            iy1 = clamp_index(y0 + 1, h)
             if compare:
-                def bit(x: int, y: int) -> tuple[int, int, int, int]:
-                    b = cmp_bit(texel_raw(i, x, y, lane, layer), ref_bits,
+                def bit(qx: int, qy: int) -> tuple[int, int, int, int]:
+                    xx, yy, tl = tap_addr(qx, qy)
+                    b = cmp_bit(texel_raw(i, xx, yy, lane, tl), ref_bits,
                                 ref_float)
                     return (b, b, b, b)
-                c00 = bit(ix0, iy0)
-                c10 = bit(ix1, iy0)
-                c01 = bit(ix0, iy1)
-                c11 = bit(ix1, iy1)
+                c00 = bit(x0, y0)
+                c10 = bit(x0 + 1, y0)
+                c01 = bit(x0, y0 + 1)
+                c11 = bit(x0 + 1, y0 + 1)
             else:
-                c00 = texel(i, ix0, iy0, lane, layer)
-                c10 = texel(i, ix1, iy0, lane, layer)
-                c01 = texel(i, ix0, iy1, lane, layer)
-                c11 = texel(i, ix1, iy1, lane, layer)
+                def fetch(qx: int, qy: int) -> tuple[int, int, int, int]:
+                    xx, yy, tl = tap_addr(qx, qy)
+                    return texel(i, xx, yy, lane, tl)
+                c00 = fetch(x0, y0)
+                c10 = fetch(x0 + 1, y0)
+                c01 = fetch(x0, y0 + 1)
+                c11 = fetch(x0 + 1, y0 + 1)
             out = []
             for ch in range(4):
                 h0 = c00[ch] * (65536 - tx) + c10[ch] * tx

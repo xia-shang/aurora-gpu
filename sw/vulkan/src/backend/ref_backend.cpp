@@ -1453,6 +1453,12 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "TEX W address mode requires the volume flag");
     }
     if (cube) {
+        if (width != height) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX cube faces must be square (width == height, got " +
+                             std::to_string(width) + "x" +
+                             std::to_string(height) + ")");
+        }
         if (arrayed) {
             if (layer_count_raw < abi::TEXTURE_CUBE_FACES ||
                 layer_count_raw > abi::TEXTURE_CUBE_MAX_LAYERS ||
@@ -1866,18 +1872,44 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         }
         const int64_t sx = static_cast<int64_t>(qu) * lw + off_u;
         const int64_t sy = static_cast<int64_t>(qv) * lh + off_v;
+        // G6.6n seamless cube taps: only the face offset changes inside the
+        // same cube base layer; non-cube descriptors keep their layer.
+        const uint32_t cube_face = cube ? (layer % abi::TEXTURE_CUBE_FACES) : 0u;
+        const uint32_t cube_layer = layer - cube_face;
+        auto tap_addr = [&](int64_t tx, int64_t ty, uint32_t* ox,
+                            uint32_t* oy, uint32_t* olayer) {
+            if (cube) {
+                const auto ct = abi::texture_cube_seamless_tap(
+                    cube_face, tx, ty, lw);
+                *ox = ct.x;
+                *oy = ct.y;
+                *olayer = cube_layer + ct.face;
+            } else {
+                *ox = clamp_index(tx, lw);
+                *oy = clamp_index(ty, lh);
+                *olayer = layer;
+            }
+        };
         if (filter == 0) {
-            const uint32_t x = clamp_index(sx >> 16, lw);
-            const uint32_t y = clamp_index(sy >> 16, lh);
+            const int64_t raw_x = sx >> 16;
+            const int64_t raw_y = sy >> 16;
+            uint32_t x = 0, y = 0, tl = layer;
+            if (cube && (off_u != 0 || off_v != 0)) {
+                tap_addr(raw_x, raw_y, &x, &y, &tl);
+            } else {
+                x = clamp_index(raw_x, lw);
+                y = clamp_index(raw_y, lh);
+                tl = layer;
+            }
             if (compare) {
                 uint32_t raw = 0;
-                if (!load_raw(level, x, y, lane, layer, &raw))
+                if (!load_raw(level, x, y, lane, tl, &raw))
                     return {0, 0, 0, 0};
                 const uint8_t b = cmp_bit(raw, ref_bits);
                 return {b, b, b, b};
             }
             uint8_t c[4];
-            if (!load_texel(level, x, y, lane, layer, c)) return {0, 0, 0, 0};
+            if (!load_texel(level, x, y, lane, tl, c)) return {0, 0, 0, 0};
             return {c[0], c[1], c[2], c[3]};
         }
         const int64_t fxs = sx - 32768;
@@ -1886,21 +1918,21 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const int64_t y0 = fys >> 16;
         const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
         const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
-        const uint32_t ix0 = clamp_index(x0, lw), ix1 = clamp_index(x0 + 1, lw);
-        const uint32_t iy0 = clamp_index(y0, lh), iy1 = clamp_index(y0 + 1, lh);
-        auto tap = [&](uint32_t x, uint32_t y) {
+        auto tap = [&](int64_t qx, int64_t qy) {
+            uint32_t x = 0, y = 0, tl = layer;
+            tap_addr(qx, qy, &x, &y, &tl);
             if (compare) {
                 uint32_t raw = 0;
-                if (!load_raw(level, x, y, lane, layer, &raw)) return std::array<uint8_t, 4>{0,0,0,0};
+                if (!load_raw(level, x, y, lane, tl, &raw)) return std::array<uint8_t, 4>{0,0,0,0};
                 const uint8_t b = cmp_bit(raw, ref_bits);
                 return std::array<uint8_t, 4>{b, b, b, b};
             }
             uint8_t c[4] = {0, 0, 0, 0};
-            if (!load_texel(level, x, y, lane, layer, c)) return std::array<uint8_t, 4>{0,0,0,0};
+            if (!load_texel(level, x, y, lane, tl, c)) return std::array<uint8_t, 4>{0,0,0,0};
             return std::array<uint8_t, 4>{c[0], c[1], c[2], c[3]};
         };
-        const auto c00 = tap(ix0, iy0), c10 = tap(ix1, iy0);
-        const auto c01 = tap(ix0, iy1), c11 = tap(ix1, iy1);
+        const auto c00 = tap(x0, y0), c10 = tap(x0 + 1, y0);
+        const auto c01 = tap(x0, y0 + 1), c11 = tap(x0 + 1, y0 + 1);
         std::array<uint8_t, 4> out{};
         const int64_t invx = 65536 - tx, invy = 65536 - ty;
         for (int c = 0; c < 4; ++c) {

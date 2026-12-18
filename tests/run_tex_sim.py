@@ -2098,6 +2098,80 @@ def main() -> int:
     check("cube array layer = face + cubeIndex*6 exact", layer_ok,
           "cube indices 0.0/0.5/1.0/-0.5 select layers 0/6/6/0")
 
+    # G6.6n seamless cross-face cube differential and directed expected taps.
+    seam_dirs = [(0.9, 0.0, 1.0), (0.9, 0.9, 1.0),
+                 (-0.9, 0.0, 1.0), (0.0, 0.9, 1.0)] * 8
+    image = bytearray(cimage)
+    bank = bytearray(cbank)
+    for i, (sx, sy, sz) in enumerate(seam_dirs):
+        struct.pack_into("<II", image, CUBE_XY + i * 8,
+                         f32_bits(sx), f32_bits(sy))
+        struct.pack_into("<I", image, CUBE_Z + i * 4, f32_bits(sz))
+        struct.pack_into("<I", image, CUBE_LAYER + i * 4, f32_bits(0.0))
+    put_desc(image, bank, **single_linear)
+    cube_cycles += diff_array_case("cube rgba8 seamless edges/corners",
+                                    cprog, image, bank)
+    positive += 1
+
+    def seam_blend(p00, p10, p01, p11, txv, tyv):
+        h0 = p00 * (65536 - txv) + p10 * txv
+        h1 = p01 * (65536 - txv) + p11 * txv
+        return ((h0 * (65536 - tyv) + h1 * tyv + (1 << 31)) >> 32) & 0xFF
+
+    def check_seam_lane(label, prog_i, image, bank, lane, want):
+        ref = run_emulator(prog_i, bytes(image), bank, expect_fault=False,
+                           tld_oob=False)
+        ok = True
+        for ch in range(4):
+            got = int.from_bytes(
+                ref.memory[OUT_TEX + lane * 16 + ch * 4:
+                           OUT_TEX + lane * 16 + ch * 4 + 4], "little")
+            if got != f32_bits(want[ch] / 255.0):
+                ok = False
+        check(label, ok, "seam taps cross faces with exact blend")
+
+    image = bytearray(cimage)
+    bank = bytearray(cbank)
+    for i, (sx, sy, sz) in enumerate(seam_dirs):
+        struct.pack_into("<II", image, CUBE_XY + i * 8,
+                         f32_bits(sx), f32_bits(sy))
+        struct.pack_into("<I", image, CUBE_Z + i * 4, f32_bits(sz))
+        struct.pack_into("<I", image, CUBE_LAYER + i * 4, f32_bits(0.0))
+    put_desc(image, bank, **single_linear)
+    # (0.9,0,1) -> +Z face, tx=6552, ty=32768; right tap maps to +X with
+    # flipped y.  (0.9,0.9,1) maps the corner to +Y (7,7).
+    edge_want = [seam_blend(face_pixel(4, 0, 7, 3, c),
+                            face_pixel(0, 0, 0, 4, c),
+                            face_pixel(4, 0, 7, 4, c),
+                            face_pixel(0, 0, 0, 3, c),
+                            6552, 32768) for c in range(4)]
+    corner_want = [seam_blend(face_pixel(4, 0, 7, 7, c),
+                              face_pixel(0, 0, 0, 0, c),
+                              face_pixel(2, 0, 7, 7, c),
+                              face_pixel(2, 0, 7, 7, c),
+                              6552, 6552) for c in range(4)]
+    check_seam_lane("cube seamless edge tap blend exact", cprog, image,
+                    bank, 0, edge_want)
+    check_seam_lane("cube seamless corner tap blend exact", cprog, image,
+                    bank, 1, corner_want)
+
+    # Cube array layer 1.0 (cube 1): taps stay on cube 1 layers 6..11.
+    image = bytearray(cimage)
+    bank = bytearray(cbank)
+    for i, (sx, sy, sz) in enumerate(seam_dirs):
+        struct.pack_into("<II", image, CUBE_XY + i * 8,
+                         f32_bits(sx), f32_bits(sy))
+        struct.pack_into("<I", image, CUBE_Z + i * 4, f32_bits(sz))
+        struct.pack_into("<I", image, CUBE_LAYER + i * 4, f32_bits(1.0))
+    put_desc(image, bank, **array_linear)
+    array_want = [seam_blend(face_pixel(23, 0, 7, 3, c),
+                             face_pixel(19, 0, 0, 4, c),
+                             face_pixel(23, 0, 7, 4, c),
+                             face_pixel(19, 0, 0, 3, c),
+                             6552, 32768) for c in range(4)]
+    check_seam_lane("cube array seamless edge same-cube exact", cprog,
+                    image, bank, 0, array_want)
+
     def expect_cube_fault(label, prog_i, image, bank, code, dump_name):
         run_emulator(prog_i, bytes(image), bank, expect_fault=True,
                      tld_oob=False)
@@ -2120,6 +2194,7 @@ def main() -> int:
          dict(layer_count=64, flags=CUBE_FLAG | (1 << 7))),
         ("non-cube descriptor with layer count",
          dict(layer_count=6, flags=0)),
+        ("cube non-square faces", dict(width=8, height=4, pitch=32)),
     ]
     for label, over in cube_bad_desc:
         image = bytearray(cimage)
@@ -2152,6 +2227,16 @@ def main() -> int:
     cube_cycles += expect_cube_fault(
         "cube compare implicit-LOD TEX.GRAD faults code 1",
         gprog_c, image, bank, 1, "tex_cube_cmp_grad.dump")
+    faults += 1
+    image = overlay_cube(cdprog)
+    bank = bytearray(cbank)
+    put_desc(image, bank, **cube_desc(
+        filt=0, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+        base=CUBE_DEPTH[12], layer_count=6,
+        flags=CUBE_FLAG | (1 << 6) | (1 << 4) | (3 << 16)))
+    cube_cycles += expect_cube_fault(
+        "cube compare with anisotropy faults code 1", cdprog, image, bank,
+        1, "tex_cube_cmp_aniso.dump")
     faults += 1
     # Zero/NaN directions and out-of-range cube array indices fault code 3.
     image = bytearray(cimage)
