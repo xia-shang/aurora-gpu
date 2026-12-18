@@ -1,5 +1,5 @@
 /*
- * Aurora GPU firmware entry point (RV32I, PicoRV32).
+ * Aurora GPU firmware entry point (RV32IC with fixed 32-bit entry/IRQ code, PicoRV32).
  *
  * The core boots from the private 16 KiB SRAM at 0x0000_0000.  PicoRV32 enters
  * at PROGADDR_RESET (0) and takes IRQs at PROGADDR_IRQ (0x10); the firmware
@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
     .section .text.init, "ax", @progbits
+    .option norvc
     .globl _start
     .type _start, @function
 _start:
