@@ -41,6 +41,12 @@ class TestHostMmioWindows(unittest.TestCase):
     def test_registers_present(self):
         for name in (
             "L2_SLICE_BASE", "L2_SLICE_STRIDE", "L2_SLICE_END",
+            "L2_SLICE_EX_BASE", "L2_SLICE_EX_STRIDE", "L2_SLICE_EX_END",
+            "L2_QOS_BASE", "L2_QOS_CTL", "L2_QOS_GRANTS",
+            "L2_QOS_ROW_HITS", "L2_QOS_ROW_MISSES", "L2_QOS_AGE_PICKS",
+            "L2_QOS_READ_PICKS", "L2_QOS_WRITE_PICKS",
+            "L2_QOS_ATOMIC_PICKS", "L2_BANK_PARALLEL_CYCLES",
+            "L2_BANK_CONFLICT_CYCLES", "L2_QOS_END",
             "ROP_EARLY_Z", "ROP_EZ_COUNT_OUT", "ROP_EZ_TESTED",
             "ROP_EZ_REJECTED", "ROP_EZ_SHADED", "ROP_EZ_CYCLES",
             "ROP_DEPTH_BOUNDS", "ROP_DEPTH_BOUNDS_MIN",
@@ -374,6 +380,27 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["A2D_CQ_BASE_LO"], 0x1950)
         self.assertEqual(self.regs["A2D_CQ_LAST_RECORD"], 0x1978)
         self.assertEqual(self.regs["A2D_END"], 0x1980)
+        # A3b extended 16-slice counter window (0x1b00..0x1cff) and the
+        # scheduler/banked-slice window (0x1d00..0x1d27), after the A2d block
+        # and before the assembler window at 0x2000.
+        slice_ex = set(self.window("L2_SLICE_EX_BASE", "L2_SLICE_EX_END"))
+        self.assertEqual(len(slice_ex), 16 * self.regs["L2_SLICE_EX_STRIDE"])
+        qos = set(self.window("L2_QOS_BASE", "L2_QOS_END"))
+        self.assertEqual(len(qos), 0x28)
+        for name, block in (("shared MMU", sh_mmu), ("L2 slices", slices),
+                            ("A2c", a2c), ("A2d", a2d)):
+            self.assertFalse(slice_ex & block,
+                             f"extended L2 slice window overlaps {name}")
+            self.assertFalse(qos & block,
+                             f"L2 QoS window overlaps {name}")
+        self.assertFalse(slice_ex & qos,
+                         "L2 QoS window overlaps the extended slice window")
+        self.assertEqual(self.regs["L2_SLICE_EX_END"],
+                         self.regs["L2_QOS_BASE"])
+        self.assertTrue(all(0x1b00 <= a < 0x2000
+                            for a in slice_ex | qos))
+        self.assertFalse(slice_ex & a2d, "extended L2 slice window overlaps A2d")
+        self.assertFalse(qos & a2d, "L2 QoS window overlaps A2d")
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -548,6 +575,18 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_MCU_SCHED_LAST_FAULT": "MCU_SCHED_LAST_FAULT",
             "REG_MCU_SCHED_PREEMPT_INFO": "MCU_SCHED_PREEMPT_INFO",
             "REG_MCU_SCHED_PREEMPT_CYCLES": "MCU_SCHED_PREEMPT_CYCLES",
+            "REG_L2_SLICE_EX_BASE": "L2_SLICE_EX_BASE",
+            "REG_L2_SLICE_EX_STRIDE": "L2_SLICE_EX_STRIDE",
+            "REG_L2_QOS_CTL": "L2_QOS_CTL",
+            "REG_L2_QOS_GRANTS": "L2_QOS_GRANTS",
+            "REG_L2_QOS_ROW_HITS": "L2_QOS_ROW_HITS",
+            "REG_L2_QOS_ROW_MISSES": "L2_QOS_ROW_MISSES",
+            "REG_L2_QOS_AGE_PICKS": "L2_QOS_AGE_PICKS",
+            "REG_L2_QOS_READ_PICKS": "L2_QOS_READ_PICKS",
+            "REG_L2_QOS_WRITE_PICKS": "L2_QOS_WRITE_PICKS",
+            "REG_L2_QOS_ATOMIC_PICKS": "L2_QOS_ATOMIC_PICKS",
+            "REG_L2_BANK_PARALLEL_CYCLES": "L2_BANK_PARALLEL_CYCLES",
+            "REG_L2_BANK_CONFLICT_CYCLES": "L2_BANK_CONFLICT_CYCLES",
             "REG_L2_PIPE_CFG": "L2_PIPE_CFG",
             "REG_L2_PIPE_MAX_OUT": "L2_PIPE_MAX_OUT",
             "REG_L2_PIPE_BUSY_CYCLES": "L2_PIPE_BUSY_CYCLES",

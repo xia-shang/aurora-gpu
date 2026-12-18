@@ -1569,6 +1569,50 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME l1i_rtl
     COMMAND "${AURORA_ROOT}/tests/l1i/run.sh")
   set_tests_properties(l1i_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # G4 L2 unit/bench rows: default serial 1-slice cycle contract, 16-slice
+  # scale-out, and pipelined+banked+QoS benches (randomized mix vs reference
+  # model included). They elaborate/build their own small L2 benches, so keep
+  # them serial with respect to other tests.
+  add_test(NAME l2_unit_rtl
+    COMMAND "${AURORA_ROOT}/tests/l2/run.sh")
+  set_tests_properties(l2_unit_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  add_test(NAME l2_slice16_rtl
+    COMMAND ${CMAKE_COMMAND} -E env AURORA_L2_SLICES=16
+            "${AURORA_ROOT}/tests/l2/run.sh" --random)
+  set_tests_properties(l2_slice16_rtl PROPERTIES
+    TIMEOUT 1800 RUN_SERIAL TRUE)
+  add_test(NAME l2_pipe_banked_qos_rtl
+    COMMAND ${CMAKE_COMMAND} -E env AURORA_L2_SLICES=8 AURORA_L2_PIPE=1
+            AURORA_L2_BANKED=1 AURORA_L2_QOS=1
+            "${AURORA_ROOT}/tests/l2/run.sh" --random)
+  set_tests_properties(l2_pipe_banked_qos_rtl PROPERTIES
+    TIMEOUT 1800 RUN_SERIAL TRUE)
+  # G4 L2 integrated on/off differential row (skips 77 without aurora_sim).
+  add_test(NAME l2_integration_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_l2_sim.py"
+            --sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(l2_integration_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # Opt-in A3b 16-slice pipelined/banked/QoS full-model rows. They skip (77)
+  # when the separate build/obj_dir_l2pipe16/aurora_sim_l2p16 model is absent.
+  add_test(NAME l2_pipe_slices16_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_l2_pipe_sim.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_l2pipe16/aurora_sim_l2p16"
+            --slices 16 --pipe 1 --skip-if-missing)
+  set_tests_properties(l2_pipe_slices16_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME l2_slices16_integration_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_l2_sim.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_l2pipe16/aurora_sim_l2p16"
+            --slices 16 --pipe 1 --skip-if-missing)
+  set_tests_properties(l2_slices16_integration_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.2: Vulkan/ICD top-left shared-edge and scissor pixel test, host vs RTL.
   add_test(NAME raster_rules_rtl
     COMMAND Python3::Interpreter

@@ -63,14 +63,14 @@ case class AuroraConfig(
       * requests that hit while a fill is outstanding are hit-under-miss. */
     l2MshrEntries: Int = 4,
     /** G4.2c: independent, hashed L2 slices. 1 (the default) is the monolithic
-      * cache and preserves the pre-slice behaviour exactly. 2 or 4 elaborate
-      * one tag/data/MSHR/compression/ECC core per slice; a line address selects
-      * its slice with the low line-index bits above the byte offset, and the
-      * per-slice set index uses the next bits, so `l2Bytes` is split evenly and
-      * the total line count is unchanged. The integrated device stream and the
-      * external memory port stay single-outstanding: slicing adds hardware
-      * parallelism for the standalone bench and a foundation for a future
-      * pipelined arbiter, but does not by itself reduce top-level latency. */
+      * cache and preserves the pre-slice behaviour exactly. 2, 4, 8 or 16
+      * elaborate one tag/data/MSHR/compression/ECC core per slice; a line
+      * address selects its slice with the low line-index bits above the byte
+      * offset, and the per-slice set index uses the next bits, so `l2Bytes` is
+      * split evenly and the total line count is unchanged. The integrated
+      * device stream and the external memory port stay single-outstanding in
+      * the serial default; slicing adds hardware parallelism for the
+      * standalone bench and, with `l2Pipe`, for the pipelined fabric. */
     l2Slices: Int = 1,
     /** A3b: bounded pipelined multi-outstanding L2/fabric path. `false` (the
       * default) keeps the single-outstanding request/response contract and
@@ -82,6 +82,18 @@ case class AuroraConfig(
     /** A3b pipelined external transaction depth per L2 slice (2 or 4). Only
       * consumed when l2Pipe is enabled; the default serial path uses depth 1. */
     l2PipeDepth: Int = 4,
+    /** A3b opt-in banked slice storage (`AURORA_L2_BANKED=1`, requires
+      * `l2Pipe`). Splits each slice's per-set state and line-data arrays into
+      * even/odd set banks with independent read/write ports so an external
+      * fill install on one bank can overlap a slot tag/data action on the
+      * other. Default false keeps the single-port slice and every serial/pipe
+      * cycle contract. */
+    l2Banked: Boolean = false,
+    /** A3b opt-in external-port FR-FCFS-like row/priority/age scheduler
+      * (`AURORA_L2_QOS=1`, requires `l2Pipe`). The host `L2_QOS_CTL` bit can
+      * also toggle the scheduler at run time; reset default follows this
+      * switch. Default false keeps round-robin arbitration. */
+    l2Qos: Boolean = false,
     useMMA: Boolean = true,
     /** Instantiate the Sv39 MMU/TLB in every CU and translate global LSU
       * accesses. When false the RTL keeps the original physical-address path
@@ -152,13 +164,16 @@ case class AuroraConfig(
   require(l2MshrEntries >= 1 && l2MshrEntries <= 8,
     "l2MshrEntries must be between 1 and 8")
   require(!sharedMmu || useMmu, "sharedMmu requires useMmu=true")
-  require(l2Slices == 1 || l2Slices == 2 || l2Slices == 4,
-    "l2Slices must be 1, 2 or 4")
+  require(l2Slices >= 1 && l2Slices <= 16 &&
+    (l2Slices & (l2Slices - 1)) == 0,
+    "l2Slices must be a power of two in 1..16")
   require(l2Bytes % l2Slices == 0, "l2Bytes must divide evenly across l2Slices")
   require((l2Bytes / l2Slices) % (64 * l2Ways) == 0,
     "l2Bytes / l2Slices must divide into 64 B x l2Ways sets")
   require(l2PipeDepth == 2 || l2PipeDepth == 4,
     "l2PipeDepth must be 2 or 4")
+  require(!l2Banked || l2Pipe, "l2Banked requires l2Pipe=true")
+  require(!l2Qos || l2Pipe, "l2Qos requires l2Pipe=true")
   /** Number of shader clusters (`numCU / clusterCUs`). */
   def numClusters: Int = numCU / clusterCUs
   /** Shader-cluster id of a CU index. */

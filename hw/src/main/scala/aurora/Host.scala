@@ -558,10 +558,31 @@ object HostRegs {
   // requests/hits/misses/fills/evictions plus A3b busy cycles, peak external
   // outstanding and summed response cycles). Scalar `L2_*` counters remain
   // cache-wide sums.
-  val L2_SLICES = 0x1458             // RO configured hashed slices (1/2/4)
-  val L2_SLICE_BASE = 0x1460         // RO per-slice counter block, stride 0x20
+  val L2_SLICES = 0x1458             // RO configured hashed slices (1/2/4/8/16)
+  val L2_SLICE_BASE = 0x1460         // RO per-slice counter block, stride 0x20 (slices 0..3)
   val L2_SLICE_STRIDE = 0x20
   val L2_SLICE_END = 0x14e0
+  // Extended 16-slot per-slice counter window (0x1b00..0x1cff), in the free
+  // tail after the shared-MMU block. It mirrors the same eight words per slot
+  // for every configured slice 0..15 so 8/16-slice builds expose every slice;
+  // the older 0x1460 window stays as the slices-0..3 ABI alias.
+  val L2_SLICE_EX_BASE = 0x1b00
+  val L2_SLICE_EX_STRIDE = 0x20
+  val L2_SLICE_EX_END = 0x1d00
+  // A3b external-port scheduler / banked-slice evidence window
+  // (0x1d00..0x1d27), directly after the extended per-slice window.
+  val L2_QOS_BASE = 0x1d00
+  val L2_QOS_CTL = 0x1d00            // RW bit0 enable row/priority/age scheduler
+  val L2_QOS_GRANTS = 0x1d04         // RO external grants while scheduler active
+  val L2_QOS_ROW_HITS = 0x1d08       // RO grants whose row matched the open row
+  val L2_QOS_ROW_MISSES = 0x1d0c     // RO grants that opened a new row
+  val L2_QOS_AGE_PICKS = 0x1d10      // RO grants decided by oldest-wait age
+  val L2_QOS_READ_PICKS = 0x1d14     // RO grants to fill/read transactions
+  val L2_QOS_WRITE_PICKS = 0x1d18    // RO grants to writeback/write-through
+  val L2_QOS_ATOMIC_PICKS = 0x1d1c   // RO grants to atomic RMWs
+  val L2_BANK_PARALLEL_CYCLES = 0x1d20 // RO cycles both banks did work
+  val L2_BANK_CONFLICT_CYCLES = 0x1d24 // RO cycles slot action stalled on bank
+  val L2_QOS_END = 0x1d28
 
   // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
   // window at 0x0180 always addresses context 0; this bank selects any
@@ -855,7 +876,7 @@ object HostRegs {
   // outstanding and response cycles) for each slice.
   val L2_PIPE_BASE = 0x16c0
   val L2_PIPE_CFG = 0x16c0          // RO bit0 pipe enabled, [7:4] depth,
-                                    //    [11:8] configured slices
+                                    //    [12:8] configured slices (5 bits)
   val L2_PIPE_MAX_OUT = 0x16c4      // RO peak external transactions in flight
   val L2_PIPE_BUSY_CYCLES = 0x16c8  // RO cycles with >=1 external txn in flight
   val L2_PIPE_RESP_CYCLES = 0x16cc  // RO summed issue-to-response latency

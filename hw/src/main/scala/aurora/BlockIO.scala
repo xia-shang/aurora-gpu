@@ -51,6 +51,8 @@ class L2IO(c: AuroraConfig) extends Bundle {
   val eccInject = Input(new L2EccInject(c))
   /** Clear the sticky ECC fault and (re)arm injection from host control. */
   val eccClearFault = Input(Bool())
+  /** A3b external-port FR-FCFS-like scheduler enable (host `L2_QOS_CTL`). */
+  val qosEnable = Input(Bool())
   /** Cycle-accurate counters for the perf window (docs/perf.md). */
   val stats = Output(new L2Stats)
 }
@@ -102,15 +104,15 @@ class L2Stats extends Bundle {
   val cohWritebacks = UInt(32.W)
   val cohInvalidations = UInt(32.W)
   val cohWaitCycles = UInt(32.W)
-  // G4.2c hashed slices. `slices` is the configured slice count; the four
-  // per-slice counter vectors expose requests/hits/misses/fills/evictions
-  // (unused slots read zero). The wrapper sums the scalar counters above.
+  // G4.2c hashed slices. `slices` is the configured slice count (1/2/4/8/16);
+  // the per-slice counter vectors cover all 16 slots (unused slots read zero).
+  // The wrapper sums the scalar counters above.
   val slices = UInt(32.W)
-  val sliceRequests = Vec(4, UInt(32.W))
-  val sliceHits = Vec(4, UInt(32.W))
-  val sliceMisses = Vec(4, UInt(32.W))
-  val sliceFills = Vec(4, UInt(32.W))
-  val sliceEvictions = Vec(4, UInt(32.W))
+  val sliceRequests = Vec(16, UInt(32.W))
+  val sliceHits = Vec(16, UInt(32.W))
+  val sliceMisses = Vec(16, UInt(32.W))
+  val sliceFills = Vec(16, UInt(32.W))
+  val sliceEvictions = Vec(16, UInt(32.W))
   // A3b pipelined fabric counters. `maxOutstanding`/`busyCycles`/etc. are
   // cache-wide in a sliced wrapper; the last three vectors are per slice.
   val pipeEnabled = UInt(32.W)
@@ -122,9 +124,21 @@ class L2Stats extends Bundle {
   val inflightCycles = UInt(32.W)
   val conflictStalls = UInt(32.W)
   val depthStalls = UInt(32.W)
-  val sliceBusyCycles = Vec(4, UInt(32.W))
-  val sliceMaxOutstanding = Vec(4, UInt(32.W))
-  val sliceRespCycles = Vec(4, UInt(32.W))
+  val sliceBusyCycles = Vec(16, UInt(32.W))
+  val sliceMaxOutstanding = Vec(16, UInt(32.W))
+  val sliceRespCycles = Vec(16, UInt(32.W))
+  // A3b external-port scheduler (FR-FCFS-like row/priority/age) counters and
+  // banked-slice concurrency evidence.
+  val qosEnabled = UInt(32.W)
+  val qosGrants = UInt(32.W)
+  val qosRowHits = UInt(32.W)
+  val qosRowMisses = UInt(32.W)
+  val qosReadPicks = UInt(32.W)
+  val qosWritePicks = UInt(32.W)
+  val qosAtomicPicks = UInt(32.W)
+  val qosAgePicks = UInt(32.W)
+  val bankParallelCycles = UInt(32.W)
+  val bankConflictCycles = UInt(32.W)
 }
 
 /** Named IO of the [[GpuMcu]] firmware/front-end processor. */

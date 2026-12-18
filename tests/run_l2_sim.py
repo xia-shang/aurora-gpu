@@ -12,10 +12,12 @@ runner is the integration gate:
 3. the atomic kernel must forward every L1 atomic through the L2;
 4. ``l2_bench.s`` must show a cold pass of L2 misses followed by a warm pass
    of L2 hits, with external memory reads close to one line per cold miss;
-5. G4.2c: the same 9-kernel differential runs against a hashed-sliced build
-   (``--slices 2``): dumps stay byte-identical, per-slice counters sum to the
-   cache-wide counters, ``l2_bench`` reaches every slice, and ``l2_assoc``
-   keeps its associativity result.
+5. G4.2c/A3b: the same 9-kernel differential runs against hashed-sliced
+   builds (``--slices 1|2|4|8|16``, serial or pipelined): dumps stay
+   byte-identical, per-slice counters sum to the cache-wide counters across all
+   16 slots, ``l2_bench`` reaches every slice evenly, and ``l2_assoc`` keeps
+   its associativity result. ``--only`` selects kernels; ``--skip-if-missing``
+   exits 77 for CTest optional special-build rows.
 
 Usage (after ``scripts/build_sim.sh``)::
 
@@ -73,6 +75,7 @@ CASES = [
 ]
 
 CYCLES_RE = re.compile(r"cycles=(\d+) status=0x([0-9a-fA-F]+)")
+SLICE_VEC_RE = r"((?:\d+/){15}\d+)"
 L2_RE = re.compile(
     r"l2: enable=(\d+) req=(\d+) read=(\d+) rhit=(\d+) rmiss=(\d+) "
     r"write=(\d+) whit=(\d+) wmiss=(\d+) atom=(\d+) wb=(\d+) "
@@ -84,17 +87,20 @@ L2_RE = re.compile(
     r"ecc_corr=(\d+) ecc_unc=(\d+) ecc_fault=(\d+) "
     r"comp_sect=(\d+) comp_line=(\d+) decomp=(\d+) "
     r"comp_avoid_w=(\d+) comp_avoid_r=(\d+) slices=(\d+) "
-    r"slice_req=(\d+)/(\d+)/(\d+)/(\d+) "
-    r"slice_hit=(\d+)/(\d+)/(\d+)/(\d+) "
-    r"slice_miss=(\d+)/(\d+)/(\d+)/(\d+) "
-    r"slice_fill=(\d+)/(\d+)/(\d+)/(\d+) "
-    r"slice_evict=(\d+)/(\d+)/(\d+)/(\d+) "
+    r"slice_req=" + SLICE_VEC_RE + r" "
+    r"slice_hit=" + SLICE_VEC_RE + r" "
+    r"slice_miss=" + SLICE_VEC_RE + r" "
+    r"slice_fill=" + SLICE_VEC_RE + r" "
+    r"slice_evict=" + SLICE_VEC_RE + r" "
     r"pipe_cfg=(0x[0-9a-fA-F]+) pipe_max_out=(\d+) pipe_busy=(\d+) "
     r"pipe_resp_cyc=(\d+) pipe_resp_n=(\d+) pipe_inflight=(\d+) "
     r"pipe_conflict=(\d+) pipe_depth_stall=(\d+) "
-    r"slice_busy=(\d+)/(\d+)/(\d+)/(\d+) "
-    r"slice_max_out=(\d+)/(\d+)/(\d+)/(\d+) "
-    r"slice_resp_cyc=(\d+)/(\d+)/(\d+)/(\d+)")
+    r"slice_busy=" + SLICE_VEC_RE + r" "
+    r"slice_max_out=" + SLICE_VEC_RE + r" "
+    r"slice_resp_cyc=" + SLICE_VEC_RE + r" "
+    r"qos_ctl=(\d+) qos_grants=(\d+) qos_row_hit=(\d+) "
+    r"qos_row_miss=(\d+) qos_age=(\d+) qos_read=(\d+) qos_write=(\d+) "
+    r"qos_atom=(\d+) bank_parallel=(\d+) bank_conflict=(\d+)")
 
 SCALAR_KEYS = ("enable", "req", "read", "rhit", "rmiss", "write", "whit",
                "wmiss", "atom", "wb", "mem_req", "mem_read", "mem_write",
@@ -109,6 +115,11 @@ SLICE_KEYS = ("slice_req", "slice_hit", "slice_miss", "slice_fill",
 PIPE_KEYS = ("pipe_max_out", "pipe_busy", "pipe_resp_cyc", "pipe_resp_n",
              "pipe_inflight", "pipe_conflict", "pipe_depth_stall")
 PIPE_SLICE_KEYS = ("slice_busy", "slice_max_out", "slice_resp_cyc")
+# sim/main.cpp uses the short names qos_row_hit/qos_row_miss/qos_age/qos_read/
+# qos_write/qos_atom; map them to the canonical key names in QOS_ALIASES.
+QOS_ALIASES = ("qos_ctl", "qos_grants", "qos_row_hits", "qos_row_misses",
+               "qos_age_picks", "qos_read_picks", "qos_write_picks",
+               "qos_atomic_picks", "bank_parallel", "bank_conflict")
 
 
 def parse_l2(match: re.Match) -> dict:
@@ -116,19 +127,22 @@ def parse_l2(match: re.Match) -> dict:
     stats = {k: int(v) for k, v in zip(SCALAR_KEYS, groups[:len(SCALAR_KEYS)])}
     idx = len(SCALAR_KEYS)
     for key in SLICE_KEYS:
-        stats[key] = [int(v) for v in groups[idx:idx + 4]]
-        idx += 4
+        stats[key] = [int(v) for v in groups[idx].split("/")]
+        idx += 1
     stats["pipe_cfg"] = int(groups[idx], 0)
     idx += 1
     for key in PIPE_KEYS:
         stats[key] = int(groups[idx])
         idx += 1
     for key in PIPE_SLICE_KEYS:
-        stats[key] = [int(v) for v in groups[idx:idx + 4]]
-        idx += 4
+        stats[key] = [int(v) for v in groups[idx].split("/")]
+        idx += 1
+    for key in QOS_ALIASES:
+        stats[key] = int(groups[idx])
+        idx += 1
     stats["pipe_enabled"] = stats["pipe_cfg"] & 1
     stats["pipe_depth"] = (stats["pipe_cfg"] >> 4) & 0xf
-    stats["pipe_slices"] = (stats["pipe_cfg"] >> 8) & 0xf
+    stats["pipe_slices"] = (stats["pipe_cfg"] >> 8) & 0x1f
     return stats
 
 
@@ -186,15 +200,22 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
     ap.add_argument("--max-cycles", default="400000")
-    ap.add_argument("--slices", default="1", choices=("1", "2", "4"),
+    ap.add_argument("--slices", default="1", choices=("1", "2", "4", "8", "16"),
                     help="expected AuroraConfig.l2Slices of this simulator")
     ap.add_argument("--pipe", default="auto", choices=("auto", "0", "1"),
                     help="expected AURORA_L2_PIPE build (default: infer)")
+    ap.add_argument("--only", default="",
+                    help="comma-separated kernel names (default: all)")
+    ap.add_argument("--skip-if-missing", action="store_true",
+                    help="exit 77 when the simulator is not built")
     args = ap.parse_args()
     expected_slices = int(args.slices)
     expected_pipe = None if args.pipe == "auto" else int(args.pipe)
 
     if not os.path.exists(args.sim):
+        if args.skip_if_missing:
+            print(f"SKIP simulator not found: {args.sim}")
+            return 77
         raise SystemExit(f"FAIL simulator not found: {args.sim} "
                          "(run scripts/build_sim.sh)")
     build = os.path.join(ROOT, "build")
@@ -207,7 +228,9 @@ def main() -> int:
           flush=True)
     print("-" * 118, flush=True)
 
-    for case in CASES:
+    selected = set(x for x in args.only.split(",") if x)
+    cases = [c for c in CASES if not selected or c.name in selected]
+    for case in cases:
         src = os.path.join(ROOT, "tests/programs", case.name + ".s")
         hex_path = os.path.join(build, case.name + ".l2.hex")
         img_path = os.path.join(build, case.name + ".l2.img")
@@ -296,10 +319,10 @@ def main() -> int:
             check(f"{case.name} {key} sum", got == total and unused == 0,
                   f"{key}={s[key]} sums to {got} (global {total}), "
                   f"unused={unused}")
-        if expected_slices > 1:
-            # Lines are sliced on the low line-index bits, so a sequential
-            # stream such as l2_bench must reach every slice. This is the
-            # hash-distribution check (l2_assoc exercises same-slice aliasing).
+        if expected_slices > 1 and case.name == "l2_bench":
+            # Lines are sliced on the low line-index bits, so the sequential
+            # 48 KiB stream must reach every slice. Small kernels touch only a
+            # few lines and legitimately exercise a subset of slices.
             check(f"{case.name} slice distribution",
                   all(s["slice_req"][i] > 0 for i in range(expected_slices)),
                   f"slice requests {s['slice_req'][:expected_slices]}")
@@ -349,10 +372,17 @@ def main() -> int:
             if expected_slices > 1:
                 share = [s["slice_req"][i] for i in range(expected_slices)]
                 total = sum(share)
-                check("l2_bench hash balance",
-                      total > 0 and all(4 * v >= total for v in share),
-                      f"per-slice requests {share} (no slice below 25% of "
-                      f"{total})")
+                # Each slice should be within 2x/0.5x of the even share
+                # total/expected_slices (2-slice keeps the historical >=25%
+                # threshold, 16-slice requires >=3.1% and accepts the 98/97/96
+                # distribution of the 1,541-request stream).
+                balanced = total > 0 and all(
+                    2 * expected_slices * v >= total and
+                    2 * v <= 3 * total // expected_slices + 1
+                    for v in share)
+                check("l2_bench hash balance", balanced,
+                      f"per-slice requests {share} (even share "
+                      f"{total / expected_slices:.1f})")
         if case.name == "l2_assoc":
             # Four aliasing lines x 32 passes = 128 data reads. The cold pass
             # misses; every later pass must hit because all four lines fit
@@ -385,7 +415,7 @@ def main() -> int:
                   f"{s['mem_read']} fills, {s['bytes_read']} bytes read from "
                   f"the uncompressed backing store")
 
-    print(f"PASS L2 integration ({expected_slices} slice(s)): {len(CASES)} "
+    print(f"PASS L2 integration ({expected_slices} slice(s)): {len(cases)} "
           f"kernels, on/off data byte-identical, counters, 4-way "
           f"associativity, the hit/miss benchmark, per-slice counters and "
           f"zero/constant sector compression as expected")

@@ -152,6 +152,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // operation: the L2 is flushed before it is bypassed and invalidated before
   // it is re-enabled (see the host write path below).
   val l2En = RegInit(c.useL2.B)
+  // A3b external-port scheduler reset default (host `L2_QOS_CTL` bit0).
+  val l2QosEnable = RegInit(c.l2Qos.B)
   // G4.2b ECC injection controls (`L2_ECC_CTL`/`L2_ECC_ADDR`). The target bit
   // is a 9-bit index into the 64-byte line, addressed by the low 32 bits of a
   // line address. `l2EccClearFault` is a one-cycle host pulse.
@@ -188,6 +190,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     m.io.eccInject.addr := l2EccInjectAddr
     m.io.eccInject.bit := l2EccInjectBit
     m.io.eccClearFault := l2EccClearFault
+    m.io.qosEnable := l2QosEnable
 
     io.mem.req.valid := Mux(l2En, m.io.mem.req.valid, arb.io.out.req.valid)
     io.mem.req.bits := Mux(l2En, m.io.mem.req.bits, arb.io.out.req.bits)
@@ -1485,6 +1488,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
             Cat(0.U((c.addrBits - 32).W), io.host.wdata)
         }
       }
+      is(HostRegs.L2_QOS_CTL.U(16.W)) {
+        when(c.useL2.B) { l2QosEnable := io.host.wdata(0) }
+      }
       is(HostRegs.SCRATCH0.U(16.W)) { scratch(0) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 4).U(16.W)) { scratch(1) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 8).U(16.W)) { scratch(2) := io.host.wdata }
@@ -2141,6 +2147,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l2SlicesInGlobal = c.useL2.B &&
     io.host.addr >= HostRegs.L2_SLICES.U &&
     io.host.addr < HostRegs.L2_SLICE_END.U
+  // Extended 16-slot per-slice counter window (`0x1b00..0x1cff`).
+  val l2SliceExInGlobal = c.useL2.B &&
+    io.host.addr >= HostRegs.L2_SLICE_EX_BASE.U &&
+    io.host.addr < HostRegs.L2_SLICE_EX_END.U
+  // A3b scheduler / banked-slice evidence window (`0x1d00..0x1d27`).
+  val l2QosInGlobal = c.useL2.B &&
+    io.host.addr >= HostRegs.L2_QOS_BASE.U &&
+    io.host.addr < HostRegs.L2_QOS_END.U
   // A3b pipelined L2/fabric counters (`0x16c0..0x16df`).
   val l2PipeInGlobal = c.useL2.B &&
     io.host.addr >= HostRegs.L2_PIPE_BASE.U &&
@@ -2280,27 +2294,52 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         is(0x50.U) { l2Rdata := s.compAvoidedReads }
       }
     }
+    val perSlice = VecInit(Seq.tabulate(16) { i =>
+      VecInit(Seq(s.sliceRequests(i), s.sliceHits(i),
+        s.sliceMisses(i), s.sliceFills(i), s.sliceEvictions(i),
+        s.sliceBusyCycles(i), s.sliceMaxOutstanding(i),
+        s.sliceRespCycles(i)))
+    })
     when(l2SlicesInGlobal) {
       when(io.host.addr === HostRegs.L2_SLICES.U) {
         l2Rdata := s.slices
       }.elsewhen(io.host.addr >= HostRegs.L2_SLICE_BASE.U) {
-        // 0x1460 + slice * 0x20, five counters per slot.
+        // 0x1460 + slice * 0x20 (slices 0..3 legacy alias).
         val sliceIdx = (io.host.addr - HostRegs.L2_SLICE_BASE.U) >>
           log2Ceil(HostRegs.L2_SLICE_STRIDE)
         val field = (io.host.addr >> 2)(2, 0)
-        val perSlice = VecInit(Seq.tabulate(4) { i =>
-          VecInit(Seq(s.sliceRequests(i), s.sliceHits(i),
-            s.sliceMisses(i), s.sliceFills(i), s.sliceEvictions(i),
-            s.sliceBusyCycles(i), s.sliceMaxOutstanding(i),
-            s.sliceRespCycles(i)))
-        })
-        when(sliceIdx < 4.U) { l2Rdata := perSlice(sliceIdx(1, 0))(field) }
+        when(sliceIdx < 4.U) {
+          l2Rdata := perSlice(sliceIdx.pad(4)(3, 0))(field)
+        }
+      }
+    }
+    when(l2SliceExInGlobal) {
+      // 0x1d00 + slice * 0x20: all 16 per-slice slots.
+      val sliceIdx = (io.host.addr - HostRegs.L2_SLICE_EX_BASE.U) >>
+        log2Ceil(HostRegs.L2_SLICE_EX_STRIDE)
+      val field = (io.host.addr >> 2)(2, 0)
+      when(sliceIdx < 16.U) {
+        l2Rdata := perSlice(sliceIdx.pad(4)(3, 0))(field)
+      }
+    }
+    when(l2QosInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0x00.U) { l2Rdata := Cat(0.U(31.W), l2QosEnable) }
+        is(0x04.U) { l2Rdata := s.qosGrants }
+        is(0x08.U) { l2Rdata := s.qosRowHits }
+        is(0x0c.U) { l2Rdata := s.qosRowMisses }
+        is(0x10.U) { l2Rdata := s.qosAgePicks }
+        is(0x14.U) { l2Rdata := s.qosReadPicks }
+        is(0x18.U) { l2Rdata := s.qosWritePicks }
+        is(0x1c.U) { l2Rdata := s.qosAtomicPicks }
+        is(0x20.U) { l2Rdata := s.bankParallelCycles }
+        is(0x24.U) { l2Rdata := s.bankConflictCycles }
       }
     }
     when(l2PipeInGlobal) {
       switch(io.host.addr(7, 0)) {
-        // 0x16c0..0x16dc: bit0 enabled, [7:4] depth, [11:8] configured slices.
-        is(0xc0.U) { l2Rdata := Cat(0.U(20.W), s.slices(3, 0),
+        // 0x16c0..0x16dc: bit0 enabled, [7:4] depth, [12:8] configured slices.
+        is(0xc0.U) { l2Rdata := Cat(0.U(19.W), s.slices(4, 0),
           s.pipeDepth(3, 0), 0.U(3.W), s.pipeEnabled(0)) }
         is(0xc4.U) { l2Rdata := s.maxOutstanding }
         is(0xc8.U) { l2Rdata := s.busyCycles }
@@ -2318,7 +2357,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         Mux(l1InGlobal, l1Rdata,
           Mux(l1iInGlobal, l1iRdata,
             Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
-              l2CompInGlobal || l2SlicesInGlobal || l2PipeInGlobal,
+              l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
+              l2QosInGlobal || l2PipeInGlobal,
               l2Rdata, hostRdata))))))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The

@@ -103,7 +103,7 @@ def check(name: str, ok: bool, detail: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
-    ap.add_argument("--slices", default="1", choices=("1", "2", "4"))
+    ap.add_argument("--slices", default="1", choices=("1", "2", "4", "8", "16"))
     ap.add_argument("--pipe", default="0", choices=("0", "1"),
                     help="expected AURORA_L2_PIPE build")
     ap.add_argument("--depth", default="4", choices=("2", "4"),
@@ -112,8 +112,13 @@ def main() -> int:
                     help="l2_pipe_bench block size (64 fast, 128 wide)")
     ap.add_argument("--mem-latency", default="16")
     ap.add_argument("--max-cycles", default="400000")
+    ap.add_argument("--skip-if-missing", action="store_true",
+                    help="exit 77 when the simulator is not built")
     args = ap.parse_args()
     if not os.path.exists(args.sim):
+        if args.skip_if_missing:
+            print(f"SKIP simulator not found: {args.sim}")
+            return 77
         raise SystemExit(f"FAIL simulator not found: {args.sim}")
     expected_slices = int(args.slices)
     expected_pipe = int(args.pipe)
@@ -184,6 +189,10 @@ def main() -> int:
           f"pipe_resp_cyc={s['pipe_resp_cyc']} "
           f"pipe_conflict={s['pipe_conflict']} "
           f"pipe_depth_stall={s['pipe_depth_stall']} "
+          f"qos_ctl={s['qos_ctl']} qos_grants={s['qos_grants']} "
+          f"qos_row_hit={s['qos_row_hits']} qos_row_miss={s['qos_row_misses']} "
+          f"qos_age={s['qos_age_picks']} bank_parallel={s['bank_parallel']} "
+          f"bank_conflict={s['bank_conflict']} "
           f"slice_req={s['slice_req'][:expected_slices]}")
     return 0
 
