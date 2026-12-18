@@ -2698,6 +2698,222 @@ void test_i64_alu() {
                 lr.result.code.size(), ops);
 }
 
+void test_i64_memory() {
+    // Bounded narrow-address 64-bit global memory compiler slice (G2.8):
+    // uint64_t/int64_t storage-buffer loads/stores lower to scalar LDG.U64 /
+    // STG.U64 (aligned register pairs, little-endian low/high words), with
+    // dynamic and constant indices and a per-lane divergent branch.
+    const std::vector<uint8_t> blob = read_file(shader("int64_mem.spv"));
+    CHECK(!blob.empty(), "int64_mem.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult wide =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    maybe_dump("int64_mem.before.ll", wide.spirv_ir);
+    maybe_dump("int64_mem.after.ll", wide.optimized_ir);
+    CHECK(wide.result.ok, ("int64_mem: " + wide.result.error).c_str());
+    aurora::CompileOptions narrow_opts;
+    narrow_opts.narrow_addresses = true;
+    aurora::LlvmCompileResult narrow =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), narrow_opts);
+    CHECK(narrow.result.ok, ("int64_mem narrow: " + narrow.result.error).c_str());
+    if (!wide.result.ok || !narrow.result.ok) return;
+    CHECK(wide.result.bindings.size() == 3, "int64_mem binding count");
+
+    auto count_words = [](const std::vector<uint64_t>& code, bool* saw_wide,
+                          uint32_t* ldg64, uint32_t* stg64) {
+        *saw_wide = false;
+        *ldg64 = 0;
+        *stg64 = 0;
+        for (uint64_t w : code) {
+            const aurora::aisa::Instr in = aurora::aisa::Instr::decode(w);
+            if (in.cls == aurora::aisa::CLS_ALU &&
+                in.op_base() == aurora::aisa::alu::IMAD_WIDE && !in.imm_form())
+                *saw_wide = true;
+            if (in.cls == aurora::aisa::CLS_MEM &&
+                in.typ == aurora::aisa::TYP_U64) {
+                if (in.op_base() == aurora::aisa::mem::LDG ||
+                    in.op_base() == aurora::aisa::mem::LD)
+                    ++*ldg64;
+                if (in.op_base() == aurora::aisa::mem::STG ||
+                    in.op_base() == aurora::aisa::mem::ST)
+                    ++*stg64;
+            }
+        }
+    };
+    bool wide_imad = false;
+    uint32_t wide_ldg = 0, wide_stg = 0;
+    count_words(wide.result.code, &wide_imad, &wide_ldg, &wide_stg);
+    CHECK(wide_imad, "int64_mem default mode uses IMAD.WIDE address math");
+    CHECK(wide_ldg >= 1 && wide_stg >= 1,
+          "int64_mem emits 64-bit LDG/STG");
+    bool narrow_imad = false;
+    uint32_t narrow_ldg = 0, narrow_stg = 0;
+    count_words(narrow.result.code, &narrow_imad, &narrow_ldg, &narrow_stg);
+    CHECK(!narrow_imad,
+          "int64_mem narrow-address mode has no IMAD.WIDE");
+    CHECK(narrow_ldg >= 1 && narrow_stg >= 1,
+          "int64_mem narrow mode emits 64-bit LDG/STG");
+    CHECK(narrow.result.listing.find("BSSY") != std::string::npos,
+          "int64_mem divergent branch emits BSSY");
+    CHECK(narrow.result.listing.find("BSYNC") != std::string::npos,
+          "int64_mem divergent branch emits BSYNC");
+
+    auto run_i64_mem = [&](const aurora::CompileResult& cr, const char* label,
+                           uint32_t* bad_out, uint64_t* insns_out) {
+        aurora::Memory mem;
+        std::string err;
+        constexpr uint32_t kWords = 40;
+        constexpr size_t kBytes = kWords * 8;
+        const uint64_t u = mem.allocate(kBytes, 16, &err);
+        const uint64_t sv = mem.allocate(kBytes, 16, &err);
+        const uint64_t out = mem.allocate(kBytes, 16, &err);
+        CHECK(u && sv && out, "int64_mem allocations");
+        if (!u || !sv || !out) return;
+        std::vector<uint8_t> hu(kBytes, 0), hs(kBytes, 0), ho(kBytes, 0);
+        const uint64_t corners[] = {
+            0x0000000000000000ull, 0xFFFFFFFFFFFFFFFFull,
+            0x8000000000000000ull, 0x7FFFFFFFFFFFFFFFull,
+            0x0123456789ABCDEFull, 0xFEDCBA9876543210ull};
+        std::vector<uint64_t> uv(kWords, 0), svv(kWords, 0);
+        for (uint32_t i = 0; i < kWords; ++i) {
+            uv[i] = (i < 6) ? corners[i]
+                            : ((0x9E3779B97F4A7C15ull * (i + 1)) ^
+                               (static_cast<uint64_t>(i) << 33));
+            svv[i] = (i < 6) ? corners[5 - i]
+                             : ((0xBF58476D1CE4E5B9ull * (i + 3)) ^
+                                (static_cast<uint64_t>(i) << 29));
+            if (i >= 32) {
+                uv[i] = 0;
+                svv[i] = 0;
+            }
+            std::memcpy(hu.data() + 8 * i, &uv[i], 8);
+            std::memcpy(hs.data() + 8 * i, &svv[i], 8);
+        }
+        const uint8_t sentinel = 0x5A;
+        std::fill(ho.begin(), ho.end(), sentinel);
+        CHECK(mem.write(u, hu.data(), hu.size(), &err), err.c_str());
+        CHECK(mem.write(sv, hs.data(), hs.size(), &err), err.c_str());
+        CHECK(mem.write(out, ho.data(), ho.size(), &err), err.c_str());
+
+        aurora::Kernel k;
+        k.name = label;
+        k.code = cr.code;
+        k.entry_pc = cr.entry_pc[0];
+        k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+        k.smem_bytes = cr.smem_bytes;
+        k.num_gprs = cr.num_gprs;
+        k.launch.grid[0] = 1;
+        k.launch.grid[1] = 1;
+        k.launch.grid[2] = 1;
+        k.launch.block[0] = 32;
+        k.launch.block[1] = 1;
+        k.launch.block[2] = 1;
+        const uint64_t bases[3] = {u, sv, out};
+        for (size_t i = 0; i < 3; ++i) {
+            put_u64(k.constants, cr.bindings[i].const_bank_offset, bases[i]);
+            put_u64(k.constants, cr.bindings[i].const_bank_offset + 8, kBytes);
+        }
+        auto backend = aurora::make_ref_backend();
+        const aurora::DispatchResult r = backend->dispatch(k, mem);
+        CHECK(r.ok, r.fault.message.c_str());
+        if (!r.ok) return;
+        *insns_out = r.instructions;
+        std::vector<uint8_t> got(kBytes, 0);
+        CHECK(mem.read(out, got.data(), got.size(), &err), err.c_str());
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < 32; ++i) {
+            const uint64_t y = svv[i ^ 3u];
+            const uint64_t expect =
+                (i & 1u) == 0u ? (uv[i] + y) : (uv[i] - y);
+            uint64_t g = 0;
+            std::memcpy(&g, got.data() + 8 * i, 8);
+            if (g != expect) {
+                if (bad < 4)
+                    std::fprintf(stderr,
+                                 "int64_mem %s elem %u: got 0x%016llx "
+                                 "want 0x%016llx\n",
+                                 label, i,
+                                 static_cast<unsigned long long>(g),
+                                 static_cast<unsigned long long>(expect));
+                ++bad;
+            }
+        }
+        uint64_t tail = 0;
+        std::memcpy(&tail, got.data() + 8 * 32, 8);
+        if (tail != svv[0]) ++bad;
+        for (uint32_t i = 33; i < kWords; ++i) {
+            uint64_t g = 0;
+            std::memcpy(&g, got.data() + 8 * i, 8);
+            if (g != 0x5A5A5A5A5A5A5A5Aull) ++bad;
+        }
+        if (bad)
+            std::fprintf(stderr, "int64_mem %s: %u mismatches\n", label, bad);
+        *bad_out = bad;
+    };
+
+    uint32_t wide_bad = 0, narrow_bad = 0;
+    uint64_t wide_insns = 0, narrow_insns = 0;
+    run_i64_mem(wide.result, "wide", &wide_bad, &wide_insns);
+    run_i64_mem(narrow.result, "narrow", &narrow_bad, &narrow_insns);
+    CHECK(wide_bad == 0, "int64_mem default RefBackend matches");
+    CHECK(narrow_bad == 0, "int64_mem narrow RefBackend matches");
+
+    // Direct LLVM IR: a 64-bit constant store must materialise both words,
+    // a 64-bit load into a pair feeds an i64 add, and a second store writes
+    // the result little-endian.  This exercises the reg_pair_of store path.
+    const std::string mem_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %p = call ptr @aurora.buffer(i32 256)\n"
+        "  store i64 -9223372036854775808, ptr %p, align 8\n"
+        "  %p8 = getelementptr i8, ptr %p, i64 8\n"
+        "  %v = load i64, ptr %p8, align 8\n"
+        "  %s = add i64 %v, 1234605616436508552\n"
+        "  store i64 %s, ptr %p8, align 8\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult mr =
+        aurora::llvm_backend::llvm_ir_to_aisa(mem_ir, {}, {}, 0);
+    CHECK(mr.ok, ("i64 memory IR: " + mr.error).c_str());
+    if (mr.ok) {
+        CHECK(mr.listing.find("LDG") != std::string::npos,
+              "i64 memory IR emits a 64-bit load");
+        CHECK(mr.listing.find("STG") != std::string::npos,
+              "i64 memory IR emits a 64-bit store");
+        std::vector<uint32_t> words;
+        CHECK(run_single_buffer(mr.code, {256}, 1, &words),
+              "i64 memory IR RefBackend run");
+        auto out64 = [&](size_t lo) -> uint64_t {
+            if (lo + 1 >= words.size()) return 0;
+            return static_cast<uint64_t>(words[lo]) |
+                   (static_cast<uint64_t>(words[lo + 1]) << 32);
+        };
+        CHECK(out64(0) == 0x8000000000000000ull,
+              "i64 constant store writes both little-endian words");
+        CHECK(out64(2) == 0x1122334455667788ull,
+              "i64 load/store round-trip and add");
+    }
+
+    // Shared 64-bit stores remain explicitly outside the bounded contract.
+    const std::string sh64_store_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %p = call ptr @aurora.shared(i32 0)\n"
+        "  store i64 7, ptr %p, align 8\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult sr =
+        aurora::llvm_backend::llvm_ir_to_aisa(sh64_store_ir, {}, {}, 0);
+    CHECK(!sr.ok, "64-bit shared store rejected loudly");
+    CHECK(sr.error.find("64-bit shared-memory") != std::string::npos,
+          "64-bit shared store diagnostic");
+
+    std::printf("  int64_mem/LLVM: %zu AISA words (%u LDG.U64 / %u STG.U64), "
+                "%llu instr, wide+narrow RefBackend ok\n",
+                wide.result.code.size(), wide_ldg, wide_stg,
+                static_cast<unsigned long long>(wide_insns));
+}
+
 static void test_subgroup_primitive_words() {
     using namespace aurora::aisa;
     Builder b;
@@ -3463,6 +3679,7 @@ int main() {
     test_atomics();
     test_atomic_isub();
     test_i64_alu();
+    test_i64_memory();
     test_subgroups();
     test_subgroup_primitive_words();
     test_sparse_layout();

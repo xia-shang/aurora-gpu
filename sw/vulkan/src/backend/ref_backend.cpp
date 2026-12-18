@@ -1081,46 +1081,98 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "bad memory width: " + i.disasm(pc));
 
+    auto reg_get = [&](uint32_t lane, int idx, bool uni) -> uint32_t {
+        if (uni)
+            return (idx >= 0 && idx < aisa::NUM_UNIFORM_REGS) ? w.ur[idx]
+                                                               : 0u;
+        if (idx < 0 || idx >= aisa::NUM_GPRS) return 0u;
+        return idx == 0 ? 0u : w.r[idx][lane];
+    };
+    auto reg_set = [&](uint32_t lane, int idx, bool uni, uint32_t v) {
+        if (uni) {
+            if (idx > 0 && idx < aisa::NUM_UNIFORM_REGS) w.ur[idx] = v;
+            return;
+        }
+        if (idx > 0 && idx < aisa::NUM_GPRS) w.r[idx][lane] = v;
+    };
+    auto pair_base_ok = [&](int idx, bool uni) {
+        if ((idx & 1) != 0) return false;
+        return uni ? idx <= 14 : idx <= 30;
+    };
+    auto load_window_ok = [&]() {
+        if (width == 8) return !i.rd_uni && (i.rd & 1) == 0 && i.rd <= 30;
+        if (width == 16) return !i.rd_uni && i.rd <= 28;
+        return !i.rd_uni || i.rd <= 15;
+    };
+    auto store_window_ok = [&]() {
+        if (width == 8) return pair_base_ok(i.rb, i.rb_uni);
+        if (width == 16) return !i.rb_uni && i.rb <= 28;
+        return !i.rb_uni || i.rb <= 15;
+    };
+
     for (uint32_t lane = 0; lane < 32; ++lane) {
         if (!(mask & (1u << lane))) continue;
         switch (op) {
             case aisa::mem::LDG:
             case aisa::mem::LD: {
-                if ((i.ra & 1) != 0)
+                if (!pair_base_ok(i.ra, i.ra_uni))
                     return fault(ctx, w, pc, FaultCode::IllegalInstruction,
-                                 lane, "global address pair must be even");
+                                 lane, "global address pair must be an "
+                                       "aligned even pair in range");
+                if (!load_window_ok())
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane, "wide load destination window is "
+                                       "invalid");
                 const uint64_t base =
-                    (static_cast<uint64_t>(w.r[(i.ra + 1) & 31][lane]) << 32) |
-                    w.r[i.ra][lane];
+                    (static_cast<uint64_t>(reg_get(lane, i.ra + 1, i.ra_uni))
+                     << 32) |
+                    reg_get(lane, i.ra, i.ra_uni);
                 const uint64_t addr = base + static_cast<uint64_t>(i.simm18());
                 uint32_t value[4] = {0, 0, 0, 0};
                 if (!read_mem(ctx, w, pc, i, lane, addr, width, value))
                     return false;
                 const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
+                const bool rd_uni = width <= 4 && i.rd_uni;
                 for (size_t n = 0; n < nwords; ++n)
-                    w.r[(i.rd + n) & 31][lane] = value[n];
+                    reg_set(lane, i.rd + static_cast<int>(n), rd_uni,
+                            value[n]);
                 break;
             }
             case aisa::mem::STG:
             case aisa::mem::ST: {
-                if ((i.ra & 1) != 0)
+                if (!pair_base_ok(i.ra, i.ra_uni))
                     return fault(ctx, w, pc, FaultCode::IllegalInstruction,
-                                 lane, "global address pair must be even");
+                                 lane, "global address pair must be an "
+                                       "aligned even pair in range");
+                if (!store_window_ok())
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane, "wide store source window is invalid");
                 const uint64_t base =
-                    (static_cast<uint64_t>(w.r[(i.ra + 1) & 31][lane]) << 32) |
-                    w.r[i.ra][lane];
+                    (static_cast<uint64_t>(reg_get(lane, i.ra + 1, i.ra_uni))
+                     << 32) |
+                    reg_get(lane, i.ra, i.ra_uni);
                 const uint64_t addr = base + static_cast<uint64_t>(i.simm18());
                 uint32_t value[4] = {0, 0, 0, 0};
                 const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
-                for (size_t n = 0; n < nwords; ++n)
-                    value[n] = w.r[(i.rb + n) & 31][lane];
+                for (size_t n = 0; n < nwords; ++n) {
+                    const bool uni =
+                        width == 8
+                            ? i.rb_uni
+                            : (width <= 4 ? i.rb_uni : false);
+                    value[n] = reg_get(lane, i.rb + static_cast<int>(n), uni);
+                }
                 if (!write_mem(ctx, w, pc, i, lane, addr, width, value))
                     return false;
                 break;
             }
             case aisa::mem::LDS: {
-                const uint64_t addr = static_cast<uint64_t>(w.r[i.ra][lane]) +
-                                      static_cast<uint64_t>(i.simm18());
+                if (!load_window_ok())
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane, "wide shared load destination is "
+                                       "invalid");
+                const uint64_t addr =
+                    static_cast<uint64_t>(reg_get(lane, i.ra, i.ra_uni)) +
+                    static_cast<uint64_t>(i.simm18());
                 if (addr + width > ctx.smem.size())
                     return fault(ctx, w, pc, FaultCode::PageFault, lane,
                                  "shared load out of range");
@@ -1130,13 +1182,19 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 uint32_t value[4] = {0, 0, 0, 0};
                 std::memcpy(value, ctx.smem.data() + addr, width);
                 const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
+                const bool rd_uni = width <= 4 && i.rd_uni;
                 for (size_t n = 0; n < nwords; ++n)
-                    w.r[(i.rd + n) & 31][lane] = value[n];
+                    reg_set(lane, i.rd + static_cast<int>(n), rd_uni,
+                            value[n]);
                 break;
             }
             case aisa::mem::STS: {
-                const uint64_t addr = static_cast<uint64_t>(w.r[i.ra][lane]) +
-                                      static_cast<uint64_t>(i.simm18());
+                if (!store_window_ok())
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane, "wide shared store source is invalid");
+                const uint64_t addr =
+                    static_cast<uint64_t>(reg_get(lane, i.ra, i.ra_uni)) +
+                    static_cast<uint64_t>(i.simm18());
                 if (addr + width > ctx.smem.size())
                     return fault(ctx, w, pc, FaultCode::PageFault, lane,
                                  "shared store out of range");
@@ -1145,8 +1203,13 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                  "misaligned shared store");
                 uint32_t value[4] = {0, 0, 0, 0};
                 const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
-                for (size_t n = 0; n < nwords; ++n)
-                    value[n] = w.r[(i.rb + n) & 31][lane];
+                for (size_t n = 0; n < nwords; ++n) {
+                    const bool uni =
+                        width == 8
+                            ? i.rb_uni
+                            : (width <= 4 ? i.rb_uni : false);
+                    value[n] = reg_get(lane, i.rb + static_cast<int>(n), uni);
+                }
                 std::memcpy(ctx.smem.data() + addr, value, width);
                 break;
             }
@@ -1170,16 +1233,18 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 const uint8_t sel = static_cast<uint8_t>(i.imm18 & 7);
                 uint64_t addr = 0;
                 if (shared) {
-                    addr = w.r[i.ra][lane];
+                    addr = reg_get(lane, i.ra, i.ra_uni);
                 } else {
-                    if ((i.ra & 1) != 0)
+                    if (!pair_base_ok(i.ra, i.ra_uni))
                         return fault(ctx, w, pc,
                                      FaultCode::IllegalInstruction, lane,
-                                     "global atomic address pair must be even");
+                                     "global atomic address pair must be an "
+                                     "aligned even pair in range");
                     addr =
-                        (static_cast<uint64_t>(w.r[(i.ra + 1) & 31][lane])
+                        (static_cast<uint64_t>(
+                             reg_get(lane, i.ra + 1, i.ra_uni))
                          << 32) |
-                        w.r[i.ra][lane];
+                        reg_get(lane, i.ra, i.ra_uni);
                 }
                 uint32_t old = 0;
                 if (shared) {
@@ -1197,8 +1262,8 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         return false;
                     old = value[0];
                 }
-                const uint32_t operand = w.r[i.rb][lane];
-                const uint32_t compare = w.r[i.rc][lane];
+                const uint32_t operand = reg_get(lane, i.rb, i.rb_uni);
+                const uint32_t compare = reg_get(lane, i.rc, false);
                 const bool is_signed = i.typ == aisa::TYP_S32;
                 uint32_t next = old;
                 switch (sel) {
@@ -1247,21 +1312,30 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     if (!write_mem(ctx, w, pc, i, lane, addr, 4, value))
                         return false;
                 }
-                if (has_rd && i.rd != 0) w.r[i.rd][lane] = old;
+                if (has_rd) reg_set(lane, i.rd, i.rd_uni, old);
                 break;
             }
             case aisa::mem::LDC: {
+                if (!load_window_ok())
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane, "wide constant load destination is "
+                                       "invalid");
                 const int64_t off = i.simm18();
                 if (off < 0 || static_cast<uint64_t>(off) + width >
                                    ctx.kernel->constants.size())
                     return fault(ctx, w, pc, FaultCode::PageFault, lane,
                                  "constant bank load out of range at " +
                                      std::to_string(off));
+                if (width > 4 && static_cast<uint64_t>(off) % width != 0)
+                    return fault(ctx, w, pc, FaultCode::MisalignedAccess, lane,
+                                 "misaligned constant load");
                 uint32_t value[4] = {0, 0, 0, 0};
                 std::memcpy(value, ctx.kernel->constants.data() + off, width);
                 const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
+                const bool rd_uni = width <= 4 && i.rd_uni;
                 for (size_t n = 0; n < nwords; ++n)
-                    w.r[(i.rd + n) & 31][lane] = value[n];
+                    reg_set(lane, i.rd + static_cast<int>(n), rd_uni,
+                            value[n]);
                 break;
             }
             default:

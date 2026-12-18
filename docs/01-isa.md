@@ -238,8 +238,14 @@ Multiply/divide/remainder are bounded fixed-64-cycle iterative operations in
 RTL (`sAluIter`, then the existing two-cycle pair writeback); all other ops
 stay single-cycle combinational plus pair writeback.  Explicitly deferred:
 128-bit results, saturating forms, compare/select immediate forms, access to
-`R32..R63` (v2-L only), RTL narrow-address 64-bit memory/atomics, gem5
-interpreter updates for the new ops, and Vulkan `shaderInt64` advertisement.
+`R32..R63` (v2-L only), RTL narrow-address 64-bit atomics and 128-bit vector
+memory, gem5 interpreter updates for the new ops, and Vulkan `shaderInt64`
+advertisement.  The bounded scalar 64-bit global memory slice (aligned
+non-atomic `LDG.U64`/`STG.U64`/`LD.U64`/`ST.U64` split into little-endian
+32-bit word transactions) is implemented in the assembler, emulator, RTL,
+compiler and Vulkan `SimBackend`; 64-bit shared memory is implemented in the
+reference model and RTL staging path but the narrow-address compiler rejects
+it loudly.
 
 ## 5. FP class (1)
 
@@ -327,11 +333,16 @@ implemented in every space (`LDG`/`STG`, `LDS`/`STS`, `LDC`), including the
 dedicated `LDS.64`/`STS.64` opcodes 18/19. A load writes an aligned even
 destination pair or a four-register destination window; a store consumes an
 aligned source pair/window. The address must be naturally aligned (8/16
-bytes). The RTL executes a wide access as one naturally aligned 32-bit word
-transaction per cycle on the serialised lane path. A register-window overflow
-or a misaligned wide address faults at decode with code 1
-(`ILLEGAL_INSTRUCTION`) or 2 (`MISALIGNED_ACCESS`), matching the reference
-emulator; narrow sub-word accesses keep the permissive shift path.
+bytes). The RTL executes a wide access as naturally aligned 32-bit word
+transactions (low word first, little-endian) on the serialised lane path;
+aligned 64-bit global accesses also line-coalesce. A 64-bit load/store is
+explicitly non-atomic (two 32-bit word transactions; full 128-bit atomicity
+is not provided). Active-lane misalignment faults before any word request
+with code 2 (`MISALIGNED_ACCESS`); a register-window/pair violation,
+out-of-range/odd base or uniform wide destination faults with code 1
+(`ILLEGAL_INSTRUCTION`). 64-bit atomics fault with code 1 in the RTL and are
+rejected by the compiler; 16-byte atomics fault in the reference model too.
+Narrow sub-word accesses keep the permissive shift path.
 
 **Implementation status (RTL).** The standalone Verilator system implements
 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all eight selectors.

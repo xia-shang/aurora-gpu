@@ -84,7 +84,8 @@ semantics. Candidate families:
   (runtime and image arrays are not advertised and their cases stay out);
 - `dEQP-VK.binding_model.buffer_device_address.*` — host RefBackend only
   (`VK_KHR_buffer_device_address`); these cases are not Tier B RTL evidence
-  because the RTL AISA subset has no 64-bit address arithmetic and hides BDA;
+  because the narrow-address RTL compile mode rejects `PhysicalStorageBuffer`
+  pointer lowering/BDA;
 - `dEQP-VK.pipeline.*.compute.*` — compute pipeline creation/binding subset;
 - `dEQP-VK.synchronization.*` — only the timeline/synchronization2 cases that
   match the advertised feature set.

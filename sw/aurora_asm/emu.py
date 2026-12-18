@@ -1099,7 +1099,7 @@ class _Sim:
     # -- memory -----------------------------------------------------------
     def _global_address(self, warp: _Warp, lane: int, inst: isa.Instruction,
                         use_offset: bool = True) -> int:
-        if inst.ra & 1 or inst.ra > 30:
+        if inst.ra & 1 or inst.ra > 30 or (inst.ra_uni and inst.ra > 14):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"global base R{inst.ra} is not an aligned pair", lane)
         base = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
@@ -1141,39 +1141,91 @@ class _Sim:
         }
         return table[typ]
 
+    def _check_wide_mem_operands(self, inst: isa.Instruction, size: int,
+                                 is_store: bool, lane: int | None) -> None:
+        """Validate 64/128-bit load/store register windows (docs/01 §6).
+
+        Wide accesses use an aligned even GPR pair (64-bit) or a contiguous
+        four-register GPR window (128-bit); a uniform destination/source is not
+        defined for a wide memory word.  This runs before any address
+        translation or lane-side effect so a malformed instruction faults
+        deterministically with ILLEGAL_INSTRUCTION.
+        """
+        if size == 8:
+            if is_store:
+                if inst.rb & 1 or inst.rb > 30 or \
+                        (inst.rb_uni and inst.rb > 14):
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 f"64-bit store source R{inst.rb} is not an "
+                                 f"aligned pair", lane)
+            else:
+                if inst.rd_uni or inst.rd & 1 or inst.rd > 30:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 f"64-bit load destination R{inst.rd} is not "
+                                 f"an aligned GPR pair", lane)
+        elif size == 16:
+            if is_store:
+                if inst.rb_uni or inst.rb > 28:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 "128-bit store source is out of range", lane)
+            else:
+                if inst.rd_uni or inst.rd > 28:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 "128-bit load destination is out of range",
+                                 lane)
+
     def _exec_mem(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
         op = inst.op_base
         size, signed = self._mem_type(inst.typ)
 
         if op in (0, 2):  # global loads
+            self._check_wide_mem_operands(inst, size, False, None)
+            # Validate the whole warp before any register file write: the RTL
+            # rejects a misaligned lane at decode before issuing a request.
+            addrs = []
             for lane in _lanes(mask):
                 addr = self._global_address(warp, lane, inst)
                 self._check_bounds(addr, size, len(self.memory), "load", lane)
+                addrs.append((lane, addr))
+            for lane, addr in addrs:
                 self._load_to_regs(warp, lane, inst, self.memory, addr, size,
                                    signed)
             return
         if op in (1, 3):  # global stores
+            self._check_wide_mem_operands(inst, size, True, None)
+            addrs = []
             for lane in _lanes(mask):
                 addr = self._global_address(warp, lane, inst)
                 self._check_bounds(addr, size, len(self.memory), "store", lane)
+                addrs.append((lane, addr))
+            for lane, addr in addrs:
                 self._store_from_regs(warp, lane, inst, self.memory, addr, size)
             return
         if op in (4, 18):  # LDS / LDS.64
+            self._check_wide_mem_operands(inst, size, False, None)
+            addrs = []
             for lane in _lanes(mask):
                 addr = self._shared_address(warp, lane, inst)
                 self._check_bounds(addr, size, len(self.shared), "shared load",
                                    lane)
+                addrs.append((lane, addr))
+            for lane, addr in addrs:
                 self._load_to_regs(warp, lane, inst, self.shared, addr, size,
                                    signed)
             return
         if op in (5, 19):  # STS / STS.64
+            self._check_wide_mem_operands(inst, size, True, None)
+            addrs = []
             for lane in _lanes(mask):
                 addr = self._shared_address(warp, lane, inst)
                 self._check_bounds(addr, size, len(self.shared), "shared store",
                                    lane)
+                addrs.append((lane, addr))
+            for lane, addr in addrs:
                 self._store_from_regs(warp, lane, inst, self.shared, addr, size)
             return
         if op == 6:  # LDC
+            self._check_wide_mem_operands(inst, size, False, None)
             for lane in _lanes(mask):
                 addr = inst.imm18
                 self._check_bounds(addr, size, len(self.const_bank),
@@ -1187,6 +1239,9 @@ class _Sim:
             return
         if op in (10, 11):  # RED / ATOM (device scope)
             selector = inst.imm18 & 7
+            if size == 16:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "16-byte atomics are not implemented")
             if inst.imm18 >> 3:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "ATOM/RED immediate byte offset must be zero")
@@ -1200,6 +1255,9 @@ class _Sim:
             return
         if op == 12:  # ATOMS (shared)
             selector = inst.imm18 & 7
+            if size == 16:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "16-byte atomics are not implemented")
             if inst.imm18 >> 3:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "ATOMS immediate byte offset must be zero")
@@ -1238,7 +1296,7 @@ class _Sim:
             self._write_pair(warp, lane, inst.rd, raw)
             return
         raw = self._load_bytes(target, addr, size, signed)
-        self._write_reg(warp, lane, inst.rd, raw)
+        self._write_reg(warp, lane, inst.rd, raw, inst.rd_uni)
 
     def _store_from_regs(self, warp: _Warp, lane: int, inst: isa.Instruction,
                          target: bytearray, addr: int, size: int) -> None:

@@ -12,8 +12,8 @@ decomposition, gap table and A0–A6 evolution phases are in
 
 **Snapshot (2026-12-19).** P0 (scope freeze, docs de-tensor, release-gate/CTS
 de-tensor) is complete. The latest combined post-merge rebuild and targeted
-regression batch passed (21/21 RTL/host CTest rows; 126 CTest entries / 71
-skipped without optional simulators or `DEQP_VK_BIN`; Python 543 tests / 5
+regression batch passed (21/21 RTL/host CTest rows; 128 CTest entries / 73
+skipped without optional simulators or `DEQP_VK_BIN`; Python 551 tests / 5
 skipped), with the checked-in default contracts unchanged (vecadd 1,018 /
 saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
 `max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Merged on master:
@@ -63,8 +63,9 @@ translation plus two-stage/ATS and coherence, hardware geometry/tessellation,
 per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives, alpha-to-coverage and
 averaged-centroid subsets, seamless cross-face cube filtering, full rotated
 elliptical anisotropy, 128 B L2 lines/write-back/sector-fill MSHRs/ECC
-scrub/cache-policy hints/full memory controller, 8/16-bit/FP64/R32..R63 and
-narrow-address 64-bit memory, real CTS/FPGA/timing updates for new features.
+scrub/cache-policy hints/full memory controller, 8/16-bit/FP64/R32..R63,
+64-bit atomics/vector memory and 64-bit shared-memory compiler lowering, real
+CTS/FPGA/timing updates for new features.
 The checked-in default remains 1 CU x 2 warps.
 
 ## 1. Product scope

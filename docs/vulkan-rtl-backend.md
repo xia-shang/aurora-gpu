@@ -108,12 +108,20 @@ writes.  Consequences:
 
 The RTL `SIMTCore` implements the AISA v1 subset plus the bounded 64-bit
 integer ALU slice (the v1 `IMAD.WIDE`, `IADD64`, `ISUB64`, `SETP.EQ64` words
-and class-7 `LEA.64`, `AND64..MOV64`, `SETP.*64`, `SEL64`, `SEXT64/ZEXT64`),
-but still rejects 64/128-bit memory widths (`TYP_U64`, `TYP_128`) and the
-unimplemented class-7/TEX/MMA encodings.  The SPIR-V compiler keeps emitting
-`IMAD.WIDE` in its default wide-address mode, which now also executes; the
-ICD still selects the narrow-address mode for `SimBackend` for unchanged
-existing behavior.
+and class-7 `LEA.64`, `AND64..MOV64`, `SETP.*64`, `SEL64`, `SEXT64/ZEXT64`)
+and the bounded G2.8 narrow-address scalar 64-bit memory slice: naturally
+aligned non-atomic global/shared `LDG.U64`/`STG.U64`/`LD.U64`/`ST.U64` and
+`LDS`/`STS`/`LDS.64`/`STS.64` loads/stores, split into two little-endian
+32-bit word transactions per lane (low word at the lower address), with
+predication, divergence, aligned/misaligned fault checks and 64-bit line
+coalescing for aligned global accesses.  In the narrow-address Vulkan/SimBackend
+contract, 64-bit atomics, 128-bit (`TYP_128` vector) memory, 64-bit shared
+compiler lowering and the unimplemented class-7/TEX/MMA encodings are still
+rejected/fault loudly (raw hand-written AISA 128-bit staging remains in the
+RTL for the bounded wide-access path).  The SPIR-V compiler keeps emitting
+`IMAD.WIDE` in its default wide-address mode, which now also executes; the ICD
+still selects the narrow-address mode for `SimBackend` for unchanged existing
+behavior.
 
 `aurora::CompileOptions::narrow_addresses` switches dynamic address lowering
 sites to a 32-bit `IADD` on the address low word.  It is safe because every
@@ -130,14 +138,19 @@ path uses 16-byte float fragment colours and packs the ROP's RGBA8 source word
 on the host).
 
 Everything else the compiler emits for the compute subset (`S2R`, `LDC`,
-`LDG.U32`/`STG.U32`, `IADD`, `IMAD`, `SETP`, `BRA`, `BRA.P`, `EXIT`, FP
-add/mul/mov, the bounded 64-bit integer ALU words, …) is in the RTL subset.
-64-bit and 128-bit vector loads/stores (`TYP_U64`/`TYP_128`) still fault and
-are not supported by this backend.  Before launching the simulator the
-backend scans the AISA words and rejects 64/128-bit memory accesses, TEX/MMA
-instructions and unimplemented SYS opcodes with a diagnostic naming the
-offending `code word N (pc …)`; such a kernel would otherwise fault inside
-the RTL.
+`LDG.U32`/`STG.U32`, scalar `LDG.U64`/`STG.U64`, `IADD`, `IMAD`, `SETP`,
+`BRA`, `BRA.P`, `EXIT`, FP add/mul/mov, the bounded 64-bit integer ALU
+words, …) is in the RTL subset.  The scaled 64-bit global memory contract is
+non-atomic: each aligned 8-byte access is two 32-bit word transactions, so
+concurrent access to the same 8 bytes can observe mixed halves; full 128-bit
+atomicity is not provided.  Shared 64-bit compile lowering and all 64-bit
+atomics are rejected by the compiler; 128-bit/vector memory (`TYP_128`),
+64-bit atomics and other non-scalar 64-bit forms are rejected by the backend's
+pre-launch AISA scan with a diagnostic naming the offending `code word N
+(pc …)` (or fail loudly in RTL).  Before launching the simulator the backend
+scans the AISA words and rejects 128-bit memory accesses, 64-bit atomics/async
+copies, TEX/MMA instructions and unimplemented SYS opcodes; such a kernel
+would otherwise fault inside the RTL.
 
 ## 4. How a dispatch runs
 
@@ -583,8 +596,8 @@ RGBA8 source word for pass 4.
   `gl_FrontFacing`, `gl_SampleID`, `gl_SamplePosition`, `gl_SampleMaskIn` and
   `gl_SampleMask` output. `gl_SampleMaskIn` is coverage AND the pipeline
   sample mask; `gl_SampleMask` output is ANDed with coverage and the pipeline
-  mask before the ROP write. No textures, atomics, MMA or 64/128-bit memory
-  operations;
+  mask before the ROP write. No textures, atomics, MMA or 128-bit vector
+  memory operations;
 - push constants: the 256-byte block, as on the host path.
 
 G6.11/G6.1 adjacency limits: wide lines are supported at 1× for line
@@ -624,7 +637,7 @@ against the host double path.
 | `instanceCount > 64`, `firstInstance + instanceCount` 32-bit overflow, or more than 1,048,576 instanced vertex records | dropped at record time (direct) or `VK_ERROR_FEATURE_NOT_PRESENT` from `vkQueueSubmit` (indirect), message names the limit |
 | divisor above 32, a vertex-rate binding with a divisor, or an INSTANCE-rate binding with divisor 0 | `VK_ERROR_FEATURE_NOT_PRESENT` at `vkCreateGraphicsPipelines` |
 | indirect dispatch group count above `maxComputeWorkGroupCount` | `VK_ERROR_FEATURE_NOT_PRESENT` from `vkQueueSubmit`, message names the limit |
-| ISA the RTL cannot execute (texture, MMA, 64/128-bit) | `VK_ERROR_DEVICE_LOST` naming the code word |
+| ISA the RTL cannot execute (unsupported texture/MMA, 128-bit vector memory, 64-bit atomic/async) | `VK_ERROR_DEVICE_LOST` naming the code word |
 | device memory not fitting 256 MiB | `VK_ERROR_DEVICE_LOST` naming the allocation count |
 | more than 2^20 fragments | RTL rasterizer fault 1 → `VK_ERROR_DEVICE_LOST` |
 | derivative of a flat input, a third varying location, a non-input expression, or any derivative with 4×/8× MSAA | `VK_ERROR_FEATURE_NOT_PRESENT` (front-end/ICD) naming the location/feature; raw RTL jobs fault 2 |
@@ -1556,12 +1569,12 @@ Useful environment knobs:
 | Workgroup size | ≤128 threads (4 warps × 32 lanes) with each axis ≤128.  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | Each axis ≤65535 workgroups with total ≤2^32-1. |
 | Shared memory | ≤32 KiB; barriers work (warp-synchronous release); 32-bit `ATOMS`/`ATOM`/`RED` exist in the RTL, but the Vulkan compiler subset does not emit them.  The RTL `MMAUnit` implements both INT8 `MMA.M16N8K16` and `MMA.M16N8K16.F16`; the Vulkan cooperative-matrix lowering still runs on the reference backend because the `SimBackend` staging sequence is not implemented yet. |
-| Memory ops | 32-bit and smaller loads/stores only.  64/128-bit (`vec2`/`vec4` at 8/16 bytes per thread) memory operations fault in the RTL.  The bounded 64-bit integer ALU slice executes in the RTL; the default simulator compile mode still uses 32-bit narrow addressing for unchanged behavior. |
+| Memory ops | 32-bit and smaller loads/stores plus the bounded narrow-address scalar 64-bit `int64_t`/`uint64_t` global/shared loads/stores (little-endian split into two 32-bit word transactions per lane, naturally aligned, non-atomic; 64-bit global line coalescing). 128-bit/vector memory (`vec2`/`vec4` at 16 bytes per thread), 64-bit atomics, 64-bit shared compiler lowering and unimplemented encodings fault/reject loudly. The bounded 64-bit integer ALU slice also executes in the RTL; the default simulator compile mode still uses 32-bit narrow addressing for unchanged behavior. |
 | Bounds checking | The RTL does not bounds-check against Vulkan allocations.  An out-of-range access lands somewhere in the 256 MiB image; only live allocations are copied back, so corruption can be silent.  `RefBackend` remains the bounds-checked reference. |
 | Concurrency | Every dispatch is a synchronous `fork`/`exec` of `aurora_sim`; no queue overlap, no async compute. |
 | Memory scale | 254 MiB usable (2 MiB reserved); every dispatch moves the full 256 MiB image. |
 | Relocation | Device addresses embedded in buffer *contents* are stale after relocation.  Not observable through the supported Vulkan subset. |
-| Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0 and (for float formats) implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU. Integer formats require `uvec4`/`ivec4` results and reject implicit LOD/linear filtering/mips. unimplemented 64-bit shader ops (multiply/divide/`phi`), function calls and unstructured divergent control flow remain unsupported (AISA v1 uniform-control-flow rule), enforced by the LLVM front-end. The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
+| Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0 and (for float formats) implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU. Integer formats require `uvec4`/`ivec4` results and reject implicit LOD/linear filtering/mips. The bounded 64-bit integer ALU/control-flow lowering and scalar 64-bit global memory loads/stores (`int64_t`/`uint64_t`, `int64_mem.spv`) run on the RTL `SimBackend`; 64-bit shared memory/atomics, saturating/128-bit forms, function calls (outside the bounded helper path) and unstructured divergent control flow remain unsupported (the latter enforced by the LLVM front-end). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
 ## 10. Files
 

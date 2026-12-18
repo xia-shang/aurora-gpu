@@ -726,6 +726,184 @@ int main() {
         }
     }
 
+    // G2.8 bounded narrow-address 64-bit global memory on the RTL model:
+    // int64_t/uint64_t storage-buffer loads/stores with dynamic and constant
+    // indices and a per-lane divergent branch.  The compiled kernel uses
+    // scalar LDG.U64/STG.U64 word-split transactions.
+    {
+        std::vector<uint8_t> mspv;
+        const std::string ipath =
+            std::string(AURORA_SPV_DIR) + "/int64_mem.spv";
+        CHECK(read_file(ipath.c_str(), &mspv));
+        if (!mspv.empty()) {
+            aurora::CompileResult mcr =
+                aurora::compile_spirv(mspv.data(), mspv.size(), opts);
+            CHECK(mcr.ok);
+            if (!mcr.ok) {
+                std::fprintf(stderr, "test_sim_backend: int64_mem: %s\n",
+                             mcr.error.c_str());
+            } else {
+                CHECK(mcr.bindings.size() == 3);
+                bool saw_u64_ldg = false, saw_u64_stg = false;
+                for (uint64_t w : mcr.code) {
+                    const aurora::aisa::Instr in =
+                        aurora::aisa::Instr::decode(w);
+                    if (in.cls != aurora::aisa::CLS_MEM ||
+                        in.typ != aurora::aisa::TYP_U64)
+                        continue;
+                    if (in.op_base() == aurora::aisa::mem::LDG)
+                        saw_u64_ldg = true;
+                    if (in.op_base() == aurora::aisa::mem::STG)
+                        saw_u64_stg = true;
+                }
+                CHECK(saw_u64_ldg);
+                CHECK(saw_u64_stg);
+                if (mcr.bindings.size() == 3) {
+                    constexpr uint32_t kWords = 40;
+                    constexpr size_t kBytes = kWords * 8;
+                    aurora::Memory imem;
+                    const uint64_t ubuf = imem.allocate(kBytes, 16, &err);
+                    const uint64_t sbuf = imem.allocate(kBytes, 16, &err);
+                    const uint64_t obuf = imem.allocate(kBytes, 16, &err);
+                    CHECK(ubuf && sbuf && obuf);
+                    std::vector<uint8_t> hu(kBytes, 0), hs(kBytes, 0),
+                        ho(kBytes, 0x5A);
+                    const uint64_t corners[] = {
+                        0x0000000000000000ull, 0xFFFFFFFFFFFFFFFFull,
+                        0x8000000000000000ull, 0x7FFFFFFFFFFFFFFFull,
+                        0x0123456789ABCDEFull, 0xFEDCBA9876543210ull};
+                    uint64_t uv[kWords] = {}, sv[kWords] = {};
+                    for (uint32_t i = 0; i < kWords; ++i) {
+                        uv[i] = (i < 6) ? corners[i]
+                                        : ((0x9E3779B97F4A7C15ull * (i + 1)) ^
+                                           (static_cast<uint64_t>(i) << 33));
+                        sv[i] = (i < 6) ? corners[5 - i]
+                                        : ((0xBF58476D1CE4E5B9ull * (i + 3)) ^
+                                           (static_cast<uint64_t>(i) << 29));
+                        if (i >= 32) {
+                            uv[i] = 0;
+                            sv[i] = 0;
+                        }
+                        std::memcpy(hu.data() + 8 * i, &uv[i], 8);
+                        std::memcpy(hs.data() + 8 * i, &sv[i], 8);
+                    }
+                    CHECK(imem.write(ubuf, hu.data(), hu.size(), &err));
+                    CHECK(imem.write(sbuf, hs.data(), hs.size(), &err));
+                    CHECK(imem.write(obuf, ho.data(), ho.size(), &err));
+                    aurora::Kernel ik;
+                    ik.name = "int64_mem";
+                    ik.code = mcr.code;
+                    ik.entry_pc = mcr.entry_pc[0];
+                    ik.smem_bytes = mcr.smem_bytes;
+                    ik.num_gprs = mcr.num_gprs;
+                    ik.launch.grid[0] = 1;
+                    ik.launch.grid[1] = 1;
+                    ik.launch.grid[2] = 1;
+                    ik.launch.block[0] = 32;
+                    ik.launch.block[1] = 1;
+                    ik.launch.block[2] = 1;
+                    ik.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                    const uint64_t bases[3] = {ubuf, sbuf, obuf};
+                    for (size_t i = 0; i < 3; ++i) {
+                        put(&ik.constants,
+                            mcr.bindings[i].const_bank_offset, bases[i]);
+                        const uint64_t range = kBytes;
+                        put(&ik.constants,
+                            mcr.bindings[i].const_bank_offset + 8, range);
+                    }
+                    aurora::DispatchResult ir = backend->dispatch(ik, imem);
+                    CHECK(ir.ok);
+                    if (!ir.ok) {
+                        std::fprintf(stderr,
+                                     "test_sim_backend: int64_mem: %s\n",
+                                     ir.fault.message.c_str());
+                    } else {
+                        std::vector<uint8_t> got(kBytes, 0);
+                        CHECK(imem.read(obuf, got.data(), got.size(), &err));
+                        uint32_t bad = 0;
+                        for (uint32_t i = 0; i < 32; ++i) {
+                            const uint64_t y = sv[i ^ 3u];
+                            const uint64_t expect =
+                                (i & 1u) == 0u ? (uv[i] + y) : (uv[i] - y);
+                            uint64_t g = 0;
+                            std::memcpy(&g, got.data() + 8 * i, 8);
+                            if (g != expect) {
+                                if (bad < 4)
+                                    std::fprintf(stderr,
+                                                 "int64_mem RTL elem %u: "
+                                                 "got 0x%016llx want "
+                                                 "0x%016llx\n",
+                                                 i,
+                                                 static_cast<unsigned long long>(
+                                                     g),
+                                                 static_cast<unsigned long long>(
+                                                     expect));
+                                ++bad;
+                            }
+                        }
+                        uint64_t tail = 0;
+                        std::memcpy(&tail, got.data() + 8 * 32, 8);
+                        if (tail != sv[0]) ++bad;
+                        for (uint32_t i = 33; i < kWords; ++i) {
+                            uint64_t g = 0;
+                            std::memcpy(&g, got.data() + 8 * i, 8);
+                            if (g != 0x5A5A5A5A5A5A5A5Aull) ++bad;
+                        }
+                        CHECK(bad == 0);
+                        if (bad)
+                            std::fprintf(stderr,
+                                         "test_sim_backend: int64_mem: %u "
+                                         "mismatches\n", bad);
+                        std::printf("  int64_mem: %llu cycles, %u mismatches "
+                                    "(%zu AISA words)\n",
+                                    static_cast<unsigned long long>(ir.cycles),
+                                    bad, mcr.code.size());
+                    }
+                }
+            }
+        }
+    }
+
+    // Unsupported 64-bit memory paths must be rejected before launching the
+    // simulator: 128-bit/vector memory and 64-bit atomics are outside the
+    // bounded contract even though the compiler/backend share one encoder.
+    {
+        auto expect_reject = [&](const char* label,
+                                 const std::vector<uint64_t>& code,
+                                 const char* needle) {
+            aurora::Kernel nk;
+            nk.name = label;
+            nk.code = code;
+            nk.entry_pc = 0;
+            nk.smem_bytes = 0;
+            nk.num_gprs = 32;
+            nk.launch.grid[0] = 1;
+            nk.launch.grid[1] = 1;
+            nk.launch.grid[2] = 1;
+            nk.launch.block[0] = 1;
+            nk.launch.block[1] = 1;
+            nk.launch.block[2] = 1;
+            nk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+            aurora::Memory nmem;
+            aurora::DispatchResult nr = backend->dispatch(nk, nmem);
+            CHECK(!nr.ok);
+            CHECK(nr.fault.code == aurora::FaultCode::IllegalInstruction);
+            CHECK(nr.fault.message.find(needle) != std::string::npos);
+        };
+        expect_reject("ldg128",
+                      {aurora::aisa::make_ldg(4, 10, 0,
+                                              aurora::aisa::TYP_128).encode(),
+                       aurora::aisa::make_exit().encode()},
+                      "128-bit");
+        expect_reject("atom64",
+                      {aurora::aisa::make_atom(4, 10, 6, 8,
+                                               aurora::aisa::TYP_U64,
+                                               aurora::aisa::atom::ADD)
+                           .encode(),
+                       aurora::aisa::make_exit().encode()},
+                      "64-bit atomic");
+    }
+
     // Matrix breadth: std430 mat4/mat3 storage buffers, matrix*vector,
     // vector*matrix, mat3*mat3, transpose and matrix*scalar on the RTL model.
     {

@@ -31,11 +31,11 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | Differential evidence | **Recorded before legacy removal** | the pre-removal `llvm_compiler` test compiled every category with both compilers and checked local size/binding parity; vecadd/SAXPY executed bit-identically |
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
 | Matrix types, helper functions, specialization constants | **Working (G2.5 breadth)** | `mat2/3/4` column-major values from storage buffers, push constants and Function locals; `OpMatrixTimesVector`/`VectorTimesMatrix`/`MatrixTimesMatrix`/`MatrixTimesScalar`/`Transpose` scalarised to FP32; GLSL helper functions (`OpFunctionCall`) emitted as internal LLVM functions and expanded by AlwaysInliner; `OpSpecConstant`/`True`/`False`/`Composite` at their default values; `OpDot`/`OpVectorShuffle`; RefBackend + RTL `matrix_ops`, `helper_functions`, `spec_const` |
-| 64-bit integer ALU (bounded) | **Working** | i64 add/sub/mul/udiv/sdiv/urem/srem/smod, bitwise/shifts, signed/unsigned compares/select/`sext`/`zext`/`trunc`, `OpSNegate`/`OpNot`, and bounded structured `phi`/loops on aligned register pairs, lowered to `IADD64`/`ISUB64`/`SETP.EQ64` and class-7 `AND64..MOV64`/`SETP.*64`, `NEG64`/`NOT64`, and op-31 `MUL64..MAX64`; `int64_alu` and `int64_wide` run on RefBackend and the RTL `SimBackend`; saturating/128-bit/64-bit memory/atomics and unstructured i64 CFG remain rejected |
+| 64-bit integer ALU (bounded) | **Working** | i64 add/sub/mul/udiv/sdiv/urem/srem/smod, bitwise/shifts, signed/unsigned compares/select/`sext`/`zext`/`trunc`, `OpSNegate`/`OpNot`, and bounded structured `phi`/loops on aligned register pairs, lowered to `IADD64`/`ISUB64`/`SETP.EQ64` and class-7 `AND64..MOV64`/`SETP.*64`, `NEG64`/`NOT64`, and op-31 `MUL64..MAX64`; `int64_alu` and `int64_wide` run on RefBackend and the RTL `SimBackend`; scalar 64-bit global memory loads/stores (`int64_mem.spv`) lower to aligned-pair `LDG.U64`/`STG.U64` and run on RefBackend and narrow-address RTL `SimBackend`; saturating/128-bit results, 64-bit shared memory/atomics, vector 64-bit memory and unstructured i64 CFG remain rejected |
 | Subgroup operations (wave32 compute) | **Working (bounded)** | SPIR-V `OpGroupNonUniform*` vote/ballot/ballot-bit/shuffle/quad/reduction/scan ops lower to AISA `VOTE.*`, `SHFL.*`, `MATCH.ANY`, `REDUX.*`, `POPC`/`CLZ`/`BREV` and bounded active-mask shuffle walks; subgroup builtins (`SubgroupSize`, `SubgroupMaxSize`, `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId`, `SubgroupMask` Eq/Ge/Gt/Le/Lt); `subgroup_*.spv` kernels run word-exact on RefBackend and the RTL `SimBackend`; clustered/partitioned and 64-bit/non-32-bit forms are rejected loudly |
 | Mipmapped/explicit-LOD sampling, other storage-image formats and image atomics, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
 
-CTest: **112 entries** (`ctest --test-dir build/vulkan --output-on-failure`);
+CTest: **128 entries** (`ctest --test-dir build/vulkan --output-on-failure`);
 the RTL-simulator rows (including the subgroup and raw G3.3b rows) skip with
 exit 77 without `aurora_sim`; the legacy matrix entries are listed under
 [Legacy](#legacy-out-of-product-scope).
@@ -164,7 +164,10 @@ A parser consumes the optimized IR and emits AISA v1 through
   every SSA pointer owns its address pair so the liveness allocator cannot
   free a base while an alias is live.
 - `load`/`store` → `LDG`/`STG`, `LDS`/`STS` for shared memory; `i8` loads use
-  `LDG.S8`, sub-word stores use `STG.U8/U16`.
+  `LDG.S8`, sub-word stores use `STG.U8/U16`. Scalar `i64` global loads/stores
+  use `LDG.U64`/`STG.U64` with aligned even register pairs (little-endian low
+  word at the lower address; constant stores materialise both words), while
+  64-bit shared accesses are rejected loudly.
 - arithmetic/conversions/compares → `IADD`/`ISUB`/`IMUL`, `FADD`/`FMUL`, `S2R`
   helpers, `SETP`/`FSETP`, `F2I`/`I2F`, `F2F_F32`/`F2F_F16`.  i64 values use
   aligned even register pairs and lower add/sub to `IADD64`/`ISUB64`,
@@ -341,7 +344,8 @@ Executed and tested (all through the LLVM path):
   rejected with a diagnostic;
 - `InstanceIndex`, clip/cull distance, mipmapped sampling/explicit LOD ≠ 0,
   the remaining deferred 64-bit forms (saturating and 128-bit results,
-  unstructured i64 CFG, and 64-bit memory/atomics), 64-bit vector ops and
+  unstructured i64 CFG, 64-bit shared-memory lowering, 64-bit atomics and
+  vector 64-bit memory), 64-bit vector ops and
   lane-varying `OpSwitch` remain **rejected** with a diagnostic.
 
 ### Subgroup operations (wave32 compute)
@@ -430,15 +434,17 @@ LLVM backend lowers 64-bit `add`/`sub`/`mul`/`udiv`/`sdiv`/`urem`/`srem`
 (and `OpSMod` via `srem` + correction), bitwise/`shl`/`lshr`/`ashr`,
 signed/unsigned `icmp`, `select`, `sext`/`zext`/`trunc`, `OpSNegate`/`OpNot`
 and bounded structured 64-bit `phi`/loops on aligned register pairs
-(`int64_alu` and `int64_wide` vectors).  The emitted sequence stays inside
-the RTL narrow-address subset (32-bit memory accesses only); the new 64-bit
-multiply/divide/remainder ops execute on the RTL bounded fixed-64-cycle
-iterative unit.  Still rejected with a diagnostic: saturating and 128-bit
-results, 64-bit memory/atomics (including 64-bit shared loads/stores), and
-unstructured/irreducible 64-bit control flow.  The Vulkan ICD still does not
-advertise `shaderInt64`; this is a bounded compiler/ISA path tested through
-unit vectors rather than an advertised feature (64-bit memory/atomics and
-broader i64 surface remain gaps).
+(`int64_alu` and `int64_wide` vectors), plus narrow-address scalar 64-bit
+global memory loads/stores (`int64_mem` vector: `uint64_t`/`int64_t`
+storage-buffer `LDG.U64`/`STG.U64`, dynamic and constant indices, divergent
+branch, non-atomic two-word little-endian split).  The emitted sequence stays
+inside the RTL narrow-address subset; the 64-bit multiply/divide/remainder
+ops execute on the RTL bounded fixed-64-cycle iterative unit.  Still rejected
+with a diagnostic: saturating and 128-bit results, 64-bit atomics,
+64-bit shared loads/stores, 128-bit vector memory, and unstructured/irreducible
+64-bit control flow.  The Vulkan ICD still does not advertise `shaderInt64`;
+this is a bounded compiler/ISA path tested through unit vectors rather than an
+advertised feature.
 
 Explicitly rejected with a diagnostic (no partial lowering):
 
@@ -449,7 +455,8 @@ Explicitly rejected with a diagnostic (no partial lowering):
 - specialization-constant `OpSpecConstantOp`/`OpExecutionModeId`, mipmapped
   sampling, storage-image atomics and non-RGBA8 storage formats,
   lane-varying `OpSwitch`, and the deferred 64-bit forms listed above
-  (saturating/128-bit results, 64-bit memory/atomics, unstructured i64 CFG);
+  (saturating/128-bit results, 64-bit atomics, 64-bit shared-memory lowering,
+  vector 64-bit memory, unstructured i64 CFG);
   32-bit integer division/remainder also remains rejected (only the bounded
   64-bit slice has divide/remainder AISA ops);
 - subgroup clustered/partitioned operations (`GroupNonUniformClustered`,
@@ -637,9 +644,10 @@ These are instruction counts and functional checks, not performance claims.
    atomics and scoped (AISA v2 class-7) atomic encodings remain deferred to the
    weak-memory increment (G4).  The bounded 64-bit integer ALU slice
    (add/sub/mul/div/rem/bitwise/shifts/compare/select/negate/not/extend and
-   structured loop phis) is implemented but `shaderInt64` is still not
-   advertised because 64-bit memory/atomics and saturating/widening forms
-   remain gaps.
+   structured loop phis) and bounded scalar 64-bit global loads/stores
+   (`int64_mem`) are implemented but `shaderInt64` is still not advertised
+   because 64-bit atomics/shared lowering and saturating/widening forms remain
+   gaps.
 2. **Graphics v2:** `InstanceIndex`, clip/cull distance, centroid/sample
    interpolation, and 8/16-bit varyings.  Integer and flat/noperspective
    varyings, `FragCoord`, `FrontFacing` and `discard` are implemented, and a
@@ -648,8 +656,10 @@ These are instruction counts and functional checks, not performance claims.
    unsupported; the compiler emits them for RefBackend and the RTL math test
    omits sqrt until the FPU model gains them.  The RTL implements the
    bounded 64-bit integer ALU slice (§9.9), including the fixed-64-cycle
-   iterative multiply/divide/remainder unit, but not 64-bit memory/atomics,
-   saturating/128-bit ops or the v2-L 64-bit classes.  The gem5 interpreter
+   iterative multiply/divide/remainder unit, plus the bounded scalar 64-bit
+   global memory slice (non-atomic two-word transactions), but not 64-bit
+   atomics, 64-bit shared compiler lowering, saturating/128-bit ops or the
+   v2-L 64-bit classes.  The gem5 interpreter
    is not updated for the new class-7 wide-ALU ops.  The default fast RTL
    model has two resident warps (64 lanes), so block-128 subgroup kernels are
    verified on RefBackend/CPU; executing them on RTL needs the wide 4-warp

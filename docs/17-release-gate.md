@@ -166,7 +166,7 @@ same change.
 | `llvm-compiler` | 4/4 compiler entries, 100%, `llvm_compiler` not skipped |
 | `rtl-vecadd` | 32/32 words |
 | `rtl-atomics` | 1,344/1,344 words |
-| `rtl-coalesce` | 7 kernels |
+| `rtl-coalesce` | 9 kernels |
 | `rtl-mcu` | 48 named stages |
 | `g3-rtl` | `g3_warp_dual` + `g3_smem_bank` PASS |
 | `l2-rtl` | 7 kernels |
