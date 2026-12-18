@@ -146,6 +146,33 @@ and precise rejection evidence in the `A2C_*` window `0x17a0..0x184f`; see
 integrity and metadata model, not a hardware root of trust, signature chain,
 live SRAM update or NVM/flash persistence claim.
 
+**A2d bounded queue-state persistence and device-memory completion records.**
+The queue descriptor table and essential scheduler/queue state now persist
+across an MCU reset/reload in eight MCU-surviving RTL slots keyed by queue id
+(ring base/size/tail, fence, VM root, state/enabled/owner/priority/mode/engine,
+VMID, fault code/dispatch sequence) plus global scheduler enabled/quantum
+registers. Firmware saves a slot on every queue mutation; boot restore
+validates descriptors, re-arms clean CONFIGURED/READY/DONE/FAULT queues (a
+restored READY queue dispatches when persisted scheduler enable is set),
+marks in-flight RUNNING/PAUSED/auto-requeued slots `FAULT` with
+`MCU_QUEUE_FAULT_RESTORE=0x60` and restore-fault evidence, and clears invalid
+records; explicit firmware (`SCHED_PERSIST 0x4a`) and host W1P
+(`A2D_PERSIST_CTL 0x1860`) wipe paths clear persisted state. Separately,
+firmware writes little-endian completion records through the MCU aperture
+into a host-configured GPU-memory ring (`CQ_CONFIG 0x4b` or kernel-ring
+`KCMD_OP_CQ_CONFIG=8`; 32-byte canonical record, configurable 32/64-byte
+entry stride, base/size/entry validation with loud `MCU_CQ_ERR_*` /
+`KCMD_ERR_CQ` faults). Record word 0 is magic `0xA2D0C001`, word 1 packs queue
+id/engine/status/flags, word 2 is record sequence, words 3/4 queue fence
+low/high, word 5 queue head byte index, word 6 status-specific payload/tag
+(CP fault code for FAULT, saved-WG/preempt-status for PREEMPT, old queue state
+for RESET, 0 for COMPLETE) and word 7 is zero; exact status/flags, counters and
+the host `A2D_*` window `0x1860..0x18df` are specified in
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1f/§4.14. This is a bounded
+firmware-written record log plus MCU-reset persistence in model registers, not
+a hardware DMA completion queue, completion interrupt, power-fail/flash store
+or protected user doorbell.
+
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines, two-stage (first-level/second-level) translation, remote/device TLB
 shootdown, an ATS/PRI path, DMA/copy engines, hardware completion queues,
@@ -1466,6 +1493,75 @@ A2c adds the `A2C_BASE` window at `0x17a0..0x184f` for firmware packet
 producer evidence and persistent A/B boot/update/rollback metadata; see
 [`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1e/§4.7/§4.12/§4.13 and
 [`perf.md`](perf.md) §3.13.
+A2d adds the `A2D_BASE` window at `0x1860..0x18df` for persisted queue-slot
+readback/wipe/restore evidence and completion-ring config/tail/count/fault/
+last-record evidence; the kernel command-interface ring gains
+`KCMD_OP_CQ_CONFIG=8` (payload low word = 4-word config descriptor address,
+high word zero; failure latches `KCMD_ERR_CQ=9` plus `CQ_*` source-1 fault
+evidence). See [`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1f/§4.14 and
+[`perf.md`](perf.md) §3.14.
+
+### 9.10 A2d persisted queue state and device-memory completion records
+
+**Queue-state persistence.** Eight 10-word queue slots live in MCU-surviving
+RTL registers (`PERSIST_SLOT_BASE=0x280` MCU MMIO, stride 40 bytes; host
+readback via `A2D_QDESC_SEL`/`A2D_QDESC_*`): base low/high, size, tail, fence
+low/high, `satp` low/high, packed meta (state, enabled, owner, priority,
+packet mode, pt_enable, engine, resume_pending, VMID, valid) and aux (fault
+code, dispatch sequence). Persisted global registers hold scheduler enabled
+and quantum; the persistent wipe counter counts explicit wipes. Firmware
+writes a slot on every descriptor/state mutation (`meta` valid bit last),
+runs `persist_restore()` before ready on every boot, validates state/reserved
+bits, ring geometry/alignment, engine/priority, tail alignment, Sv39 mode when
+translation is enabled, `READY` enabled and `resume_pending`-only-with-READY,
+and then restores `CONFIGURED`/`READY`/`DONE`/`FAULT` slots with fresh
+transient CP binding (`READY` re-arms when persisted scheduler enable is 1).
+Invalid slots are cleared to `EMPTY` and invalidated (`MCU_PERSIST_F_RING=3`
+or `BAD_STATE=1`); in-flight `RUNNING`/`PAUSED`/auto-requeued `READY` slots
+are marked `FAULT` with `MCU_QUEUE_FAULT_RESTORE=0x60`, persisted as faulted,
+and counted via `MCU_PERSIST_F_INFLIGHT=2`, with queue id/observed state in
+`A2D_PERSIST_LAST_FAULT` and `A2D_PERSIST_RESTORE_FAULTS`;
+`A2D_PERSIST_RESTORED` counts cleanly restored slots. `MCU_CTL.reset` alone
+preserves slots/global state and the wipe counter; chip reset zeroes them.
+`MCU_CMD_SCHED_PERSIST` (`0x4a` bit0) clears the RAM queue table and wipes the
+RTL persisted store/global state; writing `A2D_PERSIST_CTL` bit0 is the host
+W1P direct RTL wipe. Either increments `A2D_PERSIST_WIPE_COUNT`.
+
+**Completion ring and record layout.** Configuration is a 4-word little-endian
+GPU-memory descriptor (`base_lo`, `base_hi=0`, `size` power-of-two in
+`64..0x1000000`, `entry_size` 32 or 64 and `<= size`) with non-zero 64-byte
+aligned base and `base+size <= 0x10000000` (256 MiB MCU aperture). It is
+applied by mailbox `CQ_CONFIG` (`0x4b`) or kernel-ring `KCMD_OP_CQ_CONFIG=8`
+(record low payload word = descriptor address, high word zero; owner byte
+ignored, flags high byte reserved zero). Bad pointer/base/size/entry return
+`MCU_CQ_ERR_DESC=4`/`ADDR=1`/`SIZE=2`/`ENTRY=3` with status 1 (kernel ring:
+`KCMD_ERR_ADDR=8` for bad pointer, `KCMD_ERR_CQ=9` for descriptor validation),
+increment `A2D_CQ_FAULTS`, latch `A2D_CQ_STATUS` bit1 and record code/source in
+`A2D_CQ_LAST_FAULT`; while fault-latched record writes are suppressed. A valid
+config clears the fault latch, resets tail/count/sequence/last-record and sets
+`A2D_CQ_STATUS=1`. Firmware writes exact 32-byte little-endian records through
+the MCU aperture at `base+tail` (64-byte stride writes 16 words with words
+8..15 zero):
+
+| Word | Field |
+|---|---|
+| 0 | magic `0xA2D0C001` |
+| 1 | queue id `[7:0]`, engine `[15:8]` (0 shared, 1 graphics, 2 compute), status `[23:16]`, flags `[31:24]` |
+| 2 | monotonic record sequence (`CQ_SEQ` before increment) |
+| 3/4 | queue fence low/high |
+| 5 | queue head byte index (`last_head`) |
+| 6 | payload/tag: COMPLETE 0; FAULT low byte CP fault code; PREEMPT `saved_wg \| (cp_preempt_status<<8)` (or `cp_preempt_status<<8` for deferred/command-boundary fallback); RESET low byte old queue state |
+| 7 | reserved zero |
+
+Status/flags: `COMPLETE=0`/flags 0; `PREEMPT=1`/flag bit1 (`0x02`) plus bit3
+(`0x08`) for deferred fallback; `FAULT=2`/flag bit0 (`0x01`); `RESET=3`/flag
+bit2 (`0x04`). Both mailbox queue reset and kernel-ring queue reset emit a
+RESET record for non-empty queues. After writing record words, firmware sets
+`tail=(tail+entry)&(size-1)`, increments `CQ_COUNT` and `CQ_SEQ`, stores word
+1 in `A2D_CQ_LAST_RECORD`, and publishes `A2D_CQ_*`. Completion config and
+evidence are firmware SRAM state reset by MCU reset; the device-memory
+records already written remain readable. This is a bounded firmware-written
+record log, not a hardware DMA completion ring or completion interrupt.
 
 ## 10. Build and verification
 
@@ -1482,6 +1578,7 @@ python3 tests/run_preempt_sim.py --sim build/obj_dir/aurora_sim
 python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim  # A1a system test
 python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim  # A1b system test
 python3 tests/run_a1c_engine_sim.py --sim build/obj_dir/aurora_sim  # A1c engine/control test
+python3 tests/run_a2d_qpersist_sim.py --sim build/obj_dir/aurora_sim  # A2d persistence/CQ records
 
 # Full GPU + CP integration in the RV32I SoC (DISPATCH and DRAW through the ring)
 scripts/build_soc.sh

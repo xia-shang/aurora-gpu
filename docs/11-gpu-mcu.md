@@ -34,19 +34,27 @@ descriptors in GPU memory from compact job specs and arms packet-mode queues),
 verified boot/update with a real SHA-256 payload digest, A/B slot metadata and
 a monotonic anti-rollback floor in persistent MCU-modeled registers, explicit
 and failed-boot rollback with precise fault/status evidence, and the host
-`A2C_*` window at `0x17a0..0x184f`. The firmware is now built with the
-PicoRV32 compact instruction extension (`COMPRESSED_ISA=1`, `-march=rv32ic`)
-so the full SHA-256/A2c control plane fits the 16 KiB SRAM image; this is a
-compact-encoding choice, not a reduction in verification strength. The gem5
+`A2C_*` window at `0x17a0..0x184f`. **A2d** adds bounded queue-state
+persistence across MCU reset/reload (eight queue slots + global scheduler
+enabled/quantum in MCU-surviving RTL registers with firmware save-on-mutate,
+boot validation/restore, in-flight fault handling, and explicit firmware/host
+wipe) and firmware-written device-memory completion queue records (configurable
+32/64-byte entry stride ring configured through the mailbox or kernel command
+ring, exact completion/fault/preempt/reset records, invalid-config fault
+evidence, and the host `A2D_*` window at `0x1860..0x18df`). The firmware is
+built with the PicoRV32 compact instruction extension
+(`COMPRESSED_ISA=1`, `-march=rv32ic`) and linker relaxation so the full
+SHA-256/A2c/A2d control plane fits the 16 KiB SRAM image; this is a
+size/encoding choice, not a reduction in verification strength. The gem5
 overlay models the original host window functionally (it does not execute
 RV32IC and does not model the newer evidence windows); the RTL firmware is the
 end-to-end implementation.
 See [§9](#9-build-and-verification-status).
 
-**Scope.** This is the **A2c firmware packet producer + verified boot/update
-rollback increment over the A2b time-slice/doorbell, A1c queue-engine classes /
-kernel-interface ring, A2 firmware scheduler and G7 hardware multi-ring
-slice**: the CP exposes four
+**Scope.** This is the **A2d queue-state persistence + device-memory
+completion-record increment over the A2c packet producer/verified rollback,
+A2b time-slice/doorbell, A1c queue-engine classes / kernel-interface ring,
+A2 firmware scheduler and G7 hardware multi-ring slice**: the CP exposes four
 hardware ring contexts with independent heads/tails/fences/IRQs/faults,
 per-context graphics/compute/shared engine classes (plus a cross-engine
 `WAIT_OTHER` fence wait), and the firmware owns the queue-descriptor table,
@@ -61,8 +69,11 @@ state save/restore for DRAW, CU/raster/ROP drain on reset, host-coherent (or
 uncached) ring publication, MCU I-cache/MPU/ECC, real clock/power-domain gating
 (G7.4/A2 provide the functional idle state/counters and separated service
 opcode space only), authenticated boot with a hardware root of trust/live
-flash update, indirect packet buffers, and full queue-state persistence across
-MCU reset. It is defined in
+flash/power-fail store, indirect packet buffers, a full hardware completion
+queue ring, and protected user doorbells. A2d persists bounded queue/scheduler
+state in MCU-surviving model registers (works across MCU reset/reload, not
+chip power loss) and writes completion records from firmware through the MCU
+aperture rather than a hardware DMA completion engine. It is defined in
 [`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware)
 and [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) A2; its
 full-system evidence is V1/V2 in
@@ -285,6 +296,46 @@ packet counters at `0x41c0..0x41e0`, slot blocks at `0x41e4`/`0x4214`,
 boot counters/status at `0x4244..0x4264`); the firmware owns these registers
 and the host reads the window above.
 
+### 3.1f A2d queue-persistence and completion-queue window (`0x1860..0x18df`)
+
+This 32-register window follows A2c and ends before the assembler window at
+`0x2000`. Persistent queue slots/global state are RTL registers that survive an
+`MCU_CTL.reset`; completion-ring config/tail/count/fault and restore evidence
+are firmware-owned host read-only mirrors (they reset with `MCU_CTL.reset`).
+`A2D_PERSIST_CTL` bit0 is a host W1P direct wipe of the persisted RTL slots and
+global scheduler state; `MCU_CTL = 2` alone never clears them.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1860` | `A2D_PERSIST_CTL` | W1P | bit0 wipe persisted slots/global state and increment wipe count; reads 0 |
+| `0x1864` | `A2D_PERSIST_VALID` | RO | bitmask of valid persisted slots (`meta[31]` per slot) |
+| `0x1868` | `A2D_PERSIST_WIPE_COUNT` | RO | explicit wipe events (firmware or host W1P); survives MCU reset |
+| `0x186c` | `A2D_QDESC_SEL` | RW | host selector `0..7` for the persisted slot readback below |
+| `0x1870` | `A2D_QDESC_META` | RO | selected slot meta: `[3:0]` state, `[4]` enabled, `[12:5]` owner, `[14:13]` priority, `[15]` packet, `[16]` pt_enable, `[18:17]` engine, `[19]` resume_pending, `[27:20]` vmid, `[31]` valid |
+| `0x1874`/`0x1878` | `A2D_QDESC_BASE_LO`/`_HI` | RO | persisted ring base `[31:0]` / `[39:32]` |
+| `0x187c` | `A2D_QDESC_SIZE` | RO | persisted ring size bytes |
+| `0x1880` | `A2D_QDESC_TAIL` | RO | persisted producer tail bytes |
+| `0x1884`/`0x1888` | `A2D_QDESC_FENCE_LO`/`_HI` | RO | persisted fence sequence |
+| `0x188c`/`0x1890` | `A2D_QDESC_SATP_LO`/`_HI` | RO | persisted VM root `satp` |
+| `0x1894` | `A2D_QDESC_AUX` | RO | selected slot aux: `[7:0]` fault code, `[15:8]` dispatch sequence |
+| `0x1898` | `A2D_PERSIST_RESTORED` | RO | slots accepted/restored on the last firmware boot |
+| `0x189c` | `A2D_PERSIST_RESTORE_FAULTS` | RO | slots rejected or in-flight-faulted on the last firmware boot |
+| `0x18a0` | `A2D_PERSIST_LAST_FAULT` | RO | `[7:0]` restore fault code, `[15:8]` queue id, `[23:16]` observed state |
+| `0x18a4` | `A2D_PERSIST_GSTATE` | RO | persisted scheduler global: bit0 `sched_enabled` |
+| `0x18a8` | `A2D_PERSIST_QUANTUM` | RO | persisted time-slice quantum cycles |
+| `0x18ac` | `A2D_RESERVED_0` | RO | reserved zero |
+| `0x18b0`/`0x18b4` | `A2D_CQ_BASE_LO`/`_HI` | RO | completion ring base low/high (high validated zero) |
+| `0x18b8` | `A2D_CQ_SIZE` | RO | completion ring size bytes |
+| `0x18bc` | `A2D_CQ_ENTRY_SIZE` | RO | completion record stride bytes (`32` or `64`) |
+| `0x18c0` | `A2D_CQ_TAIL` | RO | next completion record write offset (`(tail+entry)&(size-1)`) |
+| `0x18c4` | `A2D_CQ_COUNT` | RO | completion records written since last valid config |
+| `0x18c8` | `A2D_CQ_SEQ` | RO | next completion record sequence number |
+| `0x18cc` | `A2D_CQ_FAULTS` | RO | invalid completion-ring config/address faults |
+| `0x18d0` | `A2D_CQ_STATUS` | RO | bit0 configured, bit1 fault latched (record writes suppressed while latched) |
+| `0x18d4` | `A2D_CQ_LAST_FAULT` | RO | `[7:0]` error code, `[15:8]` source (`0` mailbox, `1` kernel command ring) |
+| `0x18d8` | `A2D_CQ_LAST_RECORD` | RO | packed `w1` of the last written completion record (same encoding as record word 1) |
+| `0x18dc` | `A2D_RESERVED_1` | RO | reserved zero |
+
 ### 3.2 MCU (PicoRV32) address map
 
 | Range | Size | Use |
@@ -395,6 +446,12 @@ the same UMA path as every other GPU master.
 | `0x41e4..0x4210` | `BOOT_SLOT0` block (flags, version, length, addr, hash0..7) | RW | persistent slot A metadata (see §3.1e) |
 | `0x4214..0x4240` | `BOOT_SLOT1` block (flags, version, length, addr, hash0..7) | RW | persistent slot B metadata |
 | `0x4244..0x4264` | `BOOT_ROLLBACK_CTR`/`ROLLBACK_COUNT`/`UPDATE_ACCEPTED`/`UPDATE_REJECTED`/`DOWNGRADE_REJECTED`/`LAST_STATUS`/`LAST_VERSION`/`LAST_FAULT`/`BOOT_COUNT` | RW | A2c boot/update counters and precise status/fault evidence |
+| `0x4268` | `PERSIST_CTL` | W1P | bit0 wipe persisted slots/global state and increment wipe count (firmware wipe command path) |
+| `0x426c`/`0x4270` | `PERSIST_GSTATE`/`PERSIST_QUANTUM` | RW | MCU-surviving global scheduler enabled bit / quantum cycles |
+| `0x4274`/`0x4278` | `PERSIST_STATUS`/`PERSIST_WIPE_COUNT` | RO | valid slot mask `[7:0]` / explicit wipe count |
+| `0x4280..0x43bf` | `PERSIST_SLOT0..7` (10 words each, stride `0x28`) | RW | MCU-surviving persistent queue slots keyed by queue id: base_lo, base_hi, size, tail, fence_lo, fence_hi, satp_lo, satp_hi, meta, aux |
+| `0x43c0..0x43e8` | `CQ_BASE_LO`/`BASE_HI`/`SIZE`/`ENTRY_SIZE`/`TAIL`/`COUNT`/`SEQ`/`FAULTS`/`STATUS`/`LAST_FAULT`/`LAST_RECORD` | RW | A2d completion-ring configuration/evidence mirrors (`A2D_CQ_*`) |
+| `0x43ec..0x43f4` | `PERSIST_RESTORED`/`RESTORE_FAULTS`/`LAST_FAULT` | RW | A2d boot-restore evidence mirrors (`A2D_PERSIST_*`) |
 
 The `CP_CTX_SEL` default is 0, so firmware that never writes it keeps the
 pre-G7 single-ring view: all `CP_RING_*`/`CP_FENCE_*`/`CP_STATUS`/`CP_FAULT`
@@ -486,6 +543,8 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x47` | `SCHED_RESUME` | queue id of a paused queue | queue id; clears CP preemption and makes the queue ready to resume its saved cursor |
 | `0x48` | `SCHED_QUANTUM` | quantum in MCU clock cycles (`0` disables time-slicing) | written quantum value; published at `A2B_SCHED_QUANTUM` |
 | `0x49` | `PKT_JOB` | GPU address of a 31-word packet job spec (§4.12) | `(packets_built << 8) \| queue_id` on success, or `MCU_PKT_ERR_*` with status 1 |
+| `0x4a` | `SCHED_PERSIST` | bit0: wipe persisted slots/global state and clear the RAM queue table; other values return 0 | 0 |
+| `0x4b` | `CQ_CONFIG` | GPU address of a 4-word completion-ring config descriptor (§4.14) | 0, or `MCU_CQ_ERR_*` with status 1 |
 | `0x50` | `PWR_CTL` | new `PWR_CTL` value | written value (firmware-visible idle policy control) |
 | `0x51` | `PWR_STATUS` | 0 | `[15:0]` PWR_CTL, `[16]` idle state, `[17]` IRQ mailbox mode |
 | `0x52` | `PWR_IRQ_MODE` | bit0 | new mailbox IRQ/poll mode (alias of `IRQ_MODE`) |
@@ -497,7 +556,7 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x72` | `KCMD_CLEAR_FAULT` | 0 | 0; clears the latched control-record fault so the repaired head record is retried |
 | `0x73` | `KCMD_QUERY` | field selector 0..7 | packed state / head / tail / doorbells / cmds / faults / last-fault / fault offset |
 
-The A2 service split gives scheduling (`0x40..0x49`), power/idle + mailbox
+The A2 service split gives scheduling (`0x40..0x4b`), power/idle + mailbox
 IRQ (`0x50..0x52`) and boot/update (`0x60..0x62`) disjoint opcode spaces. The
 legacy opcodes `0x10..0x1e` remain valid aliases and are still used by
 existing tests/firmware. These are firmware service boundaries on one MCU,
@@ -1025,6 +1084,138 @@ last status code, `[31:16]` staged/active length). No signature key,
 certificate, secure-boot ROM, live SRAM update, or power-fail atomicity is
 implemented or claimed.
 
+### 4.14 A2d queue-state persistence, boot restore and completion records
+
+**Persisted state and scope.** Each of the eight queue ids has a 10-word slot
+in MCU-surviving RTL registers (`PERSIST_SLOT_BASE = 0x280`, stride `0x28`;
+host readback through `A2D_QDESC_*` selected by `A2D_QDESC_SEL`). The words are:
+
+| Word | Offset | Contents |
+|---|---|---|
+| 0 | `0x00` | ring base low `[31:0]` |
+| 1 | `0x04` | ring base high `[39:32]` |
+| 2 | `0x08` | ring size bytes |
+| 3 | `0x0c` | producer tail bytes |
+| 4/5 | `0x10`/`0x14` | fence sequence low/high |
+| 6/7 | `0x18`/`0x1c` | page-table root `satp` low/high |
+| 8 | `0x20` | meta: `[3:0]` state, `[4]` enabled, `[12:5]` owner, `[14:13]` priority, `[15]` packet mode, `[16]` pt_enable, `[18:17]` engine class, `[19]` resume_pending, `[27:20]` vmid, bits `[30:28]` reserved 0, `[31]` valid |
+| 9 | `0x24` | aux: `[7:0]` fault code, `[15:8]` dispatch sequence |
+
+The firmware writes the slot with a meta-valid bit last on every descriptor or
+queue-state mutation (`SCHED_CONFIG`, packet job, mailbox/kernel-ring
+doorbell/arm, scheduler dispatch/completion/fault/preempt/resume, queue reset
+clears the slot to zero). The global persistent registers hold `PERSIST_GSTATE`
+bit0 (`sched_enabled`) and `PERSIST_QUANTUM`; they are written on `SCHED_MODE`
+and `SCHED_QUANTUM`. The RTL also keeps a persistent `PERSIST_WIPE_COUNT`.
+All of these are explicitly not cleared by `MCU_CTL.reset` (warm MCU reset or
+cold RAM reload); chip reset initializes them to zero. Transient fields are
+deliberately not persisted: the assigned CP context binding (`cp_ctx`),
+observed head/last fence/IRQ latches, preemption status/saved-WG/drain cycles,
+auto-requeue/slice timing, firmware completion/packet/kernel-ring counters, and
+the completion-ring configuration/evidence. Only clean rings are expected to
+survive: a persisted `RUNNING`/`PAUSED` queue, or a `READY` auto-requeued queue
+with `resume_pending=1`, is treated as in-flight at restore.
+
+**Restore path.** `main()` runs `persist_restore()` on every firmware boot
+before advertising `fw_ready`. It reads the persisted global
+enabled/quantum, then each valid slot and validates:
+state in `CONFIGURED..FAULT`, reserved meta bits zero, ring size power-of-two
+in `64..0x1000000`, base 64-byte aligned with `base_hi <= 0xff`, engine class
+`<= 2`, `tail <= size` and aligned (4 bytes packet / 16 bytes legacy),
+translation-enabled `satp` MODE `8` (Sv39), `READY` requires `enabled=1`, and
+`resume_pending` is only legal with `READY`. Outcomes:
+
+- Invalid slot: the RAM queue is cleared to `EMPTY`, its persistent meta is
+  zeroed (invalid), `PERSIST_RESTORE_FAULTS` increments, and
+  `PERSIST_LAST_FAULT` records code `MCU_PERSIST_F_RING=3` (bad descriptor
+  fields/geometry) or `MCU_PERSIST_F_BAD_STATE=1` (bad state/reserved bits)
+  plus queue id and observed state.
+- In-flight slot (`RUNNING`, `PAUSED`, or `READY` with `resume_pending`): the
+  queue is restored as `FAULT` with fault code `MCU_QUEUE_FAULT_RESTORE=0x60`,
+  the persistent slot is updated to that faulted state with aux `0x60`, the
+  restore-fault counter increments, and `PERSIST_LAST_FAULT` records code
+  `MCU_PERSIST_F_INFLIGHT=2`, queue id and old state. The firmware never
+  claims to resume a CP mid-command/mid-WG cursor across reset.
+- Valid `CONFIGURED`/`READY`/`DONE`/`FAULT` slot: fields are loaded, the
+  transient CP context binding/resume/slice state resets, `PERSIST_RESTORED`
+  increments, and the queue stays in its restored state. A restored `READY`
+  queue is re-armed and dispatched by the scheduler if the restored global
+  `sched_enabled` bit is 1; if it was 0 the queue waits `READY` until the host
+  re-enables the scheduler. The host must re-establish `MCU_CTL.cp_owner` and
+  reconfigure the completion ring after an MCU reset, as with other
+  firmware-owned state.
+- `PERSIST_VALID` is the mask of slots whose persisted meta valid bit is set;
+  `PERSIST_RESTORED`, `PERSIST_RESTORE_FAULTS` and `PERSIST_LAST_FAULT` are
+  per-boot evidence registers published before ready. `PERSIST_LAST_FAULT` is
+  zero when no restore fault occurred.
+
+**Explicit wipe.** `SCHED_PERSIST` (`0x4a`) with bit0 set clears all eight RAM
+queue records, the scheduler CP-owner map and global enable/quantum, writes
+`PERSIST_CTL=1` to wipe the RTL slots/global state, increments
+`PERSIST_WIPE_COUNT`, and publishes zero queue state. Host write
+`A2D_PERSIST_CTL=1` is the direct RTL W1P equivalent (wipes all persisted RTL
+slots and global state and increments the same count; the running firmware's
+RAM table is not modified until reset/wipe command). After either wipe, a warm
+reset or cold reload restores zero queues.
+
+**Completion ring configuration.** The ring is configured by a 4-word
+little-endian descriptor in GPU memory: word 0 `base_lo`, word 1 `base_hi`
+(must be 0), word 2 `size` (power of two `64..0x1000000`), word 3 `entry_size`
+(`32` or `64`, `<= size`). `base_lo` must be non-zero, 64-byte aligned, and
+`base_lo + size <= 0x10000000` (the 256 MiB MCU aperture); the descriptor
+pointer itself must be 4-byte aligned, non-zero, and within
+`0x10000000 - 16`. The ring is configured with `MCU_CMD_CQ_CONFIG` (`0x4b`)
+or an A1c kernel command-interface record with `KCMD_OP_CQ_CONFIG=8`
+(`w1` arg0 ignored, payload low word = config-descriptor address, high word
+must be 0; flags high byte reserved zero). Validation faults are loud:
+
+| Condition | Mailbox reply/code | Kernel ring fault | `CQ_LAST_FAULT` |
+|---|---|---|---|
+| descriptor pointer invalid/out of range | `MCU_CQ_ERR_DESC=4`, status 1 | `KCMD_ERR_ADDR=8` | code 4, source 0/1 |
+| base zero/non-64-aligned/nonzero hi/out of range | `MCU_CQ_ERR_ADDR=1`, status 1 | `KCMD_ERR_CQ=9` | code 1, source |
+| size not power-of-two in range | `MCU_CQ_ERR_SIZE=2`, status 1 | `KCMD_ERR_CQ=9` | code 2, source |
+| entry not 32/64 or larger than size | `MCU_CQ_ERR_ENTRY=3`, status 1 | `KCMD_ERR_CQ=9` | code 3, source |
+
+An invalid config leaves any previous ring fields unchanged, increments
+`CQ_FAULTS`, latches `CQ_STATUS.fault` (bit1) and records code/source in
+`CQ_LAST_FAULT`; while faulted, completion writes are suppressed. A valid
+config clears the latch, resets `CQ_TAIL=0`, `CQ_COUNT=0`, `CQ_SEQ=0`,
+`CQ_LAST_RECORD=0`, sets `CQ_STATUS=1`, and publishes the configured base,
+size and entry stride. The config is firmware SRAM state and is lost on MCU
+reset (device memory records already written remain readable).
+
+**Completion record format and writes.** Records are written by firmware
+through the MCU aperture at `base + tail` — there is no host-side peeking or
+simulator shortcut in the directed test (the host reads the resulting device
+memory dump). Each record is little-endian u32 words:
+
+| Word | Bytes | Field |
+|---|---|---|
+| 0 | `0..3` | magic `0xA2D0C001` |
+| 1 | `4..7` | queue id `[7:0]`, engine class `[15:8]` (0 shared, 1 graphics, 2 compute), status `[23:16]`, flags `[31:24]` |
+| 2 | `8..11` | monotonic record sequence (`CQ_SEQ` before increment) |
+| 3/4 | `12..19` | queue fence sequence low/high |
+| 5 | `20..23` | queue head byte index observed by the scheduler (`last_head`) |
+| 6 | `24..27` | payload/tag (status-specific, below) |
+| 7 | `28..31` | reserved zero |
+
+Status/flags/payload values: `COMPLETE=0` with flags 0 and payload 0 (written
+on scheduler completion); `FAULT=2` with flag bit0 (`0x01`) and payload low
+byte = CP fault code (written on CP fault); `PREEMPT=1` with flag bit1
+(`0x02`) and payload = `saved_wg | (cp_preempt_status << 8)` for a
+workgroup-boundary pause, or flags `0x02|0x08` (`DEFERRED` flag bit3 =
+deferred/command-boundary fallback) and payload = `cp_preempt_status << 8` for
+a command-boundary fallback; `RESET=3` with flag bit2 (`0x04`) and payload low
+byte = the queue state before reset (written by both mailbox queue reset and
+kernel-ring queue reset for non-empty queues). A queue reset/fault/preempt
+with no configured ring writes nothing. `entry_size=64` writes 16 words with
+words 8..15 zero-filled; words 0..7 are identical. After writing the record
+words the firmware updates `tail = (tail + entry_size) & (size - 1)`,
+increments `CQ_COUNT` and `CQ_SEQ`, sets `CQ_LAST_RECORD` to record word 1, and
+publishes all `CQ_*` evidence mirrors. The ring is a firmware-visible
+completion record log with no interrupt or hardware consumer doorbell; it is
+not a hardware DMA completion queue.
+
 ## 5. Boot flow
 
 1. Host holds the MCU in reset (`MCU_CTL = 2`).
@@ -1032,9 +1223,13 @@ implemented or claimed.
 3. Host writes `MCU_CTL = 1`: PicoRV32 leaves reset at `PROGADDR_RESET = 0`.
 4. `start.S` sets `sp = 0x4000`, zeroes `.bss` (including `.sbss`), calls `main`.
 5. `main` initialises the IOMMU self-test, runs `boot_start()` (re-verifies
-   a pending update slot with SHA-256 and applies or rolls it back), writes
-   `STATUS.fw_ready = 1`, initialises the heartbeat and enters the scheduler
-   loop.
+   a pending update slot with SHA-256 and applies or rolls it back), runs
+   `persist_restore()` (validates persisted queue slots, re-arms clean
+   CONFIGURED/READY/DONE/FAULT queues, faults in-flight queues with
+   `MCU_QUEUE_FAULT_RESTORE`, clears invalid descriptors, restores the
+   persisted scheduler enabled/quantum globals and publishes restore
+   evidence plus `sched_publish()`), writes `STATUS.fw_ready = 1`,
+   initialises the heartbeat and enters the scheduler loop.
 6. Host polls `MCU_STATUS.fw_ready`, then uses the mailbox. For ring work it
    sets `MCU_CTL.cp_owner`, writes a context descriptor in GPU memory, sends
    `CTX_CONFIG`, then `DOORBELL`, then `FENCE_WAIT`/`CP_HEAD`/`CP_STATUS`.
@@ -1110,6 +1305,21 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   failed-boot rollback to the prior slot, and recovery with a fresh valid
   update. All of this is a functional integrity model, not a hardware root of
   trust or live flash updater.
+- A2d queue-state persistence + device-memory completion records: the
+  eight-slot descriptor table and essential scheduler/queue fields are saved
+  on every mutation into MCU-surviving RTL registers keyed by queue id, with
+  an explicit boot restore path that validates descriptors, re-arms clean
+  enabled READY/CONFIGURED/DONE/FAULT queues, marks in-flight/preempted
+  queues `FAULT` with `MCU_QUEUE_FAULT_RESTORE`, clears invalid records and
+  publishes restored/faulted/fault-code evidence; explicit firmware and host
+  W1P wipe paths clear persisted state and increment the wipe count. A
+  configurable completion ring (base/size/entry 32 or 64, configured via
+  mailbox or kernel command ring, invalid addresses/sizes/entries fault
+  loudly) receives exact little-endian 32-byte completion records written by
+  firmware through the MCU aperture for completion, fault, preemption and
+  reset events, with host-readable tail/count/sequence/fault evidence. MCU
+  reset alone preserves configured queues; active rings are expected clean
+  and in-flight state is faulted, not silently resumed.
 - Interrupt-driven mailbox mode: PicoRV32 `maskirq` + a real `retirq` handler
   in `start.S`; `IRQ_STATS` proves the command was serviced by the handler.
 - CP `TIMESTAMP` stores are line aligned internally, so timestamps at any
@@ -1161,9 +1371,22 @@ without touching another context.
   per-queue hardware doorbells with user/kernel protection (the A2b doorbell
   is a firmware-serviced MMIO latch; the mailbox and kernel ring remain
   additive paths). The firmware packet producer is bounded to the §4.12 job
-  kinds/layouts. Queue descriptors and scheduler evidence are functional-model
-  state in MCU SRAM and are lost on MCU reset; A2c boot slot/counter metadata
-  is modeled in RTL registers that survive MCU reset but not chip reset.
+  kinds/layouts. A2d persists bounded queue slots and scheduler
+  enabled/quantum in MCU-surviving model registers (across MCU reset/reload,
+  not chip power loss or flash): transient CP context bindings, observed
+  head/fence/IRQ/preempt-cursor state and firmware SRAM counters still reset,
+  and an in-flight or preempted queue is restored as FAULT rather than
+  resumed mid-command/mid-WG. Completion records are firmware-written log
+  entries in host-configured GPU memory, not a hardware completion queue,
+  completion interrupt or protected DMA ring; completion config itself is not
+  persisted across MCU reset. A preempt request should target a queue that has
+  actually begun CP execution (the tests wait for workgroup progress): a
+  request issued between firmware dispatch and the first CP scheduling cycle
+  can gate the context before a pause boundary while firmware still sees the
+  queue as RUNNING. A2c boot slot/counter metadata is modeled in RTL registers
+  that survive MCU reset but not chip reset. Protected per-user doorbells,
+  live update, power-fail/flash persistence and true graphics/compute execution
+  overlap remain future work.
 - **Launch spec is deliberately small.** `MCU_CMD_LAUNCH` takes one x-dimension
   grid/block pair (no 2-D/3-D dispatch, no shared-memory size, no priority)
   and submits into the current context ring. Extending the spec to the full
@@ -1203,15 +1426,17 @@ without touching another context.
   sequencer in firmware; per-context hang detection lives in the CP (G7.6),
   not in a scheduler-level policy.
 - **Compact instruction extension and stack budget.** The firmware core enables
-  PicoRV32 `COMPRESSED_ISA=1` and builds RV32IC (`-march=rv32ic`) so the full
-  SHA-256, A/B rollback and packet-producer control plane stays inside the
-  16 KiB private SRAM; the hand-written `start.S` uses `.option norvc` for
-  fixed 32-bit entry/IRQ instructions. This is an encoding/size choice, not a
-  reduction in the A2c verification gate. `.bss` ends at `0x3d5c`, leaving
-  `676` bytes to `_stack_top=0x4000`; the deepest static main+IRQ chain
-  (`main` 80 + `kcmd_poll` 80 + `queue_desc_apply` 96 + `_irq_entry` 80 +
-  `irq_handler` 16 + `do_update_check` 96 + `sha256` 160 + `sha_comp` 32 =
-  640 B) leaves 36 bytes of headroom.
+  PicoRV32 `COMPRESSED_ISA=1` and builds RV32IC (`-march=rv32ic`) with linker
+  relaxation (`-mrelax`) and save/restore millicode (`-msave-restore`) so the
+  full SHA-256, A/B rollback, packet-producer
+  and A2d persistence/completion control plane stays inside the 16 KiB
+  private SRAM; the hand-written `start.S` uses `.option norvc` for fixed
+  32-bit entry/IRQ instructions. This is an encoding/size optimization, not a
+  reduction in the verification gate. Persistent queue slots and completion
+  state also fit in the existing 1 KiB MCU MMIO window (`0x4268..0x43f4`);
+  `.bss` ends at `0x3d78`, leaving 648 bytes to `_stack_top=0x4000` (the prior
+  worst static main+IRQ chain was 640 B; new persistence/completion helpers
+  use at most 32 B of stack and do not deepen that chain).
 - **The direct `GPU_LAUNCH` doorbell** is a bring-up path for running a legacy
   kernel from firmware; it is ignored while the CP is enabled. Production
   firmware uses the CP ring.
@@ -1234,36 +1459,38 @@ without touching another context.
 | `tests/run_a1c_engine_sim.py` | A1c dedicated graphics/compute engine + kernel-ring RTL system test |
 | `tests/run_a2b_sched_sim.py` | A2b directed simulator-script test for mailbox quantum config, MMIO doorbells and time-slicing |
 | `tests/run_a2c_fw_sim.py` | A2c directed simulator-script test for firmware-built packets, verified update, explicit/failed-boot rollback and recovery |
+| `tests/run_a2d_qpersist_sim.py` | A2d directed simulator-script test for persisted queue descriptors across MCU reset/reload, device-memory completion records, invalid completion-ring faults, explicit firmware/host persist wipe and legacy path regression |
 | `tests/iommu/` | standalone device-IOMMU Verilator TB + differential runner |
 | `tests/test_iommu_model.py` | independent Python model of the PASID table and translation |
 | `thirdparty/aurora-gem5/` | functional MCU model + `mcu-mailbox` smoke test |
 
 ## 9. Build and verification status
 
-Verified in this worktree (branch `feature/fwprod`, based on `6bd7266`)
+Verified in this worktree (branch `feature/qpersist`, based on `84821b4`)
 with the serial, memory-capped build flow:
 
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32IC firmware build (`scripts/build_gpu_fw.sh`, `-Os`) | pass, `gpu_fw.bin` = 14,743 B (16 KiB limit; SHA-256 `3a1a3c0480f45c7a5a2bea6cec85dcef1cebfd3981190601e45aa7445955d6fd`) |
+| RV32IC firmware build (`scripts/build_gpu_fw.sh`, `-Os -mrelax -msave-restore`) | pass, `gpu_fw.bin` = 14,696 B (16 KiB limit; `.bss` ends at `0x3d78`, 648-byte stack headroom; SHA-256 `0053d3f0f11c206c902391aaa9f0ccfdcf14a5a5984ff57dd4cf9c9936267b5d`) |
 | Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass, block ABI check OK (`L2 132`, `GpuMcu 215`, `CP 362`, `ROP 94`, `CU 173` ports) |
-| Verilator model (`SKIP_RTL=1 scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 431.6 s incremental-verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
-| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 177 named stages, **940,851 cycles** |
-| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 177 stages |
-| Targeted CTest rows (`preempt_rtl`, `cp_vm_rtl`, `packet_ring_rtl`, `a1c_engines_rtl`, `a2b_sched_rtl`, `a2c_fw_rtl`, `mcu_fw_rtl`) | **PASS**: CTest `preempt_rtl` 11.41 s, `cp_vm_rtl` 3.50 s, `packet_ring_rtl` 4.93 s, `a1c_engines_rtl` 46.50 s, `a2b_sched_rtl` 420.37 s, `a2c_fw_rtl` 917.48 s; `mcu_fw_rtl` runner (`python3 tests/run_gpu_mcu_sim.py`) PASS 177 stages / 940,851 cycles (same script wrapped by the CTest row) |
-| Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl' -j2`) | 43 pass + `cts_deqp_api` skip (44 tests) |
-| Python suite (`PYTHONPATH=sw python3 -m unittest discover -s tests`) | 524 tests, 5 skipped, OK |
+| Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 439.5 s verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 202 named stages, **1,337,984 cycles** |
+| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 202 stages |
+| Directed RTL scripts (`run_a1c_engine_sim.py`, `run_a2b_sched_sim.py`, `run_a2c_fw_sim.py`, `run_a2d_qpersist_sim.py`, same commands wrapped by CTest `a1c_engines_rtl`/`a2b_sched_rtl`/`a2c_fw_rtl`/`a2d_qpersist_rtl`/`mcu_fw_rtl`) | **PASS**: A1c engine 17,871 cycles; A2b `slice_cycles=2754`; A2c 309,001 cycles; A2d 260,205 cycles; 202-stage MCU run PASS 1,337,984 cycles (same runner as `mcu_fw_rtl`); CTest row definitions and SKIP-77 behavior retained (`a2d_qpersist_rtl` added) |
+| Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl' -j2`) | 45 pass + `cts_deqp_api` skip (46 tests) |
+| Python suite (`PYTHONPATH=sw python3 -m unittest discover -s tests`) | 530 tests, 5 skipped, OK |
 | CP benches (`tests/cp/run.sh`, `run_ctx.sh`, `run_preempt.sh`, `run_vm.sh`, `run_pkt.sh`) | all PASS; A1c adds phases 12–14 to `cp_ctx_tb` (1,681 cycles) |
-| A2b directed script RTL (`tests/run_a2b_sched_sim.py` / CTest `a2b_sched_rtl`) | **PASS**: `quantum=1000`, compute `slices=3`/`expiries=2`/`slice_cycles=2799`, graphics `deferred=2`/`pixels=72/72`, doorbell `accepted=2`/`invalid=3`/`faults=1` |
-| A2c directed script RTL (`tests/run_a2c_fw_sim.py` / CTest `a2c_fw_rtl`) | **PASS**: 282,003 cycles, firmware-built packets=2/bytes=32, real 4-WG vecadd outputs exact, firmware-built DRAW descriptor/stream renders exact 16x16 colour buffer, SHA-256 update accepted/activated across cold firmware reload (v0x75), explicit rollback (v0x74, floor 0x75), downgrade/corrupt-payload rejected, failed-boot rollback (code 4/slot 1/source 1), recovery v0x76 active, independent Python `hashlib` digest |
+| A2b directed script RTL (`tests/run_a2b_sched_sim.py` / CTest `a2b_sched_rtl`) | **PASS**: `quantum=1000`, compute `slices=3`/`expiries=2`/`slice_cycles=2754`, graphics `deferred=2`/`pixels=72/72`, doorbell `accepted=2`/`invalid=3`/`faults=1` |
+| A2c directed script RTL (`tests/run_a2c_fw_sim.py` / CTest `a2c_fw_rtl`) | **PASS**: 309,001 cycles, firmware-built packets=2/bytes=32, real 4-WG vecadd outputs exact, firmware-built DRAW descriptor/stream renders exact 16x16 colour buffer, SHA-256 update accepted/activated across cold firmware reload (v0x75), explicit rollback (v0x74, floor 0x75), downgrade/corrupt-payload rejected, failed-boot rollback (code 4/slot 1/source 1), recovery v0x76 active, independent Python `hashlib` digest |
+| A2d directed script RTL (`tests/run_a2d_qpersist_sim.py` / CTest `a2d_qpersist_rtl`) | **PASS**: 260,205 cycles; `PASS a2d_qpersist: cycles=260205 records=6+1 restored=5 wipe_count=2 inflight_fault=0x30002`; kernel-ring CQ config (`KCMD_CMD`/head 0x10, last QID/op 0x8ff), invalid CQ address/size (`CQ_FAULTS` 1/2, codes 1/2), exact device-memory 32-byte records for compute DISPATCH completion, DONE reset, graphics DRAW completion, bad-ring fault, 128-WG workgroup-boundary preemption and resumed completion (6 records, tail `0xc0`), 64-byte-stride rearmed packet DISPATCH completion with zero padding, persisted READY/DONE/FAULT/VM-root descriptors restored across warm reset (`valid=0x3e`, `restored=5`, QSTATE `0x126550`), firmware/host W1P wipes (`wipe_count=2`, no restore after reset), cold-reload in-flight RUNNING queue faulted (`last_fault=0x30002`, aux `0x60`), and legacy mailbox/kernel-ring/A2b/A2c paths |
 | A1c engine RTL (`tests/run_a1c_engine_sim.py` / CTest `a1c_engines_rtl`) | **PASS** 50.35 s: real triangle DRAW + vecadd on dedicated graphics/compute engines in both submission orders, cross-engine `WAIT_OTHER`, preempt/reset isolation, wrong-engine `0x55`/reserved `0x56`, legacy shared ring; `both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass |
 | SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | historical G7/A1a measurements retained: `--mmu` 198,946 cycles, default 10,697, `--ring` 12,004, `--ring-multi` 231,565, `--triangle32` 108,530 |
 | gem5 functional MCU model | not rebuilt/run; the new queue-engine and kernel command ring evidence windows/opcodes are RTL/firmware only. The RTL test above is the end-to-end reference. |
 
-The 177 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
+The 202 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
 bitmap, live status, remapped/read-only IOVA reads, contained fault
 code/address, clear), the G7 two-context group (`ctx1`
 config/doorbell/fence/head/timestamp, `ctx-count`/`ctx-state`, `ctx0`
@@ -1335,7 +1562,23 @@ group, and the G7.4 groups:
   (tampered pending payload rejected at boot with rollback to slot A),
   `-rollback-none`, `-rollback-ping`, and `-recovery-update`/`-ping`
   (fresh valid 0x76 update is accepted after rollback and the control plane
-  keeps responding).
+  keeps responding);
+- A2d queue-state persistence + device-memory completion records:
+  `mcu-a2d-cq-bad-addr`/`-size`/`-entry` (invalid completion-ring config
+  codes/evidence), `mcu-a2d-cq-config` (valid config evidence),
+  `mcu-a2d-q0-complete`/`mcu-a2d-cq-record-complete`/`-reset` (real vecadd
+  DISPATCH completion record and DONE-queue reset record),
+  `mcu-a2d-cq-record-fault`/`-preempt`/`-resumed` (fault record for bad ring,
+  workgroup-boundary preemption record and resumed completion record with
+  word-exact 128-WG grid), `mcu-a2d-persist-valid`/`-reboot`/`-restore`/
+  `-ready-queue`/`-vm-queue`/`-fault-queue` (slot mask, persisted meta/fields
+  and restore counters across warm MCU reboot), `mcu-a2d-rearm-done`
+  (restored READY queue re-runs timestamp/fence and writes completion record),
+  `mcu-a2d-persist-wipe`/`-host-wipe`/`-wipe-reboot` (firmware and host W1P
+  wipe clear slots and restore nothing), `mcu-a2d-inflight-reboot`/`-fault`/
+  `-meta`/`-query` (RUNNING queue at reset restored as persisted FAULT with
+  `MCU_QUEUE_FAULT_RESTORE=0x60` and restore-fault evidence), and
+  `mcu-a2d-final-ping`.
 
 The priority/dispatch launch executes 32 threads of the `vecadd` kernel
 (`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`); the preempt stage uses
