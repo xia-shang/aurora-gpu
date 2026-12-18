@@ -1202,6 +1202,8 @@ def scenario_line(cfg: RopConfig) -> str:
         0, 0, 0, 0, 0, 0, int(cfg.query_addr),
         cfg.resolve_depth_mode, cfg.resolve_stencil_mode,
         cfg.resolve_depth_base, cfg.resolve_stencil_base,
+        int(getattr(cfg, "alpha_to_coverage", False)),
+        int(getattr(cfg, "alpha_to_one", False)),
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 

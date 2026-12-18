@@ -132,6 +132,8 @@ static constexpr uint16_t REG_ROP_RESOLVE_DEPTH_MODE = 0x049c;
 static constexpr uint16_t REG_ROP_RESOLVE_STENCIL_MODE = 0x04a0;
 static constexpr uint16_t REG_ROP_RESOLVE_DEPTH_BASE = 0x04a4;
 static constexpr uint16_t REG_ROP_RESOLVE_STENCIL_BASE = 0x04a8;
+static constexpr uint16_t REG_ROP_ALPHA_TO_COVERAGE = 0x04ac;
+static constexpr uint16_t REG_ROP_ALPHA_TO_ONE = 0x04b0;
 static constexpr uint16_t REG_ROP_EARLY_Z = 0x14e0;
 static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x14e4;
 static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
@@ -4299,6 +4301,9 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_RESOLVE_STENCIL_MODE, (uint32_t)num(59, 0) & 7u);
       host_write(REG_ROP_RESOLVE_DEPTH_BASE, (uint32_t)num(60, 0));
       host_write(REG_ROP_RESOLVE_STENCIL_BASE, (uint32_t)num(61, 0));
+      // G6.5h optional tokens 62/63: alpha-to-coverage / alpha-to-one flags.
+      host_write(REG_ROP_ALPHA_TO_COVERAGE, (uint32_t)num(62, 0) & 1u);
+      host_write(REG_ROP_ALPHA_TO_ONE, (uint32_t)num(63, 0) & 1u);
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {

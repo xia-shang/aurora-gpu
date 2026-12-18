@@ -128,6 +128,14 @@ class RopConfig(c: AuroraConfig) extends Record {
   val resolveStencilMode = UInt(3.W)
   val resolveDepthBase = UInt(c.addrBits.W)
   val resolveStencilBase = UInt(c.addrBits.W)
+  // G6.5h alpha-to-coverage / alpha-to-one. Both are defined only for 4x/8x
+  // MSAA fragment jobs (never clear or early-Z) and fault 3 otherwise.
+  // alphaToCoverage derives an ordered threshold sample mask from the target-0
+  // source alpha (bits 24.. for RGBA8/sRGB, 31..30 for RGB10A2, 63..48 for
+  // RGBA16); alphaToOne forces every target's source alpha to its format max
+  // before blending and storage.
+  val alphaToCoverage = Bool()
+  val alphaToOne = Bool()
 
   val elements: SeqMap[String, Data] = SeqMap(
     "fragBase"         -> fragBase,
@@ -191,7 +199,9 @@ class RopConfig(c: AuroraConfig) extends Record {
     "resolveDepthMode" -> resolveDepthMode,
     "resolveStencilMode" -> resolveStencilMode,
     "resolveDepthBase" -> resolveDepthBase,
-    "resolveStencilBase" -> resolveStencilBase
+    "resolveStencilBase" -> resolveStencilBase,
+    "alphaToCoverage" -> alphaToCoverage,
+    "alphaToOne"     -> alphaToOne
   )
 }
 
@@ -528,6 +538,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val clearStencil = RegInit(0.U(8.W))
   val samples = RegInit(1.U(4.W))
   val sampleMask = RegInit(0xFF.U(8.W))
+  val alphaToCoverage = RegInit(false.B)
+  val alphaToOne = RegInit(false.B)
   val resolveBase = RegInit(0.U(c.addrBits.W))
   val resolveBaseV = RegInit(VecInit(Seq.fill(4)(0.U(c.addrBits.W))))
   val resolveEnable = RegInit(false.B)
@@ -787,6 +799,25 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val msaa = msaa4 || msaa8
   // Number of samples per pixel for the active MSAA mode (4 or 8).
   val sampleCount: UInt = Mux(msaa8, 8.U(4.W), 4.U(4.W))
+  // G6.5h alpha-to-coverage: sample s (0-based, lowest ids first) survives iff
+  // alpha * N >= (s + 1) * alphaMax on the source alpha field of target 0 in
+  // its storage format. alpha = 0 drops every sample, alpha = 1 keeps all N;
+  // integer arithmetic makes the threshold deterministic across host/RTL.
+  val alphaField: UInt = Mux(colorFormat === 3.U, fragColor64(63, 48),
+    Mux(colorFormat === 1.U, fragColor(31, 30).pad(16),
+        fragColor(31, 24).pad(16)))
+  val alphaMax: UInt = Mux(colorFormat === 3.U, 65535.U(16.W),
+    Mux(colorFormat === 1.U, 3.U(16.W), 255.U(16.W)))
+  val alphaScaled: UInt =
+    (alphaField.pad(32) * sampleCount.pad(32))(31, 0)
+  val a2cMask: UInt = VecInit((0 until 8).map { s =>
+    val threshold = ((s + 1).U(32.W) * alphaMax.pad(32))(31, 0)
+    (s.U(4.W) < sampleCount) && (alphaScaled >= threshold)
+  }).asUInt
+  val fullCoverageMask: UInt =
+    Mux(msaa8, 0xFF.U(8.W), Mux(msaa4, 0x0F.U(8.W), 0x01.U(8.W)))
+  val fragCoverageEff: UInt =
+    fragCoverage & Mux(alphaToCoverage, a2cMask, fullCoverageMask)
   val strideShift = Mux(msaa, 7.U, 6.U)
   val fragAddr = fragBase + (idx << strideShift)
 
@@ -1120,7 +1151,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     (io.cfg.hizEnable && !hzCfgOk) ||
     // G6.9b: the early-Z pass is depth-test-only and never updates the query
     // counter; arming a query address on it is a loud configuration error.
-    (io.cfg.earlyZ && io.cfg.queryAddr =/= 0.U)
+    (io.cfg.earlyZ && io.cfg.queryAddr =/= 0.U) ||
+    // G6.5h: alpha-to-coverage/alpha-to-one are 4x/8x MSAA fragment-job
+    // features; 1x/other counts, clear and early-Z jobs fault loudly.
+    ((io.cfg.alphaToCoverage || io.cfg.alphaToOne) &&
+      (!cfgMsaa || isClear || io.cfg.earlyZ))
 
   // ------------------------------------------------------ fast-clear pattern
   val clrColor4Data = VecInit(Seq.tabulate(16)(i =>
@@ -1218,6 +1253,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         clearStencil := io.cfg.clearStencil
         samples := io.cfg.samples
         sampleMask := io.cfg.sampleMask
+        alphaToCoverage := io.cfg.alphaToCoverage
+        alphaToOne := io.cfg.alphaToOne
         resolveBase := io.cfg.resolveBase
         resolveBaseV := VecInit(Seq(io.cfg.resolveBase, io.cfg.resolveBase1,
                                     io.cfg.resolveBase2, io.cfg.resolveBase3))
@@ -1426,7 +1463,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       when(fragX >= width.pad(32) || fragY >= height.pad(32)) {
         fault := 2.U
         state := sFinish
-      }.elsewhen(msaa && (fragCoverage & sampleMask).orR === false.B) {
+      }.elsewhen(msaa &&
+                 (fragCoverageEff & sampleMask).orR === false.B) {
         state := sNext
       }.elsewhen(needDepthRead) {
         auxPhase := 0.U
@@ -1475,7 +1513,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val pass = stencilOk && depthOk
 
       // ---- 4x/8x: per-sample stencil + depth test ---------------------
-      val maskCov = fragCoverage & sampleMask
+      val maskCov = fragCoverageEff & sampleMask
       def sampleSrc(s: Int): UInt = finalDepth(fragSampleDepth(s))
       def sampleDstWord(s: Int): UInt = readWord(depthLine, depthWordIdx + s.U)
       def sampleDst(s: Int): UInt = {
@@ -1995,6 +2033,15 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val curMask = writeMaskV(colorIdx)
       val curMode = blendModeV(colorIdx)
       val curFmt = colorFormatV(colorIdx)
+      // G6.5h alpha-to-one: replace each target's source alpha with 1.0 in
+      // its storage format before blending/storage. Coverage above used the
+      // unmodified target-0 alpha.
+      val src32One = Mux(alphaToOne,
+        Mux(curFmt === 1.U, curSrcColor | "hC0000000".U(32.W),
+            curSrcColor | "hFF000000".U(32.W)),
+        curSrcColor)
+      val src64One = Mux(alphaToOne,
+        fragColor64 | "hFFFF000000000000".U(64.W), fragColor64)
       when(msaa) {
         // Per-sample colour words: 32-bit formats store one word/sample,
         // RGBA16 stores two words/sample. Only passing covered samples
@@ -2008,7 +2055,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
               val widx1 = (idxWord + (2 * s + 1).U)(3, 0)
               val d0 = readWord(colorLine, widx)
               val d1 = readWord(colorLine, widx1)
-              val (n0, n1) = blend16Words(fragColor64, Cat(d1, d0), curMode,
+              val (n0, n1) = blend16Words(src64One, Cat(d1, d0), curMode,
                                           curMask)
               words(widx) := n0
               words(widx1) := n1
@@ -2028,8 +2075,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
               val widx = (idxWord + s.U)(3, 0)
               val dst = readWord(colorLine, widx)
               val blended = Mux(curFmt === 1.U,
-                blend10Word(curSrcColor, dst, curMode, curMask),
-                blend8Word(curSrcColor, dst, curMode, curMask, curFmt))
+                blend10Word(src32One, dst, curMode, curMask),
+                blend8Word(src32One, dst, curMode, curMask, curFmt))
               words(widx) := blended
             }
           }
@@ -2047,7 +2094,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         when(curFmt === 3.U) {
           val d0 = readWord(colorLine, idxWord)
           val d1 = readWord(colorLine, (idxWord + 1.U)(3, 0))
-          val (n0, n1) = blend16Words(fragColor64, Cat(d1, d0), curMode,
+          val (n0, n1) = blend16Words(src64One, Cat(d1, d0), curMode,
                                       curMask)
           io.mem.req.bits.data := replaceWordPair(colorLine, idxWord, n0, n1)
           io.mem.req.bits.strb :=
@@ -2055,8 +2102,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         }.otherwise {
           val dst = readWord(colorLine, idxWord)
           val blended = Mux(curFmt === 1.U,
-                            blend10Word(curSrcColor, dst, curMode, curMask),
-                            blend8Word(curSrcColor, dst, curMode, curMask,
+                            blend10Word(src32One, dst, curMode, curMask),
+                            blend8Word(src32One, dst, curMode, curMask,
                                        curFmt))
           // The 10:10:10:2 fields are not byte-aligned, so an enabled field
           // writes the whole 32-bit pixel word (disabled fields carry the

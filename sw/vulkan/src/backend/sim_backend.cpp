@@ -1349,6 +1349,13 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         return failure(FaultCode::IllegalInstruction,
                        "the RTL early-Z pass is 1x, no-clear only");
     }
+    if ((job.alpha_to_coverage || job.alpha_to_one) &&
+        ((job.samples != 4 && job.samples != 8) || job.early_z ||
+         (job.clear_mask & 7u) != 0)) {
+        return failure(FaultCode::IllegalInstruction,
+                       "alpha-to-coverage/alpha-to-one require a 4x/8x MSAA "
+                       "fragment job (not 1x, clear or early-Z)");
+    }
     std::string err;
     Relocated rel;
     if (!build_relocated(memory, &rel, &err))
@@ -1529,7 +1536,9 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         std::to_string(job.resolve_depth_mode & 7u) + " " +
         std::to_string(job.resolve_stencil_mode & 7u) + " " +
         hex64(resolve_depth_img) + " " +
-        hex64(resolve_stencil_img) + "\n";
+        hex64(resolve_stencil_img) + " " +
+        (job.alpha_to_coverage ? "1" : "0") + " " +
+        (job.alpha_to_one ? "1" : "0") + "\n";
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
