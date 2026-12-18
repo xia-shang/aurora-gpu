@@ -677,10 +677,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
     .map(l => Mux(execMask(l), aVal(l), 0.U(32.W)))
     .reduce((x, y) => (x +& y)(31, 0))
   val reduxMin = (0 until L)
-    .map(l => Mux(execMask(l), aVal(l).asSInt, "h7fffffff".U.asSInt))
+    .map(l => Mux(execMask(l), aVal(l).asSInt, "h7fffffff".U(32.W).asSInt))
     .reduce((x, y) => Mux(x < y, x, y)).asUInt
   val reduxMax = (0 until L)
-    .map(l => Mux(execMask(l), aVal(l).asSInt, "h80000000".U.asSInt))
+    .map(l => Mux(execMask(l), aVal(l).asSInt, "h80000000".U(32.W).asSInt))
     .reduce((x, y) => Mux(x > y, x, y)).asUInt
   val reduxAnd = (0 until L)
     .map(l => Mux(execMask(l), aVal(l), allOnes))
@@ -703,12 +703,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val shflVal = Wire(Vec(L, UInt(32.W)))
   for (l <- 0 until L) {
     val delta = bVal(l)(4, 0)
+    val downSum = l.U(6.W) +& delta
     val src = Wire(UInt(5.W))
     src := l.U
     switch(d.opBase) {
       is(ISA.Misc.SHFL_IDX.U) { src := delta }
       is(ISA.Misc.SHFL_UP.U) { src := Mux(l.U < delta, l.U, l.U - delta) }
-      is(ISA.Misc.SHFL_DOWN.U) { src := Mux((l.U + delta) > 31.U, l.U, l.U + delta) }
+      is(ISA.Misc.SHFL_DOWN.U) { src := Mux(downSum > 31.U, l.U, downSum(4, 0)) }
       is(ISA.Misc.SHFL_XOR.U) { src := l.U ^ delta }
     }
     // The reference semantics keep the source-lane-valid check on the current

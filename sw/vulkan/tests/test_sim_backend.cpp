@@ -1439,10 +1439,13 @@ int main() {
             }
             std::vector<uint32_t> rtl, cpu;
             uint64_t cycles = 0, ref_cycles = 0;
-            CHECK(run_one(backend.get(), cr, input, c.block, c.words, &rtl,
-                          &cycles, c.name));
-            CHECK(run_one(ref.get(), cr, input, c.block, c.words, &cpu,
-                          &ref_cycles, c.name));
+            const bool rtl_ok = run_one(backend.get(), cr, input, c.block,
+                                        c.words, &rtl, &cycles, c.name);
+            CHECK(rtl_ok);
+            const bool ref_ok = run_one(ref.get(), cr, input, c.block,
+                                        c.words, &cpu, &ref_cycles, c.name);
+            CHECK(ref_ok);
+            if (!rtl_ok || !ref_ok) continue;
             uint32_t bad = 0;
             for (size_t i = 0; i < c.words; ++i)
                 if (rtl[i] != cpu[i]) {
