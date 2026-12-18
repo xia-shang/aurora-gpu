@@ -146,56 +146,93 @@ static u32 sched_last_done_q;
 static u32 sched_last_dispatch_q;
 static u32 sched_cp_owner[CP_CTX_NUM];
 static u32 sched_rr;
-static u32 sched_submits;
-static u32 sched_dispatches;
-static u32 sched_completions;
-static u32 sched_preemptions;
-static u32 sched_faults;
-static u32 sched_order;
-static u32 sched_cp_irqs;
 static u32 sched_last_fault_q;
 static u32 sched_last_fault_code;
 static u32 sched_last_preempt_q;
 static u32 sched_last_preempt_saved_wg;
-static u32 sched_last_preempt_cycles;
 static u32 sched_last_preempt_status;
-static u32 sched_quantum;
-static u32 sched_slices;
-static u32 sched_quantum_expiries;
-static u32 sched_slice_cycles;
-static u32 sched_max_slice_cycles;
-static u32 sched_preempt_deferred;
-static u32 db_accepted;
-static u32 db_invalid;
-static u32 db_faults;
-static u32 db_last;
+/* Published evidence mirrors grouped in host register order so publish and
+ * clear-stats are compact loops instead of dozens of individual MMIO stores.
+ * The macros keep the rest of the firmware source readable. */
+enum {
+    A2B_QUANTUM_E = 0, A2B_SLICES_E, A2B_QEXP_E, A2B_SLICE_CYC_E,
+    A2B_MAX_SLICE_E, A2B_DEFERRED_E, A2B_DB_ACC_E, A2B_DB_INV_E,
+    A2B_DB_FLT_E, A2B_DB_LAST_E, A2B_NUM_REGS
+};
+static u32 sched_a2b[A2B_NUM_REGS];
+#define sched_quantum             sched_a2b[A2B_QUANTUM_E]
+#define sched_slices              sched_a2b[A2B_SLICES_E]
+#define sched_quantum_expiries    sched_a2b[A2B_QEXP_E]
+#define sched_slice_cycles        sched_a2b[A2B_SLICE_CYC_E]
+#define sched_max_slice_cycles    sched_a2b[A2B_MAX_SLICE_E]
+#define sched_preempt_deferred    sched_a2b[A2B_DEFERRED_E]
+#define db_accepted               sched_a2b[A2B_DB_ACC_E]
+#define db_invalid                sched_a2b[A2B_DB_INV_E]
+#define db_faults                 sched_a2b[A2B_DB_FLT_E]
+#define db_last                   sched_a2b[A2B_DB_LAST_E]
+enum {
+    SR_STATE_E = 0, SR_SUBMITS_E, SR_DISPATCHES_E, SR_COMPLETIONS_E,
+    SR_PREEMPTIONS_E, SR_FAULTS_E, SR_QSTATE_E, SR_ORDER_E, SR_CP_IRQS_E,
+    SR_LAST_FAULT_E, SR_PREEMPT_INFO_E, SR_PREEMPT_CYCLES_E, SR_NUM_REGS
+};
+static u32 sched_regs[SR_NUM_REGS];
+#define sched_submits             sched_regs[SR_SUBMITS_E]
+#define sched_dispatches          sched_regs[SR_DISPATCHES_E]
+#define sched_completions         sched_regs[SR_COMPLETIONS_E]
+#define sched_preemptions         sched_regs[SR_PREEMPTIONS_E]
+#define sched_faults              sched_regs[SR_FAULTS_E]
+#define sched_order               sched_regs[SR_ORDER_E]
+#define sched_cp_irqs             sched_regs[SR_CP_IRQS_E]
+#define sched_last_preempt_cycles sched_regs[SR_PREEMPT_CYCLES_E]
 
-/* A1c kernel command-interface ring state (firmware-owned control queue). */
+/* A1c kernel command-interface ring state (firmware-owned control queue).
+ * Published registers live in host-window order for a single publish loop. */
+enum {
+    KR_STATE_E = 0, KR_HEAD_E, KR_TAIL_E, KR_DOORBELLS_E, KR_CMDS_E,
+    KR_FAULTS_E, KR_LAST_FAULT_E, KR_FAULT_OFF_E, KR_ENGINE_E,
+    KR_RING_BASE_E, KR_RING_SIZE_E, KR_LAST_QID_E, KR_NUM_REGS
+};
+static u32 kcmd_regs[KR_NUM_REGS];
 static u32 kcmd_configured;
-static u32 kcmd_base_lo;
-static u32 kcmd_base_hi;
-static u32 kcmd_size;
-static u32 kcmd_head;
-static u32 kcmd_tail;
-static u32 kcmd_doorbells;
-static u32 kcmd_cmds;
-static u32 kcmd_faults;
 static u32 kcmd_fault_latched;
 static u32 kcmd_last_fault;
 static u32 kcmd_last_op;
 static u32 kcmd_last_qid;
-static u32 kcmd_fault_off;
+#define kcmd_head       kcmd_regs[KR_HEAD_E]
+#define kcmd_tail       kcmd_regs[KR_TAIL_E]
+#define kcmd_doorbells  kcmd_regs[KR_DOORBELLS_E]
+#define kcmd_cmds       kcmd_regs[KR_CMDS_E]
+#define kcmd_faults     kcmd_regs[KR_FAULTS_E]
+#define kcmd_fault_off  kcmd_regs[KR_FAULT_OFF_E]
+#define kcmd_base_lo    kcmd_regs[KR_RING_BASE_E]
+#define kcmd_size       kcmd_regs[KR_RING_SIZE_E]
 
 /* A2c firmware packet-producer evidence (published through the A2C window). */
-static u32 pkt_jobs;
-static u32 pkt_built;
-static u32 pkt_dwords;
-static u32 pkt_last;
-static u32 pkt_tail;
-static u32 pkt_head;
-static u32 pkt_base;
-static u32 pkt_bytes;
-static u32 pkt_fence;
+enum {
+    PKT_JOBS_E = 0, PKT_BUILT_E, PKT_DWORDS_E, PKT_LAST_E, PKT_TAIL_E,
+    PKT_HEAD_E, PKT_BASE_E, PKT_BYTES_E, PKT_FENCE_E, PKT_NUM_REGS
+};
+static u32 sched_pkt[PKT_NUM_REGS];
+#define pkt_jobs   sched_pkt[PKT_JOBS_E]
+#define pkt_built  sched_pkt[PKT_BUILT_E]
+#define pkt_dwords sched_pkt[PKT_DWORDS_E]
+#define pkt_last   sched_pkt[PKT_LAST_E]
+#define pkt_tail   sched_pkt[PKT_TAIL_E]
+#define pkt_head   sched_pkt[PKT_HEAD_E]
+#define pkt_base   sched_pkt[PKT_BASE_E]
+#define pkt_bytes  sched_pkt[PKT_BYTES_E]
+#define pkt_fence  sched_pkt[PKT_FENCE_E]
+
+/* A2d queue-state persistence restore evidence and device-memory completion
+ * queue state. The persistent slot storage itself is modelled in MCU-surviving
+ * RTL registers behind MCU_REG_PERSIST_SLOT_BASE; the firmware saves each
+ * queue slot on mutation and restores/validates the table at boot. */
+enum {
+    CQ_BASE_LO_E = 0, CQ_BASE_HI_E, CQ_SIZE_E, CQ_ENTRY_E, CQ_TAIL_E,
+    CQ_COUNT_E, CQ_SEQ_E, CQ_FAULTS_E, CQ_STATUS_E, CQ_LAST_FAULT_E,
+    CQ_LAST_RECORD_E, CQ_NUM_REGS
+};
+static u32 cq[CQ_NUM_REGS];
 
 /* G7.4 nested-IRQ accounting. `irq_depth` is > 1 only when a long command
  * calls irq_service_nested() at a safe point; hardware entries are serialised
@@ -655,31 +692,29 @@ static void kcmd_publish(void)
     }
     u32 active_eng = (active_sh ? 1u : 0u) | (active_gf ? 2u : 0u) |
                      (active_cp ? 4u : 0u);
-    u32 state = (kcmd_configured & 1u) |
+    kcmd_regs[KR_STATE_E] = (kcmd_configured & 1u) |
                 (((kcmd_head != kcmd_tail) ? 1u : 0u) << 1) |
                 ((kcmd_fault_latched & 1u) << 2) |
                 ((active_eng & 0xfu) << 4) |
                 ((active_q & 0xffu) << 8);
-    /* Publish head last so a host polling KCMD_HEAD sees consistent
-     * counters/last-QID evidence from the same record; publish state after
-     * the fault evidence so a polled fault bit sees the matching code. */
-    MCU_MMIO(MCU_REG_KCMD_TAIL) = kcmd_tail;
-    MCU_MMIO(MCU_REG_KCMD_DOORBELLS) = kcmd_doorbells;
-    MCU_MMIO(MCU_REG_KCMD_CMDS) = kcmd_cmds;
-    MCU_MMIO(MCU_REG_KCMD_FAULTS) = kcmd_faults;
-    MCU_MMIO(MCU_REG_KCMD_LAST_FAULT) =
+    kcmd_regs[KR_LAST_FAULT_E] =
         (kcmd_last_fault & 0xffu) | ((kcmd_last_op & 0xffu) << 8) |
         ((kcmd_last_qid & 0xffu) << 16);
-    MCU_MMIO(MCU_REG_KCMD_FAULT_OFF) = kcmd_fault_off;
-    MCU_MMIO(MCU_REG_KCMD_ENGINE_ACTIVE) =
+    kcmd_regs[KR_ENGINE_E] =
         (active_sh & 0xffu) | ((active_gf & 0xffu) << 8) |
         ((active_cp & 0xffu) << 16);
-    MCU_MMIO(MCU_REG_KCMD_RING_BASE) = kcmd_base_lo;
-    MCU_MMIO(MCU_REG_KCMD_RING_SIZE) = kcmd_size;
-    MCU_MMIO(MCU_REG_KCMD_LAST_QID) =
+    kcmd_regs[KR_LAST_QID_E] =
         (kcmd_last_qid & 0xffu) | ((kcmd_last_op & 0xffu) << 8);
-    MCU_MMIO(MCU_REG_KCMD_STATE) = state;
-    MCU_MMIO(MCU_REG_KCMD_HEAD) = kcmd_head;
+    /* Tail/counters/fault evidence first, packed state next and head last so
+     * a host polling KCMD_HEAD observes the complete record result. */
+    volatile u32 *dst = &MCU_MMIO(MCU_REG_KCMD_STATE);
+    dst[2] = kcmd_regs[2]; dst[3] = kcmd_regs[3];
+    dst[4] = kcmd_regs[4]; dst[5] = kcmd_regs[5];
+    dst[6] = kcmd_regs[6]; dst[7] = kcmd_regs[7];
+    dst[8] = kcmd_regs[8]; dst[9] = kcmd_regs[9];
+    dst[10] = kcmd_regs[10]; dst[11] = kcmd_regs[11];
+    dst[0] = kcmd_regs[0];
+    dst[1] = kcmd_regs[1];
 }
 
 static u32 sched_pack_state(void)
@@ -706,84 +741,80 @@ static u32 sched_pack_qstate(void)
 
 static void sched_publish(void)
 {
-    /* Publish the A2b mirrors before the scheduler state/qstate words so a
-     * host polling qstate observes the matching quantum/doorbell evidence. */
-    MCU_MMIO(MCU_REG_A2B_SCHED_QUANTUM) = sched_quantum;
-    MCU_MMIO(MCU_REG_A2B_SCHED_SLICES) = sched_slices;
-    MCU_MMIO(MCU_REG_A2B_SCHED_QUANTUM_EXPIRIES) = sched_quantum_expiries;
-    MCU_MMIO(MCU_REG_A2B_SCHED_SLICE_CYCLES) = sched_slice_cycles;
-    MCU_MMIO(MCU_REG_A2B_SCHED_MAX_SLICE_CYCLES) = sched_max_slice_cycles;
-    MCU_MMIO(MCU_REG_A2B_SCHED_PREEMPT_DEFERRED) = sched_preempt_deferred;
-    MCU_MMIO(MCU_REG_A2B_DOORBELL_ACCEPTED) = db_accepted;
-    MCU_MMIO(MCU_REG_A2B_DOORBELL_INVALID) = db_invalid;
-    MCU_MMIO(MCU_REG_A2B_DOORBELL_FAULTS) = db_faults;
-    MCU_MMIO(MCU_REG_A2B_DOORBELL_LAST) = db_last;
-    MCU_MMIO(MCU_REG_PKT_JOBS) = pkt_jobs;
-    MCU_MMIO(MCU_REG_PKT_BUILT) = pkt_built;
-    MCU_MMIO(MCU_REG_PKT_DWORDS) = pkt_dwords;
-    MCU_MMIO(MCU_REG_PKT_LAST) = pkt_last;
-    MCU_MMIO(MCU_REG_PKT_TAIL) = pkt_tail;
-    MCU_MMIO(MCU_REG_PKT_HEAD) = pkt_head;
-    MCU_MMIO(MCU_REG_PKT_BASE) = pkt_base;
-    MCU_MMIO(MCU_REG_PKT_BYTES) = pkt_bytes;
-    MCU_MMIO(MCU_REG_PKT_FENCE) = pkt_fence;
-    MCU_MMIO(MCU_REG_SCHED_STATE) = sched_pack_state();
-    MCU_MMIO(MCU_REG_SCHED_SUBMITS) = sched_submits;
-    MCU_MMIO(MCU_REG_SCHED_DISPATCHES) = sched_dispatches;
-    MCU_MMIO(MCU_REG_SCHED_COMPLETIONS) = sched_completions;
-    MCU_MMIO(MCU_REG_SCHED_PREEMPTIONS) = sched_preemptions;
-    MCU_MMIO(MCU_REG_SCHED_FAULTS) = sched_faults;
-    MCU_MMIO(MCU_REG_SCHED_QSTATE) = sched_pack_qstate();
-    MCU_MMIO(MCU_REG_SCHED_ORDER) = sched_order;
-    MCU_MMIO(MCU_REG_SCHED_CP_IRQS) = sched_cp_irqs;
-    MCU_MMIO(MCU_REG_SCHED_LAST_FAULT) =
+    /* Fill the packed scheduler registers, then publish each contiguous
+     * window in one loop: A2b mirrors, packet evidence, scheduler mirrors
+     * (state/qstate last within that window). Head/state ordering inside each
+     * window still publishes the packed state after the counters it refers
+     * to. */
+    sched_regs[SR_STATE_E] = sched_pack_state();
+    sched_regs[SR_QSTATE_E] = sched_pack_qstate();
+    sched_regs[SR_LAST_FAULT_E] =
         (sched_last_fault_q & 0xffu) |
         ((sched_last_fault_code & 0xffu) << 8);
-    MCU_MMIO(MCU_REG_SCHED_PREEMPT_INFO) =
+    sched_regs[SR_PREEMPT_INFO_E] =
         (sched_last_preempt_q & 0xffu) |
         ((sched_last_preempt_saved_wg & 0xffu) << 8) |
         ((sched_last_preempt_status & 0xffu) << 16);
-    MCU_MMIO(MCU_REG_SCHED_PREEMPT_CYCLES) = sched_last_preempt_cycles;
+    /* Two-way unrolled loops keep the compact array publication while
+     * avoiding the per-word loop overhead that would otherwise lengthen the
+     * scheduler tick between dispatch and time-slice accounting. */
+    /* Publish each contiguous window with unrolled stores (source arrays are
+     * contiguous, so the compiler uses one base register and keeps the
+     * scheduler tick short). Packed state/qstate words are written after the
+     * raw evidence so a host polling QSTATE never observes stale counters. */
+    volatile u32 *dst = &MCU_MMIO(MCU_REG_A2B_SCHED_QUANTUM);
+    dst[0] = sched_a2b[0]; dst[1] = sched_a2b[1];
+    dst[2] = sched_a2b[2]; dst[3] = sched_a2b[3];
+    dst[4] = sched_a2b[4]; dst[5] = sched_a2b[5];
+    dst[6] = sched_a2b[6]; dst[7] = sched_a2b[7];
+    dst[8] = sched_a2b[8]; dst[9] = sched_a2b[9];
+    dst = &MCU_MMIO(MCU_REG_PKT_JOBS);
+    dst[0] = sched_pkt[0]; dst[1] = sched_pkt[1];
+    dst[2] = sched_pkt[2]; dst[3] = sched_pkt[3];
+    dst[4] = sched_pkt[4]; dst[5] = sched_pkt[5];
+    dst[6] = sched_pkt[6]; dst[7] = sched_pkt[7];
+    dst[8] = sched_pkt[8];
+    dst = &MCU_MMIO(MCU_REG_SCHED_SUBMITS);
+    dst[0] = sched_regs[SR_SUBMITS_E];
+    dst[1] = sched_regs[SR_DISPATCHES_E];
+    dst[2] = sched_regs[SR_COMPLETIONS_E];
+    dst[3] = sched_regs[SR_PREEMPTIONS_E];
+    dst[4] = sched_regs[SR_FAULTS_E];
+    dst = &MCU_MMIO(MCU_REG_SCHED_ORDER);
+    dst[0] = sched_regs[SR_ORDER_E];
+    dst[1] = sched_regs[SR_CP_IRQS_E];
+    dst = &MCU_MMIO(MCU_REG_SCHED_LAST_FAULT);
+    dst[0] = sched_regs[SR_LAST_FAULT_E];
+    dst[1] = sched_regs[SR_PREEMPT_INFO_E];
+    dst[2] = sched_regs[SR_PREEMPT_CYCLES_E];
+    dst = &MCU_MMIO(MCU_REG_SCHED_STATE);
+    dst[0] = sched_regs[SR_STATE_E];
+    dst[6] = sched_regs[SR_QSTATE_E];
     kcmd_publish();
 }
 
 static void sched_clear_stats(void)
 {
-    sched_submits = 0u;
-    sched_dispatches = 0u;
-    sched_completions = 0u;
-    sched_preemptions = 0u;
-    sched_faults = 0u;
-    sched_order = 0u;
-    sched_cp_irqs = 0u;
+    for (u32 i = 0; i < SR_NUM_REGS; i++)
+        sched_regs[i] = 0u;
+    for (u32 i = 1; i < A2B_NUM_REGS; i++)
+        sched_a2b[i] = 0u;
+    for (u32 i = 0; i < PKT_NUM_REGS; i++)
+        sched_pkt[i] = 0u;
     sched_last_done_q = CP_CTX_NONE;
     sched_last_dispatch_q = CP_CTX_NONE;
     sched_last_fault_q = CP_CTX_NONE;
     sched_last_fault_code = 0u;
     sched_last_preempt_q = CP_CTX_NONE;
     sched_last_preempt_saved_wg = 0u;
-    sched_last_preempt_cycles = 0u;
     sched_last_preempt_status = 0u;
-    sched_slices = 0u;
-    sched_quantum_expiries = 0u;
-    sched_slice_cycles = 0u;
-    sched_max_slice_cycles = 0u;
-    sched_preempt_deferred = 0u;
-    db_accepted = 0u;
-    db_invalid = 0u;
-    db_faults = 0u;
-    db_last = 0u;
-    pkt_jobs = 0u;
-    pkt_built = 0u;
-    pkt_dwords = 0u;
-    pkt_last = 0u;
-    pkt_tail = 0u;
-    pkt_head = 0u;
-    pkt_base = 0u;
-    pkt_bytes = 0u;
-    pkt_fence = 0u;
     for (u32 i = 0; i < NUM_QUEUES; i++)
         queues[i].dispatch_seq = 0u;
+}
+
+static int queue_size_ok(u32 size)
+{
+    return size >= 64u && size <= 0x1000000u && (size & (size - 1u)) == 0u;
 }
 
 static void queue_clear(struct hw_queue *q)
@@ -797,6 +828,207 @@ static void queue_clear(struct hw_queue *q)
     q->enabled = 1u;
 }
 
+/* ------------------------------------------- A2d queue-state persistence
+ * Each slot is saved explicitly on descriptor/state mutation into ten
+ * MCU-surviving RTL words keyed by queue id. The restore path at boot
+ * validates the persisted descriptor and re-arms CONFIGURED/READY/DONE/FAULT
+ * queues; an in-flight RUNNING/PAUSED (or auto-requeued resume_pending)
+ * record cannot safely continue on the physical CP context, so it is marked
+ * FAULT with MCU_QUEUE_FAULT_RESTORE and counted as a restore fault. Invalid
+ * descriptors are cleared to EMPTY, counted, and recorded in the fault word. */
+static void persist_save_global(void)
+{
+    MCU_MMIO(MCU_REG_PERSIST_GSTATE) = sched_enabled & 1u;
+    MCU_MMIO(MCU_REG_PERSIST_QUANTUM) = sched_quantum;
+}
+
+static void persist_save_q(u32 id)
+{
+    struct hw_queue *q = &queues[id];
+    volatile u32 *dst = &MCU_MMIO(MCU_REG_PERSIST_SLOT_BASE +
+                                  id * MCU_PERSIST_SLOT_STRIDE);
+    if (q->state == MCU_QUEUE_EMPTY) {
+        for (u32 i = 0; i < MCU_PERSIST_SLOT_WORDS; i++)
+            dst[i] = 0u;
+        return;
+    }
+    u32 *p = (u32 *)q;
+    for (u32 i = 0; i < 8u; i++)
+        dst[i] = p[i];
+    dst[MCU_PERSIST_AUX / 4u] =
+        (q->fault_code & 0xffu) | ((q->dispatch_seq & 0xffu) << 8);
+    dst[MCU_PERSIST_META / 4u] =
+        (q->state & 0xfu) |
+        ((q->enabled & 1u) << 4) |
+        ((q->owner & 0xffu) << 5) |
+        ((q->priority & 3u) << 13) |
+        ((q->packet_mode & 1u) << 15) |
+        ((q->pt_enable & 1u) << 16) |
+        ((q->engine & 3u) << 17) |
+        ((q->resume_pending & 1u) << 19) |
+        ((q->vmid & 0xffu) << 20) |
+        MCU_PERSIST_META_VALID;
+}
+
+/* Completion-ring configuration/evidence helpers. Records are 32-byte
+ * little-endian entries written through the MCU aperture (real memory path). */
+static void cq_publish(void)
+{
+    volatile u32 *dst = &MCU_MMIO(MCU_REG_CQ_BASE_LO);
+    for (u32 i = 0; i < CQ_NUM_REGS; i++)
+        dst[i] = cq[i];
+}
+
+static u32 cq_fail(u32 code, u32 source)
+{
+    cq[CQ_FAULTS_E]++;
+    cq[CQ_STATUS_E] = (cq[CQ_STATUS_E] & 1u) | 2u;
+    cq[CQ_LAST_FAULT_E] = (code & 0xffu) | ((source & 0xffu) << 8);
+    cq_publish();
+    return code;
+}
+
+static u32 cq_config_desc(u32 arg, u32 source)
+{
+    if ((arg & 3u) != 0u || arg == 0u ||
+        arg > 0x10000000u - 4u * MCU_CQ_CFG_WORDS)
+        return cq_fail(MCU_CQ_ERR_DESC, source);
+    volatile u32 *d = &MCU_APERTURE(arg);
+    u32 base_lo = d[MCU_CQ_CFG_BASE_LO];
+    u32 base_hi = d[MCU_CQ_CFG_BASE_HI];
+    u32 size = d[MCU_CQ_CFG_SIZE];
+    u32 entry = d[MCU_CQ_CFG_ENTRY_SIZE];
+    if (base_hi != 0u || base_lo == 0u || (base_lo & 0x3fu) != 0u)
+        return cq_fail(MCU_CQ_ERR_ADDR, source);
+    if (!queue_size_ok(size))
+        return cq_fail(MCU_CQ_ERR_SIZE, source);
+    if (base_lo > 0x10000000u - size)
+        return cq_fail(MCU_CQ_ERR_ADDR, source);
+    if ((entry != MCU_CQ_ENTRY_32 && entry != MCU_CQ_ENTRY_64) ||
+        size < entry)
+        return cq_fail(MCU_CQ_ERR_ENTRY, source);
+    u32 old_faults = cq[CQ_FAULTS_E];
+    for (u32 i = 0; i < CQ_NUM_REGS; i++)
+        cq[i] = 0u;
+    cq[CQ_FAULTS_E] = old_faults;
+    cq[CQ_BASE_LO_E] = base_lo;
+    cq[CQ_BASE_HI_E] = base_hi;
+    cq[CQ_SIZE_E] = size;
+    cq[CQ_ENTRY_E] = entry;
+    cq[CQ_STATUS_E] = 1u;
+    cq_publish();
+    return MCU_CQ_OK;
+}
+
+static void cq_write_record(u32 qid, u32 status, u32 flags, u32 head,
+                            u32 payload)
+{
+    if ((cq[CQ_STATUS_E] & 3u) != 1u)
+        return;
+    struct hw_queue *q = &queues[qid];
+    u32 addr = cq[CQ_BASE_LO_E] + cq[CQ_TAIL_E];
+    u32 w1 = (qid & 0xffu) | ((q->engine & 3u) << 8) |
+             ((status & 0xffu) << 16) | ((flags & 0xffu) << 24);
+    volatile u32 *dst = &MCU_APERTURE(addr);
+    dst[0] = MCU_CQ_MAGIC;
+    dst[1] = w1;
+    dst[2] = cq[CQ_SEQ_E];
+    dst[3] = q->fence_lo;
+    dst[4] = q->fence_hi;
+    dst[5] = head;
+    dst[6] = payload;
+    dst[7] = 0u;
+    u32 entry = cq[CQ_ENTRY_E];
+    if (entry == MCU_CQ_ENTRY_64) {
+        for (u32 i = 8u; i < 16u; i++)
+            dst[i] = 0u;
+    }
+    cq[CQ_TAIL_E] = (cq[CQ_TAIL_E] + entry) & (cq[CQ_SIZE_E] - 1u);
+    cq[CQ_COUNT_E]++;
+    cq[CQ_SEQ_E]++;
+    cq[CQ_LAST_RECORD_E] = w1;
+    cq_publish();
+}
+
+static __attribute__((noinline)) void persist_restore(void)
+{
+    MCU_MMIO(MCU_REG_PERSIST_RESTORED) = 0u;
+    MCU_MMIO(MCU_REG_PERSIST_RESTORE_FAULTS) = 0u;
+    MCU_MMIO(MCU_REG_PERSIST_LAST_FAULT) = 0u;
+    sched_quantum = MCU_MMIO(MCU_REG_PERSIST_QUANTUM);
+    sched_enabled = MCU_MMIO(MCU_REG_PERSIST_GSTATE) & 1u;
+    for (u32 id = 0; id < NUM_QUEUES; id++) {
+        volatile u32 *src = &MCU_MMIO(MCU_REG_PERSIST_SLOT_BASE +
+                                      id * MCU_PERSIST_SLOT_STRIDE);
+        u32 meta = src[MCU_PERSIST_META / 4u];
+        if ((meta & MCU_PERSIST_META_VALID) == 0u)
+            continue;
+        struct hw_queue *q = &queues[id];
+        u32 *p = (u32 *)q;
+        for (u32 i = 0; i < (u32)(sizeof(*q) / 4u); i++)
+            p[i] = 0u;
+        q->state = MCU_QUEUE_EMPTY;
+        q->cp_ctx = CP_CTX_NONE;
+        q->enabled = 1u;
+        u32 st = meta & 0xfu;
+        u32 resume = (meta >> 19) & 1u;
+        u32 size = src[2];
+        u32 tail = src[3];
+        u32 code = 0u;
+        if ((st - 1u) >= MCU_QUEUE_FAULT || (meta & 0x70000000u) != 0u)
+            code = MCU_PERSIST_F_BAD_STATE;
+        else if (size < 64u || size > 0x1000000u ||
+                 (size & (size - 1u)) != 0u || (src[0] & 0x3fu) != 0u ||
+                 src[1] > 0xffu ||
+                 (((meta >> 17) & 3u) > MCU_QUEUE_ENGINE_COMPUTE) ||
+                 tail > size ||
+                 (tail & ((meta & (1u << 15)) ? 3u : 15u)) != 0u ||
+                 (((meta >> 16) & 1u) &&
+                  (((src[7] >> 28) & 0xfu) != 8u)) ||
+                 (st == MCU_QUEUE_READY && !((meta >> 4) & 1u)) ||
+                 (resume && st != MCU_QUEUE_READY))
+            code = MCU_PERSIST_F_RING;
+        if (code != 0u) {
+            src[MCU_PERSIST_META / 4u] = 0u;
+            MCU_MMIO(MCU_REG_PERSIST_RESTORE_FAULTS) =
+                MCU_MMIO(MCU_REG_PERSIST_RESTORE_FAULTS) + 1u;
+            MCU_MMIO(MCU_REG_PERSIST_LAST_FAULT) =
+                (code & 0xffu) | ((id & 0xffu) << 8) | (st << 16);
+            continue;
+        }
+        for (u32 i = 0; i < 8u; i++)
+            p[i] = src[i];
+        q->state = (unsigned char)st;
+        q->enabled = (unsigned char)((meta >> 4) & 1u);
+        q->owner = (unsigned char)((meta >> 5) & 0xffu);
+        q->priority = (unsigned char)((meta >> 13) & 3u);
+        q->packet_mode = (unsigned char)((meta >> 15) & 1u);
+        q->pt_enable = (unsigned char)((meta >> 16) & 1u);
+        q->engine = (unsigned char)((meta >> 17) & 3u);
+        q->vmid = (unsigned char)((meta >> 20) & 0xffu);
+        u32 aux = src[MCU_PERSIST_AUX / 4u];
+        q->fault_code = (unsigned char)(aux & 0xffu);
+        q->dispatch_seq = (unsigned char)((aux >> 8) & 0xffu);
+        q->cp_ctx = CP_CTX_NONE;
+        q->resume_pending = 0u;
+        if (st == MCU_QUEUE_RUNNING || st == MCU_QUEUE_PAUSED ||
+            (st == MCU_QUEUE_READY && resume)) {
+            q->state = MCU_QUEUE_FAULT;
+            q->fault_code = MCU_QUEUE_FAULT_RESTORE;
+            src[MCU_PERSIST_META / 4u] =
+                (meta & ~(0xfu | (1u << 19))) | MCU_QUEUE_FAULT;
+            src[MCU_PERSIST_AUX / 4u] = MCU_QUEUE_FAULT_RESTORE;
+            MCU_MMIO(MCU_REG_PERSIST_RESTORE_FAULTS) =
+                MCU_MMIO(MCU_REG_PERSIST_RESTORE_FAULTS) + 1u;
+            MCU_MMIO(MCU_REG_PERSIST_LAST_FAULT) =
+                MCU_PERSIST_F_INFLIGHT | ((id & 0xffu) << 8) | (st << 16);
+        } else {
+            MCU_MMIO(MCU_REG_PERSIST_RESTORED) =
+                MCU_MMIO(MCU_REG_PERSIST_RESTORED) + 1u;
+        }
+    }
+}
+
 static void sched_init(void)
 {
     for (u32 i = 0; i < NUM_QUEUES; i++)
@@ -804,7 +1036,6 @@ static void sched_init(void)
     sched_quantum = 0u;
     kcmd_configured = 0u;
     kcmd_base_lo = 0u;
-    kcmd_base_hi = 0u;
     kcmd_size = 0u;
     kcmd_head = 0u;
     kcmd_tail = 0u;
@@ -906,6 +1137,11 @@ static void sched_start_queue(u32 qid, u32 enable_now)
     sched_rr = qid;
     q->preempt_requested = 0u;
     q->auto_requeue = 0u;
+    /* Save the persistent slot before reading the slice start so the
+     * persistent-save MMIO sequence is not charged against the first quantum
+     * slice (A2b bounded time-slice evidence expects a single scheduler tick
+     * plus the configured quantum). */
+    persist_save_q(qid);
     if (sched_quantum != 0u) {
         q->slice_start = MCU_MMIO(MCU_REG_CYCLE_COUNT);
         q->slice_active = 1u;
@@ -1045,6 +1281,8 @@ static void sched_tick(void)
             sched_faults++;
             sched_last_fault_q = qid;
             sched_last_fault_code = q->fault_code;
+            cq_write_record(qid, MCU_CQ_STATUS_FAULT, MCU_CQ_FLAG_FAULT,
+                            head, q->fault_code);
             MCU_MMIO(MCU_REG_CP_ENABLE) = 0;
             MCU_MMIO(MCU_REG_CP_CLEAR_FAULT) = 1;
             MCU_MMIO(MCU_REG_CP_CTX_RESET) = 1;
@@ -1053,6 +1291,7 @@ static void sched_tick(void)
             q->cp_ctx = CP_CTX_NONE;
             if (sched_active_q == qid)
                 sched_active_q = CP_CTX_NONE;
+            persist_save_q(qid);
             changed = 1u;
         } else if ((pst & 1u) != 0u && q->preempt_requested != 0u) {
             q->preempt_status = pst & 0xffu;
@@ -1064,6 +1303,10 @@ static void sched_tick(void)
             sched_last_preempt_saved_wg = q->preempt_saved_wg;
             sched_last_preempt_cycles = q->preempt_cycles;
             sched_last_preempt_status = q->preempt_status;
+            cq_write_record(qid, MCU_CQ_STATUS_PREEMPT, MCU_CQ_FLAG_PREEMPT,
+                            q->last_head,
+                            (q->preempt_saved_wg & 0xffu) |
+                                ((q->preempt_status & 0xffu) << 8));
             q->preempt_requested = 0u;
             q->slice_active = 0u;
             if (q->auto_requeue) {
@@ -1076,6 +1319,7 @@ static void sched_tick(void)
             }
             if (sched_active_q == qid)
                 sched_active_q = CP_CTX_NONE;
+            persist_save_q(qid);
             changed = 1u;
         } else if ((st & CP_STATUS_BUSY) == 0u &&
                    head == q->tail &&
@@ -1088,6 +1332,7 @@ static void sched_tick(void)
             sched_completions++;
             sched_last_done_q = qid;
             pkt_head = head;
+            cq_write_record(qid, MCU_CQ_STATUS_COMPLETE, 0u, head, 0u);
             MCU_MMIO(MCU_REG_CP_ENABLE) = 0;
             MCU_MMIO(MCU_REG_CP_CTX_PREEMPT) = 0;
             if (sched_cp_owner[q->cp_ctx] == qid)
@@ -1095,6 +1340,7 @@ static void sched_tick(void)
             q->cp_ctx = CP_CTX_NONE;
             if (sched_active_q == qid)
                 sched_active_q = CP_CTX_NONE;
+            persist_save_q(qid);
             changed = 1u;
         } else if ((st & CP_STATUS_BUSY) == 0u &&
                    q->preempt_requested != 0u &&
@@ -1111,6 +1357,10 @@ static void sched_tick(void)
             sched_last_preempt_saved_wg = 0u;
             sched_last_preempt_cycles = q->preempt_cycles;
             sched_last_preempt_status = q->preempt_status;
+            cq_write_record(qid, MCU_CQ_STATUS_PREEMPT,
+                            MCU_CQ_FLAG_PREEMPT | MCU_CQ_FLAG_DEFERRED,
+                            q->last_head,
+                            (q->preempt_status & 0xffu) << 8);
             q->slice_active = 0u;
             q->preempt_requested = 0u;
             if (q->auto_requeue) {
@@ -1123,6 +1373,7 @@ static void sched_tick(void)
             }
             if (sched_active_q == qid)
                 sched_active_q = CP_CTX_NONE;
+            persist_save_q(qid);
             changed = 1u;
         } else if (sched_quantum != 0u && q->preempt_requested == 0u) {
             u32 now = MCU_MMIO(MCU_REG_CYCLE_COUNT);
@@ -1214,6 +1465,7 @@ static void doorbell_service(void)
                 q->state = MCU_QUEUE_READY;
                 sched_submits++;
                 db_accepted++;
+                persist_save_q(bit);
             } else {
                 db_invalid++;
             }
@@ -1225,11 +1477,6 @@ static void doorbell_service(void)
      * pending bits so a host that sees pending==0 also sees the result. */
     sched_publish();
     MCU_MMIO(MCU_REG_DOORBELL_ACK) = ack_mask;
-}
-
-static int queue_size_ok(u32 size)
-{
-    return size >= 64u && size <= 0x1000000u && (size & (size - 1u)) == 0u;
 }
 
 /* Build a DISPATCH command in the current ring and submit it to the CP.
@@ -1412,6 +1659,7 @@ static u32 queue_desc_apply(u32 arg, u32 *qerr)
     q->satp_hi = satp_hi;
     q->vmid = vmid & 0xffu;
     q->engine = engine;
+    persist_save_q(id);
     *qerr = 0u;
     return 0;
 }
@@ -1441,6 +1689,7 @@ static void sched_cmd_doorbell(u32 arg)
     }
     q->state = MCU_QUEUE_READY;
     sched_submits++;
+    persist_save_q(id);
     sched_publish();
     respond(id, 0);
 }
@@ -1478,6 +1727,7 @@ static void sched_cmd_resume(u32 arg)
     }
     q->state = MCU_QUEUE_READY;
     q->resume_pending = 1u;
+    persist_save_q(id);
     sched_publish();
     respond(id, 0);
 }
@@ -1502,7 +1752,11 @@ static void sched_cmd_reset(u32 arg)
     }
     if (sched_active_q == id)
         sched_active_q = CP_CTX_NONE;
+    if (q->state != MCU_QUEUE_EMPTY)
+        cq_write_record(id, MCU_CQ_STATUS_RESET, MCU_CQ_FLAG_RESET,
+                        q->last_head, q->state);
     queue_clear(q);
+    persist_save_q(id);
     sched_publish();
     respond(0u, 0);
 }
@@ -1566,6 +1820,7 @@ static void sched_cmd_mode(u32 arg)
     }
     if ((arg & 2u) != 0u)
         sched_clear_stats();
+    persist_save_global();
     sched_publish();
     respond(sched_enabled, 0);
 }
@@ -1573,8 +1828,25 @@ static void sched_cmd_mode(u32 arg)
 static void sched_cmd_quantum(u32 arg)
 {
     sched_quantum = arg;
+    persist_save_global();
     sched_publish();
     respond(sched_quantum, 0);
+}
+
+static __attribute__((noinline)) void sched_cmd_persist(u32 arg)
+{
+    if ((arg & MCU_PERSIST_ARG_WIPE) != 0u) {
+        for (u32 i = 0; i < NUM_QUEUES; i++)
+            queue_clear(&queues[i]);
+        for (u32 c = 0; c < CP_CTX_NUM; c++)
+            sched_cp_owner[c] = CP_CTX_NONE;
+        sched_enabled = 0u;
+        sched_quantum = 0u;
+        sched_active_q = CP_CTX_NONE;
+        MCU_MMIO(MCU_REG_PERSIST_CTL) = 1u;
+        sched_publish();
+    }
+    respond(0u, 0);
 }
 
 /* ------------------------------------------------ A2c firmware packet producer
@@ -1720,6 +1992,7 @@ static __attribute__((noinline)) void pkt_job_cmd(u32 arg)
     pkt_base = ring;
     pkt_bytes = off;
     pkt_fence = f_lo;
+    persist_save_q(qid);
     sched_publish();
     respond(((np & 0xffu) << 8) | (qid & 0xffu), 0);
 }
@@ -1754,6 +2027,14 @@ static void handle_sched_command(u32 op, u32 arg)
     case MCU_CMD_SCHED_QUANTUM:
         sched_cmd_quantum(arg);
         break;
+    case MCU_CMD_SCHED_PERSIST:
+        sched_cmd_persist(arg);
+        break;
+    case MCU_CMD_CQ_CONFIG: {
+        u32 r = cq_config_desc(arg, 0u);
+        respond(r, r == MCU_CQ_OK ? 0 : 1);
+        break;
+    }
     case MCU_CMD_PKT_JOB:
         pkt_job_cmd(arg);
         break;
@@ -2091,7 +2372,6 @@ static void kcmd_ring_config(u32 arg, u32 *err)
     }
     kcmd_configured = 1u;
     kcmd_base_lo = base_lo;
-    kcmd_base_hi = base_hi;
     kcmd_size = size;
     kcmd_head = 0u;
     kcmd_tail = tail;
@@ -2189,6 +2469,7 @@ static void kcmd_poll(void)
                     break;
                 }
                 q->enabled = 1u;
+                persist_save_q(id);
                 sched_publish();
             } else if (op == KCMD_OP_QUEUE_DISABLE) {
                 if (q->state == MCU_QUEUE_RUNNING ||
@@ -2197,6 +2478,7 @@ static void kcmd_poll(void)
                     break;
                 }
                 q->enabled = 0u;
+                persist_save_q(id);
                 sched_publish();
             } else if (op == KCMD_OP_QUEUE_DOORBELL) {
                 if (!q->enabled ||
@@ -2218,6 +2500,7 @@ static void kcmd_poll(void)
                 q->tail = tail;
                 q->state = MCU_QUEUE_READY;
                 sched_submits++;
+                persist_save_q(id);
                 sched_publish();
             } else if (op == KCMD_OP_QUEUE_PREEMPT) {
                 if (q->state != MCU_QUEUE_RUNNING ||
@@ -2242,7 +2525,12 @@ static void kcmd_poll(void)
                 }
                 if (sched_active_q == id)
                     sched_active_q = CP_CTX_NONE;
+                if (q->state != MCU_QUEUE_EMPTY)
+                    cq_write_record(id, MCU_CQ_STATUS_RESET,
+                                    MCU_CQ_FLAG_RESET, q->last_head,
+                                    q->state);
                 queue_clear(q);
+                persist_save_q(id);
                 sched_publish();
             } else { /* KCMD_OP_QUEUE_QUERY */
                 if (phi != 0u || (plo != 0u &&
@@ -2253,6 +2541,18 @@ static void kcmd_poll(void)
                 if (plo != 0u)
                     MCU_APERTURE(plo) = kcmd_pack_qstatus(q);
             }
+        } else if (op == KCMD_OP_CQ_CONFIG) {
+            qid = 0xffu;
+            if (phi != 0u || plo == 0u || (plo & 3u) != 0u ||
+                plo > 0x10000000u - 4u * MCU_CQ_CFG_WORDS) {
+                kcmd_fault_set(KCMD_ERR_ADDR, op, qid, off);
+                break;
+            }
+            if (cq_config_desc(plo, 1u) != MCU_CQ_OK) {
+                kcmd_fault_set(KCMD_ERR_CQ, op, qid, off);
+                break;
+            }
+            sched_publish();
         } else {
             done = 0u;
             kcmd_fault_set(KCMD_ERR_CMD, op, 0u, off);
@@ -2595,6 +2895,8 @@ int main(void)
      * metadata. This is a functional verification model, not a hardware root
      * of trust or live SRAM updater. */
     boot_start();
+    persist_restore();
+    sched_publish();
     irq_publish();
 
     /* Publish the first heartbeat before telling the host we are ready, so a

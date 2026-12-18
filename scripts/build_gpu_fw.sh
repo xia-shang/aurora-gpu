@@ -31,18 +31,23 @@ if [[ ! -x "$CC" ]]; then
 fi
 
 mkdir -p "$OUT"
-ARCH=(-march=rv32ic -mabi=ilp32 -mno-relax)
+ARCH=(-march=rv32ic -mabi=ilp32 -mrelax)
 # The MCU has a 16 KiB private SRAM; the PicoRV32 core enables the compact
 # instruction extension (RV32IC) and -Os keeps the control-plane image
 # (scheduler + control ring + IOMMU self-test + SHA-256/rollback + packet
 # producer) inside the 16 KiB image limit.
-CFLAGS=(-Os -g -ffreestanding -fno-builtin -nostdlib -nostartfiles
-        -Wall -Wextra -Werror -I"$SRC")
-LDFLAGS=(-T "$SRC/link.ld" -nostdlib -nostartfiles -Wl,--no-relax)
+CFLAGS=(-Os -fno-optimize-sibling-calls -msave-restore -g -ffreestanding
+        -fno-builtin -nostdlib -nostartfiles -Wall -Wextra -Werror -I"$SRC")
+LDFLAGS=(-T "$SRC/link.ld" -nostdlib -nostartfiles)
+# -msave-restore uses the toolchain's tiny RV32 save/restore millicode.
+GCCLIB="$("$CC" "${ARCH[@]}" -print-libgcc-file-name)"
 
+# -mrelax lets the linker shrink intra-image calls to JAL/JALR forms; the
+# packed CRC/relaxed call targets stay inside the 16 KiB image and PicoRV32
+# executes the resulting RV32IC instructions unchanged.
 echo "== building GPU firmware (RV32IC) =="
 "$CC" "${ARCH[@]}" "${CFLAGS[@]}" "${LDFLAGS[@]}" \
-    "$SRC/start.S" "$SRC/main.c" -o "$OUT/gpu_fw.elf"
+    "$SRC/start.S" "$SRC/main.c" "$GCCLIB" -o "$OUT/gpu_fw.elf"
 "$OBJCOPY" -O binary "$OUT/gpu_fw.elf" "$OUT/gpu_fw.bin"
 "$OBJDUMP" -d "$OUT/gpu_fw.elf" > "$OUT/gpu_fw.lst"
 

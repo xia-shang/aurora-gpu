@@ -183,6 +183,32 @@ object McuMmio {
   val BOOT_LAST_VERSION = 0x25c          // RW version associated with last event
   val BOOT_LAST_FAULT = 0x260            // RW [7:0] code, [15:8] slot, [23:16] source
   val BOOT_COUNT = 0x264                 // RW firmware boot entries observed
+  // A2d persistent queue-state store (0x268..0x3bf) and completion-ring
+  // evidence mirrors (0x3c0..0x3f4). Persisted slots and the global scheduler
+  // state are RTL registers that survive an MCU_CTL reset; PERSIST_CTL bit0
+  // (W1P) wipes them from either the firmware or host A2d window.
+  val PERSIST_CTL = 0x268                // W1P bit0: wipe persisted state
+  val PERSIST_GSTATE = 0x26c             // RW bit0: persisted sched_enabled
+  val PERSIST_QUANTUM = 0x270            // RW persisted time-slice quantum
+  val PERSIST_STATUS = 0x274             // RO [7:0] valid slot mask
+  val PERSIST_WIPE_COUNT = 0x278         // RO explicit wipe events
+  val PERSIST_SLOT_BASE = 0x280          // eight slots, 40 bytes each
+  val PERSIST_SLOT_STRIDE = 40
+  val PERSIST_SLOT_WORDS = 10
+  val CQ_BASE_LO = 0x3c0                 // A2d completion-ring evidence mirrors
+  val CQ_BASE_HI = 0x3c4
+  val CQ_SIZE = 0x3c8
+  val CQ_ENTRY_SIZE = 0x3cc
+  val CQ_TAIL = 0x3d0
+  val CQ_COUNT = 0x3d4
+  val CQ_SEQ = 0x3d8
+  val CQ_FAULTS = 0x3dc
+  val CQ_STATUS = 0x3e0
+  val CQ_LAST_FAULT = 0x3e4
+  val CQ_LAST_RECORD = 0x3e8
+  val PERSIST_RESTORED = 0x3ec
+  val PERSIST_RESTORE_FAULTS = 0x3f0
+  val PERSIST_LAST_FAULT = 0x3f4
 }
 
 /** GPU firmware/front-end processor subsystem.
@@ -369,6 +395,33 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val bootLastFault = RegInit(0.U(32.W))
   val bootCount = RegInit(0.U(32.W))
 
+  // A2d persistent queue-state store. Unlike the evidence mirrors below, these
+  // registers are deliberately NOT cleared by MCU_CTL reset: they model a
+  // small MCU-surviving register region keyed by queue id (10 words per slot,
+  // eight slots) plus the global scheduler enabled/quantum state and an
+  // explicit wipe counter. Only chip reset initializes them to zero; explicit
+  // persist wipe clears every slot/global and increments the counter.
+  val persistSlots = RegInit(VecInit(Seq.fill(8 * 10)(0.U(32.W))))
+  val persistSchedEnabled = RegInit(false.B)
+  val persistQuantum = RegInit(0.U(32.W))
+  val persistWipeCount = RegInit(0.U(32.W))
+  // A2d completion-ring configuration/evidence mirrors (firmware-owned).
+  val a2dCqBaseLo = RegInit(0.U(32.W))
+  val a2dCqBaseHi = RegInit(0.U(32.W))
+  val a2dCqSize = RegInit(0.U(32.W))
+  val a2dCqEntrySize = RegInit(0.U(32.W))
+  val a2dCqTail = RegInit(0.U(32.W))
+  val a2dCqCount = RegInit(0.U(32.W))
+  val a2dCqSeq = RegInit(0.U(32.W))
+  val a2dCqFaults = RegInit(0.U(32.W))
+  val a2dCqStatus = RegInit(0.U(32.W))
+  val a2dCqLastFault = RegInit(0.U(32.W))
+  val a2dCqLastRecord = RegInit(0.U(32.W))
+  val a2dPersistRestored = RegInit(0.U(32.W))
+  val a2dPersistRestoreFaults = RegInit(0.U(32.W))
+  val a2dPersistLastFault = RegInit(0.U(32.W))
+  val a2dQdescSel = RegInit(0.U(4.W))
+
   // The host drives RAM_WE while the core is held in reset; the MCU owns the
   // RAM while running.  This wire is asserted by the host write decode below.
   val hostRamWe = WireDefault(false.B)
@@ -450,6 +503,17 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.host.addr < HostRegs.A2B_END.U(16.W)
   val hostA2cSel = io.host.addr >= HostRegs.A2C_BASE.U(16.W) &&
     io.host.addr < HostRegs.A2C_END.U(16.W)
+  val hostA2dSel = io.host.addr >= HostRegs.A2D_BASE.U(16.W) &&
+    io.host.addr < HostRegs.A2D_END.U(16.W)
+  val hostA2dWr = io.host.valid && io.host.write && hostA2dSel
+  val hostPersistWipePulse = hostA2dWr &&
+    io.host.addr === HostRegs.A2D_PERSIST_CTL.U(16.W) && io.host.wdata(0)
+  val a2dPersistValidMask = VecInit((0 until 8).map(i =>
+    persistSlots(i * McuMmio.PERSIST_SLOT_WORDS + 8)(31))).asUInt
+  val a2dSlotIdx = a2dQdescSel(2, 0)
+  def a2dSlotField(j: Int): UInt =
+    VecInit((0 until 8).map(i =>
+      persistSlots(i * McuMmio.PERSIST_SLOT_WORDS + j)))(a2dSlotIdx)
 
   val idleState = Mux(!fwIdle, 0.U(4.W),
     Mux(wakePending, 2.U(4.W), 1.U(4.W)))
@@ -597,6 +661,45 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     hostRdata := MuxLookup(io.host.addr, 0.U(32.W))(
       a2cPkt ++ a2cSlot0 ++ a2cSlot1 ++ a2cBoot)
   }
+  when(hostA2dSel) {
+    hostRdata := MuxLookup(io.host.addr, 0.U(32.W))(Seq(
+      HostRegs.A2D_PERSIST_CTL.U(16.W) -> 0.U(32.W),
+      HostRegs.A2D_PERSIST_VALID.U(16.W) ->
+        Cat(0.U(24.W), a2dPersistValidMask),
+      HostRegs.A2D_PERSIST_WIPE_COUNT.U(16.W) -> persistWipeCount,
+      HostRegs.A2D_QDESC_SEL.U(16.W) -> Cat(0.U(28.W), a2dQdescSel),
+      HostRegs.A2D_QDESC_META.U(16.W) -> a2dSlotField(8),
+      HostRegs.A2D_QDESC_BASE_LO.U(16.W) -> a2dSlotField(0),
+      HostRegs.A2D_QDESC_BASE_HI.U(16.W) -> a2dSlotField(1),
+      HostRegs.A2D_QDESC_SIZE.U(16.W) -> a2dSlotField(2),
+      HostRegs.A2D_QDESC_TAIL.U(16.W) -> a2dSlotField(3),
+      HostRegs.A2D_QDESC_FENCE_LO.U(16.W) -> a2dSlotField(4),
+      HostRegs.A2D_QDESC_FENCE_HI.U(16.W) -> a2dSlotField(5),
+      HostRegs.A2D_QDESC_SATP_LO.U(16.W) -> a2dSlotField(6),
+      HostRegs.A2D_QDESC_SATP_HI.U(16.W) -> a2dSlotField(7),
+      HostRegs.A2D_QDESC_AUX.U(16.W) -> a2dSlotField(9),
+      HostRegs.A2D_PERSIST_RESTORED.U(16.W) -> a2dPersistRestored,
+      HostRegs.A2D_PERSIST_RESTORE_FAULTS.U(16.W) ->
+        a2dPersistRestoreFaults,
+      HostRegs.A2D_PERSIST_LAST_FAULT.U(16.W) -> a2dPersistLastFault,
+      HostRegs.A2D_PERSIST_GSTATE.U(16.W) ->
+        Cat(0.U(31.W), persistSchedEnabled),
+      HostRegs.A2D_PERSIST_QUANTUM.U(16.W) -> persistQuantum,
+      HostRegs.A2D_RESERVED_0.U(16.W) -> 0.U(32.W),
+      HostRegs.A2D_CQ_BASE_LO.U(16.W) -> a2dCqBaseLo,
+      HostRegs.A2D_CQ_BASE_HI.U(16.W) -> a2dCqBaseHi,
+      HostRegs.A2D_CQ_SIZE.U(16.W) -> a2dCqSize,
+      HostRegs.A2D_CQ_ENTRY_SIZE.U(16.W) -> a2dCqEntrySize,
+      HostRegs.A2D_CQ_TAIL.U(16.W) -> a2dCqTail,
+      HostRegs.A2D_CQ_COUNT.U(16.W) -> a2dCqCount,
+      HostRegs.A2D_CQ_SEQ.U(16.W) -> a2dCqSeq,
+      HostRegs.A2D_CQ_FAULTS.U(16.W) -> a2dCqFaults,
+      HostRegs.A2D_CQ_STATUS.U(16.W) -> a2dCqStatus,
+      HostRegs.A2D_CQ_LAST_FAULT.U(16.W) -> a2dCqLastFault,
+      HostRegs.A2D_CQ_LAST_RECORD.U(16.W) -> a2dCqLastRecord,
+      HostRegs.A2D_RESERVED_1.U(16.W) -> 0.U(32.W)
+    ))
+  }
   io.host.rdata := hostRdata
   io.host.ready := true.B
 
@@ -670,6 +773,20 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
           a2bDoorbellInvalid := 0.U
           a2bDoorbellFaults := 0.U
           a2bDoorbellLast := 0.U
+          a2dCqBaseLo := 0.U
+          a2dCqBaseHi := 0.U
+          a2dCqSize := 0.U
+          a2dCqEntrySize := 0.U
+          a2dCqTail := 0.U
+          a2dCqCount := 0.U
+          a2dCqSeq := 0.U
+          a2dCqFaults := 0.U
+          a2dCqStatus := 0.U
+          a2dCqLastFault := 0.U
+          a2dCqLastRecord := 0.U
+          a2dPersistRestored := 0.U
+          a2dPersistRestoreFaults := 0.U
+          a2dPersistLastFault := 0.U
         }
         when(io.host.wdata(2)) { trapSeen := false.B }
         cpOwner := io.host.wdata(3)
@@ -714,6 +831,11 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       }
     }
   }
+  when(hostA2dWr) {
+    when(io.host.addr === HostRegs.A2D_QDESC_SEL.U(16.W)) {
+      a2dQdescSel := io.host.wdata(2, 0)
+    }
+  }
 
   // ----------------------------------------------------------- private SRAM
   // Four byte-lane memories: combinational read, masked (byte-strobed) write.
@@ -737,6 +859,10 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
 
   // ------------------------------------------------------------ MCU MMIO
   val mmioOff = memAddr(9, 0)
+  val fwPersistWipePulse = memValid && isMmio && (core.io.mem_wstrb =/= 0.U) &&
+    !core.io.mem_instr && mmioOff === McuMmio.PERSIST_CTL.U(10.W) &&
+    core.io.mem_wdata(0)
+  val persistWipePulse = hostPersistWipePulse || fwPersistWipePulse
   val cpSelStatus = io.cpStatus.rings(cpCtxSel)
   val anyCpBusy = io.cpStatus.rings.map(_.busy).reduce(_ || _)
   val iommuStatus = Cat(0.U(13.W), iommu.io.fault.pasid, iommu.io.fault.code,
@@ -901,7 +1027,34 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       bootSlotFlags(1), bootSlotVer(1), bootSlotLen(1), bootSlotAddr(1))(i) }
     ++ (0 until 8).map(i =>
       (McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_HASH + 4 * i).U(10.W) ->
-        bootSlotHash(8 + i))))
+        bootSlotHash(8 + i))
+    ++ (for (i <- 0 until 8; j <- 0 until McuMmio.PERSIST_SLOT_WORDS)
+      yield (McuMmio.PERSIST_SLOT_BASE +
+        i * McuMmio.PERSIST_SLOT_STRIDE + j * 4).U(10.W) ->
+        persistSlots(i * McuMmio.PERSIST_SLOT_WORDS + j))
+    ++ Seq(
+      McuMmio.PERSIST_CTL.U(10.W) -> 0.U(32.W),
+      McuMmio.PERSIST_GSTATE.U(10.W) ->
+        Cat(0.U(31.W), persistSchedEnabled),
+      McuMmio.PERSIST_QUANTUM.U(10.W) -> persistQuantum,
+      McuMmio.PERSIST_STATUS.U(10.W) ->
+        Cat(0.U(24.W), a2dPersistValidMask),
+      McuMmio.PERSIST_WIPE_COUNT.U(10.W) -> persistWipeCount,
+      McuMmio.CQ_BASE_LO.U(10.W) -> a2dCqBaseLo,
+      McuMmio.CQ_BASE_HI.U(10.W) -> a2dCqBaseHi,
+      McuMmio.CQ_SIZE.U(10.W) -> a2dCqSize,
+      McuMmio.CQ_ENTRY_SIZE.U(10.W) -> a2dCqEntrySize,
+      McuMmio.CQ_TAIL.U(10.W) -> a2dCqTail,
+      McuMmio.CQ_COUNT.U(10.W) -> a2dCqCount,
+      McuMmio.CQ_SEQ.U(10.W) -> a2dCqSeq,
+      McuMmio.CQ_FAULTS.U(10.W) -> a2dCqFaults,
+      McuMmio.CQ_STATUS.U(10.W) -> a2dCqStatus,
+      McuMmio.CQ_LAST_FAULT.U(10.W) -> a2dCqLastFault,
+      McuMmio.CQ_LAST_RECORD.U(10.W) -> a2dCqLastRecord,
+      McuMmio.PERSIST_RESTORED.U(10.W) -> a2dPersistRestored,
+      McuMmio.PERSIST_RESTORE_FAULTS.U(10.W) ->
+        a2dPersistRestoreFaults,
+      McuMmio.PERSIST_LAST_FAULT.U(10.W) -> a2dPersistLastFault)))
 
   when(memValid && isMmio && (core.io.mem_wstrb =/= 0.U) && !core.io.mem_instr) {
     switch(mmioOff) {
@@ -1131,6 +1284,27 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       is((McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_VERSION).U(10.W)) { bootSlotVer(1) := core.io.mem_wdata }
       is((McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_LEN).U(10.W)) { bootSlotLen(1) := core.io.mem_wdata }
       is((McuMmio.BOOT_SLOT1 + McuMmio.BOOT_SLOT_ADDR).U(10.W)) { bootSlotAddr(1) := core.io.mem_wdata }
+      is(McuMmio.PERSIST_GSTATE.U(10.W)) { persistSchedEnabled := core.io.mem_wdata(0) }
+      is(McuMmio.PERSIST_QUANTUM.U(10.W)) { persistQuantum := core.io.mem_wdata }
+      is(McuMmio.CQ_BASE_LO.U(10.W)) { a2dCqBaseLo := core.io.mem_wdata }
+      is(McuMmio.CQ_BASE_HI.U(10.W)) { a2dCqBaseHi := core.io.mem_wdata }
+      is(McuMmio.CQ_SIZE.U(10.W)) { a2dCqSize := core.io.mem_wdata }
+      is(McuMmio.CQ_ENTRY_SIZE.U(10.W)) { a2dCqEntrySize := core.io.mem_wdata }
+      is(McuMmio.CQ_TAIL.U(10.W)) { a2dCqTail := core.io.mem_wdata }
+      is(McuMmio.CQ_COUNT.U(10.W)) { a2dCqCount := core.io.mem_wdata }
+      is(McuMmio.CQ_SEQ.U(10.W)) { a2dCqSeq := core.io.mem_wdata }
+      is(McuMmio.CQ_FAULTS.U(10.W)) { a2dCqFaults := core.io.mem_wdata }
+      is(McuMmio.CQ_STATUS.U(10.W)) { a2dCqStatus := core.io.mem_wdata }
+      is(McuMmio.CQ_LAST_FAULT.U(10.W)) { a2dCqLastFault := core.io.mem_wdata }
+      is(McuMmio.CQ_LAST_RECORD.U(10.W)) { a2dCqLastRecord := core.io.mem_wdata }
+      is(McuMmio.PERSIST_RESTORED.U(10.W)) { a2dPersistRestored := core.io.mem_wdata }
+      is(McuMmio.PERSIST_RESTORE_FAULTS.U(10.W)) {
+        a2dPersistRestoreFaults := core.io.mem_wdata
+      }
+      is(McuMmio.PERSIST_LAST_FAULT.U(10.W)) {
+        a2dPersistLastFault := core.io.mem_wdata
+      }
+      is(McuMmio.PERSIST_CTL.U(10.W)) { /* W1P wipe handled below */ }
     }
     for (i <- 0 until 8) {
       when(mmioOff === (McuMmio.BOOT_SLOT0 + McuMmio.BOOT_SLOT_HASH + 4 * i).U(10.W)) {
@@ -1140,6 +1314,23 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
         bootSlotHash(8 + i) := core.io.mem_wdata
       }
     }
+    for (i <- 0 until 8; j <- 0 until McuMmio.PERSIST_SLOT_WORDS) {
+      when(mmioOff === (McuMmio.PERSIST_SLOT_BASE +
+          i * McuMmio.PERSIST_SLOT_STRIDE + j * 4).U(10.W)) {
+        persistSlots(i * McuMmio.PERSIST_SLOT_WORDS + j) := core.io.mem_wdata
+      }
+    }
+  }
+  // Explicit persist wipe (firmware PERSIST_CTL W1P or host A2D W1P) clears
+  // every slot and the global scheduler state, and is counted. It wins over
+  // same-cycle writes so a wipe can never leave a partially valid slot.
+  when(persistWipePulse) {
+    for (i <- 0 until 8 * McuMmio.PERSIST_SLOT_WORDS) {
+      persistSlots(i) := 0.U
+    }
+    persistSchedEnabled := false.B
+    persistQuantum := 0.U
+    persistWipeCount := persistWipeCount + 1.U
   }
 
   // ------------------------------------------ A2b host doorbell latch and tick

@@ -679,7 +679,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l2FlushDone = l2.map(_.io.flushDone).getOrElse(false.B)
 
   // MCU host windows: the original 16-register aperture at 0x02c0..0x02ff
-  // plus the G7.4 idle/IRQ evidence window at 0x1520..0x155b. Host traffic is
+  // plus the A2/A1c/A2b/A2c/A2d evidence windows. Host traffic is
   // gated into the MCU here; the top's CSR switch never sees these addresses.
   val mcuSel = (io.host.addr >= HostRegs.MCU_BASE.U(16.W) &&
     io.host.addr < HostRegs.MCU_END.U(16.W)) ||
@@ -692,7 +692,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     (io.host.addr >= HostRegs.A2B_BASE.U(16.W) &&
       io.host.addr < HostRegs.A2B_END.U(16.W)) ||
     (io.host.addr >= HostRegs.A2C_BASE.U(16.W) &&
-      io.host.addr < HostRegs.A2C_END.U(16.W))
+      io.host.addr < HostRegs.A2C_END.U(16.W)) ||
+    (io.host.addr >= HostRegs.A2D_BASE.U(16.W) &&
+      io.host.addr < HostRegs.A2D_END.U(16.W))
   mcu.io.host.valid := io.host.valid && mcuSel
   mcu.io.host.write := io.host.write
   mcu.io.host.addr := io.host.addr
