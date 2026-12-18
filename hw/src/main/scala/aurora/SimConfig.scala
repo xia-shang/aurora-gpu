@@ -57,6 +57,13 @@ object SimConfig {
     // direct cycle/stall comparison; the checked-in default is two slots.
     val simLsuSlots = sys.env.get("AURORA_LSU_SLOTS").map(_.toInt)
       .getOrElse(if (simWide) 4 else 2)
+    // Opt-in shared GPU MMU/TLB hierarchy (docs/mmu-integration.md §8). It
+    // needs CU translation, so enabling it also turns `useMmu` on; the default
+    // fast build stays byte-for-byte the per-engine physical path.
+    val simSharedMmu = sys.env.get("AURORA_SHARED_MMU")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simUseMmu = simSharedMmu || sys.env.get("AURORA_USE_MMU")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // The synthesis default is 2 CUs x 4 warps in one 2-CU shader cluster;
     // the fast simulation model is pinned to one CU so the Verilator C++
     // stays inside the host budget. The wide simulation profile changes all
@@ -66,6 +73,7 @@ object SimConfig {
       useMMA = simMma, gto = simGto,
       useL2 = simL2, l2Ways = simL2Ways, l2Slices = simL2Slices,
       l2Pipe = simL2Pipe, l2PipeDepth = simL2PipeDepth,
-      lsuSlots = simLsuSlots)
+      lsuSlots = simLsuSlots, useMmu = simUseMmu,
+      sharedMmu = simSharedMmu)
   }
 }

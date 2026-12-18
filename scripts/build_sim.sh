@@ -86,6 +86,11 @@ done
 # SimConfig) with separate RTL/block/object directories. Keep the default
 # build byte-for-byte what every other test expects (build/obj_dir/aurora_sim).
 WIDE_SIM=0
+SHARED_MMU=0
+case "${AURORA_SHARED_MMU:-0}" in
+  1|true|TRUE|yes|YES) SHARED_MMU=1; export AURORA_SHARED_MMU=1 ;;
+  *) SHARED_MMU=0 ;;
+esac
 case "${AURORA_WIDE_SIM:-0}" in
   1|true|TRUE|yes|YES) WIDE_SIM=1; export AURORA_WIDE_SIM=1 ;;
   *) WIDE_SIM=0 ;;
@@ -99,7 +104,19 @@ if [[ "$WIDE_SIM" == 1 && "$MMA_SIM" == 1 ]]; then
   exit 2
 fi
 
-if [[ "$WIDE_SIM" == 1 ]]; then
+if [[ "$SHARED_MMU" == 1 && "$WIDE_SIM" == 1 ]]; then
+  echo "build_sim.sh: AURORA_SHARED_MMU and AURORA_WIDE_SIM are separate opt-in builds; set only one" >&2
+  exit 2
+fi
+if [[ "$SHARED_MMU" == 1 ]]; then
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
+  JOBS="${JOBS:-2}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared}"
+elif [[ "$WIDE_SIM" == 1 ]]; then
   RTL_DIR="${AURORA_RTL_DIR:-build/rtl-wide}"
   OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_wide}"
   SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
@@ -187,7 +204,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] wide=$WIDE_SIM mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2

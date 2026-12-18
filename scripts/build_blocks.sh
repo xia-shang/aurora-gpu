@@ -140,6 +140,7 @@ CP_SOURCES=(
   "$SCALA/CommandProcessor.scala"
   "$SCALA/DrawEngine.scala"
   "$SCALA/MMU.scala"
+  "$SCALA/SharedMmu.scala"
 )
 ROP_SOURCES=(
   "${COMMON_SOURCES[@]}"
@@ -163,6 +164,7 @@ CU_SOURCES=(
   "$SCALA/Atomic.scala"
   "$SCALA/ISA.scala"
   "$SCALA/MMU.scala"
+  "$SCALA/SharedMmu.scala"
 )
 
 block_output() {
