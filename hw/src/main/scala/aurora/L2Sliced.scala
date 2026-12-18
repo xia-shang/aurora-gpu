@@ -50,7 +50,8 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
   val io = IO(new L2IO(c))
 
   val slices = c.l2Slices
-  require(slices == 2 || slices == 4, "L2Sliced requires l2Slices of 2 or 4")
+  require(slices >= 2 && slices <= 16 && (slices & (slices - 1)) == 0,
+    "L2Sliced requires a power-of-two l2Slices in 2..16")
   val lineBytes = c.dataBits / 8
   val ways = c.l2Ways
   val offBits = log2Ceil(lineBytes)
@@ -98,6 +99,7 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
     core.io.invalidate := io.invalidate
     core.io.perfClear := io.perfClear
     core.io.eccClearFault := io.eccClearFault
+    core.io.qosEnable := io.qosEnable
 
     // Host-coherence aperture and ECC injection are per line, hence per slice.
     core.io.coh.valid := io.coh.valid && (sliceOf(io.coh.addr) === i.U)
@@ -124,9 +126,11 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
   // With l2Pipe off the external port is single-outstanding: the wrapper
   // forwards one slice transaction at a time and routes the response back to
   // the same slice. With l2Pipe on the wrapper accepts pipelined requests from
-  // different slices (round-robin) and tags each external request with
-  // {slice[1:0], core_tag[1:0]} in the 4-bit memory id; responses are routed
-  // back by the id so slices overlap their external latency.
+  // different slices (round-robin) and allocates a unique 4-bit external
+  // transaction id from a 16-entry wrapper table; the table records the slice
+  // and the slice's own core tag so up to 16 external transactions can be in
+  // flight across 2/4/8/16 slices and out-of-order responses route back to the
+  // right slice and core slot.
   val memBusy = RegInit(false.B)
   val memOwner = RegInit(0.U(sliceBits.W))
   val memReqVec = VecInit(cores.map(_.io.mem.req.valid))
@@ -148,42 +152,179 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
       else !pipeReqOrder.asUInt(i - 1, 0).orR
     when(pipeReqOrder(i) && first) { pipeSel := idx }
   }
-  val arbSel = if (c.l2Pipe) pipeSel else memSel
-  io.mem.req.valid := (if (c.l2Pipe) memAny else (!memBusy && memAny))
+
+  // Bounded FR-FCFS-like external-port scheduler (A3b opt-in via
+  // `io.qosEnable`/`L2_QOS_CTL`). Candidates are the per-slice external
+  // request heads; the policy prefers (1) an open-row hit (row = 1 KiB
+  // address bits above the byte offset), (2) priority class atomic > read
+  // (fill) > write (writeback/write-through), (3) oldest waiting slice age,
+  // then (4) the round-robin pointer. Same-line and atomic ordering is
+  // preserved inside each slice (all lines of one address hash to one slice)
+  // and the wrapper never splits a slice's request stream; flush/fence drains
+  // still wait for every slice.
+  val qosActive = if (c.l2Pipe) io.qosEnable else false.B
+  val rowOffset = 10
+  val rowBits = c.addrBits - rowOffset
+  def rowOf(a: UInt): UInt = a(c.addrBits - 1, rowOffset)
+  val rowValid = RegInit(false.B)
+  val openRow = RegInit(0.U(rowBits.W))
+  val waitAge = RegInit(VecInit(Seq.fill(slices)(0.U(8.W))))
+  val memReqBitsVec = VecInit(cores.map(_.io.mem.req.bits))
+  val rowHitVec = VecInit(Seq.tabulate(slices) { i =>
+    rowValid && rowOf(memReqBitsVec(i).addr) === openRow
+  })
+  val prioVec = VecInit(Seq.tabulate(slices) { i =>
+    val b = memReqBitsVec(i)
+    Mux(b.atomic, 3.U(2.W), Mux(b.write, 1.U(2.W), 2.U(2.W)))
+  })
+  val rrRankVec = VecInit(Seq.tabulate(slices) { i =>
+    val diff = (i.U(sliceBits.W) - rr)(sliceBits - 1, 0)
+    diff
+  })
+  // Build the priority chain as immutable Scala expressions (a mutable Wire
+  // chain would close a combinational loop through Chisel last-connect).
+  var bestIdx = rr
+  var bestValid = false.B
+  var bestHit = false.B
+  var bestPrio = 0.U(2.W)
+  var bestAge = 0.U(8.W)
+  var bestRank = 0.U(sliceBits.W)
+  for (i <- 0 until slices) {
+    val v = memReqVec(i)
+    val h = rowHitVec(i)
+    val p = prioVec(i)
+    val a = waitAge(i)
+    val rk = rrRankVec(i)
+    val better = v && (!bestValid ||
+      (h && !bestHit) ||
+      (h === bestHit && (p > bestPrio ||
+        (p === bestPrio && (a > bestAge ||
+          (a === bestAge && rk < bestRank))))))
+    bestIdx = Mux(better, i.U(sliceBits.W), bestIdx)
+    bestValid = bestValid || v
+    bestHit = Mux(better, h, bestHit)
+    bestPrio = Mux(better, p, bestPrio)
+    bestAge = Mux(better, a, bestAge)
+    bestRank = Mux(better, rk, bestRank)
+  }
+  val qosPick = bestIdx
+  val arbSel = if (c.l2Pipe) Mux(io.qosEnable, qosPick, pipeSel)
+    else memSel
+
+  // Wrapper-level 4-bit external-id table for the pipelined port. The core
+  // tag has at most 2 bits (pipe depth 2/4) and we keep 4 bits for clarity;
+  // the external memory id is allocated from the 16 unique slots.
+  val extIdEntries = 16
+  val extIdBits = 4
+  val extValid = RegInit(VecInit(Seq.fill(extIdEntries)(false.B)))
+  val extSlice = RegInit(VecInit(Seq.fill(extIdEntries)(0.U(sliceBits.W))))
+  val extCoreId = RegInit(VecInit(Seq.fill(extIdEntries)(0.U(4.W))))
+  val freeExtVec = VecInit(extValid.map(!_))
+  val freeExtAny = freeExtVec.asUInt.orR
+  val allocExtId = PriorityEncoder(freeExtVec).pad(extIdBits)
+
+  io.mem.req.valid := (if (c.l2Pipe) memAny && freeExtAny
+    else !memBusy && memAny)
   val selBits = VecInit(cores.map(_.io.mem.req.bits))(arbSel)
   val pipeBits = WireDefault(0.U.asTypeOf(new AuroraMemReq(c)))
   pipeBits := selBits
-  pipeBits.id := Cat(arbSel.pad(2), selBits.id(1, 0))
+  pipeBits.id := allocExtId
   io.mem.req.bits := (if (c.l2Pipe) pipeBits else selBits)
 
-  val respOwnerBits = io.mem.resp.bits.id(3, 2)
-  val respCoreBits = Cat(0.U(2.W), io.mem.resp.bits.id(1, 0))
   for (i <- 0 until slices) {
     val core = cores(i)
     core.io.mem.req.ready := (if (c.l2Pipe)
-      (arbSel === i.U) && io.mem.req.ready
+      freeExtAny && (arbSel === i.U) && io.mem.req.ready
     else !memBusy && (arbSel === i.U) && io.mem.req.ready)
-    core.io.mem.resp.valid := (if (c.l2Pipe)
-      io.mem.resp.valid && (respOwnerBits === i.U)
-    else io.mem.resp.valid && (memOwner === i.U))
     core.io.mem.resp.bits := io.mem.resp.bits
-    if (c.l2Pipe) { core.io.mem.resp.bits.id := respCoreBits }
+    if (c.l2Pipe) {
+      val respId = io.mem.resp.bits.id
+      val respHit = extValid(respId) && (extSlice(respId) === i.U)
+      core.io.mem.resp.valid := io.mem.resp.valid && respHit
+      core.io.mem.resp.bits.id := extCoreId(respId)
+    } else {
+      core.io.mem.resp.valid := io.mem.resp.valid && (memOwner === i.U)
+    }
   }
-  val respReadyVec = VecInit(Seq.tabulate(4) { i =>
+  val respReadyVec = VecInit(Seq.tabulate(16) { i =>
     if (i < slices) cores(i).io.mem.resp.ready else false.B
   })
-  io.mem.resp.ready := (if (c.l2Pipe) respReadyVec(respOwnerBits)
-    else VecInit(cores.map(_.io.mem.resp.ready))(memOwner))
-  when(io.mem.req.valid && io.mem.req.ready) {
+  val respId = io.mem.resp.bits.id
+  val respEntryValid = extValid(respId)
+  val respSlice = extSlice(respId)
+  io.mem.resp.ready := (if (c.l2Pipe)
+    !respEntryValid || respReadyVec(respSlice.pad(extIdBits))
+  else respReadyVec(memOwner.pad(extIdBits)))
+  val reqFire = io.mem.req.valid && io.mem.req.ready
+  val respFire = io.mem.resp.valid && io.mem.resp.ready
+  when(reqFire) {
     if (c.l2Pipe) {
       rr := Mux(arbSel === (slices - 1).U, 0.U, arbSel + 1.U)
+      extValid(allocExtId) := true.B
+      extSlice(allocExtId) := arbSel
+      extCoreId(allocExtId) := selBits.id
     } else {
       memBusy := true.B
       memOwner := memSel
     }
   }
-  when(io.mem.resp.valid && io.mem.resp.ready) {
-    if (!c.l2Pipe) { memBusy := false.B }
+  if (c.l2Pipe) {
+    when(respFire && respEntryValid) {
+      extValid(respId) := false.B
+    }
+  } else {
+    when(respFire) { memBusy := false.B }
+  }
+
+  // Scheduler state/counters: open-row tracking, per-slice wait age and
+  // FR-FCFS pick evidence (cleared by PERF_CTL.clear).
+  val qosGrants = RegInit(0.U(32.W))
+  val qosRowHits = RegInit(0.U(32.W))
+  val qosRowMisses = RegInit(0.U(32.W))
+  val qosReadPicks = RegInit(0.U(32.W))
+  val qosWritePicks = RegInit(0.U(32.W))
+  val qosAtomicPicks = RegInit(0.U(32.W))
+  val qosAgePicks = RegInit(0.U(32.W))
+  val grantedVec = VecInit(Seq.tabulate(slices)(i =>
+    reqFire && (arbSel === i.U)))
+  for (i <- 0 until slices) {
+    when(!memReqVec(i) || grantedVec(i)) {
+      waitAge(i) := 0.U
+    }.elsewhen(waitAge(i) =/= 255.U) {
+      waitAge(i) := waitAge(i) + 1.U
+    }
+  }
+  when(reqFire) {
+    rowValid := true.B
+    openRow := rowOf(memReqBitsVec(arbSel).addr)
+  }
+  val selRowHit = rowHitVec(arbSel)
+  val selPrio = prioVec(arbSel)
+  val selAge = waitAge(arbSel)
+  val ageDecided = qosActive && reqFire &&
+    VecInit(Seq.tabulate(slices) { j =>
+      memReqVec(j) && (j.U(sliceBits.W) =/= arbSel) &&
+        (rowHitVec(j) === selRowHit) && (prioVec(j) === selPrio) &&
+        (waitAge(j) < selAge)
+    }).asUInt.orR
+  when(io.perfClear) {
+    qosGrants := 0.U
+    qosRowHits := 0.U
+    qosRowMisses := 0.U
+    qosReadPicks := 0.U
+    qosWritePicks := 0.U
+    qosAtomicPicks := 0.U
+    qosAgePicks := 0.U
+  }.otherwise {
+    when(qosActive && reqFire) {
+      qosGrants := qosGrants + 1.U
+      when(selRowHit) { qosRowHits := qosRowHits + 1.U }
+        .otherwise { qosRowMisses := qosRowMisses + 1.U }
+      when(selPrio === 3.U) { qosAtomicPicks := qosAtomicPicks + 1.U }
+        .elsewhen(selPrio === 2.U) { qosReadPicks := qosReadPicks + 1.U }
+        .otherwise { qosWritePicks := qosWritePicks + 1.U }
+      when(ageDecided) { qosAgePicks := qosAgePicks + 1.U }
+    }
   }
 
   // Wrapper-level external pipeline counters (peak/busy/inflight).
@@ -260,7 +401,7 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
   io.stats.hitUnderMiss := sumField(_.hitUnderMiss)
   io.stats.eccCorrected := sumField(_.eccCorrected)
   io.stats.eccUncorrected := sumField(_.eccUncorrected)
-  io.stats.banks := 0.U(32.W)
+  io.stats.banks := (if (c.l2Banked) 2 else 0).U(32.W)
   io.stats.sectorBytes := 32.U(32.W)
   io.stats.sectorWritebacks := sumField(_.sectorWritebacks)
   io.stats.sectorPartialWrites := sumField(_.sectorPartialWrites)
@@ -289,7 +430,17 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
   io.stats.depthStalls := sumField(_.depthStalls)
 
   io.stats.slices := slices.U(32.W)
-  for (i <- 0 until 4) {
+  io.stats.qosEnabled := (if (c.l2Pipe) Cat(0.U(31.W), io.qosEnable) else 0.U(32.W))
+  io.stats.qosGrants := qosGrants
+  io.stats.qosRowHits := qosRowHits
+  io.stats.qosRowMisses := qosRowMisses
+  io.stats.qosReadPicks := qosReadPicks
+  io.stats.qosWritePicks := qosWritePicks
+  io.stats.qosAtomicPicks := qosAtomicPicks
+  io.stats.qosAgePicks := qosAgePicks
+  io.stats.bankParallelCycles := sumField(_.bankParallelCycles)
+  io.stats.bankConflictCycles := sumField(_.bankConflictCycles)
+  for (i <- 0 until 16) {
     if (i < slices) {
       val s = cores(i).io.stats
       io.stats.sliceRequests(i) := s.requests

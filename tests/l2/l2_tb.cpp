@@ -36,6 +36,21 @@ static void check(bool ok, const char *what) {
   if (!ok) failures++;
 }
 
+#define SLICE16(field) std::array<uint32_t, 16>{ \
+  dut->io_stats_##field##_0, dut->io_stats_##field##_1, \
+  dut->io_stats_##field##_2, dut->io_stats_##field##_3, \
+  dut->io_stats_##field##_4, dut->io_stats_##field##_5, \
+  dut->io_stats_##field##_6, dut->io_stats_##field##_7, \
+  dut->io_stats_##field##_8, dut->io_stats_##field##_9, \
+  dut->io_stats_##field##_10, dut->io_stats_##field##_11, \
+  dut->io_stats_##field##_12, dut->io_stats_##field##_13, \
+  dut->io_stats_##field##_14, dut->io_stats_##field##_15 }
+static uint32_t sum16(const std::array<uint32_t, 16> &v) {
+  uint32_t t = 0;
+  for (uint32_t x : v) t += x;
+  return t;
+}
+
 // ---------------------------------------------------------------- memory model
 static constexpr uint64_t MEM_BYTES = 1ull << 20;
 static std::map<uint64_t, std::array<uint32_t, 16>> mem;
@@ -134,8 +149,12 @@ struct MemPending {
 static constexpr int MEM_LATENCY = 4;
 static constexpr size_t MEM_MAX_OUTSTANDING = 32;
 static int memLatency = MEM_LATENCY;
+static int memRowPenalty = 0;
+static bool memRowValid = false;
+static uint64_t memOpenRow = 0;
 static bool memOoo = false;
 static std::deque<MemPending> memPend;
+static void resetMemRow() { memRowValid = false; memOpenRow = 0; }
 static int memRespIdx = -1;
 
 static int latencyFor(uint32_t id) {
@@ -189,7 +208,14 @@ static void onMemRequest() {
     }
     p.data = lineOf(addr);
   }
-  p.timer = latencyFor(p.id);
+  int extra = 0;
+  if (memRowPenalty > 0) {
+    const uint64_t row = addr >> 10;  // 1 KiB open row
+    extra = (memRowValid && row == memOpenRow) ? 0 : memRowPenalty;
+    memRowValid = true;
+    memOpenRow = row;
+  }
+  p.timer = latencyFor(p.id) + extra;
   memPend.push_back(p);
 }
 
@@ -206,6 +232,7 @@ static bool eccInjectDouble = false;
 static uint64_t eccInjectAddr = 0;
 static uint32_t eccInjectBit = 0;
 static bool eccClearPulse = false;
+static bool qosEnable = false;
 
 static void driveInputs() {
   dut->io_perfClear = perfClearPulse ? 1 : 0;
@@ -218,6 +245,7 @@ static void driveInputs() {
   dut->io_eccInject_addr = eccInjectAddr;
   dut->io_eccInject_bit = eccInjectBit;
   dut->io_eccClearFault = eccClearPulse ? 1 : 0;
+  dut->io_qosEnable = qosEnable ? 1 : 0;
 
   dut->io_in_req_valid = inQ.empty() ? 0 : 1;
   if (!inQ.empty()) {
@@ -391,8 +419,14 @@ static bool cohWriteLine(uint64_t addr,
 // ----------------------------------------------------------------------- main
 int main(int argc, char **argv) {
   bool forceA3b = false;
-  for (int i = 1; i < argc; i++)
+  bool runRandom = false;
+  for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--a3b") == 0) forceA3b = true;
+    if (std::strcmp(argv[i], "--random") == 0) runRandom = true;
+  }
+  if (const char *rp = std::getenv("L2_TB_ROW_PENALTY")) {
+    memRowPenalty = std::max(0, std::atoi(rp));
+  }
   Verilated::commandArgs(argc, argv);
   dut = new VL2;
   resetDut();
@@ -406,18 +440,19 @@ int main(int argc, char **argv) {
   check(dut->io_stats_sectorBytes == 32,
         "geometry: 32-byte sectors (two per 64-byte line)");
   check(dut->io_stats_eccCorrected == 0 && dut->io_stats_eccUncorrected == 0 &&
-        dut->io_stats_eccFault == 0 && dut->io_stats_banks == 0,
-        "ECC/sector fault counters start clear; banks stays a zero stub");
+        dut->io_stats_eccFault == 0,
+        "ECC/sector fault counters start clear");
   const uint32_t nSlices = dut->io_stats_slices;
-  check(nSlices == 1 || nSlices == 2 || nSlices == 4,
-        "slices: configured slice count is 1, 2 or 4");
+  check(nSlices == 1 || nSlices == 2 || nSlices == 4 ||
+        nSlices == 8 || nSlices == 16,
+        "slices: configured slice count is 1, 2, 4, 8 or 16");
   const bool pipe = dut->io_stats_pipeEnabled != 0;
   const uint32_t pipeDepth = dut->io_stats_pipeDepth;
   check(pipe ? (pipeDepth == 2 || pipeDepth == 4) : pipeDepth == 1,
         "A3b: pipe depth is 1 when serial and 2/4 when pipelined");
-  const uint32_t sliceReqStart =
-      dut->io_stats_sliceRequests_0 + dut->io_stats_sliceRequests_1 +
-      dut->io_stats_sliceRequests_2 + dut->io_stats_sliceRequests_3;
+  check(dut->io_stats_banks == 0 || (dut->io_stats_banks == 2 && pipe),
+        "L2_BANKS reports 0 (single-port) or 2 (banked pipe build)");
+  const uint32_t sliceReqStart = sum16(SLICE16(sliceRequests));
   check(sliceReqStart == 0, "slices: per-slice counters start clear");
 
   // ---- associativity: four lines, all in set 0 ---------------------------
@@ -712,12 +747,12 @@ int main(int argc, char **argv) {
         "merged misses return the same line");
 
   // ---- hit under miss ----------------------------------------------------
-  // Y and Z have the same slice bits (same low line-index bits above the
-  // offset), so they live in the same slice for 1, 2 and 4 slices. Y is
-  // pre-cached; the long-latency fill of Z is then outstanding when Y hits.
+  // Y and Z have the same low four line-index bits, so they live in the same
+  // slice for 1, 2, 4, 8 and 16 slices. Y is pre-cached; the long-latency
+  // fill of Z is then outstanding when Y hits.
   newPhase();
-  const uint64_t Y = 0x340;  // same slice as Z when slices = 2 or 4
-  const uint64_t Z = 0x240;  // set 9
+  const uint64_t Y = 0x340;  // line 13 (low four line bits 0xd)
+  const uint64_t Z = 0x740;  // line 29 (low four line bits 0xd)
   initLine(Y, 0x3800);
   initLine(Z, 0x3000);
   const uint32_t ypre = sendRead(Y);
@@ -959,8 +994,10 @@ int main(int argc, char **argv) {
       (unsigned long long)burstCycles, pMax, pBusy, pResp, pCount,
       dut->io_stats_conflictStalls, dut->io_stats_depthStalls);
   if (pipe) {
-    const uint32_t expectMax =
-        std::min<uint32_t>(pipeDepth * nSlices, (uint32_t)burstN);
+    // The wrapper external-id table has 16 unique 4-bit ids, so total
+    // in-flight external transactions are bounded by min(slices*depth, 16).
+    const uint32_t expectMax = std::min<uint32_t>(
+        std::min<uint32_t>(pipeDepth * nSlices, 16u), (uint32_t)burstN);
     check(pMax >= expectMax,
           "A3b pipelined burst reaches the expected external depth");
     check(pBusy > 0 && pResp >= pCount * 10u,
@@ -1001,51 +1038,345 @@ int main(int argc, char **argv) {
     memOoo = false;
     memLatency = MEM_LATENCY;
   }
+  // ---- banked slice storage: even/odd bank overlap ----------------------
+  if (dut->io_stats_banks == 2) {
+    newPhase();
+    const uint64_t B0 = 0x200000ull;  // slice 0, even set bank
+    const uint64_t B1 = B0 + (uint64_t)nSlices * 64ull;  // same slice, odd bank
+    const uint64_t B1b = B0 + 3ull * (uint64_t)nSlices * 64ull;
+    initLine(B0, 0x8800);
+    initLine(B1, 0x8900);
+    initLine(B1b, 0x8a00);
+    const uint32_t bwarm = sendRead(B1);
+    const uint32_t bwarm2 = sendRead(B1b);
+    check(waitFor({bwarm, bwarm2}), "banked: warm bank-1 lines");
+    newPhase();
+    const uint32_t par0 = dut->io_stats_bankParallelCycles;
+    memLatency = 24;
+    std::vector<uint32_t> bids;
+    bids.push_back(sendRead(B0));  // slow fill in the other bank
+    for (int i = 0; i < 13; i++) {
+      std::array<uint32_t, 16> w{};
+      w[0] = 0x100u + (uint32_t)i;
+      bids.push_back(sendWrite((i & 1) ? B1b : B1, w, 0xfull));
+    }
+    check(waitFor(bids, 60000), "banked: fill overlaps opposite-bank slot actions");
+    check(dut->io_stats_bankParallelCycles > par0,
+          "banked: both state/data banks did work in the same cycle");
+    std::printf("banked: parallel=%u conflict=%u\n",
+                dut->io_stats_bankParallelCycles - par0,
+                dut->io_stats_bankConflictCycles);
+    memLatency = MEM_LATENCY;
+  }
+  // ---- A3b QoS/FR-FCFS scheduler (multi-slice pipe wrapper) -------------
+  if (nSlices > 1 && pipe) {
+    clearPerf();
+    newPhase();
+    qosEnable = true;
+    memLatency = 16;
+    const uint64_t QORD = 0x70000ull;
+    initLine(QORD, 0x9200);
+    std::array<uint32_t, 16> qline{};
+    for (int i = 0; i < 16; i++) qline[i] = 0x77000000u + (uint32_t)i;
+    std::vector<uint32_t> qids;
+    qids.push_back(sendRead(QORD + 4));
+    qids.push_back(sendWrite(QORD, qline, ~0ull));
+    qids.push_back(sendRead(QORD + 60));
+    qids.push_back(sendAtomic(QORD + 4, 0, 0x40));
+    qids.push_back(sendRead(QORD + 4));
+    check(waitFor(qids, 40000), "qos: same-line mixed ops complete");
+    check(resp[qids[1]].data == qline &&
+          resp[qids[2]].data[15] == qline[15] &&
+          resp[qids[4]].data[1] == qline[1] + 0x40u,
+          "qos: same-line read/write/atomic ordering preserved");
+    check(dut->io_stats_qosEnabled == 1, "qos: enabled readback");
+    clearPerf();
+    newPhase();
+    const int qN = 15;
+    uint64_t qaddr[qN];
+    uint32_t qburst[qN];
+    for (int i = 0; i < qN; i++) {
+      qaddr[i] = 0x80000ull + (uint64_t)(i / 4) * 0x400ull +
+                 (uint64_t)(i % 4) * 64ull;
+      initLine(qaddr[i], 0x9100u + (uint32_t)i * 0x100u);
+      qburst[i] = sendRead(qaddr[i] + 4);
+    }
+    check(waitFor(std::vector<uint32_t>(qburst, qburst + qN), 20000),
+          "qos: multi-row burst completes");
+    bool qok = true;
+    for (int i = 0; i < qN; i++) {
+      const uint32_t want = 0x9100u + (uint32_t)i * 0x100u + 1u;
+      if (!resp[qburst[i]].got || resp[qburst[i]].data[1] != want) qok = false;
+    }
+    check(qok, "qos: burst data correct");
+    const uint32_t qg = dut->io_stats_qosGrants;
+    const uint32_t qrh = dut->io_stats_qosRowHits;
+    const uint32_t qrm = dut->io_stats_qosRowMisses;
+    const uint32_t qrp = dut->io_stats_qosReadPicks;
+    const uint32_t qwp = dut->io_stats_qosWritePicks;
+    const uint32_t qap = dut->io_stats_qosAtomicPicks;
+    const uint32_t qage = dut->io_stats_qosAgePicks;
+    check(qg >= (uint32_t)qN && qrh + qrm == qg &&
+          qrp + qwp + qap == qg && qage <= qg,
+          "qos: grant/row/class/age counters consistent");
+    std::printf("qos: grants=%u row_hit=%u row_miss=%u age=%u "
+                "read=%u write=%u atom=%u\n", qg, qrh, qrm, qage, qrp, qwp, qap);
+    // Row-locality A/B: 15 reads placed in two 1 KiB rows correlated with
+    // slice parity (even slices row A, odd slices row B), with 3-8 lines per
+    // slice on 2/4/8 slices. Round-robin alternates rows nearly every grant;
+    // the FR-FCFS scheduler drains same-row candidates before opening the
+    // other row. A row-aware memory model (L2_TB_ROW_PENALTY) exposes the
+    // difference in cycles.
+    auto runRowBench = [&](bool qosOn) -> uint64_t {
+      clearPerf();
+      newPhase();
+      qosEnable = qosOn;
+      memLatency = 8;
+      memRowPenalty = 16;
+      resetMemRow();
+      const int baseLine = 0xc00;  // 0x30000, row-aligned
+      const int perSliceLines = 16 / (int)nSlices;
+      std::vector<uint32_t> qb;
+      std::vector<uint64_t> qaddr;
+      int made = 0;
+      for (int s = 0; s < (int)nSlices && made < 15; s++) {
+        for (int k = 0; k < perSliceLines && made < 15; k++) {
+          const int row = baseLine / 16 + (s & 1);
+          const int line = row * 16 + s + k * (int)nSlices;
+          const uint64_t a = (uint64_t)line * 64ull;
+          initLine(a, 0x9300u + (uint32_t)made * 0x40u);
+          qaddr.push_back(a);
+          qb.push_back(sendRead(a + 4));
+          made++;
+        }
+      }
+      bool ok = waitFor(qb, 40000);
+      if (ok) {
+        for (size_t i = 0; i < qb.size(); i++) {
+          const uint32_t want = 0x9300u + (uint32_t)i * 0x40u + 1u;
+          if (!resp[qb[i]].got || resp[qb[i]].data[1] != want) ok = false;
+        }
+      }
+      check(ok, qosOn ? "qos-row: data correct (scheduler on)"
+                      : "qos-row: data correct (round-robin)");
+      const uint64_t c = cycles;  // printed as delta by caller
+      return c;
+    };
+    // Run both policies and compare their completion cycles from phase start.
+    auto measure = [&](bool qosOn) -> uint64_t {
+      const uint64_t start = cycles;
+      runRowBench(qosOn);
+      return cycles - start;
+    };
+    const uint64_t cycRr = measure(false);
+    const uint64_t cycQos = measure(true);
+    std::printf("qos-row: rr_cycles=%llu qos_cycles=%llu row_penalty=%d\n",
+                (unsigned long long)cycRr, (unsigned long long)cycQos,
+                memRowPenalty);
+    check(cycQos <= cycRr, "qos-row: FR-FCFS does not increase row-miss cycles");
+    memRowPenalty = 0;
+    resetMemRow();
+    qosEnable = false;
+    memLatency = MEM_LATENCY;
+  }
   } else {
     check(dut->io_stats_maxOutstanding <= 1,
           "A3b serial external port keeps peak outstanding <= 1");
   }
 
-  // Per-slice counters must add up to the cache-wide counters.
-  const uint32_t sliceReq =
-      dut->io_stats_sliceRequests_0 + dut->io_stats_sliceRequests_1 +
-      dut->io_stats_sliceRequests_2 + dut->io_stats_sliceRequests_3;
-  const uint32_t sliceHit =
-      dut->io_stats_sliceHits_0 + dut->io_stats_sliceHits_1 +
-      dut->io_stats_sliceHits_2 + dut->io_stats_sliceHits_3;
-  const uint32_t sliceMiss =
-      dut->io_stats_sliceMisses_0 + dut->io_stats_sliceMisses_1 +
-      dut->io_stats_sliceMisses_2 + dut->io_stats_sliceMisses_3;
-  const uint32_t sliceFill =
-      dut->io_stats_sliceFills_0 + dut->io_stats_sliceFills_1 +
-      dut->io_stats_sliceFills_2 + dut->io_stats_sliceFills_3;
-  const uint32_t sliceEvict =
-      dut->io_stats_sliceEvictions_0 + dut->io_stats_sliceEvictions_1 +
-      dut->io_stats_sliceEvictions_2 + dut->io_stats_sliceEvictions_3;
-  check(sliceReq == dut->io_stats_requests,
+  // ---- randomized request mix vs reference model (--random) -------------
+  // Deterministic seeded streams of reads, partial/full writes and atomics
+  // across 16 lines spanning every slice/bank, with periodic flush and
+  // invalidate; every response and the final backing store must match the
+  // sequential reference model. Off by default so the checked-in serial unit
+  // bench cycle/counter evidence stays unchanged.
+  if (runRandom) {
+    const uint64_t RBASE = 0x20000ull;
+    const int RLINES = 16;
+    std::vector<std::array<uint32_t, 16>> refLines(RLINES);
+    uint32_t rng = 0x12345678u;
+    auto nextRand = [&]() -> uint32_t {
+      rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+      return rng;
+    };
+    for (int l = 0; l < RLINES; l++) {
+      for (int w = 0; w < 16; w++) refLines[l][w] = nextRand();
+      mem[(RBASE + (uint64_t)l * 64ull) & ~63ull] = refLines[l];
+    }
+    // Warm all lines (two <=8-id bursts so 4-bit request ids never wrap)
+    // so random writes are hits and stay resident.
+    bool randOk = true;
+    for (int base = 0; base < RLINES; base += 8) {
+      newPhase();
+      std::vector<uint32_t> warmIds;
+      for (int l = base; l < base + 8; l++)
+        warmIds.push_back(sendRead(RBASE + (uint64_t)l * 64ull + 4));
+      if (!waitFor(warmIds, 60000)) randOk = false;
+    }
+    std::vector<bool> cached(RLINES, true);
+    struct ExpResp {
+      uint32_t id;
+      int kind;  // 0 full line, 1 atomic old word
+      int line;
+      std::array<uint32_t, 16> lineData;
+      uint32_t word;
+    };
+    for (int round = 0; round < 32 && randOk; round++) {
+      newPhase();
+      std::vector<uint32_t> ids;
+      std::vector<ExpResp> exps;
+      const int n = 1 + (int)(nextRand() % 12u);
+      for (int j = 0; j < n; j++) {
+        const int l = (int)(nextRand() % (uint32_t)RLINES);
+        const int w = (int)(nextRand() % 16u);
+        const uint64_t base = RBASE + (uint64_t)l * 64ull;
+        const uint64_t addr = base + (uint64_t)w * 4ull;
+        const int pick = (int)(nextRand() % 10u);
+        ExpResp e{};
+        e.line = l;
+        if (pick < 4) {
+          e.kind = 0;
+          e.lineData = refLines[l];
+          cached[l] = true;  // a read fills/keeps the line resident
+          e.id = sendRead(addr);
+        } else if (pick < 8) {
+          std::array<uint32_t, 16> wd{};
+          for (int i = 0; i < 16; i++) wd[i] = nextRand();
+          uint64_t strb = (uint64_t)nextRand() |
+            ((uint64_t)(nextRand() & 0xffffu) << 32);
+          if (strb == 0) strb = ~0ull;
+          for (int b = 0; b < 64; b++) {
+            if (!((strb >> b) & 1ull)) continue;
+            const uint8_t val = (uint8_t)((wd[b / 4] >> (8 * (b % 4))) & 0xffu);
+            uint32_t &word = refLines[l][b / 4];
+            const int sh = 8 * (b % 4);
+            word = (word & ~(0xffu << sh)) | ((uint32_t)val << sh);
+          }
+          if (cached[l]) {
+            e.kind = 0;
+            e.lineData = refLines[l];
+          } else {
+            e.kind = 2;  // write-through miss returns zero data, no allocate
+            e.lineData.fill(0);
+          }
+          e.id = sendWrite(base, wd, strb);
+        } else {
+          const uint32_t ops[5] = {0, 3, 4, 5, 6};
+          const uint32_t op = ops[nextRand() % 5u];
+          const uint32_t operand = nextRand();
+          const uint32_t oldv = refLines[l][w];
+          uint32_t newv = oldv;
+          switch (op) {
+            case 0: newv = oldv + operand; break;
+            case 3: newv = oldv & operand; break;
+            case 4: newv = oldv | operand; break;
+            case 5: newv = oldv ^ operand; break;
+            case 6: newv = operand; break;
+            default: break;
+          }
+          refLines[l][w] = newv;
+          cached[l] = false;  // atomic RMW invalidates a cached line
+          e.kind = 1;
+          e.word = oldv;
+          e.id = sendAtomic(addr, op, operand);
+        }
+        if (std::getenv("L2_TB_DEBUG"))
+          std::printf("[rand-op] r%d l%d w%d pick%d id%u kind%d\n",
+                      round, l, w, pick, e.id, e.kind);
+        ids.push_back(e.id);
+        exps.push_back(e);
+      }
+      if (!waitFor(ids, 100000)) {
+        if (std::getenv("L2_TB_DEBUG"))
+          std::printf("[rand] round %d waitFor timeout\n", round);
+        randOk = false; break;
+      }
+      for (const auto &e : exps) {
+        const Resp &r = resp[e.id];
+        if (!r.got) {
+          if (std::getenv("L2_TB_DEBUG"))
+            std::printf("[rand] round %d id %u missing\n", round, e.id);
+          randOk = false; break;
+        }
+        if (e.kind == 1) {
+          if (r.data[0] != e.word) {
+            if (std::getenv("L2_TB_DEBUG"))
+              std::printf("[rand] round %d id %u ATOM got %08x want %08x\n",
+                          round, e.id, r.data[0], e.word);
+            randOk = false;
+          }
+        } else {
+          if (r.data != e.lineData) {
+            if (std::getenv("L2_TB_DEBUG")) {
+              std::printf("[rand] round %d id %u LINE got[0]=%08x want[0]=%08x\n",
+                          round, e.id, r.data[0], e.lineData[0]);
+              for (int i = 0; i < 16; i++)
+                if (r.data[i] != e.lineData[i])
+                  std::printf("  w%d got=%08x want=%08x\n", i, r.data[i], e.lineData[i]);
+            }
+            randOk = false;
+          }
+        }
+      }
+      if ((round % 8) == 7) {
+        doFlush();
+        for (int l = 0; l < RLINES; l++)
+          if (lineOf(RBASE + (uint64_t)l * 64ull) != refLines[l]) {
+            if (std::getenv("L2_TB_DEBUG")) {
+              auto gl = lineOf(RBASE + (uint64_t)l * 64ull);
+              for (int i = 0; i < 16; i++)
+                if (gl[i] != refLines[l][i])
+                  std::printf("[rand] round %d flush line %d w%d got=%08x want=%08x\n",
+                              round, l, i, gl[i], refLines[l][i]);
+            }
+            randOk = false;
+          }
+        if ((round % 16) == 15) {
+          invPulse = true;
+          step();
+          invPulse = false;
+          idle(8);
+          for (int l = 0; l < RLINES; l++) cached[l] = false;
+        }
+      }
+    }
+    doFlush();
+    for (int l = 0; l < RLINES; l++)
+      if (lineOf(RBASE + (uint64_t)l * 64ull) != refLines[l]) randOk = false;
+    check(randOk,
+          "randomized read/write/atomic mix matches the reference model");
+  }
+
+  // Per-slice counters must add up to the cache-wide counters across all 16
+  // slots (slots above L2_SLICES stay zero).
+  const auto sReqV = SLICE16(sliceRequests);
+  const auto sHitV = SLICE16(sliceHits);
+  const auto sMissV = SLICE16(sliceMisses);
+  const auto sFillV = SLICE16(sliceFills);
+  const auto sEvictV = SLICE16(sliceEvictions);
+  const auto sRespV = SLICE16(sliceRespCycles);
+  const auto sMaxV = SLICE16(sliceMaxOutstanding);
+  check(sum16(sReqV) == dut->io_stats_requests,
         "slices: request counters sum to the global count");
-  check(sliceHit == dut->io_stats_readHits + dut->io_stats_writeHits,
+  check(sum16(sHitV) == dut->io_stats_readHits + dut->io_stats_writeHits,
         "slices: hit counters sum to read+write hits");
-  check(sliceMiss == dut->io_stats_readMisses + dut->io_stats_writeMisses,
+  check(sum16(sMissV) == dut->io_stats_readMisses + dut->io_stats_writeMisses,
         "slices: miss counters sum to read+write misses");
-  check(sliceFill == dut->io_stats_mshrAllocs,
+  check(sum16(sFillV) == dut->io_stats_mshrAllocs,
         "slices: fill counters sum to MSHR allocations");
-  check(sliceEvict == dut->io_stats_evictions,
+  check(sum16(sEvictV) == dut->io_stats_evictions,
         "slices: eviction counters sum to the global count");
-  const uint32_t sliceRespSum =
-      dut->io_stats_sliceRespCycles_0 + dut->io_stats_sliceRespCycles_1 +
-      dut->io_stats_sliceRespCycles_2 + dut->io_stats_sliceRespCycles_3;
-  check(sliceRespSum == dut->io_stats_respCycles,
+  check(sum16(sRespV) == dut->io_stats_respCycles,
         "A3b: per-slice response cycles sum to the global count");
   const uint32_t pipeCap = pipe ? pipeDepth : 1;
-  check(dut->io_stats_sliceMaxOutstanding_0 <= pipeCap &&
-        dut->io_stats_sliceMaxOutstanding_1 <= pipeCap &&
-        dut->io_stats_sliceMaxOutstanding_2 <= pipeCap &&
-        dut->io_stats_sliceMaxOutstanding_3 <= pipeCap &&
-        (nSlices > 1 || dut->io_stats_sliceMaxOutstanding_1 == 0) &&
-        (nSlices > 2 || dut->io_stats_sliceMaxOutstanding_2 == 0) &&
-        (nSlices > 3 || dut->io_stats_sliceMaxOutstanding_3 == 0),
-        "A3b: per-slice peak outstanding never exceeds the configured depth");
+  bool sliceMaxOk = true;
+  for (uint32_t i = 0; i < 16; i++) {
+    if (sMaxV[i] > pipeCap) sliceMaxOk = false;
+    if ((uint32_t)nSlices <= i && sMaxV[i] != 0) sliceMaxOk = false;
+  }
+  check(sliceMaxOk,
+        "A3b: per-slice peak outstanding never exceeds depth/unused slots 0");
+
 
   std::printf(
       "l2-tb summary: cycles=%llu reads=%u hits=%u misses=%u wb=%u "

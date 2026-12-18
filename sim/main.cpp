@@ -628,6 +628,20 @@ static constexpr uint16_t REG_L2_COMP_AVOIDED_READS = 0x1450;
 static constexpr uint16_t REG_L2_SLICES = 0x1458;
 static constexpr uint16_t REG_L2_SLICE_BASE = 0x1460;
 static constexpr uint16_t REG_L2_SLICE_STRIDE = 0x20;
+// Extended 16-slot per-slice window (0x1900..0x1aff) and A3b scheduler /
+// banked-slice evidence window (0x1b00..0x1b27).
+static constexpr uint16_t REG_L2_SLICE_EX_BASE = 0x1900;
+static constexpr uint16_t REG_L2_SLICE_EX_STRIDE = 0x20;
+static constexpr uint16_t REG_L2_QOS_CTL = 0x1b00;
+static constexpr uint16_t REG_L2_QOS_GRANTS = 0x1b04;
+static constexpr uint16_t REG_L2_QOS_ROW_HITS = 0x1b08;
+static constexpr uint16_t REG_L2_QOS_ROW_MISSES = 0x1b0c;
+static constexpr uint16_t REG_L2_QOS_AGE_PICKS = 0x1b10;
+static constexpr uint16_t REG_L2_QOS_READ_PICKS = 0x1b14;
+static constexpr uint16_t REG_L2_QOS_WRITE_PICKS = 0x1b18;
+static constexpr uint16_t REG_L2_QOS_ATOMIC_PICKS = 0x1b1c;
+static constexpr uint16_t REG_L2_BANK_PARALLEL_CYCLES = 0x1b20;
+static constexpr uint16_t REG_L2_BANK_CONFLICT_CYCLES = 0x1b24;
 // A3b pipelined L2/fabric evidence window (0x16c0..0x16df).
 static constexpr uint16_t REG_L2_PIPE_CFG = 0x16c0;
 static constexpr uint16_t REG_L2_PIPE_MAX_OUT = 0x16c4;
@@ -4872,11 +4886,11 @@ int main(int argc, char **argv) {
     const uint32_t caw = host_read(REG_L2_COMP_AVOIDED_WRITES);
     const uint32_t car = host_read(REG_L2_COMP_AVOIDED_READS);
     const uint32_t lnslices = host_read(REG_L2_SLICES);
-    uint32_t sreq[4], shit[4], smiss[4], sfill[4], sevict[4];
-    uint32_t sbusy[4], smax[4], sresp[4];
-    for (int i = 0; i < 4; i++) {
+    uint32_t sreq[16], shit[16], smiss[16], sfill[16], sevict[16];
+    uint32_t sbusy[16], smax[16], sresp[16];
+    for (int i = 0; i < 16; i++) {
       const uint16_t base = static_cast<uint16_t>(
-          REG_L2_SLICE_BASE + i * REG_L2_SLICE_STRIDE);
+          REG_L2_SLICE_EX_BASE + i * REG_L2_SLICE_EX_STRIDE);
       sreq[i] = host_read(base + 0x0);
       shit[i] = host_read(base + 0x4);
       smiss[i] = host_read(base + 0x8);
@@ -4894,6 +4908,24 @@ int main(int argc, char **argv) {
     const uint32_t pinflight = host_read(REG_L2_PIPE_INFLIGHT_CYCLES);
     const uint32_t pconflict = host_read(REG_L2_PIPE_CONFLICT_STALLS);
     const uint32_t pdepth = host_read(REG_L2_PIPE_DEPTH_STALLS);
+    const uint32_t qctl = host_read(REG_L2_QOS_CTL);
+    const uint32_t qgrants = host_read(REG_L2_QOS_GRANTS);
+    const uint32_t qrowhit = host_read(REG_L2_QOS_ROW_HITS);
+    const uint32_t qrowmiss = host_read(REG_L2_QOS_ROW_MISSES);
+    const uint32_t qage = host_read(REG_L2_QOS_AGE_PICKS);
+    const uint32_t qread = host_read(REG_L2_QOS_READ_PICKS);
+    const uint32_t qwrite = host_read(REG_L2_QOS_WRITE_PICKS);
+    const uint32_t qatom = host_read(REG_L2_QOS_ATOMIC_PICKS);
+    const uint32_t bpar = host_read(REG_L2_BANK_PARALLEL_CYCLES);
+    const uint32_t bconf = host_read(REG_L2_BANK_CONFLICT_CYCLES);
+    auto join16 = [](const uint32_t *v) {
+      std::string s;
+      for (int i = 0; i < 16; i++) {
+        if (i) s += "/";
+        s += std::to_string(v[i]);
+      }
+      return s;
+    };
     fprintf(stderr, "l2: enable=%u req=%u read=%u rhit=%u rmiss=%u "
                     "write=%u whit=%u wmiss=%u atom=%u wb=%u "
                     "mem_req=%u mem_read=%u mem_write=%u bytes_read=%u "
@@ -4904,28 +4936,30 @@ int main(int argc, char **argv) {
                     "ecc_corr=%u ecc_unc=%u ecc_fault=%u "
                     "comp_sect=%u comp_line=%u decomp=%u "
                     "comp_avoid_w=%u comp_avoid_r=%u slices=%u "
-                    "slice_req=%u/%u/%u/%u slice_hit=%u/%u/%u/%u "
-                    "slice_miss=%u/%u/%u/%u slice_fill=%u/%u/%u/%u "
-                    "slice_evict=%u/%u/%u/%u "
+                    "slice_req=%s slice_hit=%s "
+                    "slice_miss=%s slice_fill=%s "
+                    "slice_evict=%s "
                     "pipe_cfg=0x%x pipe_max_out=%u pipe_busy=%u "
                     "pipe_resp_cyc=%u pipe_resp_n=%u pipe_inflight=%u "
                     "pipe_conflict=%u pipe_depth_stall=%u "
-                    "slice_busy=%u/%u/%u/%u slice_max_out=%u/%u/%u/%u "
-                    "slice_resp_cyc=%u/%u/%u/%u\n",
+                    "slice_busy=%s slice_max_out=%s "
+                    "slice_resp_cyc=%s "
+                    "qos_ctl=%u qos_grants=%u qos_row_hit=%u "
+                    "qos_row_miss=%u qos_age=%u qos_read=%u qos_write=%u "
+                    "qos_atom=%u bank_parallel=%u bank_conflict=%u\n",
             en, reqs, reads, rhits, rmiss, writes, whits, wmiss, atoms, wb,
             mreq, mread, mwrite, br, bw, fcy,
             setc, wayc, mshr, mall, mmer, mful, hum, evic,
             secwb, secpw, secb, eccc, eccu, eccf,
             csect, cline, cdec, caw, car, lnslices,
-            sreq[0], sreq[1], sreq[2], sreq[3],
-            shit[0], shit[1], shit[2], shit[3],
-            smiss[0], smiss[1], smiss[2], smiss[3],
-            sfill[0], sfill[1], sfill[2], sfill[3],
-            sevict[0], sevict[1], sevict[2], sevict[3],
+            join16(sreq).c_str(), join16(shit).c_str(),
+            join16(smiss).c_str(), join16(sfill).c_str(),
+            join16(sevict).c_str(),
             pcfg, pmax, pbusy, presp, presp_n, pinflight, pconflict, pdepth,
-            sbusy[0], sbusy[1], sbusy[2], sbusy[3],
-            smax[0], smax[1], smax[2], smax[3],
-            sresp[0], sresp[1], sresp[2], sresp[3]);
+            join16(sbusy).c_str(), join16(smax).c_str(),
+            join16(sresp).c_str(),
+            qctl, qgrants, qrowhit, qrowmiss, qage, qread, qwrite, qatom,
+            bpar, bconf);
   }
   if (opt.perf || !opt.perf_trace.empty()) {
     if (!capture_perf(opt.perf_trace, opt.perf)) return 4;

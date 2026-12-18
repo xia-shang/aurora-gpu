@@ -43,9 +43,10 @@ object SimConfig {
     // G4.2 associativity A/B: `AURORA_L2_WAYS=1` elaborates the direct-mapped
     // geometry, 2/4 select the set-associative build (default 4).
     val simL2Ways = sys.env.get("AURORA_L2_WAYS").map(_.toInt).getOrElse(4)
-    // G4.2c hashed-slice A/B: `AURORA_L2_SLICES=2` or `4` elaborates that many
+    // G4.2c hashed-slice A/B: `AURORA_L2_SLICES=2|4|8|16` elaborates that many
     // independent hashed slices; the default 1 keeps the monolithic cache.
-    // Each value must divide the total set count (see AuroraConfig.l2Slices).
+    // Each value must be a power of two dividing the total set count (see
+    // AuroraConfig.l2Slices).
     val simL2Slices = sys.env.get("AURORA_L2_SLICES").map(_.toInt).getOrElse(1)
     // A3b opt-in pipelined multi-outstanding L2/fabric path. Default 0 keeps
     // the single-outstanding stream and every existing cycle contract.
@@ -53,6 +54,14 @@ object SimConfig {
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simL2PipeDepth = sys.env.get("AURORA_L2_PIPE_DEPTH").map(_.toInt)
       .getOrElse(4)
+    // A3b opt-in banked slice storage: even/odd set banks with independent
+    // state/data ports, only meaningful with l2Pipe.
+    val simL2Banked = sys.env.get("AURORA_L2_BANKED")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // A3b opt-in external-port FR-FCFS-like scheduler reset default. The host
+    // L2_QOS_CTL bit can also switch it at run time on a pipe build.
+    val simL2Qos = sys.env.get("AURORA_L2_QOS")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G3.4 A/B: `AURORA_LSU_SLOTS=1` builds the single-outstanding LSU for a
     // direct cycle/stall comparison; the checked-in default is two slots.
     val simLsuSlots = sys.env.get("AURORA_LSU_SLOTS").map(_.toInt)
@@ -73,6 +82,7 @@ object SimConfig {
       useMMA = simMma, gto = simGto,
       useL2 = simL2, l2Ways = simL2Ways, l2Slices = simL2Slices,
       l2Pipe = simL2Pipe, l2PipeDepth = simL2PipeDepth,
+      l2Banked = simL2Banked, l2Qos = simL2Qos,
       lsuSlots = simLsuSlots, useMmu = simUseMmu,
       sharedMmu = simSharedMmu)
   }
