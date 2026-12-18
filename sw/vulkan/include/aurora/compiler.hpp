@@ -52,6 +52,10 @@ struct BindingSlot {
     // requires the matching VkImageView type (CUBE vs CUBE_ARRAY) and the
     // image's VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT.
     bool sampled_cube = false;
+    // G6.6l: sampled image declared as a 3D volume (sampler3D / usampler3D /
+    // isampler3D / sampler3DShadow).  The ICD requires a VK_IMAGE_TYPE_3D
+    // image and matching VK_IMAGE_VIEW_TYPE_3D view.
+    bool sampled_volume = false;
 };
 
 struct CompileOptions {

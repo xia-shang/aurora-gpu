@@ -1451,14 +1451,39 @@ void test_array_textures() {
         }
     }
 
-    // Negative SPIR-V image dimensions fail loudly.
+    // G6.6l: 3D volume sampled images lower to the volume intrinsics with
+    // the ra+7 W operand and binding metadata sampled_volume=true.
     {
-        aurora::LlvmCompileResult lr =
-            llvm_compile(shader("array_bad_3d.frag.spv"));
-        CHECK(!lr.result.ok, "3D sampled image rejected");
-        CHECK(lr.result.error.find("outside the sampled 2D/cube subset") !=
-                  std::string::npos,
-              "3D rejection names the sampled 2D/cube subset");
+        struct VolCase {
+            const char* spv;
+            const char* intrinsic;
+            const char* opcode;
+        } vcases[] = {
+            {"array_bad_3d.frag.spv", "@aurora.texture_sample_grad_3d",
+             "TEX.GRAD"},
+            {"volume_lod.frag.spv", "@aurora.texture_sample_3d", "TEX"},
+            {"volume_fetch_u.spv", "@aurora.texture_fetch_i32_3d", "TLD"},
+            {"volume_sample_u.spv", "@aurora.texture_sample_i32_3d", "TEX"},
+        };
+        for (const VolCase& c : vcases) {
+            aurora::LlvmCompileResult lr = llvm_compile(shader(c.spv));
+            CHECK(lr.result.ok, (std::string(c.spv) + ": " +
+                                 lr.result.error).c_str());
+            if (!lr.result.ok) continue;
+            CHECK(lr.spirv_ir.find(c.intrinsic) != std::string::npos,
+                  "3D volume intrinsic selected");
+            CHECK(lr.result.listing.find(c.opcode) != std::string::npos,
+                  "3D volume lowers to TEX/TLD/TEX.GRAD");
+            bool found = false;
+            for (const auto& b : lr.result.bindings) {
+                if (b.binding != 0) continue;
+                found = true;
+                CHECK(b.sampled_volume, "3D volume metadata recorded");
+                CHECK(!b.sampled_arrayed && !b.sampled_cube,
+                      "3D volume is non-arrayed and non-cube");
+            }
+            CHECK(found, "3D volume binding 0 present");
+        }
     }
     // G6.6k cube / cube-array sampled image metadata and intrinsics.
     {
@@ -1525,7 +1550,8 @@ void test_array_textures() {
     }
     std::printf("  array textures/LLVM: sampler2DArray/usampler2DArray/"
                 "isampler2DArray + shadow -> TEX/TLD/TEX.GRAD array "
-                "intrinsics; 3D/storage arrays rejected\n");
+                "intrinsics; 3D volume sampler3D/usampler3D -> _3d "
+                "intrinsics; storage arrays rejected\n");
 }
 
 void test_integer_textures() {

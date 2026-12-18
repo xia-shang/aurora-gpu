@@ -3361,9 +3361,9 @@ bool test_array(Ctx& ctx, const char* out_path) {
                           VK_SAMPLE_COUNT_1_BIT,
                           VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
                           VK_FORMAT_R8G8B8A8_UNORM);
-        expect_image_fail("3D image type", VK_IMAGE_TYPE_3D, 1,
+        expect_image_fail("3D image type compressed", VK_IMAGE_TYPE_3D, 1,
                           VK_SAMPLE_COUNT_1_BIT, 0, base_usage,
-                          VK_FORMAT_R8G8B8A8_UNORM);
+                          VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
         expect_image_fail("2D_ARRAY_COMPATIBLE flag", k2D, 3,
                           VK_SAMPLE_COUNT_1_BIT,
                           VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, base_usage,
@@ -4251,6 +4251,1048 @@ bool test_cube(Ctx& ctx, const char* out_path) {
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// G6.6l: bounded 3D (volume) texture Vulkan test (host RefBackend + RTL).
+// ---------------------------------------------------------------------------
+bool test_volume(Ctx& ctx, const char* out_path) {
+    constexpr uint32_t kSize = 16;
+    constexpr uint32_t kTexDim = 8;
+    constexpr uint32_t kMips = 3;
+    constexpr uint32_t kBaseDepth = 4;
+    const VkImageUsageFlags vol_usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.phys, &props);
+    EXPECT(props.limits.maxImageDimension3D == 256,
+           "maxImageDimension3D advertises the bounded 256-slice limit");
+    VkImageFormatProperties ifp{};
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+               VK_IMAGE_TILING_LINEAR, vol_usage, 0, &ifp) == VK_SUCCESS &&
+               ifp.maxExtent.width == 4096 && ifp.maxExtent.height == 4096 &&
+               ifp.maxExtent.depth == 256 && ifp.maxArrayLayers == 1,
+           "3D format properties advertise 4096x4096x256 and one layer");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+               VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+               0, &ifp) != VK_SUCCESS,
+           "3D colour-attachment format properties rejected");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_TYPE_3D,
+               VK_IMAGE_TILING_LINEAR, vol_usage, 0, &ifp) != VK_SUCCESS,
+           "compressed 3D format properties rejected");
+
+    auto create_volume = [&](Image* out, uint32_t w, uint32_t h, uint32_t d,
+                             uint32_t mips, VkFormat format,
+                             VkImageUsageFlags usage) -> bool {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_3D;
+        ii.format = format;
+        ii.extent = {w, h, d};
+        ii.mipLevels = mips;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) !=
+            VK_SUCCESS) {
+            EXPECT(false, "volume image create");
+            return false;
+        }
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
+                VK_SUCCESS ||
+            vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
+                VK_SUCCESS) {
+            EXPECT(false, "volume image bind");
+            return false;
+        }
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = out->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_3D;
+        vi.format = format;
+        const VkImageAspectFlags aspect =
+            format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                           : VK_IMAGE_ASPECT_COLOR_BIT;
+        vi.subresourceRange = {aspect, 0, mips, 0, 1};
+        if (vkCreateImageView(ctx.device, &vi, nullptr, &out->view) !=
+            VK_SUCCESS) {
+            EXPECT(false, "volume image view create");
+            return false;
+        }
+        return true;
+    };
+
+    auto submit_cb = [&](const char* what) -> bool {
+        VkResult er = vkEndCommandBuffer(ctx.cb);
+        if (er != VK_SUCCESS) {
+            EXPECT(false, what);
+            return false;
+        }
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        const VkResult r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) {
+            EXPECT(false, what);
+            return false;
+        }
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+        return true;
+    };
+
+    auto vol_pixel = [](uint32_t z, uint32_t mip, uint32_t x, uint32_t y,
+                        uint32_t c) -> uint8_t {
+        const uint32_t v = 11u + z * 61u + mip * 23u + x * 13u + y * 7u +
+                           c * 37u + (((x + y + z) & 1u) ? 17u : 0u);
+        return static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto mip_dim = [](uint32_t m) {
+        return std::max(1u, kTexDim >> m);
+    };
+    auto mip_depth = [](uint32_t m) {
+        return std::max(1u, kBaseDepth >> m);
+    };
+    uint64_t mip_size[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint64_t mip_off[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint32_t m = 0; m < kMips; ++m) {
+        const uint32_t w = mip_dim(m);
+        mip_size[m] = static_cast<uint64_t>(w) * w * mip_depth(m) * 4;
+        if (m) mip_off[m] = mip_off[m - 1] + mip_size[m - 1];
+    }
+    const uint64_t image_bytes = mip_off[kMips - 1] + mip_size[kMips - 1];
+
+    Image tex{};
+    bool ok = create_volume(&tex, kTexDim, kTexDim, kBaseDepth, kMips,
+                            VK_FORMAT_R8G8B8A8_UNORM, vol_usage);
+    if (!ok) return false;
+
+    // Volume layout: mip levels pack depth_i z-slices; each slice is
+    // rowPitch * rows bytes; depthPitch is the slice stride and arrayPitch=0.
+    bool layout_ok = true;
+    for (uint32_t m = 0; m < kMips; ++m) {
+        VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, m, 0};
+        VkSubresourceLayout lay{};
+        vkGetImageSubresourceLayout(ctx.device, tex.image, &sub, &lay);
+        const uint32_t w = mip_dim(m);
+        const uint64_t slice = static_cast<uint64_t>(w) * w * 4;
+        const uint32_t d = mip_depth(m);
+        if (lay.offset != mip_off[m] || lay.rowPitch != w * 4ull ||
+            lay.size != slice * d || lay.depthPitch != slice ||
+            lay.arrayPitch != 0)
+            layout_ok = false;
+    }
+    EXPECT(layout_ok,
+           "3D subresource layout is tightly packed z-slices per mip");
+    if (layout_ok)
+        std::printf("ok   volume image layout: %u mips, depths 4/2/1, "
+                    "%llu bytes total\n", kMips,
+                    static_cast<unsigned long long>(image_bytes));
+
+    auto upload_volume = [&](Image& img) -> bool {
+        std::vector<uint8_t> staging(image_bytes);
+        for (uint32_t m = 0; m < kMips; ++m) {
+            const uint32_t w = mip_dim(m), d = mip_depth(m);
+            size_t off = mip_off[m];
+            for (uint32_t z = 0; z < d; ++z)
+                for (uint32_t y = 0; y < w; ++y)
+                    for (uint32_t x = 0; x < w; ++x)
+                        for (uint32_t c = 0; c < 4; ++c)
+                            staging[off++] = vol_pixel(z, m, x, y, c);
+        }
+        VkDeviceMemory sm = VK_NULL_HANDLE;
+        VkBuffer sb = make_buffer(ctx, staging.size(),
+                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+        if (!sb) return false;
+        void* mapped = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0, &mapped));
+        std::memcpy(mapped, staging.data(), staging.size());
+        vkUnmapMemory(ctx.device, sm);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        for (uint32_t m = 0; m < kMips; ++m) {
+            const uint32_t w = mip_dim(m), d = mip_depth(m);
+            VkBufferImageCopy r{};
+            r.bufferOffset = mip_off[m];
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+            r.imageExtent = {w, w, d};
+            vkCmdCopyBufferToImage(ctx.cb, sb, img.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                   &r);
+        }
+        VkImageMemoryBarrier bar{};
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+            VK_QUEUE_FAMILY_IGNORED;
+        bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT |
+                            VK_ACCESS_SHADER_READ_BIT;
+        bar.image = img.image;
+        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0, 1};
+        vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &bar);
+        const bool submitted = submit_cb("volume upload submit");
+        destroy_buffer(ctx, sb, sm);
+        return submitted;
+    };
+    ok = ok && upload_volume(tex);
+
+    auto readback_volume = [&](Image& img, uint32_t mip, int32_t zoff,
+                               uint32_t depth, uint32_t rllen, uint32_t rih,
+                               const char* what) -> bool {
+        const uint32_t w = mip_dim(mip);
+        const uint32_t row_elems = rllen ? rllen : w;
+        const uint32_t slice_rows = (rih ? rih : w) * depth;
+        const uint64_t bytes =
+            static_cast<uint64_t>(row_elems) * 4 * slice_rows;
+        VkDeviceMemory rm = VK_NULL_HANDLE;
+        VkBuffer rb = make_buffer(ctx, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  &rm);
+        if (!rb) return false;
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0, &map));
+        std::memset(map, 0xA5, bytes);
+        vkUnmapMemory(ctx.device, rm);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1};
+        r.imageOffset = {0, 0, zoff};
+        r.imageExtent = {w, w, depth};
+        r.bufferRowLength = rllen;
+        r.bufferImageHeight = rih;
+        vkCmdCopyImageToBuffer(ctx.cb, img.image, VK_IMAGE_LAYOUT_GENERAL, rb,
+                               1, &r);
+        const bool sub = submit_cb(what);
+        bool exact = sub;
+        if (sub) {
+            VK_CHECK(vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0, &map));
+            const uint8_t* got = static_cast<const uint8_t*>(map);
+            for (uint32_t z = 0; z < depth && exact; ++z) {
+                const uint64_t buf_slice =
+                    static_cast<uint64_t>(z) * (rih ? rih : w) * row_elems *
+                    4;
+                for (uint32_t y = 0; y < w && exact; ++y) {
+                    for (uint32_t x = 0; x < w; ++x)
+                        for (uint32_t c = 0; c < 4; ++c) {
+                            const uint64_t bo =
+                                buf_slice +
+                                (static_cast<uint64_t>(y) * row_elems + x) *
+                                    4 + c;
+                            if (got[bo] != vol_pixel(
+                                              static_cast<uint32_t>(zoff) + z,
+                                              mip, x, y, c)) {
+                                exact = false;
+                                break;
+                            }
+                        }
+                }
+            }
+            vkUnmapMemory(ctx.device, rm);
+        }
+        destroy_buffer(ctx, rb, rm);
+        return exact;
+    };
+    bool transfer_ok = true;
+    for (uint32_t m = 0; m < kMips; ++m)
+        transfer_ok = transfer_ok &&
+                      readback_volume(tex, m, 0, mip_depth(m), 0, 0,
+                                      "volume full mip readback");
+    EXPECT(transfer_ok, "volume transfer/readback matches upload (all mips)");
+    if (transfer_ok)
+        std::printf("ok   volume transfer readback: 3 mips x z-slices, %llu "
+                    "bytes exact\n",
+                    static_cast<unsigned long long>(image_bytes));
+    bool subset_ok = readback_volume(tex, 0, 1, 2, 0, 0,
+                                     "volume z-offset readback");
+    EXPECT(subset_ok,
+           "volume z-offset=1 depth=2 readback matches slices 1..2");
+    if (subset_ok)
+        std::printf("ok   volume z-slice copy: imageOffset.z=1 depth=2 dense "
+                    "slices exact\n");
+    bool padded_ok = readback_volume(tex, 0, 1, 1, kTexDim + 2, kTexDim + 1,
+                                     "volume padded rowLength readback");
+    EXPECT(padded_ok,
+           "volume bufferRowLength/bufferImageHeight slice stride exact");
+    if (padded_ok)
+        std::printf("ok   volume padded slice copy: rowLength=%u "
+                    "imageHeight=%u exact\n", kTexDim + 2, kTexDim + 1);
+    ok = ok && transfer_ok && subset_ok && padded_ok;
+
+    // 3D shadow-format volumes: create + dense transfer/readback for
+    // R8/R16/D16/D32.  Compare sampling itself is exercised by the raw TMU
+    // differential and TMU testbench (GLSL has no sampler3DShadow spelling).
+    for (VkFormat fmt : {VK_FORMAT_R8_UNORM, VK_FORMAT_R16_UNORM,
+                         VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT}) {
+        const uint32_t bpp = (fmt == VK_FORMAT_R8_UNORM)
+                                 ? 1u
+                                 : ((fmt == VK_FORMAT_R16_UNORM ||
+                                     fmt == VK_FORMAT_D16_UNORM)
+                                        ? 2u
+                                        : 4u);
+        const VkImageAspectFlags aspect =
+            fmt == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                        : VK_IMAGE_ASPECT_COLOR_BIT;
+        Image sfmt{};
+        bool dok = create_volume(&sfmt, 4, 4, 2, 1, fmt,
+                                 VK_IMAGE_USAGE_SAMPLED_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        ok = ok && dok;
+        if (dok) {
+            std::vector<uint8_t> src(static_cast<size_t>(2) * 4 * 4 * bpp);
+            for (size_t i = 0; i < src.size(); ++i)
+                src[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+            VkDeviceMemory sm = VK_NULL_HANDLE;
+            VkBuffer sb = make_buffer(ctx, src.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+            VkDeviceMemory rm = VK_NULL_HANDLE;
+            VkBuffer rb = make_buffer(ctx, src.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rm);
+            bool cok = sb && rb;
+            if (cok) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                std::memcpy(map, src.data(), src.size());
+                vkUnmapMemory(ctx.device, sm);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                VkBufferImageCopy r{};
+                r.imageSubresource = {aspect, 0, 0, 1};
+                r.imageExtent = {4, 4, 2};
+                vkCmdCopyBufferToImage(ctx.cb, sb, sfmt.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+                VkBufferImageCopy wback{};
+                wback.imageSubresource = {aspect, 0, 0, 1};
+                wback.imageExtent = {4, 4, 2};
+                vkCmdCopyImageToBuffer(ctx.cb, sfmt.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, rb, 1,
+                                       &wback);
+                cok = submit_cb("volume shadow format transfer submit");
+                if (cok) {
+                    VK_CHECK(vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0,
+                                         &map));
+                    cok = std::memcmp(map, src.data(), src.size()) == 0;
+                    vkUnmapMemory(ctx.device, rm);
+                }
+            }
+            EXPECT(cok, "3D shadow-format volume transfer/readback exact");
+            if (cok)
+                std::printf("ok   volume shadow format %d layout/transfer: "
+                            "2 slices %zu bytes exact\n",
+                            static_cast<int>(fmt), src.size());
+            ok = ok && cok;
+            destroy_buffer(ctx, sb, sm);
+            destroy_buffer(ctx, rb, rm);
+        }
+        destroy_image(ctx, &sfmt);
+    }
+
+    // ---- graphics sampling: per-slice nearest/linear/trilinear + explicit ---
+    VkRenderPass rp = VK_NULL_HANDLE;
+    Image target{};
+    ok = ok && create_render_pass(ctx, &rp);
+    ok = ok && create_image_format(ctx, &target, kSize, kSize,
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    ok = ok && create_framebuffer(ctx, rp, target, &fb, kSize);
+    Pipeline p_sample{}, p_lod{}, p_2d{};
+    ok = ok && create_texture_pipeline(ctx, rp, "volume_sample", &p_sample,
+                                       kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "volume_lod", &p_lod, kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "texture_sample", &p_2d,
+                                       kSize);
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof kQuad,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    ok = ok && vb != VK_NULL_HANDLE;
+    if (ok) {
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &map));
+        std::memcpy(map, kQuad, sizeof kQuad);
+        vkUnmapMemory(ctx.device, vb_mem);
+    }
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    VkBuffer rb = make_buffer(ctx, kSize * kSize * 4ull,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    ok = ok && rb != VK_NULL_HANDLE;
+    if (!ok) return false;
+
+    auto cpu_vol_sample = [&](uint32_t mip, float u, float v, float w,
+                              bool linear, uint8_t out[4]) {
+        u = wrap_coord_mode(u, 0);
+        v = wrap_coord_mode(v, 0);
+        w = wrap_coord_mode(w, 0);
+        const uint32_t wd = mip_dim(mip), hd = mip_dim(mip),
+                       dd = mip_depth(mip);
+        auto at = [&](uint32_t z, uint32_t x, uint32_t y, uint32_t c) {
+            x = std::min(x, wd - 1);
+            y = std::min(y, hd - 1);
+            z = std::min(z, dd - 1);
+            return static_cast<float>(vol_pixel(z, mip, x, y, c));
+        };
+        if (!linear) {
+            const uint32_t x = std::min<uint32_t>(
+                static_cast<uint32_t>(std::floor(u * static_cast<float>(wd))),
+                wd - 1);
+            const uint32_t y = std::min<uint32_t>(
+                static_cast<uint32_t>(std::floor(v * static_cast<float>(hd))),
+                hd - 1);
+            const uint32_t z = std::min<uint32_t>(
+                static_cast<uint32_t>(std::floor(w * static_cast<float>(dd))),
+                dd - 1);
+            for (uint32_t c = 0; c < 4; ++c)
+                out[c] = vol_pixel(z, mip, x, y, c);
+            return;
+        }
+        const float fx = u * static_cast<float>(wd) - 0.5f;
+        const float fy = v * static_cast<float>(hd) - 0.5f;
+        const float fz = w * static_cast<float>(dd) - 0.5f;
+        const int32_t x0 = static_cast<int32_t>(std::floor(fx));
+        const int32_t y0 = static_cast<int32_t>(std::floor(fy));
+        const int32_t z0 = static_cast<int32_t>(std::floor(fz));
+        const float tx = fx - static_cast<float>(x0);
+        const float ty = fy - static_cast<float>(y0);
+        const float tz = fz - static_cast<float>(z0);
+        auto clamp_i = [](int32_t i, uint32_t n) -> uint32_t {
+            if (i < 0) return 0;
+            if (static_cast<uint32_t>(i) >= n) return n - 1;
+            return static_cast<uint32_t>(i);
+        };
+        auto bilin = [&](int32_t zi, float col[4]) {
+            const uint32_t z = clamp_i(zi, dd);
+            for (uint32_t c = 0; c < 4; ++c) {
+                const float top =
+                    lerp(at(z, clamp_i(x0, wd), clamp_i(y0, hd), c),
+                         at(z, clamp_i(x0 + 1, wd), clamp_i(y0, hd), c), tx);
+                const float bot =
+                    lerp(at(z, clamp_i(x0, wd), clamp_i(y0 + 1, hd), c),
+                         at(z, clamp_i(x0 + 1, wd), clamp_i(y0 + 1, hd), c),
+                         tx);
+                col[c] = lerp(top, bot, ty);
+            }
+        };
+        float b0[4], b1[4];
+        bilin(z0, b0);
+        bilin(z0 + 1, b1);
+        for (uint32_t c = 0; c < 4; ++c) {
+            const float val = lerp(b0[c], b1[c], tz);
+            out[c] = static_cast<uint8_t>(std::min(
+                255.0f, std::max(0.0f, std::floor(val + 0.5f))));
+        }
+    };
+
+    struct VolCase {
+        const char* name;
+        Pipeline* pipe;
+        float span;
+        VkFilter filter;
+        VkSamplerMipmapMode mipmode;
+        float bias;
+        int tolerance;
+        bool trilinear_mips;
+    } vol_cases[] = {
+        {"volume nearest slices", &p_sample, 1.0f, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0, false},
+        {"volume trilinear linear", &p_sample, 1.0f, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 1, false},
+        {"volume trilinear mip blend", &p_sample, 4.0f, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, -0.5f, 2, true},
+        {"volume explicit Lod0", &p_lod, 1.0f, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0, false},
+    };
+    std::vector<uint8_t> out_all;
+    std::vector<uint8_t> nearest_img;
+    for (const VolCase& sc : vol_cases) {
+        Vertex verts[6];
+        for (int i = 0; i < 6; ++i) {
+            std::memcpy(&verts[i], &kQuad[i], sizeof(Vertex));
+            verts[i].uv[0] *= sc.span;
+            verts[i].uv[1] *= sc.span;
+        }
+        VkDeviceMemory vb2_mem = VK_NULL_HANDLE;
+        VkBuffer vb2 = make_buffer(ctx, sizeof verts,
+                                   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                   &vb2_mem);
+        if (!vb2) return false;
+        void* vb_map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vb2_mem, 0, VK_WHOLE_SIZE, 0,
+                             &vb_map));
+        std::memcpy(vb_map, verts, sizeof verts);
+        vkUnmapMemory(ctx.device, vb2_mem);
+        VkSamplerCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        si.magFilter = sc.filter;
+        si.minFilter = sc.filter;
+        si.mipmapMode = sc.mipmode;
+        si.addressModeU = si.addressModeV = si.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.mipLodBias = sc.bias;
+        si.minLod = 0.0f;
+        si.maxLod = 3.0f;
+        VkSampler sampler = VK_NULL_HANDLE;
+        ok = ok && vkCreateSampler(ctx.device, &si, nullptr, &sampler) ==
+                       VK_SUCCESS;
+        std::vector<uint8_t> got;
+        if (ok)
+            ok = draw_textured(ctx, sc.pipe, rp, fb, target, tex, sampler,
+                               vb2, rb, rb_mem, &got, nullptr, kSize);
+        std::vector<uint8_t> want(kSize * kSize * 4, 0);
+        for (uint32_t py = 0; py < kSize; ++py) {
+            const uint32_t band = static_cast<uint32_t>(
+                std::floor((static_cast<float>(py) + 0.5f) * 0.25f));
+            const float wcoord =
+                (static_cast<float>(band) + 0.5f) * 0.25f;
+            for (uint32_t px = 0; px < kSize; ++px) {
+                const UV uv = interp_uv(px, py, kSize, sc.span, sc.span);
+                uint8_t rgba[4] = {0, 0, 0, 0};
+                if (sc.trilinear_mips) {
+                    uint8_t a[4], b[4];
+                    cpu_vol_sample(0, uv.u, uv.v, wcoord, true, a);
+                    cpu_vol_sample(1, uv.u, uv.v, wcoord, true, b);
+                    for (int c = 0; c < 4; ++c)
+                        rgba[c] = static_cast<uint8_t>(std::floor(
+                            0.5f * (static_cast<float>(a[c]) +
+                                    static_cast<float>(b[c])) +
+                            0.5f));
+                } else {
+                    cpu_vol_sample(0, uv.u, uv.v, wcoord,
+                                   sc.filter == VK_FILTER_LINEAR, rgba);
+                }
+                std::memcpy(want.data() +
+                                (static_cast<size_t>(py) * kSize + px) * 4,
+                            rgba, 4);
+            }
+        }
+        uint32_t mm = 0;
+        if (ok) {
+            ok = compare_images(got, want, sc.tolerance, sc.name, &mm) &&
+                 mm == 0 && ok;
+            EXPECT(mm == 0, sc.name);
+            if (ok && mm == 0)
+                std::printf("ok   %s: %u/%u pixels match the CPU reference\n",
+                            sc.name, kSize * kSize, kSize * kSize);
+            out_all.insert(out_all.end(), got.begin(), got.end());
+        }
+        if (std::string(sc.name) == "volume nearest slices")
+            nearest_img = got;
+        if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+        destroy_buffer(ctx, vb2, vb2_mem);
+    }
+    if (nearest_img.size() == kSize * kSize * 4) {
+        auto sample_at = [&](uint32_t x, uint32_t y) {
+            return std::array<uint8_t, 4>{
+                nearest_img[(y * kSize + x) * 4 + 0],
+                nearest_img[(y * kSize + x) * 4 + 1],
+                nearest_img[(y * kSize + x) * 4 + 2],
+                nearest_img[(y * kSize + x) * 4 + 3]};
+        };
+        const auto a = sample_at(4, 2), b = sample_at(4, 6),
+                   c = sample_at(4, 10), d = sample_at(4, 14);
+        const bool distinct = a != b && b != c && c != d && a != d;
+        EXPECT(distinct, "volume per-slice bands sample distinct content");
+        if (distinct)
+            std::printf("ok   volume slice bands distinct: "
+                        "z0=(%u,%u,%u,%u) z1=(%u,%u,%u,%u) "
+                        "z2=(%u,%u,%u,%u) z3=(%u,%u,%u,%u)\n",
+                        a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
+                        c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3]);
+        ok = ok && distinct;
+    }
+
+    // ---- integer 3D volumes through the compute path (TLD + TEX Lod0) ----
+    {
+        constexpr uint32_t kIW = 4, kIH = 4, kID = 2;
+        constexpr size_t kOutBytes = 32 * 16;
+        std::vector<uint8_t> texels(kIW * kIH * kID * 4);
+        for (uint32_t z = 0; z < kID; ++z)
+            for (uint32_t y = 0; y < kIH; ++y)
+                for (uint32_t x = 0; x < kIW; ++x)
+                    for (uint32_t c = 0; c < 4; ++c)
+                        texels[((z * kIH + y) * kIW + x) * 4 + c] =
+                            static_cast<uint8_t>(
+                                (x * 37u + y * 53u + z * 71u + c * 97u +
+                                 13u) & 0xFFu);
+        auto widen = [&](bool is_signed) {
+            std::vector<uint8_t> out(kOutBytes);
+            for (uint32_t i = 0; i < 32; ++i) {
+                const uint32_t x = i & 3u, y = (i >> 2) & 3u, z = i >> 4;
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const uint8_t b =
+                        texels[((z * kIH + y) * kIW + x) * 4 + c];
+                    const uint32_t wv =
+                        is_signed
+                            ? static_cast<uint32_t>(static_cast<int32_t>(
+                                  static_cast<int8_t>(b)))
+                            : static_cast<uint32_t>(b);
+                    std::memcpy(out.data() + (i * 4 + c) * 4, &wv, 4);
+                }
+            }
+            return out;
+        };
+        const std::vector<uint8_t> want_u = widen(false);
+        const std::vector<uint8_t> want_i = widen(true);
+        Image ivu{}, ivi{};
+        const VkImageUsageFlags iusage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        bool iok = create_volume(&ivu, kIW, kIH, kID, 1,
+                                 VK_FORMAT_R8G8B8A8_UINT, iusage);
+        iok = iok && create_volume(&ivi, kIW, kIH, kID, 1,
+                                   VK_FORMAT_R8G8B8A8_SINT, iusage);
+        auto upload_i = [&](Image& img) -> bool {
+            VkDeviceMemory sm = VK_NULL_HANDLE;
+            VkBuffer sb = make_buffer(ctx, texels.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+            if (!sb) return false;
+            void* map = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0, &map));
+            std::memcpy(map, texels.data(), texels.size());
+            vkUnmapMemory(ctx.device, sm);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {kIW, kIH, kID};
+            vkCmdCopyBufferToImage(ctx.cb, sb, img.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                   &r);
+            VkImageMemoryBarrier bar{};
+            bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                VK_QUEUE_FAMILY_IGNORED;
+            bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            bar.image = img.image;
+            bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &bar);
+            const bool sub = submit_cb("volume integer upload submit");
+            destroy_buffer(ctx, sb, sm);
+            return sub;
+        };
+        iok = iok && upload_i(ivu) && upload_i(ivi);
+        VkSampler ismp = VK_NULL_HANDLE;
+        iok = iok &&
+               create_int_sampler(ctx, VK_FILTER_NEAREST,
+                                  VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                  VK_BORDER_COLOR_INT_TRANSPARENT_BLACK,
+                                  &ismp);
+        VkDeviceMemory om = VK_NULL_HANDLE;
+        VkBuffer ob = make_buffer(ctx, kOutBytes,
+                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &om);
+        iok = iok && ob != VK_NULL_HANDLE;
+        struct IntCase {
+            const char* spv;
+            Image* img;
+            const std::vector<uint8_t>* want;
+            const char* label;
+        } icases[] = {
+            {"volume_fetch_u.spv", &ivu, &want_u,
+             "volume RGBA8_UINT texelFetch"},
+            {"volume_fetch_i.spv", &ivi, &want_i,
+             "volume RGBA8_SINT texelFetch"},
+            {"volume_sample_u.spv", &ivu, &want_u,
+             "volume RGBA8_UINT nearest Lod-0 sample"},
+            {"volume_sample_i.spv", &ivi, &want_i,
+             "volume RGBA8_SINT nearest Lod-0 sample"},
+        };
+        for (const IntCase& c : icases) {
+            IntPipeline ip{};
+            bool made = iok && create_int_pipeline(ctx, c.spv, &ip);
+            EXPECT(made, (std::string("volume integer pipeline: ") + c.spv).c_str());
+            if (!made) {
+                destroy_int_pipeline(ctx, &ip);
+                iok = false;
+                continue;
+            }
+            void* mapped = nullptr;
+            if (vkMapMemory(ctx.device, om, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+                VK_SUCCESS) {
+                std::memset(mapped, 0, kOutBytes);
+                vkUnmapMemory(ctx.device, om);
+            }
+            update_int_desc(ctx, ip, c.img->view, ismp, ob, kOutBytes);
+            VkResult sr = VK_SUCCESS;
+            bool good = dispatch_int(ctx, ip, &sr) && sr == VK_SUCCESS;
+            uint32_t mismatches = 0;
+            if (good &&
+                vkMapMemory(ctx.device, om, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+                    VK_SUCCESS) {
+                const uint8_t* got = static_cast<const uint8_t*>(mapped);
+                if (std::memcmp(got, c.want->data(), kOutBytes) != 0) {
+                    for (size_t i = 0; i < 32 * 4; ++i) {
+                        uint32_t g = 0, wv = 0;
+                        std::memcpy(&g, got + i * 4, 4);
+                        std::memcpy(&wv, c.want->data() + i * 4, 4);
+                        if (g != wv) {
+                            if (mismatches < 4)
+                                std::fprintf(stderr,
+                                             "  %s mismatch %zu: got %08x "
+                                             "want %08x\n",
+                                             c.label, i, g, wv);
+                            ++mismatches;
+                        }
+                    }
+                }
+                out_all.insert(out_all.end(), got, got + kOutBytes);
+                vkUnmapMemory(ctx.device, om);
+            } else {
+                good = false;
+            }
+            EXPECT(good && mismatches == 0, c.label);
+            if (good && mismatches == 0)
+                std::printf("ok   %s: 128/128 words exact (zero/sign "
+                            "extended)\n", c.label);
+            iok = iok && good && mismatches == 0;
+            destroy_int_pipeline(ctx, &ip);
+        }
+        destroy_buffer(ctx, ob, om);
+        if (ismp) vkDestroySampler(ctx.device, ismp, nullptr);
+        destroy_image(ctx, &ivu);
+        destroy_image(ctx, &ivi);
+        ok = ok && iok;
+    }
+
+    // ---- negative matrix: formats, usage, views, sampler mismatches, copies
+    {
+        auto expect_image_fail = [&](const char* what, VkImageType type,
+                                     uint32_t depth, uint32_t layers,
+                                     VkSampleCountFlagBits samples,
+                                     VkImageCreateFlags flags,
+                                     VkImageUsageFlags usage, VkFormat fmt,
+                                     uint32_t mips = 1) -> bool {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = type;
+            ii.format = fmt;
+            ii.extent = {8, 8, depth};
+            ii.mipLevels = mips;
+            ii.arrayLayers = layers;
+            ii.samples = samples;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = usage;
+            ii.flags = flags;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+            EXPECT(r != VK_SUCCESS, what);
+            if (r != VK_SUCCESS)
+                std::printf("ok   %s rejected loudly (VkResult %d)\n", what,
+                            static_cast<int>(r));
+            return r != VK_SUCCESS;
+        };
+        const VkImageType k3D = VK_IMAGE_TYPE_3D;
+        ok = ok && expect_image_fail(
+            "3D arrayLayers 2", k3D, 4, 2,
+            VK_SAMPLE_COUNT_1_BIT, 0, vol_usage, VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "3D 4x MSAA", k3D, 4, 1, VK_SAMPLE_COUNT_4_BIT, 0,
+            vol_usage, VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "3D colour attachment usage", k3D, 4, 1,
+            VK_SAMPLE_COUNT_1_BIT, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "3D storage usage", k3D, 4, 1, VK_SAMPLE_COUNT_1_BIT, 0,
+            VK_IMAGE_USAGE_STORAGE_BIT, VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "3D BC1 compressed", k3D, 4, 1, VK_SAMPLE_COUNT_1_BIT,
+            0, vol_usage, VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
+        ok = ok && expect_image_fail(
+            "3D ASTC compressed", k3D, 4, 1, VK_SAMPLE_COUNT_1_BIT,
+            0, vol_usage, VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
+        ok = ok && expect_image_fail(
+            "3D D24S8 depth format", k3D, 4, 1,
+            VK_SAMPLE_COUNT_1_BIT, 0, vol_usage, VK_FORMAT_D24_UNORM_S8_UINT);
+        ok = ok && expect_image_fail(
+            "3D RGB10A2 numeric format", k3D, 4, 1,
+            VK_SAMPLE_COUNT_1_BIT, 0, vol_usage,
+            VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+        ok = ok && expect_image_fail(
+            "3D cube-compatible flag", k3D, 4, 1,
+            VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+            vol_usage, VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "3D 2D_ARRAY compatible flag", k3D, 4, 1,
+            VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
+            vol_usage, VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "3D extent depth 0", k3D, 0, 1, VK_SAMPLE_COUNT_1_BIT,
+            0, vol_usage, VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "3D extent depth 257", k3D, 257, 1,
+            VK_SAMPLE_COUNT_1_BIT, 0, vol_usage,
+            VK_FORMAT_R8G8B8A8_UNORM);
+        ok = ok && expect_image_fail(
+            "3D integer mipLevels 2", k3D, 4, 1,
+            VK_SAMPLE_COUNT_1_BIT, 0, vol_usage, VK_FORMAT_R8G8B8A8_UINT, 2);
+
+        auto make_view_fail = [&](const char* what, Image& img,
+                                  VkImageViewType vt, uint32_t levels,
+                                  uint32_t base, uint32_t count) -> bool {
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = img.image;
+            vi.viewType = vt;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, base,
+                                   count};
+            VkImageView v = VK_NULL_HANDLE;
+            const VkResult r =
+                vkCreateImageView(ctx.device, &vi, nullptr, &v);
+            if (v) vkDestroyImageView(ctx.device, v, nullptr);
+            EXPECT(r != VK_SUCCESS, what);
+            if (r != VK_SUCCESS)
+                std::printf("ok   %s rejected loudly (VkResult %d)\n", what,
+                            static_cast<int>(r));
+            return r != VK_SUCCESS;
+        };
+        Image img2d{};
+        bool made2d = create_image_format(ctx, &img2d, 8, 8, vol_usage);
+        if (made2d) {
+            ok = ok && make_view_fail("3D view on 2D image", img2d,
+                                      VK_IMAGE_VIEW_TYPE_3D, 1, 0, 1);
+            make_view_fail("2D view with layerCount 2 on 2D image", img2d,
+                           VK_IMAGE_VIEW_TYPE_2D, 1, 0, 2);
+        }
+        ok = ok && make_view_fail("2D view on 3D image", tex,
+                                  VK_IMAGE_VIEW_TYPE_2D, kMips, 0, 1);
+        ok = ok && make_view_fail("2D_ARRAY view on 3D image", tex,
+                                  VK_IMAGE_VIEW_TYPE_2D_ARRAY, kMips, 0, 1);
+        ok = ok && make_view_fail("CUBE view on 3D image", tex,
+                                  VK_IMAGE_VIEW_TYPE_CUBE, kMips, 0, 1);
+        ok = ok && make_view_fail("3D view layerCount 2", tex,
+                                  VK_IMAGE_VIEW_TYPE_3D, kMips, 0, 2);
+        ok = ok && make_view_fail("3D view over mip count", tex,
+                                  VK_IMAGE_VIEW_TYPE_3D, kMips + 1, 0, 1);
+
+        // Descriptor/view mismatches and 3D anisotropy are rejected loudly;
+        // each runs on a fresh context so a failed submit cannot poison the
+        // shared device for later checks.
+        auto fresh_draw_reject = [&](const char* what, const char* frag,
+                                     VkImageType itype, uint32_t idepth,
+                                     VkImageViewType ivt, bool aniso) -> bool {
+            Ctx n;
+            if (!n.init(false)) return false;
+            VkRenderPass nrp = VK_NULL_HANDLE;
+            Image ntarget{}, nsrc{};
+            VkFramebuffer nfb = VK_NULL_HANDLE;
+            Pipeline np{};
+            bool good =
+                create_render_pass(n, &nrp) &&
+                create_image_format(
+                    n, &ntarget, kSize, kSize,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+                create_framebuffer(n, nrp, ntarget, &nfb, kSize) &&
+                create_texture_pipeline(n, nrp, frag, &np, kSize);
+            if (good) {
+                VkImageCreateInfo ii{};
+                ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+                ii.imageType = itype;
+                ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+                ii.extent = {8, 8, idepth};
+                ii.mipLevels = 1;
+                ii.arrayLayers = 1;
+                ii.samples = VK_SAMPLE_COUNT_1_BIT;
+                ii.tiling = VK_IMAGE_TILING_LINEAR;
+                ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                ii.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+                good = vkCreateImage(n.device, &ii, nullptr, &nsrc.image) ==
+                       VK_SUCCESS;
+                if (good) {
+                    VkMemoryRequirements req{};
+                    vkGetImageMemoryRequirements(n.device, nsrc.image, &req);
+                    VkMemoryAllocateInfo mai{};
+                    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                    mai.allocationSize = req.size;
+                    mai.memoryTypeIndex = 0;
+                    good = vkAllocateMemory(n.device, &mai, nullptr,
+                                            &nsrc.memory) == VK_SUCCESS &&
+                           vkBindImageMemory(n.device, nsrc.image,
+                                             nsrc.memory, 0) == VK_SUCCESS;
+                }
+                if (good) {
+                    VkImageViewCreateInfo vi{};
+                    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                    vi.image = nsrc.image;
+                    vi.viewType = ivt;
+                    vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+                    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                           1};
+                    good = vkCreateImageView(n.device, &vi, nullptr,
+                                             &nsrc.view) == VK_SUCCESS;
+                }
+            }
+            VkSampler smp = VK_NULL_HANDLE;
+            if (good) {
+                good = aniso
+                    ? create_sampler(
+                          n, VK_FILTER_LINEAR,
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &smp,
+                          VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false,
+                          VK_COMPARE_OP_NEVER, true, 4.0f)
+                    : create_sampler(n, VK_FILTER_NEAREST,
+                                     VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                     &smp);
+            }
+            VkDeviceMemory vbm = VK_NULL_HANDLE, rbm = VK_NULL_HANDLE;
+            VkBuffer nvb = VK_NULL_HANDLE, nrb = VK_NULL_HANDLE;
+            if (good) {
+                nvb = make_buffer(n, sizeof kQuad,
+                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vbm);
+                nrb = make_buffer(n, kSize * kSize * 4ull,
+                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rbm);
+                good = nvb && nrb;
+                if (good) {
+                    void* map = nullptr;
+                    if (vkMapMemory(n.device, vbm, 0, VK_WHOLE_SIZE, 0,
+                                    &map) == VK_SUCCESS) {
+                        std::memcpy(map, kQuad, sizeof kQuad);
+                        vkUnmapMemory(n.device, vbm);
+                    } else {
+                        good = false;
+                    }
+                }
+            }
+            VkResult sr = VK_SUCCESS;
+            std::vector<uint8_t> tmp;
+            if (good)
+                good = draw_textured(n, &np, nrp, nfb, ntarget, nsrc, smp,
+                                     nvb, nrb, rbm, &tmp, &sr, kSize);
+            EXPECT(good && sr != VK_SUCCESS, what);
+            if (good && sr != VK_SUCCESS)
+                std::printf("ok   %s rejected loudly (VkResult %d)\n", what,
+                            static_cast<int>(sr));
+            destroy_buffer(n, nvb, vbm);
+            destroy_buffer(n, nrb, rbm);
+            if (smp) vkDestroySampler(n.device, smp, nullptr);
+            destroy_pipeline(n, &np);
+            if (nfb) vkDestroyFramebuffer(n.device, nfb, nullptr);
+            destroy_image(n, &ntarget);
+            destroy_image(n, &nsrc);
+            if (nrp) vkDestroyRenderPass(n.device, nrp, nullptr);
+            n.destroy();
+            return good && sr != VK_SUCCESS;
+        };
+        ok = ok && fresh_draw_reject(
+            "sampler3D with 2D view", "volume_sample",
+            VK_IMAGE_TYPE_2D, 1, VK_IMAGE_VIEW_TYPE_2D, false);
+        ok = ok && fresh_draw_reject(
+            "sampler2D with 3D view", "texture_sample",
+            VK_IMAGE_TYPE_3D, 4, VK_IMAGE_VIEW_TYPE_3D, false);
+        ok = ok && fresh_draw_reject(
+            "sampler3D anisotropy", "volume_sample",
+            VK_IMAGE_TYPE_3D, 4, VK_IMAGE_VIEW_TYPE_3D, true);
+        destroy_image(ctx, &img2d);
+
+        // Bad 3D copy matrix (record-time rejection; destination untouched).
+        {
+            VkDeviceMemory bm = VK_NULL_HANDLE;
+            VkBuffer bb = make_buffer(ctx, 256,
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, &bm);
+            bool cok = bb != VK_NULL_HANDLE;
+            if (cok) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, bm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                std::memset(map, 0xA5, 256);
+                vkUnmapMemory(ctx.device, bm);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                auto add_bad = [&](int32_t zoff, uint32_t zdepth,
+                                   uint32_t base, uint32_t count) {
+                    VkBufferImageCopy r{};
+                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, base,
+                                          count};
+                    r.imageOffset = {0, 0, zoff};
+                    r.imageExtent = {4, 4, zdepth};
+                    vkCmdCopyImageToBuffer(ctx.cb, tex.image,
+                                           VK_IMAGE_LAYOUT_GENERAL, bb, 1,
+                                           &r);
+                };
+                add_bad(0, 0, 0, 1);
+                add_bad(3, 2, 0, 1);
+                add_bad(-1, 1, 0, 1);
+                add_bad(0, 1, 1, 1);
+                add_bad(0, 1, 0, 2);
+                VkBufferImageCopy bad_sz{};
+                bad_sz.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                bad_sz.imageExtent = {kTexDim, kTexDim, kBaseDepth};
+                vkCmdCopyImageToBuffer(ctx.cb, tex.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, bb, 1,
+                                       &bad_sz);
+                cok = submit_cb("volume bad copy submit");
+                if (cok) {
+                    VK_CHECK(vkMapMemory(ctx.device, bm, 0, VK_WHOLE_SIZE, 0,
+                                         &map));
+                    const uint8_t* p = static_cast<const uint8_t*>(map);
+                    bool untouched = true;
+                    for (size_t i = 0; i < 256; ++i)
+                        if (p[i] != 0xA5) untouched = false;
+                    vkUnmapMemory(ctx.device, bm);
+                    EXPECT(untouched, "bad 3D copy regions rejected loudly");
+                    if (untouched)
+                        std::printf("ok   volume bad copy matrix: z/layer/"
+                                    "overrun regions rejected, buffer "
+                                    "untouched\n");
+                    cok = cok && untouched;
+                }
+            }
+            ok = ok && cok;
+            destroy_buffer(ctx, bb, bm);
+        }
+    }
+
+    if (ok && out_path && *out_path) {
+        std::ofstream out(out_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(out_all.data()),
+                  static_cast<std::streamsize>(out_all.size()));
+        ok = static_cast<bool>(out);
+    }
+
+    destroy_pipeline(ctx, &p_sample);
+    destroy_pipeline(ctx, &p_lod);
+    destroy_pipeline(ctx, &p_2d);
+    destroy_buffer(ctx, vb, vb_mem);
+    destroy_buffer(ctx, rb, rb_mem);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    destroy_image(ctx, &target);
+    destroy_image(ctx, &tex);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    return ok;
+}
+
 int main() {
     Ctx ctx;
     if (!ctx.init()) {
@@ -4315,6 +5357,23 @@ int main() {
             return 1;
         }
         std::printf("test_textures integer: PASS\n");
+        return 0;
+    }
+
+    // G6.6l targeted row: bounded 3D/volume textures (host and RTL).
+    if (std::getenv("AURORA_VK_VOLUME_ONLY") ||
+        std::getenv("AURORA_VK_VOLUME_OUT")) {
+        const char* volume_out = std::getenv("AURORA_VK_VOLUME_OUT");
+        const bool volume_ok = test_volume(ctx, volume_out);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "volume test leaves no live ICD objects");
+        if (!volume_ok || g_failures) {
+            std::fprintf(stderr, "test_textures volume: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures volume: PASS\n");
         return 0;
     }
 

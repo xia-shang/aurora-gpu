@@ -1971,9 +1971,15 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     if (name == "@aurora.texture_sample_array" ||
         name == "@aurora.texture_fetch_array" ||
         name == "@aurora.texture_sample_i32_array" ||
-        name == "@aurora.texture_fetch_i32_array") {
+        name == "@aurora.texture_fetch_i32_array" ||
+        name == "@aurora.texture_sample_3d" ||
+        name == "@aurora.texture_fetch_3d" ||
+        name == "@aurora.texture_sample_i32_3d" ||
+        name == "@aurora.texture_fetch_i32_3d") {
         const bool sample = name == "@aurora.texture_sample_array" ||
-                            name == "@aurora.texture_sample_i32_array";
+                            name == "@aurora.texture_sample_i32_array" ||
+                            name == "@aurora.texture_sample_3d" ||
+                            name == "@aurora.texture_sample_i32_3d";
         int64_t desc = 0, comp = 0;
         if (!int_arg(0, &desc) || !int_arg(4, &comp)) return false;
         if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
@@ -1995,9 +2001,12 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         return true;
     }
     if (name == "@aurora.texture_sample_grad_array" ||
-        name == "@aurora.texture_sample_dref_grad_array") {
-        // ra+0=u, +1=v, +2..+5=gradients, +6=reference (dref), +7=layer.
-        const bool dref = name == "@aurora.texture_sample_dref_grad_array";
+        name == "@aurora.texture_sample_dref_grad_array" ||
+        name == "@aurora.texture_sample_grad_3d" ||
+        name == "@aurora.texture_sample_dref_grad_3d") {
+        // ra+0=u, +1=v, +2..+5=gradients, +6=reference (dref), +7=layer/W.
+        const bool dref = name == "@aurora.texture_sample_dref_grad_array" ||
+                          name == "@aurora.texture_sample_dref_grad_3d";
         int64_t desc = 0, comp = 0;
         if (!int_arg(0, &desc)) return false;
         if (!dref && !int_arg(8, &comp)) return false;
@@ -2029,8 +2038,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
-    if (name == "@aurora.texture_sample_dref_array") {
-        // ra+0=u, +1=v, +2=reference, +7=layer; ra+3 holds descriptor offset.
+    if (name == "@aurora.texture_sample_dref_array" ||
+        name == "@aurora.texture_sample_dref_3d") {
+        // ra+0=u, +1=v, +2=reference, +7=layer/W; ra+3 holds descriptor offset.
         int64_t desc = 0;
         if (!int_arg(0, &desc))
             return fail("LLVM backend: Dref array descriptor argument");

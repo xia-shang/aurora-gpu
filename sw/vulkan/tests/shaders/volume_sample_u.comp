@@ -1,0 +1,15 @@
+#version 450
+// G6.6l: 3D unsigned integer nearest sampling at explicit Lod 0.
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) uniform usampler3D uTex;
+layout(std430, set = 0, binding = 1) buffer Out { uvec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 3u);
+    int y = int((i >> 2) & 3u);
+    int z = int(i >> 4);
+    vec3 uv = vec3(float(x) * 0.25 + 0.125, float(y) * 0.25 + 0.125, float(z) * 0.5 + 0.25);
+    data[i] = textureLod(uTex, uv, 0.0);
+}
