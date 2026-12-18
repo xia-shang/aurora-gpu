@@ -499,7 +499,7 @@ foreach(shader array_sample array_shadow array_bad_3d)
   add_custom_target(shader_${shader}_frag ALL
     DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
 endforeach()
-foreach(shader cube_sample cube_array_sample cube_lod cube_shadow cube_bad_implicit_shadow)
+foreach(shader cube_sample cube_array_sample cube_lod cube_shadow cube_array_shadow cube_integer_lod cube_bad_implicit_shadow)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -813,6 +813,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_array_bad_3d_frag shader_array_fetch shader_array_fetch_i
   shader_array_bad_storage shader_cube_sample_frag
   shader_cube_array_sample_frag shader_cube_lod_frag shader_cube_shadow_frag
+  shader_cube_array_shadow_frag shader_cube_integer_lod_frag
   shader_cube_bad_implicit_shadow_frag
   shader_bda shader_descriptor_indexing)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)

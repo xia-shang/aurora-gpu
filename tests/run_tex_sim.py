@@ -1906,7 +1906,8 @@ def main() -> int:
             got = int.from_bytes(
                 ref.memory[OUT_TEX + lane * 16 + ch * 4:
                            OUT_TEX + lane * 16 + ch * 4 + 4], "little")
-            want = f32_bits(face_pixel(layer, 0, 4, 4, ch) / 255.0)
+            # Array-image fill used the tag=1 face offset (layer + 13).
+            want = f32_bits(face_pixel(layer + 13, 0, 4, 4, ch) / 255.0)
             if got != want:
                 layer_ok = False
     check("cube array layer = face + cubeIndex*6 exact", layer_ok,

@@ -1476,6 +1476,10 @@ void test_array_textures() {
              "@aurora.texture_sample_cube", "TEX"},
             {"cube_shadow.frag.spv", false,
              "@aurora.texture_sample_dref_cube", "TEX"},
+            {"cube_array_shadow.frag.spv", true,
+             "@aurora.texture_sample_dref_cube_array", "TEX"},
+            {"cube_integer_lod.frag.spv", false,
+             "@aurora.texture_sample_i32_cube", "TEX"},
         };
         for (const CubeCase& c : ccases) {
             aurora::LlvmCompileResult lr = llvm_compile(shader(c.spv));
@@ -1505,6 +1509,11 @@ void test_array_textures() {
         CHECK(bad.result.error.find("explicit Lod 0 only") !=
                   std::string::npos,
               "cube shadow rejection is explicit");
+        if (g_failures == 0)
+            std::printf("  cube textures/LLVM: samplerCube/samplerCubeArray/"
+                        "usamplerCube + explicit-Lod cube/cube-array shadow "
+                        "-> grad/sample/i32/dref cube intrinsics; implicit "
+                        "cube shadow rejected\n");
     }
     {
         aurora::LlvmCompileResult lr =
@@ -1516,7 +1525,7 @@ void test_array_textures() {
     }
     std::printf("  array textures/LLVM: sampler2DArray/usampler2DArray/"
                 "isampler2DArray + shadow -> TEX/TLD/TEX.GRAD array "
-                "intrinsics; cube/3D/storage arrays rejected\n");
+                "intrinsics; 3D/storage arrays rejected\n");
 }
 
 void test_integer_textures() {
