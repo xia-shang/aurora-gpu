@@ -6,11 +6,14 @@ docs/01-isa.md §4):
 
 * v1 class-0 IMAD.WIDE / IADD64 / ISUB64 / SETP.EQ64;
 * class-7 AND64/OR64/XOR64, SHL64/SHR64/SAR64, SETP.*64, SEL64,
-  SEXT64/ZEXT64, MOV64 and LEA.64 (register pairs, aligned even bases, low
-  word first);
+  SEXT64/ZEXT64/NEG64/NOT64, MOV64, LEA.64 and the op-31 wide-binary group
+  MUL64/DIV64/REM64/MIN64/MAX64 (register pairs, aligned even bases, low word
+  first) plus class-7 immediate forms;
 * wraparound/carry/borrow, bitwise results, shift counts 0/31/32/63/64/65/
-  127, signed and unsigned compares, selects, widen/extend, R0 pair
-  behaviour, uniform-pair/scalar operands, predicated and divergent execution;
+  127, signed and unsigned compares, selects, widen/extend/negate/not,
+  multiply extremes, divide/remainder signs/truncation and deterministic
+  divide-by-zero/INT64_MIN/-1 cases, min/max, immediates, R0 pair behaviour,
+  uniform-pair/scalar operands, predicated and divergent execution;
 * raw illegal encodings (odd/misaligned pairs, predicate and reserved fields)
   fault with ILLEGAL_INSTRUCTION (code 1) in both models.
 
@@ -211,6 +214,115 @@ def arithmetic_source() -> str:
     return "\n".join(lines) + "\n"
 
 
+def wide_source() -> str:
+    """Directed 64-bit multiply/divide/remainder/min/max/negate/not and
+    class-7 immediate forms (docs/16-aisa-v2.md §9.9)."""
+    M = (1 << 64) - 1
+    MIN = 1 << 63
+    MAX = (1 << 63) - 1
+    lines = [
+        "; alu64 wide binary / minmax / negate / not / immediates / uniform",
+        "    .isa v2",
+        "    .text",
+        "    .kernel alu64_wide",
+        "    MOV R20, 0x2000",
+        "    MOV R21, 0",
+    ]
+    off = 0
+
+    def set_pair(lo_reg: int, value: int) -> None:
+        lines.extend(mov64(lo_reg, value).rstrip("\n").split("\n"))
+
+    def emit_pair(*insts: str, lo_reg: int = 18) -> None:
+        nonlocal off
+        lines.extend("    " + x for x in insts)
+        lines.append(store_pair(off, lo_reg))
+        off += 8
+
+    def pair_op(text: str, a: int, b: int) -> None:
+        set_pair(4, a)
+        set_pair(6, b)
+        emit_pair(text)
+
+    for op in ("MUL64", "MUL64.U64"):
+        for a, b in ((MIN, MIN), (MIN, M), (MAX, MAX), (M, M),
+                     (0, M), (0x0000000100000002, 0x0000000100000003),
+                     (0xFFFFFFFF00000000, 0x0000000100000000)):
+            pair_op(f"{op} R18, R4, R6", a, b)
+
+    div_cases = [(7, 3), (M, 3), (7, M), (M, M),
+                 (MIN, M), (MIN, 1), (0, M), (MIN, 0), (M, 0),
+                 (MAX, 3)]
+    for a, b in div_cases:
+        pair_op("DIV64 R18, R4, R6", a, b)
+        pair_op("REM64 R18, R4, R6", a, b)
+    for a, b in ((M, 2), (MIN, 3), (12345, 100), (M, 0), (0, 0)):
+        pair_op("DIV64.U64 R18, R4, R6", a, b)
+        pair_op("REM64.U64 R18, R4, R6", a, b)
+
+    for op in ("MIN64", "MIN64.U64", "MAX64", "MAX64.U64"):
+        pair_op(f"{op} R18, R4, R6", MIN, MAX)
+        pair_op(f"{op} R18, R4, R6", M, 5)
+
+    for op, a in (("NEG64", 1), ("NEG64", MIN), ("NEG64", 0),
+                  ("NOT64", 0), ("NOT64", 0x0123456789ABCDEF),
+                  ("NOT64", M)):
+        set_pair(4, a)
+        emit_pair(f"{op} R18, R4")
+
+    a = 0x8521FEDCBA987654
+    imm_cases = (
+        "AND64 R18, R4, -1", "OR64 R18, R4, 0x1234",
+        "XOR64 R18, R4, -12345", "SHL64 R18, R4, 33",
+        "SHR64 R18, R4, 4", "SAR64 R18, R4, 7",
+        "MUL64 R18, R4, -7", "MUL64.U64 R18, R4, 131071",
+        "DIV64 R18, R4, -3", "DIV64.U64 R18, R4, 5",
+        "REM64 R18, R4, -3", "REM64.U64 R18, R4, 5",
+        "MIN64 R18, R4, -100", "MAX64.U64 R18, R4, -1",
+    )
+    set_pair(4, a)
+    for inst in imm_cases:
+        emit_pair(inst)
+    # Negative immediate payloads in shifts / divisions.
+    set_pair(4, M)
+    for inst in ("SHL64 R18, R4, 1", "SAR64 R18, R4, 1",
+                 "SHR64 R18, R4, 63", "DIV64 R18, R4, -3",
+                 "REM64 R18, R4, -3"):
+        emit_pair(inst)
+
+    # Uniform pair source (UR4:UR5) and scalar shift count (UR4).
+    lines += [
+        "    MOV.U UR4, 0x1111",
+        "    MOV.U UR5, 0x2222",
+        "    MOV.U UR6, 37",
+    ]
+    set_pair(4, 0x0000000100000002)
+    emit_pair("MUL64 R18, R4, UR4")
+    emit_pair("DIV64.U64 R18, R4, UR4")
+    emit_pair("MIN64.U64 R18, R4, UR4")
+    emit_pair("MAX64 R18, R4, UR4")
+    emit_pair("SHL64 R18, R4, UR6")
+    emit_pair("NEG64 R18, UR4")
+    emit_pair("NOT64 R18, UR4")
+
+    # Predication: inactive lanes (block=1 here) leave the destination pair
+    # untouched, even for the multi-cycle divide/remainder ops.
+    lines += [
+        "    SETP.EQ P0, R0, R0",
+        "    MOV R18, 0x1234",
+        "    MOV R19, 0x5678",
+    ]
+    set_pair(6, M)
+    emit_pair("@!P0 DIV64 R18, R4, R6")
+    emit_pair("@P0 MUL64 R18, R4, R6")
+    emit_pair("@P0 DIV64.U64 R18, R4, R6")
+    emit_pair("@!P0 REM64 R18, R4, R6")
+    emit_pair("@P0 NEG64 R18, R4")
+    emit_pair("@!P0 NOT64 R18, R4")
+    lines.append("    EXIT")
+    return "\n".join(lines) + "\n"
+
+
 def divergence_source() -> str:
     return f"""; alu64 predication / divergence / reconvergence (block 32)
     .isa v2
@@ -252,6 +364,17 @@ join:
     SETP.GT64.U64 P2, R12, R8
     SEXT64 R22, R1
     ZEXT64 R24, R1
+
+    ; Predicated/divergent 64-bit multiply/divide/remainder/min/max/neg/not.
+    SETP.GT64.U64 P3, R12, R8
+    @P3 MUL64 R14, R12, R6
+    @!P3 REM64 R14, R12, R6
+    @P0 NEG64 R16, R16
+    @!P0 NOT64 R16, R16
+    @P1 DIV64 R18, R16, R6
+    @!P1 MIN64 R18, R16, R12
+    MAX64 R22, R12, R8
+    MUL64 R24, R4, R6
 
     STG [R20+0x00], R12
     STG [R20+0x04], R13
@@ -401,7 +524,36 @@ def bad_encodings() -> list[tuple[str, isa.Instruction]]:
         ("and64 imm18 nonzero", I(cls=S, op=21, rd=4, ra=4, rb=6, imm18=1)),
         ("mov64 ra uniform out of range", I(cls=S, op=30, rd=4, ra=16,
                                             ra_uni=True)),
-        ("sys reserved opcode 31", I(cls=S, op=31)),
+        ("sys op31 reserved selector 5", I(cls=S, op=31, rd=4, ra=4, rb=6,
+                                            rc=5)),
+        ("sys op31 reserved selector 0x15", I(cls=S, op=31, rd=4, ra=4,
+                                              rb=6, rc=0x15)),
+        ("mul64 rd odd", I(cls=S, op=31, rd=5, ra=4, rb=6, rc=0)),
+        ("div64 ra odd", I(cls=S, op=31, rd=4, ra=5, rb=6, rc=1)),
+        ("rem64 rb odd", I(cls=S, op=31, rd=4, ra=4, rb=7, rc=2)),
+        ("min64 typ reserved", I(cls=S, op=31, rd=4, ra=4, rb=6, rc=3,
+                                 typ=2)),
+        ("max64 reg imm18 nonzero", I(cls=S, op=31, rd=4, ra=4, rb=6,
+                                      rc=4, imm18=1)),
+        ("mul64 imm rb nonzero", I(cls=S, op=31, rd=4, ra=4, rb=6,
+                                   rc=0x10)),
+        ("div64 imm rb_uni", I(cls=S, op=31, rd=4, ra=4, rb_uni=True,
+                               rc=0x11)),
+        ("rem64 imm typ reserved", I(cls=S, op=31, rd=4, ra=4, rc=0x12,
+                                     typ=4)),
+        ("wide64 rd_uni", I(cls=S, op=31, rd_uni=True, rd=4, ra=4, rb=6,
+                            rc=0)),
+        ("wide64 sat", I(cls=S, op=31, rd=4, ra=4, rb=6, rc=0, sat=True)),
+        ("neg64 ra odd", I(cls=S, op=29, rd=4, ra=5, imm18=2)),
+        ("not64 rd odd", I(cls=S, op=29, rd=5, ra=4, imm18=3)),
+        ("ext64 selector reserved", I(cls=S, op=29, rd=4, ra=4, imm18=4)),
+        ("neg64 rb nonzero", I(cls=S, op=29, rd=4, ra=4, rb=1, imm18=2)),
+        ("and64 imm rb nonzero", I(cls=S, op=21 | isa.OP_IMM_FORM, rd=4,
+                                   ra=4, rb=6, imm18=1)),
+        ("xor64 imm rb_uni", I(cls=S, op=23 | isa.OP_IMM_FORM, rd=4, ra=4,
+                               rb_uni=True, imm18=1)),
+        ("sar64 imm typ nonzero", I(cls=S, op=26 | isa.OP_IMM_FORM, rd=4,
+                                    ra=4, typ=1, imm18=1)),
     ]
 
 
@@ -424,6 +576,7 @@ def main() -> int:
     total_cycles = 0
     for name, source, block in (
             ("alu64_arith", arithmetic_source(), 1),
+            ("alu64_wide", wide_source(), 1),
             ("alu64_div", divergence_source(), 32)):
         program, image = assemble_file(source, build, name)
         results = run_sim(args.sim, image, block,
@@ -458,7 +611,7 @@ def main() -> int:
         faults += 1
     print(f"ok   illegal-encodings: {faults}/{faults} fault code 1 in emulator "
           f"and RTL")
-    print(f"\nPASS alu64 RTL differential: 2 programs, {faults} illegal "
+    print(f"\nPASS alu64 RTL differential: 3 programs, {faults} illegal "
           f"encodings, {REGION_SIZE // 4} words match, {total_cycles} RTL "
           f"cycles")
     return 0

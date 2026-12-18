@@ -255,6 +255,8 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
     --sim "$SIM" --seeds 16 --instructions 150 --kind fp
   run_step "random-isa-mem" "fast" python3 tests/random_isa/run_random_isa.py \
     --sim "$SIM" --seeds 16 --instructions 150 --kind mem
+  # Bounded 64-bit integer ALU: directed wide mul/div/rem/min/max/neg/not,
+  # immediate forms and divergence differential plus seeded random i64 corpus.
   run_step "alu64-rtl" "fast" python3 tests/run_alu64_sim.py --sim "$SIM"
   run_step "random-isa-i64" "fast" python3 tests/random_isa/run_random_isa.py \
     --sim "$SIM" --seeds 16 --instructions 150 --kind i64

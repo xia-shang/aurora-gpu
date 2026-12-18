@@ -292,6 +292,12 @@ I64_CORNERS = (
     0xFFFFFFFF,
 )
 I64_PAIRS = tuple(range(DEST_LO, DEST_HI, 2))  # R2:R3 .. R26:R27
+I64_FULL_CORNERS = (
+    0, 1, 2, 7, 63, 64, (1 << 31), (1 << 32) - 1, (1 << 32),
+    (1 << 63) - 1, (1 << 63), (1 << 64) - 1,
+    0xFFFFFFFF00000000, 0x00000000FFFFFFFF,
+    0x0123456789ABCDEF, 0xFEDCBA9876543210,
+)
 
 
 def seed_register_i64(rng: random.Random, rd: int) -> list[str]:
@@ -327,52 +333,79 @@ def alu64_reg(rng: random.Random) -> int:
 def alu64_instruction(rng: random.Random) -> str:
     roll = rng.random()
     dest = rng.choice(I64_PAIRS)
-    if roll < 0.15:
+    pre, sep = alu64_pred_prefix(rng)
+    if roll < 0.10:
         op = rng.choice(("IADD64", "ISUB64"))
-        pre, sep = alu64_pred_prefix(rng)
         return (f"    {pre}{sep}{op} R{dest}, {alu64_pair(rng)}, "
                 f"{alu64_pair(rng)}")
-    if roll < 0.27:
+    if roll < 0.18:
         # IMAD.WIDE: scalar 32-bit sources, aligned 64-bit destination and
         # accumulator pairs.
-        pre, sep = alu64_pred_prefix(rng)
-        return (f"    {pre}{sep}IMAD.WIDE R{dest}, R{alu64_reg(rng)}, R{alu64_reg(rng)}, "
-                f"{alu64_pair(rng)}")
-    if roll < 0.42:
+        return (f"    {pre}{sep}IMAD.WIDE R{dest}, R{alu64_reg(rng)}, "
+                f"R{alu64_reg(rng)}, {alu64_pair(rng)}")
+    if roll < 0.28:
         op = rng.choice(("AND64", "OR64", "XOR64"))
-        pre, sep = alu64_pred_prefix(rng)
+        if rng.random() < 0.35:
+            imm = rng.randint(-131072, 131071)
+            return f"    {pre}{sep}{op} R{dest}, {alu64_pair(rng)}, {imm}"
         return (f"    {pre}{sep}{op} R{dest}, {alu64_pair(rng)}, "
                 f"{alu64_pair(rng)}")
-    if roll < 0.56:
+    if roll < 0.38:
         op = rng.choice(("SHL64", "SHR64", "SAR64"))
-        pre, sep = alu64_pred_prefix(rng)
+        if rng.random() < 0.35:
+            cnt = rng.choice((0, 1, 31, 32, 63, 64, 65, 127))
+            return f"    {pre}{sep}{op} R{dest}, {alu64_pair(rng)}, {cnt}"
         return (f"    {pre}{sep}{op} R{dest}, {alu64_pair(rng)}, "
                 f"R{alu64_reg(rng)}")
-    if roll < 0.66:
+    if roll < 0.45:
         op = rng.choice(("SEXT64", "ZEXT64"))
-        pre, sep = alu64_pred_prefix(rng)
         return f"    {pre}{sep}{op} R{dest}, R{alu64_reg(rng)}"
-    if roll < 0.74:
-        pre, sep = alu64_pred_prefix(rng)
+    if roll < 0.50:
         return f"    {pre}{sep}MOV64 R{dest}, {alu64_pair(rng)}"
-    if roll < 0.82:
-        pre, sep = alu64_pred_prefix(rng)
-        return f"    {pre}{sep}LEA.64 R{dest}, {alu64_pair(rng)}, R{alu64_reg(rng)}"
-    if roll < 0.92:
+    if roll < 0.55:
+        return f"    {pre}{sep}LEA.64 R{dest}, {alu64_pair(rng)}, " \
+               f"R{alu64_reg(rng)}"
+    if roll < 0.65:
         base = rng.choice(("SETP.NE64", "SETP.LT64", "SETP.LE64",
                            "SETP.GT64", "SETP.GE64"))
         if base != "SETP.NE64" and rng.random() < 0.5:
             base += ".U64"
         return (f"    {base} P{rng.randrange(8)}, {alu64_pair(rng)}, "
                 f"{alu64_pair(rng)}")
-    if roll < 0.95:
+    if roll < 0.68:
         return (f"    SETP.EQ64 P{rng.randrange(8)}, {alu64_pair(rng)}, "
                 f"{alu64_pair(rng)}")
-    if roll < 0.985:
+    if roll < 0.72:
         return (f"    SEL64 R{dest}, {alu64_pair(rng)}, {alu64_pair(rng)}, "
                 f"P{rng.randrange(8)}")
-    pre, sep = alu64_pred_prefix(rng)
-    return f"    {pre}{sep}MOV64 R{dest}, {alu64_pair(rng)}"
+    if roll < 0.90:
+        base = rng.choice(("MUL64", "DIV64", "REM64", "MIN64", "MAX64"))
+        if rng.random() < 0.5:
+            base += ".U64"
+        if rng.random() < 0.30:
+            imm = rng.choice((
+                -131072, -3, -1, 0, 1, 2, 3, 7, 31, 63, 100, 131071,
+                rng.randint(-131072, 131071)))
+            return f"    {pre}{sep}{base} R{dest}, {alu64_pair(rng)}, {imm}"
+        return (f"    {pre}{sep}{base} R{dest}, {alu64_pair(rng)}, "
+                f"{alu64_pair(rng)}")
+    if roll < 0.98:
+        base = rng.choice(("MUL64", "DIV64", "REM64", "MIN64", "MAX64",
+                           "AND64", "OR64", "XOR64", "SHL64", "SHR64",
+                           "SAR64"))
+        if base in ("MUL64", "DIV64", "REM64", "MIN64", "MAX64") and \
+                rng.random() < 0.5:
+            base += ".U64"
+        if base.startswith(("SHL", "SHR", "SAR")):
+            imm = rng.choice((0, 1, 7, 31, 32, 63, 64, 65, 127))
+        elif base.startswith(("AND64", "OR64", "XOR64")):
+            imm = rng.randint(-131072, 131071)
+        else:
+            imm = rng.choice((-131072, -7, -1, 0, 1, 3, 17, 999,
+                              131071))
+        return f"    {pre}{sep}{base} R{dest}, {alu64_pair(rng)}, {imm}"
+    op = rng.choice(("NEG64", "NOT64"))
+    return f"    {pre}{sep}{op} R{dest}, {alu64_pair(rng)}"
 
 
 def build_alu64_source(seed: int,
@@ -394,8 +427,23 @@ def build_alu64_source(seed: int,
         f"    IADD R{BASE}, R{BASE}, R{OFFSET}",
         f"    MOV R{BASE_HI}, 0",
     ]
-    for r in range(DEST_LO, DEST_HI + 1):
-        lines.extend(seed_register_i64(rng, r))
+    for r in range(DEST_LO, DEST_HI, 2):
+        if rng.random() < 0.35:
+            value = rng.choice(I64_FULL_CORNERS)
+            hi, lo = (value >> 32) & 0xFFFFFFFF, value & 0xFFFFFFFF
+            lines.extend([
+                f"    MOV R{r}, 0x{(lo >> 16) & 0xFFFF:x}",
+                f"    SHL R{r}, R{r}, 16",
+                f"    MOV R{TEMP}, 0x{lo & 0xFFFF:x}",
+                f"    OR R{r}, R{r}, R{TEMP}",
+                f"    MOV R{r + 1}, 0x{(hi >> 16) & 0xFFFF:x}",
+                f"    SHL R{r + 1}, R{r + 1}, 16",
+                f"    MOV R{TEMP}, 0x{hi & 0xFFFF:x}",
+                f"    OR R{r + 1}, R{r + 1}, R{TEMP}",
+            ])
+        else:
+            lines.extend(seed_register_i64(rng, r))
+            lines.extend(seed_register_i64(rng, r + 1))
     # Predicate patterns include lane-bit tests and threshold compares.
     lines += [
         "    S2R R28, %laneid",

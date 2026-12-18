@@ -200,6 +200,9 @@ object ISA {
     val SEL64 = 28
     val EXT64 = 29
     val MOV64 = 30
+    /** Class-7 op 31: wide-binary group selected by rc[3:0]; rc[4] selects
+      * the signed-18-bit immediate form (rb must be zero). */
+    val WIDE64 = 31
     // SETP64 imm18[2:0] selector.
     val CMP_NE = 0
     val CMP_LT = 1
@@ -209,6 +212,15 @@ object ISA {
     // EXT64 imm18[2:0] selector.
     val EXT_SEXT = 0
     val EXT_ZEXT = 1
+    val EXT_NEG = 2
+    val EXT_NOT = 3
+    // WIDE64 rc[3:0] sub-operation selector.
+    val WIDE_MUL = 0
+    val WIDE_DIV = 1
+    val WIDE_REM = 2
+    val WIDE_MIN = 3
+    val WIDE_MAX = 4
+    val WIDE_IMM_BIT = 0x10
   }
 
   object SR {
