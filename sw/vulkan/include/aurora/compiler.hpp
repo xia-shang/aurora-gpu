@@ -103,6 +103,14 @@ struct GraphicsInfo {
     // correction.  Integer varyings are always flat.
     std::vector<uint32_t> flat_input_locations;
     std::vector<uint32_t> noperspective_input_locations;
+    // G6.5 centroid interpolation: Centroid-decorated fragment inputs are
+    // evaluated at the first covered sample position (lowest sample id) of
+    // the primitive; NoPerspective may be combined with Centroid.  Flat
+    // inputs ignore the qualifier (flat forwarding wins).
+    std::vector<uint32_t> centroid_input_locations;
+    // Sample-decorated fragment inputs request per-sample shading regardless
+    // of the pipeline's sampleShadingEnable state.
+    std::vector<uint32_t> sample_input_locations;
     // G6.2d: the fragment shader evaluates OpDPdx/OpDPdy/OpFwidth and the
     // record carries the derivative area. `derivative_input_locations` lists
     // the varying locations whose derivatives are read; the ICD rejects any

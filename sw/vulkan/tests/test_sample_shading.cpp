@@ -11,7 +11,7 @@
 //     sample mask with per-sample shading;
 //   * the non-sample-shaded 4x/8x path (one fragment per pixel at the pixel
 //     centre) remains unchanged;
-//   * loud rejection of fractional minSampleShading and alpha-to-coverage.
+//   * loud rejection of out-of-range minSampleShading and alpha-to-coverage.
 // Every case is checked against an independent fixed-pattern model. When
 // AURORA_VK_SAMPLE_SHADING_OUT is set, every attachment is dumped for the
 // RefBackend-vs-RTL byte differential driver.
@@ -957,10 +957,21 @@ bool test_validation(GfxContext& ctx) {
     PipelineOptions bad;
     bad.samples = 4;
     bad.sample_shading = true;
-    bad.min_sample_shading = 0.5f;
+    bad.min_sample_shading = 0.0f;
     EXPECT(create_graphics_pipeline(ctx, rp, bad, &p) ==
                VK_ERROR_FEATURE_NOT_PRESENT,
-           "fractional minSampleShading rejected loudly");
+           "minSampleShading <= 0 rejected loudly");
+    bad.min_sample_shading = 1.5f;
+    EXPECT(create_graphics_pipeline(ctx, rp, bad, &p) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "minSampleShading > 1 rejected loudly");
+    bad.min_sample_shading = 0.5f;
+    EXPECT(create_graphics_pipeline(ctx, rp, bad, &p) == VK_SUCCESS,
+           "fractional minSampleShading accepted");
+    if (p) {
+        vkDestroyPipeline(ctx.device, p, nullptr);
+        p = VK_NULL_HANDLE;
+    }
     bad = PipelineOptions{};
     bad.samples = 4;
     bad.sample_shading = false;
@@ -992,8 +1003,9 @@ bool test_validation(GfxContext& ctx) {
            "sampled 4x MSAA colour target rejected");
     if (img) vkDestroyImage(ctx.device, img, nullptr);
     vkDestroyRenderPass(ctx.device, rp, nullptr);
-    std::printf("sample_shading: validation: fractional minSampleShading, "
-                "alpha-to-coverage and sampled MSAA target rejected\n");
+    std::printf("sample_shading: validation: fractional minSampleShading "
+                "accepted; <=0/>1, alpha-to-coverage and sampled MSAA target "
+                "rejected\n");
     return true;
 }
 

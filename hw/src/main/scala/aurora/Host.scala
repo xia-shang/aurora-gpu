@@ -259,8 +259,9 @@ object HostRegs {
   // bit0: triangle records carry per-vertex Q8.24 attributes (assembler
   // interpolation mode); the rasterizer emits interpolated 1/w and attributes
   // in fragment words 5 and 8..11.
-  // bit1: extended 192-byte record with a second Q8.24 block (words 12..15).
+  // bit2: extended 192-byte record with a second Q8.24 block (words 12..15).
   // bit2/bit3: screen-linear (noperspective) interpolation for block 0/1.
+  // bit4/bit5: centroid interpolation for block 0/1 (first covered sample).
   val RASTER_INTERP = 0x0510
   // G6.5: 1 (legacy), 4 or 8 (fixed-pattern MSAA). Other values fault the
   // rasterizer (fault 2) instead of silently falling back to 1x.
@@ -281,10 +282,15 @@ object HostRegs {
   // Width 1.0 keeps the diamond-exit path; wider lines use the fixed-point
   // butt-capped rectangle test. Ignored for points/triangles.
   val RASTER_LINEWIDTH = 0x0524     // 16.16, 1.0..8.0, multiple of 1/16
-  // G6.5 sample-rate shading: bit0 emits one fragment record per covered
-  // sample at 4x/8x MSAA with sample-position interpolation and sample id /
-  // full coverage metadata. Other sample counts fault (2).
+  // G6.5 sample-rate shading: bit0 enables per-sample fragment records at
+  // 4x/8x MSAA with sample-position interpolation and sample id / full
+  // coverage metadata. RASTER_SHADED_SAMPLES selects the shaded subset
+  // (0 = all, 1..samples = lowest N covered samples).
   val RASTER_SAMPLE_SHADING = 0x0528 // RW bit0
+  // G6.5 fractional sample shading: number of covered samples shaded per
+  // pixel under RASTER_SAMPLE_SHADING (0 = all; 1..samples valid; values
+  // above the active sample count or non-zero without sample shading fault).
+  val RASTER_SHADED_SAMPLES = 0x052c // RW 4 bits
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
   // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the
   // hardware but this 32-bit CSR file exposes only the low 32 bits, which is

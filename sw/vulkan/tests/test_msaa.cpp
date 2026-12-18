@@ -635,7 +635,7 @@ bool test_capabilities(GfxContext& ctx) {
     VkPhysicalDeviceFeatures features{};
     vkGetPhysicalDeviceFeatures(ctx.phys, &features);
     EXPECT(features.sampleRateShading == VK_TRUE,
-           "sampleRateShading advertised (4x/8x, minSampleShading 1.0)");
+           "sampleRateShading advertised (4x/8x, minSampleShading in (0,1])");
 
     VkImageFormatProperties ifp{};
     VkResult r = vkGetPhysicalDeviceImageFormatProperties(
@@ -662,7 +662,7 @@ bool test_capabilities(GfxContext& ctx) {
                (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0,
            "sampled image format properties advertise 1x only");
     std::printf("msaa: caps: colour/depth 4x+8x advertised, sampleRateShading "
-                "true (minSampleShading=1.0)\n");
+                "true (minSampleShading in (0,1])\n");
     return true;
 }
 
@@ -1214,10 +1214,21 @@ bool test_validation(GfxContext& ctx) {
     bad = PipelineOptions{};
     bad.samples = 4;
     bad.sample_shading = true;
-    bad.min_sample_shading = 0.5f;
+    bad.min_sample_shading = 0.0f;
     EXPECT(create_graphics_pipeline(ctx, rp4, bad, &p) ==
                VK_ERROR_FEATURE_NOT_PRESENT,
-           "fractional minSampleShading rejected");
+           "minSampleShading <= 0 rejected");
+    bad.min_sample_shading = 1.5f;
+    EXPECT(create_graphics_pipeline(ctx, rp4, bad, &p) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "minSampleShading > 1 rejected");
+    bad.min_sample_shading = 0.5f;
+    EXPECT(create_graphics_pipeline(ctx, rp4, bad, &p) == VK_SUCCESS,
+           "fractional minSampleShading accepted");
+    if (p) {
+        vkDestroyPipeline(ctx.device, p, nullptr);
+        p = VK_NULL_HANDLE;
+    }
     bad = PipelineOptions{};
     bad.samples = 4;
     bad.sample_shading = true;
@@ -1257,7 +1268,8 @@ bool test_validation(GfxContext& ctx) {
         vkDestroyRenderPass(ctx.device, rp_ms, nullptr);
     }
     std::printf("msaa: validation: 2x/16x, 4x/8x sampled/transfer, sample "
-                "mismatch and fractional sample shading rejected loudly\n");
+                "mismatch, out-of-range minSampleShading and alpha-to-coverage "
+                "rejected; fractional minSampleShading accepted\n");
     return true;
 }
 

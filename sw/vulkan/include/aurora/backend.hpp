@@ -614,7 +614,9 @@ struct RasterJob {
     // G6.2 second varying block and interpolation mode. When `attr2_offset`
     // is non-zero the assembler/rasterizer use the extended 192-byte
     // triangle-record layout. `interp_mode` bit0/bit1 select screen-linear
-    // (noperspective) interpolation for block 0/1.
+    // (noperspective) interpolation for block 0/1; bit2/bit3 select centroid
+    // interpolation for block 0/1 (first covered sample position; sample
+    // shading overrides centroid with the shaded sample position).
     uint32_t attr2_offset = 0;
     uint32_t interp_mode = 0;
     // G6.2d: request ddx/ddy for both interpolated blocks. The rasterizer
@@ -628,10 +630,14 @@ struct RasterJob {
     // 24-bit sample depths (words 17..20 at 4x, words 17..24 at 8x).
     // Unsupported counts are rejected by the backend.
     uint32_t samples = 1;
-    // G6.5 sample-rate shading (4x/8x only): one fragment record per covered
-    // sample, with sample-position depth/varyings and the sample id/full
-    // coverage metadata in the side record.
+    // G6.5 sample-rate shading (4x/8x only): one fragment record per selected
+    // covered sample, with sample-position depth/varyings and the sample
+    // id/full coverage metadata in the side record.  `shaded_samples` is the
+    // number of covered samples to shade per pixel (1..samples, 0 = all);
+    // fractional values use the lowest N covered sample ids and replicate
+    // their result to the remaining covered samples.
     bool sample_shading = false;
+    uint32_t shaded_samples = 0;
 
     // G6.1b input assembly. `topology` follows the Vulkan primitive order:
     // 0 triangle list, 1 triangle strip, 2 triangle fan, 3 point list,

@@ -476,6 +476,35 @@ foreach(shader sample_shade sample_mask)
     DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
 endforeach()
 
+# G6.5 centroid interpolation and Sample input qualifier shaders.
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/centroid.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/centroid.${ext}"
+            -o "${DEMO_SPV_DIR}/centroid.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/centroid.${ext}"
+    COMMENT "glslangValidator centroid.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_centroid_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/centroid.${ext}.spv")
+endforeach()
+foreach(shader centroid_deriv_bad sample_qual)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+            -o "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+    COMMENT "glslangValidator ${shader}.frag"
+    VERBATIM)
+  add_custom_target(shader_${shader}_frag ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
+endforeach()
+
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/deriv_bad.frag.spv"
   COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -860,6 +889,8 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_integer_sample_u shader_integer_sample_i shader_integer_implicit
   shader_deriv_frag shader_deriv_bad_frag
   shader_sample_shade_frag shader_sample_mask_frag
+  shader_centroid_vert shader_centroid_frag shader_centroid_deriv_bad_frag
+  shader_sample_qual_frag
   shader_texture_lod_bad_frag
   shader_array_sample_frag shader_array_shadow_frag
   shader_array_bad_3d_frag shader_array_fetch shader_array_fetch_i
@@ -1056,6 +1087,20 @@ target_compile_definitions(test_sample_shading PRIVATE
 add_dependencies(test_sample_shading shader_triangle_vert shader_depth_tri_vert
   shader_depth_tri_frag shader_sample_shade_frag shader_sample_mask_frag)
 add_test(NAME sample_shading_host COMMAND test_sample_shading)
+
+# G6.5 centroid interpolation and fractional minSampleShading (host + RTL
+# byte exact differential).
+add_executable(test_centroid_fractional tests/test_centroid_fractional.cpp)
+target_include_directories(test_centroid_fractional PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_centroid_fractional PRIVATE vulkan_aurora)
+target_compile_definitions(test_centroid_fractional PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_centroid_fractional shader_triangle_vert
+  shader_triangle_frag shader_depth_tri_vert shader_depth_tri_frag
+  shader_sample_shade_frag shader_sample_mask_frag shader_centroid_vert
+  shader_centroid_frag shader_centroid_deriv_bad_frag shader_sample_qual_frag)
+add_test(NAME centroid_fractional_host COMMAND test_centroid_fractional)
 
 add_executable(test_textures tests/test_textures.cpp)
 target_include_directories(test_textures PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1648,6 +1693,16 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_sample_shading>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME centroid_fractional_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_centroid_fractional_rtl.py"
+            "$<TARGET_FILE:test_centroid_fractional>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(centroid_fractional_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.8: ROP v2 formats/blend/stencil/fast-clear/write-mask differential.
   add_test(NAME rop_v2_rtl
     COMMAND Python3::Interpreter

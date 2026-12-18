@@ -274,6 +274,46 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                  std::to_string(config.samples) + "x)";
         return false;
     }
+    // Fractional sample shading: 0 means all samples; otherwise 1..samples.
+    // Selection is the lowest N covered sample ids per pixel.
+    const uint32_t nsamples = config.samples;
+    if (!config.sample_shading && config.shaded_samples != 0) {
+        *error = "a shaded sample count requires sample_shading";
+        return false;
+    }
+    if (config.sample_shading && config.shaded_samples > nsamples) {
+        *error = "shaded sample count " +
+                 std::to_string(config.shaded_samples) +
+                 " exceeds the sample count";
+        return false;
+    }
+    const uint32_t shaded_req =
+        config.shaded_samples == 0 ? nsamples : config.shaded_samples;
+    if (config.sample_shading && shaded_req == 0) {
+        *error = "shaded sample count must be at least 1";
+        return false;
+    }
+    if (!config.varying_centroid.empty() &&
+        config.varying_centroid.size() != varying_offsets.size()) {
+        *error = "varying centroid flags must match the varying count";
+        return false;
+    }
+    auto varying_centroid = [&](uint32_t v) -> bool {
+        return !config.varying_centroid.empty() &&
+               config.varying_centroid[v] != 0;
+    };
+    bool any_centroid = false;
+    for (uint8_t c : config.varying_centroid)
+        if (c != 0) any_centroid = true;
+    if (any_centroid && !config.varying_deriv_offsets.empty()) {
+        for (uint32_t off : config.varying_deriv_offsets) {
+            if (off != 0) {
+                *error = "centroid interpolation with fragment "
+                         "derivatives is not supported";
+                return false;
+            }
+        }
+    }
     if (config.sample_shading && !config.varying_deriv_offsets.empty()) {
         for (uint32_t off : config.varying_deriv_offsets) {
             if (off != 0) {
@@ -726,12 +766,33 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                         if (coverage == 0) continue;
                     }
 
-                    // G6.5 per-sample shading: one fragment record per covered
-                    // sample, with depth and varyings at the sample position.
+                    // G6.5 per-sample shading: one fragment record per
+                    // selected covered sample, with depth and varyings at the
+                    // sample position.  Fractional sample shading selects the
+                    // lowest N covered samples; the record for the lowest
+                    // selected sample also owns the remaining covered samples
+                    // (replicated result, same depth) so every covered sample
+                    // is updated and the shader runs only N times per pixel.
                     if (config.sample_shading) {
-                        const uint32_t nsamples = config.samples;
+                        uint32_t selected = 0;
+                        uint32_t picked = 0;
+                        for (uint32_t s = 0;
+                             s < nsamples && picked < shaded_req; ++s) {
+                            if ((coverage & (1u << s)) != 0) {
+                                selected |= 1u << s;
+                                ++picked;
+                            }
+                        }
+                        const uint32_t unshaded = coverage & ~selected;
+                        uint32_t first = 0;
                         for (uint32_t s = 0; s < nsamples; ++s) {
-                            if ((coverage & (1u << s)) == 0) continue;
+                            if ((selected & (1u << s)) != 0) {
+                                first = s;
+                                break;
+                            }
+                        }
+                        for (uint32_t s = 0; s < nsamples; ++s) {
+                            if ((selected & (1u << s)) == 0) continue;
                             const float* pos = config.samples == 8
                                 ? kSamplePositions8[s]
                                 : kSamplePositions4[s];
@@ -790,8 +851,13 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                             }
                             if (sample_info) {
                                 RasterSampleInfo info;
-                                info.coverage_mask = 1u << s;
-                                info.depth[s] = sdepth;
+                                const uint32_t write_mask = (1u << s) |
+                                    (s == first ? unshaded : 0u);
+                                info.coverage_mask = write_mask;
+                                for (uint32_t t = 0; t < nsamples; ++t) {
+                                    if ((write_mask & (1u << t)) != 0)
+                                        info.depth[t] = sdepth;
+                                }
                                 sample_info->push_back(info);
                             }
                             local.fragments++;
@@ -831,15 +897,39 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     std::memcpy(rec + 12, &frag_w, 4);
                     const uint32_t facing = front ? 1u : 0u;
                     std::memcpy(rec + 16, &facing, 4);
+                    // Centroid-qualified varyings evaluate at the first
+                    // (lowest-id) covered sample position of this pixel; at 1x
+                    // there is a single centre sample so the pixel centre is
+                    // unchanged.  Non-centroid varyings stay at the centre.
+                    double centroid_x = dx;
+                    double centroid_y = dy;
+                    if (config.samples != 1 &&
+                        !config.varying_centroid.empty()) {
+                        for (uint32_t s = 0; s < nsamples; ++s) {
+                            if ((coverage & (1u << s)) == 0) continue;
+                            const float* pos = config.samples == 8
+                                ? kSamplePositions8[s]
+                                : kSamplePositions4[s];
+                            centroid_x = static_cast<double>(px) + pos[0];
+                            centroid_y = static_cast<double>(py) + pos[1];
+                            break;
+                        }
+                    }
                     for (uint32_t v = 0; v < varying_count; ++v) {
                         const uint8_t mode = varying_mode(v);
                         const uint32_t deriv_off =
                             config.varying_deriv_offsets.empty()
                                 ? 0
                                 : config.varying_deriv_offsets[v];
+                        const bool use_centroid =
+                            mode != 1 && varying_centroid(v);
+                        const double eval_x =
+                            use_centroid ? centroid_x : dx;
+                        const double eval_y =
+                            use_centroid ? centroid_y : dy;
                         for (uint32_t c = 0; c < 4; ++c) {
                             const float value =
-                                varying_value(v, c, dx, dy);
+                                varying_value(v, c, eval_x, eval_y);
                             std::memcpy(rec + varying_offsets[v] + 4 * c,
                                         &value, 4);
                             if (deriv_off != 0) {

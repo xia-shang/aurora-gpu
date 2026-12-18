@@ -37,6 +37,7 @@ static constexpr uint16_t REG_RASTER_POINTSIZE = 0x0520;
 static constexpr uint16_t REG_RASTER_LINEWIDTH = 0x0524;
 // G6.5 sample-rate shading selector (bit0).
 static constexpr uint16_t REG_RASTER_SAMPLE_SHADING = 0x0528;
+static constexpr uint16_t REG_RASTER_SHADED_SAMPLES = 0x052c;
 // G6.1 primitive assembler window (Host.scala ASM_BASE).
 static constexpr uint16_t REG_ASM_IN_BASE = 0x2000;
 static constexpr uint16_t REG_ASM_VCOUNT = 0x2004;
@@ -3887,10 +3888,11 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             (uint32_t)std::strtoul(attr.c_str(), nullptr, 0) & 0xFFFFu;
         host_write(REG_ASM_ATTR_OFF, attr_off);
         // Optional G6.2 second block and interpolation-mode bits, then the
-        // G6.5 sample count.
+        // G6.5 sample count, derivative flag, sample-shading flag and
+        // optional fractional shaded-sample count (0 = all).
         std::string attr2, mode;
         uint32_t attr2_off = 0, interp_mode = 0, sample_count = 1;
-        uint32_t deriv = 0, sample_shading = 0;
+        uint32_t deriv = 0, sample_shading = 0, shaded_samples = 0;
         if (ss >> attr2) {
           attr2_off =
               (uint32_t)std::strtoul(attr2.c_str(), nullptr, 0) & 0xFFFFu;
@@ -3901,11 +3903,13 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             if (ss >> samples) {
               sample_count =
                   (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 0xFu;
-              // G6.2d optional derivative flag, then an optional G6.5
-              // sample-shading flag. Only numeric tokens are consumed; the
-              // optional `K` point/line or `P` topology block follows them.
+              // G6.2d optional derivative flag, then optional G6.5
+              // sample-shading flag and fractional shaded-sample count.
+              // Only numeric tokens are consumed; the optional `K` point/line
+              // or `P` topology block follows them.
               std::string tok;
               bool have_deriv = false;
+              bool have_shading = false;
               ss >> std::ws;
               while (ss.peek() != 'P' && ss.peek() != 'K' &&
                      ss.peek() != EOF && (ss >> tok)) {
@@ -3914,8 +3918,11 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                 if (!have_deriv) {
                   deriv = v & 1u;
                   have_deriv = true;
-                } else {
+                } else if (!have_shading) {
                   sample_shading = v & 1u;
+                  have_shading = true;
+                } else {
+                  shaded_samples = v & 0xFu;
                   break;
                 }
               }
@@ -3927,10 +3934,13 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                    (attr_off != 0 ? 1u : 0u) |
                        (attr2_off != 0 ? 2u : 0u) |
                        ((interp_mode & 1u) ? 4u : 0u) |
-                       ((interp_mode & 2u) ? 8u : 0u));
+                       ((interp_mode & 2u) ? 8u : 0u) |
+                       ((interp_mode & 4u) ? 16u : 0u) |
+                       ((interp_mode & 8u) ? 32u : 0u));
         host_write(REG_RASTER_SAMPLES, sample_count);
         host_write(REG_RASTER_DERIV, deriv);
         host_write(REG_RASTER_SAMPLE_SHADING, sample_shading);
+        host_write(REG_RASTER_SHADED_SAMPLES, shaded_samples);
       } else {
         host_write(REG_ASM_ATTR_OFF, 0);
         host_write(REG_ASM_ATTR2_OFF, 0);
@@ -3938,6 +3948,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_RASTER_SAMPLES, 1);
         host_write(REG_RASTER_DERIV, 0);
         host_write(REG_RASTER_SAMPLE_SHADING, 0);
+        host_write(REG_RASTER_SHADED_SAMPLES, 0);
       }
       // Optional G6.11 point/line rasterization block:
       //   K <prim kind> <point size 16.16> [<line width 16.16>]
@@ -4103,7 +4114,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         uint32_t bits = (std::strtoul(attr.c_str(), nullptr, 0) != 0) ? 1u : 0u;
         std::string interp2, mode;
         uint32_t sample_count = 1;
-        uint32_t deriv = 0, sample_shading = 0;
+        uint32_t deriv = 0, sample_shading = 0, shaded_samples = 0;
         if (ss >> interp2) {
           if (std::strtoul(interp2.c_str(), nullptr, 0) != 0) bits |= 2u;
           if (ss >> mode) {
@@ -4111,12 +4122,15 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                 (uint32_t)std::strtoul(mode.c_str(), nullptr, 0);
             if (m & 1u) bits |= 4u;
             if (m & 2u) bits |= 8u;
+            if (m & 4u) bits |= 16u;
+            if (m & 8u) bits |= 32u;
             std::string samples;
             if (ss >> samples) {
               sample_count =
                   (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 0xFu;
               std::string tok;
               bool have_deriv = false;
+              bool have_shading = false;
               ss >> std::ws;
               while (ss.peek() != 'K' && ss.peek() != EOF && (ss >> tok)) {
                 const uint32_t v =
@@ -4124,8 +4138,11 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                 if (!have_deriv) {
                   deriv = v & 1u;
                   have_deriv = true;
-                } else {
+                } else if (!have_shading) {
                   sample_shading = v & 1u;
+                  have_shading = true;
+                } else {
+                  shaded_samples = v & 0xFu;
                   break;
                 }
               }
@@ -4136,11 +4153,13 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_RASTER_SAMPLES, sample_count);
         host_write(REG_RASTER_DERIV, deriv);
         host_write(REG_RASTER_SAMPLE_SHADING, sample_shading);
+        host_write(REG_RASTER_SHADED_SAMPLES, shaded_samples);
       } else {
         host_write(REG_RASTER_INTERP, 0);
         host_write(REG_RASTER_SAMPLES, 1);
         host_write(REG_RASTER_DERIV, 0);
         host_write(REG_RASTER_SAMPLE_SHADING, 0);
+        host_write(REG_RASTER_SHADED_SAMPLES, 0);
       }
       // Optional G6.11 point/line rasterizer block:
       //   K <prim kind> <point size 16.16> [<line width 16.16>]
