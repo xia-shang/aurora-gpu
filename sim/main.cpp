@@ -178,6 +178,76 @@ static constexpr uint16_t REG_MCU_EXT_IRQ_ORDER = 0x154c;
 static constexpr uint16_t REG_MCU_EXT_CP_BUSY_MASK = 0x1550;
 static constexpr uint16_t REG_MCU_EXT_IRQ_NESTED_TOTAL = 0x1554;
 static constexpr uint16_t REG_MCU_EXT_BOOT_INFO = 0x1558;
+// A2c packet-producer evidence and persistent boot/update metadata window.
+static constexpr uint16_t REG_A2C_PKT_JOBS = 0x17a0;
+static constexpr uint16_t REG_A2C_PKT_BUILT = 0x17a4;
+static constexpr uint16_t REG_A2C_PKT_DWORDS = 0x17a8;
+static constexpr uint16_t REG_A2C_PKT_LAST = 0x17ac;
+static constexpr uint16_t REG_A2C_PKT_TAIL = 0x17b0;
+static constexpr uint16_t REG_A2C_PKT_HEAD = 0x17b4;
+static constexpr uint16_t REG_A2C_PKT_BASE = 0x17b8;
+static constexpr uint16_t REG_A2C_PKT_BYTES = 0x17bc;
+static constexpr uint16_t REG_A2C_PKT_FENCE = 0x17c0;
+static constexpr uint16_t REG_A2C_BOOT_SLOT0_FLAGS = 0x17c4;
+static constexpr uint16_t REG_A2C_BOOT_SLOT0_VERSION = 0x17c8;
+static constexpr uint16_t REG_A2C_BOOT_SLOT0_LEN = 0x17cc;
+static constexpr uint16_t REG_A2C_BOOT_SLOT0_ADDR = 0x17d0;
+static constexpr uint16_t REG_A2C_BOOT_SLOT0_HASH = 0x17d4;
+static constexpr uint16_t REG_A2C_BOOT_SLOT1_FLAGS = 0x17f4;
+static constexpr uint16_t REG_A2C_BOOT_SLOT1_VERSION = 0x17f8;
+static constexpr uint16_t REG_A2C_BOOT_SLOT1_LEN = 0x17fc;
+static constexpr uint16_t REG_A2C_BOOT_SLOT1_ADDR = 0x1800;
+static constexpr uint16_t REG_A2C_BOOT_SLOT1_HASH = 0x1804;
+static constexpr uint16_t REG_A2C_BOOT_ROLLBACK_CTR = 0x1824;
+static constexpr uint16_t REG_A2C_BOOT_ROLLBACK_COUNT = 0x1828;
+static constexpr uint16_t REG_A2C_BOOT_UPDATE_ACCEPTED = 0x182c;
+static constexpr uint16_t REG_A2C_BOOT_UPDATE_REJECTED = 0x1830;
+static constexpr uint16_t REG_A2C_BOOT_DOWNGRADE_REJECTED = 0x1834;
+static constexpr uint16_t REG_A2C_BOOT_LAST_STATUS = 0x1838;
+static constexpr uint16_t REG_A2C_BOOT_LAST_VERSION = 0x183c;
+static constexpr uint16_t REG_A2C_BOOT_LAST_FAULT = 0x1840;
+static constexpr uint16_t REG_A2C_BOOT_COUNT = 0x1844;
+// A2c firmware packet-job spec offsets (sw/gpu-fw/gpu_mcu.h).
+static constexpr uint32_t MCU_PKT_JOB_KIND = 0;
+static constexpr uint32_t MCU_PKT_JOB_QID = 1;
+static constexpr uint32_t MCU_PKT_JOB_RING_BASE = 2;
+static constexpr uint32_t MCU_PKT_JOB_RING_SIZE = 3;
+static constexpr uint32_t MCU_PKT_JOB_FENCE_LO = 4;
+static constexpr uint32_t MCU_PKT_JOB_FENCE_HI = 5;
+static constexpr uint32_t MCU_PKT_JOB_PRIORITY = 6;
+static constexpr uint32_t MCU_PKT_JOB_OWNER = 7;
+static constexpr uint32_t MCU_PKT_JOB_ENGINE = 8;
+static constexpr uint32_t MCU_PKT_JOB_DESC = 9;
+static constexpr uint32_t MCU_PKT_JOB_TS_ADDR = 10;
+static constexpr uint32_t MCU_PKT_DISP_CODE = 11;
+static constexpr uint32_t MCU_PKT_DISP_CONST = 12;
+static constexpr uint32_t MCU_PKT_DISP_ENTRY = 13;
+static constexpr uint32_t MCU_PKT_DISP_GX = 14;
+static constexpr uint32_t MCU_PKT_DISP_GY = 15;
+static constexpr uint32_t MCU_PKT_DISP_GZ = 16;
+static constexpr uint32_t MCU_PKT_DISP_BX = 17;
+static constexpr uint32_t MCU_PKT_DISP_BY = 18;
+static constexpr uint32_t MCU_PKT_DISP_BZ = 19;
+static constexpr uint32_t MCU_PKT_DRAW_VS_CODE = 11;
+static constexpr uint32_t MCU_PKT_DRAW_VS_CONST = 12;
+static constexpr uint32_t MCU_PKT_DRAW_VS_GX = 13;
+static constexpr uint32_t MCU_PKT_DRAW_VS_GY = 14;
+static constexpr uint32_t MCU_PKT_DRAW_VS_GZ = 15;
+static constexpr uint32_t MCU_PKT_DRAW_VS_BX = 16;
+static constexpr uint32_t MCU_PKT_DRAW_VS_BY = 17;
+static constexpr uint32_t MCU_PKT_DRAW_VS_BZ = 18;
+static constexpr uint32_t MCU_PKT_DRAW_TRI_COUNT = 19;
+static constexpr uint32_t MCU_PKT_DRAW_VERTEX_BASE = 20;
+static constexpr uint32_t MCU_PKT_DRAW_FRAG_BASE = 21;
+static constexpr uint32_t MCU_PKT_DRAW_FB_BASE = 22;
+static constexpr uint32_t MCU_PKT_DRAW_COUNT_ADDR = 23;
+static constexpr uint32_t MCU_PKT_DRAW_FS_CODE = 24;
+static constexpr uint32_t MCU_PKT_DRAW_FS_CONST = 25;
+static constexpr uint32_t MCU_PKT_DRAW_FLAGS = 26;
+static constexpr uint32_t MCU_PKT_DRAW_VIEW_W = 27;
+static constexpr uint32_t MCU_PKT_DRAW_VIEW_H = 28;
+static constexpr uint32_t MCU_PKT_DRAW_DEPTH_BASE = 29;
+static constexpr uint32_t MCU_PKT_DRAW_VERTEX_COUNT = 30;
 // A2 firmware queue scheduler evidence window.
 static constexpr uint16_t REG_MCU_SCHED_STATE = 0x1680;
 static constexpr uint16_t REG_MCU_SCHED_SUBMITS = 0x1684;
@@ -246,6 +316,21 @@ static constexpr uint32_t MCU_CMD_KCMD_RING_CTL = 0x70;
 static constexpr uint32_t MCU_CMD_KCMD_DOORBELL = 0x71;
 static constexpr uint32_t MCU_CMD_KCMD_CLEAR_FAULT = 0x72;
 static constexpr uint32_t MCU_CMD_KCMD_QUERY = 0x73;
+static constexpr uint32_t MCU_CMD_PKT_JOB = 0x49;
+static constexpr uint32_t MCU_CMD_SVC_BOOT_ROLLBACK = 0x62;
+static constexpr uint32_t MCU_PKT_KIND_CONTROL = 0;
+static constexpr uint32_t MCU_PKT_KIND_DISPATCH = 1;
+static constexpr uint32_t MCU_PKT_KIND_DRAW = 2;
+static constexpr uint32_t MCU_UPD_OK = 0;
+static constexpr uint32_t MCU_UPD_BAD_MAGIC = 1;
+static constexpr uint32_t MCU_UPD_BAD_LENGTH = 2;
+static constexpr uint32_t MCU_UPD_BAD_CHECKSUM = 3;
+static constexpr uint32_t MCU_UPD_BAD_HASH = 4;
+static constexpr uint32_t MCU_UPD_BAD_VERSION = 5;
+static constexpr uint32_t MCU_UPD_ROLLED_BACK = 6;
+static constexpr uint32_t MCU_UPD_NO_ROLLBACK_SLOT = 7;
+static constexpr uint32_t MCU_UPD_MAGIC = 0x47505546u;
+static constexpr uint32_t MCU_UPD_TEST_LEN = 4u;
 
 static constexpr uint32_t MCU_QUEUE_DESC_RING_BASE_LO = 0;
 static constexpr uint32_t MCU_QUEUE_DESC_RING_BASE_HI = 1;
@@ -772,6 +857,74 @@ static void put_word64(uint64_t addr, uint64_t v) {
   put_word(addr + 4, (uint32_t)(v >> 32));
 }
 
+// Host-side SHA-256 matching the firmware gate (standard SHA-256 over the
+// little-endian payload bytes; digest words are big-endian 32-bit words).
+static uint32_t sha256_host_rr(uint32_t x, uint32_t n) {
+  return (x >> n) | (x << (32 - n));
+}
+static void sha256_host_block(uint32_t h[8], uint32_t w[16]) {
+  static const uint32_t k[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcFu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u};
+  uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],q=h[7];
+  for (uint32_t i=0;i<64;i++) {
+    uint32_t x;
+    if (i<16) x=w[i];
+    else {
+      uint32_t w15=w[(i-15)&15], w2=w[(i-2)&15];
+      uint32_t s0=sha256_host_rr(w15,7)^sha256_host_rr(w15,18)^(w15>>3);
+      uint32_t s1=sha256_host_rr(w2,17)^sha256_host_rr(w2,19)^(w2>>10);
+      x = w[i&15] = w[(i-16)&15]+s0+w[(i-7)&15]+s1;
+    }
+    uint32_t t1=q+(sha256_host_rr(e,6)^sha256_host_rr(e,11)^sha256_host_rr(e,25))+
+                  ((e&f)^(~e&g))+k[i]+x;
+    uint32_t t2=(sha256_host_rr(a,2)^sha256_host_rr(a,13)^sha256_host_rr(a,22))+
+                  ((a&b)^(a&c)^(b&c));
+    q=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;
+  }
+  h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=q;
+}
+static void sha256_host(uint32_t addr, uint32_t len, uint32_t out[8]) {
+  static const uint32_t iv[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+                                 0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+  uint32_t h[8], w[16];
+  for (int i=0;i<8;i++) h[i]=iv[i];
+  uint32_t n=len>>6, rem=len&63u;
+  auto swap = [](uint32_t x) {
+    return (x<<24)|((x&0xff00u)<<8)|((x>>8)&0xff00u)|(x>>24);
+  };
+  for (uint32_t b=0;b<n;b++) {
+    for (uint32_t i=0;i<16;i++) w[i]=swap(get_word(addr+(b<<6)+(i<<2)));
+    sha256_host_block(h,w);
+  }
+  for (int i=0;i<16;i++) w[i]=0;
+  for (uint32_t i=0;i<(rem>>2);i++) w[i]=swap(get_word(addr+(n<<6)+(i<<2)));
+  w[rem>>2]=0x80000000u;
+  if (rem>=56u) { sha256_host_block(h,w); for (int i=0;i<16;i++) w[i]=0; }
+  w[15]=len<<3;
+  sha256_host_block(h,w);
+  for (int i=0;i<8;i++) out[i]=h[i];
+}
+static void stage_update_header(uint32_t hdr, uint32_t version, uint32_t len) {
+  put_word(hdr+0, MCU_UPD_MAGIC);
+  put_word(hdr+4, version);
+  put_word(hdr+8, len);
+  put_word(hdr+12, 0);
+  put_word(hdr+16, MCU_UPD_MAGIC + version + len);
+  put_word(hdr+20, 0);
+  put_word(hdr+24, 0);
+  put_word(hdr+28, 0);
+  uint32_t digest[8];
+  sha256_host(hdr+64, len, digest);
+  for (int i=0;i<8;i++) put_word(hdr+4*(8+i), digest[i]);
+}
+
 // Flat vecadd image used by the firmware-driven DISPATCH test: 32 threads
 // compute C[i] = A[i] + B[i] with A[i]=i and B[i]=100+i, so C[i] = 100+2*i.
 // The AISA v1 words are the same ones tests/make_smoke.py assembles, so the
@@ -1009,7 +1162,7 @@ static bool a2b_color_ok(uint32_t base) {
 }
 
 // ---------------------------------------------------------------- GPU MCU
-// Download an RV32I firmware image into the MCU's private SRAM through the
+// Download an RV32IC firmware image into the MCU's private SRAM through the
 // host RAM-load window, then release the core from reset.
 static bool load_gpu_fw(const std::string &path) {
   std::ifstream f(path, std::ios::binary);
@@ -1064,6 +1217,17 @@ static bool mcu_wait(uint16_t addr, uint32_t mask, uint32_t value,
             << " ack=0x" << host_read(0x019c)
             << " irq=0x" << host_read(0x01a4) << std::dec << "\n";
   return false;
+}
+
+// Warm-reboot the MCU (MCU_CTL reset then boot) without rewriting SRAM: the
+// firmware image and persistent A2c boot/update metadata survive MCU reset,
+// so a pending update is consumed on the next boot. The directed script uses
+// the cold `FW` reload path to cover re-download as well.
+static bool mcu_reboot_fw() {
+  host_write(REG_MCU_CTL, 0x2u);
+  host_write(REG_MCU_CTL, 0x1u);
+  return mcu_wait(REG_MCU_STATUS, MCU_STATUS_FW_READY, MCU_STATUS_FW_READY,
+                  5000000, "firmware ready after reboot");
 }
 
 static bool mcu_cmd(uint8_t op, uint32_t arg, uint32_t *out,
@@ -1506,20 +1670,21 @@ static bool run_mcu_test() {
   all &= mcu_cmd(MCU_CMD_UPDATE_CHECK, 0x3600u, &v, &st) &&
          report("mcu-update-bad",
                 st == 1u && ((v >> 8) & 0xffu) == 1u, v, st);
-  const uint32_t magic = 0x47505546u;
-  put_word(0x3600, magic);
-  put_word(0x3604, 1u);
-  put_word(0x3608, 0x1000u);
-  put_word(0x360c, 0u);
-  put_word(0x3610, magic + 1u + 0x1000u + 0u);
+  // Valid staged update: 16-word header + SHA-256 digest over the 4-byte
+  // payload at header+64. Version 0x75 is above the initial rollback floor.
+  stage_begin();
+  for (int i = 0; i < (int)(MCU_UPD_TEST_LEN / 4u); i++)
+    put_word(0x3640u + 4u * (uint32_t)i, 0u);
+  stage_update_header(0x3600u, 0x75u, MCU_UPD_TEST_LEN);
+  stage_end();
   all &= mcu_cmd(MCU_CMD_UPDATE_CHECK, 0x3600u, &v, &st) &&
          report("mcu-update-good",
-                st == 0 && ((v >> 16) & 0xffffu) == 0x1000u &&
+                st == 0 && ((v >> 16) & 0xffffu) == MCU_UPD_TEST_LEN &&
                     ((v >> 8) & 0xffu) == 0u, v, st);
   all &= mcu_cmd(MCU_CMD_BOOT_INFO, 0u, &v, &st) &&
          report("mcu-update-status",
-                st == 0 && ((v >> 16) & 0xffffu) == 0x1000u &&
-                    ((v >> 8) & 0xffu) == 0u, v, st);
+                st == 0 && ((v >> 16) & 0xffffu) == MCU_UPD_TEST_LEN &&
+                    ((v >> 8) & 0xffu) == 0u && (v & 0xffu) == 0x74u, v, st);
 
   // ---------------------------------------------- A2 firmware queue scheduler
   // The firmware owns an 8-slot hardware queue descriptor table in MCU SRAM.
@@ -1658,10 +1823,12 @@ static bool run_mcu_test() {
                 get_word(0x1400u), pfence);
 
   // --- preemption at a workgroup boundary through the firmware scheduler.
-  // Queue 0 (priority 3) runs an 8-WG grid A; queue 1 (priority 1) is a
-  // 6-WG grid B waiting ready. Host requests preemption after >=2 workgroups
+  // Queue 0 (priority 3) runs a 128-WG grid A; queue 1 (priority 1) is a
+  // 16-WG grid B waiting ready. Host requests preemption after >=2 workgroups
   // launched; firmware honors it through the CP G7.7 preempt bit, pauses A,
-  // runs B to completion, then resumes A on explicit request.
+  // runs B to completion, then resumes A on explicit request. The larger grid
+  // leaves enough headroom for the host status query plus mailbox preempt
+  // round-trip while the compute grid is still mid-flight.
   all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) &&
          report("mcu-sched-preempt-disable", st == 0 && v == 0u, v, st);
   all &= mcu_cmd(MCU_CMD_SCHED_RESET, 0u, &v, &st) && st == 0 &&
@@ -1669,8 +1836,8 @@ static bool run_mcu_test() {
          mcu_cmd(MCU_CMD_SCHED_RESET, 2u, &v, &st) && st == 0;
   stage_begin();
   stage_preempt_grid_kernel();
-  put_word(0x11ffcu, 0);                 // last grid-A word: must stay 0 until resume
-  put_dispatch_desc(0x5100u, 0x8000u, 0u, 64u, 32u);
+  put_word(0x13ffcu, 0);                 // last grid-A word: must stay 0 until resume
+  put_dispatch_desc(0x5100u, 0x8000u, 0u, 128u, 32u);
   put_dispatch_fence_ring(0x5000u, 0x5100u, 0xA1u);
   put_dispatch_desc(0x5300u, 0x8000u, 0x200u, 16u, 32u);
   put_dispatch_fence_ring(0x5200u, 0x5300u, 0xB1u);
@@ -1713,7 +1880,7 @@ static bool run_mcu_test() {
                 (q0st & 0xfu) == MCU_QUEUE_PAUSED &&
                     (preinfo & 1u) != 0u &&
                     ((preinfo >> 8) & 0xffu) >= 1u &&
-                    ((preinfo >> 8) & 0xffu) < 64u &&
+                    ((preinfo >> 8) & 0xffu) < 128u &&
                     precycles > 0u && precycles < 200000u &&
                     host_read(REG_MCU_SCHED_PREEMPTIONS) == 1u &&
                     (host_read(REG_MCU_SCHED_PREEMPT_INFO) & 0xffu) == 0u &&
@@ -1722,8 +1889,8 @@ static bool run_mcu_test() {
   all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xf0u, 0x50u, 1000000u,
                   "preemption background queue done");
   all &= report("mcu-sched-preempt-paused-output",
-                get_word(0x11ffcu) == 0u,
-                get_word(0x11ffcu), get_word(0x18000u));
+                get_word(0x13ffcu) == 0u,
+                get_word(0x13ffcu), get_word(0x18000u));
   bool pre_b_ok = true;
   for (uint32_t wg = 0; wg < 16u; wg++) {
     for (uint32_t lane = 0; lane < 32u; lane++) {
@@ -1740,7 +1907,7 @@ static bool run_mcu_test() {
   all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0x0fu, 0x05u, 1000000u,
                   "preempted queue resumed and done");
   bool pre_a_ok = true;
-  for (uint32_t wg = 0; wg < 64u; wg++) {
+  for (uint32_t wg = 0; wg < 128u; wg++) {
     for (uint32_t lane = 0; lane < 32u; lane++) {
       const uint32_t want = wg * 69u + lane;
       if (get_word(0x10000u + 4u * (wg * 32u + lane)) != want)
@@ -2152,10 +2319,10 @@ static bool run_mcu_test() {
          report("mcu-svc-boot-info",
                 st == 0 && (v & 0xffu) == 0x74u &&
                     ((v >> 8) & 0xffu) == 0u &&
-                    ((v >> 16) & 0xffffu) == 0x1000u, v, st);
+                    ((v >> 16) & 0xffffu) == MCU_UPD_TEST_LEN, v, st);
   all &= mcu_cmd(MCU_CMD_SVC_UPDATE_CHECK, 0x3600u, &v, &st) &&
          report("mcu-svc-update-check",
-                st == 0 && ((v >> 16) & 0xffffu) == 0x1000u &&
+                st == 0 && ((v >> 16) & 0xffffu) == MCU_UPD_TEST_LEN &&
                     ((v >> 8) & 0xffu) == 0u, v, st);
 
   // --- A2b host/user-mode doorbell MMIO validation and fault evidence.
@@ -2473,6 +2640,316 @@ static bool run_mcu_test() {
                 host_read(REG_MCU_SCHED_PREEMPT_INFO));
   all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 && v == 0u &&
          mcu_cmd(MCU_CMD_SCHED_QUANTUM, 0u, &v, &st) && st == 0 && v == 0u;
+
+  // ------------------------------------ A2c firmware packet producer
+  // The host stages compact job specs, kernels, constants and geometry only:
+  // it never writes packet headers or payloads. The firmware constructs the
+  // packet stream and descriptors in GPU memory and arms packet-mode queues.
+  for (uint32_t q = 0; q < 8u; q++)
+    all &= mcu_cmd(MCU_CMD_SCHED_RESET, q, &v, &st) && st == 0;
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 && v == 0u;
+  const uint32_t PKT_SPEC = 0x90000u;
+  const uint32_t PKT_CTRL_RING = 0x91000u;
+  const uint32_t PKT_DISP_RING = 0x91200u;
+  const uint32_t PKT_DISP_DESC = 0x91400u;
+  const uint32_t PKT_TS = 0x93000u;
+  const uint32_t cp_pkt0 = host_read(REG_CP_PKT_PACKETS);
+  const uint32_t cp_pay0 = host_read(REG_CP_PKT_PAYLOAD_DWORDS);
+  const uint32_t a2c_built0 = host_read(REG_A2C_PKT_BUILT);
+  const uint32_t a2c_jobs0 = host_read(REG_A2C_PKT_JOBS);
+
+  // Control job: NOP + TIMESTAMP + FENCE packets.
+  stage_begin();
+  for (int i = 0; i < 32; i++) put_word(PKT_SPEC + 4u * (uint32_t)i, 0u);
+  for (int i = 0; i < 16; i++) put_word(PKT_CTRL_RING + 4u * (uint32_t)i, 0u);
+  put_word(PKT_TS, 0u);
+  put_word(PKT_TS + 4u, 0u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_KIND, MCU_PKT_KIND_CONTROL);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_QID, 4u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_RING_BASE, PKT_CTRL_RING);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_RING_SIZE, 0x100u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_FENCE_LO, 0x601u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_PRIORITY, 2u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_OWNER, 0x91u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_ENGINE, MCU_QUEUE_ENGINE_SHARED);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_TS_ADDR, PKT_TS);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_PKT_JOB, PKT_SPEC, &v, &st) &&
+         report("mcu-a2c-pkt-control-job",
+                st == 0 && v == ((3u << 8) | 4u) &&
+                    host_read(REG_A2C_PKT_JOBS) == a2c_jobs0 + 1u &&
+                    host_read(REG_A2C_PKT_BUILT) == a2c_built0 + 3u &&
+                    host_read(REG_A2C_PKT_DWORDS) >= 10u &&
+                    host_read(REG_A2C_PKT_TAIL) == 0x28u &&
+                    host_read(REG_A2C_PKT_BYTES) == 0x28u &&
+                    host_read(REG_A2C_PKT_BASE) == PKT_CTRL_RING &&
+                    host_read(REG_A2C_PKT_FENCE) == 0x601u &&
+                    (host_read(REG_A2C_PKT_LAST) & 0xffu) ==
+                        MCU_PKT_KIND_CONTROL &&
+                    ((host_read(REG_A2C_PKT_LAST) >> 8) & 0xffu) == 4u,
+                v, st);
+  uint32_t memv = 0;
+  all &= mcu_cmd(MCU_CMD_MEM_READ, PKT_CTRL_RING + 0u, &memv, &st) &&
+         report("mcu-a2c-pkt-control-ring-hdr",
+                st == 0 && memv == 0xC0010000u, memv, st);
+  all &= mcu_cmd(MCU_CMD_MEM_READ, PKT_CTRL_RING + 8u, &memv, &st) &&
+         mcu_cmd(MCU_CMD_MEM_READ, PKT_CTRL_RING + 0xCu, &v, &st) &&
+         report("mcu-a2c-pkt-control-ring-ts",
+                st == 0 && memv == 0xC0030007u && v == PKT_TS,
+                memv, v);
+  all &= mcu_cmd(MCU_CMD_MEM_READ, PKT_CTRL_RING + 0x18u, &memv, &st) &&
+         mcu_cmd(MCU_CMD_MEM_READ, PKT_CTRL_RING + 0x1Cu, &v, &st) &&
+         report("mcu-a2c-pkt-control-ring-fence",
+                st == 0 && memv == 0xC0030005u && v == 0x601u, memv, v);
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0x000f0000u, 0x00050000u,
+                  1000000u, "firmware packet control queue done");
+  uint32_t f4p = 0, q4p = 0;
+  all &= sched_query_cmd(4u, MCU_QUEUE_QUERY_STATUS, &q4p, &st) &&
+         sched_query_cmd(4u, MCU_QUEUE_QUERY_FENCE_LO, &f4p, &st) &&
+         report("mcu-a2c-pkt-control-done",
+                st == 0 && (q4p & 0xfu) == MCU_QUEUE_DONE && f4p == 0x601u &&
+                    get_word(PKT_TS) != 0u &&
+                    host_read(REG_A2C_PKT_HEAD) == 0x28u &&
+                    host_read(REG_CP_PKT_PACKETS) >= cp_pkt0 + 3u &&
+                    host_read(REG_CP_PKT_PAYLOAD_DWORDS) >= cp_pay0 + 7u &&
+                    host_read(REG_MCU_SCHED_FAULTS) == 0u,
+                q4p, host_read(REG_A2C_PKT_HEAD));
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 0u, &v, &st) && st == 0 && v == 0u;
+
+  // DISPATCH job: firmware builds the 64-byte descriptor and DISPATCH+FENCE
+  // packets; the CP executes the real vecadd kernel. Output must match the
+  // direct/legacy path exactly.
+  stage_begin();
+  stage_dispatch_kernel();
+  for (int i = 0; i < 32; i++) put_word(0x1200u + 4u * (uint32_t)i, 0u);
+  for (int i = 0; i < 32; i++) put_word(PKT_SPEC + 4u * (uint32_t)i, 0u);
+  for (int i = 0; i < 16; i++) put_word(PKT_DISP_RING + 4u * (uint32_t)i, 0u);
+  for (int i = 0; i < 16; i++) put_word(PKT_DISP_DESC + 4u * (uint32_t)i, 0xDEADBEEFu);
+  put_word(PKT_DISP_DESC + 0x00u, 0xDEADBEEFu);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_KIND, MCU_PKT_KIND_DISPATCH);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_QID, 5u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_RING_BASE, PKT_DISP_RING);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_RING_SIZE, 0x100u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_FENCE_LO, 0x602u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_PRIORITY, 2u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_OWNER, 0x92u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_ENGINE, MCU_QUEUE_ENGINE_COMPUTE);
+  put_word(PKT_SPEC + 4u * MCU_PKT_JOB_DESC, PKT_DISP_DESC);
+  put_word(PKT_SPEC + 4u * MCU_PKT_DISP_CODE, 0u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_DISP_CONST, 0x1800u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_DISP_ENTRY, 0u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_DISP_GX, 1u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_DISP_GY, 1u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_DISP_GZ, 1u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_DISP_BX, 32u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_DISP_BY, 1u);
+  put_word(PKT_SPEC + 4u * MCU_PKT_DISP_BZ, 1u);
+  stage_end();
+  const uint32_t built_before_disp = host_read(REG_A2C_PKT_BUILT);
+  const uint32_t pkt_before_disp = host_read(REG_CP_PKT_PACKETS);
+  all &= mcu_cmd(MCU_CMD_PKT_JOB, PKT_SPEC, &v, &st) &&
+         report("mcu-a2c-pkt-dispatch-job",
+                st == 0 && v == ((2u << 8) | 5u) &&
+                    host_read(REG_A2C_PKT_BUILT) == built_before_disp + 2u &&
+                    host_read(REG_A2C_PKT_TAIL) == 0x20u &&
+                    host_read(REG_A2C_PKT_BYTES) == 0x20u &&
+                    host_read(REG_A2C_PKT_FENCE) == 0x602u &&
+                    (host_read(REG_A2C_PKT_LAST) & 0xffu) ==
+                        MCU_PKT_KIND_DISPATCH,
+                v, st);
+  all &= mcu_cmd(MCU_CMD_MEM_READ, PKT_DISP_RING + 0u, &memv, &st) &&
+         report("mcu-a2c-pkt-dispatch-ring",
+                st == 0 && memv == 0xC0030001u, memv, st);
+  all &= mcu_cmd(MCU_CMD_MEM_READ, PKT_DISP_RING + 4u, &memv, &st) &&
+         mcu_cmd(MCU_CMD_MEM_READ, PKT_DISP_DESC + 0x00u, &v, &st) &&
+         report("mcu-a2c-pkt-dispatch-desc0",
+                st == 0 && memv == PKT_DISP_DESC && v == 0u, memv, v);
+  all &= mcu_cmd(MCU_CMD_MEM_READ, PKT_DISP_DESC + 0x10u, &memv, &st) &&
+         mcu_cmd(MCU_CMD_MEM_READ, PKT_DISP_DESC + 0x2Cu, &v, &st) &&
+         report("mcu-a2c-pkt-dispatch-desc1",
+                st == 0 && memv == 0x1800u && v == 32u, memv, v);
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0x00f00000u, 0x00500000u,
+                  2000000u, "firmware packet dispatch queue done");
+  bool pkt_out_ok = true;
+  for (int i = 0; i < 32; i++) {
+    if (get_word(0x1200u + 4u * (uint32_t)i) != 100u + 2u * (uint32_t)i)
+      pkt_out_ok = false;
+  }
+  uint32_t q5p = 0, f5p = 0;
+  all &= sched_query_cmd(5u, MCU_QUEUE_QUERY_STATUS, &q5p, &st) &&
+         sched_query_cmd(5u, MCU_QUEUE_QUERY_FENCE_LO, &f5p, &st) &&
+         report("mcu-a2c-pkt-dispatch-done",
+                pkt_out_ok && (q5p & 0xfu) == MCU_QUEUE_DONE &&
+                    f5p == 0x602u &&
+                    host_read(REG_A2C_PKT_HEAD) == 0x20u &&
+                    host_read(REG_CP_PKT_PACKETS) >= pkt_before_disp + 2u &&
+                    host_read(REG_MCU_SCHED_FAULTS) == 0u,
+                get_word(0x1200u), host_read(REG_A2C_PKT_HEAD));
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 0u, &v, &st) && st == 0 && v == 0u;
+
+  // ------------------------------------ A2c verified boot/update rollback
+  // The earlier good update (version 0x75) staged slot B pending while slot A
+  // stayed active. Reboot verifies the stored payload SHA-256 and activates B.
+  all &= report("mcu-a2c-boot-pending",
+                host_read(REG_A2C_BOOT_SLOT0_FLAGS) == 0x0bu &&
+                    host_read(REG_A2C_BOOT_SLOT0_VERSION) == 0x74u &&
+                    host_read(REG_A2C_BOOT_SLOT1_FLAGS) == 0x05u &&
+                    host_read(REG_A2C_BOOT_SLOT1_VERSION) == 0x75u &&
+                    host_read(REG_A2C_BOOT_SLOT1_LEN) == MCU_UPD_TEST_LEN &&
+                    host_read(REG_A2C_BOOT_SLOT1_ADDR) == 0x3640u &&
+                    host_read(REG_A2C_BOOT_ROLLBACK_CTR) == 0x74u &&
+                    host_read(REG_A2C_BOOT_LAST_STATUS) == MCU_UPD_OK &&
+                    host_read(REG_A2C_BOOT_LAST_VERSION) == 0x75u &&
+                    host_read(REG_A2C_BOOT_COUNT) == 1u,
+                host_read(REG_A2C_BOOT_SLOT1_FLAGS),
+                host_read(REG_A2C_BOOT_ROLLBACK_CTR));
+  all &= report("mcu-a2c-boot-hash-evidence",
+                host_read(REG_A2C_BOOT_SLOT1_HASH) ==
+                    get_word(0x3600u + 4u * 8u) &&
+                    host_read(REG_A2C_BOOT_SLOT1_HASH + 4u * 7u) ==
+                        get_word(0x3600u + 4u * 15u),
+                host_read(REG_A2C_BOOT_SLOT1_HASH),
+                get_word(0x3600u + 4u * 8u));
+  const bool reboot1 = mcu_reboot_fw();
+  all &= report("mcu-a2c-reboot-ready",
+                reboot1 &&
+                    (host_read(REG_MCU_STATUS) & MCU_STATUS_TRAP) == 0u &&
+                    (host_read(REG_MCU_STATUS) & MCU_STATUS_FW_READY) != 0u);
+  all &= mcu_cmd(MCU_CMD_SVC_BOOT_INFO, 0u, &v, &st) &&
+         report("mcu-a2c-update-applied",
+                st == 0 && (v & 0xffu) == 0x75u &&
+                    ((v >> 8) & 0xffu) == MCU_UPD_OK &&
+                    ((v >> 16) & 0xffffu) == MCU_UPD_TEST_LEN &&
+                    host_read(REG_A2C_BOOT_SLOT0_FLAGS) == 0x09u &&
+                    host_read(REG_A2C_BOOT_SLOT1_FLAGS) == 0x0bu &&
+                    host_read(REG_A2C_BOOT_ROLLBACK_CTR) == 0x75u &&
+                    host_read(REG_A2C_BOOT_COUNT) == 2u,
+                v, host_read(REG_A2C_BOOT_SLOT1_FLAGS));
+
+  // Explicit rollback command to the prior known-good slot (A, version 0x74);
+  // the monotonic anti-rollback floor stays 0x75.
+  all &= mcu_cmd(MCU_CMD_SVC_BOOT_ROLLBACK, 0u, &v, &st) &&
+         report("mcu-a2c-explicit-rollback",
+                st == 0 && (v & 0xffu) == 0x74u &&
+                    ((v >> 8) & 0xffu) == MCU_UPD_ROLLED_BACK &&
+                    host_read(REG_A2C_BOOT_SLOT0_FLAGS) == 0x0bu &&
+                    (host_read(REG_A2C_BOOT_SLOT1_FLAGS) & 0x2u) == 0u &&
+                    host_read(REG_A2C_BOOT_ROLLBACK_CTR) == 0x75u &&
+                    host_read(REG_A2C_BOOT_ROLLBACK_COUNT) == 1u &&
+                    host_read(REG_A2C_BOOT_LAST_VERSION) == 0x74u &&
+                    host_read(REG_MCU_EXT_BOOT_INFO) == v,
+                v, host_read(REG_A2C_BOOT_SLOT1_FLAGS));
+
+  // Downgrade to the floor (0x75 <= 0x75) must be rejected with precise
+  // BAD_VERSION evidence and without changing slot metadata.
+  stage_begin();
+  for (int i = 0; i < (int)(MCU_UPD_TEST_LEN / 4u); i++)
+    put_word(0x3640u + 4u * (uint32_t)i, 0u);
+  stage_update_header(0x3600u, 0x75u, MCU_UPD_TEST_LEN);
+  stage_end();
+  const uint32_t rej_before = host_read(REG_A2C_BOOT_UPDATE_REJECTED);
+  const uint32_t dg_before = host_read(REG_A2C_BOOT_DOWNGRADE_REJECTED);
+  all &= mcu_cmd(MCU_CMD_UPDATE_CHECK, 0x3600u, &v, &st) &&
+         report("mcu-a2c-downgrade-rejected",
+                st == 1u && ((v >> 8) & 0xffu) == MCU_UPD_BAD_VERSION &&
+                    host_read(REG_A2C_BOOT_UPDATE_REJECTED) == rej_before + 1u &&
+                    host_read(REG_A2C_BOOT_DOWNGRADE_REJECTED) == dg_before + 1u &&
+                    host_read(REG_A2C_BOOT_LAST_STATUS) == MCU_UPD_BAD_VERSION &&
+                    host_read(REG_A2C_BOOT_LAST_VERSION) == 0x75u &&
+                    host_read(REG_A2C_BOOT_ROLLBACK_CTR) == 0x75u &&
+                    host_read(REG_A2C_BOOT_SLOT1_FLAGS) == 0x01u,
+                v, st);
+
+  // Corrupted payload rejected by the SHA-256 gate (header digest is valid
+  // for zeros but the payload byte was modified).
+  stage_begin();
+  for (int i = 0; i < (int)(MCU_UPD_TEST_LEN / 4u); i++)
+    put_word(0x3640u + 4u * (uint32_t)i, 0u);
+  stage_update_header(0x3600u, 0x76u, MCU_UPD_TEST_LEN);
+  put_word(0x3640u, 1u);
+  stage_end();
+  const uint32_t rej_hash0 = host_read(REG_A2C_BOOT_UPDATE_REJECTED);
+  all &= mcu_cmd(MCU_CMD_UPDATE_CHECK, 0x3600u, &v, &st) &&
+         report("mcu-a2c-bad-payload",
+                st == 1u && ((v >> 8) & 0xffu) == MCU_UPD_BAD_HASH &&
+                    host_read(REG_A2C_BOOT_UPDATE_REJECTED) ==
+                        rej_hash0 + 1u &&
+                    host_read(REG_A2C_BOOT_LAST_STATUS) == MCU_UPD_BAD_HASH &&
+                    host_read(REG_A2C_BOOT_SLOT1_FLAGS) == 0x01u,
+                v, st);
+
+  // Stage valid update 0x76, then corrupt its stored payload before reboot:
+  // boot-time SHA-256 re-verification rejects the slot, rolls back to slot A,
+  // increments the rollback counter, and leaves the rollback floor unchanged.
+  stage_begin();
+  for (int i = 0; i < (int)(MCU_UPD_TEST_LEN / 4u); i++)
+    put_word(0x3640u + 4u * (uint32_t)i, 0u);
+  stage_update_header(0x3600u, 0x76u, MCU_UPD_TEST_LEN);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_UPDATE_CHECK, 0x3600u, &v, &st) &&
+         report("mcu-a2c-stage-076",
+                st == 0 && (v & 0xffu) == 0x74u &&
+                    ((v >> 8) & 0xffu) == MCU_UPD_OK &&
+                    host_read(REG_A2C_BOOT_SLOT1_FLAGS) == 0x05u &&
+                    host_read(REG_A2C_BOOT_SLOT1_VERSION) == 0x76u,
+                v, st);
+  put_word(0x3640u, 0xFFFFFFFFu);  // tamper staged payload after acceptance
+  const bool reboot2 = mcu_reboot_fw();
+  all &= report("mcu-a2c-boot-failed-reboot",
+                reboot2 &&
+                    (host_read(REG_MCU_STATUS) & MCU_STATUS_TRAP) == 0u);
+  all &= mcu_cmd(MCU_CMD_SVC_BOOT_INFO, 0u, &v, &st) &&
+         report("mcu-a2c-boot-rollback",
+                st == 0 && (v & 0xffu) == 0x74u &&
+                    ((v >> 8) & 0xffu) == MCU_UPD_BAD_HASH &&
+                    host_read(REG_A2C_BOOT_SLOT0_FLAGS) == 0x0bu &&
+                    host_read(REG_A2C_BOOT_SLOT1_FLAGS) == 0x00u &&
+                    host_read(REG_A2C_BOOT_ROLLBACK_CTR) == 0x75u &&
+                    host_read(REG_A2C_BOOT_ROLLBACK_COUNT) == 2u &&
+                    host_read(REG_A2C_BOOT_LAST_STATUS) == MCU_UPD_BAD_HASH &&
+                    host_read(REG_A2C_BOOT_LAST_VERSION) == 0x76u &&
+                    (host_read(REG_A2C_BOOT_LAST_FAULT) & 0xffu) ==
+                        MCU_UPD_BAD_HASH &&
+                    ((host_read(REG_A2C_BOOT_LAST_FAULT) >> 8) & 0xffu) == 1u &&
+                    ((host_read(REG_A2C_BOOT_LAST_FAULT) >> 16) & 0xffu) == 1u &&
+                    host_read(REG_A2C_BOOT_COUNT) == 3u,
+                v, host_read(REG_A2C_BOOT_LAST_FAULT));
+  // Explicit rollback with no valid known-good alternate slot is rejected.
+  all &= mcu_cmd(MCU_CMD_SVC_BOOT_ROLLBACK, 0u, &v, &st) &&
+         report("mcu-a2c-rollback-none",
+                st == 1u &&
+                    ((v >> 8) & 0xffu) == MCU_UPD_NO_ROLLBACK_SLOT &&
+                    host_read(REG_A2C_BOOT_LAST_STATUS) ==
+                        MCU_UPD_NO_ROLLBACK_SLOT &&
+                    host_read(REG_A2C_BOOT_ROLLBACK_COUNT) == 2u &&
+                    host_read(REG_A2C_BOOT_SLOT0_FLAGS) == 0x0bu &&
+                    host_read(REG_A2C_BOOT_SLOT1_FLAGS) == 0x00u,
+                v, st);
+  // The rolled-back firmware still services the control plane.
+  all &= mcu_cmd(MCU_CMD_PING, 0x2c0a2c0au, &v, &st) &&
+         report("mcu-a2c-rollback-ping",
+                st == 0 && v == 0x2c0a2c0au, v, st);
+
+  // Recovery after rollback: a fresh valid update (version 0x76, floor 0x75)
+  // is staged and accepted (the directed test additionally reboots and
+  // activates it), and the rolled-back control plane keeps servicing commands.
+  stage_begin();
+  for (int i = 0; i < (int)(MCU_UPD_TEST_LEN / 4u); i++)
+    put_word(0x3640u + 4u * (uint32_t)i, 0u);
+  stage_update_header(0x3600u, 0x76u, MCU_UPD_TEST_LEN);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_UPDATE_CHECK, 0x3600u, &v, &st) &&
+         report("mcu-a2c-recovery-update",
+                st == 0 && (v & 0xffu) == 0x74u &&
+                    ((v >> 8) & 0xffu) == MCU_UPD_OK &&
+                    host_read(REG_A2C_BOOT_SLOT1_FLAGS) == 0x05u &&
+                    host_read(REG_A2C_BOOT_ROLLBACK_CTR) == 0x75u,
+                v, st);
+  all &= mcu_cmd(MCU_CMD_PING, 0x5a5a1234u, &v, &st) &&
+         report("mcu-a2c-recovery-ping",
+                st == 0 && v == 0x5a5a1234u, v, st);
 
   return all;
 }

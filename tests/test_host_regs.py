@@ -101,6 +101,19 @@ class TestHostMmioWindows(unittest.TestCase):
             "A2B_DOORBELL_ACCEPTED", "A2B_DOORBELL_INVALID",
             "A2B_DOORBELL_FAULTS", "A2B_DOORBELL_LAST",
             "A2B_DOORBELL_PENDING", "A2B_DOORBELL_RING", "A2B_END",
+            "A2C_BASE", "A2C_PKT_JOBS", "A2C_PKT_BUILT", "A2C_PKT_DWORDS",
+            "A2C_PKT_LAST", "A2C_PKT_TAIL", "A2C_PKT_HEAD", "A2C_PKT_BASE",
+            "A2C_PKT_BYTES", "A2C_PKT_FENCE",
+            "A2C_BOOT_SLOT0_FLAGS", "A2C_BOOT_SLOT0_VERSION",
+            "A2C_BOOT_SLOT0_LEN", "A2C_BOOT_SLOT0_ADDR",
+            "A2C_BOOT_SLOT0_HASH", "A2C_BOOT_SLOT1_FLAGS",
+            "A2C_BOOT_SLOT1_VERSION", "A2C_BOOT_SLOT1_LEN",
+            "A2C_BOOT_SLOT1_ADDR", "A2C_BOOT_SLOT1_HASH",
+            "A2C_BOOT_ROLLBACK_CTR", "A2C_BOOT_ROLLBACK_COUNT",
+            "A2C_BOOT_UPDATE_ACCEPTED", "A2C_BOOT_UPDATE_REJECTED",
+            "A2C_BOOT_DOWNGRADE_REJECTED", "A2C_BOOT_LAST_STATUS",
+            "A2C_BOOT_LAST_VERSION", "A2C_BOOT_LAST_FAULT",
+            "A2C_BOOT_COUNT", "A2C_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -264,6 +277,30 @@ class TestHostMmioWindows(unittest.TestCase):
                          "A2b window overlaps depth state")
         self.assertNotIn(self.regs["CP_CTX_ENGINE"], a2b)
         self.assertTrue(all(0x1760 <= a < 0x2000 for a in a2b))
+        # A2c packet-producer evidence and persistent boot/update window
+        # sits after the A2b window and before the assembler block at 0x2000.
+        a2c = set(self.window("A2C_BASE", "A2C_END"))
+        self.assertEqual(len(a2c), 0xB0)  # 44 32-bit registers
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm),
+                            ("CP packet", cp_pkt),
+                            ("MCU scheduler", mcu_sched),
+                            ("L2 pipe", l2_pipe),
+                            ("launch3d", launch3d), ("CP engine", cp_eng),
+                            ("kernel ring", kcmd), ("A2b", a2b)):
+            self.assertFalse(a2c & block,
+                             f"A2c window overlaps {name}")
+        self.assertFalse(a2c & depth_state,
+                         "A2c window overlaps depth state")
+        self.assertTrue(all(0x17a0 <= a < 0x2000 for a in a2c))
+        self.assertEqual(self.regs["A2C_BASE"], 0x17A0)
+        # A2c slot blocks are 12 words each (four fields + eight hash words).
+        self.assertEqual(self.regs["A2C_BOOT_SLOT0_HASH"], 0x17D4)
+        self.assertEqual(self.regs["A2C_BOOT_SLOT0_ADDR"], 0x17D0)
+        self.assertEqual(self.regs["A2C_BOOT_SLOT1_FLAGS"], 0x17F4)
+        self.assertEqual(self.regs["A2C_BOOT_SLOT1_HASH"], 0x1804)
         # The blocks sit inside the documented tail of the aperture.
         self.assertTrue(all(0x1400 <= a < 0x1790
                             for a in slices | earlyz | mcu | l1 | l1i | g77 |
@@ -445,6 +482,34 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_A2B_DOORBELL_LAST": "A2B_DOORBELL_LAST",
             "REG_A2B_DOORBELL_PENDING": "A2B_DOORBELL_PENDING",
             "REG_A2B_DOORBELL_RING": "A2B_DOORBELL_RING",
+            "REG_A2C_PKT_JOBS": "A2C_PKT_JOBS",
+            "REG_A2C_PKT_BUILT": "A2C_PKT_BUILT",
+            "REG_A2C_PKT_DWORDS": "A2C_PKT_DWORDS",
+            "REG_A2C_PKT_LAST": "A2C_PKT_LAST",
+            "REG_A2C_PKT_TAIL": "A2C_PKT_TAIL",
+            "REG_A2C_PKT_HEAD": "A2C_PKT_HEAD",
+            "REG_A2C_PKT_BASE": "A2C_PKT_BASE",
+            "REG_A2C_PKT_BYTES": "A2C_PKT_BYTES",
+            "REG_A2C_PKT_FENCE": "A2C_PKT_FENCE",
+            "REG_A2C_BOOT_SLOT0_FLAGS": "A2C_BOOT_SLOT0_FLAGS",
+            "REG_A2C_BOOT_SLOT0_VERSION": "A2C_BOOT_SLOT0_VERSION",
+            "REG_A2C_BOOT_SLOT0_LEN": "A2C_BOOT_SLOT0_LEN",
+            "REG_A2C_BOOT_SLOT0_ADDR": "A2C_BOOT_SLOT0_ADDR",
+            "REG_A2C_BOOT_SLOT0_HASH": "A2C_BOOT_SLOT0_HASH",
+            "REG_A2C_BOOT_SLOT1_FLAGS": "A2C_BOOT_SLOT1_FLAGS",
+            "REG_A2C_BOOT_SLOT1_VERSION": "A2C_BOOT_SLOT1_VERSION",
+            "REG_A2C_BOOT_SLOT1_LEN": "A2C_BOOT_SLOT1_LEN",
+            "REG_A2C_BOOT_SLOT1_ADDR": "A2C_BOOT_SLOT1_ADDR",
+            "REG_A2C_BOOT_SLOT1_HASH": "A2C_BOOT_SLOT1_HASH",
+            "REG_A2C_BOOT_ROLLBACK_CTR": "A2C_BOOT_ROLLBACK_CTR",
+            "REG_A2C_BOOT_ROLLBACK_COUNT": "A2C_BOOT_ROLLBACK_COUNT",
+            "REG_A2C_BOOT_UPDATE_ACCEPTED": "A2C_BOOT_UPDATE_ACCEPTED",
+            "REG_A2C_BOOT_UPDATE_REJECTED": "A2C_BOOT_UPDATE_REJECTED",
+            "REG_A2C_BOOT_DOWNGRADE_REJECTED": "A2C_BOOT_DOWNGRADE_REJECTED",
+            "REG_A2C_BOOT_LAST_STATUS": "A2C_BOOT_LAST_STATUS",
+            "REG_A2C_BOOT_LAST_VERSION": "A2C_BOOT_LAST_VERSION",
+            "REG_A2C_BOOT_LAST_FAULT": "A2C_BOOT_LAST_FAULT",
+            "REG_A2C_BOOT_COUNT": "A2C_BOOT_COUNT",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

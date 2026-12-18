@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verilator test for the in-GPU PicoRV32 firmware processor.
 
-Builds the RV32I firmware image, then runs the self-checking `--mcu-test`
+Builds the RV32IC firmware image, then runs the self-checking `--mcu-test`
 inside `aurora_sim`.  The test covers firmware boot from local SRAM, heartbeat
 and mailbox, the GPU-memory aperture, MCU-driven CP ring configuration,
 doorbell, TIMESTAMP+FENCE completion, head writeback, CP status, mailbox and
@@ -186,6 +186,31 @@ REQUIRED_STAGES = [
     "mcu-a2b-quantum-config",
     "mcu-a2b-timeslice-done",
     "mcu-a2b-graphics-fallback",
+    # A2c firmware packet producer + verified boot/update rollback
+    "mcu-a2c-pkt-control-job",
+    "mcu-a2c-pkt-control-ring-hdr",
+    "mcu-a2c-pkt-control-ring-ts",
+    "mcu-a2c-pkt-control-ring-fence",
+    "mcu-a2c-pkt-control-done",
+    "mcu-a2c-pkt-dispatch-job",
+    "mcu-a2c-pkt-dispatch-ring",
+    "mcu-a2c-pkt-dispatch-desc0",
+    "mcu-a2c-pkt-dispatch-desc1",
+    "mcu-a2c-pkt-dispatch-done",
+    "mcu-a2c-boot-pending",
+    "mcu-a2c-boot-hash-evidence",
+    "mcu-a2c-reboot-ready",
+    "mcu-a2c-update-applied",
+    "mcu-a2c-explicit-rollback",
+    "mcu-a2c-downgrade-rejected",
+    "mcu-a2c-bad-payload",
+    "mcu-a2c-stage-076",
+    "mcu-a2c-boot-failed-reboot",
+    "mcu-a2c-boot-rollback",
+    "mcu-a2c-rollback-none",
+    "mcu-a2c-rollback-ping",
+    "mcu-a2c-recovery-update",
+    "mcu-a2c-recovery-ping",
 ]
 
 
