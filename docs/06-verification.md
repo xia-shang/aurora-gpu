@@ -245,6 +245,35 @@ the free window `0x1600..0x1630`, checked disjoint by `tests/test_host_regs.py`.
 Remaining gaps: shared GPU MMU/TLB hierarchy, ATS/PRI, two-stage translation,
 DMA/copy-engine translation and dedicated queue engines (A1c).
 
+A1d evidence markers (opt-in shared GPU MMU/TLB hierarchy; concept in
+`docs/22-modern-gpu-architecture.md` A1d, integration/ABI in
+`docs/mmu-integration.md` §8, host window in `docs/perf.md` §3.7b):
+`python3 tests/shared_mmu/run_shared_mmu.py` is the directed 3-port Verilator
+differential (CP+CU0+CU1: CP fill/CU hit sharing, PWC upper-level reuse, same
+VA ASID/VMID isolation, global survival, flush-all/by-ASID/by-VMID,
+invalidation/drain counters and concurrent root-change drain, and
+CP/CU-data/CU-fetch fault attribution). `AURORA_SHARED_MMU=1 JOBS=2
+scripts/build_sim.sh` builds `build/obj_dir_shared/aurora_sim`; `python3
+tests/run_shared_mmu_sim.py --sim build/obj_dir_shared/aurora_sim` runs two CP
+contexts executing the same `vecadd_mmu` kernel over private Sv39 trees
+(CP ring/descriptor/TIMESTAMP and CU fetch/load/store all through the shared
+service), remaps a leaf and verifies explicit flush-by-ASID visibility, faults
+a context's CU load and recovers it after repair+flush, and checks a
+`ptEnable=0` legacy physical context adds no shared translation requests.
+Measured evidence (this branch): shared_mmu 26 requests — hits=8, misses=18,
+walks=18, PWC hits=14, lines=40, shootdowns=5, invalidated=40, drain=20 total /
+16 max, faults=6 (CP=2, CU-data=3, CU-fetch=1); shared_mmu_rtl 4,769 cycles —
+shared req=31, hits=25, misses=6, walks=6, PWC hits=8, lines=8, shootdowns=5,
+invalidated=37, drain=5/1, faults=1 (CU-data=1), vecadd outputs 32/32 for both
+contexts and recovered context, fault VA `0x40000000`/ASID 5/VMID 0x30/code 2.
+The default build keeps `sharedMmu=false` and all checked-in cycle contracts
+(vecadd 1,018, saxpy 6,138, shared_reduce 3,066, g3_dual_mem 297/max_pending 2,
+CP unit 131 cycles, MMU differential 331/331). New CTest rows
+`shared_mmu_unit` and `shared_mmu_rtl` skip with exit 77 when their builds are
+absent. Remaining gaps: ATS/PRI and remote/device TLB invalidation, two-stage
+translation, DMA/copy-engine and rasterizer/ROP translation, MCU device-IOMMU
+unification, hardware A/D, and multi-outstanding walkers.
+
 A1b evidence markers (additive packet-stream ring; concept in
 `docs/22-modern-gpu-architecture.md` A1b, ABI in `docs/cp-abi.md` §2.1/§9.8,
 MMIO in `docs/perf.md` §3.8): `tests/cp/run_pkt.sh` is the directed CP bench
