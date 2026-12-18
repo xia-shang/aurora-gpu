@@ -207,6 +207,41 @@ static constexpr uint16_t REG_A2C_BOOT_LAST_STATUS = 0x1838;
 static constexpr uint16_t REG_A2C_BOOT_LAST_VERSION = 0x183c;
 static constexpr uint16_t REG_A2C_BOOT_LAST_FAULT = 0x1840;
 static constexpr uint16_t REG_A2C_BOOT_COUNT = 0x1844;
+// A2d queue-state persistence and completion-queue evidence window.
+static constexpr uint16_t REG_A2D_BASE = 0x1860;
+static constexpr uint16_t REG_A2D_PERSIST_CTL = 0x1860;
+static constexpr uint16_t REG_A2D_PERSIST_VALID = 0x1864;
+static constexpr uint16_t REG_A2D_PERSIST_WIPE_COUNT = 0x1868;
+static constexpr uint16_t REG_A2D_QDESC_SEL = 0x186c;
+static constexpr uint16_t REG_A2D_QDESC_META = 0x1870;
+static constexpr uint16_t REG_A2D_QDESC_BASE_LO = 0x1874;
+static constexpr uint16_t REG_A2D_QDESC_BASE_HI = 0x1878;
+static constexpr uint16_t REG_A2D_QDESC_SIZE = 0x187c;
+static constexpr uint16_t REG_A2D_QDESC_TAIL = 0x1880;
+static constexpr uint16_t REG_A2D_QDESC_FENCE_LO = 0x1884;
+static constexpr uint16_t REG_A2D_QDESC_FENCE_HI = 0x1888;
+static constexpr uint16_t REG_A2D_QDESC_SATP_LO = 0x188c;
+static constexpr uint16_t REG_A2D_QDESC_SATP_HI = 0x1890;
+static constexpr uint16_t REG_A2D_QDESC_AUX = 0x1894;
+static constexpr uint16_t REG_A2D_PERSIST_RESTORED = 0x1898;
+static constexpr uint16_t REG_A2D_PERSIST_RESTORE_FAULTS = 0x189c;
+static constexpr uint16_t REG_A2D_PERSIST_LAST_FAULT = 0x18a0;
+static constexpr uint16_t REG_A2D_PERSIST_GSTATE = 0x18a4;
+static constexpr uint16_t REG_A2D_PERSIST_QUANTUM = 0x18a8;
+static constexpr uint16_t REG_A2D_RESERVED_0 = 0x18ac;
+static constexpr uint16_t REG_A2D_CQ_BASE_LO = 0x18b0;
+static constexpr uint16_t REG_A2D_CQ_BASE_HI = 0x18b4;
+static constexpr uint16_t REG_A2D_CQ_SIZE = 0x18b8;
+static constexpr uint16_t REG_A2D_CQ_ENTRY_SIZE = 0x18bc;
+static constexpr uint16_t REG_A2D_CQ_TAIL = 0x18c0;
+static constexpr uint16_t REG_A2D_CQ_COUNT = 0x18c4;
+static constexpr uint16_t REG_A2D_CQ_SEQ = 0x18c8;
+static constexpr uint16_t REG_A2D_CQ_FAULTS = 0x18cc;
+static constexpr uint16_t REG_A2D_CQ_STATUS = 0x18d0;
+static constexpr uint16_t REG_A2D_CQ_LAST_FAULT = 0x18d4;
+static constexpr uint16_t REG_A2D_CQ_LAST_RECORD = 0x18d8;
+static constexpr uint16_t REG_A2D_RESERVED_1 = 0x18dc;
+static constexpr uint16_t REG_A2D_END = 0x18e0;
 // A2c firmware packet-job spec offsets (sw/gpu-fw/gpu_mcu.h).
 static constexpr uint32_t MCU_PKT_JOB_KIND = 0;
 static constexpr uint32_t MCU_PKT_JOB_QID = 1;
@@ -317,6 +352,33 @@ static constexpr uint32_t MCU_CMD_KCMD_DOORBELL = 0x71;
 static constexpr uint32_t MCU_CMD_KCMD_CLEAR_FAULT = 0x72;
 static constexpr uint32_t MCU_CMD_KCMD_QUERY = 0x73;
 static constexpr uint32_t MCU_CMD_PKT_JOB = 0x49;
+static constexpr uint32_t MCU_CMD_SCHED_PERSIST = 0x4a;
+static constexpr uint32_t MCU_CMD_CQ_CONFIG = 0x4b;
+static constexpr uint32_t MCU_CQ_CFG_BASE_LO = 0;
+static constexpr uint32_t MCU_CQ_CFG_BASE_HI = 1;
+static constexpr uint32_t MCU_CQ_CFG_SIZE = 2;
+static constexpr uint32_t MCU_CQ_CFG_ENTRY_SIZE = 3;
+static constexpr uint32_t MCU_CQ_OK = 0;
+static constexpr uint32_t MCU_CQ_ERR_ADDR = 1;
+static constexpr uint32_t MCU_CQ_ERR_SIZE = 2;
+static constexpr uint32_t MCU_CQ_ERR_ENTRY = 3;
+static constexpr uint32_t MCU_CQ_ERR_DESC = 4;
+static constexpr uint32_t MCU_CQ_MAGIC = 0xA2D0C001u;
+static constexpr uint32_t MCU_CQ_STATUS_COMPLETE = 0;
+static constexpr uint32_t MCU_CQ_STATUS_PREEMPT = 1;
+static constexpr uint32_t MCU_CQ_STATUS_FAULT = 2;
+static constexpr uint32_t MCU_CQ_STATUS_RESET = 3;
+static constexpr uint32_t MCU_CQ_FLAG_FAULT = 0x01;
+static constexpr uint32_t MCU_CQ_FLAG_PREEMPT = 0x02;
+static constexpr uint32_t MCU_CQ_FLAG_RESET = 0x04;
+static constexpr uint32_t MCU_CQ_FLAG_DEFERRED = 0x08;
+static constexpr uint32_t MCU_PERSIST_F_BAD_STATE = 1;
+static constexpr uint32_t MCU_PERSIST_F_INFLIGHT = 2;
+static constexpr uint32_t MCU_PERSIST_F_RING = 3;
+static constexpr uint32_t MCU_PERSIST_META_VALID = 0x80000000u;
+static constexpr uint32_t MCU_QUEUE_FAULT_RESTORE = 0x60;
+static constexpr uint32_t KCMD_OP_CQ_CONFIG = 8;
+static constexpr uint32_t KCMD_ERR_CQ = 9;
 static constexpr uint32_t MCU_CMD_SVC_BOOT_ROLLBACK = 0x62;
 static constexpr uint32_t MCU_PKT_KIND_CONTROL = 0;
 static constexpr uint32_t MCU_PKT_KIND_DISPATCH = 1;
@@ -1032,6 +1094,14 @@ static void put_queue_desc(uint32_t addr, uint32_t qid, uint32_t ring_base,
   put_word(addr + 4 * MCU_QUEUE_DESC_PT_SATP_HI, satp_hi);
   put_word(addr + 4 * MCU_QUEUE_DESC_PT_VMID, vmid);
   put_word(addr + 4 * MCU_QUEUE_DESC_ENGINE, engine);
+}
+
+static void put_cq_cfg(uint32_t addr, uint32_t base_lo, uint32_t base_hi,
+                       uint32_t size, uint32_t entry_size) {
+  put_word(addr + 4u * MCU_CQ_CFG_BASE_LO, base_lo);
+  put_word(addr + 4u * MCU_CQ_CFG_BASE_HI, base_hi);
+  put_word(addr + 4u * MCU_CQ_CFG_SIZE, size);
+  put_word(addr + 4u * MCU_CQ_CFG_ENTRY_SIZE, entry_size);
 }
 
 static void put_kcmd_record(uint32_t ring, uint32_t off, uint32_t opcode,
@@ -2950,6 +3020,395 @@ static bool run_mcu_test() {
   all &= mcu_cmd(MCU_CMD_PING, 0x5a5a1234u, &v, &st) &&
          report("mcu-a2c-recovery-ping",
                 st == 0 && v == 0x5a5a1234u, v, st);
+
+  // ------------------------------------ A2d persisted queue state + CQ records
+  // Completion records are written by firmware through the MCU aperture into
+  // device memory; persisted queue slots live in MCU-surviving RTL registers
+  // and are validated/restored at firmware boot.
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 0u, &v, &st) && st == 0 && v == 0u;
+  for (uint32_t q = 0u; q < 8u; q++)
+    all &= mcu_cmd(MCU_CMD_SCHED_RESET, q, &v, &st) && st == 0;
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 && v == 0u;
+  const uint32_t DQ_CFG = 0xA0000u;
+  const uint32_t DQ_RING = 0xA1000u;
+  const uint32_t DQ_RING_CP = 0xA2000u;
+  const uint32_t DQ_DESC_CP = 0xA2100u;
+  const uint32_t DQ_RING_GFX = 0xA2200u;
+  const uint32_t DQ_RING_BAD = 0xA2400u;
+  const uint32_t DQ_RING_LONG = 0xA2600u;
+  const uint32_t DQ_DESC_LONG = 0xA2800u;
+  const uint32_t DQ_RING_TS = 0xA2A00u;
+  const uint32_t DQ_TS = 0xA2C00u;
+  const uint32_t DQ_QD = 0xA3000u;
+  auto dq_qd = [&](uint32_t q) { return DQ_QD + 0x40u * q; };
+  auto dq_rec_ok = [&](uint32_t off, uint32_t qid, uint32_t eng,
+                       uint32_t status, uint32_t flags, uint32_t seq,
+                       uint32_t flo, uint32_t fhi, uint32_t head,
+                       uint32_t payload) {
+    const uint32_t b = DQ_RING + off;
+    const uint32_t w1 = (qid & 0xffu) | ((eng & 3u) << 8) |
+                        ((status & 0xffu) << 16) | ((flags & 0xffu) << 24);
+    return get_word(b + 0u) == MCU_CQ_MAGIC &&
+           get_word(b + 4u) == w1 &&
+           get_word(b + 8u) == seq &&
+           get_word(b + 12u) == flo &&
+           get_word(b + 16u) == fhi &&
+           get_word(b + 20u) == head &&
+           get_word(b + 24u) == payload &&
+           get_word(b + 28u) == 0u;
+  };
+
+  // Invalid completion-ring configs fail loudly without changing state.
+  stage_begin();
+  put_cq_cfg(DQ_CFG, DQ_RING + 0x10u, 0u, 0x400u, 32u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_CQ_CONFIG, DQ_CFG, &v, &st) &&
+         report("mcu-a2d-cq-bad-addr",
+                st == 1u && v == MCU_CQ_ERR_ADDR &&
+                    host_read(REG_A2D_CQ_STATUS) == 2u &&
+                    host_read(REG_A2D_CQ_FAULTS) == 1u &&
+                    host_read(REG_A2D_CQ_LAST_FAULT) == MCU_CQ_ERR_ADDR,
+                host_read(REG_A2D_CQ_LAST_FAULT), v);
+  stage_begin();
+  put_cq_cfg(DQ_CFG, DQ_RING, 0u, 0x30u, 32u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_CQ_CONFIG, DQ_CFG, &v, &st) &&
+         report("mcu-a2d-cq-bad-size",
+                st == 1u && v == MCU_CQ_ERR_SIZE &&
+                    host_read(REG_A2D_CQ_FAULTS) == 2u &&
+                    host_read(REG_A2D_CQ_LAST_FAULT) == MCU_CQ_ERR_SIZE,
+                host_read(REG_A2D_CQ_LAST_FAULT), v);
+  stage_begin();
+  put_cq_cfg(DQ_CFG, DQ_RING, 0u, 0x100u, 48u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_CQ_CONFIG, DQ_CFG, &v, &st) &&
+         report("mcu-a2d-cq-bad-entry",
+                st == 1u && v == MCU_CQ_ERR_ENTRY &&
+                    host_read(REG_A2D_CQ_FAULTS) == 3u &&
+                    host_read(REG_A2D_CQ_LAST_FAULT) == MCU_CQ_ERR_ENTRY,
+                host_read(REG_A2D_CQ_LAST_FAULT), v);
+  stage_begin();
+  put_cq_cfg(DQ_CFG, DQ_RING, 0u, 0x400u, 32u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_CQ_CONFIG, DQ_CFG, &v, &st) &&
+         report("mcu-a2d-cq-config",
+                st == 0 && v == 0u &&
+                    host_read(REG_A2D_CQ_BASE_LO) == DQ_RING &&
+                    host_read(REG_A2D_CQ_BASE_HI) == 0u &&
+                    host_read(REG_A2D_CQ_SIZE) == 0x400u &&
+                    host_read(REG_A2D_CQ_ENTRY_SIZE) == 32u &&
+                    host_read(REG_A2D_CQ_STATUS) == 1u &&
+                    host_read(REG_A2D_CQ_TAIL) == 0u &&
+                    host_read(REG_A2D_CQ_COUNT) == 0u &&
+                    host_read(REG_A2D_CQ_SEQ) == 0u &&
+                    host_read(REG_A2D_CQ_FAULTS) == 3u &&
+                    host_read(REG_A2D_CQ_LAST_FAULT) == 0u,
+                host_read(REG_A2D_CQ_STATUS), v);
+
+  // Queue 0 (compute class): real DISPATCH kernel -> completion record 0.
+  stage_begin();
+  stage_dispatch_kernel();
+  put_dispatch_desc(DQ_DESC_CP, 0u, 0u, 1u, 32u);
+  put_dispatch_fence_ring(DQ_RING_CP, DQ_DESC_CP, 0x701u);
+  put_queue_desc(dq_qd(0u), 0u, DQ_RING_CP, 0x100u, 0x20u, 0x701u,
+                 2u, 0u, 0xA1u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_COMPUTE);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, dq_qd(0u), &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_DOORBELL, 0u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xfu, 0x5u, 1000000u,
+                  "a2d q0 complete");
+  bool dq_q0_out = true;
+  for (int i = 0; i < 32; i++)
+    if (get_word(0x1200u + 4u * (uint32_t)i) !=
+        100u + 2u * (uint32_t)i)
+      dq_q0_out = false;
+  all &= report("mcu-a2d-q0-complete",
+                dq_q0_out &&
+                    host_read(REG_A2D_CQ_TAIL) == 0x20u &&
+                    host_read(REG_A2D_CQ_COUNT) == 1u &&
+                    host_read(REG_A2D_CQ_SEQ) == 1u &&
+                    host_read(REG_A2D_CQ_LAST_RECORD) == 0x00000200u,
+                host_read(REG_A2D_CQ_LAST_RECORD),
+                host_read(REG_A2D_CQ_COUNT));
+  all &= report("mcu-a2d-cq-record-complete",
+                dq_rec_ok(0u, 0u, 2u, MCU_CQ_STATUS_COMPLETE, 0u, 0u,
+                          0x701u, 0u, 0x20u, 0u),
+                get_word(DQ_RING + 4u), get_word(DQ_RING));
+
+  // Reset the DONE queue: emits a reset record with the old state payload.
+  all &= mcu_cmd(MCU_CMD_SCHED_RESET, 0u, &v, &st) && st == 0 &&
+         report("mcu-a2d-cq-record-reset",
+                (host_read(REG_MCU_SCHED_QSTATE) & 0xfu) == 0u &&
+                    host_read(REG_A2D_CQ_TAIL) == 0x40u &&
+                    host_read(REG_A2D_CQ_COUNT) == 2u &&
+                    host_read(REG_A2D_CQ_SEQ) == 2u &&
+                    dq_rec_ok(0x20u, 0u, 2u, MCU_CQ_STATUS_RESET,
+                              MCU_CQ_FLAG_RESET, 1u, 0x701u, 0u, 0x20u, 5u),
+                get_word(DQ_RING + 0x24u), host_read(REG_A2D_CQ_SEQ));
+
+  // Queue 3 (bad ring command) faults -> completion fault record 2.
+  stage_begin();
+  put_word(DQ_RING_BAD + 0u, 3u);
+  put_word(DQ_RING_BAD + 4u, 0u);
+  put_word(DQ_RING_BAD + 8u, 0u);
+  put_word(DQ_RING_BAD + 12u, 0u);
+  put_queue_desc(dq_qd(3u), 3u, DQ_RING_BAD, 0x100u, 0x10u, 0x703u,
+                 2u, 0u, 0xA3u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_SHARED);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, dq_qd(3u), &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_DOORBELL, 3u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xf000u, 0x6000u, 1000000u,
+                  "a2d q3 fault");
+  all &= report("mcu-a2d-cq-record-fault",
+                host_read(REG_A2D_CQ_TAIL) == 0x60u &&
+                    host_read(REG_A2D_CQ_COUNT) == 3u &&
+                    host_read(REG_A2D_CQ_SEQ) == 3u &&
+                    host_read(REG_A2D_CQ_LAST_RECORD) == 0x01020003u &&
+                    dq_rec_ok(0x40u, 3u, 0u, MCU_CQ_STATUS_FAULT,
+                              MCU_CQ_FLAG_FAULT, 2u, 0x703u, 0u, 0u, 0x40u),
+                get_word(DQ_RING + 0x44u), host_read(REG_A2D_CQ_SEQ));
+
+  // Queue 2 (compute class): real 128-WG grid preempted at a WG boundary and
+  // resumed -> preemption record 3 followed by completion record 4.
+  stage_begin();
+  stage_preempt_grid_kernel();
+  put_dispatch_desc(DQ_DESC_LONG, 0x8000u, 0u, 128u, 32u);
+  put_dispatch_fence_ring(DQ_RING_LONG, DQ_DESC_LONG, 0x704u);
+  put_queue_desc(dq_qd(2u), 2u, DQ_RING_LONG, 0x100u, 0x20u, 0x704u,
+                 2u, 0u, 0xA4u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_COMPUTE);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, dq_qd(2u), &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_DOORBELL, 2u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xf00u, 0x300u, 1000000u,
+                  "a2d q2 running");
+  uint32_t dq_q2st = 0;
+  all &= sched_query_cmd(2u, MCU_QUEUE_QUERY_STATUS, &dq_q2st, &st);
+  const uint32_t dq_q2_ctx = (dq_q2st >> 4) & 0xfu;
+  uint32_t dq_wgp = 0u;
+  if (dq_q2_ctx < 4u) {
+    host_write(REG_CP_CTX_SEL, dq_q2_ctx);
+    for (int i = 0; i < 2000000; i++) {
+      step();
+      dq_wgp = host_read(REG_CP_CTX_WG_PROGRESS);
+      if (dq_wgp >= 2u)
+        break;
+    }
+  }
+  all &= mcu_cmd(MCU_CMD_SCHED_PREEMPT, 2u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xf00u, 0x400u, 1000000u,
+                  "a2d q2 paused");
+  const uint32_t dq_pre_rec = get_word(DQ_RING + 0x60u + 24u);
+  all &= report("mcu-a2d-cq-record-preempt",
+                dq_wgp >= 2u && dq_wgp < 128u &&
+                    host_read(REG_A2D_CQ_TAIL) == 0x80u &&
+                    host_read(REG_A2D_CQ_COUNT) == 4u &&
+                    host_read(REG_A2D_CQ_SEQ) == 4u &&
+                    dq_rec_ok(0x60u, 2u, 2u, MCU_CQ_STATUS_PREEMPT,
+                              MCU_CQ_FLAG_PREEMPT, 3u, 0x704u, 0u, 0u,
+                              dq_pre_rec) &&
+                    (dq_pre_rec & 0xffu) != 0u &&
+                    (dq_pre_rec & 0xffu) < 128u &&
+                    ((dq_pre_rec >> 8) & 0x1u) != 0u,
+                dq_pre_rec, get_word(DQ_RING + 0x60u + 4u));
+  all &= mcu_cmd(MCU_CMD_SCHED_RESUME, 2u, &v, &st) && st == 0;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xf00u, 0x500u, 1000000u,
+                  "a2d q2 resumed");
+  bool dq_q2_out = true;
+  for (uint32_t wg = 0; wg < 128u; wg++)
+    for (uint32_t lane = 0; lane < 32u; lane++)
+      if (get_word(0x10000u + 4u * (wg * 32u + lane)) != wg * 69u + lane)
+        dq_q2_out = false;
+  all &= report("mcu-a2d-cq-record-resumed",
+                dq_q2_out &&
+                    host_read(REG_A2D_CQ_TAIL) == 0xA0u &&
+                    host_read(REG_A2D_CQ_COUNT) == 5u &&
+                    host_read(REG_A2D_CQ_SEQ) == 5u &&
+                    host_read(REG_A2D_CQ_LAST_RECORD) == 0x00000202u &&
+                    dq_rec_ok(0x80u, 2u, 2u, MCU_CQ_STATUS_COMPLETE, 0u,
+                              4u, 0x704u, 0u, 0x20u, 0u),
+                host_read(REG_A2D_CQ_LAST_RECORD), host_read(REG_A2D_CQ_SEQ));
+
+  // Persisted descriptors survive MCU reset: q4 READY (not armed while the
+  // scheduler is disabled), q5 CONFIGURED with VM root, q2 DONE, q3 FAULT.
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 0u, &v, &st) && st == 0 && v == 0u;
+  stage_begin();
+  put_timestamp_fence_ring(DQ_RING_TS, DQ_TS, 0x705u);
+  put_word(DQ_TS, 0u);
+  put_queue_desc(dq_qd(4u), 4u, DQ_RING_TS, 0x100u, 0x20u, 0x705u,
+                 2u, 0u, 0xB4u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_COMPUTE);
+  put_queue_desc(dq_qd(5u), 5u, DQ_RING_GFX, 0x100u, 0x20u, 0x706u,
+                 1u, MCU_QUEUE_FLAG_PT_ENABLE, 0xB5u, 0x12345000u,
+                 0x80001000u, 0x5Au, MCU_QUEUE_ENGINE_GRAPHICS);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, dq_qd(4u), &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_DOORBELL, 4u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_CONFIG, dq_qd(5u), &v, &st) && st == 0;
+  host_write(REG_A2D_QDESC_SEL, 4u);
+  const uint32_t dq_m4_pre = host_read(REG_A2D_QDESC_META);
+  host_write(REG_A2D_QDESC_SEL, 5u);
+  const uint32_t dq_m5_pre = host_read(REG_A2D_QDESC_META);
+  all &= report("mcu-a2d-persist-valid",
+                host_read(REG_A2D_PERSIST_VALID) == 0x3Cu &&
+                    host_read(REG_A2D_PERSIST_GSTATE) == 0u &&
+                    (host_read(REG_A2D_PERSIST_WIPE_COUNT) == 0u),
+                host_read(REG_A2D_PERSIST_VALID),
+                host_read(REG_A2D_PERSIST_WIPE_COUNT));
+  const bool dq_reboot = mcu_reboot_fw();
+  all &= report("mcu-a2d-persist-reboot",
+                dq_reboot &&
+                    (host_read(REG_MCU_STATUS) & MCU_STATUS_TRAP) == 0u);
+  all &= report("mcu-a2d-persist-restore",
+                host_read(REG_A2D_PERSIST_VALID) == 0x3Cu &&
+                    host_read(REG_A2D_PERSIST_RESTORED) == 4u &&
+                    host_read(REG_A2D_PERSIST_RESTORE_FAULTS) == 0u &&
+                    host_read(REG_A2D_PERSIST_LAST_FAULT) == 0u &&
+                    host_read(REG_A2D_PERSIST_GSTATE) == 0u &&
+                    host_read(REG_MCU_SCHED_QSTATE) == 0x00126500u,
+                host_read(REG_A2D_PERSIST_RESTORED),
+                host_read(REG_MCU_SCHED_QSTATE));
+  host_write(REG_A2D_QDESC_SEL, 4u);
+  all &= report("mcu-a2d-persist-ready-queue",
+                host_read(REG_A2D_QDESC_META) == dq_m4_pre &&
+                    (host_read(REG_A2D_QDESC_META) & 0xfu) ==
+                        MCU_QUEUE_READY &&
+                    (host_read(REG_A2D_QDESC_META) & MCU_PERSIST_META_VALID) != 0u &&
+                    host_read(REG_A2D_QDESC_BASE_LO) == DQ_RING_TS &&
+                    host_read(REG_A2D_QDESC_SIZE) == 0x100u &&
+                    host_read(REG_A2D_QDESC_TAIL) == 0x20u &&
+                    host_read(REG_A2D_QDESC_FENCE_LO) == 0x705u,
+                host_read(REG_A2D_QDESC_META), host_read(REG_A2D_QDESC_BASE_LO));
+  host_write(REG_A2D_QDESC_SEL, 5u);
+  all &= report("mcu-a2d-persist-vm-queue",
+                host_read(REG_A2D_QDESC_META) == dq_m5_pre &&
+                    (host_read(REG_A2D_QDESC_META) & 0xfu) ==
+                        MCU_QUEUE_CONFIGURED &&
+                    host_read(REG_A2D_QDESC_SATP_LO) == 0x12345000u &&
+                    host_read(REG_A2D_QDESC_SATP_HI) == 0x80001000u &&
+                    ((host_read(REG_A2D_QDESC_META) >> 20) & 0xffu) == 0x5Au &&
+                    ((host_read(REG_A2D_QDESC_META) >> 17) & 3u) ==
+                        MCU_QUEUE_ENGINE_GRAPHICS,
+                host_read(REG_A2D_QDESC_META), host_read(REG_A2D_QDESC_SATP_HI));
+  host_write(REG_A2D_QDESC_SEL, 3u);
+  all &= report("mcu-a2d-persist-fault-queue",
+                (host_read(REG_A2D_QDESC_META) & 0xfu) == MCU_QUEUE_FAULT &&
+                    (host_read(REG_A2D_QDESC_AUX) & 0xffu) == 0x40u,
+                host_read(REG_A2D_QDESC_META), host_read(REG_A2D_QDESC_AUX));
+
+  // Re-arm the restored READY queue after reset: re-enable CP ownership,
+  // configure a fresh completion ring, enable the scheduler; q4 executes the
+  // restored timestamp+fence ring and writes completion record 0.
+  host_write(REG_MCU_CTL, 1u | 0x8u);
+  stage_begin();
+  put_cq_cfg(DQ_CFG, DQ_RING, 0u, 0x400u, 32u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_CQ_CONFIG, DQ_CFG, &v, &st) && st == 0 && v == 0u &&
+         mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0x000f0000u, 0x00050000u,
+                  1000000u, "a2d rearmed q4 done");
+  all &= report("mcu-a2d-rearm-done",
+                get_word(DQ_TS) != 0u &&
+                    (host_read(REG_MCU_SCHED_QSTATE) & 0x00ff0000u) ==
+                        0x00150000u &&
+                    host_read(REG_A2D_CQ_TAIL) == 0x20u &&
+                    host_read(REG_A2D_CQ_COUNT) == 1u &&
+                    host_read(REG_A2D_CQ_SEQ) == 1u &&
+                    host_read(REG_A2D_CQ_LAST_RECORD) == 0x00000204u &&
+                    dq_rec_ok(0u, 4u, 2u, MCU_CQ_STATUS_COMPLETE, 0u, 0u,
+                              0x705u, 0u, 0x20u, 0u),
+                get_word(DQ_TS), host_read(REG_A2D_CQ_LAST_RECORD));
+
+  // Explicit persistence wipe (firmware command) clears queue table and slots.
+  const uint32_t dq_wipe0 = host_read(REG_A2D_PERSIST_WIPE_COUNT);
+  all &= mcu_cmd(MCU_CMD_SCHED_PERSIST, 1u, &v, &st) &&
+         report("mcu-a2d-persist-wipe",
+                st == 0 && v == 0u &&
+                    host_read(REG_A2D_PERSIST_VALID) == 0u &&
+                    host_read(REG_A2D_PERSIST_WIPE_COUNT) == dq_wipe0 + 1u &&
+                    host_read(REG_A2D_PERSIST_GSTATE) == 0u &&
+                    host_read(REG_MCU_SCHED_QSTATE) == 0u,
+                host_read(REG_A2D_PERSIST_VALID),
+                host_read(REG_A2D_PERSIST_WIPE_COUNT));
+
+  // Host/MMIO persist wipe pulse clears persisted slots directly.
+  stage_begin();
+  put_queue_desc(dq_qd(6u), 6u, DQ_RING_TS, 0x100u, 0x20u, 0x707u,
+                 1u, 0u, 0xB6u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_SHARED);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, dq_qd(6u), &v, &st) && st == 0;
+  const bool dq_pre_host_wipe =
+      (host_read(REG_A2D_PERSIST_VALID) & (1u << 6)) != 0u;
+  const uint32_t dq_wipe1 = host_read(REG_A2D_PERSIST_WIPE_COUNT);
+  host_write(REG_A2D_PERSIST_CTL, 1u);
+  all &= report("mcu-a2d-host-wipe",
+                dq_pre_host_wipe &&
+                    (host_read(REG_A2D_PERSIST_VALID) & (1u << 6)) == 0u &&
+                    host_read(REG_A2D_PERSIST_WIPE_COUNT) == dq_wipe1 + 1u &&
+                    host_read(REG_A2D_PERSIST_VALID) == 0u,
+                host_read(REG_A2D_PERSIST_VALID),
+                host_read(REG_A2D_PERSIST_WIPE_COUNT));
+  const bool dq_wr_reboot = mcu_reboot_fw();
+  host_write(REG_A2D_QDESC_SEL, 6u);
+  all &= report("mcu-a2d-wipe-reboot",
+                dq_wr_reboot &&
+                    host_read(REG_A2D_PERSIST_VALID) == 0u &&
+                    host_read(REG_A2D_PERSIST_RESTORED) == 0u &&
+                    host_read(REG_A2D_PERSIST_RESTORE_FAULTS) == 0u &&
+                    host_read(REG_MCU_SCHED_QSTATE) == 0u &&
+                    host_read(REG_A2D_QDESC_META) == 0u,
+                host_read(REG_A2D_PERSIST_RESTORED),
+                host_read(REG_A2D_PERSIST_VALID));
+
+  // In-flight queue at MCU reset cannot resume safely: boot restore must mark
+  // it FAULT with QFaultRestore, count a restore fault, and keep the faulted
+  // slot persisted for host inspection.
+  stage_begin();
+  stage_preempt_grid_kernel();
+  put_dispatch_desc(DQ_DESC_LONG, 0x8000u, 0u, 32u, 32u);
+  put_dispatch_fence_ring(DQ_RING_LONG, DQ_DESC_LONG, 0x708u);
+  put_queue_desc(dq_qd(0u), 0u, DQ_RING_LONG, 0x100u, 0x20u, 0x708u,
+                 2u, 0u, 0xC0u, 0u, 0u, 0u, MCU_QUEUE_ENGINE_COMPUTE);
+  stage_end();
+  host_write(REG_MCU_CTL, 1u | 0x8u);
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, dq_qd(0u), &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_DOORBELL, 0u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xfu, 0x3u, 1000000u,
+                  "a2d inflight running");
+  const bool dq_inf_reboot = mcu_reboot_fw();
+  all &= report("mcu-a2d-inflight-reboot",
+                dq_inf_reboot &&
+                    (host_read(REG_MCU_STATUS) & MCU_STATUS_TRAP) == 0u);
+  all &= report("mcu-a2d-inflight-fault",
+                host_read(REG_A2D_PERSIST_VALID) == 0x1u &&
+                    host_read(REG_A2D_PERSIST_RESTORED) == 0u &&
+                    host_read(REG_A2D_PERSIST_RESTORE_FAULTS) == 1u &&
+                    host_read(REG_A2D_PERSIST_LAST_FAULT) ==
+                        (MCU_PERSIST_F_INFLIGHT | (3u << 16)) &&
+                    host_read(REG_A2D_PERSIST_GSTATE) == 1u &&
+                    (host_read(REG_MCU_SCHED_QSTATE) & 0xfu) ==
+                        MCU_QUEUE_FAULT,
+                host_read(REG_A2D_PERSIST_LAST_FAULT),
+                host_read(REG_A2D_PERSIST_RESTORE_FAULTS));
+  host_write(REG_A2D_QDESC_SEL, 0u);
+  all &= report("mcu-a2d-inflight-meta",
+                (host_read(REG_A2D_QDESC_META) & 0xfu) == MCU_QUEUE_FAULT &&
+                    (host_read(REG_A2D_QDESC_META) & MCU_PERSIST_META_VALID) != 0u &&
+                    (host_read(REG_A2D_QDESC_AUX) & 0xffu) ==
+                        MCU_QUEUE_FAULT_RESTORE,
+                host_read(REG_A2D_QDESC_META), host_read(REG_A2D_QDESC_AUX));
+  uint32_t dq_q0st = 0u;
+  all &= sched_query_cmd(0u, MCU_QUEUE_QUERY_STATUS, &dq_q0st, &st) &&
+         report("mcu-a2d-inflight-query",
+                st == 0 &&
+                    (dq_q0st & 0xfu) == MCU_QUEUE_FAULT &&
+                    ((dq_q0st >> 12) & 0xffu) == MCU_QUEUE_FAULT_RESTORE,
+                dq_q0st, st);
+  all &= mcu_cmd(MCU_CMD_SCHED_RESET, 0u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_MODE, 0u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_PING, 0xa2d0a2d0u, &v, &st) &&
+         report("mcu-a2d-final-ping",
+                st == 0 && v == 0xa2d0a2d0u, v, st);
 
   return all;
 }
