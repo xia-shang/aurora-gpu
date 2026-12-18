@@ -421,9 +421,15 @@ bool Backend::resolve(const std::string& value, const std::string& ty,
 }
 
 void Backend::materialize_int(int rd, int64_t v) {
-    const int64_t lo = -(1LL << 17), hi = (1LL << 17) - 1;
-    if (v >= lo && v <= hi) {
+    // The v1 MOV immediate is a raw 18-bit pattern (docs/16-aisa-v2.md
+    // §9.1): only non-negative values up to 2^17-1 are representable with a
+    // single MOV that all three models (emulator, RTL, RefBackend) agree on.
+    if (v >= 0 && v <= (1LL << 17) - 1) {
         b_.emit(aisa::make_mov_imm(rd, static_cast<int32_t>(v)));
+        return;
+    }
+    if (v < 0) {
+        materialize_u32(rd, static_cast<uint32_t>(static_cast<int64_t>(v)));
         return;
     }
     const uint32_t u = static_cast<uint32_t>(v);
@@ -938,6 +944,34 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
             }
             return true;
         }
+        if (from_ty == "i1" && to_ty == "i32") {
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            if (v.kind == Val::Pred) {
+                b_.emit(aisa::make_p2r(rd, v.reg));
+                if (op == "sext") {
+                    materialize_int(kScratchA, 0);
+                    b_.emit(aisa::make_alu(aisa::alu::ISUB, rd, kScratchA, rd,
+                                           aisa::TYP_U32));
+                }
+            } else if (v.kind == Val::ImmInt) {
+                materialize_int(rd, v.imm ? (op == "sext" ? -1 : 1) : 0);
+            } else {
+                int ra = -1;
+                if (!reg_of(v, kScratchA, &ra)) return false;
+                b_.emit(aisa::make_mov(rd, ra));
+                if (op == "sext") {
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, rd, rd, 31));
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SAR, rd, rd, 31));
+                } else {
+                    materialize_int(kScratchB, 1);
+                    b_.emit(aisa::make_alu(aisa::alu::AND, rd, rd,
+                                           kScratchB, aisa::TYP_U32));
+                }
+            }
+            vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+            return true;
+        }
         if (from_ty == "i32" && to_ty == "i64") {
             int ra = -1;
             if (!reg_of(v, kScratchA, &ra)) return false;
@@ -969,6 +1003,20 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
                     to_ty + " is not supported");
     }
     if (op == "trunc") {
+        if (to_ty == "i1") {
+            int ra = -1;
+            if (v.kind == Val::Pred) {
+                vals_[lhs] = Val{Val::Pred, "i1", v.reg, 1, 0, 0, 0};
+                return true;
+            }
+            if (!reg_of(v, kScratchA, &ra)) return false;
+            int dp = alloc_pred();
+            if (dp < 0) return false;
+            b_.emit(aisa::make_alu_imm(aisa::alu::SETP_NE, dp, ra, 0,
+                                       aisa::TYP_U32));
+            vals_[lhs] = Val{Val::Pred, "i1", dp, 1, 0, 0, 0};
+            return true;
+        }
         if (from_ty == "i64" && to_ty == "i32") {
             int ra = -1;
             if (!reg_of(v, kScratchA, &ra)) return false;
@@ -1380,6 +1428,357 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (i >= args.size()) return fail("LLVM backend: missing call argument");
         return reg_of(args[i], scratch, out);
     };
+    // Convert a boolean/predicate or integer SSA operand to a 32-bit register.
+    auto bits_arg = [&](size_t i, int scratch, int* out) -> bool {
+        if (i >= args.size())
+            return fail("LLVM backend: missing call argument");
+        if (args[i].kind == Val::Pred) {
+            b_.emit(aisa::make_p2r(scratch, args[i].reg));
+            *out = scratch;
+            return true;
+        }
+        return reg_of(args[i], scratch, out);
+    };
+    auto to_pred = [&](const Val& v, int scratch, int* pred_out,
+                       int* temp_pred) -> bool {
+        *temp_pred = -1;
+        if (v.kind == Val::Pred) {
+            *pred_out = v.reg;
+            return true;
+        }
+        int ra = -1;
+        if (!reg_of(v, scratch, &ra)) return false;
+        int p = alloc_pred();
+        if (p < 0) return false;
+        b_.emit(aisa::make_alu_imm(aisa::alu::SETP_NE, p, ra, 0,
+                                   aisa::TYP_U32));
+        *pred_out = p;
+        *temp_pred = p;
+        return true;
+    };
+
+    // ----- subgroup / warp primitives (SPIR-V GroupNonUniform) ------------
+    if (name == "@aurora.subgroup_all" || name == "@aurora.subgroup_any") {
+        if (args.size() != 1)
+            return fail("LLVM backend: subgroup_all/any expects 1 argument");
+        int sp = -1, tmp = -1;
+        if (!to_pred(args[0], kScratchA, &sp, &tmp)) return false;
+        int dp = alloc_pred();
+        if (dp < 0) {
+            if (tmp >= 0) free_pred(tmp);
+            return false;
+        }
+        if (name == "@aurora.subgroup_all")
+            b_.emit(aisa::make_vote_all(dp, sp));
+        else
+            b_.emit(aisa::make_vote_any(dp, sp));
+        if (tmp >= 0) free_pred(tmp);
+        vals_[lhs] = Val{Val::Pred, "i1", dp, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.subgroup_elect") {
+        if (!args.empty())
+            return fail("LLVM backend: subgroup_elect expects no arguments");
+        int dp = alloc_pred();
+        if (dp < 0) return false;
+        b_.emit(aisa::make_s2r(kScratchA, aisa::SR_LANEID));
+        b_.emit(aisa::make_s2r(kScratchB, aisa::SR_LANEMASK));
+        b_.emit(aisa::make_alu(aisa::alu::BREV, kScratchC, kScratchB, 0,
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_alu(aisa::alu::CLZ, kScratchC, kScratchC, 0,
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, dp, kScratchA,
+                               kScratchC, aisa::TYP_U32));
+        vals_[lhs] = Val{Val::Pred, "i1", dp, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.subgroup_all_equal") {
+        if (args.size() != 2)
+            return fail("LLVM backend: subgroup_all_equal expects 2 "
+                        "arguments");
+        int64_t is_float = 0;
+        if (!int_arg(1, &is_float)) return false;
+        int ra = -1;
+        if (!bits_arg(0, kScratchA, &ra)) return false;
+        int dp = alloc_pred();
+        if (dp < 0) return false;
+        if (is_float) {
+            b_.emit(aisa::make_s2r(kScratchB, aisa::SR_LANEMASK));
+            b_.emit(aisa::make_alu(aisa::alu::BREV, kScratchC, kScratchB,
+                                   0, aisa::TYP_U32));
+            b_.emit(aisa::make_alu(aisa::alu::CLZ, kScratchC, kScratchC,
+                                   0, aisa::TYP_U32));
+            b_.emit(aisa::make_shfl(aisa::misc::SHFL_IDX, kScratchD, ra,
+                                    kScratchC));
+            int cp = alloc_pred();
+            if (cp < 0) {
+                free_pred(dp);
+                return false;
+            }
+            b_.emit(aisa::make_fsetp(aisa::fp::FSETP_EQ, cp, ra,
+                                     kScratchD));
+            b_.emit(aisa::make_vote_all(dp, cp));
+            free_pred(cp);
+        } else {
+            b_.emit(aisa::make_s2r(kScratchB, aisa::SR_LANEMASK));
+            b_.emit(aisa::make_match_any(kScratchC, ra));
+            b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, dp, kScratchC,
+                                   kScratchB, aisa::TYP_U32));
+        }
+        vals_[lhs] = Val{Val::Pred, "i1", dp, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.subgroup_ballot") {
+        if (args.size() != 1)
+            return fail("LLVM backend: subgroup_ballot expects 1 argument");
+        int sp = -1, tmp = -1;
+        if (!to_pred(args[0], kScratchA, &sp, &tmp)) return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) {
+            if (tmp >= 0) free_pred(tmp);
+            return false;
+        }
+        b_.emit(aisa::make_vote_ballot(rd, sp));
+        if (tmp >= 0) free_pred(tmp);
+        vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.subgroup_shfl") {
+        if (args.size() != 3)
+            return fail("LLVM backend: subgroup_shfl expects 3 arguments");
+        int64_t mode = 0;
+        if (!int_arg(2, &mode)) return false;
+        if (mode < 0 || mode > 3)
+            return fail("LLVM backend: subgroup_shfl mode out of range");
+        uint8_t sop = aisa::misc::SHFL_IDX;
+        if (mode == 1) sop = aisa::misc::SHFL_XOR;
+        else if (mode == 2) sop = aisa::misc::SHFL_UP;
+        else if (mode == 3) sop = aisa::misc::SHFL_DOWN;
+        int ra = -1, rb = -1;
+        if (!bits_arg(0, kScratchA, &ra) ||
+            !bits_arg(1, kScratchB, &rb))
+            return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_shfl(sop, rd, ra, rb));
+        vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.subgroup_broadcast_first") {
+        if (args.size() != 1)
+            return fail("LLVM backend: subgroup_broadcast_first expects 1 "
+                        "argument");
+        int ra = -1;
+        if (!bits_arg(0, kScratchA, &ra)) return false;
+        b_.emit(aisa::make_s2r(kScratchB, aisa::SR_LANEMASK));
+        b_.emit(aisa::make_alu(aisa::alu::BREV, kScratchC, kScratchB, 0,
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_alu(aisa::alu::CLZ, kScratchC, kScratchC, 0,
+                               aisa::TYP_U32));
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_shfl(aisa::misc::SHFL_IDX, rd, ra, kScratchC));
+        vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.subgroup_reduce") {
+        if (args.size() != 3)
+            return fail("LLVM backend: subgroup_reduce expects 3 arguments");
+        int64_t op = 0, group = 0;
+        if (!int_arg(1, &op) || !int_arg(2, &group)) return false;
+        if (op < 0 || op > 12)
+            return fail("LLVM backend: subgroup_reduce op out of range");
+        if (group < 0 || group > 2)
+            return fail("LLVM backend: subgroup_reduce group operation is "
+                        "not supported (Reduce/InclusiveScan/ExclusiveScan "
+                        "only)");
+        int ra = -1;
+        if (!bits_arg(0, kScratchA, &ra)) return false;
+        const bool fast_redux = group == 0 && op <= 7;
+        if (fast_redux) {
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            int valreg = ra;
+            const bool unsigned_mm = op == 6 || op == 7;
+            if (unsigned_mm) {
+                materialize_u32(kScratchB, 0x80000000u);
+                b_.emit(aisa::make_alu(aisa::alu::XOR, kScratchA, ra,
+                                       kScratchB, aisa::TYP_U32));
+                valreg = kScratchA;
+            }
+            uint8_t sel = aisa::redux::ADD;
+            if (op == 1 || op == 6) sel = aisa::redux::MIN;
+            else if (op == 2 || op == 7) sel = aisa::redux::MAX;
+            else if (op == 3) sel = aisa::redux::AND;
+            else if (op == 4) sel = aisa::redux::OR;
+            else if (op == 5) sel = aisa::redux::XOR;
+            b_.emit(aisa::make_redux(15, valreg, sel));
+            b_.emit(aisa::make_mov_ur(rd, 15));
+            if (unsigned_mm) {
+                materialize_u32(kScratchB, 0x80000000u);
+                b_.emit(aisa::make_alu(aisa::alu::XOR, rd, rd, kScratchB,
+                                       aisa::TYP_U32));
+            }
+            vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+            return true;
+        }
+        // Multiplicative and floating-point reductions (and all scans) are
+        // lowered to an exact per-lane walk over the 32 subgroup slots using
+        // the current active mask (and a lane prefix mask for scans).  Inactive
+        // lanes are identity/ignored, so no inactive value enters the result.
+        uint32_t identity = 0;
+        switch (op) {
+            case 0: identity = 0; break;
+            case 1: identity = 0x7FFFFFFFu; break;
+            case 2: identity = 0x80000000u; break;
+            case 3: identity = 0xFFFFFFFFu; break;
+            case 4: identity = 0; break;
+            case 5: identity = 0; break;
+            case 6: identity = 0xFFFFFFFFu; break;
+            case 7: identity = 0; break;
+            case 8: identity = 1; break;
+            case 9: identity = 0; break;
+            case 10: identity = 0x7F800000u; break;   // +inf
+            case 11: identity = 0xFF800000u; break;   // -inf
+            case 12: identity = 0x3F800000u; break;   // 1.0f
+        }
+        b_.emit(aisa::make_s2r(kImplScratch0, aisa::SR_LANEMASK));
+        int condp = alloc_pred();
+        if (condp < 0) return false;
+        if (group != 0) {
+            b_.emit(aisa::make_s2r(kScratchF, aisa::SR_LANEID));
+            if (group == 1) {
+                b_.emit(aisa::make_alu_imm(aisa::alu::IADD, kScratchE,
+                                           kScratchF, 1, aisa::TYP_U32));
+                b_.emit(aisa::make_alu(aisa::alu::BMSK, kScratchD,
+                                       kScratchE, 0, aisa::TYP_U32));
+                b_.emit(aisa::make_alu_imm(aisa::alu::SETP_EQ, condp,
+                                           kScratchF, 31, aisa::TYP_U32));
+                materialize_u32(kImplScratch1, 0xFFFFFFFFu);
+                aisa::Instr ones = aisa::make_mov(kScratchD, kImplScratch1);
+                ones.pe = true;
+                ones.pred = static_cast<uint8_t>(condp);
+                b_.emit(ones);
+            } else {
+                b_.emit(aisa::make_alu(aisa::alu::BMSK, kScratchD,
+                                       kScratchF, 0, aisa::TYP_U32));
+            }
+            b_.emit(aisa::make_alu(aisa::alu::AND, kImplScratch0,
+                                   kImplScratch0, kScratchD,
+                                   aisa::TYP_U32));
+        }
+        int rd = alloc_regs(1);
+        if (rd < 0) {
+            free_pred(condp);
+            return false;
+        }
+        materialize_u32(rd, identity);
+        for (int s = 0; s < 32; ++s) {
+            materialize_u32(kScratchB, 1u << s);
+            b_.emit(aisa::make_alu(aisa::alu::AND, kScratchD,
+                                   kImplScratch0, kScratchB,
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_alu_imm(aisa::alu::SETP_NE, condp,
+                                       kScratchD, 0, aisa::TYP_U32));
+            materialize_u32(kScratchB, static_cast<uint32_t>(s));
+            b_.emit(aisa::make_shfl(aisa::misc::SHFL_IDX, kScratchC, ra,
+                                    kScratchB));
+            if (op <= 8) {
+                uint8_t aop = aisa::alu::IADD;
+                uint8_t typ = aisa::TYP_U32;
+                // AISA's ALU signedness selector is typ[0]: 0 = signed
+                // (TYP_U32 = 4 in the width table) and 1 = unsigned
+                // (TYP_S32 = 5); this matches the existing clamp lowering.
+                if (op == 1) { aop = aisa::alu::MIN; typ = aisa::TYP_U32; }
+                else if (op == 2) { aop = aisa::alu::MAX; typ = aisa::TYP_U32; }
+                else if (op == 3) aop = aisa::alu::AND;
+                else if (op == 4) aop = aisa::alu::OR;
+                else if (op == 5) aop = aisa::alu::XOR;
+                else if (op == 6) { aop = aisa::alu::MIN; typ = aisa::TYP_S32; }
+                else if (op == 7) { aop = aisa::alu::MAX; typ = aisa::TYP_S32; }
+                else if (op == 8) aop = aisa::alu::IMUL;
+                aisa::Instr ci = aisa::make_alu(aop, rd, rd, kScratchC, typ);
+                ci.pe = true;
+                ci.pred = static_cast<uint8_t>(condp);
+                b_.emit(ci);
+            } else {
+                uint8_t aop = aisa::fp::FADD;
+                if (op == 10) aop = aisa::fp::FMIN;
+                else if (op == 11) aop = aisa::fp::FMAX;
+                else if (op == 12) aop = aisa::fp::FMUL;
+                aisa::Instr ci = aisa::make_fp(aop, rd, rd, kScratchC);
+                ci.pe = true;
+                ci.pred = static_cast<uint8_t>(condp);
+                b_.emit(ci);
+            }
+        }
+        free_pred(condp);
+        vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.subgroup_local_id") {
+        if (!args.empty())
+            return fail("LLVM backend: subgroup_local_id expects no args");
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_s2r(rd, aisa::SR_LANEID));
+        vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.subgroup_id") {
+        if (!args.empty())
+            return fail("LLVM backend: subgroup_id expects no args");
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_s2r(rd, aisa::SR_WARPGID));
+        vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.num_subgroups") {
+        if (!args.empty())
+            return fail("LLVM backend: num_subgroups expects no args");
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_s2r(kScratchA, aisa::SR_NTID_X));
+        b_.emit(aisa::make_s2r(kScratchB, aisa::SR_NTID_Y));
+        b_.emit(aisa::make_alu(aisa::alu::IMUL, rd, kScratchA, kScratchB,
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_s2r(kScratchA, aisa::SR_NTID_Z));
+        b_.emit(aisa::make_alu(aisa::alu::IMUL, rd, rd, kScratchA,
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_alu_imm(aisa::alu::IADD, rd, rd, 31,
+                                   aisa::TYP_U32));
+        b_.emit(aisa::make_alu_imm(aisa::alu::SHR, rd, rd, 5,
+                                   aisa::TYP_U32));
+        vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.popc" || name == "@aurora.clz" ||
+        name == "@aurora.brev" || name == "@aurora.ctz") {
+        if (args.size() != 1)
+            return fail("LLVM backend: " + name + " expects 1 argument");
+        int ra = -1;
+        if (!bits_arg(0, kScratchA, &ra)) return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        if (name == "@aurora.popc")
+            b_.emit(aisa::make_alu(aisa::alu::POPC, rd, ra, 0,
+                                   aisa::TYP_U32));
+        else if (name == "@aurora.clz")
+            b_.emit(aisa::make_alu(aisa::alu::CLZ, rd, ra, 0,
+                                   aisa::TYP_U32));
+        else if (name == "@aurora.brev")
+            b_.emit(aisa::make_alu(aisa::alu::BREV, rd, ra, 0,
+                                   aisa::TYP_U32));
+        else {
+            b_.emit(aisa::make_alu(aisa::alu::BREV, rd, ra, 0,
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_alu(aisa::alu::CLZ, rd, rd, 0,
+                                   aisa::TYP_U32));
+        }
+        vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        return true;
+    }
 
     if (name == "@aurora.global_id_x" || name == "@aurora.global_id_y" ||
         name == "@aurora.global_id_z") {

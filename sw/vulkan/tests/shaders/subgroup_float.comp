@@ -1,0 +1,37 @@
+#version 450
+// 32-bit float subgroup reductions/scans and shuffles.  Input words 0..31
+// hold float bits; outputs start at word 64 in 32-word per-operation blocks.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_quad : require
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer B { float f[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float x = f[i];
+    f[64u + i] = subgroupAdd(x);
+    f[96u + i] = subgroupMul(x);
+    f[128u + i] = subgroupMin(x);
+    f[160u + i] = subgroupMax(x);
+    f[192u + i] = subgroupInclusiveAdd(x);
+    f[224u + i] = subgroupExclusiveAdd(x);
+    f[256u + i] = subgroupBroadcastFirst(x);
+    f[288u + i] = subgroupBroadcast(x, 5u);
+    f[320u + i] = subgroupShuffle(x, 7u);
+    f[352u + i] = subgroupShuffleXor(x, 3u);
+    f[384u + i] = subgroupShuffleUp(x, 2u);
+    f[416u + i] = subgroupShuffleDown(x, 4u);
+    f[448u + i] = subgroupQuadBroadcast(x, 1u);
+    f[480u + i] = subgroupQuadSwapHorizontal(x);
+    f[512u + i] = subgroupQuadSwapVertical(x);
+    f[544u + i] = subgroupQuadSwapDiagonal(x);
+    f[576u + i] = subgroupAllEqual(x) ? 1.0 : 0.0;
+    f[608u + i] = subgroupAllEqual(gl_SubgroupInvocationID) ? 1.0 : 0.0;
+    f[640u + i] = subgroupAllEqual(2.5) ? 1.0 : 0.0;
+}

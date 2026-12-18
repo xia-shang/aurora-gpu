@@ -463,7 +463,7 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 | Category | Supported | Rejected (with diagnostic) |
 |---|---|---|
 | Versions | SPIR-V 1.0–1.6, `Logical` memory model | physical addressing, unknown capabilities/extensions |
-| Capabilities/extensions | `Shader`, `Float16`, `Int16`, `Int8`, the 16/8-bit storage capabilities, `DotProduct*`, `VulkanMemoryModel`; `SPV_KHR_shader_float16_int8`, `SPV_KHR_16bit_storage`, `SPV_KHR_8bit_storage`, `SPV_KHR_storage_buffer_storage_class`, `SPV_KHR_integer_dot_product`, `SPV_KHR_vulkan_memory_model` | everything else (named in the diagnostic) |
+| Capabilities/extensions | `Shader`, `Float16`, `Int16`, `Int8`, the 16/8-bit storage capabilities, `DotProduct*`, `VulkanMemoryModel`, `GroupNonUniform`, `GroupNonUniformVote/Arithmetic/Ballot/Shuffle/ShuffleRelative/Quad`; `SPV_KHR_shader_float16_int8`, `SPV_KHR_16bit_storage`, `SPV_KHR_8bit_storage`, `SPV_KHR_storage_buffer_storage_class`, `SPV_KHR_integer_dot_product`, `SPV_KHR_vulkan_memory_model` | everything else (named in the diagnostic), including `GroupNonUniformClustered`/partitioned subgroup capabilities and subgroup extended types |
 | Types | `void`, `bool`, 8/16/32-bit int, 16/32-bit float, vectors 2–4, arrays, runtime arrays, structs, pointers, `OpTypeImage`/`Sampler`/`SampledImage` (2D, non-array, non-MS, sampled=1 for `sampler2D`/`texture2D`, sampled=2 for `image2D`, RGBA8) | matrices, 64-bit int/float, non-RGBA8 storage images, cube/3D/array/MS images |
 | Storage | StorageBuffer, Uniform (std430/std140 offsets, including packed 8/16-bit elements), PushConstant (32-bit), Workgroup (32-bit), Private/Function locals, compute Input builtins, UniformConstant sampled images/samplers and **storage images** | Output, cross-workgroup, generic pointers; 8/16-bit push constants, workgroup memory and graphics stage records |
 | Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices; `LDG`/`STG` with U8/S8/U16/S16 element widths; `OpImageSampleImplicitLod`/`ExplicitLod` (Lod 0)/`OpImageFetch`/`OpImage` → `TEX`/`TLD`; `OpImageRead`/`OpImageWrite`/`OpImageQuerySize` → guarded `LDG`/`STG`/`LDC` | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory`, `OpImageTexelPointer`; Volatile/MakePointerAvailable memory operands; explicit LOD ≠ 0, bias/gradients/offsets |
@@ -472,7 +472,7 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 | GLSL.std.450 | `FAbs`, `Sqrt`, `FMax`, `FMin`, `FClamp`, `Floor`, `Ceil`, `Trunc`, `Fract`, `SAbs`, signed/unsigned `Min`/`Max`/`Clamp` | `Fma`, transcendentals, rounding modes, mix/step, pack/unpack |
 | Control flow | structured branches/loops/`OpPhi`, uniform `OpSwitch`, constant folding of branch conditions | lane-varying `OpSwitch`, helper functions, multiple entry functions |
 | Fragment control | `OpKill`/`discard`, `OpDemoteToHelperInvocation` (approximated as kill); `FragCoord`, `FrontFacing`; `dFdx`/`dFdy`/`fwidth` on the two interpolated inputs | derivatives of computed expressions or flat/third inputs, 4× MSAA derivatives, early-Z discard interaction |
-| Builtins | `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`, `NumWorkGroups`, `WorkgroupSize`, `LocalInvocationIndex`, `SubgroupSize` (32) | all graphics builtins, broader subgroup ops |
+| Builtins | `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`, `NumWorkGroups`, `WorkgroupSize`, `LocalInvocationIndex`, `SubgroupSize`/`SubgroupMaxSize` (32), `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId`, `SubgroupEq/Ge/Gt/Le/LtMask` | subgroup builtins/operations in graphics stages; subgroup clustered/partitioned and 64-bit extended-type forms; remaining builtins |
 | Composite | construct/extract/shuffle/copy-object (32-bit lanes) | insert, dynamic vector indexing, matrices |
 | Barriers | `OpControlBarrier` / `OpMemoryBarrier` → `MEMBAR.GPU` + `BAR.SYNC` | atomics (not emitted) |
 
@@ -523,7 +523,49 @@ extension enablement failing:
 
 | Feature | Why not | Status / next |
 |---|---|---|
-| `VK_KHR_shader_float_controls` execution modes, `VK_EXT_shader_atomic_float`, subgroup ops | not implemented | not claimed |
+| `VK_KHR_shader_float_controls` execution modes, `VK_EXT_shader_atomic_float` | not implemented | not claimed |
+| `VK_KHR_shader_subgroup_extended_types`, `VK_EXT_subgroup_size_control`, clustered/partitioned subgroup ops | not implemented; subgroup size is fixed at 32 and wave32 only | not claimed; 64-bit/8/16-bit subgroup forms and clustered/partitioned ops are rejected loudly |
+
+### Subgroup operations (wave32 compute)
+
+The compute compiler and both backends expose a bounded, real Vulkan 1.1
+subgroup surface.  Each 32-lane AISA wave is one subgroup; workgroup local
+invocations are linearised x-fastest, so `SubgroupId` is the wave index
+(`S2R %warpgid`), `SubgroupLocalInvocationId` is the lane id, `SubgroupSize` /
+`SubgroupMaxSize` are 32, and `NumSubgroups` is
+`ceil(block.x*block.y*block.z / 32)` at run time.  A partial last wave (for
+example block 48's second wave with 16 active lanes) keeps subgroup size 32
+and uses its active lane mask.  `gl_SubgroupEq/Ge/Gt/Le/LtMask` are `uvec4`
+values with the 32 lane bits in word 0 and zero in words 1..3.
+
+Lowered SPIR-V operations: `OpGroupNonUniformElect`, `All`, `Any`, `AllEqual`,
+`Broadcast`, `BroadcastFirst`, `Ballot`, `InverseBallot`, `BallotBitExtract`,
+`BallotBitCount`, `BallotFindLSB/MSB`, `Shuffle`, `ShuffleXor`, `ShuffleUp`,
+`ShuffleDown`, `IAdd/FAdd/IMul/FMul/SMin/UMin/FMin/SMax/UMax/FMax/BitwiseAnd/
+Or/Xor/LogicalAnd/Or/Xor` with `Reduce`, `InclusiveScan` or `ExclusiveScan`,
+and `QuadBroadcast`/`QuadSwap`.  Lowering uses AISA `VOTE.ALL/ANY/BALLOT`,
+`SHFL.IDX/UP/DOWN/XOR`, `MATCH.ANY`, `REDUX.ADD/MIN/MAX/AND/OR/XOR`, `POPC`,
+`CLZ`/`BREV` and bounded active-mask shuffle walks (no new ISA words).  These
+operations see the current active/path mask (including structured divergent
+branches).  A shuffle of an inactive/out-of-range source returns
+the issuing lane's own value.  Unsupported forms — clustered/partitioned
+reductions, non-Subgroup scopes, 64-bit/8/16-bit subgroup types, and subgroup
+ops/builtins in vertex or fragment stages — fail compile/pipeline creation with
+a diagnostic.
+
+`vkGetPhysicalDeviceProperties2` (`VkPhysicalDeviceSubgroupProperties`,
+`VkPhysicalDeviceVulkan11Properties`) reports subgroup size 32, compute stage
+only, and `supportedOperations = BASIC | VOTE | ARITHMETIC | BALLOT | SHUFFLE
+| SHUFFLE_RELATIVE | QUAD`, with quad operations not claimed in all stages.
+`VkPhysicalDeviceVulkan12Features::subgroupBroadcastDynamicId` is advertised
+because the `SHFL.IDX` register form accepts dynamic per-lane ids.  Evidence:
+`llvm_compiler` (CPU vs RefBackend exact for vote/ballot/shuffle/quad/
+reduction/scan/divergence/block-48/block-128 kernels plus negative compiler
+cases), `sim_backend_unit` (same compiled kernels on the RTL model, output
+words byte-identical to RefBackend; the fast 2-warp RTL model covers block 48
+while block 128 is exercised on RefBackend/CPU), `g3_subgroup_rtl` (raw AISA
+`BALLOT.SYNC`/`MATCH.ANY`/`REDUX`/EXIT vectors), and the ICD extension test
+(`test_extensions`; subgroup properties/feature checks).
 
 ### Graphics stages (vertex / fragment)
 

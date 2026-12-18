@@ -1,0 +1,35 @@
+#version 450
+// Integer subgroup shuffles, broadcasts and quad swaps.  Input words 0..31
+// hold lane values; outputs start at word 64 in 32-word blocks.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_quad : require
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer B { uint v[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint x = v[i];
+    uint lane = gl_SubgroupInvocationID;
+    v[64u + i] = subgroupBroadcastFirst(x);
+    v[96u + i] = subgroupBroadcast(x, 3u);
+    v[128u + i] = subgroupShuffle(x, 5u);
+    v[160u + i] = subgroupShuffle(x, lane);
+    v[192u + i] = subgroupShuffleXor(x, 7u);
+    v[224u + i] = subgroupShuffleUp(x, 2u);
+    v[256u + i] = subgroupShuffleDown(x, 4u);
+    v[288u + i] = subgroupQuadBroadcast(x, 1u);
+    v[320u + i] = subgroupQuadSwapHorizontal(x);
+    v[352u + i] = subgroupQuadSwapVertical(x);
+    v[384u + i] = subgroupQuadSwapDiagonal(x);
+    uvec2 pair = uvec2(x, x + 100000u);
+    uvec2 bc = subgroupBroadcast(pair, 2u);
+    uvec2 sh = subgroupShuffle(pair, 4u);
+    v[416u + i] = bc.x;
+    v[448u + i] = bc.y;
+    v[480u + i] = sh.x;
+    v[512u + i] = sh.y;
+}

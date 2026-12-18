@@ -2659,6 +2659,559 @@ void test_i64_alu() {
                 lr.result.code.size(), ops);
 }
 
+static void test_subgroup_primitive_words() {
+    using namespace aurora::aisa;
+    Builder b;
+    b.emit(make_s2r(1, SR_LANEID));
+    b.emit(make_alu_imm(alu::SHL, 5, 1, 2));  // byte offset = lane * 4
+    b.emit(make_alu_imm(alu::SETP_LT, 0, 1, 16, TYP_U32));
+    b.emit(make_ballot_sync(2, 0));
+    b.emit(make_alu_imm(alu::SHR, 3, 1, 4));
+    b.emit(make_match_any(4, 3));
+    b.emit(make_redux(2, 1, redux::ADD));
+    b.emit(make_mov_ur(7, 2));
+    b.emit(make_mov_imm(6, 7));
+    b.emit(make_shfl(misc::SHFL_XOR, 8, 1, 6));
+
+    b.emit(make_ldc(20, 0x100));
+    b.emit(make_ldc(21, 0x104));
+    b.emit(make_mov(22, 5));
+    b.emit(make_mov_imm(23, 1));
+    b.emit(make_imad_wide(20, 22, 23, 20));
+    b.emit(make_stg(20, 2, 0, TYP_U32));
+    b.emit(make_stg(20, 4, 0x80, TYP_U32));
+    b.emit(make_stg(20, 7, 0x100, TYP_U32));
+    b.emit(make_stg(20, 8, 0x180, TYP_U32));
+    b.emit(make_exit());
+    std::string err;
+    const bool built = b.finish(&err);
+    CHECK(built, ("raw subgroup primitive builder: " + err).c_str());
+    if (!built) return;
+    std::vector<uint32_t> out;
+    CHECK(run_single_buffer(b.words(), {0x100}, 32, &out),
+          "raw subgroup primitive RefBackend dispatch");
+    int bad = 0;
+    for (uint32_t l = 0; l < 32; ++l) {
+        if (out[l] != 0xFFFFu) ++bad;
+        const uint32_t want_match = l < 16 ? 0x0000FFFFu : 0xFFFF0000u;
+        if (out[32 + l] != want_match) ++bad;
+        if (out[64 + l] != 496u) ++bad;
+        if (out[96 + l] != (l ^ 7u)) ++bad;
+    }
+    CHECK(bad == 0,
+          ("raw subgroup primitive mismatches: " + std::to_string(bad)).c_str());
+    std::printf("  subgroup raw AISA on RefBackend: BALLOT.SYNC/MATCH.ANY/"
+                "REDUX/MOV.UR/SHFL.XOR all 32 lanes ok\n");
+}
+
+static bool run_words_kernel(const aurora::CompileResult& cr,
+                             const std::vector<uint32_t>& in_words,
+                             size_t out_words, uint32_t grid,
+                             std::vector<uint32_t>* out, uint64_t* insns,
+                             const char* label) {
+    std::vector<uint8_t> in_bytes(out_words * 4, 0);
+    for (size_t i = 0; i < in_words.size() && (i + 1) * 4 <= in_bytes.size();
+         ++i)
+        std::memcpy(in_bytes.data() + i * 4, &in_words[i], 4);
+    std::vector<uint8_t> out_bytes;
+    if (!run_buffer_kernel(cr, in_bytes, &out_bytes, insns, grid)) {
+        std::fprintf(stderr, "subgroup kernel dispatch failed: %s\n", label);
+        return false;
+    }
+    if (out_bytes.size() < out_words * 4) return false;
+    out->assign(out_words, 0);
+    for (size_t i = 0; i < out_words; ++i)
+        std::memcpy(&(*out)[i], out_bytes.data() + i * 4, 4);
+    return true;
+}
+
+void test_subgroups() {
+    // ---- vote / ballot / ballot-bit ops / subgroup builtins --------------
+    {
+        aurora::LlvmCompileResult lr = llvm_compile(shader("subgroup_vote.spv"));
+        CHECK(lr.result.ok, ("subgroup_vote: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            maybe_dump("subgroup_vote.before.ll", lr.spirv_ir);
+            maybe_dump("subgroup_vote.after.ll", lr.optimized_ir);
+            for (const char* op : {"VOTE.BALLOT", "VOTE.ALL", "VOTE.ANY",
+                                   "MATCH.ANY", "POPC", "CLZ", "BREV"})
+                CHECK(lr.result.listing.find(op) != std::string::npos,
+                      (std::string("subgroup_vote emits ") + op).c_str());
+            std::vector<uint32_t> in(4096, 0), out;
+            uint64_t insns = 0;
+            CHECK(run_words_kernel(lr.result, in, 4096, 1, &out, &insns,
+                                   "subgroup_vote"),
+                  "subgroup_vote dispatch");
+            int bad = 0;
+            for (uint32_t l = 0; l < 32; ++l) {
+                auto want = [&](size_t block, uint32_t value) {
+                    if (out[block * 32 + l] != value) {
+                        if (bad < 8)
+                            std::fprintf(stderr,
+                                         "subgroup_vote lane %u block %zu: "
+                                         "got %#x want %#x\n",
+                                         l, block, out[block * 32 + l],
+                                         value);
+                        ++bad;
+                    }
+                };
+                const bool odd = (l & 1u) != 0;
+                const bool ball = (l & 3u) == 1u;
+                uint32_t inc = 0, exc = 0;
+                for (uint32_t s = 0; s < 32; ++s) {
+                    if ((s & 3u) == 1u) {
+                        if (s <= l) ++inc;
+                        if (s < l) ++exc;
+                    }
+                }
+                const uint32_t eq = 1u << l;
+                const uint32_t ge = 0xFFFFFFFFu << l;
+                const uint32_t gt = l == 31 ? 0u : (0xFFFFFFFFu << (l + 1));
+                const uint32_t le = l == 31 ? 0xFFFFFFFFu
+                                            : ((1u << (l + 1)) - 1u);
+                const uint32_t lt = (1u << l) - 1u;
+                want(0, l);
+                want(1, 32);
+                want(2, 0);
+                want(3, 1);
+                want(4, 0);
+                want(5, 1);
+                want(6, 1);
+                want(7, 0);
+                want(8, l == 0 ? 1u : 0u);
+                want(9, 0);
+                want(10, 1);
+                want(11, 0x22222222u);
+                want(12, 0);
+                want(13, 0);
+                want(14, 0);
+                want(15, ball ? 1u : 0u);
+                want(16, ball ? 1u : 0u);
+                want(17, 1);
+                want(18, 0);
+                want(19, 8);
+                want(20, inc);
+                want(21, exc);
+                want(22, 1);
+                want(23, 29);
+                want(24, 0xFFFFFFFFu);
+                want(25, 0xFFFFFFFFu);
+                want(26, eq);
+                want(27, ge);
+                want(28, gt);
+                want(29, le);
+                want(30, lt);
+                (void)odd;
+            }
+            CHECK(bad == 0,
+                  ("subgroup_vote mismatches: " + std::to_string(bad)).c_str());
+            std::printf("  subgroup_vote/LLVM: %zu AISA words, %llu instr, "
+                        "32/32 lanes ok\n",
+                        lr.result.code.size(),
+                        static_cast<unsigned long long>(insns));
+        }
+    }
+
+    // ---- integer reductions / scans / logical reductions -----------------
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("subgroup_arith.spv"));
+        CHECK(lr.result.ok, ("subgroup_arith: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            maybe_dump("subgroup_arith.before.ll", lr.spirv_ir);
+            maybe_dump("subgroup_arith.after.ll", lr.optimized_ir);
+            for (const char* op : {"REDUX.ADD", "REDUX.MIN", "REDUX.MAX",
+                                   "REDUX.AND", "REDUX.OR", "REDUX.XOR",
+                                   "SHFL.IDX"})
+                CHECK(lr.result.listing.find(op) != std::string::npos,
+                      (std::string("subgroup_arith emits ") + op).c_str());
+            std::vector<uint32_t> in(4096, 0);
+            std::vector<int32_t> sv(32);
+            for (int i = 0; i < 32; ++i) {
+                sv[i] = ((i % 5) - 2) * 37 + i * 3 + 1;
+                in[i] = static_cast<uint32_t>(sv[i]);
+            }
+            std::vector<uint32_t> out;
+            uint64_t insns = 0;
+            CHECK(run_words_kernel(lr.result, in, 4096, 1, &out, &insns,
+                                   "subgroup_arith"),
+                  "subgroup_arith dispatch");
+            uint32_t sum_u = 0, mul_u = 1, and_u = 0xFFFFFFFFu, or_u = 0,
+                     xor_u = 0;
+            uint32_t min_u = 0xFFFFFFFFu, max_u = 0;
+            int32_t min_s = INT32_MAX, max_s = INT32_MIN;
+            bool all_true = true, any_true = false;
+            uint32_t xor_parity = 0;
+            for (int i = 0; i < 32; ++i) {
+                const uint32_t u = static_cast<uint32_t>(sv[i]);
+                sum_u += u;
+                mul_u *= u;
+                and_u &= u;
+                or_u |= u;
+                xor_u ^= u;
+                min_u = std::min(min_u, u);
+                max_u = std::max(max_u, u);
+                min_s = std::min(min_s, sv[i]);
+                max_s = std::max(max_s, sv[i]);
+                const bool b = (u & 1u) != 0;
+                if (!b) all_true = false;
+                if (b) any_true = true;
+                xor_parity ^= b ? 1u : 0u;
+            }
+            int bad = 0;
+            auto want = [&](size_t block, uint32_t value, const char* name) {
+                for (uint32_t l = 0; l < 32; ++l) {
+                    if (out[block * 32 + l] != value) {
+                        if (bad < 8)
+                            std::fprintf(stderr,
+                                         "subgroup_arith %s lane %u: got %#x "
+                                         "want %#x\n",
+                                         name, l, out[block * 32 + l], value);
+                        ++bad;
+                    }
+                }
+            };
+            want(2, sum_u, "add_u");
+            want(3, sum_u, "add_s");
+            want(4, mul_u, "mul");
+            want(5, min_u, "umin");
+            want(6, max_u, "umax");
+            want(7, static_cast<uint32_t>(min_s), "smin");
+            want(8, static_cast<uint32_t>(max_s), "smax");
+            want(9, and_u, "and");
+            want(10, or_u, "or");
+            want(11, xor_u, "xor");
+            auto cfail = [&](size_t block, uint32_t l, uint32_t got,
+                             uint32_t wantv, const char* nm) {
+                if (got != wantv) {
+                    if (bad < 16)
+                        std::fprintf(stderr,
+                                     "subgroup_arith %s lane %u: got %#x "
+                                     "want %#x\n",
+                                     nm, l, got, wantv);
+                    ++bad;
+                }
+            };
+            uint32_t acc = 0, min_prefix = 0x7FFFFFFFu;
+            int32_t max_prefix = INT32_MIN;
+            for (uint32_t l = 0; l < 32; ++l) {
+                const uint32_t inc = acc + static_cast<uint32_t>(sv[l]);
+                const uint32_t exc = acc;
+                cfail(12, l, out[12 * 32 + l], inc, "incl_add");
+                cfail(13, l, out[13 * 32 + l], exc, "excl_add");
+                int32_t pmin = static_cast<int32_t>(
+                    std::min(static_cast<int32_t>(min_prefix), sv[l]));
+                cfail(14, l, out[14 * 32 + l], static_cast<uint32_t>(pmin),
+                      "incl_min");
+                const uint32_t emax = static_cast<uint32_t>(max_prefix);
+                cfail(15, l, out[15 * 32 + l], emax, "excl_max");
+                acc = inc;
+                min_prefix = static_cast<uint32_t>(pmin);
+                if (sv[l] > max_prefix) max_prefix = sv[l];
+            }
+            for (uint32_t l = 0; l < 32; ++l) {
+                const uint32_t b = (((static_cast<uint32_t>(sv[l])) & 1u)
+                                    != 0) ? 1u : 0u;
+                cfail(16, l, out[16 * 32 + l], all_true ? 1u : 0u, "log_all");
+                cfail(17, l, out[17 * 32 + l], any_true ? 1u : 0u, "log_any");
+                cfail(18, l, out[18 * 32 + l], all_true ? 1u : 0u, "log_and");
+                cfail(19, l, out[19 * 32 + l], any_true ? 1u : 0u, "log_or");
+                cfail(20, l, out[20 * 32 + l], xor_parity, "log_xor");
+                (void)b;
+                uint32_t ex_bits = 0;
+                for (uint32_t s = 0; s < l; ++s)
+                    ex_bits ^= (((static_cast<uint32_t>(sv[s])) & 1u) != 0)
+                                   ? 1u : 0u;
+                cfail(22, l, out[22 * 32 + l], ex_bits, "excl_xor");
+                uint32_t in_bits = 0;
+                for (uint32_t s = 0; s <= l; ++s)
+                    in_bits |= (((static_cast<uint32_t>(sv[s])) & 1u) != 0)
+                                   ? 1u : 0u;
+                cfail(21, l, out[21 * 32 + l], in_bits ? 1u : 0u, "incl_or");
+            }
+            CHECK(bad == 0,
+                  ("subgroup_arith mismatches: " +
+                   std::to_string(bad)).c_str());
+            std::printf("  subgroup_arith/LLVM: %zu AISA words, %llu instr, "
+                        "reductions/scans/logical ok\n",
+                        lr.result.code.size(),
+                        static_cast<unsigned long long>(insns));
+        }
+    }
+
+    // ---- float reductions, scans, shuffles, quad ops ---------------------
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("subgroup_float.spv"));
+        CHECK(lr.result.ok, ("subgroup_float: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            maybe_dump("subgroup_float.after.ll", lr.optimized_ir);
+            for (const char* op : {"FADD", "FMUL", "FMIN", "FMAX", "SHFL.IDX",
+                                   "SHFL.XOR", "SHFL.UP", "SHFL.DOWN"})
+                CHECK(lr.result.listing.find(op) != std::string::npos,
+                      (std::string("subgroup_float emits ") + op).c_str());
+            float fv[32];
+            std::vector<uint32_t> in(4096, 0);
+            for (int i = 0; i < 32; ++i) {
+                fv[i] = static_cast<float>(i) * 0.25f - 2.0f;
+                std::memcpy(&in[i], &fv[i], 4);
+            }
+            std::vector<uint32_t> out;
+            uint64_t insns = 0;
+            CHECK(run_words_kernel(lr.result, in, 4096, 1, &out, &insns,
+                                   "subgroup_float"),
+                  "subgroup_float dispatch");
+            auto fbits = [](float f) {
+                uint32_t b = 0;
+                std::memcpy(&b, &f, 4);
+                return b;
+            };
+            auto get_f = [&](size_t block, uint32_t l) {
+                return out[block * 32 + l];
+            };
+            float sum = 0.0f, prod = 1.0f, fmin = fv[0], fmax = fv[0];
+            for (int i = 0; i < 32; ++i) {
+                sum += fv[i];
+                prod *= fv[i];
+                fmin = std::min(fmin, fv[i]);
+                fmax = std::max(fmax, fv[i]);
+            }
+            int bad = 0;
+            auto wantf = [&](size_t block, uint32_t l, float v,
+                             const char* name) {
+                if (get_f(block, l) != fbits(v)) {
+                    if (bad < 8)
+                        std::fprintf(stderr,
+                                     "subgroup_float %s lane %u: got %#x "
+                                     "want %#x\n",
+                                     name, l, get_f(block, l), fbits(v));
+                    ++bad;
+                }
+            };
+            float acc = 0.0f;
+            for (uint32_t l = 0; l < 32; ++l) {
+                wantf(2, l, sum, "add");
+                wantf(3, l, prod, "mul");
+                wantf(4, l, fmin, "min");
+                wantf(5, l, fmax, "max");
+                const float inc = acc + fv[l];
+                wantf(6, l, inc, "incl_add");
+                wantf(7, l, acc, "excl_add");
+                acc = inc;
+                wantf(8, l, fv[0], "bcast_first");
+                wantf(9, l, fv[5], "bcast");
+                wantf(10, l, fv[7], "shuffle");
+                wantf(11, l, fv[l ^ 3u], "xor");
+                wantf(12, l, l < 2 ? fv[l] : fv[l - 2], "up");
+                wantf(13, l, l + 4 > 31 ? fv[l] : fv[l + 4], "down");
+                wantf(14, l, fv[(l & ~3u) | 1u], "quad_bcast");
+                wantf(15, l, fv[l ^ 1u], "quad_h");
+                wantf(16, l, fv[l ^ 2u], "quad_v");
+                wantf(17, l, fv[l ^ 3u], "quad_d");
+                wantf(18, l, 0.0f, "alleq_false");
+                wantf(19, l, 0.0f, "alleq_lane_false");
+                wantf(20, l, 1.0f, "alleq_true");
+            }
+            CHECK(bad == 0,
+                  ("subgroup_float mismatches: " +
+                   std::to_string(bad)).c_str());
+            std::printf("  subgroup_float/LLVM: %zu AISA words, %llu instr, "
+                        "float reductions/scans/shuffles/quad ok\n",
+                        lr.result.code.size(),
+                        static_cast<unsigned long long>(insns));
+        }
+    }
+
+    // ---- integer shuffles / broadcasts / quad swaps ----------------------
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("subgroup_shuffle.spv"));
+        CHECK(lr.result.ok, ("subgroup_shuffle: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            for (const char* op : {"SHFL.IDX", "SHFL.XOR", "SHFL.UP",
+                                   "SHFL.DOWN"})
+                CHECK(lr.result.listing.find(op) != std::string::npos,
+                      (std::string("subgroup_shuffle emits ") + op).c_str());
+            std::vector<uint32_t> in(4096, 0), out;
+            for (uint32_t i = 0; i < 32; ++i) in[i] = 1000u + 7u * i;
+            uint64_t insns = 0;
+            CHECK(run_words_kernel(lr.result, in, 4096, 1, &out, &insns,
+                                   "subgroup_shuffle"),
+                  "subgroup_shuffle dispatch");
+            int bad = 0;
+            auto check = [&](size_t block, uint32_t l, uint32_t v,
+                             const char* name) {
+                if (out[block * 32 + l] != v) {
+                    if (bad < 8)
+                        std::fprintf(stderr,
+                                     "subgroup_shuffle %s lane %u: got %u "
+                                     "want %u\n",
+                                     name, l, out[block * 32 + l], v);
+                    ++bad;
+                }
+            };
+            for (uint32_t l = 0; l < 32; ++l) {
+                check(2, l, 1000u + 7u * 0u, "bcast_first");
+                check(3, l, 1000u + 7u * 3u, "bcast3");
+                check(4, l, 1000u + 7u * 5u, "shuffle5");
+                check(5, l, 1000u + 7u * l, "shuffle_lane");
+                check(6, l, 1000u + 7u * (l ^ 7u), "xor7");
+                check(7, l, 1000u + 7u * (l < 2 ? l : l - 2), "up2");
+                check(8, l, 1000u + 7u * (l + 4 > 31 ? l : l + 4), "down4");
+                check(9, l, 1000u + 7u * ((l & ~3u) | 1u), "quad_bcast");
+                check(10, l, 1000u + 7u * (l ^ 1u), "quad_h");
+                check(11, l, 1000u + 7u * (l ^ 2u), "quad_v");
+                check(12, l, 1000u + 7u * (l ^ 3u), "quad_d");
+                check(13, l, 1000u + 7u * 2u, "vec_bcast_x");
+                check(14, l, 1000u + 7u * 2u + 100000u, "vec_bcast_y");
+                check(15, l, 1000u + 7u * 4u, "vec_shuffle_x");
+                check(16, l, 1000u + 7u * 4u + 100000u, "vec_shuffle_y");
+            }
+            CHECK(bad == 0,
+                  ("subgroup_shuffle mismatches: " +
+                   std::to_string(bad)).c_str());
+            std::printf("  subgroup_shuffle/LLVM: %zu AISA words, %llu instr, "
+                        "uint shuffles/quad ok\n",
+                        lr.result.code.size(),
+                        static_cast<unsigned long long>(insns));
+        }
+    }
+
+    // ---- divergence / active-mask branch semantics -----------------------
+    {
+        aurora::LlvmCompileResult lr =
+            llvm_compile(shader("subgroup_divergent.spv"));
+        CHECK(lr.result.ok, ("subgroup_divergent: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.listing.find("BSSY") != std::string::npos &&
+                      lr.result.listing.find("BSYNC") != std::string::npos,
+                  "subgroup_divergent keeps BSSY/BSYNC");
+            check_regions(lr.result.code, "subgroup_divergent.spv");
+            std::vector<uint32_t> in(4096, 0), out;
+            uint64_t insns = 0;
+            CHECK(run_words_kernel(lr.result, in, 4096, 1, &out, &insns,
+                                   "subgroup_divergent"),
+                  "subgroup_divergent dispatch");
+            int bad = 0;
+            auto want = [&](size_t block, uint32_t l, uint32_t v) {
+                if (out[block * 32 + l] != v) {
+                    if (bad < 8)
+                        std::fprintf(stderr,
+                                     "subgroup_divergent lane %u block %zu: "
+                                     "got %#x want %#x\n",
+                                     l, block, out[block * 32 + l], v);
+                    ++bad;
+                }
+            };
+            for (uint32_t l = 0; l < 32; ++l) {
+                const bool low = l < 16;
+                const uint32_t ballot = low ? 0x0000AAAAu : 0xAAAA0000u;
+                want(2, l, ballot);
+                want(3, l, low ? 120u : 376u);
+                want(4, l, low ? 0u : 31u);
+                want(5, l, 1u);
+                want(6, l, 1u);
+                want(7, l, (l == 0 || l == 16) ? 1u : 0u);
+                want(8, l, low ? 0u : 16u);
+                want(9, l, l);
+                want(10, l, l);
+            }
+            CHECK(bad == 0,
+                  ("subgroup_divergent mismatches: " +
+                   std::to_string(bad)).c_str());
+            std::printf("  subgroup_divergent/LLVM: %zu AISA words, %llu "
+                        "instr, active-mask branches ok\n",
+                        lr.result.code.size(),
+                        static_cast<unsigned long long>(insns));
+        }
+    }
+
+    // ---- multi-warp workgroup independence (block 48 and block 128) ------
+    {
+        struct WG {
+            const char* file;
+            uint32_t block;
+            uint32_t warps;
+            uint32_t words;
+        } cases[] = {
+            {"subgroup_workgroup48.spv", 48, 2, 2048},
+            {"subgroup_workgroup128.spv", 128, 4, 4096},
+        };
+        for (const WG& c : cases) {
+            aurora::LlvmCompileResult lr = llvm_compile(shader(c.file));
+            CHECK(lr.result.ok, (std::string(c.file) + ": " +
+                                 lr.result.error).c_str());
+            if (!lr.result.ok) continue;
+            CHECK(lr.result.local_size[0] == c.block,
+                  (std::string(c.file) + " local size").c_str());
+            std::vector<uint32_t> in(c.words, 0), out;
+            uint64_t insns = 0;
+            CHECK(run_words_kernel(lr.result, in, c.words, 1, &out, &insns,
+                                   c.file),
+                  "workgroup subgroup dispatch");
+            int bad = 0;
+            const uint32_t offs[11] = {0, 128, 256, 384, 512, 640, 768, 896,
+                                       1024, 1152, 1280};
+            for (uint32_t l = 0; l < c.block; ++l) {
+                const uint32_t lid = l;
+                const uint32_t warp = l / 32u;
+                const uint32_t lane = l % 32u;
+                const uint32_t active =
+                    std::min<uint32_t>(32u, c.block - warp * 32u);
+                uint32_t ballot = 0, warp_sum = 0, scan = 0;
+                for (uint32_t x = 0; x < active; ++x) {
+                    if ((x & 1u) == 0u) ballot |= (1u << x);
+                    warp_sum += warp * 32u + x;
+                    if (x <= lane) scan += warp * 32u + x;
+                }
+                const uint32_t expect[11] = {
+                    lid, warp, lane, 32u, c.warps,
+                    lane == 0 ? 1u : 0u, ballot, warp_sum,
+                    active > 5u ? 1u : 0u, warp * 32u, scan,
+                };
+                for (int b = 0; b < 11; ++b) {
+                    if (out[offs[b] + l] != expect[b]) {
+                        if (bad < 8)
+                            std::fprintf(stderr,
+                                         "%s lid %u block %d: got %#x want "
+                                         "%#x\n",
+                                         c.file, l, b, out[offs[b] + l],
+                                         expect[b]);
+                        ++bad;
+                    }
+                }
+            }
+            CHECK(bad == 0,
+                  (std::string(c.file) + " mismatches: " +
+                   std::to_string(bad)).c_str());
+            std::printf("  %s/LLVM: %zu AISA words, %llu instr, %u-thread "
+                        "workgroup subgroups ok\n",
+                        c.file, lr.result.code.size(),
+                        static_cast<unsigned long long>(insns), c.block);
+        }
+    }
+
+    // ---- negative subgroup cases stay loud -------------------------------
+    {
+        for (const auto& c : std::vector<std::pair<const char*, const char*>>{
+                 {"subgroup_clustered.spv", "clustered"},
+                 {"subgroup_bad_i64.spv", "32-bit"},
+                 {"subgroup_graphics.spv", "compute"}}) {
+            const std::vector<uint8_t> blob = read_file(shader(c.first));
+            CHECK(!blob.empty(), (std::string(c.first) + " present").c_str());
+            if (blob.empty()) continue;
+            aurora::LlvmCompileResult lr =
+                aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+            CHECK(!lr.result.ok,
+                  (std::string(c.first) + " must be rejected").c_str());
+            CHECK(lr.result.error.find(c.second) != std::string::npos,
+                  (std::string(c.first) + " diagnostic mentions " +
+                   c.second).c_str());
+        }
+    }
+}
+
 void test_sparse_layout() {
     const std::vector<uint8_t> blob = read_file(shader("vecadd.spv"));
     if (blob.empty()) return;
@@ -2871,6 +3424,8 @@ int main() {
     test_atomics();
     test_atomic_isub();
     test_i64_alu();
+    test_subgroups();
+    test_subgroup_primitive_words();
     test_sparse_layout();
     test_storage_images();
     if (g_failures) {

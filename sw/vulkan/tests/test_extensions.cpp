@@ -95,6 +95,10 @@ int main() {
                "descriptor indexing is advertised");
         EXPECT(has_extension(exts, "VK_KHR_buffer_device_address"),
                "buffer device address is advertised");
+        EXPECT(!has_extension(exts, "VK_KHR_shader_subgroup_extended_types"),
+               "64-bit subgroup extended types are not advertised");
+        EXPECT(!has_extension(exts, "VK_EXT_subgroup_size_control"),
+               "variable subgroup size control is not advertised");
         std::printf("  device extensions: %u advertised\n", n);
     }
 
@@ -242,6 +246,49 @@ int main() {
         EXPECT(a13.synchronization2 == VK_TRUE &&
                    a13.shaderIntegerDotProduct == VK_TRUE,
                "1.3 aggregate fills sync2/dot product (pNext preserved)");
+    }
+
+    // Subgroup properties: wave32 compute-only bounded operations.
+    {
+        const VkSubgroupFeatureFlags all_ops =
+            VK_SUBGROUP_FEATURE_BASIC_BIT |
+            VK_SUBGROUP_FEATURE_VOTE_BIT |
+            VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+            VK_SUBGROUP_FEATURE_BALLOT_BIT |
+            VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+            VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
+            VK_SUBGROUP_FEATURE_QUAD_BIT;
+        VkPhysicalDeviceSubgroupProperties sg{};
+        sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        VkPhysicalDeviceVulkan11Properties v11{};
+        v11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
+        sg.pNext = &v11;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &sg;
+        vkGetPhysicalDeviceProperties2(phys, &p2);
+        EXPECT(sg.subgroupSize == 32, "subgroupSize is wave32");
+        EXPECT(sg.supportedStages == VK_SHADER_STAGE_COMPUTE_BIT,
+               "subgroup operations are advertised for compute only");
+        EXPECT(sg.supportedOperations == all_ops,
+               "subgroup properties advertise the implemented wave32 ops");
+        EXPECT(sg.quadOperationsInAllStages == VK_FALSE,
+               "quad operations are not claimed in all stages");
+        EXPECT(v11.subgroupSize == 32 &&
+                   v11.subgroupSupportedStages == VK_SHADER_STAGE_COMPUTE_BIT &&
+                   v11.subgroupSupportedOperations == all_ops &&
+                   v11.subgroupQuadOperationsInAllStages == VK_FALSE,
+               "Vulkan 1.1 aggregate subgroup properties match");
+        VkPhysicalDeviceVulkan12Features f12{};
+        f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f12;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(f12.subgroupBroadcastDynamicId == VK_TRUE,
+               "dynamic subgroup broadcast/shuffle ids are supported");
+        EXPECT(f12.shaderSubgroupExtendedTypes == VK_FALSE,
+               "64-bit subgroup extended types are not advertised");
     }
 
     {
@@ -393,6 +440,7 @@ int main() {
         a12.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
         a12.descriptorBindingPartiallyBound = VK_TRUE;
         a12.descriptorBindingVariableDescriptorCount = VK_TRUE;
+        a12.subgroupBroadcastDynamicId = VK_TRUE;
         VkPhysicalDeviceVulkan13Features a13{};
         a13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         a13.synchronization2 = VK_TRUE;

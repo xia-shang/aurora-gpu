@@ -2477,6 +2477,163 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
             }
             return true;
         }
+        case aisa::misc::VOTE_ALL:
+        case aisa::misc::VOTE_ANY:
+        case aisa::misc::VOTE_BALLOT: {
+            // Warp-wide votes operate on the current active/path mask.  VOTE
+            // writes predicate/register results for active lanes and leaves
+            // inactive lanes untouched (matching the reference emulator).
+            uint32_t ballot = 0;
+            bool all_true = true, any_true = false;
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                if (!(w.active & (1u << lane))) continue;
+                const bool bit = ((w.p[i.pred] >> lane) & 1u) != 0;
+                if (bit) {
+                    ballot |= (1u << lane);
+                    any_true = true;
+                } else {
+                    all_true = false;
+                }
+            }
+            if (op == aisa::misc::VOTE_BALLOT) {
+                if (i.rd != 0) {
+                    for (uint32_t lane = 0; lane < 32; ++lane)
+                        if (w.active & (1u << lane))
+                            w.r[i.rd][lane] = ballot;
+                }
+            } else {
+                const bool res = op == aisa::misc::VOTE_ALL ? all_true
+                                                            : any_true;
+                const uint32_t keep = w.p[i.rd] & ~w.active;
+                w.p[i.rd] = keep | (res ? w.active : 0u);
+            }
+            return true;
+        }
+        case aisa::misc::SHFL_IDX:
+        case aisa::misc::SHFL_UP:
+        case aisa::misc::SHFL_DOWN:
+        case aisa::misc::SHFL_XOR: {
+            if (i.ra_uni && i.ra > 15)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "SHFL uniform register out of range");
+            if (!i.imm_form() && i.rb_uni && i.rb > 15)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "SHFL uniform register out of range");
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                if (!(mask & (1u << lane))) continue;
+                const uint32_t own = i.ra_uni ? w.ur[i.ra]
+                                              : w.r[i.ra][lane];
+                const uint32_t amount =
+                    (i.imm_form()
+                         ? static_cast<uint32_t>(i.simm18())
+                         : (i.rb_uni ? w.ur[i.rb] : w.r[i.rb][lane])) &
+                    31u;
+                int src = static_cast<int>(lane);
+                if (op == aisa::misc::SHFL_IDX)
+                    src = static_cast<int>(amount);
+                else if (op == aisa::misc::SHFL_UP)
+                    src = static_cast<int>(lane) - static_cast<int>(amount);
+                else if (op == aisa::misc::SHFL_DOWN)
+                    src = static_cast<int>(lane) + static_cast<int>(amount);
+                else
+                    src = static_cast<int>(lane ^ amount);
+                uint32_t value = own;
+                if (src >= 0 && src < 32 &&
+                    (w.active & (1u << static_cast<uint32_t>(src)))) {
+                    value = i.ra_uni ? w.ur[i.ra]
+                                     : w.r[i.ra][static_cast<uint32_t>(src)];
+                }
+                if (i.rd != 0) w.r[i.rd][lane] = value;
+            }
+            return true;
+        }
+        case aisa::misc::BALLOT_SYNC: {
+            if (i.imm_form() || i.pe || i.sat || i.typ || i.abs_a ||
+                i.neg_a || i.abs_b || i.neg_b || i.rd_uni || i.imm18)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "BALLOT.SYNC reserved field or operand is "
+                             "non-zero");
+            for (const MaskEntry& e : w.mask_stack)
+                if (!e.pending.empty() || e.wait != 0)
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                                 "BALLOT.SYNC requires convergent execution; "
+                                 "the warp is diverged (reconverge at BSYNC "
+                                 "first)");
+            uint32_t ballot = 0;
+            for (uint32_t lane = 0; lane < 32; ++lane)
+                if ((w.active & (1u << lane)) &&
+                    ((w.p[i.pred] >> lane) & 1u))
+                    ballot |= (1u << lane);
+            if (i.rd != 0)
+                for (uint32_t lane = 0; lane < 32; ++lane)
+                    if (w.active & (1u << lane))
+                        w.r[i.rd][lane] = ballot;
+            return true;
+        }
+        case aisa::misc::MATCH_ANY: {
+            if (i.imm_form() || i.pe || i.sat || i.typ || i.abs_a ||
+                i.neg_a || i.abs_b || i.neg_b || i.rd_uni || i.imm18 ||
+                (i.ra_uni && i.ra > 15))
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "MATCH.ANY reserved field or operand is "
+                             "non-zero");
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                if (!(w.active & (1u << lane))) continue;
+                const uint32_t mine = i.ra_uni ? w.ur[i.ra]
+                                               : w.r[i.ra][lane];
+                uint32_t group = 0;
+                for (uint32_t other = 0; other < 32; ++other) {
+                    if (!(w.active & (1u << other))) continue;
+                    const uint32_t theirs = i.ra_uni
+                                                ? w.ur[i.ra]
+                                                : w.r[i.ra][other];
+                    if (theirs == mine) group |= (1u << other);
+                }
+                if (i.rd != 0) w.r[i.rd][lane] = group;
+            }
+            return true;
+        }
+        case aisa::misc::REDUX: {
+            if (i.imm_form() || i.pe || i.sat || i.typ || i.abs_a ||
+                i.neg_a || i.abs_b || i.neg_b || !i.rd_uni || i.rd > 15 ||
+                (i.imm18 >> 3) != 0 || (i.imm18 & 7u) > 5 ||
+                (i.ra_uni && i.ra > 15))
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "REDUX reserved field or selector is invalid");
+            const uint8_t sel = static_cast<uint8_t>(i.imm18 & 7u);
+            std::vector<uint32_t> values;
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                if (!(w.active & (1u << lane))) continue;
+                values.push_back(i.ra_uni ? w.ur[i.ra] : w.r[i.ra][lane]);
+            }
+            uint32_t result = 0;
+            if (!values.empty()) {
+                if (sel == aisa::redux::ADD) {
+                    for (uint32_t v : values) result += v;
+                } else if (sel == aisa::redux::MIN) {
+                    int32_t best = static_cast<int32_t>(values[0]);
+                    for (uint32_t v : values)
+                        best = std::min(best, static_cast<int32_t>(v));
+                    result = static_cast<uint32_t>(best);
+                } else if (sel == aisa::redux::MAX) {
+                    int32_t best = static_cast<int32_t>(values[0]);
+                    for (uint32_t v : values)
+                        best = std::max(best, static_cast<int32_t>(v));
+                    result = static_cast<uint32_t>(best);
+                } else if (sel == aisa::redux::AND) {
+                    result = ~0u;
+                    for (uint32_t v : values) result &= v;
+                } else if (sel == aisa::redux::OR) {
+                    result = 0;
+                    for (uint32_t v : values) result |= v;
+                } else {
+                    result = 0;
+                    for (uint32_t v : values) result ^= v;
+                }
+            }
+            if (i.rd != 0) w.ur[i.rd] = result;
+            return true;
+        }
         default:
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "unsupported MISC opcode " + std::to_string(op) +

@@ -1,0 +1,50 @@
+#version 450
+// SPIR-V GroupNonUniform vote, ballot, ballot-bit and subgroup-builtin sweep.
+// One workgroup of 32 lanes == one subgroup.  Every lane stores its view of
+// each result so RefBackend/RTL can be compared word-for-word with the CPU
+// model.  Offsets are fixed 32-word blocks starting at word 0.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer Out { uint v[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    bool odd = (lane & 1u) != 0u;
+    v[i] = lane;
+    v[32u + i] = gl_SubgroupSize;
+    v[64u + i] = gl_SubgroupID;
+    v[96u + i] = gl_NumSubgroups;
+    v[128u + i] = uint(subgroupAll(odd));
+    v[160u + i] = uint(subgroupAny(odd));
+    v[192u + i] = uint(subgroupAll(lane == lane));
+    v[224u + i] = uint(subgroupAny(lane == 99u));
+    v[256u + i] = uint(subgroupElect());
+    v[288u + i] = uint(subgroupAllEqual(lane >> 4));
+    v[320u + i] = uint(subgroupAllEqual(5u));
+    uvec4 b = subgroupBallot((lane & 3u) == 1u);
+    v[352u + i] = b.x;
+    v[384u + i] = b.y;
+    v[416u + i] = b.z;
+    v[448u + i] = b.w;
+    v[480u + i] = uint(subgroupInverseBallot(b));
+    v[512u + i] = uint(subgroupBallotBitExtract(b, lane & 31u));
+    v[544u + i] = uint(subgroupBallotBitExtract(b, 1u));
+    v[576u + i] = uint(subgroupBallotBitExtract(b, 2u));
+    v[608u + i] = subgroupBallotBitCount(b);
+    v[640u + i] = subgroupBallotInclusiveBitCount(b);
+    v[672u + i] = subgroupBallotExclusiveBitCount(b);
+    v[704u + i] = subgroupBallotFindLSB(b);
+    v[736u + i] = subgroupBallotFindMSB(b);
+    uvec4 z = subgroupBallot(false);
+    v[768u + i] = subgroupBallotFindLSB(z);
+    v[800u + i] = subgroupBallotFindMSB(z);
+    v[832u + i] = gl_SubgroupEqMask.x;
+    v[864u + i] = gl_SubgroupGeMask.x;
+    v[896u + i] = gl_SubgroupGtMask.x;
+    v[928u + i] = gl_SubgroupLeMask.x;
+    v[960u + i] = gl_SubgroupLtMask.x;
+}

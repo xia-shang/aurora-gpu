@@ -1,0 +1,41 @@
+#version 450
+// Integer 32-bit subgroup reductions and scans (signed/unsigned min/max,
+// add, multiply, bitwise and logical) plus the logical boolean reductions.
+// Input words 0..31 are lane values; outputs start at word 64 in 32-word
+// per-operation blocks.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer B { uint v[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint x = v[i];
+    int sx = int(x);
+    v[64u + i] = subgroupAdd(x);
+    v[96u + i] = uint(subgroupAdd(sx));
+    v[128u + i] = subgroupMul(x);
+    v[160u + i] = subgroupMin(x);
+    v[192u + i] = subgroupMax(x);
+    v[224u + i] = uint(subgroupMin(sx));
+    v[256u + i] = uint(subgroupMax(sx));
+    v[288u + i] = subgroupAnd(x);
+    v[320u + i] = subgroupOr(x);
+    v[352u + i] = subgroupXor(x);
+    v[384u + i] = uint(subgroupInclusiveAdd(sx));
+    v[416u + i] = uint(subgroupExclusiveAdd(sx));
+    v[448u + i] = uint(subgroupInclusiveMin(sx));
+    v[480u + i] = uint(subgroupExclusiveMax(sx));
+    v[512u + i] = uint(subgroupAll((x & 1u) != 0u));
+    v[544u + i] = uint(subgroupAny((x & 1u) != 0u));
+    v[576u + i] = uint(subgroupAnd((x & 1u) != 0u));
+    v[608u + i] = uint(subgroupOr((x & 1u) != 0u));
+    v[640u + i] = uint(subgroupXor((x & 1u) != 0u));
+    v[672u + i] = uint(subgroupInclusiveOr((x & 1u) != 0u));
+    v[704u + i] = uint(subgroupExclusiveXor((x & 1u) != 0u));
+    uvec2 pair = uvec2(x, x + 100000u);
+    uvec2 vadd = subgroupAdd(pair);
+    v[736u + i] = vadd.x;
+    v[768u + i] = vadd.y;
+}

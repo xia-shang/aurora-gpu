@@ -133,7 +133,7 @@ names the shortcut, the production technique, and the tradeoff.
 | Matrix | INT8 and FP16 `MMA.M16N8K16` in RTL (FP16 is a sequential FP32 chain); the default Verilator system config stays MMA-free, with an opt-in MMA system model that builds inside the 28 GB cap | Warp MMA with multiple shapes/types, FP32 accumulate, register/shared operands, `ldmatrix`, async pipeline; cooperative matrix lowered to MMA | One shape and one type is a demo. Tensor throughput comes from the pipeline, not the MAC array alone |
 | Async data movement | Ordinary loads; no async copy | `cp.async`/TMA-class bulk copies with `mbarrier`, multi-stage shared-memory pipeline, prefetch, async group commit/wait | Synchronous copies serialise memory and math. Async copies need barriers, scoreboards and careful shared-memory lifetime rules |
 | Cooperative matrix | Lowered to two MMA ops for both advertised types; FP16/INT8 datapaths and 128/64-bit staging exist in RTL. The RTL `SimBackend` cooperative-matrix execution path is still open | `VK_KHR_cooperative_matrix` lowered to warp MMA, with defined shapes/types and subgroup ops; scalar fallback only for correctness, never advertised as acceleration | A "cooperative matrix" implemented as a scalar loop is the canonical toy. The API must map to hardware MMA to be real |
-| Compiler | LLVM pipeline for every shipped shader: scalarised SPIR-V→LLVM IR front-end, `opt`, isolated LLVM-IR→AISA emitter; liveness RA, cooperative-matrix lowering and structured divergence (`BSSY`/`BSYNC`/`PBREAK`), matrices/helper functions/specialization constants | LLVM + SPIRV-LLVM-Translator with an AISA backend; wider uniform analysis, scheduling, subgroup/cooperative-matrix lowering; wider SPIR-V (images, 64-bit ALU) | A hand-written emitter cannot scale to real shaders. The legacy emitter has been deleted; LLVM is the only compiler and coverage is tested per shader category. Structured divergence and matrix/helper lowering are in place; scheduling/spill, 64-bit ALU and per-thread PCs remain open |
+| Compiler | LLVM pipeline for every shipped shader: scalarised SPIR-V→LLVM IR front-end, `opt`, isolated LLVM-IR→AISA emitter; liveness RA, cooperative-matrix lowering and structured divergence (`BSSY`/`BSYNC`/`PBREAK`), matrices/helper functions/specialization constants | LLVM + SPIRV-LLVM-Translator with an AISA backend; wider uniform analysis, scheduling, subgroup/cooperative-matrix lowering; wider SPIR-V (images, 64-bit ALU) | A hand-written emitter cannot scale to real shaders. The legacy emitter has been deleted; LLVM is the only compiler and coverage is tested per shader category. Structured divergence, matrix/helper and bounded wave32 subgroup lowering are in place; scheduling/spill, 64-bit memory/atomics and per-thread PCs remain open |
 | LLM kernels | Hand-written GEMV/GEMM, INT8/FP16 storage+math, INT8 dot | Cooperative-matrix GEMM/GEMV/attention, quantization (INT8/FP8) with defined scales, async pipeline, tiling chosen by the compiler | Hand-tuned demos do not generalise. Standard Vulkan extensions only; no invented capability bits |
 
 ### 2.7 Validation, performance and software
@@ -523,7 +523,7 @@ semaphores, descriptor indexing, buffer device address), the
 |---|---|---|---|---|
 | G0 Baseline freeze and measurement | **done** (`73bf4e2`) | — | — | strict V0/V1 gate + gem5 L0, 14/14 PASS |
 | G1 AISA v2, memory model, reference semantics | in progress (spec + 64-bit, numeric, divergence, subgroup, scoped-memory and v2-L reference slices; some v2-L classes/ELF/weak memory open) | G0 | G0 | V0 + gem5 L0 |
-| G2 LLVM shader compiler | partial (LLVM-only pipeline + control-sensitive structured divergence lowering; subgroup lowering/scheduling/spill/object emission open) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
+| G2 LLVM shader compiler | partial (LLVM-only pipeline + control-sensitive structured divergence + bounded wave32 subgroup lowering; scheduling/spill/object emission and broader SPIR-V open) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
 | G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.3b/G3.6/G3.7: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, RTL subgroup ops/exit codes, 32-bank smem + PMU; RF/LSU/L1 v2 open) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression + opt-in 1/2/4 hashed slices with per-slice counters, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; 16+ slices/framebuffer-DCC-lossy compression/controller/ECC-scrub/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial (bounded 2-D/3-D compute dispatch and invocation builtins on RefBackend+RTL; INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; storage-buffer descriptor arrays on RefBackend+RTL; BDA on RefBackend; BF16 integration in progress; async/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
@@ -684,7 +684,14 @@ immediate post-dominator, and divergent loop exits use `PBREAK` inside the
 loop's region.  `test_llvm_compiler` compiles a nested if/else and a per-lane
 break loop, runs them on RefBackend, and compares every lane against a
 hand-written AISA kernel and the CPU formula; `test_sim_backend` repeats the
-same words on the RTL `aurora_sim` model.  The bounded 64-bit integer ALU slice also lowers i64
+same words on the RTL `aurora_sim` model.  The subgroup increment adds
+`OpGroupNonUniform*` lowering to `VOTE.*`/`SHFL.*`/`MATCH.ANY`/`REDUX.*` with
+active/path-mask semantics, subgroup size/id/lane/mask builtins, and
+`subgroup_*` differential kernels covering vote/ballot, integer/float/logical
+reductions and scans, shuffles/quad, divergent branches, partial second wave
+(block 48) and four-wave block-128 independence; the ICD advertises the
+implemented compute-stage wave32 operations while rejecting clustered/
+partitioned/64-bit-extended forms loudly.  The bounded 64-bit integer ALU slice also lowers i64
 add/sub/mul/div/rem/bitwise/shifts/compares/select, `sext`/`zext`/`trunc`,
 `OpSNegate`/`OpNot` and bounded structured loop `phi`s on aligned register
 pairs (`int64_alu` and `int64_wide` compiled kernels, RefBackend + RTL
@@ -719,7 +726,7 @@ lowering quality.
 | G2.2 | AISA backend skeleton: isolated LLVM-IR→AISA emitter; AISA ABI and object/ELF emission. | Backend source + ABI document. | Emitter + `CompileResult` ABI done; object/ELF emission and a standalone ABI document remain. |
 | G2.3 | Compute coverage: vecadd, SAXPY, reduction, GEMV, GEMM, cooperative matrix. | Compiler + differential tests vs emulator. | Done for vecadd/SAXPY/shared_rotate/LLM GEMV/dot/coopmat; reduction not exercised. |
 | G2.4 | Divergence/reconvergence lowering, uniform-datapath analysis, register allocation, list scheduling, occupancy heuristics. | Backend passes + targeted shaders. | **Divergence lowering done:** optimized-IR uniformity analysis, structured selections → `BSSY`/`BSYNC`, divergent loop exits → `PBREAK`, nested regions coalesced, `P2R`/`R2P` for `select i1`; nested-if/else and per-lane-break vectors match a hand-written AISA kernel on RefBackend and the RTL sim. Liveness RA is done; scheduling/spill and occupancy numbers remain. |
-| G2.5 | Subgroup and cooperative-matrix intrinsics lower to AISA MMA; vertex/fragment shaders for the graphics path. | Lowering tests + pixel-exact triangle/cube. | Done on RefBackend: MMA.M16N8K16 INT8/FP16 GEMM and pixel-checked triangle/cube/depth. Vertex/fragment stages now also execute on the RTL (G6), so the compile path is exercised on both backends. Graphics breadth: `discard`/`FragCoord`/`FrontFacing`, flat/integer varyings and uniform `OpSwitch`, with RefBackend and RTL pixel/differential tests. Shader breadth: `mat2/3/4`, `OpTranspose`, `OpDot`, `OpVectorShuffle`, helper functions and default specialization constants, differential-tested on RefBackend and the RTL (`matrix_ops`, `helper_functions`, `spec_const`). |
+| G2.5 | Subgroup and cooperative-matrix intrinsics lower to AISA MMA; vertex/fragment shaders for the graphics path. | Lowering tests + pixel-exact triangle/cube. | Done on RefBackend: MMA.M16N8K16 INT8/FP16 GEMM and pixel-checked triangle/cube/depth. Vertex/fragment stages now also execute on the RTL (G6), so the compile path is exercised on both backends. Graphics breadth: `discard`/`FragCoord`/`FrontFacing`, flat/integer varyings and uniform `OpSwitch`, with RefBackend and RTL pixel/differential tests. Shader breadth: `mat2/3/4`, `OpTranspose`, `OpDot`, `OpVectorShuffle`, helper functions and default specialization constants, differential-tested on RefBackend and the RTL (`matrix_ops`, `helper_functions`, `spec_const`). Bounded wave32 subgroup lowering: vote/ballot/ballot-bit/shuffle/quad/integer+float/logical reductions and scans plus subgroup builtins, differential-tested on RefBackend and RTL; clustered/partitioned/64-bit-extended forms rejected. |
 | G2.6 | Make LLVM the only compiler; integrate into loader tests. | CMake/CTest wiring + docs. | Done: legacy deleted, `AURORA_VK_COMPILER` removed, 39 CTest entries, missing LLVM fails loudly. |
 
 **Deliverables:** LLVM-only compiler (done); pinned toolchain (done); liveness
@@ -814,10 +821,14 @@ overlap G2.
   output window with the emulator for the full mask, a divergent path mask and
   a post-`KILL` 16-lane mask (`g3_subgroup.s`), checks 16 distinct exit codes
   (`g3_exitcode.s`), and runs an undefined-selector and a split-warp
-  `BALLOT.SYNC` fault vector (both code 1). **Not done:** compiler lowering of
-  the subgroup ops, per-thread-PC independent scheduling (spec-only), and
-  unstructured/irreducible CFG (the G2.4 front-end still rejects it).
-  `warpsPerCU=4` is unchanged.
+  `BALLOT.SYNC` fault vector (both code 1). The LLVM compiler now lowers the
+  bounded SPIR-V subgroup surface (vote/ballot/ballot-bit/shuffle/quad/
+  reduction/scan and subgroup builtins) to these AISA primitives over the
+  active/path mask; `subgroup_*.spv` kernels execute word-exact on RefBackend
+  and the RTL `SimBackend` (see G2/G5 below). **Not done:** per-thread-PC
+  independent scheduling (spec-only), unstructured/irreducible CFG (the G2.4
+  front-end still rejects it), and clustered/partitioned/64-bit-extended
+  subgroup forms (rejected loudly). `warpsPerCU=4` is unchanged.
 * **G3.4 partial (multiple outstanding requests, first increment).**
   `SIMTCore` now elaborates `AuroraConfig.lsuSlots` (default 2) independent
   memory-instruction slots. Each slot owns one warp access from decode to
@@ -1516,6 +1527,34 @@ RGBA32F/UINT/SINT texel formats, arrayed/3D/cube/mipmapped storage images,
 image atomics (`OpImageTexelPointer`), sparse images, and formatless
 descriptors that expect a non-RGBA8 layout.  These fail loudly at pipeline
 creation.
+
+**Wave32 subgroup operations (G5 general-compute increment).** The LLVM
+compiler lowers SPIR-V `OpGroupNonUniform*` for compute shaders onto the
+existing AISA subgroup primitives and bounded active-mask walks: `Elect`,
+`All`/`Any`/`AllEqual` (`VOTE.*`, `MATCH.ANY`), `Ballot` and ballot bit/count/
+find operations, `Broadcast/BroadcastFirst`, `Shuffle/Xor/Up/Down`,
+`QuadBroadcast/QuadSwap`, and 32-bit integer/float/logical reductions plus
+inclusive/exclusive scans (`REDUX.*` for fast integer reductions, exact
+32-step `SHFL.IDX` walks for multiply/float/scan forms).  One 32-lane wave is
+one subgroup: `SubgroupId = warpgid`, `SubgroupLocalInvocationId = laneid`,
+`SubgroupSize = SubgroupMaxSize = 32`, `NumSubgroups = ceil(block/32)` at run
+time, and partial last waves keep their active mask.  Structured divergence
+`BSSY`/`BSYNC` limbs feed the current active mask to vote/ballot/reduction/
+shuffle.  The ICD reports subgroup size 32, compute stage, and `BASIC | VOTE |
+ARITHMETIC | BALLOT | SHUFFLE | SHUFFLE_RELATIVE | QUAD` (not in all stages)
+with `subgroupBroadcastDynamicId = TRUE`, and does not advertise
+`VK_KHR_shader_subgroup_extended_types` or `VK_EXT_subgroup_size_control`;
+clustered/partitioned ops, non-Subgroup scopes, 64-bit/8/16-bit subgroup
+forms and subgroup use in graphics stages fail loudly.  Evidence:
+`llvm_compiler` compares every subgroup kernel word-for-word against the CPU
+on RefBackend; `sim_backend_unit` runs the same compiled kernels on the RTL
+`SimBackend` with byte-identical output (block 48 covers two warps with a
+partial second wave; the fast RTL model has two resident warps, so the
+block-128 kernel is verified on RefBackend/CPU); `g3_subgroup_rtl` covers the
+raw AISA subgroup primitives and fault vectors; `llm_extensions` checks the
+advertised subgroup properties/features.  Deferred: clustered/partitioned
+forms, 64-bit/8/16-bit subgroup types, subgroup in graphics stages, and
+block-128 execution on the fast 2-warp RTL build.
 
 **Bounded 2-D/3-D compute dispatch (G5 bring-up increment).** The AISA
 launch ABI (`KernelLaunch`), CP DISPATCH descriptor and host 3-D shape window

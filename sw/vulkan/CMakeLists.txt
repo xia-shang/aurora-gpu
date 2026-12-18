@@ -292,6 +292,32 @@ foreach(shader divergent_nested divergent_loop divergent_phi guard_loop
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# SPIR-V subgroup (GroupNonUniform) / wave32 compiler kernels.
+foreach(shader subgroup_vote subgroup_arith subgroup_float subgroup_shuffle
+        subgroup_divergent subgroup_workgroup48 subgroup_workgroup128
+        subgroup_clustered subgroup_bad_i64)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/subgroup_graphics.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/subgroup_graphics.frag"
+          -o "${DEMO_SPV_DIR}/subgroup_graphics.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/subgroup_graphics.frag"
+  COMMENT "glslangValidator subgroup_graphics.frag"
+  VERBATIM)
+add_custom_target(shader_subgroup_graphics ALL
+  DEPENDS "${DEMO_SPV_DIR}/subgroup_graphics.spv")
+
 # ----- graphics (triangle) shaders ------------------------------------------
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -844,7 +870,11 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_volume_sample_frag shader_volume_lod_frag
   shader_volume_fetch_u shader_volume_fetch_i
   shader_volume_sample_u shader_volume_sample_i
-  shader_bda shader_descriptor_indexing)
+  shader_bda shader_descriptor_indexing shader_subgroup_vote
+  shader_subgroup_arith shader_subgroup_float shader_subgroup_shuffle
+  shader_subgroup_divergent shader_subgroup_workgroup48
+  shader_subgroup_workgroup128 shader_subgroup_clustered shader_subgroup_bad_i64
+  shader_subgroup_graphics)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -1173,7 +1203,9 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_divergent_loop shader_divergent_phi shader_glsl_math shader_glsl_int
   shader_glsl_math_rtl shader_switch shader_atomic shader_int64_alu shader_int64_wide
   shader_storage_image shader_storage_image_rtl shader_descriptor_indexing
-  shader_bda)
+  shader_bda shader_subgroup_vote shader_subgroup_arith
+  shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent
+  shader_subgroup_workgroup48 shader_subgroup_workgroup128)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77
@@ -1213,6 +1245,16 @@ if(Python3_Interpreter_FOUND)
     COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_alu64_sim.py"
             --sim "${AURORA_SIM_BIN}" --skip-if-missing)
   set_tests_properties(alu64_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1200)
+  # G3.3b raw AISA subgroup/warp ops + per-lane EXIT codes on the RTL model:
+  # emulator/RTL word-exact checks for BALLOT.SYNC, MATCH.ANY, all six REDUX
+  # selectors and the reserved-field/divergence fault vectors.  Skips (77)
+  # when the simulator is not built.
+  add_test(NAME g3_subgroup_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_g3_subgroup_sim.py"
+            --sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(g3_subgroup_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 1200)
   add_test(NAME random_isa_i64_rtl

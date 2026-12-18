@@ -205,8 +205,24 @@ enum : uint8_t {
     CS2R = 13,
     MOV_U = 14,
     S2R64 = 15,
+    // AISA v2 subgroup/warp ops (docs/16-aisa-v2.md §4.5/§9.8).
+    BALLOT_SYNC = 18,
+    MATCH_ANY = 19,
+    REDUX = 22,
 };
 }  // namespace misc
+
+// REDUX selector values (imm18[2:0], docs/16-aisa-v2.md §4.5).
+namespace redux {
+enum : uint8_t {
+    ADD = 0,
+    MIN = 1,
+    MAX = 2,
+    AND = 3,
+    OR = 4,
+    XOR = 5,
+};
+}
 
 // Class-6 MMA ops.  The M16N8K16 fragment ABI and semantics are defined by
 // docs/mma.md and sw/aurora_asm/mma.py (the golden model).
@@ -354,8 +370,17 @@ Instr make_lds(int rd, int ra, int32_t offset, uint8_t typ = TYP_U32);
 Instr make_sts(int ra, int rb, int32_t offset, uint8_t typ = TYP_U32);
 Instr make_ldc(int rd, int32_t offset, uint8_t typ = TYP_U32);
 Instr make_mov(int rd, int ra);
+Instr make_mov_ur(int rd, int ur);
 Instr make_mov_imm(int rd, int32_t imm);
 Instr make_s2r(int rd, uint32_t sr);
+Instr make_vote_all(int pred_dst, int pred_src);
+Instr make_vote_any(int pred_dst, int pred_src);
+Instr make_vote_ballot(int rd, int pred_src);
+Instr make_shfl(uint8_t op, int rd, int ra, int rb);
+Instr make_p2r(int rd, int pred_src);
+Instr make_ballot_sync(int rd, int pred_src);
+Instr make_match_any(int rd, int ra);
+Instr make_redux(int ur_rd, int ra, uint8_t selector);
 Instr make_branch(int delta_words);
 Instr make_branch_pred(int pred, bool invert, int delta_words);
 // AISA v2 structured divergence (docs/16-aisa-v2.md §4).  BSSY's target is the

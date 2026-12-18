@@ -213,6 +213,41 @@ enum SpvOp : uint16_t {
     OpNoLine = 317,
     OpModuleProcessed = 330,
     OpExecutionModeId = 331,
+    // SPIR-V subgroup (GroupNonUniform) operations (Vulkan 1.1 core).
+    OpGroupNonUniformElect = 333,
+    OpGroupNonUniformAll = 334,
+    OpGroupNonUniformAny = 335,
+    OpGroupNonUniformAllEqual = 336,
+    OpGroupNonUniformBroadcast = 337,
+    OpGroupNonUniformBroadcastFirst = 338,
+    OpGroupNonUniformBallot = 339,
+    OpGroupNonUniformInverseBallot = 340,
+    OpGroupNonUniformBallotBitExtract = 341,
+    OpGroupNonUniformBallotBitCount = 342,
+    OpGroupNonUniformBallotFindLSB = 343,
+    OpGroupNonUniformBallotFindMSB = 344,
+    OpGroupNonUniformShuffle = 345,
+    OpGroupNonUniformShuffleXor = 346,
+    OpGroupNonUniformShuffleUp = 347,
+    OpGroupNonUniformShuffleDown = 348,
+    OpGroupNonUniformIAdd = 349,
+    OpGroupNonUniformFAdd = 350,
+    OpGroupNonUniformIMul = 351,
+    OpGroupNonUniformFMul = 352,
+    OpGroupNonUniformSMin = 353,
+    OpGroupNonUniformUMin = 354,
+    OpGroupNonUniformFMin = 355,
+    OpGroupNonUniformSMax = 356,
+    OpGroupNonUniformUMax = 357,
+    OpGroupNonUniformFMax = 358,
+    OpGroupNonUniformBitwiseAnd = 359,
+    OpGroupNonUniformBitwiseOr = 360,
+    OpGroupNonUniformBitwiseXor = 361,
+    OpGroupNonUniformLogicalAnd = 362,
+    OpGroupNonUniformLogicalOr = 363,
+    OpGroupNonUniformLogicalXor = 364,
+    OpGroupNonUniformQuadBroadcast = 365,
+    OpGroupNonUniformQuadSwap = 366,
     // SPV_KHR_integer_dot_product.
     OpSDot = 4450,
     OpUDot = 4451,
@@ -261,6 +296,17 @@ enum SpvBuiltIn : uint32_t {
     BuiltInLocalInvocationId = 27,
     BuiltInGlobalInvocationId = 28,
     BuiltInLocalInvocationIndex = 29,
+    BuiltInSubgroupSize = 36,
+    BuiltInSubgroupMaxSize = 37,
+    BuiltInNumSubgroups = 38,
+    BuiltInNumEnqueuedSubgroups = 39,
+    BuiltInSubgroupId = 40,
+    BuiltInSubgroupLocalInvocationId = 41,
+    BuiltInSubgroupEqMask = 4416,
+    BuiltInSubgroupGeMask = 4417,
+    BuiltInSubgroupGtMask = 4418,
+    BuiltInSubgroupLeMask = 4419,
+    BuiltInSubgroupLtMask = 4420,
 };
 
 // GLSL.std.450 extended-instruction opcodes used by the supported subset.
@@ -635,6 +681,15 @@ private:
                     return fail(error,
                                 "SPIR-V capability Kernel is not supported by "
                                 "the Aurora shader front-end");
+                // GroupNonUniformClustered (67) carries clustered subgroup
+                // reductions/scans, which this bounded wave32 lowering does
+                // not implement.  Reject it loudly at the capability rather
+                // than silently mis-lowering one of its operations.
+                if (a[0] == 67)
+                    return fail(error,
+                                "SPIR-V capability GroupNonUniformClustered "
+                                "(clustered subgroup operations) is not "
+                                "supported");
                 return true;
             }
             case OpMemoryModel:
@@ -1817,6 +1872,41 @@ private:
                 has_sample_builtins_ = true;
                 return true;
             }
+            if (builtin == BuiltInSubgroupSize ||
+                builtin == BuiltInSubgroupMaxSize ||
+                builtin == BuiltInNumSubgroups ||
+                builtin == BuiltInSubgroupId ||
+                builtin == BuiltInSubgroupLocalInvocationId) {
+                if (graphics_)
+                    return fail(error,
+                                "subgroup builtin is only supported in "
+                                "compute shaders");
+                if (!pt || pt->kind != Type::Int || pt->width != 32 ||
+                    pt->is_signed)
+                    return fail(error,
+                                "subgroup builtins must be 32-bit unsigned "
+                                "scalars");
+                input_builtins_[id] = builtin;
+                return true;
+            }
+            if (builtin == BuiltInSubgroupEqMask ||
+                builtin == BuiltInSubgroupGeMask ||
+                builtin == BuiltInSubgroupGtMask ||
+                builtin == BuiltInSubgroupLeMask ||
+                builtin == BuiltInSubgroupLtMask) {
+                if (graphics_)
+                    return fail(error,
+                                "subgroup builtin is only supported in "
+                                "compute shaders");
+                if (!pt || pt->kind != Type::Vector || pt->count != 4 ||
+                    !is_32bit_int(type_of(pt->elem)) ||
+                    type_of(pt->elem)->is_signed)
+                    return fail(error,
+                                "subgroup ballot-mask builtins must be a "
+                                "uvec4");
+                input_builtins_[id] = builtin;
+                return true;
+            }
             return fail(error, "unsupported input builtin " +
                                    std::to_string(builtin) + " on '" + label +
                                    "'");
@@ -2224,6 +2314,21 @@ private:
                  "declare i32 @aurora.umin(i32, i32)",
                  "declare i32 @aurora.umax(i32, i32)",
                  "declare i32 @aurora.atomic_i32(ptr, i32, i32, i32, i32, i32, i32)",
+                 "declare i1 @aurora.subgroup_elect()",
+                 "declare i1 @aurora.subgroup_all(i32)",
+                 "declare i1 @aurora.subgroup_any(i32)",
+                 "declare i1 @aurora.subgroup_all_equal(i32, i32)",
+                 "declare i32 @aurora.subgroup_ballot(i32)",
+                 "declare i32 @aurora.subgroup_shfl(i32, i32, i32)",
+                 "declare i32 @aurora.subgroup_broadcast_first(i32)",
+                 "declare i32 @aurora.subgroup_reduce(i32, i32, i32)",
+                 "declare i32 @aurora.subgroup_local_id()",
+                 "declare i32 @aurora.subgroup_id()",
+                 "declare i32 @aurora.num_subgroups()",
+                 "declare i32 @aurora.popc(i32)",
+                 "declare i32 @aurora.clz(i32)",
+                 "declare i32 @aurora.brev(i32)",
+                 "declare i32 @aurora.ctz(i32)",
              }) {
             os_ << decl << "\n";
         }
@@ -2463,6 +2568,7 @@ private:
     static std::string zero_literal(const std::string& ty) {
         if (ty == "float") return "0.000000e+00";
         if (ty == "double") return "0.000000e+00";
+        if (ty == "i1") return "false";
         return "0";
     }
 
@@ -2518,6 +2624,40 @@ private:
             case OpImageQuerySize:
             case OpImageSampleDrefImplicitLod:
             case OpImageSampleDrefExplicitLod:
+            case OpGroupNonUniformElect:
+            case OpGroupNonUniformAll:
+            case OpGroupNonUniformAny:
+            case OpGroupNonUniformAllEqual:
+            case OpGroupNonUniformBroadcast:
+            case OpGroupNonUniformBroadcastFirst:
+            case OpGroupNonUniformBallot:
+            case OpGroupNonUniformInverseBallot:
+            case OpGroupNonUniformBallotBitExtract:
+            case OpGroupNonUniformBallotBitCount:
+            case OpGroupNonUniformBallotFindLSB:
+            case OpGroupNonUniformBallotFindMSB:
+            case OpGroupNonUniformShuffle:
+            case OpGroupNonUniformShuffleXor:
+            case OpGroupNonUniformShuffleUp:
+            case OpGroupNonUniformShuffleDown:
+            case OpGroupNonUniformIAdd:
+            case OpGroupNonUniformFAdd:
+            case OpGroupNonUniformIMul:
+            case OpGroupNonUniformFMul:
+            case OpGroupNonUniformSMin:
+            case OpGroupNonUniformUMin:
+            case OpGroupNonUniformFMin:
+            case OpGroupNonUniformSMax:
+            case OpGroupNonUniformUMax:
+            case OpGroupNonUniformFMax:
+            case OpGroupNonUniformBitwiseAnd:
+            case OpGroupNonUniformBitwiseOr:
+            case OpGroupNonUniformBitwiseXor:
+            case OpGroupNonUniformLogicalAnd:
+            case OpGroupNonUniformLogicalOr:
+            case OpGroupNonUniformLogicalXor:
+            case OpGroupNonUniformQuadBroadcast:
+            case OpGroupNonUniformQuadSwap:
                 return true;
             default:
                 return false;
@@ -3092,6 +3232,734 @@ private:
         return true;
     }
 
+    // ----- subgroup helpers -------------------------------------------------
+    static bool is_subgroup_mask_builtin(uint32_t b) {
+        return b == BuiltInSubgroupEqMask || b == BuiltInSubgroupGeMask ||
+               b == BuiltInSubgroupGtMask || b == BuiltInSubgroupLeMask ||
+               b == BuiltInSubgroupLtMask;
+    }
+
+    bool subgroup_mask_component(uint32_t builtin, uint32_t comp,
+                                 Emitted* out, std::string* error) {
+        Emitted e;
+        e.ty = "i32";
+        e.uniform = false;
+        if (comp != 0) {
+            e.integer_constant = true;
+            e.integer = 0;
+            e.text = "0";
+            *out = e;
+            return true;
+        }
+        const std::string lane =
+            tmp_expr("call i32 @aurora.subgroup_local_id()");
+        auto mask_lt = [&]() -> std::string {
+            const std::string shifted =
+                tmp_expr("shl i32 1, " + lane);
+            return tmp_expr("sub i32 " + shifted + ", 1");
+        };
+        auto mask_le = [&]() -> std::string {
+            const std::string allones = tmp_expr("sub i32 0, 1");
+            const std::string plus1 =
+                tmp_expr("add i32 " + lane + ", 1");
+            const std::string shamt =
+                tmp_expr("and i32 " + plus1 + ", 31");
+            const std::string shifted =
+                tmp_expr("shl i32 1, " + shamt);
+            const std::string le = tmp_expr("sub i32 " + shifted + ", 1");
+            const std::string is31 =
+                tmp_expr("icmp eq i32 " + lane + ", 31");
+            return tmp_expr("select i1 " + is31 + ", i32 " + allones +
+                            ", i32 " + le);
+        };
+        switch (builtin) {
+            case BuiltInSubgroupEqMask:
+                e.text = tmp_expr("shl i32 1, " + lane);
+                break;
+            case BuiltInSubgroupLtMask:
+                e.text = mask_lt();
+                break;
+            case BuiltInSubgroupLeMask:
+                e.text = mask_le();
+                break;
+            case BuiltInSubgroupGtMask: {
+                const std::string le = mask_le();
+                const std::string plus1 = tmp_expr("add i32 " + le + ", 1");
+                e.text = tmp_expr("sub i32 0, " + plus1);
+                break;
+            }
+            case BuiltInSubgroupGeMask: {
+                const std::string shifted = tmp_expr("shl i32 1, " + lane);
+                e.text = tmp_expr("sub i32 0, " + shifted);
+                break;
+            }
+            default:
+                return fail(error, "not a subgroup mask builtin");
+        }
+        *out = e;
+        return true;
+    }
+
+    bool subgroup_bool_bits(const Emitted& v, Emitted* out,
+                            std::string* error) {
+        if (v.is_vector() || v.is_matrix() || v.ty != "i1")
+            return fail(error, "subgroup vote/ballot operand must be bool");
+        out->ty = "i32";
+        out->uniform = v.uniform;
+        if (v.integer_constant) {
+            out->integer_constant = true;
+            out->integer = v.integer ? 1 : 0;
+            out->text = out->integer ? "1" : "0";
+            return true;
+        }
+        out->text =
+            tmp_expr("select i1 " + v.text + ", i32 1, i32 0");
+        return true;
+    }
+
+    bool subgroup_value_bits(const Emitted& v, Emitted* out,
+                             std::string* error) {
+        if (v.is_vector() || v.is_matrix())
+            return fail(error, "subgroup scalar operand required (vectors "
+                               "are lowered component-wise)");
+        if (v.ty == "i1") return subgroup_bool_bits(v, out, error);
+        if (v.ty == "i32") {
+            *out = v;
+            return true;
+        }
+        if (v.ty == "i8" || v.ty == "i16") {
+            out->ty = "i32";
+            out->uniform = v.uniform;
+            out->text = tmp_expr("zext " + v.ty + " " + v.text + " to i32");
+            return true;
+        }
+        if (v.ty == "float") {
+            out->ty = "i32";
+            out->uniform = v.uniform;
+            out->text = tmp_expr("bitcast float " + v.text + " to i32");
+            return true;
+        }
+        if (v.ty == "i64" || v.ty == "double")
+            return fail(error, "64-bit subgroup operations are not supported "
+                               "(shaderInt64 is not advertised)");
+        return fail(error, "unsupported subgroup scalar type '" + v.ty + "'");
+    }
+
+    bool subgroup_bits_to_type(const Emitted& bits, const Type* rt,
+                               Emitted* out, std::string* error) {
+        if (!rt) return fail(error, "subgroup result type is unknown");
+        out->uniform = bits.uniform;
+        if (rt->kind == Type::Bool) {
+            if (bits.integer_constant) {
+                out->ty = "i1";
+                out->integer_constant = true;
+                out->integer = bits.integer != 0 ? 1 : 0;
+                out->text = out->integer ? "1" : "0";
+                return true;
+            }
+            out->ty = "i1";
+            out->text = tmp_expr("icmp ne i32 " + bits.text + ", 0");
+            return true;
+        }
+        if (rt->kind == Type::Int) {
+            if (rt->width != 32)
+                return fail(error, "subgroup integer results must be 32-bit "
+                                   "(64-bit/16-bit/8-bit forms are not "
+                                   "supported)");
+            out->ty = "i32";
+            out->text = bits.text;
+            out->integer_constant = bits.integer_constant;
+            out->integer = bits.integer;
+            return true;
+        }
+        if (rt->kind == Type::Float) {
+            if (rt->width != 32)
+                return fail(error, "subgroup float results must be 32-bit");
+            out->ty = "float";
+            out->text = tmp_expr("bitcast i32 " + bits.text + " to float");
+            return true;
+        }
+        return fail(error, "unsupported subgroup result type");
+    }
+
+    bool subgroup_scalar_i32(const Emitted& v, const char* what,
+                             std::string* text, std::string* error) {
+        if (v.is_vector() || v.is_matrix())
+            return fail(error, std::string(what) +
+                                   " must be a scalar 32-bit integer");
+        if (v.ty == "i32") {
+            *text = v.text;
+            return true;
+        }
+        if (v.ty == "i8" || v.ty == "i16") {
+            *text = tmp_expr("zext " + v.ty + " " + v.text + " to i32");
+            return true;
+        }
+        return fail(error, std::string(what) +
+                               " must be a 32-bit integer (got '" + v.ty +
+                               "')");
+    }
+
+    bool subgroup_shuffle_scalar(const Type* rt, const Emitted& value,
+                                 const std::string& amount, int mode,
+                                 Emitted* out, std::string* error) {
+        Emitted vb;
+        if (!subgroup_value_bits(value, &vb, error)) return false;
+        Emitted bits;
+        bits.ty = "i32";
+        bits.uniform = false;
+        bits.text = tmp_expr("call i32 @aurora.subgroup_shfl(i32 " +
+                             vb.text + ", i32 " + amount + ", i32 " +
+                             std::to_string(mode) + ")");
+        return subgroup_bits_to_type(bits, rt, out, error);
+    }
+
+    bool subgroup_broadcast_first_scalar(const Type* rt, const Emitted& value,
+                                         Emitted* out, std::string* error) {
+        Emitted vb;
+        if (!subgroup_value_bits(value, &vb, error)) return false;
+        Emitted bits;
+        bits.ty = "i32";
+        bits.uniform = false;
+        bits.text = tmp_expr("call i32 @aurora.subgroup_broadcast_first(i32 " +
+                             vb.text + ")");
+        return subgroup_bits_to_type(bits, rt, out, error);
+    }
+
+    bool subgroup_reduce_scalar(uint16_t op, const Type* elem_rt,
+                                const Emitted& value, int group,
+                                Emitted* out, std::string* error) {
+        int opcode = -1;
+        bool logical = false, is_float = false;
+        switch (op) {
+            case OpGroupNonUniformIAdd: opcode = 0; break;
+            case OpGroupNonUniformIMul: opcode = 8; break;
+            case OpGroupNonUniformSMin: opcode = 1; break;
+            case OpGroupNonUniformSMax: opcode = 2; break;
+            case OpGroupNonUniformUMin: opcode = 6; break;
+            case OpGroupNonUniformUMax: opcode = 7; break;
+            case OpGroupNonUniformBitwiseAnd: opcode = 3; break;
+            case OpGroupNonUniformBitwiseOr: opcode = 4; break;
+            case OpGroupNonUniformBitwiseXor: opcode = 5; break;
+            case OpGroupNonUniformFAdd: opcode = 9; is_float = true; break;
+            case OpGroupNonUniformFMul: opcode = 12; is_float = true; break;
+            case OpGroupNonUniformFMin: opcode = 10; is_float = true; break;
+            case OpGroupNonUniformFMax: opcode = 11; is_float = true; break;
+            case OpGroupNonUniformLogicalAnd:
+                opcode = 3;
+                logical = true;
+                break;
+            case OpGroupNonUniformLogicalOr:
+                opcode = 4;
+                logical = true;
+                break;
+            case OpGroupNonUniformLogicalXor:
+                opcode = 5;
+                logical = true;
+                break;
+            default:
+                return fail(error, "unsupported subgroup reduction opcode");
+        }
+        if (!elem_rt) return fail(error, "subgroup reduction has no type");
+        if (logical) {
+            if (elem_rt->kind != Type::Bool)
+                return fail(error, "logical subgroup reduction requires a "
+                                   "bool result");
+            if (value.ty != "i1" || value.is_vector())
+                return fail(error, "logical subgroup reduction operand must "
+                                   "be scalar bool");
+        } else if (is_float) {
+            if (elem_rt->kind != Type::Float || elem_rt->width != 32)
+                return fail(error, "floating-point subgroup reductions "
+                                   "require 32-bit float");
+            if (value.ty != "float" || value.is_vector())
+                return fail(error, "floating-point subgroup reduction "
+                                   "operand must be scalar float");
+        } else {
+            if (elem_rt->kind != Type::Int || elem_rt->width != 32)
+                return fail(error, "integer subgroup reductions are "
+                                   "supported only for 32-bit integers");
+        }
+        Emitted vb;
+        if (!subgroup_value_bits(value, &vb, error)) return false;
+        Emitted bits;
+        bits.ty = "i32";
+        bits.uniform = false;
+        bits.text = tmp_expr("call i32 @aurora.subgroup_reduce(i32 " +
+                             vb.text + ", i32 " + std::to_string(opcode) +
+                             ", i32 " + std::to_string(group) + ")");
+        return subgroup_bits_to_type(bits, elem_rt, out, error);
+    }
+
+    bool subgroup_insn(const Insn& ins, std::string* error) {
+        if (graphics_)
+            return fail(error,
+                        "SPIR-V subgroup operations are only supported in "
+                        "compute shaders (the subgroup mapping is one 32-lane "
+                        "wave per subgroup)");
+        if (ins.args.size() < 3)
+            return fail(error, "malformed subgroup operation");
+        const uint16_t op = ins.op;
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "subgroup operation has an unknown type");
+        uint32_t scope = 0;
+        if (!constant_u32(ins.args[2], &scope))
+            return fail(error, "subgroup operation scope must be a constant");
+        if (scope != ScopeSubgroup)
+            return fail(error,
+                        "subgroup operation scope " + std::to_string(scope) +
+                            " is not supported (Scope must be Subgroup(3))");
+
+        auto need_args = [&](size_t n) -> bool {
+            if (ins.args.size() != n)
+                return fail(error, "malformed subgroup operation (opcode " +
+                                       std::to_string(op) + ", expected " +
+                                       std::to_string(n) + " operands)");
+            return true;
+        };
+
+        switch (op) {
+            case OpGroupNonUniformElect: {
+                if (!need_args(3)) return false;
+                if (rt->kind != Type::Bool)
+                    return fail(error, "OpGroupNonUniformElect result must "
+                                       "be bool");
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = false;
+                e.text = tmp_expr("call i1 @aurora.subgroup_elect()");
+                values_[result_id] = e;
+                return true;
+            }
+            case OpGroupNonUniformAll:
+            case OpGroupNonUniformAny: {
+                if (!need_args(4)) return false;
+                if (rt->kind != Type::Bool)
+                    return fail(error, "OpGroupNonUniformAll/Any result must "
+                                       "be bool");
+                Emitted v;
+                if (!operand(ins.args[3], &v, error)) return false;
+                Emitted bits;
+                if (!subgroup_bool_bits(v, &bits, error)) return false;
+                const char* fn = op == OpGroupNonUniformAll
+                                     ? "@aurora.subgroup_all"
+                                     : "@aurora.subgroup_any";
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = false;
+                e.text = tmp_expr(std::string("call i1 ") + fn + "(i32 " +
+                                  bits.text + ")");
+                values_[result_id] = e;
+                return true;
+            }
+            case OpGroupNonUniformAllEqual: {
+                if (!need_args(4)) return false;
+                if (rt->kind != Type::Bool)
+                    return fail(error, "OpGroupNonUniformAllEqual result must "
+                                       "be bool");
+                Emitted v;
+                if (!operand(ins.args[3], &v, error)) return false;
+                auto scalar_equal = [&](const Emitted& c, Emitted* out) -> bool {
+                    Emitted bits;
+                    if (!subgroup_value_bits(c, &bits, error)) return false;
+                    const int is_float = c.ty == "float" ? 1 : 0;
+                    Emitted e;
+                    e.ty = "i1";
+                    e.uniform = false;
+                    e.text = tmp_expr("call i1 @aurora.subgroup_all_equal(i32 " +
+                                      bits.text + ", i32 " +
+                                      std::to_string(is_float) + ")");
+                    *out = e;
+                    return true;
+                };
+                if (v.is_vector()) {
+                    if (v.comps.empty())
+                        return fail(error, "empty vector in subgroup allEqual");
+                    Emitted acc;
+                    for (size_t k = 0; k < v.comps.size(); ++k) {
+                        Emitted part;
+                        if (!scalar_equal(v.comps[k], &part)) return false;
+                        if (k == 0) {
+                            acc = part;
+                        } else {
+                            Emitted comb;
+                            comb.ty = "i1";
+                            comb.uniform = false;
+                            comb.text = tmp_expr(
+                                "select i1 " + acc.text + ", i1 " +
+                                part.text + ", i1 false");
+                            acc = comb;
+                        }
+                    }
+                    values_[result_id] = acc;
+                    return true;
+                }
+                Emitted e;
+                if (!scalar_equal(v, &e)) return false;
+                values_[result_id] = e;
+                return true;
+            }
+            case OpGroupNonUniformBallot: {
+                if (!need_args(4)) return false;
+                if (rt->kind != Type::Vector || rt->count != 4)
+                    return fail(error, "OpGroupNonUniformBallot result must "
+                                       "be a four-component uint vector");
+                const Type* et = type_of(rt->elem);
+                if (!et || et->kind != Type::Int || et->width != 32)
+                    return fail(error, "OpGroupNonUniformBallot result "
+                                       "component must be 32-bit integer");
+                Emitted v;
+                if (!operand(ins.args[3], &v, error)) return false;
+                Emitted bits;
+                if (!subgroup_bool_bits(v, &bits, error)) return false;
+                Emitted out;
+                out.ty = "i32";
+                out.uniform = false;
+                Emitted c0;
+                c0.ty = "i32";
+                c0.uniform = false;
+                c0.text = tmp_expr("call i32 @aurora.subgroup_ballot(i32 " +
+                                   bits.text + ")");
+                out.comps.push_back(c0);
+                for (int c = 1; c < 4; ++c) {
+                    Emitted z;
+                    z.ty = "i32";
+                    z.uniform = true;
+                    z.integer_constant = true;
+                    z.integer = 0;
+                    z.text = "0";
+                    out.comps.push_back(z);
+                }
+                values_[result_id] = out;
+                return true;
+            }
+            case OpGroupNonUniformInverseBallot: {
+                if (!need_args(4)) return false;
+                if (rt->kind != Type::Bool)
+                    return fail(error, "OpGroupNonUniformInverseBallot result "
+                                       "must be bool");
+                Emitted b;
+                if (!operand(ins.args[3], &b, error)) return false;
+                if (!b.is_vector() || b.count() != 4)
+                    return fail(error, "OpGroupNonUniformInverseBallot "
+                                       "operand must be a four-component "
+                                       "uint vector");
+                const std::string lane =
+                    tmp_expr("call i32 @aurora.subgroup_local_id()");
+                const std::string shifted =
+                    tmp_expr("lshr i32 " + b.comp(0).text + ", " + lane);
+                const std::string bit = tmp_expr("and i32 " + shifted + ", 1");
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = false;
+                e.text = tmp_expr("icmp ne i32 " + bit + ", 0");
+                values_[result_id] = e;
+                return true;
+            }
+            case OpGroupNonUniformBallotBitExtract: {
+                if (!need_args(5)) return false;
+                if (rt->kind != Type::Bool)
+                    return fail(error, "OpGroupNonUniformBallotBitExtract "
+                                       "result must be bool");
+                Emitted b, idx;
+                if (!operand(ins.args[3], &b, error) ||
+                    !operand(ins.args[4], &idx, error))
+                    return false;
+                if (!b.is_vector() || b.count() != 4)
+                    return fail(error, "OpGroupNonUniformBallotBitExtract "
+                                       "ballot operand must be a uvec4");
+                std::string itext;
+                if (!subgroup_scalar_i32(idx, "BallotBitExtract index", &itext,
+                                         error))
+                    return false;
+                const std::string sh = tmp_expr("and i32 " + itext + ", 31");
+                const std::string word = tmp_expr("lshr i32 " + itext + ", 5");
+                std::string res = "0";
+                for (int c = 0; c < 4; ++c) {
+                    const std::string shifted = tmp_expr(
+                        "lshr i32 " + b.comp(c).text + ", " + sh);
+                    const std::string bit =
+                        tmp_expr("and i32 " + shifted + ", 1");
+                    const std::string cond = tmp_expr(
+                        "icmp eq i32 " + word + ", " + std::to_string(c));
+                    res = tmp_expr("select i1 " + cond + ", i32 " + bit +
+                                   ", i32 " + res);
+                }
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = false;
+                e.text = tmp_expr("icmp ne i32 " + res + ", 0");
+                values_[result_id] = e;
+                return true;
+            }
+            case OpGroupNonUniformBallotBitCount: {
+                if (!need_args(5)) return false;
+                if (rt->kind != Type::Int || rt->width != 32)
+                    return fail(error, "OpGroupNonUniformBallotBitCount "
+                                       "result must be 32-bit integer");
+                const uint32_t group = ins.args[3];
+                if (group > 2)
+                    return fail(error,
+                                "OpGroupNonUniformBallotBitCount group "
+                                "operation " +
+                                    std::to_string(group) +
+                                    " is not supported (Reduce, InclusiveScan "
+                                    "and ExclusiveScan only)");
+                Emitted b;
+                if (!operand(ins.args[4], &b, error)) return false;
+                if (!b.is_vector() || b.count() != 4)
+                    return fail(error, "OpGroupNonUniformBallotBitCount "
+                                       "ballot operand must be a uvec4");
+                auto popc = [&](const std::string& x) -> std::string {
+                    return tmp_expr("call i32 @aurora.popc(i32 " + x + ")");
+                };
+                std::string result;
+                if (group == 0) {
+                    result = popc(b.comp(0).text);
+                    for (int c = 1; c < 4; ++c) {
+                        const std::string pc = popc(b.comp(c).text);
+                        result = tmp_expr("add i32 " + result + ", " + pc);
+                    }
+                } else {
+                    const std::string lane =
+                        tmp_expr("call i32 @aurora.subgroup_local_id()");
+                    std::string mask;
+                    if (group == 2) {
+                        const std::string shifted =
+                            tmp_expr("shl i32 1, " + lane);
+                        mask = tmp_expr("sub i32 " + shifted + ", 1");
+                    } else {
+                        const std::string allones = tmp_expr("sub i32 0, 1");
+                        const std::string plus1 =
+                            tmp_expr("add i32 " + lane + ", 1");
+                        const std::string shamt =
+                            tmp_expr("and i32 " + plus1 + ", 31");
+                        const std::string shifted =
+                            tmp_expr("shl i32 1, " + shamt);
+                        const std::string le =
+                            tmp_expr("sub i32 " + shifted + ", 1");
+                        const std::string is31 =
+                            tmp_expr("icmp eq i32 " + lane + ", 31");
+                        mask = tmp_expr("select i1 " + is31 + ", i32 " +
+                                        allones + ", i32 " + le);
+                    }
+                    const std::string masked =
+                        tmp_expr("and i32 " + b.comp(0).text + ", " + mask);
+                    result = popc(masked);
+                }
+                Emitted e;
+                e.ty = "i32";
+                e.uniform = false;
+                e.text = result;
+                values_[result_id] = e;
+                return true;
+            }
+            case OpGroupNonUniformBallotFindLSB:
+            case OpGroupNonUniformBallotFindMSB: {
+                if (!need_args(4)) return false;
+                if (rt->kind != Type::Int || rt->width != 32)
+                    return fail(error, "OpGroupNonUniformBallotFindLSB/MSB "
+                                       "result must be 32-bit integer");
+                Emitted b;
+                if (!operand(ins.args[3], &b, error)) return false;
+                if (!b.is_vector() || b.count() != 4)
+                    return fail(error, "OpGroupNonUniformBallotFindLSB/MSB "
+                                       "ballot operand must be a uvec4");
+                std::string res = tmp_expr("sub i32 0, 1");
+                if (op == OpGroupNonUniformBallotFindLSB) {
+                    for (int c = 3; c >= 0; --c) {
+                        const std::string nz = tmp_expr(
+                            "icmp ne i32 " + b.comp(c).text + ", 0");
+                        std::string cand = tmp_expr(
+                            "call i32 @aurora.ctz(i32 " + b.comp(c).text + ")");
+                        if (c > 0)
+                            cand = tmp_expr("add i32 " + cand + ", " +
+                                            std::to_string(32 * c));
+                        res = tmp_expr("select i1 " + nz + ", i32 " + cand +
+                                       ", i32 " + res);
+                    }
+                } else {
+                    for (int c = 0; c < 4; ++c) {
+                        const std::string nz = tmp_expr(
+                            "icmp ne i32 " + b.comp(c).text + ", 0");
+                        const std::string clz = tmp_expr(
+                            "call i32 @aurora.clz(i32 " + b.comp(c).text + ")");
+                        std::string cand = tmp_expr("sub i32 31, " + clz);
+                        if (c > 0)
+                            cand = tmp_expr("add i32 " + cand + ", " +
+                                            std::to_string(32 * c));
+                        res = tmp_expr("select i1 " + nz + ", i32 " + cand +
+                                       ", i32 " + res);
+                    }
+                }
+                Emitted e;
+                e.ty = "i32";
+                e.uniform = false;
+                e.text = res;
+                values_[result_id] = e;
+                return true;
+            }
+            case OpGroupNonUniformBroadcast:
+            case OpGroupNonUniformBroadcastFirst:
+            case OpGroupNonUniformShuffle:
+            case OpGroupNonUniformShuffleXor:
+            case OpGroupNonUniformShuffleUp:
+            case OpGroupNonUniformShuffleDown:
+            case OpGroupNonUniformQuadBroadcast:
+            case OpGroupNonUniformQuadSwap: {
+                const bool first = op == OpGroupNonUniformBroadcastFirst;
+                if (!need_args(first ? 4 : 5)) return false;
+                Emitted value;
+                if (!operand(ins.args[3], &value, error)) return false;
+                int mode = 0;
+                std::string amount;
+                if (op == OpGroupNonUniformShuffleXor ||
+                    op == OpGroupNonUniformQuadSwap)
+                    mode = 1;
+                else if (op == OpGroupNonUniformShuffleUp)
+                    mode = 2;
+                else if (op == OpGroupNonUniformShuffleDown)
+                    mode = 3;
+                if (op == OpGroupNonUniformQuadSwap) {
+                    uint32_t dir = 0;
+                    if (!constant_u32(ins.args[4], &dir))
+                        return fail(error, "OpGroupNonUniformQuadSwap "
+                                           "Direction must be a constant 0..2");
+                    if (dir > 2)
+                        return fail(error, "OpGroupNonUniformQuadSwap "
+                                           "Direction " +
+                                               std::to_string(dir) +
+                                               " is not supported (0..2)");
+                    // Horizontal = XOR 1, vertical = XOR 2, diagonal = XOR 3.
+                    amount = std::to_string(dir == 0 ? 1u : dir == 1 ? 2u : 3u);
+                } else if (op == OpGroupNonUniformQuadBroadcast) {
+                    Emitted id;
+                    if (!operand(ins.args[4], &id, error)) return false;
+                    std::string itext;
+                    if (!subgroup_scalar_i32(id, "QuadBroadcast index", &itext,
+                                             error))
+                        return false;
+                    const std::string lane =
+                        tmp_expr("call i32 @aurora.subgroup_local_id()");
+                    const std::string hi = tmp_expr("lshr i32 " + lane + ", 2");
+                    const std::string base =
+                        tmp_expr("shl i32 " + hi + ", 2");
+                    const std::string qid =
+                        tmp_expr("and i32 " + itext + ", 3");
+                    amount = tmp_expr("or i32 " + base + ", " + qid);
+                } else if (!first && op != OpGroupNonUniformBroadcastFirst) {
+                    Emitted amt;
+                    if (!operand(ins.args[4], &amt, error)) return false;
+                    if (!subgroup_scalar_i32(amt,
+                                             op == OpGroupNonUniformBroadcast
+                                                 ? "Broadcast id"
+                                                 : "Shuffle source index",
+                                             &amount, error))
+                        return false;
+                }
+                if (rt->kind == Type::Vector) {
+                    if (!value.is_vector() || value.count() != rt->count)
+                        return fail(error, "subgroup vector shuffle/broadcast "
+                                           "operand width mismatch");
+                    const Type* et = type_of(rt->elem);
+                    Emitted out;
+                    out.ty = llvm_scalar(*et);
+                    out.uniform = false;
+                    for (uint32_t c = 0; c < rt->count; ++c) {
+                        Emitted ce;
+                        if (op == OpGroupNonUniformBroadcastFirst) {
+                            if (!subgroup_broadcast_first_scalar(
+                                    et, value.comp(c), &ce, error))
+                                return false;
+                        } else {
+                            if (!subgroup_shuffle_scalar(
+                                    et, value.comp(c), amount, mode, &ce,
+                                    error))
+                                return false;
+                        }
+                        out.comps.push_back(ce);
+                    }
+                    values_[result_id] = out;
+                    return true;
+                }
+                Emitted e;
+                if (op == OpGroupNonUniformBroadcastFirst) {
+                    if (!subgroup_broadcast_first_scalar(rt, value, &e, error))
+                        return false;
+                } else {
+                    if (!subgroup_shuffle_scalar(rt, value, amount, mode, &e,
+                                                 error))
+                        return false;
+                }
+                values_[result_id] = e;
+                return true;
+            }
+            case OpGroupNonUniformIAdd:
+            case OpGroupNonUniformFAdd:
+            case OpGroupNonUniformIMul:
+            case OpGroupNonUniformFMul:
+            case OpGroupNonUniformSMin:
+            case OpGroupNonUniformUMin:
+            case OpGroupNonUniformFMin:
+            case OpGroupNonUniformSMax:
+            case OpGroupNonUniformUMax:
+            case OpGroupNonUniformFMax:
+            case OpGroupNonUniformBitwiseAnd:
+            case OpGroupNonUniformBitwiseOr:
+            case OpGroupNonUniformBitwiseXor:
+            case OpGroupNonUniformLogicalAnd:
+            case OpGroupNonUniformLogicalOr:
+            case OpGroupNonUniformLogicalXor: {
+                if (ins.args.size() < 5)
+                    return fail(error, "malformed subgroup reduction");
+                const uint32_t group = ins.args[3];
+                if (group > 2)
+                    return fail(error,
+                                "subgroup reduction group operation " +
+                                    std::to_string(group) +
+                                    " is not supported (Reduce, "
+                                    "InclusiveScan and ExclusiveScan only)");
+                if (ins.args.size() != 5)
+                    return fail(error,
+                                "clustered/extra-operand subgroup reductions "
+                                "are not supported");
+                Emitted value;
+                if (!operand(ins.args[4], &value, error)) return false;
+                if (rt->kind == Type::Vector) {
+                    if (!value.is_vector() || value.count() != rt->count)
+                        return fail(error, "subgroup vector reduction operand "
+                                           "width mismatch");
+                    const Type* et = type_of(rt->elem);
+                    Emitted out;
+                    out.ty = llvm_scalar(*et);
+                    out.uniform = false;
+                    for (uint32_t c = 0; c < rt->count; ++c) {
+                        Emitted ce;
+                        if (!subgroup_reduce_scalar(op, et, value.comp(c),
+                                                    static_cast<int>(group),
+                                                    &ce, error))
+                            return false;
+                        out.comps.push_back(ce);
+                    }
+                    values_[result_id] = out;
+                    return true;
+                }
+                Emitted e;
+                if (!subgroup_reduce_scalar(op, rt, value,
+                                            static_cast<int>(group), &e,
+                                            error))
+                    return false;
+                values_[result_id] = e;
+                return true;
+            }
+            default:
+                return fail(error, "unsupported subgroup operation opcode " +
+                                       std::to_string(op));
+        }
+    }
+
     bool load(const Insn& ins, std::string* error) {
         if (ins.args.size() < 3) return fail(error, "malformed OpLoad");
         const uint32_t result_type = ins.args[0];
@@ -3241,6 +4109,70 @@ private:
             return true;
         }
         if (p.space == Ptr::Space::InputBuiltin) {
+            if (p.builtin == BuiltInSubgroupSize ||
+                p.builtin == BuiltInSubgroupMaxSize ||
+                p.builtin == BuiltInNumSubgroups) {
+                if (rt->kind != Type::Int || rt->width != 32)
+                    return fail(error, "subgroup builtin must load as i32");
+                if (p.builtin == BuiltInNumSubgroups) {
+                    Emitted e;
+                    if (!emit_temp("i32", "call i32 @aurora.num_subgroups()",
+                                   true, &e))
+                        return false;
+                    values_[result_id] = e;
+                    return true;
+                }
+                Emitted e;
+                e.ty = "i32";
+                e.uniform = true;
+                e.integer_constant = true;
+                e.integer = 32;
+                e.text = "32";
+                values_[result_id] = e;
+                return true;
+            }
+            if (p.builtin == BuiltInSubgroupId ||
+                p.builtin == BuiltInSubgroupLocalInvocationId) {
+                if (rt->kind != Type::Int || rt->width != 32)
+                    return fail(error, "subgroup builtin must load as i32");
+                const char* fn = p.builtin == BuiltInSubgroupId
+                                     ? "aurora.subgroup_id"
+                                     : "aurora.subgroup_local_id";
+                Emitted e;
+                if (!emit_temp("i32",
+                               std::string("call i32 @") + fn + "()", false,
+                               &e))
+                    return false;
+                values_[result_id] = e;
+                return true;
+            }
+            if (is_subgroup_mask_builtin(p.builtin)) {
+                if (rt->kind == Type::Vector) {
+                    if (rt->count != 4)
+                        return fail(error, "subgroup mask builtin must load "
+                                           "as uvec4");
+                    Emitted out;
+                    out.ty = "i32";
+                    out.uniform = false;
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        Emitted ce;
+                        if (!subgroup_mask_component(p.builtin, c, &ce, error))
+                            return false;
+                        out.comps.push_back(ce);
+                    }
+                    values_[result_id] = out;
+                    return true;
+                }
+                if (rt->kind == Type::Int && rt->width == 32) {
+                    Emitted e;
+                    if (!subgroup_mask_component(p.builtin, p.component, &e,
+                                                 error))
+                        return false;
+                    values_[result_id] = e;
+                    return true;
+                }
+                return fail(error, "subgroup mask builtin must load as uvec4");
+            }
             if (p.builtin == BuiltInSampleId) {
                 if (rt->kind != Type::Int || rt->width != 32)
                     return fail(error, "SampleId must load as i32");
@@ -3569,6 +4501,14 @@ private:
         if (q.llvm.empty())
             return fail(error, "store to a pointer with no base");
         const Type* t = type_of(type_id);
+        if (t && t->kind == Type::Bool) {
+            std::string lit = v.text;
+            if (v.integer_constant) lit = v.integer ? "true" : "false";
+            if (v.ty != "i1")
+                return fail(error, "bool store from non-i1 value");
+            emit_line("store i1 " + lit + ", ptr " + q.llvm + ", align 1");
+            return true;
+        }
         if (t && t->kind == Type::Int && t->width == 8) {
             const std::string tmp =
                 tmp_expr("trunc i32 " + v.text + " to i8");
@@ -6167,6 +7107,41 @@ private:
                 return fail(error,
                             "separate image/sampler objects are not supported; "
                             "declare a combined `sampler2D`");
+            case OpGroupNonUniformElect:
+            case OpGroupNonUniformAll:
+            case OpGroupNonUniformAny:
+            case OpGroupNonUniformAllEqual:
+            case OpGroupNonUniformBroadcast:
+            case OpGroupNonUniformBroadcastFirst:
+            case OpGroupNonUniformBallot:
+            case OpGroupNonUniformInverseBallot:
+            case OpGroupNonUniformBallotBitExtract:
+            case OpGroupNonUniformBallotBitCount:
+            case OpGroupNonUniformBallotFindLSB:
+            case OpGroupNonUniformBallotFindMSB:
+            case OpGroupNonUniformShuffle:
+            case OpGroupNonUniformShuffleXor:
+            case OpGroupNonUniformShuffleUp:
+            case OpGroupNonUniformShuffleDown:
+            case OpGroupNonUniformIAdd:
+            case OpGroupNonUniformFAdd:
+            case OpGroupNonUniformIMul:
+            case OpGroupNonUniformFMul:
+            case OpGroupNonUniformSMin:
+            case OpGroupNonUniformUMin:
+            case OpGroupNonUniformFMin:
+            case OpGroupNonUniformSMax:
+            case OpGroupNonUniformUMax:
+            case OpGroupNonUniformFMax:
+            case OpGroupNonUniformBitwiseAnd:
+            case OpGroupNonUniformBitwiseOr:
+            case OpGroupNonUniformBitwiseXor:
+            case OpGroupNonUniformLogicalAnd:
+            case OpGroupNonUniformLogicalOr:
+            case OpGroupNonUniformLogicalXor:
+            case OpGroupNonUniformQuadBroadcast:
+            case OpGroupNonUniformQuadSwap:
+                return subgroup_insn(ins, error);
             case OpControlBarrier:
             case OpMemoryBarrier:
                 emit_line("call void @aurora.barrier()");

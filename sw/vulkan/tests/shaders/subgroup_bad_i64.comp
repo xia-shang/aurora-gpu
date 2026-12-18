@@ -1,0 +1,15 @@
+#version 450
+// Negative case: 64-bit subgroup reductions require
+// VK_KHR_shader_subgroup_extended_types and shaderInt64, neither of which is
+// implemented/advertised.
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+layout(local_size_x = 32) in;
+layout(std430, set = 0, binding = 0) buffer B { uint v[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int64_t x = int64_t(int(i));
+    int64_t s = subgroupAdd(x);
+    v[i] = uint(uint64_t(s) >> 32);
+}

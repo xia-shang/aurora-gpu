@@ -345,7 +345,12 @@ with `ILLEGAL_INSTRUCTION` (code 1) when any open mask-stack region is split
 (`SHFL.IDX/UP/DOWN/XOR`, MISC op 6..9) remain the shuffle/broadcast mechanism
 — `SHFL.IDX Rd, Ra, 0` is the broadcast form and `SHFL.XOR` the butterfly.
 The vector `isa_v2_subgroup` covers every selector, both masks and a divergent
-`MATCH.ANY`/`REDUX` pair.
+`MATCH.ANY`/`REDUX` pair.  The LLVM shader compiler lowers the bounded SPIR-V
+`OpGroupNonUniform*` surface onto these primitives (`VOTE.ALL/ANY/BALLOT`,
+`SHFL.*`, `MATCH.ANY`, `REDUX.*`, `POPC`/`CLZ`/`BREV` and active-mask walks);
+the RefBackend executes the same active-mask semantics.  `SHFL` reads an
+inactive or out-of-range source as the issuing lane's own value in the
+emulator, RefBackend and RTL.
 
 ## 5. Addressing and memory model
 

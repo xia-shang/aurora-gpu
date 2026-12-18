@@ -32,11 +32,13 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
 | Matrix types, helper functions, specialization constants | **Working (G2.5 breadth)** | `mat2/3/4` column-major values from storage buffers, push constants and Function locals; `OpMatrixTimesVector`/`VectorTimesMatrix`/`MatrixTimesMatrix`/`MatrixTimesScalar`/`Transpose` scalarised to FP32; GLSL helper functions (`OpFunctionCall`) emitted as internal LLVM functions and expanded by AlwaysInliner; `OpSpecConstant`/`True`/`False`/`Composite` at their default values; `OpDot`/`OpVectorShuffle`; RefBackend + RTL `matrix_ops`, `helper_functions`, `spec_const` |
 | 64-bit integer ALU (bounded) | **Working** | i64 add/sub/mul/udiv/sdiv/urem/srem/smod, bitwise/shifts, signed/unsigned compares/select/`sext`/`zext`/`trunc`, `OpSNegate`/`OpNot`, and bounded structured `phi`/loops on aligned register pairs, lowered to `IADD64`/`ISUB64`/`SETP.EQ64` and class-7 `AND64..MOV64`/`SETP.*64`, `NEG64`/`NOT64`, and op-31 `MUL64..MAX64`; `int64_alu` and `int64_wide` run on RefBackend and the RTL `SimBackend`; saturating/128-bit/64-bit memory/atomics and unstructured i64 CFG remain rejected |
+| Subgroup operations (wave32 compute) | **Working (bounded)** | SPIR-V `OpGroupNonUniform*` vote/ballot/ballot-bit/shuffle/quad/reduction/scan ops lower to AISA `VOTE.*`, `SHFL.*`, `MATCH.ANY`, `REDUX.*`, `POPC`/`CLZ`/`BREV` and bounded active-mask shuffle walks; subgroup builtins (`SubgroupSize`, `SubgroupMaxSize`, `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId`, `SubgroupMask` Eq/Ge/Gt/Le/Lt); `subgroup_*.spv` kernels run word-exact on RefBackend and the RTL `SimBackend`; clustered/partitioned and 64-bit/non-32-bit forms are rejected loudly |
 | Mipmapped/explicit-LOD sampling, other storage-image formats and image atomics, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
 
-CTest: **39 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
-13 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
-are listed under [Legacy](#legacy-out-of-product-scope)).
+CTest: **112 entries** (`ctest --test-dir build/vulkan --output-on-failure`);
+the RTL-simulator rows (including the subgroup and raw G3.3b rows) skip with
+exit 77 without `aurora_sim`; the legacy matrix entries are listed under
+[Legacy](#legacy-out-of-product-scope).
 
 ## Toolchain and build integration
 
@@ -289,6 +291,13 @@ Executed and tested (all through the LLVM path):
   `OpAtomicLoad`/`Store`/`IIncrement`/`IDecrement`/flag ops, 8/16/64-bit
   widths and floating-point atomics are rejected (the RTL implements 32-bit
   integer `ATOM`/`ATOMS` only);
+- subgroup operations (compute, wave32): `subgroupElect`, `subgroupAll/Any/
+  AllEqual`, `subgroupBallot` and the ballot bit/count/find operations,
+  `subgroupBroadcast/BroadcastFirst`, `subgroupShuffle/Xor/Up/Down`, the quad
+  broadcast/swap operations, integer/float/logical reductions (Add/Min/Max/
+  Mul/And/Or/Xor) and inclusive/exclusive scans, plus the subgroup size/id/
+  lane/mask builtins.  Clustered/partitioned ops, 64-bit extended types and
+  non-compute subgroup use are rejected;
 - uniform `OpSwitch` (the selector chain is emitted as `SETP.EQ` + `BRA.P`);
   lane-varying switch selectors are rejected;
 - matrices (`OpTypeMatrix`, `mat2/mat3/mat4`): `OpLoad`/`OpStore` from storage
@@ -334,6 +343,58 @@ Executed and tested (all through the LLVM path):
   the remaining deferred 64-bit forms (saturating and 128-bit results,
   unstructured i64 CFG, and 64-bit memory/atomics), 64-bit vector ops and
   lane-varying `OpSwitch` remain **rejected** with a diagnostic.
+
+### Subgroup operations (wave32 compute)
+
+The bounded subgroup surface maps one 32-lane AISA wave to one SPIR-V
+subgroup.  A workgroup's local invocations are linearised in x-fastest order:
+the wave index is `S2R %warpgid` (`SubgroupId`), the lane within the wave is
+`S2R %laneid` (`SubgroupLocalInvocationId`), `SubgroupSize` and
+`SubgroupMaxSize` are 32, and `NumSubgroups` is computed at run time as
+`ceil(NTID.x * NTID.y * NTID.z / 32)`.  A partial last wave (for example a
+48-thread workgroup has one full 32-lane wave and one 16-lane wave) still
+reports subgroup size 32; its active lane mask limits every operation.  The
+`SubgroupEq/Ge/Gt/Le/LtMask` builtins are `uvec4` values derived from the
+current lane id with word 0 holding the 32 lane bits and words 1..3 zero.
+
+All subgroup work is currently compute-only (graphics-stage subgroup use is
+rejected loudly) and every operation requires SPIR-V `Scope = Subgroup(3)`.
+Lowering uses existing AISA v1/v2 primitives without new ISA encodings:
+
+| SPIR-V | AISA lowering |
+|---|---|
+| `Elect` | `S2R %laneid`, `S2R %lanemask`, `BREV`+`CLZ` (lowest active lane), `SETP.EQ` |
+| `All`, `Any` | predicate from bool bits, `VOTE.ALL` / `VOTE.ANY`, consumed as `i1` |
+| `AllEqual` (int/uint/bool) | `MATCH.ANY` over the active mask compared with `S2R %lanemask` |
+| `AllEqual` (float32) | `SHFL.IDX` broadcast-first of the lowest active lane, `FSETP.EQ`, `VOTE.ALL` |
+| `Ballot` | `VOTE.BALLOT` returns word 0; words 1..3 are constant zero (wave32) |
+| `InverseBallot`, `BallotBitExtract`, `BallotBitCount`, `BallotFindLSB/MSB` | integer shifts/masks, `POPC`, `CLZ`/`BREV`/`CTZ` and component selects over the four ballot words |
+| `Broadcast`, `Shuffle` | `SHFL.IDX` with a register source id (dynamic ids supported) |
+| `ShuffleXor`, `ShuffleUp`, `ShuffleDown` | `SHFL.XOR`, `SHFL.UP`, `SHFL.DOWN` |
+| `BroadcastFirst` | `SHFL.IDX` from `ctz(S2R %lanemask)` |
+| `QuadBroadcast`, `QuadSwap` | `SHFL.IDX` from `(lane & ~3) \| (id & 3)`; `SHFL.XOR` with 1/2/3 horizontal/vertical/diagonal |
+| `IAdd`, `SMin`, `SMax`, `UMin`, `UMax`, `BitwiseAnd/Or/Xor` reductions | `REDUX.ADD/MIN/MAX/AND/OR/XOR` into `URd` then `MOV`; unsigned min/max XOR the sign bit around signed `REDUX` |
+| `LogicalAnd/Or/Xor` reductions | the same `REDUX` bitwise selectors on 0/1 bool lanes |
+| `IMul`, `FAdd`, `FMul`, `FMin`, `FMax` reductions and all `InclusiveScan`/`ExclusiveScan` forms | bounded 32-step `SHFL.IDX` walk over the active mask (and a lane-prefix mask for scans) combining with `IMUL`/`FADD`/`FMUL`/`FMIN`/`FMAX` or the bitwise/integer ALU op under a per-lane predicate; inactive lanes never enter the result |
+
+`VOTE.*`, `SHFL.*`, `MATCH.ANY` and `REDUX.*` operate on the current
+active/path mask, so inside a `BSSY`/`BSYNC` divergent branch the active mask is
+the branch path's mask.  This matches the AISA active-mask contract; the
+compiler emits `VOTE.BALLOT` for `OpGroupNonUniformBallot` (the raw
+`BALLOT.SYNC` instruction remains the convergent primitive and is covered by
+the G3.3b tests).  Shuffle operations with an inactive or out-of-range source
+lane return the issuing lane's own value, matching the existing AISA `SHFL`
+rule.  The Vulkan properties advertise `BASIC`, `VOTE`, `ARITHMETIC`, `BALLOT`,
+`SHUFFLE`, `SHUFFLE_RELATIVE` and `QUAD` for the compute stage at subgroup size
+32, with dynamic broadcast ids enabled and quad operations not claimed in all
+stages.
+
+Clustered/partitioned subgroup operations (`OpCapability
+GroupNonUniformClustered`, `ClusteredReduce`, partitioned forms), non-Subgroup
+scopes, subgroup use in vertex/fragment shaders, and 64-bit/8/16-bit subgroup
+reductions or shuffles (which need `VK_KHR_shader_subgroup_extended_types` /
+`shaderInt64`) are rejected with explicit diagnostics rather than partially
+lowered.
 
 ### Matrices, helper functions and the scalar GPR budget
 
@@ -391,6 +452,11 @@ Explicitly rejected with a diagnostic (no partial lowering):
   (saturating/128-bit results, 64-bit memory/atomics, unstructured i64 CFG);
   32-bit integer division/remainder also remains rejected (only the bounded
   64-bit slice has divide/remainder AISA ops);
+- subgroup clustered/partitioned operations (`GroupNonUniformClustered`,
+  `ClusteredReduce`, partitioned forms), non-Subgroup scopes, subgroup
+  operations/builtins in vertex/fragment stages, and 64-bit/8/16-bit subgroup
+  reductions or shuffles (the 64-bit extended-types capability is not
+  advertised);
 - GLSL.std.450 instructions outside the common subset above (transcendentals,
   rounding modes, mix/step, pack/unpack, frexp/ldexp);
 - a fragment derivative whose operand is not a direct fragment input (for
@@ -433,6 +499,24 @@ ctest --test-dir build/vulkan --output-on-failure        # 39 entries (13 RTL en
   words / 1312 warp instructions; SAXPY 60 words / 4288; divergent nested
   if/else 66 words; per-lane `PBREAK` loop 53 words; divergent-constant phi
   60 words; restructured guard+loop 32 words.
+- G2 subgroup lowering: `subgroup_vote.spv` (vote/ballot/ballot bits/subgroup
+  builtins and masks), `subgroup_arith.spv` (32-bit signed/unsigned/bitwise/
+  multiplicative/logical reductions and inclusive/exclusive scans),
+  `subgroup_float.spv` (float reductions/scans/allEqual and uint/float
+  shuffles/quad swaps), `subgroup_shuffle.spv` (uint/vector broadcasts,
+  shuffles and quad swaps), `subgroup_divergent.spv` (two disjoint structured
+  branch paths with active-mask vote/ballot/reduction/elect/broadcastFirst and
+  inactive-source shuffle), `subgroup_workgroup48.spv` (two waves, second
+  partial) and `subgroup_workgroup128.spv` (four independent waves) are
+  compiled through the LLVM pipeline and compared word-for-word against the
+  CPU model on RefBackend.  `subgroup_clustered.spv`, `subgroup_bad_i64.spv`
+  and `subgroup_graphics.spv` are rejected loudly.  The raw AISA
+  `BALLOT.SYNC`/`MATCH.ANY`/`REDUX`/`MOV UR`/`SHFL.XOR` path is also checked
+  on RefBackend, and `test_sim_backend` runs the same compiled subgroup kernels
+  on the RTL `SimBackend`, comparing every output word with RefBackend (a
+  partial second wave is exercised at block 48; the fast RTL model has two
+  resident warps, so the block-128 RefBackend/CPU test is not run on the fast
+  model — the wide 4-warp model can execute it);
 - G5 general-compute storage images: `storage_image.spv` (16×16 RGBA8,
   `imageLoad`/`imageStore`/`imageSize`) copies one image to another and
   `test_llvm_compiler` compares every byte on RefBackend; a 3×3 grid over a
@@ -542,8 +626,11 @@ These are instruction counts and functional checks, not performance claims.
    mipmaps/LOD selection, saturating/128-bit 64-bit integer forms, 64-bit
    memory/atomics and unstructured i64 CFG, `OpSpecConstantOp`, the remaining
    GLSL.std.450 ops (transcendentals,
-   rounding modes, mix/step, pack/unpack), and lane-varying `OpSwitch`.  These
-   are rejected rather than miscompiled.  Matrices, helper functions,
+   rounding modes, mix/step, pack/unpack), lane-varying `OpSwitch`, and
+   clustered/partitioned or 64-bit-extended subgroup operations.  These are
+   rejected rather than miscompiled.  Wave32 subgroup vote/ballot/shuffle/
+   quad/reduction/scan lowering and subgroup builtins are implemented for
+   compute on both backends.  Matrices, helper functions,
    default-valued specialization constants, `OpDot` and constant
    `OpVectorShuffle` are implemented.  32-bit integer RMW atomics are
    implemented; atomic load/store/flag ops, 64-bit atomics, floating-point
@@ -563,7 +650,10 @@ These are instruction counts and functional checks, not performance claims.
    bounded 64-bit integer ALU slice (§9.9), including the fixed-64-cycle
    iterative multiply/divide/remainder unit, but not 64-bit memory/atomics,
    saturating/128-bit ops or the v2-L 64-bit classes.  The gem5 interpreter
-   is not updated for the new class-7 wide-ALU ops.
+   is not updated for the new class-7 wide-ALU ops.  The default fast RTL
+   model has two resident warps (64 lanes), so block-128 subgroup kernels are
+   verified on RefBackend/CPU; executing them on RTL needs the wide 4-warp
+   model.
 4. **Backend:** no instruction scheduler/occupancy model, no spill; the
    scalarised vector handling is intentionally simple. Register caps are
    documented (R1–R23; the legacy matrix path has a narrower window).  Matrix
