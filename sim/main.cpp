@@ -1268,6 +1268,8 @@ static bool load_gpu_fw(const std::string &path) {
 
 static bool mcu_wait(uint16_t addr, uint32_t mask, uint32_t value,
                      uint64_t max_cycles, const char *what) {
+  if (std::getenv("AURORA_MCU_A2D_ONLY") && max_cycles > 300000u)
+    max_cycles = 300000u;
   const uint64_t start = cycle_count;
   while (cycle_count - start < max_cycles) {
     step();
@@ -1328,6 +1330,7 @@ static bool mcu_cmd(uint8_t op, uint32_t arg, uint32_t *out,
 // Boot the firmware and exercise the real control-plane path: heartbeat,
 // mailbox round-trip, DMA aperture, context descriptor, CP ring doorbell,
 // fence completion, head writeback, and a context switch (preemption hook).
+static bool run_mcu_a2d_test();
 static bool run_mcu_test() {
   auto report = [](const char *name, bool ok, uint32_t value = 0,
                    uint32_t status = 0) {
@@ -1346,6 +1349,8 @@ static bool run_mcu_test() {
     std::cerr << "GPU MCU TEST FAIL\n";
     return false;
   }
+  if (std::getenv("AURORA_MCU_A2D_ONLY"))
+    return run_mcu_a2d_test();
   const uint32_t status = host_read(REG_MCU_STATUS);
   all &= report("mcu-ready", (status & MCU_STATUS_FW_READY) != 0 &&
                                   (status & MCU_STATUS_TRAP) == 0);
@@ -3021,6 +3026,23 @@ static bool run_mcu_test() {
          report("mcu-a2c-recovery-ping",
                 st == 0 && v == 0x5a5a1234u, v, st);
 
+  all &= run_mcu_a2d_test();
+
+  return all;
+}
+
+static bool run_mcu_a2d_test() {
+  auto report = [](const char *name, bool ok, uint32_t value = 0,
+                   uint32_t status = 0) {
+    std::cerr << (ok ? "PASS " : "FAIL ") << name;
+    if (opt.verbose || !ok)
+      std::cerr << " (value=0x" << std::hex << value << " status=0x"
+                << status << std::dec << ")";
+    std::cerr << "\n";
+    return ok;
+  };
+  bool all = true;
+  uint32_t v = 0, st = 0;
   // ------------------------------------ A2d persisted queue state + CQ records
   // Completion records are written by firmware through the MCU aperture into
   // device memory; persisted queue slots live in MCU-surviving RTL registers
@@ -3029,6 +3051,7 @@ static bool run_mcu_test() {
   for (uint32_t q = 0u; q < 8u; q++)
     all &= mcu_cmd(MCU_CMD_SCHED_RESET, q, &v, &st) && st == 0;
   all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) && st == 0 && v == 0u;
+  host_write(REG_MCU_CTL, 1u | 0x8u);  // grant MCU CP ownership for real dispatch
   const uint32_t DQ_CFG = 0xA0000u;
   const uint32_t DQ_RING = 0xA1000u;
   const uint32_t DQ_RING_CP = 0xA2000u;
@@ -3188,7 +3211,7 @@ static bool run_mcu_test() {
   uint32_t dq_wgp = 0u;
   if (dq_q2_ctx < 4u) {
     host_write(REG_CP_CTX_SEL, dq_q2_ctx);
-    for (int i = 0; i < 2000000; i++) {
+    for (int i = 0; i < 20000; i++) {
       step();
       dq_wgp = host_read(REG_CP_CTX_WG_PROGRESS);
       if (dq_wgp >= 2u)
@@ -3412,6 +3435,7 @@ static bool run_mcu_test() {
 
   return all;
 }
+
 
 struct MemEvent { uint64_t cyc; char kind; uint64_t addr; int ready; };
 static MemEvent evbuf[32];
