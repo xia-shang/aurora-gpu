@@ -10,31 +10,62 @@ document on product scope, this document wins. The generic modern GPU block
 decomposition, gap table and A0–A6 evolution phases are in
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md).
 
-**Snapshot (2026-12-14).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-de-tensor) is complete. Merged and verified on master: RTL TMU (RGBA8/sRGB,
-BC1-BC5, AISA integer fetch, mips/trilinear, mirror/border, R8/R16/D16/D32
-shadow compare with 2x2 PCF, implicit LOD from fragment UV derivatives with
-sampler bias and minLod/maxLod clamp, bounded derivative-ratio major-axis
-1/2/4-tap anisotropy for `TEX.GRAD` at that LOD), ROP v2
-formats/stencil/blend/fast-clear, 1-4 colour attachments (MRT), RTL primitive
-assembly/clipping/culling/viewport with strip/fan primitive restart, 2x2 quads,
-perspective depth + two varying blocks, bounded fragment derivatives, 1x
-early-Z with conservative 8x8 Hi-Z and depth bounds/constant bias/clamp,
-fixed-pattern 4x/8x MSAA with exact resolve, dynamic rendering, timestamp
-query pools, host buffer device address + bounded storage-buffer descriptor
-indexing, indirect draw/indexed-draw/dispatch (bounded count), timeline
-semaphores with real CP FENCE acknowledgement, per-context page tables, the
-G7.4 MCU nested-IRQ/idle/safe-boot increment, G7.7 compute workgroup-boundary
-preemption/restore, L1D v2 (32 KiB, 2-way, sectors, MSHRs), queued gem5
-L1/L2/MSHR/DRAM timing v3, and seeded int/FP/memory random differentials.
+**Snapshot (2026-12-19).** P0 (scope freeze, docs de-tensor, release-gate/CTS
+de-tensor) is complete. The latest combined post-merge rebuild and targeted
+regression batch passed (21/21 RTL/host CTest rows; 126 CTest entries / 71
+skipped without optional simulators or `DEQP_VK_BIN`; Python 543 tests / 5
+skipped), with the checked-in default contracts unchanged (vecadd 1,018 /
+saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
+`max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Merged on master:
+- **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
+  indexed draw, strip/fan restart, adjacency, instancing/divisors, wide lines
+  1..8), clipping/culling/viewport, top-left rule and 2x2 quads,
+  perspective/noperspective varyings, bounded derivatives, 1× stencil-aware
+  early-Z and multi-level 8x8/16x16/32x32 Hi-Z with depth bounds/constant
+  bias/clamp; ROP v2 formats/stencil/blend/fast-clear, 1-4 colour attachments,
+  4×/8× MSAA with fixed pattern, per-sample D24S8/D32S8 stencil, MSAA fast
+  clear, non-RGBA8 colour and depth/stencil resolve breadth, per-sample
+  shading, fractional `minSampleShading` in `(0,1]` and centroid/`Sample`
+  interpolation (bounded lowest-covered-sample semantics); compute-based
+  geometry staging (no hardware GS/TS); TMU RGBA8/sRGB, BC1-BC5, bounded ASTC
+  LDR 4x4/6x6/8x8, mips/trilinear, mirror/border, R8/R16/D16/D32 shadow
+  compare with 2x2 PCF, implicit LOD, bounded major-axis 1/2/4-tap anisotropy,
+  integer formats, 2D arrays up to 64 layers, cube/cube-arrays up to 60 face
+  layers and 3D volumes up to depth 256 with slice/face-local filtering.
+- **Vulkan 1.3 graphics + general compute ICD:** dynamic rendering and render
+  passes (MRT/shared depth, 4×/8× MSAA), descriptor indexing/buffer device
+  address subsets (bounded/ host-only BDA; RTL narrow-address BDA rejected),
+  indirect draw/indexed-draw/dispatch and bounded indirect count, query pools,
+  occlusion queries, conditional rendering, timeline semaphores with real CP
+  FENCE, 2D/3D compute dispatch and invocation builtins, bounded 64-bit integer
+  ALU/compiler control flow, structured divergence and wave32 subgroup
+  vote/ballot/shuffle/quad/reductions/scans. Unsupported combinations reject
+  loudly; no real dEQP-VK CTS run yet (tracked harness SKIPs without a pinned
+  binary).
+- **Front-end, memory and SoC:** CP Sv39 virtual memory, packet-stream ring,
+  dedicated graphics/compute queue classes with `WAIT_OTHER` and the firmware
+  kernel command-interface ring; A2 firmware queue scheduler and service
+  split, time-slice quantum and host doorbell, A2c firmware packet producer and
+  SHA-256 verified A/B boot/update/rollback functional model, A2d queue-state
+  persistence and device-memory completion records; opt-in shared GPU
+  MMU/TLB/PWC hierarchy with cross-engine shootdown; L1D/L1I v2 32 KiB
+  2-way sectored caches with MSHRs; L2 1/2/4/8/16 hashed slices, ECC and
+  zero/constant compression, opt-in pipelined multi-outstanding fabric,
+  banked slice storage and bounded FR-FCFS-like external scheduler; UMA/DRAM
+  SoC path; opt-in 2-CU wide cluster model and queued gem5 timing v3
+  (calibration predates the newest features).
 
-A tracked dEQP-VK CTS harness exists but has no real run. The two-slot LSU has
-flow-through queues (shared_reduce back to 3,066 cycles). In progress:
-instanced draws/per-instance vertex fetch and L1I v2. Next: line/point
-topologies, geometry staging or a hardware geometry stage, per-sample Hi-Z, dynamic-render resolve/stencil attachments, MSAA derivatives and
-full rotated elliptical anisotropy, true multi-queue overlap, RF/shared-memory save and
-mid-DRAW preemption, adjacency topologies, a real CTS subset, and P1
-SM/memory scale-out. The checked-in default remains 1 CU x 2 warps.
+Still open: real CTS/dEQP subset, true per-SIMD32 datapaths/scalar SGPR/RF
+banking/export/wave64, 4 TMUs/SM and shared L0/L1T cache, true
+graphics/compute overlap with separate physical pipelines, RF/shared-memory
+save/restore and mid-WG/mid-DRAW preemption, rasterizer/ROP/DMA MMU
+translation plus two-stage/ATS and coherence, hardware geometry/tessellation,
+per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives, alpha-to-coverage and
+averaged-centroid subsets, seamless cross-face cube filtering, full rotated
+elliptical anisotropy, 128 B L2 lines/write-back/sector-fill MSHRs/ECC
+scrub/cache-policy hints/full memory controller, 8/16-bit/FP64/R32..R63 and
+narrow-address 64-bit memory, real CTS/FPGA/timing updates for new features.
+The checked-in default remains 1 CU x 2 warps.
 
 ## 1. Product scope
 
@@ -188,20 +219,39 @@ Safe parallel bundles:
 
 ## 6. Current baseline vs target (graphics-relevant)
 
-- RTL triangle/cube and a real RTL TMU (LOD 0 RGBA8, nearest/bilinear,
-  clamp/repeat) run through the ICD; no top-left rule, 2×2 quads,
-  perspective-correct interpolation, culling, far/near clip, early-Z, RTL MSAA,
-  geometry, stencil, sRGB or mipmaps yet.
-- Vulkan ICD: compute + headless graphics subset, dynamic rendering/sync2,
-  timeline semaphores (host + CP-fence RTL signal path), descriptor indexing
-  and BDA partly shipped; no CTS result.  **G6.7 geometry staging** is the
-  documented compute-based path ([`geometry-staging.md`](geometry-staging.md)):
+- RTL graphics covers the immediate-mode pipeline from primitive assembly
+  through rasterization, early-Z/Hi-Z, fragment shading, bounded texture
+  sampling and ROP/MSAA resolve; the Vulkan ICD exercises it headlessly with
+  pixel/reference differentials. Remaining product gaps are concentrated in
+  throughput/scale-out (SIMD datapaths, RF/export, 4 TMUs/SM, L0/L1T, ROP
+  rate), hardware geometry/tessellation, seamless cube/full anisotropy,
+  per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives, alpha-to-coverage,
+  true graphics/compute overlap, RF/mid-DRAW preemption, raster/ROP/DMA MMU
+  translation/two-stage/ATS, wider L2/memory-controller features and a real CTS
+  subset run.
+- Vulkan ICD: graphics + general-compute subset with dynamic
+  rendering/sync2, timeline semaphores (host + CP-fence RTL signal path),
+  descriptor indexing and host-side BDA bounded; RTL BDA remains loudly
+  rejected by the narrow-address compiler path. **G6.7 geometry staging** is
+  the documented compute-based path ([`geometry-staging.md`](geometry-staging.md)):
   a compute shader expands control data into device vertex/index buffers and a
   normal draw consumes them; there is no hardware GS/TS and
-  `geometryShader`/`tessellationShader` remain false/unadvertised.
-- 1 CU × 2 warps in the checked-in model; target 4 CUs × 4 schedulers × 16
-  warps; RF/L1/L2/MSHR/slices/ECC/UMA/contexts remain.
-- Tensor/MMA/cooperative-matrix/LLM paths exist as legacy; out of scope.
+  `geometryShader`/`tessellationShader` remain false/unadvertised. The tracked
+  dEQP-VK harness (`tests/cts/run_cts.py`, 43 exact cases) has not been run
+  against a real binary and reports SKIP when `DEQP_VK_BIN` is absent.
+- The checked-in default is 1 CU x 2 warps with one time-multiplexed SIMD32
+  datapath; the opt-in wide build is a 2-CU cluster x 4 wave32 streams. Target
+  scale (4 CUs × 4 schedulers × 16 warps, per-SIMD32 datapaths, scalar/SGPR
+  split, RF banking/export, 4 TMUs/SM, wave64 compute-only) remains future
+  work. Memory/front-end foundations landed incrementally: L1D/L1I v2,
+  L2 1/2/4/8/16 hashed slices with pipelined/banked/QoS opt-ins, shared GPU
+  MMU/TLB/PWC opt-in, multi-ring CP/contexts, firmware scheduler/time-slice/
+  doorbell, verified boot/rollback model, persistence/completion records and
+  UMA; full hardware persistence/NVM, DMA completion ring, full memory
+  controller, cache-policy hints, 128 B lines/write-back and true overlap
+  remain open.
+- Tensor/MMA/cooperative-matrix/LLM paths exist only as legacy/unmaintained
+  regression assets; they are out of scope and not extended.
 
 ## 7. Immediate board slices
 
@@ -229,25 +279,25 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | # | Area | Current | Acceptance evidence |
 |---|---|---|---|
 | M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans/points/lines + four adjacency topologies + UINT16/UINT32 `vkCmdDrawIndexed`, indexed strip/fan/adjacency-strip primitive restart; adjacency without a geometry/tessellation stage | `assembler_rtl` list/strip/fan/point/line/adjacency/indexed/restart differential + `indexed_rtl`/`primitives_rtl`/`adjacency_rtl` byte-exact pixel tests + negative index/type/range/restart/cull/MSAA matrix |
-| M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Edge functions at pixel centres only | Shared-edge owned-once test, random corpus vs reference, quad/derivative tests |
-| M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | 1× stencil-aware early-Z (invariant stencil) + multi-level 8×8/16×16/32×32 Hi-Z + inclusive bounds/constant bias/clamp landed; per-sample MSAA Hi-Z and EQUAL/NOTEQUAL/NEVER depth early-Z open | `earlyz_rtl`/`hiz_rtl`/`earlyz_stencil_rtl`/`hiz_multi_rtl` byte-exact colour+depth; conservative tile differential; loud rejection matrix |
-| M4 | Stencil + D24S8/D32S8 and stencil ops | No stencil; D32 only | Per-op TB + stencil CTS subset |
-| M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | 24-bit depth, RGBA8 replace, 3 blends | Format × blend matrix exact vs reference |
-| M6 | 4× MSAA on RTL + resolve; 8× important | Host 4× only; RTL rejects 4× | RTL 4× sample/coverage/depth/resolve pixel tests |
-| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 1 TMU/CU | TMU format/filter/LOD matrix, mip-chain, BC and ASTC decode differentials, ASTC copy/transfer/negative matrix; 4 TMUs/SM open |
-| M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× RGBA8 MSAA MRT); one subpass; dynamic resolve/stencil/combined depth-stencil open | `vkCmdBeginRendering`/MRT/subpass tests |
-| M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | `descriptorCount==1` | CTS descriptor-indexing subset |
-| M10 | Buffer device address | Not advertised | CTS BDA subset |
-| M11 | Multiple queues/contexts, async compute/transfer, queue ownership | One queue, synchronous submit | Multi-queue + context-isolation tests |
+| M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Top-left owner rule, 2×2 quads, perspective/noperspective varyings, bounded derivatives, scissor and shared-edge exactness landed; centroid uses the lowest-covered-sample rule and centroid/MSAA derivatives remain rejected | `raster_rules_rtl`, `perspective_rtl`/`perspective2_rtl`, `derivatives_rtl`, assembler random corpus; centroid/MSAA derivative negative matrix |
+| M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | 1× stencil-aware early-Z (invariant stencil) + multi-level 8×8/16×16/32×32 Hi-Z + inclusive bounds/constant bias/clamp landed; per-sample MSAA early-Z/Hi-Z and EQUAL/NOTEQUAL/NEVER depth early-Z open | `earlyz_rtl`/`hiz_rtl`/`earlyz_stencil_rtl`/`hiz_multi_rtl` byte-exact colour+depth; conservative tile differential; loud rejection matrix |
+| M4 | Stencil + D24S8/D32S8 and stencil ops | D24S8/D32S8 stencil ops, write masks, fast clear, per-sample MSAA stencil and stencil-aware early-Z landed; mutating-stencil early-Z shadow state and full CTS subset remain open | ROP v2 format/stencil TB, `msaa_stencil_rtl`, `earlyz_stencil_rtl`; CTS subset |
+| M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | ROP v2 RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 formats, nine blend modes, write masks, fast clear, D24/D32 depth/stencil and 1-4 MRT landed; one fragment/iteration throughput, blend factor/op pairs outside the nine modes and full CTS subset open | ROP v2 TB/random model, `rop_v2_rtl`/`mrt_rtl`, format × blend matrix vs reference |
+| M6 | 4× MSAA on RTL + resolve; 8× important | 4×/8× RTL fixed-pattern MSAA, exact resolve, per-sample D24S8/D32S8 stencil, fast clear, non-RGBA8 colour/depth-stencil resolve breadth, per-sample/fractional/centroid shading landed; per-sample early-Z/Hi-Z, MSAA derivatives, alpha-to-coverage and averaged-centroid subsets open | `msaa_rtl`, `msaa_stencil_rtl`, `msaa_breadth_rtl`, `sample_shading_rtl`, `centroid_fractional_rtl` byte-exact differentials; negative matrix |
+| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes and bounded major-axis anisotropy landed; 1 TMU/CU, seamless cross-face cube filtering, full rotated elliptical anisotropy, ASTC HDR/other block sizes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
+| M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), non-RGBA8 colour/depth-stencil resolve breadth landed; one subpass; dynamic render-pass resolve/stencil/combined depth-stencil attachments, input attachments and full CTS subset open | `vkCmdBeginRendering`/MRT/subpass tests, `dynamic_rendering_mrt_rtl`; negative matrix |
+| M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | Bounded storage-buffer descriptor arrays with dynamic push-constant indexing and host validation landed; broad update-after-bind/dynamic-offset/partially-bound/image-array coverage and CTS subset remain open | `llm_extensions`, `sim_backend_unit`, descriptor-indexing shader; negative matrix |
+| M10 | Buffer device address | Host-side BDA validation and `buffer_reference` execution on RefBackend landed; compile/advertisement is bounded and RTL narrow-address BDA is loudly rejected | BDA positive/negative tests, CTS BDA subset |
+| M11 | Multiple queues/contexts, async compute/transfer, queue ownership | CP ring contexts, graphics/compute queue classes, cross-engine `WAIT_OTHER`, firmware scheduler/time-slice, kernel command ring, persistence/completion records and timeline fences landed; execution path still serializes commands, so true overlap, async compute/transfer and full ownership semantics remain open | CP context/engine/preempt/firmware directed and RTL tests, `a2d_qpersist_rtl`, timeline/queue negative matrix |
 | M12 | Robust access, null descriptors, image robustness | Core feature false; backend bounds-checks | CTS robustness subset + feature query |
 | M13 | Query/timestamp/occlusion/pipeline-statistics pools | 64-bit timestamps (CP `TIMESTAMP`/host clock) and bounded occlusion queries (CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit counter, exact fragment/sample counts); pipeline-statistics rejected | Query pool tests, timestamp monotonicity, occlusion counts and validation |
-| M14 | Real synchronization/memory model/barriers | Host-synchronous; RTL `MEMBAR` no-op | Litmus on RTL, barrier/event tests |
-| M15 | Shader breadth: `FragCoord`, `FrontFacing`, flat/integer varyings, matrices, GLSL.std.450, `OpSwitch`, functions, storage images, atomics, 64-bit ALU, specialization constants, `discard` | Rejected by compiler | Per-feature compile+execute + CTS shader subset |
-| M16 | Instancing, multiple vertex bindings, integer formats, dynamic state | No instancing; float only; static | Instanced draw + dynamic-state tests |
-| M17 | Indirect draw/dispatch, multi-draw indirect, instancing | Core `vkCmdDrawIndirect`/`vkCmdDrawIndexedIndirect`/`vkCmdDispatchIndirect` + bounded `VK_KHR_draw_indirect_count`; maxDrawIndirectCount=64; instanceCount/firstInstance with divisor 1..32 and gl_InstanceIndex (backend cap 64 instances) | `indirect_host`/`indirect_compute_host` direct-vs-indirect differential, negative matrix, `indirect_rtl` and `instancing_rtl` RefBackend/RTL byte-exact |
+| M14 | Real synchronization/memory model/barriers | RTL `MEMBAR`/`FENCE`, atomics/coalescing, multi-warp litmus, timeline semaphores and conditional/query ordering landed; the execution path remains largely host-synchronous and full Vulkan scope/memory-model semantics, async copy and wide litmus remain open | RTL MEMBAR/fence litmus, atomics/fence benches, timeline/conditional RTL rows + negative matrix |
+| M15 | Shader breadth: `FragCoord`, `FrontFacing`, flat/integer varyings, matrices, GLSL.std.450, `OpSwitch`, functions, storage images, atomics, 64-bit ALU, specialization constants, `discard` | Supported on host and/or RTL as covered in docs/06: FragCoord/FrontFacing/flat/integer varyings, matrices/helpers, GLSL.std.450, OpSwitch, discard, storage images, atomics, bounded 64-bit integer ALU/control flow, specialization constants, structured divergence and wave32 subgroup ops; 8/16-bit, FP64, R32..R63, extended/64-bit subgroup types, centroid/MSAA derivatives and alpha-to-coverage remain rejected/open | Per-feature compile+execute rows, `sim_backend_unit`, `llvm_compiler`, subgroup/storage-image/64-bit RTL tests; loud rejection matrix |
+| M16 | Instancing, multiple vertex bindings, integer formats, dynamic state | Instancing/divisors 1..32 with `gl_InstanceIndex`, indexed/instanced/indirect draws, point/line/wide lines and vertex-format subset landed; multiple vertex bindings, broader integer/vertex formats and full dynamic state remain partial/open | `instancing_rtl`, `indirect_rtl`, `wide_lines_rtl`, `primitives_rtl`; negative matrix |
+| M17 | Indirect draw/dispatch, multi-draw indirect, instancing | Core `vkCmdDrawIndirect`/`vkCmdDrawIndexedIndirect`/`vkCmdDispatchIndirect` + bounded `VK_KHR_draw_indirect_count` landed (maxDrawIndirectCount=64; instanceCount/firstInstance with divisor 1..32 and gl_InstanceIndex, backend cap 64 instances); multi-draw indirect and full CTS coverage remain open | `indirect_host`/`indirect_compute_host` direct-vs-indirect differential, negative matrix, `indirect_rtl` and `instancing_rtl` RefBackend/RTL byte-exact |
 | M18 | Correct format/limit feature queries | Partial; core features false | Format-property matrix test |
-| M19 | Multi-process contexts/ASID/VMID, preemption, reset | Partial CP contexts/watchdog + compute workgroup-boundary preempt/restore (G7.7); no RF/mid-DRAW save/restore | Isolation, bounded preemption, reset recovery |
-| M20 | Graphics/ROP/TMU calibrated timing and counters | Functional counters only | V3 report per RTL revision |
+| M19 | Multi-process contexts/ASID/VMID, preemption, reset | Per-context CP Sv39 VM, shared opt-in GPU MMU/TLB/PWC hierarchy, engine classes, firmware scheduler/time-slice/doorbell, packet producer/verified boot-rollback model, queue persistence/completion records, worker-group-boundary compute preempt/restore and command-boundary graphics fallback landed; true graphics/compute overlap, RF/shared-memory save/restore, mid-WG/mid-DRAW preemption, live update/NVM and hardware DMA completion ring remain open | CP/MMU/firmware directed and RTL rows, `a1c_engines_rtl`, `shared_mmu_rtl`, `a2d_qpersist_rtl`, preemption/reset negative matrix |
+| M20 | Graphics/ROP/TMU calibrated timing and counters | Functional counters and queued gem5 timing v3 fit on recorded earlier tables; newest graphics/L2 features have counter/bench evidence only and no full cycle-level cache/event hierarchy recalibration | V3 report per RTL revision |
 
 ## 10. Parallel conflict rules
 

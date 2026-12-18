@@ -316,9 +316,9 @@ for scheduler/VM paths.
   and `CLUSTER_INFO` (`0x143c`) plus perf-trace `cluster_cus`/`num_clusters`
   report the grouping. Remaining A3 gaps: true per-SIMD32 datapaths,
   vector-GPR/scalar-SGPR split, vector RF banking, export bus, per-CU LDS
-  remains private (no cluster-shared LDS), shared L0/L1T cache, more L2 slices
-  with a pipelined arbiter, MMU/TLB hierarchy, cache-policy hints, and the
-  wave64 compute-only mode. See docs/06 §9 for measured corpus/cycle evidence
+  remains private (no cluster-shared LDS), shared L0/L1T cache, 4 TMUs/SM,
+  cache-policy hints, and the wave64 compute-only mode (L2 slice/fabric and
+  shared-MMU increments follow below). See docs/06 §9 for measured corpus/cycle evidence
   (cluster_grid 10,055 fast vs 5,052 wide grid cycles = 1.99x; mixed two-grid
   script 836 vs 452 grid cycles = 1.85x; block-128 `cluster_warps` 440 cycles
   with `warp_issued=[16,16,16,16]` and `max_pending=4` on each CU).
