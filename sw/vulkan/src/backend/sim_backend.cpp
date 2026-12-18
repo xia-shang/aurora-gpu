@@ -509,11 +509,12 @@ bool SimBackendImpl::validate_program(const Kernel& kernel,
             case aisa::CLS_SYS:
                 if (in.op_base() == aisa::sys::LEA64 ||
                     (in.op_base() >= aisa::sys::AND64 &&
-                     in.op_base() <= aisa::sys::MOV64))
+                     in.op_base() <= aisa::sys::MOV64) ||
+                    in.op_base() == aisa::sys::WIDE64)
                     break;
                 return reject(i, "this SYS instruction is not implemented by "
-                                 "the RTL (LEA.64 and the 64-bit integer ALU "
-                                 "slice 21..30 only)");
+                                 "the RTL (LEA.64, the 64-bit integer ALU "
+                                 "slice 21..30 and the wide-binary op 31)");
             default:
                 break;
         }

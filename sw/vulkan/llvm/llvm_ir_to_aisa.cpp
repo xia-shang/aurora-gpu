@@ -202,6 +202,7 @@ private:
         std::string name;
         std::string ty;
         int reg = -1;
+        int nregs = 1;
         std::vector<std::pair<std::string, std::string>> incoming;
     };
 
@@ -650,8 +651,35 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
     if (!lhs.empty() && lhs[0] != '%')
         return fail("LLVM backend: bad result name");
     if (ty == "i64") {
+        // OpSNegate is emitted as `sub i64 0, x` and OpNot as `xor i64 x, -1`
+        // by the front-end; match them to the dedicated NEG64/NOT64 words.
+        if (op == "sub" && a.kind == Val::ImmInt && a.imm == 0) {
+            int rd = alloc_regs(2);
+            if (rd < 0) return false;
+            int ra = -1;
+            if (!reg_pair_of(b, kImplScratch0, &ra)) return false;
+            b_.emit(aisa::make_sys_neg64(rd, ra));
+            vals_[lhs] = Val{Val::Reg, ty, rd, 2, 0, 0, 0};
+            return true;
+        }
+        const bool not_neg1 =
+            (a.kind == Val::ImmInt && a.imm == -1) ||
+            (b.kind == Val::ImmInt && b.imm == -1);
+        if (op == "xor" && not_neg1) {
+            const Val& src = (a.kind == Val::ImmInt && a.imm == -1) ? b : a;
+            int rd = alloc_regs(2);
+            if (rd < 0) return false;
+            int ra = -1;
+            if (!reg_pair_of(src, kImplScratch0, &ra)) return false;
+            b_.emit(aisa::make_sys_not64(rd, ra));
+            vals_[lhs] = Val{Val::Reg, ty, rd, 2, 0, 0, 0};
+            return true;
+        }
         bool is_sys = false;
+        bool is_wide = false;
         uint8_t aop = 0;
+        uint8_t wkind = 0;
+        uint8_t wtyp = 0;
         if (op == "add") aop = aisa::alu::IADD64;
         else if (op == "sub") aop = aisa::alu::ISUB64;
         else if (op == "and") { is_sys = true; aop = aisa::sys::AND64; }
@@ -660,19 +688,31 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
         else if (op == "shl") { is_sys = true; aop = aisa::sys::SHL64; }
         else if (op == "lshr") { is_sys = true; aop = aisa::sys::SHR64; }
         else if (op == "ashr") { is_sys = true; aop = aisa::sys::SAR64; }
-        else if (op == "mul")
-            return fail("LLVM backend: 64-bit integer multiply is not "
-                        "supported (deferred; no AISA 64-bit multiply)");
-        else
+        else if (op == "mul") {
+            is_wide = true;
+            wkind = aisa::sys::WIDE_MUL;
+            wtyp = 0;
+        } else if (op == "udiv" || op == "sdiv") {
+            is_wide = true;
+            wkind = aisa::sys::WIDE_DIV;
+            wtyp = op == "udiv" ? 1 : 0;
+        } else if (op == "urem" || op == "srem") {
+            is_wide = true;
+            wkind = aisa::sys::WIDE_REM;
+            wtyp = op == "urem" ? 1 : 0;
+        } else {
             return fail("LLVM backend: unsupported 64-bit integer op '" + op +
-                        "' (add/sub/and/or/xor/shift only)");
+                        "' (add/sub/mul/div/rem/and/or/xor/shift only)");
+        }
         int rd = alloc_regs(2);
         if (rd < 0) return false;
         int ra = -1, rb = -1;
         if (!reg_pair_of(a, kImplScratch0, &ra) ||
             !reg_pair_of(b, kScratchE, &rb))
             return false;
-        if (is_sys)
+        if (is_wide)
+            b_.emit(aisa::make_sys_wide64(wkind, rd, ra, rb, wtyp));
+        else if (is_sys)
             b_.emit(aisa::make_sys(aop, rd, ra, rb));
         else
             b_.emit(aisa::make_alu(aop, rd, ra, rb, aisa::TYP_U32));
@@ -2471,10 +2511,9 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
     Phi phi;
     phi.name = lhs;
     phi.ty = ty;
-    if (ty == "i64")
-        return fail("LLVM backend: 64-bit phi is not supported (deferred; "
-                    "keep 64-bit values in straight-line code)");
-    phi.reg = alloc_regs(1);
+    const int nregs = ty == "i64" ? 2 : 1;
+    phi.nregs = nregs;
+    phi.reg = alloc_regs(nregs);
     if (phi.reg < 0) return false;
     size_t pos = first_bracket;
     while (pos < rest.size()) {
@@ -2493,7 +2532,7 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
     }
     phis_by_result_[lhs] = phi;
     block_phis_[block].push_back(lhs);
-    vals_[lhs] = Val{Val::Reg, ty, phi.reg, 1, 0, 0, 0};
+    vals_[lhs] = Val{Val::Reg, ty, phi.reg, nregs, 0, 0, 0};
     return true;
 }
 
@@ -3359,9 +3398,15 @@ bool Backend::emit_edges(const std::string& pred, const std::string& succ) {
                         "for predecessor " + pred);
         Val v;
         if (!resolve(edge->first, phi.ty, &v)) return false;
-        int sr = -1;
-        if (!reg_of(v, kScratchA, &sr)) return false;
-        if (sr != phi.reg) b_.emit(aisa::make_mov(phi.reg, sr));
+        if (phi.ty == "i64") {
+            int sr = -1;
+            if (!reg_pair_of(v, kImplScratch0, &sr)) return false;
+            if (sr != phi.reg) b_.emit(aisa::make_sys_mov64(phi.reg, sr));
+        } else {
+            int sr = -1;
+            if (!reg_of(v, kScratchA, &sr)) return false;
+            if (sr != phi.reg) b_.emit(aisa::make_mov(phi.reg, sr));
+        }
     }
     return true;
 }
@@ -3570,7 +3615,8 @@ bool Backend::lower_instr(const std::string& lhs, const std::string& text) {
     const std::vector<std::string> w = words(rest);
     if (w.empty()) return true;
     std::string op = w[0];
-    if (op == "add" || op == "sub" || op == "mul" || op == "and" ||
+    if (op == "add" || op == "sub" || op == "mul" || op == "udiv" ||
+        op == "sdiv" || op == "urem" || op == "srem" || op == "and" ||
         op == "or" || op == "xor" || op == "shl" || op == "lshr" ||
         op == "ashr" || op == "fadd" || op == "fsub" || op == "fmul" ||
         op == "fdiv") {

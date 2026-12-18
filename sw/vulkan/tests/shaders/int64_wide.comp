@@ -1,0 +1,45 @@
+// Bounded 64-bit integer wide-ALU compiler vector (docs/16-aisa-v2.md §9.9).
+// Loads two 64-bit values as 32-bit word pairs, runs 64-bit multiply,
+// unsigned/signed divide and remainder, negate, bitwise not, and a loop with
+// 64-bit phis, then writes low/high 32-bit result words back to the storage
+// buffer.  Memory accesses stay 32-bit so the kernel is valid for both the
+// RefBackend and the RTL SimBackend narrow-address subset.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+layout(std430, binding = 0) buffer B { uint v[]; };
+layout(local_size_x = 1) in;
+
+void store64(int slot, uint64_t x) {
+    v[slot] = uint(x);
+    v[slot + 1] = uint(x >> 32);
+}
+
+void main() {
+    uint64_t a = uint64_t(v[0]) | (uint64_t(v[1]) << 32);
+    uint64_t b = uint64_t(v[2]) | (uint64_t(v[3]) << 32);
+    int64_t sa = int64_t(a);
+    int64_t sb = int64_t(b);
+
+    uint64_t p = a * b;
+    store64(4, p);
+    uint64_t uq = a / b;
+    store64(6, uq);
+    uint64_t ur = a % b;
+    store64(8, ur);
+    int64_t sq = sa / sb;
+    store64(10, uint64_t(sq));
+    int64_t sr = sa % sb;
+    store64(12, uint64_t(sr));
+    int64_t neg = -sa;
+    store64(14, uint64_t(neg));
+    uint64_t inv = ~a;
+    store64(16, inv);
+
+    uint64_t acc = 0;
+    uint64_t x = a;
+    for (int i = 0; i < 5; i++) {
+        acc = acc + x * uint64_t(i + 1);
+        x = x ^ (x >> 7);
+    }
+    store64(18, acc);
+}

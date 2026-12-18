@@ -232,6 +232,9 @@ enum : uint8_t {
     SEL64 = 28,
     EXT64 = 29,
     MOV64 = 30,
+    // Class-7 op 31: wide-binary group selected by rc[3:0]; rc[4] selects
+    // the signed-18-bit immediate form (Register form imm18 must be zero).
+    WIDE64 = 31,
 };
 // SETP64 imm18[2:0] relation selector.
 enum : uint8_t {
@@ -241,10 +244,21 @@ enum : uint8_t {
     CMP_GT = 3,
     CMP_GE = 4,
 };
-// EXT64 imm18[2:0] conversion selector.
+// EXT64 imm18[2:0] conversion/unary selector.
 enum : uint8_t {
     EXT_SEXT = 0,
     EXT_ZEXT = 1,
+    EXT_NEG = 2,
+    EXT_NOT = 3,
+};
+// WIDE64 rc[3:0] sub-operation selector and rc[4] immediate flag.
+enum : uint8_t {
+    WIDE_MUL = 0,
+    WIDE_DIV = 1,
+    WIDE_REM = 2,
+    WIDE_MIN = 3,
+    WIDE_MAX = 4,
+    WIDE_IMM_BIT = 0x10,
 };
 }  // namespace sys
 
@@ -378,6 +392,22 @@ Instr make_sys_sel64(int rd, int ra, int rb, int pred);
 Instr make_sys_ext64(bool sext, int rd, int ra);
 Instr make_sys_mov64(int rd, int ra);
 Instr make_sys_lea64(int rd, int ra, int rb);
+// Class-7 op 31 wide-binary operations.  `kind` is aisa::sys::WIDE_*;
+// `typ[0]` is 0 signed / 1 unsigned.  The _imm builders require a signed
+// 18-bit immediate and encode rc[4]=1 with rb=0.
+Instr make_sys_wide64(uint8_t kind, int rd, int ra, int rb,
+                      uint8_t typ = 0);
+Instr make_sys_wide64_imm(uint8_t kind, int rd, int ra, int32_t imm,
+                          uint8_t typ = 0);
+Instr make_sys_mul64(int rd, int ra, int rb, uint8_t typ = 0);
+Instr make_sys_div64(int rd, int ra, int rb, uint8_t typ = 0);
+Instr make_sys_rem64(int rd, int ra, int rb, uint8_t typ = 0);
+Instr make_sys_min64(int rd, int ra, int rb, uint8_t typ = 0);
+Instr make_sys_max64(int rd, int ra, int rb, uint8_t typ = 0);
+Instr make_sys_neg64(int rd, int ra);
+Instr make_sys_not64(int rd, int ra);
+// Class-7 AND64/OR64/XOR64/SHL64/SHR64/SAR64 immediate forms (op bit 5).
+Instr make_sys_imm(uint8_t op, int rd, int ra, int32_t imm);
 // Class-5 texture instruction (TEX/TLD subset).  `make_tex` is the general
 // builder; `make_tld` is the unfiltered texel-fetch convenience form.
 Instr make_tex(uint8_t op, int rd, int ra, int rb, uint8_t typ = TYP_F32);
