@@ -4195,6 +4195,35 @@ bool sample_position(uint32_t samples, uint32_t sample_id, float* x,
     return false;
 }
 
+// G6.5i averaged centroid in Q16.16: round-to-nearest (ties toward +infinity)
+// of the covered sample offsets.  Mirrors the RTL rasterizer and host
+// rasterizer contract; a fully covered pixel averages to (0.5, 0.5).
+void averaged_centroid_offset(uint32_t samples, uint32_t coverage, double* ox,
+                              double* oy) {
+    static constexpr int32_t kOffX4[4] = {0x6000, 0xE000, 0x2000, 0xA000};
+    static constexpr int32_t kOffY4[4] = {0x2000, 0x6000, 0xA000, 0xE000};
+    static constexpr int32_t kOffX8[8] = {0x9000, 0x7000, 0xD000, 0x5000,
+                                          0x3000, 0x1000, 0xB000, 0xF000};
+    static constexpr int32_t kOffY8[8] = {0x5000, 0xB000, 0x9000, 0x3000,
+                                          0xD000, 0x7000, 0xF000, 0x1000};
+    const uint32_t nsamples = samples == 8 ? 8u : 4u;
+    uint64_t sx = 0, sy = 0;
+    uint32_t count = 0;
+    for (uint32_t s = 0; s < nsamples; ++s) {
+        if ((coverage & (1u << s)) == 0) continue;
+        sx += static_cast<uint32_t>(samples == 8 ? kOffX8[s] : kOffX4[s]);
+        sy += static_cast<uint32_t>(samples == 8 ? kOffY8[s] : kOffY4[s]);
+        ++count;
+    }
+    if (count == 0) {
+        *ox = 0.5;
+        *oy = 0.5;
+        return;
+    }
+    *ox = static_cast<double>((sx + count / 2u) / count) / 65536.0;
+    *oy = static_cast<double>((sy + count / 2u) / count) / 65536.0;
+}
+
 // Vulkan fractional sample shading: number of unique sample locations shaded
 // per covered pixel is max(1, ceil(minSampleShading * rasterizationSamples)),
 // capped at the sample count.  The RTL/host rasterizers deterministically
@@ -5376,8 +5405,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                    : shaded_sample_count(p->graphics.min_sample_shading,
                                          samples))
             : 0u;
+    // G6.5i record layout: 64 bytes at 1x, 128 bytes with either the MSAA
+    // side line (line 1) or the 1x derivative line, and 192 bytes when MSAA
+    // and derivatives are both active (line 1 MSAA, line 2 derivatives).
     const uint32_t frag_stride =
-        (msaa || fi.has_derivatives) ? 128u : 64u;
+        msaa ? (fi.has_derivatives ? 192u : 128u)
+             : (fi.has_derivatives ? 128u : 64u);
     // The derivative line is consumed by the host glue below; the RTL ROP
     // keeps its existing record stride (64 bytes, or 128 at 4x/8x MSAA).
     const uint32_t rop_stride = msaa ? 128u : 64u;
@@ -5543,21 +5576,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const uint32_t deriv_base = 32u + 16u * (frag_locs.empty() ? 0 : max_loc + 1);
     rj.derivatives = fi.has_derivatives;
     if (fi.has_derivatives) {
-        if (msaa) {
-            *error = "vkCmdDraw: fragment derivatives (dFdx/dFdy/fwidth or "
-                     "implicit texture LOD) with 4x/8x MSAA are not "
-                     "supported in this increment (derivatives share the "
-                     "rasterizer's second record line with MSAA coverage)";
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        for (uint32_t loc : fi.centroid_input_locations) {
-            if (!is_flat(loc)) {
-                *error = "vkCmdDraw: fragment derivatives with centroid-"
-                         "qualified fragment input location " +
-                         std::to_string(loc) + " are not supported";
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-        }
+        // G6.5i: derivatives are supported at 1x and 4x/8x MSAA and for
+        // centroid-qualified inputs (the unqualified interpolation plane).
+        // The supported locations remain the first two non-flat inputs.
         for (uint32_t loc : fi.derivative_input_locations) {
             const bool supported =
                 !is_flat(loc) &&
@@ -6014,36 +6035,25 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             if (!(std::fabs(denom) >= 1e-12)) continue;
         }
         // Host-interpolated (third and later) centroid varyings evaluate at
-        // the same shared centroid position: the lowest-id covered sample
-        // when MSAA is active and sample shading is off; under sample shading
-        // the base l/denom already point at the shaded sample position, and
-        // at 1x the pixel centre is the centroid.
+        // the same shared averaged-centroid position as the RTL blocks: the
+        // rounded Q16.16 average of the covered sample positions when MSAA is
+        // active and sample shading is off; under sample shading the base
+        // l/denom already point at the selected sample position, and at 1x
+        // the pixel centre is the centroid.
         bool centroid_point = false;
         double cl0 = l0, cl1 = l1, cl2 = l2, cdenom = denom;
         if (msaa && !sample_shading && !is_point && !is_line &&
             !fi.centroid_input_locations.empty() &&
-            std::fabs(area2) >= 1e-12) {
-            uint32_t first_cov = 0;
-            bool found_cov = false;
-            for (uint32_t s = 0; s < samples; ++s) {
-                if ((rec_full_cov & (1u << s)) != 0) {
-                    first_cov = s;
-                    found_cov = true;
-                    break;
-                }
-            }
-            if (found_cov) {
-                float ox = 0.5f, oy = 0.5f;
-                if (!sample_position(samples, first_cov, &ox, &oy))
-                    continue;
-                const double cx = static_cast<double>(x) + ox;
-                const double cy = static_cast<double>(y) + oy;
-                cl0 = edge(sx[1], sy[1], sx[2], sy[2], cx, cy) / area2;
-                cl1 = edge(sx[2], sy[2], sx[0], sy[0], cx, cy) / area2;
-                cl2 = 1.0 - cl0 - cl1;
-                cdenom = cl0 * iw[0] + cl1 * iw[1] + cl2 * iw[2];
-                centroid_point = std::fabs(cdenom) >= 1e-12;
-            }
+            std::fabs(area2) >= 1e-12 && rec_full_cov != 0) {
+            double ox = 0.5, oy = 0.5;
+            averaged_centroid_offset(samples, rec_full_cov, &ox, &oy);
+            const double cx = static_cast<double>(x) + ox;
+            const double cy = static_cast<double>(y) + oy;
+            cl0 = edge(sx[1], sy[1], sx[2], sy[2], cx, cy) / area2;
+            cl1 = edge(sx[2], sy[2], sx[0], sy[0], cx, cy) / area2;
+            cl2 = 1.0 - cl0 - cl1;
+            cdenom = cl0 * iw[0] + cl1 * iw[1] + cl2 * iw[2];
+            centroid_point = std::fabs(cdenom) >= 1e-12;
         }
 
         uint32_t rtl_depth = 0;
@@ -6153,15 +6163,18 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(fin_rec + 32 + 16 * loc, value, 16);
         }
         if (fi.has_derivatives) {
-            // G6.2d: line 1 words 16..31 carry ddx0/ddy0/ddx1/ddy1 in the
-            // same Q8.24 units as the interpolated slots. Convert to float
-            // the same way as fragment words 8..15.
+            // G6.2d/G6.5i: the derivative line (line 1 at 1x, line 2 after
+            // the MSAA side record at 4x/8x) carries ddx0/ddy0/ddx1/ddy1 in
+            // the same Q8.24 units as the interpolated slots. Convert to
+            // float the same way as fragment words 8..15.
+            const size_t deriv_rec_off = msaa ? 128u : 64u;
             for (size_t bi = 0; bi < rtl_locs.size(); ++bi) {
                 for (int dir = 0; dir < 2; ++dir) {
                     for (int c = 0; c < 4; ++c) {
                         uint32_t q = 0;
                         std::memcpy(
-                            &q, rec + 64 + 32 * bi + 16 * dir + 4 * c, 4);
+                            &q, rec + deriv_rec_off + 32 * bi +
+                                    16 * dir + 4 * c, 4);
                         const float value = static_cast<float>(
                             static_cast<int32_t>(q) / 16777216.0);
                         std::memcpy(fin_rec + deriv_base +
@@ -6928,20 +6941,8 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
     const uint32_t deriv_base = 32u + 16u * (frag_locs.empty() ? 0 : max_loc + 1);
     cfg.varying_deriv_offsets.assign(frag_locs.size(), 0u);
     if (fi.has_derivatives) {
-        if (cfg.samples >= 4) {
-            *error = "vkCmdDraw: fragment derivatives (dFdx/dFdy/fwidth or "
-                     "implicit texture LOD) with 4x/8x MSAA are not "
-                     "supported in this increment";
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        for (uint32_t loc : fi.centroid_input_locations) {
-            if (!host_is_flat(loc)) {
-                *error = "vkCmdDraw: fragment derivatives with centroid-"
-                         "qualified fragment input location " +
-                         std::to_string(loc) + " are not supported";
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-        }
+        // G6.5i: derivatives are supported at 1x and 4x/8x MSAA and for
+        // centroid-qualified inputs (the unqualified interpolation plane).
         std::vector<uint32_t> deriv_locs;
         for (uint32_t loc : frag_locs) {
             if (std::find(fi.flat_input_locations.begin(),

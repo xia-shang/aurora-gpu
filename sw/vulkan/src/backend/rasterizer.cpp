@@ -67,6 +67,41 @@ constexpr float kSamplePositions8[8][2] = {
     {0.9375f, 0.0625f},
 };
 
+// Fixed-sample offsets in Q16.16, matching the RTL rasterizer.  Averaged
+// centroid = floor((sum(covered offsets) + floor(count/2)) / count), i.e.
+// round-to-nearest with ties toward +infinity; a fully covered pixel averages
+// to 0.5.  Zero covered samples are discarded by the scan (guarded to 0.5).
+constexpr int32_t kSampleOffX4[4] = {0x6000, 0xE000, 0x2000, 0xA000};
+constexpr int32_t kSampleOffY4[4] = {0x2000, 0x6000, 0xA000, 0xE000};
+constexpr int32_t kSampleOffX8[8] = {0x9000, 0x7000, 0xD000, 0x5000,
+                                     0x3000, 0x1000, 0xB000, 0xF000};
+constexpr int32_t kSampleOffY8[8] = {0x5000, 0xB000, 0x9000, 0x3000,
+                                     0xD000, 0x7000, 0xF000, 0x1000};
+
+void averaged_centroid_offset(uint32_t samples, uint32_t coverage, float* ox,
+                              float* oy) {
+    const uint32_t nsamples = samples == 8 ? 8u : 4u;
+    uint64_t sx = 0, sy = 0;
+    uint32_t count = 0;
+    for (uint32_t s = 0; s < nsamples; ++s) {
+        if ((coverage & (1u << s)) == 0) continue;
+        sx += static_cast<uint32_t>(
+            samples == 8 ? kSampleOffX8[s] : kSampleOffX4[s]);
+        sy += static_cast<uint32_t>(
+            samples == 8 ? kSampleOffY8[s] : kSampleOffY4[s]);
+        ++count;
+    }
+    if (count == 0) {
+        *ox = 0.5f;
+        *oy = 0.5f;
+        return;
+    }
+    const uint64_t cx = (sx + count / 2u) / count;
+    const uint64_t cy = (sy + count / 2u) / count;
+    *ox = static_cast<float>(cx) / 65536.0f;
+    *oy = static_cast<float>(cy) / 65536.0f;
+}
+
 struct ClipVertex {
     double clip[4] = {0.0, 0.0, 0.0, 1.0};
     std::vector<double> vary;
@@ -302,27 +337,6 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         return !config.varying_centroid.empty() &&
                config.varying_centroid[v] != 0;
     };
-    bool any_centroid = false;
-    for (uint8_t c : config.varying_centroid)
-        if (c != 0) any_centroid = true;
-    if (any_centroid && !config.varying_deriv_offsets.empty()) {
-        for (uint32_t off : config.varying_deriv_offsets) {
-            if (off != 0) {
-                *error = "centroid interpolation with fragment "
-                         "derivatives is not supported";
-                return false;
-            }
-        }
-    }
-    if (config.sample_shading && !config.varying_deriv_offsets.empty()) {
-        for (uint32_t off : config.varying_deriv_offsets) {
-            if (off != 0) {
-                *error = "fragment derivatives with per-sample shading are "
-                         "not supported";
-                return false;
-            }
-        }
-    }
     if (config.sample_builtins_offset != 0 &&
         (config.sample_builtins_offset < 32 ||
          (config.sample_builtins_offset % 4) != 0 ||
@@ -828,12 +842,40 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                             const uint32_t facing = front ? 1u : 0u;
                             std::memcpy(rec + 16, &facing, 4);
                             for (uint32_t v = 0; v < varying_count; ++v) {
+                                const uint8_t mode = varying_mode(v);
+                                const uint32_t deriv_off =
+                                    config.varying_deriv_offsets.empty()
+                                        ? 0
+                                        : config.varying_deriv_offsets[v];
                                 for (uint32_t c = 0; c < 4; ++c) {
                                     const float value =
                                         varying_value(v, c, qx, qy);
                                     std::memcpy(rec + varying_offsets[v] +
                                                     4 * c,
                                                 &value, 4);
+                                    if (deriv_off != 0) {
+                                        // G6.5i MSAA derivative: forward
+                                        // difference of the unqualified
+                                        // interpolation plane at the selected
+                                        // sample anchor; helper neighbour is
+                                        // the same sample offset one pixel
+                                        // right/below.
+                                        float ddx = 0.0f;
+                                        float ddy = 0.0f;
+                                        if (mode != 1) {
+                                            ddx = varying_value(
+                                                      v, c, qx + 1.0, qy) -
+                                                  value;
+                                            ddy = varying_value(
+                                                      v, c, qx, qy + 1.0) -
+                                                  value;
+                                        }
+                                        std::memcpy(rec + deriv_off + 4 * c,
+                                                    &ddx, 4);
+                                        std::memcpy(rec + deriv_off + 16 +
+                                                        4 * c,
+                                                    &ddy, 4);
+                                    }
                                 }
                             }
                             if (config.sample_builtins_offset != 0) {
@@ -897,23 +939,19 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     std::memcpy(rec + 12, &frag_w, 4);
                     const uint32_t facing = front ? 1u : 0u;
                     std::memcpy(rec + 16, &facing, 4);
-                    // Centroid-qualified varyings evaluate at the first
-                    // (lowest-id) covered sample position of this pixel; at 1x
-                    // there is a single centre sample so the pixel centre is
-                    // unchanged.  Non-centroid varyings stay at the centre.
+                    // G6.5i averaged-centroid varyings evaluate at the
+                    // rounded Q16.16 average of the covered sample positions;
+                    // at 1x the pixel centre is unchanged.  Non-centroid
+                    // varyings stay at the centre.
                     double centroid_x = dx;
                     double centroid_y = dy;
                     if (config.samples != 1 &&
                         !config.varying_centroid.empty()) {
-                        for (uint32_t s = 0; s < nsamples; ++s) {
-                            if ((coverage & (1u << s)) == 0) continue;
-                            const float* pos = config.samples == 8
-                                ? kSamplePositions8[s]
-                                : kSamplePositions4[s];
-                            centroid_x = static_cast<double>(px) + pos[0];
-                            centroid_y = static_cast<double>(py) + pos[1];
-                            break;
-                        }
+                        float ox = 0.5f, oy = 0.5f;
+                        averaged_centroid_offset(config.samples, coverage,
+                                                 &ox, &oy);
+                        centroid_x = static_cast<double>(px) + ox;
+                        centroid_y = static_cast<double>(py) + oy;
                     }
                     for (uint32_t v = 0; v < varying_count; ++v) {
                         const uint8_t mode = varying_mode(v);
@@ -933,15 +971,20 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                             std::memcpy(rec + varying_offsets[v] + 4 * c,
                                         &value, 4);
                             if (deriv_off != 0) {
-                                // G6.2d forward difference; a flat input has
-                                // no gradient and stores zero.
+                                // G6.2d/G6.5i forward difference of the
+                                // unqualified interpolation plane at the
+                                // pixel centre; a centroid qualifier does not
+                                // change the derivative plane, and a flat
+                                // input has no gradient (zero).
                                 float ddx = 0.0f;
                                 float ddy = 0.0f;
                                 if (mode != 1) {
+                                    const float plane =
+                                        varying_value(v, c, dx, dy);
                                     ddx = varying_value(v, c, dx + 1.0, dy) -
-                                          value;
+                                          plane;
                                     ddy = varying_value(v, c, dx, dy + 1.0) -
-                                          value;
+                                          plane;
                                 }
                                 std::memcpy(rec + deriv_off + 4 * c, &ddx, 4);
                                 std::memcpy(rec + deriv_off + 16 + 4 * c,

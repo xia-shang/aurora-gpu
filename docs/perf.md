@@ -545,11 +545,16 @@ controls:
 | `0x0528` | `RASTER_SAMPLE_SHADING` | RW | bit0: per-sample shading at 4×/8× MSAA (one fragment record per covered/selected sample; 1×/other counts fault 2) |
 | `0x052c` | `RASTER_SHADED_SAMPLES` | RW | 4-bit count of covered samples shaded per pixel under sample shading (0 = all; 1..samples valid; > samples or non-zero without `RASTER_SAMPLE_SHADING` faults 2) |
 
-`RASTER_INTERP` (`0x0510`) bits 4/5 select centroid interpolation for the two
-RTL-interpolated varying blocks (first/lowest-id covered sample; sample
-shading overrides centroid with the shaded sample position); centroid with
-derivatives, or centroid without the corresponding interpolation block,
-faults 2. All six registers are draw configuration, not counters, and are
+`RASTER_INTERP` (`0x0510`) bits 4/5 select G6.5i averaged-centroid
+interpolation for the two RTL-interpolated varying blocks (rounded Q16.16
+average of the covered sample positions; sample shading overrides centroid
+with the selected sample position); centroid without the corresponding
+interpolation block faults 2. `RASTER_DERIV` (`0x0518`) requests the 64-byte
+derivative line: line 1 at 1× (128-byte record) or line 2 after the MSAA side
+line at 4×/8× (192-byte record); derivatives require at least one
+interpolated block and use the unqualified interpolation plane at the
+pixel-centre/selected-sample anchor (centroid does not change the plane).
+All six registers are draw configuration, not counters, and are
 reset by the next job's `RASTER_START` programming; they do not appear in
 `PERF_CTL.clear`. `RASTER_SAMPLE_SHADING` (`0x0528`) and
 `RASTER_SHADED_SAMPLES` (`0x052c`) sit in the free slots after

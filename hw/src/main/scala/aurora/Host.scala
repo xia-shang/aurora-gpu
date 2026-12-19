@@ -267,14 +267,17 @@ object HostRegs {
   // in fragment words 5 and 8..11.
   // bit2: extended 192-byte record with a second Q8.24 block (words 12..15).
   // bit2/bit3: screen-linear (noperspective) interpolation for block 0/1.
-  // bit4/bit5: centroid interpolation for block 0/1 (first covered sample).
+  // bit4/bit5: averaged-centroid interpolation for block 0/1 (round-nearest
+  // average of the covered sample positions; sample shading overrides it with
+  // the selected sample position).
   val RASTER_INTERP = 0x0510
   // G6.5: 1 (legacy), 4 or 8 (fixed-pattern MSAA). Other values fault the
   // rasterizer (fault 2) instead of silently falling back to 1x.
   val RASTER_SAMPLES = 0x0514
-  // G6.2d: bit0 requests ddx/ddy for both interpolated varying blocks in the
-  // fragment record's second 64-byte line. Fixed-pattern MSAA also owns that
-  // line, so the combination faults (2); the ICD rejects it before the job.
+  // G6.2d/G6.5i: bit0 requests ddx/ddy for both interpolated varying blocks.
+  // At 1x the derivative line is the second 64-byte line; at 4x/8x MSAA it is
+  // the third line after the coverage/sample-depth side record (192-byte
+  // record).
   val RASTER_DERIV = 0x0518
   // G6.11 point/line rasterization. RASTER_PRIMKIND selects the record
   // coverage/interpolation rule: 0 triangle (default), 1 point, 2 line.

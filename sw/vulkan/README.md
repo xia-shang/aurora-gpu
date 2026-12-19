@@ -68,7 +68,7 @@ accelerator path is legacy and out of product scope (see
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled/**storage** and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `VK_IMAGE_USAGE_STORAGE_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL` and `GENERAL`) |
 | Render passes | one colour attachment plus an optional D32 depth attachment and an optional 1× colour resolve attachment (clear/load, store/dont-care, single subpass), framebuffers with colour/depth/resolve views, begin/end, clear at pass start, automatic 4×→1× resolve at pass end |
 | Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants, combined image sampler descriptors |
-| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`, `vkCmdDraw`, `vkCmdDrawIndexed`, `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, and the bounded `vkCmdDraw*IndirectCount` forms; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth, fixed-pattern 4× coverage and per-sample depth) + host ROP; fragment `sampler2D` sampling through the `TEX`/`TEX.GRAD` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL TMU + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube/textured-cube subset; RGBA8 UNORM/sRGB TEX/TXL/TLD/TEX.GRAD with packed mips, derivative-based implicit LOD with sampler bias and min/max clamp, nearest/bilinear/trilinear, clamp/repeat; no MSAA derivatives) |
+| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`, `vkCmdDraw`, `vkCmdDrawIndexed`, `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, and the bounded `vkCmdDraw*IndirectCount` forms; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth, fixed-pattern 4× coverage and per-sample depth) + host ROP; fragment `sampler2D` sampling through the `TEX`/`TEX.GRAD` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL TMU + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube/textured-cube subset; RGBA8 UNORM/sRGB TEX/TXL/TLD/TEX.GRAD with packed mips, derivative-based implicit LOD with sampler bias and min/max clamp, nearest/bilinear/trilinear, clamp/repeat; bounded 4×/8× MSAA derivatives and averaged centroid supported) |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), or mapped image memory (all memory is host visible/coherent); 4× images are not directly copyable |
 | Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `matmul` (plain 16×16×16 FP32 matrix multiply), `triangle` (256×256 RGBA8, per-vertex colors, PNG output), `cube` (512×512 depth-tested 3D cube, per-face colors, depth buffer + CPU reference verification, PNG/PPM), `textured_cube` (512×512 depth-tested cube with a 64×64 procedural checker sampled through a combined image sampler; CPU reference reproduces the TEX math exactly), `msaa_triangle` (256×256 1× vs 4× resolve comparison, edge pixel counts, PNGs) compiled from GLSL with `glslangValidator`, executed through the loader |
 | RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines plus the G6 64×64 triangle/cube graphics path on `build/obj_dir/aurora_sim` (see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)); the A20 has no TMU, so a graphics pipeline that binds a sampled image is rejected loudly |
@@ -471,7 +471,7 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 | Float | 32-bit add/sub/mul/div/negate, F2I/I2F, ordered `< <= > >= ==`, unordered `!=`; **FP16** add/sub/mul/div (widened to FP32, rounded back), F16↔F32 `OpFConvert`, FP16 compares | remainder, unordered `< > <= >=`, `OpFOrdNotEqual`, numerics beyond GLSL.std.450 list |
 | GLSL.std.450 | `FAbs`, `Sqrt`, `FMax`, `FMin`, `FClamp`, `Floor`, `Ceil`, `Trunc`, `Fract`, `SAbs`, signed/unsigned `Min`/`Max`/`Clamp` | `Fma`, transcendentals, rounding modes, mix/step, pack/unpack |
 | Control flow | structured branches/loops/`OpPhi`, uniform `OpSwitch`, constant folding of branch conditions | lane-varying `OpSwitch`, helper functions, multiple entry functions |
-| Fragment control | `OpKill`/`discard`, `OpDemoteToHelperInvocation` (approximated as kill); `FragCoord`, `FrontFacing`; `dFdx`/`dFdy`/`fwidth` on the two interpolated inputs | derivatives of computed expressions or flat/third inputs, 4× MSAA derivatives, early-Z discard interaction |
+| Fragment control | `OpKill`/`discard`, `OpDemoteToHelperInvocation` (approximated as kill); `FragCoord`, `FrontFacing`; `dFdx`/`dFdy`/`fwidth` on the two interpolated inputs at 1× and 4×/8× MSAA (unqualified plane at the pixel-centre/selected-sample anchor; centroid-qualified allowed) | derivatives of computed expressions, flat/third/host-interpolated inputs, point/line derivatives, early-Z discard interaction |
 | Builtins | `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`, `NumWorkGroups`, `WorkgroupSize`, `LocalInvocationIndex`, `SubgroupSize`/`SubgroupMaxSize` (32), `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId`, `SubgroupEq/Ge/Gt/Le/LtMask` | subgroup builtins/operations in graphics stages; subgroup clustered/partitioned and 64-bit extended-type forms; remaining builtins |
 | Composite | construct/extract/shuffle/copy-object (32-bit lanes) | insert, dynamic vector indexing, matrices |
 | Barriers | `OpControlBarrier` / `OpMemoryBarrier` → `MEMBAR.GPU` + `BAR.SYNC` | atomics (not emitted) |
@@ -731,11 +731,21 @@ is supported at 4×/8× with `minSampleShading` in `(0, 1]`: the lowest
 pixel (sample-position depth/varying interpolation and the
 `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask` builtins)
 and the first selected sample's result is replicated to the remaining covered
-samples. `Centroid`/`NoPerspective` inputs evaluate at the lowest covered
-sample (or the shaded sample under sample shading), `Flat` ignores
-centroid/sample, and a SPIR-V `Sample` input forces per-sample shading;
-`minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one
-and derivatives of centroid inputs are rejected loudly. `alphaToOne` and
+samples. G6.5i `Centroid`/`NoPerspective` inputs evaluate at the rounded
+Q16.16 averaged covered-sample centroid (round-to-nearest, ties toward
++infinity; fully covered pixels equal the pixel centre; zero-covered pixels
+are discarded) or at the selected sample position under sample shading;
+`Flat` ignores centroid/sample, and a SPIR-V `Sample` input forces per-sample
+shading. Bounded 4×/8× MSAA `dFdx`/`dFdy`/`fwidth` and implicit texture LOD
+use forward differences of the unqualified interpolation plane at the
+pixel-centre anchor (non-sample-shaded) or selected-sample anchor
+(sample-shaded/fractional), helper-extrapolated outside the primitive;
+centroid does not change the derivative plane, sample masks/alpha-to-coverage
+gate writes only, and derivative-producing records defer early-Z to late-Z.
+`minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one,
+derivatives of flat/third/host-interpolated inputs, point/line derivatives and
+centroid/derivative combinations missing their interpolation block are
+rejected loudly (raw RTL faults 2). `alphaToOne` and
 `sampleRateShading` are advertised true. `pSampleMask`, when supplied, masks
 the fixed coverage bits; under fractional shading each record's alpha is
 thresholded against the ordered mask, so replicated unshaded samples are
@@ -745,19 +755,21 @@ written only if their sample index is within the record's threshold mask.
 |---|---|
 | Sample positions | Four or eight fixed positions per pixel, top-left origin: 4× `(3/8,1/8)`, `(7/8,3/8)`, `(1/8,5/8)`, `(5/8,7/8)` (`aurora::kRasterSamplePositions4`); 8× the standard `(9/16,5/16)`, `(7/16,11/16)`, `(13/16,9/16)`, `(5/16,3/16)`, `(3/16,13/16)`, `(1/16,7/16)`, `(11/16,15/16)`, `(15/16,1/16)` (`kRasterSamplePositions8`) |
 | Image layout | Linear, sample-contiguous: sample `s` of pixel `(x,y)` is at `(x*N+s)` samples in the target format — 4 bytes/sample for RGBA8/RGB10A2/sRGB8_ALPHA8 and 8 bytes/sample for RGBA16 (`rowPitch = width*N*4` or `width*N*8`); depth is 4 bytes/sample for D32_SFLOAT/D24S8 (D32S8 stores an 8-byte `{float depth, u8 stencil}` record per sample, `rowPitch = width*N*8`). D24S8 packs depth bits 23:0 and stencil bits 31:24 per sample; D32S8 keeps per-sample depth plus separate N-byte-per-pixel stencil staging |
-| Raster/FS | One edge test per sample. Without sample shading: one fragment per pixel with ≥1 covered sample, shaded once at the pixel centre (centroid inputs at the lowest covered sample), colour written to every covered sample. With `sampleShadingEnable = VK_TRUE` and `minSampleShading` in `(0, 1]`: one fragment per selected covered sample (`N = max(1, ceil(minSampleShading * samples))`, lowest N covered ids), sample-position depth/smooth/noperspective/centroid interpolation, sample-id/position/sample-mask builtins, per-sample ROP depth test/write and colour writes, and replication of the first selected sample to the remaining covered samples |
+| Raster/FS | One edge test per sample. Without sample shading: one fragment per pixel with ≥1 covered sample, shaded once at the pixel centre (centroid inputs at the averaged covered-sample centroid), colour written to every covered sample. With `sampleShadingEnable = VK_TRUE` and `minSampleShading` in `(0, 1]`: one fragment per selected covered sample (`N = max(1, ceil(minSampleShading * samples))`, lowest N covered ids), sample-position depth/smooth/noperspective/centroid interpolation, sample-id/position/sample-mask builtins, per-sample ROP depth test/write and colour writes, and replication of the first selected sample to the remaining covered samples. Bounded 1×/4×/8× derivatives use the unqualified plane forward difference at the pixel-centre or selected-sample anchor (centroid does not change the derivative plane; helper extrapolation) |
 | Stencil / clear | Per-sample 8-bit stencil on D24S8/D32S8 (all compare ops, pass/fail/depth-fail ops, read/write masks) and MSAA fast clear for 1..4 colour targets in any supported format and D24/D24S8/D32/D32S8 depth/stencil; render-pass, `vkCmdClear*Image` and dynamic-rendering clears use the ROP fast-clear on RTL |
 | Alpha / coverage | `alphaToCoverageEnable`/`alphaToOneEnable` at 4×/8×: ordered target-0 alpha threshold mask `a*N >= (s+1)*amax` (RGBA8/sRGB8_ALPHA8 8-bit, RGB10A2 2-bit, RGBA16 16-bit), intersected with raster coverage, pipeline sample mask and `gl_SampleMask`; applied to every MRT target uniformly with target-0 alpha only. Under per-sample/fractional shading each record uses its own alpha; replicated unshaded bits and depth/colour updates follow the same intersection. `alphaToOneEnable` replaces each target's source alpha with its format maximum before blend/store (coverage still uses the original alpha when both are set) |
 | Resolve | `VkSubpassDescription::pResolveAttachments` (1× matching format, after the colour/depth attachments) resolves at `vkCmdEndRenderPass`; `vkCmdResolveImage` performs the same full-image colour resolve. Every 1× colour texel is the exact per-field average `round((s0+...+sN-1)/N)` in the stored format: RGBA8/sRGB8_ALPHA8 average each stored 8-bit channel byte (sRGB stays encoded), RGB10A2 its 10:10:10:2 fields, RGBA16 its four 16-bit fields. `vkCreateRenderPass2` with `VkSubpassDescriptionDepthStencilResolve` resolves depth/stencil into a 1× matching-format attachment (depth SAMPLE_ZERO/AVERAGE/MIN/MAX on the 24-bit depth quantization, stencil SAMPLE_ZERO/MIN/MAX on 8-bit storage; stencil AVERAGE is rejected); dynamic rendering supports D32 depth resolve via `resolveMode`/`resolveImageView`. Uncovered samples keep the clear/load value; alpha-to-coverage only changes which samples are updated before resolve |
-| Validation | Colour/depth sample counts must match; colour and depth/stencil resolves require 4×/8× attachments; RGBA16 is target 0 only; resolve attachments must be 1× matching format/extent and bound; framebuffer views must match the render-pass samples; `minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one, derivatives of centroid inputs, unsupported resolve modes, mismatched/bad resolve attachments, stencil on D24/D32_SFLOAT or MSAA derivatives are rejected loudly |
+| Validation | Colour/depth sample counts must match; colour and depth/stencil resolves require 4×/8× attachments; RGBA16 is target 0 only; resolve attachments must be 1× matching format/extent and bound; framebuffer views must match the render-pass samples; `minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one, derivatives of flat/third/host-interpolated inputs, point/line derivatives, unsupported resolve modes, mismatched/bad resolve attachments or stencil on D24/D32_SFLOAT are rejected loudly |
 
 The 1× path is unchanged (one fragment per covered pixel centre, no resolve).
-Limits: no 2×, fractional shading and centroid use the deterministic
-lowest-covered-sample subset/position rather than arbitrary subsets or an
-averaged centroid, alpha-to-coverage/alpha-to-one are bounded to the
-deterministic 4×/8× contract above, no multisampled sampling or copies,
-no MSAA derivatives and no centroid-input derivatives,
-no RGBA16 secondary MRT target, no dynamic colour/stencil resolve, and
+Limits: no 2×, fractional shading uses the deterministic lowest-N covered
+subset (first selected result replicated), averaged centroid uses the
+documented Q16.16 round-nearest covered-sample average rather than arbitrary
+subsets, bounded 4×/8× derivatives use the unqualified-plane forward-difference
+contract at the pixel-centre/selected-sample anchor, alpha-to-coverage/
+alpha-to-one are bounded to the deterministic 4×/8× contract above, no
+multisampled sampling or copies, no RGBA16 secondary MRT target, no dynamic
+colour/stencil resolve, and
 depth/stencil resolve is bounded to the render-pass depth/stencil resolve
 attachment path and dynamic D32 depth resolve described above (core Vulkan has
 no depth/stencil `vkCmdResolveImage`). `gl_FragCoord` stays at the pixel centre;

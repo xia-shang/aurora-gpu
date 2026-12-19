@@ -6900,12 +6900,8 @@ private:
                             std::to_string(loc) +
                             " is not supported (flat inputs have no "
                             "interpolated gradient)");
-        if (centroid_input_locations_.count(loc))
-            return fail(error,
-                        "dFdx/dFdy/fwidth of centroid-qualified fragment "
-                        "input location " +
-                            std::to_string(loc) +
-                            " is not supported in this increment");
+        // G6.5i: centroid-qualified inputs carry a derivative of their
+        // unqualified interpolation plane, so they are accepted here.
         derivative_locations_.insert(loc);
         if (comp > 3)
             return fail(error, "derivative component is outside the vec4");

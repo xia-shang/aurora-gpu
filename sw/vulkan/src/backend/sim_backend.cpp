@@ -1023,21 +1023,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        "8x only (got " +
                            std::to_string(job.samples) + ")");
     }
-    if (job.derivatives && job.samples != 1) {
-        return failure(FaultCode::IllegalInstruction,
-                       "fragment derivatives (dFdx/dFdy/fwidth or implicit "
-                       "texture LOD) use the rasterizer's second record line, "
-                       "which 4x/8x MSAA owns; derivatives with MSAA are not "
-                       "supported in this increment");
-    }
     if (job.sample_shading && job.samples != 4 && job.samples != 8) {
         return failure(FaultCode::IllegalInstruction,
                        "sample-rate shading is defined for 4x/8x MSAA only");
-    }
-    if (job.sample_shading && job.derivatives) {
-        return failure(FaultCode::IllegalInstruction,
-                       "fragment derivatives with sample-rate shading are not "
-                       "supported");
     }
     if (job.shaded_samples != 0 && !job.sample_shading) {
         return failure(FaultCode::IllegalInstruction,
@@ -1174,8 +1162,10 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                            "raster vertex buffer: " + err);
         }
     }
+    const bool raster_msaa = job.samples == 4 || job.samples == 8;
     const uint64_t raster_record_bytes =
-        (job.samples == 4 || job.samples == 8) ? 128u : 64u;
+        raster_msaa ? (job.derivatives ? 192u : 128u)
+                    : (job.derivatives ? 128u : 64u);
     if (!map_address(rel, job.fragment_base, raster_record_bytes, &frag, &err))
         return failure(FaultCode::PageFault, "raster fragment buffer: " + err);
     if (!map_address(rel, job.count_addr, 4, &count, &err))

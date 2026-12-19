@@ -8,14 +8,15 @@
 //     are replicated from the lowest selected sample;
 //   * per-sample colour/depth/resolve and gl_SampleMaskIn/gl_SampleMask
 //     interaction under fractional shading;
-//   * centroid smooth and centroid-noperspective inputs evaluated at the first
-//     (lowest-id) covered sample position without sample shading, and at the
+//   * centroid smooth and centroid-noperspective inputs evaluated at the
+//     G6.5i averaged covered-sample centroid (rounded Q16.16 average, equal to
+//     the pixel centre when fully covered) without sample shading, and at the
 //     shaded sample position with sample shading (centroid ignored/consistent),
 //     including a thin diagonal edge where the pixel centre extrapolates;
 //   * SPIR-V Sample input decoration forcing per-sample shading even when the
 //     pipeline's sampleShadingEnable is false;
 //   * loud validation of minSampleShading <= 0, > 1, NaN and infinity,
-//     1x alpha-to-coverage/one, and centroid + derivatives.
+//     1x alpha-to-coverage/one, and acceptance of centroid + derivatives.
 //
 // Every case checks an independent model; AURORA_VK_CENTROID_OUT dumps every
 // attachment for the RefBackend-vs-RTL byte-exact differential driver.  When
@@ -86,6 +87,34 @@ void sample_pos(uint32_t samples, uint32_t s, float* x, float* y) {
         *x = kPosX4[s];
         *y = kPosY4[s];
     }
+}
+
+// G6.5i averaged centroid: round-to-nearest (ties toward +infinity) of the
+// Q16.16 sample offsets of the covered sample set.
+void averaged_centroid(uint32_t samples, uint32_t coverage, double* ox,
+                       double* oy) {
+    static constexpr int32_t kOffX4[4] = {0x6000, 0xE000, 0x2000, 0xA000};
+    static constexpr int32_t kOffY4[4] = {0x2000, 0x6000, 0xA000, 0xE000};
+    static constexpr int32_t kOffX8[8] = {0x9000, 0x7000, 0xD000, 0x5000,
+                                          0x3000, 0x1000, 0xB000, 0xF000};
+    static constexpr int32_t kOffY8[8] = {0x5000, 0xB000, 0x9000, 0x3000,
+                                          0xD000, 0x7000, 0xF000, 0x1000};
+    const uint32_t nsamples = samples == 8 ? 8u : 4u;
+    uint64_t sx = 0, sy = 0;
+    uint32_t count = 0;
+    for (uint32_t s = 0; s < nsamples; ++s) {
+        if ((coverage & (1u << s)) == 0) continue;
+        sx += static_cast<uint32_t>(samples == 8 ? kOffX8[s] : kOffX4[s]);
+        sy += static_cast<uint32_t>(samples == 8 ? kOffY8[s] : kOffY4[s]);
+        ++count;
+    }
+    if (count == 0) {
+        *ox = 0.5;
+        *oy = 0.5;
+        return;
+    }
+    *ox = static_cast<double>((sx + count / 2u) / count) / 65536.0;
+    *oy = static_cast<double>((sy + count / 2u) / count) / 65536.0;
 }
 
 uint8_t unorm8f(float v) {
@@ -1078,8 +1107,8 @@ bool run_centroid_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
             const uint32_t cov = tri_mask_at(tri, samples, x, y);
             if (cov != 0) {
                 // Non-sample-shaded: smooth at pixel centre, centroid inputs
-                // at the first covered sample; sample-shaded: all inputs at
-                // each selected sample (centroid matches sample position).
+                // at the averaged covered-sample centroid; sample-shaded: all
+                // inputs at each selected sample (centroid matches sample).
                 uint32_t sel = cov;
                 uint32_t first = lowest_bit(cov, samples);
                 if (n_shade != 0) {
@@ -1092,8 +1121,8 @@ bool run_centroid_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
                     uint8_t rgba[4];
                     const double center_persp =
                         tri_persp(tri, x + 0.5, y + 0.5);
-                    float fox, foy;
-                    sample_pos(samples, first, &fox, &foy);
+                    double fox, foy;
+                    averaged_centroid(samples, cov, &fox, &foy);
                     const double cent_persp =
                         tri_persp(tri, x + fox, y + foy);
                     const double cent_linear =
@@ -1268,14 +1297,14 @@ bool test_validation(GfxContext& ctx) {
         if (p) vkDestroyPipeline(ctx.device, p, nullptr);
     }
     {
-        PipelineOptions bad;
-        bad.vertex_kind = 2;
-        bad.frag = "centroid_deriv_bad.frag.spv";
-        bad.samples = 4;
-        bad.sample_shading = false;
+        PipelineOptions cd;
+        cd.vertex_kind = 2;
+        cd.frag = "centroid_deriv_bad.frag.spv";
+        cd.samples = 4;
+        cd.sample_shading = false;
         VkPipeline p = VK_NULL_HANDLE;
-        EXPECT(create_graphics_pipeline(ctx, rp4, bad, &p) != VK_SUCCESS,
-               "centroid input with derivatives rejected loudly");
+        EXPECT(create_graphics_pipeline(ctx, rp4, cd, &p) == VK_SUCCESS,
+               "centroid input with derivatives accepted (unqualified plane)");
         if (p) vkDestroyPipeline(ctx.device, p, nullptr);
     }
     {

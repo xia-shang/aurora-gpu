@@ -28,8 +28,10 @@ Contract reproduced here (see ``hw/src/main/scala/aurora/Rasterizer.scala``):
   are four Q8.24 attributes, computed with area-scaled barycentrics exactly as
   the RTL does.  ``interpolate2`` adds a second block in words 12..15;
   ``varying_modes`` selects 0 = perspective, 2 = noperspective per slot;
-  ``derivatives`` adds the line-1 ddx/ddy blocks as forward differences to the
-  helper-extrapolated ``(x+1, y)`` and ``(x, y+1)`` pixel centres;
+  ``derivatives`` adds the derivative line as forward differences of the
+  unqualified interpolation plane to the helper-extrapolated ``(x+1, y)``
+  and ``(x, y+1)`` anchors (pixel centre, or selected sample under sample
+  shading); centroid uses the G6.5i averaged covered-sample position;
 * fragment writes stop with fault 1 when the ``2**20`` fragment cap is hit;
 * width/height of 0 or greater than 4096 are fault 2.
 
@@ -205,13 +207,58 @@ def triangle_bbox(
     return min_x, max_x, min_y, max_y
 
 
-def edge_values(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int) -> tuple[int, int, int]:
-    px, py = pixel_center(x, y)
+def edge_values(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
+                ox: int = 0x8000, oy: int = 0x8000) -> tuple[int, int, int]:
+    px, py = (x << 16) + ox, (y << 16) + oy
     return (
         edge(v0.sx, v0.sy, v1.sx, v1.sy, px, py),
         edge(v1.sx, v1.sy, v2.sx, v2.sy, px, py),
         edge(v2.sx, v2.sy, v0.sx, v0.sy, px, py),
     )
+
+
+# G6.5 fixed sample positions in Q16.16, matching the RTL rasterizer.
+SAMPLE_OFFSETS4 = (
+    (0x6000, 0x2000), (0xE000, 0x6000),
+    (0x2000, 0xA000), (0xA000, 0xE000),
+)
+SAMPLE_OFFSETS8 = (
+    (0x9000, 0x5000), (0x7000, 0xB000),
+    (0xD000, 0x9000), (0x5000, 0x3000),
+    (0x3000, 0xD000), (0x1000, 0x7000),
+    (0xB000, 0xF000), (0xF000, 0x1000),
+)
+
+
+def averaged_centroid_offset(samples: int, coverage: int) -> tuple[int, int]:
+    """G6.5i averaged centroid offset in Q16.16 (round nearest, ties up)."""
+    offsets = SAMPLE_OFFSETS8 if samples == 8 else SAMPLE_OFFSETS4
+    sx = sy = count = 0
+    for s in range(samples):
+        if (coverage >> s) & 1:
+            sx += offsets[s][0]
+            sy += offsets[s][1]
+            count += 1
+    if count == 0:
+        return 0x8000, 0x8000
+    return (sx + count // 2) // count, (sy + count // 2) // count
+
+
+def select_lowest(mask: int, n: int, samples: int) -> int:
+    sel = 0
+    picked = 0
+    for s in range(samples):
+        if (mask >> s) & 1 and picked < n:
+            sel |= 1 << s
+            picked += 1
+    return sel
+
+
+def lowest_bit(mask: int, samples: int) -> int:
+    for s in range(samples):
+        if (mask >> s) & 1:
+            return s
+    return 0
 
 
 def top_left(ax: int, ay: int, bx: int, by: int) -> bool:
@@ -230,8 +277,9 @@ def edge_inside(e: int, ax: int, ay: int, bx: int, by: int) -> bool:
     return e > 0 or (e == 0 and top_left(ax, ay, bx, by))
 
 
-def covered(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int) -> bool:
-    e0, e1, e2 = edge_values(v0, v1, v2, x, y)
+def covered_at(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
+               ox: int = 0x8000, oy: int = 0x8000) -> bool:
+    e0, e1, e2 = edge_values(v0, v1, v2, x, y, ox, oy)
     positive = (
         edge_inside(e0, v0.sx, v0.sy, v1.sx, v1.sy)
         and edge_inside(e1, v1.sx, v1.sy, v2.sx, v2.sy)
@@ -245,6 +293,22 @@ def covered(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int) -> bool:
         and edge_inside(-e2, v0.sx, v0.sy, v2.sx, v2.sy)
     )
     return negative
+
+
+def covered(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int) -> bool:
+    return covered_at(v0, v1, v2, x, y)
+
+
+def sample_mask(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
+                samples: int) -> int:
+    if samples == 1:
+        return 1 if covered(v0, v1, v2, x, y) else 0
+    offsets = SAMPLE_OFFSETS8 if samples == 8 else SAMPLE_OFFSETS4
+    mask = 0
+    for s in range(samples):
+        if covered_at(v0, v1, v2, x, y, offsets[s][0], offsets[s][1]):
+            mask |= 1 << s
+    return mask
 
 
 # ---------------------------------------------------------------------------
@@ -459,10 +523,11 @@ def quad_mask(
 
 
 def _interpolate(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
-                 modes: tuple[int, int] = (0, 0)
+                 modes: tuple[int, int] = (0, 0),
+                 ox: int = 0x8000, oy: int = 0x8000
                  ) -> tuple[int, int, tuple[int, int, int, int],
                             tuple[int, int, int, int]]:
-    """RTL depth, 1/w and both varying slots at a pixel centre.
+    """RTL depth, 1/w and both varying slots at an anchor offset.
 
     Barycentric weights stay scaled by the signed area, exactly like the
     hardware: E_i are canonicalised to the positive-area direction, then
@@ -470,9 +535,10 @@ def _interpolate(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
     ``N_k/S`` is the perspective-correct attribute and ``S/area`` is 1/w.
     Viewport depth is affine in screen space, so it uses the plain
     area-scaled weights ``E1*d0 + E2*d1 + E0*d2``.  All arithmetic is
-    128-bit two's-complement with truncating division.
+    128-bit two's-complement with truncating division.  ``ox``/``oy`` are
+    Q16.16 offsets from the pixel origin (0x8000,0x8000 = pixel centre).
     """
-    e0, e1, e2 = edge_values(v0, v1, v2, x, y)
+    e0, e1, e2 = edge_values(v0, v1, v2, x, y, ox, oy)
     # The orientation is the sign of the triangle's signed area, which is
     # constant at every point; this also canonicalises helper pixels outside
     # the triangle, where the coverage-based test does not apply.
@@ -561,6 +627,11 @@ class Fragment:
     deriv0y: tuple[int, int, int, int] | None = None
     deriv1: tuple[int, int, int, int] | None = None
     deriv1y: tuple[int, int, int, int] | None = None
+    # G6.5/G6.5i MSAA side record fields.
+    coverage: int | None = None
+    sample_depths: tuple[int, ...] | None = None
+    sample_id: int | None = None
+    full_coverage: int | None = None
 
 
 @dataclass
@@ -587,6 +658,10 @@ def rasterize(
     prim_kind: int = 0,
     point_size: int = 1 << 16,
     line_width: int = 1 << 16,
+    samples: int = 1,
+    centroid: tuple[int, int] = (0, 0),
+    sample_shading: bool = False,
+    shaded_samples: int = 0,
 ) -> RasterResult:
     """Reference fragment scan. Fragments are produced in row-major order.
 
@@ -595,9 +670,14 @@ def rasterize(
     interpolated 1/w (word 5) and four Q8.24 attributes (words 8..11);
     ``interpolate2`` carries a second four-component block (words 12..15).
     ``varying_modes`` selects 0 = perspective, 2 = noperspective per slot.
-    ``derivatives`` appends line 1: ddx0/ddy0/ddx1/ddy1, the Q8.24 forward
-    differences to (x+1, y) and (x, y+1) evaluated at the neighbour pixel
-    centre even when it is not covered (helper invocation).
+    ``derivatives`` appends the derivative line: ddx0/ddy0/ddx1/ddy1, the
+    Q8.24 forward differences of the unqualified interpolation plane to
+    (x+1, y) and (x, y+1) at the fragment anchor (pixel centre, or the
+    selected sample position under sample shading), helper-extrapolated
+    outside the triangle.  ``samples`` selects 1/4/8x MSAA with the fixed
+    patterns; ``centroid`` flags upgrade blocks 0/1 to the G6.5i averaged
+    centroid; ``sample_shading``/``shaded_samples`` select the per-sample
+    record rows.
 
     ``prim_kind`` 1 or 2 selects point/line rasterization: each input triple
     is one point (vertex 0) or one line (vertices 0/1, vertex 2 is the
@@ -607,7 +687,21 @@ def rasterize(
         return RasterResult([], FAULT_BAD_CONFIG)
     if prim_kind not in (0, 1, 2):
         return RasterResult([], FAULT_BAD_CONFIG)
-    if prim_kind != 0 and derivatives:
+    if samples not in (1, 4, 8):
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if prim_kind != 0 and (derivatives or samples != 1):
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if sample_shading and samples not in (4, 8):
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if shaded_samples != 0 and not sample_shading:
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if sample_shading and shaded_samples > samples:
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if derivatives and not interpolate and not interpolate2:
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if centroid[0] and not interpolate:
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if centroid[1] and not interpolate2:
         return RasterResult([], FAULT_BAD_CONFIG)
     if prim_kind == 1 and (point_size < (1 << 16) or
                            point_size > (64 << 16) or
@@ -617,6 +711,23 @@ def rasterize(
                            line_width > (8 << 16) or
                            (line_width & 0xFFF) != 0):
         return RasterResult([], FAULT_BAD_CONFIG)
+
+    def diff(cur, other):
+        return tuple(_sat_s32(o - c) for c, o in zip(cur, other))
+
+    def deriv_fields(x: int, y: int, ox: int, oy: int,
+                     plane_attrs, plane_attrs2):
+        d0 = d0y = d1 = d1y = None
+        if derivatives:
+            right = _interpolate(v0, v1, v2, x + 1, y, varying_modes, ox, oy)
+            below = _interpolate(v0, v1, v2, x, y + 1, varying_modes, ox, oy)
+            if interpolate:
+                d0 = diff(plane_attrs, right[2])
+                d0y = diff(plane_attrs, below[2])
+            if interpolate2:
+                d1 = diff(plane_attrs2, right[3])
+                d1y = diff(plane_attrs2, below[3])
+        return d0, d0y, d1, d1y
 
     fragments: list[Fragment] = []
     for tri_index, (v0, v1, v2) in enumerate(triangles):
@@ -640,7 +751,17 @@ def rasterize(
                     attrs = v0.attrs
                     attrs2 = v0.attrs2
                     interp_invw = v0.invw
-                elif prim_kind == 2:
+                    if len(fragments) >= max_fragments:
+                        return RasterResult(fragments, FAULT_OVERFLOW)
+                    if not interpolate:
+                        attrs = None
+                    if not interpolate2:
+                        attrs2 = None
+                    fragments.append(
+                        Fragment(x, y, depth, tri_index, v0.color, v0.invw,
+                                 interp_invw, attrs, attrs2))
+                    continue
+                if prim_kind == 2:
                     if line_width == (1 << 16):
                         ok, tq = line_diamond(v0, v1, x, y)
                     else:
@@ -650,38 +771,110 @@ def rasterize(
                     depth, interp_invw, attrs, attrs2 = _line_values(
                         v0, v1, tq, varying_modes)
                     invw = v0.invw
-                else:
-                    if not covered(v0, v1, v2, x, y):
-                        continue
-                    depth, invw, attrs, attrs2 = _interpolate(
-                        v0, v1, v2, x, y, varying_modes)
-                    interp_invw = invw if interpolate else None
+                    if len(fragments) >= max_fragments:
+                        return RasterResult(fragments, FAULT_OVERFLOW)
+                    if not interpolate:
+                        attrs = None
+                    if not interpolate2:
+                        attrs2 = None
+                    fragments.append(
+                        Fragment(x, y, depth, tri_index, v0.color, invw,
+                                 interp_invw, attrs, attrs2))
+                    continue
+
+                cov = sample_mask(v0, v1, v2, x, y, samples)
+                if cov == 0:
+                    continue
+
+                if sample_shading:
+                    n_shade = (samples if shaded_samples == 0 or
+                               shaded_samples >= samples else shaded_samples)
+                    sel = select_lowest(cov, n_shade, samples)
+                    first = lowest_bit(sel, samples)
+                    unshaded = cov & ~sel
+                    sample_depths = []
+                    for s in range(8):
+                        if samples == 4 and s >= 4:
+                            off = (0, 0)
+                        else:
+                            off = (SAMPLE_OFFSETS8 if samples == 8
+                                   else SAMPLE_OFFSETS4)[s]
+                        sd, _, _, _ = _interpolate(
+                            v0, v1, v2, x, y, varying_modes,
+                            off[0], off[1])
+                        sample_depths.append(sd)
+                    for s in range(samples):
+                        if (unshaded >> s) & 1:
+                            sample_depths[s] = sample_depths[first]
+                    sample_depths_t = tuple(sample_depths)
+                    for s in range(samples):
+                        if ((sel >> s) & 1) == 0:
+                            continue
+                        off = (SAMPLE_OFFSETS8 if samples == 8
+                               else SAMPLE_OFFSETS4)[s]
+                        depth, invw, plane_attrs, plane_attrs2 = _interpolate(
+                            v0, v1, v2, x, y, varying_modes, off[0], off[1])
+                        # Sample shading overrides centroid with the selected
+                        # sample position.
+                        attrs = plane_attrs if interpolate else None
+                        attrs2 = plane_attrs2 if interpolate2 else None
+                        d0, d0y, d1, d1y = deriv_fields(
+                            x, y, off[0], off[1], plane_attrs, plane_attrs2)
+                        if len(fragments) >= max_fragments:
+                            return RasterResult(fragments, FAULT_OVERFLOW)
+                        cov_write = (1 << s) | (unshaded if s == first else 0)
+                        fragments.append(
+                            Fragment(x, y, depth, tri_index, v0.color,
+                                     v0.invw, invw if interpolate else None,
+                                     attrs, attrs2, d0, d0y, d1, d1y,
+                                     cov_write, sample_depths_t, s, cov))
+                    continue
+
+                # Non-sample-shaded (one fragment per covered pixel).  The
+                # anchor is the pixel centre; centroid blocks switch to the
+                # averaged covered-sample centroid.
+                depth, invw, plane_attrs, plane_attrs2 = _interpolate(
+                    v0, v1, v2, x, y, varying_modes)
+                attrs = plane_attrs
+                attrs2 = plane_attrs2
+                if samples != 1 and (centroid[0] or centroid[1]):
+                    cox, coy = averaged_centroid_offset(samples, cov)
+                    _, _, c_attrs, c_attrs2 = _interpolate(
+                        v0, v1, v2, x, y, varying_modes, cox, coy)
+                    if centroid[0]:
+                        attrs = c_attrs
+                    if centroid[1]:
+                        attrs2 = c_attrs2
+                d0, d0y, d1, d1y = deriv_fields(
+                    x, y, 0x8000, 0x8000, plane_attrs, plane_attrs2)
                 if len(fragments) >= max_fragments:
                     return RasterResult(fragments, FAULT_OVERFLOW)
                 if not interpolate:
                     attrs = None
                 if not interpolate2:
                     attrs2 = None
-                d0 = d0y = d1 = d1y = None
-                if derivatives:
-                    def diff(cur, other):
-                        return tuple(_sat_s32(o - c)
-                                     for c, o in zip(cur, other))
-
-                    right = _interpolate(v0, v1, v2, x + 1, y,
-                                         varying_modes)
-                    below = _interpolate(v0, v1, v2, x, y + 1,
-                                         varying_modes)
-                    if interpolate:
-                        d0 = diff(attrs, right[2])
-                        d0y = diff(attrs, below[2])
-                    if interpolate2:
-                        d1 = diff(attrs2, right[3])
-                        d1y = diff(attrs2, below[3])
-                fragments.append(
-                    Fragment(x, y, depth, tri_index, v0.color, v0.invw,
-                             interp_invw, attrs, attrs2, d0, d0y, d1, d1y)
-                )
+                if samples == 1:
+                    fragments.append(
+                        Fragment(x, y, depth, tri_index, v0.color, v0.invw,
+                                 invw if interpolate else None, attrs,
+                                 attrs2, d0, d0y, d1, d1y))
+                else:
+                    sample_depths = []
+                    for s in range(8):
+                        if samples == 4 and s >= 4:
+                            off = (0, 0)
+                        else:
+                            off = (SAMPLE_OFFSETS8 if samples == 8
+                                   else SAMPLE_OFFSETS4)[s]
+                        sd, _, _, _ = _interpolate(
+                            v0, v1, v2, x, y, varying_modes,
+                            off[0], off[1])
+                        sample_depths.append(sd)
+                    fragments.append(
+                        Fragment(x, y, depth, tri_index, v0.color, v0.invw,
+                                 invw if interpolate else None, attrs,
+                                 attrs2, d0, d0y, d1, d1y, cov,
+                                 tuple(sample_depths), 0, 0))
     return RasterResult(fragments, FAULT_NONE)
 
 
@@ -708,6 +901,22 @@ def fragment_derivative_words(fragment: Fragment) -> list[int]:
     for block in (fragment.deriv0 or zero, fragment.deriv0y or zero,
                   fragment.deriv1 or zero, fragment.deriv1y or zero):
         words.extend(int(v) & _M32 for v in block)
+    return words
+
+
+def fragment_msaa_words(fragment: Fragment, samples: int) -> list[int]:
+    """16 u32 words of the G6.5 MSAA side line (line 1 of a 128-byte record)."""
+    depths = fragment.sample_depths or (0,) * 8
+    words: list[int] = [(fragment.coverage or 0) & _M32]
+    for s in range(8):
+        if s < 4 or samples == 8:
+            words.append(int(depths[s]) & _M32)
+        else:
+            words.append(0)
+    per_sample = fragment.sample_id is not None and fragment.full_coverage
+    words.append((fragment.sample_id or 0) & _M32 if per_sample else 0)
+    words.append((fragment.full_coverage or 0) & _M32 if per_sample else 0)
+    words.extend([0] * 5)
     return words
 
 
@@ -1119,6 +1328,106 @@ class TestDerivatives(unittest.TestCase):
         plain = rasterize([tri], 8, 8, interpolate=True)
         deriv = rasterize([tri], 8, 8, interpolate=True, derivatives=True)
         self.assertEqual(_pixels(plain), _pixels(deriv))
+
+
+class TestMsaACentroidDerivatives(unittest.TestCase):
+    """G6.5i averaged centroid and bounded 4x/8x derivative contract."""
+
+    TRI = (
+        _v(0, 0, invw=0x10000,
+           attrs=(0x300000, 0x500000, 0x700000, 0x900000),
+           attrs2=(0x300000, 0x500000, 0x700000, 0x900000)),
+        _v(8, 0, invw=0x08000,
+           attrs=(0xF00000, 0x100000, 0xB00000, 0xD00000),
+           attrs2=(0xF00000, 0x100000, 0xB00000, 0xD00000)),
+        _v(0, 8, invw=0x04000,
+           attrs=(0xB00000, 0xD00000, 0x300000, 0xF00000),
+           attrs2=(0xB00000, 0xD00000, 0x300000, 0xF00000)),
+    )
+
+    def test_averaged_centroid_rounding_contract(self) -> None:
+        for samples in (4, 8):
+            self.assertEqual(averaged_centroid_offset(samples, (1 << samples) - 1),
+                             (0x8000, 0x8000))
+        # 4x samples 0 (3/8,1/8) + 2 (1/8,5/8): mean (1/4,3/8).
+        self.assertEqual(averaged_centroid_offset(4, 0b0101),
+                         (0x4000, 0x6000))
+        # 4x three samples: sum 0x16000/3 = 0x7555.55 -> rounded 0x7555
+        # with the integer ((sum + count//2) // count) contract.
+        self.assertEqual(averaged_centroid_offset(4, 0b0111),
+                         (0x7555, 0x6000))
+
+    def test_full_coverage_centroid_equals_pixel_centre(self) -> None:
+        for samples in (4, 8):
+            plain = rasterize([self.TRI], 8, 8, interpolate=True,
+                              interpolate2=True, varying_modes=(0, 2),
+                              derivatives=True, samples=samples)
+            cent = rasterize([self.TRI], 8, 8, interpolate=True,
+                             interpolate2=True, varying_modes=(0, 2),
+                             derivatives=True, samples=samples,
+                             centroid=(1, 1))
+            self.assertEqual(plain.fault, FAULT_NONE)
+            self.assertEqual(len(plain.fragments), len(cent.fragments))
+            full = (1 << samples) - 1
+            partial_diffs = 0
+            full_checked = 0
+            for p, c in zip(plain.fragments, cent.fragments):
+                self.assertEqual((p.x, p.y), (c.x, c.y))
+                # Centroid does not alter the derivative plane.
+                self.assertEqual(p.deriv0, c.deriv0)
+                self.assertEqual(p.deriv0y, c.deriv0y)
+                self.assertEqual(p.deriv1, c.deriv1)
+                self.assertEqual(p.deriv1y, c.deriv1y)
+                if p.coverage == full:
+                    full_checked += 1
+                    center = _interpolate(*self.TRI, p.x, p.y, (0, 2))
+                    self.assertEqual(c.attrs, center[2])
+                    self.assertEqual(c.attrs2, center[3])
+                elif p.coverage != 0:
+                    if c.attrs != p.attrs or c.attrs2 != p.attrs2:
+                        partial_diffs += 1
+            self.assertGreater(full_checked, 0)
+            self.assertGreater(partial_diffs, 0)
+
+    def test_sample_shaded_derivative_uses_sample_anchor(self) -> None:
+        samples = 4
+        res = rasterize([self.TRI], 8, 8, interpolate=True,
+                        interpolate2=True, varying_modes=(0, 2),
+                        derivatives=True, samples=samples,
+                        sample_shading=True, shaded_samples=1)
+        self.assertEqual(res.fault, FAULT_NONE)
+        self.assertGreater(len(res.fragments), 0)
+        anchor = SAMPLE_OFFSETS4[0]
+        for f in res.fragments:
+            if f.sample_id != 0:
+                continue
+            base = _interpolate(*self.TRI, f.x, f.y, (0, 2),
+                                anchor[0], anchor[1])
+            right = _interpolate(*self.TRI, f.x + 1, f.y, (0, 2),
+                                 anchor[0], anchor[1])
+            below = _interpolate(*self.TRI, f.x, f.y + 1, (0, 2),
+                                 anchor[0], anchor[1])
+            want0 = tuple(_sat_s32(o - c)
+                          for c, o in zip(base[2], right[2]))
+            want0y = tuple(_sat_s32(o - c)
+                           for c, o in zip(base[2], below[2]))
+            self.assertEqual(f.deriv0, want0)
+            self.assertEqual(f.deriv0y, want0y)
+
+    def test_msaa_bad_config_negative_matrix(self) -> None:
+        # centroid requires its interpolation block.
+        self.assertEqual(rasterize([self.TRI], 8, 8, interpolate=True,
+                                   samples=4, centroid=(0, 1)).fault,
+                         FAULT_BAD_CONFIG)
+        # derivatives require at least one interpolated block.
+        self.assertEqual(rasterize([self.TRI], 8, 8, derivatives=True,
+                                   samples=4).fault, FAULT_BAD_CONFIG)
+        # MSAA requires 1/4/8 and sample shading requires 4x/8x.
+        self.assertEqual(rasterize([self.TRI], 8, 8, samples=2).fault,
+                         FAULT_BAD_CONFIG)
+        self.assertEqual(rasterize([self.TRI], 8, 8, samples=1,
+                                   sample_shading=True).fault,
+                         FAULT_BAD_CONFIG)
 
 
 class TestSharedEdges(unittest.TestCase):

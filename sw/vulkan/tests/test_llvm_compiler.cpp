@@ -1387,12 +1387,28 @@ void test_graphics() {
                   qualify.result.graphics.input_stride == 64,
               "Sample-qualified shader keeps builtin staging layout");
     }
-    aurora::LlvmCompileResult centbad =
+    aurora::LlvmCompileResult centderiv =
         llvm_compile(shader("centroid_deriv_bad.frag.spv"));
-    CHECK(!centbad.result.ok,
-          "derivatives of a centroid input are rejected loudly");
-    CHECK(centbad.result.error.find("centroid-qualified") != std::string::npos,
-          "centroid derivative rejection names the qualifier");
+    CHECK(centderiv.result.ok,
+          ("centroid derivative: " + centderiv.result.error).c_str());
+    if (centderiv.result.ok) {
+        CHECK(centderiv.result.graphics.has_derivatives,
+              "centroid derivative sets the derivative metadata");
+        CHECK(centderiv.result.graphics.centroid_input_locations.size() == 1 &&
+                  centderiv.result.graphics.centroid_input_locations[0] == 0,
+              "centroid metadata retained beside derivatives");
+        CHECK(centderiv.result.graphics.derivative_input_locations.size() == 1 &&
+                  centderiv.result.graphics.derivative_input_locations[0] == 0,
+              "centroid derivative location recorded");
+        CHECK(centderiv.result.graphics.input_stride == 80,
+              "centroid derivative reserves the 32-byte derivative area");
+    }
+    aurora::LlvmCompileResult flatderiv =
+        llvm_compile(shader("msaa_deriv_flat_bad.frag.spv"));
+    CHECK(!flatderiv.result.ok,
+          "derivatives of a flat input are rejected loudly");
+    CHECK(flatderiv.result.error.find("flat-qualified") != std::string::npos,
+          "flat derivative rejection names the qualifier");
     std::printf("  graphics/LLVM: 8 vertex/fragment stages, staging ABI, "
                 "sample builtins, centroid metadata\n");
 }

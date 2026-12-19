@@ -881,21 +881,26 @@ struct RasterJob {
     // G6.2 second varying block and interpolation mode. When `attr2_offset`
     // is non-zero the assembler/rasterizer use the extended 192-byte
     // triangle-record layout. `interp_mode` bit0/bit1 select screen-linear
-    // (noperspective) interpolation for block 0/1; bit2/bit3 select centroid
-    // interpolation for block 0/1 (first covered sample position; sample
-    // shading overrides centroid with the shaded sample position).
+    // (noperspective) interpolation for block 0/1; bit2/bit3 select averaged
+    // centroid interpolation for block 0/1 (round-nearest Q16.16 average of
+    // the covered sample positions; sample shading overrides centroid with
+    // the selected sample position).
     uint32_t attr2_offset = 0;
     uint32_t interp_mode = 0;
-    // G6.2d: request ddx/ddy for both interpolated blocks. The rasterizer
-    // appends line 1 (words 16..31) with ddx0/ddy0/ddx1/ddy1. Fixed-pattern
-    // MSAA uses line 1 for coverage, so `derivatives` with MSAA is rejected.
+    // G6.2d/G6.5i: request ddx/ddy for both interpolated blocks. The
+    // rasterizer appends a derivative line with ddx0/ddy0/ddx1/ddy1. At 1x
+    // it is line 1 (128-byte record); at 4x/8x MSAA it is line 2 after the
+    // MSAA side record (192-byte record).  The derivative uses the unqualified
+    // interpolation plane at the anchor (pixel centre, or selected sample
+    // position under sample shading).
     bool derivatives = false;
 
     // G6.5: fixed-pattern sample count (1, 4 or 8). At 4x/8x the rasterizer
     // writes a 128-byte fragment record: line 0 is the A20 record above and
     // line 1 carries the coverage mask (word 16, 4 or 8 bits) plus the N
-    // 24-bit sample depths (words 17..20 at 4x, words 17..24 at 8x).
-    // Unsupported counts are rejected by the backend.
+    // 24-bit sample depths (words 17..20 at 4x, words 17..24 at 8x).  With
+    // `derivatives` a third 64-byte line carries the derivative block
+    // (192-byte record).  Unsupported counts are rejected by the backend.
     uint32_t samples = 1;
     // G6.5 sample-rate shading (4x/8x only): one fragment record per selected
     // covered sample, with sample-position depth/varyings and the sample
