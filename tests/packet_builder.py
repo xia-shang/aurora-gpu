@@ -20,6 +20,8 @@ PKT_MAX_PAYLOAD_DWORDS = 16
 PKT_NOP = 0
 PKT_DISPATCH = 1
 PKT_DRAW = 2
+PKT_COPY = 3
+PKT_FILL = 4
 PKT_FENCE = 5
 PKT_WAIT = 6
 PKT_TIMESTAMP = 7
@@ -31,7 +33,7 @@ PKT_COND_END = 12
 PKT_WAIT_OTHER = 13
 
 PKT_SUPPORTED_OPCODES = (
-    PKT_NOP, PKT_DISPATCH, PKT_DRAW, PKT_FENCE,
+    PKT_NOP, PKT_DISPATCH, PKT_DRAW, PKT_COPY, PKT_FILL, PKT_FENCE,
     PKT_WAIT, PKT_TIMESTAMP, PKT_WRITE_REG, PKT_QUERY_BEGIN, PKT_QUERY_END,
     PKT_COND_BEGIN, PKT_COND_END, PKT_WAIT_OTHER,
 )
@@ -99,6 +101,14 @@ def dispatch(descriptor_address: int, flags: int = 0) -> list[int]:
 
 def draw(descriptor_address: int, flags: int = 0) -> list[int]:
     return packet(PKT_DRAW, _u64_words(descriptor_address) + [flags])
+
+
+def copy(descriptor_address: int, flags: int = 0) -> list[int]:
+    return packet(PKT_COPY, _u64_words(descriptor_address) + [flags])
+
+
+def fill(descriptor_address: int, flags: int = 0) -> list[int]:
+    return packet(PKT_FILL, _u64_words(descriptor_address) + [flags])
 
 
 def wait_other(sequence: int, flags: int = 0) -> list[int]:

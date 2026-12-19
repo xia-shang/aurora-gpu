@@ -867,7 +867,7 @@ int main(int argc, char **argv) {
   // Check the A1b capability outputs before packet traffic.
   check(dut->io_pktCap_version == 1 && dut->io_pktCap_headerType == 3 &&
             dut->io_pktCap_maxPayloadDwords == 16 &&
-            dut->io_pktCap_opcodeBitmap == 0x3fe7u,
+            dut->io_pktCap_opcodeBitmap == 0x3fffu,
         "packet capability/version/opcode bitmap");
   check(dut->io_pktStats_packets == 0 && dut->io_pktStats_payloadDwords == 0 &&
             dut->io_pktStats_faults == 0,

@@ -1129,9 +1129,11 @@ Exact write/alignment/ring behavior:
   stream bytes/tail, fence and observed CP head at queue completion (A2c test stages complete only the firmware packet queue before reading it). The CP's
   own `CP_PKT_PACKETS`/`CP_PKT_PAYLOAD_DWORDS` counters also advance.
 - Bounded scope: only the three job kinds and packet layouts above; no
-  indirect command buffers, no COPY/FILL, no multi-job chaining in one ring,
-  and each job occupies the queue's ring from offset 0. Host-created packet
-  rings (A1b) and legacy rings remain available unchanged.
+  indirect command buffers, no COPY/FILL in the firmware packet job spec
+  (the CP accepts host-written COPY/FILL packets through the A5b bounded
+  engine), no multi-job chaining in one ring, and each job occupies the
+  queue's ring from offset 0. Host-created packet rings (A1b) and legacy
+  rings remain available unchanged.
 
 ### 4.13 A2c verified boot/update rollback model and evidence
 

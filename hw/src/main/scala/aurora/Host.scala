@@ -590,6 +590,43 @@ object HostRegs {
   val L2_BANK_CONFLICT_CYCLES = 0x1d24 // RO cycles slot action stalled on bank
   val L2_QOS_END = 0x1d28
 
+  // A5b bounded COPY/FILL engine evidence window (0x1e00..0x1e5f), in the
+  // free tail after the extended L2 slice/QoS windows and before the
+  // assembler window at 0x2000. Counters are free-running since block reset;
+  // the last-* rows describe the most recent COPY/FILL command/fault. See
+  // docs/cp-abi.md §9.11 and docs/perf.md §3.15.
+  val COPY_BASE = 0x1e00
+  val COPY_STATUS = 0x1e00              // RO: [0] busy, [1] last done,
+                                        // [2] last fault, [7:4] last ctx,
+                                        // [15:8] last opcode, [23:16] last
+                                        // fault code, [25:24] last fault access
+  val COPY_CMDS = 0x1e04                // RO COPY/FILL commands started
+  val COPY_BYTES_COPIED = 0x1e08        // RO cumulative COPY bytes
+  val COPY_BYTES_FILLED = 0x1e0c        // RO cumulative FILL bytes
+  val COPY_LINE_READS = 0x1e10          // RO cumulative source line reads
+  val COPY_LINE_WRITES = 0x1e14         // RO cumulative destination writes
+  val COPY_FAULTS = 0x1e18              // RO cumulative COPY/FILL faults
+  val COPY_LAST_OP_CTX = 0x1e1c         // RO [7:0] opcode, [11:8] ctx,
+                                        //    [12] fill
+  val COPY_LAST_SIZE = 0x1e20           // RO last command length bytes
+  val COPY_LAST_SRC_LO = 0x1e24         // RO last source address low
+  val COPY_LAST_SRC_HI = 0x1e28         // RO last source address high
+  val COPY_LAST_DST_LO = 0x1e2c         // RO last destination address low
+  val COPY_LAST_DST_HI = 0x1e30         // RO last destination address high
+  val COPY_LAST_PATTERN = 0x1e34        // RO last FILL pattern word
+  val COPY_LAST_MODE = 0x1e38           // RO last FILL byte-mode bit
+  val COPY_LAST_FAULT = 0x1e3c          // RO [7:0] code, [15:8] opcode,
+                                        //    [19:16] ctx, [21:20] access
+  val COPY_LAST_FAULT_ADDR_LO = 0x1e40  // RO fault address low
+  val COPY_LAST_FAULT_ADDR_HI = 0x1e44  // RO fault address high
+  val COPY_LAST_CYCLES = 0x1e48         // RO last command cycles
+  val COPY_LAST_BYTES = 0x1e4c          // RO last command bytes moved
+  val COPY_LAST_LINES_READ = 0x1e50     // RO last command line reads
+  val COPY_LAST_LINES_WRITTEN = 0x1e54  // RO last command line writes
+  val COPY_RESERVED_0 = 0x1e58          // RO zero
+  val COPY_RESERVED_1 = 0x1e5c          // RO zero
+  val COPY_END = 0x1e60
+
   // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
   // window at 0x0180 always addresses context 0; this bank selects any
   // hardware context with CP_CTX_SEL. The context index is a small bit field,

@@ -47,6 +47,15 @@ class TestHostMmioWindows(unittest.TestCase):
             "L2_QOS_READ_PICKS", "L2_QOS_WRITE_PICKS",
             "L2_QOS_ATOMIC_PICKS", "L2_BANK_PARALLEL_CYCLES",
             "L2_BANK_CONFLICT_CYCLES", "L2_QOS_END",
+            "COPY_BASE", "COPY_STATUS", "COPY_CMDS", "COPY_BYTES_COPIED",
+            "COPY_BYTES_FILLED", "COPY_LINE_READS", "COPY_LINE_WRITES",
+            "COPY_FAULTS", "COPY_LAST_OP_CTX", "COPY_LAST_SIZE",
+            "COPY_LAST_SRC_LO", "COPY_LAST_SRC_HI", "COPY_LAST_DST_LO",
+            "COPY_LAST_DST_HI", "COPY_LAST_PATTERN", "COPY_LAST_MODE",
+            "COPY_LAST_FAULT", "COPY_LAST_FAULT_ADDR_LO",
+            "COPY_LAST_FAULT_ADDR_HI", "COPY_LAST_CYCLES", "COPY_LAST_BYTES",
+            "COPY_LAST_LINES_READ", "COPY_LAST_LINES_WRITTEN",
+            "COPY_RESERVED_0", "COPY_RESERVED_1", "COPY_END",
             "ROP_EARLY_Z", "ROP_EZ_COUNT_OUT", "ROP_EZ_TESTED",
             "ROP_EZ_REJECTED", "ROP_EZ_SHADED", "ROP_EZ_CYCLES",
             "ROP_DEPTH_BOUNDS", "ROP_DEPTH_BOUNDS_MIN",
@@ -437,6 +446,31 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["HWCQ_IRQ_STATUS"], 0x1a50)
         self.assertEqual(self.regs["HWCQ_ABORTS"], 0x1a6c)
         self.assertEqual(self.regs["HWCQ_END"], 0x1a80)
+        # A5b bounded COPY/FILL evidence window (0x1e00..0x1e5f) sits after
+        # L2 QoS (0x1d28) and before the assembler window at 0x2000.
+        copy_win = set(self.window("COPY_BASE", "COPY_END"))
+        self.assertEqual(len(copy_win), 0x60)  # 24 32-bit registers
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm),
+                            ("CP packet", cp_pkt),
+                            ("MCU scheduler", mcu_sched),
+                            ("L2 pipe", l2_pipe), ("launch3d", launch3d),
+                            ("CP engine", cp_eng), ("kernel ring", kcmd),
+                            ("A2b", a2b), ("A2c", a2c),
+                            ("shared MMU", sh_mmu), ("A2d", a2d),
+                            ("extended L2 slices", slice_ex),
+                            ("L2 QoS", qos), ("hardware CQ", hwcq)):
+            self.assertFalse(copy_win & block,
+                             f"COPY/FILL window overlaps {name}")
+        self.assertFalse(copy_win & depth_state,
+                         "COPY/FILL window overlaps depth state")
+        self.assertTrue(all(0x1e00 <= a < 0x2000 for a in copy_win))
+        self.assertEqual(self.regs["COPY_BASE"], 0x1E00)
+        self.assertEqual(self.regs["COPY_STATUS"], 0x1E00)
+        self.assertEqual(self.regs["COPY_LAST_FAULT"], 0x1E3C)
+        self.assertEqual(self.regs["COPY_END"], 0x1E60)
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -621,6 +655,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_L2_QOS_READ_PICKS": "L2_QOS_READ_PICKS",
             "REG_L2_QOS_WRITE_PICKS": "L2_QOS_WRITE_PICKS",
             "REG_L2_QOS_ATOMIC_PICKS": "L2_QOS_ATOMIC_PICKS",
+            "REG_COPY_BASE": "COPY_BASE",
+            "REG_COPY_STATUS": "COPY_STATUS",
+            "REG_COPY_CMDS": "COPY_CMDS",
+            "REG_COPY_BYTES_COPIED": "COPY_BYTES_COPIED",
+            "REG_COPY_BYTES_FILLED": "COPY_BYTES_FILLED",
+            "REG_COPY_LINE_READS": "COPY_LINE_READS",
+            "REG_COPY_LINE_WRITES": "COPY_LINE_WRITES",
+            "REG_COPY_FAULTS": "COPY_FAULTS",
+            "REG_COPY_LAST_OP_CTX": "COPY_LAST_OP_CTX",
+            "REG_COPY_LAST_SIZE": "COPY_LAST_SIZE",
+            "REG_COPY_LAST_SRC_LO": "COPY_LAST_SRC_LO",
+            "REG_COPY_LAST_SRC_HI": "COPY_LAST_SRC_HI",
+            "REG_COPY_LAST_DST_LO": "COPY_LAST_DST_LO",
+            "REG_COPY_LAST_DST_HI": "COPY_LAST_DST_HI",
+            "REG_COPY_LAST_PATTERN": "COPY_LAST_PATTERN",
+            "REG_COPY_LAST_MODE": "COPY_LAST_MODE",
+            "REG_COPY_LAST_FAULT": "COPY_LAST_FAULT",
+            "REG_COPY_LAST_FAULT_ADDR_LO": "COPY_LAST_FAULT_ADDR_LO",
+            "REG_COPY_LAST_FAULT_ADDR_HI": "COPY_LAST_FAULT_ADDR_HI",
+            "REG_COPY_LAST_CYCLES": "COPY_LAST_CYCLES",
+            "REG_COPY_LAST_BYTES": "COPY_LAST_BYTES",
+            "REG_COPY_LAST_LINES_READ": "COPY_LAST_LINES_READ",
+            "REG_COPY_LAST_LINES_WRITTEN": "COPY_LAST_LINES_WRITTEN",
+            "REG_COPY_RESERVED_0": "COPY_RESERVED_0",
+            "REG_COPY_RESERVED_1": "COPY_RESERVED_1",
+            "REG_COPY_END": "COPY_END",
             "REG_L2_BANK_PARALLEL_CYCLES": "L2_BANK_PARALLEL_CYCLES",
             "REG_L2_BANK_CONFLICT_CYCLES": "L2_BANK_CONFLICT_CYCLES",
             "REG_L2_PIPE_CFG": "L2_PIPE_CFG",

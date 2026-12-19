@@ -304,7 +304,7 @@ def build_image(path):
     })
 
     # Legacy descriptors/rings.
-    put32(img, BAD_RING + 0, 3)  # reserved COPY opcode faults 0x40
+    put32(img, BAD_RING + 0, 0xEE)  # unknown opcode faults 0x40
     put_dispatch_desc(img, PRE_DESC, CODE, 0, 128, 32)
     put_dispatch_fence_ring(img, PRE_RING, PRE_DESC, 0x704)
     put_queue_desc(img, QDESC_PRE, 2, PRE_RING, 0x100, 0x20, 0x704, 2, 0,

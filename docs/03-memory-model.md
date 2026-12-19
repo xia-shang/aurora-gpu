@@ -62,10 +62,14 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 > translates ring header fetches, descriptor reads and `TIMESTAMP` writes
 > when the active context has `ptEnable=1`; its PTE line reads use a dedicated
 > `mmuMem` master that joins the same merged arbiter and shared L2. Context 0
-> keeps the legacy `ptEnable=0` physical path. The rasterizer/ROP, scanout and
-> future DMA/copy engines remain physical; there is still no shared GPU MMU/TLB
-> hierarchy, ATS/PRI or two-stage translation (`docs/mmu-integration.md` §3.7,
-> `docs/cp-abi.md` §1.2.1/§9.7). **A1d** adds an opt-in shared GPU MMU/TLB
+> keeps the legacy `ptEnable=0` physical path. **A5b** bounded COPY/FILL
+> commands use the same CP memory master and translate each source/
+> destination line through the active context's CP-VM when `ptEnable=1`
+> (`0x5a`/`0x5b` faults), while `ptEnable=0` stays physical. The rasterizer/
+> ROP, scanout and a future independent DMA/copy master remain physical; there
+> is still no shared GPU MMU/TLB hierarchy, ATS/PRI or two-stage translation
+> (`docs/mmu-integration.md` §3.7, `docs/cp-abi.md` §1.2.1/§9.7/§9.11).
+> **A1d** adds an opt-in shared GPU MMU/TLB
 > hierarchy (`AuroraConfig.sharedMmu`/`AURORA_SHARED_MMU=1`) with one
 > ASID/VMID-tagged TLB/PWC/walker for CP and CU engines and cross-engine
 > flush-all/by-ASID/by-VMID draining shootdown; the default build stays
@@ -74,9 +78,9 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 ## 1. Status
 | Area | Current RTL (this revision) | Target |
 |---|---|---|
-| Translation | Sv39 on global LSU accesses and instruction fetch when `useMmu=true` and `MMU_ENABLE=1`; **A1a** per-context Sv39 on CP ring/descriptor/TIMESTAMP when `CP_CTX_PT_ENABLE=1` with `ptEnable=0` physical bypass; shared/constant physical; code VA is 32-bit | 48-bit VA container, 40-bit PA |
+| Translation | Sv39 on global LSU accesses and instruction fetch when `useMmu=true` and `MMU_ENABLE=1`; **A1a** per-context Sv39 on CP ring/descriptor/TIMESTAMP when `CP_CTX_PT_ENABLE=1` with `ptEnable=0` physical bypass; **A5b** CP COPY/FILL line translation through the same CP-VM record with `0x5a`/`0x5b` faults; shared/constant physical; code VA is 32-bit | 48-bit VA container, 40-bit PA |
 | MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master, one MMU port shared by LSU/fetch through a round-robin arbiter; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment + G4.4b fetch). **A1a** adds a private CP-VM 32-entry TLB + 8-entry PWC/walker with PTE reads on the shared L2 (`CP_VM_*` window `0x1600..0x1633`). **A1d** opt-in (`sharedMmu=true`) replaces the per-engine units with one shared 64-entry TLB / 16-entry PWC / walker service shared by CP and all CUs, tagged by ASID(PASID)+VMID and provenance context/engine, with drain-and-broadcast flush-all/by-ASID/by-VMID (`SH_MMU_*` window `0x1880..0x18e7`) | Remaining: ATS/PRI and remote device-TLB invalidation, two-stage translation, MCU aperture unification, hardware A/D; default fast build stays per-engine/cycle-identical |
-| Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; **A1a** gives the CP its own per-context translation unit (§3.7 of `docs/mmu-integration.md`), while rasterizer/ROP and future DMA/copy engines remain physical. G4.5 first increment | Shared system MMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
+| Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; **A1a** gives the CP its own per-context translation unit (§3.7 of `docs/mmu-integration.md`) and **A5b** COPY/FILL uses it for source/destination lines, while rasterizer/ROP and a future independent DMA/copy master remain physical. G4.5 first increment | Shared system MMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | **G3.5 v2 first increment:** 32 KiB **2-way set-associative**, 64 B lines with two 32 B sector-valid bits, exact LRU, four MSHR fill entries (same-line merge + hit-under-miss), 512-bit port, write-through/no-write-allocate, request queue that accepts work during a fill (`AuroraConfig.l1Ways/l1MshrEntries`). The line stays 64 B because the L1/L2 transfer ABI is one 512-bit transaction | 32–64 KiB, 128 B lines/32 B sectors, write-back option, sector-fill MSHRs, tag/data banking |
 | L1I | **G3.5 v2 first increment:** per-CU 32 KiB **2-way set-associative**, 64 B lines (256 sets), exact LRU, four MSHR fill entries with same-line merge and hit-under-miss, a request queue that accepts a fetch during a fill, and PA indexing/tagging (`AuroraConfig.l1iBytes/l1iWays/l1iMshrEntries`). Replies return in request order (`ICacheResp` has no id); the external fill stream stays single-outstanding. A flush drops resident lines and poisons in-flight fills: pre-flush fetches still complete but their lines are not installed. The 64 B line keeps the one-512-bit-transaction L1/L2 ABI | 64+ KiB, 128 B lines, L1I prefetch, a shared L1T for instructions and textures |
@@ -600,8 +604,9 @@ so "host coherent" means "host store invalidates the GPU L2", not a CPU/GPU
 coherent fabric (ACE-Lite/CHI-class or the SoC's native coherent interconnect
 is still G4.3 proper). The GPU L1D/L1I stay non-coherent and write-through;
 the G4.5 device IOMMU translates the MCU aperture, and A1a adds a per-context
-CP-VM translation unit for CP ring/descriptor/TIMESTAMP traffic; rasterizer/
-ROP and future DMA/copy engines remain physical, there is no shared TLB
+CP-VM translation unit for CP ring/descriptor/TIMESTAMP traffic while A5b
+COPY/FILL line traffic uses the same unit; rasterizer/ROP and a future
+independent async DMA/copy master remain physical, there is no shared TLB
 hierarchy, ATS or two-stage translation, there is no UMA/system-memory boot, and no
 acquire/release or litmus-observable weak model. Host reads are not
 announced; host-visible boundaries still flush dirty L2 lines, so a host read

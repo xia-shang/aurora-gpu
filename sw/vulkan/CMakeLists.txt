@@ -1430,6 +1430,17 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A5b bounded hardware COPY/FILL command engine system test: legacy
+  # physical COPY/FILL/zero/boundary commands, packet framing, CP-VM
+  # translated cross-page transfers, alignment/overlap faults and clearFault
+  # recovery, exact destination words and COPY_* evidence window.
+  add_test(NAME copy_ring_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_copy_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(copy_ring_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1c dedicated graphics/compute queue engines + kernel command interface
   # ring system test (real triangle DRAW on graphics engine, real vecadd
   # DISPATCH on compute engine, both submission orders, cross-engine

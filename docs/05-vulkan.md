@@ -684,7 +684,8 @@ CP-VM translation fault reports `0x52`) and `EndQuery` to CP `QUERY_END`
 (`ROP_QUERY_ADDR` / ROP `queryAddr`) and atomically adds its passed count to
 the 64-bit device counter with carry. RefBackend uses its own exact host ROP
 counter and updates the same result slot. CP `QUERY_BEGIN`/`QUERY_END` are
-also available in the packet stream (`CP_PKT_OPCODES` bitmap `0x3fe7`).
+also available in the packet stream (`CP_PKT_OPCODES` bitmap `0x3fff`,
+including `COPY`/`FILL` opcodes 3/4).
 Occlusion queries combined with compute-based geometry staging are counted
 normally because they observe the ordinary draw. Conditional rendering is
 implemented as §5.6; pipeline-statistics queries remain unimplemented.

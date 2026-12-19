@@ -828,7 +828,7 @@ selected context's live conditional state.
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x1640` | `CP_PKT_CAP` | RO | capability/version: `[7:0]` version 1, `[11:8]` header type 3, `[19:12]` max payload dwords 16 (`0x00010301`) |
-| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet opcode bitmap `0x3fe7` (NOP/DISPATCH/DRAW/FENCE/WAIT/TIMESTAMP/WRITE_REG/QUERY_BEGIN/QUERY_END/COND_BEGIN/COND_END/WAIT_OTHER) |
+| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet opcode bitmap `0x3fff` (NOP/DISPATCH/DRAW/COPY/FILL/FENCE/WAIT/TIMESTAMP/WRITE_REG/QUERY_BEGIN/QUERY_END/COND_BEGIN/COND_END/WAIT_OTHER) |
 | `0x1648` | `CP_CTX_RING_MODE` | RW | selected context framing: bit0 0 = legacy ring (reset default), 1 = packet stream |
 | `0x164c` | `CP_PKT_PACKETS` | RO | decoded packet commands (header+payload accepted into decode) |
 | `0x1650` | `CP_PKT_PAYLOAD_DWORDS` | RO | payload dwords consumed by decoded packets |
@@ -1082,6 +1082,44 @@ directed script `tests/run_a2e_hwcq_sim.py` verifies config fault evidence,
 exact 32/64-byte records, IRQ status/line, wipe/reconfig/abort and warm-reset
 clearing with 207,187 RTL cycles (677.52 s direct), five config faults, 89 DMA
 dword writes and one busy-wipe abort; full evidence is recorded in
+[`06-verification.md`](06-verification.md).
+
+### 3.16 A5b bounded COPY/FILL evidence window (`0x1e00..0x1e5f`)
+
+This 24-register window sits in the free tail after L2 QoS (`0x1d28`) and
+before the assembler window at `0x2000`; it is disjoint from the L2 extended
+slice (`0x1b00..0x1cff`), QoS, HWCQ, A2d and all earlier CP/L2/MCU/L1 blocks
+(checked by `tests/test_host_regs.py`). It exposes the bounded synchronous
+COPY/FILL engine integrated into the CP (`CopyEngine.scala`, docs/cp-abi.md
+§5.1/§9.11). All rows are read-only and reset only with the block reset (not
+by `PERF_CTL.clear` or per-context reset):
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1e00` | `COPY_STATUS` | RO | bit0 busy, bit1 last done, bit2 last fault, `[7:4]` last ctx, `[15:8]` last opcode, `[23:16]` most recent fault code, `[25:24]` most recent fault access |
+| `0x1e04` | `COPY_CMDS` | RO | started COPY/FILL commands (passed descriptor/argument validation; zero-length included) |
+| `0x1e08` | `COPY_BYTES_COPIED` | RO | cumulative COPY bytes completed |
+| `0x1e0c` | `COPY_BYTES_FILLED` | RO | cumulative FILL bytes completed |
+| `0x1e10` | `COPY_LINE_READS` | RO | cumulative COPY source line reads |
+| `0x1e14` | `COPY_LINE_WRITES` | RO | cumulative destination line writes |
+| `0x1e18` | `COPY_FAULTS` | RO | cumulative COPY/FILL faults (framing/argument/overlap/CP-VM/timeouts) |
+| `0x1e1c` | `COPY_LAST_OP_CTX` | RO | `[7:0]` last opcode, `[11:8]` last ctx, `[12]` last FILL |
+| `0x1e20` | `COPY_LAST_SIZE` | RO | last started length bytes |
+| `0x1e24`/`0x1e28` | `COPY_LAST_SRC_LO/HI` | RO | last started source address |
+| `0x1e2c`/`0x1e30` | `COPY_LAST_DST_LO/HI` | RO | last started destination address |
+| `0x1e34` | `COPY_LAST_PATTERN` | RO | last started FILL pattern |
+| `0x1e38` | `COPY_LAST_MODE` | RO | last started FILL byte mode |
+| `0x1e3c` | `COPY_LAST_FAULT` | RO | `[7:0]` most recent fault code, `[15:8]` opcode, `[19:16]` ctx, `[21:20]` access |
+| `0x1e40`/`0x1e44` | `COPY_LAST_FAULT_ADDR_LO/HI` | RO | most recent fault evidence address |
+| `0x1e48` | `COPY_LAST_CYCLES` | RO | last started command cycles |
+| `0x1e4c` | `COPY_LAST_BYTES` | RO | last started command bytes completed |
+| `0x1e50`/`0x1e54` | `COPY_LAST_LINES_READ/WRITTEN` | RO | last started command line counters |
+| `0x1e58`/`0x1e5c` | `COPY_RESERVED_0/1` | RO | zero |
+
+Counters are 32-bit free-running diagnostics, not timing-contract inputs.
+Directed evidence lives in the CP bench (`tests/cp/run_copy.sh`), full-RTL
+`tests/run_copy_sim.py` (CTest `copy_ring_rtl`) and Python model
+`tests/test_copy_engine.py`; exact measured cycles are recorded in
 [`06-verification.md`](06-verification.md).
 
 ## 4. Commands

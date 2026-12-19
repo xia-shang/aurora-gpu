@@ -138,6 +138,7 @@ MCU_SOURCES=(
 CP_SOURCES=(
   "${COMMON_SOURCES[@]}"
   "$SCALA/CommandProcessor.scala"
+  "$SCALA/CopyEngine.scala"
   "$SCALA/DrawEngine.scala"
   "$SCALA/MMU.scala"
   "$SCALA/SharedMmu.scala"
