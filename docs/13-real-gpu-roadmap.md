@@ -89,7 +89,7 @@ names the shortcut, the production technique, and the tradeoff.
 | LSU/coalescing | Conservative naturally aligned 4-/8-byte line coalescer (aligned 64-bit global loads/stores are split into two little-endian word transactions and line-coalesced; non-atomic; bounded 64-bit global atomics ADD/EXCH/CAS and shared 64-bit lowering implemented G2.9, while 128-bit vector memory, shared 64-bit atomics and other 64-bit atomic selectors fault/reject); one outstanding request; per-lane fallback | Full coalescer with sector masks, same-word store merge, 1/2/4/8/16-byte lanes, per-warp multiple outstanding requests, MSHRs per sector | One outstanding request and limited lane widths leave most of the memory level parallelism unused. MSHRs and sector masks are where the area and correctness work is |
 | L1 | **G3.5 v2 first increment:** L1D 32 KiB 2-way, 64 B lines with two 32 B sectors, exact LRU, four MSHRs (merge + hit-under-miss), write-through/no-write-allocate, 512-bit transfer; L1I 32 KiB 2-way (256 sets, 64 B lines) with exact LRU, four MSHRs, request queue and hit-under-miss, PA-tagged, single-outstanding fills. The 64 B line is forced by the existing L1/L2 ABI; the LSU still holds one request until its response | 32–64 KiB per SM, 128 B lines with 32 B sectors, write-back option, sector-fill MSHRs, L1I prefetch/shared L1T, tag/data banking, true LSU-side outstanding requests | 64 B-line/single-outstanding L1 turns strided/atomics traffic into a serial queue. Sector fills and LSU-side MSHRs are where the remaining concurrency work is |
 | Shared memory | 32 KiB single-ported 32-bit array, simple barrier; 64/128-bit LDS/STS are split into 32-bit word transactions (no bank parallelism or swizzle) | 32-bank (4 B) SRAM with conflict-free swizzle, 64/128-bit per-lane accesses, broadcast/multicast, named barriers, async-copy landing, bank-conflict counters | A single-ported array serialises every access and makes GEMM/attention kernels impossible to tune. Banking/swizzle constrains the compiler and the load/store layout |
-| L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the default device stream is single-outstanding); opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1) with per-slice tag/data/MSHR/compression/ECC state and per-slice counters (16-slot extended window); opt-in **A3b pipelined multi-outstanding fabric** (`AuroraConfig.l2Pipe`, `AURORA_L2_PIPE=1`) with per-slice pending tables, a 16-entry 4-bit external-id wrapper table, slice-tagged routing and ordering interlocks; opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, even/odd state/data ports) and **FR-FCFS-like external-port scheduler** (`AURORA_L2_QOS=1`/`L2_QOS_CTL`); `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | The serial default still serialises device traffic, and even the A3b option is a bounded per-slice table (2/4 deep, 8-entry arbiters, 16 external ids), not a full memory controller with refresh/DRAM timing or an unbounded reorder network. Single-slice builds remain FIFO at the external port; 128 B lines, sector-fill MSHRs, ECC scrub and cache-policy hints remain open |
+| L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the default device stream is single-outstanding); **G4.2f** adds **ECC scrub-on-read** (corrected read repairs raw codewords in place and queues one bounded full-line `kScrub` writeback ahead of later writes/atomics/flush/coherence, with `L2_SCRUB_*` host control/busy/fault/counters and injected-fault evidence) and validated **global cache-policy hints** (`L2_POLICY_CTL`: default, streaming/evict-first, no-allocate/write-through; reserved encodings rejected loudly with sticky fault/count/last); opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1) with per-slice tag/data/MSHR/compression/ECC state and per-slice counters (16-slot extended window); opt-in **A3b pipelined multi-outstanding fabric** (`AuroraConfig.l2Pipe`, `AURORA_L2_PIPE=1`) with per-slice pending tables, a 16-entry 4-bit external-id wrapper table, slice-tagged routing and ordering interlocks; opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, even/odd state/data ports) and **FR-FCFS-like external-port scheduler** (`AURORA_L2_QOS=1`/`L2_QOS_CTL`); `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | The serial default still serialises device traffic, and even the A3b option is a bounded per-slice table (2/4 deep, 8-entry arbiters, 16 external ids), not a full memory controller with refresh/DRAM timing or an unbounded reorder network. Single-slice builds remain FIFO at the external port; 128 B lines, sector-fill MSHRs, per-request/in-instruction policy sideband, and a full memory controller remain open |
 | Clocks/area | Single clock, no synthesis target, abstract memory latency | Synthesis/FPGA trial, clock-domain plan, power domains, area/timing budget per block, latency/throughput targets from the model | Without an implementation target, "real GPU" is unverifiable. Synthesis is a schedule risk but cannot be skipped forever |
 
 ### 2.3 Memory, UMA and IOMMU
@@ -1210,11 +1210,28 @@ g3_dual_mem 297, l2_bench 2,044 grid cycles at latency 16, unit 1,064 cycles).
 Evidence and exact measured numbers (1/2/4/8/16 unit matrix, randomized
 reference-model mix, banked overlap, row-locality A/B 50 vs 22 cycles at
 8 slices with 1 KiB row penalty 16, 16-slice pipelined full-model on/off and
-`l2_pipe_bench`, build costs) are in docs/06 §9 and docs/20 §4.3. Remaining
+`l2_pipe_bench`, build costs) are in docs/06 §9 and docs/20 §4.3. **G4.2f increment (ECC scrub-on-read + bounded cache-policy hints).**
+A corrected read hit now repairs the stored SECDED raw-sector codewords and
+queues a bounded full-line scrub writeback (`kScrub`) through the same FIFO
+external queue, clearing dirty state only because the full corrected merged
+line is committed; ordering with later writes/evictions/atomics/flush and
+host coherence is preserved, double-bit errors still drop the line with no
+scrub, and injected scrub faults latch sticky `L2_SCRUB_STATUS.bit2` /
+`L2_SCRUB_FAULTS` while keeping the repaired array copy. `L2_POLICY_CTL`
+selects default (`0`), streaming/evict-first (`1`) or no-allocate/write-through
+(`2`) globally; unsupported `3`/reserved writes are rejected loudly with
+sticky fault/count/last-word evidence. Evidence: `tests/l2/run.sh --policy
+--scrub --scrub-random` (default baseline 1,064 cycles unchanged; extended
+directed + 24-round randomized injections across words/sectors; policy A/B
+shows default line-0 reread hit vs evict-first miss and two no-allocate bypass
+fills with zero MSHR allocation; scrub schedules/completes/faults and full
+64-byte dirty-line writeback; fault-injected scrub; flush/atomic/eviction
+coherence) plus MMIO validation script `tests/run_l2_policy_sim.py`; docs/06
+§9 has exact evidence/counts. Remaining
 G4.2 gaps: single-slice builds stay FIFO at the external port, the scheduler
 has no refresh/DRAM-bank timing or request QoS sideband, 128 B lines/write-back
-sectors, sector-fill MSHRs, ECC scrub-on-read, cache-policy hints, compressed
-backing store/MESI, and fabric-level coherence.
+sectors, sector-fill MSHRs, per-request/in-instruction policy sideband,
+compressed backing store/MESI, and fabric-level coherence.
 
 **A3b status (pipelined multi-slice L2/fabric, opt-in).** `AuroraConfig.l2Pipe`
 (default false; `AURORA_L2_PIPE=1`, `AURORA_L2_PIPE_DEPTH=2|4`) adds bounded

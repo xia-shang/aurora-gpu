@@ -114,6 +114,11 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
     core.io.eccInject.double := io.eccInject.double
     core.io.eccInject.addr := io.eccInject.addr
     core.io.eccInject.bit := io.eccInject.bit
+    // G4.2f policy/scrub controls apply to every slice (one global policy).
+    core.io.policy := io.policy
+    core.io.scrubEnable := io.scrubEnable
+    core.io.scrubFaultInject := io.scrubFaultInject
+    core.io.scrubClearFault := io.scrubClearFault
   }
   io.in.req.ready := !flushGate &&
     VecInit(cores.map(_.io.in.req.ready))(reqSlice)
@@ -417,6 +422,15 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
   io.stats.compDecompressions := sumField(_.compDecompressions)
   io.stats.compAvoidedWrites := sumField(_.compAvoidedWrites)
   io.stats.compAvoidedReads := sumField(_.compAvoidedReads)
+  io.stats.policyEvictFirst := sumField(_.policyEvictFirst)
+  io.stats.policyBypass := sumField(_.policyBypass)
+  io.stats.eccScrubsScheduled := sumField(_.eccScrubsScheduled)
+  io.stats.eccScrubsCompleted := sumField(_.eccScrubsCompleted)
+  io.stats.eccScrubArrayRepairs := sumField(_.eccScrubArrayRepairs)
+  io.stats.eccScrubFaults := sumField(_.eccScrubFaults)
+  io.stats.eccScrubPending := sumField(_.eccScrubPending)
+  io.stats.eccScrubFault := Cat(0.U(31.W),
+    cores.map(_.io.stats.eccScrubFault(0)).reduce(_ || _))
   io.stats.cohWrites := sumField(_.cohWrites)
   io.stats.cohHits := sumField(_.cohHits)
   io.stats.cohWritebacks := sumField(_.cohWritebacks)

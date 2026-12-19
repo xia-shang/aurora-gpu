@@ -65,8 +65,11 @@ saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
   bounded hardware COPY/FILL command engine with CP/CP-VM line translation;
   opt-in shared GPU MMU/TLB/PWC hierarchy with cross-engine shootdown; L1D/L1I
   v2 32 KiB 2-way sectored caches with MSHRs; L2 1/2/4/8/16 hashed slices, ECC
-  and zero/constant compression, opt-in pipelined multi-outstanding fabric,
-  banked slice storage and bounded FR-FCFS-like external scheduler; UMA/DRAM
+  and zero/constant compression, ECC scrub-on-read with bounded scrub
+  writeback/fault evidence and bounded cache-policy hints (streaming/
+  evict-first, no-allocate/write-through; invalid encodings reject loudly),
+  opt-in pipelined multi-outstanding fabric, banked slice storage and bounded
+  FR-FCFS-like external scheduler; UMA/DRAM
   SoC path; opt-in 2-CU wide cluster model and queued gem5 timing v3
   (calibration predates the newest features).
 
@@ -176,8 +179,8 @@ owning workstream lands.
 ### P1 — Memory and SM foundations (critical path)
 
 - W1: RF/4-scheduler/collector, LSU v2/MSHR, L1 v2.
-- W2: L2 compression/slices/controller (32 B sectors + SECDED ECC landed);
-  shared MMU/PASID; UMA.
+- W2: L2 compression/slices/controller (32 B sectors + SECDED ECC + G4.2f
+  scrub-on-read and bounded cache-policy hints landed); shared MMU/PASID; UMA.
 - Gate: compute/graphics regression on RTL, litmus on gem5+RTL, timing model
   direction check; no host-only shortcuts.
 
@@ -259,12 +262,13 @@ Safe parallel bundles:
   scale (4 CUs × 4 schedulers × 16 warps, per-SIMD32 datapaths, scalar/SGPR
   split, RF banking/export, 4 TMUs/SM, wave64 compute-only) remains future
   work. Memory/front-end foundations landed incrementally: L1D/L1I v2,
-  L2 1/2/4/8/16 hashed slices with pipelined/banked/QoS opt-ins, shared GPU
+  L2 1/2/4/8/16 hashed slices with pipelined/banked/QoS opt-ins, ECC
+  scrub-on-read and bounded global cache-policy hints, shared GPU
   MMU/TLB/PWC opt-in, multi-ring CP/contexts, firmware scheduler/time-slice/
   doorbell, verified boot/rollback model, persistence/completion records and
   UMA; full hardware persistence/NVM, DMA completion ring, full memory
-  controller, cache-policy hints, 128 B lines/write-back and true overlap
-  remain open.
+  controller, per-request policy sideband, 128 B lines/write-back and true
+  overlap remain open.
 - Tensor/MMA/cooperative-matrix/LLM paths exist only as legacy/unmaintained
   regression assets; they are out of scope and not extended.
 

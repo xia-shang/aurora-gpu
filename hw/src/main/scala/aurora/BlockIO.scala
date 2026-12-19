@@ -53,6 +53,17 @@ class L2IO(c: AuroraConfig) extends Bundle {
   val eccClearFault = Input(Bool())
   /** A3b external-port FR-FCFS-like scheduler enable (host `L2_QOS_CTL`). */
   val qosEnable = Input(Bool())
+  /** G4.2f cache-policy hints (validated host `L2_POLICY_CTL` [1:0]):
+    * 0 = default write-back/allocate-on-read, 1 = streaming/evict-first,
+    * 2 = no-allocate/write-through. Reserved value 3 is rejected by the host
+    * validation block and never reaches the cache. */
+  val policy = Input(UInt(2.W))
+  /** G4.2f ECC scrub-on-read enable (host `L2_SCRUB_CTL` bit0, reset 1). */
+  val scrubEnable = Input(Bool())
+  /** G4.2f test/integration fault indication for the next scrub writeback. */
+  val scrubFaultInject = Input(Bool())
+  /** Clear the sticky scrub-fault latch (host `L2_SCRUB_CTL` bit1). */
+  val scrubClearFault = Input(Bool())
   /** Cycle-accurate counters for the perf window (docs/perf.md). */
   val stats = Output(new L2Stats)
 }
@@ -139,6 +150,15 @@ class L2Stats extends Bundle {
   val qosAgePicks = UInt(32.W)
   val bankParallelCycles = UInt(32.W)
   val bankConflictCycles = UInt(32.W)
+  // G4.2f cache-policy hints and ECC scrub-on-read evidence.
+  val policyEvictFirst = UInt(32.W)
+  val policyBypass = UInt(32.W)
+  val eccScrubsScheduled = UInt(32.W)
+  val eccScrubsCompleted = UInt(32.W)
+  val eccScrubArrayRepairs = UInt(32.W)
+  val eccScrubFaults = UInt(32.W)
+  val eccScrubPending = UInt(32.W)
+  val eccScrubFault = UInt(32.W)
 }
 
 /** Named IO of the [[GpuMcu]] firmware/front-end processor. */

@@ -171,9 +171,9 @@ Result on the measured revision:
 
 | Block | Ports | Top instances | Extra ports kept by the standalone block | Monolithic table |
 |---|---|---|---|---|
-| `L2` | 239 | 1 | — | match |
+| `L2` | 251 | 1 | — | match |
 | `GpuMcu` | 215 | 1 | — | match |
-| `CP` (`CommandProcessor`) | 362 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 384 | 1 | — | match |
 | `ROP` | 105 | 1 | — | match |
 | `CU` (`ComputeUnit`, fast) | 173 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`) | 169 | 2 | — | pass |
@@ -431,7 +431,7 @@ output is 25.9 MB / 326 037 lines → 419 KB / 5 497 lines. With
 per slice, or two per slice when `AURORA_L2_BANKED=1` splits the set state
 into even/odd banks; the per-slice set count is `SETS / slices` and the port
 contract above is unchanged. The per-slice L2 counter vectors widened to 16
-slots (the L2 block now has 239 ports in the default build) and the top
+slots (the L2 block now has 251 ports in the default build: 239 before G4.2f plus policy/scrub control inputs and the 8 new stats outputs) and the top
 connects the extra ports; the ABI check passes for the default and 16-slice
 pipelined/banked/QoS builds. Measured elaboration/build cost for the opt-in
 16-slice pipelined+banked+QoS model (`AURORA_L2_SLICES=16 AURORA_L2_PIPE=1

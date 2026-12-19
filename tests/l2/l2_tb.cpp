@@ -233,6 +233,12 @@ static uint64_t eccInjectAddr = 0;
 static uint32_t eccInjectBit = 0;
 static bool eccClearPulse = false;
 static bool qosEnable = false;
+// G4.2f cache-policy and scrub controls (testbench drives the L2 inputs
+// directly; the integrated host validation is checked separately).
+static uint32_t l2Policy = 0;
+static bool scrubEnable = false;
+static bool scrubFaultInject = false;
+static bool scrubClearPulse = false;
 
 static void driveInputs() {
   dut->io_perfClear = perfClearPulse ? 1 : 0;
@@ -246,6 +252,10 @@ static void driveInputs() {
   dut->io_eccInject_bit = eccInjectBit;
   dut->io_eccClearFault = eccClearPulse ? 1 : 0;
   dut->io_qosEnable = qosEnable ? 1 : 0;
+  dut->io_policy = l2Policy;
+  dut->io_scrubEnable = scrubEnable ? 1 : 0;
+  dut->io_scrubFaultInject = scrubFaultInject ? 1 : 0;
+  dut->io_scrubClearFault = scrubClearPulse ? 1 : 0;
 
   dut->io_in_req_valid = inQ.empty() ? 0 : 1;
   if (!inQ.empty()) {
@@ -330,6 +340,7 @@ static void step() {
   invPulse = false;
   eccClearPulse = false;
   perfClearPulse = false;
+  scrubClearPulse = false;
 }
 
 static void resetDut() {
@@ -366,6 +377,17 @@ static int orderIndex(uint32_t id) {
   for (size_t i = 0; i < respOrder.size(); i++)
     if (respOrder[i] == id) return (int)i;
   return -1;
+}
+
+// Wait for every queued ECC scrub writeback to complete (bounded; returns
+// false on timeout so a stuck scrub fails the check loudly).
+static bool waitScrubIdle(int maxCycles = 40000) {
+  const uint64_t start = cycles;
+  while (cycles - start < (uint64_t)maxCycles) {
+    if (dut->io_stats_eccScrubPending == 0) return true;
+    step();
+  }
+  return false;
 }
 
 static void doFlush() {
@@ -420,9 +442,18 @@ static bool cohWriteLine(uint64_t addr,
 int main(int argc, char **argv) {
   bool forceA3b = false;
   bool runRandom = false;
+  bool runPolicy = false;
+  bool runScrub = false;
+  bool runScrubRandom = false;
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--a3b") == 0) forceA3b = true;
     if (std::strcmp(argv[i], "--random") == 0) runRandom = true;
+    if (std::strcmp(argv[i], "--policy") == 0) runPolicy = true;
+    if (std::strcmp(argv[i], "--scrub") == 0) runScrub = true;
+    if (std::strcmp(argv[i], "--scrub-random") == 0) {
+      runScrub = true;
+      runScrubRandom = true;
+    }
   }
   if (const char *rp = std::getenv("L2_TB_ROW_PENALTY")) {
     memRowPenalty = std::max(0, std::atoi(rp));
@@ -442,6 +473,14 @@ int main(int argc, char **argv) {
   check(dut->io_stats_eccCorrected == 0 && dut->io_stats_eccUncorrected == 0 &&
         dut->io_stats_eccFault == 0,
         "ECC/sector fault counters start clear");
+  check(dut->io_stats_policyEvictFirst == 0 && dut->io_stats_policyBypass == 0 &&
+        dut->io_stats_eccScrubsScheduled == 0 &&
+        dut->io_stats_eccScrubsCompleted == 0 &&
+        dut->io_stats_eccScrubArrayRepairs == 0 &&
+        dut->io_stats_eccScrubFaults == 0 &&
+        dut->io_stats_eccScrubPending == 0 &&
+        dut->io_stats_eccScrubFault == 0,
+        "G4.2f policy/scrub counters start clear");
   const uint32_t nSlices = dut->io_stats_slices;
   check(nSlices == 1 || nSlices == 2 || nSlices == 4 ||
         nSlices == 8 || nSlices == 16,
@@ -992,7 +1031,10 @@ int main(int argc, char **argv) {
       "max_out=%u busy=%u resp_cyc=%u resp_n=%u conflict=%u depth_stall=%u\n",
       nSlices, pipe ? 1u : 0u, pipeDepth, burstN,
       (unsigned long long)burstCycles, pMax, pBusy, pResp, pCount,
-      dut->io_stats_conflictStalls, dut->io_stats_depthStalls);
+      dut->io_stats_conflictStalls, dut->io_stats_depthStalls,
+      dut->io_stats_policyEvictFirst, dut->io_stats_policyBypass,
+      dut->io_stats_eccScrubsScheduled, dut->io_stats_eccScrubsCompleted,
+      dut->io_stats_eccScrubArrayRepairs, dut->io_stats_eccScrubFaults);
   if (pipe) {
     // The wrapper external-id table has 16 unique 4-bit ids, so total
     // in-flight external transactions are bounded by min(slices*depth, 16).
@@ -1347,6 +1389,457 @@ int main(int argc, char **argv) {
           "randomized read/write/atomic mix matches the reference model");
   }
 
+
+  // ---- G4.2f cache-policy hints (opt-in --policy) ----------------------
+  // Default behavior is untouched; these phases drive the real policy input
+  // and prove measurable allocation/eviction changes against the default.
+  if (runPolicy) {
+    waitScrubIdle();
+    invPulse = true; step(); invPulse = false; idle(8);
+    {
+      // No-allocate/write-through: repeated reads always bypass, never
+      // allocate an MSHR/tag/data line and never evict.
+      newPhase();
+      const uint64_t NP = 0x90000ull;  // set 0, unique high tag
+      initLine(NP, 0x1100);
+      l2Policy = 2; step();
+      const uint32_t hits0 = dut->io_stats_readHits;
+      const uint32_t misses0 = dut->io_stats_readMisses;
+      const uint32_t mshr0 = dut->io_stats_mshrAllocs;
+      const uint32_t evict0 = dut->io_stats_evictions;
+      const uint32_t bypass0 = dut->io_stats_policyBypass;
+      const uint32_t rid1 = sendRead(NP + 4);
+      check(waitFor({rid1}), "policy: no-allocate cold read completes");
+      check(resp[rid1].got && resp[rid1].data[1] == 0x1101u,
+            "policy: no-allocate returns the backing line");
+      const uint32_t rid2 = sendRead(NP + 4);
+      check(waitFor({rid2}), "policy: no-allocate repeat read completes");
+      check(resp[rid2].got && resp[rid2].data[1] == 0x1101u,
+            "policy: no-allocate repeat read data matches");
+      check(dut->io_stats_policyBypass == bypass0 + 2,
+            "policy: two no-allocate reads counted as bypass fills");
+      check(dut->io_stats_mshrAllocs == mshr0,
+            "policy: no-allocate installs no MSHR entry");
+      check(dut->io_stats_readHits == hits0,
+            "policy: no-allocate repeated read is still a miss");
+      check(dut->io_stats_readMisses == misses0 + 2,
+            "policy: no-allocate misses increase for every read");
+      check(dut->io_stats_evictions == evict0,
+            "policy: no-allocate evicts nothing");
+      l2Policy = 0; step();
+      // A line already resident from default mode still hits when the
+      // global policy switches to no-allocate (policy affects allocations,
+      // not the hits on lines already present).
+      newPhase();
+      const uint64_t NPW = 0x90040ull;
+      initLine(NPW, 0x1200);
+      const uint32_t wr = sendRead(NPW + 4);
+      check(waitFor({wr}), "policy: default warm line cached");
+      l2Policy = 2; step();
+      const uint32_t hits1 = dut->io_stats_readHits;
+      const uint32_t bypass1 = dut->io_stats_policyBypass;
+      const uint32_t rr = sendRead(NPW + 4);
+      check(waitFor({rr}), "policy: resident line read completes under no-allocate");
+      check(resp[rr].data[1] == 0x1201u && dut->io_stats_readHits == hits1 + 1 &&
+            dut->io_stats_policyBypass == bypass1,
+            "policy: resident line hits without a bypass fill");
+      l2Policy = 0; step();
+    }
+    {
+      // Streaming/evict-first A/B on two distinct 4-way sets: fill four
+      // ways, touch line 0, then fill a fifth line. Default LRU keeps line 0
+      // (evicts line 1); evict-first leaves line 0 as the victim.
+      auto runEvict = [&](uint64_t base, uint32_t pol, bool wantMiss0,
+                          bool &miss0, uint32_t &efDelta) -> bool {
+        waitScrubIdle();
+        invPulse = true; step(); invPulse = false; idle(8);
+        newPhase();
+        l2Policy = pol; step();
+        bool ok = true;
+        for (int k = 0; k < 5; k++)
+          initLine(base + (uint64_t)k * 0x1000ull, 0x2000u + (uint32_t)k * 0x100u);
+        std::vector<uint32_t> ids;
+        for (int k = 0; k < 4; k++)
+          ids.push_back(sendRead(base + (uint64_t)k * 0x1000ull + 4));
+        if (!waitFor(ids)) ok = false;
+        for (int k = 0; k < 4; k++) {
+          const uint32_t want = 0x2000u + (uint32_t)k * 0x100u + 1u;
+          if (!resp[ids[k]].got || resp[ids[k]].data[1] != want) ok = false;
+        }
+        const uint32_t hitId = sendRead(base + 4);
+        if (!waitFor({hitId}) || resp[hitId].data[1] != 0x2001u) ok = false;
+        const uint32_t ef0 = dut->io_stats_policyEvictFirst;
+        const uint32_t fill5 = sendRead(base + 4ull * 0x1000ull + 4);
+        if (!waitFor({fill5}) || resp[fill5].data[1] != 0x2401u) ok = false;
+        const uint32_t missBefore = dut->io_stats_readMisses;
+        const uint32_t hitBefore = dut->io_stats_readHits;
+        const uint32_t reread = sendRead(base + 4);
+        if (!waitFor({reread})) ok = false;
+        if (!resp[reread].got || resp[reread].data[1] != 0x2001u) ok = false;
+        miss0 = (dut->io_stats_readMisses == missBefore + 1) &&
+                (dut->io_stats_readHits == hitBefore);
+        if (miss0 != wantMiss0) ok = false;
+        efDelta = dut->io_stats_policyEvictFirst - ef0;
+        l2Policy = 0; step();
+        return ok;
+      };
+      bool missDef = true, missEf = false;
+      uint32_t efDef = 0, efEf = 0;
+      check(runEvict(0xD80ull, 0, false, missDef, efDef),
+            "policy: default LRU keeps the touched line (hit after 5th fill)");
+      check(!missDef, "policy: default 4-way LRU line-0 reread is a hit");
+      check(runEvict(0xDC0ull, 1, true, missEf, efEf),
+            "policy: evict-first evicts the touched line first");
+      check(missEf, "policy: evict-first makes line-0 reread miss");
+      check(efEf > 0, "policy: evict-first events counted");
+      std::printf("policy: evict-first(default miss=%d ef miss=%d ef_events=%u)\n",
+                  missDef ? 1 : 0, missEf ? 1 : 0, efEf);
+      l2Policy = 0; step();
+    }
+  }
+
+  // ---- G4.2f ECC scrub-on-read (opt-in --scrub / --scrub-random) -------
+  if (runScrub) {
+    waitScrubIdle();
+    invPulse = true; step(); invPulse = false; idle(8);
+    {
+      // Stored fault persistence without scrub, array repair + backing
+      // writeback with scrub, no repeated correction after repair.
+      newPhase();
+      const uint64_t SC = 0xA00ull;  // set 40
+      initLine(SC, 0x3300);
+      const auto orig = lineOf(SC);
+      scrubEnable = false; l2Policy = 0; step();
+      const uint32_t warm = sendRead(SC);
+      check(waitFor({warm}), "scrub: line warmed with scrub disabled");
+      eccInjectValid = true; eccInjectDouble = false; eccInjectAddr = SC;
+      eccInjectBit = 5 * 32 + 17;  // word 5, data bit 17
+      const uint32_t ce0 = dut->io_stats_eccCorrected;
+      const uint32_t sc0 = dut->io_stats_eccScrubsScheduled;
+      const uint32_t inj = sendRead(SC);
+      check(waitFor({inj}), "scrub: injected single-bit read completes");
+      check(resp[inj].data == orig, "scrub: injected read returns corrected data");
+      check(dut->io_stats_eccCorrected == ce0 + 1,
+            "scrub: injection corrected once");
+      check(dut->io_stats_eccScrubsScheduled == sc0,
+            "scrub: scrub disabled schedules no writeback");
+      eccInjectValid = false;
+      const uint32_t ce1 = dut->io_stats_eccCorrected;
+      const uint32_t rep = sendRead(SC);
+      check(waitFor({rep}), "scrub: repeat read of persisted fault completes");
+      check(resp[rep].data == orig &&
+            dut->io_stats_eccCorrected == ce1 + 1,
+            "scrub: disabled scrub repeats the stored correction");
+      // Make the backing-store copy visibly stale before the scrub read.
+      std::array<uint32_t, 16> stale{};
+      for (int i = 0; i < 16; i++) stale[i] = 0xdead0000u + (uint32_t)i;
+      mem[SC & ~63ull] = stale;
+      scrubEnable = true; step();
+      const uint32_t sched1 = dut->io_stats_eccScrubsScheduled;
+      const uint32_t comp1 = dut->io_stats_eccScrubsCompleted;
+      const uint32_t rep1 = dut->io_stats_eccScrubArrayRepairs;
+      const uint32_t ce2 = dut->io_stats_eccCorrected;
+      const uint32_t scb = sendRead(SC);
+      check(waitFor({scb}), "scrub: corrected read with scrub enabled completes");
+      check(resp[scb].data == orig &&
+            dut->io_stats_eccCorrected == ce2 + 1,
+            "scrub: corrected data returned before scrub completes");
+      check(dut->io_stats_eccScrubsScheduled == sched1 + 1,
+            "scrub: single-bit read schedules exactly one scrub");
+      check(dut->io_stats_eccScrubArrayRepairs == rep1 + 1,
+            "scrub: array codeword repair counted");
+      check(waitScrubIdle(), "scrub: bounded scrub completion observed");
+      check(dut->io_stats_eccScrubsCompleted == comp1 + 1,
+            "scrub: completion counter advances");
+      check(lineOf(SC) == orig,
+            "scrub: corrected full line written to backing memory");
+      const uint32_t ce3 = dut->io_stats_eccCorrected;
+      const uint32_t post = sendRead(SC);
+      check(waitFor({post}), "scrub: post-scrub read completes");
+      check(resp[post].data == orig &&
+            dut->io_stats_eccCorrected == ce3,
+            "scrub: no repeated correction after array repair");
+      check(lineOf(SC) == orig, "scrub: backing line stays corrected");
+    }
+    {
+      // Dirty line: partial store dirties sector 0, injected single-bit
+      // error in sector 1 is corrected, scrub writes the full corrected line
+      // (all 64 bytes) and clears dirty so flush has nothing left to write.
+      newPhase();
+      const uint64_t SD = 0xA40ull;  // set 41
+      initLine(SD, 0x3400);
+      const auto orig = lineOf(SD);
+      const uint32_t warm = sendRead(SD);
+      check(waitFor({warm}), "scrub-dirty: line cached");
+      std::array<uint32_t, 16> part{};
+      part[0] = 0x12345678u;
+      const uint32_t pw = sendWrite(SD, part, 0xfull);
+      check(waitFor({pw}), "scrub-dirty: sector-0 store completes");
+      auto wantLine = orig;
+      wantLine[0] = 0x12345678u;
+      eccInjectValid = true; eccInjectDouble = false; eccInjectAddr = SD;
+      eccInjectBit = 9 * 32 + 7;  // word 9 (sector 1), data bit 7
+      const uint32_t mb0 = dut->io_stats_memWriteBytes;
+      const uint32_t rdid = sendRead(SD);
+      check(waitFor({rdid}), "scrub-dirty: corrected read completes");
+      check(resp[rdid].data == wantLine,
+            "scrub-dirty: corrected read merges dirty and corrected sectors");
+      eccInjectValid = false;
+      check(waitScrubIdle(), "scrub-dirty: scrub writeback completes");
+      check(dut->io_stats_memWriteBytes == mb0 + 64,
+            "scrub-dirty: scrub writes the full 64-byte corrected line");
+      check(lineOf(SD) == wantLine,
+            "scrub-dirty: backing has both dirty and corrected sectors");
+      const uint32_t mbAfter = dut->io_stats_memWriteBytes;
+      doFlush();
+      check(dut->io_stats_memWriteBytes == mbAfter,
+            "scrub-dirty: flush finds the scrubbed line clean");
+    }
+    {
+      // Concurrent later write must not be clobbered by the older scrub
+      // writeback (FIFO memory-transaction order).
+      newPhase();
+      const uint64_t SW = 0xA80ull;  // set 42
+      initLine(SW, 0x3500);
+      const uint32_t warm = sendRead(SW);
+      check(waitFor({warm}), "scrub-write: line cached");
+      eccInjectValid = true; eccInjectDouble = false; eccInjectAddr = SW;
+      eccInjectBit = 1 * 32 + 4;
+      std::array<uint32_t, 16> nline{};
+      for (int i = 0; i < 16; i++) nline[i] = 0x51510000u + (uint32_t)i;
+      const uint32_t rd = sendRead(SW);
+      const uint32_t wr = sendWrite(SW, nline, ~0ull);
+      check(waitFor({rd, wr}), "scrub-write: corrected read and write complete");
+      eccInjectValid = false;
+      check(resp[rd].data[0] == 0x3500u,
+            "scrub-write: corrected read saw the old line");
+      check(waitScrubIdle(), "scrub-write: scrub completes");
+      doFlush();
+      check(lineOf(SW) == nline,
+            "scrub-write: later write survives the older scrub writeback");
+    }
+    {
+      // Atomic after corrected read observes the corrected backing word
+      // (scrub is ordered before the uncached RMW in the memory queue).
+      newPhase();
+      const uint64_t SA = 0xAC0ull;  // set 43
+      initLine(SA, 0x3600);
+      const uint32_t warm = sendRead(SA);
+      check(waitFor({warm}), "scrub-atomic: line cached");
+      eccInjectValid = true; eccInjectDouble = false; eccInjectAddr = SA;
+      eccInjectBit = 3 * 32 + 10;  // word 3, data bit 10
+      const uint32_t rd = sendRead(SA);
+      check(waitFor({rd}), "scrub-atomic: corrected read completes");
+      eccInjectValid = false;
+      check(resp[rd].data[3] == 0x3603u,
+            "scrub-atomic: corrected word returned");
+      const uint32_t at = sendAtomic(SA + 12, 0 /*ADD*/, 7);
+      check(waitFor({at}), "scrub-atomic: atomic RMW completes");
+      check(waitScrubIdle(), "scrub-atomic: scrub completes");
+      check(resp[at].got && resp[at].data[0] == 0x3603u,
+            "scrub-atomic: RMW sees the corrected old word");
+      check(wordOf(SA + 12) == 0x3603u + 7u && wordOf(SA) == 0x3600u &&
+            wordOf(SA + 32) == 0x3608u,
+            "scrub-atomic: backing store has corrected updated line");
+    }
+    {
+      // Eviction after scrub: fill the same 4-way set after the corrected
+      // read; the evicted corrected line remains correct in backing store.
+      newPhase();
+      const uint64_t SE = 0xB00ull;  // set 44
+      initLine(SE, 0x3700);
+      const auto orig = lineOf(SE);
+      const uint32_t warm = sendRead(SE);
+      check(waitFor({warm}), "scrub-evict: line cached");
+      eccInjectValid = true; eccInjectDouble = false; eccInjectAddr = SE;
+      eccInjectBit = 15 * 32 + 21;
+      const uint32_t rd = sendRead(SE);
+      check(waitFor({rd}), "scrub-evict: corrected read completes");
+      eccInjectValid = false;
+      const uint32_t ev0 = dut->io_stats_evictions;
+      std::vector<uint32_t> fills;
+      for (int k = 1; k <= 4; k++) {
+        const uint64_t a = SE + (uint64_t)k * 0x1000ull;
+        initLine(a, 0x3800u + (uint32_t)k * 0x100u);
+        fills.push_back(sendRead(a + 4));
+      }
+      check(waitFor(fills), "scrub-evict: replacement lines fill");
+      check(waitScrubIdle(), "scrub-evict: scrub drain completes");
+      check(dut->io_stats_evictions >= ev0 + 1,
+            "scrub-evict: same-set fills evict a line");
+      check(lineOf(SE) == orig,
+            "scrub-evict: evicted corrected line is correct in backing store");
+      newPhase();
+      const uint32_t rr = sendRead(SE + 4);
+      check(waitFor({rr}), "scrub-evict: reread completes");
+      check(resp[rr].data == orig,
+            "scrub-evict: refetched line data is correct (no stale data)");
+    }
+    {
+      // Uncorrectable double-bit error is still dropped/reported loudly and
+      // never schedules a scrub writeback.
+      newPhase();
+      const uint64_t SB = 0xB40ull;  // set 45
+      initLine(SB, 0x3900);
+      const uint32_t warm = sendRead(SB);
+      check(waitFor({warm}), "scrub-double: line cached");
+      eccInjectValid = true; eccInjectDouble = true; eccInjectAddr = SB;
+      eccInjectBit = 2 * 32 + 13;
+      const uint32_t corr0 = dut->io_stats_eccCorrected;
+      const uint32_t unc0 = dut->io_stats_eccUncorrected;
+      const uint32_t sched0 = dut->io_stats_eccScrubsScheduled;
+      const uint32_t comp0 = dut->io_stats_eccScrubsCompleted;
+      const uint32_t bid = sendRead(SB);
+      check(waitFor({bid}), "scrub-double: injected read completes");
+      check(dut->io_stats_eccCorrected == corr0,
+            "scrub-double: double-bit is not counted as corrected");
+      check(dut->io_stats_eccUncorrected == unc0 + 1,
+            "scrub-double: uncorrectable error counted");
+      check((dut->io_stats_eccFault & 1u) != 0,
+            "scrub-double: sticky ECC fault set");
+      bool zero = true;
+      for (int i = 0; i < 16; i++) if (resp[bid].data[i] != 0) zero = false;
+      check(zero, "scrub-double: read fails closed with zero data");
+      check(dut->io_stats_eccScrubsScheduled == sched0 &&
+            dut->io_stats_eccScrubsCompleted == comp0,
+            "scrub-double: no scrub scheduled for uncorrectable error");
+      eccClearPulse = true; step();
+      eccInjectValid = false;
+      newPhase();
+      const uint32_t rid = sendRead(SB);
+      check(waitFor({rid}), "scrub-double: clean refill completes");
+      check(resp[rid].data[0] == 0x3900u,
+            "scrub-double: refetched line is clean and correct");
+    }
+    {
+      // Injected scrub-fault path: corrected response and array repair are
+      // kept, sticky scrub fault/counter are raised, pending drains, and a
+      // subsequent read needs no repeat correction.
+      newPhase();
+      const uint64_t SF = 0xB80ull;  // set 46
+      initLine(SF, 0x3A00);
+      const auto orig = lineOf(SF);
+      const uint32_t warm = sendRead(SF);
+      check(waitFor({warm}), "scrub-fault: line cached");
+      scrubFaultInject = true; step();
+      const uint32_t sf0 = dut->io_stats_eccScrubFaults;
+      const uint32_t sc0 = dut->io_stats_eccScrubsScheduled;
+      const uint32_t cd0 = dut->io_stats_eccScrubsCompleted;
+      const uint32_t ce0 = dut->io_stats_eccCorrected;
+      eccInjectValid = true; eccInjectDouble = false; eccInjectAddr = SF;
+      eccInjectBit = 6 * 32 + 1;
+      const uint32_t rd = sendRead(SF);
+      check(waitFor({rd}), "scrub-fault: corrected read completes");
+      eccInjectValid = false;
+      check(resp[rd].data == orig &&
+            dut->io_stats_eccCorrected == ce0 + 1,
+            "scrub-fault: corrected data still returned");
+      check(waitScrubIdle(), "scrub-fault: bounded drain completes");
+      check(dut->io_stats_eccScrubsScheduled == sc0 + 1 &&
+            dut->io_stats_eccScrubFaults == sf0 + 1 &&
+            dut->io_stats_eccScrubsCompleted == cd0,
+            "scrub-fault: scheduled/fault counters and no false completion");
+      check((dut->io_stats_eccScrubFault & 1u) != 0,
+            "scrub-fault: sticky scrub fault set");
+      scrubFaultInject = false; step();
+      const uint32_t ce1 = dut->io_stats_eccCorrected;
+      const uint32_t post = sendRead(SF);
+      check(waitFor({post}), "scrub-fault: post-fault read completes");
+      check(resp[post].data == orig &&
+            dut->io_stats_eccCorrected == ce1,
+            "scrub-fault: repaired array avoids repeat correction");
+      scrubClearPulse = true; step();
+      check((dut->io_stats_eccScrubFault & 1u) == 0,
+            "scrub-fault: clear pulse drops the sticky fault");
+    }
+    if (runScrubRandom) {
+      // Seeded randomized 1-bit/2-bit injection across words/sectors with
+      // periodic line rewrites, flush and clean refills; each corrected read
+      // must repair the array, write the full corrected line back and avoid
+      // repeated correction, while double-bit errors contain and refill.
+      newPhase();
+      invPulse = true; step(); invPulse = false; idle(8);
+      const uint64_t RB = 0x30000ull;  // 8 lines across slices/sets
+      const int NL = 8;
+      std::vector<std::array<uint32_t, 16>> refLines(NL);
+      uint32_t rng = 0x9e3779b9u;
+      auto nextRand = [&]() -> uint32_t {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        return rng;
+      };
+      for (int l = 0; l < NL; l++) {
+        for (int w = 0; w < 16; w++) refLines[l][w] = nextRand();
+        mem[(RB + (uint64_t)l * 64ull) & ~63ull] = refLines[l];
+      }
+      bool ok = true;
+      for (int round = 0; round < 24 && ok; round++) {
+        // Occasionally rewrite a line and flush so backing matches reference.
+        if ((nextRand() % 4u) == 0) {
+          const int wl = (int)(nextRand() % (uint32_t)NL);
+          std::array<uint32_t, 16> wdata{};
+          for (int i = 0; i < 16; i++) wdata[i] = nextRand();
+          const uint32_t wr = sendWrite(RB + (uint64_t)wl * 64ull, wdata, ~0ull);
+          if (!waitFor({wr})) { ok = false; break; }
+          refLines[wl] = wdata;
+          doFlush();
+        }
+        const int l = (int)(nextRand() % (uint32_t)NL);
+        const int word = (int)(nextRand() % 16u);
+        const int dbit = (int)(nextRand() % 32u);
+        const bool dbl = (nextRand() % 3u) == 0;
+        const uint64_t base = RB + (uint64_t)l * 64ull;
+        newPhase();
+        const uint32_t cold = sendRead(base + (uint64_t)word * 4ull);
+        if (!waitFor({cold})) { ok = false; break; }
+        if (!resp[cold].got || resp[cold].data != refLines[l]) { ok = false; break; }
+        eccInjectValid = true;
+        eccInjectDouble = dbl;
+        eccInjectAddr = base;
+        eccInjectBit = (uint32_t)(word * 32 + dbit);
+        const uint32_t corr0 = dut->io_stats_eccCorrected;
+        const uint32_t unc0 = dut->io_stats_eccUncorrected;
+        const uint32_t sc0 = dut->io_stats_eccScrubsScheduled;
+        const uint32_t cd0 = dut->io_stats_eccScrubsCompleted;
+        const uint32_t rid = sendRead(base + (uint64_t)word * 4ull);
+        if (!waitFor({rid})) { ok = false; break; }
+        eccInjectValid = false;
+        if (!dbl) {
+          if (resp[rid].data != refLines[l]) { ok = false; break; }
+          if (dut->io_stats_eccCorrected != corr0 + 1) { ok = false; break; }
+          if (!waitScrubIdle()) { ok = false; break; }
+          if (dut->io_stats_eccScrubsScheduled != sc0 + 1 ||
+              dut->io_stats_eccScrubsCompleted != cd0 + 1) { ok = false; break; }
+          if (lineOf(base) != refLines[l]) { ok = false; break; }
+          const uint32_t ce1 = dut->io_stats_eccCorrected;
+          newPhase();
+          const uint32_t warm2 = sendRead(base + (uint64_t)word * 4ull);
+          if (!waitFor({warm2})) { ok = false; break; }
+          if (resp[warm2].data != refLines[l] ||
+              dut->io_stats_eccCorrected != ce1) { ok = false; break; }
+          if (lineOf(base) != refLines[l]) { ok = false; break; }
+        } else {
+          bool zero = true;
+          for (int i = 0; i < 16; i++) if (resp[rid].data[i] != 0) zero = false;
+          if (!zero) { ok = false; break; }
+          if (dut->io_stats_eccUncorrected <= unc0) { ok = false; break; }
+          if (dut->io_stats_eccScrubsScheduled != sc0 ||
+              dut->io_stats_eccScrubsCompleted != cd0) { ok = false; break; }
+          eccClearPulse = true; step();
+          newPhase();
+          const uint32_t refill = sendRead(base + (uint64_t)word * 4ull);
+          if (!waitFor({refill})) { ok = false; break; }
+          if (!resp[refill].got || resp[refill].data != refLines[l]) {
+            ok = false; break;
+          }
+        }
+      }
+      check(ok, "scrub-random: 24 seeded 1-bit/2-bit injections across words/sectors");
+      check(dut->io_stats_eccScrubFault == 0,
+            "scrub-random: no unexpected scrub fault");
+    }
+    scrubEnable = false; l2Policy = 0; step();
+  }
+
   // Per-slice counters must add up to the cache-wide counters across all 16
   // slots (slots above L2_SLICES stay zero).
   const auto sReqV = SLICE16(sliceRequests);
@@ -1386,7 +1879,9 @@ int main(int argc, char **argv) {
       "comp_sect=%u comp_line=%u decomp=%u comp_avoid_w=%u comp_avoid_r=%u "
       "slices=%u slice_req=%u/%u/%u/%u "
       "pipe=%u depth=%u max_out=%u busy=%u resp_cyc=%u resp_n=%u "
-      "conflict=%u depth_stall=%u\n",
+      "conflict=%u depth_stall=%u "
+      "policy_ef=%u policy_bypass=%u scrub_sched=%u scrub_done=%u "
+      "scrub_rep=%u scrub_fault=%u\n",
       (unsigned long long)cycles, dut->io_stats_reads,
       dut->io_stats_readHits, dut->io_stats_readMisses,
       dut->io_stats_writebacks, dut->io_stats_mshrAllocs,
@@ -1405,7 +1900,10 @@ int main(int argc, char **argv) {
       dut->io_stats_pipeEnabled, dut->io_stats_pipeDepth,
       dut->io_stats_maxOutstanding, dut->io_stats_busyCycles,
       dut->io_stats_respCycles, dut->io_stats_respCount,
-      dut->io_stats_conflictStalls, dut->io_stats_depthStalls);
+      dut->io_stats_conflictStalls, dut->io_stats_depthStalls,
+      dut->io_stats_policyEvictFirst, dut->io_stats_policyBypass,
+      dut->io_stats_eccScrubsScheduled, dut->io_stats_eccScrubsCompleted,
+      dut->io_stats_eccScrubArrayRepairs, dut->io_stats_eccScrubFaults);
 
   if (failures) {
     std::printf("FAIL l2 unit testbench: %d check(s) failed\n", failures);

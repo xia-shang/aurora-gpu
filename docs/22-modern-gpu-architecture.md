@@ -101,7 +101,7 @@ Design notes:
 | Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; A1a CP ring/descriptor/TIMESTAMP translation; A5b CP-side COPY/FILL source/destination line translation through the same CP-VM unit (`0x5a`/`0x5b` faults); A1d opt-in shared CP+CU TLB/PWC/walker hierarchy with ASID(PASID)/VMID tags and cross-engine flush-all/by-ASID/by-VMID drain + fault attribution (`SH_MMU_*`) | two-stage translation; ATS/PRI and remote/device-TLB invalidation; independent async DMA/copy-engine master and rasterizer/ROP translation; unify MCU aperture IOMMU; per-dispatch PASID/VMID | A1 |
 | Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, separated service mailboxes, debug; A2c adds a real SHA-256 update/boot verification gate, persistent-modeled A/B slot flags and monotonic rollback floor with explicit/failed-boot rollback (functional model, no hardware root of trust/signature/flash) | real clock/power-domain gating model; hardware root of trust/signed boot, live flash/NVM update, power-fail atomicity, autonomous reset/recovery | A2/A5 |
 | Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: fast sim 1 CU × 2 warps, wide sim 2 CU cluster × 4 wave32 streams (`warpsPerCU=4`, `clusterCUs=2`, `lsuSlots=4`), 32 lanes, GTO/round-robin ready mask, GPR file, 32-bank LDS, divergence; one time-multiplexed SIMD32 datapath per CU | per-SIMD32 datapaths, independent scalar unit/SGPR file, vector RF banking, export path, wave64 compute-only option; shared cluster resource beyond CU grouping | A3 |
-| Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4/8/16 with sectors/ECC/compression, opt-in A3b pipelined multi-outstanding L1D/arbiter/L2 fabric, opt-in banked slice storage and FR-FCFS-like external scheduler, UMA | shared L0/L1T texture/instruction cache, 128 B L2 lines/write-back, ECC scrub, cache-policy hints, full memory controller with refresh/QoS, coherent host/device policy | A3 |
+| Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4/8/16 with sectors/ECC/compression, G4.2f ECC scrub-on-read and bounded global cache-policy hints (default/evict-first/no-allocate), opt-in A3b pipelined multi-outstanding L1D/arbiter/L2 fabric, opt-in banked slice storage and FR-FCFS-like external scheduler, UMA | shared L0/L1T texture/instruction cache, 128 B L2 lines/write-back, per-request/in-instruction policy sideband, full memory controller with refresh/QoS, coherent host/device policy | A3 |
 | Fixed-function graphics | primitive assembly (list/strip/fan/point/line, restart, instancing, adjacency), clipping/culling/viewport, raster rules, derivatives, 1×/4×/8× per-sample stencil-aware early-Z + conservative multi-level (8×8/16×16/32×32) Hi-Z with inclusive bounds/constant bias/clamp, 4×/8× MSAA with per-sample D24S8/D32S8 stencil, non-RGBA8 colour breadth (RGB10A2/sRGB8_ALPHA8/RGBA16, mixed-format MRT), depth/stencil resolve (sample-zero/average/min/max depth, sample-zero/min/max stencil), fast clear, fractional sample-rate shading (minSampleShading in (0,1], lowest N covered sample ids shaded/replicated), alpha-to-coverage (4×/8× ordered target-0 alpha threshold mask) and alpha-to-one (format-max source alpha before blend/store), centroid/`Sample` interpolation qualifiers at the lowest covered sample with SampleID/SamplePosition/SampleMask builtins, MRT+MSAA, ROP v2, TMU (BC/ASTC/mips/LOD/compare/integer; bounded 2D arrays up to 64 layers, cube/cube arrays up to 60 face layers and 3D volumes up to depth 256 with z-slice mips and trilinear U/V/W, slice-local 2D/3D filtering and seamless cross-face cube filtering within the same cube (square faces; non-square cube descriptors reject code 1), bounded rotated elliptical anisotropy (1/2/4/8-tap budget, derivative-covariance eigenvector axis and minor-axis LOD) and implicit-LOD cube/cube-array shadow compare) | geometry staging landed (compute path); hardware geometry/tessellation decision pending; centroid/MSAA derivatives and averaged-centroid subsets; ROP throughput; ray tracing deferred | A4 |
 | Compute execution / memory model | SIMT compute with bounded 2-D/3-D dispatch (grid axes ≤65535, total ≤2^32−1, block axes ≤128/product ≤128, x-fastest order), 3-D invocation builtins, LDS, 32-bit atomics with all selectors plus the bounded 64-bit global atomic subset (`ATOM.ADD/EXCH/CAS.U64`, `RED.ADD/EXCH.U64`, atomic little-endian word-pair RMW), storage images, fences/litmus, timeline semaphores, indirect dispatch, structured divergence, bounded 64-bit integer ALU, aligned scalar 64-bit global memory loads/stores (non-atomic two-word split, 64-bit line coalescing, RTL + narrow-address compiler lowering) and 64-bit shared loads/stores (`LDS.64`/`STS.64`, dynamic index/divergence), wave32 subgroup vote/ballot/shuffle/quad/reduction/scan and subgroup builtins (Vulkan subgroup properties size 32, compute stage; clustered/partitioned/64-bit extended types rejected); A5b adds bounded synchronous hardware COPY/FILL commands (legacy and packet opcodes 3/4, 64-byte descriptors, 4-byte alignment, 64 KiB bound, non-overlap rejection, word/byte FILL, CP-VM translated lines, `COPY_*` evidence) | async multi-queue copy/DMA with scatter-gather and overlap/memmove semantics, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
 
@@ -174,7 +174,8 @@ RTL + reference model → targeted CTest → docs.
 2. Wavefront-size selection (wave32 default, wave64 compute-only), scalar
    unit/SGPR split, vector RF banking, export bus.
 3. Shared L0/L1T cache, more L2 slices with a pipelined arbiter, MMU/TLB
-   hierarchy and cache-policy hints.
+   hierarchy and cache-policy hints (bounded global hints landed in G4.2f;
+   per-request/in-instruction sideband remains open).
 * Acceptance: wide config matches the fast config on the kernel corpus;
   scaled slices show expected bandwidth/latency improvements in standalone
   benches; no gem5 timing regressions.
@@ -361,14 +362,24 @@ for scheduler/VM paths.
   cycles** for 2/4/8/16 slices; 15-request cold burst 138/75/46/46/46 cycles
   with peak external outstanding 4/8/15/15/15; exact matrix in docs/06 §9). Full-model ABI/build for 16-slice
   pipelined+banked+QoS: `L2 239 / GpuMcu 215 / CP 362 / ROP 98 / CU 173`
+  (G4.2f adds 12 L2 ports -> `L2 251`)
   ports, `L2.sv` 26.0 s / `CU.sv` 185.8 s, Verilator 303.8 MB sources, 82
   modules, 430 C++ files, 474.1 s, 2.8 GB alloc. Remaining gaps: the serial
   default still has one in-flight line and the scheduler is a bounded 16-id
   wrapper arbiter over slice heads (single-slice pipe builds stay FIFO; no
   refresh/DRAM-bank timing or per-request QoS sideband), a lone fast CU is
   capped by its two resident warps, and shared L0/L1T, 128 B L2 lines,
-  sector-fill MSHRs, ECC scrub-on-read, cache-policy hints, a full memory
-  controller and wave64 remain open.
+  sector-fill MSHRs, per-request/in-instruction policy sideband, a full memory
+  controller and wave64 remain open. **G4.2f landed:** ECC scrub-on-read now
+  repairs raw codewords and schedules bounded full-line scrub writebacks with
+  `L2_SCRUB_*` busy/fault/completion control and evidence (ordered with
+  concurrent writes/atomics/flush/eviction/coherence; double-bit still drops
+  the line; injected scrub fault reports sticky), and `L2_POLICY_CTL` provides
+  validated bounded global policy hints: 0 default, 1 streaming/evict-first,
+  2 no-allocate/write-through; value 3/reserved bits reject loudly with sticky
+  fault/count/last evidence. Default non-error behavior/timing is unchanged;
+  standalone scrub/policy evidence is `tests/l2/run.sh --policy --scrub
+  --scrub-random` plus `tests/run_l2_policy_sim.py`.
 * **A5b bounded hardware COPY/FILL command engine — landed.** Legacy opcodes
   `COPY (3)`/`FILL (4)` and the same type-3 packet opcodes are implemented
   through `CopyEngine.scala` integrated into the CP over the existing CP

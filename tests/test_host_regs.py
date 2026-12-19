@@ -167,6 +167,12 @@ class TestHostMmioWindows(unittest.TestCase):
             "HWCQ_IRQ_STATUS", "HWCQ_IRQ_MASK", "HWCQ_IRQ_CLEAR",
             "HWCQ_WRITES", "HWCQ_LAST_CYCLES", "HWCQ_COMMITS",
             "HWCQ_CFG_COUNT", "HWCQ_ABORTS", "HWCQ_END",
+            "L2_POLICY_BASE", "L2_POLICY_CTL", "L2_POLICY_STATUS",
+            "L2_POLICY_FAULTS", "L2_POLICY_LAST", "L2_POLICY_BYPASS_FILLS",
+            "L2_POLICY_EVICT_FIRST", "L2_POLICY_END",
+            "L2_SCRUB_BASE", "L2_SCRUB_CTL", "L2_SCRUB_STATUS",
+            "L2_SCRUB_SCHEDULED", "L2_SCRUB_COMPLETED",
+            "L2_SCRUB_ARRAY_REPAIRS", "L2_SCRUB_FAULTS", "L2_SCRUB_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -471,6 +477,36 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["COPY_STATUS"], 0x1E00)
         self.assertEqual(self.regs["COPY_LAST_FAULT"], 0x1E3C)
         self.assertEqual(self.regs["COPY_END"], 0x1E60)
+        # G4.2f L2 policy/scrub window (0x1980..0x19af) sits between A2d and
+        # A2e and is disjoint from every earlier window and the A2e block.
+        l2_policy = set(self.window("L2_POLICY_BASE", "L2_POLICY_END"))
+        l2_scrub = set(self.window("L2_SCRUB_BASE", "L2_SCRUB_END"))
+        self.assertEqual(len(l2_policy), 24)
+        self.assertEqual(len(l2_scrub), 24)
+        self.assertEqual(self.regs["L2_POLICY_BASE"], 0x1980)
+        self.assertEqual(self.regs["L2_POLICY_END"], 0x1998)
+        self.assertEqual(self.regs["L2_SCRUB_BASE"], 0x1998)
+        self.assertEqual(self.regs["L2_SCRUB_END"], 0x19b0)
+        self.assertEqual(self.regs["L2_POLICY_BASE"], self.regs["A2D_END"])
+        self.assertFalse(l2_policy & l2_scrub,
+                         "L2 policy/scrub windows overlap each other")
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm),
+                            ("CP packet", cp_pkt),
+                            ("MCU scheduler", mcu_sched),
+                            ("L2 pipe", l2_pipe), ("launch3d", launch3d),
+                            ("CP engine", cp_eng), ("kernel ring", kcmd),
+                            ("A2b", a2b), ("A2c", a2c),
+                            ("shared MMU", sh_mmu), ("A2d", a2d),
+                            ("extended L2 slices", slice_ex),
+                            ("L2 QoS", qos), ("hardware CQ", hwcq),
+                            ("COPY/FILL", copy_win)):
+            self.assertFalse((l2_policy | l2_scrub) & block,
+                             f"G4.2f L2 window overlaps {name}")
+        self.assertFalse((l2_policy | l2_scrub) & depth_state,
+                         "G4.2f L2 window overlaps depth state")
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -818,6 +854,22 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_HWCQ_CFG_COUNT": "HWCQ_CFG_COUNT",
             "REG_HWCQ_ABORTS": "HWCQ_ABORTS",
             "REG_HWCQ_END": "HWCQ_END",
+            "REG_L2_POLICY_BASE": "L2_POLICY_BASE",
+            "REG_L2_POLICY_CTL": "L2_POLICY_CTL",
+            "REG_L2_POLICY_STATUS": "L2_POLICY_STATUS",
+            "REG_L2_POLICY_FAULTS": "L2_POLICY_FAULTS",
+            "REG_L2_POLICY_LAST": "L2_POLICY_LAST",
+            "REG_L2_POLICY_BYPASS_FILLS": "L2_POLICY_BYPASS_FILLS",
+            "REG_L2_POLICY_EVICT_FIRST": "L2_POLICY_EVICT_FIRST",
+            "REG_L2_POLICY_END": "L2_POLICY_END",
+            "REG_L2_SCRUB_BASE": "L2_SCRUB_BASE",
+            "REG_L2_SCRUB_CTL": "L2_SCRUB_CTL",
+            "REG_L2_SCRUB_STATUS": "L2_SCRUB_STATUS",
+            "REG_L2_SCRUB_SCHEDULED": "L2_SCRUB_SCHEDULED",
+            "REG_L2_SCRUB_COMPLETED": "L2_SCRUB_COMPLETED",
+            "REG_L2_SCRUB_ARRAY_REPAIRS": "L2_SCRUB_ARRAY_REPAIRS",
+            "REG_L2_SCRUB_FAULTS": "L2_SCRUB_FAULTS",
+            "REG_L2_SCRUB_END": "L2_SCRUB_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

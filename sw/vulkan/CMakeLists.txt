@@ -1667,6 +1667,21 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME l2_unit_rtl
     COMMAND "${AURORA_ROOT}/tests/l2/run.sh")
   set_tests_properties(l2_unit_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # G4.2f L2 scrub-on-read + bounded cache-policy hints: directed and seeded
+  # random phases on the same standalone bench (policy data path, scrub
+  # repair/writeback, coherence with writes/eviction/atomic/flush/fault).
+  add_test(NAME l2_scrub_policy_rtl
+    COMMAND "${AURORA_ROOT}/tests/l2/run.sh" --policy --scrub --scrub-random)
+  set_tests_properties(l2_scrub_policy_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # Host MMIO validation/evidence for L2_POLICY_CTL/L2_SCRUB_CTL (skips 77
+  # without the full simulator).
+  add_test(NAME l2_policy_mmio_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_l2_policy_sim.py"
+            --sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(l2_policy_mmio_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   add_test(NAME l2_slice16_rtl
     COMMAND ${CMAKE_COMMAND} -E env AURORA_L2_SLICES=16
             "${AURORA_ROOT}/tests/l2/run.sh" --random)

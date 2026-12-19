@@ -6,6 +6,7 @@
 #   SKIP_RTL=1 tests/l2/run.sh   # reuse hw/build/rtl-l2/L2.sv
 #   AURORA_L2_PIPE=1 AURORA_L2_SLICES=8 AURORA_L2_BANKED=1 AURORA_L2_QOS=1 \
 #     tests/l2/run.sh --random   # pipelined banked/QoS + reference-model mix
+#   tests/l2/run.sh --policy --scrub --scrub-random  # G4.2f policy/scrub suite
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT/scripts/env.sh"

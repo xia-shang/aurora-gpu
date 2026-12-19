@@ -913,6 +913,33 @@ object HostRegs {
   val A2D_CQ_LAST_RECORD = 0x1978     // RO packed w1 of the last completion record
   val A2D_RESERVED_1 = 0x197c         // RO reserved zero
   val A2D_END = 0x1980
+  // G4.2f cache-policy hints and ECC scrub-on-read evidence window
+  // (0x1980..0x19af), in the free tail after A2d and before the A2e
+  // completion-queue window at 0x1a00. See docs/03-memory-model.md §3 and
+  // docs/perf.md §3.17.
+  val L2_POLICY_BASE = 0x1980
+  val L2_POLICY_CTL = 0x1980          // RW [1:0] 0 default, 1 evict-first,
+                                      //    2 no-allocate/write-through;
+                                      //    bit2 clear fault (W1P); other
+                                      //    bits/value 3 rejected loudly
+  val L2_POLICY_STATUS = 0x1984       // RO [1:0] applied policy, bit2 sticky
+                                      //    rejected-write fault
+  val L2_POLICY_FAULTS = 0x1988       // RO rejected policy writes
+  val L2_POLICY_LAST = 0x198c         // RO last rejected raw value
+  val L2_POLICY_BYPASS_FILLS = 0x1990 // RO no-allocate bypass fills
+  val L2_POLICY_EVICT_FIRST = 0x1994  // RO evict-first installs/hits
+  val L2_POLICY_END = 0x1998
+  val L2_SCRUB_BASE = 0x1998
+  val L2_SCRUB_CTL = 0x1998           // RW bit0 enable (reset 1), bit1 clear
+                                      //    fault (W1P), bit2 inject fault on
+                                      //    next scrub; [31:3] rejected
+  val L2_SCRUB_STATUS = 0x199c        // RO bit0 enable, bit1 busy, bit2 sticky
+                                      //    scrub/control fault
+  val L2_SCRUB_SCHEDULED = 0x19a0     // RO scrub writebacks queued
+  val L2_SCRUB_COMPLETED = 0x19a4     // RO scrub writebacks completed
+  val L2_SCRUB_ARRAY_REPAIRS = 0x19a8 // RO array codeword repairs
+  val L2_SCRUB_FAULTS = 0x19ac        // RO rejected controls + scrub failures
+  val L2_SCRUB_END = 0x19b0
   // A2e hardware completion-queue writer/DMA window (0x1a00..0x1a7f), in the
   // free tail between A2d and the extended L2 slice window at 0x1b00. The
   // engine has its own DMA path on the MCU aperture master/device IOMMU and
