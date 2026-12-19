@@ -6,7 +6,7 @@ on the RTL SimBackend.  The executable checks limits, cube-compatible
 create/view validation, tightly packed face-major layout, transfer/readback,
 six-face direction mapping (all six faces hit), nearest sampling and
 seamless cross-face linear sampling, cube-array 2-cube sampling,
-explicit-Lod cube sampling, and the negative matrix.  This driver requires byte-identical concatenated case images
+explicit-Lod and implicit-LOD cube shadow sampling, and the negative matrix.  This driver requires byte-identical concatenated case images
 from the two backends and that the RTL run really executed a graphics draw.
 
 Usage: run_cube_rtl.py <test_textures> <icd.json> <outdir>
@@ -19,7 +19,7 @@ import os
 import subprocess
 import sys
 
-CASES = 6
+CASES = 8
 SIZE = 16
 BYTES = CASES * SIZE * SIZE * 4
 TIMEOUT = 3600
@@ -34,6 +34,8 @@ MARKERS = (
     "cube array nearest two cubes",
     "cube array linear two cubes",
     "cube shadow compare nearest",
+    "cube implicit-LOD shadow compare nearest",
+    "cube implicit-LOD shadow compare linear",
     "cube six face coverage",
     "cube flag with 5 layers rejected loudly",
     "cube flag with 8 layers rejected loudly",

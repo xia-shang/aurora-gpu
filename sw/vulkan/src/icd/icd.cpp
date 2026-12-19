@@ -799,9 +799,10 @@ VkPhysicalDevice_T* physical_device() {
         l.maxDrawIndexedIndexValue = 0xFFFFFFFFu;
         l.maxDrawIndirectCount = kMaxDrawIndirectCount;
         l.maxSamplerLodBias = 8.0f;
-        // Bounded major-axis anisotropy: the TMU supports 1/2/4 taps and the
-        // TEX.GRAD derivative ratio selects the actual count up to this cap.
-        l.maxSamplerAnisotropy = 4.0f;
+        // Bounded rotated elliptical anisotropy: the TMU supports a
+        // 1/2/4/8-tap budget and the derivative covariance eigen-ratio selects
+        // the actual count up to this cap.
+        l.maxSamplerAnisotropy = 8.0f;
         l.maxViewportDimensions[0] = 4096;
         l.maxViewportDimensions[1] = 4096;
         l.viewportBoundsRange[0] = -8192.0f;
@@ -2758,7 +2759,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 flags |= aurora::abi::TEXTURE_FLAG_TRILINEAR;
             if (img.sampler && img.sampler->max_anisotropy > 1) {
                 const uint32_t code =
-                    img.sampler->max_anisotropy >= 4 ? 2u : 1u;
+                    img.sampler->max_anisotropy >= 8 ? 3u
+                    : img.sampler->max_anisotropy >= 4 ? 2u
+                                                        : 1u;
                 flags |= code << aurora::abi::TEXTURE_ANISO_SHIFT;
             }
             if (compare_on) {
@@ -11733,16 +11736,16 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
     uint32_t max_aniso = 1;
     if (pCreateInfo->anisotropyEnable != VK_FALSE) {
         const float a = pCreateInfo->maxAnisotropy;
-        // Reject NaN/inf and ratios outside the advertised [1, 4] bound, then
-        // quantize to the bounded 1/2/4 sampler maximum encoded in descriptor
-        // flags bits 4..5 (TEX.GRAD selects a ratio-tier tap count <= this).
-        if (!(a >= 1.0f && a <= 4.0f)) {
+        // Reject NaN/inf and ratios outside the advertised [1, 8] bound, then
+        // quantize to the bounded 1/2/4/8 sampler maximum encoded in descriptor
+        // flags bits 4..5 (TEX.GRAD selects an eigen-ratio tap count <= this).
+        if (!(a >= 1.0f && a <= 8.0f)) {
             ICD_ERROR("vkCreateSampler: maxAnisotropy %.3f is outside the "
-                      "[1, 4] bound",
+                      "[1, 8] bound",
                       static_cast<double>(a));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        max_aniso = a >= 4.0f ? 4u : (a >= 2.0f ? 2u : 1u);
+        max_aniso = a >= 8.0f ? 8u : (a >= 4.0f ? 4u : (a >= 2.0f ? 2u : 1u));
     }
     if (pCreateInfo->compareEnable != VK_FALSE &&
         pCreateInfo->anisotropyEnable != VK_FALSE) {

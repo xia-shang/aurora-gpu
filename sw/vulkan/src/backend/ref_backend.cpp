@@ -1452,11 +1452,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                               uint32_t mask, uint32_t pc) {
     const uint8_t op = i.op_base();
     if (op != aisa::tex::TEX && op != aisa::tex::TXL &&
-        op != aisa::tex::TLD && op != aisa::tex::TEX_GRAD) {
+        op != aisa::tex::TLD && op != aisa::tex::TEX_GRAD &&
+        op != aisa::tex::TEX_CUBE) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "texture op " + i.disasm(pc) +
-                         " is not implemented (TEX/TXL/TLD/TEX.GRAD only)");
+                         " is not implemented (TEX/TXL/TLD/TEX.GRAD/"
+                         "TEX.CUBE only)");
     }
+    const bool grad_op = op == aisa::tex::TEX_GRAD ||
+                         op == aisa::tex::TEX_CUBE;
+    const bool cube_grad_op = op == aisa::tex::TEX_CUBE;
     const std::vector<uint8_t>& bank = ctx.kernel->constants;
     auto bank_u32 = [&](uint32_t off) -> uint32_t {
         uint32_t v = 0;
@@ -1527,8 +1532,10 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         (flags >> abi::TEXTURE_COMPARE_OP_SHIFT) & 0x7u;
     const uint32_t aniso_code =
         (flags >> abi::TEXTURE_ANISO_SHIFT) & abi::TEXTURE_ANISO_MASK;
-    const uint32_t aniso =
-        aniso_code == 1 ? 2u : aniso_code == 2 ? 4u : 1u;
+    const uint32_t aniso = aniso_code == 1   ? 2u
+                           : aniso_code == 2 ? 4u
+                           : aniso_code == 3 ? 8u
+                                             : 1u;
     const uint32_t block_bytes =
         compressed ? (astc_fmt ? 16u : tex::bc_block_bytes(format)) : 0u;
     uint32_t block_w = 4, block_h = 4;
@@ -1557,10 +1564,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX compareEnable needs an R8/R16/D16/D32 format");
     }
-    if (aniso_code == 3) {
-        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "TEX anisotropy code 3 is reserved (use 1/2/4)");
-    }
+
     if (aniso_code != 0 && (compare || integer_fmt || compressed || depth_fmt)) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX anisotropy needs a colour format and no "
@@ -1570,19 +1574,24 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX anisotropy does not apply to TLD fetches");
     }
-    if (compare && op != aisa::tex::TEX && op != aisa::tex::TEX_GRAD) {
+    if (compare && op != aisa::tex::TEX &&
+        op != aisa::tex::TEX_GRAD && op != aisa::tex::TEX_CUBE) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "TEX depth compare supports TEX and TEX.GRAD only "
-                     "(no TLD/TXL)");
+                     "TEX depth compare supports TEX, TEX.GRAD and TEX.CUBE "
+                     "only (no TLD/TXL)");
     }
     if (cube && op == aisa::tex::TLD) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "cube texture descriptors do not support TLD fetches");
     }
-    if (cube && compare && op == aisa::tex::TEX_GRAD) {
+    if (cube && compare && grad_op && !cube_grad_op) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "cube depth compare does not support implicit-LOD "
-                     "TEX.GRAD (use explicit Lod 0 TEX)");
+                     "cube shadow implicit-LOD compare needs the TEX.CUBE "
+                     "(opcode 9) reference-register encoding");
+    }
+    if (cube_grad_op && !(cube && compare)) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX.CUBE requires a cube depth-compare descriptor");
     }
     if (compressed &&
         ((row_pitch % block_bytes) != 0 || (base % block_bytes) != 0 ||
@@ -1660,7 +1669,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         (filter != 0 ||
          (flags & (abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR)) !=
              0 ||
-         mips > 1 || op == aisa::tex::TXL || op == aisa::tex::TEX_GRAD)) {
+         mips > 1 || op == aisa::tex::TXL || grad_op)) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX integer formats need nearest filtering, one mip "
                      "level and no sRGB/LOD sampling (TEX/TLD only)");
@@ -2110,24 +2119,26 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         }
         return out;
     };
-    // Bounded major-axis anisotropy contract shared with the RTL/emulator:
-    // axis lengths are L-infinity over the two screen-axis derivative
-    // components scaled to texels; ties pick U; tap count follows the ratio
-    // tiers major >= 2*minor (2 taps) and major >= 4*minor (4 taps), capped
-    // by the descriptor maximum, with a zero minor length using the maximum.
+    // Bounded rotated elliptical anisotropy contract shared with the RTL,
+    // emulator and TMU bench: derivative covariance/eigenvector rotation,
+    // minor-axis implicit LOD and 1/2/4/8 taps capped by the descriptor
+    // maximum (texture_aniso_ellipse in backend.hpp).
     auto exact_aniso = [&](uint32_t level, uint32_t qu, uint32_t qv,
-                           uint32_t lane, uint32_t layer, bool axis_v,
-                           uint32_t taps, uint32_t ref_bits,
+                           uint32_t lane, uint32_t layer, bool ellipse,
+                           int32_t cos_q16, int32_t sin_q16, uint32_t taps,
+                           uint32_t ref_bits,
                            uint32_t qw = 0) -> std::array<uint8_t, 4> {
-        const int32_t offs[4] = {
-            taps == 4 ? -24576 : taps == 2 ? -16384 : 0,
-            taps == 4 ? -8192 : taps == 2 ? 16384 : 0,
-            taps == 4 ? 8192 : 0,
-            taps == 4 ? 24576 : 0};
         uint32_t sum[4] = {0, 0, 0, 0};
         for (uint32_t s = 0; s < taps; ++s) {
-            const int32_t off_u = axis_v ? 0 : offs[s];
-            const int32_t off_v = axis_v ? offs[s] : 0;
+            int32_t off_u = 0, off_v = 0;
+            if (ellipse) {
+                const int32_t off =
+                    abi::texture_aniso_ellipse_offset(taps, s);
+                abi::texture_aniso_rotate(cos_q16, sin_q16, off, &off_u,
+                                          &off_v);
+            } else {
+                off_u = abi::texture_aniso_fixed_offset(taps, s);
+            }
             const auto c = exact_level(level, qu, qv, off_u, off_v, lane,
                                        layer, ref_bits, qw);
             for (int ch = 0; ch < 4; ++ch) sum[ch] += c[ch];
@@ -2295,7 +2306,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const float raw_v = as_float(raw_v_bits);
             const float raw_w = as_float(raw_w_bits);
             const uint32_t ref_reg =
-                op == aisa::tex::TEX_GRAD ? (i.ra + 6) & 31
+                cube_grad_op           ? static_cast<uint32_t>(i.rc & 31)
+                : op == aisa::tex::TEX_GRAD ? (i.ra + 6) & 31
                 : op == aisa::tex::TXL    ? (i.ra + 3) & 31
                                           : (i.ra + 2) & 31;
             const uint32_t ref_bits = compare ? w.r[ref_reg][lane] : 0u;
@@ -2324,8 +2336,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const float u = wrap_coord(raw_u, wrap_u);
             const float v = wrap_coord(raw_v, wrap_v);
             const bool exact = compare || aniso > 1 || arrayed || cube ||
-                               volume || op == aisa::tex::TEX_GRAD ||
-                               integer_fmt;
+                               volume || grad_op || integer_fmt;
             const uint32_t qu = cube ? cube_coord.s_q16
                                      : q16_coord(raw_u, wrap_u);
             const uint32_t qv = cube ? cube_coord.t_q16
@@ -2334,34 +2345,39 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             (void)cube_valid;
             int64_t lq = 0;
             uint32_t eff_taps = aniso;
-            bool axis_v = false;
-            if (op == aisa::tex::TEX_GRAD) {
-                const uint64_t da =
-                    scaled_deriv(w.r[(i.ra + 2) & 31][lane], width);
-                const uint64_t db =
-                    scaled_deriv(w.r[(i.ra + 3) & 31][lane], height);
-                const uint64_t dc =
-                    scaled_deriv(w.r[(i.ra + 4) & 31][lane], width);
-                const uint64_t dd =
-                    scaled_deriv(w.r[(i.ra + 5) & 31][lane], height);
-                const uint64_t rho =
-                    std::max(std::max(da, db), std::max(dc, dd));
-                lq = lod_from_rho(rho);
-                const uint64_t ulen = std::max(da, dc);
-                const uint64_t vlen = std::max(db, dd);
-                axis_v = vlen > ulen;
-                const uint64_t major = std::max(ulen, vlen);
-                const uint64_t minor = std::min(ulen, vlen);
-                if (aniso <= 1 || major == 0)
+            bool ellipse = false;
+            int32_t ecos = 65536, esin = 0;
+            if (grad_op) {
+                if (aniso <= 1) {
+                    const uint64_t da =
+                        scaled_deriv(w.r[(i.ra + 2) & 31][lane], width);
+                    const uint64_t db =
+                        scaled_deriv(w.r[(i.ra + 3) & 31][lane], height);
+                    const uint64_t dc =
+                        scaled_deriv(w.r[(i.ra + 4) & 31][lane], width);
+                    const uint64_t dd =
+                        scaled_deriv(w.r[(i.ra + 5) & 31][lane], height);
+                    const uint64_t rho =
+                        std::max(std::max(da, db), std::max(dc, dd));
+                    lq = lod_from_rho(rho);
                     eff_taps = 1;
-                else if (minor == 0)
-                    eff_taps = aniso;
-                else if (aniso >= 4 && major >= 4 * minor)
-                    eff_taps = 4;
-                else if (aniso >= 2 && major >= 2 * minor)
-                    eff_taps = 2;
-                else
-                    eff_taps = 1;
+                } else {
+                    const int32_t da = abi::texture_scaled_deriv_signed(
+                        w.r[(i.ra + 2) & 31][lane], width);
+                    const int32_t db = abi::texture_scaled_deriv_signed(
+                        w.r[(i.ra + 3) & 31][lane], height);
+                    const int32_t dc = abi::texture_scaled_deriv_signed(
+                        w.r[(i.ra + 4) & 31][lane], width);
+                    const int32_t dd = abi::texture_scaled_deriv_signed(
+                        w.r[(i.ra + 5) & 31][lane], height);
+                    const auto ep =
+                        abi::texture_aniso_ellipse(da, db, dc, dd, aniso);
+                    lq = lod_from_rho(ep.minor_len_q16);
+                    eff_taps = ep.taps;
+                    ellipse = true;
+                    ecos = ep.cos_q16;
+                    esin = ep.sin_q16;
+                }
             } else if (op == aisa::tex::TXL) {
                 float lodf = as_float(w.r[(i.ra + 2) & 31][lane]);
                 if (!std::isfinite(lodf)) lodf = 0.0f;
@@ -2369,7 +2385,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 lq = static_cast<int64_t>(std::floor(lodf * 65536.0f));
             }
             lq += static_cast<int64_t>(bias_q44) * 4096;
-            if (op == aisa::tex::TEX_GRAD) {
+            if (grad_op) {
                 const int64_t lo =
                     static_cast<int64_t>(std::min(min_lod, mips - 1)) << 16;
                 const int64_t hi =
@@ -2387,11 +2403,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 if (a == b) wgt = 0;
                 if (exact) {
                     const auto ca = exact_aniso(a, qu, qv, lane, layer,
-                                                axis_v, eff_taps, ref_bits,
-                                                qw);
+                                                ellipse, ecos, esin,
+                                                eff_taps, ref_bits, qw);
                     const auto cb = exact_aniso(b, qu, qv, lane, layer,
-                                                axis_v, eff_taps, ref_bits,
-                                                qw);
+                                                ellipse, ecos, esin,
+                                                eff_taps, ref_bits, qw);
                     for (int n = 0; n < 4; ++n)
                         c[n] = static_cast<uint8_t>(
                             (ca[n] * (65536 - wgt) + cb[n] * wgt + 32768) >>
@@ -2411,8 +2427,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     static_cast<uint32_t>((lq + 0x8000) >> 16), mips - 1);
                 if (exact) {
                     const auto e = exact_aniso(mip, qu, qv, lane, layer,
-                                               axis_v, eff_taps, ref_bits,
-                                               qw);
+                                               ellipse, ecos, esin,
+                                               eff_taps, ref_bits, qw);
                     for (int n = 0; n < 4; ++n) c[n] = e[n];
                 } else if (!filtered8(mip, u, v, lane, layer, c)) {
                     return false;

@@ -1484,7 +1484,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
         val isTex = d.opBase === ISA.Tex.TEX.U
         val isTxl = d.opBase === ISA.Tex.TXL.U
         val isTld = d.opBase === ISA.Tex.TLD.U
-        val isGrad = d.opBase === ISA.Tex.TEX_GRAD.U
+        val isGrad = d.opBase === ISA.Tex.TEX_GRAD.U ||
+          d.opBase === ISA.Tex.TEX_CUBE.U
         val rdOk = d.rd <= 28.U && !d.rdUni
         // A TEX/TXL/TLD fault is an address-related load of the descriptor the
         // instruction names; record the descriptor address for the CU window.
@@ -1788,12 +1789,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.treq.bits.tld := false.B
   io.treq.bits.txl := false.B
   io.treq.bits.grad := false.B
+  io.treq.bits.cubeGrad := false.B
   io.treq.bits.descAddr := 0.U
   io.treq.bits.laneMask := 0.U
   for (l <- 0 until L) {
     io.treq.bits.u(l) := 0.U; io.treq.bits.v(l) := 0.U
     io.treq.bits.z(l) := 0.U
     io.treq.bits.lod(l) := 0.U; io.treq.bits.dref(l) := 0.U
+    io.treq.bits.drefRc(l) := 0.U
     io.treq.bits.dxu(l) := 0.U; io.treq.bits.dxv(l) := 0.U
     io.treq.bits.dyu(l) := 0.U; io.treq.bits.dyv(l) := 0.U
     io.treq.bits.layer(l) := 0.U
@@ -1803,7 +1806,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
     io.treq.valid := !texIssued
     io.treq.bits.tld := d.opBase === ISA.Tex.TLD.U
     io.treq.bits.txl := d.opBase === ISA.Tex.TXL.U
-    io.treq.bits.grad := d.opBase === ISA.Tex.TEX_GRAD.U
+    io.treq.bits.grad := d.opBase === ISA.Tex.TEX_GRAD.U ||
+      d.opBase === ISA.Tex.TEX_CUBE.U
+    io.treq.bits.cubeGrad := d.opBase === ISA.Tex.TEX_CUBE.U
     io.treq.bits.descAddr := launchReg.constAddr + bVal(d.rb).pad(c.addrBits)
     io.treq.bits.laneMask := execMask
     for (l <- 0 until L) {
@@ -1822,7 +1827,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
       io.treq.bits.dref(l) := MuxLookup(d.opBase, srcVal((d.ra +& 2.U)(4, 0),
         d.raUni, l))(Seq(
           ISA.Tex.TXL.U -> srcVal((d.ra +& 3.U)(4, 0), d.raUni, l),
-          ISA.Tex.TEX_GRAD.U -> srcVal((d.ra +& 6.U)(4, 0), d.raUni, l)))
+          ISA.Tex.TEX_GRAD.U -> srcVal((d.ra +& 6.U)(4, 0), d.raUni, l),
+          ISA.Tex.TEX_CUBE.U -> srcVal(d.rc, false.B, l)))
+      io.treq.bits.drefRc(l) := srcVal(d.rc, false.B, l)
       // G6.6j array layer coordinate: additive slot ra+7 (F32 for TEX/TXL/
       // TEX.GRAD, signed i32 for TLD).  Non-arrayed descriptors ignore it.
       io.treq.bits.layer(l) := srcVal((d.ra +& 7.U)(4, 0), d.raUni, l)
