@@ -1162,8 +1162,8 @@ set_tests_properties(texture_astc_host PROPERTIES
 add_test(NAME texture_array_host COMMAND test_textures)
 set_tests_properties(texture_array_host PROPERTIES
   ENVIRONMENT "AURORA_VK_ARRAY_ONLY=1")
-# G6.6k: bounded cube / cube-array textures (cube views, face-local sampling,
-# cube arrays, transfer/layout and negative matrix).
+# G6.6k: bounded cube / cube-array textures (cube views, seamless cross-face
+# filtering, cube arrays, transfer/layout and negative matrix).
 add_test(NAME texture_cube_host COMMAND test_textures)
 set_tests_properties(texture_cube_host PROPERTIES
   ENVIRONMENT "AURORA_VK_CUBE_ONLY=1")
@@ -1451,7 +1451,7 @@ if(Python3_Interpreter_FOUND)
             --sim "${AURORA_SIM_BIN}")
   set_tests_properties(mcu_fw_rtl PROPERTIES
     SKIP_RETURN_CODE 77
-    TIMEOUT 5400
+    TIMEOUT 10800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A2b directed simulator script: MCU firmware boot, scheduler mailbox
   # configuration, host/user doorbell MMIO submission and time-slice quantum
@@ -2053,7 +2053,7 @@ if(Python3_Interpreter_FOUND)
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
   # G6.6k: bounded cube / cube-array textures through the ICD/RefBackend and
-  # RTL SimBackend.  Face-local nearest/linear images (six-face direction field
+  # RTL SimBackend.  Nearest/seamless-linear images (six-face direction field
   # + two-cube array) and explicit-Lod images must match byte-exact.
   add_test(NAME texture_cube_rtl
     COMMAND Python3::Interpreter

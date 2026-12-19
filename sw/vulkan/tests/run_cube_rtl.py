@@ -4,9 +4,9 @@
 Runs ``test_textures`` in cube-only mode once on the host RefBackend and once
 on the RTL SimBackend.  The executable checks limits, cube-compatible
 create/view validation, tightly packed face-major layout, transfer/readback,
-six-face direction mapping (all six faces hit), face-local nearest/linear
-sampling, cube-array 2-cube sampling, explicit-Lod cube sampling, and the
-negative matrix.  This driver requires byte-identical concatenated case images
+six-face direction mapping (all six faces hit), nearest sampling and
+seamless cross-face linear sampling, cube-array 2-cube sampling,
+explicit-Lod cube sampling, and the negative matrix.  This driver requires byte-identical concatenated case images
 from the two backends and that the RTL run really executed a graphics draw.
 
 Usage: run_cube_rtl.py <test_textures> <icd.json> <outdir>
@@ -29,7 +29,7 @@ MARKERS = (
     "cube array transfer/readback",
     "cube views: 2D face, 2D_ARRAY, subset CUBE_ARRAY and CUBE accepted",
     "cube nearest six faces",
-    "cube linear face-local edges",
+    "cube linear seamless edges",
     "cube explicit Lod0",
     "cube array nearest two cubes",
     "cube array linear two cubes",
