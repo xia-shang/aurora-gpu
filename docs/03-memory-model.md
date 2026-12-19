@@ -82,7 +82,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 | L1I | **G3.5 v2 first increment:** per-CU 32 KiB **2-way set-associative**, 64 B lines (256 sets), exact LRU, four MSHR fill entries with same-line merge and hit-under-miss, a request queue that accepts a fetch during a fill, and PA indexing/tagging (`AuroraConfig.l1iBytes/l1iWays/l1iMshrEntries`). Replies return in request order (`ICacheResp` has no id); the external fill stream stays single-outstanding. A flush drops resident lines and poisons in-flight fills: pre-flush fetches still complete but their lines are not installed. The 64 B line keeps the one-512-bit-transaction L1/L2 ABI | 64+ KiB, 128 B lines, L1I prefetch, a shared L1T for instructions and textures |
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4|8|16`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same external ABI; the pipelined wrapper uses a 16-entry 4-bit external-id table so up to 16 slice transactions overlap. A3b adds opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, requires `l2Pipe`: even/odd set banks with independent `L2StateArray`/data/compression ports and fill-vs-slot overlap) and an opt-in **external-port FR-FCFS-like scheduler** (`AURORA_L2_QOS=1` or `L2_QOS_CTL.bit0`: 1 KiB row, priority atomic > read > write, wait-age, round-robin tie-break). `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 128 B lines/write-back sectors, sector-fill MSHRs, ECC scrub-on-read, cache-policy hints, framebuffer/DCC and lossy compression, full memory controller with refresh/QoS timing and a single-slice reorder queue |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte and naturally aligned 8-byte lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering, sub-word lanes and 16-byte widths |
-| Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths; cache operators; weak/TSO visibility and per-line coherence protocol |
+| Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all selectors, plus the bounded 64-bit global subset `ATOM.{ADD,EXCH,CAS}.U64`/`RED.{ADD,EXCH}.U64` (atomic little-endian word-pair RMW) in the standalone Verilator system; shared 64-bit, 16-bit/16-byte and other 64-bit selectors fault code 1, misalignment code 2; SoC/AXI is best-effort RMW (64-bit bridge path included); `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths and shared 64-bit/16-byte atomics; cache operators; weak/TSO visibility and per-line coherence protocol |
 | Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
 
 ## 2. Address spaces
@@ -815,15 +815,33 @@ and the exact per-field resolve averages the resulting N samples as before.
   even source pair (including uniform source pairs within `UR0..UR15`).
   Inactive lanes neither access nor fault. A misaligned 8-byte address faults
   with code 2; an odd/out-of-range base/destination/source pair, uniform wide
-  destination, or 16-byte atomic faults with code 1. **Atomicity boundary:**
-  the 64-bit load/store is explicitly **non-atomic** at the instruction level:
-  it is two independent 32-bit word transactions, so another lane's concurrent
+  destination, or 16-byte atomic faults with code 1. The narrow-address LLVM
+  compiler now lowers shared `int64_t`/`uint64_t` loads/stores to the
+  dedicated `LDS.64`/`STS.64` path (with dynamic shared offsets,
+  predication/divergence and 8-byte alignment faults); statically misaligned
+  constant shared offsets are rejected at compile time and dynamic/runtime
+  misalignment faults code 2 in both backends. **Atomicity boundary:** the
+  64-bit load/store is explicitly **non-atomic** at the instruction level: it
+  is two independent 32-bit word transactions, so another lane's concurrent
   write may be observed between the low and high words and a predicated/fault
   that aborts the warp does not promise a multi-word rollback. Full 128-bit
-  atomicity is not provided. RTL 64-bit atomics remain unsupported and fault
-  with code 1; the compiler rejects 64-bit shared loads/stores and 64-bit
-  atomics, and `SimBackend` rejects 128-bit/vector memory, 64-bit atomics and
-  unsupported encodings before launching the simulator.
+  atomicity is not provided.
+- **Bounded 64-bit global atomic contract (G2.9).** `ATOM.ADD.U64`,
+  `ATOM.EXCH.U64`, `ATOM.CAS.U64`, `RED.ADD.U64` and `RED.EXCH.U64` operate
+  on naturally aligned 8-byte global addresses as atomic little-endian
+  word-pair RMW transactions (little-endian low/high pair operands and old
+  values in aligned even GPR/UR pairs; CAS compare in an aligned even `rc`
+  pair). SIMTCore/LSU serialises each atomic lane through the single LSU slot,
+  L1D/L2 order same-line loads/stores/32-bit atomics against the RMW (L1D
+  invalidates and poisons in-flight fills; L2 serialises atomic transactions
+  and forwards one 8-byte RMW to the backing store), and the old pair is
+  returned in `rd` for `ATOM` only. Misalignment faults code 2; unsupported
+  64-bit selectors (`MIN/MAX/AND/OR/XOR`, `RED.CAS`), shared 64-bit `ATOMS`,
+  16-byte atomics and malformed register pairs fault code 1; the compiler,
+  emulator, `RefBackend` and `SimBackend` enforce the same subset. The
+  bounded 64-bit atomic subset does **not** provide weak/scoped ordering
+  beyond the device-scope serialised model and does not add 16-byte atomicity;
+  full-width `shaderInt64` remains unadvertised.
 - RTL implements 64/128-bit `LDG`/`STG`/`LDS`/`STS` (including the dedicated
   `LDS.64`/`STS.64` opcodes) as naturally aligned 32-bit word transactions;
   see [`docs/01-isa.md`](01-isa.md) §6. The 64-bit global scalar subset is
@@ -835,12 +853,15 @@ and the exact per-field resolve averages the resulting N samples as before.
 RTL MP/SB gate (§3.4); all scopes still take the conservative GPU handshake.
 The RTL still has no weak-model visibility (no store buffers or scope-aware per-line windows), no class-7
 scoped `LDG`/`STG`/`ATOM`/`RED`/`ATOMS` decode, and GPU/SYS fences invalidate
-L1Ds and flush the whole L2 rather than tracking per-line ownership. 8/16/64-bit
-atomics and SoC-scope atomicity are phase 2; no `LDGSTS`, `LDL`/`STL`. The
+L1Ds and flush the whole L2 rather than tracking per-line ownership.
+Sub-word/16-byte atomics, shared 64-bit atomics, 64-bit atomic selectors
+outside the ADD/EXCH/CAS subset and SoC-scope atomicity are phase 2; no
+`LDGSTS`, `LDL`/`STL`. The
 coalescer (§3.2) groups naturally aligned 4-byte and 8-byte global accesses and
 serialises same-word store groups; 1/2/16-byte and unaligned accesses are
 word-split/fallback on the serialised lane path. 64-bit global loads/stores
-are explicitly non-atomic two-word transactions (see §5). There is still one
+are explicitly non-atomic two-word transactions (see §5), while the bounded
+64-bit global atomics execute as single atomic 8-byte RMWs (see §5). There is still one
 outstanding request per master (`MemArbiter`) with a single-outstanding
 L1/memory path, so a coalesced group is not pipelined. Narrow sub-word
 accesses have no misalignment checks: a misaligned 4-byte load truncates to

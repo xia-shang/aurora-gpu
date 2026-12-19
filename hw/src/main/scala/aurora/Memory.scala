@@ -261,8 +261,9 @@ class L1D(c: AuroraConfig) extends Module {
     val mshrIdx = UInt(mshrBits.W)
     val tag = UInt(opTagBits.W)
     val atomicOp = UInt(3.W)
-    val atomicData = UInt(32.W)
-    val atomicCmp = UInt(32.W)
+    val atomicSize = UInt(2.W)
+    val atomicData = UInt(64.W)
+    val atomicCmp = UInt(64.W)
     val atomicSigned = Bool()
   }
   class ReplyEntry extends Bundle {
@@ -271,7 +272,7 @@ class L1D(c: AuroraConfig) extends Module {
     val line = Bool()
     val wordIdx = UInt(wordBits.W)
     val lineData = UInt(c.dataBits.W)
-    val wordData = UInt(32.W)
+    val wordData = UInt(64.W)
     val useWordData = Bool()
     val waitMshr = Bool()
     val mshrIdx = UInt(mshrBits.W)
@@ -305,7 +306,7 @@ class L1D(c: AuroraConfig) extends Module {
   val replyLine = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
   val replyWordIdx = RegInit(VecInit(Seq.fill(replyDepth)(0.U(wordBits.W))))
   val replyLineData = RegInit(VecInit(Seq.fill(replyDepth)(0.U(c.dataBits.W))))
-  val replyWordData = RegInit(VecInit(Seq.fill(replyDepth)(0.U(32.W))))
+  val replyWordData = RegInit(VecInit(Seq.fill(replyDepth)(0.U(64.W))))
   val replyUseWordData = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
   val replyWaitMshr = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
   val replyMshrIdx = RegInit(VecInit(Seq.fill(replyDepth)(0.U(mshrBits.W))))
@@ -321,10 +322,13 @@ class L1D(c: AuroraConfig) extends Module {
   io.resp.valid := replyHeadValid && replyHeadReady
   io.resp.bits.line := replyLine(replyHead)
   io.resp.bits.lineData := replyLineData(replyHead)
-  io.resp.bits.data := Mux(replyUseWordData(replyHead),
-    replyWordData(replyHead),
+  val replySelectedWord = Mux(replyUseWordData(replyHead),
+    replyWordData(replyHead)(31, 0),
     VecInit(Seq.tabulate(words)(i => replyLineData(replyHead)(32 * i + 31,
       32 * i)))(replyWordIdx(replyHead)))
+  io.resp.bits.data := replySelectedWord
+  io.resp.bits.dataHi := Mux(replyUseWordData(replyHead),
+    replyWordData(replyHead)(63, 32), 0.U)
 
   // Operation queue: fills, write-through stores and atomics are issued in
   // request-processing order onto the single external stream.
@@ -462,6 +466,7 @@ class L1D(c: AuroraConfig) extends Module {
           opQ.io.enq.bits.mshrIdx := target
           opQ.io.enq.bits.tag := 0.U
           opQ.io.enq.bits.atomicOp := 0.U
+          opQ.io.enq.bits.atomicSize := 0.U
           opQ.io.enq.bits.atomicData := 0.U
           opQ.io.enq.bits.atomicCmp := 0.U
           opQ.io.enq.bits.atomicSigned := false.B
@@ -493,6 +498,7 @@ class L1D(c: AuroraConfig) extends Module {
         opQ.io.enq.bits.mshrIdx := 0.U
         opQ.io.enq.bits.tag := nextOpTag
         opQ.io.enq.bits.atomicOp := req.atomicOp
+        opQ.io.enq.bits.atomicSize := req.atomicSize
         opQ.io.enq.bits.atomicData := req.atomicData
         opQ.io.enq.bits.atomicCmp := req.atomicCmp
         opQ.io.enq.bits.atomicSigned := req.atomicSigned
@@ -538,7 +544,7 @@ class L1D(c: AuroraConfig) extends Module {
   io.mem.req.bits.strb := opDeq.bits.strb
   io.mem.req.bits.atomic := opDeq.bits.kind === 2.U
   io.mem.req.bits.atomicOp := opDeq.bits.atomicOp
-  io.mem.req.bits.atomicSize := 2.U
+  io.mem.req.bits.atomicSize := opDeq.bits.atomicSize
   io.mem.req.bits.atomicData := opDeq.bits.atomicData
   io.mem.req.bits.atomicCmp := opDeq.bits.atomicCmp
   io.mem.req.bits.atomicSigned := opDeq.bits.atomicSigned
@@ -613,7 +619,7 @@ class L1D(c: AuroraConfig) extends Module {
              (replyOpTag(i) === memRespOp.tag)) {
           replyReady(i) := true.B
           when(memRespOp.kind === 2.U) {
-            replyWordData(i) := io.mem.resp.bits.data(31, 0)
+            replyWordData(i) := io.mem.resp.bits.data(63, 0)
           }
         }
       }
@@ -726,7 +732,9 @@ class L1D(c: AuroraConfig) extends Module {
       stMemReqs := stMemReqs + 1.U
       stMemBytes := stMemBytes + Mux(opDeq.bits.kind === 1.U,
         PopCount(opDeq.bits.strb).pad(32),
-        Mux(opDeq.bits.kind === 2.U, 4.U(32.W), lineBytes.U(32.W)))
+        Mux(opDeq.bits.kind === 2.U,
+          Mux(opDeq.bits.atomicSize === 3.U, 8.U(32.W), 4.U(32.W)),
+          lineBytes.U(32.W)))
     }
   }
   io.stats.readReqs := stReadReqs

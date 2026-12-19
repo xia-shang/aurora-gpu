@@ -3583,10 +3583,10 @@ static void step() {
   const uint32_t atop2 = dut->io_mem2_req_bits_atomicOp;
   const uint32_t asz1 = dut->io_mem_req_bits_atomicSize;
   const uint32_t asz2 = dut->io_mem2_req_bits_atomicSize;
-  const uint32_t aop1 = dut->io_mem_req_bits_atomicData;
-  const uint32_t aop2 = dut->io_mem2_req_bits_atomicData;
-  const uint32_t acmp1 = dut->io_mem_req_bits_atomicCmp;
-  const uint32_t acmp2 = dut->io_mem2_req_bits_atomicCmp;
+  const uint64_t aop1 = dut->io_mem_req_bits_atomicData;
+  const uint64_t aop2 = dut->io_mem2_req_bits_atomicData;
+  const uint64_t acmp1 = dut->io_mem_req_bits_atomicCmp;
+  const uint64_t acmp2 = dut->io_mem2_req_bits_atomicCmp;
   const bool asgn1 = dut->io_mem_req_bits_atomicSigned;
   const bool asgn2 = dut->io_mem2_req_bits_atomicSigned;
   const uint32_t id1 = dut->io_mem_req_bits_id;
@@ -3627,22 +3627,49 @@ static void step() {
   };
   auto do_req = [&](bool fire, bool write, uint64_t addr, uint64_t strb,
                     uint32_t *data, uint32_t *out, bool atomic, uint32_t atop,
-                    uint32_t asz, uint32_t aoperand, uint32_t acmp,
+                    uint32_t asz, uint64_t aoperand, uint64_t acmp,
                     bool asgn) {
     if (!fire) return;
     memset(out, 0, 16 * sizeof(uint32_t));
     if (atomic) {
-      // 32-bit RMW in the backing store; only size 4B is produced by the RTL.
-      // The old word is returned in the low lane of the 512-bit response.
-      if (asz != 2) {
+      // 32-bit or aligned 64-bit RMW in the backing store (the 64-bit subset
+      // is little-endian pair ADD/EXCH/CAS).  The old value is returned in
+      // the low 32/64 bits of the 512-bit response.
+      if (asz == 2) {
+        const uint32_t oldv = get_word(addr);
+        const uint32_t newv = atomic_rmw(atop, oldv,
+                                         static_cast<uint32_t>(aoperand),
+                                         static_cast<uint32_t>(acmp), asgn);
+        mem_put_word(addr, newv);
+        out[0] = oldv;
+      } else if (asz == 3) {
+        if (addr & 7ull) {
+          fprintf(stderr, "[mem] misaligned 64-bit atomic @0x%llx\n",
+                  (unsigned long long)addr);
+          return;
+        }
+        const uint64_t oldv =
+            static_cast<uint64_t>(get_word(addr)) |
+            (static_cast<uint64_t>(get_word(addr + 4)) << 32);
+        uint64_t newv = oldv;
+        switch (atop) {
+          case 0: newv = oldv + aoperand; break;                  // ADD
+          case 6: newv = aoperand; break;                         // EXCH
+          case 7: newv = oldv == acmp ? aoperand : oldv; break;   // CAS
+          default:
+            fprintf(stderr, "[mem] unsupported 64-bit atomic op %u @0x%llx\n",
+                    atop, (unsigned long long)addr);
+            break;
+        }
+        mem_put_word(addr, static_cast<uint32_t>(newv));
+        mem_put_word(addr + 4, static_cast<uint32_t>(newv >> 32));
+        out[0] = static_cast<uint32_t>(oldv);
+        out[1] = static_cast<uint32_t>(oldv >> 32);
+      } else {
         fprintf(stderr, "[mem] unsupported atomic size %u @0x%llx (old value 0 returned)\n",
                 asz, (unsigned long long)addr);
         return;
       }
-      uint32_t oldv = get_word(addr);
-      uint32_t newv = atomic_rmw(atop, oldv, aoperand, acmp, asgn);
-      mem_put_word(addr, newv);
-      out[0] = oldv;
     } else if (write) {
       for (int i = 0; i < 64; i++)
         if (strb & (1ull << i))

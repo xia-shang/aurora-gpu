@@ -1174,6 +1174,32 @@ class _Sim:
                                  "128-bit load destination is out of range",
                                  lane)
 
+    def _check_atomic64_operands(self, inst: isa.Instruction, op: int,
+                                 selector: int, lane: int | None) -> None:
+        """Validate the bounded 64-bit global atomic subset (docs/01 §6)."""
+        if op == 12:  # ATOMS
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "64-bit shared atomics are not supported "
+                         "(global ATOM/RED only)", lane)
+        allowed = (0, 6) if op == 10 else (0, 6, 7)  # RED / ATOM
+        if selector not in allowed:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"unsupported 64-bit atomic selector {selector} "
+                         f"(ADD/EXCH/CAS subset)", lane)
+        if op == 11:  # ATOM returns an aligned GPR pair
+            if inst.rd_uni or inst.rd & 1 or inst.rd > 30:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"64-bit atomic destination R{inst.rd} is not an "
+                             f"aligned GPR pair", lane)
+        if inst.rb & 1 or inst.rb > 30 or (inst.rb_uni and inst.rb > 14):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"64-bit atomic operand R{inst.rb} is not an aligned "
+                         f"pair", lane)
+        if selector == 7 and (inst.rc & 1 or inst.rc > 30):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"64-bit CAS compare R{inst.rc} is not an aligned "
+                         f"pair", lane)
+
     def _exec_mem(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
         op = inst.op_base
         size, signed = self._mem_type(inst.typ)
@@ -1245,9 +1271,15 @@ class _Sim:
             if inst.imm18 >> 3:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "ATOM/RED immediate byte offset must be zero")
+            first = next(_lanes(mask), None)
+            if size == 8:
+                self._check_atomic64_operands(inst, op, selector, first)
+            addrs = []
             for lane in _lanes(mask):
                 addr = self._global_address(warp, lane, inst, use_offset=False)
                 self._check_bounds(addr, size, len(self.memory), "atomic", lane)
+                addrs.append((lane, addr))
+            for lane, addr in addrs:
                 old = self._atomic(warp, lane, inst, self.memory, addr, size,
                                    selector)
                 if op == 11:
@@ -1261,10 +1293,16 @@ class _Sim:
             if inst.imm18 >> 3:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "ATOMS immediate byte offset must be zero")
+            first = next(_lanes(mask), None)
+            if size == 8:
+                self._check_atomic64_operands(inst, op, selector, first)
+            addrs = []
             for lane in _lanes(mask):
                 addr = self._shared_address(warp, lane, inst, use_offset=False)
                 self._check_bounds(addr, size, len(self.shared), "shared atomic",
                                    lane)
+                addrs.append((lane, addr))
+            for lane, addr in addrs:
                 old = self._atomic(warp, lane, inst, self.shared, addr, size,
                                    selector)
                 self._write_atomic_result(warp, lane, inst, old, size)

@@ -2179,15 +2179,106 @@ void test_atomics() {
               "misaligned atomic diagnostic");
     }
 
+    // Direct LLVM IR: the bounded 64-bit atomic subset rejects unsupported
+    // selectors, shared pointers and misaligned addresses loudly.
+    auto rejects64 = [&](const std::string& ir, const char* needle,
+                         const char* what) {
+        aurora::llvm_backend::BackendResult br =
+            aurora::llvm_backend::llvm_ir_to_aisa(ir, {}, {}, 0);
+        CHECK(!br.ok, what);
+        CHECK(br.error.find(needle) != std::string::npos,
+              (std::string(what) + " diagnostic").c_str());
+    };
+    const std::string b64 =
+        "define void @main() {\nentry:\n"
+        "  %p = call ptr @aurora.buffer(i32 256)\n";
+    rejects64(b64 +
+                  "  %o = call i64 @aurora.atomic_i64(ptr %p, i64 1, i64 0, "
+                  "i32 1, i32 6, i32 1, i32 0)\n  ret void\n}\n",
+              "64-bit atomic selector", "64-bit atomic MIN rejected");
+    rejects64("define void @main() {\nentry:\n"
+              "  %p = call ptr @aurora.shared(i32 0)\n"
+              "  %o = call i64 @aurora.atomic_i64(ptr %p, i64 1, i64 0, "
+              "i32 0, i32 6, i32 1, i32 0)\n  ret void\n}\n",
+              "64-bit shared", "64-bit shared atomic rejected");
+    rejects64(b64 +
+                  "  %q = getelementptr i8, ptr %p, i64 4\n"
+                  "  %o = call i64 @aurora.atomic_i64(ptr %q, i64 1, i64 0, "
+                  "i32 0, i32 6, i32 1, i32 0)\n  ret void\n}\n",
+              "8-byte aligned", "misaligned 64-bit atomic rejected");
+
+    // Compiled 64-bit global atomics: ADD/EXCH/CAS lowering and execution.
     const std::vector<uint8_t> blob64 = read_file(shader("atomic64.spv"));
+    CHECK(!blob64.empty(), "atomic64.spv present");
     if (!blob64.empty()) {
         aurora::LlvmCompileResult lr64 =
             aurora::compile_spirv_llvm(blob64.data(), blob64.size(), {});
-        CHECK(!lr64.result.ok, "64-bit atomic shader rejected");
-        CHECK(lr64.result.error.find("64-bit") != std::string::npos,
-              "64-bit atomic diagnostic");
-        CHECK(lr64.result.error.find("not supported") != std::string::npos,
-              "64-bit atomic diagnostic is explicit");
+        CHECK(lr64.result.ok, ("atomic64 compile: " + lr64.result.error).c_str());
+        if (lr64.result.ok) {
+            CHECK(lr64.result.bindings.size() == 2,
+                  "atomic64 binding count");
+            uint32_t a64 = 0;
+            for (uint64_t w : lr64.result.code) {
+                const aurora::aisa::Instr in =
+                    aurora::aisa::Instr::decode(w);
+                if (in.cls == aurora::aisa::CLS_MEM &&
+                    in.op_base() == aurora::aisa::mem::ATOM &&
+                    in.typ == aurora::aisa::TYP_U64)
+                    ++a64;
+            }
+            CHECK(a64 == 3, "atomic64 emits 3 ATOM.U64 words");
+            aurora::Memory am;
+            std::string aerr;
+            const uint64_t bbuf = am.allocate(4096, 64, &aerr);
+            const uint64_t obuf = am.allocate(4096, 64, &aerr);
+            CHECK(bbuf && obuf, "atomic64 allocations");
+            if (bbuf && obuf) {
+                std::vector<uint8_t> bi(4096, 0), bo(4096, 0);
+                const uint64_t sentinel = 0xFEDCBA9876543210ull;
+                std::memcpy(bi.data() + 8, &sentinel, 8);
+                const uint64_t five = 5;
+                std::memcpy(bi.data() + 16, &five, 8);
+                CHECK(am.write(bbuf, bi.data(), bi.size(), &aerr) &&
+                          am.write(obuf, bo.data(), bo.size(), &aerr),
+                      "atomic64 init write");
+                aurora::Kernel ak = make_kernel(
+                    lr64.result, 1, {{{0, 0}, bbuf}, {{0, 1}, obuf}}, {});
+                auto ab = aurora::make_ref_backend();
+                const aurora::DispatchResult ar = ab->dispatch(ak, am);
+                CHECK(ar.ok, ("atomic64 RefBackend: " +
+                              ar.fault.message).c_str());
+                if (ar.ok) {
+                    std::vector<uint8_t> br(4096, 0), orr(4096, 0);
+                    CHECK(am.read(bbuf, br.data(), br.size(), &aerr) &&
+                              am.read(obuf, orr.data(), orr.size(), &aerr),
+                          "atomic64 readback");
+                    auto r64 = [](const std::vector<uint8_t>& v,
+                                  size_t off) -> uint64_t {
+                        uint64_t x = 0;
+                        std::memcpy(&x, v.data() + off, 8);
+                        return x;
+                    };
+                    CHECK(r64(br, 0) == 528ull, "atomic64 ADD final");
+                    CHECK(r64(br, 8) == 0x11Full,
+                          "atomic64 EXCH final");
+                    CHECK(r64(br, 16) == 0x1000ull,
+                          "atomic64 CAS final");
+                    uint32_t bad = 0;
+                    for (uint32_t i = 0; i < 32; ++i) {
+                        const uint64_t want_add =
+                            static_cast<uint64_t>(i) * (i + 1u) / 2u;
+                        const uint64_t want_exch =
+                            i == 0 ? sentinel : (0x100ull + i - 1u);
+                        const uint64_t want_cas =
+                            i == 0 ? 5ull : 0x1000ull;
+                        if (r64(orr, 8 * i) != want_add) ++bad;
+                        if (r64(orr, 8 * (32 + i)) != want_exch) ++bad;
+                        if (r64(orr, 8 * (64 + i)) != want_cas) ++bad;
+                    }
+                    CHECK(bad == 0, "atomic64 old values exact");
+                }
+            }
+        }
     }
 }
 
@@ -2569,13 +2660,47 @@ void test_i64_alu() {
         "define void @main() {\n"
         "entry:\n"
         "  %p = call ptr @aurora.shared(i32 0)\n"
+        "  %g = call ptr @aurora.buffer(i32 256)\n"
+        "  store i64 1234605616436508552, ptr %p, align 8\n"
+        "  %p8 = getelementptr i8, ptr %p, i64 8\n"
+        "  store i64 72623859790382856, ptr %p8, align 8\n"
         "  %x = load i64, ptr %p, align 8\n"
+        "  %y = load i64, ptr %p8, align 8\n"
+        "  %z = add i64 %x, %y\n"
+        "  store i64 %z, ptr %g, align 8\n"
         "  ret void\n"
         "}\n";
     br = aurora::llvm_backend::llvm_ir_to_aisa(sh64_ir, {}, {}, 0);
-    CHECK(!br.ok, "64-bit shared load rejected loudly");
-    CHECK(br.error.find("64-bit shared-memory") != std::string::npos,
-          "64-bit shared load diagnostic");
+    CHECK(br.ok, ("64-bit shared IR: " + br.error).c_str());
+    if (br.ok) {
+        CHECK(br.listing.find("LDS.64") != std::string::npos,
+              "64-bit shared load emits LDS.64");
+        CHECK(br.listing.find("STS.64") != std::string::npos,
+              "64-bit shared store emits STS.64");
+        std::vector<uint32_t> sw;
+        CHECK(run_single_buffer(br.code, {256}, 1, &sw),
+              "64-bit shared RefBackend run");
+        auto out64 = [&](size_t lo) -> uint64_t {
+            if (lo + 1 >= sw.size()) return 0;
+            return static_cast<uint64_t>(sw[lo]) |
+                   (static_cast<uint64_t>(sw[lo + 1]) << 32);
+        };
+        CHECK(out64(0) == 1234605616436508552ull + 72623859790382856ull,
+              "64-bit shared round-trip/endian");
+    }
+    const std::string sh64_bad_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %p = call ptr @aurora.shared(i32 0)\n"
+        "  %q = getelementptr i8, ptr %p, i64 4\n"
+        "  %x = load i64, ptr %q, align 8\n"
+        "  ret void\n"
+        "}\n";
+    br = aurora::llvm_backend::llvm_ir_to_aisa(sh64_bad_ir, {}, {}, 0);
+    CHECK(!br.ok, "misaligned 64-bit shared load rejected loudly");
+    CHECK(br.error.find("misaligned 64-bit shared-memory") !=
+              std::string::npos,
+          "misaligned 64-bit shared load diagnostic");
 
     // Compiled 64-bit wide kernel: multiply, unsigned/signed divide and
     // remainder (GLSL % emits OpSMod, lowered as SRem + sign correction),
@@ -2894,19 +3019,89 @@ void test_i64_memory() {
               "i64 load/store round-trip and add");
     }
 
-    // Shared 64-bit stores remain explicitly outside the bounded contract.
-    const std::string sh64_store_ir =
+    // Compiled shared int64_t/uint64_t load/store kernel (dynamic index,
+    // divergence, barrier) runs on RefBackend and emits dedicated LDS/STS.64.
+    const std::vector<uint8_t> shblob = read_file(shader("int64_shared.spv"));
+    CHECK(!shblob.empty(), "int64_shared.spv present");
+    if (!shblob.empty()) {
+        aurora::LlvmCompileResult slr =
+            aurora::compile_spirv_llvm(shblob.data(), shblob.size(), {});
+        CHECK(slr.result.ok, ("int64_shared compile: " +
+                              slr.result.error).c_str());
+        if (slr.result.ok) {
+            bool saw_lds64 = false, saw_sts64 = false;
+            for (uint64_t w : slr.result.code) {
+                const aurora::aisa::Instr in =
+                    aurora::aisa::Instr::decode(w);
+                if (in.cls != aurora::aisa::CLS_MEM) continue;
+                if (in.op_base() == aurora::aisa::mem::LDS64)
+                    saw_lds64 = true;
+                if (in.op_base() == aurora::aisa::mem::STS64)
+                    saw_sts64 = true;
+            }
+            CHECK(saw_lds64, "int64_shared emits LDS.64");
+            CHECK(saw_sts64, "int64_shared emits STS.64");
+            aurora::Memory sm;
+            std::string serr;
+            const uint64_t sin = sm.allocate(256, 16, &serr);
+            const uint64_t sout = sm.allocate(256, 16, &serr);
+            CHECK(sin && sout, "int64_shared allocations");
+            if (sin && sout) {
+                std::vector<uint8_t> hi(256, 0), ho(256, 0);
+                uint64_t in64[32];
+                for (uint32_t i = 0; i < 32; ++i) {
+                    in64[i] = (0x9E3779B97F4A7C15ull * (i + 1)) ^
+                              (static_cast<uint64_t>(i) << 29);
+                    std::memcpy(hi.data() + 8 * i, &in64[i], 8);
+                }
+                CHECK(sm.write(sin, hi.data(), hi.size(), &serr) &&
+                          sm.write(sout, ho.data(), ho.size(), &serr),
+                      "int64_shared init write");
+                aurora::Kernel sk = make_kernel(
+                    slr.result, 1, {{{0, 0}, sin}, {{0, 1}, sout}}, {});
+                auto sb = aurora::make_ref_backend();
+                const aurora::DispatchResult sr = sb->dispatch(sk, sm);
+                CHECK(sr.ok, ("int64_shared RefBackend: " +
+                              sr.fault.message).c_str());
+                if (sr.ok) {
+                    CHECK(sm.read(sout, ho.data(), ho.size(), &serr),
+                          "int64_shared readback");
+                    uint64_t sh[32] = {};
+                    uint32_t sbad = 0;
+                    for (uint32_t lid = 0; lid < 32; ++lid)
+                        sh[lid] = (lid & 1u) == 0u
+                                      ? in64[lid]
+                                      : (0ull - in64[lid]);
+                    for (uint32_t lid = 0; lid < 32; ++lid) {
+                        const uint32_t idx = (lid * 7u + 3u) & 31u;
+                        uint64_t z = sh[idx] ^ in64[lid];
+                        if ((lid & 2u) != 0u) z = ~z;
+                        uint64_t got = 0;
+                        std::memcpy(&got, ho.data() + 8 * lid, 8);
+                        if (got != z) ++sbad;
+                    }
+                    CHECK(sbad == 0, "int64_shared RefBackend exact");
+                    std::printf("  int64_shared/LLVM: %zu AISA words, "
+                                "LDS.64/STS.64 RefBackend exact\n",
+                                slr.result.code.size());
+                }
+            }
+        }
+    }
+    const std::string sh64_bad_store_ir =
         "define void @main() {\n"
         "entry:\n"
         "  %p = call ptr @aurora.shared(i32 0)\n"
-        "  store i64 7, ptr %p, align 8\n"
+        "  %q = getelementptr i8, ptr %p, i64 4\n"
+        "  store i64 7, ptr %q, align 8\n"
         "  ret void\n"
         "}\n";
-    aurora::llvm_backend::BackendResult sr =
-        aurora::llvm_backend::llvm_ir_to_aisa(sh64_store_ir, {}, {}, 0);
-    CHECK(!sr.ok, "64-bit shared store rejected loudly");
-    CHECK(sr.error.find("64-bit shared-memory") != std::string::npos,
-          "64-bit shared store diagnostic");
+    aurora::llvm_backend::BackendResult sr_bad =
+        aurora::llvm_backend::llvm_ir_to_aisa(sh64_bad_store_ir, {}, {}, 0);
+    CHECK(!sr_bad.ok, "misaligned 64-bit shared store rejected loudly");
+    CHECK(sr_bad.error.find("misaligned 64-bit shared-memory") !=
+              std::string::npos,
+          "misaligned 64-bit shared store diagnostic");
 
     std::printf("  int64_mem/LLVM: %zu AISA words (%u LDG.U64 / %u STG.U64), "
                 "%llu instr, wide+narrow RefBackend ok\n",

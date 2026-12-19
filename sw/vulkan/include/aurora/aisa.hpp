@@ -368,6 +368,9 @@ Instr make_ldg(int rd, int ra, int32_t offset, uint8_t typ = TYP_U32);
 Instr make_stg(int ra, int rb, int32_t offset, uint8_t typ = TYP_U32);
 Instr make_lds(int rd, int ra, int32_t offset, uint8_t typ = TYP_U32);
 Instr make_sts(int ra, int rb, int32_t offset, uint8_t typ = TYP_U32);
+// Dedicated 64-bit shared-memory forms (opcodes 18/19).
+Instr make_lds64(int rd, int ra, int32_t offset);
+Instr make_sts64(int ra, int rb, int32_t offset);
 Instr make_ldc(int rd, int32_t offset, uint8_t typ = TYP_U32);
 Instr make_mov(int rd, int ra);
 Instr make_mov_ur(int rd, int ur);
@@ -396,9 +399,10 @@ Instr make_kill();
 Instr make_bar_sync();
 Instr make_membar(uint32_t scope);
 // Atomic RMW (`docs/01-isa.md` §6).  `selector` is an `aisa::atom` value.
-// `typ` carries the 32-bit width/signedness (TYP_U32/TYP_S32; the RTL faults
-// on other atomic widths).  `rb` is the operand, `rc` the CAS compare value;
-// ATOM/ATOMS return the pre-update word in `rd`, RED writes no destination.
+// `typ` carries the width/signedness: 32-bit TYP_U32/TYP_S32 or the bounded
+// 64-bit global TYP_U64 subset (ADD/EXCH/CAS for ATOM; ADD/EXCH for RED).
+// `rb` is the operand, `rc` the CAS compare value; ATOM/ATOMS return the
+// pre-update word/pair in `rd`, RED writes no destination.
 Instr make_red(int ra, int rb, int rc, uint8_t typ, uint8_t selector);
 Instr make_atom(int rd, int ra, int rb, int rc, uint8_t typ, uint8_t selector);
 Instr make_atoms(int rd, int ra, int rb, int rc, uint8_t typ, uint8_t selector);

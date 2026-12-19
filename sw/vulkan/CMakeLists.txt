@@ -238,7 +238,7 @@ add_custom_target(shader_llm_features ALL
   DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
 
 # GLSL.std.450 breadth kernels (float and integer).
-foreach(shader glsl_math glsl_math_rtl glsl_int switch atomic atomic64 int64_alu int64_wide int64_mem)
+foreach(shader glsl_math glsl_math_rtl glsl_int switch atomic atomic64 int64_alu int64_wide int64_mem int64_shared)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -889,7 +889,7 @@ target_compile_definitions(test_llvm_compiler PRIVATE
 add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_shared_rotate shader_llm_features shader_glsl_math shader_glsl_int
   shader_switch shader_atomic shader_atomic64 shader_int64_alu shader_int64_wide
-  shader_int64_mem
+  shader_int64_mem shader_int64_shared
   shader_triangle_vert
   shader_triangle_frag shader_cube_vert shader_cube_frag shader_depth_tri_vert
   shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
@@ -1282,8 +1282,8 @@ target_compile_definitions(test_sim_backend PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_divergent_loop shader_divergent_phi shader_glsl_math shader_glsl_int
-  shader_glsl_math_rtl shader_switch shader_atomic shader_int64_alu shader_int64_wide
-  shader_int64_mem
+  shader_glsl_math_rtl shader_switch shader_atomic shader_atomic64
+  shader_int64_alu shader_int64_wide shader_int64_mem shader_int64_shared
   shader_storage_image shader_storage_image_rtl shader_descriptor_indexing
   shader_bda shader_subgroup_vote shader_subgroup_arith
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent
@@ -1345,6 +1345,23 @@ if(Python3_Interpreter_FOUND)
             --sim "${AURORA_SIM_BIN}" --kind mem64 --seeds 8
             --instructions 80 --skip-if-missing)
   set_tests_properties(random_isa_mem64_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1200)
+  # G2.9 bounded 64-bit global atomics (ADD/EXCH/CAS/RED) directed
+  # differential and seeded random atom64 corpus. Both skip (77) without the
+  # simulator.
+  add_test(NAME atomic64_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_atomic64_sim.py"
+            --sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(atomic64_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1200)
+  add_test(NAME random_isa_atomic64_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/random_isa/run_random_isa.py"
+            --sim "${AURORA_SIM_BIN}" --kind atom64 --seeds 8
+            --instructions 60 --skip-if-missing)
+  set_tests_properties(random_isa_atomic64_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 1200)
   # G3.3b raw AISA subgroup/warp ops + per-lane EXIT codes on the RTL model:

@@ -11,14 +11,16 @@ class AuroraMemReq(c: AuroraConfig) extends Bundle {
   val strb = UInt((c.dataBits / 8).W)
   val id = UInt(4.W)
   // Atomic sideband. `atomic` marks a read-modify-write; the backing memory
-  // performs the RMW in one indivisible step and returns the old 32-bit word
-  // in `resp.data(31,0)`. `write` is false on atomic requests. Only 4-byte
-  // atomics are implemented in the RTL (`atomicSize=2`, 0=1B/1=2B/2=4B).
+  // performs the RMW in one indivisible step and returns the old value in
+  // `resp.data(63,0)` (little-endian low/high words). `write` is false on
+  // atomic requests. `atomicSize` encodes 0=1B/1=2B/2=4B/3=8B; the RTL emits
+  // 4-byte atomics (`atomicSize=2`) and the bounded 64-bit global atomic
+  // subset (`atomicSize=3`).
   val atomic = Bool()
   val atomicOp = UInt(3.W)
   val atomicSize = UInt(2.W)
-  val atomicData = UInt(32.W)
-  val atomicCmp = UInt(32.W)
+  val atomicData = UInt(64.W)
+  val atomicCmp = UInt(64.W)
   val atomicSigned = Bool()
 }
 
@@ -50,16 +52,20 @@ class L1Req(c: AuroraConfig) extends Bundle {
   val line = Bool()
   val lineData = UInt(c.dataBits.W)
   val lineStrb = UInt((c.dataBits / 8).W)
-  // 32-bit atomic RMW sideband (see [[AuroraMemReq]]).
+  // Atomic RMW sideband (see [[AuroraMemReq]]). 4- and 8-byte atomics use
+  // the low 32/64 bits of `atomicData`/`atomicCmp`.
   val atomic = Bool()
   val atomicOp = UInt(3.W)
-  val atomicData = UInt(32.W)
-  val atomicCmp = UInt(32.W)
+  val atomicSize = UInt(2.W)
+  val atomicData = UInt(64.W)
+  val atomicCmp = UInt(64.W)
   val atomicSigned = Bool()
 }
 
 class L1Resp(c: AuroraConfig) extends Bundle {
   val data = UInt(32.W)
+  // High word of a 64-bit atomic's pre-update value (little-endian).
+  val dataHi = UInt(32.W)
   // Echo of `L1Req.line` and, for a line read, the filled 512-bit line.
   val line = Bool()
   val lineData = UInt(c.dataBits.W)

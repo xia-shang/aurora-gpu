@@ -1,13 +1,18 @@
 #version 450
-// Negative compiler vector: 64-bit atomics are outside the AISA RTL subset
-// (32-bit ATOM/ATOMS only), so the front-end must reject this shader with a
-// diagnostic instead of scalarising it into non-atomic operations.
+// Bounded 64-bit global atomic compiler vector (docs/01-isa.md §6):
+// uint64_t atomicAdd/atomicExchange/atomicCompSwap on a global storage
+// buffer lower to ATOM.ADD/EXCH/CAS.U64 and return the old little-endian
+// 64-bit pair.
 #extension GL_EXT_shader_atomic_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(local_size_x = 32) in;
 layout(std430, set = 0, binding = 0) buffer B { uint64_t v[]; } b;
+layout(std430, set = 0, binding = 1) buffer O { uint64_t old[]; } o;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    b.v[0] = atomicAdd(b.v[0], uint64_t(i));
+    o.old[i] = atomicAdd(b.v[0], uint64_t(i) + 1u);
+    o.old[32u + i] = atomicExchange(b.v[1], uint64_t(i) + 0x100u);
+    o.old[64u + i] = atomicCompSwap(b.v[2], uint64_t(5u),
+                                    uint64_t(i) + 0x1000u);
 }

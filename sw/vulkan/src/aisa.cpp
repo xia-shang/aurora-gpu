@@ -247,6 +247,14 @@ std::string Instr::disasm(uint64_t pc) const {
             if (base == mem::LDC) {
                 std::snprintf(buf, sizeof buf, " R%u, [%d]", rd, simm18());
                 out += buf;
+            } else if (base == mem::LDS64) {
+                std::snprintf(buf, sizeof buf, " R%u, [R%u+%d]", rd, ra,
+                              simm18());
+                out += buf;
+            } else if (base == mem::STS64) {
+                std::snprintf(buf, sizeof buf, " [R%u+%d], R%u", ra, simm18(),
+                              rb);
+                out += buf;
             } else if (base == mem::LDG || base == mem::LD || base == mem::LDS ||
                        base == mem::LDL) {
                 out += typ_suffix_mem(typ);
@@ -578,6 +586,28 @@ Instr make_sts(int ra, int rb, int32_t offset, uint8_t typ) {
     i.rb = static_cast<uint8_t>(rb);
     i.imm18 = static_cast<uint32_t>(offset) & 0x3FFFF;
     i.typ = typ;
+    return i;
+}
+
+Instr make_lds64(int rd, int ra, int32_t offset) {
+    Instr i;
+    i.cls = CLS_MEM;
+    i.op = mem::LDS64;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.imm18 = static_cast<uint32_t>(offset) & 0x3FFFF;
+    i.typ = TYP_U64;
+    return i;
+}
+
+Instr make_sts64(int ra, int rb, int32_t offset) {
+    Instr i;
+    i.cls = CLS_MEM;
+    i.op = mem::STS64;
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    i.imm18 = static_cast<uint32_t>(offset) & 0x3FFFF;
+    i.typ = TYP_U64;
     return i;
 }
 
