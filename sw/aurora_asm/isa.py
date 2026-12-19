@@ -954,6 +954,7 @@ RB_PAIR_IMM = _o("pair_or_imm", "rb")
 RB_SCALAR_IMM = _o("scalar_or_imm", "rb")
 RB_PAIR_IMM_RC = _o("pair_or_imm_rc", "rb")
 RC = _o("gpr", "rc")
+RC_OPT = _o("gpr", "rc", optional=True)
 RC_PAIR = _o("gpr_pair", "rc")
 RA_IMM = _o("gpr_or_imm", "ra")
 RB_IMM = _o("gpr_or_imm", "rb")
@@ -1320,10 +1321,12 @@ _TEX_INFOS: list[OpInfo] = [
         notes="sample like TEX with explicit F32 LOD in ra+2; "
               "rd..rd+3 = RGBA F32"),
     OpInfo(
-        "TEX.GRAD", CLS_TEX, 6, (RD, RA, RB), default_typ=TYP_F32,
+        "TEX.GRAD", CLS_TEX, 6, (RD, RA, RB, RC_OPT), default_typ=TYP_F32,
         notes="sample with implicit LOD from the UV gradients in "
               "ra+2..ra+5 (ddx_u, ddx_v, ddy_u, ddy_v); TMU computes the "
-              "mip; compare adds the reference at ra+6; rd..rd+3 = RGBA F32"),
+              "mip; compare adds the reference at ra+6; on volume descriptors "
+              "optional rc names the first of two F32 registers holding "
+              "(ddx_w, ddy_w); rd..rd+3 = RGBA F32"),
     OpInfo(
         "TEX.CUBE", CLS_TEX, 9, (RD, RA, RB, RC), default_typ=TYP_F32,
         notes="cube/cube-array shadow implicit-LOD compare (gradient operand "
@@ -1868,6 +1871,8 @@ def _format_operand(inst: Instruction, opnd: Operand,
                     info: OpInfo | None = None) -> str | None:
     kind = opnd.kind
     if kind == "gpr":
+        if opnd.optional and getattr(inst, opnd.role) == 0:
+            return None
         return _format_absneg(inst, opnd)
     if kind == "gpr_pair":
         return _format_register(inst, opnd.role)

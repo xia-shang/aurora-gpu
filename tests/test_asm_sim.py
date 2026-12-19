@@ -325,6 +325,15 @@ class TestEncoding(unittest.TestCase):
             self.assertEqual(inst.ra, 6)
             self.assertEqual(inst.rb, 3)
             self.assertIn(text.split()[0], isa.disasm(word, 0))
+        # G6.6p: TEX.GRAD's optional rc names the volume W-gradient pair
+        # (rc=0 disassembles with the original three operands).
+        w3 = assembler.assemble("TEX.GRAD R12, R6, R3").text_words[0]
+        self.assertEqual(isa.decode(w3).rc, 0)
+        self.assertEqual(isa.disasm(w3, 0), "TEX.GRAD R12, R6, R3")
+        w4 = assembler.assemble("TEX.GRAD R12, R6, R3, R8").text_words[0]
+        self.assertEqual(isa.decode(w4).rc, 8)
+        self.assertEqual(isa.disasm(w4, 0),
+                         "TEX.GRAD R12, R6, R3, R8")
 
     def test_disasm_readable_forms(self) -> None:
         cases = {

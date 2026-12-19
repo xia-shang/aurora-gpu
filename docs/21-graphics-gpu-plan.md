@@ -11,17 +11,19 @@ decomposition, gap table and A0–A6 evolution phases are in
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md).
 
 **Snapshot (2026-12-19).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-de-tensor) is complete. The latest merged feature increments are G6.6n
-seamless cross-face cube filtering, G6.5h 4x/8x alpha-to-coverage and
-alpha-to-one, A2e bounded hardware completion-queue writer/DMA with IRQ
-status, and G2.8 narrow-address scalar 64-bit global memory. The combined
-post-merge rebuild and targeted regression batch is recorded in
-[`06-verification.md`](06-verification.md) §9: 133 CTest entries / 77 skipped
-without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` 54
-rows (52 passed + 2 skipped), and Python 561 tests / 5 skipped, with the
-checked-in default contracts unchanged (vecadd 1,018 / saxpy 6,138 /
-shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
-`max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Merged on master:
+de-tensor) is complete. The latest feature increments are G6.6p bounded
+3D/volume anisotropy and shadow-compare anisotropy (plus G6.6o rotated
+elliptical anisotropy and cube shadows, G6.6n seamless cross-face cube
+filtering, G6.5h 4x/8x alpha-to-coverage and alpha-to-one, A2e bounded
+hardware completion-queue writer/DMA with IRQ status, A2d persistence and
+completion records, and G2.8/G2.9 bounded 64-bit memory). The focused rebuild
+and regression batch is recorded in [`06-verification.md`](06-verification.md)
+§9: the Vulkan CTest configuration has 135 entries / 78 skipped
+(`ctest --test-dir build/vulkan --show-only=json-v1`) without optional
+simulators or `DEQP_VK_BIN`, and the checked-in default contracts remain
+unchanged (vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 cycles; G3
+`g3_dual_mem` 297 grid cycles / `max_pending=2`; L1D 410; L1I 306; L2 1,064
+cycles).
 - **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
   indexed draw, strip/fan restart, adjacency, instancing/divisors, wide lines
   1..8), clipping/culling/viewport, top-left rule and 2x2 quads,
@@ -35,10 +37,11 @@ shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
   target-0 threshold and format-max alpha semantics); compute-based geometry
   staging (no hardware GS/TS); TMU RGBA8/sRGB, BC1-BC5, bounded ASTC LDR
   4x4/6x6/8x8, mips/trilinear, mirror/border, R8/R16/D16/D32 shadow compare
-  with 2x2 PCF, implicit LOD, bounded major-axis 1/2/4-tap anisotropy, integer
-  formats, 2D arrays up to 64 layers, cube/cube-arrays up to 60 face layers
-  with seamless cross-face filtering within one cube, and 3D volumes up to
-  depth 256 with slice-local 2D/3D filtering.
+  with 2x2 PCF, implicit LOD, bounded rotated elliptical 1/2/4/8-tap
+  anisotropy with G6.6p 3D/volume U/V/W budgets and compare+anisotropy,
+  integer formats, 2D arrays up to 64 layers, cube/cube-arrays up to 60 face
+  layers with seamless cross-face filtering within one cube, and 3D volumes
+  up to depth 256 with slice-local 2D/3D filtering.
 - **Vulkan 1.3 graphics + general compute ICD:** dynamic rendering and render
   passes (MRT/shared depth, 4×/8× MSAA), descriptor indexing/buffer device
   address subsets (bounded/ host-only BDA; RTL narrow-address BDA rejected),
@@ -73,7 +76,7 @@ graphics/compute overlap with separate physical pipelines, RF/shared-memory
 save/restore and mid-WG/mid-DRAW preemption, rasterizer/ROP/DMA MMU
 translation plus two-stage/ATS and coherence, hardware geometry/tessellation,
 per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives and averaged-centroid
-subsets, anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse, 128 B L2 lines/write-back/sector-fill MSHRs/ECC
+subsets, anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse/3D budget, 128 B L2 lines/write-back/sector-fill MSHRs/ECC
 scrub/cache-policy hints/full memory controller, 8/16-bit/FP64/R32..R63,
 shared/other 64-bit atomics and vector memory, real CTS/FPGA/timing updates
 for new features.
@@ -236,7 +239,9 @@ Safe parallel bundles:
   sampling and ROP/MSAA resolve; the Vulkan ICD exercises it headlessly with
   pixel/reference differentials. Remaining product gaps are concentrated in
   throughput/scale-out (SIMD datapaths, RF/export, 4 TMUs/SM, L0/L1T, ROP
-  rate), hardware geometry/tessellation, anisotropy beyond the bounded rotated-ellipse contract,
+  rate), hardware geometry/tessellation, anisotropy beyond the bounded
+  rotated-ellipse/3D contract (no GLSL `sampler3DShadow`; SPIR-V/raw/TMU
+  covered),
   per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives,
   true graphics/compute overlap, RF/mid-DRAW preemption, raster/ROP/DMA MMU
   translation/two-stage/ATS, wider L2/memory-controller features and a real CTS
@@ -296,7 +301,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M4 | Stencil + D24S8/D32S8 and stencil ops | D24S8/D32S8 stencil ops, write masks, fast clear, per-sample MSAA stencil and stencil-aware early-Z landed; mutating-stencil early-Z shadow state and full CTS subset remain open | ROP v2 format/stencil TB, `msaa_stencil_rtl`, `earlyz_stencil_rtl`; CTS subset |
 | M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | ROP v2 RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 formats, nine blend modes, write masks, fast clear, D24/D32 depth/stencil and 1-4 MRT landed; one fragment/iteration throughput, blend factor/op pairs outside the nine modes and full CTS subset open | ROP v2 TB/random model, `rop_v2_rtl`/`mrt_rtl`, format × blend matrix vs reference |
 | M6 | 4× MSAA on RTL + resolve; 8× important | 4×/8× RTL fixed-pattern MSAA, exact resolve, per-sample D24S8/D32S8 stencil, fast clear, non-RGBA8 colour/depth-stencil resolve breadth, per-sample/fractional/centroid shading, alpha-to-coverage ordered target-0 threshold masks and alpha-to-one format-max alpha landed; per-sample early-Z/Hi-Z, MSAA derivatives and averaged-centroid subsets open | `msaa_rtl`, `msaa_stencil_rtl`, `msaa_breadth_rtl`, `sample_shading_rtl`, `centroid_fractional_rtl` byte-exact differentials; negative matrix |
-| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes, seamless cross-face cube filtering, bounded rotated elliptical anisotropy and implicit-LOD cube shadow compare landed; 1 TMU/CU, anisotropy beyond the bounded 1/2/4/8-tap ellipse, ASTC HDR/other block sizes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
+| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes with bounded U/V/W anisotropy, seamless cross-face cube filtering, bounded rotated elliptical anisotropy, compare+anisotropy and implicit-LOD cube shadow compare landed; 1 TMU/CU, anisotropy beyond the bounded 1/2/4/8-tap ellipse/3D budget, GLSL 3D-shadow surface, ASTC HDR/other block sizes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
 | M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), non-RGBA8 colour/depth-stencil resolve breadth landed; one subpass; dynamic render-pass resolve/stencil/combined depth-stencil attachments, input attachments and full CTS subset open | `vkCmdBeginRendering`/MRT/subpass tests, `dynamic_rendering_mrt_rtl`; negative matrix |
 | M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | Bounded storage-buffer descriptor arrays with dynamic push-constant indexing and host validation landed; broad update-after-bind/dynamic-offset/partially-bound/image-array coverage and CTS subset remain open | `llm_extensions`, `sim_backend_unit`, descriptor-indexing shader; negative matrix |
 | M10 | Buffer device address | Host-side BDA validation and `buffer_reference` execution on RefBackend landed; compile/advertisement is bounded and RTL narrow-address BDA is loudly rejected | BDA positive/negative tests, CTS BDA subset |

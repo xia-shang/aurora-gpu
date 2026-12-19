@@ -58,17 +58,41 @@ emulator, RefBackend and this bench (`texture_aniso_ellipse` in
 `backend.hpp`). `TEX.CUBE` (class-5 opcode 9) carries direction x/y/z, gradients and an `rc` compare
 reference for cube/cube-array implicit-LOD shadow compare with seamless
 cross-face compare taps; legacy cube compare `TEX.GRAD` (reference slot
-conflicts with z), compare+anisotropy and non-cube `TEX.CUBE` fault code 1.
+conflicts with z) and non-cube `TEX.CUBE` fault code 1.
+G6.6p adds bounded 3D/volume anisotropy and shadow-compare anisotropy:
+`TEX.GRAD` on a volume reads optional `rc..rc+1` as raw `(ddx_w, ddy_w)`
+(scaled by depth) and combines the rotated UV ellipse taps with centred
+Q16.16 W-slice taps selected from `wLen/uvMinor` under a capped total of 4
+sub-samples for linear filtering (8 raw fetches each, at most 32 raw taps) or
+8 for nearest filtering; the implicit-LOD minor length is `min(uvMinor,wLen)`
+when `wLen != 0`; fixed-axis `TEX`/`TXL` volumes cap UV taps by the same
+budget with one W slice. Compare+anisotropy is accepted for depth formats on
+2D/array/cube/cube-array/volume descriptors: each ellipse/W tap is a nearest
+or 2x2 compare/PCF lookup and the 255/0 results average with the same exact
+equal-tap weights. The model, RTL TMU, emulator, RefBackend, ICD and compiler
+share `texture_aniso_volume()`/`texture_aniso_volume_fixed()` in
+`backend.hpp`; integer/compressed/TLD anisotropy, compare on colour, depth
+without compare, compare with TLD/TXL, legacy cube-compare `TEX.GRAD` without
+`rc` and non-cube `TEX.CUBE` still fault code 1. GLSL 450 has no
+`sampler3DShadow`; 3D shadow compare is covered by raw/SPIR-V/TMU/RefBackend
+contracts, while GLSL `sampler3D` implicit sampling propagates smooth W
+gradients into the `rc` pair (`volume_aniso.frag`).
 
 Last run (one-CU/two-warp SimConfig, 32 lanes, 40-bit addresses):
 
 ```text
-tmu-tb summary: cycles=20047 mem=1052 insts=321 tlds=59 txl=18 texels=6027
-                bilinear=96 trilinear=97 faults=67 hits=5617 misses=1052
-                memReqs=1052
+tmu-tb summary: cycles=21731 mem=1105 insts=329 tlds=59 txl=18 texels=7127
+                bilinear=103 trilinear=97 faults=62 hits=6680 misses=1105
+                memReqs=1105
 cache-tb summary: cycles=91 mem=9 reqs=12 hits=2 misses=9 merge=1 full=4
                   fill=9 evict=2 inv=1
 ```
 
 The pre-G6.6c LOD-0 subset still runs with byte-identical results; the extra
-cycles are the mip/trilinear/sRGB/BC/ASTC cases and their line fills.
+cycles are the mip/trilinear/sRGB/BC/ASTC/anisotropy/compare cases and their
+line fills. The G6.6p run added volume/compare anisotropy cases (budget caps,
+W slices, fixed-axis volume and 2D/cube/volume compare) for +1,684 cycles /
++53 line reads / +1,100 texel fetches / +7 bilinear lanes / -5 faults
+(moved compare+anisotropy and volume-anisotropy descriptor rejections to
+accepted positive cases) over the G6.6o summary; the cache bench remains
+unchanged at 91 cycles / 12 checks.

@@ -869,8 +869,9 @@ have a 3600 s timeout.
   anisotropy beyond the bounded 1/2/4/8-tap rotated-ellipse contract (G6.6o
   forms derivative covariance/eigenvector rotation and minor-axis LOD for
   `TEX.GRAD` and bounds linear filtering to 8 sub-samples/32 raw taps; `TEX`/
-  `TXL` keep the fixed U axis extended to 8 taps), volume anisotropy,
-  3D/multisample-array or ASTC
+  `TXL` keep the fixed U axis extended to 8 taps; G6.6p extends the same
+  contract to 3D/volume U/V/W footprints with a capped total budget and to
+  shadow-compare anisotropy on depth formats), 3D/multisample-array or ASTC
   HDR/3-4-partition textures (bounded 2D arrays up to 64 layers and cube/cube
   arrays up to 60 face layers are supported with slice-local 2D/3D filtering
   and seamless cross-face cube filtering within a cube), geometry/tessellation,
@@ -888,10 +889,12 @@ have a 3600 s timeout.
   PCF, bounded rotated elliptical 1/2/4/8-tap anisotropy for `TEX.GRAD`
   (fixed U axis extended to 8 taps for `TEX`/`TXL`), bounded 2D array layers
   and cube/cube-array faces with layer-major mip ladders, additive `ra+6` z /
-  `ra+7` layer operands and exact cube face mapping, plus Vulkan
-  `usampler2D[Array]`/`isampler2D[Array]`/cube nearest-only integer
-  sampling); a class-5 op outside it and a sampler feature the ICD cannot
-  represent fail loudly.
+  `ra+7` layer operands and exact cube face mapping, G6.6p volume U/V/W
+  anisotropy with `TEX.GRAD` `rc` W-gradient pairs and capped UV×W budgets,
+  shadow-compare anisotropy for 2D/array/cube/cube-array/volume depth formats,
+  plus Vulkan `usampler2D[Array]`/`isampler2D[Array]`/cube nearest-only
+  integer sampling); a class-5 op outside it and a sampler feature the ICD
+  cannot represent fail loudly.
 - G6.8 exposes the ROP v2 surface through `vkCmdDraw`: RGBA8/RGB10A2/sRGB/
   RGBA16 colour, D24S8/D32S8 depth+stencil, the nine encodable blend modes,
   per-channel write masks and ROP fast clear. G6.12/G6.5c add 4x/8x
@@ -1025,8 +1028,9 @@ legacy cube compare+`TEX.GRAD` without the `rc` reference encoding, and bad
 cube layer counts fault with descriptor code 1; implicit-LOD cube/cube-array
 shadow compare uses class-5 `TEX.CUBE` opcode 9 (x/y in `ra+0/1`, gradients
 in `ra+2..5`, z in `ra+6`, cube index/layer in `ra+7`, compare reference in
-`rc`) with the same seamless cross-face tap mapping, and compare+anisotropy
-remains rejected code 1.  Volume descriptors set flag bit 28, carry base depth in the
+`rc`) with the same seamless cross-face tap mapping; shadow-compare
+anisotropy is supported on depth formats (G6.6p) and compares per ellipse/W
+tap before the exact equal-tap average.  Volume descriptors set flag bit 28, carry base depth in the
 `MIP_COUNT` high 16 bits (must have bits 7/27 clear), put the W address mode
 in flags bits 29..30, and read normalized W / signed TLD z from `ra+7`; mip
 levels halve depth (minimum 1) and pack `depth_i` z-slices per level.  W uses
@@ -1034,10 +1038,16 @@ the same exact `FloatToQ16` transform as U/V, nearest selects one texel,
 linear filters U/V bilinearly per z slice for the two clamped slices and
 blends the two 8-bit results by `(b0*(65536-tz)+b1*tz+32768)>>16` (8 taps
 maximum), `CLAMP_TO_BORDER` in W returns the border colour, integer volumes
-stay nearest/TLD raw, `TEX.GRAD` uses only U/V derivatives (W derivative not
-carried), and TLD z out of `[0, depth)` faults code 3.  Volume compressed
-formats, volume anisotropy, array/cube flags on volume descriptors, and
-out-of-range volume depth fault descriptor code 1.
+stay nearest/TLD raw, and TLD z out of `[0, depth)` faults code 3.  G6.6p
+adds volume anisotropy: `TEX.GRAD`'s optional `rc` names two registers with
+raw `(ddx_w, ddy_w)` F32 bits scaled by depth, W taps are selected from
+`wLen = max(|ddx_w*depth|, |ddy_w*depth|)` relative to the in-plane minor
+length, W offsets use the same centred Q16.16 spacing, `uvTaps*wTaps` is
+capped at 4 linear (32 raw taps) or 8 nearest, the implicit-LOD minor length
+is `min(uvMinor,wLen)` when `wLen!=0`, and fixed-axis `TEX`/`TXL` volumes cap
+UV taps at the same budget with one W slice.  Volume compressed formats,
+array/cube flags on volume descriptors, and out-of-range volume depth fault
+descriptor code 1; compare+anisotropy on volume depth formats is supported.
 Nearest/bilinear, nearest-mip or trilinear mip selection,
 CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (transparent black,
 opaque black or opaque white), and per-lane RGBA F32 in `rd..rd+3`.  RGBA8
@@ -1050,19 +1060,21 @@ bounded rotated elliptical anisotropy filter (G6.6o: 1/2/4/8-tap budget,
 signed derivative covariance and major eigenvector rotation, minor-axis LOD,
 max 8 sub-samples/32 raw bilinear taps per mip; `TEX.GRAD` derives the
 ellipse, while `TEX`/`TXL` keep the fixed U-axis maximum extended to odd
-sixteenths) are supported.
+sixteenths, volumes use the bounded UV/W budget and compare+anisotropy samples
+each tap as compare/PCF before the equal-tap average) are supported.
 The descriptor is validated (width/height 1..4096, the
 format-dependent row size, filter 0/1, wrap 0..3, format 0..15, BC
 base/pitch/stride block alignment, integer formats require nearest filtering,
 no sRGB/trilinear flags, exactly one mip level and TEX/TLD only (TXL and
 implicit-LOD `TEX.GRAD` fault), depth formats only with compare, compare only
-on depth formats and only for TEX/TEX.GRAD, compare+anisotropy rejected, anisotropy only on colour formats and not TLD,
-`TEX.CUBE` only on cube compare descriptors, format 0..21, compressed
+on depth formats and only for TEX/TEX.GRAD/TEX.CUBE, compare+anisotropy
+accepted on depth formats (including volumes), anisotropy only on colour or
+depth formats and not TLD, `TEX.CUBE` only on cube compare descriptors, format 0..21, compressed
 base/pitch/stride alignment to the 8/16-byte block size, mip count <= 13, mip
 stride 0 or a multiple of 4, `minLod <= maxLod`, arrayed layer count 1..64
 with flag bit 7 and exactly 0 without it, cube face count 6 or 6*N up to 60
-with bit 27, volume depth 1..256 with bit 28 (and no array/cube/compressed/
-anisotropy), W address bits 29..30 zero without bit 28, reserved bit 31 and
+with bit 27, volume depth 1..256 with bit 28 (and no array/cube/compressed),
+W address bits 29..30 zero without bit 28, reserved bit 31 and
 border colour 0..2); a bad descriptor or unsupported/illegal ASTC block faults
 with code 1, TLD outside the image with code 3, non-uniform `rb` with code 1.
 Integer CLAMP_TO_BORDER yields integer words (0/0/0/0, 0/0/0/1 or 1/1/1/1),
@@ -1232,23 +1244,41 @@ contract in `texture_aniso_ellipse()` (`backend.hpp`) is:
   (`maxAnisotropy==1`) keeps the original L-infinity LOD and single tap.
   The 8-bit results are averaged with round-to-nearest; offsets are applied
   before index clamping (REPEAT/MIRROR tap offsets clamp, not wrap).
-  Compare+anisotropy, anisotropy on integer/compressed/depth/volume/TLD and
-  `TEX.CUBE` on non-cube/non-compare descriptors fault code 1 loudly; the
-  compare/2x2 PCF path is unchanged.  Implicit-LOD cube/cube-array shadow
-  compare uses `TEX.CUBE` opcode 9 (x/y/z, gradients, layer, compare
-  reference in `rc`) and shares the same seamless cube/array tap mapping;
-  legacy cube compare `TEX.GRAD` without `rc` faults code 1.  The Python
-  emulator, RefBackend, ICD, RTL TMU and TMU testbench implement the same
-  contract.
+  **G6.6p 3D/W continuation:** W signed components
+  `e = sgn(ddx_w)*min(mag*depth,0x7fffffff)` and
+  `f = sgn(ddy_w)*min(mag*depth,0x7fffffff)` (from the optional `TEX.GRAD`
+  `rc` register pair on volumes) give `wLen = min(max(|e|,|f|),0x7fffffff)`.
+  W taps are 1 when `maxAnisotropy==1` or `wLen==0`, the sampler maximum when
+  the UV minor length is zero, else 8/4/2 when capped and `wLen` is at least
+  8/4/2 times the UV minor length.  Total sub-samples `uvTaps*wTaps` are
+  capped at 4 for linear filtering (8 raw fetches per 3D sample, <=32 raw
+  taps) or 8 for nearest filtering: `wTaps` is clipped to the budget first,
+  then `uvTaps = min(uvTaps,max(1,budget/wTaps))`.  W tap `s` of N uses
+  `(2*s+1-N)*32768` Q16.16 texel offsets; each sub-sample applies the rotated
+  UV offsets and the W offset before nearest/bilinear/trilinear clamped
+  indexing, with compare handled per raw tap and all sub-samples averaged
+  with round-to-nearest.  The implicit-LOD minor length is
+  `min(uvMinor,wLen)` when `wLen!=0`, else `uvMinor`; fixed-axis `TEX`/`TXL`
+  volumes use `min(maxAnisotropy,budget)` UV taps, one W slice and no
+  rotation.  Compare+anisotropy is accepted for depth formats on 2D, arrays,
+  cube/cube-arrays and volumes (per-tap compare/PCF then exact equal-tap
+  average); anisotropy on integer/compressed/TLD, compare on colour, depth
+  without compare, compare with TLD/TXL, legacy cube-compare `TEX.GRAD`
+  without `rc`, non-cube `TEX.CUBE` and non-square cube faces fault code 1
+  loudly.  Implicit-LOD cube/cube-array shadow compare uses `TEX.CUBE`
+  opcode 9 (x/y/z, gradients, layer, compare reference in `rc`) and shares
+  the same seamless cube/array tap mapping.  The Python emulator, RefBackend,
+  ICD, RTL TMU and TMU testbench implement the same contract.
 
 **Deferred in the TMU.**  Anisotropy beyond the bounded 1/2/4/8-tap
-rotated-ellipse contract (no unaligned EWA/larger kernels), volume (3D/W)
-anisotropy, multisample-array sampling (bounded 2D arrays up to 64 layers, cube/cube
-arrays up to 60 face layers and 3D volumes up to depth 256 are implemented
-slice-locally with seamless cross-face cube filtering), compressed/anisotropic
-3D volumes and 3D shadow sampling via a GLSL surface (no `sampler3DShadow`
-type; the shared TMU/emulator/RefBackend/compiler implement the SPIR-V
-`OpImageSampleDref*` path), ASTC HDR endpoint modes, 3/4 partitions, ASTC 3D
+rotated-ellipse/3D contract (no unaligned wider kernels), multisample-array
+sampling (bounded 2D arrays up to 64 layers, cube/cube arrays up to 60 face
+layers and 3D volumes up to depth 256 are implemented slice-locally with
+seamless cross-face cube filtering), compressed/anisotropic 3D volumes and
+3D shadow compare via a GLSL source surface (GLSL 450 has no
+`sampler3DShadow` type; the shared TMU/emulator/RefBackend/compiler implement
+and test the SPIR-V `OpImageSampleDref*` path, raw AISA and TMU contract, so
+only the GLSL spelling is absent), ASTC HDR endpoint modes, 3/4 partitions, ASTC 3D
 and footprints other than 4x4/6x6/8x8, four TMUs/SM, a shared L1T,
 MMU-translated texture addresses, MSAA fragment derivatives, and sRGB
 render-target encode.  Vulkan
@@ -1445,11 +1475,13 @@ passes in 1,191.78 s with 0/8,192 RefBackend-vs-RTL byte differences
 (eight 16x16 draws, 256/256 pixels each: raster 5,021 / ROP 8,096 cycles
 each, FS 21,481 for U/V 4x nearest and 1x isotropic, 33,769 for U/V 4x
 linear, 25,577 for ratio-3 U/V 2 taps and 2x cap U); the negative checks
-reject maxAnisotropy 8 and
-compare+anisotropy.  Targeted regressions remain green: `texture_lod_rtl`
+reject maxAnisotropy above 8 and (at that increment) compare+anisotropy;
+G6.6p supersedes the compare+anisotropy rejection in the updated row.  Targeted regressions remain green: `texture_lod_rtl`
 926.97 s, `texture_astc_rtl` 402.68 s, `texture_integer_rtl` 34.59 s.
 
-**Increment 9 (G6.6o, bounded rotated elliptical anisotropy + implicit-LOD cube shadows) evidence.**  `tests/tmu/run.sh` passes in 7.96 s with the sampling bench at 20,047 cycles / 1,052 line reads / 321 instructions / 59 TLD / 18 TXL / 6,027 texel fetches / 96 bilinear + 97 trilinear lanes / 67 faults / 5,617 hits / 1,052 misses (cache bench unchanged 91 cycles, 12 checks).  New cases pin 8x rotated rank-1 (+45/-45 deg) and nonzero-minor ellipses, 4x rotated covariance, fixed-U 8-tap `TEX`, implicit-LOD cube/cube-array shadow compare nearest/linear with seamless compare taps, and the `TEX.CUBE`/legacy-`TEX.GRAD`/compare+anisotropy code-1 negatives.  A 200-case random C++/Python differential confirms the shared contract (`texture_aniso_ellipse` in `backend.hpp`) matches exactly including negative rotation and saturation caps.  Host ICD/compiler rows pass 8/8 in 3.69 s: `texture_anisotropy_host` 0.06 s (8x cases, `maxSamplerAnisotropy=8`), `texture_cube_host` 0.24 s (implicit-LOD cube shadow nearest/linear), `llvm_compiler` 1.95 s (`dref_grad_cube[_array]` + `TEX.CUBE` lowering, derivative-less negative rejected), `texture_sampling` 0.89 s, `texture_lod` 0.09 s, `texture_astc_host` 0.05 s, `texture_array_host` 0.12 s, `texture_volume_host` 0.29 s.  Raw `tests/run_tex_sim.py` passes in 1,907.99 s with 154 positive cases and 75 fault cases, 369,422 counted cycles and 0 mismatched words (8x rotated nearest/linear, directed covariance/eigenvector/tap-budget check, cube/cube-array implicit-LOD compare nearest/linear, `TEX.CUBE`/legacy-`TEX.GRAD`/compare+anisotropy negatives; cube section 92,890 cycles).  CTest with `AURORA_SIM` remains 131 rows / 75 skip.  Historical `texture_anisotropy_rtl`/`texture_cube_rtl` RTL Vulkan rows were not rerun in this bounded batch; the raw RTL/emulator differential and TMU RTL bench cover the new RTL paths.
+**Increment 9 (G6.6o, bounded rotated elliptical anisotropy + implicit-LOD cube shadows) evidence.**  `tests/tmu/run.sh` passes in 7.96 s with the sampling bench at 20,047 cycles / 1,052 line reads / 321 instructions / 59 TLD / 18 TXL / 6,027 texel fetches / 96 bilinear + 97 trilinear lanes / 67 faults / 5,617 hits / 1,052 misses (cache bench unchanged 91 cycles, 12 checks).  New cases pin 8x rotated rank-1 (+45/-45 deg) and nonzero-minor ellipses, 4x rotated covariance, fixed-U 8-tap `TEX`, implicit-LOD cube/cube-array shadow compare nearest/linear with seamless compare taps, and the `TEX.CUBE`/legacy-`TEX.GRAD`/compare+anisotropy code-1 negatives at G6.6o (G6.6p enables compare+anisotropy and volume anisotropy).  A 200-case random C++/Python differential confirms the shared contract (`texture_aniso_ellipse` in `backend.hpp`) matches exactly including negative rotation and saturation caps.  Host ICD/compiler rows pass 8/8 in 3.69 s: `texture_anisotropy_host` 0.06 s (8x cases, `maxSamplerAnisotropy=8`), `texture_cube_host` 0.24 s (implicit-LOD cube shadow nearest/linear), `llvm_compiler` 1.95 s (`dref_grad_cube[_array]` + `TEX.CUBE` lowering, derivative-less negative rejected), `texture_sampling` 0.89 s, `texture_lod` 0.09 s, `texture_astc_host` 0.05 s, `texture_array_host` 0.12 s, `texture_volume_host` 0.29 s.  Raw `tests/run_tex_sim.py` passes in 1,907.99 s with 154 positive cases and 75 fault cases, 369,422 counted cycles and 0 mismatched words (8x rotated nearest/linear, directed covariance/eigenvector/tap-budget check, cube/cube-array implicit-LOD compare nearest/linear, `TEX.CUBE`/legacy-`TEX.GRAD`/compare+anisotropy negatives; cube section 92,890 cycles).  CTest with `AURORA_SIM` remains 131 rows / 75 skip.  Historical `texture_anisotropy_rtl`/`texture_cube_rtl` RTL Vulkan rows were not rerun in this bounded batch; the raw RTL/emulator differential and TMU RTL bench cover the new RTL paths.
+
+**Increment 10 (G6.6p, bounded 3D/volume anisotropy + shadow-compare anisotropy) evidence.**  `tests/tmu/run.sh` passes in 1m10.03 s with the sampling bench at 21,731 cycles / 1,105 line reads / 329 instructions / 59 TLD / 18 TXL / 7,127 texel fetches / 103 bilinear + 97 trilinear lanes / 62 expected faults / 6,680 hits / 1,105 misses (cache bench unchanged 91 cycles, 12 checks): new directed cases cover volume UV/W nearest/linear budget caps, zero-W one-slice, fixed-axis volume TEX, 2D R8 compare anisotropy (TEX and TEX.GRAD), cube TEX.CUBE compare anisotropy and volume R8 compare nearest/linear, plus `texture_aniso_volume()`/`_fixed()` budget checks.  Raw `tests/run_tex_sim.py` passes in 32m57.91 s with 169 positive cases, 70 fault cases, 374,542 counted cycles and zero mismatched words (`tex_aniso3d.s` W-gradient `rc` pair, volume UV/W color/compare, 2D/array/cube/cube-array compare anisotropy; new 3D/compare section 26,558 cycles; directed Python checks pin the budget tiers).  Host ICD/compiler rows pass 8/8 in 3.95 s: `llvm_compiler` 2.17 s (`volume_aniso.frag` -> `TEX.GRAD` with W-gradient `rc` pair), `texture_sampling` 0.78 s (D16 compare anisotropy 4x linear / 2x nearest 4096/4096 exact; compare+anisotropy accepted), `texture_anisotropy_host` 0.06 s, `texture_cube_host` 0.27 s, `texture_volume_host` 0.36 s (three volume anisotropy draws 256/256 exact), `texture_lod` 0.10 s, `texture_astc_host` 0.06 s, `texture_array_host` 0.13 s; host-only CTest `-E 'sim|rtl'` 55 rows: 53 passed + 2 skipped in 17.07 s; Python suite 573 tests / 5 skipped OK; CTest JSON 135 rows / 78 `SKIP_RETURN_CODE` entries.  Fresh branch `JOBS=2 scripts/build_sim.sh`: CU block 199.811 s; ABI `L2 239 / GpuMcu 215 / CP 384 / ROP 105 / CU 173` OK; Verilator 250.717 MB sources in 67 modules into 210.451 MB/289 C++ files, wall 415.259 s (elaborate 9.247 s, convert 21.070 s, build 370.136 s; 2,257.551 MB alloc); default contracts smoke 1,018/6,138/3,066 cycles and G3 297 grid cycles/`max_pending=2` preserved, L1D/L1I/L2 sources untouched (410/306/1,064 cycles).
 
 ### 5.9 ROP v2 through the host window (G6.4)
 
@@ -1635,7 +1667,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops (1× and 4×/8× MSAA); static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1×/4×/8× per-sample stencil-aware early-Z with conservative multi-level (8×8/16×16/32×32) Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/stencil/colour, MSAA fast clear and per-attachment exact resolves, fractional sample-rate shading (`minSampleShading` in `(0,1]`, lowest N covered sample ids shaded/replicated), alpha-to-coverage/alpha-to-one at 4×/8× (ordered target-0 alpha threshold masks and format-max alpha before blend/store) and centroid/`Sample` interpolation qualifiers evaluated at the lowest covered sample with `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask`, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 mixed-format colour targets (RGBA16 attachment 0 only) + shared D24/D24S8/D32/D32S8 depth through render passes and dynamic rendering, bounded depth/stencil resolve attachments/dynamic D32 depth resolve, and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded rotated elliptical derivative-covariance/eigenvector anisotropy with minor-axis LOD and a 1/2/4/8-tap budget for `TEX.GRAD` (fixed U-axis maximum extended to 8 taps for `TEX`/`TXL`) at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results; bounded 2D arrays (up to 64 layers, layer-major mip ladders, additive `ra+7` layer operand, deterministic code-3 out-of-range layer faults) and cube/cube-array images (6 faces per cube up to 60 face layers, seamless cross-face filtering within the same cube, square faces with non-square descriptors rejected code 1, explicit-Lod0 `TEX` shadow compare and implicit-LOD `TEX.CUBE` shadow compare with seamless compare taps, cube-array layer = face + cubeIndex*6) run through the same TMU. No MSAA derivatives or anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse; derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. Centroid/MSAA derivatives and 1× alpha flags are rejected; centroid uses the lowest covered sample position (not an averaged centroid), fractional shading uses the deterministic lowest-N covered subset, alpha-to-coverage/alpha-to-one use the bounded 4×/8× ordered-threshold/format-max contract, and `gl_FragCoord` remains the pixel centre. No dynamic-render colour resolve/stencil/combined depth-stencil, MRT with an RGBA16 secondary target, partial per-attachment render-pass resolves (use vkCmdResolveImage per attachment), MSAA derivatives, full rotated elliptical anisotropy, 3D/multisample arrays and cube-array attachments/storage; ASTC HDR/3-4-partition/other footprints, geometry, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops (1× and 4×/8× MSAA); static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1×/4×/8× per-sample stencil-aware early-Z with conservative multi-level (8×8/16×16/32×32) Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/stencil/colour, MSAA fast clear and per-attachment exact resolves, fractional sample-rate shading (`minSampleShading` in `(0,1]`, lowest N covered sample ids shaded/replicated), alpha-to-coverage/alpha-to-one at 4×/8× (ordered target-0 alpha threshold masks and format-max alpha before blend/store) and centroid/`Sample` interpolation qualifiers evaluated at the lowest covered sample with `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask`, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 mixed-format colour targets (RGBA16 attachment 0 only) + shared D24/D24S8/D32/D32S8 depth through render passes and dynamic rendering, bounded depth/stencil resolve attachments/dynamic D32 depth resolve, and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded rotated elliptical derivative-covariance/eigenvector anisotropy with minor-axis LOD and a 1/2/4/8-tap budget for `TEX.GRAD` (fixed U-axis maximum extended to 8 taps for `TEX`/`TXL`, G6.6p volume/3D U/V/W anisotropy via the optional `TEX.GRAD` `rc` W-gradient pair with capped UV×W sub-samples, and shadow-compare anisotropy on depth formats) at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results; bounded 2D arrays (up to 64 layers, layer-major mip ladders, additive `ra+7` layer operand, deterministic code-3 out-of-range layer faults) and cube/cube-array images (6 faces per cube up to 60 face layers, seamless cross-face filtering within the same cube, square faces with non-square descriptors rejected code 1, explicit-Lod0 `TEX` shadow compare and implicit-LOD `TEX.CUBE` shadow compare with seamless compare taps, cube-array layer = face + cubeIndex*6) run through the same TMU. No MSAA derivatives or anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse/3D budget; derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. Centroid/MSAA derivatives and 1× alpha flags are rejected; centroid uses the lowest covered sample position (not an averaged centroid), fractional shading uses the deterministic lowest-N covered subset, alpha-to-coverage/alpha-to-one use the bounded 4×/8× ordered-threshold/format-max contract, and `gl_FragCoord` remains the pixel centre. No dynamic-render colour resolve/stencil/combined depth-stencil, MRT with an RGBA16 secondary target, partial per-attachment render-pass resolves (use vkCmdResolveImage per attachment), MSAA derivatives, anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse/3D budget, 3D shadow compare GLSL source spelling, 3D/multisample arrays and cube-array attachments/storage; ASTC HDR/3-4-partition/other footprints, geometry, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
 | Indirect commands | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect` and the bounded `vkCmdDraw*IndirectCount` forms read the argument block from the UMA image on the host at submit time (the RTL CP has no indirect fetch); the existing direct draw/dispatch path then runs in the model. `maxDrawIndirectCount = 64`; instancing supports `instanceCount` 1..64 and any 32-bit `firstInstance` whose range does not overflow. |
 | Dispatch shape | Bounded 2-D/3-D: grid axes 1..65535 with total workgroups 1..2^32-1 in x-fastest order; blocks axes 1..128 with total ≤128 threads. Legacy 1-D `GRID`/`BLOCK` registers remain totals; the per-axis `GRID_X..BLOCK_Z` window `0x1664..0x1678` carries 2-D/3-D. Zero axes, over-limit axes and total-count overflow are rejected loudly. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes) with each axis ≤128.  Larger blocks are rejected because the RTL would silently drop the extra threads. |

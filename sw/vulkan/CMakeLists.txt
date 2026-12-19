@@ -541,8 +541,8 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_texture_vert ALL
   DEPENDS "${DEMO_SPV_DIR}/texture.vert.spv")
-foreach(shader texture_sample texture_wrap texture_fetch shadow discard frontfacing
-               rop_style texture_lod_bad occ_discard)
+foreach(shader texture_sample texture_wrap texture_fetch shadow shadow_aniso
+               discard frontfacing rop_style texture_lod_bad occ_discard)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -594,7 +594,7 @@ foreach(shader array_fetch array_fetch_i array_bad_storage)
 endforeach()
 
 # ----- G6.6l bounded 3D/volume texture shaders ------------------------------
-foreach(shader volume_sample volume_lod)
+foreach(shader volume_sample volume_lod volume_aniso)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -915,6 +915,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_cube_array_shadow_implicit_frag shader_cube_integer_lod_frag
   shader_cube_bad_implicit_shadow_frag
   shader_volume_sample_frag shader_volume_lod_frag
+  shader_volume_aniso_frag
   shader_volume_fetch_u shader_volume_fetch_i
   shader_volume_sample_u shader_volume_sample_i
   shader_bda shader_descriptor_indexing shader_subgroup_vote
@@ -1142,6 +1143,7 @@ target_compile_definitions(test_textures PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_texture_wrap_frag shader_texture_fetch_frag shader_shadow_frag
+  shader_shadow_aniso_frag
   shader_integer_fetch_u shader_integer_fetch_i shader_integer_sample_u
   shader_integer_sample_i shader_integer_implicit
   shader_array_sample_frag shader_array_fetch shader_array_fetch_i
@@ -1149,6 +1151,7 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_cube_lod_frag shader_cube_shadow_frag
   shader_cube_shadow_implicit_frag shader_cube_array_shadow_implicit_frag
   shader_volume_sample_frag shader_volume_lod_frag
+  shader_volume_aniso_frag
   shader_volume_fetch_u shader_volume_fetch_i
   shader_volume_sample_u shader_volume_sample_i)
 add_test(NAME texture_sampling COMMAND test_textures)

@@ -1799,6 +1799,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     io.treq.bits.drefRc(l) := 0.U
     io.treq.bits.dxu(l) := 0.U; io.treq.bits.dxv(l) := 0.U
     io.treq.bits.dyu(l) := 0.U; io.treq.bits.dyv(l) := 0.U
+    io.treq.bits.dxw(l) := 0.U; io.treq.bits.dyw(l) := 0.U
     io.treq.bits.layer(l) := 0.U
   }
   io.tresp.ready := false.B
@@ -1822,6 +1823,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
       io.treq.bits.dxv(l) := srcVal((d.ra +& 3.U)(4, 0), d.raUni, l)
       io.treq.bits.dyu(l) := srcVal((d.ra +& 4.U)(4, 0), d.raUni, l)
       io.treq.bits.dyv(l) := srcVal((d.ra +& 5.U)(4, 0), d.raUni, l)
+      // G6.6p volume W gradients: TEX.GRAD's rc names the first of two F32
+      // registers (ddx_w, ddy_w); non-volume paths ignore these fields.
+      io.treq.bits.dxw(l) := Mux(d.opBase === ISA.Tex.TEX_GRAD.U,
+        srcVal(d.rc, false.B, l), 0.U)
+      io.treq.bits.dyw(l) := Mux(d.opBase === ISA.Tex.TEX_GRAD.U,
+        srcVal((d.rc +& 1.U)(4, 0), false.B, l), 0.U)
       // Compare reference: ra+6 for TEX.GRAD (ra+2..ra+5 are gradients),
       // ra+3 for TXL (ra+2 is the LOD), ra+2 for TEX.
       io.treq.bits.dref(l) := MuxLookup(d.opBase, srcVal((d.ra +& 2.U)(4, 0),

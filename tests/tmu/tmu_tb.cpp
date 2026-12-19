@@ -417,7 +417,9 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t dyuBits = 0,
                                            uint32_t dyvBits = 0,
                                            uint32_t layerBits = 0,
-                                           uint32_t zBits = 0) {
+                                           uint32_t zBits = 0,
+                                           uint32_t dxwBits = 0,
+                                           uint32_t dywBits = 0) {
   const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
   const bool bc = is_bc(d.format);
   const bool astc = is_astc(d.format);
@@ -562,6 +564,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   // minor-axis LOD and squared-eigenvalue tap tiers capped by the maximum.
   const uint32_t an = aniso_n(d);
   uint32_t eff_taps = an;
+  uint32_t uv_taps = an;
+  uint32_t w_taps = 1;
   bool ellipse = false;
   int32_t ellipse_cos = 65536, ellipse_sin = 0;
   uint64_t aniso_rho = 0;
@@ -572,6 +576,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     const uint64_t dd = scaled(dyvBits, d.height);
     if (an <= 1) {
       eff_taps = 1;
+      uv_taps = 1;
+      w_taps = 1;
       aniso_rho = std::max(std::max(da, db), std::max(dc, dd));
     } else {
       const int32_t sa = aurora::abi::texture_scaled_deriv_signed(
@@ -582,21 +588,48 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
           dyuBits, d.width);
       const int32_t sd = aurora::abi::texture_scaled_deriv_signed(
           dyvBits, d.height);
-      const auto ep =
-          aurora::abi::texture_aniso_ellipse(sa, sb, sc, sd, an);
-      eff_taps = ep.taps;
-      ellipse = true;
-      ellipse_cos = ep.cos_q16;
-      ellipse_sin = ep.sin_q16;
-      aniso_rho = ep.minor_len_q16;
+      if (volume) {
+        const int32_t se = aurora::abi::texture_scaled_deriv_signed(
+            dxwBits, d.layerCount);
+        const int32_t sf = aurora::abi::texture_scaled_deriv_signed(
+            dywBits, d.layerCount);
+        const auto vol = aurora::abi::texture_aniso_volume(
+            sa, sb, sc, sd, se, sf, an,
+            aurora::abi::texture_aniso_budget(bilinear ? 1u : 0u));
+        eff_taps = vol.subsamples;
+        uv_taps = vol.uv_taps;
+        w_taps = vol.w_taps;
+        ellipse = true;
+        ellipse_cos = vol.cos_q16;
+        ellipse_sin = vol.sin_q16;
+        aniso_rho = vol.minor_len_q16;
+      } else {
+        const auto ep =
+            aurora::abi::texture_aniso_ellipse(sa, sb, sc, sd, an);
+        eff_taps = ep.taps;
+        uv_taps = ep.taps;
+        w_taps = 1;
+        ellipse = true;
+        ellipse_cos = ep.cos_q16;
+        ellipse_sin = ep.sin_q16;
+        aniso_rho = ep.minor_len_q16;
+      }
     }
+  } else if (volume && an > 1) {
+    const auto vol = aurora::abi::texture_aniso_volume_fixed(
+        an, aurora::abi::texture_aniso_budget(bilinear ? 1u : 0u));
+    eff_taps = vol.subsamples;
+    uv_taps = vol.uv_taps;
+    w_taps = 1;
+    ellipse = false;
   }
-  auto sampleMip = [&](uint32_t mip, int32_t du, int32_t dv) {
+  auto sampleMip = [&](uint32_t mip, int32_t du, int32_t dv,
+                       int32_t dw) {
     Level l = levelOf(d, mip, layer);
     if (volume) {
-      const int64_t sx = static_cast<int64_t>(qu) * l.w;
-      const int64_t sy = static_cast<int64_t>(qv) * l.h;
-      const int64_t sz = static_cast<int64_t>(qw) * l.d;
+      const int64_t sx = static_cast<int64_t>(qu) * l.w + du;
+      const int64_t sy = static_cast<int64_t>(qv) * l.h + dv;
+      const int64_t sz = static_cast<int64_t>(qw) * l.d + dw;
       if (!bilinear) {
         const uint32_t x = clampIndex(sx >> 16, l.w);
         const uint32_t y = clampIndex(sy >> 16, l.h);
@@ -734,21 +767,29 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   auto anisoMip = [&](uint32_t mip) {
     std::array<uint8_t, 4> out{};
     uint32_t sum[4] = {0, 0, 0, 0};
-    for (uint32_t s = 0; s < eff_taps; s++) {
-      int32_t du = 0, dv = 0;
-      if (ellipse) {
-        const int32_t off =
-            aurora::abi::texture_aniso_ellipse_offset(eff_taps, s);
-        aurora::abi::texture_aniso_rotate(ellipse_cos, ellipse_sin, off,
-                                          &du, &dv);
-      } else {
-        du = aurora::abi::texture_aniso_fixed_offset(eff_taps, s);
+    for (uint32_t sw = 0; sw < w_taps; sw++) {
+      const int32_t dw =
+          w_taps > 1
+              ? aurora::abi::texture_aniso_ellipse_offset(w_taps, sw)
+              : 0;
+      for (uint32_t s = 0; s < uv_taps; s++) {
+        int32_t du = 0, dv = 0;
+        if (ellipse) {
+          const int32_t off =
+              aurora::abi::texture_aniso_ellipse_offset(uv_taps, s);
+          aurora::abi::texture_aniso_rotate(ellipse_cos, ellipse_sin, off,
+                                            &du, &dv);
+        } else {
+          du = aurora::abi::texture_aniso_fixed_offset(uv_taps, s);
+        }
+        auto c = sampleMip(mip, du, dv, dw);
+        for (int ch = 0; ch < 4; ch++) sum[ch] += c[ch];
       }
-      auto c = sampleMip(mip, du, dv);
-      for (int ch = 0; ch < 4; ch++) sum[ch] += c[ch];
     }
+    const uint32_t subsamples = uv_taps * w_taps;
     for (int ch = 0; ch < 4; ch++)
-      out[ch] = static_cast<uint8_t>((sum[ch] + eff_taps / 2) / eff_taps);
+      out[ch] = static_cast<uint8_t>(
+          (sum[ch] + subsamples / 2) / subsamples);
     return out;
   };
 
@@ -851,6 +892,8 @@ static uint32_t *gxuregs[32];
 static uint32_t *gxvregs[32];
 static uint32_t *gyuregs[32];
 static uint32_t *gyvregs[32];
+static uint32_t *dxwregs[32];
+static uint32_t *dywregs[32];
 static uint32_t *rregs[32];
 static uint32_t *gregs[32];
 static uint32_t *bregs[32];
@@ -888,6 +931,8 @@ static void initPointers() {
   PTRS(gxvregs, req_bits_dxv);
   PTRS(gyuregs, req_bits_dyu);
   PTRS(gyvregs, req_bits_dyv);
+  PTRS(dxwregs, req_bits_dxw);
+  PTRS(dywregs, req_bits_dyw);
   PTRS(rregs, resp_bits_r);
   PTRS(gregs, resp_bits_g);
   PTRS(bregs, resp_bits_b);
@@ -915,7 +960,9 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
                      const uint32_t *dyv = nullptr,
                      const uint32_t *layer = nullptr,
                      const uint32_t *z = nullptr,
-                     bool cubeGrad = false) {
+                     bool cubeGrad = false,
+                     const uint32_t *dxw = nullptr,
+                     const uint32_t *dyw = nullptr) {
   dut->io_req_valid = 1;
   dut->io_req_bits_tld = tld;
   dut->io_req_bits_txl = txl;
@@ -933,6 +980,8 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
     *gxvregs[l] = dxv ? dxv[l] : 0;
     *gyuregs[l] = dyu ? dyu[l] : 0;
     *gyvregs[l] = dyv ? dyv[l] : 0;
+    *dxwregs[l] = dxw ? dxw[l] : 0;
+    *dywregs[l] = dyw ? dyw[l] : 0;
     *layregs[l] = layer ? layer[l] : 0;
     *zregs[l] = z ? z[l] : 0;
   }
@@ -959,6 +1008,8 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
         *gxvregs[l] = dxv ? dxv[l] : 0;
         *gyuregs[l] = dyu ? dyu[l] : 0;
         *gyvregs[l] = dyv ? dyv[l] : 0;
+        *dxwregs[l] = dxw ? dxw[l] : 0;
+        *dywregs[l] = dyw ? dyw[l] : 0;
         *layregs[l] = layer ? layer[l] : 0;
         *zregs[l] = z ? z[l] : 0;
       }
@@ -1019,9 +1070,11 @@ static void runModelCase(const char *name, const Desc &d, bool tld,
                          const uint32_t *dyv = nullptr,
                          const uint32_t *layer = nullptr,
                          const uint32_t *z = nullptr,
-                         bool cubeGrad = false) {
+                         bool cubeGrad = false,
+                         const uint32_t *dxw = nullptr,
+                         const uint32_t *dyw = nullptr) {
   Sample got = runTmu(tld, 0x900, mask, u, v, 200000, txl, lod, dref,
-                      grad, dxu, dxv, dyu, dyv, layer, z, cubeGrad);
+                      grad, dxu, dxv, dyu, dyv, layer, z, cubeGrad, dxw, dyw);
   check(!got.fault, name);
   const int op = tld ? 3 : (txl ? 1 : (cubeGrad ? 9 : (grad ? 6 : 0)));
   bool all = true;
@@ -1031,7 +1084,8 @@ static void runModelCase(const char *name, const Desc &d, bool tld,
                             dref ? dref[l] : 0,
                             dxu ? dxu[l] : 0, dxv ? dxv[l] : 0,
                             dyu ? dyu[l] : 0, dyv ? dyv[l] : 0,
-                            layer ? layer[l] : 0, z ? z[l] : 0);
+                            layer ? layer[l] : 0, z ? z[l] : 0,
+                            dxw ? dxw[l] : 0, dyw ? dyw[l] : 0);
     if (got.r[l] != want[0] || got.g[l] != want[1] ||
         got.b[l] != want[2] || got.a[l] != want[3]) {
       std::printf("FAIL %s lane %d: got (%08x %08x %08x %08x) want "
@@ -2090,7 +2144,6 @@ int main(int argc, char **argv) {
     Bad2 bads2[] = {{dcmp, false, false, "compare on RGBA8 faults"},
                     {dnc, false, false, "depth without compare faults"},
                     {dlc, false, false, "linear depth without compare faults"},
-                    {dac, false, false, "compare with anisotropy faults"},
                     {dint, false, false, "anisotropy on integer format faults"},
                     {daniso, true, false, "anisotropy with TLD faults"},
                     {dctld, true, false, "compare with TLD faults"},
@@ -2113,15 +2166,15 @@ int main(int argc, char **argv) {
                        nullptr, true, u, v, u, v);
     check(rg.fault && rg.code == 1,
           "integer format with implicit LOD faults");
-    // compare+aniso is rejected on TEX.GRAD as well as TEX/TXL.
+    // G6.6p: compare+anisotropy is accepted (exact cases are checked in the
+    // dedicated volume/compare anisotropy section below).
     Desc dcga = dnc;
     dcga.flags = (1u << 6) | (1u << 4);
     writeDesc(0x900, dcga);
     pulseInvalidate();
     Sample rga = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
                         nullptr, true, u, v, u, v);
-    check(rga.fault && rga.code == 1,
-          "TEX.GRAD compare with anisotropy faults");
+    check(!rga.fault, "TEX.GRAD compare with anisotropy accepted");
   }
 
   // Loud rejection of unsupported formats, mip counts, strides and flags.
@@ -2962,8 +3015,7 @@ int main(int argc, char **argv) {
     Sample rca = runTmu(false, 0x900, 0x1, su, sv, 200000, false, nullptr,
                         sref, false, nullptr, nullptr, nullptr, nullptr, sl,
                         sz);
-    check(rca.fault && rca.code == 1,
-          "cube compare with anisotropy faults code 1");
+    check(!rca.fault, "cube compare with anisotropy accepted");
   }
   // ------------------------------------------------------------------
   // G6.6o: implicit-LOD cube / cube-array shadow compare (TEX.CUBE opcode 9
@@ -3058,8 +3110,8 @@ int main(int argc, char **argv) {
     Sample rca = runTmu(false, 0x900, 0x1, cu, cv, 200000, false, nullptr,
                         cref, true, cgx, nullptr, nullptr, nullptr, cl, cz,
                         true);
-    check(rca.fault && rca.code == 1,
-          "cube implicit-LOD compare with anisotropy faults code 1");
+    check(!rca.fault,
+          "cube implicit-LOD compare with anisotropy accepted");
   }
   // ------------------------------------------------------------------
   // G6.6l: bounded 3D/volume sampling (flag bit 28, depth in MIP_COUNT high
@@ -3277,8 +3329,8 @@ int main(int argc, char **argv) {
     Sample rvan = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
                          nullptr, false, nullptr, nullptr, nullptr, nullptr,
                          wF);
-    check(rvan.fault && rvan.code == 1,
-          "volume anisotropy descriptor faults code 1");
+    check(!rvan.fault,
+          "volume anisotropy descriptor accepted");
     badv = dv; badv.layerCount = 4; badv.format = 4;
     writeDesc(0x900, badv);
     pulseInvalidate();
@@ -3303,6 +3355,203 @@ int main(int argc, char **argv) {
                          nullptr, false, nullptr, nullptr, nullptr, nullptr,
                          zbad);
     check(rtzm.fault && rtzm.code == 3, "volume TLD z -1 faults code 3");
+  }
+  // ------------------------------------------------------------------
+  // G6.6p: bounded 3D/volume anisotropy + shadow-compare anisotropy.
+  // ------------------------------------------------------------------
+  {
+    const uint32_t kMask = 0xff;
+    uint32_t u[32]{}, v[32]{}, gx[32]{}, gy[32]{}, gz[32]{}, gw[32]{};
+    uint32_t dxu[32]{}, dxv[32]{}, dyu[32]{}, dyv[32]{};
+    uint32_t dxw[32]{}, dyw[32]{}, refs[32]{};
+    for (int l = 0; l < 8; l++) {
+      float fu = 0.09f + 0.11f * l, fv = 0.83f - 0.09f * l;
+      std::memcpy(&u[l], &fu, 4);
+      std::memcpy(&v[l], &fv, 4);
+      for (int q = 8; q < 32; q += 8) {
+        u[q + l] = u[l]; v[q + l] = v[l];
+      }
+    }
+
+    // 2D R8 shadow compare anisotropy through implicit-LOD TEX.GRAD.
+    {
+      Desc d;
+      d.base = 0x88000; d.width = 8; d.height = 8; d.pitch = 8;
+      d.mipCount = 1; d.format = 12; d.filter = 0;
+      d.flags = (1u << 6) | (3u << 16) | (3u << 4) | (15u << 23);
+      for (uint32_t y = 0; y < 8; y++)
+        for (uint32_t x = 0; x < 8; x++)
+          mem[d.base + y * d.pitch + x] =
+              static_cast<uint8_t>((25u + x * 29u + y * 17u) & 0xffu);
+      for (int l = 0; l < 32; l++) {
+        float m = (l & 1) ? 0.125f : 0.25f;
+        float n = (l & 2) ? 0.03125f : 0.0f;
+        dxu[l] = f2b(m); dxv[l] = f2b(n);
+        dyu[l] = f2b(n); dyv[l] = f2b(0.125f);
+        refs[l] = f2b(0.1f + 0.02f * (l & 7));
+      }
+      writeDesc(0x900, d);
+      pulseInvalidate();
+      runModelCase("2D R8 compare aniso TEX.GRAD nearest", d, false, false,
+                   kMask, u, v, false, nullptr, refs, true, dxu, dxv, dyu,
+                   dyv);
+      Desc dl = d; dl.filter = 1;
+      writeDesc(0x900, dl);
+      pulseInvalidate();
+      runModelCase("2D R8 compare aniso TEX.GRAD linear", dl, false, true,
+                   kMask, u, v, false, nullptr, refs, true, dxu, dxv, dyu,
+                   dyv);
+      // Explicit-Lod0 fixed-U compare anisotropy.
+      Desc dte = d;
+      dte.flags = (1u << 6) | (3u << 16) | (2u << 4) | (15u << 23);
+      writeDesc(0x900, dte);
+      pulseInvalidate();
+      runModelCase("2D R8 compare aniso TEX nearest", dte, false, false,
+                   kMask, u, v, false, nullptr, refs, false, nullptr, nullptr,
+                   nullptr, nullptr);
+    }
+
+    // Cube R8 shadow compare anisotropy through TEX.CUBE (implicit LOD).
+    {
+      Desc d;
+      d.base = 0x8c000; d.width = 4; d.height = 4; d.pitch = 4;
+      d.mipCount = 2; d.layerCount = 6; d.format = 12; d.filter = 1;
+      d.flags = (1u << 27) | (1u << 6) | (3u << 16) | (3u << 4) |
+                (15u << 23);
+      for (uint32_t layer = 0; layer < 6; layer++)
+        for (uint32_t m = 0; m < 2; m++) {
+          Level l = levelOf(d, m, layer);
+          for (uint32_t y = 0; y < l.h; y++)
+            for (uint32_t x = 0; x < l.w; x++)
+              mem[l.base + y * l.pitch + x] =
+                  static_cast<uint8_t>((17u + layer * 31u + m * 19u +
+                                        x * 23u + y * 41u) & 0xffu);
+        }
+      for (int l = 0; l < 32; l++) {
+        float dir[3] = {0.9f, 0.1f * (l & 3), 1.0f};
+        std::memcpy(&u[l], &dir[0], 4);
+        std::memcpy(&v[l], &dir[1], 4);
+        std::memcpy(&gz[l], &dir[2], 4);
+        float m = (l & 1) ? 0.125f : 0.25f;
+        dxu[l] = f2b(m); dxv[l] = f2b(0.0f);
+        dyu[l] = f2b(0.0f); dyv[l] = f2b(0.0625f);
+        refs[l] = f2b(0.3f);
+      }
+      for (uint32_t l = 0; l < 32; l++) gw[l] = 0;
+      writeDesc(0x900, d);
+      pulseInvalidate();
+      runModelCase("cube R8 compare aniso TEX.CUBE linear", d, false, true,
+                   kMask, u, v, false, nullptr, refs, true, dxu, dxv, dyu,
+                   dyv, gw, gz, true);
+    }
+
+    // Volume 8x8x4 RGBA8: UV/W anisotropy with bounded tap budget.
+    {
+      Desc d;
+      d.base = 0x90000; d.width = 8; d.height = 8; d.pitch = 32;
+      d.mipCount = 3; d.layerCount = 4; d.format = 0;
+      d.flags = (1u << 28) | (3u << 4) | (15u << 23);
+      for (uint32_t mip = 0; mip < 3; mip++) {
+        Level l = levelOf(d, mip, 0);
+        for (uint32_t z = 0; z < l.d; z++)
+          for (uint32_t y = 0; y < l.h; y++)
+            for (uint32_t x = 0; x < l.w; x++)
+              putTexel(l.base + z * l.slice, l.pitch, x, y,
+                       static_cast<uint8_t>(11 + z * 53 + mip * 17 +
+                                            x * 9 + y * 3),
+                       static_cast<uint8_t>(220 - z * 31 - mip * 9 -
+                                            x * 5 + y * 13),
+                       static_cast<uint8_t>(40 + z * 19 + mip * 23 +
+                                            x * 7 + y * 2),
+                       static_cast<uint8_t>(255 - z * 23 - mip * 7));
+      }
+      for (int l = 0; l < 32; l++) {
+        float wv = (0.07f + 0.11f * (l & 7));
+        gw[l] = f2b(wv);
+        float m = (l & 1) ? 0.125f : 0.25f;
+        dxu[l] = f2b(m); dxv[l] = f2b((l & 2) ? 0.125f : 0.0f);
+        dyu[l] = f2b(0.0f); dyv[l] = f2b((l & 4) ? 0.0625f : 0.0f);
+        dxw[l] = f2b((l & 1) ? 0.5f : 0.0f);
+        dyw[l] = f2b((l & 2) ? 0.25f : 0.0f);
+      }
+      writeDesc(0x900, d);
+      pulseInvalidate();
+      runModelCase("volume aniso 8x nearest UV/W budget", d, false, false,
+                   kMask, u, v, false, nullptr, nullptr, true, dxu, dxv, dyu,
+                   dyv, gw, nullptr, false, dxw, dyw);
+      Desc dl = d; dl.filter = 1;
+      writeDesc(0x900, dl);
+      pulseInvalidate();
+      runModelCase("volume aniso 8x linear UV/W budget", dl, false, true,
+                   kMask, u, v, false, nullptr, nullptr, true, dxu, dxv, dyu,
+                   dyv, gw, nullptr, false, dxw, dyw);
+      Desc dte = d;
+      dte.filter = 1;
+      dte.flags = (1u << 28) | (2u << 4) | (15u << 23);
+      for (int l = 0; l < 32; l++) { dxw[l] = 0; dyw[l] = 0; }
+      writeDesc(0x900, dte);
+      pulseInvalidate();
+      runModelCase("volume fixed-axis TEX aniso linear", dte, false, true,
+                   kMask, u, v, false, nullptr, nullptr, false, nullptr,
+                   nullptr, nullptr, nullptr, gw);
+    }
+
+    // 3D R8 shadow compare anisotropy (nearest + linear).
+    {
+      Desc d;
+      d.base = 0x94000; d.width = 4; d.height = 4; d.pitch = 4;
+      d.mipCount = 1; d.layerCount = 2; d.format = 12;
+      d.flags = (1u << 28) | (1u << 6) | (3u << 16) | (2u << 4) |
+                (15u << 23);
+      for (uint32_t z = 0; z < 2; z++)
+        for (uint32_t y = 0; y < 4; y++)
+          for (uint32_t x = 0; x < 4; x++)
+            mem[d.base + z * 16 + y * 4 + x] =
+                static_cast<uint8_t>((z ? 230u - x * 40u - y * 80u
+                                         : 10u + x * 40u + y * 80u) &
+                                     0xffu);
+      for (int l = 0; l < 32; l++) {
+        float fu = 0.1f + 0.11f * (l & 7);
+        float fv = 0.8f - 0.09f * (l & 7);
+        float fw = 0.12f + 0.1f * (l & 3);
+        std::memcpy(&u[l], &fu, 4); std::memcpy(&v[l], &fv, 4);
+        gw[l] = f2b(fw); refs[l] = f2b(0.25f + 0.07f * (l & 7));
+        dxu[l] = f2b(0.25f); dxv[l] = f2b(0.0f);
+        dyu[l] = f2b(0.0f); dyv[l] = f2b(0.0625f);
+        dxw[l] = f2b(0.25f); dyw[l] = f2b(0.0f);
+      }
+      writeDesc(0x900, d);
+      pulseInvalidate();
+      runModelCase("volume R8 compare aniso nearest", d, false, false,
+                   kMask, u, v, false, nullptr, refs, true, dxu, dxv, dyu,
+                   dyv, gw, nullptr, false, dxw, dyw);
+      Desc dl = d; dl.filter = 1;
+      writeDesc(0x900, dl);
+      pulseInvalidate();
+      runModelCase("volume R8 compare aniso linear", dl, false, true, kMask,
+                   u, v, false, nullptr, refs, true, dxu, dxv, dyu, dyv, gw,
+                   nullptr, false, dxw, dyw);
+    }
+
+    // Directed bounded-budget checks (shared contract in backend.hpp).
+    {
+      const auto lin = aurora::abi::texture_aniso_volume(
+          2 << 16, 0, 0, 1 << 16, 2 << 16, 0, 8, 4);
+      check(lin.uv_taps * lin.w_taps <= 4 && lin.uv_taps >= 1 &&
+                lin.w_taps >= 1 && lin.w_taps <= 4,
+            "volume aniso linear budget caps sub-samples at 4");
+      const auto near = aurora::abi::texture_aniso_volume(
+          2 << 16, 0, 0, 1 << 16, 2 << 16, 0, 8, 8);
+      check(near.uv_taps * near.w_taps <= 8 && near.w_taps <= 8,
+            "volume aniso nearest budget caps sub-samples at 8");
+      const auto fix = aurora::abi::texture_aniso_volume_fixed(8, 4);
+      check(fix.uv_taps == 4 && fix.w_taps == 1 && fix.subsamples == 4,
+            "volume fixed-axis aniso caps UV taps at the budget");
+      const auto planar = aurora::abi::texture_aniso_volume(
+          2 << 16, 0, 0, 1 << 16, 0, 0, 8, 4);
+      check(planar.w_taps == 1 && planar.uv_taps * planar.w_taps <= 4,
+            "volume zero W derivative keeps one W slice");
+    }
   }
   std::printf("tmu-tb summary: cycles=%llu mem=%llu insts=%u tlds=%u "
               "txl=%u texels=%u bilinear=%u trilinear=%u faults=%u hits=%u "

@@ -2466,12 +2466,6 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          std::to_string(aurora::abi::TEXTURE_MAX_DEPTH);
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (view_volume && img.sampler &&
-                img.sampler->max_anisotropy > 1) {
-                *error = "3D sampled images do not support sampler "
-                         "anisotropy (metadata only supports 2D/array/cube)";
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
             if (view_arrayed &&
                 (img.view->layer_count == 0 ||
                  img.view->layer_count > 64)) {
@@ -11746,12 +11740,6 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         max_aniso = a >= 8.0f ? 8u : (a >= 4.0f ? 4u : (a >= 2.0f ? 2u : 1u));
-    }
-    if (pCreateInfo->compareEnable != VK_FALSE &&
-        pCreateInfo->anisotropyEnable != VK_FALSE) {
-        ICD_ERROR("vkCreateSampler: compareEnable and anisotropyEnable "
-                  "cannot be combined (the compare path is 1x only)");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pCreateInfo->compareEnable != VK_FALSE &&
         (pCreateInfo->compareOp < VK_COMPARE_OP_NEVER ||

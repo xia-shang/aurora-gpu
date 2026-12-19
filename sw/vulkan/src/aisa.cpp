@@ -434,6 +434,10 @@ std::string Instr::disasm(uint64_t pc) const {
                 std::snprintf(buf, sizeof buf, "%s R%u..R%u, [R%u], R%u, R%u",
                               tex_name(base), rd, (rd + 3) & 31, ra, rb,
                               rc);
+            } else if (base == tex::TEX_GRAD && rc != 0) {
+                std::snprintf(buf, sizeof buf, "%s R%u..R%u, [R%u], R%u, R%u",
+                              tex_name(base), rd, (rd + 3) & 31, ra, rb,
+                              rc);
             } else {
                 std::snprintf(buf, sizeof buf, "%s R%u..R%u, [R%u], R%u",
                               tex_name(base), rd, (rd + 3) & 31, ra, rb);
