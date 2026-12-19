@@ -612,24 +612,24 @@ assembler slave line ports (`in(0)=rasterizer`, `in(1)=ROP`,
   stops with its translation-fault code 4 and `DrawEngine` maps it to CP
   fault `0x5c` (`CpFault.GfxVm`), leaving the context head unadvanced. The
   sticky first fault is latched in the `GFX_VM_*` host window
-  (`0x1e60..0x1e97`):
+  (`0x1f00..0x1f37`):
 
   | Offset | Name | Access | Meaning |
   |---|---|---|---|
-  | `0x1e60` | `GFX_VM_REQUESTS` | RO | graphics line requests accepted for translation (`enable=1` only) |
-  | `0x1e64` | `GFX_VM_TLB_HITS` | RO | graphics TLB hits |
-  | `0x1e68` | `GFX_VM_TLB_MISSES` | RO | graphics TLB misses that entered the walker |
-  | `0x1e6c` | `GFX_VM_WALKS` | RO | graphics page-walk sequences started |
-  | `0x1e70` | `GFX_VM_WALK_LINES` | RO | graphics PTE line reads (`mmuMem` / shared walker) |
-  | `0x1e74` | `GFX_VM_FAULTS` | RO | graphics translation faults delivered |
-  | `0x1e78` | `GFX_VM_FLUSH_ASID_COUNT` | RO | graphics flush-by-ASID pulses |
-  | `0x1e7c` | `GFX_VM_FLUSH_ALL_COUNT` | RO | graphics flush-all pulses |
-  | `0x1e80` | `GFX_VM_LAST_FAULT_CODE` | RO | bit8 valid, `[7:0]` detailed walker code (0..8) or 9 = unsupported graphics attribute, bit9 write, `[11:10]` engine (0 rasterizer, 1 ROP, 2 assembler), `[19:12]` CP context |
-  | `0x1e84` | `GFX_VM_LAST_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
-  | `0x1e88` | `GFX_VM_LAST_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
-  | `0x1e8c` | `GFX_VM_LAST_FAULT_TAGS` | RO | `[8:0]` ASID, `[16:9]` VMID, `[21:17]` context, `[23:22]` engine |
-  | `0x1e90` | `GFX_VM_FAULT_CLEAR` | W1P | bit0: clear sticky `valid` (code/address/tags retained for post-mortem) |
-  | `0x1e94` | `GFX_VM_SHARED_FAULT_COUNT` | RO | shared-hierarchy graphics fault count (0 in per-engine builds) |
+  | `0x1f00` | `GFX_VM_REQUESTS` | RO | graphics line requests accepted for translation (`enable=1` only) |
+  | `0x1f04` | `GFX_VM_TLB_HITS` | RO | graphics TLB hits |
+  | `0x1f08` | `GFX_VM_TLB_MISSES` | RO | graphics TLB misses that entered the walker |
+  | `0x1f0c` | `GFX_VM_WALKS` | RO | graphics page-walk sequences started |
+  | `0x1f10` | `GFX_VM_WALK_LINES` | RO | graphics PTE line reads (`mmuMem` / shared walker) |
+  | `0x1f14` | `GFX_VM_FAULTS` | RO | graphics translation faults delivered |
+  | `0x1f18` | `GFX_VM_FLUSH_ASID_COUNT` | RO | graphics flush-by-ASID pulses |
+  | `0x1f1c` | `GFX_VM_FLUSH_ALL_COUNT` | RO | graphics flush-all pulses |
+  | `0x1f20` | `GFX_VM_LAST_FAULT_CODE` | RO | bit8 valid, `[7:0]` detailed walker code (0..8) or 9 = unsupported graphics attribute, bit9 write, `[11:10]` engine (0 rasterizer, 1 ROP, 2 assembler), `[19:12]` CP context |
+  | `0x1f24` | `GFX_VM_LAST_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
+  | `0x1f28` | `GFX_VM_LAST_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
+  | `0x1f2c` | `GFX_VM_LAST_FAULT_TAGS` | RO | `[8:0]` ASID, `[16:9]` VMID, `[21:17]` context, `[23:22]` engine |
+  | `0x1f30` | `GFX_VM_FAULT_CLEAR` | W1P | bit0: clear sticky `valid` (code/address/tags retained for post-mortem) |
+  | `0x1f34` | `GFX_VM_SHARED_FAULT_COUNT` | RO | shared-hierarchy graphics fault count (0 in per-engine builds) |
 
   `GFX_VM_FAULT_CLEAR` (or a flush-all pulse) clears `valid` while retaining
   the post-mortem fields; recovery is repair the PTE, pulse

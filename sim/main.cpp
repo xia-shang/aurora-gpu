@@ -810,7 +810,6 @@ static constexpr uint16_t REG_GFX_VM_LAST_FAULT_TAGS = 0x1f2c;
 static constexpr uint16_t REG_GFX_VM_FAULT_CLEAR = 0x1f30;
 static constexpr uint16_t REG_GFX_VM_SHARED_FAULT_COUNT = 0x1f34;
 static constexpr uint16_t REG_GFX_VM_END = 0x1f38;
-static constexpr uint16_t REG_GFX_VM_END = 0xbe;
 // A3b pipelined L2/fabric evidence window (0x16c0..0x16df).
 static constexpr uint16_t REG_L2_PIPE_CFG = 0x16c0;
 static constexpr uint16_t REG_L2_PIPE_MAX_OUT = 0x16c4;

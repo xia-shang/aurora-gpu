@@ -51,7 +51,7 @@ primitive-assembler index/vertex/triangle/TV/count traffic translate through
 the active context's Sv39 `satp` (or the opt-in shared GPU hierarchy). The
 legacy physical path (`ptEnable=0`, reset default) and the legacy host
 graphics path (`MMU_ENABLE=0`) bypass the translator with zero latency.
-Detailed graphics fault evidence is in `GFX_VM_*` (`0x1e60..0x1e97`) and a
+Detailed graphics fault evidence is in `GFX_VM_*` (`0x1f00..0x1f37`) and a
 graphics page fault latches CP fault `0x5c`; see §1.2.1, §5, §7, §9.12 and
 [`mmu-integration.md`](mmu-integration.md) §3.8.
 
@@ -1903,25 +1903,25 @@ report the latest started/faulted terminal outcome.
 
 The graphics memory translator is the top-level `GfxMemTranslator` covering
 the rasterizer, ROP and primitive-assembler memory ports. The window lives in
-the free tail `0x1e60..0x1e97`, after COPY/FILL and before the assembler
+the free tail `0x1f00..0x1f37`, after COPY/FILL and before the assembler
 window at `0x2000`; `tests/test_host_regs.py` checks it is disjoint.
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
-| `0x1e60` | `GFX_VM_REQUESTS` | RO | graphics line requests accepted for translation (`enable=1` only) |
-| `0x1e64` | `GFX_VM_TLB_HITS` | RO | graphics TLB hits |
-| `0x1e68` | `GFX_VM_TLB_MISSES` | RO | graphics TLB misses entering the walker |
-| `0x1e6c` | `GFX_VM_WALKS` | RO | graphics page-walk sequences started |
-| `0x1e70` | `GFX_VM_WALK_LINES` | RO | graphics PTE line reads on `mmuMem`/shared walker |
-| `0x1e74` | `GFX_VM_FAULTS` | RO | graphics translation faults delivered |
-| `0x1e78` | `GFX_VM_FLUSH_ASID_COUNT` | RO | graphics flush-by-ASID pulses (automatic + host) |
-| `0x1e7c` | `GFX_VM_FLUSH_ALL_COUNT` | RO | graphics flush-all pulses |
-| `0x1e80` | `GFX_VM_LAST_FAULT_CODE` | RO | bit8 valid, `[7:0]` detailed walker code (0..8) or 9 unsupported graphics attribute, bit9 write, `[11:10]` engine (0 rasterizer, 1 ROP, 2 assembler), `[19:12]` context |
-| `0x1e84` | `GFX_VM_LAST_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
-| `0x1e88` | `GFX_VM_LAST_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
-| `0x1e8c` | `GFX_VM_LAST_FAULT_TAGS` | RO | `[8:0]` ASID, `[16:9]` VMID, `[21:17]` context, `[23:22]` engine |
-| `0x1e90` | `GFX_VM_FAULT_CLEAR` | W1P | bit0: clear sticky `valid`; code/address/tags retained post-mortem |
-| `0x1e94` | `GFX_VM_SHARED_FAULT_COUNT` | RO | shared-hierarchy graphics fault count (0 in per-engine builds) |
+| `0x1f00` | `GFX_VM_REQUESTS` | RO | graphics line requests accepted for translation (`enable=1` only) |
+| `0x1f04` | `GFX_VM_TLB_HITS` | RO | graphics TLB hits |
+| `0x1f08` | `GFX_VM_TLB_MISSES` | RO | graphics TLB misses entering the walker |
+| `0x1f0c` | `GFX_VM_WALKS` | RO | graphics page-walk sequences started |
+| `0x1f10` | `GFX_VM_WALK_LINES` | RO | graphics PTE line reads on `mmuMem`/shared walker |
+| `0x1f14` | `GFX_VM_FAULTS` | RO | graphics translation faults delivered |
+| `0x1f18` | `GFX_VM_FLUSH_ASID_COUNT` | RO | graphics flush-by-ASID pulses (automatic + host) |
+| `0x1f1c` | `GFX_VM_FLUSH_ALL_COUNT` | RO | graphics flush-all pulses |
+| `0x1f20` | `GFX_VM_LAST_FAULT_CODE` | RO | bit8 valid, `[7:0]` detailed walker code (0..8) or 9 unsupported graphics attribute, bit9 write, `[11:10]` engine (0 rasterizer, 1 ROP, 2 assembler), `[19:12]` context |
+| `0x1f24` | `GFX_VM_LAST_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
+| `0x1f28` | `GFX_VM_LAST_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
+| `0x1f2c` | `GFX_VM_LAST_FAULT_TAGS` | RO | `[8:0]` ASID, `[16:9]` VMID, `[21:17]` context, `[23:22]` engine |
+| `0x1f30` | `GFX_VM_FAULT_CLEAR` | W1P | bit0: clear sticky `valid`; code/address/tags retained post-mortem |
+| `0x1f34` | `GFX_VM_SHARED_FAULT_COUNT` | RO | shared-hierarchy graphics fault count (0 in per-engine builds) |
 
 The counters are free-running since reset. A graphics translation fault
 latches CP fault `0x5c`, does not advance the context head, suppresses the

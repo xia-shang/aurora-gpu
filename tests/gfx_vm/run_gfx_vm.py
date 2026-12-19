@@ -47,6 +47,15 @@ def main() -> int:
     ap.add_argument("--skip-build", action="store_true")
     ap.add_argument("--skip-if-missing", action="store_true")
     args = ap.parse_args()
+    # CTest does not always source scripts/env.sh; locate the repo-pinned
+    # Verilator under .tools before deciding to skip.
+    local_bin = os.path.join(ROOT, ".tools", "root", "usr", "bin")
+    if not shutil.which("verilator") and os.path.isdir(local_bin):
+        os.environ["PATH"] = local_bin + os.pathsep + os.environ.get("PATH", "")
+    verilator_root = os.path.join(ROOT, ".tools", "root", "usr", "share",
+                                  "verilator")
+    if "VERILATOR_ROOT" not in os.environ and os.path.isdir(verilator_root):
+        os.environ["VERILATOR_ROOT"] = verilator_root
     if not shutil.which("verilator"):
         if args.skip_if_missing:
             print("SKIP: verilator not available")
