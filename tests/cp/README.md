@@ -87,13 +87,18 @@ fence progression during skip, nested `0x40`, misaligned predicate `0x54`,
 CP-VM-unmapped predicate `0x53` and a translated predicate read that runs the
 following DISPATCH.
 
-`tests/cp/run_copy.sh` builds and runs `tests/cp/cp_copy_tb.cpp` (A5b bounded
-COPY/FILL engine and CP integration). It covers physical legacy COPY/FILL
-word/byte patterns, zero-length no-op, line-crossing boundaries, overlap
-rejection and `clearFault` recovery, the descriptor/argument fault matrix
-(`0x57`/`0x58`/`0x59`) plus unknown-opcode `0x40`, packet COPY/FILL framing
-and counters, and CP-VM translated cross-page COPY/FILL plus `0x5a`/`0x5b`
-translation faults with detailed walker evidence and `copyStats` counters.
+`tests/cp/run_copy.sh` builds and runs `tests/cp/cp_copy_tb.cpp` (A5b/A5c
+bounded COPY/FILL engine and CP integration). It covers physical legacy
+COPY/FILL word/byte patterns, zero-length no-op, line-crossing boundaries,
+byte-granular unaligned COPY/FILL with odd lengths and sentinels,
+deterministic overlapping memmove COPY in both directions, the 64 KiB bound,
+strict no-overlap `0x59` rejection and `clearFault` recovery, the
+descriptor/argument/list fault matrix (`0x57`/`0x58`/`0x59`) plus
+unknown-opcode `0x40`, packet COPY/FILL/list framing and counters, 4/16-entry
+scatter-gather COPY/FILL lists with `COPY_LIST_*` head/tail/count/status/bytes
+evidence, and CP-VM translated cross-page COPY/FILL/list execution plus
+`0x4a` descriptor-list, `0x5a` source and `0x5b` destination translation
+faults with detailed walker evidence and `copyStats` counters.
 
 ## Run
 

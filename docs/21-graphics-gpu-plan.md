@@ -16,9 +16,9 @@ seamless cross-face cube filtering, G6.5h 4x/8x alpha-to-coverage and
 alpha-to-one, A2e bounded hardware completion-queue writer/DMA with IRQ
 status, and G2.8 narrow-address scalar 64-bit global memory. The combined
 post-merge rebuild and targeted regression batch is recorded in
-[`06-verification.md`](06-verification.md) §9: 133 CTest entries / 77 skipped
+[`06-verification.md`](06-verification.md) §9: 138 CTest entries / 81 skipped
 without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` 54
-rows (52 passed + 2 skipped), and Python 561 tests / 5 skipped, with the
+rows (52 passed + 2 skipped), and Python 576 tests / 5 skipped, with the
 checked-in default contracts unchanged (vecadd 1,018 / saxpy 6,138 /
 shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
 `max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Merged on master:
@@ -56,10 +56,16 @@ shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
 - **Front-end, memory and SoC:** CP Sv39 virtual memory, packet-stream ring,
   dedicated graphics/compute queue classes with `WAIT_OTHER` and the firmware
   kernel command-interface ring; A2 firmware queue scheduler and service
-  split, time-slice quantum and host doorbell, A2c firmware packet producer and
+  split, time-slice quantum and host doorbell, A2c firmware packet producer
+  (extended in A5c to emit COPY/FILL/list descriptors and type-3 packets) and
   SHA-256 verified A/B boot/update/rollback functional model, A2d queue-state
   persistence and device-memory completion records, A2e bounded hardware
   completion-queue writer/DMA with masked IRQ and legacy default fallback;
+  A5b/A5c bounded synchronous COPY/FILL engine with byte-granular
+  addresses/lengths, deterministic overlapping memmove direction, phase-aligned
+  word/byte FILL, bounded 1..16-entry scatter-gather lists (all-or-nothing
+  validation, stop-at-fault execution, per-entry CP-VM translation) and
+  `COPY_*` evidence;
   opt-in shared GPU MMU/TLB/PWC hierarchy with cross-engine shootdown; L1D/L1I
   v2 32 KiB 2-way sectored caches with MSHRs; L2 1/2/4/8/16 hashed slices, ECC
   and zero/constant compression, opt-in pipelined multi-outstanding fabric,
@@ -69,7 +75,8 @@ shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
 
 Still open: real CTS/dEQP subset, true per-SIMD32 datapaths/scalar SGPR/RF
 banking/export/wave64, 4 TMUs/SM and shared L0/L1T cache, true
-graphics/compute overlap with separate physical pipelines, RF/shared-memory
+graphics/compute overlap with separate physical pipelines, async multi-queue
+copy/DMA and cache-policy hints, RF/shared-memory
 save/restore and mid-WG/mid-DRAW preemption, rasterizer/ROP/DMA MMU
 translation plus two-stage/ATS and coherence, hardware geometry/tessellation,
 per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives and averaged-centroid

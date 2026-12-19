@@ -1084,14 +1084,15 @@ clearing with 207,187 RTL cycles (677.52 s direct), five config faults, 89 DMA
 dword writes and one busy-wipe abort; full evidence is recorded in
 [`06-verification.md`](06-verification.md).
 
-### 3.16 A5b bounded COPY/FILL evidence window (`0x1e00..0x1e5f`)
+### 3.16 A5b/A5c bounded COPY/FILL evidence window (`0x1e00..0x1e73`)
 
-This 24-register window sits in the free tail after L2 QoS (`0x1d28`) and
+This 29-register window sits in the free tail after L2 QoS (`0x1d28`) and
 before the assembler window at `0x2000`; it is disjoint from the L2 extended
 slice (`0x1b00..0x1cff`), QoS, HWCQ, A2d and all earlier CP/L2/MCU/L1 blocks
 (checked by `tests/test_host_regs.py`). It exposes the bounded synchronous
 COPY/FILL engine integrated into the CP (`CopyEngine.scala`, docs/cp-abi.md
-§5.1/§9.11). All rows are read-only and reset only with the block reset (not
+§5.1/§9.11), including byte-granular/memmove and scatter-gather list
+evidence. All rows are read-only and reset only with the block reset (not
 by `PERF_CTL.clear` or per-context reset):
 
 | Offset | Name | Access | Meaning |
@@ -1108,19 +1109,26 @@ by `PERF_CTL.clear` or per-context reset):
 | `0x1e24`/`0x1e28` | `COPY_LAST_SRC_LO/HI` | RO | last started source address |
 | `0x1e2c`/`0x1e30` | `COPY_LAST_DST_LO/HI` | RO | last started destination address |
 | `0x1e34` | `COPY_LAST_PATTERN` | RO | last started FILL pattern |
-| `0x1e38` | `COPY_LAST_MODE` | RO | last started FILL byte mode |
+| `0x1e38` | `COPY_LAST_MODE` | RO | last started descriptor mode bits (bit0 FILL byte mode, bit1 list, bit2 strict overlap) |
 | `0x1e3c` | `COPY_LAST_FAULT` | RO | `[7:0]` most recent fault code, `[15:8]` opcode, `[19:16]` ctx, `[21:20]` access |
 | `0x1e40`/`0x1e44` | `COPY_LAST_FAULT_ADDR_LO/HI` | RO | most recent fault evidence address |
 | `0x1e48` | `COPY_LAST_CYCLES` | RO | last started command cycles |
 | `0x1e4c` | `COPY_LAST_BYTES` | RO | last started command bytes completed |
 | `0x1e50`/`0x1e54` | `COPY_LAST_LINES_READ/WRITTEN` | RO | last started command line counters |
-| `0x1e58`/`0x1e5c` | `COPY_RESERVED_0/1` | RO | zero |
+| `0x1e58` | `COPY_LIST_CMDS` | RO | list-mode COPY/FILL commands started |
+| `0x1e5c` | `COPY_LIST_ENTRIES` | RO | cumulative completed list entries |
+| `0x1e60` | `COPY_LIST_LAST_COUNT` | RO | declared entry count of the most recent list attempt |
+| `0x1e64` | `COPY_LIST_LAST_HEAD` | RO | completed entries of the last started list |
+| `0x1e68` | `COPY_LIST_LAST_TAIL` | RO | validated entries of the most recent list attempt |
+| `0x1e6c` | `COPY_LIST_LAST_STATUS` | RO | `[7:0]` state (0 none,1 validating,2 active,3 done,4 validation fault,5 execution fault), `[15:8]` current/fault entry index, `[23:16]` fault code, `[31:24]` zero |
+| `0x1e70` | `COPY_LIST_LAST_BYTES` | RO | bytes completed by the last started list command |
 
 Counters are 32-bit free-running diagnostics, not timing-contract inputs.
 Directed evidence lives in the CP bench (`tests/cp/run_copy.sh`), full-RTL
-`tests/run_copy_sim.py` (CTest `copy_ring_rtl`) and Python model
-`tests/test_copy_engine.py`; exact measured cycles are recorded in
-[`06-verification.md`](06-verification.md).
+`tests/run_copy_sim.py` (CTest `copy_ring_rtl`), `tests/run_copy_sg_sim.py`
+(CTest `copy_sg_rtl`), firmware producer `tests/run_copy_fw_sim.py` (CTest
+`copy_fw_rtl`) and Python model `tests/test_copy_engine.py`; exact measured
+cycles are recorded in [`06-verification.md`](06-verification.md).
 
 ## 4. Commands
 

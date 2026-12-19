@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A5b bounded hardware COPY/FILL engine full-RTL system test.
+"""A5b/A5c bounded hardware COPY/FILL engine full-RTL system test.
 
 Runs the Verilator AuroraTop through a script that stages descriptors, rings,
 memory regions and Sv39 page tables and checks word-exact results against the
@@ -13,10 +13,10 @@ host Python reference model:
 * context 2 CP-VM translated legacy ring (VA != PA, Sv39): cross-page COPY
   and FILL through CP-VM translation, shared memory path walks and physical
   output checks;
-* context 3 physical negative stages: misaligned source fault (0x58), overlap
-  fault (0x59) with head/evidence preservation, descriptor repair at the saved
-  head, clearFault resume and word-exact output, plus exact ``COPY_*``
-  counters/last-fault evidence.
+* context 3 physical negative stages: source-range fault (0x58), strict
+  no-overlap policy fault (0x59) with head/evidence preservation, descriptor
+  repair at the saved head, clearFault resume and word-exact output, plus exact
+  ``COPY_*`` counters/last-fault evidence.
 
 Exits 77 (SKIP) when the simulator is not available (CTest ``copy_ring_rtl``).
 """
@@ -389,7 +389,7 @@ def build_script(out_dir: str) -> tuple[Script, dict]:
     sc.dump(PA_SRC, len(vm_src), os.path.join(out_dir, "copy_vm_src.bin"))
 
     # ------------------------------ stage 4: misaligned + overlap/recovery
-    put_copy_desc(sc, DESC_BAD_ALIGN, SRC + 2, DST5, 0x40)
+    put_copy_desc(sc, DESC_BAD_ALIGN, (1 << 40) - 4, DST5, 0x10)
     put_cmd(sc, RING3A, 0, ce.OPCODE_COPY, 0, 64, DESC_BAD_ALIGN)
     config_ctx(sc, 3, RING3A, 0x10, 0, 3, 0x30, False, False, 0)
     sc.w(CP_CTX_ENABLE, 1)
@@ -405,7 +405,7 @@ def build_script(out_dir: str) -> tuple[Script, dict]:
     sc.w(CP_CTX_ENABLE, 0)
     sc.w(CP_CTX_RESET, 1)
 
-    put_copy_desc(sc, DESC_OVERLAP, SRC, SRC + 0x10, 0x40)
+    put_copy_desc(sc, DESC_OVERLAP, SRC, SRC + 0x10, 0x40, 0, 4)
     put_cmd(sc, RING3B, 0, ce.OPCODE_COPY, 1, 64, DESC_OVERLAP)
     config_ctx(sc, 3, RING3B, 0x10, 0, 3, 0x30, False, False, 0xDD)
     sc.w(CP_CTX_ENABLE, 1)
@@ -567,20 +567,20 @@ def main() -> int:
          regs["c2_vm_walk_lines"] > 0 and regs["c2_vm_faults"] == 0,
          "ctx2 CP-VM counters (translated COPY/FILL)")
 
-    # misaligned source fault: code 0x58, opcode COPY, address src+2, load
+    # source-range fault: code 0x58, opcode COPY, out-of-space src, load
     need(regs["c3a_fault"] == ce.FAULT_COPY_BAD_ARG,
          f"ctx3a fault=0x{regs['c3a_fault']:x}, expected 0x58")
     need(regs["c3a_head"] == 0, "ctx3a fault moved head")
     need(regs["c3a_opcode"] == ce.OPCODE_COPY, "ctx3a evidence opcode")
-    need(regs["c3a_addr_lo"] == SRC + 2 and regs["c3a_addr_hi"] == 0,
+    need(regs["c3a_addr_lo"] == 0xFFFFFFFC and regs["c3a_addr_hi"] == 0xFF,
          f"ctx3a evidence addr=0x{regs['c3a_addr_hi']:x}{regs['c3a_addr_lo']:08x}")
     need(((regs["c3a_info"] >> 15) & 0x3) == 1,
          f"ctx3a evidence access={((regs['c3a_info'] >> 15) & 0x3)}")
     need(regs["copy_faults_a"] == 1 and
          (regs["copy_last_fault_a"] & 0xFF) == ce.FAULT_COPY_BAD_ARG,
-         "copy stats for misaligned fault")
+         "copy stats for source-range fault")
 
-    # overlap fault: code 0x59, opcode COPY, dst address, store side
+    # strict no-overlap policy fault: code 0x59, opcode COPY, dst, store side
     need(regs["c3b_fault"] == ce.FAULT_COPY_OVERLAP,
          f"ctx3b fault=0x{regs['c3b_fault']:x}, expected 0x59")
     need(regs["c3b_head"] == 0, "ctx3b overlap fault moved head")

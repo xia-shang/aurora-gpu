@@ -279,6 +279,8 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "cpvm-rtl" "fast" python3 tests/run_cpvm_sim.py --sim "$SIM"
   run_step "packet-rtl" "fast" python3 tests/run_packet_sim.py --sim "$SIM"
   run_step "copy-rtl" "fast" python3 tests/run_copy_sim.py --sim "$SIM"
+  run_step "copy-sg-rtl" "fast" python3 tests/run_copy_sg_sim.py --sim "$SIM"
+  run_step "copy-fw-rtl" "fast" python3 tests/run_copy_fw_sim.py --sim "$SIM"
   run_step "a1c-engines-rtl" "fast" python3 tests/run_a1c_engine_sim.py --sim "$SIM"
   run_step "mmu-unit" "fast" python3 tests/mmu/run_mmu.py
   run_step "shared-mmu-unit" "fast" python3 tests/shared_mmu/run_shared_mmu.py

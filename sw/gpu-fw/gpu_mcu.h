@@ -542,6 +542,8 @@
 #define MCU_PKT_KIND_CONTROL     0u
 #define MCU_PKT_KIND_DISPATCH    1u
 #define MCU_PKT_KIND_DRAW        2u
+#define MCU_PKT_KIND_COPY        3u
+#define MCU_PKT_KIND_FILL        4u
 #define MCU_PKT_JOB_WORDS        31u
 #define MCU_PKT_JOB_KIND         0u
 #define MCU_PKT_JOB_QID          1u
@@ -584,6 +586,20 @@
 #define MCU_PKT_DRAW_VIEW_H      28u
 #define MCU_PKT_DRAW_DEPTH_BASE  29u
 #define MCU_PKT_DRAW_VERTEX_COUNT 30u
+/* A5c COPY/FILL layout words 11..20. COPY/FILL descriptors are built in GPU
+ * memory at MCU_PKT_JOB_DESC (64 bytes, 32-byte aligned); mode bit1 requests a
+ * scatter-gather list descriptor with list_count/list_addr fields. */
+#define MCU_PKT_COPY_SRC_LO       11u
+#define MCU_PKT_COPY_SRC_HI       12u
+#define MCU_PKT_COPY_DST_LO       13u
+#define MCU_PKT_COPY_DST_HI       14u
+#define MCU_PKT_COPY_LEN          15u
+#define MCU_PKT_COPY_PATTERN      16u
+#define MCU_PKT_COPY_MODE         17u
+#define MCU_PKT_COPY_LIST_COUNT   18u
+#define MCU_PKT_COPY_LIST_ADDR_LO 19u
+#define MCU_PKT_COPY_LIST_ADDR_HI 20u
+#define MCU_PKT_COPY_MODE_LIST    0x2u
 /* Packet fault/status codes returned by MCU_CMD_PKT_JOB. */
 #define MCU_PKT_OK               0u
 #define MCU_PKT_ERR_KIND         1u

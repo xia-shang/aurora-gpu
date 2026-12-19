@@ -743,7 +743,7 @@ static constexpr uint16_t REG_L2_QOS_WRITE_PICKS = 0x1d18;
 static constexpr uint16_t REG_L2_QOS_ATOMIC_PICKS = 0x1d1c;
 static constexpr uint16_t REG_L2_BANK_PARALLEL_CYCLES = 0x1d20;
 static constexpr uint16_t REG_L2_BANK_CONFLICT_CYCLES = 0x1d24;
-// A5b bounded COPY/FILL engine evidence window (0x1e00..0x1e5f).
+// A5b/A5c bounded COPY/FILL engine evidence window (0x1e00..0x1e73).
 static constexpr uint16_t REG_COPY_BASE = 0x1e00;
 static constexpr uint16_t REG_COPY_STATUS = 0x1e00;
 static constexpr uint16_t REG_COPY_CMDS = 0x1e04;
@@ -767,9 +767,14 @@ static constexpr uint16_t REG_COPY_LAST_CYCLES = 0x1e48;
 static constexpr uint16_t REG_COPY_LAST_BYTES = 0x1e4c;
 static constexpr uint16_t REG_COPY_LAST_LINES_READ = 0x1e50;
 static constexpr uint16_t REG_COPY_LAST_LINES_WRITTEN = 0x1e54;
-static constexpr uint16_t REG_COPY_RESERVED_0 = 0x1e58;
-static constexpr uint16_t REG_COPY_RESERVED_1 = 0x1e5c;
-static constexpr uint16_t REG_COPY_END = 0x1e60;
+static constexpr uint16_t REG_COPY_LIST_CMDS = 0x1e58;
+static constexpr uint16_t REG_COPY_LIST_ENTRIES = 0x1e5c;
+static constexpr uint16_t REG_COPY_LIST_LAST_COUNT = 0x1e60;
+static constexpr uint16_t REG_COPY_LIST_LAST_HEAD = 0x1e64;
+static constexpr uint16_t REG_COPY_LIST_LAST_TAIL = 0x1e68;
+static constexpr uint16_t REG_COPY_LIST_LAST_STATUS = 0x1e6c;
+static constexpr uint16_t REG_COPY_LIST_LAST_BYTES = 0x1e70;
+static constexpr uint16_t REG_COPY_END = 0x1e74;
 // A3b pipelined L2/fabric evidence window (0x16c0..0x16df).
 static constexpr uint16_t REG_L2_PIPE_CFG = 0x16c0;
 static constexpr uint16_t REG_L2_PIPE_MAX_OUT = 0x16c4;

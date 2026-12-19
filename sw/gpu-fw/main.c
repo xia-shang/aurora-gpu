@@ -1925,7 +1925,7 @@ static __attribute__((noinline)) void pkt_job_cmd(u32 arg)
     u32 desc = j[MCU_PKT_JOB_DESC];
     u32 ts = j[MCU_PKT_JOB_TS_ADDR];
     u32 err = MCU_PKT_OK;
-    if (kind > MCU_PKT_KIND_DRAW)
+    if (kind > MCU_PKT_KIND_FILL)
         err = MCU_PKT_ERR_KIND;
     else if (qid >= NUM_QUEUES)
         err = MCU_PKT_ERR_QID;
@@ -1941,7 +1941,7 @@ static __attribute__((noinline)) void pkt_job_cmd(u32 arg)
                           (ts & 63u) > 56u))
         err = MCU_PKT_ERR_DESC;
     if (err == MCU_PKT_OK && kind != MCU_PKT_KIND_CONTROL) {
-        u32 dsz = (kind == MCU_PKT_KIND_DISPATCH) ? 64u : 128u;
+        u32 dsz = (kind == MCU_PKT_KIND_DRAW) ? 128u : 64u;
         if ((desc & 31u) != 0u || desc == 0u ||
             desc > 0x10000000u - dsz)
             err = MCU_PKT_ERR_DESC;
@@ -1987,6 +1987,11 @@ static __attribute__((noinline)) void pkt_job_cmd(u32 arg)
         MCU_APERTURE(desc + 108u) = j[jb + 15u];
         MCU_APERTURE(desc + 112u) = j[jb + 16u];
         MCU_APERTURE(desc + 116u) = j[jb + 17u];
+    } else if (kind == MCU_PKT_KIND_COPY || kind == MCU_PKT_KIND_FILL) {
+        u32 jb = MCU_PKT_COPY_SRC_LO;
+        u32 nw = (j[jb + 6u] & MCU_PKT_COPY_MODE_LIST) != 0u ? 10u : 7u;
+        for (u32 i = 0; i < 16u; i++)
+            MCU_APERTURE(desc + 4u * i) = i < nw ? j[jb + i] : 0u;
     }
 
     u32 off = 0u, np = 0u, nd = 0u;
@@ -1994,10 +1999,12 @@ static __attribute__((noinline)) void pkt_job_cmd(u32 arg)
     u32 f_hi = j[MCU_PKT_JOB_FENCE_HI];
     if (kind == MCU_PKT_KIND_CONTROL)
         pkt_emit(ring, &off, &np, &nd, 0u, 1u, 0u, 0u, 0u);
-    else
-        pkt_emit(ring, &off, &np, &nd,
-                 (kind == MCU_PKT_KIND_DISPATCH) ? 1u : 2u, 3u,
-                 desc, 0u, 0u);
+    else {
+        u32 op = (kind == MCU_PKT_KIND_DISPATCH) ? 1u :
+                 (kind == MCU_PKT_KIND_DRAW) ? 2u :
+                 (kind == MCU_PKT_KIND_COPY) ? 3u : 4u;
+        pkt_emit(ring, &off, &np, &nd, op, 3u, desc, 0u, 0u);
+    }
     if (ts != 0u)
         pkt_emit(ring, &off, &np, &nd, 7u, 3u, ts, 0u, 0u);
     pkt_emit(ring, &off, &np, &nd, 5u, 3u, f_lo, f_hi, 0u);

@@ -319,7 +319,7 @@ class CpEngineStats(c: AuroraConfig) extends Bundle {
 }
 
 /** Free-running A5b bounded COPY/FILL engine evidence (reset only by block
-  * reset; exposed in the disjoint `0x1e00..0x1e5f` host window). */
+  * reset; exposed in the disjoint `0x1e00..0x1e73` host window). */
 class CpCopyStats extends Bundle {
   val status = UInt(32.W)
   val cmds = UInt(32.W)
@@ -343,6 +343,13 @@ class CpCopyStats extends Bundle {
   val lastBytes = UInt(32.W)
   val lastLinesRead = UInt(32.W)
   val lastLinesWritten = UInt(32.W)
+  val listCmds = UInt(32.W)
+  val listEntries = UInt(32.W)
+  val listLastCount = UInt(32.W)
+  val listLastHead = UInt(32.W)
+  val listLastTail = UInt(32.W)
+  val listLastStatus = UInt(32.W)
+  val listLastBytes = UInt(32.W)
 }
 
 /** Host-visible configuration and data ports of the command processor.
@@ -542,7 +549,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.ropPassed := io.rop.passed
 
   // ------------------------------------------------------------- architecture
-  val states = Enum(30)
+  val states = Enum(31)
   val sIdle = states(0)
   val sFetchHdr = states(1)
   val sWaitHdr = states(2)
@@ -576,9 +583,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val sCondRead = states(25)
   val sCondMem = states(26)
   val sCondWait = states(27)
-  // A5b bounded COPY/FILL execution states.
+  // A5b bounded COPY/FILL execution states; A5c adds list-entry validation.
   val sCopyStart = states(28)
   val sCopyWait = states(29)
+  val sListDecode = states(30)
 
   val state = RegInit(sIdle)
   val stateNextRaw = WireDefault(state)
@@ -707,6 +715,38 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val copyLastLinesRead = RegInit(0.U(32.W))
   val copyLastLinesWritten = RegInit(0.U(32.W))
   val copyStartCycle = RegInit(0.U(64.W))
+  val copyAccBytes = RegInit(0.U(32.W))
+  val copyAccLinesRead = RegInit(0.U(32.W))
+  val copyAccLinesWritten = RegInit(0.U(32.W))
+  val copyMainSrc = RegInit(0.U(c.addrBits.W))
+  val copyMainDst = RegInit(0.U(c.addrBits.W))
+  val copyMainPattern = RegInit(0.U(32.W))
+  val copyMainMode = RegInit(0.U(32.W))
+  // A5c scatter-gather/batch COPY/FILL list state and evidence.
+  val copyListCmd = RegInit(false.B)
+  val listFetching = RegInit(false.B)
+  val listActive = RegInit(false.B)
+  val listIsFill = RegInit(false.B)
+  val listCountReg = RegInit(0.U(8.W))
+  val listAddr = RegInit(0.U(c.addrBits.W))
+  val listIdx = RegInit(0.U(8.W))
+  val listExecIdx = RegInit(0.U(8.W))
+  val listTotalLen = RegInit(0.U(32.W))
+  val listSrc = RegInit(VecInit(Seq.fill(CopyEngine.MaxListEntries)(0.U(c.addrBits.W))))
+  val listDst = RegInit(VecInit(Seq.fill(CopyEngine.MaxListEntries)(0.U(c.addrBits.W))))
+  val listLen = RegInit(VecInit(Seq.fill(CopyEngine.MaxListEntries)(0.U(32.W))))
+  val listPattern = RegInit(VecInit(Seq.fill(CopyEngine.MaxListEntries)(0.U(32.W))))
+  val listByteFill = RegInit(VecInit(Seq.fill(CopyEngine.MaxListEntries)(false.B)))
+  val listBackward = RegInit(VecInit(Seq.fill(CopyEngine.MaxListEntries)(false.B)))
+  val copyListCmds = RegInit(0.U(32.W))
+  val copyListEntries = RegInit(0.U(32.W))
+  val copyListLastCount = RegInit(0.U(32.W))
+  val copyListLastHead = RegInit(0.U(32.W))
+  val copyListLastTail = RegInit(0.U(32.W))
+  val copyListLastState = RegInit(0.U(8.W))
+  val copyListLastIndex = RegInit(0.U(8.W))
+  val copyListLastFaultCode = RegInit(0.U(8.W))
+  val copyListLastBytes = RegInit(0.U(32.W))
   // Status / latency evidence (sticky except where noted).
   val prePaused = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   val preResumed = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
@@ -1495,7 +1535,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           descWords(widx) := half(32 * i + 31, 32 * i)
         }
         when(chunkIdx + 1.U === descChunks) {
-          stateNextRaw := sDescDecode
+          stateNextRaw := Mux(listFetching, sListDecode, sDescDecode)
         }.otherwise {
           chunkIdx := chunkIdx + 1.U
           stateNextRaw := sDescRead
@@ -1669,19 +1709,35 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         val len = word(4)
         val pattern = word(5)
         val mode = word(6)
-        val reservedZero = (0 until (CopyEngine.DescriptorWords -
-          CopyEngine.DescriptorReservedStartWord)).map(i =>
-            word(CopyEngine.DescriptorReservedStartWord + i) === 0.U)
-          .reduce(_ && _)
-        // FILL uses source word as reserved zero and mode bit0 as byte mode;
-        // COPY requires pattern/mode zero. Both reserve words 7..15.
-        val fieldBad = Mux(isFill,
-          src64 =/= 0.U || mode(31, 1) =/= 0.U || !reservedZero,
-          pattern =/= 0.U || mode =/= 0.U || !reservedZero)
-        val srcOk = fitsAddr(src64) && src64(1, 0) === 0.U
-        val dstOk = fitsAddr(dst64) && dst64(1, 0) === 0.U
-        val lenOk = len(1, 0) === 0.U && len <= CopyEngine.MaxBytes.U
+        val listCount = word(7)
+        val listAddr64 = u64(8)
+        val modeList = mode(CopyEngine.ModeListBit)
+        val modeBad = Mux(isFill,
+          mode(31, 2) =/= 0.U || (modeList && mode(0)),
+          mode(0) || mode(31, 3) =/= 0.U ||
+            (modeList && mode(CopyEngine.ModeRejectOverlapBit)))
+        val listTailZero =
+          (CopyEngine.DescriptorListReservedStartWord until CopyEngine.DescriptorWords)
+            .map(i => word(i) === 0.U).reduce(_ && _)
+        val nonListReservedZero =
+          (CopyEngine.DescriptorReservedStartWord until CopyEngine.DescriptorWords)
+            .map(i => word(i) === 0.U).reduce(_ && _)
+        val listFieldsOk = src64 === 0.U && dst64 === 0.U && len === 0.U &&
+          pattern === 0.U && listTailZero
         val addrLimit = (BigInt(1) << c.addrBits).U((c.addrBits + 1).W)
+        val listEnd = listAddr64(c.addrBits - 1, 0).pad(c.addrBits + 1) +
+          (listCount << 6).pad(c.addrBits + 1)
+        val listAddrOk = fitsAddr(listAddr64) &&
+          listAddr64(CopyEngine.DescriptorAlignBits - 1, 0) === 0.U &&
+          listCount >= 1.U && listCount <= CopyEngine.MaxListEntries.U &&
+          listEnd <= addrLimit
+        val fieldBad = Mux(modeList,
+          modeBad || !listFieldsOk || !listAddrOk,
+          modeBad || !nonListReservedZero ||
+            Mux(isFill, src64 =/= 0.U, pattern =/= 0.U))
+        val srcOk = fitsAddr(src64)
+        val dstOk = fitsAddr(dst64)
+        val lenOk = len <= CopyEngine.MaxBytes.U
         val srcEnd = src64(c.addrBits - 1, 0).pad(c.addrBits + 1) +
           len.pad(c.addrBits + 1)
         val dstEnd = dst64(c.addrBits - 1, 0).pad(c.addrBits + 1) +
@@ -1690,30 +1746,179 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         val overlap = len =/= 0.U &&
           src64(c.addrBits - 1, 0).pad(c.addrBits + 1) < dstEnd &&
           dst64(c.addrBits - 1, 0).pad(c.addrBits + 1) < srcEnd
-        when(fieldBad) {
-          failCopy(CpFault.CopyBadDesc, descAddr.pad(64), 1.U)
-        }.elsewhen(!srcOk) {
-          failCopy(CpFault.CopyBadArg, src64, 1.U)
-        }.elsewhen(!dstOk) {
-          failCopy(CpFault.CopyBadArg, dst64, 2.U)
-        }.elsewhen(!lenOk || !rangeOk) {
-          val badAddr = Mux(rangeOk, descAddr.pad(64),
-            Mux(srcEnd > addrLimit, src64, dst64))
-          val badAccess = Mux(!rangeOk && !(srcEnd > addrLimit), 2.U, 1.U)
-          failCopy(CpFault.CopyBadArg, badAddr, badAccess)
-        }.elsewhen(overlap) {
-          failCopy(CpFault.CopyOverlap, dst64, 2.U)
+        val rejectOverlap = !isFill && mode(CopyEngine.ModeRejectOverlapBit)
+        val entryOverlapFault = rejectOverlap && overlap
+        val backward = !isFill && overlap &&
+          dst64(c.addrBits - 1, 0) > src64(c.addrBits - 1, 0)
+        copyListCmd := modeList
+        when(modeList) {
+          when(modeBad || !listFieldsOk || !listAddrOk) {
+            copyListLastCount := listCount
+            copyListLastHead := 0.U
+            copyListLastTail := 0.U
+            copyListLastState := 4.U
+            copyListLastIndex := 0.U
+            copyListLastFaultCode := CpFault.CopyBadDesc.U(8.W)
+            copyListLastBytes := 0.U
+            failCopy(CpFault.CopyBadDesc, descAddr.pad(64), 1.U)
+          }.otherwise {
+            copyMainSrc := 0.U
+            copyMainDst := 0.U
+            copyMainPattern := 0.U
+            copyMainMode := mode
+            listFetching := true.B
+            listActive := false.B
+            listIsFill := isFill
+            listCountReg := listCount(7, 0)
+            listAddr := listAddr64(c.addrBits - 1, 0)
+            listIdx := 0.U
+            listTotalLen := 0.U
+            copyListLastCount := listCount
+            copyListLastHead := 0.U
+            copyListLastTail := 0.U
+            copyListLastState := 1.U
+            copyListLastIndex := 0.U
+            copyListLastFaultCode := 0.U
+            copyListLastBytes := 0.U
+            descAddr := listAddr64(c.addrBits - 1, 0)
+            descChunks := 2.U
+            chunkIdx := 0.U
+            stateNextRaw := sDescRead
+          }
         }.otherwise {
-          copyReqReg.isFill := isFill
-          copyReqReg.src := src64(c.addrBits - 1, 0)
-          copyReqReg.dst := dst64(c.addrBits - 1, 0)
-          copyReqReg.size := len
-          copyReqReg.pattern := pattern
-          copyReqReg.byteFill := isFill && mode(CopyEngine.ModeByteFillBit)
-          stateNextRaw := sCopyStart
+          when(fieldBad) {
+            failCopy(CpFault.CopyBadDesc, descAddr.pad(64), 1.U)
+          }.elsewhen(!srcOk) {
+            failCopy(CpFault.CopyBadArg, src64, 1.U)
+          }.elsewhen(!dstOk) {
+            failCopy(CpFault.CopyBadArg, dst64, 2.U)
+          }.elsewhen(!lenOk || !rangeOk) {
+            val badAddr = Mux(rangeOk, descAddr.pad(64),
+              Mux(srcEnd > addrLimit, src64, dst64))
+            val badAccess = Mux(!rangeOk && !(srcEnd > addrLimit), 2.U, 1.U)
+            failCopy(CpFault.CopyBadArg, badAddr, badAccess)
+          }.elsewhen(entryOverlapFault) {
+            failCopy(CpFault.CopyOverlap, dst64, 2.U)
+          }.otherwise {
+            copyMainSrc := src64(c.addrBits - 1, 0)
+            copyMainDst := dst64(c.addrBits - 1, 0)
+            copyMainPattern := pattern
+            copyMainMode := mode
+            copyReqReg.isFill := isFill
+            copyReqReg.src := src64(c.addrBits - 1, 0)
+            copyReqReg.dst := dst64(c.addrBits - 1, 0)
+            copyReqReg.size := len
+            copyReqReg.pattern := pattern
+            copyReqReg.byteFill := isFill && mode(CopyEngine.ModeByteFillBit)
+            copyReqReg.backward := backward
+            stateNextRaw := sCopyStart
+          }
         }
       }.otherwise {
         fail(CpFault.BadCommand)
+      }
+    }
+
+    // A5c scatter-gather list entry validation: all entries are fetched and
+    // validated before the first entry executes (all-or-nothing validation),
+    // then entries execute in order with stop-at-fault on CP-VM/engine faults.
+    is(sListDecode) {
+      val isFill = listIsFill
+      val esrc64 = u64(0)
+      val edst64 = u64(2)
+      val elen = word(4)
+      val epat = word(5)
+      val emode = word(6)
+      val entryAddr = descAddr
+      val reservedZero =
+        (CopyEngine.DescriptorReservedStartWord until CopyEngine.DescriptorWords)
+          .map(i => word(i) === 0.U).reduce(_ && _)
+      val emodeBad = Mux(isFill,
+        emode(31, 1) =/= 0.U,
+        emode(1, 0) =/= 0.U || emode(31, 3) =/= 0.U)
+      val fieldBad = emodeBad || !reservedZero ||
+        Mux(isFill, esrc64 =/= 0.U, epat =/= 0.U)
+      val esrcOk = fitsAddr(esrc64)
+      val edstOk = fitsAddr(edst64)
+      val elenOk = elen <= CopyEngine.MaxBytes.U
+      val addrLimit = (BigInt(1) << c.addrBits).U((c.addrBits + 1).W)
+      val esrcEnd = esrc64(c.addrBits - 1, 0).pad(c.addrBits + 1) +
+        elen.pad(c.addrBits + 1)
+      val edstEnd = edst64(c.addrBits - 1, 0).pad(c.addrBits + 1) +
+        elen.pad(c.addrBits + 1)
+      val rangeOk = esrcEnd <= addrLimit && edstEnd <= addrLimit
+      val totalSum = listTotalLen.pad(33) + elen.pad(33)
+      val totalOk = totalSum <= CopyEngine.MaxBytes.U(33.W)
+      val esrc = esrc64(c.addrBits - 1, 0)
+      val edst = edst64(c.addrBits - 1, 0)
+      val eOverlap = elen =/= 0.U &&
+        esrc.pad(c.addrBits + 1) < edstEnd &&
+        edst.pad(c.addrBits + 1) < esrcEnd
+      val strict = !isFill && emode(CopyEngine.ModeRejectOverlapBit)
+      val prevOverlap = (0 until CopyEngine.MaxListEntries).map { j =>
+        val pDst = listDst(j).pad(c.addrBits + 1)
+        val pEnd = pDst + listLen(j).pad(c.addrBits + 1)
+        val active = j.U(8.W) < listIdx && elen =/= 0.U &&
+          listLen(j) =/= 0.U
+        active && edst.pad(c.addrBits + 1) < pEnd && pDst < edstEnd
+      }.reduce(_ || _)
+      val backward = !isFill && eOverlap && edst > esrc
+      val eByteFill = isFill && emode(CopyEngine.ModeByteFillBit)
+      val lastEntry = listIdx + 1.U === listCountReg
+      when(fieldBad) {
+        failCopy(CpFault.CopyBadDesc, entryAddr.pad(64), 1.U)
+      }.elsewhen(!esrcOk) {
+        failCopy(CpFault.CopyBadArg, esrc64, 1.U)
+      }.elsewhen(!edstOk) {
+        failCopy(CpFault.CopyBadArg, edst64, 2.U)
+      }.elsewhen(!elenOk || !rangeOk || !totalOk) {
+        val badAddr = Mux(!rangeOk,
+          Mux(esrcEnd > addrLimit, esrc64, edst64),
+          entryAddr.pad(64))
+        val badAccess = Mux(!rangeOk,
+          Mux(!(esrcEnd > addrLimit), 2.U, 1.U), 1.U)
+        failCopy(CpFault.CopyBadArg, badAddr, badAccess)
+      }.elsewhen(prevOverlap) {
+        failCopy(CpFault.CopyOverlap, edst64, 2.U)
+      }.elsewhen(strict && eOverlap) {
+        failCopy(CpFault.CopyOverlap, edst64, 2.U)
+      }.otherwise {
+        listSrc(listIdx(3, 0)) := esrc
+        listDst(listIdx(3, 0)) := edst
+        listLen(listIdx(3, 0)) := elen
+        listPattern(listIdx(3, 0)) := epat
+        listByteFill(listIdx(3, 0)) := eByteFill
+        listBackward(listIdx(3, 0)) := backward
+        listTotalLen := listTotalLen + elen
+        copyListLastTail := copyListLastTail + 1.U
+        when(lastEntry) {
+          listFetching := false.B
+          listActive := true.B
+          listExecIdx := 0.U
+          copyListLastState := 2.U
+          copyListLastIndex := 0.U
+          copyListLastHead := 0.U
+          copyListLastBytes := 0.U
+          copyListLastFaultCode := 0.U
+          copyReqReg.isFill := isFill
+          copyReqReg.src := Mux(listIdx === 0.U, esrc, listSrc(0))
+          copyReqReg.dst := Mux(listIdx === 0.U, edst, listDst(0))
+          copyReqReg.size := Mux(listIdx === 0.U, elen, listLen(0))
+          copyReqReg.pattern := Mux(listIdx === 0.U, epat, listPattern(0))
+          copyReqReg.byteFill :=
+            Mux(listIdx === 0.U, eByteFill, listByteFill(0))
+          copyReqReg.backward :=
+            Mux(listIdx === 0.U, backward, listBackward(0))
+          stateNextRaw := sCopyStart
+        }.otherwise {
+          val nextIdx = listIdx + 1.U
+          listIdx := nextIdx
+          descAddr := (listAddr +
+            ((nextIdx << 6).pad(c.addrBits)))(c.addrBits - 1, 0)
+          descChunks := 2.U
+          chunkIdx := 0.U
+          stateNextRaw := sDescRead
+        }
       }
     }
 
@@ -1923,22 +2128,30 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       stateNextRaw := sIdle
     }
 
-    // A5b bounded COPY/FILL: one start cycle hands the validated request to
-    // the engine, then wait for its done/fault pulse. The memory line adapter
-    // below serves the engine while this state is active.
+    // A5b/A5c bounded COPY/FILL: one start cycle hands each validated entry
+    // request to the engine, then wait for its done/fault pulse. List entries
+    // chain through sCopyStart without re-counting or re-latching the command
+    // start evidence; the memory line adapter below serves the engine.
     is(sCopyStart) {
-      copyStartCycle := io.clockCount
-      copyLastCtx := curCtx.pad(8)
-      copyLastOpcode := curOpcode(7, 0)
-      copyLastIsFill := copyReqReg.isFill
-      copyLastSize := copyReqReg.size
-      copyLastSrc := copyReqReg.src
-      copyLastDst := copyReqReg.dst
-      copyLastPattern := copyReqReg.pattern
-      copyLastMode := Cat(0.U(31.W), copyReqReg.byteFill)
-      copyLastDoneSticky := false.B
-      copyLastFaultSticky := false.B
-      copyCmds := copyCmds + 1.U
+      val firstEntry = !listActive || listExecIdx === 0.U
+      when(firstEntry) {
+        copyStartCycle := io.clockCount
+        copyLastCtx := curCtx.pad(8)
+        copyLastOpcode := curOpcode(7, 0)
+        copyLastIsFill := copyReqReg.isFill
+        copyLastSize := Mux(listActive, listTotalLen, copyReqReg.size)
+        copyLastSrc := copyMainSrc
+        copyLastDst := copyMainDst
+        copyLastPattern := copyMainPattern
+        copyLastMode := copyMainMode
+        copyLastDoneSticky := false.B
+        copyLastFaultSticky := false.B
+        copyAccBytes := 0.U
+        copyAccLinesRead := 0.U
+        copyAccLinesWritten := 0.U
+        copyCmds := copyCmds + 1.U
+        when(listActive) { copyListCmds := copyListCmds + 1.U }
+      }
       stateNextRaw := sCopyWait
     }
 
@@ -1952,7 +2165,33 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           Mux(copyEng.io.faultIsDst, 2.U, 1.U),
           copyEng.io.faultDetail)
       }.elsewhen(copyEng.io.done) {
-        stateNextRaw := sRetire
+        when(listActive && (listExecIdx + 1.U < listCountReg)) {
+          val nextIdx = listExecIdx + 1.U
+          listExecIdx := nextIdx
+          copyListLastHead := nextIdx.pad(32)
+          copyListLastIndex := nextIdx
+          copyListLastBytes := copyListLastBytes + copyEng.io.bytesDone
+          copyListLastState := 2.U
+          copyReqReg.isFill := listIsFill
+          copyReqReg.src := listSrc(nextIdx(3, 0))
+          copyReqReg.dst := listDst(nextIdx(3, 0))
+          copyReqReg.size := listLen(nextIdx(3, 0))
+          copyReqReg.pattern := listPattern(nextIdx(3, 0))
+          copyReqReg.byteFill := listByteFill(nextIdx(3, 0))
+          copyReqReg.backward := listBackward(nextIdx(3, 0))
+          stateNextRaw := sCopyStart
+        }.otherwise {
+          when(listActive) {
+            copyListLastHead := listCountReg.pad(32)
+            copyListLastTail := listCountReg.pad(32)
+            copyListLastIndex :=
+              Mux(listCountReg =/= 0.U, listCountReg - 1.U, 0.U)
+            copyListLastState := 3.U
+            copyListLastBytes := copyListLastBytes + copyEng.io.bytesDone
+            copyListLastFaultCode := 0.U
+          }
+          stateNextRaw := sRetire
+        }
       }
     }
   }
@@ -2101,6 +2340,14 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
   }
 
+  // A5c list command-scoped fetch/execute flags clear at command retirement,
+  // fault or active-context reset. (The list evidence registers persist.)
+  when(faultNow || state === sRetire ||
+       (state =/= sIdle && io.rings(curCtx).reset)) {
+    listFetching := false.B
+    listActive := false.B
+  }
+
   // A5b COPY/FILL fault evidence and terminal counters. `faultAddrValue`/
   // `faultAccessValue` unify CP, engine and copy faults; copy translation
   // faults also update the CP-VM last-fault post-mortem record.
@@ -2126,10 +2373,13 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   faultMmuCodeValue := Mux(faultFromVm, faultVmCode,
     Mux(faultFromCopy, copyFaultDetail, 0.U))
 
-  val copyTerm = state === sCopyWait &&
-    (copyEng.io.done || copyEng.io.fault || faultNow ||
-      io.rings(curCtx).reset)
-  when(copyTerm && !io.rings(curCtx).reset) {
+  val copyEntryLive = state === sCopyWait &&
+    (copyEng.io.done || copyEng.io.fault || faultNow)
+  val copyListContinues = copyEntryLive && listActive && copyEng.io.done &&
+    !copyEng.io.fault && !faultNow &&
+    (listExecIdx + 1.U < listCountReg)
+  val copyCmdTerm = copyEntryLive && !copyListContinues
+  when(copyEntryLive && !io.rings(curCtx).reset) {
     when(copyReqReg.isFill) {
       copyBytesFilled := copyBytesFilled + copyEng.io.bytesDone
     }.otherwise {
@@ -2137,16 +2387,25 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
     copyLineReads := copyLineReads + copyEng.io.linesRead
     copyLineWrites := copyLineWrites + copyEng.io.linesWritten
-    copyLastCycles := (io.clockCount - copyStartCycle)(31, 0)
-    copyLastBytes := copyEng.io.bytesDone
-    copyLastLinesRead := copyEng.io.linesRead
-    copyLastLinesWritten := copyEng.io.linesWritten
-    when(faultNow || copyEng.io.fault) {
-      copyLastDoneSticky := false.B
-      copyLastFaultSticky := true.B
+    when(listActive && copyEng.io.done && !copyEng.io.fault && !faultNow) {
+      copyListEntries := copyListEntries + 1.U
+    }
+    when(copyCmdTerm) {
+      copyLastCycles := (io.clockCount - copyStartCycle)(31, 0)
+      copyLastBytes := copyAccBytes + copyEng.io.bytesDone
+      copyLastLinesRead := copyAccLinesRead + copyEng.io.linesRead
+      copyLastLinesWritten := copyAccLinesWritten + copyEng.io.linesWritten
+      when(faultNow || copyEng.io.fault) {
+        copyLastDoneSticky := false.B
+        copyLastFaultSticky := true.B
+      }.otherwise {
+        copyLastDoneSticky := true.B
+        copyLastFaultSticky := false.B
+      }
     }.otherwise {
-      copyLastDoneSticky := true.B
-      copyLastFaultSticky := false.B
+      copyAccBytes := copyAccBytes + copyEng.io.bytesDone
+      copyAccLinesRead := copyAccLinesRead + copyEng.io.linesRead
+      copyAccLinesWritten := copyAccLinesWritten + copyEng.io.linesWritten
     }
   }
 
@@ -2182,6 +2441,22 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       copyLastFaultAddr := faultAddrValue
       copyLastFaultSticky := true.B
       copyLastDoneSticky := false.B
+      when(copyListCmd) {
+        when(listFetching) {
+          copyListLastState := 4.U
+          copyListLastIndex := listIdx
+          copyListLastFaultCode := faultCodeReq
+        }.elsewhen(listActive && state === sCopyWait) {
+          copyListLastState := 5.U
+          copyListLastIndex := listExecIdx
+          copyListLastFaultCode := faultCodeReq
+          copyListLastBytes := copyListLastBytes + copyEng.io.bytesDone
+        }.otherwise {
+          copyListLastState := 4.U
+          copyListLastIndex := 0.U
+          copyListLastFaultCode := faultCodeReq
+        }
+      }
     }
     when(io.rings(faultCtx).engine === CpEngine.Compute.U) {
       cmpFaultCnt := cmpFaultCnt + 1.U
@@ -2285,6 +2560,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       waitOtherCycles(i) := 0.U
     }
   }
+  when(io.rings(curCtx).reset) {
+    listFetching := false.B
+    listActive := false.B
+  }
 
   // A1c queue-engine evidence counters and physical-style pending masks.
   val pendingMaskG = VecInit((0 until nCtx).map { i =>
@@ -2316,8 +2595,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.engineStats.gfxFaults := gfxFaultCnt
   io.engineStats.cmpFaults := cmpFaultCnt
 
-  // A5b COPY/FILL evidence registers (layout in docs/cp-abi.md §9.11).
-  val copyBusy = state === sCopyStart || state === sCopyWait
+  // A5b/A5c COPY/FILL evidence registers (layout in docs/cp-abi.md §9.11).
+  val copyBusy = state === sCopyStart || state === sCopyWait ||
+    state === sListDecode || listFetching
   val copySrc64 = copyLastSrc.pad(64)
   val copyDst64 = copyLastDst.pad(64)
   io.copyStats.status := Cat(
@@ -2347,6 +2627,14 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.copyStats.lastBytes := copyLastBytes
   io.copyStats.lastLinesRead := copyLastLinesRead
   io.copyStats.lastLinesWritten := copyLastLinesWritten
+  io.copyStats.listCmds := copyListCmds
+  io.copyStats.listEntries := copyListEntries
+  io.copyStats.listLastCount := copyListLastCount
+  io.copyStats.listLastHead := copyListLastHead
+  io.copyStats.listLastTail := copyListLastTail
+  io.copyStats.listLastStatus := Cat(0.U(8.W), copyListLastFaultCode,
+    copyListLastIndex, copyListLastState)
+  io.copyStats.listLastBytes := copyListLastBytes
 
   // ------------------------------------------------------------------ outputs
   io.busy := state =/= sIdle

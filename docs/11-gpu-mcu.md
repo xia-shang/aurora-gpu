@@ -30,7 +30,9 @@ commands), a host/user-mode doorbell MMIO register window (`0x1760..0x178f`)
 serviced by the firmware with validation/fault evidence, and cycle/slice/
 doorbell counters in the same window. **A2c** adds the firmware packet producer
 (MCU_CMD_PKT_JOB builds type-3-style packet streams and DISPATCH/DRAW/control
-descriptors in GPU memory from compact job specs and arms packet-mode queues),
+descriptors in GPU memory from compact job specs and arms packet-mode queues;
+**A5c** extends the producer with COPY/FILL jobs that build 64-byte COPY/FILL
+or scatter-gather list descriptors and emit type-3 COPY/FILL packets),
 verified boot/update with a real SHA-256 payload digest, A/B slot metadata and
 a monotonic anti-rollback floor in persistent MCU-modeled registers, explicit
 and failed-boot rollback with precise fault/status evidence, and the host
@@ -310,7 +312,9 @@ persistent slot store and anti-rollback counter. They are not part of
 The write-side firmware view is at MCU MMIO `0x41c0..0x4264` (same order,
 packet counters at `0x41c0..0x41e0`, slot blocks at `0x41e4`/`0x4214`,
 boot counters/status at `0x4244..0x4264`); the firmware owns these registers
-and the host reads the window above.
+and the host reads the window above. A5c COPY/FILL jobs reuse the same
+`A2C_PKT_*` evidence with `A2C_PKT_LAST[7:0]` = 3/4 and advance the CP
+packet and `COPY_*` counters (no separate host window is added).
 
 ### 3.1f A2d queue-persistence and completion-queue window (`0x1900..0x197f`)
 
@@ -1078,7 +1082,7 @@ Job spec layout (word offsets, all 32-bit little-endian):
 
 | Word | Field | Notes |
 |---|---|---|
-| 0 | `kind` | 0 control, 1 `DISPATCH`, 2 `DRAW`; others rejected `MCU_PKT_ERR_KIND=1` |
+| 0 | `kind` | 0 control, 1 `DISPATCH`, 2 `DRAW`, 3 `COPY`, 4 `FILL`; others rejected `MCU_PKT_ERR_KIND=1` |
 | 1 | `queue_id` | `0..7`, else `MCU_PKT_ERR_QID=2` |
 | 2 | `ring_base` | GPU address, 64-byte aligned, non-zero, `ring_base+size <= 256 MiB` |
 | 3 | `ring_size` | power of two in `64..0x1000000`; total stream must fit |
@@ -1086,10 +1090,11 @@ Job spec layout (word offsets, all 32-bit little-endian):
 | 6 | `priority` | `0..3` |
 | 7 | `owner` | `[7:0]` owner tag stored in the queue record |
 | 8 | `engine` | 0 shared, 1 graphics, 2 compute; 3 rejected `MCU_PKT_ERR_FLAGS=6` |
-| 9 | `descriptor_addr` | GPU address; 32-byte aligned, fits; required only for kinds 1/2 |
+| 9 | `descriptor_addr` | GPU address; 32-byte aligned, fits; required for kinds 1/2/3/4 (64 bytes for DISPATCH/COPY/FILL, 128 bytes for DRAW) |
 | 10 | `timestamp_addr` | optional; if non-zero 8-byte aligned inside one 64-byte line; emits TIMESTAMP before FENCE |
 | 11..19 | DISPATCH fields | `code, const, entry, grid_x, grid_y, grid_z, block_x, block_y, block_z` (kind=1) |
 | 11..30 | DRAW fields | `vs_code, vs_const, vs_grid_{x,y,z}, vs_block_{x,y,z}, tri_count, vertex_base, frag_base, fb_base, count_addr, fs_code, fs_const, flags, viewport_w, viewport_h, depth_base, vertex_count` (kind=2) |
+| 11..20 | COPY/FILL fields | `src_lo, src_hi, dst_lo, dst_hi, length, pattern, mode, list_count, list_addr_lo, list_addr_hi` (kind=3/4); firmware writes a 64-byte COPY/FILL descriptor and, when mode bit1 is set, the list fields in words 7..9 |
 
 Bounded packet subset and exact layout (all headers type `3`, payload counts
 as defined in `docs/cp-abi.md` §2.1; every final flags word is zero, ordering
@@ -1100,6 +1105,8 @@ is enforced with an explicit FENCE packet rather than header flags):
 | 0 control | `NOP(count=1,flags=0)`, optional `TIMESTAMP(count=3, addr_lo,0,0)`, `FENCE(count=3, seq_lo,seq_hi,0)` | none | 24 or 40 |
 | 1 DISPATCH | `DISPATCH(count=3, desc_lo,0,0)`, optional `TIMESTAMP`, `FENCE` | 64-byte DISPATCH descriptor at `descriptor_addr` (zeroed then code/entry/const/grid 3-D/block 3-D filled) | 32 or 48 |
 | 2 DRAW | `DRAW(count=3, desc_lo,0,0)`, optional `TIMESTAMP`, `FENCE` | 128-byte DRAW descriptor at `descriptor_addr` (zeroed then VS/FS code+const, 3-D grid/block, vertex_count/tri_count/vertex_base/frag_base/fb_base/depth_base/count_addr, ROP flags, viewport width/height filled) | 32 or 48 |
+| 3 COPY | `COPY(count=3, desc_lo,0,0)`, optional `TIMESTAMP`, `FENCE` | 64-byte COPY descriptor at `descriptor_addr` (src/dst/length/pattern/mode; list_count/list_addr when mode bit1) | 32 or 48 |
+| 4 FILL | `FILL(count=3, desc_lo,0,0)`, optional `TIMESTAMP`, `FENCE` | 64-byte FILL descriptor at `descriptor_addr` (src zero, dst/length/pattern/mode) | 32 or 48 |
 
 Exact write/alignment/ring behavior:
 
@@ -1122,18 +1129,21 @@ Exact write/alignment/ring behavior:
   written and the queue record selects packet framing (`CP_CTX_RING_MODE=1`).
 - The CP executes the firmware-built stream identically to a host-built
   packet ring and the legacy path: DISPATCH launches the same kernel with
-  word-exact outputs, DRAW produces the same raster/FS/ROP colour buffer, and
-  TIMESTAMP/FENCE retire to the same destination/fence sequence. Evidence is
-  published in `A2C_PKT_*` (§3.1e): `PKT_JOBS`, cumulative `PKT_BUILT`
-  packets and `PKT_DWORDS`, and the last job's kind/queue/error, ring base,
-  stream bytes/tail, fence and observed CP head at queue completion (A2c test stages complete only the firmware packet queue before reading it). The CP's
-  own `CP_PKT_PACKETS`/`CP_PKT_PAYLOAD_DWORDS` counters also advance.
-- Bounded scope: only the three job kinds and packet layouts above; no
-  indirect command buffers, no COPY/FILL in the firmware packet job spec
-  (the CP accepts host-written COPY/FILL packets through the A5b bounded
-  engine), no multi-job chaining in one ring, and each job occupies the
-  queue's ring from offset 0. Host-created packet rings (A1b) and legacy
-  rings remain available unchanged.
+  word-exact outputs, DRAW produces the same raster/FS/ROP colour buffer,
+  COPY/FILL execute byte-granular/memmove/list descriptors through the A5c
+  bounded engine, and TIMESTAMP/FENCE retire to the same destination/fence
+  sequence. Evidence is published in `A2C_PKT_*` (§3.1e): `PKT_JOBS`,
+  cumulative `PKT_BUILT` packets and `PKT_DWORDS`, and the last job's
+  kind/queue/error, ring base, stream bytes/tail, fence and observed CP head
+  at queue completion (A2c/A5c tests stage complete only the firmware packet
+  queue before reading it). The CP's own
+  `CP_PKT_PACKETS`/`CP_PKT_PAYLOAD_DWORDS` counters and the A5b/A5c `COPY_*`
+  window also advance.
+- Bounded scope: only the five job kinds and packet layouts above; no
+  indirect command buffers, no multi-job chaining in one ring, and each job
+  occupies the queue's ring from offset 0. Host-created packet rings (A1b),
+  firmware COPY/FILL jobs through the A5c descriptor/list ABI and legacy rings
+  remain available unchanged.
 
 ### 4.13 A2c verified boot/update rollback model and evidence
 
@@ -1438,10 +1448,11 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   the firmware writes the ring header/descriptor through the aperture,
   programs the CP, rings the doorbell and waits for launch+fence. The
   `--mcu-test` `vecadd` verifies all 32 output words.
-- A2c firmware packet producer: the host supplies compact job specs and
+- A2c/A5c firmware packet producer: the host supplies compact job specs and
   workload data; firmware builds valid type-3 packet streams and full
-  DISPATCH/DRAW descriptors in GPU memory and arms packet-mode queues. Real
-  vecadd and triangle DRAW jobs execute through the CP with word-exact
+  DISPATCH/DRAW/COPY/FILL descriptors (including scatter-gather list
+  descriptors) in GPU memory and arms packet-mode queues. Real vecadd,
+  triangle DRAW and COPY/FILL/list jobs execute through the CP with word-exact
   outputs, exact colour buffers, fences, timestamps, CP packet counters and
   firmware ring base/tail/head/count evidence.
 - A2c verified boot/update + rollback: SHA-256 over the update payload
@@ -1590,10 +1601,10 @@ without touching another context.
   private SRAM; the hand-written `start.S` uses `.option norvc` for fixed
   32-bit entry/IRQ instructions. This is an encoding/size optimization, not a
   reduction in the verification gate. `link.ld` discards the unused bare-metal
-  `.eh_frame` table, giving `.bss` end `0x3d04` and 764 bytes of stack
-  headroom below `_stack_top=0x4000` (the prior worst static main+IRQ chain
-  was 640 B; A2d/A2e helpers use at most 32 B of stack and do not deepen that
-  chain). Persistent queue slots and completion state also fit in the existing
+  `.eh_frame` table; the A5c firmware keeps `.bss` end `0x3d4c` and 692 bytes
+  of stack headroom below `_stack_top=0x4000` (the prior worst static
+  main+IRQ chain was 640 B; the COPY/FILL producer branch in `pkt_job_cmd`
+  reuses the existing 208-byte frame and does not deepen that chain). Persistent queue slots and completion state also fit in the existing
   1 KiB MCU MMIO window (`0x4268..0x43f4`); the A2e mirror/event block uses the
   separate `0x5000..0x50ff` range.
 - **The direct `GPU_LAUNCH` doorbell** is a bring-up path for running a legacy
@@ -1618,6 +1629,7 @@ without touching another context.
 | `tests/run_a1c_engine_sim.py` | A1c dedicated graphics/compute engine + kernel-ring RTL system test |
 | `tests/run_a2b_sched_sim.py` | A2b directed simulator-script test for mailbox quantum config, MMIO doorbells and time-slicing |
 | `tests/run_a2c_fw_sim.py` | A2c directed simulator-script test for firmware-built packets, verified update, explicit/failed-boot rollback and recovery |
+| `tests/run_copy_fw_sim.py` | A5c directed simulator-script test for firmware-built type-3 COPY/FILL packets/descriptors/lists executing through the full CP/engine path |
 | `tests/run_a2d_qpersist_sim.py` | A2d directed simulator-script test for persisted queue descriptors across MCU reset/reload, device-memory completion records, invalid completion-ring faults, explicit firmware/host persist wipe and legacy path regression |
 | `tests/run_a2e_hwcq_sim.py` | A2e directed simulator-script test for the host HWCQ window validation/IRQ evidence, hardware DMA-written 32/64-byte records, wipe/reconfig/abort and warm-reset cleanup |
 | `tests/iommu/` | standalone device-IOMMU Verilator TB + differential runner |
@@ -1632,9 +1644,9 @@ with the serial, memory-capped build flow:
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32IC firmware build (`scripts/build_gpu_fw.sh`, `-Os -mrelax -msave-restore`, unused `.eh_frame` discarded by `link.ld`) | pass, `gpu_fw.bin` = 14,579 B (16 KiB limit; `.bss` ends at `0x3d04`, 764-byte stack headroom; SHA-256 `a6228b4a0095a3ac19fc8d72c555228f8eba3cb07d350429ebdb3ca9ff25d264`) |
-| Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass, block ABI check OK (`L2 132`, `GpuMcu 215`, `CP 362`, `ROP 94`, `CU 173` ports) |
-| Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 439.5 s verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
+| RV32IC firmware build (`scripts/build_gpu_fw.sh`, `-Os -mrelax -msave-restore`, unused `.eh_frame` discarded by `link.ld`) | pass (A5c firmware with COPY/FILL/list packet producer), `gpu_fw.bin` = 14,651 B (16 KiB limit; `.bss` ends at `0x3d4c`, 692-byte stack headroom; SHA-256 `85d770808303ff6dee784591eff7df60198caf4a46908e241271452b0bb3255f`) |
+| Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass (A5c incremental flow regenerated `GpuMcu` and `CP`; L2/CU/ROP generated SV reused from same base commit), block ABI check OK (`L2 239`, `GpuMcu 215`, `CP 391`, `ROP 105`, `CU 173` ports) |
+| Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 444.5 s verilator walltime (2 compile jobs; 67 modules, 250.430 MB sources → 209.556 MB/289 C++ files, 2.25 GB alloc); see [08-build.md](08-build.md) for the `-O0` default |
 | `aurora_sim --gpu-fw ... --mcu-test` | **PASS**: full 202 named stages on the A2e firmware build via CTest `mcu_fw_rtl` (**5,420.93 s** wall; historical A2d full-run cycle reference **1,337,984 cycles** retained); bounded A2d-only 25-stage subset also passes |
 | `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**: 202-stage A2e-build run (all required stages present, CTest 5,420.93 s wall); historical A2d-build PASS retained |
 | Directed RTL scripts (`run_a1c_engine_sim.py`, `run_a2b_sched_sim.py`, `run_a2c_fw_sim.py`, `run_a2d_qpersist_sim.py`, `run_a2e_hwcq_sim.py`, same commands wrapped by CTest `a1c_engines_rtl`/`a2b_sched_rtl`/`a2c_fw_rtl`/`a2d_qpersist_rtl`/`a2e_hwcq_rtl`/`mcu_fw_rtl`) | **PASS**: A1c engine 17,871 cycles; A2b `slice_cycles=2754`; A2c 309,001 cycles; A2d re-run 259,629 cycles on A2e firmware; A2e 207,187 cycles; 202-stage A2e-firmware MCU full run PASS via CTest (5,420.93 s wall; historical A2d cycle reference 1,337,984), bounded A2d-only 25 stages 259,387 cycles; CTest row definitions and SKIP-77 behavior retained (`a2e_hwcq_rtl` added) |
@@ -1643,13 +1655,14 @@ with the serial, memory-capped build flow:
 | CP benches (`tests/cp/run.sh`, `run_ctx.sh`, `run_preempt.sh`, `run_vm.sh`, `run_pkt.sh`) | all PASS; A1c adds phases 12–14 to `cp_ctx_tb` (1,681 cycles) |
 | A2b directed script RTL (`tests/run_a2b_sched_sim.py` / CTest `a2b_sched_rtl`) | **PASS**: `quantum=1000`, compute `slices=3`/`expiries=2`/`slice_cycles=2754`, graphics `deferred=2`/`pixels=72/72`, doorbell `accepted=2`/`invalid=3`/`faults=1` |
 | A2c directed script RTL (`tests/run_a2c_fw_sim.py` / CTest `a2c_fw_rtl`) | **PASS**: 309,001 cycles, firmware-built packets=2/bytes=32, real 4-WG vecadd outputs exact, firmware-built DRAW descriptor/stream renders exact 16x16 colour buffer, SHA-256 update accepted/activated across cold firmware reload (v0x75), explicit rollback (v0x74, floor 0x75), downgrade/corrupt-payload rejected, failed-boot rollback (code 4/slot 1/source 1), recovery v0x76 active, independent Python `hashlib` digest |
+| A5c firmware COPY/FILL packet-producer script RTL (`tests/run_copy_fw_sim.py` / CTest `copy_fw_rtl`) | **PASS** (A5c firmware 14,651 B, SHA-256 `85d770808303ff6dee784591eff7df60198caf4a46908e241271452b0bb3255f`): **78,510 cycles**, `jobs=3 packets=6 copy_cmds=3 list_entries=2`; job 0 builds COPY packet+descriptor and executes an overlapping unaligned memmove, job 1 builds FILL and executes odd-length unaligned word fill with phase exact, job 2 builds a mode-bit1 2-entry COPY list descriptor/packets and executes both entries; `A2C_PKT_*` jobs=3/built=6/dwords=24/last kind 3/qid 2, CP packet counters 6 packets / 18 payload dwords / 0 faults, `COPY_CMDS=3`, `COPY_BYTES_COPIED=0xBB`, `COPY_BYTES_FILLED=0x45`, list count/head/tail/bytes 2/2/2/0x7A state 3, word-exact descriptor/ring dumps. The full 202-stage `mcu_fw_rtl` and long A2c/A2d/A2e directed rows were not rerun in the A5c slice; existing A2c/A2d/A2e stages/defaults were preserved in firmware. |
 | A2d directed script RTL (`tests/run_a2d_qpersist_sim.py` / CTest `a2d_qpersist_rtl`) | **PASS**: 259,629 cycles (850.01 s direct on the A2e firmware build; prior build 260,205); `PASS a2d_qpersist: cycles=259629 records=6+1 restored=5 wipe_count=2 inflight_fault=0x30002`; kernel-ring CQ config (`KCMD_CMD`/head 0x10, last QID/op 0x8ff), invalid CQ address/size (`CQ_FAULTS` 1/2, codes 1/2), exact device-memory 32-byte records for compute DISPATCH completion, DONE reset, graphics DRAW completion, bad-ring fault, 128-WG workgroup-boundary preemption and resumed completion (6 records, tail `0xc0`), 64-byte-stride rearmed packet DISPATCH completion with zero padding, persisted READY/DONE/FAULT/VM-root descriptors restored across warm reset (`valid=0x3e`, `restored=5`, QSTATE `0x126550`), firmware/host W1P wipes (`wipe_count=2`, no restore after reset), cold-reload in-flight RUNNING queue faulted (`last_fault=0x30002`, aux `0x60`), and legacy mailbox/kernel-ring/A2b/A2c paths |
 | A2e directed script RTL (`tests/run_a2e_hwcq_sim.py` / CTest `a2e_hwcq_rtl`) | **PASS**: 207,187 cycles (677.52 s direct); `PASS a2e_hwcq: cycles=207187 records=6+1+1+1 writes=89 faults=5 aborts=1`; config faults 5 (base alignment/high/range code 1, size code 2, entry code 3) with status `0xA8`, code/source/field/addr/data, IRQ status `2` + masked line/MCU bit5, W1C keeps latch; 32-byte records 0..5 for compute completion/reset/fault/preempt/resumed completion/graphics completion (bit-exact device memory, tail `0xC0`, count/seq 6, writes 48, completion IRQ `0x1`/status `0xB3`/MCU bit5, clear→`0x13`), wipe restart (`tail 0x20`, writes 56), 64-byte reconfig record with zero padding (`STATUS=0x03`, writes 72, bit-exact), busy-wipe abort (`ABORTS=1`, no ring-state commit) then clean 64-byte restart record (`COMMITS=9`, writes 89), warm MCU reset clears every HWCQ config/state/fault/IRQ register, legacy mailbox ping passes |
 | A1c engine RTL (`tests/run_a1c_engine_sim.py` / CTest `a1c_engines_rtl`) | **PASS** 50.35 s: real triangle DRAW + vecadd on dedicated graphics/compute engines in both submission orders, cross-engine `WAIT_OTHER`, preempt/reset isolation, wrong-engine `0x55`/reserved `0x56`, legacy shared ring; `both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass |
 | SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | historical G7/A1a measurements retained: `--mmu` 198,946 cycles, default 10,697, `--ring` 12,004, `--ring-multi` 231,565, `--triangle32` 108,530 |
-| 202-stage MCU full run (A2e firmware) + combined default contracts | `ctest --test-dir build/vulkan -R '^mcu_fw_rtl$'`; `python3 tests/run_smoke_sim.py --sim build/obj_dir/aurora_sim`; `python3 tests/run_g3_sim.py --sim build/obj_dir/aurora_sim`; `ctest --test-dir build/vulkan -E 'sim|rtl'`; `ctest --test-dir build/vulkan --show-only=json-v1`; `PYTHONPATH=sw python3 -m unittest discover -s tests` | PASS: CTest `mcu_fw_rtl` **5,420.93 s** (all 202 named stages on the 14,579-byte A2e firmware); host CTest 54 rows: 52 pass + 2 skip (`shared_mmu_unit`, `cts_deqp_api`) in 3.95 s; Python 561 tests / 5 skipped in 6.85 s; CTest json **133 rows / 77 skip**; smoke 1,018/6,138/3,066 cycles, G3 297 grid cycles / `max_pending=2`, 9-kernel coalescer, CP unit/VM, L1D 410 and L1I 306 cycles all PASS. |
+| 202-stage MCU full run (A2e firmware) + combined default contracts | `ctest --test-dir build/vulkan -R '^mcu_fw_rtl$'`; `python3 tests/run_smoke_sim.py --sim build/obj_dir/aurora_sim`; `python3 tests/run_g3_sim.py --sim build/obj_dir/aurora_sim`; `ctest --test-dir build/vulkan -E 'sim|rtl'`; `ctest --test-dir build/vulkan --show-only=json-v1`; `PYTHONPATH=sw python3 -m unittest discover -s tests` | PASS (historical A2e slice; not rerun in the A5c slice): CTest `mcu_fw_rtl` **5,420.93 s** (all 202 named stages on the 14,579-byte A2e firmware); host CTest 54 rows: 52 pass + 2 skip (`shared_mmu_unit`, `cts_deqp_api`) in 3.95 s; Python 561 tests / 5 skipped in 6.85 s; CTest json (current A5c) **138 rows / 81 skip**; smoke 1,018/6,138/3,066 cycles, G3 297 grid cycles / `max_pending=2`, 9-kernel coalescer, CP unit/VM, L1D 410 and L1I 306 cycles all PASS. |
 | gem5 functional MCU model | not rebuilt/run; the new A2e host window/event block and hardware-CQ IRQ evidence are RTL/firmware only. The RTL test above is the end-to-end reference. |
 
 The 202 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test

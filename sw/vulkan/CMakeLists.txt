@@ -1465,6 +1465,25 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A5c COPY/FILL byte-granular/memmove/scatter-gather/CP-VM full-RTL system
+  # test. Skips (77) when the simulator is absent.
+  add_test(NAME copy_sg_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_copy_sg_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(copy_sg_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A5c firmware packet-producer COPY/FILL jobs through the full CP/engine
+  # path (type-3 COPY/FILL packets/descriptors and list descriptor). Skips
+  # (77) when the simulator/firmware image is not built.
+  add_test(NAME copy_fw_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_copy_fw_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(copy_fw_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1c dedicated graphics/compute queue engines + kernel command interface
   # ring system test (real triangle DRAW on graphics engine, real vecadd
   # DISPATCH on compute engine, both submission orders, cross-engine

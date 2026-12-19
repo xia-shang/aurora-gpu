@@ -368,6 +368,8 @@ class TestFirmwareSources(unittest.TestCase):
             self.assertIn(token, main_c)
         for token in ("sha256", "pkt_job_cmd", "MCU_CMD_PKT_JOB",
                       "MCU_PKT_KIND_DISPATCH", "MCU_PKT_KIND_DRAW",
+                      "MCU_PKT_KIND_COPY", "MCU_PKT_KIND_FILL",
+                      "MCU_PKT_COPY_MODE_LIST",
                       "boot_start", "MCU_CMD_SVC_BOOT_ROLLBACK",
                       "MCU_BOOT_F_PENDING", "MCU_UPD_BAD_HASH",
                       "MCU_UPD_BAD_VERSION", "PKT_BUILT_E",

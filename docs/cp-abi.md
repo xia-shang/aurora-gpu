@@ -173,23 +173,28 @@ firmware-written record log plus MCU-reset persistence in model registers, not
 a hardware DMA completion queue, completion interrupt, power-fail/flash store
 or protected user doorbell.
 
-**A5b bounded hardware COPY/FILL command engine.** Legacy opcodes `COPY (3)`
-and `FILL (4)` and the same packet opcodes are implemented through a bounded
-single-outstanding line engine (`CopyEngine.scala`, integrated into the CP)
-that uses the CP memory master and, when `ptEnable=1`, the active context's
-CP-VM translation (`CP_VM_*` and precise `0x5a`/`0x5b` faults). Both commands
-consume a 64-byte descriptor (32-byte aligned address, header `size=64`), copy
-non-overlapping 4-byte-aligned ranges up to 64 KiB, fill a constant 32-bit
-word or repeated low byte, and treat zero length as a validated no-op.
-Alignment/range/framing/overlap faults are precise (`0x57`/`0x58`/`0x59`)
-with per-context fault evidence and a disjoint `COPY_*` MMIO evidence window
-`0x1e00..0x1e5f` (§9.11). Completion follows normal command retirement:
+**A5b/A5c bounded hardware COPY/FILL command engine.** Legacy opcodes
+`COPY (3)` and `FILL (4)` and the same packet opcodes are implemented through
+a bounded single-outstanding line engine (`CopyEngine.scala`, integrated into
+the CP) that uses the CP memory master and, when `ptEnable=1`, the active
+context's CP-VM translation (`CP_VM_*` and precise `0x5a`/`0x5b` faults).
+Both commands consume a 64-byte descriptor (32-byte aligned address, header
+`size=64`). A5c extends A5b with byte-granular addresses and lengths
+(0..64 KiB, exact per-byte strobes with no destination read-modify-write),
+deterministic overlapping-`memmove` COPY direction (high-to-low when
+`dst > src` overlaps, low-to-high otherwise), an explicit strict
+no-overlap mode (`0x59`), destination-phase-aligned word/byte FILL patterns,
+and scatter-gather/batch list descriptors of 1..16 64-byte entries with
+all-or-nothing validation, sequential execution, stop-at-fault semantics and
+`COPY_LIST_*` head/tail/count/status/bytes evidence. Validation/argument/
+strict-overlap/list faults are precise (`0x57`/`0x58`/`0x59`) with
+per-context fault evidence and a disjoint `COPY_*` MMIO evidence window
+`0x1e00..0x1e73` (§9.11). Completion follows normal command retirement:
 `flags.fence-after`/`irq-on-complete`, explicit `FENCE`/`WAIT`/`WAIT_OTHER`
 and per-context `fenceAck`/IRQ/status work unchanged. This is a bounded
-synchronous copy/fill engine, not an asynchronous multi-queue DMA engine
-with scatter-gather, overlap copy direction, cache-policy hints or its own
-translation master; scatter-gather and true graphics/compute overlap remain
-future work.
+synchronous copy/fill command engine, not an asynchronous multi-queue DMA
+engine with independent completion queues, cache-policy hints or its own
+translation master; true graphics/compute overlap remains future work.
 
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines, two-stage (first-level/second-level) translation, remote/device TLB
@@ -207,7 +212,7 @@ Files:
   per-context ring/scheduler state, descriptors, fences, IRQ, timestamp,
   watchdog, COPY/FILL decode/adaptation/evidence, memory master.
 - `hw/src/main/scala/aurora/CopyEngine.scala` — bounded COPY/FILL descriptor
-  constants and single-outstanding line engine.
+  constants and single-outstanding memmove/byte-granular line engine.
 - `hw/src/main/scala/aurora/DrawEngine.scala` — DISPATCH and
   VS→raster→FS→ROP sequencing.
 - `hw/src/main/scala/aurora/CommandProcessorGen.scala` — elaboration to
@@ -223,13 +228,18 @@ Files:
   byte/cycle regression, packet/legacy output equivalence, multi-packet,
   line-crossing and ring-wrap sequences, translated VA packet ring,
   mixed-mode contexts and the packet fault/recovery matrix.
-- `tests/cp/cp_copy_tb.cpp` — A5b COPY/FILL Verilator bench: physical
-  COPY/FILL/overlap/zero/boundary negatives, packet framing and CP-VM
-  translated cross-page transfers/faults (`0x5a`/`0x5b`).
+- `tests/cp/cp_copy_tb.cpp` — A5b/A5c COPY/FILL Verilator bench: physical
+  byte-granular/memmove/overlap/zero/boundary, scatter-gather lists and list
+  negative matrix, packet framing and CP-VM translated per-entry transfers/
+  faults (`0x4a`/`0x5a`/`0x5b`).
 - `tests/copy_engine.py`, `tests/test_copy_engine.py` — host Python reference
   model and unit tests for descriptor validation/fault priority, line chunks
   and word-exact COPY/FILL semantics.
-- `tests/run_copy_sim.py` — A5b full-RTL COPY/FILL system test.
+- `tests/run_copy_sim.py` — A5b/A5c full-RTL COPY/FILL system test.
+- `tests/run_copy_sg_sim.py` — A5c full-RTL byte-granular/memmove/list/CP-VM
+  list system test (`copy_sg_rtl`).
+- `tests/run_copy_fw_sim.py` — A5c firmware COPY/FILL packet-producer test
+  (`copy_fw_rtl`).
 - `tests/packet_builder.py` — host-side reference builder for packet headers
   and payloads (used by `tests/run_packet_sim.py`).
 
@@ -732,74 +742,115 @@ are little-endian:
 |---|---|---|---|
 | `0x00` | 8 | `src_addr` | COPY source address; FILL requires zero |
 | `0x08` | 8 | `dst_addr` | Destination address |
-| `0x10` | 4 | `length_bytes` | Multiple of 4, `0..65536` (64 KiB bound) |
-| `0x14` | 4 | `pattern` | FILL 32-bit pattern; COPY requires zero |
-| `0x18` | 4 | `mode` | FILL bit0: 0 = repeated 32-bit word, 1 = repeated low byte; COPY requires zero; bits `[31:1]` reserved |
-| `0x1c` | 4 | reserved | Must be zero |
-| `0x20` | 32 | reserved | Words 8..15 must be zero |
+| `0x10` | 4 | `length_bytes` | `0..65536` (64 KiB bound), any byte length |
+| `0x14` | 4 | `pattern` | FILL pattern word; COPY requires zero |
+| `0x18` | 4 | `mode` | bit0 FILL byte mode (FILL only), bit1 scatter-gather list, bit2 COPY strict no-overlap; other bits reserved zero |
+| `0x1c` | 4 | `list_count` (list mode) / reserved | Non-list descriptors require zero; list descriptors carry `1..16` |
+| `0x20` | 8 | `list_addr` (list mode) / reserved | Non-list descriptors require zero; list descriptors carry a 32-byte-aligned u64 list address |
+| `0x28` | 24 | reserved | Words 10..15 must be zero |
 
-Validation is strict and ordered; any failure leaves the head at the faulted
-command, latches the per-context fault/evidence and does not touch memory:
+Modes are validated per opcode: COPY single-entry allows only bit2
+(`MODE_REJECT_OVERLAP`), requires `pattern=0`, and requires all of words 7..15
+zero. FILL single-entry allows only bit0 (`MODE_BYTE_FILL`), requires
+`src_addr=0`, and requires words 7..15 zero. List mode sets bit1 for both
+opcodes, requires `src_addr`, `dst_addr`, `length_bytes` and `pattern` zero,
+`mode == bit1`, `list_count` in 1..16, a 32-byte-aligned in-space
+`list_addr`, and `list_addr + 64*list_count` inside the 40-bit device address
+space. Nested list mode in an entry is rejected (`0x57`).
+
+A list is an array of `list_count` consecutive 64-byte entry descriptors in
+GPU memory (entry `i` at `list_addr + 64*i`, fetched/translated through the
+CP-VM path when `ptEnable=1`). Entries use the same descriptor layout and the
+list command's opcode (all COPY or all FILL), with entry `mode` allowing only
+COPY bit2 or FILL bit0 and words 7..15 zero. All entries are fetched and
+validated up front (all-or-nothing validation): any bad entry descriptor,
+argument/range/total-size failure or overlap-policy violation faults the
+command before the first entry executes. The sum of entry lengths must be
+`<= 65536` bytes. A5c's list overlap policy is deterministic: destination
+ranges of distinct non-empty entries must be pairwise disjoint (otherwise
+`0x59`), while an individual entry may overlap internally under the normal
+COPY memmove or strict-overlap rule. After validation, entries execute in
+list order with stop-at-fault on a CP-VM or engine fault (earlier entries
+remain committed; the faulting entry's partial write/read behavior is the
+normal engine stop behavior). A zero-length list entry is valid and issues no
+line request.
+
+Validation is strict and ordered; any failure leaves the ring head at the
+faulted command, latches the per-context fault/evidence and does not touch
+memory for the failed descriptor/entry:
 
 | Code | Meaning |
 |---|---|
-| `0x57` | bad COPY/FILL descriptor/framing: legacy header `size != 64`, descriptor address not 32-byte aligned or outside the device address space, non-zero reserved descriptor words, COPY non-zero `pattern`/`mode`, FILL non-zero `src_addr` or reserved mode bits (a CP-VM fault fetching the descriptor remains `0x4a`) |
-| `0x58` | bad COPY/FILL argument: `src_addr`/`dst_addr` not 4-byte aligned or outside the 40-bit device address space, `length_bytes` not a multiple of 4 or greater than 65536, or `src_addr+length`/`dst_addr+length` beyond the device address space |
-| `0x59` | overlapping non-empty source/destination ranges: `src < dst+len` and `dst < src+len`. Overlap is rejected loudly; COPY is not a byte-wise `memmove` and never picks a direction silently |
+| `0x57` | bad COPY/FILL descriptor/list framing: legacy header `size != 64`, descriptor/list/entry address not 32-byte aligned or outside the device address space, list count `0` or `>16`, list range overflow, non-zero non-list reserved words, list fields non-zero on a non-list descriptor, COPY non-zero `pattern`/mode bit0, FILL non-zero `src_addr`/reserved mode bits, nested list mode, entry reserved words non-zero (a CP-VM fault fetching the descriptor or a list entry descriptor remains `0x4a`) |
+| `0x58` | bad COPY/FILL argument: `src_addr`/`dst_addr` outside the 40-bit device address space, `length_bytes > 65536`, source/destination range beyond the device address space, or list entry total length `> 65536` |
+| `0x59` | overlap policy violation: single COPY with mode bit2 whose non-empty source/destination ranges overlap, a list entry with strict mode bit2 overlap, or two non-empty list entries whose destination ranges overlap |
 | `0x5a` | CP-VM translation fault on a COPY source line |
 | `0x5b` | CP-VM translation fault on a COPY or FILL destination line |
 
-Allowed alignment is 4 bytes for addresses and length; ranges are
-`[addr, addr+length)` and adjacent ranges (`src+len == dst` or
-`dst+len == src`) are legal. A zero-length command is a no-op **after**
+A5c supports arbitrary byte-granular `src_addr`, `dst_addr` and
+`length_bytes` (no data-address alignment restriction; exact byte strobes
+replace destination read-modify-write). Ranges are `[addr, addr+length)` and
+adjacent ranges are legal. A zero-length command is a no-op **after**
 descriptor and address/length validation: it issues no line reads or writes,
 retires immediately, applies the command's normal `flags`/IRQ/fence behavior
-and counts in `COPY_CMDS` (with zero bytes and zero lines). Overlap testing is
-skipped for length zero. A zero-length request still rejects misaligned or
-out-of-range addresses.
+and counts in `COPY_CMDS` (with zero bytes and zero lines). A zero-length
+request still rejects out-of-range addresses or an invalid list.
 
 **Execution and memory path.** The CP decodes the descriptor and drives a
 bounded single-outstanding line engine (`CopyEngine.scala`) over the existing
 CP memory master (`io.mem` through the shared arbiter/L2 path in
-`AuroraTop`). Each chunk contains at most 64 bytes and is clamped to stay
-within one 64-byte source line and one destination line; COPY reads one source
-line and writes the selected bytes into one destination line with byte
-strobes, while FILL writes the repeated 32-bit word (16 copies per line) or
-repeated low byte (64 copies per line) with byte strobes for only
-`length_bytes`. This supports arbitrary 4-byte-aligned offsets, line crossings
-and page crossings without destination read-modify-write or touching outside
-bytes. The engine never modifies source bytes for a non-overlapping copy and
-waits for every write response before reporting completion. It is bounded to
-`64 KiB` per command (at most 1024 destination line writes) and one
-outstanding line request; there is no scatter-gather, async queue, multi-job
-batching, memmove overlap direction or byte-granular mode.
+`AuroraTop`). Each chunk contains 1..64 bytes and is clamped to stay within
+one 64-byte source line and one destination line; COPY reads one source line
+and writes the selected bytes into one destination line with exact byte
+strobes, while FILL writes the repeated 32-bit word or repeated low byte with
+byte strobes. Word-pattern FILL is phase-aligned to the original destination
+start address: byte `k` at `dst+k` is pattern byte `k mod 4`, including
+unaligned head/tail bytes and line-crossing chunks. COPY overlapping ranges
+use deterministic memmove direction: when `dst > src` and the ranges overlap
+(`src < dst+len` and `dst < src+len`, length non-zero), chunks run
+high-to-low ending at source/destination line boundaries; otherwise the
+forward low-to-high pass runs (including adjacent and `dst <= src` overlaps).
+The 4-byte-aligned forward fast path keeps the A5b chunking/line-request
+counts. The engine never modifies source bytes outside the destination range
+and waits for every write response before reporting completion. It is
+bounded to `64 KiB` per command (at most 1024 destination line writes) and
+one outstanding line request; list execution chains validated entries through
+the same engine with stop-at-fault and no nested/async queue.
 
 **Virtual memory.** When the active context has `ptEnable=1`, each 64-byte
-line address requested by the engine is translated through the same
-per-context CP-VM Sv39 unit (and `sharedMmu` port 0 when that opt-in build is
-selected) before the physical line request; each translation counts in
-`CP_VM_REQUESTS`/TLB/walk counters. A translation fault returns the detailed
-walker code through the normal CP-VM fault path but maps to `0x5a`/`0x5b`
-with the faulting logical transfer address and load (1) / store (2) access in
-`CP_CTX_FAULT_*` and `CP_VM_LAST_FAULT_*`, and no physical data request is
-issued for that line. Context `ptEnable=0` bypasses translation and uses the
-physical-address ABI with no added CP-VM requests.
+descriptor/list-entry line and each data line address requested by the engine
+is translated through the same per-context CP-VM Sv39 unit (and `sharedMmu`
+port 0 when that opt-in build is selected) before the physical line request;
+each translation counts in `CP_VM_REQUESTS`/TLB/walk counters. Descriptor and
+list-entry fetch faults report `0x4a`; data translation faults return the
+detailed walker code through the normal CP-VM fault path but map to
+`0x5a`/`0x5b` with the faulting logical transfer address and load (1) / store
+(2) access in `CP_CTX_FAULT_*` and `CP_VM_LAST_FAULT_*`, and no physical data
+request is issued for that line. Context `ptEnable=0` bypasses translation
+and uses the physical-address ABI with no added CP-VM requests.
 
 **Completion, fences and evidence.** COPY/FILL are synchronous commands: the
-CP waits for the engine's done pulse, then retires through the normal
-`sRetire` path (advance head, apply `flags.fence-after`/`irq-on-complete`,
-clear paused records). They do not auto-fence; use `flags.bit0` or a following
-`FENCE`, and `WAIT`/`WAIT_OTHER` order against those acknowledgements like
-any other command. The per-context hang watchdog and global timeout cover a
-stalled engine (`0x48`/`0x43`); `preempt` is boundary-first and does not abort
-a COPY/FILL mid-transfer. Fault evidence sets `addr` to the descriptor address
-for `0x57`, the offending source/destination/descriptor address for `0x58`
-(source load, destination store, descriptor load for a bad length/range),
-the destination address for `0x59` (`access=2`), and the failing logical
-transfer address for `0x5a`/`0x5b` (`access=1`/`2`, `mmuCode` = detailed Sv39
-walker code); `opcode` is always 3 or 4 for COPY/FILL faults and `pc/lane/warp`
-are zero. Counters and last-command/fault evidence live in the disjoint
-`0x1e00..0x1e5f` window (§9.11).
+CP waits for the engine's done pulse (or all list entries), then retires
+through the normal `sRetire` path (advance head, apply
+`flags.fence-after`/`irq-on-complete`, clear paused records). They do not
+auto-fence; use `flags.bit0` or a following `FENCE`, and `WAIT`/`WAIT_OTHER`
+order against those acknowledgements like any other command. The per-context
+hang watchdog and global timeout cover a stalled engine (`0x48`/`0x43`);
+`preempt` is boundary-first and does not abort a COPY/FILL mid-transfer.
+Fault evidence sets `addr` to the descriptor address for `0x57`/`0x58` on a
+single command (or the offending list-entry descriptor address / source /
+destination for list validation), the offending source/destination address
+for address/range faults (source load, destination store), the destination
+address for `0x59` (`access=2`), and the failing logical transfer address for
+`0x5a`/`0x5b` (`access=1`/`2`, `mmuCode` = detailed Sv39 walker code);
+`opcode` is always 3 or 4 for COPY/FILL faults and `pc/lane/warp` are zero.
+Counters and last-command/fault plus list head/tail/count/status evidence live
+in the disjoint `0x1e00..0x1e73` window (§9.11). For list commands
+`COPY_LAST_SIZE` is the total validated entry length, `COPY_LAST_MODE` shows
+the descriptor mode bits (bit1 marks list mode), and `COPY_LAST_SRC/DST` and
+`COPY_LAST_PATTERN` reflect the top-level list descriptor (zero). A list
+validation fault does not increment `COPY_CMDS`; a list command with a
+started engine does.
 
 ## 6. Execution sequences
 
@@ -922,25 +973,35 @@ each Vulkan conditional boundary as its own CP invocation). A nested
 per-context status is readable from `CP_CTX_COND` (§9.8): bit0 active,
 bit1 skipping, bit2 latched inverted flag, bit3 last predicate nonzero.
 
-### 6.6 COPY and FILL (A5b)
+### 6.6 COPY and FILL (A5b/A5c)
 
 1. Fetch the 64-byte `aurora_copy_fill_desc` at the command's descriptor
    address (CP-VM translated when `ptEnable=1`; read fault is `0x4a`).
-2. Validate framing/reserved/mode fields (`0x57`), 4-byte alignment, length
-   (multiple of 4, `0..65536`) and address-space bounds (`0x58`), then reject
-   overlapping non-empty ranges (`0x59`). A zero-length command skips the
-   memory loop and retires as a no-op.
-3. For each chunk clamped to the remaining bytes and one source/destination
-   64-byte line: COPY reads the source line (one CP-VM translation when
-   enabled), shifts/masks the chunk into the destination byte lanes and
-   writes the destination line with byte strobes; FILL builds the repeated
-   pattern line and writes only the chunk's destination byte strobes.
-   Translation faults on a source/destination line stop the command with
-   `0x5a`/`0x5b` and precise evidence; no later line is requested.
-4. After the final write response (or immediately for zero length), retire:
-   apply `flags` (`fence-after`/`irq-on-complete`), advance the head by 16
-   legacy bytes or the packet length, and clear any paused record. `FENCE`,
-   `WAIT` and `WAIT_OTHER` observe the normal context `fenceAck`/IRQ flow.
+2. Validate framing/reserved/mode fields (`0x57`), 40-bit address-space bounds
+   and `length_bytes <= 65536` (`0x58`), strict overlap mode bit2 (`0x59` if
+   overlapped), then (for list mode) validate `list_count`/`list_addr`, fetch
+   and validate every 64-byte entry up front (entry framing `0x57`, entry
+   argument/range/total-length `0x58`, pairwise destination overlap or strict
+   intra-entry overlap `0x59`). A zero-length single command skips the memory
+   loop and retires as a no-op after validation.
+3. For each entry (or the single command), process chunks of 1..64 bytes
+   clamped to one source and one destination 64-byte line. COPY with overlap
+   and `dst > src` runs chunks high-to-low (backwards memmove) and otherwise
+   low-to-high (aligned forward fast path unchanged); reads the source line
+   (one CP-VM translation when enabled), shifts/masks the chunk into the
+   destination byte lanes and writes the destination line with exact byte
+   strobes. FILL builds the repeated 32-bit word (phase-aligned to the original
+   destination start) or repeated low byte and writes only the chunk's
+   destination byte strobes. Translation faults on a source/destination line
+   stop the entry/command with `0x5a`/`0x5b` and precise evidence; no later
+   line/entry is requested. List execution updates `COPY_LIST_LAST_HEAD` and
+   `COPY_LIST_LAST_BYTES` after each completed entry and stops at the faulting
+   entry with status state 5 and that entry index.
+4. After the final entry's write response (or immediately for zero length),
+   retire: apply `flags` (`fence-after`/`irq-on-complete`), advance the head
+   by 16 legacy bytes or the packet length, and clear any paused record.
+   `FENCE`, `WAIT` and `WAIT_OTHER` observe the normal context
+   `fenceAck`/IRQ flow.
 
 ## 7. Fences, interrupts and faults
 
@@ -988,11 +1049,11 @@ Fault codes:
 | `0x54` | bad `COND_BEGIN` predicate address (out of range or not 4-byte aligned; G6.9c, §6.5) |
 | `0x55` | command is not legal on this dedicated queue-engine class (A1c, e.g. DISPATCH on graphics, DRAW/query on compute) |
 | `0x56` | reserved queue-engine class value 3 (A1c, rejected at schedule time) |
-| `0x57` | bad COPY/FILL descriptor/framing (A5b, §5.1) |
-| `0x58` | bad COPY/FILL argument (alignment, length, size bound or address range; A5b, §5.1) |
-| `0x59` | COPY source/destination ranges overlap (non-memmove rejection; A5b, §5.1) |
-| `0x5a` | CP-VM fault translating a COPY source line (A5b, §5.1) |
-| `0x5b` | CP-VM fault translating a COPY/FILL destination line (A5b, §5.1) |
+| `0x57` | bad COPY/FILL descriptor/list/entry framing (A5b/A5c, §5.1) |
+| `0x58` | bad COPY/FILL argument (size bound, address range or list total length; A5b/A5c, §5.1) |
+| `0x59` | overlap policy violation: strict COPY mode bit2 overlap, list entry strict overlap, or overlapping destination ranges between list entries (A5c, §5.1) |
+| `0x5a` | CP-VM fault translating a COPY source line (A5b/A5c, §5.1) |
+| `0x5b` | CP-VM fault translating a COPY/FILL destination line (A5b/A5c, §5.1) |
 
 The CP-VM fault codes are separate from CU/AISA faults and from the CU MMU
 `MMU_FAULT` window. Their detailed walker code is latched in the per-context
@@ -1198,13 +1259,17 @@ live hand-over.
   model; `tests/soc/run_soc.sh --ring-multi` rewrites already-fetched ring
   lines (fault repair at `0x40`, final `0x60`/`0x70` commands) and checks that
   the CP observes them without the flush/invalidate sequence.
-- **COPY/FILL bounds (A5b).** Opcodes 3 and 4 are bounded synchronous
-  COPY/FILL commands (§5.1), not a general async DMA engine: 4-byte
-  alignment, 64 KiB maximum, descriptor 32-byte alignment, non-overlapping
-  COPY ranges (overlap faults `0x59`, no memmove), and no scatter-gather,
-  multi-queue overlap, cache-policy hints or separate DMA/device-IOMMU
+- **COPY/FILL bounds (A5b/A5c).** Opcodes 3 and 4 are bounded synchronous
+  COPY/FILL commands (§5.1), not a general async DMA engine: arbitrary
+  byte-granular addresses/lengths up to 64 KiB, descriptor 32-byte alignment,
+  deterministic overlapping memmove COPY direction, optional strict
+  no-overlap mode (`0x59`), and bounded lists of 1..16 64-byte entries with
+  all-or-nothing validation, pairwise-disjoint destination ranges,
+  stop-at-fault sequential execution, per-entry CP-VM translation and
+  `COPY_LIST_*` evidence (`0x1e58..0x1e73`). There is still no async
+  multi-queue overlap, cache-policy hint or separate DMA/device-IOMMU
   translation. Unsupported/unknown opcodes still fault `0x40`; a bad
-  COPY/FILL descriptor/argument faults `0x57`/`0x58`.
+  COPY/FILL descriptor/argument/list faults `0x57`/`0x58`/`0x59`.
 - **WAIT is single-producer per context; WAIT_OTHER is cross-class only.**
   See §6.3; a same-context WAIT for a sequence this context cannot produce
   times out, and WAIT_OTHER waits only on the opposite engine class (not an
@@ -1219,9 +1284,10 @@ live hand-over.
   `CP_CTX_PT_ENABLE=1`, the CP applies the active context's `CP_CTX_PT_*`
   record to the per-CU MMUs (G7.2) **and** to its own Sv39 translation unit
   (§1.2.1, §9.7). Kernel instruction fetch/data and CP ring, descriptor and
-  `TIMESTAMP`, `QUERY_BEGIN`/`QUERY_END` and COPY/FILL line addresses are
-  translated; rasterizer/ROP and scratch/register traffic are not. The
-  COPY/FILL engine uses the CP memory/translation path (`0x5a`/`0x5b` faults)
+  `TIMESTAMP`, `QUERY_BEGIN`/`QUERY_END` and COPY/FILL descriptor, list-entry
+  and line addresses are translated; rasterizer/ROP and scratch/register
+  traffic are not. The COPY/FILL engine uses the CP memory/translation path
+  (`0x4a` descriptor/list-entry and `0x5a`/`0x5b` data faults)
   but there is still no independent DMA/device-IOMMU master or translation for
   rasterizer/ROP/MCU-apart-from-its-own-IOMMU traffic, two-stage translation,
   ATS/PRI or remote shootdown.
@@ -1723,9 +1789,9 @@ evidence are firmware SRAM state reset by MCU reset; the device-memory
 records already written remain readable. This is a bounded firmware-written
 record log, not a hardware DMA completion ring or completion interrupt.
 
-### 9.11 COPY/FILL engine evidence window (A5b)
+### 9.11 COPY/FILL engine evidence window (A5b/A5c)
 
-The disjoint `COPY_*` window sits in the free tail `0x1e00..0x1e5f` after the
+The disjoint `COPY_*` window sits in the free tail `0x1e00..0x1e73` after the
 L2 QoS window (`0x1d28`) and before the primitive-assembler window at
 `0x2000`. It is block-reset-scoped (not cleared by `PERF_CTL.clear`, context
 reset or context fault clear), host read-only, and every 32-bit word is
@@ -1747,7 +1813,7 @@ aligned:
 | `0x1e2c` | `COPY_LAST_DST_LO` | RO | last started destination address `[31:0]` |
 | `0x1e30` | `COPY_LAST_DST_HI` | RO | last started destination address `[63:32]` |
 | `0x1e34` | `COPY_LAST_PATTERN` | RO | last started FILL pattern word |
-| `0x1e38` | `COPY_LAST_MODE` | RO | last started FILL byte-mode bit |
+| `0x1e38` | `COPY_LAST_MODE` | RO | last started descriptor mode bits (bit0 FILL byte mode, bit1 list, bit2 strict overlap) |
 | `0x1e3c` | `COPY_LAST_FAULT` | RO | `[7:0]` most recent fault code, `[15:8]` opcode, `[19:16]` context, `[21:20]` access (0 none, 1 load/source, 2 store/destination) |
 | `0x1e40` | `COPY_LAST_FAULT_ADDR_LO` | RO | most recent COPY/FILL fault evidence address `[31:0]` |
 | `0x1e44` | `COPY_LAST_FAULT_ADDR_HI` | RO | most recent COPY/FILL fault evidence address `[63:32]` |
@@ -1755,17 +1821,26 @@ aligned:
 | `0x1e4c` | `COPY_LAST_BYTES` | RO | bytes completed by the last started command |
 | `0x1e50` | `COPY_LAST_LINES_READ` | RO | source lines read by the last started command |
 | `0x1e54` | `COPY_LAST_LINES_WRITTEN` | RO | destination lines written by the last started command |
-| `0x1e58` | `COPY_RESERVED_0` | RO | zero |
-| `0x1e5c` | `COPY_RESERVED_1` | RO | zero |
+| `0x1e58` | `COPY_LIST_CMDS` | RO | list-mode COPY/FILL commands that entered execution |
+| `0x1e5c` | `COPY_LIST_ENTRIES` | RO | cumulative completed list entries (successful entries) |
+| `0x1e60` | `COPY_LIST_LAST_COUNT` | RO | declared entry count of the most recent list attempt |
+| `0x1e64` | `COPY_LIST_LAST_HEAD` | RO | completed entries of the last started list (head progress) |
+| `0x1e68` | `COPY_LIST_LAST_TAIL` | RO | validated entries of the most recent list attempt (tail progress) |
+| `0x1e6c` | `COPY_LIST_LAST_STATUS` | RO | [7:0] state (0 none, 1 validating, 2 active, 3 done, 4 validation fault, 5 execution fault), [15:8] current/fault entry index, [23:16] fault code, [31:24] zero |
+| `0x1e70` | `COPY_LIST_LAST_BYTES` | RO | bytes completed by the last started list command |
 
 Started-command fields (`COPY_LAST_OP_CTX`/`SIZE`/`SRC`/`DST`/`PATTERN`/`MODE`
 and `COPY_LAST_BYTES`/`LINES_*`/`CYCLES`) update for the most recent command
 that entered execution, including one that later faults on CP-VM translation.
-Validation faults before the engine starts update `COPY_LAST_FAULT*`,
-`COPY_FAULTS` and the panic/fault bits of `COPY_STATUS` but do not increment
-`COPY_CMDS`. `COPY_LAST_FAULT*` retains the most recent fault after later
-successful commands; `COPY_STATUS` bits 1/2 report the latest started/faulted
-terminal outcome.
+For a list command `COPY_LAST_SIZE` is the total validated entry length,
+`COPY_LAST_MODE` carries the list descriptor mode (bit1), and the list-*
+fields track its declared count, validated tail, completed head, terminal
+state/fault index/code and completed bytes. Validation faults before the
+engine starts update `COPY_LAST_FAULT*`, `COPY_FAULTS`, the list-* attempt
+evidence and the fault bits of `COPY_STATUS` but do not increment `COPY_CMDS`
+(or `COPY_LIST_CMDS`). `COPY_LAST_FAULT*` and `COPY_LIST_*` retain the most
+recent list/fault evidence after later commands; `COPY_STATUS` bits 1/2
+report the latest started/faulted terminal outcome.
 
 ## 10. Build and verification
 
@@ -1778,11 +1853,13 @@ JOBS=2 tests/cp/run_ctx.sh      # multi-context G7 bench
 JOBS=2 tests/cp/run_preempt.sh  # G7.7 mid-grid preempt/restore bench
 JOBS=2 tests/cp/run_vm.sh       # A1a CP-side page-table translation bench
 JOBS=2 tests/cp/run_pkt.sh      # A1b packet-stream ring bench
-JOBS=2 tests/cp/run_copy.sh     # A5b bounded COPY/FILL engine bench
+JOBS=2 tests/cp/run_copy.sh     # A5b/A5c bounded COPY/FILL engine bench
 python3 tests/run_preempt_sim.py --sim build/obj_dir/aurora_sim
 python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim  # A1a system test
 python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim  # A1b system test
-python3 tests/run_copy_sim.py --sim build/obj_dir/aurora_sim  # A5b COPY/FILL system test
+python3 tests/run_copy_sim.py --sim build/obj_dir/aurora_sim  # A5b/A5c COPY/FILL system test
+python3 tests/run_copy_sg_sim.py --sim build/obj_dir/aurora_sim  # A5c byte/memmove/list/CP-VM system test
+python3 tests/run_copy_fw_sim.py --sim build/obj_dir/aurora_sim  # A5c firmware COPY/FILL producer test
 python3 tests/run_a1c_engine_sim.py --sim build/obj_dir/aurora_sim  # A1c engine/control test
 python3 tests/run_a2d_qpersist_sim.py --sim build/obj_dir/aurora_sim  # A2d persistence/CQ records
 
@@ -1879,26 +1956,38 @@ packet counters and the 32-word vecadd outputs. It exits 77 without
 `AURORA_SIM` and is the `packet_ring_rtl` CTest row and `packet-rtl` in
 `tests/run_all_sim.sh`.
 
-`tests/cp/run_copy.sh` builds and runs `tests/cp/cp_copy_tb.cpp` (A5b). It
-covers physical legacy COPY/FILL word- and byte-pattern word-exact outputs,
-zero-length no-op, line-crossing offsets, fence-after/irq-on-complete
-retirement and `copyStats`, overlap rejection (`0x59`) with unchanged memory
-and `clearFault` recovery after descriptor repair, the validation matrix
-(`0x57`/`0x58`/`0x40`, unknown opcode preserved), packet COPY/FILL framing,
-and CP-VM translated cross-page COPY/FILL plus source/destination translation
-faults (`0x5a`/`0x5b`) with detailed walker/evidence checks. A passing run
-prints `CP copy test: 0 failure(s), ... cmds=... copied=... filled=...
-faults=...` and `PASS`.
+`tests/cp/run_copy.sh` builds and runs `tests/cp/cp_copy_tb.cpp` (A5b/A5c).
+It covers physical legacy COPY/FILL word- and byte-pattern word-exact outputs,
+zero-length no-op, line-crossing offsets, byte-granular unaligned COPY/FILL
+with odd lengths and sentinels, deterministic overlapping memmove in both
+directions, the 64 KiB bound, strict no-overlap `0x59` rejection with
+unchanged memory and `clearFault` recovery after descriptor repair, the
+descriptor/argument/list validation matrix (`0x57`/`0x58`/`0x59`/`0x40`,
+unknown opcode preserved), 4/16-entry scatter-gather COPY/FILL lists and
+`COPY_LIST_*` evidence, packet COPY/FILL/list framing, and CP-VM translated
+cross-page COPY/FILL/list plus descriptor-list/source/destination translation
+faults (`0x4a`/`0x5a`/`0x5b`) with detailed walker/evidence checks. A
+passing run prints `CP copy test: 0 failure(s), ... cmds=... copied=...
+filled=... faults=...` and `PASS`.
 
-`tests/run_copy_sim.py` is the full-RTL A5b COPY/FILL system test (CTest
+`tests/run_copy_sim.py` is the full-RTL COPY/FILL system test (CTest
 `copy_ring_rtl`, `copy-rtl` in `tests/run_all_sim.sh`): it stages legacy,
 packet and Sv39-translated rings/descriptors through the host aperture,
 checks word-exact physical and CP-VM cross-page transfers against
-`tests/copy_engine.py`, exercises misaligned and overlap faults with evidence
-and descriptor repair/`clearFault` recovery, and reads the `COPY_*` MMIO
-window (`0x1e00..0x1e5f`). It exits 77 when the simulator is absent.
-`tests/test_copy_engine.py` is the host Python model test for descriptor
-layout/validation priority, line chunking and word-exact COPY/FILL effects.
+`tests/copy_engine.py`, exercises source-range and strict-overlap faults with
+evidence and descriptor repair/`clearFault` recovery, and reads the `COPY_*`
+MMIO window (`0x1e00..0x1e73`). It exits 77 when the simulator is absent.
+`tests/run_copy_sg_sim.py` (CTest `copy_sg_rtl`, `copy-sg-rtl`) is the A5c
+full-RTL system test for byte-granular unaligned COPY/FILL, memmove overlap,
+4/16-entry scatter-gather COPY/FILL lists, packet-mode list packets,
+`COPY_LIST_*` evidence, CP-VM translated lists plus stop-at-fault entry source
+translation and the list negative matrix. `tests/run_copy_fw_sim.py` (CTest
+`copy_fw_rtl`, `copy-fw-rtl`) boots the real MCU firmware and drives
+`MCU_CMD_PKT_JOB` COPY/FILL/list jobs through the full CP/engine path. Both
+exit 77 when the simulator/firmware image is absent.
+`tests/test_copy_engine.py` is the host Python model test for descriptor/list
+layout, validation priority, byte-granular chunking, memmove direction,
+phase-aligned FILL, list overlap policy and word-exact COPY/FILL effects.
 
 `tests/run_cpvm_sim.py` is the full RTL system test: it assembles `vecadd.s`,
 builds Sv39 trees and a translated ring/descriptor/TIMESTAMP in device

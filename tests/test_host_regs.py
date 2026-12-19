@@ -55,7 +55,9 @@ class TestHostMmioWindows(unittest.TestCase):
             "COPY_LAST_FAULT", "COPY_LAST_FAULT_ADDR_LO",
             "COPY_LAST_FAULT_ADDR_HI", "COPY_LAST_CYCLES", "COPY_LAST_BYTES",
             "COPY_LAST_LINES_READ", "COPY_LAST_LINES_WRITTEN",
-            "COPY_RESERVED_0", "COPY_RESERVED_1", "COPY_END",
+            "COPY_LIST_CMDS", "COPY_LIST_ENTRIES", "COPY_LIST_LAST_COUNT",
+            "COPY_LIST_LAST_HEAD", "COPY_LIST_LAST_TAIL",
+            "COPY_LIST_LAST_STATUS", "COPY_LIST_LAST_BYTES", "COPY_END",
             "ROP_EARLY_Z", "ROP_EZ_COUNT_OUT", "ROP_EZ_TESTED",
             "ROP_EZ_REJECTED", "ROP_EZ_SHADED", "ROP_EZ_CYCLES",
             "ROP_DEPTH_BOUNDS", "ROP_DEPTH_BOUNDS_MIN",
@@ -446,10 +448,10 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["HWCQ_IRQ_STATUS"], 0x1a50)
         self.assertEqual(self.regs["HWCQ_ABORTS"], 0x1a6c)
         self.assertEqual(self.regs["HWCQ_END"], 0x1a80)
-        # A5b bounded COPY/FILL evidence window (0x1e00..0x1e5f) sits after
+        # A5b/A5c bounded COPY/FILL evidence window (0x1e00..0x1e73) sits after
         # L2 QoS (0x1d28) and before the assembler window at 0x2000.
         copy_win = set(self.window("COPY_BASE", "COPY_END"))
-        self.assertEqual(len(copy_win), 0x60)  # 24 32-bit registers
+        self.assertEqual(len(copy_win), 0x74)  # 29 32-bit registers
         for name, block in (("L2 slices", slices), ("early-Z", earlyz),
                             ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
                             ("preemption", pre), ("Hi-Z", hiz),
@@ -470,7 +472,9 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["COPY_BASE"], 0x1E00)
         self.assertEqual(self.regs["COPY_STATUS"], 0x1E00)
         self.assertEqual(self.regs["COPY_LAST_FAULT"], 0x1E3C)
-        self.assertEqual(self.regs["COPY_END"], 0x1E60)
+        self.assertEqual(self.regs["COPY_LIST_CMDS"], 0x1E58)
+        self.assertEqual(self.regs["COPY_LIST_LAST_BYTES"], 0x1E70)
+        self.assertEqual(self.regs["COPY_END"], 0x1E74)
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -678,8 +682,13 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_COPY_LAST_BYTES": "COPY_LAST_BYTES",
             "REG_COPY_LAST_LINES_READ": "COPY_LAST_LINES_READ",
             "REG_COPY_LAST_LINES_WRITTEN": "COPY_LAST_LINES_WRITTEN",
-            "REG_COPY_RESERVED_0": "COPY_RESERVED_0",
-            "REG_COPY_RESERVED_1": "COPY_RESERVED_1",
+            "REG_COPY_LIST_CMDS": "COPY_LIST_CMDS",
+            "REG_COPY_LIST_ENTRIES": "COPY_LIST_ENTRIES",
+            "REG_COPY_LIST_LAST_COUNT": "COPY_LIST_LAST_COUNT",
+            "REG_COPY_LIST_LAST_HEAD": "COPY_LIST_LAST_HEAD",
+            "REG_COPY_LIST_LAST_TAIL": "COPY_LIST_LAST_TAIL",
+            "REG_COPY_LIST_LAST_STATUS": "COPY_LIST_LAST_STATUS",
+            "REG_COPY_LIST_LAST_BYTES": "COPY_LIST_LAST_BYTES",
             "REG_COPY_END": "COPY_END",
             "REG_L2_BANK_PARALLEL_CYCLES": "L2_BANK_PARALLEL_CYCLES",
             "REG_L2_BANK_CONFLICT_CYCLES": "L2_BANK_CONFLICT_CYCLES",
