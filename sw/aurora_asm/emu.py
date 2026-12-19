@@ -1176,17 +1176,20 @@ class _Sim:
 
     def _check_atomic64_operands(self, inst: isa.Instruction, op: int,
                                  selector: int, lane: int | None) -> None:
-        """Validate the bounded 64-bit global atomic subset (docs/01 §6)."""
-        if op == 12:  # ATOMS
+        """Validate the 64-bit atomic forms (docs/01 §6).
+
+        All eight selectors are defined for global ATOM/RED and shared ATOMS.
+        The `.S64` signed modifier is encoded in the memory `sat` bit and is
+        valid only for signed MIN/MAX, matching the 64-bit ALU contract.
+        """
+        if inst.sat and selector not in (1, 2):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         "64-bit shared atomics are not supported "
-                         "(global ATOM/RED only)", lane)
-        allowed = (0, 6) if op == 10 else (0, 6, 7)  # RED / ATOM
-        if selector not in allowed:
+                         "64-bit atomic .S64/.SAT modifier is defined only "
+                         "for MIN/MAX", lane)
+        if selector < 0 or selector > 7:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         f"unsupported 64-bit atomic selector {selector} "
-                         f"(ADD/EXCH/CAS subset)", lane)
-        if op == 11:  # ATOM returns an aligned GPR pair
+                         f"unknown 64-bit atomic selector {selector}", lane)
+        if op in (11, 12):  # ATOM/ATOMS return an aligned GPR pair
             if inst.rd_uni or inst.rd & 1 or inst.rd > 30:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"64-bit atomic destination R{inst.rd} is not an "
@@ -1366,7 +1369,8 @@ class _Sim:
         if selector == 0:  # ADD
             new = (old + operand) & mask
         elif selector in (1, 2):  # MIN / MAX
-            signed = inst.typ in (isa.TYP_S8, isa.TYP_S16, isa.TYP_S32)
+            signed = inst.typ in (isa.TYP_S8, isa.TYP_S16, isa.TYP_S32) or \
+                (size == 8 and inst.sat)
             a = isa.sign_extend(old, size * 8) if signed else old
             b = isa.sign_extend(operand, size * 8) if signed else operand
             chosen = min(a, b) if selector == 1 else max(a, b)

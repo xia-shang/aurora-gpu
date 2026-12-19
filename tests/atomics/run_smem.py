@@ -30,10 +30,15 @@ SIM = os.path.join(OBJ_DIR, "smem_sim")
 SCENARIO = os.path.join(BUILD, "smem.scn")
 
 M32 = (1 << 32) - 1
+M64 = (1 << 64) - 1
 
 
 def _s32(value: int) -> int:
     return value - (1 << 32) if value & 0x80000000 else value
+
+
+def _s64(value: int) -> int:
+    return value - (1 << 64) if value & (1 << 63) else value
 
 
 class SmemModel:
@@ -42,17 +47,17 @@ class SmemModel:
     def __init__(self, words: int = 32 * 1024 // 4) -> None:
         self.words = [0] * words
         self.scenario: list[str] = []
-        self.expected: list[tuple[str, int | None]] = []
+        self.expected: list[tuple[str, int | None, bool]] = []
 
     def store(self, addr: int, value: int) -> None:
         self.scenario.append(f"req 1 0 0 0x{addr:x} 0x{value:x} 0 0")
         self.words[addr // 4] = value & M32
         # A store's response data is not architecturally visible; skip it.
-        self.expected.append((f"store 0x{addr:x}", None))
+        self.expected.append((f"store 0x{addr:x}", None, False))
 
     def load(self, addr: int, label: str = "") -> None:
         self.scenario.append(f"req 0 0 0 0x{addr:x} 0 0 0")
-        self.expected.append((f"load {label}", self.words[addr // 4]))
+        self.expected.append((f"load {label}", self.words[addr // 4], False))
 
     def atomic(self, op: int, addr: int, operand: int, cmp: int = 0,
                signed: bool = False, label: str = "") -> None:
@@ -82,7 +87,38 @@ class SmemModel:
             f"req 0 1 {op} 0x{addr:x} 0x{o:x} 0x{cmp & M32:x} "
             f"{1 if signed else 0}")
         self.words[addr // 4] = new & M32
-        self.expected.append((f"atomic {op} {label}", old))
+        self.expected.append((f"atomic {op} {label}", old, False))
+
+    def atomic64(self, op: int, addr: int, operand: int, cmp: int = 0,
+                 signed: bool = False, label: str = "") -> None:
+        assert addr % 8 == 0
+        old = self.words[addr // 4] | (self.words[addr // 4 + 1] << 32)
+        o = operand & M64
+        c = cmp & M64
+        if op == 0:
+            new = (old + o) & M64
+        elif op in (1, 2):
+            a, b = (_s64(old), _s64(o)) if signed else (old, o)
+            chosen = min(a, b) if op == 1 else max(a, b)
+            new = chosen & M64
+        elif op == 3:
+            new = old & o
+        elif op == 4:
+            new = old | o
+        elif op == 5:
+            new = old ^ o
+        elif op == 6:
+            new = o
+        elif op == 7:
+            new = o if old == c else old
+        else:
+            raise ValueError(op)
+        self.scenario.append(
+            f"req64 0 1 {op} 0x{addr:x} 0x{o:x} 0x{c:x} "
+            f"{1 if signed else 0}")
+        self.words[addr // 4] = new & M32
+        self.words[addr // 4 + 1] = (new >> 32) & M32
+        self.expected.append((f"atomic64 {op} {label}", old, True))
 
 
 def elaborate() -> None:
@@ -106,7 +142,8 @@ def build_sim() -> None:
     subprocess.check_call(["bash", "-c", cmd], cwd=ROOT)
 
 
-RESULT_RE = re.compile(r"resp (\d+) data=0x([0-9a-fA-F]+) cycles=(\d+)")
+RESULT_RE = re.compile(
+    r"resp(64)? (\d+) data=0x([0-9a-fA-F]+) cycles=(\d+)")
 
 
 def main() -> int:
@@ -168,6 +205,54 @@ def main() -> int:
     m.load(0x190, "readback 32-lane add")
     m.load(0x194, "readback cas")
 
+    # 64-bit shared atomics: all selectors, signed/unsigned MIN/MAX, CAS.
+    def store64(addr: int, value: int) -> None:
+        m.store(addr, value & M32)
+        m.store(addr + 4, (value >> 32) & M32)
+
+    def load64(addr: int, label: str) -> None:
+        m.load(addr, label + " lo")
+        m.load(addr + 4, label + " hi")
+
+    base64 = 0x400
+    ops64 = [
+        (0, 0x0000000100000002, 0x0000000100000001, False),  # ADD
+        (1, (1 << 64) - 1, 5, False),                        # MIN.U64
+        (2, 5, 0x0000000100000000, False),                   # MAX.U64
+        (3, 0xF0F0F0F00F0F0F0F, 0x0FF0FF0FF0FF0FF0, False),  # AND
+        (4, 0x0000000100000002, 0x0000001000000001, False),  # OR
+        (5, 0x00FF00FF00FF00FF, 0x0F0F0F0F0F0F0F0F, False),  # XOR
+        (6, 0x1122334455667788, 0xAABBCCDDEEFF0011, False),  # EXCH
+        (7, 0x123456789ABCDEF0, 0x0FEDCBA987654321, False),  # CAS success
+    ]
+    for i, (op, old, operand, signed) in enumerate(ops64):
+        addr = base64 + 8 * i
+        store64(addr, old)
+        cmp = old if op == 7 else 0
+        m.atomic64(op, addr, operand, cmp, signed, label=f"op64 {op}")
+        load64(addr, f"readback op64 {op}")
+    # CAS failure leaves the word unchanged.
+    addr = base64 + 8 * len(ops64)
+    store64(addr, 0x0000000200000001)
+    m.atomic64(7, addr, 0x00000000DEADBEEF, 0x0000000000000005,
+               label="cas64 failure")
+    load64(addr, "readback cas64 failure")
+    # Signed 64-bit MIN/MAX.
+    addr = base64 + 8 * (len(ops64) + 1)
+    store64(addr, M64 - 1)  # -2
+    m.atomic64(1, addr, 5, signed=True, label="signed min64")
+    load64(addr, "readback signed min64")
+    # Unsigned MIN on the same -2 value (large unsigned) vs 5.
+    store64(addr, M64 - 1)
+    m.atomic64(1, addr, 5, signed=False, label="unsigned min64")
+    load64(addr, "readback unsigned min64")
+    # 32 serialised lanes adding 1 to one 64-bit shared word.
+    addr = base64 + 0x100
+    store64(addr, 0)
+    for lane in range(32):
+        m.atomic64(0, addr, 1, label=f"lane64 {lane}")
+    load64(addr, "32-lane add64")
+
     with open(SCENARIO, "w") as f:
         f.write("\n".join(m.scenario) + "\n")
 
@@ -187,21 +272,24 @@ def main() -> int:
     for line in proc.stdout.splitlines():
         match = RESULT_RE.match(line)
         if match:
-            results.append((int(match.group(1)), int(match.group(2), 16),
-                            int(match.group(3))))
+            results.append((match.group(1) == "64", int(match.group(2)),
+                            int(match.group(3), 16),
+                            int(match.group(4))))
     if len(results) != len(m.expected):
         raise SystemExit(
             f"[smem] got {len(results)} responses, expected {len(m.expected)}")
 
-    for (index, got, _cycles), (label, want) in zip(results, m.expected):
+    for (_wide, index, got, _cycles), (label, want, expected_wide) in \
+            zip(results, m.expected):
         if want is None:
             continue
         if got != want:
+            fmt = "0x{:016x}" if expected_wide else "0x{:08x}"
             raise SystemExit(
-                f"[smem] response {index} ({label}): got 0x{got:08x}, "
-                f"expected 0x{want:08x}")
+                f"[smem] response {index} ({label}): got " +
+                fmt.format(got) + ", expected " + fmt.format(want))
 
-    total_cycles = sum(cycles for _, _, cycles in results)
+    total_cycles = sum(r[3] for r in results)
     print(f"PASS SharedMem atomics: {len(results)} requests, "
           f"{total_cycles} measured request cycles")
     return 0

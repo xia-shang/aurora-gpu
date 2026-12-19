@@ -1218,10 +1218,9 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
             case aisa::mem::RED:
             case aisa::mem::ATOM:
             case aisa::mem::ATOMS: {
-                // 32-bit U32/S32 atomics cover every selector; 64-bit global
-                // atomics are the bounded ADD/EXCH/CAS subset for ATOM and
-                // ADD/EXCH for RED.  The selector shares imm18[2:0], so the
-                // byte-offset bits must be zero.
+                // 32-bit U32/S32 atomics and 64-bit atomics cover all eight
+                // selectors for global ATOM/RED and shared ATOMS.  The selector
+                // shares imm18[2:0], so the byte-offset bits must be zero.
                 if (width != 4 && width != 8)
                     return fault(ctx, w, pc, FaultCode::IllegalInstruction,
                                  lane,
@@ -1236,25 +1235,13 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 const bool wide = width == 8;
                 const bool has_rd = op != aisa::mem::RED;
                 const uint8_t sel = static_cast<uint8_t>(i.imm18 & 7);
-                if (wide && shared)
-                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
-                                 lane,
-                                 "64-bit shared-memory atomics are not "
-                                 "supported (global only)");
                 if (wide) {
-                    const bool sel_ok =
-                        op == aisa::mem::RED
-                            ? (sel == aisa::atom::ADD ||
-                               sel == aisa::atom::EXCH)
-                            : (sel == aisa::atom::ADD ||
-                               sel == aisa::atom::EXCH ||
-                               sel == aisa::atom::CAS);
-                    if (!sel_ok)
+                    if (i.sat && sel != aisa::atom::MIN &&
+                        sel != aisa::atom::MAX)
                         return fault(ctx, w, pc,
                                      FaultCode::IllegalInstruction, lane,
-                                     "unsupported 64-bit atomic selector " +
-                                         std::to_string(sel) +
-                                         " (ADD/EXCH/CAS only)");
+                                     "64-bit atomic signed modifier is defined "
+                                     "only for MIN/MAX");
                     if (has_rd &&
                         (i.rd_uni || (i.rd & 1) != 0 || i.rd > 30))
                         return fault(ctx, w, pc,
@@ -1290,11 +1277,22 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 }
                 if (wide) {
                     uint64_t old = 0;
-                    uint32_t value[4] = {0, 0, 0, 0};
-                    if (!read_mem(ctx, w, pc, i, lane, addr, 8, value))
-                        return false;
-                    old = static_cast<uint64_t>(value[0]) |
-                          (static_cast<uint64_t>(value[1]) << 32);
+                    if (shared) {
+                        if (addr + 8 > ctx.smem.size())
+                            return fault(ctx, w, pc, FaultCode::PageFault,
+                                         lane, "shared atomic out of range");
+                        if (addr % 8 != 0)
+                            return fault(ctx, w, pc,
+                                         FaultCode::MisalignedAccess, lane,
+                                         "misaligned shared atomic");
+                        std::memcpy(&old, ctx.smem.data() + addr, 8);
+                    } else {
+                        uint32_t value[4] = {0, 0, 0, 0};
+                        if (!read_mem(ctx, w, pc, i, lane, addr, 8, value))
+                            return false;
+                        old = static_cast<uint64_t>(value[0]) |
+                              (static_cast<uint64_t>(value[1]) << 32);
+                    }
                     const uint64_t operand =
                         static_cast<uint64_t>(
                             reg_get(lane, i.rb, i.rb_uni)) |
@@ -1307,10 +1305,34 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         (static_cast<uint64_t>(
                              reg_get(lane, i.rc + 1, false))
                          << 32);
+                    const bool is_signed = i.sat;
                     uint64_t next = old;
                     switch (sel) {
                         case aisa::atom::ADD:
                             next = old + operand;
+                            break;
+                        case aisa::atom::MIN:
+                            next = is_signed
+                                       ? static_cast<uint64_t>(std::min(
+                                             static_cast<int64_t>(old),
+                                             static_cast<int64_t>(operand)))
+                                       : std::min(old, operand);
+                            break;
+                        case aisa::atom::MAX:
+                            next = is_signed
+                                       ? static_cast<uint64_t>(std::max(
+                                             static_cast<int64_t>(old),
+                                             static_cast<int64_t>(operand)))
+                                       : std::max(old, operand);
+                            break;
+                        case aisa::atom::AND:
+                            next = old & operand;
+                            break;
+                        case aisa::atom::OR:
+                            next = old | operand;
+                            break;
+                        case aisa::atom::XOR:
+                            next = old ^ operand;
                             break;
                         case aisa::atom::EXCH:
                             next = operand;
@@ -1323,11 +1345,15 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                          FaultCode::IllegalInstruction, lane,
                                          "unsupported 64-bit atomic selector");
                     }
-                    const uint32_t nv[4] = {
-                        static_cast<uint32_t>(next),
-                        static_cast<uint32_t>(next >> 32), 0, 0};
-                    if (!write_mem(ctx, w, pc, i, lane, addr, 8, nv))
-                        return false;
+                    if (shared) {
+                        std::memcpy(ctx.smem.data() + addr, &next, 8);
+                    } else {
+                        const uint32_t nv[4] = {
+                            static_cast<uint32_t>(next),
+                            static_cast<uint32_t>(next >> 32), 0, 0};
+                        if (!write_mem(ctx, w, pc, i, lane, addr, 8, nv))
+                            return false;
+                    }
                     if (has_rd) {
                         reg_set(lane, i.rd, false,
                                 static_cast<uint32_t>(old));

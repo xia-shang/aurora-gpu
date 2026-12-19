@@ -328,12 +328,255 @@ class TestAtomic64(unittest.TestCase):
         self.assertEqual(u64(memory, 0x2018), 0x0000111100002222)
         self.assertEqual(u64(memory, 0x1000), 0x0000111100002222)
 
-    def test_unsupported_selectors_types_and_alignment_fault(self) -> None:
+    def test_all_global_selectors_signed_and_unsigned(self) -> None:
+        # Atomics encode their selector in imm18 (no byte offset), so walk the
+        # base pair with IADD between operations and load operands from a
+        # second memory region into aligned pairs.
+        source = """
+            .isa v2
+            MOV R20, 0x3000
+            MOV R21, 0
+            MOV R12, 0x2000
+            MOV R13, 0
+            MOV R10, 0x1000
+            MOV R11, 0
+            LDG.U64 R6, [R20+0]
+            ATOM.AND.U64 R4, [R10], R6
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+8]
+            ATOM.OR.U64 R4, [R10], R6
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+16]
+            ATOM.XOR.U64 R4, [R10], R6
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+24]
+            ATOM.MIN.U64 R4, [R10], R6
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+32]
+            ATOM.MAX.U64 R4, [R10], R6
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+40]
+            ATOM.MIN.S64 R4, [R10], R6
+            STG.U64 [R12+0], R4
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+48]
+            ATOM.MAX.S64 R4, [R10], R6
+            STG.U64 [R12+8], R4
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+56]
+            RED.MIN.U64 [R10], R6
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+64]
+            RED.MAX.U64 [R10], R6
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+72]
+            RED.AND.U64 [R10], R6
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+80]
+            RED.OR.U64 [R10], R6
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+88]
+            RED.XOR.U64 [R10], R6
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+96]
+            LDG.U64 R8, [R20+104]
+            RED.CAS.U64 [R10], R6, R8
+            IADD R10, R10, 8
+            LDG.U64 R6, [R20+112]
+            LDG.U64 R8, [R20+120]
+            RED.CAS.U64 [R10], R6, R8
+            EXIT
+        """
+        memory = bytearray(0x4000)
+        words = [
+            0x00000000FFFF00FF,  # AND init
+            0x0011000000002200,  # OR init
+            0xAAAABBBBCCCCDDDD,  # XOR init
+            5,                   # MIN.U64 init
+            (1 << 64) - 2,       # MAX.U64 init (-2 unsigned)
+            (1 << 64) - 2,       # MIN.S64 init
+            (1 << 64) - 2,       # MAX.S64 init
+            0x1122334455667788,  # RED.MIN init
+            0x0000000100000002,  # RED.MAX init
+            0xF0F0F0F00F0F0F0F,  # RED.AND init
+            0x0000000000000010,  # RED.OR init
+            0x00FF00FF00FF00FF,  # RED.XOR init
+            0x0000000200000001,  # RED.CAS success init (compare matches)
+            0x0000000200000001,  # RED.CAS failure init (compare mismatches)
+        ]
+        operands = [
+            0x000000000F0F0F0F,  # AND op
+            0x0000330044000000,  # OR op
+            0xFFFF00000F0FF0F0,  # XOR op
+            3,                   # MIN.U64 op
+            5,                   # MAX.U64 op
+            5,                   # MIN.S64 op
+            5,                   # MAX.S64 op
+            0x0000000100000000,  # RED.MIN op
+            0x0000FFFF00000003,  # RED.MAX op
+            0x0F0F0F0F0F0F0F0F,  # RED.AND op
+            0x0000000000000001,  # RED.OR op
+            0x0000000000000001,  # RED.XOR op
+            0x00000000ABCDEF00,  # RED.CAS success op
+            0x0000000200000001,  # success compare (matches init)
+            0x0000000000000000,  # RED.CAS failure op
+            5,                   # failure compare (mismatch)
+        ]
+        for i, v in enumerate(words):
+            memory[0x1000 + 8 * i:0x1008 + 8 * i] = v.to_bytes(8, "little")
+        for i, v in enumerate(operands):
+            memory[0x3000 + 8 * i:0x3008 + 8 * i] = v.to_bytes(8, "little")
+        _, memory, result = run_source(source, block=1, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(u64(memory, 0x1000), 0x000000000F0F000F)
+        self.assertEqual(u64(memory, 0x1008), 0x0011330044002200)
+        self.assertEqual(u64(memory, 0x1010), 0x5555BBBBC3C32D2D)
+        self.assertEqual(u64(memory, 0x1018), 3)
+        self.assertEqual(u64(memory, 0x1020), (1 << 64) - 2)
+        self.assertEqual(u64(memory, 0x1028), (1 << 64) - 2)
+        self.assertEqual(u64(memory, 0x1030), 5)
+        self.assertEqual(u64(memory, 0x2000), (1 << 64) - 2)
+        self.assertEqual(u64(memory, 0x2008), (1 << 64) - 2)
+        self.assertEqual(u64(memory, 0x1038), 0x0000000100000000)
+        self.assertEqual(u64(memory, 0x1040), 0x0000FFFF00000003)
+        self.assertEqual(u64(memory, 0x1048), 0x000000000F0F0F0F)
+        self.assertEqual(u64(memory, 0x1050), 0x0000000000000011)
+        self.assertEqual(u64(memory, 0x1058), 0x00FF00FF00FF00FE)
+        self.assertEqual(u64(memory, 0x1060), 0x00000000ABCDEF00)
+        self.assertEqual(u64(memory, 0x1068), 0x0000000200000001)
+
+    def test_shared_64bit_atomics_all_selectors_and_contention(self) -> None:
+        source = """
+            .isa v2
+            .text
+            .kernel shared64_atomics
+            S2R R1, %tid.x
+            SETP.EQ.U32 P0, R1, 0
+            MOV R2, 0x0
+            MOV R20, 0x3000
+            MOV R21, 0
+            ; Initial shared words at +0x08..+0x40 (lane 0 only).
+            LDG.U64 R6, [R20+0]
+            @P0 STS.64 [R2+0x08], R6
+            LDG.U64 R6, [R20+8]
+            @P0 STS.64 [R2+0x10], R6
+            LDG.U64 R6, [R20+16]
+            @P0 STS.64 [R2+0x18], R6
+            LDG.U64 R6, [R20+24]
+            @P0 STS.64 [R2+0x20], R6
+            LDG.U64 R6, [R20+32]
+            @P0 STS.64 [R2+0x28], R6
+            LDG.U64 R6, [R20+40]
+            @P0 STS.64 [R2+0x30], R6
+            LDG.U64 R6, [R20+48]
+            @P0 STS.64 [R2+0x38], R6
+            LDG.U64 R6, [R20+56]
+            @P0 STS.64 [R2+0x40], R6
+            BAR.SYNC
+            MOV R3, 0x08
+            LDG.U64 R6, [R20+64]
+            @P0 ATOMS.ADD.U64 R4, [R3], R6
+            MOV R8, 0x10
+            LDG.U64 R6, [R20+72]
+            @P0 ATOMS.MIN.S64 R4, [R8], R6
+            MOV R9, 0x18
+            LDG.U64 R6, [R20+80]
+            @P0 ATOMS.MAX.S64 R4, [R9], R6
+            MOV R10, 0x20
+            LDG.U64 R6, [R20+88]
+            @P0 ATOMS.AND.U64 R4, [R10], R6
+            MOV R11, 0x28
+            LDG.U64 R6, [R20+96]
+            @P0 ATOMS.OR.U64 R4, [R11], R6
+            MOV R12, 0x30
+            LDG.U64 R6, [R20+104]
+            @P0 ATOMS.XOR.U64 R4, [R12], R6
+            MOV R13, 0x38
+            LDG.U64 R6, [R20+112]
+            LDG.U64 R8, [R20+120]
+            @P0 ATOMS.CAS.U64 R4, [R13], R6, R8
+            MOV R14, 0x40
+            LDG.U64 R6, [R20+128]
+            LDG.U64 R8, [R20+136]
+            @P0 ATOMS.CAS.U64 R4, [R14], R6, R8
+            ; 32-lane contention on shared word +0x80.
+            SHL R15, R1, 3
+            MOV R16, 0x80
+            MOV R6, 1
+            MOV R7, 0
+            ATOMS.ADD.U64 R4, [R16], R6
+            MOV R22, 0x2000
+            MOV R23, 0
+            LEA.64 R24, R22, R15
+            STG.U64 [R24], R4
+            BAR.SYNC
+            ; Read back the modified shared words via LDS.64.
+            MOV R2, 0x0
+            MOV R22, 0x2100
+            MOV R23, 0
+            LDS.64 R4, [R2+0x08]
+            STG.U64 [R22+0], R4
+            LDS.64 R4, [R2+0x10]
+            STG.U64 [R22+8], R4
+            LDS.64 R4, [R2+0x18]
+            STG.U64 [R22+16], R4
+            LDS.64 R4, [R2+0x20]
+            STG.U64 [R22+24], R4
+            LDS.64 R4, [R2+0x28]
+            STG.U64 [R22+32], R4
+            LDS.64 R4, [R2+0x30]
+            STG.U64 [R22+40], R4
+            LDS.64 R4, [R2+0x38]
+            STG.U64 [R22+48], R4
+            LDS.64 R4, [R2+0x40]
+            STG.U64 [R22+56], R4
+            LDS.64 R4, [R2+0x80]
+            STG.U64 [R22+64], R4
+            EXIT
+        """
+        memory = bytearray(0x4000)
+        init = [
+            10,                                  # +0x08 ADD init
+            (1 << 64) - 2,                       # +0x10 MIN.S64 init
+            (1 << 64) - 2,                       # +0x18 MAX.S64 init
+            0x00000000FFFF00FF,                  # +0x20 AND init
+            0x0000000000001000,                  # +0x28 OR init
+            0x00000000000000FF,                  # +0x30 XOR init
+            0x0000000200000001,                  # +0x38 CAS success init
+            0x0000000200000001,                  # +0x40 CAS fail init
+        ]
+        operands = [
+            1,                                   # ADD op
+            5,                                   # MIN.S64 op
+            5,                                   # MAX.S64 op
+            0x000000000F0F0F0F,                  # AND op
+            0x0000000000000001,                  # OR op
+            0x0000000000000001,                  # XOR op
+            0x00000000ABCDEF00,                  # CAS success op
+            0x0000000200000001,                  # success compare (matches init)
+            0x0000000000000000,                  # CAS fail op
+            0x0000000000000005,                  # failure compare (mismatch)
+        ]
+        for i, v in enumerate(init):
+            memory[0x3000 + 8 * i:0x3008 + 8 * i] = v.to_bytes(8, "little")
+        for i, v in enumerate(operands):
+            memory[0x3040 + 8 * i:0x3048 + 8 * i] = v.to_bytes(8, "little")
+        _, memory, result = run_source(source, block=32, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(u64(memory, 0x2100), 11)
+        self.assertEqual(u64(memory, 0x2108), (1 << 64) - 2)
+        self.assertEqual(u64(memory, 0x2110), 5)
+        self.assertEqual(u64(memory, 0x2118), 0x000000000F0F000F)
+        self.assertEqual(u64(memory, 0x2120), 0x0000000000001001)
+        self.assertEqual(u64(memory, 0x2128), 0x00000000000000FE)
+        self.assertEqual(u64(memory, 0x2130), 0x00000000ABCDEF00)
+        self.assertEqual(u64(memory, 0x2138), 0x0000000200000001)
+        self.assertEqual(u64(memory, 0x2140), 32)
+        old = sorted(u64(memory, 0x2000 + 8 * lane) for lane in range(32))
+        self.assertEqual(old, list(range(32)))
+
+    def test_unsupported_types_pairs_and_alignment_fault(self) -> None:
         I = isa.Instruction
-        base = [isa.encode(I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=6,
-                             rc=8, imm18=0, typ=isa.TYP_U64)),
-                isa.encode(I(cls=isa.CLS_MEM, op=1, ra=20, rb=4,
-                             typ=isa.TYP_U64))]
         # alignment fault code 2: atomic at +4, and no partial write
         mem = bytearray(0x2000)
         mem[0x1000:0x1008] = (0x55).to_bytes(8, "little")
@@ -350,27 +593,41 @@ class TestAtomic64(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.fault.code, 2)
         self.assertEqual(u64(mem, 0x1000), 0x55)
-        # unsupported selector / shared 64-bit / bad pair => code 1
-        cases = []
-        for sel in (1, 2, 3, 4, 5):  # MIN/MAX/AND/OR/XOR
-            cases.append(("selector %d" % sel,
-                          I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=6, rc=8,
-                            imm18=sel, typ=isa.TYP_U64)))
-        cases.append(("shared atom",
-                      I(cls=isa.CLS_MEM, op=12, rd=4, ra=2, rb=6, rc=8,
-                        imm18=0, typ=isa.TYP_U64)))
-        cases.append(("odd dest",
-                      I(cls=isa.CLS_MEM, op=11, rd=5, ra=10, rb=6, rc=8,
-                        imm18=0, typ=isa.TYP_U64)))
-        cases.append(("odd operand",
-                      I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=7, rc=8,
-                        imm18=0, typ=isa.TYP_U64)))
-        cases.append(("bad compare",
-                      I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=6, rc=9,
-                        imm18=7, typ=isa.TYP_U64)))
-        cases.append(("bad width",
-                      I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=6, rc=8,
-                        imm18=0, typ=isa.TYP_128)))
+        # misaligned shared 64-bit atomic faults code 2
+        _, _, shared_bad = run_source("""
+            .isa v2
+            MOV R2, 4
+            MOV R6, 1
+            MOV R7, 0
+            ATOMS.ADD.U64 R4, [R2], R6
+            EXIT
+        """)
+        self.assertFalse(shared_bad.ok)
+        self.assertEqual(shared_bad.fault.code, 2)
+        # malformed pairs, 16-byte width, and reserved sat modifier => code 1
+        cases = [
+            ("odd dest",
+             I(cls=isa.CLS_MEM, op=11, rd=5, ra=10, rb=6, rc=8,
+               imm18=0, typ=isa.TYP_U64)),
+            ("odd shared dest",
+             I(cls=isa.CLS_MEM, op=12, rd=5, ra=2, rb=6, rc=8,
+               imm18=0, typ=isa.TYP_U64)),
+            ("odd operand",
+             I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=7, rc=8,
+               imm18=0, typ=isa.TYP_U64)),
+            ("bad compare",
+             I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=6, rc=9,
+               imm18=7, typ=isa.TYP_U64)),
+            ("bad width",
+             I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=6, rc=8,
+               imm18=0, typ=isa.TYP_128)),
+            ("shared bad width",
+             I(cls=isa.CLS_MEM, op=12, rd=4, ra=2, rb=6, rc=8,
+               imm18=0, typ=isa.TYP_128)),
+            ("signed add modifier",
+             I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=6, rc=8,
+               imm18=0, typ=isa.TYP_U64, sat=True)),
+        ]
         exit_word = isa.encode(I(cls=isa.CLS_CTRL, op=3))
         for label, inst in cases:
             with self.subTest(label=label):
@@ -379,6 +636,27 @@ class TestAtomic64(unittest.TestCase):
                                  memory=bytearray(0x2000), max_steps=4)
                 self.assertFalse(result.ok, label)
                 self.assertEqual(result.fault.code, 1, label)
+
+    def test_s64_suffix_encodes_signed_minmax_roundtrip(self) -> None:
+        for text in ("ATOM.MIN.S64 R4, [R10], R6",
+                     "ATOM.MAX.S64 R4, [R10], R6",
+                     "RED.MIN.S64 [R10], R6",
+                     "ATOMS.MAX.S64 R4, [R2], R6"):
+            with self.subTest(text=text):
+                program = assembler.assemble("    .isa v2\n    " + text +
+                                             "\n    EXIT\n")
+                word = program.text_words[0]
+                inst = isa.decode(word)
+                self.assertEqual(inst.typ, isa.TYP_U64)
+                self.assertTrue(inst.sat)
+                self.assertEqual(isa.disasm(word), text)
+        # .S64 is defined only for atomic MIN/MAX.
+        for text in ("ATOM.ADD.S64 R4, [R10], R6",
+                     "RED.XOR.S64 [R10], R6"):
+            with self.subTest(text=text):
+                with self.assertRaises(Exception):
+                    assembler.assemble("    .isa v2\n    " + text +
+                                       "\n    EXIT\n")
 
     def test_misaligned_lane_prevalidated_before_rmw(self) -> None:
         source = """

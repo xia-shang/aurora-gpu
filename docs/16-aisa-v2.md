@@ -421,12 +421,14 @@ ATOM.{ADD,MIN,MAX,AND,OR,XOR,EXCH,CAS}.{RELAXED,ACQ,REL,ACQ_REL}.{CTA,GPU,SYS}
 
 The G1.4 reference slice implements the scoped forms in 64-bit v2-C words
 (§7.3, §9.6): widths 1/2/4 bytes for global/shared `ATOM`/`ATOMS`/`RED`, plus
-the bounded 8-byte global subset (`ATOM.{ADD,EXCH,CAS}.U64` and
-`RED.{ADD,EXCH}.U64`) matching the G2.9 RTL/compiler contract.  Shared 8-byte
-atomics, other 8-byte selectors and 16-byte atomics (`typ=7`) assemble but
-are illegal instructions (code 1) in the emulator/RTL and rejected by the
-compiler, per the bounded-subset/G4 deferral above.  The default unqualified
-v1 `ATOM`/`ATOMS`/`RED` keep their v1 word encoding and therefore keep their
+all eight 8-byte selectors in the reference emulator.  The executable RTL
+word encoding (`ATOM`/`RED`/`ATOMS`) implements all eight 8-byte selectors for
+global and shared memory; 64-bit MIN/MAX are unsigned for `.U64` and signed
+for `.S64` (the memory `S` bit), matching the class-7 64-bit ALU signedness
+contract.  Scoped class-7 64-bit RTL decode and 16-byte atomics (`typ=7`)
+assemble but are illegal instructions (code 1) in the RTL and rejected by the
+compiler, per the deferral above.  The default unqualified v1
+`ATOM`/`ATOMS`/`RED` keep their v1 word encoding and therefore keep their
 `ACQ_REL`-at-`GPU` meaning; scoped code uses the explicit forms.
 
 ### 5.4 Ordering
@@ -1489,23 +1491,24 @@ Implementation notes:
   on RefBackend and the narrow-address RTL `SimBackend`.  The contract is
   non-atomic split-store: each 8-byte access is two 32-bit word transactions.
   G2.9 adds bounded 64-bit shared loads/stores (`int64_shared.comp`:
-  dynamic-index `LDS.64`/`STS.64`, divergence/barrier, little-endian pairs)
-  and the bounded global 64-bit atomic subset (`atomic64.comp`:
-  `ATOM.ADD/EXCH/CAS.U64`; `RED.ADD/EXCH.U64` in AISA/emulator/RTL) with
-  naturally aligned word-pair RMW across LSU/L1D/L2/backing memory.
-  The Vulkan ICD does **not** advertise `shaderInt64`: shared 64-bit atomics,
-  other 64-bit atomic selectors, vector 128-bit memory, bit
-  saturating/widening ops and the remaining v2-L 64-bit forms remain gaps.
-  Keep rejection loud rather than advertising a partial feature.
+  dynamic-index `LDS.64`/`STS.64`, divergence/barrier, little-endian pairs).
+  G2.9b extends 64-bit atomics to all eight selectors on global `ATOM`/`RED`
+  and shared `ATOMS` (`atomic64.comp`/`atomic64_breadth.comp`, `.U64`/
+  `.S64` MIN/MAX, shared `SharedMem` two-word serialised RMW) with naturally
+  aligned word-pair RMW across LSU/SharedMem/L1D/L2/backing memory.
+  The Vulkan ICD does **not** advertise `shaderInt64`: vector 128-bit memory,
+  16-byte atomics, bit saturating/widening ops, class-7 scoped RTL forms and
+  the remaining v2-L 64-bit forms remain gaps.  Keep rejection loud rather
+  than advertising a partial feature.
 
 **Deferred (not part of this slice):** 128-bit multiply/divide results and
 saturating min/max/abs forms, class-7 compare/select immediate forms,
-v1/v2-C access to `R32..R63` (v2-L only), 16-byte and shared 64-bit atomics,
-64-bit atomic selectors outside the bounded global ADD/EXCH/CAS subset, other
-64-bit / 128-bit vector memory in the RTL narrow-address path, 64-bit
-vector/type conversions beyond the bounded scalar set, v2-L 64-bit classes and
-`FP64` (spec-only), and gem5 interpreter coverage for the new class-7
-64-bit ALU/memory ops (the gem5 interpreter is not updated in this slice).  Verification evidence for the RTL differential and the
+v1/v2-C access to `R32..R63` (v2-L only), 16-byte atomics, scoped class-7
+64-bit atomic RTL decode, other 64-bit / 128-bit vector memory in the RTL
+narrow-address path, 64-bit vector/type conversions beyond the bounded scalar
+set, v2-L 64-bit classes and `FP64` (spec-only), and gem5 interpreter coverage
+for the new class-7 64-bit ALU/memory ops (the gem5 interpreter is not updated
+in this slice).  Verification evidence for the RTL differential and the
 compiler vectors is recorded in `docs/06-verification.md` and
 `docs/13-real-gpu-roadmap.md` (G1/G2/G3).
 

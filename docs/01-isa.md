@@ -114,7 +114,7 @@ Every instruction is 64 bits, little-endian.
 | `rc` | 30:26 | third source |
 | `imm18` | 25:8 | sign-extended 18-bit immediate / offset / selector |
 | `typ` | 7:5 | data type or access size |
-| `S` | 4 | saturate (FP) |
+| `S` | 4 | saturate (FP); for 64-bit atomic MIN/MAX selects signed `.S64` (memory `sat` bit) |
 | `A/N` (a) | 3:2 | abs / negate `ra` (FP) |
 | `A/N` (b) | 1:0 | abs / negate `rb` (FP) |
 
@@ -238,18 +238,20 @@ Multiply/divide/remainder are bounded fixed-64-cycle iterative operations in
 RTL (`sAluIter`, then the existing two-cycle pair writeback); all other ops
 stay single-cycle combinational plus pair writeback.  Explicitly deferred:
 128-bit results, saturating forms, compare/select immediate forms, access to
-`R32..R63` (v2-L only), 16-byte atomics, shared 64-bit atomics, 128-bit
-vector memory in the narrow-address path, gem5 interpreter updates for the
-new ops, and Vulkan `shaderInt64` advertisement.  The bounded scalar 64-bit
+`R32..R63` (v2-L only), 16-byte atomics, 128-bit vector memory in the
+narrow-address path, gem5 interpreter updates for the new ops, and Vulkan
+`shaderInt64` advertisement.  The bounded scalar 64-bit
 global memory slice (aligned non-atomic `LDG.U64`/`STG.U64`/`LD.U64`/`ST.U64`
 split into little-endian 32-bit word transactions) is implemented in the
 assembler, emulator, RTL, compiler and Vulkan `SimBackend`.  G2.9 adds the
 bounded 64-bit shared-memory compiler lowering (dynamic/constant index,
-predication/divergence, `LDS.64`/`STS.64` little-endian pair path) and the
-bounded 64-bit global atomic subset (`ATOM.{ADD,EXCH,CAS}.U64` and
-`RED.{ADD,EXCH}.U64`) across assembler/emulator, RTL LSU/L1/L2 backing RMW,
-compiler and both backends; other 64-bit selectors and shared 64-bit atomics
-fault/reject loudly.
+predication/divergence, `LDS.64`/`STS.64` little-endian pair path).  The bounded 64-bit atomics
+cover all eight selectors (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`) for global
+`ATOM`/`RED` and shared `ATOMS` across assembler/emulator, RTL
+LSU/SharedMem/L1/L2 backing RMW, compiler and both backends; `.S64` selects
+signed MIN/MAX (encoded by the memory `S` bit) while `.U64` is unsigned.
+16-byte atomics, 128-bit/vector memory and non-serialised weak/scoped
+ordering remain outside the contract and fault/reject loudly.
 
 ## 5. FP class (1)
 
@@ -344,28 +346,30 @@ explicitly non-atomic (two 32-bit word transactions; full 128-bit atomicity
 is not provided). Active-lane misalignment faults before any word request
 with code 2 (`MISALIGNED_ACCESS`); a register-window/pair violation,
 out-of-range/odd base or uniform wide destination faults with code 1
-(`ILLEGAL_INSTRUCTION`). 64-bit global atomics use the bounded subset below
-(unsupported selectors/types and shared 64-bit atomics fault code 1);
-16-byte atomics fault/reject in the reference model and RTL. Narrow sub-word
-accesses keep the permissive shift path.
+(`ILLEGAL_INSTRUCTION`). 64-bit global/shared atomics use the full selector
+set below (malformed pairs/types fault code 1); 16-byte atomics fault/reject
+in the reference model and RTL. Narrow sub-word accesses keep the permissive
+shift path.
 
 **Implementation status (RTL).** The standalone Verilator system implements
 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all eight selectors.
 `ATOM`/`ATOMS` return the pre-update value in `rd`; `RED` does not write a
 destination. MIN/MAX are signed for `typ=S32` and unsigned for `typ=U32`; the
-other selectors are bitwise.  **Bounded 64-bit global atomics (G2.9):**
-`ATOM.ADD.U64`, `ATOM.EXCH.U64`, `ATOM.CAS.U64`, `RED.ADD.U64` and
-`RED.EXCH.U64` execute as one atomic 8-byte little-endian word-pair RMW (low
-word at the lower address).  The global address is an aligned even pair
-(optionally a uniform pair) plus zero byte offset; `ATOM` returns the old
-pair in an aligned even destination pair, the operand `rb` is an aligned even
-GPR/UR pair, and CAS consumes an aligned even `rc` compare pair.  The address
-must be naturally 8-byte aligned (code 2 otherwise).  Unsupported 64-bit
-selectors (`MIN/MAX/AND/OR/XOR`, CAS on `RED`), shared 64-bit `ATOMS`,
-sub-word/16-byte atomics and non-zero `imm18[17:3]` raise fault 1 (illegal
-instruction).  The reference emulator, `RefBackend` and compiler enforce the
-same bounded 64-bit subset; 64-bit shared loads/stores lower through
-`LDS.64`/`STS.64`/`LDS.U64`/`STS.U64`.
+other selectors are bitwise.  **64-bit atomics (G2.9/G2.9b):** all eight
+selectors (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`) are implemented for 64-bit
+global `ATOM`/`RED` and shared `ATOMS` as one atomic 8-byte little-endian
+word-pair RMW (low word at the lower address).  Global addresses are aligned
+even pairs (optionally uniform) plus zero byte offset; shared addresses are
+scalar 32-bit offsets.  `ATOM`/`ATOMS` return the old pair in an aligned even
+destination pair, the operand `rb` is an aligned even GPR/UR pair, and CAS
+consumes an aligned even `rc` compare pair.  The address must be naturally
+8-byte aligned (code 2 otherwise).  `typ=U64` MIN/MAX are unsigned; the
+memory `S` bit (`sat=1`) together with `typ=U64` encodes the `.S64` signed
+MIN/MAX form.  Sub-word/16-byte atomics, a `S` bit on non-MIN/MAX 64-bit
+atomics, malformed pairs/types and non-zero `imm18[17:3]` raise fault 1
+(illegal instruction).  The reference emulator, `RefBackend`, `SimBackend`
+and compiler enforce the same contract; 64-bit shared loads/stores lower
+through `LDS.64`/`STS.64`/`LDS.U64`/`STS.U64`.
 
 The standalone Verilator memory model performs the global RMW atomically.
 The RV32I SoC's AXI bridge performs a best-effort read-modify-write in the
