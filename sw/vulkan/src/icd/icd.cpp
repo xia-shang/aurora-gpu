@@ -5613,24 +5613,31 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
 
     // D32 (and D32S8) compare and write full 32-bit depth words, but the RTL
-    // rasterizer emits 24-bit depths. Scale each 1x fragment record's depth
-    // word once before the early-Z pass and the host glue/late ROP so both
-    // passes use the same 32-bit domain as the staged depth attachment.
-    if (depth_format == 2 && samples == 1 && produced != 0) {
+    // rasterizer emits 24-bit depths. Scale each fragment record's depth word
+    // (and each per-sample depth word in the 4x/8x side line) once before the
+    // early-Z pass and the host glue/late ROP so both passes use the same
+    // 32-bit domain as the staged depth attachment.
+    if (depth_format == 2 && produced != 0) {
         const size_t bytes = static_cast<size_t>(produced) * frag_stride;
         std::vector<uint8_t> frecs(bytes);
-        if (!device->memory.read(frag_buf.base, frecs.data(), bytes, &err) ||
-            !device->memory.write(frag_buf.base, frecs.data(), bytes, &err)) {
+        if (!device->memory.read(frag_buf.base, frecs.data(), bytes, &err)) {
             *error = "RTL D32 fragment depth staging: " + err;
             return VK_ERROR_DEVICE_LOST;
         }
-        for (uint32_t i = 0; i < produced; ++i) {
-            const size_t off =
-                static_cast<size_t>(i) * frag_stride + 8;
+        auto scale_depth24 = [&](uint8_t* rec, size_t off) {
             uint32_t d24 = 0;
-            std::memcpy(&d24, frecs.data() + off, 4);
+            std::memcpy(&d24, rec + off, 4);
             const uint32_t d32 = depth24_to_32(d24);
-            std::memcpy(frecs.data() + off, &d32, 4);
+            std::memcpy(rec + off, &d32, 4);
+        };
+        for (uint32_t i = 0; i < produced; ++i) {
+            uint8_t* rec = frecs.data() + static_cast<size_t>(i) * frag_stride;
+            if (samples >= 4) {
+                for (uint32_t s = 0; s < samples; ++s)
+                    scale_depth24(rec, 68 + 4 * s);
+            } else {
+                scale_depth24(rec, 8);
+            }
         }
         if (!device->memory.write(frag_buf.base, frecs.data(), bytes, &err)) {
             *error = "RTL D32 fragment depth write: " + err;
@@ -5728,6 +5735,17 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
          ez_stencil.depthFailOp == VK_STENCIL_OP_KEEP &&
          ez_stencil.passOp == VK_STENCIL_OP_KEEP);
     const bool stencil_early_z_safe = !stencil_used || stencil_ops_noop;
+    // G6.3e: 4x/8x MSAA extends the test-only pass with per-sample coverage,
+    // per-sample depth and (on D24S8/D32S8) per-sample stencil decisions.
+    // Non-monotone compares (NEVER/EQUAL/NOTEQUAL) and alpha-to-coverage or
+    // alpha-to-one pipelines (whose coverage mask is derived after shading)
+    // stay on the late-Z path loudly. Derivative-producing fragments use a
+    // second line that is not an MSAA side record, so they also defer loudly.
+    const bool early_z_monotone = depth_func == 0u || depth_func == 1u ||
+                                  depth_func == 2u || depth_func == 4u ||
+                                  depth_func == 5u;
+    const bool alpha_early_z_unsafe =
+        p->graphics.alpha_to_coverage || p->graphics.alpha_to_one;
     uint64_t ez_tested = 0, ez_rejected = 0, ez_shaded = 0, ez_cycles = 0;
     uint64_t ez_hz_tiles = 0, ez_hz_tiles_rejected = 0,
              ez_hz_frags_skipped = 0, ez_hz_cycles = 0;
@@ -5735,14 +5753,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
              ez_hz_l2_tiles = 0, ez_hz_l2_rejected = 0, ez_hz_levels = 0;
     bool early_z_used = false;
     const bool ez_eligible =
-        produced != 0 && samples == 1 && depth_image != nullptr &&
+        produced != 0 && (samples == 1 || msaa) && depth_image != nullptr &&
         (p->graphics.depth_test_enable || stencil_used) &&
-        stencil_early_z_safe &&
-        // G6.6f: a derivative-producing fragment record is two 64-byte lines,
-        // but the early-Z ROP walks 64-byte records; keep it on the late-Z
-        // path (the image is unchanged) instead of misreading line 1.
-        !fi.has_derivatives &&
-        depth_func != 6u && depth_func != 7u && rtl_graphics_early_z();
+        stencil_early_z_safe && !fi.has_derivatives &&
+        early_z_monotone && !alpha_early_z_unsafe && rtl_graphics_early_z();
     if (ez_eligible) {
         aurora::RopJob ez;
         ez.early_z = true;
@@ -5755,8 +5769,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ez.depth_write = false;
         ez.depth_func = depth_func;
         ez.depth_format = depth_format;
-        ez.samples = 1;
-        ez.sample_mask = 1;
+        ez.samples = samples;
+        ez.sample_mask = p->graphics.sample_mask &
+                         (samples == 8 ? 0xFFu : (samples == 4 ? 0xFu : 0x1u));
         ez.depth_base = (depth_format == 1) ? depth_image->device_address
                                            : depth_scratch.base;
         ez.depth_bounds_enable = p->graphics.depth_bounds_enable;
@@ -5811,21 +5826,34 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      std::to_string(frag_cap);
             return VK_ERROR_DEVICE_LOST;
         }
-    } else if (produced != 0 && samples == 1 && stencil_used &&
-               !stencil_early_z_safe && rtl_graphics_early_z()) {
-        std::fprintf(stderr,
-                     "aurora-gfx-rtl: early-Z deferred for stencil write "
-                     "operations (writeMask=0x%02x fail/depthFail/pass=%u/%u/%u); "
-                     "shading every rasterized fragment\n",
-                     ez_stencil.writeMask,
-                     static_cast<unsigned>(ez_stencil.failOp),
-                     static_cast<unsigned>(ez_stencil.depthFailOp),
-                     static_cast<unsigned>(ez_stencil.passOp));
-    } else if (produced != 0 && msaa && depth_test_used) {
-        std::fprintf(stderr,
-                     "aurora-gfx-rtl: early-Z deferred for %ux MSAA depth "
-                     "(depth compare %u); shading every covered pixel\n",
-                     samples, depth_func);
+    } else if (produced != 0 &&
+               (p->graphics.depth_test_enable || stencil_used) &&
+               rtl_graphics_early_z()) {
+        if (stencil_used && !stencil_early_z_safe) {
+            std::fprintf(stderr,
+                         "aurora-gfx-rtl: early-Z deferred for stencil write "
+                         "operations (writeMask=0x%02x fail/depthFail/pass=%u/%u/%u); "
+                         "shading every rasterized fragment\n",
+                         ez_stencil.writeMask,
+                         static_cast<unsigned>(ez_stencil.failOp),
+                         static_cast<unsigned>(ez_stencil.depthFailOp),
+                         static_cast<unsigned>(ez_stencil.passOp));
+        } else if (fi.has_derivatives) {
+            std::fprintf(stderr,
+                         "aurora-gfx-rtl: early-Z deferred for derivative-"
+                         "producing fragment records (two-line record); "
+                         "shading every rasterized fragment\n");
+        } else if (alpha_early_z_unsafe) {
+            std::fprintf(stderr,
+                         "aurora-gfx-rtl: early-Z deferred for alpha-to-"
+                         "coverage/alpha-to-one at %ux MSAA; shading every "
+                         "covered pixel\n", samples);
+        } else if (!early_z_monotone) {
+            std::fprintf(stderr,
+                         "aurora-gfx-rtl: early-Z deferred for non-monotone "
+                         "depth compare %u; shading every rasterized "
+                         "fragment\n", depth_func);
+        }
     }
 
     if (produced == 0) {
@@ -6023,19 +6051,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         uint8_t* out = kept.data() + static_cast<size_t>(kept_count) * rop_stride;
         std::memcpy(out, rec, rop_stride);
         std::memset(out + 24, 0, 16);  // fragment shader writes the colour
-        if (msaa && depth_format == 2) {
-            // The RTL rasterizer emits 24-bit sample depths; the ROP's D32+S8
-            // depth format compares full 32-bit depth words. Scale the side
-            // record into the 32-bit domain (the host MSAA path uses the
-            // same depth24_to_32 quantisation).
-            for (int s = 0; s < 8; ++s) {
-                uint32_t d24 = 0;
-                std::memcpy(&d24, out + 68 + 4 * s, 4);
-                const uint32_t d32 = depth24_to_32(d24);
-                std::memcpy(out + 68 + 4 * s, &d32, 4);
-            }
-        }
-
         uint8_t* fin_rec = fin_data.data() + static_cast<size_t>(kept_count) * fs_stride;
         std::memcpy(fin_rec + 0, &x, 4);
         std::memcpy(fin_rec + 4, &y, 4);
@@ -7222,6 +7237,18 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                         } else {
                             src_raw = depth24_from_float(depth);
                         }
+                        const uint32_t raw_max =
+                            depth_format == 2 ? 0xFFFFFFFFu : 0xFFFFFFu;
+                        int64_t biased = static_cast<int64_t>(src_raw) +
+                                         depth_bias_units;
+                        if (biased < 0) biased = 0;
+                        if (biased > static_cast<int64_t>(raw_max))
+                            biased = raw_max;
+                        src_raw = static_cast<uint32_t>(biased);
+                        if (p->graphics.depth_bounds_enable &&
+                            (src_raw < depth_bounds_min_raw ||
+                             src_raw > depth_bounds_max_raw))
+                            depth_ok = false;
                         if (p->graphics.depth_test_enable &&
                             !host_depth_pass(depth_func, src_raw, dst_raw))
                             depth_ok = false;
@@ -13318,14 +13345,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             p->graphics.stencil_test_enable =
                 ci.pDepthStencilState->stencilTestEnable != VK_FALSE;
             p->graphics.stencil = ci.pDepthStencilState->front;
-        }
-        if (pipeline_samples != VK_SAMPLE_COUNT_1_BIT &&
-            (p->graphics.depth_bounds_enable ||
-             p->graphics.depth_bias_constant != 0.0f)) {
-            ICD_ERROR("vkCreateGraphicsPipelines: depth bounds and depth bias "
-                      "are 1x-only in this increment");
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
-            continue;
         }
         auto fill_kernel = [](aurora::Kernel* k,
                               const aurora::CompileResult& cr) {

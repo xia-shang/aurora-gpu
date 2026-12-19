@@ -13,7 +13,8 @@ The test compares every byte of the Nx colour attachment, the Nx depth
 attachment (the depth-resolve evidence) and the 1x resolve against an
 independent model of the fixed pattern and the per-sample ROP.  It also checks
 that the rasterizer and ROP reject unsupported sample counts, derivatives with
-MSAA, MSAA+stencil, MSAA+early-Z and unsupported resolve modes/RGBA16
+MSAA, MSAA+stencil, bounded 4x/8x MSAA per-sample early-Z/Hi-Z and unsupported
+resolve modes/RGBA16
 secondary targets loudly, and it re-runs the whole 4x case as a regression
 while 8x is added alongside it. G6.5c non-RGBA8 MSAA colour and depth/stencil
 resolve breadth are covered by `test_msaa_breadth`/`run_msaa_breadth_rtl.py`
@@ -741,6 +742,285 @@ def expect_fault(sim: str, image: bytes, script: str, args: argparse.Namespace,
           "fault reported, no silent fallback")
 
 
+def run_earlyz_msaa_raw(sim: str, args: argparse.Namespace) -> None:
+    """Bounded raw 4x/8x MSAA early-Z/Hi-Z jobs through the host ROP window.
+
+    Prefills 128-byte fragment records and per-sample depth/stencil words,
+    runs early-Z-only ``O`` jobs in one script per sample count, and compares
+    the fragment compaction, attachments and survivor count against the
+    independent model.
+    """
+    from test_rop_model import (
+        COLOR_RGBA8, DEPTH_D24, DEPTH_D24S8, DEPTH_D32, DEPTH_LESS,
+        STENCIL_EQUAL, STENCIL_INVERT, STENCIL_KEEP, STENCIL_REPLACE,
+        STENCIL_ZERO, Fragment, RopConfig, rgba, run_rop,
+    )
+    W, H = 8, 4
+    HZ_W, HZ_H = 32, 32
+    EB_COLOR = 0x200000
+    EB_DEPTH = 0x210000
+    EB_STENCIL = 0x230000
+    EB_IMAGE = 0x240000
+    exit_word = 0x30C0000000000000
+
+    def fields_of(cfg: RopConfig, count_addr: int) -> list[int]:
+        f = [0] * 64
+        f[0] = cfg.frag_base
+        f[1] = cfg.color_base
+        f[2] = cfg.depth_base
+        f[3] = count_addr
+        f[4] = cfg.width
+        f[5] = cfg.height
+        f[6] = int(cfg.depth_enable)
+        f[7] = int(cfg.depth_write)
+        f[8] = cfg.depth_func
+        f[9] = cfg.blend_mode
+        f[10] = cfg.write_mask
+        f[11] = cfg.color_format
+        f[12] = cfg.depth_format
+        f[13] = int(cfg.stencil_enable)
+        f[14] = cfg.stencil_func
+        f[15] = cfg.stencil_ref
+        f[16] = cfg.stencil_read_mask
+        f[17] = cfg.stencil_write_mask
+        f[18] = cfg.stencil_sfail
+        f[19] = cfg.stencil_zfail
+        f[20] = cfg.stencil_zpass
+        f[21] = cfg.stencil_base
+        f[22] = cfg.clear_mask
+        f[23] = cfg.clear_color0
+        f[24] = cfg.clear_color1
+        f[25] = cfg.clear_depth
+        f[26] = cfg.clear_stencil
+        f[27] = cfg.samples
+        f[28] = cfg.sample_mask
+        f[29] = cfg.resolve_base
+        f[30] = int(cfg.resolve_enable)
+        f[31] = int(cfg.early_z)
+        f[32] = cfg.count_out
+        f[33] = int(cfg.depth_bounds_enable)
+        f[34] = cfg.depth_bounds_min
+        f[35] = cfg.depth_bounds_max
+        f[36] = cfg.depth_bias & 0xFFFFFFFF
+        f[37] = int(cfg.hiz_enable)
+        f[38] = 1
+        f[58] = cfg.resolve_depth_mode
+        f[59] = cfg.resolve_stencil_mode
+        f[60] = cfg.resolve_depth_base
+        f[61] = cfg.resolve_stencil_base
+        return f
+
+    for samples in (4, 8):
+        full = (1 << samples) - 1
+        image = bytearray(EB_IMAGE)
+        struct.pack_into("<Q", image, 0x8000, exit_word)
+        seed = [100 * (s + 1) for s in range(samples)]
+        jobs: list[tuple[str, RopConfig, list[Fragment], bytes]] = []
+
+        # Job 0: mixed per-sample depth with coverage masks; two survivors.
+        cfg0 = RopConfig(
+            frag_base=0x10000, color_base=EB_COLOR, depth_base=EB_DEPTH,
+            width=W, height=H, samples=samples, sample_mask=full,
+            color_format=COLOR_RGBA8, depth_format=DEPTH_D24,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            early_z=True, count_out=0x900)
+        for s in range(samples):
+            struct.pack_into("<I", image, EB_DEPTH + 4 * s, seed[s])
+            struct.pack_into("<I", image, EB_DEPTH + 4 * (W + s), 500)
+            struct.pack_into("<I", image, EB_DEPTH + 4 * (2 * W + s), 200)
+        frags0 = [
+            Fragment(0, 0, color=rgba(1, 2, 3, 4), coverage=full,
+                     sample_depths=tuple([50] + seed[1:])),
+            Fragment(0, 0, color=rgba(5, 6, 7, 8), coverage=0x2,
+                     sample_depths=tuple([50] + seed[1:])),
+            Fragment(0, 0, color=rgba(9, 10, 11, 12), coverage=full,
+                     sample_depths=tuple(seed)),
+            Fragment(1, 0, color=rgba(13, 14, 15, 16), coverage=full,
+                     sample_depths=tuple([10] * samples)),
+            # Uncovered sample 0 would pass; covered sample 2 fails -> reject.
+            Fragment(2, 0, color=rgba(17, 18, 19, 20), coverage=1 << 2,
+                     sample_depths=tuple([50] + seed[1:])),
+        ]
+        jobs.append(("earlyz_mixed", cfg0, frags0,
+                     bytes(image[EB_COLOR:EB_COLOR + W * H * 4 * samples]) +
+                     bytes(image[EB_DEPTH:EB_DEPTH + W * H * 4 * samples])))
+
+        # Job 1: sample-mask intersection (pipeline mask 0x1).
+        cfg1 = RopConfig(
+            frag_base=0x10400, color_base=EB_COLOR, depth_base=EB_DEPTH,
+            width=W, height=H, samples=samples, sample_mask=0x1,
+            color_format=COLOR_RGBA8, depth_format=DEPTH_D24,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            early_z=True, count_out=0x904)
+        frags1 = [
+            Fragment(0, 0, color=rgba(1, 0, 0, 0xFF), coverage=0x2,
+                     sample_depths=tuple([10] * samples)),
+            Fragment(0, 0, color=rgba(2, 0, 0, 0xFF), coverage=0x1,
+                     sample_depths=tuple([10] * samples)),
+        ]
+        jobs.append(("earlyz_mask", cfg1, frags1, b""))
+
+        # Jobs 2/3: D24S8 and D32S8 per-sample stencil-aware early-Z.
+        for idx, (fmt, label) in enumerate(
+                ((DEPTH_D24S8, "d24s8"), (DEPTH_D32, "d32s8"))):
+            dbase = EB_DEPTH + (0x1000 if idx == 0 else 0x2000)
+            stbase = EB_STENCIL + idx * 0x100
+            cfg = RopConfig(
+                frag_base=0x10600 + idx * 0x200,
+                color_base=EB_COLOR, depth_base=dbase,
+                stencil_base=stbase, width=W, height=H,
+                samples=samples, sample_mask=full,
+                color_format=COLOR_RGBA8, depth_format=fmt,
+                depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+                stencil_enable=True, stencil_func=STENCIL_EQUAL,
+                stencil_ref=0x02, stencil_read_mask=0xFF,
+                stencil_write_mask=0x00, stencil_sfail=STENCIL_REPLACE,
+                stencil_zfail=STENCIL_INVERT, stencil_zpass=STENCIL_ZERO,
+                early_z=True, count_out=0x908 + 4 * idx)
+            for p in range(2):
+                for s in range(samples):
+                    d = 200
+                    sv = (0x02 if (p == 0 and s == 1) else 0x01)
+                    addr = dbase + 4 * (p * samples + s)
+                    if fmt == DEPTH_D24S8:
+                        struct.pack_into("<I", image, addr,
+                                         d | (sv << 24))
+                    else:
+                        struct.pack_into("<I", image, addr, d)
+                        image[stbase + p * samples + s] = sv
+            frags = [
+                Fragment(0, 0, color=rgba(10, 20, 30, 40),
+                         coverage=full,
+                         sample_depths=tuple([50] * samples)),
+                Fragment(1, 0, color=rgba(50, 60, 70, 80),
+                         coverage=full,
+                         sample_depths=tuple([50] * samples)),
+            ]
+            jobs.append((f"earlyz_{label}", cfg, frags, b""))
+
+        # Job 4: inclusive depth bounds + constant bias (saturating both ends).
+        cfg4 = RopConfig(
+            frag_base=0x10C00, color_base=EB_COLOR,
+            depth_base=EB_DEPTH + 0x3000, width=W, height=H,
+            samples=samples, sample_mask=full,
+            color_format=COLOR_RGBA8, depth_format=DEPTH_D24,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            depth_bounds_enable=True, depth_bounds_min=100,
+            depth_bounds_max=150, depth_bias=-50, early_z=True,
+            count_out=0x910)
+        for p in range(W * H):
+            for s in range(samples):
+                struct.pack_into("<I", image, EB_DEPTH + 0x3000 +
+                                 4 * (p * samples + s), 1000)
+        src = [150, 200, 250, 300, 350, 400, 450, 500][:samples]
+        frags4 = [
+            Fragment(0, 0, color=rgba(1, 1, 1, 0xFF), coverage=full,
+                     sample_depths=tuple(src)),
+            Fragment(1, 0, color=rgba(2, 2, 2, 0xFF), coverage=full,
+                     sample_depths=tuple([150] * samples)),
+            Fragment(2, 0, color=rgba(3, 3, 3, 0xFF), coverage=full,
+                     sample_depths=tuple([100] * samples)),
+        ]
+        jobs.append(("earlyz_bounds_bias", cfg4, frags4, b""))
+
+        # Job 5: 32x32 per-sample multi-level Hi-Z all-reject at L2.
+        dbase5 = EB_DEPTH - 0x0  # 0x210000..0x218000 for 8x 32x32
+        # Move depth for job 0..4 out of Hi-Z's 0x8000 window? They run in
+        # order and Hi-Z only reads its own attachment; reuse is fine because
+        # later jobs do not touch earlier output. Use a dedicated offset for
+        # job5 depth to keep seeds deterministic across files.
+        dbase5 = EB_DEPTH + 0x4000
+        hz_bytes = HZ_W * HZ_H * 4 * samples
+        if dbase5 + hz_bytes > EB_STENCIL:
+            # 8x 32x32 needs 0x8000 bytes; place it at 0x218000 if needed.
+            dbase5 = 0x218000
+        for p in range(HZ_W * HZ_H):
+            for s in range(samples):
+                struct.pack_into("<I", image, dbase5 +
+                                 4 * (p * samples + s), 50)
+        cfg5 = RopConfig(
+            frag_base=0x11000, color_base=EB_COLOR, depth_base=dbase5,
+            width=HZ_W, height=HZ_H, samples=samples, sample_mask=full,
+            color_format=COLOR_RGBA8, depth_format=DEPTH_D24,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            early_z=True, hiz_enable=True, count_out=0x914)
+        frags5 = [
+            Fragment(x, y, color=rgba(9, 0, 0, 0xFF), coverage=full,
+                     sample_depths=tuple([80] * samples))
+            for x, y in ((0, 0), (HZ_W - 1, 0), (0, HZ_H - 1),
+                         (HZ_W - 1, HZ_H - 1))
+        ]
+        jobs.append(("earlyz_hiz", cfg5, frags5, b""))
+
+        # Stage fragments + count words, emit one script, then run the model.
+        script_lines = []
+        dump_specs = []
+        for i, (label, cfg, frags, _) in enumerate(jobs):
+            count_addr = 0x800 + 4 * i
+            struct.pack_into("<I", image, count_addr, len(frags))
+            for j, frag in enumerate(frags):
+                base = cfg.frag_base + j * 128
+                image[base:base + 128] = frag.msaa_record(samples)
+            cfg_copy = RopConfig(**{**cfg.__dict__,
+                                    "frag_count": len(frags)})
+            jobs[i] = (label, cfg_copy, frags, b"")
+        # ROP O lines execute sequentially; dump each job's results right
+        # after it so the model can compare the same snapshot.
+        for i, (label, cfg, frags, _) in enumerate(jobs):
+            count_addr = 0x800 + 4 * i
+            script_lines.append(rop_script(fields_of(cfg, count_addr)))
+            frag_bytes = len(frags) * 128
+            specs = [
+                ("frag", cfg.frag_base, frag_bytes),
+                ("count", cfg.count_out, 4),
+                ("color", EB_COLOR, cfg.width * cfg.height * 4 * samples),
+                ("depth", cfg.depth_base,
+                 cfg.width * cfg.height * 4 * samples),
+            ]
+            if cfg.depth_format == DEPTH_D32:
+                specs.append(("stencil", cfg.stencil_base,
+                              cfg.width * cfg.height * samples))
+            for name, addr, size in specs:
+                path = os.path.join(args.out,
+                                    f"ezraw_{samples}_{i}_{label}_{name}.bin")
+                script_lines.append(f"D 0x{addr:x} {size} {path}")
+                dump_specs.append((i, label, name, path, addr, size))
+        script_lines.append("L 0x8000 1 1 0x1000 0")
+        proc = run_sim(sim, bytes(image), "\n".join(script_lines) + "\n",
+                       args.out, f"ezraw_{samples}", args.max_cycles)
+        sys.stdout.write(proc.stderr)
+        if proc.returncode != 0:
+            raise SystemExit(f"simulator exited {proc.returncode}")
+
+        expected = bytearray(image)
+        model_results = []
+        snapshots: list[bytes] = []
+        for label, cfg, _, _ in jobs:
+            model_results.append(run_rop(expected, cfg))
+            snapshots.append(bytes(expected))
+        failures: list[str] = []
+        for i, label, name, path, addr, size in dump_specs:
+            actual = open(path, "rb").read() if os.path.exists(path) else b""
+            want = snapshots[i][addr:addr + size]
+            if actual != want:
+                failures.append(
+                    f"{samples}x {label} {name}: dump mismatch "
+                    f"({len(actual)} vs {len(want)})")
+        for res, cfg in zip(model_results, [j[1] for j in jobs]):
+            if res.fault != 0:
+                failures.append(f"{samples}x {cfg.frag_base:#x}: model "
+                                f"fault {res.fault}")
+        if failures:
+            for message in failures:
+                print(f"FAIL: {message}")
+            raise SystemExit(1)
+        counts = ",".join(
+            f"{label}={res.passed}/{res.z_rejected}/{res.z_shaded}"
+            + (f",hz={res.hz_tiles_rejected}/L2={res.hz_l2_tiles_rejected}/"
+               f"skip={res.hz_frags_skipped}" if cfg.hiz_enable else "")
+            for (label, cfg, _, _), res in zip(jobs, model_results))
+        print(f"ok   {samples}x MSAA raw early-Z/Hi-Z: {counts}")
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.environ.get("AURORA_SIM", ""))
@@ -748,6 +1028,7 @@ def main() -> int:
     ap.add_argument("--max-cycles", default="40000000")
     ap.add_argument("--skip-fractional-raw", action="store_true")
     ap.add_argument("--only-fractional-raw", action="store_true")
+    ap.add_argument("--only-earlyz-raw", action="store_true")
     args = ap.parse_args()
     if not args.sim:
         args.sim = os.path.join(ROOT, "build", "obj_dir", "aurora_sim")
@@ -761,6 +1042,9 @@ def main() -> int:
     fs_code = open(fs_img, "rb").read()
 
     only_frac = args.only_fractional_raw
+    if args.only_earlyz_raw:
+        run_earlyz_msaa_raw(args.sim, args)
+        return 0
     # 4x regression first, then the new 8x case, both byte-exact.
     if not only_frac:
         run_case(args.sim, args, fs_code, 4, SAMPLES4)
@@ -814,6 +1098,9 @@ def main() -> int:
     image4, _ = build_image(fs_code, 4)
     image8, _ = build_image(fs_code, 8)
 
+    if not only_frac:
+        run_earlyz_msaa_raw(args.sim, args)
+
     # Negative cases: unsupported sample counts and combinations must fault,
     # never fall back to 1x.
     bad_r = (f"R 0x{VBASE:x} 1 0x{FRAG_BASE:x} 0x{COUNT:x} {WIDTH} {HEIGHT} "
@@ -863,10 +1150,15 @@ def main() -> int:
     mrt_bad_img, _ = mrt_build_image(mrt_code, 4)
     expect_fault(args.sim, mrt_bad_img, rop_script(mrt_fmt) + "\n", args,
                  "mrt_msaa_rgba16_secondary", "rop")
-    ez8 = rop_fields(8)
-    ez8 += [1, 0]  # field 31 = earlyZ, field 32 = countOut
-    expect_fault(args.sim, image8, rop_script(ez8) + "\n", args,
-                 "msaa8_earlyz", "rop")
+    # G6.3e: 4x/8x MSAA early-Z, per-sample stencil-aware early-Z and
+    # multi-level Hi-Z are supported on the ROP host window (see
+    # run_earlyz_msaa_raw below); clear/resolve/non-monotone combinations
+    # still fault 3.
+    bad_ez = rop_fields(8)
+    bad_ez += [1, 0, 0, 0, 0xFFFFFFFF, 0, 0]  # earlyZ + depth func EQUAL
+    bad_ez[8] = 6
+    expect_fault(args.sim, image8, rop_script(bad_ez) + "\n", args,
+                 "msaa8_earlyz_equal", "rop")
     # G6.5c resolve validation: stencil AVERAGE, out-of-range depth mode and
     # depth resolve on a non-MSAA job are loud configuration faults.
     res_avg = rop_fields(4)
