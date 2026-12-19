@@ -213,6 +213,27 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 | Depth test/write, stencil, colour mask/blend/format | **RTL** | `O` + the ROP v2 window (`0x0400`); the ICD selects the G6.8 formats/blend/stencil/fast-clear from the Vulkan pipeline and render pass (§5.9) |
 | D32 float ↔ 24-bit depth | host | the ICD path quantises the RTL-interpolated 24-bit depth to/from D32 at the attachment boundary |
 
+**Memory translation contract (A4a/A1e).** The ICD/SimBackend graphics path
+above runs in the legacy physical address mode by default (`MMU_ENABLE=0`,
+`CP_CTX_PT_ENABLE=0`), and every existing 1x/4x/8x RTL graphics output is
+unchanged. The raw RTL script path (`A`/`R`/`O` and CP DRAW/DISPATCH) also
+supports opt-in Sv39 graphics translation: with a CP ring context's
+`CP_CTX_PT_ENABLE/SATP_LO/SATP_HI/VMID` set, or with all CP rings disabled
+and the global `MMU_ENABLE`/`MMU_SATP_*` window programmed, the top-level
+`GfxMemTranslator` translates the rasterizer vertex/fragment/count pages, ROP
+fragment/colour/depth/stencil/resolve/clear/query pages and
+primitive-assembler index/vertex/triangle/TV/count pages. Legacy physical
+addresses remain a zero-latency combinational pass-through when translation
+is disabled. There is no Vulkan/ICD page-table submission API yet: the ICD
+continues to build contiguous physical allocations and raw stage scripts; a
+translated graphics job is a raw RTL/ABI contract (`docs/cp-abi.md` §9.12,
+`docs/mmu-integration.md` §3.8). Unsupported translation attributes (128-bit
+graphics attributes are not part of this line-based contract; an atomic
+sideband on a graphics port faults code 9), reserved PTEs, noncanonical VAs
+and bad `satp` modes are rejected loudly rather than silently falling back to
+identification. The ICD keeps rejecting 128-bit/vector memory and other
+unsupported AISA encodings before launch (§3).
+
 The A20 rasterizer (`hw/src/main/scala/aurora/Rasterizer.scala`) samples pixel
 centres with 16.16 edge functions.  Since the G6.2 first increment it applies
 the Vulkan top-left fill rule: edges are evaluated in the canonical

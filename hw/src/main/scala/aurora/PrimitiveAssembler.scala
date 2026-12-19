@@ -83,6 +83,9 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   val triCount = Output(UInt(32.W))
   val fault = Output(UInt(8.W))
   val dbgState = Output(UInt(6.W))
+  /** Graphics translation fault from the top-level memory translator (0 none,
+    * 4 = Sv39 translation fault). Checked while busy in any wait state. */
+  val memFault = Input(UInt(8.W))
   val mem = new AuroraMemPort(c)
 }
 
@@ -1217,6 +1220,13 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       done := true.B
       state := sIdle
     }
+  }
+
+  // Graphics memory translation fault: stop without issuing any further
+  // memory traffic and report a precise translation fault (code 4).
+  when(busy && io.memFault =/= 0.U) {
+    fault := 4.U
+    state := sAbort
   }
 
   // ------------------------------------------------------- record assembly

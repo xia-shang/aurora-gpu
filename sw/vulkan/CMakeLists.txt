@@ -1443,6 +1443,29 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A4a/A1e graphics memory translation directed Verilator bench: bypass,
+  # translated raster/ROP/assembler ports, same-VA root isolation,
+  # remap+flush, precise code-2/6/9 faults, clear/recovery and counters.
+  # Skips (77) when the Verilator toolchain is unavailable.
+  add_test(NAME gfx_vm_unit
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/gfx_vm/run_gfx_vm.py"
+            --skip-if-missing)
+  set_tests_properties(gfx_vm_unit PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
+  # A4a/A1e full-RTL graphics translation test: physical context 0 baseline,
+  # four translated contexts (same VAs/private roots), remap+flush, precise
+  # rasterizer/ROP page faults with evidence+recovery, and raw indexed
+  # assembler/raster/ROP colour/depth/stencil translation. Skips (77) without
+  # the simulator.
+  add_test(NAME gfxvm_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_gfxvm_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(gfxvm_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1d shared GPU MMU/TLB hierarchy directed Verilator differential (three
   # requester ports: CP + two CUs): cross-engine TLB/PWC sharing, ASID/VMID
   # isolation, flush-all/asid/vmid, concurrent drain and fault attribution.

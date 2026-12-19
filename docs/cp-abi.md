@@ -43,6 +43,18 @@ copy, so existing ring drivers, firmware and tests keep their address ABI
 unchanged. The concept/phase reference is
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) (A1a).
 
+**A4a/A1e graphics memory translation.** The per-context page-table record
+now also drives the DrawEngine/ROP graphics memory path: when the active
+context has `ptEnable=1`, rasterizer vertex/fragment/count traffic, ROP
+framebuffer/colour/depth/stencil/resolve/clear/query traffic and
+primitive-assembler index/vertex/triangle/TV/count traffic translate through
+the active context's Sv39 `satp` (or the opt-in shared GPU hierarchy). The
+legacy physical path (`ptEnable=0`, reset default) and the legacy host
+graphics path (`MMU_ENABLE=0`) bypass the translator with zero latency.
+Detailed graphics fault evidence is in `GFX_VM_*` (`0x1e60..0x1e97`) and a
+graphics page fault latches CP fault `0x5c`; see §1.2.1, §5, §7, §9.12 and
+[`mmu-integration.md`](mmu-integration.md) §3.8.
+
 **A1b additive packet-stream ring.** Each hardware ring context has a
 framing mode bit (`CP_CTX_RING_MODE`, reset 0 = the legacy 16-byte command
 ring). Setting it selects Aurora's own type-3-style packet stream (§2.1): a
@@ -197,13 +209,15 @@ engine with independent completion queues, cache-policy hints or its own
 translation master; true graphics/compute overlap remains future work.
 
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
-engines, two-stage (first-level/second-level) translation, remote/device TLB
-shootdown, an ATS/PRI path, a separate asynchronous scatter-gather DMA/copy
-engine and multi-queue overlap, hardware completion queues, hardware-protected
-per-user doorbells, packet indirect buffers, a general multi-job packet
-encoder, a hardware root of trust/secure boot, and instruction/warp/triangle
-preemption or full context save/restore of RF/shared/scores. Rasterizer/ROP
-traffic also remains physical. The policy and remaining work are in
+engines (A1d is opt-in), two-stage (first-level/second-level) translation,
+remote/device TLB shootdown, an ATS/PRI path, a separate asynchronous
+scatter-gather DMA/copy engine and multi-queue overlap, scanout translation,
+hardware completion queues, hardware-protected per-user doorbells, packet
+indirect buffers, a general multi-job packet encoder, a hardware root of trust/
+secure boot, and instruction/warp/triangle preemption or full context
+save/restore of RF/shared/scores. Rasterizer/ROP/primitive-assembler graphics
+traffic is now covered by the per-context/shared graphics translator
+(A4a/A1e, §9.12). The policy and remaining work are in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware).
 
 Files:
@@ -215,8 +229,13 @@ Files:
   constants and single-outstanding memmove/byte-granular line engine.
 - `hw/src/main/scala/aurora/DrawEngine.scala` — DISPATCH and
   VS→raster→FS→ROP sequencing.
+- `hw/src/main/scala/aurora/GfxMemTranslator.scala` — top-level graphics
+  memory Sv39 translator for rasterizer/ROP/primitive-assembler line ports,
+  with `GFX_VM_*` counter/fault evidence and optional shared-MMU client.
 - `hw/src/main/scala/aurora/CommandProcessorGen.scala` — elaboration to
   `CommandProcessor.sv`.
+- `hw/src/main/scala/aurora/GfxVmGen.scala` — elaboration of the standalone
+  `GfxMemTranslator` for `tests/gfx_vm/`.
 - `tests/cp/cp_tb.cpp` — legacy single-ring Verilator bench on context 0
   (64 KiB memory model, fake launch/CU, rasterizer and ROP).
 - `tests/cp/cp_ctx_tb.cpp` — G7 multi-context Verilator bench: independent
@@ -355,8 +374,23 @@ translated before the physical `mem` request is issued:
   context 0 keeps working; the MCU aperture already exposes the
   `CP_CTX_PT_*` registers for firmware that wants to program a translated
   context.
+- **Graphics path:** the same active-context record is applied to the
+  `GfxMemTranslator` enforcement point in front of the rasterizer, ROP and
+  primitive-assembler line ports (A4a/A1e). `ptEnable=1` translates
+  rasterizer vertex/fragment/count, ROP fragment/colour/depth/stencil/resolve/
+  clear/query and assembler index/vertex/triangle/TV/count accesses; `ptEnable=0`
+  passes them physically through unaffected. The descriptor's
+  `vertex_base`/`frag_base`/`fb_base`/`depth_base`/`count_addr` and the active
+  query address are logical virtual addresses in a translated context; the
+  `QUERY_BEGIN` zeroing and ROP accumulation both translate the same logical
+  query address. VS/FS code and constant-bank addresses follow the existing
+  CU MMU path (`useMmu=true`), not this graphics translator. A translation
+  fault surfaces as CP fault `0x5c`, with the detailed `GFX_VM_*` record
+  described in §9.12.
 - **Counters and shootdown:** see §9.7 for the `CP_VM_*` MMIO window and
-  `CP_VM_FLUSH`/`CP_VM_FLUSH_ASID` controls.
+  `CP_VM_FLUSH`/`CP_VM_FLUSH_ASID` controls; the graphics counters/fault
+  record use the `GFX_VM_*` window in §9.12. The same flush controls also
+  invalidate the graphics TLB/PWC (and the shared hierarchy when enabled).
 
 ### 1.3 Kernel-launch master
 
@@ -406,10 +440,13 @@ the rasterizer's own memory port:
 | `raster.fragCount` | in | 32 | Final covered-fragment count |
 | `raster.fault` | in | 8 | 0 none, 1 fragment cap, 2 bad config |
 
-The rasterizer keeps its own `AuroraMemPort`; the CP only drives control and
-observes `fragCount`. The CP does **not** read `countAddr` back from memory;
-the fragment count used for the FS grid and the ROP is the live `fragCount`
-port value at `done`.
+The rasterizer keeps its own `AuroraMemPort` behind the top-level graphics
+memory translator (A4a/A1e); the CP only drives control and observes
+`fragCount`. In a translated CP context `vertexBase`, `fragBase` and
+`countAddr` are virtual addresses; in a physical/legacy context they are
+physical. The CP does **not** read `countAddr` back from memory; the fragment
+count used for the FS grid and the ROP is the live `fragCount` port value at
+`done`.
 
 ### 1.5 ROP control
 
@@ -435,6 +472,13 @@ the status outputs, excluding the ROP's memory port:
 | `rop.fault` | in | 8 | 0 none, 1 bad config, 2 out-of-range fragment, 3 unsupported config |
 | `rop.passed` | in | 32 | Fragments that passed the depth test |
 | `rop.queryAddr` | out | 40 | G6.9b active occlusion-query u64 result address (0 = none); driven on the final ROP job only, never on the early-Z pass |
+
+The ROP memory port is likewise behind the top-level graphics translator
+(A4a/A1e): `fragBase`, `colorBase`, `depthBase`, `stencilBase`, MRT/resolve
+bases, clear targets, early-Z count output and `queryAddr` are translated
+per active context when `ptEnable=1` and remain physical otherwise. A
+translation fault on any of them returns ROP fault code 4, mapped by
+DrawEngine to CP fault `0x5c` and recorded in `GFX_VM_*` (§9.12).
 
 The CP DRAW descriptor drives the legacy 1x path (`samples = 1`, full sample
 mask, no resolve). G6.5 fixed-pattern 4x/8x MSAA is selected through the host
@@ -1058,7 +1102,11 @@ Fault codes:
 The CP-VM fault codes are separate from CU/AISA faults and from the CU MMU
 `MMU_FAULT` window. Their detailed walker code is latched in the per-context
 fault evidence (`CP_CTX_FAULT_INFO` bits `[24:17]`, §7.2) and in the global
-`CP_VM_LAST_FAULT_*` registers (§9.7).
+`CP_VM_LAST_FAULT_*` registers (§9.7). A graphics translation fault `0x5c`
+latches `GFX_VM_LAST_FAULT_*` (§9.12) with the faulting VA, detailed walker
+code, load/store access, engine (rasterizer/ROP/assembler) and context/ASID/
+VMID tags; its physical request is suppressed and the context head is not
+advanced.
 
 On a fault:
 
@@ -1293,12 +1341,15 @@ live hand-over.
   ATS/PRI or remote shootdown.
   The host must reprogram the record only while the context is idle. A
   schedule-time root/ASID change is detected by the ASID→satp shadow and
-  pulse flush-by-ASID to both the CU MMUs and the CP-VM unit; a PTE update
-  under the same root/ASID needs an explicit `CP_VM_FLUSH_ASID`/`CP_VM_FLUSH`
-  (or the legacy `MMU_FLUSH_ASID`/`MMU_FLUSH`, which also reaches the CP-VM
-  unit). Otherwise the legacy global `MMU_*` window still drives the CU MMUs
+  pulse flush-by-ASID to the CU MMUs, CP-VM unit and graphics TLB; a PTE
+  update under the same root/ASID needs an explicit
+  `CP_VM_FLUSH_ASID`/`CP_VM_FLUSH` (or the legacy
+  `MMU_FLUSH_ASID`/`MMU_FLUSH`, which also reaches the CP-VM and graphics
+  units). Otherwise the legacy global `MMU_*` window still drives the CU MMUs
   unchanged, so a single-ring driver that used `MMU_ENABLE` with the CP keeps
-  its old behaviour.
+  its old behaviour. With all CP rings disabled, the legacy host graphics path
+  uses `MMU_ENABLE`/`SATP`/`SH_MMU_VMID` for graphics translation (reset
+  `MMU_ENABLE=0` stays physical).
 - **No memory error response.** `AuroraMemPort` has no error channel; a
   non-responding or malformed memory target is detected only by the watchdog.
 - **Fence sampling.** `fenceSeq` is sampled when the fence is retired (DRAW
@@ -1427,23 +1478,29 @@ and before the G7.4 MCU extension (`0x1520`).
   page-table record are per-context registers, so a context switch never loses
   ring or address-space state; a YIELD only needs the scheduler to choose
   another runnable context.
-- **Page tables (G7.2).** `CP_CTX_PT_ENABLE/SATP_LO/SATP_HI/VMID` hold the
-  selected context's Sv39 `satp` and enable. The CP drives the CU MMU with the
-  executing context's record, so the satp is stable before that context's
-  first command can launch. A small direct-mapped ASID→satp shadow remembers
-  which satp filled the cached entries for recent ASIDs. If the incoming
-  ASID's shadow entry still matches its satp, the TLB/PWC entries are reusable
-  and the switch needs no flush; otherwise (same ASID repointed at a new root,
-  first use of the ASID, or a shadow collision) the CP pulses `flushAsid` for
-  the incoming ASID before the command executes. A collision only adds a safe
-  extra flush, never an alias. The VMID is stored for future PASID/second-level
-  work but has no hardware effect yet. Program the record while the context is disabled or idle. A
-  kernel in each context can map the same GPU VA to a different PA; the SoC
-  `--ring-multi` mode proves this and a page-fault in one context does not
-  disturb the other.
+- **Page tables (G7.2/A4a/A1e).** `CP_CTX_PT_ENABLE/SATP_LO/SATP_HI/VMID`
+  hold the selected context's Sv39 `satp` and enable. The CP drives the CU
+  MMU, CP-VM unit and graphics memory translator with the executing context's
+  record, so the satp is stable before that context's first command can
+  launch. A small direct-mapped ASID→satp shadow remembers which satp filled
+  the cached entries for recent ASIDs. If the incoming ASID's shadow entry
+  still matches its satp, the TLB/PWC entries are reusable and the switch
+  needs no flush; otherwise (same ASID repointed at a new root, first use of
+  the ASID, or a shadow collision) the CP pulses `flushAsid` for the incoming
+  ASID before the command executes. A collision only adds a safe extra flush
+  never an alias. The VMID is consumed as a shared-TLB/PWC tag when
+  `sharedMmu=true` and otherwise stored as a provenance tag. Program the
+  record while the context is disabled or idle. A kernel/DRAW in each context
+  can map the same GPU VA to a different PA; the SoC `--ring-multi` mode and
+  `gfxvm_rtl` prove this for CU/CP and graphics buffers, and a page fault in
+  one context does not disturb the other.
 - A fault removes only the active context from the runnable set, leaves its
   head at the faulting command and sets its IRQ fault bit. Others keep
-  draining. `clearFault(i)` resumes that context at the same head.
+  draining. `clearFault(i)` resumes that context at the same head. If a
+  context reset/fault aborts the CP while a CP-VM or shared-MMU translation
+  is already in flight, the orphan response is drained (the CP only observes a
+  response in its translation-wait states) so repair+`clearFault` retry
+  cannot wedge the single-response unit.
 - `reset(i)` clears context `i`'s head/fence/IRQ/fault/scratch and aborts its
   in-flight CP command (including the launch the shared `DrawEngine` is
   waiting on), but does not touch any other context and does not reset the
@@ -1841,6 +1898,43 @@ evidence and the fault bits of `COPY_STATUS` but do not increment `COPY_CMDS`
 (or `COPY_LIST_CMDS`). `COPY_LAST_FAULT*` and `COPY_LIST_*` retain the most
 recent list/fault evidence after later commands; `COPY_STATUS` bits 1/2
 report the latest started/faulted terminal outcome.
+
+### 9.12 Graphics memory translation evidence window (A4a/A1e)
+
+The graphics memory translator is the top-level `GfxMemTranslator` covering
+the rasterizer, ROP and primitive-assembler memory ports. The window lives in
+the free tail `0x1e60..0x1e97`, after COPY/FILL and before the assembler
+window at `0x2000`; `tests/test_host_regs.py` checks it is disjoint.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1e60` | `GFX_VM_REQUESTS` | RO | graphics line requests accepted for translation (`enable=1` only) |
+| `0x1e64` | `GFX_VM_TLB_HITS` | RO | graphics TLB hits |
+| `0x1e68` | `GFX_VM_TLB_MISSES` | RO | graphics TLB misses entering the walker |
+| `0x1e6c` | `GFX_VM_WALKS` | RO | graphics page-walk sequences started |
+| `0x1e70` | `GFX_VM_WALK_LINES` | RO | graphics PTE line reads on `mmuMem`/shared walker |
+| `0x1e74` | `GFX_VM_FAULTS` | RO | graphics translation faults delivered |
+| `0x1e78` | `GFX_VM_FLUSH_ASID_COUNT` | RO | graphics flush-by-ASID pulses (automatic + host) |
+| `0x1e7c` | `GFX_VM_FLUSH_ALL_COUNT` | RO | graphics flush-all pulses |
+| `0x1e80` | `GFX_VM_LAST_FAULT_CODE` | RO | bit8 valid, `[7:0]` detailed walker code (0..8) or 9 unsupported graphics attribute, bit9 write, `[11:10]` engine (0 rasterizer, 1 ROP, 2 assembler), `[19:12]` context |
+| `0x1e84` | `GFX_VM_LAST_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
+| `0x1e88` | `GFX_VM_LAST_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
+| `0x1e8c` | `GFX_VM_LAST_FAULT_TAGS` | RO | `[8:0]` ASID, `[16:9]` VMID, `[21:17]` context, `[23:22]` engine |
+| `0x1e90` | `GFX_VM_FAULT_CLEAR` | W1P | bit0: clear sticky `valid`; code/address/tags retained post-mortem |
+| `0x1e94` | `GFX_VM_SHARED_FAULT_COUNT` | RO | shared-hierarchy graphics fault count (0 in per-engine builds) |
+
+The counters are free-running since reset. A graphics translation fault
+latches CP fault `0x5c`, does not advance the context head, suppresses the
+physical memory request and latches the first fault's VA/code/access/engine/
+context/tags in this window. A flush-all (`CP_VM_FLUSH`, `MMU_FLUSH`,
+`SH_MMU_FLUSH_ALL`) or `GFX_VM_FAULT_CLEAR` clears `valid` while preserving
+post-mortem fields; repair the PTE, pulse a flush (e.g. `CP_VM_FLUSH_ASID`),
+clear the CP fault and retry. Unsupported graphics line attributes (an atomic
+sideband), reserved PTEs, noncanonical 40-bit VAs, bad `satp` MODE and missing
+permissions/A-D bits are all rejected loudly with the corresponding detailed
+code; the physical path (`ptEnable=0` or legacy `MMU_ENABLE=0`) never counts
+requests or walks. See [`mmu-integration.md`](mmu-integration.md) §3.8 for the
+complete coverage matrix and tests.
 
 ## 10. Build and verification
 

@@ -115,6 +115,10 @@ object CpFault {
   val CopyOverlap = 0x59
   val CopyVmSrc = 0x5a
   val CopyVmDst = 0x5b
+  /** Graphics (rasterizer/ROP) Sv39 translation fault; the detailed walker
+    * code, faulting VA, access and engine/context attribution live in the
+    * `GFX_VM_*` window. */
+  val GfxVm = 0x5c
 }
 
 /** Dedicated queue-engine class per hardware ring context (A1c).
@@ -813,7 +817,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val vmXlateVaddr = Mux(cpCopyXlateReq,
     Cat(0.U((64 - c.addrBits).W), adReq.addr), vmVaddr64)
   val vmXlateWrite = Mux(cpCopyXlateReq, adReq.write, vmReqWrite)
-  val vmXlateRespReady = cpMainXlateWait || cpCopyXlateWait
+  // Always accept a translation response. A context reset/fault can abort the
+  // CP wait state while a CP-VM/shared-MMU request is already in flight; the
+  // orphan response must drain so the single-response unit returns to idle.
+  // The CP only observes the response in sXlateWait/adXlateWait (when its
+  // request is the one being served), so an orphan cannot be misattributed.
+  val vmXlateRespReady = true.B
 
   if (c.sharedMmu) {
     val sreq = io.sharedMmuReq.get
@@ -2072,7 +2081,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         (0xFF.U((c.dataBits / 8).W) << byteOff)((c.dataBits / 8) - 1, 0)
       when(io.mem.req.ready) {
         queryActive(curCtx) := true.B
-        queryAddr(curCtx) := xPaddr
+        // Keep the logical address for the ROP: when the graphics memory path
+        // is translated it translates this VA through the same page table as
+        // the CP zeroing above (ptEnable=0 leaves it physical).
+        queryAddr(curCtx) := xVaddr
         stateNextRaw := sTimestampWait
       }
     }

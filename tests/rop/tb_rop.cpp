@@ -127,6 +127,7 @@ static void step() {
 
 static void clear_cfg() {
   dut->io_start = 0;
+  dut->io_memFault = 0;
   dut->io_cfg_fragBase = 0;
   dut->io_cfg_colorBase = 0;
   dut->io_cfg_depthBase = 0;

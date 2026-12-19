@@ -89,8 +89,14 @@ Design notes:
   descriptors and data share one address space and fault isolation is
   uniform. A1a translates shader accesses, MCU aperture traffic and
   (per-context, opt-in) command-processor rings/descriptors/TIMESTAMP/query/
-  predicate metadata; rasterizer/ROP traffic, a shared GPU MMU/TLB hierarchy,
-  two-stage translation and cross-engine shootdown remain future work.
+  predicate metadata; **A4a/A1e** extends the same per-context Sv39 record
+  (or the opt-in shared GPU MMU/TLB hierarchy) to the DrawEngine/ROP graphics
+  memory path: rasterizer vertex/fragment/count, ROP fragment/colour/depth/
+  stencil/resolve/clear/query and primitive-assembler index/vertex/triangle/
+  TV/count buffers. The physical `ptEnable=0` / legacy `MMU_ENABLE=0` path is
+  the zero-latency reset default. Remaining: independent async DMA/copy
+  engine and scanout translation, two-stage translation, remote/device-TLB
+  shootdown and MCU device-IOMMU unification.
 
 ## 2. Block-by-block mapping and gaps
 
@@ -218,8 +224,9 @@ for scheduler/VM paths.
   at `0x1600..0x1630`. Physical contexts keep zero added latency. Evidence:
   `tests/cp/run_vm.sh`, `cp_vm_rtl`, legacy CP/preempt/MCU/smoke/L1/L2/random
   memory regressions. Remaining: dedicated queue engines (A1c), shared TLB
-  hierarchy/cross-engine shootdown, ATS/two-stage, DMA and raster/ROP
-  translation.
+  hierarchy/cross-engine shootdown, ATS/two-stage, DMA and scanout
+  translation; the rasterizer/ROP/primitive-assembler path is covered by the
+  A4a/A1e increment below.
 * **A1b — landed (additive packet-stream ring).** Each context has a framing
   mode bit (`CP_CTX_RING_MODE`, reset 0 = legacy ring) selecting Aurora's own
   type-3-style packet header (`type`/`count`/`opcode`) plus payload dwords.

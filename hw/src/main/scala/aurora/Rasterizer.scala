@@ -78,7 +78,10 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   val busy       = Output(Bool())
   val done       = Output(Bool())      // one-cycle pulse
   val fragCount  = Output(UInt(32.W))
-  val fault      = Output(UInt(8.W))   // 0 none, 1 overflow/cap, 2 bad config
+  val fault      = Output(UInt(8.W))   // 0 none, 1 overflow/cap, 2 bad config, 4 translation fault
+  /** Graphics translation fault from the top-level memory translator (0 none,
+    * 4 = Sv39 translation fault). Checked while busy in any wait state. */
+  val memFault   = Input(UInt(8.W))
   val dbgState   = Output(UInt(5.W))
   val dbgCurX    = Output(UInt(16.W))
   val dbgCurY    = Output(UInt(16.W))
@@ -122,6 +125,7 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "dbgMaxX"    -> dbgMaxX,
     "dbgMaxY"    -> dbgMaxY,
     "dbgPending" -> dbgPending,
+    "memFault"   -> memFault,
     "mem"        -> mem
   )
 }
@@ -1345,5 +1349,12 @@ class Rasterizer(c: AuroraConfig) extends Module {
       done := true.B
       state := sIdle
     }
+  }
+
+  // Graphics memory translation fault: stop without issuing any further
+  // memory traffic and report a precise translation fault (code 4).
+  when(busy && io.memFault =/= 0.U) {
+    fault := 4.U
+    state := sAbort
   }
 }

@@ -277,9 +277,10 @@ contexts executing the same `vecadd_mmu` kernel over private Sv39 trees
 service), remaps a leaf and verifies explicit flush-by-ASID visibility, faults
 a context's CU load and recovers it after repair+flush, and checks a
 `ptEnable=0` legacy physical context adds no shared translation requests.
-Measured evidence (this branch): shared_mmu 26 requests — hits=8, misses=18,
-walks=18, PWC hits=14, lines=40, shootdowns=5, invalidated=40, drain=20 total /
-16 max, faults=6 (CP=2, CU-data=3, CU-fetch=1); shared_mmu_rtl 4,769 cycles —
+Measured evidence (this branch): shared_mmu 29 requests — hits=9, misses=20,
+walks=20, PWC hits=20, lines=40, shootdowns=5, invalidated=40, drain=20 total /
+16 max, faults=7 (CP=2, CU-data=3, CU-fetch=1, Graphics=1; the added graphics
+phase also verifies a shared TLB hit and engine-2 attribution); shared_mmu_rtl 4,769 cycles —
 shared req=31, hits=25, misses=6, walks=6, PWC hits=8, lines=8, shootdowns=5,
 invalidated=37, drain=5/1, faults=1 (CU-data=1), vecadd outputs 32/32 for both
 contexts and recovered context, fault VA `0x40000000`/ASID 5/VMID 0x30/code 2.
@@ -288,8 +289,38 @@ The default build keeps `sharedMmu=false` and all checked-in cycle contracts
 CP unit 131 cycles, MMU differential 331/331). New CTest rows
 `shared_mmu_unit` and `shared_mmu_rtl` skip with exit 77 when their builds are
 absent. Remaining gaps: ATS/PRI and remote/device TLB invalidation, two-stage
-translation, DMA/copy-engine and rasterizer/ROP translation, MCU device-IOMMU
-unification, hardware A/D, and multi-outstanding walkers.
+translation, independent async DMA/copy-engine and scanout translation, MCU
+device-IOMMU unification, hardware A/D, and multi-outstanding walkers.
+Graphics rasterizer/ROP/primitive-assembler translation is landed in
+A4a/A1e below (including the shared-hierarchy graphics engine class).
+
+A4a/A1e evidence markers (graphics memory translation; concept in
+`docs/22-modern-gpu-architecture.md`, ABI in `docs/cp-abi.md` §9.12,
+integration in `docs/mmu-integration.md` §3.8): `tests/gfx_vm/run_gfx_vm.py`
+is the directed `GfxMemTranslator` Verilator bench (physical bypass,
+translated raster/ROP/assembler reads/writes, same-VA root isolation,
+remap+flush-by-ASID, invalid-PTE code-2 fault with exact VA/access/engine/
+context/tags and no physical write, clear/recovery, code-9 unsupported
+atomic attribute and code-6 bad-satp rejection, hit/miss/walk/walk-line/flush
+counters). `tests/run_gfxvm_sim.py` is the full-RTL default-simulator test:
+physical context 0 baseline, three translated contexts (plus context 0) with private roots mapping the same
+virtual ring/descriptor/vertex/fragment/colour/depth/count/query pages to
+private physical pages, automatic same-ASID shootdown, explicit leaf remap +
+`CP_VM_FLUSH_ASID` observing the new colour page with the old page untouched,
+rasterizer vertex-read (invalid PTE, code 2) and ROP colour-write (permission after the colour read, code 3) page faults (`0x5c` CP fault,
+`GFX_VM_LAST_FAULT_*` VA/code/write/engine/context/ASID/VMID, head preserved,
+no physical write, `GFX_VM_FAULT_CLEAR` + leaf repair + flush + `clearFault`
+recovery), and a raw legacy-host indexed `A` + `O` job whose translated
+assembler/raster/ROP index/vertex/triangle/TV/count/colour/depth/stencil
+outputs match the physical baseline byte-for-byte. The shared-hierarchy unit
+bench also exercises engine class 2 (graphics) TLB sharing and `faultGraphics`
+attribution. The default `ptEnable=0`/`MMU_ENABLE=0` path is a combinational
+pass-through; smoke/G3 graphics host contracts and the existing 1x/4x/8x
+graphics outputs are unchanged. Detailed measured results are in the A4a/A1e
+row of §9 below. Remaining gaps: independent async DMA/copy and scanout
+translation, two-stage/ATS/PRI, MCU IOMMU unification, host/ICD page-table
+submission API (raw RTL/ABI contract only), and the CU constant-bank path
+staying on `useMmu`/physical identity.
 
 A1b evidence markers (additive packet-stream ring; concept in
 `docs/22-modern-gpu-architecture.md` A1b, ABI in `docs/cp-abi.md` §2.1/§9.8,

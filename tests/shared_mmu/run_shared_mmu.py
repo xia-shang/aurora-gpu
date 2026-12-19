@@ -277,6 +277,12 @@ def build_scenario() -> Scenario:
     sc.req(1, VA_USER, sA8_55, None, 1, 8, lines=1,
            vmid=0x55, ctx=0, eng=1)
     sc.stats()  # snapshots[6]
+    # --- Phase G: graphics engine class (engine=2) shares TLB entries with
+    # the compute engines and gets its own fault attribution.
+    sc.req(2, VA_RO, sA8_55, PA_RO, vmid=0x55, ctx=3, eng=2)
+    sc.req(2, VA_RO, sA8_55, PA_RO, lines=0, vmid=0x55, ctx=3, eng=2)
+    sc.req(2, VA_UNMAPPED, sA8_55, None, 1, 2, vmid=0x55, ctx=3, eng=2)
+    sc.stats()  # snapshots[7]
     return sc
 
 
@@ -397,7 +403,7 @@ def main() -> int:
                  f"{ctxmsg} lines={got['lines']} expected {exp['lines']}")
 
     stats = parsed["stats"]
-    need(len(stats) == 7, f"expected 7 stat snapshots, got {len(stats)}")
+    need(len(stats) == 8, f"expected 8 stat snapshots, got {len(stats)}")
     # Phase A/B/C/D/E/F counter deltas.
     # snapshot 0: req 3, hit 1, miss 2, walks 2, pwc >=2, lines 4
     s0 = stats[0]
@@ -452,21 +458,30 @@ def main() -> int:
     need(s6["faultCUData"] == s5["faultCUData"] + 3, f"phase F CU data faults {s6}")
     need(s6["faultCUFetch"] == s5["faultCUFetch"] + 1, f"phase F CU fetch faults {s6}")
     need(s6["faults"] == s5["faults"] + 6, f"phase F total faults {s6}")
+    # Phase G: graphics engine share hit and fault attribution.
+    s7 = stats[7]
+    need(s7["requests"] == s6["requests"] + 3 and
+         s7["hits"] == s6["hits"] + 1 and
+         s7["faults"] == s6["faults"] + 1 and
+         s7["faultGraphics"] == s6["faultGraphics"] + 1,
+         f"phase G graphics counters {s7}")
     lf = parsed["lastfault"]
-    need(lf.get("valid") == 1 and lf.get("code") == 8 and
-         lf.get("addr") == VA_USER and lf.get("write") == 0 and
+    need(lf.get("valid") == 1 and lf.get("code") == 2 and
+         lf.get("addr") == VA_UNMAPPED and lf.get("write") == 0 and
          lf.get("exec") == 0 and lf.get("asid") == 8 and
-         lf.get("vmid") == 0x55 and lf.get("engine") == 1 and
-         lf.get("ctx") == 0, f"last fault attribution {lf}")
+         lf.get("vmid") == 0x55 and lf.get("engine") == 2 and
+         lf.get("ctx") == 3, f"graphics fault attribution {lf}")
 
     print("PASS shared_mmu: cross-engine share/hit, PWC reuse, ASID/VMID "
-          "isolation, flush-all/asid/vmid, concurrent drain, faults")
-    print(f"  requests={s6['requests']} hits={s6['hits']} misses={s6['misses']} "
-          f"walks={s6['walks']} pwcHits={s6['pwcHits']} lines={s6['walkLines']} "
-          f"faults={s6['faults']} shootdowns={s6['shootdowns']} "
-          f"invalidated={s6['invalidated']} drainCycles={s6['drainCycles']} "
-          f"maxDrain={s6['maxDrain']} faultCP={s6['faultCP']} "
-          f"faultCUData={s6['faultCUData']} faultCUFetch={s6['faultCUFetch']}")
+          "isolation, flush-all/asid/vmid, concurrent drain, faults, "
+          "graphics engine attribution")
+    print(f"  requests={s7['requests']} hits={s7['hits']} misses={s7['misses']} "
+          f"walks={s7['walks']} pwcHits={s7['pwcHits']} lines={s7['walkLines']} "
+          f"faults={s7['faults']} shootdowns={s7['shootdowns']} "
+          f"invalidated={s7['invalidated']} drainCycles={s7['drainCycles']} "
+          f"maxDrain={s7['maxDrain']} faultCP={s7['faultCP']} "
+          f"faultCUData={s7['faultCUData']} faultCUFetch={s7['faultCUFetch']} "
+          f"faultGraphics={s7['faultGraphics']}")
     return 0
 
 

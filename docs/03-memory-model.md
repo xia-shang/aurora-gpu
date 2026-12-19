@@ -115,7 +115,7 @@ is 48 bits; v1 translates 39.
 | `satp`-equivalent | Sv39 `satp`: MODE, 9-bit ASID (`satp[59:44]`) and root PPN (`MMU_SATP_LO/HI`) |
 | TLB | Per-CU 32 entries, **fully associative**, 4 KiB/2 MiB/1 GiB, tagged by ASID and global; caches `U`, `R/W/X`, `A/D` |
 | Page-walk cache | Target: shared 64 entries keyed by `(root, VPN[2:1])`; current RTL: per-CU 8-entry fully associative cache keyed by `(ASID, PTE PA)`, global PTEs match every ASID |
-| Shootdown | `MMU_FLUSH` clears every entry; `MMU_FLUSH_ASID` clears the non-global entries of one ASID (global entries stay). A1a adds `CP_VM_FLUSH`/`CP_VM_FLUSH_ASID` for the CP-VM unit and routes the legacy `MMU_FLUSH*` pulses to it too; the CP scheduler's ASID→satp shadow automatically pulses flush-by-ASID on a same-ASID root change. Flush epoch stops an in-flight walk refilling. **A1d** shared mode funnels all shootdowns (including `SH_MMU_FLUSH_ALL/ASID/VMID`) into the central service: new requests pause, the accepted request is drained, matching TLB/PWC entries are invalidated across CP and all CUs, and applied pulses flush CU L1I/fault state; counters expose shootdowns/invalidated/drain cycles. Still no remote/device TLB invalidation protocol |
+| Shootdown | `MMU_FLUSH` clears every entry; `MMU_FLUSH_ASID` clears the non-global entries of one ASID (global entries stay). A1a adds `CP_VM_FLUSH`/`CP_VM_FLUSH_ASID` for the CP-VM unit and routes the legacy `MMU_FLUSH*` pulses to it too; the CP scheduler's ASID→satp shadow automatically pulses flush-by-ASID on a same-ASID root change. Flush epoch stops an in-flight walk refilling. **A4a/A1e** routes the same flush controls to the graphics translator (and its own TLB/PWC) and adds `GFX_VM_FAULT_CLEAR`. **A1d** shared mode funnels all shootdowns (including `SH_MMU_FLUSH_ALL/ASID/VMID`) into the central service: new requests pause, the accepted request is drained, matching TLB/PWC entries are invalidated across CP, all CUs and graphics, and applied pulses flush CU L1I/fault state; counters expose shootdowns/invalidated/drain cycles. Still no remote/device TLB invalidation protocol |
 
 The walker checks `V`, `R/W/X`, privilege (`U`), `SUM`/`MXR`, and `A/D`;
 `W=1,R=0` is reserved. U-mode may only use U pages; S-mode may only execute S
@@ -164,8 +164,9 @@ and two 32-byte sector-valid bits per way (§3.5). It keeps the 512-bit
 fill entries with same-line merging and hit-under-miss. A store hit invalidates
 and sends the strobed write to the memory port; a store miss goes straight to
 the port. All device masters (CU L1 data/instruction, MMU page-walk ports, CP data,
-CP-VM page-walk `mmuMem`, MCU, rasterizer and ROP) are merged into one
-round-robin arbiter and then the
+CP-VM page-walk `mmuMem`, MCU, the graphics translator's walker `mmuMem`, and
+the rasterizer/ROP/assembler masters through `GfxMemTranslator`) are merged
+into one round-robin arbiter and then the
 shared `L2`; `io.mem2` is retained for interface compatibility but is tied off.
 The L2 is one shared **256 KiB, 4-way set-associative** array of 64-byte lines
 (1024 sets; `l2Ways=1/2/4` is a build-time choice). `AuroraConfig.l2Slices`

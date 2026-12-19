@@ -39,6 +39,12 @@ rings: each 64-byte line containing a packet header or payload is translated
 through the active context's page table when `ptEnable=1`, and a translation
 fault reports the ring packet fault `0x49` with the same detailed walker
 evidence. Physical packet rings and the legacy ring bypass the unit unchanged.
+**A4a/A1e (graphics memory translation)** extends the same per-context Sv39
+record and the optional shared hierarchy to the DrawEngine/ROP graphics memory
+path (§3.8): every rasterizer, ROP and primitive-assembler line request is
+translated when the active CP context has `ptEnable=1` (or when the legacy
+host graphics path opts in through `MMU_ENABLE=1`), while `ptEnable=0` remains
+a zero-latency combinational physical pass-through and the reset default.
 **G4.4c** adds integration-level contention evidence: a real `block=64`
 launch (two 32-lane warps) that translates fetch and data on both warps and
 writes 64 verified results, plus a sustained 128-round both-valid
@@ -81,10 +87,13 @@ The **G4.5 first increment** adds a per-PASID **device IOMMU** on the GPU MCU
 aperture (see §7). The MCU aperture was the first device DMA path to leave
 the physical-address world; **A1a** (§3.7) subsequently gives the command
 processor its own per-context Sv39 translation unit for ring/descriptor/
-`TIMESTAMP` traffic. The rasterizer/ROP and rasterizer/ROP/DMA-style engines
-remain physical. The standalone device-IOMMU differential passes 150/150
-requests, and the `--mcu-test` firmware boot self-test plus the host-side
-translated-aperture stages pass (see §7.6).
+`TIMESTAMP` traffic, and **A4a/A1e** (§3.8) covers the DrawEngine/ROP
+rasterizer, ROP and primitive-assembler memory path through the same
+per-context record (or the opt-in shared hierarchy). An independent async
+DMA/copy-engine master and scanout remain outside this increment. The
+standalone device-IOMMU differential passes 150/150 requests, and the
+`--mcu-test` firmware boot self-test plus the host-side translated-aperture
+stages pass (see §7.6).
 
 ## 1. Module and interface
 
@@ -404,7 +413,8 @@ wrapped in the `rr` width and could omit a requester, deadlocking the walker).
 | `LDS`/`STS` | no | per-CU shared SRAM, 15-bit offset |
 | `LDC` | no | constant bank base comes from the launch descriptor |
 | CP ring fetch, packet header/payload line fetch, descriptor read, `TIMESTAMP` write | yes (A1a/A1b) | per active context when `ptEnable=1`; walks on `cp.io.mmuMem` through the shared L2; `ptEnable=0` stays physical identity |
-| rasterizer / ROP memory traffic | no | still physical |
+| rasterizer vertex/fragment/count, ROP framebuffer/depth/stencil/resolve/clear/query, primitive-assembler index/vertex/triangle/TV/count | yes (A4a/A1e, §3.8) | per active CP context when `ptEnable=1`; legacy host graphics path uses `MMU_ENABLE`/`SATP` or stays physical at reset; all auxiliary graphics buffers share the same three-port translator; walks on `gfx.io.mmuMem` (or the shared hierarchy) |
+| independent async DMA/copy (outside the CP copy/fill command) / scanout / texture auxiliary state | no | outside this increment; copy/fill commands use the CP-VM path |
 
 When translation is disabled (`MMU_ENABLE=0`) or `useMmu=false`, instruction
 fetch keeps the original physical/identity path (`PA = zeroExtend(pc)`), so
@@ -541,12 +551,145 @@ payload line fetches (tested in `tests/cp/run_pkt.sh` and
 `tests/run_packet_sim.py`). No separate packet TLB exists; it shares `CpVMU`
 with legacy CP metadata traffic.
 
-**Remaining A1a-adjacent gaps:** no shared GPU MMU/TLB hierarchy across
-engines; no ATS/PRI or device-TLB shootdown; no two-stage translation; no
-DMA/copy-engine translation (rasterizer/ROP remain physical); no packet-stream
-ring mode (A1b) or dedicated queue engines (A1c); VMID is a software tag not
-yet consumed by the walker; and CU/CP TLB shootdown still requires software
-coordination after a PTE update under an unchanged root/ASID.
+**Remaining A1a-adjacent gaps at that increment (later closed by A1d/A4a):**
+no shared GPU MMU/TLB hierarchy across engines (A1d opt-in landed); no ATS/PRI
+or device-TLB shootdown; no two-stage translation; no DMA/copy-engine
+translation (rasterizer/ROP translation landed in A4a/A1e below); no
+packet-stream ring mode (A1b) or dedicated queue engines (A1c); VMID is a
+software tag not yet consumed by the walker in per-engine builds; and CU/CP
+TLB shootdown still requires software coordination after a PTE update under an
+unchanged root/ASID.
+
+### 3.8 Graphics memory translation (A4a/A1e)
+
+`GfxMemTranslator` (`hw/src/main/scala/aurora/GfxMemTranslator.scala`) is the
+single translation enforcement point for the DrawEngine/ROP graphics memory
+path. It sits in `AuroraTop` between the rasterizer, ROP and primitive
+assembler slave line ports (`in(0)=rasterizer`, `in(1)=ROP`,
+`in(2)=primitive assembler`) and the arbiter's three graphics master slots:
+
+- **Physical reset/default path.** With `enable=0` every slave port is a
+  combinational pass-through to its physical master port. No state, counter,
+  walker master or latency is added, so the legacy graphics cycle/behaviour
+  contracts and the default `ptEnable=0` context are unchanged.
+- **Per-context opt-in.** With the CP ring path active, `enable`, `satp`,
+  `vmid`, `context` and `engine` come from the executing context's existing
+  `CP_CTX_PT_ENABLE/SATP_LO/SATP_HI/VMID` record (the same record used by the
+  CP-VM unit and CU MMUs), with `context = CP_CTX_ACTIVE`. Mixed rings work:
+  a physical context keeps bypass while a translated context translates.
+  With the legacy host graphics path (`CP_ENABLE=0` all contexts) the existing
+  global `MMU_ENABLE`/`SATP_LO/HI`/`SH_MMU_VMID` window opts in (reset
+  `MMU_ENABLE=0` remains physical). The translator is always elaborated in
+  the default build, independent of `useMmu`, and does not change the CU
+  translation configuration.
+- **Coverage.** Every line request on those three ports is translated:
+  rasterizer vertex fetch, fragment writes and fragment-count store; ROP
+  fragment reads, colour/depth/stencil reads and writes, MRT/resolve/clear,
+  early-Z compaction/count, occlusion-query read-modify-write and all
+  auxiliary base addresses; primitive-assembler index fetch, vertex-record
+  fetch, triangle/transformed-vertex writes and primitive-count store. There
+  is no untranslated auxiliary graphics buffer outside this enforcement
+  point. The CP's `QUERY_BEGIN` zeroing stores the **logical** query address
+  in `queryAddr` so both CP and ROP translate it consistently.
+- **Privilege/permissions.** Graphics requests are supervisor data accesses
+  (`user=0`, `exec=0`, `SUM=1`, `MXR=0`) using the same Sv39 TLB/PWC/walker,
+  `G`/ASID/VMID/global tags, A/D fault-and-software-manage policy and
+  superpage rules as §1–§2. One translator request is outstanding at a time,
+  accepted round-robin across the three ports; a translation hit/miss follows
+  the same walker latency rules as the CP-VM unit. `enable=1` with
+  `satp.MODE=0` is bare/bypass through the Sv39 unit; any other non-Sv39
+  mode faults code 6.
+- **Flush policy.** The same shootdown sources as the CP/CU path feed the
+  graphics TLB: `CP_VM_FLUSH`/`CP_VM_FLUSH_ASID`, legacy
+  `MMU_FLUSH`/`MMU_FLUSH_ASID`, `SH_MMU_FLUSH_ALL/ASID/VMID` in shared builds,
+  and the CP's automatic same-ASID root-change flush. The per-context ASID
+  shadow therefore isolates two contexts using the same VA with different
+  roots; an explicit flush is required after a PTE update under an unchanged
+  root/ASID. `flush`/`flushAsid` propagate the walker epoch rule so an
+  in-flight walk cannot refill a stale entry.
+- **Fault containment and evidence.** A translation fault suppresses the
+  physical request and pulses the owning block's `memFault` input; the block
+  stops with its translation-fault code 4 and `DrawEngine` maps it to CP
+  fault `0x5c` (`CpFault.GfxVm`), leaving the context head unadvanced. The
+  sticky first fault is latched in the `GFX_VM_*` host window
+  (`0x1e60..0x1e97`):
+
+  | Offset | Name | Access | Meaning |
+  |---|---|---|---|
+  | `0x1e60` | `GFX_VM_REQUESTS` | RO | graphics line requests accepted for translation (`enable=1` only) |
+  | `0x1e64` | `GFX_VM_TLB_HITS` | RO | graphics TLB hits |
+  | `0x1e68` | `GFX_VM_TLB_MISSES` | RO | graphics TLB misses that entered the walker |
+  | `0x1e6c` | `GFX_VM_WALKS` | RO | graphics page-walk sequences started |
+  | `0x1e70` | `GFX_VM_WALK_LINES` | RO | graphics PTE line reads (`mmuMem` / shared walker) |
+  | `0x1e74` | `GFX_VM_FAULTS` | RO | graphics translation faults delivered |
+  | `0x1e78` | `GFX_VM_FLUSH_ASID_COUNT` | RO | graphics flush-by-ASID pulses |
+  | `0x1e7c` | `GFX_VM_FLUSH_ALL_COUNT` | RO | graphics flush-all pulses |
+  | `0x1e80` | `GFX_VM_LAST_FAULT_CODE` | RO | bit8 valid, `[7:0]` detailed walker code (0..8) or 9 = unsupported graphics attribute, bit9 write, `[11:10]` engine (0 rasterizer, 1 ROP, 2 assembler), `[19:12]` CP context |
+  | `0x1e84` | `GFX_VM_LAST_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
+  | `0x1e88` | `GFX_VM_LAST_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
+  | `0x1e8c` | `GFX_VM_LAST_FAULT_TAGS` | RO | `[8:0]` ASID, `[16:9]` VMID, `[21:17]` context, `[23:22]` engine |
+  | `0x1e90` | `GFX_VM_FAULT_CLEAR` | W1P | bit0: clear sticky `valid` (code/address/tags retained for post-mortem) |
+  | `0x1e94` | `GFX_VM_SHARED_FAULT_COUNT` | RO | shared-hierarchy graphics fault count (0 in per-engine builds) |
+
+  `GFX_VM_FAULT_CLEAR` (or a flush-all pulse) clears `valid` while retaining
+  the post-mortem fields; recovery is repair the PTE, pulse
+  `CP_VM_FLUSH_ASID`/`MMU_FLUSH_ASID` (or the shared flush), clear the CP
+  fault and retry. The physical pixel/fragment output is not modified on a
+  fault (the blocked write never reaches memory).
+- **Shared GPU MMU (`sharedMmu=true`).** In the opt-in shared build the
+  translator has no private MMU; it sends `SharedMmuReq` with
+  `engine=2 (Graphics)`, the active context's satp/vmid/context, to an extra
+  `SharedMmu` client port, and its `GFX_VM_*` TLB/walk counters come from that
+  port. Graphics entries share the central 64-entry TLB/16-entry PWC with CP
+  and CUs, are invalidated by the same drain-and-broadcast shootdowns, and
+  shared fault attribution includes `faultGraphics` (and the `GFX_VM_*`
+  evidence record). Per-engine builds keep the private `GfxVMU` instance.
+- **Loud rejection / unsupported combinations.** Sv39 translation is
+  line-oriented (64-byte request granularity); there is no 128-bit graphics
+  translation attribute, vector-memory attribute or second-stage attribute in
+  this contract. An `atomic` sideband on a graphics line request is rejected
+  loudly with translator code 9 and no physical request, reserved PTE bits
+  fault code 4, noncanonical 40-bit VAs fault code 1, and unsupported `satp`
+  MODE faults code 6. The CU constant bank (`LDC`) and kernel code/data use
+  the CU MMU path (`useMmu=true`) or remain physical in the default build;
+  they are not silently treated as translated graphics buffers. Graphics
+  request line granularity also means no partial-width/per-lane attributes
+  are accepted.
+- **Physical-visibility boundary.** Graphics translation changes only the
+  physical address used by the rasterizer/ROP/assembler line ports; L2
+  coherence/host-write ordering, the ROP/Rasterizer output data layout, the
+  1x/4x/8x MSAA fields and all existing graphics pipeline outputs are
+  unchanged.
+
+**Evidence (measured on `feature/ropmmu`):**
+`tests/gfx_vm/run_gfx_vm.py` is the directed translator bench PASS in 23.97 s
+(`cycles=185 requests=9 hits=1 misses=6 walks=6 lines=16 faults=3
+flushAsid=4 flushAll=3 walkerLines=16`: bypass, translated
+raster/ROP/assembler reads/writes, same-VA root isolation, leaf remap +
+flush-by-ASID, code-2 invalid-PTE fault/no physical write/clear/repair
+recovery, code-9 unsupported atomic attribute and code-6 bad-satp rejection).
+`tests/run_gfxvm_sim.py` is the full-RTL default-simulator test PASS in
+228.75 s: physical context 0 baseline (`ptEnable=0`), three translated
+contexts with private roots mapping the same VAs to private physical pages,
+automatic same-ASID shootdown, explicit leaf remap + flush, rasterizer
+vertex-read invalid-PTE fault (code 2, `vfault_info=0x2102`) and ROP
+colour-write permission fault after the colour-line read (code 3, write=1,
+`wfault_info=0x2703`) with exact `GFX_VM_*` VA/access/context/ASID/VMID/
+engine evidence, head preservation, no physical output mutation,
+`GFX_VM_FAULT_CLEAR` + PTE repair + flush + `clearFault` recovery, and a raw
+legacy-host indexed assembler/raster/ROP index/vertex/triangle/TV/count/
+colour/depth/stencil job byte-identical to the physical baseline
+(`raw_gfx_req=586`, `phys_frags=8 query=8`, `c1_gfx_req=78 walk=6 lines=8`).
+`tests/shared_mmu/run_shared_mmu.py` PASS in 29.66 s covers the shared
+hierarchy graphics engine class: 29 requests, hits=9, misses=20, walks=20,
+PWC hits=20, walk lines=40, faults=7 (CP=2, CU data=3, CU fetch=1,
+graphics=1), with a graphics TLB hit from a compute-filled entry and a
+graphics-attributed fault (`faultGraphics=1`). A context reset/clear while a
+CP-VM or shared-MMU translation request is in flight now drains the orphan
+response instead of wedging the single-response unit. Default physical
+contracts and the ROP 1x/4x/8x unit bench remain green (smoke 1,018 / 6,138 /
+3,066 cycles; G3 `g3_dual_mem` 297 grid cycles / `max_pending=2`; ROP
+120/120 directed + 100/100 random).
 
 ## 4. SoC firmware test (`SOC_MMU`)
 
@@ -647,9 +790,14 @@ leaf and the two G4.4c two-warp leaves.
   context to reprogram its record. Full save and restore of CU/RF/shared/
   scoreboard state is not implemented.
 - CP ring/descriptor/`TIMESTAMP` translation is implemented with a per-CP
-  TLB/PWC; it is not yet a shared GPU MMU/TLB hierarchy. There is no ATS/PRI,
-  remote/device shootdown, two-stage translation, DMA/copy-engine translation
-  or packet-stream mode yet, and rasterizer/ROP traffic remains physical.
+  TLB/PWC; it is not yet a shared GPU MMU/TLB hierarchy in the default build
+  (A1d is opt-in). Rasterizer/ROP and primitive-assembler graphics traffic is
+  translated per active context or by the legacy host `MMU_*` opt-in (§3.8),
+  but there is still no ATS/PRI, remote/device shootdown, two-stage
+  translation, independent async DMA/copy-engine master or scanout
+  translation. The CU constant bank/kernel code path is covered only by the
+  existing CU MMU (`useMmu=true`); in the default build graphics buffers can
+  be translated while VS/FS code and constants remain physical identity.
 - 64-bit global loads/stores (`LDG.64`, `STG.64`) are not implemented in the
   LSU, so they are not translated.
 - Global `ATOM`/`RED` now issue the MMU request with `write=1` (an RMW needs
@@ -689,6 +837,8 @@ python3 tests/mmu/run_mmu.py --rebuild  # force RTL + Verilator rebuild
 PYTHONPATH=sw:tests python3 -m unittest tests.test_mmu_model tests.test_soc_mmu_layout
 PYTHONPATH=sw python3 -m unittest discover -s tests
 scripts/build_sim.sh
+python3 tests/gfx_vm/run_gfx_vm.py
+python3 tests/run_gfxvm_sim.py --sim build/obj_dir/aurora_sim
 python3 tests/run_smoke_sim.py
 python3 tests/run_g3_sim.py
 python3 tests/run_l2_sim.py
@@ -724,12 +874,13 @@ the bypass path is behaviourally unchanged.
 ## 7. Device IOMMU (G4.5 first increment)
 
 Status: **RTL-verified on the GPU MCU aperture.** The CU MMU v2 in §1–§5
-translates SIMT global loads/stores, but every other GPU master (the MCU
-aperture, the CP, the rasterizer/ROP and any future copy engine) still DMAed
-with physical addresses. This increment puts a small per-PASID device IOMMU in
+translates SIMT global loads/stores; A1a (§3.7) adds CP per-context Sv39
+translation and A4a/A1e (§3.8) extends translation to the DrawEngine/ROP
+graphics memory path. This increment puts a small per-PASID device IOMMU in
 front of the MCU aperture and reuses the same walker/TLB instead of writing a
-second Sv39 implementation. The CP, rasterizer/ROP and any future DMA engine
-are **not** translated yet; they are the remaining G4.5 integration.
+second Sv39 implementation. An independent async DMA/copy engine and scanout
+remain physical today; the MCU device IOMMU is not yet unified with the
+graphics/CP/CU translation path.
 
 ### 7.1 Module and interface
 
@@ -908,9 +1059,10 @@ Not claimed (remaining G4.5 / G4):
 
 - **The device IOMMU remains MCU-only.** A1a translates CP ring/descriptor/
   `TIMESTAMP` traffic through the CP-side `CpVMU` unit and the per-context
-  `satp`/VMID record (§3.7), not through this PASID-table block. The
-  rasterizer/ROP and any future DMA/copy engines remain physical; a future
-  shared system MMU would unify these paths.
+  `satp`/VMID record (§3.7), and A4a/A1e translates the DrawEngine/ROP
+  rasterizer/ROP/assembler traffic through `GfxMemTranslator` (§3.8), not
+  through this PASID-table block. A future DMA/copy engine, scanout and a
+  unified shared system MMU would unify these paths.
 - **No two-stage translation**, no stage-2 IPA→PA, no nested page tables, no
   ATS/PRI, no device-TLB invalidation protocol and no PASID capability
   discovery; no 48-bit IOVA/PA.
@@ -1068,32 +1220,43 @@ fault-class counters distinguish CP, CU data and CU fetch.
 ### 8.4 Verification evidence and honest limits
 
 - Directed `tests/shared_mmu/run_shared_mmu.py` (3 ports: CP, CU0, CU1)
-  passes 26 requests: CP fill/CU hit sharing, PWC reuse across engines
+  passes 29 requests: CP fill/CU hit sharing, PWC reuse across engines
   (2 upper-level hits, 1 line read), same-VA ASID/VMID isolation, global
   survival and flush-all, flush-by-ASID/flush-by-VMID invalidation counting,
   concurrent drain/root-change (drain 20 total, max 16 cycles on the fixed
-  test memory), and CP/CU-data/CU-fetch fault attribution.
+  test memory), CP/CU-data/CU-fetch fault attribution, and the graphics
+  engine class (engine 2) sharing a compute-filled TLB entry plus its own
+  graphics-attributed fault (`faultGraphics=1`, hits=9, misses=20, walks=20,
+  PWC hits=20, walk lines=40, faults=7).
 - Full `shared_mmu_rtl` (`tests/run_shared_mmu_sim.py`) passes on
   `build/obj_dir_shared/aurora_sim`: two contexts execute the same
   `vecadd_mmu` kernel through private Sv39 trees (CP ring/descriptor/
   TIMESTAMP and CU fetch/load/store all through `SharedMmu`), a leaf remap plus
   explicit `SH_MMU_FLUSH_ASID` is observed by the next run, a CU data fault is
   isolated and recovered after repair+flush, and a `ptEnable=0` legacy context
-  adds zero shared requests. Evidence summary: shared req=31, hits=25, misses=6,
-  walks=6, PWC hits=8, walk lines=8, shootdowns=5, invalidated=37, drain=5/1,
-  faults=1 (CU data=1).
+  adds zero shared requests. Evidence summary (last full shared-build run
+  before the graphics client port was added; this slice reran the directed
+  unit bench but not a second full Verilator build): shared req=31, hits=25,
+  misses=6, walks=6, PWC hits=8, walk lines=8, shootdowns=5, invalidated=37,
+  drain=5/1, faults=1 (CU data=1).
 - Existing MMU differential (`tests/mmu/run_mmu.py` 331/331), CP benches,
   `cp_vm_rtl`, `packet_ring_rtl`, `preempt_rtl`, `a1c_engines_rtl`, smoke/G3/
   L1/L1I/L2/random memory stay green on the default build with the checked-in
   cycle counts unchanged (vecadd 1,018, saxpy 6,138, shared_reduce 3,066,
-  g3_dual_mem 297 / max_pending 2, physical CP 131 cycles).
+  g3_dual_mem 297 / max_pending 2, physical CP 131 cycles). A4a/A1e adds
+  `gfx_vm_unit` (directed translator bench) and `gfxvm_rtl` (full-RTL graphics
+  translation), plus the graphics-attribution phase in `shared_mmu_unit`.
 
 **Remaining gaps (not claimed):** ATS/PRI and remote/device TLB invalidation
 (no device TLB protocol); two-stage (first-level + second-level) translation
-or nested page tables; DMA/copy-engine and rasterizer/ROP translation; unified
-MCU `DeviceIommu`/PASID table with this shared hierarchy (the MCU aperture
-keeps its private IOTLB); hardware A/D updates; per-dispatch PASID/VMID fields
-(the CP applies per-context records at command boundaries); hardware-protected
-per-user page-table roots; and a true multi-walker/multi-outstanding shared
-hierarchy (the service is one bounded single-outstanding walker with
-round-robin clients).
+or nested page tables; independent async DMA/copy-engine and scanout
+translation; unified MCU `DeviceIommu`/PASID table with this shared hierarchy
+(the MCU aperture keeps its private IOTLB); hardware A/D updates;
+per-dispatch PASID/VMID fields (the CP applies per-context records at command
+boundaries); hardware-protected per-user page-table roots; and a true
+multi-walker/multi-outstanding shared hierarchy (the service is one bounded
+single-outstanding walker with round-robin clients). The graphics path is no
+longer in this list: `GfxMemTranslator` covers the rasterizer, ROP and
+primitive-assembler line ports, and graphics requests use the shared
+hierarchy port in `sharedMmu=true` builds (with graphics fault attribution
+and the `GFX_VM_*` record).
