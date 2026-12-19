@@ -254,6 +254,23 @@ static constexpr uint16_t REG_A2D_CQ_LAST_FAULT = 0x1974;
 static constexpr uint16_t REG_A2D_CQ_LAST_RECORD = 0x1978;
 static constexpr uint16_t REG_A2D_RESERVED_1 = 0x197c;
 static constexpr uint16_t REG_A2D_END = 0x1980;
+// G4.2f L2 cache-policy hints and ECC scrub-on-read window (0x1980..0x19af).
+static constexpr uint16_t REG_L2_POLICY_BASE = 0x1980;
+static constexpr uint16_t REG_L2_POLICY_CTL = 0x1980;
+static constexpr uint16_t REG_L2_POLICY_STATUS = 0x1984;
+static constexpr uint16_t REG_L2_POLICY_FAULTS = 0x1988;
+static constexpr uint16_t REG_L2_POLICY_LAST = 0x198c;
+static constexpr uint16_t REG_L2_POLICY_BYPASS_FILLS = 0x1990;
+static constexpr uint16_t REG_L2_POLICY_EVICT_FIRST = 0x1994;
+static constexpr uint16_t REG_L2_POLICY_END = 0x1998;
+static constexpr uint16_t REG_L2_SCRUB_BASE = 0x1998;
+static constexpr uint16_t REG_L2_SCRUB_CTL = 0x1998;
+static constexpr uint16_t REG_L2_SCRUB_STATUS = 0x199c;
+static constexpr uint16_t REG_L2_SCRUB_SCHEDULED = 0x19a0;
+static constexpr uint16_t REG_L2_SCRUB_COMPLETED = 0x19a4;
+static constexpr uint16_t REG_L2_SCRUB_ARRAY_REPAIRS = 0x19a8;
+static constexpr uint16_t REG_L2_SCRUB_FAULTS = 0x19ac;
+static constexpr uint16_t REG_L2_SCRUB_END = 0x19b0;
 // A2e hardware completion-queue window (0x1a00..0x1a7f).
 static constexpr uint16_t REG_HWCQ_BASE = 0x1a00;
 static constexpr uint16_t REG_HWCQ_CTL = 0x1a00;

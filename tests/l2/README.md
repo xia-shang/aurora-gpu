@@ -28,6 +28,22 @@ The bench checks:
   write, flush/atomic writeback expands a dirty compressed sector, and an
   injected fault aimed at a compressed sector is not decoded (no phantom
   correction or fault) while the decompressed sector still corrects.
+* G4.2f ECC scrub-on-read (`--scrub` / `--scrub-random`): single-bit injection
+  is corrected, raw-sector codewords are repaired in the array and a bounded
+  full-line scrub writeback is queued in memory-FIFO order; a stored fault
+  repeats correction while scrub is disabled and stops repeating after scrub;
+  dirty+corrected lines write back all 64 bytes and leave flush clean;
+  concurrent writes, atomics and evictions preserve order/coherence and no
+  stale data; double-bit errors still drop the line, raise the sticky fault
+  and schedule no scrub; an injected scrub fault latches sticky evidence
+  without false completion; a 24-round seeded random mix injects 1-bit/2-bit
+  faults across words/sectors with periodic rewrites/flush/refills.
+* G4.2f cache-policy hints (`--policy`): no-allocate/write-through keeps
+  repeated reads as bypass fills (no MSHR allocation, hits or evictions) while
+  a resident line still hits; streaming/evict-first makes a touched line the
+  next 4-way victim where default LRU keeps it (measurable extra miss).
+  Host MMIO validation/rejection of unsupported values and reserved bits is
+  checked by `tests/run_l2_policy_sim.py` (`tests/l2/policy_host.script`).
 * G4.2c hashed slices: with `AURORA_L2_SLICES=2`, two lines in the same local
   set but different slices are independent, a writeback/flush in one slice
   leaves the other intact, requests reach both slices, and the per-slice
@@ -59,12 +75,19 @@ AURORA_L2_PIPE=1 AURORA_L2_SLICES=8 AURORA_L2_BANKED=1 AURORA_L2_QOS=1 \
 AURORA_L2_PIPE=1 AURORA_L2_SLICES=16 tests/l2/run.sh --random
 SKIP_RTL=1 tests/l2/run.sh --a3b         # run A3b phases on an existing build
 SKIP_RTL=1 tests/l2/run.sh --random      # add randomized reference-model phase
+tests/l2/run.sh --policy --scrub --scrub-random   # G4.2f policy + scrub tests
+SKIP_RTL=1 tests/l2/run.sh --policy --scrub --scrub-random  # reuse existing build
 ```
 
 `--a3b` / `AURORA_L2_PIPE=1` runs the ordered same-line/atomic, burst,
 out-of-order and QoS/banked phases; `--random` runs the 32-round randomized
-read/write/atomic reference-model phase. Both are off by default so the
+read/write/atomic reference-model phase. All three are off by default so the
 checked-in serial 1-slice cycle evidence (1,064 cycles) stays unchanged.
+`--policy` adds the cache-policy data-path phases, `--scrub` enables scrubbing
+and runs the directed ECC scrub phases, and `--scrub-random` adds the seeded
+random 1-bit/2-bit injection phase; the default `l2_unit_rtl` row keeps scrub
+disabled/legacy timing, while the host reset default enables scrub and the
+`l2_scrub_policy_rtl` row runs the extended suite (202 checks, 2,123 cycles).
 
 `run.sh` also compiles the L2 set-state macro model
 `hw/rtl/l2_state_array.sv` (see `docs/20-block-elaboration.md` §4.3). The
@@ -72,12 +95,16 @@ G4.2b data array stores a 39-bit SECDED codeword per 32-bit word; the set-state
 macro carries the per-sector compression tag. A sliced build instantiates one
 macro per slice.
 
-Last run (after the scale-out increment): default serial 1-slice 119/119
-checks in 1,064 cycles (unchanged); serial 16 slices 127/127 checks in 643
-cycles (base) / 1,618 with `--random`; pipelined depth-4 banked+QoS on
-1/2/4/8/16 slices 139/156 checks and 2,610/2,302/1,937/1,746/1,664 cycles with
-`--random`; row-locality A/B round-robin vs scheduler 76/35, 53/25, 50/22 and
-48/21 cycles for 2/4/8/16 slices (1 KiB row penalty 16). 1-slice summary:
+Last run (after G4.2f): default serial 1-slice 120/120 checks in 1,064 cycles
+(unchanged, plus one new clear-counter check); `--policy --scrub
+--scrub-random` 202/202 checks in 2,123 cycles (`policy_ef=13 policy_bypass=2
+scrub_sched=22 scrub_done=21 scrub_rep=22 scrub_fault=1`, default LRU reread
+hit vs evict-first miss, 24 random ECC rounds). Prior scale-out baselines:
+serial 16 slices 127/127 checks in 643 cycles (base) / 1,618 with `--random`;
+pipelined depth-4 banked+QoS on 1/2/4/8/16 slices 139/156 checks and
+2,610/2,302/1,937/1,746/1,664 cycles with `--random`; row-locality A/B
+round-robin vs scheduler 76/35, 53/25, 50/22 and 48/21 cycles for 2/4/8/16
+slices (1 KiB row penalty 16). 1-slice baseline summary:
 
 ```text
 l2-tb summary: cycles=1064 reads=40 hits=13 misses=27 wb=7 mshr_alloc=26

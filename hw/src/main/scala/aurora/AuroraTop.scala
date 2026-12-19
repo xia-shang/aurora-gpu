@@ -162,6 +162,18 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l2EccInjectBit = RegInit(0.U(9.W))
   val l2EccInjectAddr = RegInit(0.U(c.addrBits.W))
   val l2EccClearFault = WireDefault(false.B)
+  // G4.2f cache-policy hint register (validated host write) and ECC scrub
+  // controls. Scrub-on-read and the default policy are reset defaults; the
+  // invalid-policy path is a sticky fault + counter + last raw value.
+  val l2Policy = RegInit(0.U(2.W))
+  val l2PolicyFault = RegInit(false.B)
+  val l2PolicyFaults = RegInit(0.U(32.W))
+  val l2PolicyLast = RegInit(0.U(32.W))
+  val l2ScrubEnable = RegInit(true.B)
+  val l2ScrubFaultInject = RegInit(false.B)
+  val l2ScrubCtlFault = RegInit(false.B)
+  val l2ScrubCtlFaults = RegInit(0.U(32.W))
+  val l2ScrubClearFault = WireDefault(false.B)
   // Same block-elaboration contract for the L2 (see mcu above and
   // docs/20-block-elaboration.md). The separately generated `L2.sv` supplies
   // the real cache in the default flow.
@@ -191,6 +203,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     m.io.eccInject.bit := l2EccInjectBit
     m.io.eccClearFault := l2EccClearFault
     m.io.qosEnable := l2QosEnable
+    m.io.policy := l2Policy
+    m.io.scrubEnable := l2ScrubEnable
+    m.io.scrubFaultInject := l2ScrubFaultInject
+    m.io.scrubClearFault := l2ScrubClearFault
 
     io.mem.req.valid := Mux(l2En, m.io.mem.req.valid, arb.io.out.req.valid)
     io.mem.req.bits := Mux(l2En, m.io.mem.req.bits, arb.io.out.req.bits)
@@ -1533,6 +1549,37 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.L2_QOS_CTL.U(16.W)) {
         when(c.useL2.B) { l2QosEnable := io.host.wdata(0) }
       }
+      is(HostRegs.L2_POLICY_CTL.U(16.W)) {
+        when(c.useL2.B) {
+          val reqPolicy = io.host.wdata(1, 0)
+          val reserved = io.host.wdata(31, 3).orR
+          when(!reserved && reqPolicy =/= 3.U) {
+            l2Policy := reqPolicy
+            when(io.host.wdata(2)) { l2PolicyFault := false.B }
+          }.otherwise {
+            // Unsupported encoding/reserved bits: reject loudly (keep the
+            // previous policy) with sticky fault, count and raw-value evidence.
+            l2PolicyFault := true.B
+            l2PolicyFaults := l2PolicyFaults + 1.U
+            l2PolicyLast := io.host.wdata
+          }
+        }
+      }
+      is(HostRegs.L2_SCRUB_CTL.U(16.W)) {
+        when(c.useL2.B) {
+          when(!io.host.wdata(31, 3).orR) {
+            l2ScrubEnable := io.host.wdata(0)
+            l2ScrubFaultInject := io.host.wdata(2)
+            when(io.host.wdata(1)) {
+              l2ScrubClearFault := true.B
+              l2ScrubCtlFault := false.B
+            }
+          }.otherwise {
+            l2ScrubCtlFault := true.B
+            l2ScrubCtlFaults := l2ScrubCtlFaults + 1.U
+          }
+        }
+      }
       is(HostRegs.SCRATCH0.U(16.W)) { scratch(0) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 4).U(16.W)) { scratch(1) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 8).U(16.W)) { scratch(2) := io.host.wdata }
@@ -2203,6 +2250,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l2PipeInGlobal = c.useL2.B &&
     io.host.addr >= HostRegs.L2_PIPE_BASE.U &&
     io.host.addr < HostRegs.L2_PIPE_END.U
+  val l2PolicyInGlobal = c.useL2.B &&
+    io.host.addr >= HostRegs.L2_POLICY_BASE.U &&
+    io.host.addr < HostRegs.L2_POLICY_END.U
+  val l2ScrubInGlobal = c.useL2.B &&
+    io.host.addr >= HostRegs.L2_SCRUB_BASE.U &&
+    io.host.addr < HostRegs.L2_SCRUB_END.U
   // G4.3 GPU-scope fence counters. The 0x02c0..0x02ff range is the MCU
   // aperture, so these live after the precise-fault evidence window.
   val gpuFenceInGlobal = io.host.addr >= HostRegs.GPU_FENCE_OPS.U &&
@@ -2394,6 +2447,29 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         is(0xdc.U) { l2Rdata := s.depthStalls }
       }
     }
+    when(l2PolicyInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0x80.U) { l2Rdata := Cat(0.U(30.W), l2Policy) }
+        is(0x84.U) { l2Rdata := Cat(0.U(29.W), l2PolicyFault, l2Policy) }
+        is(0x88.U) { l2Rdata := l2PolicyFaults }
+        is(0x8c.U) { l2Rdata := l2PolicyLast }
+        is(0x90.U) { l2Rdata := s.policyBypass }
+        is(0x94.U) { l2Rdata := s.policyEvictFirst }
+      }
+    }
+    when(l2ScrubInGlobal) {
+      val scrubFaultAny = s.eccScrubFault(0) || l2ScrubCtlFault
+      switch(io.host.addr(7, 0)) {
+        is(0x98.U) { l2Rdata := Cat(0.U(29.W), l2ScrubFaultInject,
+          0.U(1.W), l2ScrubEnable) }
+        is(0x9c.U) { l2Rdata := Cat(0.U(29.W), scrubFaultAny,
+          s.eccScrubPending =/= 0.U, l2ScrubEnable) }
+        is(0xa0.U) { l2Rdata := s.eccScrubsScheduled }
+        is(0xa4.U) { l2Rdata := s.eccScrubsCompleted }
+        is(0xa8.U) { l2Rdata := s.eccScrubArrayRepairs }
+        is(0xac.U) { l2Rdata := s.eccScrubFaults + l2ScrubCtlFaults }
+      }
+    }
   }
   io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
     Mux(perfInGlobal || perfInCu, perfRdata,
@@ -2402,7 +2478,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
           Mux(l1iInGlobal, l1iRdata,
             Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
               l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
-              l2QosInGlobal || l2PipeInGlobal,
+              l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
+              l2ScrubInGlobal,
               l2Rdata, hostRdata))))))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The

@@ -1,0 +1,53 @@
+# G4.2f host MMIO policy/scrub validation check (run by
+# tests/run_l2_policy_sim.py against aurora_sim). Every rejected write must
+# keep the previous setting and latch sticky fault + count + last raw value.
+E
+# Reset defaults: policy 0, scrub enabled, all fault/counter fields zero.
+RG 0x1980
+RG 0x1984
+RG 0x1998
+RG 0x199c
+# Valid streaming/evict-first hint = 1.
+W 0x1980 1
+RG 0x1980
+RG 0x1984
+# Unsupported value 3 is rejected loudly (policy stays 1).
+W 0x1980 3
+RG 0x1980
+RG 0x1984
+RG 0x1988
+RG 0x198c
+# Reserved high bits are rejected loudly too.
+W 0x1980 0xfffffff8
+RG 0x1984
+RG 0x1988
+RG 0x198c
+# Valid no-allocate/write-through = 2 is accepted; sticky fault remains
+# until bit2 clear is written.
+W 0x1980 2
+RG 0x1980
+RG 0x1984
+# Clear fault + policy 0 (bit2 W1P).
+W 0x1980 4
+RG 0x1980
+RG 0x1984
+# Scrub control: disable (bit0=0), then reject reserved bits.
+W 0x1998 0
+RG 0x1998
+RG 0x199c
+W 0x1998 0xfffffff8
+RG 0x1998
+RG 0x199c
+RG 0x19ac
+# Valid enable + clear fault (bits 0 and 1).
+W 0x1998 3
+RG 0x1998
+RG 0x199c
+# Enable + arm scrub-fault injection on the next scrub (bit2).
+W 0x1998 5
+RG 0x1998
+RG 0x199c
+# Back to enabled, no injection, clear sticky fault.
+W 0x1998 3
+RG 0x1998
+RG 0x199c

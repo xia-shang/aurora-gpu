@@ -1122,6 +1122,35 @@ Directed evidence lives in the CP bench (`tests/cp/run_copy.sh`), full-RTL
 `tests/test_copy_engine.py`; exact measured cycles are recorded in
 [`06-verification.md`](06-verification.md).
 
+### 3.17 G4.2f L2 cache-policy hints and ECC scrub-on-read window (`0x1980..0x19af`)
+
+This 24-register window sits directly after A2d (`0x1980`) and before the A2e
+completion-queue window (`0x1a00`), disjoint from every earlier L2/CP/MCU/L1
+window (checked by `tests/test_host_regs.py`). `L2_POLICY_CTL` (`0x1980`,
+RW) bits `[1:0]` select the bounded global policy: `0` default (unchanged
+write-back/allocate-on-read), `1` streaming/evict-first, `2`
+no-allocate/write-through; bit2 is W1P clear sticky fault; value `3`, reserved
+bits and any bit above bit2 are rejected loudly without changing the applied
+policy and latch `L2_POLICY_STATUS.bit2`, increment `L2_POLICY_FAULTS` and
+record the raw word in `L2_POLICY_LAST`. `L2_POLICY_BYPASS_FILLS` and
+`L2_POLICY_EVICT_FIRST` are per-slice summed counters (`PERF_CTL.clear`
+clears them). `L2_SCRUB_CTL` (`0x1998`) bit0 enables scrub-on-read (reset 1),
+bit1 clears sticky scrub fault (W1P), bit2 arms a fault on the next scrub;
+reserved bits are rejected into the scrub-fault evidence. `L2_SCRUB_STATUS`
+reports bit0 enable, bit1 any queued/in-flight scrub (across slices), bit2
+sticky scrub or rejected-control fault. Counters `L2_SCRUB_SCHEDULED`
+(queued), `L2_SCRUB_COMPLETED` (successful), `L2_SCRUB_ARRAY_REPAIRS`
+(corrected raw codeword repairs) and `L2_SCRUB_FAULTS` (rejected controls +
+injected scrub failures) make completion/timeout/ack evidence observable; the
+normal bounded flush/fence/coherence drains wait for all scrub writebacks. A
+corrected read returns data and schedules one full-line scrub writeback;
+double-bit errors still drop the line and schedule no scrub. The external
+memory ABI has no write-error return, so a missing scrub completion holds the
+bounded busy state/drains like any external write; the injected scrub-fault
+path defines the sticky-fault/loud-report behavior. See
+[docs/03-memory-model.md](03-memory-model.md) §3 and the G4.2f evidence row in
+[docs/06-verification.md](06-verification.md).
+
 ## 4. Commands
 
 Build the model (about five minutes; one CU, two warps, MMA off):

@@ -11,17 +11,17 @@ decomposition, gap table and A0–A6 evolution phases are in
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md).
 
 **Snapshot (2026-12-19).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-de-tensor) is complete. The latest merged feature increments are G6.6n
-seamless cross-face cube filtering, G6.5h 4x/8x alpha-to-coverage and
-alpha-to-one, A2e bounded hardware completion-queue writer/DMA with IRQ
-status, and G2.8 narrow-address scalar 64-bit global memory. The combined
-post-merge rebuild and targeted regression batch is recorded in
-[`06-verification.md`](06-verification.md) §9: 133 CTest entries / 77 skipped
-without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` 54
-rows (52 passed + 2 skipped), and Python 561 tests / 5 skipped, with the
-checked-in default contracts unchanged (vecadd 1,018 / saxpy 6,138 /
+de-tensor) is complete. The latest feature increments are G4.2f L2 ECC
+scrub-on-read and bounded global cache-policy hints, G6.6n seamless cross-face
+cube filtering, G6.5h 4x/8x alpha-to-coverage and alpha-to-one, A2e bounded
+hardware completion-queue writer/DMA with IRQ status, and G2.8 narrow-address
+scalar 64-bit global memory. The targeted G4.2f batch record is in
+[`06-verification.md`](06-verification.md) §9: 137 CTest entries / 79 skipped
+without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` now
+includes the L2 rows, and the Python suite is 573 tests / 5 skipped, with
+the checked-in default contracts unchanged (vecadd 1,018 / saxpy 6,138 /
 shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
-`max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Merged on master:
+`max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Landed on this branch:
 - **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
   indexed draw, strip/fan restart, adjacency, instancing/divisors, wide lines
   1..8), clipping/culling/viewport, top-left rule and 2x2 quads,
@@ -62,8 +62,11 @@ shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
   completion-queue writer/DMA with masked IRQ and legacy default fallback;
   opt-in shared GPU MMU/TLB/PWC hierarchy with cross-engine shootdown; L1D/L1I
   v2 32 KiB 2-way sectored caches with MSHRs; L2 1/2/4/8/16 hashed slices, ECC
-  and zero/constant compression, opt-in pipelined multi-outstanding fabric,
-  banked slice storage and bounded FR-FCFS-like external scheduler; UMA/DRAM
+  and zero/constant compression, ECC scrub-on-read with bounded scrub
+  writeback/fault evidence and bounded cache-policy hints (streaming/
+  evict-first, no-allocate/write-through; invalid encodings reject loudly),
+  opt-in pipelined multi-outstanding fabric, banked slice storage and bounded
+  FR-FCFS-like external scheduler; UMA/DRAM
   SoC path; opt-in 2-CU wide cluster model and queued gem5 timing v3
   (calibration predates the newest features).
 
@@ -73,8 +76,7 @@ graphics/compute overlap with separate physical pipelines, RF/shared-memory
 save/restore and mid-WG/mid-DRAW preemption, rasterizer/ROP/DMA MMU
 translation plus two-stage/ATS and coherence, hardware geometry/tessellation,
 per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives and averaged-centroid
-subsets, anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse, 128 B L2 lines/write-back/sector-fill MSHRs/ECC
-scrub/cache-policy hints/full memory controller, 8/16-bit/FP64/R32..R63,
+subsets, anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse, 128 B L2 lines/write-back/sector-fill MSHRs/per-request policy sideband/full memory controller, 8/16-bit/FP64/R32..R63,
 shared/other 64-bit atomics and vector memory, real CTS/FPGA/timing updates
 for new features.
 The checked-in default remains 1 CU x 2 warps.
@@ -173,8 +175,8 @@ owning workstream lands.
 ### P1 — Memory and SM foundations (critical path)
 
 - W1: RF/4-scheduler/collector, LSU v2/MSHR, L1 v2.
-- W2: L2 compression/slices/controller (32 B sectors + SECDED ECC landed);
-  shared MMU/PASID; UMA.
+- W2: L2 compression/slices/controller (32 B sectors + SECDED ECC + G4.2f
+  scrub-on-read and bounded cache-policy hints landed); shared MMU/PASID; UMA.
 - Gate: compute/graphics regression on RTL, litmus on gem5+RTL, timing model
   direction check; no host-only shortcuts.
 
@@ -256,12 +258,13 @@ Safe parallel bundles:
   scale (4 CUs × 4 schedulers × 16 warps, per-SIMD32 datapaths, scalar/SGPR
   split, RF banking/export, 4 TMUs/SM, wave64 compute-only) remains future
   work. Memory/front-end foundations landed incrementally: L1D/L1I v2,
-  L2 1/2/4/8/16 hashed slices with pipelined/banked/QoS opt-ins, shared GPU
+  L2 1/2/4/8/16 hashed slices with pipelined/banked/QoS opt-ins, ECC
+  scrub-on-read and bounded global cache-policy hints, shared GPU
   MMU/TLB/PWC opt-in, multi-ring CP/contexts, firmware scheduler/time-slice/
   doorbell, verified boot/rollback model, persistence/completion records and
   UMA; full hardware persistence/NVM, DMA completion ring, full memory
-  controller, cache-policy hints, 128 B lines/write-back and true overlap
-  remain open.
+  controller, per-request policy sideband, 128 B lines/write-back and true
+  overlap remain open.
 - Tensor/MMA/cooperative-matrix/LLM paths exist only as legacy/unmaintained
   regression assets; they are out of scope and not extended.
 

@@ -69,7 +69,18 @@ import chisel3.util._
   *    line (so corrupt data is never written back), and set the sticky
   *    `eccFault` reported in `L2_STATUS`. The host injection registers
   *    (`L2_ECC_CTL`/`L2_ECC_ADDR`) flip bits in the stored codeword before
-  *    decode to exercise both paths.
+  *    decode to exercise both paths. G4.2f scrub-on-read repairs corrected
+  *    raw-sector codewords in the array and queues one bounded full-line
+  *    corrective writeback (`kScrub`) in the FIFO memory transaction queue
+  *    (ordered with writes/atomics/evictions/flush/coherence), with host
+  *    enable/inject/clear control and pending/completion/fault counters.
+  *  - **G4.2f bounded cache-policy hints.** `io.policy` is the validated
+  *    global policy: 0 default (existing LRU/write-back allocation), 1
+  *    streaming/evict-first (accessed way parked at the oldest age), 2
+  *    no-allocate/write-through (read misses bypass allocation and MSHRs,
+  *    returns the backing line directly; resident hits still hit). Reserved
+  *    value 3 is rejected by the host validation block before reaching the
+  *    cache.
   *  - **Zero/constant sector compression.** Each sector carries a 2-bit tag
   *    (raw / all-zero / all-same-word) in the set-state macro and a constant
   *    sector keeps one 32-bit value in `compVal`, read in parallel with the
@@ -190,6 +201,9 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
       val hi = li(idxBits - 1, logWays + 1)
       if (logWays > 0) Cat(hi, li(logWays - 1, 0)) else hi
     } else li
+  // G4.2f policy decode (host validates and never forwards reserved 3).
+  val policyEvictFirst = io.policy === 1.U
+  val policyNoAlloc = io.policy === 2.U
 
   // ------------------------------------------------------------- arrays
   // The 64-byte line data is a synchronous-read SRAM indexed by
@@ -283,6 +297,15 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   val sectorPartialInc = WireDefault(false.B)
   val sectorWbInc = WireDefault(0.U(sectors.W))
   val eccFaultReg = RegInit(false.B)
+  // G4.2f cache-policy and ECC scrub events (summed into counters below).
+  val policyEvictFirstInc = WireDefault(false.B)
+  val policyBypassInc = WireDefault(false.B)
+  val scrubSchedInc = WireDefault(false.B)
+  val scrubCompleteInc = WireDefault(false.B)
+  val scrubFaultInc = WireDefault(false.B)
+  val scrubArrayRepairInc = WireDefault(false.B)
+  val eccScrubFaultReg = RegInit(false.B)
+  val scrubPending = RegInit(0.U(8.W))
   // Compression event masks for the counters (one event per cycle).
   val compNewSlotMask = WireDefault(0.U(sectors.W))
   val compNewFillMask = WireDefault(0.U(sectors.W))
@@ -328,22 +351,35 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   /** Rewrite one way and age-touch the whole set: the accessed way becomes
     * MRU (age 0) and every other way ages by one (saturating at ways - 1).
     */
-  def touchWayVec(word: UInt, way: UInt, tag: UInt, validVec: UInt,
-                  dirtyVec: UInt, compVec: UInt): UInt = {
+  def placeWayVec(word: UInt, way: UInt, tag: UInt, validVec: UInt,
+                  dirtyVec: UInt, compVec: UInt, evictFirst: Bool): UInt = {
     val maxAge = (ways - 1).U(ageBits.W)
     VecInit(Seq.tabulate(ways) { w =>
       val ws = setWay(word, w)
       val oldAge = wayAge(ws)
-      val newAge = Mux(way === w.U, 0.U(ageBits.W),
-        Mux(oldAge === maxAge, maxAge, oldAge + 1.U))
-      Mux(way === w.U, packWay(tag, validVec, dirtyVec, compVec, newAge),
+      val isSel = way === w.U
+      // Default policy promotes the accessed way to MRU and ages the rest.
+      // Streaming/evict-first marks the accessed way as the oldest victim
+      // and leaves the other ways' ages unchanged (bounded replacement hint).
+      val newAge = Mux(evictFirst,
+        Mux(isSel, maxAge, oldAge),
+        Mux(isSel, 0.U(ageBits.W),
+          Mux(oldAge === maxAge, maxAge, oldAge + 1.U)))
+      Mux(isSel, packWay(tag, validVec, dirtyVec, compVec, newAge),
         packWay(wayTag(ws), wayValidVec(ws), wayDirtyVec(ws),
           wayCompVec(ws), newAge))
     }).asUInt
   }
+  def touchWayVec(word: UInt, way: UInt, tag: UInt, validVec: UInt,
+                  dirtyVec: UInt, compVec: UInt): UInt =
+    placeWayVec(word, way, tag, validVec, dirtyVec, compVec, false.B)
   def touchWay(word: UInt, way: UInt, tag: UInt, valid: Bool, dirty: Bool,
                compVec: UInt): UInt =
     touchWayVec(word, way, tag, allSectors(valid), allSectors(dirty), compVec)
+  def placeWay(word: UInt, way: UInt, tag: UInt, valid: Bool, dirty: Bool,
+               compVec: UInt, evictFirst: Bool): UInt =
+    placeWayVec(word, way, tag, allSectors(valid), allSectors(dirty),
+      compVec, evictFirst)
 
   /** Sector containing `a` and the one-hot mask selecting it. */
   def sectorOf(a: UInt): UInt = a(sectorBits + log2Ceil(sectors) - 1,
@@ -446,7 +482,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     (expandLine(data, compVec, values), corrected, bad)
   }
   /** Flip one (or two) data bits of a stored line before decode. */
-  def injectLine(raw: UInt, bitIdx: UInt): UInt = {
+  def injectLine(raw: UInt, bitIdx: UInt, double: Bool): UInt = {
     val lineWidth = words * eccBits
     val wordSel = bitIdx(8, 5)
     val b0 = bitIdx(4, 0)
@@ -454,7 +490,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     def flipIdx(b: UInt): UInt =
       wordSel * eccBits.U + eccDataPosVec(b)
     val mask = (1.U(lineWidth.W) << flipIdx(b0)) |
-      Mux(io.eccInject.double, 1.U(lineWidth.W) << flipIdx(b1),
+      Mux(double, 1.U(lineWidth.W) << flipIdx(b1),
         0.U(lineWidth.W))
     raw ^ mask
   }
@@ -509,13 +545,20 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     val respData = UInt(c.dataBits.W)
     val eccCorrected = UInt(5.W)
     val eccBad = UInt(5.W)
+    // G4.2f: whether this read-hit decode came from an armed injection and
+    // which bit was flipped (used to persist the fault when scrub is off and
+    // to prove the scrub repair when it is on).
+    val injected = Bool()
+    val injectBit = UInt(9.W)
+    val scrubData = UInt(c.dataBits.W)
+    val scrubToAtomic = Bool()
   }
   val slotT = new L2Slot
   val sl = RegInit(VecInit(Seq.fill(slots)(0.U.asTypeOf(slotT))))
 
   val (qIdle :: qLookup :: qReadWait :: qReadHit :: qReadVictim :: qEmitFill ::
     qWaitMshr :: qNeedMshr :: qNeedWay :: qAtomicIssue :: qWaitMem :: qResp ::
-    Nil) = Enum(12)
+    qScrubWait :: Nil) = Enum(13)
 
   // --------------------------------------------------------------- MSHRs
   val mshrValid = RegInit(VecInit(Seq.fill(mshrEntries)(false.B)))
@@ -551,14 +594,16 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   }
 
   // ---------------------------------------------------- memory transaction
-  // kind: 0 fill, 1 writeback, 2 write-through store, 3 atomic RMW.
-  val kFill = 0.U(2.W)
-  val kWriteback = 1.U(2.W)
-  val kWriteThrough = 2.U(2.W)
-  val kAtomic = 3.U(2.W)
+  // kind: 0 fill, 1 writeback, 2 write-through store, 3 atomic RMW,
+  // 4 ECC scrub-on-read corrective full-line writeback.
+  val kFill = 0.U(3.W)
+  val kWriteback = 1.U(3.W)
+  val kWriteThrough = 2.U(3.W)
+  val kAtomic = 3.U(3.W)
+  val kScrub = 4.U(3.W)
 
   class L2MemTxn extends Bundle {
-    val kind = UInt(2.W)
+    val kind = UInt(3.W)
     val addr = UInt(c.addrBits.W)
     val data = UInt(c.dataBits.W)
     val strb = UInt((c.dataBits / 8).W)
@@ -570,6 +615,9 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     val atomicData = UInt(64.W)
     val atomicCmp = UInt(64.W)
     val atomicSigned = Bool()
+    // G4.2f: bypass fill (no-allocate policy) and injected scrub fault.
+    val bypass = Bool()
+    val scrubFail = Bool()
   }
   val txnT = new L2MemTxn
   val memQ = Module(new Queue(txnT, 8))
@@ -578,6 +626,18 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   memQ.io.enq.valid := enqValid
   memQ.io.enq.bits := enqBits
   memQ.io.deq.ready := false.B
+  /** Queue one bounded ECC scrub-on-read full-line writeback for a slot. */
+  def enqueueScrub(slotIdx: UInt, data: UInt): Unit = {
+    enqValid := true.B
+    enqBits.kind := kScrub
+    enqBits.addr := lineBase(sl(slotIdx).addr)
+    enqBits.data := data
+    enqBits.strb := Fill(c.dataBits / 8, 1.U(1.W))
+    enqBits.id := sl(slotIdx).id
+    enqBits.slot := slotIdx
+    enqBits.scrubFail := io.scrubFaultInject
+    scrubSchedInc := true.B
+  }
 
   // A3b external transaction table. With l2Pipe=false the table has one entry
   // and the valid/issue/response timing is identical to the old single
@@ -616,7 +676,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
 
   io.mem.req.valid := deqValid && issueAllowed
   io.mem.req.bits.write := deq.bits.kind === kWriteback ||
-    deq.bits.kind === kWriteThrough
+    deq.bits.kind === kWriteThrough || deq.bits.kind === kScrub
   io.mem.req.bits.addr := Mux(deq.bits.kind === kFill,
     lineBase(deq.bits.addr), deq.bits.addr)
   io.mem.req.bits.data := deq.bits.data
@@ -733,12 +793,14 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     val injectNow = rdNext === qReadHit && io.eccInject.valid &&
       lineBase(sl(rdSlot).addr) === lineBase(io.eccInject.addr)
     val raw = Mux(injectNow,
-      injectLine(rdataLine, io.eccInject.bit), rdataLine)
+      injectLine(rdataLine, io.eccInject.bit, io.eccInject.double), rdataLine)
     val (fixed, corr, bad) = decodeLine(raw, cvec, compValLine)
     sl(rdSlot).rdata := fixed
     sl(rdSlot).compVals := compValLine
     sl(rdSlot).eccCorrected := corr
     sl(rdSlot).eccBad := bad
+    sl(rdSlot).injected := injectNow
+    sl(rdSlot).injectBit := io.eccInject.bit
     sl(rdSlot).state := rdNext
     rdPend := false.B
     when(rdNext === qReadHit && sl(rdSlot).allCompressed) {
@@ -837,6 +899,11 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     sl(freeSlotIdx).atomicSigned := io.in.req.bits.atomicSigned
     sl(freeSlotIdx).state := qLookup
     sl(freeSlotIdx).victimDirty := false.B
+    sl(freeSlotIdx).injected := false.B
+    sl(freeSlotIdx).injectBit := 0.U
+    sl(freeSlotIdx).scrubToAtomic := false.B
+    sl(freeSlotIdx).eccCorrected := 0.U
+    sl(freeSlotIdx).eccBad := 0.U
   }
 
   // -------------------------------------------------------- response path
@@ -856,7 +923,8 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   // take priority over this block.
   def actionable(s: UInt): Bool =
     s === qLookup || s === qNeedMshr || s === qNeedWay || s === qReadHit ||
-      s === qReadVictim || s === qEmitFill || s === qAtomicIssue
+      s === qReadVictim || s === qEmitFill || s === qAtomicIssue ||
+      s === qScrubWait
   val selVec = VecInit(Seq.tabulate(slots)(i =>
     sl(i).valid && actionable(sl(i).state) &&
       (!atomicAny || atomicIdx === i.U)))
@@ -977,6 +1045,19 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
                 enqBits.slot := sel
                 sl(sel).state := qWaitMem
               }
+            }.elsewhen(policyNoAlloc) {
+              // No-allocate policy: fetch the line directly from backing
+              // memory and return it without installing tags/data or an MSHR.
+              when(memQ.io.enq.ready) {
+                enqValid := true.B
+                enqBits.kind := kFill
+                enqBits.addr := lineBase(sl(sel).addr)
+                enqBits.id := sl(sel).id
+                enqBits.slot := sel
+                enqBits.bypass := true.B
+                policyBypassInc := true.B
+                sl(sel).state := qWaitMem
+              }
             }.elsewhen(!mshrValid.asUInt.andR) {
               val mi = PriorityEncoder(VecInit(mshrValid.map(!_))).pad(mshrBits)
               val (hasWay, victim) = pickVictim(set, slotSetWord)
@@ -1067,6 +1148,13 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
         val hitTag = wayTag(hitWord)
         val hitDirty = wayDirty(hitWord)
         eccCorrInc := sl(sel).eccCorrected
+        when(policyEvictFirst) { policyEvictFirstInc := true.B }
+        val haveCorr = sl(sel).eccCorrected =/= 0.U
+        val scrubReq = io.scrubEnable && haveCorr
+        val persistReq = !io.scrubEnable && haveCorr && sl(sel).injected
+        val hitComp = wayCompVec(hitWord)
+        val rawWordMask = (0 until words).map(i =>
+          compTagOf(hitComp, i / wordsPerSector) === compRaw)
         when(sl(sel).eccBad =/= 0.U) {
           // SECDED saw an uncorrectable error. The line cannot be trusted, so
           // drop it (no corrupt writeback), raise the sticky fault, and fail
@@ -1079,33 +1167,50 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
           sl(sel).respData := 0.U
           sl(sel).state := qResp
         }.elsewhen(sl(sel).atomic) {
-          // The line is valid: clean it out before the RMW so the backing
-          // store is the only copy. Serialised with other slot actions.
-          when(hitDirty && memQ.io.enq.ready) {
-            enqValid := true.B
-            enqBits.kind := kWriteback
-            enqBits.addr := lineOfTagSet(hitTag, set)
-            enqBits.data := sl(sel).rdata
-            enqBits.strb := dirtyStrobe(wayDirtyVec(hitWord))
-            sectorWbInc := PopCount(wayDirtyVec(hitWord))
+          when(scrubReq) {
+            // Corrected atomic line: repair is committed to the backing
+            // store by the scrub full-line writeback, then the uncached RMW
+            // follows in FIFO order; the cache copy is dropped as usual.
             stateWrite(slotBank, set, updateWay(slotSetWord, hw, hitTag,
               false.B, false.B, 0.U))
-            dirtyCount := dirtyCount - 1.U
-            sl(sel).state := qAtomicIssue
-          }.elsewhen(memQ.io.enq.ready) {
-            stateWrite(slotBank, set, updateWay(slotSetWord, hw, hitTag,
-              false.B, false.B, 0.U))
-            enqValid := true.B
-            enqBits.kind := kAtomic
-            enqBits.addr := sl(sel).addr
-            enqBits.id := sl(sel).id
-            enqBits.slot := sel
-            enqBits.atomicOp := sl(sel).atomicOp
-            enqBits.atomicSize := sl(sel).atomicSize
-            enqBits.atomicData := sl(sel).atomicData
-            enqBits.atomicCmp := sl(sel).atomicCmp
-            enqBits.atomicSigned := sl(sel).atomicSigned
-            sl(sel).state := qWaitMem
+            when(hitDirty) { dirtyCount := dirtyCount - 1.U }
+            sl(sel).scrubData := sl(sel).rdata
+            sl(sel).scrubToAtomic := true.B
+            when(memQ.io.enq.ready) {
+              enqueueScrub(sel, sl(sel).rdata)
+              sl(sel).state := qAtomicIssue
+            }.otherwise {
+              sl(sel).state := qScrubWait
+            }
+          }.otherwise {
+            // The line is valid: clean it out before the RMW so the backing
+            // store is the only copy. Serialised with other slot actions.
+            when(hitDirty && memQ.io.enq.ready) {
+              enqValid := true.B
+              enqBits.kind := kWriteback
+              enqBits.addr := lineOfTagSet(hitTag, set)
+              enqBits.data := sl(sel).rdata
+              enqBits.strb := dirtyStrobe(wayDirtyVec(hitWord))
+              sectorWbInc := PopCount(wayDirtyVec(hitWord))
+              stateWrite(slotBank, set, updateWay(slotSetWord, hw, hitTag,
+                false.B, false.B, 0.U))
+              dirtyCount := dirtyCount - 1.U
+              sl(sel).state := qAtomicIssue
+            }.elsewhen(memQ.io.enq.ready) {
+              stateWrite(slotBank, set, updateWay(slotSetWord, hw, hitTag,
+                false.B, false.B, 0.U))
+              enqValid := true.B
+              enqBits.kind := kAtomic
+              enqBits.addr := sl(sel).addr
+              enqBits.id := sl(sel).id
+              enqBits.slot := sel
+              enqBits.atomicOp := sl(sel).atomicOp
+              enqBits.atomicSize := sl(sel).atomicSize
+              enqBits.atomicData := sl(sel).atomicData
+              enqBits.atomicCmp := sl(sel).atomicCmp
+              enqBits.atomicSigned := sl(sel).atomicSigned
+              sl(sel).state := qWaitMem
+            }
           }
         }.elsewhen(sl(sel).write) {
           // Merge the request's byte strobes into the line. Two strobe
@@ -1159,23 +1264,79 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
           compNewSlotMask := becameMask
           compDecompMask := decompMask
           compAvoidedWrSlotMask := avoidWrMask
-          when(!hitDirty && wrSectors.orR) { dirtyCount := dirtyCount + 1.U }
           when(wrSectors =/= Fill(sectors, 1.U(1.W))) {
             sectorPartialInc := true.B
           }
-          stateWrite(slotBank, set,
-            touchWayVec(slotSetWord, hw, hitTag,
-              wayValidVec(hitWord) | wrSectors,
-              wayDirtyVec(hitWord) | wrSectors, newCompVec))
           sl(sel).respData := merged.asUInt
-          sl(sel).state := qResp
+          when(scrubReq) {
+            // Write-hit repair: the merged corrected full line is scheduled
+            // as a scrub writeback; the line is clean once written.
+            scrubArrayRepairInc := true.B
+            when(hitDirty) { dirtyCount := dirtyCount - 1.U }
+            stateWrite(slotBank, set,
+              placeWayVec(slotSetWord, hw, hitTag,
+                wayValidVec(hitWord) | wrSectors, 0.U, newCompVec,
+                policyEvictFirst))
+            sl(sel).scrubData := merged.asUInt
+            sl(sel).scrubToAtomic := false.B
+            when(memQ.io.enq.ready) {
+              enqueueScrub(sel, merged.asUInt)
+              sl(sel).state := qResp
+            }.otherwise {
+              sl(sel).state := qScrubWait
+            }
+          }.otherwise {
+            when(!hitDirty && wrSectors.orR) { dirtyCount := dirtyCount + 1.U }
+            stateWrite(slotBank, set,
+              placeWayVec(slotSetWord, hw, hitTag,
+                wayValidVec(hitWord) | wrSectors,
+                wayDirtyVec(hitWord) | wrSectors, newCompVec,
+                policyEvictFirst))
+            sl(sel).state := qResp
+          }
         }.otherwise {
-          stateWrite(slotBank, set,
-            touchWayVec(slotSetWord, hw, hitTag,
-              wayValidVec(hitWord) | sectorMask(sl(sel).addr),
-              wayDirtyVec(hitWord), wayCompVec(hitWord)))
+          val sectorBits = sectorMask(sl(sel).addr)
           sl(sel).respData := sl(sel).rdata
-          sl(sel).state := qResp
+          when(scrubReq) {
+            // ECC scrub-on-read: repair the raw-sector codewords in place,
+            // clear the dirty metadata because the full corrected line is
+            // written back (or is now queued to be), and enqueue one bounded
+            // scrub transaction. A subsequent read sees no error.
+            dataWrite(set, hw, VecInit(Seq.tabulate(words)(i =>
+              eccEncode32(sl(sel).rdata(32 * i + 31, 32 * i)))),
+              rawWordMask)
+            scrubArrayRepairInc := true.B
+            when(hitDirty) { dirtyCount := dirtyCount - 1.U }
+            stateWrite(slotBank, set,
+              placeWayVec(slotSetWord, hw, hitTag,
+                wayValidVec(hitWord) | sectorBits, 0.U, hitComp,
+                policyEvictFirst))
+            sl(sel).scrubData := sl(sel).rdata
+            sl(sel).scrubToAtomic := false.B
+            when(memQ.io.enq.ready) {
+              enqueueScrub(sel, sl(sel).rdata)
+              sl(sel).state := qResp
+            }.otherwise {
+              sl(sel).state := qScrubWait
+            }
+          }.otherwise {
+            when(persistReq) {
+              // With scrub disabled, an injected stored fault is persisted
+              // into the raw codewords so a repeat read corrects it again;
+              // enabling scrub then repairs the array and stops the repeat.
+              val cenc = Seq.tabulate(words)(i =>
+                eccEncode32(sl(sel).rdata(32 * i + 31, 32 * i)))
+              val cbits = Cat(cenc.reverse)
+              val bad = injectLine(cbits, sl(sel).injectBit, false.B)
+              dataWrite(set, hw, VecInit(Seq.tabulate(words)(i =>
+                bad((i + 1) * eccBits - 1, i * eccBits))), rawWordMask)
+            }
+            stateWrite(slotBank, set,
+              placeWayVec(slotSetWord, hw, hitTag,
+                wayValidVec(hitWord) | sectorBits,
+                wayDirtyVec(hitWord), hitComp, policyEvictFirst))
+            sl(sel).state := qResp
+          }
         }
       }
       is(qAtomicIssue) {
@@ -1193,12 +1354,24 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
           sl(sel).state := qWaitMem
         }
       }
+      is(qScrubWait) {
+        when(memQ.io.enq.ready) {
+          enqueueScrub(sel, sl(sel).scrubData)
+          sl(sel).state := Mux(sl(sel).scrubToAtomic,
+            qAtomicIssue, qResp)
+        }
+      }
     }
   }
 
   // ------------------------------------------------- memory responses
   when(respFire) {
-    when(respTxn.kind === kFill) {
+    when(respTxn.kind === kFill && respTxn.bypass) {
+      // No-allocate policy fill: return the backing line without touching
+      // tags, data, compression or MSHR state.
+      sl(respTxn.slot).respData := io.mem.resp.bits.data
+      sl(respTxn.slot).state := qResp
+    }.elsewhen(respTxn.kind === kFill) {
       val mi = respTxn.mshr
       val fset = mshrSet(mi)
       val fway = mshrWay(mi)
@@ -1226,8 +1399,9 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
         compLineEvent := true.B
       }
       stateWrite(fillBank, fset,
-        touchWay(fillSetWord, fway, mshrTag(mi), true.B,
-          false.B, fillComp.asUInt))
+        placeWay(fillSetWord, fway, mshrTag(mi), true.B,
+          false.B, fillComp.asUInt, policyEvictFirst))
+      when(policyEvictFirst) { policyEvictFirstInc := true.B }
       mshrValid(mi) := false.B
       for (i <- 0 until slots) {
         when(sl(i).valid && sl(i).state === qWaitMshr && sl(i).mshr === mi) {
@@ -1241,6 +1415,16 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
       // The backing store returns the old 32-bit word in the low lane.
       sl(respTxn.slot).respData := io.mem.resp.bits.data
       sl(respTxn.slot).state := qResp
+    }.elsewhen(respTxn.kind === kScrub) {
+      // Bounded scrub completion/fault evidence. The array was already
+      // repaired and the corrected read returned; a fault leaves the sticky
+      // fault bit and does not claim that the backing copy is scrubbed.
+      when(respTxn.scrubFail) {
+        scrubFaultInc := true.B
+        eccScrubFaultReg := true.B
+      }.otherwise {
+        scrubCompleteInc := true.B
+      }
     }
   }
 
@@ -1447,6 +1631,13 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   val stCompDecompressions = RegInit(0.U(32.W))
   val stCompAvoidedWrites = RegInit(0.U(32.W))
   val stCompAvoidedReads = RegInit(0.U(32.W))
+  // G4.2f cache-policy and ECC scrub counters.
+  val stPolicyEvictFirst = RegInit(0.U(32.W))
+  val stPolicyBypass = RegInit(0.U(32.W))
+  val stEccScrubsScheduled = RegInit(0.U(32.W))
+  val stEccScrubsCompleted = RegInit(0.U(32.W))
+  val stEccScrubArrayRepairs = RegInit(0.U(32.W))
+  val stEccScrubFaults = RegInit(0.U(32.W))
   // A3b pipelined external-port instrumentation.
   val stMemMaxOutstanding = RegInit(0.U(32.W))
   val stMemBusyCycles = RegInit(0.U(32.W))
@@ -1475,12 +1666,13 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   val mt = memQ.io.deq.bits
   val incMemReads = (memFire && (mt.kind === kFill || mt.kind === kAtomic)).asUInt
   val incMemWrites = (memFire && (mt.kind === kWriteback ||
-    mt.kind === kWriteThrough)).asUInt
+    mt.kind === kWriteThrough || mt.kind === kScrub)).asUInt
   val incMemReadBytes = Mux(memFire && mt.kind === kFill, lineBytes.U(32.W),
     Mux(memFire && mt.kind === kAtomic,
       Mux(mt.atomicSize === 3.U, 8.U(32.W), 4.U(32.W)), 0.U(32.W)))
   val incMemWriteBytes = Mux(memFire && (mt.kind === kWriteback ||
-    mt.kind === kWriteThrough), PopCount(mt.strb).pad(32), 0.U(32.W))
+    mt.kind === kWriteThrough || mt.kind === kScrub),
+    PopCount(mt.strb).pad(32), 0.U(32.W))
 
   when(io.perfClear) {
     stRequests := 0.U
@@ -1517,6 +1709,13 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     stCompDecompressions := 0.U
     stCompAvoidedWrites := 0.U
     stCompAvoidedReads := 0.U
+    stPolicyEvictFirst := 0.U
+    stPolicyBypass := 0.U
+    stEccScrubsScheduled := 0.U
+    stEccScrubsCompleted := 0.U
+    stEccScrubArrayRepairs := 0.U
+    stEccScrubFaults := 0.U
+    eccScrubFaultReg := false.B
     stMemMaxOutstanding := 0.U
     stMemBusyCycles := 0.U
     stMemRespCycles := 0.U
@@ -1549,6 +1748,17 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     }
     when(compAvoidedRdEvent) { stCompAvoidedReads := stCompAvoidedReads + 1.U }
     when(io.eccClearFault) { eccFaultReg := false.B }
+    when(io.scrubClearFault) { eccScrubFaultReg := false.B }
+    when(policyEvictFirstInc) { stPolicyEvictFirst := stPolicyEvictFirst + 1.U }
+    when(policyBypassInc) { stPolicyBypass := stPolicyBypass + 1.U }
+    when(scrubSchedInc) { stEccScrubsScheduled := stEccScrubsScheduled + 1.U }
+    when(scrubCompleteInc) { stEccScrubsCompleted := stEccScrubsCompleted + 1.U }
+    when(scrubFaultInc) { stEccScrubFaults := stEccScrubFaults + 1.U }
+    when(scrubArrayRepairInc) {
+      stEccScrubArrayRepairs := stEccScrubArrayRepairs + 1.U
+    }
+    scrubPending := scrubPending + Mux(scrubSchedInc, 1.U, 0.U) -
+      Mux(respFire && respTxn.kind === kScrub, 1.U, 0.U)
     when(acceptFire) {
       stRequests := stRequests + 1.U
       when(io.in.req.bits.atomic) {
@@ -1649,6 +1859,14 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   io.stats.compDecompressions := stCompDecompressions
   io.stats.compAvoidedWrites := stCompAvoidedWrites
   io.stats.compAvoidedReads := stCompAvoidedReads
+  io.stats.policyEvictFirst := stPolicyEvictFirst
+  io.stats.policyBypass := stPolicyBypass
+  io.stats.eccScrubsScheduled := stEccScrubsScheduled
+  io.stats.eccScrubsCompleted := stEccScrubsCompleted
+  io.stats.eccScrubArrayRepairs := stEccScrubArrayRepairs
+  io.stats.eccScrubFaults := stEccScrubFaults
+  io.stats.eccScrubPending := scrubPending.pad(32)
+  io.stats.eccScrubFault := Cat(0.U(31.W), eccScrubFaultReg)
   io.stats.pipeEnabled := (if (c.l2Pipe) 1 else 0).U(32.W)
   io.stats.pipeDepth := pipeDepth.U(32.W)
   io.stats.maxOutstanding := stMemMaxOutstanding
