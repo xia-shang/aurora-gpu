@@ -2272,7 +2272,8 @@ private:
                  "declare float @aurora.texture_sample_grad_array"
                  "(i32, float, float, float, float, float, float, float, i32)",
                  "declare float @aurora.texture_sample_grad_3d"
-                 "(i32, float, float, float, float, float, float, float, i32)",
+                 "(i32, float, float, float, float, float, float, float, float, "
+                 "float, i32)",
                  "declare float @aurora.texture_sample_grad_cube"
                  "(i32, float, float, float, float, float, float, float, i32)",
                  "declare float @aurora.texture_sample_grad_cube_array"
@@ -2292,7 +2293,8 @@ private:
                  "declare float @aurora.texture_sample_dref_grad_array"
                  "(i32, float, float, float, float, float, float, float, float)",
                  "declare float @aurora.texture_sample_dref_grad_3d"
-                 "(i32, float, float, float, float, float, float, float, float)",
+                 "(i32, float, float, float, float, float, float, float, float, "
+                 "float, float)",
                  "declare float @aurora.texture_sample_dref_grad_cube"
                  "(i32, float, float, float, float, float, float, float, float)",
                  "declare float @aurora.texture_sample_dref_grad_cube_array"
@@ -5692,6 +5694,7 @@ private:
         // derivatives of the x/y direction components (z derivatives are not
         // part of the bounded AISA operand block).
         std::string gxu, gxv, gyu, gyv;
+        std::string gxw = "0.000000e+00", gyw = "0.000000e+00";
         if (!explicit_lod) {
             const bool ok_grad =
                 value_derivative(coord.comp(0), false, &gxu, error) &&
@@ -5706,6 +5709,14 @@ private:
                             "linear expression of one); rewrite it as "
                             "textureGrad/textureLod or sample the varying "
                             "itself");
+            if (volume) {
+                std::string ex, ey, derr;
+                if (value_derivative(coord.comp(2), false, &ex, &derr) &&
+                    value_derivative(coord.comp(2), true, &ey, &derr)) {
+                    gxw = ex;
+                    gyw = ey;
+                }
+            }
         }
         Emitted out;
         const bool int_result = image.sampled_int;
@@ -5759,7 +5770,8 @@ private:
                               desc + ", float " + cx + ", float " + cy +
                               ", float " + cz + ", float " + gxu +
                               ", float " + gxv + ", float " + gyu +
-                              ", float " + gyv + ", i32 " + ci + ")");
+                              ", float " + gyv + ", float " + gxw +
+                              ", float " + gyw + ", i32 " + ci + ")");
             } else if (cube) {
                 ce.text = tmp_expr(
                     explicit_lod
@@ -5927,6 +5939,15 @@ private:
                                 "sampled coordinate is not a direct "
                                 "smooth/noperspective fragment input (or a "
                                 "linear expression of one)");
+            std::string gxw = "0.000000e+00", gyw = "0.000000e+00";
+            if (volume) {
+                std::string ex, ey, derr;
+                if (value_derivative(coord.comp(2), false, &ex, &derr) &&
+                    value_derivative(coord.comp(2), true, &ey, &derr)) {
+                    gxw = ex;
+                    gyw = ey;
+                }
+            }
             if (volume) {
                 out.text = tmp_expr(
                     "call float @aurora.texture_sample_dref_grad_3d(i32 " +
@@ -5934,7 +5955,8 @@ private:
                     coord.comp(0).text + ", float " + coord.comp(1).text +
                     ", float " + coord.comp(2).text + ", float " + gxu +
                     ", float " + gxv + ", float " + gyu + ", float " + gyv +
-                    ", float " + dref.text + ")");
+                    ", float " + gxw + ", float " + gyw + ", float " +
+                    dref.text + ")");
             } else if (cube) {
                 out.text = tmp_expr(
                     arrayed

@@ -46,6 +46,7 @@ CUBE_BASIC_SRC = os.path.join(ROOT, "tests/programs/tex_cube_basic.s")
 CUBE_DREF_SRC = os.path.join(ROOT, "tests/programs/tex_cube_dref.s")
 CUBE_TLD_SRC = os.path.join(ROOT, "tests/programs/tex_cube_tld.s")
 CUBE_SHADOW_SRC = os.path.join(ROOT, "tests/programs/tex_cube_shadow.s")
+ANISO3D_SRC = os.path.join(ROOT, "tests/programs/tex_aniso3d.s")
 DESC_IMAGE = 0x1000       # descriptor address in the flat image
 DESC_BANK = 0x900         # rb value (const+0x900)
 CONST_RTL = 0x700         # --const so 0x700 + 0x900 == DESC_IMAGE
@@ -62,6 +63,7 @@ OUT_TLD = 0x2400          # also the TXL record for tex_mip.s
 GRAD_UV = 0x1100          # {u,v} F32 bits
 GRAD_DX = 0x1300          # {ddx_u, ddx_v} F32 bits
 GRAD_DY = 0x1400          # {ddy_u, ddy_v} F32 bits
+GRAD_DW = 0x1500          # {ddx_w, ddy_w} F32 bits (G6.6p volume/3D)
 GRAD_TEX = 0x1800         # packed 8x8..1x1 solid-colour ladder
 GRAD_DESC = 0x1000        # first of five 48-byte descriptors in the image
 GRAD_BANK = 0x900         # matching constant-bank offsets
@@ -836,6 +838,27 @@ def _ref_lod_from_rho(rho: int) -> int:
     return ((msb - 16) << 16) | (idx << 8)
 
 
+def _ref_aniso_volume(a: int, b: int, c: int, d: int, e: int, f: int,
+                      max_aniso: int, budget: int) -> tuple[int, int, int, int, int, int]:
+    """Independent mirror of backend.hpp texture_aniso_volume()."""
+    taps, cos_q, sin_q, minor_len = _ref_ellipse(a, b, c, d, max_aniso)
+    wlen = min(max(abs(e), abs(f)), ANISO_CAP)
+    wt = 1
+    if max_aniso > 1 and wlen != 0:
+        if minor_len == 0:
+            wt = max_aniso
+        elif max_aniso >= 8 and wlen >= 8 * minor_len:
+            wt = 8
+        elif max_aniso >= 4 and wlen >= 4 * minor_len:
+            wt = 4
+        elif max_aniso >= 2 and wlen >= 2 * minor_len:
+            wt = 2
+    wt = min(wt, budget)
+    uv = max(1, min(taps, max(1, budget // wt)))
+    minor = min(minor_len, wlen) if wlen != 0 else minor_len
+    return uv, wt, uv * wt, cos_q, sin_q, minor
+
+
 def build_mip_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
     prog = assembler.assemble_file(MIP_SRC)
     image = bytearray(prog.image())
@@ -1467,11 +1490,9 @@ def main() -> int:
           "covariance eigenvector rotation, minor-axis LOD and 1/2/4/8 tap "
           "budget (ratio tiers, zero minor, rank-1 diagonal) pinned")
 
-    # TEX.GRAD anisotropy negatives: compare/integer and reserved flags.
+    # TEX.GRAD negatives: integer formats and reserved flags.  Compare with
+    # anisotropy is supported (G6.6p) and exercised by the dedicated cases.
     for bname, desc in [
-        ("TEX.GRAD compare plus anisotropy",
-         dict(filt=0, wu=0, wv=0, width=4, height=4, pitch=8, fmt=14,
-              base=DEPTH_BASES[14], flags=(1 << 6) | (1 << 4))),
         ("TEX.GRAD anisotropy on integer",
          dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32, fmt=2,
               flags=3 << 4)),
@@ -1601,9 +1622,6 @@ def main() -> int:
                                               pitch=8)),
         ("compare on RGBA8", dict(filt=0, flags=1 << 6)),
         ("anisotropy on integer", dict(filt=0, fmt=2, flags=1 << 4)),
-        ("compare plus anisotropy", dict(filt=0, fmt=14, width=4, height=4,
-                                         base=DEPTH_BASES[14], pitch=8,
-                                         flags=(1 << 6) | (1 << 4))),
     ]
     for name, desc in dref_bad:
         image = bytearray(dbase_image)
@@ -1997,7 +2015,6 @@ def main() -> int:
         ("volume depth 0 faults code 1", dict(layer_count=0)),
         ("volume depth 257 faults code 1", dict(layer_count=257)),
         ("volume compressed format faults code 1", dict(fmt=4)),
-        ("volume anisotropy faults code 1", dict(flags=(1 << 28) | (1 << 4))),
         ("volume arrayed flag faults code 1",
          dict(flags=(1 << 28) | (1 << 7))),
         ("volume cube flag faults code 1", dict(flags=(1 << 28) | (1 << 27))),
@@ -2030,6 +2047,160 @@ def main() -> int:
                                             "tex_volume_bad_z.dump")
         faults += 1
     print(f"info: volume differential cycles={volume_cycles}")
+
+    # ------------------------------------------------------------------
+    # G6.6p: bounded 3D/volume anisotropy and shadow-compare anisotropy.
+    # The shared kernel places W gradients in rc/rc+1, the compare reference
+    # in ra+6 and W/layer in ra+7; volume lanes exercise UV+W tap budgeting
+    # (linear budget 4 sub-samples = 8 raw fetches each, nearest budget 8)
+    # and compare-enabled ellipse/PCF averaging; 2D depth lanes exercise
+    # compare anisotropy through TEX (fixed U axis) and TEX.GRAD.
+    # ------------------------------------------------------------------
+    aniso3d_prog = assembler.assemble_file(ANISO3D_SRC)
+
+    def overlay_aniso3d(data_image):
+        img = bytearray(aniso3d_prog.image())
+        if len(img) < len(data_image):
+            img.extend(b"\0" * (len(data_image) - len(img)))
+        img[0x1000:] = data_image[0x1000:]
+        return img
+
+    def fill_aniso3d_lanes(img, uvs, derivs, wderivs, wvals=None, refs=None):
+        for i in range(32):
+            u, v = uvs[i % len(uvs)]
+            struct.pack_into("<II", img, GRAD_UV + i * 8,
+                             f32_bits(u), f32_bits(v))
+            dxu, dxv, dyu, dyv = derivs[i % len(derivs)]
+            struct.pack_into("<II", img, GRAD_DX + i * 8,
+                             f32_bits(dxu), f32_bits(dxv))
+            struct.pack_into("<II", img, GRAD_DY + i * 8,
+                             f32_bits(dyu), f32_bits(dyv))
+            dxw, dyw = wderivs[i % len(wderivs)]
+            struct.pack_into("<II", img, GRAD_DW + i * 8,
+                             f32_bits(dxw), f32_bits(dyw))
+            wv = wvals[i % len(wvals)] if wvals else 0.0
+            rf = refs[i % len(refs)] if refs else 0.5
+            struct.pack_into("<I", img, LAYER_F + i * 4, f32_bits(wv))
+            struct.pack_into("<I", img, REF_ADDR + i * 4, f32_bits(rf))
+
+    vol_uvs = [(0.17, 0.63), (0.41, 0.28), (0.72, 0.81), (0.53, 0.12)]
+    vol_derivs_8 = [(0.25, 0.0, 0.0, 0.0), (0.0, 0.25, 0.0, 0.0),
+                    (0.25, 0.25, 0.0, 0.5), (0.25, 0.0, 0.0, 0.125)]
+    vol_w_derivs_big = [(0.5, 0.0), (0.0, -0.5), (0.25, 0.25), (0.1, 0.4)]
+    vol_w_derivs_small = [(0.01, 0.0), (0.0, 0.02), (0.01, 0.01), (0.0, 0.0)]
+    vol_w_clamp = [0.0, 0.24, 0.25, 0.49, 0.51, 0.75, 0.99, 1.0,
+                   0.13, 0.37, 0.61, 0.84, 0.22, 0.48, 0.71, 0.93]
+    vol_refs = [0.05, 0.2, 0.4, 0.6, 0.8, 0.95, 0.33, 0.66]
+
+    # Directed 3D/W contract checks (bounded budget, W slice tiers).
+    uv, wt, subs, _, _, _ = _ref_aniso_volume(
+        _ref_scaled_signed(f32_bits(0.25), 8), 0, 0,
+        _ref_scaled_signed(f32_bits(0.125), 8),
+        _ref_scaled_signed(f32_bits(0.5), 4), 0, 8, 4)
+    check("aniso directed volume linear budget",
+          subs <= 4 and uv >= 1 and wt >= 1 and wt <= 4,
+          f"uv={uv} w={wt} subs={subs} <= 4 (32 raw taps)")
+    uv, wt, subs, _, _, _ = _ref_aniso_volume(
+        _ref_scaled_signed(f32_bits(0.25), 8), 0, 0,
+        _ref_scaled_signed(f32_bits(0.125), 8),
+        _ref_scaled_signed(f32_bits(0.5), 4), 0, 8, 8)
+    check("aniso directed volume nearest budget",
+          subs <= 8 and wt <= 8,
+          f"uv={uv} w={wt} subs={subs} <= 8")
+    uv, wt, subs, _, _, _ = _ref_aniso_volume(
+        _ref_scaled_signed(f32_bits(0.25), 8), 0, 0,
+        _ref_scaled_signed(f32_bits(0.125), 8), 0, 0, 8, 4)
+    check("aniso directed volume zero W derivative",
+          wt == 1 and subs <= 4,
+          f"wLen=0 keeps one W slice (uv={uv}, subs={subs})")
+
+    aniso3d_cases = [
+        ("volume aniso 8x nearest W-slices budget",
+         dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (3 << 4) | (15 << 23)),
+         vol_derivs_8, vol_w_derivs_big, vol_w_clamp, None),
+        ("volume aniso 8x linear W/UV budget",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (3 << 4) | (15 << 23)),
+         vol_derivs_8, vol_w_derivs_big, vol_w_clamp, None),
+        ("volume aniso 4x linear small-W cap",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (2 << 4) | 2 | (15 << 23)),
+         vol_derivs_8, vol_w_derivs_small, vol_w_clamp, None),
+        ("volume aniso 2x nearest trilinear-mips",
+         dict(filt=0, wu=1, wv=1, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (1 << 4) | 2 | (15 << 23)),
+         vol_derivs_8, vol_w_derivs_big, vol_w_clamp, None),
+    ]
+    aniso3d_cycles = 0
+    for cname, desc, derivs, wderivs, wvals, refs in aniso3d_cases:
+        image = overlay_aniso3d(vimage)
+        fill_aniso3d_lanes(image, vol_uvs, derivs, wderivs, wvals, refs)
+        bank = bytearray(abank)
+        put_desc(image, bank, **desc)
+        aniso3d_cycles += diff_array_case(cname, aniso3d_prog, image, bank)
+        positive += 1
+
+    # 3D shadow compare anisotropy (R8 volume compare + aniso, nearest/linear).
+    for filt, label in ((0, "nearest"), (1, "linear")):
+        image = overlay_aniso3d(vimage)
+        fill_aniso3d_lanes(image, vol_uvs, vol_derivs_8,
+                           vol_w_derivs_big, vol_w_clamp, vol_refs)
+        bank = bytearray(abank)
+        put_desc(image, bank, filt=filt, wu=0, wv=0, width=4, height=4,
+                 pitch=4, fmt=12, mip_count=1, layer_count=2,
+                 base=VOLUME_SHADOW,
+                 flags=(1 << 28) | (1 << 6) | (3 << 16) | (3 << 4))
+        aniso3d_cycles += diff_array_case(
+            "volume R8 compare aniso " + label, aniso3d_prog, image, bank)
+        positive += 1
+
+    # 2D shadow-compare anisotropy: explicit TEX fixed U-axis (existing
+    # tex_dref kernel) and implicit-LOD TEX.GRAD (shared kernel).
+    for filt, label in ((0, "nearest"), (1, "linear")):
+        image = bytearray(dprog.image())
+        if len(image) < len(dbase_image):
+            image.extend(b"\0" * (len(dbase_image) - len(image)))
+        image[0x1000:] = dbase_image[0x1000:]
+        bank = bytearray(dbase_bank)
+        put_desc(image, bank, filt=filt, wu=0, wv=0, width=4, height=4,
+                 pitch=4, fmt=12, mip_count=1, base=DEPTH_BASES[12],
+                 flags=(1 << 6) | (3 << 16) | (3 << 4))
+        aniso3d_cycles += diff_array_case(
+            "2D R8 compare aniso TEX " + label, dprog, image, bank)
+        positive += 1
+        image = overlay_aniso3d(dbase_image)
+        fill_aniso3d_lanes(image, vol_uvs, vol_derivs_8,
+                           vol_w_derivs_small, vol_w_clamp, vol_refs)
+        bank = bytearray(dbase_bank)
+        put_desc(image, bank, filt=filt, wu=0, wv=0, width=4, height=4,
+                 pitch=4, fmt=12, mip_count=1, base=DEPTH_BASES[12],
+                 flags=(1 << 6) | (3 << 16) | (2 << 4))
+        aniso3d_cycles += diff_array_case(
+            "2D R8 compare aniso TEX.GRAD " + label, aniso3d_prog, image,
+            bank)
+        positive += 1
+
+    # 2D array shadow-compare anisotropy (D16 two layers at ARRAY_D16).
+    image = overlay_aniso3d(aimage)
+    fill_aniso3d_lanes(image, vol_uvs, vol_derivs_8,
+                       vol_w_derivs_small, None, vol_refs)
+    # Layer F32 values select per-layer compare texels; reuse array layer data.
+    layer_vals = [0.0, 1.0, 0.0, 1.0] * 8
+    for i, lv in enumerate(layer_vals):
+        struct.pack_into("<I", image, LAYER_F + i * 4, f32_bits(lv))
+    bank = bytearray(abank)
+    put_desc(image, bank, filt=0, wu=0, wv=0, width=4, height=4, pitch=8,
+             fmt=14, mip_count=1, layer_count=2, base=ARRAY_D16,
+             flags=(1 << 7) | (1 << 6) | (3 << 16) | (2 << 4))
+    aniso3d_cycles += diff_array_case(
+        "2D array D16 compare aniso TEX.GRAD", aniso3d_prog, image, bank)
+    positive += 1
+    print(f"info: anisotropy 3D/compare differential cycles={aniso3d_cycles}")
 
     # ------------------------------------------------------------------
     # G6.6k: bounded cube / cube-array differential.  Directions cover all
@@ -2141,6 +2312,33 @@ def main() -> int:
         cube_desc(filt=1, width=4, height=4, pitch=4, fmt=12, mip_count=1,
                   base=CUBE_DEPTH[12], layer_count=12,
                   flags=CUBE_FLAG | (1 << 7) | (1 << 6) | (3 << 16)),
+        "shadow"))
+    # G6.6p: shadow-compare anisotropy on cube/cube-array (explicit TEX and
+    # implicit-LOD TEX.CUBE).
+    cube_cases.append((
+        "cube R8 compare aniso explicit",
+        cube_desc(filt=0, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+                  base=CUBE_DEPTH[12], layer_count=6,
+                  flags=CUBE_FLAG | (1 << 6) | (3 << 16) | (3 << 4)),
+        "dref"))
+    cube_cases.append((
+        "cube R8 implicit-LOD compare aniso nearest",
+        cube_desc(filt=0, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+                  base=CUBE_DEPTH[12], layer_count=6,
+                  flags=CUBE_FLAG | (1 << 6) | (3 << 16) | (3 << 4)),
+        "shadow"))
+    cube_cases.append((
+        "cube seamless R8 implicit-LOD compare aniso linear",
+        cube_desc(filt=1, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+                  base=CUBE_DEPTH[12], layer_count=6,
+                  flags=CUBE_FLAG | (1 << 6) | (3 << 16) | (2 << 4)),
+        "shadow"))
+    cube_cases.append((
+        "cube array R8 implicit-LOD compare aniso linear",
+        cube_desc(filt=1, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+                  base=CUBE_DEPTH[12], layer_count=12,
+                  flags=CUBE_FLAG | (1 << 7) | (1 << 6) | (3 << 16) |
+                        (3 << 4)),
         "shadow"))
 
     cube_cycles = 0
@@ -2335,16 +2533,6 @@ def main() -> int:
         "TEX.CUBE non-cube descriptor faults code 1", cshprog, image, bank,
         1, "tex_cube_shadow_2d.dump")
     faults += 1
-    image = overlay_cube(cshprog)
-    bank = bytearray(cbank)
-    put_desc(image, bank, **cube_desc(
-        filt=0, width=4, height=4, pitch=4, fmt=12, mip_count=1,
-        base=CUBE_DEPTH[12], layer_count=6,
-        flags=CUBE_FLAG | (1 << 6) | (1 << 4) | (3 << 16)))
-    cube_cycles += expect_cube_fault(
-        "cube implicit-LOD compare with anisotropy faults code 1",
-        cshprog, image, bank, 1, "tex_cube_shadow_aniso.dump")
-    faults += 1
     # Legacy TEX.GRAD cube compare (reference slot conflicts with z) faults.
     gprog_c = assembler.assemble_file(GRAD_SRC)
     image = bytearray(gprog_c.image())
@@ -2359,16 +2547,6 @@ def main() -> int:
     cube_cycles += expect_cube_fault(
         "cube compare implicit-LOD TEX.GRAD faults code 1",
         gprog_c, image, bank, 1, "tex_cube_cmp_grad.dump")
-    faults += 1
-    image = overlay_cube(cdprog)
-    bank = bytearray(cbank)
-    put_desc(image, bank, **cube_desc(
-        filt=0, width=4, height=4, pitch=4, fmt=12, mip_count=1,
-        base=CUBE_DEPTH[12], layer_count=6,
-        flags=CUBE_FLAG | (1 << 6) | (1 << 4) | (3 << 16)))
-    cube_cycles += expect_cube_fault(
-        "cube compare with anisotropy faults code 1", cdprog, image, bank,
-        1, "tex_cube_cmp_aniso.dump")
     faults += 1
     # Zero/NaN directions and out-of-range cube array indices fault code 3.
     image = bytearray(cimage)

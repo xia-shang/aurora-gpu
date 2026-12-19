@@ -213,7 +213,8 @@ constexpr uint32_t TEXTURE_BORDER_MASK = 0x3u;
 constexpr uint32_t TEXTURE_ANISO_SHIFT = 4;
 constexpr uint32_t TEXTURE_ANISO_MASK = 0x3u;
 constexpr uint32_t TEXTURE_ANISO_MAX = 8;
-// Bit 6: depth compare enable (needs format 12..15, TEX only, 1x anisotropy).
+// Bit 6: depth compare enable (needs format 12..15); compare may be combined
+// with anisotropy for per-tap compare/PCF ellipse/W averaging (G6.6p).
 constexpr uint32_t TEXTURE_FLAG_COMPARE = 1u << 6;
 // Bit 7: arrayed descriptor coordinate.  For a 2D descriptor this is a 2D
 // array sampler with a per-lane layer coordinate in ra+7; for a cube
@@ -242,8 +243,8 @@ constexpr uint32_t TEXTURE_MAX_LAYERS = 64;
 // directions and out-of-range cube indices deterministically fault with code
 // 3.  Cube TLD is rejected loudly with descriptor code 1.  Cube/cube-array
 // shadow compare supports both explicit Lod 0 TEX and the implicit-LOD
-// TEX.CUBE (class-5 opcode 9) gradient encoding; compare+anisotropy remains
-// rejected loudly.
+// TEX.CUBE (class-5 opcode 9) gradient encoding, with bounded compare
+// anisotropy on both (G6.6p).
 constexpr uint32_t TEXTURE_FLAG_CUBE = 1u << 27;
 constexpr uint32_t TEXTURE_CUBE_FACES = 6;
 constexpr uint32_t TEXTURE_CUBE_MAX_LAYERS = 60;
@@ -255,7 +256,9 @@ constexpr uint32_t TEXTURE_CUBE_MAX_LAYERS = 60;
 // TEX.GRAD, signed i32 for TLD), using the same operand slot as 2D array
 // layers.  Bits 29..30 carry the 2-bit W address mode (0 clamp, 1 repeat,
 // 2 mirrored, 3 border) and must be zero on non-volume descriptors.  BC/ASTC
-// compression and anisotropy are rejected loudly for volumes.  Mip levels
+// compression is rejected loudly for volumes; G6.6p supports bounded volume
+// anisotropy through the optional TEX.GRAD rc W-gradient register pair (see
+// texture_aniso_volume below).  Mip levels
 // halve width, height and depth (minimum 1); each level stores depth_i slices
 // of pitch_i * rows_i bytes.
 constexpr uint32_t TEXTURE_FLAG_VOLUME = 1u << 28;
@@ -662,6 +665,109 @@ inline int32_t texture_aniso_ellipse_offset(uint32_t taps, uint32_t idx) {
     return static_cast<int32_t>(
         (2 * static_cast<int64_t>(idx) + 1 - static_cast<int64_t>(taps)) *
         32768ll);
+}
+
+// G6.6p bounded 3D/volume footprint contract shared by the RefBackend,
+// Python emulator, RTL TMU and TMU testbench.  The in-plane U/V covariance and
+// major eigenvector reuse texture_aniso_ellipse(); W uses the signed scaled
+// components e = ddx_w*depth and f = ddy_w*depth (same saturation/cap as the
+// U/V components).  The W footprint length is wLen = max(|e|,|f|).  Its tap
+// tier is 1 when maxAniso <= 1 or wLen == 0, maxAniso when the in-plane minor
+// length is zero, else 8/4/2 when capped and wLen is at least 8/4/2 times the
+// in-plane minor length.  A bounded total sub-sample budget of 4 for linear
+// filtering (each 3D sample is 8 raw fetches = 4 bilinear x 2 W slices, so at
+// most 32 raw fetches) or 8 for nearest filtering (one raw fetch per sample)
+// limits the product uvTaps*wTaps: wTaps is clipped to the budget first and
+// uvTaps is clipped to max(1, budget/wTaps).  W samples use the same centred
+// offsets (2*s+1-wTaps)*32768 Q16.16 texels as the in-plane ellipse; UV taps
+// use the rotated ellipse offsets for uvTaps.  The implicit-LOD minor length
+// is min(uvMinorLen, wLen) when wLen != 0, else uvMinorLen.  Non-gradient
+// fixed-axis filtering uses uvTaps = min(maxAniso, budget), wTaps = 1, no
+// ellipse rotation and wLen = 0.
+struct TextureAnisoVolume {
+    uint32_t uv_taps = 1;
+    uint32_t w_taps = 1;
+    uint32_t subsamples = 1;
+    int32_t cos_q16 = 65536;
+    int32_t sin_q16 = 0;
+    uint32_t minor_len_q16 = 0;
+    uint32_t major_len_q16 = 0;
+    uint32_t w_len_q16 = 0;
+};
+
+inline uint32_t texture_aniso_budget(uint32_t linear_filter) {
+    return linear_filter ? 4u : 8u;
+}
+
+inline TextureAnisoVolume texture_aniso_volume_fixed(uint32_t max_aniso,
+                                                      uint32_t budget) {
+    TextureAnisoVolume v;
+    uint32_t b = budget < 1u ? 1u : (budget > 8u ? 8u : budget);
+    uint32_t uv = max_aniso < 1u ? 1u : max_aniso;
+    if (uv > b) uv = b;
+    v.uv_taps = uv;
+    v.w_taps = 1;
+    v.subsamples = uv;
+    return v;
+}
+
+inline TextureAnisoVolume texture_aniso_volume(int32_t a, int32_t b,
+                                                int32_t c, int32_t d,
+                                                int32_t e, int32_t f,
+                                                uint32_t max_aniso,
+                                                uint32_t budget) {
+    TextureAnisoVolume v;
+    if (max_aniso <= 1u) {
+        v.uv_taps = 1;
+        v.w_taps = 1;
+        v.subsamples = 1;
+        return v;
+    }
+    const TextureAnisoEllipse ep = texture_aniso_ellipse(a, b, c, d,
+                                                          max_aniso);
+    v.cos_q16 = ep.cos_q16;
+    v.sin_q16 = ep.sin_q16;
+    v.major_len_q16 = ep.major_len_q16;
+    const uint64_t ae = e < 0 ? static_cast<uint64_t>(-static_cast<int64_t>(e))
+                              : static_cast<uint64_t>(e);
+    const uint64_t af = f < 0 ? static_cast<uint64_t>(-static_cast<int64_t>(f))
+                              : static_cast<uint64_t>(f);
+    const uint64_t wlen64 = std::min<uint64_t>(
+        ae > af ? ae : af, TEXTURE_ANISO_CAP);
+    const uint32_t wlen = static_cast<uint32_t>(wlen64);
+    v.w_len_q16 = wlen;
+    uint32_t wt = 1;
+    if (wlen != 0) {
+        if (ep.minor_len_q16 == 0) {
+            wt = max_aniso;
+        } else if (max_aniso >= 8u &&
+                   wlen64 >= 8ull * ep.minor_len_q16) {
+            wt = 8;
+        } else if (max_aniso >= 4u &&
+                   wlen64 >= 4ull * ep.minor_len_q16) {
+            wt = 4;
+        } else if (max_aniso >= 2u &&
+                   wlen64 >= 2ull * ep.minor_len_q16) {
+            wt = 2;
+        }
+    }
+    uint32_t bud = budget < 1u ? 1u : (budget > 8u ? 8u : budget);
+    if (wt > bud) wt = bud;
+    uint32_t max_uv = bud / wt;
+    if (max_uv == 0) {
+        wt = bud;
+        max_uv = 1;
+    }
+    uint32_t uv = ep.taps;
+    if (uv > max_uv) uv = max_uv;
+    if (uv < 1u) uv = 1u;
+    v.uv_taps = uv;
+    v.w_taps = wt;
+    v.subsamples = uv * wt;
+    v.minor_len_q16 = wlen != 0
+                          ? std::min<uint32_t>(ep.minor_len_q16, wlen)
+                          : ep.minor_len_q16;
+    return v;
 }
 
 inline int32_t texture_aniso_fixed_offset(uint32_t taps, uint32_t idx) {

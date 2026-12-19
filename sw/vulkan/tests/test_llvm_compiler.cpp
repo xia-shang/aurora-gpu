@@ -1500,6 +1500,8 @@ void test_array_textures() {
         } vcases[] = {
             {"array_bad_3d.frag.spv", "@aurora.texture_sample_grad_3d",
              "TEX.GRAD"},
+            {"volume_aniso.frag.spv", "@aurora.texture_sample_grad_3d",
+             "TEX.GRAD"},
             {"volume_lod.frag.spv", "@aurora.texture_sample_3d", "TEX"},
             {"volume_fetch_u.spv", "@aurora.texture_fetch_i32_3d", "TLD"},
             {"volume_sample_u.spv", "@aurora.texture_sample_i32_3d", "TEX"},

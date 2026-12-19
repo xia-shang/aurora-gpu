@@ -20,7 +20,7 @@ import os
 import subprocess
 import sys
 
-CASES = 4
+CASES = 7
 SIZE = 16
 INT_BYTES = 4 * 32 * 16
 BYTES = CASES * SIZE * SIZE * 4 + INT_BYTES
@@ -38,6 +38,9 @@ MARKERS = (
     "volume trilinear linear",
     "volume trilinear mip blend",
     "volume explicit Lod0",
+    "volume aniso 4x U-major nearest",
+    "volume aniso 4x U-major linear",
+    "volume aniso 8x V/W-major linear",
     "volume slice bands distinct",
     "volume RGBA8_UINT texelFetch",
     "volume RGBA8_SINT texelFetch",
@@ -64,7 +67,6 @@ MARKERS = (
     "3D view over mip count rejected loudly",
     "sampler3D with 2D view rejected loudly",
     "sampler2D with 3D view rejected loudly",
-    "sampler3D anisotropy rejected loudly",
     "volume bad copy matrix",
 )
 

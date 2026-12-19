@@ -2586,12 +2586,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         return true;
     }
     if (name == "@aurora.texture_sample_grad_array" ||
-        name == "@aurora.texture_sample_dref_grad_array" ||
-        name == "@aurora.texture_sample_grad_3d" ||
-        name == "@aurora.texture_sample_dref_grad_3d") {
-        // ra+0=u, +1=v, +2..+5=gradients, +6=reference (dref), +7=layer/W.
-        const bool dref = name == "@aurora.texture_sample_dref_grad_array" ||
-                          name == "@aurora.texture_sample_dref_grad_3d";
+        name == "@aurora.texture_sample_dref_grad_array") {
+        // ra+0=u, +1=v, +2..+5=gradients, +6=reference (dref), +7=layer.
+        const bool dref = name == "@aurora.texture_sample_dref_grad_array";
         int64_t desc = 0, comp = 0;
         if (!int_arg(0, &desc)) return false;
         if (!dref && !int_arg(8, &comp)) return false;
@@ -2616,6 +2613,59 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd, kArrBlock,
                                desc_reg, aisa::TYP_F32));
         if (dref) free_regs(desc_reg, 1);
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        const int src = dref ? kArrRd : kArrRd + static_cast<int>(comp);
+        b_.emit(aisa::make_mov(out, src));
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.texture_sample_grad_3d" ||
+        name == "@aurora.texture_sample_dref_grad_3d") {
+        // G6.6p volume gradient form: ra+0=u, +1=v, +2..+5=UV gradients,
+        // +6=reference (dref), +7=W; rc names a two-register pair holding the
+        // raw (ddx_w, ddy_w) F32 derivatives.  The intrinsic signature places
+        // the W derivatives before the component/reference argument.
+        const bool dref = name == "@aurora.texture_sample_dref_grad_3d";
+        int64_t desc = 0, comp = 0;
+        if (!int_arg(0, &desc)) return false;
+        if (!dref && !int_arg(10, &comp)) return false;
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: TEX.GRAD 3D descriptor offset out of range");
+        if (!dref && (comp < 0 || comp > 3))
+            return fail("LLVM backend: TEX.GRAD 3D component out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 2, 4) || !put_arg(kArrBlock + 3, 5) ||
+            !put_arg(kArrBlock + 4, 6) || !put_arg(kArrBlock + 5, 7) ||
+            !put_arg(kArrBlock + 7, 3))
+            return false;
+        const int wreg = alloc_regs(2);
+        if (wreg < 0) return false;
+        if (!put_arg(wreg, 8) || !put_arg(wreg + 1, 9)) {
+            free_regs(wreg, 2);
+            return false;
+        }
+        int desc_reg = kArrBlock + 6;
+        if (dref) {
+            if (!put_arg(kArrBlock + 6, 10)) {
+                free_regs(wreg, 2);
+                return false;
+            }
+            desc_reg = alloc_regs(1);
+            if (desc_reg < 0) {
+                free_regs(wreg, 2);
+                return false;
+            }
+            materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+        } else {
+            materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+        }
+        aisa::Instr tex = aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd,
+                                         kArrBlock, desc_reg, aisa::TYP_F32);
+        tex.rc = static_cast<uint8_t>(wreg);
+        b_.emit(tex);
+        if (dref) free_regs(desc_reg, 1);
+        free_regs(wreg, 2);
         const int out = alloc_regs(1);
         if (out < 0) return false;
         const int src = dref ? kArrRd : kArrRd + static_cast<int>(comp);

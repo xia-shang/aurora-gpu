@@ -72,8 +72,8 @@ def main() -> int:
                 failures.append(f"{backend} run did not execute '{needle}'")
         if "maxAnisotropy above 8 rejected loudly" not in log:
             failures.append(f"{backend} run did not reject maxAnisotropy > 8")
-        if "compare + anisotropy rejected loudly" not in log:
-            failures.append(f"{backend} run did not reject compare+aniso")
+        if "compare + anisotropy accepted" not in log:
+            failures.append(f"{backend} run did not accept compare+aniso")
     if "Verilator RTL simulator backend" not in rtl_log:
         failures.append("RTL run did not use the SimBackend")
     if "aurora-gfx-rtl: draw" not in rtl_log:

@@ -791,7 +791,7 @@ data; the larger L1 is why `l2_bench` now uses a 48 KiB working set (§6.1 of
 docs/perf).
 
 
-### 3.6 Texture unit memory and filtering contract (G6.6b–n)
+### 3.6 Texture unit memory and filtering contract (G6.6b–p)
 
 The texture unit (`TextureUnit.scala`) is a read-only client of the memory
 hierarchy through a per-CU 4 KiB 2-way 64-byte-line texture cache
@@ -816,11 +816,21 @@ fault code 1 loudly. Single-tap nearest keeps face-edge clamping. The tap
 mapping table, elliptical covariance/eigenvector/tap contract and cube
 direction mapping are shared by the RTL (`TextureUnit.scala`), emulator,
 RefBackend (`texture_cube_seamless_tap`, `texture_aniso_ellipse`) and TMU
-testbench. Volume descriptors still reject anisotropy loudly because the
-W derivative is outside the bounded operand block. The TMU still has no
-shared L0/L1T hierarchy or MMU-translated texture addresses; its physical
-reads remain bounded by the descriptor fields like the rest of the bring-up
-memory paths.
+testbench. G6.6p extends the same exact contract to 3D volumes and
+shadow-compare sampling: `TEX.GRAD` on a volume reads the optional `rc`
+register pair as `(ddx_w, ddy_w)`, scales them by the descriptor depth,
+combines the UV ellipse taps with W taps selected from the W/minor footprint
+ratio under a capped total of 4 sub-samples for linear filtering (at most 32
+raw taps) or 8 for nearest filtering, and uses centred Q16.16 W offsets;
+compare+anisotropy is enabled for depth formats (2D, array, cube/cube-array
+and volume) with per-tap compare/PCF averaged by the same equal-tap weights.
+Unsupported integer/BC/ASTC/TLD anisotropy, compare on colour, depth without
+compare, compare with TLD/TXL, legacy cube-compare `TEX.GRAD` without `rc`,
+non-cube `TEX.CUBE` and non-square cube faces fault code 1 loudly. Volume
+descriptors still reject compression and bound depth to 1..256. The TMU still
+has no shared L0/L1T hierarchy or MMU-translated texture addresses; its
+physical reads remain bounded by the descriptor fields like the rest of the
+bring-up memory paths.
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):

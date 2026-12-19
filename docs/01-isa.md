@@ -450,7 +450,7 @@ A v2 machine implements the warp semantics in `16-aisa-v2.md` §4.5 / §9.8.
 | 3 | `TLD` | texel fetch (integer coords, no filter) |
 | 4 | `TXQ` | query size/levels |
 | 5 | `TEX.1D` | 1D sample |
-| 6 | `TEX.GRAD` | sample with implicit LOD from gradients (`ra+2..ra+5`) |
+| 6 | `TEX.GRAD` | sample with implicit LOD from gradients (`ra+2..ra+5`; optional `rc` W-gradient pair on volumes) |
 | 7 | `SUQ` | surface query |
 | 8 | `TXG` | gather 4 texels |
 | 9 | `TEX.CUBE` | cube map |
@@ -464,7 +464,10 @@ semantics (`TXL` LOD in `ra+2`, `TEX` compare reference in `ra+2`).  G6.6j
 adds an additive array-layer operand at `ra+7` for arrayed descriptors
 (F32 layer coordinate for `TEX`/`TXL`/`TEX.GRAD`, signed i32 layer for `TLD`);
 non-arrayed 2D descriptors ignore `ra+7` and keep the original register
-encodings.
+encodings. G6.6k adds `TEX.CUBE` (opcode 9) and `ra+6` cube direction z;
+G6.6l uses `ra+7` for volume W/z; G6.6p allows `TEX.GRAD`'s optional `rc`
+field on volume descriptors to name the first of two registers holding the
+raw `(ddx_w, ddy_w)` F32 gradients (ignored by non-volume descriptors).
 
 ## 10. MMA class (6)
 

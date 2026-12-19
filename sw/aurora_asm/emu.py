@@ -1841,16 +1841,19 @@ class _Sim:
         bounded rotated elliptical anisotropy (TEX.GRAD forms the derivative
         covariance, uses its major eigenvector and minor-axis LOD with a
         bounded 1/2/4/8-tap budget; TEX/TXL keep the fixed U-axis maximum;
-        compare+aniso is rejected; cube shadow implicit LOD uses TEX.CUBE
-        opcode 9 with the compare reference in rc) are implemented.  G6.6j adds
+        G6.6p extends this to volume U/V/W footprints with a capped UV*W
+        sub-sample budget and supports compare+anisotropy per tap; cube shadow
+        implicit LOD uses TEX.CUBE opcode 9 with the compare reference in rc)
+        are implemented.  G6.6j adds
         bounded 2D array images (TEXTURE_FLAG_ARRAYED, layer count in the high
         16 bits of MIP_COUNT, layer coordinate in ra+7); G6.6k adds bounded
         cube/cube-array descriptors (flag bit 27; face mapping from direction
         x/y/z in ra+0/1/6 and cube index in ra+7).  G6.6l adds bounded volume
         (3D) descriptors (flag bit 28, depth in the high 16 bits of MIP_COUNT,
         W address mode in flags bits 29..30, normalized W / signed TLD z in
-        ra+7): nearest, trilinear U/V+W, mip depth halving, integer/compare
-        and deterministic z faults; compressed/anisotropic volumes reject
+        ra+7): nearest, trilinear U/V+W, mip depth halving, integer/compare,
+        G6.6p bounded U/V/W anisotropy and compare+anisotropy, and
+        deterministic z faults; compressed volumes reject
         loudly.
         """
         op = inst.op_base
@@ -1947,10 +1950,10 @@ class _Sim:
         if (flags & (1 << 6)) and not depth_fmt:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX compareEnable needs an R8/R16/D16/D32 format")
-        if aniso_code != 0 and (compare or integer or compressed or depth_fmt):
+        if aniso_code != 0 and (integer or compressed):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         "TEX anisotropy needs a colour format and no "
-                         "compare/integer/BC sampling")
+                         "TEX anisotropy needs a colour or depth format and "
+                         "no integer/BC/ASTC sampling")
         if aniso_code != 0 and tld:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX anisotropy does not apply to TLD fetches")
@@ -1988,9 +1991,6 @@ class _Sim:
             if compressed:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX 3D compressed formats are not supported")
-            if aniso_code != 0:
-                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                             "TEX 3D anisotropy is not supported")
             if layer_count_raw < 1 or layer_count_raw > 256:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"TEX 3D depth {layer_count_raw} is outside "
@@ -2348,27 +2348,58 @@ class _Sim:
                     scaled_deriv(reg(4), width),
                     scaled_deriv(reg(5), height))
 
-        def grad_info(lane: int) -> tuple[bool, int, int, int, int]:
-            """Anisotropy selection: (ellipse, taps, cos, sin, lod_rho).
+        def grad_info(lane: int) -> tuple[bool, int, int, int, int, int]:
+            """Anisotropy selection: (ellipse, uv_taps, w_taps, cos, sin, rho).
 
             TEX/TXL have no derivatives and keep the fixed U-axis maximum.
             Non-anisotropic TEX.GRAD keeps the historical L-infinity LOD and
             one tap.  Anisotropic TEX.GRAD uses the shared covariance /
-            eigenvector / minor-axis-LOD ellipse contract.
+            eigenvector / minor-axis-LOD ellipse contract; for volume
+            descriptors the signed W gradients in rc/rc+1 extend it to the
+            shared bounded 3D/volume contract (backend.hpp
+            texture_aniso_volume).
             """
+            budget = 4 if filt == 1 else 8
             if not grad:
-                return False, aniso, 65536, 0, 0
+                if volume:
+                    uv = min(aniso, budget)
+                    return False, uv, 1, 65536, 0, 0
+                return False, aniso, 1, 65536, 0, 0
             if aniso <= 1:
-                return False, 1, 65536, 0, grad_rho(lane)
+                return False, 1, 1, 65536, 0, grad_rho(lane)
+
             def reg(k: int) -> int:
                 return self._read_reg(warp, lane, inst.ra + k, inst.ra_uni)
+
             a = scaled_deriv_signed(reg(2), width)
             b = scaled_deriv_signed(reg(3), height)
             c = scaled_deriv_signed(reg(4), width)
             d = scaled_deriv_signed(reg(5), height)
             taps, cos_q, sin_q, minor_len, _major = aniso_ellipse(
                 a, b, c, d, aniso)
-            return True, taps, cos_q, sin_q, minor_len
+            if not volume:
+                return True, taps, 1, cos_q, sin_q, minor_len
+            # G6.6p bounded volume/W contract (backend.hpp).
+            de = scaled_deriv_signed(
+                self._read_reg(warp, lane, inst.rc, False), depth)
+            df = scaled_deriv_signed(
+                self._read_reg(warp, lane, (inst.rc + 1) & 31, False), depth)
+            wlen = min(max(abs(de), abs(df)), ANISO_CAP)
+            w_raw = 1
+            if wlen != 0:
+                if minor_len == 0:
+                    w_raw = aniso
+                elif aniso >= 8 and wlen >= 8 * minor_len:
+                    w_raw = 8
+                elif aniso >= 4 and wlen >= 4 * minor_len:
+                    w_raw = 4
+                elif aniso >= 2 and wlen >= 2 * minor_len:
+                    w_raw = 2
+            w_taps = min(w_raw, budget)
+            max_uv = max(1, budget // w_taps)
+            uv_taps = max(1, min(taps, max_uv))
+            rho = min(minor_len, wlen) if wlen != 0 else minor_len
+            return True, uv_taps, w_taps, cos_q, sin_q, rho
 
         def layer_from_f32_bits(bits: int, count: int) -> int:
             sign = (bits >> 31) & 1
@@ -2483,22 +2514,23 @@ class _Sim:
 
         def sample_level(i: int, qu: int, qv: int, lane: int,
                          layer: int, du: int = 0, dv: int = 0,
-                         qw: int = 0) -> tuple[int, int, int, int]:
+                         qw: int = 0,
+                         dw: int = 0) -> tuple[int, int, int, int]:
             w, h = level_dims(i)
             if volume:
                 d = level_depth(i)
                 if filt == 0:
-                    x = clamp_index((qu * w) >> 16, w)
-                    y = clamp_index((qv * h) >> 16, h)
-                    z = clamp_index((qw * d) >> 16, d)
+                    x = clamp_index((qu * w + du) >> 16, w)
+                    y = clamp_index((qv * h + dv) >> 16, h)
+                    z = clamp_index((qw * d + dw) >> 16, d)
                     if compare:
                         b = cmp_bit(texel_raw(i, x, y, lane, 0, z),
                                     ref_bits, ref_float)
                         return (b, b, b, b)
                     return texel(i, x, y, lane, 0, z)
-                fxs = qu * w - 32768
-                fys = qv * h - 32768
-                fzs = qw * d - 32768
+                fxs = qu * w + du - 32768
+                fys = qv * h + dv - 32768
+                fzs = qw * d + dw - 32768
                 x0 = fxs >> 16
                 y0 = fys >> 16
                 z0 = fzs >> 16
@@ -2606,20 +2638,24 @@ class _Sim:
             return max(grad_components(lane))
 
         def aniso_level(i: int, qu: int, qv: int, lane: int, layer: int,
-                        ellipse: bool, cos_q: int, sin_q: int, n: int,
+                        ellipse: bool, cos_q: int, sin_q: int, uv_n: int,
+                        w_n: int = 1,
                         qw: int = 0) -> tuple[int, int, int, int]:
-            deltas = []
-            for idx in range(n):
-                if ellipse:
-                    off = ellipse_offset(n, idx)
-                    deltas.append(rotate_offset(cos_q, sin_q, off))
-                else:
-                    deltas.append((fixed_offset(n, idx), 0))
-            samples = [sample_level(i, qu, qv, lane, layer, du, dv, qw)
-                       for du, dv in deltas]
-            return tuple(
-                (sum(v[ch] for v in samples) + n // 2) // n
-                for ch in range(4))  # type: ignore[return-value]
+            totals = [0, 0, 0, 0]
+            for sw in range(w_n):
+                dw = ellipse_offset(w_n, sw) if w_n > 1 else 0
+                for idx in range(uv_n):
+                    if ellipse:
+                        off = ellipse_offset(uv_n, idx)
+                        du, dv = rotate_offset(cos_q, sin_q, off)
+                    else:
+                        du, dv = fixed_offset(uv_n, idx), 0
+                    s = sample_level(i, qu, qv, lane, layer, du, dv, qw, dw)
+                    for ch in range(4):
+                        totals[ch] += s[ch]
+            n = uv_n * w_n
+            return tuple((totals[ch] + n // 2) // n
+                         for ch in range(4))  # type: ignore[return-value]
 
         def outside01(x: float) -> bool:
             return not math.isfinite(x) or x < 0.0 or x > 1.0
@@ -2736,7 +2772,7 @@ class _Sim:
                         if not math.isfinite(lodf):
                             lodf = 0.0
                     lodf = min(max(lodf, 0.0), 32.0)
-                    ellipse_en, aniso_taps, aniso_cos, aniso_sin, \
+                    ellipse_en, aniso_uv, aniso_w, aniso_cos, aniso_sin, \
                         aniso_rho = grad_info(lane)
                     if grad:
                         lq = lod_from_rho(aniso_rho)
@@ -2763,10 +2799,10 @@ class _Sim:
                             wgt = 0
                         ca = aniso_level(a, qu, qv, lane, layer,
                                          ellipse_en, aniso_cos, aniso_sin,
-                                         aniso_taps, qw)
+                                         aniso_uv, aniso_w, qw)
                         cb = aniso_level(b, qu, qv, lane, layer,
                                          ellipse_en, aniso_cos, aniso_sin,
-                                         aniso_taps, qw)
+                                         aniso_uv, aniso_w, qw)
                         c = tuple(
                             (ca[ch] * (65536 - wgt) + cb[ch] * wgt + 32768)
                             >> 16 for ch in range(4))  # type: ignore[assignment]
@@ -2774,7 +2810,7 @@ class _Sim:
                         mip = min((lq + 0x8000) >> 16, mips - 1)
                         c = aniso_level(mip, qu, qv, lane, layer,
                                         ellipse_en, aniso_cos, aniso_sin,
-                                        aniso_taps, qw)
+                                        aniso_uv, aniso_w, qw)
                     out = [encode(v) for v in c]
             for n in range(4):
                 self._write_reg(warp, lane, inst.rd + n, out[n])

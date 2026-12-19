@@ -19,7 +19,7 @@ import os
 import subprocess
 import sys
 
-CASES = 8
+CASES = 9
 SIZE = 16
 BYTES = CASES * SIZE * SIZE * 4
 TIMEOUT = 3600
@@ -36,6 +36,7 @@ MARKERS = (
     "cube shadow compare nearest",
     "cube implicit-LOD shadow compare nearest",
     "cube implicit-LOD shadow compare linear",
+    "cube implicit-LOD shadow compare aniso linear",
     "cube six face coverage",
     "cube flag with 5 layers rejected loudly",
     "cube flag with 8 layers rejected loudly",
