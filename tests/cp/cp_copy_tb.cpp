@@ -1,5 +1,6 @@
-// Verilator directed testbench for the A5b bounded COPY/FILL engine and CP
-// integration. It drives CommandProcessor directly with:
+// Verilator directed testbench for the A5b/A5c bounded COPY/FILL engine and
+// CP integration (byte-granular transfers, memmove overlap, scatter-gather
+// lists and CP-VM translation). It drives CommandProcessor directly with:
 //   * an independent 512 KiB flat backing store with 64-byte line reads and
 //     strobed writes (io_mem),
 //   * a separate CP-VM page-table walker channel (io_mmuMem),
@@ -10,14 +11,20 @@
 //     no-op, line-crossing source/destination offsets, byte-exact destination
 //     writes with surrounding sentinels, fence-after/IRQ-on-complete retirement
 //     and copyStats counters/evidence;
-//   * overlap rejection (0x59) with unchanged memory and clearFault recovery
-//     after repairing the descriptor at the saved head;
-//   * bad descriptor/mode/reserved/size/alignment/range faults (0x57/0x58)
-//     with opcode/address/access/head evidence, unknown opcode (0x40), and
+//   * strict no-overlap mode fault (0x59) with unchanged memory and
+//     clearFault recovery after repairing the descriptor at the saved head;
+//   * byte-granular unaligned COPY/FILL, deterministic memmove direction for
+//     both overlap directions and the 64 KiB bound;
+//   * 16-entry scatter-gather COPY/FILL lists with all-or-nothing validation,
+//     sequential execution, list head/tail/count/status/bytes evidence and
+//     the list negative matrix (count/alignment/fields/nested/overlap/range);
+//   * bad descriptor/mode/reserved/size/range faults (0x57/0x58) with
+//     opcode/address/access/head evidence, unknown opcode (0x40), and
 //     packet-mode COPY/FILL framing;
 //   * CP-VM translated COPY/FILL over Sv39 (VA != PA, cross-page source and
 //     destination) plus source (0x5a) / destination (0x5b) translation faults
-//     with detailed walker code and last-fault evidence.
+//     with detailed walker code and last-fault evidence, including list entry
+//     descriptor translation and stop-at-fault list execution.
 //
 // Build/run with tests/cp/run_copy.sh.
 
@@ -54,6 +61,12 @@ static constexpr uint8_t FAULT_COPY_BAD_ARG = 0x58;
 static constexpr uint8_t FAULT_COPY_OVERLAP = 0x59;
 static constexpr uint8_t FAULT_COPY_VM_SRC = 0x5a;
 static constexpr uint8_t FAULT_COPY_VM_DST = 0x5b;
+
+static constexpr uint32_t MODE_BYTE_FILL = 0x1;
+static constexpr uint32_t MODE_LIST = 0x2;
+static constexpr uint32_t MODE_REJECT_OVERLAP = 0x4;
+static constexpr uint32_t MAX_LIST_ENTRIES = 16;
+static constexpr uint32_t MAX_COPY_BYTES = 64 * 1024;
 
 static constexpr uint32_t SRC = 0x10000;
 static constexpr uint32_t DST1 = 0x11000;
@@ -167,6 +180,23 @@ static void putCopyDesc(uint64_t addr, uint64_t src, uint64_t dst,
   put32(addr + 0x14, pattern);
   put32(addr + 0x18, mode);
   for (int i = 0; i < 9; i++) put32(addr + 0x1c + 4 * i, 0);
+}
+
+static void putListDesc(uint64_t addr, uint64_t listAddr, uint32_t count) {
+  put64(addr + 0x00, 0);
+  put64(addr + 0x08, 0);
+  put32(addr + 0x10, 0);
+  put32(addr + 0x14, 0);
+  put32(addr + 0x18, MODE_LIST);
+  put32(addr + 0x1c, count);
+  put64(addr + 0x20, listAddr);
+  for (int i = 0; i < 6; i++) put32(addr + 0x28 + 4 * i, 0);
+}
+
+static void putListEntry(uint64_t listAddr, uint32_t idx, uint64_t src,
+                         uint64_t dst, uint32_t len, uint32_t pattern = 0,
+                         uint32_t mode = 0) {
+  putCopyDesc(listAddr + 64ull * idx, src, dst, len, pattern, mode);
 }
 
 static uint32_t pktHeader(uint32_t opcode, uint32_t count) {
@@ -522,7 +552,17 @@ static void checkPattern(uint64_t addr, const std::vector<uint8_t> &expect,
 static void checkBytes(uint64_t addr, const std::vector<uint8_t> &b,
                        const std::string &what) {
   const std::vector<uint8_t> got = getBytes(addr, b.size());
-  check(got == b, what);
+  if (got != b) {
+    for (size_t i = 0; i < b.size(); i++) {
+      if (got[i] != b[i]) {
+        std::fprintf(stderr,
+                     "FAIL: %s first diff at +0x%zx got 0x%02x expected 0x%02x\n",
+                     what.c_str(), i, got[i], b[i]);
+        break;
+      }
+    }
+    failures++;
+  }
 }
 
 static void fillRange(uint64_t addr, size_t count, uint8_t v) {
@@ -590,8 +630,9 @@ int main(int argc, char **argv) {
   putCmd(0x2000, 0x40, OP_COPY, 1, 64, 0x18100);
 
   // Negative descriptors/rings (each has its own one-command ring).
-  putCopyDesc(0x18200, SRC, SRC + 0x10, 0x40);
-  putCmd(0x2100, 0x00, OP_COPY, 0, 64, 0x18200);  // overlap for recovery
+  // Strict no-overlap COPY (mode bit2) for the 0x59 fault/recovery phase.
+  putCopyDesc(0x18200, SRC, SRC + 0x10, 0x40, 0, MODE_REJECT_OVERLAP);
+  putCmd(0x2100, 0x00, OP_COPY, 0, 64, 0x18200);  // strict overlap recovery
 
   auto negRing = [](uint32_t base, uint32_t opcode, uint16_t size,
                     uint64_t payload) {
@@ -601,13 +642,13 @@ int main(int argc, char **argv) {
   negRing(0x2200, OP_COPY, 64, 0x18300);
   putCopyDesc(0x18340, 4, DST5, 0x40, 0xABCDEF01, 0);  // FILL src nonzero
   negRing(0x2300, OP_FILL, 64, 0x18340);
-  putCopyDesc(0x18380, 0, DST5, 0x40, 0xABCDEF01, 2);  // FILL mode reserved
+  putCopyDesc(0x18380, 0, DST5, 0x40, 0xABCDEF01, 4);  // FILL mode reserved
   negRing(0x2400, OP_FILL, 64, 0x18380);
-  putCopyDesc(0x183c0, SRC + 2, DST5, 0x40);  // src misaligned
+  putCopyDesc(0x183c0, SRC, DST5, 0x40, 0, 1);  // COPY mode bit0 invalid
   negRing(0x2500, OP_COPY, 64, 0x183c0);
-  putCopyDesc(0x18400, 0, DST5 + 2, 0x40, 0x55, 0);  // dst misaligned FILL
-  negRing(0x2600, OP_FILL, 64, 0x18400);
-  putCopyDesc(0x18440, SRC, DST5, 0x42);  // length misaligned
+  putCopyDesc(0x18400, 0, DST5, 0x40, 0x55, MODE_BYTE_FILL | 4);
+  negRing(0x2600, OP_FILL, 64, 0x18400);  // FILL mode bit2 invalid
+  putCopyDesc(0x18440, SRC, DST5, 64 * 1024 + 1);  // COPY oversized length
   negRing(0x2700, OP_COPY, 64, 0x18440);
   putCopyDesc(0x18480, 0, DST5, 64 * 1024 + 4, 0x55, 0);  // oversized FILL
   negRing(0x2800, OP_FILL, 64, 0x18480);
@@ -615,13 +656,16 @@ int main(int argc, char **argv) {
   negRing(0x2900, OP_COPY, 64, 0x184c0);
   putCopyDesc(0x18500, SRC, (1ull << 40) - 4, 0x10);  // dest range overflow
   negRing(0x2a00, OP_COPY, 64, 0x18500);
-  putCopyDesc(0x18540, SRC, SRC, 0x40);  // full overlap
-  negRing(0x2b00, OP_COPY, 64, 0x18540);
-  putCopyDesc(0x18580, SRC + 2, SRC + 2, 0);  // zero length still aligned
+  putCopyDesc(0x18540, SRC, SRC + 0x10, 0x40, 0, MODE_REJECT_OVERLAP);
+  negRing(0x2b00, OP_COPY, 64, 0x18540);  // strict overlap policy fault
+  putCopyDesc(0x18580, 1ull << 40, DST5, 0);  // zero length still range-checked
   negRing(0x2c00, OP_COPY, 64, 0x18580);
   negRing(0x2d00, OP_COPY, 32, 0x18580);  // bad legacy header size
   putCopyDesc(0x185c0, SRC, DST5, 0x40);
-  negRing(0x2e00, OP_COPY, 64, 0x185c2);  // misaligned descriptor address
+  put32(0x185c0 + 0x1c, 1);  // non-list reserved word7 nonzero
+  negRing(0x3700, OP_COPY, 64, 0x185c0);  // reserved word7 nonzero
+  putCopyDesc(0x18700, SRC, DST5, 0x40);
+  negRing(0x3800, OP_COPY, 64, 0x18702);  // misaligned descriptor address
   negRing(0x2f00, 0xEE, 0, 0);  // unknown opcode
 
   // Packet-mode ring using COPY and FILL descriptors.
@@ -740,22 +784,22 @@ int main(int argc, char **argv) {
     check(dut->io_copyStats_lastFault == 0, "copyStats lastFault zero");
   }
 
-  // ======================================= phase 2: overlap + clearFault recovery
+  // ============================ phase 2: strict overlap + clearFault recovery
   {
     const std::vector<uint8_t> before = getBytes(SRC, 0x60);
     const uint32_t cmds0 = dut->io_copyStats_cmds;
     const uint32_t faults0 = dut->io_copyStats_faults;
     startCtx(0, 0x2100, 0x10, false);
-    check(runUntilFault(5000), "overlapping COPY raised a fault");
-    check(faultCode() == FAULT_COPY_OVERLAP, "overlap fault code 0x59");
-    check(head() == 0, "overlap fault preserved head");
+    check(runUntilFault(5000), "strict-overlap COPY raised a fault");
+    check(faultCode() == FAULT_COPY_OVERLAP, "strict overlap fault code 0x59");
+    check(head() == 0, "strict overlap fault preserved head");
     check(evValid() && evOpcode() == OP_COPY, "overlap evidence opcode COPY");
     check(evAddr() == SRC + 0x10 && evAccess() == 2,
           "overlap evidence dst address / store side");
     check(evMmuCode() == 0, "overlap evidence mmu code 0");
-    checkBytes(SRC, before, "overlap rejection left memory unchanged");
+    checkBytes(SRC, before, "strict overlap rejection left memory unchanged");
     check(dut->io_copyStats_faults == faults0 + 1,
-          "copyStats faults increased on overlap");
+          "copyStats faults increased on strict overlap");
     check((dut->io_copyStats_lastFault & 0xff) == FAULT_COPY_OVERLAP &&
               ((dut->io_copyStats_lastFault >> 8) & 0xff) == OP_COPY &&
               ((dut->io_copyStats_lastFault >> 16) & 0xf) == 0 &&
@@ -805,11 +849,11 @@ int main(int argc, char **argv) {
             FAULT_COPY_BAD_DESC, OP_FILL, 0x18340, 1);
   expectBad("fill mode reserved", 0x2400, OP_FILL, 64, 0x18380, 0x18380,
             FAULT_COPY_BAD_DESC, OP_FILL, 0x18380, 1);
-  expectBad("copy src misaligned", 0x2500, OP_COPY, 64, 0x183c0, 0x183c0,
-            FAULT_COPY_BAD_ARG, OP_COPY, SRC + 2, 1);
-  expectBad("fill dst misaligned", 0x2600, OP_FILL, 64, 0x18400, 0x18400,
-            FAULT_COPY_BAD_ARG, OP_FILL, DST5 + 2, 2);
-  expectBad("copy length misaligned", 0x2700, OP_COPY, 64, 0x18440, 0x18440,
+  expectBad("copy mode bit0 invalid", 0x2500, OP_COPY, 64, 0x183c0, 0x183c0,
+            FAULT_COPY_BAD_DESC, OP_COPY, 0x183c0, 1);
+  expectBad("fill mode bit2 invalid", 0x2600, OP_FILL, 64, 0x18400, 0x18400,
+            FAULT_COPY_BAD_DESC, OP_FILL, 0x18400, 1);
+  expectBad("copy length oversized", 0x2700, OP_COPY, 64, 0x18440, 0x18440,
             FAULT_COPY_BAD_ARG, OP_COPY, 0x18440, 1);
   expectBad("fill length oversized", 0x2800, OP_FILL, 64, 0x18480, 0x18480,
             FAULT_COPY_BAD_ARG, OP_FILL, 0x18480, 1);
@@ -817,19 +861,21 @@ int main(int argc, char **argv) {
             0x184c0, FAULT_COPY_BAD_ARG, OP_COPY, (1ull << 40) - 4, 1);
   expectBad("copy dest range overflow", 0x2a00, OP_COPY, 64, 0x18500,
             0x18500, FAULT_COPY_BAD_ARG, OP_COPY, (1ull << 40) - 4, 2);
-  expectBad("copy overlap", 0x2b00, OP_COPY, 64, 0x18540, 0x18540,
-            FAULT_COPY_OVERLAP, OP_COPY, SRC, 2);
-  expectBad("zero-length misaligned source", 0x2c00, OP_COPY, 64, 0x18580,
-            0x18580, FAULT_COPY_BAD_ARG, OP_COPY, SRC + 2, 1);
+  expectBad("copy strict overlap", 0x2b00, OP_COPY, 64, 0x18540, 0x18540,
+            FAULT_COPY_OVERLAP, OP_COPY, SRC + 0x10, 2);
+  expectBad("zero-length out-of-range source", 0x2c00, OP_COPY, 64, 0x18580,
+            0x18580, FAULT_COPY_BAD_ARG, OP_COPY, 1ull << 40, 1);
   expectBad("bad legacy size", 0x2d00, OP_COPY, 32, 0x18580, 0x18580,
             FAULT_COPY_BAD_DESC, OP_COPY, 0x18580, 1);
-  expectBad("misaligned descriptor", 0x2e00, OP_COPY, 64, 0x185c2, 0x185c2,
-            FAULT_COPY_BAD_DESC, OP_COPY, 0x185c2, 1);
+  expectBad("non-list reserved word7", 0x3700, OP_COPY, 64, 0x185c0, 0x185c0,
+            FAULT_COPY_BAD_DESC, OP_COPY, 0x185c0, 1);
+  expectBad("misaligned descriptor", 0x3800, OP_COPY, 64, 0x18702, 0x18702,
+            FAULT_COPY_BAD_DESC, OP_COPY, 0x18702, 1);
   // Unknown opcode must still fault loudly (0x40), distinct from COPY/FILL.
   expectBad("unknown opcode", 0x2f00, 0xEE, 0, 0, 0, FAULT_BAD_COMMAND,
             0xEE, 0, 0);
-  check(dut->io_copyStats_faults == faultsBeforeMatrix + 13,
-        "copyStats faults counted matrix (13)");
+  check(dut->io_copyStats_faults == faultsBeforeMatrix + 14,
+        "copyStats faults counted matrix (14)");
   check(dut->io_copyStats_cmds == cmdsBeforeMatrix,
         "matrix validation faults did not increment started-command count");
 
@@ -968,6 +1014,458 @@ int main(int argc, char **argv) {
     check(dut->io_copyStats_lastFaultAddrLo == VA_BASE + 0x9000 &&
               dut->io_copyStats_lastFaultAddrHi == 0,
           "copyStats VM destination fault address");
+    cfg[0].enable = false;
+  }
+
+
+  // ====================== phase 6: byte-granular, unaligned and memmove COPY
+  {
+    const uint64_t BYTE_SRC = 0x48000;
+    const uint64_t BYTE_DST = 0x49000;
+    const uint64_t FILL_W = 0x4A000;
+    const uint64_t FILL_B = 0x4B000;
+    const uint64_t MOVE_UP = 0x4C000;
+    const uint64_t MOVE_DN = 0x4D000;
+    const uint64_t MOVE_MAX = 0x50000;
+    std::vector<uint8_t> byteSrc(0x200);
+    for (size_t i = 0; i < byteSrc.size(); i++)
+      byteSrc[i] = uint8_t((i * 43 + 5) & 0xff);
+    putBytes(BYTE_SRC, byteSrc);
+    fillRange(BYTE_DST - 8, 0x200, 0x55);
+    fillRange(FILL_W - 8, 0x100, 0x66);
+    fillRange(FILL_B - 8, 0x100, 0x77);
+    std::vector<uint8_t> up(0x500), dn(0x500);
+    for (size_t i = 0; i < up.size(); i++) {
+      up[i] = uint8_t((i * 29 + 3) & 0xff);
+      dn[i] = uint8_t((i * 31 + 7) & 0xff);
+    }
+    putBytes(MOVE_UP, up);
+    putBytes(MOVE_DN, dn);
+    std::vector<uint8_t> maxBuf(MAX_COPY_BYTES + 0x300);
+    for (size_t i = 0; i < maxBuf.size(); i++)
+      maxBuf[i] = uint8_t((i * 17 + 13) & 0xff);
+    putBytes(MOVE_MAX, maxBuf);
+
+    putCopyDesc(0x19000, BYTE_SRC + 3, BYTE_DST + 5, 0x85);
+    putCopyDesc(0x19040, 0, FILL_W + 3, 0x45, 0xDEADBEEF, 0);
+    putCopyDesc(0x19080, 0, FILL_B + 2, 0x35, 0x000000A5, MODE_BYTE_FILL);
+    putCopyDesc(0x190c0, MOVE_UP + 0x100, MOVE_UP + 0x123, 0x123);
+    putCopyDesc(0x19100, MOVE_DN + 0x200, MOVE_DN + 0x140, 0x155);
+    putCopyDesc(0x19140, MOVE_DN + 0x300, MOVE_DN + 0x300, 0x33);
+    putCopyDesc(0x19180, MOVE_MAX, MOVE_MAX + 0x123, MAX_COPY_BYTES);
+    uint32_t off6 = 0;
+    off6 = (putCmd(0x3200, off6, OP_COPY, 0, 64, 0x19000), off6 + 16);
+    off6 = (putCmd(0x3200, off6, OP_FILL, 0, 64, 0x19040), off6 + 16);
+    off6 = (putCmd(0x3200, off6, OP_FILL, 0, 64, 0x19080), off6 + 16);
+    off6 = (putCmd(0x3200, off6, OP_COPY, 0, 64, 0x190c0), off6 + 16);
+    off6 = (putCmd(0x3200, off6, OP_COPY, 0, 64, 0x19100), off6 + 16);
+    off6 = (putCmd(0x3200, off6, OP_COPY, 0, 64, 0x19140), off6 + 16);
+    off6 = (putCmd(0x3200, off6, OP_COPY, 1, 64, 0x19180), off6 + 16);
+    check(off6 == 0x70, "phase6 ring built 7 commands");
+    const uint32_t cmds6 = dut->io_copyStats_cmds;
+    startCtx(0, 0x3200, 0x70, false, false, 0, 0, 0xE1);
+    check(runUntilHead(0x70, 200000), "byte/memmove ring drained");
+    check(!fault(), "byte/memmove ring did not fault");
+    check(head() == 0x70 && fenceAck() == 0xE1, "byte/memmove head/fence");
+    check(dut->io_copyStats_cmds == cmds6 + 7,
+          "byte/memmove commands counted");
+
+    std::vector<uint8_t> expByteDst(0x200, 0x55);
+    for (size_t i = 0; i < 0x85; i++)
+      expByteDst[8 + 5 + i] = byteSrc[3 + i];
+    checkBytes(BYTE_DST - 8, expByteDst, "byte-granular unaligned COPY");
+    checkBytes(BYTE_SRC, byteSrc, "byte-granular COPY source unchanged");
+
+    std::vector<uint8_t> expFW(0x100, 0x66);
+    const uint8_t wp[4] = {0xEF, 0xBE, 0xAD, 0xDE};
+    for (int i = 0; i < 0x45; i++)
+      expFW[8 + 3 + i] = wp[i & 3];
+    checkBytes(FILL_W - 8, expFW, "word FILL unaligned odd length phase");
+    std::vector<uint8_t> expFB(0x100, 0x77);
+    for (int i = 0; i < 0x35; i++) expFB[8 + 2 + i] = 0xA5;
+    checkBytes(FILL_B - 8, expFB, "byte FILL unaligned odd length");
+
+    std::vector<uint8_t> refUp = up;
+    std::memmove(refUp.data() + 0x123, refUp.data() + 0x100, 0x123);
+    checkBytes(MOVE_UP, refUp, "memmove COPY dst > src backwards");
+    std::vector<uint8_t> refDn = dn;
+    std::memmove(refDn.data() + 0x140, refDn.data() + 0x200, 0x155);
+    checkBytes(MOVE_DN, refDn, "memmove COPY dst < src forwards");
+    // Self copy at the same address is a no-op.
+    checkBytes(MOVE_DN + 0x300, std::vector<uint8_t>(refDn.begin() + 0x300,
+               refDn.begin() + 0x333), "self COPY unchanged");
+
+    std::vector<uint8_t> refMax = maxBuf;
+    std::memmove(refMax.data() + 0x123, refMax.data(), MAX_COPY_BYTES);
+    checkBytes(MOVE_MAX, refMax, "64 KiB overlapping memmove COPY");
+    check(dut->io_copyStats_bytesCopied >= 0x10000,
+          "64 KiB COPY bytes accounted");
+    check(dut->io_copyStats_lastSize == MAX_COPY_BYTES &&
+              dut->io_copyStats_lastBytes == MAX_COPY_BYTES,
+          "COPY last size/bytes at 64 KiB bound");
+    cfg[0].enable = false;
+  }
+
+  // ================================== phase 7: scatter-gather COPY/FILL lists
+  {
+    const uint8_t wp[4] = {0xEF, 0xBE, 0xAD, 0xDE};
+    const uint64_t LS = 0x1A000, LF = 0x1A400, L16 = 0x1A800, LP = 0x1AC00;
+    const uint64_t SRC_L = 0x62000;
+    std::vector<uint8_t> lsrc(0x500);
+    for (size_t i = 0; i < lsrc.size(); i++)
+      lsrc[i] = uint8_t((i * 23 + 0x21) & 0xff);
+    putBytes(SRC_L, lsrc);
+    std::vector<uint8_t> moved(0x400);
+    for (size_t i = 0; i < moved.size(); i++)
+      moved[i] = uint8_t((i * 11 + 0x5A) & 0xff);
+    putBytes(0x66000, moved);
+    fillRange(0x64000, 0x200, 0x33);
+    fillRange(0x65000, 0x200, 0x44);
+    fillRange(0x67000, 0x300, 0x55);
+    fillRange(0x68000, 0x200, 0x66);
+    fillRange(0x69000, 0x200, 0x77);
+    fillRange(0x6A000, 0x200, 0x88);
+    fillRange(0x6B000, 0x100, 0x99);
+
+    // COPY list: 4 entries with byte-granular/unaligned ranges, one memmove
+    // entry, all destination ranges pairwise disjoint.
+    putListEntry(LS, 0, SRC_L + 1, 0x64000 + 3, 0x55);
+    putListEntry(LS, 1, SRC_L + 0x100, 0x65000, 0x40);
+    putListEntry(LS, 2, 0x66000 + 0x80, 0x66000 + 0x91, 0x93);
+    putListEntry(LS, 3, SRC_L + 0x200, 0x67000 + 0x102, 0x47);
+    putListDesc(0x19200, LS, 4);
+    // FILL list: per-entry pattern/byte-mode with unaligned odd lengths.
+    putListEntry(LF, 0, 0, 0x68000 + 1, 0x35, 0xDEADBEEF, 0);
+    putListEntry(LF, 1, 0, 0x69000 + 2, 0x45, 0x000000A5, MODE_BYTE_FILL);
+    putListEntry(LF, 2, 0, 0x6A000 + 3, 0x55, 0x11223344, 0);
+    putListEntry(LF, 3, 0, 0x6B000, 4, 0xCAFEBABE, 0);
+    putListDesc(0x19240, LF, 4);
+    // 16-entry maximum list: 16 x 17 bytes = 272 bytes.
+    for (uint32_t i = 0; i < MAX_LIST_ENTRIES; i++) {
+      putListEntry(L16, i, SRC_L + i * 0x30 + (i & 3),
+                   0x6D000 + i * 0x100 + ((i * 3) & 3), 17);
+    }
+    putListDesc(0x19280, L16, MAX_LIST_ENTRIES);
+    uint32_t off7 = 0;
+    off7 = (putCmd(0x3400, off7, OP_COPY, 0, 64, 0x19200), off7 + 16);
+    off7 = (putCmd(0x3400, off7, OP_FILL, 0, 64, 0x19240), off7 + 16);
+    off7 = (putCmd(0x3400, off7, OP_COPY, 1, 64, 0x19280), off7 + 16);
+    check(off7 == 0x30, "phase7 list ring built 3 commands");
+    const uint32_t cmds7 = dut->io_copyStats_cmds;
+    const uint32_t lcmds7 = dut->io_copyStats_listCmds;
+    const uint32_t lent7 = dut->io_copyStats_listEntries;
+    startCtx(0, 0x3400, 0x30, false, false, 0, 0, 0xE2);
+    check(runUntilHead(0x30, 100000), "list COPY/FILL ring drained");
+    check(!fault(), "list COPY/FILL positive ring did not fault");
+    check(head() == 0x30 && fenceAck() == 0xE2, "list head/fence");
+    check(dut->io_copyStats_cmds == cmds7 + 3,
+          "lists count as one started command each");
+    check(dut->io_copyStats_listCmds == lcmds7 + 3 &&
+              dut->io_copyStats_listEntries == lent7 + 24,
+          "list command/entry counters");
+    checkBytes(0x64003, std::vector<uint8_t>(lsrc.begin() + 1,
+               lsrc.begin() + 1 + 0x55), "list entry 0 unaligned COPY");
+    checkBytes(0x64000, std::vector<uint8_t>(3, 0x33),
+               "list entry 0 pre-sentinel");
+    checkBytes(0x65000, std::vector<uint8_t>(lsrc.begin() + 0x100,
+               lsrc.begin() + 0x140), "list entry 1 COPY");
+    std::vector<uint8_t> refMoved = moved;
+    std::memmove(refMoved.data() + 0x91, refMoved.data() + 0x80, 0x93);
+    checkBytes(0x66000, refMoved, "list entry 2 memmove");
+    checkBytes(0x67000, std::vector<uint8_t>(0x102, 0x55),
+               "list entry 3 pre-sentinel");
+    checkBytes(0x67102, std::vector<uint8_t>(lsrc.begin() + 0x200,
+               lsrc.begin() + 0x247), "list entry 3 COPY");
+    std::vector<uint8_t> expLF(0x200, 0x66);
+    for (int i = 0; i < 0x35; i++) expLF[1 + i] = wp[i & 3];
+    checkBytes(0x68000, expLF, "list entry word FILL");
+    std::vector<uint8_t> expLF2(0x200, 0x77);
+    for (int i = 0; i < 0x45; i++) expLF2[2 + i] = 0xA5;
+    checkBytes(0x69000, expLF2, "list entry byte FILL");
+    std::vector<uint8_t> expLF3(0x200, 0x88);
+    const uint8_t wp2[4] = {0x44, 0x33, 0x22, 0x11};
+    for (int i = 0; i < 0x55; i++) expLF3[3 + i] = wp2[i & 3];
+    checkBytes(0x6A000, expLF3, "list entry word FILL phase 3");
+    std::vector<uint8_t> expLF4(0x100, 0x99);
+    const uint8_t wp3[4] = {0xBE, 0xBA, 0xFE, 0xCA};
+    for (int i = 0; i < 4; i++) expLF4[i] = wp3[i];
+    checkBytes(0x6B000, expLF4, "list entry 4-byte FILL");
+    for (uint32_t i = 0; i < MAX_LIST_ENTRIES; i++) {
+      checkBytes(0x6D000 + i * 0x100 + ((i * 3) & 3),
+                 std::vector<uint8_t>(lsrc.begin() + i * 0x30 + (i & 3),
+                                      lsrc.begin() + i * 0x30 + (i & 3) + 17),
+                 "16-entry list entry output");
+    }
+    // Last list evidence: 16 entries, head/tail/count/status/bytes.
+    check(dut->io_copyStats_listLastCount == 16 &&
+              dut->io_copyStats_listLastHead == 16 &&
+              dut->io_copyStats_listLastTail == 16 &&
+              dut->io_copyStats_listLastBytes == 16 * 17,
+          "list last count/head/tail/bytes");
+    check((dut->io_copyStats_listLastStatus & 0xff) == 3 &&
+              ((dut->io_copyStats_listLastStatus >> 8) & 0xff) == 15 &&
+              ((dut->io_copyStats_listLastStatus >> 16) & 0xff) == 0,
+          "list last status done/index");
+    check((dut->io_copyStats_lastMode & MODE_LIST) != 0 &&
+              dut->io_copyStats_lastSize == 16 * 17 &&
+              dut->io_copyStats_lastBytes == 16 * 17,
+          "list last mode/size/bytes evidence");
+    cfg[0].enable = false;
+
+    // Packet-mode list packets (same descriptor/list path, type-3 framing).
+    const uint64_t LPC = 0x1AC00, LPF = 0x1AC80;
+    fillRange(0x6F000, 0x700, 0x22);
+    putListEntry(LPC, 0, SRC_L + 0x40, 0x6F003, 0x31);
+    putListEntry(LPC, 1, SRC_L + 0x80, 0x6F203, 0x25);
+    putListDesc(0x192C0, LPC, 2);
+    putListEntry(LPF, 0, 0, 0x6F403, 0x35, 0xDEADBEEF, 0);
+    putListEntry(LPF, 1, 0, 0x6F603, 0x45, 0x000000A5, MODE_BYTE_FILL);
+    putListDesc(0x19300, LPF, 2);
+    uint32_t poff7 = 0;
+    poff7 = putCopyPacket(0x3500, poff7, OP_COPY, 0x192C0, 0);
+    poff7 = putCopyPacket(0x3500, poff7, OP_FILL, 0x19300, 1);
+    check(poff7 == 0x20, "packet list ring built 2 packets");
+    startCtx(0, 0x3500, 0x20, true, false, 0, 0, 0xE3);
+    check(runUntilHead(0x20, 100000), "packet list ring drained");
+    check(!fault(), "packet list ring did not fault");
+    check(fenceAck() == 0xE3, "packet list fence");
+    checkBytes(0x6F003, std::vector<uint8_t>(lsrc.begin() + 0x40,
+               lsrc.begin() + 0x71), "packet list COPY entry 0");
+    checkBytes(0x6F203, std::vector<uint8_t>(lsrc.begin() + 0x80,
+               lsrc.begin() + 0xA5), "packet list COPY entry 1");
+    std::vector<uint8_t> expPF(0x700, 0x22);
+    for (int i = 0; i < 0x31; i++) expPF[0x003 + i] = lsrc[0x40 + i];
+    for (int i = 0; i < 0x25; i++) expPF[0x203 + i] = lsrc[0x80 + i];
+    for (int i = 0; i < 0x35; i++) expPF[0x403 + i] = wp[i & 3];
+    for (int i = 0; i < 0x45; i++) expPF[0x603 + i] = 0xA5;
+    checkBytes(0x6F000, expPF, "packet list FILL entries + sentinels");
+    check(dut->io_copyStats_listLastCount == 2 &&
+              dut->io_copyStats_listLastHead == 2 &&
+              dut->io_copyStats_listLastTail == 2 &&
+              dut->io_copyStats_listLastBytes == 0x7A &&
+              (dut->io_copyStats_listLastStatus & 0xff) == 3,
+          "packet list evidence");
+    cfg[0].enable = false;
+  }
+
+  // ============================== phase 8: scatter-gather list negative matrix
+  {
+    const uint64_t L = 0x1B000;
+    const uint64_t D = 0x19380;
+    const uint32_t R = 0x3600;
+    auto putListCmd = [&](uint32_t base, uint32_t op, uint64_t desc) {
+      putCmd(base, 0, op, 0, 64, desc);
+    };
+    auto checkListFaultMeta = [&](uint32_t wantCount, uint32_t wantTail,
+                                  uint32_t wantHead, uint32_t wantState,
+                                  uint32_t wantIndex, uint8_t wantCode) {
+      check(dut->io_copyStats_listLastCount == wantCount &&
+                dut->io_copyStats_listLastTail == wantTail &&
+                dut->io_copyStats_listLastHead == wantHead &&
+                (dut->io_copyStats_listLastStatus & 0xff) == wantState &&
+                ((dut->io_copyStats_listLastStatus >> 8) & 0xff) == wantIndex &&
+                ((dut->io_copyStats_listLastStatus >> 16) & 0xff) == wantCode,
+            "list fault status/count/head/tail/index evidence");
+    };
+    const uint32_t faults0 = dut->io_copyStats_faults;
+    const uint32_t cmds0 = dut->io_copyStats_cmds;
+
+    putListDesc(D, L, 0);
+    putListCmd(R, OP_COPY, D);
+    expectBad("list count zero", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_DESC, OP_COPY, D, 1);
+    checkListFaultMeta(0, 0, 0, 4, 0, FAULT_COPY_BAD_DESC);
+
+    putListDesc(D, L, MAX_LIST_ENTRIES + 1);
+    expectBad("list count oversized", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_DESC, OP_COPY, D, 1);
+    checkListFaultMeta(MAX_LIST_ENTRIES + 1, 0, 0, 4, 0,
+                       FAULT_COPY_BAD_DESC);
+
+    putListDesc(D, L + 2, 1);
+    expectBad("list address misaligned", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_DESC, OP_COPY, D, 1);
+
+    putListDesc(D, L, 1);
+    put64(D, 0x100);
+    expectBad("list nonzero src field", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_DESC, OP_COPY, D, 1);
+
+    putListDesc(D, L, 1);
+    put32(D + 0x28, 1);
+    expectBad("list reserved word10 nonzero", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_DESC, OP_COPY, D, 1);
+
+    putListDesc(D, (1ull << 40) - 32, 1);
+    expectBad("list range overflow", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_DESC, OP_COPY, D, 1);
+
+    putListDesc(D, L, 1);
+    putListEntry(L, 0, SRC, DST5, 0x40, 0, MODE_LIST);
+    expectBad("list nested entry mode", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_DESC, OP_COPY, L, 1);
+    checkListFaultMeta(1, 0, 0, 4, 0, FAULT_COPY_BAD_DESC);
+
+    putListEntry(L, 0, SRC, DST5, 0x40);
+    put32(L + 0x1c, 1);
+    expectBad("list entry reserved word7", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_DESC, OP_COPY, L, 1);
+
+    putListEntry(L, 0, SRC, DST5, 0x40, 0, 1);
+    expectBad("list entry mode bit0 invalid", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_DESC, OP_COPY, L, 1);
+
+    putListEntry(L, 0, SRC, DST5, MAX_COPY_BYTES + 1);
+    expectBad("list entry length oversized", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_ARG, OP_COPY, L, 1);
+
+    putListEntry(L, 0, 1ull << 40, DST5, 0x10);
+    expectBad("list entry source range", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_ARG, OP_COPY, 1ull << 40, 1);
+
+    putListEntry(L, 0, SRC, (1ull << 40) - 4, 0x10);
+    expectBad("list entry dest range", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_ARG, OP_COPY, (1ull << 40) - 4, 2);
+
+    putListDesc(D, L, 2);
+    putListEntry(L, 0, SRC, 0x70000, MAX_COPY_BYTES);
+    putListEntry(L, 1, SRC + 0x100, 0x80000, 1);
+    expectBad("list total length oversized", R, OP_COPY, 64, D, D,
+              FAULT_COPY_BAD_ARG, OP_COPY, L + 64, 1);
+    checkListFaultMeta(2, 1, 0, 4, 1, FAULT_COPY_BAD_ARG);
+
+    putListEntry(L, 0, SRC, 0x70000, 0x40);
+    putListEntry(L, 1, SRC + 0x100, 0x70020, 0x40);
+    expectBad("list entry dest overlap", R, OP_COPY, 64, D, D,
+              FAULT_COPY_OVERLAP, OP_COPY, 0x70020, 2);
+    checkListFaultMeta(2, 1, 0, 4, 1, FAULT_COPY_OVERLAP);
+
+    putListEntry(L, 0, 0x70000, 0x70010, 0x40, 0, MODE_REJECT_OVERLAP);
+    expectBad("list entry strict overlap", R, OP_COPY, 64, D, D,
+              FAULT_COPY_OVERLAP, OP_COPY, 0x70010, 2);
+
+    putListDesc(D, L, 1);
+    putListEntry(L, 0, 4, 0x70000, 0x10);
+    putListCmd(R, OP_FILL, D);
+    expectBad("list FILL entry src nonzero", R, OP_FILL, 64, D, D,
+              FAULT_COPY_BAD_DESC, OP_FILL, L, 1);
+
+    check(dut->io_copyStats_cmds == cmds0,
+          "list validation faults did not count started commands");
+    check(dut->io_copyStats_faults == faults0 + 16,
+          "list validation faults counted");
+  }
+
+  // ====================== phase 9: CP-VM translated lists and per-entry faults
+  {
+    const uint64_t vaDescBase = VA_BASE + 0x1000;
+    const uint64_t vaListDesc = vaDescBase + 0x100;
+    const uint64_t vaList = vaDescBase + 0x200;
+    const uint64_t vaLsrc0 = VA_BASE + 0x2000 + 0xFC0;
+    const uint64_t vaLdst0 = VA_BASE + 0x4000 + 0xFC0;
+    const uint64_t vaLsrc1 = VA_BASE + 0x3000 + 0x80;
+    const uint64_t vaLdst1 = VA_BASE + 0x5000 + 0x800;
+    const uint64_t paLsrc0 = PA_PAGE0 + 0x2000 + 0xFC0;
+    const uint64_t paLdst0 = PA_PAGE0 + 0x4000 + 0xFC0;
+    const uint64_t paLsrc1 = PA_PAGE0 + 0x3000 + 0x80;
+    const uint64_t paLdst1 = PA_PAGE0 + 0x5000 + 0x800;
+    std::vector<uint8_t> s0(0x100), s1(0x100);
+    for (size_t i = 0; i < s0.size(); i++) {
+      s0[i] = uint8_t((i * 41 + 0x11) & 0xff);
+      s1[i] = uint8_t((i * 47 + 0x31) & 0xff);
+    }
+    putBytes(paLsrc0, s0);
+    putBytes(paLsrc1, s1);
+    fillRange(paLdst0 - 0x20, 0x200, 0x5A);
+    fillRange(paLdst1 - 0x20, 0x200, 0x5B);
+    putListEntry(PA_PAGE0 + 0x1200, 0, vaLsrc0, vaLdst0, 0x45);
+    putListEntry(PA_PAGE0 + 0x1200, 1, vaLsrc1, vaLdst1, 0x55);
+    putListDesc(PA_PAGE0 + 0x1100, vaList, 2);
+    putCmd(PA_PAGE0, 0x00, OP_COPY, 1, 64, vaListDesc);
+    const uint32_t vmReq0 = dut->io_vmStats_requests;
+    const uint32_t vmWalks0 = dut->io_vmStats_walks;
+    startCtx(0, vaRing, 0x10, false, true, makeSatp(ROOT, 5), 0x33, 0xE4);
+    check(runUntilHead(0x10, 100000), "translated list ring drained");
+    check(!fault(), "translated list did not fault");
+    check(fenceAck() == 0xE4, "translated list fence");
+    // Build expected directly from staged physical source bytes.
+    std::vector<uint8_t> fullS0 = getBytes(paLsrc0, 0x45);
+    std::vector<uint8_t> fullS1 = getBytes(paLsrc1, 0x55);
+    std::vector<uint8_t> exp9D0(0x200, 0x5A);
+    for (int i = 0; i < 0x45; i++) exp9D0[0x20 + i] = fullS0[i];
+    checkBytes(paLdst0 - 0x20, exp9D0, "translated list entry 0 COPY");
+    std::vector<uint8_t> exp9D1(0x200, 0x5B);
+    for (int i = 0; i < 0x55; i++) exp9D1[0x20 + i] = fullS1[i];
+    checkBytes(paLdst1 - 0x20, exp9D1, "translated list entry 1 COPY");
+    check(dut->io_vmStats_requests > vmReq0 &&
+              dut->io_vmStats_walks >= vmWalks0,
+          "translated list issued per-entry CP-VM requests");
+    check(dut->io_copyStats_listLastCount == 2 &&
+              dut->io_copyStats_listLastHead == 2 &&
+              dut->io_copyStats_listLastTail == 2 &&
+              dut->io_copyStats_listLastBytes == 0x45 + 0x55 &&
+              (dut->io_copyStats_listLastStatus & 0xff) == 3,
+          "translated list evidence");
+    cfg[0].enable = false;
+
+    // Per-entry execution VM fault: entry 0 completes, entry 1 source is
+    // unmapped -> stop-at-fault with list head=1, index=1, state=5, 0x5a.
+    const uint64_t vaDesc2 = vaDescBase + 0x300;
+    const uint64_t vaList2 = vaDescBase + 0x400;
+    const uint64_t vaL2src0 = VA_BASE + 0x3000 + 0x80;
+    const uint64_t vaL2dst0 = VA_BASE + 0x6000 + 0x200;
+    const uint64_t vaL2src1 = VA_BASE + 0x8000;
+    const uint64_t vaL2dst1 = VA_BASE + 0x6000 + 0x400;
+    putListEntry(PA_PAGE0 + 0x1400, 0, vaL2src0, vaL2dst0, 0x21);
+    putListEntry(PA_PAGE0 + 0x1400, 1, vaL2src1, vaL2dst1, 0x11);
+    putListDesc(PA_PAGE0 + 0x1300, vaList2, 2);
+    putCmd(PA_PAGE0, 0x00, OP_COPY, 0, 64, vaDesc2);
+    fillRange(PA_PAGE0 + 0x6000 + 0x400, 0x100, 0x5C);
+    const uint32_t faults0 = dut->io_copyStats_faults;
+    startCtx(0, vaRing, 0x10, false, true, makeSatp(ROOT, 5), 0x33, 0);
+    check(runUntilFault(100000), "translated list entry fault raised");
+    check(faultCode() == FAULT_COPY_VM_SRC, "list entry VM source fault 0x5a");
+    check(head() == 0, "list entry fault preserved ring head");
+    check(evValid() && evOpcode() == OP_COPY, "list entry fault opcode");
+    check(evAddr() == vaL2src1 && evAccess() == 1 &&
+              evMmuCode() == 2, "list entry fault evidence VA/access/MMU");
+    const std::vector<uint8_t> expL2src = getBytes(paLsrc1, 0x21);
+    checkBytes(PA_PAGE0 + 0x6000 + 0x200, expL2src,
+               "list entry 0 committed before entry 1 fault");
+    checkBytes(PA_PAGE0 + 0x6000 + 0x400, std::vector<uint8_t>(0x100, 0x5C),
+               "list entry 1 destination untouched after fault");
+    check(dut->io_copyStats_listLastCount == 2 &&
+              dut->io_copyStats_listLastHead == 1 &&
+              dut->io_copyStats_listLastTail == 2 &&
+              dut->io_copyStats_listLastBytes == 0x21 &&
+              (dut->io_copyStats_listLastStatus & 0xff) == 5 &&
+              ((dut->io_copyStats_listLastStatus >> 8) & 0xff) == 1 &&
+              ((dut->io_copyStats_listLastStatus >> 16) & 0xff) ==
+                  FAULT_COPY_VM_SRC,
+          "list stop-at-fault evidence");
+    check(dut->io_copyStats_faults == faults0 + 1,
+          "list entry VM fault counted");
+    cfg[0].enable = false;
+
+    // List entry descriptor fetch CP-VM fault: list base is 32-byte aligned
+    // but entry 0 crosses from mapped page 6 into unmapped page 7.
+    const uint64_t vaDesc3 = vaDescBase + 0x500;
+    putListDesc(PA_PAGE0 + 0x1500, VA_BASE + 0x6000 + 0xFE0, 1);
+    putCmd(PA_PAGE0, 0x00, OP_COPY, 0, 64, vaDesc3);
+    startCtx(0, vaRing, 0x10, false, true, makeSatp(ROOT, 5), 0x33, 0);
+    check(runUntilFault(100000), "list descriptor VM fault raised");
+    check(faultCode() == 0x4a, "list descriptor VM fault 0x4a");
+    check(head() == 0, "list descriptor fault preserved head");
+    check(evValid() && evOpcode() == OP_COPY, "list descriptor fault opcode");
+    check(evAddr() == VA_BASE + 0x7000 && evAccess() == 1 &&
+              evMmuCode() == 2, "list descriptor fault evidence");
+    check(dut->io_copyStats_listLastCount == 1 &&
+              dut->io_copyStats_listLastTail == 0 &&
+              dut->io_copyStats_listLastHead == 0 &&
+              (dut->io_copyStats_listLastStatus & 0xff) == 4 &&
+              ((dut->io_copyStats_listLastStatus >> 8) & 0xff) == 0 &&
+              ((dut->io_copyStats_listLastStatus >> 16) & 0xff) == 0x4a,
+          "list descriptor fault evidence status");
     cfg[0].enable = false;
   }
 

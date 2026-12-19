@@ -590,11 +590,12 @@ object HostRegs {
   val L2_BANK_CONFLICT_CYCLES = 0x1d24 // RO cycles slot action stalled on bank
   val L2_QOS_END = 0x1d28
 
-  // A5b bounded COPY/FILL engine evidence window (0x1e00..0x1e5f), in the
+  // A5b/A5c bounded COPY/FILL engine evidence window (0x1e00..0x1e73), in the
   // free tail after the extended L2 slice/QoS windows and before the
   // assembler window at 0x2000. Counters are free-running since block reset;
-  // the last-* rows describe the most recent COPY/FILL command/fault. See
-  // docs/cp-abi.md §9.11 and docs/perf.md §3.15.
+  // the last-* rows describe the most recent COPY/FILL command/fault and the
+  // list-* rows the most recent scatter-gather list attempt. See
+  // docs/cp-abi.md §9.11 and docs/perf.md §3.16.
   val COPY_BASE = 0x1e00
   val COPY_STATUS = 0x1e00              // RO: [0] busy, [1] last done,
                                         // [2] last fault, [7:4] last ctx,
@@ -623,9 +624,15 @@ object HostRegs {
   val COPY_LAST_BYTES = 0x1e4c          // RO last command bytes moved
   val COPY_LAST_LINES_READ = 0x1e50     // RO last command line reads
   val COPY_LAST_LINES_WRITTEN = 0x1e54  // RO last command line writes
-  val COPY_RESERVED_0 = 0x1e58          // RO zero
-  val COPY_RESERVED_1 = 0x1e5c          // RO zero
-  val COPY_END = 0x1e60
+  val COPY_LIST_CMDS = 0x1e58           // RO list-mode commands started
+  val COPY_LIST_ENTRIES = 0x1e5c        // RO cumulative list entries completed
+  val COPY_LIST_LAST_COUNT = 0x1e60     // RO last list declared entry count
+  val COPY_LIST_LAST_HEAD = 0x1e64      // RO last list entries completed
+  val COPY_LIST_LAST_TAIL = 0x1e68      // RO last list entries validated
+  val COPY_LIST_LAST_STATUS = 0x1e6c    // RO [7:0] state, [15:8] index,
+                                        //    [23:16] fault code, [31:24] zero
+  val COPY_LIST_LAST_BYTES = 0x1e70     // RO last list bytes completed
+  val COPY_END = 0x1e74
 
   // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
   // window at 0x0180 always addresses context 0; this bank selects any

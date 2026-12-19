@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and run the A5b bounded COPY/FILL directed Verilator bench.
+# Build and run the A5b/A5c bounded COPY/FILL directed Verilator bench.
 #
 #   tests/cp/run_copy.sh              # elaborate if needed, then build and run
 #   SKIP_RTL=1 tests/cp/run_copy.sh   # reuse hw/build/rtl-cp/CommandProcessor.sv

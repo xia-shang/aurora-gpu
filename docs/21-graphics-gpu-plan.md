@@ -58,7 +58,8 @@ saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
 - **Front-end, memory and SoC:** CP Sv39 virtual memory, packet-stream ring,
   dedicated graphics/compute queue classes with `WAIT_OTHER` and the firmware
   kernel command-interface ring; A2 firmware queue scheduler and service
-  split, time-slice quantum and host doorbell, A2c firmware packet producer and
+  split, time-slice quantum and host doorbell, A2c firmware packet producer
+  (extended in A5c to emit COPY/FILL/list descriptors and type-3 packets) and
   SHA-256 verified A/B boot/update/rollback functional model, A2d queue-state
   persistence and device-memory completion records, A2e bounded hardware
   completion-queue writer/DMA with masked IRQ and legacy default fallback, A5b
@@ -75,7 +76,8 @@ saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
 
 Still open: real CTS/dEQP subset, true per-SIMD32 datapaths/scalar SGPR/RF
 banking/export/wave64, 4 TMUs/SM and shared L0/L1T cache, true
-graphics/compute overlap with separate physical pipelines, RF/shared-memory
+graphics/compute overlap with separate physical pipelines, async multi-queue
+copy/DMA and cache-policy hints, RF/shared-memory
 save/restore and mid-WG/mid-DRAW preemption, rasterizer/ROP/DMA MMU
 translation plus two-stage/ATS and coherence, hardware geometry/tessellation,
 centroid/MSAA derivatives and averaged-centroid subsets, anisotropy beyond the
