@@ -493,8 +493,8 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     val strb = UInt((c.dataBits / 8).W)
     val atomicOp = UInt(3.W)
     val atomicSize = UInt(2.W)
-    val atomicData = UInt(32.W)
-    val atomicCmp = UInt(32.W)
+    val atomicData = UInt(64.W)
+    val atomicCmp = UInt(64.W)
     val atomicSigned = Bool()
     val state = UInt(4.W)
     val way = UInt(wayBits.W)
@@ -567,8 +567,8 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     val slot = UInt(slotBits.W)
     val atomicOp = UInt(3.W)
     val atomicSize = UInt(2.W)
-    val atomicData = UInt(32.W)
-    val atomicCmp = UInt(32.W)
+    val atomicData = UInt(64.W)
+    val atomicCmp = UInt(64.W)
     val atomicSigned = Bool()
   }
   val txnT = new L2MemTxn
@@ -1477,7 +1477,8 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   val incMemWrites = (memFire && (mt.kind === kWriteback ||
     mt.kind === kWriteThrough)).asUInt
   val incMemReadBytes = Mux(memFire && mt.kind === kFill, lineBytes.U(32.W),
-    Mux(memFire && mt.kind === kAtomic, 4.U(32.W), 0.U(32.W)))
+    Mux(memFire && mt.kind === kAtomic,
+      Mux(mt.atomicSize === 3.U, 8.U(32.W), 4.U(32.W)), 0.U(32.W)))
   val incMemWriteBytes = Mux(memFire && (mt.kind === kWriteback ||
     mt.kind === kWriteThrough), PopCount(mt.strb).pad(32), 0.U(32.W))
 

@@ -114,11 +114,16 @@ aligned non-atomic global/shared `LDG.U64`/`STG.U64`/`LD.U64`/`ST.U64` and
 `LDS`/`STS`/`LDS.64`/`STS.64` loads/stores, split into two little-endian
 32-bit word transactions per lane (low word at the lower address), with
 predication, divergence, aligned/misaligned fault checks and 64-bit line
-coalescing for aligned global accesses.  In the narrow-address Vulkan/SimBackend
-contract, 64-bit atomics, 128-bit (`TYP_128` vector) memory, 64-bit shared
-compiler lowering and the unimplemented class-7/TEX/MMA encodings are still
-rejected/fault loudly (raw hand-written AISA 128-bit staging remains in the
-RTL for the bounded wide-access path).  The SPIR-V compiler keeps emitting
+coalescing for aligned global accesses. G2.9 adds compiler lowering for
+scalar 64-bit shared loads/stores (`int64_shared`: dynamic shared index,
+divergence/barrier, `LDS.64`/`STS.64`) and the bounded 64-bit global atomic
+subset (`atomic64`: `ATOM.ADD/EXCH/CAS.U64` and `RED.ADD/EXCH.U64`, atomic
+little-endian word-pair RMW through LSU/L1D/L2/backing memory).  In the
+narrow-address Vulkan/SimBackend contract, shared/unsupported-selector 64-bit
+atomics, 128-bit (`TYP_128` vector) memory, 16-byte atomics and the
+unimplemented class-7/TEX/MMA encodings are still rejected/fault loudly (raw
+hand-written AISA 128-bit staging remains in the RTL for the bounded
+wide-access path).  The SPIR-V compiler keeps emitting
 `IMAD.WIDE` in its default wide-address mode, which now also executes; the ICD
 still selects the narrow-address mode for `SimBackend` for unchanged existing
 behavior.
@@ -143,14 +148,16 @@ Everything else the compiler emits for the compute subset (`S2R`, `LDC`,
 words, …) is in the RTL subset.  The scaled 64-bit global memory contract is
 non-atomic: each aligned 8-byte access is two 32-bit word transactions, so
 concurrent access to the same 8 bytes can observe mixed halves; full 128-bit
-atomicity is not provided.  Shared 64-bit compile lowering and all 64-bit
-atomics are rejected by the compiler; 128-bit/vector memory (`TYP_128`),
-64-bit atomics and other non-scalar 64-bit forms are rejected by the backend's
-pre-launch AISA scan with a diagnostic naming the offending `code word N
-(pc …)` (or fail loudly in RTL).  Before launching the simulator the backend
-scans the AISA words and rejects 128-bit memory accesses, 64-bit atomics/async
-copies, TEX/MMA instructions and unimplemented SYS opcodes; such a kernel
-would otherwise fault inside the RTL.
+atomicity is not provided.  The bounded 64-bit global atomic subset is a
+single atomic 8-byte RMW with natural 8-byte alignment (code 2 otherwise);
+unsupported 64-bit selectors, shared 64-bit atomics, 16-byte atomics and
+malformed pairs fault/reject code 1.  128-bit/vector memory (`TYP_128`) and
+other non-scalar forms are rejected by the backend's pre-launch AISA scan
+with a diagnostic naming the offending `code word N (pc …)` (or fail loudly
+in RTL).  Before launching the simulator the backend scans the AISA words and
+rejects 128-bit memory accesses, shared/unsupported-selector 64-bit atomics,
+async copies, TEX/MMA instructions and unimplemented SYS opcodes; such a
+kernel would otherwise fault inside the RTL.
 
 ## 4. How a dispatch runs
 
@@ -1600,12 +1607,12 @@ Useful environment knobs:
 | Workgroup size | ≤128 threads (4 warps × 32 lanes) with each axis ≤128.  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | Each axis ≤65535 workgroups with total ≤2^32-1. |
 | Shared memory | ≤32 KiB; barriers work (warp-synchronous release); 32-bit `ATOMS`/`ATOM`/`RED` exist in the RTL, but the Vulkan compiler subset does not emit them.  The RTL `MMAUnit` implements both INT8 `MMA.M16N8K16` and `MMA.M16N8K16.F16`; the Vulkan cooperative-matrix lowering still runs on the reference backend because the `SimBackend` staging sequence is not implemented yet. |
-| Memory ops | 32-bit and smaller loads/stores plus the bounded narrow-address scalar 64-bit `int64_t`/`uint64_t` global/shared loads/stores (little-endian split into two 32-bit word transactions per lane, naturally aligned, non-atomic; 64-bit global line coalescing). 128-bit/vector memory (`vec2`/`vec4` at 16 bytes per thread), 64-bit atomics, 64-bit shared compiler lowering and unimplemented encodings fault/reject loudly. The bounded 64-bit integer ALU slice also executes in the RTL; the default simulator compile mode still uses 32-bit narrow addressing for unchanged behavior. |
+| Memory ops | 32-bit and smaller loads/stores plus the bounded narrow-address scalar 64-bit `int64_t`/`uint64_t` global/shared loads/stores (little-endian split into two 32-bit word transactions per lane, naturally aligned, non-atomic; 64-bit global line coalescing; 64-bit shared compiler lowering to `LDS.64`/`STS.64` with dynamic index/divergence) and the bounded 64-bit global atomic subset (`ATOM.ADD/EXCH/CAS.U64`, `RED.ADD/EXCH.U64`; atomic little-endian word-pair RMW, same-line ordering). 128-bit/vector memory (`vec2`/`vec4` at 16 bytes per thread), shared 64-bit atomics, other 64-bit selectors, 16-byte atomics and unimplemented encodings fault/reject loudly. The bounded 64-bit integer ALU slice also executes in the RTL; the default simulator compile mode still uses 32-bit narrow addressing for unchanged behavior. |
 | Bounds checking | The RTL does not bounds-check against Vulkan allocations.  An out-of-range access lands somewhere in the 256 MiB image; only live allocations are copied back, so corruption can be silent.  `RefBackend` remains the bounds-checked reference. |
 | Concurrency | Every dispatch is a synchronous `fork`/`exec` of `aurora_sim`; no queue overlap, no async compute. |
 | Memory scale | 254 MiB usable (2 MiB reserved); every dispatch moves the full 256 MiB image. |
 | Relocation | Device addresses embedded in buffer *contents* are stale after relocation.  Not observable through the supported Vulkan subset. |
-| Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0 and (for float formats) implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU. Integer formats require `uvec4`/`ivec4` results and reject implicit LOD/linear filtering/mips. The bounded 64-bit integer ALU/control-flow lowering and scalar 64-bit global memory loads/stores (`int64_t`/`uint64_t`, `int64_mem.spv`) run on the RTL `SimBackend`; 64-bit shared memory/atomics, saturating/128-bit forms, function calls (outside the bounded helper path) and unstructured divergent control flow remain unsupported (the latter enforced by the LLVM front-end). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
+| Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0 and (for float formats) implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU. Integer formats require `uvec4`/`ivec4` results and reject implicit LOD/linear filtering/mips. The bounded 64-bit integer ALU/control-flow lowering, scalar 64-bit global/shared memory loads/stores (`int64_t`/`uint64_t`, `int64_mem.spv`, `int64_shared.spv`) and bounded global 64-bit atomics (`atomic64.spv`: ADD/EXCH/CAS) run on the RTL `SimBackend`; shared/unsupported-selector 64-bit atomics, saturating/128-bit forms, function calls (outside the bounded helper path) and unstructured divergent control flow remain unsupported (the latter enforced by the LLVM front-end). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
 ## 10. Files
 

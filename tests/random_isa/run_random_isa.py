@@ -388,6 +388,119 @@ def build_mem64_source(seed: int,
     return "\n".join(lines) + "\n", schedule
 
 
+# -- 64-bit global-atomic corpus (--kind atom64) ----------------------------
+
+ATOM64_PAIRS = tuple(range(DEST_LO, 24, 2))  # R2:R3 .. R22:R23
+ATOM64_ADDR = 24                             # reserved R24:R25 address pair
+ATOM64_OFFSETS = tuple(range(0, MEM_LANE_STRIDE, 8))
+
+
+def atom64_instruction(rng: random.Random) -> tuple[list[str], str]:
+    """One aligned 64-bit global atomic/readback instruction."""
+    rd = rng.choice(ATOM64_PAIRS)
+    rop = rng.choice(ATOM64_PAIRS)
+    rcmp = rng.choice(ATOM64_PAIRS)
+    off = rng.choice(ATOM64_OFFSETS)
+    prefix = pred(rng) if rng.random() < 0.30 else ""
+    sep = " " if prefix else ""
+    roll = rng.random()
+    pre: list[str] = []
+    addr = BASE
+    if roll < 0.84 and off != 0:
+        # Atomics encode the selector in imm18, so fold the byte offset into
+        # the reserved aligned temporary address pair R24:R25.
+        pre = [
+            f"    MOV R{ATOM64_ADDR}, 0x{off:x}",
+            f"    MOV R{ATOM64_ADDR + 1}, 0",
+            f"    IADD64 R{ATOM64_ADDR}, R{BASE}, R{ATOM64_ADDR}",
+        ]
+        addr = ATOM64_ADDR
+    if roll < 0.26:
+        inst = (f"    {prefix}{sep}ATOM.ADD.U64 R{rd}, [R{addr}], R{rop}")
+    elif roll < 0.44:
+        inst = (f"    {prefix}{sep}ATOM.EXCH.U64 R{rd}, [R{addr}], R{rop}")
+    elif roll < 0.62:
+        inst = (f"    {prefix}{sep}ATOM.CAS.U64 R{rd}, [R{addr}], "
+                f"R{rop}, R{rcmp}")
+    elif roll < 0.74:
+        inst = f"    {prefix}{sep}RED.ADD.U64 [R{addr}], R{rop}"
+    elif roll < 0.84:
+        inst = f"    {prefix}{sep}RED.EXCH.U64 [R{addr}], R{rop}"
+    elif roll < 0.92:
+        inst = f"    {prefix}{sep}LDG.U64 R{rd}, [R{BASE}+0x{off:x}]"
+    else:
+        inst = f"    {prefix}{sep}STG.U64 [R{BASE}+0x{off:x}], R{rop}"
+    return pre, inst
+
+
+def build_atom64_source(seed: int,
+                        count: int) -> tuple[str, list[str]]:
+    """Seeded straight-line 64-bit global atomic corpus.
+
+    R30:R31 is the per-lane 64-bit base into an initialized 8 KiB window,
+    R29 the lane offset and R28 the seeding scratch.  Each lane owns a
+    256-byte region (offsets 0..248 in steps of 8); random instructions use
+    aligned pairs R2:R3..R26:R27 and may be predicated.  Both models compare
+    every GPR/predicate word and the whole memory window.
+    """
+    rng = random.Random(seed)
+    lines = [
+        "    .isa v2",
+        "    .text",
+        f"    .kernel random_isa_atom64_{seed}",
+        "    S2R R1, %laneid",
+        f"    SHL R{OFFSET}, R1, 8",
+        f"    MOV R{BASE}, 0x{MEM_BASE:x}",
+        f"    IADD R{BASE}, R{BASE}, R{OFFSET}",
+        f"    MOV R{BASE_HI}, 0",
+    ]
+    for r in range(DEST_LO, DEST_HI + 1):
+        lines.extend(seed_register(rng, r))
+    lines += [
+        "    S2R R28, %laneid",
+        "    AND R28, R28, 1",
+        "    SETP.EQ.U32 P0, R28, 0",
+        "    S2R R28, %laneid",
+        "    AND R28, R28, 2",
+        "    SETP.EQ.U32 P1, R28, 0",
+        "    S2R R28, %laneid",
+        "    AND R28, R28, 4",
+        "    SETP.NE.U32 P2, R28, 0",
+        "    S2R R28, %laneid",
+        "    AND R28, R28, 8",
+        "    SETP.NE.U32 P3, R28, 0",
+        "    S2R R28, %laneid",
+        "    SETP.LT.U32 P4, R28, 16",
+        "    S2R R28, %laneid",
+        "    SETP.GE.U32 P5, R28, 8",
+        "    S2R R28, %laneid",
+        "    SETP.LT.U32 P6, R28, 24",
+        "    S2R R28, %laneid",
+        "    SETP.GT.U32 P7, R28, 3",
+    ]
+    schedule: list[str] = []
+    for _ in range(count):
+        pre, inst = atom64_instruction(rng)
+        lines.extend(pre)
+        lines.append(inst)
+        schedule.append(inst.strip())
+    lines.append(f"    MOV R{BASE}, 0x{REGION_BASE:x}")
+    lines.append(f"    IADD R{BASE}, R{BASE}, R{OFFSET}")
+    for r in range(1, DEST_HI + 1):
+        lines.append(f"    STG [R{BASE}+0x{4 * (r - 1):x}], R{r}")
+    for p in range(8):
+        lines.append(f"    P2R R{TEMP}, P{p}")
+        lines.append(f"    STG [R{BASE}+0x{0x80 + 4 * p:x}], R{TEMP}")
+    lines.append("    EXIT")
+    words = mem_initial_words(rng)
+    lines.append("    .data")
+    lines.append(f"    .org 0x{MEM_BASE:x}")
+    for i in range(0, len(words), 8):
+        chunk = ", ".join(f"0x{word:08x}" for word in words[i:i + 8])
+        lines.append(f"    .word {chunk}")
+    return "\n".join(lines) + "\n", schedule
+
+
 I64_CORNERS = (
     0x00000000, 0x00000001, 0x00000002, 0x0000001F, 0x00000020,
     0x0000003F, 0x00000040, 0x00000041, 0x0000007F, 0x000000FF,
@@ -589,6 +702,8 @@ def build_source(seed: int, count: int, kind: str = "int") -> tuple[str, list[st
         return build_mem_source(seed, count)
     if kind == "mem64":
         return build_mem64_source(seed, count)
+    if kind == "atom64":
+        return build_atom64_source(seed, count)
     if kind == "i64":
         return build_alu64_source(seed, count)
     rng = random.Random(seed)
@@ -684,7 +799,8 @@ def check_seed(sim: str, build: str, seed: int, count: int,
         cwd=ROOT, env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "sw")))
     dump = os.path.join(build, f"random_isa_{kind}_{seed}.out")
     trace = os.path.join(build, f"random_isa_{kind}_{seed}_perf.json")
-    dump_size = MEM_DUMP_SIZE if kind in ("mem", "mem64") else REGION_SIZE
+    dump_size = (MEM_DUMP_SIZE if kind in ("mem", "mem64", "atom64")
+                 else REGION_SIZE)
     got, cycles, executed = run_sim(sim, img, dump, trace, max_cycles,
                                     dump_size)
     expected = len(prog.text_words)
@@ -710,7 +826,7 @@ def check_seed(sim: str, build: str, seed: int, count: int,
                 f"RTL 0x{have:08x} != emulator 0x{want:08x}",
                 schedule)
 
-    if kind in ("mem", "mem64"):
+    if kind in ("mem", "mem64", "atom64"):
         for off in range(0, MEM_SIZE, 4):
             want = int.from_bytes(
                 ref[MEM_BASE + off:MEM_BASE + off + 4], "little")
@@ -737,7 +853,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
     ap.add_argument("--seeds", type=int, default=16)
-    ap.add_argument("--kind", choices=("int", "fp", "mem", "mem64", "i64"),
+    ap.add_argument("--kind",
+                    choices=("int", "fp", "mem", "mem64", "atom64", "i64"),
                     default="int")
     ap.add_argument("--instructions", type=int, default=120)
     ap.add_argument("--max-cycles", type=int, default=20000)
@@ -751,7 +868,7 @@ def main() -> int:
             return 77
         raise SystemExit(f"FAIL simulator not found: {args.sim} "
                          "(run scripts/build_sim.sh)")
-    if args.kind in ("mem", "mem64") and args.max_cycles == 20000:
+    if args.kind in ("mem", "mem64", "atom64") and args.max_cycles == 20000:
         # Every lane has its own line, so 32-lane LDG/STG bodies are slow in the
         # lane-serialised path; the watchdog is generous only for this corpus.
         args.max_cycles = 2_000_000
@@ -763,7 +880,7 @@ def main() -> int:
                          args.max_cycles, args.kind)
               for seed in range(args.seeds)]
     compared = ("register/predicate and memory words"
-                if args.kind in ("mem", "mem64")
+                if args.kind in ("mem", "mem64", "atom64")
                 else "register/predicate words")
     print(f"\nPASS random {args.kind} ISA differential: {args.seeds} seeds x "
           f"{args.instructions} instructions, all {compared} match "

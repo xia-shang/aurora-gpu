@@ -275,7 +275,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         }.otherwise {
           perfMemReads := perfMemReads + 1.U
           perfMemReadBytes := perfMemReadBytes +
-            Mux(port.req.bits.atomic, 4.U(32.W), (c.dataBits / 8).U(32.W))
+            Mux(port.req.bits.atomic,
+              Mux(port.req.bits.atomicSize === 3.U, 8.U(32.W), 4.U(32.W)),
+              (c.dataBits / 8).U(32.W))
         }
       }
     }

@@ -1,0 +1,30 @@
+#version 450
+// Bounded 64-bit shared-memory compiler lowering vector
+// (docs/03-memory-model.md §5/§6, docs/12-llvm-compiler.md).
+// Exercises dynamic-index shared int64_t/uint64_t loads and stores,
+// predication/divergence and little-endian pair round-trips through the
+// dedicated LDS.64/STS.64 opcodes.
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 32) in;
+
+shared int64_t sh[32];
+layout(std430, binding = 0) buffer In { uint64_t u[]; } ib;
+layout(std430, binding = 1) buffer Out { uint64_t o[]; } ob;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    uint64_t x = ib.u[gid];
+    if ((lid & 1u) == 0u) {
+        sh[lid] = int64_t(x);          // even lanes store +x
+    } else {
+        sh[lid] = -int64_t(x);         // odd lanes store -x
+    }
+    barrier();
+    uint idx = (lid * 7u + 3u) & 31u;  // dynamic shared address
+    int64_t y = sh[idx];
+    uint64_t z = uint64_t(y) ^ x;
+    if ((lid & 2u) != 0u) z = ~z;
+    ob.o[gid] = z;
+}

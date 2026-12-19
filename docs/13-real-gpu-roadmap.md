@@ -86,7 +86,7 @@ names the shortcut, the production technique, and the tradeoff.
 | Dependency tracking | A warp stalls on *any* memory operation; no scoreboard | Per-warp scoreboard (6+ barrier slots) and per-register dependency tracking; fixed-latency ALU bypass, scoreboard for memory/long-latency/MMA; operand collector decouples RF read from issue | Without a scoreboard, one outstanding load per warp makes latency hiding impossible. A scoreboard and collector add CAMs, bypass muxes and verification states |
 | Register file | 32 GPRs/lane, one read/write port per operand in the core; no banking analysis | 64–128+ regs/thread, 256 KiB/SM class RF, multiple banks, wide operand reads, broadcast of uniform values, collector queues | A small unbanked RF serialises operands and caps occupancy. Banking is an area/timing/compiler-allocation co-design problem |
 | Branch/reconvergence | Warp-uniform only; divergence faults; `BSSY`/`BSYNC` reserved | SIMT reconvergence stack with explicit tokens, or Volta-style independent thread scheduling with per-thread PCs; at minimum a correct mask stack and forward-progress rule | The stack is cheap but needs structured CFG and can deadlock on divergent spin-wait; per-thread PCs cost area but solve unstructured progress. Start with the stack, test the pathological cases |
-| LSU/coalescing | Conservative naturally aligned 4-/8-byte line coalescer (aligned 64-bit global loads/stores are split into two little-endian word transactions and line-coalesced; non-atomic; 64-bit atomics/128-bit vector memory fault/reject); one outstanding request; per-lane fallback | Full coalescer with sector masks, same-word store merge, 1/2/4/8/16-byte lanes, per-warp multiple outstanding requests, MSHRs per sector | One outstanding request and limited lane widths leave most of the memory level parallelism unused. MSHRs and sector masks are where the area and correctness work is |
+| LSU/coalescing | Conservative naturally aligned 4-/8-byte line coalescer (aligned 64-bit global loads/stores are split into two little-endian word transactions and line-coalesced; non-atomic; bounded 64-bit global atomics ADD/EXCH/CAS and shared 64-bit lowering implemented G2.9, while 128-bit vector memory, shared 64-bit atomics and other 64-bit atomic selectors fault/reject); one outstanding request; per-lane fallback | Full coalescer with sector masks, same-word store merge, 1/2/4/8/16-byte lanes, per-warp multiple outstanding requests, MSHRs per sector | One outstanding request and limited lane widths leave most of the memory level parallelism unused. MSHRs and sector masks are where the area and correctness work is |
 | L1 | **G3.5 v2 first increment:** L1D 32 KiB 2-way, 64 B lines with two 32 B sectors, exact LRU, four MSHRs (merge + hit-under-miss), write-through/no-write-allocate, 512-bit transfer; L1I 32 KiB 2-way (256 sets, 64 B lines) with exact LRU, four MSHRs, request queue and hit-under-miss, PA-tagged, single-outstanding fills. The 64 B line is forced by the existing L1/L2 ABI; the LSU still holds one request until its response | 32–64 KiB per SM, 128 B lines with 32 B sectors, write-back option, sector-fill MSHRs, L1I prefetch/shared L1T, tag/data banking, true LSU-side outstanding requests | 64 B-line/single-outstanding L1 turns strided/atomics traffic into a serial queue. Sector fills and LSU-side MSHRs are where the remaining concurrency work is |
 | Shared memory | 32 KiB single-ported 32-bit array, simple barrier; 64/128-bit LDS/STS are split into 32-bit word transactions (no bank parallelism or swizzle) | 32-bank (4 B) SRAM with conflict-free swizzle, 64/128-bit per-lane accesses, broadcast/multicast, named barriers, async-copy landing, bank-conflict counters | A single-ported array serialises every access and makes GEMM/attention kernels impossible to tune. Banking/swizzle constrains the compiler and the load/store layout |
 | L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the default device stream is single-outstanding); opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1) with per-slice tag/data/MSHR/compression/ECC state and per-slice counters (16-slot extended window); opt-in **A3b pipelined multi-outstanding fabric** (`AuroraConfig.l2Pipe`, `AURORA_L2_PIPE=1`) with per-slice pending tables, a 16-entry 4-bit external-id wrapper table, slice-tagged routing and ordering interlocks; opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, even/odd state/data ports) and **FR-FCFS-like external-port scheduler** (`AURORA_L2_QOS=1`/`L2_QOS_CTL`); `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | The serial default still serialises device traffic, and even the A3b option is a bounded per-slice table (2/4 deep, 8-entry arbiters, 16 external ids), not a full memory controller with refresh/DRAM timing or an unbounded reorder network. Single-slice builds remain FIFO at the external port; 128 B lines, sector-fill MSHRs, ECC scrub and cache-policy hints remain open |
@@ -133,7 +133,7 @@ names the shortcut, the production technique, and the tradeoff.
 | Matrix | INT8 and FP16 `MMA.M16N8K16` in RTL (FP16 is a sequential FP32 chain); the default Verilator system config stays MMA-free, with an opt-in MMA system model that builds inside the 28 GB cap | Warp MMA with multiple shapes/types, FP32 accumulate, register/shared operands, `ldmatrix`, async pipeline; cooperative matrix lowered to MMA | One shape and one type is a demo. Tensor throughput comes from the pipeline, not the MAC array alone |
 | Async data movement | Ordinary loads; A5b adds bounded synchronous hardware COPY/FILL command engine (legacy/packet opcodes 3/4, 64 KiB non-overlap copy, word/byte fill, CP-VM lines); no async shared-memory copies | Bounded asynchronous bulk copies with barriers, multi-stage shared-memory pipelines, prefetch, async group commit/wait, scatter-gather/multi-queue overlap | Synchronous copies serialise memory and math. Async copies need barriers, scoreboards and careful shared-memory lifetime rules |
 | Cooperative matrix | Lowered to two MMA ops for both advertised types; FP16/INT8 datapaths and 128/64-bit staging exist in RTL. The RTL `SimBackend` cooperative-matrix execution path is still open | `VK_KHR_cooperative_matrix` lowered to warp MMA, with defined shapes/types and subgroup ops; scalar fallback only for correctness, never advertised as acceleration | A "cooperative matrix" implemented as a scalar loop is the canonical toy. The API must map to hardware MMA to be real |
-| Compiler | LLVM pipeline for every shipped shader: scalarised SPIR-V→LLVM IR front-end, `opt`, isolated LLVM-IR→AISA emitter; liveness RA, cooperative-matrix lowering and structured divergence (`BSSY`/`BSYNC`/`PBREAK`), matrices/helper functions/specialization constants | LLVM + SPIRV-LLVM-Translator with an AISA backend; wider uniform analysis, scheduling, subgroup/cooperative-matrix lowering; wider SPIR-V (images, 64-bit ALU) | A hand-written emitter cannot scale to real shaders. The legacy emitter has been deleted; LLVM is the only compiler and coverage is tested per shader category. Structured divergence, matrix/helper, bounded wave32 subgroup, bounded 64-bit integer ALU and scalar 64-bit global memory lowering are in place; scheduling/spill, 64-bit atomics/shared-memory lowering and per-thread PCs remain open |
+| Compiler | LLVM pipeline for every shipped shader: scalarised SPIR-V→LLVM IR front-end, `opt`, isolated LLVM-IR→AISA emitter; liveness RA, cooperative-matrix lowering and structured divergence (`BSSY`/`BSYNC`/`PBREAK`), matrices/helper functions/specialization constants | LLVM + SPIRV-LLVM-Translator with an AISA backend; wider uniform analysis, scheduling, subgroup/cooperative-matrix lowering; wider SPIR-V (images, 64-bit ALU) | A hand-written emitter cannot scale to real shaders. The legacy emitter has been deleted; LLVM is the only compiler and coverage is tested per shader category. Structured divergence, matrix/helper, bounded wave32 subgroup, bounded 64-bit integer ALU, scalar 64-bit global/shared memory lowering and bounded 64-bit global atomics are in place; scheduling/spill, shared 64-bit atomics/other 64-bit selectors, saturation/widening forms and per-thread PCs remain open |
 | LLM kernels | Hand-written GEMV/GEMM, INT8/FP16 storage+math, INT8 dot | Cooperative-matrix GEMM/GEMV/attention, quantization (INT8/FP8) with defined scales, async pipeline, tiling chosen by the compiler | Hand-tuned demos do not generalise. Standard Vulkan extensions only; no invented capability bits |
 
 ### 2.7 Validation, performance and software
@@ -604,8 +604,10 @@ emulator/toolchain, RTL (with a fixed-64-cycle iterative multiply/divide/
 remainder unit) and bounded LLVM lowering (see G2/G3 below); the bounded
 scalar 64-bit global memory slice (aligned non-atomic `LDG.U64`/`STG.U64`
 split/merge, 64-bit line coalescing, RTL + compiler + `SimBackend`) lands as
-G2.8.  128-bit/saturating results, 64-bit atomics, 64-bit shared-memory
-compiler lowering, gem5 updates for the new ops and `shaderInt64` advertisement
+G2.8; G2.9 adds bounded 64-bit shared loads/stores (`int64_shared`:
+`LDS.64`/`STS.64`) and bounded 64-bit global atomics (`ATOM.ADD/EXCH/CAS.U64`,
+`RED.ADD/EXCH.U64`).  128-bit/saturating results, shared 64-bit atomics, other
+64-bit selectors, gem5 updates for the new ops and `shaderInt64` advertisement
 stay deferred.  They pass the emulator corpus (391 tests, 5 skipped), the host
 interpreter differential (27/27 vectors) and the native gem5 L0 gate
 (`run_arch_gate.sh --strict`, 27/27 vectors).
@@ -637,7 +639,7 @@ phase.
 | G1.4 | Partial: scoped `LDG`/`STG`, scoped 32/64-bit `ATOM`/`RED`/`ATOMS`, `MEMBAR`/`FENCE` order+scope forms and fault checks implemented in the assembler, Python emulator and gem5 interpreter; MP/SB/LB/IRIW/WRC/RWC corpus (54 variants) + runner assert permitted/forbidden outcomes. The reference models are still SC, so weak/TSO outcomes are not modeled; real weak semantics and RTL fences are G4 | `tests/test_aisa_v2.py`, `tests/test_litmus.py`, `tests/litmus/`, `isa_v2_scoped_mem` + `litmus_*` vectors, gem5 gate |
 | G1.5 | Partial: reference assembler/disassembler round-trip for every implemented instruction, including the G1.4 scoped ops, the G1.1 v2-L 128-bit forms (16-byte records, `.qword` fallback, `--isa v1|v2`) and the subgroup/capability ops; the `.note.aurora.isa` note and `aurora-isa` JSON are emitted and parsed; debug conventions and a real ELF/loader path remain spec-only | `run_isa_test.sh` PASS, 27 vectors |
 | G1.6 | Partial: gem5 interpreter implements all six slices (64-bit, numeric, divergence, scoped memory, v2-L 128-bit, subgroup/capability) with the 64-GPR file, the vector alias and the capability registers; no RTL port | `run_arch_gate.sh --strict` PASS, 27 vectors |
-| G1.7 | Partial: bounded 64-bit integer ALU slice (v1 class-0 64-bit words + class-7 `LEA.64`/`AND64..MOV64`/`SETP.*64`/`SEL64`/`SEXT64`/`ZEXT64`/`NEG64`/`NOT64` and op-31 `MUL64`/`DIV64`/`REM64`/`MIN64`/`MAX64`, register and class-7 immediate forms); emulator, assembler/disassembler, C++ RefBackend/SimBackend, RTL `ALU64`/`SIMTCore` (bounded 64-step iterative mul/div/rem) and bounded LLVM lowering including i64 mul/div/rem/negate/not/loop/phi; scalar 64-bit global loads/stores (G2.8) build on the paired-register representation; 128-bit/saturating results, `R32..R63` in v1/v2-C, 64-bit atomics/shared compiler lowering, 128-bit vector memory in the narrow path and v2-L 64-bit classes remain deferred; gem5 port not updated in this increment | `tests/test_aisa_v2.py`, `tests/run_alu64_sim.py`, `tests/run_mem64_sim.py`, `tests/random_isa/run_random_isa.py --kind i64|mem64`, `tests/test_llvm_compiler.cpp` `int64_alu`/`int64_wide`/`int64_mem`, `tests/test_sim_backend.cpp` |
+| G1.7 | Partial: bounded 64-bit integer ALU slice (v1 class-0 64-bit words + class-7 `LEA.64`/`AND64..MOV64`/`SETP.*64`/`SEL64`/`SEXT64`/`ZEXT64`/`NEG64`/`NOT64` and op-31 `MUL64`/`DIV64`/`REM64`/`MIN64`/`MAX64`, register and class-7 immediate forms); emulator, assembler/disassembler, C++ RefBackend/SimBackend, RTL `ALU64`/`SIMTCore` (bounded 64-step iterative mul/div/rem) and bounded LLVM lowering including i64 mul/div/rem/negate/not/loop/phi; scalar 64-bit global loads/stores (G2.8) build on the paired-register representation; 128-bit/saturating results, `R32..R63` in v1/v2-C, shared 64-bit atomics/other 64-bit selectors, 128-bit vector memory in the narrow path and v2-L 64-bit classes remain deferred (G2.9 adds bounded 64-bit shared lowering and global ADD/EXCH/CAS atomics); gem5 port not updated in this increment | `tests/test_aisa_v2.py`, `tests/run_alu64_sim.py`, `tests/run_mem64_sim.py`, `tests/random_isa/run_random_isa.py --kind i64|mem64`, `tests/test_llvm_compiler.cpp` `int64_alu`/`int64_wide`/`int64_mem`, `tests/test_sim_backend.cpp` |
 
 **Deliverables:** frozen AISA v2 spec; updated memory-model spec; assembler,
 emulator and gem5 interpreter; extended golden-vector corpus. **Exit
@@ -701,9 +703,12 @@ pairs (`int64_alu` and `int64_wide` compiled kernels, RefBackend + RTL
 `SimBackend`).  G2.8 adds scalar 64-bit global memory (`uint64_t`/`int64_t`
 storage-buffer loads/stores, dynamic/constant indices, divergent branch) to
 the narrow-address compiler and both backends (`int64_mem`), with an explicit
-non-atomic two-word split contract; saturating/128-bit forms, 64-bit
-atomics/shared-memory lowering, 128-bit vector memory and unstructured i64 CFG
-remain rejected loudly, and `shaderInt64` stays unadvertised.
+non-atomic two-word split contract.  G2.9 adds bounded 64-bit shared
+loads/stores (`int64_shared`: `LDS.64`/`STS.64`) and bounded global 64-bit
+atomics (`atomic64`: ADD/EXCH/CAS; RED ADD/EXCH in AISA/emulator/RTL) with
+atomic little-endian word-pair RMW; shared 64-bit atomics, other 64-bit
+selectors, saturating/128-bit forms, 128-bit vector memory and unstructured
+i64 CFG remain rejected loudly, and `shaderInt64` stays unadvertised.
 Evidence/commands:
 `ctest --test-dir build/vulkan` now has 84 CTest entries; the host slice is
 37 pass + 1 skip, and the targeted RTL rows (`demo_*_sim`,
@@ -735,6 +740,7 @@ lowering quality.
 | G2.5 | Subgroup and cooperative-matrix intrinsics lower to AISA MMA; vertex/fragment shaders for the graphics path. | Lowering tests + pixel-exact triangle/cube. | Done on RefBackend: MMA.M16N8K16 INT8/FP16 GEMM and pixel-checked triangle/cube/depth. Vertex/fragment stages now also execute on the RTL (G6), so the compile path is exercised on both backends. Graphics breadth: `discard`/`FragCoord`/`FrontFacing`, flat/integer varyings and uniform `OpSwitch`, with RefBackend and RTL pixel/differential tests. Shader breadth: `mat2/3/4`, `OpTranspose`, `OpDot`, `OpVectorShuffle`, helper functions and default specialization constants, differential-tested on RefBackend and the RTL (`matrix_ops`, `helper_functions`, `spec_const`). Bounded wave32 subgroup lowering: vote/ballot/ballot-bit/shuffle/quad/integer+float/logical reductions and scans plus subgroup builtins, differential-tested on RefBackend and RTL; clustered/partitioned/64-bit-extended forms rejected. |
 | G2.6 | Make LLVM the only compiler; integrate into loader tests. | CMake/CTest wiring + docs. | Done: legacy deleted, `AURORA_VK_COMPILER` removed, 39 CTest entries, missing LLVM fails loudly. |
 | G2.8 | Bounded narrow-address scalar 64-bit global memory (`int64_t`/`uint64_t` loads/stores). | AISA/assembler/emulator + RTL LSU/L1/L2 coalescing + LLVM/Vulkan lowering + directed/random differentials + docs. | Done: aligned `LDG.U64`/`STG.U64`/`LD.U64`/`ST.U64` little-endian word split/merge into aligned pairs, direct/dynamic/predicated/divergent forms, code-1/2 fault checks, 64-bit line coalescing and counters; `tests/run_mem64_sim.py`, `random_isa --kind mem64`, `int64_mem.spv` on RefBackend + RTL `SimBackend`; explicit non-atomic split-store boundary; 64-bit atomics, 64-bit shared compiler lowering and 128-bit vector memory rejected/fault loudly. |
+| G2.9 | Bounded 64-bit shared-memory compiler lowering + 64-bit global atomics (`ATOM.ADD/EXCH/CAS.U64`, `RED.ADD/EXCH.U64`). | AISA/assembler/emulator + RTL LSU/L1/L2 8-byte RMW + LLVM/RefBackend/SimBackend + directed/random differentials + docs. | Done: aligned 64-bit shared `LDS.64`/`STS.64` lowering (dynamic index, predication/divergence, little-endian pairs, compile-time/runtime alignment rejections) and bounded global atomics with same-line ordering, MSHR/coalescer interaction and code-1/2 faults; `int64_shared.spv`, `atomic64.spv`, `tests/run_atomic64_sim.py`, `random_isa --kind atom64`, `tests/test_mem64.py`; unsupported selectors/shared 64-bit atomics/128-bit vector memory rejected/fault loudly; `shaderInt64` remains unadvertised. |
 
 **Deliverables:** LLVM-only compiler (done); pinned toolchain (done); liveness
 RA, structured divergence lowering and cooperative-matrix lowering (done);
@@ -746,7 +752,7 @@ handled (done for the shipped set, including structured per-lane divergence);
 (d) the build is pinned and reproducible (LLVM 18.1.8); (e) performance is
 reported only with a workload and counters. **Risks:** LLVM toolchain size,
 wider SPIR-V coverage. **Explicitly deferred:** images/samplers, unimplemented
-64-bit atomics, 64-bit shared-memory compiler lowering and saturating/128-bit forms, atomics, object/ELF emission, per-thread PCs,
+shared 64-bit atomics/other 64-bit atomic selectors and saturating/128-bit forms, object/ELF emission, per-thread PCs,
 irreducible CFG and an LLVM toolchain for GPU firmware.
 
 ### G3 — Microarchitecture v2
@@ -974,11 +980,14 @@ overlap G2.
   `LDG.U64`/`STG.U64`/`LD.U64`/`ST.U64` (two little-endian word transactions,
   aligned pairs, predication/divergence, code-1/2 fault checks, L1D 64-bit
   line coalescing and counters) are implemented in the emulator/RTL/LLVM
-  compiler and `SimBackend`; shared 64-bit compiler lowering, 64-bit atomics
-  and 128-bit vector memory fault/reject loudly.  Deferred: 128-bit/saturating
-  ALU results, class-7 compare/select immediates, R32..R63 in v1/v2-C, 64-bit
-  atomics and 128-bit vector memory in the narrow path, 64-bit shared compiler
-  lowering, v2-L 64-bit classes, gem5 updates for the new ops.
+  compiler and `SimBackend`; G2.9 adds bounded 64-bit shared lowering
+  (`LDS.64`/`STS.64`) and bounded global 64-bit atomics (ADD/EXCH/CAS, RED
+  ADD/EXCH) across assembler/emulator/RTL/compiler/backends; shared 64-bit
+  atomics, other 64-bit selectors and 128-bit vector memory fault/reject
+  loudly.  Deferred: 128-bit/saturating ALU results, class-7 compare/select
+  immediates, R32..R63 in v1/v2-C, shared/other 64-bit atomics and 128-bit
+  vector memory in the narrow path, v2-L 64-bit classes, gem5 updates for the
+  new ops.
 * **G3.6 partial.** `SharedMem` is physically 32 interleaved 4-byte banks
   (`AuroraConfig.smemBanks`, address bits `[6:2]` select the bank) behind the
   unchanged scalar `SmemReq`/`SmemResp` contract. `SmemBankProbe` observes each
@@ -1316,7 +1325,7 @@ shapes is still missing.
 
 Deliberately **not** claimed by this fence increment: weak visibility,
 store-buffer/TSO outcomes, per-scope visibility windows, acquire/release
-without a whole-L2 flush, class-7 RTL decode, 8/16/64-bit atomics, and a
+without a whole-L2 flush, class-7 RTL decode, shared/other 64-bit atomics, 8/16-bit atomics, and a
 multi-CU/multi-slice coherence protocol. The L1D invalidate is a whole-CU
 broadcast, not a per-line acquire; a GPU fence is O(L2) in the worst case.
 
@@ -1548,8 +1557,9 @@ byte offset into the address register.  Recorded evidence: `atomic.spv`
 (2×64 threads, 13 contended atomics per invocation) passes on RefBackend
 (245 AISA words, 980 warp instructions) and on the RTL model (20,457 cycles);
 `test_sim_backend` and `llvm_compiler` run the positive and negative vectors.
-**Explicitly deferred:** 8/16/64-bit and floating-point atomics (the RTL
-implements 32-bit `ATOM`/`ATOMS` only), `OpAtomicLoad`/`Store`/flag ops, and
+**Explicitly deferred:** shared/other 64-bit, 8/16-bit and floating-point
+atomics (the RTL implements 32-bit `ATOM`/`ATOMS` and the bounded global
+64-bit ADD/EXCH/CAS subset), `OpAtomicLoad`/`Store`/flag ops, and
 the AISA v2 scoped class-7 atomic encodings with a real weak-memory model
 (G4).
 
@@ -2699,7 +2709,7 @@ G8.2–G8.7 remain open.
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
 | G8.1 | Adopt [14-verification-plan.md](14-verification-plan.md) as the gate matrix; map every V0–V5 test to an owner, command and evidence path. | Gate matrix + scripts. | Partial: the release gate and V0–V5 rows exist; every layer has an entry/exit criterion, but V1–V5 closure is not recorded. |
-| G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | **Partial:** seeded random ISA differential (64×300 integer ALU/SETP/MISC and 32×200 finite FP32, every GPR/predicate word vs emulator; G8.2c adds 32×200 32-bit `LDG`/`STG` with the data window also compared; G2.8 adds the seeded `mem64` 64-bit `LDG.U64`/`STG.U64` corpus with the data window compared), directed `tests/run_mem64_sim.py`/`tests/run_alu64_sim.py`/`FPUSpec`/`MmuArbiterSpec` benches, and the L2 unit bench's deterministic 32-round randomized read/write/atomic mix vs reference model (`tests/l2/run.sh --random`) exist; formal, coverage reports and wider memory/control/fault random corpora remain (128-bit, unaligned, atomics, shared, MMU, coalescing stress). |
+| G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | **Partial:** seeded random ISA differential (64×300 integer ALU/SETP/MISC and 32×200 finite FP32, every GPR/predicate word vs emulator; G8.2c adds 32×200 32-bit `LDG`/`STG` with the data window also compared; G2.8 adds the seeded `mem64` 64-bit `LDG.U64`/`STG.U64` corpus and G2.9 the seeded `atom64` 64-bit global atomic corpus, both with the data window compared), directed `tests/run_mem64_sim.py`/`tests/run_atomic64_sim.py`/`tests/run_alu64_sim.py`/`FPUSpec`/`MmuArbiterSpec` benches, and the L2 unit bench's deterministic 32-round randomized read/write/atomic mix vs reference model (`tests/l2/run.sh --random`) exist; formal, coverage reports and wider memory/control/fault random corpora remain (128-bit, unaligned, atomics, shared, MMU, coalescing stress). |
 | G8.3 | V2 closure: SoC full-system workloads plus the fault matrix and long soak. | SoC suite + soak logs. | The workload/fault/soak matrix is green. |
 | G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v2` (8 fit kernels on current RTL, worst error 7.7%, `run_gem5_timing.sh --model v2`) and held-out v2 (5 unseen kernels: 4 PASS / 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2%, `run_gem5_holdout.sh --model v2`) exist; v1 snapshot tables are retained. **v3 (`g8timing-v3`, the queued hierarchy)** adds configurable L1/L2 latency, L1/L2 MSHRs, request-queue depth and DRAM latency/bandwidth/concurrency, with the memory stall derived from outstanding requests instead of the fitted per-instruction adder: 8-kernel fit worst 7.9% / MAPE 3.5% and 5-kernel held-out worst −13.2% / MAPE 7.6% (4 PASS / 1 WARN / 0 FAIL), both on the recorded current-RTL tables (`--model v3`). Remaining: a full gem5 cache event hierarchy, bank-aware shared timing (the RTL bank probe is observational), divergent-branch coverage, direction checks and wider benchmark coverage. |
 | G8.5 | V4: synthesis + FPGA/emulation trial with frequency/utilization/power estimates and a 24-hour soak. | Bitstream + report. | The design runs real workloads on the board; the report is recorded. |

@@ -220,6 +220,186 @@ class TestMemory64(unittest.TestCase):
         self.assertFalse(bad.ok)
         self.assertEqual(bad.fault.code, 2)
 
+    def test_shared_64bit_dynamic_index_and_divergence(self) -> None:
+        source = """
+            .isa v2
+            S2R R1, %tid.x
+            SHL R2, R1, 3
+            MOV R4, 0
+            MOV R6, 0x1234
+            MOV R7, 0xFEDC
+            AND R3, R1, 1
+            SETP.EQ.U32 P0, R3, 0
+            BSSY join
+            @P0 BRA even
+            NOT64 R8, R6
+            MOV R10, R2
+            STS.64 [R10], R8
+            BRA join
+        even:
+            MOV R10, R2
+            STS.64 [R10], R6
+        join:
+            BSYNC
+            BAR.SYNC
+            SHL R11, R1, 3
+            MOV R12, 16
+            IADD R11, R11, R12
+            STS.64 [R11], R6
+            XOR R11, R11, 16
+            LDS.64 R8, [R11]
+            MOV R20, 0x200
+            MOV R21, 0
+            IADD R22, R20, R2
+            STG.U64 [R22], R8
+            EXIT
+        """
+        # Two lanes keep the shared offsets small; lane 0 reads sh[0] (+v) and
+        # lane 1 XORs 8 with 16 back to sh[1] (-v).
+        memory = bytearray(0x400)
+        _, memory, result = run_source(source, block=2, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        expected0 = 0x0000FEDC00001234
+        expected1 = (~expected0) & MASK64
+        self.assertEqual(u64(memory, 0x200), expected0)
+        self.assertEqual(u64(memory, 0x208), expected1)
+
+
+class TestAtomic64(unittest.TestCase):
+    def test_global_add_little_endian_contention(self) -> None:
+        source = """
+            .isa v2
+            S2R R1, %tid.x
+            SHL R2, R1, 3
+            MOV R10, 0x1000
+            MOV R11, 0
+            MOV R6, 1
+            MOV R7, 0
+            ATOM.ADD.U64 R4, [R10], R6
+            MOV R20, 0x2000
+            MOV R21, 0
+            LEA.64 R22, R20, R2
+            STG.U64 [R22], R4
+            EXIT
+        """
+        memory = bytearray(0x4000)
+        init = 0x0000000100000002
+        memory[0x1000:0x1008] = init.to_bytes(8, "little")
+        _, memory, result = run_source(source, block=32, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(u64(memory, 0x1000), init + 32)
+        old = sorted(u64(memory, 0x2000 + 8 * lane) for lane in range(32))
+        self.assertEqual(old, [init + lane for lane in range(32)])
+
+    def test_cas_exch_red_and_pair_roundtrip(self) -> None:
+        source = """
+            .isa v2
+            MOV R10, 0x1000
+            MOV R11, 0
+            MOV R12, 0x2000
+            MOV R13, 0
+            MOV R6, 0x3333
+            MOV R7, 0x4444
+            MOV R8, 0x2222
+            MOV R9, 0x1111
+            ATOM.CAS.U64 R4, [R10], R6, R8
+            STG.U64 [R12], R4
+            ATOM.EXCH.U64 R4, [R10], R6
+            STG.U64 [R12+8], R4
+            MOV R6, 1
+            MOV R7, 0
+            RED.ADD.U64 [R10], R6
+            LDG.U64 R4, [R10]
+            STG.U64 [R12+16], R4
+            RED.EXCH.U64 [R10], R8
+            LDG.U64 R4, [R10]
+            STG.U64 [R12+24], R4
+            EXIT
+        """
+        memory = bytearray(0x3000)
+        init = 0x0000111100002222
+        memory[0x1000:0x1008] = init.to_bytes(8, "little")
+        _, memory, result = run_source(source, block=1, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        opnd = 0x0000444400003333
+        self.assertEqual(u64(memory, 0x2000), init)
+        self.assertEqual(u64(memory, 0x2008), opnd)
+        self.assertEqual(u64(memory, 0x2010), opnd + 1)
+        self.assertEqual(u64(memory, 0x2018), 0x0000111100002222)
+        self.assertEqual(u64(memory, 0x1000), 0x0000111100002222)
+
+    def test_unsupported_selectors_types_and_alignment_fault(self) -> None:
+        I = isa.Instruction
+        base = [isa.encode(I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=6,
+                             rc=8, imm18=0, typ=isa.TYP_U64)),
+                isa.encode(I(cls=isa.CLS_MEM, op=1, ra=20, rb=4,
+                             typ=isa.TYP_U64))]
+        # alignment fault code 2: atomic at +4, and no partial write
+        mem = bytearray(0x2000)
+        mem[0x1000:0x1008] = (0x55).to_bytes(8, "little")
+        source = """
+            .isa v2
+            MOV R10, 0x1004
+            MOV R11, 0
+            MOV R6, 1
+            MOV R7, 0
+            ATOM.ADD.U64 R4, [R10], R6
+            EXIT
+        """
+        _, mem, result = run_source(source, block=1, memory=mem)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.code, 2)
+        self.assertEqual(u64(mem, 0x1000), 0x55)
+        # unsupported selector / shared 64-bit / bad pair => code 1
+        cases = []
+        for sel in (1, 2, 3, 4, 5):  # MIN/MAX/AND/OR/XOR
+            cases.append(("selector %d" % sel,
+                          I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=6, rc=8,
+                            imm18=sel, typ=isa.TYP_U64)))
+        cases.append(("shared atom",
+                      I(cls=isa.CLS_MEM, op=12, rd=4, ra=2, rb=6, rc=8,
+                        imm18=0, typ=isa.TYP_U64)))
+        cases.append(("odd dest",
+                      I(cls=isa.CLS_MEM, op=11, rd=5, ra=10, rb=6, rc=8,
+                        imm18=0, typ=isa.TYP_U64)))
+        cases.append(("odd operand",
+                      I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=7, rc=8,
+                        imm18=0, typ=isa.TYP_U64)))
+        cases.append(("bad compare",
+                      I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=6, rc=9,
+                        imm18=7, typ=isa.TYP_U64)))
+        cases.append(("bad width",
+                      I(cls=isa.CLS_MEM, op=11, rd=4, ra=10, rb=6, rc=8,
+                        imm18=0, typ=isa.TYP_128)))
+        exit_word = isa.encode(I(cls=isa.CLS_CTRL, op=3))
+        for label, inst in cases:
+            with self.subTest(label=label):
+                result = emu.run([isa.encode(inst), exit_word],
+                                 block=(1, 1, 1),
+                                 memory=bytearray(0x2000), max_steps=4)
+                self.assertFalse(result.ok, label)
+                self.assertEqual(result.fault.code, 1, label)
+
+    def test_misaligned_lane_prevalidated_before_rmw(self) -> None:
+        source = """
+            .isa v2
+            S2R R1, %tid.x
+            SHL R2, R1, 2
+            MOV R10, 0x1000
+            MOV R11, 0
+            IADD R10, R10, R2
+            MOV R6, 1
+            MOV R7, 0
+            ATOM.ADD.U64 R4, [R10], R6
+            EXIT
+        """
+        memory = bytearray(0x2000)
+        memory[0x1000:0x1008] = (0x77).to_bytes(8, "little")
+        _, memory, result = run_source(source, block=2, memory=memory)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.code, 2)
+        self.assertEqual(u64(memory, 0x1000), 0x77)
+
 
 if __name__ == "__main__":
     unittest.main()

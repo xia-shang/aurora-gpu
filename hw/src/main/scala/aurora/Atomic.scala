@@ -46,3 +46,21 @@ object AtomicALU {
     )
   }
 }
+
+/** 64-bit integer atomic ALU for the bounded global atomic subset
+  * (`docs/01-isa.md` §6): ADD, EXCH and CAS, all modulo 2^64.  The operand
+  * and compare value are aligned 64-bit register pairs, little-endian low
+  * word first.  Unsupported selectors are rejected at decode in SIMTCore.
+  */
+object AtomicALU64 {
+  def apply(op: UInt, old: UInt, operand: UInt, cmp: UInt): UInt = {
+    val add = (old +& operand)(63, 0)
+    MuxLookup(op, old)(
+      Seq(
+        AtomOp.ADD.U -> add,
+        AtomOp.EXCH.U -> operand,
+        AtomOp.CAS.U -> Mux(old === cmp, operand, old)
+      )
+    )
+  }
+}

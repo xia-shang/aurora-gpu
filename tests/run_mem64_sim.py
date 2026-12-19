@@ -15,8 +15,8 @@ Covers the bounded G2.8 contract (docs/03-memory-model.md §5/§6):
   in both models, and raw illegal encodings (odd base/destination/source pairs,
   uniform pair range, uniform wide destination) with ILLEGAL_INSTRUCTION
   (code 1);
-* unsupported 64-bit atomics fault loudly in RTL (code 1) while the reference
-  emulator keeps its broader scoped reference semantics.
+* unsupported 64-bit atomic selectors/types fault loudly (code 1); the
+  supported global ADD/EXCH/CAS subset is covered by run_atomic64_sim.py.
 
 Usage (after ``scripts/build_sim.sh``)::
 
@@ -384,21 +384,20 @@ def main() -> int:
         illegal += 1
     print(f"ok   illegal-encodings: {illegal}/{illegal} fault code 1 in emulator and RTL")
 
-    # 64-bit atomics remain outside the RTL subset; RTL must fault loudly.
-    atom_info = isa.lookup_mnemonic("ATOM.ADD")
+    # Unsupported 64-bit atomic selector (MIN) must still fault loudly.
+    atom_info = isa.lookup_mnemonic("ATOM.MIN")
     atom_inst = isa.Instruction(
         cls=isa.CLS_MEM, op=atom_info.op, rd=4, ra=10, rb=6, rc=8,
-        typ=isa.TYP_U64, imm18=0)
+        typ=isa.TYP_U64, imm18=1)
     assert atom_info.cls == isa.CLS_MEM
-    # A raw word with rb=6/rc=8 pairs and no offset.
     atom_word = isa.encode(atom_inst)
     image = os.path.join(build, "atom64_unsupported.img")
     with open(image, "wb") as fh:
         fh.write(atom_word.to_bytes(8, "little") + exit_word.to_bytes(8, "little"))
     rtl_code = run_fault(args.sim, image, 1, int(args.max_cycles))
     if rtl_code != 1:
-        raise SystemExit(f"FAIL 64-bit atomic RTL fault code {rtl_code} != 1")
-    print("ok   unsupported-64bit-atomic: RTL faults code 1 (loud)")
+        raise SystemExit(f"FAIL unsupported 64-bit atomic RTL code {rtl_code} != 1")
+    print("ok   unsupported-64bit-atomic-selector: RTL faults code 1 (loud)")
 
     print(f"\nPASS mem64 RTL differential: 2 directed programs, {faults} "
           f"misaligned vectors, {illegal} illegal encodings, "

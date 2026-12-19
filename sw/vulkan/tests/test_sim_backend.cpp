@@ -865,8 +865,9 @@ int main() {
     }
 
     // Unsupported 64-bit memory paths must be rejected before launching the
-    // simulator: 128-bit/vector memory and 64-bit atomics are outside the
-    // bounded contract even though the compiler/backend share one encoder.
+    // simulator: 128-bit/vector memory, shared 64-bit atomics and unsupported
+    // 64-bit atomic selectors are outside the bounded contract even though
+    // the compiler/backend share one encoder.
     {
         auto expect_reject = [&](const char* label,
                                  const std::vector<uint64_t>& code,
@@ -895,13 +896,20 @@ int main() {
                                               aurora::aisa::TYP_128).encode(),
                        aurora::aisa::make_exit().encode()},
                       "128-bit");
-        expect_reject("atom64",
+        expect_reject("atom64_bad_selector",
                       {aurora::aisa::make_atom(4, 10, 6, 8,
                                                aurora::aisa::TYP_U64,
-                                               aurora::aisa::atom::ADD)
+                                               aurora::aisa::atom::MIN)
                            .encode(),
                        aurora::aisa::make_exit().encode()},
                       "64-bit atomic");
+        expect_reject("atoms64_shared",
+                      {aurora::aisa::make_atoms(4, 10, 6, 8,
+                                                aurora::aisa::TYP_U64,
+                                                aurora::aisa::atom::ADD)
+                           .encode(),
+                       aurora::aisa::make_exit().encode()},
+                      "64-bit shared atomic");
     }
 
     // Matrix breadth: std430 mat4/mat3 storage buffers, matrix*vector,
@@ -1407,6 +1415,201 @@ int main() {
                         std::printf("atomic RTL: 2x64 threads, %llu cycles\n",
                                     static_cast<unsigned long long>(
                                         ar.cycles));
+                    }
+                }
+            }
+        }
+    }
+
+    // Bounded 64-bit global atomics (G2.9): ATOM.ADD/EXCH/CAS.U64 and
+    // RED.ADD/EXCH.U64 run through SIMTCore -> L1D -> L2 -> backing RMW with
+    // little-endian word-pair semantics and exact old-value returns.
+    {
+        std::vector<uint8_t> aspv64;
+        const std::string apath64 =
+            std::string(AURORA_SPV_DIR) + "/atomic64.spv";
+        CHECK(read_file(apath64.c_str(), &aspv64));
+        if (!aspv64.empty()) {
+            aurora::CompileResult acr64 =
+                aurora::compile_spirv(aspv64.data(), aspv64.size(), opts);
+            CHECK(acr64.ok);
+            if (!acr64.ok) {
+                std::fprintf(stderr, "test_sim_backend: atomic64.spv: %s\n",
+                             acr64.error.c_str());
+            } else {
+                CHECK(acr64.bindings.size() == 2);
+                aurora::Memory amem64;
+                const uint64_t b64 = amem64.allocate(4096, 64, &err);
+                const uint64_t o64 = amem64.allocate(4096, 64, &err);
+                CHECK(b64 && o64);
+                if (b64 && o64 && acr64.bindings.size() == 2) {
+                    std::vector<uint8_t> bi(4096, 0), bo(4096, 0);
+                    const uint64_t sentinel = 0xFEDCBA9876543210ull;
+                    const uint64_t five = 5;
+                    std::memcpy(bi.data() + 8, &sentinel, 8);
+                    std::memcpy(bi.data() + 16, &five, 8);
+                    CHECK(amem64.write(b64, bi.data(), bi.size(), &err));
+                    CHECK(amem64.write(o64, bo.data(), bo.size(), &err));
+                    aurora::Kernel ak64;
+                    ak64.name = "atomic64";
+                    ak64.code = acr64.code;
+                    ak64.entry_pc = acr64.entry_pc[0];
+                    ak64.smem_bytes = acr64.smem_bytes;
+                    ak64.num_gprs = acr64.num_gprs;
+                    ak64.launch.grid[0] = 1;
+                    ak64.launch.grid[1] = 1;
+                    ak64.launch.grid[2] = 1;
+                    ak64.launch.block[0] = acr64.local_size[0];
+                    ak64.launch.block[1] = 1;
+                    ak64.launch.block[2] = 1;
+                    CHECK(acr64.local_size[0] == 32u);
+                    ak64.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                    put(&ak64.constants, aurora::abi::HEADER_GRID, 1u);
+                    put(&ak64.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                    put(&ak64.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                    put(&ak64.constants, aurora::abi::HEADER_BLOCK, 32u);
+                    put(&ak64.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                    put(&ak64.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                    put(&ak64.constants, aurora::abi::HEADER_SMEM,
+                        ak64.smem_bytes);
+                    const uint64_t abases[2] = {b64, o64};
+                    for (size_t i = 0; i < 2; ++i) {
+                        put(&ak64.constants,
+                            acr64.bindings[i].const_bank_offset, abases[i]);
+                        const uint64_t range = 4096;
+                        put(&ak64.constants,
+                            acr64.bindings[i].const_bank_offset + 8, range);
+                    }
+                    aurora::DispatchResult ar64 =
+                        backend->dispatch(ak64, amem64);
+                    CHECK(ar64.ok);
+                    if (!ar64.ok) {
+                        std::fprintf(stderr,
+                                     "test_sim_backend: atomic64 dispatch: "
+                                     "%s\n", ar64.fault.message.c_str());
+                    } else {
+                        CHECK(amem64.read(b64, bi.data(), bi.size(), &err));
+                        CHECK(amem64.read(o64, bo.data(), bo.size(), &err));
+                        auto r64 = [](const std::vector<uint8_t>& v,
+                                      size_t off) -> uint64_t {
+                            uint64_t x = 0;
+                            std::memcpy(&x, v.data() + off, 8);
+                            return x;
+                        };
+                        CHECK(r64(bi, 0) == 528ull);
+                        CHECK(r64(bi, 8) == 0x11Full);
+                        CHECK(r64(bi, 16) == 0x1000ull);
+                        uint32_t bad = 0;
+                        for (uint32_t i = 0; i < 32; ++i) {
+                            const uint64_t want_add =
+                                static_cast<uint64_t>(i) * (i + 1u) / 2u;
+                            const uint64_t want_exch =
+                                i == 0 ? sentinel : (0x100ull + i - 1u);
+                            const uint64_t want_cas =
+                                i == 0 ? 5ull : 0x1000ull;
+                            if (r64(bo, 8 * i) != want_add) ++bad;
+                            if (r64(bo, 8 * (32 + i)) != want_exch) ++bad;
+                            if (r64(bo, 8 * (64 + i)) != want_cas) ++bad;
+                        }
+                        CHECK(bad == 0);
+                        std::printf("atomic64 RTL: 1x32 threads, %llu cycles, "
+                                    "%u old-value mismatches\n",
+                                    static_cast<unsigned long long>(
+                                        ar64.cycles), bad);
+                    }
+                }
+            }
+        }
+    }
+
+    // Bounded 64-bit shared-memory compiler lowering (G2.9): dynamic-index
+    // STS.64/LDS.64 with divergence/barrier executes on the RTL model.
+    {
+        std::vector<uint8_t> shspv;
+        const std::string shpath =
+            std::string(AURORA_SPV_DIR) + "/int64_shared.spv";
+        CHECK(read_file(shpath.c_str(), &shspv));
+        if (!shspv.empty()) {
+            aurora::CompileResult shcr =
+                aurora::compile_spirv(shspv.data(), shspv.size(), opts);
+            CHECK(shcr.ok);
+            if (!shcr.ok) {
+                std::fprintf(stderr, "test_sim_backend: int64_shared.spv: "
+                                     "%s\n", shcr.error.c_str());
+            } else {
+                CHECK(shcr.bindings.size() == 2);
+                aurora::Memory shmem;
+                const uint64_t sin = shmem.allocate(256, 64, &err);
+                const uint64_t sout = shmem.allocate(256, 64, &err);
+                CHECK(sin && sout);
+                if (sin && sout && shcr.bindings.size() == 2) {
+                    std::vector<uint8_t> hi(256, 0), ho(256, 0);
+                    uint64_t in64[32];
+                    for (uint32_t i = 0; i < 32; ++i) {
+                        in64[i] = (0x9E3779B97F4A7C15ull * (i + 1)) ^
+                                  (static_cast<uint64_t>(i) << 29);
+                        std::memcpy(hi.data() + 8 * i, &in64[i], 8);
+                    }
+                    CHECK(shmem.write(sin, hi.data(), hi.size(), &err));
+                    CHECK(shmem.write(sout, ho.data(), ho.size(), &err));
+                    aurora::Kernel shk;
+                    shk.name = "int64_shared";
+                    shk.code = shcr.code;
+                    shk.entry_pc = shcr.entry_pc[0];
+                    shk.smem_bytes = shcr.smem_bytes;
+                    shk.num_gprs = shcr.num_gprs;
+                    shk.launch.grid[0] = 1;
+                    shk.launch.grid[1] = 1;
+                    shk.launch.grid[2] = 1;
+                    shk.launch.block[0] = shcr.local_size[0];
+                    shk.launch.block[1] = 1;
+                    shk.launch.block[2] = 1;
+                    CHECK(shcr.local_size[0] == 32u);
+                    shk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                    put(&shk.constants, aurora::abi::HEADER_GRID, 1u);
+                    put(&shk.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                    put(&shk.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                    put(&shk.constants, aurora::abi::HEADER_BLOCK, 32u);
+                    put(&shk.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                    put(&shk.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                    put(&shk.constants, aurora::abi::HEADER_SMEM,
+                        shk.smem_bytes);
+                    const uint64_t shbases[2] = {sin, sout};
+                    for (size_t i = 0; i < 2; ++i) {
+                        put(&shk.constants,
+                            shcr.bindings[i].const_bank_offset, shbases[i]);
+                        const uint64_t range = 256;
+                        put(&shk.constants,
+                            shcr.bindings[i].const_bank_offset + 8, range);
+                    }
+                    aurora::DispatchResult shr =
+                        backend->dispatch(shk, shmem);
+                    CHECK(shr.ok);
+                    if (!shr.ok) {
+                        std::fprintf(stderr,
+                                     "test_sim_backend: int64_shared dispatch:"
+                                     " %s\n", shr.fault.message.c_str());
+                    } else {
+                        CHECK(shmem.read(sout, ho.data(), ho.size(), &err));
+                        uint64_t sh[32] = {};
+                        uint32_t sbad = 0;
+                        for (uint32_t lid = 0; lid < 32; ++lid)
+                            sh[lid] = (lid & 1u) == 0u
+                                          ? in64[lid]
+                                          : (0ull - in64[lid]);
+                        for (uint32_t lid = 0; lid < 32; ++lid) {
+                            const uint32_t idx = (lid * 7u + 3u) & 31u;
+                            uint64_t z = sh[idx] ^ in64[lid];
+                            if ((lid & 2u) != 0u) z = ~z;
+                            uint64_t got = 0;
+                            std::memcpy(&got, ho.data() + 8 * lid, 8);
+                            if (got != z) ++sbad;
+                        }
+                        CHECK(sbad == 0);
+                        std::printf("int64_shared RTL: 1x32 threads, %llu "
+                                    "cycles, %u mismatches (smem=%u B)\n",
+                                    static_cast<unsigned long long>(
+                                        shr.cycles), sbad, shk.smem_bytes);
                     }
                 }
             }

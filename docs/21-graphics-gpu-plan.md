@@ -16,9 +16,9 @@ seamless cross-face cube filtering, G6.5h 4x/8x alpha-to-coverage and
 alpha-to-one, A2e bounded hardware completion-queue writer/DMA with IRQ
 status, and G2.8 narrow-address scalar 64-bit global memory. The combined
 post-merge rebuild and targeted regression batch is recorded in
-[`06-verification.md`](06-verification.md) §9: 131 CTest entries / 75 skipped
+[`06-verification.md`](06-verification.md) §9: 133 CTest entries / 77 skipped
 without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` 54
-rows (52 passed + 2 skipped), and Python 556 tests / 5 skipped, with the
+rows (52 passed + 2 skipped), and Python 561 tests / 5 skipped, with the
 checked-in default contracts unchanged (vecadd 1,018 / saxpy 6,138 /
 shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
 `max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Merged on master:
@@ -45,8 +45,10 @@ shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
   indirect draw/indexed-draw/dispatch and bounded indirect count, query pools,
   occlusion queries, conditional rendering, timeline semaphores with real CP
   FENCE, 2D/3D compute dispatch and invocation builtins, bounded 64-bit integer
-  ALU/compiler control flow, bounded scalar 64-bit global loads/stores
-  (non-atomic little-endian word split; 64-bit atomics/vector/shared lowering
+  ALU/compiler control flow, bounded scalar 64-bit global/shared loads/stores
+  (non-atomic little-endian word split; shared `LDS.64`/`STS.64` lowering),
+  bounded 64-bit global atomics (ADD/EXCH/CAS; RED ADD/EXCH in AISA/RTL, while
+  vector memory, shared 64-bit atomics and other 64-bit selectors are
   rejected), structured divergence and wave32 subgroup
   vote/ballot/shuffle/quad/reductions/scans. Unsupported combinations reject
   loudly; no real dEQP-VK CTS run yet (tracked harness SKIPs without a pinned
@@ -73,8 +75,8 @@ translation plus two-stage/ATS and coherence, hardware geometry/tessellation,
 per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives and averaged-centroid
 subsets, full rotated elliptical anisotropy, 128 B L2 lines/write-back/sector-fill MSHRs/ECC
 scrub/cache-policy hints/full memory controller, 8/16-bit/FP64/R32..R63,
-64-bit atomics/vector memory and 64-bit shared-memory compiler lowering, real
-CTS/FPGA/timing updates for new features.
+shared/other 64-bit atomics and vector memory, real CTS/FPGA/timing updates
+for new features.
 The checked-in default remains 1 CU x 2 warps.
 
 ## 1. Product scope

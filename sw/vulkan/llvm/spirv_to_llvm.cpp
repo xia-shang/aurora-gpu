@@ -2330,6 +2330,7 @@ private:
                  "declare i32 @aurora.umin(i32, i32)",
                  "declare i32 @aurora.umax(i32, i32)",
                  "declare i32 @aurora.atomic_i32(ptr, i32, i32, i32, i32, i32, i32)",
+                 "declare i64 @aurora.atomic_i64(ptr, i64, i64, i32, i32, i32, i32)",
                  "declare i1 @aurora.subgroup_elect()",
                  "declare i1 @aurora.subgroup_all(i32)",
                  "declare i1 @aurora.subgroup_any(i32)",
@@ -4549,13 +4550,14 @@ private:
         return fail(error, "unsupported store value type " + v.ty);
     }
 
-    // ----- 32-bit integer atomics ------------------------------------------
+    // ----- integer atomics -------------------------------------------------
     //
     // StorageBuffer and Workgroup pointers are lowered to the AISA v1
-    // ATOM/ATOMS word (sequentially consistent at device scope).  Only 32-bit
-    // integer atomics are accepted: the RTL implements 32-bit U32/S32 only and
-    // faults on every other width, so a 64-bit or floating-point atomic must
-    // fail here rather than be scalarised.
+    // ATOM/ATOMS word (sequentially consistent at device scope).  32-bit
+    // integer atomics cover all eight selectors.  The bounded 64-bit global
+    // subset supports ADD/ISub (as ADD of the negated pair), EXCH and CAS on
+    // StorageBuffer pointers; other widths/selectors and shared 64-bit
+    // atomics are rejected loudly rather than scalarised.
     bool atomic(const Insn& ins, std::string* error) {
         const uint16_t op = ins.op;
         bool cas = false;
@@ -4590,14 +4592,22 @@ private:
         const Type* rt = type_of(result_type);
         if (!rt || rt->kind != Type::Int)
             return fail(error,
-                        "atomic result type must be a 32-bit integer (only "
-                        "32-bit integer atomics are supported)");
-        if (rt->width != 32)
+                        "atomic result type must be a 32- or 64-bit integer");
+        if (rt->width != 32 && rt->width != 64)
             return fail(error,
                         std::to_string(rt->width) +
                             "-bit atomics are not supported: the AISA RTL "
-                            "implements only 32-bit ATOM/ATOMS (64/16/8-bit "
-                            "atomics are rejected, never scalarised)");
+                            "implements 32-bit ATOM/ATOMS and the bounded "
+                            "64-bit global atomic subset (other widths are "
+                            "rejected, never scalarised)");
+        const uint32_t width = rt->width;
+        if (width == 64 &&
+            op != OpAtomicIAdd && op != OpAtomicISub &&
+            op != OpAtomicExchange && op != OpAtomicCompareExchange)
+            return fail(error,
+                        "64-bit SPIR-V atomic opcode " + std::to_string(op) +
+                            " is not supported (the bounded 64-bit subset "
+                            "supports ADD/ISub, EXCH and CompareExchange)");
         auto pit = ptrs_.find(ptr_id);
         if (pit == ptrs_.end())
             return fail(error, "atomic operand is not a pointer");
@@ -4607,18 +4617,24 @@ private:
                         "atomics require a StorageBuffer or Workgroup pointer "
                         "(uniform/push-constant/stage pointers are read-only "
                         "or not addressable)");
+        if (width == 64 && p.space == Ptr::Space::Shared)
+            return fail(error,
+                        "64-bit shared-memory atomics are not supported "
+                        "(the bounded 64-bit subset is global only)");
         const Type* pt = type_of(p.cur_type);
         if (!pt || pt->kind != Type::Int)
             return fail(error,
-                        "atomic pointer element must be a 32-bit integer");
-        if (pt->width != 32)
+                        "atomic pointer element must be an integer");
+        if (pt->width != width)
             return fail(error,
                         "atomic pointer element width " +
                             std::to_string(pt->width) +
-                            " is not supported (32-bit only)");
-        if (p.const_offset % 4 != 0)
+                            " does not match the result width " +
+                            std::to_string(width));
+        if (p.const_offset % static_cast<int64_t>(width / 8) != 0)
             return fail(error,
-                        "atomic address is not 4-byte aligned (constant offset " +
+                        "atomic address is not " + std::to_string(width / 8) +
+                            "-byte aligned (constant offset " +
                             std::to_string(p.const_offset) + ")");
         uint32_t scope = 0;
         if (!constant_u32(ins.args[3], &scope))
@@ -4650,25 +4666,28 @@ private:
             if (!check_semantics(ins.args[5], &unequal)) return false;
         }
         const uint32_t value_id = ins.args[cas ? 6 : 5];
+        const std::string ity = width == 64 ? "i64" : "i32";
         Emitted value;
         if (!operand(value_id, &value, error)) return false;
-        if (value.is_vector() || value.ty != "i32")
+        if (value.is_vector() || value.ty != ity)
             return fail(error,
-                        "atomic operand must be a scalar 32-bit integer");
+                        "atomic operand must be a scalar " +
+                            std::to_string(width) + "-bit integer");
         std::string value_text = value.text;
         if (op == OpAtomicISub) {
             // No AISA atomic subtract: ADD the two's-complement negation,
-            // which is exact modulo 2^32.
-            value_text = tmp_expr("sub i32 0, " + value_text);
+            // which is exact modulo 2^32 / 2^64.
+            value_text = tmp_expr("sub " + ity + " 0, " + value_text);
         }
-        std::string compare_text = "0";
+        std::string compare_text = width == 64 ? "0" : "0";
+        if (width == 64 && !cas) compare_text = "0";
         if (cas) {
             Emitted cmp;
             if (!operand(ins.args[7], &cmp, error)) return false;
-            if (cmp.is_vector() || cmp.ty != "i32")
+            if (cmp.is_vector() || cmp.ty != ity)
                 return fail(error,
-                            "atomic compare value must be a scalar 32-bit "
-                            "integer");
+                            "atomic compare value must be a scalar " +
+                                std::to_string(width) + "-bit integer");
             compare_text = cmp.text;
         }
         Ptr q = p;
@@ -4676,15 +4695,18 @@ private:
         flush_ptr(&q);
         if (q.llvm.empty())
             return fail(error, "atomic pointer has no base");
-        const std::string typ = is_signed ? "5" : "4";  // TYP_S32 / TYP_U32
+        const std::string typ = width == 64 ? "6" :
+            (is_signed ? "5" : "4");  // TYP_U64 / TYP_S32 / TYP_U32
+        const std::string fn = width == 64 ? "@aurora.atomic_i64"
+                                           : "@aurora.atomic_i32";
         const std::string call =
-            "call i32 @aurora.atomic_i32(ptr " + q.llvm + ", i32 " +
-            value_text + ", i32 " + compare_text + ", i32 " +
+            "call " + ity + " " + fn + "(ptr " + q.llvm + ", " + ity + " " +
+            value_text + ", " + ity + " " + compare_text + ", i32 " +
             std::to_string(selector) + ", i32 " + typ + ", i32 " +
             std::to_string(scope) + ", i32 " + std::to_string(semantics) +
             ")";
         Emitted e;
-        e.ty = "i32";
+        e.ty = ity;
         e.uniform = false;
         e.text = tmp_expr(call);
         values_[result_id] = e;
