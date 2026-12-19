@@ -506,7 +506,8 @@ foreach(pair "vert:vertex" "frag:fragment")
   add_custom_target(shader_centroid_${ext} ALL
     DEPENDS "${DEMO_SPV_DIR}/centroid.${ext}.spv")
 endforeach()
-foreach(shader centroid_deriv_bad sample_qual)
+foreach(shader centroid_deriv_bad sample_qual msaa_cent msaa_cent_deriv
+        msaa_deriv_third_bad msaa_deriv_flat_bad)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -905,7 +906,8 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_deriv_frag shader_deriv_bad_frag
   shader_sample_shade_frag shader_sample_mask_frag
   shader_centroid_vert shader_centroid_frag shader_centroid_deriv_bad_frag
-  shader_sample_qual_frag
+  shader_sample_qual_frag shader_msaa_cent_frag shader_msaa_cent_deriv_frag
+  shader_msaa_deriv_third_bad_frag shader_msaa_deriv_flat_bad_frag
   shader_texture_lod_bad_frag
   shader_array_sample_frag shader_array_shadow_frag
   shader_array_bad_3d_frag shader_array_fetch shader_array_fetch_i
@@ -1135,6 +1137,20 @@ add_dependencies(test_centroid_fractional shader_triangle_vert
   shader_sample_shade_frag shader_sample_mask_frag shader_centroid_vert
   shader_centroid_frag shader_centroid_deriv_bad_frag shader_sample_qual_frag)
 add_test(NAME centroid_fractional_host COMMAND test_centroid_fractional)
+
+# G6.5i averaged centroid and bounded 4x/8x MSAA derivatives (host + RTL byte
+# exact differential).
+add_executable(test_msaa_centroid_deriv tests/test_msaa_centroid_deriv.cpp)
+target_include_directories(test_msaa_centroid_deriv PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_msaa_centroid_deriv PRIVATE vulkan_aurora)
+target_compile_definitions(test_msaa_centroid_deriv PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_msaa_centroid_deriv shader_centroid_vert
+  shader_centroid_deriv_bad_frag shader_deriv_vert shader_deriv_frag
+  shader_msaa_cent_frag shader_msaa_cent_deriv_frag
+  shader_msaa_deriv_third_bad_frag shader_msaa_deriv_flat_bad_frag)
+add_test(NAME msaa_centroid_deriv_host COMMAND test_msaa_centroid_deriv)
 
 add_executable(test_textures tests/test_textures.cpp)
 target_include_directories(test_textures PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1853,6 +1869,15 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME msaa_rtl
     COMMAND Python3::Interpreter
             "${AURORA_ROOT}/tests/graphics/run_msaa.py")
+  # G6.5i: bounded raw 4x/8x averaged-centroid and MSAA-derivative record
+  # differential against the independent integer rasterizer model.
+  add_test(NAME msaa_centroid_deriv_raw_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/graphics/run_msaa_centroid_deriv.py")
+  set_tests_properties(msaa_centroid_deriv_raw_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.3e: bounded raw 4x/8x MSAA per-sample early-Z, stencil-aware compare,
   # depth bounds/bias and multi-level Hi-Z jobs through the host ROP window.
   add_test(NAME earlyz_msaa_rtl
@@ -1883,6 +1908,19 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(centroid_fractional_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.5i: averaged centroid + MSAA derivatives bounded 4x4 RefBackend-vs-RTL
+  # differential (values at 4x/8x, derivative bands at 4x/8x, sample-shaded
+  # anchors, alpha-to-coverage/sample-mask and early-Z deferral log).
+  add_test(NAME msaa_centroid_deriv_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_msaa_centroid_deriv_rtl.py"
+            "$<TARGET_FILE:test_msaa_centroid_deriv>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(msaa_centroid_deriv_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

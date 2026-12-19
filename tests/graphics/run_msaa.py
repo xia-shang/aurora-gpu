@@ -12,8 +12,9 @@ depth write / colour write and then resolves Nx to 1x with the exact average.
 The test compares every byte of the Nx colour attachment, the Nx depth
 attachment (the depth-resolve evidence) and the 1x resolve against an
 independent model of the fixed pattern and the per-sample ROP.  It also checks
-that the rasterizer and ROP reject unsupported sample counts, derivatives with
-MSAA, MSAA+stencil, bounded 4x/8x MSAA per-sample early-Z/Hi-Z and unsupported
+that the rasterizer and ROP reject unsupported sample counts, derivatives
+without an interpolation block, MSAA+stencil, bounded 4x/8x MSAA per-sample
+early-Z/Hi-Z and unsupported
 resolve modes/RGBA16
 secondary targets loudly, and it re-runs the whole 4x case as a regression
 while 8x is added alongside it. G6.5c non-RGBA8 MSAA colour and depth/stencil
@@ -1101,15 +1102,18 @@ def main() -> int:
     if not only_frac:
         run_earlyz_msaa_raw(args.sim, args)
 
-    # Negative cases: unsupported sample counts and combinations must fault,
-    # never fall back to 1x.
+    # Negative cases: unsupported sample counts/combinations must fault,
+    # never fall back to 1x.  G6.5i supports derivative+MSAA records; the
+    # derivative bit here is rejected because the attributes block is absent.
     bad_r = (f"R 0x{VBASE:x} 1 0x{FRAG_BASE:x} 0x{COUNT:x} {WIDTH} {HEIGHT} "
              f"0 0 {WIDTH} {HEIGHT} 0 0 0 2\n")
     expect_fault(args.sim, image4, bad_r, args, "msaa_bad_raster", "raster")
+    # G6.5i: derivatives with MSAA are supported (third record line), but a
+    # derivative request without any interpolation block still faults loudly.
     bad_r8 = (f"R 0x{VBASE:x} 1 0x{FRAG_BASE:x} 0x{COUNT:x} {WIDTH} {HEIGHT} "
               f"0 0 {WIDTH} {HEIGHT} 0 0 0 8 1\n")
-    expect_fault(args.sim, image8, bad_r8, args, "msaa_bad_raster_deriv",
-                 "raster")
+    expect_fault(args.sim, image8, bad_r8, args,
+                 "msaa_bad_raster_deriv_no_interp", "raster")
     # Per-sample shading is defined for 4x/8x only; 1x must fault loudly.
     bad_rs = (f"R 0x{VBASE:x} 1 0x{SAMP_FRAG_BASE:x} 0x{COUNT:x} "
               f"{SAMP_W} {SAMP_H} 0 0 {SAMP_W} {SAMP_H} 0 0 0 1 0 1\n")

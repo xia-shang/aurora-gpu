@@ -1979,24 +1979,25 @@ bool test_lod(Ctx& ctx, const char* out_path) {
         ok = static_cast<bool>(out);
     }
 
-    // Negative: implicit texture LOD needs the derivative line, which 4x/8x
-    // MSAA owns; vkQueueSubmit must fail loudly instead of sampling mip 0.
+    // G6.5i: implicit texture LOD consumes the same derivative area and is
+    // supported at 4x/8x MSAA (line 2 of the 192-byte rasterizer record);
+    // vkQueueSubmit must succeed and sample the derivative-selected mip.
     {
         VkRenderPass msaa_rp = VK_NULL_HANDLE;
         Image msaa_target{};
         VkFramebuffer msaa_fb = VK_NULL_HANDLE;
         Pipeline msaa_pipe;
-        bool neg_ok = create_render_pass(ctx, &msaa_rp, 4) &&
-                      create_image_format(ctx, &msaa_target, kLodSize,
-                                          kLodSize,
-                                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                                          VK_FORMAT_R8G8B8A8_UNORM, 1, 4) &&
-                      create_framebuffer(ctx, msaa_rp, msaa_target, &msaa_fb,
-                                         kLodSize) &&
-                      create_texture_pipeline(ctx, msaa_rp, "texture_sample",
-                                              &msaa_pipe, kLodSize, 4);
-        if (neg_ok) {
-            VkSampler neg_sampler = VK_NULL_HANDLE;
+        bool msaa_ok = create_render_pass(ctx, &msaa_rp, 4) &&
+                       create_image_format(ctx, &msaa_target, kLodSize,
+                                           kLodSize,
+                                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                           VK_FORMAT_R8G8B8A8_UNORM, 1, 4) &&
+                       create_framebuffer(ctx, msaa_rp, msaa_target,
+                                          &msaa_fb, kLodSize) &&
+                       create_texture_pipeline(ctx, msaa_rp, "texture_sample",
+                                               &msaa_pipe, kLodSize, 4);
+        if (msaa_ok) {
+            VkSampler msaa_sampler = VK_NULL_HANDLE;
             VkSamplerCreateInfo si{};
             si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
             si.magFilter = si.minFilter = VK_FILTER_LINEAR;
@@ -2004,13 +2005,13 @@ bool test_lod(Ctx& ctx, const char* out_path) {
             si.addressModeU = si.addressModeV = si.addressModeW =
                 VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             si.maxLod = 3.0f;
-            neg_ok = vkCreateSampler(ctx.device, &si, nullptr, &neg_sampler) ==
-                     VK_SUCCESS;
-            VkDeviceMemory neg_vb_mem = VK_NULL_HANDLE;
-            VkBuffer neg_vb =
+            msaa_ok = vkCreateSampler(ctx.device, &si, nullptr,
+                                      &msaa_sampler) == VK_SUCCESS;
+            VkDeviceMemory msaa_vb_mem = VK_NULL_HANDLE;
+            VkBuffer msaa_vb =
                 make_buffer(ctx, sizeof(Vertex) * 6,
-                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &neg_vb_mem);
-            if (neg_ok && neg_vb) {
+                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &msaa_vb_mem);
+            if (msaa_ok && msaa_vb) {
                 Vertex verts[6];
                 for (int i = 0; i < 6; ++i) {
                     std::memcpy(&verts[i], &kQuad[i], sizeof(Vertex));
@@ -2018,13 +2019,14 @@ bool test_lod(Ctx& ctx, const char* out_path) {
                     verts[i].uv[1] *= 2.0f;
                 }
                 void* mapped = nullptr;
-                vkMapMemory(ctx.device, neg_vb_mem, 0, VK_WHOLE_SIZE, 0,
+                vkMapMemory(ctx.device, msaa_vb_mem, 0, VK_WHOLE_SIZE, 0,
                             &mapped);
                 std::memcpy(mapped, verts, sizeof verts);
-                vkUnmapMemory(ctx.device, neg_vb_mem);
+                vkUnmapMemory(ctx.device, msaa_vb_mem);
                 VkResult r = VK_SUCCESS;
-                VkDescriptorImageInfo ii{};                ii.imageView = tex.view;
-                ii.sampler = neg_sampler;
+                VkDescriptorImageInfo ii{};
+                ii.imageView = tex.view;
+                ii.sampler = msaa_sampler;
                 ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 VkWriteDescriptorSet w{};
                 w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -2055,7 +2057,7 @@ bool test_lod(Ctx& ctx, const char* out_path) {
                                         msaa_pipe.layout, 0, 1,
                                         &msaa_pipe.set, 0, nullptr);
                 VkDeviceSize offset = 0;
-                vkCmdBindVertexBuffers(ctx.cb, 0, 1, &neg_vb, &offset);
+                vkCmdBindVertexBuffers(ctx.cb, 0, 1, &msaa_vb, &offset);
                 vkCmdDraw(ctx.cb, 6, 1, 0, 0);
                 vkCmdEndRenderPass(ctx.cb);
                 vkEndCommandBuffer(ctx.cb);
@@ -2064,19 +2066,25 @@ bool test_lod(Ctx& ctx, const char* out_path) {
                 si2.commandBufferCount = 1;
                 si2.pCommandBuffers = &ctx.cb;
                 r = vkQueueSubmit(ctx.queue, 1, &si2, VK_NULL_HANDLE);
-                EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
-                       "implicit LOD with 4x MSAA is rejected at submit");
-                if (r == VK_ERROR_FEATURE_NOT_PRESENT)
-                    std::printf("ok   implicit LOD + 4x MSAA rejected "
-                                "loudly\n");
+                EXPECT(r == VK_SUCCESS,
+                       "implicit LOD with 4x MSAA succeeds at submit");
+                if (r == VK_SUCCESS) {
+                    vkQueueWaitIdle(ctx.queue);
+                    std::printf("ok   implicit LOD + 4x MSAA accepted "
+                                "with the derivative line\n");
+                } else {
+                    msaa_ok = false;
+                }
             } else {
-                neg_ok = false;
+                msaa_ok = false;
             }
-            if (neg_vb) destroy_buffer(ctx, neg_vb, neg_vb_mem);
-            if (neg_sampler)
-                vkDestroySampler(ctx.device, neg_sampler, nullptr);
+            if (msaa_vb) destroy_buffer(ctx, msaa_vb, msaa_vb_mem);
+            if (msaa_sampler)
+                vkDestroySampler(ctx.device, msaa_sampler, nullptr);
+        } else {
+            msaa_ok = false;
         }
-        EXPECT(neg_ok, "implicit-LOD MSAA negative harness");
+        EXPECT(msaa_ok, "implicit-LOD MSAA 4x harness");
         destroy_pipeline(ctx, &msaa_pipe);
         if (msaa_fb) vkDestroyFramebuffer(ctx.device, msaa_fb, nullptr);
         destroy_image(ctx, &msaa_target);

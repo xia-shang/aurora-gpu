@@ -183,15 +183,19 @@ RTL + reference model → targeted CTest → docs.
 ### A4 — graphics fixed-function completeness
 
 Continue docs/21 G6: geometry staging (G6.7) first, then decide on hardware
-geometry/tessellation; arbitrary fractional sample subsets/centroid aggregation, full depth/stencil
-resolve mode breadth beyond the bounded sample-zero/average/min/max contract
-and independent dynamic stencil resolve, ROP throughput; ray tracing
-documented as deferred. Alpha-to-coverage/alpha-to-one are part of the
-bounded 4×/8× MSAA contract (ordered target-0 alpha threshold masks and
-format-max source alpha before blend/store). Per-sample 4×/8× early-Z and
-conservative multi-level Hi-Z are part of the same bounded MSAA contract
-(sample-covered stencil/depth/bounds decisions, invariant-stencil compare and
-read masks, and per-sample tile bounds).
+geometry/tessellation; arbitrary implementation-chosen fractional sample
+subsets, full depth/stencil resolve mode breadth beyond the bounded
+sample-zero/average/min/max contract and independent dynamic stencil resolve,
+ROP throughput; ray tracing documented as deferred. Averaged centroid
+interpolation (G6.5i, rounded Q16.16 average of covered sample positions) and
+bounded 4×/8× MSAA derivatives (G6.5i, unqualified interpolation plane at the
+pixel-centre/selected-sample anchor) are part of the bounded MSAA contract.
+Alpha-to-coverage/alpha-to-one are part of the same bounded 4×/8× MSAA
+contract (ordered target-0 alpha threshold masks and format-max source alpha
+before blend/store). Per-sample 4×/8× early-Z and conservative multi-level
+Hi-Z are part of the same bounded MSAA contract (sample-covered
+stencil/depth/bounds decisions, invariant-stencil compare and read masks, and
+per-sample tile bounds).
 
 ### A5 — compute queue/breadth (no tensor)
 

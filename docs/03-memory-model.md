@@ -885,6 +885,28 @@ the later normal ROP as the sole writer, and faults code 3 on clear/resolve,
 non-monotone compares, mutating stencil state, stencil with Hi-Z, alpha
 flags, or incomplete coverage/unsupported configuration.
 
+**Averaged centroid and MSAA derivatives (G6.5i).** Neither feature changes
+the attachment layouts above. At 4×/8× the RTL/ICD rasterizer record grows
+from 128 to 192 bytes only when derivative-producing inputs are present:
+line 0 is the 64-byte fragment record, line 1 is the existing 64-byte MSAA
+coverage/sample-depth side line, and line 2 is the 64-byte derivative block
+(ddx0, ddy0, ddx1, ddy1 in Q8.24 words 16..31 of the line), so the ROP keeps
+consuming 64-byte records at 1× and 128-byte records at 4×/8×. Averaged
+centroid smoothing/noperspective values are computed on-chip from the fixed
+sample offsets (`offset = floor((sum(covered_offsets) + floor(count/2)) /
+count)` in Q16.16, round-nearest ties toward +infinity; full coverage equals
+the pixel centre, zero coverage is discarded) and written into the existing
+fragment varying words; pipeline sample masks, `gl_SampleMask` and
+alpha-to-coverage gate sample writes rather than altering the centroid.
+Derivatives are forward differences of the unqualified interpolation plane at
+the pixel-centre anchor (non-sample-shaded) or selected-sample anchor
+(sample-shaded/fractional), extrapolated to helper neighbours at the same
+anchor offset; centroid qualifiers do not alter the derivative plane.
+Derivative-producing records stay on the late-Z ROP path (early-Z/Hi-Z are
+deferred loudly), and unsupported derivative locations (flat inputs,
+non-input expressions, third/host-interpolated locations) reject loudly at
+pipeline creation.
+
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.
 - Global 1/2/4/8/16-byte accesses must be naturally aligned. The emulator

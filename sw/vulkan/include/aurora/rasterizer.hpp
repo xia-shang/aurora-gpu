@@ -22,7 +22,8 @@
 // that has at least one covered sample, and reports the covered-sample mask
 // plus the per-sample depth through `RasterSampleInfo`.  With
 // `sample_shading` false the fragment record's varyings and depth are
-// evaluated at the pixel centre and the ROP writes the same colour to every
+// evaluated at the pixel centre (centroid-qualified varyings at the averaged
+// covered-sample centroid) and the ROP writes the same colour to every
 // covered sample.  With `sample_shading` true the rasterizer emits one
 // fragment record per covered sample, with depth and smooth/noperspective
 // varyings evaluated at the sample position and a one-bit coverage mask, so
@@ -99,16 +100,20 @@ struct RasterConfig {
     std::vector<uint8_t> varying_mode;
     // Per-varying centroid qualifier, parallel to `varying_offsets`.  Empty
     // means no centroid interpolation.  When set, the varying is evaluated at
-    // the lowest-id covered sample position of the pixel (with MSAA; at 1x or
-    // under sample shading it is the pixel-centre / shaded-sample position,
-    // matching the shared centroid rule).  Flat slots ignore the qualifier.
+    // the rounded Q16.16 average of the pixel's covered sample positions
+    // (round-to-nearest, ties toward +infinity; a fully covered pixel equals
+    // the pixel centre).  At 1x or under sample shading it is the pixel-centre
+    // / selected-sample position, matching the shared centroid rule.  Flat
+    // slots ignore the qualifier.
     std::vector<uint8_t> varying_centroid;
-    // G6.2d: optional per-varying staging byte offset for ddx/ddy.  A zero
-    // entry means no derivative is produced for that varying; non-zero writes
-    // ddx at the offset and ddy 16 bytes later.  The derivative is the forward
-    // difference to (x+1, y) / (x, y+1), using the interpolated value at the
-    // neighbour even when that pixel is not covered (helper invocation).
-    // Empty means no derivatives (the four MSAA path is unaffected).
+    // G6.2d/G6.5i: optional per-varying staging byte offset for ddx/ddy.  A
+    // zero entry means no derivative is produced for that varying; non-zero
+    // writes ddx at the offset and ddy 16 bytes later.  The derivative is the
+    // forward difference of the unqualified interpolation plane at the
+    // fragment anchor (pixel centre, or selected sample position with
+    // sample_shading) to the helper neighbour one pixel right/below at the
+    // same anchor offset.  Centroid does not change the derivative plane.
+    // Empty means no derivatives.
     std::vector<uint32_t> varying_deriv_offsets;
 };
 

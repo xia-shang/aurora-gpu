@@ -103,18 +103,23 @@ struct GraphicsInfo {
     // correction.  Integer varyings are always flat.
     std::vector<uint32_t> flat_input_locations;
     std::vector<uint32_t> noperspective_input_locations;
-    // G6.5 centroid interpolation: Centroid-decorated fragment inputs are
-    // evaluated at the first covered sample position (lowest sample id) of
-    // the primitive; NoPerspective may be combined with Centroid.  Flat
-    // inputs ignore the qualifier (flat forwarding wins).
+    // G6.5/G6.5i averaged centroid interpolation: Centroid-decorated fragment
+    // inputs are evaluated at the rounded Q16.16 average of the covered
+    // sample positions of the pixel when MSAA is active and sample shading is
+    // off (or at the selected sample position under sample shading).
+    // NoPerspective may be combined with Centroid.  Flat inputs ignore the
+    // qualifier (flat forwarding wins).
     std::vector<uint32_t> centroid_input_locations;
     // Sample-decorated fragment inputs request per-sample shading regardless
     // of the pipeline's sampleShadingEnable state.
     std::vector<uint32_t> sample_input_locations;
-    // G6.2d: the fragment shader evaluates OpDPdx/OpDPdy/OpFwidth and the
-    // record carries the derivative area. `derivative_input_locations` lists
-    // the varying locations whose derivatives are read; the ICD rejects any
-    // location it does not interpolate in the RTL (or host) path.
+    // G6.2d/G6.5i: the fragment shader evaluates OpDPdx/OpDPdy/OpFwidth and
+    // the record carries the derivative area at 1x and at 4x/8x MSAA (the
+    // RTL rasterizer appends a third line after the MSAA side record).
+    // `derivative_input_locations` lists the varying locations whose
+    // derivatives are read; the ICD rejects any location it does not
+    // interpolate in the RTL (or host) path.  Derivatives of centroid-qualified
+    // inputs use the unqualified interpolation plane.
     bool has_derivatives = false;
     std::vector<uint32_t> derivative_input_locations;
     // Sample-rate shading builtins. When a fragment shader reads gl_SampleID,
