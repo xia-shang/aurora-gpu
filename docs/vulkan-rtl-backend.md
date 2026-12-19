@@ -21,8 +21,8 @@ implements both INT8 `MMA.M16N8K16` and `MMA.M16N8K16.F16`, and the 128/64-bit
 reference backend remains the executor until that lowering lands (stretch
 item, docs/mma.md §11).
 
-The remaining production backend gates (per-sample-shading MSAA, geometry,
-Hi-Z, cooperative matrix on the RTL, CTS) are G5/G6 in
+The remaining production backend gates (geometry, cooperative matrix on the
+RTL, CTS) are G5/G6 in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan)
 and V5 in [`14-verification-plan.md`](14-verification-plan.md). This document
 does not claim them.
@@ -199,8 +199,8 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 | Varying interpolation | **RTL** (up to two non-flat locations) | the assembler carries four signed Q8.24 attributes per vertex (plus a second block in the 192-byte record); the rasterizer emits perspective-correct 1/w (fragment word 5), RTL-interpolated depth (word 2) and two blocks (words 8..11 and 12..15). Each block is smooth, noperspective or centroid (centroid evaluates at the lowest-id covered sample when MSAA is active, overridden by the shaded sample position under sample shading) per the pipeline metadata; flat inputs still use the provoking payload, and any further location remains host-side in this bounded slice with the same centroid/sample-position rule |
 | Scissor | **RTL** | `RASTER_SCISSOR_*` (`0x0500..0x050c`); signed offset + non-negative extent (G6.2) |
 | Fragment shader | **RTL** | AISA kernel via `L`; canonical fragment input staging, including an optional 16-byte sample-builtins block (`gl_SampleID`, `gl_SamplePosition`, `gl_SampleMaskIn`) and a sample-mask output slot for `gl_SampleMask` when the shader uses them |
-| Early-Z + Hi-Z (G6.3/G6.3b/G6.3c) | **RTL** | before the fragment-shader pass the ICD runs an `O` job with `earlyZ=1` and (by default) `hizEnable=1`: the ROP rebuilds a job-local conservative pyramid (8×8 base plus 16×16 and 32×32 reductions) from the current depth attachment, conservatively rejects whole tiles for monotone LESS/LEQUAL/GREATER/GEQUAL, then per-fragment-tests uncertain tiles and compacts survivors in place. 1× stencil-aware early-Z also applies the stencil compare/read mask on D24S8/D32S8 when the stencil attachment is invariant (write mask 0 or all ops KEEP). The FS launches only `ceil(shaded/32)` workgroups. No clear/resolve/MSAA; the normal `O` still writes colour/depth/stencil (late-Z policy) |
-| Depth bounds/clamp/bias (G6.3b) | **RTL** | inclusive `minDepthBounds`/`maxDepthBounds` in early-Z and the late ROP; constant depth bias applied once in raw storage units; `depthClampEnable` skips the assembler near/far depth clip planes and saturates z into [0,1]. Non-zero slope bias is rejected loudly |
+| Early-Z + Hi-Z (G6.3/G6.3b/G6.3c/G6.3e) | **RTL** | before the fragment-shader pass the ICD runs an `O` job with `earlyZ=1` and (by default) `hizEnable=1`: the ROP rebuilds a job-local conservative pyramid (8×8 base plus 16×16 and 32×32 reductions over every stored sample) from the current depth attachment, conservatively rejects whole tiles for monotone LESS/LEQUAL/GREATER/GEQUAL only when every covered unmasked sample fails, then per-sample-exact-tests uncertain tiles and compacts survivors (64-byte 1× records, 128-byte two-line 4×/8× records) in place. Stencil-aware early-Z applies the per-sample or per-pixel stencil compare/read mask on D24S8/D32S8 when the attachment is invariant (write mask 0 or all ops KEEP). The FS launches only `ceil(shaded/32)` workgroups. No clear/resolve; the normal `O` still writes colour/depth/stencil (late-Z policy) |
+| Depth bounds/clamp/bias (G6.3b/G6.3e) | **RTL** | inclusive `minDepthBounds`/`maxDepthBounds` in 1× and per-sample 4×/8× early-Z and the late ROP; constant depth bias applied once in raw storage units before bounds/depth/write; `depthClampEnable` skips the assembler near/far depth clip planes and saturates z into [0,1]. Non-zero slope bias is rejected loudly; bounds/bias are supported at 1×/4×/8× |
 | float → RGBA8 conversion | host | the AISA fragment ABI writes float; the ROP consumes packed RGBA8 |
 | Depth test/write, stencil, colour mask/blend/format | **RTL** | `O` + the ROP v2 window (`0x0400`); the ICD selects the G6.8 formats/blend/stencil/fast-clear from the Vulkan pipeline and render pass (§5.9) |
 | D32 float ↔ 24-bit depth | host | the ICD path quantises the RTL-interpolated 24-bit depth to/from D32 at the attachment boundary |
@@ -328,45 +328,52 @@ shaded-sample count without sample shading, a count above `<samples>`, centroid
 with derivatives or without its interpolation block, 1× sample shading or a
 derivative/sample-shading combination faults 2.
 
-**Early-Z (G6.3/G6.3c).**  For the supported 1× path the ICD inserts one
-extra `O` job between the rasterizer and the fragment shader.  That job sets
-`ROP_EARLY_Z=1` and `ROP_EZ_COUNT_OUT=<count addr>`; the ROP reads each
-fragment's depth and (when stencil is enabled on D24S8/D32S8) stencil, applies
-the configured depth/bounds and stencil compare/read-mask tests, compacts the
-survivors in place in the fragment buffer, and writes the survivor count. It
-never writes colour, depth or stencil. The ICD then launches the fragment
-shader over `ceil(shaded/32)` workgroups instead of `ceil(rasterized/32)`, and
-the normal `O` still runs over the surviving records and owns every write, so
-the image is unchanged. The depth compare supports `LESS`, `LEQUAL`, `GREATER`,
-`GEQUAL` and `ALWAYS`; `EQUAL`/`NOTEQUAL` are excluded because they are not
-monotone for depth within a draw. Stencil-aware early-Z supports all eight
-stencil compares and read masks but is conservative: the stencil attachment
-must be invariant across the pass (`stencilWriteMask == 0` or all three stencil
-operations `KEEP`), so a rejected fragment's late `sfail`/`zfail`/`zpass`
-operation is a guaranteed no-op. Pipelines with mutating stencil ops are
-deferred loudly to the late-Z ROP (a one-line diagnostic names the ops) instead
-of silently dropping their stencil writes; the ROP job itself faults 3 for
-such configurations. D32/D32S8 1× fragment depths are scaled once from the
-rasterizer's 24-bit domain into the ROP's full 32-bit domain before the
-early-Z pass and the late ROP. 4×/8× MSAA still skips the pass with a loud
-one-line fallback.
+**Early-Z (G6.3/G6.3c/G6.3e).**  The ICD inserts one extra `O` job between the
+rasterizer and the fragment shader for the supported 1× and fixed-pattern 4×/8×
+paths. That job sets `ROP_EARLY_Z=1` and `ROP_EZ_COUNT_OUT=<count addr>`; the
+ROP tests each 1× fragment once or, at 4×/8×, each covered sample in the record
+coverage intersect the pipeline sample mask against its own per-sample depth
+and (on D24S8/D32S8) stencil word, applies inclusive depth bounds, constant
+bias and clamped depth per sample, compacts survivors in place in the fragment
+buffer (both 64-byte lines at 4×/8×), and writes the survivor count. It never
+writes colour, depth or stencil. A 4×/8× fragment survives iff at least one
+covered sample passes; a record with no covered sample is dropped. The ICD then
+launches the fragment shader over `ceil(shaded/32)` workgroups instead of
+`ceil(rasterized/32)`, and the normal `O` still runs over the surviving records
+and owns every write, so the image is unchanged. The depth compare supports
+`LESS`, `LEQUAL`, `GREATER`, `GEQUAL` and `ALWAYS`; `NEVER`/`EQUAL`/`NOTEQUAL`
+are rejected by the ROP and deferred loudly by the ICD because they are not
+monotone for depth within a draw. Stencil-aware early-Z (D24S8/D32S8, both
+sample counts) supports all eight stencil compares and read masks but is
+conservative: the stencil attachment must be invariant across the pass
+(`stencilWriteMask == 0` or all three stencil operations `KEEP`), so a rejected
+sample's late `sfail`/`zfail`/`zpass` operation is a guaranteed no-op.
+Pipelines with mutating stencil ops, derivative-producing fragment records and
+alpha-to-coverage/alpha-to-one pipelines (coverage derived after shading) are
+deferred loudly to the late-Z ROP with a one-line diagnostic instead of
+silently dropping writes/coverage; the ROP job itself faults 3 for such
+configurations. D32/D32S8 fragment depths (1× and every 4×/8× sample depth) are
+scaled once from the rasterizer's 24-bit domain into the ROP's full 32-bit
+domain before the early-Z pass and the hosted fragments/late ROP.
 
-**Hi-Z (G6.3b/G6.3c).**  With `hizEnable=1` the early-Z `O` job first rebuilds
-a job-local three-level pyramid from the current depth attachment using the
-same ROP memory port: an 8×8 base min/max table (up to 256 entries, 128×128)
-plus 16×16 (up to 64 entries) and 32×32 (up to 16 entries) reductions. The
-tables never cross jobs, so an attachment change or any earlier depth write is
-automatically invalidated by the next build. A fragment checks the coarsest
-level first and is skipped without a depth read only when its final (biased)
-depth proves every depth in the tile fails the compare: LESS/LEQUAL compare
-against the tile maximum, GREATER/GEQUAL against the minimum. Uncertain tiles
-fall back to the exact per-fragment test, so a possibly-visible fragment is
-never rejected. `EQUAL`/`NOTEQUAL`/`NEVER`, stencil, clear/resolve, MSAA, a
-depth-writing job and a base tile grid larger than the 256-entry (128×128)
-table fault 3 loudly; `AURORA_VK_HIZ=0` restores the per-fragment-only A/B
-path. Stencil-aware early-Z defers Hi-Z loudly and uses the exact per-fragment
-test. Counters (`ROP_EZ_TESTED`/`REJECTED`/`SHADED`/`CYCLES`,
-`0x14e0..0x14f4`; `ROP_HIZ_TILES`/`TILES_REJECTED`/`FRAGS_SKIPPED`/`CYCLES`,
+**Hi-Z (G6.3b/G6.3c/G6.3e).**  With `hizEnable=1` the early-Z `O` job first
+rebuilds a job-local three-level pyramid from the current depth attachment
+using the same ROP memory port: an 8×8 base min/max table (up to 256 entries,
+128×128) plus 16×16 (up to 64 entries) and 32×32 (up to 16 entries) reductions.
+At 4×/8× each tile bound covers every sample word of every pixel in the tile.
+The tables never cross jobs, so an attachment change or any earlier depth write
+is automatically invalidated by the next build. A fragment checks the coarsest
+level first and is skipped without a depth read only when every covered,
+unmasked sample's final (biased) depth proves every depth in the tile fails the
+compare: LESS/LEQUAL compare against the tile maximum, GREATER/GEQUAL against
+the minimum. Uncertain tiles fall back to the exact per-sample/per-fragment
+test, so a possibly-visible fragment is never rejected. `NEVER`/`EQUAL`/
+`NOTEQUAL`, stencil, clear/resolve, a depth-writing job and a base tile grid
+larger than the 256-entry (128×128) table fault 3 loudly;
+`AURORA_VK_HIZ=0` restores the per-fragment-only A/B path. Stencil-aware early-Z
+defers Hi-Z loudly and uses the exact per-fragment test. Counters
+(`ROP_EZ_TESTED`/`REJECTED`/`SHADED`/`CYCLES`, `0x14e0..0x14f4`;
+`ROP_HIZ_TILES`/`TILES_REJECTED`/`FRAGS_SKIPPED`/`CYCLES`,
 `0x15a0..0x15ac`; and the level counters `ROP_HIZ_L1_TILES`/
 `L1_TILES_REJECTED`/`L2_TILES`/`L2_TILES_REJECTED`/`LEVELS`,
 `0x15ec..0x15fc`, see [perf](perf.md) §3.6) appear in the
@@ -378,19 +385,22 @@ RefBackend. `earlyz_stencil_rtl` drives D24S8/D32S8 stencil-aware early-Z
 (mixed, all-reject and all-pass patterns) and `hiz_multi_rtl` drives a fully
 occluded full-screen quad (requiring 32×32 L2 rejections) and a partially
 visible triangle pair, both at 16×16 with byte-exact colour/stencil and
-fixed-point-tolerant depth comparison. A draw whose fragments are all rejected
-by early-Z/Hi-Z still logs one draw line (with `shaded=0` and `fs_invocations=0`)
-and returns without launching the FS or the normal ROP, because no
-colour/depth write can result.
+fixed-point-tolerant depth comparison. `earlyz_msaa_host` validates the same
+per-sample early-Z, stencil-aware, bounds/bias/clamp and multi-level Hi-Z cases
+on the host ICD path, while `earlyz_msaa_rtl` runs bounded raw 4×/8× MSAA
+early-Z/Hi-Z jobs through the full RTL simulator host window. A draw whose
+fragments are all rejected by early-Z/Hi-Z still logs one draw line (with
+`shaded=0` and `fs_invocations=0`) and returns without launching the FS or the
+normal ROP, because no colour/depth write can result.
 
-**Depth state (G6.3b).**  `ROP_DEPTH_BOUNDS`/`MIN`/`MAX` (raw attachment
-units) implement Vulkan's inclusive bounds test in both passes; the ICD
-quantises `minDepthBounds`/`maxDepthBounds` with the same 24/32-bit conversion
-as the attachment.  `ROP_DEPTH_BIAS` is a signed constant offset in storage
-units applied exactly once before the bounds/depth test and the late write;
-the ICD maps one Vulkan `r` unit to one storage unit and rejects a non-zero
-`depthBiasSlopeFactor` (and any MSAA bounds/bias) at pipeline creation.
-`depthClampEnable` is carried into the primitive assembler through
+**Depth state (G6.3b/G6.3e).**  `ROP_DEPTH_BOUNDS`/`MIN`/`MAX` (raw attachment
+units) implement Vulkan's inclusive bounds test in 1× and per-sample 4×/8×
+early-Z and late ROP paths; the ICD quantises `minDepthBounds`/`maxDepthBounds`
+with the same 24/32-bit conversion as the attachment. `ROP_DEPTH_BIAS` is a
+signed constant offset in storage units applied exactly once before the
+bounds/depth test and the late write; the ICD maps one Vulkan `r` unit to one
+storage unit and rejects a non-zero `depthBiasSlopeFactor` at pipeline
+creation. `depthClampEnable` is carried into the primitive assembler through
 `ASM_DEPTH_CLAMP`, which skips the near/far clip planes; the viewport
 transform then saturates z into [0,1].
 
@@ -855,12 +865,12 @@ have a 3600 s timeout.
   HDR/3-4-partition textures (bounded 2D arrays up to 64 layers and cube/cube
   arrays up to 60 face layers are supported with slice-local 2D/3D filtering
   and seamless cross-face cube filtering within a cube), geometry/tessellation,
-  per-sample
-  Hi-Z,
-  slope-scaled depth bias. The 1x depth path has stencil-aware early-Z,
-  conservative multi-level (8x8/16x16/32x32) Hi-Z, inclusive depth bounds,
-  constant bias and depth clamp (early-Z is deferred
-  when a derivative line makes the fragment record two 64-byte lines). The RTL
+  slope-scaled depth bias. The 1× and 4×/8× depth paths have per-sample
+  stencil-aware early-Z, conservative multi-level (8×8/16×16/32×32)
+  sample-bounded Hi-Z, inclusive depth bounds, constant bias and depth clamp
+  (early-Z is deferred when a derivative line makes the fragment record two
+  non-MSAA lines, and alpha-to-coverage/alpha-to-one pipelines wait for the
+  late-Z ROP). The RTL
   TMU implements the G6.6b/c/d/e/f/g/h/i/j/k subset (RGBA8
   UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB,
   R8/R16/D16/D32 shadow, `TEX`/`TXL`/`TLD`/`TEX.GRAD`, packed/strided mips
@@ -1594,7 +1604,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops (1× and 4×/8× MSAA); static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× stencil-aware early-Z with conservative multi-level (8×8/16×16/32×32) Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/stencil/colour, MSAA fast clear and per-attachment exact resolves, fractional sample-rate shading (`minSampleShading` in `(0,1]`, lowest N covered sample ids shaded/replicated), alpha-to-coverage/alpha-to-one at 4×/8× (ordered target-0 alpha threshold masks and format-max alpha before blend/store) and centroid/`Sample` interpolation qualifiers evaluated at the lowest covered sample with `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask`, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 mixed-format colour targets (RGBA16 attachment 0 only) + shared D24/D24S8/D32/D32S8 depth through render passes and dynamic rendering, bounded depth/stencil resolve attachments/dynamic D32 depth resolve, and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded major-axis derivative-ratio 1/2/4-tap anisotropy for `TEX.GRAD` (fixed U-axis for `TEX`/`TXL`) at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results; bounded 2D arrays (up to 64 layers, layer-major mip ladders, additive `ra+7` layer operand, deterministic code-3 out-of-range layer faults) and cube/cube-array images (6 faces per cube up to 60 face layers, seamless cross-face filtering within the same cube, square faces with non-square descriptors rejected code 1, explicit-Lod0 shadow compare, cube-array layer = face + cubeIndex*6) run through the same TMU. No MSAA derivatives or full rotated elliptical anisotropy (equal-length diagonal derivatives select one tap); derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. Centroid/MSAA derivatives and 1× alpha flags are rejected; centroid uses the lowest covered sample position (not an averaged centroid), fractional shading uses the deterministic lowest-N covered subset, alpha-to-coverage/alpha-to-one use the bounded 4×/8× ordered-threshold/format-max contract, and `gl_FragCoord` remains the pixel centre. No dynamic-render colour resolve/stencil/combined depth-stencil, MRT with an RGBA16 secondary target, partial per-attachment render-pass resolves (use vkCmdResolveImage per attachment), MSAA derivatives, full rotated elliptical anisotropy, 3D/multisample arrays and cube-array attachments/storage; ASTC HDR/3-4-partition/other footprints, geometry, per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops (1× and 4×/8× MSAA); static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1×/4×/8× per-sample stencil-aware early-Z with conservative multi-level (8×8/16×16/32×32) Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/stencil/colour, MSAA fast clear and per-attachment exact resolves, fractional sample-rate shading (`minSampleShading` in `(0,1]`, lowest N covered sample ids shaded/replicated), alpha-to-coverage/alpha-to-one at 4×/8× (ordered target-0 alpha threshold masks and format-max alpha before blend/store) and centroid/`Sample` interpolation qualifiers evaluated at the lowest covered sample with `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask`, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 mixed-format colour targets (RGBA16 attachment 0 only) + shared D24/D24S8/D32/D32S8 depth through render passes and dynamic rendering, bounded depth/stencil resolve attachments/dynamic D32 depth resolve, and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded major-axis derivative-ratio 1/2/4-tap anisotropy for `TEX.GRAD` (fixed U-axis for `TEX`/`TXL`) at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results; bounded 2D arrays (up to 64 layers, layer-major mip ladders, additive `ra+7` layer operand, deterministic code-3 out-of-range layer faults) and cube/cube-array images (6 faces per cube up to 60 face layers, seamless cross-face filtering within the same cube, square faces with non-square descriptors rejected code 1, explicit-Lod0 shadow compare, cube-array layer = face + cubeIndex*6) run through the same TMU. No MSAA derivatives or full rotated elliptical anisotropy (equal-length diagonal derivatives select one tap); derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. Centroid/MSAA derivatives and 1× alpha flags are rejected; centroid uses the lowest covered sample position (not an averaged centroid), fractional shading uses the deterministic lowest-N covered subset, alpha-to-coverage/alpha-to-one use the bounded 4×/8× ordered-threshold/format-max contract, and `gl_FragCoord` remains the pixel centre. No dynamic-render colour resolve/stencil/combined depth-stencil, MRT with an RGBA16 secondary target, partial per-attachment render-pass resolves (use vkCmdResolveImage per attachment), MSAA derivatives, full rotated elliptical anisotropy, 3D/multisample arrays and cube-array attachments/storage; ASTC HDR/3-4-partition/other footprints, geometry, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
 | Indirect commands | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect` and the bounded `vkCmdDraw*IndirectCount` forms read the argument block from the UMA image on the host at submit time (the RTL CP has no indirect fetch); the existing direct draw/dispatch path then runs in the model. `maxDrawIndirectCount = 64`; instancing supports `instanceCount` 1..64 and any 32-bit `firstInstance` whose range does not overflow. |
 | Dispatch shape | Bounded 2-D/3-D: grid axes 1..65535 with total workgroups 1..2^32-1 in x-fastest order; blocks axes 1..128 with total ≤128 threads. Legacy 1-D `GRID`/`BLOCK` registers remain totals; the per-axis `GRID_X..BLOCK_Z` window `0x1664..0x1678` carries 2-D/3-D. Zero axes, over-limit axes and total-count overflow are rejected loudly. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes) with each axis ≤128.  Larger blocks are rejected because the RTL would silently drop the extra threads. |
