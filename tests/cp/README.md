@@ -87,6 +87,14 @@ fence progression during skip, nested `0x40`, misaligned predicate `0x54`,
 CP-VM-unmapped predicate `0x53` and a translated predicate read that runs the
 following DISPATCH.
 
+`tests/cp/run_copy.sh` builds and runs `tests/cp/cp_copy_tb.cpp` (A5b bounded
+COPY/FILL engine and CP integration). It covers physical legacy COPY/FILL
+word/byte patterns, zero-length no-op, line-crossing boundaries, overlap
+rejection and `clearFault` recovery, the descriptor/argument fault matrix
+(`0x57`/`0x58`/`0x59`) plus unknown-opcode `0x40`, packet COPY/FILL framing
+and counters, and CP-VM translated cross-page COPY/FILL plus `0x5a`/`0x5b`
+translation faults with detailed walker evidence and `copyStats` counters.
+
 ## Run
 
 From the repository root, with the toolchain and Chisel cache in place:
@@ -97,6 +105,7 @@ tests/cp/run_ctx.sh
 tests/cp/run_preempt.sh
 tests/cp/run_vm.sh
 tests/cp/run_pkt.sh
+tests/cp/run_copy.sh
 ```
 
 The script elaborates `hw/build/rtl-cp/CommandProcessor.sv` through

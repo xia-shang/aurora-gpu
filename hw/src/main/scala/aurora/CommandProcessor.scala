@@ -49,8 +49,9 @@ object CpPacket {
   val HeaderType = 3
   val MaxPayloadDwords = 16
   val SupportedOpcodes: Seq[Int] = Seq(
-    CpOpcode.NOP, CpOpcode.DISPATCH, CpOpcode.DRAW, CpOpcode.FENCE,
-    CpOpcode.WAIT, CpOpcode.TIMESTAMP, CpOpcode.WRITE_REG,
+    CpOpcode.NOP, CpOpcode.DISPATCH, CpOpcode.DRAW,
+    CpOpcode.COPY, CpOpcode.FILL,
+    CpOpcode.FENCE, CpOpcode.WAIT, CpOpcode.TIMESTAMP, CpOpcode.WRITE_REG,
     CpOpcode.QUERY_BEGIN, CpOpcode.QUERY_END,
     CpOpcode.COND_BEGIN, CpOpcode.COND_END, CpOpcode.WAIT_OTHER)
   val OpcodeBitmap: Int =
@@ -105,6 +106,15 @@ object CpFault {
   val WrongEngine = 0x55
   /** A1c reserved/invalid queue-engine class field value (3). */
   val BadEngine = 0x56
+  /** A5b bounded COPY/FILL command faults. `CopyBadDesc` covers framing and
+    * reserved/mode fields, `CopyBadArg` covers alignment/length/range, and
+    * `CopyVmSrc`/`CopyVmDst` are CP-VM translation faults on the source and
+    * destination line addresses. */
+  val CopyBadDesc = 0x57
+  val CopyBadArg = 0x58
+  val CopyOverlap = 0x59
+  val CopyVmSrc = 0x5a
+  val CopyVmDst = 0x5b
 }
 
 /** Dedicated queue-engine class per hardware ring context (A1c).
@@ -308,6 +318,33 @@ class CpEngineStats(c: AuroraConfig) extends Bundle {
   val cmpFaults = UInt(32.W)
 }
 
+/** Free-running A5b bounded COPY/FILL engine evidence (reset only by block
+  * reset; exposed in the disjoint `0x1e00..0x1e5f` host window). */
+class CpCopyStats extends Bundle {
+  val status = UInt(32.W)
+  val cmds = UInt(32.W)
+  val bytesCopied = UInt(32.W)
+  val bytesFilled = UInt(32.W)
+  val lineReads = UInt(32.W)
+  val lineWrites = UInt(32.W)
+  val faults = UInt(32.W)
+  val lastOpCtx = UInt(32.W)
+  val lastSize = UInt(32.W)
+  val lastSrcLo = UInt(32.W)
+  val lastSrcHi = UInt(32.W)
+  val lastDstLo = UInt(32.W)
+  val lastDstHi = UInt(32.W)
+  val lastPattern = UInt(32.W)
+  val lastMode = UInt(32.W)
+  val lastFault = UInt(32.W)
+  val lastFaultAddrLo = UInt(32.W)
+  val lastFaultAddrHi = UInt(32.W)
+  val lastCycles = UInt(32.W)
+  val lastBytes = UInt(32.W)
+  val lastLinesRead = UInt(32.W)
+  val lastLinesWritten = UInt(32.W)
+}
+
 /** Host-visible configuration and data ports of the command processor.
   *
   * There is intentionally no AXI/MMIO bus here: an integrator maps these
@@ -368,6 +405,8 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   val pktStats = Output(new CpPacketStats)
   /** A1c dedicated queue-engine evidence. */
   val engineStats = Output(new CpEngineStats(c))
+  /** A5b bounded COPY/FILL engine evidence (counters/evidence window). */
+  val copyStats = Output(new CpCopyStats)
   /** Host/MCU shootdown requests for the CP-side translation unit. */
   val vmFlush = Input(Bool())
   val vmFlushAsid = Input(Bool())
@@ -503,7 +542,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.ropPassed := io.rop.passed
 
   // ------------------------------------------------------------- architecture
-  val states = Enum(28)
+  val states = Enum(30)
   val sIdle = states(0)
   val sFetchHdr = states(1)
   val sWaitHdr = states(2)
@@ -537,9 +576,33 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val sCondRead = states(25)
   val sCondMem = states(26)
   val sCondWait = states(27)
+  // A5b bounded COPY/FILL execution states.
+  val sCopyStart = states(28)
+  val sCopyWait = states(29)
 
   val state = RegInit(sIdle)
   val stateNextRaw = WireDefault(state)
+
+  // A5b bounded COPY/FILL engine and the CP line adapter. The adapter shares
+  // the CP memory master and CP-VM translation unit (declared below) while a
+  // copy/fill command is active; it is translation-agnostic in the engine.
+  val copyEng = Module(new CopyEngine(c))
+  val copyReqReg = RegInit(0.U.asTypeOf(new CopyEngineReq(c)))
+  val adIdle :: adXlateReq :: adXlateWait :: adMemReq :: adMemWait :: adResp :: adFaultResp :: Nil =
+    Enum(7)
+  val adState = RegInit(adIdle)
+  val adReq = RegInit(0.U.asTypeOf(new CopyLineReq(c)))
+  val adPaddr = RegInit(0.U(c.addrBits.W))
+  val adRespData = RegInit(0.U(c.dataBits.W))
+  val adFaultCode = RegInit(0.U(8.W))
+  copyEng.io.start := state === sCopyStart
+  copyEng.io.req := copyReqReg
+  copyEng.io.lineReq.ready := state === sCopyWait && adState === adIdle
+  copyEng.io.lineResp.valid :=
+    adState === adResp || adState === adFaultResp
+  copyEng.io.lineResp.bits.data := adRespData
+  copyEng.io.lineResp.bits.fault := adState === adFaultResp
+  copyEng.io.lineResp.bits.faultCode := adFaultCode
 
   // Scheduler state: the context that owns the in-flight command and the
   // round-robin pointer used for priority ties.
@@ -617,6 +680,33 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val condSkip = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   val condInverted = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   val condPredicate = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  // A5b bounded COPY/FILL evidence (free-running; reset only by block reset).
+  val copyCmds = RegInit(0.U(32.W))
+  val copyBytesCopied = RegInit(0.U(32.W))
+  val copyBytesFilled = RegInit(0.U(32.W))
+  val copyLineReads = RegInit(0.U(32.W))
+  val copyLineWrites = RegInit(0.U(32.W))
+  val copyFaults = RegInit(0.U(32.W))
+  val copyLastCtx = RegInit(0.U(8.W))
+  val copyLastOpcode = RegInit(0.U(8.W))
+  val copyLastIsFill = RegInit(false.B)
+  val copyLastSize = RegInit(0.U(32.W))
+  val copyLastSrc = RegInit(0.U(c.addrBits.W))
+  val copyLastDst = RegInit(0.U(c.addrBits.W))
+  val copyLastPattern = RegInit(0.U(32.W))
+  val copyLastMode = RegInit(0.U(32.W))
+  val copyLastDoneSticky = RegInit(false.B)
+  val copyLastFaultSticky = RegInit(false.B)
+  val copyLastFaultCode = RegInit(0.U(8.W))
+  val copyLastFaultOpcode = RegInit(0.U(8.W))
+  val copyLastFaultCtx = RegInit(0.U(8.W))
+  val copyLastFaultAccess = RegInit(0.U(2.W))
+  val copyLastFaultAddr = RegInit(0.U(64.W))
+  val copyLastCycles = RegInit(0.U(32.W))
+  val copyLastBytes = RegInit(0.U(32.W))
+  val copyLastLinesRead = RegInit(0.U(32.W))
+  val copyLastLinesWritten = RegInit(0.U(32.W))
+  val copyStartCycle = RegInit(0.U(64.W))
   // Status / latency evidence (sticky except where noted).
   val prePaused = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   val preResumed = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
@@ -673,13 +763,25 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val vmStatFaults = WireDefault(0.U(32.W))
   val vmStatRequests = WireDefault(0.U(32.W))
 
+  // Shared translator port: the CP FSM's own metadata translations and the
+  // COPY/FILL line adapter share the same per-context record and walker/TLB.
+  val cpMainXlateReq = state === sXlateReq
+  val cpCopyXlateReq = adState === adXlateReq
+  val cpMainXlateWait = state === sXlateWait
+  val cpCopyXlateWait = adState === adXlateWait
+  val vmXlateValid = cpMainXlateReq || cpCopyXlateReq
+  val vmXlateVaddr = Mux(cpCopyXlateReq,
+    Cat(0.U((64 - c.addrBits).W), adReq.addr), vmVaddr64)
+  val vmXlateWrite = Mux(cpCopyXlateReq, adReq.write, vmReqWrite)
+  val vmXlateRespReady = cpMainXlateWait || cpCopyXlateWait
+
   if (c.sharedMmu) {
     val sreq = io.sharedMmuReq.get
     val sresp = io.sharedMmuResp.get
     val st = io.sharedMmuStats.get
-    sreq.valid := state === sXlateReq
-    sreq.bits.vaddr := vmVaddr64
-    sreq.bits.write := vmReqWrite
+    sreq.valid := vmXlateValid
+    sreq.bits.vaddr := vmXlateVaddr
+    sreq.bits.write := vmXlateWrite
     sreq.bits.exec := false.B
     sreq.bits.user := false.B
     sreq.bits.satp := io.rings(curCtx).ptSatp
@@ -689,7 +791,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     sreq.bits.vmid := io.rings(curCtx).ptVmid
     sreq.bits.context := curCtx.pad(8)
     sreq.bits.engine := SharedMmuEngine.CP.U(2.W)
-    sresp.ready := state === sXlateWait
+    sresp.ready := vmXlateRespReady
     vmReqValid := sreq.valid
     vmReqReady := sreq.ready
     vmRespValid := sresp.valid
@@ -709,12 +811,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     io.mmuMem.resp.ready := false.B
   } else {
     val vmMmu = Module(new CpVMU(c))
-    vmMmu.io.req.valid := state === sXlateReq
-    vmMmu.io.req.bits.vaddr := vmVaddr64
-    vmMmu.io.req.bits.write := vmReqWrite
+    vmMmu.io.req.valid := vmXlateValid
+    vmMmu.io.req.bits.vaddr := vmXlateVaddr
+    vmMmu.io.req.bits.write := vmXlateWrite
     vmMmu.io.req.bits.exec := false.B
     vmMmu.io.req.bits.user := false.B
-    vmMmu.io.resp.ready := state === sXlateWait
+    vmMmu.io.resp.ready := vmXlateRespReady
     vmMmu.io.satp := io.rings(curCtx).ptSatp
     vmMmu.io.enable := io.rings(curCtx).ptEnable
     vmMmu.io.flush := io.vmFlush
@@ -805,6 +907,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val faultFromCondAddr = WireDefault(false.B)
   // A1b packet validation fault (distinct from a CP-VM fault on packet fetch).
   val faultFromPkt = WireDefault(false.B)
+  // A5b COPY/FILL fault evidence (descriptor/argument/overlap/CP-VM).
+  val faultFromCopy = WireDefault(false.B)
+  val copyFaultAddr = WireDefault(0.U(64.W))
+  val copyFaultAccess = WireDefault(0.U(2.W))
+  val copyFaultDetail = WireDefault(0.U(8.W))
   // Combinational validation view of the header being checked this cycle so a
   // same-cycle fault latches the new header/opcode rather than the old regs.
   val pktHdrNow = WireDefault(pktHeaderReg)
@@ -826,6 +933,19 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     faultNow := true.B
     faultCodeReq := code
   }
+  def failCopy(code: UInt, addr: UInt, access: UInt, detail: UInt): Unit = {
+    faultFromCopy := true.B
+    copyFaultAddr := addr
+    copyFaultAccess := access
+    copyFaultDetail := detail
+    fail(code)
+  }
+  def failCopy(code: Int, addr: UInt, access: UInt): Unit = {
+    failCopy(code.U(8.W), addr, access, 0.U(8.W))
+  }
+  def failCopy(code: Int, addr: UInt, access: UInt, detail: UInt): Unit = {
+    failCopy(code.U(8.W), addr, access, detail)
+  }
   def fitsAddr(v: UInt): Bool = v(63, c.addrBits) === 0.U
   def fitsCode(v: UInt): Bool = v(63, 32) === 0.U
   def word(i: Int): UInt = descWords(i)
@@ -839,11 +959,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val memReqData = WireDefault(0.U(c.dataBits.W))
   val memReqStrb = WireDefault(0.U((c.dataBits / 8).W))
 
-  io.mem.req.valid := memReqValid
-  io.mem.req.bits.write := memReqWrite
-  io.mem.req.bits.addr := memReqAddr
-  io.mem.req.bits.data := memReqData
-  io.mem.req.bits.strb := memReqStrb
+  io.mem.req.valid := Mux(adState === adMemReq, true.B, memReqValid)
+  io.mem.req.bits.write := Mux(adState === adMemReq, adReq.write, memReqWrite)
+  io.mem.req.bits.addr := Mux(adState === adMemReq,
+    Cat(adPaddr(c.addrBits - 1, 6), 0.U(6.W)), memReqAddr)
+  io.mem.req.bits.data := Mux(adState === adMemReq, adReq.data, memReqData)
+  io.mem.req.bits.strb := Mux(adState === adMemReq, adReq.strb, memReqStrb)
   io.mem.req.bits.id := 0.U
   io.mem.req.bits.atomic := false.B
   io.mem.req.bits.atomicOp := 0.U
@@ -852,6 +973,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.mem.req.bits.atomicCmp := 0.U
   io.mem.req.bits.atomicSigned := false.B
   io.mem.resp.ready := true.B
+  copyEng.io.abort := faultNow ||
+    ((state =/= sCopyWait) && (state =/= sCopyStart)) ||
+    (state =/= sIdle && io.rings(curCtx).reset)
 
   // Ring addressing for the executing context. The ring is a power-of-two
   // byte ring; head/tail are free-running byte indices and only the low bits
@@ -1118,6 +1242,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
             hdrOp === CpOpcode.NOP.U(16.W) ||
             hdrOp === CpOpcode.DISPATCH.U(16.W) ||
             hdrOp === CpOpcode.DRAW.U(16.W) ||
+            hdrOp === CpOpcode.COPY.U(16.W) ||
+            hdrOp === CpOpcode.FILL.U(16.W) ||
             hdrOp === CpOpcode.FENCE.U(16.W) ||
             hdrOp === CpOpcode.WAIT.U(16.W) ||
             hdrOp === CpOpcode.TIMESTAMP.U(16.W) ||
@@ -1188,7 +1314,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       }.otherwise {
         curFlags := flagsWord(15, 0)
         curSize := Mux(curOpcode === CpOpcode.DISPATCH.U, 64.U(16.W),
-          Mux(curOpcode === CpOpcode.DRAW.U, 128.U(16.W), 0.U(16.W)))
+          Mux(curOpcode === CpOpcode.DRAW.U, 128.U(16.W),
+            Mux(curOpcode === CpOpcode.COPY.U || curOpcode === CpOpcode.FILL.U,
+              64.U(16.W), 0.U(16.W))))
         curPayload := Mux(curOpcode === CpOpcode.NOP.U, 0.U(64.W),
           Cat(pkw(1), pkw(0)))
         pktPacketCnt := pktPacketCnt + 1.U
@@ -1320,9 +1448,20 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           }
           stateNextRaw := sRetire
         }
+      }.elsewhen(curOpcode === CpOpcode.COPY.U ||
+                 curOpcode === CpOpcode.FILL.U) {
+        when(curSize =/= CopyEngine.DescriptorBytes.U ||
+             !fitsAddr(curPayload) ||
+             curPayload(CopyEngine.DescriptorAlignBits - 1, 0) =/= 0.U) {
+          failCopy(CpFault.CopyBadDesc, curPayload, 1.U)
+        }.otherwise {
+          descAddr := curPayload(c.addrBits - 1, 0)
+          descChunks := CopyEngine.DescriptorChunks.U
+          chunkIdx := 0.U
+          stateNextRaw := sDescRead
+        }
       }.otherwise {
-        // COPY (3) and FILL (4) are reserved but not implemented in this
-        // revision; unknown opcodes are rejected the same way.
+        // Unknown opcodes are rejected loudly; COPY/FILL are handled above.
         fail(CpFault.BadCommand)
       }
       }
@@ -1521,6 +1660,57 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           reqReg.ropBlendMode := blendMode
           reqReg.ropWriteMask := writeMask
           stateNextRaw := sExecReq
+        }
+      }.elsewhen(curOpcode === CpOpcode.COPY.U ||
+                 curOpcode === CpOpcode.FILL.U) {
+        val isFill = curOpcode === CpOpcode.FILL.U
+        val src64 = u64(0)
+        val dst64 = u64(2)
+        val len = word(4)
+        val pattern = word(5)
+        val mode = word(6)
+        val reservedZero = (0 until (CopyEngine.DescriptorWords -
+          CopyEngine.DescriptorReservedStartWord)).map(i =>
+            word(CopyEngine.DescriptorReservedStartWord + i) === 0.U)
+          .reduce(_ && _)
+        // FILL uses source word as reserved zero and mode bit0 as byte mode;
+        // COPY requires pattern/mode zero. Both reserve words 7..15.
+        val fieldBad = Mux(isFill,
+          src64 =/= 0.U || mode(31, 1) =/= 0.U || !reservedZero,
+          pattern =/= 0.U || mode =/= 0.U || !reservedZero)
+        val srcOk = fitsAddr(src64) && src64(1, 0) === 0.U
+        val dstOk = fitsAddr(dst64) && dst64(1, 0) === 0.U
+        val lenOk = len(1, 0) === 0.U && len <= CopyEngine.MaxBytes.U
+        val addrLimit = (BigInt(1) << c.addrBits).U((c.addrBits + 1).W)
+        val srcEnd = src64(c.addrBits - 1, 0).pad(c.addrBits + 1) +
+          len.pad(c.addrBits + 1)
+        val dstEnd = dst64(c.addrBits - 1, 0).pad(c.addrBits + 1) +
+          len.pad(c.addrBits + 1)
+        val rangeOk = srcEnd <= addrLimit && dstEnd <= addrLimit
+        val overlap = len =/= 0.U &&
+          src64(c.addrBits - 1, 0).pad(c.addrBits + 1) < dstEnd &&
+          dst64(c.addrBits - 1, 0).pad(c.addrBits + 1) < srcEnd
+        when(fieldBad) {
+          failCopy(CpFault.CopyBadDesc, descAddr.pad(64), 1.U)
+        }.elsewhen(!srcOk) {
+          failCopy(CpFault.CopyBadArg, src64, 1.U)
+        }.elsewhen(!dstOk) {
+          failCopy(CpFault.CopyBadArg, dst64, 2.U)
+        }.elsewhen(!lenOk || !rangeOk) {
+          val badAddr = Mux(rangeOk, descAddr.pad(64),
+            Mux(srcEnd > addrLimit, src64, dst64))
+          val badAccess = Mux(!rangeOk && !(srcEnd > addrLimit), 2.U, 1.U)
+          failCopy(CpFault.CopyBadArg, badAddr, badAccess)
+        }.elsewhen(overlap) {
+          failCopy(CpFault.CopyOverlap, dst64, 2.U)
+        }.otherwise {
+          copyReqReg.isFill := isFill
+          copyReqReg.src := src64(c.addrBits - 1, 0)
+          copyReqReg.dst := dst64(c.addrBits - 1, 0)
+          copyReqReg.size := len
+          copyReqReg.pattern := pattern
+          copyReqReg.byteFill := isFill && mode(CopyEngine.ModeByteFillBit)
+          stateNextRaw := sCopyStart
         }
       }.otherwise {
         fail(CpFault.BadCommand)
@@ -1732,7 +1922,90 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
                 Mux(curFlags(1), CpIrq.Done.U(4.W), 0.U(4.W))
       stateNextRaw := sIdle
     }
+
+    // A5b bounded COPY/FILL: one start cycle hands the validated request to
+    // the engine, then wait for its done/fault pulse. The memory line adapter
+    // below serves the engine while this state is active.
+    is(sCopyStart) {
+      copyStartCycle := io.clockCount
+      copyLastCtx := curCtx.pad(8)
+      copyLastOpcode := curOpcode(7, 0)
+      copyLastIsFill := copyReqReg.isFill
+      copyLastSize := copyReqReg.size
+      copyLastSrc := copyReqReg.src
+      copyLastDst := copyReqReg.dst
+      copyLastPattern := copyReqReg.pattern
+      copyLastMode := Cat(0.U(31.W), copyReqReg.byteFill)
+      copyLastDoneSticky := false.B
+      copyLastFaultSticky := false.B
+      copyCmds := copyCmds + 1.U
+      stateNextRaw := sCopyWait
+    }
+
+    is(sCopyWait) {
+      when(copyEng.io.fault) {
+        failCopy(
+          Mux(curOpcode === CpOpcode.FILL.U, CpFault.CopyVmDst.U(8.W),
+            Mux(copyEng.io.faultIsDst, CpFault.CopyVmDst.U(8.W),
+              CpFault.CopyVmSrc.U(8.W))),
+          copyEng.io.faultAddr.pad(64),
+          Mux(copyEng.io.faultIsDst, 2.U, 1.U),
+          copyEng.io.faultDetail)
+      }.elsewhen(copyEng.io.done) {
+        stateNextRaw := sRetire
+      }
+    }
   }
+
+  // A5b COPY/FILL line adapter: accepts one engine line request while the CP
+  // is in sCopyWait, translates it through the active context's CP-VM record
+  // when ptEnable=1 (or passes the physical line address when ptEnable=0),
+  // issues the CP memory-master line request, and returns data/fault to the
+  // engine. The adapter is reset by abort (fault/reset/leaving copy state).
+  switch(adState) {
+    is(adIdle) {
+      when(state === sCopyWait && copyEng.io.lineReq.valid &&
+           !copyEng.io.abort) {
+        adReq := copyEng.io.lineReq.bits
+        when(io.rings(curCtx).ptEnable) {
+          adState := adXlateReq
+        }.otherwise {
+          adPaddr := copyEng.io.lineReq.bits.addr
+          adState := adMemReq
+        }
+      }
+    }
+    is(adXlateReq) {
+      when(vmReqReady) { adState := adXlateWait }
+    }
+    is(adXlateWait) {
+      when(vmRespValid) {
+        when(vmRespFault) {
+          adFaultCode := vmRespCode
+          adState := adFaultResp
+        }.otherwise {
+          adPaddr := vmRespPaddr
+          adState := adMemReq
+        }
+      }
+    }
+    is(adMemReq) {
+      when(io.mem.req.ready) { adState := adMemWait }
+    }
+    is(adMemWait) {
+      when(io.mem.resp.valid) {
+        adRespData := io.mem.resp.bits.data
+        adState := adResp
+      }
+    }
+    is(adResp) {
+      when(copyEng.io.lineResp.ready) { adState := adIdle }
+    }
+    is(adFaultResp) {
+      when(copyEng.io.lineResp.ready) { adState := adIdle }
+    }
+  }
+  when(copyEng.io.abort) { adState := adIdle }
 
   // Watchdog: a state that does not advance for timeoutCycles is a fault.
   // timedOut depends only on the raw transition, so no combinational loop is
@@ -1827,6 +2100,56 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       evPktOffReg(i) := 0.U
     }
   }
+
+  // A5b COPY/FILL fault evidence and terminal counters. `faultAddrValue`/
+  // `faultAccessValue` unify CP, engine and copy faults; copy translation
+  // faults also update the CP-VM last-fault post-mortem record.
+  val copyVmFaultNow = state === sCopyWait && copyEng.io.fault
+  val copyFallbackAddr = Mux(state === sCopyWait,
+    Mux(copyEng.io.faultIsDst, copyReqReg.dst.pad(64),
+      copyReqReg.src.pad(64)), 0.U(64.W))
+  val faultAddrValue = WireDefault(0.U(64.W))
+  faultAddrValue := Mux(faultFromEngine, engine.io.faultAddr,
+    Mux(faultFromVm, vmVaddr64,
+      Mux(faultFromCondAddr, curPayload,
+        Mux(faultFromPkt, headerVA64,
+          Mux(faultFromCopy, copyFaultAddr, copyFallbackAddr)))))
+  val faultAccessValue = WireDefault(0.U(2.W))
+  faultAccessValue := Mux(faultFromEngine, engine.io.faultAccess,
+    Mux(faultFromVm,
+      Mux(xPurpose === 2.U || xPurpose === 4.U, 2.U, 1.U),
+      Mux(faultFromCondAddr, 1.U,
+        Mux(faultFromCopy, copyFaultAccess,
+          Mux(state === sCopyWait,
+            Mux(copyEng.io.faultIsDst, 2.U, 1.U), 0.U)))))
+  val faultMmuCodeValue = WireDefault(0.U(8.W))
+  faultMmuCodeValue := Mux(faultFromVm, faultVmCode,
+    Mux(faultFromCopy, copyFaultDetail, 0.U))
+
+  val copyTerm = state === sCopyWait &&
+    (copyEng.io.done || copyEng.io.fault || faultNow ||
+      io.rings(curCtx).reset)
+  when(copyTerm && !io.rings(curCtx).reset) {
+    when(copyReqReg.isFill) {
+      copyBytesFilled := copyBytesFilled + copyEng.io.bytesDone
+    }.otherwise {
+      copyBytesCopied := copyBytesCopied + copyEng.io.bytesDone
+    }
+    copyLineReads := copyLineReads + copyEng.io.linesRead
+    copyLineWrites := copyLineWrites + copyEng.io.linesWritten
+    copyLastCycles := (io.clockCount - copyStartCycle)(31, 0)
+    copyLastBytes := copyEng.io.bytesDone
+    copyLastLinesRead := copyEng.io.linesRead
+    copyLastLinesWritten := copyEng.io.linesWritten
+    when(faultNow || copyEng.io.fault) {
+      copyLastDoneSticky := false.B
+      copyLastFaultSticky := true.B
+    }.otherwise {
+      copyLastDoneSticky := true.B
+      copyLastFaultSticky := false.B
+    }
+  }
+
   when(faultNow) {
     faultReg(faultCtx) := true.B
     faultCodeReg(faultCtx) := faultCodeReq
@@ -1838,23 +2161,27 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     evPcReg(faultCtx) := Mux(faultFromEngine, engine.io.faultPc, 0.U)
     evLaneReg(faultCtx) := Mux(faultFromEngine, engine.io.faultLane, 0.U)
     evWarpReg(faultCtx) := Mux(faultFromEngine, engine.io.faultWarp, 0.U)
-    evAddrReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAddr,
-      Mux(faultFromVm, vmVaddr64,
-        Mux(faultFromCondAddr, curPayload,
-          Mux(faultFromPkt, headerVA64, 0.U))))
-    evAccessReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAccess,
-      Mux(faultFromVm,
-        Mux(xPurpose === 2.U || xPurpose === 4.U, 2.U, 1.U),
-        Mux(faultFromCondAddr, 1.U, 0.U)))
+    evAddrReg(faultCtx) := faultAddrValue
+    evAccessReg(faultCtx) := faultAccessValue
     evOpcodeReg(faultCtx) := Mux(faultFromPkt, pktOpcodeNow, curOpcode)
-    evMmuCodeReg(faultCtx) := Mux(faultFromVm, faultVmCode, 0.U)
+    evMmuCodeReg(faultCtx) := faultMmuCodeValue
     evPktHeaderReg(faultCtx) := Mux(faultFromPkt, pktHdrNow, 0.U)
     evPktOffReg(faultCtx) := Mux(faultFromPkt, ringOff, 0.U)
     when(faultFromPkt) { pktFaultCnt := pktFaultCnt + 1.U }
-    when(faultFromVm) {
+    when(faultFromVm || copyVmFaultNow) {
       vmLastFaultValid := true.B
-      vmLastFaultCode := faultVmCode
-      vmLastFaultAddr := vmVaddr64
+      vmLastFaultCode := faultMmuCodeValue
+      vmLastFaultAddr := faultAddrValue
+    }
+    when(curOpcode === CpOpcode.COPY.U || curOpcode === CpOpcode.FILL.U) {
+      copyFaults := copyFaults + 1.U
+      copyLastFaultCode := faultCodeReq
+      copyLastFaultOpcode := curOpcode(7, 0)
+      copyLastFaultCtx := faultCtx.pad(8)
+      copyLastFaultAccess := faultAccessValue
+      copyLastFaultAddr := faultAddrValue
+      copyLastFaultSticky := true.B
+      copyLastDoneSticky := false.B
     }
     when(io.rings(faultCtx).engine === CpEngine.Compute.U) {
       cmpFaultCnt := cmpFaultCnt + 1.U
@@ -1988,6 +2315,38 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.engineStats.cmpPendingMask := pendingMaskC
   io.engineStats.gfxFaults := gfxFaultCnt
   io.engineStats.cmpFaults := cmpFaultCnt
+
+  // A5b COPY/FILL evidence registers (layout in docs/cp-abi.md §9.11).
+  val copyBusy = state === sCopyStart || state === sCopyWait
+  val copySrc64 = copyLastSrc.pad(64)
+  val copyDst64 = copyLastDst.pad(64)
+  io.copyStats.status := Cat(
+    0.U(6.W), copyLastFaultAccess, copyLastFaultCode,
+    copyLastOpcode, copyLastCtx(3, 0), 0.U(1.W),
+    copyLastFaultSticky, copyLastDoneSticky, copyBusy)
+  io.copyStats.cmds := copyCmds
+  io.copyStats.bytesCopied := copyBytesCopied
+  io.copyStats.bytesFilled := copyBytesFilled
+  io.copyStats.lineReads := copyLineReads
+  io.copyStats.lineWrites := copyLineWrites
+  io.copyStats.faults := copyFaults
+  io.copyStats.lastOpCtx := Cat(0.U(19.W), copyLastIsFill,
+    copyLastCtx(3, 0), copyLastOpcode)
+  io.copyStats.lastSize := copyLastSize
+  io.copyStats.lastSrcLo := copySrc64(31, 0)
+  io.copyStats.lastSrcHi := copySrc64(63, 32)
+  io.copyStats.lastDstLo := copyDst64(31, 0)
+  io.copyStats.lastDstHi := copyDst64(63, 32)
+  io.copyStats.lastPattern := copyLastPattern
+  io.copyStats.lastMode := copyLastMode
+  io.copyStats.lastFault := Cat(0.U(10.W), copyLastFaultAccess,
+    copyLastFaultCtx(3, 0), copyLastFaultOpcode, copyLastFaultCode)
+  io.copyStats.lastFaultAddrLo := copyLastFaultAddr(31, 0)
+  io.copyStats.lastFaultAddrHi := copyLastFaultAddr(63, 32)
+  io.copyStats.lastCycles := copyLastCycles
+  io.copyStats.lastBytes := copyLastBytes
+  io.copyStats.lastLinesRead := copyLastLinesRead
+  io.copyStats.lastLinesWritten := copyLastLinesWritten
 
   // ------------------------------------------------------------------ outputs
   io.busy := state =/= sIdle

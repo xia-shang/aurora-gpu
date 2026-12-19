@@ -48,9 +48,9 @@ framing mode bit (`CP_CTX_RING_MODE`, reset 0 = the legacy 16-byte command
 ring). Setting it selects Aurora's own type-3-style packet stream (§2.1): a
 32-bit header (`type`/payload `count`/`opcode`) followed by payload dwords.
 The legacy ring, its 16-byte alignment, its fault codes and the reset default
-are unchanged. The packet stream currently ports NOP, DISPATCH, DRAW, FENCE,
-WAIT, TIMESTAMP, WRITE_REG, QUERY_BEGIN/END and COND_BEGIN/END onto the same
-descriptor/execution paths, with
+are unchanged. The packet stream currently ports NOP, DISPATCH, DRAW, COPY,
+FILL, FENCE, WAIT, TIMESTAMP, WRITE_REG, QUERY_BEGIN/END, COND_BEGIN/END and
+WAIT_OTHER onto the same descriptor/execution paths, with
 precise packet validation faults (`0x4c..0x51`), CP-VM translation of packet
 header/payload lines when `ptEnable=1`, a capability/version window
 (`CP_PKT_*`, §9.8) and host-side packet-builder helpers
@@ -173,21 +173,41 @@ firmware-written record log plus MCU-reset persistence in model registers, not
 a hardware DMA completion queue, completion interrupt, power-fail/flash store
 or protected user doorbell.
 
+**A5b bounded hardware COPY/FILL command engine.** Legacy opcodes `COPY (3)`
+and `FILL (4)` and the same packet opcodes are implemented through a bounded
+single-outstanding line engine (`CopyEngine.scala`, integrated into the CP)
+that uses the CP memory master and, when `ptEnable=1`, the active context's
+CP-VM translation (`CP_VM_*` and precise `0x5a`/`0x5b` faults). Both commands
+consume a 64-byte descriptor (32-byte aligned address, header `size=64`), copy
+non-overlapping 4-byte-aligned ranges up to 64 KiB, fill a constant 32-bit
+word or repeated low byte, and treat zero length as a validated no-op.
+Alignment/range/framing/overlap faults are precise (`0x57`/`0x58`/`0x59`)
+with per-context fault evidence and a disjoint `COPY_*` MMIO evidence window
+`0x1e00..0x1e5f` (§9.11). Completion follows normal command retirement:
+`flags.fence-after`/`irq-on-complete`, explicit `FENCE`/`WAIT`/`WAIT_OTHER`
+and per-context `fenceAck`/IRQ/status work unchanged. This is a bounded
+synchronous copy/fill engine, not an asynchronous multi-queue DMA engine
+with scatter-gather, overlap copy direction, cache-policy hints or its own
+translation master; scatter-gather and true graphics/compute overlap remain
+future work.
+
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines, two-stage (first-level/second-level) translation, remote/device TLB
-shootdown, an ATS/PRI path, DMA/copy engines, hardware completion queues,
-hardware-protected per-user doorbells, packet indirect buffers, a general
-multi-job packet encoder, a hardware root of trust/secure boot, and
-instruction/warp/triangle preemption or full context save/restore of
-RF/shared/scores. Rasterizer/ROP traffic also remains
-physical. The policy and remaining work are in
+shootdown, an ATS/PRI path, a separate asynchronous scatter-gather DMA/copy
+engine and multi-queue overlap, hardware completion queues, hardware-protected
+per-user doorbells, packet indirect buffers, a general multi-job packet
+encoder, a hardware root of trust/secure boot, and instruction/warp/triangle
+preemption or full context save/restore of RF/shared/scores. Rasterizer/ROP
+traffic also remains physical. The policy and remaining work are in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware).
 
 Files:
 
 - `hw/src/main/scala/aurora/CommandProcessor.scala` — ring, command decode,
   per-context ring/scheduler state, descriptors, fences, IRQ, timestamp,
-  watchdog, memory master.
+  watchdog, COPY/FILL decode/adaptation/evidence, memory master.
+- `hw/src/main/scala/aurora/CopyEngine.scala` — bounded COPY/FILL descriptor
+  constants and single-outstanding line engine.
 - `hw/src/main/scala/aurora/DrawEngine.scala` — DISPATCH and
   VS→raster→FS→ROP sequencing.
 - `hw/src/main/scala/aurora/CommandProcessorGen.scala` — elaboration to
@@ -203,6 +223,13 @@ Files:
   byte/cycle regression, packet/legacy output equivalence, multi-packet,
   line-crossing and ring-wrap sequences, translated VA packet ring,
   mixed-mode contexts and the packet fault/recovery matrix.
+- `tests/cp/cp_copy_tb.cpp` — A5b COPY/FILL Verilator bench: physical
+  COPY/FILL/overlap/zero/boundary negatives, packet framing and CP-VM
+  translated cross-page transfers/faults (`0x5a`/`0x5b`).
+- `tests/copy_engine.py`, `tests/test_copy_engine.py` — host Python reference
+  model and unit tests for descriptor validation/fault priority, line chunks
+  and word-exact COPY/FILL semantics.
+- `tests/run_copy_sim.py` — A5b full-RTL COPY/FILL system test.
 - `tests/packet_builder.py` — host-side reference builder for packet headers
   and payloads (used by `tests/run_packet_sim.py`).
 
@@ -471,10 +498,10 @@ struct AuroraPacketHeader {  /* 32-bit little-endian */
   lines) or a count that does not match the opcode's fixed layout faults
   `0x4e`.
 - The 16-bit packet opcode uses the same numeric values as the legacy
-  command opcodes. Unsupported opcodes (including legacy COPY/FILL) fault
-  `0x4d`. Supported opcode bitmap: bits 0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13
-  (`0x3fe7`; G6.9b adds `QUERY_BEGIN`/`QUERY_END`, G6.9c adds
-  `COND_BEGIN`/`COND_END`, A1c adds `WAIT_OTHER`).
+  command opcodes. Unsupported opcodes fault `0x4d`. Supported opcode bitmap:
+  bits 0..13 (`0x3fff`; includes COPY/FILL 3/4; G6.9b adds
+  `QUERY_BEGIN`/`QUERY_END`, G6.9c adds `COND_BEGIN`/`COND_END`, A1c adds
+  `WAIT_OTHER`).
 - The final payload dword is the flags word: bit 0 is legacy `fence-after`
   and bit 1 is `irq-on-complete`; bit 2 is legal only on `COND_BEGIN` and
   selects the inverted-predicate test. Bits `[31:3]` are reserved and must be
@@ -503,6 +530,8 @@ value split into low/high dwords):
 | 0 | `NOP` | 1 | `[flags]` | Retire |
 | 1 | `DISPATCH` | 3 | `[desc_addr_lo, desc_addr_hi, flags]` | Same 64-byte `aurora_dispatch_desc` path as legacy |
 | 2 | `DRAW` | 3 | `[desc_addr_lo, desc_addr_hi, flags]` | Same 128-byte `aurora_draw_desc` path as legacy |
+| 3 | `COPY` | 3 | `[desc_addr_lo, desc_addr_hi, flags]` | Same 64-byte `aurora_copy_fill_desc` bounded copy path as legacy |
+| 4 | `FILL` | 3 | `[desc_addr_lo, desc_addr_hi, flags]` | Same 64-byte `aurora_copy_fill_desc` bounded fill path as legacy |
 | 5 | `FENCE` | 3 | `[seq_lo, seq_hi, flags]` | `fenceAck = max(ack, seq)` |
 | 6 | `WAIT` | 3 | `[seq_lo, seq_hi, flags]` | Stall until `fenceAck >= seq` |
 | 7 | `TIMESTAMP` | 3 | `[addr_lo, addr_hi, flags]` | Store `clockCount` at `addr` |
@@ -519,11 +548,12 @@ fit in the 40-bit device address space (`0x41` on a bad descriptor); the
 descriptor body and its validation are unchanged from §4/§5. For TIMESTAMP
 and QUERY_BEGIN/QUERY_END the address must be 8-byte aligned and inside one
 64-byte line (`0x41` otherwise). For COND_BEGIN the predicate address must be
-4-byte aligned and fit the device address space (`0x54` otherwise). Packets
-have no inline descriptors and no
-indirect-buffer opcode
-yet; `COPY`/`FILL` remain unimplemented. After validation the decoded fields
-feed the same `sDecode`/descriptor/execution/retire path as legacy commands,
+4-byte aligned and fit the device address space (`0x54` otherwise). For
+COPY/FILL the descriptor address must be 32-byte aligned and fit the device
+address space, and the packet carries `size=64` internally like DISPATCH/DRAW
+(§5.1). Packets have no inline descriptors and no indirect-buffer opcode yet.
+After validation the decoded fields feed the same `sDecode`/descriptor/
+execution/retire path as legacy commands,
 so a packet ring and a legacy ring produce identical launches, raster/ROP
 programming, fences, scratch writes and TIMESTAMP destinations. The head
 advances by `4 * (1 + count)` bytes only after the packet retires.
@@ -544,8 +574,8 @@ context and restarts from head 0. Legacy fault codes are unchanged.
 | 0 | `NOP` | 0 | Ignored; retire |
 | 1 | `DISPATCH` | 64 | Address of `aurora_dispatch_desc`; launch a compute grid |
 | 2 | `DRAW` | 128 | Address of `aurora_draw_desc`; run VS → raster → FS |
-| 3 | `COPY` | — | Reserved; faults with `0x40` (not implemented) |
-| 4 | `FILL` | — | Reserved; faults with `0x40` (not implemented) |
+| 3 | `COPY` | 64 | Address of `aurora_copy_fill_desc`; bounded GPU-memory-to-GPU-memory copy (§5.1) |
+| 4 | `FILL` | 64 | Address of `aurora_copy_fill_desc`; bounded constant word/byte-pattern fill (§5.1) |
 | 5 | `FENCE` | 0 | Inline 64-bit sequence; set `fenceAck = max(ack, seq)` |
 | 6 | `WAIT` | 0 | Inline 64-bit sequence; stall until `fenceAck >= seq` |
 | 7 | `TIMESTAMP` | 0 | 64-bit device address; store `clockCount` there |
@@ -691,6 +721,86 @@ changed. The G6.1c MMIO bit is `ASM_RESTART` (`0x207c`): bit 0 enables the
 format's reset value (0xFFFF/0xFFFFFFFF) as a strip/fan segment boundary, and
 the `P` script block gains an optional trailing restart word.
 
+### 5.1 COPY/FILL descriptor (64 bytes)
+
+COPY (opcode 3) and FILL (opcode 4) use the same 64-byte, 32-byte-aligned
+descriptor for legacy and packet framing (packet payload is `[desc_addr_lo,
+desc_addr_hi, flags]`; header `size` must be 64 in legacy mode). All fields
+are little-endian:
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| `0x00` | 8 | `src_addr` | COPY source address; FILL requires zero |
+| `0x08` | 8 | `dst_addr` | Destination address |
+| `0x10` | 4 | `length_bytes` | Multiple of 4, `0..65536` (64 KiB bound) |
+| `0x14` | 4 | `pattern` | FILL 32-bit pattern; COPY requires zero |
+| `0x18` | 4 | `mode` | FILL bit0: 0 = repeated 32-bit word, 1 = repeated low byte; COPY requires zero; bits `[31:1]` reserved |
+| `0x1c` | 4 | reserved | Must be zero |
+| `0x20` | 32 | reserved | Words 8..15 must be zero |
+
+Validation is strict and ordered; any failure leaves the head at the faulted
+command, latches the per-context fault/evidence and does not touch memory:
+
+| Code | Meaning |
+|---|---|
+| `0x57` | bad COPY/FILL descriptor/framing: legacy header `size != 64`, descriptor address not 32-byte aligned or outside the device address space, non-zero reserved descriptor words, COPY non-zero `pattern`/`mode`, FILL non-zero `src_addr` or reserved mode bits (a CP-VM fault fetching the descriptor remains `0x4a`) |
+| `0x58` | bad COPY/FILL argument: `src_addr`/`dst_addr` not 4-byte aligned or outside the 40-bit device address space, `length_bytes` not a multiple of 4 or greater than 65536, or `src_addr+length`/`dst_addr+length` beyond the device address space |
+| `0x59` | overlapping non-empty source/destination ranges: `src < dst+len` and `dst < src+len`. Overlap is rejected loudly; COPY is not a byte-wise `memmove` and never picks a direction silently |
+| `0x5a` | CP-VM translation fault on a COPY source line |
+| `0x5b` | CP-VM translation fault on a COPY or FILL destination line |
+
+Allowed alignment is 4 bytes for addresses and length; ranges are
+`[addr, addr+length)` and adjacent ranges (`src+len == dst` or
+`dst+len == src`) are legal. A zero-length command is a no-op **after**
+descriptor and address/length validation: it issues no line reads or writes,
+retires immediately, applies the command's normal `flags`/IRQ/fence behavior
+and counts in `COPY_CMDS` (with zero bytes and zero lines). Overlap testing is
+skipped for length zero. A zero-length request still rejects misaligned or
+out-of-range addresses.
+
+**Execution and memory path.** The CP decodes the descriptor and drives a
+bounded single-outstanding line engine (`CopyEngine.scala`) over the existing
+CP memory master (`io.mem` through the shared arbiter/L2 path in
+`AuroraTop`). Each chunk contains at most 64 bytes and is clamped to stay
+within one 64-byte source line and one destination line; COPY reads one source
+line and writes the selected bytes into one destination line with byte
+strobes, while FILL writes the repeated 32-bit word (16 copies per line) or
+repeated low byte (64 copies per line) with byte strobes for only
+`length_bytes`. This supports arbitrary 4-byte-aligned offsets, line crossings
+and page crossings without destination read-modify-write or touching outside
+bytes. The engine never modifies source bytes for a non-overlapping copy and
+waits for every write response before reporting completion. It is bounded to
+`64 KiB` per command (at most 1024 destination line writes) and one
+outstanding line request; there is no scatter-gather, async queue, multi-job
+batching, memmove overlap direction or byte-granular mode.
+
+**Virtual memory.** When the active context has `ptEnable=1`, each 64-byte
+line address requested by the engine is translated through the same
+per-context CP-VM Sv39 unit (and `sharedMmu` port 0 when that opt-in build is
+selected) before the physical line request; each translation counts in
+`CP_VM_REQUESTS`/TLB/walk counters. A translation fault returns the detailed
+walker code through the normal CP-VM fault path but maps to `0x5a`/`0x5b`
+with the faulting logical transfer address and load (1) / store (2) access in
+`CP_CTX_FAULT_*` and `CP_VM_LAST_FAULT_*`, and no physical data request is
+issued for that line. Context `ptEnable=0` bypasses translation and uses the
+physical-address ABI with no added CP-VM requests.
+
+**Completion, fences and evidence.** COPY/FILL are synchronous commands: the
+CP waits for the engine's done pulse, then retires through the normal
+`sRetire` path (advance head, apply `flags.fence-after`/`irq-on-complete`,
+clear paused records). They do not auto-fence; use `flags.bit0` or a following
+`FENCE`, and `WAIT`/`WAIT_OTHER` order against those acknowledgements like
+any other command. The per-context hang watchdog and global timeout cover a
+stalled engine (`0x48`/`0x43`); `preempt` is boundary-first and does not abort
+a COPY/FILL mid-transfer. Fault evidence sets `addr` to the descriptor address
+for `0x57`, the offending source/destination/descriptor address for `0x58`
+(source load, destination store, descriptor load for a bad length/range),
+the destination address for `0x59` (`access=2`), and the failing logical
+transfer address for `0x5a`/`0x5b` (`access=1`/`2`, `mmuCode` = detailed Sv39
+walker code); `opcode` is always 3 or 4 for COPY/FILL faults and `pc/lane/warp`
+are zero. Counters and last-command/fault evidence live in the disjoint
+`0x1e00..0x1e5f` window (§9.11).
+
 ## 6. Execution sequences
 
 ### 6.1 DISPATCH
@@ -812,6 +922,26 @@ each Vulkan conditional boundary as its own CP invocation). A nested
 per-context status is readable from `CP_CTX_COND` (§9.8): bit0 active,
 bit1 skipping, bit2 latched inverted flag, bit3 last predicate nonzero.
 
+### 6.6 COPY and FILL (A5b)
+
+1. Fetch the 64-byte `aurora_copy_fill_desc` at the command's descriptor
+   address (CP-VM translated when `ptEnable=1`; read fault is `0x4a`).
+2. Validate framing/reserved/mode fields (`0x57`), 4-byte alignment, length
+   (multiple of 4, `0..65536`) and address-space bounds (`0x58`), then reject
+   overlapping non-empty ranges (`0x59`). A zero-length command skips the
+   memory loop and retires as a no-op.
+3. For each chunk clamped to the remaining bytes and one source/destination
+   64-byte line: COPY reads the source line (one CP-VM translation when
+   enabled), shifts/masks the chunk into the destination byte lanes and
+   writes the destination line with byte strobes; FILL builds the repeated
+   pattern line and writes only the chunk's destination byte strobes.
+   Translation faults on a source/destination line stop the command with
+   `0x5a`/`0x5b` and precise evidence; no later line is requested.
+4. After the final write response (or immediately for zero length), retire:
+   apply `flags` (`fence-after`/`irq-on-complete`), advance the head by 16
+   legacy bytes or the packet length, and clear any paused record. `FENCE`,
+   `WAIT` and `WAIT_OTHER` observe the normal context `fenceAck`/IRQ flow.
+
 ## 7. Fences, interrupts and faults
 
 `fenceAck[i]` is monotonic per context; it never decreases. Contexts have
@@ -858,6 +988,11 @@ Fault codes:
 | `0x54` | bad `COND_BEGIN` predicate address (out of range or not 4-byte aligned; G6.9c, §6.5) |
 | `0x55` | command is not legal on this dedicated queue-engine class (A1c, e.g. DISPATCH on graphics, DRAW/query on compute) |
 | `0x56` | reserved queue-engine class value 3 (A1c, rejected at schedule time) |
+| `0x57` | bad COPY/FILL descriptor/framing (A5b, §5.1) |
+| `0x58` | bad COPY/FILL argument (alignment, length, size bound or address range; A5b, §5.1) |
+| `0x59` | COPY source/destination ranges overlap (non-memmove rejection; A5b, §5.1) |
+| `0x5a` | CP-VM fault translating a COPY source line (A5b, §5.1) |
+| `0x5b` | CP-VM fault translating a COPY/FILL destination line (A5b, §5.1) |
 
 The CP-VM fault codes are separate from CU/AISA faults and from the CU MMU
 `MMU_FAULT` window. Their detailed walker code is latched in the per-context
@@ -1063,7 +1198,13 @@ live hand-over.
   model; `tests/soc/run_soc.sh --ring-multi` rewrites already-fetched ring
   lines (fault repair at `0x40`, final `0x60`/`0x70` commands) and checks that
   the CP observes them without the flush/invalidate sequence.
-- **No COPY/FILL yet.** Opcodes 3 and 4 are reserved and fault with `0x40`.
+- **COPY/FILL bounds (A5b).** Opcodes 3 and 4 are bounded synchronous
+  COPY/FILL commands (§5.1), not a general async DMA engine: 4-byte
+  alignment, 64 KiB maximum, descriptor 32-byte alignment, non-overlapping
+  COPY ranges (overlap faults `0x59`, no memmove), and no scatter-gather,
+  multi-queue overlap, cache-policy hints or separate DMA/device-IOMMU
+  translation. Unsupported/unknown opcodes still fault `0x40`; a bad
+  COPY/FILL descriptor/argument faults `0x57`/`0x58`.
 - **WAIT is single-producer per context; WAIT_OTHER is cross-class only.**
   See §6.3; a same-context WAIT for a sequence this context cannot produce
   times out, and WAIT_OTHER waits only on the opposite engine class (not an
@@ -1078,9 +1219,12 @@ live hand-over.
   `CP_CTX_PT_ENABLE=1`, the CP applies the active context's `CP_CTX_PT_*`
   record to the per-CU MMUs (G7.2) **and** to its own Sv39 translation unit
   (§1.2.1, §9.7). Kernel instruction fetch/data and CP ring, descriptor and
-  `TIMESTAMP` accesses are translated; rasterizer/ROP and scratch/register
-  traffic are not. There is no shared GPU MMU/TLB hierarchy, two-stage
-  translation, ATS/PRI, remote shootdown or DMA/copy-engine translation yet.
+  `TIMESTAMP`, `QUERY_BEGIN`/`QUERY_END` and COPY/FILL line addresses are
+  translated; rasterizer/ROP and scratch/register traffic are not. The
+  COPY/FILL engine uses the CP memory/translation path (`0x5a`/`0x5b` faults)
+  but there is still no independent DMA/device-IOMMU master or translation for
+  rasterizer/ROP/MCU-apart-from-its-own-IOMMU traffic, two-stage translation,
+  ATS/PRI or remote shootdown.
   The host must reprogram the record only while the context is idle. A
   schedule-time root/ASID change is detected by the ASID→satp shadow and
   pulse flush-by-ASID to both the CU MMUs and the CP-VM unit; a PTE update
@@ -1340,7 +1484,7 @@ counters; not a per-CU performance window):
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
-| `0x1600` | `CP_VM_REQUESTS` | RO | CP memory operations sent through the CP-VM unit (ptEnable=1 only) |
+| `0x1600` | `CP_VM_REQUESTS` | RO | CP metadata and COPY/FILL line operations sent through the CP-VM unit (ptEnable=1 only) |
 | `0x1604` | `CP_VM_TLB_HITS` | RO | CP-VM TLB hits |
 | `0x1608` | `CP_VM_TLB_MISSES` | RO | CP-VM TLB misses that entered the walker |
 | `0x160c` | `CP_VM_WALKS` | RO | page walk sequences started |
@@ -1376,8 +1520,9 @@ window reads zero and the existing per-engine behavior is unchanged.
 
 **Precise CP-VM faults.** A CP-VM fault latches the faulting context's
 `CP_CTX_FAULT` as `0x49` (ring header), `0x4a` (descriptor), `0x4b`
-(`TIMESTAMP`), `0x52` (`QUERY_BEGIN` result address) or `0x53` (`COND_BEGIN`
-predicate address), does **not** advance
+(`TIMESTAMP`), `0x52` (`QUERY_BEGIN` result address), `0x53` (`COND_BEGIN`
+predicate address), `0x5a` (COPY source line) or `0x5b` (COPY/FILL
+destination line), does **not** advance
 that context's head, does not issue a physical data request or consume
 garbage, and sets the context's fault IRQ;
 other contexts keep draining. `CP_CTX_FAULT_ADDR_*` carries the faulting
@@ -1409,7 +1554,7 @@ at the end of this block (packet window ends at `0x1660`, condition window
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x1640` | `CP_PKT_CAP` | RO | packet ABI capability/version: `[7:0]` version (`1`), `[11:8]` header type (`3`), `[19:12]` max payload dwords (`16`). Reset value `0x00010301` |
-| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet-opcode bitmap: bits 0,1,2,5,6,7,8,9,10,11,12,13 = `0x3fe7` |
+| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet-opcode bitmap: bits 0..13 = `0x3fff` |
 | `0x1648` | `CP_CTX_RING_MODE` | RW | selected context framing mode: bit0 `0` = legacy 16-byte ring (reset default), `1` = packet stream |
 | `0x164c` | `CP_PKT_PACKETS` | RO | free-running count of decoded packet commands (header+payload accepted into command decode) |
 | `0x1650` | `CP_PKT_PAYLOAD_DWORDS` | RO | free-running count of payload dwords consumed by decoded packets |
@@ -1578,6 +1723,50 @@ evidence are firmware SRAM state reset by MCU reset; the device-memory
 records already written remain readable. This is a bounded firmware-written
 record log, not a hardware DMA completion ring or completion interrupt.
 
+### 9.11 COPY/FILL engine evidence window (A5b)
+
+The disjoint `COPY_*` window sits in the free tail `0x1e00..0x1e5f` after the
+L2 QoS window (`0x1d28`) and before the primitive-assembler window at
+`0x2000`. It is block-reset-scoped (not cleared by `PERF_CTL.clear`, context
+reset or context fault clear), host read-only, and every 32-bit word is
+aligned:
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1e00` | `COPY_STATUS` | RO | bit0 busy (`COPY`/`FILL` executing), bit1 last command completed, bit2 last command faulted, bit3 zero, `[7:4]` last context, `[15:8]` last opcode, `[23:16]` most recent fault code, `[25:24]` most recent fault access, `[31:26]` zero |
+| `0x1e04` | `COPY_CMDS` | RO | COPY/FILL commands that passed descriptor/argument validation and started the engine (zero-length included; validation faults excluded) |
+| `0x1e08` | `COPY_BYTES_COPIED` | RO | cumulative COPY destination bytes completed |
+| `0x1e0c` | `COPY_BYTES_FILLED` | RO | cumulative FILL destination bytes completed |
+| `0x1e10` | `COPY_LINE_READS` | RO | cumulative successful source line reads (COPY) |
+| `0x1e14` | `COPY_LINE_WRITES` | RO | cumulative successful destination line writes |
+| `0x1e18` | `COPY_FAULTS` | RO | cumulative faults on COPY/FILL commands (framing/descriptor/argument/overlap/CP-VM/timeouts) |
+| `0x1e1c` | `COPY_LAST_OP_CTX` | RO | `[7:0]` last started opcode, `[11:8]` last context, `[12]` last was FILL |
+| `0x1e20` | `COPY_LAST_SIZE` | RO | last started command `length_bytes` |
+| `0x1e24` | `COPY_LAST_SRC_LO` | RO | last started source address `[31:0]` |
+| `0x1e28` | `COPY_LAST_SRC_HI` | RO | last started source address `[63:32]` (zero-extended device address) |
+| `0x1e2c` | `COPY_LAST_DST_LO` | RO | last started destination address `[31:0]` |
+| `0x1e30` | `COPY_LAST_DST_HI` | RO | last started destination address `[63:32]` |
+| `0x1e34` | `COPY_LAST_PATTERN` | RO | last started FILL pattern word |
+| `0x1e38` | `COPY_LAST_MODE` | RO | last started FILL byte-mode bit |
+| `0x1e3c` | `COPY_LAST_FAULT` | RO | `[7:0]` most recent fault code, `[15:8]` opcode, `[19:16]` context, `[21:20]` access (0 none, 1 load/source, 2 store/destination) |
+| `0x1e40` | `COPY_LAST_FAULT_ADDR_LO` | RO | most recent COPY/FILL fault evidence address `[31:0]` |
+| `0x1e44` | `COPY_LAST_FAULT_ADDR_HI` | RO | most recent COPY/FILL fault evidence address `[63:32]` |
+| `0x1e48` | `COPY_LAST_CYCLES` | RO | CP-clock cycles of the last started COPY/FILL command (start to done/fault/abort) |
+| `0x1e4c` | `COPY_LAST_BYTES` | RO | bytes completed by the last started command |
+| `0x1e50` | `COPY_LAST_LINES_READ` | RO | source lines read by the last started command |
+| `0x1e54` | `COPY_LAST_LINES_WRITTEN` | RO | destination lines written by the last started command |
+| `0x1e58` | `COPY_RESERVED_0` | RO | zero |
+| `0x1e5c` | `COPY_RESERVED_1` | RO | zero |
+
+Started-command fields (`COPY_LAST_OP_CTX`/`SIZE`/`SRC`/`DST`/`PATTERN`/`MODE`
+and `COPY_LAST_BYTES`/`LINES_*`/`CYCLES`) update for the most recent command
+that entered execution, including one that later faults on CP-VM translation.
+Validation faults before the engine starts update `COPY_LAST_FAULT*`,
+`COPY_FAULTS` and the panic/fault bits of `COPY_STATUS` but do not increment
+`COPY_CMDS`. `COPY_LAST_FAULT*` retains the most recent fault after later
+successful commands; `COPY_STATUS` bits 1/2 report the latest started/faulted
+terminal outcome.
+
 ## 10. Build and verification
 
 ```sh
@@ -1589,9 +1778,11 @@ JOBS=2 tests/cp/run_ctx.sh      # multi-context G7 bench
 JOBS=2 tests/cp/run_preempt.sh  # G7.7 mid-grid preempt/restore bench
 JOBS=2 tests/cp/run_vm.sh       # A1a CP-side page-table translation bench
 JOBS=2 tests/cp/run_pkt.sh      # A1b packet-stream ring bench
+JOBS=2 tests/cp/run_copy.sh     # A5b bounded COPY/FILL engine bench
 python3 tests/run_preempt_sim.py --sim build/obj_dir/aurora_sim
 python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim  # A1a system test
 python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim  # A1b system test
+python3 tests/run_copy_sim.py --sim build/obj_dir/aurora_sim  # A5b COPY/FILL system test
 python3 tests/run_a1c_engine_sim.py --sim build/obj_dir/aurora_sim  # A1c engine/control test
 python3 tests/run_a2d_qpersist_sim.py --sim build/obj_dir/aurora_sim  # A2d persistence/CQ records
 
@@ -1687,6 +1878,27 @@ packet header fault on context 2 with evidence reads, in-place repair and
 packet counters and the 32-word vecadd outputs. It exits 77 without
 `AURORA_SIM` and is the `packet_ring_rtl` CTest row and `packet-rtl` in
 `tests/run_all_sim.sh`.
+
+`tests/cp/run_copy.sh` builds and runs `tests/cp/cp_copy_tb.cpp` (A5b). It
+covers physical legacy COPY/FILL word- and byte-pattern word-exact outputs,
+zero-length no-op, line-crossing offsets, fence-after/irq-on-complete
+retirement and `copyStats`, overlap rejection (`0x59`) with unchanged memory
+and `clearFault` recovery after descriptor repair, the validation matrix
+(`0x57`/`0x58`/`0x40`, unknown opcode preserved), packet COPY/FILL framing,
+and CP-VM translated cross-page COPY/FILL plus source/destination translation
+faults (`0x5a`/`0x5b`) with detailed walker/evidence checks. A passing run
+prints `CP copy test: 0 failure(s), ... cmds=... copied=... filled=...
+faults=...` and `PASS`.
+
+`tests/run_copy_sim.py` is the full-RTL A5b COPY/FILL system test (CTest
+`copy_ring_rtl`, `copy-rtl` in `tests/run_all_sim.sh`): it stages legacy,
+packet and Sv39-translated rings/descriptors through the host aperture,
+checks word-exact physical and CP-VM cross-page transfers against
+`tests/copy_engine.py`, exercises misaligned and overlap faults with evidence
+and descriptor repair/`clearFault` recovery, and reads the `COPY_*` MMIO
+window (`0x1e00..0x1e5f`). It exits 77 when the simulator is absent.
+`tests/test_copy_engine.py` is the host Python model test for descriptor
+layout/validation priority, line chunking and word-exact COPY/FILL effects.
 
 `tests/run_cpvm_sim.py` is the full RTL system test: it assembles `vecadd.s`,
 builds Sv39 trees and a translated ring/descriptor/TIMESTAMP in device
