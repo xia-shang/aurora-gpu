@@ -531,16 +531,18 @@ bool SimBackendImpl::validate_program(const Kernel& kernel,
                 break;
             }
             case aisa::CLS_TEX:
-                // G6.6f: the RTL TMU implements TEX, TXL, TLD and TEX.GRAD.
-                // Everything else in class 5 (bias/cube/query) still fails
+                // G6.6f/G6.6o: the RTL TMU implements TEX, TXL, TLD,
+                // TEX.GRAD and TEX.CUBE (implicit-LOD cube shadow compare).
+                // Everything else in class 5 (bias/query/reserved) still fails
                 // loudly.
                 if (in.op_base() != aisa::tex::TEX &&
                     in.op_base() != aisa::tex::TXL &&
                     in.op_base() != aisa::tex::TLD &&
-                    in.op_base() != aisa::tex::TEX_GRAD)
+                    in.op_base() != aisa::tex::TEX_GRAD &&
+                    in.op_base() != aisa::tex::TEX_CUBE)
                     return reject(i, "this class-5 texture op is not "
                                      "implemented by the RTL (TEX/TXL/TLD/"
-                                     "TEX.GRAD only)");
+                                     "TEX.GRAD/TEX.CUBE only)");
                 break;
             case aisa::CLS_MMA:
                 return reject(i, "an MMA instruction is not implemented by the "

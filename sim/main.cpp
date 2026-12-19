@@ -2118,9 +2118,9 @@ static bool run_mcu_test() {
          report("mcu-sched-fault-disable", st == 0 && v == 0u, v, st);
   all &= mcu_cmd(MCU_CMD_SCHED_RESET, 0u, &v, &st) && st == 0 &&
          mcu_cmd(MCU_CMD_SCHED_RESET, 1u, &v, &st) && st == 0;
-  // Bad ring: opcode 3 (reserved COPY) faults 0x40 BadCommand.
+  // Bad ring: unknown opcode 0xEE faults 0x40 BadCommand.
   stage_begin();
-  put_word(0x5600u, 3);
+  put_word(0x5600u, 0xEE);
   put_word(0x5604u, 0);
   put_word(0x5608u, 0);
   put_word(0x560cu, 0);
@@ -3283,7 +3283,7 @@ static bool run_mcu_a2d_test() {
 
   // Queue 3 (bad ring command) faults -> completion fault record 2.
   stage_begin();
-  put_word(DQ_RING_BAD + 0u, 3u);
+  put_word(DQ_RING_BAD + 0u, 0xEEu);
   put_word(DQ_RING_BAD + 4u, 0u);
   put_word(DQ_RING_BAD + 8u, 0u);
   put_word(DQ_RING_BAD + 12u, 0u);
