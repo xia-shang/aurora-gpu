@@ -277,13 +277,14 @@ class DrawEngine(c: AuroraConfig) extends Module {
   // depth-test-only pass must never advance it.
   io.rop.queryAddr := Mux(state === sEarlyZStart, 0.U, reqReg.queryAddr)
 
-  // The bounded early-Z pass is the depth-test-only 1x path. The DRAW
-  // descriptor carries a 3-bit Vulkan compare (0 LESS, 1 LEQUAL, 2 ALWAYS,
-  // 3 NEVER, 4 GREATER, 5 GEQUAL, 6 EQUAL, 7 NOTEQUAL). Early-Z is only
-  // correct for the monotone compares: an earlier fragment in the same draw
-  // can make a later EQUAL/NOTEQUAL fragment pass, so rejecting it before
-  // shading would change the image. NEVER would shade nothing. The CP DRAW
-  // path is always 1x with stencil disabled, so those bounds hold here.
+  // The bounded early-Z pass here is the CP DRAW path, which is always 1x
+  // with stencil disabled (the host/ICD ROP path supports 1x/4x/8x per-sample
+  // early-Z and Hi-Z). The DRAW descriptor carries a 3-bit Vulkan compare
+  // (0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER, 4 GREATER, 5 GEQUAL, 6 EQUAL,
+  // 7 NOTEQUAL). Early-Z is only correct for the monotone compares: an
+  // earlier fragment in the same draw can make a later EQUAL/NOTEQUAL
+  // fragment pass, so rejecting it before shading would change the image.
+  // NEVER would shade nothing; the host ROP rejects these loudly as well.
   val earlyZEligible: Bool = reqReg.ropDepthEnable &&
     reqReg.ropDepthFunc =/= 3.U &&
     reqReg.ropDepthFunc =/= 6.U &&

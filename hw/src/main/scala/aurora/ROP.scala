@@ -89,9 +89,11 @@ class RopConfig(c: AuroraConfig) extends Record {
   val clearColor0_1 = UInt(32.W)
   val clearColor0_2 = UInt(32.W)
   val clearColor0_3 = UInt(32.W)
-  // G6.3 early-Z (bounded, 1x, no stencil/clear): depth-test only, compact the
-  // surviving fragment records in place and report the pass count. No depth or
-  // colour is written, so the existing late-Z pass still owns all writes.
+  // G6.3/G6.3e early-Z (bounded 1x or 4x/8x MSAA, no clear/resolve): test
+  // only, compact the surviving fragment records (64-byte 1x records or
+  // 128-byte MSAA records) in place and report the survivor count. Per-sample
+  // stencil/depth decisions respect coverage, sample masks, bounds, bias and
+  // clamp; no depth or colour is written, so the late-Z pass owns all writes.
   val earlyZ = Bool()
   // Optional u32 word that receives the early-Z survivor count. Zero leaves it
   // unwritten (the engine reads the `passed` port instead).
@@ -108,11 +110,12 @@ class RopConfig(c: AuroraConfig) extends Record {
   val depthBoundsMin = UInt(32.W)
   val depthBoundsMax = UInt(32.W)
   val depthBias = SInt(32.W)
-  // Conservative multi-level Hi-Z for the 1x, no-stencil, no-clear early-Z
-  // path. When set, the early-Z job first builds an 8x8 tile min/max table
-  // plus 16x16 and 32x32 reductions from the current depth attachment and
-  // rejects whole tiles whose bound proves every fragment fails the monotone
-  // compare. Unsupported configurations fault (3).
+  // Conservative multi-level Hi-Z for the 1x or 4x/8x MSAA, no-stencil,
+  // no-clear early-Z path. When set, the early-Z job first builds an 8x8 tile
+  // min/max table over every stored sample plus 16x16 and 32x32 reductions
+  // from the current depth attachment and rejects whole fragments only when
+  // every covered, unmasked sample provably fails the monotone compare.
+  // Unsupported configurations fault (3).
   val hizEnable = Bool()
   // G6.9b: occlusion-query result counter (device address of a little-endian
   // u64). Zero disables accumulation. A non-zero, 8-byte-aligned address makes
@@ -296,44 +299,56 @@ class RopConfig(c: AuroraConfig) extends Record {
   * depth/colour. Non-RGBA8 MSAA colour targets and stencil with the
   * stencil-less D24 format are rejected as unsupported.
   *
-  * ## Early-Z (G6.3/G6.3c)
+  * ## Early-Z (G6.3/G6.3c/G6.3e)
   *
   * `earlyZ` selects a test-only pass over the existing fragment stream: every
   * fragment is tested against the enabled stencil compare (on D24S8/D32S8,
   * when the stencil attachment is invariant across the pass) and the depth
-  * attachment, but no colour, depth or stencil is written. Surviving fragment
-  * records are compacted in place in stream order (`fragBase + passed*64`),
-  * so the caller can launch the fragment shader over only `passed` records.
-  * When `countOut` is non-zero the survivor count is also written there as a
-  * u32 (4-byte strobe). The pass is restricted to `samples = 1`, no clear and
-  * no MSAA; those combinations fault with code 3. Stencil-aware early-Z
+  * attachment, but no colour, depth or stencil is written. At 1x the
+  * fragment's depth/word test runs once; at 4x/8x each covered sample in
+  * `sampleMask` is tested against its own per-sample depth and packed or
+  * separate per-sample stencil word, with per-sample bias/bounds clamping,
+  * and a fragment record survives when at least one covered sample passes
+  * (or when the record has no covered sample it is dropped). Surviving
+  * records are compacted in place in stream order (`fragBase + passed*64` at
+  * 1x, `fragBase + passed*128` with both 64-byte lines at 4x/8x), so the
+  * caller can launch the fragment shader over only `passed` records. When
+  * `countOut` is non-zero the survivor count is also written there as a u32
+  * (4-byte strobe). The pass is restricted to no clear and no resolve;
+  * those combinations fault with code 3. Stencil-aware early-Z (1x/4x/8x)
   * requires the stencil write mask to be zero or all three stencil operations
   * to be KEEP; mutating stencil state faults with code 3 rather than dropping
-  * writes. `zTested`, `zRejected`, `zShaded` and `zCycles` report the pass.
+  * writes. Non-monotone depth compares (NEVER/EQUAL/NOTEQUAL) also fault with
+  * code 3; alpha-to-coverage/alpha-to-one and derivative-line records stay
+  * on the late-Z path and fault if armed on the early-Z job. `zTested`,
+  * `zRejected`, `zShaded` and `zCycles` report the pass in fragment records.
   * The later normal ROP job remains the write-back owner, so results are
   * unchanged.
   *
-  * ## Conservative Hi-Z (G6.3b/G6.3c)
+  * ## Conservative Hi-Z (G6.3b/G6.3c/G6.3e)
   *
   * `hizEnable` extends the same early-Z job with a three-level conservative
   * min/max pyramid built from the current depth attachment before the first
   * fragment is examined: an 8x8 base table (up to 256 entries, 128x128) plus
   * 16x16 (up to 64 entries) and 32x32 (up to 16 entries) reductions computed
-  * by reducing the child level. The tables live only for the job, so they are
-  * rebuilt at every early-Z boundary and a depth-attachment change or an
-  * earlier draw's depth write can never leave a stale bound. Each fragment
-  * checks the coarsest level first (32x32, then 16x16, then 8x8); a whole
-  * tile is skipped only when the fragment's final (biased) depth proves that
-  * every depth in the tile fails the configured monotone compare:
+  * by reducing the child level. At 4x/8x each tile bound covers every sample
+  * word of every pixel in the tile (N*4 bytes per pixel layout), and a
+  * fragment is skipped only when every covered, unmasked sample's final
+  * (biased/bounded-domain) depth proves that every depth in the tile fails
+  * the configured monotone compare. The tables live only for the job, so
+  * they are rebuilt at every early-Z boundary and a depth-attachment change
+  * or an earlier draw's depth write can never leave a stale bound. Each
+  * fragment checks the coarsest level first (32x32, then 16x16, then 8x8):
   *
   *  - LESS: `src >= tileMax`; LEQUAL: `src > tileMax`;
   *  - GREATER: `src <= tileMin`; GEQUAL: `src < tileMin`.
   *
-  * Any other compare, stencil, clear/resolve, MSAA, a depth-writing job, or
-  * a base tile grid larger than the 256-entry (128x128) table faults with
+  * Any other compare, stencil, clear/resolve, a depth-writing job, or a
+  * base tile grid larger than the 256-entry (128x128) table faults with
   * code 3 rather than silently disabling Hi-Z. Uncertain tiles fall back to
-  * the exact per-fragment test. `zHzTiles`/`zHzTilesRejected` report the 8x8
-  * tiles built and distinct 8x8 tiles where fragments were skipped;
+  * the exact per-sample/per-fragment test. `zHzTiles`/`zHzTilesRejected`
+  * report the 8x8 tiles built and distinct 8x8 tiles where fragments were
+  * skipped;
   * `zHzL1Tiles`/`zHzL1TilesRejected` and `zHzL2Tiles`/`zHzL2TilesRejected`
   * report the 16x16 and 32x32 levels; `zHzLevels` is 3 when the pyramid was
   * built. `zHzFragsSkipped` and `zHzCycles` cover the whole build/lookup;
@@ -433,7 +448,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   // More than 22 states no longer fit Scala's pattern arity, so index the
   // Enum explicitly (the same style PrimitiveAssembler uses).
-  private val stEnc = Enum(56)
+  private val stEnc = Enum(58)
   val sIdle = stEnc(0)
   val sFragReq = stEnc(1)
   val sFragWait = stEnc(2)
@@ -489,6 +504,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sHzL2Req = stEnc(52)
   val sHzL2Wait = stEnc(53)
   val sHzL2Acc = stEnc(54)
+  val sEzSideWr = stEnc(55)
+  val sEzSideWrWait = stEnc(56)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -637,7 +654,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val fragColor2 = RegInit(0.U(32.W))   // MRT target 2 from word 10
   val fragColor3 = RegInit(0.U(32.W))   // MRT target 3 from word 11
   val fragColor64 = RegInit(0.U(64.W))  // shaded RGBA16 from words 7/8
-  val fragLine = RegInit(0.U(c.dataBits.W)) // full record for early-Z compaction
+  val fragLine = RegInit(0.U(c.dataBits.W)) // line 0 for early-Z compaction
+  val fragSideLine = RegInit(0.U(c.dataBits.W)) // MSAA line 1 for early-Z compaction
   val fragPass = RegInit(false.B)
   // G6.5: coverage and per-sample depth from the MSAA side record.
   val fragCoverage = RegInit(0.U(8.W))
@@ -1005,6 +1023,38 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   def depthBoundsPass(src: UInt): Bool =
     !depthBoundsEnable || ((src >= depthBoundsMin) && (src <= depthBoundsMax))
 
+  // MSAA sample-word helpers shared by the per-sample early-Z test and the
+  // Hi-Z pyramid builder. The depth attachment for N samples/pixel is laid
+  // out as N*4 bytes per pixel (16 B at 4x, 32 B at 8x), so the pixel base
+  // advances by that stride and every sample word follows contiguously.
+  def depthWordValue(w: UInt): UInt =
+    Mux(depthFormat === 2.U, w, w(23, 0).pad(32))
+
+  def hzPixelAddr(linPix: UInt): UInt = {
+    val off = Mux(msaa8, linPix << 5,
+                  Mux(msaa4, linPix << 4, linPix << 2))
+    depthBase + off.pad(c.addrBits)
+  }
+
+  val hzSamples: UInt = Mux(msaa8, 8.U, Mux(msaa4, 4.U, 1.U))
+
+  /** Min/max over the active sample words of one pixel line. */
+  def hzPixelBounds(line: UInt, addr: UInt): (UInt, UInt) = {
+    val baseW = addr(5, 2)
+    def sDepth(s: Int): UInt =
+      depthWordValue(readWord(line, (baseW + s.U)(3, 0)))
+    val d0 = sDepth(0)
+    val lo = (1 until 8).foldLeft(d0) { (acc, s) =>
+      val d = sDepth(s)
+      Mux(s.U < hzSamples && d < acc, d, acc)
+    }
+    val hi = (1 until 8).foldLeft(d0) { (acc, s) =>
+      val d = sDepth(s)
+      Mux(s.U < hzSamples && d > acc, d, acc)
+    }
+    (lo, hi)
+  }
+
   // ---------------------------------------------------------- configuration
   val isClear = io.cfg.clearMask.orR
   def colorAlignBadOf(base: UInt, fmt: UInt): Bool =
@@ -1104,7 +1154,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val cfgHzTiles2Y = (cfgHzTiles1Y + 1.U) >> 1
   val cfgHzTile2Count = cfgHzTiles2X.pad(32) * cfgHzTiles2Y.pad(32)
   val hzCfgOk = io.cfg.earlyZ && io.cfg.depthEnable &&
-    !io.cfg.depthWrite && io.cfg.samples === 1.U &&
+    !io.cfg.depthWrite &&
     !io.cfg.stencilEnable && !io.cfg.clearMask.orR &&
     !io.cfg.resolveEnable &&
     io.cfg.depthFunc =/= 3.U && io.cfg.depthFunc =/= 6.U &&
@@ -1143,9 +1193,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     // is invariant across the pass (no effective stencil write); mutating
     // stencil ops are rejected loudly rather than dropping their writes.
     (io.cfg.earlyZ &&
-      (io.cfg.samples =/= 1.U ||
-       (io.cfg.stencilEnable && !stencilNoWrite) ||
-       io.cfg.clearMask.orR || io.cfg.resolveEnable)) ||
+      ((io.cfg.stencilEnable && !stencilNoWrite) ||
+       io.cfg.clearMask.orR || io.cfg.resolveEnable ||
+       cfgDepthResolve || cfgStencilResolve ||
+       (io.cfg.depthEnable &&
+        (io.cfg.depthFunc === 3.U || io.cfg.depthFunc === 6.U ||
+         io.cfg.depthFunc === 7.U)))) ||
     // G6.3b Hi-Z is only defined for the depth-test-only monotone path; every
     // other combination is a loud fault, never a silent fallback.
     (io.cfg.hizEnable && !hzCfgOk) ||
@@ -1309,6 +1362,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           zCycles := 0.U
         }
         fragLine := 0.U
+        fragSideLine := 0.U
         resolvePix := 0.U
         fragCoverage := 0.U
         samplePass := 0.U
@@ -1450,9 +1504,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         val line = io.mem.resp.bits.data
+        fragSideLine := line
         fragCoverage := wordOf(line, 0)(7, 0)
         for (s <- 0 until 8) { fragSampleDepth(s) := wordOf(line, s + 1) }
-        state := sFragCheck
+        state := Mux(hzActive, sHzLookup, sFragCheck)
       }
     }
 
@@ -1551,9 +1606,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         // Test-only pass: reject fragments that fail either the stencil or
         // depth test against the invariant attachments. No colour/depth/
         // stencil write happens here; the later normal ROP job re-tests and
-        // writes the survivors, so results are unchanged.
-        fragPass := pass
-        state := Mux(pass, sEzWr, sNext)
+        // writes the survivors, so results are unchanged. At 4x/8x a
+        // fragment survives when at least one covered, unmasked sample
+        // passes its own stencil/depth/bounds test.
+        val ezPass = Mux(msaa, anyPass, pass)
+        fragPass := ezPass
+        state := Mux(ezPass, sEzWr, sNext)
       }.elsewhen(msaa) {
         samplePass := samplePassBits
         for (s <- 0 until 8) { sampleStencilNew(s) := sampleStencilMergedW(s) }
@@ -1648,13 +1706,35 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     is(sEzWr) {
       io.mem.req.valid := true.B
       io.mem.req.bits.write := true.B
-      io.mem.req.bits.addr := fragBase + (passed << 6)
+      io.mem.req.bits.addr := fragBase +
+        Mux(msaa, (passed << 7), (passed << 6))
       io.mem.req.bits.data := fragLine
       io.mem.req.bits.strb := Fill(64, 1.U)
       when(io.mem.req.ready) { state := sEzWrWait }
     }
 
     is(sEzWrWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        when(msaa) { state := sEzSideWr }.otherwise {
+          passed := passed + 1.U
+          state := sNext
+        }
+      }
+    }
+
+    // MSAA records are two 64-byte lines; compact the side line (coverage and
+    // per-sample depths) at the same destination index right after line 0.
+    is(sEzSideWr) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := fragBase + (passed << 7) + 64.U
+      io.mem.req.bits.data := fragSideLine
+      io.mem.req.bits.strb := Fill(64, 1.U)
+      when(io.mem.req.ready) { state := sEzSideWrWait }
+    }
+
+    is(sEzSideWrWait) {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         passed := passed + 1.U
@@ -1704,7 +1784,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val px = ((tileX << 3) + hzPix(2, 0))(15, 0)
       val py = ((tileY << 3) + hzPix(6, 3))(15, 0)
       val valid = (px < width) && (py < height)
-      val addr = depthBase + ((py * width.pad(32) + px.pad(32)) << 2)
+      val lin = (py * width.pad(32) + px.pad(32))(31, 0)
+      val addr = hzPixelAddr(lin)
       val lineAddr = alignDown64(addr)
       val lastPix = hzPix === 63.U
       when(!valid) {
@@ -1719,10 +1800,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           state := sHzBuildPix
         }
       }.elsewhen(hzHaveLine && (lineAddr === hzLineAddr)) {
-        val w = readWord(hzLine, addr(5, 2))
-        val d = Mux(depthFormat === 2.U, w, w(23, 0).pad(32))
-        val lo = Mux(hzPix === 0.U, d, Mux(d < hzMin, d, hzMin))
-        val hi = Mux(hzPix === 0.U, d, Mux(d > hzMax, d, hzMax))
+        val (pLo, pHi) = hzPixelBounds(hzLine, addr)
+        val lo = Mux(hzPix === 0.U, pLo, Mux(pLo < hzMin, pLo, hzMin))
+        val hi = Mux(hzPix === 0.U, pHi, Mux(pHi > hzMax, pHi, hzMax))
         hzMin := lo
         hzMax := hi
         when(lastPix) {
@@ -1753,11 +1833,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         val tileY = hzTile / hzTilesX.pad(32)
         val px = ((tileX << 3) + hzPix(2, 0))(15, 0)
         val py = ((tileY << 3) + hzPix(6, 3))(15, 0)
-        val addr = depthBase + ((py * width.pad(32) + px.pad(32)) << 2)
-        val w = readWord(line, addr(5, 2))
-        val d = Mux(depthFormat === 2.U, w, w(23, 0).pad(32))
-        val lo = Mux(hzPix === 0.U, d, Mux(d < hzMin, d, hzMin))
-        val hi = Mux(hzPix === 0.U, d, Mux(d > hzMax, d, hzMax))
+        val lin = (py * width.pad(32) + px.pad(32))(31, 0)
+        val addr = hzPixelAddr(lin)
+        val (pLo, pHi) = hzPixelBounds(line, addr)
+        val lo = Mux(hzPix === 0.U, pLo, Mux(pLo < hzMin, pLo, hzMin))
+        val hi = Mux(hzPix === 0.U, pHi, Mux(pHi > hzMax, pHi, hzMax))
         hzMin := lo
         hzMax := hi
         when(hzPix === 63.U) {
@@ -1876,23 +1956,34 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     }
 
     is(sHzCheck) {
-      val src = finalDepth(fragDepth)
+      val maskCovHz = fragCoverageEff & sampleMask
       // Monotone compares only (EQUAL/NOTEQUAL/NEVER are rejected up front).
       // LESS/LEQUAL reject when the source is at/above the tile maximum;
-      // GREATER/GEQUAL reject when it is at/below the tile minimum.
-      def rejOf(entry: UInt): Bool = {
+      // GREATER/GEQUAL reject when it is at/below the tile minimum. At 4x/8x
+      // the tile can reject a fragment only when EVERY covered, unmasked
+      // sample provably fails against the tile bound; one possibly-visible
+      // sample keeps the fragment for the exact per-sample test.
+      def rejEntry(entry: UInt): Bool = {
         val tMax = entry(63, 32)
         val tMin = entry(31, 0)
-        MuxLookup(depthFunc, false.B)(Seq(
-          0.U -> (src >= tMax),
-          1.U -> (src > tMax),
-          4.U -> (src <= tMin),
-          5.U -> (src < tMin)
-        ))
+        def rejSrc(srcV: UInt): Bool =
+          MuxLookup(depthFunc, false.B)(Seq(
+            0.U -> (srcV >= tMax),
+            1.U -> (srcV > tMax),
+            4.U -> (srcV <= tMin),
+            5.U -> (srcV < tMin)
+          ))
+        val rej1x = rejSrc(finalDepth(fragDepth))
+        val sampleRej = (0 until 8).map { s =>
+          val active = s.U < sampleCount && maskCovHz(s)
+          val r = rejSrc(finalDepth(fragSampleDepth(s)))
+          !active || r
+        }.reduce(_ && _)
+        Mux(msaa, sampleRej, rej1x)
       }
-      val rej2 = rejOf(hz2ReadData)
-      val rej1 = rejOf(hz1ReadData)
-      val rej0 = rejOf(hzReadData)
+      val rej2 = rejEntry(hz2ReadData)
+      val rej1 = rejEntry(hz1ReadData)
+      val rej0 = rejEntry(hzReadData)
       val hit2 = hzActive && rej2
       val hit1 = hzActive && !rej2 && rej1
       val hit0 = hzActive && !rej2 && !rej1 && rej0
@@ -1901,6 +1992,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val l1Already = hzL1RejectedMask(hzL1Tile)
       val l2Already = hzL2RejectedMask(hzL2Tile)
       when(fragX >= width.pad(32) || fragY >= height.pad(32)) {
+        state := sFragCheck
+      }.elsewhen(msaa && maskCovHz.orR === false.B) {
+        // No covered sample survives the pipeline mask: the exact path skips
+        // the record without charging a tile rejection.
         state := sFragCheck
       }.elsewhen(reject) {
         zHzFragsSkipped := zHzFragsSkipped + 1.U

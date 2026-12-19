@@ -992,6 +992,11 @@ set_tests_properties(earlyz_stencil_host PROPERTIES
 add_test(NAME hiz_multi_host COMMAND test_graphics)
 set_tests_properties(hiz_multi_host PROPERTIES
   ENVIRONMENT "AURORA_VK_GRAPHICS_SIZE=16;AURORA_VK_HIZ_MULTI=both")
+# G6.3e: 4x/8x MSAA per-sample early-Z, stencil-aware compare, depth
+# bounds/bias/clamp and multi-level Hi-Z on the host reference backend.
+add_test(NAME earlyz_msaa_host COMMAND test_graphics)
+set_tests_properties(earlyz_msaa_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_GRAPHICS_SIZE=16;AURORA_VK_EARLYZ_MSAA=1")
 
 # G6.9: four colour attachments, per-target blend/mask, per-attachment
 # clear/load and the bounded negative matrix on the host reference backend.
@@ -1808,6 +1813,16 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME msaa_rtl
     COMMAND Python3::Interpreter
             "${AURORA_ROOT}/tests/graphics/run_msaa.py")
+  # G6.3e: bounded raw 4x/8x MSAA per-sample early-Z, stencil-aware compare,
+  # depth bounds/bias and multi-level Hi-Z jobs through the host ROP window.
+  add_test(NAME earlyz_msaa_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/graphics/run_msaa.py"
+            --only-earlyz-raw --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(earlyz_msaa_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   add_test(NAME msaa_pipeline_rtl
     COMMAND Python3::Interpreter
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"

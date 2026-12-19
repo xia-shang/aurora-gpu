@@ -798,6 +798,23 @@ destination sample words, depth/stencil arrays and resolve outputs are
 unchanged in layout. Unwritten samples therefore keep their clear/load value,
 and the exact per-field resolve averages the resulting N samples as before.
 
+**Per-sample MSAA early-Z and Hi-Z (G6.3e).** Early-Z never moves or reformats
+the sample arrays either. At 4×/8× the test-only early-Z job reads each
+covered sample's depth word from the interleaved D24/D24S8/D32 arrays and,
+when stencil is enabled on D24S8/D32S8, its per-sample stencil byte (packed in
+the depth word's top byte or the separate N-byte-per-pixel stencil array).
+Coverage is the fragment side-record mask intersected with the pipeline
+sample mask; inclusive depth bounds, constant bias and clamped final depth
+apply per sample. A fragment survives only if at least one covered sample
+passes its own stencil/depth/bounds test; survivors compact both 64-byte
+lines of the 128-byte record in place. The multi-level 8×8/16×16/32×32 Hi-Z
+pyramid bounds every stored sample of every pixel in a tile, and a tile can
+reject a fragment only when every covered, unmasked sample provably fails
+the monotone compare. The pass writes no colour, depth or stencil, leaves
+the later normal ROP as the sole writer, and faults code 3 on clear/resolve,
+non-monotone compares, mutating stencil state, stencil with Hi-Z, alpha
+flags, or incomplete coverage/unsupported configuration.
+
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.
 - Global 1/2/4/8/16-byte accesses must be naturally aligned. The emulator

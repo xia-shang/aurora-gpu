@@ -842,8 +842,8 @@ struct RopJob {
     // G6.3b depth state. Bounds are raw attachment values and inclusive; the
     // bias is a signed integer offset in depth-storage units applied once
     // before the test/write. `hiz_enable` is only valid with `early_z` on the
-    // 1x, no-stencil, no-clear, monotone-less-than path (multi-level pyramid
-    // 8x8/16x16/32x32).
+    // 1x/4x/8x, no-stencil, no-clear, monotone path (multi-level pyramid
+    // 8x8/16x16/32x32 over every stored sample).
     bool depth_bounds_enable = false;
     uint32_t depth_bounds_min = 0;
     uint32_t depth_bounds_max = 0xFFFFFFFFu;

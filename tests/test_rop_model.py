@@ -474,11 +474,19 @@ def unsupported_config(cfg: RopConfig) -> bool:
             return True
     if cfg.early_z and getattr(cfg, "query_addr", 0):
         return True
+    if cfg.early_z and (getattr(cfg, "resolve_enable", False) or
+                        getattr(cfg, "resolve_depth_mode", 0) != 0 or
+                        getattr(cfg, "resolve_stencil_mode", 0) != 0):
+        return True
+    if cfg.early_z and cfg.depth_enable and cfg.depth_func in (
+            DEPTH_NEVER, DEPTH_EQUAL, DEPTH_NOTEQUAL):
+        return True
     if cfg.hiz_enable:
         tiles_x = (cfg.width + 7) // 8
         tiles_y = (cfg.height + 7) // 8
+        samples = getattr(cfg, "samples", 1)
         hiz_ok = (cfg.early_z and cfg.depth_enable and not cfg.depth_write and
-                  getattr(cfg, "samples", 1) == 1 and not cfg.stencil_enable and
+                  samples in (1, 4, 8) and not cfg.stencil_enable and
                   not cfg.clear_mask and not getattr(cfg, "resolve_enable", False) and
                   cfg.depth_func not in (DEPTH_NEVER, DEPTH_EQUAL,
                                          DEPTH_NOTEQUAL) and
@@ -505,8 +513,6 @@ def unsupported_config(cfg: RopConfig) -> bool:
     if s_mode == RESOLVE_AVERAGE:
         return True
     if s_mode and cfg.depth_format == DEPTH_D24:
-        return True
-    if cfg.early_z and samples != 1:
         return True
     return False
 
@@ -536,9 +542,14 @@ def depth_test_passes(cfg: RopConfig, src: int, dst: int) -> bool:
 
 
 def _hiz_tiles(cfg: RopConfig, mem: bytearray) -> tuple[list[int], list[int], int, int]:
-    """Build the 8x8 tile min/max table and return (mins, maxs, tx, ty)."""
+    """Build the 8x8 tile min/max table and return (mins, maxs, tx, ty).
+
+    At 4x/8x the bound covers every sample word of every pixel in the tile,
+    so a tile reject proves all covered samples of a fragment fail.
+    """
     tx = (cfg.width + 7) // 8
     ty = (cfg.height + 7) // 8
+    samples = cfg.samples if getattr(cfg, "samples", 1) >= 4 else 1
     mins: list[int] = []
     maxs: list[int] = []
     for tyi in range(ty):
@@ -547,9 +558,12 @@ def _hiz_tiles(cfg: RopConfig, mem: bytearray) -> tuple[list[int], list[int], in
             hi = None
             for y in range(tyi * 8, min(tyi * 8 + 8, cfg.height)):
                 for x in range(txi * 8, min(txi * 8 + 8, cfg.width)):
-                    d = _read_depth(mem, cfg, y * cfg.width + x)
-                    lo = d if lo is None or d < lo else lo
-                    hi = d if hi is None or d > hi else hi
+                    pixel = y * cfg.width + x
+                    for s in range(samples):
+                        d = (get_sample_depth(mem, cfg, pixel, s)
+                             if samples >= 4 else _read_depth(mem, cfg, pixel))
+                        lo = d if lo is None or d < lo else lo
+                        hi = d if hi is None or d > hi else hi
             mins.append(0 if lo is None else lo)
             maxs.append(0 if hi is None else hi)
     return mins, maxs, tx, ty
@@ -748,6 +762,23 @@ def _put_u64(mem: bytearray, addr: int, value: int) -> None:
 def write_fragments(mem: bytearray, frag_base: int, fragments: list[Fragment]) -> None:
     for i, frag in enumerate(fragments):
         mem[frag_base + i * FRAG_STRIDE:frag_base + (i + 1) * FRAG_STRIDE] = frag.record()
+
+
+def write_msaa_fragments(mem: bytearray, frag_base: int,
+                         fragments: list[Fragment], samples: int) -> None:
+    for i, frag in enumerate(fragments):
+        mem[frag_base + i * 128:frag_base + (i + 1) * 128] = \
+            frag.msaa_record(samples)
+
+
+def put_sample_depth(mem: bytearray, cfg: RopConfig, pixel: int,
+                     sample: int, value: int) -> None:
+    addr = sample_word_addr(cfg, pixel, sample)
+    if cfg.depth_format == DEPTH_D32:
+        _put_u32(mem, addr, value)
+    else:
+        word = _get_u32(mem, addr)
+        _put_u32(mem, addr, (word & 0xFF000000) | (value & 0xFFFFFF))
 
 
 def get_pixel_color(mem: bytearray, cfg: RopConfig, x: int, y: int) -> int:
@@ -1106,9 +1137,6 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
         cleared, lines = _apply_clear(mem, cfg)
         return RopResult(0, FAULT_NONE, cleared, lines)
 
-    if getattr(cfg, "samples", 1) >= 4:
-        return _run_rop_msaa(mem, cfg)
-
     depth_max = _depth_max(cfg)
     passed = 0
 
@@ -1143,12 +1171,15 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
                 hz_l2_tiles_rejected=len(hz_l2_rejected),
                 hz_levels=3)
 
+        samples = cfg.samples if getattr(cfg, "samples", 1) >= 4 else 1
+        stride = 128 if samples >= 4 else FRAG_STRIDE
+        coverage_limit = (1 << samples) - 1
         for i in range(cfg.frag_count):
-            record = mem[cfg.frag_base + i * FRAG_STRIDE:
-                         cfg.frag_base + (i + 1) * FRAG_STRIDE]
-            if len(record) < FRAG_STRIDE:
+            base = cfg.frag_base + i * stride
+            record = mem[base:base + stride]
+            if len(record) < stride:
                 raise ValueError("fragment buffer truncated")
-            frag = fragment_from_record(record)
+            frag = fragment_from_record(record[:FRAG_STRIDE])
             if frag.x >= cfg.width or frag.y >= cfg.height:
                 return RopResult(passed, FAULT_OUT_OF_RANGE,
                                  z_tested=cfg.frag_count,
@@ -1156,6 +1187,16 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
                                  z_shaded=passed,
                                  **hiz_counts())
             pixel = frag.y * cfg.width + frag.x
+            covered: list[int] = []
+            if samples >= 4:
+                coverage = (_get_u32(mem, base + FRAG_STRIDE) &
+                            cfg.sample_mask & coverage_limit)
+                if coverage == 0:
+                    # No covered sample can pass; the exact MSAA path skips
+                    # the record without a tile rejection.
+                    continue
+                covered = [s for s in range(samples)
+                           if (coverage >> s) & 1]
             hz_hit = False
             if cfg.hiz_enable:
                 bx = frag.x // 8
@@ -1165,13 +1206,21 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
                 ti1 = l1y * tx1 + l1x
                 l2x, l2y = l1x >> 1, l1y >> 1
                 ti2 = l2y * tx2 + l2x
-                src = final_depth_value(cfg, frag.depth)
-                hit2 = _hiz_reject(cfg.depth_func, src,
-                                   mins2[ti2], maxs2[ti2])
-                hit1 = (not hit2) and _hiz_reject(
-                    cfg.depth_func, src, mins1[ti1], maxs1[ti1])
-                hit0 = (not hit2 and not hit1) and _hiz_reject(
-                    cfg.depth_func, src, mins[ti], maxs[ti])
+                if samples >= 4:
+                    srcs = [final_depth_value(
+                        cfg, _get_u32(mem, base + 4 * (17 + s)))
+                        for s in covered]
+                else:
+                    srcs = [final_depth_value(cfg, frag.depth)]
+
+                def all_reject(lo: int, hi: int) -> bool:
+                    return all(_hiz_reject(cfg.depth_func, src, lo, hi)
+                               for src in srcs)
+
+                hit2 = all_reject(mins2[ti2], maxs2[ti2])
+                hit1 = (not hit2) and all_reject(mins1[ti1], maxs1[ti1])
+                hit0 = ((not hit2 and not hit1) and
+                        all_reject(mins[ti], maxs[ti]))
                 hz_hit = hit2 or hit1 or hit0
                 if hz_hit:
                     hz_skipped += 1
@@ -1182,26 +1231,51 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
                         hz_l1_rejected.add(ti1)
             if hz_hit:
                 continue
-            stencil_ok = True
-            if cfg.stencil_enable:
-                stencil_val = get_pixel_stencil(mem, cfg, frag.x, frag.y)
-                stencil_ok = stencil_passes(
-                    cfg.stencil_func, cfg.stencil_ref & cfg.stencil_read_mask,
-                    stencil_val & cfg.stencil_read_mask)
-            depth_ok = True
-            if cfg.depth_enable:
-                dst_depth = _read_depth(mem, cfg, pixel)
-                depth_ok = depth_test_passes(cfg, frag.depth, dst_depth)
-            if not (stencil_ok and depth_ok):
-                continue
-            dst = cfg.frag_base + passed * FRAG_STRIDE
-            mem[dst:dst + FRAG_STRIDE] = record
+            if samples >= 4:
+                frag_passed = False
+                for s in covered:
+                    stencil_ok = True
+                    if cfg.stencil_enable:
+                        sv = get_sample_stencil(mem, cfg, pixel, s)
+                        stencil_ok = stencil_passes(
+                            cfg.stencil_func,
+                            cfg.stencil_ref & cfg.stencil_read_mask,
+                            sv & cfg.stencil_read_mask)
+                    depth_ok = True
+                    if cfg.depth_enable:
+                        sd = _get_u32(mem, base + 4 * (17 + s))
+                        dst_depth = get_sample_depth(mem, cfg, pixel, s)
+                        depth_ok = depth_test_passes(cfg, sd, dst_depth)
+                    if stencil_ok and depth_ok:
+                        frag_passed = True
+                        break
+                if not frag_passed:
+                    continue
+            else:
+                stencil_ok = True
+                if cfg.stencil_enable:
+                    stencil_val = get_pixel_stencil(mem, cfg, frag.x, frag.y)
+                    stencil_ok = stencil_passes(
+                        cfg.stencil_func,
+                        cfg.stencil_ref & cfg.stencil_read_mask,
+                        stencil_val & cfg.stencil_read_mask)
+                depth_ok = True
+                if cfg.depth_enable:
+                    dst_depth = _read_depth(mem, cfg, pixel)
+                    depth_ok = depth_test_passes(cfg, frag.depth, dst_depth)
+                if not (stencil_ok and depth_ok):
+                    continue
+            dst = cfg.frag_base + passed * stride
+            mem[dst:dst + stride] = record
             passed += 1
         if cfg.count_out:
             _put_u32(mem, cfg.count_out, passed)
         return RopResult(passed, FAULT_NONE, z_tested=cfg.frag_count,
                          z_rejected=cfg.frag_count - passed, z_shaded=passed,
                          **hiz_counts())
+
+    if getattr(cfg, "samples", 1) >= 4:
+        return _run_rop_msaa(mem, cfg)
 
     for i in range(cfg.frag_count):
         record = mem[cfg.frag_base + i * FRAG_STRIDE:
@@ -2933,6 +3007,388 @@ class TestAlphaToCoverage(unittest.TestCase):
         cfg = _cfg(samples=4, sample_mask=0xF, early_z=True,
                    alpha_to_one=True, **base)
         self.assertEqual(run_rop(_mem(0x8000), cfg).fault, FAULT_UNSUPPORTED)
+
+class TestMsaaEarlyZHiZ(unittest.TestCase):
+    BASE = dict(width=8, height=4, color_base=0x4000,
+                depth_base=0x8000, stencil_base=0xA000,
+                frag_base=0x0000, sample_mask=0xFF,
+                depth_format=DEPTH_D24, color_format=COLOR_RGBA8,
+                write_mask=0xF, depth_enable=True, depth_write=False,
+                depth_func=DEPTH_LESS)
+
+    def _cfg_for(self, samples: int, depth_format: int = DEPTH_D24,
+                 **kw) -> RopConfig:
+        args = dict(self.BASE)
+        args.update(width=8, height=4, color_base=0x4000,
+                    depth_base=0x8000, stencil_base=0xA000,
+                    frag_base=0x0000, sample_mask=(1 << samples) - 1,
+                    samples=samples, depth_format=depth_format)
+        args.update(kw)
+        return _cfg(**args)
+
+    def _seed_sample_depths(self, mem: bytearray, cfg: RopConfig,
+                            depths: list[list[int]]) -> None:
+        """depths[x + y*width][sample] for the active sample count."""
+        for p, vals in enumerate(depths):
+            for s, v in enumerate(vals):
+                put_sample_depth(mem, cfg, p, s, v)
+
+    def test_msaa_early_z_per_sample_and_compaction(self) -> None:
+        for samples in (4, 8):
+            with self.subTest(samples=samples):
+                cfg = self._cfg_for(samples, early_z=True, depth_write=False,
+                                   frag_count=4, count_out=0xE000)
+                # Pixel 0 (seed depths 100,200,300,400,...) and pixel 1
+                # (500 everywhere). The fragment stream mixes:
+                #   f0: all samples covered, sample 0 passes -> survives
+                #   f1: only sample 1 covered, fails -> rejects even though
+                #       uncovered sample 0 would have passed
+                #   f2: all covered samples fail -> rejects
+                #   f3: pixel 1 sample 0 passes -> survives
+                seed = [100 * (s + 1) for s in range(samples)]
+                f0 = Fragment(0, 0, depth=999, color=rgba(1, 2, 3, 4),
+                              coverage=(1 << samples) - 1,
+                              sample_depths=tuple([50] + seed[1:]))
+                f1 = Fragment(0, 0, depth=999, color=rgba(5, 6, 7, 8),
+                              coverage=0x2,
+                              sample_depths=tuple([50] + seed[1:]))
+                f2 = Fragment(0, 0, depth=999, color=rgba(9, 10, 11, 12),
+                              coverage=(1 << samples) - 1,
+                              sample_depths=tuple(seed))
+                f3 = Fragment(1, 0, depth=999, color=rgba(13, 14, 15, 16),
+                              coverage=(1 << samples) - 1,
+                              sample_depths=tuple([10] * samples))
+                frags = [f0, f1, f2, f3]
+                base_mem = _mem(0x10000)
+                self._seed_sample_depths(base_mem, cfg,
+                                         [seed, [500] * samples])
+                before = bytes(base_mem[0x4000:0xE000])
+                mem = bytearray(base_mem)
+                write_msaa_fragments(mem, 0, frags, samples)
+                res = run_rop(mem, cfg)
+                self.assertEqual(res.fault, FAULT_NONE)
+                self.assertEqual((res.z_tested, res.z_rejected, res.z_shaded),
+                                 (4, 2, 2))
+                self.assertEqual(res.passed, 2)
+                self.assertEqual(_get_u32(mem, 0xE000), 2)
+                # Compacted records keep both 64-byte lines in order.
+                self.assertEqual(bytes(mem[0:128]), frags[0].msaa_record(samples))
+                self.assertEqual(bytes(mem[128:256]), frags[3].msaa_record(samples))
+                # Test-only pass never writes colour/depth/stencil.
+                self.assertEqual(bytes(mem[0x4000:0xE000]), before)
+
+                # Late normal ROP over the compacted stream equals direct.
+                direct = bytearray(base_mem)
+                staged = bytearray(mem)
+                cfg_late = self._cfg_for(samples, depth_write=True,
+                                          frag_count=2)
+                direct_cfg = self._cfg_for(samples, depth_write=True,
+                                           frag_count=4)
+                write_msaa_fragments(direct, 0, frags, samples)
+                self.assertEqual(run_rop(direct, direct_cfg).fault, FAULT_NONE)
+                self.assertEqual(run_rop(staged, cfg_late).fault, FAULT_NONE)
+                self.assertEqual(bytes(staged[0x4000:0xE000]),
+                                 bytes(direct[0x4000:0xE000]))
+
+                # Pipeline sample mask intersects the record coverage.
+                cfg_mask = self._cfg_for(samples, early_z=True, frag_count=3,
+                                         sample_mask=0x1, count_out=0xE000)
+                fmem = _mem(0x10000)
+                self._seed_sample_depths(fmem, cfg_mask,
+                                         [seed, [500] * samples])
+                masked = [
+                    Fragment(0, 0, depth=999, coverage=0x2,
+                             sample_depths=tuple([10] * samples)),
+                    Fragment(0, 0, depth=999, coverage=0x1,
+                             sample_depths=tuple([10] * samples)),
+                    Fragment(1, 0, depth=999, coverage=0x2,
+                             sample_depths=tuple([10] * samples)),
+                ]
+                write_msaa_fragments(fmem, 0, masked, samples)
+                res = run_rop(fmem, cfg_mask)
+                self.assertEqual(res.fault, FAULT_NONE)
+                self.assertEqual((res.z_tested, res.z_rejected, res.z_shaded),
+                                 (3, 2, 1))
+                self.assertEqual(bytes(fmem[0:128]), masked[1].msaa_record(samples))
+
+    def test_msaa_early_z_stencil_aware(self) -> None:
+        for fmt in (DEPTH_D24S8, DEPTH_D32):
+            for samples in (4, 8):
+                with self.subTest(fmt=fmt, samples=samples):
+                    cfg = self._cfg_for(
+                        samples, depth_format=fmt, early_z=True,
+                        depth_write=False, frag_count=3,
+                        stencil_enable=True,
+                        stencil_func=STENCIL_EQUAL, stencil_ref=0x02,
+                        stencil_read_mask=0xFF, stencil_write_mask=0x00,
+                        stencil_sfail=STENCIL_REPLACE,
+                        stencil_zfail=STENCIL_INVERT,
+                        stencil_zpass=STENCIL_ZERO, count_out=0xE000)
+                    mem = _mem(0x10000)
+                    # Pixel 0: stencil 0x01/0x02/0x03/0x04..., depth 200.
+                    # Pixel 1: stencil 0x12 everywhere, depth 200.
+                    for p in range(2):
+                        for s in range(samples):
+                            put_sample_depth(mem, cfg, p, s, 200)
+                            sv = (0x10 + s) if p == 1 else (0x01 + s)
+                            if fmt == DEPTH_D24S8:
+                                addr = sample_word_addr(cfg, p, s)
+                                word = _get_u32(mem, addr)
+                                _put_u32(mem, addr,
+                                         (word & 0xFFFFFF) | ((sv & 0xFF) << 24))
+                            else:
+                                mem[cfg.stencil_base + p * samples + s] = sv
+                    before = bytes(mem[0x4000:0xE000])
+                    frags = [
+                        # pixel 0: sample 1 passes stencil 0x02, depth 50<200
+                        Fragment(0, 0, depth=50, coverage=0xF,
+                                 sample_depths=(50,) * samples),
+                        # pixel 1: no sample has masked value 0x02
+                        Fragment(1, 0, depth=50, coverage=0xF,
+                                 sample_depths=(50,) * samples),
+                        # pixel 0: only sample 0 covered, stencil 0x01 fails
+                        Fragment(0, 0, depth=50, coverage=0x1,
+                                 sample_depths=(50,) * samples),
+                    ]
+                    write_msaa_fragments(mem, 0, frags, samples)
+                    res = run_rop(mem, cfg)
+                    self.assertEqual(res.fault, FAULT_NONE)
+                    self.assertEqual((res.z_tested, res.z_rejected,
+                                      res.z_shaded), (3, 2, 1))
+                    self.assertEqual(bytes(mem[0:128]),
+                                     frags[0].msaa_record(samples))
+                    self.assertEqual(bytes(mem[0x4000:0xE000]), before)
+
+                    # Read/comparison masks: ref 0x12 compare 0xF0 -> 0x10;
+                    # pixel 1 values 0x12.. all pass under mask 0xF0.
+                    cfg_mask = self._cfg_for(
+                        samples, depth_format=fmt, early_z=True,
+                        depth_write=False, frag_count=1,
+                        stencil_enable=True,
+                        stencil_func=STENCIL_EQUAL, stencil_ref=0x12,
+                        stencil_read_mask=0xF0, stencil_write_mask=0x00,
+                        count_out=0xE000)
+                    rmem = bytearray(mem)
+                    write_msaa_fragments(rmem, 0, [frags[1]], samples)
+                    res2 = run_rop(rmem, cfg_mask)
+                    self.assertEqual(res2.z_shaded, 1)
+
+    def test_msaa_early_z_bounds_bias_and_clamp_saturation(self) -> None:
+        for samples in (4, 8):
+            with self.subTest(samples=samples):
+                cfg = self._cfg_for(
+                    samples, early_z=True, frag_count=2, count_out=0xE000,
+                    depth_bounds_enable=True, depth_bounds_min=100,
+                    depth_bounds_max=150, depth_bias=-50)
+                mem = _mem(0x10000)
+                for s in range(samples):
+                    put_sample_depth(mem, cfg, 0, s, 1000)
+                    put_sample_depth(mem, cfg, 1, s, 1000)
+                before = bytes(mem[0x4000:0xE000])
+                # Biased final depths 100,150,200,...: inclusive endpoints
+                # 100/150 pass, 200+ fails, so each fragment with endpoints
+                # survives once.
+                src = [150, 200, 250, 300, 350, 400, 450, 500][:samples]
+                frags = [
+                    Fragment(0, 0, depth=999, coverage=0xF,
+                             sample_depths=tuple(src)),
+                    Fragment(1, 0, depth=999, coverage=0xF,
+                             sample_depths=tuple([150] * samples)),
+                ]
+                # For pixel 1 all final depths are 100 (inclusive lower).
+                write_msaa_fragments(mem, 0, frags, samples)
+                res = run_rop(mem, cfg)
+                self.assertEqual(res.fault, FAULT_NONE)
+                self.assertEqual((res.z_rejected, res.z_shaded), (0, 2))
+                self.assertEqual(bytes(mem[0x4000:0xE000]), before)
+
+                # Out-of-bounds all-real reject.
+                cfg_rej = self._cfg_for(
+                    samples, early_z=True, frag_count=1, count_out=0xE000,
+                    depth_bounds_enable=True, depth_bounds_min=100,
+                    depth_bounds_max=150, depth_bias=-50)
+                rmem = _mem(0x10000)
+                for s in range(samples):
+                    put_sample_depth(rmem, cfg_rej, 0, s, 1000)
+                write_msaa_fragments(rmem, 0, [
+                    Fragment(0, 0, depth=999, coverage=0xF,
+                             sample_depths=tuple([100] * samples))], samples)
+                # 100-50 = 50 < min 100 -> reject.
+                res2 = run_rop(rmem, cfg_rej)
+                self.assertEqual((res2.z_rejected, res2.z_shaded), (1, 0))
+
+                # Negative bias saturates to 0, positive saturates to max.
+                cfg_zero = self._cfg_for(
+                    samples, early_z=True, frag_count=1, count_out=0xE000,
+                    depth_bounds_enable=True, depth_bounds_min=0,
+                    depth_bounds_max=0, depth_bias=-0x10000)
+                zmem = _mem(0x10000)
+                for s in range(samples):
+                    put_sample_depth(zmem, cfg_zero, 0, s, 1000)
+                write_msaa_fragments(zmem, 0, [
+                    Fragment(0, 0, depth=999, coverage=0xF,
+                             sample_depths=tuple([0] * samples))], samples)
+                self.assertEqual(run_rop(zmem, cfg_zero).z_shaded, 1)
+
+                cfg_max = self._cfg_for(
+                    samples, early_z=True, frag_count=1, count_out=0xE000,
+                    depth_func=DEPTH_ALWAYS,
+                    depth_bounds_enable=True, depth_bounds_min=0xFFFFFF,
+                    depth_bounds_max=0xFFFFFF, depth_bias=0x7FFFFFFF)
+                xmem = _mem(0x10000)
+                for s in range(samples):
+                    put_sample_depth(xmem, cfg_max, 0, s, 1000)
+                write_msaa_fragments(xmem, 0, [
+                    Fragment(0, 0, depth=999, coverage=0xF,
+                             sample_depths=tuple([0x100] * samples))], samples)
+                self.assertEqual(run_rop(xmem, cfg_max).z_shaded, 1)
+
+    def test_msaa_multilevel_hiz_per_sample(self) -> None:
+        for samples in (4, 8):
+            with self.subTest(samples=samples):
+                width = height = 32
+                dcfg = _cfg(width=width, height=height,
+                            depth_base=0x10000, depth_format=DEPTH_D24,
+                            samples=samples, sample_mask=(1 << samples) - 1)
+                def seed(mem, fn):
+                    for y in range(height):
+                        for x in range(width):
+                            p = y * width + x
+                            for s in range(samples):
+                                put_sample_depth(mem, dcfg, p, s, fn(x, y, s))
+                # L1-only: left 16x16 depth 50, right depth 100; source 75
+                # in the left tile rejects at the 16x16 level only.
+                mem = _mem(0x20000)
+                seed(mem, lambda x, y, s: 50 if x < 16 and y < 16 else 100)
+                cfg = _cfg(width=width, height=height, depth_base=0x10000,
+                           depth_format=DEPTH_D24, samples=samples,
+                           sample_mask=(1 << samples) - 1,
+                           depth_enable=True, depth_write=False,
+                           frag_count=1, depth_func=DEPTH_LESS, early_z=True,
+                           hiz_enable=True, count_out=0xE000)
+                write_msaa_fragments(mem, 0, [
+                    Fragment(5, 5, depth=75, coverage=0xF,
+                             sample_depths=tuple([75] * samples))], samples)
+                res = run_rop(mem, cfg)
+                self.assertEqual(res.fault, FAULT_NONE)
+                self.assertEqual((res.z_tested, res.z_rejected, res.z_shaded),
+                                 (1, 1, 0))
+                self.assertEqual((res.hz_tiles, res.hz_tiles_rejected), (16, 1))
+                self.assertEqual((res.hz_l1_tiles, res.hz_l1_tiles_rejected),
+                                 (4, 1))
+                self.assertEqual((res.hz_l2_tiles, res.hz_l2_tiles_rejected),
+                                 (1, 0))
+                self.assertEqual((res.hz_frags_skipped, res.hz_levels), (1, 3))
+
+                # One visible covered sample keeps the fragment; an
+                # uncovered visible sample does not rescue an all-fail tile.
+                pmem = _mem(0x20000)
+                seed(pmem, lambda x, y, s: 100)
+                cfg_p = _cfg(width=width, height=height, depth_base=0x10000,
+                             depth_format=DEPTH_D24, samples=samples,
+                             sample_mask=(1 << samples) - 1,
+                             depth_enable=True, depth_write=False,
+                             frag_count=2, depth_func=DEPTH_LESS, early_z=True,
+                             hiz_enable=True, count_out=0xE000)
+                pfrags = [
+                    Fragment(0, 0, depth=999, coverage=0xF,
+                             sample_depths=tuple([50] + [150] * (samples - 1))),
+                    Fragment(0, 0, depth=999, coverage=0xE,
+                             sample_depths=tuple([50] + [150] * (samples - 1))),
+                ]
+                write_msaa_fragments(pmem, 0, pfrags, samples)
+                res_p = run_rop(pmem, cfg_p)
+                self.assertEqual((res_p.z_shaded, res_p.z_rejected), (1, 1))
+                self.assertEqual(res_p.hz_frags_skipped, 1)
+
+                # Fully occluded 32x32: every fragment rejected at L2.
+                fmem = _mem(0x20000)
+                seed(fmem, lambda x, y, s: 50)
+                cfg_f = _cfg(width=width, height=height, depth_base=0x10000,
+                             depth_format=DEPTH_D24, samples=samples,
+                             sample_mask=(1 << samples) - 1,
+                             depth_enable=True, depth_write=False,
+                             frag_count=4, depth_func=DEPTH_LESS, early_z=True,
+                             hiz_enable=True, count_out=0xE000)
+                corners = [Fragment(0, 0, depth=80, coverage=0xF,
+                                    sample_depths=tuple([80] * samples)),
+                           Fragment(31, 0, depth=80, coverage=0xF,
+                                    sample_depths=tuple([80] * samples)),
+                           Fragment(0, 31, depth=80, coverage=0xF,
+                                    sample_depths=tuple([80] * samples)),
+                           Fragment(31, 31, depth=80, coverage=0xF,
+                                    sample_depths=tuple([80] * samples))]
+                write_msaa_fragments(fmem, 0, corners, samples)
+                res_f = run_rop(fmem, cfg_f)
+                self.assertEqual((res_f.z_rejected, res_f.z_shaded), (4, 0))
+                self.assertEqual(res_f.hz_l2_tiles_rejected, 1)
+                self.assertEqual(res_f.hz_frags_skipped, 4)
+                self.assertEqual(res_f.hz_tiles_rejected, 4)
+
+                # Biased source depth feeds the tile rejection: 180-100=80
+                # passes against tile max 100, 220-100=120 rejects.
+                bmem = _mem(0x20000)
+                seed(bmem, lambda x, y, s: 100)
+                cfg_b = _cfg(width=width, height=height, depth_base=0x10000,
+                             depth_format=DEPTH_D24, samples=samples,
+                             sample_mask=(1 << samples) - 1,
+                             depth_enable=True, depth_write=False,
+                             frag_count=2, depth_func=DEPTH_LESS, early_z=True,
+                             hiz_enable=True, depth_bias=-100,
+                             count_out=0xE000)
+                write_msaa_fragments(bmem, 0, [
+                    Fragment(1, 1, depth=180, coverage=0xF,
+                             sample_depths=tuple([180] * samples)),
+                    Fragment(2, 1, depth=220, coverage=0xF,
+                             sample_depths=tuple([220] * samples))], samples)
+                res_b = run_rop(bmem, cfg_b)
+                self.assertEqual((res_b.z_shaded, res_b.z_rejected), (1, 1))
+                self.assertEqual(res_b.hz_frags_skipped, 1)
+
+    def test_msaa_negative_matrix(self) -> None:
+        def base(**kw):
+            args = dict(width=8, height=8, color_base=0x4000,
+                        depth_base=0x8000, stencil_base=0xA000,
+                        samples=4, sample_mask=0xF,
+                        depth_enable=True, depth_write=False,
+                        depth_func=DEPTH_LESS, early_z=True,
+                        frag_count=1)
+            args.update(kw)
+            return _cfg(**args)
+        cases = [
+            dict(depth_func=DEPTH_EQUAL),
+            dict(depth_func=DEPTH_NOTEQUAL),
+            dict(depth_func=DEPTH_NEVER),
+            dict(clear_mask=0x2),
+            dict(resolve_enable=True, resolve_base=0xC000),
+            dict(query_addr=0xD000),
+            dict(alpha_to_coverage=True),
+            dict(alpha_to_one=True),
+            dict(stencil_enable=True, depth_format=DEPTH_D24S8,
+                 stencil_write_mask=0xFF, stencil_zpass=STENCIL_INCR_SAT),
+            dict(stencil_enable=True, depth_format=DEPTH_D32,
+                 stencil_write_mask=0x0F, stencil_sfail=STENCIL_REPLACE),
+            dict(hiz_enable=True, stencil_enable=True,
+                 depth_format=DEPTH_D24S8, stencil_write_mask=0x00),
+            dict(hiz_enable=True, depth_write=True),
+            dict(hiz_enable=True, depth_func=DEPTH_EQUAL),
+            dict(hiz_enable=True, width=136, height=128),
+        ]
+        for kw in cases:
+            with self.subTest(kw=kw):
+                mem = _mem(0x10000)
+                write_msaa_fragments(mem, 0, [Fragment(0, 0, depth=10,
+                                                      coverage=0xF)], 4)
+                before = bytes(mem)
+                res = run_rop(mem, base(**kw))
+                self.assertEqual(res.fault, FAULT_UNSUPPORTED, kw)
+                self.assertEqual(bytes(mem), before)
+        # Invalid sample count is a structural bad-config fault.
+        for samples in (2, 16):
+            with self.subTest(samples=samples):
+                cfg = base(samples=samples, hiz_enable=False)
+                self.assertEqual(run_rop(_mem(), cfg).fault, FAULT_BAD_CONFIG)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,10 +48,13 @@ from test_rop_model import (  # noqa: E402
     DEPTH_D24,
     DEPTH_D24S8,
     DEPTH_D32,
+    DEPTH_EQUAL,
+    DEPTH_GEQUAL,
     DEPTH_GREATER,
     DEPTH_LEQUAL,
     DEPTH_LESS,
     DEPTH_NEVER,
+    DEPTH_NOTEQUAL,
     FAULT_OUT_OF_RANGE,
     RESOLVE_AVERAGE,
     RESOLVE_MAX,
@@ -141,6 +144,8 @@ class Job:
     resolve_stencil_mode: int = 0
     resolve_depth_base: int = 0
     resolve_stencil_base: int = 0
+    alpha_to_coverage: bool = False
+    alpha_to_one: bool = False
 
     def config(self) -> RopConfig:
         count = len(self.fragments) if self.frag_count < 0 else self.frag_count
@@ -188,6 +193,8 @@ class Job:
             resolve_stencil_mode=self.resolve_stencil_mode,
             resolve_depth_base=self.resolve_depth_base,
             resolve_stencil_base=self.resolve_stencil_base,
+            alpha_to_coverage=self.alpha_to_coverage,
+            alpha_to_one=self.alpha_to_one,
         )
 
 
@@ -1154,6 +1161,227 @@ def build_jobs(mem: bytearray) -> list[Job]:
     ))
     base += 0x100
 
+    # G6.3e per-sample 4x/8x MSAA early-Z and multi-level Hi-Z. Every early-Z
+    # job is followed by the normal late-Z job over the compacted 128-byte
+    # records, so the combined output must match the direct late-Z model.
+    for samples in (4, 8):
+        seed4 = [100 * (s + 1) for s in range(samples)]
+        jobs.append(Job(
+            label=f"{samples}x MSAA early-Z seed per-sample depth",
+            frag_base=base,
+            fragments=[
+                Fragment(0, 0, depth=999, coverage=(1 << samples) - 1,
+                         sample_depths=tuple(seed4)),
+                Fragment(1, 0, depth=999, coverage=(1 << samples) - 1,
+                         sample_depths=tuple([500] * samples)),
+            ],
+            width=8, height=4, samples=samples,
+            sample_mask=(1 << samples) - 1,
+            depth_enable=True, depth_write=True, depth_func=DEPTH_ALWAYS,
+            write_mask=0,
+        ))
+        base += 0x100
+        ez_base = base
+        jobs.append(Job(
+            label=f"{samples}x MSAA early-Z per-sample mixed pass/reject",
+            frag_base=ez_base,
+            fragments=[
+                Fragment(0, 0, depth=999, color=rgba(1, 2, 3, 4),
+                         coverage=(1 << samples) - 1,
+                         sample_depths=tuple([50] + seed4[1:])),
+                Fragment(0, 0, depth=999, color=rgba(5, 6, 7, 8),
+                         coverage=0x2,
+                         sample_depths=tuple([50] + seed4[1:])),
+                Fragment(0, 0, depth=999, color=rgba(9, 10, 11, 12),
+                         coverage=(1 << samples) - 1,
+                         sample_depths=tuple(seed4)),
+                Fragment(1, 0, depth=999, color=rgba(13, 14, 15, 16),
+                         coverage=(1 << samples) - 1,
+                         sample_depths=tuple([10] * samples)),
+            ],
+            width=8, height=4, samples=samples,
+            sample_mask=(1 << samples) - 1,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            early_z=True, count_out=0x1F800,
+        ))
+        jobs.append(Job(
+            label=f"{samples}x MSAA late-Z over early-Z survivors",
+            frag_base=ez_base, fragments=[], frag_count=2,
+            width=8, height=4, samples=samples,
+            sample_mask=(1 << samples) - 1,
+            depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+        ))
+        base += 0x200
+
+    # Per-sample stencil-aware early-Z on D24S8 and D32S8 for both counts.
+    for fmt, label in ((DEPTH_D24S8, "D24S8"), (DEPTH_D32, "D32S8")):
+        for samples in (4, 8):
+            jobs.append(Job(
+                label=f"{samples}x {label} stencil early-Z seed clear",
+                frag_base=base, fragments=[], frag_count=0,
+                width=8, height=4, samples=samples,
+                sample_mask=(1 << samples) - 1,
+                depth_format=fmt, stencil_base=STENCIL_BASE,
+                clear_mask=0x6, clear_depth=200, clear_stencil=0x01,
+            ))
+            base += 0x100
+            jobs.append(Job(
+                label=f"{samples}x {label} stencil early-Z patch sample 1",
+                frag_base=base,
+                fragments=[
+                    Fragment(0, 0, depth=10, coverage=0x2,
+                             sample_depths=tuple([10] * samples)),
+                ],
+                width=8, height=4, samples=samples,
+                sample_mask=(1 << samples) - 1,
+                depth_format=fmt, stencil_base=STENCIL_BASE,
+                depth_enable=False, depth_write=False,
+                depth_func=DEPTH_ALWAYS,
+                stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+                stencil_ref=0x02, stencil_write_mask=0xFF,
+                stencil_zpass=STENCIL_REPLACE, write_mask=0x0,
+            ))
+            base += 0x100
+            jobs.append(Job(
+                label=f"{samples}x {label} stencil-aware early-Z mixed",
+                frag_base=base,
+                fragments=[
+                    # pixel 0 sample 1 has stencil 0x02; survives.
+                    Fragment(0, 0, depth=50, coverage=0xF,
+                             sample_depths=tuple([50] * samples)),
+                    # pixel 1 all stencil 0x01; rejects.
+                    Fragment(1, 0, depth=50, coverage=0xF,
+                             sample_depths=tuple([50] * samples)),
+                ],
+                width=8, height=4, samples=samples,
+                sample_mask=(1 << samples) - 1,
+                depth_format=fmt, stencil_base=STENCIL_BASE,
+                depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+                stencil_enable=True, stencil_func=STENCIL_EQUAL,
+                stencil_ref=0x02, stencil_read_mask=0xFF,
+                stencil_write_mask=0x00,
+                stencil_sfail=STENCIL_REPLACE,
+                stencil_zfail=STENCIL_INVERT,
+                stencil_zpass=STENCIL_ZERO,
+                early_z=True, count_out=0x1F800,
+            ))
+            base += 0x100
+
+    # MSAA per-sample depth bounds and constant bias in early-Z.
+    for samples in (4, 8):
+        jobs.append(Job(
+            label=f"{samples}x MSAA early-Z depth bounds+bias seed",
+            frag_base=base, fragments=[], frag_count=0,
+            width=8, height=4, samples=samples,
+            sample_mask=(1 << samples) - 1,
+            clear_mask=0x2, clear_depth=1000,
+        ))
+        base += 0x100
+        src = [150, 200, 250, 300, 350, 400, 450, 500][:samples]
+        jobs.append(Job(
+            label=f"{samples}x MSAA early-Z inclusive bounds+bias",
+            frag_base=base,
+            fragments=[
+                Fragment(0, 0, depth=999, coverage=0xF,
+                         sample_depths=tuple(src)),
+                Fragment(1, 0, depth=999, coverage=0xF,
+                         sample_depths=tuple([150] * samples)),
+            ],
+            width=8, height=4, samples=samples,
+            sample_mask=(1 << samples) - 1,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            depth_bounds_enable=True, depth_bounds_min=100,
+            depth_bounds_max=150, depth_bias=-50,
+            early_z=True, count_out=0x1F800,
+        ))
+        base += 0x100
+
+    # Multi-level Hi-Z at 32x32 with per-sample 4x/8x depth.
+    for samples in (4, 8):
+        jobs.append(Job(
+            label=f"{samples}x MSAA Hi-Z seed 32x32 depth 50",
+            frag_base=base, fragments=[], frag_count=0,
+            width=32, height=32, samples=samples,
+            sample_mask=(1 << samples) - 1,
+            clear_mask=0x2, clear_depth=50,
+        ))
+        base += 0x100
+        jobs.append(Job(
+            label=f"{samples}x MSAA Hi-Z L2 reject all samples",
+            frag_base=base,
+            fragments=[
+                Fragment(0, 0, depth=80, coverage=0xF,
+                         sample_depths=tuple([80] * samples)),
+                Fragment(31, 0, depth=80, coverage=0xF,
+                         sample_depths=tuple([80] * samples)),
+                Fragment(0, 31, depth=80, coverage=0xF,
+                         sample_depths=tuple([80] * samples)),
+                Fragment(31, 31, depth=80, coverage=0xF,
+                         sample_depths=tuple([80] * samples)),
+            ],
+            width=32, height=32, samples=samples,
+            sample_mask=(1 << samples) - 1,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            early_z=True, hiz_enable=True, count_out=0x1F800,
+        ))
+        base += 0x200
+        jobs.append(Job(
+            label=f"{samples}x MSAA Hi-Z one visible sample keeps fragment",
+            frag_base=base,
+            fragments=[
+                Fragment(0, 0, depth=999, coverage=0xF,
+                         sample_depths=tuple([10] + [150] * (samples - 1))),
+                Fragment(0, 0, depth=999, coverage=0xE,
+                         sample_depths=tuple([10] + [150] * (samples - 1))),
+            ],
+            width=32, height=32, samples=samples,
+            sample_mask=(1 << samples) - 1,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            early_z=True, hiz_enable=True, count_out=0x1F800,
+        ))
+        base += 0x100
+
+    # Negative loud matrix for the MSAA extension: every configuration faults
+    # 3 before touching memory.
+    neg = base
+    neg_cases = [
+        ("MSAA early-Z EQUAL rejected",
+         dict(samples=4, early_z=True, depth_func=DEPTH_EQUAL)),
+        ("MSAA early-Z NEVER rejected",
+         dict(samples=4, early_z=True, depth_func=DEPTH_NEVER)),
+        ("MSAA early-Z clear rejected",
+         dict(samples=4, early_z=True, clear_mask=0x2)),
+        ("MSAA early-Z resolve rejected",
+         dict(samples=4, early_z=True, resolve_enable=True,
+              resolve_base=COLOR_BASE)),
+        ("MSAA early-Z query rejected",
+         dict(samples=4, early_z=True, query_addr=0x1F900)),
+        ("MSAA early-Z alpha-to-coverage rejected",
+         dict(samples=4, early_z=True, alpha_to_coverage=True)),
+        ("MSAA early-Z mutating stencil rejected",
+         dict(samples=4, early_z=True, depth_format=DEPTH_D24S8,
+              stencil_base=STENCIL_BASE, stencil_enable=True,
+              stencil_write_mask=0xFF, stencil_zpass=STENCIL_INCR_SAT)),
+        ("MSAA Hi-Z stencil rejected",
+         dict(samples=4, early_z=True, hiz_enable=True,
+              depth_format=DEPTH_D24S8, stencil_base=STENCIL_BASE,
+              stencil_enable=True, stencil_write_mask=0x00)),
+        ("MSAA Hi-Z depth write rejected",
+         dict(samples=4, early_z=True, hiz_enable=True, depth_write=True)),
+        ("MSAA Hi-Z non-monotone rejected",
+         dict(samples=4, early_z=True, hiz_enable=True,
+              depth_func=DEPTH_NOTEQUAL)),
+    ]
+    for label, kw in neg_cases:
+        args = dict(width=8, height=4, frag_base=neg, frag_count=1,
+                    color_base=COLOR_BASE, depth_base=DEPTH_BASE,
+                    depth_enable=True, depth_write=False,
+                    depth_func=DEPTH_LESS, sample_mask=0xF,
+                    stencil_sfail=STENCIL_KEEP, stencil_zfail=STENCIL_KEEP,
+                    stencil_zpass=STENCIL_KEEP)
+        args.update(kw)
+        jobs.append(Job(label=label, fragments=[], **args))
+
     return jobs
 
 
@@ -1356,10 +1584,34 @@ def random_differential(trials: int, seed: int = 0x5EED) -> int:
             height = max(1, 400 // width)
         color_format = rng.randrange(4)
         depth_format = rng.choice([DEPTH_D24, DEPTH_D24S8, DEPTH_D32])
+        samples = rng.choice([1, 4, 8])
+        sample_mask = ((1 << samples) - 1) & rng.randrange(1 << samples)
+        if sample_mask == 0:
+            sample_mask = 1 << rng.randrange(samples)
         stencil_enable = depth_format != DEPTH_D24 and rng.random() < 0.5
         clear_mask = 0
         if rng.random() < 0.12:
             clear_mask = rng.randint(1, 7 if depth_format != DEPTH_D24 else 5)
+        early_z = (not clear_mask) and rng.random() < 0.5
+        depth_enable = rng.random() < 0.7 or (early_z and rng.random() < 0.8)
+        depth_write = (not early_z) and rng.random() < 0.5
+        if early_z:
+            depth_func = rng.choice([DEPTH_LESS, DEPTH_LEQUAL, DEPTH_ALWAYS,
+                                     DEPTH_GREATER, DEPTH_GEQUAL, DEPTH_EQUAL,
+                                     DEPTH_NOTEQUAL, DEPTH_NEVER])
+        else:
+            depth_func = rng.randrange(8)
+        hiz_enable = (early_z and depth_enable and not depth_write and
+                      not stencil_enable and
+                      depth_func in (DEPTH_LESS, DEPTH_LEQUAL,
+                                     DEPTH_GREATER, DEPTH_GEQUAL) and
+                      rng.random() < 0.45)
+        bounds_enable = early_z and rng.random() < 0.2
+        bounds_min = rng.randrange(0x100000) if bounds_enable else 0
+        bounds_max = (bounds_min + rng.randrange(0x100000)
+                      if bounds_enable else 0xFFFFFFFF)
+        depth_bias = (rng.randint(-256, 256) if early_z and
+                      rng.random() < 0.3 else 0)
         frags = []
         if not clear_mask:
             for _ in range(rng.randint(0, 6)):
@@ -1369,15 +1621,31 @@ def random_differential(trials: int, seed: int = 0x5EED) -> int:
                 else:
                     x = rng.randrange(width)
                     y = rng.randrange(height)
-                frags.append(Fragment(x, y, rng.getrandbits(32), rng.getrandbits(32),
-                                      rng.getrandbits(32), rng.getrandbits(32),
-                                      rng.getrandbits(32), rng.getrandbits(64)))
-        write_fragments(mem, FRAG_BASE, frags)
+                if samples >= 4:
+                    depths = tuple(rng.getrandbits(32)
+                                   for _ in range(samples))
+                    frags.append(Fragment(
+                        x, y, rng.getrandbits(32), rng.getrandbits(32),
+                        rng.getrandbits(32), rng.getrandbits(32),
+                        rng.getrandbits(32), rng.getrandbits(64),
+                        coverage=rng.randrange(1 << samples),
+                        sample_depths=depths))
+                else:
+                    frags.append(Fragment(
+                        x, y, rng.getrandbits(32), rng.getrandbits(32),
+                        rng.getrandbits(32), rng.getrandbits(32),
+                        rng.getrandbits(32), rng.getrandbits(64)))
+        if samples >= 4:
+            for i, frag in enumerate(frags):
+                base = FRAG_BASE + i * 128
+                mem[base:base + 128] = frag.msaa_record(samples)
+        else:
+            write_fragments(mem, FRAG_BASE, frags)
         cfg = RopConfig(
             frag_base=FRAG_BASE, color_base=COLOR_BASE, depth_base=DEPTH_BASE,
             frag_count=len(frags), width=width, height=height,
-            depth_enable=rng.random() < 0.7, depth_write=rng.random() < 0.6,
-            depth_func=rng.randrange(8), blend_mode=rng.randrange(9),
+            depth_enable=depth_enable, depth_write=depth_write,
+            depth_func=depth_func, blend_mode=rng.randrange(9),
             write_mask=rng.randrange(16),
             color_format=color_format, depth_format=depth_format,
             stencil_enable=stencil_enable,
@@ -1391,6 +1659,11 @@ def random_differential(trials: int, seed: int = 0x5EED) -> int:
             clear_color1=rng.getrandbits(32),
             clear_depth=rng.getrandbits(32),
             clear_stencil=rng.randrange(256),
+            samples=samples, sample_mask=sample_mask,
+            early_z=early_z,
+            depth_bounds_enable=bounds_enable,
+            depth_bounds_min=bounds_min, depth_bounds_max=bounds_max,
+            depth_bias=depth_bias, hiz_enable=hiz_enable,
         )
         open(image, "wb").write(mem)
         open(scenario, "w").write(
@@ -1400,21 +1673,36 @@ def random_differential(trials: int, seed: int = 0x5EED) -> int:
         )
         proc = subprocess.run([SIM, "--scenario", scenario], cwd=ROOT,
                               capture_output=True, text=True)
-        reported = re.search(
-            r"job 0 passed=(\d+) fault=(\d+) cleared=(\d+) lines=(\d+)",
+        m = re.search(
+            r"job 0 passed=(\d+) fault=(\d+) cleared=(\d+) lines=(\d+) "
+            r"cycles=(\d+) ez=(\d+)/(\d+)/(\d+) ezcycles=(\d+) "
+            r"hz=(\d+)/(\d+)/(\d+)/(\d+) "
+            r"hz1=(\d+)/(\d+) hz2=(\d+)/(\d+) hzl=(\d+)",
             proc.stdout)
-        if proc.returncode != 0 or reported is None:
+        if proc.returncode != 0 or m is None:
             print(f"[rop] random trial {trial}: simulator failed ({proc.returncode})")
             failures += 1
             continue
-        got = tuple(int(reported.group(k)) for k in range(1, 5))
+        got = tuple(int(m.group(k)) for k in range(1, 19))
         expected = run_rop(mem, cfg)
-        want = (expected.passed, expected.fault, expected.cleared,
-                expected.clear_lines)
+        ok = got[:4] == (expected.passed, expected.fault, expected.cleared,
+                         expected.clear_lines)
+        if cfg.early_z:
+            ok = ok and got[5:8] == (expected.z_tested,
+                                     expected.z_rejected,
+                                     expected.z_shaded)
+        if cfg.hiz_enable:
+            ok = ok and (
+                (got[9], got[10], got[11]) ==
+                (expected.hz_tiles, expected.hz_tiles_rejected,
+                 expected.hz_frags_skipped) and
+                got[13:18] ==
+                (expected.hz_l1_tiles, expected.hz_l1_tiles_rejected,
+                 expected.hz_l2_tiles, expected.hz_l2_tiles_rejected,
+                 expected.hz_levels))
+        detail = f" got={got[:4]} ez={got[5:8]} hz={got[9:13]}/{got[13:18]}" \
+            if not ok else ""
         actual = open(dump, "rb").read()
-        detail = ""
-        if got != want:
-            detail = f" got {got} want {want}"
         if actual != bytes(mem):
             for off, (a, e) in enumerate(zip(actual, mem)):
                 if a != e:
@@ -1422,15 +1710,16 @@ def random_differential(trials: int, seed: int = 0x5EED) -> int:
                     break
         if detail:
             print(f"[rop] random trial {trial} (w={width} h={height} "
+                  f"s={samples} mask=0x{sample_mask:x} "
                   f"fmt={cfg.color_format}/{cfg.depth_format} "
-                  f"de={cfg.depth_enable} df={cfg.depth_func} "
-                  f"bm={cfg.blend_mode} wm={cfg.write_mask} "
+                  f"de={cfg.depth_enable} dw={cfg.depth_write} "
+                  f"df={cfg.depth_func} bm={cfg.blend_mode} wm={cfg.write_mask} "
                   f"st={cfg.stencil_enable} clr={cfg.clear_mask} "
-                  f"n={cfg.frag_count}): FAIL{detail}")
+                  f"ez={cfg.early_z} hz={cfg.hiz_enable} n={cfg.frag_count}): "
+                  f"FAIL{detail}")
             failures += 1
     print(f"[rop] random differential: {trials - failures}/{trials} jobs matched")
     return 0 if failures == 0 else 1
-
 
 def main() -> int:
     ap = argparse.ArgumentParser()

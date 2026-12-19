@@ -1383,10 +1383,9 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
                        "(got " +
                            std::to_string(job.samples) + ")");
     }
-    if (job.early_z &&
-        (job.samples != 1 || (job.clear_mask & 7u) != 0)) {
+    if (job.early_z && (job.clear_mask & 7u) != 0) {
         return failure(FaultCode::IllegalInstruction,
-                       "the RTL early-Z pass is 1x, no-clear only");
+                       "the RTL early-Z pass is no-clear only (1x/4x/8x)");
     }
     if ((job.alpha_to_coverage || job.alpha_to_one) &&
         ((job.samples != 4 && job.samples != 8) || job.early_z ||

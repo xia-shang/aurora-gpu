@@ -210,7 +210,9 @@ bool create_image_format(GfxContext& ctx, Image* out, uint32_t w, uint32_t h,
     EXPECT(req.size == static_cast<VkDeviceSize>(w) * h *
                             test_format_bpp(format) * sample_count,
            "linear image memory requirements are tightly packed");
-    EXPECT(req.alignment == 16 && req.memoryTypeBits == 1,
+    EXPECT(req.alignment >= 16 &&
+               (req.alignment & (req.alignment - 1)) == 0 &&
+               req.memoryTypeBits == 1,
            "image memory requirements alignment/type");
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -511,7 +513,9 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
                            float bounds_min = 0.0f, float bounds_max = 1.0f,
                            bool depth_clamp = false, bool bias_enable = false,
                            float bias_constant = 0.0f,
-                           const VkStencilOpState* stencil_state = nullptr) {
+                           const VkStencilOpState* stencil_state = nullptr,
+                           VkSampleCountFlagBits samples =
+                               VK_SAMPLE_COUNT_1_BIT) {
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
     VkShaderModule fs =
@@ -568,7 +572,7 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
     rs.depthBiasSlopeFactor = 0.0f;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = samples;
     VkPipelineDepthStencilStateCreateInfo ds{};
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     ds.depthTestEnable = depth_test ? VK_TRUE : VK_FALSE;
@@ -3104,10 +3108,12 @@ bool test_depth_draw(GfxContext& ctx, VkRenderPass rp) {
 }
 
 bool create_ds_render_pass(GfxContext& ctx, VkFormat depth_format,
-                           VkRenderPass* out) {
+                           VkRenderPass* out,
+                           VkSampleCountFlagBits samples =
+                               VK_SAMPLE_COUNT_1_BIT) {
     VkAttachmentDescription att[2]{};
     att[0].format = VK_FORMAT_R8G8B8A8_UNORM;
-    att[0].samples = VK_SAMPLE_COUNT_1_BIT;
+    att[0].samples = samples;
     att[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -3117,7 +3123,7 @@ bool create_ds_render_pass(GfxContext& ctx, VkFormat depth_format,
     const bool has_stencil = depth_format == VK_FORMAT_D24_UNORM_S8_UINT ||
                              depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT;
     att[1].format = depth_format;
-    att[1].samples = VK_SAMPLE_COUNT_1_BIT;
+    att[1].samples = samples;
     att[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     att[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     att[1].stencilLoadOp = has_stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR
@@ -3366,6 +3372,328 @@ bool test_earlyz_stencil(GfxContext& ctx, const char* out_path_base) {
         vkDestroyImageView(ctx.device, depth.view, nullptr);
         vkDestroyImage(ctx.device, depth.image, nullptr);
         vkFreeMemory(ctx.device, depth.memory, nullptr);
+    }
+    return true;
+}
+
+// G6.3e 4x/8x MSAA per-sample early-Z, stencil-aware rejection, depth
+// bounds/bias/clamp and conservative multi-level Hi-Z on the ICD path.
+// Runs on the host reference (and a bounded RTL row when AURORA_SIM is set).
+bool test_earlyz_msaa(GfxContext& ctx) {
+    auto read_raw = [&](const Image& img, size_t bytes,
+                        std::vector<uint8_t>* out) -> bool {
+        void* mapped = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0,
+                             &mapped));
+        out->assign(static_cast<const uint8_t*>(mapped),
+                    static_cast<const uint8_t*>(mapped) + bytes);
+        vkUnmapMemory(ctx.device, img.memory);
+        return true;
+    };
+    auto add_quad = [](std::vector<DepthVertex>& v, float x0, float x1,
+                       float y0, float y1, float z, float r, float g,
+                       float b) {
+        const float p[6][2] = {{x0, y0}, {x1, y0}, {x1, y1},
+                               {x0, y0}, {x1, y1}, {x0, y1}};
+        for (int i = 0; i < 6; ++i) {
+            DepthVertex d{};
+            d.pos[0] = p[i][0];
+            d.pos[1] = p[i][1];
+            d.pos[2] = z;
+            d.color[0] = r;
+            d.color[1] = g;
+            d.color[2] = b;
+            v.push_back(d);
+        }
+    };
+    const float off4[4] = {0.375f, 0.875f, 0.125f, 0.625f};
+    const float off8[8] = {0.5625f, 0.4375f, 0.8125f, 0.3125f,
+                           0.1875f, 0.0625f, 0.6875f, 0.9375f};
+    const float edge = static_cast<float>(kW) / 2.0f + 0.5f;
+    const float edge_ndc = 2.0f * edge / static_cast<float>(kW) - 1.0f;
+
+    std::vector<DepthVertex> verts;
+    add_quad(verts, -1.0f, edge_ndc, -1.0f, 1.0f, 0.25f, 0.0f, 1.0f, 0.0f);
+    const uint32_t seed_off = 0;
+    add_quad(verts, -1.0f, 1.0f, -1.0f, 1.0f, 0.75f, 1.0f, 0.0f, 0.0f);
+    const uint32_t far_off = 6;
+    add_quad(verts, -1.0f, 1.0f, -1.0f, 1.0f, 0.125f, 0.0f, 1.0f, 1.0f);
+    const uint32_t near_off = 12;
+    add_quad(verts, -1.0f, 1.0f, -1.0f, 1.0f, 0.125f, 0.0f, 0.0f, 1.0f);
+    const uint32_t bias_off = 18;
+    add_quad(verts, -1.0f, 1.0f, -1.0f, 1.0f, 1.50f, 1.0f, 1.0f, 1.0f);
+    const uint32_t clamp_off = 24;
+    // Hi-Z full/partial: near full-screen then far partial/full pair.
+    add_quad(verts, -1.0f, 1.0f, -1.0f, 1.0f, 0.25f, 0.0f, 1.0f, 0.0f);
+    const uint32_t hiz_near_off = 30;
+    add_quad(verts, -1.0f, 1.0f, -1.0f, 1.0f, 0.75f, 1.0f, 0.0f, 0.0f);
+    const uint32_t hiz_far_off = 36;
+
+    const VkFormat formats[2] = {VK_FORMAT_D24_UNORM_S8_UINT,
+                                 VK_FORMAT_D32_SFLOAT_S8_UINT};
+    const bool fast = std::getenv("AURORA_VK_EARLYZ_MSAA_FAST") != nullptr;
+    for (int samples : {4, 8}) {
+        if (fast && samples != 4) continue;
+        const VkSampleCountFlagBits sc =
+            samples == 8 ? VK_SAMPLE_COUNT_8_BIT : VK_SAMPLE_COUNT_4_BIT;
+        for (int fi = 0; fi < 2; ++fi) {
+            if (fast && fi != 0) continue;
+            const VkFormat fmt = formats[fi];
+            const bool d32 = fmt == VK_FORMAT_D32_SFLOAT_S8_UINT;
+            Image color, depth;
+            if (!create_image_format(ctx, &color, kW, kH,
+                                     VK_FORMAT_R8G8B8A8_UNORM,
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                     VK_IMAGE_ASPECT_COLOR_BIT, sc) ||
+                !create_image_format(ctx, &depth, kW, kH, fmt,
+                                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                     VK_IMAGE_ASPECT_DEPTH_BIT, sc))
+                return false;
+            VkRenderPass rp = VK_NULL_HANDLE;
+            VkFramebuffer fb = VK_NULL_HANDLE;
+            if (!create_ds_render_pass(ctx, fmt, &rp, sc) ||
+                !create_depth_framebuffer(ctx, rp, color, depth, &fb))
+                return false;
+            VkDeviceMemory vmem = VK_NULL_HANDLE;
+            VkBuffer vb = make_buffer(ctx, verts.size() * sizeof(DepthVertex),
+                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                      &vmem);
+            if (!vb) return false;
+            void* vmap = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, vmem, 0, VK_WHOLE_SIZE, 0,
+                                 &vmap));
+            std::memcpy(vmap, verts.data(), verts.size() * sizeof(DepthVertex));
+            vkUnmapMemory(ctx.device, vmem);
+
+            VkStencilOpState seed_st{};
+            seed_st.compareOp = VK_COMPARE_OP_ALWAYS;
+            seed_st.passOp = VK_STENCIL_OP_REPLACE;
+            seed_st.failOp = VK_STENCIL_OP_KEEP;
+            seed_st.depthFailOp = VK_STENCIL_OP_KEEP;
+            seed_st.compareMask = 0xFF;
+            seed_st.writeMask = 0xFF;
+            seed_st.reference = 0x02;
+            VkStencilOpState eq_st{};
+            eq_st.compareOp = VK_COMPARE_OP_EQUAL;
+            eq_st.passOp = VK_STENCIL_OP_KEEP;
+            eq_st.failOp = VK_STENCIL_OP_KEEP;
+            eq_st.depthFailOp = VK_STENCIL_OP_KEEP;
+            eq_st.compareMask = 0xFF;
+            eq_st.writeMask = 0xFF;
+            eq_st.reference = 0x02;
+            VkPipeline p_seed = VK_NULL_HANDLE, p_far = VK_NULL_HANDLE,
+                       p_near = VK_NULL_HANDLE, p_bias = VK_NULL_HANDLE,
+                       p_clamp = VK_NULL_HANDLE,
+                       p_hiz_seed = VK_NULL_HANDLE,
+                       p_hiz_test = VK_NULL_HANDLE;
+            bool pok =
+                create_depth_pipeline(ctx, rp, &p_seed, true, true,
+                                      VK_COMPARE_OP_ALWAYS, true, false,
+                                      {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false,
+                                      false, 0.0f, &seed_st, sc) &&
+                create_depth_pipeline(ctx, rp, &p_far, true, false,
+                                      VK_COMPARE_OP_LESS, true, false,
+                                      {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false,
+                                      false, 0.0f, &eq_st, sc) &&
+                create_depth_pipeline(ctx, rp, &p_near, true, false,
+                                      VK_COMPARE_OP_LESS, true, true,
+                                      {{0, 0}, {kW, kH}}, 0.1f, 0.3f, false,
+                                      false, 0.0f, &eq_st, sc) &&
+                create_depth_pipeline(ctx, rp, &p_bias, true, false,
+                                      VK_COMPARE_OP_LESS, false, true,
+                                      {{0, 0}, {kW, kH}}, 0.15f, 0.2f, false,
+                                      true, d32 ? 268435456.0f : 1048576.0f,
+                                      nullptr, sc) &&
+                create_depth_pipeline(ctx, rp, &p_clamp, true, false,
+                                      VK_COMPARE_OP_ALWAYS, false, true,
+                                      {{0, 0}, {kW, kH}}, 0.99f, 1.0f, true,
+                                      false, 0.0f, nullptr, sc) &&
+                create_depth_pipeline(ctx, rp, &p_hiz_seed, true, true,
+                                      VK_COMPARE_OP_LESS, false, false,
+                                      {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false,
+                                      false, 0.0f, nullptr, sc) &&
+                create_depth_pipeline(ctx, rp, &p_hiz_test, true, false,
+                                      VK_COMPARE_OP_LESS, false, false,
+                                      {{0, 0}, {kW, kH}}, 0.0f, 1.0f, false,
+                                      false, 0.0f, nullptr, sc);
+            if (!pok) return false;
+
+            auto run_stage = [&](int stage) -> bool {
+                if (!run_commands(ctx)) return false;
+                VkClearValue clears[2]{};
+                clears[0].color.float32[3] = 1.0f;
+                clears[1].depthStencil.depth = 1.0f;
+                clears[1].depthStencil.stencil = 0x01;
+                VkRenderPassBeginInfo rbi{};
+                rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+                rbi.renderPass = rp;
+                rbi.framebuffer = fb;
+                rbi.renderArea = {{0, 0}, {kW, kH}};
+                rbi.clearValueCount = 2;
+                rbi.pClearValues = clears;
+                vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+                VkDeviceSize off = 0;
+                vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+                if (stage == 0) {
+                    vkCmdBindPipeline(ctx.cb,
+                                      VK_PIPELINE_BIND_POINT_GRAPHICS, p_seed);
+                    vkCmdDraw(ctx.cb, 6, 1, seed_off, 0);
+                    vkCmdBindPipeline(ctx.cb,
+                                      VK_PIPELINE_BIND_POINT_GRAPHICS, p_far);
+                    vkCmdDraw(ctx.cb, 6, 1, far_off, 0);
+                    vkCmdBindPipeline(ctx.cb,
+                                      VK_PIPELINE_BIND_POINT_GRAPHICS, p_near);
+                    vkCmdDraw(ctx.cb, 6, 1, near_off, 0);
+                } else if (stage == 1) {
+                    vkCmdBindPipeline(ctx.cb,
+                                      VK_PIPELINE_BIND_POINT_GRAPHICS, p_bias);
+                    vkCmdDraw(ctx.cb, 6, 1, bias_off, 0);
+                } else if (stage == 2) {
+                    vkCmdBindPipeline(ctx.cb,
+                                      VK_PIPELINE_BIND_POINT_GRAPHICS, p_clamp);
+                    vkCmdDraw(ctx.cb, 6, 1, clamp_off, 0);
+                } else {
+                    vkCmdBindPipeline(ctx.cb,
+                                      VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                      p_hiz_seed);
+                    vkCmdDraw(ctx.cb, 6, 1, hiz_near_off, 0);
+                    vkCmdBindPipeline(ctx.cb,
+                                      VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                      p_hiz_test);
+                    vkCmdDraw(ctx.cb, 6, 1, hiz_far_off, 0);
+                }
+                vkCmdEndRenderPass(ctx.cb);
+                return submit(ctx);
+            };
+
+            // Stage 0: stencil-aware mixed pass (far all reject, near
+            // per-sample pass). Check every stored sample colour/depth/stencil.
+            if (!run_stage(0)) return false;
+            std::vector<uint8_t> color_bytes, depth_bytes;
+            if (!read_raw(color, static_cast<size_t>(kW) * kH * 4 * samples,
+                          &color_bytes) ||
+                !read_raw(depth, static_cast<size_t>(kW) * kH *
+                                     test_format_bpp(fmt) * samples,
+                          &depth_bytes))
+                return false;
+            uint32_t col_bad = 0, st_bad = 0, dep_bad = 0;
+            for (uint32_t y = 0; y < kH; ++y) {
+                for (uint32_t x = 0; x < kW; ++x) {
+                    const size_t pixel = static_cast<size_t>(y) * kW + x;
+                    for (int s = 0; s < samples; ++s) {
+                        const float ox = samples == 4 ? off4[s] : off8[s];
+                        const bool inside = (x + ox) < edge;
+                        const size_t coff = (pixel * samples + s) * 4;
+                        const uint8_t want[4] = {
+                            static_cast<uint8_t>(inside ? 0 : 0),
+                            static_cast<uint8_t>(inside ? 255 : 0),
+                            static_cast<uint8_t>(inside ? 255 : 0), 255};
+                        if (std::memcmp(color_bytes.data() + coff, want, 4))
+                            ++col_bad;
+                        if (d32) {
+                            const uint8_t* dp = depth_bytes.data() +
+                                (pixel * samples + s) * 8;
+                            float dv = 0.0f;
+                            std::memcpy(&dv, dp, 4);
+                            const float want_d = inside ? 0.25f : 1.0f;
+                            if (std::fabs(dv - want_d) > 2e-3f) ++dep_bad;
+                            if (dp[4] != (inside ? 0x02 : 0x01)) ++st_bad;
+                        } else {
+                            uint32_t w = 0;
+                            std::memcpy(&w, depth_bytes.data() +
+                                (pixel * samples + s) * 4, 4);
+                            const uint32_t want_d = static_cast<uint32_t>(
+                                std::floor((inside ? 0.25 : 1.0) *
+                                           16777215.0 + 0.5));
+                            if (std::abs(static_cast<int>(
+                                    (w & 0xFFFFFFu) - want_d)) > 128)
+                                ++dep_bad;
+                            if (((w >> 24) & 0xFFu) !=
+                                (inside ? 0x02u : 0x01u)) ++st_bad;
+                        }
+                    }
+                }
+            }
+            EXPECT(col_bad == 0, "MSAA early-Z per-sample colour");
+            EXPECT(st_bad == 0, "MSAA stencil-aware early-Z per-sample stencil");
+            EXPECT(dep_bad == 0, "MSAA stencil-aware early-Z per-sample depth");
+
+            if (!fast) {
+                // Stage 1: depth bounds + constant bias at 4x/8x MSAA.
+                if (!run_stage(1)) return false;
+                if (!read_raw(
+                        color, static_cast<size_t>(kW) * kH * 4 * samples,
+                        &color_bytes))
+                    return false;
+                uint32_t bias_bad = 0;
+                for (int p = 0; p < static_cast<int>(kW * kH * samples); ++p) {
+                    const uint8_t* c = color_bytes.data() + p * 4;
+                    if (c[0] != 0 || c[1] != 0 || c[2] != 255) ++bias_bad;
+                }
+                EXPECT(bias_bad == 0, "MSAA early-Z bounds+bias per sample");
+
+                // Stage 2: depth clamp saturates z=1.5 to 1.0 inside bounds.
+                if (!run_stage(2)) return false;
+                if (!read_raw(
+                        color, static_cast<size_t>(kW) * kH * 4 * samples,
+                        &color_bytes))
+                    return false;
+                uint32_t clamp_bad = 0;
+                for (int p = 0; p < static_cast<int>(kW * kH * samples); ++p) {
+                    const uint8_t* c = color_bytes.data() + p * 4;
+                    if (c[0] != 255 || c[1] != 255 || c[2] != 255) ++clamp_bad;
+                }
+                EXPECT(clamp_bad == 0, "MSAA early-Z clamp passes upper bound");
+            }
+
+            // Stage 3: conservative multi-level Hi-Z rejects the fully
+            // occluded 4x/8x MSAA far quad across every stored sample.
+            if (!run_stage(3)) return false;
+            if (!read_raw(color, static_cast<size_t>(kW) * kH * 4 * samples,
+                          &color_bytes) ||
+                !read_raw(depth, static_cast<size_t>(kW) * kH *
+                                     test_format_bpp(fmt) * samples,
+                          &depth_bytes))
+                return false;
+            uint32_t hiz_bad = 0, hiz_depth_bad = 0;
+            for (int p = 0; p < static_cast<int>(kW * kH * samples); ++p) {
+                const uint8_t* c = color_bytes.data() + p * 4;
+                if (c[0] != 0 || c[1] != 255 || c[2] != 0) ++hiz_bad;
+                if (d32) {
+                    float dv = 0.0f;
+                    std::memcpy(&dv, depth_bytes.data() + p * 8, 4);
+                    if (std::fabs(dv - 0.25f) > 2e-3f) ++hiz_depth_bad;
+                } else {
+                    uint32_t w = 0;
+                    std::memcpy(&w, depth_bytes.data() + p * 4, 4);
+                    const uint32_t want_d = static_cast<uint32_t>(
+                        std::floor(0.25 * 16777215.0 + 0.5));
+                    if (std::abs(static_cast<int>((w & 0xFFFFFFu) - want_d)) >
+                        128)
+                        ++hiz_depth_bad;
+                }
+            }
+            EXPECT(hiz_bad == 0, "MSAA multi-level Hi-Z rejects far quad");
+            EXPECT(hiz_depth_bad == 0, "MSAA Hi-Z preserves near depth");
+
+            vkDestroyBuffer(ctx.device, vb, nullptr);
+            vkFreeMemory(ctx.device, vmem, nullptr);
+            vkDestroyPipeline(ctx.device, p_seed, nullptr);
+            vkDestroyPipeline(ctx.device, p_far, nullptr);
+            vkDestroyPipeline(ctx.device, p_near, nullptr);
+            vkDestroyPipeline(ctx.device, p_bias, nullptr);
+            vkDestroyPipeline(ctx.device, p_clamp, nullptr);
+            vkDestroyPipeline(ctx.device, p_hiz_seed, nullptr);
+            vkDestroyPipeline(ctx.device, p_hiz_test, nullptr);
+            vkDestroyFramebuffer(ctx.device, fb, nullptr);
+            vkDestroyRenderPass(ctx.device, rp, nullptr);
+            vkDestroyImageView(ctx.device, color.view, nullptr);
+            vkDestroyImage(ctx.device, color.image, nullptr);
+            vkFreeMemory(ctx.device, color.memory, nullptr);
+            vkDestroyImageView(ctx.device, depth.view, nullptr);
+            vkDestroyImage(ctx.device, depth.image, nullptr);
+            vkFreeMemory(ctx.device, depth.memory, nullptr);
+        }
     }
     return true;
 }
@@ -7534,6 +7862,20 @@ int main() {
                "all ICD objects released (no leaks)");
         if (!ok || g_failures) return 1;
         std::printf("test_graphics hiz_multi: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_EARLYZ_MSAA")) {
+        // G6.3e 4x/8x MSAA per-sample early-Z, stencil, bounds/bias/clamp.
+        ok = ok && test_earlyz_msaa(ctx);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics earlyz_msaa: PASS\n");
         return 0;
     }
     if (std::getenv("AURORA_VK_EARLYZ_STENCIL")) {

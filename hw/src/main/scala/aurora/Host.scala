@@ -229,7 +229,7 @@ object HostRegs {
   val L1I_LINE_BYTES = 0x15e8
   val L1I_V2_END = 0x15ec
 
-  val ROP_EARLY_Z = 0x14e0        // RW bit0: run a depth-test-only pass
+  val ROP_EARLY_Z = 0x14e0        // RW bit0: run a 1x/4x/8x test-only pass
   val ROP_EZ_COUNT_OUT = 0x14e4   // RW u32 address for the survivor count
   val ROP_EZ_TESTED = 0x14e8      // RO fragments depth-tested by early-Z
   val ROP_EZ_REJECTED = 0x14ec    // RO fragments rejected before FS
@@ -242,7 +242,7 @@ object HostRegs {
   val ROP_DEPTH_BOUNDS_MIN = 0x1510   // RW inclusive lower bound (raw units)
   val ROP_DEPTH_BOUNDS_MAX = 0x1514   // RW inclusive upper bound (raw units)
   val ROP_DEPTH_BIAS = 0x1518         // RW signed constant bias in depth units
-  val ROP_HIZ = 0x151c                // RW bit0 enable conservative 8x8 Hi-Z
+  val ROP_HIZ = 0x151c                // RW bit0 enable conservative 1x/4x/8x Hi-Z
   val ROP_HIZ_TILES = 0x15a0          // RO tiles built by the last early-Z job
   val ROP_HIZ_TILES_REJECTED = 0x15a4 // RO distinct tiles rejected by Hi-Z
   val ROP_HIZ_FRAGS_SKIPPED = 0x15a8  // RO fragments skipped by a tile reject
