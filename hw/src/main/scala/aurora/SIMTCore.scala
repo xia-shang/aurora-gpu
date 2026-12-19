@@ -1322,14 +1322,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
             (d.typ === ISA.TYP_U32.U || d.typ === ISA.TYP_S32.U)
           val isAtomic64 = isAtomic && d.typ === ISA.TYP_U64.U
           val atomicSel = d.imm.asUInt(2, 0)
-          val sel64Ok = Mux(d.opBase === ISA.Mem.RED.U,
-            atomicSel === AtomOp.ADD.U || atomicSel === AtomOp.EXCH.U,
-            atomicSel === AtomOp.ADD.U ||
-              atomicSel === AtomOp.EXCH.U ||
-              atomicSel === AtomOp.CAS.U)
+          // All eight selectors are implemented for 64-bit ATOM/RED/ATOMS;
+          // the `.S64` signed modifier (sat bit) is defined for MIN/MAX only.
+          val sel64SignedOk = atomicSel === AtomOp.MIN.U ||
+            atomicSel === AtomOp.MAX.U
           val badAtomic = isAtomic && !isAtomic32 && !isAtomic64
-          val badAtomic64 = isAtomic64 &&
-            (d.opBase === ISA.Mem.ATOMS.U || !sel64Ok)
+          val badAtomic64 = isAtomic64 && d.sat && !sel64SignedOk
           val badAtomicOffset = isAtomic && d.imm.asUInt(17, 3) =/= 0.U
           // 64/128-bit accesses use an even register-pair / four-register
           // window and must be naturally aligned (docs/01-isa.md §6).  The
@@ -1369,9 +1367,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
           val baseOk = (!isGlobalBaseOp || pairOk(d.ra, d.raUni)) &&
             (!isScalarBaseOp || !d.raUni || d.ra <= 15.U)
           // 64-bit atomics use aligned even pairs: destination old value for
-          // ATOM, operand for ATOM/RED, and CAS compare value.
+          // ATOM/ATOMS, operand for every form, and CAS compare value.
+          val atomicHasRd = d.opBase === ISA.Mem.ATOM.U ||
+            d.opBase === ISA.Mem.ATOMS.U
           val atomicWideOk = !isAtomic64 || (
-            (!(d.opBase === ISA.Mem.ATOM.U) ||
+            (!atomicHasRd ||
               (!d.rdUni && !d.rd(0) && d.rd <= 30.U)) &&
             pairOk(d.rb, d.rbUni) &&
             (!(atomicSel === AtomOp.CAS.U) || pairOk(d.rc, false.B)))
@@ -1449,7 +1449,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
             mIsConst(allocSlot) := isConst
             mAtomic(allocSlot) := isAtomic
             mAtomicOp(allocSlot) := d.imm.asUInt(2, 0)
-            mAtomicSigned(allocSlot) := d.typ(0)
+            mAtomicSigned(allocSlot) := d.typ(0) || (isWide64 && d.sat)
             mLane(allocSlot) := 0.U
             mWord(allocSlot) := 0.U
             when(badAlign.reduce(_ || _)) {
@@ -2128,7 +2128,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
       when(mBusy(s)) {
         when(mIsShared(s)) {
           when(sRespSlot(s)) {
-            completeWord(laneIdx, io.sresp.bits.data)
+            completeWord(laneIdx, io.sresp.bits.data,
+                         io.sresp.bits.dataHi)
           }
         }.otherwise {
           when(dRespSlot(s)) {
@@ -2230,8 +2231,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
           slotSreqBits(s).strb := wordStrb
           slotSreqBits(s).atomic := isAtomic
           slotSreqBits(s).atomicOp := mAtomicOp(s)
-          slotSreqBits(s).atomicData := mStoreW(s)(laneIdx)(0)
-          slotSreqBits(s).atomicCmp := mCmp(s)(laneIdx)(31, 0)
+          slotSreqBits(s).atomicSize := Mux(mTyp(s) === ISA.TYP_U64.U,
+            3.U(2.W), 2.U(2.W))
+          slotSreqBits(s).atomicData := Cat(
+            mStoreW(s)(laneIdx)(1), mStoreW(s)(laneIdx)(0))
+          slotSreqBits(s).atomicCmp := mCmp(s)(laneIdx)
           slotSreqBits(s).atomicSigned := mAtomicSigned(s)
           when(sEnq && sSel === s.U) {
             mBusy(s) := true.B

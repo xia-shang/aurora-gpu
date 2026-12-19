@@ -3659,9 +3659,10 @@ static void step() {
     if (!fire) return;
     memset(out, 0, 16 * sizeof(uint32_t));
     if (atomic) {
-      // 32-bit or aligned 64-bit RMW in the backing store (the 64-bit subset
-      // is little-endian pair ADD/EXCH/CAS).  The old value is returned in
-      // the low 32/64 bits of the 512-bit response.
+      // 32-bit or aligned 64-bit RMW in the backing store (the 64-bit form
+      // covers all eight selectors; MIN/MAX signedness comes from the request
+      // sideband).  The old value is returned in the low 32/64 bits of the
+      // 512-bit response.
       if (asz == 2) {
         const uint32_t oldv = get_word(addr);
         const uint32_t newv = atomic_rmw(atop, oldv,
@@ -3679,8 +3680,24 @@ static void step() {
             static_cast<uint64_t>(get_word(addr)) |
             (static_cast<uint64_t>(get_word(addr + 4)) << 32);
         uint64_t newv = oldv;
+        const bool sgn = asgn;
         switch (atop) {
           case 0: newv = oldv + aoperand; break;                  // ADD
+          case 1:                                                 // MIN
+            newv = sgn ? static_cast<uint64_t>(std::min(
+                             static_cast<int64_t>(oldv),
+                             static_cast<int64_t>(aoperand)))
+                       : std::min(oldv, aoperand);
+            break;
+          case 2:                                                 // MAX
+            newv = sgn ? static_cast<uint64_t>(std::max(
+                             static_cast<int64_t>(oldv),
+                             static_cast<int64_t>(aoperand)))
+                       : std::max(oldv, aoperand);
+            break;
+          case 3: newv = oldv & aoperand; break;                  // AND
+          case 4: newv = oldv | aoperand; break;                  // OR
+          case 5: newv = oldv ^ aoperand; break;                  // XOR
           case 6: newv = aoperand; break;                         // EXCH
           case 7: newv = oldv == acmp ? aoperand : oldv; break;   // CAS
           default:

@@ -269,8 +269,11 @@ std::string Instr::disasm(uint64_t pc) const {
                 out += buf;
             } else if (base == mem::ATOM || base == mem::ATOMS ||
                        base == mem::RED) {
-                out += std::string(".") + atom_name(imm18 & 7) +
-                       typ_suffix_mem(typ);
+                out += std::string(".") + atom_name(imm18 & 7);
+                if (typ == TYP_U64 && sat)
+                    out += ".S64";
+                else
+                    out += typ_suffix_mem(typ);
                 if (base == mem::RED) {
                     std::snprintf(buf, sizeof buf, " [R%u], R%u", ra, rb);
                 } else {
@@ -827,7 +830,8 @@ Instr make_membar(uint32_t scope) {
     return i;
 }
 
-Instr make_red(int ra, int rb, int rc, uint8_t typ, uint8_t selector) {
+Instr make_red(int ra, int rb, int rc, uint8_t typ, uint8_t selector,
+               bool sat) {
     Instr i;
     i.cls = CLS_MEM;
     i.op = mem::RED;
@@ -837,11 +841,12 @@ Instr make_red(int ra, int rb, int rc, uint8_t typ, uint8_t selector) {
     i.rc = static_cast<uint8_t>(rc);
     i.imm18 = selector & 7;
     i.typ = typ;
+    i.sat = sat;
     return i;
 }
 
 Instr make_atom(int rd, int ra, int rb, int rc, uint8_t typ,
-                uint8_t selector) {
+                uint8_t selector, bool sat) {
     Instr i;
     i.cls = CLS_MEM;
     i.op = mem::ATOM;
@@ -851,11 +856,12 @@ Instr make_atom(int rd, int ra, int rb, int rc, uint8_t typ,
     i.rc = static_cast<uint8_t>(rc);
     i.imm18 = selector & 7;
     i.typ = typ;
+    i.sat = sat;
     return i;
 }
 
 Instr make_atoms(int rd, int ra, int rb, int rc, uint8_t typ,
-                 uint8_t selector) {
+                 uint8_t selector, bool sat) {
     Instr i;
     i.cls = CLS_MEM;
     i.op = mem::ATOMS;
@@ -865,6 +871,7 @@ Instr make_atoms(int rd, int ra, int rb, int rc, uint8_t typ,
     i.rc = static_cast<uint8_t>(rc);
     i.imm18 = selector & 7;
     i.typ = typ;
+    i.sat = sat;
     return i;
 }
 

@@ -88,16 +88,20 @@ class SmemReq(c: AuroraConfig) extends Bundle {
   val addr = UInt(log2Ceil(c.smemBytes).W)
   val data = UInt(32.W)
   val strb = UInt(4.W)
-  // 32-bit atomic RMW sideband (ATOMS).
+  // Shared atomic RMW sideband (ATOMS). `atomicSize` 2=32-bit, 3=64-bit;
+  // 64-bit operands/compare values are little-endian register pairs.
   val atomic = Bool()
   val atomicOp = UInt(3.W)
-  val atomicData = UInt(32.W)
-  val atomicCmp = UInt(32.W)
+  val atomicSize = UInt(2.W)
+  val atomicData = UInt(64.W)
+  val atomicCmp = UInt(64.W)
   val atomicSigned = Bool()
 }
 
 class SmemResp extends Bundle {
   val data = UInt(32.W)
+  // High word of a 64-bit shared atomic's pre-update value.
+  val dataHi = UInt(32.W)
 }
 
 /** Launch descriptor broadcast by the command processor to a CU.

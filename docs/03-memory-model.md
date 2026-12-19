@@ -86,7 +86,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 | L1I | **G3.5 v2 first increment:** per-CU 32 KiB **2-way set-associative**, 64 B lines (256 sets), exact LRU, four MSHR fill entries with same-line merge and hit-under-miss, a request queue that accepts a fetch during a fill, and PA indexing/tagging (`AuroraConfig.l1iBytes/l1iWays/l1iMshrEntries`). Replies return in request order (`ICacheResp` has no id); the external fill stream stays single-outstanding. A flush drops resident lines and poisons in-flight fills: pre-flush fetches still complete but their lines are not installed. The 64 B line keeps the one-512-bit-transaction L1/L2 ABI | 64+ KiB, 128 B lines, L1I prefetch, a shared L1T for instructions and textures |
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4|8|16`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same external ABI; the pipelined wrapper uses a 16-entry 4-bit external-id table so up to 16 slice transactions overlap. A3b adds opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, requires `l2Pipe`: even/odd set banks with independent `L2StateArray`/data/compression ports and fill-vs-slot overlap) and an opt-in **external-port FR-FCFS-like scheduler** (`AURORA_L2_QOS=1` or `L2_QOS_CTL.bit0`: 1 KiB row, priority atomic > read > write, wait-age, round-robin tie-break). `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 128 B lines/write-back sectors, sector-fill MSHRs, ECC scrub-on-read, cache-policy hints, framebuffer/DCC and lossy compression, full memory controller with refresh/QoS timing and a single-slice reorder queue |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte and naturally aligned 8-byte lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering, sub-word lanes and 16-byte widths |
-| Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all selectors, plus the bounded 64-bit global subset `ATOM.{ADD,EXCH,CAS}.U64`/`RED.{ADD,EXCH}.U64` (atomic little-endian word-pair RMW) in the standalone Verilator system; shared 64-bit, 16-bit/16-byte and other 64-bit selectors fault code 1, misalignment code 2; SoC/AXI is best-effort RMW (64-bit bridge path included); `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths and shared 64-bit/16-byte atomics; cache operators; weak/TSO visibility and per-line coherence protocol |
+| Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all selectors, plus all-selector 64-bit global `ATOM`/`RED` and shared `ATOMS` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`; `.S64` signed MIN/MAX via the memory `S` bit, `.U64` unsigned; atomic little-endian word-pair RMW) in the standalone Verilator system; 16-bit/16-byte atomics and malformed 64-bit pairs/modifiers fault code 1, misalignment code 2; SoC/AXI is best-effort RMW (64-bit bridge path included); `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths and 16-byte atomics; cache operators; weak/TSO visibility and per-line coherence protocol |
 | Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
 
 ## 2. Address spaces
@@ -382,21 +382,23 @@ miss reaches the backing store. Line fills still transfer one 64-byte line.
 
 ### 3.1 Atomics (current RTL)
 
-The RTL implements 32-bit atomics on two paths:
+The RTL implements 32-bit and 64-bit atomics on two paths:
 
 | Path | Instruction | Where the RMW happens |
 |---|---|---|
 | Global | `ATOM`, `RED` | backing memory behind the L1D and the shared `L2` (the L2 forwards the RMW; Verilator `sim/main.cpp`) |
-| Shared | `ATOMS` | `SharedMem`'s single-outstanding port |
+| Shared | `ATOMS` | `SharedMem`'s single-outstanding port (64-bit atomics sequence the two interleaved bank words inside that transaction) |
 
 **Sideband encoding.** `AuroraMemReq` and `L1Req` carry
-`atomic`, `atomicOp[2:0]`, `atomicSize[1:0]` (0=1B, 1=2B, 2=4B),
-`atomicData[31:0]` (`rb`), `atomicCmp[31:0]` (CAS `rc`) and `atomicSigned`.
-`SmemReq` carries the same fields. On an atomic request the memory port's
-`write` is 0 and the backing store returns the *old* 32-bit word in
-`resp.data[31:0]` (the rest of the 512-bit line is zero). When `useMmu=true`
-the LSU sends `write=1` to the MMU for `ATOM`/`RED` because an RMW needs write
-permission, even when a CAS ultimately fails.
+`atomic`, `atomicOp[2:0]`, `atomicSize[1:0]` (0=1B, 1=2B, 2=4B, 3=8B),
+`atomicData[63:0]` (`rb` pair), `atomicCmp[63:0]` (CAS `rc` pair) and
+`atomicSigned` (64-bit `.S64` signed MIN/MAX flag, or S32 for 32-bit).
+`SmemReq` carries the same fields plus `SmemResp.dataHi` for the old 64-bit
+pair. On an atomic request the memory port's `write` is 0 and the backing
+store returns the *old* 32/64-bit value in `resp.data` (and `L1Resp.dataHi` /
+`SmemResp.dataHi` for the high word). When `useMmu=true` the LSU sends
+`write=1` to the MMU for `ATOM`/`RED` because an RMW needs write permission,
+even when a CAS ultimately fails.
 
 **Cache behaviour.** L1D and the L2 treat atomics as uncached
 read-modify-writes: the request bypasses the arrays, the matching line (if
@@ -408,16 +410,17 @@ single-outstanding, so atomics naturally serialise with all other traffic in
 this design.
 
 **Ordering.** The standalone Verilator memory model executes each lane's RMW
-in order at the memory port, so 32 lanes issuing `ATOM.ADD` to one address see
-old values 0..31 in lane order. `ATOMS` is serialised by the shared-memory
-port. `MEMBAR` remains a no-op (the model is sequentially consistent).
+in order at the memory port, so 32 lanes issuing `ATOM.ADD.U64`/`ATOMS.ADD.U64`
+to one address see old values 0..31 in lane order. `ATOMS` is serialised by
+the shared-memory port, including its two-word 64-bit RMW. `MEMBAR` remains a
+no-op (the model is sequentially consistent).
 
 **Limitations.** The SoC `Axi4Master` has no AXI5 atomic channel; it emulates
-the RMW with an AXI read burst followed by a one-word-strobed write burst.
-That is correct for a single master but is **not** atomic across the two GPU
-bridges or the CPU, so `ATOMS`/`ATOM` are officially standalone-system scope
-until a memory-side atomic unit (or AXI5 atomics) lands (phase 2). The AXI
-bridge also assumes 4-byte atomics.
+the RMW with an AXI read burst followed by a one- or two-word-strobed write
+burst for 32/64-bit atomics. That is correct for a single master but is
+**not** atomic across the two GPU bridges or the CPU, so 64-bit `ATOMS`/`ATOM`
+remain officially standalone-system scope until a memory-side atomic unit (or
+AXI5 atomics) lands (phase 2).
 
 ### 3.2 Lane coalescer (implemented)
 
@@ -855,22 +858,25 @@ flags, or incomplete coverage/unsupported configuration.
   write may be observed between the low and high words and a predicated/fault
   that aborts the warp does not promise a multi-word rollback. Full 128-bit
   atomicity is not provided.
-- **Bounded 64-bit global atomic contract (G2.9).** `ATOM.ADD.U64`,
-  `ATOM.EXCH.U64`, `ATOM.CAS.U64`, `RED.ADD.U64` and `RED.EXCH.U64` operate
-  on naturally aligned 8-byte global addresses as atomic little-endian
-  word-pair RMW transactions (little-endian low/high pair operands and old
-  values in aligned even GPR/UR pairs; CAS compare in an aligned even `rc`
-  pair). SIMTCore/LSU serialises each atomic lane through the single LSU slot,
-  L1D/L2 order same-line loads/stores/32-bit atomics against the RMW (L1D
-  invalidates and poisons in-flight fills; L2 serialises atomic transactions
-  and forwards one 8-byte RMW to the backing store), and the old pair is
-  returned in `rd` for `ATOM` only. Misalignment faults code 2; unsupported
-  64-bit selectors (`MIN/MAX/AND/OR/XOR`, `RED.CAS`), shared 64-bit `ATOMS`,
-  16-byte atomics and malformed register pairs fault code 1; the compiler,
-  emulator, `RefBackend` and `SimBackend` enforce the same subset. The
-  bounded 64-bit atomic subset does **not** provide weak/scoped ordering
-  beyond the device-scope serialised model and does not add 16-byte atomicity;
-  full-width `shaderInt64` remains unadvertised.
+- **64-bit atomic contract (G2.9/G2.9b).** All eight selectors
+  (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`) are implemented for 64-bit global
+  `ATOM`/`RED` and shared `ATOMS` on naturally aligned 8-byte addresses as
+  atomic little-endian word-pair RMW transactions (low/high pair operands,
+  old values and CAS compare in aligned even GPR/UR pairs). `typ=U64`
+  MIN/MAX are unsigned; the memory `S` bit (`sat=1`) with `typ=U64` encodes
+  `.S64` signed MIN/MAX. SIMTCore/LSU serialises each atomic lane through the
+  LSU slot, L1D/L2 order same-line loads/stores/32-bit atomics against the
+  RMW (L1D invalidates and poisons in-flight fills; L2 serialises atomic
+  transactions and forwards one 8-byte RMW to the backing store), and the old
+  pair is returned in `rd` for `ATOM`/`ATOMS`. Shared 64-bit `ATOMS` execute
+  inside `SharedMem`'s single-outstanding two-cycle RMW; the port serialises
+  them with all other shared accesses and applies the same selector/signed
+  semantics. Misalignment faults code 2; 16-byte atomics, the `S` bit on
+  non-MIN/MAX 64-bit atomics and malformed registers/types fault code 1; the
+  compiler, emulator, `RefBackend` and `SimBackend` enforce the same contract.
+  This does **not** provide weak/scoped ordering beyond the device-scope
+  serialised model and does not add 16-byte atomicity; full-width
+  `shaderInt64` remains unadvertised.
 - RTL implements 64/128-bit `LDG`/`STG`/`LDS`/`STS` (including the dedicated
   `LDS.64`/`STS.64` opcodes) as naturally aligned 32-bit word transactions;
   see [`docs/01-isa.md`](01-isa.md) §6. The 64-bit global scalar subset is
@@ -883,8 +889,8 @@ RTL MP/SB gate (§3.4); all scopes still take the conservative GPU handshake.
 The RTL still has no weak-model visibility (no store buffers or scope-aware per-line windows), no class-7
 scoped `LDG`/`STG`/`ATOM`/`RED`/`ATOMS` decode, and GPU/SYS fences invalidate
 L1Ds and flush the whole L2 rather than tracking per-line ownership.
-Sub-word/16-byte atomics, shared 64-bit atomics, 64-bit atomic selectors
-outside the ADD/EXCH/CAS subset and SoC-scope atomicity are phase 2; no
+Sub-word/16-byte atomics and SoC-scope atomicity are phase 2; 64-bit global
+and shared atomics cover all eight selectors (`.U64`/`.S64` MIN/MAX). No
 `LDGSTS`, `LDL`/`STL`. The
 coalescer (§3.2) groups naturally aligned 4-byte and 8-byte global accesses and
 serialises same-word store groups; 1/2/16-byte and unaligned accesses are

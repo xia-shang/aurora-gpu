@@ -2182,8 +2182,9 @@ void test_atomics() {
               "misaligned atomic diagnostic");
     }
 
-    // Direct LLVM IR: the bounded 64-bit atomic subset rejects unsupported
-    // selectors, shared pointers and misaligned addresses loudly.
+    // Direct LLVM IR: all 64-bit selectors and shared pointers are accepted;
+    // unknown selectors, malformed signed flags and misaligned addresses are
+    // rejected loudly.
     auto rejects64 = [&](const std::string& ir, const char* needle,
                          const char* what) {
         aurora::llvm_backend::BackendResult br =
@@ -2195,15 +2196,35 @@ void test_atomics() {
     const std::string b64 =
         "define void @main() {\nentry:\n"
         "  %p = call ptr @aurora.buffer(i32 256)\n";
+    {
+        const std::string shared_ir =
+            "define void @main() {\nentry:\n"
+            "  %p = call ptr @aurora.shared(i32 0)\n"
+            "  %o = call i64 @aurora.atomic_i64(ptr %p, i64 1, i64 0, "
+            "i32 1, i32 6, i32 1, i32 0, i32 1)\n  ret void\n}\n";
+        aurora::llvm_backend::BackendResult br =
+            aurora::llvm_backend::llvm_ir_to_aisa(shared_ir, {}, {}, 0);
+        CHECK(br.ok, ("64-bit shared atomic MIN.S64 accepted: " +
+                      br.error).c_str());
+        bool saw = false;
+        for (uint64_t word : br.code) {
+            const aurora::aisa::Instr in = aurora::aisa::Instr::decode(word);
+            if (in.cls == aurora::aisa::CLS_MEM &&
+                in.op_base() == aurora::aisa::mem::ATOMS &&
+                in.typ == aurora::aisa::TYP_U64 && in.sat &&
+                (in.imm18 & 7) == aurora::aisa::atom::MIN)
+                saw = true;
+        }
+        CHECK(saw, "64-bit shared atomic MIN.S64 lowers to ATOMS.MIN.S64");
+    }
     rejects64(b64 +
                   "  %o = call i64 @aurora.atomic_i64(ptr %p, i64 1, i64 0, "
-                  "i32 1, i32 6, i32 1, i32 0)\n  ret void\n}\n",
-              "64-bit atomic selector", "64-bit atomic MIN rejected");
-    rejects64("define void @main() {\nentry:\n"
-              "  %p = call ptr @aurora.shared(i32 0)\n"
-              "  %o = call i64 @aurora.atomic_i64(ptr %p, i64 1, i64 0, "
-              "i32 0, i32 6, i32 1, i32 0)\n  ret void\n}\n",
-              "64-bit shared", "64-bit shared atomic rejected");
+                  "i32 8, i32 6, i32 1, i32 0)\n  ret void\n}\n",
+              "selector", "unknown 64-bit atomic selector rejected");
+    rejects64(b64 +
+                  "  %o = call i64 @aurora.atomic_i64(ptr %p, i64 1, i64 0, "
+                  "i32 0, i32 6, i32 1, i32 0, i32 1)\n  ret void\n}\n",
+              "signed modifier", "signed flag on 64-bit ADD rejected");
     rejects64(b64 +
                   "  %q = getelementptr i8, ptr %p, i64 4\n"
                   "  %o = call i64 @aurora.atomic_i64(ptr %q, i64 1, i64 0, "
@@ -2283,6 +2304,159 @@ void test_atomics() {
             }
         }
     }
+}
+
+void test_atomic64_breadth() {
+    const std::vector<uint8_t> blob = read_file(shader("atomic64_breadth.spv"));
+    CHECK(!blob.empty(), "atomic64_breadth.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    CHECK(lr.result.ok,
+          ("atomic64_breadth compile: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.bindings.size() == 4, "atomic64_breadth binding count");
+    uint32_t atom_words = 0, atoms_words = 0, signed_words = 0;
+    for (uint64_t w : lr.result.code) {
+        const aurora::aisa::Instr in = aurora::aisa::Instr::decode(w);
+        if (in.cls != aurora::aisa::CLS_MEM ||
+            in.typ != aurora::aisa::TYP_U64)
+            continue;
+        if (in.op_base() == aurora::aisa::mem::ATOM) ++atom_words;
+        if (in.op_base() == aurora::aisa::mem::ATOMS) ++atoms_words;
+        if (in.sat) ++signed_words;
+    }
+    CHECK(atom_words == 10, "atomic64_breadth emits 10 global ATOM.U64");
+    CHECK(atoms_words == 11, "atomic64_breadth emits 11 shared ATOMS.U64");
+    CHECK(signed_words == 4, "atomic64_breadth emits 4 signed .S64 MIN/MAX");
+
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t bb = mem.allocate(4096, 64, &err);
+    const uint64_t sb = mem.allocate(4096, 64, &err);
+    const uint64_t ob = mem.allocate(8192, 64, &err);
+    const uint64_t oi = mem.allocate(4096, 64, &err);
+    CHECK(bb && sb && ob && oi, "atomic64_breadth allocations");
+    if (!bb || !sb || !ob || !oi) return;
+    std::vector<uint8_t> vb(4096, 0), vs(4096, 0), vo(8192, 0),
+        voi(4096, 0);
+    auto put_at = [](std::vector<uint8_t>& v, size_t index, uint64_t x) {
+        std::memcpy(v.data() + 8 * index, &x, 8);
+    };
+    auto get_at = [](const std::vector<uint8_t>& v, size_t index) {
+        uint64_t x = 0;
+        std::memcpy(&x, v.data() + 8 * index, 8);
+        return x;
+    };
+    const uint64_t mask_lo =
+        (0xFFFF0000ull << 32) | 0xFFFFFFFFull;
+    const uint64_t op_and =
+        (0x00FF00FFull << 32) | 0x00FF00FFull;
+    const uint64_t op_or_hi = 0x80000000ull << 32;
+    const uint64_t op_xor = (0xFFFF0000ull << 32) | 0xFFFF0000ull;
+    const uint64_t exch_mid = 0xFEDCBA98ull << 32;
+    const uint64_t new_cas = 0x200000000ull;
+    const uint64_t xor_base = (0xAAAA5555ull << 32) | 0xAAAA5555ull;
+    const uint64_t one_hi = 1ull << 32;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uint64_t u = i;
+        put_at(vb, 0 * 32 + i, u * 10);
+        put_at(vb, 1 * 32 + i, u + 100);
+        put_at(vb, 2 * 32 + i, u + 100);
+        put_at(vb, 3 * 32 + i, mask_lo ^ u);
+        put_at(vb, 4 * 32 + i, one_hi + u);
+        put_at(vb, 5 * 32 + i, xor_base ^ u);
+        put_at(vb, 6 * 32 + i, (0x12345678ull << 32) | u);
+        put_at(vb, 7 * 32 + i, one_hi + u);
+        const int64_t s = static_cast<int64_t>(i);
+        put_at(vs, 0 * 32 + i, static_cast<uint64_t>(s - 100));
+        put_at(vs, 1 * 32 + i, static_cast<uint64_t>(s - 100));
+    }
+    CHECK(mem.write(bb, vb.data(), vb.size(), &err) &&
+              mem.write(sb, vs.data(), vs.size(), &err) &&
+              mem.write(ob, vo.data(), vo.size(), &err) &&
+              mem.write(oi, voi.data(), voi.size(), &err),
+          "atomic64_breadth init writes");
+    aurora::Kernel k = make_kernel(
+        lr.result, 1,
+        {{{0, 0}, bb}, {{0, 1}, sb}, {{0, 2}, ob}, {{0, 3}, oi}}, {});
+    for (const auto& slot : lr.result.bindings) {
+        const uint64_t range = slot.binding == 2 ? 8192 : 4096;
+        put_u64(k.constants, slot.const_bank_offset + 8, range);
+    }
+    auto rb = aurora::make_ref_backend();
+    const aurora::DispatchResult dr = rb->dispatch(k, mem);
+    CHECK(dr.ok, ("atomic64_breadth RefBackend: " +
+                  dr.fault.message).c_str());
+    if (!dr.ok) return;
+    CHECK(mem.read(bb, vb.data(), vb.size(), &err) &&
+              mem.read(sb, vs.data(), vs.size(), &err) &&
+              mem.read(ob, vo.data(), vo.size(), &err) &&
+              mem.read(oi, voi.data(), voi.size(), &err),
+          "atomic64_breadth readback");
+    uint32_t bad = 0;
+    auto chk = [&](size_t index, uint64_t want) {
+        if (get_at(vo, index) != want) ++bad;
+    };
+    auto chks = [&](size_t index, int64_t want) {
+        if (get_at(voi, index) != static_cast<uint64_t>(want)) ++bad;
+    };
+    uint64_t old_contention[32] = {};
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uint64_t u = i;
+        const uint64_t add_old = u * 10;
+        const uint64_t add_final = add_old + u + 1;
+        const uint64_t min_old = u + 100;
+        const uint64_t min_final = u + 50;
+        const uint64_t max_old = u + 100;
+        const uint64_t max_final = u + 150;
+        const uint64_t and_old = mask_lo ^ u;
+        const uint64_t and_op = (u << 12) ^ op_and;
+        const uint64_t and_final = and_old & and_op;
+        const uint64_t or_old = one_hi + u;
+        const uint64_t or_op = (u << 20) | op_or_hi;
+        const uint64_t or_final = or_old | or_op;
+        const uint64_t xor_old = xor_base ^ u;
+        const uint64_t xor_op = (u << 24) ^ op_xor;
+        const uint64_t xor_final = xor_old ^ xor_op;
+        const uint64_t exch_old = (0x12345678ull << 32) | u;
+        const uint64_t exch_new = exch_mid | (u + 7);
+        const uint64_t cas_old = one_hi + u;
+        const uint64_t cas_new = new_cas | u;
+        const uint64_t cas_final = (i & 1u) ? cas_old : cas_new;
+        const uint64_t old[8] = {add_old, min_old, max_old, and_old, or_old,
+                                 xor_old, exch_old, cas_old};
+        const uint64_t fin[8] = {add_final, min_final, max_final, and_final,
+                                 or_final, xor_final, exch_new, cas_final};
+        const int64_t smin_old = static_cast<int64_t>(i) - 100;
+        const int64_t smin_op = static_cast<int64_t>(i) + 50;
+        const int64_t smin_final = std::min(smin_old, smin_op);
+        const int64_t smax_old = static_cast<int64_t>(i) - 100;
+        const int64_t smax_final = static_cast<int64_t>(i) + 40;
+        for (uint32_t g = 0; g < 8; ++g) {
+            chk(g * 32 + i, old[g]);
+            chk((8 + g) * 32 + i, old[g]);
+            chk((16 + g) * 32 + i, fin[g]);
+            if (get_at(vb, g * 32 + i) != fin[g]) ++bad;
+        }
+        chks(i, smin_old);
+        chks(32 + i, smax_old);
+        chks(64 + i, smin_old);
+        chks(96 + i, smax_old);
+        chks(128 + i, smin_final);
+        chks(160 + i, smax_final);
+        if (get_at(vs, i) != static_cast<uint64_t>(smin_final)) ++bad;
+        if (get_at(vs, 32 + i) != static_cast<uint64_t>(smax_final)) ++bad;
+        old_contention[i] = get_at(vo, 24 * 32 + i);
+    }
+    std::sort(old_contention, old_contention + 32);
+    for (uint32_t i = 0; i < 32; ++i)
+        if (old_contention[i] != i) ++bad;
+    if (get_at(vo, 24 * 32 + 32) != 32) ++bad;
+    CHECK(bad == 0, "atomic64_breadth RefBackend exact values");
+    std::printf("  atomic64_breadth: %u ATOM.U64, %u ATOMS.U64, "
+                "%u signed .S64 words, RefBackend exact\n",
+                atom_words, atoms_words, signed_words);
 }
 
 // A hand-built SPIR-V module for OpAtomicISub.  GLSL has no atomic-subtract
@@ -3875,6 +4049,7 @@ int main() {
     test_coopmat();
     test_diagnostics();
     test_atomics();
+    test_atomic64_breadth();
     test_atomic_isub();
     test_i64_alu();
     test_i64_memory();

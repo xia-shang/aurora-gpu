@@ -19,10 +19,10 @@
 // Only the compute path is supported: the RTL build has no rasterizer/ROP.
 // The RTL implements the bounded 64-bit integer ALU slice, the bounded
 // narrow-address scalar 64-bit memory slice (aligned non-atomic global/shared
-// LDG/STG/LDS/STS), 64-bit shared compiler lowering and the bounded 64-bit
-// global atomic subset (ATOM.ADD/EXCH/CAS.U64, RED.ADD/EXCH.U64);
-// 128-bit/vector memory, shared/unsupported-selector 64-bit atomics and
-// unsupported encodings are still rejected before launching the simulator.  The backend
+// LDG/STG/LDS/STS), 64-bit shared compiler lowering and 64-bit atomics
+// (all selectors on global ATOM/RED and shared ATOMS); 128-bit/vector
+// memory, 16-byte atomics and unsupported encodings are still rejected
+// before launching the simulator.  The backend
 // reports requires_narrow_addresses() and the compiler emits 32-bit address
 // arithmetic for kernels targeting it.
 #include <algorithm>
@@ -496,12 +496,11 @@ bool SimBackendImpl::validate_program(const Kernel& kernel,
                     return reject(i, "a 128-bit (vector) memory access is not "
                                      "implemented by the RTL subset");
                 if (in.typ == aisa::TYP_U64) {
-                    // Bounded narrow-address contract: scalar, non-atomic
-                    // 64-bit global/shared loads and stores (LDG/STG/LD/ST,
-                    // LDS/STS, the dedicated LDS.64/STS.64 opcodes and LDC),
-                    // plus the bounded global 64-bit atomic subset:
-                    // ATOM.ADD/EXCH/CAS and RED.ADD/EXCH.  Shared 64-bit
-                    // atomics and other selectors are rejected pre-launch.
+                    // Scalar 64-bit global/shared loads and stores
+                    // (LDG/STG/LD/ST, LDS/STS, LDS.64/STS.64 and LDC), plus
+                    // 64-bit atomics with all eight selectors on global
+                    // ATOM/RED and shared ATOMS.  The signed `.S64`
+                    // modifier (sat bit) is valid only for MIN/MAX.
                     const bool scalar64 =
                         mop == aisa::mem::LDG || mop == aisa::mem::STG ||
                         mop == aisa::mem::LD || mop == aisa::mem::ST ||
@@ -510,23 +509,19 @@ bool SimBackendImpl::validate_program(const Kernel& kernel,
                         mop == aisa::mem::LDC;
                     const uint8_t asel =
                         static_cast<uint8_t>(in.imm18 & 7);
-                    const bool atom64 =
-                        mop == aisa::mem::ATOM
-                            ? (asel == aisa::atom::ADD ||
-                               asel == aisa::atom::EXCH ||
-                               asel == aisa::atom::CAS)
-                            : (mop == aisa::mem::RED &&
-                               (asel == aisa::atom::ADD ||
-                                asel == aisa::atom::EXCH));
-                    if (mop == aisa::mem::ATOMS)
-                        return reject(i, "64-bit shared atomic is not "
-                                         "implemented by the RTL subset "
-                                         "(global ATOM/RED ADD/EXCH/CAS)");
+                    const bool atom64 = mop == aisa::mem::ATOM ||
+                                        mop == aisa::mem::RED ||
+                                        mop == aisa::mem::ATOMS;
+                    if (atom64 && in.sat &&
+                        asel != aisa::atom::MIN &&
+                        asel != aisa::atom::MAX)
+                        return reject(i, "64-bit atomic signed modifier is "
+                                         "defined only for MIN/MAX");
                     if (!scalar64 && !atom64)
                         return reject(i, "64-bit atomic/async memory access "
                                          "is not implemented by the RTL "
-                                         "subset (scalar LDG/STG/LDS/STS "
-                                         "and global ATOM/RED ADD/EXCH/CAS)");
+                                         "subset (scalar LDG/STG/LDS/STS and "
+                                         "ATOM/RED/ATOMS)");
                 }
                 break;
             }

@@ -1958,15 +1958,15 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         return true;
     }
     if (name == "@aurora.atomic_i64") {
-        if (args.size() != 7)
-            return fail("LLVM backend: @aurora.atomic_i64 expects 7 arguments");
+        if (args.size() != 7 && args.size() != 8)
+            return fail("LLVM backend: @aurora.atomic_i64 expects 7 or 8 "
+                        "arguments");
         if (args[0].kind != Val::Ptr)
             return fail("LLVM backend: atomic address is not a pointer");
         const Val& p = args[0];
-        if (p.space != Val::Space::Global)
+        if (p.space != Val::Space::Global && p.space != Val::Space::Shared)
             return fail("LLVM backend: 64-bit atomics require a global "
-                        "(storage buffer) pointer; 64-bit shared-memory "
-                        "atomics are not supported");
+                        "(storage buffer) or shared pointer");
         if (p.const_offset % 8 != 0)
             return fail("LLVM backend: 64-bit atomic address is not 8-byte "
                         "aligned (constant offset " +
@@ -1975,14 +1975,24 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (!int_arg(3, &selector) || !int_arg(4, &typ) ||
             !int_arg(5, &scope) || !int_arg(6, &semantics))
             return false;
-        if (selector != aisa::atom::ADD && selector != aisa::atom::EXCH &&
-            selector != aisa::atom::CAS)
+        if (selector < 0 || selector > 7)
             return fail("LLVM backend: unsupported 64-bit atomic selector " +
-                        std::to_string(selector) +
-                        " (the bounded 64-bit subset supports ADD/EXCH/CAS)");
+                        std::to_string(selector));
+        bool signed_arg = false;
+        if (args.size() == 8) {
+            int64_t sgn = 0;
+            if (!int_arg(7, &sgn) || (sgn != 0 && sgn != 1))
+                return fail("LLVM backend: @aurora.atomic_i64 signed flag "
+                            "must be 0 or 1");
+            signed_arg = sgn != 0;
+        }
+        if (signed_arg && selector != aisa::atom::MIN &&
+            selector != aisa::atom::MAX)
+            return fail("LLVM backend: 64-bit atomic signed modifier is "
+                        "defined only for MIN/MAX");
         if (typ != aisa::TYP_U64)
             return fail("LLVM backend: @aurora.atomic_i64 requires TYP_U64 "
-                        "(TYP_S64 shares the 64-bit memory width code)");
+                        "(signed 64-bit MIN/MAX use the signed flag)");
         if (scope < 1 || scope > 4)
             return fail("LLVM backend: unsupported SPIR-V atomic scope " +
                         std::to_string(scope) +
@@ -1992,14 +2002,39 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                         std::to_string(semantics) +
                         " (Acquire/Release/AcquireRelease/"
                         "SequentiallyConsistent only)");
-        if (p.reg < 0 || (p.reg & 1) != 0)
+        const bool shared = p.space == Val::Space::Shared;
+        if (!shared && (p.reg < 0 || (p.reg & 1) != 0))
             return fail("LLVM backend: global atomic address pair must be an "
                         "aligned register pair");
         int rd = alloc_regs(2);
         if (rd < 0) return false;
         int ra = p.reg;
         int addr_temp = -1, addr_temp_n = 0;
-        if (p.const_offset != 0) {
+        if (shared) {
+            if (ra < 0) ra = 0;
+            if (p.const_offset != 0) {
+                const int tmp = alloc_regs(1);
+                if (tmp < 0) return false;
+                if (ra > 0)
+                    b_.emit(aisa::make_mov(tmp, ra));
+                else
+                    b_.emit(aisa::make_mov_imm(tmp, 0));
+                if (p.const_offset >= -(1LL << 17) &&
+                    p.const_offset <= ((1LL << 17) - 1)) {
+                    b_.emit(aisa::make_alu_imm(
+                        aisa::alu::IADD, tmp, tmp,
+                        static_cast<int32_t>(p.const_offset),
+                        aisa::TYP_U32));
+                } else {
+                    materialize_int(kScratchC, p.const_offset);
+                    b_.emit(aisa::make_alu(aisa::alu::IADD, tmp, tmp,
+                                           kScratchC, aisa::TYP_U32));
+                }
+                ra = tmp;
+                addr_temp = tmp;
+                addr_temp_n = 1;
+            }
+        } else if (p.const_offset != 0) {
             const int tmp = alloc_regs(2);
             if (tmp < 0) return false;
             b_.emit(aisa::make_mov(tmp, ra));
@@ -2015,8 +2050,13 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (selector == aisa::atom::CAS &&
             !reg_pair_of(args[2], kScratchE, &rcmp))
             return false;
-        b_.emit(aisa::make_atom(rd, ra, rv, rcmp, aisa::TYP_U64,
-                                static_cast<uint8_t>(selector)));
+        const uint8_t atsel = static_cast<uint8_t>(selector);
+        if (shared)
+            b_.emit(aisa::make_atoms(rd, ra, rv, rcmp, aisa::TYP_U64, atsel,
+                                     signed_arg));
+        else
+            b_.emit(aisa::make_atom(rd, ra, rv, rcmp, aisa::TYP_U64, atsel,
+                                    signed_arg));
         if (addr_temp >= 0) free_regs(addr_temp, addr_temp_n);
         vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
         return true;

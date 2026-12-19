@@ -26,12 +26,12 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
 | Storage images | **Working (G5 compute increment, RGBA8)** | `layout(rgba8) uniform image2D` `imageLoad`/`imageStore`/`imageSize` lowered to guarded `LDG`/`STG`/`LDC` plus `@aurora.storage_image_{load,store,dim}`; RefBackend + RTL `storage_image` tests, exact byte comparison and robust OOB read/write |
 | GLSL.std.450 | **Working (common subset)** | `FClamp/FMin/FMax/Sqrt/FAbs/Floor/Ceil/Trunc/Fract/SAbs` and signed/unsigned min/max/clamp; `glsl_math`, `glsl_int` differentials |
-| Integer atomics | **Working (32-bit all selectors + bounded 64-bit global subset)** | SPIR-V `OpAtomicIAdd/ISub/SMin/SMax/UMin/UMax/And/Or/Xor/Exchange/CompareExchange` over `StorageBuffer`/`Workgroup` pointers lower to AISA `ATOM`/`ATOMS`; `atomic.spv` runs on RefBackend and the RTL `SimBackend`; bounded 64-bit global `OpAtomicIAdd`/`ISub`/`Exchange`/`CompareExchange` on storage buffers lower to `ATOM.ADD/EXCH/CAS.U64` and run on both backends (`atomic64.spv`); shared 64-bit, other 64-bit selectors and FP atomics rejected |
+| Integer atomics | **Working (32/64-bit all selectors, global + shared)** | SPIR-V `OpAtomicIAdd/ISub/SMin/SMax/UMin/UMax/And/Or/Xor/Exchange/CompareExchange` over `StorageBuffer`/`Workgroup` pointers lower to AISA `ATOM`/`ATOMS`; `atomic.spv` runs on RefBackend and the RTL `SimBackend`; 64-bit global/shared all-selector forms lower to `ATOM`/`RED`/`ATOMS` `.U64` (with `.S64` signed MIN/MAX) and run on both backends (`atomic64.spv`, `atomic64_breadth.spv`); FP, sub-word and 16-byte atomics rejected |
 | `OpSwitch` | **Working (uniform selector)** | lowered to an equality/branch chain; `switch.comp` differential |
 | Differential evidence | **Recorded before legacy removal** | the pre-removal `llvm_compiler` test compiled every category with both compilers and checked local size/binding parity; vecadd/SAXPY executed bit-identically |
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
 | Matrix types, helper functions, specialization constants | **Working (G2.5 breadth)** | `mat2/3/4` column-major values from storage buffers, push constants and Function locals; `OpMatrixTimesVector`/`VectorTimesMatrix`/`MatrixTimesMatrix`/`MatrixTimesScalar`/`Transpose` scalarised to FP32; GLSL helper functions (`OpFunctionCall`) emitted as internal LLVM functions and expanded by AlwaysInliner; `OpSpecConstant`/`True`/`False`/`Composite` at their default values; `OpDot`/`OpVectorShuffle`; RefBackend + RTL `matrix_ops`, `helper_functions`, `spec_const` |
-| 64-bit integer ALU/memory (bounded) | **Working** | i64 add/sub/mul/udiv/sdiv/urem/srem/smod, bitwise/shifts, signed/unsigned compares/select/`sext`/`zext`/`trunc`, `OpSNegate`/`OpNot`, and bounded structured `phi`/loops on aligned register pairs, lowered to `IADD64`/`ISUB64`/`SETP.EQ64` and class-7 `AND64..MOV64`/`SETP.*64`, `NEG64`/`NOT64`, and op-31 `MUL64..MAX64`; `int64_alu` and `int64_wide` run on RefBackend and the RTL `SimBackend`; scalar 64-bit global memory loads/stores (`int64_mem.spv`) lower to aligned-pair `LDG.U64`/`STG.U64`; G2.9 adds 64-bit shared loads/stores (`int64_shared.spv`) lowered to `LDS.64`/`STS.64` with dynamic index/divergence, plus bounded global 64-bit atomics (`atomic64.spv`: SPIR-V IAdd/ISub/Exchange/CompareExchange on storage buffers → `ATOM.ADD/EXCH/CAS.U64`), all executing on RefBackend and narrow-address RTL `SimBackend`; saturating/128-bit results, shared 64-bit atomics/other selectors, vector 64-bit memory and unstructured i64 CFG remain rejected |
+| 64-bit integer ALU/memory (bounded) | **Working** | i64 add/sub/mul/udiv/sdiv/urem/srem/smod, bitwise/shifts, signed/unsigned compares/select/`sext`/`zext`/`trunc`, `OpSNegate`/`OpNot`, and bounded structured `phi`/loops on aligned register pairs, lowered to `IADD64`/`ISUB64`/`SETP.EQ64` and class-7 `AND64..MOV64`/`SETP.*64`, `NEG64`/`NOT64`, and op-31 `MUL64..MAX64`; `int64_alu` and `int64_wide` run on RefBackend and the RTL `SimBackend`; scalar 64-bit global memory loads/stores (`int64_mem.spv`) lower to aligned-pair `LDG.U64`/`STG.U64`; G2.9 adds 64-bit shared loads/stores (`int64_shared.spv`) lowered to `LDS.64`/`STS.64` with dynamic index/divergence; G2.9b extends 64-bit atomics to all eight selectors on global `ATOM`/`RED` and shared `ATOMS` (`atomic64.spv`, `atomic64_breadth.spv`: SPIR-V all selectors including signed/unsigned MIN/MAX, EXCH and CAS, `.S64`/`.U64`), all executing on RefBackend and narrow-address RTL `SimBackend`; saturating/128-bit results, 16-byte atomics, vector 64-bit memory and unstructured i64 CFG remain rejected |
 | Subgroup operations (wave32 compute) | **Working (bounded)** | SPIR-V `OpGroupNonUniform*` vote/ballot/ballot-bit/shuffle/quad/reduction/scan ops lower to AISA `VOTE.*`, `SHFL.*`, `MATCH.ANY`, `REDUX.*`, `POPC`/`CLZ`/`BREV` and bounded active-mask shuffle walks; subgroup builtins (`SubgroupSize`, `SubgroupMaxSize`, `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId`, `SubgroupMask` Eq/Ge/Gt/Le/Lt); `subgroup_*.spv` kernels run word-exact on RefBackend and the RTL `SimBackend`; clustered/partitioned and 64-bit/non-32-bit forms are rejected loudly |
 | Mipmapped/explicit-LOD sampling, other storage-image formats and image atomics, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
 
@@ -287,17 +287,19 @@ Executed and tested (all through the LLVM path):
   `OpAtomicSMax`, `OpAtomicUMax`, `OpAtomicAnd`, `OpAtomicOr`, `OpAtomicXor`,
   `OpAtomicExchange` and `OpAtomicCompareExchange` (strong form).  The front
   end emits `@aurora.atomic_i32(ptr, value, compare, selector, typ, scope,
-  semantics)`; `OpAtomicISub` is lowered to an ADD of the two's-complement
-  negation because AISA has no atomic-subtract selector.  The AISA v1
+  semantics)` and `@aurora.atomic_i64(ptr, value, compare, selector, typ,
+  scope, semantics[, signed])`; the optional 64-bit signed flag selects
+  `.S64` MIN/MAX (the memory `S` bit).  `OpAtomicISub` is lowered to an ADD
+  of the two's-complement negation because AISA has no atomic-subtract
+  selector.  The AISA v1
   `ATOM`/`ATOMS` word is sequentially consistent at device scope, which
   subsumes the SPIR-V Device/Workgroup/Subgroup/Invocation scopes and the
   Relaxed/Acquire/Release/AcquireRelease/SequentiallyConsistent orders it
   accepts.  The return value is the pre-update word.  `ATOM` is used for
   `StorageBuffer` pointers and `ATOMS` for `Workgroup` pointers;
   `OpAtomicLoad`/`Store`/`IIncrement`/`IDecrement`/flag ops, 8/16-bit,
-  floating-point/shared atomics and 64-bit selectors outside the bounded
-  global ADD/ISub/EXCH/CAS subset are rejected (32-bit `ATOM`/`ATOMS` covers
-  all selectors per the RTL);
+  16-byte and floating-point atomics are rejected (32/64-bit `ATOM`/`ATOMS`
+  and 64-bit global `RED` cover all selectors per the RTL);
 - subgroup operations (compute, wave32): `subgroupElect`, `subgroupAll/Any/
   AllEqual`, `subgroupBallot` and the ballot bit/count/find operations,
   `subgroupBroadcast/BroadcastFirst`, `subgroupShuffle/Xor/Up/Down`, the quad
@@ -348,9 +350,9 @@ Executed and tested (all through the LLVM path):
   rejected with a diagnostic;
 - `InstanceIndex`, clip/cull distance, mipmapped sampling/explicit LOD ≠ 0,
   the remaining deferred 64-bit forms (saturating and 128-bit results,
-  unstructured i64 CFG, shared 64-bit atomics, 64-bit atomic selectors outside
-  ADD/EXCH/CAS and vector 64-bit memory), 64-bit vector ops and lane-varying
-  `OpSwitch` remain **rejected** with a diagnostic.
+  unstructured i64 CFG, 16-byte atomics and vector 64-bit memory), 64-bit
+  vector ops and lane-varying `OpSwitch` remain **rejected** with a
+  diagnostic.
 
 ### Subgroup operations (wave32 compute)
 
@@ -443,13 +445,14 @@ global memory loads/stores (`int64_mem` vector: `uint64_t`/`int64_t`
 storage-buffer `LDG.U64`/`STG.U64`, dynamic and constant indices, divergent
 branch, non-atomic two-word little-endian split), the G2.9 64-bit shared
 memory path (`int64_shared`: dynamic-index `LDS.64`/`STS.64` with
-divergence/barrier) and the bounded 64-bit global atomic subset
-(`atomic64`: `ATOM.ADD/EXCH/CAS.U64`, little-endian pair old values).  The
-emitted sequence stays inside the RTL narrow-address subset; the 64-bit
-multiply/divide/remainder ops execute on the RTL bounded fixed-64-cycle
-iterative unit.  Still rejected with a diagnostic: saturating and 128-bit
-results, 64-bit shared atomics/other 64-bit selectors, 128-bit vector memory,
-and unstructured/irreducible 64-bit control flow.  The Vulkan ICD still does
+divergence/barrier).  G2.9b adds all-selector 64-bit global/shared atomics
+(`atomic64`/`atomic64_breadth`: `ATOM`/`RED`/`ATOMS` `.U64`, `.S64` signed
+MIN/MAX, little-endian pair old values).  The emitted sequence stays inside
+the RTL narrow-address subset; the 64-bit multiply/divide/remainder ops
+execute on the RTL bounded fixed-64-cycle iterative unit.  Still rejected
+with a diagnostic: saturating and 128-bit results, 16-byte atomics, 128-bit
+vector memory, scoped class-7 RTL forms and unstructured/irreducible 64-bit
+control flow.  The Vulkan ICD still does
 not advertise `shaderInt64`; this is a bounded compiler/ISA path tested
 through unit vectors rather than an advertised feature.
 
@@ -458,14 +461,13 @@ Explicitly rejected with a diagnostic (no partial lowering):
 - SPIR-V capabilities outside the shader subset (e.g. `Kernel`);
 - atomics outside the supported integer RMW set: `OpAtomicLoad`/`OpAtomicStore`,
   `OpAtomicIIncrement`/`IDecrement`, flag atomics, 8/16-bit widths,
-  floating-point atomics, shared 64-bit atomics and 64-bit selectors outside
-  the bounded global `ADD/ISub/EXCH/CAS` subset (32-bit `ATOM`/`ATOMS` covers
-  all selectors per the RTL);
+  16-byte widths and floating-point atomics (32/64-bit `ATOM`/`ATOMS` and
+  64-bit global `RED` cover all selectors);
 - specialization-constant `OpSpecConstantOp`/`OpExecutionModeId`, mipmapped
   sampling, storage-image atomics and non-RGBA8 storage formats,
   lane-varying `OpSwitch`, and the deferred 64-bit forms listed above
-  (saturating/128-bit results, shared 64-bit atomics, 64-bit selectors
-  outside ADD/EXCH/CAS, vector 64-bit memory, unstructured i64 CFG);
+  (saturating/128-bit results, 16-byte atomics, vector 64-bit memory,
+  unstructured i64 CFG);
   32-bit integer division/remainder also remains rejected (only the bounded
   64-bit slice has divide/remainder AISA ops);
 - subgroup clustered/partitioned operations (`GroupNonUniformClustered`,
@@ -551,10 +553,12 @@ ctest --test-dir build/vulkan --output-on-failure        # 39 entries (13 RTL en
   13 `ATOM`/`ATOMS` words, 980 warp instructions.  `test_sim_backend` runs the same
   kernel on the RTL model: **PASS**, 20,457 cycles, 2×64 threads.  A
   hand-built SPIR-V module exercises `OpAtomicISub` (no GLSL spelling) on
-  RefBackend, and negative cases reject unsupported 64-bit atomic
-  selectors/widths/shared atomics, unknown selectors, QueueFamily scope,
+  RefBackend, and negative cases reject unsupported 64-bit atomic widths
+  (16-byte), malformed signed modifiers, unknown selectors, QueueFamily scope,
   volatile semantics and misaligned addresses; `atomic64.spv` covers the
-  bounded 64-bit global ADD/EXCH/CAS subset on RefBackend and RTL.
+  bounded 64-bit global ADD/EXCH/CAS forms and `atomic64_breadth.spv` covers
+  all eight global/shared selectors with signed/unsigned MIN/MAX and shared
+  contention on RefBackend and RTL.
 - G2.4b divergence differential: `divergent_nested.spv` (nested per-lane
   if/else, branches kept by side-effecting stores), `divergent_loop.spv`
   (per-lane trip count plus data-dependent break) and `divergent_phi.spv`
@@ -641,9 +645,9 @@ These are instruction counts and functional checks, not performance claims.
 ## Remaining gaps
 
 1. **Front-end breadth:** storage-image formats beyond RGBA8, image atomics,
-   mipmaps/LOD selection, saturating/128-bit 64-bit integer forms, shared
-   64-bit/other 64-bit atomic selectors, vector 64-bit memory and unstructured
-   i64 CFG, `OpSpecConstantOp`, the remaining
+   mipmaps/LOD selection, saturating/128-bit 64-bit integer forms, 16-byte
+   atomics, vector 64-bit memory and unstructured i64 CFG,
+   `OpSpecConstantOp`, the remaining
    GLSL.std.450 ops (transcendentals,
    rounding modes, mix/step, pack/unpack), lane-varying `OpSwitch`, and
    clustered/partitioned or 64-bit-extended subgroup operations.  These are
@@ -652,16 +656,17 @@ These are instruction counts and functional checks, not performance claims.
    compute on both backends.  Matrices, helper functions,
    default-valued specialization constants, `OpDot` and constant
    `OpVectorShuffle` are implemented.  32-bit integer RMW atomics are
-   implemented; atomic load/store/flag ops, floating-point atomics, shared
-   64-bit atomics, other 64-bit selectors and scoped (AISA v2 class-7)
-   atomic encodings remain deferred to the weak-memory increment (G4).  The
-   bounded 64-bit integer ALU slice (add/sub/mul/div/rem/bitwise/shifts/
-   compare/select/negate/not/extend and structured loop phis), bounded scalar
-   64-bit global/shared memory loads/stores (`int64_mem`, `int64_shared`) and
-   the bounded global 64-bit atomic subset (`atomic64`: ADD/EXCH/CAS) are
-   implemented, but `shaderInt64` is still not advertised because the full
-   64-bit integer feature (all selectors/types/scopes, saturation/widening
-   forms) remains incomplete.
+   implemented; atomic load/store/flag ops, floating-point atomics,
+  16-byte atomics and scoped (AISA v2 class-7) RTL atomic encodings remain
+   deferred to the weak-memory increment (G4).  The bounded 64-bit integer
+   ALU slice (add/sub/mul/div/rem/bitwise/shifts/compare/select/negate/not/
+  extend and structured loop phis), bounded scalar 64-bit global/shared
+  memory loads/stores (`int64_mem`, `int64_shared`) and all-selector 64-bit
+  global/shared atomics (`atomic64`, `atomic64_breadth`: ADD/MIN/MAX/AND/OR/
+  XOR/EXCH/CAS with `.S64`/`.U64`) are implemented, but `shaderInt64` is
+  still not advertised because the full 64-bit integer feature
+  (saturation/widening, vector memory, atomics load/store, scoped RTL
+  encodings) remains incomplete.
 2. **Graphics v2:** `InstanceIndex`, clip/cull distance, centroid/sample
    interpolation, and 8/16-bit varyings.  Integer and flat/noperspective
    varyings, `FragCoord`, `FrontFacing` and `discard` are implemented, and a
@@ -672,9 +677,10 @@ These are instruction counts and functional checks, not performance claims.
    bounded 64-bit integer ALU slice (§9.9), including the fixed-64-cycle
    iterative multiply/divide/remainder unit, plus the bounded scalar 64-bit
    global memory slice (non-atomic two-word transactions), bounded 64-bit
-   shared loads/stores and bounded 64-bit global atomics (ADD/EXCH/CAS), but
-   not shared 64-bit atomics/other 64-bit selectors, saturating/128-bit ops
-   or the v2-L 64-bit classes.  The gem5 interpreter
+   shared loads/stores and all-selector 64-bit global/shared atomics
+   (`ATOM`/`RED`/`ATOMS`, `.U64`/`.S64`), but not 16-byte/vector memory,
+   saturating/128-bit ops, scoped class-7 RTL forms or the v2-L 64-bit
+   classes.  The gem5 interpreter
    is not updated for the new class-7 wide-ALU ops.  The default fast RTL
    model has two resident warps (64 lanes), so block-128 subgroup kernels are
    verified on RefBackend/CPU; executing them on RTL needs the wide 4-warp

@@ -2335,7 +2335,7 @@ private:
                  "declare i32 @aurora.umin(i32, i32)",
                  "declare i32 @aurora.umax(i32, i32)",
                  "declare i32 @aurora.atomic_i32(ptr, i32, i32, i32, i32, i32, i32)",
-                 "declare i64 @aurora.atomic_i64(ptr, i64, i64, i32, i32, i32, i32)",
+                 "declare i64 @aurora.atomic_i64(ptr, i64, i64, i32, i32, i32, i32, i32)",
                  "declare i1 @aurora.subgroup_elect()",
                  "declare i1 @aurora.subgroup_all(i32)",
                  "declare i1 @aurora.subgroup_any(i32)",
@@ -4557,12 +4557,12 @@ private:
 
     // ----- integer atomics -------------------------------------------------
     //
-    // StorageBuffer and Workgroup pointers are lowered to the AISA v1
-    // ATOM/ATOMS word (sequentially consistent at device scope).  32-bit
-    // integer atomics cover all eight selectors.  The bounded 64-bit global
-    // subset supports ADD/ISub (as ADD of the negated pair), EXCH and CAS on
-    // StorageBuffer pointers; other widths/selectors and shared 64-bit
-    // atomics are rejected loudly rather than scalarised.
+    // StorageBuffer and Workgroup pointers are lowered to the AISA
+    // ATOM/ATOMS words (sequentially consistent at device scope).  All eight
+    // integer selectors are supported for 32-bit and 64-bit widths; the
+    // 64-bit forms pass a signedness flag for MIN/MAX so `.S64`/unsigned
+    // semantics match the reference emulator and RTL.  Sub-word, FP and
+    // 16-byte atomics remain rejected loudly rather than scalarised.
     bool atomic(const Insn& ins, std::string* error) {
         const uint16_t op = ins.op;
         bool cas = false;
@@ -4608,11 +4608,13 @@ private:
         const uint32_t width = rt->width;
         if (width == 64 &&
             op != OpAtomicIAdd && op != OpAtomicISub &&
+            op != OpAtomicSMin && op != OpAtomicUMin &&
+            op != OpAtomicSMax && op != OpAtomicUMax &&
+            op != OpAtomicAnd && op != OpAtomicOr && op != OpAtomicXor &&
             op != OpAtomicExchange && op != OpAtomicCompareExchange)
             return fail(error,
                         "64-bit SPIR-V atomic opcode " + std::to_string(op) +
-                            " is not supported (the bounded 64-bit subset "
-                            "supports ADD/ISub, EXCH and CompareExchange)");
+                            " is not supported (integer RMW atomics only)");
         auto pit = ptrs_.find(ptr_id);
         if (pit == ptrs_.end())
             return fail(error, "atomic operand is not a pointer");
@@ -4622,10 +4624,6 @@ private:
                         "atomics require a StorageBuffer or Workgroup pointer "
                         "(uniform/push-constant/stage pointers are read-only "
                         "or not addressable)");
-        if (width == 64 && p.space == Ptr::Space::Shared)
-            return fail(error,
-                        "64-bit shared-memory atomics are not supported "
-                        "(the bounded 64-bit subset is global only)");
         const Type* pt = type_of(p.cur_type);
         if (!pt || pt->kind != Type::Int)
             return fail(error,
@@ -4704,12 +4702,14 @@ private:
             (is_signed ? "5" : "4");  // TYP_U64 / TYP_S32 / TYP_U32
         const std::string fn = width == 64 ? "@aurora.atomic_i64"
                                            : "@aurora.atomic_i32";
+        const std::string signed_arg =
+            width == 64 ? ", i32 " + std::to_string(is_signed ? 1 : 0) : "";
         const std::string call =
             "call " + ity + " " + fn + "(ptr " + q.llvm + ", " + ity + " " +
             value_text + ", " + ity + " " + compare_text + ", i32 " +
             std::to_string(selector) + ", i32 " + typ + ", i32 " +
             std::to_string(scope) + ", i32 " + std::to_string(semantics) +
-            ")";
+            signed_arg + ")";
         Emitted e;
         e.ty = ity;
         e.uniform = false;

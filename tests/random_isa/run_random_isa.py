@@ -415,17 +415,23 @@ def atom64_instruction(rng: random.Random) -> tuple[list[str], str]:
             f"    IADD64 R{ATOM64_ADDR}, R{BASE}, R{ATOM64_ADDR}",
         ]
         addr = ATOM64_ADDR
-    if roll < 0.26:
-        inst = (f"    {prefix}{sep}ATOM.ADD.U64 R{rd}, [R{addr}], R{rop}")
-    elif roll < 0.44:
+    if roll < 0.22:
+        sel = rng.choice(("ADD", "MIN", "MAX", "AND", "OR", "XOR"))
+        typ = rng.choice(("U64", "S64")) if sel in ("MIN", "MAX") else "U64"
+        inst = (f"    {prefix}{sep}ATOM.{sel}.{typ} R{rd}, [R{addr}], R{rop}")
+    elif roll < 0.36:
         inst = (f"    {prefix}{sep}ATOM.EXCH.U64 R{rd}, [R{addr}], R{rop}")
-    elif roll < 0.62:
+    elif roll < 0.50:
         inst = (f"    {prefix}{sep}ATOM.CAS.U64 R{rd}, [R{addr}], "
                 f"R{rop}, R{rcmp}")
-    elif roll < 0.74:
-        inst = f"    {prefix}{sep}RED.ADD.U64 [R{addr}], R{rop}"
+    elif roll < 0.70:
+        sel = rng.choice(("ADD", "MIN", "MAX", "AND", "OR", "XOR"))
+        typ = rng.choice(("U64", "S64")) if sel in ("MIN", "MAX") else "U64"
+        inst = f"    {prefix}{sep}RED.{sel}.{typ} [R{addr}], R{rop}"
+    elif roll < 0.78:
+        inst = (f"    {prefix}{sep}RED.EXCH.U64 [R{addr}], R{rop}")
     elif roll < 0.84:
-        inst = f"    {prefix}{sep}RED.EXCH.U64 [R{addr}], R{rop}"
+        inst = (f"    {prefix}{sep}RED.CAS.U64 [R{addr}], R{rop}, R{rcmp}")
     elif roll < 0.92:
         inst = f"    {prefix}{sep}LDG.U64 R{rd}, [R{BASE}+0x{off:x}]"
     else:

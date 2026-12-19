@@ -361,7 +361,8 @@ class Axi4Master(c: AuroraConfig) extends Module {
           atomicCmp(31, 0), atomicSigned)
         val hiWordIdx = (atomicWord +& 1.U)(log2Ceil(lineBytes / 4) - 1, 0)
         val old64 = Cat(lineWords(hiWordIdx), oldWord)
-        val new64 = AtomicALU64(atomicOp, old64, atomicData, atomicCmp)
+        val new64 = AtomicALU64(atomicOp, old64, atomicData, atomicCmp,
+          atomicSigned)
         val patched = VecInit(Seq.tabulate(beats * 2)(i =>
           Mux(atomicWord === i.U,
             Mux(atomicSize === 3.U, new64(31, 0), newWord),

@@ -1,0 +1,95 @@
+#version 450
+// All-selector 64-bit global/shared atomics compiler vector
+// (docs/01-isa.md §6, docs/03-memory-model.md, docs/12-llvm-compiler.md):
+// each lane owns one word per group so every selector old value and final
+// value is deterministic; one shared word exercises 32-lane contention.
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 32) in;
+layout(std430, set = 0, binding = 0) buffer B { uint64_t v[]; } b;
+layout(std430, set = 0, binding = 1) buffer SB { int64_t sv[]; } sb;
+layout(std430, set = 0, binding = 2) buffer O { uint64_t outv[]; } outb;
+layout(std430, set = 0, binding = 3) buffer SO { int64_t outsv[]; } outi;
+
+shared uint64_t sh[257];
+shared int64_t ish[64];
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint64_t u = uint64_t(i);
+    outb.outv[0u * 32u + i] = atomicAdd(b.v[0u * 32u + i], u + uint64_t(1));
+    outb.outv[1u * 32u + i] = atomicMin(b.v[1u * 32u + i], u + uint64_t(50));
+    outb.outv[2u * 32u + i] = atomicMax(b.v[2u * 32u + i], u + uint64_t(150));
+    outb.outv[3u * 32u + i] =
+        atomicAnd(b.v[3u * 32u + i],
+                  (u << 12) ^ ((uint64_t(0x00FF00FFu) << 32) | uint64_t(0x00FF00FFu)));
+    outb.outv[4u * 32u + i] =
+        atomicOr(b.v[4u * 32u + i],
+                 (u << 20) | (uint64_t(0x80000000u) << 32));
+    outb.outv[5u * 32u + i] =
+        atomicXor(b.v[5u * 32u + i],
+                  (u << 24) ^ ((uint64_t(0xFFFF0000u) << 32) | uint64_t(0xFFFF0000u)));
+    outb.outv[6u * 32u + i] =
+        atomicExchange(b.v[6u * 32u + i],
+                       (uint64_t(0xFEDCBA98u) << 32) | (u + uint64_t(7)));
+    uint64_t oldc = b.v[7u * 32u + i];
+    uint64_t cmpc = ((i & 1u) == 0u) ? oldc : oldc + uint64_t(1);
+    outb.outv[7u * 32u + i] =
+        atomicCompSwap(b.v[7u * 32u + i], cmpc,
+                       (uint64_t(2u) << 32) | u);
+
+    int64_t s = int64_t(i);
+    outi.outsv[0u * 32u + i] =
+        atomicMin(sb.sv[0u * 32u + i], s + int64_t(50));
+    outi.outsv[1u * 32u + i] =
+        atomicMax(sb.sv[1u * 32u + i], s + int64_t(40));
+
+    sh[0u * 32u + i] = u * uint64_t(10);
+    sh[1u * 32u + i] = u + uint64_t(100);
+    sh[2u * 32u + i] = u + uint64_t(100);
+    sh[3u * 32u + i] = ((uint64_t(0xFFFF0000u) << 32) | uint64_t(0xFFFFFFFFu)) ^ u;
+    sh[4u * 32u + i] = (uint64_t(1u) << 32) + u;
+    sh[5u * 32u + i] = ((uint64_t(0xAAAA5555u) << 32) | uint64_t(0xAAAA5555u)) ^ u;
+    sh[6u * 32u + i] = (uint64_t(0x12345678u) << 32) | u;
+    sh[7u * 32u + i] = (uint64_t(1u) << 32) + u;
+    ish[0u * 32u + i] = s - int64_t(100);
+    ish[1u * 32u + i] = s - int64_t(100);
+    barrier();
+
+    outb.outv[8u * 32u + i] =
+        atomicAdd(sh[0u * 32u + i], u + uint64_t(1));
+    outb.outv[9u * 32u + i] =
+        atomicMin(sh[1u * 32u + i], u + uint64_t(50));
+    outb.outv[10u * 32u + i] =
+        atomicMax(sh[2u * 32u + i], u + uint64_t(150));
+    outb.outv[11u * 32u + i] =
+        atomicAnd(sh[3u * 32u + i],
+                  (u << 12) ^ ((uint64_t(0x00FF00FFu) << 32) | uint64_t(0x00FF00FFu)));
+    outb.outv[12u * 32u + i] =
+        atomicOr(sh[4u * 32u + i],
+                 (u << 20) | (uint64_t(0x80000000u) << 32));
+    outb.outv[13u * 32u + i] =
+        atomicXor(sh[5u * 32u + i],
+                  (u << 24) ^ ((uint64_t(0xFFFF0000u) << 32) | uint64_t(0xFFFF0000u)));
+    outb.outv[14u * 32u + i] =
+        atomicExchange(sh[6u * 32u + i],
+                       (uint64_t(0xFEDCBA98u) << 32) | (u + uint64_t(7)));
+    uint64_t sold = sh[7u * 32u + i];
+    uint64_t scmp = ((i & 1u) == 0u) ? sold : sold + uint64_t(1);
+    outb.outv[15u * 32u + i] =
+        atomicCompSwap(sh[7u * 32u + i], scmp,
+                       (uint64_t(2u) << 32) | u);
+    outi.outsv[2u * 32u + i] =
+        atomicMin(ish[0u * 32u + i], s + int64_t(50));
+    outi.outsv[3u * 32u + i] =
+        atomicMax(ish[1u * 32u + i], s + int64_t(40));
+
+    outb.outv[24u * 32u + i] = atomicAdd(sh[256], uint64_t(1));
+    barrier();
+    for (uint g = 0u; g < 8u; ++g)
+        outb.outv[(16u + g) * 32u + i] = sh[g * 32u + i];
+    outi.outsv[4u * 32u + i] = ish[0u * 32u + i];
+    outi.outsv[5u * 32u + i] = ish[1u * 32u + i];
+    if (i == 0u)
+        outb.outv[24u * 32u + 32u] = sh[256];
+}

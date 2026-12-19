@@ -453,6 +453,20 @@ def _resolve_mnemonic(mnemonic: str, line: SourceLine
             sat = True
             sat_set = True
             continue
+        if suffix == "S64" and info.cls == isa.CLS_MEM and \
+                info.op in (10, 11, 12):
+            if info.fixed_imm18 not in (1, 2):
+                _fail(line, f"{info.mnemonic} .S64 is defined only for "
+                            f"atomic MIN/MAX")
+            if typ_set:
+                _fail(line, f"multiple type suffixes in {mnemonic!r}")
+            if sat_set:
+                _fail(line, "duplicate .S64/.SAT suffix")
+            typ = isa.TYP_U64
+            typ_set = True
+            sat = True
+            sat_set = True
+            continue
         if typ_set:
             _fail(line, f"multiple type suffixes in {mnemonic!r}")
         typ = _suffix_to_typ(info.typ_mode, suffix, line)
@@ -1440,7 +1454,7 @@ class _Assembler:
                 if inst.rb & 1:
                     _fail(line, f"{info.mnemonic} with 64-bit width needs an "
                                 f"even operand pair")
-                if op in (11, 18, 20) and inst.rd & 1:
+                if op in (11, 12, 18, 20) and inst.rd & 1:
                     _fail(line, f"{info.mnemonic} with 64-bit width needs an "
                                 f"even destination pair")
                 if (inst.imm18 & 7) == 7:

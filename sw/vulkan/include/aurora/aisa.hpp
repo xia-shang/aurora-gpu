@@ -399,13 +399,18 @@ Instr make_kill();
 Instr make_bar_sync();
 Instr make_membar(uint32_t scope);
 // Atomic RMW (`docs/01-isa.md` §6).  `selector` is an `aisa::atom` value.
-// `typ` carries the width/signedness: 32-bit TYP_U32/TYP_S32 or the bounded
-// 64-bit global TYP_U64 subset (ADD/EXCH/CAS for ATOM; ADD/EXCH for RED).
-// `rb` is the operand, `rc` the CAS compare value; ATOM/ATOMS return the
-// pre-update word/pair in `rd`, RED writes no destination.
-Instr make_red(int ra, int rb, int rc, uint8_t typ, uint8_t selector);
-Instr make_atom(int rd, int ra, int rb, int rc, uint8_t typ, uint8_t selector);
-Instr make_atoms(int rd, int ra, int rb, int rc, uint8_t typ, uint8_t selector);
+// `typ` carries the width/signedness: 32-bit TYP_U32/TYP_S32 or 64-bit
+// TYP_U64.  All eight selectors are supported for global ATOM/RED and shared
+// ATOMS; for 64-bit MIN/MAX the memory `sat` bit selects signed `.S64`
+// semantics (unsigned otherwise).  `rb` is the operand, `rc` the CAS compare
+// value; ATOM/ATOMS return the pre-update word/pair in `rd`, RED writes no
+// destination.
+Instr make_red(int ra, int rb, int rc, uint8_t typ, uint8_t selector,
+               bool sat = false);
+Instr make_atom(int rd, int ra, int rb, int rc, uint8_t typ, uint8_t selector,
+                bool sat = false);
+Instr make_atoms(int rd, int ra, int rb, int rc, uint8_t typ, uint8_t selector,
+                 bool sat = false);
 Instr make_imad_wide(int rd, int ra, int rb, int rc);
 Instr make_mma(uint8_t op, int rd, int ra, int rb, int rc);
 Instr make_fsetp(uint8_t op, int pred, int ra, int rb);

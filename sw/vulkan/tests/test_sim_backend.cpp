@@ -865,9 +865,9 @@ int main() {
     }
 
     // Unsupported 64-bit memory paths must be rejected before launching the
-    // simulator: 128-bit/vector memory, shared 64-bit atomics and unsupported
-    // 64-bit atomic selectors are outside the bounded contract even though
-    // the compiler/backend share one encoder.
+    // simulator: 128-bit/vector memory and reserved signed modifiers on
+    // non-MIN/MAX atomics are outside the bounded contract even though the
+    // compiler/backend share one encoder.
     {
         auto expect_reject = [&](const char* label,
                                  const std::vector<uint64_t>& code,
@@ -896,20 +896,20 @@ int main() {
                                               aurora::aisa::TYP_128).encode(),
                        aurora::aisa::make_exit().encode()},
                       "128-bit");
-        expect_reject("atom64_bad_selector",
+        expect_reject("atom64_signed_add",
                       {aurora::aisa::make_atom(4, 10, 6, 8,
                                                aurora::aisa::TYP_U64,
-                                               aurora::aisa::atom::MIN)
+                                               aurora::aisa::atom::ADD, true)
                            .encode(),
                        aurora::aisa::make_exit().encode()},
-                      "64-bit atomic");
-        expect_reject("atoms64_shared",
-                      {aurora::aisa::make_atoms(4, 10, 6, 8,
-                                                aurora::aisa::TYP_U64,
-                                                aurora::aisa::atom::ADD)
+                      "signed modifier");
+        expect_reject("atom128",
+                      {aurora::aisa::make_atom(4, 10, 6, 8,
+                                               aurora::aisa::TYP_128,
+                                               aurora::aisa::atom::ADD)
                            .encode(),
                        aurora::aisa::make_exit().encode()},
-                      "64-bit shared atomic");
+                      "128-bit");
     }
 
     // Matrix breadth: std430 mat4/mat3 storage buffers, matrix*vector,
@@ -1610,6 +1610,203 @@ int main() {
                                     "cycles, %u mismatches (smem=%u B)\n",
                                     static_cast<unsigned long long>(
                                         shr.cycles), sbad, shk.smem_bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    // All-selector 64-bit global/shared atomics (G2.9 continuation):
+    // atomic64_breadth.spv exercises every selector, signed .S64 MIN/MAX,
+    // shared ATOMS and shared 32-lane contention on the RTL model.
+    {
+        std::vector<uint8_t> bspv;
+        const std::string bpath =
+            std::string(AURORA_SPV_DIR) + "/atomic64_breadth.spv";
+        CHECK(read_file(bpath.c_str(), &bspv));
+        if (!bspv.empty()) {
+            aurora::CompileResult bcr =
+                aurora::compile_spirv(bspv.data(), bspv.size(), opts);
+            CHECK(bcr.ok);
+            if (!bcr.ok) {
+                std::fprintf(stderr, "test_sim_backend: atomic64_breadth: %s\n",
+                             bcr.error.c_str());
+            } else {
+                CHECK(bcr.bindings.size() == 4);
+                aurora::Memory bmem;
+                const uint64_t bb = bmem.allocate(4096, 64, &err);
+                const uint64_t sb = bmem.allocate(4096, 64, &err);
+                const uint64_t ob = bmem.allocate(8192, 64, &err);
+                const uint64_t oi = bmem.allocate(4096, 64, &err);
+                CHECK(bb && sb && ob && oi);
+                if (bb && sb && ob && oi && bcr.bindings.size() == 4) {
+                    std::vector<uint8_t> vb(4096, 0), vs(4096, 0),
+                        vo(8192, 0), voi(4096, 0);
+                    auto put_at = [](std::vector<uint8_t>& v, size_t index,
+                                     uint64_t x) {
+                        std::memcpy(v.data() + 8 * index, &x, 8);
+                    };
+                    auto get_at = [](const std::vector<uint8_t>& v,
+                                     size_t index) {
+                        uint64_t x = 0;
+                        std::memcpy(&x, v.data() + 8 * index, 8);
+                        return x;
+                    };
+                    const uint64_t mask_lo =
+                        (0xFFFF0000ull << 32) | 0xFFFFFFFFull;
+                    const uint64_t op_and =
+                        (0x00FF00FFull << 32) | 0x00FF00FFull;
+                    const uint64_t op_or_hi = 0x80000000ull << 32;
+                    const uint64_t op_xor =
+                        (0xFFFF0000ull << 32) | 0xFFFF0000ull;
+                    const uint64_t exch_mid = 0xFEDCBA98ull << 32;
+                    const uint64_t new_cas = 0x200000000ull;
+                    const uint64_t xor_base =
+                        (0xAAAA5555ull << 32) | 0xAAAA5555ull;
+                    const uint64_t one_hi = 1ull << 32;
+                    for (uint32_t i = 0; i < 32; ++i) {
+                        const uint64_t u = i;
+                        put_at(vb, 0 * 32 + i, u * 10);
+                        put_at(vb, 1 * 32 + i, u + 100);
+                        put_at(vb, 2 * 32 + i, u + 100);
+                        put_at(vb, 3 * 32 + i, mask_lo ^ u);
+                        put_at(vb, 4 * 32 + i, one_hi + u);
+                        put_at(vb, 5 * 32 + i, xor_base ^ u);
+                        put_at(vb, 6 * 32 + i,
+                               (0x12345678ull << 32) | u);
+                        put_at(vb, 7 * 32 + i, one_hi + u);
+                        const int64_t sv = static_cast<int64_t>(i);
+                        put_at(vs, 0 * 32 + i,
+                               static_cast<uint64_t>(sv - 100));
+                        put_at(vs, 1 * 32 + i,
+                               static_cast<uint64_t>(sv - 100));
+                    }
+                    CHECK(bmem.write(bb, vb.data(), vb.size(), &err) &&
+                              bmem.write(sb, vs.data(), vs.size(), &err) &&
+                              bmem.write(ob, vo.data(), vo.size(), &err) &&
+                              bmem.write(oi, voi.data(), voi.size(), &err));
+                    aurora::Kernel bk;
+                    bk.name = "atomic64_breadth";
+                    bk.code = bcr.code;
+                    bk.entry_pc = bcr.entry_pc[0];
+                    bk.smem_bytes = bcr.smem_bytes;
+                    bk.num_gprs = bcr.num_gprs;
+                    bk.launch.grid[0] = 1;
+                    bk.launch.grid[1] = 1;
+                    bk.launch.grid[2] = 1;
+                    bk.launch.block[0] = bcr.local_size[0];
+                    bk.launch.block[1] = 1;
+                    bk.launch.block[2] = 1;
+                    bk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                    put(&bk.constants, aurora::abi::HEADER_GRID, 1u);
+                    put(&bk.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                    put(&bk.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                    put(&bk.constants, aurora::abi::HEADER_BLOCK, 32u);
+                    put(&bk.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                    put(&bk.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                    put(&bk.constants, aurora::abi::HEADER_SMEM,
+                        bk.smem_bytes);
+                    const uint64_t baddrs[4] = {bb, sb, ob, oi};
+                    const uint64_t branges[4] = {4096, 4096, 8192, 4096};
+                    for (size_t i = 0; i < 4; ++i) {
+                        put(&bk.constants,
+                            bcr.bindings[i].const_bank_offset, baddrs[i]);
+                        put(&bk.constants,
+                            bcr.bindings[i].const_bank_offset + 8,
+                            branges[i]);
+                    }
+                    aurora::DispatchResult br =
+                        backend->dispatch(bk, bmem);
+                    CHECK(br.ok);
+                    if (!br.ok) {
+                        std::fprintf(stderr,
+                                     "test_sim_backend: atomic64_breadth: %s\n",
+                                     br.fault.message.c_str());
+                    } else {
+                        CHECK(bmem.read(bb, vb.data(), vb.size(), &err) &&
+                                  bmem.read(sb, vs.data(), vs.size(), &err) &&
+                                  bmem.read(ob, vo.data(), vo.size(), &err) &&
+                                  bmem.read(oi, voi.data(), voi.size(), &err));
+                        uint32_t bad = 0;
+                        auto chk = [&](size_t index, uint64_t want) {
+                            if (get_at(vo, index) != want) ++bad;
+                        };
+                        auto chks = [&](size_t index, int64_t want) {
+                            if (get_at(voi, index) !=
+                                static_cast<uint64_t>(want))
+                                ++bad;
+                        };
+                        uint64_t old_cont[32] = {};
+                        for (uint32_t i = 0; i < 32; ++i) {
+                            const uint64_t u = i;
+                            const uint64_t add_old = u * 10;
+                            const uint64_t add_final = add_old + u + 1;
+                            const uint64_t min_old = u + 100;
+                            const uint64_t min_final = u + 50;
+                            const uint64_t max_old = u + 100;
+                            const uint64_t max_final = u + 150;
+                            const uint64_t and_old = mask_lo ^ u;
+                            const uint64_t and_op = (u << 12) ^ op_and;
+                            const uint64_t and_final = and_old & and_op;
+                            const uint64_t or_old = one_hi + u;
+                            const uint64_t or_op = (u << 20) | op_or_hi;
+                            const uint64_t or_final = or_old | or_op;
+                            const uint64_t xor_old = xor_base ^ u;
+                            const uint64_t xor_op = (u << 24) ^ op_xor;
+                            const uint64_t xor_final = xor_old ^ xor_op;
+                            const uint64_t exch_old =
+                                (0x12345678ull << 32) | u;
+                            const uint64_t exch_new = exch_mid | (u + 7);
+                            const uint64_t cas_old = one_hi + u;
+                            const uint64_t cas_new = new_cas | u;
+                            const uint64_t cas_final =
+                                (i & 1u) ? cas_old : cas_new;
+                            const uint64_t old[8] = {
+                                add_old, min_old, max_old, and_old,
+                                or_old, xor_old, exch_old, cas_old};
+                            const uint64_t fin[8] = {
+                                add_final, min_final, max_final, and_final,
+                                or_final, xor_final, exch_new, cas_final};
+                            const int64_t smin_old =
+                                static_cast<int64_t>(i) - 100;
+                            const int64_t smin_op =
+                                static_cast<int64_t>(i) + 50;
+                            const int64_t smin_final =
+                                std::min(smin_old, smin_op);
+                            const int64_t smax_old =
+                                static_cast<int64_t>(i) - 100;
+                            const int64_t smax_final =
+                                static_cast<int64_t>(i) + 40;
+                            for (uint32_t g = 0; g < 8; ++g) {
+                                chk(g * 32 + i, old[g]);
+                                chk((8 + g) * 32 + i, old[g]);
+                                chk((16 + g) * 32 + i, fin[g]);
+                                if (get_at(vb, g * 32 + i) != fin[g])
+                                    ++bad;
+                            }
+                            chks(i, smin_old);
+                            chks(32 + i, smax_old);
+                            chks(64 + i, smin_old);
+                            chks(96 + i, smax_old);
+                            chks(128 + i, smin_final);
+                            chks(160 + i, smax_final);
+                            if (get_at(vs, i) !=
+                                static_cast<uint64_t>(smin_final))
+                                ++bad;
+                            if (get_at(vs, 32 + i) !=
+                                static_cast<uint64_t>(smax_final))
+                                ++bad;
+                            old_cont[i] = get_at(vo, 24 * 32 + i);
+                        }
+                        std::sort(old_cont, old_cont + 32);
+                        for (uint32_t i = 0; i < 32; ++i)
+                            if (old_cont[i] != i) ++bad;
+                        if (get_at(vo, 24 * 32 + 32) != 32) ++bad;
+                        CHECK(bad == 0);
+                        std::printf("atomic64_breadth RTL: 1x32 threads, "
+                                    "%llu cycles, %u mismatches (smem=%u B)\n",
+                                    static_cast<unsigned long long>(
+                                        br.cycles), bad, bk.smem_bytes);
                     }
                 }
             }

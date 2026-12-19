@@ -1799,6 +1799,9 @@ def _typ_suffix(inst: Instruction, info: OpInfo) -> str:
         return ""
     mode = info.typ_mode
     if mode == TM_MEM:
+        if (info.cls == CLS_MEM and info.op in (10, 11, 12) and
+                typ == TYP_U64 and inst.sat):
+            return "S64"
         return _MEM_SUFFIX.get(typ, f"T{typ}")
     if mode == TM_UNSIGNED:
         if typ == 1:
@@ -1820,7 +1823,9 @@ def _mnemonic_suffix(inst: Instruction, info: OpInfo) -> str:
     suffix = _typ_suffix(inst, info)
     if suffix:
         parts.append(suffix)
-    if inst.sat:
+    signed64_atomic = (info.cls == CLS_MEM and info.op in (10, 11, 12) and
+                       inst.typ == TYP_U64 and inst.sat)
+    if inst.sat and not signed64_atomic:
         parts.append("SAT")
     if not parts:
         return ""

@@ -8,11 +8,13 @@
 //
 // Scenario syntax (one command per line, '#' starts a comment):
 //   req <write> <atomic> <op> <addr> <data> <cmp> <signed>
+//   req64 <write> <atomic> <op> <addr> <data64> <cmp64> <signed>
 // Fields are decimal or 0x-prefixed; <addr> is a byte offset in 32 KiB
-// shared memory and must be 4-byte aligned.
+// shared memory (4-byte aligned for req, 8-byte aligned for req64).
 //
 // For every request the TB prints:
 //   resp <index> data=0x<hex> cycles=<n>
+//   resp64 <index> data=0x<16-hex> cycles=<n>
 //
 // Build/run (see tests/atomics/run_smem.py):
 //   verilator --cc --exe --build --top-module SharedMem \
@@ -42,9 +44,10 @@ struct Req {
   bool atomic = false;
   uint32_t op = 0;
   uint32_t addr = 0;
-  uint32_t data = 0;
-  uint32_t cmp = 0;
+  uint64_t data = 0;
+  uint64_t cmp = 0;
   bool sgn = false;
+  bool wide = false;
 };
 
 static void tick() {
@@ -58,14 +61,15 @@ static void tick() {
 // Drive one request until it fires, then wait for the response. Returns the
 // response data (the old value for atomic requests, the current word for
 // plain loads).
-static uint32_t run_req(const Req &r) {
+static uint64_t run_req(const Req &r) {
   dut->io_req_valid = 1;
   dut->io_req_bits_write = r.write ? 1 : 0;
   dut->io_req_bits_addr = r.addr & 0x7fff;
-  dut->io_req_bits_data = r.data;
+  dut->io_req_bits_data = static_cast<uint32_t>(r.data);
   dut->io_req_bits_strb = 0xf;
   dut->io_req_bits_atomic = r.atomic ? 1 : 0;
   dut->io_req_bits_atomicOp = r.op & 0x7;
+  dut->io_req_bits_atomicSize = r.wide ? 3 : 2;
   dut->io_req_bits_atomicData = r.data;
   dut->io_req_bits_atomicCmp = r.cmp;
   dut->io_req_bits_atomicSigned = r.sgn ? 1 : 0;
@@ -89,7 +93,10 @@ static uint32_t run_req(const Req &r) {
       exit(2);
     }
   }
-  uint32_t data = dut->io_resp_bits_data;
+  uint64_t data = r.wide
+      ? (static_cast<uint64_t>(dut->io_resp_bits_data) |
+         (static_cast<uint64_t>(dut->io_resp_bits_dataHi) << 32))
+      : static_cast<uint64_t>(dut->io_resp_bits_data);
   tick();  // response accepted (io_resp_ready is 1)
   return data;
 }
@@ -122,6 +129,7 @@ int main(int argc, char **argv) {
   dut->io_req_bits_strb = 0;
   dut->io_req_bits_atomic = 0;
   dut->io_req_bits_atomicOp = 0;
+  dut->io_req_bits_atomicSize = 2;
   dut->io_req_bits_atomicData = 0;
   dut->io_req_bits_atomicCmp = 0;
   dut->io_req_bits_atomicSigned = 0;
@@ -138,7 +146,8 @@ int main(int argc, char **argv) {
     std::istringstream ss(line);
     std::string cmd;
     if (!(ss >> cmd)) continue;
-    if (cmd != "req") {
+    const bool wide = cmd == "req64";
+    if (cmd != "req" && !wide) {
       fprintf(stderr, "tb_smem: unknown command '%s'\n", cmd.c_str());
       return 1;
     }
@@ -153,17 +162,24 @@ int main(int argc, char **argv) {
     r.atomic = a != 0;
     r.op = op;
     r.addr = (uint32_t)std::strtoul(addr.c_str(), nullptr, 0);
-    r.data = (uint32_t)std::strtoul(data.c_str(), nullptr, 0);
-    r.cmp = (uint32_t)std::strtoul(cmp.c_str(), nullptr, 0);
+    r.data = std::strtoull(data.c_str(), nullptr, 0);
+    r.cmp = std::strtoull(cmp.c_str(), nullptr, 0);
     r.sgn = sg != 0;
-    if (r.addr & 3) {
+    r.wide = wide;
+    if (r.addr & (wide ? 7 : 3)) {
       fprintf(stderr, "tb_smem: misaligned address 0x%x\n", r.addr);
       return 1;
     }
     uint64_t t0 = cycle_count;
-    uint32_t got = run_req(r);
-    printf("resp %d data=0x%08x cycles=%llu\n", index, got,
-           (unsigned long long)(cycle_count - t0));
+    uint64_t got = run_req(r);
+    if (wide)
+      printf("resp64 %d data=0x%016llx cycles=%llu\n", index,
+             (unsigned long long)got,
+             (unsigned long long)(cycle_count - t0));
+    else
+      printf("resp %d data=0x%08x cycles=%llu\n", index,
+             static_cast<uint32_t>(got),
+             (unsigned long long)(cycle_count - t0));
     index++;
   }
 
