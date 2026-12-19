@@ -120,23 +120,32 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // It owns the central TLB/PWC/walker for the CP and all CUs; its walker
   // uses the same CP-VM arbiter slot as the A1a CpVMU.
   val sharedMmuOpt =
-    if (c.sharedMmu) Some(Module(new SharedMmu(c, 1 + c.numCU))) else None
+    if (c.sharedMmu) Some(Module(new SharedMmu(c, 1 + c.numCU + 1))) else None
+  // A4a/A1e: one graphics memory translator sits between the rasterizer, ROP
+  // and primitive assembler slave ports and the arbiter's three graphics
+  // master slots. With translation disabled (the reset default) it is a
+  // combinational pass-through, so physical timing is unchanged. Its internal
+  // walker uses one additional arbiter slot in the non-shared build.
+  val gfx = Module(new GfxMemTranslator(c))
+  gfx.io.in(0) <> raster.io.mem
+  gfx.io.in(1) <> rop.io.mem
+  gfx.io.in(2) <> asm.io.mem
   // G4.5: the MCU aperture adds a device-IOMMU page walker and a PASID-table
   // loader master (the aperture data itself still leaves on `mcu.io.mem`).
-  val arb = Module(new MemArbiter(c, cuMasters + 8))
+  val arb = Module(new MemArbiter(c, cuMasters + 9))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
   }
   arb.io.in(cuMasters) <> cp.io.mem
   arb.io.in(cuMasters + 1) <> mcu.io.mem
-  arb.io.in(cuMasters + 2) <> raster.io.mem
-  arb.io.in(cuMasters + 3) <> rop.io.mem
+  arb.io.in(cuMasters + 2) <> gfx.io.out(0)
+  arb.io.in(cuMasters + 3) <> gfx.io.out(1)
   arb.io.in(cuMasters + 4) <> mcu.io.iommuMem
   arb.io.in(cuMasters + 5) <> mcu.io.iommuPtMem
-  arb.io.in(cuMasters + 6) <> asm.io.mem
+  arb.io.in(cuMasters + 6) <> gfx.io.out(2)
   // A1a/A1d: the CP-VM (or shared-hierarchy) page-table walker shares the
-  // same merged L2 path.
+  // same merged L2 path. The graphics translator walker uses the next slot.
   if (c.sharedMmu) {
     arb.io.in(cuMasters + 7) <> sharedMmuOpt.get.io.mem
     cp.io.mmuMem.req.ready := false.B
@@ -145,6 +154,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   } else {
     arb.io.in(cuMasters + 7) <> cp.io.mmuMem
   }
+  arb.io.in(cuMasters + 8) <> gfx.io.mmuMem
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
@@ -632,6 +642,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       cresp.bits := sh.io.resp(1 + i).bits
       sh.io.resp(1 + i).ready := cresp.ready
     }
+    val gsreq = gfx.io.sharedMmuReq.get
+    val gsresp = gfx.io.sharedMmuResp.get
+    val gport = 1 + c.numCU
+    sh.io.req(gport).valid := gsreq.valid
+    sh.io.req(gport).bits := gsreq.bits
+    gsreq.ready := sh.io.req(gport).ready
+    gsresp.valid := sh.io.resp(gport).valid
+    gsresp.bits := sh.io.resp(gport).bits
+    sh.io.resp(gport).ready := gsresp.ready
+    gfx.io.sharedMmuStats.get := sh.io.portStats(gport)
     shAppliedFlush := sh.io.appliedFlush
     shAppliedFlushAsid := sh.io.appliedFlushAsid
     shAppliedFlushAsidVal := sh.io.appliedFlushAsidVal
@@ -675,6 +695,23 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // `ptEnable=0` preserves the legacy physical-address CP ABI.
   val cpPtAnyEnable = cp.io.rings.map(_.ptEnable).reduce(_ || _)
   val cpOwnsMmu = cpEnableSrc && cpPtAnyEnable
+  // A4a/A1e: graphics-memory translation uses the same per-context PT record
+  // as the CP/CU path while the ring path owns graphics; the legacy host
+  // graphics path uses the global MMU_* window (MMU_ENABLE=0 at reset).
+  gfx.io.enable := Mux(cpEnableSrc, cpOwnsMmu && cp.io.mmuEnable, mmuEnable)
+  gfx.io.satp := Mux(cpEnableSrc, cp.io.mmuSatp, mmuSatp)
+  gfx.io.vmid := Mux(cpEnableSrc, cp.io.mmuVmid, mmuVmid)
+  gfx.io.context := Mux(cpEnableSrc, cp.io.activeCtx.pad(8), 0.U(8.W))
+  gfx.io.flush := cpVmFlushPulse || anyMmuFlush
+  gfx.io.flushAsid := cpAutoFlushAsid || cpVmFlushAsidPulse || anyMmuFlushAsid
+  gfx.io.flushAsidVal := Mux(cpAutoFlushAsid, cpAutoFlushAsidVal,
+    Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, anyMmuFlushAsidVal))
+  val gfxFaultClearPulse = RegInit(false.B)
+  gfxFaultClearPulse := false.B
+  gfx.io.faultClear := gfxFaultClearPulse || anyMmuFlush || shAppliedFlush
+  raster.io.memFault := gfx.io.portFault(0)
+  rop.io.memFault := gfx.io.portFault(1)
+  asm.io.memFault := gfx.io.portFault(2)
   val cuFlushAsidPulse = WireDefault(false.B)
   cuFlushAsidPulse := Mux(cpOwnsMmu,
     cpAutoFlushAsid || anyMmuFlushAsid, anyMmuFlushAsid) ||
@@ -1089,6 +1126,27 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         cp.io.copyStats.lastLinesWritten,
       HostRegs.COPY_RESERVED_0.U(16.W) -> 0.U(32.W),
       HostRegs.COPY_RESERVED_1.U(16.W) -> 0.U(32.W),
+      // A4a/A1e graphics virtual-memory evidence window (0x1e60..0x1e97).
+      HostRegs.GFX_VM_REQUESTS.U(16.W) -> gfx.io.stats.requests,
+      HostRegs.GFX_VM_TLB_HITS.U(16.W) -> gfx.io.stats.tlbHits,
+      HostRegs.GFX_VM_TLB_MISSES.U(16.W) -> gfx.io.stats.tlbMisses,
+      HostRegs.GFX_VM_WALKS.U(16.W) -> gfx.io.stats.walks,
+      HostRegs.GFX_VM_WALK_LINES.U(16.W) -> gfx.io.stats.walkLines,
+      HostRegs.GFX_VM_FAULTS.U(16.W) -> gfx.io.stats.faults,
+      HostRegs.GFX_VM_FLUSH_ASID_COUNT.U(16.W) -> gfx.io.stats.flushAsid,
+      HostRegs.GFX_VM_FLUSH_ALL_COUNT.U(16.W) -> gfx.io.stats.flushAll,
+      HostRegs.GFX_VM_LAST_FAULT_CODE.U(16.W) ->
+        Cat(0.U(12.W), gfx.io.fault.context, gfx.io.fault.engine,
+            gfx.io.fault.write, gfx.io.fault.valid, gfx.io.fault.code),
+      HostRegs.GFX_VM_LAST_FAULT_ADDR_LO.U(16.W) ->
+        gfx.io.fault.addr(31, 0),
+      HostRegs.GFX_VM_LAST_FAULT_ADDR_HI.U(16.W) ->
+        gfx.io.fault.addr(63, 32),
+      HostRegs.GFX_VM_LAST_FAULT_TAGS.U(16.W) ->
+        Cat(0.U(8.W), gfx.io.fault.engine, gfx.io.fault.context(4, 0),
+            gfx.io.fault.vmid, gfx.io.fault.asid),
+      HostRegs.GFX_VM_FAULT_CLEAR.U(16.W) -> 0.U(32.W),
+      HostRegs.GFX_VM_SHARED_FAULT_COUNT.U(16.W) -> shStats.faultGraphics,
       // G7.6b precise fault evidence (CP per context, CU0 sticky).
       HostRegs.CP_CTX_FAULT_PC.U(16.W) -> cpSelFaultEv.pc,
       HostRegs.CP_CTX_FAULT_ADDR_LO.U(16.W) -> cpSelFaultEv.addr(31, 0),
@@ -1465,6 +1523,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.CP_CTX_PT_VMID.U(16.W)) {
         cpPtVmid(cpCtxSel) := io.host.wdata(7, 0)
+      }
+      is(HostRegs.GFX_VM_FAULT_CLEAR.U(16.W)) {
+        when(io.host.wdata(0)) { gfxFaultClearPulse := true.B }
       }
       is(HostRegs.CP_VM_FLUSH.U(16.W)) {
         when(io.host.wdata(0)) { cpVmFlushPulse := true.B }

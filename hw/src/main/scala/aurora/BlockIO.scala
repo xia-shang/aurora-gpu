@@ -228,8 +228,12 @@ class ROPIO(c: AuroraConfig) extends Bundle {
   /** One-cycle completion pulse. */
   val done = Output(Bool())
   val passed = Output(UInt(32.W))
-  /** 0 none, 1 bad config, 2 out-of-range fragment, 3 unsupported config. */
+  /** 0 none, 1 bad config, 2 out-of-range fragment, 3 unsupported config,
+    * 4 graphics memory translation fault. */
   val fault = Output(UInt(8.W))
+  /** Graphics translation fault from the top-level memory translator (0 none,
+    * 4 = Sv39 translation fault). Checked while busy in any wait state. */
+  val memFault = Input(UInt(8.W))
   /** Pixels filled by the last fast-clear job (0 for fragment jobs). */
   val cleared = Output(UInt(32.W))
   /** 64-byte line writes issued by the last fast-clear job. */

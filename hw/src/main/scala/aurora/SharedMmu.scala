@@ -7,6 +7,7 @@ import chisel3.util._
 object SharedMmuEngine {
   val CP = 0
   val CU = 1
+  val Graphics = 2
 }
 
 /** One request to the shared GPU translation service (docs/mmu-integration.md §8).
@@ -78,6 +79,7 @@ class SharedMmuStats extends Bundle {
   val faultCP = UInt(32.W)
   val faultCUData = UInt(32.W)
   val faultCUFetch = UInt(32.W)
+  val faultGraphics = UInt(32.W)
   val lastFaultValid = Bool()
   val lastFaultCode = UInt(8.W)
   val lastFaultAddr = UInt(64.W)
@@ -218,6 +220,7 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val faultCpCnt = RegInit(0.U(32.W))
   val faultCuDataCnt = RegInit(0.U(32.W))
   val faultCuFetchCnt = RegInit(0.U(32.W))
+  val faultGraphicsCnt = RegInit(0.U(32.W))
   val lastValid = RegInit(false.B)
   val lastCode = RegInit(0.U(8.W))
   val lastAddr = RegInit(0.U(64.W))
@@ -542,6 +545,8 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
       lastContext := respReg.context
       when(respReg.engine === SharedMmuEngine.CP.U) {
         faultCpCnt := faultCpCnt + 1.U
+      }.elsewhen(respReg.engine === SharedMmuEngine.Graphics.U) {
+        faultGraphicsCnt := faultGraphicsCnt + 1.U
       }.elsewhen(respReg.exec) {
         faultCuFetchCnt := faultCuFetchCnt + 1.U
       }.otherwise {
@@ -623,6 +628,7 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   io.stats.faultCP := faultCpCnt
   io.stats.faultCUData := faultCuDataCnt
   io.stats.faultCUFetch := faultCuFetchCnt
+  io.stats.faultGraphics := faultGraphicsCnt
   io.stats.lastFaultValid := lastValid
   io.stats.lastFaultCode := lastCode
   io.stats.lastFaultAddr := lastAddr

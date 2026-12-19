@@ -371,7 +371,8 @@ class DrawEngine(c: AuroraConfig) extends Module {
       when(io.raster.done) {
         when(io.raster.fault =/= 0.U) {
           faultReg := true.B
-          faultCodeReg := CpFault.Raster.U(8.W)
+          faultCodeReg := Mux(io.raster.fault === 4.U,
+            CpFault.GfxVm.U(8.W), CpFault.Raster.U(8.W))
           doneReg := true.B
           state := sIdle
         }.otherwise {
@@ -407,7 +408,8 @@ class DrawEngine(c: AuroraConfig) extends Module {
       when(io.rop.done) {
         when(io.rop.fault =/= 0.U) {
           faultReg := true.B
-          faultCodeReg := CpFault.Rop.U(8.W)
+          faultCodeReg := Mux(io.rop.fault === 4.U,
+            CpFault.GfxVm.U(8.W), CpFault.Rop.U(8.W))
           doneReg := true.B
           state := sIdle
         }.otherwise {
@@ -437,7 +439,8 @@ class DrawEngine(c: AuroraConfig) extends Module {
       when(io.rop.done) {
         when(io.rop.fault =/= 0.U) {
           faultReg := true.B
-          faultCodeReg := CpFault.Rop.U(8.W)
+          faultCodeReg := Mux(io.rop.fault === 4.U,
+            CpFault.GfxVm.U(8.W), CpFault.Rop.U(8.W))
         }
         doneReg := true.B
         state := sIdle

@@ -10,18 +10,20 @@ document on product scope, this document wins. The generic modern GPU block
 decomposition, gap table and A0–A6 evolution phases are in
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md).
 
-**Snapshot (2026-12-19).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-de-tensor) is complete. The latest merged feature increments are G6.6n
-seamless cross-face cube filtering, G6.5h 4x/8x alpha-to-coverage and
-alpha-to-one, A2e bounded hardware completion-queue writer/DMA with IRQ
-status, and G2.8 narrow-address scalar 64-bit global memory. The combined
-post-merge rebuild and targeted regression batch is recorded in
-[`06-verification.md`](06-verification.md) §9: 133 CTest entries / 77 skipped
-without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` 54
-rows (52 passed + 2 skipped), and Python 561 tests / 5 skipped, with the
+**Snapshot (2026-12-20).** P0 (scope freeze, docs de-tensor, release-gate/CTS
+de-tensor) is complete. The latest feature increments include A4a/A1e
+graphics memory translation (`GfxMemTranslator` for rasterizer/ROP/primitive
+assembler buffers, per-context `GFX_VM_*` evidence, shared-hierarchy engine
+class 2), G6.6n seamless cross-face cube filtering, G6.5h 4x/8x
+alpha-to-coverage and alpha-to-one, A2e bounded hardware completion-queue
+writer/DMA with IRQ status, and G2.8 narrow-address scalar 64-bit global
+memory. The combined rebuild and targeted regression batch is recorded in
+[`06-verification.md`](06-verification.md) §9: 137 CTest entries / 80 skipped
+without optional simulators or `DEQP_VK_BIN` (host CTest binaries were not
+rebuilt in the focused A4a/A1e slice), and Python 573 tests / 5 skipped, with the
 checked-in default contracts unchanged (vecadd 1,018 / saxpy 6,138 /
 shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
-`max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Merged on master:
+`max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Merged baseline on master:
 - **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
   indexed draw, strip/fan restart, adjacency, instancing/divisors, wide lines
   1..8), clipping/culling/viewport, top-left rule and 2x2 quads,

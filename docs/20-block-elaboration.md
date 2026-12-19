@@ -174,12 +174,15 @@ Result on the measured revision:
 | `L2` | 239 | 1 | — | match |
 | `GpuMcu` | 215 | 1 | — | match |
 | `CP` (`CommandProcessor`) | 362 | 1 | — | match |
-| `ROP` | 105 | 1 | — | match |
+| `ROP` | 106 | 1 | — | match |
 | `CU` (`ComputeUnit`, fast) | 173 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`) | 169 | 2 | — | pass |
 
 The `ROP` count includes the two G6.5h `RopConfig` inputs
-(`alphaToCoverage`/`alphaToOne`). The standalone blocks keep ports that
+(`alphaToCoverage`/`alphaToOne`) and the A4a/A1e `memFault` translation-fault
+input. The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
+`AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`); the ABI check
+reports `L2 239 / GpuMcu 215 / CP 384 / ROP 106 / CU 173` ports, all OK. The standalone blocks keep ports that
 firtool drops from the monolithic instance (unused or optimised away in
 context); the top connects all of them,
 leaving open the outputs it does not consume (`/* unused */`). That is the

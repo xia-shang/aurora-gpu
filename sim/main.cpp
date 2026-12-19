@@ -770,6 +770,23 @@ static constexpr uint16_t REG_COPY_LAST_LINES_WRITTEN = 0x1e54;
 static constexpr uint16_t REG_COPY_RESERVED_0 = 0x1e58;
 static constexpr uint16_t REG_COPY_RESERVED_1 = 0x1e5c;
 static constexpr uint16_t REG_COPY_END = 0x1e60;
+// A4a/A1e graphics virtual-memory translation evidence window (0x1e60..0x1e97).
+static constexpr uint16_t REG_GFX_VM_BASE = 0x1e60;
+static constexpr uint16_t REG_GFX_VM_REQUESTS = 0x1e60;
+static constexpr uint16_t REG_GFX_VM_TLB_HITS = 0x1e64;
+static constexpr uint16_t REG_GFX_VM_TLB_MISSES = 0x1e68;
+static constexpr uint16_t REG_GFX_VM_WALKS = 0x1e6c;
+static constexpr uint16_t REG_GFX_VM_WALK_LINES = 0x1e70;
+static constexpr uint16_t REG_GFX_VM_FAULTS = 0x1e74;
+static constexpr uint16_t REG_GFX_VM_FLUSH_ASID_COUNT = 0x1e78;
+static constexpr uint16_t REG_GFX_VM_FLUSH_ALL_COUNT = 0x1e7c;
+static constexpr uint16_t REG_GFX_VM_LAST_FAULT_CODE = 0x1e80;
+static constexpr uint16_t REG_GFX_VM_LAST_FAULT_ADDR_LO = 0x1e84;
+static constexpr uint16_t REG_GFX_VM_LAST_FAULT_ADDR_HI = 0x1e88;
+static constexpr uint16_t REG_GFX_VM_LAST_FAULT_TAGS = 0x1e8c;
+static constexpr uint16_t REG_GFX_VM_FAULT_CLEAR = 0x1e90;
+static constexpr uint16_t REG_GFX_VM_SHARED_FAULT_COUNT = 0x1e94;
+static constexpr uint16_t REG_GFX_VM_END = 0x1e98;
 // A3b pipelined L2/fabric evidence window (0x16c0..0x16df).
 static constexpr uint16_t REG_L2_PIPE_CFG = 0x16c0;
 static constexpr uint16_t REG_L2_PIPE_MAX_OUT = 0x16c4;
@@ -984,7 +1001,10 @@ static void coh_put_word(uint64_t addr, uint32_t v) {
                    (unsigned long long)addr);
       std::exit(1);
     }
-    tick();
+    // Advance through the full memory-port service path: a pending L2 flush
+    // or dirty-line clean triggered by an earlier GPU event may still need
+    // external memory writeback/response completion before coherence starts.
+    step();
   }
   mem_put_word(addr, v);
   dut->io_coh_valid = 0;

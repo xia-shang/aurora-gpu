@@ -2617,5 +2617,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     }
   }
 
+  // Graphics memory translation fault: stop without issuing any further
+  // memory traffic and report a precise translation fault (code 4).
+  when(busy && io.memFault =/= 0.U) {
+    fault := 4.U
+    state := sFinish
+  }
+
   when(busy) { cycles := cycles + 1.U }
 }

@@ -56,6 +56,13 @@ class TestHostMmioWindows(unittest.TestCase):
             "COPY_LAST_FAULT_ADDR_HI", "COPY_LAST_CYCLES", "COPY_LAST_BYTES",
             "COPY_LAST_LINES_READ", "COPY_LAST_LINES_WRITTEN",
             "COPY_RESERVED_0", "COPY_RESERVED_1", "COPY_END",
+            "GFX_VM_BASE", "GFX_VM_REQUESTS", "GFX_VM_TLB_HITS",
+            "GFX_VM_TLB_MISSES", "GFX_VM_WALKS", "GFX_VM_WALK_LINES",
+            "GFX_VM_FAULTS", "GFX_VM_FLUSH_ASID_COUNT",
+            "GFX_VM_FLUSH_ALL_COUNT", "GFX_VM_LAST_FAULT_CODE",
+            "GFX_VM_LAST_FAULT_ADDR_LO", "GFX_VM_LAST_FAULT_ADDR_HI",
+            "GFX_VM_LAST_FAULT_TAGS", "GFX_VM_FAULT_CLEAR",
+            "GFX_VM_SHARED_FAULT_COUNT", "GFX_VM_END",
             "ROP_EARLY_Z", "ROP_EZ_COUNT_OUT", "ROP_EZ_TESTED",
             "ROP_EZ_REJECTED", "ROP_EZ_SHADED", "ROP_EZ_CYCLES",
             "ROP_DEPTH_BOUNDS", "ROP_DEPTH_BOUNDS_MIN",
@@ -471,6 +478,32 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["COPY_STATUS"], 0x1E00)
         self.assertEqual(self.regs["COPY_LAST_FAULT"], 0x1E3C)
         self.assertEqual(self.regs["COPY_END"], 0x1E60)
+        # A4a/A1e graphics memory translation window (0x1e60..0x1e97), in the
+        # free tail after COPY/FILL and before the assembler window.
+        gfx_vm = set(self.window("GFX_VM_BASE", "GFX_VM_END"))
+        self.assertEqual(len(gfx_vm), 0x38)  # 14 32-bit registers
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm),
+                            ("CP packet", cp_pkt),
+                            ("MCU scheduler", mcu_sched),
+                            ("L2 pipe", l2_pipe), ("launch3d", launch3d),
+                            ("CP engine", cp_eng), ("kernel ring", kcmd),
+                            ("A2b", a2b), ("A2c", a2c),
+                            ("shared MMU", sh_mmu), ("A2d", a2d),
+                            ("extended L2 slices", slice_ex),
+                            ("L2 QoS", qos), ("hardware CQ", hwcq),
+                            ("COPY/FILL", copy_win)):
+            self.assertFalse(gfx_vm & block,
+                             f"graphics VM window overlaps {name}")
+        self.assertFalse(gfx_vm & depth_state,
+                         "graphics VM window overlaps depth state")
+        self.assertTrue(all(0x1e60 <= a < 0x2000 for a in gfx_vm))
+        self.assertEqual(self.regs["GFX_VM_BASE"], 0x1E60)
+        self.assertEqual(self.regs["GFX_VM_LAST_FAULT_CODE"], 0x1E80)
+        self.assertEqual(self.regs["GFX_VM_FAULT_CLEAR"], 0x1E90)
+        self.assertEqual(self.regs["GFX_VM_END"], 0x1E98)
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -818,6 +851,22 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_HWCQ_CFG_COUNT": "HWCQ_CFG_COUNT",
             "REG_HWCQ_ABORTS": "HWCQ_ABORTS",
             "REG_HWCQ_END": "HWCQ_END",
+            "REG_GFX_VM_BASE": "GFX_VM_BASE",
+            "REG_GFX_VM_REQUESTS": "GFX_VM_REQUESTS",
+            "REG_GFX_VM_TLB_HITS": "GFX_VM_TLB_HITS",
+            "REG_GFX_VM_TLB_MISSES": "GFX_VM_TLB_MISSES",
+            "REG_GFX_VM_WALKS": "GFX_VM_WALKS",
+            "REG_GFX_VM_WALK_LINES": "GFX_VM_WALK_LINES",
+            "REG_GFX_VM_FAULTS": "GFX_VM_FAULTS",
+            "REG_GFX_VM_FLUSH_ASID_COUNT": "GFX_VM_FLUSH_ASID_COUNT",
+            "REG_GFX_VM_FLUSH_ALL_COUNT": "GFX_VM_FLUSH_ALL_COUNT",
+            "REG_GFX_VM_LAST_FAULT_CODE": "GFX_VM_LAST_FAULT_CODE",
+            "REG_GFX_VM_LAST_FAULT_ADDR_LO": "GFX_VM_LAST_FAULT_ADDR_LO",
+            "REG_GFX_VM_LAST_FAULT_ADDR_HI": "GFX_VM_LAST_FAULT_ADDR_HI",
+            "REG_GFX_VM_LAST_FAULT_TAGS": "GFX_VM_LAST_FAULT_TAGS",
+            "REG_GFX_VM_FAULT_CLEAR": "GFX_VM_FAULT_CLEAR",
+            "REG_GFX_VM_SHARED_FAULT_COUNT": "GFX_VM_SHARED_FAULT_COUNT",
+            "REG_GFX_VM_END": "GFX_VM_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

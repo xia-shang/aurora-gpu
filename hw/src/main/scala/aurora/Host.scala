@@ -627,6 +627,32 @@ object HostRegs {
   val COPY_RESERVED_1 = 0x1e5c          // RO zero
   val COPY_END = 0x1e60
 
+  // Graphics virtual-memory translation evidence (0x1e60..0x1e97), in the
+  // free tail after the COPY/FILL window and before the assembler window at
+  // 0x2000. Covers the rasterizer, ROP and primitive-assembler memory ports.
+  // `GFX_VM_LAST_FAULT_CODE` packs bit8 valid, [7:0] detailed walker code (or
+  // 9 = unsupported graphics request attribute), bit9 write access, [11:10]
+  // engine (0 rasterizer, 1 ROP, 2 assembler) and [19:12] CP context.
+  // `GFX_VM_LAST_FAULT_TAGS` mirrors the shared-MMU tag layout.
+  val GFX_VM_BASE = 0x1e60
+  val GFX_VM_REQUESTS = 0x1e60          // RO graphics line requests translated
+  val GFX_VM_TLB_HITS = 0x1e64          // RO graphics TLB hits
+  val GFX_VM_TLB_MISSES = 0x1e68        // RO graphics TLB misses (walk starts)
+  val GFX_VM_WALKS = 0x1e6c             // RO graphics page walks started
+  val GFX_VM_WALK_LINES = 0x1e70        // RO graphics page-table line reads
+  val GFX_VM_FAULTS = 0x1e74            // RO graphics translation faults
+  val GFX_VM_FLUSH_ASID_COUNT = 0x1e78  // RO graphics flush-by-ASID pulses
+  val GFX_VM_FLUSH_ALL_COUNT = 0x1e7c   // RO graphics flush-all pulses
+  val GFX_VM_LAST_FAULT_CODE = 0x1e80   // RO bit8 valid, [7:0] code, bit9 write,
+                                        //    [11:10] engine, [19:12] context
+  val GFX_VM_LAST_FAULT_ADDR_LO = 0x1e84 // RO faulting virtual address [31:0]
+  val GFX_VM_LAST_FAULT_ADDR_HI = 0x1e88 // RO faulting virtual address [63:32]
+  val GFX_VM_LAST_FAULT_TAGS = 0x1e8c   // RO [8:0] ASID, [16:9] VMID,
+                                        //    [21:17] context, [23:22] engine
+  val GFX_VM_FAULT_CLEAR = 0x1e90       // W1P bit0: clear the sticky fault valid
+  val GFX_VM_SHARED_FAULT_COUNT = 0x1e94 // RO shared-hierarchy graphics faults
+  val GFX_VM_END = 0x1e98
+
   // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
   // window at 0x0180 always addresses context 0; this bank selects any
   // hardware context with CP_CTX_SEL. The context index is a small bit field,
