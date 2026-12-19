@@ -2293,6 +2293,11 @@ private:
                  "(i32, float, float, float, float, float, float, float, float)",
                  "declare float @aurora.texture_sample_dref_grad_3d"
                  "(i32, float, float, float, float, float, float, float, float)",
+                 "declare float @aurora.texture_sample_dref_grad_cube"
+                 "(i32, float, float, float, float, float, float, float, float)",
+                 "declare float @aurora.texture_sample_dref_grad_cube_array"
+                 "(i32, float, float, float, float, float, float, float, float, "
+                 "float)",
                  "declare float @aurora.texture_fetch(i32, i32, i32, i32)",
                  "declare float @aurora.texture_fetch_array"
                  "(i32, i32, i32, i32, i32)",
@@ -5830,10 +5835,6 @@ private:
         if (dref.ty != "float")
             return fail(error, std::string(what) +
                                    " reference must be a float");
-        if (cube && !explicit_lod)
-            return fail(error,
-                        "implicit-LOD cube shadow sampling is not supported; "
-                        "cube shadow supports explicit Lod 0 only");
         if (explicit_lod) {
             if (ins.args.size() < 7 || ins.args[5] != 2) {
                 *error = std::string(what) +
@@ -5904,29 +5905,50 @@ private:
                                 "sampled coordinate is not a direct "
                                 "smooth/noperspective fragment input (or a "
                                 "linear expression of one)");
-            out.text = tmp_expr(
-                volume
-                    ? "call float @aurora.texture_sample_dref_grad_3d(i32 " +
-                          std::to_string(image.tex_desc) + ", float " +
-                          coord.comp(0).text + ", float " + coord.comp(1).text +
-                          ", float " + coord.comp(2).text + ", float " + gxu +
-                          ", float " + gxv + ", float " + gyu + ", float " +
-                          gyv + ", float " + dref.text + ")"
-                    : (arrayed
-                           ? "call float @aurora.texture_sample_dref_grad_array("
-                                 "i32 " + std::to_string(image.tex_desc) +
-                             ", float " + coord.comp(0).text + ", float " +
-                             coord.comp(1).text + ", float " +
-                             coord.comp(2).text + ", float " + gxu +
-                             ", float " + gxv + ", float " + gyu + ", float " +
-                             gyv + ", float " + dref.text + ")"
-                           : "call float @aurora.texture_sample_dref_grad(i32 " +
-                                 std::to_string(image.tex_desc) + ", float " +
-                                 coord.comp(0).text + ", float " +
-                                 coord.comp(1).text + ", float " + gxu +
-                                 ", float " + gxv + ", float " + gyu +
-                                 ", float " + gyv + ", float " + dref.text +
-                                 ")"));
+            if (volume) {
+                out.text = tmp_expr(
+                    "call float @aurora.texture_sample_dref_grad_3d(i32 " +
+                    std::to_string(image.tex_desc) + ", float " +
+                    coord.comp(0).text + ", float " + coord.comp(1).text +
+                    ", float " + coord.comp(2).text + ", float " + gxu +
+                    ", float " + gxv + ", float " + gyu + ", float " + gyv +
+                    ", float " + dref.text + ")");
+            } else if (cube) {
+                out.text = tmp_expr(
+                    arrayed
+                        ? "call float "
+                          "@aurora.texture_sample_dref_grad_cube_array(i32 " +
+                              std::to_string(image.tex_desc) + ", float " +
+                              coord.comp(0).text + ", float " +
+                              coord.comp(1).text + ", float " +
+                              coord.comp(2).text + ", float " +
+                              coord.comp(3).text + ", float " + gxu +
+                              ", float " + gxv + ", float " + gyu +
+                              ", float " + gyv + ", float " + dref.text + ")"
+                        : "call float "
+                          "@aurora.texture_sample_dref_grad_cube(i32 " +
+                              std::to_string(image.tex_desc) + ", float " +
+                              coord.comp(0).text + ", float " +
+                              coord.comp(1).text + ", float " +
+                              coord.comp(2).text + ", float " + gxu +
+                              ", float " + gxv + ", float " + gyu +
+                              ", float " + gyv + ", float " + dref.text + ")");
+            } else if (arrayed) {
+                out.text = tmp_expr(
+                    "call float @aurora.texture_sample_dref_grad_array("
+                    "i32 " + std::to_string(image.tex_desc) + ", float " +
+                    coord.comp(0).text + ", float " + coord.comp(1).text +
+                    ", float " + coord.comp(2).text + ", float " + gxu +
+                    ", float " + gxv + ", float " + gyu + ", float " + gyv +
+                    ", float " + dref.text + ")");
+            } else {
+                out.text = tmp_expr(
+                    "call float @aurora.texture_sample_dref_grad(i32 " +
+                    std::to_string(image.tex_desc) + ", float " +
+                    coord.comp(0).text + ", float " + coord.comp(1).text +
+                    ", float " + gxu + ", float " + gxv + ", float " + gyu +
+                    ", float " + gyv + ", float " + dref.text + ")");
+            }
         }
         values_[result_id] = out;
         return true;

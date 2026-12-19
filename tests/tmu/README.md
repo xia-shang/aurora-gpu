@@ -46,13 +46,26 @@ high 16 bits and W address mode in flags bits 29..30, W (or signed TLD z) in
 `TEX.GRAD` mip depth halving (4/2/1), W repeat/mirror/opaque-white border,
 TLD z fetch, RGBA8_UINT nearest/TLD, R8 compare trilinear, plus descriptor
 faults (depth 0/257, arrayed, anisotropy, BC) and TLD z code-3 faults.
+G6.6o adds bounded rotated elliptical anisotropy and implicit-LOD cube/cube-
+array shadow compare: descriptors encode anisotropy 1/2/4/8 (codes 0..3);
+`TEX.GRAD` forms the signed derivative covariance, rotates taps along the
+major eigenvector, takes the mip LOD from the minor footprint length and
+selects 1/2/4/8 taps from squared-eigenvalue ratio tiers capped by the
+descriptor maximum (32 raw bilinear taps per mip, 8 taps for nearest).
+Fixed-LOD `TEX`/`TXL` keep the U-axis pattern extended to 8 taps. The
+shared exact Q16.16 integer contract is implemented by the RTL TMU, Python
+emulator, RefBackend and this bench (`texture_aniso_ellipse` in
+`backend.hpp`). `TEX.CUBE` (class-5 opcode 9) carries direction x/y/z, gradients and an `rc` compare
+reference for cube/cube-array implicit-LOD shadow compare with seamless
+cross-face compare taps; legacy cube compare `TEX.GRAD` (reference slot
+conflicts with z), compare+anisotropy and non-cube `TEX.CUBE` fault code 1.
 
 Last run (one-CU/two-warp SimConfig, 32 lanes, 40-bit addresses):
 
 ```text
-tmu-tb summary: cycles=18813 mem=1002 insts=311 tlds=59 txl=18 texels=5307
-                bilinear=91 trilinear=97 faults=65 hits=4927 misses=1002
-                memReqs=1002
+tmu-tb summary: cycles=20047 mem=1052 insts=321 tlds=59 txl=18 texels=6027
+                bilinear=96 trilinear=97 faults=67 hits=5617 misses=1052
+                memReqs=1052
 cache-tb summary: cycles=91 mem=9 reqs=12 hits=2 misses=9 merge=1 full=4
                   fill=9 evict=2 inv=1
 ```

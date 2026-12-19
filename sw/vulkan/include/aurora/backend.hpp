@@ -6,6 +6,7 @@
 // flat 256 MiB image and shells out to `aurora_sim` for each dispatch.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -198,16 +199,20 @@ constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
 // 2 opaque white).
 constexpr uint32_t TEXTURE_BORDER_SHIFT = 2;
 constexpr uint32_t TEXTURE_BORDER_MASK = 0x3u;
-// Bits 4..5: anisotropy exponent (0 = 1x, 1 = 2x, 2 = 4x; 3 reserved).
-// This is the sampler maximum.  TEX.GRAD selects the U or V major axis and a
-// 1/2/4 tap tier from the derivative ratio (L-infinity axis lengths; ties
-// pick U; tiers major >= 2*minor and major >= 4*minor, zero minor uses the
-// maximum); TEX/TXL have no derivatives and keep the fixed U-axis maximum.
-// The truncation is a bounded major-axis filter inside one texel, not a full
-// rotated elliptical footprint.
+// Bits 4..5: anisotropy exponent (0 = 1x, 1 = 2x, 2 = 4x, 3 = 8x).
+// This is the sampler maximum (maxSamplerAnisotropy = 8).  On TEX.GRAD the
+// descriptors' four UV derivatives form a signed 2x2 covariance matrix; its
+// larger eigenvector is the filter axis and its smaller eigenvalue selects
+// the mip LOD (minor-axis filtering).  The tap tier is the squared eigenvalue
+// ratio (>=4, >=16, >=64 -> 2/4/8 taps, capped by the sampler maximum) and
+// the taps are rotated along the eigenvector with an explicit budget of at
+// most 8 sub-samples (4 bilinear fetches each for linear filtering, 32 raw
+// fetches).  TEX/TXL have no derivatives and keep the fixed U-axis maximum
+// with the same 1/2/4/8 budget.  All arithmetic saturates in a shared exact
+// Q16.16 integer contract (texture_aniso_ellipse below).
 constexpr uint32_t TEXTURE_ANISO_SHIFT = 4;
 constexpr uint32_t TEXTURE_ANISO_MASK = 0x3u;
-constexpr uint32_t TEXTURE_ANISO_MAX = 4;
+constexpr uint32_t TEXTURE_ANISO_MAX = 8;
 // Bit 6: depth compare enable (needs format 12..15, TEX only, 1x anisotropy).
 constexpr uint32_t TEXTURE_FLAG_COMPARE = 1u << 6;
 // Bit 7: arrayed descriptor coordinate.  For a 2D descriptor this is a 2D
@@ -235,8 +240,10 @@ constexpr uint32_t TEXTURE_MAX_LAYERS = 64;
 // shared cube edge via texture_cube_seamless_tap() (seamless cross-face
 // filtering within the same cube, never across cube-array layers); zero/NaN
 // directions and out-of-range cube indices deterministically fault with code
-// 3.  Cube TLD, cube compare implicit-LOD sampling and cube shadow TEX.GRAD
-// are rejected loudly with descriptor code 1.
+// 3.  Cube TLD is rejected loudly with descriptor code 1.  Cube/cube-array
+// shadow compare supports both explicit Lod 0 TEX and the implicit-LOD
+// TEX.CUBE (class-5 opcode 9) gradient encoding; compare+anisotropy remains
+// rejected loudly.
 constexpr uint32_t TEXTURE_FLAG_CUBE = 1u << 27;
 constexpr uint32_t TEXTURE_CUBE_FACES = 6;
 constexpr uint32_t TEXTURE_CUBE_MAX_LAYERS = 60;
@@ -482,6 +489,195 @@ inline TextureCubeTap texture_cube_seamless_tap(uint32_t face, int64_t x,
     out.x = static_cast<uint32_t>(cx);
     out.y = static_cast<uint32_t>(cy);
     return out;
+}
+
+// G6.6o exact bounded rotated elliptical anisotropy contract shared by the
+// RefBackend, Python emulator, RTL TMU and TMU testbench.
+//
+// Signed scaled derivative components a,b,c,d (Q16.16 texels, saturated to
+// +/-0x7fffffff) are
+//   a = ddx_u * width,  b = ddx_v * height  (screen-X Jacobian column)
+//   c = ddy_u * width,  d = ddy_v * height  (screen-Y Jacobian column)
+// where the raw F32 derivatives use texture_dir_magnitude() (floor(min(|x|,
+// 64)*65536), NaN -> 0, inf -> 64) and dim is the descriptor base width/height.
+//
+// Covariance (symmetric, Q16.16, saturated to [0,0x7fffffff] / signed
+// [-0x7fffffff,+0x7fffffff]):
+//   xx = ((a*a + c*c) >> 16)   yy = ((b*b + d*d) >> 16)
+//   xy = floor((a*b + c*d) / 65536) (arithmetic right shift 16)
+//   trace = xx + yy,  dx = |xx - yy|
+//   qmul(u,v) = min((u*v) >> 16, 0x7fffffff)
+//   discSq = min(qmul(dx,dx) + min(4*qmul(|xy|,|xy|), 0x7fffffff), 0x7fffffff)
+//   disc   = min(isqrt(discSq << 16), 0xffffffff)
+//   lambdaMax = min((trace + disc) >> 1, 0xffffffff)
+//   lambdaMin = trace > disc ? min((trace - disc) >> 1, 0xffffffff) : 0
+// Minor/major footprint lengths are isqrt(lambda << 16), saturated to
+// 0xffffffff.  Taps: 1 when maxAniso <= 1 or lambdaMax == 0; maxAniso when
+// lambdaMin == 0; else 8/4/2 when maxAniso permits and lambdaMax is at least
+// 64/16/4 times lambdaMin; otherwise 1.
+//
+// Major-axis eigenvector: vx = lambdaMax - yy (clamped >= 0), vy = xy.  If
+// both are zero the axis is +U (cos=65536, sin=0).  Otherwise with
+// lenSq = min(qmul(vx,vx)+qmul(|vy|,|vy|), 0x7fffffff),
+// vlen = min(isqrt(lenSq << 16), 0xffffffff), cos = min((vx<<16)/vlen,
+// 65536), |sin| = min((|vy|<<16)/vlen, 65536) and sin = sign(vy)*|sin|.
+//
+// Ellipse tap s of N (0..N-1) in Q16.16 texels:
+//   off = (2*s + 1 - N) * 32768   (centres spaced one texel across N texels)
+//   du = floor(cos*off / 65536), dv = floor(sin*off / 65536)
+// The minor footprint length is the implicit-LOD rho (same lod_from_rho).
+// Fixed-LOD TEX/TXL taps (no derivatives) use U offsets
+//   ((2*s + 1 - N) * 65536) / (2*N)
+// which reproduces the historical +/-0.25 and +/-0.125/+/-0.375 patterns and
+// extends them to odd sixteenths for N=8.  Non-anisotropic TEX.GRAD (maxAniso
+// == 1) keeps the original L-infinity LOD and single-tap contract unchanged.
+constexpr uint32_t TEXTURE_ANISO_CAP = 0x7fffffffu;
+
+inline uint64_t texture_isqrt64(uint64_t x) {
+    uint64_t res = 0;
+    uint64_t bit = 1ull << 62;
+    while (bit > x) bit >>= 2;
+    while (bit != 0) {
+        if (x >= res + bit) {
+            x -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return res;
+}
+
+inline int64_t texture_floor_shr16(int64_t x) {
+    if (x >= 0) return x >> 16;
+    return -(((-x) + 65535) >> 16);
+}
+
+inline int32_t texture_scaled_deriv_signed(uint32_t bits, uint32_t dim) {
+    const uint32_t mag = texture_dir_magnitude(bits);
+    const uint64_t p = static_cast<uint64_t>(mag) * dim;
+    const uint64_t c = p > TEXTURE_ANISO_CAP ? TEXTURE_ANISO_CAP : p;
+    const bool neg = ((bits >> 31) != 0) && (c != 0);
+    return neg ? -static_cast<int32_t>(c) : static_cast<int32_t>(c);
+}
+
+struct TextureAnisoEllipse {
+    uint32_t taps = 1;
+    int32_t cos_q16 = 65536;
+    int32_t sin_q16 = 0;
+    uint32_t minor_len_q16 = 0;
+    uint32_t major_len_q16 = 0;
+};
+
+inline TextureAnisoEllipse texture_aniso_ellipse(int32_t a, int32_t b,
+                                                 int32_t c, int32_t d,
+                                                 uint32_t max_aniso) {
+    TextureAnisoEllipse e;
+    const int64_t a64 = a, b64 = b, c64 = c, d64 = d;
+    const int64_t xx_raw = a64 * a64 + c64 * c64;
+    const int64_t yy_raw = b64 * b64 + d64 * d64;
+    const int64_t xy_raw = a64 * b64 + c64 * d64;
+    const uint32_t xx = static_cast<uint32_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(xx_raw) >> 16,
+                           TEXTURE_ANISO_CAP));
+    const uint32_t yy = static_cast<uint32_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(yy_raw) >> 16,
+                           TEXTURE_ANISO_CAP));
+    const int64_t xy_sh = texture_floor_shr16(xy_raw);
+    const int32_t xy = static_cast<int32_t>(
+        std::max<int64_t>(-static_cast<int64_t>(TEXTURE_ANISO_CAP),
+                          std::min<int64_t>(
+                              static_cast<int64_t>(TEXTURE_ANISO_CAP),
+                              xy_sh)));
+    const uint64_t trace = static_cast<uint64_t>(xx) + yy;
+    const uint32_t dx = xx >= yy ? xx - yy : yy - xx;
+    auto qmul_cap = [](uint64_t u, uint64_t v) -> uint64_t {
+        return std::min<uint64_t>((u * v) >> 16, TEXTURE_ANISO_CAP);
+    };
+    const uint64_t qdx = qmul_cap(dx, dx);
+    const uint64_t axy = xy < 0 ? static_cast<uint64_t>(-xy)
+                                : static_cast<uint64_t>(xy);
+    const uint64_t qxy = qmul_cap(axy, axy);
+    const uint64_t term2 = std::min<uint64_t>(qxy * 4, TEXTURE_ANISO_CAP);
+    const uint64_t disc_sq =
+        std::min<uint64_t>(qdx + term2, TEXTURE_ANISO_CAP);
+    const uint64_t disc = std::min<uint64_t>(
+        texture_isqrt64(disc_sq << 16), 0xffffffffull);
+    const uint64_t lam_max = std::min<uint64_t>((trace + disc) >> 1,
+                                                0xffffffffull);
+    const uint64_t lam_min =
+        trace > disc
+            ? std::min<uint64_t>((trace - disc) >> 1, 0xffffffffull)
+            : 0ull;
+    e.major_len_q16 = static_cast<uint32_t>(
+        std::min<uint64_t>(texture_isqrt64(lam_max << 16), 0xffffffffull));
+    e.minor_len_q16 = static_cast<uint32_t>(
+        std::min<uint64_t>(texture_isqrt64(lam_min << 16), 0xffffffffull));
+    if (max_aniso <= 1 || lam_max == 0) {
+        e.taps = 1;
+    } else if (lam_min == 0) {
+        e.taps = max_aniso;
+    } else if (max_aniso >= 8 && lam_max >= 64ull * lam_min) {
+        e.taps = 8;
+    } else if (max_aniso >= 4 && lam_max >= 16ull * lam_min) {
+        e.taps = 4;
+    } else if (max_aniso >= 2 && lam_max >= 4ull * lam_min) {
+        e.taps = 2;
+    } else {
+        e.taps = 1;
+    }
+    const uint32_t vx = lam_max > yy
+                            ? static_cast<uint32_t>(lam_max - yy)
+                            : 0u;
+    const int64_t vy = xy;
+    if (vx == 0 && vy == 0) {
+        e.cos_q16 = 65536;
+        e.sin_q16 = 0;
+        return e;
+    }
+    const uint64_t qvx = qmul_cap(vx, vx);
+    const uint64_t avy = vy < 0 ? static_cast<uint64_t>(-vy)
+                                : static_cast<uint64_t>(vy);
+    const uint64_t qvy = qmul_cap(avy, avy);
+    const uint64_t len_sq = std::min<uint64_t>(qvx + qvy, TEXTURE_ANISO_CAP);
+    const uint64_t vlen = std::min<uint64_t>(
+        texture_isqrt64(len_sq << 16), 0xffffffffull);
+    if (vlen == 0) {
+        e.cos_q16 = 65536;
+        e.sin_q16 = 0;
+        return e;
+    }
+    e.cos_q16 = static_cast<int32_t>(
+        std::min<uint64_t>((static_cast<uint64_t>(vx) << 16) / vlen,
+                           65536ull));
+    const int32_t sin_abs = static_cast<int32_t>(
+        std::min<uint64_t>((avy << 16) / vlen, 65536ull));
+    e.sin_q16 = vy < 0 ? -sin_abs : sin_abs;
+    return e;
+}
+
+inline int32_t texture_aniso_ellipse_offset(uint32_t taps, uint32_t idx) {
+    if (taps <= 1) return 0;
+    return static_cast<int32_t>(
+        (2 * static_cast<int64_t>(idx) + 1 - static_cast<int64_t>(taps)) *
+        32768ll);
+}
+
+inline int32_t texture_aniso_fixed_offset(uint32_t taps, uint32_t idx) {
+    if (taps <= 1) return 0;
+    return static_cast<int32_t>(
+        ((2 * static_cast<int64_t>(idx) + 1 - static_cast<int64_t>(taps)) *
+         65536ll) /
+        (2 * static_cast<int64_t>(taps)));
+}
+
+inline void texture_aniso_rotate(int32_t cos_q16, int32_t sin_q16,
+                                 int32_t off_q16, int32_t* du, int32_t* dv) {
+    *du = static_cast<int32_t>(
+        texture_floor_shr16(static_cast<int64_t>(cos_q16) * off_q16));
+    *dv = static_cast<int32_t>(
+        texture_floor_shr16(static_cast<int64_t>(sin_q16) * off_q16));
 }
 
 // Byte offset of mip level `level` when the descriptor uses a packed ladder

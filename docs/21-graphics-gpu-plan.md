@@ -71,7 +71,7 @@ graphics/compute overlap with separate physical pipelines, RF/shared-memory
 save/restore and mid-WG/mid-DRAW preemption, rasterizer/ROP/DMA MMU
 translation plus two-stage/ATS and coherence, hardware geometry/tessellation,
 per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives and averaged-centroid
-subsets, full rotated elliptical anisotropy, 128 B L2 lines/write-back/sector-fill MSHRs/ECC
+subsets, anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse, 128 B L2 lines/write-back/sector-fill MSHRs/ECC
 scrub/cache-policy hints/full memory controller, 8/16-bit/FP64/R32..R63,
 64-bit atomics/vector memory and 64-bit shared-memory compiler lowering, real
 CTS/FPGA/timing updates for new features.
@@ -234,7 +234,7 @@ Safe parallel bundles:
   sampling and ROP/MSAA resolve; the Vulkan ICD exercises it headlessly with
   pixel/reference differentials. Remaining product gaps are concentrated in
   throughput/scale-out (SIMD datapaths, RF/export, 4 TMUs/SM, L0/L1T, ROP
-  rate), hardware geometry/tessellation, full rotated anisotropy,
+  rate), hardware geometry/tessellation, anisotropy beyond the bounded rotated-ellipse contract,
   per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives,
   true graphics/compute overlap, RF/mid-DRAW preemption, raster/ROP/DMA MMU
   translation/two-stage/ATS, wider L2/memory-controller features and a real CTS
@@ -294,7 +294,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M4 | Stencil + D24S8/D32S8 and stencil ops | D24S8/D32S8 stencil ops, write masks, fast clear, per-sample MSAA stencil and stencil-aware early-Z landed; mutating-stencil early-Z shadow state and full CTS subset remain open | ROP v2 format/stencil TB, `msaa_stencil_rtl`, `earlyz_stencil_rtl`; CTS subset |
 | M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | ROP v2 RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 formats, nine blend modes, write masks, fast clear, D24/D32 depth/stencil and 1-4 MRT landed; one fragment/iteration throughput, blend factor/op pairs outside the nine modes and full CTS subset open | ROP v2 TB/random model, `rop_v2_rtl`/`mrt_rtl`, format × blend matrix vs reference |
 | M6 | 4× MSAA on RTL + resolve; 8× important | 4×/8× RTL fixed-pattern MSAA, exact resolve, per-sample D24S8/D32S8 stencil, fast clear, non-RGBA8 colour/depth-stencil resolve breadth, per-sample/fractional/centroid shading, alpha-to-coverage ordered target-0 threshold masks and alpha-to-one format-max alpha landed; per-sample early-Z/Hi-Z, MSAA derivatives and averaged-centroid subsets open | `msaa_rtl`, `msaa_stencil_rtl`, `msaa_breadth_rtl`, `sample_shading_rtl`, `centroid_fractional_rtl` byte-exact differentials; negative matrix |
-| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes, seamless cross-face cube filtering and bounded major-axis anisotropy landed; 1 TMU/CU, full rotated elliptical anisotropy, ASTC HDR/other block sizes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
+| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes, seamless cross-face cube filtering, bounded rotated elliptical anisotropy and implicit-LOD cube shadow compare landed; 1 TMU/CU, anisotropy beyond the bounded 1/2/4/8-tap ellipse, ASTC HDR/other block sizes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
 | M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), non-RGBA8 colour/depth-stencil resolve breadth landed; one subpass; dynamic render-pass resolve/stencil/combined depth-stencil attachments, input attachments and full CTS subset open | `vkCmdBeginRendering`/MRT/subpass tests, `dynamic_rendering_mrt_rtl`; negative matrix |
 | M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | Bounded storage-buffer descriptor arrays with dynamic push-constant indexing and host validation landed; broad update-after-bind/dynamic-offset/partially-bound/image-array coverage and CTS subset remain open | `llm_extensions`, `sim_backend_unit`, descriptor-indexing shader; negative matrix |
 | M10 | Buffer device address | Host-side BDA validation and `buffer_reference` execution on RefBackend landed; compile/advertisement is bounded and RTL narrow-address BDA is loudly rejected | BDA positive/negative tests, CTS BDA subset |

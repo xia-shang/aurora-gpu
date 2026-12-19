@@ -1325,6 +1325,12 @@ _TEX_INFOS: list[OpInfo] = [
               "ra+2..ra+5 (ddx_u, ddx_v, ddy_u, ddy_v); TMU computes the "
               "mip; compare adds the reference at ra+6; rd..rd+3 = RGBA F32"),
     OpInfo(
+        "TEX.CUBE", CLS_TEX, 9, (RD, RA, RB, RC), default_typ=TYP_F32,
+        notes="cube/cube-array shadow implicit-LOD compare (gradient operand "
+              "layout): ra+0=x, ra+1=y, ra+2..5=gradients, ra+6=z, "
+              "ra+7=layer/index (when arrayed), rc=compare reference "
+              "register; requires a cube depth-compare descriptor"),
+    OpInfo(
         "TLD", CLS_TEX, 3, (RD, RA, RB), default_typ=TYP_U32,
         notes="integer texel fetch (x,y in ra/ra+1, mip 0); "
               "rd..rd+3 = RGBA F32"),

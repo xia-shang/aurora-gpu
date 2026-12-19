@@ -304,10 +304,11 @@ class TestEncoding(unittest.TestCase):
             isa.parse_special_register("%bogus")
 
     def test_disasm_unknown_word(self) -> None:
-        # TEX/TLD now have assembler opcodes (G6.6b); the rest of class 5
-        # (TEX.CUBE here) is still decode-only and must render as a .dword.
+        # TEX/TLD/TEX.GRAD/TEX.CUBE have assembler opcodes; the rest of
+        # class 5 (TXG opcode 8 here) is still decode-only and must render as
+        # a .dword.
         word = ((isa.CLS_TEX << isa.SHIFT_CLASS) |
-                (9 << isa.SHIFT_OP) | (1 << isa.SHIFT_PE))
+                (8 << isa.SHIFT_OP) | (1 << isa.SHIFT_PE))
         text = isa.disasm(word, 0)
         self.assertTrue(text.startswith(".dword 0x"))
         self.assertEqual(assembler.assemble(text).text_words[0], word)

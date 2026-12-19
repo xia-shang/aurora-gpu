@@ -205,6 +205,9 @@ class TexReq(c: AuroraConfig) extends Bundle {
     * (`dxu`, `dxv`, `dyu`, `dyv`, F32 bits).  ra+2..ra+5 carry them in the
     * AISA operand block; a compare descriptor adds the reference at ra+6. */
   val grad = Bool()
+  /** TEX.CUBE (opcode 9): cube/cube-array shadow implicit-LOD compare using
+    * the TEX.GRAD gradient operand block and the compare reference in rc. */
+  val cubeGrad = Bool()
   /** Absolute byte address of the 48-byte descriptor in the constant bank. */
   val descAddr = UInt(c.addrBits.W)
   val laneMask = UInt(c.lanes.W)
@@ -222,6 +225,8 @@ class TexReq(c: AuroraConfig) extends Bundle {
     * ra+2 for TEX, ra+3 for TXL (the explicit LOD occupies ra+2) and ra+6 for
     * TEX.GRAD (ra+2..ra+5 are the gradients). */
   val dref = Vec(c.lanes, UInt(32.W))
+  /** Compare reference for the TEX.CUBE (opcode 9) encoding in rc. */
+  val drefRc = Vec(c.lanes, UInt(32.W))
   /** Array-layer / volume-W coordinate: F32 bits for TEX/TXL/TEX.GRAD or
     * signed i32 for TLD, supplied per lane in AISA operand ra+7 when the
     * descriptor's arrayed or volume flag is set.  Ignored otherwise. */
@@ -586,13 +591,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
     * ceiling and therefore means "no clamp". */
   val texMinLod = RegInit(0.U(4.W))
   val texMaxLod = RegInit(15.U(4.W))
-  /** G6.6e: depth-compare sampling (formats 12..15) and bounded
-    * major-axis anisotropy.  `texAniso` is the descriptor maximum (1/2/4
-    * taps); TEX.GRAD selects the per-lane axis/tap count from the derivative
-    * ratio, while TEX/TXL keep the fixed U-axis maximum. */
+  /** G6.6e/G6.6o: depth-compare sampling (formats 12..15) and bounded
+    * rotated elliptical anisotropy.  `texAniso` is the descriptor maximum
+    * (1/2/4/8 taps); TEX.GRAD selects the per-lane tap count and eigenvector
+    * from the derivative covariance, while TEX/TXL keep the fixed U axis. */
   val texCompare = RegInit(false.B)
   val texCmpOp = RegInit(0.U(3.W))
-  val texAniso = RegInit(1.U(3.W))
+  val texAniso = RegInit(1.U(4.W))
   /** G6.6j: bounded 2D array descriptors (flag bit 7) carry their layer
     * count in the high 16 bits of MIP_COUNT. */
   val texArrayed = RegInit(false.B)
@@ -617,13 +622,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val mipHi = RegInit(0.U(4.W))
   val mipFrac = RegInit(0.U(16.W))
 
-  // Current lane's sampling coordinates.
-  val tapCount = RegInit(1.U(5.W))
-  val tapIdx = RegInit(0.U(4.W))
+  // Current lane's sampling coordinates.  The bounded anisotropy budget is
+  // 8 sub-samples x 4 bilinear fetches = 32 raw taps.
+  val tapCount = RegInit(1.U(6.W))
+  val tapIdx = RegInit(0.U(5.W))
   /** Per-lane anisotropy selection for the active lane: effective tap count
-    * (1/2/4) and major-axis flag (false = U, true = V). */
-  val laneTaps = RegInit(1.U(3.W))
-  val laneAxisV = RegInit(false.B)
+    * (1/2/4/8), rotated-ellipse flag and Q16.16 major eigenvector (cos,sin). */
+  val laneTaps = RegInit(1.U(4.W))
+  val laneEllipse = RegInit(false.B)
+  val laneCos = RegInit(0.S(18.W))
+  val laneSin = RegInit(0.S(18.W))
   val laneLayer = RegInit(0.U(16.W))
   /** G6.6n: cube face/cube-base of the lane's selected face layer.  Every
     * seamless tap stays on laneCubeBase + mappedFace (same cube array layer). */
@@ -637,12 +645,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
   /** Volume W coordinate Q16.16 and tap slice indices/weight. */
   val laneQw = RegInit(0.U(17.W))
   val tapTw = RegInit(0.U(16.W))
-  val tapX = Reg(Vec(16, UInt(32.W)))
-  val tapY = Reg(Vec(16, UInt(32.W)))
-  val tapZ = RegInit(VecInit(Seq.fill(16)(0.U(32.W))))
+  val tapX = Reg(Vec(32, UInt(32.W)))
+  val tapY = Reg(Vec(32, UInt(32.W)))
+  val tapZ = RegInit(VecInit(Seq.fill(32)(0.U(32.W))))
   /** Per-sub-sample fractional U/V weights for the anisotropic taps. */
-  val tapTx = Reg(Vec(4, UInt(16.W)))
-  val tapTy = Reg(Vec(4, UInt(16.W)))
+  val tapTx = Reg(Vec(8, UInt(16.W)))
+  val tapTy = Reg(Vec(8, UInt(16.W)))
   val tx = Reg(UInt(16.W))
   val ty = Reg(UInt(16.W))
   val curX = Reg(UInt(32.W))
@@ -650,10 +658,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val tapAddrReg = Reg(UInt(64.W))
 
   // Fetched texel colours (8-bit) for the current lane.
-  val cR = Reg(Vec(16, UInt(8.W)))
-  val cG = Reg(Vec(16, UInt(8.W)))
-  val cB = Reg(Vec(16, UInt(8.W)))
-  val cA = Reg(Vec(16, UInt(8.W)))
+  val cR = Reg(Vec(32, UInt(8.W)))
+  val cG = Reg(Vec(32, UInt(8.W)))
+  val cB = Reg(Vec(32, UInt(8.W)))
+  val cA = Reg(Vec(32, UInt(8.W)))
 
   // First mip's blended colour, held for the trilinear pass.
   val firstR = Reg(UInt(8.W))
@@ -900,46 +908,50 @@ class TextureUnit(c: AuroraConfig) extends Module {
   }
 
   // ---------------------------------------------------------------------
-  // G6.6e: bounded major-axis anisotropy.
+  // G6.6o: bounded rotated elliptical anisotropy (shared with emu.py /
+  // backend.hpp / tmu_tb.cpp).
   //
-  // Shared integer contract (RTL / Python emulator / RefBackend):
-  //   components (Q16.16 texels, saturated to 0xffffffff):
-  //     a = mag(ddx_u)*width   b = mag(ddx_v)*height
-  //     c = mag(ddy_u)*width   d = mag(ddy_v)*height
-  //   axis lengths (L-infinity over the screen axes):
-  //     uLen = max(a, c)   vLen = max(b, d)
-  //   major axis: V when vLen > uLen, otherwise U (ties -> U).
-  //   ratio tiers (major = max(uLen,vLen), minor = min(uLen,vLen)):
-  //     taps = 1                         when maxAniso == 1, or major == 0
-  //     taps = maxAniso                  when minor == 0 (infinite ratio)
-  //     taps = 4                         when maxAniso >= 4 and major >= 4*minor
-  //     taps = 2                         when maxAniso >= 2 and major >= 2*minor
-  //     taps = 1                         otherwise
-  // TEX/TXL carry no derivatives, so they keep the fixed U axis with
-  // `texAniso` taps (the pre-existing G6.6e contract).  TEX.GRAD samples
-  // along the selected major axis with the ratio-selected tap count capped by
-  // the descriptor maximum.  Bounded sub-sample offsets (Q16.16, applied
-  // before the index clamp; REPEAT/MIRROR tap offsets do not wrap):
-  //   N=1  offset 0
-  //   N=2  -0.25, +0.25 texels
-  //   N=4  -0.375, -0.125, +0.125, +0.375 texels
-  // This is a bounded major-axis filter, not a full rotated/elliptical
-  // anisotropic footprint.
+  // Signed Q16.16 derivative components (cap +/-0x7fffffff) form the 2x2
+  // covariance [[xx,xy],[xy,yy]].  The major eigenvector is the filter axis,
+  // lambdaMin gives the minor footprint length used for implicit LOD, and the
+  // squared eigenvalue ratio selects 1/2/4/8 taps capped by the descriptor
+  // maximum.  Ellipse taps are spaced one texel across N texels and rotated;
+  // TEX/TXL (no derivatives) keep the fixed U axis with the historical
+  // sub-texel offsets extended to 8 taps (odd sixteenths).  See
+  // texture_aniso_ellipse() in backend.hpp for the normative integer steps.
   // ---------------------------------------------------------------------
-  def anisoOffset(taps: UInt, s: Int): SInt = {
-    val n2 = Seq(-16384, 16384, 0, 0)(s)
-    val n4 = Seq(-24576, -8192, 8192, 24576)(s)
-    Mux(taps === 2.U, n2.S(18.W),
-      Mux(taps === 4.U, n4.S(18.W), 0.S(18.W)))
+  def fixedAnisoOffset(taps: UInt, s: Int): SInt = {
+    val n2 = Seq(-16384, 16384, 0, 0, 0, 0, 0, 0)
+    val n4 = Seq(-24576, -8192, 8192, 24576, 0, 0, 0, 0)
+    val n8 = Seq(-28672, -20480, -12288, -4096, 4096, 12288, 20480, 28672)
+    Mux(taps === 2.U, n2(s).S(22.W),
+      Mux(taps === 4.U, n4(s).S(22.W),
+        Mux(taps === 8.U, n8(s).S(22.W), 0.S(22.W))))
+  }
+
+  def ellipseAnisoOffset(taps: UInt, s: Int): SInt = {
+    val n2 = Seq(-32768, 32768, 0, 0, 0, 0, 0, 0)
+    val n4 = Seq(-98304, -32768, 32768, 98304, 0, 0, 0, 0)
+    val n8 = Seq(-229376, -163840, -98304, -32768, 32768, 98304, 163840,
+      229376)
+    Mux(taps === 2.U, n2(s).S(22.W),
+      Mux(taps === 4.U, n4(s).S(22.W),
+        Mux(taps === 8.U, n8(s).S(22.W), 0.S(22.W))))
   }
 
   /** Average the first `laneTaps` values with round-to-nearest. */
   def anisoAvg(v: Seq[UInt]): UInt = {
     val w = v.map(_.getWidth).max
-    val p = v.map(_.pad(w + 2))
-    MuxLookup(laneTaps, p(0)(w - 1, 0)) (Seq(
-      2.U -> ((p(0) +& p(1) +& 1.U) >> 1)(w - 1, 0),
-      4.U -> ((p(0) +& p(1) +& p(2) +& p(3) +& 2.U) >> 2)(w - 1, 0)))
+    val p = (0 until 8).map(i =>
+      if (i < v.length) v(i).pad(w + 4) else 0.U((w + 4).W))
+    val sum2 = p(0) + p(1) + 1.U
+    val sum4 = p(0) + p(1) + p(2) + p(3) + 2.U
+    val sum8 = p(0) + p(1) + p(2) + p(3) + p(4) + p(5) + p(6) + p(7) + 4.U
+    val res = MuxLookup(laneTaps, p(0))(Seq(
+      2.U -> (sum2 >> 1),
+      4.U -> (sum4 >> 2),
+      8.U -> (sum8 >> 3)))
+    res(w - 1, 0)
   }
 
   // ---------------------------------------------------------------------
@@ -1244,23 +1256,24 @@ class TextureUnit(c: AuroraConfig) extends Module {
     addr(addrBits - 1, 0)
   }
 
-  def setupTaps(level: UInt, lane: UInt, taps: UInt, axisV: Bool,
-                qu: UInt, qv: UInt, qw: UInt): Unit = {
+  def setupTaps(level: UInt, lane: UInt, taps: UInt, ellipse: Bool,
+                cosQ: SInt, sinQ: SInt, qu: UInt, qv: UInt,
+                qw: UInt): Unit = {
     val w = mipW(level)
     val h = mipH(level)
     val d = mipD(level)
     val sx = qu * w
     val sy = qv * h
     val sz = qw * d
-    val sxS = sx.asSInt.pad(51)
-    val syS = sy.asSInt.pad(51)
-    val szS = sz.asSInt.pad(51)
+    val sxS = sx.asSInt.pad(52)
+    val syS = sy.asSInt.pad(52)
+    val szS = sz.asSInt.pad(52)
     when(texVolume) {
       // Volume taps: nearest is one texel; linear is the two z slices around
       // fz = qw*depth - 0.5, each with four bilinear UV taps (8 taps total).
-      val fxs = sxS - 32768.S(51.W)
-      val fys = syS - 32768.S(51.W)
-      val fzs = szS - 32768.S(51.W)
+      val fxs = sxS - 32768.S(52.W)
+      val fys = syS - 32768.S(52.W)
+      val fzs = szS - 32768.S(52.W)
       val fx0 = fxs >> 16
       val fy0 = fys >> 16
       val fz0 = fzs >> 16
@@ -1299,24 +1312,30 @@ class TextureUnit(c: AuroraConfig) extends Module {
         tapTw := ftz
       }
     }.otherwise {
-      for (s <- 0 until 4) {
-        // Each sub-sample shifts the selected major axis by a Q16.16 offset.
-        val off = anisoOffset(taps, s)
-        val offX = Mux(axisV, 0.S(18.W), off)
-        val offY = Mux(axisV, off, 0.S(18.W))
-        val fxs = sxS + offX - 32768.S(51.W)
-        val fxsA = sxS + offX
+      for (s <- 0 until 8) {
+        // Ellipse taps rotate the major eigenvector; fixed-LOD TEX/TXL keep
+        // the U-axis sub-texel offsets.  All offsets are Q16.16 texels.
+        val off: SInt = Mux(ellipse, ellipseAnisoOffset(taps, s),
+          fixedAnisoOffset(taps, s))
+        val off24 = off.pad(24)
+        val cos24 = cosQ.pad(24)
+        val sin24 = sinQ.pad(24)
+        val rotU = (cos24 * off24) >> 16
+        val rotV = (sin24 * off24) >> 16
+        val du24 = Mux(ellipse, rotU, off24.pad(rotU.getWidth))
+        val dv24 = Mux(ellipse, rotV, 0.S(rotV.getWidth.W))
+        val du = du24.pad(52)
+        val dv = dv24.pad(52)
+        val fxs = (sxS + du) - 32768.S(52.W)
+        val fxsA = sxS + du
         val fx0 = fxs >> 16
         val ftx = fxs(15, 0)
         val nx = fxsA >> 16
-        val fys = syS + offY - 32768.S(51.W)
-        val fysA = syS + offY
+        val fys = (syS + dv) - 32768.S(52.W)
+        val fysA = syS + dv
         val fy0 = fys >> 16
         val fty = fys(15, 0)
         val ny = fysA >> 16
-        // Cube filtered taps keep the unclamped signed integer index so the
-        // seamless mapper can cross face edges; single-tap nearest keeps the
-        // face-local edge clamp.
         val cubeRaw = texCube && (!nearest || taps =/= 1.U)
         when(nearest) {
           when(cubeRaw) {
@@ -1373,6 +1392,114 @@ class TextureUnit(c: AuroraConfig) extends Module {
     sat(31, 0)
   }
 
+  /** Signed scaled derivative component capped to +/-0x7fffffff (Q16.16). */
+  def scaledDerivS(bits: UInt, dim: UInt): SInt = {
+    val mag = FloatToQ16.magnitude(bits)(22, 0)
+    val p = mag * dim.pad(23)
+    val cap = Mux(p > "h7fffffff".U, "h7fffffff".U, p)(30, 0)
+    val pos = cap.pad(32).asSInt
+    val neg = bits(31) === 1.U && cap =/= 0.U
+    Mux(neg, -pos, pos)
+  }
+
+  /** Exact integer square root of a 48-bit unsigned value (24-bit root). */
+  def isqrt48(x: UInt): UInt = {
+    var rem = x.pad(48)
+    var res = 0.U(48.W)
+    var bit = (1.U(48.W) << 46)
+    for (_ <- 0 until 24) {
+      val trial = res + bit
+      val take = rem >= trial
+      rem = Mux(take, rem - trial, rem)
+      res = Mux(take, (res >> 1) + bit, res >> 1)
+      bit = bit >> 2
+    }
+    res(23, 0)
+  }
+
+  def cap31(v: UInt): UInt = {
+    val w = v.getWidth
+    val mx = "h7fffffff".U(w.W)
+    Mux(v > mx, mx, v)(30, 0)
+  }
+
+  def cap32(v: UInt): UInt = {
+    val w = v.getWidth
+    val mx = "hffffffff".U(w.W)
+    Mux(v > mx, mx, v)(31, 0)
+  }
+
+  def satSIntU31(v: SInt): UInt = {
+    val w = v.getWidth
+    val mx = "h7fffffff".U(w.W).asSInt
+    Mux(v > mx, mx, v)(30, 0)
+  }
+
+  def satSIntSym(v: SInt): SInt = {
+    val w = v.getWidth
+    val mx = "h7fffffff".U(w.W).asSInt
+    val mn = -mx
+    val c = Mux(v > mx, mx, Mux(v < mn, mn, v))
+    c(31, 0).asSInt
+  }
+
+  def qmulCap(u: UInt, v: UInt): UInt = {
+    val p = u.pad(32) * v.pad(32)
+    cap31(p >> 16)
+  }
+
+  /** Shared rotated elliptical anisotropy contract.  Returns
+    * (taps, cosQ16, sinQ16, minorLenQ16, majorLenQ16). */
+  def ellipseContract(a: SInt, b: SInt, c: SInt, d: SInt,
+                      maxAniso: UInt):
+      (UInt, SInt, SInt, UInt, UInt) = {
+    val aP = a.pad(33)
+    val bP = b.pad(33)
+    val cP = c.pad(33)
+    val dP = d.pad(33)
+    val xx = satSIntU31((aP * aP + cP * cP) >> 16)
+    val yy = satSIntU31((bP * bP + dP * dP) >> 16)
+    val xy = satSIntSym((aP * bP + cP * dP) >> 16)
+    val trace = xx.pad(33) + yy.pad(33)
+    val dx = Mux(xx >= yy, xx - yy, yy - xx)
+    val qdx = qmulCap(dx, dx)
+    val axy = Mux(xy < 0.S, -xy, xy).asUInt
+    val qxy = qmulCap(axy, axy)
+    val term2 = cap31((qxy.pad(34) << 2))
+    val discSq = cap31(qdx.pad(34) + term2.pad(34))
+    val discArg = Cat(discSq, 0.U(16.W)).pad(48)
+    val disc = isqrt48(discArg).pad(32)
+    val lamMax = cap32((trace.pad(34) + disc.pad(34)) >> 1)
+    val lamMinRaw = Mux(trace.pad(34) > disc.pad(34),
+      (trace.pad(34) - disc.pad(34)) >> 1, 0.U(34.W))
+    val lamMin = cap32(lamMinRaw)
+    val majorLen = isqrt48(Cat(lamMax, 0.U(16.W)).pad(48)).pad(32)
+    val minorLen = isqrt48(Cat(lamMin, 0.U(16.W)).pad(48)).pad(32)
+    val ratio2 = lamMax.pad(34) >= Cat(lamMin, 0.U(2.W))
+    val ratio4 = lamMax.pad(36) >= Cat(lamMin, 0.U(4.W))
+    val ratio8 = lamMax.pad(38) >= Cat(lamMin, 0.U(6.W))
+    val taps: UInt = Mux(maxAniso <= 1.U || lamMax === 0.U, 1.U(4.W),
+      Mux(lamMin === 0.U, maxAniso,
+        Mux(maxAniso >= 8.U && ratio8, 8.U(4.W),
+          Mux(maxAniso >= 4.U && ratio4, 4.U(4.W),
+            Mux(maxAniso >= 2.U && ratio2, 2.U(4.W), 1.U(4.W))))))
+    val vx = Mux(lamMax > yy.pad(32), lamMax - yy.pad(32), 0.U(32.W))
+    val vy = xy
+    val fallback = (vx === 0.U && vy === 0.S)
+    val lenSq = cap31(qmulCap(vx, vx).pad(33) + qmulCap(axy, axy).pad(33))
+    val vlen = isqrt48(Cat(lenSq, 0.U(16.W)).pad(48)).pad(32)
+    val vlenSafe = Mux(vlen === 0.U, 1.U(32.W), vlen)
+    val cosDiv = Cat(vx, 0.U(16.W)) / vlenSafe
+    val cosClamped = Mux(cosDiv > 65536.U, 65536.U, cosDiv)(16, 0)
+    val cosQ = Mux(fallback, 65536.U(18.W), cosClamped.pad(18)).asSInt
+    val sinDiv = Cat(axy.pad(32), 0.U(16.W)) / vlenSafe
+    val sinClamped = Mux(sinDiv > 65536.U, 65536.U, sinDiv)(16, 0)
+    val sinAbs = sinClamped.pad(18).asSInt
+    val sinQ = Mux(fallback, 0.S(18.W),
+      Mux(vy < 0.S, -sinAbs, sinAbs))
+    (taps, cosQ, sinQ, minorLen, majorLen)
+  }
+
   /** Piecewise-linear log2 of a Q16.16 value, as Q16.16 (0 for rho < 1). */
   def lodFromRho(rho: UInt): UInt = {
     val msb: UInt = 31.U - PriorityEncoder(VecInit(rho.asBools.reverse))
@@ -1387,24 +1514,20 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val gradB: UInt = scaledDeriv(reqReg.dxv(nextLane(4, 0)), texHeight)
   val gradC: UInt = scaledDeriv(reqReg.dyu(nextLane(4, 0)), texWidth)
   val gradD: UInt = scaledDeriv(reqReg.dyv(nextLane(4, 0)), texHeight)
-  val gradRho: UInt = Seq(gradA, gradB, gradC, gradD)
+  val gradRhoOld: UInt = Seq(gradA, gradB, gradC, gradD)
     .reduce((a: UInt, b: UInt) => Mux(a > b, a, b))
-  val gradULen: UInt = Mux(gradA > gradC, gradA, gradC)
-  val gradVLen: UInt = Mux(gradB > gradD, gradB, gradD)
-  val gradAxisV: Bool = gradVLen > gradULen
-  val gradMajor: UInt = Mux(gradAxisV, gradVLen, gradULen)
-  val gradMinor: UInt = Mux(gradAxisV, gradULen, gradVLen)
-  val gradMajorW = gradMajor.pad(34)
-  val gradMinorW = gradMinor.pad(34)
-  val gradRatio2: Bool = gradMajorW >= (gradMinorW << 1)
-  val gradRatio4: Bool = gradMajorW >= (gradMinorW << 2)
-  val gradTaps: UInt = Mux(texAniso <= 1.U, 1.U(3.W),
-    Mux(gradMajor === 0.U, 1.U(3.W),
-      Mux(gradMinor === 0.U, texAniso,
-        Mux((texAniso >= 4.U) && gradRatio4, 4.U(3.W),
-          Mux((texAniso >= 2.U) && gradRatio2, 2.U(3.W), 1.U(3.W))))))
-  val effTaps: UInt = Mux(reqReg.grad, gradTaps, texAniso)
-  val effAxisV: Bool = reqReg.grad && gradAxisV
+  val signedA: SInt = scaledDerivS(reqReg.dxu(nextLane(4, 0)), texWidth)
+  val signedB: SInt = scaledDerivS(reqReg.dxv(nextLane(4, 0)), texHeight)
+  val signedC: SInt = scaledDerivS(reqReg.dyu(nextLane(4, 0)), texWidth)
+  val signedD: SInt = scaledDerivS(reqReg.dyv(nextLane(4, 0)), texHeight)
+  val (ellTaps, ellCos, ellSin, ellMinor, ellMajor) =
+    ellipseContract(signedA, signedB, signedC, signedD, texAniso)
+  val ellipseOn: Bool = reqReg.grad && texAniso > 1.U
+  val effTaps: UInt = Mux(!reqReg.grad, texAniso,
+    Mux(texAniso <= 1.U, 1.U(4.W), ellTaps))
+  val effCos: SInt = Mux(ellipseOn, ellCos, 65536.S(18.W))
+  val effSin: SInt = Mux(ellipseOn, ellSin, 0.S(18.W))
+  val gradRho: UInt = Mux(texAniso > 1.U, ellMinor, gradRhoOld)
 
   val lodBitsN: UInt = Mux(reqReg.txl, reqReg.lod(nextLane(4, 0)), 0.U(32.W))
   val lodRaw: UInt = Mux(reqReg.grad, lodFromRho(gradRho).pad(32),
@@ -1510,9 +1633,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
   // The tap loop covers `effTaps` sub-samples, each one nearest or four
   // bilinear taps (max 4 * 4 = 16).  `effTaps` is per-lane for TEX.GRAD and
   // the descriptor maximum for TEX/TXL.
-  val tapsPerSample = Mux(reqReg.tld || nearest, 1.U(5.W),
-    Mux(texVolume, 8.U(5.W), 4.U(5.W)))
-  val tapCountNext = tapsPerSample * effTaps
+  val tapsPerSample = Mux(reqReg.tld || nearest, 1.U(4.W),
+    Mux(texVolume, 8.U(4.W), 4.U(4.W)))
+  val tapCountNext: UInt = (tapsPerSample * effTaps)(5, 0)
 
   def blockCoord(x: UInt, isY: Boolean): (UInt, UInt) = {
     val blockDim = if (isY) texBlockH else texBlockW
@@ -1567,10 +1690,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
   def cacheWordOf(line: UInt): UInt =
     (line >> (curTapAddr(5, 2) * 32.U))(31, 0)
 
+  def laneRef(lane5: UInt): UInt =
+    Mux(reqReg.grad && texCube && texCompare, reqReg.drefRc(lane5),
+      reqReg.dref(lane5))
+
   /** Channels for one fetched tap: compare results become 0/255 in RGBA. */
   def tapR(line: UInt, hr: UInt): UInt =
     Mux(texCompare,
-      compareBits(depthRawLine(line), reqReg.dref(laneCur(4, 0))),
+      compareBits(depthRawLine(line), laneRef(laneCur(4, 0))),
       Mux(texCompressed, hr, cacheWordOf(line)(7, 0)))
   def tapG(line: UInt, hg: UInt): UInt =
     Mux(texCompare, tapR(line, 0.U(8.W)),
@@ -1670,8 +1797,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val compare = flags(6) && depth
       val cmpOp = flags(18, 16)
       val anisoCode = flags(5, 4)
-      val aniso = MuxLookup(anisoCode, 1.U(3.W))(Seq(
-        0.U -> 1.U(3.W), 1.U -> 2.U(3.W), 2.U -> 4.U(3.W)))
+      val aniso = MuxLookup(anisoCode, 1.U(4.W))(Seq(
+        0.U -> 1.U(4.W), 1.U -> 2.U(4.W), 2.U -> 4.U(4.W),
+        3.U -> 8.U(4.W)))
       // BC1/BC4 carry one 8-byte block; BC2/BC3/BC5 two 8-byte halves;
       // ASTC 4x4/6x6/8x8 carry one 16-byte block.
       val bcTwoHalf = format === 6.U || format === 7.U ||
@@ -1716,8 +1844,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (flags(6) && (reqReg.tld || reqReg.txl)) ||
         (anisoCode =/= 0.U && (integer || compressed || depth)) ||
         (anisoCode =/= 0.U && reqReg.tld) ||
-        // Anisotropy is bounded to 1/2/4 taps (code 3 is reserved).
-        anisoCode === 3.U ||
+        (reqReg.cubeGrad && !(cube && compare)) ||
+        (cube && flags(6) && reqReg.grad && !reqReg.cubeGrad) ||
         mipCountRaw > 13.U || !layerCountOk ||
         (mipStride =/= 0.U && mipStride(1, 0) =/= 0.U) ||
         // Reserved flags: bit 31 and (for non-volume descriptors) bits
@@ -1727,7 +1855,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         flags(3, 2) > 2.U ||
         flags(22, 19) > flags(26, 23) ||
         (cube && width =/= height) ||
-        (cube && reqReg.tld) || (cube && flags(6) && reqReg.grad)
+        (cube && reqReg.tld)
       texBase := base
       texWidth := width
       texHeight := height
@@ -1804,7 +1932,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           val borderDepth = Mux(texFormat === 15.U,
             Mux(white, "h3f800000".U(32.W), 0.U(32.W)),
             Mux(white, cmpMaxV, 0.U(32.W)))
-          val bit = compareBits(borderDepth, reqReg.dref(laneCur(4, 0)))
+          val bit = compareBits(borderDepth, laneRef(laneCur(4, 0)))
           val enc = u8ToF32(bit)
           outR(laneCur(4, 0)) := enc
           outG(laneCur(4, 0)) := enc
@@ -1821,7 +1949,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
         laneCur := nextLane
         tapCount := tapCountNext
         laneTaps := effTaps
-        laneAxisV := effAxisV
+        laneEllipse := ellipseOn
+        laneCos := effCos
+        laneSin := effSin
         laneLayer := rawLayerSel
         laneCubeFace := cubeFace
         laneCubeBase := Mux(texCube,
@@ -1861,8 +1991,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
           mipHi := selB
           mipFrac := mipFracUse
           when(isTri && selA =/= selB) { stTrilinear := stTrilinear + 1.U }
-          setupTaps(selA, nextLane, effTaps, effAxisV, startQu, startQv,
-            startQw)
+          setupTaps(selA, nextLane, effTaps, ellipseOn, effCos, effSin,
+            startQu, startQv, startQw)
         }
         state := sTapAddr
       }
@@ -1967,14 +2097,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
       def channel(near: Seq[UInt], far: Seq[UInt], vol: (UInt, UInt)): UInt =
         Mux(texVolume && isBilinear, wBlend(vol._1, vol._2),
           Mux(isBilinear, anisoAvg(far), anisoAvg(near)))
-      val r = channel(Seq(cR(0), cR(1), cR(2), cR(3)),
-        (0 until 4).map(blend8At), (blend8At(0), blend8At(1)))
-      val g = channel(Seq(cG(0), cG(1), cG(2), cG(3)),
-        (0 until 4).map(blend8G), (blend8G(0), blend8G(1)))
-      val b = channel(Seq(cB(0), cB(1), cB(2), cB(3)),
-        (0 until 4).map(blend8B), (blend8B(0), blend8B(1)))
-      val a = channel(Seq(cA(0), cA(1), cA(2), cA(3)),
-        (0 until 4).map(blend8A), (blend8A(0), blend8A(1)))
+      val r = channel((0 until 8).map(cR(_)),
+        (0 until 8).map(blend8At), (blend8At(0), blend8At(1)))
+      val g = channel((0 until 8).map(cG(_)),
+        (0 until 8).map(blend8G), (blend8G(0), blend8G(1)))
+      val b = channel((0 until 8).map(cB(_)),
+        (0 until 8).map(blend8B), (blend8B(0), blend8B(1)))
+      val a = channel((0 until 8).map(cA(_)),
+        (0 until 8).map(blend8A), (blend8A(0), blend8A(1)))
       val doSecond = isTri && passIdx === 0.U && mipHi =/= mipLo
       when(doSecond) {
         // Bilinear on the second mip, then blend the two 8-bit results by the
@@ -1985,16 +2115,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
         firstA := a
         passIdx := 1.U
         tapIdx := 0.U
-        tapCount := Mux(texVolume && texFilter, 8.U(5.W),
-          4.U(5.W) * laneTaps)
+        tapCount := Mux(texVolume && texFilter, 8.U(6.W),
+          Cat(laneTaps, 0.U(2.W)))
         curLevel := mipHi
         curBase := mipBaseFor(mipHi, laneLayer)
         curW := mipW(mipHi)
         curH := mipH(mipHi)
         curPitch := mipPitchV(mipHi)
         curSlice := (mipPitchV(mipHi).pad(64) * mipH(mipHi).pad(64))(63, 0)
-        setupTaps(mipHi, laneCur, laneTaps, laneAxisV, laneQu, laneQv,
-          laneQw)
+        setupTaps(mipHi, laneCur, laneTaps, laneEllipse, laneCos, laneSin,
+          laneQu, laneQv, laneQw)
         state := sTapAddr
       }.otherwise {
         def mipBlend(c0: UInt, c1: UInt): UInt =

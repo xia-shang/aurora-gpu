@@ -741,19 +741,26 @@ hierarchy through a per-CU 4 KiB 2-way 64-byte-line texture cache
 64-byte line fill or hit, and `TMU_CTL` invalidates the cache. Sampling uses
 the exact Q16.16 fixed-point contract shared by the RTL, Python emulator,
 RefBackend and TMU testbench (`docs/05-vulkan.md` §"cube/cube-array
-contract"): point/bilinear/trilinear, 2×2 compare PCF, bounded major-axis
-anisotropy, integer nearest-only fetch and bounded BC/ASTC decode all load
-only addresses inside the descriptor's validated layer/mip geometry. Bounded
-2D arrays (1..64 layers) filter inside one layer; cube/cube-array descriptors
+contract"): point/bilinear/trilinear, 2×2 compare PCF, bounded rotated
+elliptical anisotropy (1/2/4/8-tap budget, covariance eigenvector rotation
+and minor-axis LOD; at most 8 bilinear sub-samples = 32 raw fetches per mip),
+integer nearest-only fetch and bounded BC/ASTC decode all load only
+addresses inside the descriptor's validated layer/mip geometry. Bounded 2D
+arrays (1..64 layers) filter inside one layer; cube/cube-array descriptors
 (6..60 face layers) map a direction to `face + cubeIndex*6` and, since
 G6.6n, use seamless cross-face filtering: an out-of-face filter tap is
 mapped to the adjacent face at the cube edge/corner with flipped/rotated
 integer coordinates, keeping `cubeBase = cubeIndex*6` fixed so taps never
-cross cube-array layers. Cube faces must be square; non-square cube
-descriptors fault code 1 loudly. Single-tap nearest keeps face-edge clamping.
-The tap mapping table is shared by the RTL (`TextureUnit.scala`), emulator,
-RefBackend (`texture_cube_seamless_tap`) and TMU testbench. The TMU still has
-no shared L0/L1T hierarchy or MMU-translated texture addresses; its physical
+cross cube-array layers. G6.6o also uses the same seamless mapping for
+implicit-LOD cube/cube-array shadow compare (`TEX.CUBE` opcode 9 with the
+reference in `rc`); cube faces must be square and non-square cube descriptors
+fault code 1 loudly. Single-tap nearest keeps face-edge clamping. The tap
+mapping table, elliptical covariance/eigenvector/tap contract and cube
+direction mapping are shared by the RTL (`TextureUnit.scala`), emulator,
+RefBackend (`texture_cube_seamless_tap`, `texture_aniso_ellipse`) and TMU
+testbench. Volume descriptors still reject anisotropy loudly because the
+W derivative is outside the bounded operand block. The TMU still has no
+shared L0/L1T hierarchy or MMU-translated texture addresses; its physical
 reads remain bounded by the descriptor fields like the rest of the bring-up
 memory paths.
 

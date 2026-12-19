@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Vulkan/ICD pixel test for G6.6i bounded major-axis anisotropy.
+"""Vulkan/ICD pixel test for G6.6o bounded rotated elliptical anisotropy.
 
 Runs ``test_textures`` in anisotropy mode once on the host RefBackend and once
 on the RTL SimBackend.  A stretched full-screen quad drives the fragment UV
-derivatives so the TMU selects the U or V major axis and the 1/2/4-tap ratio
-tier; the executable checks every pixel against the exact fixed-point model.
+derivatives so the TMU forms the derivative covariance, selects the major
+eigenvector and minor-axis LOD, and picks a 1/2/4/8-tap tier; the executable
+checks every pixel against the exact fixed-point model.
 This driver additionally requires byte-identical case images from the two
 backends and that the RTL run really executed the RTL rasterizer/FS/ROP path.
 
@@ -63,14 +64,14 @@ def main() -> int:
     for log, backend in ((ref_log, "ref"), (rtl_log, "sim")):
         if "test_textures aniso: PASS" not in log:
             failures.append(f"{backend} run did not report the aniso PASS")
-        for needle in ("aniso 4x nearest U-major",
-                       "aniso 4x nearest V-major",
+        for needle in ("aniso 8x nearest U-major",
+                       "aniso 8x nearest V-major",
                        "aniso 4x ratio3 U -> 2 taps",
-                       "aniso 2x cap U -> 2 taps"):
+                       "aniso 8x cap U -> 2 taps"):
             if needle not in log:
                 failures.append(f"{backend} run did not execute '{needle}'")
-        if "maxAnisotropy above 4 rejected loudly" not in log:
-            failures.append(f"{backend} run did not reject maxAnisotropy > 4")
+        if "maxAnisotropy above 8 rejected loudly" not in log:
+            failures.append(f"{backend} run did not reject maxAnisotropy > 8")
         if "compare + anisotropy rejected loudly" not in log:
             failures.append(f"{backend} run did not reject compare+aniso")
     if "Verilator RTL simulator backend" not in rtl_log:

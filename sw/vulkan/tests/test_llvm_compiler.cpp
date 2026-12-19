@@ -1542,6 +1542,10 @@ void test_array_textures() {
              "@aurora.texture_sample_dref_cube", "TEX"},
             {"cube_array_shadow.frag.spv", true,
              "@aurora.texture_sample_dref_cube_array", "TEX"},
+            {"cube_shadow_implicit.frag.spv", false,
+             "@aurora.texture_sample_dref_grad_cube", "TEX.CUBE"},
+            {"cube_array_shadow_implicit.frag.spv", true,
+             "@aurora.texture_sample_dref_grad_cube_array", "TEX.CUBE"},
             {"cube_integer_lod.frag.spv", false,
              "@aurora.texture_sample_i32_cube", "TEX"},
         };
@@ -1569,15 +1573,14 @@ void test_array_textures() {
         }
         aurora::LlvmCompileResult bad =
             llvm_compile(shader("cube_bad_implicit_shadow.frag.spv"));
-        CHECK(!bad.result.ok, "implicit-LOD cube shadow rejected");
-        CHECK(bad.result.error.find("explicit Lod 0 only") !=
+        CHECK(!bad.result.ok, "implicit-LOD cube shadow without gradient rejected");
+        CHECK(bad.result.error.find("needs the fragment UV derivatives") !=
                   std::string::npos,
-              "cube shadow rejection is explicit");
+              "cube shadow gradient rejection is explicit");
         if (g_failures == 0)
             std::printf("  cube textures/LLVM: samplerCube/samplerCubeArray/"
-                        "usamplerCube + explicit-Lod cube/cube-array shadow "
-                        "-> grad/sample/i32/dref cube intrinsics; implicit "
-                        "cube shadow rejected\n");
+                        "usamplerCube + explicit/implicit cube/cube-array "
+                        "shadow -> grad/sample/i32/dref/TEX.CUBE intrinsics\n");
     }
     {
         aurora::LlvmCompileResult lr =

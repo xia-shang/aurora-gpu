@@ -1,4 +1,4 @@
-; tex_aniso.s -- raw AISA differential for G6.6i major-axis anisotropy.
+; tex_aniso.s -- raw AISA differential for G6.6o rotated elliptical anisotropy.
 ;
 ; Launch: grid (1,1,1), block (32,1,1).  The runner supplies the image and the
 ; constant bank:
@@ -10,8 +10,8 @@
 ;   0x2000  32 x RGBA result records (16 bytes/lane, lane-major)
 ;
 ; Every lane executes one TEX.GRAD with ra..ra+5 carrying u, v, ddx_u, ddx_v,
-; ddy_u, ddy_v; the TMU computes the implicit LOD and the bounded major-axis
-; anisotropic tap selection.  The runner compares the dumped result words with
+; ddy_u, ddy_v; the TMU computes the implicit LOD, the derivative-covariance
+; eigenvector rotation and the bounded 1/2/4/8-tap elliptical selection.  The runner compares the dumped result words with
 ; the fixed-point emulator and the directed contract checks.
 
     .text

@@ -2377,6 +2377,46 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.texture_sample_dref_grad_cube" ||
+        name == "@aurora.texture_sample_dref_grad_cube_array") {
+        const bool arr = name == "@aurora.texture_sample_dref_grad_cube_array";
+        int64_t desc = 0;
+        if (!int_arg(0, &desc)) return false;
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: cube shadow TEX.CUBE descriptor offset out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 6, 3) ||
+            !put_arg(kArrBlock + 2, arr ? 5 : 4) ||
+            !put_arg(kArrBlock + 3, arr ? 6 : 5) ||
+            !put_arg(kArrBlock + 4, arr ? 7 : 6) ||
+            !put_arg(kArrBlock + 5, arr ? 8 : 7))
+            return false;
+        if (arr && !put_arg(kArrBlock + 7, 4)) return false;
+        const int desc_reg = alloc_regs(1);
+        if (desc_reg < 0) return false;
+        materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+        const int ref_reg = alloc_regs(1);
+        if (ref_reg < 0) {
+            free_regs(desc_reg, 1);
+            return false;
+        }
+        if (!put_arg(ref_reg, arr ? 9 : 8)) {
+            free_regs(ref_reg, 1);
+            free_regs(desc_reg, 1);
+            return false;
+        }
+        aisa::Instr tex = aisa::make_tex(aisa::tex::TEX_CUBE, kArrRd,
+                                         kArrBlock, desc_reg, aisa::TYP_F32);
+        tex.rc = static_cast<uint8_t>(ref_reg);
+        b_.emit(tex);
+        free_regs(ref_reg, 1);
+        free_regs(desc_reg, 1);
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd));
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.texture_sample_grad_cube" ||
         name == "@aurora.texture_sample_grad_cube_array") {
         const bool arr = name == "@aurora.texture_sample_grad_cube_array";

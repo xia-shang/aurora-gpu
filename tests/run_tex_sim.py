@@ -19,6 +19,7 @@ Usage (after `scripts/build_sim.sh`)::
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import struct
@@ -44,6 +45,7 @@ CUBE_SRC = os.path.join(ROOT, "tests/programs/tex_cube.s")
 CUBE_BASIC_SRC = os.path.join(ROOT, "tests/programs/tex_cube_basic.s")
 CUBE_DREF_SRC = os.path.join(ROOT, "tests/programs/tex_cube_dref.s")
 CUBE_TLD_SRC = os.path.join(ROOT, "tests/programs/tex_cube_tld.s")
+CUBE_SHADOW_SRC = os.path.join(ROOT, "tests/programs/tex_cube_shadow.s")
 DESC_IMAGE = 0x1000       # descriptor address in the flat image
 DESC_BANK = 0x900         # rb value (const+0x900)
 CONST_RTL = 0x700         # --const so 0x700 + 0x900 == DESC_IMAGE
@@ -732,17 +734,20 @@ def build_aniso_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
 
 
 # Derivative scenarios for the raw TEX.GRAD anisotropy cases:
-# (ddx_u, ddx_v, ddy_u, ddy_v).  On the 8x8 level these pick major U/V,
-# ratio tiers 1/2/4 and diagonal footprints.
+# (ddx_u, ddx_v, ddy_u, ddy_v).  On the 8x8 level these cover U/V-major,
+# ratio tiers, isotropic, rank-1 diagonal and rotated covariance footprints.
 ANISO_DERIVS = [
-    (0.125, 0.0, 0.0, 0.03125),    # U-major, ratio 4, rho 1
-    (0.0, 0.125, 0.03125, 0.0),    # V-major, ratio 4, rho 1
+    (0.125, 0.0, 0.0, 0.03125),    # U-major, ratio 4
+    (0.0, 0.125, 0.03125, 0.0),    # V-major, ratio 4
     (0.125, 0.0, 0.0, 0.0625),     # U-major, ratio 2
     (0.0, 0.125, 0.0625, 0.0),     # V-major, ratio 2
     (0.125, 0.0, 0.0, 0.125),      # isotropic -> 1 tap
-    (0.125, 0.125, 0.125, 0.125),  # diagonal, equal axis lengths -> 1 tap
-    (0.125, 0.03125, 0.125, 0.03125),  # diagonal, U length 4x -> 4 taps U
+    (0.125, 0.125, 0.125, 0.125),  # rank-1 diagonal -> max taps at 45 deg
+    (0.125, 0.03125, 0.125, 0.03125),  # diagonal rank-1 mix
     (0.125, 0.0, 0.0, 0.0),        # zero minor axis -> sampler maximum
+    (0.25, 0.25, 0.0, 0.5),        # rotated covariance with nonzero minor
+    (0.25, 0.25, 0.0, 0.0),        # 45-degree rank-1 -> max taps rotated
+    (0.25, -0.25, 0.0, 0.0),       # -45-degree rank-1 (negative sin/xy)
 ]
 
 
@@ -759,6 +764,76 @@ def fill_aniso_lanes(image: bytearray, derivs, uvs=None, scale=1.0):
                          f32_bits(dxu * scale), f32_bits(dxv * scale))
         struct.pack_into("<II", image, GRAD_DY + i * 8,
                          f32_bits(dyu * scale), f32_bits(dyv * scale))
+
+
+# Independent integer contract used by the directed raw-anisotropy check.
+ANISO_CAP = 0x7FFFFFFF
+
+
+def _ref_deriv_mag(bits: int) -> int:
+    exp = (bits >> 23) & 0xFF
+    frac = bits & 0x7FFFFF
+    if exp == 0xFF:
+        return 0 if frac else 0x400000
+    mant = frac if exp == 0 else (frac | 0x800000)
+    shift = -133 if exp == 0 else exp - 134
+    val = mant << shift if shift >= 0 else mant >> -shift
+    return min(val, 0x400000)
+
+
+def _ref_scaled_signed(bits: int, dim: int) -> int:
+    v = min(_ref_deriv_mag(bits) * dim, ANISO_CAP)
+    return -v if ((bits >> 31) and v != 0) else v
+
+
+def _ref_ellipse(a: int, b: int, c: int, d: int,
+                 max_aniso: int) -> tuple[int, int, int, int]:
+    xx = min((a * a + c * c) >> 16, ANISO_CAP)
+    yy = min((b * b + d * d) >> 16, ANISO_CAP)
+    xy = max(-ANISO_CAP, min(ANISO_CAP, (a * b + c * d) >> 16))
+
+    def qm(u: int, v: int) -> int:
+        return min((u * v) >> 16, ANISO_CAP)
+
+    dx = abs(xx - yy)
+    term2 = min(qm(abs(xy), abs(xy)) * 4, ANISO_CAP)
+    disc_sq = min(qm(dx, dx) + term2, ANISO_CAP)
+    disc = min(math.isqrt(disc_sq << 16), 0xFFFFFFFF)
+    lam_max = min((xx + yy + disc) >> 1, 0xFFFFFFFF)
+    lam_min = (min((xx + yy - disc) >> 1, 0xFFFFFFFF)
+               if xx + yy > disc else 0)
+    minor_len = min(math.isqrt(lam_min << 16), 0xFFFFFFFF)
+    if max_aniso <= 1 or lam_max == 0:
+        taps = 1
+    elif lam_min == 0:
+        taps = max_aniso
+    elif max_aniso >= 8 and lam_max >= 64 * lam_min:
+        taps = 8
+    elif max_aniso >= 4 and lam_max >= 16 * lam_min:
+        taps = 4
+    elif max_aniso >= 2 and lam_max >= 4 * lam_min:
+        taps = 2
+    else:
+        taps = 1
+    vx = lam_max - yy if lam_max > yy else 0
+    vy = xy
+    if vx == 0 and vy == 0:
+        return taps, 65536, 0, minor_len
+    len_sq = min(qm(vx, vx) + qm(abs(vy), abs(vy)), ANISO_CAP)
+    vlen = min(math.isqrt(len_sq << 16), 0xFFFFFFFF)
+    if vlen == 0:
+        return taps, 65536, 0, minor_len
+    cos_q = min((vx << 16) // vlen, 65536)
+    sin_abs = min((abs(vy) << 16) // vlen, 65536)
+    return taps, cos_q, (-sin_abs if vy < 0 else sin_abs), minor_len
+
+
+def _ref_lod_from_rho(rho: int) -> int:
+    if rho < (1 << 16):
+        return 0
+    msb = rho.bit_length() - 1
+    idx = (rho >> (msb - 8)) & 0xFF
+    return ((msb - 16) << 16) | (idx << 8)
 
 
 def build_mip_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
@@ -1260,13 +1335,19 @@ def main() -> int:
           f"cycles={cycles} status=0x{status:x} fault={code}")
     faults += 1
 
-    # G6.6i: raw TEX.GRAD major-axis anisotropy differential.  The kernel
+    # G6.6o: raw TEX.GRAD rotated elliptical anisotropy differential.  The kernel
     # runs one TEX.GRAD per lane over the patterned 4-level ladder; each case
     # varies descriptor state and the per-lane derivative scenarios.  Every
     # result word must match the fixed-point emulator (and therefore the RTL
     # TMU contract).
     aprog, abase_image, abase_bank = build_aniso_data()
     aniso_cases = [
+        ("aniso 8x rotated nearest",
+         dict(filt=0, wu=0, wv=0, flags=(3 << 4) | (15 << 23)),
+         ANISO_DERIVS, None, 1.0),
+        ("aniso 8x rotated linear",
+         dict(filt=1, wu=0, wv=0, flags=(3 << 4) | (15 << 23)),
+         ANISO_DERIVS, None, 1.0),
         ("aniso 4x nearest U/V/ratio/diag",
          dict(filt=0, wu=0, wv=0, flags=(2 << 4) | (15 << 23)),
          ANISO_DERIVS, None, 1.0),
@@ -1328,63 +1409,72 @@ def main() -> int:
               f"0x{len(got):x} bytes match the fixed model")
         positive += 1
 
-    # Directed contract checks on the first aniso case's emulator output:
-    # construct the exact tap-averaged colours for a plain nearest sample so
-    # the axis selection and 1/2/4 tap ratio tiers are pinned independently of
-    # any one implementation.
+    # Directed contract checks on the first (8x rotated) case's emulator
+    # output: independent covariance/eigenvector/minor-LOD/rotated-tap model.
     image = bytearray(abase_image)
     bank = bytearray(abase_bank)
     fill_aniso_lanes(image, ANISO_DERIVS)
     put_desc(image, bank, wu=0, wv=0, width=8, height=8, pitch=32,
              mip_count=4, base=GRAD_TEX, filt=0,
-             flags=(2 << 4) | (15 << 23))
+             flags=(3 << 4) | (15 << 23))
     ref = run_emulator(aprog, bytes(image), bank, expect_fault=False,
                        tld_oob=False)
+    level_base = [GRAD_TEX, GRAD_TEX + 0x100, GRAD_TEX + 0x140,
+                  GRAD_TEX + 0x150]
+    level_dims = [(8, 8, 32), (4, 4, 16), (2, 2, 8), (1, 1, 4)]
     for lane in range(32):
-        scenario = lane % 8
+        scenario = lane % len(ANISO_DERIVS)
         u, v = [(0.31, 0.67), (0.63, 0.29), (0.47, 0.81),
                 (0.83, 0.43)][lane % 4]
         qu = int(u * 65536.0)
         qv = int(v * 65536.0)
-        offs = ([0] if scenario in (4, 5) else
-                [-24576, -8192, 8192, 24576] if scenario in (0, 1, 6, 7)
-                else [-16384, 16384])
-        axis_v = scenario in (1, 3)
+        dxu, dxv, dyu, dyv = ANISO_DERIVS[scenario]
+        a = _ref_scaled_signed(f32_bits(dxu), 8)
+        b = _ref_scaled_signed(f32_bits(dxv), 8)
+        c = _ref_scaled_signed(f32_bits(dyu), 8)
+        d = _ref_scaled_signed(f32_bits(dyv), 8)
+        n, cos_q, sin_q, minor_len = _ref_ellipse(a, b, c, d, 8)
+        lod_q = _ref_lod_from_rho(minor_len)
+        lod_q = min(max(lod_q, 0), 3 << 16)
+        mip = min((lod_q + 0x8000) >> 16, 3)
+        lw, lh, lp = level_dims[mip]
+        lbase = level_base[mip]
         acc = [0, 0, 0, 0]
-        for off in offs:
-            sx = qu * 8 + (0 if axis_v else off)
-            sy = qv * 8 + (off if axis_v else 0)
-            x = min(max(sx >> 16, 0), 7)
-            y = min(max(sy >> 16, 0), 7)
-            # Level 0 texel formula matching build_aniso_data.
-            acc[0] += 20 + 0 * 55 + x * 21 + y * 3
-            acc[1] += 210 - 0 * 35 - x * 5 - y * 17
-            acc[2] += 40 + 0 * 40 + x * 7 + y * 23
-            acc[3] += 255 - 0 * 20 - x * 2
-        n = len(offs)
+        for idx in range(n):
+            off = (2 * idx + 1 - n) * 32768 if n > 1 else 0
+            du = (cos_q * off) >> 16
+            dv = (sin_q * off) >> 16
+            sx = qu * lw + du
+            sy = qv * lh + dv
+            x = min(max(sx >> 16, 0), lw - 1)
+            y = min(max(sy >> 16, 0), lh - 1)
+            acc[0] += 20 + mip * 55 + x * 21 + y * 3
+            acc[1] += 210 - mip * 35 - x * 5 - y * 17
+            acc[2] += 40 + mip * 40 + x * 7 + y * 23
+            acc[3] += 255 - mip * 20 - x * 2
         want_c = ((acc[0] + n // 2) // n, (acc[1] + n // 2) // n,
                   (acc[2] + n // 2) // n, (acc[3] + n // 2) // n)
         words = struct.unpack_from("<IIII", ref.memory,
                                    ANISO_OUT + lane * 16)
         want_words = tuple(
-            struct.unpack("<I", struct.pack("<f", c / 255.0))[0]
-            for c in want_c)
+            struct.unpack("<I", struct.pack("<f", c0 / 255.0))[0]
+            for c0 in want_c)
         if words != want_words:
             raise SystemExit(
                 f"FAIL anisotropic directed lane {lane} scenario {scenario}: "
-                f"{words} != {want_words} (want {want_c})")
-    check("aniso directed U/V axis and 1/2/4 tap tiers", True,
-          "U-major/V-major ratio 4 -> 4 taps, ratio 2 -> 2 taps, "
-          "ratio 1/diagonal -> 1 tap, zero minor -> 4 taps")
+                f"{words} != {want_words} (want {want_c}, mip {mip}, n {n})")
+    check("aniso directed rotated ellipse contract", True,
+          "covariance eigenvector rotation, minor-axis LOD and 1/2/4/8 tap "
+          "budget (ratio tiers, zero minor, rank-1 diagonal) pinned")
 
-    # TEX.GRAD anisotropy negatives: reserved code 3 and compare+aniso fault.
+    # TEX.GRAD anisotropy negatives: compare/integer and reserved flags.
     for bname, desc in [
-        ("TEX.GRAD anisotropy code 3",
-         dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
-              flags=3 << 4)),
         ("TEX.GRAD compare plus anisotropy",
          dict(filt=0, wu=0, wv=0, width=4, height=4, pitch=8, fmt=14,
               base=DEPTH_BASES[14], flags=(1 << 6) | (1 << 4))),
+        ("TEX.GRAD anisotropy on integer",
+         dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32, fmt=2,
+              flags=3 << 4)),
         ("TEX.GRAD reserved descriptor flags",
          dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
               flags=1 << 27)),
@@ -1510,7 +1600,6 @@ def main() -> int:
                                               base=DEPTH_BASES[14],
                                               pitch=8)),
         ("compare on RGBA8", dict(filt=0, flags=1 << 6)),
-        ("anisotropy code 3", dict(filt=0, flags=3 << 4)),
         ("anisotropy on integer", dict(filt=0, fmt=2, flags=1 << 4)),
         ("compare plus anisotropy", dict(filt=0, fmt=14, width=4, height=4,
                                          base=DEPTH_BASES[14], pitch=8,
@@ -1952,6 +2041,7 @@ def main() -> int:
     cbprog = assembler.assemble_file(CUBE_BASIC_SRC)
     cdprog = assembler.assemble_file(CUBE_DREF_SRC)
     ctprog = assembler.assemble_file(CUBE_TLD_SRC)
+    cshprog = assembler.assemble_file(CUBE_SHADOW_SRC)
 
     def overlay_cube(program):
         img = bytearray(program.image())
@@ -2034,6 +2124,24 @@ def main() -> int:
                   base=CUBE_DEPTH[12], layer_count=12,
                   flags=CUBE_FLAG | (1 << 7) | (1 << 6) | (3 << 16)),
         "dref"))
+    cube_cases.append((
+        "cube R8 implicit-LOD compare nearest",
+        cube_desc(filt=0, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+                  base=CUBE_DEPTH[12], layer_count=6,
+                  flags=CUBE_FLAG | (1 << 6) | (3 << 16)),
+        "shadow"))
+    cube_cases.append((
+        "cube seamless R8 implicit-LOD compare linear",
+        cube_desc(filt=1, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+                  base=CUBE_DEPTH[12], layer_count=6,
+                  flags=CUBE_FLAG | (1 << 6) | (3 << 16)),
+        "shadow"))
+    cube_cases.append((
+        "cube array R8 implicit-LOD compare linear",
+        cube_desc(filt=1, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+                  base=CUBE_DEPTH[12], layer_count=12,
+                  flags=CUBE_FLAG | (1 << 7) | (1 << 6) | (3 << 16)),
+        "shadow"))
 
     cube_cycles = 0
     for cname, desc, pkind in cube_cases:
@@ -2041,6 +2149,8 @@ def main() -> int:
             prog_i, image = cprog, bytearray(cimage)
         elif pkind == "basic":
             prog_i, image = cbprog, overlay_cube(cbprog)
+        elif pkind == "shadow":
+            prog_i, image = cshprog, overlay_cube(cshprog)
         else:
             prog_i, image = cdprog, overlay_cube(cdprog)
         bank = bytearray(cbank)
@@ -2213,7 +2323,29 @@ def main() -> int:
                                      ctprog, image, bank, 1,
                                      "tex_cube_tld.dump")
     faults += 1
-    # Cube compare + implicit-LOD TEX.GRAD is rejected loudly.
+    # TEX.CUBE on a non-cube descriptor and legacy TEX.GRAD cube compare are
+    # rejected loudly.
+    image = overlay_cube(cshprog)
+    bank = bytearray(cbank)
+    put_desc(image, bank, **cube_desc(
+        filt=0, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+        base=CUBE_DEPTH[12], layer_count=0,
+        flags=(1 << 6) | (3 << 16)))
+    cube_cycles += expect_cube_fault(
+        "TEX.CUBE non-cube descriptor faults code 1", cshprog, image, bank,
+        1, "tex_cube_shadow_2d.dump")
+    faults += 1
+    image = overlay_cube(cshprog)
+    bank = bytearray(cbank)
+    put_desc(image, bank, **cube_desc(
+        filt=0, width=4, height=4, pitch=4, fmt=12, mip_count=1,
+        base=CUBE_DEPTH[12], layer_count=6,
+        flags=CUBE_FLAG | (1 << 6) | (1 << 4) | (3 << 16)))
+    cube_cycles += expect_cube_fault(
+        "cube implicit-LOD compare with anisotropy faults code 1",
+        cshprog, image, bank, 1, "tex_cube_shadow_aniso.dump")
+    faults += 1
+    # Legacy TEX.GRAD cube compare (reference slot conflicts with z) faults.
     gprog_c = assembler.assemble_file(GRAD_SRC)
     image = bytearray(gprog_c.image())
     if len(image) < 0x8000:

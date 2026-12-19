@@ -422,8 +422,14 @@ std::string Instr::disasm(uint64_t pc) const {
         case CLS_TEX: {
             // rd..rd+3 is implicit in the encoding, so disassemble the whole
             // destination tuple to keep listings unambiguous.
-            std::snprintf(buf, sizeof buf, "%s R%u..R%u, [R%u], R%u",
-                          tex_name(base), rd, (rd + 3) & 31, ra, rb);
+            if (base == tex::TEX_CUBE) {
+                std::snprintf(buf, sizeof buf, "%s R%u..R%u, [R%u], R%u, R%u",
+                              tex_name(base), rd, (rd + 3) & 31, ra, rb,
+                              rc);
+            } else {
+                std::snprintf(buf, sizeof buf, "%s R%u..R%u, [R%u], R%u",
+                              tex_name(base), rd, (rd + 3) & 31, ra, rb);
+            }
             out = buf;
             break;
         }
