@@ -11,16 +11,16 @@ decomposition, gap table and A0–A6 evolution phases are in
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md).
 
 **Snapshot (2026-12-19).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-**Snapshot (2026-12-19).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-de-tensor) is complete. The G6.5h alpha-to-coverage/alpha-to-one increment,
-G2.8 narrow-address 64-bit global memory, G6.6n seamless cross-face cube
-filtering and A2e hardware completion-queue writer/DMA are merged on master
-pending the next combined rebuild/regression batch; base verification was
-21/21 targeted RTL/host rows with 128 CTest entries / 73 skipped,
-Python 551 tests / 5 skipped, and unchanged checked-in default contracts
-(vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem`
-297 grid cycles / `max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles).
-saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
+de-tensor) is complete. The latest merged feature increments are G6.6n
+seamless cross-face cube filtering, G6.5h 4x/8x alpha-to-coverage and
+alpha-to-one, A2e bounded hardware completion-queue writer/DMA with IRQ
+status, and G2.8 narrow-address scalar 64-bit global memory. The combined
+post-merge rebuild and targeted regression batch is recorded in
+[`06-verification.md`](06-verification.md) §9: 131 CTest entries / 75 skipped
+without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` 54
+rows (52 passed + 2 skipped), and Python 556 tests / 5 skipped, with the
+checked-in default contracts unchanged (vecadd 1,018 / saxpy 6,138 /
+shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
 `max_pending=2`; L1D 410; L1I 306; L2 1,064 cycles). Merged on master:
 - **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
   indexed draw, strip/fan restart, adjacency, instancing/divisors, wide lines
@@ -30,21 +30,24 @@ saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
   bias/clamp; ROP v2 formats/stencil/blend/fast-clear, 1-4 colour attachments,
   4×/8× MSAA with fixed pattern, per-sample D24S8/D32S8 stencil, MSAA fast
   clear, non-RGBA8 colour and depth/stencil resolve breadth, per-sample
-  shading, fractional `minSampleShading` in `(0,1]` and centroid/`Sample`
-  interpolation (bounded lowest-covered-sample semantics); compute-based
-  geometry staging (no hardware GS/TS); TMU RGBA8/sRGB, BC1-BC5, bounded ASTC
-  LDR 4x4/6x6/8x8, mips/trilinear, mirror/border, R8/R16/D16/D32 shadow
-  compare with 2x2 PCF, implicit LOD, bounded major-axis 1/2/4-tap anisotropy,
-  integer formats, 2D arrays up to 64 layers, cube/cube-arrays up to 60 face
-  layers and 3D volumes up to depth 256 with slice-local 2D/3D filtering and
-  seamless cross-face cube filtering within one cube.
+  shading, fractional `minSampleShading` in `(0,1]`, centroid/`Sample`
+  interpolation and 4×/8× alpha-to-coverage/alpha-to-one (bounded ordered
+  target-0 threshold and format-max alpha semantics); compute-based geometry
+  staging (no hardware GS/TS); TMU RGBA8/sRGB, BC1-BC5, bounded ASTC LDR
+  4x4/6x6/8x8, mips/trilinear, mirror/border, R8/R16/D16/D32 shadow compare
+  with 2x2 PCF, implicit LOD, bounded major-axis 1/2/4-tap anisotropy, integer
+  formats, 2D arrays up to 64 layers, cube/cube-arrays up to 60 face layers
+  with seamless cross-face filtering within one cube, and 3D volumes up to
+  depth 256 with slice-local 2D/3D filtering.
 - **Vulkan 1.3 graphics + general compute ICD:** dynamic rendering and render
   passes (MRT/shared depth, 4×/8× MSAA), descriptor indexing/buffer device
   address subsets (bounded/ host-only BDA; RTL narrow-address BDA rejected),
   indirect draw/indexed-draw/dispatch and bounded indirect count, query pools,
   occlusion queries, conditional rendering, timeline semaphores with real CP
   FENCE, 2D/3D compute dispatch and invocation builtins, bounded 64-bit integer
-  ALU/compiler control flow, structured divergence and wave32 subgroup
+  ALU/compiler control flow, bounded scalar 64-bit global loads/stores
+  (non-atomic little-endian word split; 64-bit atomics/vector/shared lowering
+  rejected), structured divergence and wave32 subgroup
   vote/ballot/shuffle/quad/reductions/scans. Unsupported combinations reject
   loudly; no real dEQP-VK CTS run yet (tracked harness SKIPs without a pinned
   binary).
@@ -53,10 +56,11 @@ saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
   kernel command-interface ring; A2 firmware queue scheduler and service
   split, time-slice quantum and host doorbell, A2c firmware packet producer and
   SHA-256 verified A/B boot/update/rollback functional model, A2d queue-state
-  persistence and device-memory completion records; opt-in shared GPU
-  MMU/TLB/PWC hierarchy with cross-engine shootdown; L1D/L1I v2 32 KiB
-  2-way sectored caches with MSHRs; L2 1/2/4/8/16 hashed slices, ECC and
-  zero/constant compression, opt-in pipelined multi-outstanding fabric,
+  persistence and device-memory completion records, A2e bounded hardware
+  completion-queue writer/DMA with masked IRQ and legacy default fallback;
+  opt-in shared GPU MMU/TLB/PWC hierarchy with cross-engine shootdown; L1D/L1I
+  v2 32 KiB 2-way sectored caches with MSHRs; L2 1/2/4/8/16 hashed slices, ECC
+  and zero/constant compression, opt-in pipelined multi-outstanding fabric,
   banked slice storage and bounded FR-FCFS-like external scheduler; UMA/DRAM
   SoC path; opt-in 2-CU wide cluster model and queued gem5 timing v3
   (calibration predates the newest features).
