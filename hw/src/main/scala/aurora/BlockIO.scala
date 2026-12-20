@@ -588,6 +588,13 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
     if (c.sharedL1t) Some(Flipped(Decoupled(new SharedTexResp(c)))) else None
   val sharedTexStats =
     if (c.sharedL1t) Some(Input(new SharedTexPortStats)) else None
+  /** G6.6q.4a shared L0 instruction-cache client ports (only with c.sharedL0i). */
+  val sharedL0iReq =
+    if (c.sharedL0i) Some(Decoupled(new SharedL0IReq(c))) else None
+  val sharedL0iResp =
+    if (c.sharedL0i) Some(Flipped(Decoupled(new SharedL0IResp(c)))) else None
+  val sharedL0iStats =
+    if (c.sharedL0i) Some(Input(new SharedL0IPortStats)) else None
   /** G6.6s opt-in multi-slice texture requester evidence. */
   val tmuSliceStats =
     if (c.tmuSlices > 1) Some(Output(new TmuSliceSchedStats(c))) else None

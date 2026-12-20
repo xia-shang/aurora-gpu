@@ -140,6 +140,16 @@ object SimConfig {
       .map(_.toInt).getOrElse(2)
     val simSharedL0tMshrs = sys.env.get("AURORA_SHARED_L0T_MSHRS")
       .map(_.toInt).getOrElse(2)
+    // G6.6q.4a opt-in shared read-only L0 instruction-line cache over CU
+    // instruction fetch.  Separate profile and bounded geometry overrides.
+    val simSharedL0i = sys.env.get("AURORA_SHARED_L0I")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simSharedL0iBytes = sys.env.get("AURORA_SHARED_L0I_BYTES")
+      .map(_.toInt).getOrElse(2 * 1024)
+    val simSharedL0iWays = sys.env.get("AURORA_SHARED_L0I_WAYS")
+      .map(_.toInt).getOrElse(2)
+    val simSharedL0iMshrs = sys.env.get("AURORA_SHARED_L0I_MSHRS")
+      .map(_.toInt).getOrElse(2)
     // L0T is always layered over the shared L1T service.
     val simSharedL1tEff = simSharedL1t || simSharedL0t
     // The synthesis default is 2 CUs x 4 warps in one 2-CU shader cluster;
@@ -168,6 +178,9 @@ object SimConfig {
       sharedL0t = simSharedL0t, sharedL0tBytes = simSharedL0tBytes,
       sharedL0tWays = simSharedL0tWays,
       sharedL0tMshrEntries = simSharedL0tMshrs,
+      sharedL0i = simSharedL0i, sharedL0iBytes = simSharedL0iBytes,
+      sharedL0iWays = simSharedL0iWays,
+      sharedL0iMshrEntries = simSharedL0iMshrs,
       tmuSlices = simTmuSlices)
   }
 }

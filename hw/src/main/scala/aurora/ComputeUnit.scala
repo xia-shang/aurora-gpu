@@ -20,7 +20,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
 
   val core = Module(new SIMTCore(c))
   val l1d = Module(new L1D(c))
-  val l1i = Module(new L1I(c))
+  val l1iOpt = if (!c.sharedL0i) Some(Module(new L1I(c))) else None
   val smem = Module(new SharedMem(c))
   // Renamed module so `CU.sv` does not define a second `MemArbiter`
   // (the top has its own); see Memory.scala.
@@ -71,13 +71,56 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.ckptRestorePc := core.io.ckptRestorePc
   core.io.dreq <> l1d.io.req
   core.io.dresp <> l1d.io.resp
-  core.io.ireq <> l1i.io.req
-  core.io.iresp <> l1i.io.resp
+  if (c.sharedL0i) {
+    // G6.6q.4a: route this CU's instruction fetch through the top-level shared
+    // L0 instruction-line cache.  The core fetches one instruction pair per
+    // accepted ICacheReq and waits for its reply, so a single outstanding
+    // tagged line lookup per CU preserves the exact fetch/output contract.
+    val sreq = io.sharedL0iReq.get
+    val sresp = io.sharedL0iResp.get
+    val pending = RegInit(false.B)
+    val pendingTag = RegInit(0.U(8.W))
+    val pendingPair = RegInit(0.U(3.W))
+    val nextTag = RegInit(0.U(8.W))
+    val lineAddr = Cat(core.io.ireq.bits.paddr(c.addrBits - 1, 6),
+      0.U(6.W))
+    sreq.valid := core.io.ireq.valid && !pending
+    sreq.bits.addr := lineAddr
+    sreq.bits.tag := nextTag
+    core.io.ireq.ready := !pending && sreq.ready
+    when(core.io.ireq.valid && core.io.ireq.ready) {
+      pending := true.B
+      pendingTag := nextTag
+      pendingPair := core.io.ireq.bits.paddr(5, 3)
+      nextTag := nextTag + 1.U
+    }
+    val lineWords = VecInit((0 until 16).map(i =>
+      sresp.bits.line(32 * i + 31, 32 * i)))
+    val respMatch = pending && sresp.valid &&
+      (sresp.bits.tag === pendingTag)
+    core.io.iresp.valid := respMatch
+    core.io.iresp.bits.inst := Cat(
+      lineWords(Cat(pendingPair, 1.U)),
+      lineWords(Cat(pendingPair, 0.U)))
+    core.io.iresp.bits.fault := false.B
+    sresp.ready := respMatch && core.io.iresp.ready
+    when(respMatch && core.io.iresp.ready) { pending := false.B }
+  } else {
+    val l1i = l1iOpt.get
+    core.io.ireq <> l1i.io.req
+    core.io.iresp <> l1i.io.resp
+  }
   core.io.sreq <> smem.io.req
   core.io.sresp <> smem.io.resp
 
   arb.io.in(0) <> l1d.io.mem
-  arb.io.in(1) <> l1i.io.mem
+  if (c.sharedL0i) {
+    arb.io.in(1).req.valid := false.B
+    arb.io.in(1).req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+    arb.io.in(1).resp.ready := false.B
+  } else {
+    arb.io.in(1) <> l1iOpt.get.io.mem
+  }
   if (c.tmuSlices == 1) {
     val tmu = Module(new TextureUnit(c))
     core.io.treq <> tmu.io.req
@@ -165,7 +208,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
 
   l1d.io.perfClear := io.perfClear
   l1d.io.flush := io.l1Invalidate
-  l1i.io.perfClear := io.perfClear
+  l1iOpt.foreach(_.io.perfClear := io.perfClear)
 
   // Per-CU workgroup trace ring (docs/perf.md). One workgroup is resident per
   // CU at a time, so the dispatch records the start and stashes its slot; the
@@ -292,21 +335,41 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.perf.l1SectorInstalls := l1d.io.stats.sectorInstalls
   io.perf.l1SectorReplays := l1d.io.stats.sectorReplays
   io.perf.l1SectorPartialFills := l1d.io.stats.sectorPartialFills
-  io.perf.iReqs := l1i.io.stats.reqs
-  io.perf.iHits := l1i.io.stats.hits
-  io.perf.iMemReqs := l1i.io.stats.memReqs
-  io.perf.iMemBytes := l1i.io.stats.memBytes
-  io.perf.iMisses := l1i.io.stats.misses
-  io.perf.iLineFills := l1i.io.stats.lineFills
-  io.perf.iEvictions := l1i.io.stats.evictions
-  io.perf.iMshrAllocs := l1i.io.stats.mshrAllocs
-  io.perf.iMshrMerges := l1i.io.stats.mshrMerges
-  io.perf.iMshrFull := l1i.io.stats.mshrFull
-  io.perf.iHitUnderMiss := l1i.io.stats.hitUnderMiss
-  io.perf.iSets := l1i.io.stats.sets
-  io.perf.iWays := l1i.io.stats.ways
-  io.perf.iMshrEntries := l1i.io.stats.mshrEntries
-  io.perf.iLineBytes := l1i.io.stats.lineBytes
+  if (c.sharedL0i) {
+    val ps = io.sharedL0iStats.get
+    io.perf.iReqs := ps.reqs
+    io.perf.iHits := ps.hits
+    io.perf.iMemReqs := 0.U
+    io.perf.iMemBytes := 0.U
+    io.perf.iMisses := ps.misses
+    io.perf.iLineFills := 0.U
+    io.perf.iEvictions := 0.U
+    io.perf.iMshrAllocs := 0.U
+    io.perf.iMshrMerges := ps.merges
+    io.perf.iMshrFull := 0.U
+    io.perf.iHitUnderMiss := 0.U
+    io.perf.iSets := (c.sharedL0iBytes / (64 * c.sharedL0iWays)).U
+    io.perf.iWays := c.sharedL0iWays.U
+    io.perf.iMshrEntries := c.sharedL0iMshrEntries.U
+    io.perf.iLineBytes := 64.U
+  } else {
+    val l1i = l1iOpt.get
+    io.perf.iReqs := l1i.io.stats.reqs
+    io.perf.iHits := l1i.io.stats.hits
+    io.perf.iMemReqs := l1i.io.stats.memReqs
+    io.perf.iMemBytes := l1i.io.stats.memBytes
+    io.perf.iMisses := l1i.io.stats.misses
+    io.perf.iLineFills := l1i.io.stats.lineFills
+    io.perf.iEvictions := l1i.io.stats.evictions
+    io.perf.iMshrAllocs := l1i.io.stats.mshrAllocs
+    io.perf.iMshrMerges := l1i.io.stats.mshrMerges
+    io.perf.iMshrFull := l1i.io.stats.mshrFull
+    io.perf.iHitUnderMiss := l1i.io.stats.hitUnderMiss
+    io.perf.iSets := l1i.io.stats.sets
+    io.perf.iWays := l1i.io.stats.ways
+    io.perf.iMshrEntries := l1i.io.stats.mshrEntries
+    io.perf.iLineBytes := l1i.io.stats.lineBytes
+  }
   io.perf.tmuReqs := tmuStats.cache.reqs
   io.perf.tmuHits := tmuStats.cache.hits
   io.perf.tmuMisses := tmuStats.cache.misses
@@ -328,7 +391,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
 
     // A new kernel or a host TLB shootdown may have rewritten code or page
     // tables; drop the L1I (PA-tagged, so this is not needed for VA aliasing).
-    l1i.io.flush := cfg.flush || cfg.flushAsid || io.launch.fire
+    l1iOpt.foreach(_.io.flush := cfg.flush || cfg.flushAsid || io.launch.fire)
 
     if (c.sharedMmu) {
       // A1d: route both LSU and I-fetch translations through the top-level
@@ -392,7 +455,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     fault.write := coreFault.write
     fault.exec := coreFault.exec
   } else {
-    l1i.io.flush := false.B
+    l1iOpt.foreach(_.io.flush := false.B)
   }
 
   val curWg = Reg(UInt(32.W))

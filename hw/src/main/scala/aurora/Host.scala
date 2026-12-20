@@ -977,6 +977,41 @@ object HostRegs {
   val L0T_SHARED_ARB_STALL_CYCLES = 0x265c
   val L0T_SHARED_END = 0x2660
 
+  // G6.6q.4a opt-in shared read-only L0 instruction-line cache evidence
+  // window (0x2840..0x289f, assigned free reservation; disjoint from DMAQ
+  // ending at 0x2840, MEMHINT at 0x28a0 and every earlier window). Reads
+  // return zero when the opt-in L0I cache is not elaborated.
+  // `L0I_SHARED_CTL` is W1P bit0 (L0I-only invalidate) and bit1 (global
+  // invalidate); reading back [0] enabled + [7:4] requester ports. Geometry
+  // mirrors the shared L0I configuration; remaining words are aggregate
+  // instruction-line evidence.
+  val L0I_SHARED_BASE = 0x2840
+  val L0I_SHARED_CTL = 0x2840
+  val L0I_SHARED_CAPACITY = 0x2844
+  val L0I_SHARED_SETS = 0x2848
+  val L0I_SHARED_WAYS = 0x284c
+  val L0I_SHARED_MSHRS = 0x2850
+  val L0I_SHARED_REQS = 0x2854
+  val L0I_SHARED_HITS = 0x2858
+  val L0I_SHARED_MISSES = 0x285c
+  val L0I_SHARED_MERGES = 0x2860
+  val L0I_SHARED_MSHR_FULL = 0x2864
+  val L0I_SHARED_FILLS = 0x2868
+  val L0I_SHARED_EVICTIONS = 0x286c
+  val L0I_SHARED_DOWN_REQS = 0x2870
+  val L0I_SHARED_DOWN_BYTES = 0x2874
+  val L0I_SHARED_INVALIDATIONS = 0x2878
+  val L0I_SHARED_LINE_INVALIDATIONS = 0x287c
+  val L0I_SHARED_HOST_INVALIDATIONS = 0x2880
+  val L0I_SHARED_WRITE_INVALIDATIONS = 0x2884
+  val L0I_SHARED_INVALIDATED_LINES = 0x2888
+  val L0I_SHARED_FILL_POISONED = 0x288c
+  val L0I_SHARED_HIT_UNDER_MISS = 0x2890
+  val L0I_SHARED_RESP_STALL_CYCLES = 0x2894
+  val L0I_SHARED_DOWN_STALL_CYCLES = 0x2898
+  val L0I_SHARED_ARB_STALL_CYCLES = 0x289c
+  val L0I_SHARED_END = 0x28a0
+
   // Graphics virtual-memory translation evidence (0x1f00..0x1f37), in the
   // free tail after the COPY/FILL window and before the assembler window at
   // 0x2000. Covers the rasterizer, ROP and primitive-assembler memory ports.

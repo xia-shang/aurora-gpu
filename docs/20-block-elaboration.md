@@ -311,6 +311,20 @@ two new CP input ports; `tests/test_host_regs.py` pins the top-only `MEMHINT_*`
 window.
 
 
+**G6.6q.4a shared-L0 instruction-cache ABI note.** `AuroraConfig.sharedL0i`
+(default `false`; `AURORA_SHARED_L0I=1`) is a separate opt-in profile built
+into `build/rtl-shared-l0i`, `build/rtl-blocks-shared-l0i` and
+`build/obj_dir_shared_l0i/aurora_sim`. `SharedL0InstructionCache` and its
+`SharedL0ILineBridge` are top-only modules in `AuroraTop.sv` (not a sixth
+block file); the CU block gains three opt-in client ports only when
+`sharedL0i=true` (`sharedL0iReq`, `sharedL0iResp`, `sharedL0iStats`) and
+removes its private L1I from the opt-in path. Default builds keep the exact
+`CU.sv` port surface and the per-CU L1I; the top-only `L0I_SHARED_*` window
+(`0x2840..0x289f`) is checked disjoint by `tests/test_host_regs.py` and reads
+zero when the profile is off. `L0IGen` emits `SharedL0InstructionCache.sv`
+for the standalone four-port bench. Unsupported combinations are rejected
+loudly by `AuroraConfig` and `scripts/build_sim.sh`.
+
 **G6.6q.3 shared-L0 texture-cache ABI note.** `AuroraConfig.sharedL0t`
 (default `false`; `AURORA_SHARED_L0T=1`, which implies `AURORA_SHARED_L1T=1`)
 instantiates `SharedL0TextureCache` only inside `AuroraTop.sv` (a top-only
@@ -428,6 +442,7 @@ Files:
 | `build/obj_dir_wide/aurora_sim` | `AURORA_WIDE_SIM=1 scripts/build_sim.sh` |
 | `hw/build/rtl-tmu<S>`, `hw/build/rtl-blocks-tmu<S>`, `build/obj_dir_tmu<S>/aurora_sim` | `AURORA_TMU_SLICES=2|4` / `AURORA_TMU4=1 scripts/build_sim.sh` (G6.6s opt-in requester slices) |
 | `hw/build/rtl-shared-l1t-l0t[-tmu<S>]`, `hw/build/rtl-blocks-shared-l1t-l0t[-tmu<S>]`, `build/obj_dir_shared_l1t_l0t[_tmu<S>]/aurora_sim` | `AURORA_SHARED_L0T=1 [AURORA_TMU_SLICES=4] scripts/build_sim.sh` (G6.6q.3 opt-in shared L0 over shared L1T) |
+| `hw/build/rtl-shared-l0i`, `hw/build/rtl-blocks-shared-l0i`, `build/obj_dir_shared_l0i/aurora_sim` | `AURORA_SHARED_L0I=1 scripts/build_sim.sh` (G6.6q.4a opt-in shared L0 instruction-line cache) |
 
 `build_sim.sh` adds all five block files and the top to Verilator's file list,
 plus `sim/main.cpp` and `thirdparty/picorv32/picorv32.v` (the PicoRV32 submodule

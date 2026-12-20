@@ -27,6 +27,11 @@
 # into build/rtl-shared-l1t-l0t[-tmuN] / build/obj_dir_shared_l1t_l0t[_tmuN]
 # directories (combine with AURORA_TMU_SLICES=2|4 or AURORA_WIDE_SIM=1;
 # default unchanged).
+# AURORA_SHARED_L0I=1 builds the opt-in G6.6q.4a shared read-only L0
+# instruction-line cache on the CU instruction-fetch path into
+# build/rtl-shared-l0i, build/rtl-blocks-shared-l0i and
+# build/obj_dir_shared_l0i/aurora_sim (separate opt-in profile; default
+# unchanged).
 # AURORA_TMU_SLICES=2|4 (or AURORA_TMU4=1) builds the opt-in G6.6s bounded
 # multi-slice texture requester profile into build/rtl-tmu<S>,
 # build/rtl-blocks-tmu<S> and build/obj_dir_tmu<S>/aurora_sim (combine with
@@ -114,6 +119,7 @@ WIDE_SIM=0
 SHARED_MMU=0
 SHARED_L1T=0
 SHARED_L0T=0
+SHARED_L0I=0
 ROP_WIDE=0
 TLB_INV=0
 case "${AURORA_ROP_WIDE:-0}" in
@@ -146,6 +152,11 @@ case "${AURORA_SHARED_L0T:-0}" in
     # L0T is always layered over the shared L1T service.
     SHARED_L1T=1; export AURORA_SHARED_L1T=1 ;;
   *) SHARED_L0T=0 ;;
+esac
+case "${AURORA_SHARED_L0I:-0}" in
+  1|true|TRUE|yes|YES)
+    SHARED_L0I=1; export AURORA_SHARED_L0I=1 ;;
+  *) SHARED_L0I=0 ;;
 esac
 case "${AURORA_WIDE_SIM:-0}" in
   1|true|TRUE|yes|YES) WIDE_SIM=1; export AURORA_WIDE_SIM=1 ;;
@@ -241,8 +252,12 @@ if [[ "$TLB_INV" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" 
   echo "build_sim.sh: AURORA_TLB_INV is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/RF/TMU/SCALAR profiles" >&2
   exit 2
 fi
-if [[ "$SCALAR_EXPORT" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$RF_PROFILE" == 1 || "$TLB_INV" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 ) ]]; then
+if [[ "$SCALAR_EXPORT" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$RF_PROFILE" == 1 || "$TLB_INV" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$SHARED_L0I" == 1 ) ]]; then
   echo "build_sim.sh: AURORA_SCALAR_EXPORT is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/RF/TLB_INV/TMU profiles" >&2
+  exit 2
+fi
+if [[ "$SHARED_L0I" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$SCALAR_EXPORT" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1 ) ]]; then
+  echo "build_sim.sh: AURORA_SHARED_L0I is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/TLB_INV/SCALAR/RF/TMU/L2X/MEMCTL/sectorFill/L2 pipe profiles" >&2
   exit 2
 fi
 if [[ "$TLB_INV" == 1 ]]; then
@@ -252,6 +267,17 @@ if [[ "$TLB_INV" == 1 ]]; then
   RTL_DIR="${AURORA_RTL_DIR:-build/rtl-tlb-inv}"
   OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_tlb_inv}"
   BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-tlb-inv}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
+  JOBS="${JOBS:-2}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+elif [[ "$SHARED_L0I" == 1 ]]; then
+  # G6.6q.4a opt-in shared read-only L0 instruction-line cache profile in its
+  # own RTL/block/object directories so the default build and its cycle
+  # contracts are untouched.
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-l0i}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_l0i}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-l0i}"
   SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
   JOBS="${JOBS:-2}"
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
@@ -427,7 +453,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T shared_l0t=$SHARED_L0T tmu_slices=$TMU_SLICES rop_wide=$ROP_WIDE tlb_inv=$TLB_INV scalar=$SCALAR_EXPORT mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) l2x=$L2X_PROFILE(line=$L2_LINE comp=$L2_COMP side=$L2_SIDE) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T shared_l0t=$SHARED_L0T shared_l0i=$SHARED_L0I tmu_slices=$TMU_SLICES rop_wide=$ROP_WIDE tlb_inv=$TLB_INV scalar=$SCALAR_EXPORT mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) l2x=$L2X_PROFILE(line=$L2_LINE comp=$L2_COMP side=$L2_SIDE) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2
