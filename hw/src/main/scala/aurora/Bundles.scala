@@ -27,6 +27,11 @@ class AuroraMemReq(c: AuroraConfig) extends Bundle {
   // still moves one 512-bit line, while this mask selects which sectors the
   // cache may install and return. Writes/atomics carry the touched sectors.
   val sectorMask = UInt(MemSector.count(c).W)
+  // G4.2g.2 per-request cache-policy sideband (only consumed when
+  // `AuroraConfig.l2PolicySideband` is enabled; every existing master drives
+  // 0=inherit global). 0 inherit, 1 default, 2 evict-first,
+  // 3 no-allocate/write-through, 4..7 reserved and rejected loudly by the L2.
+  val cachePolicy = UInt(3.W)
 }
 
 class AuroraMemResp(c: AuroraConfig) extends Bundle {

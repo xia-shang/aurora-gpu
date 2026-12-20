@@ -349,6 +349,33 @@ static constexpr uint16_t REG_MEMCTL_ACTIVE_CYCLES = 0x19f4;
 static constexpr uint16_t REG_MEMCTL_REFRESH_ACTIVE_CYCLES = 0x19f8;
 static constexpr uint16_t REG_MEMCTL_LAST_ADDR_LO = 0x19fc;
 static constexpr uint16_t REG_MEMCTL_END = 0x1a00;
+// G4.2g.2 opt-in L2 line/compressed-backing/sideband window (0x2420..0x247f).
+static constexpr uint16_t REG_L2X_BASE = 0x2420;
+static constexpr uint16_t REG_L2X_CAP = 0x2420;
+static constexpr uint16_t REG_L2X_CTL = 0x2424;
+static constexpr uint16_t REG_L2X_STATUS = 0x2428;
+static constexpr uint16_t REG_L2X_FAULTS = 0x242c;
+static constexpr uint16_t REG_L2X_LAST = 0x2430;
+static constexpr uint16_t REG_L2X_LINE_BYTES = 0x2434;
+static constexpr uint16_t REG_L2X_LINE_SECTORS = 0x2438;
+static constexpr uint16_t REG_L2X_LINE_BEATS = 0x243c;
+static constexpr uint16_t REG_L2X_SETS = 0x2440;
+static constexpr uint16_t REG_L2X_L2_BUSY_CYCLES = 0x2444;
+static constexpr uint16_t REG_L2X_SIDEBAND_REQS = 0x2448;
+static constexpr uint16_t REG_L2X_SIDEBAND_REJECTS = 0x244c;
+static constexpr uint16_t REG_L2X_COMP_ENTRIES = 0x2450;
+static constexpr uint16_t REG_L2X_COMP_OCCUPANCY = 0x2454;
+static constexpr uint16_t REG_L2X_COMP_PEAK = 0x2458;
+static constexpr uint16_t REG_L2X_COMP_WRITES = 0x245c;
+static constexpr uint16_t REG_L2X_COMP_AVOID_WRITES = 0x2460;
+static constexpr uint16_t REG_L2X_COMP_AVOID_WRITE_BYTES = 0x2464;
+static constexpr uint16_t REG_L2X_COMP_READ_HITS = 0x2468;
+static constexpr uint16_t REG_L2X_COMP_AVOID_READS = 0x246c;
+static constexpr uint16_t REG_L2X_COMP_AVOID_READ_BYTES = 0x2470;
+static constexpr uint16_t REG_L2X_COMP_EXPANSIONS = 0x2474;
+static constexpr uint16_t REG_L2X_COMP_DRAINS = 0x2478;
+static constexpr uint16_t REG_L2X_COMP_BACKING_REQS = 0x247c;
+static constexpr uint16_t REG_L2X_END = 0x2480;
 // A2e hardware completion-queue window (0x1a00..0x1a7f).
 static constexpr uint16_t REG_HWCQ_BASE = 0x1a00;
 static constexpr uint16_t REG_HWCQ_CTL = 0x1a00;
@@ -6113,6 +6140,38 @@ int main(int argc, char **argv) {
               host_read(REG_MEMCTL_ACTIVE_CYCLES),
               host_read(REG_MEMCTL_REFRESH_ACTIVE_CYCLES),
               host_read(REG_MEMCTL_LAST_ADDR_LO));
+    }
+  }
+  // G4.2g.2 opt-in L2 extension evidence (only an opt-in build has CAP bit0).
+  {
+    const uint32_t lxcap = host_read(REG_L2X_CAP);
+    if (lxcap & 1u) {
+      fprintf(stderr, "l2x: cap=0x%x ctl=0x%x status=0x%x faults=%u "
+                      "last=0x%x line_bytes=%u sectors=%u beats=%u sets=%u "
+                      "busy_cyc=%u sb_reqs=%u sb_rejects=%u comp_entries=%u "
+                      "comp_occ=%u comp_peak=%u comp_writes=%u "
+                      "comp_avoid_w=%u comp_avoid_wb=%u comp_rhit=%u "
+                      "comp_avoid_r=%u comp_avoid_rb=%u comp_expand=%u "
+                      "comp_drain=%u comp_back_reqs=%u\n",
+              lxcap, host_read(REG_L2X_CTL), host_read(REG_L2X_STATUS),
+              host_read(REG_L2X_FAULTS), host_read(REG_L2X_LAST),
+              host_read(REG_L2X_LINE_BYTES), host_read(REG_L2X_LINE_SECTORS),
+              host_read(REG_L2X_LINE_BEATS), host_read(REG_L2X_SETS),
+              host_read(REG_L2X_L2_BUSY_CYCLES),
+              host_read(REG_L2X_SIDEBAND_REQS),
+              host_read(REG_L2X_SIDEBAND_REJECTS),
+              host_read(REG_L2X_COMP_ENTRIES),
+              host_read(REG_L2X_COMP_OCCUPANCY),
+              host_read(REG_L2X_COMP_PEAK),
+              host_read(REG_L2X_COMP_WRITES),
+              host_read(REG_L2X_COMP_AVOID_WRITES),
+              host_read(REG_L2X_COMP_AVOID_WRITE_BYTES),
+              host_read(REG_L2X_COMP_READ_HITS),
+              host_read(REG_L2X_COMP_AVOID_READS),
+              host_read(REG_L2X_COMP_AVOID_READ_BYTES),
+              host_read(REG_L2X_COMP_EXPANSIONS),
+              host_read(REG_L2X_COMP_DRAINS),
+              host_read(REG_L2X_COMP_BACKING_REQS));
     }
   }
   // A fault is sticky in STATUS (bit1 done, bit2 fault) and the per-CU

@@ -23,6 +23,9 @@ object L2Gen extends App {
     .exists(v => v == "1" || v == "true" || v == "TRUE")
   val qos = sys.env.get("AURORA_L2_QOS")
     .exists(v => v == "1" || v == "true" || v == "TRUE")
+  val line = sys.env.get("AURORA_L2_LINE").map(_.toInt).getOrElse(64)
+  val sideband = sys.env.get("AURORA_L2_SIDEBAND")
+    .exists(v => v == "1" || v == "true" || v == "TRUE")
   val c = AuroraConfig.default.copy(
     numCU = 1, clusterCUs = 1,
     warpsPerCU = 2,
@@ -30,6 +33,8 @@ object L2Gen extends App {
     l2Ways = 4,
     l2MshrEntries = 4,
     l2Slices = slices,
+    l2LineBytes = line,
+    l2PolicySideband = sideband,
     l2Pipe = pipe,
     l2PipeDepth = pipeDepth,
     l2Banked = banked,
@@ -37,6 +42,7 @@ object L2Gen extends App {
     sectorFill = sectorFill)
   println(s"[aurora] elaborating L2 -> $out (${c.l2Bytes} B, " +
     s"${c.l2Ways}-way, ${c.l2MshrEntries} MSHRs, ${c.l2Slices} slice(s), " +
+    s"line=${c.l2LineBytes} B sideband=${c.l2PolicySideband}, " +
     s"pipe=${c.l2Pipe} depth=${if (c.l2Pipe) c.l2PipeDepth else 1}, " +
     s"banked=${c.l2Banked}, qos=${c.l2Qos})")
   ChiselStage.emitSystemVerilogFile(

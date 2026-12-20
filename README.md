@@ -56,8 +56,9 @@ EXTRAS overlay in [`thirdparty/aurora-gem5/`](thirdparty/aurora-gem5/README.md).
  │                    MemArbiter (all device masters)                  │
  └───────────────────────────┼─────────────────────────────────────────┘
                              ▼
-              shared write-back L2 (256 KiB, 64 B lines) → 512-bit
-              memory master; io.mem2 retained but tied off
+              shared write-back L2 (256 KiB, 64 B lines default; opt-in 128 B
+              lines/compressed backing/policy sideband) → 512-bit memory
+              master; io.mem2 retained but tied off
         │
         ▼
    Verilator TB: flat 256 MiB DRAM; AuroraSoC: 4 MiB shared SRAM today,
@@ -131,6 +132,10 @@ PYTHONPATH=sw python3 -m aurora_asm.emu build/vecadd.bin \
 scripts/sbt.sh hw compile
 scripts/sbt.sh hw "runMain aurora.Generator build/rtl"
 scripts/build_sim.sh
+
+# Optional G4.2g.2 profile: 128 B L2 line + compressed backing + sideband
+AURORA_L2_LINE=128 AURORA_L2_COMP_BACKING=1 AURORA_L2_SIDEBAND=1 \
+  scripts/build_sim.sh
 
 # Run a compute kernel in RTL (vecadd, 32 threads)
 ./build/obj_dir/aurora_sim --image build/vecadd.img --grid 1 --block 32 \
@@ -216,7 +221,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 
 
 | Vulkan 1.3 subset (compute + graphics) | Bring-up compute + headless graphics ICD, 182 CTest entries (110 skip without optional simulators/toolchains); bounded G6.9g render-pass secondary command buffers (single subpass, draw-only inheritance/execution, byte-exact host/RTL); FP16/INT8 storage and arithmetic, robustBufferAccess/nullDescriptor and fixed image descriptor arrays, timeline/sync2, `AURORA_VK_TRACE` + perf report; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP and the RTL triangle/cube subset, no CTS and no conformance claim |
-| L1I/L1D/shared memory | Implemented, 32 B sectors/64 B lines; shared 256 KiB 4-way write-back L2 integrated in `AuroraTop` (G4 slice) with 1/2/4/8/16 hashed slices, ECC/sector/compression, opt-in pipelined/banked/QoS wrapper, opt-in bounded external memory controller (`AURORA_MEMCTL=1`, open-row/refresh/aging + `MEMCTL_*` evidence; default off with 128 B modes loud-rejected), flush/invalidate, atomics forwarding, MMU-walk/CP/raster/ROP traffic and `L2_*` counters; `useL2=false` / `--l2 0` bypasses it |
+| L1I/L1D/shared memory | Implemented, 32 B sectors/64 B lines; shared 256 KiB 4-way write-back L2 integrated in `AuroraTop` (G4 slice) with 1/2/4/8/16 hashed slices, ECC/sector/compression, opt-in pipelined/banked/QoS wrapper, opt-in bounded external memory controller (`AURORA_MEMCTL=1`, open-row/refresh/aging + `MEMCTL_*` evidence; default off with 128 B controller modes loud-rejected), opt-in G4.2g.2 serial 128 B L2 line mode over two 64 B beats, 8-entry compressed backing sidecar and per-request cache-policy sideband (`AURORA_L2_LINE=128`, `AURORA_L2_COMP_BACKING=1`, `AURORA_L2_SIDEBAND=1`; own `build/rtl-l2x`/`obj_dir_l2x` profile, `L2X_*` window, unsupported combinations loud-rejected), flush/invalidate, atomics forwarding, MMU-walk/CP/raster/ROP traffic and `L2_*` counters; `useL2=false` / `--l2 0` bypasses it |
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
 
 | Graphics (VS + raster + FS + ROP) | Bring-up path works end-to-end (128×128 PPM/PNG); ROP depth test + blending wired into `AuroraTop`, two-triangle depth/blend demo checked pixel-exactly; opt-in G6.5j bounded dual-lane/quad 1× ROP profile (`AURORA_ROP_WIDE=1`, `ROP_WIDE_*`/`ROP_WIDE2_*` evidence) leaves the default serial/cycle contracts unchanged; opt-in G6.6s bounded four-slice texture requester profile (`AURORA_TMU4=1`/`AURORA_TMU_SLICES=4`, `TMU_SLICE_*` window) shares the existing sampler/cache with unchanged default behavior. The RTL rasterizer has the top-left fill rule, scissor, 2×2 quads, RTL-interpolated depth and up to four smooth/noperspective varying blocks (G6.2/G6.2e); production graphics (full CTS, ray tracing) is still open — G6 |

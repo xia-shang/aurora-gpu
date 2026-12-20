@@ -1600,6 +1600,48 @@ object HostRegs {
   val A5D2_LAST_PARK_CTX = 0x239c   // RO last parked graphics context
   val A5D2_LAST_PARK_OPCODE = 0x23a0 // RO last parked opcode (DRAW=2)
   val A5D2_END = 0x23c0
+
+  // G4.2g.2 opt-in L2 line/compressed-backing/sideband window
+  // (0x2420..0x247f), in the assigned disjoint tail after the A5d async DMA
+  // window. Disabled/default builds read zero and ignore writes. In an
+  // opt-in build the control word is validated loudly: line mode [5:4] must
+  // match the compiled geometry (0=64 B, 1=128 B; 2/3 and mismatches reject),
+  // compressed-backing enable bit0 may only request a built sidecar, bits
+  // [3:1]/[31:8] reserve, bit6 clears the sticky fault and bit7 clears the
+  // extension counters.
+  val L2X_BASE = 0x2420
+  val L2X_CAP = 0x2420             // RO [0] built, [1] 128 B line, [2] comp
+                                   //    backing, [3] sideband, [7:4] line B/16,
+                                   //    [11:8] comp entries, [15:12] sectors,
+                                   //    [31:24] version=1
+  val L2X_CTL = 0x2424             // RW bit0 comp backing enable, [5:4] line
+                                   //    mode (0=64,1=128), bit6 clear fault W1P,
+                                   //    bit7 clear counters W1P
+  val L2X_STATUS = 0x2428          // RO [0] line128 active, [1] comp enabled,
+                                   //    [2] sideband built, [3] sticky fault,
+                                   //    [4] comp busy, [5] comp draining
+  val L2X_FAULTS = 0x242c          // RO rejected control writes
+  val L2X_LAST = 0x2430            // RO last rejected raw control value
+  val L2X_LINE_BYTES = 0x2434      // RO active line size (64 or 128)
+  val L2X_LINE_SECTORS = 0x2438    // RO 32 B sectors per line (2 or 4)
+  val L2X_LINE_BEATS = 0x243c      // RO external 64 B beats per line (1 or 2)
+  val L2X_SETS = 0x2440            // RO L2 sets (per-slice for slice=1)
+  val L2X_L2_BUSY_CYCLES = 0x2444  // RO L2 slice busy cycles
+  val L2X_SIDEBAND_REQS = 0x2448   // RO requests carrying a valid sideband
+  val L2X_SIDEBAND_REJECTS = 0x244c // RO reserved sideband values rejected
+  val L2X_COMP_ENTRIES = 0x2450    // RO compressed backing table entries
+  val L2X_COMP_OCCUPANCY = 0x2454  // RO live compressed entries
+  val L2X_COMP_PEAK = 0x2458       // RO peak compressed entries
+  val L2X_COMP_WRITES = 0x245c     // RO writes absorbed as compressed
+  val L2X_COMP_AVOID_WRITES = 0x2460 // RO backing writes elided
+  val L2X_COMP_AVOID_WRITE_BYTES = 0x2464 // RO backing write bytes elided
+  val L2X_COMP_READ_HITS = 0x2468  // RO reads served from compressed table
+  val L2X_COMP_AVOID_READS = 0x246c // RO backing reads elided
+  val L2X_COMP_AVOID_READ_BYTES = 0x2470 // RO backing read bytes elided
+  val L2X_COMP_EXPANSIONS = 0x2474 // RO entries expanded to backing
+  val L2X_COMP_DRAINS = 0x2478     // RO entries drained at a flush boundary
+  val L2X_COMP_BACKING_REQS = 0x247c // RO backing operations forwarded
+  val L2X_END = 0x2480
   val A2F_VERSION_VALUE = 0x00010000L
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The

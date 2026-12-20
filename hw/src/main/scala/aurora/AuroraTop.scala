@@ -245,7 +245,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // line address. `l2EccClearFault` is a one-cycle host pulse.
   val l2EccInjectValid = RegInit(false.B)
   val l2EccInjectDouble = RegInit(false.B)
-  val l2EccInjectBit = RegInit(0.U(9.W))
+  val l2EccInjectBit = RegInit(0.U(10.W))
   val l2EccInjectAddr = RegInit(0.U(c.addrBits.W))
   val l2EccClearFault = WireDefault(false.B)
   // G4.2f cache-policy hint register (validated host write) and ECC scrub
@@ -275,6 +275,20 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       l2Stub.reset := reset.asBool
       l2Stub
     }
+  // G4.2g.2 opt-in L2 extension controls and compressed backing sidecar.
+  // Default build (64 B line, no sidecar, no per-request sideband) leaves the
+  // window zero and adds no module or timing path.
+  val l2xBuilt = (c.l2LineBytes != 64) || c.l2CompBacking || c.l2PolicySideband
+  val l2xCompEnable = RegInit(c.l2CompBacking.B)
+  val l2xFault = RegInit(false.B)
+  val l2xFaults = RegInit(0.U(32.W))
+  val l2xLastReject = RegInit(0.U(32.W))
+  val l2xSidebandClear = WireDefault(false.B)
+  val l2xSidebandClearCounters = WireDefault(false.B)
+  val l2xClearCounters = WireDefault(false.B)
+  val cbDrainStartPulse = WireDefault(false.B)
+  val compBackingOpt: Option[CompressedBacking] =
+    if (c.l2CompBacking) Some(Module(new CompressedBacking(c))) else None
   // Producer-side external memory stream from the L2 (or the pre-L2 arbiter
   // when the L2 is bypassed). It feeds the opt-in memory controller when
   // `AuroraConfig.memCtl` is true and connects directly to `io.mem` otherwise.
@@ -283,8 +297,34 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     m.io.in.req.valid := arb.io.out.req.valid && l2En
     m.io.in.req.bits := arb.io.out.req.bits
     m.io.in.resp.ready := arb.io.out.resp.ready
-    m.io.mem.resp.valid := extMem.resp.valid
-    m.io.mem.resp.bits := extMem.resp.bits
+    if (c.l2CompBacking) {
+      val cb = compBackingOpt.get
+      cb.io.in.req.valid := m.io.mem.req.valid
+      cb.io.in.req.bits := m.io.mem.req.bits
+      m.io.mem.req.ready := cb.io.in.req.ready
+      cb.io.in.resp.ready := m.io.mem.resp.ready
+      m.io.mem.resp.valid := cb.io.in.resp.valid
+      m.io.mem.resp.bits := cb.io.in.resp.bits
+      extMem.req.valid := Mux(l2En, cb.io.out.req.valid, arb.io.out.req.valid)
+      extMem.req.bits := Mux(l2En, cb.io.out.req.bits, arb.io.out.req.bits)
+      cb.io.out.req.ready := l2En && extMem.req.ready
+      arb.io.out.req.ready := Mux(l2En, m.io.in.req.ready, extMem.req.ready)
+      extMem.resp.ready := Mux(l2En, cb.io.out.resp.ready, arb.io.out.resp.ready)
+      cb.io.out.resp.valid := extMem.resp.valid && l2En
+      cb.io.out.resp.bits := extMem.resp.bits
+      arb.io.out.resp.valid := Mux(l2En, m.io.in.resp.valid, extMem.resp.valid)
+      arb.io.out.resp.bits := Mux(l2En, m.io.in.resp.bits, extMem.resp.bits)
+    } else {
+      m.io.mem.resp.valid := extMem.resp.valid
+      m.io.mem.resp.bits := extMem.resp.bits
+      extMem.req.valid := Mux(l2En, m.io.mem.req.valid, arb.io.out.req.valid)
+      extMem.req.bits := Mux(l2En, m.io.mem.req.bits, arb.io.out.req.bits)
+      m.io.mem.req.ready := extMem.req.ready
+      arb.io.out.req.ready := Mux(l2En, m.io.in.req.ready, extMem.req.ready)
+      extMem.resp.ready := Mux(l2En, m.io.mem.resp.ready, arb.io.out.resp.ready)
+      arb.io.out.resp.valid := Mux(l2En, m.io.in.resp.valid, extMem.resp.valid)
+      arb.io.out.resp.bits := Mux(l2En, m.io.in.resp.bits, extMem.resp.bits)
+    }
     m.io.coh.valid := io.coh.valid && l2En
     m.io.coh.addr := io.coh.addr
     m.io.eccInject.valid := l2EccInjectValid && l2En
@@ -294,18 +334,19 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     m.io.eccClearFault := l2EccClearFault
     m.io.qosEnable := l2QosEnable
     m.io.policy := l2Policy
+    m.io.sidebandClear := l2xSidebandClear && l2En
+    m.io.sidebandClearCounters := l2xSidebandClearCounters && l2En
     m.io.scrubEnable := l2ScrubEnable
     m.io.scrubFaultInject := l2ScrubFaultInject
     m.io.scrubClearFault := l2ScrubClearFault
-
-    extMem.req.valid := Mux(l2En, m.io.mem.req.valid, arb.io.out.req.valid)
-    extMem.req.bits := Mux(l2En, m.io.mem.req.bits, arb.io.out.req.bits)
-    m.io.mem.req.ready := extMem.req.ready
-    arb.io.out.req.ready := Mux(l2En, m.io.in.req.ready, extMem.req.ready)
-
-    extMem.resp.ready := Mux(l2En, m.io.mem.resp.ready, arb.io.out.resp.ready)
-    arb.io.out.resp.valid := Mux(l2En, m.io.in.resp.valid, extMem.resp.valid)
-    arb.io.out.resp.bits := Mux(l2En, m.io.in.resp.bits, extMem.resp.bits)
+  }
+  compBackingOpt.foreach { cb =>
+    cb.io.enable := l2xCompEnable && l2En
+    cb.io.drainStart := cbDrainStartPulse
+    cb.io.cohValid := io.coh.valid && l2En
+    cb.io.cohAddr := io.coh.addr
+    cb.io.l2CohDone := l2.map(_.io.coh.done).getOrElse(false.B)
+    cb.io.clearCounters := l2xClearCounters
   }
   if (!c.useL2) {
     extMem <> arb.io.out
@@ -325,7 +366,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // With the L2 bypassed the backing store is already authoritative, so a host
   // write has no cached copy to clean and the aperture completes immediately.
   if (c.useL2) {
-    io.coh.done := Mux(l2En, l2.get.io.coh.done, true.B)
+    val l2CohDone = l2.get.io.coh.done
+    val cbCohDone = compBackingOpt.map(_.io.cohDone).getOrElse(true.B)
+    io.coh.done := Mux(l2En, l2CohDone && cbCohDone, true.B)
     io.dbgCohState := Mux(l2En, l2.get.io.dbgCohState, 0.U)
   } else {
     io.coh.done := true.B
@@ -1118,7 +1161,22 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       cus(i).io.sharedTexStats.get := st.io.portStats(i)
     }
   }
-  val l2FlushDone = l2.map(_.io.flushDone).getOrElse(false.B)
+  val l2RawFlushDone = l2.map(_.io.flushDone).getOrElse(false.B)
+  val l2RawFlushBusy = l2.map(_.io.flushBusy).getOrElse(false.B)
+  val cbFlushWait = RegInit(false.B)
+  val l2FlushDone = if (c.l2CompBacking) {
+    val cb = compBackingOpt.get
+    when(l2RawFlushDone && !cbFlushWait) {
+      cbDrainStartPulse := true.B
+      cbFlushWait := true.B
+    }
+    when(cbFlushWait && cb.io.drainDone) { cbFlushWait := false.B }
+    cbFlushWait && cb.io.drainDone
+  } else l2RawFlushDone
+  val l2FlushBusy = l2RawFlushBusy ||
+    (if (c.l2CompBacking) {
+      compBackingOpt.get.io.drainBusy || cbFlushWait
+    } else false.B)
 
   // MCU host windows: the original 16-register aperture at 0x02c0..0x02ff
   // plus the A2/A1c/A2b/A2c/A2d evidence windows. Host traffic is
@@ -2450,7 +2508,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         when(c.useL2.B) {
           l2EccInjectValid := io.host.wdata(0)
           l2EccInjectDouble := io.host.wdata(1)
-          l2EccInjectBit := io.host.wdata(11, 3)
+          l2EccInjectBit := io.host.wdata(12, 3)
           when(io.host.wdata(2)) { l2EccClearFault := true.B }
         }
       }
@@ -2476,6 +2534,29 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
             l2PolicyFault := true.B
             l2PolicyFaults := l2PolicyFaults + 1.U
             l2PolicyLast := io.host.wdata
+          }
+        }
+      }
+      is(HostRegs.L2X_CTL.U(16.W)) {
+        if (c.l2LineBytes != 64 || c.l2CompBacking || c.l2PolicySideband) {
+          val w = io.host.wdata
+          val expLine = if (c.l2LineBytes == 128) 1.U(2.W) else 0.U(2.W)
+          val valid = !w(31, 8).orR && !w(3, 1).orR &&
+            w(5, 4) === expLine && (!w(0) || c.l2CompBacking.B)
+          when(valid) {
+            l2xCompEnable := w(0)
+            when(w(6)) {
+              l2xFault := false.B
+              l2xSidebandClear := true.B
+            }
+            when(w(7)) {
+              l2xClearCounters := true.B
+              l2xSidebandClearCounters := true.B
+            }
+          }.otherwise {
+            l2xFault := true.B
+            l2xFaults := l2xFaults + 1.U
+            l2xLastReject := w
           }
         }
       }
@@ -3459,11 +3540,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       switch(io.host.addr(7, 0)) {
         is(0x00.U) {
           l2Rdata := Cat(0.U(26.W), s.eccFault(0), m.io.coh.done,
-            m.io.coh.valid, l2FlushDoneSticky, m.io.flushBusy, l2En)
+            m.io.coh.valid, l2FlushDoneSticky, l2FlushBusy, l2En)
         }
         is(0x04.U) {
           l2Rdata := Cat(0.U(26.W), s.eccFault(0), m.io.coh.done,
-            m.io.coh.valid, l2FlushDoneSticky, m.io.flushBusy, l2En)
+            m.io.coh.valid, l2FlushDoneSticky, l2FlushBusy, l2En)
         }
         is(0x08.U) { l2Rdata := s.requests }
         is(0x0c.U) { l2Rdata := s.reads }
@@ -3480,8 +3561,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         is(0x38.U) { l2Rdata := s.memReadBytes }
         is(0x3c.U) { l2Rdata := s.memWriteBytes }
         is(0x40.U) { l2Rdata := s.flushCycles }
-        is(0x44.U) { l2Rdata := (c.l2Bytes / (c.dataBits / 8)).U(32.W) }
-        is(0x48.U) { l2Rdata := (c.dataBits / 8).U(32.W) }
+        is(0x44.U) { l2Rdata := (c.l2Bytes / c.l2LineBytes).U(32.W) }
+        is(0x48.U) { l2Rdata := c.l2LineBytes.U(32.W) }
         is(0x4c.U) { l2Rdata := s.sets }
       }
     }
@@ -3508,7 +3589,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       switch(io.host.addr(7, 0)) {
         is(0xf8.U) {
           l2Rdata := (l2EccInjectBit << 3.U).pad(32) |
-            Cat(0.U(30.W), l2EccInjectDouble, l2EccInjectValid)
+            Cat(0.U(29.W), l2EccInjectDouble, l2EccInjectValid)
         }
         is(0xfc.U) { l2Rdata := l2EccInjectAddr(31, 0) }
         is(0x00.U) { l2Rdata := s.sectorWritebacks }
@@ -3607,6 +3688,72 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     }
   }
 
+  // G4.2g.2 opt-in L2 line/compressed-backing/sideband window
+  // (0x2420..0x247f). Default builds read zero and ignore writes.
+  val l2xInGlobal = l2xBuilt.B &&
+    io.host.addr >= HostRegs.L2X_BASE.U &&
+    io.host.addr < HostRegs.L2X_END.U
+  val l2xRdata = WireDefault(0.U(32.W))
+  l2.foreach { m =>
+    val s = m.io.stats
+    val cbOpt = compBackingOpt.map(_.io.stats)
+    val lineModeNow = if (c.l2LineBytes == 128) 1.U(2.W) else 0.U(2.W)
+    val capWord = Cat(1.U(8.W), 0.U(8.W),
+      (c.l2LineBytes / 32).U(4.W),
+      (if (c.l2CompBacking) 8 else 0).U(4.W),
+      (c.l2LineBytes / 16).U(4.W),
+      c.l2PolicySideband.B.asUInt, c.l2CompBacking.B.asUInt,
+      (c.l2LineBytes == 128).B.asUInt, l2xBuilt.B.asUInt)
+    when(l2xInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0x20.U) { l2xRdata := capWord }
+        is(0x24.U) {
+          l2xRdata := Cat(0.U(26.W), lineModeNow, 0.U(3.W), l2xCompEnable)
+        }
+        is(0x28.U) {
+          val cbBusy = cbOpt.map(_.busy).getOrElse(false.B)
+          val cbDrain = cbOpt.map(_.draining).getOrElse(false.B)
+          l2xRdata := Cat(0.U(26.W), cbDrain.asUInt, cbBusy.asUInt,
+            (l2xFault || s.policySidebandFault(0)).asUInt,
+            c.l2PolicySideband.B.asUInt, l2xCompEnable.asUInt,
+            (c.l2LineBytes == 128).B.asUInt)
+        }
+        is(0x2c.U) { l2xRdata := l2xFaults }
+        is(0x30.U) { l2xRdata := l2xLastReject }
+        is(0x34.U) { l2xRdata := s.lineBytes }
+        is(0x38.U) { l2xRdata := (c.l2LineBytes / 32).U(32.W) }
+        is(0x3c.U) { l2xRdata := s.lineBeats }
+        is(0x40.U) { l2xRdata := s.sets }
+        is(0x44.U) { l2xRdata := s.sliceBusyCycles(0) }
+        is(0x48.U) { l2xRdata := s.policySidebandReqs }
+        is(0x4c.U) { l2xRdata := s.policySidebandRejects }
+        is(0x50.U) { l2xRdata :=
+          cbOpt.map(_.entries).getOrElse(0.U(32.W)) }
+        is(0x54.U) { l2xRdata :=
+          cbOpt.map(_.occupancy).getOrElse(0.U(32.W)) }
+        is(0x58.U) { l2xRdata :=
+          cbOpt.map(_.peak).getOrElse(0.U(32.W)) }
+        is(0x5c.U) { l2xRdata :=
+          cbOpt.map(_.compressedWrites).getOrElse(0.U(32.W)) }
+        is(0x60.U) { l2xRdata :=
+          cbOpt.map(_.avoidedWrites).getOrElse(0.U(32.W)) }
+        is(0x64.U) { l2xRdata :=
+          cbOpt.map(_.avoidedWriteBytes).getOrElse(0.U(32.W)) }
+        is(0x68.U) { l2xRdata :=
+          cbOpt.map(_.readHits).getOrElse(0.U(32.W)) }
+        is(0x6c.U) { l2xRdata :=
+          cbOpt.map(_.avoidedReads).getOrElse(0.U(32.W)) }
+        is(0x70.U) { l2xRdata :=
+          cbOpt.map(_.avoidedReadBytes).getOrElse(0.U(32.W)) }
+        is(0x74.U) { l2xRdata :=
+          cbOpt.map(_.expansions).getOrElse(0.U(32.W)) }
+        is(0x78.U) { l2xRdata :=
+          cbOpt.map(_.drainEntries).getOrElse(0.U(32.W)) }
+        is(0x7c.U) { l2xRdata :=
+          cbOpt.map(_.backingReqs).getOrElse(0.U(32.W)) }
+      }
+    }
+  }
   // G3.2/G3.1b banked RF / operand-collector evidence window (0x20a0..0x20d4).
   val rfInGlobal = io.host.addr >= HostRegs.RF_BASE.U &&
     io.host.addr < HostRegs.RF_END.U
@@ -3688,35 +3835,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
                         Mux(sectorInGlobal, sectorRdata,
                           Mux(l1iInGlobal, l1iRdata,
                             Mux(memCtlInGlobal, memCtlRdata,
-                              Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
-                                l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
-                                l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
-                                l2ScrubInGlobal,
-                                l2Rdata, hostRdata))))))))))))))
+                              Mux(l2xInGlobal, l2xRdata,
+                                Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
+                                  l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
+                                  l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
+                                  l2ScrubInGlobal,
+                                  l2Rdata, hostRdata)))))))))))))))
     r
   }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
-  // Restored merge helper: keep the giant CSR mux below the JVM method-size
-  // limit while routing every block-covered aperture to its own read data.
-  private def hostRdataMux(): UInt = {
-    val r = Mux(dmaInGlobal, dma.io.host.rdata,
-      Mux(mcuSel, mcu.io.host.rdata,
-        Mux(rfInGlobal, rfRdata,
-          Mux(perfInGlobal || perfInCu, perfRdata,
-            Mux(gpuFenceInGlobal, gpuFenceRdata,
-              Mux(sharedL1tInGlobal || sharedL1tPortInGlobal, sharedL1tRdata,
-                Mux(l1InGlobal, l1Rdata,
-                  Mux(sectorInGlobal, sectorRdata,
-                    Mux(l1iInGlobal, l1iRdata,
-                      Mux(memCtlInGlobal, memCtlRdata,
-                        Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
-                          l2CompInGlobal || l2SlicesInGlobal ||
-                          l2SliceExInGlobal || l2QosInGlobal ||
-                          l2PipeInGlobal || l2PolicyInGlobal ||
-                          l2ScrubInGlobal,
-                          l2Rdata, hostRdata)))))))))))
-    r
-  }
   io.host.rdata := Mux(dtiWindowSel, dtiRdata, hostRdataMux())
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for

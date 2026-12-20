@@ -149,6 +149,7 @@ class DeviceIommu(c: AuroraConfig) extends Module {
   io.ptMem.req.bits.atomicCmp := 0.U
   io.ptMem.req.bits.atomicSigned := false.B
   io.ptMem.req.bits.sectorMask := MemSector.full(c)
+  io.ptMem.req.bits.cachePolicy := 0.U
   io.ptMem.resp.ready := lState === lWait
 
   val tableLoadStart = io.tableLoad && lState === lIdle

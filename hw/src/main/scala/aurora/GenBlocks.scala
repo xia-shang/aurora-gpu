@@ -48,7 +48,9 @@ object GenBlocks extends App {
     s"warpsPerCU=${config.warpsPerCU} lsuSlots=${config.lsuSlots} " +
     s"useL2=${config.useL2} " +
     s"l2Ways=${config.l2Ways} l2Mshr=${config.l2MshrEntries} " +
-    s"l2Slices=${config.l2Slices} " +
+    s"l2Slices=${config.l2Slices} l2Line=${config.l2LineBytes} " +
+    s"l2CompBacking=${config.l2CompBacking} " +
+    s"l2Sideband=${config.l2PolicySideband} " +
     s"useMMA=${config.useMMA} useMmu=${config.useMmu} " +
     s"sharedL1t=${config.sharedL1t} tmuSlices=${config.tmuSlices} " +
     s"addrBits=${config.addrBits} dataBits=${config.dataBits} " +

@@ -122,3 +122,16 @@ sector_wb=10 sector_partial=4 ecc_corr=2 ecc_unc=1 ecc_fault=0
 comp_sect=10 comp_line=5 decomp=2 comp_avoid_w=16 comp_avoid_r=13
 slices=1 slice_req=49/0/0/0
 ```
+
+## G4.2g.2 128 B line mode bench
+
+`tests/l2/run_128.sh` elaborates `L2Gen` with `AURORA_L2_LINE=128
+AURORA_L2_SIDEBAND=1` into `build/rtl-l2-128` and runs `l2_128_tb.cpp`
+(16 KiB, 4-way, 128 B lines = 32 sets / four 32 B sectors / two 64 B external
+beats). It checks the two-beat fill, low/high half hits and merges,
+half/full writeback beat counts, four-sector compression, high-half SECDED
+injection/correction and two-beat scrub repair plus double-bit drop, dirty
+128 B host coherence, atomic clean-before-RMW ordering, and per-request policy
+sideband (explicit default override of global evict-first, no-allocate bypass,
+reserved-value loud rejection/counters/clear). The default `tests/l2/run.sh`
+bench stays 120/120 checks and 1,064 cycles.

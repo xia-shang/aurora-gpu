@@ -183,28 +183,18 @@ CP 416 / ROP 124 / CU 236` all OK, and Verilator wall 455.011 s (elab 9.834 /
 cvt 26.686 / bld 397.882; 270.036 MB sources in 70 modules -> 235.018 MB in
 315 C++ files, 2,481.160 MB alloc).
 
-**G6.6s multi-slice texture ABI note.** `AuroraConfig.tmuSlices` (default
-`1`; `AURORA_TMU_SLICES=2|4` or `AURORA_TMU4=1` in `SimConfig`) is part of the
-same configuration contract as the other opt-in profiles. The default
-`tmuSlices=1` build elaborates the unchanged single `TextureUnit` path and
-keeps the exact `CU.sv` port surface (single `sharedTexReq`/`sharedTexResp`/
-`sharedTexStats` when `sharedL1t`). With `tmuSlices > 1` the CU instantiates
-`TmuSliceUnit` (`TmuSliceScheduler` + one shared `TextureUnit`) and adds one
-`TmuSliceSchedStats` output bundle to `ComputeUnitIO` (per-slice
-request/response/texel/fault vectors plus request-stall, response-stall and
-issue-wait cycles). It adds no cache requester ports (one shared sampler/cache
-per CU unchanged). The opt-in profile builds into separate
-`build/rtl-tmu<S>`/`build/rtl-blocks-tmu<S>`/`build/obj_dir_tmu<S>`
-directories (`*-shared-l1t-tmu<S>` when combined with `AURORA_SHARED_L1T=1`),
-so default block ABIs and cycle contracts are untouched. The new
-`TMU_SLICE_*` host window (`0x2160..0x21bf`) is disjoint from every earlier
-window and is checked by `tests/test_host_regs.py`; `TmuSliceUnit.sv` is also
-emitted by `TmuGen` for the standalone four-requester bench. Measured ABI:
-default fast build `L2 266 / GpuMcu 233 / CP 416 / ROP 117 / CU 236`; the
-opt-in `AURORA_TMU4=1` proxy reports `CU 255` ports (the 19-port
-`TmuSliceSchedStats` evidence bundle) with every other block port count
-unchanged.
+outputs: the fresh default-block check on the combined batch-7 revision
+reports `[abi] L2: 266 / GpuMcu: 237 / CP: 416 / ROP: 124 / CU: 236 ports,
+all OK` (GpuMcu 233 -> 237 from the G4.4 opt-in DTLB invalidation ports; ROP
+117 -> 124 from the G6.5j continuation `wideGroup`/`wide2*` ports; combined
+batch-7 default build wall 41m57.01 s including lock wait, Verilator 603.524 s
+with 72 modules / 270.558 MB -> 235.634 MB in 323 C++ files / 2,486.910 MB
+alloc, blocks `L2 8.192 s / GpuMcu 1.775 s / CP 2.611 s / ROP 19.471 s / CU
+285.179 s`). (the G3.5d table before the later A2g/A2f/vary4 merges was `L2 266 /
+GpuMcu 221 / CP 395 / ROP 108 / CU 180`; previous pre-G3.5d table was `L2 251
+/ GpuMcu 215 / CP 384 / ROP 105 / CU 173`). The G6.5j continuation adds the `wideGroup` input and six `wide2*` evidence
 
+G4.2g.2 widens the memory-request bundles with the 3-bit `cachePolicy` sideband (`L2 275 / GpuMcu 240 / CP 418 / ROP 125 / CU 238` in its branch build), adds the top-only `CompressedBacking` sidecar and `L2X_*` window; the combined batch-8 default build row below records the final merged ABI.
 `scripts/check_block_abi.py` compares the generated files without running
 Verilator:
 
@@ -234,12 +224,12 @@ Result on the measured revision:
 
 | Block | Ports | Top instances | Extra ports kept by the standalone block | Monolithic table |
 |---|---|---|---|---|
-| `L2` | 266 | 1 | — | match |
-| `GpuMcu` | 233 | 1 | — | match |
-| `CP` (`CommandProcessor`) | 416 | 1 | — | match |
+| `L2` | 275 | 1 | — | match |
+| `GpuMcu` | 240 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 418 | 1 | — | match |
 
-| `ROP` | 124 | 1 | — | match |
-| `CU` (`ComputeUnit`, fast) | 236 | 1 | — | match |
+| `ROP` | 125 | 1 | — | match |
+| `CU` (`ComputeUnit`, fast) | 238 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`, pre-G3.5d) | 169 | 2 | — | pass |
 
 The `ROP` count includes the two G6.5h `RopConfig` inputs
@@ -253,16 +243,53 @@ ABI in its own `build/rtl-rop-wide*`/`build/rtl-blocks-rop-wide*` directories
 block's `AuroraMemPort` request/response and the new `SECTOR_*` read-only stats
 
 
-outputs: the fresh default-block check on the combined batch-7 revision
-reports `[abi] L2: 266 / GpuMcu: 237 / CP: 416 / ROP: 124 / CU: 236 ports,
-all OK` (GpuMcu 233 -> 237 from the G4.4 opt-in DTLB invalidation ports; ROP
-117 -> 124 from the G6.5j continuation `wideGroup`/`wide2*` ports; combined
-batch-7 default build wall 41m57.01 s including lock wait, Verilator 603.524 s
-with 72 modules / 270.558 MB -> 235.634 MB in 323 C++ files / 2,486.910 MB
-alloc, blocks `L2 8.192 s / GpuMcu 1.775 s / CP 2.611 s / ROP 19.471 s / CU
-285.179 s`). (the G3.5d table before the later A2g/A2f/vary4 merges was `L2 266 /
-GpuMcu 221 / CP 395 / ROP 108 / CU 180`; previous pre-G3.5d table was `L2 251
-/ GpuMcu 215 / CP 384 / ROP 105 / CU 173`). The G6.5j continuation adds the `wideGroup` input and six `wide2*` evidence
+**G6.6s multi-slice texture ABI note.** `AuroraConfig.tmuSlices` (default
+`1`; `AURORA_TMU_SLICES=2|4` or `AURORA_TMU4=1` in `SimConfig`) is part of the
+same configuration contract as the other opt-in profiles. The default
+`tmuSlices=1` build elaborates the unchanged single `TextureUnit` path and
+keeps the exact `CU.sv` port surface (single `sharedTexReq`/`sharedTexResp`/
+`sharedTexStats` when `sharedL1t`). With `tmuSlices > 1` the CU instantiates
+`TmuSliceUnit` (`TmuSliceScheduler` + one shared `TextureUnit`) and adds one
+`TmuSliceSchedStats` output bundle to `ComputeUnitIO` (per-slice
+request/response/texel/fault vectors plus request-stall, response-stall and
+issue-wait cycles). It adds no cache requester ports (one shared sampler/cache
+per CU unchanged). The opt-in profile builds into separate
+`build/rtl-tmu<S>`/`build/rtl-blocks-tmu<S>`/`build/obj_dir_tmu<S>`
+directories (`*-shared-l1t-tmu<S>` when combined with `AURORA_SHARED_L1T=1`),
+so default block ABIs and cycle contracts are untouched. The new
+`TMU_SLICE_*` host window (`0x2160..0x21bf`) is disjoint from every earlier
+window and is checked by `tests/test_host_regs.py`; `TmuSliceUnit.sv` is also
+emitted by `TmuGen` for the standalone four-requester bench. Measured ABI:
+default fast build `L2 266 / GpuMcu 233 / CP 416 / ROP 117 / CU 236`; the
+opt-in `AURORA_TMU4=1` proxy reports `CU 255` ports (the 19-port
+`TmuSliceSchedStats` evidence bundle) with every other block port count
+unchanged.
+**G4.2g.2 L2 line/compressed-backing/sideband ABI note.** The opt-in
+increment adds `AuroraMemReq.cachePolicy` (3-bit per-request policy sideband,
+all existing masters drive 0), two `L2IO` inputs (`sidebandClear`,
+`sidebandClearCounters`), a 10-bit `L2EccInject.bit` (the 128 B line bit index
+covers the high 64 B half), and five `L2Stats` outputs
+(`policySidebandReqs`/`Rejects`/`Fault`, `lineBytes`, `lineBeats`). The
+separately elaborated `L2.sv` and its blackbox stub both use the shared
+`L2IO`/`L2Stats` bundles, so the ABI check covers them mechanically; the
+default `l2LineBytes=64`, `l2CompBacking=false`, `l2PolicySideband=false`
+build keeps behavior and cycle contracts unchanged. The opt-in
+`CompressedBacking` sidecar is instantiated only inside `AuroraTop.sv` when
+`l2CompBacking=true` (not a sixth block file), sitting between the L2
+external port and `io.mem`. `AURORA_L2_LINE=128`, `AURORA_L2_COMP_BACKING=1`
+and/or `AURORA_L2_SIDEBAND=1` select the separate opt-in profile directories
+(`build/rtl-l2x`, `build/rtl-blocks-l2x`, `build/obj_dir_l2x`); unsupported
+combinations with slices/pipeline/banked/QoS/sector-fill/memCtl fail
+elaboration loudly in `AuroraConfig`. Measured builds: fresh default
+`JOBS=2 scripts/build_sim.sh` regenerated `GpuMcu 5.889 s / CP 2.827 s /
+ROP 21.625 s / CU 250.754 s` (L2.sv reused from the same source), reported
+ABI `L2 275 / GpuMcu 240 / CP 418 / ROP 125 / CU 238 ports, all OK` and
+Verilator **511.083 s** (elab 14.173 / cvt 34.435 / bld 441.211; 72 modules,
+270.606 MB sources -> 235.660 MB in 323 C++ files, 2,487.148 MB alloc);
+the opt-in profile regenerated `L2 12.867 s / GpuMcu 2.247 s / CP 2.750 s /
+ROP 19.069 s / CU 199.002 s`, reported the same ABI and Verilator
+**562.148 s** (elab 11.249 / cvt 30.530 / bld 499.551; 73 modules,
+274.355 MB sources -> 245.527 MB in 333 C++ files, 2,543.715 MB alloc).
 outputs, so the ROP interface is 124 ports in the default block elaboration;
 the opt-in wide elaboration uses the same `RopConfig`/`ROPIO` inputs/outputs.
 The fresh batch-7 default build row below records the measured counts. The G3.2/G3.1b increment adds two RF control inputs and twelve RF perf-counter
@@ -301,6 +328,10 @@ scripts/build_sim.sh --parallel 4
 # Wide A3 shader-cluster model (2 CUs x 4 warps in one cluster) in its own
 # rtl-wide / rtl-blocks-wide / obj_dir_wide directories:
 AURORA_WIDE_SIM=1 scripts/build_sim.sh
+
+# G4.2g.2 opt-in 128 B L2 / compressed backing / per-request sideband profile:
+AURORA_L2_LINE=128 AURORA_L2_COMP_BACKING=1 AURORA_L2_SIDEBAND=1 \
+  scripts/build_sim.sh
 python3 tests/run_cluster_sim.py
 
 # 4. Fallback / A/B: the original fully-elaborated top.

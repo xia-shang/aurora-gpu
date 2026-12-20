@@ -437,7 +437,7 @@ G4.3 host-coherence counters continue that window at `0x13d8`.
 | `0x13e0` | `L2_COH_WRITEBACKS` | RO | dirty lines cleaned before the host store |
 | `0x13e4` | `L2_COH_INVALIDATIONS` | RO | cached lines invalidated for the host |
 | `0x13e8` | `L2_COH_WAIT_CYCLES` | RO | cycles host stores waited for the L2 drain |
-| `0x13f8` | `L2_ECC_CTL` | RW | ECC inject: bit0 arm, bit1 double, bit2 clear fault, [11:3] line bit index |
+| `0x13f8` | `L2_ECC_CTL` | RW | ECC inject: bit0 arm, bit1 double, bit2 clear fault, [12:3] line bit index (10 bits, covers opt-in 128 B lines) |
 | `0x13fc` | `L2_ECC_ADDR` | RW | ECC inject target line address (low 32 bits) |
 | `0x1400` | `L2_SECTOR_WRITEBACKS` | RO | 32-byte sectors written back (G4.2b) |
 | `0x1404` | `L2_SECTOR_PARTIAL_WRITES` | RO | write hits that dirtied only some sectors |
@@ -558,11 +558,12 @@ invalid/unrequested sectors out of ECC decode/scrub and preserves their
 valid/dirty/compression state. L1D late sector merges after fill issue use a
 bounded replay (one follow-up fill per missing mask); L2 widens a same-line
 MSHR mask before response and still issues one external fill. Remaining
-limits: no 128 B lines or sector-granular external DRAM bandwidth, no
-separate per-sector MSHR entry (one line MSHR with a sector mask), and no
-per-request policy sideband/epilogue change. The opt-in G4.2g controller
-(§3.21) keeps the same 64 B line ABI and rejects 128 B control modes loudly;
-its counters/full-RTL evidence are separate from the L2 sector-fill window.
+limits: no sector-granular external DRAM bandwidth, no separate per-sector
+MSHR entry (one line MSHR with a sector mask); the opt-in G4.2g.2 L2 128 B
+line mode (§3.23) is a separate serial single-slice mode and is rejected in
+combination with sector-fill. The opt-in G4.2g controller (§3.21) keeps the
+same 64 B line ABI and rejects its own 128 B control modes loudly; its
+counters/full-RTL evidence are separate from the L2 sector-fill window.
 
 `--l2 0` (or `AURORA_L2=0` in the environment) bypasses the cache at run time;
 the same binary then runs the pre-G4 path. `AURORA_L2=0` at **build** time
@@ -1578,6 +1579,68 @@ compute-engine concurrency; `HAZARD_COUNT`/`HAZARD_LINE_LO/HI` and
 `tests/cp/run_overlap.sh` and model `tests/test_overlap.py`; measured counters
 are in [`06-verification.md`](06-verification.md) §9.
 
+### 3.25 G4.2g.2 opt-in L2 line/compressed-backing/sideband window (`0x2420..0x247f`)
+
+The 24-register `L2X_*` window occupies the assigned disjoint reservation
+`0x2420..0x247f` after the A5d async DMA window; `tests/test_host_regs.py`
+pins every offset, disjointness and the `sim/main.cpp` constants. It is
+populated only when `AuroraConfig.l2LineBytes != 64` or `l2CompBacking` or
+`l2PolicySideband`; default builds read zero and ignore writes. The opt-in
+profile (`AURORA_L2_LINE=128 AURORA_L2_COMP_BACKING=1
+AURORA_L2_SIDEBAND=1 scripts/build_sim.sh`) elaborates 128 B L2 lines (two
+64 B beats), the 8-entry compressed backing sidecar and per-request policy
+sideband; `AURORA_L2_LINE={64,128}`, `AURORA_L2_COMP_BACKING={0,1}` and
+`AURORA_L2_SIDEBAND={0,1}` are validated at elaboration against unsupported
+combinations (slices/pipeline/banked/QoS/sector-fill/memCtl).
+
+| Offset | Name | R/W | Meaning |
+|---|---|---|---|
+| `0x2420` | `L2X_CAP` | RO | bit0 built, bit1 128 B line, bit2 compressed backing, bit3 sideband, `[7:4]` line bytes/16, `[11:8]` backing entries, `[15:12]` 32 B sectors/line, `[23:16]` zero, `[31:24]` version 1 |
+| `0x2424` | `L2X_CTL` | RW | bit0 compressed-backing enable (reset 1 when built), `[5:4]` line mode (`0`=64 B, `1`=128 B; must match compiled geometry, 2/3 reject), bit6 clear sticky fault W1P, bit7 clear extension counters W1P; `[3:1]`/`[31:8]` reserved reject |
+| `0x2428` | `L2X_STATUS` | RO | bit0 128 B active, bit1 backing enabled, bit2 sideband built, bit3 sticky fault (control or sideband), bit4 backing busy, bit5 backing draining |
+| `0x242c` | `L2X_FAULTS` | RO | rejected `L2X_CTL` write count (sticky) |
+| `0x2430` | `L2X_LAST` | RO | last rejected raw `L2X_CTL` word |
+| `0x2434` | `L2X_LINE_BYTES` | RO | active line bytes (64/128) |
+| `0x2438` | `L2X_LINE_SECTORS` | RO | 32 B sectors per line (2/4) |
+| `0x243c` | `L2X_LINE_BEATS` | RO | external 64 B beats per line (1/2) |
+| `0x2440` | `L2X_SETS` | RO | L2 sets (per-slice for slice=1) |
+| `0x2444` | `L2X_L2_BUSY_CYCLES` | RO | L2 slice busy cycles |
+| `0x2448` | `L2X_SIDEBAND_REQS` | RO | accepted requests carrying a non-zero sideband field (cleared by bit7/perf clear) |
+| `0x244c` | `L2X_SIDEBAND_REJECTS` | RO | reserved sideband values `4..7` rejected loudly with sticky fault |
+| `0x2450` | `L2X_COMP_ENTRIES` | RO | compressed backing table entries (8) |
+| `0x2454` | `L2X_COMP_OCCUPANCY` | RO | live compressed entries |
+| `0x2458` | `L2X_COMP_PEAK` | RO | peak compressed entries |
+| `0x245c` | `L2X_COMP_WRITES` | RO | writes absorbed as compressed metadata |
+| `0x2460` | `L2X_COMP_AVOID_WRITES` | RO | backing writes elided |
+| `0x2464` | `L2X_COMP_AVOID_WRITE_BYTES` | RO | backing write bytes elided |
+| `0x2468` | `L2X_COMP_READ_HITS` | RO | reads served from compressed metadata |
+| `0x246c` | `L2X_COMP_AVOID_READS` | RO | backing reads elided |
+| `0x2470` | `L2X_COMP_AVOID_READ_BYTES` | RO | backing read bytes elided |
+| `0x2474` | `L2X_COMP_EXPANSIONS` | RO | entries expanded to full backing writes |
+| `0x2478` | `L2X_COMP_DRAINS` | RO | entries drained at a boundary/coherence expansion |
+| `0x247c` | `L2X_COMP_BACKING_REQS` | RO | backing operations forwarded (reads/writes/atomics) |
+
+The 128 B geometry keeps the existing `L2_*`/`L2_EXT_*`/`L2_COMP_*` counters:
+fills show two external read beats and `L2_MEM_READ_BYTES = 128` per line,
+`L2_LINE_BYTES` reads 128, `L2_SETS` halves to 512 for the default 256 KiB
+4-way cache, and `L2_SCRUB_*`/ECC/sector counters retain their semantics over
+the four 32 B sectors / 32 words. `L2_ECC_CTL` bit index `[12:3]` widens to
+10 bits for the high 64 B half. Compressed backing drains all entries before
+a kernel/fence/flush boundary releases and gates host-coherence completion on
+expanding the matching line; `L2X_CTL` mismatch/reserved writes reject loudly
+with sticky fault/count/last while controls stay. `sim/main.cpp` prints a
+`l2x:` summary line and a 24-word MMIO script validates accepted/rejected
+encodings; standalone benches `tests/l2/run_128.sh` (128 B L2) and
+`tests/l2comp/run.sh` (compressed backing) plus the integrated
+`tests/run_l2_line128_sim.py` provide the RTL differential and negative matrix
+evidence in [`06-verification.md`](06-verification.md) §9. Limits: 128 B mode
+is single-slice serial only (no slices/pipeline/banked/QoS/sector-fill/memCtl),
+the compressed backing table is 8 entries of 64 B lines with full-line
+zero/constant absorption, and no existing shader instruction emits a non-zero
+per-request `cachePolicy` (sideband is an L2-interface contract tested by the
+standalone bench and model). Default 64 B builds and every checked-in cycle
+contract are unchanged.
+
 ## 4. Commands
 
 Build the model (about five minutes; one CU, two warps, MMA off):
@@ -1874,9 +1937,11 @@ all-constant line read, re-stored with the same value, re-read):
 
 The on/off dumps and the emulator reference are byte-identical. The +1,024
 cycles are the same single-outstanding L2 pipeline cost seen by every kernel
-(§6.1/§6.2), not a compression cost. A compressed backing store,
-framebuffer/DCC metadata and lossy formats are deferred; those are where
-external-bandwidth savings would come from.
+(§6.1/§6.2), not a compression cost. The opt-in G4.2g.2 `CompressedBacking`
+sidecar (§3.23) adds bounded external write/read elision for all-zero and
+all-same-word 64 B lines (8-entry table, drained at boundaries); a general
+compressed backing store, framebuffer/DCC metadata and lossy formats are
+deferred.
 
 Build-cost note: the G4.2 top elaborates to ~80 MB of SystemVerilog (67 MB of
 Verilator sources); the serial `scripts/build_sim.sh` took ~38 min for the
@@ -2218,7 +2283,9 @@ stall categories partition the 1,255 active cycles exactly.
   opt-in `memCtl` external controller adds a separate bounded 4-entry queue /
   4-bank open-row/refresh/aging counter window (§3.21); it has no per-bank
   parallel bandwidth model, no 128 B line ABI and only one external
-  transaction in flight. The flush is a linear scan (up to `sets * ways` cycles
+  transaction in flight. The opt-in G4.2g.2 128 B line/compressed-backing/
+  sideband window (§3.23) reports line beats/bytes, backing write/read
+  elision and sideband request/reject counts separately. The flush is a linear scan (up to `sets * ways` cycles
   plus one writeback per dirty line). `lts__*` are the L2 boundary and
   `dram__*` the external memory boundary.
 * Memory latency is the Verilator harness's fixed 4-cycle model. Absolute
@@ -2248,8 +2315,9 @@ stall categories partition the 1,255 active cycles exactly.
 |---|---|
 | `hw/src/main/scala/aurora/SIMTCore.scala` | core counters, instruction mix, PC hotspot table |
 | `hw/src/main/scala/aurora/Memory.scala` | L1D v2 sector/MSHR + L1I v2 LRU/MSHR/fill counters |
-| `hw/src/main/scala/aurora/L2.scala` | shared write-back L2, flush/invalidate, L2 counters |
+| `hw/src/main/scala/aurora/L2.scala` | shared write-back L2, flush/invalidate, opt-in 128 B line geometry and per-request policy sideband, L2 counters |
 | `hw/src/main/scala/aurora/MemController.scala` | opt-in bounded external memory controller (queue/open-row/refresh/aging/QoS) |
+| `hw/src/main/scala/aurora/CompressedBacking.scala` | opt-in 8-entry compressed backing sidecar (zero/constant absorption, read elision, expansion/drain/coherence) |
 | `hw/src/main/scala/aurora/ComputeUnit.scala` | per-CU workgroup trace ring, counter bundle |
 | `hw/src/main/scala/aurora/AuroraTop.scala` | MMIO window, CU sums, grid/kernel lifetime, master arbitration, L2 boundary flush, top-only DMA/protected-doorbell engines |
 | `hw/src/main/scala/aurora/ProtectedDoorbell.scala` | A2h hardware-protected queue doorbell table and single-vector message-interrupt master |
@@ -2263,6 +2331,9 @@ stall categories partition the 1,255 active cycles exactly.
 | `tests/run_a5d2_overlap_sim.py`, `tests/cp/cp_overlap_tb.cpp`, `tests/overlap.py` | A5d.2 full-RTL overlap differential, CP-level overlap bench and independent scheduling/hazard model |
 | `tests/run_l2_sim.py` | L2 on/off differential + hit/miss microbenchmark |
 | `tests/memctl/run.sh`, `tests/run_memctl_sim.py` | G4.2g standalone controller bench + host MMIO/full-RTL opt-in differential |
+| `tests/l2/run_128.sh`, `tests/l2/l2_128_tb.cpp` | G4.2g.2 128 B L2 line/write-back/ECC/compression/atomic/coherence/sideband bench |
+| `tests/l2comp/run.sh`, `tests/l2comp/comp_tb.cpp` | G4.2g.2 compressed backing sidecar bench |
+| `tests/run_l2_line128_sim.py`, `tests/l2x/host.script` | G4.2g.2 host MMIO + integrated opt-in RTL differential |
 | `tests/programs/l2_bench.s` | 768-line (48 KiB) cold/warm L2 microbenchmark |
 | `tests/graphics/run_triangle.py` | optional `--perf-trace` for the demo |
 
