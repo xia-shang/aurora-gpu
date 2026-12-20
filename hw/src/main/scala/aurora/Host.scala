@@ -1848,6 +1848,51 @@ object HostRegs {
   val MCU_EXT_BOOT_INFO = 0x1558      // RO firmware version / update status
   val MCU_EXT_END = 0x155c
 
+  // G7.4 service-split ownership/access-control and isolated evidence window
+  // (0x2780..0x27df), in the assigned disjoint tail after the scalar export
+  // window. Two logical service channels (PM power/clock, SEC update/security)
+  // have independent ownership, one-shot authorization, state, counters and
+  // fault evidence; see docs/11-gpu-mcu.md §3.1j/§4.9.
+  val G74_BASE = 0x2780
+  val G74_CAP = 0x2780                // RO [7:0] version=1, [11:8] services=2,
+                                      //    [15:12] regs/service=10,
+                                      //    [23:16] owner bits=8
+  val G74_STATUS = 0x2784             // RO [0] pm locked, [1] sec locked,
+                                      //    [2] pm auth pending, [3] sec auth,
+                                      //    [4] pm fault latched, [5] sec fault
+  val G74_RESERVED0 = 0x2788          // RO reserved zero
+  val G74_RESERVED1 = 0x278c          // RO reserved zero
+  val G74_PM_STATE = 0x2790           // RO [0] locked, [1] auth pending,
+                                      //    [2] fault latched, [15:8] owner,
+                                      //    [23:16] last error, [31:24] last op
+  val G74_PM_COUNTERS = 0x2794        // RO [7:0] accepted, [15:8] rejected,
+                                      //    [23:16] faults, [31:24] auth grants
+  val G74_PM_LAST_ACCEPT = 0x2798     // RO [7:0] op, [15:8] status,
+                                      //    [23:16] service id
+  val G74_PM_LAST_ACCEPT_ARG = 0x279c // RO last accepted command argument
+  val G74_PM_LAST_REJECT = 0x27a0     // RO [7:0] op, [15:8] error,
+                                      //    [23:16] source, [31:24] service id
+  val G74_PM_LAST_REJECT_ARG = 0x27a4 // RO last rejected command argument
+  val G74_PM_LAST_FAULT = 0x27a8      // RO [7:0] code, [15:8] op,
+                                      //    [23:16] service id, [31:24] source
+  val G74_PM_DOMAIN_STATE = 0x27ac    // RO functional PWR_CTL value
+  val G74_PM_LAST_AUTH = 0x27b0       // RO [7:0] result, [15:8] owner,
+                                      //    [31:24] service id
+  val G74_PM_RESERVED = 0x27b4        // RO reserved zero
+  val G74_SEC_STATE = 0x27b8          // RO same layout as PM_STATE
+  val G74_SEC_COUNTERS = 0x27bc       // RO same layout as PM_COUNTERS
+  val G74_SEC_LAST_ACCEPT = 0x27c0    // RO same layout as PM_LAST_ACCEPT
+  val G74_SEC_LAST_ACCEPT_ARG = 0x27c4
+  val G74_SEC_LAST_REJECT = 0x27c8
+  val G74_SEC_LAST_REJECT_ARG = 0x27cc
+  val G74_SEC_LAST_FAULT = 0x27d0
+  val G74_SEC_DOMAIN_STATE = 0x27d4   // RO [7:0] active ver, [15:8] floor,
+                                      //    [23:16] last status, [31:24] slot
+  val G74_SEC_LAST_AUTH = 0x27d8
+  val G74_SEC_RESERVED = 0x27dc       // RO reserved zero
+  val G74_END = 0x27e0
+  val G74_CAP_VALUE = 0x0008A201L
+
   // Per-CU window offsets (relative to PERF_CU_BASE + 0x100*cu).
   val PERF_CU_CYCLES = 0x0000
   val PERF_CU_WARPS_ACTIVE = 0x0004

@@ -3085,7 +3085,7 @@ coherence); see cp-abi §9.2.
 | G7.1 | CP/queue engine v2: multiple hardware rings (graphics/compute/copy), doorbells, priorities, per-ring fences and IRQs (D7). | RTL + CP TB + ring-wrap tests. | Concurrent rings retire independently; fences are per-ring. **A5d.3 adds two independent async DMA queue rings/CQs/fences/IRQs/fault latches with fair descriptor scheduling over one serialized physical path.** |
 | G7.2 | Contexts: per-process GPU page tables (G4), ASID/VMID, context save/restore areas for RF, shared memory, scoreboards and CP state (D8). | RTL + firmware + save/restore tests. | Contexts restore bit-exactly across compute and graphics. |
 | G7.3 | Preemption: boundary-first, then warp/triangle boundaries; drain/abort; watchdog; measured latency budget. | RTL + firmware + latency test. | Preemption latency is measured and bounded; a hung context can be preempted. |
-| G7.4 | Firmware: GSP scheduler, power/clock gating, error handling, firmware update, interrupt handler; MCU I-cache/MPU/ECC. | Firmware + RTL + boot tests. | Firmware boots, handles IRQs, updates safely and gates clocks. **G7.4a done: nested IRQ + functional idle/wake + safe-boot handshake; real clock/power gating, live update and I-cache/MPU/ECC open.** |
+| G7.4 | Firmware: GPU system processor scheduler, power/clock gating, error handling, firmware update, interrupt handler; MCU I-cache/MPU/ECC. | Firmware + RTL + boot tests. | Firmware boots, handles IRQs, updates safely and gates clocks. **G7.4a done: nested IRQ + functional idle/wake + safe-boot handshake; G7.4 service-split breadth adds PM/SEC ownership locks, one-shot auth and isolated evidence (`G74_*`); real clock/power gating, live update and I-cache/MPU/ECC open.** |
 | G7.5 | Driver/kernel ABI for contexts, VM, queues and fences; document it and drive it from gem5 full-system. | ABI doc + driver + gem5 test. | A multi-process submission sequence runs in gem5 and RTL. **G7.5a done in user space/mock; kernel + gem5/RTL sequence still open.** |
 | G7.6 | Reset and fault containment: per-context reset, hang detection, precise fault reporting (PC/lane/address/context). | RTL + fault-injection tests. | A wedged context is reset without resetting the device. |
 | G7.7 | Compute mid-grid preemption/context restore: workgroup-boundary pause, saved next-WG cursor + descriptor, another context runs, bounded drain, loud rejection of unsupported mid-command state; opt-in A2f bounded mid-workgroup full-SIMT checkpoint/restore. | RTL + CP bench + two-context/repeated RTL system test + docs. | A preempted grid resumes at the saved workgroup with word-identical output; drain is measured; unsupported states report instead of corrupting; A2f mid-WG dump/restore and rejection matrix pass while defaults stay cycle-identical. |
@@ -3155,7 +3155,15 @@ and per-wake latency in the `0x1520` MCU evidence window. `UPDATE_CHECK`
 validates a staged image header (magic/length/checksum) as a safe-boot
 handshake; live/A/B/signed update, real clock or power-domain gating,
 per-context power states, MCU I-cache/MPU/ECC and a reset sequencer remain
-missing. Evidence: the G7.4 test was 84 stages / 65,376 cycles; A2 extends the same
+missing. G7.4 service-split breadth adds two independent logical service
+channels (`PM` power/clock `0x50..0x5f`, `SEC` update/security `0x60..0x6f`)
+with MCU mailbox front-end claim/owner/one-shot-auth control (`0x80..0x84`),
+isolated per-service counters/last-accept/reject/fault/auth and domain-state
+evidence in `G74_*` (`0x2780..0x27df`), while keeping the reset default open
+and the firmware image byte-identical; rejected calls never wake firmware or
+mutate `PWR_CTL`/A2c boot metadata. Boundaries: same MCU/flat MMIO (not a
+hardware security boundary or separate processors), 8-bit wrapping counters,
+reset-clears sessions, no signature/root-of-trust/live flash. Evidence: the G7.4 test was 84 stages / 65,376 cycles; A2 extends the same
 `--mcu-test` to 120 stages / 165,556 cycles including nested
 hold/tail-chain, depth-2 fence dispatch, idle→wake latency/counters, update
 accept/reject and the firmware queue scheduler (priority, packet-mode queue,

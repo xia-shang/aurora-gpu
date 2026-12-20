@@ -266,6 +266,7 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
     --sim "$SIM" --seeds 8 --instructions 80 --kind mem64
   run_step "g3-unit" "fast" "$ROOT/scripts/sbt.sh" hw test
   run_step "mcu" "fast" python3 tests/run_gpu_mcu_sim.py --sim "$SIM"
+  run_step "g74-svc-rtl" "fast" python3 tests/run_g74_svc_sim.py --sim "$SIM"
   run_step "a2b-sched-rtl" "fast" python3 tests/run_a2b_sched_sim.py --sim "$SIM"
   run_step "a2c-fw-rtl" "fast" python3 tests/run_a2c_fw_sim.py --sim "$SIM"
   run_step "a2d-qpersist-rtl" "fast" python3 tests/run_a2d_qpersist_sim.py --sim "$SIM"

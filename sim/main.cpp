@@ -229,6 +229,33 @@ static constexpr uint16_t REG_MCU_EXT_IRQ_ORDER = 0x154c;
 static constexpr uint16_t REG_MCU_EXT_CP_BUSY_MASK = 0x1550;
 static constexpr uint16_t REG_MCU_EXT_IRQ_NESTED_TOTAL = 0x1554;
 static constexpr uint16_t REG_MCU_EXT_BOOT_INFO = 0x1558;
+// G7.4 service-split ownership/access-control and isolated evidence window.
+static constexpr uint16_t REG_G74_BASE = 0x2780;
+static constexpr uint16_t REG_G74_CAP = 0x2780;
+static constexpr uint16_t REG_G74_STATUS = 0x2784;
+static constexpr uint16_t REG_G74_RESERVED0 = 0x2788;
+static constexpr uint16_t REG_G74_RESERVED1 = 0x278c;
+static constexpr uint16_t REG_G74_PM_STATE = 0x2790;
+static constexpr uint16_t REG_G74_PM_COUNTERS = 0x2794;
+static constexpr uint16_t REG_G74_PM_LAST_ACCEPT = 0x2798;
+static constexpr uint16_t REG_G74_PM_LAST_ACCEPT_ARG = 0x279c;
+static constexpr uint16_t REG_G74_PM_LAST_REJECT = 0x27a0;
+static constexpr uint16_t REG_G74_PM_LAST_REJECT_ARG = 0x27a4;
+static constexpr uint16_t REG_G74_PM_LAST_FAULT = 0x27a8;
+static constexpr uint16_t REG_G74_PM_DOMAIN_STATE = 0x27ac;
+static constexpr uint16_t REG_G74_PM_LAST_AUTH = 0x27b0;
+static constexpr uint16_t REG_G74_PM_RESERVED = 0x27b4;
+static constexpr uint16_t REG_G74_SEC_STATE = 0x27b8;
+static constexpr uint16_t REG_G74_SEC_COUNTERS = 0x27bc;
+static constexpr uint16_t REG_G74_SEC_LAST_ACCEPT = 0x27c0;
+static constexpr uint16_t REG_G74_SEC_LAST_ACCEPT_ARG = 0x27c4;
+static constexpr uint16_t REG_G74_SEC_LAST_REJECT = 0x27c8;
+static constexpr uint16_t REG_G74_SEC_LAST_REJECT_ARG = 0x27cc;
+static constexpr uint16_t REG_G74_SEC_LAST_FAULT = 0x27d0;
+static constexpr uint16_t REG_G74_SEC_DOMAIN_STATE = 0x27d4;
+static constexpr uint16_t REG_G74_SEC_LAST_AUTH = 0x27d8;
+static constexpr uint16_t REG_G74_SEC_RESERVED = 0x27dc;
+static constexpr uint16_t REG_G74_END = 0x27e0;
 // A2c packet-producer evidence and persistent boot/update metadata window.
 static constexpr uint16_t REG_A2C_PKT_JOBS = 0x17a0;
 static constexpr uint16_t REG_A2C_PKT_BUILT = 0x17a4;
@@ -755,6 +782,29 @@ static constexpr uint32_t MCU_CMD_PWR_STATUS = 0x51;
 static constexpr uint32_t MCU_CMD_PWR_IRQ_MODE = 0x52;
 static constexpr uint32_t MCU_CMD_SVC_BOOT_INFO = 0x60;
 static constexpr uint32_t MCU_CMD_SVC_UPDATE_CHECK = 0x61;
+static constexpr uint32_t MCU_CMD_SVC_CLAIM = 0x80;
+static constexpr uint32_t MCU_CMD_SVC_AUTH = 0x81;
+static constexpr uint32_t MCU_CMD_SVC_RELEASE = 0x82;
+static constexpr uint32_t MCU_CMD_SVC_QUERY = 0x83;
+static constexpr uint32_t MCU_CMD_SVC_CLEAR = 0x84;
+static constexpr uint32_t MCU_SVC_PM = 0;
+static constexpr uint32_t MCU_SVC_SEC = 1;
+static constexpr uint32_t MCU_SVC_QUERY_STATE = 0;
+static constexpr uint32_t MCU_SVC_QUERY_COUNTERS = 1;
+static constexpr uint32_t MCU_SVC_QUERY_LAST_ACCEPT = 2;
+static constexpr uint32_t MCU_SVC_QUERY_LAST_ACCEPT_ARG = 3;
+static constexpr uint32_t MCU_SVC_QUERY_LAST_REJECT = 4;
+static constexpr uint32_t MCU_SVC_QUERY_LAST_REJECT_ARG = 5;
+static constexpr uint32_t MCU_SVC_QUERY_LAST_FAULT = 6;
+static constexpr uint32_t MCU_SVC_QUERY_DOMAIN = 7;
+static constexpr uint32_t MCU_SVC_QUERY_LAST_AUTH = 8;
+static constexpr uint32_t MCU_SVC_OK = 0;
+static constexpr uint32_t MCU_SVC_ERR_ARG = 1;
+static constexpr uint32_t MCU_SVC_ERR_LOCKED = 2;
+static constexpr uint32_t MCU_SVC_ERR_OPEN = 3;
+static constexpr uint32_t MCU_SVC_ERR_OWNER = 4;
+static constexpr uint32_t MCU_SVC_ERR_AUTH = 5;
+static constexpr uint32_t MCU_SVC_ERR_OP = 6;
 static constexpr uint32_t MCU_CMD_KCMD_RING_CTL = 0x70;
 static constexpr uint32_t MCU_CMD_KCMD_DOORBELL = 0x71;
 static constexpr uint32_t MCU_CMD_KCMD_CLEAR_FAULT = 0x72;
@@ -3643,6 +3693,322 @@ static bool run_mcu_test() {
                 st == 0 && v == 0x5a5a1234u, v, st);
 
   all &= run_mcu_a2d_test();
+
+  // --- G7.4 service-split ownership/access control and isolated evidence.
+  // Power/clock (PM, 0x50..0x5f) and update/security (SEC, 0x60..0x6f) share
+  // one MCU but have independent lock/owner/auth/counter/fault state in the
+  // G74_* window. Default reset is open; locked commands require a one-shot
+  // SVC_AUTH grant. The mailbox front-end answers control/rejected commands
+  // itself so firmware service handlers and the other service stay isolated.
+  auto svc_ao = [](uint32_t svc, uint32_t owner) {
+    return (svc << 24) | ((owner & 0xffu) << 16);
+  };
+  auto svc_q = [](uint32_t svc, uint32_t field) {
+    return (svc << 24) | ((field & 0xffu) << 16);
+  };
+  all &= mcu_cmd(MCU_CMD_SVC_CLEAR, svc_ao(MCU_SVC_PM, 0), &v, &st) &&
+         st == 0 && v == 0 && mcu_cmd(MCU_CMD_SVC_CLEAR,
+         svc_ao(MCU_SVC_SEC, 0), &v, &st) && st == 0 && v == 0;
+  all &= report("mcu-g74-init",
+                host_read(REG_G74_CAP) == 0x0008A201u &&
+                    host_read(REG_G74_STATUS) == 0u &&
+                    host_read(REG_G74_RESERVED0) == 0u &&
+                    host_read(REG_G74_RESERVED1) == 0u &&
+                    host_read(REG_G74_PM_STATE) == 0u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0u &&
+                    host_read(REG_G74_PM_DOMAIN_STATE) == 0u &&
+                    host_read(REG_G74_PM_RESERVED) == 0u &&
+                    host_read(REG_G74_SEC_STATE) == 0u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0u &&
+                    host_read(REG_G74_SEC_RESERVED) == 0u,
+                host_read(REG_G74_CAP), host_read(REG_G74_STATUS));
+  const uint32_t svc_sec_dom0 = host_read(REG_G74_SEC_DOMAIN_STATE);
+  const uint32_t svc_boot_info0 = host_read(REG_MCU_EXT_BOOT_INFO);
+  const uint32_t svc_boot_acc0 = host_read(REG_A2C_BOOT_UPDATE_ACCEPTED);
+  const uint32_t svc_boot_rej0 = host_read(REG_A2C_BOOT_UPDATE_REJECTED);
+
+  all &= mcu_cmd(MCU_CMD_SVC_CLAIM, svc_ao(MCU_SVC_PM, 0x11), &v, &st) &&
+         report("mcu-svc-claim-pm",
+                st == 0 && v == 0 &&
+                    host_read(REG_G74_PM_STATE) == 0x80001101u &&
+                    (host_read(REG_G74_STATUS) & 0x3u) == 0x01u,
+                host_read(REG_G74_PM_STATE), host_read(REG_G74_STATUS));
+  all &= mcu_cmd(MCU_CMD_SVC_CLAIM, svc_ao(MCU_SVC_PM, 0x22), &v, &st) &&
+         report("mcu-svc-claim-locked",
+                st == 1 && v == MCU_SVC_ERR_LOCKED &&
+                    host_read(REG_G74_PM_STATE) == 0x80021105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x00010100u &&
+                    host_read(REG_G74_PM_LAST_REJECT) == 0x00000280u &&
+                    host_read(REG_G74_PM_LAST_REJECT_ARG) == 0x00220000u &&
+                    host_read(REG_G74_PM_LAST_FAULT) == 0x00008002u &&
+                    host_read(REG_G74_SEC_STATE) == 0u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0u,
+                host_read(REG_G74_PM_COUNTERS),
+                host_read(REG_G74_PM_LAST_FAULT));
+
+  all &= mcu_cmd(MCU_CMD_PWR_CTL, 0x0303u, &v, &st) &&
+         report("mcu-svc-pm-unauth",
+                st == 1 && v == MCU_SVC_ERR_AUTH &&
+                    host_read(REG_MCU_EXT_IDLE_CTL) == 0u &&
+                    host_read(REG_G74_PM_DOMAIN_STATE) == 0u &&
+                    host_read(REG_G74_PM_STATE) == 0x50051105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x00020200u &&
+                    host_read(REG_G74_PM_LAST_REJECT) == 0x00000550u &&
+                    host_read(REG_G74_PM_LAST_REJECT_ARG) == 0x00000303u &&
+                    host_read(REG_G74_PM_LAST_FAULT) == 0x00005005u &&
+                    host_read(REG_G74_SEC_STATE) == 0u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0u,
+                host_read(REG_G74_PM_DOMAIN_STATE),
+                host_read(REG_G74_PM_LAST_REJECT));
+  all &= mcu_cmd(MCU_CMD_SVC_AUTH, svc_ao(MCU_SVC_PM, 0x22), &v, &st) &&
+         report("mcu-svc-auth-wrong",
+                st == 1 && v == MCU_SVC_ERR_OWNER &&
+                    host_read(REG_G74_PM_STATE) == 0x81041105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x00030300u &&
+                    host_read(REG_G74_PM_LAST_AUTH) == 0x00002204u &&
+                    host_read(REG_G74_PM_LAST_REJECT) == 0x00000481u &&
+                    host_read(REG_G74_PM_LAST_REJECT_ARG) == 0x00220000u &&
+                    host_read(REG_G74_PM_LAST_FAULT) == 0x00008104u &&
+                    host_read(REG_G74_SEC_STATE) == 0u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0u,
+                host_read(REG_G74_PM_LAST_AUTH),
+                host_read(REG_G74_PM_LAST_FAULT));
+
+  all &= mcu_cmd(MCU_CMD_SVC_CLAIM, svc_ao(MCU_SVC_SEC, 0x33), &v, &st) &&
+         report("mcu-svc-claim-sec",
+                st == 0 && v == 0 &&
+                    host_read(REG_G74_SEC_STATE) == 0x80003301u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0u &&
+                    host_read(REG_G74_PM_STATE) == 0x81041105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x00030300u &&
+                    host_read(REG_G74_STATUS) == 0x13u,
+                host_read(REG_G74_SEC_STATE), host_read(REG_G74_STATUS));
+  all &= mcu_cmd(MCU_CMD_SVC_UPDATE_CHECK, 0x3600u, &v, &st) &&
+         report("mcu-svc-sec-unauth",
+                st == 1 && v == MCU_SVC_ERR_AUTH &&
+                    host_read(REG_G74_SEC_STATE) == 0x61053305u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0x00010100u &&
+                    host_read(REG_G74_SEC_LAST_REJECT) == 0x01000561u &&
+                    host_read(REG_G74_SEC_LAST_REJECT_ARG) == 0x00003600u &&
+                    host_read(REG_G74_SEC_LAST_FAULT) == 0x00016105u &&
+                    host_read(REG_G74_SEC_DOMAIN_STATE) == svc_sec_dom0 &&
+                    host_read(REG_MCU_EXT_BOOT_INFO) == svc_boot_info0 &&
+                    host_read(REG_A2C_BOOT_UPDATE_ACCEPTED) == svc_boot_acc0 &&
+                    host_read(REG_A2C_BOOT_UPDATE_REJECTED) == svc_boot_rej0 &&
+                    host_read(REG_G74_PM_STATE) == 0x81041105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x00030300u &&
+                    host_read(REG_G74_PM_DOMAIN_STATE) == 0u,
+                host_read(REG_G74_SEC_DOMAIN_STATE),
+                host_read(REG_G74_SEC_LAST_FAULT));
+  all &= mcu_cmd(MCU_CMD_SVC_QUERY, svc_q(MCU_SVC_SEC, 9), &v, &st) &&
+         report("mcu-svc-query-invalid",
+                st == 1 && v == MCU_SVC_ERR_ARG &&
+                    host_read(REG_G74_SEC_STATE) == 0x83013305u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0x00020200u &&
+                    host_read(REG_G74_SEC_LAST_REJECT) == 0x01000183u &&
+                    host_read(REG_G74_SEC_LAST_REJECT_ARG) == 0x01090000u &&
+                    host_read(REG_G74_SEC_LAST_FAULT) == 0x00018301u &&
+                    host_read(REG_G74_PM_STATE) == 0x81041105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x00030300u,
+                host_read(REG_G74_SEC_LAST_REJECT),
+                host_read(REG_G74_SEC_COUNTERS));
+  uint32_t qv = 0, qv2 = 0;
+  all &= mcu_cmd(MCU_CMD_SVC_QUERY, svc_q(MCU_SVC_SEC,
+                       MCU_SVC_QUERY_STATE), &qv, &st) && st == 0;
+  all &= mcu_cmd(MCU_CMD_SVC_QUERY, svc_q(MCU_SVC_PM,
+                       MCU_SVC_QUERY_COUNTERS), &qv2, &st) && st == 0;
+  all &= report("mcu-svc-queries",
+                qv == 0x83013305u && qv2 == 0x00030300u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0x00020200u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x00030300u,
+                qv, qv2);
+
+  all &= mcu_cmd(MCU_CMD_SVC_AUTH, svc_ao(MCU_SVC_PM, 0x11), &v, &st) &&
+         report("mcu-svc-auth-pm",
+                st == 0 && v == 0 &&
+                    host_read(REG_G74_PM_STATE) == 0x81001107u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x01030300u &&
+                    host_read(REG_G74_PM_LAST_AUTH) == 0x00001100u &&
+                    host_read(REG_G74_STATUS) == 0x37u,
+                host_read(REG_G74_PM_STATE), host_read(REG_G74_STATUS));
+  all &= mcu_cmd(MCU_CMD_PWR_CTL, 0x0303u, &v, &st) &&
+         report("mcu-svc-pm-auth-ctl",
+                st == 0 && v == 0x0303u &&
+                    host_read(REG_MCU_EXT_IDLE_CTL) == 0x0303u &&
+                    host_read(REG_G74_PM_DOMAIN_STATE) == 0x0303u &&
+                    host_read(REG_G74_PM_STATE) == 0x50001105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x01030301u &&
+                    host_read(REG_G74_PM_LAST_ACCEPT) == 0x00000050u &&
+                    host_read(REG_G74_PM_LAST_ACCEPT_ARG) == 0x00000303u &&
+                    host_read(REG_G74_SEC_STATE) == 0x83013305u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0x00020200u,
+                host_read(REG_G74_PM_STATE),
+                host_read(REG_G74_PM_LAST_ACCEPT_ARG));
+  all &= mcu_cmd(MCU_CMD_PWR_STATUS, 0u, &v, &st) &&
+         report("mcu-svc-pm-oneshot",
+                st == 1 && v == MCU_SVC_ERR_AUTH &&
+                    host_read(REG_G74_PM_STATE) == 0x51051105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x01040401u &&
+                    host_read(REG_G74_PM_LAST_REJECT) == 0x00000551u &&
+                    host_read(REG_G74_PM_LAST_REJECT_ARG) == 0u &&
+                    host_read(REG_G74_PM_LAST_FAULT) == 0x00005105u &&
+                    host_read(REG_G74_PM_DOMAIN_STATE) == 0x0303u &&
+                    host_read(REG_G74_SEC_STATE) == 0x83013305u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0x00020200u,
+                host_read(REG_G74_PM_COUNTERS),
+                host_read(REG_G74_PM_LAST_FAULT));
+  all &= mcu_cmd(MCU_CMD_SVC_AUTH, svc_ao(MCU_SVC_PM, 0x11), &v, &st) &&
+         st == 0 && mcu_cmd(MCU_CMD_PWR_CTL, 0u, &v, &st) && st == 0 &&
+         report("mcu-svc-pm-restore",
+                v == 0 && host_read(REG_MCU_EXT_IDLE_CTL) == 0u &&
+                    host_read(REG_G74_PM_DOMAIN_STATE) == 0u &&
+                    host_read(REG_G74_PM_STATE) == 0x50001105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x02040402u &&
+                    host_read(REG_G74_PM_LAST_ACCEPT_ARG) == 0u &&
+                    host_read(REG_G74_SEC_STATE) == 0x83013305u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0x00020200u,
+                host_read(REG_G74_PM_COUNTERS),
+                host_read(REG_G74_PM_DOMAIN_STATE));
+
+  all &= mcu_cmd(MCU_CMD_SVC_AUTH, svc_ao(MCU_SVC_SEC, 0x33), &v, &st) &&
+         report("mcu-svc-sec-auth",
+                st == 0 &&
+                    host_read(REG_G74_SEC_STATE) == 0x81003307u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0x01020200u &&
+                    host_read(REG_G74_SEC_LAST_AUTH) == 0x01003300u &&
+                    host_read(REG_G74_STATUS) == 0x3Bu,
+                host_read(REG_G74_SEC_STATE), host_read(REG_G74_STATUS));
+  all &= mcu_cmd(MCU_CMD_SVC_BOOT_INFO, 0u, &v, &st) &&
+         report("mcu-svc-sec-auth-info",
+                st == 0 && v == host_read(REG_MCU_EXT_BOOT_INFO) &&
+                    host_read(REG_G74_SEC_STATE) == 0x60003305u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0x01020201u &&
+                    host_read(REG_G74_SEC_LAST_ACCEPT) == 0x00010060u &&
+                    host_read(REG_G74_SEC_LAST_ACCEPT_ARG) == 0u &&
+                    host_read(REG_G74_SEC_DOMAIN_STATE) == svc_sec_dom0 &&
+                    host_read(REG_G74_PM_STATE) == 0x50001105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x02040402u,
+                v, host_read(REG_G74_SEC_LAST_ACCEPT));
+
+  stage_begin();
+  for (uint32_t i = 0; i < 16u; i++)
+    put_word(0x2A00u + 4u * i, 0u);
+  put_word(0x2A00u, 0x12345678u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SVC_AUTH, svc_ao(MCU_SVC_SEC, 0x33), &v, &st) &&
+         st == 0 && mcu_cmd(MCU_CMD_SVC_UPDATE_CHECK, 0x2A00u, &v, &st) &&
+         report("mcu-svc-sec-fail",
+                st == 1 && ((v >> 8) & 0xffu) == MCU_UPD_BAD_MAGIC &&
+                    host_read(REG_G74_SEC_STATE) == 0x61013305u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0x02030301u &&
+                    host_read(REG_G74_SEC_LAST_REJECT) == 0x01010161u &&
+                    host_read(REG_G74_SEC_LAST_REJECT_ARG) == 0x00002A00u &&
+                    host_read(REG_G74_SEC_LAST_FAULT) == 0x01016101u &&
+                    ((host_read(REG_G74_SEC_DOMAIN_STATE) >> 16) & 0xffu) ==
+                        MCU_UPD_BAD_MAGIC &&
+                    (host_read(REG_G74_SEC_DOMAIN_STATE) & 0x00ffffffu) ==
+                        (svc_sec_dom0 & 0x00ffffffu) &&
+                    host_read(REG_G74_PM_STATE) == 0x50001105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x02040402u,
+                v, host_read(REG_G74_SEC_LAST_FAULT));
+
+  all &= mcu_cmd(MCU_CMD_SVC_RELEASE, svc_ao(MCU_SVC_PM, 0x22), &v, &st) &&
+         report("mcu-svc-release-wrong",
+                st == 1 && v == MCU_SVC_ERR_OWNER &&
+                    host_read(REG_G74_PM_STATE) == 0x82041105u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x02050502u &&
+                    host_read(REG_G74_PM_LAST_REJECT) == 0x00000482u &&
+                    host_read(REG_G74_PM_LAST_REJECT_ARG) == 0x00220000u &&
+                    host_read(REG_G74_PM_LAST_FAULT) == 0x00008204u &&
+                    host_read(REG_G74_SEC_STATE) == 0x61013305u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0x02030301u,
+                host_read(REG_G74_PM_STATE),
+                host_read(REG_G74_PM_LAST_REJECT));
+  all &= mcu_cmd(MCU_CMD_SVC_RELEASE, svc_ao(MCU_SVC_PM, 0x11), &v, &st) &&
+         report("mcu-svc-release-pm",
+                st == 0 && v == 0 &&
+                    host_read(REG_G74_PM_STATE) == 0x82000004u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x02050502u &&
+                    (host_read(REG_G74_STATUS) & 0x3u) == 0x02u &&
+                    host_read(REG_G74_SEC_STATE) == 0x61013305u,
+                host_read(REG_G74_PM_STATE), host_read(REG_G74_STATUS));
+  all &= mcu_cmd(MCU_CMD_PWR_CTL, 0x0202u, &v, &st) &&
+         report("mcu-svc-open-legacy",
+                st == 0 && v == 0x0202u &&
+                    host_read(REG_G74_PM_DOMAIN_STATE) == 0x0202u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x02050503u &&
+                    host_read(REG_G74_PM_STATE) == 0x50000004u &&
+                    host_read(REG_G74_SEC_STATE) == 0x61013305u,
+                host_read(REG_G74_PM_DOMAIN_STATE),
+                host_read(REG_G74_PM_COUNTERS));
+  all &= mcu_cmd(MCU_CMD_PWR_CTL, 0u, &v, &st) && st == 0 &&
+         report("mcu-svc-open-restore",
+                v == 0 && host_read(REG_MCU_EXT_IDLE_CTL) == 0u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x02050504u &&
+                    host_read(REG_G74_PM_DOMAIN_STATE) == 0u,
+                host_read(REG_G74_PM_COUNTERS),
+                host_read(REG_G74_PM_DOMAIN_STATE));
+
+  const uint32_t svc_sec_dom1 = host_read(REG_G74_SEC_DOMAIN_STATE);
+  all &= mcu_cmd(MCU_CMD_SVC_CLEAR, svc_ao(MCU_SVC_SEC, 0x33), &v, &st) &&
+         report("mcu-svc-clear-sec",
+                st == 0 && v == 0 &&
+                    host_read(REG_G74_SEC_STATE) == 0x00003301u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0u &&
+                    host_read(REG_G74_SEC_LAST_ACCEPT) == 0u &&
+                    host_read(REG_G74_SEC_LAST_ACCEPT_ARG) == 0u &&
+                    host_read(REG_G74_SEC_LAST_REJECT) == 0u &&
+                    host_read(REG_G74_SEC_LAST_REJECT_ARG) == 0u &&
+                    host_read(REG_G74_SEC_LAST_FAULT) == 0u &&
+                    host_read(REG_G74_SEC_LAST_AUTH) == 0u &&
+                    host_read(REG_G74_SEC_DOMAIN_STATE) == svc_sec_dom1 &&
+                    host_read(REG_G74_PM_STATE) == 0x50000004u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x02050504u &&
+                    host_read(REG_G74_STATUS) == 0x12u,
+                host_read(REG_G74_SEC_STATE), host_read(REG_G74_STATUS));
+  all &= mcu_cmd(MCU_CMD_SVC_CLEAR, svc_ao(MCU_SVC_PM, 0), &v, &st) &&
+         report("mcu-svc-clear-pm",
+                st == 0 && v == 0 &&
+                    host_read(REG_G74_PM_STATE) == 0u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0u &&
+                    host_read(REG_G74_PM_LAST_ACCEPT) == 0u &&
+                    host_read(REG_G74_PM_LAST_REJECT) == 0u &&
+                    host_read(REG_G74_PM_LAST_FAULT) == 0u &&
+                    host_read(REG_G74_PM_LAST_AUTH) == 0u &&
+                    host_read(REG_G74_PM_DOMAIN_STATE) == 0u &&
+                    host_read(REG_G74_SEC_STATE) == 0x00003301u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0u &&
+                    host_read(REG_G74_STATUS) == 0x02u,
+                host_read(REG_G74_PM_STATE), host_read(REG_G74_STATUS));
+
+  all &= mcu_cmd(MCU_CMD_SVC_CLAIM, svc_ao(MCU_SVC_PM, 0x44), &v, &st) &&
+         st == 0 && mcu_cmd(MCU_CMD_SVC_RELEASE, svc_ao(MCU_SVC_SEC, 0x33),
+         &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SVC_CLAIM, svc_ao(MCU_SVC_SEC, 0x55), &v, &st) &&
+         st == 0 &&
+         report("mcu-svc-session-locked",
+                host_read(REG_G74_STATUS) == 0x03u &&
+                    host_read(REG_G74_PM_STATE) == 0x80004401u &&
+                    host_read(REG_G74_SEC_STATE) == 0x80005501u,
+                host_read(REG_G74_STATUS), host_read(REG_G74_SEC_STATE));
+  const bool svc_reboot = mcu_reboot_fw();
+  all &= report("mcu-svc-reset-clear",
+                svc_reboot &&
+                    host_read(REG_G74_CAP) == 0x0008A201u &&
+                    host_read(REG_G74_STATUS) == 0u &&
+                    host_read(REG_G74_PM_STATE) == 0u &&
+                    host_read(REG_G74_PM_COUNTERS) == 0u &&
+                    host_read(REG_G74_SEC_STATE) == 0u &&
+                    host_read(REG_G74_SEC_COUNTERS) == 0u &&
+                    host_read(REG_G74_SEC_LAST_FAULT) == 0u,
+                host_read(REG_G74_STATUS), host_read(REG_G74_PM_STATE));
+  all &= mcu_cmd(MCU_CMD_PWR_STATUS, 0u, &v, &st) &&
+         report("mcu-svc-open-after-reset",
+                st == 0 &&
+                    host_read(REG_G74_PM_COUNTERS) == 0x00000001u &&
+                    host_read(REG_G74_PM_STATE) == 0x51000000u &&
+                    host_read(REG_G74_STATUS) == 0u,
+                v, host_read(REG_G74_PM_COUNTERS));
 
   return all;
 }

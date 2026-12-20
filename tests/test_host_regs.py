@@ -1101,6 +1101,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_MCU_EXT_CP_BUSY_MASK": "MCU_EXT_CP_BUSY_MASK",
             "REG_MCU_EXT_IRQ_NESTED_TOTAL": "MCU_EXT_IRQ_NESTED_TOTAL",
             "REG_MCU_EXT_BOOT_INFO": "MCU_EXT_BOOT_INFO",
+            "REG_G74_BASE": "G74_BASE",
+            "REG_G74_CAP": "G74_CAP",
+            "REG_G74_STATUS": "G74_STATUS",
+            "REG_G74_RESERVED0": "G74_RESERVED0",
+            "REG_G74_RESERVED1": "G74_RESERVED1",
+            "REG_G74_PM_STATE": "G74_PM_STATE",
+            "REG_G74_PM_COUNTERS": "G74_PM_COUNTERS",
+            "REG_G74_PM_LAST_ACCEPT": "G74_PM_LAST_ACCEPT",
+            "REG_G74_PM_LAST_ACCEPT_ARG": "G74_PM_LAST_ACCEPT_ARG",
+            "REG_G74_PM_LAST_REJECT": "G74_PM_LAST_REJECT",
+            "REG_G74_PM_LAST_REJECT_ARG": "G74_PM_LAST_REJECT_ARG",
+            "REG_G74_PM_LAST_FAULT": "G74_PM_LAST_FAULT",
+            "REG_G74_PM_DOMAIN_STATE": "G74_PM_DOMAIN_STATE",
+            "REG_G74_PM_LAST_AUTH": "G74_PM_LAST_AUTH",
+            "REG_G74_PM_RESERVED": "G74_PM_RESERVED",
+            "REG_G74_SEC_STATE": "G74_SEC_STATE",
+            "REG_G74_SEC_COUNTERS": "G74_SEC_COUNTERS",
+            "REG_G74_SEC_LAST_ACCEPT": "G74_SEC_LAST_ACCEPT",
+            "REG_G74_SEC_LAST_ACCEPT_ARG": "G74_SEC_LAST_ACCEPT_ARG",
+            "REG_G74_SEC_LAST_REJECT": "G74_SEC_LAST_REJECT",
+            "REG_G74_SEC_LAST_REJECT_ARG": "G74_SEC_LAST_REJECT_ARG",
+            "REG_G74_SEC_LAST_FAULT": "G74_SEC_LAST_FAULT",
+            "REG_G74_SEC_DOMAIN_STATE": "G74_SEC_DOMAIN_STATE",
+            "REG_G74_SEC_LAST_AUTH": "G74_SEC_LAST_AUTH",
+            "REG_G74_SEC_RESERVED": "G74_SEC_RESERVED",
+            "REG_G74_END": "G74_END",
             "REG_L1_READ_MISSES": "L1_READ_MISSES",
             "REG_L1_WRITE_HITS": "L1_WRITE_HITS",
             "REG_L1_SECTOR_READS": "L1_SECTOR_READS",
@@ -2056,6 +2082,54 @@ class TestHostMmioWindows(unittest.TestCase):
         # 0x2360..0x23bf A5d.2); 0x2420 must stay disjoint from all peers.
         self.assertGreaterEqual(self.regs["L2X_BASE"], 0x2420)
         self.assertLessEqual(self.regs["L2X_END"], 0x2480)
+
+    def test_g74_service_window_disjoint(self):
+        # G7.4 service-split ownership/access-control and isolated evidence
+        # window occupies the assigned disjoint reservation 0x2780..0x27df
+        # (24 32-bit registers: 4 shared + 10 PM + 10 SEC).
+        win = set(self.window("G74_BASE", "G74_END"))
+        self.assertEqual(len(win), 0x60)
+        self.assertEqual(self.regs["G74_BASE"], 0x2780)
+        self.assertEqual(self.regs["G74_CAP"], 0x2780)
+        self.assertEqual(self.regs["G74_STATUS"], 0x2784)
+        self.assertEqual(self.regs["G74_PM_STATE"], 0x2790)
+        self.assertEqual(self.regs["G74_PM_COUNTERS"], 0x2794)
+        self.assertEqual(self.regs["G74_PM_DOMAIN_STATE"], 0x27AC)
+        self.assertEqual(self.regs["G74_SEC_STATE"], 0x27B8)
+        self.assertEqual(self.regs["G74_SEC_COUNTERS"], 0x27BC)
+        self.assertEqual(self.regs["G74_SEC_DOMAIN_STATE"], 0x27D4)
+        self.assertEqual(self.regs["G74_SEC_RESERVED"], 0x27DC)
+        self.assertEqual(self.regs["G74_END"], 0x27E0)
+        self.assertEqual(self.regs["G74_CAP_VALUE"], 0x0008A201)
+        self.assertTrue(all(0x2780 <= a < 0x27E0 for a in win))
+        for name, value in self.regs.items():
+            if name.startswith("G74_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(value, win,
+                             f"{name} overlaps the G74 service window")
+        for lo, hi, owner in (
+            (0x2540, 0x2600, "post-A2H free tail"),
+            (0x2600, 0x2780, "pre-G74 free tail"),
+            (0x27E0, 0x2800, "post-G74 free tail"),
+        ):
+            self.assertFalse(win & set(range(lo, hi)),
+                             f"G74 window overlaps {owner}")
+        # Header host offsets agree with Host.scala.
+        hdr = read(ROOT / "sw/gpu-fw/gpu_mcu.h")
+        hdr_g74 = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"#define\s+(MCU_HOST_G74_\w+)\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+        }
+        self.assertTrue(hdr_g74)
+        for name, value in hdr_g74.items():
+            key = name.replace("MCU_HOST_", "", 1)
+            self.assertIn(key, self.regs, f"{key} missing from Host.scala")
+            self.assertEqual(self.regs[key], value, f"{key} offset mismatch")
+        self.assertEqual(int(re.search(
+            r"#define\s+MCU_G74_CAP_VALUE\s+(0x[0-9a-fA-F]+)u", hdr
+        ).group(1), 16), self.regs["G74_CAP_VALUE"])
 
 
 if __name__ == "__main__":

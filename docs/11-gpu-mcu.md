@@ -80,7 +80,17 @@ protected doorbells, fault and rising external device-IRQ edge), lowest-vector
 delivery arbitration sharing the legacy line master and loud
 reserved/vector/address/busy faults. Its reset state is disabled/masked and
 the legacy single-vector `A2H_*` window is unchanged. See §3.1i/§3.1j,
-§4.17/§4.18 and `docs/cp-abi.md` §9.16/§9.18. The firmware is
+§4.17/§4.18 and `docs/cp-abi.md` §9.16/§9.18. **G7.4 service-split breadth** adds
+two independent logical service channels (power/clock `PM` and update/security
+`SEC`) around the existing firmware service opcode spaces, with MCU mailbox
+front-end ownership locks, one-shot authorization, isolated
+accept/reject/fault/auth counters and domain-state evidence in the new host
+window `G74_*` at `0x2780..0x27df`, plus service-control mailbox opcodes
+`0x80..0x84`. Reset default is open so legacy opcodes/firmware behavior are
+unchanged (the RV32IC firmware image is byte-identical); rejected or
+front-end-handled commands never wake the firmware and cannot mutate the
+service-domain registers (`PWR_CTL` or A2c boot/update metadata) or the other
+service's evidence. See §3.1k/§4.9. The firmware is
 built with the PicoRV32 compact instruction extension
 (`COMPRESSED_ISA=1`, `-march=rv32ic`) and linker relaxation so the full
 SHA-256/A2c/A2d/A2e control plane fits the 16 KiB SRAM image; this is a
@@ -578,6 +588,48 @@ are unchanged. Exact semantics and faults are in §4.18 and
 | `0x271c` | `A2H_MV_RESERVED` | RO | reserved zero |
 | `0x2720` | `A2H_MV_END` | — | end of window |
 
+### 3.1k G7.4 service-split ownership/access and isolated evidence window (`0x2780..0x27df`)
+
+This 24-register window sits in the assigned disjoint tail after the earlier
+MCU windows and is read-only from the host (`HostRegs.G74_*`). It is owned by
+the MCU mailbox front-end together with the existing firmware service opcode
+spaces: `PM` covers power/clock commands `0x50..0x5f` and `SEC` covers
+update/security commands `0x60..0x6f` (opcode aliases `0x10..0x1e` are not
+service-gated). Both services share one 10-word layout starting at `0x2790`
+(PM) and `0x27b8` (SEC). Writes to this window are ignored; state resets with
+`MCU_CTL.reset` (no chip-power-loss persistence). The firmware binary is not
+changed: authorized service commands still execute in the existing firmware
+handlers, while ownership/auth enforcement and rejected/control replies live
+in the MCU front-end.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x2780` | `G74_CAP` | RO | capability `0x0008_A201`: `[7:0]` version 1, `[11:8]` 2 services, `[15:12]` 10 registers/service, `[23:16]` 8 owner bits |
+| `0x2784` | `G74_STATUS` | RO | bit0 PM locked, bit1 SEC locked, bit2 PM auth pending, bit3 SEC auth pending, bit4 PM fault latched, bit5 SEC fault latched |
+| `0x2788` | `G74_RESERVED0` | RO | reserved zero |
+| `0x278c` | `G74_RESERVED1` | RO | reserved zero |
+| `0x2790` | `G74_PM_STATE` | RO | bit0 locked, bit1 auth pending, bit2 fault latched, `[15:8]` owner token, `[23:16]` last error code, `[31:24]` last opcode |
+| `0x2794` | `G74_PM_COUNTERS` | RO | `[7:0]` accepted service calls, `[15:8]` rejected, `[23:16]` faults, `[31:24]` successful auth grants (8-bit wrapping) |
+| `0x2798` | `G74_PM_LAST_ACCEPT` | RO | `[7:0]` last accepted opcode, `[15:8]` status, `[23:16]` service id (0 PM/1 SEC) |
+| `0x279c` | `G74_PM_LAST_ACCEPT_ARG` | RO | full 32-bit argument of the last accepted service command |
+| `0x27a0` | `G74_PM_LAST_REJECT` | RO | `[7:0]` opcode, `[15:8]` error code, `[23:16]` source (0 front-end gate/control, 1 firmware reply), `[31:24]` service id |
+| `0x27a4` | `G74_PM_LAST_REJECT_ARG` | RO | full 32-bit argument of the last rejected command |
+| `0x27a8` | `G74_PM_LAST_FAULT` | RO | `[7:0]` fault code (gate `MCU_SVC_ERR_*` or handler status/update code), `[15:8]` opcode, `[23:16]` service id, `[31:24]` source |
+| `0x27ac` | `G74_PM_DOMAIN_STATE` | RO | live functional `PWR_CTL` domain value |
+| `0x27b0` | `G74_PM_LAST_AUTH` | RO | `[7:0]` last auth result (0 grant, else error), `[15:8]` supplied owner, `[31:24]` service id |
+| `0x27b4` | `G74_PM_RESERVED` | RO | reserved zero |
+| `0x27b8` | `G74_SEC_STATE` | RO | same layout as `G74_PM_STATE` |
+| `0x27bc` | `G74_SEC_COUNTERS` | RO | same layout as `G74_PM_COUNTERS` |
+| `0x27c0` | `G74_SEC_LAST_ACCEPT` | RO | same layout as `G74_PM_LAST_ACCEPT` |
+| `0x27c4` | `G74_SEC_LAST_ACCEPT_ARG` | RO | same layout as `G74_PM_LAST_ACCEPT_ARG` |
+| `0x27c8` | `G74_SEC_LAST_REJECT` | RO | same layout as `G74_PM_LAST_REJECT` |
+| `0x27cc` | `G74_SEC_LAST_REJECT_ARG` | RO | same layout as `G74_PM_LAST_REJECT_ARG` |
+| `0x27d0` | `G74_SEC_LAST_FAULT` | RO | same layout as `G74_PM_LAST_FAULT` |
+| `0x27d4` | `G74_SEC_DOMAIN_STATE` | RO | `[7:0]` active slot version, `[15:8]` rollback floor, `[23:16]` last boot/update status, `[31:24]` active slot |
+| `0x27d8` | `G74_SEC_LAST_AUTH` | RO | same layout as `G74_PM_LAST_AUTH` |
+| `0x27dc` | `G74_SEC_RESERVED` | RO | reserved zero |
+| `0x27e0` | `G74_END` | — | end of window |
+
 ### 3.2 MCU (PicoRV32) address map
 
 | Range | Size | Use |
@@ -804,6 +856,11 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x60` | `SVC_BOOT_INFO` | 0 | boot/version/update word (alias of `BOOT_INFO`) |
 | `0x61` | `SVC_UPDATE_CHECK` | GPU address of a 16-word extended image header | update validation verdict (alias of `UPDATE_CHECK`) |
 | `0x62` | `SVC_BOOT_ROLLBACK` | 0 | explicit rollback to the valid known-good alternate slot; reply boot-info word, status 1 with `NO_ROLLBACK_SLOT` if none |
+| `0x80` | `SVC_CLAIM` | `(service << 24) \| (owner << 16)`, low 16 reserved zero | 0 on claim; status 1 with `MCU_SVC_ERR_ARG`/`LOCKED` on bad service/owner/reserved or already locked |
+| `0x81` | `SVC_AUTH` | `(service << 24) \| (owner << 16)`, low 16 reserved zero | 0 after a one-shot authorization grant; status 1 with `ARG`/`OPEN`/`OWNER` |
+| `0x82` | `SVC_RELEASE` | `(service << 24) \| (owner << 16)`, low 16 reserved zero | 0 on unlock; status 1 with `ARG`/`OPEN`/`OWNER`; unauthenticated service behavior returns to open default |
+| `0x83` | `SVC_QUERY` | `(service << 24) \| (field << 16)`, low 16 reserved zero, field 0..8 | selected isolated service evidence word (state/counters/last accept/reject/fault/domain/auth), status 1 `ARG` on bad selector |
+| `0x84` | `SVC_CLEAR` | `(service << 24) \| (owner << 16)`, low 16 reserved zero | 0 after clearing that service's fault latch/counters/last evidence while preserving its lock/owner/auth state; locked owner must match |
 | `0x70` | `KCMD_RING_CTL` | GPU address of a 4-word control-ring descriptor (base_lo/base_hi/size/tail) | 0, or `KCMD_ERR_RING`/`KCMD_ERR_ADDR` with status 1 |
 | `0x71` | `KCMD_DOORBELL` | new control ring producer tail (16-byte aligned, within head+size) | committed tail, or `KCMD_ERR_RING` with status 1 |
 | `0x72` | `KCMD_CLEAR_FAULT` | 0 | 0; clears the latched control-record fault so the repaired head record is retried |
@@ -1147,11 +1204,11 @@ now programs the CP's per-context framing mode through `CP_CTX_RING_MODE`, so
 a scheduler queue descriptor with the packet flag executes a packet-stream
 ring built in GPU memory; A2c adds the firmware packet producer (§4.12).
 
-### 4.9 A2 service split (functional model)
+### 4.9 A2/G7.4 service split (functional model)
 
 The mailbox service split is structural in firmware, not a security
-boundary: all three service spaces run on the same PicoRV32 MCU with the same
-privilege and SRAM. Scheduler commands are `0x40..0x49`, power/idle and
+boundary: all service spaces run on the same PicoRV32 MCU with the same
+privilege and SRAM. Scheduler commands are `0x40..0x4b`, power/idle and
 mailbox IRQ commands are `0x50..0x52`, and boot/update commands are
 `0x60..0x62` (legacy opcodes remain aliases). Power/idle service writes the
 same functional `PWR_CTL` register the host window uses; the RTL still models
@@ -1160,6 +1217,34 @@ gating. Boot/update service is the A2c SHA-256-verified A/B slot/rollback
 model (§4.7): it rejects bad headers/hashes and downgrades with precise
 evidence, but there is no signature, hardware root of trust, secure-boot ROM
 or live flash update, so no secure-boot strength is claimed.
+
+**G7.4 service-split breadth.** The MCU mailbox front-end wraps the existing
+`PM` (`0x50..0x5f`) and `SEC` (`0x60..0x6f`) firmware service spaces in two
+independent logical service channels with ownership/access state and isolated
+evidence (`G74_*`, §3.1k). Reset state is open (`locked=0`), so existing
+opcodes and firmware behavior are byte-for-byte unaffected. Control commands
+`SVC_CLAIM/AUTH/RELEASE/QUERY/CLEAR` (`0x80..0x84`) are answered by the
+front-end without waking firmware. Once a service is claimed with an 8-bit
+owner token, a service-space command is admitted only after a fresh matching
+one-shot `SVC_AUTH` grant; the grant is consumed on dispatch. Unauthorized or
+front-end-rejected commands synthesize an error reply (status 1, error code
+`MCU_SVC_ERR_*`) and never reach the firmware: they cannot change `PWR_CTL`,
+boot slot metadata or A2c update counters, and they update only the addressed
+service's reject/fault counters and last-reject/fault/argument evidence. An
+admitted command still executes in the existing firmware handler, and its
+reply outcome updates the same service's accept/reject counters and last
+accept/fault evidence (handler failures use the firmware reply status or the
+A2c update status code). The SEC domain word reflects active slot/version,
+monotonic rollback floor and last boot/update status; the PM domain word
+reflects the functional `PWR_CTL`. `SVC_CLEAR` clears one service's fault
+latch/counters/last evidence while preserving lock/owner (requires owner match
+when locked); `MCU_CTL.reset` clears both service sessions and evidence, while
+A2c persistent slot/floor registers remain unchanged. Honest boundary: this is
+a bounded software-enforced ownership/access model on one MCU with one
+single-outstanding mailbox and flat host MMIO, not separate processors or
+hardware protection domains; owner tokens are not cryptographic credentials,
+counters are 8-bit wrapping, and no signature/live flash/power-fail update was
+added.
 
 ### 4.10 A1c kernel command-interface ring (firmware-owned control queue)
 
@@ -1889,6 +1974,17 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   disjoint scheduler/power/boot mailbox opcode split with host evidence
   mirrors at `0x1680..0x16ac`. Queue submission executes real vecadd and
   multi-workgroup compute grids through the CP with exact outputs.
+- G7.4 service-split ownership/access and isolated evidence: PM (power/clock)
+  and SEC (update/security) channels have independent lock/owner, one-shot
+  authorization, 8-bit accept/reject/fault/auth counters, last
+  accept/reject/fault/auth words and domain state in `G74_*`
+  (`0x2780..0x27df`). Rejected commands are answered at the MCU mailbox
+  front-end without waking the firmware, so they cannot mutate `PWR_CTL`,
+  A2c boot/update slots/counters or the other service's evidence; admitted
+  commands execute in the existing firmware handlers and record their reply
+  outcome. A full-RTL differential (`g74_svc_rtl`) matches every reply and
+  all 24 window words to an independent model and exercises a Python
+  `hashlib` update plus pending-slot boot activation.
 - A1c kernel command-interface ring and dedicated engine scheduling:
   four-word ring configuration/control records with owner checks, precise
   faults and recovery, positive enable/disable/doorbell/query/reset/preempt
@@ -2069,6 +2165,15 @@ without touching another context.
   are modeled in RTL registers and GPU memory. There is no autonomous reset
   sequencer in firmware; per-context hang detection lives in the CP (G7.6),
   not in a scheduler-level policy.
+- **G7.4 service split is a bounded single-MCU ownership model.** PM and SEC
+  are independent logical service channels with separate lock/owner/auth and
+  evidence, not separate processors, SRAMs or physical mailboxes; both are
+  front-ended by the same MCU with flat host MMIO and no per-process page or
+  hardware MPU boundary. Owner tokens are functional software-enforced
+  credentials (not secrets/cryptography), counters are 8-bit wrapping, and
+  `MCU_CTL.reset` clears service sessions/evidence (only the A2c slot/floor
+  registers persist). G7.4 adds no signature/public key, hardware root of
+  trust, live flash/NVM update or power-fail atomicity.
 - **Compact instruction extension and stack budget.** The firmware core enables
   PicoRV32 `COMPRESSED_ISA=1` and builds RV32IC (`-march=rv32ic`) with linker
   relaxation (`-mrelax`) and save/restore millicode (`-msave-restore`) so the
@@ -2116,6 +2221,9 @@ without touching another context.
 | `tests/multi_vector_irq.py` | A2h.2 independent Python model extending A2h with eight vectors, ten routed sources, per-vector counters/faults and shared-master arbitration |
 | `tests/test_multi_vector_irq.py` | A2h.2 model unit tests (defaults, validation/faults, routing, gating, arbitration, busy/control and legacy coexistence) |
 | `tests/run_a2h2_mvec_sim.py` | A2h.2 full-RTL differential script: model-checked MMIO reads/device-memory dumps, firmware/A2g EVQ IRQ -> vector writes, negative/fault/control matrix |
+| `tests/service_split_model.py` | G7.4 independent Python model of the PM/SEC service ownership, one-shot auth, isolated counters/last/fault/auth/domain evidence and control-command semantics |
+| `tests/test_service_split.py` | G7.4 Python model unit tests (reset/open default, claim/lock/auth/release, isolation/clear, query/invalid-argument and handler-failure matrix) |
+| `tests/run_g74_svc_sim.py` | G7.4 full-RTL MCU/firmware differential script: model-checked mailbox replies and all 24 G74 registers, authorized power/update integration, Python `hashlib` updates and pending-slot reboot |
 | `hw/src/main/scala/aurora/DmaEngine.scala` | A5d bounded asynchronous COPY/FILL/list DMA engine (independent physical line master in `AuroraTop`, host ring/CQ window, completion records/fences/IRQ/overlap counters) |
 | `tests/run_dma_async_sim.py` | A5d full-RTL host-doorbell DMA test: concurrent compute overlap, byte/memmove/list dumps, completion records, negative matrix, abort/disable/wipe/reset/recovery |
 | `tests/test_dma_async.py` | A5d independent Python model tests for DMA descriptor validation, execution semantics and completion records |
@@ -2150,6 +2258,7 @@ with the serial, memory-capped build flow:
 | A2g directed script RTL (`tests/run_a2g_evq_sim.py` / CTest `a2g_evq_rtl`) | **PASS**: 159,477 cycles / 553.02 s direct; `PASS a2g_evq: cycles=159477 records=14+10+9 enq=16 disc=12 aborts=3 high=8 thr_hits=1 timer_cycles=2000`; bounded 8-entry FIFO host fill/drain order/high-water 5, 8-event firmware kernel-ring reset burst in order (`KCMD_CMDS=8`), 64-byte full-queue firmware backpressure (`HIGH_WATER=8`, faults 0/full rejects 0), host overfill full rejection code 7 `0x00040107` with result 7/status `0x39`/IRQ `0x3` and valid-apply recovery, threshold-4 and timer-2000 completion IRQ coalescing (`EVQ_IRQ_LAST_CYCLES=2000`, `EVQ_STATUS=0xD1`, `HWCQ_STATUS=0xB3`, W1C `0x41`/`0x13`, mask line/MCU bit5), immediate default completion and immediate fault IRQ, wipe/disable/reset abort metadata (`ABORTS=3`, `DISCARDED=12`, `ENQUEUED=16`, clean restart record, diagnostics preserved), opt-in warm-reset config persistence (`EVQ_STATUS=0x141`, post-reset record `0x171`) and default reset-clears after disabling, plus legacy A2d fallback record with HWCQ commits/status 0. |
 | A2h protected queue doorbell + message-signalled interrupt (model tests, full-RTL differential, firmware IRQ -> MSI, fresh default build) | `PYTHONPATH=sw:tests python3 -m unittest tests.test_protected_doorbell tests.test_host_regs`; `python3 tests/run_a2h_protdoor_sim.py --sim build/obj_dir/aurora_sim` / CTest `a2h_protdoor_rtl` | **PASS**: `tests/protected_doorbell.py` model 7 tests + host-register window/disjointness checks PASS (18 tests, 0.163 s). Full-RTL differential **PASS** 137.94 s direct, **32,085 cycles**, `PASS a2h_protdoor_rtl: cycles=32085 checks=98 dumps=4 accepted=6 faults=34 msi_delivered=6`: all 98 register reads and four device-memory dumps match the independent model; arm/config negative matrix, isolated owner/queue/generation/tail faults with valid traffic on other queues, MSI target/data/mask/pending/coalescing/W1C-ack/busy/reserved-control faults, real 4-byte non-line-aligned memory writes with neighboring sentinels intact, and firmware boot + mailbox reply IRQ edge -> MSI write twice with A2b legacy doorbell pending/accepted remaining zero. Fresh default build ABI `L2 266 / GpuMcu 237 / CP 416 / ROP 124 / CU 236` OK, Verilator 483.550 s / 73 modules / 326 C++ files; firmware unchanged 14,703 B SHA-256 `62515a...457417`; Python 684 tests / 5 skipped; CTest row `a2h_protdoor_rtl` PASS 120.85 s; default contracts smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D 410 / L1I 306 / L2 1,064 exact. Detailed evidence in `docs/06-verification.md` §9. |
 | A2h.2 bounded multi-vector message-interrupt table (model tests, full-RTL differential with firmware/A2g EVQ IRQ, negative/fault/control matrix, fresh default build) | `PYTHONPATH=sw:tests python3 -m unittest tests.test_multi_vector_irq tests.test_protected_doorbell tests.test_host_regs tests.test_scope_docs`; `python3 tests/run_a2h2_mvec_sim.py --sim build/obj_dir/aurora_sim` / CTest `a2h2_mvec_rtl` | **PASS**: model 8 new tests + existing A2h/host/scope checks (32 tests, 0.231 s). Full-RTL differential **PASS** 121.64 s direct, **34,115 cycles**, `PASS a2h2_mvec_rtl: cycles=34115 checks=152 dumps=4 mv_total=18 mv_faults=16 legacy_delivered=1`: all 152 register reads and four byte-exact device-memory dumps match `tests/multi_vector_irq.py`; covers defaults, full reserved/invalid-vector/bad-address/high-word/enable-without-address/busy fault matrix, per-queue/fault/external source routing, per-vector pending/W1C ack/delivered/state counters, mask/enable gating, deterministic lowest-vector arbitration, legacy+multi-vector shared-master coexistence, and real firmware boot + A2g HWCQ/EVQ completion IRQ + firmware mailbox reply IRQ edges writing through the external-IRQ route (data change after ack) with legacy A2b doorbell pending/accepted zero. Fresh default build `JOBS=2 scripts/build_sim.sh` ABI `L2 275 / GpuMcu 240 / CP 437 / ROP 125 / CU 238` OK, Verilator 476.262 s / 73 modules / 328 C++ files / 2,499.531 MB alloc; firmware unchanged 14,703 B SHA-256 `62515a...457417` (`.bss` end `0x3d84`, 636-byte stack headroom); Python 732 tests / 5 skipped OK; CTest configured 190 rows / 116 skip entries, targeted `a2h_protdoor_rtl` PASS 124.90 s and `a2h2_mvec_rtl` PASS 153.26 s; default contracts smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D 410 / L1I 306 / L2 1,064 exact. Detailed evidence in `docs/06-verification.md` §9. |
+| G7.4 service-split ownership/access + isolated evidence (model/unit/full-RTL differential, build/regressions) | `PYTHONPATH=sw:tests python3 -m unittest tests.test_service_split tests.test_gpu_mcu tests.test_host_regs`; `python3 tests/run_g74_svc_sim.py --sim build/obj_dir/aurora_sim` / CTest `g74_svc_rtl`; `python3 tests/run_smoke_sim.py --sim build/obj_dir/aurora_sim`; `python3 tests/run_g3_sim.py --sim build/obj_dir/aurora_sim`; `PYTHONPATH=sw python3 -m unittest discover -s tests` | **PASS**: `tests/service_split_model.py` + `tests/test_service_split.py` (5 tests) and host/ABI checks pass; full-RTL differential **PASS** `cycles=115897 actions=35 reads=894 cap=0x0008a201 final_status=0x00000000 accepted=1 rejected=2 rollback_floor=0x75` (7m23.88 s direct / CTest 441.29 s), matching 35 mailbox replies and 894 G74 reads to the independent model across PM/SEC claim/lock/auth/release/query/clear, unauthorized fault isolation (no `PWR_CTL`/A2c slot/counter/domain mutation), handler failure codes, Python `hashlib` update accept/reject and pending-slot 0x75 reboot. Fresh default build block ABI `L2 275 / GpuMcu 240 / CP 437 / ROP 125 / CU 238` OK, Verilator 659.968 s / 73 modules / 328 C++ files; firmware unchanged **14,703 B** SHA-256 `62515a1eece9b4f31e75ac5085efbc8183f9647572063a8e8d1330869c457417`, `.bss` end `0x3d84` / 636-byte stack headroom; Python 731 tests / 5 skipped; CTest JSON 190 rows / 116 skip; default contracts smoke 1,018/6,138/3,066, G3 `g3_dual_mem` 297/`max_pending=2`, L1D/L1I/L2 sources untouched; legacy `a2b_sched_rtl` rerun PASS (`slice_cycles=2713`, graphics `72/72`, `accepted=2/invalid=3/faults=1`). Detailed evidence in `docs/06-verification.md` §9. |
 | A1c engine RTL (`tests/run_a1c_engine_sim.py` / CTest `a1c_engines_rtl`) | **PASS** 50.35 s: real triangle DRAW + vecadd on dedicated graphics/compute engines in both submission orders, cross-engine `WAIT_OTHER`, preempt/reset isolation, wrong-engine `0x55`/reserved `0x56`, legacy shared ring; `both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass |

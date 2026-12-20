@@ -2448,6 +2448,7 @@ stall categories partition the 1,255 active cycles exactly.
 | `tests/test_perf.py` | synthetic analyzer unit tests |
 | `tests/perf/run_perf_sim.py`, `run_perf.sh` | end-to-end vecadd + triangle test |
 | `hw/src/main/scala/aurora/DmaEngine.scala` | bounded asynchronous COPY/FILL/list DMA master, completion records/fences/IRQ/overlap evidence |
+| `tests/run_g74_svc_sim.py`, `tests/service_split_model.py`, `tests/test_service_split.py` | G7.4 PM/SEC service ownership/access and isolated-evidence model, unit tests and full-RTL differential (`G74_*` `0x2780..0x27df`; 24 read-only registers) |
 | `tests/run_a5d2_overlap_sim.py`, `tests/cp/cp_overlap_tb.cpp`, `tests/overlap.py` | A5d.2 full-RTL overlap differential, CP-level overlap bench and independent scheduling/hazard model |
 | `tests/run_l2_sim.py` | L2 on/off differential + hit/miss microbenchmark |
 | `tests/memctl/run.sh`, `tests/run_memctl_sim.py` | G4.2g standalone controller bench + host MMIO/full-RTL opt-in differential |

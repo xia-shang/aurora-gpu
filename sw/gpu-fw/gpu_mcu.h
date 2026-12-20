@@ -254,6 +254,37 @@
 #define MCU_HOST_EXT_IRQ_NESTED_TOTAL 0x1554u
 #define MCU_HOST_EXT_BOOT_INFO      0x1558u
 
+/* G7.4 service-split ownership/access-control and isolated evidence window
+ * (0x2780..0x27df), assigned disjoint tail. Two service groups share the same
+ * layout: PM (power/clock) at +0x10 and SEC (update/security) at +0x38. */
+#define MCU_HOST_G74_BASE           0x2780u
+#define MCU_HOST_G74_CAP            0x2780u
+#define MCU_HOST_G74_STATUS         0x2784u
+#define MCU_HOST_G74_RESERVED0      0x2788u
+#define MCU_HOST_G74_RESERVED1      0x278cu
+#define MCU_HOST_G74_PM_STATE       0x2790u
+#define MCU_HOST_G74_PM_COUNTERS    0x2794u
+#define MCU_HOST_G74_PM_LAST_ACCEPT 0x2798u
+#define MCU_HOST_G74_PM_LAST_ACCEPT_ARG 0x279cu
+#define MCU_HOST_G74_PM_LAST_REJECT 0x27a0u
+#define MCU_HOST_G74_PM_LAST_REJECT_ARG 0x27a4u
+#define MCU_HOST_G74_PM_LAST_FAULT  0x27a8u
+#define MCU_HOST_G74_PM_DOMAIN_STATE 0x27acu
+#define MCU_HOST_G74_PM_LAST_AUTH   0x27b0u
+#define MCU_HOST_G74_PM_RESERVED    0x27b4u
+#define MCU_HOST_G74_SEC_STATE      0x27b8u
+#define MCU_HOST_G74_SEC_COUNTERS   0x27bcu
+#define MCU_HOST_G74_SEC_LAST_ACCEPT 0x27c0u
+#define MCU_HOST_G74_SEC_LAST_ACCEPT_ARG 0x27c4u
+#define MCU_HOST_G74_SEC_LAST_REJECT 0x27c8u
+#define MCU_HOST_G74_SEC_LAST_REJECT_ARG 0x27ccu
+#define MCU_HOST_G74_SEC_LAST_FAULT 0x27d0u
+#define MCU_HOST_G74_SEC_DOMAIN_STATE 0x27d4u
+#define MCU_HOST_G74_SEC_LAST_AUTH  0x27d8u
+#define MCU_HOST_G74_SEC_RESERVED   0x27dcu
+#define MCU_HOST_G74_END            0x27e0u
+#define MCU_G74_CAP_VALUE           0x0008A201u
+
 /* A2 firmware queue scheduler evidence window (0x1680..0x16af). */
 #define MCU_SCHED_BASE              0x1680u
 #define MCU_HOST_SCHED_STATE        0x1680u
@@ -561,6 +592,35 @@
 #define MCU_CMD_SVC_BOOT_INFO    0x60u /* arg = 0; boot/update word */
 #define MCU_CMD_SVC_UPDATE_CHECK 0x61u /* arg = 16-word image header; validate */
 #define MCU_CMD_SVC_BOOT_ROLLBACK 0x62u /* arg = 0; explicit rollback to prior valid slot */
+
+/* G7.4 service-split access control and isolated evidence mailbox space
+ * (0x80..0x84). The MCU mailbox front-end enforces per-service ownership,
+ * one-shot authorization and isolated fault/status evidence around the
+ * existing power/clock (0x50..0x5f) and update/security (0x60..0x6f) service
+ * spaces. Default reset state is open (legacy opcodes behave as before). */
+#define MCU_CMD_SVC_CLAIM       0x80u /* arg = (svc<<24)|(owner<<16); reserve service */
+#define MCU_CMD_SVC_AUTH        0x81u /* arg = (svc<<24)|(owner<<16); one-shot grant */
+#define MCU_CMD_SVC_RELEASE     0x82u /* arg = (svc<<24)|(owner<<16); release lock */
+#define MCU_CMD_SVC_QUERY       0x83u /* arg = (svc<<24)|(field<<16); read evidence */
+#define MCU_CMD_SVC_CLEAR       0x84u /* arg = (svc<<24)|(owner<<16); clear evidence */
+#define MCU_SVC_PM              0u    /* power/clock service channel */
+#define MCU_SVC_SEC             1u    /* update/security service channel */
+#define MCU_SVC_QUERY_STATE     0u
+#define MCU_SVC_QUERY_COUNTERS  1u
+#define MCU_SVC_QUERY_LAST_ACCEPT 2u
+#define MCU_SVC_QUERY_LAST_ACCEPT_ARG 3u
+#define MCU_SVC_QUERY_LAST_REJECT 4u
+#define MCU_SVC_QUERY_LAST_REJECT_ARG 5u
+#define MCU_SVC_QUERY_LAST_FAULT 6u
+#define MCU_SVC_QUERY_DOMAIN    7u
+#define MCU_SVC_QUERY_LAST_AUTH 8u
+#define MCU_SVC_OK              0u
+#define MCU_SVC_ERR_ARG         1u    /* bad service id / owner / reserved field */
+#define MCU_SVC_ERR_LOCKED      2u    /* claim while already locked */
+#define MCU_SVC_ERR_OPEN        3u    /* auth/release while service is open */
+#define MCU_SVC_ERR_OWNER       4u    /* owner token mismatch */
+#define MCU_SVC_ERR_AUTH        5u    /* service command without fresh auth */
+#define MCU_SVC_ERR_OP          6u    /* unknown service/control opcode */
 
 /* A1c kernel command-interface ring service space (0x70..0x7f). */
 #define MCU_CMD_KCMD_RING_CTL    0x70u /* arg = 4-word ring config descriptor */

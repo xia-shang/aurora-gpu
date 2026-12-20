@@ -2602,6 +2602,49 @@ unchanged; unsupported combinations (shared/legacy contexts do not overlap
 while a park is active, one parked graphics command maximum, one shared
 launch stream) are documented honestly rather than silently claimed.
 
+### 9.18 G7.4 service-split ownership/access and isolated evidence window (`0x2780..0x27df`)
+
+The 24-register `G74_*` window occupies the assigned disjoint reservation
+`0x2780..0x27df` (4 shared words, 10 PM words at `0x2790`, 10 SEC words at
+`0x27b8`). It is read-only from the host and implemented inside `GpuMcu.scala`
+(both the register storage and the mailbox front-end gate/control dispatch), so
+it adds no block file, block port, top-level port or firmware image change. It
+is not part of `PERF_CTL.clear`; `MCU_CTL.reset` clears the service sessions
+and evidence, while the A2c persistent boot slot/rollback registers remain
+untouched. Reset state is open (`G74_STATUS=0`), so all legacy power/update
+opcodes and firmware behavior are unchanged.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x2780` | `G74_CAP` | RO | `0x0008_A201`: version 1, 2 services, 10 regs/service, 8 owner bits |
+| `0x2784` | `G74_STATUS` | RO | bit0 PM locked, bit1 SEC locked, bit2 PM auth pending, bit3 SEC auth pending, bit4 PM fault latched, bit5 SEC fault latched |
+| `0x2788`/`0x278c` | `G74_RESERVED0/1` | RO | reserved zero |
+| `0x2790` | `G74_PM_STATE` | RO | bit0 locked, bit1 auth pending, bit2 fault latched, `[15:8]` owner, `[23:16]` last error, `[31:24]` last opcode |
+| `0x2794` | `G74_PM_COUNTERS` | RO | `[7:0]` accepted, `[15:8]` rejected, `[23:16]` faults, `[31:24]` auth grants (8-bit wrapping) |
+| `0x2798`/`0x279c` | `G74_PM_LAST_ACCEPT`/`_ARG` | RO | last accepted service opcode/status/service id and full 32-bit argument |
+| `0x27a0`/`0x27a4` | `G74_PM_LAST_REJECT`/`_ARG` | RO | `[7:0]` opcode, `[15:8]` error, `[23:16]` source (0 front-end, 1 firmware reply), `[31:24]` service id, plus argument |
+| `0x27a8` | `G74_PM_LAST_FAULT` | RO | `[7:0]` code, `[15:8]` opcode, `[23:16]` service id, `[31:24]` source |
+| `0x27ac` | `G74_PM_DOMAIN_STATE` | RO | live functional `PWR_CTL` value |
+| `0x27b0` | `G74_PM_LAST_AUTH` | RO | `[7:0]` last auth result (0 grant, else error), `[15:8]` owner, `[31:24]` service id |
+| `0x27b4` | `G74_PM_RESERVED` | RO | reserved zero |
+| `0x27b8..0x27dc` | `G74_SEC_*` | RO | same PM sequence at `0x27b8` (`STATE`, `COUNTERS`, `LAST_ACCEPT`, `LAST_ACCEPT_ARG`, `LAST_REJECT`, `LAST_REJECT_ARG`, `LAST_FAULT`, `DOMAIN_STATE`, `LAST_AUTH`, `RESERVED`); SEC domain `[7:0]` active version, `[15:8]` floor, `[23:16]` last status, `[31:24]` active slot |
+| `0x27e0` | `G74_END` | — | end of window |
+
+Mailbox control opcodes `0x80` `SVC_CLAIM`, `0x81` `SVC_AUTH`, `0x82`
+`SVC_RELEASE`, `0x83` `SVC_QUERY` and `0x84` `SVC_CLEAR` carry
+`(service << 24) | (owner_or_field << 16)` with low 16 reserved zero. Once
+locked, a PM (`0x50..0x5f`) or SEC (`0x60..0x6f`) service command requires a
+fresh matching one-shot `SVC_AUTH` grant, consumed at dispatch; rejected calls
+return status 1 with `MCU_SVC_ERR_*` from the MCU front-end without waking
+firmware, so they cannot change `PWR_CTL`, A2c boot slots/counters, or the
+other service's evidence. Admitted commands run in the existing firmware
+handlers and record accept/reject from the reply outcome. Boundaries: one MCU
+and flat host MMIO, functional software-enforced tokens (not secrets/MPU),
+8-bit wrapping counters, reset-clears sessions, no signature/live-flash update.
+Evidence: `tests/service_split_model.py`, `tests/test_service_split.py`,
+`tests/run_g74_svc_sim.py` (CTest `g74_svc_rtl`), extended `--mcu-test`
+stages, and `docs/11-gpu-mcu.md` §3.1j/§4.9.
+
 ## 10. Build and verification
 
 ```sh

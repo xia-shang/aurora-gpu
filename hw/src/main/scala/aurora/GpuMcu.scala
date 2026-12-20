@@ -421,6 +421,54 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val a2dPersistRestoreFaults = RegInit(0.U(32.W))
   val a2dPersistLastFault = RegInit(0.U(32.W))
   val a2dQdescSel = RegInit(0.U(4.W))
+  // G7.4 service-split ownership/access control and isolated evidence. The
+  // MCU mailbox front-end gates the existing power/clock (0x50..0x5f) and
+  // update/security (0x60..0x6f) firmware service spaces, and services the
+  // 0x80..0x84 service-control commands itself without waking the firmware.
+  // All state is reset by MCU_CTL.reset (no chip-power-loss persistence).
+  val svcLocked = RegInit(VecInit(Seq.fill(2)(false.B)))
+  val svcOwner = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
+  val svcAuthPending = RegInit(VecInit(Seq.fill(2)(false.B)))
+  val svcFaultLatched = RegInit(VecInit(Seq.fill(2)(false.B)))
+  val svcAccepts = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
+  val svcRejects = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
+  val svcFaults = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
+  val svcAuths = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
+  val svcLastOp = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
+  val svcLastErr = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
+  val svcLastAccept = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
+  val svcLastAcceptArg = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
+  val svcLastReject = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
+  val svcLastRejectArg = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
+  val svcLastFault = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
+  val svcLastAuth = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
+  val svcInFlight = RegInit(false.B)
+  val svcInFlightId = RegInit(0.U(2.W))
+  val svcInFlightOp = RegInit(0.U(8.W))
+  val svcInFlightArg = RegInit(0.U(32.W))
+  def svcStateWord(i: Int): UInt =
+    Cat(svcLastOp(i), svcLastErr(i), svcOwner(i), 0.U(5.W),
+      svcFaultLatched(i), svcAuthPending(i), svcLocked(i))
+  def svcCountersWord(i: Int): UInt =
+    Cat(svcAuths(i), svcFaults(i), svcRejects(i), svcAccepts(i))
+  def svcRecordAccept(i: Int, op: UInt, arg: UInt): Unit = {
+    svcAccepts(i) := svcAccepts(i) + 1.U
+    svcLastAccept(i) := Cat(0.U(8.W), i.U(8.W), 0.U(8.W), op)
+    svcLastAcceptArg(i) := arg
+    svcLastOp(i) := op
+    svcLastErr(i) := 0.U
+  }
+  def svcRecordReject(i: Int, op: UInt, arg: UInt, err: UInt,
+                      source: UInt): Unit = {
+    svcRejects(i) := svcRejects(i) + 1.U
+    svcFaults(i) := svcFaults(i) + 1.U
+    svcFaultLatched(i) := true.B
+    svcLastReject(i) := Cat(i.U(8.W), source, err, op)
+    svcLastRejectArg(i) := arg
+    svcLastFault(i) := Cat(source, i.U(8.W), op, err)
+    svcLastOp(i) := op
+    svcLastErr(i) := err
+  }
   // A2e hardware completion-queue writer/DMA engine. Host-configured active
   // ring plus staging config; firmware submits scheduler events through the
   // MCU-side mirror block at 0x5000. All state clears on MCU_CTL.reset.
@@ -668,6 +716,37 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.host.addr < HostRegs.HWCQ_END.U(16.W)
   val hostEvqSel = io.host.addr >= HostRegs.EVQ_BASE.U(16.W) &&
     io.host.addr < HostRegs.EVQ_END.U(16.W)
+  val hostG74Sel = io.host.addr >= HostRegs.G74_BASE.U(16.W) &&
+    io.host.addr < HostRegs.G74_END.U(16.W)
+  val g74Off = (io.host.addr - HostRegs.G74_BASE.U(16.W))(7, 0)
+  val svcSecActiveSlot = Mux(bootSlotFlags(1)(1), 1.U(8.W), 0.U(8.W))
+  val svcSecActiveVer = Mux(bootSlotFlags(1)(1),
+    bootSlotVer(1)(7, 0), bootSlotVer(0)(7, 0))
+  val svcSecDomain = Cat(svcSecActiveSlot, bootInfo(15, 8),
+    bootRollbackCtr(7, 0), svcSecActiveVer)
+  def g74ReadData(off: UInt): UInt = MuxLookup(off, 0.U(32.W))(Seq(
+    0x00.U(8.W) -> HostRegs.G74_CAP_VALUE.U(32.W),
+    0x04.U(8.W) -> Cat(0.U(26.W), svcFaultLatched(1), svcFaultLatched(0),
+      svcAuthPending(1), svcAuthPending(0), svcLocked(1), svcLocked(0)),
+    0x10.U(8.W) -> svcStateWord(0),
+    0x14.U(8.W) -> svcCountersWord(0),
+    0x18.U(8.W) -> svcLastAccept(0),
+    0x1c.U(8.W) -> svcLastAcceptArg(0),
+    0x20.U(8.W) -> svcLastReject(0),
+    0x24.U(8.W) -> svcLastRejectArg(0),
+    0x28.U(8.W) -> svcLastFault(0),
+    0x2c.U(8.W) -> pwrCtl,
+    0x30.U(8.W) -> svcLastAuth(0),
+    0x38.U(8.W) -> svcStateWord(1),
+    0x3c.U(8.W) -> svcCountersWord(1),
+    0x40.U(8.W) -> svcLastAccept(1),
+    0x44.U(8.W) -> svcLastAcceptArg(1),
+    0x48.U(8.W) -> svcLastReject(1),
+    0x4c.U(8.W) -> svcLastRejectArg(1),
+    0x50.U(8.W) -> svcLastFault(1),
+    0x54.U(8.W) -> svcSecDomain,
+    0x58.U(8.W) -> svcLastAuth(1)
+  ))
   val evqHostWr = io.host.valid && io.host.write && hostEvqSel
   val evqWrOff = (io.host.addr - HostRegs.EVQ_BASE.U(16.W))(7, 0)
   val evqWrData = io.host.wdata
@@ -687,6 +766,65 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     Mux(wakePending, 2.U(4.W), 1.U(4.W)))
   val idleStatus = Cat(0.U(21.W), cpBusyMask, idleState, fwIdle,
     wakePending, fwIdle)
+
+  // G7.4 service-split mailbox front-end decode. The pending command argument
+  // is sampled from mboxInData (host writes MCU_MBOX_IN before
+  // MCU_MBOX_IN_CTL). Open service state (reset default) passes commands to
+  // the existing firmware handlers unchanged; locked state requires a fresh
+  // one-shot SVC_AUTH grant or the command is answered here without waking
+  // the firmware. Service-control commands 0x80..0x84 are answered here.
+  val hostMboxCtlWr = io.host.valid && io.host.write && hostSel &&
+    io.host.addr === HostRegs.MCU_MBOX_IN_CTL.U(16.W) && io.host.wdata(0)
+  val hSvcOp = io.host.wdata(15, 8)
+  val hSvcArg = mboxInData
+  val hIsSvcSpace = (hSvcOp >= 0x50.U && hSvcOp <= 0x5f.U) ||
+    (hSvcOp >= 0x60.U && hSvcOp <= 0x6f.U)
+  val hSvcId = Mux(hSvcOp >= 0x60.U, 1.U(2.W), 0.U(2.W))
+  val hIsSvcCtl = hSvcOp >= 0x80.U && hSvcOp <= 0x84.U
+  val hSvcLocked = Mux(hSvcId === 1.U(2.W), svcLocked(1), svcLocked(0))
+  val hSvcAuthPend = Mux(hSvcId === 1.U(2.W), svcAuthPending(1),
+    svcAuthPending(0))
+  val svcGateReject = hostMboxCtlWr && hIsSvcSpace && hSvcLocked &&
+    !hSvcAuthPend
+  val svcGateAccept = hostMboxCtlWr && hIsSvcSpace &&
+    (!hSvcLocked || hSvcAuthPend)
+  val svcCtlCommand = hostMboxCtlWr && hIsSvcCtl
+  val ctlSvc = hSvcArg(31, 24)
+  val ctlOwner = hSvcArg(23, 16)
+  val ctlResv = hSvcArg(15, 0)
+  val ctlSvcValid = ctlSvc < 2.U(8.W)
+  val ctlArgOk = ctlSvcValid && ctlOwner =/= 0.U(8.W) &&
+    ctlResv === 0.U(16.W)
+  val ctlClearArgOk = ctlSvcValid && ctlResv === 0.U(16.W)
+  val ctlId = Mux(ctlSvc === 1.U(8.W), 1.U(2.W), 0.U(2.W))
+  val ctlLocked = Mux(ctlSvc === 1.U(8.W), svcLocked(1), svcLocked(0))
+  val ctlStoredOwner = Mux(ctlSvc === 1.U(8.W), svcOwner(1), svcOwner(0))
+  val claimErr = Mux(!ctlArgOk, 1.U(8.W),
+    Mux(ctlLocked, 2.U(8.W), 0.U(8.W)))
+  val authErr = Mux(!ctlArgOk, 1.U(8.W),
+    Mux(!ctlLocked, 3.U(8.W),
+      Mux(ctlOwner =/= ctlStoredOwner, 4.U(8.W), 0.U(8.W))))
+  val clearErr = Mux(!ctlClearArgOk, 1.U(8.W),
+    Mux(ctlLocked && ctlOwner =/= ctlStoredOwner, 4.U(8.W), 0.U(8.W)))
+  val qField = ctlOwner
+  val queryErr = Mux(!(ctlClearArgOk && qField <= 8.U(8.W)), 1.U(8.W),
+    0.U(8.W))
+  val qOff = Mux(ctlSvc === 1.U(8.W), 0x38.U(8.W), 0x10.U(8.W)) +
+    Cat(qField(5, 0), 0.U(2.W))
+  val qVal = g74ReadData(qOff)
+  val opClaim = hSvcOp === 0x80.U
+  val opAuth = hSvcOp === 0x81.U
+  val opRelease = hSvcOp === 0x82.U
+  val opQuery = hSvcOp === 0x83.U
+  val ctlErr = Mux(opClaim, claimErr,
+    Mux(opAuth, authErr,
+      Mux(opRelease, authErr,
+        Mux(opQuery, queryErr, clearErr))))
+  val ctlOk = ctlErr === 0.U(8.W)
+  val ctlReplyData = Mux(ctlOk, Mux(opQuery, qVal, 0.U(32.W)),
+    Cat(0.U(24.W), ctlErr))
+  val ctlReplyStatus = Mux(ctlOk, 0.U(8.W), 1.U(8.W))
+  val ctlReplyError = !ctlOk
 
   val hostRdata = WireDefault(0.U(32.W))
   when(hostSel) {
@@ -874,6 +1012,9 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   when(hostEvqSel) {
     hostRdata := evqReadData((io.host.addr - HostRegs.EVQ_BASE.U(16.W))(7, 0))
   }
+  when(hostG74Sel) {
+    hostRdata := g74ReadData(g74Off)
+  }
   io.host.rdata := hostRdata
   io.host.ready := true.B
 
@@ -968,8 +1109,22 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       is(HostRegs.MCU_MBOX_IN.U(16.W)) { mboxInData := io.host.wdata }
       is(HostRegs.MCU_MBOX_IN_CTL.U(16.W)) {
         when(io.host.wdata(0)) {
-          mboxInValid := true.B
-          mboxInOpcode := io.host.wdata(15, 8)
+          when(svcCtlCommand) {
+            mboxOutData := ctlReplyData
+            mboxOutError := ctlReplyError
+            mboxOutStatus := ctlReplyStatus
+            mboxOutValid := true.B
+            irqToHost := true.B
+          }.elsewhen(svcGateReject) {
+            mboxOutData := 5.U(32.W)
+            mboxOutError := true.B
+            mboxOutStatus := 1.U(8.W)
+            mboxOutValid := true.B
+            irqToHost := true.B
+          }.otherwise {
+            mboxInValid := true.B
+            mboxInOpcode := io.host.wdata(15, 8)
+          }
         }
         when(io.host.wdata(1)) { mboxInValid := false.B }
       }
@@ -1040,6 +1195,9 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val fwPersistWipePulse = memValid && isMmio && (core.io.mem_wstrb =/= 0.U) &&
     !core.io.mem_instr && mmioOff === McuMmio.PERSIST_CTL.U(10.W) &&
     core.io.mem_wdata(0)
+  val fwMboxReplyPulse = memValid && isMmio &&
+    (core.io.mem_wstrb =/= 0.U) && !core.io.mem_instr &&
+    mmioOff === McuMmio.MBOX_OUT_SET.U(10.W) && core.io.mem_wdata(0)
   val persistWipePulse = hostPersistWipePulse || fwPersistWipePulse
   val cpSelStatus = io.cpStatus.rings(cpCtxSel)
   val anyCpBusy = io.cpStatus.rings.map(_.busy).reduce(_ || _)
@@ -1509,6 +1667,185 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     persistSchedEnabled := false.B
     persistQuantum := 0.U
     persistWipeCount := persistWipeCount + 1.U
+  }
+
+  // ----------------------------------- G7.4 service split ownership/evidence
+  // Service-control commands are answered at the mailbox front-end without
+  // waking the firmware. Admitted service-space commands are tracked until
+  // the firmware writes MBOX_OUT_SET, then the outcome updates the isolated
+  // per-service counters, last accept/reject/fault and state. Rejected calls
+  // never reach the firmware and therefore never touch the service domain
+  // registers (PWR_CTL / boot slot metadata) or the other service's evidence.
+  when(mcuResetPulse) {
+    for (i <- 0 until 2) {
+      svcLocked(i) := false.B
+      svcOwner(i) := 0.U
+      svcAuthPending(i) := false.B
+      svcFaultLatched(i) := false.B
+      svcAccepts(i) := 0.U
+      svcRejects(i) := 0.U
+      svcFaults(i) := 0.U
+      svcAuths(i) := 0.U
+      svcLastOp(i) := 0.U
+      svcLastErr(i) := 0.U
+      svcLastAccept(i) := 0.U
+      svcLastAcceptArg(i) := 0.U
+      svcLastReject(i) := 0.U
+      svcLastRejectArg(i) := 0.U
+      svcLastFault(i) := 0.U
+      svcLastAuth(i) := 0.U
+    }
+    svcInFlight := false.B
+    svcInFlightId := 0.U
+    svcInFlightOp := 0.U
+    svcInFlightArg := 0.U
+  }.otherwise {
+    when(hostMboxCtlWr) {
+      when(svcCtlCommand) {
+        when(opClaim) {
+          when(ctlOk) {
+            for (i <- 0 until 2) {
+              when(ctlId === i.U(2.W)) {
+                svcLocked(i) := true.B
+                svcOwner(i) := ctlOwner
+                svcAuthPending(i) := false.B
+                svcLastOp(i) := hSvcOp
+                svcLastErr(i) := 0.U
+              }
+            }
+          }.otherwise {
+            when(ctlSvcValid) {
+              for (i <- 0 until 2) {
+                when(ctlId === i.U(2.W)) {
+                  svcRecordReject(i, hSvcOp, hSvcArg, ctlErr, 0.U(8.W))
+                }
+              }
+            }
+          }
+        }.elsewhen(opAuth) {
+          when(ctlOk) {
+            for (i <- 0 until 2) {
+              when(ctlId === i.U(2.W)) {
+                svcAuthPending(i) := true.B
+                svcAuths(i) := svcAuths(i) + 1.U
+                svcLastAuth(i) := Cat(0.U(6.W), ctlId, 0.U(8.W), ctlOwner,
+                  0.U(8.W))
+                svcLastOp(i) := hSvcOp
+                svcLastErr(i) := 0.U
+              }
+            }
+          }.otherwise {
+            when(ctlSvcValid) {
+              for (i <- 0 until 2) {
+                when(ctlId === i.U(2.W)) {
+                  svcLastAuth(i) := Cat(0.U(6.W), ctlId, 0.U(8.W), ctlOwner,
+                    ctlErr)
+                  svcRecordReject(i, hSvcOp, hSvcArg, ctlErr, 0.U(8.W))
+                }
+              }
+            }
+          }
+        }.elsewhen(opRelease) {
+          when(ctlOk) {
+            for (i <- 0 until 2) {
+              when(ctlId === i.U(2.W)) {
+                svcLocked(i) := false.B
+                svcOwner(i) := 0.U
+                svcAuthPending(i) := false.B
+                svcLastOp(i) := hSvcOp
+                svcLastErr(i) := 0.U
+              }
+            }
+          }.otherwise {
+            when(ctlSvcValid) {
+              for (i <- 0 until 2) {
+                when(ctlId === i.U(2.W)) {
+                  svcRecordReject(i, hSvcOp, hSvcArg, ctlErr, 0.U(8.W))
+                }
+              }
+            }
+          }
+        }.elsewhen(opQuery) {
+          when(!ctlOk) {
+            when(ctlSvcValid) {
+              for (i <- 0 until 2) {
+                when(ctlId === i.U(2.W)) {
+                  svcRecordReject(i, hSvcOp, hSvcArg, ctlErr, 0.U(8.W))
+                }
+              }
+            }
+          }
+        }.otherwise {
+          when(ctlOk) {
+            for (i <- 0 until 2) {
+              when(ctlId === i.U(2.W)) {
+                svcFaultLatched(i) := false.B
+                svcAccepts(i) := 0.U
+                svcRejects(i) := 0.U
+                svcFaults(i) := 0.U
+                svcAuths(i) := 0.U
+                svcLastOp(i) := 0.U
+                svcLastErr(i) := 0.U
+                svcLastAccept(i) := 0.U
+                svcLastAcceptArg(i) := 0.U
+                svcLastReject(i) := 0.U
+                svcLastRejectArg(i) := 0.U
+                svcLastFault(i) := 0.U
+                svcLastAuth(i) := 0.U
+              }
+            }
+          }.otherwise {
+            when(ctlSvcValid) {
+              for (i <- 0 until 2) {
+                when(ctlId === i.U(2.W)) {
+                  svcRecordReject(i, hSvcOp, hSvcArg, ctlErr, 0.U(8.W))
+                }
+              }
+            }
+          }
+        }
+      }.elsewhen(svcGateReject) {
+        svcInFlight := false.B
+        for (i <- 0 until 2) {
+          when(hSvcId === i.U(2.W)) {
+            svcRecordReject(i, hSvcOp, hSvcArg, 5.U(8.W), 0.U(8.W))
+          }
+        }
+      }.elsewhen(svcGateAccept) {
+        for (i <- 0 until 2) {
+          when(hSvcId === i.U(2.W)) {
+            when(hSvcLocked && hSvcAuthPend) {
+              svcAuthPending(i) := false.B
+            }
+          }
+        }
+        svcInFlight := true.B
+        svcInFlightId := hSvcId
+        svcInFlightOp := hSvcOp
+        svcInFlightArg := hSvcArg
+      }
+    }
+    when(fwMboxReplyPulse && svcInFlight) {
+      val replyStatus = core.io.mem_wdata(15, 8)
+      val replyErr = core.io.mem_wdata(1)
+      val replyOk = !replyErr && replyStatus === 0.U(8.W)
+      val secCode = Mux(mboxOutData(15, 8) =/= 0.U(8.W), mboxOutData(15, 8),
+        replyStatus)
+      val failCode = Mux(svcInFlightId === 1.U(2.W) &&
+        (svcInFlightOp === 0x61.U || svcInFlightOp === 0x62.U ||
+         svcInFlightOp === 0x1e.U), secCode, replyStatus)
+      svcInFlight := false.B
+      for (i <- 0 until 2) {
+        when(svcInFlightId === i.U(2.W)) {
+          when(replyOk) {
+            svcRecordAccept(i, svcInFlightOp, svcInFlightArg)
+          }.otherwise {
+            svcRecordReject(i, svcInFlightOp, svcInFlightArg, failCode,
+              1.U(8.W))
+          }
+        }
+      }
+    }
   }
 
   // ------------------------------------------ A2b host doorbell latch and tick
