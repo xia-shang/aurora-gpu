@@ -1296,6 +1296,149 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val a2fSelBase = a2fSpillBase(a2fCtxSel)
   val a2fSelSize = a2fSpillSize(a2fCtxSel)
 
+  // A5d.2 runtime physical graphics/compute overlap control, evidence and
+  // bounded same-line write hazard monitor (window 0x2360..0x23bf).
+  val a5d2Enable = RegInit(false.B)
+  val a5d2Rejects = RegInit(0.U(32.W))
+  val a5d2Fault = RegInit(0.U(8.W))
+  val a5d2LastReject = RegInit(0.U(4.W))
+  val a5d2HazardSticky = RegInit(false.B)
+  val a5d2HazardCount = RegInit(0.U(32.W))
+  val a5d2HazardLine = RegInit(0.U(c.addrBits.W))
+  val a5d2ClearPulse = WireDefault(false.B)
+  val A5d2Track = 4
+  val a5d2GfxValid = RegInit(VecInit(Seq.fill(A5d2Track)(false.B)))
+  val a5d2GfxLine = RegInit(VecInit(Seq.fill(A5d2Track)(0.U(c.addrBits.W))))
+  val a5d2CmpValid = RegInit(VecInit(Seq.fill(A5d2Track)(false.B)))
+  val a5d2CmpLine = RegInit(VecInit(Seq.fill(A5d2Track)(0.U(c.addrBits.W))))
+  val a5d2ParkedPrev = RegInit(false.B)
+  val a5d2Parked = cp.io.overlapStats.parked
+  val a5d2Active = a5d2Enable && a5d2Parked
+  def lineOf(v: UInt): UInt = Cat(v(c.addrBits - 1, 6), 0.U(6.W))
+  val a5d2CuWr = WireDefault(false.B)
+  val a5d2CuWrLine = WireDefault(0.U(c.addrBits.W))
+  for (i <- 0 until c.numCU) {
+    when(arb.io.in(i).req.fire && arb.io.in(i).req.bits.write) {
+      a5d2CuWr := true.B
+      a5d2CuWrLine := lineOf(arb.io.in(i).req.bits.addr)
+    }
+  }
+  // CU writes belong to the compute pipeline only while the compute engine
+  // owns the current workgroup launch; otherwise they are graphics VS/FS
+  // shader writes (e.g. fragment-buffer shading during a parked DRAW) and
+  // must not be confused with compute-pipeline writes.
+  val a5d2CuIsCompute = cp.io.overlapStats.computeLaunch
+  val a5d2CmpWr = a5d2CuWr && a5d2CuIsCompute
+  val a5d2CmpWrLine = a5d2CuWrLine
+  val a5d2GfxSlotWr = WireDefault(false.B)
+  val a5d2GfxSlotWrLine = WireDefault(0.U(c.addrBits.W))
+  for (slot <- Seq(cuMasters + 2, cuMasters + 3, cuMasters + 6)) {
+    when(arb.io.in(slot).req.fire && arb.io.in(slot).req.bits.write) {
+      a5d2GfxSlotWr := true.B
+      a5d2GfxSlotWrLine := lineOf(arb.io.in(slot).req.bits.addr)
+    }
+  }
+  val a5d2GfxWr = a5d2GfxSlotWr || (a5d2CuWr && !a5d2CuIsCompute)
+  val a5d2GfxWrLine =
+    Mux(a5d2GfxSlotWr, a5d2GfxSlotWrLine, a5d2CuWrLine)
+  val a5d2CmpHitGfx = a5d2Active && a5d2CmpWr &&
+    VecInit((0 until A5d2Track).map(k =>
+      a5d2GfxValid(k) && a5d2GfxLine(k) === a5d2CmpWrLine)).asUInt.orR
+  val a5d2GfxHitCmp = a5d2Active && a5d2GfxWr &&
+    VecInit((0 until A5d2Track).map(k =>
+      a5d2CmpValid(k) && a5d2CmpLine(k) === a5d2GfxWrLine)).asUInt.orR
+  val a5d2HazardNow = a5d2CmpHitGfx || a5d2GfxHitCmp
+  val a5d2HazardLineNow =
+    Mux(a5d2CmpHitGfx, a5d2CmpWrLine, a5d2GfxWrLine)
+  val a5d2HazardPulse = a5d2HazardNow
+
+  cp.io.overlapEnable := a5d2Enable
+  cp.io.overlapHazard := a5d2HazardPulse
+  cp.io.overlapHazardAddr := a5d2HazardLineNow
+  cp.io.overlapClear := a5d2ClearPulse
+
+  when(a5d2Active) {
+    when(!a5d2ParkedPrev) {
+      for (k <- 0 until A5d2Track) {
+        a5d2GfxValid(k) := false.B
+        a5d2CmpValid(k) := false.B
+      }
+      when(a5d2CmpWr) {
+        a5d2CmpValid(0) := true.B
+        a5d2CmpLine(0) := a5d2CmpWrLine
+      }
+      when(a5d2GfxWr) {
+        a5d2GfxValid(0) := true.B
+        a5d2GfxLine(0) := a5d2GfxWrLine
+      }
+    }.otherwise {
+      when(a5d2CmpWr) {
+        for (k <- (A5d2Track - 1) to 1 by -1) {
+          a5d2CmpValid(k) := a5d2CmpValid(k - 1)
+          a5d2CmpLine(k) := a5d2CmpLine(k - 1)
+        }
+        a5d2CmpValid(0) := true.B
+        a5d2CmpLine(0) := a5d2CmpWrLine
+      }
+      when(a5d2GfxWr) {
+        for (k <- (A5d2Track - 1) to 1 by -1) {
+          a5d2GfxValid(k) := a5d2GfxValid(k - 1)
+          a5d2GfxLine(k) := a5d2GfxLine(k - 1)
+        }
+        a5d2GfxValid(0) := true.B
+        a5d2GfxLine(0) := a5d2GfxWrLine
+      }
+    }
+  }.elsewhen(!a5d2Active) {
+    for (k <- 0 until A5d2Track) {
+      a5d2GfxValid(k) := false.B
+      a5d2CmpValid(k) := false.B
+    }
+  }
+  a5d2ParkedPrev := a5d2Parked
+  when(a5d2HazardNow) {
+    a5d2HazardCount := a5d2HazardCount + 1.U
+    a5d2HazardLine := a5d2HazardLineNow
+    a5d2HazardSticky := true.B
+    a5d2Fault := 0x5f.U
+  }
+  when(a5d2ClearPulse) {
+    a5d2Rejects := 0.U
+    a5d2Fault := 0.U
+    a5d2LastReject := 0.U
+    a5d2HazardSticky := false.B
+    a5d2HazardCount := 0.U
+    a5d2HazardLine := 0.U
+    for (k <- 0 until A5d2Track) {
+      a5d2GfxValid(k) := false.B
+      a5d2CmpValid(k) := false.B
+    }
+  }
+
+  val a5d2Window = io.host.addr >= HostRegs.A5D2_BASE.U(16.W) &&
+    io.host.addr < HostRegs.A5D2_END.U(16.W)
+  val a5d2CtlWrite = io.host.valid && io.host.write &&
+    io.host.addr === HostRegs.A5D2_CTL.U(16.W)
+  val a5d2OtherWr = io.host.valid && io.host.write && a5d2Window &&
+    io.host.addr =/= HostRegs.A5D2_CTL.U(16.W)
+  val a5d2CtlReserved = a5d2CtlWrite && io.host.wdata(31, 2) =/= 0.U
+  val a5d2CpBusy = cp.io.busy || cp.io.overlapStats.parked
+  val a5d2CtlBusy = a5d2CtlWrite && !a5d2CtlReserved && a5d2CpBusy
+  val a5d2RejectNow = a5d2CtlReserved || a5d2CtlBusy || a5d2OtherWr
+  val a5d2RejectDetail = Mux(a5d2CtlReserved, 1.U(4.W),
+    Mux(a5d2CtlBusy, 2.U(4.W), 3.U(4.W)))
+  val a5d2HazardLine64 =
+    Cat(0.U((64 - c.addrBits).W), a5d2HazardLine)
+  val a5d2StatusWord = Cat(0.U(24.W),
+    a5d2Rejects =/= 0.U,
+    cp.io.overlapStats.overlapCycles =/= 0.U,
+    a5d2HazardSticky,
+    cp.io.overlapStats.cmpBusy,
+    cp.io.overlapStats.gfxBusy,
+    cp.io.overlapStats.gfxFixed,
+    cp.io.overlapStats.parked,
+    a5d2Enable)
+
   // Legacy CP reads address context 0; the G7 bank reads the selected context.
   val cp0Status = cp.io.ringStatus(0)
   val cpSelRing = cp.io.rings(cpCtxSel)
@@ -1586,6 +1729,32 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.CP_ENG_SERIAL_CYCLES.U(16.W) -> cp.io.engineStats.serialBlockCycles,
       HostRegs.CP_ENG_GFX_FAULTS.U(16.W) -> cp.io.engineStats.gfxFaults,
       HostRegs.CP_ENG_CMP_FAULTS.U(16.W) -> cp.io.engineStats.cmpFaults,
+      // A5d.2 physical graphics/compute overlap window (0x2360..0x23bf).
+      HostRegs.A5D2_CAP.U(16.W) -> Cat(1.U(8.W), 2.U(8.W), 2.U(8.W), 1.U(8.W)),
+      HostRegs.A5D2_CTL.U(16.W) -> Cat(0.U(31.W), a5d2Enable),
+      HostRegs.A5D2_STATUS.U(16.W) -> a5d2StatusWord,
+      HostRegs.A5D2_REJECTS.U(16.W) -> a5d2Rejects,
+      HostRegs.A5D2_FAULT.U(16.W) -> Cat(0.U(24.W), a5d2Fault),
+      HostRegs.A5D2_LAST_REJECT.U(16.W) ->
+        Cat(0.U(28.W), a5d2LastReject),
+      HostRegs.A5D2_PARKS.U(16.W) -> cp.io.overlapStats.parks,
+      HostRegs.A5D2_PARKED_CYCLES.U(16.W) ->
+        cp.io.overlapStats.parkedCycles,
+      HostRegs.A5D2_GFX_FIXED_CYCLES.U(16.W) ->
+        cp.io.overlapStats.gfxFixedCycles,
+      HostRegs.A5D2_OVERLAP_CYCLES.U(16.W) ->
+        cp.io.overlapStats.overlapCycles,
+      HostRegs.A5D2_BOTH_BUSY_CYCLES.U(16.W) ->
+        cp.io.overlapStats.bothBusyCycles,
+      HostRegs.A5D2_BRAID_RETIRED.U(16.W) ->
+        cp.io.overlapStats.braidRetired,
+      HostRegs.A5D2_HAZARD_COUNT.U(16.W) -> a5d2HazardCount,
+      HostRegs.A5D2_HAZARD_LINE_LO.U(16.W) -> a5d2HazardLine64(31, 0),
+      HostRegs.A5D2_HAZARD_LINE_HI.U(16.W) -> a5d2HazardLine64(63, 32),
+      HostRegs.A5D2_LAST_PARK_CTX.U(16.W) ->
+        Cat(0.U(24.W), cp.io.overlapStats.lastParkCtx),
+      HostRegs.A5D2_LAST_PARK_OPCODE.U(16.W) ->
+        cp.io.overlapStats.lastParkOpcode,
       // A5b/A5c bounded COPY/FILL engine evidence window (0x1e00..0x1e73).
       HostRegs.COPY_STATUS.U(16.W) -> cp.io.copyStats.status,
       HostRegs.COPY_CMDS.U(16.W) -> cp.io.copyStats.cmds,
@@ -2216,6 +2385,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.CP_CTX_ENGINE.U(16.W)) {
         cpEngine(cpCtxSel) := io.host.wdata(1, 0)
       }
+      is(HostRegs.A5D2_CTL.U(16.W)) {
+        when(io.host.wdata(31, 2) === 0.U &&
+             !(cp.io.busy || cp.io.overlapStats.parked)) {
+          a5d2Enable := io.host.wdata(0)
+          when(io.host.wdata(1)) { a5d2ClearPulse := true.B }
+        }
+      }
       is(HostRegs.MMU_ENABLE.U(16.W)) { mmuEnable := io.host.wdata(0) }
       is(HostRegs.MMU_SATP_LO.U(16.W)) { mmuSatpLo := io.host.wdata }
       is(HostRegs.MMU_SATP_HI.U(16.W)) { mmuSatpHi := io.host.wdata }
@@ -2385,6 +2561,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         }
       }
     }
+  }
+  when(a5d2RejectNow) {
+    a5d2Rejects := a5d2Rejects + 1.U
+    a5d2Fault := 0x5f.U
+    a5d2LastReject := a5d2RejectDetail
   }
 
   // One launch source: a host CONTROL.start write, or the MCU's direct-launch
@@ -3515,6 +3696,27 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     r
   }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
+  // Restored merge helper: keep the giant CSR mux below the JVM method-size
+  // limit while routing every block-covered aperture to its own read data.
+  private def hostRdataMux(): UInt = {
+    val r = Mux(dmaInGlobal, dma.io.host.rdata,
+      Mux(mcuSel, mcu.io.host.rdata,
+        Mux(rfInGlobal, rfRdata,
+          Mux(perfInGlobal || perfInCu, perfRdata,
+            Mux(gpuFenceInGlobal, gpuFenceRdata,
+              Mux(sharedL1tInGlobal || sharedL1tPortInGlobal, sharedL1tRdata,
+                Mux(l1InGlobal, l1Rdata,
+                  Mux(sectorInGlobal, sectorRdata,
+                    Mux(l1iInGlobal, l1iRdata,
+                      Mux(memCtlInGlobal, memCtlRdata,
+                        Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
+                          l2CompInGlobal || l2SlicesInGlobal ||
+                          l2SliceExInGlobal || l2QosInGlobal ||
+                          l2PipeInGlobal || l2PolicyInGlobal ||
+                          l2ScrubInGlobal,
+                          l2Rdata, hostRdata)))))))))))
+    r
+  }
   io.host.rdata := Mux(dtiWindowSel, dtiRdata, hostRdataMux())
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for

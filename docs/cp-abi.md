@@ -245,23 +245,127 @@ configuration/doorbell faults use `0x5e`). The default disabled engine emits
 no memory/arbiter traffic and leaves every legacy path and cycle contract
 unchanged.
 
-**A2h hardware-protected queue doorbell and message-signalled interrupt.**
-`ProtectedDoorbell.scala` adds a top-level RTL engine with its own 64-byte-line
-memory master and the disjoint `A2H_*` host window `0x24e0..0x253f` (§9.16).
-The engine owns an eight-slot queue table with write-only owner keys,
-arm-lock/disarm, 4-bit generation rotation, validated ring base/size/engine
-fields and isolated per-queue last-reason/tail state; malformed config and
-owner/queue/generation/tail doorbell mismatches reject loudly with precise
-fault evidence and do not disturb other queues or valid traffic. A single
-validated 32-bit target/data pair delivers a real 4-byte device-memory write
-with sticky pending bits (protected doorbell accepted; fault or rising edge of
-the existing device IRQ line), per-source mask, W1C acknowledge and delivered
-count; reserved bits, invalid/wide addresses and busy target/data/ack writes
-fault. The engine is reset disabled/masked with no legacy traffic and leaves
-the A2b firmware doorbell window and all existing CP/firmware/cycle contracts
-unchanged. Honest boundary: flat host MMIO has no per-process page-permission
-boundary, there is one message vector, and the protected doorbell commits
-queue tail/notification state without executing the referenced ring itself.
+### 9.16 A2h protected queue doorbell and message-interrupt window (`0x24e0..0x253f`)
+
+The 24-register `A2H_*` window occupies the assigned disjoint reservation
+`0x24e0..0x253f` and is served by the top-level `ProtectedDoorbell` engine
+(`ProtectedDoorbell.scala`) with a dedicated line master appended after the
+DMA master. Reset state is disabled, masked (`A2H_MSI_MASK=3`), zero pending
+and zero accepted/delivered; default builds therefore emit no added
+memory/arbiter traffic and keep all legacy cycle contracts. It is not part of
+`PERF_CTL.clear`.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x24e0` | `A2H_CAP` | RO | `0x0007_0801`: version 1, 8 queue slots, owner validation, message interrupt, external IRQ event source |
+| `0x24e4` | `A2H_CTL` | RW/W1P | bit0 doorbell enable, bit1 MSI delivery enable, bit2 W1P clear fault latch/evidence; reserved bits reject `0x68` |
+| `0x24e8` | `A2H_STATUS` | RO | bit0/1 enables, bit2 any armed, bit3 any pending, bit4 pending waiting, bit5 write busy, bit6 fault latched, bit7 unmasked pending IRQ line |
+| `0x24ec` | `A2H_FAULTS` | RO | cumulative faults |
+| `0x24f0` | `A2H_LAST_FAULT` | RO | `[7:0]` code, `[15:8]` source, `[23:16]` qid, `[31:24]` detail/reason |
+| `0x24f4`/`0x24f8` | `A2H_FAULT_ADDR_LO/HI` | RO | fault address evidence |
+| `0x24fc` | `A2H_FAULT_DATA` | RO | offending doorbell/config word |
+| `0x2500` | `A2H_Q_SEL` | RW | selected queue 0..7 |
+| `0x2504` | `A2H_Q_BASE_LO` | RW | selected queue base `[31:0]` (locked while armed) |
+| `0x2508` | `A2H_Q_SIZE` | RW | ring size bytes, power of two 64..65536 (locked while armed) |
+| `0x250c` | `A2H_Q_OWNER` | WO | 8-bit owner key; reads 0; locked while armed |
+| `0x2510` | `A2H_Q_ATTR` | RW | `[1:0]` engine 0/1/2 (3 rejects), `[31:24]` base `[39:32]`, other bits reserved; locked while armed |
+| `0x2514` | `A2H_Q_ARM` | W1P | bit0 arm/configure, bit1 disarm; reserved/mutually exclusive bits reject; reads 0 |
+| `0x2518` | `A2H_Q_STATE` | RO | `[0]` armed, `[1]` tail valid, `[3:2]` engine, `[7:4]` generation, `[15:8]` last doorbell reason, `[31:16]` last accepted tail |
+| `0x251c` | `A2H_DB_RING` | W | `[3:0]` qid, `[7:4]` generation, `[15:8]` owner, `[31:16]` tail bytes; reads 0 |
+| `0x2520` | `A2H_DB_ACCEPTED` | RO | accepted doorbells |
+| `0x2524` | `A2H_MSI_ADDR_LO` | RW | target `[31:0]` (4-byte aligned, nonzero, `< 0x1000_0000`; busy writes reject) |
+| `0x2528` | `A2H_MSI_ADDR_HI` | RW | must be 0; wider targets reject `0x68` detail 2 |
+| `0x252c` | `A2H_MSI_DATA` | RW | 32-bit message word (busy writes reject) |
+| `0x2530` | `A2H_MSI_MASK` | RW | bits `[1:0]` per-source mask (1 = masked), reset 3; reserved bits reject |
+| `0x2534` | `A2H_MSI_PENDING` | RO | sticky pending bits: bit0 doorbell accepted, bit1 fault or rising device-IRQ edge |
+| `0x2538` | `A2H_MSI_ACK` | W1P | bits `[1:0]` acknowledge pending/sent; busy or reserved bits reject; reads 0 |
+| `0x253c` | `A2H_MSI_DELIVERED` | RO | completed message memory writes |
+| `0x2540` | `A2H_END` | — | end of window |
+
+Fault codes: doorbell `0x61` disabled, `0x62` bad queue, `0x63` not armed,
+`0x64` stale generation, `0x65` owner mismatch, `0x66` bad tail (source 0,
+detail = reason 1..6, qid raw 4-bit field, address = target queue base, data =
+raw doorbell word); queue config `0x67`, source 1, detail 1 bad selector,
+2 reserved bits, 3 locked/armed, 4 bad base, 5 bad size, 6 bad engine,
+7 owner zero, 8 bad arm bits, 9 already armed; message config `0x68`, source
+2, qid `0xf`, detail 1 reserved bits, 2 bad address, 3 busy, 4 enable without
+address. Faults set pending bit1, update only the addressed queue's
+last-reason byte (doorbell faults), preserve cumulative faults, and never
+block valid traffic on other queues. A message write is a single 64-byte line
+write with one 4-byte word strobe to the exact validated target address; one
+write is issued per pending/mask/ack episode (new events coalesce until ack),
+and unmasked pending also drives the top-level `io.irq` line as a level view.
+Precise semantics and honest boundaries are in
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1i/§4.17; evidence is the model suite
+`tests/test_protected_doorbell.py` and full-RTL differential
+`tests/run_a2h_protdoor_sim.py` (CTest `a2h_protdoor_rtl`).
+
+### 9.17 A5d.2 physical graphics/compute overlap window (`0x2360..0x23bf`)
+
+The 24-register `A5D2_*` window uses only the assigned disjoint reservation
+after the A5d DMA window (`0x2200..0x22cf`) and before the planned ASTC2
+window (`0x23c0..0x241f`); `tests/test_host_regs.py` checks the disjointness
+and the `sim/main.cpp` constants. Its runtime enable resets clear, so the
+default build and every legacy cycle contract are unchanged. While enabled,
+the graphics queue context (`engine` 0/1) runs `DRAW` on the original
+`DrawEngine`; when that engine reaches the fixed-function raster/early-Z/ROP
+states its command is parked with its ring head/fence unretired, and the CP
+schedules only dedicated compute-class (`engine=2`) contexts on a second
+physical `DrawEngine`. The two engines share the top's single launch/wgDone
+port through a one-outstanding tagged arbiter (strictly in-order per engine,
+round-robin when both request). Compute commands retire and advance their own
+heads/fences while the graphics command remains parked (braided timeline),
+and `sParkFinish` restores/finalizes the parked graphics command with normal
+DRAW fencing and fault evidence. Only one graphics command can be parked at a
+time; shared/legacy contexts are not scheduled during a park, and a parked
+command is outside the per-context hang-watchdog counter until it finalizes
+(use the bounded OB/command timeouts or reset for recovery). Resetting the
+parked graphics context abandons only that park and aborts its engine; the
+active compute context is unaffected.
+
+A bounded same-line write monitor in `AuroraTop` observes committed 64-byte
+line writes from the CU data masters versus the rasterizer/ROP graphics
+masters while a graphics command is parked and overlap is enabled. CU writes
+are attributed to the compute pipeline only when the compute engine owns the
+current CU launch (`overlapStats.computeLaunch`); otherwise (graphics VS/FS
+shader writes during the parked DRAW) they count on the graphics side. It
+keeps the last four written lines per pipeline and, on a same-line write
+collision, raises a one-cycle hazard pulse: the parked graphics context and
+any currently active overlapping compute context latch fault `0x5f` with the
+colliding line address in their fault evidence (`access=2`), both heads are
+preserved, both engines abort and the park clears (a compute command that
+already retired before the collision has advanced its head normally and is
+not retroactively faulted). The monitor is
+bounded: read/write races, more than four distinct lines, DMA traffic and
+cache-line ownership/coherence are not tracked; hosts use disjoint output
+ranges or explicit fences/submission ordering unless they intend the hazard
+path. `A5D2_CTL.bit1` clears counters/hazard/reject evidence while idle.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x2360` | `A5D2_CAP` | RO | `[7:0]` version 1, `[15:8]` physical pipelines 2, `[23:16]` queue contexts 2, `[31:24]` hazard guard 1 = `0x01020201` |
+| `0x2364` | `A5D2_CTL` | RW/W1P | bit0 enable overlap (idle write only); bit1 W1P clear counters/evidence/hazard latch (idle only); bits `[31:2]` reserved reject (`0x5f`) |
+| `0x2368` | `A5D2_STATUS` | RO | bit0 enabled, bit1 graphics DRAW parked, bit2 graphics fixed-function active, bit3 graphics engine busy, bit4 compute engine busy, bit5 hazard latched, bit6 overlap cycles observed, bit7 config reject latched |
+| `0x236c` | `A5D2_REJECTS` | RO | rejected control/read-only writes |
+| `0x2370` | `A5D2_FAULT` | RO | `[7:0]` last overlap fault/reject code (`0x5f`) |
+| `0x2374` | `A5D2_LAST_REJECT` | RO | `[3:0]` reject detail: 1 reserved CTL bits, 2 CTL write while CP busy/parked, 3 write to read-only/reserved A5D2 register |
+| `0x2378` | `A5D2_PARKS` | RO | graphics commands parked |
+| `0x237c` | `A5D2_PARKED_CYCLES` | RO | cycles a graphics command was parked |
+| `0x2380` | `A5D2_GFX_FIXED_CYCLES` | RO | parked cycles in the fixed-function stage |
+| `0x2384` | `A5D2_OVERLAP_CYCLES` | RO | parked fixed-function cycles with the compute engine busy |
+| `0x2388` | `A5D2_BOTH_BUSY_CYCLES` | RO | cycles both physical engines busy (including launch waits) |
+| `0x238c` | `A5D2_BRAID_RETIRED` | RO | compute-class commands retired while a graphics command was parked |
+| `0x2390` | `A5D2_HAZARD_COUNT` | RO | overlapping same-line write hazard events |
+| `0x2394`/`0x2398` | `A5D2_HAZARD_LINE_LO/HI` | RO | colliding 64-byte line address (aligned) |
+| `0x239c` | `A5D2_LAST_PARK_CTX` | RO | last parked graphics context id |
+| `0x23a0` | `A5D2_LAST_PARK_OPCODE` | RO | last parked opcode (`DRAW=2`) |
+| `0x23a4..0x23bc` | reserved | RO | zero |
+| `0x23c0` | `A5D2_END` | — | end of window |
+
+Evidence: CP-level bench `tests/cp/run_overlap.sh`; independent model
+`tests/overlap.py` / `tests/test_overlap.py`; full-RTL differential
+`tests/run_a5d2_overlap_sim.py` (CTest `a5d2_overlap_rtl`); see
+`docs/06-verification.md` §9.
 
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines (A1d is opt-in), two-stage (first-level/second-level) translation,
@@ -329,6 +433,16 @@ Files:
 - `tests/run_dma_async_sim.py` — A5d full-RTL host-doorbell DMA system test
   (`dma_async_rtl`): concurrent compute overlap, byte-exact dumps, completion
   records, negative matrix, abort/disable/wipe/reset/recovery.
+- `tests/cp/cp_overlap_tb.cpp` and `tests/cp/run_overlap.sh` — A5d.2
+  CP-level overlap bench: parked graphics DRAW braided with independent
+  compute commands, overlap counters/fences, injected hazard fault matrix,
+  parked reset isolation and parked rasterizer fault evidence.
+- `tests/overlap.py` and `tests/test_overlap.py` — independent Python
+  scheduler/hazard/control model and unit tests for A5d.2.
+- `tests/run_a5d2_overlap_sim.py` — A5d.2 full-RTL graphics/compute overlap
+  system test (`a5d2_overlap_rtl`): real triangle DRAW + real vecadd
+  DISPATCHes, independent head/fence/byte-exact outputs, overlap counters,
+  same-line write hazard negative and A5D2 control reject matrix.
 - `tests/packet_builder.py` — host-side reference builder for packet headers
   and payloads (used by `tests/run_packet_sim.py`).
 
@@ -1224,6 +1338,9 @@ Fault codes:
 | `0x59` | overlap policy violation: strict COPY mode bit2 overlap, list entry strict overlap, or overlapping destination ranges between list entries (A5c, §5.1) |
 | `0x5a` | CP-VM fault translating a COPY source line (A5b/A5c, §5.1) |
 | `0x5b` | CP-VM fault translating a COPY/FILL destination line (A5b/A5c, §5.1) |
+| `0x5c` | Graphics (rasterizer/ROP/primitive-assembler) CP-VM translation fault (A4a/A1e, §9.12) |
+| `0x5e` | A2f mid-workgroup checkpoint restore fault (bad/truncated spill header or insufficient spill window) |
+| `0x5f` | A5d.2 physical-overlap hazard (compute/fixed-function same-line write collision during a parked graphics command) or unsupported/reserved A5D2 control configuration (§9.17); both offending heads are preserved |
 
 The CP-VM fault codes are separate from CU/AISA faults and from the CU MMU
 `MMU_FAULT` window. Their detailed walker code is latched in the per-context
@@ -1354,8 +1471,14 @@ snapshot.
 - Reset clears the head pointer to 0, `fenceAck` to 0, IRQ status, fault and
   scratch registers. The host should also set `ringTail = 0` (or the intended
   producer position) at reset.
-- Commands execute strictly in ring order. There is no prefetch of the next
-  command and no out-of-order completion.
+- Commands execute strictly in ring order within each context. The default
+  serial mode has no prefetch of the next command and no out-of-order
+  completion. In the opt-in A5d.2 overlap mode (§9.17) two independent queue
+  contexts (a parked graphics DRAW and compute-class commands) can make
+  progress concurrently on separate physical engines; each context still
+  retires its own ring strictly in order and has independent head/fence/IRQ
+  state. The default (all A5D2_CTL clear) remains strictly one command at a
+  time.
 - The CP issues `MEMBAR.GPU`-equivalent ordering by construction: a command
   observes all memory effects of its predecessor because it does not start
   until the predecessor retires. There is no separate cache to flush; the
@@ -1433,6 +1556,22 @@ live hand-over.
   model; `tests/soc/run_soc.sh --ring-multi` rewrites already-fetched ring
   lines (fault repair at `0x40`, final `0x60`/`0x70` commands) and checks that
   the CP observes them without the flush/invalidate sequence.
+- **A5d.2 overlap boundary.** The opt-in `A5D2_CTL.bit0` overlap path only
+  runs dedicated compute-class (`engine=2`) contexts while a graphics `DRAW`
+  is parked; shared/legacy contexts and further graphics commands wait until
+  the park finalizes. One graphics command may be parked at a time, at most
+  one compute-class command is in the CP front-end at a time, and the two
+  engines share the top's single launch/wgDone stream (one outstanding
+  workgroup launch overall; with the default single CU this overlaps compute
+  shading with the graphics fixed-function raster/early-Z/ROP pipeline, not
+  two simultaneous CU workgroups). The bounded hazard monitor checks at most
+  the last four lines written by each pipeline and only write/write
+  collisions during the parked window; use disjoint ranges or explicit
+  fences for ordering, and treat a detected hazard (`0x5f` on both
+  contexts) as a fatal overlap error requiring clear/repair/reset. Parked
+  commands are outside the per-context hang-watchdog counter while parked;
+  `reset` of the parked context aborts only that pipeline. Default serial
+  behavior is unchanged when `A5D2_CTL` is clear.
 - **COPY/FILL bounds (A5b/A5c).** Opcodes 3 and 4 are bounded synchronous
   COPY/FILL commands (§5.1), not a general async DMA engine: arbitrary
   byte-granular addresses/lengths up to 64 KiB, descriptor 32-byte alignment,
@@ -1597,12 +1736,18 @@ and before the G7.4 MCU extension (`0x1520`).
   compute class (dedicated compute 2). Within each class the scheduler picks
   the highest `priority`, with round-robin ties from `lastServed` (priority 3
   can starve lower priorities). When both classes have runnable work a fair
-  command-boundary arbiter alternates classes (one command from each in turn);
-  only one command owns the shared `DrawEngine`/raster/ROP/CU execution path at
-  a time, so execution serializes at that resource while each engine's
-  doorbell/head/fence/IRQ/fault state stays independent. The evidence window
-  §9.9 counts per-class pending/both-pending/serial-block cycles, retired
-  commands, arbitration switches and class faults.
+  command-boundary arbiter alternates classes (one command from each in turn).
+  By default only one command owns the shared `DrawEngine`/raster/ROP/CU
+  execution path at a time, so execution serializes at that resource while
+  each engine's doorbell/head/fence/IRQ/fault state stays independent. With
+  `A5D2_CTL.bit0` enabled (off by default, §9.17), a graphics `DRAW` parks on
+  the graphics engine's fixed-function stages and a dedicated compute context
+  executes on a second physical `DrawEngine`, giving real concurrent/braided
+  progress with independent heads/fences/IRQs; the two engines still share
+  the single CU launch/wgDone port through a bounded arbiter. The evidence
+  window §9.9 counts per-class pending/both-pending/serial-block cycles,
+  retired commands, arbitration switches and class faults; the A5D2 window
+  adds parked/overlap/both-busy/braid/hazard counters.
 - Head, fence ack, IRQ status, fault latch/status, scratch and the GPU
   page-table record are per-context registers, so a context switch never loses
   ring or address-space state; a YIELD only needs the scheduler to choose
@@ -2284,60 +2429,44 @@ The MCU aperture device IOMMU also gains `DeviceIommu.flushAck` and
 protocol's invalidation reaches the device IOTLB and waits for its ack; the
 existing MCU `IOMMU_*` registers and `0x40a4..0x40d4` ABI are unchanged.
 
-### 9.16 A2h protected queue doorbell and message-interrupt window (`0x24e0..0x253f`)
+**A2h hardware-protected queue doorbell and message-signalled interrupt.**
+`ProtectedDoorbell.scala` adds a top-level RTL engine with its own 64-byte-line
+memory master and the disjoint `A2H_*` host window `0x24e0..0x253f` (§9.16).
+The engine owns an eight-slot queue table with write-only owner keys,
+arm-lock/disarm, 4-bit generation rotation, validated ring base/size/engine
+fields and isolated per-queue last-reason/tail state; malformed config and
+owner/queue/generation/tail doorbell mismatches reject loudly with precise
+fault evidence and do not disturb other queues or valid traffic. A single
+validated 32-bit target/data pair delivers a real 4-byte device-memory write
+with sticky pending bits (protected doorbell accepted; fault or rising edge of
+the existing device IRQ line), per-source mask, W1C acknowledge and delivered
+count; reserved bits, invalid/wide addresses and busy target/data/ack writes
+fault. The engine is reset disabled/masked with no legacy traffic and leaves
+the A2b firmware doorbell window and all existing CP/firmware/cycle contracts
+unchanged. Honest boundary: flat host MMIO has no per-process page-permission
+boundary, there is one message vector, and the protected doorbell commits
+queue tail/notification state without executing the referenced ring itself.
 
-The 24-register `A2H_*` window occupies the assigned disjoint reservation
-`0x24e0..0x253f` and is served by the top-level `ProtectedDoorbell` engine
-(`ProtectedDoorbell.scala`) with a dedicated line master appended after the
-DMA master. Reset state is disabled, masked (`A2H_MSI_MASK=3`), zero pending
-and zero accepted/delivered; default builds therefore emit no added
-memory/arbiter traffic and keep all legacy cycle contracts. It is not part of
-`PERF_CTL.clear`.
-
-| Offset | Name | Access | Meaning |
-|---|---|---|---|
-| `0x24e0` | `A2H_CAP` | RO | `0x0007_0801`: version 1, 8 queue slots, owner validation, message interrupt, external IRQ event source |
-| `0x24e4` | `A2H_CTL` | RW/W1P | bit0 doorbell enable, bit1 MSI delivery enable, bit2 W1P clear fault latch/evidence; reserved bits reject `0x68` |
-| `0x24e8` | `A2H_STATUS` | RO | bit0/1 enables, bit2 any armed, bit3 any pending, bit4 pending waiting, bit5 write busy, bit6 fault latched, bit7 unmasked pending IRQ line |
-| `0x24ec` | `A2H_FAULTS` | RO | cumulative faults |
-| `0x24f0` | `A2H_LAST_FAULT` | RO | `[7:0]` code, `[15:8]` source, `[23:16]` qid, `[31:24]` detail/reason |
-| `0x24f4`/`0x24f8` | `A2H_FAULT_ADDR_LO/HI` | RO | fault address evidence |
-| `0x24fc` | `A2H_FAULT_DATA` | RO | offending doorbell/config word |
-| `0x2500` | `A2H_Q_SEL` | RW | selected queue 0..7 |
-| `0x2504` | `A2H_Q_BASE_LO` | RW | selected queue base `[31:0]` (locked while armed) |
-| `0x2508` | `A2H_Q_SIZE` | RW | ring size bytes, power of two 64..65536 (locked while armed) |
-| `0x250c` | `A2H_Q_OWNER` | WO | 8-bit owner key; reads 0; locked while armed |
-| `0x2510` | `A2H_Q_ATTR` | RW | `[1:0]` engine 0/1/2 (3 rejects), `[31:24]` base `[39:32]`, other bits reserved; locked while armed |
-| `0x2514` | `A2H_Q_ARM` | W1P | bit0 arm/configure, bit1 disarm; reserved/mutually exclusive bits reject; reads 0 |
-| `0x2518` | `A2H_Q_STATE` | RO | `[0]` armed, `[1]` tail valid, `[3:2]` engine, `[7:4]` generation, `[15:8]` last doorbell reason, `[31:16]` last accepted tail |
-| `0x251c` | `A2H_DB_RING` | W | `[3:0]` qid, `[7:4]` generation, `[15:8]` owner, `[31:16]` tail bytes; reads 0 |
-| `0x2520` | `A2H_DB_ACCEPTED` | RO | accepted doorbells |
-| `0x2524` | `A2H_MSI_ADDR_LO` | RW | target `[31:0]` (4-byte aligned, nonzero, `< 0x1000_0000`; busy writes reject) |
-| `0x2528` | `A2H_MSI_ADDR_HI` | RW | must be 0; wider targets reject `0x68` detail 2 |
-| `0x252c` | `A2H_MSI_DATA` | RW | 32-bit message word (busy writes reject) |
-| `0x2530` | `A2H_MSI_MASK` | RW | bits `[1:0]` per-source mask (1 = masked), reset 3; reserved bits reject |
-| `0x2534` | `A2H_MSI_PENDING` | RO | sticky pending bits: bit0 doorbell accepted, bit1 fault or rising device-IRQ edge |
-| `0x2538` | `A2H_MSI_ACK` | W1P | bits `[1:0]` acknowledge pending/sent; busy or reserved bits reject; reads 0 |
-| `0x253c` | `A2H_MSI_DELIVERED` | RO | completed message memory writes |
-| `0x2540` | `A2H_END` | — | end of window |
-
-Fault codes: doorbell `0x61` disabled, `0x62` bad queue, `0x63` not armed,
-`0x64` stale generation, `0x65` owner mismatch, `0x66` bad tail (source 0,
-detail = reason 1..6, qid raw 4-bit field, address = target queue base, data =
-raw doorbell word); queue config `0x67`, source 1, detail 1 bad selector,
-2 reserved bits, 3 locked/armed, 4 bad base, 5 bad size, 6 bad engine,
-7 owner zero, 8 bad arm bits, 9 already armed; message config `0x68`, source
-2, qid `0xf`, detail 1 reserved bits, 2 bad address, 3 busy, 4 enable without
-address. Faults set pending bit1, update only the addressed queue's
-last-reason byte (doorbell faults), preserve cumulative faults, and never
-block valid traffic on other queues. A message write is a single 64-byte line
-write with one 4-byte word strobe to the exact validated target address; one
-write is issued per pending/mask/ack episode (new events coalesce until ack),
-and unmasked pending also drives the top-level `io.irq` line as a level view.
-Precise semantics and honest boundaries are in
-[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1i/§4.17; evidence is the model suite
-`tests/test_protected_doorbell.py` and full-RTL differential
-`tests/run_a2h_protdoor_sim.py` (CTest `a2h_protdoor_rtl`).
+**A5d.2 opt-in physical graphics/compute overlap.** Building on the A1c
+engine classes and the A5d independent async master, the CP can elaborate a
+second physical `DrawEngine` instance for compute-class commands. The runtime
+host control bit `A5D2_CTL.bit0` (reset default 0) enables the overlap path:
+a graphics `DRAW` parks once its graphics engine enters the autonomous
+rasterizer/early-Z/ROP stages, leaving the CP free to execute compute-class
+(`CP_CTX_ENGINE=2`) queue commands on the compute engine with independent
+per-context heads, fence acks, IRQs and fault records. The graphics head and
+fence stay at the parked `DRAW` until its engine completes; compute commands
+can retire while it is parked (braided timeline). A bounded top-level
+same-line write monitor compares committed 64-byte-line writes from the CU and
+rasterizer/ROP paths during the parked window; a collision faults both
+overlapping contexts loudly with code `0x5f`, preserves both heads and aborts
+both engines. Reserved control bits and control writes while the CP is busy
+reject with `0x5f` and precise evidence in the disjoint `A5D2_*` window
+`0x2360..0x23bf` (§9.16). With the control bit clear the second engine is held
+idle and the original single-engine serial path and every cycle contract are
+unchanged; unsupported combinations (shared/legacy contexts do not overlap
+while a park is active, one parked graphics command maximum, one shared
+launch stream) are documented honestly rather than silently claimed.
 
 ## 10. Build and verification
 

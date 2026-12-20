@@ -70,6 +70,15 @@ existing RefBackend/RTL draw/ROP path, so the five block files, top ABI and
 module count are unchanged and no new MMIO window is used (the free tail
 `0x22d0..0x22ff` remains unused).
 
+A5d.2 adds runtime-opt-in physical graphics/compute overlap control/hazard
+monitor and the `A5D2_*` window (`0x2360..0x23bf`) to the top and a second
+`DrawEngine`/compute-lane scheduling state to the CP (runtime
+`overlapEnable`/`overlapHazard*`/`overlapClear` inputs and an `overlapStats`
+output bundle with launch-owner attribution). The combined default block flow
+reports `L2 266 / GpuMcu 237 / CP 435 / ROP 124 / CU 236` ports OK; A5d.2's
+branch build measured Verilator 544.438 s (72 modules, 270.895 MB -> 235.984 MB
+/ 324 C++ files), with final incremental blocks `GpuMcu 5.723 s / CP 2.228 s`.
+
 ## 2. Port ABI
 
 ### 2.1 Named block IO

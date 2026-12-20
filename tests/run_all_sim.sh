@@ -285,6 +285,7 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "copy-sg-rtl" "fast" python3 tests/run_copy_sg_sim.py --sim "$SIM"
   run_step "copy-fw-rtl" "fast" python3 tests/run_copy_fw_sim.py --sim "$SIM"
   run_step "dma-async-rtl" "fast" python3 tests/run_dma_async_sim.py --sim "$SIM"
+  run_step "a5d2-overlap-rtl" "fast" python3 tests/run_a5d2_overlap_sim.py --sim "$SIM"
   run_step "a1c-engines-rtl" "fast" python3 tests/run_a1c_engine_sim.py --sim "$SIM"
   run_step "mmu-unit" "fast" python3 tests/mmu/run_mmu.py
   run_step "shared-mmu-unit" "fast" python3 tests/shared_mmu/run_shared_mmu.py

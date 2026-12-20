@@ -547,7 +547,8 @@ build/cycle contract), and reset by `PERF_CTL.clear`:
 | `0x1d7c` | `SECTOR_L2_MASK_MERGES` | RO | L2 MSHR merges that widened the sector mask |
 
 The 16 registers are disjoint from `0x1d00..0x1d27` (scheduler/bank) and
-`0x1e00..0x1e73` (COPY/FILL); A5d adds `0x2200..0x22cf` (async DMA);
+`0x1e00..0x1e73` (COPY/FILL); A5d adds `0x2200..0x22cf` (async DMA); A5d.2
+adds `0x2360..0x23bf` (physical graphics/compute overlap, §3.23);
 `tests/test_host_regs.py` checks both the
 disjointness and the `sim/main.cpp` constants. The bounded external contract
 is: the line ABI stays 64 B (one backing read per fill); the request mask
@@ -1557,6 +1558,26 @@ MSI pending/mask/ack semantics are in [`11-gpu-mcu.md`](11-gpu-mcu.md)
 `tests/test_protected_doorbell.py`; measured register/dump differential and
 cycle evidence is recorded in [`06-verification.md`](06-verification.md) §9.
 
+### 3.24 A5d.2 physical graphics/compute overlap window (`0x2360..0x23bf`)
+
+The 24-register `A5D2_*` window uses the assigned disjoint reservation after
+the A5d DMA window and before the planned ASTC2 slot (`tests/test_host_regs.py`
+checks disjointness). `A5D2_CAP` advertises two physical pipelines/two queue
+contexts and the hazard guard; `A5D2_CTL.bit0` enables the runtime-opt-in
+overlap (reset clear, so default timing is unchanged) and `bit1` clears
+evidence/hazard/rejects while idle. `A5D2_STATUS` exposes enabled/parked/
+graphics-fixed/graphics-busy/compute-busy/hazard/overlap-seen/reject bits;
+`A5D2_REJECTS`/`FAULT`/`LAST_REJECT` record loud host-control rejections
+(reserved bits detail 1, write while busy detail 2, read-only write detail 3);
+`PARKS`/`PARKED_CYCLES`/`GFX_FIXED_CYCLES`/`OVERLAP_CYCLES`/
+`BOTH_BUSY_CYCLES`/`BRAID_RETIRED` measure real parked fixed-function vs
+compute-engine concurrency; `HAZARD_COUNT`/`HAZARD_LINE_LO/HI` and
+`LAST_PARK_CTX`/`OPCODE` provide hazard/queue evidence. Full semantics live in
+[`cp-abi.md`](cp-abi.md) §9.16. Directed full-RTL evidence is
+`a5d2_overlap_rtl` (`tests/run_a5d2_overlap_sim.py`) plus the CP bench
+`tests/cp/run_overlap.sh` and model `tests/test_overlap.py`; measured counters
+are in [`06-verification.md`](06-verification.md) §9.
+
 ## 4. Commands
 
 Build the model (about five minutes; one CU, two warps, MMA off):
@@ -2238,6 +2259,8 @@ stall categories partition the 1,255 active cycles exactly.
 | `tools/perf/aurora-prof` | `aurora-prof` executable |
 | `tests/test_perf.py` | synthetic analyzer unit tests |
 | `tests/perf/run_perf_sim.py`, `run_perf.sh` | end-to-end vecadd + triangle test |
+| `hw/src/main/scala/aurora/DmaEngine.scala` | bounded asynchronous COPY/FILL/list DMA master, completion records/fences/IRQ/overlap evidence |
+| `tests/run_a5d2_overlap_sim.py`, `tests/cp/cp_overlap_tb.cpp`, `tests/overlap.py` | A5d.2 full-RTL overlap differential, CP-level overlap bench and independent scheduling/hazard model |
 | `tests/run_l2_sim.py` | L2 on/off differential + hit/miss microbenchmark |
 | `tests/memctl/run.sh`, `tests/run_memctl_sim.py` | G4.2g standalone controller bench + host MMIO/full-RTL opt-in differential |
 | `tests/programs/l2_bench.s` | 768-line (48 KiB) cold/warm L2 microbenchmark |

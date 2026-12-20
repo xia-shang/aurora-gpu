@@ -1855,6 +1855,21 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A5d.2 opt-in physical graphics/compute overlap full-RTL test: real
+  # triangle DRAW parked on fixed-function + independent compute DISPATCHes
+  # with byte-exact outputs, independent fences/heads, overlap counters,
+  # same-line write hazard negative and host control reject matrix. Skips (77)
+  # when the simulator is absent.
+  add_test(NAME a5d2_overlap_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_a5d2_overlap_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(a5d2_overlap_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1c dedicated graphics/compute queue engines + kernel command interface
   # ring system test (real triangle DRAW on graphics engine, real vecadd
   # DISPATCH on compute engine, both submission orders, cross-engine
