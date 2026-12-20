@@ -1207,6 +1207,17 @@ target_compile_definitions(test_storage_images PRIVATE
 add_dependencies(test_storage_images shader_storage_image_rtl)
 add_test(NAME storage_images COMMAND test_storage_images)
 
+# G7/Vulkan 1.3 copy_commands2: bounded budget/image/3D copy2, blit2, resolve2
+# and copy-compute interop on the host RefBackend (positive + negative rows).
+add_executable(test_copy_commands2 tests/test_copy_commands2.cpp)
+target_include_directories(test_copy_commands2 PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_copy_commands2 PRIVATE vulkan_aurora)
+target_compile_definitions(test_copy_commands2 PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_copy_commands2 shader_storage_image_rtl)
+add_test(NAME copy_commands2_host COMMAND test_copy_commands2 positive)
+add_test(NAME copy_commands2_negative_host COMMAND test_copy_commands2 negative)
+
 add_executable(test_geometry_staging tests/test_geometry_staging.cpp)
 target_include_directories(test_geometry_staging PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -1326,6 +1337,20 @@ add_test(NAME storage_images_rtl
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_storage_images_rtl.sh"
           "$<TARGET_FILE:test_storage_images>" "${AURORA_ROOT}")
 set_tests_properties(storage_images_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# copy_commands2 on the RTL path: copy2 upload/readback around a real RTL
+# storage-image dispatch plus explicit 4x/8x vkCmdResolveImage2 ROP resolve
+# jobs; byte-exact RefBackend/RTL dump.
+add_test(NAME copy_commands2_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_copy_commands2_rtl.py"
+          "$<TARGET_FILE:test_copy_commands2>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/copy_commands2_rtl")
+set_tests_properties(copy_commands2_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

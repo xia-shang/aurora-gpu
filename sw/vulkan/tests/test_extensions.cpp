@@ -53,6 +53,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_shader_integer_dot_product",
     "VK_KHR_timeline_semaphore",
     "VK_KHR_synchronization2",
+    "VK_KHR_copy_commands2",
     "VK_EXT_descriptor_indexing",
     "VK_KHR_buffer_device_address",
     "VK_KHR_cooperative_matrix",
@@ -91,6 +92,8 @@ int main() {
             EXPECT(has_extension(exts, name), name);
         EXPECT(has_extension(exts, "VK_KHR_cooperative_matrix"),
                "cooperative matrix is advertised");
+        EXPECT(has_extension(exts, "VK_KHR_copy_commands2"),
+               "copy_commands2 is advertised");
         EXPECT(has_extension(exts, "VK_EXT_descriptor_indexing"),
                "descriptor indexing is advertised");
         EXPECT(has_extension(exts, "VK_KHR_buffer_device_address"),

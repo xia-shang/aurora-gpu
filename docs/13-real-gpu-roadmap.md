@@ -143,7 +143,7 @@ names the shortcut, the production technique, and the tradeoff.
 | gem5 | Functional interpreter + analytical timing, atomic DMA, fixed adders | Functional → timing → cycle-level calibrated model; timing DMA, MSHRs/queues, cache models, DRAM model; stats and calibration against RTL | The current model can validate semantics, not performance. A calibrated model needs a microbenchmark suite, RTL traces and a maintained error budget |
 | RTL verification | Verilator system tests, a few module benches, Python models | UVM/constrained-random for blocks, formal for MMU/coherence/arbiters, random ISA differential RTL-vs-emulator, functional coverage, assertion-based verification | System tests alone cannot find corner-case bugs in caches/coherence/preemption. UVM/formal is a large but unavoidable investment |
 | Performance | Functional counters and an analyzer | PMU-style counters (issue, stalls, occupancy, sectors, DRAM bytes, queue depth), reproducible workloads, roofline-style analysis with stated assumptions | Counters without workloads are decoration. Never publish a FLOPS/bandwidth number without the workload, configuration and measurement method |
-| Vulkan | Compute + headless graphics subset; 145 CTest entries (86 skip without `aurora_sim`/special L2 build/`DEQP_VK_BIN`); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
+| Vulkan | Compute + headless graphics subset; 148 CTest entries (87 skip without `aurora_sim`/special L2 build/`DEQP_VK_BIN`); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
 | Driver/OS | User-space `libaurora` with mock/simulator backend; no ioctl | User-space driver + kernel shim for contexts/VM/queues/fences; SoC/UMA memory management; no PCIe/DRM for the SoC target | Without a kernel interface there are no real contexts, no isolation, and no multi-process |
 
 ## 3. Technique selection
@@ -2632,6 +2632,26 @@ the reference emulator; `savedWg=3`, measured drain 92 cycles). The granularity
 is explicitly workgroup-boundary: there is no register-file, shared-memory,
 mid-instruction, mid-warp or mid-DRAW save/restore, and an individual
 workgroup that cannot drain is reported by the watchdog, not silently paused.
+**Vulkan 1.3 copy-command breadth (G7/Vulkan 1.3 slice).** The ICD now
+advertises `VK_KHR_copy_commands2` and implements the six Vulkan 1.3 core
+entry points plus KHR aliases (`vkCmdCopyBuffer2`, `vkCmdCopyImage2`,
+`vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer2`, `vkCmdBlitImage2`,
+`vkCmdResolveImage2`, with core `vkCmdCopyImage`/`vkCmdBlitImage`): bounded
+multi-region buffer copy, buffer↔image and image↔image subresource copies
+across mip levels, array layers and 3D z slices with validated/padded
+row/height pitches and full-mip compressed copies, nearest (4-byte RGBA8
+UNORM/SRGB/UINT/SINT) and linear (RGBA8_UNORM Q16.16 clamp-to-edge bilinear)
+blits, and the existing full-image 4×/8×→1× colour resolve through the real
+RTL ROP on SimBackend.  Unsupported aspects/formats/filters/sample counts,
+non-null pNext transform/extension chains, overlaps and bad offsets/strides
+reject loudly at record time with no partial mutation; there is no format
+conversion, 2D↔3D copy mixing, depth/stencil copy/resolve or multisampled
+copy.  The RefBackend/RTL `copy_commands2_rtl` dump is byte-identical over
+2,336 bytes (0 differences) with a real 64-thread storage-image RTL compute
+dispatch (2,025 cycles) and two 4×/8× RTL ROP resolve jobs (921 cycles each);
+negative/host suites are `copy_commands2_negative_host`/`copy_commands2_host`.
+CTest now configures 148 rows / 87 `SKIP_RETURN_CODE` rows.  Limits and exact
+validation are in docs/05 §5.8 and docs/vulkan-rtl-backend §5.10.
 G7.5's first increment (G7.5a) lands the **user-space half of the
 driver/kernel ABI**: opaque contexts with an allocated ASID/VMID, per-context
 GPU virtual-address maps over UMA BOs, context-private BOs, hardware queues

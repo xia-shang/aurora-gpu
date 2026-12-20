@@ -480,6 +480,24 @@ struct VkCommandPool_T {
     std::vector<struct VkCommandBuffer_T*> buffers;
 };
 
+// Bounded image-to-image copy and blit regions captured at record time.
+// They mirror the Vulkan 1.3 copy_commands2 structures without carrying
+// caller-owned pNext chains.
+struct ImageCopyRegion {
+    VkImageSubresourceLayers src_subresource{};
+    VkOffset3D src_offset{};
+    VkImageSubresourceLayers dst_subresource{};
+    VkOffset3D dst_offset{};
+    VkExtent3D extent{};
+};
+
+struct ImageBlitRegion {
+    VkImageSubresourceLayers src_subresource{};
+    VkOffset3D src_offsets[2]{};
+    VkImageSubresourceLayers dst_subresource{};
+    VkOffset3D dst_offsets[2]{};
+};
+
 struct Cmd {
     enum class Kind {
         Dispatch,
@@ -491,6 +509,8 @@ struct Cmd {
         ClearDepthStencilImage,
         CopyImageToBuffer,
         CopyBufferToImage,
+        CopyImage,
+        BlitImage,
         ResolveImage,
         BeginRenderPass,
         EndRenderPass,
@@ -528,6 +548,11 @@ struct Cmd {
     VkClearColorValue clear_color{};
     VkBuffer_T* image_buffer = nullptr;
     std::vector<VkBufferImageCopy> regions;
+    std::vector<ImageCopyRegion> image_copy_regions;
+    std::vector<ImageBlitRegion> blit_regions;
+    VkImage_T* copy_src_image = nullptr;
+    VkImage_T* copy_dst_image = nullptr;
+    VkFilter blit_filter = VK_FILTER_NEAREST;
     VkImage_T* resolve_src = nullptr;
     VkImage_T* resolve_dst = nullptr;
 
@@ -1517,6 +1542,7 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_shader_integer_dot_product", 1},
     {"VK_KHR_timeline_semaphore", 1},
     {"VK_KHR_synchronization2", 1},
+    {"VK_KHR_copy_commands2", 1},
     // Bounded: the count is read from a device buffer at submit time and is
     // clamped against maxDrawIndirectCount (reported as 64).
     {"VK_KHR_draw_indirect_count", 1},
@@ -1929,6 +1955,36 @@ VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
 VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage(
     VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t,
     const VkImageResolve*);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(
+    VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t,
+    const VkImageCopy*);
+VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(
+    VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t,
+    const VkImageBlit*, VkFilter);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer2(
+    VkCommandBuffer, const VkCopyBufferInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage2(
+    VkCommandBuffer, const VkCopyImageInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage2(
+    VkCommandBuffer, const VkCopyBufferToImageInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer2(
+    VkCommandBuffer, const VkCopyImageToBufferInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage2(
+    VkCommandBuffer, const VkBlitImageInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage2(
+    VkCommandBuffer, const VkResolveImageInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer2KHR(
+    VkCommandBuffer, const VkCopyBufferInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage2KHR(
+    VkCommandBuffer, const VkCopyImageInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage2KHR(
+    VkCommandBuffer, const VkCopyBufferToImageInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer2KHR(
+    VkCommandBuffer, const VkCopyImageToBufferInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage2KHR(
+    VkCommandBuffer, const VkBlitImageInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage2KHR(
+    VkCommandBuffer, const VkResolveImageInfo2*);
 }  // extern "C"
 
 const FnEntry kGlobalFns[] = {
@@ -2054,7 +2110,21 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdClearDepthStencilImage),
     AURORA_FN(vkCmdCopyImageToBuffer),
     AURORA_FN(vkCmdCopyBufferToImage),
+    AURORA_FN(vkCmdCopyImage),
+    AURORA_FN(vkCmdBlitImage),
     AURORA_FN(vkCmdResolveImage),
+    AURORA_FN(vkCmdCopyBuffer2),
+    AURORA_FN(vkCmdCopyImage2),
+    AURORA_FN(vkCmdCopyBufferToImage2),
+    AURORA_FN(vkCmdCopyImageToBuffer2),
+    AURORA_FN(vkCmdBlitImage2),
+    AURORA_FN(vkCmdResolveImage2),
+    AURORA_FN(vkCmdCopyBuffer2KHR),
+    AURORA_FN(vkCmdCopyImage2KHR),
+    AURORA_FN(vkCmdCopyBufferToImage2KHR),
+    AURORA_FN(vkCmdCopyImageToBuffer2KHR),
+    AURORA_FN(vkCmdBlitImage2KHR),
+    AURORA_FN(vkCmdResolveImage2KHR),
     AURORA_FN(vkCreateRenderPass2),
     AURORA_FN(vkCmdCopyBuffer),
     AURORA_FN(vkCmdFillBuffer),
@@ -6552,7 +6622,7 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
                          static_cast<uint64_t>(r.bufferImageHeight
                                                    ? r.bufferImageHeight
                                                    : height);
-    const uint64_t image_slice_bytes = mip_pitch * rows;
+    const uint64_t image_slice_bytes = image_mip_slice_size(image, mip);
     const uint32_t depth_count = r.imageExtent.depth;
     const uint32_t z_offset = r.imageOffset.z;
     for (uint32_t layer = 0; layer < layer_count; ++layer) {
@@ -6592,6 +6662,198 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
                         return VK_ERROR_DEVICE_LOST;
                     }
                 }
+            }
+        }
+    }
+    return VK_SUCCESS;
+}
+
+VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
+                                    VkImage_T* dst, const ImageCopyRegion& r,
+                                    std::string* error) {
+    std::string err;
+    uint8_t* sp = image_pixels(device, src, &err);
+    if (!sp) {
+        *error = "image copy source: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    uint8_t* dp = image_pixels(device, dst, &err);
+    if (!dp) {
+        *error = "image copy destination: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    const VkFormat fmt = src->info.format;
+    const bool compressed = is_compressed_image_format(fmt);
+    const uint32_t bpp = format_bytes_per_pixel(fmt);
+    const uint32_t src_mip = r.src_subresource.mipLevel;
+    const uint32_t dst_mip = r.dst_subresource.mipLevel;
+    const uint32_t layers = r.src_subresource.layerCount;
+    if (compressed) {
+        const uint64_t bytes = image_mip_slice_size(src, src_mip);
+        const uint64_t dst_bytes = image_mip_slice_size(dst, dst_mip);
+        if (bytes != dst_bytes) {
+            *error = "image copy: compressed mip sizes differ";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for (uint32_t layer = 0; layer < layers; ++layer) {
+            const uint64_t src_off = image_subresource_offset(
+                src, r.src_subresource.baseArrayLayer + layer, src_mip);
+            const uint64_t dst_off = image_subresource_offset(
+                dst, r.dst_subresource.baseArrayLayer + layer, dst_mip);
+            std::memmove(dp + dst_off, sp + src_off,
+                         static_cast<size_t>(bytes));
+        }
+        return VK_SUCCESS;
+    }
+    const uint64_t src_pitch = image_mip_pitch(src, src_mip);
+    const uint64_t dst_pitch = image_mip_pitch(dst, dst_mip);
+    const uint64_t src_slice = image_mip_slice_size(src, src_mip);
+    const uint64_t dst_slice = image_mip_slice_size(dst, dst_mip);
+    const uint32_t width = r.extent.width;
+    const uint32_t height = r.extent.height;
+    const uint32_t depth = r.extent.depth;
+    const uint64_t row_bytes = static_cast<uint64_t>(width) * bpp;
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        const uint64_t src_base = image_subresource_offset(
+            src, r.src_subresource.baseArrayLayer + layer, src_mip);
+        const uint64_t dst_base = image_subresource_offset(
+            dst, r.dst_subresource.baseArrayLayer + layer, dst_mip);
+        for (uint32_t z = 0; z < depth; ++z) {
+            for (uint32_t y = 0; y < height; ++y) {
+                const uint64_t src_off =
+                    src_base +
+                    static_cast<uint64_t>(r.src_offset.z + z) * src_slice +
+                    static_cast<uint64_t>(r.src_offset.y + y) * src_pitch +
+                    static_cast<uint64_t>(r.src_offset.x) * bpp;
+                const uint64_t dst_off =
+                    dst_base +
+                    static_cast<uint64_t>(r.dst_offset.z + z) * dst_slice +
+                    static_cast<uint64_t>(r.dst_offset.y + y) * dst_pitch +
+                    static_cast<uint64_t>(r.dst_offset.x) * bpp;
+                std::memmove(dp + dst_off, sp + src_off,
+                             static_cast<size_t>(row_bytes));
+            }
+        }
+    }
+    return VK_SUCCESS;
+}
+
+VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
+                                   VkImage_T* dst, const ImageBlitRegion& r,
+                                   VkFilter filter, std::string* error) {
+    std::string err;
+    const uint8_t* sp = image_pixels(device, src, &err);
+    if (!sp) {
+        *error = "blit source: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    uint8_t* dp = image_pixels(device, dst, &err);
+    if (!dp) {
+        *error = "blit destination: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    const uint32_t src_mip = r.src_subresource.mipLevel;
+    const uint32_t dst_mip = r.dst_subresource.mipLevel;
+    const uint64_t src_pitch = image_mip_pitch(src, src_mip);
+    const uint64_t dst_pitch = image_mip_pitch(dst, dst_mip);
+    const uint32_t sx0 = static_cast<uint32_t>(r.src_offsets[0].x);
+    const uint32_t sy0 = static_cast<uint32_t>(r.src_offsets[0].y);
+    const uint32_t sw = static_cast<uint32_t>(r.src_offsets[1].x -
+                                             r.src_offsets[0].x);
+    const uint32_t sh = static_cast<uint32_t>(r.src_offsets[1].y -
+                                             r.src_offsets[0].y);
+    const uint32_t dx0 = static_cast<uint32_t>(r.dst_offsets[0].x);
+    const uint32_t dy0 = static_cast<uint32_t>(r.dst_offsets[0].y);
+    const uint32_t dw = static_cast<uint32_t>(r.dst_offsets[1].x -
+                                             r.dst_offsets[0].x);
+    const uint32_t dh = static_cast<uint32_t>(r.dst_offsets[1].y -
+                                             r.dst_offsets[0].y);
+    const uint32_t layers = r.src_subresource.layerCount;
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        const uint64_t src_base = image_subresource_offset(
+            src, r.src_subresource.baseArrayLayer + layer, src_mip);
+        const uint64_t dst_base = image_subresource_offset(
+            dst, r.dst_subresource.baseArrayLayer + layer, dst_mip);
+        for (uint32_t y = 0; y < dh; ++y) {
+            for (uint32_t x = 0; x < dw; ++x) {
+                uint8_t out[4] = {0, 0, 0, 0};
+                if (filter == VK_FILTER_NEAREST) {
+                    const uint32_t sx =
+                        sx0 + static_cast<uint32_t>(
+                                  (static_cast<uint64_t>(2 * x + 1) * sw) /
+                                  (2ull * dw));
+                    const uint32_t sy =
+                        sy0 + static_cast<uint32_t>(
+                                  (static_cast<uint64_t>(2 * y + 1) * sh) /
+                                  (2ull * dh));
+                    const uint64_t off =
+                        src_base + static_cast<uint64_t>(sy) * src_pitch +
+                        static_cast<uint64_t>(sx) * 4;
+                    std::memcpy(out, sp + off, 4);
+                } else {
+                    // Bounded linear blit for RGBA8_UNORM: Q16.16
+                    // destination-centre sampling with CLAMP_TO_EDGE and
+                    // rounded 32-bit-weighted bilinear filtering.
+                    const int64_t ux_raw =
+                        (static_cast<int64_t>(2 * x + 1) * sw * 32768) / dw -
+                        32768;
+                    const int64_t uy_raw =
+                        (static_cast<int64_t>(2 * y + 1) * sh * 32768) / dh -
+                        32768;
+                    const int64_t max_x =
+                        static_cast<int64_t>(sw - 1) * 65536;
+                    const int64_t max_y =
+                        static_cast<int64_t>(sh - 1) * 65536;
+                    const int64_t ux = std::max<int64_t>(
+                        0, std::min<int64_t>(ux_raw, max_x));
+                    const int64_t uy = std::max<int64_t>(
+                        0, std::min<int64_t>(uy_raw, max_y));
+                    const uint32_t ix0 = static_cast<uint32_t>(ux / 65536);
+                    const uint32_t iy0 = static_cast<uint32_t>(uy / 65536);
+                    const uint32_t ix1 =
+                        std::min<uint32_t>(ix0 + 1, sw - 1);
+                    const uint32_t iy1 =
+                        std::min<uint32_t>(iy0 + 1, sh - 1);
+                    const uint32_t fx = static_cast<uint32_t>(ux - ix0 * 65536);
+                    const uint32_t fy = static_cast<uint32_t>(uy - iy0 * 65536);
+                    const uint64_t w00 =
+                        static_cast<uint64_t>(65536 - fx) * (65536 - fy);
+                    const uint64_t w10 =
+                        static_cast<uint64_t>(fx) * (65536 - fy);
+                    const uint64_t w01 =
+                        static_cast<uint64_t>(65536 - fx) * fy;
+                    const uint64_t w11 = static_cast<uint64_t>(fx) * fy;
+                    const uint8_t* p00 = sp + src_base +
+                                         static_cast<uint64_t>(sy0 + iy0) *
+                                             src_pitch +
+                                         static_cast<uint64_t>(sx0 + ix0) * 4;
+                    const uint8_t* p10 = sp + src_base +
+                                         static_cast<uint64_t>(sy0 + iy0) *
+                                             src_pitch +
+                                         static_cast<uint64_t>(sx0 + ix1) * 4;
+                    const uint8_t* p01 = sp + src_base +
+                                         static_cast<uint64_t>(sy0 + iy1) *
+                                             src_pitch +
+                                         static_cast<uint64_t>(sx0 + ix0) * 4;
+                    const uint8_t* p11 = sp + src_base +
+                                         static_cast<uint64_t>(sy0 + iy1) *
+                                             src_pitch +
+                                         static_cast<uint64_t>(sx0 + ix1) * 4;
+                    for (int c = 0; c < 4; ++c) {
+                        const uint64_t sum =
+                            static_cast<uint64_t>(p00[c]) * w00 +
+                            static_cast<uint64_t>(p10[c]) * w10 +
+                            static_cast<uint64_t>(p01[c]) * w01 +
+                            static_cast<uint64_t>(p11[c]) * w11;
+                        out[c] = static_cast<uint8_t>(
+                            (sum + (1ull << 31)) >> 32);
+                    }
+                }
+                const uint64_t dst_off =
+                    dst_base +
+                    static_cast<uint64_t>(dy0 + y) * dst_pitch +
+                    static_cast<uint64_t>(dx0 + x) * 4;
+                std::memcpy(dp + dst_off, out, 4);
             }
         }
     }
@@ -7867,6 +8129,50 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 break;
             }
+            case Cmd::Kind::CopyImage: {
+                if (cond_skip) break;
+                const uint64_t start = gpu_start();
+                VkImage_T* src = c.copy_src_image;
+                VkImage_T* dst = c.copy_dst_image;
+                if (!src || !dst || !is_obj(&src->h, ObjType::Image) ||
+                    !is_obj(&dst->h, ObjType::Image)) {
+                    *error = "copy image: invalid source/destination image";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                for (const ImageCopyRegion& r : c.image_copy_regions) {
+                    VkResult rv =
+                        execute_copy_image_region2(device, src, dst, r, error);
+                    if (rv != VK_SUCCESS) return rv;
+                }
+                gpu_event("CopyImage", start,
+                          aurora::trace::Args().num(
+                              "regions",
+                              static_cast<int64_t>(c.image_copy_regions.size())));
+                break;
+            }
+            case Cmd::Kind::BlitImage: {
+                if (cond_skip) break;
+                const uint64_t start = gpu_start();
+                VkImage_T* src = c.copy_src_image;
+                VkImage_T* dst = c.copy_dst_image;
+                if (!src || !dst || !is_obj(&src->h, ObjType::Image) ||
+                    !is_obj(&dst->h, ObjType::Image)) {
+                    *error = "blit image: invalid source/destination image";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                for (const ImageBlitRegion& r : c.blit_regions) {
+                    VkResult rv = execute_blit_image_region(
+                        device, src, dst, r, c.blit_filter, error);
+                    if (rv != VK_SUCCESS) return rv;
+                }
+                gpu_event("BlitImage", start,
+                          aurora::trace::Args()
+                              .num("regions",
+                                   static_cast<int64_t>(c.blit_regions.size()))
+                              .num("filter", static_cast<int64_t>(
+                                                 c.blit_filter)));
+                break;
+            }
             case Cmd::Kind::ResolveImage: {
                 if (cond_skip) break;
                 VkImage_T* src = c.resolve_src;
@@ -7877,7 +8183,18 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                              "image";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                VkResult r = execute_resolve_color(device, src, dst, error);
+                VkResult r;
+                if (device->backend->rtl_graphics()) {
+                    // Explicit resolve runs the same RTL ROP resolve phase as
+                    // the render-pass resolve attachment (exact per-format
+                    // average), not the host implementation.
+                    std::vector<VkImage_T*> srcs{src};
+                    std::vector<VkImage_T*> dsts{dst};
+                    r = execute_rtl_resolve_color_job(
+                        device, srcs, dsts, image_sample_count(src), error);
+                } else {
+                    r = execute_resolve_color(device, src, dst, error);
+                }
                 if (r != VK_SUCCESS) return r;
                 break;
             }
@@ -13855,6 +14172,904 @@ bool prepare_indirect_draw(VkCommandBuffer_T* cb, const char* what, Cmd* c) {
     c->vertex_buffers = cb->vertex_buffers;
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Copy / blit / resolve command validation (Vulkan 1.0 + copy_commands2)
+// ---------------------------------------------------------------------------
+
+bool checked_add_u64(uint64_t a, uint64_t b, uint64_t* out) {
+    if (b > std::numeric_limits<uint64_t>::max() - a) return false;
+    *out = a + b;
+    return true;
+}
+
+bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t* out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    *out = a * b;
+    return true;
+}
+
+// A non-null pNext chain on a copy command or region would request a copy
+// transform or another unadvertised extension structure.  Only the identity
+// path (no pNext) is implemented, so any chain is rejected loudly instead of
+// being ignored.
+bool validate_copy_pnext(const void* pnext, const char* what) {
+    if (!pnext) return true;
+    ICD_ERROR("%s: non-null pNext chains are not supported (copy transform "
+              "and extension pNext structures must be NULL)", what);
+    return false;
+}
+
+bool validate_copy_struct_type(VkStructureType actual,
+                               VkStructureType expected, const char* what,
+                               uint32_t index) {
+    if (actual == expected) return true;
+    ICD_ERROR("%s: region %u has sType %d, expected %d", what, index,
+              static_cast<int>(actual), static_cast<int>(expected));
+    return false;
+}
+
+// Linear-image formats have a single plane; the depth-attachment formats
+// (D32_SFLOAT, D24_UNORM_S8_UINT, D32_SFLOAT_S8_UINT) use the depth aspect
+// and every other format (including the scalar R8/R16/D16 sampled formats)
+// uses the colour aspect.  D24S8/D32S8 have no transfer usage.
+bool image_copy_aspect_valid(const VkImage_T* image, VkImageAspectFlags aspect) {
+    if (is_depth_image_format(image->info.format))
+        return aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
+    return aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+struct ImageRectSpan {
+    uint32_t mip = 0;
+    uint32_t layer0 = 0;
+    uint32_t layer1 = 0;
+    int64_t z0 = 0;
+    int64_t z1 = 0;
+    int64_t x0 = 0;
+    int64_t y0 = 0;
+    int64_t x1 = 0;
+    int64_t y1 = 0;
+};
+
+bool spans_overlap(const ImageRectSpan& a, const ImageRectSpan& b) {
+    return a.mip == b.mip && a.layer0 < b.layer1 && b.layer0 < a.layer1 &&
+           a.z0 < b.z1 && b.z0 < a.z1 && a.x0 < b.x1 && b.x0 < a.x1 &&
+           a.y0 < b.y1 && b.y0 < a.y1;
+}
+
+bool buffer_ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
+    return a0 < b1 && b0 < a1;
+}
+
+bool image_copy_side_valid(const VkImage_T* image,
+                           const VkImageSubresourceLayers& sub,
+                           const VkOffset3D& offset,
+                           const VkExtent3D& extent, const char* what,
+                           uint32_t index, const char* side,
+                           ImageRectSpan* span) {
+    const uint32_t mips = image->info.mipLevels ? image->info.mipLevels : 1;
+    const uint32_t layers = image_array_layers(image);
+    const uint32_t mip = sub.mipLevel;
+    const bool volume = image->info.imageType == VK_IMAGE_TYPE_3D;
+    if (!image_copy_aspect_valid(image, sub.aspectMask)) {
+        ICD_ERROR("%s: region %u %s aspect 0x%x is not valid for format %d "
+                  "(single-plane image; depth images use DEPTH, others COLOR)",
+                  what, index, side, static_cast<unsigned>(sub.aspectMask),
+                  static_cast<int>(image->info.format));
+        return false;
+    }
+    if (mip >= mips) {
+        ICD_ERROR("%s: region %u %s mip %u is outside 0..%u", what, index,
+                  side, mip, mips - 1);
+        return false;
+    }
+    if (sub.layerCount == 0) {
+        ICD_ERROR("%s: region %u %s layerCount is 0", what, index, side);
+        return false;
+    }
+    if (offset.x < 0 || offset.y < 0 || offset.z < 0) {
+        ICD_ERROR("%s: region %u %s negative image offset (%d,%d,%d)", what,
+                  index, side, offset.x, offset.y, offset.z);
+        return false;
+    }
+    if (extent.width == 0 || extent.height == 0 || extent.depth == 0) {
+        ICD_ERROR("%s: region %u %s has a zero image extent", what, index,
+                  side);
+        return false;
+    }
+    const uint32_t mip_w = image_mip_width(image, mip);
+    const uint32_t mip_h = image_mip_height(image, mip);
+    const uint32_t mip_d = image_mip_depth(image, mip);
+    if (volume) {
+        if (sub.baseArrayLayer != 0 || sub.layerCount != 1) {
+            ICD_ERROR("%s: region %u %s 3D images require baseArrayLayer=0 "
+                      "and layerCount=1", what, index, side);
+            return false;
+        }
+        if (static_cast<uint64_t>(offset.z) + extent.depth > mip_d) {
+            ICD_ERROR("%s: region %u %s z range %d..%llu is outside mip %u "
+                      "depth %u", what, index, side, offset.z,
+                      static_cast<unsigned long long>(
+                          static_cast<uint64_t>(offset.z) + extent.depth),
+                      mip, mip_d);
+            return false;
+        }
+    } else {
+        if (offset.z != 0 || extent.depth != 1) {
+            ICD_ERROR("%s: region %u %s 2D images require imageOffset.z=0 and "
+                      "imageExtent.depth=1", what, index, side);
+            return false;
+        }
+        if (sub.baseArrayLayer >= layers ||
+            sub.layerCount > layers - sub.baseArrayLayer) {
+            ICD_ERROR("%s: region %u %s layer range %u+%u is outside %u "
+                      "layer(s)", what, index, side, sub.baseArrayLayer,
+                      sub.layerCount, layers);
+            return false;
+        }
+    }
+    if (static_cast<uint64_t>(offset.x) + extent.width > mip_w ||
+        static_cast<uint64_t>(offset.y) + extent.height > mip_h) {
+        ICD_ERROR("%s: region %u %s extent %ux%u at (%d,%d) is outside mip %u "
+                  "(%ux%u)", what, index, side, extent.width, extent.height,
+                  offset.x, offset.y, mip, mip_w, mip_h);
+        return false;
+    }
+    if (is_compressed_image_format(image->info.format)) {
+        if (offset.x != 0 || offset.y != 0 || extent.width != mip_w ||
+            extent.height != mip_h ||
+            (volume && (offset.z != 0 || extent.depth != mip_d))) {
+            ICD_ERROR("%s: region %u %s compressed copies must cover the full "
+                      "mip level at zero offsets", what, index, side);
+            return false;
+        }
+    }
+    span->mip = mip;
+    if (volume) {
+        span->layer0 = 0;
+        span->layer1 = 1;
+        span->z0 = offset.z;
+        span->z1 = static_cast<int64_t>(offset.z) + extent.depth;
+    } else {
+        span->layer0 = sub.baseArrayLayer;
+        span->layer1 = sub.baseArrayLayer + sub.layerCount;
+        span->z0 = 0;
+        span->z1 = 1;
+    }
+    span->x0 = offset.x;
+    span->y0 = offset.y;
+    span->x1 = static_cast<int64_t>(offset.x) + extent.width;
+    span->y1 = static_cast<int64_t>(offset.y) + extent.height;
+    return true;
+}
+
+bool record_buffer_copy(VkCommandBuffer_T* cb, VkBuffer_T* src, VkBuffer_T* dst,
+                        const std::vector<VkBufferCopy>& regions,
+                        const char* what) {
+    if (!src || !dst || !is_obj(&src->h, ObjType::Buffer) ||
+        !is_obj(&dst->h, ObjType::Buffer)) {
+        ICD_ERROR("%s: invalid source or destination buffer", what);
+        return false;
+    }
+    if (!src->bound || !dst->bound) {
+        ICD_ERROR("%s: source or destination buffer is not bound to memory",
+                  what);
+        return false;
+    }
+    if (!(src->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+        !(dst->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+        ICD_ERROR("%s: source needs TRANSFER_SRC and destination needs "
+                  "TRANSFER_DST usage", what);
+        return false;
+    }
+    for (uint32_t i = 0; i < regions.size(); ++i) {
+        const VkBufferCopy& r = regions[i];
+        if (!buffer_range_ok(src, r.srcOffset, r.size) ||
+            !buffer_range_ok(dst, r.dstOffset, r.size)) {
+            ICD_ERROR("%s: region %u [%llu,+%llu) -> [%llu,+%llu) is out of "
+                      "bounds (src %llu, dst %llu bytes)", what, i,
+                      static_cast<unsigned long long>(r.srcOffset),
+                      static_cast<unsigned long long>(r.size),
+                      static_cast<unsigned long long>(r.dstOffset),
+                      static_cast<unsigned long long>(r.size),
+                      static_cast<unsigned long long>(src->size),
+                      static_cast<unsigned long long>(dst->size));
+            return false;
+        }
+    }
+    // Destination ranges may not overlap each other; a same-buffer copy may
+    // not have any source range overlap a destination range.
+    for (uint32_t i = 0; i < regions.size(); ++i) {
+        if (regions[i].size == 0) continue;
+        for (uint32_t j = i + 1; j < regions.size(); ++j) {
+            if (regions[j].size == 0) continue;
+            if (buffer_ranges_overlap(regions[i].dstOffset,
+                                      regions[i].dstOffset + regions[i].size,
+                                      regions[j].dstOffset,
+                                      regions[j].dstOffset + regions[j].size)) {
+                ICD_ERROR("%s: destination regions %u and %u overlap in the "
+                          "destination buffer", what, i, j);
+                return false;
+            }
+            if (src == dst &&
+                buffer_ranges_overlap(regions[i].srcOffset,
+                                      regions[i].srcOffset + regions[i].size,
+                                      regions[j].srcOffset,
+                                      regions[j].srcOffset +
+                                          regions[j].size)) {
+                ICD_ERROR("%s: source regions %u and %u overlap in a "
+                          "same-buffer copy", what, i, j);
+                return false;
+            }
+        }
+        if (src == dst) {
+            for (uint32_t j = 0; j < regions.size(); ++j) {
+                if (regions[j].size == 0) continue;
+                if (buffer_ranges_overlap(regions[i].srcOffset,
+                                          regions[i].srcOffset +
+                                              regions[i].size,
+                                          regions[j].dstOffset,
+                                          regions[j].dstOffset +
+                                              regions[j].size)) {
+                    ICD_ERROR("%s: source region %u overlaps destination "
+                              "region %u in the same buffer", what, i, j);
+                    return false;
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0; i < regions.size(); ++i) {
+        const VkBufferCopy& r = regions[i];
+        if (r.size == 0) continue;
+        Cmd c;
+        c.kind = Cmd::Kind::CopyBuffer;
+        c.src = src;
+        c.dst = dst;
+        c.src_offset = r.srcOffset;
+        c.dst_offset = r.dstOffset;
+        c.size = r.size;
+        cb->cmds.push_back(std::move(c));
+    }
+    return true;
+}
+
+bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
+                              VkBuffer_T* buffer, VkImageLayout layout,
+                              bool image_to_buffer,
+                              const std::vector<VkBufferImageCopy>& regions,
+                              const char* what) {
+    if (!image || !is_obj(&image->h, ObjType::Image) || !image->bound ||
+        !buffer || !is_obj(&buffer->h, ObjType::Buffer) || !buffer->bound) {
+        ICD_ERROR("%s: invalid or unbound image/buffer", what);
+        return false;
+    }
+    if (!(buffer->usage & (image_to_buffer ? VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                                           : VK_BUFFER_USAGE_TRANSFER_SRC_BIT))) {
+        ICD_ERROR("%s: buffer was not created with %s", what,
+                  image_to_buffer ? "VK_BUFFER_USAGE_TRANSFER_DST_BIT"
+                                  : "VK_BUFFER_USAGE_TRANSFER_SRC_BIT");
+        return false;
+    }
+    if (image_sample_count(image) != 1) {
+        ICD_ERROR("%s: multisampled images cannot be copied directly; use a "
+                  "resolve", what);
+        return false;
+    }
+    const VkImageLayout want_layout =
+        image_to_buffer ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                        : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    if (layout != want_layout && layout != VK_IMAGE_LAYOUT_GENERAL) {
+        ICD_ERROR("%s: image layout %d must be %s or GENERAL", what,
+                  static_cast<int>(layout),
+                  image_to_buffer ? "TRANSFER_SRC_OPTIMAL"
+                                  : "TRANSFER_DST_OPTIMAL");
+        return false;
+    }
+    const VkImageUsageFlags want_usage =
+        image_to_buffer ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                        : VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!(image->info.usage & want_usage)) {
+        ICD_ERROR("%s: image was not created with %s", what,
+                  image_to_buffer ? "VK_IMAGE_USAGE_TRANSFER_SRC_BIT"
+                                  : "VK_IMAGE_USAGE_TRANSFER_DST_BIT");
+        return false;
+    }
+    if (regions.empty()) {
+        ICD_ERROR("%s: null or empty region list", what);
+        return false;
+    }
+    const VkFormat fmt = image->info.format;
+    const uint32_t mips = image->info.mipLevels ? image->info.mipLevels : 1;
+    const uint32_t layers = image_array_layers(image);
+    const bool volume = image->info.imageType == VK_IMAGE_TYPE_3D;
+    const bool compressed = is_compressed_image_format(fmt);
+    const uint32_t bpp = format_bytes_per_pixel(fmt);
+    const uint32_t block_bytes =
+        compressed ? compressed_block_bytes(fmt) : bpp;
+    struct BufferImageSpan {
+        ImageRectSpan image;
+        uint64_t b0 = 0;
+        uint64_t b1 = 0;
+    };
+    std::vector<BufferImageSpan> spans;
+    spans.reserve(regions.size());
+    for (uint32_t i = 0; i < regions.size(); ++i) {
+        const VkBufferImageCopy& r = regions[i];
+        const uint32_t mip = r.imageSubresource.mipLevel;
+        if (!image_copy_aspect_valid(image, r.imageSubresource.aspectMask)) {
+            ICD_ERROR("%s: region %u aspect 0x%x is not valid for format %d "
+                      "(single-plane image; depth images use DEPTH, others "
+                      "COLOR)", what, i,
+                      static_cast<unsigned>(r.imageSubresource.aspectMask),
+                      static_cast<int>(fmt));
+            return false;
+        }
+        if (mip >= mips) {
+            ICD_ERROR("%s: region %u mip %u is outside 0..%u", what, i, mip,
+                      mips - 1);
+            return false;
+        }
+        if (r.imageSubresource.layerCount == 0) {
+            ICD_ERROR("%s: region %u layerCount is 0", what, i);
+            return false;
+        }
+        if (r.imageOffset.x < 0 || r.imageOffset.y < 0 ||
+            r.imageOffset.z < 0) {
+            ICD_ERROR("%s: region %u negative image offset (%d,%d,%d)", what,
+                      i, r.imageOffset.x, r.imageOffset.y, r.imageOffset.z);
+            return false;
+        }
+        if (r.imageExtent.width == 0 || r.imageExtent.height == 0 ||
+            r.imageExtent.depth == 0) {
+            ICD_ERROR("%s: region %u has a zero image extent", what, i);
+            return false;
+        }
+        const uint32_t mip_w = image_mip_width(image, mip);
+        const uint32_t mip_h = image_mip_height(image, mip);
+        const uint32_t mip_d = image_mip_depth(image, mip);
+        if (volume) {
+            if (r.imageSubresource.baseArrayLayer != 0 ||
+                r.imageSubresource.layerCount != 1) {
+                ICD_ERROR("%s: region %u 3D images require baseArrayLayer=0 "
+                          "and layerCount=1", what, i);
+                return false;
+            }
+            if (static_cast<uint64_t>(r.imageOffset.z) +
+                    r.imageExtent.depth > mip_d) {
+                ICD_ERROR("%s: region %u z range %d depth %u is outside mip %u "
+                          "depth %u", what, i, r.imageOffset.z,
+                          r.imageExtent.depth, mip, mip_d);
+                return false;
+            }
+        } else {
+            if (r.imageOffset.z != 0 || r.imageExtent.depth != 1) {
+                ICD_ERROR("%s: region %u 2D images require imageOffset.z=0 and "
+                          "imageExtent.depth=1", what, i);
+                return false;
+            }
+            if (r.imageSubresource.baseArrayLayer >= layers ||
+                r.imageSubresource.layerCount >
+                    layers - r.imageSubresource.baseArrayLayer) {
+                ICD_ERROR("%s: region %u layer range %u+%u is outside %u "
+                          "layer(s)", what, i,
+                          r.imageSubresource.baseArrayLayer,
+                          r.imageSubresource.layerCount, layers);
+                return false;
+            }
+        }
+        if (static_cast<uint64_t>(r.imageOffset.x) + r.imageExtent.width >
+                mip_w ||
+            static_cast<uint64_t>(r.imageOffset.y) + r.imageExtent.height >
+                mip_h) {
+            ICD_ERROR("%s: region %u extent %ux%u at (%d,%d) is outside mip %u "
+                      "(%ux%u)", what, i, r.imageExtent.width,
+                      r.imageExtent.height, r.imageOffset.x, r.imageOffset.y,
+                      mip, mip_w, mip_h);
+            return false;
+        }
+        if (compressed) {
+            if (r.imageOffset.x != 0 || r.imageOffset.y != 0 ||
+                r.imageExtent.width != mip_w ||
+                r.imageExtent.height != mip_h ||
+                (volume && (r.imageOffset.z != 0 ||
+                            r.imageExtent.depth != mip_d)) ||
+                r.bufferRowLength != 0 || r.bufferImageHeight != 0) {
+                ICD_ERROR("%s: region %u compressed copies must cover the full "
+                          "mip level with zero offsets, bufferRowLength=0 and "
+                          "bufferImageHeight=0", what, i);
+                return false;
+            }
+        } else {
+            if (r.bufferRowLength != 0 &&
+                r.bufferRowLength < r.imageExtent.width) {
+                ICD_ERROR("%s: region %u bufferRowLength %u is smaller than "
+                          "the extent width %u", what, i, r.bufferRowLength,
+                          r.imageExtent.width);
+                return false;
+            }
+            if (r.bufferImageHeight != 0 &&
+                r.bufferImageHeight < r.imageExtent.height) {
+                ICD_ERROR("%s: region %u bufferImageHeight %u is smaller than "
+                          "the extent height %u", what, i,
+                          r.bufferImageHeight, r.imageExtent.height);
+                return false;
+            }
+        }
+        if (block_bytes > 1 && (r.bufferOffset % block_bytes) != 0) {
+            ICD_ERROR("%s: region %u bufferOffset %llu is not a multiple of "
+                      "the %u-byte texel block", what, i,
+                      static_cast<unsigned long long>(r.bufferOffset),
+                      block_bytes);
+            return false;
+        }
+        const uint64_t row_bytes =
+            compressed ? format_row_bytes(fmt, r.imageExtent.width)
+                       : static_cast<uint64_t>(r.imageExtent.width) * bpp;
+        const uint64_t row_stride =
+            compressed ? row_bytes
+                       : static_cast<uint64_t>(r.bufferRowLength
+                                                   ? r.bufferRowLength
+                                                   : r.imageExtent.width) *
+                             bpp;
+        const uint64_t rows =
+            compressed ? format_row_count(fmt, r.imageExtent.height)
+                       : static_cast<uint64_t>(r.imageExtent.height);
+        const uint64_t slice_rows =
+            compressed ? rows
+                       : static_cast<uint64_t>(r.bufferImageHeight
+                                                   ? r.bufferImageHeight
+                                                   : r.imageExtent.height);
+        uint64_t slice_stride = 0;
+        if (!checked_mul_u64(row_stride, slice_rows, &slice_stride)) {
+            ICD_ERROR("%s: region %u buffer slice stride overflows", what, i);
+            return false;
+        }
+        const uint64_t slices =
+            volume ? static_cast<uint64_t>(r.imageExtent.depth)
+                   : static_cast<uint64_t>(r.imageSubresource.layerCount);
+        uint64_t last_slice = 0, last_row = 0, footprint = 0;
+        if (!checked_mul_u64(slices - 1, slice_stride, &last_slice) ||
+            !checked_mul_u64(rows - 1, row_stride, &last_row) ||
+            !checked_add_u64(last_slice, last_row, &footprint) ||
+            !checked_add_u64(footprint, row_bytes, &footprint) ||
+            r.bufferOffset > buffer->size ||
+            footprint > buffer->size - r.bufferOffset) {
+            ICD_ERROR("%s: region %u (with %llu slice(s)) overruns the "
+                      "%llu-byte buffer at offset %llu", what, i,
+                      static_cast<unsigned long long>(slices),
+                      static_cast<unsigned long long>(buffer->size),
+                      static_cast<unsigned long long>(r.bufferOffset));
+            return false;
+        }
+        BufferImageSpan sp;
+        sp.image.mip = mip;
+        if (volume) {
+            sp.image.layer0 = 0;
+            sp.image.layer1 = 1;
+            sp.image.z0 = r.imageOffset.z;
+            sp.image.z1 =
+                static_cast<int64_t>(r.imageOffset.z) + r.imageExtent.depth;
+        } else {
+            sp.image.layer0 = r.imageSubresource.baseArrayLayer;
+            sp.image.layer1 = r.imageSubresource.baseArrayLayer +
+                              r.imageSubresource.layerCount;
+            sp.image.z0 = 0;
+            sp.image.z1 = 1;
+        }
+        sp.image.x0 = r.imageOffset.x;
+        sp.image.y0 = r.imageOffset.y;
+        sp.image.x1 =
+            static_cast<int64_t>(r.imageOffset.x) + r.imageExtent.width;
+        sp.image.y1 =
+            static_cast<int64_t>(r.imageOffset.y) + r.imageExtent.height;
+        sp.b0 = r.bufferOffset;
+        sp.b1 = r.bufferOffset + footprint;
+        for (uint32_t j = 0; j < spans.size(); ++j) {
+            if (buffer_ranges_overlap(sp.b0, sp.b1, spans[j].b0, spans[j].b1)) {
+                ICD_ERROR("%s: region %u buffer range overlaps region %u",
+                          what, i, j);
+                return false;
+            }
+            if (spans_overlap(sp.image, spans[j].image)) {
+                ICD_ERROR("%s: region %u image subresource overlaps region %u",
+                          what, i, j);
+                return false;
+            }
+        }
+        spans.push_back(sp);
+    }
+    Cmd c;
+    c.kind = image_to_buffer ? Cmd::Kind::CopyImageToBuffer
+                             : Cmd::Kind::CopyBufferToImage;
+    c.image = image;
+    c.image_buffer = buffer;
+    c.regions = regions;
+    cb->cmds.push_back(std::move(c));
+    image->layout = layout;
+    return true;
+}
+
+bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
+                       VkImageLayout src_layout, VkImage_T* dst,
+                       VkImageLayout dst_layout,
+                       const std::vector<ImageCopyRegion>& regions,
+                       const char* what) {
+    if (!src || !is_obj(&src->h, ObjType::Image) || !src->bound || !dst ||
+        !is_obj(&dst->h, ObjType::Image) || !dst->bound) {
+        ICD_ERROR("%s: invalid or unbound source/destination image", what);
+        return false;
+    }
+    if (image_sample_count(src) != 1 || image_sample_count(dst) != 1) {
+        ICD_ERROR("%s: multisampled images cannot be copied directly; use a "
+                  "resolve", what);
+        return false;
+    }
+    if ((src_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+         src_layout != VK_IMAGE_LAYOUT_GENERAL) ||
+        (dst_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+         dst_layout != VK_IMAGE_LAYOUT_GENERAL)) {
+        ICD_ERROR("%s: source layout must be TRANSFER_SRC_OPTIMAL/GENERAL and "
+                  "destination layout TRANSFER_DST_OPTIMAL/GENERAL", what);
+        return false;
+    }
+    if (!(src->info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+        !(dst->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+        ICD_ERROR("%s: source needs TRANSFER_SRC and destination needs "
+                  "TRANSFER_DST usage", what);
+        return false;
+    }
+    if (src->info.format != dst->info.format) {
+        ICD_ERROR("%s: source format %d and destination format %d differ; "
+                  "format conversion is not implemented", what,
+                  static_cast<int>(src->info.format),
+                  static_cast<int>(dst->info.format));
+        return false;
+    }
+    if (src->info.imageType != dst->info.imageType) {
+        ICD_ERROR("%s: source and destination image types differ (2D/3D "
+                  "mixing is not supported)", what);
+        return false;
+    }
+    if (!is_supported_image_format(src->info.format)) {
+        ICD_ERROR("%s: format %d is not supported", what,
+                  static_cast<int>(src->info.format));
+        return false;
+    }
+    if (regions.empty()) {
+        ICD_ERROR("%s: null or empty region list", what);
+        return false;
+    }
+    std::vector<ImageRectSpan> src_spans, dst_spans;
+    src_spans.reserve(regions.size());
+    dst_spans.reserve(regions.size());
+    for (uint32_t i = 0; i < regions.size(); ++i) {
+        const ImageCopyRegion& r = regions[i];
+        ImageRectSpan ss, ds;
+        if (!image_copy_side_valid(src, r.src_subresource, r.src_offset,
+                                   r.extent, what, i, "source", &ss) ||
+            !image_copy_side_valid(dst, r.dst_subresource, r.dst_offset,
+                                   r.extent, what, i, "destination", &ds)) {
+            return false;
+        }
+        for (uint32_t j = 0; j < dst_spans.size(); ++j) {
+            if (spans_overlap(ds, dst_spans[j])) {
+                ICD_ERROR("%s: destination region %u overlaps region %u",
+                          what, i, j);
+                return false;
+            }
+        }
+        if (src == dst) {
+            if (spans_overlap(ss, ds)) {
+                ICD_ERROR("%s: source region %u overlaps destination region "
+                          "%u in the same image", what, i, i);
+                return false;
+            }
+            for (uint32_t j = 0; j < dst_spans.size(); ++j) {
+                if (spans_overlap(ss, dst_spans[j])) {
+                    ICD_ERROR("%s: source region %u overlaps destination "
+                              "region %u in the same image", what, i, j);
+                    return false;
+                }
+            }
+            for (uint32_t j = 0; j < src_spans.size(); ++j) {
+                if (spans_overlap(ds, src_spans[j])) {
+                    ICD_ERROR("%s: destination region %u overlaps source "
+                              "region %u in the same image", what, i, j);
+                    return false;
+                }
+            }
+        }
+        src_spans.push_back(ss);
+        dst_spans.push_back(ds);
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::CopyImage;
+    c.copy_src_image = src;
+    c.copy_dst_image = dst;
+    c.image_copy_regions = regions;
+    cb->cmds.push_back(std::move(c));
+    src->layout = src_layout;
+    dst->layout = dst_layout;
+    return true;
+}
+
+bool blit_format_supported(VkFormat format, VkFilter filter) {
+    if (format != VK_FORMAT_R8G8B8A8_UNORM &&
+        format != VK_FORMAT_R8G8B8A8_SRGB &&
+        format != VK_FORMAT_R8G8B8A8_UINT &&
+        format != VK_FORMAT_R8G8B8A8_SINT)
+        return false;
+    if (filter == VK_FILTER_NEAREST) return true;
+    // Linear filtering is defined only for the 8-bit normalized colour
+    // format; sRGB needs decode/encode and integer formats cannot filter.
+    return filter == VK_FILTER_LINEAR &&
+           format == VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
+                       VkImageLayout src_layout, VkImage_T* dst,
+                       VkImageLayout dst_layout,
+                       const std::vector<ImageBlitRegion>& regions,
+                       VkFilter filter, const char* what) {
+    if (!src || !is_obj(&src->h, ObjType::Image) || !src->bound || !dst ||
+        !is_obj(&dst->h, ObjType::Image) || !dst->bound) {
+        ICD_ERROR("%s: invalid or unbound source/destination image", what);
+        return false;
+    }
+    if (image_sample_count(src) != 1 || image_sample_count(dst) != 1) {
+        ICD_ERROR("%s: multisampled images cannot be blitted", what);
+        return false;
+    }
+    if ((src_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+         src_layout != VK_IMAGE_LAYOUT_GENERAL) ||
+        (dst_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+         dst_layout != VK_IMAGE_LAYOUT_GENERAL)) {
+        ICD_ERROR("%s: source layout must be TRANSFER_SRC_OPTIMAL/GENERAL and "
+                  "destination layout TRANSFER_DST_OPTIMAL/GENERAL", what);
+        return false;
+    }
+    if (!(src->info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+        !(dst->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+        ICD_ERROR("%s: source needs TRANSFER_SRC and destination needs "
+                  "TRANSFER_DST usage", what);
+        return false;
+    }
+    if (src->info.format != dst->info.format) {
+        ICD_ERROR("%s: source format %d and destination format %d differ; "
+                  "format conversion is not implemented", what,
+                  static_cast<int>(src->info.format),
+                  static_cast<int>(dst->info.format));
+        return false;
+    }
+    if (!blit_format_supported(src->info.format, filter)) {
+        ICD_ERROR("%s: format %d with filter %d is not supported (bounded "
+                  "blit: uncompressed RGBA8 UNORM/SRGB/UINT/SINT images, "
+                  "NEAREST for all and LINEAR only for RGBA8_UNORM)", what,
+                  static_cast<int>(src->info.format),
+                  static_cast<int>(filter));
+        return false;
+    }
+    if (src->info.imageType != VK_IMAGE_TYPE_2D ||
+        dst->info.imageType != VK_IMAGE_TYPE_2D) {
+        ICD_ERROR("%s: only 2D images (including array layers) are supported; "
+                  "3D blits are rejected", what);
+        return false;
+    }
+    if (regions.empty()) {
+        ICD_ERROR("%s: null or empty region list", what);
+        return false;
+    }
+    std::vector<ImageRectSpan> src_spans, dst_spans;
+    auto check_side = [&](const VkImage_T* image,
+                          const VkImageSubresourceLayers& sub,
+                          const VkOffset3D offsets[2], uint32_t index,
+                          const char* side, ImageRectSpan* span) -> bool {
+        const uint32_t mips =
+            image->info.mipLevels ? image->info.mipLevels : 1;
+        const uint32_t layers = image_array_layers(image);
+        if (!image_copy_aspect_valid(image, sub.aspectMask)) {
+            ICD_ERROR("%s: region %u %s aspect 0x%x is not valid for format "
+                      "%d", what, index, side,
+                      static_cast<unsigned>(sub.aspectMask),
+                      static_cast<int>(image->info.format));
+            return false;
+        }
+        if (sub.mipLevel >= mips) {
+            ICD_ERROR("%s: region %u %s mip %u is outside 0..%u", what, index,
+                      side, sub.mipLevel, mips - 1);
+            return false;
+        }
+        if (sub.layerCount == 0 || sub.baseArrayLayer >= layers ||
+            sub.layerCount > layers - sub.baseArrayLayer) {
+            ICD_ERROR("%s: region %u %s layer range %u+%u is outside %u "
+                      "layer(s)", what, index, side, sub.baseArrayLayer,
+                      sub.layerCount, layers);
+            return false;
+        }
+        if (offsets[0].x < 0 || offsets[0].y < 0 || offsets[1].x <= 0 ||
+            offsets[1].y <= 0 || offsets[0].z != 0 || offsets[1].z != 1) {
+            ICD_ERROR("%s: region %u %s offsets must have non-negative "
+                      "lower/positive upper x/y and z=(0,1)", what, index,
+                      side);
+            return false;
+        }
+        if (offsets[1].x <= offsets[0].x || offsets[1].y <= offsets[0].y) {
+            ICD_ERROR("%s: region %u %s reversed/mirrored blit extents are "
+                      "not supported (upper offsets must exceed lower "
+                      "offsets)", what, index, side);
+            return false;
+        }
+        if (static_cast<uint64_t>(offsets[1].x) >
+                image_mip_width(image, sub.mipLevel) ||
+            static_cast<uint64_t>(offsets[1].y) >
+                image_mip_height(image, sub.mipLevel)) {
+            ICD_ERROR("%s: region %u %s blit rectangle %d,%d..%d,%d is "
+                      "outside mip %u (%ux%u)", what, index, side,
+                      offsets[0].x, offsets[0].y, offsets[1].x, offsets[1].y,
+                      sub.mipLevel, image_mip_width(image, sub.mipLevel),
+                      image_mip_height(image, sub.mipLevel));
+            return false;
+        }
+        span->mip = sub.mipLevel;
+        span->layer0 = sub.baseArrayLayer;
+        span->layer1 = sub.baseArrayLayer + sub.layerCount;
+        span->z0 = 0;
+        span->z1 = 1;
+        span->x0 = offsets[0].x;
+        span->y0 = offsets[0].y;
+        span->x1 = offsets[1].x;
+        span->y1 = offsets[1].y;
+        return true;
+    };
+    for (uint32_t i = 0; i < regions.size(); ++i) {
+        const ImageBlitRegion& r = regions[i];
+        if (r.src_subresource.layerCount != r.dst_subresource.layerCount) {
+            ICD_ERROR("%s: region %u source layerCount %u differs from "
+                      "destination layerCount %u", what, i,
+                      r.src_subresource.layerCount,
+                      r.dst_subresource.layerCount);
+            return false;
+        }
+        ImageRectSpan ss, ds;
+        if (!check_side(src, r.src_subresource, r.src_offsets, i, "source",
+                        &ss) ||
+            !check_side(dst, r.dst_subresource, r.dst_offsets, i,
+                        "destination", &ds)) {
+            return false;
+        }
+        for (uint32_t j = 0; j < dst_spans.size(); ++j) {
+            if (spans_overlap(ds, dst_spans[j])) {
+                ICD_ERROR("%s: destination region %u overlaps region %u",
+                          what, i, j);
+                return false;
+            }
+        }
+        if (src == dst) {
+            if (spans_overlap(ss, ds)) {
+                ICD_ERROR("%s: source region %u overlaps destination region "
+                          "%u in the same image", what, i, i);
+                return false;
+            }
+            for (uint32_t j = 0; j < dst_spans.size(); ++j) {
+                if (spans_overlap(ss, dst_spans[j])) {
+                    ICD_ERROR("%s: source region %u overlaps destination "
+                              "region %u in the same image", what, i, j);
+                    return false;
+                }
+            }
+            for (uint32_t j = 0; j < src_spans.size(); ++j) {
+                if (spans_overlap(ds, src_spans[j])) {
+                    ICD_ERROR("%s: destination region %u overlaps source "
+                              "region %u in the same image", what, i, j);
+                    return false;
+                }
+            }
+        }
+        src_spans.push_back(ss);
+        dst_spans.push_back(ds);
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::BlitImage;
+    c.copy_src_image = src;
+    c.copy_dst_image = dst;
+    c.blit_regions = regions;
+    c.blit_filter = filter;
+    cb->cmds.push_back(std::move(c));
+    src->layout = src_layout;
+    dst->layout = dst_layout;
+    return true;
+}
+
+bool record_resolve_image(VkCommandBuffer_T* cb, VkImage_T* src,
+                          VkImageLayout src_layout, VkImage_T* dst,
+                          VkImageLayout dst_layout,
+                          const std::vector<VkImageResolve>& regions,
+                          const char* what) {
+    if (!src || !is_obj(&src->h, ObjType::Image) || !src->bound || !dst ||
+        !is_obj(&dst->h, ObjType::Image) || !dst->bound) {
+        ICD_ERROR("%s: invalid or unbound source/destination image", what);
+        return false;
+    }
+    if (image_array_layers(src) != 1 || image_array_layers(dst) != 1) {
+        ICD_ERROR("%s: array images cannot be multisampled resolve sources or "
+                  "destinations", what);
+        return false;
+    }
+    const uint32_t resolve_samples = image_sample_count(src);
+    if ((resolve_samples != 4 && resolve_samples != 8) ||
+        image_sample_count(dst) != 1) {
+        ICD_ERROR("%s: source must be 4x or 8x and destination 1x", what);
+        return false;
+    }
+    if (!is_color_attachment_format(src->info.format) ||
+        src->info.format != dst->info.format) {
+        ICD_ERROR("%s: only matching ROP colour-attachment formats "
+                  "(RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16) are supported; "
+                  "depth/stencil resolve uses a render-pass or dynamic-"
+                  "rendering resolve attachment with VkResolveMode", what);
+        return false;
+    }
+    if (!(src->info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        !(dst->info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        ICD_ERROR("%s: source and destination images must be created with "
+                  "COLOR_ATTACHMENT usage", what);
+        return false;
+    }
+    if ((src_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+         src_layout != VK_IMAGE_LAYOUT_GENERAL) ||
+        (dst_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+         dst_layout != VK_IMAGE_LAYOUT_GENERAL)) {
+        ICD_ERROR("%s: source layout must be TRANSFER_SRC_OPTIMAL/GENERAL and "
+                  "destination layout TRANSFER_DST_OPTIMAL/GENERAL", what);
+        return false;
+    }
+    if (regions.empty()) {
+        ICD_ERROR("%s: null or empty region list", what);
+        return false;
+    }
+    const uint32_t width = src->info.extent.width;
+    const uint32_t height = src->info.extent.height;
+    if (dst->info.extent.width != width ||
+        dst->info.extent.height != height) {
+        ICD_ERROR("%s: source and destination extents differ", what);
+        return false;
+    }
+    if (regions.size() > 1) {
+        ICD_ERROR("%s: only one full-image resolve region is supported "
+                  "(multiple full-image regions overlap)", what);
+        return false;
+    }
+    for (uint32_t i = 0; i < regions.size(); ++i) {
+        const VkImageResolve& r = regions[i];
+        const bool sub_ok =
+            r.srcSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+            r.srcSubresource.mipLevel == 0 &&
+            r.srcSubresource.baseArrayLayer == 0 &&
+            r.srcSubresource.layerCount == 1 &&
+            r.dstSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+            r.dstSubresource.mipLevel == 0 &&
+            r.dstSubresource.baseArrayLayer == 0 &&
+            r.dstSubresource.layerCount == 1;
+        const bool full_image =
+            r.srcOffset.x == 0 && r.srcOffset.y == 0 && r.srcOffset.z == 0 &&
+            r.dstOffset.x == 0 && r.dstOffset.y == 0 && r.dstOffset.z == 0 &&
+            r.extent.width == width && r.extent.height == height &&
+            r.extent.depth == 1;
+        if (!sub_ok || !full_image) {
+            ICD_ERROR("%s: only a full-image 2D colour resolve (mip 0, layer "
+                      "0, zero offsets, depth 1) is supported", what);
+            return false;
+        }
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::ResolveImage;
+    c.resolve_src = src;
+    c.resolve_dst = dst;
+    cb->cmds.push_back(std::move(c));
+    src->layout = src_layout;
+    dst->layout = dst_layout;
+    return true;
+}
 }  // namespace
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
@@ -14057,28 +15272,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
             .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
             .num("regionCount", regionCount));
     if (!check_recording(commandBuffer, "vkCmdCopyBuffer")) return;
-    VkBuffer_T* src = reinterpret_cast<VkBuffer_T*>(srcBuffer);
-    VkBuffer_T* dst = reinterpret_cast<VkBuffer_T*>(dstBuffer);
-    if (!is_obj(&src->h, ObjType::Buffer) || !is_obj(&dst->h, ObjType::Buffer)) {
-        ICD_ERROR("vkCmdCopyBuffer: invalid buffer");
+    if (regionCount > 0 && !pRegions) {
+        ICD_ERROR("vkCmdCopyBuffer: regionCount %u with a null pRegions",
+                  regionCount);
         return;
     }
-    for (uint32_t i = 0; i < regionCount; ++i) {
-        const VkBufferCopy& r = pRegions[i];
-        if (!buffer_range_ok(src, r.srcOffset, r.size) ||
-            !buffer_range_ok(dst, r.dstOffset, r.size)) {
-            ICD_ERROR("vkCmdCopyBuffer: region %u is out of bounds", i);
-            continue;
-        }
-        Cmd c;
-        c.kind = Cmd::Kind::CopyBuffer;
-        c.src = src;
-        c.dst = dst;
-        c.src_offset = r.srcOffset;
-        c.dst_offset = r.dstOffset;
-        c.size = r.size;
-        commandBuffer->cmds.push_back(std::move(c));
-    }
+    std::vector<VkBufferCopy> regions;
+    regions.reserve(regionCount);
+    for (uint32_t i = 0; i < regionCount; ++i) regions.push_back(pRegions[i]);
+    record_buffer_copy(commandBuffer,
+                       reinterpret_cast<VkBuffer_T*>(srcBuffer),
+                       reinterpret_cast<VkBuffer_T*>(dstBuffer), regions,
+                       "vkCmdCopyBuffer");
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(
@@ -15160,121 +16365,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
     VkBuffer dstBuffer, uint32_t regionCount,
     const VkBufferImageCopy* pRegions) {
     if (!check_recording(commandBuffer, "vkCmdCopyImageToBuffer")) return;
-    VkImage_T* img = reinterpret_cast<VkImage_T*>(srcImage);
-    VkBuffer_T* buf = reinterpret_cast<VkBuffer_T*>(dstBuffer);
-    if (!is_obj(&img->h, ObjType::Image) || !img->bound ||
-        !is_obj(&buf->h, ObjType::Buffer) || !buf->bound) {
-        ICD_ERROR("vkCmdCopyImageToBuffer: invalid or unbound image/buffer");
+    if (regionCount == 0 || !pRegions) {
+        ICD_ERROR("vkCmdCopyImageToBuffer: null or empty region list");
         return;
     }
-    if (image_sample_count(img) != 1) {
-        ICD_ERROR("vkCmdCopyImageToBuffer: multisampled images cannot be "
-                  "copied directly; use vkCmdResolveImage or a resolve "
-                  "attachment");
-        return;
-    }
-    if (srcImageLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
-        srcImageLayout != VK_IMAGE_LAYOUT_GENERAL) {
-        ICD_ERROR("vkCmdCopyImageToBuffer: source layout %d must be "
-                  "TRANSFER_SRC_OPTIMAL or GENERAL",
-                  static_cast<int>(srcImageLayout));
-        return;
-    }
-    if (!(img->info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
-        ICD_ERROR("vkCmdCopyImageToBuffer: image was not created with "
-                  "VK_IMAGE_USAGE_TRANSFER_SRC_BIT");
-        return;
-    }
-    if (srcImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
-        regionCount == 0 || !pRegions) {
-        ICD_ERROR("vkCmdCopyImageToBuffer: invalid layout or regions");
-        return;
-    }
-    Cmd c;
-    c.kind = Cmd::Kind::CopyImageToBuffer;
-    c.image = img;
-    c.image_buffer = buf;
-    for (uint32_t i = 0; i < regionCount; ++i) {
-        const VkBufferImageCopy& r = pRegions[i];
-        const uint32_t mip = r.imageSubresource.mipLevel;
-        const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
-        const bool shadow_aspect =
-            is_shadow_sample_format(img->info.format) &&
-            (r.imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT ||
-             r.imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
-        const bool volume_img = img->info.imageType == VK_IMAGE_TYPE_3D;
-        const uint32_t layers = image_array_layers(img);
-        const bool region_layers_ok =
-            volume_img
-                ? (r.imageSubresource.baseArrayLayer == 0 &&
-                   r.imageSubresource.layerCount == 1 && r.imageOffset.z >= 0 &&
-                   r.imageExtent.depth >= 1 &&
-                   mip < mips &&
-                   static_cast<uint64_t>(r.imageOffset.z) +
-                           r.imageExtent.depth <=
-                       image_mip_depth(img, mip))
-                : (r.imageSubresource.baseArrayLayer < layers &&
-                   r.imageSubresource.layerCount != 0 &&
-                   r.imageSubresource.layerCount <=
-                       layers - r.imageSubresource.baseArrayLayer &&
-                   r.imageOffset.z == 0 && r.imageExtent.depth == 1);
-        if ((r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT &&
-             !shadow_aspect) ||
-            mip >= mips || !region_layers_ok) {
-            ICD_ERROR("vkCmdCopyImageToBuffer: subresource region needs "
-                      "mip < %u and a valid %s range inside the image",
-                      mips,
-                      volume_img ? "3D z-slice (baseArrayLayer=0, "
-                                   "layerCount=1)"
-                                 : "layer");
-            return;
-        }
-        if (r.imageExtent.width == 0 || r.imageExtent.height == 0 ||
-            static_cast<uint64_t>(r.imageOffset.x) + r.imageExtent.width >
-                image_mip_width(img, mip) ||
-            static_cast<uint64_t>(r.imageOffset.y) + r.imageExtent.height >
-                image_mip_height(img, mip)) {
-            ICD_ERROR("vkCmdCopyImageToBuffer: region %u is outside mip %u",
-                      i, mip);
-            return;
-        }
-        const uint64_t row_bytes =
-            is_compressed_image_format(img->info.format)
-                ? format_row_bytes(img->info.format, r.imageExtent.width)
-                : static_cast<uint64_t>(r.bufferRowLength ? r.bufferRowLength
-                                                          : r.imageExtent.width) *
-                      format_bytes_per_pixel(img->info.format);
-        const uint64_t rows =
-            is_compressed_image_format(img->info.format)
-                ? format_row_count(img->info.format, r.imageExtent.height)
-                : r.imageExtent.height;
-        if (is_compressed_image_format(img->info.format) &&
-            (r.imageOffset.x != 0 || r.imageOffset.y != 0 ||
-             r.imageExtent.width != image_mip_width(img, mip) ||
-             r.imageExtent.height != image_mip_height(img, mip) ||
-             r.bufferRowLength != 0)) {
-            ICD_ERROR("vkCmdCopyImageToBuffer: compressed copies must cover "
-                      "the full mip level with bufferRowLength=0");
-            return;
-        }
-        const uint64_t slice_stride =
-            is_compressed_image_format(img->info.format)
-                ? row_bytes * rows
-                : row_bytes * static_cast<uint64_t>(
-                                  r.bufferImageHeight ? r.bufferImageHeight
-                                                      : r.imageExtent.height);
-        const uint64_t buffers_slices =
-            volume_img ? r.imageExtent.depth : r.imageSubresource.layerCount;
-        if (r.bufferOffset + slice_stride * buffers_slices > buf->size) {
-            ICD_ERROR("vkCmdCopyImageToBuffer: region %u (with %llu "
-                      "slice(s)) overruns the buffer",
-                      i, static_cast<unsigned long long>(buffers_slices));
-            return;
-        }
-        c.regions.push_back(r);
-    }
-    commandBuffer->cmds.push_back(std::move(c));
-    img->layout = srcImageLayout;
+    std::vector<VkBufferImageCopy> regions(pRegions, pRegions + regionCount);
+    record_buffer_image_copy(
+        commandBuffer, reinterpret_cast<VkImage_T*>(srcImage),
+        reinterpret_cast<VkBuffer_T*>(dstBuffer), srcImageLayout, true,
+        regions, "vkCmdCopyImageToBuffer");
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
@@ -15282,121 +16381,81 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
     VkImageLayout dstImageLayout, uint32_t regionCount,
     const VkBufferImageCopy* pRegions) {
     if (!check_recording(commandBuffer, "vkCmdCopyBufferToImage")) return;
-    VkImage_T* img = reinterpret_cast<VkImage_T*>(dstImage);
-    VkBuffer_T* buf = reinterpret_cast<VkBuffer_T*>(srcBuffer);
-    if (!is_obj(&img->h, ObjType::Image) || !img->bound ||
-        !is_obj(&buf->h, ObjType::Buffer) || !buf->bound) {
-        ICD_ERROR("vkCmdCopyBufferToImage: invalid or unbound image/buffer");
+    if (regionCount == 0 || !pRegions) {
+        ICD_ERROR("vkCmdCopyBufferToImage: null or empty region list");
         return;
     }
-    if (image_sample_count(img) != 1) {
-        ICD_ERROR("vkCmdCopyBufferToImage: multisampled images cannot be "
-                  "copied directly; use a resolve attachment");
+    std::vector<VkBufferImageCopy> regions(pRegions, pRegions + regionCount);
+    record_buffer_image_copy(
+        commandBuffer, reinterpret_cast<VkImage_T*>(dstImage),
+        reinterpret_cast<VkBuffer_T*>(srcBuffer), dstImageLayout, false,
+        regions, "vkCmdCopyBufferToImage");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(
+    VkCommandBuffer commandBuffer, VkImage srcImage,
+    VkImageLayout srcImageLayout, VkImage dstImage,
+    VkImageLayout dstImageLayout, uint32_t regionCount,
+    const VkImageCopy* pRegions) {
+    aurora::trace::Span trace_span(
+        "vkCmdCopyImage",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("regionCount", regionCount));
+    if (!check_recording(commandBuffer, "vkCmdCopyImage")) return;
+    if (regionCount == 0 || !pRegions) {
+        ICD_ERROR("vkCmdCopyImage: null or empty region list");
         return;
     }
-    if (dstImageLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
-        dstImageLayout != VK_IMAGE_LAYOUT_GENERAL) {
-        ICD_ERROR("vkCmdCopyBufferToImage: destination layout %d must be "
-                  "TRANSFER_DST_OPTIMAL or GENERAL",
-                  static_cast<int>(dstImageLayout));
-        return;
-    }
-    if (!(img->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-        ICD_ERROR("vkCmdCopyBufferToImage: image was not created with "
-                  "VK_IMAGE_USAGE_TRANSFER_DST_BIT");
-        return;
-    }
-    if (dstImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
-        regionCount == 0 || !pRegions) {
-        ICD_ERROR("vkCmdCopyBufferToImage: invalid layout or regions");
-        return;
-    }
-    Cmd c;
-    c.kind = Cmd::Kind::CopyBufferToImage;
-    c.image = img;
-    c.image_buffer = buf;
+    std::vector<ImageCopyRegion> regions;
+    regions.reserve(regionCount);
     for (uint32_t i = 0; i < regionCount; ++i) {
-        const VkBufferImageCopy& r = pRegions[i];
-        const uint32_t mip = r.imageSubresource.mipLevel;
-        const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
-        const bool shadow_aspect =
-            is_shadow_sample_format(img->info.format) &&
-            (r.imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT ||
-             r.imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
-        const bool volume_img = img->info.imageType == VK_IMAGE_TYPE_3D;
-        const uint32_t layers = image_array_layers(img);
-        const bool region_layers_ok =
-            volume_img
-                ? (r.imageSubresource.baseArrayLayer == 0 &&
-                   r.imageSubresource.layerCount == 1 && r.imageOffset.z >= 0 &&
-                   r.imageExtent.depth >= 1 && mip < mips &&
-                   static_cast<uint64_t>(r.imageOffset.z) +
-                           r.imageExtent.depth <=
-                       image_mip_depth(img, mip))
-                : (r.imageSubresource.baseArrayLayer < layers &&
-                   r.imageSubresource.layerCount != 0 &&
-                   r.imageSubresource.layerCount <=
-                       layers - r.imageSubresource.baseArrayLayer &&
-                   r.imageOffset.z == 0 && r.imageExtent.depth == 1);
-        if ((r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT &&
-             !shadow_aspect) ||
-            mip >= mips || !region_layers_ok) {
-            ICD_ERROR("vkCmdCopyBufferToImage: subresource region needs "
-                      "mip < %u and a valid %s range inside the image",
-                      mips,
-                      volume_img ? "3D z-slice (baseArrayLayer=0, "
-                                   "layerCount=1)"
-                                 : "layer");
-            return;
-        }
-        if (r.imageExtent.width == 0 || r.imageExtent.height == 0 ||
-            static_cast<uint64_t>(r.imageOffset.x) + r.imageExtent.width >
-                image_mip_width(img, mip) ||
-            static_cast<uint64_t>(r.imageOffset.y) + r.imageExtent.height >
-                image_mip_height(img, mip)) {
-            ICD_ERROR("vkCmdCopyBufferToImage: region %u is outside mip %u "
-                      "(%ux%u)",
-                      i, mip, image_mip_width(img, mip),
-                      image_mip_height(img, mip));
-            return;
-        }
-        const uint64_t row_bytes =
-            is_compressed_image_format(img->info.format)
-                ? format_row_bytes(img->info.format, r.imageExtent.width)
-                : static_cast<uint64_t>(r.bufferRowLength ? r.bufferRowLength
-                                                          : r.imageExtent.width) *
-                      format_bytes_per_pixel(img->info.format);
-        const uint64_t rows =
-            is_compressed_image_format(img->info.format)
-                ? format_row_count(img->info.format, r.imageExtent.height)
-                : r.imageExtent.height;
-        if (is_compressed_image_format(img->info.format) &&
-            (r.imageOffset.x != 0 || r.imageOffset.y != 0 ||
-             r.imageExtent.width != image_mip_width(img, mip) ||
-             r.imageExtent.height != image_mip_height(img, mip) ||
-             r.bufferRowLength != 0)) {
-            ICD_ERROR("vkCmdCopyBufferToImage: compressed copies must cover "
-                      "the full mip level with bufferRowLength=0");
-            return;
-        }
-        const uint64_t slice_stride =
-            is_compressed_image_format(img->info.format)
-                ? row_bytes * rows
-                : row_bytes * static_cast<uint64_t>(
-                                  r.bufferImageHeight ? r.bufferImageHeight
-                                                      : r.imageExtent.height);
-        const uint64_t buffers_slices =
-            volume_img ? r.imageExtent.depth : r.imageSubresource.layerCount;
-        if (r.bufferOffset + slice_stride * buffers_slices > buf->size) {
-            ICD_ERROR("vkCmdCopyBufferToImage: region %u (with %llu "
-                      "slice(s)) overruns the buffer",
-                      i, static_cast<unsigned long long>(buffers_slices));
-            return;
-        }
-        c.regions.push_back(r);
+        const VkImageCopy& r = pRegions[i];
+        ImageCopyRegion out;
+        out.src_subresource = r.srcSubresource;
+        out.src_offset = r.srcOffset;
+        out.dst_subresource = r.dstSubresource;
+        out.dst_offset = r.dstOffset;
+        out.extent = r.extent;
+        regions.push_back(out);
     }
-    commandBuffer->cmds.push_back(std::move(c));
-    img->layout = dstImageLayout;
+    record_copy_image(commandBuffer, reinterpret_cast<VkImage_T*>(srcImage),
+                      srcImageLayout, reinterpret_cast<VkImage_T*>(dstImage),
+                      dstImageLayout, regions, "vkCmdCopyImage");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(
+    VkCommandBuffer commandBuffer, VkImage srcImage,
+    VkImageLayout srcImageLayout, VkImage dstImage,
+    VkImageLayout dstImageLayout, uint32_t regionCount,
+    const VkImageBlit* pRegions, VkFilter filter) {
+    aurora::trace::Span trace_span(
+        "vkCmdBlitImage",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("regionCount", regionCount)
+            .num("filter", static_cast<int>(filter)));
+    if (!check_recording(commandBuffer, "vkCmdBlitImage")) return;
+    if (regionCount == 0 || !pRegions) {
+        ICD_ERROR("vkCmdBlitImage: null or empty region list");
+        return;
+    }
+    std::vector<ImageBlitRegion> regions;
+    regions.reserve(regionCount);
+    for (uint32_t i = 0; i < regionCount; ++i) {
+        const VkImageBlit& r = pRegions[i];
+        ImageBlitRegion out;
+        out.src_subresource = r.srcSubresource;
+        out.src_offsets[0] = r.srcOffsets[0];
+        out.src_offsets[1] = r.srcOffsets[1];
+        out.dst_subresource = r.dstSubresource;
+        out.dst_offsets[0] = r.dstOffsets[0];
+        out.dst_offsets[1] = r.dstOffsets[1];
+        regions.push_back(out);
+    }
+    record_blit_image(commandBuffer, reinterpret_cast<VkImage_T*>(srcImage),
+                      srcImageLayout, reinterpret_cast<VkImage_T*>(dstImage),
+                      dstImageLayout, regions, filter, "vkCmdBlitImage");
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage(
@@ -15405,89 +16464,337 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage(
     VkImageLayout dstImageLayout, uint32_t regionCount,
     const VkImageResolve* pRegions) {
     if (!check_recording(commandBuffer, "vkCmdResolveImage")) return;
-    VkImage_T* src = reinterpret_cast<VkImage_T*>(srcImage);
-    VkImage_T* dst = reinterpret_cast<VkImage_T*>(dstImage);
-    if (!is_obj(&src->h, ObjType::Image) || !src->bound ||
-        !is_obj(&dst->h, ObjType::Image) || !dst->bound) {
-        ICD_ERROR("vkCmdResolveImage: invalid or unbound source/destination "
-                  "image");
-        return;
-    }
-    if (image_array_layers(src) != 1 || image_array_layers(dst) != 1) {
-        ICD_ERROR("vkCmdResolveImage: array images cannot be multisampled "
-                  "resolve sources or destinations");
-        return;
-    }
-    const uint32_t resolve_samples = image_sample_count(src);
-    if ((resolve_samples != 4 && resolve_samples != 8) ||
-        image_sample_count(dst) != 1) {
-        ICD_ERROR("vkCmdResolveImage: source must be 4x or 8x and "
-                  "destination 1x");
-        return;
-    }
-    if (!is_color_attachment_format(src->info.format) ||
-        src->info.format != dst->info.format) {
-        ICD_ERROR("vkCmdResolveImage: only matching ROP colour-attachment "
-                  "formats (RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16) are supported; "
-                  "depth/stencil resolve uses a render-pass or dynamic-"
-                  "rendering resolve attachment with VkResolveMode");
-        return;
-    }
-    if (!(src->info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-        !(dst->info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
-        ICD_ERROR("vkCmdResolveImage: source and destination images must be "
-                  "created with COLOR_ATTACHMENT usage");
-        return;
-    }
-    if ((srcImageLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
-         srcImageLayout != VK_IMAGE_LAYOUT_GENERAL) ||
-        (dstImageLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
-         dstImageLayout != VK_IMAGE_LAYOUT_GENERAL)) {
-        ICD_ERROR("vkCmdResolveImage: source layout must be "
-                  "TRANSFER_SRC_OPTIMAL/GENERAL and destination "
-                  "TRANSFER_DST_OPTIMAL/GENERAL");
-        return;
-    }
     if (regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdResolveImage: null or empty region list");
         return;
     }
-    const uint32_t width = src->info.extent.width;
-    const uint32_t height = src->info.extent.height;
-    for (uint32_t i = 0; i < regionCount; ++i) {
-        const VkImageResolve& r = pRegions[i];
-        const bool sub_ok =
-            r.srcSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
-            r.srcSubresource.mipLevel == 0 &&
-            r.srcSubresource.baseArrayLayer == 0 &&
-            r.srcSubresource.layerCount == 1 &&
-            r.dstSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
-            r.dstSubresource.mipLevel == 0 &&
-            r.dstSubresource.baseArrayLayer == 0 &&
-            r.dstSubresource.layerCount == 1;
-        const bool full_image =
-            r.srcOffset.x == 0 && r.srcOffset.y == 0 && r.srcOffset.z == 0 &&
-            r.dstOffset.x == 0 && r.dstOffset.y == 0 && r.dstOffset.z == 0 &&
-            r.extent.width == width && r.extent.height == height &&
-            r.extent.depth == 1;
-        if (!sub_ok || !full_image) {
-            ICD_ERROR("vkCmdResolveImage: only a full-image 2D colour resolve "
-                      "is supported");
-            return;
-        }
-    }
-    if (dst->info.extent.width != width ||
-        dst->info.extent.height != height) {
-        ICD_ERROR("vkCmdResolveImage: source and destination extents differ");
+    std::vector<VkImageResolve> regions(pRegions, pRegions + regionCount);
+    record_resolve_image(commandBuffer,
+                         reinterpret_cast<VkImage_T*>(srcImage),
+                         srcImageLayout, reinterpret_cast<VkImage_T*>(dstImage),
+                         dstImageLayout, regions, "vkCmdResolveImage");
+}
+
+// ---------------------------------------------------------------------------
+// VK_KHR_copy_commands2 / Vulkan 1.3 copy command entry points
+// ---------------------------------------------------------------------------
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer2(
+    VkCommandBuffer commandBuffer, const VkCopyBufferInfo2* pCopyBufferInfo) {
+    aurora::trace::Span trace_span(
+        "vkCmdCopyBuffer2",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("regionCount",
+                 pCopyBufferInfo ? pCopyBufferInfo->regionCount : 0));
+    if (!check_recording(commandBuffer, "vkCmdCopyBuffer2")) return;
+    if (!pCopyBufferInfo ||
+        pCopyBufferInfo->sType != VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2) {
+        ICD_ERROR("vkCmdCopyBuffer2: null pCopyBufferInfo or bad sType");
         return;
     }
-    Cmd c;
-    c.kind = Cmd::Kind::ResolveImage;
-    c.resolve_src = src;
-    c.resolve_dst = dst;
-    commandBuffer->cmds.push_back(std::move(c));
-    src->layout = srcImageLayout;
-    dst->layout = dstImageLayout;
+    if (!validate_copy_pnext(pCopyBufferInfo->pNext, "vkCmdCopyBuffer2"))
+        return;
+    if (pCopyBufferInfo->regionCount > 0 && !pCopyBufferInfo->pRegions) {
+        ICD_ERROR("vkCmdCopyBuffer2: regionCount %u with a null pRegions",
+                  pCopyBufferInfo->regionCount);
+        return;
+    }
+    std::vector<VkBufferCopy> regions;
+    regions.reserve(pCopyBufferInfo->regionCount);
+    for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; ++i) {
+        const VkBufferCopy2& r = pCopyBufferInfo->pRegions[i];
+        if (!validate_copy_struct_type(r.sType,
+                                       VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+                                       "vkCmdCopyBuffer2", i))
+            return;
+        if (!validate_copy_pnext(r.pNext, "vkCmdCopyBuffer2 region")) return;
+        VkBufferCopy out{};
+        out.srcOffset = r.srcOffset;
+        out.dstOffset = r.dstOffset;
+        out.size = r.size;
+        regions.push_back(out);
+    }
+    record_buffer_copy(commandBuffer,
+                       reinterpret_cast<VkBuffer_T*>(
+                           pCopyBufferInfo->srcBuffer),
+                       reinterpret_cast<VkBuffer_T*>(
+                           pCopyBufferInfo->dstBuffer),
+                       regions, "vkCmdCopyBuffer2");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage2(
+    VkCommandBuffer commandBuffer, const VkCopyImageInfo2* pCopyImageInfo) {
+    aurora::trace::Span trace_span(
+        "vkCmdCopyImage2",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("regionCount",
+                 pCopyImageInfo ? pCopyImageInfo->regionCount : 0));
+    if (!check_recording(commandBuffer, "vkCmdCopyImage2")) return;
+    if (!pCopyImageInfo ||
+        pCopyImageInfo->sType != VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2) {
+        ICD_ERROR("vkCmdCopyImage2: null pCopyImageInfo or bad sType");
+        return;
+    }
+    if (!validate_copy_pnext(pCopyImageInfo->pNext, "vkCmdCopyImage2"))
+        return;
+    if (pCopyImageInfo->regionCount == 0 || !pCopyImageInfo->pRegions) {
+        ICD_ERROR("vkCmdCopyImage2: null or empty region list");
+        return;
+    }
+    std::vector<ImageCopyRegion> regions;
+    regions.reserve(pCopyImageInfo->regionCount);
+    for (uint32_t i = 0; i < pCopyImageInfo->regionCount; ++i) {
+        const VkImageCopy2& r = pCopyImageInfo->pRegions[i];
+        if (!validate_copy_struct_type(r.sType,
+                                       VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+                                       "vkCmdCopyImage2", i))
+            return;
+        if (!validate_copy_pnext(r.pNext, "vkCmdCopyImage2 region")) return;
+        ImageCopyRegion out;
+        out.src_subresource = r.srcSubresource;
+        out.src_offset = r.srcOffset;
+        out.dst_subresource = r.dstSubresource;
+        out.dst_offset = r.dstOffset;
+        out.extent = r.extent;
+        regions.push_back(out);
+    }
+    record_copy_image(
+        commandBuffer, reinterpret_cast<VkImage_T*>(pCopyImageInfo->srcImage),
+        pCopyImageInfo->srcImageLayout,
+        reinterpret_cast<VkImage_T*>(pCopyImageInfo->dstImage),
+        pCopyImageInfo->dstImageLayout, regions, "vkCmdCopyImage2");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage2(
+    VkCommandBuffer commandBuffer,
+    const VkCopyBufferToImageInfo2* pCopyBufferToImageInfo) {
+    aurora::trace::Span trace_span(
+        "vkCmdCopyBufferToImage2",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("regionCount",
+                 pCopyBufferToImageInfo
+                     ? pCopyBufferToImageInfo->regionCount
+                     : 0));
+    if (!check_recording(commandBuffer, "vkCmdCopyBufferToImage2")) return;
+    if (!pCopyBufferToImageInfo ||
+        pCopyBufferToImageInfo->sType !=
+            VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2) {
+        ICD_ERROR("vkCmdCopyBufferToImage2: null info or bad sType");
+        return;
+    }
+    if (!validate_copy_pnext(pCopyBufferToImageInfo->pNext,
+                             "vkCmdCopyBufferToImage2"))
+        return;
+    if (pCopyBufferToImageInfo->regionCount == 0 ||
+        !pCopyBufferToImageInfo->pRegions) {
+        ICD_ERROR("vkCmdCopyBufferToImage2: null or empty region list");
+        return;
+    }
+    std::vector<VkBufferImageCopy> regions;
+    regions.reserve(pCopyBufferToImageInfo->regionCount);
+    for (uint32_t i = 0; i < pCopyBufferToImageInfo->regionCount; ++i) {
+        const VkBufferImageCopy2& r = pCopyBufferToImageInfo->pRegions[i];
+        if (!validate_copy_struct_type(r.sType,
+                                       VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+                                       "vkCmdCopyBufferToImage2", i))
+            return;
+        if (!validate_copy_pnext(r.pNext,
+                                 "vkCmdCopyBufferToImage2 region"))
+            return;
+        VkBufferImageCopy out{};
+        out.bufferOffset = r.bufferOffset;
+        out.bufferRowLength = r.bufferRowLength;
+        out.bufferImageHeight = r.bufferImageHeight;
+        out.imageSubresource = r.imageSubresource;
+        out.imageOffset = r.imageOffset;
+        out.imageExtent = r.imageExtent;
+        regions.push_back(out);
+    }
+    record_buffer_image_copy(
+        commandBuffer,
+        reinterpret_cast<VkImage_T*>(pCopyBufferToImageInfo->dstImage),
+        reinterpret_cast<VkBuffer_T*>(pCopyBufferToImageInfo->srcBuffer),
+        pCopyBufferToImageInfo->dstImageLayout, false, regions,
+        "vkCmdCopyBufferToImage2");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer2(
+    VkCommandBuffer commandBuffer,
+    const VkCopyImageToBufferInfo2* pCopyImageToBufferInfo) {
+    aurora::trace::Span trace_span(
+        "vkCmdCopyImageToBuffer2",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("regionCount",
+                 pCopyImageToBufferInfo
+                     ? pCopyImageToBufferInfo->regionCount
+                     : 0));
+    if (!check_recording(commandBuffer, "vkCmdCopyImageToBuffer2")) return;
+    if (!pCopyImageToBufferInfo ||
+        pCopyImageToBufferInfo->sType !=
+            VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2) {
+        ICD_ERROR("vkCmdCopyImageToBuffer2: null info or bad sType");
+        return;
+    }
+    if (!validate_copy_pnext(pCopyImageToBufferInfo->pNext,
+                             "vkCmdCopyImageToBuffer2"))
+        return;
+    if (pCopyImageToBufferInfo->regionCount == 0 ||
+        !pCopyImageToBufferInfo->pRegions) {
+        ICD_ERROR("vkCmdCopyImageToBuffer2: null or empty region list");
+        return;
+    }
+    std::vector<VkBufferImageCopy> regions;
+    regions.reserve(pCopyImageToBufferInfo->regionCount);
+    for (uint32_t i = 0; i < pCopyImageToBufferInfo->regionCount; ++i) {
+        const VkBufferImageCopy2& r = pCopyImageToBufferInfo->pRegions[i];
+        if (!validate_copy_struct_type(r.sType,
+                                       VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+                                       "vkCmdCopyImageToBuffer2", i))
+            return;
+        if (!validate_copy_pnext(r.pNext,
+                                 "vkCmdCopyImageToBuffer2 region"))
+            return;
+        VkBufferImageCopy out{};
+        out.bufferOffset = r.bufferOffset;
+        out.bufferRowLength = r.bufferRowLength;
+        out.bufferImageHeight = r.bufferImageHeight;
+        out.imageSubresource = r.imageSubresource;
+        out.imageOffset = r.imageOffset;
+        out.imageExtent = r.imageExtent;
+        regions.push_back(out);
+    }
+    record_buffer_image_copy(
+        commandBuffer,
+        reinterpret_cast<VkImage_T*>(pCopyImageToBufferInfo->srcImage),
+        reinterpret_cast<VkBuffer_T*>(pCopyImageToBufferInfo->dstBuffer),
+        pCopyImageToBufferInfo->srcImageLayout, true, regions,
+        "vkCmdCopyImageToBuffer2");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage2(
+    VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pBlitImageInfo) {
+    aurora::trace::Span trace_span(
+        "vkCmdBlitImage2",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("regionCount",
+                 pBlitImageInfo ? pBlitImageInfo->regionCount : 0)
+            .num("filter",
+                 pBlitImageInfo ? static_cast<int>(pBlitImageInfo->filter)
+                                : 0));
+    if (!check_recording(commandBuffer, "vkCmdBlitImage2")) return;
+    if (!pBlitImageInfo ||
+        pBlitImageInfo->sType != VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2) {
+        ICD_ERROR("vkCmdBlitImage2: null pBlitImageInfo or bad sType");
+        return;
+    }
+    if (!validate_copy_pnext(pBlitImageInfo->pNext, "vkCmdBlitImage2")) return;
+    if (pBlitImageInfo->regionCount == 0 || !pBlitImageInfo->pRegions) {
+        ICD_ERROR("vkCmdBlitImage2: null or empty region list");
+        return;
+    }
+    std::vector<ImageBlitRegion> regions;
+    regions.reserve(pBlitImageInfo->regionCount);
+    for (uint32_t i = 0; i < pBlitImageInfo->regionCount; ++i) {
+        const VkImageBlit2& r = pBlitImageInfo->pRegions[i];
+        if (!validate_copy_struct_type(r.sType,
+                                       VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+                                       "vkCmdBlitImage2", i))
+            return;
+        if (!validate_copy_pnext(r.pNext, "vkCmdBlitImage2 region")) return;
+        ImageBlitRegion out;
+        out.src_subresource = r.srcSubresource;
+        out.src_offsets[0] = r.srcOffsets[0];
+        out.src_offsets[1] = r.srcOffsets[1];
+        out.dst_subresource = r.dstSubresource;
+        out.dst_offsets[0] = r.dstOffsets[0];
+        out.dst_offsets[1] = r.dstOffsets[1];
+        regions.push_back(out);
+    }
+    record_blit_image(
+        commandBuffer, reinterpret_cast<VkImage_T*>(pBlitImageInfo->srcImage),
+        pBlitImageInfo->srcImageLayout,
+        reinterpret_cast<VkImage_T*>(pBlitImageInfo->dstImage),
+        pBlitImageInfo->dstImageLayout, regions, pBlitImageInfo->filter,
+        "vkCmdBlitImage2");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage2(
+    VkCommandBuffer commandBuffer,
+    const VkResolveImageInfo2* pResolveImageInfo) {
+    aurora::trace::Span trace_span(
+        "vkCmdResolveImage2",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("regionCount",
+                 pResolveImageInfo ? pResolveImageInfo->regionCount : 0));
+    if (!check_recording(commandBuffer, "vkCmdResolveImage2")) return;
+    if (!pResolveImageInfo ||
+        pResolveImageInfo->sType != VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2) {
+        ICD_ERROR("vkCmdResolveImage2: null pResolveImageInfo or bad sType");
+        return;
+    }
+    if (!validate_copy_pnext(pResolveImageInfo->pNext, "vkCmdResolveImage2"))
+        return;
+    if (pResolveImageInfo->regionCount == 0 || !pResolveImageInfo->pRegions) {
+        ICD_ERROR("vkCmdResolveImage2: null or empty region list");
+        return;
+    }
+    std::vector<VkImageResolve> regions;
+    regions.reserve(pResolveImageInfo->regionCount);
+    for (uint32_t i = 0; i < pResolveImageInfo->regionCount; ++i) {
+        const VkImageResolve2& r = pResolveImageInfo->pRegions[i];
+        if (!validate_copy_struct_type(r.sType,
+                                       VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
+                                       "vkCmdResolveImage2", i))
+            return;
+        if (!validate_copy_pnext(r.pNext, "vkCmdResolveImage2 region")) return;
+        VkImageResolve out{};
+        out.srcSubresource = r.srcSubresource;
+        out.srcOffset = r.srcOffset;
+        out.dstSubresource = r.dstSubresource;
+        out.dstOffset = r.dstOffset;
+        out.extent = r.extent;
+        regions.push_back(out);
+    }
+    record_resolve_image(
+        commandBuffer,
+        reinterpret_cast<VkImage_T*>(pResolveImageInfo->srcImage),
+        pResolveImageInfo->srcImageLayout,
+        reinterpret_cast<VkImage_T*>(pResolveImageInfo->dstImage),
+        pResolveImageInfo->dstImageLayout, regions, "vkCmdResolveImage2");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer2KHR(
+    VkCommandBuffer commandBuffer, const VkCopyBufferInfo2* pCopyBufferInfo) {
+    vkCmdCopyBuffer2(commandBuffer, pCopyBufferInfo);
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage2KHR(
+    VkCommandBuffer commandBuffer, const VkCopyImageInfo2* pCopyImageInfo) {
+    vkCmdCopyImage2(commandBuffer, pCopyImageInfo);
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage2KHR(
+    VkCommandBuffer commandBuffer,
+    const VkCopyBufferToImageInfo2* pCopyBufferToImageInfo) {
+    vkCmdCopyBufferToImage2(commandBuffer, pCopyBufferToImageInfo);
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer2KHR(
+    VkCommandBuffer commandBuffer,
+    const VkCopyImageToBufferInfo2* pCopyImageToBufferInfo) {
+    vkCmdCopyImageToBuffer2(commandBuffer, pCopyImageToBufferInfo);
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage2KHR(
+    VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pBlitImageInfo) {
+    vkCmdBlitImage2(commandBuffer, pBlitImageInfo);
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage2KHR(
+    VkCommandBuffer commandBuffer,
+    const VkResolveImageInfo2* pResolveImageInfo) {
+    vkCmdResolveImage2(commandBuffer, pResolveImageInfo);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
