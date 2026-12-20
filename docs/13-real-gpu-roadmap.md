@@ -528,7 +528,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.3b/G3.6/G3.7: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, RTL subgroup ops/exit codes, 32-bank smem + PMU; RF/LSU/L1 v2 open) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
 
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression + opt-in 1/2/4/8/16 hashed slices with per-slice counters, opt-in A3b pipelined/banked-slice external scheduler, opt-in G3.5d bounded L1D/L2 sector-fill MSHRs, opt-in G4.2f ECC scrub-on-read/cache-policy hints, opt-in G4.2g bounded external controller (4-entry queue/open rows/refresh/aging `MEMCTL_*`), opt-in G4.2g.2 bounded 128 B L2 line/write-back, 8-entry compressed backing sidecar and per-request cache-policy sideband (`L2X_*`), host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention, bounded two-stage graphics path (`TS_MMU_*`); L1 128 B lines/multi-outstanding DRAM protocol/in-instruction sideband emission/general compressed backing/framebuffer-DCC-lossy compression/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
-| G5 Compute/tensor and LLM | partial (bounded 2-D/3-D compute dispatch and invocation builtins on RefBackend+RTL; bounded synchronous COPY/FILL hardware commands with CP/CP-VM integration, byte-granular memmove and scatter-gather lists, and `COPY_*` evidence (A5b/A5c); INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; storage-buffer and fixed sampled/storage image descriptor arrays with conservative robustBufferAccess/nullDescriptor on RefBackend+RTL; BDA on RefBackend; BF16 integration in progress; async scatter-gather/multi-queue overlap/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
+| G5 Compute/tensor and LLM | partial (bounded 2-D/3-D compute dispatch and invocation builtins on RefBackend+RTL; bounded synchronous COPY/FILL hardware commands with CP/CP-VM integration, byte-granular memmove and scatter-gather lists, and `COPY_*` evidence (A5b/A5c); INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; bounded fixed/runtime storage-buffer and sampled/storage-image descriptor arrays with non-zero dynamic buffer offsets and conservative robustBufferAccess/nullDescriptor on RefBackend+RTL; BDA on RefBackend; BF16 integration in progress; async scatter-gather/multi-queue overlap/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube, RTL TMU/texture cache, rasterizer/ROP v2, RTL 4×/8× MSAA with fractional per-sample and centroid shading; geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware, A1c graphics/compute engine classes/WAIT_OTHER/kernel command-interface ring, A2d queue persistence/completion records, A2e bounded hardware completion-queue writer/DMA with IRQ, A2g event queue/coalescing, A2h bounded hardware-validated protected queue doorbell table + single-vector message-signalled interrupt, opt-in A5d.2 braided graphics fixed-function/compute overlap with independent queue fences and bounded same-line write hazard fault; true overlapping execution, scatter/gather/multi-ring completion queues, full per-process MSI-X/protected doorbell ecosystem, contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
 |
@@ -1918,6 +1918,26 @@ descriptor address from the active lane at issue (no new ISA word or cycle), the
 host/RTL `robust_descriptor` rows check exact uint words, normalized image
 bytes and descriptor validation, and the default non-robust compiler path and
 all checked-in cycle contracts are unchanged.
+
+**G5.4.2 bounded runtime descriptor arrays and non-zero dynamic offsets.**
+`runtimeDescriptorArray` is advertised (and accepted at device creation).
+`OpTypeRuntimeArray` descriptor variables for storage/uniform buffers and
+sampled/storage images derive their bounded 1..32 (buffers) / 2..32 (images)
+length from the pipeline-layout `descriptorCount`; the compiler requires that
+bound (missing layout count rejects loudly; `spirv2aisa` accepts
+`--binding-count`). Runtime arrays reuse the fixed-array slot selection and
+compose with trailing image null slots, partial binding, update-after-bind,
+`dstArrayElement` and variable descriptor count. Fixed-count
+`STORAGE_BUFFER_DYNAMIC`/`UNIFORM_BUFFER_DYNAMIC` scalar and array bindings
+consume ordered 16-byte-aligned dynamic offsets, reject wrong counts and
+misalignment at bind without disturbing the prior binding, and apply the
+offset to the descriptor base at submission with a base+dynamic+range bounds
+check against the buffer size; offsets compose with update-after-bind.
+Variable-count dynamic buffers, missing runtime layout bounds, out-of-range
+dynamic offsets, separate-sampler arrays, 1-element image arrays and
+non-uniform sampled arrays remain loudly rejected; uniform block shaders stay
+outside the compiler subset. No ISA word, MMIO window or RTL module is added,
+so default compiler output and all checked-in cycle contracts stay exact.
 
 **Scalar 64-bit integer breadth and shaderInt64 (G5.x increment).** The LLVM
 front-end and backend complete the bounded scalar SPIR-V 64-bit surface on the

@@ -184,10 +184,24 @@ struct VkInstance_T {
 struct AuroraBufferDesc {
     uint64_t address = 0;
     uint64_t range = 0;
+    // Original buffer byte size and descriptor offset, kept so a non-zero
+    // dynamic offset can be bounds-checked at submit time (offset +
+    // dynamicOffset + range <= buffer size).
+    uint64_t buffer_size = 0;
+    uint64_t base_offset = 0;
     bool valid = false;
 };
 
 struct VkDescriptorSet_T;
+
+// A bound descriptor set snapshot for a command.  Dynamic offsets apply only
+// to VK_DESCRIPTOR_TYPE_*_BUFFER_DYNAMIC bindings and are keyed by
+// (binding << 32) | array_element.
+struct BoundDescriptorSet {
+    uint32_t set = 0;
+    VkDescriptorSet_T* descriptor_set = nullptr;
+    std::map<uint64_t, uint32_t> dynamic_offsets;
+};
 
 struct VkDevice_T;
 
@@ -535,7 +549,7 @@ struct Cmd {
     // Dispatch snapshot (push constants are captured at record time, matching
     // Vulkan; descriptor sets are dereferenced at submit time).
     VkPipeline_T* pipeline = nullptr;
-    std::vector<std::pair<uint32_t, VkDescriptorSet_T*>> sets;
+    std::vector<BoundDescriptorSet> sets;
     uint8_t push[kMaxPushConstantBytes] = {0};
     uint32_t gx = 1, gy = 1, gz = 1;
 
@@ -666,7 +680,7 @@ struct VkCommandBuffer_T {
     VkFramebuffer_T* inherited_framebuffer = nullptr;
     bool secondary_drew = false;
     VkPipeline_T* pipeline = nullptr;
-    std::vector<std::pair<uint32_t, VkDescriptorSet_T*>> bound_sets;
+    std::vector<BoundDescriptorSet> bound_sets;
     uint8_t push[kMaxPushConstantBytes] = {0};
     std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
     VkBuffer_T* index_buffer = nullptr;
@@ -839,9 +853,9 @@ VkPhysicalDevice_T* physical_device() {
         l.maxPerStageResources = 32;
         l.maxDescriptorSetSamplers = 0;
         l.maxDescriptorSetUniformBuffers = 64;
-        l.maxDescriptorSetUniformBuffersDynamic = 0;
+        l.maxDescriptorSetUniformBuffersDynamic = 16;
         l.maxDescriptorSetStorageBuffers = 64;
-        l.maxDescriptorSetStorageBuffersDynamic = 0;
+        l.maxDescriptorSetStorageBuffersDynamic = 64;
         l.maxDescriptorSetSampledImages = 32;
         l.maxDescriptorSetStorageImages = 32;
         l.maxDescriptorSetInputAttachments = 0;
@@ -2428,6 +2442,21 @@ VkResult assign_pipeline_layout_slots(VkPipelineLayout_T* layout) {
     return VK_SUCCESS;
 }
 
+// Populate the bounded descriptorCount map consumed by the compiler for
+// runtime-sized descriptor arrays (OpTypeRuntimeArray).  Fixed arrays still
+// take their length from SPIR-V and are checked against the layout after
+// compilation.
+void collect_binding_counts(const VkPipelineLayout_T* layout,
+                            aurora::CompileOptions* opts) {
+    if (!layout || !opts) return;
+    for (uint32_t s = 0; s < layout->set_layouts.size(); ++s) {
+        const VkDescriptorSetLayout_T* sl = layout->set_layouts[s];
+        if (!sl) continue;
+        for (const LayoutBinding& lb : sl->bindings)
+            opts->binding_counts[{s, lb.binding}] = lb.count;
+    }
+}
+
 const LayoutBinding* find_layout_binding(const VkPipelineLayout_T* layout,
                                          uint32_t set, uint32_t binding) {
     if (!layout || set >= layout->set_layouts.size()) return nullptr;
@@ -2460,7 +2489,9 @@ bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
         switch (b.kind) {
             case aurora::BindingSlot::Kind::Buffer:
                 ok = lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-                     lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                     lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                     lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+                     lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
                 want = "storage/uniform buffer";
                 break;
             case aurora::BindingSlot::Kind::SampledImage:
@@ -2499,21 +2530,34 @@ bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
 struct ResolvedDescriptor {
     uint64_t address = 0;
     uint64_t range = 0;
+    uint64_t buffer_size = 0;
+    uint64_t base_offset = 0;
     bool valid = false;
 };
 
 bool resolve_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
-                        uint32_t element, ResolvedDescriptor* out) {
-    for (const auto& kv : cmd.sets) {
-        if (kv.first != set) continue;
-        VkDescriptorSet_T* ds = kv.second;
+                        uint32_t element, ResolvedDescriptor* out,
+                        bool* has_dynamic_offset = nullptr,
+                        uint32_t* dynamic_offset = nullptr) {
+    if (has_dynamic_offset) *has_dynamic_offset = false;
+    if (dynamic_offset) *dynamic_offset = 0;
+    for (const BoundDescriptorSet& bs : cmd.sets) {
+        if (bs.set != set) continue;
+        VkDescriptorSet_T* ds = bs.descriptor_set;
         if (!ds || ds->h.magic != kMagic) return false;
         const uint64_t key = (static_cast<uint64_t>(binding) << 32) | element;
         auto it = ds->buffers.find(key);
         if (it == ds->buffers.end()) return false;
         out->address = it->second.address;
         out->range = it->second.range;
+        out->buffer_size = it->second.buffer_size;
+        out->base_offset = it->second.base_offset;
         out->valid = it->second.valid;
+        auto dit = bs.dynamic_offsets.find(key);
+        if (dit != bs.dynamic_offsets.end()) {
+            if (has_dynamic_offset) *has_dynamic_offset = true;
+            if (dynamic_offset) *dynamic_offset = dit->second;
+        }
         return true;
     }
     return false;
@@ -2521,9 +2565,9 @@ bool resolve_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
 
 bool resolve_image_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
                               uint32_t element, AuroraImageDesc* out) {
-    for (const auto& kv : cmd.sets) {
-        if (kv.first != set) continue;
-        VkDescriptorSet_T* ds = kv.second;
+    for (const BoundDescriptorSet& bs : cmd.sets) {
+        if (bs.set != set) continue;
+        VkDescriptorSet_T* ds = bs.descriptor_set;
         if (!ds || ds->h.magic != kMagic) return false;
         const uint64_t key =
             (static_cast<uint64_t>(binding) << 32) | element;
@@ -3200,9 +3244,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
         const uint32_t bc = b.count ? b.count : 1;
         uint32_t effective = bc;
         bool partially_bound = false;
-        for (const auto& kv : cmd.sets) {
-            if (kv.first != b.set) continue;
-            VkDescriptorSet_T* ds = kv.second;
+        for (const BoundDescriptorSet& kv : cmd.sets) {
+            if (kv.set != b.set) continue;
+            VkDescriptorSet_T* ds = kv.descriptor_set;
             if (!ds || ds->h.magic != kMagic) continue;
             auto vit = ds->variable_counts.find(b.binding);
             if (vit != ds->variable_counts.end()) effective = vit->second;
@@ -3364,9 +3408,13 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             ResolvedDescriptor d;
+            bool dynamic = false;
+            uint32_t dynamic_offset = 0;
             const bool present =
                 e < effective &&
-                resolve_descriptor(cmd, b.set, b.binding, e, &d) && d.valid;
+                resolve_descriptor(cmd, b.set, b.binding, e, &d, &dynamic,
+                                   &dynamic_offset) &&
+                d.valid;
             if (!present) {
                 if (allow_null_at(e)) {
                     std::memcpy(constants->data() + slot_off, &zero, 8);
@@ -3378,6 +3426,24 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          " element " + std::to_string(e) +
                          " is not bound/written before the command";
                 return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (dynamic) {
+                if (d.base_offset > d.buffer_size ||
+                    dynamic_offset > d.buffer_size - d.base_offset ||
+                    d.range > d.buffer_size - d.base_offset - dynamic_offset) {
+                    *error = "descriptor set " + std::to_string(b.set) +
+                             " binding " + std::to_string(b.binding) +
+                             " element " + std::to_string(e) +
+                             " dynamic offset " +
+                             std::to_string(dynamic_offset) +
+                             " with descriptor offset " +
+                             std::to_string(d.base_offset) + " range " +
+                             std::to_string(d.range) + " exceeds the " +
+                             std::to_string(d.buffer_size) +
+                             "-byte buffer";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                d.address += dynamic_offset;
             }
             std::memcpy(constants->data() + slot_off, &d.address, 8);
             std::memcpy(constants->data() + slot_off + 8, &d.range, 8);
@@ -9556,6 +9622,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
                 f->descriptorBindingPartiallyBound = VK_TRUE;
                 f->descriptorBindingVariableDescriptorCount = VK_TRUE;
+                f->runtimeDescriptorArray = VK_TRUE;
                 // BDA needs 64-bit address arithmetic, which only the host
                 // RefBackend implements; do not advertise it on the RTL path.
                 f->bufferDeviceAddress =
@@ -9681,6 +9748,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
                 f->descriptorBindingPartiallyBound = VK_TRUE;
                 f->descriptorBindingVariableDescriptorCount = VK_TRUE;
+                f->runtimeDescriptorArray = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: {
@@ -9854,7 +9922,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     g_physical.props.limits.maxDescriptorSetStorageImages;
                 p->maxPerStageUpdateAfterBindResources =
                     g_physical.props.limits.maxPerStageResources;
-                p->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = 0;
+                p->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic =
+                    g_physical.props.limits.maxDescriptorSetStorageBuffersDynamic;
+                p->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic =
+                    g_physical.props.limits.maxDescriptorSetUniformBuffersDynamic;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT: {
@@ -10303,6 +10374,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
                 allowed.descriptorBindingPartiallyBound = VK_TRUE;
                 allowed.descriptorBindingVariableDescriptorCount = VK_TRUE;
+                allowed.runtimeDescriptorArray = VK_TRUE;
                 allowed.bufferDeviceAddress =
                     sim_backend_requested() ? VK_FALSE : VK_TRUE;
                 allowed.subgroupBroadcastDynamicId = VK_TRUE;
@@ -10423,6 +10495,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
                 allowed.descriptorBindingPartiallyBound = VK_TRUE;
                 allowed.descriptorBindingVariableDescriptorCount = VK_TRUE;
+                allowed.runtimeDescriptorArray = VK_TRUE;
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->shaderInputAttachmentArrayDynamicIndexing);
                 const auto* ok = reinterpret_cast<const VkBool32*>(
@@ -10434,9 +10507,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     if (want[i] && !ok[i]) {
                         ICD_ERROR("vkCreateDevice: a descriptor-indexing "
                                   "feature in the chain is not supported "
-                                  "(only storage-buffer arrays, partial "
-                                  "binding, update-after-bind and variable "
-                                  "descriptor count)");
+                                  "(only storage-buffer arrays, runtime "
+                                  "arrays, partial binding, update-after-bind "
+                                  "and variable descriptor count)");
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 break;
@@ -12971,7 +13044,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
             pCreateInfo->pBindings[i];
         const bool buffer_type =
             b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-            b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+            b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+            b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        const bool dynamic_buffer =
+            b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+            b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         const bool image_array_type =
             b.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
             b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
@@ -12979,13 +13057,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
         const bool array_type = buffer_type || image_array_type;
         if (b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+            b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC &&
+            b.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER) {
             ICD_ERROR("vkCreateDescriptorSetLayout: descriptor type %d is not "
-                      "supported (storage/uniform buffer, combined/sampled/"
-                      "storage image and sampler)",
+                      "supported (storage/uniform buffer, dynamic storage/"
+                      "uniform buffer, combined/sampled/storage image and "
+                      "sampler)",
                       static_cast<int>(b.descriptorType));
             free_obj(l);
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -13050,6 +13131,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
                     ICD_ERROR("vkCreateDescriptorSetLayout: variable "
                               "descriptor count is implemented for buffers "
                               "and combined/sampled/storage images only");
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (dynamic_buffer) {
+                    ICD_ERROR("vkCreateDescriptorSetLayout: variable "
+                              "descriptor count with dynamic buffer bindings "
+                              "is not supported (dynamic offsets apply to "
+                              "fixed-count dynamic buffers only)");
                     free_obj(l);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
@@ -13213,7 +13302,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
         }
         const bool buffer_type =
             w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-            w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+            w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+            w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         const bool image_type =
             w.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
             w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
@@ -13439,6 +13530,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
             AuroraBufferDesc d;
             d.address = b->device_address + bi.offset;
             d.range = range;
+            d.buffer_size = b->size;
+            d.base_offset = bi.offset;
             d.valid = true;
             set->buffers[key] = d;
         }
@@ -13551,6 +13644,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         }
         aurora::CompileOptions opts;
         opts.binding_offsets = layout->slot_offsets;
+        collect_binding_counts(layout, &opts);
         opts.robust_buffer_access =
             d->robust_buffer_access || d->null_descriptor;
         // Keep the simulator's narrow-address compile mode; compile
@@ -14326,6 +14420,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         opts.graphics_block = d->backend->rtl_graphics() ? 32 : 64;
         opts.narrow_addresses = d->backend->requires_narrow_addresses();
         opts.binding_offsets = layout->slot_offsets;
+        collect_binding_counts(layout, &opts);
         opts.robust_buffer_access =
             d->robust_buffer_access || d->null_descriptor;
         auto compile_stage = [&](const VkPipelineShaderStageCreateInfo* st,
@@ -16214,17 +16309,26 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
                   static_cast<unsigned>(pipelineBindPoint));
         return;
     }
-    if (dynamicOffsetCount > 0) {
-        ICD_ERROR("vkCmdBindDescriptorSets: dynamic offsets are not supported");
-        return;
-    }
     VkPipelineLayout_T* l = reinterpret_cast<VkPipelineLayout_T*>(layout);
     if (!is_obj(&l->h, ObjType::PipelineLayout)) {
         ICD_ERROR("vkCmdBindDescriptorSets: invalid pipeline layout");
         return;
     }
-    (void)pDynamicOffsets;
-    commandBuffer->bound_sets.clear();
+    if (descriptorSetCount > 0 && !pDescriptorSets) {
+        ICD_ERROR("vkCmdBindDescriptorSets: null pDescriptorSets");
+        return;
+    }
+    if (dynamicOffsetCount > 0 && !pDynamicOffsets) {
+        ICD_ERROR("vkCmdBindDescriptorSets: null pDynamicOffsets with %u "
+                  "dynamic offsets", dynamicOffsetCount);
+        return;
+    }
+    const VkDevice_T* dev = commandBuffer->device;
+    const VkPhysicalDeviceLimits& limits =
+        dev ? dev->props.limits : physical_device()->props.limits;
+    std::vector<BoundDescriptorSet> new_sets;
+    new_sets.reserve(descriptorSetCount);
+    uint32_t expected_offsets = 0;
     for (uint32_t i = 0; i < descriptorSetCount; ++i) {
         VkDescriptorSet_T* set =
             reinterpret_cast<VkDescriptorSet_T*>(pDescriptorSets[i]);
@@ -16232,8 +16336,74 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
             ICD_ERROR("vkCmdBindDescriptorSets: invalid descriptor set %u", i);
             return;
         }
-        commandBuffer->bound_sets.push_back({firstSet + i, set});
+        const uint32_t set_index = firstSet + i;
+        if (set_index >= l->set_layouts.size()) {
+            ICD_ERROR("vkCmdBindDescriptorSets: set %u is outside the "
+                      "pipeline layout's %zu set layouts", set_index,
+                      l->set_layouts.size());
+            return;
+        }
+        VkDescriptorSetLayout_T* sl = l->set_layouts[set_index];
+        if (!is_obj(&sl->h, ObjType::DescriptorSetLayout)) {
+            ICD_ERROR("vkCmdBindDescriptorSets: pipeline layout set %u has an "
+                      "invalid descriptor set layout", set_index);
+            return;
+        }
+        if (set->layout != sl) {
+            ICD_ERROR("vkCmdBindDescriptorSets: descriptor set %u was "
+                      "allocated from a different layout than pipeline "
+                      "layout set %u", i, set_index);
+            return;
+        }
+        BoundDescriptorSet bs;
+        bs.set = set_index;
+        bs.descriptor_set = set;
+        std::vector<const LayoutBinding*> ordered;
+        ordered.reserve(sl->bindings.size());
+        for (const LayoutBinding& lb : sl->bindings) ordered.push_back(&lb);
+        std::sort(ordered.begin(), ordered.end(),
+                  [](const LayoutBinding* a, const LayoutBinding* b) {
+                      return a->binding < b->binding;
+                  });
+        for (const LayoutBinding* lb : ordered) {
+            const bool uniform_dynamic =
+                lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            const bool storage_dynamic =
+                lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+            if (!uniform_dynamic && !storage_dynamic) continue;
+            uint32_t alignment =
+                uniform_dynamic ? limits.minUniformBufferOffsetAlignment
+                                : limits.minStorageBufferOffsetAlignment;
+            if (alignment == 0) alignment = 1;
+            for (uint32_t e = 0; e < lb->count; ++e) {
+                if (expected_offsets >= dynamicOffsetCount) {
+                    ICD_ERROR("vkCmdBindDescriptorSets: layout requires more "
+                              "than %u dynamic offsets (set %u binding %u "
+                              "element %u)",
+                              dynamicOffsetCount, set_index, lb->binding, e);
+                    return;
+                }
+                const uint32_t off = pDynamicOffsets[expected_offsets];
+                if (off % alignment != 0) {
+                    ICD_ERROR("vkCmdBindDescriptorSets: dynamic offset %u for "
+                              "set %u binding %u element %u is not aligned to "
+                              "%u", off, set_index, lb->binding, e, alignment);
+                    return;
+                }
+                bs.dynamic_offsets[
+                    (static_cast<uint64_t>(lb->binding) << 32) | e] = off;
+                ++expected_offsets;
+            }
+        }
+        new_sets.push_back(std::move(bs));
     }
+    if (expected_offsets != dynamicOffsetCount) {
+        ICD_ERROR("vkCmdBindDescriptorSets: dynamicOffsetCount %u does not "
+                  "match the %u dynamic descriptor(s) in the bound sets",
+                  dynamicOffsetCount, expected_offsets);
+        return;
+    }
+    commandBuffer->bound_sets = std::move(new_sets);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(

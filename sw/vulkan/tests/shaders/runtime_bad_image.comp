@@ -1,0 +1,11 @@
+#version 450
+// G5.4.2 negative fixture: patched to a runtime-sized image descriptor array
+// and paired with a layout descriptorCount of 1 (outside the bounded 2..32
+// image-array range).  Pipeline creation must reject it loudly.
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D tex[4];
+
+void main() {
+    vec4 c = textureLod(tex[0], vec2(0.0), 0.0);
+}

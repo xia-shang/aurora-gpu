@@ -24,8 +24,9 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | Divergence / reconvergence | **Working (G2.4b)** | control-sensitive uniformity analysis on the optimized LLVM IR (a phi after a divergent merge is lane-varying even when every operand is uniform); structured non-uniform branches lower to AISA v2 `BSSY`/`BSYNC`, per-lane loop exits to `PBREAK`; nested-if/else, per-lane break and uniform-constant-phi differential vectors run on RefBackend and the RTL sim |
 | Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI; `discard`/`OpKill`, `FragCoord`, `FrontFacing`, flat/integer varyings, bounded `OpDPdx`/`OpDPdy`/`OpFwidth` |
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
-| Storage images | **Working (G5 compute increment + G5.4 image arrays, RGBA8)** | `layout(rgba8) uniform image2D` and bounded `image2D` descriptor arrays `imageLoad`/`imageStore`/`imageSize` lowered to guarded predicated `LDG`/`STG`/`LDC` plus `@aurora.storage_image_{load,store,dim}[_array]`; array field selection uses bounded `LDC`+`SETP.EQ`+predicated `MOV`; RefBackend + RTL `storage_image` and `robust_descriptor` tests, exact byte/word comparison, robust OOB/null read/write |
-| Robust buffer access / null descriptors | **Working (G5.4)** | `CompileOptions::robust_buffer_access` guards every storage-buffer load/store/atomic with `offset <= range && range - offset >= size` (`@aurora.buffer_range`/`buffer_array_range`, pointer `select` to `@aurora.null_load_ptr`/`null_store_ptr` scratch addresses); all-or-nothing scalar/64/128-bit accesses; OOB/null reads zero, stores/atomics discard/return zero; sampled-image descriptor arrays select base+index*48 with null fallback | core `robustImageAccess` and `VK_EXT_robustness2` `*2` modes are not advertised; runtime/sampler arrays and image arrays outside 2..32 rejected |
+| Storage images | **Working (G5 compute increment + G5.4/G5.4.2 array breadth, RGBA8)** | `layout(rgba8) uniform image2D` and bounded fixed/runtime `image2D` descriptor arrays `imageLoad`/`imageStore`/`imageSize` lowered to guarded predicated `LDG`/`STG`/`LDC` plus `@aurora.storage_image_{load,store,dim}[_array]`; array field selection uses bounded `LDC`+`SETP.EQ`+predicated `MOV`; RefBackend + RTL `storage_image` and `robust_descriptor` tests, exact byte/word comparison, robust OOB/null read/write |
+| Robust buffer access / null descriptors | **Working (G5.4)** | `CompileOptions::robust_buffer_access` guards every storage-buffer load/store/atomic with `offset <= range && range - offset >= size` (`@aurora.buffer_range`/`buffer_array_range`, pointer `select` to `@aurora.null_load_ptr`/`null_store_ptr` scratch addresses); all-or-nothing scalar/64/128-bit accesses; OOB/null reads zero, stores/atomics discard/return zero; sampled-image descriptor arrays select base+index*48 with null fallback | core `robustImageAccess` and `VK_EXT_robustness2` `*2` modes are not advertised; separate-sampler arrays, image arrays outside 2..32 and runtime arrays without a layout bound rejected |
+| Runtime descriptor arrays / dynamic offsets | **Working (G5.4.2)** | `OpTypeRuntimeArray` descriptor variables take their bounded length (buffers 1..32, images 2..32) from `CompileOptions::binding_counts` (populated from the pipeline-layout `descriptorCount`); runtime arrays lower through the same bounded slot selection and keep trailing image null slots, partial/update-after-bind/variable-count behaviour. `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC`/`UNIFORM_BUFFER_DYNAMIC` fixed-count scalar or array bindings consume ordered 16-byte-aligned `pDynamicOffsets`, checked for count/alignment at record time and base+offset+range at submit; dynamic offsets compose with update-after-bind. No new ISA word, ABI slot or RTL change | variable-count dynamic buffers, missing runtime layout bound, misaligned or out-of-range dynamic offsets, uniform block shaders (storage-buffer dynamic offsets execute on both backends), separate-sampler arrays |
 | GLSL.std.450 | **Working (common subset)** | `FClamp/FMin/FMax/Sqrt/FAbs/Floor/Ceil/Trunc/Fract/SAbs/SSign` and signed/unsigned min/max/clamp plus `FindILsb/FindSMsb/FindUMsb` for 32/64-bit integers; `glsl_math`, `glsl_int`, `int64_ops` differentials |
 | Integer atomics | **Working (32/64-bit all selectors, global + shared)** | SPIR-V `OpAtomicIAdd/ISub/SMin/SMax/UMin/UMax/And/Or/Xor/Exchange/CompareExchange` over `StorageBuffer`/`Workgroup` pointers lower to AISA `ATOM`/`ATOMS`; `atomic.spv` runs on RefBackend and the RTL `SimBackend`; 64-bit global/shared all-selector forms lower to `ATOM`/`RED`/`ATOMS` `.U64` (with `.S64` signed MIN/MAX) and run on both backends (`atomic64.spv`, `atomic64_breadth.spv`); FP, sub-word and 16-byte atomics rejected |
 | `OpSwitch` | **Working (uniform selector)** | lowered to an equality/branch chain; `switch.comp` differential |
@@ -365,12 +366,22 @@ Executed and tested (all through the LLVM path):
   emits `@aurora.storage_image_load/store/dim`; the AISA backend clamps the
   coordinate into the extent and guards the access with a predicated
   `LDG`/`STG`, so an OOB or null (zero-extent) read yields zero and an OOB/null
-  write is discarded.  Fixed 2..32-element `image2D` arrays lower dynamic
-  indices to `@aurora.storage_image_load/store/dim_array`, which select each
-  descriptor field with bounded `LDC`+`SETP.EQ`+predicated `MOV`; an
-  out-of-range index selects the zero-extent null descriptor.  Image atomics
-  (`OpImageTexelPointer`), `OpImageQuerySizeLod`/`Levels`/`Samples`, runtime
-  arrays and other texel formats are rejected with a diagnostic;
+  write is discarded.  Fixed 2..32-element and layout-bounded runtime-sized
+  `image2D` arrays lower dynamic indices to
+  `@aurora.storage_image_load/store/dim_array`, which select each descriptor
+  field with bounded `LDC`+`SETP.EQ`+predicated `MOV`; an out-of-range index
+  selects the zero-extent null descriptor.  Image atomics
+  (`OpImageTexelPointer`), `OpImageQuerySizeLod`/`Levels`/`Samples`, and
+  other texel formats are rejected with a diagnostic;
+- runtime descriptor arrays and dynamic offsets (G5.4.2): an
+  `OpTypeRuntimeArray` descriptor variable takes its bounded length from
+  `CompileOptions::binding_counts` (the pipeline-layout `descriptorCount`);
+  without that entry the compiler rejects with a diagnostic naming the
+  missing layout `descriptorCount`.  The runtime array compiles through the
+  same bounded constant-bank slot selection as a fixed array and reports
+  `BindingSlot::runtime_array = true`.  Dynamic buffer descriptor offsets are
+  an ICD submit-time descriptor-base adjustment (no compiler instruction
+  change); the shader sees ordinary buffer slots.
 - robust buffer access / null descriptors (G5.4): with
   `CompileOptions::robust_buffer_access`, every storage-buffer access computes
   `offset <= descriptor_range && descriptor_range - offset >= access_size` from

@@ -4,6 +4,7 @@
 //   spirv2aisa shader.spv -o shader.aisa [--listing shader.lst]
 //               [--meta shader.json] [--const shader.const]
 //               [--binding SET:BINDING:OFFSET ...]
+//               [--binding-count SET:BINDING:COUNT ...]
 //               [--reject-divergent-branches] [--narrow-addresses]
 //
 // The binary output is AISA words, little-endian, 8 bytes each.  The constant
@@ -33,6 +34,8 @@ void usage() {
         "  --const FILE            write a zero-filled 64 KiB constant bank\n"
         "  --binding S:B:OFFSET    descriptor (set,binding) -> constant-bank\n"
         "                          slot offset (repeatable)\n"
+        "  --binding-count S:B:N   pipeline-layout descriptorCount for a\n"
+        "                          runtime-sized descriptor array (repeatable)\n"
         "  --reject-divergent-branches  deprecated: structured divergence is\n"
         "                          lowered to BSSY/BSYNC; unstructured divergent\n"
         "                          CFG is always rejected\n"
@@ -126,6 +129,22 @@ int main(int argc, char** argv) {
                 return 2;
             }
             opts.binding_offsets[{s, b}] = off;
+        } else if (a == "--binding-count") {
+            const std::string v = need("--binding-count");
+            const size_t p1 = v.find(':');
+            const size_t p2 = p1 == std::string::npos ? std::string::npos
+                                                      : v.find(':', p1 + 1);
+            uint32_t s = 0, b = 0, count = 0;
+            if (p1 == std::string::npos || p2 == std::string::npos ||
+                !parse_u32(v.substr(0, p1), &s) ||
+                !parse_u32(v.substr(p1 + 1, p2 - p1 - 1), &b) ||
+                !parse_u32(v.substr(p2 + 1), &count) || count == 0 ||
+                count > 32) {
+                std::fprintf(stderr, "spirv2aisa: bad --binding-count '%s'\n",
+                             v.c_str());
+                return 2;
+            }
+            opts.binding_counts[{s, b}] = count;
         } else if (a == "--reject-divergent-branches") {
             opts.reject_non_uniform_branches = true;
         } else if (a == "--narrow-addresses") {

@@ -189,9 +189,10 @@ int main() {
                    di.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
                    di.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE,
                "implemented descriptor-indexing flags advertised");
-        EXPECT(di.runtimeDescriptorArray == VK_FALSE &&
-                   di.shaderSampledImageArrayNonUniformIndexing == VK_FALSE,
-               "runtime/sampled non-uniform descriptor arrays not claimed");
+        EXPECT(di.runtimeDescriptorArray == VK_TRUE,
+               "runtime descriptor arrays advertised");
+        EXPECT(di.shaderSampledImageArrayNonUniformIndexing == VK_FALSE,
+               "sampled-image non-uniform descriptor arrays not claimed");
         EXPECT(rob2.nullDescriptor == VK_TRUE &&
                    rob2.robustBufferAccess2 == VK_FALSE &&
                    rob2.robustImageAccess2 == VK_FALSE,
@@ -280,8 +281,9 @@ int main() {
                "1.2 aggregate fills timeline/fp16/8-bit storage");
         EXPECT(a12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE &&
                    a12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
-                   a12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE,
-               "1.2 aggregate fills image descriptor-indexing flags");
+                   a12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE &&
+                   a12.runtimeDescriptorArray == VK_TRUE,
+               "1.2 aggregate fills image/runtime descriptor-indexing flags");
         EXPECT(a13.synchronization2 == VK_TRUE &&
                    a13.shaderIntegerDotProduct == VK_TRUE,
                "1.3 aggregate fills sync2/dot product (pNext preserved)");
@@ -369,6 +371,25 @@ int main() {
         EXPECT(r2props.robustStorageBufferAccessSizeAlignment == 1 &&
                    r2props.robustUniformBufferAccessSizeAlignment == 1,
                "robustness2 properties report byte-granular alignment");
+        VkPhysicalDeviceProperties base_props{};
+        vkGetPhysicalDeviceProperties(phys, &base_props);
+        EXPECT(base_props.limits.maxDescriptorSetStorageBuffersDynamic == 64 &&
+                   base_props.limits.maxDescriptorSetUniformBuffersDynamic ==
+                       16 &&
+                   base_props.limits.minStorageBufferOffsetAlignment == 16 &&
+                   base_props.limits.minUniformBufferOffsetAlignment == 16,
+               "dynamic descriptor-offset limits and alignments advertised");
+        VkPhysicalDeviceDescriptorIndexingProperties dip{};
+        dip.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+        VkPhysicalDeviceProperties2 dp2{};
+        dp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        dp2.pNext = &dip;
+        vkGetPhysicalDeviceProperties2(phys, &dp2);
+        EXPECT(dip.maxDescriptorSetUpdateAfterBindStorageBuffersDynamic == 64 &&
+                   dip.maxDescriptorSetUpdateAfterBindUniformBuffersDynamic ==
+                       16,
+               "update-after-bind dynamic buffer limits reported");
     }
 
     // ---- create a device with the advertised extensions ------------------
@@ -418,6 +439,7 @@ int main() {
     di.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
     di.descriptorBindingPartiallyBound = VK_TRUE;
     di.descriptorBindingVariableDescriptorCount = VK_TRUE;
+    di.runtimeDescriptorArray = VK_TRUE;
     VkPhysicalDeviceRobustness2FeaturesEXT rob2{};
     rob2.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
@@ -664,6 +686,48 @@ int main() {
                                            &samp_layout) ==
                    VK_ERROR_FEATURE_NOT_PRESENT,
                "separate-sampler descriptor arrays are rejected loudly");
+
+        // G5.4.2: fixed-count dynamic buffer layouts (including arrays) are
+        // accepted; variable-count plus dynamic is rejected loudly.
+        VkDescriptorSetLayoutBinding dynb[2] = {};
+        dynb[0].binding = 0;
+        dynb[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+        dynb[0].descriptorCount = 2;
+        dynb[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        dynb[1].binding = 1;
+        dynb[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        dynb[1].descriptorCount = 1;
+        dynb[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo dyn_li{};
+        dyn_li.sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dyn_li.bindingCount = 2;
+        dyn_li.pBindings = dynb;
+        VkDescriptorSetLayout dyn_layout = VK_NULL_HANDLE;
+        EXPECT(vkCreateDescriptorSetLayout(dev, &dyn_li, nullptr,
+                                           &dyn_layout) == VK_SUCCESS,
+               "dynamic storage/uniform buffer layouts accepted");
+        if (dyn_layout)
+            vkDestroyDescriptorSetLayout(dev, dyn_layout, nullptr);
+        VkDescriptorBindingFlags dyn_flag =
+            VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+        VkDescriptorSetLayoutBindingFlagsCreateInfo dyn_fi{};
+        dyn_fi.sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        VkDescriptorBindingFlags dyn_flags[2] = {dyn_flag, 0};
+        dyn_fi.pBindingFlags = dyn_flags;
+        VkDescriptorSetLayoutCreateInfo dyn_bad_li = dyn_li;
+        dyn_bad_li.bindingCount = 1;
+        dyn_bad_li.pBindings = &dynb[0];
+        dyn_fi.bindingCount = 1;
+        dyn_bad_li.pNext = &dyn_fi;
+        VkDescriptorSetLayout dyn_bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateDescriptorSetLayout(dev, &dyn_bad_li, nullptr,
+                                           &dyn_bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "variable-count dynamic buffer binding rejected loudly");
+        if (dyn_bad)
+            vkDestroyDescriptorSetLayout(dev, dyn_bad, nullptr);
 
         VkDescriptorPoolSize ps{};
         ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
