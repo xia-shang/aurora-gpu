@@ -1407,6 +1407,14 @@ if(AURORA_SHARED_L1T_WIDE_SIM)
 else()
   set(AURORA_SHARED_L1T_WIDE_SIM_BIN "${AURORA_ROOT}/build/obj_dir_shared_l1t_wide/aurora_sim")
 endif()
+# G6.6s opt-in bounded multi-slice texture requester profile simulator.
+set(AURORA_TMU_SLICES_SIM "" CACHE FILEPATH
+    "Path to the opt-in multi-slice texture aurora_sim (optional)")
+if(AURORA_TMU_SLICES_SIM)
+  set(AURORA_TMU_SLICES_SIM_BIN "${AURORA_TMU_SLICES_SIM}")
+else()
+  set(AURORA_TMU_SLICES_SIM_BIN "${AURORA_ROOT}/build/obj_dir_tmu4/aurora_sim")
+endif()
 add_test(NAME demo_vecadd_sim
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim.sh"
           "$<TARGET_FILE:aurora_vk_demo>"
@@ -2464,6 +2472,29 @@ if(Python3_Interpreter_FOUND)
             "${AURORA_ROOT}/tests/run_tex_shared_sim.py"
             --mode wide --sim "${AURORA_SHARED_L1T_WIDE_SIM_BIN}")
   set_tests_properties(texture_shared_l1t_wide_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+
+  # G6.6s: opt-in bounded multi-slice texture requester contexts.  Negative
+  # configuration rejection, standalone directed/randomized slice bench, and
+  # the raw full-RTL differential (two warps rotating through all four requester
+  # slots; skip 77 when the opt-in simulator is absent).
+  add_test(NAME texture_tmu_slices_config
+    COMMAND "${AURORA_ROOT}/scripts/sbt.sh" hw
+            "testOnly aurora.TmuSliceSpec")
+  set_tests_properties(texture_tmu_slices_config PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    TIMEOUT 1200)
+  add_test(NAME texture_tmu_slices_unit
+    COMMAND "${AURORA_ROOT}/tests/tmu/run_slices.sh")
+  set_tests_properties(texture_tmu_slices_unit PROPERTIES
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
+  add_test(NAME texture_tmu_slices_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_tex_slices_sim.py"
+            --sim "${AURORA_TMU_SLICES_SIM_BIN}")
+  set_tests_properties(texture_tmu_slices_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
 

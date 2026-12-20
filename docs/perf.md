@@ -380,8 +380,10 @@ offset is added to the mip base address; no new performance register).
 G6.6l/G6.6p/G6.6q/G6.6r volume/TXL 3D, anisotropy, shared-L1T and all-14 ASTC
 LDR footprint paths likewise reuse these counters (and the `L1T_SHARED_*`
 window when the opt-in shared cache is enabled); no new TMU perf register is
-added.  The raw `texture_volsurf_diff_sim` row records its cycles in the
-G6.6r evidence table in `docs/06-verification.md`.
+added.  G6.6s adds the separate `TMU_SLICE_*` requester-context window
+(§3.18a) and keeps the shared sampler/cache totals in these per-CU rows.  The
+raw `texture_volsurf_diff_sim` row records its cycles in the G6.6r evidence
+table in `docs/06-verification.md`.
 Reading a trace entry: write the entry index to `0x074`, then read
 `0x078..0x08c`. Reading a PC entry: write `0x090`, read `0x094/0x098`.
 
@@ -1324,6 +1326,22 @@ per-requester block `0x1f40..0x1f7f` holds four words (`reqs`, `hits`,
 read zero. `PERF_CTL.clear` clears the counters (geometry constants remain).
 The per-CU `PERF_CU_TMU_*` rows still report that CU port's request/hit/miss
 counts in shared mode.
+
+### 3.18a G6.6s opt-in four-slice texture requester window (`0x2160..0x21bf`)
+
+This 24-word window occupies the reserved free range above the pending ATS
+window (`0x2100..0x215f`) and is disjoint from every earlier window (checked by
+`tests/test_host_regs.py`); reads return zero unless
+`AuroraConfig.tmuSlices > 1` (`AURORA_TMU_SLICES=2|4` or `AURORA_TMU4=1`).
+Header words: `TMU_SLICE_CTL` (`0x2160`: RO bit0 enabled, `[7:4]` slices per
+CU, `[15:12]` CU count), `TMU_SLICE_SLICES` (`0x2164`), `TMU_SLICE_CUS`
+(`0x2168`), `TMU_SLICE_REQS` (`0x216c`), `TMU_SLICE_RESPS` (`0x2170`),
+`TMU_SLICE_TEXELS` (`0x2174`), `TMU_SLICE_FAULTS` (`0x2178`) and
+`TMU_SLICE_STALLS` (`0x217c`, sum of request-buffer stalls, issue waits
+behind the single shared sampler and response backpressure cycles).  Four
+per-slice slots at `0x2180 + slice*0x10` hold `reqs`, `resps`, `texels` and
+`faults` for slice ids 0..3 aggregated across CUs (unused slice ids read
+zero).  `PERF_CTL.clear` clears the counters; the geometry/CTL fields remain.
 
 
 

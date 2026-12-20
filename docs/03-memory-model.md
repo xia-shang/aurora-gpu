@@ -1013,10 +1013,34 @@ with the per-CU cache contract. Aggregate and up to four per-requester
 counters live in the disjoint `L1T_SHARED_*` windows (`0x1e80..0x1ed7`,
 `0x1f40..0x1f7f`; see `docs/perf.md`). The service supports up to 16
 requester ports and is integrated for every CU's single TMU (fast 1-CU and
-wide 2-CU models); 4 TMUs/SM, a shared L0/instruction cache and
+wide 2-CU models); physical 4-TMU sampler replication (G6.6s instead adds an
+opt-in bounded four-slice requester front-end over one sampler/cache), a
+shared L0/instruction cache and
 MMU-translated texture addresses remain open, and the TMU's physical reads
 remain bounded by the descriptor fields like the rest of the bring-up memory
 paths.
+
+**G6.6s opt-in four-slice texture requester profile (`tmuSlices`,
+`AURORA_TMU_SLICES=2|4` / `AURORA_TMU4=1`).**  The default remains one TMU
+slice per CU (`tmuSlices=1`) with the unchanged single-TMU code path and all
+checked-in cycle contracts.  The opt-in bounded front-end maintains 2 or 4
+requester context slots per CU and assigns each texture instruction round-robin
+to the next free slot (works with the default 2-warp fast CU as well as
+4-warp configurations; up to `min(warps, slots)` instructions are concurrent).
+Each slot has one request buffer and one response port in
+`TmuSliceScheduler`; requests are accepted without drops, issued round-robin
+into the existing shared `TextureUnit` sampler/cache (private per-CU 4 KiB
+cache or the opt-in shared L1T service), tagged with the owner slot, and
+responses are routed only to that owner with backpressure to the sampler.
+Every texture request carries the complete decoded operands, so the sampler
+produces the exact same texel, LOD, format/decode and fault result as the
+single-TMU path; a single-slot fault response aborts the kernel cleanly while
+drained in-flight responses are discarded.  This is a bounded requester breadth
+slice: four requester context slots share one sampler datapath, not four
+physical TMU pipelines.  Per-slot `reqs`, `resps`, `texels` and `faults` plus
+aggregate request-stall, issue-wait and response-stall cycles are exposed in
+the disjoint `TMU_SLICE_*` window (`0x2160..0x21bf`; see `docs/perf.md`).
+Physical four-TMU/SM replication and a shared L0/instruction cache remain open.
 
 
 ### 3.7 Banked register file and operand collector (G3.2/G3.1b, opt-in)

@@ -235,6 +235,13 @@ class TestHostMmioWindows(unittest.TestCase):
             "L1T_SHARED_PORT_REQS", "L1T_SHARED_PORT_HITS",
             "L1T_SHARED_PORT_MISSES", "L1T_SHARED_PORT_MERGES",
             "L1T_SHARED_PORT_END",
+            "TMU_SLICE_BASE", "TMU_SLICE_CTL", "TMU_SLICE_SLICES",
+            "TMU_SLICE_CUS", "TMU_SLICE_REQS", "TMU_SLICE_RESPS",
+            "TMU_SLICE_TEXELS", "TMU_SLICE_FAULTS", "TMU_SLICE_STALLS",
+            "TMU_SLICE_PORT_BASE", "TMU_SLICE_PORT_STRIDE",
+            "TMU_SLICE_PORT_REQS", "TMU_SLICE_PORT_RESPS",
+            "TMU_SLICE_PORT_TEXELS", "TMU_SLICE_PORT_FAULTS",
+            "TMU_SLICE_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -258,6 +265,35 @@ class TestHostMmioWindows(unittest.TestCase):
                 continue
             self.assertNotIn(addr, agg, f"{name} overlaps shared L1T aggregate")
             self.assertNotIn(addr, port, f"{name} overlaps shared L1T ports")
+
+    def test_tmu_slice_window_disjoint(self):
+        win = set(self.window("TMU_SLICE_BASE", "TMU_SLICE_END"))
+        self.assertEqual(len(win), 0x60)
+        self.assertEqual(self.regs["TMU_SLICE_BASE"], 0x2160)
+        self.assertEqual(self.regs["TMU_SLICE_CTL"], 0x2160)
+        self.assertEqual(self.regs["TMU_SLICE_STALLS"], 0x217C)
+        self.assertEqual(self.regs["TMU_SLICE_PORT_BASE"], 0x2180)
+        self.assertEqual(self.regs["TMU_SLICE_PORT_STRIDE"], 0x10)
+        self.assertEqual(self.regs["TMU_SLICE_PORT_FAULTS"], 0x218C)
+        self.assertEqual(self.regs["TMU_SLICE_END"], 0x21C0)
+        self.assertTrue(all(0x2160 <= a < 0x21C0 for a in win))
+        # Reserved free range only: disjoint from ATS 0x2100..0x215f, RF,
+        # assembly to 0x2090, MEMCTL, TS_MMU and ROP_WIDE.
+        ats = set(range(0x2100, 0x2160))
+        self.assertFalse(win & ats, "TMU slice window overlaps ATS range")
+        for name, addr in self.regs.items():
+            if name.startswith("TMU_SLICE") or name in ("TMU_SLICE_END",):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps TMU slice window")
+            self.assertNotIn(addr, ats, f"{name} overlaps reserved ATS range")
+        for lo, hi, label in (
+            (0x1D80, 0x1DF0, "TS_MMU"),
+            (0x1ED8, 0x1F00, "ROP_WIDE"),
+            (0x20A0, 0x20D8, "RF"),
+            (0x19B0, 0x1A00, "MEMCTL"),
+        ):
+            self.assertFalse(win & set(range(lo, hi)),
+                             f"TMU slice window overlaps {label}")
 
     def test_recent_windows_are_disjoint(self):
         # Four hashed L2 slices, the G6.3 early-Z block and the G7.4 MCU
@@ -1048,6 +1084,22 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_RF_BANKED_WRITES": "RF_BANKED_WRITES",
             "REG_RF_LAST_INFO": "RF_LAST_INFO",
             "REG_RF_END": "RF_END",
+            "REG_TMU_SLICE_BASE": "TMU_SLICE_BASE",
+            "REG_TMU_SLICE_CTL": "TMU_SLICE_CTL",
+            "REG_TMU_SLICE_SLICES": "TMU_SLICE_SLICES",
+            "REG_TMU_SLICE_CUS": "TMU_SLICE_CUS",
+            "REG_TMU_SLICE_REQS": "TMU_SLICE_REQS",
+            "REG_TMU_SLICE_RESPS": "TMU_SLICE_RESPS",
+            "REG_TMU_SLICE_TEXELS": "TMU_SLICE_TEXELS",
+            "REG_TMU_SLICE_FAULTS": "TMU_SLICE_FAULTS",
+            "REG_TMU_SLICE_STALLS": "TMU_SLICE_STALLS",
+            "REG_TMU_SLICE_PORT_BASE": "TMU_SLICE_PORT_BASE",
+            "REG_TMU_SLICE_PORT_STRIDE": "TMU_SLICE_PORT_STRIDE",
+            "REG_TMU_SLICE_PORT_REQS": "TMU_SLICE_PORT_REQS",
+            "REG_TMU_SLICE_PORT_RESPS": "TMU_SLICE_PORT_RESPS",
+            "REG_TMU_SLICE_PORT_TEXELS": "TMU_SLICE_PORT_TEXELS",
+            "REG_TMU_SLICE_PORT_FAULTS": "TMU_SLICE_PORT_FAULTS",
+            "REG_TMU_SLICE_END": "TMU_SLICE_END",
             "REG_L2_PIPE_CFG": "L2_PIPE_CFG",
             "REG_L2_PIPE_MAX_OUT": "L2_PIPE_MAX_OUT",
             "REG_L2_PIPE_BUSY_CYCLES": "L2_PIPE_BUSY_CYCLES",

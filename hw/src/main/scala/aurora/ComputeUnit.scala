@@ -22,10 +22,10 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   val l1d = Module(new L1D(c))
   val l1i = Module(new L1I(c))
   val smem = Module(new SharedMem(c))
-  val tmu = Module(new TextureUnit(c))
   // Renamed module so `CU.sv` does not define a second `MemArbiter`
   // (the top has its own); see Memory.scala.
   val arb = Module(new CuMemArbiter(c))
+  val tmuStats = WireDefault(0.U.asTypeOf(new TexStats))
 
   core.io.launch <> io.launch
   core.io.clockCount := io.clockCount
@@ -66,37 +66,79 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   core.io.iresp <> l1i.io.resp
   core.io.sreq <> smem.io.req
   core.io.sresp <> smem.io.resp
-  core.io.treq <> tmu.io.req
-  core.io.tresp <> tmu.io.resp
 
   arb.io.in(0) <> l1d.io.mem
   arb.io.in(1) <> l1i.io.mem
-  if (c.sharedL1t) {
-    val creq = tmu.io.sharedReq.get
-    val cureq = io.sharedTexReq.get
-    cureq.valid := creq.valid
-    cureq.bits := creq.bits
-    creq.ready := cureq.ready
-    val tresp = tmu.io.sharedResp.get
-    val curesp = io.sharedTexResp.get
-    tresp.valid := curesp.valid
-    tresp.bits := curesp.bits
-    curesp.ready := tresp.ready
-    tmu.io.sharedStats.get := io.sharedTexStats.get
-    // The sharedL1t TMU does not use the private cache memory port; tie off
-    // its remaining inputs so the CU block has no uninitialized sinks.
-    tmu.io.mem.req.ready := false.B
-    tmu.io.mem.resp.valid := false.B
-    tmu.io.mem.resp.bits := 0.U.asTypeOf(new AuroraMemResp(c))
-    arb.io.in(2).req.valid := false.B
-    arb.io.in(2).req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
-    arb.io.in(2).resp.ready := false.B
+  if (c.tmuSlices == 1) {
+    val tmu = Module(new TextureUnit(c))
+    core.io.treq <> tmu.io.req
+    core.io.tresp <> tmu.io.resp
+    if (c.sharedL1t) {
+      val creq = tmu.io.sharedReq.get
+      val cureq = io.sharedTexReq.get
+      cureq.valid := creq.valid
+      cureq.bits := creq.bits
+      creq.ready := cureq.ready
+      val tresp = tmu.io.sharedResp.get
+      val curesp = io.sharedTexResp.get
+      tresp.valid := curesp.valid
+      tresp.bits := curesp.bits
+      curesp.ready := tresp.ready
+      tmu.io.sharedStats.get := io.sharedTexStats.get
+      // The sharedL1t TMU does not use the private cache memory port; tie off
+      // its remaining inputs so the CU block has no uninitialized sinks.
+      tmu.io.mem.req.ready := false.B
+      tmu.io.mem.resp.valid := false.B
+      tmu.io.mem.resp.bits := 0.U.asTypeOf(new AuroraMemResp(c))
+      arb.io.in(2).req.valid := false.B
+      arb.io.in(2).req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+      arb.io.in(2).resp.ready := false.B
+    } else {
+      arb.io.in(2) <> tmu.io.mem
+    }
+    tmu.io.invalidate := io.launch.fire || io.tmuInvalidate
+    tmu.io.perfClear := io.perfClear
+    tmuStats := tmu.io.stats
   } else {
-    arb.io.in(2) <> tmu.io.mem
+    // G6.6s opt-in bounded multi-slice texture requester contexts: four
+    // per-warp request/response slices share the existing sampler/cache
+    // through TmuSliceUnit (which can also forward to the shared L1T service).
+    val unit = Module(new TmuSliceUnit(c))
+    for (s <- 0 until c.tmuSlices) {
+      core.io.tmuReqVec.get(s) <> unit.io.req(s)
+      core.io.tmuRespVec.get(s) <> unit.io.resp(s)
+    }
+    // The legacy single-TMU core ports are unused in the opt-in profile.
+    core.io.treq.ready := false.B
+    core.io.tresp.valid := false.B
+    core.io.tresp.bits := 0.U.asTypeOf(new TexResp(c))
+    if (c.sharedL1t) {
+      val creq = unit.io.sharedReq.get
+      val cureq = io.sharedTexReq.get
+      cureq.valid := creq.valid
+      cureq.bits := creq.bits
+      creq.ready := cureq.ready
+      val tresp = unit.io.sharedResp.get
+      val curesp = io.sharedTexResp.get
+      tresp.valid := curesp.valid
+      tresp.bits := curesp.bits
+      curesp.ready := tresp.ready
+      unit.io.sharedStats.get := io.sharedTexStats.get
+      unit.io.mem.req.ready := false.B
+      unit.io.mem.resp.valid := false.B
+      unit.io.mem.resp.bits := 0.U.asTypeOf(new AuroraMemResp(c))
+      arb.io.in(2).req.valid := false.B
+      arb.io.in(2).req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+      arb.io.in(2).resp.ready := false.B
+    } else {
+      arb.io.in(2) <> unit.io.mem
+    }
+    unit.io.invalidate := io.launch.fire || io.tmuInvalidate
+    unit.io.perfClear := io.perfClear
+    tmuStats := unit.io.stats
+    io.tmuSliceStats.get := unit.io.sliceStats
   }
   io.mem <> arb.io.out
-  tmu.io.invalidate := io.launch.fire || io.tmuInvalidate
-  tmu.io.perfClear := io.perfClear
 
   // Coalescer counters (docs/03-memory-model.md §3.2): one L1D request per
   // line or per lane, and one L1D -> L2 request per fill/strobed write.
@@ -256,10 +298,10 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.perf.iWays := l1i.io.stats.ways
   io.perf.iMshrEntries := l1i.io.stats.mshrEntries
   io.perf.iLineBytes := l1i.io.stats.lineBytes
-  io.perf.tmuReqs := tmu.io.stats.cache.reqs
-  io.perf.tmuHits := tmu.io.stats.cache.hits
-  io.perf.tmuMisses := tmu.io.stats.cache.misses
-  io.perf.tmuTexels := tmu.io.stats.texels
+  io.perf.tmuReqs := tmuStats.cache.reqs
+  io.perf.tmuHits := tmuStats.cache.hits
+  io.perf.tmuMisses := tmuStats.cache.misses
+  io.perf.tmuTexels := tmuStats.texels
 
   if (c.useMmu) {
     val mmuArb = Module(new MmuPortArbiter)

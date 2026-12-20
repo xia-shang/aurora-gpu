@@ -25,4 +25,10 @@ object TmuGen extends App {
     s"mshrs=${cs.sharedL1tMshrEntries})")
   ChiselStage.emitSystemVerilogFile(new SharedTextureCache(cs, 4),
     Array("--target-dir", out))
+  // G6.6s standalone multi-slice texture requester unit bench (four slices
+  // sharing one sampler/cache, private per-CU 4 KiB cache geometry).
+  val csl = SimConfig().copy(tmuSlices = 4, warpsPerCU = 4, sharedL1t = false)
+  println(s"[aurora] elaborating TmuSliceUnit (${csl.tmuSlices} slices) -> $out")
+  ChiselStage.emitSystemVerilogFile(new TmuSliceUnit(csl),
+    Array("--target-dir", out))
 }
