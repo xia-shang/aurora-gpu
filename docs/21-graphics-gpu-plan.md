@@ -11,21 +11,15 @@ decomposition, gap table and A0–A6 evolution phases are in
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md).
 
 **Snapshot (2026-12-20).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-
 de-tensor) is complete. Latest merged increments: G6.6n seamless cross-face
 cube filtering, G6.5h 4x/8x alpha-to-coverage/alpha-to-one, A2e hardware
 completion-queue writer/DMA/IRQ, G2.8 scalar 64-bit global memory, G6.3e 4x/8x
 per-sample MSAA early-Z/Hi-Z, G6.6o rotated elliptical anisotropy + cube
 shadows, A5b hardware COPY/FILL, G2.9 64-bit shared-memory lowering + bounded
 atomics, G4.2f L2 ECC scrub-on-read + bounded cache-policy hints, A5c
-COPY/FILL byte-granular memmove/scatter-gather/firmware producer, A5d bounded
-asynchronous physical COPY/FILL/list DMA ring with independent master,
-completion records/fences/IRQ and compute overlap, G2.9b
+COPY/FILL byte-granular memmove/scatter-gather/firmware producer, G2.9b
 all-selector 64-bit global/shared atomics, G6.6p 3D/volume/shadow-compare
 anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives,
-
-
-
 A4a/A1e graphics MMU translation, the bounded Vulkan 1.3 `copy_commands2`
 copy/blit/resolve increment, G6.9f dynamic colour AVERAGE resolves and
 combined D24S8/D32S8 depth/stencil attachments/resolve modes, G6.2e four
@@ -34,14 +28,19 @@ multi-level Hi-Z + all-eight-compare exact early-Z, G5.x scalar 64-bit
 SPIR-V breadth with `shaderInt64` advertised, G2.10 bounded 128-bit global
 vector memory, G3.5d opt-in L1D/L2 sector-fill MSHRs, G6.6q opt-in shared
 cross-CU read-only L1T cache, A2g batched completion-event queue/IRQ
-coalescing/persistence and opt-in A2f bounded mid-workgroup SIMT+LDS
-checkpoint/restore. Combined batch-5 evidence is in
-[`06-verification.md`](06-verification.md) §9: 163 CTest entries / 97
-`SKIP_RETURN_CODE` rows without optional simulators or `DEQP_VK_BIN`, host
-CTest `-E 'sim|rtl'` 61 rows (60 passed + `cts_deqp_api` skipped in 41.59 s),
-Python 622 tests / 5 skipped; default contracts confirmed unchanged (vecadd
-1,018 / saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid
-cycles / `max_pending=2`; L1D 410; L1I 306; L2 1,064).
+coalescing/persistence, opt-in A2f bounded mid-workgroup SIMT+LDS
+checkpoint/restore, G4.4 bounded two-stage graphics SV39 translation
+(`TS_MMU_*`), G6.5j opt-in dual-lane 1x ROP (`ROP_WIDE_*`), G3.2/G3.1b
+opt-in banked RF/operand collector (`RF_*`), G4.2g opt-in bounded external
+memory controller (`MEMCTL_*`), G6.6r 3D Grad/Lod + all-14 standard 2D ASTC
+LDR footprints and A5d physical async COPY/FILL/list DMA with independent
+master/completion/fence/IRQ and compute overlap (`DMA_*`). Combined batch-6
+evidence is in [`06-verification.md`](06-verification.md) §9: 173 CTest
+entries / 105 `SKIP_RETURN_CODE` rows without optional simulators or
+`DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` 62 rows (61 passed + `cts_deqp_api`
+skipped in 81.59 s), Python 642 tests / 5 skipped; default contracts confirmed
+unchanged (vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 cycles; G3
+`g3_dual_mem` 297 grid cycles / `max_pending=2`; L1D 410; L1I 306; L2 1,064).
 Merged on master:
 - **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
   indexed draw, restart, adjacency, instancing/divisors, wide lines 1..8),
@@ -325,15 +324,15 @@ slices with explicit acceptance and disjoint ownership; **In progress / Review**
 (agents commit on their own worktrees and never merge/push); **Backlog** =
 umbrella programs, follow-ups after active slices, or external-blocked work;
 **Done** = merged, verified and documented. The current Ready queue (priority
-order) is: G6.9g render-pass secondary command buffers/multi-subpass/input
-attachments; G5.4 robust access/null descriptors and descriptor-indexing
-breadth; G6.6r.2 bounded ASTC HDR/3-partition/nonstandard footprint/partial
-compressed-copy breadth; A5d.2 true graphics/compute physical pipeline overlap;
-G4.2g.2 128 B L2 line/write-back/cache-policy/compressed-backing breadth;
-A3.2 opt-in scalar/SGPR uniform datapath and export bus; A2h protected queue
-doorbell and message-signalled interrupt delivery. See **§11** for the
-real-world scenario mapping, active slice tracking, backlog structure and
-acceptance blueprint.
+order) is: A5d.2 true graphics/compute physical pipeline overlap; G6.6r.2
+bounded ASTC HDR/3-partition/nonstandard footprint/partial compressed-copy
+breadth; G4.2g.2 128 B L2 line/write-back/cache-policy/compressed-backing
+breadth; A3.2 opt-in scalar/SGPR uniform datapath and export bus; A2h protected
+queue doorbell and message-signalled interrupt delivery. G6.9g render-pass
+secondary command buffers/multi-subpass/input attachments and G5.4 robust
+access/null descriptors + descriptor-indexing breadth are active worktrees. See
+**§11** for the real-world scenario mapping, active slice tracking, backlog
+structure and acceptance blueprint.
 
 ## 8. Evidence rules
 
@@ -424,24 +423,26 @@ loud rejection for unsupported combinations.
 
 ### 11.3 Ready queue detail and sequencing
 
-| Priority | Ready slice | Why now (scenario) | Acceptance focus |
+| Priority / status | Slice | Why now (scenario) | Acceptance focus |
 |---|---|---|---|
-| 1 | **G6.9g** render-pass secondary command buffers, multi-subpass and input attachments | Closes a major real-application gap after dynamic rendering/MRT/resolve: deferred/UI-over-scene composition without host fallbacks | Strict validation + RefBackend/RTL byte-exact pixels; unsupported combinations loud; existing defaults unchanged |
-| 2 | **A5d.2** true graphics/compute physical pipeline overlap | The async DMA/master slice shows real overlap is possible; next step is separating physical graphics/compute progress and independent fences/ordering | Braided timeline/overlap evidence, hazard negative matrix, default serial cycle contracts unchanged |
-| 3 | **G5.4** robust access/null descriptors + image-array/update-after-bind descriptor breadth | Real compute/graphics shaders index image/sampler arrays with partially bound/update-after-bind descriptors; needed for dEQP breadth | Feature query/validation matrix, RefBackend+RTL differentials, explicit loud unsupported forms |
-| 4 | **G6.6r.2** ASTC HDR/3-partition/nonstandard footprint + partial compressed-copy breadth | Extends the landed all-14 LDR ASTC contract toward content-pipeline asset breadth | Shared exact integer decoder/RTL/RefBackend bytes, edge/copy negative matrix, no silent overclaim |
-| 5 | **G4.2g.2** 128 B L2 line/write-back + compressed backing + per-request policy sideband | Memory-bound workloads need bigger line/policy options beyond the bounded 64 B controller profile | Exact coherence/ECC/compression/atomic behavior, opt-in bandwidth/cycles, default 64 B contract unchanged |
-| 6 | **A3.2** scalar/SGPR uniform datapath and export bus | Real shaders/compute spend issue/read bandwidth on uniform/address math; build on landed banked RF/collector | Chisel/Verilator/RTL exact corpus, measured issue/cycle/bank evidence, disjoint host window if needed |
-| 7 | **A2h** protected queue doorbell and message-signalled interrupt | Multi-process OS integration needs isolated doorbells and efficient notification rather than shared polling | Firmware/RTL fault/IRQ tests, owner/queue validation, legacy path/cycle contracts unchanged |
+| In progress | **G6.9g** render-pass secondary command buffers, multi-subpass and input attachments | Closes a major real-application gap after dynamic rendering/MRT/resolve: deferred/UI-over-scene composition without host fallbacks | Strict validation + RefBackend/RTL byte-exact pixels; unsupported combinations loud; existing defaults unchanged |
+| Ready 1 | **A5d.2** true graphics/compute physical pipeline overlap | The async DMA/master slice shows real overlap is possible; next step is separating physical graphics/compute progress and independent fences/ordering | Braided timeline/overlap evidence, hazard negative matrix, default serial cycle contracts unchanged |
+| In progress | **G5.4** robust access/null descriptors + image-array/update-after-bind descriptor breadth | Real compute/graphics shaders index image/sampler arrays with partially bound/update-after-bind descriptors; needed for dEQP breadth | Feature query/validation matrix, RefBackend+RTL differentials, explicit loud unsupported forms |
+| Ready 2 | **G6.6r.2** ASTC HDR/3-partition/nonstandard footprint + partial compressed-copy breadth | Extends the landed all-14 LDR ASTC contract toward content-pipeline asset breadth | Shared exact integer decoder/RTL/RefBackend bytes, edge/copy negative matrix, no silent overclaim |
+| Ready 3 | **G4.2g.2** 128 B L2 line/write-back + compressed backing + per-request policy sideband | Memory-bound workloads need bigger line/policy options beyond the bounded 64 B controller profile | Exact coherence/ECC/compression/atomic behavior, opt-in bandwidth/cycles, default 64 B contract unchanged |
+| Ready 4 | **A3.2** scalar/SGPR uniform datapath and export bus | Real shaders/compute spend issue/read bandwidth on uniform/address math; build on landed banked RF/collector | Chisel/Verilator/RTL exact corpus, measured issue/cycle/bank evidence, disjoint host window if needed |
+| Ready 5 | **A2h** protected queue doorbell and message-signalled interrupt | Multi-process OS integration needs isolated doorbells and efficient notification rather than shared polling | Firmware/RTL fault/IRQ tests, owner/queue validation, legacy path/cycle contracts unchanged |
 
-**Active/verification wave (prioritized in parallel worktrees):** G4.4
-two-stage graphics translation (`TS_MMU_*`), G6.5j opt-in dual-lane 1× ROP
-(`ROP_WIDE_*`), G3.2/G3.1b banked RF/operand collector (`RF_*`), G4.2g bounded
-external memory controller (`MEMCTL_*`), G6.6r 3D Grad/Lod + all-14 ASTC LDR,
-A5d async COPY/FILL/list DMA (`DMA_*`), plus continuation slices for G6.5j wide
-MSAA/early-Z/MRT ROP, G4.3/G4.4 ATS/PRI/device-TLB shootdown, G6.6q 4-TMU/SM
-or shared-L0 cache, and G8.4 gem5/analytical timing v4. These are merged only
-through the combined batch rebuild and targeted regression.
+**Batch-6 verified foundation and current wave:** G4.4 two-stage graphics
+translation, G6.5j opt-in dual-lane 1x ROP, G3.2/G3.1b banked RF/operand
+collector, G4.2g bounded external memory controller, G6.6r 3D Grad/Lod +
+all-14 ASTC LDR and A5d physical async COPY/FILL/list DMA are merged and
+recorded in docs/06 batch-6 evidence. The next wave is tracked in parallel
+worktrees: G4.3/G4.4 ATS/PRI device-TLB shootdown, G6.5j wide quad ROP
+continuation and G8.4 gem5/analytical timing v4 (in review), G6.6q 4-TMU/SM or
+shared-L0 cache, G6.9g render-pass secondary/subpass/input attachments and
+G5.4 robust access/descriptor-indexing breadth (in progress). These are merged
+only through the combined batch rebuild and targeted regression.
 
 ### 11.4 Backlog structure
 

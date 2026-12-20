@@ -197,7 +197,6 @@ Result on the measured revision:
 | `L2` | 266 | 1 | — | match |
 | `GpuMcu` | 233 | 1 | — | match |
 | `CP` (`CommandProcessor`) | 416 | 1 | — | match |
-
 | `ROP` | 117 | 1 | — | match |
 | `CU` (`ComputeUnit`, fast) | 236 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`, pre-G3.5d) | 169 | 2 | — | pass |
@@ -212,7 +211,7 @@ input. The opt-in wide profile elaborates the same block ABI in its own
 block's `AuroraMemPort` request/response and the new `SECTOR_*` read-only stats
 
 
-outputs: the fresh default-block check on the combined batch-5 revision
+outputs: the fresh default-block check on the combined batch-6 revision
 reports `[abi] L2: 266 / GpuMcu: 233 / CP: 416 / ROP: 117 / CU: 236 ports,
 all OK` (the G3.5d table before the later A2g/A2f/vary4 merges was `L2 266 /
 GpuMcu 221 / CP 395 / ROP 108 / CU 180`; previous pre-G3.5d table was `L2 251
