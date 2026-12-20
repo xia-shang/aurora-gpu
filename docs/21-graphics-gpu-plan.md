@@ -20,6 +20,7 @@ atomics, G4.2f L2 ECC scrub-on-read + bounded cache-policy hints, A5c
 COPY/FILL byte-granular memmove/scatter-gather/firmware producer, G2.9b
 all-selector 64-bit global/shared atomics, G6.6p 3D/volume/shadow-compare
 anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives,
+
 A4a/A1e graphics MMU translation, the bounded Vulkan 1.3 `copy_commands2`
 copy/blit/resolve increment, G6.9f dynamic colour AVERAGE resolves and
 combined D24S8/D32S8 depth/stencil attachments/resolve modes, G6.2e four
@@ -55,7 +56,9 @@ Merged on master:
   256, bounded 4x/8x MSAA derivatives; compute-based geometry staging (no
   hardware GS/TS); `GfxMemTranslator` per-context/shared Sv39 translation of
   rasterizer/ROP/primitive-assembler buffers with `GFX_VM_*`/fault `0x5c`
-  evidence.
+  evidence, plus the opt-in bounded two-stage `TwoStageMmu` graphics path
+  (stage-1 VA->GPA / stage-2 GPA->HPA with `TS_MMU_*` capability/control/
+  stage-attributed fault/counter window `0x1d80..0x1def`, default off).
 - **Vulkan 1.3 graphics + general compute ICD:** dynamic rendering/render
   passes (MRT/shared depth, 4x/8x MSAA), descriptor indexing/BDA subsets
   (host-only BDA; RTL narrow-address rejected), indirect draw/dispatch and
@@ -91,7 +94,8 @@ banking/export/wave64, 4 TMUs/SM and a shared L0/instruction cache, true
 graphics/compute overlap on separate physical pipelines, async multi-queue
 DMA/copy and scanout translation, mid-DRAW/graphics state save/restore and a
 general multi-workgroup checkpoint scheduler beyond the opt-in single-CU A2f
-profile, ATS/two-stage/remote shootdown and MCU IOMMU
+profile, ATS/PRI, remote shootdown, nested two-stage across engines
+(the bounded graphics-path two-stage slice landed) and MCU IOMMU
 unification, hardware geometry/tessellation, anisotropy beyond the bounded
 ellipse and 3D GLSL shadow surface, 128 B L2 lines/per-request policy
 sideband/full memory controller (opt-in bounded sector-fill MSHRs landed in
@@ -263,8 +267,8 @@ Safe parallel bundles:
   covered),
   per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives,
   true graphics/compute overlap, mid-DRAW preemption (A2f covers bounded
-  mid-workgroup compute checkpoint/restore), raster/ROP/DMA MMU
-  translation/two-stage/ATS, wider L2/memory-controller features and a real CTS
+  mid-workgroup compute checkpoint/restore), full nested two-stage/ATS/PRI on
+  all engines and independent DMA/scanout MMU, wider L2/memory-controller features and a real CTS
   subset run.
 - Vulkan ICD: graphics + general-compute subset with dynamic
   rendering/sync2, timeline semaphores (host + CP-fence RTL signal path),

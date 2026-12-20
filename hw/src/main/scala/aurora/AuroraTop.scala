@@ -137,8 +137,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // G4.5: the MCU aperture adds a device-IOMMU page walker and a PASID-table
   // loader master (the aperture data itself still leaves on `mcu.io.mem`).
   val sharedTexArbSlot = cuMasters + 9 + c.numCU
-  val arb = Module(new MemArbiter(c,
-    cuMasters + 9 + c.numCU + (if (c.sharedL1t) 1 else 0)))
+  val gfxS2ArbSlot =
+    cuMasters + 9 + c.numCU + (if (c.sharedL1t) 1 else 0)
+  val arb = Module(new MemArbiter(c, gfxS2ArbSlot + 1))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -168,6 +169,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     arb.io.in(cuMasters + 9 + i) <> cus(i).io.spill
   }
   sharedTexOpt.foreach { st => arb.io.in(sharedTexArbSlot) <> st.io.mem }
+  // G4.4 bounded two-stage stage-2 walker master. Appended after every
+  // pre-existing master so existing arbitration order/cycles are unchanged;
+  // it only issues when the opt-in stage-2 translation is active.
+  arb.io.in(gfxS2ArbSlot) <> gfx.io.mmuMemS2
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
@@ -670,6 +675,17 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   shFlushVmidPulse := false.B
   val shFlushVmidVal = RegInit(0.U(8.W))
   val mmuVmid = RegInit(0.U(8.W))
+  // G4.4 bounded two-stage translation controls (window 0x1d80..0x1def).
+  val tsMmuEnable = RegInit(false.B)
+  val tsMmuSatpLo = RegInit(0.U(32.W))
+  val tsMmuSatpHi = RegInit(0.U(32.W))
+  val tsFlushPulse = RegInit(false.B)
+  tsFlushPulse := false.B
+  val tsFlushAsidPulse = RegInit(false.B)
+  tsFlushAsidPulse := false.B
+  val tsFlushAsidVal = RegInit(0.U(MMU.ASID_BITS.W))
+  val tsMmuSatp = Cat(tsMmuSatpHi, tsMmuSatpLo)
+  val tsConfigOk = (tsMmuSatp(63, 60) === 8.U) && !tsMmuSatp(43, 28).orR
   val anyMmuFlush = mmuFlush || shFlushAllPulse
   val anyMmuFlushAsid = mmuFlushAsid || shFlushAsidPulse
   val anyMmuFlushAsidVal =
@@ -784,6 +800,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   gfx.io.flushAsid := cpAutoFlushAsid || cpVmFlushAsidPulse || anyMmuFlushAsid
   gfx.io.flushAsidVal := Mux(cpAutoFlushAsid, cpAutoFlushAsidVal,
     Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, anyMmuFlushAsidVal))
+  gfx.io.s2Enable := tsMmuEnable
+  gfx.io.s2Satp := tsMmuSatp
+  gfx.io.tsFlush := tsFlushPulse
+  gfx.io.tsFlushAsid := tsFlushAsidPulse
+  gfx.io.tsFlushAsidVal := tsFlushAsidVal
   val gfxFaultClearPulse = RegInit(false.B)
   gfxFaultClearPulse := false.B
   gfx.io.faultClear := gfxFaultClearPulse || anyMmuFlush || shAppliedFlush
@@ -1406,6 +1427,45 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
             gfx.io.fault.vmid, gfx.io.fault.asid),
       HostRegs.GFX_VM_FAULT_CLEAR.U(16.W) -> 0.U(32.W),
       HostRegs.GFX_VM_SHARED_FAULT_COUNT.U(16.W) -> shStats.faultGraphics,
+      // G4.4 bounded two-stage translation window (0x1d80..0x1def).
+      HostRegs.TS_MMU_CAP.U(16.W) ->
+        Mux(!c.sharedMmu.B, HostRegs.TS_MMU_CAP_VALUE.U(32.W), 0.U(32.W)),
+      HostRegs.TS_MMU_CTL.U(16.W) -> Cat(0.U(31.W), tsMmuEnable),
+      HostRegs.TS_MMU_S2_SATP_LO.U(16.W) -> tsMmuSatpLo,
+      HostRegs.TS_MMU_S2_SATP_HI.U(16.W) -> tsMmuSatpHi,
+      HostRegs.TS_MMU_FLUSH.U(16.W) -> 0.U(32.W),
+      HostRegs.TS_MMU_FLUSH_ASID.U(16.W) -> 0.U(32.W),
+      HostRegs.TS_MMU_STATUS.U(16.W) ->
+        Cat(0.U(28.W),
+            (if (!c.sharedMmu) 1.U(1.W) else 0.U(1.W)),
+            gfx.io.tsStats.busy, tsConfigOk, tsMmuEnable),
+      HostRegs.TS_MMU_REQUESTS.U(16.W) -> gfx.io.tsStats.requests,
+      HostRegs.TS_MMU_STAGE1_TLB_HITS.U(16.W) -> gfx.io.tsStats.stage1TlbHits,
+      HostRegs.TS_MMU_STAGE1_TLB_MISSES.U(16.W) -> gfx.io.tsStats.stage1TlbMisses,
+      HostRegs.TS_MMU_STAGE2_TLB_HITS.U(16.W) -> gfx.io.tsStats.stage2TlbHits,
+      HostRegs.TS_MMU_STAGE2_TLB_MISSES.U(16.W) -> gfx.io.tsStats.stage2TlbMisses,
+      HostRegs.TS_MMU_STAGE1_WALKS.U(16.W) -> gfx.io.tsStats.stage1Walks,
+      HostRegs.TS_MMU_STAGE2_WALKS.U(16.W) -> gfx.io.tsStats.stage2Walks,
+      HostRegs.TS_MMU_WALK_LINES.U(16.W) -> gfx.io.tsStats.walkLines,
+      HostRegs.TS_MMU_TRANSLATIONS.U(16.W) -> gfx.io.tsStats.translations,
+      HostRegs.TS_MMU_STAGE1_FAULTS.U(16.W) -> gfx.io.tsStats.stage1Faults,
+      HostRegs.TS_MMU_STAGE2_FAULTS.U(16.W) -> gfx.io.tsStats.stage2Faults,
+      HostRegs.TS_MMU_REJECTS.U(16.W) -> gfx.io.tsStats.rejects,
+      HostRegs.TS_MMU_LAST_FAULT_INFO.U(16.W) ->
+        Cat(0.U(19.W), gfx.io.fault.stage, 0.U(1.W),
+            gfx.io.fault.write, gfx.io.fault.valid, gfx.io.fault.code),
+      HostRegs.TS_MMU_LAST_FAULT_VA_LO.U(16.W) -> gfx.io.fault.addr(31, 0),
+      HostRegs.TS_MMU_LAST_FAULT_VA_HI.U(16.W) -> gfx.io.fault.addr(63, 32),
+      HostRegs.TS_MMU_LAST_FAULT_GPA_LO.U(16.W) -> gfx.io.fault.gpa(31, 0),
+      HostRegs.TS_MMU_LAST_FAULT_GPA_HI.U(16.W) ->
+        Cat(0.U(24.W), gfx.io.fault.gpa(39, 32)),
+      HostRegs.TS_MMU_LAST_FAULT_TAGS.U(16.W) ->
+        Cat(0.U(6.W), gfx.io.fault.stage, gfx.io.fault.engine,
+            gfx.io.fault.context(4, 0), gfx.io.fault.vmid,
+            gfx.io.fault.asid),
+      HostRegs.TS_MMU_FAULT_CLEAR.U(16.W) -> 0.U(32.W),
+      HostRegs.TS_MMU_FLUSH_COUNT.U(16.W) -> gfx.io.tsStats.flushCount,
+      HostRegs.TS_MMU_FLUSH_ASID_COUNT.U(16.W) -> gfx.io.tsStats.flushAsidCount,
       // G7.6b precise fault evidence (CP per context, CU0 sticky).
       HostRegs.CP_CTX_FAULT_PC.U(16.W) -> cpSelFaultEv.pc,
       HostRegs.CP_CTX_FAULT_ADDR_LO.U(16.W) -> cpSelFaultEv.addr(31, 0),
@@ -1906,6 +1966,23 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         shFlushVmidPulse := true.B
       }
       is(HostRegs.SH_MMU_VMID.U(16.W)) { mmuVmid := io.host.wdata(7, 0) }
+      is(HostRegs.TS_MMU_CTL.U(16.W)) { tsMmuEnable := io.host.wdata(0) }
+      is(HostRegs.TS_MMU_S2_SATP_LO.U(16.W)) {
+        tsMmuSatpLo := io.host.wdata
+      }
+      is(HostRegs.TS_MMU_S2_SATP_HI.U(16.W)) {
+        tsMmuSatpHi := io.host.wdata
+      }
+      is(HostRegs.TS_MMU_FLUSH.U(16.W)) {
+        when(io.host.wdata(0)) { tsFlushPulse := true.B }
+      }
+      is(HostRegs.TS_MMU_FLUSH_ASID.U(16.W)) {
+        tsFlushAsidVal := io.host.wdata(MMU.ASID_BITS - 1, 0)
+        tsFlushAsidPulse := true.B
+      }
+      is(HostRegs.TS_MMU_FAULT_CLEAR.U(16.W)) {
+        when(io.host.wdata(0)) { gfxFaultClearPulse := true.B }
+      }
       is(HostRegs.L2_CTL.U(16.W)) {
         // Runtime L2 enable for the on/off differential. Flush/invalidate are
         // one-cycle requests latched by the L2; the host polls L2_STATUS. The

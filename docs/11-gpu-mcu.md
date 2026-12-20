@@ -86,7 +86,8 @@ front-end work still missing: true overlapping graphics+compute execution on
 separate physical engines, full scatter/gather or multi-entry hardware
 completion queues, MSI/message-signalled interrupts or a hardware-protected
 consumer doorbell, shared CP/DMA IOMMU translation across all engines,
-two-stage/ATS translation, full CU state save/restore for DRAW, CU/raster/ROP
+ATS/PRI translation, remote device-TLB invalidation, full CU state
+save/restore for DRAW, CU/raster/ROP
 drain on reset, host-coherent (or uncached) ring publication, MCU I-cache/MPU/
 ECC, real clock/power-domain gating (G7.4/A2 provide the functional idle
 state/counters and separated service opcode space only), authenticated boot
@@ -623,7 +624,11 @@ firmware changes `IOMMU_PASID` only while quiescent. A fault is contained: the
 faulting aperture read returns `0xffff_ffff`, a faulting write is dropped, and
 the fault record keeps the code, exact IOVA, PASID and access type. The CP and
 its ring/descriptor fetches are **not** translated in this increment; they
-still use physical addresses.
+still use physical addresses. The top-level bounded two-stage slice
+(`TS_MMU_*`, `0x1d80..0x1def`) covers only the per-engine graphics memory
+translator (`GfxMemTranslator`), not this MCU aperture; unifying the aperture
+with a shared hierarchy and ATS/PRI remains open (`docs/mmu-integration.md`
+§9).
 
 ## 4. Firmware ABI (mailbox)
 
@@ -1702,8 +1707,9 @@ without touching another context.
 - **No instruction cache / no MCU-local MMU.** Firmware executes from local
   SRAM; external instruction fetch works through the aperture but is slow and
   untested. The G4.5 IOMMU translates only the MCU aperture's *data* path, not
-  instruction fetches or the SRAM bus. No user/kernel isolation, no MPU/PMEM,
-  no ECC on the SRAM.
+  instruction fetches or the SRAM bus, and remains single-stage (the G4.4
+  two-stage slice is confined to the top-level graphics translator). No
+  user/kernel isolation, no MPU/PMEM, no ECC on the SRAM.
 - **Preemption is at command boundaries.** The CP executes one command at a
   time and `preempt` takes effect only between commands; there is no
   mid-command abort/drain. A production GPU needs CP command-abort/drain plus

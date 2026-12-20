@@ -624,6 +624,49 @@ object HostRegs {
   val SECTOR_L2_MASK_MERGES = 0x1d7c // RO L2 MSHR merges that widened the mask
   val SECTOR_END = 0x1d80
 
+  // G4.4 bounded two-stage translation window (0x1d80..0x1def), in the free
+  // gap between SECTOR_END and the COPY/FILL window at 0x1e00. It exposes
+  // the graphics-path two-stage unit's capability, control, sticky fault
+  // (including stage attribution and intermediate GPA) and counters. All
+  // counters/faults read zero when stage 2 is disabled; the capability word
+  // reports zero in builds without the per-engine two-stage path. See
+  // docs/mmu-integration.md §9.
+  val TS_MMU_BASE = 0x1d80
+  val TS_MMU_CAP = 0x1d80            // RO capability/version word
+  val TS_MMU_CTL = 0x1d84            // RW bit0: enable stage 2
+  val TS_MMU_S2_SATP_LO = 0x1d88     // RW stage-2 satp[31:0]
+  val TS_MMU_S2_SATP_HI = 0x1d8c     // RW stage-2 satp[63:32]
+  val TS_MMU_FLUSH = 0x1d90          // W1P bit0: flush both stages
+  val TS_MMU_FLUSH_ASID = 0x1d94     // W: flush both stages for ASID wdata[8:0]
+  val TS_MMU_STATUS = 0x1d98         // RO [0] enabled, [1] s2 config ok,
+                                     //    [2] busy, [3] path available
+  val TS_MMU_REQUESTS = 0x1d9c       // RO accepted translated requests
+  val TS_MMU_STAGE1_TLB_HITS = 0x1da0
+  val TS_MMU_STAGE1_TLB_MISSES = 0x1da4
+  val TS_MMU_STAGE2_TLB_HITS = 0x1da8
+  val TS_MMU_STAGE2_TLB_MISSES = 0x1dac
+  val TS_MMU_STAGE1_WALKS = 0x1db0
+  val TS_MMU_STAGE2_WALKS = 0x1db4
+  val TS_MMU_WALK_LINES = 0x1db8
+  val TS_MMU_TRANSLATIONS = 0x1dbc    // RO completed VA->GPA->HPA translations
+  val TS_MMU_STAGE1_FAULTS = 0x1dc0
+  val TS_MMU_STAGE2_FAULTS = 0x1dc4
+  val TS_MMU_REJECTS = 0x1dc8         // RO stage-2 config/range rejections
+  val TS_MMU_LAST_FAULT_INFO = 0x1dcc // RO [7:0] code, [8] valid, [9] write,
+                                      //    [10] exec, [12:11] stage
+  val TS_MMU_LAST_FAULT_VA_LO = 0x1dd0
+  val TS_MMU_LAST_FAULT_VA_HI = 0x1dd4
+  val TS_MMU_LAST_FAULT_GPA_LO = 0x1dd8
+  val TS_MMU_LAST_FAULT_GPA_HI = 0x1ddc
+  val TS_MMU_LAST_FAULT_TAGS = 0x1de0 // RO [8:0] ASID, [16:9] VMID,
+                                      //    [21:17] context, [23:22] engine,
+                                      //    [25:24] stage
+  val TS_MMU_FAULT_CLEAR = 0x1de4     // W1P bit0: clear sticky fault valid
+  val TS_MMU_FLUSH_COUNT = 0x1de8
+  val TS_MMU_FLUSH_ASID_COUNT = 0x1dec
+  val TS_MMU_END = 0x1df0
+  val TS_MMU_CAP_VALUE = 0x27191f
+
   // A5b/A5c bounded COPY/FILL engine evidence window (0x1e00..0x1e73), in the
   // free tail after the extended L2 slice/QoS windows and before the
   // assembler window at 0x2000. Counters are free-running since block reset;

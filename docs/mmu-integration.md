@@ -49,6 +49,18 @@ a zero-latency combinational physical pass-through and the reset default.
 launch (two 32-lane warps) that translates fetch and data on both warps and
 writes 64 verified results, plus a sustained 128-round both-valid
 `MmuArbiterSpec` run that checks the owner alternates with no starvation.
+**G4.4 bounded two-stage slice (this increment):** the graphics memory path
+(`GfxMemTranslator`, per-engine builds) now has an opt-in two-stage Sv39
+translator (`TwoStageMmu.scala`): stage 1 maps VA->GPA through the active
+graphics `satp` and stage 2 maps GPA->HPA through a second Sv39 root, with a
+separate stage-2 walker master and per-stage TLB/PWC/walk counters and fault
+attribution (`stage=1`/`stage=2`, codes 10/11 for unsupported stage-2
+configuration/GPA range). Stage 2 is disabled at reset (`TS_MMU_CTL=0`) and the
+default single-stage path is a combinational pass-through with unchanged cycle
+contracts. The contract, host window `0x1d80..0x1def` and honest limits
+(stage-1 table addresses remain physical, no nested PTE GPA walk, no ATS/PRI)
+are in §9.
+
 Every
 `ComputeUnit` instantiates one `MMU` in its own clock domain when
 `AuroraConfig.useMmu=true`; the LSU translates global `LDG`/`STG`/`LD`/`ST`
@@ -78,6 +90,9 @@ Verification status (this branch):
 | A1a CP-VM full RTL | `python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim` | PASS, vecadd 32/32, ctx0 req=6 hit=3 miss=3 walks=3 lines=5 flushAsid=2, ctx2 fault `0x49`/MMU code 2 + clearFault recovery; `CP_VM_*` window `0x1600..0x1630` |
 | A1d shared MMU/TLB unit | `python3 tests/shared_mmu/run_shared_mmu.py` | PASS, 26 requests (CP/CU sharing, PWC reuse, ASID/VMID isolation, global, flush-all/asid/vmid, concurrent drain 20/16 cycles, faults CP=2 CU-data=3 CU-fetch=1) |
 | A1d shared MMU/TLB full RTL | `AURORA_SHARED_MMU=1 JOBS=2 scripts/build_sim.sh` + `python3 tests/run_shared_mmu_sim.py --sim build/obj_dir_shared/aurora_sim` | PASS, 4,769 cycles; two contexts same-VA private pages, remap+flush-by-ASID, fault/recovery, legacy physical bypass; shared req=31 hit=25 miss=6 walks=6 pwc=8 lines=8 shootdowns=5 invalidated=37 drain=5/1 |
+| G4.4 two-stage unit | `python3 tests/two_stage/run_two_stage.py` | PASS, 22 requests / 371 cycles, stage1 hit=5 miss=14 walk=14, stage2 hit=2 miss=10 walk=10, lines=43, translations=9, stage1 faults=4, stage2 faults=3, rejects=4 |
+| G4.4 two-stage model | `PYTHONPATH=sw:tests python3 -m unittest tests.test_two_stage_mmu_model` | 10 tests pass (stage attribution, config/range rejection, seeded random) |
+| G4.4 two-stage full RTL | `python3 tests/run_two_stage_sim.py --sim build/obj_dir/aurora_sim` | PASS, raw graphics job byte-exact baseline vs VA->GPA->HPA; stage-2 remap+flush; counters/status; see §9.4 |
 | Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 391 tests, 5 skipped, OK (host-register layout test updated for the `CP_VM_*` window) |
 | SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (Verilator walltime 250.6 s, 1.35 GB allocated) |
 | SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 211,244 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` / `IFETCH OK` / `IFETCH FAULT OK` / `MMU 2WARP OK` (see §4) |
@@ -767,12 +782,14 @@ leaf and the two G4.4c two-warp leaves.
 - Instruction fetch is translated only when `MMU_ENABLE=1`; the code VA is
   32 bits (`codeAddr + entryPc`), so a kernel must live below 4 GiB. The
   fetch stream uses the shared per-CU MMU/walker, not a dedicated fetch uTLB
-  or a shared GPU MMU. There is no two-stage fetch translation and no
+  or a shared GPU MMU. There is no two-stage fetch translation (the bounded
+  two-stage slice in §9 covers the graphics data ports only) and no
   remote/device fetch-TLB shootdown. A code page rewrite is made visible by
   `MMU_FLUSH`/`MMU_FLUSH_ASID` or a launch-time L1I flush, not by hardware
   coherence.
 - The ASID is a 9-bit cache tag, not a PASID: there is no per-warp/per-process
-  PASID field, no two-stage translation and no shared GPU MMU. Each CU keeps
+  PASID field and no shared GPU MMU (a bounded graphics-path two-stage unit
+  landed in §9 without ATS/PRI). Each CU keeps
   its own TLB/PWC, so a shootdown is broadcast to every CU in the SoC but
   there is no remote/device TLB protocol. G7.2 makes `satp`/`enable` per CP
   context and switches them at command boundaries, but it does not add a
@@ -793,9 +810,10 @@ leaf and the two G4.4c two-warp leaves.
   TLB/PWC; it is not yet a shared GPU MMU/TLB hierarchy in the default build
   (A1d is opt-in). Rasterizer/ROP and primitive-assembler graphics traffic is
   translated per active context or by the legacy host `MMU_*` opt-in (§3.8),
-  but there is still no ATS/PRI, remote/device shootdown, two-stage
-  translation, independent async DMA/copy-engine master or scanout
-  translation. The CU constant bank/kernel code path is covered only by the
+  but there is still no ATS/PRI, remote/device shootdown, full nested
+  two-stage translation on every engine (the bounded graphics data path is in
+  §9), independent async DMA/copy-engine master or scanout translation. The CU
+  constant bank/kernel code path is covered only by the
   existing CU MMU (`useMmu=true`); in the default build graphics buffers can
   be translated while VS/FS code and constants remain physical identity.
 - 64-bit global loads/stores (`LDG.64`, `STG.64`) are not implemented in the
@@ -1248,8 +1266,9 @@ fault-class counters distinguish CP, CU data and CU fetch.
   translation), plus the graphics-attribution phase in `shared_mmu_unit`.
 
 **Remaining gaps (not claimed):** ATS/PRI and remote/device TLB invalidation
-(no device TLB protocol); two-stage (first-level + second-level) translation
-or nested page tables; independent async DMA/copy-engine and scanout
+(no device TLB protocol); full nested page-table translation on every engine
+(the bounded graphics-path two-stage slice in §9 covers VA->GPA->HPA with
+physical table roots); independent async DMA/copy-engine and scanout
 translation; unified MCU `DeviceIommu`/PASID table with this shared hierarchy
 (the MCU aperture keeps its private IOTLB); hardware A/D updates;
 per-dispatch PASID/VMID fields (the CP applies per-context records at command
@@ -1260,3 +1279,172 @@ longer in this list: `GfxMemTranslator` covers the rasterizer, ROP and
 primitive-assembler line ports, and graphics requests use the shared
 hierarchy port in `sharedMmu=true` builds (with graphics fault attribution
 and the `GFX_VM_*` record).
+
+
+## 9. Bounded two-stage translation (G4.4 slice)
+
+Status: **RTL/model/host verified on the graphics memory path.** The bounded
+increment adds `TwoStageMmu` (`hw/src/main/scala/aurora/TwoStageMmu.scala`)
+and wires it into `GfxMemTranslator` for the per-engine (`sharedMmu=false`)
+rasterizer/ROP/primitive-assembler line ports. The existing single-stage
+graphics translation path (`TS_MMU_CTL=0`, the reset default) remains a
+combinational pass-through through stage 1 only: zero extra latency, zero
+stage-2 memory requests, zero stage-2 counters and identical `gfx_vm` cycle
+behaviour. Full ATS/PRI, remote/device-TLB invalidation, nested stage-1 PTE
+GPA walks and two-stage on the CP/CU/MCU paths remain open and are listed at
+the end of this section.
+
+### 9.1 Module/request contract
+
+```scala
+class TwoStageMmu(c: AuroraConfig) extends Module {
+  val io = IO(new Bundle {
+    val req      = Flipped(Decoupled(new MmuReq))
+    val resp     = Decoupled(new TwoStageResp)   // paddr, gpa, fault, faultCode, stage
+    val memS1    = new AuroraMemPort(c)          // stage-1 PTE line reads
+    val memS2    = new AuroraMemPort(c)          // stage-2 PTE line reads
+    val satp     = Input(UInt(64.W))             // stage-1 Sv39 satp
+    val enable   = Input(Bool())
+    val s2Enable = Input(Bool())
+    val s2Satp   = Input(UInt(64.W))             // stage-2 Sv39 satp
+    val flush    = Input(Bool())                 // flush both stages
+    val flushAsid = Input(Bool())
+    val flushAsidVal = Input(UInt(9.W))
+    val s2Flush  = Input(Bool())                 // flush stage 2 only
+    val sum, mxr = Input(Bool())
+    val faultClear = Input(Bool())
+    val stats = Output(new TwoStageMmuStats)
+  })
+}
+```
+
+`TwoStageMmu` contains two ordinary Sv39 [[MMU]] instances under the module
+name `StageMmu`, so PTE layout, superpage rules, permission/privilege checks,
+A/D fault-and-software-manage policy, TLB/PWC sizing and epoch semantics are
+the same implementation as §1–§2. The wrapper adds only:
+
+- **Stage-2 enable/config.** With `enable=1` and `s2Enable=0`, requests and
+  responses bypass the wrapper combinationally to stage 1 (the single-stage
+  default). With `enable=1` and `s2Enable=1`, `s2Satp` must be Sv39
+  (`MODE=s2Satp[63:60]==8`) with root PPN inside the 40-bit physical space
+  (`s2Satp[43:28]==0`); otherwise the request is rejected before either walk
+  with code 10, stage 2, no memory request and `stats.rejects` increment.
+  Bare (`MODE=0`) is not accepted as an identity stage 2. `enable=0` bypasses
+  both stages with `PA=VA[39:0]` and does not count a translation request.
+- **Walk order.** Stage 1 translates `vaddr` through `satp` to a 40-bit GPA.
+  If stage 1 faults, the response is `fault=1`, `stage=1`, code 0..8 and
+  `gpa=0`; stage 2 is not started. A stage-1 GPA with bit 39 set cannot be
+  represented in the 39-bit Sv39 stage-2 input and is rejected with code 11,
+  stage 2, `gpa` set and no stage-2 memory request (`stats.rejects`). Otherwise
+  stage 2 translates `zeroExtend(gpa)` through `s2Satp`; stage-2 leaves yield
+  the final 40-bit HPA. Stage-2 requests are supervisor data accesses
+  (`user=0`, `sum=1`, `mxr=0`) carrying the original `write`/`exec` bits, so
+  stage-2 R/W/X/A/D are still enforced.
+- **Fault attribution.** `TwoStageResp.stage` is 0 on success, 1 for a
+  stage-1 fault and 2 for a stage-2 fault or stage-2 configuration/range
+  rejection. `TwoStageResp.gpa` is the intermediate GPA (valid on stage-2
+  faults/rejections). Codes 0..8 are the existing detailed codes; 10 is
+  `FAULT_S2_CONFIG` and 11 is `FAULT_S2_RANGE`.
+- **Flush/epoch.** `flush` clears both stage TLB/PWC arrays (including
+  globals), `flushAsid` clears both stages' non-global entries for the ASID,
+  and `s2Flush` clears stage 2 only while stage-1 entries survive. Each stage
+  keeps its own flush epoch, so an in-flight walk from before a flush cannot
+  refill a stale entry. `faultClear`/`flush` drop the sticky `lastFault.valid`
+  while retaining code/stage/VA/GPA/access post-mortem fields.
+- **Counters.** `stats` exposes `busy`, `requests`, per-stage TLB hits/misses/
+  walks, total walk line reads (`memS1`+`memS2`), completed two-stage
+  `translations`, `stage1Faults`, `stage2Faults`, configuration/range
+  `rejects`, `flushCount`, `flushAsidCount` and the sticky `lastFault` bundle.
+
+### 9.2 Graphics integration and host window (`0x1d80..0x1def`)
+
+`GfxMemTranslator` takes the active context's `s2Enable`/`s2Satp` and latches
+them with the existing `satp`/`vmid`/`context` at request acceptance. Its
+stage-2 walker is a second `AuroraMemPort` master (`mmuMemS2`) appended to the
+existing top `MemArbiter`/L2 stream; the master is idle when stage 2 is off,
+so no existing arbitration order changes. The existing `GFX_VM_*` window
+continues to report graphics requests/hits/misses/walks/lines/faults (the
+hit/miss/walk totals sum both stages when enabled); the new window lives in
+the free gap after `SECTOR_END` and before the COPY/FILL window:
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1d80` | `TS_MMU_CAP` | RO | capability/feature word: bit0 present, bit1 Sv39xSv39, bit2 graphics path, bit3 fault-stage, bit4 host flush, `[11:8]` ASID bits=9, `[15:12]` version=1, `[23:16]` max stage-2 VA bits=39 (`0x0027_191f`) |
+| `0x1d84` | `TS_MMU_CTL` | RW | bit0: enable stage 2 |
+| `0x1d88` | `TS_MMU_S2_SATP_LO` | RW | stage-2 `satp[31:0]` |
+| `0x1d8c` | `TS_MMU_S2_SATP_HI` | RW | stage-2 `satp[63:32]` (MODE `[31:28]`, ASID `[27:12]`) |
+| `0x1d90` | `TS_MMU_FLUSH` | W1P | bit0: flush both stage TLBs/PWCs |
+| `0x1d94` | `TS_MMU_FLUSH_ASID` | W | flush non-global entries of `wdata[8:0]` in both stages |
+| `0x1d98` | `TS_MMU_STATUS` | RO | bit0 stage-2 enabled, bit1 stage-2 config valid (Sv39 + root in range), bit2 busy, bit3 path available |
+| `0x1d9c` | `TS_MMU_REQUESTS` | RO | accepted graphics translation requests |
+| `0x1da0` | `TS_MMU_STAGE1_TLB_HITS` | RO | stage-1 TLB hits |
+| `0x1da4` | `TS_MMU_STAGE1_TLB_MISSES` | RO | stage-1 TLB misses |
+| `0x1da8` | `TS_MMU_STAGE2_TLB_HITS` | RO | stage-2 TLB hits |
+| `0x1dac` | `TS_MMU_STAGE2_TLB_MISSES` | RO | stage-2 TLB misses |
+| `0x1db0` | `TS_MMU_STAGE1_WALKS` | RO | stage-1 walk starts |
+| `0x1db4` | `TS_MMU_STAGE2_WALKS` | RO | stage-2 walk starts |
+| `0x1db8` | `TS_MMU_WALK_LINES` | RO | total stage-1 + stage-2 PTE line reads |
+| `0x1dbc` | `TS_MMU_TRANSLATIONS` | RO | completed VA->GPA->HPA translations |
+| `0x1dc0` | `TS_MMU_STAGE1_FAULTS` | RO | faults attributed to stage 1 |
+| `0x1dc4` | `TS_MMU_STAGE2_FAULTS` | RO | faults attributed to stage 2 (walker faults) |
+| `0x1dc8` | `TS_MMU_REJECTS` | RO | stage-2 config/range loud rejections (codes 10/11) |
+| `0x1dcc` | `TS_MMU_LAST_FAULT_INFO` | RO | bit8 valid, `[7:0]` detailed code, bit9 write, bit10 exec (0 on graphics data path), `[12:11]` stage (0 request reject, 1 stage 1, 2 stage 2) |
+| `0x1dd0` | `TS_MMU_LAST_FAULT_VA_LO` | RO | faulting VA `[31:0]` |
+| `0x1dd4` | `TS_MMU_LAST_FAULT_VA_HI` | RO | faulting VA `[63:32]` |
+| `0x1dd8` | `TS_MMU_LAST_FAULT_GPA_LO` | RO | intermediate GPA `[31:0]` |
+| `0x1ddc` | `TS_MMU_LAST_FAULT_GPA_HI` | RO | GPA `[39:32]` zero-extended |
+| `0x1de0` | `TS_MMU_LAST_FAULT_TAGS` | RO | `[8:0]` ASID, `[16:9]` VMID, `[21:17]` context, `[23:22]` engine, `[25:24]` stage |
+| `0x1de4` | `TS_MMU_FAULT_CLEAR` | W1P | bit0: clear sticky fault valid (graphics `GFX_VM_*` valid too; post-mortem retained) |
+| `0x1de8` | `TS_MMU_FLUSH_COUNT` | RO | flush-all pulses applied to both stages |
+| `0x1dec` | `TS_MMU_FLUSH_ASID_COUNT` | RO | flush-by-ASID pulses applied to both stages |
+
+The window is disjoint from every earlier block and checked by
+`tests/test_host_regs.py`; `sim/main.cpp` constants mirror `HostRegs`. The
+per-engine `sharedMmu=true` build has no private `TwoStageMmu`; its capability
+reads 0 and an enabled `TS_MMU_CTL` request is rejected loudly by the graphics
+translator with code 10 rather than silently bypassing stage 2.
+
+### 9.3 Honest limits / remaining G4.4-G4.5 gaps
+
+Implemented and verified here: two-stage VA->GPA->HPA on the graphics memory
+path, separate stage walkers and caches, stage-1/stage-2 fault attribution,
+loud rejection of unsupported stage-2 configurations and out-of-range GPAs,
+both-stage/asid/stage-2-only flush with epoch protection, host
+capability/control/fault/counter window, and default single-stage pass-through
+with unchanged existing `gfx_vm` cycle behaviour.
+
+Not claimed: stage-1 page-table addresses themselves are physical (the stage-1
+walker's PTE fetches are not GPA-translated through stage 2); stage-1 and
+stage-2 permissions are checked independently rather than intersected into a
+nested PTE result; there is no stage-2 superpage/GPA-walk cache separation from
+the per-stage TLB/PWC; no two-stage on CP-VM/CU/MCU paths; no ATS/PRI or
+device-TLB invalidation/timeout protocol; no 48-bit VA; no independent async
+DMA/copy-engine/scanout translation; no hardware A/D update.
+
+### 9.4 Verification
+
+- `python3 tests/two_stage/run_two_stage.py` PASS: 22 requests / 371 cycles;
+  stage-1 hit=5 miss=14 walk=14, stage-2 hit=2 miss=10 walk=10, lines=43,
+  translations=9, stage-1 faults=4, stage-2 faults=3, rejects=4, flush=7,
+  flushAsid=1. Covers disabled pass-through, VA->GPA->HPA, per-stage TLB/PWC
+  reuse, stage-1/stage-2 invalid/permission/A-D faults, GPA range code 11,
+  stage-2 MODE/root/bare config code 10 with zero memory requests, sticky
+  fault clear/recovery, and flush-all/asid/stage-2-only remap.
+- `PYTHONPATH=sw:tests python3 -m unittest tests.test_two_stage_mmu_model`
+  10 tests pass, including seeded random per-stage translation/fault pairs.
+- `python3 tests/run_two_stage_sim.py --sim build/obj_dir/aurora_sim` PASS on
+  the fresh default build: capability/reset values, physical raw graphics
+  baseline, stage-1 VA->GPA plus stage-2 GPA->HPA raw A/O output byte-exact vs
+  baseline, stage-2 colour-page remap + `TS_MMU_FLUSH`, counters/walk lines and
+  host status config-valid transitions; a real CP->DrawEngine->rasterizer/ROP
+  DRAW through both stages; and a stage-2 vertex-leaf fault (code 2, stage 2,
+  exact VA/GPA/tags/engine/context in `TS_MMU_LAST_FAULT_*`, CP fault `0x5c`,
+  no colour mutation) followed by leaf repair+flush+clear and a recovered
+  DRAW matching the healthy run (2m24.6 s wall; raw phase counters
+  req=82/s1 hit=72 miss=10 walk=10/s2 hit=72 miss=10 walk=10/lines=28/
+  trans=82, fault info `0x1102`, VA `0x40002000`, GPA `0x42000`, tags
+  `0x02022203`; full build in docs/06).
+- Existing `tests/gfx_vm/run_gfx_vm.py` PASS unchanged
+  (`cycles=185 requests=9 hits=1 misses=6 walks=6 lines=16 faults=3
+  flushAsid=4 flushAll=3 walkerLines=16`); default smoke/G3/L1/L1I/L2 contracts
+  are rechecked on the fresh build (see docs/06).
