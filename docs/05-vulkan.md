@@ -3,6 +3,7 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, the LLVM-based SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
+
 Vulkan loader (162 CTest entries, of which the RTL rows and the tracked CTS row
 skip when `aurora_sim`/`DEQP_VK_BIN` is absent; vecadd + saxpy + triangle +
 depth-tested cube + textured cube demos, plus compute **and a 64×64
@@ -64,7 +65,12 @@ no partial execution; exact rules and limits are in §5.8.  On
 `AURORA_VK_BACKEND=sim` explicit resolves execute the real RTL ROP resolve job,
 and the RTL row places copy2 upload/readback around a real storage-image
 compute dispatch (`copy_commands2_host`, `copy_commands2_negative_host`,
-`copy_commands2_rtl`).
+`copy_commands2_rtl`). **A5d** separately lands a bounded hardware
+asynchronous COPY/FILL/list DMA engine with its own memory master, physical
+host doorbell ring, completion records and completion/fence/IRQ/error evidence
+(`docs/cp-abi.md` §9.14); this increment does not yet wire Vulkan queue
+submission or copy commands onto that engine, so Vulkan copy/blit moves remain
+on the existing ICD/CP paths and no asynchronous Vulkan copy claim is added.
 
 The general-compute subset is implemented and advertised only where it
 executes: FP16 (`shaderFloat16`) and INT8 arithmetic, scalar 64-bit integers

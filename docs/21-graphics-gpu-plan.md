@@ -18,7 +18,9 @@ completion-queue writer/DMA/IRQ, G2.8 scalar 64-bit global memory, G6.3e 4x/8x
 per-sample MSAA early-Z/Hi-Z, G6.6o rotated elliptical anisotropy + cube
 shadows, A5b hardware COPY/FILL, G2.9 64-bit shared-memory lowering + bounded
 atomics, G4.2f L2 ECC scrub-on-read + bounded cache-policy hints, A5c
-COPY/FILL byte-granular memmove/scatter-gather/firmware producer, G2.9b
+COPY/FILL byte-granular memmove/scatter-gather/firmware producer, A5d bounded
+asynchronous physical COPY/FILL/list DMA ring with independent master,
+completion records/fences/IRQ and compute overlap, G2.9b
 all-selector 64-bit global/shared atomics, G6.6p 3D/volume/shadow-compare
 anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives,
 
@@ -34,10 +36,10 @@ vector memory, G3.5d opt-in L1D/L2 sector-fill MSHRs, G6.6q opt-in shared
 cross-CU read-only L1T cache, A2g batched completion-event queue/IRQ
 coalescing/persistence and opt-in A2f bounded mid-workgroup SIMT+LDS
 checkpoint/restore. Combined batch-5 evidence is in
-[`06-verification.md`](06-verification.md) §9: 162 CTest entries / 96
+[`06-verification.md`](06-verification.md) §9: 163 CTest entries / 97
 `SKIP_RETURN_CODE` rows without optional simulators or `DEQP_VK_BIN`, host
 CTest `-E 'sim|rtl'` 61 rows (60 passed + `cts_deqp_api` skipped in 41.59 s),
-Python 613 tests / 5 skipped; default contracts confirmed unchanged (vecadd
+Python 622 tests / 5 skipped; default contracts confirmed unchanged (vecadd
 1,018 / saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid
 cycles / `max_pending=2`; L1D 410; L1I 306; L2 1,064).
 Merged on master:
@@ -87,8 +89,10 @@ Merged on master:
   rollback, A2d persistence/completion records, A2e hardware completion DMA +
   masked IRQ; A5b/A5c bounded synchronous COPY/FILL with byte-granular
   memmove, strict no-overlap, 1..16-entry scatter-gather lists, per-entry
-  CP-VM translation, firmware packet-producer jobs and `COPY_*` evidence;
-  opt-in shared GPU MMU/TLB/PWC hierarchy; opt-in A2f mid-workgroup compute
+  CP-VM translation, firmware packet-producer jobs and `COPY_*` evidence; A5d independent host-doorbell async DMA ring engine with
+  a dedicated physical line master, 32-byte completion records, fence/IRQ and
+  counter evidence, real compute-overlap cycles, and loud rejection of
+  translation/config/descriptor faults; opt-in shared GPU MMU/TLB/PWC hierarchy; opt-in A2f mid-workgroup compute
   checkpoint/restore (GPR/predicate/mask/divergence/PC + touched LDS spill via
   a real CU memory master, repeated/multi-context resume, loud rejection
   matrix, default WG-boundary path unchanged); L1D/L1I v2 32 KiB 2-way caches +
@@ -98,6 +102,7 @@ Merged on master:
   opt-in 2-CU wide cluster, bounded opt-in banked vector-RF/operand-collector
   (`AURORA_RF_BANKS=2|4|8`, `AURORA_OP_COLLECTOR_ENTRIES=1|2|4`) and queued
   gem5 timing v3 (calibration predates newest features).
+
 
 Still open: real CTS/dEQP subset, true per-SIMD32 datapaths, full
 scalar/SGPR split, 64+/256 KiB-class physical RF banking beyond the bounded

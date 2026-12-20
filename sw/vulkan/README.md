@@ -117,6 +117,7 @@ ctest --test-dir build/vulkan --output-on-failure
 ```
 
 
+
 Expected: **163 entries**; 96 carry `SKIP_RETURN_CODE 77` (the RTL-simulator,
 special-model and CTS rows) and skip when their prerequisites (`aurora_sim`,
 special L2 build, `DEQP_VK_BIN`) are absent.  List the configured set and skip

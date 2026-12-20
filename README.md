@@ -96,6 +96,7 @@ system-memory integration (the current SoC uses 4 MiB of on-chip SRAM).
 | `sw/gpu-fw/` | Bare-metal RV32I GPU firmware for the in-GPU PicoRV32 control processor (`link.ld`, `start.S`, `main.c`, `gpu_mcu.h`) |
 
 
+
 | `tests/` | Python tests, AISA kernels, driver tests, ROP/rasterizer/MMU/two-stage/coalescer/perf models, triangle/cube demos, legacy kernels |
 | `tests/soc/` | Verilator CPU+GPU SoC testbench and runner |
 | `sim/main.cpp` | Verilator testbench: flat 256 MiB memory, host MMIO, dumps/PPM |
@@ -107,6 +108,7 @@ system-memory integration (the current SoC uses 4 MiB of on-chip SRAM).
 ```sh
 source scripts/env.sh
 mkdir -p build
+
 
 
 # Python assembler/emulator/MMU/two-stage/coalescer/perf tests
@@ -164,6 +166,11 @@ python3 tests/run_preempt_sim.py
 # multi-context resume, spill-dump evidence and the rejection matrix
 python3 tests/run_preempt_ckpt_sim.py
 
+# A5d bounded asynchronous COPY/FILL/list DMA engine: host doorbell ring,
+# independent master, completion records/fence/IRQ, concurrent compute overlap,
+# negative fault matrix and abort/wipe/reset/recovery
+python3 tests/run_dma_async_sim.py --sim build/obj_dir/aurora_sim
+
 # Same SoC, but the CPU submits DISPATCH/DRAW through the command ring
 tests/soc/run_soc.sh --ring
 tests/soc/run_soc.sh --ring --triangle32
@@ -202,6 +209,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | Component | Status |
 |---|---|
 
+
 | AISA v1 spec, assembler, reference emulator | Implemented (bring-up ISA); 620 Python tests pass (5 skipped) |
 | Chisel SIMT core (ALU/FP/MEM/CTRL/MISC subset) | Implemented; vecadd, saxpy, shared-memory reduction and 32-bit atomics pass in Verilator |
 | L1I/L1D/shared memory | Implemented, 32 B sectors/64 B lines; shared 256 KiB 4-way write-back L2 integrated in `AuroraTop` (G4 slice) with 1/2/4/8/16 hashed slices, ECC/sector/compression, opt-in pipelined/banked/QoS wrapper, opt-in bounded external memory controller (`AURORA_MEMCTL=1`, open-row/refresh/aging + `MEMCTL_*` evidence; default off with 128 B modes loud-rejected), flush/invalidate, atomics forwarding, MMU-walk/CP/raster/ROP traffic and `L2_*` counters; `useL2=false` / `--l2 0` bypasses it |
@@ -211,8 +219,9 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | MMU / TLB / page walker | Sv39 per-CU MMU on the global LSU/fetch paths (`useMmu`) with 9-bit ASIDs, global entries, flush-by-ASID shootdown, U/S+SUM/MXR checks and fault-and-software-manage A/D; opt-in shared CPU/CU/graphics TLB/PWC/walker hierarchy (`SH_MMU_*`, A1d); CP-VM ring/descriptor/TIMESTAMP/COPY translation (`CP_VM_*`); graphics rasterizer/ROP/assembler translation (`GfxMemTranslator`, `GFX_VM_*`); and the opt-in bounded two-stage graphics path (`TwoStageMmu`, stage-1 VA->GPA + stage-2 GPA->HPA, `TS_MMU_*` window `0x1d80..0x1def`, stage-attributed faults and codes 10/11 loud rejections). ATS/PRI, remote device-TLB invalidation, full nested two-stage on every engine and 48-bit VA remain open |
 | Memory coalescing | Conservative 32-lane LSU coalescer (`AuroraConfig.coalesce`, runtime `COALESCE_CTL`): 4-byte-aligned lanes grouped by 64-byte line, one line-mode L1D read/write per group, per-lane fallback for atomics, shared/constant, unaligned, non-4-byte and same-word store groups; 32 contiguous lanes drop from 64 to 4 L1 data requests. `tests/run_coalesce_sim.py` checks coalesced-vs-serialised data byte-identically and reports the counters. 64/128-bit `LDG`/`STG`/`LDS`/`STS`/`LDC` are bring-up aligned 32-bit word transactions on the serialised lane path; sector masks, same-word store merge and multiple outstanding requests are G3 |
 | Atomics | 32-bit `ATOM`/`RED` (global, standalone Verilator memory model) and `ATOMS` (shared) with ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS; old-value return, CAS success/failure, L1D/L2 bypass+invalidate; `tests/run_atomics_sim.py` and `tests/atomics/run_smem.py`; wider widths and SoC-scope atomicity are phase 2 |
-| Command processor / DrawEngine | Integrated in `AuroraTop`: ring DISPATCH (vecadd), DRAW (VS→raster→FS→ROP) and A5b/A5c bounded COPY/FILL (legacy/packet, byte-granular/memmove, scatter-gather lists, CP-VM/translated, `COPY_*` evidence) pass RTL; CP unit benches check launches, raster, ROP, fences/IRQs and COPY/FILL |
+| Command processor / DrawEngine / async DMA | Integrated in `AuroraTop`: ring DISPATCH (vecadd), DRAW (VS→raster→FS→ROP), A5b/A5c bounded synchronous COPY/FILL (legacy/packet, byte-granular/memmove, scatter-gather lists, CP-VM/translated, `COPY_*` evidence) and A5d bounded asynchronous host-doorbell COPY/FILL/list DMA (independent physical memory master, byte-exact memmove/FILL/list, 32-byte device-memory completion records, fence/IRQ/error/overlap counters in disjoint `0x2200..0x22cf`, loud rejection of translation/config/descriptor faults) pass RTL; CP unit benches check launches, raster, ROP, fences/IRQs and COPY/FILL |
 | `libaurora` user-space driver | Implemented (mock + simulator backend); OS/ioctl backend not scheduled |
+
 
 
 

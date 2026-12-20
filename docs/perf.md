@@ -545,7 +545,8 @@ build/cycle contract), and reset by `PERF_CTL.clear`:
 | `0x1d7c` | `SECTOR_L2_MASK_MERGES` | RO | L2 MSHR merges that widened the sector mask |
 
 The 16 registers are disjoint from `0x1d00..0x1d27` (scheduler/bank) and
-`0x1e00..0x1e73` (COPY/FILL); `tests/test_host_regs.py` checks both the
+`0x1e00..0x1e73` (COPY/FILL); A5d adds `0x2200..0x22cf` (async DMA);
+`tests/test_host_regs.py` checks both the
 disjointness and the `sim/main.cpp` constants. The bounded external contract
 is: the line ABI stays 64 B (one backing read per fill); the request mask
 selects sectors to fetch/install and the response mask bounds what a requester
@@ -1327,6 +1328,7 @@ counts in shared mode.
 
 
 
+
 ### 3.19 G6.5j opt-in wide ROP profile window (`0x1ed8..0x1efc`)
 
 This ten-register window occupies the free tail after the G3.5d `SECTOR_*`
@@ -1446,6 +1448,26 @@ free-running diagnostics
 `sim/main.cpp` prints a `memctl:` summary line only on an opt-in build and
 exposes scripted host validation through `tests/run_memctl_sim.py`; measured
 cycles/counters are in [`06-verification.md`](06-verification.md) §9.
+
+### 3.22 A5d bounded asynchronous COPY/FILL/list DMA window (`0x2200..0x22cf`)
+
+The 52-register `DMA_*` window follows the primitive-assembler aperture
+(`0x2000..0x2090`) and is disjoint from every existing window and the reserved
+`0x1d80..0x1def` range (`tests/test_host_regs.py`). `DMA_CAP` advertises
+version/descriptor/list/64 KiB limits; `DMA_CTL`, `DMA_CMD`, `DMA_STATUS`,
+`DMA_IRQ_STATUS/MASK/CLEAR`, the descriptor-ring base/size/tail/head/doorbell
+rows, fence sequence/ack, completion-ring base/size/tail/count/sequence/last
+record, cumulative completion/abort/fault/byte/line/list counters, last-op/
+last-fault evidence, and `DMA_ACTIVE_CYCLES` / `DMA_OVERLAP_COMPUTE_CYCLES` /
+`DMA_OVERLAP_GRAPHICS_CYCLES` cycle overlap evidence are defined in
+[`cp-abi.md`](cp-abi.md) §9.14. The counter rows are diagnostics (not timing-
+contract inputs), reset with the engine reset and are not cleared by
+`PERF_CTL.clear`; wipe clears runtime/counters but keeps programmed geometry.
+The reset default is disabled with no added memory traffic, preserving all
+legacy perf/cycle contracts. Directed full-RTL evidence is `dma_async_rtl`
+(`tests/run_dma_async_sim.py`) and model evidence `tests/test_dma_async.py`;
+measured overlap/cycle evidence is recorded in [`06-verification.md`](06-verification.md)
+§9.
 
 ## 4. Commands
 

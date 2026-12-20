@@ -225,10 +225,32 @@ synchronous copy/fill command engine, not an asynchronous multi-queue DMA
 engine with independent completion queues, cache-policy hints or its own
 translation master; true graphics/compute overlap remains future work.
 
+**A5d bounded asynchronous COPY/FILL/list DMA engine.** Separate from the CP
+synchronous path, `DmaEngine.scala` instantiates an independent physical
+64-byte-line memory master in `AuroraTop` (joined after every existing master
+on the shared memory arbiter/L2 path) and a host-visible control/doorbell/
+status window at `0x2200..0x22cf` (§9.14). The host stages 64-byte descriptors
+in a physical power-of-two ring, writes a completion-ring base/size, enables
+`DMA_CTL.bit0` and rings `DMA_DOORBELL` with the new producer tail. The engine
+fetches descriptors through its own master (one active descriptor at a time,
+strict FIFO), executes byte-exact COPY/FILL/memmove/scatter-gather list
+semantics using the same descriptor layout plus DMA opcode bits `mode[9:8]`
+(§5.1a), writes one little-endian 32-byte completion record per attempted
+descriptor into the completion ring before advancing the ring head, completion
+sequence/fence acknowledgement or IRQ status, and counts real overlap cycles
+while compute/graphics execution is active. Translation is explicitly not
+implemented: requesting it in `DMA_CTL` is rejected loudly with fault `0x5d`
+(and descriptor/argument/overlap faults reuse `0x57`/`0x58`/`0x59`;
+configuration/doorbell faults use `0x5e`). The default disabled engine emits
+no memory/arbiter traffic and leaves every legacy path and cycle contract
+unchanged.
+
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines (A1d is opt-in), two-stage (first-level/second-level) translation,
-remote/device TLB shootdown, an ATS/PRI path, a separate asynchronous
-scatter-gather DMA/copy engine and multi-queue overlap, scanout translation,
+remote/device TLB shootdown, an ATS/PRI path, a translated/multi-queue
+asynchronous DMA/copy engine with barriers and cache-policy hints (A5d lands a
+bounded physical single-ring async DMA engine with completion records/fences/
+IRQ and compute overlap), scanout translation,
 hardware completion queues, hardware-protected per-user doorbells, packet
 indirect buffers, a general multi-job packet encoder, a hardware root of trust/
 secure boot, and instruction/warp/triangle preemption or full context
@@ -276,6 +298,14 @@ Files:
   list system test (`copy_sg_rtl`).
 - `tests/run_copy_fw_sim.py` — A5c firmware COPY/FILL packet-producer test
   (`copy_fw_rtl`).
+- `hw/src/main/scala/aurora/DmaEngine.scala` — A5d bounded asynchronous
+  COPY/FILL/list DMA engine (independent physical line master, host ring/CQ
+  registers, completion record writer, fence/IRQ/overlap/fault evidence).
+- `tests/dma_async.py` and `tests/test_dma_async.py` — independent Python
+  model of DMA descriptor validation/execution/completion records.
+- `tests/run_dma_async_sim.py` — A5d full-RTL host-doorbell DMA system test
+  (`dma_async_rtl`): concurrent compute overlap, byte-exact dumps, completion
+  records, negative matrix, abort/disable/wipe/reset/recovery.
 - `tests/packet_builder.py` — host-side reference builder for packet headers
   and payloads (used by `tests/run_packet_sim.py`).
 
@@ -915,6 +945,59 @@ the descriptor mode bits (bit1 marks list mode), and `COPY_LAST_SRC/DST` and
 `COPY_LAST_PATTERN` reflect the top-level list descriptor (zero). A list
 validation fault does not increment `COPY_CMDS`; a list command with a
 started engine does.
+
+### 5.1a A5d asynchronous DMA ring descriptor/completion ABI
+
+The A5d DMA ring slot is a 64-byte descriptor at `ring_base + (ring_head &
+(ring_size-1))` with ring sizes power-of-two 64 bytes..16 MiB and 64-byte
+aligned base/slot addresses. Words 0..6 use the §5.1 COPY/FILL layout with one
+additive opcode field: **`mode[9:8]`** = 0 COPY, 1 FILL (values 2/3 rejected
+`0x57`); `mode[2:0]` keeps the §5.1 meaning (bit0 FILL byte mode, bit1
+scatter-gather list, bit2 COPY strict no-overlap) and all other mode bits are
+reserved zero. Non-list descriptors use words 7..15 zero, `src=0` for FILL and
+`pattern=0` for COPY. List descriptors use `mode[1]=1` with `mode[0]=0`,
+`mode[2]=0`, `src=dst=length=pattern=0`, word 7 `list_count` 1..16, words 8..9
+`list_addr` (32-byte aligned, `list_addr+64*count` in the 40-bit space, words
+10..15 zero); list entries are CP-format 64-byte descriptors (no opcode bits).
+Validation, byte-exact memmove/FILL/list semantics, fault codes/evidence and
+the 64 KiB bound are identical to §5.1; validation faults execute no entry.
+
+A configuration/doorbell/descriptor fault latches `DMA_STATUS.bit2` and
+`DMA_LAST_FAULT` (`[7:0]` code, `[15:8]` source 0=descriptor/op or
+1=configuration/control, `[23:16]` detail/list index, `[31:24]` opcode 3/4).
+Codes: `0x57` bad descriptor/list framing, `0x58` bad argument/range/total
+length, `0x59` overlap policy, `0x5d` unsupported translation request
+(`DMA_CTL.bit1`; control is rejected without enabling), `0x5e` bad
+configuration/doorbell/command (`LAST_FAULT[23:16]` detail 1 unsupported
+translation, 2 reserved CTL bits, 3 config write while busy, 4 wipe while busy,
+5 bad doorbell/ring/CQ config, 6 reserved CMD bits). On a descriptor fault
+the ring head does not advance and the engine halts until `DMA_CMD` clear-fault
+(`bit3`) after the descriptor is repaired; a faulted descriptor still writes an
+error completion record. The completion record is 32 bytes little-endian, at
+`cq_base + (cq_tail & (cq_size-1))` (32-byte-aligned base, power-of-two size
+32..16 MiB or size 0 = no records):
+
+| Word | Contents |
+|---|---|
+| 0 | magic `0x414D4431` ("1DMA" in memory order) |
+| 1 | status: bit0 fault, bit1 FILL, bit2 list, bit3 strict overlap, `[15:8]` fault code, `[23:16]` fault list index, `[25:24]` access (0 none, 1 source/descriptor, 2 destination), bits 7:4 and 31:26 zero |
+| 2 | completion record sequence (starts 1; increments on every record including faults) |
+| 3 | descriptor physical address `[31:0]` |
+| 4 | descriptor physical address `[63:32]` (upper bits zero for 40-bit PA) |
+| 5 | bytes moved (0 for validation faults, sum of entry lengths for lists) |
+| 6 | fault evidence address `[31:0]` |
+| 7 | fault evidence address `[63:32]` |
+
+`DMA_FENCE_ACK` counts contiguous successfully completed descriptors; writing
+`DMA_FENCE_SEQ` and waiting for `ACK >= seq` is a device-level completion
+fence for prior ring descriptors (it does not replace a host L2 flush for
+reading backing-store data out of band). Completion records and data writes
+use the same ordered master, so the record and ack cannot be visible before
+the transfer's line writes. Concurrency with compute/graphics is allowed on
+disjoint live ranges at submission/fence boundaries; the CU L1s remain
+non-coherent, so overlapping concurrent same-range CU/DMA accesses are
+unsupported and must be ordered by a CU fence/submission boundary or coherent
+host writes.
 
 ## 6. Execution sequences
 
@@ -2028,6 +2111,7 @@ code; the physical path (`ptEnable=0` or legacy `MMU_ENABLE=0`) never counts
 requests or walks. See [`mmu-integration.md`](mmu-integration.md) §3.8 for the
 complete coverage matrix and tests.
 
+
 ### 9.13 Bounded two-stage translation window (G4.4 slice, `0x1d80..0x1def`)
 
 `TwoStageMmu` extends the per-engine graphics memory translator (`GfxMemTranslator`,
@@ -2079,6 +2163,64 @@ set are rejected loudly with code 10/11 and no memory request
 an enabled stage-2 graphics request with code 10. Stage-2-disabled behavior is
 the existing single-stage translator with no added latency.
 
+### 9.14 A5d asynchronous DMA engine window (0x2200..0x22cf)
+
+The 52-register `DMA_*` window sits directly after the primitive-assembler
+window (`0x2000..0x2090`) and is disjoint from every existing aperture and from
+the reserved `0x1d80..0x1def` range (checked by `tests/test_host_regs.py`).
+The engine is disabled at reset (`DMA_CTL=0`) and all rows are engine-reset
+scoped; soft reset (`DMA_CMD bit2`) clears every register, wipe
+(`DMA_CMD bit1`, idle only) clears runtime/counters/evidence while keeping
+programmed geometry/enable/IRQ mask.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x2200` | `DMA_CAP` | RO | `[7:0]` version 1, `[15:8]` descriptor bytes 64, `[23:16]` max list entries 16, `[31:24]` max KiB 64 |
+| `0x2204` | `DMA_CTL` | RW | bit0 enable; bit1 translation request (unsupported, rejected `0x5d`); bits 31:2 reserved (rejected `0x5e`) |
+| `0x2208` | `DMA_CMD` | W1P | bit0 abort active, bit1 wipe runtime state (idle only), bit2 soft reset all config/counters, bit3 clear fault/abort hold |
+| `0x220c` | `DMA_STATUS` | RO | bit0 enable, bit1 busy, bit2 fault latched, bit3 masked IRQ line, bit4 ring pending, bit5 CQ configured, bit6 last op fault, bit7 abort hold |
+| `0x2210` | `DMA_IRQ_STATUS` | RO | sticky W1C bits: bit0 completion, bit1 fault, bit2 fence reached, bit3 abort |
+| `0x2214` | `DMA_IRQ_MASK` | RW | bits 3:0 IRQ mask; masked status OR drives `io.irq` and `DMA_STATUS.bit3` |
+| `0x2218` | `DMA_IRQ_CLEAR` | W1C | bits 3:0 clear corresponding `DMA_IRQ_STATUS` bits |
+| `0x221c`/`0x2220` | `DMA_RING_BASE_LO/HI` | RW | physical descriptor-ring base (idle writes only) |
+| `0x2224` | `DMA_RING_SIZE` | RW | ring size bytes, power-of-two 64..16 MiB |
+| `0x2228` | `DMA_RING_TAIL` | RO | accepted producer tail byte offset |
+| `0x222c` | `DMA_RING_HEAD` | RO | consumer head byte offset (advances 64 on success) |
+| `0x2230` | `DMA_DOORBELL` | W | new 64-byte-aligned producer tail; validates enable, fault/abort state, ring/CQ geometry, monotonic tail and tail-head <= size |
+| `0x2234` | `DMA_DOORBELLS` | RO | accepted doorbells |
+| `0x2238` | `DMA_REJECTS` | RO | rejected doorbells/config/control writes |
+| `0x223c`/`0x2240` | `DMA_FENCE_SEQ_LO/HI` | RW | target successfully completed descriptor count |
+| `0x2244`/`0x2248` | `DMA_FENCE_ACK_LO/HI` | RO | contiguous successfully completed descriptors |
+| `0x224c`/`0x2250` | `DMA_CQ_BASE_LO/HI` | RW | completion-ring physical base (32-byte aligned) |
+| `0x2254` | `DMA_CQ_SIZE` | RW | completion-ring bytes (power-of-two 32..16 MiB, 0 disables records) |
+| `0x2258` | `DMA_CQ_TAIL` | RO | next completion record byte offset |
+| `0x225c` | `DMA_CQ_COUNT` | RO | completion records committed |
+| `0x2260` | `DMA_CQ_SEQ` | RO | next completion record sequence (reset 1) |
+| `0x2264` | `DMA_CQ_LAST_RECORD` | RO | packed word 1 of the last committed record |
+| `0x2268` | `DMA_CQ_FAULTS` | RO | completion-record write faults |
+| `0x226c` | `DMA_COMPLETIONS` | RO | successfully completed descriptors |
+| `0x2270` | `DMA_ABORTS` | RO | active operations aborted by command/disable/reset/wait |
+| `0x2274` | `DMA_FAULT_COUNT` | RO | cumulative op/config faults |
+| `0x2278` | `DMA_LAST_FAULT` | RO | `[7:0]` code, `[15:8]` source (0 op/descriptor, 1 config/control), `[23:16]` detail/list index, `[31:24]` opcode |
+| `0x227c`/`0x2280` | `DMA_LAST_FAULT_ADDR_LO/HI` | RO | fault evidence address |
+| `0x2284`/`0x2288` | `DMA_LAST_DESC_LO/HI` | RO | last descriptor physical address |
+| `0x228c`/`0x2290` | `DMA_LAST_SRC_LO/HI` | RO | last descriptor source field |
+| `0x2294`/`0x2298` | `DMA_LAST_DST_LO/HI` | RO | last descriptor destination field |
+| `0x229c` | `DMA_LAST_LEN` | RO | last descriptor length field |
+| `0x22a0` | `DMA_LAST_BYTES` | RO | bytes moved by last descriptor |
+| `0x22a4` | `DMA_LAST_CYCLES` | RO | engine cycles of last descriptor |
+| `0x22a8` | `DMA_LAST_OP` | RO | packed status word equal to completion-record word 1 of the last op |
+| `0x22ac`/`0x22b0` | `DMA_BYTES_COPIED/FILLED` | RO | cumulative completed COPY/FILL bytes |
+| `0x22b4`/`0x22b8` | `DMA_LINE_READS/WRITES` | RO | cumulative data-line reads/writes |
+| `0x22bc`/`0x22c0` | `DMA_LIST_CMDS/ENTRIES` | RO | completed list descriptors/entries |
+| `0x22c4` | `DMA_ACTIVE_CYCLES` | RO | cycles engine is busy |
+| `0x22c8` | `DMA_OVERLAP_COMPUTE_CYCLES` | RO | busy cycles with compute active (`running`/CU/CP busy) |
+| `0x22cc` | `DMA_OVERLAP_GRAPHICS_CYCLES` | RO | busy cycles with rasterizer/ROP/assembler active |
+| `0x22d0` | `DMA_END` | — | end of window |
+
+Evidence: full-RTL `tests/run_dma_async_sim.py` (CTest `dma_async_rtl`) and
+model tests `tests/test_dma_async.py`; see `docs/06-verification.md` §9.
+
 ## 10. Build and verification
 
 ```sh
@@ -2097,6 +2239,8 @@ python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim  # A1b system tes
 python3 tests/run_copy_sim.py --sim build/obj_dir/aurora_sim  # A5b/A5c COPY/FILL system test
 python3 tests/run_copy_sg_sim.py --sim build/obj_dir/aurora_sim  # A5c byte/memmove/list/CP-VM system test
 python3 tests/run_copy_fw_sim.py --sim build/obj_dir/aurora_sim  # A5c firmware COPY/FILL producer test
+python3 tests/run_dma_async_sim.py --sim build/obj_dir/aurora_sim  # A5d async DMA host-doorbell RTL test
+PYTHONPATH=sw:tests python3 -m unittest tests.test_dma_async  # A5d DMA model tests
 python3 tests/run_a1c_engine_sim.py --sim build/obj_dir/aurora_sim  # A1c engine/control test
 python3 tests/run_a2d_qpersist_sim.py --sim build/obj_dir/aurora_sim  # A2d persistence/CQ records
 python3 tests/run_a2g_evq_sim.py --sim build/obj_dir/aurora_sim  # A2g queue/coalescing/backpressure

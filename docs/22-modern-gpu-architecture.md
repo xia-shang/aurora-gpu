@@ -94,6 +94,7 @@ Design notes:
   memory path: rasterizer vertex/fragment/count, ROP fragment/colour/depth/
   stencil/resolve/clear/query and primitive-assembler index/vertex/triangle/
   TV/count buffers. The physical `ptEnable=0` / legacy `MMU_ENABLE=0` path is
+
   the zero-latency reset default. Remaining: independent async DMA/copy
   engine and scanout translation, nested two-stage translation on every engine
   (a bounded `TwoStageMmu` graphics-path VA->GPA->HPA slice with `TS_MMU_*`
@@ -106,6 +107,7 @@ Design notes:
 |---|---|---|---|
 | Graphics/compute command engines | `CommandProcessor.scala`: 4 hardware ring contexts, legacy 16-byte commands plus additive packet-stream mode (type-3-style opcode/count/payload header), fences/IRQ/watchdog, priority + workgroup-boundary preemption; A1c adds per-context shared/graphics/compute engine classes, fair per-class arbitration, cross-engine `WAIT_OTHER` and engine evidence | separate physical execution pipelines with true overlap; indirect buffers inside packets | A1 |
 | Firmware scheduler, hardware queue descriptors, kernel command interface ring, user-mode queues/doors | `GpuMcu.scala` + `sw/gpu-fw`: boot/mailbox, CP context setup, nested IRQ, idle/wake, MCU aperture IOMMU self-test; host ABI has context/queue/fence ioctls; A1c adds a firmware-owned kernel command-interface control ring and per-engine-class queue dispatch with owner/state/VM validation; A2b adds bounded time-slice quantum (workgroup-boundary compute preempt, command-boundary fallback) and firmware-serviced host/user doorbell MMIO with validation/fault evidence; A2c adds a bounded firmware packet producer (builds type-3 packet streams and DISPATCH/DRAW descriptors in GPU memory, executes real compute/draw through the CP) and SHA-256 verified A/B boot/update/rollback metadata in the `A2C_*` window; A2d adds bounded queue/scheduler-state persistence across MCU reset/reload in MCU-surviving model registers with boot validation/restore/fault handling and explicit firmware/host wipe, plus firmware-written device-memory completion records (32/64-byte stride, configurable via mailbox/kernel ring, completion/fault/preempt/reset, invalid-config fault evidence) in the `A2D_*` window; A2e adds a bounded hardware completion-queue writer/DMA with masked completion/fault IRQ evidence in `HWCQ_*` (`0x1a00..0x1a7f`); A2g adds a bounded 8-entry pending-event FIFO with strict in-order atomic record commits, precise full backpressure/error evidence, firmware batched submission/drain, opt-in completion-IRQ threshold/cycle-timer coalescing with W1C, abort/wipe metadata and opt-in warm-reset config persistence in `EVQ_*` (`0x1a80..0x1aff`); opt-in A2f adds bounded mid-workgroup compute checkpoint/restore with a real per-CU spill master in `0x1f80..0x1fff` | scatter/gather or multi-ring hardware completion queue, MSI/message-signalled interrupts and protected consumer doorbells; chip-power-loss persistence; reset/flush by VMID/PASID; deeper per-queue preemption (mid-WG compute checkpoint/restore landed opt-in; mid-DRAW still open); indirect buffers/general packet encoder | A1/A2 |
+
 | Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; A1a CP ring/descriptor/TIMESTAMP translation; A5b/A5c CP-side COPY/FILL descriptor/list-entry and source/destination line translation through the same CP-VM unit (`0x4a`/`0x5a`/`0x5b` faults); A1d opt-in shared CP+CU TLB/PWC/walker hierarchy with ASID(PASID)/VMID tags and cross-engine flush-all/by-ASID/by-VMID drain + fault attribution (`SH_MMU_*`); A4a/A1e `GfxMemTranslator` graphics rasterizer/ROP/assembler translation; **G4.4 two-stage slice** adds opt-in `TwoStageMmu` VA->GPA->HPA on the per-engine graphics path with separate stage walkers/TLB/PWC, stage-attributed faults (codes 10/11 config/range rejections) and `TS_MMU_*` window `0x1d80..0x1def` | full nested PTE-GPA two-stage translation on CP/CU/MCU/graphics; ATS/PRI and remote/device-TLB invalidation; independent async DMA/copy-engine master and scanout translation; unify MCU aperture IOMMU; per-dispatch PASID/VMID | A1 |
 | Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, separated service mailboxes, debug; A2c adds a real SHA-256 update/boot verification gate, persistent-modeled A/B slot flags and monotonic rollback floor with explicit/failed-boot rollback (functional model, no hardware root of trust/signature/flash) | real clock/power-domain gating model; hardware root of trust/signed boot, live flash/NVM update, power-fail atomicity, autonomous reset/recovery | A2/A5 |
 
@@ -452,6 +454,34 @@ for scheduler/VM paths.
   execution stops at a data-translation/engine fault after earlier entries
   commit, and there is still no async multi-queue overlap, independent
   DMA/device-IOMMU master, cache-policy hint, or general packet encoder.
+* **A5d bounded asynchronous COPY/FILL/list DMA engine — landed (host-doorbell
+  ring, independent physical master, opt-in).** `DmaEngine.scala` is
+  instantiated in `AuroraTop` with a dedicated 64-byte-line master appended to
+  the shared memory arbiter/L2 path. The host programs a physical 64-byte-slot
+  descriptor ring and 32-byte-aligned completion ring, enables `DMA_CTL` and
+  rings `DMA_DOORBELL`; the engine fetches descriptors through its own master,
+  executes byte-exact COPY/FILL/list descriptors (same descriptor fields as
+  CP §5.1 plus `mode[9:8]` DMA COPY/FILL opcode selection), writes 32-byte
+  little-endian completion records before advancing head/sequence/fence/IRQ,
+  and exposes independent status/counters/fault/last-completion evidence in
+  the disjoint `0x2200..0x22cf` window (also wired to `io.irq` through a mask).
+  One descriptor executes at a time in strict FIFO order; data writes and the
+  completion record use the same master, and compute overlap is real and
+  measured by `DMA_OVERLAP_COMPUTE_CYCLES`/`DMA_OVERLAP_GRAPHICS_CYCLES` while
+  CUs/CP/raster/ROP/assembler work. Translation is not implemented: steering
+  `DMA_CTL.bit1` is rejected loudly (`0x5d`), and descriptor/list faults use
+  the CP-compatible `0x57`/`0x58`/`0x59` codes with precise address/access/
+  list-index evidence; config/doorbell faults use `0x5e`. Abort/disable,
+  runtime wipe, soft reset and post-reset recovery are bounded and tested.
+  Default builds keep the engine disabled with zero arbitration/memory traffic
+  and unchanged cycle contracts. Evidence: PASS dma_async_rtl cycles=13,231, overlap_compute=422, active=3,132, completions=6, copied=0x20fd, filled=0xc9, line_reads=137, line_writes=142, list_entries=3, c1_fault=0x57/c2_fault=0x59/c4_fault=0x5d plus `tests/test_dma_async.py`,
+  `tests/test_host_regs.py` and the revision CTest/Python/default-contract
+  reports in docs/06 §9. Honest boundary: physical-only, single ring/queue,
+  one active descriptor, no scanout/Vulkan-async-queue wiring, no cache-policy
+  sideband, no hardware race detector for same-range concurrent CU/DMA access
+  (use submission fences/coherent host writes; overlapping concurrent live
+  accesses are unsupported), and no MSI/multi-engine DMA arbitration beyond
+  the shared arbiter round-robin.
 * **A5 compute dispatch-shape increment — landed.** Bounded 2-D/3-D compute
   dispatch runs through the same AISA/CP/host/CU path: per-axis grid/block
   fields (`gx,gy,gz,bx,by,bz`) extend the descriptor and `KernelLaunch`
