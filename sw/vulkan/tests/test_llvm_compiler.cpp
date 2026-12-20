@@ -4254,8 +4254,87 @@ void test_storage_images() {
         CHECK(br.result.error.find("RGBA8") != std::string::npos,
               "unsupported storage format diagnostic names RGBA8");
     }
-    std::printf("  storage images/LLVM: RGBA8 imageLoad/imageStore/QuerySize "
-                "+ robust access\n");
+
+    // ---- G5.xa: R32_UINT load/store + bounded integer image atomics ------
+    const std::vector<uint8_t> r32 = read_file(shader("storage_image_r32.spv"));
+    if (!r32.empty()) {
+        aurora::LlvmCompileResult rl =
+            aurora::compile_spirv_llvm(r32.data(), r32.size(), {});
+        CHECK(rl.result.ok, ("R32 storage image: " + rl.result.error).c_str());
+        if (rl.result.ok) {
+            CHECK(rl.result.bindings.size() == 5,
+                  "R32 storage image has five bindings");
+            for (size_t i = 0; i < 3 && i < rl.result.bindings.size(); ++i) {
+                CHECK(rl.result.bindings[i].kind ==
+                          aurora::BindingSlot::Kind::StorageImage &&
+                          rl.result.bindings[i].storage_format ==
+                              aurora::BindingSlot::StorageFormat::R32Uint,
+                      "R32 binding metadata records R32_UINT");
+            }
+            CHECK(rl.spirv_ir.find("@aurora.storage_image_load_u32") !=
+                      std::string::npos &&
+                      rl.spirv_ir.find("@aurora.storage_image_store_u32") !=
+                          std::string::npos &&
+                      rl.spirv_ir.find("@aurora.storage_image_atomic") !=
+                          std::string::npos,
+                  "R32 lowering uses u32 load/store/atomic intrinsics");
+            for (const char* op :
+                 {"ATOM.ADD.U32", "ATOM.MIN.U32", "ATOM.MAX.U32",
+                  "ATOM.AND.U32", "ATOM.OR.U32", "ATOM.XOR.U32",
+                  "ATOM.EXCH.U32", "ATOM.CAS.U32"})
+                CHECK(rl.result.listing.find(op) != std::string::npos,
+                      (std::string("R32 listing contains ") + op).c_str());
+        }
+        // Signed R32 formats and unsupported image atomic opcodes reject.
+        const std::vector<uint8_t> rbad =
+            read_file(shader("storage_image_r32_bad_format.spv"));
+        if (!rbad.empty()) {
+            aurora::LlvmCompileResult b =
+                aurora::compile_spirv_llvm(rbad.data(), rbad.size(), {});
+            CHECK(!b.result.ok, "R32i storage image rejected");
+            CHECK(b.result.error.find("format 24") != std::string::npos &&
+                      b.result.error.find("R32_UINT") != std::string::npos,
+                  "R32i rejection names the format and supported R32_UINT");
+        }
+        const std::vector<uint8_t> fatomic =
+            read_file(shader("storage_image_rgba8_float_atomic.spv"));
+        if (!fatomic.empty()) {
+            aurora::LlvmCompileResult b =
+                aurora::compile_spirv_llvm(fatomic.data(), fatomic.size(), {});
+            CHECK(!b.result.ok, "float image atomic rejected");
+            CHECK(b.result.error.find("not supported") != std::string::npos,
+                  "float image atomic diagnostic is explicit");
+        }
+        // Patch an image atomic opcode to an out-of-subset form.
+        std::vector<uint8_t> patched = r32;
+        bool found = false;
+        if (patched.size() >= 20 && (patched.size() % 4) == 0) {
+            std::vector<uint32_t> words(patched.size() / 4);
+            std::memcpy(words.data(), patched.data(), patched.size());
+            for (size_t i = 5; i < words.size();) {
+                const uint32_t wc = words[i] >> 16;
+                if (wc == 0 || i + wc > words.size()) break;
+                if ((words[i] & 0xffffu) == 234) {  // OpAtomicIAdd
+                    words[i] = (words[i] & 0xffff0000u) | 235;  // AtomicISub
+                    std::memcpy(patched.data(), words.data(), patched.size());
+                    found = true;
+                    break;
+                }
+                i += wc;
+            }
+        }
+        CHECK(found, "patched R32 image atomic opcode");
+        if (found) {
+            aurora::LlvmCompileResult b =
+                aurora::compile_spirv_llvm(patched.data(), patched.size(), {});
+            CHECK(!b.result.ok, "unsupported image atomic opcode rejected");
+            CHECK(b.result.error.find("R32_UINT storage images") !=
+                      std::string::npos,
+                  "image atomic rejection names R32_UINT op matrix");
+        }
+    }
+    std::printf("  storage images/LLVM: RGBA8 + R32_UINT load/store/atomics "
+                "+ negatives\n");
 }
 
 void test_i64_ops_breadth() {

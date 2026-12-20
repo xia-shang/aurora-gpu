@@ -821,7 +821,8 @@ endforeach()
 
 # ----- compute storage-image shaders (G5) ----------------------------------
 foreach(shader storage_image storage_image_bad_format storage_image_robust
-        storage_image_rtl)
+        storage_image_rtl storage_image_r32 storage_image_r32_bad_format
+        storage_image_rgba8_float_atomic)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -958,7 +959,9 @@ endif()
 add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_llm_features shader_bda shader_descriptor_indexing
   shader_robust_descriptor shader_image_arrays shader_runtime_arrays
-  shader_dynamic_offsets)
+  shader_dynamic_offsets shader_storage_image shader_storage_image_rtl
+  shader_storage_image_r32 shader_storage_image_r32_bad_format
+  shader_storage_image_rgba8_float_atomic)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -994,7 +997,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_flat_varying_frag
   shader_divergent_phi shader_guard_loop shader_guard_loop_restructured
   shader_storage_image shader_storage_image_bad_format
-  shader_storage_image_robust shader_integer_fetch_u shader_integer_fetch_i
+  shader_storage_image_robust shader_storage_image_r32
+  shader_storage_image_r32_bad_format
+  shader_storage_image_rgba8_float_atomic shader_integer_fetch_u shader_integer_fetch_i
   shader_integer_sample_u shader_integer_sample_i shader_integer_implicit
   shader_deriv_frag shader_deriv_bad_frag
   shader_sample_shade_frag shader_sample_mask_frag
@@ -1357,7 +1362,9 @@ target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_storage_images PRIVATE vulkan_aurora)
 target_compile_definitions(test_storage_images PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
-add_dependencies(test_storage_images shader_storage_image_rtl)
+add_dependencies(test_storage_images shader_storage_image_rtl
+  shader_storage_image_r32 shader_storage_image_r32_bad_format
+  shader_storage_image_rgba8_float_atomic)
 add_test(NAME storage_images COMMAND test_storage_images)
 
 add_executable(test_robust_descriptor tests/test_robust_descriptor.cpp)
@@ -1541,6 +1548,8 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_int64_shared shader_vec128_mem
   shader_int64_ops shader_int64_vec shader_int64_push_vert shader_int64_push_frag
   shader_storage_image shader_storage_image_rtl shader_descriptor_indexing
+  shader_storage_image_r32 shader_storage_image_r32_bad_format
+  shader_storage_image_rgba8_float_atomic
   shader_bda shader_subgroup_vote shader_subgroup_arith
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent
   shader_subgroup_workgroup48 shader_subgroup_workgroup128)
@@ -1555,6 +1564,19 @@ add_test(NAME storage_images_rtl
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_storage_images_rtl.sh"
           "$<TARGET_FILE:test_storage_images>" "${AURORA_ROOT}")
 set_tests_properties(storage_images_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# G5.xa R32_UINT storage-image load/store/atomics: runs the full positive +
+# negative ICD suite on RefBackend and RTL and compares byte-exact image and
+# buffer dumps from both backends.  Skips without aurora_sim.
+add_test(NAME storage_images_r32_rtl
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_storage_images_rtl.py"
+          "$<TARGET_FILE:test_storage_images>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/storage_images_r32")
+set_tests_properties(storage_images_r32_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

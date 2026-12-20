@@ -90,16 +90,23 @@ struct Ctx {
         EXPECT(props.limits.storageImageSampleCounts &
                    VK_SAMPLE_COUNT_1_BIT,
                "1x storage-image sample count is advertised");
+        VkPhysicalDeviceFeatures feats{};
+        vkGetPhysicalDeviceFeatures(phys, &feats);
+        EXPECT(feats.shaderStorageImageExtendedFormats == VK_TRUE,
+               "shaderStorageImageExtendedFormats advertised for R32_UINT");
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceFeatures enabled{};
+        enabled.shaderStorageImageExtendedFormats = VK_TRUE;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+        dci.pEnabledFeatures = &enabled;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -330,6 +337,94 @@ void write_storage(Ctx& ctx, Pipeline& p, uint32_t binding,
     vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
 }
 
+void write_storage_buffer(Ctx& ctx, Pipeline& p, uint32_t binding,
+                          VkBuffer buffer, VkDeviceSize range) {
+    VkDescriptorBufferInfo bi{};
+    bi.buffer = buffer;
+    bi.offset = 0;
+    bi.range = range;
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = p.set;
+    w.dstBinding = binding;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &bi;
+    vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+}
+
+// G5.xa R32_UINT storage-image pipeline: three storage images (src/dst/atom)
+// and two storage buffers (deterministic output and contention old values).
+bool create_r32_pipeline(Ctx& ctx, Pipeline* p, const std::string& spv_path) {
+    VkDescriptorSetLayoutBinding binds[5]{};
+    for (uint32_t i = 0; i < 5; ++i) {
+        binds[i].binding = i;
+        binds[i].descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                       : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binds[i].descriptorCount = 1;
+        binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 5;
+    sli.pBindings = binds;
+    if (vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                    &p->set_layout) != VK_SUCCESS)
+        return false;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &p->set_layout;
+    if (vkCreatePipelineLayout(ctx.device, &pli, nullptr, &p->layout) !=
+        VK_SUCCESS)
+        return false;
+    VkDescriptorPoolSize sizes[2]{};
+    sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    sizes[0].descriptorCount = 4;
+    sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    sizes[1].descriptorCount = 4;
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 2;
+    dpi.poolSizeCount = 2;
+    dpi.pPoolSizes = sizes;
+    if (vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &p->pool) !=
+        VK_SUCCESS)
+        return false;
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = p->pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &p->set_layout;
+    if (vkAllocateDescriptorSets(ctx.device, &ai, &p->set) != VK_SUCCESS)
+        return false;
+
+    std::vector<uint8_t> spv = read_file(spv_path);
+    if (spv.empty()) {
+        std::fprintf(stderr, "FAIL: cannot read %s\n", spv_path.c_str());
+        return false;
+    }
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = spv.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(spv.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(ctx.device, &smi, nullptr, &module) !=
+        VK_SUCCESS)
+        return false;
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = module;
+    cpi.stage.pName = "main";
+    cpi.layout = p->layout;
+    VkResult r = vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                          &cpi, nullptr, &p->pipeline);
+    vkDestroyShaderModule(ctx.device, module, nullptr);
+    return r == VK_SUCCESS;
+}
+
 // Records and submits just the dispatch.  Kept separate from the readback
 // barrier because the ICD tracks image layouts at command-record time: a
 // post-dispatch barrier recorded in the same buffer would make the dispatch
@@ -376,6 +471,475 @@ bool copy_out(Ctx& ctx, Image& dst, Buffer& readback) {
     if (vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS)
         return false;
     return vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
+}
+
+// Independent CPU reference for the bounded R32_UINT image contract:
+// little-endian 32-bit texels, out-of-range reads return raw zero (which the
+// shader expands to (0,0,0,1)), stores/atomics discard out-of-range accesses,
+// and atomics implement the eight unsigned 32-bit RMW selectors.
+uint32_t r32_load(const std::vector<uint32_t>& image, uint32_t w, uint32_t h,
+                  int x, int y) {
+    if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= w ||
+        static_cast<uint32_t>(y) >= h)
+        return 0;
+    return image[static_cast<uint32_t>(y) * w +
+                 static_cast<uint32_t>(x)];
+}
+
+// selector matches aisa::atom: 0 ADD, 1 MIN, 2 MAX, 3 AND, 4 OR, 5 XOR,
+// 6 EXCH, 7 CAS.
+uint32_t r32_atomic(std::vector<uint32_t>& image, uint32_t w, uint32_t h,
+                    int x, int y, unsigned selector, uint32_t v,
+                    uint32_t cmp) {
+    if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= w ||
+        static_cast<uint32_t>(y) >= h)
+        return 0;
+    const size_t off = static_cast<uint32_t>(y) * w +
+                       static_cast<uint32_t>(x);
+    const uint32_t old = image[off];
+    uint32_t next = old;
+    switch (selector) {
+        case 0: next = old + v; break;
+        case 1: next = std::min(old, v); break;
+        case 2: next = std::max(old, v); break;
+        case 3: next = old & v; break;
+        case 4: next = old | v; break;
+        case 5: next = old ^ v; break;
+        case 6: next = v; break;
+        case 7: next = old == cmp ? v : old; break;
+        default: break;
+    }
+    image[off] = next;
+    return old;
+}
+
+constexpr uint32_t kR32W = 8;
+constexpr uint32_t kR32H = 5;
+constexpr size_t kR32Texels = kR32W * kR32H;
+constexpr size_t kR32ImageBytes = kR32Texels * 4;
+constexpr uint32_t kR32Lanes = 32;
+constexpr size_t kR32OutWords = 640;
+constexpr size_t kR32OutBytes = kR32OutWords * 4;
+constexpr size_t kR32ContWords = 32;
+constexpr size_t kR32ContBytes = kR32ContWords * 4;
+constexpr size_t kR32DumpBytes = kR32ImageBytes * 2 + kR32OutBytes;
+
+bool test_r32_storage_images(Ctx& ctx) {
+    const std::string spv =
+        std::string(AURORA_SPV_DIR) + "/storage_image_r32.spv";
+    const std::string bad_spv =
+        std::string(AURORA_SPV_DIR) + "/storage_image_r32_bad_format.spv";
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    // ---- feature / format queries ---------------------------------------
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(ctx.phys, VK_FORMAT_R32_UINT, &fp);
+    const VkFormatFeatureFlags r32_need =
+        VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+        VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    EXPECT((fp.linearTilingFeatures & r32_need) == r32_need,
+           "R32_UINT advertises storage/atomic/transfer features");
+    EXPECT((fp.linearTilingFeatures &
+            (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) == 0,
+           "R32_UINT does not advertise sampled/colour-attachment features");
+    VkImageFormatProperties ifp{};
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R32_UINT, VK_IMAGE_TYPE_2D,
+               VK_IMAGE_TILING_LINEAR, usage, 0, &ifp) == VK_SUCCESS,
+           "R32_UINT storage image format query succeeds");
+    EXPECT(ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1 &&
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_1_BIT) != 0,
+           "R32_UINT query reports one mip, one layer, 1x only");
+
+    // ---- negative create/usage matrix -----------------------------------
+    {
+        Image bad{};
+        EXPECT(create_image(ctx, kR32W, kR32H, VK_FORMAT_R32_UINT,
+                            VK_IMAGE_USAGE_SAMPLED_BIT | usage, 1,
+                            &bad) != VK_SUCCESS,
+               "R32_UINT with SAMPLED usage is rejected");
+        destroy_image(ctx, &bad);
+    }
+    {
+        Image bad{};
+        EXPECT(create_image(ctx, kR32W, kR32H, VK_FORMAT_R32_UINT,
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            1, &bad) != VK_SUCCESS,
+               "R32_UINT without STORAGE usage is rejected");
+        destroy_image(ctx, &bad);
+    }
+    {
+        Image bad{};
+        EXPECT(create_image(ctx, kR32W, kR32H, VK_FORMAT_R32_UINT, usage, 2,
+                            &bad) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "mipmapped R32_UINT storage image is rejected");
+        destroy_image(ctx, &bad);
+    }
+    {
+        Image bad{};
+        EXPECT(create_image(ctx, kR32W, kR32H, VK_FORMAT_R32_UINT,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | usage, 1,
+                            &bad) != VK_SUCCESS,
+               "R32_UINT colour-attachment usage is rejected");
+        destroy_image(ctx, &bad);
+    }
+    {
+        Pipeline bad{};
+        const bool made = create_r32_pipeline(ctx, &bad, bad_spv);
+        EXPECT(!made, "signed R32i storage-image shader is rejected loudly");
+        destroy_pipeline(ctx, &bad);
+    }
+
+    // ---- positive load/store/atomic round trip --------------------------
+    Image src{}, dst{}, atom{};
+    Buffer src_upload{}, dst_upload{}, atom_upload{}, dst_read{}, atom_read{},
+        out_buf{}, cont_buf{};
+    bool setup = true;
+    setup = setup &&
+            create_image(ctx, kR32W, kR32H, VK_FORMAT_R32_UINT, usage, 1,
+                         &src) == VK_SUCCESS;
+    setup = setup &&
+            create_image(ctx, kR32W, kR32H, VK_FORMAT_R32_UINT, usage, 1,
+                         &dst) == VK_SUCCESS;
+    setup = setup &&
+            create_image(ctx, kR32W, kR32H, VK_FORMAT_R32_UINT, usage, 1,
+                         &atom) == VK_SUCCESS;
+    setup = setup &&
+            make_buffer(ctx, kR32ImageBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                        &src_upload);
+    setup = setup &&
+            make_buffer(ctx, kR32ImageBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                        &dst_upload);
+    setup = setup &&
+            make_buffer(ctx, kR32ImageBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                        &atom_upload);
+    setup = setup &&
+            make_buffer(ctx, kR32ImageBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                        &dst_read);
+    setup = setup &&
+            make_buffer(ctx, kR32ImageBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                        &atom_read);
+    setup = setup &&
+            make_buffer(ctx, kR32OutBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        &out_buf);
+    setup = setup &&
+            make_buffer(ctx, kR32ContBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        &cont_buf);
+    EXPECT(setup, "R32 storage-image test resources created");
+    if (!setup) return false;
+
+    std::vector<uint32_t> src_words(kR32Texels), dst_words(kR32Texels),
+        atom_words(kR32Texels);
+    for (uint32_t i = 0; i < kR32Texels; ++i) {
+        src_words[i] = 0x10203040u + i * 0x01030507u;
+        dst_words[i] = 0xCCCC0000u + i;
+        if (i < kR32Lanes)
+            atom_words[i] = 0x80000000u + i;
+        else if (i == kR32Lanes)
+            atom_words[i] = 0;  // contention texel (0,4)
+        else
+            atom_words[i] = 0xDEAD0000u + i;
+    }
+    std::memcpy(src_upload.mapped, src_words.data(), kR32ImageBytes);
+    std::memcpy(dst_upload.mapped, dst_words.data(), kR32ImageBytes);
+    std::memcpy(atom_upload.mapped, atom_words.data(), kR32ImageBytes);
+    std::memset(out_buf.mapped, 0, kR32OutBytes);
+    std::memset(cont_buf.mapped, 0, kR32ContBytes);
+    std::memset(dst_read.mapped, 0, kR32ImageBytes);
+    std::memset(atom_read.mapped, 0, kR32ImageBytes);
+
+    // Upload all three images and transition to GENERAL.
+    bool upload_ok = vkResetCommandBuffer(ctx.cb, 0) == VK_SUCCESS;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    upload_ok = upload_ok && vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+    if (upload_ok) {
+        Image* imgs[3] = {&src, &dst, &atom};
+        for (Image* im : imgs)
+            barrier(ctx.cb, im->image, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT);
+        Buffer* ups[3] = {&src_upload, &dst_upload, &atom_upload};
+        for (size_t i = 0; i < 3; ++i) {
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {kR32W, kR32H, 1};
+            vkCmdCopyBufferToImage(ctx.cb, ups[i]->buffer, imgs[i]->image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                   &r);
+        }
+        barrier(ctx.cb, src.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT);
+        barrier(ctx.cb, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT);
+        barrier(ctx.cb, atom.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        upload_ok = upload_ok && vkEndCommandBuffer(ctx.cb) == VK_SUCCESS;
+    }
+    EXPECT(upload_ok && submit(ctx), "R32 storage-image upload submitted");
+
+    Pipeline pipe{};
+    const bool pipe_ok = create_r32_pipeline(ctx, &pipe, spv);
+    EXPECT(pipe_ok, "R32 storage-image pipeline created");
+    bool dispatch_ok = pipe_ok;
+    if (pipe_ok) {
+        write_storage(ctx, pipe, 0, src.view);
+        write_storage(ctx, pipe, 1, dst.view);
+        write_storage(ctx, pipe, 2, atom.view);
+        write_storage_buffer(ctx, pipe, 3, out_buf.buffer, kR32OutBytes);
+        write_storage_buffer(ctx, pipe, 4, cont_buf.buffer, kR32ContBytes);
+        dispatch_ok = dispatch_only(ctx, pipe);
+    }
+    EXPECT(dispatch_ok, "R32 storage-image atomic dispatch succeeded");
+
+    // Read back both images through the transfer path.
+    bool rb_ok = vkResetCommandBuffer(ctx.cb, 0) == VK_SUCCESS;
+    if (rb_ok)
+        rb_ok = vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+    if (rb_ok) {
+        barrier(ctx.cb, dst.image, VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        barrier(ctx.cb, atom.image, VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {kR32W, kR32H, 1};
+        vkCmdCopyImageToBuffer(ctx.cb, dst.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               dst_read.buffer, 1, &r);
+        vkCmdCopyImageToBuffer(ctx.cb, atom.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               atom_read.buffer, 1, &r);
+        rb_ok = rb_ok && vkEndCommandBuffer(ctx.cb) == VK_SUCCESS;
+    }
+    EXPECT(rb_ok && submit(ctx), "R32 storage-image readback submitted");
+
+    if (dispatch_ok && rb_ok && pipe_ok) {
+        const uint32_t* out_words =
+            static_cast<const uint32_t*>(out_buf.mapped);
+        const uint32_t* cont_words =
+            static_cast<const uint32_t*>(cont_buf.mapped);
+        const uint32_t* got_dst =
+            static_cast<const uint32_t*>(dst_read.mapped);
+        const uint32_t* got_atom =
+            static_cast<const uint32_t*>(atom_read.mapped);
+
+        std::vector<uint32_t> exp_dst = dst_words;
+        std::vector<uint32_t> exp_atom = atom_words;
+        std::vector<uint32_t> exp_old(kR32Lanes * 9, 0);
+        std::vector<uint32_t> exp_final(kR32Lanes, 0);
+        for (uint32_t i = 0; i < kR32Lanes; ++i) {
+            const int x = static_cast<int>(i & 7u);
+            const int y = static_cast<int>(i >> 3u);
+            exp_dst[i] = src_words[i] ^ 0x11223344u;
+            uint32_t* o = &exp_old[i * 9];
+            o[0] = r32_atomic(exp_atom, kR32W, kR32H, x, y, 0,
+                              0x01020304u, 0);
+            o[1] = r32_atomic(exp_atom, kR32W, kR32H, x, y, 1,
+                              0x7FFFFFF0u, 0);
+            o[2] = r32_atomic(exp_atom, kR32W, kR32H, x, y, 2,
+                              0x80000010u, 0);
+            o[3] = r32_atomic(exp_atom, kR32W, kR32H, x, y, 3,
+                              0xF0F0F0F0u, 0);
+            o[4] = r32_atomic(exp_atom, kR32W, kR32H, x, y, 4,
+                              0x0F0F0005u, 0);
+            o[5] = r32_atomic(exp_atom, kR32W, kR32H, x, y, 5,
+                              0xA5A5000Fu, 0);
+            o[6] = r32_atomic(exp_atom, kR32W, kR32H, x, y, 6,
+                              0xDEADBEEFu ^ i, 0);
+            o[7] = r32_atomic(exp_atom, kR32W, kR32H, x, y, 7,
+                              0x12345678u + i, 0xDEADBEEFu ^ i);
+            o[8] = r32_atomic(exp_atom, kR32W, kR32H, x, y, 7,
+                              0xFFFFFFFFu, 0xDEADBEEFu ^ i);
+            exp_final[i] =
+                r32_load(exp_atom, kR32W, kR32H, x, y);
+        }
+        for (uint32_t k = 0; k < kR32Lanes; ++k)
+            (void)r32_atomic(exp_atom, kR32W, kR32H, 0, 4, 0, 1u, 0);
+        // Contention lane observations are order-free; the final counter is
+        // deterministic (32 lanes each add 1 to the initially zero texel).
+        std::vector<uint32_t> cont_old(cont_words, cont_words + kR32Lanes);
+        std::sort(cont_old.begin(), cont_old.end());
+        bool cont_ok = true;
+        for (uint32_t i = 0; i < kR32Lanes; ++i)
+            if (cont_old[i] != i) cont_ok = false;
+        for (uint32_t i = 0; i < kR32Lanes; ++i)
+            if (out_words[608 + i] != kR32Lanes) cont_ok = false;
+        EXPECT(cont_ok, "R32 contended atomicAdd old values/final counter");
+
+        int bad = 0;
+        for (uint32_t i = 0; i < kR32Lanes; ++i) {
+            if (out_words[i * 4 + 0] != src_words[i] ||
+                out_words[i * 4 + 1] != 0 || out_words[i * 4 + 2] != 0 ||
+                out_words[i * 4 + 3] != 1)
+                ++bad;
+            if (out_words[448 + i * 4 + 0] != 0 ||
+                out_words[448 + i * 4 + 1] != 0 ||
+                out_words[448 + i * 4 + 2] != 0 ||
+                out_words[448 + i * 4 + 3] != 1)
+                ++bad;
+            for (uint32_t k = 0; k < 9; ++k)
+                if (out_words[128 + i * 9 + k] != exp_old[i * 9 + k])
+                    ++bad;
+            if (out_words[416 + i] != exp_final[i]) ++bad;
+            if (out_words[576 + i] != 0) ++bad;
+            if (got_dst[i] != exp_dst[i]) ++bad;
+            if (got_atom[i] != exp_atom[i]) ++bad;
+        }
+        for (uint32_t i = kR32Lanes; i < kR32Texels; ++i) {
+            if (got_dst[i] != exp_dst[i]) ++bad;
+            if (got_atom[i] != exp_atom[i]) ++bad;
+        }
+        EXPECT(bad == 0, ("R32 storage-image model mismatches: " +
+                          std::to_string(bad)).c_str());
+        if (bad == 0) {
+            std::printf("  R32 storage images: load/store + 8 atomics x %u "
+                        "lanes exact\n", kR32Lanes);
+        }
+        if (const char* dump = std::getenv("AURORA_VK_STORAGE_OUT")) {
+            if (dump[0]) {
+                std::ofstream f(dump, std::ios::binary);
+                f.write(reinterpret_cast<const char*>(dst_read.mapped),
+                        kR32ImageBytes);
+                f.write(reinterpret_cast<const char*>(atom_read.mapped),
+                        kR32ImageBytes);
+                f.write(reinterpret_cast<const char*>(out_buf.mapped),
+                        kR32OutBytes);
+                EXPECT(f.good(), "R32 storage-image dump written");
+            }
+        }
+        (void)kR32DumpBytes;
+    }
+
+    destroy_pipeline(ctx, &pipe);
+    destroy_image(ctx, &src);
+    destroy_image(ctx, &dst);
+    destroy_image(ctx, &atom);
+    destroy_buffer(ctx, &src_upload);
+    destroy_buffer(ctx, &dst_upload);
+    destroy_buffer(ctx, &atom_upload);
+    destroy_buffer(ctx, &dst_read);
+    destroy_buffer(ctx, &atom_read);
+    destroy_buffer(ctx, &out_buf);
+    destroy_buffer(ctx, &cont_buf);
+    return true;
+}
+
+// Each descriptor-format mismatch intentionally makes vkQueueSubmit fail, so
+// each runs on a fresh device (the ICD marks the device lost on submit error).
+void test_r32_descriptor_mismatch(bool r32_shader) {
+    Ctx t;
+    if (!t.init()) return;
+    const std::string r32spv =
+        std::string(AURORA_SPV_DIR) + "/storage_image_r32.spv";
+    const std::string rg8spv =
+        std::string(AURORA_SPV_DIR) + "/storage_image_rtl.spv";
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    Image r32a{}, r32b{}, r32c{}, rg8a{};
+    Buffer outb{}, contb{};
+    Pipeline p{};
+    bool setup = true;
+    if (r32_shader) {
+        setup = setup &&
+                create_image(t, kR32W, kR32H, VK_FORMAT_R32_UINT, usage, 1,
+                             &r32a) == VK_SUCCESS;
+        setup = setup &&
+                create_image(t, kR32W, kR32H, VK_FORMAT_R32_UINT, usage, 1,
+                             &r32b) == VK_SUCCESS;
+        setup = setup &&
+                create_image(t, kR32W, kR32H, VK_FORMAT_R32_UINT, usage, 1,
+                             &r32c) == VK_SUCCESS;
+        setup = setup &&
+                create_image(t, kR32W, kR32H, VK_FORMAT_R8G8B8A8_UNORM, usage,
+                             1, &rg8a) == VK_SUCCESS;
+        setup = setup &&
+                make_buffer(t, kR32OutBytes,
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &outb);
+        setup = setup &&
+                make_buffer(t, kR32ContBytes,
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &contb);
+        setup = setup && create_r32_pipeline(t, &p, r32spv);
+        if (setup) {
+            // Binding 0 is RGBA8 while the shader requires R32_UINT.
+            write_storage(t, p, 0, rg8a.view);
+            write_storage(t, p, 1, r32b.view);
+            write_storage(t, p, 2, r32c.view);
+            write_storage_buffer(t, p, 3, outb.buffer, kR32OutBytes);
+            write_storage_buffer(t, p, 4, contb.buffer, kR32ContBytes);
+        }
+    } else {
+        setup = setup &&
+                create_image(t, kR32W, kR32H, VK_FORMAT_R32_UINT, usage, 1,
+                             &r32a) == VK_SUCCESS;
+        setup = setup &&
+                create_image(t, kR32W, kR32H, VK_FORMAT_R32_UINT, usage, 1,
+                             &r32b) == VK_SUCCESS;
+        setup = setup &&
+                create_image(t, kR32W, kR32H, VK_FORMAT_R8G8B8A8_UNORM, usage,
+                             1, &rg8a) == VK_SUCCESS;
+        setup = setup && create_pipeline(
+                             t, &p, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, rg8spv);
+        if (setup) {
+            // Binding 0 is R32_UINT while the shader requires RGBA8_UNORM.
+            write_storage(t, p, 0, r32a.view);
+            write_storage(t, p, 1, r32b.view);
+        }
+    }
+    EXPECT(setup, r32_shader
+                      ? "R32 descriptor-mismatch setup (R32 shader)"
+                      : "R32 descriptor-mismatch setup (RGBA8 shader)");
+    if (setup) {
+        // The format mismatch is checked at dispatch submit time; images must
+        // first be tracked in GENERAL so the failure names the format rather
+        // than the layout.
+        Image* to_general[] = {&r32a, &r32b, &r32c, &rg8a};
+        bool lay_ok = vkResetCommandBuffer(t.cb, 0) == VK_SUCCESS;
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        lay_ok = lay_ok && vkBeginCommandBuffer(t.cb, &bi) == VK_SUCCESS;
+        if (lay_ok) {
+            for (Image* im : to_general)
+                if (im->image)
+                    barrier(t.cb, im->image, VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_GENERAL, 0,
+                            VK_ACCESS_SHADER_READ_BIT |
+                                VK_ACCESS_SHADER_WRITE_BIT);
+            lay_ok = lay_ok && vkEndCommandBuffer(t.cb) == VK_SUCCESS;
+        }
+        EXPECT(lay_ok && submit(t),
+               "R32 mismatch images transitioned to GENERAL");
+    }
+    if (setup) {
+        VkResult submit_result = VK_SUCCESS;
+        dispatch_only(t, p, &submit_result);
+        EXPECT(submit_result != VK_SUCCESS,
+               r32_shader
+                   ? "R32 shader over an RGBA8 image view fails loudly"
+                   : "RGBA8 shader over an R32_UINT image view fails loudly");
+    }
+    destroy_pipeline(t, &p);
+    destroy_image(t, &r32a);
+    destroy_image(t, &r32b);
+    destroy_image(t, &r32c);
+    destroy_image(t, &rg8a);
+    destroy_buffer(t, &outb);
+    destroy_buffer(t, &contb);
+    t.destroy();
+    EXPECT(aurora_icd_live_objects() == 0,
+           "R32 mismatch context leaves no live objects");
 }
 
 }  // namespace
@@ -478,6 +1042,12 @@ int main() {
                "mipmapped storage image is rejected");
         destroy_image(ctx, &bad);
     }
+
+    // G5.xa R32_UINT storage-image load/store/atomic slice (positive and
+    // create/format negatives) runs before any intentionally failing submit
+    // marks the device lost.
+    ok = test_r32_storage_images(ctx) && ok;
+
     // ---- negative: STORAGE_IMAGE descriptor over a non-STORAGE image ----
     {
         Image sampled_only{};
@@ -519,6 +1089,10 @@ int main() {
     destroy_buffer(ctx, &readback);
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD leaves no live objects");
+    test_r32_descriptor_mismatch(true);
+    test_r32_descriptor_mismatch(false);
+    EXPECT(aurora_icd_live_objects() == 0,
+           "descriptor-mismatch contexts leave no live objects");
     if (g_failures) {
         std::fprintf(stderr, "test_storage_images: %d failure(s)\n",
                      g_failures);

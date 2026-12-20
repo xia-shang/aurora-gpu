@@ -1002,6 +1002,11 @@ VkPhysicalDevice_T* physical_device() {
         // lowered and execute on both backends; 64-bit graphics stage I/O
         // and Float64 conversions are rejected loudly.
         f.shaderInt64 = VK_TRUE;
+        // G5.xa: R32_UINT storage-image load/store/atomics are implemented on
+        // both backends, so the extended storage-image format feature is
+        // honest for this bounded integer slice (RGBA8_UNORM remains the
+        // default float storage format).
+        f.shaderStorageImageExtendedFormats = VK_TRUE;
 
         VkPhysicalDeviceMemoryProperties& mp = g_physical.memory;
         std::memset(&mp, 0, sizeof mp);
@@ -1239,6 +1244,13 @@ bool is_integer_sampled_format(VkFormat format) {
            format == VK_FORMAT_R8G8B8A8_SINT;
 }
 
+// G5.xa: bounded single-component integer storage-image format.  R32_UINT is
+// only valid through the storage/transfer path (no sampled texture, colour
+// attachment or compressed/array/mip/MSAA use).
+bool is_storage_r32_integer_format(VkFormat format) {
+    return format == VK_FORMAT_R32_UINT;
+}
+
 // G6.6e shadow-sampled formats: one depth/R channel compared against a
 // reference.  R8/R16 are colour-aspect, D16/D32 depth-aspect in Vulkan, but the
 // TEX unit treats them uniformly as a 1/2/4-byte scalar.
@@ -1284,6 +1296,8 @@ uint32_t format_bytes_per_pixel(VkFormat format) {
         case VK_FORMAT_R16_UNORM:
         case VK_FORMAT_D16_UNORM:
             return 2;
+        case VK_FORMAT_R32_UINT:
+            return 4;
         default:
             return 4;
     }
@@ -1344,6 +1358,7 @@ bool rtl_depth_format(VkFormat format, uint32_t* out) {
 bool is_supported_image_format(VkFormat format) {
     return is_sampled_color_format(format) ||
            is_integer_sampled_format(format) ||
+           is_storage_r32_integer_format(format) ||
            is_numeric_color_format(format) || is_shadow_sample_format(format) ||
            is_depth_image_format(format);
 }
@@ -1380,6 +1395,16 @@ bool is_supported_image_layout(VkImageLayout layout) {
 
 bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
     if (usage == 0) return false;
+    if (is_storage_r32_integer_format(format)) {
+        // G5.xa R32_UINT storage images are uploaded/read back through the
+        // ordinary transfer path and accessed by compute load/store/atomics.
+        // Sampling, attachments, arrays, mips and MSAA stay rejected loudly.
+        const VkImageUsageFlags r32_allowed =
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        return (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 &&
+               (usage & ~r32_allowed) == 0;
+    }
     if (is_shadow_sample_format(format) &&
         (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 &&
         (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) {
@@ -3234,15 +3259,31 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "; transition it to GENERAL before dispatch";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const uint32_t fmt = image->info.format == VK_FORMAT_R8G8B8A8_UNORM
-                                     ? aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM
-                                     : 0xFFFFFFFFu;
-            if (fmt != aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM ||
-                image->info.mipLevels != 1 ||
-                image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
-                *error = "storage image must be 1x, mipLevels=1 RGBA8_UNORM";
+            const VkFormat expect_format =
+                b.storage_format ==
+                        aurora::BindingSlot::StorageFormat::R32Uint
+                    ? VK_FORMAT_R32_UINT
+                    : VK_FORMAT_R8G8B8A8_UNORM;
+            if (image->info.format != expect_format) {
+                *error = "storage image descriptor format mismatch: shader "
+                         "expects " +
+                         std::string(
+                             expect_format == VK_FORMAT_R32_UINT
+                                 ? "R32_UINT"
+                                 : "RGBA8_UNORM") +
+                         " but the bound image is format " +
+                         std::to_string(static_cast<int>(image->info.format));
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            if (image->info.mipLevels != 1 ||
+                image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+                *error = "storage image must be 1x, mipLevels=1";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint32_t fmt =
+                image->info.format == VK_FORMAT_R32_UINT
+                    ? aurora::abi::STORAGE_IMAGE_FORMAT_R32_UINT
+                    : aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM;
             const uint32_t desc = aurora::abi::storage_image_descriptor_offset(
                 slot_off);
             if (static_cast<uint64_t>(desc) +
@@ -9655,6 +9696,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     if (!pFormatProperties) return;
     std::memset(pFormatProperties, 0, sizeof *pFormatProperties);
     if (!is_supported_image_format(format)) return;
+    if (is_storage_r32_integer_format(format)) {
+        pFormatProperties->linearTilingFeatures =
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        return;
+    }
     if (is_shadow_sample_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
@@ -9751,7 +9800,8 @@ vkGetPhysicalDeviceImageFormatProperties(
     pImageFormatProperties->maxExtent = {4096, 4096, 1};
     pImageFormatProperties->maxMipLevels =
         ((usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
-         is_integer_sampled_format(format))
+         is_integer_sampled_format(format) ||
+         is_storage_r32_integer_format(format))
             ? 1u
             : max_mip_levels_for(4096, 4096);
     // 2D array/cube-compatible images are sampled/transfer-only (up to 64
@@ -10497,6 +10547,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         f.occlusionQueryPrecise = VK_FALSE;
         f.sampleRateShading = VK_FALSE;
         f.shaderInt64 = VK_FALSE;
+        f.shaderStorageImageExtendedFormats = VK_FALSE;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&f);
         for (size_t i = 0; i < sizeof f; ++i) {
             if (p[i] != 0) {
@@ -10536,6 +10587,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed_features.occlusionQueryPrecise = VK_FALSE;
                 allowed_features.sampleRateShading = VK_FALSE;
                 allowed_features.shaderInt64 = VK_FALSE;
+                allowed_features.shaderStorageImageExtendedFormats = VK_FALSE;
                 if (nonzero(&allowed_features,
                             sizeof allowed_features)) {
                     ICD_ERROR("vkCreateDevice: requested optional core "
@@ -11685,7 +11737,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     if (!is_supported_image_format(pCreateInfo->format)) {
         ICD_ERROR("vkCreateImage: format %d is not supported (RGBA8_UNORM, "
                   "A2B10G10R10_UNORM_PACK32, R8G8B8A8_SRGB, "
-                  "R16G16B16A16_UNORM, R8G8B8A8_UINT/SINT, BC1/BC2/BC3 RGBA "
+                  "R16G16B16A16_UNORM, R8G8B8A8_UINT/SINT, R32_UINT, BC1/BC2/BC3 RGBA "
                   "and BC4/BC5, ASTC LDR 2D footprints (4x4..12x12 UNORM/SRGB), "
                   "D32_SFLOAT, D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT); ASTC "
                   "HDR and R8/RG8 integer formats are rejected",
@@ -11774,8 +11826,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   "supported subset (colour: "
                   "RGBA8: COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST|SAMPLED|"
                   "STORAGE; sRGB: +COLOR_ATTACHMENT; RGB10A2/RGBA16: "
-                  "COLOR_ATTACHMENT only; depth: DEPTH_STENCIL_ATTACHMENT "
-                  "only)",
+                  "COLOR_ATTACHMENT only; R32_UINT: "
+                  "STORAGE|TRANSFER_SRC|TRANSFER_DST with STORAGE required; "
+                  "depth: DEPTH_STENCIL_ATTACHMENT only)",
                   static_cast<int>(pCreateInfo->format),
                   static_cast<unsigned>(pCreateInfo->usage));
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -11806,16 +11859,23 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         }
     }
     if ((pCreateInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
-        // Storage images are single-layer, single-level, single-sample RGBA8:
-        // the shader path addresses mip 0/layer 0 with a row-pitch descriptor.
-        if (pCreateInfo->format != VK_FORMAT_R8G8B8A8_UNORM ||
+        // Storage images are single-layer, single-level, single-sample 2D
+        // images: RGBA8_UNORM (float load/store) or R32_UINT (integer
+        // load/store and bounded image atomics).  The shader addresses mip
+        // 0/layer 0 with the row-pitch descriptor.
+        const bool storage_format_ok =
+            pCreateInfo->format == VK_FORMAT_R8G8B8A8_UNORM ||
+            pCreateInfo->format == VK_FORMAT_R32_UINT;
+        if (!storage_format_ok ||
             pCreateInfo->mipLevels != 1 || multisampled ||
             array_layers != 1) {
-            ICD_ERROR("vkCreateImage: STORAGE usage requires a 1x, mipLevels=1 "
-                      "VK_FORMAT_R8G8B8A8_UNORM image (format %d, %u mips, "
-                      "4x=%d)",
+            ICD_ERROR("vkCreateImage: STORAGE usage requires a 1x, mipLevels=1, "
+                      "arrayLayers=1 VK_FORMAT_R8G8B8A8_UNORM or "
+                      "VK_FORMAT_R32_UINT 2D image (format %d, %u mips, "
+                      "layers %u, 4x=%d)",
                       static_cast<int>(pCreateInfo->format),
-                      pCreateInfo->mipLevels, multisampled ? 1 : 0);
+                      pCreateInfo->mipLevels, array_layers,
+                      multisampled ? 1 : 0);
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
     }
@@ -13878,8 +13938,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                 }
                 if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
                     // No sampled-image shortcut: a storage image must carry
-                    // STORAGE usage, a sampler is forbidden, and only RGBA8 is
-                    // representable by the LDG/STG lowering.
+                    // STORAGE usage, a sampler is forbidden, and only the
+                    // RGBA8_UNORM / R32_UINT 1x one-mip formats are
+                    // representable by the LDG/STG/ATOM lowering.
                     if (!(v->image->info.usage &
                           VK_IMAGE_USAGE_STORAGE_BIT)) {
                         ICD_ERROR("vkUpdateDescriptorSets: image for "
@@ -13889,12 +13950,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                         set->images.erase(key);
                         continue;
                     }
-                    if (v->image->info.format != VK_FORMAT_R8G8B8A8_UNORM ||
+                    if ((v->image->info.format != VK_FORMAT_R8G8B8A8_UNORM &&
+                         v->image->info.format != VK_FORMAT_R32_UINT) ||
                         v->image->info.mipLevels != 1 ||
                         v->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
                         ICD_ERROR("vkUpdateDescriptorSets: STORAGE_IMAGE "
                                   "binding %u element %u requires a 1x, "
-                                  "mipLevels=1 RGBA8 image",
+                                  "mipLevels=1 RGBA8_UNORM or R32_UINT image",
                                   w.dstBinding, e);
                         set->images.erase(key);
                         continue;

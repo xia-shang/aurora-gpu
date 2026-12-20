@@ -2462,11 +2462,22 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         name == "@aurora.storage_image_dim" ||
         name == "@aurora.storage_image_load_array" ||
         name == "@aurora.storage_image_store_array" ||
-        name == "@aurora.storage_image_dim_array") {
+        name == "@aurora.storage_image_dim_array" ||
+        name == "@aurora.storage_image_load_u32" ||
+        name == "@aurora.storage_image_store_u32" ||
+        name == "@aurora.storage_image_load_u32_array" ||
+        name == "@aurora.storage_image_store_u32_array" ||
+        name == "@aurora.storage_image_atomic" ||
+        name == "@aurora.storage_image_atomic_array") {
         const bool is_array =
             name == "@aurora.storage_image_load_array" ||
             name == "@aurora.storage_image_store_array" ||
-            name == "@aurora.storage_image_dim_array";
+            name == "@aurora.storage_image_dim_array" ||
+            name == "@aurora.storage_image_load_u32_array" ||
+            name == "@aurora.storage_image_store_u32_array" ||
+            name == "@aurora.storage_image_atomic_array";
+        const bool is_atomic = name == "@aurora.storage_image_atomic" ||
+                               name == "@aurora.storage_image_atomic_array";
         int64_t desc = 0, count = 1;
         if (!int_arg(0, &desc)) return false;
         if (is_array && !int_arg(1, &count)) return false;
@@ -2482,7 +2493,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const bool is_dim = name == "@aurora.storage_image_dim" ||
                             name == "@aurora.storage_image_dim_array";
         const bool is_store = name == "@aurora.storage_image_store" ||
-                              name == "@aurora.storage_image_store_array";
+                              name == "@aurora.storage_image_store_array" ||
+                              name == "@aurora.storage_image_store_u32" ||
+                              name == "@aurora.storage_image_store_u32_array";
         if (is_dim) {
             int64_t dim = 0;
             if (!int_arg(is_array ? 3 : 1, &dim)) return false;
@@ -2665,6 +2678,61 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (!addr_ok) {
             free_coords();
             return false;
+        }
+        if (is_atomic) {
+            if (args.size() != (is_array ? 8u : 6u)) {
+                free_coords();
+                return fail("LLVM backend: malformed storage-image atomic "
+                            "intrinsic");
+            }
+            int64_t selector = 0;
+            if (!int_arg(yarg + 3, &selector) || selector < 0 ||
+                selector > 7) {
+                free_coords();
+                return fail("LLVM backend: unsupported storage-image atomic "
+                            "selector " +
+                            std::to_string(selector));
+            }
+            int rd = alloc_regs(1);
+            if (rd < 0) {
+                free_coords();
+                return false;
+            }
+            // The address pair is live in kImplScratch0/1 here, so an
+            // immediate atomic operand must be materialised without
+            // materialize_int's kImplScratch1 scratch (which would clobber
+            // the address high word).  materialize_u32 uses only its target.
+            auto atomic_reg = [&](size_t i, int scratch, int* out) -> bool {
+                if (i >= args.size())
+                    return fail("LLVM backend: missing call argument");
+                if (args[i].kind == Val::ImmInt) {
+                    materialize_u32(scratch,
+                                    static_cast<uint32_t>(args[i].imm));
+                    *out = scratch;
+                    return true;
+                }
+                return reg_of(args[i], scratch, out);
+            };
+            int rv = -1, rcmp = 0;
+            if (!atomic_reg(yarg + 1, kScratchC, &rv)) {
+                free_coords();
+                return false;
+            }
+            if (selector == aisa::atom::CAS &&
+                !atomic_reg(yarg + 2, kScratchD, &rcmp)) {
+                free_coords();
+                return false;
+            }
+            b_.emit(aisa::make_mov_imm(rd, 0));
+            aisa::Instr at = aisa::make_atom(
+                rd, kImplScratch0, rv, rcmp, aisa::TYP_U32,
+                static_cast<uint8_t>(selector));
+            at.pe = true;
+            at.pred = kPredCmp;
+            b_.emit(at);
+            free_coords();
+            vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+            return true;
         }
         if (!is_store) {
             int rd = alloc_regs(1);

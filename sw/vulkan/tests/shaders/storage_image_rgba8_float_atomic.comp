@@ -1,0 +1,12 @@
+// G5.xa negative case: floating-point image atomics (SPV_EXT_shader_atomic_float)
+// are outside the bounded integer storage-image slice and must fail loudly.
+#version 450
+#extension GL_EXT_shader_atomic_float : require
+
+layout(local_size_x = 1) in;
+
+layout(rgba8, set = 0, binding = 0) uniform image2D floatImage;
+
+void main() {
+    float old = imageAtomicAdd(floatImage, ivec2(0, 0), 1.0);
+}

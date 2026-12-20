@@ -38,6 +38,15 @@ struct BindingSlot {
         Uint = 1,
         Sint = 2,
     };
+    // Storage-image texel format declared by OpTypeImage/GLSL layout().
+    // The ICD checks this against the bound VkImageView format so a shader
+    // compiled for R32_UINT cannot load/store/atomic an RGBA8_UNORM image (or
+    // vice versa).  RGBA8_UNORM is the original G5 default; R32_UINT adds the
+    // bounded integer load/store/atomic slice.
+    enum class StorageFormat : uint32_t {
+        Rgba8Unorm = 0,
+        R32Uint = 1,
+    };
     uint32_t set = 0;
     uint32_t binding = 0;
     uint32_t const_bank_offset = 0;
@@ -53,6 +62,7 @@ struct BindingSlot {
     bool runtime_array = false;
     Kind kind = Kind::Buffer;
     SampledType sampled = SampledType::Float;
+    StorageFormat storage_format = StorageFormat::Rgba8Unorm;
     // G6.6j: sampled image declared as a 2D array (sampler2DArray /
     // usampler2DArray / isampler2DArray, or sampler2DArrayShadow).  The ICD
     // requires this to match the bound VkImageView type (2D vs 2D_ARRAY).

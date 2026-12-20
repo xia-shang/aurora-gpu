@@ -56,11 +56,13 @@ timestamps (`vkCreateQueryPool`/`vkCmdWriteTimestamp`/reset/results write
 64-bit ticks from the host steady clock on RefBackend and from the RTL CP
 `TIMESTAMP` command on the simulator) and bounded **occlusion queries**
 (G6.9b: exact fragment/sample counts, CP `QUERY_BEGIN`/`QUERY_END` +
-ROP/RefBackend 64-bit counters). General-compute **storage images** (G5 increment) are
-implemented for a single-layer RGBA8 2D image via `OpImageRead`/`OpImageWrite`/
-`OpImageQuerySize` lowered to the ordinary AISA memory path, on both the host
-RefBackend and the RTL SimBackend. Blending beyond replace, 8× MSAA, mipmapped
-storage images and conformance remain open.
+ROP/RefBackend 64-bit counters). General-compute **storage images** (G5
+increment) are implemented for a single-layer 2D image via
+`OpImageRead`/`OpImageWrite`/`OpImageQuerySize` lowered to the ordinary AISA
+memory path, on both the host RefBackend and the RTL SimBackend; G5.xa adds
+the bounded R32_UINT integer load/store path and eight image atomics
+(`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`). Blending beyond replace, 8× MSAA,
+mipmapped/signed/float storage images and conformance remain open.
 
 **Vulkan 1.3 copy commands (G7/Vulkan 1.3 increment).** `VK_KHR_copy_commands2`
 is advertised and accepted at device creation, and the six Vulkan 1.3 core
@@ -155,7 +157,7 @@ byte-exact rows are `geometry_staging_host` and `geometry_staging_rtl`.
 | Textures / samplers | **G6 software + RTL TMU increments 1–12 (G6.6b–s):** sampled 2D images, bounded 2D arrays (up to 64 layers) and bounded cube/cube-array images (6 faces per cube up to 60 face layers) (RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR all 14 standard 2D footprints 4x4..12x12 UNORM/sRGB or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with derivative-based implicit LOD (bias + integer-quantized `minLod`/`maxLod` clamp) and trilinear blending; `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod` lower to class-5 `TEX.GRAD`, constant Lod 0/Grad to `TEX`/`TEX.GRAD` and nonzero/dynamic Lod to `TXL`, and `OpImageFetch` to `TLD`. Integer `usampler2D`/`usampler2DArray`/`usamplerCube[Array]`/`isampler2D[Array]` sampling returns raw `uvec4`/`ivec4` words (nearest-only, one mip, no implicit LOD) with zero/sign extension of 8-bit channels. G6.6j adds `sampler2DArray`/`usampler2DArray`/`isampler2DArray`/`sampler2DArrayShadow`, vec3/ivec3/vec4 coordinates and layer selection; G6.6k adds `samplerCube`/`samplerCubeArray` (+ integer/shadow variants) with vec3/vec4 direction coordinates, exact fixed-point face selection (`+X,-X,+Y,-Y,+Z,-Z`, signed sc/tc, Q16.16 S/T), cube layer `face + cubeIndex*6`, tightly packed layer-major mip layouts, seamless cross-face filtering within a cube (G6.6n) and deterministic code-3 faults for zero directions/out-of-range cube indices. The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC/ASTC decode, the TMU selects the mip, G6.6o forms the derivative covariance for rotated elliptical anisotropy (major-eigenvector taps, minor-axis LOD, bounded 1/2/4/8-tap budget) and supports implicit-LOD cube/cube-array shadow compare through `TEX.CUBE`; G6.6l adds bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W) and G6.6p extends the bounded anisotropy contract to volumes (U/V/W footprint, capped UV×W sub-samples) and shadow-compare anisotropy on 2D/array/cube/cube-array/volume depth formats; G6.6s adds an opt-in 2/4-slice texture requester front-end over the shared sampler/cache (default one-TMU behavior unchanged) and G6.6q.3 adds an opt-in bounded shared read-only L0 texture line cache over shared L1T (`AURORA_SHARED_L0T=1`, `L0T_SHARED_*` window) | R8/RG8 integer formats, anisotropy above 8 taps, 3D/multisample-array images, ASTC RGBA16F/HDR float imports, compressed 3D volumes, physical 4 TMUs/SM, MSAA derivatives, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | Query pools | Timestamp and occlusion pools: create/destroy, host and command-buffer reset, 32/64-bit results with availability, WAIT/PARTIAL bits, `vkCmdCopyQueryPoolResults` into a device buffer; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion counts passed fragments (1x) or passed samples (4x/8x) exactly per draw/multi-draw range, with `occlusionQueryPrecise` advertised; GPU path is CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit device-memory increment; pipeline-statistics pools remain rejected loudly. `VK_EXT_conditional_rendering` (32-bit predicate, inverted bit, CP `COND_BEGIN`/`COND_END`, conditional draws and dispatches, occlusion-query-result gating) is implemented on host and RTL. See §5.5 and §5.6 | Pipeline statistics, 64-bit/compare-op conditional predicates, inherited/secondary conditional rendering |
-| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, **scalar 64-bit integer ops/builtins/conversions and i64<->f32** (`shaderInt64`, including bitfield/reverse/count, carry/borrow/extended multiply, rotates and 64-bit push constants), **wave32 subgroup `GroupNonUniform` vote/ballot/shuffle/quad/reduction/scan and subgroup builtins**, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`), **`PhysicalStorageBuffer` + `OpConvertUToPtr`/`OpConvertPtrToU`** (64-bit `LDG`/`STG`/`IMAD.WIDE`), **dynamic storage-buffer and fixed/runtime sampled/storage-image descriptor-array indexing, non-zero dynamic buffer descriptor offsets and robust/null buffer guards**; vertex/fragment staging subset (scalar 64-bit arithmetic with 32-bit stage I/O); `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops); 64-bit stage I/O and `Float64` rejected |
+| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, **scalar 64-bit integer ops/builtins/conversions and i64<->f32** (`shaderInt64`, including bitfield/reverse/count, carry/borrow/extended multiply, rotates and 64-bit push constants), **wave32 subgroup `GroupNonUniform` vote/ballot/shuffle/quad/reduction/scan and subgroup builtins**, `image2D`/`uimage2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`, plus R32_UINT `OpImageTexelPointer` and bounded `ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS` image atomics), **`PhysicalStorageBuffer` + `OpConvertUToPtr`/`OpConvertPtrToU`** (64-bit `LDG`/`STG`/`IMAD.WIDE`), **dynamic storage-buffer and fixed/runtime sampled/storage-image descriptor-array indexing, non-zero dynamic buffer descriptor offsets and robust/null buffer guards**; vertex/fragment staging subset (scalar 64-bit arithmetic with 32-bit stage I/O); `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops); 64-bit stage I/O and `Float64` rejected |
 | CTS | Not started | No conformance claim |
 
 ## 2. Exposed subset
@@ -190,7 +192,10 @@ storage-buffer descriptor-array indexing), `occlusionQueryPrecise` (G6.9b:
 the occlusion counter is exact and accumulated in a 64-bit device counter),
 `sampleRateShading` (G6.5: 4×/8× MSAA with fractional `minSampleShading` in (0, 1] and centroid/Sample input qualifiers),
 and `shaderInt64` (G5.x: bounded scalar 64-bit integer shaders across
-compute/vertex/fragment; 64-bit stage I/O and `Float64` remain rejected).
+compute/vertex/fragment; 64-bit stage I/O and `Float64` remain rejected),
+and `shaderStorageImageExtendedFormats` (G5.xa: bounded R32_UINT
+storage-image load/store/atomics on both backends; RGBA8_UNORM remains the
+default float storage format).
 Every other optional core feature (`geometryShader`, `tessellationShader`,
 `sparseBinding`, `shaderFloat64`, `shaderInt16`,
 `imageCubeArray`, `dualSrcBlend`, `logicOp`, `depthClamp`,
@@ -200,7 +205,10 @@ optional features are advertised through extension structures too -- see the
 extension matrix in [`../sw/vulkan/README.md`](../sw/vulkan/README.md#extension-and-feature-matrix).
 
 Formats implemented by `sw/vulkan` v1: `R8G8B8A8_UNORM` for linear 2D colour
-images (including `VK_IMAGE_USAGE_SAMPLED_BIT` textures), `D32_SFLOAT` for
+images (including `VK_IMAGE_USAGE_SAMPLED_BIT` textures), `R32_UINT` for
+linear 2D storage images (storage/transfer only, with
+`VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT`
+on the linear-tiling property query), `D32_SFLOAT` for
 linear 2D depth images and `R32_SFLOAT`,
 `R32G32_SFLOAT`, `R32G32B32_SFLOAT`, `R32G32B32A32_SFLOAT` for vertex
 attributes. The target list (`R8G8B8A8_UNORM/SRGB`, `B8G8R8A8_UNORM/SRGB`,
@@ -217,10 +225,13 @@ Image usage is the union of the implemented paths: colour images accept
 images accept `DEPTH_STENCIL_ATTACHMENT` only (there is no depth transfer
 path). A sampled image must be transitioned to `SHADER_READ_ONLY_OPTIMAL` (or
 `GENERAL`) before it is bound for sampling. A storage image must be a 1×,
-`mipLevels=1`, `R8G8B8A8_UNORM` image created with `VK_IMAGE_USAGE_STORAGE_BIT`
-and transitioned to `GENERAL`; the ICD validates usage, format, mip/sample
-count and the tracked layout at dispatch time and fails with
-`VK_ERROR_INITIALIZATION_FAILED` instead of reading or writing stale memory.
+`mipLevels=1`, `R8G8B8A8_UNORM` (float load/store) or `R32_UINT` (integer
+load/store/atomics) image created with `VK_IMAGE_USAGE_STORAGE_BIT` (R32_UINT
+requires STORAGE usage and allows transfer source/destination usage) and
+transitioned to `GENERAL`; the ICD validates usage, format, mip/sample
+count, shader/bound format agreement and the tracked layout at dispatch time
+and fails with `VK_ERROR_INITIALIZATION_FAILED` instead of reading or
+writing stale memory.
 Storage images and sampled images share the descriptor-table/constant-bank
 mechanism but take different descriptor tables, so a shader cannot silently
 treat one as the other: the compiler records each binding's kind and pipeline
@@ -586,32 +597,37 @@ texture increment itself still samples only 1× images. The exact commands,
 test results and the textured-cube evidence are in
 [`../sw/vulkan/README.md`](../sw/vulkan/README.md#textures-and-samplers).
 
-### 5.2 Storage images (G5 general-compute increment)
+### 5.2 Storage images (G5 general-compute increment + G5.xa R32 integer slice)
 
 This increment adds `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` for a **single 2D
-layer** and the RGBA8 texel format, read and written by compute shaders.
-There is no sampled-image shortcut: the compiler records the binding as
-`StorageImage`, the pipeline layout must declare `STORAGE_IMAGE`, and the ICD
-fills a separate storage-image descriptor rather than a TEX descriptor.
+layer** with two bounded texel formats: the original RGBA8_UNORM float
+load/store path and the G5.xa single-component `R32_UINT` integer
+load/store/atomic path.  There is no sampled-image shortcut: the compiler
+records the binding as `StorageImage` plus the shader texel format, the
+pipeline layout must declare `STORAGE_IMAGE`, and the ICD fills a separate
+storage-image descriptor rather than a TEX descriptor.
 
 | Piece | Implemented subset |
 |---|---|
-| Image | 2D, linear, `VK_FORMAT_R8G8B8A8_UNORM`, `mipLevels=1`, `arrayLayers=1`, 1×, `VK_IMAGE_USAGE_STORAGE_BIT` (optionally with transfer/attachment usage); must be in `VK_IMAGE_LAYOUT_GENERAL` at dispatch |
+| Image | 2D, linear, `mipLevels=1`, `arrayLayers=1`, 1×, `VK_IMAGE_USAGE_STORAGE_BIT` (optionally with transfer usage); must be in `VK_IMAGE_LAYOUT_GENERAL` at dispatch. `VK_FORMAT_R8G8B8A8_UNORM` keeps the original G5 contract; `VK_FORMAT_R32_UINT` requires STORAGE usage and accepts `STORAGE | TRANSFER_SRC | TRANSFER_DST` only (no sampled/colour-attachment/mip/array/MSAA use) |
 | View | `VK_IMAGE_VIEW_TYPE_2D`, full subresource, no swizzle |
-| Descriptor | `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`; a sampler is forbidden; update-time validation requires STORAGE usage, RGBA8 and 1×/one mip |
-| SPIR-V | `OpTypeImage` with `Sampled=2`, dim 2D, non-array, non-MS, format `Rgba8` (SPIR-V `Unknown` is mapped to RGBA8 because the ICD only creates RGBA8 storage images); `OpImageRead`, `OpImageWrite`, `OpImageQuerySize`. `OpImageTexelPointer` (image atomics), `OpImageQuerySizeLod`, `OpImageQueryLevels`, `OpImageQuerySamples` and 32-bit-float/integer formats are rejected with a diagnostic at pipeline creation |
-| Lowering | The shader gets the storage-image descriptor's constant-bank byte offset. `imageLoad` emits a guarded 32-bit `LDG` of `base + y*rowPitch + x*4`, then expands the four UNORM bytes with `uitofp`/`fmul(1/255)`; `imageStore` converts each float with clamp → `×255` → `+0.5` → `F2I.U32` and emits a guarded 32-bit `STG`; `imageSize` loads width/height with `LDC`. No new instruction class is introduced |
-| Robust access | Coordinates are clamped into `[0,width)×[0,height)` for addressing; an out-of-range read returns `(0,0,0,0)` and an out-of-range write is discarded. The AISA guard is a `SETP.EQ` on the clamp difference plus a predicated `STG` (and a predicated zero `MOV` after the `LDG`), so both RefBackend and the RTL execute the same words |
-| ABI | Storage-image descriptor at `0x1000 + slot*32`: u64 texel base, u32 width, u32 height, u32 row pitch, u32 format (0 = RGBA8_UNORM), u32 flags (0). The ordinary descriptor-table slot still carries `{base,size}` |
-| RTL | Executes through the ordinary memory path. The Verilator host-launch path is Nx1x1, so the RTL evidence uses a 64×1 variant of the test shader; the storage-image lowering itself is identical to the 2D-block host test |
+| Descriptor | `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`; a sampler is forbidden; update-time validation requires STORAGE usage, RGBA8_UNORM or R32_UINT and 1×/one mip. At dispatch the descriptor format must match the shader's `OpTypeImage` format (RGBA8_UNORM vs R32_UINT) or submit fails with `VK_ERROR_INITIALIZATION_FAILED` |
+| SPIR-V | `OpTypeImage` with `Sampled=2`, dim 2D, non-array, non-MS, format `Rgba8` (SPIR-V `Unknown` is mapped to RGBA8 for the original default) or `R32ui` (with unsigned 32-bit sampled type); `OpImageRead`, `OpImageWrite`, `OpImageQuerySize` for both, plus `OpImageTexelPointer` (sample=0) and the bounded R32_UINT image atomics `OpAtomicIAdd`, `OpAtomicUMin`, `OpAtomicUMax`, `OpAtomicAnd`, `OpAtomicOr`, `OpAtomicXor`, `OpAtomicExchange`, `OpAtomicCompareExchange`. `OpImageQuerySizeLod`, `OpImageQueryLevels`, `OpImageQuerySamples`, `R32i`/RGBA32F/RGBA8_UINT/other formats, signed/float/64-bit image atomics and unsupported opcodes (`OpAtomicISub`, `OpAtomicSMin`/`SMax`, load/store/increment/decrement/flag ops) are rejected with a diagnostic at pipeline creation |
+| Decode/write | RGBA8_UNORM load expands four UNORM bytes with `uitofp`/`fmul(1/255)` and writes clamp → `×255` → `+0.5` → `F2I.U32`. R32_UINT `imageLoad` returns `(word, 0, 0, 1)` per the Vulkan missing-component substitution contract `(0,0,0,1)`; `imageStore` writes only the red component and discards G/B/A; image atomics implement the eight unsigned 32-bit RMW selectors with pre-update return values and modulo-2^32 ADD |
+| Lowering | The shader gets the storage-image descriptor's constant-bank byte offset. Both formats emit a guarded 32-bit `LDG`/`STG` of `base + y*rowPitch + x*4`; RGBA8 uses `@aurora.storage_image_{load,store,dim}` and R32_UINT uses `@aurora.storage_image_{load_u32,store_u32}` plus a predicated `ATOM.U32` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`) from `@aurora.storage_image_atomic[_array]`. `imageSize` loads width/height with `LDC`. No new instruction class is introduced |
+| Robust access | Coordinates are clamped into `[0,width)×[0,height)` for addressing; an out-of-range RGBA8 read returns `(0,0,0,0)` and out-of-range write is discarded. For R32_UINT the raw guard returns zero, so the component substitution yields `(0,0,0,1)`, writes are discarded and atomics are predicated off and return zero. The AISA guard is a `SETP.EQ` on the clamp difference plus predicated `LDG`/`STG`/`ATOM`, so both RefBackend and the RTL execute the same words |
+| ABI | Storage-image descriptor at `0x1000 + slot*32`: u64 texel base, u32 width, u32 height, u32 row pitch, u32 format (`0 = RGBA8_UNORM`, `3 = R32_UINT`; other IDs rejected), u32 flags (0). The ordinary descriptor-table slot still carries `{base,size}` |
+| RTL | Executes through the ordinary memory/atomic path (32-bit `LDG`/`STG` and bounded global `ATOM` LSU sequence; no new ISA/MMIO/RTL block ABI). The Verilator host-launch path is Nx1x1, so the RTL evidence uses a 64×1 RGBA8 variant and a 32×1 R32_UINT load/store/atomic variant; the storage-image lowering itself is identical to the 2D-block host path |
 
-**Limits and deferrals.** Only RGBA8_UNORM, one layer, one mip level, 1×.
-RGBA32F/RGBA8_UINT/SINT, arrayed/3D/cube images, mipmapped storage images,
-image atomics (`OpImageTexelPointer`), sparse images and formatless
-(`Unknown` with non-RGBA8 layout) descriptors are deferred and rejected
-loudly. The UNORM write contract clamps to `[0,1]` and rounds; NaN maps to
-zero through the saturating conversion (documented as
-implementation-defined for this bounded increment). The 4× MSAA subset is in
+**Limits and deferrals.** Only RGBA8_UNORM and R32_UINT, one layer, one mip
+level, 1×.  RGBA32F/RGBA8_UINT/SINT, signed R32, arrayed/3D/cube images,
+mipmapped storage images, sparse images, formatless (`Unknown` with
+non-RGBA8 layout) descriptors, signed/float/64-bit image atomics, image
+atomic subtract and unsupported atomic opcodes are deferred and rejected
+loudly.  The RGBA8 UNORM write contract clamps to `[0,1]` and rounds; NaN
+maps to zero through the saturating conversion (documented as
+implementation-defined for this bounded increment).  No full
+`robustImageAccess*`/format matrix is claimed.  The 4× MSAA subset is in
 §5.3.
 
 ### 5.3 4×/8× MSAA and MRT (G6.5/G6.12)
@@ -825,7 +841,9 @@ image or sampled image descriptor reads zero and discards writes/stores; a
 null sampled image is backed by a valid zero-filled 4 KiB descriptor page
 (formats match float/uint/sint/shadow sampled type, 1x1 nearest/clamp, with
 the binding's array/cube/volume shape and compare-never for shadow).  Null
-storage images report `imageSize = (0,0)`, load zero and discard stores.  Core
+storage images report `imageSize = (0,0)`, load zero and discard stores (R32_UINT
+atomics also discard and return zero, and missing-component substitution yields
+`(0,0,0,1)` for a zero raw texel).  Core
 `robustImageAccess` remains false; in-range storage-image behavior keeps the
 existing defined clamp/zero/discard contract.
 

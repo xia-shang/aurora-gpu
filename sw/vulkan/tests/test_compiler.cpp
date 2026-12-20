@@ -108,6 +108,24 @@ aurora::CompileResult compile_file(const std::string& path,
     return aurora::compile_spirv(blob.data(), blob.size(), opts);
 }
 
+bool patch_spirv_opcode(std::vector<uint8_t>& blob, uint16_t from,
+                        uint16_t to) {
+    if (blob.size() < 20 || (blob.size() % 4) != 0) return false;
+    std::vector<uint32_t> w(blob.size() / 4);
+    std::memcpy(w.data(), blob.data(), blob.size());
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t wc = w[i] >> 16;
+        if (wc == 0 || i + wc > w.size()) return false;
+        if ((w[i] & 0xffffu) == from) {
+            w[i] = (w[i] & 0xffff0000u) | to;
+            std::memcpy(blob.data(), w.data(), blob.size());
+            return true;
+        }
+        i += wc;
+    }
+    return false;
+}
+
 void test_vecadd() {
     const std::string spv = std::string(AURORA_SPV_DIR) + "/vecadd.spv";
     aurora::CompileResult cr = compile_file(spv);
@@ -906,6 +924,86 @@ void test_runtime_descriptor_arrays() {
           "runtime image array layout count 1 rejected loudly");
 }
 
+// G5.xa bounded R32_UINT storage images: positive shader metadata/lowering
+// and loud negative format/op diagnostics.
+void test_storage_image_r32() {
+    const std::string r32 =
+        std::string(AURORA_SPV_DIR) + "/storage_image_r32.spv";
+    aurora::CompileResult cr = compile_file(r32);
+    CHECK(cr.ok, error_text(cr).c_str());
+    if (cr.ok) {
+        CHECK(cr.bindings.size() == 5, "R32 storage-image binding count");
+        if (cr.bindings.size() == 5) {
+            for (uint32_t i = 0; i < 3; ++i) {
+                CHECK(cr.bindings[i].kind ==
+                          aurora::BindingSlot::Kind::StorageImage,
+                      "R32 binding is a storage image");
+                CHECK(cr.bindings[i].storage_format ==
+                          aurora::BindingSlot::StorageFormat::R32Uint,
+                      "R32 binding records R32_UINT format");
+            }
+            for (uint32_t i = 3; i < 5; ++i)
+                CHECK(cr.bindings[i].kind ==
+                          aurora::BindingSlot::Kind::Buffer,
+                      "R32 scratch binding is a storage buffer");
+        }
+        for (const char* op :
+             {"ATOM.ADD.U32", "ATOM.MIN.U32", "ATOM.MAX.U32",
+              "ATOM.AND.U32", "ATOM.OR.U32", "ATOM.XOR.U32",
+              "ATOM.EXCH.U32", "ATOM.CAS.U32"})
+            CHECK(cr.listing.find(op) != std::string::npos,
+                  (std::string("R32 lowering emits ") + op).c_str());
+        CHECK(cr.listing.find("LDG.U32") != std::string::npos &&
+                  cr.listing.find("STG.U32") != std::string::npos,
+              "R32 lowering emits LDG/STG.U32");
+    }
+
+    const std::vector<uint8_t> badfmt = read_file(
+        std::string(AURORA_SPV_DIR) + "/storage_image_r32_bad_format.spv");
+    if (!badfmt.empty()) {
+        aurora::CompileResult bad =
+            aurora::compile_spirv(badfmt.data(), badfmt.size());
+        CHECK(!bad.ok, "R32i storage image rejected");
+        CHECK(bad.error.find("format 24") != std::string::npos &&
+                  bad.error.find("R32_UINT") != std::string::npos,
+              "signed R32 format diagnostic names the format");
+    }
+    const std::vector<uint8_t> fatomic = read_file(
+        std::string(AURORA_SPV_DIR) +
+        "/storage_image_rgba8_float_atomic.spv");
+    if (!fatomic.empty()) {
+        aurora::CompileResult bad =
+            aurora::compile_spirv(fatomic.data(), fatomic.size());
+        CHECK(!bad.ok, "float image atomic opcode rejected loudly");
+        CHECK(bad.error.find("not supported") != std::string::npos,
+              "float image atomic diagnostic is explicit");
+    }
+    std::vector<uint8_t> isub = read_file(r32);
+    CHECK(!isub.empty(), "R32 SPIR-V present for opcode patch");
+    if (patch_spirv_opcode(isub, 234, 235)) {  // AtomicIAdd -> AtomicISub
+        aurora::CompileResult bad =
+            aurora::compile_spirv(isub.data(), isub.size());
+        CHECK(!bad.ok, "image AtomicISub rejected loudly");
+        CHECK(bad.error.find("R32_UINT storage images") !=
+                  std::string::npos,
+              "image AtomicISub diagnostic names the bounded op set");
+    } else {
+        CHECK(false, "could not patch R32 SPIR-V OpAtomicIAdd");
+    }
+    std::vector<uint8_t> smin = read_file(r32);
+    if (patch_spirv_opcode(smin, 237, 236)) {  // AtomicUMin -> AtomicSMin
+        aurora::CompileResult bad =
+            aurora::compile_spirv(smin.data(), smin.size());
+        CHECK(!bad.ok, "signed image AtomicSMin rejected loudly");
+        CHECK(bad.error.find("R32_UINT storage images") !=
+                  std::string::npos,
+              "signed image atomic diagnostic names the bounded op set");
+    } else {
+        CHECK(false, "could not patch R32 SPIR-V OpAtomicUMin");
+    }
+    std::printf("  storage_image_r32: 11 AISA atomics + format/op negatives ok\n");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -916,6 +1014,7 @@ int main() {
     test_descriptor_indexing();
     test_robust_and_image_arrays();
     test_runtime_descriptor_arrays();
+    test_storage_image_r32();
     test_diagnostics();
     if (g_failures) {
         std::fprintf(stderr, "test_compiler: %d failure(s)\n", g_failures);
