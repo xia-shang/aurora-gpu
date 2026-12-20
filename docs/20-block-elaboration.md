@@ -61,6 +61,13 @@ file, the workgroup scheduler/completion logic, the rasterizer, one
 `AuroraTop.sv`, not a sixth block): the pilot's top was 55.8 MiB because it
 still carried the CU, the CP and the ROP. The A5d `DmaEngine` is a top-only module (its `CopyEngine` wrapper is named `DmaCopyEngine` so it does not collide with the `CopyEngine` module inside `CP.sv`); the fresh build ABI check reports `L2 266 / GpuMcu 233 / CP 416 / ROP 108 / CU 222` ports OK, with 71 Verilator modules and the same five block files.
 
+G6.9g bounded render-pass secondary command buffers add no RTL block, port, ABI
+or configuration change: `vkCmdExecuteCommands` is ICD command-recording state
+that validates inheritance and submits the accepted secondary draws through the
+existing RefBackend/RTL draw/ROP path, so the five block files, top ABI and
+module count are unchanged and no new MMIO window is used (the free tail
+`0x22d0..0x22ff` remains unused).
+
 ## 2. Port ABI
 
 ### 2.1 Named block IO

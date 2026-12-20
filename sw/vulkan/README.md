@@ -67,7 +67,7 @@ accelerator path is legacy and out of product scope (see
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-5 `TEX`/`TLD` texture unit, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory; the legacy matrix units are documented in [Legacy](#legacy-out-of-product-scope) |
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled/**storage** and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `VK_IMAGE_USAGE_STORAGE_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL` and `GENERAL`) |
-| Render passes | 1–4 colour attachments plus an optional shared D32/D24S8/D32S8 depth/stencil attachment, optional 1× colour resolves (all-or-none) and optional 1× depth/stencil resolve (clear/load/store ops, single subpass), framebuffers with colour/depth/resolve views, begin/end, clear at pass start, automatic 4×/8×→1× resolves at pass end |
+| Render passes | 1–4 colour attachments plus an optional shared D32/D24S8/D32S8 depth/stencil attachment, optional 1× colour resolves (all-or-none) and optional 1× depth/stencil resolve (clear/load/store ops, single subpass), framebuffers with colour/depth/resolve views, begin/end, clear at pass start, automatic 4×/8×→1× resolves at pass end; G6.9g secondary command buffers with inheritance/execution inside the single-subpass render pass (`VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands`; draw-only, matching/optional null framebuffer, inline/secondary byte-exact) |
 | Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants, combined image sampler descriptors |
 | Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`, `vkCmdDraw`, `vkCmdDrawIndexed`, `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, and the bounded `vkCmdDraw*IndirectCount` forms; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth, fixed-pattern 4× coverage and per-sample depth) + host ROP; fragment `sampler2D` sampling through the `TEX`/`TEX.GRAD` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL TMU + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube/textured-cube subset; RGBA8 UNORM/sRGB TEX/TXL/TLD/TEX.GRAD with packed mips, derivative-based implicit LOD with sampler bias and min/max clamp, nearest/bilinear/trilinear, clamp/repeat; bounded 4×/8× MSAA derivatives and averaged centroid supported; G6.2e up to four RTL-interpolated non-flat smooth/noperspective varying locations) |
 | Readback/transfer | `vkCmdCopyImageToBuffer`/`2`, `vkCmdCopyBufferToImage`/`2`, `vkCmdCopyImage`/`2`, `vkCmdBlitImage`/`2`, `vkCmdResolveImage`/`2` (4×/8×→1× colour), or mapped image memory (all memory is host visible/coherent); buffer copy2, 2D/array/3D mip/layer/z-slice copies with padded row/height pitches, full-mip compressed image copies, bounded nearest/linear RGBA8 blits and the existing full-image colour resolves; 4×/8× images are not directly copyable, and non-null copy pNext chains/format conversion/2D↔3D copy mixing/depth-stencil copies are rejected loudly (see docs/05 §5.8) |
@@ -787,8 +787,10 @@ documented Q16.16 round-nearest covered-sample average rather than arbitrary
 subsets, bounded 4×/8× derivatives use the unqualified-plane forward-difference
 contract at the pixel-centre/selected-sample anchor, alpha-to-coverage/
 alpha-to-one are bounded to the deterministic 4×/8× contract above, no
-multisampled sampling or copies, no RGBA16 secondary MRT target, and
-depth/stencil resolve is bounded to the render-pass depth/stencil resolve
+multisampled sampling or copies, no RGBA16 secondary MRT target, no
+multi-subpass/input-attachment render passes, no dynamic-rendering secondary
+execution (render-pass draw-only secondary command buffers exist under
+G6.9g), and depth/stencil resolve is bounded to the render-pass depth/stencil resolve
 attachment path and the dynamic depth/stencil/combined resolve contract
 described above (core Vulkan has no depth/stencil `vkCmdResolveImage`).
 Dynamic rendering supports the same bounded depth/stencil/combined resolve
@@ -994,11 +996,13 @@ uniform/storage texel buffers,
 pipeline-statistics query pools (creation is rejected loudly because no
 bounded statistics counter exists; occlusion pools are implemented),
 64-bit/compare-op conditional predicates and secondary conditional
-inheritance, `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`, dynamic
-rendering with secondary command buffers/suspend-resume, partial or
-unsupported resolve modes, mismatched resolve views, combined depth/stencil
-without a matching stencil attachment or a non-full render area, and
-queue-family ownership transfers.  Descriptor arrays
+inheritance, `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`, multi-subpass/input
+attachments, dynamic rendering with secondary command buffers/suspend-resume
+(render-pass draw-only secondary command buffers are implemented in the
+render-pass row above), secondary queries/copies/dispatch/clears/barriers/
+timestamps/conditional commands, partial or unsupported resolve modes,
+mismatched resolve views, combined depth/stencil without a matching stencil
+attachment or a non-full render area, and queue-family ownership transfers.  Descriptor arrays
 are limited to fixed-size storage/uniform-buffer arrays (no runtime arrays or
 image arrays).  Buffer device address is a host-RefBackend feature: on the RTL
 SimBackend the extension is not enumerated, the feature query is false, and a

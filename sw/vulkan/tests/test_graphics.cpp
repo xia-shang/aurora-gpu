@@ -6519,8 +6519,9 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
          ok;
     if (!ok) return false;
 
-    // Secondary command buffers are rejected at allocation (the bounded
-    // dynamic-rendering subset is primary/inline only).
+    // G6.9g: secondary command buffers allocate for the bounded render-pass
+    // draw-only inheritance/execution subset; unsupported dynamic-rendering
+    // execution and validation cases are covered by test_secondary_commands.
     {
         VkCommandBuffer sec = VK_NULL_HANDLE;
         VkCommandBufferAllocateInfo ai{};
@@ -6528,8 +6529,10 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
         ai.commandPool = ctx.pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
         ai.commandBufferCount = 1;
-        EXPECT(vkAllocateCommandBuffers(ctx.device, &ai, &sec) != VK_SUCCESS,
-               "secondary command buffers are rejected loudly");
+        EXPECT(vkAllocateCommandBuffers(ctx.device, &ai, &sec) == VK_SUCCESS,
+               "secondary command buffers allocate for render-pass inheritance");
+        if (sec != VK_NULL_HANDLE)
+            vkFreeCommandBuffers(ctx.device, ctx.pool, 1, &sec);
     }
 
     // Pipeline-compatibility matrix at creation: colour count, unsupported

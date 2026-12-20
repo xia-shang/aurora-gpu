@@ -749,6 +749,20 @@ performs no query memory access. The CP DRAW path supplies the active
 per-context query address through `rop.queryAddr`; host-dispatched SimBackend
 draws pass the mapped image address as the final `O` script token (index 57).
 
+G6.9g render-pass secondary command buffers add no ROP/CP/RTL command, register
+or counter: `vkCmdExecuteCommands` is ICD command-recording state that validates
+inheritance and expands accepted secondary draws into the same draw/ROP jobs as
+inline draws, so RTL rasterizer/FS/ROP cycle costs and the disjoint MMIO map
+(free tail `0x22d0..0x22ff` unused) are unchanged. Bounded host/RTL differential
+evidence is `secondary_commands_host` (0.11 s) and `secondary_commands_rtl`
+with 10 colour/depth/resolve dumps (1× colour/depth 128 B each; 4×
+colour/depth 512 B each plus 128 B resolve): inline==secondary byte-identical
+on each backend, RefBackend-vs-RTL colour/resolve 0 byte differences, and depth
+within one 24-bit step from the pre-existing fixed-point depth conversion;
+`secondary_commands_rtl` ran 8 RTL draws in 711.16 s with raster 1,010 /
+assemble+raster 1,943, FS 2,025 or 3,049 and ROP 1,943 or 2,967 cycles per
+draw (ordinary RTL draw jobs; no new secondary-command hardware path).
+
 ### 3.6 Early-Z and Hi-Z pass (`0x14e0..0x14f4`, `0x150c..0x151c`, `0x15a0..0x15ac`, `0x15ec..0x15fc`, G6.3)
 
 The ROP's test-only early-Z pass has its own control/counter window. It sits at

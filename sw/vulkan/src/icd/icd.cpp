@@ -191,6 +191,8 @@ struct VkDescriptorSet_T;
 
 struct VkDevice_T;
 
+struct VkCommandBuffer_T;
+
 struct VkQueue_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
@@ -525,6 +527,7 @@ struct Cmd {
         CopyQueryPoolResults,
         BeginConditionalRendering,
         EndConditionalRendering,
+        ExecuteCommands,
     } kind = Kind::Dispatch;
 
     // Dispatch snapshot (push constants are captured at record time, matching
@@ -642,6 +645,8 @@ struct Cmd {
     VkBuffer_T* cond_buffer = nullptr;
     uint64_t cond_offset = 0;
     bool cond_inverted = false;
+    // G6.9g render-pass secondary command buffers executed in order.
+    std::vector<VkCommandBuffer_T*> secondary_cmds;
 };
 
 struct VkCommandBuffer_T {
@@ -650,6 +655,14 @@ struct VkCommandBuffer_T {
     VkCommandPool_T* pool = nullptr;
     bool recording = false;
     bool executable = false;
+    // G6.9g: secondary command buffers inherit the render pass and (optional)
+    // framebuffer from VkCommandBufferInheritanceInfo and may only record
+    // graphics-state binds plus draws for that render pass's single subpass.
+    bool is_secondary = false;
+    VkRenderPass_T* inherited_render_pass = nullptr;
+    uint32_t inherited_subpass = 0;
+    VkFramebuffer_T* inherited_framebuffer = nullptr;
+    bool secondary_drew = false;
     VkPipeline_T* pipeline = nullptr;
     std::vector<std::pair<uint32_t, VkDescriptorSet_T*>> bound_sets;
     uint8_t push[kMaxPushConstantBytes] = {0};
@@ -660,6 +673,7 @@ struct VkCommandBuffer_T {
     VkRenderPass_T* active_render_pass = nullptr;
     VkFramebuffer_T* active_framebuffer = nullptr;
     bool active_render_pass_drew = false;
+    bool active_secondary_contents = false;
     bool active_dynamic_rendering = false;
     std::vector<VkImageView_T*> active_color_views;
     std::vector<VkFormat> active_color_formats;
@@ -1998,6 +2012,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass(VkCommandBuffer);
 VKAPI_ATTR void VKAPI_CALL vkCmdBeginRendering(VkCommandBuffer,
                                                const VkRenderingInfo*);
 VKAPI_ATTR void VKAPI_CALL vkCmdEndRendering(VkCommandBuffer);
+VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(VkCommandBuffer, uint32_t,
+                                                const VkCommandBuffer*);
 VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
     VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*,
     const VkDeviceSize*);
@@ -2192,6 +2208,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdEndRenderPass),
     AURORA_FN(vkCmdBeginRendering),
     AURORA_FN(vkCmdEndRendering),
+    AURORA_FN(vkCmdExecuteCommands),
     AURORA_FN(vkCmdClearColorImage),
     AURORA_FN(vkCmdClearDepthStencilImage),
     AURORA_FN(vkCmdCopyImageToBuffer),
@@ -7849,6 +7866,46 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
     QueryExecuteState qstate;
     bool cond_active = false;
     bool cond_skip = false;
+    VkRenderPass_T* exec_render_pass = nullptr;
+    VkFramebuffer_T* exec_framebuffer = nullptr;
+    bool exec_render_pass_drew = false;
+    auto run_draw_cmd = [&](const Cmd& dc) -> VkResult {
+        const uint64_t start = gpu_start();
+        if (dc.indirect) {
+            std::vector<Cmd> draws;
+            VkResult r = expand_indirect_draws(device, dc, &draws, error);
+            if (r != VK_SUCCESS) return r;
+            for (const Cmd& d : draws) {
+                VkResult dr = execute_draw(device, d, &qstate, error);
+                aurora::trace::Args args;
+                args.num("vertexCount",
+                         d.indexed ? d.index_count : d.vertex_count);
+                args.str("kernel",
+                         d.pipeline && !d.pipeline->kernel.name.empty()
+                             ? d.pipeline->kernel.name.c_str()
+                             : "graphics");
+                if (d.pipeline)
+                    args.u64("pipeline",
+                             reinterpret_cast<uintptr_t>(d.pipeline));
+                args.num("indirect", 1);
+                gpu_event("DrawIndirect", start, args);
+                if (dr != VK_SUCCESS) return dr;
+            }
+            return VK_SUCCESS;
+        }
+        VkResult r = execute_draw(device, dc, &qstate, error);
+        aurora::trace::Args args;
+        args.num("vertexCount", dc.vertex_count);
+        args.str("kernel",
+                 dc.pipeline && !dc.pipeline->kernel.name.empty()
+                     ? dc.pipeline->kernel.name.c_str()
+                     : "graphics");
+        if (dc.pipeline)
+            args.u64("pipeline",
+                     reinterpret_cast<uintptr_t>(dc.pipeline));
+        gpu_event("Draw", start, args);
+        return r;
+    };
     for (const Cmd& c : cb->cmds) {
         switch (c.kind) {
             case Cmd::Kind::Barrier:
@@ -8107,6 +8164,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     }
                     depth_img->layout = c.render_pass->depth_initial_layout;
                 }
+                exec_render_pass = c.render_pass;
+                exec_framebuffer = c.framebuffer;
+                exec_render_pass_drew = false;
                 break;
             }
             case Cmd::Kind::EndRenderPass: {
@@ -8158,7 +8218,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 if (device->backend->rtl_graphics() && c.framebuffer &&
                     c.render_pass && c.render_pass->has_resolve &&
-                    !c.render_pass_drew) {
+                    !(c.render_pass_drew || exec_render_pass_drew)) {
                     const std::vector<VkImageView_T*>& fb_colors =
                         c.framebuffer->color_views.empty()
                             ? std::vector<VkImageView_T*>{
@@ -8235,6 +8295,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     if (is_obj(&dimg->h, ObjType::Image))
                         dimg->layout = c.render_pass->depth_final_layout;
                 }
+                exec_render_pass = nullptr;
+                exec_framebuffer = nullptr;
+                exec_render_pass_drew = false;
                 break;
             }
             case Cmd::Kind::BeginRendering: {
@@ -8745,42 +8808,61 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             }
             case Cmd::Kind::Draw: {
                 if (cond_skip) break;
-                if (c.indirect) {
-                    std::vector<Cmd> draws;
-                    VkResult r = expand_indirect_draws(device, c, &draws,
-                                                       error);
-                    if (r != VK_SUCCESS) return r;
-                    for (const Cmd& d : draws) {
-                        const uint64_t start = gpu_start();
-                        VkResult dr = execute_draw(device, d, &qstate, error);
-                        aurora::trace::Args args;
-                        args.num("vertexCount",
-                                 d.indexed ? d.index_count : d.vertex_count);
-                        args.str("kernel",
-                                 d.pipeline && !d.pipeline->kernel.name.empty()
-                                     ? d.pipeline->kernel.name.c_str()
-                                     : "graphics");
-                        if (d.pipeline)
-                            args.u64("pipeline",
-                                     reinterpret_cast<uintptr_t>(d.pipeline));
-                        args.num("indirect", 1);
-                        gpu_event("DrawIndirect", start, args);
-                        if (dr != VK_SUCCESS) return dr;
-                    }
-                    break;
-                }
-                const uint64_t start = gpu_start();
-                VkResult r = execute_draw(device, c, &qstate, error);
-                aurora::trace::Args args;
-                args.num("vertexCount", c.vertex_count);
-                args.str("kernel", c.pipeline && !c.pipeline->kernel.name.empty()
-                                       ? c.pipeline->kernel.name.c_str()
-                                       : "graphics");
-                if (c.pipeline)
-                    args.u64("pipeline",
-                             reinterpret_cast<uintptr_t>(c.pipeline));
-                gpu_event("Draw", start, args);
+                VkResult r = run_draw_cmd(c);
                 if (r != VK_SUCCESS) return r;
+                if (c.render_pass) exec_render_pass_drew = true;
+                break;
+            }
+            case Cmd::Kind::ExecuteCommands: {
+                if (cond_skip) break;
+                if (!exec_render_pass || !exec_framebuffer) {
+                    *error = "vkCmdExecuteCommands: no active render pass at "
+                             "execution time";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                for (VkCommandBuffer_T* sec : c.secondary_cmds) {
+                    if (!sec ||
+                        !is_obj(&sec->h, ObjType::CommandBuffer) ||
+                        !sec->is_secondary || sec->recording ||
+                        !sec->executable) {
+                        *error = "vkCmdExecuteCommands: a secondary command "
+                                 "buffer was destroyed or re-recorded before "
+                                 "submission";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (sec->inherited_render_pass != exec_render_pass) {
+                        *error = "vkCmdExecuteCommands: secondary command "
+                                 "buffer inheritance does not match the "
+                                 "active render pass";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (sec->inherited_framebuffer &&
+                        sec->inherited_framebuffer != exec_framebuffer) {
+                        *error = "vkCmdExecuteCommands: secondary command "
+                                 "buffer framebuffer does not match the "
+                                 "active framebuffer";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    for (const Cmd& sc : sec->cmds) {
+                        if (sc.kind != Cmd::Kind::Draw) {
+                            *error = "vkCmdExecuteCommands: secondary command "
+                                     "buffer contains an unsupported command";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        Cmd eff = sc;
+                        if (!eff.framebuffer) eff.framebuffer = exec_framebuffer;
+                        if (eff.render_pass != exec_render_pass ||
+                            eff.framebuffer != exec_framebuffer) {
+                            *error = "vkCmdExecuteCommands: secondary command "
+                                     "buffer draw target does not match the "
+                                     "active render pass/framebuffer";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        VkResult r = run_draw_cmd(eff);
+                        if (r != VK_SUCCESS) return r;
+                        exec_render_pass_drew = true;
+                    }
+                }
                 break;
             }
             case Cmd::Kind::CopyImageToBuffer:
@@ -10378,6 +10460,12 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
                           "different device");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            if (cmd->is_secondary) {
+                ICD_ERROR("vkQueueSubmit: secondary command buffers cannot be "
+                          "submitted directly; execute them from a primary "
+                          "command buffer");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if (!cmd->executable) {
                 ICD_ERROR("vkQueueSubmit: command buffer was not ended");
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -10570,6 +10658,12 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
             if (cmd->device != d) {
                 ICD_ERROR("vkQueueSubmit2: command buffer belongs to a "
                           "different device");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (cmd->is_secondary) {
+                ICD_ERROR("vkQueueSubmit2: secondary command buffers cannot be "
+                          "submitted directly; execute them from a primary "
+                          "command buffer");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (!cmd->executable) {
@@ -14128,7 +14222,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->active_render_pass = nullptr;
         cb->active_framebuffer = nullptr;
         cb->active_render_pass_drew = false;
+        cb->active_secondary_contents = false;
         cb->active_dynamic_rendering = false;
+        cb->inherited_render_pass = nullptr;
+        cb->inherited_subpass = 0;
+        cb->inherited_framebuffer = nullptr;
+        cb->secondary_drew = false;
         cb->active_color_views.clear();
         cb->active_color_formats.clear();
         cb->active_color_resolve_views.clear();
@@ -14161,16 +14260,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(
         reinterpret_cast<VkCommandPool_T*>(pAllocateInfo->commandPool);
     if (!is_obj(&pool->h, ObjType::CommandPool))
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (pAllocateInfo->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        ICD_ERROR("vkAllocateCommandBuffers: only primary command buffers are "
-                  "supported");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (pAllocateInfo->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+        pAllocateInfo->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+        ICD_ERROR("vkAllocateCommandBuffers: unknown command buffer level %d",
+                  static_cast<int>(pAllocateInfo->level));
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
+    // G6.9g: secondary command buffers are allocated for the bounded
+    // render-pass inheritance/execution subset; see vkBeginCommandBuffer and
+    // vkCmdExecuteCommands for validation.
     for (uint32_t i = 0; i < pAllocateInfo->commandBufferCount; ++i) {
         VkCommandBuffer_T* cb = new_obj<VkCommandBuffer_T>();
         cb->h.type = ObjType::CommandBuffer;
         cb->device = reinterpret_cast<VkDevice_T*>(device);
         cb->pool = pool;
+        cb->is_secondary =
+            pAllocateInfo->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
         pool->buffers.push_back(cb);
         pCommandBuffers[i] = reinterpret_cast<VkCommandBuffer>(cb);
     }
@@ -14200,10 +14305,68 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
         "vkBeginCommandBuffer",
         aurora::trace::Args().u64(
             "commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer)));
-    (void)pBeginInfo;
     if (!commandBuffer || !is_obj(&commandBuffer->h, ObjType::CommandBuffer))
         return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer_T* cb = commandBuffer;
+    VkRenderPass_T* inherited_rp = nullptr;
+    uint32_t inherited_subpass = 0;
+    VkFramebuffer_T* inherited_fb = nullptr;
+    if (cb->is_secondary) {
+        if (!pBeginInfo ||
+            pBeginInfo->sType !=
+                VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO ||
+            !pBeginInfo->pInheritanceInfo ||
+            pBeginInfo->pInheritanceInfo->sType !=
+                VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO) {
+            ICD_ERROR("vkBeginCommandBuffer: a secondary command buffer "
+                      "requires VkCommandBufferInheritanceInfo with a valid "
+                      "sType");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const VkCommandBufferInheritanceInfo* ih =
+            pBeginInfo->pInheritanceInfo;
+        if (ih->pNext) {
+            ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
+                      "inheritance pNext chains (dynamic rendering or "
+                      "conditional inheritance) are not supported");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        inherited_rp =
+            reinterpret_cast<VkRenderPass_T*>(ih->renderPass);
+        if (!is_obj(&inherited_rp->h, ObjType::RenderPass) ||
+            inherited_rp->device != cb->device) {
+            ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
+                      "inheritance requires a valid render pass "
+                      "(renderPass=null/dynamic-rendering secondary command "
+                      "buffers are not supported)");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (ih->subpass != 0) {
+            ICD_ERROR("vkBeginCommandBuffer: inherited subpass %u is not "
+                      "supported (only the single subpass 0 is implemented)",
+                      ih->subpass);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (ih->occlusionQueryEnable != VK_FALSE ||
+            ih->queryFlags != 0 ||
+            ih->pipelineStatistics != 0) {
+            ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
+                      "inheritance of occlusion/pipeline-statistics queries "
+                      "is not supported");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        inherited_fb =
+            reinterpret_cast<VkFramebuffer_T*>(ih->framebuffer);
+        if (inherited_fb &&
+            (!is_obj(&inherited_fb->h, ObjType::Framebuffer) ||
+             inherited_fb->device != cb->device ||
+             inherited_fb->render_pass != inherited_rp)) {
+            ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
+                      "inherited framebuffer is invalid or was not created "
+                      "for the inherited render pass");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
     cb->recording = true;
     cb->executable = false;
     cb->pipeline = nullptr;
@@ -14215,7 +14378,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
     cb->active_render_pass_drew = false;
+    cb->active_secondary_contents = false;
     cb->active_dynamic_rendering = false;
+    cb->inherited_render_pass = inherited_rp;
+    cb->inherited_subpass = inherited_subpass;
+    cb->inherited_framebuffer = inherited_fb;
+    cb->secondary_drew = false;
     cb->active_color_views.clear();
     cb->active_color_formats.clear();
     cb->active_color_resolve_views.clear();
@@ -14295,7 +14463,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
     cb->active_render_pass_drew = false;
+    cb->active_secondary_contents = false;
     cb->active_dynamic_rendering = false;
+    cb->inherited_render_pass = nullptr;
+    cb->inherited_subpass = 0;
+    cb->inherited_framebuffer = nullptr;
+    cb->secondary_drew = false;
     cb->active_color_views.clear();
     cb->active_color_formats.clear();
     cb->active_color_resolve_views.clear();
@@ -14333,6 +14506,47 @@ bool check_recording(VkCommandBuffer cb, const char* what) {
         return false;
     }
     return true;
+}
+
+// G6.9g: the render pass a recording command buffer draws into.  Primary
+// command buffers use the render pass begun by vkCmdBeginRenderPass while
+// secondary command buffers use the render pass inherited at
+// vkBeginCommandBuffer.
+VkRenderPass_T* recording_render_pass(const VkCommandBuffer_T* cb) {
+    return cb->active_render_pass ? cb->active_render_pass
+                                  : cb->inherited_render_pass;
+}
+
+VkFramebuffer_T* recording_framebuffer(const VkCommandBuffer_T* cb) {
+    return cb->active_render_pass ? cb->active_framebuffer
+                                  : cb->inherited_framebuffer;
+}
+
+// Commands outside the bounded secondary subset are rejected loudly at
+// record time without recording anything.
+bool reject_secondary_command(VkCommandBuffer cb, const char* what) {
+    VkCommandBuffer_T* c = cb;
+    if (c && c->is_secondary) {
+        ICD_ERROR("%s: secondary command buffers support only graphics-state "
+                  "binds and draws inside an inherited render pass", what);
+        return true;
+    }
+    return false;
+}
+
+// A render pass begun with SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS accepts
+// only vkCmdExecuteCommands until vkCmdEndRenderPass (apart from state binds
+// which record nothing).
+bool reject_inline_in_secondary_contents(const VkCommandBuffer_T* cb,
+                                          const char* what) {
+    if (cb->active_secondary_contents) {
+        ICD_ERROR("%s: the active render pass was begun with "
+                  "VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS; record the "
+                  "draw in a secondary command buffer and execute it with "
+                  "vkCmdExecuteCommands", what);
+        return true;
+    }
+    return false;
 }
 
 // Both render-pass and dynamic-rendering draws require the pipeline to be
@@ -14409,7 +14623,8 @@ bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
         }
         return true;
     }
-    if (p->dynamic_rendering || p->render_pass != cb->active_render_pass) {
+    VkRenderPass_T* rp = recording_render_pass(cb);
+    if (p->dynamic_rendering || p->render_pass != rp) {
         ICD_ERROR("%s: the bound pipeline was not created for the active "
                   "render pass",
                   what);
@@ -14422,10 +14637,11 @@ bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
 // command.  The execution path resolves it again through
 // resolve_render_target().
 void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
-    c->render_pass = cb->active_render_pass;
-    c->framebuffer = cb->active_framebuffer;
+    c->render_pass = recording_render_pass(cb);
+    c->framebuffer = recording_framebuffer(cb);
     c->dynamic_rendering = cb->active_dynamic_rendering;
     if (cb->active_render_pass) cb->active_render_pass_drew = true;
+    if (cb->is_secondary) cb->secondary_drew = true;
     c->color_views = cb->active_color_views;
     c->color_formats = cb->active_color_formats;
     c->color_resolve_views = cb->active_color_resolve_views;
@@ -14520,7 +14736,8 @@ bool validate_indirect_count_buffer(VkBuffer_T* b, uint64_t offset,
 
 // Captures the same pipeline/target/vertex state as vkCmdDraw.
 bool prepare_indirect_draw(VkCommandBuffer_T* cb, const char* what, Cmd* c) {
-    if (!cb->active_render_pass && !cb->active_dynamic_rendering) {
+    if (reject_inline_in_secondary_contents(cb, what)) return false;
+    if (!recording_render_pass(cb) && !cb->active_dynamic_rendering) {
         ICD_ERROR("%s: no render pass or dynamic rendering is active", what);
         return false;
     }
@@ -15538,6 +15755,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
             .num("gridY", groupCountY)
             .num("gridZ", groupCountZ));
     if (!check_recording(commandBuffer, "vkCmdDispatch")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdDispatch")) return;
     if (!commandBuffer->pipeline) {
         ICD_ERROR("vkCmdDispatch: no compute pipeline is bound");
         return;
@@ -15600,6 +15818,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(
             .u64("buffer", reinterpret_cast<uintptr_t>(buffer))
             .num("offset", static_cast<int64_t>(offset)));
     if (!check_recording(commandBuffer, "vkCmdDispatchIndirect")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdDispatchIndirect")) return;
     if (!commandBuffer->pipeline) {
         ICD_ERROR("vkCmdDispatchIndirect: no compute pipeline is bound");
         return;
@@ -15637,6 +15856,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
             .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
             .num("regionCount", regionCount));
     if (!check_recording(commandBuffer, "vkCmdCopyBuffer")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdCopyBuffer")) return;
     if (regionCount > 0 && !pRegions) {
         ICD_ERROR("vkCmdCopyBuffer: regionCount %u with a null pRegions",
                   regionCount);
@@ -15662,6 +15882,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(
             .u64("size", size)
             .num("data", static_cast<int64_t>(data)));
     if (!check_recording(commandBuffer, "vkCmdFillBuffer")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdFillBuffer")) return;
     VkBuffer_T* dst = reinterpret_cast<VkBuffer_T*>(dstBuffer);
     if (!is_obj(&dst->h, ObjType::Buffer)) {
         ICD_ERROR("vkCmdFillBuffer: invalid buffer");
@@ -15701,6 +15922,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdUpdateBuffer(
             .u64("dstOffset", dstOffset)
             .u64("dataSize", dataSize));
     if (!check_recording(commandBuffer, "vkCmdUpdateBuffer")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdUpdateBuffer")) return;
     VkBuffer_T* dst = reinterpret_cast<VkBuffer_T*>(dstBuffer);
     if (!is_obj(&dst->h, ObjType::Buffer)) {
         ICD_ERROR("vkCmdUpdateBuffer: invalid buffer");
@@ -15740,6 +15962,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pBeginInfo,
     VkSubpassContents contents) {
     if (!check_recording(commandBuffer, "vkCmdBeginRenderPass")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdBeginRenderPass")) return;
     if (!pBeginInfo ||
         pBeginInfo->sType != VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO) {
         ICD_ERROR("vkCmdBeginRenderPass: bad or null pBeginInfo");
@@ -15770,9 +15993,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
                   "must not span render-pass boundaries");
         return;
     }
-    if (contents != VK_SUBPASS_CONTENTS_INLINE) {
-        ICD_ERROR("vkCmdBeginRenderPass: only SUBPASS_CONTENTS_INLINE is "
-                  "supported");
+    if (contents != VK_SUBPASS_CONTENTS_INLINE &&
+        contents != VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS) {
+        ICD_ERROR("vkCmdBeginRenderPass: unsupported subpass contents %d "
+                  "(only VK_SUBPASS_CONTENTS_INLINE and "
+                  "VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS are "
+                  "supported)",
+                  static_cast<int>(contents));
         return;
     }
     Cmd c;
@@ -15806,6 +16033,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     commandBuffer->active_render_pass = rp;
     commandBuffer->active_framebuffer = fb;
     commandBuffer->active_render_pass_drew = false;
+    commandBuffer->active_secondary_contents =
+        contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
     commandBuffer->active_clear = c.clear_value;
     commandBuffer->active_depth_clear = c.depth_clear;
     commandBuffer->cmds.push_back(std::move(c));
@@ -15814,6 +16043,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     if (!check_recording(commandBuffer, "vkCmdEndRenderPass")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdEndRenderPass")) return;
     if (!commandBuffer->active_render_pass) {
         ICD_ERROR("vkCmdEndRenderPass: no render pass is active");
         return;
@@ -15837,6 +16067,122 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     commandBuffer->active_render_pass = nullptr;
     commandBuffer->active_framebuffer = nullptr;
     commandBuffer->active_render_pass_drew = false;
+    commandBuffer->active_secondary_contents = false;
+}
+
+// G6.9g bounded secondary command buffer execution.  Only render-pass
+// secondary buffers recorded with a matching inherited render pass/subpass 0
+// (and either the matching framebuffer or a null framebuffer resolved to the
+// active one) can be executed while a render pass begun with
+// VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS is active.  The whole list is
+// validated before anything is recorded.
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
+    VkCommandBuffer commandBuffer, uint32_t commandBufferCount,
+    const VkCommandBuffer* pCommandBuffers) {
+    if (!check_recording(commandBuffer, "vkCmdExecuteCommands")) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (cb->is_secondary) {
+        ICD_ERROR("vkCmdExecuteCommands: nested execution from a secondary "
+                  "command buffer is not supported");
+        return;
+    }
+    if (!cb->active_render_pass) {
+        ICD_ERROR("vkCmdExecuteCommands: an active render pass is required "
+                  "(execution outside a render pass and under dynamic "
+                  "rendering are not supported)");
+        return;
+    }
+    if (!cb->active_secondary_contents) {
+        ICD_ERROR("vkCmdExecuteCommands: the active render pass was begun "
+                  "with VK_SUBPASS_CONTENTS_INLINE; use "
+                  "VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS");
+        return;
+    }
+    if (cb->active_query_pool) {
+        ICD_ERROR("vkCmdExecuteCommands: an occlusion query is active; "
+                  "queries cannot span secondary command buffer execution");
+        return;
+    }
+    if (cb->active_conditional) {
+        ICD_ERROR("vkCmdExecuteCommands: conditional rendering is active; "
+                  "secondary conditional inheritance is not supported");
+        return;
+    }
+    if (commandBufferCount == 0) return;
+    if (!pCommandBuffers) {
+        ICD_ERROR("vkCmdExecuteCommands: commandBufferCount %u with a null "
+                  "pCommandBuffers",
+                  commandBufferCount);
+        return;
+    }
+    std::vector<VkCommandBuffer_T*> secondary;
+    secondary.reserve(commandBufferCount);
+    bool any_draw = false;
+    for (uint32_t i = 0; i < commandBufferCount; ++i) {
+        VkCommandBuffer_T* sec = reinterpret_cast<VkCommandBuffer_T*>(
+            pCommandBuffers[i]);
+        if (!is_obj(&sec->h, ObjType::CommandBuffer)) {
+            ICD_ERROR("vkCmdExecuteCommands: command buffer %u is invalid", i);
+            return;
+        }
+        if (sec->device != cb->device) {
+            ICD_ERROR("vkCmdExecuteCommands: command buffer %u belongs to a "
+                      "different device", i);
+            return;
+        }
+        if (!sec->is_secondary) {
+            ICD_ERROR("vkCmdExecuteCommands: command buffer %u is not a "
+                      "secondary command buffer", i);
+            return;
+        }
+        if (sec->recording || !sec->executable) {
+            ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u is "
+                      "not executable (begin/end recording first)", i);
+            return;
+        }
+        if (sec->inherited_render_pass != cb->active_render_pass) {
+            ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
+                      "inherited a different render pass than the active "
+                      "render pass", i);
+            return;
+        }
+        if (sec->inherited_subpass != 0) {
+            ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
+                      "inherited subpass %u (only subpass 0 is supported)", i,
+                      sec->inherited_subpass);
+            return;
+        }
+        if (sec->inherited_framebuffer &&
+            sec->inherited_framebuffer != cb->active_framebuffer) {
+            ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
+                      "inherited a different framebuffer than the active "
+                      "render pass framebuffer", i);
+            return;
+        }
+        for (const Cmd& sc : sec->cmds) {
+            if (sc.kind != Cmd::Kind::Draw) {
+                ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
+                          "contains a command outside the bounded draw-only "
+                          "subset", i);
+                return;
+            }
+            if (sc.render_pass != cb->active_render_pass ||
+                (sc.framebuffer &&
+                 sc.framebuffer != cb->active_framebuffer)) {
+                ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
+                          "has a draw recorded for another render pass or "
+                          "framebuffer", i);
+                return;
+            }
+        }
+        any_draw = any_draw || sec->secondary_drew;
+        secondary.push_back(sec);
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::ExecuteCommands;
+    c.secondary_cmds = std::move(secondary);
+    cb->cmds.push_back(std::move(c));
+    if (any_draw) cb->active_render_pass_drew = true;
 }
 
 // Dynamic rendering is a second front end onto the same attachment machinery:
@@ -15858,6 +16204,7 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             "colorAttachmentCount",
             pRenderingInfo ? pRenderingInfo->colorAttachmentCount : 0));
     if (!check_recording(commandBuffer, "vkCmdBeginRendering")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdBeginRendering")) return;
     if (!pRenderingInfo ||
         pRenderingInfo->sType != VK_STRUCTURE_TYPE_RENDERING_INFO) {
         ICD_ERROR("vkCmdBeginRendering: bad or null pRenderingInfo");
@@ -16538,6 +16885,7 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     if (!check_recording(commandBuffer, "vkCmdEndRendering")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdEndRendering")) return;
     if (!commandBuffer->active_dynamic_rendering) {
         ICD_ERROR("vkCmdEndRendering: no dynamic rendering is active");
         return;
@@ -16665,7 +17013,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
                                                  ? commandBuffer->pipeline
                                                  : nullptr)));
     if (!check_recording(commandBuffer, "vkCmdDraw")) return;
-    if (!commandBuffer->active_render_pass &&
+    if (reject_inline_in_secondary_contents(commandBuffer, "vkCmdDraw"))
+        return;
+    if (!recording_render_pass(commandBuffer) &&
         !commandBuffer->active_dynamic_rendering) {
         ICD_ERROR("vkCmdDraw: no render pass or dynamic rendering is active");
         return;
@@ -16720,7 +17070,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
             .num("vertexOffset", vertexOffset)
             .num("firstInstance", firstInstance));
     if (!check_recording(commandBuffer, "vkCmdDrawIndexed")) return;
-    if (!commandBuffer->active_render_pass &&
+    if (reject_inline_in_secondary_contents(commandBuffer, "vkCmdDrawIndexed"))
+        return;
+    if (!recording_render_pass(commandBuffer) &&
         !commandBuffer->active_dynamic_rendering) {
         ICD_ERROR("vkCmdDrawIndexed: no render pass or dynamic rendering is "
                   "active");
@@ -16935,6 +17287,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
     const VkClearColorValue* pColor, uint32_t rangeCount,
     const VkImageSubresourceRange* pRanges) {
     if (!check_recording(commandBuffer, "vkCmdClearColorImage")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdClearColorImage")) return;
     VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
     if (!is_obj(&img->h, ObjType::Image) || !img->bound) {
         ICD_ERROR("vkCmdClearColorImage: image is not a bound VkImage");
@@ -16983,6 +17336,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
     const VkClearDepthStencilValue* pDepthStencil, uint32_t rangeCount,
     const VkImageSubresourceRange* pRanges) {
     if (!check_recording(commandBuffer, "vkCmdClearDepthStencilImage")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdClearDepthStencilImage")) return;
     VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
     if (!is_obj(&img->h, ObjType::Image) || !img->bound) {
         ICD_ERROR("vkCmdClearDepthStencilImage: image is not a bound VkImage");
@@ -17034,6 +17388,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
     VkBuffer dstBuffer, uint32_t regionCount,
     const VkBufferImageCopy* pRegions) {
     if (!check_recording(commandBuffer, "vkCmdCopyImageToBuffer")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdCopyImageToBuffer")) return;
     if (regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdCopyImageToBuffer: null or empty region list");
         return;
@@ -17050,6 +17405,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
     VkImageLayout dstImageLayout, uint32_t regionCount,
     const VkBufferImageCopy* pRegions) {
     if (!check_recording(commandBuffer, "vkCmdCopyBufferToImage")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdCopyBufferToImage")) return;
     if (regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdCopyBufferToImage: null or empty region list");
         return;
@@ -17072,6 +17428,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(
             .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
             .num("regionCount", regionCount));
     if (!check_recording(commandBuffer, "vkCmdCopyImage")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdCopyImage")) return;
     if (regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdCopyImage: null or empty region list");
         return;
@@ -17105,6 +17462,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(
             .num("regionCount", regionCount)
             .num("filter", static_cast<int>(filter)));
     if (!check_recording(commandBuffer, "vkCmdBlitImage")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdBlitImage")) return;
     if (regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdBlitImage: null or empty region list");
         return;
@@ -17133,6 +17491,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage(
     VkImageLayout dstImageLayout, uint32_t regionCount,
     const VkImageResolve* pRegions) {
     if (!check_recording(commandBuffer, "vkCmdResolveImage")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdResolveImage")) return;
     if (regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdResolveImage: null or empty region list");
         return;
@@ -17157,6 +17516,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer2(
             .num("regionCount",
                  pCopyBufferInfo ? pCopyBufferInfo->regionCount : 0));
     if (!check_recording(commandBuffer, "vkCmdCopyBuffer2")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdCopyBuffer2")) return;
     if (!pCopyBufferInfo ||
         pCopyBufferInfo->sType != VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2) {
         ICD_ERROR("vkCmdCopyBuffer2: null pCopyBufferInfo or bad sType");
@@ -17201,6 +17561,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage2(
             .num("regionCount",
                  pCopyImageInfo ? pCopyImageInfo->regionCount : 0));
     if (!check_recording(commandBuffer, "vkCmdCopyImage2")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdCopyImage2")) return;
     if (!pCopyImageInfo ||
         pCopyImageInfo->sType != VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2) {
         ICD_ERROR("vkCmdCopyImage2: null pCopyImageInfo or bad sType");
@@ -17248,6 +17609,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage2(
                      ? pCopyBufferToImageInfo->regionCount
                      : 0));
     if (!check_recording(commandBuffer, "vkCmdCopyBufferToImage2")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdCopyBufferToImage2")) return;
     if (!pCopyBufferToImageInfo ||
         pCopyBufferToImageInfo->sType !=
             VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2) {
@@ -17302,6 +17664,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer2(
                      ? pCopyImageToBufferInfo->regionCount
                      : 0));
     if (!check_recording(commandBuffer, "vkCmdCopyImageToBuffer2")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdCopyImageToBuffer2")) return;
     if (!pCopyImageToBufferInfo ||
         pCopyImageToBufferInfo->sType !=
             VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2) {
@@ -17356,6 +17719,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage2(
                  pBlitImageInfo ? static_cast<int>(pBlitImageInfo->filter)
                                 : 0));
     if (!check_recording(commandBuffer, "vkCmdBlitImage2")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdBlitImage2")) return;
     if (!pBlitImageInfo ||
         pBlitImageInfo->sType != VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2) {
         ICD_ERROR("vkCmdBlitImage2: null pBlitImageInfo or bad sType");
@@ -17402,6 +17766,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage2(
             .num("regionCount",
                  pResolveImageInfo ? pResolveImageInfo->regionCount : 0));
     if (!check_recording(commandBuffer, "vkCmdResolveImage2")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdResolveImage2")) return;
     if (!pResolveImageInfo ||
         pResolveImageInfo->sType != VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2) {
         ICD_ERROR("vkCmdResolveImage2: null pResolveImageInfo or bad sType");
@@ -17482,6 +17847,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
             .num("bufferMemoryBarrierCount", bufferMemoryBarrierCount)
             .num("imageMemoryBarrierCount", imageMemoryBarrierCount));
     if (!check_recording(commandBuffer, "vkCmdPipelineBarrier")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdPipelineBarrier")) return;
     (void)srcStageMask;
     (void)dstStageMask;
     (void)dependencyFlags;
@@ -17594,6 +17960,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
                  pDependencyInfo ? pDependencyInfo->imageMemoryBarrierCount
                                 : 0));
     if (!check_recording(commandBuffer, "vkCmdPipelineBarrier2")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdPipelineBarrier2")) return;
     if (!pDependencyInfo) {
         ICD_ERROR("vkCmdPipelineBarrier2: null pDependencyInfo");
         return;
@@ -18205,6 +18572,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery,
     uint32_t queryCount) {
     if (!check_recording(commandBuffer, "vkCmdResetQueryPool")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdResetQueryPool")) return;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
     if (!is_obj(&q->h, ObjType::QueryPool)) {
         ICD_ERROR("vkCmdResetQueryPool: invalid query pool");
@@ -18245,6 +18613,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(
             .u64("queryPool", reinterpret_cast<uintptr_t>(queryPool))
             .num("query", query));
     if (!check_recording(commandBuffer, "vkCmdWriteTimestamp")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdWriteTimestamp")) return;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
     if (!is_obj(&q->h, ObjType::QueryPool)) {
         ICD_ERROR("vkCmdWriteTimestamp: invalid query pool");
@@ -18290,6 +18659,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query,
     VkQueryControlFlags flags) {
     if (!check_recording(commandBuffer, "vkCmdBeginQuery")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdBeginQuery")) return;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
     if (!is_obj(&q->h, ObjType::QueryPool)) {
         ICD_ERROR("vkCmdBeginQuery: invalid query pool");
@@ -18336,6 +18706,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query) {
     if (!check_recording(commandBuffer, "vkCmdEndQuery")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdEndQuery")) return;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
     if (!is_obj(&q->h, ObjType::QueryPool)) {
         ICD_ERROR("vkCmdEndQuery: invalid query pool");
@@ -18388,6 +18759,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginConditionalRenderingEXT(
     const VkConditionalRenderingBeginInfoEXT* pConditionalRenderingBegin) {
     if (!check_recording(commandBuffer, "vkCmdBeginConditionalRenderingEXT"))
         return;
+    if (reject_secondary_command(commandBuffer, "vkCmdBeginConditionalRenderingEXT")) return;
     VkCommandBuffer_T* cb = commandBuffer;
     VkDevice_T* dev = cb->device;
     if (!dev || !dev->conditional_rendering) {
@@ -18464,6 +18836,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer) {
     if (!check_recording(commandBuffer, "vkCmdEndConditionalRenderingEXT"))
         return;
+    if (reject_secondary_command(commandBuffer, "vkCmdEndConditionalRenderingEXT")) return;
     VkCommandBuffer_T* cb = commandBuffer;
     if (!cb->device || !cb->device->conditional_rendering) {
         ICD_ERROR("vkCmdEndConditionalRenderingEXT: requires the "
@@ -18493,6 +18866,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(
     uint32_t firstQuery, uint32_t queryCount, VkBuffer dstBuffer,
     VkDeviceSize dstOffset, VkDeviceSize stride, VkQueryResultFlags flags) {
     if (!check_recording(commandBuffer, "vkCmdCopyQueryPoolResults")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdCopyQueryPoolResults")) return;
     VkCommandBuffer_T* cb = commandBuffer;
     VkDevice_T* dev = cb->device;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);

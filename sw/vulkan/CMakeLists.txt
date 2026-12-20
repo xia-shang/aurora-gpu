@@ -1081,6 +1081,19 @@ set_tests_properties(dynamic_rendering_mrt_host PROPERTIES
 # G6.9b occlusion queries: exact fragment/sample counts, early-Z/Hi-Z,
 # MSAA 4x/8x, multi-draw accumulation, discard, reset/availability and the
 # loud validation matrix on the host reference backend.
+# G6.9g render-pass secondary command buffers with inheritance/execution:
+# inline-vs-secondary byte-exact pixels (1x and 4x MSAA resolve) plus the
+# bounded validation matrix on the host reference backend.
+add_executable(test_secondary_commands tests/test_secondary_commands.cpp)
+target_include_directories(test_secondary_commands PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_secondary_commands PRIVATE vulkan_aurora)
+target_compile_definitions(test_secondary_commands PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_secondary_commands shader_depth_tri_vert
+  shader_depth_tri_frag)
+add_test(NAME secondary_commands_host COMMAND test_secondary_commands)
+
 add_executable(test_occlusion tests/test_occlusion.cpp)
 target_include_directories(test_occlusion PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_occlusion PRIVATE vulkan_aurora)
@@ -2404,6 +2417,19 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(occlusion_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.9g render-pass secondary command buffers: inline-vs-secondary and
+  # RefBackend-vs-RTL byte-exact colour/depth/resolve dumps plus the
+  # validation matrix; skips (77) without AURORA_SIM.
+  add_test(NAME secondary_commands_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_secondary_rtl.py"
+            "$<TARGET_FILE:test_secondary_commands>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(secondary_commands_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.9c conditional rendering host/RTL differential plus raw CP predicate
   # fault 0x54. Skips (77) without AURORA_SIM.
