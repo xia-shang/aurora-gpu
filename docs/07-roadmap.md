@@ -23,25 +23,20 @@ roadmap/status snapshots across other documents.
 - **Target:** clean-room, vendor-neutral, SoC-integrated UMA **graphics GPU
   with general Vulkan 1.3 compute** (headless first; OpenGL/Vulkan graphics,
   shader/compute breadth, real memory hierarchy and firmware/OS integration).
-- **Verified pushed baseline:** combined batch 8 on origin master `6b2cd79`
-  (A2h doorbell/MSI, A3.2 scalar/uniform ALU + export bus, A5d.2 braided
-  graphics/compute overlap, G4.2g.2 128 B L2/compressed backing/policy
-  sideband, G6.6r.2 ASTC breadth). Local master also contains batch-9 merges
-  `G8.4.2 timing v5` (`46f93e2`), `A2h.2 multi-vector interrupt table`
-  (`8eafe16`), `G6.9g.2 multi-subpass/input attachments` (`f253629`),
-  `A5d.3 two-queue async DMA` (`7a31968`), `G6.5j.3 wide early-Z pairing`
-  (`59c9080`), `G7.4 firmware service split` (`168a7be`) and
-  `G4.2g.3 cache-policy hint emission` (`00cf2a4`) and
-  `G5.4.2 descriptor-indexing/robustness breadth` (`9544910`) and
-  `G6.6r.3 four-partition ASTC decode` (`d9ca9fb`) and
-  `G4.4.3 nested stage-1 PTE GPA walks` (`1033a59`) and
-  `G6.6q.3 shared read-only L0 texture cache` (`4a62196`, integration fix
-  `c6767bb`), pending combined batch-9 verification and push.
-- **Board:** Backlog 9 / Ready 0 / In progress 0 / Review 11 / Done 74.
+- **Verified pushed baseline:** combined batch 9 on origin master (verified on
+  merged code state `c3146e0`; 11 slices: G8.4.2 timing v5, A2h.2
+  multi-vector interrupt table, G6.9g.2 multi-subpass/input attachments,
+  A5d.3 two-queue async DMA, G6.5j.3 wide early-Z pairing, G7.4 firmware
+  service split, G4.2g.3 cache-policy hint emission, G5.4.2
+  descriptor-indexing/robustness breadth, G6.6r.3 four-partition ASTC decode,
+  G4.4.3 nested stage-1 PTE GPA walks, G6.6q.3 shared read-only L0 texture
+  cache). Prior baseline: batch 8 at `6b2cd79`.
+- **Board:** Backlog 9 / Ready 0 / In progress 0 / Review 11 / Done 74 (batch-9
+  Review tasks archive to Done after push; batch-10 split next).
 - **Verification snapshot:** Python **805 tests / 5 skipped**; configured
   Vulkan CTest **199 rows / 122 `SKIP_RETURN_CODE` properties**; clean host
-  CTest `-E 'sim|rtl'` **70 rows**;
-  merged-local default build ABI `L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`.
+  CTest `-E 'sim|rtl'` **70 rows (66 passed + 4 skipped)**; default build ABI
+  `L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`.
 - **Checked-in default contracts:** smoke vecadd **1,018** / saxpy **6,138** /
   shared_reduce **3,066** cycles; G3 `g3_dual_mem` **297 grid cycles /
   `max_pending=2`**; L1D **410** / L1I **306** / L2 **1,064** cycles.
@@ -98,16 +93,16 @@ A release-ready milestone requires all of the following together:
 
 ## 3. Architecture pillars and current status
 
-| Pillar | Verified foundation | Active/review batch 9 | Remaining roadmap / backlog |
+| Pillar | Verified foundation | Batch 9 landed | Remaining roadmap / backlog |
 |---|---|---|---|
-| Front-end, queues, overlap, firmware | CP rings/contexts, A1c engine classes/WAIT_OTHER, firmware scheduler/kernel ring, A2c–A2h queue/completion/doorbell/MSI, A5b/A5c COPY/FILL, A5d async DMA, A5d.2 braided graphics/compute overlap | Review: G7.4 firmware service split (`fwsvc`), A2h.2 multi-vector interrupt table (`msix2`), A5d.3 two-queue async DMA (`dmaq2`) (merged local) | G7.5 kernel/driver ABI, live NVM/update boundaries, full multi-queue/protected MSI ecosystem; hardware completion-ring breadth |
+| Front-end, queues, overlap, firmware | CP rings/contexts, A1c engine classes/WAIT_OTHER, firmware scheduler/kernel ring, A2c–A2h queue/completion/doorbell/MSI, A5b/A5c COPY/FILL, A5d async DMA, A5d.2 braided graphics/compute overlap | Landed: G7.4 firmware service split, A2h.2 multi-vector interrupt table, A5d.3 two-queue async DMA | G7.5 kernel/driver ABI, live NVM/update boundaries, full multi-queue/protected MSI ecosystem; hardware completion-ring breadth |
 | Shader cluster / CU / RF | Banked RF/operand collector, A3.2 opt-in scalar/uniform ALU + 16-record export bus, scalar 64-bit, bounded 128-bit global memory, wave32 subgroup, divergence/scoreboard/scheduler benches | — (A3.4 backlog) | A3.4 4-scheduler SM, 64+ GPR/thread RF, wave64 and full scalar/uniform scheduler split |
-| Memory/cache/controller | L1D/L1I v2 32 KiB 2-way + MSHR/sectors, L2 1/2/4/8/16 slices, banked/pipelined/QoS, ECC scrub, compression, MEMCTL controller, opt-in 128 B L2/compressed backing/policy sideband | Review: G4.2g.3 cache-policy hint emission (`policyhints`, merged local) | Coherent I/O fabric, full multi-outstanding DRAM protocol, L1 128 B lines, in-instruction policy breadth |
-| MMU / IOMMU / virtualization | Per-CU Sv39, CP-VM, shared GPU MMU/TLB/PWC, device IOMMU, graphics two-stage `TS_MMU_*`, bounded DTLB invalidation `DTLB_*` | Review: G4.4.3 nested stage-1 PTE GPA walks (`nestedmmu`, merged local) | G4.3/G4.4.4 coherent fabric/ATS-PRI across engines, scanout translation, MCU IOMMU unification, hardware A/D, PCIe-class page-request path |
-| Graphics fixed-function / ROP / render pass | PA/clip/cull, top-left/quads, interpolated varyings, early-Z/Hi-Z, 4×/8× MSAA, depth/stencil resolves, dynamic rendering, G6.9g secondary buffers, G6.5j opt-in pair/quad 1× ROP | Review: G6.9g.2 multi-subpass/preserve/input attachments (`rpsub2`); G6.5j.3 wide ROP early-Z/Hi-Z continuation (`ropez2`) (both merged local) | G6.5j.4 full 4–8 px/cycle throughput/per-fragment atomics, dependency/attachment breadth, geometry/tessellation decision only after measurement |
-| Textures / TMU / compression | RGBA8/BC1–BC5, all-14 standard ASTC LDR, G6.6r.2 1..3 partitions/8 non-standard footprints/HDR-profile-to-UNORM8/partial copies, arrays/cube/3D, anisotropy/shadow compare, shared cross-CU L1T, four-slice requester contexts | Review: G6.6q.3 shared read-only L0 texture cache (`tmult0`), G6.6r.3 four-partition ASTC decode (`astc3`) (merged local) | G6.6q.4 physical 4 TMUs/SM + shared L0 instruction cache, MMU-translated texture addresses, compressed-volume/remaining HDR breadth |
-| Vulkan compiler / ICD / general compute | LLVM SPIR-V→AISA pipeline, graphics+compute ICD, dynamic rendering/query/sync2/timeline, copy_commands2, G6.9g, G5.4 robust access/null descriptors + fixed image arrays, scalar64, subgroup, storage images | Review: G5.4.2 descriptor-indexing/robustness breadth (`g542desc`, merged local) | G5 umbrella storage-image format/atomic breadth, RTL BDA path, memory-model scope semantics, broader shader/conformance breadth |
-| Timing / verification / release | Offline analytical v3/v4 + structural event hierarchy v5 (`G8.4.2` merged local/review), host/configured CTest/Python, standalone benches, release gate, tracked CTS harness | Review: G8.4.2 timing v5 (`timingv5`) | Full gem5 event-queue/coherence integration, external-blocked dEQP-VK CTS subset, SoC V2 matrix, FPGA trial, release bundle hardening |
+| Memory/cache/controller | L1D/L1I v2 32 KiB 2-way + MSHR/sectors, L2 1/2/4/8/16 slices, banked/pipelined/QoS, ECC scrub, compression, MEMCTL controller, opt-in 128 B L2/compressed backing/policy sideband | Landed: G4.2g.3 cache-policy hint emission | Coherent I/O fabric, full multi-outstanding DRAM protocol, L1 128 B lines, in-instruction policy breadth |
+| MMU / IOMMU / virtualization | Per-CU Sv39, CP-VM, shared GPU MMU/TLB/PWC, device IOMMU, graphics two-stage `TS_MMU_*`, bounded DTLB invalidation `DTLB_*` | Landed: G4.4.3 nested stage-1 PTE GPA walks | G4.3/G4.4.4 coherent fabric/ATS-PRI across engines, scanout translation, MCU IOMMU unification, hardware A/D, PCIe-class page-request path |
+| Graphics fixed-function / ROP / render pass | PA/clip/cull, top-left/quads, interpolated varyings, early-Z/Hi-Z, 4×/8× MSAA, depth/stencil resolves, dynamic rendering, G6.9g secondary buffers, G6.5j opt-in pair/quad 1× ROP | Landed: G6.9g.2 multi-subpass/preserve/input attachments; G6.5j.3 wide ROP early-Z/Hi-Z continuation | G6.5j.4 full 4–8 px/cycle throughput/per-fragment atomics, dependency/attachment breadth, geometry/tessellation decision only after measurement |
+| Textures / TMU / compression | RGBA8/BC1–BC5, all-14 standard ASTC LDR, G6.6r.2 1..3 partitions/8 non-standard footprints/HDR-profile-to-UNORM8/partial copies, arrays/cube/3D, anisotropy/shadow compare, shared cross-CU L1T, four-slice requester contexts | Landed: G6.6q.3 shared read-only L0 texture cache; G6.6r.3 four-partition ASTC decode | G6.6q.4 physical 4 TMUs/SM + shared L0 instruction cache, MMU-translated texture addresses, compressed-volume/remaining HDR breadth |
+| Vulkan compiler / ICD / general compute | LLVM SPIR-V→AISA pipeline, graphics+compute ICD, dynamic rendering/query/sync2/timeline, copy_commands2, G6.9g, G5.4 robust access/null descriptors + fixed image arrays, scalar64, subgroup, storage images | Landed: G5.4.2 descriptor-indexing/robustness breadth | G5 umbrella storage-image format/atomic breadth, RTL BDA path, memory-model scope semantics, broader shader/conformance breadth |
+| Timing / verification / release | Offline analytical v3/v4 + structural event hierarchy v5, host/configured CTest/Python, standalone benches, release gate, tracked CTS harness | Landed: G8.4.2 timing v5 | Full gem5 event-queue/coherence integration, external-blocked dEQP-VK CTS subset, SoC V2 matrix, FPGA trial, release bundle hardening |
 
 ## 4. Whole-project phase plan
 
@@ -118,21 +113,21 @@ architecture reference, not a second roadmap.
 |---|---|---|---|
 | **P0 Scope & documentation freeze** | Freeze graphics+general-compute product scope, clean-room rules, de-legacy product docs | Done | Product scope stable; no vendor or accelerator product claims |
 | **P1 Foundation: memory, MMU, SM, CPU/SoC** | Real cache hierarchy, controller, MMU/IOMMU, banked RF, dispatch, SoC/UMA | Largely landed through batch 8; review G4.2g.3/G4.4.3/G5.4.2/G6.6q.3 | Nested translation, policy hints, descriptor breadth, coherent fabric/ATS-PRI/scanout backlog |
-| **P2 Fixed-function graphics v2** | RTL PA/raster/early-Z/Hi-Z/ROP/MSAA/render-pass/TMU/compression breadth | Landed core through batch 8; review G6.9g.2/G6.5j.3/G6.6r.3 | Multi-subpass/input attachments, wide early-Z/throughput/atomics, ASTC continuation, geometry decision |
-| **P3 Front-end, contexts, firmware, driver** | Real queues/engines/firmware services/interrupts/DMA/preemption/OS ABI | Landed A1/A2/A5 layers; review G7.4/A2h.2/A5d.3 | Firmware service split, multi-vector interrupts, multi-ring DMA, kernel/driver ABI and NVM boundaries |
-| **P4 Vulkan 1.3 graphics+compute conformance** | Feature-complete supported subset, validation/negative matrices, descriptor/shader breadth, tracked CTS | Broad bounded subset, no CTS result; review G5.4.2/G6.9g.2/G6.6r.3 | Close bounded gaps, verify every advertised feature on the real RTL/ICD path, run pinned CTS subset |
-| **P5 Verification, timing, release** | Reproducible release gate, structural timing/cycle model, SoC/FPGA flow, honest conformance | v3/v4/v5 offline models and release gate; G8.4.2 in review | Full event/coherence timing integration, clean-tree release bundle, SoC/FPGA evidence where available |
+| **P2 Fixed-function graphics v2** | RTL PA/raster/early-Z/Hi-Z/ROP/MSAA/render-pass/TMU/compression breadth | Landed through batch 9 (G6.9g.2/G6.5j.3/G6.6r.3) | Multi-subpass/input attachments, wide early-Z/throughput/atomics, ASTC continuation, geometry decision |
+| **P3 Front-end, contexts, firmware, driver** | Real queues/engines/firmware services/interrupts/DMA/preemption/OS ABI | Landed A1/A2/A5 layers through batch 9 (G7.4/A2h.2/A5d.3) | Firmware service split, multi-vector interrupts, multi-ring DMA, kernel/driver ABI and NVM boundaries |
+| **P4 Vulkan 1.3 graphics+compute conformance** | Feature-complete supported subset, validation/negative matrices, descriptor/shader breadth, tracked CTS | Broad bounded subset through batch 9 (G5.4.2/G6.9g.2/G6.6r.3); no CTS result | Close bounded gaps, verify every advertised feature on the real RTL/ICD path, run pinned CTS subset |
+| **P5 Verification, timing, release** | Reproducible release gate, structural timing/cycle model, SoC/FPGA flow, honest conformance | v3/v4/v5 offline models and release gate; G8.4.2 landed | Full event/coherence timing integration, clean-tree release bundle, SoC/FPGA evidence where available |
 
 ## 5. Scenario-driven workstreams and current queue
 
-| Scenario | Representative workloads | Active/review batch 9 | Verified foundation | Backlog / next split |
+| Scenario | Representative workloads | Batch 9 landed | Verified foundation | Backlog / next split |
 |---|---|---|---|---|
-| Real-time 3D rendering | Engine frames, materials, shadows, MSAA, UI compositing | Review: G6.9g.2 multi-subpass/input attachments (`rpsub2`); G6.5j.3 wide ROP early-Z/Hi-Z (`ropez2`) (both merged local) | G6.9g secondary buffers, G6.5j pair/quad 1× ROP, A3.2 scalar/export, MSAA/early-Z/Hi-Z/varying/resolve breadth | G6.5j.4 full 4–8 px/cycle throughput/atomics; A3.4 scale-out; geometry/state breadth |
-| Textures, materials, shadowed scenes | Mip/trilinear/anisotropy, cube/array/3D shadows, compressed assets, alpha-to-coverage | Review: G6.6q.3 shared read-only L0 texture cache (`tmult0`), G6.6r.3 ASTC continuation (`astc3`) (merged local) | G6.6r.2 ASTC breadth/partial copies, all-14 LDR, shared L1T, four-slice requesters, volume/cube/anisotropy/shadow compare | G6.6q.4 physical 4 TMUs/SM + shared L0 instruction cache; remaining HDR/compressed-volume breadth |
-| General Vulkan compute | Post-processing, blur/tonemap, particle/physics, storage-image/atomic workloads | Review: G5.4.2 descriptor-indexing/robustness (`g542desc`, merged local) | G5.4 robust access/null + fixed image arrays, scalar64/`shaderInt64`, 128-bit vectors, subgroup, storage images, A5d.2 overlap | G5 umbrella storage-image/atomic breadth, RTL BDA, memory-model scopes; A3.4 scale-out |
-| Asset streaming & memory-bound | Uploads/mip copies, staging, cache/DRAM-bound kernels | Review: A5d.3 two-queue async DMA (`dmaq2`), G4.2g.3 policy-hint emission (`policyhints`), G4.4.3 nested PTE walks (`nestedmmu`) (merged local) | G4.2g.2 128 B L2/backing/sideband, MEMCTL, ECC/policy, A5d DMA, two-stage/DTLB | G4.3/G4.4.4 coherent fabric/ATS-PRI/scanout/MCU IOMMU; full DRAM protocol |
-| Multi-process, virtualization, OS | Multiple contexts/apps, isolation, doorbells/interrupts, preemption | Review: A2h.2 multi-vector interrupt table (`msix2`), G7.4 firmware service split (`fwsvc`) (merged local) | A2h doorbell/MSI, DTLB invalidation, CP/GPU VM, shared MMU/PWC, firmware scheduler/kernel ring, A5d.2 overlap | G7.5 kernel/driver ABI, NVM/live-update, full protected MSI-X/fabric ecosystem |
-| Architecture prediction & release | Regression prediction, calibration, conformance/release evidence | Review: G8.4.2 structural event-hierarchy timing v5 (`timingv5`, merged local) | Offline v3/v4/v5 models, release gate, tracked CTS harness SKIP, host/configured suites | Full gem5 event-queue/coherence integration, pinned CTS subset (external), SoC V2/FPGA/release bundle |
+| Real-time 3D rendering | Engine frames, materials, shadows, MSAA, UI compositing | Landed: G6.9g.2 multi-subpass/input attachments; G6.5j.3 wide ROP early-Z/Hi-Z | G6.9g secondary buffers, G6.5j pair/quad 1× ROP, A3.2 scalar/export, MSAA/early-Z/Hi-Z/varying/resolve breadth | G6.5j.4 full 4–8 px/cycle throughput/atomics; A3.4 scale-out; geometry/state breadth |
+| Textures, materials, shadowed scenes | Mip/trilinear/anisotropy, cube/array/3D shadows, compressed assets, alpha-to-coverage | Landed: G6.6q.3 shared read-only L0 texture cache; G6.6r.3 ASTC continuation | G6.6r.2 ASTC breadth/partial copies, all-14 LDR, shared L1T, four-slice requesters, volume/cube/anisotropy/shadow compare | G6.6q.4 physical 4 TMUs/SM + shared L0 instruction cache; remaining HDR/compressed-volume breadth |
+| General Vulkan compute | Post-processing, blur/tonemap, particle/physics, storage-image/atomic workloads | Landed: G5.4.2 descriptor-indexing/robustness | G5.4 robust access/null + fixed image arrays, scalar64/`shaderInt64`, 128-bit vectors, subgroup, storage images, A5d.2 overlap | G5 umbrella storage-image/atomic breadth, RTL BDA, memory-model scopes; A3.4 scale-out |
+| Asset streaming & memory-bound | Uploads/mip copies, staging, cache/DRAM-bound kernels | Landed: A5d.3 two-queue async DMA, G4.2g.3 policy-hint emission, G4.4.3 nested PTE walks | G4.2g.2 128 B L2/backing/sideband, MEMCTL, ECC/policy, A5d DMA, two-stage/DTLB | G4.3/G4.4.4 coherent fabric/ATS-PRI/scanout/MCU IOMMU; full DRAM protocol |
+| Multi-process, virtualization, OS | Multiple contexts/apps, isolation, doorbells/interrupts, preemption | Landed: A2h.2 multi-vector interrupt table, G7.4 firmware service split | A2h doorbell/MSI, DTLB invalidation, CP/GPU VM, shared MMU/PWC, firmware scheduler/kernel ring, A5d.2 overlap | G7.5 kernel/driver ABI, NVM/live-update, full protected MSI-X/fabric ecosystem |
+| Architecture prediction & release | Regression prediction, calibration, conformance/release evidence | Landed: G8.4.2 structural event-hierarchy timing v5 | Offline v3/v4/v5 models, release gate, tracked CTS harness SKIP, host/configured suites | Full gem5 event-queue/coherence integration, pinned CTS subset (external), SoC V2/FPGA/release bundle |
 
 ## 6. Board state, active batch and next batch
 
@@ -141,26 +136,26 @@ architecture reference, not a second roadmap.
 | Column | Count | Meaning |
 |---|---|---|
 | Backlog | 9 | Umbrella/follow-up/external-blocked work; split before launch |
-| Ready | 0 | No unlaunched bounded slice; batch 9 wave is in progress/review |
-| In progress | 0 | All batch-9 slices merged locally; combined verification active |
-| Review | 11 | All 11 batch-9 slices merged locally, awaiting combined verification/push |
+| Ready | 0 | Batch 10 Ready split prepared after batch-9 archive |
+| In progress | 0 | No active branch between batches |
+| Review | 11 | Batch-9 slices verified; moving to Done after push |
 | Done | 74 | Merged, combined-verified, documented and pushed |
 
-### 6.2 Batch 9 active/review queue
+### 6.2 Batch 9 completed queue
 
 | Task | Branch / worktree | Status | MMIO reservation |
 |---|---|---|---|
-| G5.4.2 descriptor-indexing/robustness breadth | `feature/g542desc` / `g542desc` | Review (merged local) | none |
-| G4.4.3 nested two-stage stage-1 PTE GPA walks | `feature/nestedmmu` / `nestedmmu` | Review (merged local) | none |
-| G6.6q.3 shared read-only L0 texture cache | `feature/tmult0` / `tmult0` | Review (merged local) | `0x2600..0x265f` |
-| G6.5j.3 wide ROP early-Z/Hi-Z continuation | `feature/ropez2` / `ropez2` | Review (merged local) | `0x2660..0x26bf` |
-| G8.4.2 structural cache/event timing v5 | `feature/timingv5` / `timingv5` | Review (merged local) | none |
-| A2h.2 multi-vector message-interrupt table | `feature/msix2` / `msix2` | Review (merged local) | `0x26c0..0x271f` (if needed) |
-| G6.9g.2 multi-subpass and input attachments | `feature/rpsub2` / `rpsub2` | Review (merged local) | `0x2720..0x277f` (if needed) |
-| G7.4 firmware service split breadth | `feature/fwsvc` / `fwsvc` | Review (merged local) | `0x2780..0x27df` |
-| A5d.3 two-queue async DMA breadth | `feature/dmaq2` / `dmaq2` | Review (merged local) | `0x27e0..0x283f` |
-| G6.6r.3 ASTC 4-partition/float-surface breadth | `feature/astc3` / `astc3` | Review (merged local) | none |
-| G4.2g.3 cache-policy hint emission breadth | `feature/policyhints` / `policyhints` | Review (merged local) | `0x28a0..0x28c3` |
+| G5.4.2 descriptor-indexing/robustness breadth | `feature/g542desc` / `g542desc` | Done (verified/pushed) | none |
+| G4.4.3 nested two-stage stage-1 PTE GPA walks | `feature/nestedmmu` / `nestedmmu` | Done (verified/pushed) | none |
+| G6.6q.3 shared read-only L0 texture cache | `feature/tmult0` / `tmult0` | Done (verified/pushed) | `0x2600..0x265f` |
+| G6.5j.3 wide ROP early-Z/Hi-Z continuation | `feature/ropez2` / `ropez2` | Done (verified/pushed) | `0x2660..0x26bf` |
+| G8.4.2 structural cache/event timing v5 | `feature/timingv5` / `timingv5` | Done (verified/pushed) | none |
+| A2h.2 multi-vector message-interrupt table | `feature/msix2` / `msix2` | Done (verified/pushed) | `0x26c0..0x271f` (if needed) |
+| G6.9g.2 multi-subpass and input attachments | `feature/rpsub2` / `rpsub2` | Done (verified/pushed) | `0x2720..0x277f` (if needed) |
+| G7.4 firmware service split breadth | `feature/fwsvc` / `fwsvc` | Done (verified/pushed) | `0x2780..0x27df` |
+| A5d.3 two-queue async DMA breadth | `feature/dmaq2` / `dmaq2` | Done (verified/pushed) | `0x27e0..0x283f` |
+| G6.6r.3 ASTC 4-partition/float-surface breadth | `feature/astc3` / `astc3` | Done (verified/pushed) | none |
+| G4.2g.3 cache-policy hint emission breadth | `feature/policyhints` / `policyhints` | Done (verified/pushed) | `0x28a0..0x28c3` |
 
 ### 6.3 Backlog (9 items)
 
@@ -243,7 +238,7 @@ in [`06-verification.md`](06-verification.md).
 | Batch | Status | Increment summary |
 |---|---|---|
 | Batch 8 | Done, merged/verified/pushed at `6b2cd79` | A2h protected doorbell/MSI, A3.2 scalar/uniform ALU+export bus, A5d.2 braided graphics/compute overlap, G4.2g.2 128 B L2/compressed backing/policy sideband, G6.6r.2 ASTC breadth |
-| Batch 9 | In progress (merged locally, combined verification pending) | All 11 slices merged locally: G8.4.2 timing v5 (`46f93e2`), A2h.2 multi-vector interrupt table (`8eafe16`), G6.9g.2 multi-subpass/input attachments (`f253629`), A5d.3 two-queue async DMA (`7a31968`), G6.5j.3 wide early-Z pairing (`59c9080`), G7.4 firmware service split (`168a7be`), G4.2g.3 cache-policy hint emission (`00cf2a4`), G5.4.2 descriptor-indexing/robustness breadth (`9544910`), G6.6r.3 four-partition ASTC decode (`d9ca9fb`), G4.4.3 nested stage-1 PTE GPA walks (`1033a59`), G6.6q.3 shared L0 texture cache (`4a62196`, integration fix `c6767bb`); combined verification pending |
+| Batch 9 | Done, merged/verified/pushed (code state `c3146e0`) | G8.4.2 timing v5, A2h.2 multi-vector interrupt table, G6.9g.2 multi-subpass/input attachments, A5d.3 two-queue async DMA, G6.5j.3 wide early-Z pairing, G7.4 firmware service split, G4.2g.3 cache-policy hint emission, G5.4.2 runtime descriptor arrays + dynamic offsets, G6.6r.3 four-partition ASTC decode, G4.4.3 nested stage-1 PTE GPA walks, G6.6q.3 shared read-only L0 texture cache; unified default build + 14 targeted RTL rows + host/Python/CTest/benches PASS (docs/06 §9) |
 
 ## Legacy, out of product scope
 
