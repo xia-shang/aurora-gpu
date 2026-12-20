@@ -2288,18 +2288,18 @@ A4a/A1e) with an opt-in stage-2 Sv39 walk from stage-1 GPA to HPA. The 28-word
 window lives in the free gap after `SECTOR_END` (`0x1d80`) and before the
 COPY/FILL window (`0x1e00`); `tests/test_host_regs.py` checks it disjoint and
 `sim/main.cpp` constants mirror `HostRegs`. See `docs/mmu-integration.md` §9
-for the full contract and honest limits (stage-1 PTE addresses remain physical,
-no ATS/PRI).
+for the full contract and honest limits (opt-in nested stage-1 PTE GPA->HPA
+fetch translation in G4.4.3, no ATS/PRI).
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
-| `0x1d80` | `TS_MMU_CAP` | RO | capability word: bit0 present, bit1 Sv39xSv39, bit2 graphics path, bit3 fault-stage, bit4 host flush, `[11:8]` ASID bits=9, `[15:12]` version=1, `[23:16]` max stage-2 VA bits=39 (`0x0027_191f`; zero in `sharedMmu=true` builds) |
-| `0x1d84` | `TS_MMU_CTL` | RW | bit0: enable stage 2 (reset 0) |
+| `0x1d80` | `TS_MMU_CAP` | RO | capability word: bit0 present, bit1 Sv39xSv39, bit2 graphics path, bit3 fault-stage, bit4 host flush, bit5 nested stage-1 PTE GPA->HPA walk, `[11:8]` ASID bits=9, `[15:12]` version=1, `[23:16]` max stage-2 VA bits=39 (`0x0027_193f`; zero in `sharedMmu=true` builds) |
+| `0x1d84` | `TS_MMU_CTL` | RW | bit0: enable stage 2; bit1: nested stage-1 PTE GPA->HPA walk (requires bit0; reset 0) |
 | `0x1d88` | `TS_MMU_S2_SATP_LO` | RW | stage-2 `satp[31:0]` |
 | `0x1d8c` | `TS_MMU_S2_SATP_HI` | RW | stage-2 `satp[63:32]`; MODE must be 8 (Sv39) and root PPN within 40-bit PA |
 | `0x1d90` | `TS_MMU_FLUSH` | W1P | bit0: flush both stage TLBs/PWCs |
 | `0x1d94` | `TS_MMU_FLUSH_ASID` | W | flush non-global entries of `wdata[8:0]` in both stages |
-| `0x1d98` | `TS_MMU_STATUS` | RO | bit0 enabled, bit1 stage-2 config valid, bit2 busy, bit3 path available |
+| `0x1d98` | `TS_MMU_STATUS` | RO | bit0 enabled, bit1 stage-2 config valid, bit2 busy, bit3 path available, bit4 nested walk active (enabled+configured+path) |
 | `0x1d9c` | `TS_MMU_REQUESTS` | RO | accepted graphics translation requests |
 | `0x1da0` | `TS_MMU_STAGE1_TLB_HITS` | RO | stage-1 TLB hits |
 | `0x1da4` | `TS_MMU_STAGE1_TLB_MISSES` | RO | stage-1 TLB misses |
@@ -2311,12 +2311,12 @@ no ATS/PRI).
 | `0x1dbc` | `TS_MMU_TRANSLATIONS` | RO | completed VA->GPA->HPA translations |
 | `0x1dc0` | `TS_MMU_STAGE1_FAULTS` | RO | stage-1 faults |
 | `0x1dc4` | `TS_MMU_STAGE2_FAULTS` | RO | stage-2 walker faults |
-| `0x1dc8` | `TS_MMU_REJECTS` | RO | loud stage-2 config/range rejections (codes 10/11) |
+| `0x1dc8` | `TS_MMU_REJECTS` | RO | loud stage-2 config/range/nested-config rejections (codes 10/11/12) |
 | `0x1dcc` | `TS_MMU_LAST_FAULT_INFO` | RO | bit8 valid, `[7:0]` detailed code, bit9 write, bit10 exec, `[12:11]` stage (0 reject, 1 stage 1, 2 stage 2) |
 | `0x1dd0` | `TS_MMU_LAST_FAULT_VA_LO` | RO | faulting VA `[31:0]` |
 | `0x1dd4` | `TS_MMU_LAST_FAULT_VA_HI` | RO | faulting VA `[63:32]` |
 | `0x1dd8` | `TS_MMU_LAST_FAULT_GPA_LO` | RO | intermediate GPA `[31:0]` |
-| `0x1ddc` | `TS_MMU_LAST_FAULT_GPA_HI` | RO | GPA `[39:32]` zero-extended |
+| `0x1ddc` | `TS_MMU_LAST_FAULT_GPA_HI` | RO | GPA `[39:32]` zero-extended (faulting stage-1 PTE GPA for a nested PTE-fetch fault) |
 | `0x1de0` | `TS_MMU_LAST_FAULT_TAGS` | RO | `[8:0]` ASID, `[16:9]` VMID, `[21:17]` context, `[23:22]` engine, `[25:24]` stage |
 | `0x1de4` | `TS_MMU_FAULT_CLEAR` | W1P | bit0: clear sticky fault valid (also `GFX_VM_FAULT_CLEAR` semantics; fields retained) |
 | `0x1de8` | `TS_MMU_FLUSH_COUNT` | RO | flush-all pulses applied to both stages |
@@ -2326,11 +2326,23 @@ Writes to the stage-2 configuration registers must occur while the graphics
 path is quiescent (no in-flight translated request). `TS_MMU_FLUSH` or a
 global/legacy flush makes remapped stage-2 leaves visible; changing
 `TS_MMU_S2_SATP_*` requires a flush before reuse. Unsupported stage-2 `MODE`
-(or bare MODE 0), root PPN outside the 40-bit PA, or a stage-1 GPA with bit 39
-set are rejected loudly with code 10/11 and no memory request
-(`TS_MMU_REJECTS++`); `sharedMmu=true` builds report capability 0 and reject
-an enabled stage-2 graphics request with code 10. Stage-2-disabled behavior is
-the existing single-stage translator with no added latency.
+(or bare MODE 0), root PPN outside the 40-bit PA, a stage-1 leaf/PTE fetch GPA
+with bit 39 set, or nested mode without stage-2 enable are rejected loudly with
+code 10/11/12 and no memory request (`TS_MMU_REJECTS++`); `sharedMmu=true`
+builds report capability 0 and reject an enabled stage-2/nested graphics
+request with code 10/12. Stage-2-disabled behavior is the existing single-stage
+translator with no added latency.
+
+Nested mode (`TS_MMU_CTL` bit1) treats the stage-1 root and non-leaf pointers
+as guest-physical addresses; each stage-1 PTE line fetch is translated
+GPA->HPA through the stage-2 unit (supervisor read with `SUM=1`, `MXR=0`,
+reusing stage-2 TLB/PWC and epoch checks) and read at the resulting HPA on the
+stage-1 walker master. Stage-2 page tables remain physical. A stage-2 fault
+while translating a PTE fetch is attributed to stage 2 and records the
+faulting PTE GPA in the GPA field; stage-1 PTE/leaf checks still attribute to
+stage 1. Stage-2-only flush keeps stage-1 entries; changing a stage-2 mapping
+of a stage-1 table GPA requires a both-stage flush (`TS_MMU_FLUSH`) or an
+equivalent ASID flush.
 
 ### 9.14 A5d asynchronous DMA engine window (0x2200..0x22cf)
 

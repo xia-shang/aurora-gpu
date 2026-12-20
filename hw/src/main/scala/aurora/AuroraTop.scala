@@ -806,6 +806,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val mmuVmid = RegInit(0.U(8.W))
   // G4.4 bounded two-stage translation controls (window 0x1d80..0x1def).
   val tsMmuEnable = RegInit(false.B)
+  val tsMmuNested = RegInit(false.B)
   val tsMmuSatpLo = RegInit(0.U(32.W))
   val tsMmuSatpHi = RegInit(0.U(32.W))
   val tsFlushPulse = RegInit(false.B)
@@ -815,6 +816,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val tsFlushAsidVal = RegInit(0.U(MMU.ASID_BITS.W))
   val tsMmuSatp = Cat(tsMmuSatpHi, tsMmuSatpLo)
   val tsConfigOk = (tsMmuSatp(63, 60) === 8.U) && !tsMmuSatp(43, 28).orR
+  val tsNestedActive =
+    tsMmuEnable && tsMmuNested && tsConfigOk && !c.sharedMmu.B
   val anyMmuFlush = mmuFlush || shFlushAllPulse
   val anyMmuFlushAsid = mmuFlushAsid || shFlushAsidPulse
   val anyMmuFlushAsidVal =
@@ -1017,6 +1020,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, anyMmuFlushAsidVal)))
   gfx.io.s2Enable := tsMmuEnable
   gfx.io.s2Satp := tsMmuSatp
+  gfx.io.nestedEnable := tsMmuNested
   gfx.io.tsFlush := tsFlushPulse
   gfx.io.tsFlushAsid := tsFlushAsidPulse
   gfx.io.tsFlushAsidVal := tsFlushAsidVal
@@ -1871,13 +1875,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       // G4.4 bounded two-stage translation window (0x1d80..0x1def).
       HostRegs.TS_MMU_CAP.U(16.W) ->
         Mux(!c.sharedMmu.B, HostRegs.TS_MMU_CAP_VALUE.U(32.W), 0.U(32.W)),
-      HostRegs.TS_MMU_CTL.U(16.W) -> Cat(0.U(31.W), tsMmuEnable),
+      HostRegs.TS_MMU_CTL.U(16.W) -> Cat(0.U(30.W), tsMmuNested, tsMmuEnable),
       HostRegs.TS_MMU_S2_SATP_LO.U(16.W) -> tsMmuSatpLo,
       HostRegs.TS_MMU_S2_SATP_HI.U(16.W) -> tsMmuSatpHi,
       HostRegs.TS_MMU_FLUSH.U(16.W) -> 0.U(32.W),
       HostRegs.TS_MMU_FLUSH_ASID.U(16.W) -> 0.U(32.W),
       HostRegs.TS_MMU_STATUS.U(16.W) ->
-        Cat(0.U(28.W),
+        Cat(0.U(27.W), tsNestedActive,
             (if (!c.sharedMmu) 1.U(1.W) else 0.U(1.W)),
             gfx.io.tsStats.busy, tsConfigOk, tsMmuEnable),
       HostRegs.TS_MMU_REQUESTS.U(16.W) -> gfx.io.tsStats.requests,
@@ -2476,7 +2480,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         shFlushVmidPulse := true.B
       }
       is(HostRegs.SH_MMU_VMID.U(16.W)) { mmuVmid := io.host.wdata(7, 0) }
-      is(HostRegs.TS_MMU_CTL.U(16.W)) { tsMmuEnable := io.host.wdata(0) }
+      is(HostRegs.TS_MMU_CTL.U(16.W)) {
+        tsMmuEnable := io.host.wdata(0)
+        tsMmuNested := io.host.wdata(1)
+      }
       is(HostRegs.TS_MMU_S2_SATP_LO.U(16.W)) {
         tsMmuSatpLo := io.host.wdata
       }

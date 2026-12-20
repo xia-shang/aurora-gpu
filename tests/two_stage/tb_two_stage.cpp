@@ -20,6 +20,7 @@ static constexpr uint64_t PTE_V = 0x001, PTE_R = 0x002, PTE_W = 0x004,
     PTE_X = 0x008, PTE_U = 0x010, PTE_G = 0x020, PTE_A = 0x040, PTE_D = 0x080;
 static constexpr uint64_t PTE_RWAD = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
 static constexpr uint64_t PTE_RO = PTE_V | PTE_R | PTE_A | PTE_D;
+static constexpr uint64_t PTE_RA = PTE_V | PTE_R | PTE_A;
 
 static constexpr uint64_t VA_BASE = 0x40000000ull;
 static constexpr uint64_t R1 = 0x10000, L1_1 = 0x11000, L0_1 = 0x12000;
@@ -27,6 +28,12 @@ static constexpr uint64_t R2 = 0x13000, L1_2 = 0x14000, L0_2 = 0x15000;
 static constexpr uint64_t GPA_BASE = 0x50000;
 static constexpr uint64_t HPA_BASE = 0x40000;
 static constexpr uint64_t HPA_NEW = 0x4a000;
+// Nested G4.4.3: stage-1 tables live at GPAs 0x60000.. but stage 2 maps
+// those GPAs to different HPAs 0x20000.. so PTE fetches must be translated.
+static constexpr uint64_t N_R1_GPA = 0x60000, N_L1_GPA = 0x61000,
+    N_L0_GPA = 0x62000, N_ALT_L0_GPA = 0x63000;
+static constexpr uint64_t N_R1_HPA = 0x20000, N_L1_HPA = 0x21000,
+    N_L0_HPA = 0x22000, N_ALT_L0_HPA = 0x23000;
 
 static std::vector<uint8_t> mem(MEM_BYTES, 0);
 static VTwoStageMmu *dut = nullptr;
@@ -69,6 +76,7 @@ struct Channel {
   uint32_t data[16] = {0};
   uint64_t req_count = 0;
   uint64_t last_addr = 0;
+  std::vector<uint64_t> req_addrs;
 };
 static Channel ch1, ch2;
 
@@ -88,7 +96,7 @@ static StepResult last_step;
 
 // Controls are applied every step.
 static uint64_t ctlSatp = 0, ctlS2Satp = 0;
-static int ctlEnable = 1, ctlS2Enable = 0;
+static int ctlEnable = 1, ctlS2Enable = 0, ctlNested = 0;
 static int ctlFlush = 0, ctlFlushAsid = 0, ctlS2Flush = 0, ctlFaultClear = 0;
 static int ctlFlushAsidVal = 0;
 
@@ -105,6 +113,7 @@ static StepResult step(bool req_valid, uint64_t va = 0, int write = 0,
   dut->io_enable = ctlEnable;
   dut->io_s2Enable = ctlS2Enable;
   dut->io_s2Satp = ctlS2Satp;
+  dut->io_nestedEnable = ctlNested ? 1 : 0;
   dut->io_flush = ctlFlush;
   dut->io_flushAsid = ctlFlushAsid;
   dut->io_flushAsidVal = ctlFlushAsidVal & 0x1ff;
@@ -179,6 +188,7 @@ static StepResult step(bool req_valid, uint64_t va = 0, int write = 0,
       }
       ch.last_addr = addr;
       ch.req_count++;
+      ch.req_addrs.push_back(addr);
       for (int i = 0; i < 16; i++) ch.data[i] = get_word(addr + 4 * i);
       ch.valid = true;
       ch.delay = MEM_LATENCY;
@@ -252,6 +262,7 @@ static void reset_dut() {
   ctlS2Satp = make_satp(R2, 2);
   ctlEnable = 1;
   ctlS2Enable = 0;
+  ctlNested = 0;
   ctlFlush = ctlFlushAsid = ctlS2Flush = ctlFaultClear = 0;
   ctlFlushAsidVal = 0;
   dut->reset = 1;
@@ -292,6 +303,41 @@ static void build_tables() {
   }
   for (uint64_t off = 0; off < 0xA000; off += 64)
     put64(HPA_BASE + off, 0x12340000ull + off);
+
+  // Nested stage-1 tables: stored physically at HPAs 0x20000.., addressed by
+  // GPAs 0x60000.. through the stage-2 L0 leaves. Stage-2 leaves for these
+  // table GPAs are read-only (R=1, W=0, D=0) so a nested write proves PTE
+  // fetches are reads on stage 2.
+  put64(L0_2 + 8 * 0x60, leaf_pte(N_R1_HPA, PTE_RA));
+  put64(L0_2 + 8 * 0x61, leaf_pte(N_L1_HPA, PTE_RA));
+  put64(L0_2 + 8 * 0x62, leaf_pte(N_L0_HPA, PTE_RA));
+  put64(L0_2 + 8 * 0x63, leaf_pte(N_ALT_L0_HPA, PTE_RA));
+  put64(N_R1_HPA + 8 * 1, ptr_pte(N_L1_GPA));
+  put64(N_L1_HPA + 8 * 0, ptr_pte(N_L0_GPA));
+  // L1 slot 1 points at a table whose GPA has bit 39 set (range rejection).
+  put64(N_L1_HPA + 8 * 1, leaf_pte((1ull << 39) | N_L0_GPA, PTE_V));
+  for (int i = 0; i < 10; i++) {
+    uint64_t gpa = GPA_BASE + uint64_t(i) * 0x1000;
+    if (i == 7) gpa |= (1ull << 39);
+    uint64_t flags = PTE_RWAD;
+    if (i == 2) flags = PTE_RO;
+    if (i == 4) flags = PTE_V | PTE_R | PTE_W | PTE_D;  // A=0
+    if (i == 6) flags = 0;
+    put64(N_L0_HPA + 8 * i, leaf_pte(gpa, flags));
+  }
+  put64(N_ALT_L0_HPA + 8 * 0,
+        leaf_pte(GPA_BASE + 4 * 0x1000, PTE_RWAD));
+}
+
+static void set_nested(uint32_t asid, uint64_t s2satp) {
+  ctlSatp = make_satp(N_R1_GPA, asid);
+  ctlS2Satp = s2satp;
+  ctlNested = 1;
+  ctlS2Enable = 1;
+  ctlEnable = 1;
+  pulse_flush();
+  ch1.req_addrs.clear();
+  ch2.req_addrs.clear();
 }
 
 int main(int argc, char **argv) {
@@ -513,6 +559,294 @@ int main(int argc, char **argv) {
           dut->io_stats_requests == req_before && !r.m1_any && !r.m2_any,
           "enable=0 bypasses translation and counts no requests");
     ctlEnable = 1;
+  }
+
+  // --- Phase 8: nested G4.4.3 stage-1 PTE GPA->HPA translation + caching.
+  {
+    set_nested(0x21, make_satp(R2, 2));
+    const uint64_t m1_0 = ch1.req_count, m2_0 = ch2.req_count;
+    const uint64_t lines0 = dut->io_stats_walkLines;
+    const uint64_t s2walk0 = dut->io_stats_stage2Walks;
+    const uint64_t rej0 = dut->io_stats_rejects;
+    ReqResult r = do_req(VA_BASE + 0x0);
+    check(!r.fault && r.stage == 0 && r.paddr == HPA_BASE &&
+          r.gpa == GPA_BASE,
+          "nested VA->GPA->HPA succeeds via translated PTE fetches");
+    check(ch1.req_addrs.size() == 3 &&
+          ch1.req_addrs[0] == N_R1_HPA &&
+          ch1.req_addrs[1] == N_L1_HPA &&
+          ch1.req_addrs[2] == N_L0_HPA,
+          "nested stage-1 PTE beats read translated HPAs (not GPAs)");
+    bool any_gpa = false;
+    for (uint64_t a : ch1.req_addrs)
+      if (a >= N_R1_GPA && a < N_ALT_L0_GPA + 0x1000) any_gpa = true;
+    check(!any_gpa, "nested stage-1 never issues a GPA on memS1");
+    check(ch2.req_count > m2_0 &&
+          dut->io_stats_stage2Walks == s2walk0 + 4,
+          "nested stage-1 table GPAs and data GPA each walk stage 2");
+    check(dut->io_stats_walkLines - lines0 ==
+          (ch1.req_count - m1_0) + (ch2.req_count - m2_0),
+          "nested walk-line count sums memS1 and memS2 beats");
+    check(dut->io_stats_rejects == rej0,
+          "successful nested walk raised no rejection");
+
+    const uint64_t m1_1 = ch1.req_count, m2_1 = ch2.req_count;
+    const uint64_t lines1 = dut->io_stats_walkLines;
+    const uint64_t s1hit0 = dut->io_stats_stage1TlbHits;
+    const uint64_t s2hit0 = dut->io_stats_stage2TlbHits;
+    ReqResult h = do_req(VA_BASE + 0x0);
+    check(!h.fault && h.paddr == HPA_BASE && h.gpa == GPA_BASE &&
+          dut->io_stats_stage1TlbHits == s1hit0 + 1 &&
+          dut->io_stats_stage2TlbHits == s2hit0 + 1 &&
+          ch1.req_count == m1_1 && ch2.req_count == m2_1 &&
+          dut->io_stats_walkLines == lines1,
+          "nested repeat hits both TLB stages with no walk lines");
+
+    const uint64_t m1_2 = ch1.req_count, m2_2 = ch2.req_count;
+    const uint64_t s2hit1 = dut->io_stats_stage2TlbHits;
+    const uint64_t s2walk1 = dut->io_stats_stage2Walks;
+    ch1.req_addrs.clear();
+    ReqResult p9 = do_req(VA_BASE + 9 * 0x1000);
+    check(!p9.fault && p9.paddr == HPA_BASE + 9 * 0x1000 &&
+          p9.gpa == GPA_BASE + 9 * 0x1000,
+          "nested second page translates to its GPA/HPA");
+    check(ch1.req_count == m1_2 + 1 && ch1.req_addrs.size() == 1 &&
+          ch1.req_addrs[0] == N_L0_HPA + 0x40 &&
+          dut->io_stats_stage2TlbHits == s2hit1 + 1 &&
+          dut->io_stats_stage2Walks == s2walk1 + 1,
+          "nested stage-1 PWC reuses root/L1 PTEs and stage-2 TLB hits L0 table GPA");
+    (void)m2_2;
+  }
+
+  // --- Phase 9: nested PTE fetch reads, fault attribution and negatives.
+  {
+    set_nested(0x22, make_satp(R2, 2));
+    ReqResult w = do_req(VA_BASE, 1);
+    check(!w.fault && w.paddr == HPA_BASE && w.gpa == GPA_BASE,
+          "nested write fetches stage-1 PTEs as reads (stage-2 D=0 table leaf)");
+
+    const uint64_t sl0 = L0_2 + 8 * 0x62;
+    const uint64_t pte_gpa0 = N_L0_GPA;
+    // Invalid stage-2 leaf for the stage-1 L0 table GPA.
+    put64(sl0, 0);
+    set_nested(0x22, make_satp(R2, 2));
+    const uint64_t s2f0 = dut->io_stats_stage2Faults;
+    const uint64_t rej0 = dut->io_stats_rejects;
+    ReqResult f_inv = do_req(VA_BASE);
+    check(f_inv.fault && f_inv.code == 2 && f_inv.stage == 2 &&
+          f_inv.gpa == pte_gpa0 && f_inv.paddr == 0 &&
+          dut->io_stats_stage2Faults == s2f0 + 1 &&
+          dut->io_stats_rejects == rej0 &&
+          ch1.req_addrs.size() == 2,
+          "nested stage-2 PTE fetch invalid leaf -> stage-2 code 2, no L0 beat");
+    // A=0 stage-2 leaf for the stage-1 L0 table GPA.
+    put64(sl0, leaf_pte(N_L0_HPA, PTE_V | PTE_R));
+    set_nested(0x22, make_satp(R2, 2));
+    ReqResult f_ad = do_req(VA_BASE);
+    check(f_ad.fault && f_ad.code == 7 && f_ad.stage == 2 &&
+          f_ad.gpa == pte_gpa0 &&
+          dut->io_stats_lastFault_code == 7 &&
+          dut->io_stats_lastFault_stage == 2 &&
+          dut->io_stats_lastFault_gpa == pte_gpa0 &&
+          dut->io_stats_lastFault_addr == VA_BASE,
+          "nested stage-2 PTE fetch A=0 -> code 7 with PTE GPA evidence");
+    // X-only stage-2 leaf rejects the read PTE fetch.
+    put64(sl0, leaf_pte(N_L0_HPA, PTE_V | PTE_X | PTE_A | PTE_D));
+    set_nested(0x22, make_satp(R2, 2));
+    ReqResult f_perm = do_req(VA_BASE);
+    check(f_perm.fault && f_perm.code == 3 && f_perm.stage == 2 &&
+          f_perm.gpa == pte_gpa0,
+          "nested stage-2 PTE fetch X-only leaf -> code 3 stage 2");
+    put64(sl0, leaf_pte(N_L0_HPA, PTE_RA));
+
+    // Stage-1 L1 pointer with bit 39 set rejects the next PTE fetch GPA.
+    set_nested(0x22, make_satp(R2, 2));
+    const uint64_t rej1 = dut->io_stats_rejects;
+    ReqResult f_rng = do_req(VA_BASE + (1ull << 21));
+    check(f_rng.fault && f_rng.code == 11 && f_rng.stage == 2 &&
+          (f_rng.gpa & (1ull << 39)) != 0 &&
+          dut->io_stats_rejects == rej1 + 1 &&
+          ch1.req_addrs.size() == 2,
+          "nested stage-1 PTE fetch GPA bit39 -> code 11, no fetch beat");
+
+    // Stage-1 vs stage-2 data fault attribution in nested mode.
+    set_nested(0x23, make_satp(R2, 2));
+    const uint64_t s1f0 = dut->io_stats_stage1Faults;
+    const uint64_t s2f1 = dut->io_stats_stage2Faults;
+    ReqResult nf1 = do_req(VA_BASE + 6 * 0x1000);
+    check(nf1.fault && nf1.code == 2 && nf1.stage == 1 && nf1.gpa == 0,
+          "nested stage-1 invalid leaf -> code 2 stage 1");
+    ReqResult nf2 = do_req(VA_BASE + 2 * 0x1000, 1);
+    check(nf2.fault && nf2.code == 3 && nf2.stage == 1 && nf2.gpa == 0,
+          "nested stage-1 RO leaf write -> code 3 stage 1");
+    ReqResult nf3 = do_req(VA_BASE + 4 * 0x1000);
+    check(nf3.fault && nf3.code == 7 && nf3.stage == 1 && nf3.gpa == 0 &&
+          dut->io_stats_stage1Faults == s1f0 + 3,
+          "nested stage-1 A=0 -> code 7 stage 1");
+    ReqResult nf4 = do_req(VA_BASE + 5 * 0x1000);
+    check(nf4.fault && nf4.code == 2 && nf4.stage == 2 &&
+          nf4.gpa == GPA_BASE + 5 * 0x1000,
+          "nested stage-2 data invalid leaf -> code 2 stage 2");
+    ReqResult nf5 = do_req(VA_BASE + 3 * 0x1000, 1);
+    check(nf5.fault && nf5.code == 3 && nf5.stage == 2 &&
+          nf5.gpa == GPA_BASE + 3 * 0x1000,
+          "nested stage-2 data RO write -> code 3 stage 2");
+    ReqResult nf6 = do_req(VA_BASE + 8 * 0x1000);
+    check(nf6.fault && nf6.code == 7 && nf6.stage == 2 &&
+          nf6.gpa == GPA_BASE + 8 * 0x1000 &&
+          dut->io_stats_stage2Faults == s2f1 + 3,
+          "nested stage-2 data A=0 -> code 7 stage 2");
+  }
+
+  // --- Phase 10: nested remap/flush/reload (s2-only and full flush).
+  {
+    const uint64_t sl0 = L0_2 + 8 * 0x62;
+    const uint64_t sdata0 = L0_2 + 8 * 0x50;
+    put64(sl0, leaf_pte(N_L0_HPA, PTE_RA));
+    put64(sdata0, leaf_pte(HPA_BASE, PTE_RWAD));
+    put64(N_L0_HPA + 0, leaf_pte(GPA_BASE, PTE_RWAD));
+    set_nested(0x24, make_satp(R2, 2));
+    ReqResult r = do_req(VA_BASE);
+    check(!r.fault && r.paddr == HPA_BASE && r.gpa == GPA_BASE,
+          "nested baseline before remap");
+    // Stage-2-only flush: data leaf remap visible while stage-1 TLB survives.
+    put64(sdata0, leaf_pte(HPA_NEW, PTE_RWAD));
+    const uint64_t m1 = ch1.req_count;
+    const uint64_t s1hit = dut->io_stats_stage1TlbHits;
+    pulse_s2flush();
+    ReqResult r2 = do_req(VA_BASE);
+    check(!r2.fault && r2.paddr == HPA_NEW && r2.gpa == GPA_BASE &&
+          ch1.req_count == m1 && dut->io_stats_stage1TlbHits == s1hit + 1,
+          "nested s2-only flush remaps data HPA while stage-1 TLB survives");
+    // Full flush + remap of the stage-1 L0 table GPA to the alternate HPA.
+    put64(sdata0, leaf_pte(HPA_BASE, PTE_RWAD));
+    put64(sl0, leaf_pte(N_ALT_L0_HPA, PTE_RA));
+    ch1.req_addrs.clear();
+    pulse_flush();
+    ReqResult r3 = do_req(VA_BASE);
+    check(!r3.fault && r3.paddr == HPA_BASE + 4 * 0x1000 &&
+          r3.gpa == GPA_BASE + 4 * 0x1000,
+          "nested full flush reload sees remapped stage-1 table GPA");
+    check(ch1.req_addrs.size() == 3 &&
+          ch1.req_addrs[0] == N_R1_HPA &&
+          ch1.req_addrs[1] == N_L1_HPA &&
+          ch1.req_addrs[2] == N_ALT_L0_HPA,
+          "nested remap reads translated alternate HPA table page");
+  }
+
+  // --- Phase 11: nested in-flight flush epoch/stale protection.
+  {
+    const uint64_t sl0 = L0_2 + 8 * 0x62;
+    put64(sl0, leaf_pte(N_L0_HPA, PTE_RA));
+    put64(L0_2 + 8 * 0x50, leaf_pte(HPA_BASE, PTE_RWAD));
+    put64(N_L0_HPA + 0, leaf_pte(GPA_BASE, PTE_RWAD));
+    set_nested(0x25, make_satp(R2, 2));
+    const uint64_t m1_start = ch1.req_count;
+    ReqResult old_r;
+    bool accepted = false, flushed = false;
+    for (int guard = 0; guard < 20000; guard++) {
+      StepResult s = step(!accepted, VA_BASE, 0, 0, 0);
+      if (s.req_fire) accepted = true;
+      if (!flushed && accepted && ch1.req_count >= m1_start + 3) {
+        // The third stage-1 PTE line (old L0 leaf) was just latched by the
+        // memory channel. Change the PTE and flush both stages before its
+        // response returns.
+        put64(N_L0_HPA + 0, leaf_pte(GPA_BASE + 4 * 0x1000, PTE_RWAD));
+        ctlFlush = 1;
+        flushed = true;
+      }
+      if (s.resp.fire) {
+        old_r.fault = s.resp.fault;
+        old_r.paddr = s.resp.paddr;
+        old_r.gpa = s.resp.gpa;
+        old_r.code = s.resp.code;
+        old_r.stage = s.resp.stage;
+        old_r.cycles = cycles;
+        break;
+      }
+    }
+    check(flushed && !old_r.fault && old_r.paddr == HPA_BASE &&
+          old_r.gpa == GPA_BASE && old_r.stage == 0,
+          "nested in-flight pre-flush walk still returns its old response");
+    const uint64_t s1miss = dut->io_stats_stage1TlbMisses;
+    ReqResult new_r = do_req(VA_BASE);
+    check(!new_r.fault && new_r.paddr == HPA_BASE + 4 * 0x1000 &&
+          new_r.gpa == GPA_BASE + 4 * 0x1000 &&
+          dut->io_stats_stage1TlbMisses == s1miss + 1,
+          "nested flush epoch prevents stale PTE/TLB refill (reload sees new map)");
+  }
+
+  // --- Phase 12: nested flush-by-ASID clears both stages.
+  {
+    put64(N_L0_HPA + 0, leaf_pte(GPA_BASE, PTE_RWAD));
+    put64(L0_2 + 8 * 0x50, leaf_pte(HPA_BASE, PTE_RWAD));
+    set_nested(0x26, make_satp(R2, 0x26));
+    ReqResult r = do_req(VA_BASE);
+    check(!r.fault && r.paddr == HPA_BASE && r.gpa == GPA_BASE,
+          "nested baseline before flush-by-ASID");
+    put64(N_L0_HPA + 0, leaf_pte(GPA_BASE + 4 * 0x1000, PTE_RWAD));
+    const uint64_t fa = dut->io_stats_flushAsidCount;
+    const uint64_t s1miss = dut->io_stats_stage1TlbMisses;
+    pulse_flush_asid(0x26);
+    ReqResult r2 = do_req(VA_BASE);
+    check(!r2.fault && r2.paddr == HPA_BASE + 4 * 0x1000 &&
+          r2.gpa == GPA_BASE + 4 * 0x1000 &&
+          dut->io_stats_flushAsidCount == fa + 1 &&
+          dut->io_stats_stage1TlbMisses == s1miss + 1,
+          "nested flush-by-ASID reloads remapped stage-1 PTE");
+    put64(N_L0_HPA + 0, leaf_pte(GPA_BASE, PTE_RWAD));
+  }
+
+  // --- Phase 13: nested unsupported-configuration rejection matrix.
+  {
+    ctlEnable = 1;
+    ctlNested = 1;
+    ctlS2Enable = 0;
+    ctlS2Satp = make_satp(R2, 2);
+    const uint64_t m1 = ch1.req_count, m2 = ch2.req_count;
+    const uint64_t rej = dut->io_stats_rejects;
+    ReqResult rc = do_req(VA_BASE);
+    check(rc.fault && rc.code == 12 && rc.stage == 2 && rc.paddr == 0 &&
+          ch1.req_count == m1 && ch2.req_count == m2 &&
+          dut->io_stats_rejects == rej + 1 &&
+          dut->io_stats_lastFault_code == 12 &&
+          dut->io_stats_lastFault_stage == 2,
+          "nested without stage 2 rejected loudly code 12, no memory request");
+
+    ctlS2Enable = 1;
+    const uint64_t rej1 = dut->io_stats_rejects;
+    ctlS2Satp = (uint64_t(9) << 60) | ((R2 >> 12) & 0xffffffffffull);
+    ReqResult rc2 = do_req(VA_BASE);
+    check(rc2.fault && rc2.code == 10 && rc2.stage == 2 &&
+          ch1.req_count == m1 && ch2.req_count == m2 &&
+          dut->io_stats_rejects == rej1 + 1,
+          "nested bad stage-2 MODE rejected code 10, no memory request");
+    ctlS2Satp = make_satp(R2, 2) | (uint64_t(1) << 28);
+    ReqResult rc3 = do_req(VA_BASE);
+    check(rc3.fault && rc3.code == 10 && rc3.stage == 2 &&
+          ch1.req_count == m1 && ch2.req_count == m2 &&
+          dut->io_stats_rejects == rej1 + 2,
+          "nested stage-2 root outside PA rejected code 10");
+    ctlS2Satp = ((R2 >> 12) & 0xffffffffffull);  // bare MODE=0
+    ReqResult rc4 = do_req(VA_BASE);
+    check(rc4.fault && rc4.code == 10 && rc4.stage == 2 &&
+          ch1.req_count == m1 && ch2.req_count == m2 &&
+          dut->io_stats_rejects == rej1 + 3,
+          "nested bare stage-2 MODE rejected code 10");
+
+    ctlEnable = 0;
+    ctlNested = 1;
+    ctlS2Enable = 0;
+    const uint64_t req_before = dut->io_stats_requests;
+    ReqResult byp = do_req(VA_BASE + 0x123);
+    check(!byp.fault && byp.paddr == VA_BASE + 0x123 &&
+          byp.gpa == VA_BASE + 0x123 &&
+          dut->io_stats_requests == req_before &&
+          ch1.req_count == m1 && ch2.req_count == m2,
+          "enable=0 bypasses nested two-stage translation");
+    ctlEnable = 1;
+    ctlNested = 0;
+    ctlS2Enable = 0;
   }
 
   if (failures != 0) {

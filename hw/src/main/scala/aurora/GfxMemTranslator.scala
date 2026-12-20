@@ -85,6 +85,8 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
       * `s2Enable=0` (reset) the translator is the single-stage Sv39 unit. */
     val s2Enable = Input(Bool())
     val s2Satp = Input(UInt(64.W))
+    /** Opt-in nested stage-1 PTE GPA->HPA walk (G4.4.3). */
+    val nestedEnable = Input(Bool())
     val tsFlush = Input(Bool())
     val tsFlushAsid = Input(Bool())
     val tsFlushAsidVal = Input(UInt(MMU.ASID_BITS.W))
@@ -119,6 +121,7 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
   val ctxReg = RegInit(0.U(8.W))
   val s2EnableReg = RegInit(false.B)
   val s2SatpReg = RegInit(0.U(64.W))
+  val nestedEnableReg = RegInit(false.B)
   val paddrReg = RegInit(0.U(c.addrBits.W))
   val respDataReg = RegInit(0.U(c.dataBits.W))
   val respIdReg = RegInit(0.U(4.W))
@@ -207,7 +210,8 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
   // ------------------------------------------------------- translation core
   val vmVaddr = Cat(0.U((64 - c.addrBits).W), reqReg.addr)
   val reqAtomic = reqReg.atomic
-  val sharedS2Reject = if (c.sharedMmu) s2EnableReg else false.B
+  val sharedS2Reject =
+    if (c.sharedMmu) (s2EnableReg || nestedEnableReg) else false.B
   val reqUnsupported = reqAtomic || sharedS2Reject
   val xReqValid = WireDefault(false.B)
   val xReqReady = WireDefault(false.B)
@@ -263,6 +267,7 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
     tsm.io.enable := true.B
     tsm.io.s2Enable := s2EnableReg
     tsm.io.s2Satp := s2SatpReg
+    tsm.io.nestedEnable := nestedEnableReg
     tsm.io.flush := io.flush || io.tsFlush
     tsm.io.flushAsid := io.flushAsid || io.tsFlushAsid
     tsm.io.flushAsidVal :=
@@ -344,6 +349,7 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
         ctxReg := io.context
         s2EnableReg := io.s2Enable
         s2SatpReg := io.s2Satp
+        nestedEnableReg := io.nestedEnable
         portReg := selPort
         rr := Mux(selPort === 2.U, 0.U, selPort + 1.U)
         reqCnt := reqCnt + 1.U
@@ -353,7 +359,9 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
     is(sXlateReq) {
       when(reqUnsupported) {
         val rejectCode =
-          Mux(reqAtomic, 9.U, TwoStageMmu.FAULT_S2_CONFIG.U)
+          Mux(reqAtomic, 9.U,
+            Mux(nestedEnableReg, TwoStageMmu.FAULT_NESTED_CONFIG.U,
+              TwoStageMmu.FAULT_S2_CONFIG.U))
         val rejectStage =
           Mux(reqAtomic, 0.U, TwoStageMmu.STAGE_2.U)
         latchFault(rejectCode, rejectStage, 0.U)

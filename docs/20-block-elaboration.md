@@ -810,8 +810,16 @@ scope (see the MMU limitation below).
   check passes with `L2 266 / GpuMcu 237 / CP 416 / ROP 117 / CU 236` ports
   (`GpuMcu` +4 from the device-IOMMU invalidation/ack ports). (The G4.4
   two-stage graphics path deliberately
-  names its two internal MMU instances `StageMmu`, distinct from `MMU`, so the
-  top and `GpuMcu.sv` still share no duplicate module definition.) With
+  names its internal stage-1/stage-2 Sv39 instances `StageMmu` and (G4.4.3
+  nested) `NestedStageMmu`, distinct from `MMU`, so the top and `GpuMcu.sv`
+  still share no duplicate module definition. G4.4.3 adds no block source,
+  block port, or new host window: it extends the top-only `TwoStageMmu` and
+  `GfxMemTranslator` and uses `TS_MMU_CTL` bit1 / capability bit5 / status
+  bit4 inside the existing `0x1d80..0x1def` window. A fresh default block-flow
+  build on this branch reports `L2 275 / GpuMcu 240 / CP 437 / ROP 125 / CU
+  238` ports (all OK), 74 Verilator modules and no duplicate
+  `MMU`/`StageMmu`/`NestedStageMmu` definition; the NestedStageMmu/StageMmu
+  instances live only in the top's `GfxMemTranslator`/`TwoStageMmu` hierarchy.) With
   `useMmu = true` (the SoC build) each
   `CU.sv` would contain another `MMU` and Verilator rejects the duplicate
   module. The block flow is therefore limited to the system model's

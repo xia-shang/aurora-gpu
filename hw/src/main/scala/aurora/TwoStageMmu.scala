@@ -33,16 +33,32 @@ import chisel3.util._
   * bounded 39-bit stage-2 input and is rejected with
   * [[TwoStageMmu.FAULT_S2_RANGE]].
   *
+  * Nested continuation (G4.4.3, `nestedEnable=1`): stage-1 page-table PTE
+  * fetches are guest-physical addresses. Each stage-1 PTE line fetch is first
+  * translated GPA->HPA through the same stage-2 Sv39 unit (reusing its TLB,
+  * PWC, permission and epoch rules), then the line is read at the resulting
+  * HPA on the stage-1 walker master. Stage-1 root/table pointers and leaf
+  * outputs are therefore GPAs; stage-2 page tables remain physical. A nested
+  * request requires stage 2 enabled (otherwise rejected with
+  * [[TwoStageMmu.FAULT_NESTED_CONFIG]]), valid Sv39 stage-2 configuration
+  * (code 10), and every stage-1 PTE fetch GPA inside the bounded 39-bit range
+  * (code 11). Faults translating a stage-1 PTE fetch are attributed to stage 2
+  * and report the faulting PTE GPA. Permissions are checked independently by
+  * each walker; the stage-1 PTE read is a supervisor-mode read on stage 2.
+  *
   * Fault attribution: `TwoStageResp.stage` is 0 on success, 1 for a stage-1
   * fault (including bad stage-1 satp/non-canonical VA), and 2 for a stage-2
   * fault or stage-2 configuration/range rejection. Fault codes 0..8 are the
-  * existing Sv39 detailed codes; 10/11 are the two new explicit rejections.
+  * existing Sv39 detailed codes; 10/11/12 are the explicit two-stage
+  * configuration, GPA-range and nested-configuration rejections.
   */
 object TwoStageMmu {
   /** Unsupported stage-2 configuration (MODE not Sv39 or root outside PA). */
   val FAULT_S2_CONFIG = 10
   /** Stage-1 GPA has bit 39 set (outside the bounded 39-bit stage-2 input). */
   val FAULT_S2_RANGE = 11
+  /** Nested walk requested without an enabled stage 2 (unsupported config). */
+  val FAULT_NESTED_CONFIG = 12
 
   val STAGE_NONE = 0
   val STAGE_1 = 1
@@ -53,6 +69,7 @@ object TwoStageMmu {
   val CAP_GRAPHICS_PATH = 0x004
   val CAP_FAULT_STAGE = 0x008
   val CAP_HOST_FLUSH = 0x010
+  val CAP_NESTED = 0x020
   val CAP_ASID_BITS = 9
   val CAP_VERSION = 1
   val CAP_MAX_S2_VA_BITS = 39
@@ -60,7 +77,7 @@ object TwoStageMmu {
   /** Host capability word for `TS_MMU_CAP`. */
   val CAP_VALUE: BigInt =
     (CAP_PRESENT | CAP_SV39XSV39 | CAP_GRAPHICS_PATH | CAP_FAULT_STAGE |
-      CAP_HOST_FLUSH) |
+      CAP_HOST_FLUSH | CAP_NESTED) |
       (CAP_ASID_BITS.toLong << 8) |
       (CAP_VERSION.toLong << 12) |
       (CAP_MAX_S2_VA_BITS.toLong << 16)
@@ -70,6 +87,13 @@ object TwoStageMmu {
   * the GpuMcu block do not both emit a module called `MMU`. */
 class StageMmu(c: AuroraConfig) extends MMU(c) {
   override def desiredName = "StageMmu"
+}
+
+/** Nested-capable stage-1 Sv39 unit (G4.4.3): identical to [[StageMmu]] when
+  * `io.nestedMode=0`; when set, PTE line fetches leave on `io.pteReq` as GPAs
+  * and the translated line returns on `io.pteResp`. */
+class NestedStageMmu(c: AuroraConfig) extends MMU(c, nestedCapable = true) {
+  override def desiredName = "NestedStageMmu"
 }
 
 /** Response from the bounded two-stage translator. `gpa` is the stage-1
@@ -133,6 +157,8 @@ class TwoStageMmu(c: AuroraConfig) extends Module {
     val enable = Input(Bool())
     val s2Enable = Input(Bool())
     val s2Satp = Input(UInt(64.W))
+    /** Nested G4.4.3 stage-1 PTE GPA->HPA walk (requires s2Enable). */
+    val nestedEnable = Input(Bool())
     val flush = Input(Bool())
     val flushAsid = Input(Bool())
     val flushAsidVal = Input(UInt(ASID_BITS.W))
@@ -144,8 +170,21 @@ class TwoStageMmu(c: AuroraConfig) extends Module {
     val stats = Output(new TwoStageMmuStats)
   })
 
+  // -------------------------------------------------------------- FSM state
+  val sIdle :: sS1Wait :: sPteS2Issue :: sPteS2Wait :: sPteMemIssue :: sPteMemWait :: sS2Issue :: sS2Wait :: sResp :: Nil = Enum(9)
+  val state = RegInit(sIdle)
+  val reqReg = Reg(new MmuReq)
+  val gpaReg = RegInit(0.U(PA_BITS.W))
+  val respReg = RegInit(0.U.asTypeOf(new TwoStageResp))
+  val reqNested = RegInit(false.B)
+  val s2SatpReq = RegInit(0.U(64.W))
+  val pteLineGpa = RegInit(0.U(PA_BITS.W))
+  val pteAddrGpa = RegInit(0.U(PA_BITS.W))
+  val pteHpaLine = RegInit(0.U(PA_BITS.W))
+  val abortS1 = WireDefault(false.B)
+
   // ------------------------------------------------------ stage-1 and stage-2
-  val s1 = Module(new StageMmu(c))
+  val s1 = Module(new NestedStageMmu(c))
   val s2 = Module(new StageMmu(c))
 
   s1.io.satp := io.satp
@@ -155,11 +194,18 @@ class TwoStageMmu(c: AuroraConfig) extends Module {
   s1.io.flushAsidVal := io.flushAsidVal
   s1.io.sum := io.sum
   s1.io.mxr := io.mxr
+  s1.io.nestedMode.get := io.nestedEnable
+  s1.io.pteResp.get.valid := false.B
+  s1.io.pteResp.get.bits := 0.U.asTypeOf(new MmuPteResp)
+  s1.io.abort.get := abortS1
+  s1.io.pteReq.get.ready := false.B
 
   // Stage 2 is always enabled when invoked; unsupported configs are rejected
   // by the wrapper before a walk starts. It performs supervisor device data
   // accesses with SUM=1/MXR=0, matching the graphics/device translation path.
-  s2.io.satp := io.s2Satp
+  // `s2SatpReq` is latched at top-level request acceptance so a multi-step
+  // nested walk always uses one coherent stage-2 root.
+  s2.io.satp := s2SatpReq
   s2.io.enable := true.B
   s2.io.flush := io.flush || io.s2Flush
   s2.io.flushAsid := io.flushAsid
@@ -167,22 +213,51 @@ class TwoStageMmu(c: AuroraConfig) extends Module {
   s2.io.sum := true.B
   s2.io.mxr := false.B
 
-  // Stage-1 walker master is always live; stage 2 only when a request is in
-  // its stage-2 issue/wait states.
-  io.memS1 <> s1.io.mem
+  // Stage-1 PTE memory master. Non-nested requests keep the direct
+  // combinational hookup to `s1.io.mem`; nested PTE line fetches reuse the
+  // same `memS1` master at the translated HPA.
+  val pteMemReq = Wire(new AuroraMemReq(c))
+  pteMemReq.write := false.B
+  pteMemReq.addr := pteHpaLine
+  pteMemReq.data := 0.U
+  pteMemReq.strb := 0.U
+  pteMemReq.id := 0.U
+  pteMemReq.atomic := false.B
+  pteMemReq.atomicOp := 0.U
+  pteMemReq.atomicSize := 0.U
+  pteMemReq.atomicData := 0.U
+  pteMemReq.atomicCmp := 0.U
+  pteMemReq.atomicSigned := false.B
+  pteMemReq.sectorMask := MemSector.full(c)
+  pteMemReq.cachePolicy := 0.U
+
+  val pteMemActive = (state === sPteMemIssue) || (state === sPteMemWait)
+  io.memS1.req.valid :=
+    Mux(pteMemActive, state === sPteMemIssue, s1.io.mem.req.valid)
+  io.memS1.req.bits := Mux(pteMemActive, pteMemReq, s1.io.mem.req.bits)
+  s1.io.mem.req.ready := !pteMemActive && io.memS1.req.ready
+  s1.io.mem.resp.valid := !pteMemActive && io.memS1.resp.valid
+  s1.io.mem.resp.bits := io.memS1.resp.bits
+  io.memS1.resp.ready :=
+    Mux(pteMemActive, state === sPteMemWait, s1.io.mem.resp.ready)
   io.memS2 <> s2.io.mem
 
-  // -------------------------------------------------------------- FSM state
-  val sIdle :: sS1Wait :: sS2Issue :: sS2Wait :: sResp :: Nil = Enum(5)
-  val state = RegInit(sIdle)
-  val reqReg = Reg(new MmuReq)
-  val gpaReg = RegInit(0.U(PA_BITS.W))
-  val respReg = RegInit(0.U.asTypeOf(new TwoStageResp))
+  // Stage-2 inputs. Stage-1 table pointers and leaves are guest-physical
+  // 40-bit values; bit 39 is rejected loudly before translation and the lower
+  // 39-bit value is sign-extended into the canonical Sv39 container (matching
+  // an unsigned 39-bit VA in Sv39).
+  def s2Vaddr(gpa: UInt): UInt =
+    Cat(Fill(25, gpa(38)), gpa(38, 0))
 
   val s2Mode = io.s2Satp(63, 60)
   val s2ConfigOk = (s2Mode === 8.U) && !io.s2Satp(43, 28).orR
-  val precheckFail = io.enable && io.s2Enable && !s2ConfigOk
-  val directMode = (state === sIdle) && (!io.enable || !io.s2Enable)
+  val nestedWithoutS2 = io.enable && io.nestedEnable && !io.s2Enable
+  val badS2Config = io.enable && io.s2Enable && !s2ConfigOk
+  val precheckFail = nestedWithoutS2 || badS2Config
+  val precheckCode =
+    Mux(nestedWithoutS2, FAULT_NESTED_CONFIG.U, FAULT_S2_CONFIG.U)
+  val directMode = (state === sIdle) &&
+    (!io.enable || (!io.s2Enable && !io.nestedEnable))
 
   // --------------------------------------------------- stage-1 direct path
   // With stage 2 disabled (or translation bypassed) the wrapper is a purely
@@ -205,12 +280,15 @@ class TwoStageMmu(c: AuroraConfig) extends Module {
   io.resp.bits := Mux(directMode, directResp, respReg)
 
   // ------------------------------------------------------- stage-2 channel
-  s2.io.req.valid := (state === sS2Issue)
-  s2.io.req.bits.vaddr := Cat(0.U(24.W), gpaReg)
-  s2.io.req.bits.write := reqReg.write
-  s2.io.req.bits.exec := reqReg.exec
+  val pteS2Req = state === sPteS2Issue
+  val dataS2Req = state === sS2Issue
+  s2.io.req.valid := pteS2Req || dataS2Req
+  s2.io.req.bits.vaddr :=
+    Mux(pteS2Req, s2Vaddr(pteLineGpa), s2Vaddr(gpaReg))
+  s2.io.req.bits.write := Mux(pteS2Req, false.B, reqReg.write)
+  s2.io.req.bits.exec := Mux(pteS2Req, false.B, reqReg.exec)
   s2.io.req.bits.user := false.B
-  s2.io.resp.ready := state === sS2Wait
+  s2.io.resp.ready := (state === sPteS2Wait) || (state === sS2Wait)
 
   // ------------------------------------------------------------- evidence
   val reqCnt = RegInit(0.U(32.W))
@@ -222,8 +300,8 @@ class TwoStageMmu(c: AuroraConfig) extends Module {
   val flushCnt = RegInit(0.U(32.W))
   val flushAsidCnt = RegInit(0.U(32.W))
 
-  when(s1.io.mem.req.fire) { walkLinesCnt := walkLinesCnt + 1.U }
-  when(s2.io.mem.req.fire) { walkLinesCnt := walkLinesCnt + 1.U }
+  when(io.memS1.req.fire) { walkLinesCnt := walkLinesCnt + 1.U }
+  when(io.memS2.req.fire) { walkLinesCnt := walkLinesCnt + 1.U }
   when(io.flush) { flushCnt := flushCnt + 1.U }
   when(io.flushAsid && !io.flush) { flushAsidCnt := flushAsidCnt + 1.U }
 
@@ -256,16 +334,21 @@ class TwoStageMmu(c: AuroraConfig) extends Module {
   when(state === sIdle && io.req.fire) {
     when(io.enable) { reqCnt := reqCnt + 1.U }
     reqReg := io.req.bits
-    when(io.enable && io.s2Enable) {
+    reqNested := io.nestedEnable
+    s2SatpReq := io.s2Satp
+    when(io.enable && (io.s2Enable || io.nestedEnable)) {
       gpaReg := 0.U
+      pteLineGpa := 0.U
+      pteAddrGpa := 0.U
+      pteHpaLine := 0.U
       when(precheckFail) {
         rejectCnt := rejectCnt + 1.U
         respReg.paddr := 0.U
         respReg.gpa := 0.U
         respReg.fault := true.B
-        respReg.faultCode := FAULT_S2_CONFIG.U
+        respReg.faultCode := precheckCode
         respReg.stage := STAGE_2.U
-        latchFault(FAULT_S2_CONFIG.U, STAGE_2.U, io.req.bits.vaddr, 0.U,
+        latchFault(precheckCode, STAGE_2.U, io.req.bits.vaddr, 0.U,
           io.req.bits.write, io.req.bits.exec)
         state := sResp
       }.otherwise {
@@ -282,33 +365,97 @@ class TwoStageMmu(c: AuroraConfig) extends Module {
       s1.io.resp.bits.paddr, reqReg.write, reqReg.exec)
   }
 
-  when(state === sS1Wait && s1.io.resp.valid) {
-    when(s1.io.resp.bits.fault) {
-      stage1FaultCnt := stage1FaultCnt + 1.U
-      respReg.paddr := 0.U
-      respReg.gpa := 0.U
-      respReg.fault := true.B
-      respReg.faultCode := s1.io.resp.bits.faultCode
-      respReg.stage := STAGE_1.U
-      latchFault(s1.io.resp.bits.faultCode, STAGE_1.U, reqReg.vaddr, 0.U,
-        reqReg.write, reqReg.exec)
-      state := sResp
-    }.otherwise {
-      gpaReg := s1.io.resp.bits.paddr
-      when(s1.io.resp.bits.paddr(PA_BITS - 1)) {
-        // GPA bit 39 set: outside the bounded 39-bit Sv39 stage-2 input.
+  // Nested stage-1 PTE fetch service. While stage 1 walks with nested mode it
+  // emits one PTE line GPA request at a time; each is translated through the
+  // stage-2 unit (with stage-2 permissions/TLB/PWC/epoch semantics) and the
+  // translated HPA line is read on the stage-1 master.
+  when(state === sS1Wait) {
+    when(reqNested && s1.io.pteReq.get.valid) {
+      when(s1.io.pteReq.get.bits.lineAddr(PA_BITS - 1)) {
+        // Guest-physical stage-1 PTE fetch address outside the bounded 39-bit
+        // stage-2 input: reject loudly with the faulting PTE GPA.
         rejectCnt := rejectCnt + 1.U
         respReg.paddr := 0.U
-        respReg.gpa := s1.io.resp.bits.paddr
+        respReg.gpa := s1.io.pteReq.get.bits.pteAddr
         respReg.fault := true.B
         respReg.faultCode := FAULT_S2_RANGE.U
         respReg.stage := STAGE_2.U
         latchFault(FAULT_S2_RANGE.U, STAGE_2.U, reqReg.vaddr,
-          s1.io.resp.bits.paddr, reqReg.write, reqReg.exec)
+          s1.io.pteReq.get.bits.pteAddr, reqReg.write, reqReg.exec)
+        abortS1 := true.B
         state := sResp
       }.otherwise {
-        state := sS2Issue
+        s1.io.pteReq.get.ready := true.B
+        when(s1.io.pteReq.get.fire) {
+          pteLineGpa := s1.io.pteReq.get.bits.lineAddr
+          pteAddrGpa := s1.io.pteReq.get.bits.pteAddr
+          state := sPteS2Issue
+        }
       }
+    }.elsewhen(s1.io.resp.valid) {
+      when(s1.io.resp.bits.fault) {
+        stage1FaultCnt := stage1FaultCnt + 1.U
+        respReg.paddr := 0.U
+        respReg.gpa := 0.U
+        respReg.fault := true.B
+        respReg.faultCode := s1.io.resp.bits.faultCode
+        respReg.stage := STAGE_1.U
+        latchFault(s1.io.resp.bits.faultCode, STAGE_1.U, reqReg.vaddr, 0.U,
+          reqReg.write, reqReg.exec)
+        state := sResp
+      }.otherwise {
+        gpaReg := s1.io.resp.bits.paddr
+        when(s1.io.resp.bits.paddr(PA_BITS - 1)) {
+          // GPA bit 39 set: outside the bounded 39-bit Sv39 stage-2 input.
+          rejectCnt := rejectCnt + 1.U
+          respReg.paddr := 0.U
+          respReg.gpa := s1.io.resp.bits.paddr
+          respReg.fault := true.B
+          respReg.faultCode := FAULT_S2_RANGE.U
+          respReg.stage := STAGE_2.U
+          latchFault(FAULT_S2_RANGE.U, STAGE_2.U, reqReg.vaddr,
+            s1.io.resp.bits.paddr, reqReg.write, reqReg.exec)
+          state := sResp
+        }.otherwise {
+          state := sS2Issue
+        }
+      }
+    }
+  }
+
+  when(state === sPteS2Issue && s2.io.req.fire) {
+    state := sPteS2Wait
+  }
+
+  when(state === sPteS2Wait && s2.io.resp.valid) {
+    when(s2.io.resp.bits.fault) {
+      stage2FaultCnt := stage2FaultCnt + 1.U
+      respReg.paddr := 0.U
+      respReg.gpa := pteAddrGpa
+      respReg.fault := true.B
+      respReg.faultCode := s2.io.resp.bits.faultCode
+      respReg.stage := STAGE_2.U
+      latchFault(s2.io.resp.bits.faultCode, STAGE_2.U, reqReg.vaddr,
+        pteAddrGpa, reqReg.write, reqReg.exec)
+      abortS1 := true.B
+      state := sResp
+    }.otherwise {
+      pteHpaLine := s2.io.resp.bits.paddr
+      state := sPteMemIssue
+    }
+  }
+
+  when(state === sPteMemIssue && io.memS1.req.fire) {
+    state := sPteMemWait
+  }
+
+  when(state === sPteMemWait && io.memS1.resp.valid) {
+    s1.io.pteResp.get.valid := true.B
+    s1.io.pteResp.get.bits.data := io.memS1.resp.bits.data
+    s1.io.pteResp.get.bits.fault := false.B
+    s1.io.pteResp.get.bits.faultCode := FAULT_NONE.U
+    when(s1.io.pteResp.get.ready) {
+      state := sS1Wait
     }
   }
 

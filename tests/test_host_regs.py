@@ -894,7 +894,7 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["TS_MMU_FAULT_CLEAR"], 0x1DE4)
         self.assertEqual(self.regs["TS_MMU_FLUSH_ASID_COUNT"], 0x1DEC)
         self.assertEqual(self.regs["TS_MMU_END"], 0x1DF0)
-        self.assertEqual(self.regs["TS_MMU_CAP_VALUE"], 0x27191F)
+        self.assertEqual(self.regs["TS_MMU_CAP_VALUE"], 0x27193F)
         blocks = [
             ("sector fill", self.window("SECTOR_BASE", "SECTOR_END")),
             ("COPY/FILL", self.window("COPY_BASE", "COPY_END")),

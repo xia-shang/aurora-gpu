@@ -49,17 +49,23 @@ a zero-latency combinational physical pass-through and the reset default.
 launch (two 32-lane warps) that translates fetch and data on both warps and
 writes 64 verified results, plus a sustained 128-round both-valid
 `MmuArbiterSpec` run that checks the owner alternates with no starvation.
-**G4.4 bounded two-stage slice (this increment):** the graphics memory path
-(`GfxMemTranslator`, per-engine builds) now has an opt-in two-stage Sv39
+**G4.4 bounded two-stage slice:** the graphics memory path
+(`GfxMemTranslator`, per-engine builds) has an opt-in two-stage Sv39
 translator (`TwoStageMmu.scala`): stage 1 maps VA->GPA through the active
 graphics `satp` and stage 2 maps GPA->HPA through a second Sv39 root, with a
 separate stage-2 walker master and per-stage TLB/PWC/walk counters and fault
-attribution (`stage=1`/`stage=2`, codes 10/11 for unsupported stage-2
-configuration/GPA range). Stage 2 is disabled at reset (`TS_MMU_CTL=0`) and the
-default single-stage path is a combinational pass-through with unchanged cycle
-contracts. The contract, host window `0x1d80..0x1def` and honest limits
-(stage-1 table addresses remain physical, no nested PTE GPA walk, no ATS/PRI)
-are in §9.
+attribution (`stage=1`/`stage=2`, codes 10/11/12 for unsupported stage-2
+configuration/GPA range/nested config). Stage 2 is disabled at reset
+(`TS_MMU_CTL=0`) and the default single-stage path is a combinational
+pass-through with unchanged cycle contracts. **G4.4.3 nested continuation:**
+`TS_MMU_CTL` bit1 opts into nested stage-1 PTE GPA->HPA fetch translation:
+each stage-1 PTE line fetch is translated through the stage-2 Sv39 unit
+(reusing stage-2 TLB/PWC, permission checks, flush/epoch behavior and walker
+master) before the line is read at the resulting HPA; stage-1 table pointers
+and leaf GPAs remain 40-bit guest-physical values and stage-2 page tables stay
+physical. The contract, host window `0x1d80..0x1def` and honest limits (no
+nested PTE result permission intersection, no ATS/PRI, no two-stage on
+CP/CU/MCU) are in §9.
 
 Every
 `ComputeUnit` instantiates one `MMU` in its own clock domain when
@@ -1288,17 +1294,20 @@ and the `GFX_VM_*` record).
 
 ## 9. Bounded two-stage translation (G4.4 slice)
 
-Status: **RTL/model/host verified on the graphics memory path.** The bounded
-increment adds `TwoStageMmu` (`hw/src/main/scala/aurora/TwoStageMmu.scala`)
-and wires it into `GfxMemTranslator` for the per-engine (`sharedMmu=false`)
+Status: **RTL/model/host verified on the graphics memory path, including the
+opt-in G4.4.3 nested stage-1 PTE GPA->HPA walk.** `TwoStageMmu`
+(`hw/src/main/scala/aurora/TwoStageMmu.scala`) is wired into
+`GfxMemTranslator` for the per-engine (`sharedMmu=false`)
 rasterizer/ROP/primitive-assembler line ports. The existing single-stage
 graphics translation path (`TS_MMU_CTL=0`, the reset default) remains a
 combinational pass-through through stage 1 only: zero extra latency, zero
 stage-2 memory requests, zero stage-2 counters and identical `gfx_vm` cycle
-behaviour. Full ATS/PRI, remote/device-TLB invalidation (bounded protocol in
-§10), nested stage-1 PTE
-GPA walks and two-stage on the CP/CU/MCU paths remain open and are listed at
-the end of this section.
+behaviour. With `TS_MMU_CTL` bit0 only, stage-1 PTE fetches remain physical
+(the original bounded two-stage contract). With bit1 also set (and bit0
+required), stage-1 PTE line fetches are guest-physical addresses translated
+through stage 2 before the PTE line read. Full ATS/PRI,
+remote/device-TLB invalidation (bounded protocol in §10) and two-stage on the
+CP/CU/MCU paths remain open and are listed at the end of this section.
 
 ### 9.1 Module/request contract
 
@@ -1349,8 +1358,10 @@ the same implementation as §1–§2. The wrapper adds only:
 - **Fault attribution.** `TwoStageResp.stage` is 0 on success, 1 for a
   stage-1 fault and 2 for a stage-2 fault or stage-2 configuration/range
   rejection. `TwoStageResp.gpa` is the intermediate GPA (valid on stage-2
-  faults/rejections). Codes 0..8 are the existing detailed codes; 10 is
-  `FAULT_S2_CONFIG` and 11 is `FAULT_S2_RANGE`.
+  faults/rejections); for a nested stage-1 PTE-fetch fault it is the faulting
+  guest-physical PTE byte address. Codes 0..8 are the existing detailed codes;
+  10 is `FAULT_S2_CONFIG`, 11 is `FAULT_S2_RANGE`, and 12 is
+  `FAULT_NESTED_CONFIG` (nested requested without stage 2 enabled).
 - **Flush/epoch.** `flush` clears both stage TLB/PWC arrays (including
   globals), `flushAsid` clears both stages' non-global entries for the ASID,
   and `s2Flush` clears stage 2 only while stage-1 entries survive. Each stage
@@ -1361,6 +1372,51 @@ the same implementation as §1–§2. The wrapper adds only:
   walks, total walk line reads (`memS1`+`memS2`), completed two-stage
   `translations`, `stage1Faults`, `stage2Faults`, configuration/range
   `rejects`, `flushCount`, `flushAsidCount` and the sticky `lastFault` bundle.
+
+### 9.1a Nested stage-1 PTE GPA->HPA continuation (G4.4.3)
+
+`nestedEnable` (host `TS_MMU_CTL` bit1, latched per graphics request in
+`GfxMemTranslator`) extends the wrapper with a bounded nested walk:
+
+- **Address model.** Stage-1 `satp` root, non-leaf table pointers and leaves
+  are 40-bit guest-physical addresses. Stage-2 page tables remain physical
+  memory reached on `memS2`. Bit 39 of any stage-1 PTE fetch or leaf GPA is
+  outside the bounded 39-bit Sv39 stage-2 input and is rejected with code 11
+  (`stage=2`, `TS_MMU_REJECTS++`) before a memory request; lower 39-bit GPAs
+  are sign-extended to their canonical Sv39 container (matching an unsigned
+  39-bit VA).
+- **PTE fetch translation.** `NestedStageMmu` is the same Sv39 `MMU` core with
+  a nested PTE interface. On a stage-1 TLB miss and PWC miss, the walker emits
+  the 64-byte PTE line GPA on `pteReq` instead of issuing a physical memory
+  request. `TwoStageMmu` translates that line GPA through the stage-2 unit as
+  a supervisor read (`user=0`, `sum=1`, `mxr=0`, `write=0`, `exec=0`), so
+  stage-2 R/A/permission checks apply, then reads the translated HPA line on
+  `memS1` and returns it on `pteResp`. The stage-1 walker then applies the
+  exact same Sv39 PTE/leaf checks as the ordinary `MMU` (V/R/W/X/U/G/A/D,
+  superpage alignment, reserved encodings). `write`/`exec` of the top-level
+  request are not propagated to PTE-fetch reads (a stage-2 `D=0` table leaf is
+  valid for nested writes).
+- **Caching and flush.** Stage-1 TLB/PWC cache the stage-1 VA->GPA result and
+  PTE contents keyed by stage-1 ASID and GPA PTE address; the shared stage-2
+  TLB/PWC cache stage-2 translations of both data GPAs and stage-1 table-page
+  GPAs. Stage-2 TLB hits/walks and `memS2` beats are included in the existing
+  stage-2/walk-line counters; `TS_MMU_TRANSLATIONS` counts only completed
+  top-level VA->GPA->HPA requests. `TS_MMU_FLUSH`/`TS_MMU_FLUSH_ASID` reach
+  both stages; an in-flight pre-flush walk still returns its response but its
+  stage-1 and stage-2 epoch mismatch prevents stale TLB/PWC refills. Stage-2
+  data-leaf remap is visible with `s2Flush` while the stage-1 TLB survives;
+  changing the stage-2 mapping of a stage-1 page-table GPA requires a
+  both-stage flush (or matching ASID flush) and reloads the PTE through the new
+  HPA.
+- **Fault attribution.** Stage-1 PTE/leaf faults remain `stage=1` with codes
+  0..8 and `gpa=0`. A stage-2 translation fault while fetching a stage-1 PTE
+  line aborts the stage-1 walk, increments `stage2Faults`, and reports
+  `stage=2`, the stage-2 detailed code, and the faulting PTE GPA in
+  `resp.gpa`/`lastFault.gpa`. Stage-2 data-leaf faults remain `stage=2` with
+  the intermediate data GPA. Nested mode with `s2Enable=0` is rejected loudly
+  with code 12 (`stage=2`) and no memory request; bad stage-2 MODE/root
+  remains code 10. `sharedMmu=true` builds reject nested graphics requests
+  with code 12 (capability bit5 reads 0 there).
 
 ### 9.2 Graphics integration and host window (`0x1d80..0x1def`)
 
@@ -1375,13 +1431,13 @@ the free gap after `SECTOR_END` and before the COPY/FILL window:
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
-| `0x1d80` | `TS_MMU_CAP` | RO | capability/feature word: bit0 present, bit1 Sv39xSv39, bit2 graphics path, bit3 fault-stage, bit4 host flush, `[11:8]` ASID bits=9, `[15:12]` version=1, `[23:16]` max stage-2 VA bits=39 (`0x0027_191f`) |
-| `0x1d84` | `TS_MMU_CTL` | RW | bit0: enable stage 2 |
+| `0x1d80` | `TS_MMU_CAP` | RO | capability/feature word: bit0 present, bit1 Sv39xSv39, bit2 graphics path, bit3 fault-stage, bit4 host flush, bit5 nested stage-1 PTE GPA->HPA walk, `[11:8]` ASID bits=9, `[15:12]` version=1, `[23:16]` max stage-2 VA bits=39 (`0x0027_193f`) |
+| `0x1d84` | `TS_MMU_CTL` | RW | bit0: enable stage 2; bit1: nested stage-1 PTE GPA->HPA walk (requires bit0) |
 | `0x1d88` | `TS_MMU_S2_SATP_LO` | RW | stage-2 `satp[31:0]` |
 | `0x1d8c` | `TS_MMU_S2_SATP_HI` | RW | stage-2 `satp[63:32]` (MODE `[31:28]`, ASID `[27:12]`) |
 | `0x1d90` | `TS_MMU_FLUSH` | W1P | bit0: flush both stage TLBs/PWCs |
 | `0x1d94` | `TS_MMU_FLUSH_ASID` | W | flush non-global entries of `wdata[8:0]` in both stages |
-| `0x1d98` | `TS_MMU_STATUS` | RO | bit0 stage-2 enabled, bit1 stage-2 config valid (Sv39 + root in range), bit2 busy, bit3 path available |
+| `0x1d98` | `TS_MMU_STATUS` | RO | bit0 stage-2 enabled, bit1 stage-2 config valid (Sv39 + root in range), bit2 busy, bit3 path available, bit4 nested walk active |
 | `0x1d9c` | `TS_MMU_REQUESTS` | RO | accepted graphics translation requests |
 | `0x1da0` | `TS_MMU_STAGE1_TLB_HITS` | RO | stage-1 TLB hits |
 | `0x1da4` | `TS_MMU_STAGE1_TLB_MISSES` | RO | stage-1 TLB misses |
@@ -1393,12 +1449,12 @@ the free gap after `SECTOR_END` and before the COPY/FILL window:
 | `0x1dbc` | `TS_MMU_TRANSLATIONS` | RO | completed VA->GPA->HPA translations |
 | `0x1dc0` | `TS_MMU_STAGE1_FAULTS` | RO | faults attributed to stage 1 |
 | `0x1dc4` | `TS_MMU_STAGE2_FAULTS` | RO | faults attributed to stage 2 (walker faults) |
-| `0x1dc8` | `TS_MMU_REJECTS` | RO | stage-2 config/range loud rejections (codes 10/11) |
+| `0x1dc8` | `TS_MMU_REJECTS` | RO | stage-2 config/range/nested-config loud rejections (codes 10/11/12) |
 | `0x1dcc` | `TS_MMU_LAST_FAULT_INFO` | RO | bit8 valid, `[7:0]` detailed code, bit9 write, bit10 exec (0 on graphics data path), `[12:11]` stage (0 request reject, 1 stage 1, 2 stage 2) |
 | `0x1dd0` | `TS_MMU_LAST_FAULT_VA_LO` | RO | faulting VA `[31:0]` |
 | `0x1dd4` | `TS_MMU_LAST_FAULT_VA_HI` | RO | faulting VA `[63:32]` |
 | `0x1dd8` | `TS_MMU_LAST_FAULT_GPA_LO` | RO | intermediate GPA `[31:0]` |
-| `0x1ddc` | `TS_MMU_LAST_FAULT_GPA_HI` | RO | GPA `[39:32]` zero-extended |
+| `0x1ddc` | `TS_MMU_LAST_FAULT_GPA_HI` | RO | GPA `[39:32]` zero-extended (faulting PTE GPA for nested PTE-fetch faults) |
 | `0x1de0` | `TS_MMU_LAST_FAULT_TAGS` | RO | `[8:0]` ASID, `[16:9]` VMID, `[21:17]` context, `[23:22]` engine, `[25:24]` stage |
 | `0x1de4` | `TS_MMU_FAULT_CLEAR` | W1P | bit0: clear sticky fault valid (graphics `GFX_VM_*` valid too; post-mortem retained) |
 | `0x1de8` | `TS_MMU_FLUSH_COUNT` | RO | flush-all pulses applied to both stages |
@@ -1407,8 +1463,9 @@ the free gap after `SECTOR_END` and before the COPY/FILL window:
 The window is disjoint from every earlier block and checked by
 `tests/test_host_regs.py`; `sim/main.cpp` constants mirror `HostRegs`. The
 per-engine `sharedMmu=true` build has no private `TwoStageMmu`; its capability
-reads 0 and an enabled `TS_MMU_CTL` request is rejected loudly by the graphics
-translator with code 10 rather than silently bypassing stage 2.
+reads 0 and an enabled `TS_MMU_CTL` stage-2/nested request is rejected loudly
+by the graphics translator with code 10/12 rather than silently bypassing
+stage 2.
 
 ### 9.3 Honest limits / remaining G4.4-G4.5 gaps
 
@@ -1419,42 +1476,70 @@ both-stage/asid/stage-2-only flush with epoch protection, host
 capability/control/fault/counter window, and default single-stage pass-through
 with unchanged existing `gfx_vm` cycle behaviour.
 
-Not claimed: stage-1 page-table addresses themselves are physical (the stage-1
-walker's PTE fetches are not GPA-translated through stage 2); stage-1 and
-stage-2 permissions are checked independently rather than intersected into a
-nested PTE result; there is no stage-2 superpage/GPA-walk cache separation from
-the per-stage TLB/PWC; no two-stage on CP-VM/CU/MCU paths; no
-device-TLB invalidation/timeout protocol in this two-stage slice (bounded
-protocol in §10); no 48-bit VA; no independent async
-DMA/copy-engine/scanout translation; no hardware A/D update.
+Not claimed: stage-1 and stage-2 permissions are checked independently by each
+walker rather than intersected into a nested PTE result; there is no separate
+stage-2 PTE-walk cache beyond the per-stage TLB/PWC; the nested walk is
+single-outstanding and serializes stage-1 PTE fetches with the primary data
+translation; there is no two-stage on CP-VM/CU/MCU paths; no ATS/PRI; no
+48-bit VA; no independent async DMA/copy-engine/scanout translation; no
+hardware A/D update. (Nested stage-1 PTE GPA->HPA translation is implemented
+and opt-in via `TS_MMU_CTL` bit1 as of G4.4.3.)
 
 ### 9.4 Verification
 
-- `python3 tests/two_stage/run_two_stage.py` PASS: 22 requests / 371 cycles;
-  stage-1 hit=5 miss=14 walk=14, stage-2 hit=2 miss=10 walk=10, lines=43,
-  translations=9, stage-1 faults=4, stage-2 faults=3, rejects=4, flush=7,
-  flushAsid=1. Covers disabled pass-through, VA->GPA->HPA, per-stage TLB/PWC
-  reuse, stage-1/stage-2 invalid/permission/A-D faults, GPA range code 11,
-  stage-2 MODE/root/bare config code 10 with zero memory requests, sticky
-  fault clear/recovery, and flush-all/asid/stage-2-only remap.
+- `python3 tests/two_stage/run_two_stage.py` PASS: 47 requests / 1,386 cycles;
+  stage-1 hit=7 miss=33 walk=33, stage-2 hit=9 miss=61 walk=61, lines=163
+  (`s1lines=64`, `s2lines=99`), translations=20, stage-1 faults=7, stage-2
+  faults=9, rejects=9, flush=19, flushAsid=2. Covers the original disabled
+  pass-through, VA->GPA->HPA, per-stage TLB/PWC reuse, stage-1/stage-2
+  invalid/permission/A-D faults, GPA range code 11, stage-2 MODE/root/bare
+  config code 10 with zero memory requests, sticky fault clear/recovery and
+  flush-all/asid/stage-2-only remap, plus G4.4.3 nested stage-1 PTE GPA->HPA
+  beats (memS1 reads translated HPAs 0x20000/0x21000/0x22000, never GPU GPAs),
+  stage-2 PTE-fetch walk/TLB reuse (4 walks on first nested request, stage-2
+  TLB hit for the cached L0 table page), stage-1 PWC root/L1 reuse with one
+  translated L0 line beat, nested write fetching PTEs as reads through
+  stage-2 `R/A`-only (W=0,D=0) table leaves, stage-2 PTE-fetch fault
+  attribution (invalid code 2, X-only permission code 3, A=0 code 7, all with
+  the faulting PTE GPA in evidence) and PTE-fetch GPA bit-39 code 11, nested
+  data stage-1/stage-2 faults, alternate-HPA stage-1 L0 table remap + full
+  flush/reload, s2-only data remap with stage-1 TLB survival, flush-by-ASID
+  reload, in-flight flush epoch suppression of stale refill, and the nested
+  negative matrix (nested-without-stage-2 code 12, bad MODE/root/bare code 10,
+  `enable=0` bypass) with zero memory requests.
 - `PYTHONPATH=sw:tests python3 -m unittest tests.test_two_stage_mmu_model`
-  10 tests pass, including seeded random per-stage translation/fault pairs.
+  19 tests pass: original per-stage/random pairs plus nested stage-1 PTE
+  GPA->HPA reference checks (table-page remap, PTE-read write semantics,
+  stage-1/stage-2 PTE/data fault attribution, code 12/10 config rejects, high
+  39-bit GPA canonical sign extension).
 - `python3 tests/run_two_stage_sim.py --sim build/obj_dir/aurora_sim` PASS on
-  the fresh default build: capability/reset values, physical raw graphics
-  baseline, stage-1 VA->GPA plus stage-2 GPA->HPA raw A/O output byte-exact vs
-  baseline, stage-2 colour-page remap + `TS_MMU_FLUSH`, counters/walk lines and
-  host status config-valid transitions; a real CP->DrawEngine->rasterizer/ROP
+  the fresh default build (159.77 s wall direct / CTest `two_stage_rtl`
+  166.65 s): capability/reset values, physical raw graphics baseline, stage-1
+  VA->GPA plus stage-2 GPA->HPA raw A/O output byte-exact vs baseline,
+  stage-2 colour-page remap + `TS_MMU_FLUSH`, counters/walk lines and host
+  status config-valid transitions; a real CP->DrawEngine->rasterizer/ROP
   DRAW through both stages; and a stage-2 vertex-leaf fault (code 2, stage 2,
   exact VA/GPA/tags/engine/context in `TS_MMU_LAST_FAULT_*`, CP fault `0x5c`,
   no colour mutation) followed by leaf repair+flush+clear and a recovered
-  DRAW matching the healthy run (2m24.6 s wall; raw phase counters
+  DRAW matching the healthy run (original raw phase counters
   req=82/s1 hit=72 miss=10 walk=10/s2 hit=72 miss=10 walk=10/lines=28/
   trans=82, fault info `0x1102`, VA `0x40002000`, GPA `0x42000`, tags
-  `0x02022203`; full build in docs/06).
-- Existing `tests/gfx_vm/run_gfx_vm.py` PASS unchanged
-  (`cycles=185 requests=9 hits=1 misses=6 walks=6 lines=16 faults=3
-  flushAsid=4 flushAll=3 walkerLines=16`); default smoke/G3/L1/L1I/L2 contracts
-  are rechecked on the fresh build (see docs/06).
+  `0x02022203`). The added G4.4.3 nested phase builds fresh stage-1 tables at
+  HPAs `0x90000..0x93000` addressed by GPAs `0x60000..0x63000` through a fresh
+  stage-2 tree (`N_S2_ROOT=0x94000`), proves nested raw A/O outputs byte-exact
+  vs the physical baseline, remaps the stage-1 L0 table GPA to the alternate
+  HPA after `TS_MMU_FLUSH` (old colour sentinel untouched, new colour equals
+  baseline), and triggers nested-without-stage-2 code-12 rejection through a
+  real CP graphics fault (`TS_MMU_REJECTS++`, `TS_MMU_LAST_FAULT_INFO` code 12
+  stage 2, CP `0x5c`). Targeted CTest rows PASS: `two_stage_mmu_unit` 22.45 s,
+  `gfx_vm_unit` 24.40 s (unchanged 185-cycle single-stage bench), `two_stage_rtl`
+  166.65 s and `gfxvm_rtl` 231.71 s. Full build/counts in docs/06.
+- Existing `tests/gfx_vm/run_gfx_vm.py` directed bench remains the unchanged
+  single-stage contract (`cycles=185 requests=9 hits=1 misses=6 walks=6
+  lines=16 faults=3 flushAsid=4 flushAll=3 walkerLines=16`); CTest `gfxvm_rtl`
+  PASS 231.71 s on the fresh build and default smoke/G3/L1/L1I/L2 contracts
+  are rechecked (smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D/L1I/L2
+  410/306/1,064; see docs/06).
 
 ## 10. Bounded remote/device-TLB invalidation protocol (G4.4 continuation)
 
