@@ -558,6 +558,15 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["GFX_VM_LAST_FAULT_CODE"], 0x1F20)
         self.assertEqual(self.regs["GFX_VM_FAULT_CLEAR"], 0x1F30)
         self.assertEqual(self.regs["GFX_VM_END"], 0x1F38)
+        # G3.5d sector-fill evidence window (0x1d40..0x1d7c) sits between the
+        # L2 QoS window and COPY/FILL; check it is disjoint from both.
+        sector = set(self.window("SECTOR_BASE", "SECTOR_END"))
+        self.assertEqual(len(sector), 0x40)  # sixteen 32-bit registers
+        self.assertEqual(self.regs["SECTOR_BASE"], 0x1D40)
+        self.assertEqual(self.regs["SECTOR_END"], 0x1D80)
+        self.assertFalse(sector & copy_win, "sector window overlaps COPY/FILL")
+        self.assertFalse(sector & qos, "sector window overlaps L2 QoS")
+        self.assertTrue(all(0x1d40 <= a < 0x1e00 for a in sector))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -775,6 +784,24 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_COPY_END": "COPY_END",
             "REG_L2_BANK_PARALLEL_CYCLES": "L2_BANK_PARALLEL_CYCLES",
             "REG_L2_BANK_CONFLICT_CYCLES": "L2_BANK_CONFLICT_CYCLES",
+            "REG_SECTOR_BASE": "SECTOR_BASE",
+            "REG_SECTOR_CFG": "SECTOR_CFG",
+            "REG_SECTOR_L1_FILLS": "SECTOR_L1_FILLS",
+            "REG_SECTOR_L1_FILL_SECTORS": "SECTOR_L1_FILL_SECTORS",
+            "REG_SECTOR_L1_INSTALLS": "SECTOR_L1_INSTALLS",
+            "REG_SECTOR_L1_REPLAYS": "SECTOR_L1_REPLAYS",
+            "REG_SECTOR_L1_PARTIAL_FILLS": "SECTOR_L1_PARTIAL_FILLS",
+            "REG_SECTOR_L2_READS": "SECTOR_L2_READS",
+            "REG_SECTOR_L2_HITS": "SECTOR_L2_HITS",
+            "REG_SECTOR_L2_MISSES": "SECTOR_L2_MISSES",
+            "REG_SECTOR_L2_FILLS": "SECTOR_L2_FILLS",
+            "REG_SECTOR_L2_FILL_SECTORS": "SECTOR_L2_FILL_SECTORS",
+            "REG_SECTOR_L2_INSTALLS": "SECTOR_L2_INSTALLS",
+            "REG_SECTOR_L2_PARTIAL_FILLS": "SECTOR_L2_PARTIAL_FILLS",
+            "REG_SECTOR_L2_PARTIAL_INSTALLS": "SECTOR_L2_PARTIAL_INSTALLS",
+            "REG_SECTOR_L2_UPGRADES": "SECTOR_L2_UPGRADES",
+            "REG_SECTOR_L2_MASK_MERGES": "SECTOR_L2_MASK_MERGES",
+            "REG_SECTOR_END": "SECTOR_END",
             "REG_L2_PIPE_CFG": "L2_PIPE_CFG",
             "REG_L2_PIPE_MAX_OUT": "L2_PIPE_MAX_OUT",
             "REG_L2_PIPE_BUSY_CYCLES": "L2_PIPE_BUSY_CYCLES",

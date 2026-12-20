@@ -16,6 +16,8 @@ object L2Gen extends App {
   val slices = sys.env.get("AURORA_L2_SLICES").map(_.toInt).getOrElse(1)
   val pipe = sys.env.get("AURORA_L2_PIPE")
     .exists(v => v == "1" || v == "true" || v == "TRUE")
+  val sectorFill = sys.env.get("AURORA_SECTOR_FILL")
+    .exists(v => v == "1" || v == "true" || v == "TRUE")
   val pipeDepth = sys.env.get("AURORA_L2_PIPE_DEPTH").map(_.toInt).getOrElse(4)
   val banked = sys.env.get("AURORA_L2_BANKED")
     .exists(v => v == "1" || v == "true" || v == "TRUE")
@@ -31,7 +33,8 @@ object L2Gen extends App {
     l2Pipe = pipe,
     l2PipeDepth = pipeDepth,
     l2Banked = banked,
-    l2Qos = qos)
+    l2Qos = qos,
+    sectorFill = sectorFill)
   println(s"[aurora] elaborating L2 -> $out (${c.l2Bytes} B, " +
     s"${c.l2Ways}-way, ${c.l2MshrEntries} MSHRs, ${c.l2Slices} slice(s), " +
     s"pipe=${c.l2Pipe} depth=${if (c.l2Pipe) c.l2PipeDepth else 1}, " +

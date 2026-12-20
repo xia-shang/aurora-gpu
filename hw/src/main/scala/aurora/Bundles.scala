@@ -22,11 +22,26 @@ class AuroraMemReq(c: AuroraConfig) extends Bundle {
   val atomicData = UInt(64.W)
   val atomicCmp = UInt(64.W)
   val atomicSigned = Bool()
+  // G3.5d bounded sector-fill sideband: bit s selects the 32-byte sector at
+  // line offset 32*s. The external 64-byte line ABI is unchanged: a fill read
+  // still moves one 512-bit line, while this mask selects which sectors the
+  // cache may install and return. Writes/atomics carry the touched sectors.
+  val sectorMask = UInt(MemSector.count(c).W)
 }
 
 class AuroraMemResp(c: AuroraConfig) extends Bundle {
   val data = UInt(c.dataBits.W)
   val id = UInt(4.W)
+  // Sectors backed by this response. A partial fill reports only the sectors
+  // the responder installed/authorized; requesters must not install other
+  // sectors from the full 512-bit payload (they may hold stale cache state).
+  val sectorMask = UInt(MemSector.count(c).W)
+}
+
+/** Shared sector-mask geometry helpers (64-byte lines / 32-byte sectors). */
+object MemSector {
+  def count(c: AuroraConfig): Int = math.max((c.dataBits / 8) / 32, 1)
+  def full(c: AuroraConfig): UInt = ((BigInt(1) << count(c)) - 1).U(count(c).W)
 }
 
 /** Simple pipelined memory port. One request may be outstanding per master. */

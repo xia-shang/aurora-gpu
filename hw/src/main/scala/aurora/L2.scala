@@ -284,6 +284,16 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
       }
     }
   }
+  def compWriteMask(set: UInt, way: UInt, vals: Vec[UInt],
+                    mask: Seq[Bool]): Unit = {
+    val bank = bankOfSet(set)
+    val baddr = bankLineIndex(set, way)
+    for (b <- 0 until numBanks) {
+      when(if (numBanks == 1) true.B else bank === b.U) {
+        compValBanks(b).write(baddr, vals, mask)
+      }
+    }
+  }
   for (b <- 0 until numBanks) {
     stateBanks(b).io.we := stateWe(b)
     stateBanks(b).io.waddr := stateWAddr(b)
@@ -314,6 +324,13 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   val compAvoidedWrSlotMask = WireDefault(0.U(sectors.W))
   val compAvoidedWrFillMask = WireDefault(0.U(sectors.W))
   val compAvoidedRdEvent = WireDefault(false.B)
+  // G3.5d sector-fill evidence event wires.
+  val sectorMaskMergeInc = WireDefault(false.B)
+  val sectorUpgradeInc = WireDefault(false.B)
+  val sectorPartialInstallInc = WireDefault(false.B)
+  val sectorInstallCount = WireDefault(0.U(8.W))
+  val sectorFillMaskForStats = WireDefault(0.U(sectors.W))
+  val sectorPartialFillInc = WireDefault(false.B)
 
   // A set word packs one {tag, sector valid, sector dirty, sector compression
   // tag, age} record per way, way 0 in the low bits (the Verilog model writes
@@ -424,6 +441,11 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     (0 until sectors)
       .map(s => validVec(s) && compTagOf(tagVec, s) =/= compRaw)
       .reduce(_ && _)
+  /** Treat invalid sectors as metadata-only so stale array words cannot raise
+    * phantom ECC errors or expand stale data in a partially filled line. */
+  def validCompVec(tagVec: UInt, validVec: UInt): UInt =
+    Cat(Seq.tabulate(sectors)(sec =>
+      Mux(validVec(sec), compTagOf(tagVec, sec), compZero)).reverse)
 
   // ------------------------------------------------------- SECDED (39,32)
   /** Encode 32 data bits into a 39-bit SECDED codeword. */
@@ -525,6 +547,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     val addr = UInt(c.addrBits.W)
     val write = Bool()
     val atomic = Bool()
+    val sectorMask = UInt(sectors.W)
     val data = UInt(c.dataBits.W)
     val strb = UInt((c.dataBits / 8).W)
     val atomicOp = UInt(3.W)
@@ -552,19 +575,22 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     val injectBit = UInt(9.W)
     val scrubData = UInt(c.dataBits.W)
     val scrubToAtomic = Bool()
+    val scrubMask = UInt(sectors.W)
   }
   val slotT = new L2Slot
   val sl = RegInit(VecInit(Seq.fill(slots)(0.U.asTypeOf(slotT))))
 
   val (qIdle :: qLookup :: qReadWait :: qReadHit :: qReadVictim :: qEmitFill ::
     qWaitMshr :: qNeedMshr :: qNeedWay :: qAtomicIssue :: qWaitMem :: qResp ::
-    qScrubWait :: Nil) = Enum(13)
+    qScrubWait :: qCleanWb :: qCleanIssue :: Nil) = Enum(15)
 
   // --------------------------------------------------------------- MSHRs
   val mshrValid = RegInit(VecInit(Seq.fill(mshrEntries)(false.B)))
   val mshrSet = RegInit(VecInit(Seq.fill(mshrEntries)(0.U(setBits.W))))
   val mshrTag = RegInit(VecInit(Seq.fill(mshrEntries)(0.U(tagBits.W))))
   val mshrWay = RegInit(VecInit(Seq.fill(mshrEntries)(0.U(wayBits.W))))
+  // G3.5d: sectors this fill will fetch/install (union of coalesced misses).
+  val mshrMask = RegInit(VecInit(Seq.fill(mshrEntries)(0.U(sectors.W))))
 
   def mshrMatches(set: UInt, tag: UInt): Vec[Bool] =
     VecInit(Seq.tabulate(mshrEntries)(i =>
@@ -610,6 +636,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     val id = UInt(4.W)
     val mshr = UInt(mshrBits.W)
     val slot = UInt(slotBits.W)
+    val sectorMask = UInt(sectors.W)
     val atomicOp = UInt(3.W)
     val atomicSize = UInt(2.W)
     val atomicData = UInt(64.W)
@@ -626,15 +653,20 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   memQ.io.enq.valid := enqValid
   memQ.io.enq.bits := enqBits
   memQ.io.deq.ready := false.B
-  /** Queue one bounded ECC scrub-on-read full-line writeback for a slot. */
-  def enqueueScrub(slotIdx: UInt, data: UInt): Unit = {
+  /** Byte strobe selecting the sectors in `mask`. */
+  def sectorStrobeBytes(mask: UInt): UInt =
+    VecInit(Seq.tabulate(sectors)(sec => Fill(sectorBytes, mask(sec)))).asUInt
+  /** Queue one bounded ECC scrub-on-read corrected writeback for a slot. The
+    * mask keeps partial-line scrubs from overwriting unrequested sectors. */
+  def enqueueScrub(slotIdx: UInt, data: UInt, mask: UInt): Unit = {
     enqValid := true.B
     enqBits.kind := kScrub
     enqBits.addr := lineBase(sl(slotIdx).addr)
     enqBits.data := data
-    enqBits.strb := Fill(c.dataBits / 8, 1.U(1.W))
+    enqBits.strb := sectorStrobeBytes(mask)
     enqBits.id := sl(slotIdx).id
     enqBits.slot := slotIdx
+    enqBits.sectorMask := 0.U
     enqBits.scrubFail := io.scrubFaultInject
     scrubSchedInc := true.B
   }
@@ -700,6 +732,8 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     deq.bits.atomicCmp, 0.U)
   io.mem.req.bits.atomicSigned := deq.bits.kind === kAtomic &&
     deq.bits.atomicSigned
+  io.mem.req.bits.sectorMask := Mux(deq.bits.kind === kFill,
+    deq.bits.sectorMask, 0.U)
 
   val respMatchVec = VecInit((0 until pipeDepth).map(i =>
     memPendValid(i) && (if (pipeDepth == 1) true.B
@@ -732,6 +766,11 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   val inSet = setOf(io.in.req.bits.addr)
   val inTag = tagOf(io.in.req.bits.addr)
   val inSector = sectorOf(io.in.req.bits.addr)
+  val fullSectorMask = ((1 << sectors) - 1).U(sectors.W)
+  val inReqMask = if (c.sectorFill) {
+    val raw = io.in.req.bits.sectorMask
+    Mux(raw.orR, raw, fullSectorMask)
+  } else sectorMask(io.in.req.bits.addr)
   val inBank = bankOfSet(inSet)
   for (b <- 0 until numBanks) {
     stateBanks(b).io.r0_addr := bankSet(inSet)
@@ -739,10 +778,20 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   val inSetWord = if (numBanks == 1) stateBanks(0).io.r0_data
     else VecInit(stateBanks.map(_.io.r0_data))(inBank)
   val inHitVec = VecInit(Seq.tabulate(ways)(w =>
-    wayValidVec(setWay(inSetWord, w))(inSector) &&
+    (if (c.sectorFill)
+      ((wayValidVec(setWay(inSetWord, w)) & inReqMask) === inReqMask)
+     else wayValidVec(setWay(inSetWord, w))(inSector)) &&
       wayTag(setWay(inSetWord, w)) === inTag))
   val inHit = inHitVec.asUInt.orR
   val inHitWay = PriorityEncoder(inHitVec).pad(wayBits)
+  val inSameTagVec = VecInit(Seq.tabulate(ways)(w =>
+    wayValidVec(setWay(inSetWord, w)).orR &&
+      wayTag(setWay(inSetWord, w)) === inTag))
+  val inSameTag = inSameTagVec.asUInt.orR
+  val inSameTagWay = PriorityEncoder(inSameTagVec).pad(wayBits)
+  val inPresentMask = if (c.sectorFill)
+    Mux(inSameTag, wayValidVec(wayAt(inSetWord, inSameTagWay)), 0.U(sectors.W))
+  else 0.U(sectors.W)
 
   val atomicVec = VecInit(sl.map(s => s.valid && s.atomic))
   val atomicAny = atomicVec.asUInt.orR
@@ -816,7 +865,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
       else VecInit(stateBanks.map(_.io.r1_data))(fbankNow)
     val fw = wayAt(fr1, w)
     val (fixed, _, _) = decodeLine(readDataAt(fbankNow),
-      wayCompVec(fw), readCompAt(fbankNow))
+      validCompVec(wayCompVec(fw), wayValidVec(fw)), readCompAt(fbankNow))
     flushRdata := fixed
     flushRdPend := false.B
   }
@@ -851,7 +900,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
       else VecInit(stateBanks.map(_.io.r1_data))(cbankNow)
     val cw = wayAt(cr1, cohWay)
     val (fixed, _, _) = decodeLine(readDataAt(cbankNow),
-      wayCompVec(cw), readCompAt(cbankNow))
+      validCompVec(wayCompVec(cw), wayValidVec(cw)), readCompAt(cbankNow))
     cohRdata := fixed
     cohRdPend := false.B
   }
@@ -890,6 +939,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     sl(freeSlotIdx).addr := io.in.req.bits.addr
     sl(freeSlotIdx).write := io.in.req.bits.write
     sl(freeSlotIdx).atomic := io.in.req.bits.atomic
+    sl(freeSlotIdx).sectorMask := inReqMask
     sl(freeSlotIdx).data := io.in.req.bits.data
     sl(freeSlotIdx).strb := io.in.req.bits.strb
     sl(freeSlotIdx).atomicOp := io.in.req.bits.atomicOp
@@ -902,6 +952,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     sl(freeSlotIdx).injected := false.B
     sl(freeSlotIdx).injectBit := 0.U
     sl(freeSlotIdx).scrubToAtomic := false.B
+    sl(freeSlotIdx).scrubMask := 0.U
     sl(freeSlotIdx).eccCorrected := 0.U
     sl(freeSlotIdx).eccBad := 0.U
   }
@@ -912,6 +963,8 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   io.in.resp.valid := respVec.asUInt.orR
   io.in.resp.bits.data := sl(respIdx).respData
   io.in.resp.bits.id := sl(respIdx).id
+  io.in.resp.bits.sectorMask :=
+    (if (c.sectorFill) sl(respIdx).sectorMask else MemSector.full(c))
   when(io.in.resp.valid && io.in.resp.ready) {
     sl(respIdx).valid := false.B
     sl(respIdx).state := qIdle
@@ -924,7 +977,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   def actionable(s: UInt): Bool =
     s === qLookup || s === qNeedMshr || s === qNeedWay || s === qReadHit ||
       s === qReadVictim || s === qEmitFill || s === qAtomicIssue ||
-      s === qScrubWait
+      s === qScrubWait || s === qCleanWb || s === qCleanIssue
   val selVec = VecInit(Seq.tabulate(slots)(i =>
     sl(i).valid && actionable(sl(i).state) &&
       (!atomicAny || atomicIdx === i.U)))
@@ -986,6 +1039,194 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     val tag = tagOf(sl(sel).addr)
     switch(sl(sel).state) {
       is(qLookup) {
+        if (c.sectorFill) {
+          val reqMask = Mux(sl(sel).sectorMask.orR, sl(sel).sectorMask,
+            fullSectorMask)
+          val hv = VecInit(Seq.tabulate(ways)(w =>
+            ((wayValidVec(setWay(slotSetWord, w)) & reqMask) === reqMask) &&
+              wayTag(setWay(slotSetWord, w)) === tag))
+          val hit = hv.asUInt.orR
+          val tagVec = VecInit(Seq.tabulate(ways)(w =>
+            wayTag(setWay(slotSetWord, w)) === tag))
+          val sameTag = tagVec.asUInt.orR
+          val sameTagWay = PriorityEncoder(tagVec).pad(wayBits)
+          val sameWord = wayAt(slotSetWord, sameTagWay)
+          val presentMask = Mux(sameTag, wayValidVec(sameWord),
+            0.U(sectors.W))
+          when(hit) {
+            val hw = PriorityEncoder(hv).pad(wayBits)
+            when(!rdPend) {
+              val hwWord = wayAt(slotSetWord, hw)
+              val hwComp = wayCompVec(hwWord)
+              val hwValid = wayValidVec(hwWord)
+              val allComp = allSectorsCompressed(hwComp, hwValid)
+              readAddr := lineIndex(set, hw)
+              when(allComp) { dataReadEnable := false.B }
+              rdPend := true.B
+              rdSlot := sel
+              rdNext := qReadHit
+              rdBank := slotBank
+              sl(sel).way := hw
+              sl(sel).compVec := validCompVec(hwComp, hwValid)
+              sl(sel).allCompressed := allComp
+              sl(sel).state := qReadWait
+            }
+          }.otherwise {
+            val mv = mshrMatches(set, tag)
+            when(mv.asUInt.orR) {
+              val mi = PriorityEncoder(mv).pad(mshrBits)
+              val covered = presentMask | mshrMask(mi)
+              val addMask = reqMask & ~covered
+              when(addMask.orR) {
+                mshrMask(mi) := mshrMask(mi) | addMask
+                sectorMaskMergeInc := true.B
+              }
+              sl(sel).mshr := mi
+              sl(sel).state := qWaitMshr
+              mshrMergeInc := true.B
+            }.elsewhen(sl(sel).atomic) {
+              val dirtyMask = wayDirtyVec(sameWord)
+              when(sameTag && dirtyMask.orR) {
+                when(!rdPend) {
+                  readAddr := lineIndex(set, sameTagWay)
+                  sl(sel).way := sameTagWay
+                  sl(sel).victimDirtyVec := dirtyMask
+                  sl(sel).victimCompVec := validCompVec(
+                    wayCompVec(sameWord), wayValidVec(sameWord))
+                  sl(sel).victimDirty := true.B
+                  sl(sel).mshr := 0.U
+                  rdPend := true.B
+                  rdSlot := sel
+                  rdNext := qCleanWb
+                  rdBank := slotBank
+                  sl(sel).state := qReadWait
+                }
+              }.otherwise {
+                when(memQ.io.enq.ready) {
+                  enqValid := true.B
+                  enqBits.kind := kAtomic
+                  enqBits.addr := sl(sel).addr
+                  enqBits.id := sl(sel).id
+                  enqBits.slot := sel
+                  enqBits.atomicOp := sl(sel).atomicOp
+                  enqBits.atomicSize := sl(sel).atomicSize
+                  enqBits.atomicData := sl(sel).atomicData
+                  enqBits.atomicCmp := sl(sel).atomicCmp
+                  enqBits.atomicSigned := sl(sel).atomicSigned
+                  sl(sel).state := qWaitMem
+                }
+              }
+            }.elsewhen(sl(sel).write) {
+              val dirtyTouched =
+                sameTag && (wayDirtyVec(sameWord) & reqMask).orR
+              when(dirtyTouched) {
+                when(!rdPend) {
+                  readAddr := lineIndex(set, sameTagWay)
+                  sl(sel).way := sameTagWay
+                  sl(sel).victimDirtyVec := wayDirtyVec(sameWord)
+                  sl(sel).victimCompVec := validCompVec(
+                    wayCompVec(sameWord), wayValidVec(sameWord))
+                  sl(sel).victimDirty := true.B
+                  sl(sel).mshr := 0.U
+                  rdPend := true.B
+                  rdSlot := sel
+                  rdNext := qCleanWb
+                  rdBank := slotBank
+                  sl(sel).state := qReadWait
+                }
+              }.otherwise {
+                when(sameTag) {
+                  val newValid = wayValidVec(sameWord) & ~reqMask
+                  val newDirty = wayDirtyVec(sameWord) & ~reqMask
+                  when(wayDirtyVec(sameWord).orR && !newDirty.orR) {
+                    dirtyCount := dirtyCount - 1.U
+                  }
+                  stateWrite(slotBank, set,
+                    updateWayVec(slotSetWord, sameTagWay, wayTag(sameWord),
+                      newValid, newDirty, wayCompVec(sameWord)))
+                }
+                when(memQ.io.enq.ready) {
+                  enqValid := true.B
+                  enqBits.kind := kWriteThrough
+                  enqBits.addr := sl(sel).addr
+                  enqBits.data := sl(sel).data
+                  enqBits.strb := sl(sel).strb
+                  enqBits.id := sl(sel).id
+                  enqBits.slot := sel
+                  sl(sel).state := qWaitMem
+                }
+              }
+            }.elsewhen(policyNoAlloc && ((presentMask & reqMask) === 0.U)) {
+              // No requested sector is cached: bypass is authoritative for
+              // the requested sectors only.
+              when(memQ.io.enq.ready) {
+                enqValid := true.B
+                enqBits.kind := kFill
+                enqBits.addr := lineBase(sl(sel).addr)
+                enqBits.sectorMask := reqMask
+                enqBits.id := sl(sel).id
+                enqBits.slot := sel
+                enqBits.bypass := true.B
+                policyBypassInc := true.B
+                sl(sel).state := qWaitMem
+              }
+            }.otherwise {
+              val missMask = reqMask & ~presentMask
+              val useExisting = sameTag && !wayReserved(set, sameTagWay)
+              when(!mshrValid.asUInt.andR) {
+                val mi =
+                  PriorityEncoder(VecInit(mshrValid.map(!_))).pad(mshrBits)
+                val (hasWay, victim) = pickVictim(set, slotSetWord)
+                val victimWord = wayAt(slotSetWord, victim)
+                val victimDirtyNow = wayValid(victimWord) &&
+                  wayDirty(victimWord)
+                val targetWay = Mux(useExisting, sameTagWay, victim)
+                val haveTarget = useExisting || hasWay
+                when(haveTarget) {
+                  mshrValid(mi) := true.B
+                  mshrSet(mi) := set
+                  mshrTag(mi) := tag
+                  mshrWay(mi) := targetWay
+                  mshrMask(mi) := missMask
+                  mshrAllocInc := true.B
+                  when(!useExisting) {
+                    sl(sel).victimDirty := victimDirtyNow
+                    sl(sel).victimDirtyVec := wayDirtyVec(victimWord)
+                    sl(sel).victimCompVec := validCompVec(
+                      wayCompVec(victimWord), wayValidVec(victimWord))
+                    when(wayValid(victimWord)) { evictInc := true.B }
+                    when(victimDirtyNow) { dirtyCount := dirtyCount - 1.U }
+                    stateWrite(slotBank, set,
+                      updateWay(slotSetWord, victim, wayTag(victimWord),
+                        false.B, false.B, 0.U))
+                  }.otherwise {
+                    sl(sel).victimDirty := false.B
+                    sl(sel).victimDirtyVec := 0.U
+                    sl(sel).victimCompVec := 0.U
+                  }
+                  sl(sel).mshr := mi
+                  sl(sel).way := targetWay
+                  when(!useExisting && victimDirtyNow) {
+                    readAddr := lineIndex(set, victim)
+                    rdPend := true.B
+                    rdSlot := sel
+                    rdNext := qReadVictim
+                    rdBank := slotBank
+                    sl(sel).state := qReadWait
+                  }.otherwise {
+                    sl(sel).state := qEmitFill
+                  }
+                }.otherwise {
+                  sl(sel).state := qNeedWay
+                }
+              }.otherwise {
+                sl(sel).state := qNeedMshr
+                mshrFullInc := true.B
+              }
+            }
+          }
+        } else {
+
         val sec = sectorOf(sl(sel).addr)
         val hv = VecInit(Seq.tabulate(ways)(w =>
           wayValidVec(setWay(slotSetWord, w))(sec) &&
@@ -1104,6 +1345,8 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
             }
           }
         }
+
+        }
       }
       is(qNeedMshr) {
         // Retry once an entry frees; a fill may also have completed since the
@@ -1139,7 +1382,60 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
           enqBits.id := sl(sel).id
           enqBits.mshr := sl(sel).mshr
           enqBits.slot := sel
+          if (c.sectorFill) {
+            enqBits.sectorMask := mshrMask(sl(sel).mshr)
+          }
           sl(sel).state := qWaitMshr
+        }
+      }
+      is(qCleanWb) {
+        val w = sl(sel).way
+        val cleanWord = wayAt(slotSetWord, w)
+        val dirtyVec = sl(sel).victimDirtyVec
+        when(dirtyVec.orR) {
+          when(memQ.io.enq.ready) {
+            enqValid := true.B
+            enqBits.kind := kWriteback
+            enqBits.addr := lineOfTagSet(wayTag(cleanWord), set)
+            enqBits.data := sl(sel).rdata
+            enqBits.strb := dirtyStrobe(dirtyVec)
+            sectorWbInc := PopCount(dirtyVec)
+            when(wayDirty(cleanWord)) { dirtyCount := dirtyCount - 1.U }
+            stateWrite(slotBank, set,
+              updateWay(slotSetWord, w, wayTag(cleanWord), false.B,
+                false.B, 0.U))
+            sl(sel).state := qCleanIssue
+          }
+        }.otherwise {
+          when(wayDirty(cleanWord)) { dirtyCount := dirtyCount - 1.U }
+          stateWrite(slotBank, set,
+            updateWay(slotSetWord, w, wayTag(cleanWord), false.B,
+              false.B, 0.U))
+          sl(sel).state := qCleanIssue
+        }
+      }
+      is(qCleanIssue) {
+        when(memQ.io.enq.ready) {
+          enqValid := true.B
+          when(sl(sel).atomic) {
+            enqBits.kind := kAtomic
+            enqBits.addr := sl(sel).addr
+            enqBits.id := sl(sel).id
+            enqBits.slot := sel
+            enqBits.atomicOp := sl(sel).atomicOp
+            enqBits.atomicSize := sl(sel).atomicSize
+            enqBits.atomicData := sl(sel).atomicData
+            enqBits.atomicCmp := sl(sel).atomicCmp
+            enqBits.atomicSigned := sl(sel).atomicSigned
+          }.otherwise {
+            enqBits.kind := kWriteThrough
+            enqBits.addr := sl(sel).addr
+            enqBits.data := sl(sel).data
+            enqBits.strb := sl(sel).strb
+            enqBits.id := sl(sel).id
+            enqBits.slot := sel
+          }
+          sl(sel).state := qWaitMem
         }
       }
       is(qReadHit) {
@@ -1153,8 +1449,10 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
         val scrubReq = io.scrubEnable && haveCorr
         val persistReq = !io.scrubEnable && haveCorr && sl(sel).injected
         val hitComp = wayCompVec(hitWord)
+        val hitValidNow = wayValidVec(hitWord)
         val rawWordMask = (0 until words).map(i =>
-          compTagOf(hitComp, i / wordsPerSector) === compRaw)
+          (compTagOf(hitComp, i / wordsPerSector) === compRaw) &&
+            (if (c.sectorFill) hitValidNow(i / wordsPerSector) else true.B))
         when(sl(sel).eccBad =/= 0.U) {
           // SECDED saw an uncorrectable error. The line cannot be trusted, so
           // drop it (no corrupt writeback), raise the sticky fault, and fail
@@ -1176,8 +1474,11 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
             when(hitDirty) { dirtyCount := dirtyCount - 1.U }
             sl(sel).scrubData := sl(sel).rdata
             sl(sel).scrubToAtomic := true.B
+            val scrubMaskA = if (c.sectorFill) wayValidVec(hitWord)
+              else Fill(sectors, 1.U(1.W))
+            sl(sel).scrubMask := scrubMaskA
             when(memQ.io.enq.ready) {
-              enqueueScrub(sel, sl(sel).rdata)
+              enqueueScrub(sel, sl(sel).rdata, scrubMaskA)
               sl(sel).state := qAtomicIssue
             }.otherwise {
               sl(sel).state := qScrubWait
@@ -1279,8 +1580,11 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
                 policyEvictFirst))
             sl(sel).scrubData := merged.asUInt
             sl(sel).scrubToAtomic := false.B
+            val scrubMaskW = if (c.sectorFill) wayValidVec(hitWord) | wrSectors
+              else Fill(sectors, 1.U(1.W))
+            sl(sel).scrubMask := scrubMaskW
             when(memQ.io.enq.ready) {
-              enqueueScrub(sel, merged.asUInt)
+              enqueueScrub(sel, merged.asUInt, scrubMaskW)
               sl(sel).state := qResp
             }.otherwise {
               sl(sel).state := qScrubWait
@@ -1295,7 +1599,8 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
             sl(sel).state := qResp
           }
         }.otherwise {
-          val sectorBits = sectorMask(sl(sel).addr)
+          val sectorBits = if (c.sectorFill) sl(sel).sectorMask
+            else sectorMask(sl(sel).addr)
           sl(sel).respData := sl(sel).rdata
           when(scrubReq) {
             // ECC scrub-on-read: repair the raw-sector codewords in place,
@@ -1313,8 +1618,11 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
                 policyEvictFirst))
             sl(sel).scrubData := sl(sel).rdata
             sl(sel).scrubToAtomic := false.B
+            val scrubMaskR = if (c.sectorFill) wayValidVec(hitWord) | sectorBits
+              else Fill(sectors, 1.U(1.W))
+            sl(sel).scrubMask := scrubMaskR
             when(memQ.io.enq.ready) {
-              enqueueScrub(sel, sl(sel).rdata)
+              enqueueScrub(sel, sl(sel).rdata, scrubMaskR)
               sl(sel).state := qResp
             }.otherwise {
               sl(sel).state := qScrubWait
@@ -1356,7 +1664,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
       }
       is(qScrubWait) {
         when(memQ.io.enq.ready) {
-          enqueueScrub(sel, sl(sel).scrubData)
+          enqueueScrub(sel, sl(sel).scrubData, sl(sel).scrubMask)
           sl(sel).state := Mux(sl(sel).scrubToAtomic,
             qAtomicIssue, qResp)
         }
@@ -1386,23 +1694,57 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
       }
       val fillComp = VecInit(classed.map(_._1))
       val fillVals = VecInit(classed.map(_._2))
-      val fillCompMask = (0 until sectors).map(s =>
-        Mux(classed(s)._1 =/= compRaw, 1.U(sectors.W) << s, 0.U(sectors.W)))
-        .reduce(_ | _)
-      dataWrite(fset, fway, fillWords,
-        (0 until words).map(i =>
-          fillComp(i / wordsPerSector) === compRaw))
-      compWrite(fset, fway, fillVals)
-      compNewFillMask := fillCompMask
-      compAvoidedWrFillMask := fillCompMask
-      when(fillCompMask === Fill(sectors, 1.U(1.W))) {
-        compLineEvent := true.B
+      if (c.sectorFill) {
+        val instMask = mshrMask(mi)
+        val oldWord = wayAt(fillSetWord, fway)
+        val oldValid = wayValidVec(oldWord)
+        val oldDirty = wayDirtyVec(oldWord)
+        val oldComp = wayCompVec(oldWord)
+        val newComp = VecInit(Seq.tabulate(sectors)(sec =>
+          Mux(instMask(sec), fillComp(sec), compTagOf(oldComp, sec))))
+        val fillCompMask = (0 until sectors).map(sec =>
+          Mux(instMask(sec) && (fillComp(sec) =/= compRaw),
+            1.U(sectors.W) << sec, 0.U(sectors.W))).reduce(_ | _)
+        dataWrite(fset, fway, fillWords,
+          (0 until words).map(i =>
+            instMask(i / wordsPerSector) &&
+              (newComp(i / wordsPerSector) === compRaw)))
+        compWriteMask(fset, fway, fillVals,
+          (0 until sectors).map(sec => instMask(sec)))
+        compNewFillMask := fillCompMask
+        compAvoidedWrFillMask := fillCompMask
+        when(allSectorsCompressed(newComp.asUInt, oldValid | instMask)) {
+          compLineEvent := true.B
+        }
+        stateWrite(fillBank, fset,
+          placeWayVec(fillSetWord, fway, mshrTag(mi),
+            oldValid | instMask, oldDirty & ~instMask, newComp.asUInt,
+            policyEvictFirst))
+        when(policyEvictFirst) { policyEvictFirstInc := true.B }
+        sectorInstallCount := PopCount(instMask).pad(8)
+        sectorPartialInstallInc := instMask =/= fullSectorMask
+        when(oldValid.orR) { sectorUpgradeInc := true.B }
+        mshrValid(mi) := false.B
+        mshrMask(mi) := 0.U
+      } else {
+        val fillCompMask = (0 until sectors).map(s =>
+          Mux(classed(s)._1 =/= compRaw, 1.U(sectors.W) << s, 0.U(sectors.W)))
+          .reduce(_ | _)
+        dataWrite(fset, fway, fillWords,
+          (0 until words).map(i =>
+            fillComp(i / wordsPerSector) === compRaw))
+        compWrite(fset, fway, fillVals)
+        compNewFillMask := fillCompMask
+        compAvoidedWrFillMask := fillCompMask
+        when(fillCompMask === Fill(sectors, 1.U(1.W))) {
+          compLineEvent := true.B
+        }
+        stateWrite(fillBank, fset,
+          placeWay(fillSetWord, fway, mshrTag(mi), true.B,
+            false.B, fillComp.asUInt, policyEvictFirst))
+        when(policyEvictFirst) { policyEvictFirstInc := true.B }
+        mshrValid(mi) := false.B
       }
-      stateWrite(fillBank, fset,
-        placeWay(fillSetWord, fway, mshrTag(mi), true.B,
-          false.B, fillComp.asUInt, policyEvictFirst))
-      when(policyEvictFirst) { policyEvictFirstInc := true.B }
-      mshrValid(mi) := false.B
       for (i <- 0 until slots) {
         when(sl(i).valid && sl(i).state === qWaitMshr && sl(i).mshr === mi) {
           sl(i).state := qLookup
@@ -1625,6 +1967,16 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   val stSectorPartialWrites = RegInit(0.U(32.W))
   val stEccCorrected = RegInit(0.U(32.W))
   val stEccUncorrected = RegInit(0.U(32.W))
+  val stSectorReads = RegInit(0.U(32.W))
+  val stSectorHits = RegInit(0.U(32.W))
+  val stSectorMisses = RegInit(0.U(32.W))
+  val stSectorFillReqs = RegInit(0.U(32.W))
+  val stSectorFillRequested = RegInit(0.U(32.W))
+  val stSectorInstalls = RegInit(0.U(32.W))
+  val stSectorPartialFills = RegInit(0.U(32.W))
+  val stSectorPartialInstalls = RegInit(0.U(32.W))
+  val stSectorUpgrades = RegInit(0.U(32.W))
+  val stSectorMaskMerges = RegInit(0.U(32.W))
   // G4.2b zero/constant compression.
   val stCompSectors = RegInit(0.U(32.W))
   val stCompLines = RegInit(0.U(32.W))
@@ -1704,6 +2056,16 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     stSectorPartialWrites := 0.U
     stEccCorrected := 0.U
     stEccUncorrected := 0.U
+    stSectorReads := 0.U
+    stSectorHits := 0.U
+    stSectorMisses := 0.U
+    stSectorFillReqs := 0.U
+    stSectorFillRequested := 0.U
+    stSectorInstalls := 0.U
+    stSectorPartialFills := 0.U
+    stSectorPartialInstalls := 0.U
+    stSectorUpgrades := 0.U
+    stSectorMaskMerges := 0.U
     stCompSectors := 0.U
     stCompLines := 0.U
     stCompDecompressions := 0.U
@@ -1730,6 +2092,24 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   }.otherwise {
     stEccCorrected := stEccCorrected + eccCorrInc
     stEccUncorrected := stEccUncorrected + eccUncInc
+    if (c.sectorFill) {
+      stSectorReads := stSectorReads +
+        Mux(acceptFire && inRead, PopCount(inReqMask).pad(32), 0.U(32.W))
+      stSectorHits := stSectorHits +
+        Mux(acceptFire && inRead,
+          PopCount(inReqMask & inPresentMask).pad(32), 0.U(32.W))
+      stSectorMisses := stSectorMisses +
+        Mux(acceptFire && inRead,
+          PopCount(inReqMask & ~inPresentMask).pad(32), 0.U(32.W))
+      when(sectorMaskMergeInc) {
+        stSectorMaskMerges := stSectorMaskMerges + 1.U
+      }
+      when(sectorUpgradeInc) { stSectorUpgrades := stSectorUpgrades + 1.U }
+      when(sectorPartialInstallInc) {
+        stSectorPartialInstalls := stSectorPartialInstalls + 1.U
+      }
+      stSectorInstalls := stSectorInstalls + sectorInstallCount.pad(32)
+    }
     when(sectorPartialInc) { stSectorPartialWrites := stSectorPartialWrites + 1.U }
     when(sectorWbInc.orR) {
       stSectorWritebacks := stSectorWritebacks + sectorWbInc
@@ -1776,6 +2156,17 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     when(memFire) {
       stMemReqs := stMemReqs + 1.U
       when(mt.kind === kWriteback) { stWritebacks := stWritebacks + 1.U }
+      if (c.sectorFill) {
+        when(mt.kind === kFill) {
+          val fillMask = Mux(mt.bypass, mt.sectorMask, mshrMask(mt.mshr))
+          stSectorFillReqs := stSectorFillReqs + 1.U
+          stSectorFillRequested := stSectorFillRequested +
+            PopCount(fillMask).pad(32)
+          when(fillMask =/= fullSectorMask) {
+            stSectorPartialFills := stSectorPartialFills + 1.U
+          }
+        }
+      }
     }
     stMemReads := stMemReads + incMemReads
     stMemWrites := stMemWrites + incMemWrites
@@ -1849,6 +2240,17 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   io.stats.hitUnderMiss := stHitUnderMiss
   io.stats.eccCorrected := stEccCorrected
   io.stats.eccUncorrected := stEccUncorrected
+  io.stats.sectorReads := stSectorReads
+  io.stats.sectorHits := stSectorHits
+  io.stats.sectorMisses := stSectorMisses
+  io.stats.sectorFillReqs := stSectorFillReqs
+  io.stats.sectorFillRequested := stSectorFillRequested
+  io.stats.sectorInstalls := stSectorInstalls
+  io.stats.sectorReplays := 0.U(32.W)
+  io.stats.sectorPartialFills := stSectorPartialFills
+  io.stats.sectorPartialInstalls := stSectorPartialInstalls
+  io.stats.sectorUpgrades := stSectorUpgrades
+  io.stats.sectorMaskMerges := stSectorMaskMerges
   io.stats.banks := (if (banked) 2 else 0).U(32.W)
   io.stats.sectorBytes := sectorBytes.U(32.W)
   io.stats.sectorWritebacks := stSectorWritebacks

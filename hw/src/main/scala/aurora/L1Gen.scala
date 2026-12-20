@@ -12,13 +12,15 @@ object L1Gen extends App {
   val out = args.headOption.getOrElse("build/rtl-l1")
   val pipe = sys.env.get("AURORA_L2_PIPE")
     .exists(v => v == "1" || v == "true" || v == "TRUE")
+  val sectorFill = sys.env.get("AURORA_SECTOR_FILL")
+    .exists(v => v == "1" || v == "true" || v == "TRUE")
   val c = AuroraConfig.default.copy(
     numCU = 1, clusterCUs = 1,
     warpsPerCU = 2,
     l1Bytes = 32 * 1024,
     l1Ways = 2,
     l1MshrEntries = 4,
-    l2Pipe = pipe)
+    l2Pipe = pipe, sectorFill = sectorFill)
   println(s"[aurora] elaborating L1D -> $out (${c.l1Bytes} B, " +
     s"${c.l1Ways}-way, ${c.l1MshrEntries} MSHRs)")
   ChiselStage.emitSystemVerilogFile(

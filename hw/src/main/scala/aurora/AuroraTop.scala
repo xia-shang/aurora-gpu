@@ -2323,6 +2323,39 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l2ScrubInGlobal = c.useL2.B &&
     io.host.addr >= HostRegs.L2_SCRUB_BASE.U &&
     io.host.addr < HostRegs.L2_SCRUB_END.U
+  // G3.5d sector-fill evidence window (0x1d40..0x1d7c).
+  val sectorsU = ((c.dataBits / 8) / 32).U(32.W)
+  val sectorInGlobal = io.host.addr >= HostRegs.SECTOR_BASE.U &&
+    io.host.addr < HostRegs.SECTOR_END.U
+  val sectorRdata = WireDefault(0.U(32.W))
+  when(sectorInGlobal) {
+    switch(io.host.addr(7, 0)) {
+      is(0x40.U) { sectorRdata := Cat(0.U(23.W), sectorsU(7, 0),
+        c.sectorFill.B) }
+      is(0x44.U) { sectorRdata := perfSum(_.io.perf.l1SectorFillReqs) }
+      is(0x48.U) { sectorRdata := perfSum(_.io.perf.l1SectorFillRequested) }
+      is(0x4c.U) { sectorRdata := perfSum(_.io.perf.l1SectorInstalls) }
+      is(0x50.U) { sectorRdata := perfSum(_.io.perf.l1SectorReplays) }
+      is(0x54.U) { sectorRdata := perfSum(_.io.perf.l1SectorPartialFills) }
+    }
+  }
+  l2.foreach { m =>
+    val s = m.io.stats
+    when(sectorInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0x58.U) { sectorRdata := s.sectorReads }
+        is(0x5c.U) { sectorRdata := s.sectorHits }
+        is(0x60.U) { sectorRdata := s.sectorMisses }
+        is(0x64.U) { sectorRdata := s.sectorFillReqs }
+        is(0x68.U) { sectorRdata := s.sectorFillRequested }
+        is(0x6c.U) { sectorRdata := s.sectorInstalls }
+        is(0x70.U) { sectorRdata := s.sectorPartialFills }
+        is(0x74.U) { sectorRdata := s.sectorPartialInstalls }
+        is(0x78.U) { sectorRdata := s.sectorUpgrades }
+        is(0x7c.U) { sectorRdata := s.sectorMaskMerges }
+      }
+    }
+  }
   // G4.3 GPU-scope fence counters. The 0x02c0..0x02ff range is the MCU
   // aperture, so these live after the precise-fault evidence window.
   val gpuFenceInGlobal = io.host.addr >= HostRegs.GPU_FENCE_OPS.U &&
@@ -2542,12 +2575,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     Mux(perfInGlobal || perfInCu, perfRdata,
       Mux(gpuFenceInGlobal, gpuFenceRdata,
         Mux(l1InGlobal, l1Rdata,
+          Mux(sectorInGlobal, sectorRdata,
           Mux(l1iInGlobal, l1iRdata,
             Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
               l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
               l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
               l2ScrubInGlobal,
-              l2Rdata, hostRdata))))))
+              l2Rdata, hostRdata)))))))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for

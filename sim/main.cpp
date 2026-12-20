@@ -760,6 +760,25 @@ static constexpr uint16_t REG_L2_QOS_WRITE_PICKS = 0x1d18;
 static constexpr uint16_t REG_L2_QOS_ATOMIC_PICKS = 0x1d1c;
 static constexpr uint16_t REG_L2_BANK_PARALLEL_CYCLES = 0x1d20;
 static constexpr uint16_t REG_L2_BANK_CONFLICT_CYCLES = 0x1d24;
+// G3.5d opt-in sector-fill MSHR evidence window (0x1d40..0x1d7c).
+static constexpr uint16_t REG_SECTOR_BASE = 0x1d40;
+static constexpr uint16_t REG_SECTOR_CFG = 0x1d40;
+static constexpr uint16_t REG_SECTOR_L1_FILLS = 0x1d44;
+static constexpr uint16_t REG_SECTOR_L1_FILL_SECTORS = 0x1d48;
+static constexpr uint16_t REG_SECTOR_L1_INSTALLS = 0x1d4c;
+static constexpr uint16_t REG_SECTOR_L1_REPLAYS = 0x1d50;
+static constexpr uint16_t REG_SECTOR_L1_PARTIAL_FILLS = 0x1d54;
+static constexpr uint16_t REG_SECTOR_L2_READS = 0x1d58;
+static constexpr uint16_t REG_SECTOR_L2_HITS = 0x1d5c;
+static constexpr uint16_t REG_SECTOR_L2_MISSES = 0x1d60;
+static constexpr uint16_t REG_SECTOR_L2_FILLS = 0x1d64;
+static constexpr uint16_t REG_SECTOR_L2_FILL_SECTORS = 0x1d68;
+static constexpr uint16_t REG_SECTOR_L2_INSTALLS = 0x1d6c;
+static constexpr uint16_t REG_SECTOR_L2_PARTIAL_FILLS = 0x1d70;
+static constexpr uint16_t REG_SECTOR_L2_PARTIAL_INSTALLS = 0x1d74;
+static constexpr uint16_t REG_SECTOR_L2_UPGRADES = 0x1d78;
+static constexpr uint16_t REG_SECTOR_L2_MASK_MERGES = 0x1d7c;
+static constexpr uint16_t REG_SECTOR_END = 0x1d80;
 // A5b/A5c bounded COPY/FILL engine evidence window (0x1e00..0x1e73).
 static constexpr uint16_t REG_COPY_BASE = 0x1e00;
 static constexpr uint16_t REG_COPY_STATUS = 0x1e00;
@@ -3630,12 +3649,15 @@ static void step() {
     for (int i = 0; i < 16; i++)
       dut->io_mem_resp_bits_data[i] = memRespQ.front().data[i];
     dut->io_mem_resp_bits_id = memRespQ.front().id;
+    dut->io_mem_resp_bits_sectorMask = 3;
   } else {
     dut->io_mem_resp_bits_id = 0;
+    dut->io_mem_resp_bits_sectorMask = 3;
   }
   if (s2.valid) {
     for (int i = 0; i < 16; i++) dut->io_mem2_resp_bits_data[i] = s2.data[i];
     dut->io_mem2_resp_bits_id = 0;
+    dut->io_mem2_resp_bits_sectorMask = 3;
   }
   dut->eval();
 
@@ -3794,8 +3816,10 @@ static void step() {
     for (int i = 0; i < 16; i++)
       dut->io_mem_resp_bits_data[i] = memRespQ.front().data[i];
     dut->io_mem_resp_bits_id = memRespQ.front().id;
+    dut->io_mem_resp_bits_sectorMask = 3;
   } else {
     dut->io_mem_resp_bits_id = 0;
+    dut->io_mem_resp_bits_sectorMask = 3;
   }
   dut->eval();
 }
@@ -5410,9 +5434,11 @@ int main(int argc, char **argv) {
   dut->io_mem_req_ready = 1;
   dut->io_mem_resp_valid = 0;
   dut->io_mem_resp_bits_id = 0;
+  dut->io_mem_resp_bits_sectorMask = 3;
   dut->io_mem2_req_ready = 1;
   dut->io_mem2_resp_valid = 0;
   dut->io_mem2_resp_bits_id = 0;
+  dut->io_mem2_resp_bits_sectorMask = 3;
   for (int i = 0; i < 5; i++) tick();
   dut->reset = 0;
   tick();
