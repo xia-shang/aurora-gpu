@@ -3209,9 +3209,33 @@ bool test_earlyz_stencil(GfxContext& ctx, const char* out_path_base) {
         centre_state.reference = 0x02;
         VkStencilOpState reject_state = test_st;
         reject_state.reference = 0x09;
+        // G6.3f invariant stencil states (write mask zero, all ops KEEP).
+        VkStencilOpState inv_st{};
+        inv_st.compareOp = VK_COMPARE_OP_ALWAYS;
+        inv_st.passOp = VK_STENCIL_OP_KEEP;
+        inv_st.failOp = VK_STENCIL_OP_KEEP;
+        inv_st.depthFailOp = VK_STENCIL_OP_KEEP;
+        inv_st.compareMask = 0xFF;
+        inv_st.writeMask = 0x00;
+        inv_st.reference = 0x00;
+        VkStencilOpState stencil_fail_st = inv_st;
+        stencil_fail_st.compareOp = VK_COMPARE_OP_EQUAL;
+        stencil_fail_st.reference = 0x09;
+        VkStencilOpState stencil_pass_st = inv_st;
+        stencil_pass_st.compareOp = VK_COMPARE_OP_EQUAL;
+        stencil_pass_st.reference = 0x02;
+        auto strip = [&](int i, int n) -> VkRect2D {
+            const uint32_t w = kW / static_cast<uint32_t>(n);
+            return VkRect2D{{static_cast<int32_t>(i * w), 0}, {w, kH}};
+        };
 
         VkPipeline seed_pipe = VK_NULL_HANDLE, mixed_pipe = VK_NULL_HANDLE;
         VkPipeline centre_pipe = VK_NULL_HANDLE, reject_pipe = VK_NULL_HANDLE;
+        VkPipeline p_equal = VK_NULL_HANDLE, p_notequal = VK_NULL_HANDLE,
+                   p_never = VK_NULL_HANDLE, p_always_bfail = VK_NULL_HANDLE,
+                   p_always_bpass = VK_NULL_HANDLE,
+                   p_stfail = VK_NULL_HANDLE, p_spass = VK_NULL_HANDLE,
+                   p_noteq_write = VK_NULL_HANDLE;
         bool pok = create_depth_pipeline(ctx, rp, &seed_pipe, true, true,
                                          VK_COMPARE_OP_ALWAYS, true, false,
                                          {{0, 0}, {kW, kH}}, 0.0f, 1.0f,
@@ -3227,7 +3251,39 @@ bool test_earlyz_stencil(GfxContext& ctx, const char* out_path_base) {
                    create_depth_pipeline(ctx, rp, &reject_pipe, true, false,
                                          VK_COMPARE_OP_LESS, true, false,
                                          {{0, 0}, {kW, kH}}, 0.0f, 1.0f,
-                                         false, false, 0.0f, &reject_state);
+                                         false, false, 0.0f, &reject_state) &&
+                   create_depth_pipeline(ctx, rp, &p_equal, true, false,
+                                         VK_COMPARE_OP_EQUAL, true, false,
+                                         strip(0, 8), 0.0f, 1.0f, false,
+                                         false, 0.0f, &inv_st) &&
+                   create_depth_pipeline(ctx, rp, &p_notequal, true, false,
+                                         VK_COMPARE_OP_NOT_EQUAL, true, false,
+                                         strip(1, 8), 0.0f, 1.0f, false,
+                                         false, 0.0f, &inv_st) &&
+                   create_depth_pipeline(ctx, rp, &p_never, true, false,
+                                         VK_COMPARE_OP_NEVER, true, false,
+                                         strip(2, 8), 0.0f, 1.0f, false,
+                                         false, 0.0f, &inv_st) &&
+                   create_depth_pipeline(ctx, rp, &p_always_bfail, true, false,
+                                         VK_COMPARE_OP_ALWAYS, true, true,
+                                         strip(3, 8), 0.6f, 0.8f, false,
+                                         false, 0.0f, &inv_st) &&
+                   create_depth_pipeline(ctx, rp, &p_always_bpass, true, false,
+                                         VK_COMPARE_OP_ALWAYS, true, true,
+                                         strip(4, 8), 0.4f, 0.6f, false,
+                                         false, 0.0f, &inv_st) &&
+                   create_depth_pipeline(ctx, rp, &p_stfail, true, false,
+                                         VK_COMPARE_OP_LESS, true, false,
+                                         strip(5, 8), 0.0f, 1.0f, false,
+                                         false, 0.0f, &stencil_fail_st) &&
+                   create_depth_pipeline(ctx, rp, &p_spass, true, false,
+                                         VK_COMPARE_OP_LESS, true, false,
+                                         strip(6, 8), 0.0f, 1.0f, false,
+                                         false, 0.0f, &stencil_pass_st) &&
+                   create_depth_pipeline(ctx, rp, &p_noteq_write, true, true,
+                                         VK_COMPARE_OP_NOT_EQUAL, true, false,
+                                         strip(7, 8), 0.0f, 1.0f, false,
+                                         false, 0.0f, &inv_st);
         if (!pok) return false;
 
         std::vector<DepthVertex> verts;
@@ -3262,6 +3318,13 @@ bool test_earlyz_stencil(GfxContext& ctx, const char* out_path_base) {
         add_tri(0.25f, 0.0f, 1.0f, 0.0f);    // 0..2 seed centre (green)
         add_tri(0.125f, 0.0f, 1.0f, 1.0f);   // 3..5 centre pass (cyan)
         add_quad(0.5f, 1.0f, 0.0f, 0.0f);    // 6..11 mixed/all-reject (red)
+        const uint32_t red_quad_off = 6;
+        const uint32_t base_quad_off = verts.size();
+        add_quad(0.25f, 0.25f, 0.25f, 0.25f);  // G6.3f baseline grey
+        const uint32_t equal_quad_off = verts.size();
+        add_quad(0.25f, 0.0f, 0.0f, 1.0f);     // EQUAL match (blue)
+        const uint32_t near_quad_off = verts.size();
+        add_quad(0.125f, 0.0f, 1.0f, 0.0f);    // near green
 
         VkDeviceMemory vmem = VK_NULL_HANDLE;
         VkBuffer vb = make_buffer(ctx, verts.size() * sizeof(DepthVertex),
@@ -3349,6 +3412,97 @@ bool test_earlyz_stencil(GfxContext& ctx, const char* out_path_base) {
         EXPECT(centre_s == 0x02 && corner_s == 0x01,
                "stencil early-Z preserves centre=2/outside=1 stencil");
 
+        // G6.3f second pass on one stencil format (the D24S8/D32S8 stencil-Hi-Z
+        // path is also exercised by the baseline reject draw and the bounded
+        // raw RTL jobs): exact non-monotone depth compares and stencil-aware
+        // Hi-Z in independent scissor strips. Strip order: EQUAL pass,
+        // NOTEQUAL pass, NEVER reject, ALWAYS bounds fail, ALWAYS bounds pass,
+        // stencil-all-fail tile reject, stencil-pass Hi-Z pass,
+        // NOTEQUAL+depth-write deferred pass. One format keeps the full ICD
+        // RTL row bounded; the raw RTL jobs cover both formats/counts.
+        if (fi == 0) {
+            if (!run_commands(ctx)) return false;
+            VkClearValue clears2[2]{};
+            clears2[0].color.float32[3] = 1.0f;
+            clears2[1].depthStencil.depth = 1.0f;
+            clears2[1].depthStencil.stencil = 0x01;
+            VkRenderPassBeginInfo rbi2{};
+            rbi2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rbi2.renderPass = rp;
+            rbi2.framebuffer = fb;
+            rbi2.renderArea = {{0, 0}, {kW, kH}};
+            rbi2.clearValueCount = 2;
+            rbi2.pClearValues = clears2;
+            vkCmdBeginRenderPass(ctx.cb, &rbi2, VK_SUBPASS_CONTENTS_INLINE);
+            off = 0;
+            vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, seed_pipe);
+            vkCmdDraw(ctx.cb, 6, 1, base_quad_off, 0);  // depth .25, stencil 2
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_equal);
+            vkCmdDraw(ctx.cb, 6, 1, equal_quad_off, 0);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_notequal);
+            vkCmdDraw(ctx.cb, 6, 1, red_quad_off, 0);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_never);
+            vkCmdDraw(ctx.cb, 6, 1, near_quad_off, 0);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              p_always_bfail);
+            vkCmdDraw(ctx.cb, 6, 1, near_quad_off, 0);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              p_always_bpass);
+            vkCmdDraw(ctx.cb, 6, 1, red_quad_off, 0);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_stfail);
+            vkCmdDraw(ctx.cb, 6, 1, near_quad_off, 0);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_spass);
+            vkCmdDraw(ctx.cb, 6, 1, near_quad_off, 0);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              p_noteq_write);
+            vkCmdDraw(ctx.cb, 6, 1, red_quad_off, 0);
+            vkCmdEndRenderPass(ctx.cb);
+            if (!submit(ctx)) return false;
+
+            void* cm2 = nullptr;
+            void* dm2 = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, color.memory, 0, VK_WHOLE_SIZE, 0,
+                                 &cm2));
+            VK_CHECK(vkMapMemory(ctx.device, depth.memory, 0, VK_WHOLE_SIZE, 0,
+                                 &dm2));
+            color_px.assign(static_cast<uint8_t*>(cm2),
+                            static_cast<uint8_t*>(cm2) + color_bytes);
+            depth_px.assign(static_cast<uint8_t*>(dm2),
+                            static_cast<uint8_t*>(dm2) + depth_bytes);
+            vkUnmapMemory(ctx.device, color.memory);
+            vkUnmapMemory(ctx.device, depth.memory);
+            const uint32_t sw = kW / 8;
+            const uint32_t sy = kH / 2;
+            auto strip_color = [&](uint32_t i) -> const uint8_t* {
+                const size_t px = pixel(i * sw + sw / 2, sy);
+                return color_px.data() + px * 4;
+            };
+            auto is_blue = [](const uint8_t* c) {
+                return c[0] < 40 && c[1] < 40 && c[2] > 200;
+            };
+            auto is_red = [](const uint8_t* c) {
+                return c[0] > 200 && c[1] < 40 && c[2] < 40;
+            };
+            auto is_green = [](const uint8_t* c) {
+                return c[0] < 40 && c[1] > 200 && c[2] < 40;
+            };
+            auto is_grey = [](const uint8_t* c) {
+                return c[0] > 40 && c[0] < 90 && c[1] > 40 && c[1] < 90 &&
+                       c[2] > 40 && c[2] < 90 &&
+                       std::abs(int(c[0]) - int(c[1])) < 8 &&
+                       std::abs(int(c[0]) - int(c[2])) < 8;
+            };
+            EXPECT(is_blue(strip_color(0)), "G6.3f EQUAL early-Z exact pass");
+            EXPECT(is_red(strip_color(1)), "G6.3f NOTEQUAL early-Z exact pass");
+            EXPECT(is_grey(strip_color(2)), "G6.3f NEVER early-Z rejects all");
+            EXPECT(is_grey(strip_color(3)), "G6.3f ALWAYS bounds reject");
+            EXPECT(is_red(strip_color(4)), "G6.3f ALWAYS bounds pass");
+            EXPECT(is_grey(strip_color(5)), "G6.3f stencil all-fail Hi-Z reject");
+            EXPECT(is_green(strip_color(6)), "G6.3f stencil-aware Hi-Z pass");
+            EXPECT(is_red(strip_color(7)), "G6.3f NOTEQUAL depth-write deferral");
+        }
+
         if (out_path_base && out_path_base[0]) {
             const std::string path =
                 std::string(out_path_base) + suffix[fi];
@@ -3364,6 +3518,14 @@ bool test_earlyz_stencil(GfxContext& ctx, const char* out_path_base) {
         vkDestroyPipeline(ctx.device, mixed_pipe, nullptr);
         vkDestroyPipeline(ctx.device, centre_pipe, nullptr);
         vkDestroyPipeline(ctx.device, reject_pipe, nullptr);
+        vkDestroyPipeline(ctx.device, p_equal, nullptr);
+        vkDestroyPipeline(ctx.device, p_notequal, nullptr);
+        vkDestroyPipeline(ctx.device, p_never, nullptr);
+        vkDestroyPipeline(ctx.device, p_always_bfail, nullptr);
+        vkDestroyPipeline(ctx.device, p_always_bpass, nullptr);
+        vkDestroyPipeline(ctx.device, p_stfail, nullptr);
+        vkDestroyPipeline(ctx.device, p_spass, nullptr);
+        vkDestroyPipeline(ctx.device, p_noteq_write, nullptr);
         vkDestroyFramebuffer(ctx.device, fb, nullptr);
         vkDestroyRenderPass(ctx.device, rp, nullptr);
         vkDestroyImageView(ctx.device, color.view, nullptr);

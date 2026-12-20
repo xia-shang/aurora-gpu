@@ -110,12 +110,16 @@ class RopConfig(c: AuroraConfig) extends Record {
   val depthBoundsMin = UInt(32.W)
   val depthBoundsMax = UInt(32.W)
   val depthBias = SInt(32.W)
-  // Conservative multi-level Hi-Z for the 1x or 4x/8x MSAA, no-stencil,
-  // no-clear early-Z path. When set, the early-Z job first builds an 8x8 tile
-  // min/max table over every stored sample plus 16x16 and 32x32 reductions
-  // from the current depth attachment and rejects whole fragments only when
-  // every covered, unmasked sample provably fails the monotone compare.
-  // Unsupported configurations fault (3).
+  // Conservative multi-level Hi-Z for the 1x or 4x/8x MSAA, no-clear early-Z
+  // path. When set, the early-Z job first builds an 8x8 tile min/max table
+  // over every stored sample plus 16x16 and 32x32 reductions from the current
+  // depth attachment and, for invariant stencil states (G6.3f), the matching
+  // masked stencil min/max per tile. A fragment is rejected only when every
+  // covered, unmasked sample provably fails the monotone depth compare or the
+  // tile's stencil metadata proves every stored stencil value fails the
+  // stencil compare; so no covered sample can pass both. Unsupported
+  // configurations (including mutating stencil or non-monotone depth
+  // compares) fault (3).
   val hizEnable = Bool()
   // G6.9b: occlusion-query result counter (device address of a little-endian
   // u64). Zero disables accumulation. A non-zero, 8-byte-aligned address makes
@@ -299,7 +303,7 @@ class RopConfig(c: AuroraConfig) extends Record {
   * depth/colour. Non-RGBA8 MSAA colour targets and stencil with the
   * stencil-less D24 format are rejected as unsupported.
   *
-  * ## Early-Z (G6.3/G6.3c/G6.3e)
+  * ## Early-Z (G6.3/G6.3c/G6.3e/G6.3f)
   *
   * `earlyZ` selects a test-only pass over the existing fragment stream: every
   * fragment is tested against the enabled stencil compare (on D24S8/D32S8,
@@ -315,17 +319,19 @@ class RopConfig(c: AuroraConfig) extends Record {
   * caller can launch the fragment shader over only `passed` records. When
   * `countOut` is non-zero the survivor count is also written there as a u32
   * (4-byte strobe). The pass is restricted to no clear and no resolve;
-  * those combinations fault with code 3. Stencil-aware early-Z (1x/4x/8x)
-  * requires the stencil write mask to be zero or all three stencil operations
-  * to be KEEP; mutating stencil state faults with code 3 rather than dropping
-  * writes. Non-monotone depth compares (NEVER/EQUAL/NOTEQUAL) also fault with
-  * code 3; alpha-to-coverage/alpha-to-one and derivative-line records stay
-  * on the late-Z path and fault if armed on the early-Z job. `zTested`,
-  * `zRejected`, `zShaded` and `zCycles` report the pass in fragment records.
-  * The later normal ROP job remains the write-back owner, so results are
-  * unchanged.
+  * those combinations fault with code 3. G6.3f tests all eight depth compares
+  * exactly per fragment/sample, including non-monotone NEVER/EQUAL/NOTEQUAL
+  * and ALWAYS; the ICD defers NOTEQUAL with same-draw depth writes loudly
+  * because an earlier passing write can change a later fragment's equality
+  * result. Stencil-aware early-Z (1x/4x/8x) requires the stencil write mask
+  * to be zero or all three stencil operations to be KEEP; mutating stencil
+  * state faults with code 3 rather than dropping writes. Alpha-to-coverage/
+  * alpha-to-one and derivative-line records stay on the late-Z path and fault
+  * if armed on the early-Z job. `zTested`, `zRejected`, `zShaded` and
+  * `zCycles` report the pass in fragment records. The later normal ROP job
+  * remains the write-back owner, so results are unchanged.
   *
-  * ## Conservative Hi-Z (G6.3b/G6.3c/G6.3e)
+  * ## Conservative Hi-Z (G6.3b/G6.3c/G6.3e/G6.3f)
   *
   * `hizEnable` extends the same early-Z job with a three-level conservative
   * min/max pyramid built from the current depth attachment before the first
@@ -335,18 +341,23 @@ class RopConfig(c: AuroraConfig) extends Record {
   * word of every pixel in the tile (N*4 bytes per pixel layout), and a
   * fragment is skipped only when every covered, unmasked sample's final
   * (biased/bounded-domain) depth proves that every depth in the tile fails
-  * the configured monotone compare. The tables live only for the job, so
-  * they are rebuilt at every early-Z boundary and a depth-attachment change
-  * or an earlier draw's depth write can never leave a stale bound. Each
-  * fragment checks the coarsest level first (32x32, then 16x16, then 8x8):
+  * the configured monotone compare. For invariant stencil states (write mask
+  * zero or all ops KEEP) on D24S8/D32S8 each tile also stores the masked
+  * stencil min/max over every stored pixel/sample value; a tile whose stencil
+  * metadata proves every value fails the stencil compare rejects without a
+  * depth read, so no covered sample can pass both depth and stencil. The
+  * tables live only for the job, so they are rebuilt at every early-Z
+  * boundary and a depth-attachment change or an earlier draw's depth write can
+  * never leave a stale bound. Each fragment checks the coarsest level first
+  * (32x32, then 16x16, then 8x8):
   *
   *  - LESS: `src >= tileMax`; LEQUAL: `src > tileMax`;
   *  - GREATER: `src <= tileMin`; GEQUAL: `src < tileMin`.
   *
-  * Any other compare, stencil, clear/resolve, a depth-writing job, or a
-  * base tile grid larger than the 256-entry (128x128) table faults with
-  * code 3 rather than silently disabling Hi-Z. Uncertain tiles fall back to
-  * the exact per-sample/per-fragment test. `zHzTiles`/`zHzTilesRejected`
+  * Any other compare, a mutating stencil state, clear/resolve, a depth-writing
+  * job, or a base tile grid larger than the 256-entry (128x128) table faults
+  * with code 3 rather than silently disabling Hi-Z. Uncertain tiles fall back
+  * to the exact per-sample/per-fragment test. `zHzTiles`/`zHzTilesRejected`
   * report the 8x8 tiles built and distinct 8x8 tiles where fragments were
   * skipped;
   * `zHzL1Tiles`/`zHzL1TilesRejected` and `zHzL2Tiles`/`zHzL2TilesRejected`
@@ -604,9 +615,15 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val hzPix = RegInit(0.U(7.W))
   val hzMin = RegInit(0.U(32.W))
   val hzMax = RegInit(0.U(32.W))
+  val hzStMin = RegInit(0.U(8.W))
+  val hzStMax = RegInit(0.U(8.W))
   val hzLineAddr = RegInit(0.U(c.addrBits.W))
   val hzLine = RegInit(0.U(c.dataBits.W))
   val hzHaveLine = RegInit(false.B)
+  val hzStLineAddr = RegInit(0.U(c.addrBits.W))
+  val hzStLine = RegInit(0.U(c.dataBits.W))
+  val hzHaveStLine = RegInit(false.B)
+  val hzWaitStencil = RegInit(false.B)
   // Reduction-level state. The L1/L2 tables are built once after the L0 base
   // scan by reducing the child entries; tile counts are derived from the
   // actual attachment grid clamped to the capacities above.
@@ -621,21 +638,25 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val hzChild = RegInit(0.U(2.W))
   val hzRedMin = RegInit(0.U(32.W))
   val hzRedMax = RegInit(0.U(32.W))
+  val hzRedStMin = RegInit(0.U(8.W))
+  val hzRedStMax = RegInit(0.U(8.W))
   val hzRedInit = RegInit(false.B)
   val hzBaseTile = RegInit(0.U(8.W))
   val hzL1Tile = RegInit(0.U(6.W))
   val hzL2Tile = RegInit(0.U(4.W))
-  // 64 bits: {tile max, tile min}. Three one-read/one-write synchronous RAMs
-  // keep the bounded 128x128 (256+64+16-tile) pyramid out of the flip-flop/
-  // mux budget. The read address is presented two clocks before the data is
-  // consumed (one address-register stage plus the synchronous RAM output).
-  val hizMem = SyncReadMem(HzTileCapacity, UInt(64.W))
+  // 80 bits: {stencil max(8), stencil min(8), depth max(32), depth min(32)}.
+  // Stencil min/max are over the masked (`& stencilReadMask`) compare values
+  // of every stored sample in the tile. Three one-read/one-write synchronous
+  // RAMs keep the bounded 128x128 (256+64+16-tile) pyramid out of the
+  // flip-flop/mux budget. The read address is presented two clocks before the
+  // data is consumed (one address-register stage plus the synchronous output).
+  val hizMem = SyncReadMem(HzTileCapacity, UInt(80.W))
   val hzReadAddr = RegInit(0.U(8.W))
   val hzReadData = hizMem.read(hzReadAddr)
-  val hiz1Mem = SyncReadMem(HzL1Capacity, UInt(64.W))
+  val hiz1Mem = SyncReadMem(HzL1Capacity, UInt(80.W))
   val hz1ReadAddr = RegInit(0.U(6.W))
   val hz1ReadData = hiz1Mem.read(hz1ReadAddr)
-  val hiz2Mem = SyncReadMem(HzL2Capacity, UInt(64.W))
+  val hiz2Mem = SyncReadMem(HzL2Capacity, UInt(80.W))
   val hz2ReadAddr = RegInit(0.U(4.W))
   val hz2ReadData = hiz2Mem.read(hz2ReadAddr)
   val hzRejectedMask = RegInit(0.U(HzTileCapacity.W))
@@ -1055,6 +1076,66 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     (lo, hi)
   }
 
+  /** Byte address of one pixel's first stencil byte for the separate D32
+    * stencil array (N bytes/pixel at 4x/8x, 1 byte/pixel at 1x).
+    */
+  def hzStencilAddr(linPix: UInt): UInt = {
+    val off = Mux(msaa8, linPix << 3,
+                  Mux(msaa4, linPix << 2, linPix))
+    stencilBase + off.pad(c.addrBits)
+  }
+
+  /** Min/max over the active samples' masked stencil compare values
+    * (`raw & stencilReadMask`) of one pixel. D24S8 packs the byte in the
+    * depth word's top byte; D32 reads the separate stencil line.
+    */
+  def hzPixelStencilBounds(depthLine: UInt, stLine: UInt, addr: UInt,
+                           stAddr: UInt): (UInt, UInt) = {
+    val baseW = addr(5, 2)
+    val baseB = stAddr(5, 0)
+    val sep = depthFormat === 2.U
+    def sStencil(s: Int): UInt = {
+      val raw = Mux(sep,
+        readByte(stLine, (baseB.pad(10) + s.U)(5, 0)),
+        readWord(depthLine, (baseW + s.U)(3, 0))(31, 24))
+      raw & stencilReadMask
+    }
+    val s0 = sStencil(0)
+    val lo = (1 until 8).foldLeft(s0) { (acc, s) =>
+      val v = sStencil(s)
+      Mux(s.U < hzSamples && v < acc, v, acc)
+    }
+    val hi = (1 until 8).foldLeft(s0) { (acc, s) =>
+      val v = sStencil(s)
+      Mux(s.U < hzSamples && v > acc, v, acc)
+    }
+    (lo, hi)
+  }
+
+  // Stencil-aware Hi-Z reads the separate stencil array only for D32; D24S8
+  // already carries each sample's stencil byte in the depth word.
+  val hzSepStencil = stencilEnable && depthFormat === 2.U
+
+  /** True when the tile's masked stencil min/max proves every stored stencil
+    * value in the tile fails the configured stencil compare. The tile reject
+    * then needs no depth information: no covered sample can pass both tests.
+    */
+  def stencilTileAllFail(entry: UInt): Bool = {
+    val stMin = entry(71, 64)
+    val stMax = entry(79, 72)
+    val r = stencilRef & stencilReadMask
+    Mux(stencilEnable, MuxLookup(stencilFunc, false.B)(Seq(
+      0.U -> true.B,
+      1.U -> (r >= stMax),
+      2.U -> ((r < stMin) || (r > stMax)),
+      3.U -> (r > stMax),
+      4.U -> (r <= stMin),
+      5.U -> ((stMin === stMax) && (stMin === r)),
+      6.U -> (r < stMin),
+      7.U -> false.B
+    )), false.B)
+  }
+
   // ---------------------------------------------------------- configuration
   val isClear = io.cfg.clearMask.orR
   def colorAlignBadOf(base: UInt, fmt: UInt): Bool =
@@ -1153,30 +1234,39 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val cfgHzTiles2X = (cfgHzTiles1X + 1.U) >> 1
   val cfgHzTiles2Y = (cfgHzTiles1Y + 1.U) >> 1
   val cfgHzTile2Count = cfgHzTiles2X.pad(32) * cfgHzTiles2Y.pad(32)
-  val hzCfgOk = io.cfg.earlyZ && io.cfg.depthEnable &&
-    !io.cfg.depthWrite &&
-    !io.cfg.stencilEnable && !io.cfg.clearMask.orR &&
-    !io.cfg.resolveEnable &&
-    io.cfg.depthFunc =/= 3.U && io.cfg.depthFunc =/= 6.U &&
-    io.cfg.depthFunc =/= 7.U && cfgHzTileCount <= HzTileCapacity.U
-
-  // Stencil-aware 1x early-Z is conservative only when the stencil attachment
-  // cannot change during the pass: with the write mask zero or every
-  // configured stencil operation KEEP, the late-Z ROP's stencil write is a
-  // guaranteed no-op, so a fragment that fails the initial stencil or depth
-  // test can be rejected without losing any observable state update. Any
-  // mutating stencil op combination faults 3 loudly (the ICD defers early-Z
-  // for such pipelines and renders through the late ROP).
+  // Stencil-aware early-Z (1x/4x/8x) is conservative only when the stencil
+  // attachment cannot change during the pass: with the write mask zero or
+  // every configured stencil operation KEEP, the late-Z ROP's stencil write
+  // is a guaranteed no-op, so a fragment that fails the initial stencil or
+  // depth test can be rejected without losing any observable state update.
+  // Any mutating stencil op combination faults 3 loudly (the ICD defers
+  // early-Z for such pipelines and renders through the late ROP).
   val stencilNoWrite =
     (io.cfg.stencilWriteMask === 0.U) ||
     ((io.cfg.stencilSfail === 0.U) && (io.cfg.stencilZfail === 0.U) &&
      (io.cfg.stencilZpass === 0.U))
+  // Conservative Hi-Z is defined for the test-only early-Z path with a
+  // monotone depth compare, no clear/resolve and an invariant stencil state.
+  // Non-monotone compares (NEVER/EQUAL/NOTEQUAL) and mutating stencil ops
+  // fault 3 loudly rather than silently disabling Hi-Z; the ICD keeps its
+  // exact per-fragment early-Z path for those compares and defers mutating
+  // stencil pipelines to late-Z.
+  val hzCfgOk = io.cfg.earlyZ && io.cfg.depthEnable &&
+    !io.cfg.depthWrite &&
+    (!io.cfg.stencilEnable || stencilNoWrite) &&
+    !io.cfg.clearMask.orR &&
+    !io.cfg.resolveEnable &&
+    (io.cfg.depthFunc === 0.U || io.cfg.depthFunc === 1.U ||
+     io.cfg.depthFunc === 2.U || io.cfg.depthFunc === 4.U ||
+     io.cfg.depthFunc === 5.U) &&
+    cfgHzTileCount <= HzTileCapacity.U
   // 4x/8x MSAA supports all four ROP v2 colour formats (RGBA8, RGB10A2,
   // sRGB8_ALPHA8 and 64-bit RGBA16) and D24S8/D32 stencil. A resolve requires
   // 4x/8x; stencil with the stencil-less D24 format and unsupported resolve
   // modes are rejected loudly instead of silently falling back.
   val unsupported = ((io.cfg.stencilEnable || io.cfg.clearMask(2)) &&
                      io.cfg.depthFormat === 0.U) ||
+    io.cfg.depthFormat > 2.U ||
     (io.cfg.resolveEnable && !cfgMsaa) ||
     ((cfgDepthResolve || cfgStencilResolve) && !cfgMsaa) ||
     io.cfg.resolveDepthMode > 4.U ||
@@ -1188,19 +1278,18 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     (mrt && (io.cfg.colorFormat1 === 3.U ||
              (io.cfg.colorCount > 2.U && io.cfg.colorFormat2 === 3.U) ||
              (io.cfg.colorCount > 3.U && io.cfg.colorFormat3 === 3.U))) ||
-    // G6.3/G6.3c early-Z is the bounded 1x test-only pass. It supports the
-    // stencil compare/masks on D24S8/D32S8 only when the stencil attachment
-    // is invariant across the pass (no effective stencil write); mutating
-    // stencil ops are rejected loudly rather than dropping their writes.
+    // G6.3/G6.3f early-Z is the bounded 1x/4x/8x test-only pass. All eight
+    // stencil compares/read masks on D24S8/D32S8 apply when the attachment is
+    // invariant across the pass (no effective stencil write); mutating
+    // stencil ops are rejected loudly rather than dropping their writes. All
+    // eight depth compares are tested exactly per fragment/sample here; Hi-Z
+    // separately stays restricted to monotone depth compares.
     (io.cfg.earlyZ &&
       ((io.cfg.stencilEnable && !stencilNoWrite) ||
        io.cfg.clearMask.orR || io.cfg.resolveEnable ||
-       cfgDepthResolve || cfgStencilResolve ||
-       (io.cfg.depthEnable &&
-        (io.cfg.depthFunc === 3.U || io.cfg.depthFunc === 6.U ||
-         io.cfg.depthFunc === 7.U)))) ||
-    // G6.3b Hi-Z is only defined for the depth-test-only monotone path; every
-    // other combination is a loud fault, never a silent fallback.
+       cfgDepthResolve || cfgStencilResolve)) ||
+    // G6.3b/G6.3f Hi-Z: monotone depth and invariant stencil (when enabled)
+    // on the test-only path; every other combination faults loudly.
     (io.cfg.hizEnable && !hzCfgOk) ||
     // G6.9b: the early-Z pass is depth-test-only and never updates the query
     // counter; arming a query address on it is a loud configuration error.
@@ -1758,10 +1847,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     }
 
     // ---------------------------------------------------- Hi-Z tile build
-    // Walk the depth attachment in 8x8 tiles, one pixel per step with a
-    // one-line cache, and store {rejected=0, max, min} per tile. A fresh build
+    // Walk the depth (and, for D32S8, separate stencil) attachment in 8x8
+    // tiles, one pixel per step with one-line caches, and store
+    // {stencil max, stencil min, depth max, depth min} per tile. A fresh build
     // per early-Z job is the invalidation policy: the table never outlives the
-    // job, so attachment changes and prior depth writes cannot make it stale.
+    // job, so attachment changes and prior writes cannot make it stale.
     is(sHzBuildStart) {
       when(hzTile >= hzTileCount) {
         zHzTiles := hzTileCount
@@ -1773,7 +1863,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         hzPix := 0.U
         hzMin := 0.U
         hzMax := 0.U
+        hzStMin := 0.U
+        hzStMax := 0.U
         hzHaveLine := false.B
+        hzHaveStLine := false.B
         state := sHzBuildPix
       }
     }
@@ -1787,69 +1880,70 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val lin = (py * width.pad(32) + px.pad(32))(31, 0)
       val addr = hzPixelAddr(lin)
       val lineAddr = alignDown64(addr)
+      val stAddr = hzStencilAddr(lin)
+      val stLineAddr = alignDown64(stAddr)
       val lastPix = hzPix === 63.U
       when(!valid) {
         when(lastPix) {
-          hizMem.write(hzTile(7, 0), Cat(hzMax, hzMin))
+          hizMem.write(hzTile(7, 0),
+                       Cat(hzStMax, hzStMin, hzMax, hzMin))
           hzTile := hzTile + 1.U
           hzPix := 0.U
           hzHaveLine := false.B
+          hzHaveStLine := false.B
           state := sHzBuildStart
         }.otherwise {
           hzPix := hzPix + 1.U
           state := sHzBuildPix
         }
-      }.elsewhen(hzHaveLine && (lineAddr === hzLineAddr)) {
-        val (pLo, pHi) = hzPixelBounds(hzLine, addr)
-        val lo = Mux(hzPix === 0.U, pLo, Mux(pLo < hzMin, pLo, hzMin))
-        val hi = Mux(hzPix === 0.U, pHi, Mux(pHi > hzMax, pHi, hzMax))
-        hzMin := lo
-        hzMax := hi
-        when(lastPix) {
-          hizMem.write(hzTile(7, 0), Cat(hi, lo))
-          hzTile := hzTile + 1.U
-          hzPix := 0.U
-          hzHaveLine := false.B
-          state := sHzBuildStart
-        }.otherwise {
-          hzPix := hzPix + 1.U
-          state := sHzBuildPix
-        }
-      }.otherwise {
+      }.elsewhen(!(hzHaveLine && (lineAddr === hzLineAddr))) {
         io.mem.req.valid := true.B
         io.mem.req.bits.addr := lineAddr
         hzLineAddr := lineAddr
+        hzWaitStencil := false.B
         when(io.mem.req.ready) { state := sHzBuildWait }
+      }.elsewhen(hzSepStencil && !(hzHaveStLine && (stLineAddr === hzStLineAddr))) {
+        io.mem.req.valid := true.B
+        io.mem.req.bits.addr := stLineAddr
+        hzStLineAddr := stLineAddr
+        hzWaitStencil := true.B
+        when(io.mem.req.ready) { state := sHzBuildWait }
+      }.otherwise {
+        val (pLo, pHi) = hzPixelBounds(hzLine, addr)
+        val (pSLo, pSHi) = hzPixelStencilBounds(hzLine, hzStLine, addr, stAddr)
+        val lo = Mux(hzPix === 0.U, pLo, Mux(pLo < hzMin, pLo, hzMin))
+        val hi = Mux(hzPix === 0.U, pHi, Mux(pHi > hzMax, pHi, hzMax))
+        val slo = Mux(hzPix === 0.U, pSLo, Mux(pSLo < hzStMin, pSLo, hzStMin))
+        val shi = Mux(hzPix === 0.U, pSHi, Mux(pSHi > hzStMax, pSHi, hzStMax))
+        hzMin := lo
+        hzMax := hi
+        hzStMin := slo
+        hzStMax := shi
+        when(lastPix) {
+          hizMem.write(hzTile(7, 0), Cat(shi, slo, hi, lo))
+          hzTile := hzTile + 1.U
+          hzPix := 0.U
+          hzHaveLine := false.B
+          hzHaveStLine := false.B
+          state := sHzBuildStart
+        }.otherwise {
+          hzPix := hzPix + 1.U
+          state := sHzBuildPix
+        }
       }
     }
 
     is(sHzBuildWait) {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
-        val line = io.mem.resp.bits.data
-        hzLine := line
-        hzHaveLine := true.B
-        val tileX = hzTile % hzTilesX.pad(32)
-        val tileY = hzTile / hzTilesX.pad(32)
-        val px = ((tileX << 3) + hzPix(2, 0))(15, 0)
-        val py = ((tileY << 3) + hzPix(6, 3))(15, 0)
-        val lin = (py * width.pad(32) + px.pad(32))(31, 0)
-        val addr = hzPixelAddr(lin)
-        val (pLo, pHi) = hzPixelBounds(line, addr)
-        val lo = Mux(hzPix === 0.U, pLo, Mux(pLo < hzMin, pLo, hzMin))
-        val hi = Mux(hzPix === 0.U, pHi, Mux(pHi > hzMax, pHi, hzMax))
-        hzMin := lo
-        hzMax := hi
-        when(hzPix === 63.U) {
-          hizMem.write(hzTile(7, 0), Cat(hi, lo))
-          hzTile := hzTile + 1.U
-          hzPix := 0.U
-          hzHaveLine := false.B
-          state := sHzBuildStart
+        when(hzWaitStencil) {
+          hzStLine := io.mem.resp.bits.data
+          hzHaveStLine := true.B
         }.otherwise {
-          hzPix := hzPix + 1.U
-          state := sHzBuildPix
+          hzLine := io.mem.resp.bits.data
+          hzHaveLine := true.B
         }
+        state := sHzBuildPix
       }
     }
 
@@ -1879,15 +1973,23 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val valid = (cx < hzTilesX.pad(32)) && (cy < hzTilesY.pad(32))
       val lo = hzReadData(31, 0)
       val hi = hzReadData(63, 32)
+      val slo = hzReadData(71, 64)
+      val shi = hzReadData(79, 72)
       val nMin = Mux(!valid, hzRedMin,
         Mux(!hzRedInit, lo, Mux(lo < hzRedMin, lo, hzRedMin)))
       val nMax = Mux(!valid, hzRedMax,
         Mux(!hzRedInit, hi, Mux(hi > hzRedMax, hi, hzRedMax)))
+      val nSMin = Mux(!valid, hzRedStMin,
+        Mux(!hzRedInit, slo, Mux(slo < hzRedStMin, slo, hzRedStMin)))
+      val nSMax = Mux(!valid, hzRedStMax,
+        Mux(!hzRedInit, shi, Mux(shi > hzRedStMax, shi, hzRedStMax)))
       hzRedMin := nMin
       hzRedMax := nMax
+      hzRedStMin := nSMin
+      hzRedStMax := nSMax
       when(valid) { hzRedInit := true.B }
       when(hzChild === 3.U) {
-        hiz1Mem.write(hzTile1(5, 0), Cat(nMax, nMin))
+        hiz1Mem.write(hzTile1(5, 0), Cat(nSMax, nSMin, nMax, nMin))
         hzChild := 0.U
         hzRedInit := false.B
         when(hzTile1 + 1.U === hzTile1Count) {
@@ -1925,15 +2027,23 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val valid = (cx < hzTiles1X.pad(32)) && (cy < hzTiles1Y.pad(32))
       val lo = hz1ReadData(31, 0)
       val hi = hz1ReadData(63, 32)
+      val slo = hz1ReadData(71, 64)
+      val shi = hz1ReadData(79, 72)
       val nMin = Mux(!valid, hzRedMin,
         Mux(!hzRedInit, lo, Mux(lo < hzRedMin, lo, hzRedMin)))
       val nMax = Mux(!valid, hzRedMax,
         Mux(!hzRedInit, hi, Mux(hi > hzRedMax, hi, hzRedMax)))
+      val nSMin = Mux(!valid, hzRedStMin,
+        Mux(!hzRedInit, slo, Mux(slo < hzRedStMin, slo, hzRedStMin)))
+      val nSMax = Mux(!valid, hzRedStMax,
+        Mux(!hzRedInit, shi, Mux(shi > hzRedStMax, shi, hzRedStMax)))
       hzRedMin := nMin
       hzRedMax := nMax
+      hzRedStMin := nSMin
+      hzRedStMax := nSMax
       when(valid) { hzRedInit := true.B }
       when(hzChild === 3.U) {
-        hiz2Mem.write(hzTile2(3, 0), Cat(nMax, nMin))
+        hiz2Mem.write(hzTile2(3, 0), Cat(nSMax, nSMin, nMax, nMin))
         hzChild := 0.U
         hzRedInit := false.B
         when(hzTile2 + 1.U === hzTile2Count) {
@@ -1957,12 +2067,14 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
     is(sHzCheck) {
       val maskCovHz = fragCoverageEff & sampleMask
-      // Monotone compares only (EQUAL/NOTEQUAL/NEVER are rejected up front).
-      // LESS/LEQUAL reject when the source is at/above the tile maximum;
-      // GREATER/GEQUAL reject when it is at/below the tile minimum. At 4x/8x
-      // the tile can reject a fragment only when EVERY covered, unmasked
-      // sample provably fails against the tile bound; one possibly-visible
-      // sample keeps the fragment for the exact per-sample test.
+      // Monotone depth compares only (EQUAL/NOTEQUAL/NEVER with Hi-Z are
+      // rejected up front). LESS/LEQUAL reject when the source is at/above
+      // the tile maximum; GREATER/GEQUAL reject when it is at/below the tile
+      // minimum. At 4x/8x the tile can reject a fragment only when EVERY
+      // covered, unmasked sample provably fails against the tile depth bound.
+      // A tile whose stencil min/max proves every stored stencil value fails
+      // the stencil compare can also reject without a depth read: then no
+      // covered sample can pass both the depth and stencil tests.
       def rejEntry(entry: UInt): Bool = {
         val tMax = entry(63, 32)
         val tMin = entry(31, 0)
@@ -1979,7 +2091,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           val r = rejSrc(finalDepth(fragSampleDepth(s)))
           !active || r
         }.reduce(_ && _)
-        Mux(msaa, sampleRej, rej1x)
+        Mux(msaa, sampleRej, rej1x) || stencilTileAllFail(entry)
       }
       val rej2 = rejEntry(hz2ReadData)
       val rej1 = rejEntry(hz1ReadData)

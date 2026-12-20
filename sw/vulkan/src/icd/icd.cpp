@@ -5736,16 +5736,19 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                   std::llround(p->graphics.depth_bias_constant));
 
     // ---- early-Z: test-only pass before the fragment shader ---------------
-    // The supported 1x path runs a test-only ROP pass over the rasterized
+    // The supported 1x/4x/8x paths run a test-only ROP pass over the rasterized
     // fragments. It compacts the survivors in place (survivor count in
     // count_buf) and never writes colour, depth or stencil, so the normal ROP
-    // below still owns every write and the image is unchanged. EQUAL and
-    // NOTEQUAL depth compares are excluded: they are not monotone, so an
-    // earlier fragment in the same draw could make a later one pass after
-    // early-Z rejected it. Stencil-aware early-Z is enabled when the stencil
-    // attachment is invariant across the pass (write mask zero or every
-    // stencil op KEEP); with a mutating stencil state the pass is deferred
-    // loudly to the late-Z ROP instead of dropping stencil writes.
+    // below still owns every write and the image is unchanged. G6.3f tests all
+    // eight depth compares exactly per fragment/sample; NOTEQUAL with
+    // same-draw depth writes defers loudly because an earlier passing write can
+    // change a later fragment's equality result. Stencil-aware early-Z is
+    // enabled when the stencil attachment is invariant across the pass (write
+    // mask zero or every stencil op KEEP); with a mutating stencil state the
+    // pass is deferred loudly to the late-Z ROP instead of dropping stencil
+    // writes. Hi-Z is restricted to the four monotone depth compares (with
+    // invariant stencil when present); other early-Z compares fall back loudly
+    // to the exact per-fragment/sample path.
     const VkStencilOpState& ez_stencil = p->graphics.stencil;
     const bool stencil_ops_noop =
         ez_stencil.writeMask == 0 ||
@@ -5755,13 +5758,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const bool stencil_early_z_safe = !stencil_used || stencil_ops_noop;
     // G6.3e: 4x/8x MSAA extends the test-only pass with per-sample coverage,
     // per-sample depth and (on D24S8/D32S8) per-sample stencil decisions.
-    // Non-monotone compares (NEVER/EQUAL/NOTEQUAL) and alpha-to-coverage or
-    // alpha-to-one pipelines (whose coverage mask is derived after shading)
-    // stay on the late-Z path loudly. Derivative-producing fragments use a
-    // second line that is not an MSAA side record, so they also defer loudly.
-    const bool early_z_monotone = depth_func == 0u || depth_func == 1u ||
-                                  depth_func == 2u || depth_func == 4u ||
-                                  depth_func == 5u;
+    // Alpha-to-coverage/alpha-to-one pipelines (coverage derived after
+    // shading) stay on the late-Z path loudly. Derivative-producing fragments
+    // use a second line that is not an MSAA side record, so they also defer.
+    const bool hz_monotone = depth_func == 0u || depth_func == 1u ||
+                             depth_func == 2u || depth_func == 4u ||
+                             depth_func == 5u;
+    const bool noteq_depth_write_deferred =
+        depth_func == 7u && p->graphics.depth_test_enable &&
+        p->graphics.depth_write_enable;
     const bool alpha_early_z_unsafe =
         p->graphics.alpha_to_coverage || p->graphics.alpha_to_one;
     uint64_t ez_tested = 0, ez_rejected = 0, ez_shaded = 0, ez_cycles = 0;
@@ -5774,7 +5779,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         produced != 0 && (samples == 1 || msaa) && depth_image != nullptr &&
         (p->graphics.depth_test_enable || stencil_used) &&
         stencil_early_z_safe && !fi.has_derivatives &&
-        early_z_monotone && !alpha_early_z_unsafe && rtl_graphics_early_z();
+        !noteq_depth_write_deferred && !alpha_early_z_unsafe &&
+        rtl_graphics_early_z();
     if (ez_eligible) {
         aurora::RopJob ez;
         ez.early_z = true;
@@ -5808,15 +5814,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             if (depth_format == 2)
                 ez.stencil_base = stencil_scratch.base;
         }
-        // Hi-Z is useful only for the four monotone depth compares without
-        // stencil; the per-fragment path handles stencil-aware rejection.
-        const bool hz_monotone = depth_func == 0u || depth_func == 1u ||
-                                 depth_func == 4u || depth_func == 5u;
-        ez.hiz_enable = rtl_graphics_hiz() && hz_monotone && !stencil_used;
-        if (stencil_used && rtl_graphics_hiz() && hz_monotone)
+        // Hi-Z covers the four monotone depth compares and, for invariant
+        // stencil states, carries bounded per-tile masked stencil min/max so a
+        // tile is rejected only when no covered sample can pass both tests.
+        // Non-monotone depth compares stay on the exact early-Z path loudly.
+        ez.hiz_enable = rtl_graphics_hiz() && hz_monotone;
+        if (rtl_graphics_hiz() && !hz_monotone)
             std::fprintf(stderr,
-                         "aurora-gfx-rtl: Hi-Z deferred for stencil-aware "
-                         "early-Z; using the exact per-fragment test\n");
+                         "aurora-gfx-rtl: Hi-Z deferred for non-monotone "
+                         "depth compare %u; using the exact per-fragment/"
+                         "per-sample early-Z test\n", depth_func);
         const aurora::DispatchResult ez_result =
             device->backend->rop(ez, device->memory);
         if (!ez_result.ok) {
@@ -5866,11 +5873,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                          "aurora-gfx-rtl: early-Z deferred for alpha-to-"
                          "coverage/alpha-to-one at %ux MSAA; shading every "
                          "covered pixel\n", samples);
-        } else if (!early_z_monotone) {
+        } else if (noteq_depth_write_deferred) {
             std::fprintf(stderr,
-                         "aurora-gfx-rtl: early-Z deferred for non-monotone "
-                         "depth compare %u; shading every rasterized "
-                         "fragment\n", depth_func);
+                         "aurora-gfx-rtl: early-Z deferred for NOTEQUAL depth "
+                         "compare with depth writes (same-draw ordering); "
+                         "shading every rasterized fragment\n");
         }
     }
 
