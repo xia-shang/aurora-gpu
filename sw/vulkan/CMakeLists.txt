@@ -238,7 +238,7 @@ add_custom_target(shader_llm_features ALL
   DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
 
 # GLSL.std.450 breadth kernels (float and integer).
-foreach(shader glsl_math glsl_math_rtl glsl_int switch atomic atomic64 atomic64_breadth int64_alu int64_wide int64_mem int64_shared vec128_mem)
+foreach(shader glsl_math glsl_math_rtl glsl_int switch atomic atomic64 atomic64_breadth int64_alu int64_wide int64_mem int64_shared vec128_mem int64_ops int64_vec)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -276,6 +276,37 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_mat_transform_vert ALL
   DEPENDS "${DEMO_SPV_DIR}/mat_transform.vert.spv")
+
+# 64-bit integer vertex/fragment stages (64-bit push constants, 32-bit flat
+# varying and 32-bit colour output) plus negative-matrix shaders.
+foreach(spec "int64_push.vert:int64_push_vert:vertex"
+        "int64_push.frag:int64_push_frag:fragment"
+        "int64_stage_bad.frag:int64_stage_bad_frag:fragment")
+  string(REPLACE ":" ";" parts "${spec}")
+  list(GET parts 0 name)
+  list(GET parts 1 target)
+  list(GET parts 2 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${name}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+            -o "${DEMO_SPV_DIR}/${name}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+    COMMENT "glslangValidator ${name} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_${target} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${name}.spv")
+endforeach()
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/int64_fp64_bad.comp.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/int64_fp64_bad.comp"
+          -o "${DEMO_SPV_DIR}/int64_fp64_bad.comp.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/int64_fp64_bad.comp"
+  COMMENT "glslangValidator int64_fp64_bad.comp"
+  VERBATIM)
+add_custom_target(shader_int64_fp64_bad_comp ALL
+  DEPENDS "${DEMO_SPV_DIR}/int64_fp64_bad.comp.spv")
 
 # G2.4 divergence/reconvergence differential shaders.
 foreach(shader divergent_nested divergent_loop divergent_phi guard_loop
@@ -919,6 +950,8 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_switch shader_atomic shader_atomic64 shader_atomic64_breadth
   shader_int64_alu shader_int64_wide shader_int64_mem shader_int64_shared
   shader_vec128_mem
+  shader_int64_ops shader_int64_vec shader_int64_push_vert
+  shader_int64_push_frag shader_int64_stage_bad_frag shader_int64_fp64_bad_comp
   shader_triangle_vert
   shader_triangle_frag shader_cube_vert shader_cube_frag shader_depth_tri_vert
   shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
@@ -1395,6 +1428,7 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_glsl_math_rtl shader_switch shader_atomic shader_atomic64
   shader_atomic64_breadth shader_int64_alu shader_int64_wide shader_int64_mem
   shader_int64_shared shader_vec128_mem
+  shader_int64_ops shader_int64_vec shader_int64_push_vert shader_int64_push_frag
   shader_storage_image shader_storage_image_rtl shader_descriptor_indexing
   shader_bda shader_subgroup_vote shader_subgroup_arith
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent

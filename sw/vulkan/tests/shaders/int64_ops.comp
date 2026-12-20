@@ -1,0 +1,46 @@
+// 64-bit integer operation breadth vector (compute):
+// GLSL int64_t/uint64_t min/max/clamp/abs, bitCount/findLSB/findMSB,
+// rotate idioms, integer<->binary32 conversions (saturating/round-to-even),
+// 64-bit push-constant loads and 64-bit vector storage-buffer layout.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+layout(std430, binding = 0) buffer B { uint64_t v[]; };
+layout(push_constant) uniform P { uint64_t seed; } pc;
+layout(local_size_x = 32) in;
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint64_t a = v[2u * i] ^ pc.seed;
+    uint64_t b = v[2u * i + 1u];
+    int64_t sa = int64_t(a);
+    int64_t sb = int64_t(b);
+    uint base = 64u + i * 20u;
+
+    v[base + 0u] = max(a, b);
+    v[base + 1u] = min(a, b);
+    v[base + 2u] = uint64_t(max(sa, sb));
+    v[base + 3u] = uint64_t(min(sa, sb));
+    v[base + 4u] = clamp(a, b, uint64_t(5));
+    v[base + 5u] = uint64_t(clamp(sa, sb, int64_t(5)));
+    v[base + 6u] = uint64_t(abs(sa));
+    v[base + 7u] = bitCount(a);
+    v[base + 8u] = uint64_t(findLSB(a));
+    v[base + 9u] = uint64_t(findMSB(a));
+    v[base + 10u] = uint64_t(findMSB(sa));
+
+    uint c = uint(b) & 63u;
+    v[base + 11u] = (a << c) | (a >> ((64u - c) & 63u));
+    v[base + 12u] = (a >> c) | (a << ((64u - c) & 63u));
+
+    v[base + 13u] = uint64_t(floatBitsToUint(float(a)));
+    v[base + 14u] = uint64_t(floatBitsToUint(float(sa)));
+    v[base + 15u] = uint64_t(uintBitsToFloat(uint(b)));
+    v[base + 16u] = uint64_t(int64_t(uintBitsToFloat(uint(b))));
+
+    u64vec2 x = u64vec2(a, b);
+    u64vec2 y = u64vec2(b, a);
+    u64vec2 z = x + y;
+    v[base + 17u] = z.x;
+    v[base + 18u] = z.y;
+    v[base + 19u] = uint64_t((a > b) ? a : b) ^ uint64_t((sa < sb) ? sa : sb);
+}

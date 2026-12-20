@@ -1,0 +1,16 @@
+// 64-bit integer vector storage-buffer layout vector: std430 u64vec2 stride
+// (16 bytes), component-wise add/max/abs and component round-trips.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+layout(std430, binding = 0) buffer B { u64vec2 v[]; };
+layout(local_size_x = 1) in;
+
+void main() {
+    u64vec2 a = v[0];
+    u64vec2 b = v[1];
+    v[2] = a + b;
+    v[3] = u64vec2(a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y);
+    int64_t sa = int64_t(a.x);
+    int64_t sb = int64_t(b.y);
+    v[4] = u64vec2(uint64_t(abs(sa)), uint64_t(abs(sb)));
+}

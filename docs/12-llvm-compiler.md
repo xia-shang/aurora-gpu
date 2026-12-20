@@ -25,7 +25,7 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI; `discard`/`OpKill`, `FragCoord`, `FrontFacing`, flat/integer varyings, bounded `OpDPdx`/`OpDPdy`/`OpFwidth` |
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
 | Storage images | **Working (G5 compute increment, RGBA8)** | `layout(rgba8) uniform image2D` `imageLoad`/`imageStore`/`imageSize` lowered to guarded `LDG`/`STG`/`LDC` plus `@aurora.storage_image_{load,store,dim}`; RefBackend + RTL `storage_image` tests, exact byte comparison and robust OOB read/write |
-| GLSL.std.450 | **Working (common subset)** | `FClamp/FMin/FMax/Sqrt/FAbs/Floor/Ceil/Trunc/Fract/SAbs` and signed/unsigned min/max/clamp; `glsl_math`, `glsl_int` differentials |
+| GLSL.std.450 | **Working (common subset)** | `FClamp/FMin/FMax/Sqrt/FAbs/Floor/Ceil/Trunc/Fract/SAbs/SSign` and signed/unsigned min/max/clamp plus `FindILsb/FindSMsb/FindUMsb` for 32/64-bit integers; `glsl_math`, `glsl_int`, `int64_ops` differentials |
 | Integer atomics | **Working (32/64-bit all selectors, global + shared)** | SPIR-V `OpAtomicIAdd/ISub/SMin/SMax/UMin/UMax/And/Or/Xor/Exchange/CompareExchange` over `StorageBuffer`/`Workgroup` pointers lower to AISA `ATOM`/`ATOMS`; `atomic.spv` runs on RefBackend and the RTL `SimBackend`; 64-bit global/shared all-selector forms lower to `ATOM`/`RED`/`ATOMS` `.U64` (with `.S64` signed MIN/MAX) and run on both backends (`atomic64.spv`, `atomic64_breadth.spv`); FP, sub-word and 16-byte atomics rejected |
 | `OpSwitch` | **Working (uniform selector)** | lowered to an equality/branch chain; `switch.comp` differential |
 | Differential evidence | **Recorded before legacy removal** | the pre-removal `llvm_compiler` test compiled every category with both compilers and checked local size/binding parity; vecadd/SAXPY executed bit-identically |
@@ -412,9 +412,10 @@ stages.
 Clustered/partitioned subgroup operations (`OpCapability
 GroupNonUniformClustered`, `ClusteredReduce`, partitioned forms), non-Subgroup
 scopes, subgroup use in vertex/fragment shaders, and 64-bit/8/16-bit subgroup
-reductions or shuffles (which need `VK_KHR_shader_subgroup_extended_types` /
-`shaderInt64`) are rejected with explicit diagnostics rather than partially
-lowered.
+reductions or shuffles (which need the unadvertised
+`VK_KHR_shader_subgroup_extended_types` extension; core `shaderInt64` alone
+does not extend subgroup values) are rejected with explicit diagnostics rather
+than partially lowered.
 
 ### Matrices, helper functions and the scalar GPR budget
 
@@ -481,8 +482,8 @@ Explicitly rejected with a diagnostic (no partial lowering):
 - specialization-constant `OpSpecConstantOp`/`OpExecutionModeId`, mipmapped
   sampling, storage-image atomics and non-RGBA8 storage formats,
   lane-varying `OpSwitch`, and the deferred 64-bit forms listed above
-  (saturating/128-bit results, 16-byte atomics, vector 64-bit memory,
-  unstructured i64 CFG);
+  (saturating/128-bit results, 16-byte atomics, 64-bit graphics stage I/O,
+  `Float64` conversions, vector `OpPhi`, unstructured i64 CFG);
   32-bit integer division/remainder also remains rejected (only the bounded
   64-bit slice has divide/remainder AISA ops);
 - subgroup clustered/partitioned operations (`GroupNonUniformClustered`,
@@ -550,6 +551,22 @@ ctest --test-dir build/vulkan --output-on-failure        # 39 entries (13 RTL en
   partial second wave is exercised at block 48; the fast RTL model has two
   resident warps, so the block-128 RefBackend/CPU test is not run on the fast
   model — the wide 4-warp model can execute it);
+- G5.x scalar 64-bit integer breadth: `int64_ops.spv` (722 AISA words,
+  directed + 4 random 32-lane batches) exercises unsigned/signed min/max/
+  clamp, `SAbs`, `bitCount`/`findLSB`/`findMSB`, rotate idioms, exact
+  i64<->f32 conversions (rounding/saturation/NaN boundaries), 64-bit push
+  constants and `u64vec2` local operations; `int64_vec.spv` (57 words)
+  checks the std430 `u64vec2` 16-byte stride and component operations;
+  `int64_extended` is a raw SPIR-V module covering `OpIAddCarry`/
+  `OpISubBorrow`/`OpUMulExtended`/`OpSMulExtended`/`OpBitField*`/
+  `OpBitReverse`/`OpBitCount`; `int64_push.vert` (178 warp instructions)
+  and `int64_push.frag` (166) execute 64-bit push-constant arithmetic and
+  rotate/compare/select on 64/64 staging records against RefBackend and the
+  RTL `SimBackend`.  Negative matrix: 64-bit graphics stage I/O
+  (`int64_stage_bad.frag`), `Float64` conversions (`int64_fp64_bad.comp`)
+  and 64-bit `OpSwitch` selectors reject loudly.  The extension feature test
+  checks `shaderInt64` through both the core and `Features2` queries and device
+  creation.
 - G5 general-compute storage images: `storage_image.spv` (16×16 RGBA8,
   `imageLoad`/`imageStore`/`imageSize`) copies one image to another and
   `test_llvm_compiler` compares every byte on RefBackend; a 3×3 grid over a

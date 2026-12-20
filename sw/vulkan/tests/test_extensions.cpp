@@ -161,6 +161,8 @@ int main() {
         EXPECT(timeline.timelineSemaphore == VK_TRUE,
                "timelineSemaphore advertised");
         EXPECT(sync2.synchronization2 == VK_TRUE, "synchronization2 advertised");
+        EXPECT(f2.features.shaderInt64 == VK_TRUE,
+               "shaderInt64 advertised");
         EXPECT(coop.cooperativeMatrix == VK_TRUE,
                "cooperativeMatrix advertised");
         EXPECT(coop.cooperativeMatrixRobustBufferAccess == VK_TRUE,
@@ -179,6 +181,16 @@ int main() {
                "bufferDeviceAddress advertised");
         EXPECT(bda.bufferDeviceAddressCaptureReplay == VK_FALSE,
                "bufferDeviceAddress capture replay not claimed");
+    }
+
+    {
+        VkPhysicalDeviceFeatures core{};
+        vkGetPhysicalDeviceFeatures(phys, &core);
+        EXPECT(core.shaderInt64 == VK_TRUE,
+               "core feature query advertises shaderInt64");
+        EXPECT(core.shaderFloat64 == VK_FALSE &&
+                   core.shaderInt16 == VK_FALSE,
+               "Float64/Int16 remain unadvertised");
     }
 
     // ---- cooperative matrix properties -----------------------------------
@@ -377,6 +389,7 @@ int main() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
     bda.bufferDeviceAddress = VK_TRUE;
     base.features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
+    base.features.shaderInt64 = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
     s16.pNext = &s8;

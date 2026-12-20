@@ -1,7 +1,7 @@
 #version 450
 // Negative case: 64-bit subgroup reductions require
-// VK_KHR_shader_subgroup_extended_types and shaderInt64, neither of which is
-// implemented/advertised.
+// VK_KHR_shader_subgroup_extended_types, which is not advertised even though
+// core scalar shaderInt64 is.
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_shader_subgroup_extended_types_int64 : require

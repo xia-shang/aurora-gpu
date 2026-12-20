@@ -259,6 +259,20 @@ and Vulkan `SimBackend`; shared/constant 128-bit forms, 16-byte atomics and
 non-serialised weak/scoped ordering remain outside the contract and
 fault/reject loudly.
 
+The Vulkan ICD advertises `shaderInt64` for scalar 64-bit integer shaders.
+The missing high-level operations lower onto the existing 64-bit ALU/memory
+words plus the 32-bit `POPC`/`CLZ`/`BREV` helpers: SPIR-V
+`OpBitFieldInsert`/`OpBitFieldSExtract`/`OpBitFieldUExtract`,
+`OpBitReverse`/`OpBitCount`, `OpIAddCarry`/`OpISubBorrow`,
+`OpUMulExtended`/`OpSMulExtended`, GLSL `SAbs`/`SSign`/min/max/clamp and
+`FindILsb`/`FindSMsb`/`FindUMsb`, rotate idioms (LLVM funnel-shift
+intrinsics), and exact integer<->binary32 conversions (round-to-nearest-even
+for integer to float, truncating saturating bounds and NaN-to-zero for float
+to integer).  64-bit push constants, storage/shared scalar and vector layouts
+(`u64vec2` is 16 bytes in std430), and compute/vertex/fragment stages work on
+both backends.  64-bit graphics stage inputs/outputs and `Float64`
+conversions are rejected loudly rather than truncated.
+
 ## 5. FP class (1)
 
 IEEE-754 binary32 unless `typ` says otherwise. Round-to-nearest-even; denormals

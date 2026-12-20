@@ -607,9 +607,13 @@ split/merge, 64-bit line coalescing, RTL + compiler + `SimBackend`) lands as
 G2.8; G2.9 adds bounded 64-bit shared loads/stores (`int64_shared`:
 `LDS.64`/`STS.64`); G2.9b extends 64-bit atomics to all eight selectors on
 global `ATOM`/`RED` and shared `ATOMS` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`,
-`.U64`/`.S64` MIN/MAX).  128-bit/saturating results, 16-byte/vector memory,
-scoped class-7 RTL forms, gem5 updates for the new ops and `shaderInt64`
-advertisement stay deferred.  They pass the emulator corpus (391 tests, 5 skipped), the host
+`.U64`/`.S64` MIN/MAX).  G5.x completes the scalar SPIR-V 64-bit breadth
+(bitfield/bitreverse/bitcount, carry/borrow/extended multiply, rotates,
+GLSL builtins, exact i64<->f32 conversions, 64-bit push constants, `u64vec2`
+storage layout, compute/vertex/fragment) and advertises `shaderInt64`; 128-bit/
+saturating results, 16-byte/128-bit vector memory, 64-bit graphics stage I/O,
+`Float64`, scoped class-7 RTL forms and gem5 updates for the new ops remain
+deferred.  They pass the emulator corpus (391 tests, 5 skipped), the host
 interpreter differential (27/27 vectors) and the native gem5 L0 gate
 (`run_arch_gate.sh --strict`, 27/27 vectors).
 **Remaining G1 work is not done** — the weak/TSO memory system, the v2-L
@@ -1688,10 +1692,29 @@ arrays and image arrays are rejected at layout creation.
 `vkGetBufferDeviceAddress`, `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, and
 SPIR-V `PhysicalStorageBuffer` pointers (`OpConvertUToPtr`/`OpConvertPtrToU`,
 `OpLoad`/`OpStore`) lowered to 64-bit `LDG`/`STG`/`IMAD.WIDE`.  The RTL has no
-64-bit ALU, so BDA is hidden on `AURORA_VK_BACKEND=sim`, rejected at
-device/pipeline creation, and the compiler emits a `PhysicalStorageBuffer`
-diagnostic rather than narrowing the pointer.  **Verification:** V0/V5
-compiler+RefBackend tests and the RTL descriptor-array row.
+narrow-address compile path for `PhysicalStorageBuffer`/`inttoptr`, so BDA
+is hidden on `AURORA_VK_BACKEND=sim`, rejected at device/pipeline creation,
+and the compiler emits a `PhysicalStorageBuffer` diagnostic rather than
+narrowing the pointer.  **Verification:** V0/V5 compiler+RefBackend tests and
+the RTL descriptor-array row.
+
+**Scalar 64-bit integer breadth and shaderInt64 (G5.x increment).** The LLVM
+front-end and backend complete the bounded scalar SPIR-V 64-bit surface on the
+existing AISA v2 class-7/memory words and 32-bit POPC/CLZ/BREV: bitfield
+insert/extract, bit-reverse/count, carry/borrow and extended multiply, GLSL
+`SAbs`/`SSign`/min/max/clamp and `FindILsb`/`FindSMsb`/`FindUMsb`, rotate
+idioms, exact integer<->binary32 conversions (round-to-nearest-even and
+saturating truncation, NaN-to-zero), 64-bit push-constant members, scalarised
+`u64vec2` std430 storage layout, and `llvm.*` intrinsic recognition for
+`instcombine` output (`abs`/`smin`/`smax`/`umin`/`umax`/`fshl`/`fshr`/
+`usub.sat`/`fabs`).  The class-0 `SETP` unsigned-selector encoding is fixed so
+32-bit signed/unsigned compares match the emulator and RTL.  `int64_ops`,
+`int64_vec`, `int64_extended`, `int64_push.vert` and `int64_push.frag`
+(RefBackend + RTL `SimBackend`) cover directed/random compute and
+vertex/fragment staging; 64-bit graphics stage I/O and `Float64` conversions
+are rejected loudly.  The ICD sets `VkPhysicalDeviceFeatures::shaderInt64`
+true and `llm_extensions` checks the core and `Features2` queries and device
+creation.  **Verification:** V0/V2/V5 compiler, RefBackend and RTL rows.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|

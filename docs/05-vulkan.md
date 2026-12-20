@@ -67,9 +67,15 @@ compute dispatch (`copy_commands2_host`, `copy_commands2_negative_host`,
 `copy_commands2_rtl`).
 
 The general-compute subset is implemented and advertised only where it
-executes: FP16 (`shaderFloat16`) and INT8 arithmetic, 16/8-bit storage buffers,
-packed INT8 dot products (`OpSDot`/`OpUDot` and saturating variants), atomics,
-shared memory, timeline semaphores, `synchronization2`, and bounded wave32
+executes: FP16 (`shaderFloat16`) and INT8 arithmetic, scalar 64-bit integers
+(`shaderInt64`: arithmetic, bitfield/bitreverse/bitcount, carry/borrow and
+extended multiply, rotates, signed/unsigned compares/selects/shifts,
+GLSL min/max/clamp/abs/sign and find-bit builtins, exact integer<->binary32
+conversions, 64-bit push constants, storage/shared scalar and `u64vec2`
+layouts, and compute/vertex/fragment stages — with 64-bit graphics stage I/O
+and `Float64` rejected loudly), 16/8-bit storage buffers, packed INT8 dot
+products (`OpSDot`/`OpUDot` and saturating variants), atomics, shared memory,
+timeline semaphores, `synchronization2`, and bounded wave32
 subgroup operations (Vulkan 1.1 `VkPhysicalDeviceSubgroupProperties`/Vulkan 11
 properties: size 32, compute stage, basic/vote/arithmetic/ballot/shuffle/
 shuffle-relative/quad; clustered/partitioned and 64-bit extended types are not
@@ -130,7 +136,7 @@ byte-exact rows are `geometry_staging_host` and `geometry_staging_rtl`.
 | Textures / samplers | **G6 software + RTL TMU increments 1–10 (G6.6b–k):** sampled 2D images, bounded 2D arrays (up to 64 layers) and bounded cube/cube-array images (6 faces per cube up to 60 face layers) (RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC 4x4/6x6/8x8 UNORM/sRGB or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with derivative-based implicit LOD (bias + integer-quantized `minLod`/`maxLod` clamp) and trilinear blending; `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod` lower to class-5 `TEX.GRAD`, explicit Lod 0 to `TEX`, and `OpImageFetch` to `TLD` (`TXL` for raw kernels). Integer `usampler2D`/`usampler2DArray`/`usamplerCube[Array]`/`isampler2D[Array]` sampling returns raw `uvec4`/`ivec4` words (nearest-only, one mip, no implicit LOD) with zero/sign extension of 8-bit channels. G6.6j adds `sampler2DArray`/`usampler2DArray`/`isampler2DArray`/`sampler2DArrayShadow`, vec3/ivec3/vec4 coordinates and layer selection; G6.6k adds `samplerCube`/`samplerCubeArray` (+ integer/shadow variants) with vec3/vec4 direction coordinates, exact fixed-point face selection (`+X,-X,+Y,-Y,+Z,-Z`, signed sc/tc, Q16.16 S/T), cube layer `face + cubeIndex*6`, tightly packed layer-major mip layouts, seamless cross-face filtering within a cube (G6.6n) and deterministic code-3 faults for zero directions/out-of-range cube indices. The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC/ASTC decode, the TMU selects the mip, G6.6o forms the derivative covariance for rotated elliptical anisotropy (major-eigenvector taps, minor-axis LOD, bounded 1/2/4/8-tap budget) and supports implicit-LOD cube/cube-array shadow compare through `TEX.CUBE`; G6.6l adds bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W) and G6.6p extends the bounded anisotropy contract to volumes (U/V/W footprint, capped UV×W sub-samples) and shadow-compare anisotropy on 2D/array/cube/cube-array/volume depth formats | R8/RG8 integer formats, anisotropy above 8 taps, 3D/multisample-array images, other ASTC footprints/HDR/3-4 partitions, 4 TMUs/SM, MSAA derivatives, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | Query pools | Timestamp and occlusion pools: create/destroy, host and command-buffer reset, 32/64-bit results with availability, WAIT/PARTIAL bits, `vkCmdCopyQueryPoolResults` into a device buffer; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion counts passed fragments (1x) or passed samples (4x/8x) exactly per draw/multi-draw range, with `occlusionQueryPrecise` advertised; GPU path is CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit device-memory increment; pipeline-statistics pools remain rejected loudly. `VK_EXT_conditional_rendering` (32-bit predicate, inverted bit, CP `COND_BEGIN`/`COND_END`, conditional draws and dispatches, occlusion-query-result gating) is implemented on host and RTL. See §5.5 and §5.6 | Pipeline statistics, 64-bit/compare-op conditional predicates, inherited/secondary conditional rendering |
-| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, **wave32 subgroup `GroupNonUniform` vote/ballot/shuffle/quad/reduction/scan and subgroup builtins**, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`), **`PhysicalStorageBuffer` + `OpConvertUToPtr`/`OpConvertPtrToU`** (64-bit `LDG`/`STG`/`IMAD.WIDE`), **dynamic storage-buffer descriptor-array indexing**; vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
+| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, **scalar 64-bit integer ops/builtins/conversions and i64<->f32** (`shaderInt64`, including bitfield/reverse/count, carry/borrow/extended multiply, rotates and 64-bit push constants), **wave32 subgroup `GroupNonUniform` vote/ballot/shuffle/quad/reduction/scan and subgroup builtins**, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`), **`PhysicalStorageBuffer` + `OpConvertUToPtr`/`OpConvertPtrToU`** (64-bit `LDG`/`STG`/`IMAD.WIDE`), **dynamic storage-buffer descriptor-array indexing**; vertex/fragment staging subset (scalar 64-bit arithmetic with 32-bit stage I/O); `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops); 64-bit stage I/O and `Float64` rejected |
 | CTS | Not started | No conformance claim |
 
 ## 2. Exposed subset
@@ -163,9 +169,11 @@ Core `VkPhysicalDeviceFeatures` are false except
 `shaderStorageBufferArrayDynamicIndexing` (required for the implemented
 storage-buffer descriptor-array indexing), `occlusionQueryPrecise` (G6.9b:
 the occlusion counter is exact and accumulated in a 64-bit device counter),
-and `sampleRateShading` (G6.5: 4×/8× MSAA with fractional `minSampleShading` in (0, 1] and centroid/Sample input qualifiers).
+`sampleRateShading` (G6.5: 4×/8× MSAA with fractional `minSampleShading` in (0, 1] and centroid/Sample input qualifiers),
+and `shaderInt64` (G5.x: bounded scalar 64-bit integer shaders across
+compute/vertex/fragment; 64-bit stage I/O and `Float64` remain rejected).
 Every other optional core feature (`geometryShader`, `tessellationShader`,
-`sparseBinding`, `shaderFloat64`, `shaderInt64`, `shaderInt16`,
+`sparseBinding`, `shaderFloat64`, `shaderInt16`,
 `imageCubeArray`, `dualSrcBlend`, `logicOp`, `depthClamp`,
 `samplerAnisotropy`, robust buffer access and vertex/fragment stage
 atomics/stores) reports false.  The implemented
