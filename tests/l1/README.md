@@ -22,6 +22,11 @@ The bench checks:
 * an uncached atomic RMW that invalidates the cached line;
 * flush dropping the line so the next read refills.
 
+The default bench keeps full-line fills (58/58 checks in 410 cycles). The
+opt-in bounded sector-fill behavior is exercised separately by
+`tests/sector/run.sh l1` (`AURORA_SECTOR_FILL=1`, 48 checks in 600 cycles)
+without changing this default contract.
+
 ```sh
 tests/l1/run.sh              # elaborate if needed, build and run
 SKIP_RTL=1 tests/l1/run.sh   # reuse hw/build/rtl-l1/L1D.sv

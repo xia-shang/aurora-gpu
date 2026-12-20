@@ -142,6 +142,25 @@ every block and `build_sim.sh` re-runs the top on every build.
 
 ### 2.3 Mechanical ABI check
 
+**G3.5d sector-fill ABI note.** `AuroraConfig.sectorFill` (default `false`;
+`AURORA_SECTOR_FILL=1`) is part of the same `SimConfig` contract, so the
+default block builds and opt-in sector-fill block builds must use the same
+environment. `AuroraMemReq`/`AuroraMemResp` carry a 2-bit `sectorMask`
+sideband (bit `s` = 32-byte sector `s` at line offset 32·s) that widens the
+existing 512-bit memory ports inside `AuroraMemPort` without adding a new
+transaction shape; all masters drive the full mask unless they are the opt-in
+L1D/L2 sector-fill path. `L2Stats` gains eleven sector-fill fields and the CU
+perf bundle five L1D sector-fill fields, so the flattened `L2`/`CU`/top port
+counts grow by those read-only outputs (measured after the fresh build below).
+`tests/sector/run.sh` elaborates standalone L1D/L2 benches with
+`AURORA_SECTOR_FILL=1` into `build/rtl-l1-sf`/`build/rtl-l2-sf`; the default
+`build/rtl-blocks` build stays `sectorFill=false` and keeps the pre-G3.5d
+behavior/port semantics aside from the extra sideband/stats bits. A fresh
+default `JOBS=2 scripts/build_sim.sh` on this revision measured block sbt 205 s
+(`L2` 7.9 s, `GpuMcu` 2.4 s, `CP` 2.3 s, `ROP` 9.4 s, `CU` 181.1 s), top 9 s,
+ABI `L2 266 / GpuMcu 221 / CP 395 / ROP 108 / CU 180` all OK, and Verilator
+393.605 s (69 modules, 303 C++ files, 2.30 GB alloc).
+
 `scripts/check_block_abi.py` compares the generated files without running
 Verilator:
 
@@ -171,18 +190,22 @@ Result on the measured revision:
 
 | Block | Ports | Top instances | Extra ports kept by the standalone block | Monolithic table |
 |---|---|---|---|---|
-| `L2` | 251 | 1 | — | match |
-| `GpuMcu` | 215 | 1 | — | match |
-| `CP` (`CommandProcessor`) | 384 | 1 | — | match |
-| `ROP` | 105 | 1 | — | match |
-| `CU` (`ComputeUnit`, fast) | 173 | 1 | — | match |
-| `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`) | 169 | 2 | — | pass |
+| `L2` | 266 | 1 | — | match |
+| `GpuMcu` | 221 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 395 | 1 | — | match |
+| `ROP` | 108 | 1 | — | match |
+| `CU` (`ComputeUnit`, fast) | 180 | 1 | — | match |
+| `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`, pre-G3.5d) | 169 | 2 | — | pass |
 
 The `ROP` count includes the two G6.5h `RopConfig` inputs
 (`alphaToCoverage`/`alphaToOne`) and the A4a/A1e `memFault` translation-fault
-input. The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
-`AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`); the ABI check
-reports `L2 239 / GpuMcu 215 / CP 384 / ROP 106 / CU 173` ports, all OK. The standalone blocks keep ports that
+input. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
+block's `AuroraMemPort` request/response and the new `SECTOR_*` read-only stats
+outputs: the fresh default-block check on this revision reports
+`[abi] L2: 266 / GpuMcu: 221 / CP: 395 / ROP: 108 / CU: 180 ports, all OK`
+(previous pre-G3.5d table was `L2 251 / GpuMcu 215 / CP 384 / ROP 105 / CU
+173`). The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
+`AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`). The standalone blocks keep ports that
 firtool drops from the monolithic instance (unused or optimised away in
 context); the top connects all of them,
 leaving open the outputs it does not consume (`/* unused */`). That is the
@@ -434,7 +457,7 @@ output is 25.9 MB / 326 037 lines → 419 KB / 5 497 lines. With
 per slice, or two per slice when `AURORA_L2_BANKED=1` splits the set state
 into even/odd banks; the per-slice set count is `SETS / slices` and the port
 contract above is unchanged. The per-slice L2 counter vectors widened to 16
-slots (the L2 block now has 251 ports in the default build: 239 before G4.2f plus policy/scrub control inputs and the 8 new stats outputs) and the top
+slots (the L2 block now has 266 ports in the default build: 251 before G3.5d plus the 4 `sectorMask` sideband fields and 11 sector-fill stats outputs) and the top
 connects the extra ports; the ABI check passes for the default and 16-slice
 pipelined/banked/QoS builds. Measured elaboration/build cost for the opt-in
 16-slice pipelined+banked+QoS model (`AURORA_L2_SLICES=16 AURORA_L2_PIPE=1

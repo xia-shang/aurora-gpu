@@ -329,6 +329,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   io.mem.req.bits.atomicData := 0.U
   io.mem.req.bits.atomicCmp := 0.U
   io.mem.req.bits.atomicSigned := false.B
+  io.mem.req.bits.sectorMask := MemSector.full(c)
 
   def alignDown64(a: UInt): UInt = Cat(a(c.addrBits - 1, 6), 0.U(6.W))
   def wordOf(bits: UInt, i: Int): UInt = bits(32 * i + 31, 32 * i)

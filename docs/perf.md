@@ -61,16 +61,21 @@ AuroraTop
   two bank-concurrency counters), and an opt-in FR-FCFS-like external-port
   scheduler (`AURORA_L2_QOS=1` / `L2_QOS_CTL`) with row/priority/age/class
   counters. The serial default keeps one single-outstanding external stream
-  and `L2_BANKS=0`. The ECC, sector, compression, per-slice, banked and A3b/QoS
-  counters are real (no longer stubs). `lts__*` are the L2 boundary; `dram__*`
-  are the external harness memory port.
+  and `L2_BANKS=0`. **G3.5d** adds opt-in bounded sector-fill MSHRs
+  (`AuroraConfig.sectorFill`, `AURORA_SECTOR_FILL=1`, default false) with
+  request/response sector masks through the L1D/L2 path and evidence in the
+  disjoint `0x1d40..0x1d7c` (`SECTOR_*`) window; default full-line behavior
+  and cycles are unchanged. The ECC, sector, compression, per-slice, banked,
+  A3b/QoS and sector-fill counters are real (no longer stubs). `lts__*` are
+  the L2 boundary; `dram__*` are the external harness memory port.
 
 All performance counters live in the `0x0200..0x12ff`, `0x1300..0x1348`,
 `0x13b0..0x13e8`, `0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df`,
 `0x14e0..0x14f4`, `0x1520..0x1558`, `0x1560..0x1598` (L1D v2),
 `0x15b0..0x15e8` (L1I v2), `0x15ec..0x15fc` (multi-level Hi-Z evidence),
 `0x16c0..0x16dc` (A3b L2 pipe), `0x1b00..0x1cff` (extended 16-slice L2
-counters) and `0x1d00..0x1d27` (A3b scheduler/bank counters) MMIO windows,
+counters), `0x1d00..0x1d27` (A3b scheduler/bank counters) and
+`0x1d40..0x1d7c` (G3.5d sector-fill evidence) MMIO windows,
 are cleared by `PERF_CTL.clear`, and
 are free-running between clears. A script that runs several kernels can
 therefore be sampled once at the end (all counters aggregate) while the trace
@@ -507,6 +512,43 @@ The scheduler is active only on the `L2Sliced` multi-slice external port
 (2..16 slices); single-slice builds have one FIFO core stream. The window is
 disjoint from the existing `0x1880..0x18e7` shared-MMU block and
 `tests/test_host_regs.py` pins every offset.
+
+**G3.5d sector-fill evidence window (`0x1d40..0x1d7c`, `SECTOR_BASE`).**
+These free-running counters are zero when `sectorFill=false` (the default
+build/cycle contract), and reset by `PERF_CTL.clear`:
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1d40` | `SECTOR_CFG` | RO | bit0 sectorFill enabled, `[8:1]` sectors per line (2) |
+| `0x1d44` | `SECTOR_L1_FILLS` | RO | L1D external fill requests (all CUs) |
+| `0x1d48` | `SECTOR_L1_FILL_SECTORS` | RO | sectors requested by those L1D fills |
+| `0x1d4c` | `SECTOR_L1_INSTALLS` | RO | sectors installed into L1D |
+| `0x1d50` | `SECTOR_L1_REPLAYS` | RO | L1D follow-up fills for late-merged sectors |
+| `0x1d54` | `SECTOR_L1_PARTIAL_FILLS` | RO | L1D fills requesting fewer than all sectors |
+| `0x1d58` | `SECTOR_L2_READS` | RO | L2 read sectors requested |
+| `0x1d5c` | `SECTOR_L2_HITS` | RO | L2 read sectors already valid |
+| `0x1d60` | `SECTOR_L2_MISSES` | RO | L2 read sectors not valid |
+| `0x1d64` | `SECTOR_L2_FILLS` | RO | L2 fill transactions (including bypass) |
+| `0x1d68` | `SECTOR_L2_FILL_SECTORS` | RO | L2 fill sectors requested |
+| `0x1d6c` | `SECTOR_L2_INSTALLS` | RO | sectors installed into L2 |
+| `0x1d70` | `SECTOR_L2_PARTIAL_FILLS` | RO | L2 fills requesting fewer than all sectors |
+| `0x1d74` | `SECTOR_L2_PARTIAL_INSTALLS` | RO | L2 fills installing fewer than all sectors |
+| `0x1d78` | `SECTOR_L2_UPGRADES` | RO | L2 in-place fills of a partially valid line |
+| `0x1d7c` | `SECTOR_L2_MASK_MERGES` | RO | L2 MSHR merges that widened the sector mask |
+
+The 16 registers are disjoint from `0x1d00..0x1d27` (scheduler/bank) and
+`0x1e00..0x1e73` (COPY/FILL); `tests/test_host_regs.py` checks both the
+disjointness and the `sim/main.cpp` constants. The bounded external contract
+is: the line ABI stays 64 B (one backing read per fill); the request mask
+selects sectors to fetch/install and the response mask bounds what a requester
+may install. L1D fills from L2 return only requested sectors; L2 masks
+invalid/unrequested sectors out of ECC decode/scrub and preserves their
+valid/dirty/compression state. L1D late sector merges after fill issue use a
+bounded replay (one follow-up fill per missing mask); L2 widens a same-line
+MSHR mask before response and still issues one external fill. Remaining
+limits: no 128 B lines or sector-granular external DRAM bandwidth, no
+separate per-sector MSHR entry (one line MSHR with a sector mask), and no
+policy sideband/epilogue change.
 
 `--l2 0` (or `AURORA_L2=0` in the environment) bypasses the cache at run time;
 the same binary then runs the pre-G4 path. `AURORA_L2=0` at **build** time
@@ -1531,6 +1573,24 @@ invalidation; and flush. Integrated smoke/coalescer cycles are unchanged
 (vecadd 1,018, shared_reduce 3,066, coalescer cases 1,018 on/off); the L2
 integration remains byte-identical and `l2_bench` moves to the 48 KiB working
 set in §6.1 because the larger L1 now absorbs a 32 KiB set.
+
+### 6.5b G3.5d sector-fill MSHR benches (opt-in, measured)
+
+`AURORA_SECTOR_FILL=1 tests/sector/run.sh l1|l2` builds the standalone L1D/L2
+with bounded sector-fill enabled and drives the directed plus seeded random
+benches (`tests/sector/`, also CTest `l1_sectorfill_rtl` / `l2_sectorfill_rtl`).
+L1D passes **48/48 checks in 600 cycles** (`fill_reqs=18 fill_sec=22
+installs=20 replays=2 partial_fills=14`, 26 checks cover partial one-sector
+fill/upgrade, same-sector merge, coalescing to one union-mask fill, valid-
+sector hit-under-miss, late-merge replay, partial write/atomic invalidation,
+per-sector poisoning and line ABI). L2 passes **79/79 checks in 1,615 cycles**
+(directed partial/upgrade/merge/hit-under-miss/dirty-preservation/cleanup/
+atomic/compression/ECC/scrub/coherence/invalidate plus 60 seeded random
+partial read/write/atomic rounds vs the sector-valid reference model).
+Default builds (`sectorFill=false`) are unchanged: L1D 410, L1I 306, L2 1,064
+cycles; the new `SECTOR_*` window reads zero and `SECTOR_CFG.bit0=0`. The
+Python reference model (`tests/test_sector_fill.py`) and host-window layout
+tests pin the bounded contract.
 
 ### 6.6 G3.5 L1I v2 counters and directed bench (measured)
 

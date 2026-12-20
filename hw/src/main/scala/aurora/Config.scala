@@ -42,6 +42,14 @@ case class AuroraConfig(
     /** G3.5 v2: L1I MSHR fill entries (same-line merge + hit-under-miss).
       * The external fill stream stays single-outstanding. */
     l1iMshrEntries: Int = 4,
+    /** G3.5d: opt-in bounded sector-granular fill MSHRs through the L1D/L2
+      * path. A miss that needs only one 32-byte sector installs only that
+      * sector; concurrent same-line requests coalesce and preserve untouched
+      * sector valid/dirty/compression state. The external line ABI stays a
+      * full 64-byte transaction (the response sector mask bounds what may be
+      * installed). Default false preserves every checked-in serial cycle and
+      * full-line fill contract. */
+    sectorFill: Boolean = false,
     l2Bytes: Int = 256 * 1024,
     addrBits: Int = 40,
     dataBits: Int = 512,

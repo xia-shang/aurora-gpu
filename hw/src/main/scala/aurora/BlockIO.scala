@@ -159,6 +159,18 @@ class L2Stats extends Bundle {
   val eccScrubFaults = UInt(32.W)
   val eccScrubPending = UInt(32.W)
   val eccScrubFault = UInt(32.W)
+  // G3.5d opt-in sector-fill MSHR evidence (zero when sectorFill=false).
+  val sectorReads = UInt(32.W)
+  val sectorHits = UInt(32.W)
+  val sectorMisses = UInt(32.W)
+  val sectorFillReqs = UInt(32.W)
+  val sectorFillRequested = UInt(32.W)
+  val sectorInstalls = UInt(32.W)
+  val sectorReplays = UInt(32.W)
+  val sectorPartialFills = UInt(32.W)
+  val sectorPartialInstalls = UInt(32.W)
+  val sectorUpgrades = UInt(32.W)
+  val sectorMaskMerges = UInt(32.W)
 }
 
 /** Named IO of the [[GpuMcu]] firmware/front-end processor. */
@@ -372,6 +384,12 @@ class CuPerfCounters(c: AuroraConfig) extends Bundle {
   val l1MshrEntries = UInt(32.W)
   val l1SectorBytes = UInt(32.W)
   val l1LineBytes = UInt(32.W)
+  // G3.5d opt-in L1D sector-fill evidence.
+  val l1SectorFillReqs = UInt(32.W)
+  val l1SectorFillRequested = UInt(32.W)
+  val l1SectorInstalls = UInt(32.W)
+  val l1SectorReplays = UInt(32.W)
+  val l1SectorPartialFills = UInt(32.W)
   val iReqs = UInt(32.W)
   val iHits = UInt(32.W)
   val iMemReqs = UInt(32.W)

@@ -69,7 +69,8 @@ Merged on master:
   CP-VM translation, firmware packet-producer jobs and `COPY_*` evidence;
   opt-in shared GPU MMU/TLB/PWC hierarchy; L1D/L1I v2 32 KiB 2-way caches +
   MSHRs; L2 1/2/4/8/16 hashed slices, banked storage, pipelined fabric, QoS,
-  ECC scrub-on-read + bounded global cache-policy hints; UMA/DRAM SoC path;
+  ECC scrub-on-read + bounded global cache-policy hints; opt-in G3.5d
+  sector-fill MSHRs for L1D/L2; UMA/DRAM SoC path;
   opt-in 2-CU wide cluster and queued gem5 timing v3 (calibration predates
   newest features).
 
@@ -79,8 +80,9 @@ graphics/compute overlap on separate physical pipelines, async multi-queue
 DMA/copy and scanout translation, RF/shared-memory save/restore and
 mid-WG/mid-DRAW preemption, ATS/two-stage/remote shootdown and MCU IOMMU
 unification, hardware geometry/tessellation, anisotropy beyond the bounded
-ellipse and 3D GLSL shadow surface, 128 B L2 lines/sector-fill MSHRs/per-request
-policy sideband/full memory controller, 8/16-bit/FP64/R32..R63, 16-byte/128-bit
+ellipse and 3D GLSL shadow surface, 128 B L2 lines/per-request policy
+sideband/full memory controller (opt-in bounded sector-fill MSHRs landed in
+G3.5d), 8/16-bit/FP64/R32..R63, 16-byte/128-bit
 atomics and vector memory, real CTS/FPGA/timing updates.
 The checked-in default remains 1 CU x 2 warps.
 
@@ -140,7 +142,7 @@ may delete the dead paths; until then, docs label them "legacy, out of scope".
 | SMs/CUs | 4 CUs, 4 sub-partition schedulers each, 16 resident warps/SM, 32 lanes |
 | Register file | 64+ regs/thread, banked 256 KiB/SM class, uniform file, operand collector |
 | Issue/scoreboard | GTO/loose-RR, per-warp scoreboard, multiple outstanding memory, mask-stack divergence |
-| L1 | 32–64 KiB, 128 B lines/32 B sectors, set-associative, MSHRs, hit-under-miss; L1I |
+| L1 | 32–64 KiB, 128 B lines/32 B sectors, set-associative, MSHRs, hit-under-miss; opt-in bounded 64 B-ABI sector-fill MSHRs landed (G3.5d); L1I |
 | L2 | sliced/hashed, 64 B lines, set-associative, MSHRs, write-back, ECC, zero/constant compression, memory controller |
 | MMU/IOMMU | shared GPU MMU, per-process page tables, PASID/ASID, I-fetch, shootdown; RISC-V IOMMU for device engines |
 | Graphics | full PA/clip/cull; top-left/quads; early-Z/Hi-Z; stencil; ROP v2; 4×/8× MSAA; 4 TMUs/SM |

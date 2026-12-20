@@ -95,6 +95,12 @@ G4.2b data array stores a 39-bit SECDED codeword per 32-bit word; the set-state
 macro carries the per-sector compression tag. A sliced build instantiates one
 macro per slice.
 
+The opt-in G3.5d bounded sector-fill behavior has its own standalone bench
+`tests/sector/run.sh l2` (`AURORA_SECTOR_FILL=1`, 79 checks in 1,615 cycles)
+with partial fills/upgrades, mask merge, dirty/atomic/ECC/compression/scrub/
+coherence/invalidation preservation and 60 seeded random rounds; the default
+serial bench keeps its full-line fill contract and exact timing below.
+
 Last run (after G4.2f): default serial 1-slice 120/120 checks in 1,064 cycles
 (unchanged, plus one new clear-counter check); `--policy --scrub
 --scrub-random` 202/202 checks in 2,123 cycles (`policy_ef=13 policy_bypass=2

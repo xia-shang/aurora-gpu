@@ -83,7 +83,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 | MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master, one MMU port shared by LSU/fetch through a round-robin arbiter; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment + G4.4b fetch). **A1a** adds a private CP-VM 32-entry TLB + 8-entry PWC/walker with PTE reads on the shared L2 (`CP_VM_*` window `0x1600..0x1633`). **A1d** opt-in (`sharedMmu=true`) replaces the per-engine units with one shared 64-entry TLB / 16-entry PWC / walker service shared by CP and all CUs, tagged by ASID(PASID)+VMID and provenance context/engine, with drain-and-broadcast flush-all/by-ASID/by-VMID (`SH_MMU_*` window `0x1880..0x18e7`) | Remaining: ATS/PRI and remote device-TLB invalidation, two-stage translation, MCU aperture unification, hardware A/D; default fast build stays per-engine/cycle-identical |
 | Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; **A1a** gives the CP its own per-context translation unit (§3.7 of `docs/mmu-integration.md`) and **A5b/A5c** COPY/FILL uses it for descriptor/list-entry reads and source/destination lines, while rasterizer/ROP and a future independent DMA/copy master remain physical. G4.5 first increment | Shared system MMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
-| L1D | **G3.5 v2 first increment:** 32 KiB **2-way set-associative**, 64 B lines with two 32 B sector-valid bits, exact LRU, four MSHR fill entries (same-line merge + hit-under-miss), 512-bit port, write-through/no-write-allocate, request queue that accepts work during a fill (`AuroraConfig.l1Ways/l1MshrEntries`). The line stays 64 B because the L1/L2 transfer ABI is one 512-bit transaction | 32–64 KiB, 128 B lines/32 B sectors, write-back option, sector-fill MSHRs, tag/data banking |
+| L1D | **G3.5 v2 first increment + G3.5d opt-in sector fills:** 32 KiB **2-way set-associative**, 64 B lines with two 32 B sector-valid bits, exact LRU, four MSHR fill entries (same-line merge + hit-under-miss), 512-bit port, write-through/no-write-allocate, request queue that accepts work during a fill (`AuroraConfig.l1Ways/l1MshrEntries`). `AuroraConfig.sectorFill` (`AURORA_SECTOR_FILL=1`, default false) adds bounded sector-granular fill MSHRs, request/response sector masks, in-place sector upgrades, per-sector poisoning and late-sector replay. The line stays 64 B because the L1/L2 transfer ABI is one 512-bit transaction | 32–64 KiB, 128 B lines/32 B sectors, write-back option, tag/data banking |
 | L1I | **G3.5 v2 first increment:** per-CU 32 KiB **2-way set-associative**, 64 B lines (256 sets), exact LRU, four MSHR fill entries with same-line merge and hit-under-miss, a request queue that accepts a fetch during a fill, and PA indexing/tagging (`AuroraConfig.l1iBytes/l1iWays/l1iMshrEntries`). Replies return in request order (`ICacheResp` has no id); the external fill stream stays single-outstanding. A flush drops resident lines and poisons in-flight fills: pre-flush fetches still complete but their lines are not installed. The 64 B line keeps the one-512-bit-transaction L1/L2 ABI | 64+ KiB, 128 B lines, L1I prefetch, a shared L1T for instructions and textures |
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4|8|16`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same external ABI; the pipelined wrapper uses a 16-entry 4-bit external-id table so up to 16 slice transactions overlap. A3b adds opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, requires `l2Pipe`: even/odd set banks with independent `L2StateArray`/data/compression ports and fill-vs-slot overlap) and an opt-in **external-port FR-FCFS-like scheduler** (`AURORA_L2_QOS=1` or `L2_QOS_CTL.bit0`: 1 KiB row, priority atomic > read > write, wait-age, round-robin tie-break). **G4.2f** adds **ECC scrub-on-read** (corrected read repairs raw codewords and queues one bounded full-line scrub writeback, with sticky fault/counters and host enable/inject/clear in `0x1980..0x19af`) and **bounded global cache-policy hints** (`L2_POLICY_CTL`, reset default 0 = existing write-back/allocate-on-read; 1 = streaming/evict-first; 2 = no-allocate/write-through; value 3 and reserved bits rejected loudly with sticky fault/count/last-value evidence). `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 128 B lines/write-back sectors, sector-fill MSHRs, framebuffer/DCC and lossy compression, full memory controller with refresh/QoS timing and a single-slice reorder queue, per-request/in-instruction policy sideband |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte, naturally aligned 8-byte and naturally 16-byte-aligned 128-bit lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and sub-word lanes |
@@ -265,11 +265,27 @@ to end:
 
 **Sectors and SECDED ECC (G4.2b).** Each 64-byte line has two 32-byte sectors.
 The external state macro holds a valid and a dirty bit per sector, so a
-half-line can be dirty on its own. Fills still install a full line from the
-backing store (there is no sector-fill MSHR yet); a write hit marks the
-sectors its byte strobes touch, and a dirty eviction/flush/coherence
+half-line can be dirty on its own. By default a fill installs a full line from
+the backing store; G3.5d (`AuroraConfig.sectorFill`, `AURORA_SECTOR_FILL=1`,
+default false) adds bounded sector-fill MSHRs: the request mask selects the
+sectors to fetch/install and the response mask bounds what a requester may
+install. The 64-byte external line ABI is unchanged (one full-line backing
+read per fill); the bounded contract is that only requested sectors are
+validated/installed, unrequested sectors preserve their valid/dirty/
+compression state, and stale response sectors are never installed. A
+same-line MSHR merge widens the sector mask even if the fill is already in
+flight (the full-line payload supplies both sectors); a miss to another
+sector of a partially valid line upgrades that way in place without eviction
+(`sectorUpgrades`), preserving dirty/compressed sectors; two concurrent
+same-line reads to different sectors issue one external fill. A write hit
+marks the sectors its byte strobes touch, and a dirty eviction/flush/coherence
 writeback sends a byte strobe that selects only the dirty sectors. A
-partially dirty line therefore writes 32 bytes, not 64. The data array stores
+partially dirty line therefore writes 32 bytes, not 64. Under sector fill a
+write/atomic miss touching a dirty cached sector cleans that dirty line first
+and a write-through miss invalidates only the touched cached sector(s); ECC
+decode and scrub-on-read mask invalid/unrequested sectors so stale array
+words cannot raise phantom errors and scrubs write back only valid sectors.
+The opt-in counters/evidence are in `0x1d40..0x1d7c` (`SECTOR_*`). The data array stores
 a SECDED (39,32) codeword with each 32-bit word: six Hamming bits plus one
 overall parity bit. Decode corrects a single-bit error, returns corrected data
 and increments `L2_ECC_CORRECTED`; an uncorrectable double-bit error
@@ -372,9 +388,10 @@ flush/fence/coherence waits drain every slice. Counters
 hits/misses, age decisions and class picks. Single-slice builds have one core
 stream and remain FIFO at the external port (no wrapper scheduler); the
 scheduler is not a full DRAM controller (no refresh/bank/timing model). Not
-built yet: 128 B lines, sector-fill MSHRs, per-request/in-instruction
-cache-policy sideband, a compressed backing store, MESI, and full FR-FCFS/QoS
-DRAM timing. (G4.2f adds ECC scrub-on-read and global cache-policy hints.)
+built yet: 128 B lines, per-request/in-instruction cache-policy sideband, a
+compressed backing store, MESI, and full FR-FCFS/QoS DRAM timing. (G4.2f adds
+ECC scrub-on-read and global cache-policy hints; G3.5d adds opt-in bounded
+sector-fill MSHRs.)
 
 **Zero/constant sector compression (G4.2b).** Each 32-byte sector carries a
 2-bit compression tag inside the set-state macro: `0` raw (the data array
@@ -766,10 +783,12 @@ subset the current CU can execute.
 per-sector valid mask. The line is deliberately kept at **64 B**: the existing
 L1/L2 ABI moves exactly one 512-bit line per fill or strobed line write, so a
 128 B L1 line would need two external line transactions and a new L2-side
-contract. The rest of the G3.5 target is in place:
+contract. The rest of the G3.5 target is in place, plus the bounded **G3.5d
+sector-fill MSHR** option (`AuroraConfig.sectorFill`, `AURORA_SECTOR_FILL=1`,
+default false):
 
 * **Misses and MSHRs.** `AuroraConfig.l1MshrEntries` (default 4, minimum 2)
-  tracks full-line fills. A miss to a line already covered by an MSHR merges
+  tracks line fills. A miss to a line already covered by an MSHR merges
   into that entry; a request that hits while any fill is outstanding is
   serviced as hit-under-miss. A queued miss that cannot allocate an MSHR, or
   whose set has both ways reserved by in-flight fills, waits and counts
@@ -779,24 +798,61 @@ contract. The rest of the G3.5 target is in place:
   accept a new request while a fill is outstanding. `L1Resp` has no request
   id, so a small reply queue buffers out-of-order completions and returns them
   in request order; this preserves the existing LSU contract.
-* **Sectors.** A fill installs both sectors (the backing store always returns
-  a full line). A read requires the sector(s) it touches to be valid, and the
-  sector read/hit/miss counters expose the granularity even though fills are
-  full-line. Sector-fill MSHRs remain open.
+* **Sectors.** With the default `sectorFill=false`, a fill installs both
+  sectors (the backing store always returns a full line); a read requires the
+  sector(s) it touches to be valid, and the sector read/hit/miss counters
+  expose the granularity even though fills are full-line. With
+  `sectorFill=true`, a miss that needs one 32-byte sector installs and returns
+  only that sector: `AuroraMemReq.sectorMask` selects requested/touched
+  sectors, the external line ABI still moves one 64-byte line, and
+  `AuroraMemResp.sectorMask` bounds which sectors a requester may install.
+  Same-line MSHR merges take the union of requested sectors; a partially
+  valid line is upgraded in place by filling only its missing sector(s)
+  without evicting the existing sector; a merged same-line request that
+  arrives after the fill was issued triggers one bounded follow-up replay for
+  the still-missing sector(s) (`sectorReplays`). Concurrent same-line misses
+  to different sectors coalesce to one external fill when they merge before
+  fill issue (and in the L2, which widens the MSHR mask even after issue and
+  installs the union from the full-line response). A read of an already-valid
+  sector hits while the other sector's fill is outstanding (hit-under-miss).
 * **Write-through and hazards.** Stores stay write-through and
-  no-write-allocate. A write/atomic hit invalidates its line. If a line has a
-  fill in flight, a later write/atomic/flush marks that fill *poisoned*: the
-  fill still returns its data to the requests that precede the write, but it
-  does not install the line in the array. A subsequent access therefore misses
-  and issues a fresh fill after the write, so a stale line cannot survive.
+  no-write-allocate. By default a write/atomic hit invalidates its line. Under
+  sector fill it invalidates only the touched sector(s) and preserves the
+  other valid sector; write/atomic/flush poisoning is tracked per sector, so
+  an in-flight fill still returns its data to the requests that precede the
+  write but installs only the unpoisoned requested sectors. A subsequent
+  access to a poisoned sector misses and refetches, so stale data cannot
+  survive. Flush drops all sector-valid bits and poisons every in-flight fill.
 * **Counters.** Read misses, write hits, sector reads/hits/misses, evictions,
   MSHR allocations/merges/full cycles and hit-under-miss are in the aggregate
   `0x1560` host window and in `aurora-prof`; the per-CU traffic counters stay
-  in `0x0278..0x028c`. See [perf](perf.md).
+  in `0x0278..0x028c`. G3.5d fill/install/replay/partial-fill evidence lives in
+  the disjoint `0x1d40..0x1d7c` window (`SECTOR_*`, see [perf](perf.md)) and is
+  zero when the feature is disabled.
 
 The directed `tests/l1/` bench covers hit/miss, both sectors, 2-way LRU
 eviction, same-line merge, hit-under-miss, MSHR-full, write-through/write-hit
-invalidation, the 512-bit line ABI, an atomic RMW and flush. Integrated
+invalidation, the 512-bit line ABI, an atomic RMW and flush. The opt-in
+`tests/sector/l1_sector_tb.cpp` bench covers partial one-sector fill/upgrade,
+same-sector merge, different-sector coalescing behind a queued fill, valid-
+sector hit-under-miss, late-merge replay, partial write/atomic invalidation,
+per-sector write poisoning, flush poisoning and the line ABI.
+
+**Bounded sector-fill contract and remaining limits (G3.5d).** The default
+build keeps full-line fills and all checked-in cycle contracts (L1D 410, L1I
+306, L2 1,064 cycles; smoke/G3 unchanged). With `AURORA_SECTOR_FILL=1`,
+`AuroraMemReq.sectorMask` selects requested/touched sectors and
+`AuroraMemResp.sectorMask` authorizes only the sectors a requester may
+install; the external memory ABI still transfers one 64-byte line per fill
+and one strobed line write per writeback (no sector-granular external DRAM
+bandwidth). L1D coalesces different-sector same-line misses into one fill
+when they merge before the op issues; a late sector merge after fill issue
+uses one bounded replay fill for the missing mask. L2 widens a same-line MSHR
+mask before fill response and installs the union from the full-line payload,
+so concurrent same-line different-sector reads issue one external fill. One
+line-tagged MSHR carries a sector mask (not a separate MSHR per sector),
+128 B lines/write-back L1D remain open, and ECC scrub writebacks are masked to
+valid sectors so unrequested sectors are never overwritten. Integrated
 vecadd/SAXPY/shared-reduce/coalescer/L2/random-memory runs are unchanged in
 data; the larger L1 is why `l2_bench` now uses a 48 KiB working set (§6.1 of
 docs/perf).

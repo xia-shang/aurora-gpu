@@ -177,6 +177,11 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.perf.l1MshrEntries := l1d.io.stats.mshrEntries
   io.perf.l1SectorBytes := l1d.io.stats.sectorBytes
   io.perf.l1LineBytes := l1d.io.stats.lineBytes
+  io.perf.l1SectorFillReqs := l1d.io.stats.sectorFillReqs
+  io.perf.l1SectorFillRequested := l1d.io.stats.sectorFillRequested
+  io.perf.l1SectorInstalls := l1d.io.stats.sectorInstalls
+  io.perf.l1SectorReplays := l1d.io.stats.sectorReplays
+  io.perf.l1SectorPartialFills := l1d.io.stats.sectorPartialFills
   io.perf.iReqs := l1i.io.stats.reqs
   io.perf.iHits := l1i.io.stats.hits
   io.perf.iMemReqs := l1i.io.stats.memReqs

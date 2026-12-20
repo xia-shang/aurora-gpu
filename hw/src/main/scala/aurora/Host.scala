@@ -593,6 +593,28 @@ object HostRegs {
   val L2_BANK_CONFLICT_CYCLES = 0x1d24 // RO cycles slot action stalled on bank
   val L2_QOS_END = 0x1d28
 
+  // G3.5d opt-in sector-fill MSHR evidence window (0x1d40..0x1d78). It lives
+  // in the free tail between the A3b scheduler/bank window and the COPY/FILL
+  // window at 0x1e00. Counters are zero when sectorFill is disabled.
+  val SECTOR_BASE = 0x1d40
+  val SECTOR_CFG = 0x1d40           // RO bit0 sectorFill, [8:1] sectors/line
+  val SECTOR_L1_FILLS = 0x1d44      // RO L1D fill requests carrying a sector mask
+  val SECTOR_L1_FILL_SECTORS = 0x1d48 // RO sectors requested by L1D fills
+  val SECTOR_L1_INSTALLS = 0x1d4c   // RO sectors installed into L1D
+  val SECTOR_L1_REPLAYS = 0x1d50    // RO L1D follow-up fills for late sectors
+  val SECTOR_L1_PARTIAL_FILLS = 0x1d54 // RO L1D fills requesting < all sectors
+  val SECTOR_L2_READS = 0x1d58      // RO L2 read sectors requested
+  val SECTOR_L2_HITS = 0x1d5c       // RO L2 read sectors already valid
+  val SECTOR_L2_MISSES = 0x1d60     // RO L2 read sectors not valid
+  val SECTOR_L2_FILLS = 0x1d64      // RO L2 fill transactions
+  val SECTOR_L2_FILL_SECTORS = 0x1d68 // RO L2 fill sectors requested
+  val SECTOR_L2_INSTALLS = 0x1d6c   // RO sectors installed into L2
+  val SECTOR_L2_PARTIAL_FILLS = 0x1d70 // RO L2 fills requesting < all sectors
+  val SECTOR_L2_PARTIAL_INSTALLS = 0x1d74 // RO L2 fills installing < all sectors
+  val SECTOR_L2_UPGRADES = 0x1d78   // RO L2 partial-line upgrades in place
+  val SECTOR_L2_MASK_MERGES = 0x1d7c // RO L2 MSHR merges that widened the mask
+  val SECTOR_END = 0x1d80
+
   // A5b/A5c bounded COPY/FILL engine evidence window (0x1e00..0x1e73), in the
   // free tail after the extended L2 slice/QoS windows and before the
   // assembler window at 0x2000. Counters are free-running since block reset;

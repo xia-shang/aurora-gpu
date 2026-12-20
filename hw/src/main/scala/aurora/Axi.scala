@@ -434,6 +434,7 @@ class Axi4Master(c: AuroraConfig) extends Module {
   io.mem.resp.valid := state === sResp
   io.mem.resp.bits.data := Mux(writeReg, 0.U, respData)
   io.mem.resp.bits.id := idReg
+  io.mem.resp.bits.sectorMask := MemSector.full(c)
   when(io.mem.resp.fire) {
     state := sIdle
   }

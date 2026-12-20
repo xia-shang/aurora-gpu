@@ -1642,6 +1642,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   io.mem.req.bits.atomicData := 0.U
   io.mem.req.bits.atomicCmp := 0.U
   io.mem.req.bits.atomicSigned := false.B
+  io.mem.req.bits.sectorMask := MemSector.full(c)
   io.mem.resp.ready := extState === eMemWait
 
   val extRespNow = (extState === eMemWait) && io.mem.resp.valid

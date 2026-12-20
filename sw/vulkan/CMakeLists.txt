@@ -1789,6 +1789,15 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME l2_unit_rtl
     COMMAND "${AURORA_ROOT}/tests/l2/run.sh")
   set_tests_properties(l2_unit_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # G3.5d opt-in sector-fill MSHR benches (L1D and L2 standalone builds with
+  # AURORA_SECTOR_FILL=1; complete partial-fill/merge/dirty/ECC/compression
+  # and seeded randomized model checks without changing the default builds).
+  add_test(NAME l1_sectorfill_rtl
+    COMMAND "${AURORA_ROOT}/tests/sector/run.sh" l1)
+  set_tests_properties(l1_sectorfill_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  add_test(NAME l2_sectorfill_rtl
+    COMMAND "${AURORA_ROOT}/tests/sector/run.sh" l2)
+  set_tests_properties(l2_sectorfill_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
   # G4.2f L2 scrub-on-read + bounded cache-policy hints: directed and seeded
   # random phases on the same standalone bench (policy data path, scrub
   # repair/writeback, coherence with writes/eviction/atomic/flush/fault).

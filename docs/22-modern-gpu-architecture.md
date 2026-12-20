@@ -380,9 +380,9 @@ for scheduler/VM paths.
   wrapper arbiter over slice heads (single-slice pipe builds stay FIFO; no
   refresh/DRAM-bank timing or per-request QoS sideband), a lone fast CU is
   capped by its two resident warps, and shared L0/L1T, 128 B L2 lines,
-
-  sector-fill MSHRs, per-request/in-instruction policy sideband, a full memory
-  controller and wave64 remain open. **G4.2f landed:** ECC scrub-on-read now
+  per-request/in-instruction policy sideband, a full memory controller and
+  wave64 remain open (opt-in bounded G3.5d sector-fill MSHRs landed).
+  **G4.2f landed:** ECC scrub-on-read now
   repairs raw codewords and schedules bounded full-line scrub writebacks with
   `L2_SCRUB_*` busy/fault/completion control and evidence (ordered with
   concurrent writes/atomics/flush/eviction/coherence; double-bit still drops

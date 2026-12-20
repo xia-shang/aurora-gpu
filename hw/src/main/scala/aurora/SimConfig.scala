@@ -48,6 +48,10 @@ object SimConfig {
     // Each value must be a power of two dividing the total set count (see
     // AuroraConfig.l2Slices).
     val simL2Slices = sys.env.get("AURORA_L2_SLICES").map(_.toInt).getOrElse(1)
+    // G3.5d opt-in sector-granular fill MSHRs. Default 0 keeps the checked-in
+    // full-line fill cycle contracts unchanged.
+    val simSectorFill = sys.env.get("AURORA_SECTOR_FILL")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // A3b opt-in pipelined multi-outstanding L2/fabric path. Default 0 keeps
     // the single-outstanding stream and every existing cycle contract.
     val simL2Pipe = sys.env.get("AURORA_L2_PIPE")
@@ -81,6 +85,7 @@ object SimConfig {
       numCU = simCus, clusterCUs = simClusterCus, warpsPerCU = simWarps,
       useMMA = simMma, gto = simGto,
       useL2 = simL2, l2Ways = simL2Ways, l2Slices = simL2Slices,
+      sectorFill = simSectorFill,
       l2Pipe = simL2Pipe, l2PipeDepth = simL2PipeDepth,
       l2Banked = simL2Banked, l2Qos = simL2Qos,
       lsuSlots = simLsuSlots, useMmu = simUseMmu,
