@@ -286,6 +286,30 @@ static constexpr uint16_t REG_L2_SCRUB_COMPLETED = 0x19a4;
 static constexpr uint16_t REG_L2_SCRUB_ARRAY_REPAIRS = 0x19a8;
 static constexpr uint16_t REG_L2_SCRUB_FAULTS = 0x19ac;
 static constexpr uint16_t REG_L2_SCRUB_END = 0x19b0;
+
+// G4.2g opt-in bounded external memory controller window (0x19b0..0x19fc).
+static constexpr uint16_t REG_MEMCTL_BASE = 0x19b0;
+static constexpr uint16_t REG_MEMCTL_CAP = 0x19b0;
+static constexpr uint16_t REG_MEMCTL_CTL = 0x19b4;
+static constexpr uint16_t REG_MEMCTL_STATUS = 0x19b8;
+static constexpr uint16_t REG_MEMCTL_FAULTS = 0x19bc;
+static constexpr uint16_t REG_MEMCTL_LAST = 0x19c0;
+static constexpr uint16_t REG_MEMCTL_REQUESTS = 0x19c4;
+static constexpr uint16_t REG_MEMCTL_ROW_HITS = 0x19c8;
+static constexpr uint16_t REG_MEMCTL_ROW_MISSES = 0x19cc;
+static constexpr uint16_t REG_MEMCTL_BANK_CONFLICTS = 0x19d0;
+static constexpr uint16_t REG_MEMCTL_REFRESHES = 0x19d4;
+static constexpr uint16_t REG_MEMCTL_REFRESH_DEFERRED = 0x19d8;
+static constexpr uint16_t REG_MEMCTL_AGING_PICKS = 0x19dc;
+static constexpr uint16_t REG_MEMCTL_READ_GRANTS = 0x19e0;
+static constexpr uint16_t REG_MEMCTL_WRITE_GRANTS = 0x19e4;
+static constexpr uint16_t REG_MEMCTL_ATOMIC_GRANTS = 0x19e8;
+static constexpr uint16_t REG_MEMCTL_QUEUE_CYCLES = 0x19ec;
+static constexpr uint16_t REG_MEMCTL_MAX_QUEUE = 0x19f0;
+static constexpr uint16_t REG_MEMCTL_ACTIVE_CYCLES = 0x19f4;
+static constexpr uint16_t REG_MEMCTL_REFRESH_ACTIVE_CYCLES = 0x19f8;
+static constexpr uint16_t REG_MEMCTL_LAST_ADDR_LO = 0x19fc;
+static constexpr uint16_t REG_MEMCTL_END = 0x1a00;
 // A2e hardware completion-queue window (0x1a00..0x1a7f).
 static constexpr uint16_t REG_HWCQ_BASE = 0x1a00;
 static constexpr uint16_t REG_HWCQ_CTL = 0x1a00;
@@ -5865,6 +5889,37 @@ int main(int argc, char **argv) {
   }
   if (opt.perf || !opt.perf_trace.empty()) {
     if (!capture_perf(opt.perf_trace, opt.perf)) return 4;
+  }
+  // G4.2g bounded memory controller evidence (only present in an opt-in
+  // AURORA_MEMCTL=1 build; default builds read CAP bit0 = 0 and print
+  // nothing, keeping their output/cycle contracts unchanged). Printed after
+  // capture_perf so default perf-trace cycle evidence is untouched.
+  {
+    const uint32_t mcap = host_read(REG_MEMCTL_CAP);
+    if (mcap & 1u) {
+      fprintf(stderr, "memctl: cap=0x%x ctl=0x%x status=0x%x faults=%u "
+                      "last=0x%x reqs=%u row_hit=%u row_miss=%u "
+                      "bank_conflict=%u refresh=%u refresh_defer=%u "
+                      "aging=%u read=%u write=%u atomic=%u qcyc=%u "
+                      "maxq=%u active=%u refactive=%u last_addr_lo=0x%x\n",
+              mcap, host_read(REG_MEMCTL_CTL), host_read(REG_MEMCTL_STATUS),
+              host_read(REG_MEMCTL_FAULTS), host_read(REG_MEMCTL_LAST),
+              host_read(REG_MEMCTL_REQUESTS),
+              host_read(REG_MEMCTL_ROW_HITS),
+              host_read(REG_MEMCTL_ROW_MISSES),
+              host_read(REG_MEMCTL_BANK_CONFLICTS),
+              host_read(REG_MEMCTL_REFRESHES),
+              host_read(REG_MEMCTL_REFRESH_DEFERRED),
+              host_read(REG_MEMCTL_AGING_PICKS),
+              host_read(REG_MEMCTL_READ_GRANTS),
+              host_read(REG_MEMCTL_WRITE_GRANTS),
+              host_read(REG_MEMCTL_ATOMIC_GRANTS),
+              host_read(REG_MEMCTL_QUEUE_CYCLES),
+              host_read(REG_MEMCTL_MAX_QUEUE),
+              host_read(REG_MEMCTL_ACTIVE_CYCLES),
+              host_read(REG_MEMCTL_REFRESH_ACTIVE_CYCLES),
+              host_read(REG_MEMCTL_LAST_ADDR_LO));
+    }
   }
   // A fault is sticky in STATUS (bit1 done, bit2 fault) and the per-CU
   // record is folded into MMU_FAULT[31:24] (host reg 0x01f0) when the CU

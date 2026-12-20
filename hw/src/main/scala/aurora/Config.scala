@@ -102,6 +102,15 @@ case class AuroraConfig(
       * also toggle the scheduler at run time; reset default follows this
       * switch. Default false keeps round-robin arbitration. */
     l2Qos: Boolean = false,
+    /** G4.2g opt-in bounded external memory controller profile
+      * (`AURORA_MEMCTL=1`). Default false keeps the direct L2/arbiter to
+      * external-port wiring and every checked-in cycle contract. When true a
+      * 4-entry/open-row/bank/refresh/aging [[MemController]] sits between the
+      * L2 external port (or the pre-L2 bypass stream) and `io.mem`, exposing
+      * evidence in the `MEMCTL_*` window at `0x19b0`. Runtime host control can
+      * bypass it quiescently. The external ABI stays one 64-byte line; 128 B
+      * line requests are rejected loudly by the validated host control. */
+    memCtl: Boolean = false,
     useMMA: Boolean = true,
     /** Instantiate the Sv39 MMU/TLB in every CU and translate global LSU
       * accesses. When false the RTL keeps the original physical-address path

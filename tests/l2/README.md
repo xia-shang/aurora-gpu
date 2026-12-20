@@ -110,7 +110,10 @@ serial 16 slices 127/127 checks in 643 cycles (base) / 1,618 with `--random`;
 pipelined depth-4 banked+QoS on 1/2/4/8/16 slices 139/156 checks and
 2,610/2,302/1,937/1,746/1,664 cycles with `--random`; row-locality A/B
 round-robin vs scheduler 76/35, 53/25, 50/22 and 48/21 cycles for 2/4/8/16
-slices (1 KiB row penalty 16). 1-slice baseline summary:
+slices (1 KiB row penalty 16). G4.2g's opt-in external memory controller is
+exercised by its own standalone bench and opt-in full-RTL runner
+(`tests/memctl/`, `tests/run_memctl_sim.py`); default L2 bench/RTL is built
+with `memCtl=false`. 1-slice baseline summary:
 
 ```text
 l2-tb summary: cycles=1064 reads=40 hits=13 misses=27 wb=7 mshr_alloc=26

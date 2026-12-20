@@ -95,6 +95,7 @@ system-memory integration (the current SoC uses 4 MiB of on-chip SRAM).
 | `sw/soc/` | Bare-metal RV32I firmware and AISA kernels for `AuroraSoC` |
 | `sw/gpu-fw/` | Bare-metal RV32I GPU firmware for the in-GPU PicoRV32 control processor (`link.ld`, `start.S`, `main.c`, `gpu_mcu.h`) |
 
+
 | `tests/` | Python tests, AISA kernels, driver tests, ROP/rasterizer/MMU/two-stage/coalescer/perf models, triangle/cube demos, legacy kernels |
 | `tests/soc/` | Verilator CPU+GPU SoC testbench and runner |
 | `sim/main.cpp` | Verilator testbench: flat 256 MiB memory, host MMIO, dumps/PPM |
@@ -106,6 +107,7 @@ system-memory integration (the current SoC uses 4 MiB of on-chip SRAM).
 ```sh
 source scripts/env.sh
 mkdir -p build
+
 
 # Python assembler/emulator/MMU/two-stage/coalescer/perf tests
 PYTHONPATH=sw python3 -m unittest discover -s tests
@@ -199,9 +201,10 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 ## Current status (bring-up baseline, partial verification)
 | Component | Status |
 |---|---|
+
 | AISA v1 spec, assembler, reference emulator | Implemented (bring-up ISA); 620 Python tests pass (5 skipped) |
 | Chisel SIMT core (ALU/FP/MEM/CTRL/MISC subset) | Implemented; vecadd, saxpy, shared-memory reduction and 32-bit atomics pass in Verilator |
-| L1I/L1D/shared memory | Implemented, direct-mapped 64 B lines; shared 256 KiB direct-mapped write-back L2 integrated in `AuroraTop` (G4 slice) with flush/invalidate, atomics forwarding, MMU-walk/CP/raster/ROP traffic and `L2_*` counters; `useL2=false` / `--l2 0` bypasses it |
+| L1I/L1D/shared memory | Implemented, 32 B sectors/64 B lines; shared 256 KiB 4-way write-back L2 integrated in `AuroraTop` (G4 slice) with 1/2/4/8/16 hashed slices, ECC/sector/compression, opt-in pipelined/banked/QoS wrapper, opt-in bounded external memory controller (`AURORA_MEMCTL=1`, open-row/refresh/aging + `MEMCTL_*` evidence; default off with 128 B modes loud-rejected), flush/invalidate, atomics forwarding, MMU-walk/CP/raster/ROP traffic and `L2_*` counters; `useL2=false` / `--l2 0` bypasses it |
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
 
 | Graphics (VS + raster + FS + ROP) | Bring-up path works end-to-end (128×128 PPM/PNG); ROP depth test + blending wired into `AuroraTop`, two-triangle depth/blend demo checked pixel-exactly; opt-in G6.5j bounded dual-lane 1× ROP profile (`AURORA_ROP_WIDE=1`, `ROP_WIDE_*` evidence) leaves the default serial/cycle contracts unchanged. The RTL rasterizer has the top-left fill rule, scissor, 2×2 quads, RTL-interpolated depth and up to four smooth/noperspective varying blocks (G6.2/G6.2e); production graphics (full CTS, ray tracing) is still open — G6 |
@@ -210,6 +213,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | Atomics | 32-bit `ATOM`/`RED` (global, standalone Verilator memory model) and `ATOMS` (shared) with ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS; old-value return, CAS success/failure, L1D/L2 bypass+invalidate; `tests/run_atomics_sim.py` and `tests/atomics/run_smem.py`; wider widths and SoC-scope atomicity are phase 2 |
 | Command processor / DrawEngine | Integrated in `AuroraTop`: ring DISPATCH (vecadd), DRAW (VS→raster→FS→ROP) and A5b/A5c bounded COPY/FILL (legacy/packet, byte-granular/memmove, scatter-gather lists, CP-VM/translated, `COPY_*` evidence) pass RTL; CP unit benches check launches, raster, ROP, fences/IRQs and COPY/FILL |
 | `libaurora` user-space driver | Implemented (mock + simulator backend); OS/ioctl backend not scheduled |
+
 
 | Vulkan 1.3 subset (compute + graphics) | Bring-up compute + headless graphics ICD, 164 CTest entries (98 skip without optional simulators/toolchains); FP16/INT8 storage and arithmetic, timeline/sync2, `AURORA_VK_TRACE` + perf report; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP and the RTL triangle/cube subset, no CTS and no conformance claim |
 | Legacy accelerator kernels | Out of product scope; retained as regression assets only — see [Legacy, out of product scope](#legacy-out-of-product-scope) |

@@ -107,8 +107,9 @@ profile, ATS/PRI, remote shootdown, nested two-stage across engines
 (the bounded graphics-path two-stage slice landed) and MCU IOMMU
 unification, hardware geometry/tessellation, anisotropy beyond the bounded
 ellipse and 3D GLSL shadow surface, 128 B L2 lines/per-request policy
-sideband/full memory controller (opt-in bounded sector-fill MSHRs landed in
-G3.5d), 8/16-bit/FP64/R32..R63, 16-byte atomics and shared/constant 128-bit
+sideband/multi-outstanding DRAM-protocol controller (opt-in bounded
+sector-fill MSHRs landed in G3.5d and the bounded opt-in open-row/refresh/
+aging controller landed in G4.2g; 128 B control modes reject loudly), 8/16-bit/FP64/R32..R63, 16-byte atomics and shared/constant 128-bit
 vector memory, scatter/gather hardware completion ring/MSI/protected
 doorbells, real CTS/FPGA/timing updates.
 The checked-in default remains 1 CU x 2 warps.
@@ -170,7 +171,7 @@ may delete the dead paths; until then, docs label them "legacy, out of scope".
 | Register file | 64+ regs/thread, banked 256 KiB/SM class, uniform file, operand collector |
 | Issue/scoreboard | GTO/loose-RR, per-warp scoreboard, multiple outstanding memory, mask-stack divergence |
 | L1 | 32–64 KiB, 128 B lines/32 B sectors, set-associative, MSHRs, hit-under-miss; opt-in bounded 64 B-ABI sector-fill MSHRs landed (G3.5d); L1I |
-| L2 | sliced/hashed, 64 B lines, set-associative, MSHRs, write-back, ECC, zero/constant compression, memory controller |
+| L2 | sliced/hashed, 64 B lines, set-associative, MSHRs, write-back, ECC, zero/constant compression, memory controller (G4.2g opt-in bounded open-row/refresh/aging profile landed; full DRAM protocol/unbounded reorder and 128 B lines open) |
 | MMU/IOMMU | shared GPU MMU, per-process page tables, PASID/ASID, I-fetch, shootdown; RISC-V IOMMU for device engines |
 | Graphics | full PA/clip/cull; top-left/quads; early-Z/Hi-Z; stencil; ROP v2; 4×/8× MSAA; 4 TMUs/SM |
 | Front-end | GSP firmware, 4+ rings, contexts, preemption, per-context reset, power/clock gating |
@@ -183,7 +184,7 @@ Parallel work is organized by ownership so agents do not edit the same files:
 | Workstream | Owner files | Scope |
 |---|---|---|
 | **W1 SM** | `SIMTCore.scala`, `Scheduler.scala`, `ALU/FPU`, `ComputeUnit.scala`, `Config.scala` | RF/schedulers/collector, LSU/L1, divergence, PMU |
-| **W2 Memory** | `L2.scala`, `MMU.scala`, `MmuArbiter.scala`, `Memory.scala`, `AuroraTop.scala` memory paths, `SoC.scala` | slices/ECC/controller, MMU/PASID, UMA, coherence handoff |
+| **W2 Memory** | `L2.scala`, `MemController.scala`, `MMU.scala`, `MmuArbiter.scala`, `Memory.scala`, `AuroraTop.scala` memory paths, `SoC.scala` | slices/ECC/controller, MMU/PASID, UMA, coherence handoff |
 | **W3 Fixed-function graphics** | `DrawEngine.scala`, `Rasterizer.scala`, `ROP.scala`, graphics MMIO | PA/clip/cull, raster rules/quads, early-Z, ROP/MSAA |
 | **W4 Texture** | `TextureUnit.scala`, `TmuGen.scala`, TMU CSRs, `tests/tmu`, `tests/run_tex_sim.py` | mips/LOD/sRGB/formats/filters/4 TMUs |
 | **W5 Vulkan/compiler** | `sw/vulkan/llvm`, `src/aisa.cpp`, `src/icd`, `tests`, `sw/aurora_asm` | Vulkan 1.3 graphics+compute subset, CTS harness, general compute, no tensor |
@@ -299,10 +300,13 @@ Safe parallel bundles:
   L2 1/2/4/8/16 hashed slices with pipelined/banked/QoS opt-ins, ECC
   scrub-on-read and bounded global cache-policy hints, shared GPU
   MMU/TLB/PWC opt-in, multi-ring CP/contexts, firmware scheduler/time-slice/
-  doorbell, verified boot/rollback model, persistence/completion records and
-  UMA; full hardware persistence/NVM, DMA completion ring, full memory
-  controller, per-request policy sideband, 128 B lines/write-back and true
-  overlap remain open.
+  doorbell, verified boot/rollback model, persistence/completion records,
+  opt-in bounded external memory controller (G4.2g: 4-entry queue, 4 banks/
+  open rows, refresh, priority/aging and `MEMCTL_*` counters; 64 B line ABI)
+  and UMA; full hardware persistence/NVM, DMA completion ring, full
+  multi-outstanding DRAM controller, per-request policy sideband, 128 B
+  lines/write-back and true overlap remain open (128 B control modes are
+  rejected loudly, not silently selected).
 - Tensor/MMA/cooperative-matrix/LLM paths exist only as legacy/unmaintained
   regression assets; they are out of scope and not extended.
 

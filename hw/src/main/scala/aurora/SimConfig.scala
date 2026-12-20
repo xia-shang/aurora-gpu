@@ -66,6 +66,10 @@ object SimConfig {
     // L2_QOS_CTL bit can also switch it at run time on a pipe build.
     val simL2Qos = sys.env.get("AURORA_L2_QOS")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G4.2g opt-in bounded external memory controller profile. Default 0
+    // keeps direct L2/arbiter external-port wiring and all cycle contracts.
+    val simMemCtl = sys.env.get("AURORA_MEMCTL")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G3.4 A/B: `AURORA_LSU_SLOTS=1` builds the single-outstanding LSU for a
     // direct cycle/stall comparison; the checked-in default is two slots.
     val simLsuSlots = sys.env.get("AURORA_LSU_SLOTS").map(_.toInt)
@@ -109,7 +113,7 @@ object SimConfig {
       useL2 = simL2, l2Ways = simL2Ways, l2Slices = simL2Slices,
       sectorFill = simSectorFill,
       l2Pipe = simL2Pipe, l2PipeDepth = simL2PipeDepth,
-      l2Banked = simL2Banked, l2Qos = simL2Qos,
+      l2Banked = simL2Banked, l2Qos = simL2Qos, memCtl = simMemCtl,
       lsuSlots = simLsuSlots,
       rfBanks = simRfBanks, operandCollectorEntries = simRfCollectorEntries,
       useMmu = simUseMmu,
