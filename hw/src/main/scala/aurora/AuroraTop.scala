@@ -144,7 +144,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // order (and every legacy cycle contract) is preserved while disabled.
   val dma = Module(new DmaEngine(c))
   val dmaArbSlot = gfxS2ArbSlot + 1
-  val arb = Module(new MemArbiter(c, dmaArbSlot + 1))
+  // A2h protected doorbell / message-interrupt engine: a dedicated line
+  // master appended after the DMA slot so the default round-robin order and
+  // every checked-in cycle contract stay unchanged while the engine is
+  // disabled at reset.
+  val pdm = Module(new ProtectedDoorbell(c))
+  val pdmArbSlot = dmaArbSlot + 1
+  val arb = Module(new MemArbiter(c, pdmArbSlot + 1))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -180,6 +186,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // it only issues when the opt-in stage-2 translation is active.
   arb.io.in(gfxS2ArbSlot) <> gfx.io.mmuMemS2
   arb.io.in(dmaArbSlot) <> dma.io.mem
+  arb.io.in(pdmArbSlot) <> pdm.io.mem
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
@@ -1092,6 +1099,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   dma.io.host.write := io.host.write
   dma.io.host.addr := io.host.addr
   dma.io.host.wdata := io.host.wdata
+  val pdmInGlobal = io.host.addr >= HostRegs.A2H_BASE.U(16.W) &&
+    io.host.addr < HostRegs.A2H_END.U(16.W)
+  pdm.io.host.valid := io.host.valid && pdmInGlobal
+  pdm.io.host.write := io.host.write
+  pdm.io.host.addr := io.host.addr
+  pdm.io.host.wdata := io.host.wdata
   val mcuSel = (io.host.addr >= HostRegs.MCU_BASE.U(16.W) &&
     io.host.addr < HostRegs.MCU_END.U(16.W)) ||
     (io.host.addr >= HostRegs.MCU_EXT_BASE.U(16.W) &&
@@ -3305,6 +3318,28 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(0xd4.U) { rfRdata := cus(0).io.perf.rfLastInfo }
     }
   }
+  // Kept in a helper method so the giant host CSR toplevel mux does not
+  // exceed the JVM 64 KiB constructor bytecode limit.
+  private def hostRdataMux(): UInt = {
+    val r = Mux(pdmInGlobal, pdm.io.host.rdata,
+      Mux(dmaInGlobal, dma.io.host.rdata,
+        Mux(mcuSel, mcu.io.host.rdata,
+          Mux(rfInGlobal, rfRdata,
+            Mux(perfInGlobal || perfInCu, perfRdata,
+              Mux(gpuFenceInGlobal, gpuFenceRdata,
+                Mux(sharedL1tInGlobal || sharedL1tPortInGlobal, sharedL1tRdata,
+                  Mux(l1InGlobal, l1Rdata,
+                    Mux(sectorInGlobal, sectorRdata,
+                      Mux(l1iInGlobal, l1iRdata,
+                        Mux(memCtlInGlobal, memCtlRdata,
+                          Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
+                            l2CompInGlobal || l2SlicesInGlobal ||
+                            l2SliceExInGlobal || l2QosInGlobal ||
+                            l2PipeInGlobal || l2PolicyInGlobal ||
+                            l2ScrubInGlobal,
+                            l2Rdata, hostRdata))))))))))))
+    r
+  }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   io.host.rdata := Mux(dtiWindowSel, dtiRdata, hostRdataMux())
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
@@ -3312,6 +3347,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // diagnostics; the ring path uses the CP status ports below.
   mcu.io.gpuStatus := Cat(0.U(29.W), faultReg, doneReg, running)
 
-  io.irq := (irqEnable && (doneReg || faultReg || rasterDone || ropDone)) ||
-            cp.io.irq.asUInt.orR || mcu.io.irq || dma.io.irq
+  val deviceIrqLine = (irqEnable &&
+    (doneReg || faultReg || rasterDone || ropDone)) ||
+    cp.io.irq.asUInt.orR || mcu.io.irq || dma.io.irq
+  pdm.io.extIrq := deviceIrqLine
+  io.irq := deviceIrqLine || pdm.io.irq
 }

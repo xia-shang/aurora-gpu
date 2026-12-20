@@ -56,10 +56,12 @@ GpuMcu mcuStub ( ... );
 
 and does not contain any of their bodies. Its own body is the host register
 file, the workgroup scheduler/completion logic, the rasterizer, one
-`MemArbiter`, the perf/L2 windows and (A5d) the bounded `DmaEngine` module
+`MemArbiter`, the perf/L2 windows, (A5d) the bounded `DmaEngine` module
 (an independent physical memory master appended to the arbiter; emitted inside
-`AuroraTop.sv`, not a sixth block): the pilot's top was 55.8 MiB because it
-still carried the CU, the CP and the ROP. The A5d `DmaEngine` is a top-only module (its `CopyEngine` wrapper is named `DmaCopyEngine` so it does not collide with the `CopyEngine` module inside `CP.sv`); the fresh build ABI check reports `L2 266 / GpuMcu 233 / CP 416 / ROP 108 / CU 222` ports OK, with 71 Verilator modules and the same five block files.
+`AuroraTop.sv`, not a sixth block), and (A2h) the top-only
+`ProtectedDoorbell` module (a second independent line master appended after
+the DMA slot; also emitted inside `AuroraTop.sv`): the pilot's top was 55.8 MiB because it
+still carried the CU, the CP and the ROP. The A5d `DmaEngine` is a top-only module (its `CopyEngine` wrapper is named `DmaCopyEngine` so it does not collide with the `CopyEngine` module inside `CP.sv`); the fresh build ABI check reports `L2 266 / GpuMcu 233 / CP 416 / ROP 108 / CU 222` ports OK, with 71 Verilator modules and the same five block files (A2h adds no block port change: its engine and `0x24e0..0x253f` window live in `AuroraTop.sv`, and its idle-disabled arbiter slot preserves default cycles; the fresh A2h build counts are recorded in docs/06 §9).
 
 ## 2. Port ABI
 
@@ -747,6 +749,21 @@ scope (see the MMU limitation below).
 * **Monolithic fallback.** `--monolithic` (or `AURORA_MONOLITHIC=1`) is the
   pre-pilot behaviour modulo the `CuMemArbiter` symbol, and stays supported
   for comparison and as a fallback if a block split is ever suspect.
+* **A2h top-only engine.** `ProtectedDoorbell` follows the A5d pattern: it is
+  instantiated directly in `AuroraTop.scala` (emitted into `AuroraTop.sv`, not
+  a sixth block), so the five-block port ABI and the `GpuMcu`/`CP` blocks are
+  unchanged. It contributes one extra internal arbiter slot appended after
+  `dmaArbSlot`; reset disabled and masked means it issues no request/traffic
+  and leaves the existing default cycle contracts exact. Its `A2H_*` window
+  `0x24e0..0x253f` is integrated in the top host read mux and host write
+  decode; `sim/main.cpp` mirrors the constants for directed scripts. Fresh
+  A2h default build (all blocks regenerated because `Host.scala` changed):
+  ABI `L2 266 / GpuMcu 237 / CP 416 / ROP 124 / CU 236` ports OK, 73 Verilator
+  modules, 270.754 MB sources -> 235.916 MB in 326 C++ files, Verilator wall
+  483.550 s; see docs/06 §9. The host read-mux helper was restored in this
+  branch because the base merge had left a stale `hostRdataMux()` reference;
+  the restored helper covers all existing windows including the new A2H
+  window.
 
 ## 7. Remaining blocks
 

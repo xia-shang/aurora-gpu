@@ -60,7 +60,18 @@ opt-in completion-IRQ coalescing by threshold or deterministic cycle timer;
 its disjoint `EVQ_*` host window at `0x1a80..0x1aff` exposes queue/coalescing
 status and counters, host-directed staging through the same validation/queue
 path, and opt-in warm-reset persistence of HWCQ/EVQ configuration (default
-remains reset-clears). The firmware is
+remains reset-clears). **A2h** adds a separate top-level hardware-protected
+queue doorbell and message-signalled interrupt engine (`ProtectedDoorbell.scala`,
+disjoint `A2H_*` window at `0x24e0..0x253f`): an eight-slot RTL queue table
+with write-only owner keys, arm-lock/disarm, generation rotation and per-queue
+tail/result isolation; isolated owner/queue/tail validation faults; and a
+one-vector message interrupt with validated 32-bit target address/data,
+sticky per-source pending bits, per-source mask, W1C acknowledge and a real
+4-byte device-memory write through its own line master. The existing device
+IRQ line (including the MCU mailbox/fence/fault IRQ) is an edge source for the
+message pending bit, while the legacy A2b firmware-serviced doorbell and all
+existing windows/cycle contracts remain unchanged (the A2H engine is reset
+disabled and masked). See §3.1i/§4.17. The firmware is
 built with the PicoRV32 compact instruction extension
 (`COMPRESSED_ISA=1`, `-march=rv32ic`) and linker relaxation so the full
 SHA-256/A2c/A2d/A2e control plane fits the 16 KiB SRAM image; this is a
@@ -83,9 +94,9 @@ policy on top of them, plus a firmware packet producer, a SHA-256-verified
 A/B update/rollback model and MCU-reset queue-state persistence (legacy direct
 CP programming remains available while the scheduler is disabled). Production
 front-end work still missing: true overlapping graphics+compute execution on
-separate physical engines, full scatter/gather or multi-entry hardware
-completion queues, MSI/message-signalled interrupts or a hardware-protected
-consumer doorbell, shared CP/DMA IOMMU translation across all engines,
+separate physical engines, full scatter/gather hardware completion queues,
+full multi-vector/per-process doorbell and MSI ecosystems, shared CP/DMA
+IOMMU translation across all engines,
 PCIe-class page-request transport (bounded device-TLB invalidation/ack landed
 in `DTLB_*`), full CU state
 save/restore for DRAW, CU/raster/ROP
@@ -93,7 +104,10 @@ drain on reset, host-coherent (or uncached) ring publication, MCU I-cache/MPU/
 ECC, real clock/power-domain gating (G7.4/A2 provide the functional idle
 state/counters and separated service opcode space only), authenticated boot
 with a hardware root of trust/live flash/power-fail store, indirect packet
-buffers and protected user doorbells. A2d persists bounded queue/scheduler
+buffers, and a full per-process MMIO/IOMMU-protected doorbell/vector space
+(A2h adds a bounded hardware-validated owner/generation doorbell table and a
+single message-interrupt vector, without per-process MMIO page permissions or
+multiple vectors). A2d persists bounded queue/scheduler
 state in MCU-surviving model registers (works across MCU reset/reload, not
 chip power loss). A2e moves completion record construction and aperture writes
 out of firmware into one hardware DMA engine with interrupt/status evidence,
@@ -475,6 +489,45 @@ immediate. Full contract and exact error/abort/persistence semantics are in
 | `0x1ad8` | `EVQ_EV_FENCE_HI` | RW | shared staged fence sequence high |
 | `0x1adc` | `EVQ_EV_SUBMIT` | W1P | bit0 submit the shared staged event into the FIFO; reads 0 |
 | `0x1ae0` | `EVQ_EV_RESULT` | RO | last submit result code: `0` accepted, `4` not ready, `6` invalid fields, `7` FIFO full (cleared by reset/wipe/apply) |
+
+### 3.1i A2h protected queue doorbell and message-interrupt window (`0x24e0..0x253f`)
+
+This 24-register window occupies the assigned disjoint reservation
+`0x24e0..0x253f` after the DMA window at `0x22cf`; it does not overlap the
+active/planned peer reservations in `0x2160..0x24df`, and is not part of
+`PERF_CTL.clear`. It is implemented by the top-level
+`ProtectedDoorbell` engine, not by the MCU firmware; the legacy A2b window
+(`0x1760..0x178f`) and all existing MMIO windows remain unchanged. Full
+semantics, fault codes and honest boundaries are in §4.17 and
+[`cp-abi.md`](cp-abi.md) §9.16.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x24e0` | `A2H_CAP` | RO | capability `0x0007_0801`: `[7:0]` version 1, `[15:8]` 8 queues, bit16 owner validation, bit17 message interrupt, bit18 external IRQ event source |
+| `0x24e4` | `A2H_CTL` | RW/W1P | bit0 doorbell engine enable, bit1 message-interrupt delivery enable, bit2 W1P clear fault latch/evidence (reads 0); bits `[31:3]` reserved, rejected loudly as an MSI-config fault |
+| `0x24e8` | `A2H_STATUS` | RO | bit0 doorbell enable, bit1 MSI enable, bit2 any queue armed, bit3 any pending event, bit4 pending unmasked event waiting for write, bit5 message write busy, bit6 fault latched, bit7 unmasked pending IRQ line |
+| `0x24ec` | `A2H_FAULTS` | RO | cumulative rejected doorbell/queue-config/MSI-config faults (not cleared by `CTL.bit2`) |
+| `0x24f0` | `A2H_LAST_FAULT` | RO | `[7:0]` code, `[15:8]` source (0 doorbell, 1 queue config, 2 MSI config), `[23:16]` queue id, `[31:24]` detail/reason |
+| `0x24f4` | `A2H_FAULT_ADDR_LO` | RO | fault evidence address low 32 bits |
+| `0x24f8` | `A2H_FAULT_ADDR_HI` | RO | fault evidence address high bits |
+| `0x24fc` | `A2H_FAULT_DATA` | RO | offending doorbell/config word |
+| `0x2500` | `A2H_Q_SEL` | RW | selected queue 0..7; writes with reserved bits or index >=8 reject with config fault |
+| `0x2504` | `A2H_Q_BASE_LO` | RW | selected queue ring base `[31:0]` (locked while armed) |
+| `0x2508` | `A2H_Q_SIZE` | RW | selected queue ring size bytes, power of two 64..65536 (locked while armed) |
+| `0x250c` | `A2H_Q_OWNER` | WO | selected queue 8-bit owner key; always reads 0; upper bits reject loudly; locked while armed |
+| `0x2510` | `A2H_Q_ATTR` | RW | `[1:0]` engine class (0 shared/1 graphics/2 compute; 3 rejected), `[31:24]` base `[39:32]`, other bits reserved rejected; locked while armed |
+| `0x2514` | `A2H_Q_ARM` | W1P | bit0 arm/configure selected queue, bit1 disarm; other bits or both bits rejected; reads 0; successful arm rotates the 4-bit generation |
+| `0x2518` | `A2H_Q_STATE` | RO | selected queue: `[0]` armed, `[1]` tail valid, `[3:2]` engine, `[7:4]` generation, `[15:8]` last doorbell reason (0 accepted, 1 disabled, 2 bad queue, 3 unarmed, 4 stale generation, 5 owner mismatch, 6 bad tail), `[31:16]` last accepted tail |
+| `0x251c` | `A2H_DB_RING` | W | protected doorbell word: `[3:0]` queue id, `[7:4]` expected generation, `[15:8]` owner key, `[31:16]` producer tail bytes; reads 0 |
+| `0x2520` | `A2H_DB_ACCEPTED` | RO | accepted protected doorbells |
+| `0x2524` | `A2H_MSI_ADDR_LO` | RW | message target `[31:0]`: 4-byte aligned, nonzero, `< 0x1000_0000` (writes while busy reject) |
+| `0x2528` | `A2H_MSI_ADDR_HI` | RW | must be 0; nonzero (64-bit target) rejected loudly as unsupported |
+| `0x252c` | `A2H_MSI_DATA` | RW | 32-bit message data (writes while busy reject) |
+| `0x2530` | `A2H_MSI_MASK` | RW | per-source mask bits `[1:0]` (1 = masked), reset `0x3`; reserved bits reject |
+| `0x2534` | `A2H_MSI_PENDING` | RO | sticky pending bits: bit0 protected doorbell accepted, bit1 fault or rising edge of the existing device IRQ line |
+| `0x2538` | `A2H_MSI_ACK` | W1P | bits `[1:0]` W1C acknowledge (clears pending and delivery-sent state); reserved bits or writes while busy reject; reads 0 |
+| `0x253c` | `A2H_MSI_DELIVERED` | RO | completed message memory writes |
+| `0x2540` | `A2H_END` | — | end of window |
 
 ### 3.2 MCU (PicoRV32) address map
 
@@ -1578,6 +1631,81 @@ aborts can leave partial record bytes while metadata never advances. Legacy A2d
 firmware-written records remain the default whenever the HWCQ window is not
 enabled.
 
+### 4.17 A2h hardware-protected queue doorbell and message-signalled interrupt
+
+**Hardware-protected queue doorbell.** `ProtectedDoorbell` is a top-level RTL
+engine with a dedicated 64-byte-line memory master (appended after the DMA
+master in the top arbiter; disabled at reset so the default round-robin order
+and cycle contracts are unchanged) and the disjoint `A2H_*` host window
+`0x24e0..0x253f` (see §3.1i). It owns an eight-slot queue table: per-slot
+40-bit ring base (64-byte aligned, nonzero, base+size within 40 bits),
+power-of-two size 64 B..64 KiB, 2-bit engine class 0/1/2, write-only 8-bit
+owner key, armed latch, 4-bit generation and last accepted producer tail plus
+last doorbell reason. Configuration writes are accepted only while the
+selected slot is disarmed; arming validates base/size/engine/owner and rotates
+the generation (1..15, wrapping past 0), disarming clears armed/tail state
+while keeping geometry. Reading `A2H_Q_OWNER` always returns zero so the owner
+token is not exposed through the window.
+
+A protected doorbell write packs `qid[3:0]`, expected generation `[7:4]`,
+owner key `[15:8]` and tail bytes `[31:16]`. Hardware validates in order:
+doorbell engine enabled, queue index `< 8`, queue armed, generation match,
+owner match, and 4-byte-aligned tail within the configured ring size. On
+acceptance only the addressed slot's committed tail/tail-valid/last-reason
+state changes and `A2H_DB_ACCEPTED` increments; pending bit0 is raised for the
+message-interrupt side. Every rejection latches global fault evidence
+(`A2H_FAULTS`, `A2H_LAST_FAULT` code `0x61`..`0x66`, source 0, raw queue id,
+reason detail, target queue base and raw doorbell word), updates only the
+addressed valid queue's last-reason byte, does not change any queue's tail or
+armed configuration, and does not block valid doorbells to other queues.
+Malformed configuration writes reject loudly with code `0x67`/source 1
+(selector, reserved bits, engine 3, bad base/size/owner, bad arm bits, already
+armed, or configuration write while armed) without changing the stored config.
+`A2H_CTL.bit2` clears the global fault latch/evidence while preserving the
+cumulative `A2H_FAULTS` counter and queue state.
+
+**Message-signalled interrupt.** The engine has one validated 32-bit target
+address (`A2H_MSI_ADDR_LO`: nonzero, 4-byte aligned, below `0x1000_0000`;
+`A2H_MSI_ADDR_HI` must be zero — wider targets are rejected `0x68`/detail 2)
+and one 32-bit data word. It drives a real 64-byte line write with exactly one
+4-byte word strobe through its own memory master, so the message becomes
+device memory visible through the shared L2/coherent path (not a host-only
+register model). Two sticky pending bits are defined: bit0 = protected
+doorbell accepted, bit1 = any fault or a rising edge of the existing device
+IRQ line (CP/MCU/DMA/legacy top IRQ view). `A2H_MSI_MASK` bits `[1:0]` are
+per-source masks (reset `0x3`, 1 = masked). With delivery enabled
+(`A2H_CTL.bit1`) and the source unmasked, the engine delivers one write per
+pending episode in priority order (bit0 then bit1); the pending bit remains
+sticky until software writes `A2H_MSI_ACK` bits `[1:0]` (W1C), which clears
+both pending and delivery-sent state so a later event re-delivers. New events
+that arrive before acknowledge coalesce into the already-pending bit (no
+second write). `A2H_MSI_DELIVERED` counts completed writes. Unmasked pending
+also drives `A2H_STATUS.bit7` and the top-level `io.irq` line as a level view
+for existing line-IRQ consumers; legacy IRQ paths are not otherwise changed.
+
+Unsupported controls reject loudly as code `0x68`/source 2: reserved bits in
+`A2H_CTL`/`A2H_MSI_MASK`/`A2H_MSI_ACK`, enabling message delivery without a
+valid target address, invalid/unaligned/zero/out-of-range/high target writes,
+and writes to target/data or acknowledge while a message write is in flight
+(`A2H_MSI_BUSY`). Mask and `A2H_CTL` changes are allowed while busy (an
+already-issued memory transaction completes; no new delivery starts while
+disabled); `A2H_CTL.bit2` fault clear is also allowed while busy. The engine
+is reset disabled/masked and captures no legacy traffic; the A2b firmware
+doorbell window, mailbox, kernel ring, HWCQ/EVQ, DMA and CP/cycle contracts
+are unchanged.
+
+**Honest boundary.** A2h is a bounded hardware-validated doorbell queue table
+and single-vector message interrupt, not a full per-process protected
+doorbell/MSI ecosystem: host MMIO is still a flat register window with no
+per-process page-permission/IOMMU enforcement, the owner key/generation check
+is a hardware token/lock rather than an address-translation boundary, there
+is one message data/address vector (not MSI-X/multiple vectors), and the
+protected doorbell commits queue tail/notification state but does not itself
+execute the referenced ring (firmware/CP ring execution remains the consumer
+path). Message write failures are not separately fault-injected beyond the
+line-master response; there is no coalescing counter beyond sticky pending and
+delivered count.
+
 ## 5. Boot flow
 
 1. Host holds the MCU in reset (`MCU_CTL = 2`).
@@ -1758,9 +1886,11 @@ without touching another context.
   concurrent graphics+compute execution on separate physical engines,
   hardware completion queues, indirect command buffers inside packets, a
   general multi-job packet encoder, shared GPU MMU/TLB hierarchy, and
-  per-queue hardware doorbells with user/kernel protection (the A2b doorbell
-  is a firmware-serviced MMIO latch; the mailbox and kernel ring remain
-  additive paths). The firmware packet producer is bounded to the §4.12 job
+  per-queue hardware doorbells with full user/kernel MMIO protection (the A2b
+  doorbell is a firmware-serviced MMIO latch; A2h adds a separate
+  hardware-validated owner/generation doorbell table and one message interrupt
+  but no per-process MMIO permission boundary; the mailbox and kernel ring
+  remain additive paths). The firmware packet producer is bounded to the §4.12 job
   kinds/layouts. A2d persists bounded queue slots and scheduler
   enabled/quantum in MCU-surviving model registers (across MCU reset/reload,
   not chip power loss or flash): transient CP context bindings, observed
@@ -1774,15 +1904,20 @@ without touching another context.
   request issued between firmware dispatch and the first CP scheduling cycle
   can gate the context before a pause boundary while firmware still sees the
   queue as RUNNING. A2c boot slot/counter metadata is modeled in RTL registers
-  that survive MCU reset but not chip reset. Protected per-user doorbells,
-  live update, power-fail/flash persistence and true graphics/compute execution
-  overlap remain future work.
+  that survive MCU reset but not chip reset. A2h adds a bounded
+  hardware-validated protected queue doorbell table and one message-interrupt
+  vector, without per-process MMIO page permissions or multiple vectors;
+  full protected per-user doorbell/MSI-X semantics, live update,
+  power-fail/flash persistence and true graphics/compute execution overlap
+  remain future work.
 - **Launch spec is deliberately small.** `MCU_CMD_LAUNCH` takes one x-dimension
   grid/block pair (no 2-D/3-D dispatch, no shared-memory size, no priority)
   and submits into the current context ring. Extending the spec to the full
   DISPATCH descriptor is future work. A2b provides a firmware-serviced host
-  doorbell MMIO window over the queue table; hardware-protected per-ring user
-  doorbells remain future work.
+  doorbell MMIO window over the queue table; A2h adds a separate
+  hardware-validated protected doorbell table and single message-interrupt
+  vector (`0x24e0..0x253f`), while a full per-process protected per-ring user
+  doorbell/MSI-X boundary remains future work.
 - **Mailbox is single-outstanding; nesting is bounded and cooperative.** The
   default path polls; `IRQ_MODE` installs a real PicoRV32 IRQ handler. G7.4
   saves q0..q3, dispatches fence IRQs inside long commands at depth 2, and
@@ -1855,6 +1990,10 @@ without touching another context.
 | `tests/run_a2d_qpersist_sim.py` | A2d directed simulator-script test for persisted queue descriptors across MCU reset/reload, device-memory completion records, invalid completion-ring faults, explicit firmware/host persist wipe and legacy path regression |
 | `tests/run_a2e_hwcq_sim.py` | A2e directed simulator-script test for the host HWCQ window validation/IRQ evidence, hardware DMA-written 32/64-byte records, wipe/reconfig/abort and warm-reset cleanup |
 | `tests/run_a2g_evq_sim.py` | A2g directed simulator-script test for the bounded 8-entry event FIFO order/fill/full/backpressure, firmware burst/backpressure, completion-IRQ threshold/timer coalescing and W1C/mask/clear, abort/wipe/disable/reset metadata, opt-in warm-reset persistence and legacy A2d fallback |
+| `hw/src/main/scala/aurora/ProtectedDoorbell.scala` | A2h hardware-protected queue doorbell table and single-vector message-interrupt engine (independent line master in `AuroraTop`, disjoint `0x24e0..0x253f` window) |
+| `tests/protected_doorbell.py` | A2h independent Python reference model (queue/owner/generation validation, isolation, MSI pending/mask/ack/busy) |
+| `tests/test_protected_doorbell.py` | A2h Python model unit tests (positive/negative/malformed matrices and isolated doorbell behavior) |
+| `tests/run_a2h_protdoor_sim.py` | A2h full-RTL differential script: model-checked register reads and device-memory dumps, firmware IRQ -> MSI, legacy A2b path isolation |
 | `hw/src/main/scala/aurora/DmaEngine.scala` | A5d bounded asynchronous COPY/FILL/list DMA engine (independent physical line master in `AuroraTop`, host ring/CQ window, completion records/fences/IRQ/overlap counters) |
 | `tests/run_dma_async_sim.py` | A5d full-RTL host-doorbell DMA test: concurrent compute overlap, byte/memmove/list dumps, completion records, negative matrix, abort/disable/wipe/reset/recovery |
 | `tests/test_dma_async.py` | A5d independent Python model tests for DMA descriptor validation, execution semantics and completion records |
@@ -1875,7 +2014,7 @@ with the serial, memory-capped build flow:
 | Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 439.5 s verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
 | `aurora_sim --gpu-fw ... --mcu-test` | **PASS**: full 202 named stages on the A2e/A5c firmware build via CTest `mcu_fw_rtl` (**5,304.98 s** on the batch-4 merged master; earlier 4,396.49 s and 5,420.93 s runs retained; historical A2d full-run cycle reference **1,337,984 cycles**); bounded A2d-only 25-stage subset also passes |
 | `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**: 202-stage A2e-build run (all required stages present, latest batch-4 CTest 5,304.98 s wall on merged master; earlier 4,396.49 s and 5,420.93 s runs retained); historical A2d-build PASS retained |
-| Directed RTL scripts (`run_a1c_engine_sim.py`, `run_a2b_sched_sim.py`, `run_a2c_fw_sim.py`, `run_a2d_qpersist_sim.py`, `run_a2e_hwcq_sim.py`, `run_a2g_evq_sim.py`, same commands wrapped by CTest `a1c_engines_rtl`/`a2b_sched_rtl`/`a2c_fw_rtl`/`a2d_qpersist_rtl`/`a2e_hwcq_rtl`/`a2g_evq_rtl`/`mcu_fw_rtl`) | **PASS**: historical rows retained above; current A2g-branch reruns: A2d 260,957 cycles (968.79 s), A2e 207,651 cycles (727.98 s), A2g 159,477 cycles (553.02 s); bounded A2d-only 25 stages / 261,699 cycles PASS (891.28 s); 202-stage full MCU row not rerun on the bounded A2g batch (reported honestly); CTest row definitions and SKIP-77 behavior retained (`a2g_evq_rtl` added) |
+| Directed RTL scripts (`run_a1c_engine_sim.py`, `run_a2b_sched_sim.py`, `run_a2c_fw_sim.py`, `run_a2d_qpersist_sim.py`, `run_a2e_hwcq_sim.py`, `run_a2g_evq_sim.py`, `run_a2h_protdoor_sim.py`, same commands wrapped by CTest `a1c_engines_rtl`/`a2b_sched_rtl`/`a2c_fw_rtl`/`a2d_qpersist_rtl`/`a2e_hwcq_rtl`/`a2g_evq_rtl`/`a2h_protdoor_rtl`/`mcu_fw_rtl`) | **PASS**: historical rows retained above; current A2g-branch reruns: A2d 260,957 cycles (968.79 s), A2e 207,651 cycles (727.98 s), A2g 159,477 cycles (553.02 s); bounded A2d-only 25 stages / 261,699 cycles PASS (891.28 s); 202-stage full MCU row not rerun on the bounded A2g batch (reported honestly); CTest row definitions and SKIP-77 behavior retained (`a2g_evq_rtl` added); A2h `a2h_protdoor_rtl` added in this worktree (full model-differential row and firmware IRQ -> MSI phase; see docs/06 §9 for exact counts/cycles) |
 | Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl'`) | 57 host-filtered rows on the configured A2g branch (unchanged; host C++ rows not rebuilt/rerun on the bounded A2g batch; historical batch-4 run 55 pass + `shared_mmu_unit`/`cts_deqp_api` skip, 21.76 s) |
 | Python suite (`PYTHONPATH=sw:tests python3 -m unittest discover -s tests`) | **584 tests, 5 skipped, OK (7.622 s)**, including updated host-register disjointness and A2g firmware/MMIO offset checks |
 | CP benches (`tests/cp/run.sh`, `run_ctx.sh`, `run_preempt.sh`, `run_vm.sh`, `run_pkt.sh`) | all PASS; A1c adds phases 12–14 to `cp_ctx_tb` (1,681 cycles) |
@@ -1887,6 +2026,7 @@ with the serial, memory-capped build flow:
 | A2f mid-workgroup checkpoint/restore RTL (`tests/run_preempt_ckpt_sim.py` / CTest `a2f_wg_preempt_rtl`) | **PASS**: supported `checkpoints=3 restores=3 cycles=23055`, spill windows `0x10000`/`0x20000` with header/state/LDS dump evidence and byte-identical outputs; repeated/multi-context/reset/fault/random seeds and atomic/barrier/texture/gradient/budget rejection matrix pass; CP bench extended PASS 1,307 cycles; details docs/06 §9 |
 | A2e directed script RTL (`tests/run_a2e_hwcq_sim.py` / CTest `a2e_hwcq_rtl`) | **PASS**: 207,187 cycles (677.52 s direct); `PASS a2e_hwcq: cycles=207187 records=6+1+1+1 writes=89 faults=5 aborts=1`; config faults 5 (base alignment/high/range code 1, size code 2, entry code 3) with status `0xA8`, code/source/field/addr/data, IRQ status `2` + masked line/MCU bit5, W1C keeps latch; 32-byte records 0..5 for compute completion/reset/fault/preempt/resumed completion/graphics completion (bit-exact device memory, tail `0xC0`, count/seq 6, writes 48, completion IRQ `0x1`/status `0xB3`/MCU bit5, clear→`0x13`), wipe restart (`tail 0x20`, writes 56), 64-byte reconfig record with zero padding (`STATUS=0x03`, writes 72, bit-exact), busy-wipe abort (`ABORTS=1`, no ring-state commit) then clean 64-byte restart record (`COMMITS=9`, writes 89), warm MCU reset clears every HWCQ config/state/fault/IRQ register, legacy mailbox ping passes |
 | A2g directed script RTL (`tests/run_a2g_evq_sim.py` / CTest `a2g_evq_rtl`) | **PASS**: 159,477 cycles / 553.02 s direct; `PASS a2g_evq: cycles=159477 records=14+10+9 enq=16 disc=12 aborts=3 high=8 thr_hits=1 timer_cycles=2000`; bounded 8-entry FIFO host fill/drain order/high-water 5, 8-event firmware kernel-ring reset burst in order (`KCMD_CMDS=8`), 64-byte full-queue firmware backpressure (`HIGH_WATER=8`, faults 0/full rejects 0), host overfill full rejection code 7 `0x00040107` with result 7/status `0x39`/IRQ `0x3` and valid-apply recovery, threshold-4 and timer-2000 completion IRQ coalescing (`EVQ_IRQ_LAST_CYCLES=2000`, `EVQ_STATUS=0xD1`, `HWCQ_STATUS=0xB3`, W1C `0x41`/`0x13`, mask line/MCU bit5), immediate default completion and immediate fault IRQ, wipe/disable/reset abort metadata (`ABORTS=3`, `DISCARDED=12`, `ENQUEUED=16`, clean restart record, diagnostics preserved), opt-in warm-reset config persistence (`EVQ_STATUS=0x141`, post-reset record `0x171`) and default reset-clears after disabling, plus legacy A2d fallback record with HWCQ commits/status 0. |
+| A2h protected queue doorbell + message-signalled interrupt (model tests, full-RTL differential, firmware IRQ -> MSI, fresh default build) | `PYTHONPATH=sw:tests python3 -m unittest tests.test_protected_doorbell tests.test_host_regs`; `python3 tests/run_a2h_protdoor_sim.py --sim build/obj_dir/aurora_sim` / CTest `a2h_protdoor_rtl` | **PASS**: `tests/protected_doorbell.py` model 7 tests + host-register window/disjointness checks PASS (18 tests, 0.163 s). Full-RTL differential **PASS** 137.94 s direct, **32,085 cycles**, `PASS a2h_protdoor_rtl: cycles=32085 checks=98 dumps=4 accepted=6 faults=34 msi_delivered=6`: all 98 register reads and four device-memory dumps match the independent model; arm/config negative matrix, isolated owner/queue/generation/tail faults with valid traffic on other queues, MSI target/data/mask/pending/coalescing/W1C-ack/busy/reserved-control faults, real 4-byte non-line-aligned memory writes with neighboring sentinels intact, and firmware boot + mailbox reply IRQ edge -> MSI write twice with A2b legacy doorbell pending/accepted remaining zero. Fresh default build ABI `L2 266 / GpuMcu 237 / CP 416 / ROP 124 / CU 236` OK, Verilator 483.550 s / 73 modules / 326 C++ files; firmware unchanged 14,703 B SHA-256 `62515a...457417`; Python 684 tests / 5 skipped; CTest row `a2h_protdoor_rtl` PASS 120.85 s; default contracts smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D 410 / L1I 306 / L2 1,064 exact. Detailed evidence in `docs/06-verification.md` §9. |
 | A1c engine RTL (`tests/run_a1c_engine_sim.py` / CTest `a1c_engines_rtl`) | **PASS** 50.35 s: real triangle DRAW + vecadd on dedicated graphics/compute engines in both submission orders, cross-engine `WAIT_OTHER`, preempt/reset isolation, wrong-engine `0x55`/reserved `0x56`, legacy shared ring; `both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass |

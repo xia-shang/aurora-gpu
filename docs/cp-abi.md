@@ -245,6 +245,24 @@ configuration/doorbell faults use `0x5e`). The default disabled engine emits
 no memory/arbiter traffic and leaves every legacy path and cycle contract
 unchanged.
 
+**A2h hardware-protected queue doorbell and message-signalled interrupt.**
+`ProtectedDoorbell.scala` adds a top-level RTL engine with its own 64-byte-line
+memory master and the disjoint `A2H_*` host window `0x24e0..0x253f` (§9.16).
+The engine owns an eight-slot queue table with write-only owner keys,
+arm-lock/disarm, 4-bit generation rotation, validated ring base/size/engine
+fields and isolated per-queue last-reason/tail state; malformed config and
+owner/queue/generation/tail doorbell mismatches reject loudly with precise
+fault evidence and do not disturb other queues or valid traffic. A single
+validated 32-bit target/data pair delivers a real 4-byte device-memory write
+with sticky pending bits (protected doorbell accepted; fault or rising edge of
+the existing device IRQ line), per-source mask, W1C acknowledge and delivered
+count; reserved bits, invalid/wide addresses and busy target/data/ack writes
+fault. The engine is reset disabled/masked with no legacy traffic and leaves
+the A2b firmware doorbell window and all existing CP/firmware/cycle contracts
+unchanged. Honest boundary: flat host MMIO has no per-process page-permission
+boundary, there is one message vector, and the protected doorbell commits
+queue tail/notification state without executing the referenced ring itself.
+
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines (A1d is opt-in), two-stage (first-level/second-level) translation,
 exact per-device shootdown outside the bounded invalidation protocol
@@ -252,10 +270,12 @@ exact per-device shootdown outside the bounded invalidation protocol
 multi-queue asynchronous DMA/copy engine with barriers and cache-policy hints
 (A5d lands a bounded physical single-ring async DMA engine with completion
 records/fences/IRQ and compute overlap), scanout translation,
-hardware completion queues, hardware-protected per-user doorbells, packet
-indirect buffers, a general multi-job packet encoder, a hardware root of trust/
-secure boot, and instruction/warp/triangle preemption or full context
-save/restore of RF/shared/scores. Rasterizer/ROP/primitive-assembler graphics
+hardware completion queues, full per-process hardware-protected per-user
+doorbells/MSI-X (A2h adds a bounded hardware-validated owner/generation
+doorbell table and single message vector), packet indirect buffers, a general
+multi-job packet encoder, a hardware root of trust/secure boot, and
+instruction/warp/triangle preemption or full context save/restore of
+RF/shared/scores. Rasterizer/ROP/primitive-assembler graphics
 traffic is now covered by the per-context/shared graphics translator
 (A4a/A1e, §9.12). The policy and remaining work are in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware).
@@ -269,6 +289,8 @@ Files:
   constants and single-outstanding memmove/byte-granular line engine.
 - `hw/src/main/scala/aurora/DrawEngine.scala` — DISPATCH and
   VS→raster→FS→ROP sequencing.
+- `hw/src/main/scala/aurora/ProtectedDoorbell.scala` — A2h hardware-validated
+  queue doorbell table and single-vector message-interrupt engine.
 - `hw/src/main/scala/aurora/GfxMemTranslator.scala` — top-level graphics
   memory Sv39 translator for rasterizer/ROP/primitive-assembler line ports,
   with `GFX_VM_*` counter/fault evidence and optional shared-MMU client.
@@ -2261,6 +2283,61 @@ The MCU aperture device IOMMU also gains `DeviceIommu.flushAck` and
 `GpuMcuIO.iommuInvAll`/`iommuInvPasid`/`iommuInvPasidVal`/`iommuInvAck` so the
 protocol's invalidation reaches the device IOTLB and waits for its ack; the
 existing MCU `IOMMU_*` registers and `0x40a4..0x40d4` ABI are unchanged.
+
+### 9.16 A2h protected queue doorbell and message-interrupt window (`0x24e0..0x253f`)
+
+The 24-register `A2H_*` window occupies the assigned disjoint reservation
+`0x24e0..0x253f` and is served by the top-level `ProtectedDoorbell` engine
+(`ProtectedDoorbell.scala`) with a dedicated line master appended after the
+DMA master. Reset state is disabled, masked (`A2H_MSI_MASK=3`), zero pending
+and zero accepted/delivered; default builds therefore emit no added
+memory/arbiter traffic and keep all legacy cycle contracts. It is not part of
+`PERF_CTL.clear`.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x24e0` | `A2H_CAP` | RO | `0x0007_0801`: version 1, 8 queue slots, owner validation, message interrupt, external IRQ event source |
+| `0x24e4` | `A2H_CTL` | RW/W1P | bit0 doorbell enable, bit1 MSI delivery enable, bit2 W1P clear fault latch/evidence; reserved bits reject `0x68` |
+| `0x24e8` | `A2H_STATUS` | RO | bit0/1 enables, bit2 any armed, bit3 any pending, bit4 pending waiting, bit5 write busy, bit6 fault latched, bit7 unmasked pending IRQ line |
+| `0x24ec` | `A2H_FAULTS` | RO | cumulative faults |
+| `0x24f0` | `A2H_LAST_FAULT` | RO | `[7:0]` code, `[15:8]` source, `[23:16]` qid, `[31:24]` detail/reason |
+| `0x24f4`/`0x24f8` | `A2H_FAULT_ADDR_LO/HI` | RO | fault address evidence |
+| `0x24fc` | `A2H_FAULT_DATA` | RO | offending doorbell/config word |
+| `0x2500` | `A2H_Q_SEL` | RW | selected queue 0..7 |
+| `0x2504` | `A2H_Q_BASE_LO` | RW | selected queue base `[31:0]` (locked while armed) |
+| `0x2508` | `A2H_Q_SIZE` | RW | ring size bytes, power of two 64..65536 (locked while armed) |
+| `0x250c` | `A2H_Q_OWNER` | WO | 8-bit owner key; reads 0; locked while armed |
+| `0x2510` | `A2H_Q_ATTR` | RW | `[1:0]` engine 0/1/2 (3 rejects), `[31:24]` base `[39:32]`, other bits reserved; locked while armed |
+| `0x2514` | `A2H_Q_ARM` | W1P | bit0 arm/configure, bit1 disarm; reserved/mutually exclusive bits reject; reads 0 |
+| `0x2518` | `A2H_Q_STATE` | RO | `[0]` armed, `[1]` tail valid, `[3:2]` engine, `[7:4]` generation, `[15:8]` last doorbell reason, `[31:16]` last accepted tail |
+| `0x251c` | `A2H_DB_RING` | W | `[3:0]` qid, `[7:4]` generation, `[15:8]` owner, `[31:16]` tail bytes; reads 0 |
+| `0x2520` | `A2H_DB_ACCEPTED` | RO | accepted doorbells |
+| `0x2524` | `A2H_MSI_ADDR_LO` | RW | target `[31:0]` (4-byte aligned, nonzero, `< 0x1000_0000`; busy writes reject) |
+| `0x2528` | `A2H_MSI_ADDR_HI` | RW | must be 0; wider targets reject `0x68` detail 2 |
+| `0x252c` | `A2H_MSI_DATA` | RW | 32-bit message word (busy writes reject) |
+| `0x2530` | `A2H_MSI_MASK` | RW | bits `[1:0]` per-source mask (1 = masked), reset 3; reserved bits reject |
+| `0x2534` | `A2H_MSI_PENDING` | RO | sticky pending bits: bit0 doorbell accepted, bit1 fault or rising device-IRQ edge |
+| `0x2538` | `A2H_MSI_ACK` | W1P | bits `[1:0]` acknowledge pending/sent; busy or reserved bits reject; reads 0 |
+| `0x253c` | `A2H_MSI_DELIVERED` | RO | completed message memory writes |
+| `0x2540` | `A2H_END` | — | end of window |
+
+Fault codes: doorbell `0x61` disabled, `0x62` bad queue, `0x63` not armed,
+`0x64` stale generation, `0x65` owner mismatch, `0x66` bad tail (source 0,
+detail = reason 1..6, qid raw 4-bit field, address = target queue base, data =
+raw doorbell word); queue config `0x67`, source 1, detail 1 bad selector,
+2 reserved bits, 3 locked/armed, 4 bad base, 5 bad size, 6 bad engine,
+7 owner zero, 8 bad arm bits, 9 already armed; message config `0x68`, source
+2, qid `0xf`, detail 1 reserved bits, 2 bad address, 3 busy, 4 enable without
+address. Faults set pending bit1, update only the addressed queue's
+last-reason byte (doorbell faults), preserve cumulative faults, and never
+block valid traffic on other queues. A message write is a single 64-byte line
+write with one 4-byte word strobe to the exact validated target address; one
+write is issued per pending/mask/ack episode (new events coalesce until ack),
+and unmasked pending also drives the top-level `io.irq` line as a level view.
+Precise semantics and honest boundaries are in
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1i/§4.17; evidence is the model suite
+`tests/test_protected_doorbell.py` and full-RTL differential
+`tests/run_a2h_protdoor_sim.py` (CTest `a2h_protdoor_rtl`).
 
 ## 10. Build and verification
 

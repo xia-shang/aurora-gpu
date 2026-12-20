@@ -1435,6 +1435,58 @@ object HostRegs {
   val DMA_OVERLAP_COMPUTE_CYCLES = 0x22c8 // RO busy cycles with compute active
   val DMA_OVERLAP_GRAPHICS_CYCLES = 0x22cc // RO busy cycles with graphics active
   val DMA_END = 0x22d0
+
+  // A2h opt-in hardware-protected queue doorbell and message-signalled
+  // interrupt window (0x24e0..0x253f, 24 registers). The doorbell side owns
+  // an eight-slot RTL queue table with write-only owner keys, arm/disarm
+  // locking, 4-bit generation and per-queue result/tail state; the message
+  // interrupt side validates one 32-bit target address/data pair and issues
+  // a real 4-byte device-memory write through its own line master. Pending,
+  // mask and W1C acknowledge semantics are sticky and independent of the
+  // legacy A2b firmware-serviced doorbell and line IRQ paths. See
+  // docs/11-gpu-mcu.md §3.1i/§4.17 and docs/perf.md §3.23.
+  val A2H_BASE = 0x24e0
+  val A2H_CAP = 0x24e0            // RO [7:0] version 1, [15:8] queues 8,
+                                  //    bit16 owner validation, bit17 MSI,
+                                  //    bit18 external IRQ source
+  val A2H_CTL = 0x24e4            // RW bit0 doorbell enable, bit1 MSI enable;
+                                  //    bit2 W1P clear fault evidence; other
+                                  //    bits reserved and fault loudly
+  val A2H_STATUS = 0x24e8         // RO bit0 doorbell enable, bit1 MSI enable,
+                                  //    bit2 any queue armed, bit3 any pending,
+                                  //    bit4 pending delivery waiting, bit5 MSI
+                                  //    write busy, bit6 fault latched, bit7
+                                  //    unmasked pending IRQ line
+  val A2H_FAULTS = 0x24ec         // RO cumulative rejected doorbell/config faults
+  val A2H_LAST_FAULT = 0x24f0     // RO [7:0] code, [15:8] source, [23:16] qid,
+                                  //    [31:24] detail/reason
+  val A2H_FAULT_ADDR_LO = 0x24f4  // RO fault address low
+  val A2H_FAULT_ADDR_HI = 0x24f8  // RO fault address high
+  val A2H_FAULT_DATA = 0x24fc     // RO offending write/word
+  val A2H_Q_SEL = 0x2500          // RW selected queue 0..7
+  val A2H_Q_BASE_LO = 0x2504      // RW selected queue ring base [31:0]
+  val A2H_Q_SIZE = 0x2508         // RW selected queue ring size bytes
+  val A2H_Q_OWNER = 0x250c        // WO selected queue owner key [7:0] (reads 0)
+  val A2H_Q_ATTR = 0x2510         // RW [1:0] engine class, [31:24] base[39:32]
+  val A2H_Q_ARM = 0x2514          // W1P bit0 arm/configure, bit1 disarm
+  val A2H_Q_STATE = 0x2518        // RO selected queue: [0] armed, [1] tail valid,
+                                  //    [3:2] engine, [7:4] generation,
+                                  //    [15:8] last doorbell reason, [31:16] tail
+  val A2H_DB_RING = 0x251c        // W [3:0] qid, [7:4] generation,
+                                  //   [15:8] owner key, [31:16] tail bytes
+  val A2H_DB_ACCEPTED = 0x2520    // RO accepted protected doorbells
+  val A2H_MSI_ADDR_LO = 0x2524    // RW message target [31:0] (4-byte aligned,
+                                  //    nonzero, < 0x1000_0000)
+  val A2H_MSI_ADDR_HI = 0x2528    // RW must be 0 (64-bit targets fault loudly)
+  val A2H_MSI_DATA = 0x252c       // RW 32-bit message data
+  val A2H_MSI_MASK = 0x2530       // RW bits [1:0] per-source mask (1=masked),
+                                  //    reset 0x3
+  val A2H_MSI_PENDING = 0x2534    // RO sticky pending: bit0 doorbell accepted,
+                                  //    bit1 fault/device IRQ event
+  val A2H_MSI_ACK = 0x2538        // W1P bits [1:0] acknowledge pending/sent
+  val A2H_MSI_DELIVERED = 0x253c  // RO delivered message writes
+  val A2H_END = 0x2540
+  val A2H_CAP_VALUE = 0x00070801L
   val A2F_VERSION_VALUE = 0x00010000L
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The

@@ -530,7 +530,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression + opt-in 1/2/4/8/16 hashed slices with per-slice counters, opt-in A3b pipelined/banked-slice external scheduler, opt-in G3.5d bounded L1D/L2 sector-fill MSHRs, opt-in G4.2f ECC scrub-on-read/cache-policy hints, opt-in G4.2g bounded external controller (4-entry queue/open rows/refresh/aging `MEMCTL_*`), host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention, bounded two-stage graphics path (`TS_MMU_*`); 128 B lines/multi-outstanding DRAM protocol/per-request sideband/framebuffer-DCC-lossy compression/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial (bounded 2-D/3-D compute dispatch and invocation builtins on RefBackend+RTL; bounded synchronous COPY/FILL hardware commands with CP/CP-VM integration, byte-granular memmove and scatter-gather lists, and `COPY_*` evidence (A5b/A5c); INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; storage-buffer descriptor arrays on RefBackend+RTL; BDA on RefBackend; BF16 integration in progress; async scatter-gather/multi-queue overlap/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube, RTL TMU/texture cache, rasterizer/ROP v2, RTL 4×/8× MSAA with fractional per-sample and centroid shading; geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
-| G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware, A1c graphics/compute engine classes/WAIT_OTHER/kernel command-interface ring, A2d queue persistence/completion records, A2e bounded hardware completion-queue writer/DMA with IRQ; true overlapping execution, scatter/gather+MSI completion rings, contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
+| G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware, A1c graphics/compute engine classes/WAIT_OTHER/kernel command-interface ring, A2d queue persistence/completion records, A2e bounded hardware completion-queue writer/DMA with IRQ, A2g event queue/coalescing, A2h bounded hardware-validated protected queue doorbell table + single-vector message-signalled interrupt; true overlapping execution, scatter/gather/multi-ring completion queues, full per-process MSI-X/protected doorbell ecosystem, contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
 |
 
 `partial` always means "a bring-up foundation exists"; it never means the
@@ -3051,13 +3051,21 @@ default when disabled. A2g adds a bounded eight-entry pending-event FIFO (active
 staged events) with strict in-order atomic record commits, precise full-
 rejection/backpressure, opt-in threshold/timer completion-IRQ coalescing (fault
 IRQ immediate, default immediate completion preserved) and opt-in warm-
-reset configuration persistence. Remaining completion-queue gaps are explicit:
-no scatter/gather descriptor ring or multiple hardware rings, no
-MSI/message-signalled interrupt or protected consumer doorbell, no separate
+reset configuration persistence. A2h adds a separate top-level
+`ProtectedDoorbell` engine with an eight-slot hardware-validated queue table
+(write-only owner keys, arm lock/disarm, generation rotation and isolated
+owner/queue/tail fault evidence) and one validated message-interrupt vector
+that issues real 4-byte device-memory writes with sticky pending/mask/W1C-ack
+semantics; the existing device IRQ line (including firmware mailbox/fence
+fault IRQ) is an edge source. It is a bounded hardware-validated table and
+single-vector message path, not per-process MMIO/IOMMU page protection or
+MSI-X. Remaining completion-queue/front-end gaps are explicit:
+no scatter/gather descriptor ring or multiple hardware rings, no full
+per-process protected doorbell/MSI-X ecosystem, no separate
 top-level DMA master/engine-cache maintenance beyond the MCU aperture/device
 IOMMU path, no chip-power-loss persistence, and partial in-flight-word residue
-possible on abort; see `docs/11-gpu-mcu.md` §3.1g/§3.1h/§4.15/§4.16 and
-`docs/06-verification.md`.
+possible on abort; see `docs/11-gpu-mcu.md` §3.1g/§3.1h/§3.1i/§4.15/§4.16/
+§4.17 and `docs/06-verification.md`.
 
 **Deliverables:** multi-ring CP; context save/restore; preemption; production
 firmware; driver ABI; per-context reset. **Exit criteria:** (a) multi-context
