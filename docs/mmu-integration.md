@@ -784,12 +784,13 @@ leaf and the two G4.4c two-warp leaves.
   fetch stream uses the shared per-CU MMU/walker, not a dedicated fetch uTLB
   or a shared GPU MMU. There is no two-stage fetch translation (the bounded
   two-stage slice in §9 covers the graphics data ports only) and no
-  remote/device fetch-TLB shootdown. A code page rewrite is made visible by
+  remote/device fetch-TLB shootdown (the bounded invalidation protocol in §10
+  is a later opt-in slice). A code page rewrite is made visible by
   `MMU_FLUSH`/`MMU_FLUSH_ASID` or a launch-time L1I flush, not by hardware
   coherence.
 - The ASID is a 9-bit cache tag, not a PASID: there is no per-warp/per-process
   PASID field and no shared GPU MMU (a bounded graphics-path two-stage unit
-  landed in §9 without ATS/PRI). Each CU keeps
+  landed in §9 without ATS/PRI; the bounded invalidation protocol is in §10). Each CU keeps
   its own TLB/PWC, so a shootdown is broadcast to every CU in the SoC but
   there is no remote/device TLB protocol. G7.2 makes `satp`/`enable` per CP
   context and switches them at command boundaries, but it does not add a
@@ -810,7 +811,8 @@ leaf and the two G4.4c two-warp leaves.
   TLB/PWC; it is not yet a shared GPU MMU/TLB hierarchy in the default build
   (A1d is opt-in). Rasterizer/ROP and primitive-assembler graphics traffic is
   translated per active context or by the legacy host `MMU_*` opt-in (§3.8),
-  but there is still no ATS/PRI, remote/device shootdown, full nested
+  but this per-CU slice has no ATS/PRI, remote/device shootdown (bounded
+  protocol later in §10), full nested
   two-stage translation on every engine (the bounded graphics data path is in
   §9), independent async DMA/copy-engine master or scanout translation. The CU
   constant bank/kernel code path is covered only by the
@@ -1238,14 +1240,16 @@ fault-class counters distinguish CP, CU data and CU fetch.
 ### 8.4 Verification evidence and honest limits
 
 - Directed `tests/shared_mmu/run_shared_mmu.py` (3 ports: CP, CU0, CU1)
-  passes 29 requests: CP fill/CU hit sharing, PWC reuse across engines
-  (2 upper-level hits, 1 line read), same-VA ASID/VMID isolation, global
-  survival and flush-all, flush-by-ASID/flush-by-VMID invalidation counting,
-  concurrent drain/root-change (drain 20 total, max 16 cycles on the fixed
-  test memory), CP/CU-data/CU-fetch fault attribution, and the graphics
-  engine class (engine 2) sharing a compute-filled TLB entry plus its own
-  graphics-attributed fault (`faultGraphics=1`, hits=9, misses=20, walks=20,
-  PWC hits=20, walk lines=40, faults=7).
+  passes 40 requests: CP fill/CU hit sharing, PWC reuse across engines,
+  same-VA ASID/VMID isolation, global survival and flush-all,
+  flush-by-ASID/flush-by-VMID invalidation counting, concurrent
+  drain/root-change (drain 20 -> 22 total with the added VA phase, max 16
+  cycles on the fixed test memory), CP/CU-data/CU-fetch fault attribution,
+  the graphics engine class (engine 2) sharing a compute-filled TLB entry
+  plus its own graphics-attributed fault, and a VA-range phase
+  (`flushVa=2`: adjacent page/different ASID/different VMID/global entries
+  survive, matching range entries miss and matching-ASID/VMID PWC entries
+  are conservatively dropped).
 - Full `shared_mmu_rtl` (`tests/run_shared_mmu_sim.py`) passes on
   `build/obj_dir_shared/aurora_sim`: two contexts execute the same
   `vecadd_mmu` kernel through private Sv39 trees (CP ring/descriptor/
@@ -1265,8 +1269,9 @@ fault-class counters distinguish CP, CU data and CU fetch.
   `gfx_vm_unit` (directed translator bench) and `gfxvm_rtl` (full-RTL graphics
   translation), plus the graphics-attribution phase in `shared_mmu_unit`.
 
-**Remaining gaps (not claimed):** ATS/PRI and remote/device TLB invalidation
-(no device TLB protocol); full nested page-table translation on every engine
+**Remaining gaps (not claimed):** PCIe-class page-request transport and
+exact per-device shootdown outside the bounded invalidation protocol (§10);
+full nested page-table translation on every engine
 (the bounded graphics-path two-stage slice in §9 covers VA->GPA->HPA with
 physical table roots); independent async DMA/copy-engine and scanout
 translation; unified MCU `DeviceIommu`/PASID table with this shared hierarchy
@@ -1290,7 +1295,8 @@ rasterizer/ROP/primitive-assembler line ports. The existing single-stage
 graphics translation path (`TS_MMU_CTL=0`, the reset default) remains a
 combinational pass-through through stage 1 only: zero extra latency, zero
 stage-2 memory requests, zero stage-2 counters and identical `gfx_vm` cycle
-behaviour. Full ATS/PRI, remote/device-TLB invalidation, nested stage-1 PTE
+behaviour. Full ATS/PRI, remote/device-TLB invalidation (bounded protocol in
+§10), nested stage-1 PTE
 GPA walks and two-stage on the CP/CU/MCU paths remain open and are listed at
 the end of this section.
 
@@ -1417,8 +1423,9 @@ Not claimed: stage-1 page-table addresses themselves are physical (the stage-1
 walker's PTE fetches are not GPA-translated through stage 2); stage-1 and
 stage-2 permissions are checked independently rather than intersected into a
 nested PTE result; there is no stage-2 superpage/GPA-walk cache separation from
-the per-stage TLB/PWC; no two-stage on CP-VM/CU/MCU paths; no ATS/PRI or
-device-TLB invalidation/timeout protocol; no 48-bit VA; no independent async
+the per-stage TLB/PWC; no two-stage on CP-VM/CU/MCU paths; no
+device-TLB invalidation/timeout protocol in this two-stage slice (bounded
+protocol in §10); no 48-bit VA; no independent async
 DMA/copy-engine/scanout translation; no hardware A/D update.
 
 ### 9.4 Verification
@@ -1448,3 +1455,170 @@ DMA/copy-engine/scanout translation; no hardware A/D update.
   (`cycles=185 requests=9 hits=1 misses=6 walks=6 lines=16 faults=3
   flushAsid=4 flushAll=3 walkerLines=16`); default smoke/G3/L1/L1I/L2 contracts
   are rechecked on the fresh build (see docs/06).
+
+## 10. Bounded remote/device-TLB invalidation protocol (G4.4 continuation)
+
+Status: **opt-in RTL/model/directed-bench slice added** with `AuroraConfig.tlbInvalidation`
+(`AURORA_TLB_INV=1 scripts/build_sim.sh`, separate `build/rtl-tlb-inv`,
+`build/rtl-blocks-tlb-inv`, `build/obj_dir_tlb_inv` directories). The default
+build (`tlbInvalidation=false`) does not instantiate `TlbInvalidation`; the
+new host window reads zero, writes are ignored, and every existing memory,
+translation and cycle contract is unchanged. The opt-in build resets
+`DTLB_CTL=0`, so it too is pass-through until software enables the protocol.
+This is a bounded invalidation/completion protocol, not a PCIe endpoint and
+not a page-request transport.
+
+### 10.1 Module, request queue and ordering
+
+`TlbInvalidation` (`hw/src/main/scala/aurora/TlbInvalidation.scala`) owns a
+four-entry FIFO of invalidation descriptors and a deterministic state machine
+(`idle -> dispatch -> wait_ack`):
+
+- **Scopes.** `global` (all non-global and global entries; maps to flush-all),
+  `VMID` (non-global entries matching the 8-bit VMID), `ASID` (non-global
+  entries matching the 9-bit ASID/PASID), and `VA-range` (non-global entries
+  matching ASID+VMID whose 4 KiB page interval overlaps `[VA, VA+pages*4KiB)`,
+  `1 <= pages <= 64`, VA 8 KiB-aligned? no: 4 KiB-aligned, below the 39-bit
+  boundary with no overflow).
+- **Descriptor validation.** Reserved `TAGS[31:19]`, VA-range reserved
+  `RANGE[31:8]`, unaligned/non-canonical/overflowing VA, `pages=0` or
+  `pages>64` reject the doorbell with fault code 1 and do not enqueue,
+  mutate the queue, or advance the tail sequence. A doorbell while disabled
+  faults code 2. A doorbell when four descriptors are pending faults code 3.
+- **Broadcast.** One descriptor is active at a time. It is not broadcast while
+  the local drain is busy (`localBusy`); busy wait cycles increment
+  `DTLB_DEFERRALS`. Once the drain is idle the descriptor emits a one-cycle
+  broadcast on exactly one scope output (`invAll`, `invAsid`/`invAsidVal`,
+  `invVmid`/`invVmidVal`, or `invVa`/`invVaVal`/`invVaPages`/`invVaAsid`/
+  `invVaVmid`). The active descriptor waits for the consolidated client/device
+  acknowledgement (`localAck`).
+- **Stale-epoch protection.** Each queued descriptor captures the global
+  applied epoch at enqueue. If a global invalidation is applied while it is
+  waiting, the descriptor is retired immediately when it reaches the head
+  without re-broadcasting, increments the stale counter, sets the stale bit
+  in `DTLB_LAST_COMPLETION`, and marks completion. Epoch increments on every
+  clean applied descriptor; a global clean descriptor also advances the global
+  epoch.
+- **Timeout/retry.** `TIMEOUT[15:0]` (zero behaves as one cycle) bounds the
+  wait in dispatch (drain) and wait-ack. On expiry, `DTLB_TIMEOUTS` and
+  `DTLB_FAULTS` increment and `DTLB_LAST_FAULT` records code 4 (not terminal).
+  If retries remain (`TIMEOUT[19:16]`, 0..15), the descriptor re-dispatches
+  and rebroadcasts (retry); otherwise it retires with fault code 5, terminal
+  flag set, `LAST_COMPLETION` faulted+exhausted, completion advanced, and its
+  scope flush counter untouched. `CTL.bit1` withholds acknowledgement
+  progression (models a device that has not acknowledged yet) so the timeout/
+  retry path is deterministically testable. Failed descriptors do not advance
+  the applied epoch or scope counters.
+- **Deterministic completion/interrupt.** Descriptors retire in FIFO order.
+  `QUEUE_TAIL` is the next enqueue sequence, `QUEUE_ACK` is the completed
+  sequence, `QUEUE_COUNT` is 0..4, and `COMPLETED` counts every retired
+  descriptor (clean, stale, or faulted). Clean completions increment the
+  matching scope counter and set IRQ pending bit 0; every fault event (reject
+  or timeout) sets pending bit 1. `DTLB_IRQ` bits `[1:0]` are the RW mask;
+  writing 1 to bits `[9:8]` W1C clears completion/fault pending (set wins in
+  the same cycle); `STATUS` reports enabled/busy/idle/hold/pending/irq/retry.
+  `irq` is the level `CTL.irqEnable && |(pending & mask)`.
+
+### 10.2 Wiring into existing invalidation paths
+
+AuroraTop connects the protocol outputs into the real engines, not a shadow
+model:
+
+- **CP-VM, CU MMUs and graphics translator.** Global and VMID scopes flush
+  all; ASID and VA-range scopes map to flush-by-ASID with the descriptor ASID
+  (per-engine MMUs have no VMID/VA-range filter, so VMID widens to all and
+  VA-range conservatively widens a page match to the ASID; the shared
+  hierarchy is exact). Graphics `GfxMemTranslator` flush/flushAsid reaches
+  both stages of `TwoStageMmu`; `GFX_VM_FLUSH_*` and `TS_MMU_FLUSH_*` counters
+  and the sticky fault clear behave exactly as the direct flush controls.
+- **Shared hierarchy.** When `sharedMmu=true`, `SharedMmu` receives the exact
+  scope and has a new VA-range invalidation (`flushVa`/`flushVaVal`/
+  `flushVaPages`/`flushVaAsid`/`flushVaVmid`, `appliedFlushVa*`, stats
+  `flushVa`). TLB entries are matched by exact span overlap (4 KiB/2 MiB/1 GiB
+  entries); PWC entries are keyed by PTE physical address, so matching
+  `(ASID, VMID)` non-global PWC entries are conservatively dropped. Global
+  entries survive non-global scopes. A second distinct VA range pending at the
+  same time widens to flush-all like the existing ASID/VMID combining rule.
+- **Device IOMMU.** `GpuMcuIO` exposes external IOMMU invalidation inputs and
+  a one-cycle `iommuInvAck` from `DeviceIommu.flushAck` (asserted one cycle
+  after a flush/flushPasid/table-load flush is applied to its TLB/PWC). ASID/
+  VA-range with ASID below eight flushes the matching 3-bit PASID; a larger
+  ASID, VMID, or global scope conservatively flushes all device-IOMMU entries
+  so the acknowledgement still completes. Protocol completion waits for this
+  device-MMU ack (and, in shared builds, for the shared hierarchy's
+  `appliedFlush*` pulse after drain).
+- **Ack consolidation.** The top-level tracker issues the broadcast, waits
+  for the device-IOMMU ack and any shared applied-flush pulse, and returns a
+  one-cycle `localAck`; a new issue/retry restarts the capture. If a client
+  never acknowledges, timeout/retry/terminal-fault semantics above apply.
+
+### 10.3 Host window (`DTLB_*`, `0x2100..0x215f`)
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x2100` | `DTLB_CAP` | RO | bit0 present, bit1 invalidation queue, bit2 timeout/retry, bit3 stale-epoch, bit4 IRQ/completion, bit5 VA-range, `[15:8]` queue depth 4, `[23:16]` max VA pages 64, `[31:24]` version 1 (`0x0140_043f`; reads 0 without the opt-in build) |
+| `0x2104` | `DTLB_CTL` | RW | bit0 enable; bit1 hold/defer ack; bit2 IRQ enable |
+| `0x2108` | `DTLB_DOORBELL` | W1P | bit0 enqueue the current descriptor |
+| `0x210c` | `DTLB_TAGS` | RW | `[1:0]` scope (0 global, 1 VMID, 2 ASID, 3 VA-range), `[10:2]` ASID, `[18:11]` VMID, `[31:19]` reserved zero |
+| `0x2110` | `DTLB_VA_LO` | RW | descriptor VA `[31:0]` |
+| `0x2114` | `DTLB_VA_HI` | RW | descriptor VA `[63:32]` |
+| `0x2118` | `DTLB_RANGE` | RW | `[7:0]` pages 1..64 (VA-range), `[31:8]` reserved zero |
+| `0x211c` | `DTLB_TIMEOUT` | RW | `[15:0]` timeout cycles (0 behaves as 1), `[19:16]` max retries, `[31:20]` ignored/reserved |
+| `0x2120` | `DTLB_STATUS` | RO | bit0 enabled, bit1 busy, bit2 idle/empty, bit3 hold, bit4 completion IRQ pending, bit5 fault IRQ pending, bit6 IRQ asserted, bit7 retrying |
+| `0x2124` | `DTLB_QUEUE_COUNT` | RO | pending descriptors 0..4 |
+| `0x2128` | `DTLB_QUEUE_TAIL` | RO | next enqueue sequence (8-bit wrap) |
+| `0x212c` | `DTLB_QUEUE_ACK` | RO | completed sequence (8-bit wrap) |
+| `0x2130` | `DTLB_COMPLETED` | RO | retired descriptors |
+| `0x2134` | `DTLB_FLUSH_ALL` | RO | clean global invalidations applied |
+| `0x2138` | `DTLB_FLUSH_ASID` | RO | clean ASID invalidations applied |
+| `0x213c` | `DTLB_FLUSH_VMID` | RO | clean VMID invalidations applied |
+| `0x2140` | `DTLB_FLUSH_VA` | RO | clean VA-range invalidations applied |
+| `0x2144` | `DTLB_TIMEOUTS` | RO | timeout events |
+| `0x2148` | `DTLB_DEFERRALS` | RO | active cycles waiting for drain/ack |
+| `0x214c` | `DTLB_FAULTS` | RO | fault events (rejects + timeout events) |
+| `0x2150` | `DTLB_LAST_FAULT` | RO | `[7:0]` code (1 bad desc, 2 disabled, 3 queue full, 4 ack timeout/retry, 5 retry exhausted), `[15:8]` seq, `[17:16]` scope, bit18 terminal, `[31:24]` attempt number |
+| `0x2154` | `DTLB_LAST_COMPLETION` | RO | `[7:0]` seq, `[9:8]` scope, bit10 stale, bit11 faulted, bit12 retry exhausted, `[16:13]` retries used, `[31:24]` epoch |
+| `0x2158` | `DTLB_EPOCH` | RO | `[7:0]` current epoch, `[15:8]` last completion epoch, `[23:16]` stale count, `[31:24]` total retries |
+| `0x215c` | `DTLB_IRQ` | RW/W1C | read: `[1:0]` mask, `[9:8]` pending; write: `[1:0]` mask, W1C `[9:8]` clear |
+
+The window is disjoint from all earlier blocks (RF ends at `0x20d8`), checked
+by `tests/test_host_regs.py` with Simulator constants mirrored in
+`sim/main.cpp`.
+
+### 10.4 Verification and honest limits
+
+- Directed `python3 tests/tlb_inv/run_tlb_inv.py` PASS: 92 checks / 178
+  cycles covering capability/reset, disabled rejection, all four scope pulses
+  and field tags, malformed-descriptor matrix, four-entry queue full and FIFO
+  ordering, local-busy deferral, timeout/retry success, retry-exhausted
+  terminal fault, stale-epoch suppression, and IRQ mask/W1C.
+- Model `PYTHONPATH=sw:tests python3 -m unittest
+  tests.test_tlb_invalidation_model` PASS (9 tests, including seeded random
+  model invariants and the span-overlap matcher).
+- Extended `python3 tests/shared_mmu/run_shared_mmu.py` PASS with VA-range
+  phase: 40 requests, flushVa=2, exact TLB range match (adjacent page,
+  different ASID/VMID and global leaf survive) and conservative PWC drop.
+- Full-RTL `python3 tests/run_tlb_inv_sim.py --sim
+  build/obj_dir_tlb_inv/aurora_sim` PASS 30,994 cycles / 1m56.4 s on the
+  fresh `AURORA_TLB_INV=1` build (recorded in docs/06 §9): window, scopes,
+  malformed matrix, timeout/retry/exhausted, queue full/FIFO, stale epoch,
+  IRQ, raw two-stage graphics VA->GPA->HPA byte-exact baseline, stage-2
+  colour remap applied by a `DTLB` VA-range invalidation reaching the CP/GFX/
+  TS flush paths, and a concurrent 7,323-cycle CP->DrawEngine two-stage DRAW
+  with a live invalidation matching the healthy output with zero faults;
+  final protocol `completed=14`, `epoch=0x04010c0c`, `timeouts=5`,
+  `faults=12`, `deferrals=37`; fresh build ABI `L2 266 / GpuMcu 237 / CP 416
+  / ROP 117 / CU 236` and Verilator 426.098 s. Default legacy contracts on
+  the opt-in model with `DTLB_CTL=0` stay 1,018/6,138/3,066, G3 297 /
+  `max_pending=2`, L1D/L1I/L2 410/306/1,064, two-stage RTL exact and gfxvm
+  RTL unchanged.
+
+Not claimed in this slice: PCIe/transport framing, page-request (device->
+host page-fault) messages, multi-level/multi-outstanding invalidations,
+per-device independent acknowledge ports (single consolidated local ack),
+48-bit VA, exact VA-range matching on per-engine CP/CU/graphics MMUs (they
+conservatively flush by ASID), exact VA-range PWC matching (PWC is keyed by
+PTE address and matching-ASID/VMID entries are dropped), hardware A/D,
+nested stage-1 PTE-GPA translation, two-stage on CP/CU/MCU, independent async
+DMA/scanout translation, and MCU device-IOMMU unification with the shared
+hierarchy.

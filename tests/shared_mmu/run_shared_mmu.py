@@ -171,6 +171,9 @@ class Scenario:
     def flush_vmid(self, vmid: int) -> None:
         self.lines.append(f"flush-vmid {vmid}")
 
+    def flush_va(self, asid: int, vmid: int, va: int, pages: int) -> None:
+        self.lines.append(f"flush-va {va:#x} {pages} {asid} {vmid}")
+
     def flush_all(self) -> None:
         self.lines.append("flush-all")
 
@@ -283,6 +286,34 @@ def build_scenario() -> Scenario:
     sc.req(2, VA_RO, sA8_55, PA_RO, lines=0, vmid=0x55, ctx=3, eng=2)
     sc.req(2, VA_UNMAPPED, sA8_55, None, 1, 2, vmid=0x55, ctx=3, eng=2)
     sc.stats()  # snapshots[7]
+
+    # --- Phase H: VA-range invalidation matching by (ASID, VMID, range).
+    # Fill non-global entries under ASID 9/VMID 0x66 at VA0 and VA1, a global
+    # leaf, plus same-VA entries with a different VMID and a different ASID.
+    sA9_66 = make_satp(ROOT_A, 9)
+    sA9_67 = make_satp(ROOT_A, 9)
+    sA10_66 = make_satp(ROOT_A, 10)
+    sc.req(0, VA0, sA9_66, PA1, lines=3, vmid=0x66, eng=0)
+    sc.req(0, VA1, sA9_66, PA2, lines=1, vmid=0x66, eng=0)
+    sc.req(0, VA_GLOBAL, sA9_66, PA_GLOBAL, lines=1, vmid=0x66, eng=0)
+    sc.req(1, VA0, sA9_67, PA1, lines=3, vmid=0x67, eng=1)
+    sc.req(1, VA0, sA10_66, PA1, lines=3, vmid=0x66, eng=1)
+    sc.stats()  # snapshots[8]
+    # Flush only [VA0, VA0+4KiB) for ASID 9/VMID 0x66.
+    sc.flush_va(9, 0x66, VA0, 1)
+    sc.waitflush()
+    # VA0 misses/walks again; VA1 is outside the range and still hits.
+    sc.req(0, VA0, sA9_66, PA1, lines=3, vmid=0x66, eng=0)
+    sc.req(0, VA1, sA9_66, PA2, lines=0, vmid=0x66, eng=0)
+    # Different VMID, different ASID and the global leaf survive.
+    sc.req(1, VA0, sA9_67, PA1, lines=0, vmid=0x67, eng=1)
+    sc.req(1, VA0, sA10_66, PA1, lines=0, vmid=0x66, eng=1)
+    sc.req(2, VA_GLOBAL, sA9_66, PA_GLOBAL, lines=0, vmid=0x66, eng=2)
+    # A two-page range covers VA0 and VA1 for ASID 9/VMID 0x66.
+    sc.flush_va(9, 0x66, VA0, 2)
+    sc.waitflush()
+    sc.req(0, VA1, sA9_66, PA2, lines=3, vmid=0x66, eng=0)
+    sc.stats()  # snapshots[9]
     return sc
 
 
@@ -403,7 +434,7 @@ def main() -> int:
                  f"{ctxmsg} lines={got['lines']} expected {exp['lines']}")
 
     stats = parsed["stats"]
-    need(len(stats) == 8, f"expected 8 stat snapshots, got {len(stats)}")
+    need(len(stats) == 10, f"expected 10 stat snapshots, got {len(stats)}")
     # Phase A/B/C/D/E/F counter deltas.
     # snapshot 0: req 3, hit 1, miss 2, walks 2, pwc >=2, lines 4
     s0 = stats[0]
@@ -465,6 +496,18 @@ def main() -> int:
          s7["faults"] == s6["faults"] + 1 and
          s7["faultGraphics"] == s6["faultGraphics"] + 1,
          f"phase G graphics counters {s7}")
+    # Phase H: VA-range TLB match and PWC conservative drop.
+    s8 = stats[8]
+    s9 = stats[9]
+    need(s9["flushVa"] == s8["flushVa"] + 2,
+         f"phase H flushVa counter {s9['flushVa']} vs {s8['flushVa']}")
+    need(s9["shootdowns"] == s8["shootdowns"] + 2,
+         f"phase H shootdowns {s9}")
+    need(s9["invalidated"] >= s8["invalidated"] + 4,
+         f"phase H invalidated {s9['invalidated']} vs {s8['invalidated']}")
+    # The ASID-9/VMID-0x66 VA1 walk after the two-page flush shows the range
+    # match reached a second 4 KiB entry (walk 3 lines because matching PWC
+    # entries were conservatively dropped).
     lf = parsed["lastfault"]
     need(lf.get("valid") == 1 and lf.get("code") == 2 and
          lf.get("addr") == VA_UNMAPPED and lf.get("write") == 0 and
@@ -475,13 +518,13 @@ def main() -> int:
     print("PASS shared_mmu: cross-engine share/hit, PWC reuse, ASID/VMID "
           "isolation, flush-all/asid/vmid, concurrent drain, faults, "
           "graphics engine attribution")
-    print(f"  requests={s7['requests']} hits={s7['hits']} misses={s7['misses']} "
-          f"walks={s7['walks']} pwcHits={s7['pwcHits']} lines={s7['walkLines']} "
-          f"faults={s7['faults']} shootdowns={s7['shootdowns']} "
-          f"invalidated={s7['invalidated']} drainCycles={s7['drainCycles']} "
-          f"maxDrain={s7['maxDrain']} faultCP={s7['faultCP']} "
-          f"faultCUData={s7['faultCUData']} faultCUFetch={s7['faultCUFetch']} "
-          f"faultGraphics={s7['faultGraphics']}")
+    print(f"  requests={s9['requests']} hits={s9['hits']} misses={s9['misses']} "
+          f"walks={s9['walks']} pwcHits={s9['pwcHits']} lines={s9['walkLines']} "
+          f"faults={s9['faults']} shootdowns={s9['shootdowns']} "
+          f"invalidated={s9['invalidated']} drainCycles={s9['drainCycles']} "
+          f"maxDrain={s9['maxDrain']} faultCP={s9['faultCP']} "
+          f"faultCUData={s9['faultCUData']} faultCUFetch={s9['faultCUFetch']} "
+          f"faultGraphics={s9['faultGraphics']} flushVa={s9['flushVa']}")
     return 0
 
 

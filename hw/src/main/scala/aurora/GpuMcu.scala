@@ -624,13 +624,15 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   // changes shape and the SoC path still uses `io.mem`.
   val iommu = Module(new DeviceIommu(c))
   iommu.io.enable := iommuEnable
-  iommu.io.flush := iommuFlushPulse
-  iommu.io.flushPasid := iommuFlushPasidPulse
-  iommu.io.flushPasidVal := iommuPasid
+  iommu.io.flush := iommuFlushPulse || io.iommuInvAll
+  iommu.io.flushPasid := iommuFlushPasidPulse || io.iommuInvPasid
+  iommu.io.flushPasidVal :=
+    Mux(io.iommuInvPasid, io.iommuInvPasidVal, iommuPasid)
   iommu.io.tableBase := iommuTableBase
   iommu.io.tableSize := iommuTableSize
   iommu.io.tableLoad := iommuLoadPulse
   iommu.io.faultClear := iommuFaultClearPulse
+  io.iommuInvAck := iommu.io.flushAck
 
   // Both sides are masters, so connect field by field.
   io.iommuMem.req.valid := iommu.io.mem.req.valid

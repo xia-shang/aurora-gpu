@@ -206,6 +206,14 @@ class TestHostMmioWindows(unittest.TestCase):
             "TS_MMU_LAST_FAULT_TAGS", "TS_MMU_FAULT_CLEAR",
             "TS_MMU_FLUSH_COUNT", "TS_MMU_FLUSH_ASID_COUNT",
             "TS_MMU_END", "TS_MMU_CAP_VALUE",
+            "DTLB_BASE", "DTLB_CAP", "DTLB_CTL", "DTLB_DOORBELL",
+            "DTLB_TAGS", "DTLB_VA_LO", "DTLB_VA_HI", "DTLB_RANGE",
+            "DTLB_TIMEOUT", "DTLB_STATUS", "DTLB_QUEUE_COUNT",
+            "DTLB_QUEUE_TAIL", "DTLB_QUEUE_ACK", "DTLB_COMPLETED",
+            "DTLB_FLUSH_ALL", "DTLB_FLUSH_ASID", "DTLB_FLUSH_VMID",
+            "DTLB_FLUSH_VA", "DTLB_TIMEOUTS", "DTLB_DEFERRALS",
+            "DTLB_FAULTS", "DTLB_LAST_FAULT", "DTLB_LAST_COMPLETION",
+            "DTLB_EPOCH", "DTLB_IRQ", "DTLB_END", "DTLB_CAP_VALUE",
             "L2_POLICY_BASE", "L2_POLICY_CTL", "L2_POLICY_STATUS",
             "L2_POLICY_FAULTS", "L2_POLICY_LAST", "L2_POLICY_BYPASS_FILLS",
             "L2_POLICY_EVICT_FIRST", "L2_POLICY_END",
@@ -1363,6 +1371,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_TS_MMU_FLUSH_COUNT": "TS_MMU_FLUSH_COUNT",
             "REG_TS_MMU_FLUSH_ASID_COUNT": "TS_MMU_FLUSH_ASID_COUNT",
             "REG_TS_MMU_END": "TS_MMU_END",
+            "REG_DTLB_BASE": "DTLB_BASE",
+            "REG_DTLB_CAP": "DTLB_CAP",
+            "REG_DTLB_CTL": "DTLB_CTL",
+            "REG_DTLB_DOORBELL": "DTLB_DOORBELL",
+            "REG_DTLB_TAGS": "DTLB_TAGS",
+            "REG_DTLB_VA_LO": "DTLB_VA_LO",
+            "REG_DTLB_VA_HI": "DTLB_VA_HI",
+            "REG_DTLB_RANGE": "DTLB_RANGE",
+            "REG_DTLB_TIMEOUT": "DTLB_TIMEOUT",
+            "REG_DTLB_STATUS": "DTLB_STATUS",
+            "REG_DTLB_QUEUE_COUNT": "DTLB_QUEUE_COUNT",
+            "REG_DTLB_QUEUE_TAIL": "DTLB_QUEUE_TAIL",
+            "REG_DTLB_QUEUE_ACK": "DTLB_QUEUE_ACK",
+            "REG_DTLB_COMPLETED": "DTLB_COMPLETED",
+            "REG_DTLB_FLUSH_ALL": "DTLB_FLUSH_ALL",
+            "REG_DTLB_FLUSH_ASID": "DTLB_FLUSH_ASID",
+            "REG_DTLB_FLUSH_VMID": "DTLB_FLUSH_VMID",
+            "REG_DTLB_FLUSH_VA": "DTLB_FLUSH_VA",
+            "REG_DTLB_TIMEOUTS": "DTLB_TIMEOUTS",
+            "REG_DTLB_DEFERRALS": "DTLB_DEFERRALS",
+            "REG_DTLB_FAULTS": "DTLB_FAULTS",
+            "REG_DTLB_LAST_FAULT": "DTLB_LAST_FAULT",
+            "REG_DTLB_LAST_COMPLETION": "DTLB_LAST_COMPLETION",
+            "REG_DTLB_EPOCH": "DTLB_EPOCH",
+            "REG_DTLB_IRQ": "DTLB_IRQ",
+            "REG_DTLB_END": "DTLB_END",
             "REG_ROP_WIDE_BASE": "ROP_WIDE_BASE",
             "REG_ROP_WIDE_CFG": "ROP_WIDE_CFG",
             "REG_ROP_WIDE_CTL": "ROP_WIDE_CTL",
@@ -1440,6 +1474,50 @@ class TestHostMmioWindows(unittest.TestCase):
                 f"{sim_name} does not match HostRegs.{host_name}",
             )
 
+
+    def test_dtlb_window_disjoint(self):
+        # G4.4 continuation remote/device-TLB invalidation protocol window
+        # (0x2100..0x215f), directly after the RF window.
+        dtlb = set(self.window("DTLB_BASE", "DTLB_END"))
+        self.assertEqual(len(dtlb), 0x60)  # 24 32-bit registers
+        self.assertEqual(self.regs["DTLB_BASE"], 0x2100)
+        self.assertEqual(self.regs["DTLB_CAP"], 0x2100)
+        self.assertEqual(self.regs["DTLB_CTL"], 0x2104)
+        self.assertEqual(self.regs["DTLB_DOORBELL"], 0x2108)
+        self.assertEqual(self.regs["DTLB_TAGS"], 0x210c)
+        self.assertEqual(self.regs["DTLB_VA_LO"], 0x2110)
+        self.assertEqual(self.regs["DTLB_VA_HI"], 0x2114)
+        self.assertEqual(self.regs["DTLB_RANGE"], 0x2118)
+        self.assertEqual(self.regs["DTLB_TIMEOUT"], 0x211c)
+        self.assertEqual(self.regs["DTLB_STATUS"], 0x2120)
+        self.assertEqual(self.regs["DTLB_QUEUE_COUNT"], 0x2124)
+        self.assertEqual(self.regs["DTLB_QUEUE_TAIL"], 0x2128)
+        self.assertEqual(self.regs["DTLB_QUEUE_ACK"], 0x212c)
+        self.assertEqual(self.regs["DTLB_COMPLETED"], 0x2130)
+        self.assertEqual(self.regs["DTLB_FLUSH_ALL"], 0x2134)
+        self.assertEqual(self.regs["DTLB_FLUSH_ASID"], 0x2138)
+        self.assertEqual(self.regs["DTLB_FLUSH_VMID"], 0x213c)
+        self.assertEqual(self.regs["DTLB_FLUSH_VA"], 0x2140)
+        self.assertEqual(self.regs["DTLB_TIMEOUTS"], 0x2144)
+        self.assertEqual(self.regs["DTLB_DEFERRALS"], 0x2148)
+        self.assertEqual(self.regs["DTLB_FAULTS"], 0x214c)
+        self.assertEqual(self.regs["DTLB_LAST_FAULT"], 0x2150)
+        self.assertEqual(self.regs["DTLB_LAST_COMPLETION"], 0x2154)
+        self.assertEqual(self.regs["DTLB_EPOCH"], 0x2158)
+        self.assertEqual(self.regs["DTLB_IRQ"], 0x215c)
+        self.assertEqual(self.regs["DTLB_END"], 0x2160)
+        self.assertEqual(self.regs["DTLB_CAP_VALUE"], 0x0140043F)
+        rf = set(self.window("RF_BASE", "RF_END"))
+        ts = set(self.window("TS_MMU_BASE", "TS_MMU_END"))
+        for name, rng in (("RF", rf), ("TS_MMU", ts)):
+            self.assertFalse(dtlb & rng, f"DTLB window overlaps {name}")
+        for name, addr in self.regs.items():
+            if name.startswith("DTLB_") or name.endswith("_VALUE"):
+                continue
+            self.assertNotIn(addr, dtlb, f"{name} overlaps the DTLB window")
+        self.assertTrue(all(0x2100 <= a < 0x2160 for a in dtlb))
+        self.assertEqual(self.regs["RF_END"], 0x20d8)
+        self.assertEqual(self.regs["DTLB_BASE"], 0x2100)
 
     def test_rf_window_disjoint(self):
         rf = set(self.window("RF_BASE", "RF_END"))

@@ -128,6 +128,9 @@ static void resetDut() {
 // Timing inputs for a pulse: set before tick().
 static int pulseFlushAll = 0, pulseFlushAsid = 0, pulseFlushVmid = 0;
 static int pulseFlushAsidVal = 0, pulseFlushVmidVal = 0;
+static int pulseFlushVa = 0, pulseFlushVaAsid = 0, pulseFlushVaVmid = 0;
+static int pulseFlushVaPages = 0;
+static uint64_t pulseFlushVaVal = 0;
 
 static void tick() {
   const bool have_resp = pend.valid && pend.delay == 0;
@@ -142,6 +145,11 @@ static void tick() {
   dut->io_flushAsidVal = pulseFlushAsidVal & 0x1ff;
   dut->io_flushVmid = pulseFlushVmid ? 1 : 0;
   dut->io_flushVmidVal = pulseFlushVmidVal & 0xff;
+  dut->io_flushVa = pulseFlushVa ? 1 : 0;
+  dut->io_flushVaVal = pulseFlushVaVal;
+  dut->io_flushVaPages = pulseFlushVaPages & 0xff;
+  dut->io_flushVaAsid = pulseFlushVaAsid & 0x1ff;
+  dut->io_flushVaVmid = pulseFlushVaVmid & 0xff;
   dut->eval();
 
   bool req_fire[PORTS] = {false, false, false};
@@ -159,6 +167,7 @@ static void tick() {
   const bool applied_all = dut->io_appliedFlush;
   const bool applied_asid = dut->io_appliedFlushAsid;
   const bool applied_vmid = dut->io_appliedFlushVmid;
+  const bool applied_va = dut->io_appliedFlushVa;
   const int applied_asid_val = dut->io_appliedFlushAsidVal;
   const int applied_vmid_val = dut->io_appliedFlushVmidVal;
   const uint64_t mem_addr = (uint64_t)dut->io_mem_req_bits_addr;
@@ -201,7 +210,7 @@ static void tick() {
   dut->clock = 0; dut->eval();
   dut->clock = 1; dut->eval();
   cycle_count++;
-  pulseFlushAll = pulseFlushAsid = pulseFlushVmid = 0;
+  pulseFlushAll = pulseFlushAsid = pulseFlushVmid = pulseFlushVa = 0;
 
   if (resp_fire[0] || resp_fire[1] || resp_fire[2]) {
     for (int p = 0; p < PORTS; p++) {
@@ -233,11 +242,12 @@ static void tick() {
   if (flush_done) {
     flush_done_count++;
     std::printf("FLUSH_DONE cycle=%llu appliedAll=%d appliedAsid=%d "
-                "appliedAsidVal=%d appliedVmid=%d appliedVmidVal=%d busy=%d\n",
+                "appliedAsidVal=%d appliedVmid=%d appliedVmidVal=%d "
+                "appliedVa=%d busy=%d\n",
                 (unsigned long long)cycle_count, applied_all ? 1 : 0,
                 applied_asid ? 1 : 0, applied_asid_val,
                 applied_vmid ? 1 : 0, applied_vmid_val,
-                dut->io_flushBusy ? 1 : 0);
+                applied_va ? 1 : 0, dut->io_flushBusy ? 1 : 0);
   }
 
   if (mem_resp_fire) {
@@ -300,14 +310,15 @@ static void waitUntil(std::function<bool()> cond, const char *what, int limit = 
 static void printStats() {
   std::printf("STAT requests=%u hits=%u misses=%u walks=%u pwcHits=%u "
               "walkLines=%u faults=%u shootdowns=%u flushAll=%u flushAsid=%u "
-              "flushVmid=%u invalidated=%u drainCycles=%u maxDrain=%u "
+              "flushVmid=%u flushVa=%u invalidated=%u drainCycles=%u maxDrain=%u "
               "faultCP=%u faultCUData=%u faultCUFetch=%u faultGraphics=%u\n",
               dut->io_stats_requests, dut->io_stats_tlbHits,
               dut->io_stats_tlbMisses, dut->io_stats_walks,
               dut->io_stats_pwcHits, dut->io_stats_walkLines,
               dut->io_stats_faults, dut->io_stats_shootdowns,
               dut->io_stats_flushAll, dut->io_stats_flushAsid,
-              dut->io_stats_flushVmid, dut->io_stats_invalidated,
+              dut->io_stats_flushVmid, dut->io_stats_flushVa,
+              dut->io_stats_invalidated,
               dut->io_stats_drainCycles, dut->io_stats_maxDrainCycles,
               dut->io_stats_faultCP, dut->io_stats_faultCUData,
               dut->io_stats_faultCUFetch, dut->io_stats_faultGraphics);
@@ -394,6 +405,11 @@ int main(int argc, char **argv) {
     } else if (cmd == "flush-vmid") {
       int v; if (!(ss >> v)) return 2;
       pulseFlushVmid = 1; pulseFlushVmidVal = v; tick();
+    } else if (cmd == "flush-va") {
+      int a, v, p; uint64_t va;
+      if (!(ss >> std::hex >> va >> std::dec >> p >> a >> v)) return 2;
+      pulseFlushVa = 1; pulseFlushVaVal = va; pulseFlushVaPages = p;
+      pulseFlushVaAsid = a; pulseFlushVaVmid = v; tick();
     } else if (cmd == "waitflush") {
       uint64_t target = flush_done_count + 1;
       waitUntil([&](){ return flush_done_count >= target; }, "flush application");

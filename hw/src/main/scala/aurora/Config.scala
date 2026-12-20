@@ -124,6 +124,15 @@ case class AuroraConfig(
       * invalidates all engines together. The default `false` keeps the
       * per-CU/per-CP MMU instances and every checked-in cycle contract. */
     sharedMmu: Boolean = false,
+    /** G4.4 continuation: opt-in bounded remote/device-TLB invalidation
+      * protocol (`AURORA_TLB_INV=1`). When true [[TlbInvalidation]] and its
+      * host window (`DTLB_*`, `0x2100..0x215f`) are elaborated and broadcast
+      * invalidations into the existing CP/CU/graphics/shared-MMU and device
+      * IOMMU flush paths. `DTLB_CTL.bit0` still resets clear, so the default
+      * runtime behaviour is pass-through/unchanged. When false (the default)
+      * no module is instantiated, the window reads zero and every existing
+      * translation and cycle contract is bit-identical. */
+    tlbInvalidation: Boolean = false,
     /** G6.5j: opt-in bounded wide ROP throughput profile (`AURORA_ROP_WIDE=1`).
       * When false (the default) the ROP elaborates only the checked-in serial
       * fragment path and every existing cycle contract is unchanged. When true

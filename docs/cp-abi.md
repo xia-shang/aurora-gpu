@@ -247,10 +247,11 @@ unchanged.
 
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines (A1d is opt-in), two-stage (first-level/second-level) translation,
-remote/device TLB shootdown, an ATS/PRI path, a translated/multi-queue
-asynchronous DMA/copy engine with barriers and cache-policy hints (A5d lands a
-bounded physical single-ring async DMA engine with completion records/fences/
-IRQ and compute overlap), scanout translation,
+exact per-device shootdown outside the bounded invalidation protocol
+(`docs/mmu-integration.md` §10), a PCIe-class page-request path, a translated/
+multi-queue asynchronous DMA/copy engine with barriers and cache-policy hints
+(A5d lands a bounded physical single-ring async DMA engine with completion
+records/fences/IRQ and compute overlap), scanout translation,
 hardware completion queues, hardware-protected per-user doorbells, packet
 indirect buffers, a general multi-job packet encoder, a hardware root of trust/
 secure boot, and instruction/warp/triangle preemption or full context
@@ -1442,8 +1443,9 @@ live hand-over.
   but there is still no independent DMA/device-IOMMU master or translation for
   rasterizer/ROP/MCU-apart-from-its-own-IOMMU traffic, full nested two-stage
   translation across engines (the bounded graphics-path VA->GPA->HPA two-stage
-  slice is described in §9.13 and `docs/mmu-integration.md` §9), ATS/PRI or
-  remote shootdown.
+  slice is described in §9.13 and `docs/mmu-integration.md` §9), or a
+  PCIe-class page-request path; the bounded invalidation protocol is §9.14 /
+  `docs/mmu-integration.md` §10.
   The host must reprogram the record only while the context is idle. A
   schedule-time root/ASID change is detected by the ASID→satp shadow and
   pulse flush-by-ASID to the CU MMUs, CP-VM unit and graphics TLB; a PTE
@@ -2220,6 +2222,45 @@ programmed geometry/enable/IRQ mask.
 
 Evidence: full-RTL `tests/run_dma_async_sim.py` (CTest `dma_async_rtl`) and
 model tests `tests/test_dma_async.py`; see `docs/06-verification.md` §9.
+
+### 9.15 Bounded remote/device-TLB invalidation protocol window (G4.4 continuation, `0x2100..0x215f`)
+
+The opt-in `TlbInvalidation` unit (`AuroraConfig.tlbInvalidation`,
+`AURORA_TLB_INV=1`) exposes a four-entry invalidation FIFO and completion
+protocol in a 24-word window disjoint from every earlier block (RF ends at
+`0x20d8`). Global, VMID, ASID(PASID) and bounded VA-range scopes are wired
+into the CP-VM, CU, graphics two-stage, shared-MMU and MCU device-IOMMU flush
+paths; completion waits for the device-IOMMU ack (and shared drain applied
+pulse in shared builds). `DTLB_CTL` resets clear; the default build instantiates
+nothing and the window reads zero. Full semantics, fault codes, timeout/retry,
+stale-epoch and IRQ rules are in `docs/mmu-integration.md` §10.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x2100` | `DTLB_CAP` | RO | capability/geometry `0x0140_043f` (bits0..5 present/queue/retry/stale/IRQ/VA-range, `[15:8]` depth 4, `[23:16]` max VA pages 64, `[31:24]` version 1); zero in default build |
+| `0x2104` | `DTLB_CTL` | RW | bit0 enable, bit1 hold/defer ack, bit2 IRQ enable |
+| `0x2108` | `DTLB_DOORBELL` | W1P | bit0 enqueue current descriptor |
+| `0x210c` | `DTLB_TAGS` | RW | `[1:0]` scope 0 global/1 VMID/2 ASID/3 VA-range, `[10:2]` ASID, `[18:11]` VMID, `[31:19]` reserved zero |
+| `0x2110`/`0x2114` | `DTLB_VA_LO`/`HI` | RW | descriptor VA (must be 4 KiB aligned for VA-range) |
+| `0x2118` | `DTLB_RANGE` | RW | `[7:0]` VA-range pages 1..64, `[31:8]` reserved zero |
+| `0x211c` | `DTLB_TIMEOUT` | RW | `[15:0]` timeout cycles (0 behaves as 1), `[19:16]` max retries |
+| `0x2120` | `DTLB_STATUS` | RO | bit0 enabled, bit1 busy, bit2 idle/empty, bit3 hold, bit4 completion IRQ pending, bit5 fault IRQ pending, bit6 irq, bit7 retrying |
+| `0x2124` | `DTLB_QUEUE_COUNT` | RO | pending descriptors 0..4 |
+| `0x2128`/`0x212c` | `DTLB_QUEUE_TAIL`/`QUEUE_ACK` | RO | next enqueue / completed sequence (8-bit wrap) |
+| `0x2130` | `DTLB_COMPLETED` | RO | retired descriptors (clean/stale/failed) |
+| `0x2134`..`0x2140` | `DTLB_FLUSH_ALL`/`ASID`/`VMID`/`VA` | RO | clean applied invalidations per scope |
+| `0x2144` | `DTLB_TIMEOUTS` | RO | timeout events |
+| `0x2148` | `DTLB_DEFERRALS` | RO | active cycles waiting for drain/ack |
+| `0x214c` | `DTLB_FAULTS` | RO | fault events (rejects + timeout events) |
+| `0x2150` | `DTLB_LAST_FAULT` | RO | `[7:0]` code (1 bad desc, 2 disabled, 3 queue full, 4 ack timeout/retry, 5 retry exhausted), `[15:8]` seq, `[17:16]` scope, bit18 terminal, `[31:24]` attempt |
+| `0x2154` | `DTLB_LAST_COMPLETION` | RO | `[7:0]` seq, `[9:8]` scope, bit10 stale, bit11 faulted, bit12 retry exhausted, `[16:13]` retries used, `[31:24]` epoch |
+| `0x2158` | `DTLB_EPOCH` | RO | `[7:0]` current epoch, `[15:8]` last completion epoch, `[23:16]` stale count, `[31:24]` total retries |
+| `0x215c` | `DTLB_IRQ` | RW/W1C | read `[1:0]` mask, `[9:8]` pending; write `[1:0]` mask, W1C `[9:8]` clear |
+
+The MCU aperture device IOMMU also gains `DeviceIommu.flushAck` and
+`GpuMcuIO.iommuInvAll`/`iommuInvPasid`/`iommuInvPasidVal`/`iommuInvAck` so the
+protocol's invalidation reaches the device IOTLB and waits for its ack; the
+existing MCU `IOMMU_*` registers and `0x40a4..0x40d4` ABI are unchanged.
 
 ## 10. Build and verification
 

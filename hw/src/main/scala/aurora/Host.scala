@@ -713,6 +713,44 @@ object HostRegs {
                                    //    [20:13] conflicts, [24:21] warp, bit25 valid
   val RF_END = 0x20d8
 
+  // G4.4 continuation opt-in bounded remote/device-TLB invalidation protocol
+  // window (0x2100..0x215f), directly after the RF window. It exposes the
+  // capability/control/doorbell/queue/status/completion/timeout/fault/counters
+  // and IRQ state of `TlbInvalidation`. In the default build
+  // (`tlbInvalidation=false`) every word reads zero and writes are ignored;
+  // the opt-in `AURORA_TLB_INV=1` build also resets `DTLB_CTL` clear so the
+  // runtime path stays pass-through until software enables it. See
+  // docs/mmu-integration.md §10.
+  val DTLB_BASE = 0x2100
+  val DTLB_CAP = 0x2100            // RO capability/geometry word
+  val DTLB_CTL = 0x2104            // RW bit0 enable, bit1 hold ack, bit2 IRQ en
+  val DTLB_DOORBELL = 0x2108       // W1P bit0 enqueue descriptor
+  val DTLB_TAGS = 0x210c           // RW [1:0] scope, [10:2] ASID, [18:11] VMID
+  val DTLB_VA_LO = 0x2110          // RW descriptor VA[31:0]
+  val DTLB_VA_HI = 0x2114          // RW descriptor VA[63:32]
+  val DTLB_RANGE = 0x2118          // RW pages [7:0] (1..64)
+  val DTLB_TIMEOUT = 0x211c        // RW [15:0] cycles, [19:16] max retries
+  val DTLB_STATUS = 0x2120         // RO [0] en, [1] busy, [2] idle, [3] hold,
+                                   //    [4] comp irq, [5] fault irq, [6] irq,
+                                   //    [7] retrying
+  val DTLB_QUEUE_COUNT = 0x2124    // RO pending descriptors 0..4
+  val DTLB_QUEUE_TAIL = 0x2128     // RO next enqueue sequence
+  val DTLB_QUEUE_ACK = 0x212c      // RO completed sequence
+  val DTLB_COMPLETED = 0x2130      // RO retired descriptors
+  val DTLB_FLUSH_ALL = 0x2134      // RO clean global invalidations
+  val DTLB_FLUSH_ASID = 0x2138     // RO clean ASID invalidations
+  val DTLB_FLUSH_VMID = 0x213c     // RO clean VMID invalidations
+  val DTLB_FLUSH_VA = 0x2140       // RO clean VA-range invalidations
+  val DTLB_TIMEOUTS = 0x2144       // RO timeout events
+  val DTLB_DEFERRALS = 0x2148      // RO active drain/ack wait cycles
+  val DTLB_FAULTS = 0x214c         // RO fault events
+  val DTLB_LAST_FAULT = 0x2150     // RO code/seq/scope/terminal/attempt
+  val DTLB_LAST_COMPLETION = 0x2154 // RO seq/scope/stale/fault/retry/epoch
+  val DTLB_EPOCH = 0x2158          // RO current/last epoch, stale, retries
+  val DTLB_IRQ = 0x215c            // RW mask [1:0], W1C pending [9:8]
+  val DTLB_END = 0x2160
+  val DTLB_CAP_VALUE = 0x0140043f
+
   // A5b/A5c bounded COPY/FILL engine evidence window (0x1e00..0x1e73), in the
   // free tail after the extended L2 slice/QoS windows and before the
   // assembler window at 0x2000. Counters are free-running since block reset;

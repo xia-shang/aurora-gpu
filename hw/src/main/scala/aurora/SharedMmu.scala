@@ -73,6 +73,7 @@ class SharedMmuStats extends Bundle {
   val flushAll = UInt(32.W)
   val flushAsid = UInt(32.W)
   val flushVmid = UInt(32.W)
+  val flushVa = UInt(32.W)
   val invalidated = UInt(32.W)
   val drainCycles = UInt(32.W)
   val maxDrainCycles = UInt(32.W)
@@ -134,6 +135,16 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
     val flushAsidVal = Input(UInt(ASID_BITS.W))
     val flushVmid = Input(Bool())
     val flushVmidVal = Input(UInt(8.W))
+    /** Flush non-global entries matching (ASID, VMID) whose cached VA range
+      * overlaps [flushVaVal, flushVaVal + flushVaPages*4KiB). TLB entries are
+      * matched exactly by span overlap; PWC entries are keyed by PTE physical
+      * address, so matching (ASID, VMID) PWC entries are conservatively
+      * dropped. */
+    val flushVa = Input(Bool())
+    val flushVaVal = Input(UInt(64.W))
+    val flushVaPages = Input(UInt(8.W))
+    val flushVaAsid = Input(UInt(ASID_BITS.W))
+    val flushVaVmid = Input(UInt(8.W))
     val flushBusy = Output(Bool())
     val flushDone = Output(Bool())
     val appliedFlush = Output(Bool())
@@ -141,6 +152,11 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
     val appliedFlushAsidVal = Output(UInt(ASID_BITS.W))
     val appliedFlushVmid = Output(Bool())
     val appliedFlushVmidVal = Output(UInt(8.W))
+    val appliedFlushVa = Output(Bool())
+    val appliedFlushVaVal = Output(UInt(64.W))
+    val appliedFlushVaPages = Output(UInt(8.W))
+    val appliedFlushVaAsid = Output(UInt(ASID_BITS.W))
+    val appliedFlushVaVmid = Output(UInt(8.W))
     val stats = Output(new SharedMmuStats)
     val portStats = Output(Vec(ports, new SharedMmuPortStats))
   })
@@ -197,9 +213,14 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val pendAsidVal = RegInit(0.U(ASID_BITS.W))
   val pendVmid = RegInit(false.B)
   val pendVmidVal = RegInit(0.U(8.W))
-  val pendAny = pendAll || pendAsid || pendVmid
+  val pendVa = RegInit(false.B)
+  val pendVaVal = RegInit(0.U(64.W))
+  val pendVaPages = RegInit(0.U(8.W))
+  val pendVaAsid = RegInit(0.U(ASID_BITS.W))
+  val pendVaVmid = RegInit(0.U(8.W))
+  val pendAny = pendAll || pendAsid || pendVmid || pendVa
   val drainCnt = RegInit(0.U(32.W))
-  val flushIn = io.flush || io.flushAsid || io.flushVmid
+  val flushIn = io.flush || io.flushAsid || io.flushVmid || io.flushVa
   val applyFlush = (state === sIdle) && pendAny
 
   // ------------------------------------------------------- evidence counters
@@ -214,6 +235,7 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val flushAllCnt = RegInit(0.U(32.W))
   val flushAsidCnt = RegInit(0.U(32.W))
   val flushVmidCnt = RegInit(0.U(32.W))
+  val flushVaCnt = RegInit(0.U(32.W))
   val invalidatedCnt = RegInit(0.U(32.W))
   val drainCycleCnt = RegInit(0.U(32.W))
   val maxDrainCnt = RegInit(0.U(32.W))
@@ -300,15 +322,42 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val pwcFillIdx = Mux(pwcHasFree, PriorityEncoder(~pwcValid.asUInt), pwcRr)
 
   // ------------------------------------------------------- invalidation set
+  // VA-range descriptor: page index interval in 28 bits (Sv39 has 2^27
+  // pages); entry spans are 1 / 512 / 262144 pages for 4 KiB / 2 MiB / 1 GiB.
+  val vaTargetStart = Cat(0.U(1.W), pendVaVal(38, 12))
+  val vaTargetEnd = vaTargetStart + pendVaPages.pad(28)
+  def tlbSpan(size: UInt): UInt =
+    Mux(size === SIZE_4K.U, 1.U(28.W),
+      Mux(size === SIZE_2M.U, 512.U(28.W), 262144.U(28.W)))
+  def tlbStart(i: Int): UInt = {
+    val vpn = tlbVpn(i)
+    val base = Mux(tlbSize(i) === SIZE_4K.U, vpn,
+      Mux(tlbSize(i) === SIZE_2M.U, Cat(vpn(26, 9), 0.U(9.W)),
+        Cat(vpn(26, 18), 0.U(18.W))))
+    Cat(0.U(1.W), base)
+  }
+  val tlbVaKill = VecInit((0 until TLB_ENTRIES).map { i =>
+    val start = tlbStart(i)
+    val end = start + tlbSpan(tlbSize(i))
+    !tlbGlobal(i) && tlbAsid(i) === pendVaAsid &&
+      tlbVmid(i) === pendVaVmid && (start < vaTargetEnd) &&
+      (vaTargetStart < end)
+  })
+  val pwcVaKill = VecInit((0 until PWC_ENTRIES).map { i =>
+    !pwcGlobal(i) && pwcAsid(i) === pendVaAsid &&
+      pwcVmid(i) === pendVaVmid
+  })
   val killTlb = VecInit((0 until TLB_ENTRIES).map { i =>
     tlbValid(i) && (pendAll || (!tlbGlobal(i) &&
       ((pendAsid && tlbAsid(i) === pendAsidVal) ||
-       (pendVmid && tlbVmid(i) === pendVmidVal))))
+       (pendVmid && tlbVmid(i) === pendVmidVal) ||
+       (pendVa && tlbVaKill(i)))))
   })
   val killPwc = VecInit((0 until PWC_ENTRIES).map { i =>
     pwcValid(i) && (pendAll || (!pwcGlobal(i) &&
       ((pendAsid && pwcAsid(i) === pendAsidVal) ||
-       (pendVmid && pwcVmid(i) === pendVmidVal))))
+       (pendVmid && pwcVmid(i) === pendVmidVal) ||
+       (pendVa && pwcVaKill(i)))))
   })
   val invalNow = PopCount(killTlb.asUInt) + PopCount(killPwc.asUInt)
 
@@ -571,10 +620,12 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
       when(killPwc(i)) { pwcValid(i) := false.B }
     }
     flushEpoch := flushEpoch + 1.U
-    shootdownCnt := shootdownCnt + pendAll.asUInt + pendAsid.asUInt + pendVmid.asUInt
+    shootdownCnt := shootdownCnt + pendAll.asUInt + pendAsid.asUInt +
+      pendVmid.asUInt + pendVa.asUInt
     when(pendAll) { flushAllCnt := flushAllCnt + 1.U }
     when(pendAsid) { flushAsidCnt := flushAsidCnt + 1.U }
     when(pendVmid) { flushVmidCnt := flushVmidCnt + 1.U }
+    when(pendVa) { flushVaCnt := flushVaCnt + 1.U }
     invalidatedCnt := invalidatedCnt + invalNow
     val elapsed = drainCnt + 1.U
     drainCycleCnt := drainCycleCnt + elapsed
@@ -583,9 +634,10 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
     pendAll := false.B
     pendAsid := false.B
     pendVmid := false.B
+    pendVa := false.B
   }
-  // Latch new shootdown requests; a second distinct ASID or VMID while one is
-  // already pending conservatively widens to a flush-all.
+  // Latch new shootdown requests; a second distinct ASID/VMID/VA range while
+  // one is already pending conservatively widens to a flush-all.
   when(io.flush) { pendAll := true.B }
   when(io.flushAsid) {
     when(pendAsid && pendAsidVal =/= io.flushAsidVal) { pendAll := true.B }
@@ -597,10 +649,22 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
     pendVmid := true.B
     pendVmidVal := io.flushVmidVal
   }
-  // A flush-all makes any queued by-ASID/by-VMID request redundant.
+  when(io.flushVa) {
+    when(pendVa && (pendVaVal =/= io.flushVaVal ||
+        pendVaPages =/= io.flushVaPages ||
+        pendVaAsid =/= io.flushVaAsid ||
+        pendVaVmid =/= io.flushVaVmid)) { pendAll := true.B }
+    pendVa := true.B
+    pendVaVal := io.flushVaVal
+    pendVaPages := io.flushVaPages
+    pendVaAsid := io.flushVaAsid
+    pendVaVmid := io.flushVaVmid
+  }
+  // A flush-all makes any queued by-ASID/by-VMID/by-VA request redundant.
   when(pendAll) {
     pendAsid := false.B
     pendVmid := false.B
+    pendVa := false.B
   }
 
   // ------------------------------------------------------------- outputs
@@ -611,6 +675,11 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   io.appliedFlushAsidVal := pendAsidVal
   io.appliedFlushVmid := applyFlush && pendVmid
   io.appliedFlushVmidVal := pendVmidVal
+  io.appliedFlushVa := applyFlush && pendVa
+  io.appliedFlushVaVal := pendVaVal
+  io.appliedFlushVaPages := pendVaPages
+  io.appliedFlushVaAsid := pendVaAsid
+  io.appliedFlushVaVmid := pendVaVmid
 
   io.stats.requests := reqCnt
   io.stats.tlbHits := hitCnt
@@ -623,6 +692,7 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   io.stats.flushAll := flushAllCnt
   io.stats.flushAsid := flushAsidCnt
   io.stats.flushVmid := flushVmidCnt
+  io.stats.flushVa := flushVaCnt
   io.stats.invalidated := invalidatedCnt
   io.stats.drainCycles := drainCycleCnt
   io.stats.maxDrainCycles := maxDrainCnt

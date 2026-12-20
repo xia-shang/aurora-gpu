@@ -197,6 +197,13 @@ class GpuMcuIO(c: AuroraConfig) extends Bundle {
   val gpuStatus = Input(UInt(32.W))
   /** Sticky trap for debug visibility. */
   val dbgTrap = Output(Bool())
+  /** External remote/device-TLB invalidation inputs for the MCU aperture
+    * device IOMMU (from the opt-in [[TlbInvalidation]] protocol). */
+  val iommuInvAll = Input(Bool())
+  val iommuInvPasid = Input(Bool())
+  val iommuInvPasidVal = Input(UInt(DeviceIommu.PASID_BITS.W))
+  /** One-cycle acknowledge after the device IOMMU applied the invalidation. */
+  val iommuInvAck = Output(Bool())
 }
 
 /** Common port surface of the real [[L2]] and its [[L2BlackBox]] stub.

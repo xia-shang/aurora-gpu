@@ -64,7 +64,12 @@ Merged on master:
 
   evidence, plus the opt-in bounded two-stage `TwoStageMmu` graphics path
   (stage-1 VA->GPA / stage-2 GPA->HPA with `TS_MMU_*` capability/control/
-  stage-attributed fault/counter window `0x1d80..0x1def`, default off); G6.5j adds an opt-in bounded dual-lane 1x ROP profile
+  stage-attributed fault/counter window `0x1d80..0x1def`, default off) and the
+  opt-in bounded remote/device-TLB invalidation protocol (`TlbInvalidation`,
+  `DTLB_*` window `0x2100..0x215f`: four-entry global/VMID/ASID/VA-range
+  queue, timeout/retry/stale-epoch/IRQ/completion evidence, exact shared
+  hierarchy VA-range TLB match and device-IOMMU flush ack, default off);
+  G6.5j adds an opt-in bounded dual-lane 1x ROP profile
   (`AuroraConfig.ropWide`, `AURORA_ROP_WIDE=1`, `ROP_WIDE_*` host window) with
   pair-local depth/stencil/colour line buffers, exact same-pixel/same-line
   ordering and serialized fallback for MSAA/MRT/early-Z/clear/resolve, while
@@ -112,9 +117,10 @@ index-banked vector-RF/collector increment, export bus and wave64, 4 TMUs/SM and
 graphics/compute overlap on separate physical pipelines, async multi-queue
 DMA/copy and scanout translation, mid-DRAW/graphics state save/restore and a
 general multi-workgroup checkpoint scheduler beyond the opt-in single-CU A2f
-profile, ATS/PRI, remote shootdown, nested two-stage across engines
-(the bounded graphics-path two-stage slice landed) and MCU IOMMU
-unification, hardware geometry/tessellation, anisotropy beyond the bounded
+profile, PCIe-class page-request transport, exact per-device remote shootdown
+outside `SharedMmu`, nested two-stage across engines (the bounded
+graphics-path two-stage slice and bounded invalidation protocol landed) and
+MCU IOMMU unification, hardware geometry/tessellation, anisotropy beyond the bounded
 ellipse and 3D GLSL shadow surface, 128 B L2 lines/per-request policy
 sideband/multi-outstanding DRAM-protocol controller (opt-in bounded
 sector-fill MSHRs landed in G3.5d and the bounded opt-in open-row/refresh/
@@ -288,7 +294,8 @@ Safe parallel bundles:
   per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives,
   true graphics/compute overlap, mid-DRAW preemption (A2f covers bounded
   mid-workgroup compute checkpoint/restore), full nested two-stage/ATS/PRI on
-  all engines and independent DMA/scanout MMU, wider L2/memory-controller features and a real CTS
+  all engines and independent DMA/scanout MMU (bounded device-TLB
+  invalidation protocol landed), wider L2/memory-controller features and a real CTS
   subset run.
 - Vulkan ICD: graphics + general-compute subset with dynamic
   rendering/sync2, timeline semaphores (host + CP-fence RTL signal path),

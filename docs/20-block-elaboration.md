@@ -699,7 +699,15 @@ scope (see the MMU limitation below).
   of CU/RTL state only in the opt-in profile and leaves the default CU
   elaboration/cycle contracts unchanged.
 * **Shared submodule collision (MMU).** `GpuMcu.sv` contains a
-  `DeviceIommu`/`MMU` instance. (The G4.4 two-stage graphics path deliberately
+  `DeviceIommu`/`MMU` instance. The G4.4 continuation invalidation protocol
+  adds four external device-IOMMU invalidation/ack ports to `GpuMcuIO`
+  (`iommuInvAll`, `iommuInvPasid`, `iommuInvPasidVal`, `iommuInvAck`), so the
+  opt-in block ABI increases accordingly; the default `tlbInvalidation=false`
+  build ties them to zero/false and keeps the module absent from
+  `AuroraTop`. In the opt-in `AURORA_TLB_INV=1` profile the full block ABI
+  check passes with `L2 266 / GpuMcu 237 / CP 416 / ROP 117 / CU 236` ports
+  (`GpuMcu` +4 from the device-IOMMU invalidation/ack ports). (The G4.4
+  two-stage graphics path deliberately
   names its two internal MMU instances `StageMmu`, distinct from `MMU`, so the
   top and `GpuMcu.sv` still share no duplicate module definition.) With
   `useMmu = true` (the SoC build) each

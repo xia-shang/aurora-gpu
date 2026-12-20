@@ -1673,6 +1673,30 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G4.4 continuation bounded remote/device-TLB invalidation protocol
+  # directed Verilator bench (`TlbInvalidation`): host window,
+  # global/VMID/ASID/VA-range scopes, queue full/FIFO, drain deferral,
+  # timeout/retry/exhausted fault, stale-epoch and IRQ semantics. Skips (77)
+  # when the Verilator toolchain is unavailable.
+  add_test(NAME tlb_inv_unit
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/tlb_inv/run_tlb_inv.py"
+            --skip-if-missing)
+  set_tests_properties(tlb_inv_unit PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
+  # G4.4 continuation full-RTL invalidation protocol test on the opt-in
+  # `AURORA_TLB_INV=1` simulator: window/scope/queue/timeout/retry/stale/
+  # IRQ, two-stage graphics remap through a DTLB invalidation and a
+  # concurrent CP two-stage DRAW. On a default simulator the script verifies
+  # the disabled window reads zero; skips (77) when the simulator is absent.
+  add_test(NAME tlb_inv_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_tlb_inv_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(tlb_inv_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1d shared GPU MMU/TLB hierarchy directed Verilator differential (three
   # requester ports: CP + two CUs): cross-engine TLB/PWC sharing, ASID/VMID
   # isolation, flush-all/asid/vmid, concurrent drain and fault attribution.
