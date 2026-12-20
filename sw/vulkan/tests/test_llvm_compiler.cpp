@@ -873,10 +873,10 @@ static bool run_three_buffer_kernel(const aurora::CompileResult& cr,
 
 void test_matrices() {
     aurora::LlvmCompileResult lr = llvm_compile(shader("matrix_ops.spv"));
-    CHECK(lr.result.ok, ("matrix_ops: " + lr.result.error).c_str());
-    if (!lr.result.ok) return;
     maybe_dump("matrix_ops.before.ll", lr.spirv_ir);
     maybe_dump("matrix_ops.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok, ("matrix_ops: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
     CHECK(lr.result.bindings.size() == 3, "matrix_ops binding count");
     CHECK(lr.spirv_ir.find("fmul float") != std::string::npos,
           "matrix lowering scalarises to fmul");
@@ -3370,6 +3370,183 @@ static bool run_words_kernel(const aurora::CompileResult& cr,
     return true;
 }
 
+void test_vec128_mem() {
+    // G2.10: whole vec4/uvec4 storage-buffer loads/stores lower to aligned
+    // four-register LDG.128/STG.128 words with little-endian word order.
+    const std::vector<uint8_t> blob = read_file(shader("vec128_mem.spv"));
+    CHECK(!blob.empty(), "vec128_mem.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    maybe_dump("vec128_mem.before.ll", lr.spirv_ir);
+    maybe_dump("vec128_mem.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok, ("vec128_mem: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.bindings.size() == 4, "vec128_mem binding count");
+    CHECK(lr.optimized_ir.find("<4 x float>") != std::string::npos,
+          "vec128_mem keeps <4 x float> load/store");
+    CHECK(lr.optimized_ir.find("<4 x i32>") != std::string::npos,
+          "vec128_mem keeps <4 x i32> load/store");
+
+    uint32_t ldg128 = 0, stg128 = 0, bad_windows = 0;
+    for (uint64_t word : lr.result.code) {
+        const aurora::aisa::Instr in = aurora::aisa::Instr::decode(word);
+        if (in.cls != aurora::aisa::CLS_MEM ||
+            in.typ != aurora::aisa::TYP_128)
+            continue;
+        if (in.op_base() == aurora::aisa::mem::LDG) {
+            ++ldg128;
+            if (in.rd_uni || (in.rd & 1) != 0 || in.rd > 28) ++bad_windows;
+        } else if (in.op_base() == aurora::aisa::mem::STG) {
+            ++stg128;
+            if ((in.rb & 1) != 0 ||
+                (in.rb_uni ? in.rb > 12 : in.rb > 28))
+                ++bad_windows;
+        }
+    }
+    CHECK(ldg128 == 2, "vec128_mem emits two LDG.128 words");
+    CHECK(stg128 == 2, "vec128_mem emits two STG.128 words");
+    CHECK(bad_windows == 0, "vec128_mem uses aligned even 4-reg windows");
+
+    constexpr uint32_t kLanes = 64;
+    constexpr size_t kBytes = kLanes * 16;
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t fin = mem.allocate(kBytes, 16, &err);
+    const uint64_t fout = mem.allocate(kBytes, 16, &err);
+    const uint64_t uin = mem.allocate(kBytes, 16, &err);
+    const uint64_t uout = mem.allocate(kBytes, 16, &err);
+    CHECK(fin && fout && uin && uout, "vec128_mem allocations");
+    if (!fin || !fout || !uin || !uout) return;
+    std::vector<uint8_t> hfin(kBytes), huin(kBytes), hfout(kBytes, 0xEE),
+        huout(kBytes, 0xEE);
+    for (uint32_t i = 0; i < kLanes * 4; ++i) {
+        const float f = static_cast<float>(i) * 0.25f - 7.0f;
+        const uint32_t u = 0x10203040u + i * 17u;
+        std::memcpy(hfin.data() + 4 * i, &f, 4);
+        std::memcpy(huin.data() + 4 * i, &u, 4);
+    }
+    CHECK(mem.write(fin, hfin.data(), kBytes, &err), "fin write");
+    CHECK(mem.write(uin, huin.data(), kBytes, &err), "uin write");
+    CHECK(mem.write(fout, hfout.data(), kBytes, &err), "fout init");
+    CHECK(mem.write(uout, huout.data(), kBytes, &err), "uout init");
+    aurora::Kernel k;
+    k.name = "vec128_mem";
+    k.code = lr.result.code;
+    k.entry_pc = lr.result.entry_pc[0];
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    k.smem_bytes = lr.result.smem_bytes;
+    k.num_gprs = lr.result.num_gprs;
+    k.launch.grid[0] = kLanes / lr.result.local_size[0];
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = lr.result.local_size[0];
+    k.launch.block[1] = 1;
+    k.launch.block[2] = 1;
+    const uint64_t bases[4] = {fin, fout, uin, uout};
+    for (size_t i = 0; i < 4; ++i) {
+        put_u64(k.constants, lr.result.bindings[i].const_bank_offset,
+                bases[i]);
+        put_u64(k.constants, lr.result.bindings[i].const_bank_offset + 8,
+                kBytes);
+    }
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    CHECK(r.ok, r.fault.message.c_str());
+    if (r.ok) {
+        std::vector<uint8_t> of(kBytes, 0), ou(kBytes, 0);
+        CHECK(mem.read(fout, of.data(), kBytes, &err), "fout read");
+        CHECK(mem.read(uout, ou.data(), kBytes, &err), "uout read");
+        int bad = 0;
+        for (uint32_t i = 0; i < kLanes * 4; ++i) {
+            float in_f = 0, got_f = 0;
+            uint32_t in_u = 0, got_u = 0;
+            std::memcpy(&in_f, hfin.data() + 4 * i, 4);
+            std::memcpy(&got_f, of.data() + 4 * i, 4);
+            std::memcpy(&in_u, huin.data() + 4 * i, 4);
+            std::memcpy(&got_u, ou.data() + 4 * i, 4);
+            const float want_f = in_f + static_cast<float>(1 + (i & 3u));
+            const uint32_t want_u = in_u ^ (1u + (i & 3u));
+            float want_f_bits = 0, got_f_bits = 0;
+            (void)want_f_bits;
+            (void)got_f_bits;
+            if (std::memcmp(&got_f, &want_f, 4) != 0) ++bad;
+            if (got_u != want_u) ++bad;
+        }
+        CHECK(bad == 0, ("vec128_mem mismatches: " +
+                         std::to_string(bad)).c_str());
+    }
+
+    // Direct textual IR: a <4 x i32> constant store lowers to STG.128 and a
+    // statically misaligned vector load is rejected loudly.
+    {
+        const std::string ok_ir =
+            "declare ptr @aurora.buffer(i32)\n"
+            "define void @f() {\n"
+            "entry:\n"
+            "  %p = call ptr @aurora.buffer(i32 256)\n"
+            "  store <4 x i32> <i32 1, i32 2, i32 3, i32 4>, ptr %p, align 16\n"
+            "  ret void\n"
+            "}\n";
+        aurora::llvm_backend::BackendResult br =
+            aurora::llvm_backend::llvm_ir_to_aisa(ok_ir, {}, {}, 0);
+        CHECK(br.ok, br.error.c_str());
+        if (br.ok) {
+            bool saw_stg128 = false;
+            for (uint64_t w : br.code) {
+                const aurora::aisa::Instr in = aurora::aisa::Instr::decode(w);
+                if (in.cls == aurora::aisa::CLS_MEM &&
+                    in.typ == aurora::aisa::TYP_128 &&
+                    in.op_base() == aurora::aisa::mem::STG)
+                    saw_stg128 = true;
+            }
+            CHECK(saw_stg128, "direct IR std::vector constant emits STG.128");
+            aurora::Memory dm;
+            std::string derr;
+            const uint64_t buf = dm.allocate(16, 16, &derr);
+            CHECK(buf != 0, "direct vec4 buffer");
+            aurora::Kernel dk;
+            dk.code = br.code;
+            dk.entry_pc = 0;
+            dk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+            dk.num_gprs = 32;
+            dk.launch.grid[0] = dk.launch.grid[1] = dk.launch.grid[2] = 1;
+            dk.launch.block[0] = dk.launch.block[1] = dk.launch.block[2] = 1;
+            put_u64(dk.constants, 0x100, buf);
+            put_u64(dk.constants, 0x108, 16);
+            auto db = aurora::make_ref_backend();
+            const aurora::DispatchResult dr = db->dispatch(dk, dm);
+            CHECK(dr.ok, dr.fault.message.c_str());
+            if (dr.ok) {
+                uint32_t got[4] = {0, 0, 0, 0};
+                CHECK(dm.read(buf, got, sizeof got, &derr), "direct vec4 read");
+                CHECK(got[0] == 1 && got[1] == 2 && got[2] == 3 &&
+                          got[3] == 4,
+                      "direct <4 x i32> constant store little-endian words");
+            }
+        }
+        const std::string bad_ir =
+            "declare ptr @aurora.buffer(i32)\n"
+            "define void @f() {\n"
+            "entry:\n"
+            "  %p = call ptr @aurora.buffer(i32 256)\n"
+            "  %q = getelementptr i8, ptr %p, i64 4\n"
+            "  %v = load <4 x i32>, ptr %q, align 16\n"
+            "  %x = extractelement <4 x i32> %v, i64 0\n"
+            "  store i32 %x, ptr %p, align 4\n"
+            "  ret void\n"
+            "}\n";
+        aurora::llvm_backend::BackendResult bad =
+            aurora::llvm_backend::llvm_ir_to_aisa(bad_ir, {}, {}, 0);
+        CHECK(!bad.ok, "misaligned 128-bit direct IR load rejected");
+        CHECK(bad.error.find("misaligned 128-bit") != std::string::npos,
+              "misaligned 128-bit diagnostic");
+    }
+    std::printf("  vec128_mem/LLVM: %zu AISA words, %u LDG.128 + %u STG.128, "
+                "64 lanes exact\n",
+                lr.result.code.size(), ldg128, stg128);
+}
+
 void test_subgroups() {
     // ---- vote / ballot / ballot-bit ops / subgroup builtins --------------
     {
@@ -4071,6 +4248,7 @@ int main() {
     test_atomic_isub();
     test_i64_alu();
     test_i64_memory();
+    test_vec128_mem();
     test_subgroups();
     test_subgroup_primitive_words();
     test_sparse_layout();

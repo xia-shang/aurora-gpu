@@ -86,7 +86,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 | L1D | **G3.5 v2 first increment:** 32 KiB **2-way set-associative**, 64 B lines with two 32 B sector-valid bits, exact LRU, four MSHR fill entries (same-line merge + hit-under-miss), 512-bit port, write-through/no-write-allocate, request queue that accepts work during a fill (`AuroraConfig.l1Ways/l1MshrEntries`). The line stays 64 B because the L1/L2 transfer ABI is one 512-bit transaction | 32–64 KiB, 128 B lines/32 B sectors, write-back option, sector-fill MSHRs, tag/data banking |
 | L1I | **G3.5 v2 first increment:** per-CU 32 KiB **2-way set-associative**, 64 B lines (256 sets), exact LRU, four MSHR fill entries with same-line merge and hit-under-miss, a request queue that accepts a fetch during a fill, and PA indexing/tagging (`AuroraConfig.l1iBytes/l1iWays/l1iMshrEntries`). Replies return in request order (`ICacheResp` has no id); the external fill stream stays single-outstanding. A flush drops resident lines and poisons in-flight fills: pre-flush fetches still complete but their lines are not installed. The 64 B line keeps the one-512-bit-transaction L1/L2 ABI | 64+ KiB, 128 B lines, L1I prefetch, a shared L1T for instructions and textures |
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4|8|16`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same external ABI; the pipelined wrapper uses a 16-entry 4-bit external-id table so up to 16 slice transactions overlap. A3b adds opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, requires `l2Pipe`: even/odd set banks with independent `L2StateArray`/data/compression ports and fill-vs-slot overlap) and an opt-in **external-port FR-FCFS-like scheduler** (`AURORA_L2_QOS=1` or `L2_QOS_CTL.bit0`: 1 KiB row, priority atomic > read > write, wait-age, round-robin tie-break). **G4.2f** adds **ECC scrub-on-read** (corrected read repairs raw codewords and queues one bounded full-line scrub writeback, with sticky fault/counters and host enable/inject/clear in `0x1980..0x19af`) and **bounded global cache-policy hints** (`L2_POLICY_CTL`, reset default 0 = existing write-back/allocate-on-read; 1 = streaming/evict-first; 2 = no-allocate/write-through; value 3 and reserved bits rejected loudly with sticky fault/count/last-value evidence). `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 128 B lines/write-back sectors, sector-fill MSHRs, framebuffer/DCC and lossy compression, full memory controller with refresh/QoS timing and a single-slice reorder queue, per-request/in-instruction policy sideband |
-| Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte and naturally aligned 8-byte lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering, sub-word lanes and 16-byte widths |
+| Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte, naturally aligned 8-byte and naturally 16-byte-aligned 128-bit lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and sub-word lanes |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all selectors, plus all-selector 64-bit global `ATOM`/`RED` and shared `ATOMS` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`; `.S64` signed MIN/MAX via the memory `S` bit, `.U64` unsigned; atomic little-endian word-pair RMW) in the standalone Verilator system; 16-bit/16-byte atomics and malformed 64-bit pairs/modifiers fault code 1, misalignment code 2; SoC/AXI is best-effort RMW (64-bit bridge path included); `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths and 16-byte atomics; cache operators; weak/TSO visibility and per-line coherence protocol |
 | Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
 
@@ -474,8 +474,9 @@ AXI5 atomics) lands (phase 2).
 
 ### 3.2 Lane coalescer (implemented)
 
-The SIMT LSU has a conservative coalescer for **global 32-bit and naturally
-aligned 64-bit loads and stores** (`AuroraConfig.coalesce`, default `true`).
+The SIMT LSU has a conservative coalescer for **global 32-bit, naturally
+aligned 64-bit and naturally 16-byte-aligned 128-bit loads and stores**
+(`AuroraConfig.coalesce`, default `true`).
 It is inline in the `sMem` state machine (`SIMTCore.scala`) rather than a
 separate module: the machine still walks the lanes in order, but for each lane
 not yet covered by a line request it forms the set of remaining active lanes
@@ -493,23 +494,28 @@ following hold:
 - the instruction is a global load/store (not shared, constant or atomic), and
   `AuroraConfig.coalesce` is set and `COALESCE_CTL[0]` is 1;
 - the access size is 4 bytes (`typ` = `U32`/`S32`, which also covers `F32`
-  loads/stores) or 8 bytes (`typ` = `U64`);
+  loads/stores), 8 bytes (`typ` = `U64`) or 16 bytes (`typ` = `TYP_128`,
+  restricted to global `LDG`/`STG`/`LD`/`ST`);
 - the group has at least two lanes (one lane keeps the original per-lane
   request: one-line requests would not reduce the count);
 - every member address is naturally aligned: 4-byte aligned for the 32-bit
-  path, 8-byte aligned for the 64-bit path (a single unaligned lane sends the
-  whole group back to the serialised path; the RTL has no byte-masked word
-  loads);
-- for stores, no two members write the same aligned word/pair start: a masked
-  line write cannot express "later lane wins", so same-word store groups are
-  serialised lane by lane (v1 limitation, see §6). For aligned 64-bit accesses
-  an 8-byte lane covers two adjacent little-endian words and two lanes overlap
-  only when they have the same 8-byte start, so the same check covers both
-  widths.
+  path, 8-byte aligned for the 64-bit path, 16-byte aligned for the 128-bit
+  path (a single unaligned lane sends the whole group back to the serialised
+  path; the RTL has no byte-masked word loads);
+- for stores, no two members write the same aligned word/pair/quad start: a
+  masked line write cannot express "later lane wins", so same-word store
+  groups are serialised lane by lane (v1 limitation, see §6). For aligned
+  64-bit accesses an 8-byte lane covers two adjacent little-endian words and
+  for aligned 128-bit accesses a lane covers four contiguous words; lanes
+  overlap only when they have the same aligned start, so the same start check
+  covers all three widths. A naturally 16-byte-aligned 128-bit access cannot
+  cross a 64-byte line (offset 48 is the last aligned position and ends
+  exactly at the line boundary).
 
-Everything else (atomics, shared/constant accesses, 1/2/16-byte accesses,
+Everything else (atomics, shared/constant accesses, 1/2-byte accesses,
 unaligned lanes, single-lane groups, same-word store groups) falls back to
-exactly the pre-coalescer one-lane-per-request path.
+exactly the pre-coalescer one-lane-per-request path. Shared/constant 128-bit
+accesses are unsupported and fault rather than reaching the fallback.
 
 **L1D line mode.** `L1Req` gains `line`, `lineData[511:0]` and `lineStrb[63:0]`;
 `L1Resp` gains `line` and `lineData[511:0]`. A line read uses the 64-byte base
@@ -517,11 +523,12 @@ as its address, fills L1D once on a miss and returns the whole line; the LSU
 hands every 32-bit member lane the word at `addr[5:2]` and then applies the
 existing zero/sign extension; for a 64-bit member lane it hands the two
 little-endian words at `addr[5:2]` and `addr[5:2]+1` into the lane's aligned
-destination pair. A line store sends the full 512-bit data word plus 64-bit
+destination pair, and for a 128-bit member lane the four little-endian words
+at `addr[5:2]..addr[5:2]+3` into its even four-register window. A line store sends the full 512-bit data word plus 64-bit
 byte strobes (one 4-byte strobe per covered word: one per 32-bit member, two
-adjacent strobes per 64-bit member) in a single request; L1D invalidates a
-matching line and forwards it to the memory port, which writes the strobed line
-through to backing memory. A naturally aligned 8-byte access never straddles a
+adjacent strobes per 64-bit member, four contiguous strobes per 128-bit
+member) in a single request; L1D invalidates a matching line and forwards it
+to the memory port, which writes the strobed line through to backing memory. A naturally aligned 8-byte access never straddles a
 32-byte sector or 64-byte line, but a coalesced group may span both sectors and
 several lines; each line request uses the full-line fill/sector mask. Word mode
 is unchanged: 32-bit data with a 4-bit strobe at the lane address.
@@ -553,18 +560,21 @@ requests (4 line loads + 4 line stores; external memory requests 70 → 10,
 writes 64 → 4), and `coalesce_64_sameword` drops from 192 to 69 L1 requests
 (one broadcast line load, same-address 64-bit store fallback 64 word stores,
 plus four coalesced line stores for a contiguous 64-bit store; memory requests
-132 → 72, writes 128 → 68). All nine kernels produce byte-identical data in
-coalesced and serialised modes and against the emulator where supported.
+132 → 72, writes 128 → 68). The G2.10 128-bit contiguous kernel
+(`coalesce_128_contig`, four lanes per 64-byte line) drops from 256 to 16 L1
+requests (8 line loads + 8 line stores). All kernels produce byte-identical
+data in coalesced and serialised modes and against the emulator where
+supported.
 
 **Limitations (v1).** Same-word store groups are serialised; only naturally
-aligned 4-byte and 8-byte accesses coalesce, while 1/2/16-byte accesses are
-word-split on the serialised lane path (`LDG.64`/`LDG.128` are implemented,
-but 128-bit accesses are not line-coalesced); the LSU has two independent
-memory-instruction slots (G3.4), but each L1D/shared request port is still
-single-outstanding, so a group costs a full L1 round trip and the second slot
-overlaps the queue/lane-walk gap rather than the cache access; group masks are
-evaluated combinationally per lane; and requests are never merged across
-instructions or warps.
+aligned 4-byte, 8-byte and 16-byte global accesses coalesce, while 1/2-byte
+and unaligned accesses are word-split on the serialised lane path; shared and
+constant 128-bit accesses are unsupported and fault. The LSU has two
+independent memory-instruction slots (G3.4), but each L1D/shared request port
+is still single-outstanding, so a group costs a full L1 round trip and the
+second slot overlaps the queue/lane-walk gap rather than the cache access;
+group masks are evaluated combinationally per lane; and requests are never
+merged across instructions or warps.
 
 ### 3.3 Coherent host-write aperture (G4.3, first increment)
 
@@ -941,6 +951,33 @@ pipeline creation.
   write may be observed between the low and high words and a predicated/fault
   that aborts the warp does not promise a multi-word rollback. Full 128-bit
   atomicity is not provided.
+- **Bounded 128-bit global vector memory contract (G2.10).** The global
+  `LDG`/`STG`/`LD`/`ST` opcodes with `typ=7` (`.128`, e.g. `LDG.128`/`STG.128`)
+  are implemented for naturally **16-byte-aligned** vectors as four contiguous
+  little-endian 32-bit word transactions per active lane (low word at the
+  lower address). The address is an aligned even base pair (GPR or uniform)
+  plus the signed `imm18` offset. A load writes an even-base four-register GPR
+  window (`R2n..R2n+3`, end <= `R31`); a store reads an even-base GPR window or
+  a uniform UR window (`UR2n..UR2n+3`, end <= `UR15`); uniform load
+  destinations fault code 1. The instruction supports direct/immediate,
+  dynamic per-lane indexing, predication and BSSY/BSYNC divergence, with
+  inactive lanes neither accessing nor faulting. Misaligned active-lane
+  addresses/offsets fault code 2 before any word request, including
+  store-prevalidation across all active lanes; malformed/partial/odd windows,
+  uniform load destinations, uniform base ranges, shared/constant 128-bit
+  forms (`LDS`/`STS`/`LDC` with `typ=7`), 16-byte atomics and other malformed
+  forms fault/reject code 1; out-of-range aligned accesses fault code 3.
+  **Atomicity boundary:** each 128-bit access is explicitly **non-atomic** at
+  the instruction level: four independent 32-bit word transactions, so a
+  concurrent lane can observe mixed words and an aborted/faulting warp does
+  not promise a four-word rollback. The coalescer groups aligned 128-bit lanes
+  by 64-byte line (four lanes per line, no line crossing, four word strobes
+  per member); same-start store groups serialise. The LLVM narrow-address
+  compiler lowers whole `<4 x i32>`/`<4 x float>` storage-buffer loads/stores
+  to `LDG.128`/`STG.128` with even four-register windows, dynamic/constant
+  indices and predication/divergence; statically misaligned constant offsets
+  and 128-bit shared/constant accesses reject loudly. The emulator,
+  `RefBackend`, `SimBackend` and RTL enforce the same contract.
 - **64-bit atomic contract (G2.9/G2.9b).** All eight selectors
   (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`) are implemented for 64-bit global
   `ATOM`/`RED` and shared `ATOMS` on naturally aligned 8-byte addresses as
@@ -960,11 +997,13 @@ pipeline creation.
   This does **not** provide weak/scoped ordering beyond the device-scope
   serialised model and does not add 16-byte atomicity; full-width
   `shaderInt64` remains unadvertised.
-- RTL implements 64/128-bit `LDG`/`STG`/`LDS`/`STS` (including the dedicated
-  `LDS.64`/`STS.64` opcodes) as naturally aligned 32-bit word transactions;
-  see [`docs/01-isa.md`](01-isa.md) §6. The 64-bit global scalar subset is
-  accepted by the narrow-address LLVM compiler path and the Vulkan RTL
-  `SimBackend`; 128-bit vector staging remains outside that backend contract.
+- RTL implements 64-bit `LDG`/`STG`/`LDS`/`STS` (including the dedicated
+  `LDS.64`/`STS.64` opcodes) and bounded 128-bit global
+  `LDG`/`STG`/`LD`/`ST` as naturally aligned 32-bit word transactions; see
+  [`docs/01-isa.md`](01-isa.md) §6. The 64-bit global scalar subset and the
+  bounded 128-bit global vector subset are accepted by the narrow-address LLVM
+  compiler path and the Vulkan RTL `SimBackend`; shared/constant 128-bit
+  accesses remain rejected/faulting loudly.
 
 ## 6. Current RTL gaps
 `MEMBAR`/`FENCE` has a bounded CTA/GPU/SYS request/flush path and passes the
@@ -975,18 +1014,20 @@ L1Ds and flush the whole L2 rather than tracking per-line ownership.
 Sub-word/16-byte atomics and SoC-scope atomicity are phase 2; 64-bit global
 and shared atomics cover all eight selectors (`.U64`/`.S64` MIN/MAX). No
 `LDGSTS`, `LDL`/`STL`. The
-coalescer (§3.2) groups naturally aligned 4-byte and 8-byte global accesses and
-serialises same-word store groups; 1/2/16-byte and unaligned accesses are
-word-split/fallback on the serialised lane path. 64-bit global loads/stores
-are explicitly non-atomic two-word transactions (see §5), while the bounded
-64-bit global atomics execute as single atomic 8-byte RMWs (see §5). There is still one
-outstanding request per master (`MemArbiter`) with a single-outstanding
-L1/memory path, so a coalesced group is not pipelined. Narrow sub-word
-accesses have no misalignment checks: a misaligned 4-byte load truncates to
-the containing word, and the per-lane byte/halfword store path double-applies
-the sub-word byte offset (it writes at `addr + addr[1:0]`); both are
-pre-existing RTL behaviour that the coalescer deliberately leaves untouched in
-its fallback. Wide (8/16-byte) accesses *are* checked and fault at decode.
+coalescer (§3.2) groups naturally aligned 4-byte, 8-byte and 16-byte global
+accesses (global 128-bit vector only) and serialises same-word store groups;
+1/2-byte and unaligned accesses are word-split/fallback on the serialised lane
+path. 64-bit and 128-bit global loads/stores are explicitly non-atomic
+two-word / four-word transactions (see §5), while the bounded 64-bit global
+atomics execute as single atomic 8-byte RMWs (see §5). Shared/constant 128-bit
+forms and 16-byte atomics fault/reject loudly. There is still one outstanding
+request per master (`MemArbiter`) with a single-outstanding L1/memory path, so
+a coalesced group is not pipelined. Narrow sub-word accesses have no
+misalignment checks: a misaligned 4-byte load truncates to the containing
+word, and the per-lane byte/halfword store path double-applies the sub-word
+byte offset (it writes at `addr + addr[1:0]`); both are pre-existing RTL
+behaviour that the coalescer deliberately leaves untouched in its fallback.
+Wide (8/16-byte) accesses *are* checked and fault at decode.
 
 See [`docs/02-architecture.md`](02-architecture.md) for the block diagram and
 [`docs/06-verification.md`](06-verification.md) for the tests.

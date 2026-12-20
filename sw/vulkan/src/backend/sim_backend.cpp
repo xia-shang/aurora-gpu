@@ -19,10 +19,12 @@
 // Only the compute path is supported: the RTL build has no rasterizer/ROP.
 // The RTL implements the bounded 64-bit integer ALU slice, the bounded
 // narrow-address scalar 64-bit memory slice (aligned non-atomic global/shared
-// LDG/STG/LDS/STS), 64-bit shared compiler lowering and 64-bit atomics
-// (all selectors on global ATOM/RED and shared ATOMS); 128-bit/vector
-// memory, 16-byte atomics and unsupported encodings are still rejected
-// before launching the simulator.  The backend
+// LDG/STG/LDS/STS), bounded 128-bit global vector memory (LDG/STG/LD/ST with
+// typ=7 on naturally 16-byte-aligned addresses), 64-bit shared compiler
+// lowering and 64-bit atomics (all selectors on global ATOM/RED and shared
+// ATOMS); 16-byte atomics, shared/constant 128-bit accesses, malformed windows
+// and unsupported encodings are still rejected before launching the
+// simulator.  The backend
 // reports requires_narrow_addresses() and the compiler emits 32-bit address
 // arithmetic for kernels targeting it.
 #include <algorithm>
@@ -492,9 +494,41 @@ bool SimBackendImpl::validate_program(const Kernel& kernel,
                 break;
             case aisa::CLS_MEM: {
                 const uint8_t mop = in.op_base();
-                if (in.typ == aisa::TYP_128)
-                    return reject(i, "a 128-bit (vector) memory access is not "
-                                     "implemented by the RTL subset");
+                if (in.typ == aisa::TYP_128) {
+                    // G2.10 bounded 128-bit global vector memory.  Only the
+                    // ordinary global LDG/STG/LD/ST forms with even-base
+                    // four-register GPR (or stores: UR) windows are
+                    // implemented; shared/constant 128-bit forms, atomics,
+                    // async copies and malformed windows reject loudly.
+                    const bool global128 =
+                        mop == aisa::mem::LDG || mop == aisa::mem::STG ||
+                        mop == aisa::mem::LD || mop == aisa::mem::ST;
+                    if (!global128)
+                        return reject(i, "128-bit memory is supported only "
+                                         "for global LDG/STG/LD/ST loads and "
+                                         "stores (shared/constant 128-bit and "
+                                         "16-byte atomics are not supported by "
+                                         "the RTL subset)");
+                    const bool is_store128 =
+                        mop == aisa::mem::STG || mop == aisa::mem::ST;
+                    if ((in.ra & 1) != 0 ||
+                        (in.ra_uni ? in.ra > 14 : in.ra > 30))
+                        return reject(i, "128-bit global address pair must be "
+                                         "an aligned even GPR/UR pair in "
+                                         "range");
+                    if (is_store128) {
+                        if ((in.rb & 1) != 0 ||
+                            (in.rb_uni ? in.rb > 12 : in.rb > 28))
+                            return reject(i, "128-bit store source window "
+                                             "must be an aligned even "
+                                             "four-register GPR/UR window");
+                    } else {
+                        if (in.rd_uni || (in.rd & 1) != 0 || in.rd > 28)
+                            return reject(i, "128-bit load destination window "
+                                             "must be an aligned even "
+                                             "four-register GPR window");
+                    }
+                }
                 if (in.typ == aisa::TYP_U64) {
                     // Scalar 64-bit global/shared loads and stores
                     // (LDG/STG/LD/ST, LDS/STS, LDS.64/STS.64 and LDC), plus
@@ -826,6 +860,14 @@ bool SimBackendImpl::run_script(Memory& memory, Relocated* rel,
         p_.keep = true;
         if (exit_code == 2 || log->find("TIMEOUT") != std::string::npos)
             *code = FaultCode::WatchdogTimeout;
+        else if (const size_t fp = log->rfind("fault: code=");
+                 fp != std::string::npos) {
+            char* end = nullptr;
+            const unsigned long fc =
+                std::strtoul(log->c_str() + fp + 12, &end, 10);
+            if (fc >= 1 && fc <= 7)
+                *code = static_cast<FaultCode>(fc);
+        }
         std::string what = "simulator script failed (exit " +
                            std::to_string(exit_code) + ")";
         if (term_signal == 0 && have_status)
@@ -976,8 +1018,46 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
     }
     FaultCode run_code = FaultCode::Trap;
     std::string log;
-    if (!run_script(memory, &rel, script, &run_code, &log, &err))
+    if (!run_script(memory, &rel, script, &run_code, &log, &err)) {
+        if (run_code == FaultCode::Trap &&
+            log.find("fault: code=") == std::string::npos &&
+            log.find("script: kernel FAULT") != std::string::npos) {
+            // The `L`/`L3` script command returns as soon as it observes the
+            // fault bit, before main prints the ISA code.  Re-drive the
+            // already-relocated launch with raw host-register writes and an
+            // `X` wait on the done bit (status 0x6 has done+fault, so mask 2
+            // stops) so main reaches its status diagnostics and emits
+            // `fault: code=` for the FaultCode mapping below.
+            std::string diag;
+            auto wreg = [&](uint32_t addr, uint64_t value) {
+                diag += "W " + hex64(addr) + " " + hex64(value) + "\n";
+            };
+            wreg(0x10u, kCodeBase);            // code base
+            wreg(0x14u, kConstBase);           // constant-bank base
+            if (grid[1] == 1 && grid[2] == 1 &&
+                block[1] == 1 && block[2] == 1) {
+                wreg(0x18u, grid[0]);          // legacy 1-D grid
+                wreg(0x1cu, block[0]);         // legacy 1-D block
+            } else {
+                wreg(0x1664u, grid[0]);        // REG_GRID_X
+                wreg(0x1668u, grid[1]);        // REG_GRID_Y
+                wreg(0x166cu, grid[2]);        // REG_GRID_Z
+                wreg(0x1670u, block[0]);       // REG_BLOCK_X
+                wreg(0x1674u, block[1]);       // REG_BLOCK_Y
+                wreg(0x1678u, block[2]);       // REG_BLOCK_Z
+            }
+            wreg(0x20u, kernel.entry_pc);      // entry PC
+            wreg(0x0cu, 0x3u);                 // launch control
+            diag += "X 0x8 0x2 0x2\n";
+            FaultCode diag_code = FaultCode::Trap;
+            std::string diag_log;
+            std::string diag_err;
+            if (!run_script(memory, &rel, diag, &diag_code, &diag_log,
+                            &diag_err))
+                return failure(diag_code, diag_err);
+        }
         return failure(run_code, err);
+    }
 
     uint64_t cycles = 0;
     if (!find_u64_after(log, "script: kernel done in ", &cycles)) {

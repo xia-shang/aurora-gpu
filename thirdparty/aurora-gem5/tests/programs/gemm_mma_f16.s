@@ -1,6 +1,6 @@
 ; gemm_mma_f16.s -- AISA v1 warp-MMA FP16 GEMM, 16x16x16, one warp,
 ; two MMA.M16N8K16.F16 instructions, cooperative shared-memory staging with
-; 128-bit loads/stores.
+; 128-bit global loads/stores and 64-bit shared-memory pairs.
 ;
 ; Launch: grid (1,1,1), block (32,1,1)  (a single warp: MMA is warp-wide).
 ;
@@ -12,9 +12,9 @@
 ; (docs/mma.md section 6) and, at the same time, exercises the 128-bit
 ; global/shared-memory path used by cooperative-matrix staging:
 ;
-;   * A and B are copied global -> shared with LDG.128 / STS.128
+;   * A and B are copied global -> shared with LDG.128 / two STS.64
 ;     (16 bytes per lane, 32 lanes = 512 bytes per matrix);
-;   * the A fragment is one LDS.128 per lane (16 bytes: 8 halves);
+;   * the A fragment is two LDS.64 per lane (16 bytes: 8 halves);
 ;   * each B N-tile fragment is one LDS.64 per lane (8 bytes: 4 halves);
 ;   * the two FP32 result blocks are written with STG.128.
 ;
@@ -55,20 +55,23 @@
     MOV R7, 0
     IADD R6, R6, R2
     LDG.128 R8, [R6+0]      ; R8..R11 = A[t*16 .. t*16+15]
-    STS.128 [R2+0], R8      ; A_s[t*16 ..]
+    STS.64 [R2+0], R8       ; A_s[t*16 .. t*16+7]
+    STS.64 [R2+8], R10      ; A_s[t*16+8 .. t*16+15]
 
     MOV R6, B               ; R6:R7 = B base
     MOV R7, 0
     IADD R6, R6, R2
     LDG.128 R8, [R6+0]
-    STS.128 [R2+512], R8    ; B_s follows A_s
+    STS.64 [R2+512], R8     ; B_s follows A_s
+    STS.64 [R2+520], R10
 
     BAR.SYNC
 
     ; ------------------------------------------------------------------
     ; Phase 2: fragment load + two FP16 MMA instructions.
     ; ------------------------------------------------------------------
-    LDS.128 R4, [R2+0]      ; A fragment: 4 words = A[t*16..t*16+15]
+    LDS.64 R4, [R2+0]       ; A fragment: 4 words = A[t*16..t*16+15]
+    LDS.64 R6, [R2+8]
     MOV R20, 0              ; C fragment for N tile 0
     MOV R21, 0
     MOV R22, 0

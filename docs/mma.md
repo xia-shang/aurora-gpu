@@ -383,9 +383,11 @@ previously exceeded it). `tests/run_g5_mma_system.sh` runs the nine simulator
 launches in about 86 s.
 
 RTL/emulator system differential (`tests/run_mma_f16_sim.py`): it assembles
-`tests/programs/smem_wide.s` (pure 128/64-bit shared staging with cross-lane
-rotation reads) and, with `--mma`, `gemm_mma_f16.s` (FP16 MMA + 128/64-bit
-global→shared staging), `gemm_mma.s` (INT8 MMA), and the two
+`tests/programs/smem_wide.s` (64-bit shared staging + 128-bit global
+staging with cross-lane rotation reads) and, with `--mma`, `gemm_mma_f16.s`
+(FP16 MMA + 128-bit global loads/stores with 64-bit shared pairs; G2.10
+removed shared 128-bit staging in favour of bounded 128-bit global vector
+memory), `gemm_mma.s` (INT8 MMA), and the two
 `coopmat_gemm_*.s` cooperative-matrix staging kernels. It runs the reference
 emulator and `aurora_sim` on the same flat image and requires the
 0x1000..0x25ff region to match word for word; the cooperative-matrix golden
@@ -405,10 +407,10 @@ Executed evidence on the opt-in MMA-enabled model (`tests/run_g5_mma_system.sh`,
 
 | Kernel | RTL cycles | Emulator cycles | RTL issued | RTL MMA ops |
 |---|---|---|---|---|
-| `gemm_mma_f16.s` (FP16, `LDG/STS/LDS.128`, `STG.128`) | 5,112 | 40 | 40 | 2 |
+| `gemm_mma_f16.s` (FP16, 128-bit global staging + 64-bit shared pairs) | historical | 43 | 43 | 2 |
 | `gemm_mma.s` (INT8, 32-bit staging) | 3,064 | 53 | 53 | 2 |
-| `coopmat_gemm_f16.s` (FP16, 1 KiB slot tiles, `LDS.128`/`STS.128`) | 7,160 | 144 | 144 | 2 |
-| `coopmat_gemm_int8.s` (INT8, 1 KiB slot tiles, `LDS.128`/`STS.128`) | 7,160 | 143 | 143 | 2 |
+| `coopmat_gemm_f16.s` (FP16, 1 KiB slot tiles, 64-bit shared pairs) | historical | 147 | 147 | 2 |
+| `coopmat_gemm_int8.s` (INT8, 1 KiB slot tiles, 64-bit shared pairs) | historical | 146 | 146 | 2 |
 
 The cycle counts are functional bring-up measurements for one 16×16×16 tile,
 not throughput or FLOPS claims; the RTL stalls the core for the whole MMA
@@ -481,7 +483,7 @@ restores combinational narrow-store data.
 | RTL system: `gemm_mma.s` INT8 vs emulator (opt-in `--mma`) | `tests/run_mma_f16_sim.py --mma` | **PASS** (3,064 cycles, 2 MMA ops, 53 issued) |
 | RTL system: cooperative-matrix INT8/FP16 staging shape vs emulator + CPU reference | `tests/run_mma_f16_sim.py --mma` | **PASS** (7,160 cycles each, 2 MMA ops) |
 | MMA-enabled system build inside the 28 GB cap | `AURORA_MMA_SIM=1 JOBS=1 scripts/build_sim.sh` | **PASS** (4.25 min elaboration + 18 min Verilator, 9.6 GiB peak RSS; default stays MMA-free) |
-| Emulator 128-bit `LDS.128`/`STS.128` round-trip and wide misalignment/window faults | `TestEmulatorCore` | pass |
+| Emulator 128-bit shared `LDS.128`/`STS.128` rejection (G2.10) and wide misalignment/window faults | `TestEmulatorCore` | pass (unsupported shared form faults code 1) |
 | Emulator 64-bit shared load/store (`STS.64`/`LDS.64`) | `TestEmulatorCore` | pass |
 | `smem_wide.s` lane-rotation formulas (128/64-bit cross-lane) | `TestEmulatorCore` | emulator and RTL pass |
 | C++ `RefBackend` execution of op 0/op 1 (random, nonzero accumulator) | `test_coopmat` | pass |

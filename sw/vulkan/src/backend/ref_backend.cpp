@@ -1099,16 +1099,53 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if ((idx & 1) != 0) return false;
         return uni ? idx <= 14 : idx <= 30;
     };
+    // G2.10: even-base four-register GPR/UR window (docs/01 §6).  A 128-bit
+    // load destination is a per-lane GPR window; a store may use GPR or UR.
+    auto quad_window_ok = [&](int idx, bool uni) {
+        if ((idx & 1) != 0) return false;
+        return uni ? idx <= 12 : idx <= 28;
+    };
     auto load_window_ok = [&]() {
         if (width == 8) return !i.rd_uni && (i.rd & 1) == 0 && i.rd <= 30;
-        if (width == 16) return !i.rd_uni && i.rd <= 28;
+        if (width == 16) return !i.rd_uni && quad_window_ok(i.rd, false);
         return !i.rd_uni || i.rd <= 15;
     };
     auto store_window_ok = [&]() {
         if (width == 8) return pair_base_ok(i.rb, i.rb_uni);
-        if (width == 16) return !i.rb_uni && i.rb <= 28;
+        if (width == 16) return quad_window_ok(i.rb, i.rb_uni);
         return !i.rb_uni || i.rb <= 15;
     };
+
+    // Wide global accesses prevalidate every active lane (base pair, window
+    // and natural alignment) before any lane writes a register or memory, so
+    // a later misaligned lane cannot partially commit an earlier aligned one.
+    if ((op == aisa::mem::LDG || op == aisa::mem::LD ||
+         op == aisa::mem::STG || op == aisa::mem::ST) &&
+        width >= 8) {
+        const bool store = op == aisa::mem::STG || op == aisa::mem::ST;
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            if (!pair_base_ok(i.ra, i.ra_uni))
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
+                             "global address pair must be an aligned even "
+                             "pair in range");
+            if (store ? !store_window_ok() : !load_window_ok())
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
+                             "wide load/store window is invalid");
+            const uint64_t base =
+                (static_cast<uint64_t>(reg_get(lane, i.ra + 1, i.ra_uni))
+                 << 32) |
+                reg_get(lane, i.ra, i.ra_uni);
+            const uint64_t addr =
+                base + static_cast<uint64_t>(i.simm18());
+            if (width != 0 && addr % width != 0)
+                return fault(ctx, w, pc, FaultCode::MisalignedAccess, lane,
+                             std::string("misaligned ") +
+                                 (store ? "store" : "load") + " at " +
+                                 to_hex(addr) + " width " +
+                                 std::to_string(width));
+        }
+    }
 
     for (uint32_t lane = 0; lane < 32; ++lane) {
         if (!(mask & (1u << lane))) continue;
@@ -1155,10 +1192,7 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 uint32_t value[4] = {0, 0, 0, 0};
                 const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
                 for (size_t n = 0; n < nwords; ++n) {
-                    const bool uni =
-                        width == 8
-                            ? i.rb_uni
-                            : (width <= 4 ? i.rb_uni : false);
+                    const bool uni = i.rb_uni;
                     value[n] = reg_get(lane, i.rb + static_cast<int>(n), uni);
                 }
                 if (!write_mem(ctx, w, pc, i, lane, addr, width, value))
@@ -1167,6 +1201,11 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
             }
             case aisa::mem::LDS:
             case aisa::mem::LDS64: {
+                if (width == 16)
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane,
+                                 "128-bit shared-memory loads are not "
+                                 "supported (bounded global path only)");
                 if (!load_window_ok())
                     return fault(ctx, w, pc, FaultCode::IllegalInstruction,
                                  lane, "wide shared load destination is "
@@ -1191,6 +1230,11 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
             }
             case aisa::mem::STS:
             case aisa::mem::STS64: {
+                if (width == 16)
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane,
+                                 "128-bit shared-memory stores are not "
+                                 "supported (bounded global path only)");
                 if (!store_window_ok())
                     return fault(ctx, w, pc, FaultCode::IllegalInstruction,
                                  lane, "wide shared store source is invalid");
@@ -1432,6 +1476,11 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 break;
             }
             case aisa::mem::LDC: {
+                if (width == 16)
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane,
+                                 "128-bit constant-bank loads are not "
+                                 "supported (bounded global path only)");
                 if (!load_window_ok())
                     return fault(ctx, w, pc, FaultCode::IllegalInstruction,
                                  lane, "wide constant load destination is "

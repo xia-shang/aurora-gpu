@@ -388,6 +388,79 @@ def build_mem64_source(seed: int,
     return "\n".join(lines) + "\n", schedule
 
 
+# -- 128-bit global vector-memory corpus (--kind mem128) ---------------------
+#
+# R30:R31 is the per-lane 64-bit base into the initialized data window and
+# R29 the lane offset; random body instructions use aligned even four-register
+# windows (R2..R5 .. R24..R27) and naturally 16-byte-aligned offsets in a
+# 256-byte per-lane region.
+
+MEM128_WINDOWS = tuple(range(2, 26, 2))   # base 2..24 (window ends <= R27)
+MEM128_OFFSETS = tuple(range(0, MEM_LANE_STRIDE, 16))
+
+
+def mem128_instruction(rng: random.Random) -> str:
+    prefix = pred(rng) if rng.random() < 0.30 else ""
+    sep = " " if prefix else ""
+    roll = rng.random()
+    if roll < 0.50:
+        rd = rng.choice(MEM128_WINDOWS)
+        off = rng.choice(MEM128_OFFSETS)
+        op = rng.choice(("LDG.128", "LD.128"))
+        return f"    {prefix}{sep}{op} R{rd}, [R{BASE}+0x{off:x}]"
+    if roll < 0.82:
+        rs = rng.choice(MEM128_WINDOWS)
+        off = rng.choice(MEM128_OFFSETS)
+        op = rng.choice(("STG.128", "ST.128"))
+        return f"    {prefix}{sep}{op} [R{BASE}+0x{off:x}], R{rs}"
+    base = rng.choice(MEM128_WINDOWS)
+    k = rng.randrange(4)
+    op = rng.choice(("IADD", "ISUB", "XOR", "MOV"))
+    if op == "MOV":
+        return f"    {prefix}{sep}MOV R{base + k}, R{rng.randrange(1, 28)}"
+    return (f"    {prefix}{sep}{op} R{base + k}, R{base + k}, "
+            f"{rng.randrange(-32768, 32768)}")
+
+
+def build_mem128_source(seed: int,
+                        count: int) -> tuple[str, list[str]]:
+    rng = random.Random(seed)
+    lines = [
+        "    .isa v2",
+        "    .text",
+        f"    .kernel random_isa_mem128_{seed}",
+        "    S2R R1, %laneid",
+        f"    SHL R{OFFSET}, R1, 8",
+        f"    MOV R{BASE}, 0x{MEM_BASE:x}",
+        f"    IADD R{BASE}, R{BASE}, R{OFFSET}",
+        f"    MOV R{BASE_HI}, 0",
+    ]
+    for r in range(DEST_LO, DEST_HI + 1):
+        lines.extend(seed_register(rng, r))
+    for p in range(8):
+        lines.append(f"    SETP.EQ.U32 P{p}, R{2 + p}, R{10 + p}")
+    schedule: list[str] = []
+    for _ in range(count):
+        inst = mem128_instruction(rng)
+        schedule.append(inst.strip())
+        lines.append(inst)
+    lines.append(f"    MOV R{BASE}, 0x{REGION_BASE:x}")
+    lines.append(f"    IADD R{BASE}, R{BASE}, R{OFFSET}")
+    for r in range(1, DEST_HI + 1):
+        lines.append(f"    STG [R{BASE}+0x{4 * (r - 1):x}], R{r}")
+    for p in range(8):
+        lines.append(f"    P2R R{TEMP}, P{p}")
+        lines.append(f"    STG [R{BASE}+0x{0x80 + 4 * p:x}], R{TEMP}")
+    lines.append("    EXIT")
+    words = mem_initial_words(rng)
+    lines.append("    .data")
+    lines.append(f"    .org 0x{MEM_BASE:x}")
+    for i in range(0, len(words), 8):
+        chunk = ", ".join(f"0x{word:08x}" for word in words[i:i + 8])
+        lines.append(f"    .word {chunk}")
+    return "\n".join(lines) + "\n", schedule
+
+
 # -- 64-bit global-atomic corpus (--kind atom64) ----------------------------
 
 ATOM64_PAIRS = tuple(range(DEST_LO, 24, 2))  # R2:R3 .. R22:R23
@@ -708,6 +781,8 @@ def build_source(seed: int, count: int, kind: str = "int") -> tuple[str, list[st
         return build_mem_source(seed, count)
     if kind == "mem64":
         return build_mem64_source(seed, count)
+    if kind == "mem128":
+        return build_mem128_source(seed, count)
     if kind == "atom64":
         return build_atom64_source(seed, count)
     if kind == "i64":
@@ -805,7 +880,8 @@ def check_seed(sim: str, build: str, seed: int, count: int,
         cwd=ROOT, env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "sw")))
     dump = os.path.join(build, f"random_isa_{kind}_{seed}.out")
     trace = os.path.join(build, f"random_isa_{kind}_{seed}_perf.json")
-    dump_size = (MEM_DUMP_SIZE if kind in ("mem", "mem64", "atom64")
+    dump_size = (MEM_DUMP_SIZE if kind in ("mem", "mem64", "mem128",
+                                           "atom64")
                  else REGION_SIZE)
     got, cycles, executed = run_sim(sim, img, dump, trace, max_cycles,
                                     dump_size)
@@ -832,7 +908,7 @@ def check_seed(sim: str, build: str, seed: int, count: int,
                 f"RTL 0x{have:08x} != emulator 0x{want:08x}",
                 schedule)
 
-    if kind in ("mem", "mem64", "atom64"):
+    if kind in ("mem", "mem64", "mem128", "atom64"):
         for off in range(0, MEM_SIZE, 4):
             want = int.from_bytes(
                 ref[MEM_BASE + off:MEM_BASE + off + 4], "little")
@@ -860,7 +936,8 @@ def main() -> int:
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
     ap.add_argument("--seeds", type=int, default=16)
     ap.add_argument("--kind",
-                    choices=("int", "fp", "mem", "mem64", "atom64", "i64"),
+                    choices=("int", "fp", "mem", "mem64", "mem128",
+                             "atom64", "i64"),
                     default="int")
     ap.add_argument("--instructions", type=int, default=120)
     ap.add_argument("--max-cycles", type=int, default=20000)
@@ -874,7 +951,8 @@ def main() -> int:
             return 77
         raise SystemExit(f"FAIL simulator not found: {args.sim} "
                          "(run scripts/build_sim.sh)")
-    if args.kind in ("mem", "mem64", "atom64") and args.max_cycles == 20000:
+    if args.kind in ("mem", "mem64", "mem128", "atom64") and \
+            args.max_cycles == 20000:
         # Every lane has its own line, so 32-lane LDG/STG bodies are slow in the
         # lane-serialised path; the watchdog is generous only for this corpus.
         args.max_cycles = 2_000_000
@@ -886,7 +964,7 @@ def main() -> int:
                          args.max_cycles, args.kind)
               for seed in range(args.seeds)]
     compared = ("register/predicate and memory words"
-                if args.kind in ("mem", "mem64", "atom64")
+                if args.kind in ("mem", "mem64", "mem128", "atom64")
                 else "register/predicate words")
     print(f"\nPASS random {args.kind} ISA differential: {args.seeds} seeds x "
           f"{args.instructions} instructions, all {compared} match "

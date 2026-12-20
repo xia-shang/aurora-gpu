@@ -72,7 +72,7 @@ class GoldenVectorsTest(unittest.TestCase):
         # The reference value is computed independently here from the
         # committed FP16 inputs (docs/mma.md section 6).
         result = self.results["mma_f16"]
-        self.assertEqual(len(result.code), 40)
+        self.assertEqual(len(result.code), 43)
         self.assertEqual(_u32(result.gold, 0x000), 0xBF400000)   # -0.75
         self.assertEqual(_u32(result.gold, 0x004), 0xBEC00000)   # -0.375
         self.assertEqual(_u32(result.gold, 0x3FC), 0xC0600000)   # -3.5

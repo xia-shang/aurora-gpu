@@ -51,7 +51,7 @@ Merged on master:
   passes (MRT/shared depth, 4x/8x MSAA), descriptor indexing/BDA subsets
   (host-only BDA; RTL narrow-address rejected), indirect draw/dispatch and
   bounded count, query/occlusion/conditional rendering, timeline semaphores
-  with real CP FENCE, 2D/3D dispatch/builtins, bounded 64-bit integer ALU and
+  with real CP FENCE, 2D/3D dispatch/builtins, bounded 64-bit integer ALU,
   scalar 64-bit global/shared loads/stores, all-selector 64-bit global and
   shared atomics, structured divergence and wave32 subgroup operations;
   bounded `VK_KHR_copy_commands2` copy/blit/resolve (buffer/image/buffer-image

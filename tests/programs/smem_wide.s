@@ -1,12 +1,13 @@
-; smem_wide.s -- AISA v1 128-bit / 64-bit shared-memory staging vector.
+; smem_wide.s -- AISA v1 64-bit shared-memory staging + 128-bit global vector.
 ;
-; One warp (block 32) writes a lane-tagged 128-bit pattern and a 64-bit
-; pattern to shared memory, then every lane reads a *different* lane's words
-; back and stores them to global memory:
+; One warp (block 32) writes a lane-tagged 128-bit pattern (as two 64-bit
+; shared transactions; shared 128-bit is unsupported) and a 64-bit pattern to
+; shared memory, then every lane reads a *different* lane's words back and
+; stores them to global memory with STG.128/STG.64:
 ;
-;   A_s[16*t .. 16*t+15] = 0x40000000 + 16*t + (0,1,2,3)   (STS.128)
+;   A_s[16*t .. 16*t+15] = 0x40000000 + 16*t + (0,1,2,3)   (two STS.64)
 ;   B_s[ 8*t ..  8*t+ 7] = 0x80000000 +  8*t + (0,1)       (STS.64)
-;   C[16*t .. 16*t+15]   = A_s[16*((t+7)%32) .. +15]        (LDS.128/STG.128)
+;   C[16*t .. 16*t+15]   = A_s[16*((t+7)%32) .. +15]        (two LDS.64/STG.128)
 ;   D[ 8*t ..  8*t+ 7]   = B_s[ 8*((t+3)%32) .. +7]         (LDS.64/STG.64)
 ;
 ; Memory layout (flat image):
@@ -39,7 +40,8 @@
     IADD R5, R4, 1
     IADD R6, R4, 2
     IADD R7, R4, 3
-    STS.128 [R2+0], R4
+    STS.64 [R2+0], R4
+    STS.64 [R2+8], R6
 
     ; B_s: 64-bit lane-tagged pattern.
     MOV R8, 0x8000
@@ -54,7 +56,8 @@
     IADD R12, R1, 7
     AND R12, R12, 31
     SHL R12, R12, 4         ; 16*src
-    LDS.128 R4, [R12+0]
+    LDS.64 R4, [R12+0]
+    LDS.64 R6, [R12+8]
     MOV R10, 0x2000
     MOV R11, 0
     IADD R10, R10, R2

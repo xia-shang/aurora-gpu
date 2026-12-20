@@ -1141,15 +1141,26 @@ class _Sim:
         }
         return table[typ]
 
+    @staticmethod
+    def _quad_window_ok(inst: isa.Instruction, index: int,
+                        uniform: bool) -> bool:
+        """Even base + four contiguous GPR/UR words (docs/01 §6)."""
+        if index & 1:
+            return False
+        if uniform:
+            return index <= 12      # UR0..UR15 -> four-word windows end <= UR12
+        return index <= 28          # R0..R31 -> four-word windows end <= R28
+
     def _check_wide_mem_operands(self, inst: isa.Instruction, size: int,
                                  is_store: bool, lane: int | None) -> None:
         """Validate 64/128-bit load/store register windows (docs/01 §6).
 
-        Wide accesses use an aligned even GPR pair (64-bit) or a contiguous
-        four-register GPR window (128-bit); a uniform destination/source is not
-        defined for a wide memory word.  This runs before any address
-        translation or lane-side effect so a malformed instruction faults
-        deterministically with ILLEGAL_INSTRUCTION.
+        Wide accesses use an aligned even GPR pair (64-bit) or an aligned even
+        four-register GPR/UR window (128-bit).  A 128-bit load destination must
+        be a per-lane GPR window; a 128-bit store may read a GPR window or a
+        uniform UR window.  This runs before any address translation or
+        lane-side effect so a malformed instruction faults deterministically
+        with ILLEGAL_INSTRUCTION.
         """
         if size == 8:
             if is_store:
@@ -1165,13 +1176,17 @@ class _Sim:
                                  f"an aligned GPR pair", lane)
         elif size == 16:
             if is_store:
-                if inst.rb_uni or inst.rb > 28:
+                if not self._quad_window_ok(inst, inst.rb, inst.rb_uni):
                     raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                                 "128-bit store source is out of range", lane)
+                                 f"128-bit store source R{inst.rb} is not an "
+                                 f"aligned even four-register GPR/UR window",
+                                 lane)
             else:
-                if inst.rd_uni or inst.rd > 28:
+                if inst.rd_uni or not self._quad_window_ok(inst, inst.rd,
+                                                           False):
                     raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                                 "128-bit load destination is out of range",
+                                 f"128-bit load destination R{inst.rd} is not "
+                                 f"an aligned even four-register GPR window",
                                  lane)
 
     def _check_atomic64_operands(self, inst: isa.Instruction, op: int,
@@ -1206,6 +1221,15 @@ class _Sim:
     def _exec_mem(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
         op = inst.op_base
         size, signed = self._mem_type(inst.typ)
+
+        # G2.10 bounds the 128-bit vector contract to global LDG/STG/LD/ST
+        # (natural 16-byte alignment, four contiguous words).  Shared/constant
+        # 128-bit accesses, async copies and atomics are unsupported and fault
+        # loudly (16-byte atomics below have their own diagnostic).
+        if size == 16 and op not in (0, 1, 2, 3, 10, 11, 12):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "128-bit memory is supported only for global "
+                         "LDG/STG/LD/ST loads and stores", None)
 
         if op in (0, 2):  # global loads
             self._check_wide_mem_operands(inst, size, False, None)
@@ -1342,12 +1366,14 @@ class _Sim:
     def _store_from_regs(self, warp: _Warp, lane: int, inst: isa.Instruction,
                          target: bytearray, addr: int, size: int) -> None:
         if size == 16:
-            if inst.rb + 3 > 31:
+            if not self._quad_window_ok(inst, inst.rb, inst.rb_uni):
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                             "128-bit store source is out of range", lane)
+                             "128-bit store source is not an aligned even "
+                             "four-register GPR/UR window", lane)
             raw = 0
             for i in range(4):
-                raw |= self._read_reg(warp, lane, inst.rb + i, False) << (32 * i)
+                raw |= self._read_reg(warp, lane, inst.rb + i,
+                                      inst.rb_uni) << (32 * i)
         elif size == 8:
             raw = self._read_pair(warp, lane, inst.rb, inst.rb_uni)
         else:

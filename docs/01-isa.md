@@ -138,8 +138,10 @@ not predicated.
 ### 3.2 Types (`typ`)
 
 For ALU/MEM: `0=U8, 1=S8, 2=U16, 3=S16, 4=U32, 5=S32, 6=U64, 7=reserved`.
-Loads zero/sign-extend to 32 bits. `LDG` with `typ=6` writes a register pair;
-`typ=7` is a 128-bit load (four registers, TEX/MMA only).
+Loads zero/sign-extend to 32 bits. `LDG` with `typ=6` (and `LDS`/`STS`/`LDC`)
+uses an aligned even register pair; `typ=7` is the bounded 128-bit global
+vector load/store form (`LDG`/`STG`/`LD`/`ST`) with a four-word even-base GPR/UR
+window (shared/constant-bank 128-bit accesses are unsupported and fault).
 
 For FP: `0=F32, 1=F16 (stored in low half), 2=BF16, 3=F64 (reserved)`.
 `FSETP.*` are ordered comparisons except `FSETP.NE`, which is unordered.
@@ -238,9 +240,8 @@ Multiply/divide/remainder are bounded fixed-64-cycle iterative operations in
 RTL (`sAluIter`, then the existing two-cycle pair writeback); all other ops
 stay single-cycle combinational plus pair writeback.  Explicitly deferred:
 128-bit results, saturating forms, compare/select immediate forms, access to
-`R32..R63` (v2-L only), 16-byte atomics, 128-bit vector memory in the
-narrow-address path, gem5 interpreter updates for the new ops, and Vulkan
-`shaderInt64` advertisement.  The bounded scalar 64-bit
+`R32..R63` (v2-L only), 16-byte atomics, shared/constant 128-bit memory, and
+Vulkan `shaderInt64` advertisement.  The bounded scalar 64-bit
 global memory slice (aligned non-atomic `LDG.U64`/`STG.U64`/`LD.U64`/`ST.U64`
 split into little-endian 32-bit word transactions) is implemented in the
 assembler, emulator, RTL, compiler and Vulkan `SimBackend`.  G2.9 adds the
@@ -250,8 +251,13 @@ cover all eight selectors (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`) for global
 `ATOM`/`RED` and shared `ATOMS` across assembler/emulator, RTL
 LSU/SharedMem/L1/L2 backing RMW, compiler and both backends; `.S64` selects
 signed MIN/MAX (encoded by the memory `S` bit) while `.U64` is unsigned.
-16-byte atomics, 128-bit/vector memory and non-serialised weak/scoped
-ordering remain outside the contract and fault/reject loudly.
+**G2.10** adds the bounded 128-bit global vector memory slice (`LDG.128`/
+`STG.128`/`LD.128`/`ST.128`, i.e. `typ=7` on global `LDG`/`STG`/`LD`/`ST`, plus
+LLVM lowering for whole `<4 x i32>`/`<4 x float>` storage-buffer loads/stores)
+across the assembler/emulator, RTL LSU/L1/L2/coalescer, compiler, RefBackend
+and Vulkan `SimBackend`; shared/constant 128-bit forms, 16-byte atomics and
+non-serialised weak/scoped ordering remain outside the contract and
+fault/reject loudly.
 
 ## 5. FP class (1)
 
@@ -322,9 +328,9 @@ held in a single register. All memory is little-endian.
 | 10 | `RED` | global reduction, no return value |
 | 11 | `ATOM` | global atomic, returns old value |
 | 12 | `ATOMS` | shared atomic |
-| 13 | `LDG.128` | 16-byte load (alias for LDG with typ=7) |
+| 13 | (reserved) | raw opcode 13 faults code 1; the assembler encodes `LDG.128` as `LDG` with `typ=7` |
 | 14 | `LDSM` | matrix load (see MMA) |
-| 15 | `STG.128` | 16-byte store (alias) |
+| 15 | (reserved) | raw opcode 15 faults code 1; the assembler encodes `STG.128` as `STG` with `typ=7` |
 | 16 | `LDL` | local memory load (spilled registers, per-lane VA) |
 | 17 | `STL` | local memory store |
 | 18 | `LDS.64` | 64-bit shared load |
@@ -334,25 +340,50 @@ Atomics (`ATOM`): `imm18[2:0]` selects `0=ADD, 1=MIN, 2=MAX, 3=AND, 4=OR,
 5=XOR, 6=EXCH, 7=CAS`. `rb` holds the operand (CAS: `rc` = compare value).
 Width from `typ`. Atomics are sequentially consistent at device scope.
 
-**Wide accesses.** `typ=6` (8-byte) and `typ=7` (16-byte) loads/stores are
-implemented in every space (`LDG`/`STG`, `LDS`/`STS`, `LDC`), including the
-dedicated `LDS.64`/`STS.64` opcodes 18/19. A load writes an aligned even
-destination pair or a four-register destination window; a store consumes an
-aligned source pair/window. The address must be naturally aligned (8/16
-bytes). The RTL executes a wide access as naturally aligned 32-bit word
-transactions (low word first, little-endian) on the serialised lane path;
-aligned 64-bit global accesses also line-coalesce. A 64-bit load/store is
-explicitly non-atomic (two 32-bit word transactions; full 128-bit atomicity
-is not provided). Active-lane misalignment faults before any word request
-with code 2 (`MISALIGNED_ACCESS`); a register-window/pair violation,
-out-of-range/odd base or uniform wide destination faults with code 1
-(`ILLEGAL_INSTRUCTION`). 64-bit global/shared atomics use the full selector
-set below (malformed pairs/types fault code 1); 16-byte atomics fault/reject
-in the reference model and RTL. Narrow sub-word accesses keep the permissive
-shift path.
+**Wide accesses.** `typ=6` (8-byte) loads/stores are implemented in every
+space (`LDG`/`STG`, `LDS`/`STS`, `LDC`), including the dedicated
+`LDS.64`/`STS.64` opcodes 18/19. A 64-bit load writes an aligned even
+destination pair; a store consumes an aligned even source pair (GPR, or a
+uniform pair for `UR0..UR15`). The address must be naturally 8-byte aligned.
+The RTL executes a 64-bit access as two naturally aligned little-endian 32-bit
+word transactions (low word first) on the serialised lane path; aligned
+64-bit global accesses also line-coalesce. A 64-bit load/store is explicitly
+non-atomic (two 32-bit word transactions; full multi-word atomicity is not
+provided).
+
+**Bounded 128-bit global vector memory (G2.10).** `typ=7` is implemented only
+for global `LDG`/`STG`/`LD`/`ST` (the assembler names the `.128` suffix, e.g.
+`LDG.128`/`STG.128`; generic `LD.128`/`ST.128` share the same width). The
+address is a 64-bit even base pair (GPR or uniform) plus the signed `imm18`
+byte offset and must be naturally **16-byte aligned**. A load destination is
+a four-register GPR window with an even base `R2n..R2n+3` (end <= `R31`); a
+store source is a four-register even-base GPR window (`end <= R31`) or
+uniform UR window `UR2n..UR2n+3` (`end <= UR15`); a uniform load destination
+is illegal. The four words are contiguous, just like the two words of a
+64-bit value. The
+access is four independent little-endian 32-bit word transactions (first/low
+word at the lowest address; low word in the first window register). It is
+explicitly **non-atomic** at the instruction level: there is no multi-word
+rollback if a lane faults or another lane observes a partial update. The
+coalescer groups naturally 16-byte-aligned lanes sharing a 64-byte line;
+16-byte alignment means such an access never crosses a 64-byte line, and
+stores contribute the four full-word byte strobes. Active-lane misalignment
+faults before any word request with code 2 (`MISALIGNED_ACCESS`), including a
+base+offset that is not 16-byte aligned; a partial/out-of-range window, odd
+base/window, uniform 128-bit load destination, out-of-range uniform store
+window, or base-pair violation faults with code 1 (`ILLEGAL_INSTRUCTION`);
+an aligned access outside the addressable memory/page bounds faults with
+code 3 (`PAGE_FAULT`). `LDS`/`STS`/`LDC` with `typ=7`, 16-byte atomics and
+other malformed forms fault/reject code 1. Shared and constant 128-bit memory
+are intentionally outside this bounded contract.
+64-bit global/shared atomics use the full selector set below (malformed
+pairs/types fault code 1); 16-byte atomics fault/reject in the reference
+model and RTL. Narrow sub-word accesses keep the permissive shift path.
 
 **Implementation status (RTL).** The standalone Verilator system implements
-32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all eight selectors.
+bounded 128-bit global `LDG`/`STG`/`LD`/`ST` (G2.10; shared/constant
+`LDS`/`STS`/`LDC` with `typ=7` fault code 1), 32-bit `ATOM`/`RED` (global) and
+`ATOMS` (shared) with all eight selectors.
 `ATOM`/`ATOMS` return the pre-update value in `rd`; `RED` does not write a
 destination. MIN/MAX are signed for `typ=S32` and unsigned for `typ=U32`; the
 other selectors are bitwise.  **64-bit atomics (G2.9/G2.9b):** all eight
