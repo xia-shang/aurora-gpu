@@ -1,18 +1,30 @@
 # Aurora GPU — Driver API (`libaurora`)
-Status: **the ring/command-processor ABI and a user-space library are
-implemented**. The CP, DrawEngine and 16-byte ring are in the RTL
-(`docs/cp-abi.md`); `libaurora` has a mock and a Verilator-simulator backend
-(`docs/driver-impl.md`). The Linux ioctl ABI sketch in §2 and §7 remains a
-future backend option; the active host direction is SoC/UMA. The implemented C
-API differs from the target sketch below — use `docs/driver-impl.md` for the
-current functions.
+Status: **the ring/command-processor ABI, a user-space library and a bounded
+kernel/driver ioctl ABI header + userspace submission shim are implemented**.
+The CP, DrawEngine and 16-byte ring are in the RTL (`docs/cp-abi.md`);
+`libaurora` has a mock and a Verilator-simulator backend
+(`docs/driver-impl.md`). G7.5a adds the versioned bounded ioctl UAPI header
+(`sw/driver/include/aurora_ioctl.h`) and a userspace shim
+(`sw/driver/include/aurora_shim.h`, `sw/driver/src/`) with mock and Verilator
+transports, validated by host/unit and real-RTL tests
+([`docs/driver-ioctl.md`](driver-ioctl.md)). The §2/§7 sketch remains a target
+shape for additional ioctls (BO/VM/mmap, asynchronous wait); the active host
+direction is SoC/UMA. The implemented C API differs from the target sketch
+below — use `docs/driver-impl.md` for the `libaurora` functions and
+`docs/driver-ioctl.md` for the bounded ioctl contract.
 
 **Production note.** The current driver is a **bring-up** user-space library
-with no kernel interface. G7.5 adds a user-space **context/VM/queue/timeline
-ABI** (opaque context handles, ASID/VMID, per-context GPU virtual-address
-maps, hardware queues, sequence fences, per-context fault/reset query) and the
-mock backend enforces it, but there is still **no kernel module, DRM, ioctl
-layer or hardware page-table root**. Those are G7 requirements in
+with **no kernel module, DRM, `/dev/aurora` ioctl entry or hardware
+page-table root**. G7.5 adds a user-space **context/VM/queue/timeline ABI**
+(opaque context handles, ASID/VMID, per-context GPU virtual-address maps,
+hardware queues, sequence fences, per-context fault/reset query) and the
+bounded clean-room **ioctl ABI + submission shim** maps its context, queue/
+ring, fence, protected doorbell and single-vector MSI operations onto the
+existing CP context bank and A2h ProtectedDoorbell registers (or the
+documented MCU mailbox equivalents). The mock backend enforces the bounded
+context/queue/fence/doorbell/MSI state deterministically and the Verilator
+transport validates a real RTL vecadd/triangle submission. Those are G7
+requirements in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
 their full-system evidence is V1/V2 in
 [`14-verification-plan.md`](14-verification-plan.md).
@@ -27,6 +39,7 @@ their full-system evidence is V1/V2 in
 | Fences / IRQ | Implemented CP sequence fences + level IRQ; host `FENCE_SEQ`/`FENCE_ACK` on the legacy path | SoC interrupt controller |
 | Thread safety | Implemented per-object rules in `docs/driver-impl.md` §5 | Same rules across ioctls |
 | Contexts / VM / queues (G7.5) | Implemented in user space: opaque `aurora_context`, ASID/VMID, per-context VA map, queues, sequence fences, fault/reset query; mock backend only | Kernel shim over `/dev/aurora` + shared GPU page tables |
+| Bounded kernel/driver ioctl ABI + shim (G7.5a) | Implemented clean-room header (`sw/driver/include/aurora_ioctl.h`) and userspace `aurora_shim` over mock + Verilator RTL transports for contexts, one ring/queue per context, legacy `AuroraCmd`, fences, protected doorbell and single-vector MSI; real-RTL vecadd/triangle evidence (`docs/driver-ioctl.md`) | Linux kernel module/DRM ioctl entry + BO/VM ioctls + asynchronous IRQ wait |
 
 ## 2. Userspace API (target ioctl shape)
 Opaque handles: `aurora_device`, `aurora_bo`, `aurora_cmdbuf`, `aurora_fence`.
@@ -184,22 +197,33 @@ allocation; VM map → page-table update; queue create → ring BO + CP_CTX
 programming; submit → `CP_CTX_TAIL` doorbell; fence wait → `CP_CTX_FENCE_ACK`
 and the context IRQ; reset → `CP_CTX_RESET`/`CP_CTX_CLEAR_FAULT`.
 
+The bounded G7.5a ioctl UAPI header and userspace shim now implement this
+mapping for a clean-room subset: `sw/driver/include/aurora_ioctl.h` (ABI
+version 1) and `docs/driver-ioctl.md` specify `GET_VERSION`, context
+create/destroy/query/reset, queue/ring create/destroy/reset/priority/query,
+legacy `AuroraCmd` submit, fence wait/query, protected doorbell arm/ring and
+single-vector A2h MSI config/ack/query. Unsupported forms (packet ring, >32-bit
+MSI target, multi-vector MSI, more than four contexts or one queue per context,
+ring >64 KiB, unsupported opcodes) return `NOSYS`/`INVAL` loudly. The shim
+runs over the deterministic mock transport and a Verilator RTL transport that
+programs the existing `CP_CTX_*`/`A2H_*` registers through the simulator
+script interface; there is still no Linux kernel module, DRM or real ioctl
+syscall path.
+
 ### 2.1.4 Current backend support and the missing simulator hook
 
 | Backend | Contexts/VM/queues | Submission |
 |---|---|---|
 | `mock` | Implemented and enforced | Synchronous, deterministic ABI/isolation model: retires headers without executing AISA; sequence fence signaled on return |
-| `verilator-sim` | `aurora_context_create()` returns `AURORA_ERR_NOSYS` | Not implemented |
+| `verilator-sim` | `aurora_context_create()` returns `AURORA_ERR_NOSYS` in `libaurora` | Not implemented in `libaurora`; the separate bounded `sw/driver` shim runs real CP_CTX/A2H vecadd and triangle submissions through existing simulator scripts with per-process state replay (`docs/driver-ioctl.md` §5) |
 
 The RTL already has the per-context bank (`CP_CTX_*`, `docs/cp-abi.md` §9.4)
-and per-context fences/reset. The **missing hook is in the simulator script
-interface**, not the CP: `sim/main.cpp`'s grammar has no command to write the
-`CP_CTX_*` bank, ring `CP_CTX_TAIL`, poll `CP_CTX_FENCE_ACK`/`CP_CTX_FAULT`
-and return the values to the driver, and MMIO is not persisted across
-simulator processes (`docs/driver-impl.md` §3.4). The backend therefore fails
-loudly with a message naming `CP_CTX` and refuses to fake isolation. Adding
-that `Q`-style script command (or a kernel-shim backend) is the remaining
-transport gap.
+and per-context fences/reset. `libaurora`'s `verilator-sim` backend still has
+no persistent `CP_CTX` hook and refuses to fake context isolation. The bounded
+`sw/driver` shim instead re-programs validated CP/A2H state per simulator
+script and parses `RG` results, validating real vecadd/triangle submissions
+and hardware A2H doorbell faults; a persistent kernel backend and a true async
+fence/IRQ wait remain future work.
 
 ## 3. MMIO map (implemented)
 BAR0 is a 32-bit little-endian register window; writes to other offsets are

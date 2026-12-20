@@ -1,0 +1,267 @@
+/*
+ * Internal state and transport interface for the Aurora bounded driver shim.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#ifndef AURORA_SHIM_INTERNAL_H
+#define AURORA_SHIM_INTERNAL_H
+
+#include "aurora_shim.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Host-visible CP/context and A2H register offsets (existing RTL only). */
+#define REG_CP_CTX_SEL 0x1350u
+#define REG_CP_CTX_ENABLE 0x1354u
+#define REG_CP_CTX_BASE_LO 0x1358u
+#define REG_CP_CTX_BASE_HI 0x135Cu
+#define REG_CP_CTX_SIZE 0x1360u
+#define REG_CP_CTX_TAIL 0x1364u
+#define REG_CP_CTX_HEAD 0x1368u
+#define REG_CP_CTX_FENCE_SEQ_LO 0x136Cu
+#define REG_CP_CTX_FENCE_SEQ_HI 0x1370u
+#define REG_CP_CTX_FENCE_ACK_LO 0x1374u
+#define REG_CP_CTX_FENCE_ACK_HI 0x1378u
+#define REG_CP_CTX_IRQ_STATUS 0x137Cu
+#define REG_CP_CTX_IRQ_MASK 0x1380u
+#define REG_CP_CTX_FAULT 0x1384u
+#define REG_CP_CTX_STATUS 0x1388u
+#define REG_CP_CTX_CLEAR_FAULT 0x138Cu
+#define REG_CP_CTX_IRQ_CLEAR 0x1390u
+#define REG_CP_CTX_RESET 0x1394u
+#define REG_CP_CTX_PRIORITY 0x1398u
+#define REG_CP_CTX_PREEMPT 0x139Cu
+#define REG_CP_CTX_COUNT 0x13A8u
+#define REG_CP_CTX_PUBLISHED 0x13ACu
+#define REG_CP_CTX_PT_ENABLE 0x13B0u
+#define REG_CP_CTX_PT_SATP_LO 0x13B4u
+#define REG_CP_CTX_PT_SATP_HI 0x13B8u
+#define REG_CP_CTX_PT_VMID 0x13BCu
+#define REG_CP_CTX_WATCHDOG 0x13ECu
+#define REG_CP_CTX_FAULT_ADDR_LO 0x1414u
+#define REG_CP_CTX_FAULT_ADDR_HI 0x1418u
+#define REG_CP_CTX_FAULT_OPCODE 0x141Cu
+#define REG_CP_CTX_FAULT_INFO 0x1420u
+#define REG_CP_CTX_RING_MODE 0x1648u
+#define REG_CP_CTX_ENGINE 0x1740u
+
+#define REG_A2H_CAP 0x24E0u
+#define REG_A2H_CTL 0x24E4u
+#define REG_A2H_STATUS 0x24E8u
+#define REG_A2H_FAULTS 0x24ECu
+#define REG_A2H_LAST_FAULT 0x24F0u
+#define REG_A2H_FAULT_ADDR_LO 0x24F4u
+#define REG_A2H_FAULT_ADDR_HI 0x24F8u
+#define REG_A2H_FAULT_DATA 0x24FCu
+#define REG_A2H_Q_SEL 0x2500u
+#define REG_A2H_Q_BASE_LO 0x2504u
+#define REG_A2H_Q_SIZE 0x2508u
+#define REG_A2H_Q_OWNER 0x250Cu
+#define REG_A2H_Q_ATTR 0x2510u
+#define REG_A2H_Q_ARM 0x2514u
+#define REG_A2H_Q_STATE 0x2518u
+#define REG_A2H_DB_RING 0x251Cu
+#define REG_A2H_DB_ACCEPTED 0x2520u
+#define REG_A2H_MSI_ADDR_LO 0x2524u
+#define REG_A2H_MSI_ADDR_HI 0x2528u
+#define REG_A2H_MSI_DATA 0x252Cu
+#define REG_A2H_MSI_MASK 0x2530u
+#define REG_A2H_MSI_PENDING 0x2534u
+#define REG_A2H_MSI_ACK 0x2538u
+#define REG_A2H_MSI_DELIVERED 0x253Cu
+
+#define REG_MAGIC 0x0000u
+#define REG_VERSION 0x0004u
+
+#define AURORA_A2H_CAP_EXPECTED 0x00070801u
+#define AURORA_MAGIC_EXPECTED 0x4155524Fu
+#define AURORA_SIM_DEFAULT_MAX_CYCLES 2000000ull
+#define AURORA_SIM_WAIT_CYCLES 1000000ull
+
+struct shim_context;
+struct shim_queue;
+
+struct shim_queue {
+    bool used;
+    uint32_t id;
+    uint32_t context_id;
+    uint32_t hw_context;
+    uint64_t ring_base;
+    uint32_t ring_size;
+    uint32_t priority;
+    uint32_t engine;
+    uint32_t flags;
+    uint32_t owner;
+    uint32_t doorbell_slot;
+    uint32_t generation;
+    bool doorbell_armed;
+    uint32_t ring_head;
+    uint32_t ring_tail;
+    uint32_t reset_count;
+    uint64_t submitted;
+    uint64_t completed;
+    uint64_t last_fence;
+    uint64_t doorbell_accepted;
+    uint32_t doorbell_last_reason;
+    uint32_t doorbell_faults;
+    uint32_t doorbell_last_fault;
+    uint32_t doorbell_fault_source;
+    uint64_t doorbell_fault_addr;
+    uint32_t doorbell_fault_data;
+    bool faulted;
+};
+
+struct shim_context {
+    bool used;
+    uint32_t id;
+    uint32_t hw_context;
+    uint32_t asid;
+    uint32_t reset_count;
+    bool faulted;
+    uint32_t fault_code;
+    uint64_t fault_addr;
+    uint64_t timeline_seq;
+    uint64_t completed_seq;
+    uint32_t queue_id; /* 0 = none (bounded slice: one queue per context) */
+};
+
+struct shim_msi {
+    bool configured;
+    uint64_t address;
+    uint32_t data;
+    uint32_t mask;
+    uint32_t enable_doorbell;
+    uint32_t enable_msi;
+    bool fault_latched;
+    uint32_t pending;
+    uint32_t delivered;
+    uint32_t faults;
+    uint32_t last_fault;
+    uint32_t fault_source;
+    uint64_t fault_addr;
+    uint32_t fault_data;
+};
+
+struct shim_submit_result {
+    uint32_t cp_head;
+    uint32_t cp_fault_code;
+    uint32_t cp_status;
+    uint32_t cp_irq_status;
+    uint64_t cp_fault_addr;
+    uint64_t fence_ack;
+    bool fence_ack_valid;
+    uint32_t doorbell_accepted_delta;
+    uint32_t doorbell_faults_delta;
+    uint32_t doorbell_last_fault;
+    uint32_t doorbell_fault_source;
+    uint64_t doorbell_fault_addr;
+    uint32_t doorbell_fault_data;
+    uint32_t doorbell_last_reason;
+    uint32_t doorbell_q_state;
+    uint32_t msi_pending_new;
+    uint32_t msi_delivered_delta;
+    uint32_t msi_status;
+};
+
+struct shim_doorbell_result {
+    uint32_t accepted;
+    uint32_t last_reason;
+    uint32_t fault_code;
+    uint32_t fault_source;
+    uint64_t fault_addr;
+    uint32_t fault_data;
+    uint32_t faults_delta;
+    uint32_t q_state;
+    uint32_t msi_pending_new;
+    uint32_t msi_delivered_delta;
+    uint32_t msi_status;
+};
+
+struct shim_msi_result {
+    uint32_t pending_new;
+    uint32_t delivered_delta;
+    uint32_t status;
+    uint32_t faults_delta;
+    uint32_t last_fault;
+    uint32_t fault_source;
+    uint64_t fault_addr;
+    uint32_t fault_data;
+};
+
+struct shim_backend_ops {
+    const char *name;
+    int (*query_version)(aurora_shim *s, struct aurora_ioctl_version *out);
+    int (*ctx_reset)(aurora_shim *s, struct shim_context *ctx);
+    int (*queue_arm)(aurora_shim *s, struct shim_queue *q);
+    int (*queue_reset)(aurora_shim *s, struct shim_queue *q);
+    int (*doorbell_arm)(aurora_shim *s, struct shim_queue *q,
+                        uint32_t new_generation);
+    int (*queue_submit)(aurora_shim *s, struct shim_queue *q,
+                        const uint8_t cmd[16], uint32_t new_tail,
+                        uint64_t seq, bool fence_requested,
+                        struct shim_submit_result *out);
+    int (*doorbell_ring)(aurora_shim *s, struct shim_queue *q,
+                         uint32_t generation, uint32_t owner, uint32_t tail,
+                         struct shim_doorbell_result *out);
+    int (*msi_config)(aurora_shim *s, struct shim_msi_result *out);
+    int (*msi_ack)(aurora_shim *s, uint32_t mask,
+                   struct shim_msi_result *out);
+};
+
+struct aurora_shim {
+    const struct shim_backend_ops *ops;
+    void *backend_data;
+
+    uint8_t *mem; /* flat 256 MiB bring-up device image */
+    uint64_t mem_high; /* highest byte written/flushed (sim image extent) */
+    char *workdir;
+    bool workdir_owned;
+
+    struct shim_context contexts[AURORA_IOCTL_MAX_CONTEXTS];
+    struct shim_queue queues[AURORA_IOCTL_MAX_CONTEXTS];
+    uint32_t next_context_id;
+    uint32_t next_queue_id;
+    uint32_t next_doorbell_slot;
+    uint32_t next_asid;
+    struct shim_msi msi;
+
+    int last_error;
+    char last_error_string[512];
+};
+
+/* Shared memory helpers (implemented in aurora_shim.c). */
+void aurora_shim_touch(struct aurora_shim *s, uint64_t end);
+uint32_t aurora_shim_read_u32(const uint8_t *p);
+uint64_t aurora_shim_read_u64(const uint8_t *p);
+void aurora_shim_write_u32(uint8_t *p, uint32_t v);
+void aurora_shim_write_u64(uint8_t *p, uint64_t v);
+int aurora_shim_set_error(aurora_shim *s, int code, const char *fmt, ...);
+void aurora_shim_clear_error(aurora_shim *s);
+
+/* Lookup helpers shared with backends. */
+struct shim_context *aurora_shim_live_context(aurora_shim *s, uint32_t id);
+struct shim_queue *aurora_shim_live_queue(aurora_shim *s, uint32_t ctx_id,
+                                          uint32_t queue_id);
+uint32_t aurora_shim_any_doorbell_armed(const aurora_shim *s);
+uint32_t aurora_shim_msi_status(const aurora_shim *s);
+
+/* Backend constructors/destructors. */
+const struct shim_backend_ops *aurora_shim_backend_mock(void);
+int aurora_shim_backend_mock_open(aurora_shim *s, const char *sim_path,
+                                  const char *workdir);
+void aurora_shim_backend_mock_close(aurora_shim *s);
+
+const struct shim_backend_ops *aurora_shim_backend_sim(void);
+int aurora_shim_backend_sim_open(aurora_shim *s, const char *sim_path,
+                                 const char *workdir);
+void aurora_shim_backend_sim_close(aurora_shim *s);
+
+/* Parser/format helpers exported for tests. */
+struct sim_reg_read {
+    uint16_t addr;
+    uint32_t value;
+};
+
+#endif /* AURORA_SHIM_INTERNAL_H */

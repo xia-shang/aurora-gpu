@@ -7,7 +7,7 @@ help:
 	@echo "make sim       - elaborate RTL and build the Verilator simulator"
 	@echo "make triangle  - run VS -> raster -> FS and write build/triangle.png"
 	@echo "make vulkan    - build + ctest the Vulkan compute ICD"
-	@echo "make driver    - libaurora mock + simulator tests"
+	@echo "make driver    - libaurora + bounded ioctl shim mock/simulator tests"
 
 test:
 	PYTHONPATH=sw python3 -m unittest discover -s tests
@@ -29,6 +29,7 @@ vulkan:
 
 driver:
 	$(MAKE) -C sw/libaurora test SIM=$(PWD)/build/obj_dir/aurora_sim
+	$(MAKE) -C sw/driver test SIM=$(PWD)/build/obj_dir/aurora_sim
 
 clean:
 	rm -rf build hw/build

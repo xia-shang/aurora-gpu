@@ -1965,7 +1965,12 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   the translated path and isolation.
 - Firmware command set that a real driver could use: configure a context,
   ring the doorbell, wait for a fence, inspect the CP, switch/preempt, and
-  launch a real kernel via `MCU_CMD_LAUNCH`.
+  launch a real kernel via `MCU_CMD_LAUNCH`. The bounded G7.5a kernel/driver
+  ioctl ABI + userspace submission shim maps context/queue/ring/fence
+  operations onto the CP context bank (`CP_CTX_*`) and protected
+  doorbell/MSI onto the A2h window, with the equivalent MCU mailbox commands
+  documented in [`docs/driver-ioctl.md`](driver-ioctl.md) §3.1; no mailbox
+  opcode or wire format changed.
 - A2 firmware queue scheduler: eight SRAM hardware queue descriptors with
   validation, owner/state/priority/framing/page-table fields; doorbell-driven
   highest-priority dispatch to the four CP contexts; completion and fence-IRQ
