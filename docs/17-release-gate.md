@@ -39,7 +39,7 @@ command-level form of the G8.1 row. On every run it:
    G3 and L2 RTL differentials, the gem5 L0 architecture gate, the tracked
    dEQP-VK subset rows (`tests/cts/run_cts.py`; SKIP without `DEQP_VK_BIN`) and
    the V3/V4/V5 level meta rows;
-5. checks a fixed **count contract** per row (for example Python `716` tests
+5. checks a fixed **count contract** per row (for example Python `790` tests
    with no skip allowance for the legacy MMA suite, CTest `12` host
    API/compute + `7` host graphics + `8` RTL, `4` compiler tests, gem5 `32`
    vectors, `48` MCU stages), so a silently shrunken suite is a failure, not a
@@ -122,6 +122,67 @@ scripts/run_release_gate.sh --list
 | `--only a,b` | Run only the named release rows; everything else is a SKIP. Useful for one-row diagnosis. |
 | `--gem5-opt`, `--riscv-bin`, `--tools-dir` | External tool locations; recorded in the manifest. |
 
+### 2.4 Deterministic release-bundle manifest
+
+`scripts/release_manifest.py` is the offline, clean-tree companion to the
+execution gate.  It does not run tests and it is **not** a release verdict; it
+records the release-bundle source/document/licence inventory and its SHA-256
+digests so a bundle can be reproduced and audited.  The runtime gate manifest
+(section 4) and the bundle manifest (section 4.1) are separate schemas.
+
+```bash
+# Clean-tree check + deterministic manifest (default output under build/).
+python3 scripts/release_manifest.py build \
+    --out build/release-bundle/manifest.json
+
+# Check the current tree/bundle for missing, modified or unexpected files.
+python3 scripts/release_manifest.py verify \
+    --manifest build/release-bundle/manifest.json --check-git
+
+# Materialize a byte-reproducible staged bundle plus manifest.json.
+python3 scripts/release_manifest.py bundle --out-dir build/release-bundle
+
+# Include an explicitly built release artifact by hash (repeatable).
+python3 scripts/release_manifest.py build \
+    --artifact build/obj_dir/aurora_sim \
+    --artifact build/gpu-fw/gpu_fw.bin \
+    --out build/release-bundle/manifest.json
+```
+
+What `build` enforces:
+
+* a clean git tree (`git status --porcelain`, including untracked files);
+* a real `HEAD` commit and the required commit trailer
+  `Co-authored-by: dsh deepseek-v4.1-flash <dsh@deepseek.com>` separated by a
+  blank line; `--no-trailer` is an explicit diagnostic override;
+* required release paths (`LICENSE`, `README.md`, `THIRD_PARTY_NOTICES.md`,
+  `docs/06-verification.md`, `docs/17-release-gate.md`,
+  `scripts/release_gate.py`, `scripts/release_manifest.py`,
+  `scripts/run_release_gate.sh`, `tests/test_release_manifest.py`);
+* Apache-2.0-only licensing: `LICENSE` must be Apache-2.0, every
+  `SPDX-License-Identifier` present must be exactly `Apache-2.0`, the release
+  tool/test carry the header, and source headers may not declare GPL/BSD/MIT/
+  proprietary licences or a vendor copyright;
+* no forbidden vendor or legacy-accelerator names/blobs: vendor/legacy name
+  tokens and binary-blob suffixes are rejected, tracked binary files are
+  limited to PNGs under `docs/images/`, and explicit `--artifact` binaries are
+  scanned for a small vendor/accelerator marker set; legacy tensor/MMA/LLM
+  source assets are excluded from the bundle inventory rather than claimed as
+  product scope;
+* optional `--scope-prefix PREFIX` checks that files changed by `HEAD` (or
+  `--scope-base REF..HEAD`) stay inside the supplied path scope;
+* deterministic ordering and output: paths sorted, JSON keys sorted, no
+  timestamps, mtimes, hostnames or durations.
+
+`verify` reports missing files/artifacts, SHA-256 or size/mode mismatches,
+policy violations, unsafe manifest paths, non-sorted manifests and unexpected
+files on disk (ignored local trees such as `.git`, `.tools`, `build/` and
+excluded legacy assets are skipped).  `bundle` copies the manifest files with
+normalized `0` mtimes and writes `manifest.json`; generated bundle output is
+git-ignored and is never checked in.  A successful bundle manifest does not
+claim a pinned dEQP-VK CTS result, FPGA/board evidence or a full SoC artifact
+matrix.
+
 ## 3. Gate policy
 
 ### 3.1 Freshness and provenance
@@ -156,7 +217,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 716 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 790 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `libaurora-unit` | 415 checks |
 | `libaurora-integration` | 109 checks |
 | `litmus-emulator` | 54 variants, only permitted outcomes |
@@ -213,6 +274,19 @@ summary/hash, not the bulky log tree).
 | `summary` | PASS/FAIL/SKIP counts, legacy-row count, in-suite skips, level statuses |
 | `gaps` | human-readable list: failures, non-legacy skips, stale/external artifacts, unchecked submodules, dirty tree, unstarted levels |
 
+### 4.1 Release-bundle manifest (separate schema)
+
+`scripts/release_manifest.py` writes schema `aurora-release-bundle/1` (default
+`build/release-bundle/manifest.json`; git-ignored).  It contains no wall-clock
+timestamps: `revision` (commit/tree/subject/trailer/clean), `policy`
+(allowlists, required paths, Apache-2.0-only header rule, excluded legacy
+count), `summary` (category counts/bytes), `submodules` (gitlinks) and sorted
+`files` entries with `path`, `category`, `sha256`, `size`, `executable` and
+`required`.  `tests/test_release_manifest.py` covers modified, untracked,
+missing-artifact and dirty-tree detection, forbidden vendor/legacy names and
+blobs, Apache-2.0-only headers, scope/trailer checks, deterministic ordering
+and reproducibility across mtime changes.
+
 ## 5. Current matrix
 
 This P0 revision changes the matrix and the count contract; **no fresh
@@ -223,7 +297,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 716-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 790-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |
@@ -297,10 +371,14 @@ authority.
    `cmake --build build/vulkan`, run the TMU/TEX benches once with
    `tests/tmu/run.sh`, and build `gem5.opt` with
    `thirdparty/aurora-gem5/tests/build_gem5.sh`.
-3. Run `scripts/run_release_gate.sh --strict` and require
+3. Build and verify the deterministic source/document/licence bundle:
+   `python3 scripts/release_manifest.py build --out build/release-bundle/manifest.json`
+   and `python3 scripts/release_manifest.py verify --manifest build/release-bundle/manifest.json --check-git`
+   (optionally add built artifacts with `--artifact`).
+4. Run `scripts/run_release_gate.sh --strict` and require
    `verdict: PASS`, `complete: true`, zero non-legacy skips and no gaps.
-4. Only then attach the manifest, CTS result and calibration/FPGA reports to
-   the release checklist.
+5. Only then attach the execution manifest, bundle manifest, CTS result and
+   calibration/FPGA reports to the release checklist.
 
 ### 6.2 Remaining V2–V5 work
 
