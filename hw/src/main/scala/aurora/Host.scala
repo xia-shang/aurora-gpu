@@ -1507,6 +1507,47 @@ object HostRegs {
   val DMA_OVERLAP_GRAPHICS_CYCLES = 0x22cc // RO busy cycles with graphics active
   val DMA_END = 0x22d0
 
+  // A5d.3 second bounded asynchronous COPY/FILL/list DMA queue window
+  // (0x27e0..0x283f, 24 registers). The compact view exposes the second
+  // queue's enable/control/status/IRQ, ring geometry/doorbell counters,
+  // fence sequence/ack, completion-ring geometry/tail and last fault record
+  // at the assigned disjoint reservation; it shares the single serialized
+  // descriptor execution path with the legacy queue via fair round-robin
+  // scheduling. Geometry and descriptor/completion semantics match the
+  // legacy DMA rows; the compact view omits last-descriptor/counter evidence
+  // and maps the final word to DMA_LAST_FAULT (the completion record in
+  // device memory carries the full descriptor/fault-address evidence).
+  // Legacy DMA window offsets and meanings are unchanged.
+  val DMAQ_BASE = 0x27e0
+  val DMAQ_CAP = 0x27e0            // RO: version 1, descriptor 64, queue
+                                    //     contexts 2, max KiB 64
+  val DMAQ_CTL = 0x27e4            // RW bit0 enable; bit1 translation request
+  val DMAQ_CMD = 0x27e8            // W1P bit0 abort, bit1 wipe, bit2 reset,
+                                    //     bit3 clear fault/abort hold
+  val DMAQ_STATUS = 0x27ec         // RO same bits as DMA_STATUS for queue 1
+  val DMAQ_IRQ_STATUS = 0x27f0     // RO sticky bits 3:0
+  val DMAQ_IRQ_MASK = 0x27f4       // RW bits 3:0
+  val DMAQ_IRQ_CLEAR = 0x27f8      // W1C bits 3:0
+  val DMAQ_RING_BASE_LO = 0x27fc   // RW descriptor ring base [31:0]
+  val DMAQ_RING_BASE_HI = 0x2800   // RW descriptor ring base [63:32]
+  val DMAQ_RING_SIZE = 0x2804      // RW power-of-two bytes 64..16 MiB
+  val DMAQ_RING_TAIL = 0x2808      // RO accepted producer tail
+  val DMAQ_RING_HEAD = 0x280c      // RO consumer head
+  val DMAQ_DOORBELL = 0x2810       // W new 64-byte-aligned producer tail
+  val DMAQ_DOORBELLS = 0x2814      // RO accepted doorbells
+  val DMAQ_REJECTS = 0x2818        // RO rejected doorbells/config writes
+  val DMAQ_FENCE_SEQ_LO = 0x281c   // RW target [31:0]
+  val DMAQ_FENCE_SEQ_HI = 0x2820   // RW target [63:32]
+  val DMAQ_FENCE_ACK_LO = 0x2824   // RO contiguous completions [31:0]
+  val DMAQ_FENCE_ACK_HI = 0x2828   // RO ack [63:32]
+  val DMAQ_CQ_BASE_LO = 0x282c     // RW completion ring base [31:0]
+  val DMAQ_CQ_BASE_HI = 0x2830     // RW completion ring base [63:32]
+  val DMAQ_CQ_SIZE = 0x2834        // RW power-of-two bytes 32..16 MiB
+  val DMAQ_CQ_TAIL = 0x2838        // RO next completion record byte offset
+  val DMAQ_LAST_FAULT = 0x283c     // RO last fault word (same packing as
+                                    //     DMA_LAST_FAULT)
+  val DMAQ_END = 0x2840
+
   // A2h opt-in hardware-protected queue doorbell and message-signalled
   // interrupt window (0x24e0..0x253f, 24 registers). The doorbell side owns
   // an eight-slot RTL queue table with write-only owner keys, arm/disarm

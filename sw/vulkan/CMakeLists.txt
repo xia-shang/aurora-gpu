@@ -1844,6 +1844,16 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A5d.3 two-queue bounded asynchronous DMA full-RTL differential:
+  # independent rings/CQs/fences/IRQs/fault isolation, fair interleaving,
+  # queue-1 negative/control matrix and FILL/list/memmove breadth.
+  add_test(NAME dma_mq_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_dma_mq_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(dma_mq_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A2h hardware-protected queue doorbell and message-signalled interrupt
   # full-RTL differential: queue arm/lock/generation matrix, isolated
   # owner/queue/tail validation, MSI address/data/pending/mask/ack/busy
@@ -1864,9 +1874,6 @@ if(Python3_Interpreter_FOUND)
     COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_a5d2_overlap_sim.py"
             --sim "${AURORA_SIM_BIN}")
   set_tests_properties(a5d2_overlap_rtl PROPERTIES
-    SKIP_RETURN_CODE 77
-    TIMEOUT 1800
-    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

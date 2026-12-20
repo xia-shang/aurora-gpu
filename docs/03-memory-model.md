@@ -67,9 +67,9 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 > reads (`0x4a`) and each source/destination line through the active context's
 > CP-VM when `ptEnable=1` (`0x5a`/`0x5b` faults), including every entry of a
 > scatter-gather list, while `ptEnable=0` stays physical. The rasterizer/
-> ROP, scanout and the A5d independent async DMA master remain physical (A5d
-rejects translation requests loudly with `0x5d`); there
-> is still no shared GPU MMU/TLB hierarchy, ATS/PRI or two-stage translation
+> ROP, scanout and the A5d/A5d.3 independent async DMA master remain physical (A5d
+> rejects translation requests loudly with `0x5d`); there is still no shared
+> GPU MMU/TLB hierarchy, ATS/PRI or two-stage translation
 > (`docs/mmu-integration.md` §3.7, `docs/cp-abi.md` §1.2.1/§9.7/§9.11).
 > **A1d** adds an opt-in shared GPU MMU/TLB
 > hierarchy (`AuroraConfig.sharedMmu`/`AURORA_SHARED_MMU=1`) with one
@@ -854,7 +854,9 @@ COPY/FILL descriptor/list-entry and line traffic uses the same unit with
 byte-granular memmove and bounded scatter-gather lists; rasterizer/ROP and a
 future independent async DMA/copy master remain physical, there is no shared TLB
 hierarchy, remote page-request transport or full nested two-stage translation (the bounded graphics-path two-stage slice is in `docs/mmu-integration.md` §9 and the bounded invalidation protocol in §10), there is no UMA/system-memory boot, and no
-acquire/release or litmus-observable weak model. Host reads are not
+acquire/release or litmus-observable weak model. A5d.3 gives the physical async
+DMA engine two independent ring/CQ/fence/IRQ/fault contexts but still leaves
+it physical-only and serialized at one active descriptor. Host reads are not
 announced; host-visible boundaries still flush dirty L2 lines, so a host read
 after a kernel/raster/ROP/CP fence is correct, while a host read of a dirty
 device line *without* such a boundary is not part of the model.
@@ -1327,13 +1329,38 @@ aperture). A5d does not add a barrier or cache-policy sideband; translation is
 not implemented and requests are rejected loudly (`0x5d`), descriptor/list
 faults use the CP-compatible `0x57`/`0x58`/`0x59` codes with precise
 address/access/list-index evidence, and configuration/doorbell errors use
-`0x5e` with a field detail. Abort/disable-while-busy stop the active transfer
+`0x5e` with a field detail. A5d.3 adds a second independent ring/CQ/fence/
+IRQ/fault context in `DMAQ_*` scheduled fairly per descriptor over the same
+single serialized master; it does not add simultaneous descriptor execution,
+hardware queue-vs-queue hazard detection (serialization prevents line
+interleaving), or queue-1 translation/cache policy. Abort/disable-while-busy stop the active transfer
 without advancing the ring head and latch an abort hold until `DMA_CMD` clear,
 wipe clears runtime/counters while keeping geometry/enable, and soft reset
 clears all registers. Evidence lives in the disjoint host window
 `0x2200..0x22cf` (`docs/perf.md` §3.22) and in device-memory completion
 records. The default disabled path emits no arbitration or memory traffic and
 all legacy cycle contracts remain unchanged.
+
+**A5d.3 two-queue breadth.** `DmaEngine` now wraps two independent
+`DmaQueueEngine` contexts over the single serialized 64-byte-line master.
+Queue 0 remains the legacy `DMA_*` window (`0x2200..0x22cf`) unchanged; queue
+1 is controlled through the compact 24-register `DMAQ_*` window
+(`0x27e0..0x283f`, `docs/cp-abi.md` §9.14a) with its own physical descriptor
+ring, completion ring, completion sequence/records, fence ack, IRQ
+status/mask/clear, fault latch and doorbell/reject counters. Both queues have
+multiple descriptors in flight in their rings; a fair descriptor-level
+round-robin scheduler alternates startable queues while each ring stays strict
+FIFO. Only one descriptor executes globally at a time on the shared engine
+(so lines cannot interleave between queues), and a fault latched in one queue
+halts only that queue while the other continues; repair plus clear-fault
+recovery resumes it. Legacy queue-window active/overlap counters remain
+engine-wide, while completion/fault/byte/line/list state is per queue and
+completion records are written into each queue's own CQ. Queue 1 exposes only
+status/IRQ/ring/fence/CQ-tail/last-fault rows in the compact window; full
+per-descriptor bytes/status/fault-address evidence is in its completion
+records and its internal counters match the legacy semantics. Translation
+remains physical-only with the same loud `0x5d` rejection; default disabled
+state emits no traffic and preserves every cycle contract.
 
 ### 3.20 G6.9g render-pass secondary command buffers and MMIO
 
@@ -1344,8 +1371,9 @@ validate inheritance and expand the accepted secondary draws into the same
 RefBackend/RTL draw/ROP path as inline draws. No new MMIO window or counter is
 allocated for it; the free tail `0x22d0..0x22ff` remains unused and none of the
 active windows (`TS_MMU 0x1d80..0x1def`, `ROP_WIDE 0x1ed8..0x1efc`, `RF
-0x20a0..0x20d4`, `MEMCTL 0x19b0..0x19ff`, `DMA 0x2200..0x22cf`, peer reservations
-`0x20e0..0x21ff`) is touched. Multi-subpass/input attachments and
+0x20a0..0x20d4`, `MEMCTL 0x19b0..0x19ff`, `DMA 0x2200..0x22cf`, `DMAQ
+0x27e0..0x283f`, peer reservations `0x20e0..0x21ff`) is touched.
+Multi-subpass/input attachments and
 dynamic-rendering secondary execution remain loudly rejected.
 
 ## 4. Memory map

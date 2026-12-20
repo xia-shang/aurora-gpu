@@ -1541,6 +1541,34 @@ legacy perf/cycle contracts. Directed full-RTL evidence is `dma_async_rtl`
 measured overlap/cycle evidence is recorded in [`06-verification.md`](06-verification.md)
 §9.
 
+### 3.22a A5d.3 second DMA queue window (`0x27e0..0x283f`)
+
+The 24-register `DMAQ_*` window occupies only the assigned disjoint tail
+reservation `0x27e0..0x283f` and is disjoint from the unchanged legacy `DMA_*`
+window (`0x2200..0x22cf`), A5d.2 (`0x2360..0x23bf`), L2X (`0x2420..0x247f`),
+SCALAR (`0x2480..0x24df`) and A2H (`0x24e0..0x253f`). It is the compact
+control/status view of queue 1 in the two-context `DmaEngine`; rows follow
+legacy DMA semantics through `DMAQ_CQ_TAIL`, and the final word maps to last
+fault (`DMAQ_LAST_FAULT`) with the same packing as `DMA_LAST_FAULT`. Completion
+count/sequence are derivable from `DMAQ_CQ_TAIL/32` and `tail/32+1`; full
+per-descriptor status/bytes/fault-address evidence is in the device-memory
+completion records. Queue 1 has independent ring/CQ geometry, fence ack,
+IRQ status/mask/clear, fault latch and doorbell/reject counters; the two queues
+share the serialized physical master under fair round-robin descriptor
+scheduling, so only one descriptor executes globally and a fault in one queue
+does not block the other. Legacy `DMA_ACTIVE_CYCLES`/overlap counters remain
+engine-wide. Reset state is disabled with no added traffic, preserving every
+checked-in cycle contract; the window is not part of `PERF_CTL.clear`. Exact
+layout and semantics are in [`cp-abi.md`](cp-abi.md) §5.1a/§9.14a and
+[`03-memory-model.md`](03-memory-model.md) §3.19. Directed full-RTL evidence is
+`dma_mq_rtl` (`tests/run_dma_mq_sim.py`), with model/tests
+`tests/dma_queues.py` and `tests/test_dma_queues.py`; measured results are in
+[`06-verification.md`](06-verification.md) §9. Honest boundary: serialized one
+active descriptor, no simultaneous two-queue execution or hardware queue-vs-
+queue hazard detector (serialization prevents line races), no cache-policy
+sideband, no queue-1 translation (physical-only `0x5d`), and compact queue-1
+counter visibility is limited to CQ tail/doorbell/reject/fence/fault rows.
+
 ### 3.23 A2h protected queue doorbell and message-interrupt window (`0x24e0..0x253f`)
 
 The 24-register `A2H_*` window lives in the assigned disjoint reservation

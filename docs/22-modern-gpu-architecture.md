@@ -106,7 +106,7 @@ Design notes:
 
 | Target block | Aurora today | Gap / target | Phase |
 |---|---|---|---|
-| Compute execution / memory model | SIMT compute with bounded 2-D/3-D dispatch (grid axes ≤65535, total ≤2^32−1, block axes ≤128/product ≤128, x-fastest order), 3-D invocation builtins, LDS, 32-bit atomics with all selectors plus the bounded 64-bit global atomic subset (`ATOM.ADD/EXCH/CAS.U64`, `RED.ADD/EXCH.U64`, atomic little-endian word-pair RMW), storage images, fences/litmus, timeline semaphores, indirect dispatch, structured divergence, bounded 64-bit integer ALU, aligned scalar 64-bit global memory loads/stores (non-atomic two-word split, 64-bit line coalescing, RTL + narrow-address compiler lowering) and 64-bit shared loads/stores (`LDS.64`/`STS.64`, dynamic index/divergence), wave32 subgroup vote/ballot/shuffle/quad/reduction/scan and subgroup builtins (Vulkan subgroup properties size 32, compute stage; clustered/partitioned/64-bit extended types rejected); G5.4 adds conservative `robustBufferAccess`/nullDescriptor semantics (all-or-nothing scalar/64/128-bit buffer guards, zero/discard null buffer/storage/sampled descriptors) and fixed 2..32 sampled/storage image descriptor arrays with partial/variable/update-after-bind breadth; A5b/A5c add bounded synchronous hardware COPY/FILL commands (legacy and packet opcodes 3/4, 64-byte descriptors, byte-granular addresses/lengths, 64 KiB bound, deterministic overlapping memmove direction, strict no-overlap mode, phase-aligned word/byte FILL, 1..16-entry scatter-gather lists with all-or-nothing validation/stop-at-fault, per-entry CP-VM translation, `COPY_*` evidence and firmware producer jobs) | async multi-queue copy/DMA with independent completion queues, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
+| Compute execution / memory model | SIMT compute with bounded 2-D/3-D dispatch (grid axes ≤65535, total ≤2^32−1, block axes ≤128/product ≤128, x-fastest order), 3-D invocation builtins, LDS, 32-bit atomics with all selectors plus the bounded 64-bit global atomic subset (`ATOM.ADD/EXCH/CAS.U64`, `RED.ADD/EXCH.U64`, atomic little-endian word-pair RMW), storage images, fences/litmus, timeline semaphores, indirect dispatch, structured divergence, bounded 64-bit integer ALU, aligned scalar 64-bit global memory loads/stores (non-atomic two-word split, 64-bit line coalescing, RTL + narrow-address compiler lowering) and 64-bit shared loads/stores (`LDS.64`/`STS.64`, dynamic index/divergence), wave32 subgroup vote/ballot/shuffle/quad/reduction/scan and subgroup builtins (Vulkan subgroup properties size 32, compute stage; clustered/partitioned/64-bit extended types rejected); G5.4 adds conservative `robustBufferAccess`/nullDescriptor semantics (all-or-nothing scalar/64/128-bit buffer guards, zero/discard null buffer/storage/sampled descriptors) and fixed 2..32 sampled/storage image descriptor arrays with partial/variable/update-after-bind breadth; A5b/A5c add bounded synchronous hardware COPY/FILL commands (legacy and packet opcodes 3/4, 64-byte descriptors, byte-granular addresses/lengths, 64 KiB bound, deterministic overlapping memmove direction, strict no-overlap mode, phase-aligned word/byte FILL, 1..16-entry scatter-gather lists with all-or-nothing validation/stop-at-fault, per-entry CP-VM translation, `COPY_*` evidence and firmware producer jobs) | async multi-queue copy/DMA with independent completion queues (A5d.3 adds two serialized ring/CQ/fence/IRQ/fault queue contexts), simultaneous multi-descriptor overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
 | Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; A1a CP ring/descriptor/TIMESTAMP translation; A5b/A5c CP-side COPY/FILL descriptor/list-entry and source/destination line translation through the same CP-VM unit (`0x4a`/`0x5a`/`0x5b` faults); A1d opt-in shared CP+CU TLB/PWC/walker hierarchy with ASID(PASID)/VMID tags and cross-engine flush-all/by-ASID/by-VMID drain + fault attribution (`SH_MMU_*`); A4a/A1e `GfxMemTranslator` graphics rasterizer/ROP/assembler translation; **G4.4 two-stage slice** adds opt-in `TwoStageMmu` VA->GPA->HPA on the per-engine graphics path with separate stage walkers/TLB/PWC, stage-attributed faults (codes 10/11 config/range rejections) and `TS_MMU_*` window `0x1d80..0x1def`; **G4.4 invalidation continuation** adds opt-in `TlbInvalidation` (`DTLB_*` window `0x2100..0x215f`) with four-entry global/VMID/ASID/VA-range scope queue, timeout/retry/stale-epoch/IRQ/completion evidence, exact `SharedMmu` VA-range TLB overlap + conservative PWC invalidation, and device-IOMMU flush ack wired through CP/CU/graphics/shared-MMU/device flushes | full nested PTE-GPA two-stage translation on CP/CU/MCU/graphics; PCIe-class page-request transport; independent async DMA/copy-engine master and scanout translation; unify MCU aperture IOMMU with shared hierarchy; per-dispatch PASID/VMID | A1 |
 | Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, separated service mailboxes, debug; A2c adds a real SHA-256 update/boot verification gate, persistent-modeled A/B slot flags and monotonic rollback floor with explicit/failed-boot rollback (functional model, no hardware root of trust/signature/flash) | real clock/power-domain gating model; hardware root of trust/signed boot, live flash/NVM update, power-fail atomicity, autonomous reset/recovery | A2/A5 |
 
@@ -257,7 +257,7 @@ commands, multi-queue overlap, workgroup fairness, cache-policy hints,
 memory-model extensions. Matrix/tensor instructions remain excluded. The
 opt-in A5d.2 increment lands bounded physical graphics/compute overlap on two
 CP `DrawEngine` instances and independent queue heads/fences/IRQs.
-Remaining: full multi-queue async compute/DMA breadth, broader hazard/
+Remaining: simultaneous multi-descriptor/multi-queue async compute/DMA breadth (A5d.3 adds two serialized DMA queues), broader hazard/
 coherence model and default-line overlap.
 
 ### A6 — verification and conformance
@@ -517,6 +517,28 @@ for scheduler/VM paths.
   (use submission fences/coherent host writes; overlapping concurrent live
   accesses are unsupported), and no MSI/multi-engine DMA arbitration beyond
   the shared arbiter round-robin.
+* **A5d.3 two-queue bounded asynchronous DMA breadth — branch increment.**
+  `DmaEngine` now instantiates two independent `DmaQueueEngine` contexts over
+  its single serialized 64-byte-line master. Queue 0 retains the legacy
+  `DMA_*` window (`0x2200..0x22cf`) unchanged; queue 1 uses a compact
+  `DMAQ_*` window (`0x27e0..0x283f`) with independent ring geometry,
+  completion ring/records/sequence, fence ack, IRQ status/mask/clear, fault
+  latch and doorbell/reject evidence. A fair descriptor-level round-robin
+  scheduler alternates startable queues while each ring executes strict FIFO;
+  only one descriptor is active globally, so lines never interleave between
+  queues. A fault in one queue latches and halts only that queue while the
+  other continues; clearing and repairing recovers it. Queue 1 shares the
+  byte-exact COPY/FILL/memmove/list semantics and loud fault matrix, with
+  physical-only translation still rejected `0x5d`; the compact window exposes
+  completion count via `CQ_TAIL/32` and full per-descriptor/fault-address
+  evidence in device-memory completion records. The legacy active/overlap
+  counters remain engine-wide. Default disabled state emits no added traffic
+  and preserves every cycle contract. Honest boundary: serialized single active
+  descriptor, no queue-vs-queue hazard detector (serialization prevents same-
+  line races), no queue-1 counter mirror, no cache-policy sideband, translation
+  or simultaneous two-descriptor overlap. Evidence: `tests/dma_queues.py`,
+  `tests/test_dma_queues.py` and full-RTL `tests/run_dma_mq_sim.py` (CTest
+  `dma_mq_rtl`); see docs/06 §9.
 * **A5d.2 opt-in physical graphics/compute overlap — branch increment
   (default off).** `CommandProcessor` elaborates a second physical
   `DrawEngine` for compute-class commands (held idle/aborted when disabled).
@@ -663,7 +685,7 @@ the order is:
 | Real-time 3D rendering | fixed-function graphics (raster/ROP), shader cluster, render-pass composition | A4 + A3 | Opt-in dual-lane/quad 1x ROP pairing and draw-only secondary command buffers landed; A3.2 scalar/uniform + export bus and G6.6r.2 ASTC breadth merged locally (batch-8 verification pending); backlog multi-subpass/input attachments, full ROP throughput and 4-scheduler RF scale-out |
 | Textured/material-heavy rendering | TMU, shared L1T/L0 caches, render backend | A3 + A4 | Opt-in shared cross-CU L1T and four-slice requester contexts landed; G6.6r.2 bounded ASTC 1..3-partition/HDR-profile/non-standard footprint + partial-copy breadth merged locally (batch-8 verification pending); backlog physical 4-TMU/L0 scale-out |
 | General Vulkan compute (non-tensor) | SIMT compute/SIMD32, LSU/memory model, compiler/ICD, queues | A5 + A3 + A1 | G5.4 robust access/null descriptors and image-array/update-after-bind descriptor breadth landed; A5d.2 graphics/compute physical overlap merged locally (batch-8 verification pending); backlog compute-breadth umbrella (runtime arrays, dynamic descriptor offsets, image robustness formats) and 4-scheduler/RF/wave64 scale-out |
-| Asset streaming and memory-bound work | L2 slices/fabric/controller, copy/DMA engine, MMU translation | A3 + A5 + A1 | Async physical COPY/FILL/list DMA master verified; G4.2g.2 128 B L2/compressed-backing/per-request-sideband merged locally (batch-8 verification pending); backlog full multi-outstanding DRAM protocol and scanout translation |
+| Asset streaming and memory-bound work | L2 slices/fabric/controller, copy/DMA engine, MMU translation | A3 + A5 + A1 | Async physical COPY/FILL/list DMA master verified; A5d.3 adds two serialized independent ring/CQ/fence/IRQ/fault DMA queues; G4.2g.2 128 B L2/compressed-backing/per-request-sideband merged locally (batch-8 verification pending); backlog simultaneous multi-descriptor DMA, full multi-outstanding DRAM protocol and scanout translation |
 | Multi-process OS/virtualization | front-end/contexts, firmware, unified virtual memory, interrupt/doorbell path | A1 + A2 | Opt-in device-TLB invalidation continuation landed; A2h protected doorbell/MSI merged locally (batch-8 verification pending); backlog kernel/driver ABI, full coherent-fabric/nested-two-stage/PCIe page-request follow-ups |
 | Architecture prediction and release | caches/fabric/controller/fixed-function + gem5/CTS/SoC verification | A6 | Offline analytical timing v4 breadth landed; backlog full gem5 cache-event timing v5, external-blocked real dEQP-VK CTS subset, SoC/FPGA/release gate |
 

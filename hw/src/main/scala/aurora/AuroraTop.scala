@@ -1181,8 +1181,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // MCU host windows: the original 16-register aperture at 0x02c0..0x02ff
   // plus the A2/A1c/A2b/A2c/A2d evidence windows. Host traffic is
   // gated into the MCU here; the top's CSR switch never sees these addresses.
-  val dmaInGlobal = io.host.addr >= HostRegs.DMA_BASE.U(16.W) &&
-    io.host.addr < HostRegs.DMA_END.U(16.W)
+  val dmaInGlobal =
+    (io.host.addr >= HostRegs.DMA_BASE.U(16.W) &&
+      io.host.addr < HostRegs.DMA_END.U(16.W)) ||
+    (io.host.addr >= HostRegs.DMAQ_BASE.U(16.W) &&
+      io.host.addr < HostRegs.DMAQ_END.U(16.W))
   dma.io.host.valid := io.host.valid && dmaInGlobal
   dma.io.host.write := io.host.write
   dma.io.host.addr := io.host.addr
