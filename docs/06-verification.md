@@ -5,7 +5,7 @@ Status: **partial verification of the bring-up baseline.** The Python suite is
 
 
 
-green (745 tests, 5 skipped); the Verilator harness runs
+green (754 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
 the Vulkan suite has 191 CTest entries (116 `SKIP_RETURN_CODE` properties with
 `AURORA_SIM` configured; optional simulator/special-build/LLVM or `DEQP_VK_BIN`
@@ -105,7 +105,7 @@ mkdir -p build
 
 
 
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 745 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 754 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img

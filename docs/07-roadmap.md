@@ -30,7 +30,7 @@ roadmap/status snapshots across other documents.
   `G8.4.2 timing v5` (`46f93e2`) and `A2h.2 multi-vector interrupt table`
   (`8eafe16`), pending combined batch-9 verification and push.
 - **Board:** Backlog 9 / Ready 0 / In progress 8 / Review 3 / Done 74.
-- **Verification snapshot:** Python **745 tests / 5 skipped**; configured
+- **Verification snapshot:** Python **754 tests / 5 skipped**; configured
   Vulkan CTest **189 rows / 115 `SKIP_RETURN_CODE` properties**; clean host
   CTest `-E 'sim|rtl'` **67 rows (66 passed + `cts_deqp_api` skipped)**;
   default build ABI `L2 275 / GpuMcu 240 / CP 437 / ROP 125 / CU 238`.
