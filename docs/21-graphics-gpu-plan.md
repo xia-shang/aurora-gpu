@@ -480,7 +480,7 @@ work until split into bounded Ready slices.
 | **G7.5** kernel/driver ABI, live NVM/update and remaining firmware services (after active batch-9 G7.4 split) | Follow-up after active firmware service split | Bounded kernel ABI or NVM/update slice with firmware/RTL/driver-path tests |
 | **G5** general-compute breadth without tensor cores | Umbrella | Concrete workload slice (descriptor/robustness already split to G5.4; RTL BDA or image/format slice later) |
 | **G6.6q.4** shared L0 instruction cache + production 4-TMU/SM follow-up (after active batch-9 G6.6q.3) | Follow-up after active L0 texture cache slice | Active slice lands and its remaining gap is bounded with measured need |
-| **G6.5j.2** full 4–8 px/cycle ROP, wide MSAA/early-Z pairing, per-fragment atomics | Follow-up after active wide-ROP continuation | Active wide path lands and remaining throughput gap has measured headroom |
+| **G6.5j.4** full 4–8 px/cycle ROP throughput and per-fragment atomics (after active batch-9 G6.5j.3) | Follow-up after active wide-ROP early-Z/Hi-Z continuation | Active wide path lands and remaining throughput gap has measured headroom |
 | **G4.3/G4.4.2** I/O-coherent fabric, full nested two-stage/ATS PRI across engines, scanout translation | Follow-up after active two-stage/ATS slices | Active protocol slice lands; remaining fabric/engine path can be bounded |
 | **G8.4.2** full gem5 cache-event hierarchy / timing v5 recalibration | Follow-up after gem5v4 | v4 analytical calibration lands; structural cache-event model gap is scoped |
 | **G6.8/G8** tracked dEQP-VK graphics+general-compute CTS subset on RTL | **External-blocked** | Operator supplies pinned `DEQP_VK_BIN` and validation setup; harness already reports SKIP until then |
