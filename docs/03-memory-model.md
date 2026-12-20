@@ -1268,18 +1268,39 @@ formats are exactly the serial ordering. Different pixels in one line coalesce
 their writes; distinct lines serialize their memory transactions on the
 existing single-outstanding 512-bit port. An out-of-range lane pair falls back
 to the serial path at the pair's first fragment, preserving partial effects
-and fault code 2; an odd tail fragment also uses the serial path. Clear,
-early-Z/Hi-Z compaction, MSAA (including its resolve/depth/stencil resolve
-jobs) and MRT jobs stay on the exact serial path when wide mode is selected,
-with an opt-in zero-write-mask colour-RMW skip (`wideColorSkips`). All wide
-line buffers are flushed to memory before the job finishes, so resolve,
-query and clear jobs observe coherent attachments. The 64-bit occlusion-query
-RMW remains the existing single line read/modify/write at the end of the
-fragment loop; query accumulation over wide pairs is exact. The profile is
-bounded to two lanes on the normal 1× path; 4–8 fragment/cycle throughput,
-wide MSAA pairing, early-Z/Hi-Z pairing and per-fragment atomics remain open.
-Evidence is in `docs/06-verification.md` §9 and the `ROP_WIDE_*` window in
-`docs/perf.md` §3.5b.
+and fault code 2; an odd tail fragment also uses the serial path.
+
+The opt-in continuation adds `ROP_WIDE2_CTL` group mode (`0x20e4`) under
+`ROP_WIDE_CTL` mode 1: group 0 keeps the legacy 2-lane pair path, group 1
+selects a bounded 4-lane quad normal-fragment path, and groups 2/3 fault 3
+before touching memory (`AuroraConfig.ropWide=false` also faults mode 1).
+Quad jobs fetch four consecutive 1× single-target 64-byte records and evaluate
+lanes 0..3 in one ordered test/apply chain. Each active attachment line is
+loaded once per quad (the first lane owning that line), lane k's stencil/depth
+test and colour blend read the lowest earlier lane's post-update line when the
+lanes share a line, and each unique dirty line is written once with the union
+of the lanes' byte strobes. All same-pixel/same-line collision subsets (pairs,
+triples, all four lanes, any mix of distinct pixels on a shared line) therefore
+match serial fragment order exactly, including packed D24S8/separate D32
+stencil, bounds/bias, all blend modes, write masks and RGBA8/RGB10A2/sRGB/
+RGBA16 formats. Out-of-range lanes make the whole quad fall back to the serial
+path at the first lane, preserving partial effects and fault code 2; 1–3
+trailing records run through the serial tail. Query accumulation, zero-mask
+colour skips and counters remain exact; the disjoint `ROP_WIDE2_*` window at
+`0x20e0..0x20fc` exposes CFG/CTL plus fast-job/quad/fast-fragment/fallback/
+hazard/collision evidence while the legacy `ROP_WIDE_*` pair counters remain
+pair-only. Clear, early-Z/Hi-Z compaction, MSAA (including its resolve/depth/
+stencil resolve jobs) and MRT jobs stay on the exact serial path when wide
+mode/group is selected, with the opt-in zero-write-mask colour-RMW skip
+(`wideColorSkips`). All wide line buffers are flushed to memory before the
+job finishes, so resolve, query and clear jobs observe coherent attachments.
+The 64-bit occlusion-query RMW remains the existing single line read/modify/
+write at the end of the fragment loop; query accumulation over wide pairs and
+quads is exact. The profile is bounded to two/four lanes on the normal 1×
+path; 4–8 fragment/cycle throughput, wide MSAA pairing, wide early-Z/Hi-Z/MRT
+pairing and per-fragment atomics remain open. Evidence is in
+`docs/06-verification.md` §9 and the `ROP_WIDE_*`/`ROP_WIDE2_*` windows in
+`docs/perf.md` §3.19.
 
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.

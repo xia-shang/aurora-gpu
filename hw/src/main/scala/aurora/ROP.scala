@@ -146,6 +146,9 @@ class RopConfig(c: AuroraConfig) extends Record {
   // G6.5j opt-in wide profile selector: 0 serial default, 1 dual-lane wide
   // profile; 2/3 reserved (fault 3). The build capability is AuroraConfig.ropWide.
   val wideMode = UInt(2.W)
+  // G6.5j continuation opt-in wide group selector: 0 legacy 2-lane pair path,
+  // 1 4-lane quad path; 2/3 reserved (fault 3 when wideMode is 1).
+  val wideGroup = UInt(2.W)
 
   val elements: SeqMap[String, Data] = SeqMap(
     "fragBase"         -> fragBase,
@@ -212,7 +215,8 @@ class RopConfig(c: AuroraConfig) extends Record {
     "resolveStencilBase" -> resolveStencilBase,
     "alphaToCoverage" -> alphaToCoverage,
     "alphaToOne"     -> alphaToOne,
-    "wideMode"       -> wideMode
+    "wideMode"       -> wideMode,
+    "wideGroup"      -> wideGroup
   )
 }
 
@@ -463,7 +467,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   // More than 22 states no longer fit Scala's pattern arity, so index the
   // Enum explicitly (the same style PrimitiveAssembler uses).
-  private val stEnc = Enum(66)
+  private val stEnc = Enum(72)
   val sIdle = stEnc(0)
   val sFragReq = stEnc(1)
   val sFragWait = stEnc(2)
@@ -530,6 +534,13 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sWWait = stEnc(62)
   val sWAdvance = stEnc(63)
   val sWFragEnd = stEnc(64)
+  // G6.5j continuation opt-in 4-lane quad normal-fragment path.
+  val sQFragReq = stEnc(65)
+  val sQFragWait = stEnc(66)
+  val sQCheck = stEnc(67)
+  val sQStep = stEnc(68)
+  val sQWait = stEnc(69)
+  val sQAdvance = stEnc(70)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -702,6 +713,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   // G6.5j opt-in wide profile state and per-job evidence.
   val wideJobEnabled = RegInit(false.B)
   val widePairActive = RegInit(false.B)
+  val latWideGroup = RegInit(0.U(2.W))
   val wideJobs = RegInit(0.U(32.W))
   val wideFastJobs = RegInit(0.U(32.W))
   val widePairs = RegInit(0.U(32.W))
@@ -710,6 +722,30 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val wideHazardPairs = RegInit(0.U(32.W))
   val wideCollisions = RegInit(0.U(32.W))
   val wideColorSkips = RegInit(0.U(32.W))
+  // G6.5j continuation quad (wideGroup=1) per-job counters and lane state.
+  val wide2FastJobs = RegInit(0.U(32.W))
+  val wide2Quads = RegInit(0.U(32.W))
+  val wide2FastFrags = RegInit(0.U(32.W))
+  val wide2FallbackFrags = RegInit(0.U(32.W))
+  val wide2HazardQuads = RegInit(0.U(32.W))
+  val wide2Collisions = RegInit(0.U(32.W))
+  val qRecIdx = RegInit(0.U(2.W))
+  val qStep = RegInit(0.U(5.W))
+  val qX = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val qY = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val qDepth = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val qColor = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val qColor64 = RegInit(VecInit(Seq.fill(4)(0.U(64.W))))
+  val qPass = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val qdData = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val qdStrb = RegInit(VecInit(Seq.fill(4)(0.U(64.W))))
+  val qdDirty = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val qsData = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val qsStrb = RegInit(VecInit(Seq.fill(4)(0.U(64.W))))
+  val qsDirty = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val qcData = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val qcStrb = RegInit(VecInit(Seq.fill(4)(0.U(64.W))))
+  val qcDirty = RegInit(VecInit(Seq.fill(4)(false.B)))
   // Two fragment lanes and their pair-local read/modify/write line buffers.
   // Slot 0 holds lane 0's line and slot 1 holds lane 1's line when it owns a
   // distinct line; same-line lane 1 updates slot 0 in order. The pair writes
@@ -802,6 +838,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   io.wideHazardPairs := wideHazardPairs
   io.wideCollisions := wideCollisions
   io.wideColorSkips := wideColorSkips
+  io.wide2FastJobs := wide2FastJobs
+  io.wide2Quads := wide2Quads
+  io.wide2FastFrags := wide2FastFrags
+  io.wide2FallbackFrags := wide2FallbackFrags
+  io.wide2HazardQuads := wide2HazardQuads
+  io.wide2Collisions := wide2Collisions
 
   // ------------------------------------------------------------- memory port
   io.mem.req.valid := false.B
@@ -1013,6 +1055,39 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val wSameColorLine = wColorLine0 === wColorLine1
   val wNeedDepthLine = depthEnable || (stencilEnable && depthFormat === 1.U)
   val wNeedSepStencil = stencilEnable && depthFormat === 2.U
+
+  // ------------------------------------- quad address/hazard helpers (G6.5j)
+  def qColorAddrOf(k: Int): UInt = wLaneColorAddr(qX(k), qY(k))
+  def qDepthAddrOf(k: Int): UInt = wLaneDepthAddr(qX(k), qY(k))
+  def qStencilAddrOf(k: Int): UInt = wLaneStencilAddr(qX(k), qY(k))
+  val qPixel = VecInit((0 until 4).map(k => wLanePixel(qX(k), qY(k))))
+  val qColorLine = VecInit((0 until 4).map(k => alignDown64(qColorAddrOf(k))))
+  val qDepthLine = VecInit((0 until 4).map(k => alignDown64(qDepthAddrOf(k))))
+  val qStencilLine = VecInit((0 until 4).map(k => alignDown64(qStencilAddrOf(k))))
+  val qColorWordIdx = VecInit((0 until 4).map(k => qColorAddrOf(k)(5, 2)))
+  val qDepthWordIdx = VecInit((0 until 4).map(k => qDepthAddrOf(k)(5, 2)))
+  val qStencilByteIdx = VecInit((0 until 4).map(k => qStencilAddrOf(k)(5, 0)))
+  def qSameDepth(k: Int, j: Int): Bool = qDepthLine(k) === qDepthLine(j)
+  def qSameStencil(k: Int, j: Int): Bool = qStencilLine(k) === qStencilLine(j)
+  def qSameColor(k: Int, j: Int): Bool = qColorLine(k) === qColorLine(j)
+  def qSamePixel(k: Int, j: Int): Bool = qPixel(k) === qPixel(j)
+  def qFirstDepth(k: Int): Bool =
+    (0 until k).map(j => qDepthLine(k) =/= qDepthLine(j))
+      .reduceOption(_ && _).getOrElse(true.B)
+  def qFirstStencil(k: Int): Bool =
+    (0 until k).map(j => qStencilLine(k) =/= qStencilLine(j))
+      .reduceOption(_ && _).getOrElse(true.B)
+  val qDepthLoadNeed = VecInit((0 until 4).map(k =>
+    wNeedDepthLine && qFirstDepth(k)))
+  val qStencilLoadNeed = VecInit((0 until 4).map(k =>
+    wNeedSepStencil && qFirstStencil(k)))
+  val qColorActive = VecInit((0 until 4).map(k =>
+    qPass(k) && writeMaskV(0).orR))
+  def qFirstActiveColor(k: Int): Bool =
+    (0 until k).map(j => !(qColorActive(j) && qSameColor(k, j)))
+      .reduceOption(_ && _).getOrElse(true.B)
+  val qColorLoadNeed = VecInit((0 until 4).map(k =>
+    qColorActive(k) && qFirstActiveColor(k)))
 
   // --------------------------------------------------------------- blending
   /** One blended channel.
@@ -1415,7 +1490,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     // G6.5j wide profile selector: reserved modes 2/3 and mode 1 on a
     // build compiled without the opt-in profile fault 3 loudly.
     (io.cfg.wideMode > 1.U) ||
-    ((io.cfg.wideMode === 1.U) && !c.ropWide.B)
+    ((io.cfg.wideMode === 1.U) && !c.ropWide.B) ||
+    ((io.cfg.wideMode === 1.U) && (io.cfg.wideGroup > 1.U))
 
   // ------------------------------------------------------ fast-clear pattern
   val clrColor4Data = VecInit(Seq.tabulate(16)(i =>
@@ -1589,15 +1665,21 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         cycles := 0.U
         // G6.5j precompute pair-path eligibility from the job configuration.
         val cfgWideOk = c.ropWide.B && (io.cfg.wideMode === 1.U)
-        val cfgWidePair =
+        val cfgWideEligible =
           cfgWideOk &&
           !isClear && !io.cfg.earlyZ && !io.cfg.hizEnable &&
           !msaaMode && !io.cfg.resolveEnable &&
           !cfgDepthResolve && !cfgStencilResolve &&
-          io.cfg.colorCount === 1.U &&
+          io.cfg.colorCount === 1.U
+        val cfgWidePair =
+          cfgWideEligible && (io.cfg.wideGroup === 0.U) &&
           io.cfg.fragCount >= 2.U
+        val cfgWideQuad =
+          cfgWideEligible && (io.cfg.wideGroup === 1.U) &&
+          io.cfg.fragCount >= 4.U
         wideJobEnabled := cfgWideOk
         widePairActive := cfgWidePair
+        latWideGroup := io.cfg.wideGroup
         wideJobs := Mux(cfgWideOk, 1.U, 0.U)
         wideFastJobs := 0.U
         widePairs := 0.U
@@ -1606,6 +1688,23 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         wideHazardPairs := 0.U
         wideCollisions := 0.U
         wideColorSkips := 0.U
+        wide2FastJobs := 0.U
+        wide2Quads := 0.U
+        wide2FastFrags := 0.U
+        wide2FallbackFrags := 0.U
+        wide2HazardQuads := 0.U
+        wide2Collisions := 0.U
+        qRecIdx := 0.U
+        qStep := 0.U
+        for (k <- 0 until 4) {
+          qPass(k) := false.B
+          qdStrb(k) := 0.U
+          qdDirty(k) := false.B
+          qsStrb(k) := 0.U
+          qsDirty(k) := false.B
+          qcStrb(k) := 0.U
+          qcDirty(k) := false.B
+        }
         fault := 0.U
         fragPass := false.B
         stencilDirty := false.B
@@ -1670,7 +1769,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           hzPix := 0.U
           state := sHzBuildStart
         }.otherwise {
-          state := Mux(cfgWidePair, sWFragReq0, sFragReq)
+          state := Mux(cfgWideQuad, sQFragReq,
+                       Mux(cfgWidePair, sWFragReq0, sFragReq))
         }
       }
     }
@@ -2493,6 +2593,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     is(sNext) {
       when(wideJobEnabled) {
         wideFallbackFrags := wideFallbackFrags + 1.U
+        when(latWideGroup === 1.U) {
+          wide2FallbackFrags := wide2FallbackFrags + 1.U
+        }
       }
       when(idx + 1.U === fragCount) {
         when(earlyZ && countOut =/= 0.U) {
@@ -3271,6 +3374,342 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       }
     }
 
+    // --------------------------- G6.5j continuation opt-in 4-lane quad path
+    // Four 1x single-target normal fragment records are loaded into lane
+    // registers; the depth/stencil test and colour blending/apply run as one
+    // ordered chain across lanes 0..3, so a later lane observes every earlier
+    // lane's updated depth/stencil/colour line when they share a line or
+    // pixel. Each unique attachment line is loaded once and written once per
+    // quad with the union of the lanes' byte strobes. Out-of-range quads and
+    // tails fall back to the serial path at the exact same stream index.
+    is(sQFragReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := fragBase +
+        ((idx + qRecIdx.pad(32)) << strideShift)
+      when(io.mem.req.ready) { state := sQFragWait }
+    }
+
+    is(sQFragWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        qX(qRecIdx) := wordOf(line, 0)
+        qY(qRecIdx) := wordOf(line, 1)
+        qDepth(qRecIdx) := wordOf(line, 2)
+        qColor(qRecIdx) := wordOf(line, 6)
+        qColor64(qRecIdx) := Cat(wordOf(line, 8), wordOf(line, 7))
+        when(qRecIdx === 3.U) {
+          qRecIdx := 0.U
+          state := sQCheck
+        }.otherwise {
+          qRecIdx := qRecIdx + 1.U
+          state := sQFragReq
+        }
+      }
+    }
+
+    is(sQCheck) {
+      val inBounds = (0 until 4).map(k =>
+        (qX(k) < width.pad(32)) && (qY(k) < height.pad(32))).reduce(_ && _)
+      when(inBounds) {
+        qStep := 0.U
+        for (k <- 0 until 4) {
+          qPass(k) := false.B
+          qdStrb(k) := 0.U
+          qdDirty(k) := false.B
+          qsStrb(k) := 0.U
+          qsDirty(k) := false.B
+          qcStrb(k) := 0.U
+          qcDirty(k) := false.B
+        }
+        state := sQStep
+      }.otherwise {
+        // Preserve serial fault/partial-effect order: process from lane 0.
+        state := sFragReq
+      }
+    }
+
+    is(sQStep) {
+      // qStep 0..3: unique depth-line loads; 4..7: unique separate-stencil
+      // line loads; 8: ordered 4-lane test/apply; 9..12 / 13..16: unique
+      // depth/stencil line writes; 17..20: unique active colour line loads;
+      // 21: ordered 4-lane colour blend/apply; 22..25: colour line writes;
+      // 26: advance.
+      for (k <- 0 until 4) {
+        when(qStep === k.U) {
+          when(qDepthLoadNeed(k)) {
+            io.mem.req.valid := true.B
+            io.mem.req.bits.addr := qDepthLine(k)
+            when(io.mem.req.ready) { state := sQWait }
+          }.otherwise {
+            qStep := qStep + 1.U
+          }
+        }
+        when(qStep === (4 + k).U) {
+          when(qStencilLoadNeed(k)) {
+            io.mem.req.valid := true.B
+            io.mem.req.bits.addr := qStencilLine(k)
+            when(io.mem.req.ready) { state := sQWait }
+          }.otherwise {
+            qStep := qStep + 1.U
+          }
+        }
+      }
+
+      when(qStep === 8.U) {
+        var dUpd: Seq[UInt] = Seq.empty[UInt]
+        var sUpd: Seq[UInt] = Seq.empty[UInt]
+        var laneDirtyD: Seq[Bool] = Seq.empty[Bool]
+        var laneStrbD: Seq[UInt] = Seq.empty[UInt]
+        var laneDirtyS: Seq[Bool] = Seq.empty[Bool]
+        var laneStrbS: Seq[UInt] = Seq.empty[UInt]
+        var lanePass: Seq[Bool] = Seq.empty[Bool]
+        for (k <- 0 until 4) {
+          val baseD = (0 until k).foldLeft(qdData(k))((acc, j) =>
+            Mux(qSameDepth(k, j), dUpd(j), acc))
+          val baseS = (0 until k).foldLeft(qsData(k))((acc, j) =>
+            Mux(qSameStencil(k, j), sUpd(j), acc))
+          val dWord = readWord(baseD, qDepthWordIdx(k))
+          val sVal = Mux(depthFormat === 2.U,
+            readByte(baseS, qStencilByteIdx(k)), dWord(31, 24))
+          val stOk = Mux(stencilEnable, stencilPass(sVal), true.B)
+          val srcD = finalDepth(qDepth(k))
+          val dstD = Mux(depthFormat === 2.U, dWord, dWord(23, 0).pad(32))
+          val depOk = Mux(depthEnable,
+            depthPass(srcD, dstD) && depthBoundsPass(srcD), true.B)
+          val pass = stOk && depOk
+          val op = Mux(!stOk, stencilSfail,
+                       Mux(depOk, stencilZpass, stencilZfail))
+          val rawSt = stencilApply(op, sVal)
+          val mergedSt = (rawSt & stencilWriteMask) |
+            (sVal & ~stencilWriteMask)
+          val sDirty = stencilEnable && (mergedSt =/= sVal)
+          val dDirtyK = depthEnable && depthWrite && pass
+          val sepSt = wNeedSepStencil && sDirty
+          val sLineK = Mux(sepSt,
+            replaceByte(baseS, qStencilByteIdx(k), mergedSt), baseS)
+          val sStrbK = Mux(sepSt,
+            (1.U(64.W) << qStencilByteIdx(k))(63, 0), 0.U(64.W))
+          val dWrite = dDirtyK || ((depthFormat === 1.U) && sDirty)
+          val dNewWord = Mux(depthFormat === 2.U, srcD,
+            Mux(depthFormat === 1.U,
+              Cat(Mux(sDirty, mergedSt, dWord(31, 24)),
+                  Mux(dDirtyK, srcD(23, 0), dWord(23, 0))),
+              Cat(dWord(31, 24),
+                  Mux(dDirtyK, srcD(23, 0), dWord(23, 0)))))
+          val dByteMask = Mux(depthFormat === 2.U, 0xF.U(4.W),
+            Mux(depthFormat === 1.U,
+              Mux(dDirtyK, 0x7.U(4.W), 0.U(4.W)) |
+                Mux(sDirty, 0x8.U(4.W), 0.U(4.W)),
+              0x7.U(4.W)))
+          val dLineK = Mux(dWrite,
+            replaceWord(baseD, qDepthWordIdx(k), dNewWord), baseD)
+          val dStrbK = Mux(dWrite,
+            pixelStrb(dByteMask, qDepthWordIdx(k)), 0.U(64.W))
+          dUpd = dUpd :+ dLineK
+          sUpd = sUpd :+ sLineK
+          laneDirtyD = laneDirtyD :+ dWrite
+          laneStrbD = laneStrbD :+ dStrbK
+          laneDirtyS = laneDirtyS :+ sepSt
+          laneStrbS = laneStrbS :+ sStrbK
+          lanePass = lanePass :+ pass
+          qPass(k) := pass
+        }
+        for (k <- 0 until 4) {
+          val finalD = (k + 1 until 4).foldLeft(dUpd(k))((acc, j) =>
+            Mux(qSameDepth(j, k), dUpd(j), acc))
+          val dirtyD = (k + 1 until 4).foldLeft(laneDirtyD(k))((acc, j) =>
+            acc || Mux(qSameDepth(j, k), laneDirtyD(j), false.B))
+          val strbD = (k + 1 until 4).foldLeft(laneStrbD(k))((acc, j) =>
+            acc | Mux(qSameDepth(j, k), laneStrbD(j), 0.U(64.W)))
+          when(qFirstDepth(k)) {
+            qdData(k) := finalD
+            qdDirty(k) := dirtyD
+            qdStrb(k) := strbD
+          }.otherwise {
+            qdDirty(k) := false.B
+            qdStrb(k) := 0.U
+          }
+          val finalS = (k + 1 until 4).foldLeft(sUpd(k))((acc, j) =>
+            Mux(qSameStencil(j, k), sUpd(j), acc))
+          val dirtyS = (k + 1 until 4).foldLeft(laneDirtyS(k))((acc, j) =>
+            acc || Mux(qSameStencil(j, k), laneDirtyS(j), false.B))
+          val strbS = (k + 1 until 4).foldLeft(laneStrbS(k))((acc, j) =>
+            acc | Mux(qSameStencil(j, k), laneStrbS(j), 0.U(64.W)))
+          when(wNeedSepStencil && qFirstStencil(k)) {
+            qsData(k) := finalS
+            qsDirty(k) := dirtyS
+            qsStrb(k) := strbS
+          }.otherwise {
+            qsDirty(k) := false.B
+            qsStrb(k) := 0.U
+          }
+        }
+        val passCount = lanePass
+          .map(p => Mux(p, 1.U(32.W), 0.U(32.W)))
+          .reduce(_ + _)
+        passed := passed + passCount
+        querySamples := querySamples + passCount
+        val samePixelAny = (for (i <- 0 until 4; j <- i + 1 until 4)
+          yield qSamePixel(i, j)).reduce(_ || _)
+        val sameDepthAny = wNeedDepthLine &&
+          (for (i <- 0 until 4; j <- i + 1 until 4)
+            yield qSameDepth(i, j)).reduce(_ || _)
+        val sameStencilAny = wNeedSepStencil &&
+          (for (i <- 0 until 4; j <- i + 1 until 4)
+            yield qSameStencil(i, j)).reduce(_ || _)
+        val sameColorAny = (for (i <- 0 until 4; j <- i + 1 until 4)
+          yield (lanePass(i) && lanePass(j) && writeMaskV(0).orR &&
+                 qSameColor(i, j))).reduce(_ || _)
+        val hazardQuad = samePixelAny || sameDepthAny ||
+          sameStencilAny || sameColorAny
+        when(hazardQuad) { wide2HazardQuads := wide2HazardQuads + 1.U }
+        when(samePixelAny) { wide2Collisions := wide2Collisions + 1.U }
+        when(writeMaskV(0).orR === false.B &&
+             (lanePass(0) || lanePass(1) || lanePass(2) || lanePass(3))) {
+          wideColorSkips := wideColorSkips + passCount
+        }
+        qStep := 9.U
+      }
+
+      for (k <- 0 until 4) {
+        when(qStep === (9 + k).U) {
+          when(qdDirty(k)) {
+            io.mem.req.valid := true.B
+            io.mem.req.bits.write := true.B
+            io.mem.req.bits.addr := qDepthLine(k)
+            io.mem.req.bits.data := qdData(k)
+            io.mem.req.bits.strb := qdStrb(k)
+            when(io.mem.req.ready) { state := sQWait }
+          }.otherwise {
+            qStep := qStep + 1.U
+          }
+        }
+        when(qStep === (13 + k).U) {
+          when(qsDirty(k)) {
+            io.mem.req.valid := true.B
+            io.mem.req.bits.write := true.B
+            io.mem.req.bits.addr := qStencilLine(k)
+            io.mem.req.bits.data := qsData(k)
+            io.mem.req.bits.strb := qsStrb(k)
+            when(io.mem.req.ready) { state := sQWait }
+          }.otherwise {
+            qStep := qStep + 1.U
+          }
+        }
+        when(qStep === (17 + k).U) {
+          when(qColorLoadNeed(k)) {
+            io.mem.req.valid := true.B
+            io.mem.req.bits.addr := qColorLine(k)
+            when(io.mem.req.ready) { state := sQWait }
+          }.otherwise {
+            qStep := qStep + 1.U
+          }
+        }
+      }
+
+      when(qStep === 21.U) {
+        val cMask = writeMaskV(0)
+        val fmt = colorFormatV(0)
+        val cMode = blendModeV(0)
+        var cUpd: Seq[UInt] = Seq.empty[UInt]
+        var laneStrbC: Seq[UInt] = Seq.empty[UInt]
+        var laneDirtyC: Seq[Bool] = Seq.empty[Bool]
+        for (k <- 0 until 4) {
+          val active = qPass(k) && cMask.orR
+          val base = (0 until k).foldLeft(qcData(k))((acc, j) =>
+            Mux(laneDirtyC(j) && qSameColor(k, j), cUpd(j), acc))
+          val cWord = readWord(base, qColorWordIdx(k))
+          val cWordHi = readWord(base, (qColorWordIdx(k) + 1.U)(3, 0))
+          val (c16N0, c16N1) = blend16Words(qColor64(k),
+            Cat(cWordHi, cWord), cMode, cMask)
+          val cLine16 = replaceWordPair(base, qColorWordIdx(k),
+                                        c16N0, c16N1)
+          val cStrobe16 =
+            (bytePairMask(cMask).pad(64) << (qColorWordIdx(k) << 2))(63, 0)
+          val cBlend32 = Mux(fmt === 1.U,
+            blend10Word(qColor(k), cWord, cMode, cMask),
+            blend8Word(qColor(k), cWord, cMode, cMask, fmt))
+          val cLine32 = replaceWord(base, qColorWordIdx(k), cBlend32)
+          val cStrobe32 = pixelStrb(
+            Mux(fmt === 1.U, 0xF.U(4.W), cMask), qColorWordIdx(k))
+          val newLine = Mux(fmt === 3.U, cLine16, cLine32)
+          val strbLane = Mux(fmt === 3.U, cStrobe16, cStrobe32)
+          cUpd = cUpd :+ Mux(active, newLine, base)
+          laneStrbC = laneStrbC :+
+            Mux(active, strbLane, 0.U(64.W))
+          laneDirtyC = laneDirtyC :+ active
+        }
+        for (k <- 0 until 4) {
+          val finalC = (k + 1 until 4).foldLeft(cUpd(k))((acc, j) =>
+            Mux(laneDirtyC(j) && qSameColor(j, k), cUpd(j), acc))
+          val dirtyC = (k + 1 until 4).foldLeft(laneDirtyC(k))((acc, j) =>
+            acc || (laneDirtyC(j) && qSameColor(j, k)))
+          val strbC = (k + 1 until 4).foldLeft(laneStrbC(k))((acc, j) =>
+            acc | Mux(laneDirtyC(j) && qSameColor(j, k),
+                      laneStrbC(j), 0.U(64.W)))
+          when(qColorActive(k) && qFirstActiveColor(k)) {
+            qcData(k) := finalC
+            qcDirty(k) := dirtyC
+            qcStrb(k) := strbC
+          }.otherwise {
+            qcDirty(k) := false.B
+            qcStrb(k) := 0.U
+          }
+        }
+        qStep := 22.U
+      }
+
+      for (k <- 0 until 4) {
+        when(qStep === (22 + k).U) {
+          when(qcDirty(k)) {
+            io.mem.req.valid := true.B
+            io.mem.req.bits.write := true.B
+            io.mem.req.bits.addr := qColorLine(k)
+            io.mem.req.bits.data := qcData(k)
+            io.mem.req.bits.strb := qcStrb(k)
+            when(io.mem.req.ready) { state := sQWait }
+          }.otherwise {
+            qStep := qStep + 1.U
+          }
+        }
+      }
+
+      when(qStep === 26.U) { state := sQAdvance }
+    }
+
+    is(sQWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        when(qStep < 4.U) {
+          qdData(qStep(1, 0)) := io.mem.resp.bits.data
+        }.elsewhen(qStep < 8.U) {
+          qsData((qStep - 4.U)(1, 0)) := io.mem.resp.bits.data
+        }.elsewhen(qStep >= 17.U && qStep < 21.U) {
+          qcData((qStep - 17.U)(1, 0)) := io.mem.resp.bits.data
+        }
+        qStep := qStep + 1.U
+        state := sQStep
+      }
+    }
+
+    is(sQAdvance) {
+      wide2Quads := wide2Quads + 1.U
+      wide2FastFrags := wide2FastFrags + 4.U
+      when(idx + 4.U === fragCount) {
+        state := sWFragEnd
+      }.elsewhen(idx + 8.U <= fragCount) {
+        idx := idx + 4.U
+        qRecIdx := 0.U
+        state := sQFragReq
+      }.otherwise {
+        // 1..3 trailing records are completed by the serial path.
+        idx := idx + 4.U
+        qRecIdx := 0.U
+        state := sFragReq
+      }
+    }
+
     is(sWFragEnd) {
       when(queryAddr =/= 0.U) {
         state := sQueryRead
@@ -3284,6 +3723,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       done := true.B
       when(wideJobEnabled) {
         wideFastJobs := Mux(widePairs =/= 0.U, 1.U, 0.U)
+        wide2FastJobs := Mux(wide2Quads =/= 0.U, 1.U, 0.U)
       }
       when(earlyZ) {
         zShaded := passed

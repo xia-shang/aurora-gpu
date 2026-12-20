@@ -550,8 +550,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropResolveStencilMode = RegInit(0.U(3.W))
   val ropResolveDepthBase = RegInit(0.U(32.W))
   val ropResolveStencilBase = RegInit(0.U(32.W))
-  // G6.5j opt-in wide ROP profile selector (ROP_WIDE_CTL bits[1:0]).
+  // G6.5j opt-in wide ROP profile selector (ROP_WIDE_CTL bits[1:0]) and
+  // continuation group selector (ROP_WIDE2_CTL bits[1:0]).
   val ropWideMode = RegInit(0.U(2.W))
+  val ropWideGroup = RegInit(0.U(2.W))
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -1397,6 +1399,17 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_WIDE_HAZARD_PAIRS.U(16.W) -> rop.io.wideHazardPairs,
       HostRegs.ROP_WIDE_COLLISIONS.U(16.W) -> rop.io.wideCollisions,
       HostRegs.ROP_WIDE_COLOR_SKIPS.U(16.W) -> rop.io.wideColorSkips,
+      // G6.5j continuation quad ROP window (0x20e0..0x20fc).
+      HostRegs.ROP_WIDE2_CFG.U(16.W) ->
+        Cat(0.U(16.W), 4.U(8.W), 1.U(4.W),
+            Mux(c.ropWide.B, 4.U(3.W), 1.U(3.W)), c.ropWide.B.asUInt),
+      HostRegs.ROP_WIDE2_CTL.U(16.W) -> Cat(0.U(30.W), ropWideGroup),
+      HostRegs.ROP_WIDE2_FAST_JOBS.U(16.W) -> rop.io.wide2FastJobs,
+      HostRegs.ROP_WIDE2_QUADS.U(16.W) -> rop.io.wide2Quads,
+      HostRegs.ROP_WIDE2_FAST_FRAGS.U(16.W) -> rop.io.wide2FastFrags,
+      HostRegs.ROP_WIDE2_FALLBACK_FRAGS.U(16.W) -> rop.io.wide2FallbackFrags,
+      HostRegs.ROP_WIDE2_HAZARD_QUADS.U(16.W) -> rop.io.wide2HazardQuads,
+      HostRegs.ROP_WIDE2_COLLISIONS.U(16.W) -> rop.io.wide2Collisions,
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -1921,6 +1934,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.ROP_WIDE_CTL.U(16.W)) {
         ropWideMode := io.host.wdata(1, 0)
+      }
+      is(HostRegs.ROP_WIDE2_CTL.U(16.W)) {
+        ropWideGroup := io.host.wdata(1, 0)
       }
       is(HostRegs.ROP_RESOLVE_BASE.U(16.W)) { ropResolveBase := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_BASE1.U(16.W)) { ropResolveBase1 := io.host.wdata }
@@ -2578,6 +2594,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.alphaToCoverage := Mux(cpEnableSrc, false.B, ropAlphaToCoverage)
   rop.io.cfg.alphaToOne := Mux(cpEnableSrc, false.B, ropAlphaToOne)
   rop.io.cfg.wideMode := Mux(cpEnableSrc, 0.U, ropWideMode)
+  rop.io.cfg.wideGroup := Mux(cpEnableSrc, 0.U, ropWideGroup)
   rop.io.cfg.resolveBase :=
     Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropResolveBase))
   rop.io.cfg.resolveBase1 :=

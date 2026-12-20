@@ -5,10 +5,12 @@ Builds the ROP with ``AURORA_ROP_WIDE=1`` into ``hw/build/rop-wide`` (a
 separate directory so the default bench is untouched), drives ``ROP.sv``
 through ``tests/rop/tb_rop.cpp`` and compares every job against the
 independent model in ``tests/test_rop_model.py``. Each job runs from a fresh
-image, so mode-0 (serial) and mode-1 (wide) versions of the same job are
-byte-exact and the reported cycles give the deterministic throughput delta.
-Wide counters (pairs, dual-lane fragments, fallback, hazards, collisions and
-colour-mask skips) are checked on the RTL port.
+image, so mode-0 (serial), mode-1/group-0 (pair) and mode-1/group-1 (quad)
+versions of the same job are byte-exact and the reported cycles give the
+deterministic throughput delta. Wide pair counters (jobs, fast jobs, pairs,
+dual-lane fragments, fallback, hazards, collisions and colour-mask skips) and
+quad counters (fast jobs, quads, quad fragments, fallback, hazard quads and
+collisions) are checked on the RTL ports.
 
 Usage: python3 tests/rop/run_wide.py [--skip-build] [--skip-rtl]
 """
@@ -75,8 +77,10 @@ class Case:
     label: str
     fragments: list[Fragment]
     wide_mode: int = 0
+    wide_group: int = 0
     compare_wide: bool = False   # compare against matching mode-0 job
     expect_wide: tuple | None = None  # jobs,fast,pairs,fastfrags,fallback,hazards,coll,skips
+    expect_wide2: tuple | None = None  # fastjobs,quads,fastfrags,fallback,hazards,coll
     width: int = 16
     height: int = 8
     depth_enable: bool = False
@@ -143,6 +147,7 @@ class Case:
             depth_bounds_min=self.depth_bounds_min,
             depth_bounds_max=self.depth_bounds_max,
             depth_bias=self.depth_bias, wide_mode=self.wide_mode,
+            wide_group=self.wide_group,
         )
 
 
@@ -369,6 +374,213 @@ def make_cases() -> list[Case]:
     cases.append(Case("neg_mode2", nfrags, wide_mode=2))
     cases.append(Case("neg_mode3", nfrags, wide_mode=3))
 
+    # ---- G6.5j continuation: opt-in 4-lane quad normal-fragment path ----
+    # Independent 8 fragments (2 quads, no shared lines/pixels).
+    qind = [Fragment(0, 0, depth=0x100, color=rgba(10, 20, 30, 0x80)),
+            Fragment(1, 1, depth=0x200, color=rgba(40, 50, 60, 0xC0)),
+            Fragment(2, 2, depth=0x180, color=rgba(70, 80, 90, 0x40)),
+            Fragment(3, 3, depth=0x280, color=rgba(100, 110, 120, 0xFF)),
+            Fragment(4, 4, depth=0x1C0, color=rgba(130, 140, 150, 0x20)),
+            Fragment(5, 5, depth=0x2C0, color=rgba(160, 170, 180, 0x60)),
+            Fragment(6, 6, depth=0x240, color=rgba(190, 200, 210, 0xE0)),
+            Fragment(7, 7, depth=0x340, color=rgba(220, 230, 240, 0x10))]
+    qkw = dict(depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+               blend_mode=BLEND_SRC_ALPHA, write_mask=0xF)
+    cases.append(Case("quad_indep_serial", qind, wide_mode=0, **qkw))
+    cases.append(Case("quad_indep_wide", qind, wide_mode=1, wide_group=1,
+                      compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide2=(1, 2, 8, 0, 0, 0), **qkw))
+
+    # Same-line pairs/quads: each unique depth/colour line is written once.
+    qline = [Fragment(x, 0, depth=0x180 + x * 3,
+                      color=rgba(10 + x, 20 + x, 30 + x, 0x80))
+             for x in range(8)]
+    cases.append(Case("quad_line_serial", qline, wide_mode=0, **qkw))
+    cases.append(Case("quad_line_wide", qline, wide_mode=1, wide_group=1,
+                      compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide2=(1, 2, 8, 0, 2, 0), **qkw))
+
+    # Same-pixel collisions across all four lanes and between quads.
+    qcoll = [
+        Fragment(2, 1, depth=0x200, color=rgba(200, 10, 90, 0xC0)),
+        Fragment(2, 1, depth=0x180, color=rgba(20, 240, 130, 0x40)),
+        Fragment(2, 1, depth=0x1C0, color=rgba(50, 60, 70, 0x80)),
+        Fragment(2, 1, depth=0x100, color=rgba(90, 100, 110, 0x20)),
+        Fragment(2, 1, depth=0x280, color=rgba(15, 25, 35, 0xFF)),
+        Fragment(2, 1, depth=0x080, color=rgba(45, 55, 65, 0x60)),
+        Fragment(2, 1, depth=0x240, color=rgba(75, 85, 95, 0xA0)),
+        Fragment(2, 1, depth=0x040, color=rgba(105, 115, 125, 0xE0)),
+    ]
+    qckw = dict(depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+                blend_mode=BLEND_ADDITIVE, write_mask=0xF)
+    cases.append(Case("quad_collision_serial", qcoll, wide_mode=0, **qckw))
+    cases.append(Case("quad_collision_wide", qcoll, wide_mode=1,
+                      wide_group=1, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide2=(1, 2,8, 0, 2, 2), **qckw))
+
+    # Mixed hazard: lane0/lane2 same pixel, lanes share one line; lane3 is on
+    # another row but the same colour/depth line as its row 0 peers.
+    qmix = [Fragment(0, 0, depth=0x100, color=rgba(10, 20, 30, 0x80)),
+            Fragment(1, 0, depth=0x180, color=rgba(40, 50, 60, 0xC0)),
+            Fragment(0, 0, depth=0x080, color=rgba(70, 80, 90, 0x40)),
+            Fragment(2, 0, depth=0x200, color=rgba(100, 110, 120, 0xFF))]
+    cases.append(Case("quad_mixed_serial", qmix, wide_mode=0, **qkw))
+    cases.append(Case("quad_mixed_wide", qmix, wide_mode=1, wide_group=1,
+                      compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide2=(1, 1, 4, 0, 1, 1), **qkw))
+
+    # Stencil-aware depth/colour chain on D24S8 and D32.
+    qst = [Fragment(1, 1, depth=0x200, color=rgba(1, 2, 3, 4)),
+           Fragment(1, 1, depth=0x180, color=rgba(5, 6, 7, 8)),
+           Fragment(2, 1, depth=0x140, color=rgba(9, 10, 11, 12)),
+           Fragment(2, 1, depth=0x100, color=rgba(13, 14, 15, 16))]
+    qskw = dict(depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+                stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+                stencil_ref=0x40, stencil_write_mask=0x7F,
+                stencil_zpass=STENCIL_REPLACE, stencil_zfail=STENCIL_INCR_SAT,
+                stencil_sfail=STENCIL_REPLACE,
+                blend_mode=BLEND_SRC_ALPHA, write_mask=0xF)
+    for tag, dfmt in (("d24s8", DEPTH_D24S8), ("d32", DEPTH_D32)):
+        cases.append(Case(f"quad_stencil_{tag}_serial", qst, wide_mode=0,
+                          depth_format=dfmt, **qskw))
+        cases.append(Case(f"quad_stencil_{tag}_wide", qst, wide_mode=1,
+                          wide_group=1, depth_format=dfmt,
+                          compare_wide=True,
+                          expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                          expect_wide2=(1, 1, 4, 0, 1, 1), **qskw))
+
+    # Colour-format breadth on same-pixel/same-line quad collisions.
+    qfmt_specs = [
+        ("rgba8", COLOR_RGBA8, BLEND_ADDITIVE, {}, [
+            Fragment(1, 1, depth=d, color=rgba(30 + d * 7, 200 - d,
+                                              90 + d, 0x80))
+            for d in (0x200, 0x180, 0x1C0, 0x100)]),
+        ("rgb10a2", COLOR_RGB10A2, BLEND_ADDITIVE, {}, [
+            Fragment(1, 1, depth=d,
+                     color=rgb10a2(600 - d, 200 + d, 900 - d // 2, 2))
+            for d in (0x200, 0x180, 0x1C0, 0x100)]),
+        ("srgb", COLOR_SRGB8A8, BLEND_SRC_ALPHA, {}, [
+            Fragment(1, 1, depth=d, color=rgba(30 + d // 2, 200 - d // 4,
+                                              90, 0x80))
+            for d in (0x200, 0x180, 0x1C0, 0x100)]),
+        ("rgba16", COLOR_RGBA16, BLEND_SRC_ALPHA, {}, [
+            Fragment(1, 1, depth=d,
+                     color64=rgba16(0x8000 + d, 0x4000 - d,
+                                    0x2000 + d * 2, 0xC000))
+            for d in (0x200, 0x180, 0x1C0, 0x100)]),
+    ]
+    for tag, cfmt, mode, _extra, frags in qfmt_specs:
+        fkw = dict(depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+                   color_format=cfmt, blend_mode=mode, write_mask=0xF)
+        cases.append(Case(f"quad_fmt_{tag}_serial", frags, wide_mode=0, **fkw))
+        cases.append(Case(f"quad_fmt_{tag}_wide", frags, wide_mode=1,
+                          wide_group=1, compare_wide=True,
+                          expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                          expect_wide2=(1, 1, 4, 0, 1, 1), **fkw))
+
+    # Odd tails 5 and 7: quad(s) plus 1..3 serial fragments.
+    q5 = [Fragment(x, 3, depth=0x150 + x, color=rgba(x * 9, 8, 7, 0x80))
+          for x in range(5)]
+    cases.append(Case("quad_tail5_serial", q5, wide_mode=0, **qckw))
+    cases.append(Case("quad_tail5_wide", q5, wide_mode=1, wide_group=1,
+                      compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 1, 0, 0, 0),
+                      expect_wide2=(1, 1, 4, 1, 1, 0), **qckw))
+    q7 = [Fragment(x, 4, depth=0x160 + x, color=rgba(x * 11, 9, 8, 0x80))
+          for x in range(7)]
+    cases.append(Case("quad_tail7_serial", q7, wide_mode=0, **qckw))
+    cases.append(Case("quad_tail7_wide", q7, wide_mode=1, wide_group=1,
+                      compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 3, 0, 0, 0),
+                      expect_wide2=(1, 1, 4, 3, 1, 0), **qckw))
+
+    # Zero write mask skips every colour RMW but still counts passing lanes.
+    qz = [Fragment(x, 0, color=rgba(5 + x, 6, 7, 8)) for x in range(4)]
+    qzkw = dict(blend_mode=BLEND_ADDITIVE, write_mask=0)
+    cases.append(Case("quad_mask_serial", qz, wide_mode=0, **qzkw))
+    cases.append(Case("quad_mask_wide", qz, wide_mode=1, wide_group=1,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 4),
+                      expect_wide2=(1, 1, 4, 0, 0, 0), **qzkw))
+
+    # Query accumulation over a quad plus bounds/bias on quad lanes.
+    qq = [Fragment(x, 2, color=rgba(x, 0, 0, 0xFF)) for x in range(4)]
+    qqkw = dict(query_addr=QUERY_ADDR)
+    cases.append(Case("quad_query_serial", qq, wide_mode=0, **qqkw))
+    cases.append(Case("quad_query_wide", qq, wide_mode=1, wide_group=1,
+                      compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide2=(1, 1, 4, 0, 1, 0), **qqkw))
+
+    qb = [Fragment(0, 1, depth=105, color=rgba(1, 2, 3, 4)),
+          Fragment(1, 1, depth=105, color=rgba(5, 6, 7, 8)),
+          Fragment(2, 1, depth=50, color=rgba(9, 10, 11, 12)),
+          Fragment(3, 1, depth=50, color=rgba(13, 14, 15, 16))]
+    qbb = dict(depth_enable=True, depth_write=True, depth_func=DEPTH_ALWAYS,
+               blend_mode=BLEND_ADDITIVE, depth_bounds_enable=True,
+               depth_bounds_min=100, depth_bounds_max=110, depth_bias=-5)
+    cases.append(Case("quad_bounds_serial", qb, wide_mode=0, **qbb))
+    cases.append(Case("quad_bounds_wide", qb, wide_mode=1, wide_group=1,
+                      compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide2=(1, 1, 4, 0, 1, 0), **qbb))
+
+    # Out-of-range lane 2: quad precheck falls back and the serial path
+    # preserves earlier lane effects and fault 2 at the same index.
+    qoor = [Fragment(0, 0, color=rgba(9, 8, 7, 6)),
+            Fragment(1, 0, color=rgba(1, 1, 1, 1)),
+            Fragment(16, 0, color=rgba(2, 2, 2, 2)),
+            Fragment(2, 0, color=rgba(3, 3, 3, 3))]
+    cases.append(Case("quad_oor_serial", qoor, wide_mode=0))
+    cases.append(Case("quad_oor_wide", qoor, wide_mode=1, wide_group=1,
+                      expect_wide=(1, 0, 0, 0, 2, 0, 0, 0),
+                      expect_wide2=(0, 0, 0, 2, 0, 0)))
+
+    # Ineligible jobs stay on the serial path in group mode (clear/early-Z/
+    # MSAA resolve preserve exact memory and counters).
+    cases.append(Case("quad_clear_wide", [], wide_mode=1, wide_group=1,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0), **clrkw))
+    cases.append(Case("quad_earlyz_wide", efrags, wide_mode=1, wide_group=1,
+                      expect_wide=(1, 0, 0, 0, 4, 0, 0, 0),
+                      expect_wide2=(0, 0, 0, 4, 0, 0), **ekw))
+    cases.append(Case("quad_msaa_resolve_wide", mr_frags, wide_mode=1,
+                      wide_group=1, expect_wide=(1, 0, 0, 0, 2, 0, 0, 0),
+                      expect_wide2=(0, 0, 0, 2, 0, 0), **mrkw))
+
+    # Negative group selector modes 2/3 fault 3 without touching memory.
+    cases.append(Case("quad_neg_group2", nfrags, wide_mode=1, wide_group=2,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0)))
+    cases.append(Case("quad_neg_group3", nfrags, wide_mode=1, wide_group=3,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0)))
+    # Mode 0 ignores the group selector and stays the serial default.
+    qdef = [Fragment(x, 0, color=rgba(x, 1, 2, 3)) for x in range(4)]
+    cases.append(Case("quad_mode0_ignores_group", qdef, wide_mode=0,
+                      wide_group=1))
+
+    # Mixed pass/fail lanes sharing a line/pixel: an inactive earlier lane
+    # must not hijack a later active lane's colour load/forward chain.
+    qpmix = [Fragment(0, 0, depth=0xFFFFFF, color=rgba(9, 9, 9, 9)),
+             Fragment(1, 0, depth=0x000000, color=rgba(10, 20, 30, 0x80)),
+             Fragment(2, 0, depth=0xFFFFFF, color=rgba(8, 8, 8, 8)),
+             Fragment(3, 0, depth=0x000000, color=rgba(40, 50, 60, 0xC0))]
+    cases.append(Case("quad_passmix_line_serial", qpmix, wide_mode=0, **qkw))
+    cases.append(Case("quad_passmix_line_wide", qpmix, wide_mode=1,
+                      wide_group=1, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide2=(1, 1, 4, 0, 1, 0), **qkw))
+    qppix = [Fragment(1, 0, depth=0xFFFFFF, color=rgba(9, 9, 9, 9)),
+             Fragment(1, 0, depth=0x000100, color=rgba(10, 20, 30, 0x80)),
+             Fragment(1, 0, depth=0xFFFFFF, color=rgba(8, 8, 8, 8)),
+             Fragment(1, 0, depth=0x000080, color=rgba(40, 50, 60, 0xC0))]
+    cases.append(Case("quad_passmix_pix_serial", qppix, wide_mode=0, **qkw))
+    cases.append(Case("quad_passmix_pix_wide", qppix, wide_mode=1,
+                      wide_group=1, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide2=(1, 1, 4, 0, 1, 1), **qkw))
+
     # Mode 0 remains the untouched default path.
     cases.append(Case("default_serial", collide_frags, wide_mode=0, **ckw))
 
@@ -417,7 +629,7 @@ def scenario_line(cfg: RopConfig) -> str:
         cfg.resolve_depth_mode, cfg.resolve_stencil_mode,
         cfg.resolve_depth_base, cfg.resolve_stencil_base,
         int(cfg.alpha_to_coverage), int(cfg.alpha_to_one),
-        int(cfg.wide_mode),
+        int(cfg.wide_mode), int(cfg.wide_group),
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 
@@ -426,7 +638,8 @@ JOB_RE = re.compile(
     r"job (\d+) passed=(\d+) fault=(\d+) cleared=(\d+) lines=(\d+) "
     r"cycles=(\d+) ez=(\d+)/(\d+)/(\d+) ezcycles=(\d+) "
     r"hz=(\d+)/(\d+)/(\d+)/(\d+) hz1=(\d+)/(\d+) hz2=(\d+)/(\d+) hzl=(\d+) "
-    r"wide=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)")
+    r"wide=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
+    r"wide2=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)")
 
 
 def main() -> int:
@@ -489,9 +702,10 @@ def main() -> int:
         ez = tuple(vals[5:9])
         hz = tuple(vals[9:18])
         wide = tuple(vals[18:26])
+        wide2 = tuple(vals[26:32])
         res, exp_mem = expected[idx]
         cycles[case.label] = cyc
-        wcounters[case.label] = wide
+        wcounters[case.label] = (wide, wide2)
         ok = (passed, fault, cleared, lines) == (
             res.passed, res.fault, res.cleared, res.clear_lines)
         if cfg := case.config():
@@ -510,12 +724,16 @@ def main() -> int:
         exp_wide_ok = True
         if case.expect_wide is not None and wide != case.expect_wide:
             exp_wide_ok = False
-        if not (ok and mem_ok and exp_wide_ok):
+        want2 = case.expect_wide2 if case.expect_wide2 is not None else (0,) * 6
+        exp_wide2_ok = wide2 == want2
+        if not (ok and mem_ok and exp_wide_ok and exp_wide2_ok):
             detail = ""
             if not ok:
                 detail += f" result got={(passed, fault, cleared, lines)} want={(res.passed, res.fault, res.cleared, res.clear_lines)}"
             if not exp_wide_ok:
                 detail += f" wide={wide} want={case.expect_wide}"
+            if not exp_wide2_ok:
+                detail += f" wide2={wide2} want={want2}"
             if not mem_ok:
                 for off, (a, e) in enumerate(zip(got_mem, exp_mem)):
                     if a != e:
@@ -524,7 +742,7 @@ def main() -> int:
             print(f"[rop-wide] {case.label}: FAIL{detail}")
             failures += 1
         else:
-            print(f"[rop-wide] {case.label}: PASS cycles={cyc} wide={wide}")
+            print(f"[rop-wide] {case.label}: PASS cycles={cyc} wide={wide} wide2={wide2}")
 
     # Deterministic cycle comparisons: matching mode-0/mode-1 jobs differ only
     # in the profile selector; the wide plan must beat serial cycles and be

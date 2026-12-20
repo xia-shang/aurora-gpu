@@ -1685,24 +1685,31 @@ colour/depth/stencil attachment byte for byte. The `RefBackend` host ROP
 mirrors the same integer blend/stencil rules so the differential is exact.
 
 **G6.5j opt-in wide ROP profile.**  `ROP_WIDE_CFG`/`ROP_WIDE_CTL` and the
-`ROP_WIDE_*` per-job counters (`0x1ed8..0x1efc`) sit in a disjoint host window;
-mode 0 is the unchanged serial default, mode 1 is available only in an
-`AURORA_ROP_WIDE=1 scripts/build_sim.sh` build (separate RTL/block/object
-directories) and reserves modes 2/3 plus mode 1 on default builds as loud
-fault 3 rejections. Normal 1× single-target fragment jobs process two fragment
-records per pair through dual-lane stage logic over pair-local depth, stencil
-and colour line buffers; same-pixel/same-line collisions execute in strict lane
-order, distinct lines serialize on the single 512-bit port, odd tails and
-out-of-range pairs fall back to the serial path at the same index, and clear,
-early-Z/Hi-Z, MSAA/resolve and MRT jobs use the exact serial path with an
-optional zero-write-mask colour skip. The focused standalone bench is
-`tests/rop/run_wide.py` (CTest `rop_wide_bench_rtl`; 41/41 byte/counter jobs,
-measured 1.06x–1.46x paired cycle improvements and unchanged fallback cycles);
-the host-window raw differential is `tests/graphics/run_rop_wide.py` (default
-build verified 8/8 mode-0 jobs with zero counters plus mode 1/2/3 fault 3;
-its CTest row `rop_wide_raw_rtl` skips 77 until the opt-in
-`build/obj_dir_rop_wide/aurora_sim` simulator is built). Default Vulkan/host
-behaviour and all existing ROP contracts are unchanged.
+`ROP_WIDE_*` per-job counters (`0x1ed8..0x1efc`), plus the continuation
+`ROP_WIDE2_CFG`/`ROP_WIDE2_CTL` and quad counters (`0x20e0..0x20fc`), sit in
+disjoint host windows; mode 0 is the unchanged serial default, mode 1 is
+available only in an `AURORA_ROP_WIDE=1 scripts/build_sim.sh` build (separate
+RTL/block/object directories) and reserves modes 2/3 plus mode 1 on default
+builds as loud fault 3 rejections. Normal 1× single-target fragment jobs
+process two fragment records per pair through dual-lane stage logic over
+pair-local depth, stencil and colour line buffers; same-pixel/same-line
+collisions execute in strict lane order, distinct lines serialize on the
+single 512-bit port, odd tails and out-of-range pairs fall back to the serial
+path at the same index, and clear, early-Z/Hi-Z, MSAA/resolve and MRT jobs use
+the exact serial path with an optional zero-write-mask colour skip.
+`ROP_WIDE2_CTL` group mode 1 extends the same eligible job class to a bounded
+four-lane quad path: four records are loaded, lanes 0..3 test/blend in strict
+order through shared attachment line buffers (each unique line read and
+written once per quad), same-pixel/same-line collisions and mixed hazard
+subsets are exact, and odd tails/out-of-range quads fall back to the same
+serial path. Group modes 2/3 fault 3 under wide mode 1. The focused standalone
+bench is `tests/rop/run_wide.py` (CTest `rop_wide_bench_rtl`) covering serial,
+pair and quad jobs byte-for-byte plus exact pair/quad counters and measured
+cycle deltas; the host-window raw differential is
+`tests/graphics/run_rop_wide.py` (default-build mode-0/rejection verification
+and opt-in pair/quad window checks; its CTest row `rop_wide_raw_rtl` skips 77
+until the opt-in `build/obj_dir_rop_wide/aurora_sim` simulator is built).
+Default Vulkan/host behaviour and all existing ROP contracts are unchanged.
 
 ### 5.10 Copy, blit and resolve commands (Vulkan 1.3 copy_commands2)
 

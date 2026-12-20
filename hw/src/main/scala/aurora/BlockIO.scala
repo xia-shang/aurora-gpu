@@ -311,6 +311,13 @@ class ROPIO(c: AuroraConfig) extends Bundle {
   val wideHazardPairs = Output(UInt(32.W))
   val wideCollisions = Output(UInt(32.W))
   val wideColorSkips = Output(UInt(32.W))
+  /** G6.5j continuation quad-group (wideGroup=1) per-job evidence counters. */
+  val wide2FastJobs = Output(UInt(32.W))
+  val wide2Quads = Output(UInt(32.W))
+  val wide2FastFrags = Output(UInt(32.W))
+  val wide2FallbackFrags = Output(UInt(32.W))
+  val wide2HazardQuads = Output(UInt(32.W))
+  val wide2Collisions = Output(UInt(32.W))
   val mem = new AuroraMemPort(c)
 }
 
