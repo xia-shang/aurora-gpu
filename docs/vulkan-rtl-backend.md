@@ -951,10 +951,12 @@ have a 3600 s timeout.
   `TXL` keep the fixed U axis extended to 8 taps; G6.6p extends the same
   contract to 3D/volume U/V/W footprints with a capped total budget and to
   shadow-compare anisotropy on depth formats), 3D/multisample-array, ASTC
-  RGBA16F/HDR float or compressed 3D-volume textures (bounded 2D arrays up to
-  64 layers and cube/cube
-  arrays up to 60 face layers are supported with slice-local 2D/3D filtering
-  and seamless cross-face cube filtering within a cube), geometry/tessellation,
+  RGBA16F/HDR float surfaces or 3D ASTC block footprints (bounded 2D-slice ASTC
+  volumes using standard 2D footprints and 2D arrays up to 64 layers and
+  cube/cube-array up to 60 face layers are supported with slice-local 2D/3D
+  filtering and seamless cross-face cube filtering within a cube; BC volumes
+  and non-standard/HDR/dual-plane ASTC volume combinations are loud faults),
+  geometry/tessellation,
   slope-scaled depth bias. The 1× and 4×/8× depth paths have per-sample
   stencil-aware early-Z, conservative multi-level (8×8/16×16/32×32)
   sample-bounded Hi-Z, inclusive depth bounds, constant bias and depth clamp
@@ -1131,8 +1133,9 @@ and a done latch that waits for it).
 cube/cube-array image or bounded 3D volume image (RGBA8 UNORM/sRGB/UINT/SINT,
 BC1/BC2/BC3 UNORM/sRGB, BC4/BC5 UNORM, bounded ASTC LDR all 14 2D footprints
 (4x4,5x4,5x5,6x5,6x6,8x5,8x6,8x8,10x5,10x6,10x8,10x10,12x10,12x12)
-UNORM/sRGB, and R8/R16/D16/D32 shadow formats; G6.6l volumes accept the
-uncompressed RGBA8 and shadow formats only and reject BC/ASTC loudly), up to
+UNORM/sRGB, and R8/R16/D16/D32 shadow formats; G6.6l/G6.6r.4 volumes accept
+the uncompressed RGBA8 and shadow formats plus bounded 2D-slice ASTC standard
+2D footprints and reject BC/non-standard/HDR-profile volumes loudly), up to
 13 packed or strided mip levels, up to 64 array layers (G6.6j), 6..60 cube
 face layers in multiples of 6 (G6.6k), or depth 1..256 for a volume (G6.6l),
 a 48-byte descriptor at constant-bank offset `rb` (`0x900 + slot*48` from the
@@ -1175,9 +1178,16 @@ raw `(ddx_w, ddy_w)` F32 bits scaled by depth, W taps are selected from
 length, W offsets use the same centred Q16.16 spacing, `uvTaps*wTaps` is
 capped at 4 linear (32 raw taps) or 8 nearest, the implicit-LOD minor length
 is `min(uvMinor,wLen)` when `wLen!=0`, and fixed-axis `TEX`/`TXL` volumes cap
-UV taps at the same budget with one W slice.  Volume compressed formats,
-array/cube flags on volume descriptors, and out-of-range volume depth fault
-descriptor code 1; compare+anisotropy on volume depth formats is supported.
+UV taps at the same budget with one W slice.  Volume compressed formats are bounded to 2D-slice ASTC using standard 2D
+footprints 16..43 (UNORM/sRGB); BC volumes, non-standard volume footprints
+44..59, reserved IDs 60..63, HDR-profile volumes/HDR blocks and dual-plane
+volume blocks fault/reject code 1; array/cube flags on volume descriptors and
+out-of-range volume depth fault descriptor code 1; compare+anisotropy on
+volume depth formats is supported.  ASTC volume mip geometry packs
+`depth_i = max(1, depth>>i)` slices with `slice_size_i = pitch_i * ceil(height_i/bh)`
+(block rows), addresses `z` at `mip_base + z*slice_size`, and decodes block
+local `(x%bw, y%bh)` with padded edge blocks; TLD z, nearest/linear/trilinear
+U/V/W and 2D-slice transfers all use that same geometry.
 G6.6r wires the GLSL/Vulkan explicit-gradient and nonzero-Lod surface onto
 the existing TMU (`textureGrad` -> `TEX.GRAD` with W gradients in `rc`,
 nonzero/dynamic float `textureLod` -> `TXL` with `ra+2` Lod and `ra+7`
@@ -1210,9 +1220,11 @@ depth formats and not TLD, `TEX.CUBE` only on cube compare descriptors, format 0
 base/pitch/stride alignment to the 8/16-byte block size, mip count <= 13, mip
 stride 0 or a multiple of 4, `minLod <= maxLod`, arrayed layer count 1..64
 with flag bit 7 and exactly 0 without it, cube face count 6 or 6*N up to 60
-with bit 27, volume depth 1..256 with bit 28 (and no array/cube/compressed),
-W address bits 29..30 zero without bit 28, reserved bit 31 and
-border colour 0..2); a bad descriptor or unsupported/illegal ASTC block faults
+with bit 27, volume depth 1..256 with bit 28 (and no array/cube; compressed volumes only
+2D-slice ASTC standard 2D footprints 16..43 without bit 31),
+W address bits 29..30 zero without bit 28, bit 31 ASTC HDR-profile selector
+(not on volumes) and border colour 0..2); a bad descriptor or
+unsupported/illegal ASTC block faults
 with code 1, TLD outside the image with code 3, non-uniform `rb` with code 1.
 Integer CLAMP_TO_BORDER yields integer words (0/0/0/0, 0/0/0/1 or 1/1/1/1),
 matching the emulator and RefBackend.
@@ -1298,7 +1310,7 @@ Compressed mip geometry uses `ceil(w/4)*blockBytes` per block line and
 `ceil(h/4)` lines; level 0 uses the descriptor pitch.  Filtering and sRGB
 decode consume the decoded RGBA8 values exactly like the RGBA8 path.
 
-**Bounded ASTC (G6.6h/G6.6r/G6.6r.2/G6.6r.3).**  ASTC descriptor format words 16..43
+**Bounded ASTC (G6.6h/G6.6r/G6.6r.2/G6.6r.3/G6.6r.4).**  ASTC descriptor format words 16..43
 cover all 14 standard 2D footprints (4x4,5x4,5x5,6x5,6x6,8x5,8x6,8x8,10x5,
 10x6,10x8,10x10,12x10,12x12) and 44..59 cover eight bounded non-standard
 footprints (6x4,4x6,7x5,8x7,9x8,9x9,11x9,11x11), UNORM (even) / sRGB (odd)
@@ -1315,7 +1327,8 @@ weight ranges with exact BISE decode/unquantization; 1, 2, 3 or 4 partitions
 with `hash52` partition selection (including the 4-way `d` term) and shared
 CEM or generic per-partition class/M bits (additional CEM bits below the
 weight stream; 8 extra bits for four partitions, <=18 endpoint integers);
-dual-plane weights with CCS (dual-plane four-partition blocks are illegal);
+dual-plane weights with CCS (dual-plane four-partition blocks are illegal,
+and all dual-plane volume blocks are rejected by the volume contract);
 LDR endpoint modes 0,1,4,5,6,8,9,10,12,13; fixed-point weight infill
 (`Ds = (1024+floor(bw/2))/(bw-1)`, `Dt = (1024+floor(bh/2))/(bh-1)` for
 non-square footprints, 4:4 grid coordinates and `w11=(fs*ft+8)>>4`,
@@ -1338,8 +1351,14 @@ footprints in the ICD and RefBackend; partial-footprint image edges use the
 padded `ceil(w/bw) x ceil(h/bh)` grid and decode the whole edge block with
 image-edge clamping.  ASTC copies accept bounded block-aligned partial 2D/array
 subregions, padded row/height strides and edge blocks (image-buffer and
-image-image), while BC remains full-mip-only and compressed 3D volumes remain
-rejected; Vulkan ASTC HDR (`*_SFLOAT_BLOCK`) formats stay rejected by the ICD.
+image-image), including 2D-slice z ranges in ASTC volumes, while BC remains
+full-mip-only and non-standard/HDR/dual-plane volume combinations are rejected
+loudly; Vulkan ASTC HDR (`*_SFLOAT_BLOCK`) formats stay rejected by the ICD.
+The `AstcDecode` volume flag accepts only standard 2D footprints 16..43 and
+rejects HDR-profile/HDR blocks, non-standard footprints 44..59, reserved
+60..63 and dual-plane blocks with fault code 1; the exact per-texel bytes are
+shared with `astc.py` and `astc_decode.h` (2D-slice volume sampling adds no
+new descriptor/flag word).
 
 **Mips and LOD (increment 2).**  Level geometry is the descriptor contract:
 level 0 uses `width/height/rowPitch`, level *i* is
@@ -1429,13 +1448,13 @@ contract in `texture_aniso_ellipse()` (`backend.hpp`) is:
 rotated-ellipse/3D contract (no unaligned wider kernels), multisample-array
 sampling (bounded 2D arrays up to 64 layers, cube/cube arrays up to 60 face
 layers and 3D volumes up to depth 256 are implemented slice-locally with
-seamless cross-face cube filtering), compressed/anisotropic 3D volumes and
+seamless cross-face cube filtering), anisotropy on compressed/3D volumes,
 3D shadow compare via a GLSL source surface (GLSL 450 has no
 `sampler3DShadow` type; the shared TMU/emulator/RefBackend/compiler implement
 and test the SPIR-V `OpImageSampleDref*` path, raw AISA and TMU contract, so
 only the GLSL spelling is absent; G6.6r additionally exercises it through the
-Vulkan ICD via patched SPIR-V), ASTC RGBA16F/HDR float surfaces, ASTC 3D,
-compressed 3D volumes, four TMUs/SM, a shared instruction L0/L1 cache,
+Vulkan ICD via patched SPIR-V), ASTC RGBA16F/HDR float surfaces, 3D ASTC block
+footprints, BC 3D volumes/partial copies, four TMUs/SM, a shared instruction L0/L1 cache,
 MMU-translated texture addresses, MSAA fragment derivatives, and sRGB
 render-target encode. G6.6r.3 supplies the generic four-partition decode path
 (shared/class-M, 4-way hash52 selector and per-partition offsets) on the same
@@ -1445,8 +1464,10 @@ available opt-in in G6.6q (`AURORA_SHARED_L1T=1`) across CU TMUs.  Vulkan
 exposes RGBA8 UINT/SINT only (nearest-only, one mip, TEX/TLD; no filtering or
 LOD sampling); R8/RG8 integer formats and integer render targets/storage
 images are rejected loudly, and BC1..BC5 plus the bounded ASTC subset above
-are implemented (uncompressed 3D volumes additionally support RGBA8
-UNORM/sRGB/UINT/SINT and R8/R16/D16/D32 shadow formats).
+are implemented (3D volumes additionally support RGBA8 UNORM/sRGB/UINT/SINT,
+R8/R16/D16/D32 shadow formats and bounded 2D-slice ASTC standard 2D
+footprints 16..43 UNORM/sRGB; BC volumes, non-standard/HDR/dual-plane ASTC
+volume combinations are loud faults).
 
 **G6.6l volume evidence.**  `tests/tmu/run.sh` reports the sampling bench at
 18,118 cycles / 948 line reads / 300 instructions / 59 TLD / 16 TXL / 5,143
@@ -1466,6 +1487,23 @@ transfers, four 16x16 draws (nearest/linear/trilinear/explicit Lod0), four
 reports 0/6,144 RefBackend-vs-RTL byte differences, four 2,025-cycle compute
 dispatches and four 16x16 draws (raster 5,021 / ROP 8,088 cycles, FS 21,481 /
 28,649 / 37,865 / 15,337 cycles).
+
+**G6.6r.4 compressed 3D ASTC volume evidence.**  The shared exact decoder
+gains the bounded `volume` contract (standard 2D footprints 16..43 UNORM/sRGB
+only; non-standard 44..59, reserved 60..63, HDR-profile/HDR blocks and
+dual-plane blocks fault code 1), and the TMU/RTL, emulator, RefBackend and ICD
+share block-row slice geometry (`slice = pitch * ceil(height/bh)`), depth-halving
+mips, z-slice addressing/TLD z, nearest/linear/trilinear U/V/W and padded edge
+blocks.  The Python/C++ deterministic differential matches **10,045 cases
+(0 mismatches; volume 1,388: 178 valid / 1,210 rejected)**; raw RTL
+`run_volsurf_sim.py` passes **25 cases / 45,930 cycles** including new 4x4/6x6/
+8x8 padded ASTC volumes nearest/linear/trilinear/sRGB and BC/non-standard/
+reserved/HDR/dual-plane faults (20 positive cases 3,072 bytes exact at 2,042
+cycles + 5 faults at 1,018 cycles); `tests/tmu/run.sh` passes under the shared build lock (sampling bench **50,302 cycles / 2,526 line reads / 845 instructions / 478 TLD / 19 TXL / 13,230 texel fetches / 153 bilinear + 104 trilinear / 356 expected faults / 12,394 hits / 2,526 misses**, including the fixed 104-block ASTC volume random corpus **21 valid / 83 rejected**, directed volume nearest/linear/trilinear/sRGB/padded-edge cases and code-1 dual-plane/non-standard/reserved/HDR faults; cache 91 cycles / 12 checks, shared cache 6,659 cycles / 78 checks).  Host
+`texture_volume_host`/`texture_astc_host` pass with ASTC volume layout, full and
+z-slice compressed transfer/readback, padded 10x7x2 blocks, mip1 selection and
+loud dual-plane submit fault.  Fresh default build/ABI/Verilator and smoke/G3
+contracts are unchanged.
 
 **Texture cache.**  4 KiB per CU, 64-byte lines, 2-way, 32 sets
 (`addr[10:6]` index, `addr[39:11]` tag), 4x16-byte sector-valid bits, LRU,

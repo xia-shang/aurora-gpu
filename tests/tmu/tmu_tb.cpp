@@ -476,15 +476,18 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   auto fetch = [&](uint32_t mip, uint32_t x, uint32_t y, uint32_t lyr,
                    uint32_t z = 0) {
     Level l = levelOf(d, mip, lyr);
+    const uint64_t zoff =
+        volume ? static_cast<uint64_t>(z) * l.slice : 0;
     if (comp) {
-      uint64_t p = l.base + static_cast<uint64_t>(y / bh) * l.pitch +
+      uint64_t p = l.base + zoff +
+                   static_cast<uint64_t>(y / bh) * l.pitch +
                    static_cast<uint64_t>(x / bw) * bb;
       uint8_t block[16] = {0};
       for (uint32_t i = 0; i < bb; i++) block[i] = mem[p + i];
       aurora::tex::Rgba8 c{};
       if (astc) {
         if (!aurora::tex::decode_astc(d.format, block, x % bw, y % bh, &c,
-                                      hdr_profile)) {
+                                      hdr_profile, volume)) {
           std::fprintf(stderr, "FAIL model ASTC decode\n");
           failures++;
         }
@@ -493,7 +496,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       }
       return std::array<uint8_t, 4>{c.r, c.g, c.b, c.a};
     }
-    uint64_t p = l.base + (volume ? static_cast<uint64_t>(z) * l.slice : 0) +
+    uint64_t p = l.base + zoff +
                  static_cast<uint64_t>(y) * l.pitch + bpp * x;
     return std::array<uint8_t, 4>{mem[p], mem[p + 1], mem[p + 2], mem[p + 3]};
   };
@@ -3362,6 +3365,252 @@ int main(int argc, char **argv) {
       runModelCase("volume RGBA8_UINT nearest", dvi, false, false, 0x3f, u, v,
                    false, nullptr, nullptr, false, nullptr, nullptr, nullptr,
                    nullptr, wF);
+    }
+
+    // G6.6r.4: bounded compressed 3D ASTC volume sampling.  2D-slice
+    // standard footprints (4x4..12x12 UNORM/sRGB), mips/nearest/linear/
+    // trilinear z-slice sampling, padded edge blocks, and loud rejection of
+    // unsupported BC/non-standard/HDR/dual-plane volume combinations.
+    {
+      auto hexblk = [](const char *hex, uint8_t out[16]) {
+        auto nib = [](char c) {
+          return static_cast<uint8_t>(
+              c >= '0' && c <= '9' ? c - '0'
+              : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                     : c - 'A' + 10);
+        };
+        for (int i = 0; i < 16; i++)
+          out[i] = static_cast<uint8_t>((nib(hex[2 * i]) << 4) |
+                                        nib(hex[2 * i + 1]));
+      };
+      auto namedBlk = [&](const char *name, uint8_t out[16]) {
+        for (const AstcTestBlock &tb : kAstcTestBlocks)
+          if (std::strcmp(tb.name, name) == 0) {
+            hexblk(tb.hex, out);
+            return;
+          }
+        std::memset(out, 0, 16);
+      };
+      uint8_t volblk[4][16];
+      namedBlk("cem8_mixed_4x4", volblk[0]);
+      namedBlk("cem8_zero_4x4", volblk[1]);
+      namedBlk("cem5_4x4", volblk[2]);
+      namedBlk("two_part_sel0_4x4", volblk[3]);
+
+      Desc dva;
+      dva.base = 0x48000; dva.width = 8; dva.height = 8; dva.pitch = 32;
+      dva.mipCount = 3; dva.layerCount = 4; dva.format = 16;
+      dva.flags = (1u << 28) | (15u << 23);
+      for (uint32_t mip = 0; mip < 3; mip++) {
+        Level l = levelOf(dva, mip, 0);
+        const uint32_t bxs = (l.w + 3) / 4, bys = (l.h + 3) / 4;
+        for (uint32_t z = 0; z < l.d; z++)
+          for (uint32_t by = 0; by < bys; by++)
+            for (uint32_t bx = 0; bx < bxs; bx++) {
+              const uint32_t bi = (mip * 3 + z * 2 + by + bx) & 3u;
+              putBlock(l.base + z * l.slice, l.pitch, bx, by, 16,
+                       volblk[bi]);
+            }
+      }
+      uint32_t uvi[32]{}, vvi[32]{}, wfi[32]{};
+      float ua[8] = {0.03f, 0.17f, 0.31f, 0.47f,
+                     0.62f, 0.78f, 0.93f, 0.99f};
+      float va[8] = {0.92f, 0.23f, 0.68f, 0.11f,
+                     0.54f, 0.37f, 0.81f, 0.04f};
+      float wa[8] = {0.04f, 0.21f, 0.38f, 0.49f,
+                     0.56f, 0.72f, 0.88f, 0.97f};
+      for (int l = 0; l < 8; l++) {
+        std::memcpy(&uvi[l], &ua[l], 4);
+        std::memcpy(&vvi[l], &va[l], 4);
+        wfi[l] = f2b(wa[l]);
+      }
+      writeDesc(0x900, dva);
+      pulseInvalidate();
+      runModelCase("ASTC volume nearest U/V/W slices", dva, false, false,
+                   kMask, uvi, vvi, false, nullptr, nullptr, false, nullptr,
+                   nullptr, nullptr, nullptr, wfi);
+      Desc dval = dva;
+      dval.filter = 1;
+      writeDesc(0x900, dval);
+      pulseInvalidate();
+      runModelCase("ASTC volume linear U/V/W", dval, false, true, kMask, uvi,
+                   vvi, false, nullptr, nullptr, false, nullptr, nullptr,
+                   nullptr, nullptr, wfi);
+      Desc dvat = dval;
+      dvat.flags |= 2u;  // trilinear mip blend
+      uint32_t lodV[32]{};
+      float la[8] = {0.0f, 0.35f, 0.5f, 1.0f, 1.4f, 1.5f, 2.0f, 0.75f};
+      for (int l = 0; l < 8; l++) lodV[l] = f2b(la[l]);
+      writeDesc(0x900, dvat);
+      pulseInvalidate();
+      runModelCase("ASTC volume TXL trilinear mip depth", dvat, false, true,
+                   kMask, uvi, vvi, true, lodV, nullptr, false, nullptr,
+                   nullptr, nullptr, nullptr, wfi);
+      // sRGB 4x4 volume: filtering/decode path with format 17.
+      Desc dvas = dval;
+      dvas.format = 17;
+      dvas.mipCount = 1;
+      dvas.flags = (1u << 28) | (15u << 23);
+      writeDesc(0x900, dvas);
+      pulseInvalidate();
+      runModelCase("ASTC volume sRGB linear", dvas, false, true, kMask, uvi,
+                   vvi, false, nullptr, nullptr, false, nullptr, nullptr,
+                   nullptr, nullptr, wfi);
+
+      // TLD z-slice fetch + padded 10x7 edge blocks (3x2 blocks per slice).
+      Desc dvt;
+      dvt.base = 0x49000; dvt.width = 10; dvt.height = 7; dvt.pitch = 48;
+      dvt.mipCount = 1; dvt.layerCount = 2; dvt.format = 16;
+      dvt.flags = (1u << 28) | (15u << 23);
+      for (uint32_t z = 0; z < 2; z++) {
+        Level l = levelOf(dvt, 0, 0);
+        for (uint32_t by = 0; by < 2; by++)
+          for (uint32_t bx = 0; bx < 3; bx++) {
+            const uint32_t bi = (z + by + bx) & 3u;
+            putBlock(l.base + z * l.slice, l.pitch, bx, by, 16,
+                     volblk[bi]);
+          }
+      }
+      writeDesc(0x900, dvt);
+      pulseInvalidate();
+      uint32_t tx[32]{}, ty[32]{}, tz[32]{};
+      for (int l = 0; l < 8; l++) {
+        tx[l] = static_cast<uint32_t>((l * 3) % 10);
+        ty[l] = static_cast<uint32_t>((l * 5) % 7);
+        tz[l] = static_cast<uint32_t>(l & 1);
+      }
+      runModelCase("ASTC volume TLD padded edge z slices", dvt, true, false,
+                   kMask, tx, ty, false, nullptr, nullptr, false, nullptr,
+                   nullptr, nullptr, nullptr, tz);
+      float eu[8] = {0.97f, 0.01f, 0.52f, 0.99f,
+                     0.23f, 0.77f, 0.41f, 0.88f};
+      float ev[8] = {0.99f, 0.02f, 0.57f, 0.04f,
+                     0.71f, 0.33f, 0.86f, 0.18f};
+      float ew[8] = {0.93f, 0.07f, 0.51f, 0.34f,
+                     0.68f, 0.19f, 0.82f, 0.44f};
+      for (int l = 0; l < 8; l++) {
+        std::memcpy(&uvi[l], &eu[l], 4);
+        std::memcpy(&vvi[l], &ev[l], 4);
+        wfi[l] = f2b(ew[l]);
+      }
+      Desc dvtl = dvt;
+      dvtl.filter = 1;
+      writeDesc(0x900, dvtl);
+      pulseInvalidate();
+      runModelCase("ASTC volume padded edge linear", dvtl, false, true, kMask,
+                   uvi, vvi, false, nullptr, nullptr, false, nullptr, nullptr,
+                   nullptr, nullptr, wfi);
+
+      // Loud volume ASTC rejection matrix.
+      uint32_t zeroU[32]{}, zeroV[32]{};
+      Desc dneg;
+      dneg.base = 0x4b000; dneg.width = 4; dneg.height = 4;
+      dneg.pitch = 16; dneg.mipCount = 1; dneg.layerCount = 1;
+      dneg.format = 16; dneg.flags = 1u << 28;
+      uint8_t dualblk[16];
+      namedBlk("cem12_dualplane_4x4", dualblk);
+      putBlock(dneg.base, dneg.pitch, 0, 0, 16, dualblk);
+      writeDesc(0x900, dneg);
+      pulseInvalidate();
+      Sample rdual = runTmu(true, 0x900, 0x1, zeroU, zeroV);
+      check(rdual.fault && rdual.code == 1,
+            "ASTC volume dual-plane block faults code 1");
+
+      Desc dneg44 = dneg;
+      dneg44.format = 44;  // non-standard 6x4 footprint
+      uint8_t fpblk[16];
+      namedBlk("cem8_mixed_4x4", fpblk);
+      putBlock(dneg44.base, dneg44.pitch, 0, 0, 16, fpblk);
+      writeDesc(0x900, dneg44);
+      pulseInvalidate();
+      Sample r44 = runTmu(true, 0x900, 0x1, zeroU, zeroV);
+      check(r44.fault && r44.code == 1,
+            "ASTC volume non-standard footprint faults code 1");
+
+      Desc dneg60 = dneg;
+      dneg60.format = 60;  // reserved/3D footprint id
+      writeDesc(0x900, dneg60);
+      pulseInvalidate();
+      Sample r60 = runTmu(true, 0x900, 0x1, zeroU, zeroV);
+      check(r60.fault && r60.code == 1,
+            "ASTC volume reserved 3D footprint id faults code 1");
+
+      Desc dhdr = dneg;
+      dhdr.format = 16;
+      dhdr.flags = (1u << 28) | (1u << 31);
+      putBlock(dhdr.base, dhdr.pitch, 0, 0, 16, volblk[0]);
+      writeDesc(0x900, dhdr);
+      pulseInvalidate();
+      Sample rhdr = runTmu(true, 0x900, 0x1, zeroU, zeroV);
+      check(rhdr.fault && rhdr.code == 1,
+            "ASTC volume HDR profile faults code 1");
+
+      // Fixed random corpus: standard 2D footprints through the volume
+      // contract (single-plane valid blocks decode; dual-plane/illegal blocks
+      // and volume-out-of-subset formats fault code 1).
+      int vrand_bad = 0, vrand_valid = 0, vrand_reject = 0;
+      uint32_t vidx = 0;
+      for (const AstcRandomBlock &rb : kAstcRandomBlocks) {
+        if (rb.fmt < 16 || rb.fmt > 43 || rb.hdr) continue;
+        uint8_t blk[16];
+        hexblk(rb.hex, blk);
+        uint32_t bw = 4, bh = 4;
+        aurora::tex::astc_block_dims(rb.fmt, &bw, &bh);
+        Desc dr;
+        dr.base = 0x4a000 + (vidx & 0x1fu) * 0x40u;
+        dr.width = bw; dr.height = bh; dr.pitch = 16;
+        dr.mipCount = 1; dr.layerCount = 2; dr.format = rb.fmt;
+        dr.flags = (1u << 28) | (15u << 23);
+        putBlock(dr.base, dr.pitch, 0, 0, 16, blk);
+        putBlock(dr.base + 16, dr.pitch, 0, 0, 16, blk);
+        writeDesc(0x900, dr);
+        pulseInvalidate();
+        uint32_t ru[32]{}, rv[32]{}, rz[32]{};
+        for (int l = 0; l < 32; l++) {
+          ru[l] = static_cast<uint32_t>(l) % bw;
+          rv[l] = (static_cast<uint32_t>(l) / bw) % bh;
+          rz[l] = static_cast<uint32_t>(l) & 1u;
+        }
+        aurora::tex::Rgba8 probe{};
+        const bool valid = aurora::tex::decode_astc(
+            rb.fmt, blk, 0, 0, &probe, false, true);
+        Sample got = runTmu(true, 0x900, 0xffffffffu, ru, rv, 200000, false,
+                            nullptr, nullptr, false, nullptr, nullptr,
+                            nullptr, nullptr, rz);
+        if (!valid) {
+          vrand_reject++;
+          if (!got.fault || got.code != 1) {
+            if (vrand_bad < 4)
+              std::printf("FAIL ASTC volume random reject #%u fmt=%u "
+                          "fault=%d code=%u\n",
+                          vidx, rb.fmt, got.fault ? 1 : 0, got.code);
+            vrand_bad++;
+          }
+        } else {
+          vrand_valid++;
+          bool lane_ok = !got.fault;
+          for (int l = 0; l < 32 && lane_ok; l++) {
+            auto want = modelSample(dr, 3, false, ru[l], rv[l], 0, 0, 0, 0,
+                                    0, 0, rz[l], 0, 0, 0);
+            lane_ok = got.r[l] == want[0] && got.g[l] == want[1] &&
+                      got.b[l] == want[2] && got.a[l] == want[3];
+          }
+          if (!lane_ok) {
+            if (vrand_bad < 4)
+              std::printf("FAIL ASTC volume random decode #%u fmt=%u "
+                          "fault=%d code=%u\n",
+                          vidx, rb.fmt, got.fault ? 1 : 0, got.code);
+            vrand_bad++;
+          }
+        }
+        vidx++;
+      }
+      char vname[160];
+      std::snprintf(vname, sizeof vname,
+                    "ASTC volume random corpus %u blocks (%d valid / %d "
+                    "rejected)",
+                    vidx, vrand_valid, vrand_reject);
+      check(vrand_bad == 0, vname);
     }
 
     // 3D shadow compare (R8 volume, nearest + trilinear PCF).

@@ -944,7 +944,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
       8.U -> c3a, 9.U -> c3a, 10.U -> 255.U, 11.U -> 255.U))
     val isAstc = fmt >= 16.U && fmt <= 59.U
     val (ar, ag, ab, aa, abad) =
-      AstcDecode(b16, fmt, localX, localY, texAstcHdr)
+      AstcDecode(b16, fmt, localX, localY, texAstcHdr, texVolume)
     val or = Mux(isAstc, ar, r)
     val og = Mux(isAstc, ag, g)
     val ob = Mux(isAstc, ab, b)
@@ -1349,6 +1349,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
     else Mux(texCompressed,
       ((ceilBlockDim(mipW(i), texBlockW).pad(32) *
         texBlockBytes.pad(32))(31, 0)), mipW(i) * texBpp)
+  })
+  // Byte stride between z-slices within a mip: rowPitch * rows, where
+  // compressed mip rows are ceil(height / blockH).  Used by volume descriptors
+  // (including bounded 2D-slice ASTC volumes) for TLD and mip passes.
+  val mipSliceV = VecInit((0 until 13).map { i =>
+    (mipPitchV(i).pad(64) * mipRowsV(i).pad(64))(63, 0)
   })
   val mipOffAcc = scala.collection.mutable.ArrayBuffer[UInt](0.U(64.W))
   for (i <- 0 until 13) {
@@ -1963,6 +1969,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
             layerCountRaw === 0.U)))
       val integer = format === 2.U || format === 3.U
       val astcFmt = format >= 16.U && format <= 59.U
+      val astcVolumeFmt = astcFmt && format >= 16.U && format <= 43.U
       val compressed = (format >= 4.U && format <= 11.U) || astcFmt
       // G6.6e depth/shadow formats: 12 R8_UNORM, 13 R16_UNORM,
       // 14 D16_UNORM, 15 D32_SFLOAT.
@@ -2041,10 +2048,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (astcHdr && !(astcFmt && !format(0))) ||
         (astcHdr && flags(0)) ||
         (compressed && blockAlign) ||
-        // G6.6l: volume descriptors reject array/cube combinations, BC/ASTC
-        // compression and W address bits outside a volume.  G6.6p supports
-        // bounded volume anisotropy (including compare anisotropy).
-        (volume && (arrayed || cube || compressed)) ||
+        // G6.6l/G6.6r.4: volume descriptors reject array/cube combinations
+        // and W address bits outside a volume; compressed volumes are bounded
+        // to 2D-slice ASTC with standard 2D footprints (format IDs 16..43,
+        // UNORM/sRGB), rejecting BC, non-standard footprints and HDR-profile
+        // volumes loudly.  G6.6p supports bounded volume anisotropy.
+        (volume && (arrayed || cube || astcHdr || (compressed && !astcVolumeFmt))) ||
         (!volume && wrapW =/= 0.U) ||
         // Integer formats support only unfiltered texel fetch (TLD) and
         // nearest coordinate sampling (TEX) with a single mip level: no
@@ -2184,7 +2193,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           curW := texWidth
           curH := texHeight
           curPitch := texRowPitch
-          curSlice := (texRowPitch.pad(64) * texHeight.pad(64))(63, 0)
+          curSlice := mipSliceV(0)
           mipLo := 0.U
           mipHi := 0.U
           mipFrac := 0.U
@@ -2206,7 +2215,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           curW := mipW(selA)
           curH := mipH(selA)
           curPitch := mipPitchV(selA)
-          curSlice := (mipPitchV(selA).pad(64) * mipH(selA).pad(64))(63, 0)
+          curSlice := mipSliceV(selA)
           mipLo := selA
           mipHi := selB
           mipFrac := mipFracUse
@@ -2321,7 +2330,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         curW := mipW(mipHi)
         curH := mipH(mipHi)
         curPitch := mipPitchV(mipHi)
-        curSlice := (mipPitchV(mipHi).pad(64) * mipH(mipHi).pad(64))(63, 0)
+        curSlice := mipSliceV(mipHi)
         setupTaps(mipHi, laneCur, laneUVTaps, laneWTaps, laneEllipse,
           laneCos, laneSin, laneQu, laneQv, laneQw)
         state := sTapAddr

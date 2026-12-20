@@ -1373,6 +1373,20 @@ compressed 3D volumes remain rejected. Unsupported hooks: no new host MMIO
 window, no new perf counter (existing TMU/cache counters count these fetches),
 and default smoke/G3/cache cycle contracts are unchanged.
 
+**G6.6r.4 bounded compressed 3D ASTC volume sampling.** The 48-byte TEX
+descriptor and all memory bounds are unchanged (no new MMIO/perf window,
+default cycle contracts unchanged). A volume descriptor (flag bit 28, base
+depth in `MIP_COUNT` high 16 bits) may now carry a 2D-slice ASTC volume using
+the 14 standard 2D footprints (format IDs 16..43, UNORM/sRGB, 16-byte blocks,
+padded `ceil(w/bw) x ceil(h/bh)` edge grids per slice) with depth 1..256 and
+depth-halving mips. Each mip packs `depth_i` z-slices at
+`slice_size_i = pitch_i * block_rows_i`; sampling/transfer address z slices at
+`mip_base + z*slice_size_i` and keep every block-row/column fetch inside the
+validated descriptor extent. Non-standard volume footprints 44..59, reserved
+IDs 60..63, HDR-profile volumes/HDR blocks, dual-plane volume blocks, BC
+volumes and arrayed/cube volume flags fault/reject descriptor code 1 loudly;
+no BC partial copies are added.
+
 **G6.6r.3 generic four-partition ASTC decode.** The shared exact decoder
 (`AstcDecode.scala`, `astc.py`, `astc_decode.h`) now accepts 1, 2, 3 or 4
 partitions (the 2-bit `Part` field values 0..3) within the specification's

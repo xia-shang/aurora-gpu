@@ -299,7 +299,7 @@ Q16.16 fixed-point contract.
 
 | Piece | Implemented subset |
 |---|---|
-| Image | 2D, linear, `arrayLayers` 1..64 (`maxImageArrayLayers = 64`), mip levels 1..13 (a packed ladder). `VK_FORMAT_R8G8B8A8_UNORM`/`R8G8B8A8_SRGB`; block-compressed `BC1_RGBA_UNORM/SRGB`, `BC2_UNORM/SRGB`, `BC3_UNORM/SRGB`, `BC4_UNORM` and `BC5_UNORM`; **G6.6h** bounded ASTC LDR `ASTC_{4x4,5x4,5x5,6x5,6x6,8x5,8x6,8x8,10x5,10x6,10x8,10x10,12x10,12x12}_{UNORM,SRGB}_BLOCK` (all 14 standard 2D footprints, 16-byte blocks, `ceil(w/bw)*ceil(h/bh)` block grid including padded partial edge blocks, sampled/transfer only; a compressed copy must cover the full mip level with zero offsets and `bufferRowLength=0`; ASTC HDR `*_SFLOAT_BLOCK` and non-standard footprints are rejected loudly); **G6.6g** `R8G8B8A8_UINT`/`R8G8B8A8_SINT` (sampled/transfer only, exactly one mip level). `R8_UINT`/`R8G8_UINT` and the SINT variants are rejected loudly (the RTL format encoding is RGBA8-only). **G6.6j:** 2D arrays (`arrayLayers > 1`) are sampled/transfer-only with 1× samples; colour/depth-attachment, storage, multisample arrays and 3D array images are rejected loudly (the `2D_ARRAY_COMPATIBLE` flag is rejected; cube/cube-array images are covered by G6.6k below, bounded 3D volumes by G6.6l). Each layer holds a complete tightly packed mip ladder at `layer * layer_size`, where `layer_size` is the sum of all mip levels' row pitches × rows (compressed formats use block rows/ceil geometry exactly like layer 0). `vkCmdCopyBufferToImage`/`vkCmdCopyImageToBuffer` accept a layer range (`baseArrayLayer`/`layerCount`) with densely packed layer slices in the buffer, and `vkGetImageSubresourceLayout` reports the layer offset/`arrayPitch = layer_size`. Uploaded per level with `vkCmdCopyBufferToImage`; barriers track the layout. **G6.6k:** `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT` (alone) is accepted on 1× sampled/transfer-only 2D images with `arrayLayers` 6..60 in multiples of 6 (at most 10 cubes; `maxImageDimensionCube = 4096`); the six face layers are ordered +X, -X, +Y, -Y, +Z, -Z and use the same tightly packed layer-major mip ladder (`arrayPitch = layer_size`). Cube/cube-array images reject colour/depth attachment, storage, multisample, numeric-format and combined flags; partial-mip cube views and all other create flags stay rejected loudly. **G6.6l:** `VK_IMAGE_TYPE_3D` images (linear, `arrayLayers=1`, 1×, `extent` width/height 1..4096 and depth 1..256, sampled/transfer-only) support uncompressed `R8G8B8A8_UNORM`/`SRGB`/`UINT`/`SINT` and the scalar shadow formats `R8_UNORM`/`R16_UNORM`/`D16_UNORM`/`D32_SFLOAT`; each mip level stores `depth_i=max(1,depth>>i)` tightly packed z-slices of `pitch_i*rows_i` bytes, with `vkGetImageSubresourceLayout` reporting mip `offset`, `rowPitch`, `depthPitch = slice_size`, `size = slice_size*depth_i` and `arrayPitch = 0`. Transfers accept `imageOffset.z`/`imageExtent.depth` with `baseArrayLayer=0`/`layerCount=1` and dense or `bufferRowLength`/`bufferImageHeight`-padded slices. Compressed BC/ASTC volumes, numeric/other formats, 3D arrays, attachments, storage, MSAA and create flags (cube or `2D_ARRAY_COMPATIBLE`) are rejected loudly |
+| Image | 2D, linear, `arrayLayers` 1..64 (`maxImageArrayLayers = 64`), mip levels 1..13 (a packed ladder). `VK_FORMAT_R8G8B8A8_UNORM`/`R8G8B8A8_SRGB`; block-compressed `BC1_RGBA_UNORM/SRGB`, `BC2_UNORM/SRGB`, `BC3_UNORM/SRGB`, `BC4_UNORM` and `BC5_UNORM`; **G6.6h** bounded ASTC LDR `ASTC_{4x4,5x4,5x5,6x5,6x6,8x5,8x6,8x8,10x5,10x6,10x8,10x10,12x10,12x12}_{UNORM,SRGB}_BLOCK` (all 14 standard 2D footprints, 16-byte blocks, `ceil(w/bw)*ceil(h/bh)` block grid including padded partial edge blocks, sampled/transfer only; a compressed copy must cover the full mip level with zero offsets and `bufferRowLength=0`; ASTC HDR `*_SFLOAT_BLOCK` and non-standard footprints are rejected loudly); **G6.6g** `R8G8B8A8_UINT`/`R8G8B8A8_SINT` (sampled/transfer only, exactly one mip level). `R8_UINT`/`R8G8_UINT` and the SINT variants are rejected loudly (the RTL format encoding is RGBA8-only). **G6.6j:** 2D arrays (`arrayLayers > 1`) are sampled/transfer-only with 1× samples; colour/depth-attachment, storage, multisample arrays and 3D array images are rejected loudly (the `2D_ARRAY_COMPATIBLE` flag is rejected; cube/cube-array images are covered by G6.6k below, bounded 3D volumes by G6.6l). Each layer holds a complete tightly packed mip ladder at `layer * layer_size`, where `layer_size` is the sum of all mip levels' row pitches × rows (compressed formats use block rows/ceil geometry exactly like layer 0). `vkCmdCopyBufferToImage`/`vkCmdCopyImageToBuffer` accept a layer range (`baseArrayLayer`/`layerCount`) with densely packed layer slices in the buffer, and `vkGetImageSubresourceLayout` reports the layer offset/`arrayPitch = layer_size`. Uploaded per level with `vkCmdCopyBufferToImage`; barriers track the layout. **G6.6k:** `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT` (alone) is accepted on 1× sampled/transfer-only 2D images with `arrayLayers` 6..60 in multiples of 6 (at most 10 cubes; `maxImageDimensionCube = 4096`); the six face layers are ordered +X, -X, +Y, -Y, +Z, -Z and use the same tightly packed layer-major mip ladder (`arrayPitch = layer_size`). Cube/cube-array images reject colour/depth attachment, storage, multisample, numeric-format and combined flags; partial-mip cube views and all other create flags stay rejected loudly. **G6.6l/G6.6r.4:** `VK_IMAGE_TYPE_3D` images (linear, `arrayLayers=1`, 1×, `extent` width/height 1..4096 and depth 1..256, sampled/transfer-only) support uncompressed `R8G8B8A8_UNORM`/`SRGB`/`UINT`/`SINT`, the scalar shadow formats `R8_UNORM`/`R16_UNORM`/`D16_UNORM`/`D32_SFLOAT`, and bounded 2D-slice ASTC volumes using the 14 standard 2D ASTC footprints (4x4..12x12 UNORM/sRGB, 16-byte blocks, padded `ceil(w/bw) x ceil(h/bh)` edge blocks per slice); each mip level stores `depth_i=max(1,depth>>i)` tightly packed z-slices of `pitch_i*rows_i` bytes (`rows_i` is the block-row count for ASTC), with `vkGetImageSubresourceLayout` reporting mip `offset`, `rowPitch`, `depthPitch = slice_size`, `size = slice_size*depth_i` and `arrayPitch = 0`. Transfers accept `imageOffset.z`/`imageExtent.depth` with `baseArrayLayer=0`/`layerCount=1`, dense or `bufferRowLength`/`bufferImageHeight`-padded slices, and bounded block-aligned ASTC partial subregions (including per-slice z ranges and padded edge blocks). BC compressed volumes, non-standard ASTC footprints (internal IDs 44..59), reserved footprint IDs 60..63, HDR-profile volumes/HDR `*SFLOAT` formats, numeric/other formats, 3D arrays, attachments, storage, MSAA and create flags (cube or `2D_ARRAY_COMPATIBLE`) are rejected loudly |
 | View | `VK_IMAGE_VIEW_TYPE_2D` (one layer, baseArrayLayer selecting the layer, up to all image mips), `VK_IMAGE_VIEW_TYPE_2D_ARRAY` (`baseArrayLayer`/`layerCount` range inside the image; the full image mip range is required so descriptor layer stride stays exact), and for cube-compatible images `VK_IMAGE_VIEW_TYPE_CUBE` (baseArrayLayer multiple of 6, exactly 6 layers, full mip range) / `VK_IMAGE_VIEW_TYPE_CUBE_ARRAY` (base multiple of 6, layerCount multiple of 6, full mip range); base mip 0, no swizzle. 2D views of cube images select one face. Cube views require the image's `CUBE_COMPATIBLE` flag; partial-mip array/cube views are rejected loudly. **G6.6l** adds `VK_IMAGE_VIEW_TYPE_3D` for `VK_IMAGE_TYPE_3D` images only (`baseArrayLayer=0`, `layerCount=1`, base mip 0); 1D views, 3D views on 2D images, and 2D/2D_ARRAY/CUBE views on 3D images are rejected loudly. A shader `sampler2D` requires a 2D view, `sampler2DArray` a 2D_ARRAY view, `samplerCube[Array]` a CUBE/CUBE_ARRAY view, `sampler3D` a 3D view, and matching arrayed/volume/cube view dimensions fail loudly at dispatch. |
 | Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`, `REPEAT`, `MIRRORED_REPEAT` and `CLAMP_TO_BORDER` on U/V/W (`mipmapMode` nearest/linear, `mipLodBias` in `[-8, 8]` as Q4.4; `maxSamplerLodBias` reports 8). **G6.6f:** implicit sampling computes the LOD from the fragment UV derivatives on the TMU, adds `mipLodBias`, then clamps to `[minLod, maxLod]`; the two clamps are stored as integer mip levels (`round(clamp(x, 0, 15))`, 15 = `VK_LOD_CLAMP_NONE`), a documented bounded quantization. CLAMP_TO_BORDER accepts transparent black, opaque black and opaque white. **G6.6e/G6.6i/G6.6o/G6.6p:** `compareEnable` with every `VkCompareOp` (0 NEVER..7 ALWAYS) and `anisotropyEnable` with `maxAnisotropy` quantized to 1/2/4/8 (`maxSamplerAnisotropy` reports 8). Anisotropy is a bounded rotated elliptical filter with an explicit budget of at most 8 sub-samples (32 raw bilinear fetches per mip). For `TEX.GRAD` (`OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod`) the TMU forms the signed 2×2 derivative covariance in Q16.16 (derivative components scaled by descriptor width/height, saturated to ±0x7fffffff), selects the major eigenvector as the tap axis, chooses the mip LOD from the minor footprint length (`isqrt(lambdaMin<<16)`, biased/clamped through the implicit-LOD path), and selects 1/2/4/8 taps from squared-eigenvalue tiers `lambdaMax >= 4/16/64*lambdaMin` capped by `maxAnisotropy` (zero minor length uses the maximum). Ellipse taps sit one texel apart across N texels and rotate by `(cos,sin)` Q16.16 (fallback +U when the eigenvector is degenerate); each tap is nearest or 16-bit-weighted bilinear, with seamless cross-face cube taps and 2D array/cube/cube-array support. Explicit `TEX`/`TXL` have no derivative source and retain the fixed U axis with the historical sub-texel offsets extended to odd sixteenths for 8 taps. Non-anisotropic `TEX.GRAD` keeps the original L-infinity LOD and single-tap contract. **G6.6p:** for volume/3D descriptors `TEX.GRAD` reads the optional `rc` register pair as signed raw `(ddx_w, ddy_w)`, scales them by depth, derives the W footprint `wLen = max(|ddx_w*depth|, |ddy_w*depth|)`, selects 1/2/4/8 W taps by the `wLen`/in-plane-minor length ratio (zero minor uses the sampler maximum, zero `wLen` keeps one W slice), and caps the total sub-samples `uvTaps*wTaps` at 4 for linear filtering (each 3D sample is 8 raw fetches, so at most 32 raw taps) or 8 for nearest filtering; W taps use centred `(2*s+1-N)*32768` Q16.16 offsets and the implicit-LOD minor length is `min(uvMinor,wLen)` when `wLen!=0`, else `uvMinor`. Fixed-axis `TEX`/`TXL` volumes use `min(maxAnisotropy,budget)` UV taps with one W slice. Compare+anisotropy is supported for depth formats on 2D, 2D-array, cube/cube-array (`TEX`, `TEX.GRAD`, `TEX.CUBE`) and volumes: each tap is a nearest or 2x2 compare/PCF lookup and the 0/255 results are averaged by the same exact equal-tap weights, separate from colour filtering. Unnormalized coordinates, `maxAnisotropy` above 8, anisotropy on integer/BC/ASTC formats and anisotropy with TLD remain rejected loudly, as are compare on colour, depth without compare, compare with TLD/TXL and legacy `TEX.GRAD` cube compare without `rc`. **G6.6g:** integer sampled images require `VK_FILTER_NEAREST`, nearest `mipmapMode`, one mip level, an integer border colour (`VK_BORDER_COLOR_INT_*`), and no compare/anisotropy; linear filtering, linear mipmapMode, float border colours, compare and anisotropy are rejected loudly at submit |
 | Descriptor | `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` (shader `sampler2D`/`sampler2DShadow`/`usampler2D`/`isampler2D`/`sampler2DArray`/`sampler2DArrayShadow`/`usampler2DArray`/`isampler2DArray`, G6.6k `samplerCube`/`usamplerCube`/`isamplerCube`/`samplerCubeArray`/`usamplerCubeArray`/`isamplerCubeArray`, and G6.6l `sampler3D`/`usampler3D`/`isampler3D`) and `SAMPLED_IMAGE`; `SAMPLER` is accepted but separate `texture2D`+`sampler` `OpSampledImage` lowering is rejected. The compiler records the SPIR-V sampled type, arrayed, Cube and 3D-volume dimension; the ICD requires `usampler2D[Array]`/`usamplerCube[Array]`/`usampler3D`↔`R8G8B8A8_UINT`, `isampler2D[Array]`/`isamplerCube[Array]`/`isampler3D`↔`R8G8B8A8_SINT`, float↔non-integer formats, and a matching view type (2D vs 2D_ARRAY vs 3D, CUBE vs CUBE_ARRAY, cube vs non-cube vs volume) exactly for the shader dimension. Volume descriptors accept sampler anisotropy (G6.6p) and the W address mode comes from `VkSamplerCreateInfo::addressModeW` |
@@ -453,9 +453,11 @@ otherwise; out-of-range normalized W is wrapped/clamped/bordered by the W
 address mode. `TEX.GRAD` uses the U/V derivative contract plus optional W
 derivatives in the `rc` register pair (G6.6p; zero W gradients when absent)
 and its bounded UV/W anisotropy budget; mip selection still halves depth.
-Compressed BC/ASTC volumes, arrayed/cube volume flags, depth formats without
-compare, and unsupported anisotropy combinations (integer/BC/ASTC/TLD,
-compare on colour, compare with TLD/TXL) fault descriptor code 1;
+Compressed BC volumes, non-standard ASTC volume footprints (internal format
+IDs 44..59), reserved footprint IDs 60..63, HDR-profile volumes, arrayed/cube
+volume flags, depth formats without compare, and unsupported anisotropy
+combinations (integer/BC/ASTC/TLD, compare on colour, compare with TLD/TXL)
+fault descriptor code 1;
 out-of-range/NaN/inf W is never a random slice (it follows the address mode,
 and border handles NaN/inf as outside). 3D shadow compare (`R8/R16/D16/D32`
 with compare flag) uses the same per-tap compare, nearest or trilinear PCF
@@ -489,15 +491,16 @@ four nibbles expanded as `a*17`; BC4 returns R only and BC5 R/G. Filtering
 operates on the decoded RGBA8 values, and sRGB BC formats decode the filtered
 8-bit result exactly like the RGBA8 sRGB path.
 
-**Bounded ASTC decode (G6.6h/r/r.2).** The exact integer contract is shared by
-the RTL TMU (`AstcDecode.scala`), the Python emulator (`sw/aurora_asm/astc.py`)
-and the RefBackend (`sw/vulkan/src/backend/astc_decode.h`). Supported descriptor
-format words are all 14 standard 2D footprints 4x4, 5x4, 5x5, 6x5, 6x6, 8x5,
-8x6, 8x8, 10x5, 10x6, 10x8, 10x10, 12x10 and 12x12 (16..43) plus the eight
-bounded non-standard 2D footprints 6x4, 4x6, 7x5, 8x7, 9x8, 9x9, 11x9 and
-11x11 (descriptor IDs 44..59; 60..63 reserved and rejected; the Vulkan ICD
-format enum still exposes only the 14 standard `VkFormat` tokens), UNORM and
-sRGB (16-byte blocks;
+**Bounded ASTC decode (G6.6h/r/r.2/r.4).** The exact integer contract is shared
+by the RTL TMU (`AstcDecode.scala`), the Python emulator
+(`sw/aurora_asm/astc.py`) and the RefBackend
+(`sw/vulkan/src/backend/astc_decode.h`). Supported descriptor format words are
+all 14 standard 2D footprints 4x4, 5x4, 5x5, 6x5, 6x6, 8x5, 8x6, 8x8, 10x5,
+10x6, 10x8, 10x10, 12x10 and 12x12 (16..43) plus the eight bounded
+non-standard 2D footprints 6x4, 4x6, 7x5, 8x7, 9x8, 9x9, 11x9 and 11x11
+(descriptor IDs 44..59; 60..63 reserved and rejected; the Vulkan ICD format
+enum still exposes only the 14 standard `VkFormat` tokens), UNORM and sRGB
+(16-byte blocks;
 block address row `y/bh`, column `x/bw`, texel inside block `(x%bw, y%bh)`;
 the 16-byte block is extracted from the resident 64-byte cache line without a
 second fetch). Partial-footprint edge images use the padded
@@ -542,8 +545,16 @@ partial 2D/array subregions (offset multiple of the footprint, extent multiple
 of the footprint or ending at the mip edge, optional block-aligned
 `bufferRowLength`/`bufferImageHeight`, padded edge blocks, and block-aligned
 image-to-image subrects) while BC copies remain full-mip only; misaligned
-offsets/extents, block-unaligned strides/buffer offsets, overlaps, out-of-range
-regions and compressed 3D volumes are rejected loudly.
+offsets/extents, block-unaligned strides/buffer offsets, overlaps and
+out-of-range regions are rejected loudly. The shared decoder's opt-in
+`volume` contract accepts only standard 2D footprints 16..43 (UNORM/sRGB) and
+rejects non-standard footprints (44..59), reserved IDs (60..63), HDR-profile/
+HDR blocks and dual-plane blocks loudly; 2D-slice ASTC volumes address each z
+slice at `slice_base = mip_base + z * pitch * block_rows`, use the same
+block-local `(x%bw, y%bh)` decode and padded edge blocks, and support
+depth-halving mips, nearest/linear/trilinear U/V/W filtering, TLD z fetches and
+bounded block-aligned z-slice transfers. The per-texel decode is identical to
+the 2D slice contract; there are no 3D ASTC block footprints.
 
 Limits are deliberate and documented rather than silent: **G6.6r** explicit
 `textureLod` lowers nonzero/dynamic float Lod to `TXL` (compare+TXL is
@@ -561,8 +572,9 @@ layers in multiples of 6) and bounded 3D volumes (`VK_IMAGE_TYPE_3D`,
 depth 1..256, `arrayLayers=1`) are implemented for the sampled formats above
 (RGBA8 UNORM/SRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR all 14 standard 2D
 footprints plus bounded partial ASTC copies, R8/R16/D16/D32 shadow; volumes
-accept the uncompressed RGBA8/UINT/SINT and shadow formats and reject
-BC/ASTC/numeric loudly) with sampled/transfer usage
+accept the uncompressed RGBA8/UINT/SINT and shadow formats plus bounded
+2D-slice standard-footprint ASTC and reject BC/non-standard/HDR ASTC/numeric
+loudly) with sampled/transfer usage
 only, no array/volume attachments or storage images, and no partial-mip
 2D_ARRAY/CUBE/CUBE_ARRAY views. Cube filtering is seamless across face edges within one cube (G6.6n; square
 faces, non-square descriptors fault code 1; cube-array taps stay on the same
@@ -572,9 +584,9 @@ derivative contract; volume `TEX.GRAD` likewise uses only U/V derivatives
 and supports the bounded W-gradient/anisotropy contract; G6.6r.3 decodes
 generic four-partition ASTC through the shared RGBA8 contract (dual-plane
 four-partition and >18-endpoint-integer blocks remain loud faults), while
-Vulkan ASTC HDR `*_SFLOAT_BLOCK`/RGBA16F float surfaces, compressed ASTC/BC
-3D volumes and unexposed non-standard footprint IDs 60..63 remain out of
-scope. There are no separate samplers, and no
+Vulkan ASTC HDR `*_SFLOAT_BLOCK`/RGBA16F float surfaces, 3D ASTC block
+footprints, BC 3D volumes, BC partial copies and unexposed non-standard
+footprint IDs 60..63 remain out of scope. There are no separate samplers, and no
 integer formats beyond RGBA8 UINT/SINT (nearest-only, one mip; R8/RG8 integer
 formats are rejected loudly).
 sRGB decode is applied to the filtered 8-bit result (including alpha), so

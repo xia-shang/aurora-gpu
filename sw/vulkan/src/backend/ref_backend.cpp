@@ -1688,8 +1688,23 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                          "TEX volume descriptors cannot be arrayed or cube");
         }
         if (compressed) {
-            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                         "TEX 3D compressed formats are not supported");
+            if (!astc_fmt) {
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX 3D BC compressed formats are not supported "
+                             "(only bounded 2D-slice ASTC volumes)");
+            }
+            if (!tex::is_astc_volume_format(format)) {
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX ASTC volume footprint " +
+                                 std::to_string(format) +
+                                 " is not a standard 2D footprint "
+                                 "(16..43 UNORM/sRGB)");
+            }
+            if (astc_hdr_profile) {
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX ASTC HDR profile is not supported for "
+                             "volumes");
+            }
         }
         if (layer_count_raw < 1 ||
             layer_count_raw > abi::TEXTURE_MAX_DEPTH) {
@@ -1809,25 +1824,32 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return compressed ? ((lw + block_w - 1) / block_w) * block_bytes
                           : lw * bpp;
     };
+    auto level_rows = [&](uint32_t l) -> uint32_t {
+        const uint32_t lh = level_height(l);
+        return compressed ? (lh + block_h - 1) / block_h : lh;
+    };
+    auto level_slice_bytes = [&](uint32_t l) -> uint64_t {
+        return static_cast<uint64_t>(level_pitch(l)) * level_rows(l);
+    };
     auto volume_mip_offset = [&](uint32_t l) -> uint64_t {
         uint64_t off = 0;
         for (uint32_t i = 0; i < l; ++i)
-            off += static_cast<uint64_t>(level_pitch(i)) *
-                   level_height(i) * level_depth(i);
+            off += level_slice_bytes(i) * level_depth(i);
         return off;
+    };
+    auto packed_mip_offset = [&](uint32_t l) -> uint64_t {
+        if (volume) return volume_mip_offset(l);
+        if (compressed) {
+            return abi::texture_mip_offset_compressed(
+                width, height, row_pitch, block_w, block_h, block_bytes, l);
+        }
+        return abi::texture_mip_offset(width, height, row_pitch, l);
     };
     // Array layout: each layer holds a complete mip ladder at
     // base + layer * layerStride (mipStride*mips for a strided ladder or the
     // packed total of all levels for mipStride == 0).  Volume mip levels pack
-    // depth_i z-slices each.
-    const uint64_t packed_layer_bytes =
-        volume
-            ? volume_mip_offset(mips)
-            : (compressed
-                   ? abi::texture_mip_offset_compressed(
-                         width, height, row_pitch, block_w, block_h,
-                         block_bytes, mips)
-                   : abi::texture_mip_offset(width, height, row_pitch, mips));
+    // depth_i z-slices each (slice = pitch_i * block rows_i).
+    const uint64_t packed_layer_bytes = packed_mip_offset(mips);
     const uint64_t layer_stride =
         mip_stride != 0 ? static_cast<uint64_t>(mip_stride) * mips
                         : packed_layer_bytes;
@@ -1835,14 +1857,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint64_t off =
             mip_stride != 0
                 ? static_cast<uint64_t>(l) * mip_stride
-                : (volume
-                       ? volume_mip_offset(l)
-                       : (compressed
-                              ? abi::texture_mip_offset_compressed(
-                                    width, height, row_pitch, block_w, block_h,
-                                    block_bytes, l)
-                              : abi::texture_mip_offset(width, height, row_pitch,
-                                                        l)));
+                : packed_mip_offset(l);
         return base + static_cast<uint64_t>(layer) * layer_stride + off;
     };
 
@@ -1868,9 +1883,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                           uint32_t lane, uint32_t layer, uint8_t* out,
                           uint32_t z = 0) {
         const uint64_t zoff =
-            volume ? static_cast<uint64_t>(z) * level_pitch(level) *
-                         level_height(level)
-                   : 0;
+            volume ? static_cast<uint64_t>(z) * level_slice_bytes(level) : 0;
         const uint64_t addr =
             level_base(level, layer) + zoff +
             (compressed
@@ -1889,8 +1902,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             tex::Rgba8 c{};
             if (astc_fmt) {
                 if (!tex::decode_astc(format, block, x % block_w,
-                                      y % block_h, &c,
-                                      astc_hdr_profile)) {
+                                      y % block_h, &c, astc_hdr_profile,
+                                      volume)) {
                     fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
                           "TEX ASTC block at mip " +
                               std::to_string(level) + " (" +
@@ -1922,9 +1935,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         uint32_t lane, uint32_t layer, uint32_t* out,
                         uint32_t z = 0) -> bool {
         const uint64_t zoff =
-            volume ? static_cast<uint64_t>(z) * level_pitch(level) *
-                         level_height(level)
-                   : 0;
+            volume ? static_cast<uint64_t>(z) * level_slice_bytes(level) : 0;
         const uint64_t addr = level_base(level, layer) + zoff +
                               static_cast<uint64_t>(y) * level_pitch(level) +
                               static_cast<uint64_t>(x) * bpp;
