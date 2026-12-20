@@ -246,20 +246,27 @@ Result on the measured revision:
 |---|---|---|---|---|
 | `L2` | 275 | 1 | — | match |
 | `GpuMcu` | 240 | 1 | — | match |
-| `CP` (`CommandProcessor`) | 418 | 1 | — | match |
-
-| `ROP` | 125 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 437 | 1 | — | match |
+| `ROP` | 134 | 1 | — | match |
 | `CU` (`ComputeUnit`, fast) | 238 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`, pre-G3.5d) | 169 | 2 | — | pass |
 
 The `ROP` count includes the two G6.5h `RopConfig` inputs
 (`alphaToCoverage`/`alphaToOne`), the G6.5j `wideMode` config input, the
 continuation `wideGroup` config input, the eight `wide*` pair evidence
-outputs and six `wide2*` quad evidence outputs, and the A4a/A1e `memFault`
+outputs and six `wide2*` quad evidence outputs, the G6.5j.3 `wide3Mode` config
+input and eight `wide3*` early-Z evidence outputs, and the A4a/A1e `memFault`
 translation-fault input. The opt-in wide profile elaborates the same block
 ABI in its own `build/rtl-rop-wide*`/`build/rtl-blocks-rop-wide*` directories
 (`AURORA_ROP_WIDE=1 scripts/build_sim.sh`); the default block stays
-`ropWide=false`. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
+`ropWide=false`. The G6.5j.3 fresh default build (`JOBS=2 scripts/build_sim.sh`,
+wall 6,445 s including shared-lock wait) measured `[abi] L2 275 / GpuMcu 240 /
+CP 437 / ROP 134 / CU 238 ports, all OK`; blocks `L2 8.885 s / GpuMcu 2.254 s /
+CP 2.508 s / ROP 22.306 s / CU 282.182 s` (sbt 320 s, top 11 s), Verilator
+627.281 s (elab 10.324 / cvt 34.353 / bld 560.008; 73 modules, 271.590 MB
+sources -> 236.929 MB in 328 C++ files, 2,499.398 MB alloc). The standalone
+opt-in ROP elaboration used the same block ABI (ROP 134) and separate
+`build/rtl-rop-wide/rtl/ROP.sv`. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
 block's `AuroraMemPort` request/response and the new `SECTOR_*` read-only stats
 
 

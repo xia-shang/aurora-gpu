@@ -1681,6 +1681,18 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_WIDE2_HAZARD_QUADS": "ROP_WIDE2_HAZARD_QUADS",
             "REG_ROP_WIDE2_COLLISIONS": "ROP_WIDE2_COLLISIONS",
             "REG_ROP_WIDE2_END": "ROP_WIDE2_END",
+            "REG_ROP_WIDE3_BASE": "ROP_WIDE3_BASE",
+            "REG_ROP_WIDE3_CFG": "ROP_WIDE3_CFG",
+            "REG_ROP_WIDE3_CTL": "ROP_WIDE3_CTL",
+            "REG_ROP_WIDE3_JOBS": "ROP_WIDE3_JOBS",
+            "REG_ROP_WIDE3_FAST_JOBS": "ROP_WIDE3_FAST_JOBS",
+            "REG_ROP_WIDE3_GROUPS": "ROP_WIDE3_GROUPS",
+            "REG_ROP_WIDE3_FAST_FRAGS": "ROP_WIDE3_FAST_FRAGS",
+            "REG_ROP_WIDE3_PASSED_FRAGS": "ROP_WIDE3_PASSED_FRAGS",
+            "REG_ROP_WIDE3_FALLBACK_FRAGS": "ROP_WIDE3_FALLBACK_FRAGS",
+            "REG_ROP_WIDE3_HAZARD_GROUPS": "ROP_WIDE3_HAZARD_GROUPS",
+            "REG_ROP_WIDE3_COLLISIONS": "ROP_WIDE3_COLLISIONS",
+            "REG_ROP_WIDE3_END": "ROP_WIDE3_END",
             "REG_DMA_BASE": "DMA_BASE",
             "REG_DMA_CAP": "DMA_CAP",
             "REG_DMA_CTL": "DMA_CTL",
@@ -1988,6 +2000,34 @@ class TestHostMmioWindows(unittest.TestCase):
                 continue
             self.assertNotIn(addr, win, f"{name} overlaps the SCALAR window")
 
+
+    def test_rop_wide3_window_disjoint(self):
+        # G6.5j.3 bounded wide early-Z pairing window in the assigned free
+        # reservation 0x2660..0x26bf (11 32-bit registers, end 0x2688).
+        win = set(self.window("ROP_WIDE3_BASE", "ROP_WIDE3_END"))
+        self.assertEqual(len(win), 0x28)
+        self.assertEqual(self.regs["ROP_WIDE3_BASE"], 0x2660)
+        self.assertEqual(self.regs["ROP_WIDE3_CFG"], 0x2660)
+        self.assertEqual(self.regs["ROP_WIDE3_CTL"], 0x2664)
+        self.assertEqual(self.regs["ROP_WIDE3_JOBS"], 0x2668)
+        self.assertEqual(self.regs["ROP_WIDE3_FAST_JOBS"], 0x266c)
+        self.assertEqual(self.regs["ROP_WIDE3_GROUPS"], 0x2670)
+        self.assertEqual(self.regs["ROP_WIDE3_FAST_FRAGS"], 0x2674)
+        self.assertEqual(self.regs["ROP_WIDE3_PASSED_FRAGS"], 0x2678)
+        self.assertEqual(self.regs["ROP_WIDE3_FALLBACK_FRAGS"], 0x267c)
+        self.assertEqual(self.regs["ROP_WIDE3_HAZARD_GROUPS"], 0x2680)
+        self.assertEqual(self.regs["ROP_WIDE3_COLLISIONS"], 0x2684)
+        self.assertEqual(self.regs["ROP_WIDE3_END"], 0x2688)
+        self.assertTrue(all(0x2660 <= a < 0x26c0 for a in win))
+        for name, addr in self.regs.items():
+            if name.startswith("ROP_WIDE3_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win,
+                             f"{name} overlaps ROP_WIDE3 window")
+        self.assertFalse(win & set(self.window("ROP_WIDE_BASE",
+                                               "ROP_WIDE_END")))
+        self.assertFalse(win & set(self.window("ROP_WIDE2_BASE",
+                                               "ROP_WIDE2_END")))
 
     def test_l2x_window_disjoint(self):
         # G4.2g.2 opt-in 128 B L2 / compressed backing / per-request sideband

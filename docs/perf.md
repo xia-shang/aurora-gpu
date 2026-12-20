@@ -77,7 +77,8 @@ All performance counters live in the `0x0200..0x12ff`, `0x1300..0x1348`,
 counters), `0x1d00..0x1d27` (A3b scheduler/bank counters),
 
 `0x1d40..0x1d7c` (G3.5d sector-fill evidence) and
-`0x1ed8..0x1efc` (G6.5j wide ROP evidence), `0x20a0..0x20d4` (G3.2/G3.1b banked-RF/operand-collector evidence) and `0x2480..0x24dc` (A3.2 opt-in scalar/uniform datapath and export-bus evidence; zero when the profile is not built) MMIO windows,
+`0x1ed8..0x1efc` (G6.5j wide ROP evidence), `0x20e0..0x20fc` (G6.5j continuation quad evidence),
+`0x2660..0x2684` (G6.5j.3 wide early-Z pairing evidence), `0x20a0..0x20d4` (G3.2/G3.1b banked-RF/operand-collector evidence) and `0x2480..0x24dc` (A3.2 opt-in scalar/uniform datapath and export-bus evidence; zero when the profile is not built) MMIO windows,
 are cleared by `PERF_CTL.clear` (the scalar window also has its own CTL clear bit), and
 are free-running between clears. A script that runs several kernels can
 therefore be sampled once at the end (all counters aggregate) while the trace
@@ -670,8 +671,9 @@ and no reads, instead of `P` fragment iterations. In the directed
 846 cycles and 169 line writes, i.e. 1.42 target-pixels/cycle including all
 three attachments; the per-fragment path costs 8–10 cycles/pixel. The
 default fragment-path throughput is still one pixel per iteration; G6.5j adds
-an opt-in bounded dual-lane profile for normal 1× fragments (§3.19), while
-full 4–8 px/cycle throughput and wide MSAA pairing remain open. With
+an opt-in bounded dual-lane/quad profile for normal 1× fragments (§3.19) and
+G6.5j.3 adds opt-in 2/4-lane pairing for 1× non-Hi-Z early-Z groups, while
+Hi-Z/MSAA pairing and full 4–8 px/cycle throughput remain open. With
 `ROP_SAMPLES = 4` or `8` the depth
 array is N × 4 bytes/pixel (N interleaved u32 samples) and each colour target
 stores N samples in its own format: 4 bytes/sample for RGBA8/RGB10A2/sRGB8,
@@ -1447,6 +1449,42 @@ resolve and all 83/83 standalone jobs byte-exact.
 The full-system opt-in simulator row remains skip-77 until that separate build
 is produced; see [docs/06-verification.md](06-verification.md) §9 and
 [docs/vulkan-rtl-backend.md](vulkan-rtl-backend.md) §5.9.
+
+The G6.5j.3 continuation adds the disjoint 11-register wide early-Z pairing
+window inside the reserved free range `0x2660..0x2688` (within
+`0x2660..0x26bf`). `ROP_WIDE3_CFG` reads `{max_frags_per_group=4, version=1,
+max_lanes=4|1, build_supported}` (matching `ROP_WIDE2_CFG` geometry);
+`ROP_WIDE3_CTL` bits `[1:0]` select `0` serial fallback (reset default), `1`
+two-lane pair, `2` four-lane quad; `3` is reserved and faults 3 while
+`ROP_WIDE_CTL` mode 1 is selected (ignored in mode 0). Under wide mode 1 the
+eight per-job counters reset at each `ROP_START` and read zero for wide3 mode
+0: `ROP_WIDE3_JOBS` (wide early-Z selected), `ROP_WIDE3_FAST_JOBS` (at least
+one wide early-Z group tested), `ROP_WIDE3_GROUPS`, `ROP_WIDE3_FAST_FRAGS`,
+`ROP_WIDE3_PASSED_FRAGS` (survivors in wide groups), `ROP_WIDE3_FALLBACK_FRAGS`
+(fragments completed by the serial path while wide3 is selected, including
+1-lane tails and ineligible Hi-Z/MSAA/clear/normal jobs),
+`ROP_WIDE3_HAZARD_GROUPS` (groups sharing a pixel, depth line or separate
+stencil line) and `ROP_WIDE3_COLLISIONS` (groups with a same-pixel lane pair).
+Eligibility is bounded to 1× non-Hi-Z early-Z jobs: 2/4 consecutive 64-byte
+records are loaded into lane registers, each unique depth/optional-stencil line
+is read once per group, all lanes' invariant depth/stencil/bounds/bias test is
+evaluated in one cycle against the same attachment state (test-only, no
+attachment writes), and surviving records are compacted in exact stream order
+into `fragBase` with the untouched full 64-byte record bytes. Out-of-range
+groups fall back to the serial path at the same index; Hi-Z, 4×/8× MSAA,
+clear, resolve and non-early-Z jobs remain on the exact serial path. The
+default build and mode 0 read zero counters and keep every cycle contract; the
+opt-in standalone bench compares directed and seeded-random early-Z groups
+byte-exactly against the independent model, including D24/D24S8/D32 invariant
+stencil, all eight depth compares, bounds/bias and same-pixel/same-line
+hazards: **277/277 jobs** (directed pair/quad + 80 seeded-random early-Z
+trials, 0 failures) with measured directed cycles independent 65→64 (pair
+1.02x)/59 (quad 1.10x), same-line 125→106 (1.18x)/88 (1.42x), collision
+57→48 (1.19x)/39 (1.46x), D24S8 65→47 (1.38x), D32 81→51 (1.59x),
+bounds/bias 57→48 (1.19x)/39 (1.46x), 5/7-record tails 80→78 (1.03x)/
+73 (1.10x) and 110→103 (1.07x), with Hi-Z 171, MSAA-early-Z 51 and clear 81
+fallback cycles unchanged; see [docs/06-verification.md](06-verification.md)
+§9 and [docs/03-memory-model.md](03-memory-model.md) §4.
 ### 3.20 G3.2/G3.1b banked register file / operand collector window (`0x20a0..0x20d4`)
 
 These registers live in the free gap between `SECTOR_END` (`0x2080`) and

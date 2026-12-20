@@ -16,7 +16,12 @@ colour/depth/stencil/resolve/query memory against the model, checks the
 selector/group modes 2/3 with fault 3, and asserts the measured cycle
 improvement for paired and quad 1x jobs (including same-pixel/same-line
 collisions, mixed hazards, odd tails, out-of-range fallback and all colour
-formats).
+formats). The G6.5j.3 continuation adds a seeded-random differential and
+directed matrix for the bounded 2/4-lane wide early-Z pairing path
+(`ROP_WIDE3_*`: invariant depth/stencil/bounds/bias tests, exact survivor
+compaction, countOut, collision/line hazards, tails, out-of-range and
+Hi-Z/MSAA/clear fallback, reserved mode-3 rejection), checking its 8 counter
+words alongside the untouched pair/quad windows.
 
 ```sh
 python3 tests/rop/run_rop.py --random 100
@@ -28,5 +33,6 @@ host-window differential is `tests/graphics/run_rop_wide.py`
 (`rop_wide_raw_rtl`, skips 77 when
 `build/obj_dir_rop_wide/aurora_sim` is absent; build it with
 `AURORA_ROP_WIDE=1 JOBS=2 scripts/build_sim.sh`). It checks the
-`ROP_WIDE_*`/`ROP_WIDE2_*` windows, mode/group readback, quad counters,
-negative selector/group faults and byte-exact memory against the model.
+`ROP_WIDE_*`/`ROP_WIDE2_*`/`ROP_WIDE3_*` windows, mode/group/wide3 readback,
+quad/early-Z counters, negative selector/group/wide3 faults and byte-exact
+memory against the model.

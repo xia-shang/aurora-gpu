@@ -81,15 +81,25 @@ class TestRopWideConfig(unittest.TestCase):
                      "ROP_WIDE2_FAST_JOBS", "ROP_WIDE2_QUADS",
                      "ROP_WIDE2_FAST_FRAGS", "ROP_WIDE2_FALLBACK_FRAGS",
                      "ROP_WIDE2_HAZARD_QUADS", "ROP_WIDE2_COLLISIONS",
-                     "ROP_WIDE2_END"):
+                     "ROP_WIDE2_END", "ROP_WIDE3_BASE", "ROP_WIDE3_CFG",
+                     "ROP_WIDE3_CTL", "ROP_WIDE3_JOBS",
+                     "ROP_WIDE3_FAST_JOBS", "ROP_WIDE3_GROUPS",
+                     "ROP_WIDE3_FAST_FRAGS", "ROP_WIDE3_PASSED_FRAGS",
+                     "ROP_WIDE3_FALLBACK_FRAGS", "ROP_WIDE3_HAZARD_GROUPS",
+                     "ROP_WIDE3_COLLISIONS", "ROP_WIDE3_END"):
             self.assertIn(f"val {name} = 0x", host, name)
         rop = (ROOT / "hw/src/main/scala/aurora/ROP.scala").read_text()
         self.assertIn("val wideGroup = UInt(2.W)", rop)
+        self.assertIn("val wide3Mode = UInt(2.W)", rop)
         self.assertIn("sQFragReq", rop)
+        self.assertIn("sEFragReq", rop)
         block = (ROOT / "hw/src/main/scala/aurora/BlockIO.scala").read_text()
         for name in ("wide2FastJobs", "wide2Quads", "wide2FastFrags",
                      "wide2FallbackFrags", "wide2HazardQuads",
-                     "wide2Collisions"):
+                     "wide2Collisions", "wide3Jobs", "wide3FastJobs",
+                     "wide3Groups", "wide3FastFrags", "wide3PassedFrags",
+                     "wide3FallbackFrags", "wide3HazardGroups",
+                     "wide3Collisions"):
             self.assertIn(f"val {name} = Output", block, name)
 
     def test_reserved_wide_modes_fault_without_writes(self):
@@ -121,6 +131,35 @@ class TestRopWideConfig(unittest.TestCase):
             self.assertEqual(res.fault, FAULT_UNSUPPORTED)
             self.assertEqual(bytes(mem), before)
 
+    def test_reserved_wide3_modes_fault_without_writes(self):
+        mem = config_mem()
+        write_fragments(mem, 0x0000, [
+            Fragment(0, 0, color=rgba(1, 2, 3, 4)),
+        ])
+        before = bytes(mem)
+        cfg = RopConfig(frag_base=0, color_base=0x1000, depth_base=0x2000,
+                        frag_count=1, width=8, height=4,
+                        color_format=COLOR_RGBA8, wide_mode=1,
+                        wide3_mode=3)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.fault, FAULT_UNSUPPORTED)
+        self.assertEqual(bytes(mem), before)
+
+    def test_mode0_ignores_wide3_selector(self):
+        mem0 = config_mem()
+        mem1 = config_mem()
+        frags = [Fragment(x, 0, depth=0x100 + x, color=rgba(x * 20, 40, 80, 0x80))
+                 for x in range(4)]
+        write_fragments(mem0, 0, frags)
+        write_fragments(mem1, 0, frags)
+        base = dict(frag_base=0, color_base=0x1000, depth_base=0x2000,
+                    frag_count=4, width=8, height=4, early_z=True,
+                    depth_enable=True, depth_func=DEPTH_LESS, count_out=0x3F00)
+        r0 = run_rop(mem0, RopConfig(wide_mode=0, wide3_mode=0, **base))
+        r1 = run_rop(mem1, RopConfig(wide_mode=0, wide3_mode=3, **base))
+        self.assertEqual(copy_result(r1), copy_result(r0))
+        self.assertEqual(bytes(mem1), bytes(mem0))
+
     def test_mode0_ignores_wide_group_selector(self):
         mem0 = config_mem()
         mem1 = config_mem()
@@ -137,7 +176,7 @@ class TestRopWideConfig(unittest.TestCase):
 
 
 class TestRopWideModel(unittest.TestCase):
-    def run_pair(self, fragments, wide_group=0, **kw):
+    def run_pair(self, fragments, wide_group=0, wide3_mode=0, **kw):
         base = dict(frag_base=0x0000, color_base=0x1000, depth_base=0x2000,
                     frag_count=len(fragments), width=8, height=4)
         base.update(kw)
@@ -154,8 +193,9 @@ class TestRopWideModel(unittest.TestCase):
         mem1[:] = mem0
         write_fragments(mem0, base["frag_base"], fragments)
         write_fragments(mem1, base["frag_base"], fragments)
-        cfg0 = RopConfig(wide_mode=0, wide_group=0, **base)
-        cfg1 = RopConfig(wide_mode=1, wide_group=wide_group, **base)
+        cfg0 = RopConfig(wide_mode=0, wide_group=0, wide3_mode=0, **base)
+        cfg1 = RopConfig(wide_mode=1, wide_group=wide_group,
+                         wide3_mode=wide3_mode, **base)
         res0 = run_rop(mem0, cfg0)
         res1 = run_rop(mem1, cfg1)
         self.assertEqual(copy_result(res1), copy_result(res0))
@@ -272,6 +312,59 @@ class TestRopWideModel(unittest.TestCase):
                                         sample_depths=(0x10, 0x20, 0x30, 0x40,
                                                        0x50, 0x60, 0x70, 0x80))
             self.run_pair(frags, **kw)
+
+    def test_wide3_earlyz_model_equivalence(self):
+        # Bounded 2/4-lane early-Z pairing has the exact serial survivor
+        # compaction, z counters, stencil/bounds/bias semantics and countOut.
+        frags = [Fragment((x * 3) % 5, (x * 5) % 4, depth=0x100 + x * 0x31,
+                          color=rgba(10 + x, 20 + x, 30 + x, 0x80))
+                 for x in range(9)]
+        for w3 in (1, 2):
+            for dfmt, st in ((DEPTH_D24, False), (DEPTH_D24S8, True),
+                             (DEPTH_D32, True)):
+                kw = dict(
+                    early_z=True, depth_enable=True, depth_write=False,
+                    depth_func=DEPTH_LESS, count_out=0x3F00,
+                    depth_format=dfmt, stencil_enable=st,
+                    stencil_func=STENCIL_ALWAYS, stencil_ref=0x40,
+                    stencil_read_mask=0xFF, stencil_write_mask=0,
+                    stencil_base=0x3000)
+                self.run_pair(frags, wide3_mode=w3, **kw)
+            self.run_pair(frags, wide3_mode=w3, early_z=True,
+                          depth_enable=True, depth_write=False,
+                          depth_func=DEPTH_ALWAYS, count_out=0x3F00,
+                          depth_bounds_enable=True, depth_bounds_min=0x100,
+                          depth_bounds_max=0x180, depth_bias=-4)
+        # Out-of-range group falls back at lane 0 preserving fault code 2.
+        oor = [Fragment(8, 0, color=rgba(1, 2, 3, 4)),
+               Fragment(0, 0, color=rgba(5, 6, 7, 8)),
+               Fragment(1, 0, color=rgba(9, 10, 11, 12)),
+               Fragment(2, 0, color=rgba(13, 14, 15, 16))]
+        for w3 in (1, 2):
+            self.run_pair(oor, wide3_mode=w3, early_z=True,
+                          depth_enable=True, depth_func=DEPTH_LESS,
+                          count_out=0x3F00)
+
+    def test_wide3_earlyz_hiz_and_msaa_serial_fallback(self):
+        frags = [Fragment(x, 0, depth=0x100 + x * 0x10,
+                          color=rgba(x, 1, 2, 3)) for x in range(4)]
+        # Hi-Z stays on the exact serial path under the wide3 selector.
+        for w3 in (1, 2):
+            self.run_pair(frags, wide3_mode=w3, early_z=True,
+                          depth_enable=True, depth_write=False,
+                          depth_func=DEPTH_LESS, hiz_enable=True,
+                          count_out=0x3F00, width=8, height=4)
+        # 4x MSAA early-Z is also ineligible and uses the exact serial path.
+        mfrags = [Fragment(1, 0, depth=0x40, color=rgba(1, 2, 3, 4),
+                           coverage=0xF,
+                           sample_depths=(0x10, 0x20, 0x30, 0x40)),
+                  Fragment(1, 0, depth=0x80, color=rgba(5, 6, 7, 8),
+                           coverage=0x5,
+                           sample_depths=(0x10, 0x20, 0x30, 0x80))]
+        self.run_pair(mfrags, wide3_mode=1, early_z=True, samples=4,
+                      sample_mask=0xF, depth_format=DEPTH_D24,
+                      depth_enable=True, depth_write=False,
+                      depth_func=DEPTH_LESS, count_out=0x3F00)
 
     def test_random_model_equivalence(self):
         rng = random.Random(0x6A5D)

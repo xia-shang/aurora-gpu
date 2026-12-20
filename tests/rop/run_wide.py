@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import re
 import struct
 import subprocess
@@ -70,6 +71,7 @@ COLOR_BASE = 0x4000
 DEPTH_BASE = 0x10000
 STENCIL_BASE = 0x14000
 QUERY_ADDR = 0x1F008
+W3_COUNT = 0x1F180
 
 
 @dataclass
@@ -78,9 +80,12 @@ class Case:
     fragments: list[Fragment]
     wide_mode: int = 0
     wide_group: int = 0
+    wide3_mode: int = 0
     compare_wide: bool = False   # compare against matching mode-0 job
     expect_wide: tuple | None = None  # jobs,fast,pairs,fastfrags,fallback,hazards,coll,skips
     expect_wide2: tuple | None = None  # fastjobs,quads,fastfrags,fallback,hazards,coll
+    expect_wide3: tuple | None = None  # jobs,fastjobs,groups,fastfrags,passed,fallback,hazards,coll
+    auto_wide3: bool = False  # compute expected wide3 counters from model result
     width: int = 16
     height: int = 8
     depth_enable: bool = False
@@ -147,7 +152,7 @@ class Case:
             depth_bounds_min=self.depth_bounds_min,
             depth_bounds_max=self.depth_bounds_max,
             depth_bias=self.depth_bias, wide_mode=self.wide_mode,
-            wide_group=self.wide_group,
+            wide_group=self.wide_group, wide3_mode=self.wide3_mode,
         )
 
 
@@ -581,8 +586,219 @@ def make_cases() -> list[Case]:
                       expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
                       expect_wide2=(1, 1, 4, 0, 1, 1), **qkw))
 
+    # ---- G6.5j.3 opt-in bounded wide early-Z pairing ----
+    # Independent rows: pair/quad test compression with distinct lines.
+    w3ind = [Fragment(i, i, depth=0x100 + i * 0x20,
+                      color=rgba(10 + i, 20 + i, 30 + i, 0x80))
+             for i in range(4)]
+    w3kw = dict(early_z=True, depth_enable=True, depth_write=False,
+                depth_func=DEPTH_ALWAYS, count_out=W3_COUNT,
+                width=16, height=8)
+    cases.append(Case("w3_indep_pair_serial", w3ind, wide_mode=0, **w3kw))
+    cases.append(Case("w3_indep_pair_wide", w3ind, wide_mode=1,
+                      wide3_mode=1, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide3=(1, 1, 2, 4, 4, 0, 0, 0), **w3kw))
+    cases.append(Case("w3_indep_quad_serial", w3ind, wide_mode=0, **w3kw))
+    cases.append(Case("w3_indep_quad_wide", w3ind, wide_mode=1,
+                      wide3_mode=2, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide3=(1, 1, 1, 4, 4, 0, 0, 0), **w3kw))
+
+    # Same depth line: unique line read once per group, hazard groups count.
+    w3line = [Fragment(x, 0, depth=0x180 + x * 3,
+                       color=rgba(10 + x, 20 + x, 30 + x, 0x80))
+              for x in range(8)]
+    cases.append(Case("w3_line_pair_serial", w3line, wide_mode=0, **w3kw))
+    cases.append(Case("w3_line_pair_wide", w3line, wide_mode=1,
+                      wide3_mode=1, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide3=(1, 1, 4, 8, 8, 0, 4, 0), **w3kw))
+    cases.append(Case("w3_line_quad_serial", w3line, wide_mode=0, **w3kw))
+    cases.append(Case("w3_line_quad_wide", w3line, wide_mode=1,
+                      wide3_mode=2, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide3=(1, 1, 2, 8, 8, 0, 2, 0), **w3kw))
+
+    # Same-pixel collisions with mixed pass/fail (LESS against depth p0).
+    w3coll = [Fragment(0, 0, depth=d, color=rgba(1, 2, 3, 4))
+              for d in (0x100000, 0x300000, 0x100000, 0x300000)]
+    w3ckw = dict(early_z=True, depth_enable=True, depth_write=False,
+                 depth_func=DEPTH_LESS, count_out=W3_COUNT,
+                 width=8, height=4)
+    cases.append(Case("w3_coll_pair_serial", w3coll, wide_mode=0, **w3ckw))
+    cases.append(Case("w3_coll_pair_wide", w3coll, wide_mode=1,
+                      wide3_mode=1, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide3=(1, 1, 2, 4, 2, 0, 2, 2), **w3ckw))
+    cases.append(Case("w3_coll_quad_serial", w3coll, wide_mode=0, **w3ckw))
+    cases.append(Case("w3_coll_quad_wide", w3coll, wide_mode=1,
+                      wide3_mode=2, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide3=(1, 1, 1, 4, 2, 0, 1, 1), **w3ckw))
+
+    # D24S8 packed and D32 separate stencil early-Z pairing.
+    w3st = [Fragment(x, 0, depth=0x200 + x * 0x10,
+                     color=rgba(1, 2, 3, 4)) for x in range(4)]
+    for tag, dfmt in (("d24s8", DEPTH_D24S8), ("d32", DEPTH_D32)):
+        stkw = dict(early_z=True, depth_enable=True, depth_write=False,
+                    depth_func=DEPTH_ALWAYS, count_out=W3_COUNT,
+                    depth_format=dfmt, stencil_enable=True,
+                    stencil_func=STENCIL_ALWAYS, stencil_ref=0x40,
+                    stencil_read_mask=0xFF, stencil_write_mask=0,
+                    width=8, height=4)
+        cases.append(Case(f"w3_stencil_{tag}_serial", w3st,
+                          wide_mode=0, **stkw))
+        cases.append(Case(f"w3_stencil_{tag}_wide", w3st, wide_mode=1,
+                          wide3_mode=2, compare_wide=True,
+                          expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                          expect_wide3=(1, 1, 1, 4, 4, 0, 1, 0), **stkw))
+
+    # Bounds + constant bias early-Z pairing.
+    w3bb = [Fragment(x, 0, depth=d, color=rgba(5, 6, 7, 8))
+            for x, d in enumerate((0x0FFFFF, 0x100000,
+                                   0x0FFFFF, 0x100000))]
+    bbkw3 = dict(early_z=True, depth_enable=True, depth_write=False,
+                 depth_func=DEPTH_ALWAYS, count_out=W3_COUNT,
+                 depth_bounds_enable=True, depth_bounds_min=0x100000,
+                 depth_bounds_max=0x100000, depth_bias=1,
+                 width=8, height=4)
+    cases.append(Case("w3_bounds_serial", w3bb, wide_mode=0, **bbkw3))
+    cases.append(Case("w3_bounds_pair_wide", w3bb, wide_mode=1,
+                      wide3_mode=1, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide3=(1, 1, 2, 4, 2, 0, 2, 0), **bbkw3))
+    cases.append(Case("w3_bounds_quad_wide", w3bb, wide_mode=1,
+                      wide3_mode=2, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide3=(1, 1, 1, 4, 2, 0, 1, 0), **bbkw3))
+    # Runner compares *_wide to *_serial; provide direct serial alias.
+    cases.append(Case("w3_bounds_pair_serial", w3bb, wide_mode=0, **bbkw3))
+    cases.append(Case("w3_bounds_quad_serial", w3bb, wide_mode=0, **bbkw3))
+
+    # Hi-Z early-Z stays serial fallback (exact table/counters/memory).
+    wz = [Fragment(x, 0, depth=0x400 + x * 0x11,
+                   color=rgba(x, 1, 2, 3)) for x in range(4)]
+    hzkw = dict(early_z=True, depth_enable=True, depth_write=False,
+                depth_func=DEPTH_LESS, hiz_enable=True,
+                count_out=W3_COUNT, width=8, height=4)
+    cases.append(Case("w3_hiz_fallback_wide", wz, wide_mode=1,
+                      wide3_mode=1,
+                      expect_wide=(1, 0, 0, 0, 4, 0, 0, 0),
+                      expect_wide3=(1, 0, 0, 0, 0, 4, 0, 0), **hzkw))
+
+    # 4x MSAA early-Z stays serial fallback.
+    mzfrags = [
+        Fragment(1, 0, depth=0x40, color=rgba(1, 2, 3, 4), coverage=0xF,
+                 sample_depths=(0x10, 0x20, 0x30, 0x40)),
+        Fragment(1, 0, depth=0x80, color=rgba(5, 6, 7, 8), coverage=0x5,
+                 sample_depths=(0x10, 0x20, 0x30, 0x80)),
+    ]
+    mzkw = dict(samples=4, sample_mask=0xF, depth_format=DEPTH_D24,
+                early_z=True, depth_enable=True, depth_write=False,
+                depth_func=DEPTH_LESS, count_out=W3_COUNT,
+                width=4, height=2)
+    cases.append(Case("w3_msaa_earlyz_fallback", mzfrags, wide_mode=1,
+                      wide3_mode=1,
+                      expect_wide=(1, 0, 0, 0, 2, 0, 0, 0),
+                      expect_wide3=(1, 0, 0, 0, 0, 2, 0, 0), **mzkw))
+
+    # Clear with wide3 selected stays serial clear (no fragment fallback).
+    cases.append(Case("w3_clear_fallback", [], wide_mode=1,
+                      wide3_mode=1, early_z=False,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide3=(1, 0, 0, 0, 0, 0, 0, 0), **clrkw))
+
+    # Out-of-range first lane falls back to serial fault 2, no wide groups.
+    w3oor = [Fragment(8, 0, color=rgba(9, 8, 7, 6)),
+             Fragment(0, 0, color=rgba(1, 2, 3, 4)),
+             Fragment(1, 0, color=rgba(5, 6, 7, 8)),
+             Fragment(2, 0, color=rgba(9, 10, 11, 12))]
+    for w3 in (1, 2):
+        cases.append(Case(f"w3_oor_m{w3}_wide", w3oor, wide_mode=1,
+                          wide3_mode=w3,
+                          expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                          expect_wide3=(1, 0, 0, 0, 0, 0, 0, 0),
+                          **w3ckw))
+
+    # Reserved wide3 selector faults under wide mode 1; ignored in mode 0.
+    cases.append(Case("w3_neg_mode3", nfrags, wide_mode=1, wide3_mode=3,
+                      early_z=True,
+                      expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide3=(1, 0, 0, 0, 0, 0, 0, 0)))
+    cases.append(Case("w3_mode0_ignores_mode3", efrags, wide_mode=0,
+                      wide3_mode=3, **ekw))
+
+    # 5/7-fragment early-Z tails: full groups wide, trailing 1..3 records serial.
+    w3tail = [Fragment(i, i, depth=0x100 + i * 5,
+                       color=rgba(10 + i, 20 + i, 30 + i, 0x80))
+              for i in range(5)]
+    tkw = dict(early_z=True, depth_enable=True, depth_write=False,
+               depth_func=DEPTH_ALWAYS, count_out=W3_COUNT,
+               width=16, height=8)
+    cases.append(Case("w3_tail_pair_serial", w3tail, wide_mode=0, **tkw))
+    cases.append(Case("w3_tail_pair_wide", w3tail, wide_mode=1,
+                      wide3_mode=1, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 1, 0, 0, 0),
+                      expect_wide3=(1, 1, 2, 4, 4, 1, 0, 0), **tkw))
+    cases.append(Case("w3_tail_quad_serial", w3tail, wide_mode=0, **tkw))
+    cases.append(Case("w3_tail_quad_wide", w3tail, wide_mode=1,
+                      wide3_mode=2, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 1, 0, 0, 0),
+                      expect_wide3=(1, 1, 1, 4, 4, 1, 0, 0), **tkw))
+
+    # 7-fragment early-Z quad tail: one quad wide, trailing 3 records serial.
+    w3tail7 = [Fragment(i, i, depth=0x100 + i * 7,
+                        color=rgba(20 + i, 30 + i, 40 + i, 0x80))
+               for i in range(7)]
+    cases.append(Case("w3_tail7_quad_serial", w3tail7, wide_mode=0, **tkw))
+    cases.append(Case("w3_tail7_quad_wide", w3tail7, wide_mode=1,
+                      wide3_mode=2, compare_wide=True,
+                      expect_wide=(1, 0, 0, 0, 3, 0, 0, 0),
+                      expect_wide3=(1, 1, 1, 4, 4, 3, 0, 0), **tkw))
+
     # Mode 0 remains the untouched default path.
     cases.append(Case("default_serial", collide_frags, wide_mode=0, **ckw))
+
+    # Seeded random early-Z differential for wide pair/quad (80 fresh jobs).
+    rng = random.Random(0x6A5D3)
+    for t in range(80):
+        w3 = 1 if (t % 2 == 0) else 2
+        lanes = 2 if w3 == 1 else 4
+        width = rng.randint(1, 8)
+        height = rng.randint(1, 4)
+        n = lanes * rng.randint(1, 3)
+        dfmt = rng.choice([DEPTH_D24, DEPTH_D24S8, DEPTH_D32])
+        st = (dfmt != DEPTH_D24) and (rng.random() < 0.5)
+        st_noop_ops = rng.random() < 0.5
+        frags = [Fragment(rng.randrange(width), rng.randrange(height),
+                          depth=rng.getrandbits(24),
+                          color=rng.getrandbits(32))
+                 for _ in range(n)]
+        kw = dict(
+            width=width, height=height, early_z=True,
+            depth_enable=rng.random() < 0.8, depth_write=False,
+            depth_func=rng.randrange(8), depth_format=dfmt,
+            stencil_enable=st, stencil_func=rng.randrange(8),
+            stencil_ref=rng.randrange(256),
+            stencil_read_mask=rng.randrange(256),
+            stencil_write_mask=(0 if not st_noop_ops
+                                else rng.randrange(256)),
+            stencil_sfail=(STENCIL_KEEP if st_noop_ops else 0),
+            stencil_zfail=(STENCIL_KEEP if st_noop_ops else 0),
+            stencil_zpass=(STENCIL_KEEP if st_noop_ops else 0),
+            depth_bounds_enable=rng.random() < 0.25,
+            depth_bounds_min=rng.randrange(1 << 24),
+            depth_bounds_max=rng.randrange(1 << 24),
+            depth_bias=rng.randint(-256, 256),
+            count_out=W3_COUNT,
+        )
+        cases.append(Case(
+            f"w3rand{t:02d}_m{w3}_serial", frags, wide_mode=0, **kw))
+        cases.append(Case(
+            f"w3rand{t:02d}_m{w3}_wide", frags, wide_mode=1,
+            wide3_mode=w3, auto_wide3=True,
+            expect_wide=(1, 0, 0, 0, 0, 0, 0, 0), **kw))
 
     return cases
 
@@ -629,7 +845,7 @@ def scenario_line(cfg: RopConfig) -> str:
         cfg.resolve_depth_mode, cfg.resolve_stencil_mode,
         cfg.resolve_depth_base, cfg.resolve_stencil_base,
         int(cfg.alpha_to_coverage), int(cfg.alpha_to_one),
-        int(cfg.wide_mode), int(cfg.wide_group),
+        int(cfg.wide_mode), int(cfg.wide_group), int(cfg.wide3_mode),
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 
@@ -639,7 +855,8 @@ JOB_RE = re.compile(
     r"cycles=(\d+) ez=(\d+)/(\d+)/(\d+) ezcycles=(\d+) "
     r"hz=(\d+)/(\d+)/(\d+)/(\d+) hz1=(\d+)/(\d+) hz2=(\d+)/(\d+) hzl=(\d+) "
     r"wide=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
-    r"wide2=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)")
+    r"wide2=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
+    r"wide3=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)")
 
 
 def main() -> int:
@@ -703,9 +920,10 @@ def main() -> int:
         hz = tuple(vals[9:18])
         wide = tuple(vals[18:26])
         wide2 = tuple(vals[26:32])
+        wide3 = tuple(vals[32:40])
         res, exp_mem = expected[idx]
         cycles[case.label] = cyc
-        wcounters[case.label] = (wide, wide2)
+        wcounters[case.label] = (wide, wide2, wide3)
         ok = (passed, fault, cleared, lines) == (
             res.passed, res.fault, res.cleared, res.clear_lines)
         if cfg := case.config():
@@ -721,12 +939,57 @@ def main() -> int:
                     res.hz_levels)
         got_mem = open(os.path.join(BUILD, f"w{idx:02d}.bin"), "rb").read()
         mem_ok = got_mem == exp_mem
-        exp_wide_ok = True
-        if case.expect_wide is not None and wide != case.expect_wide:
-            exp_wide_ok = False
+        if case.wide_mode == 0:
+            exp_wide_ok = wide == (0,) * 8
+        else:
+            exp_wide_ok = True
+            if case.expect_wide is not None and wide != case.expect_wide:
+                exp_wide_ok = False
         want2 = case.expect_wide2 if case.expect_wide2 is not None else (0,) * 6
         exp_wide2_ok = wide2 == want2
-        if not (ok and mem_ok and exp_wide_ok and exp_wide2_ok):
+        if case.expect_wide3 is not None:
+            want3 = case.expect_wide3
+        elif case.auto_wide3:
+            # Random in-bounds early-Z jobs are sized to full groups.
+            cfg = case.config()
+            lanes = 2 if case.wide3_mode == 1 else 4
+            n = len(case.fragments)
+            groups = n // lanes
+            need_depth = cfg.depth_enable or (
+                cfg.stencil_enable and cfg.depth_format == DEPTH_D24S8)
+            need_sec_stencil = (cfg.stencil_enable and
+                                cfg.depth_format == DEPTH_D32)
+            hazard_groups = 0
+            collisions = 0
+            for gi in range(groups):
+                chunk = case.fragments[gi * lanes:(gi + 1) * lanes]
+                pix = [f.y * cfg.width + f.x for f in chunk]
+                same_pix = any(chunk[i].x == chunk[j].x and
+                               chunk[i].y == chunk[j].y
+                               for i in range(lanes)
+                               for j in range(i + 1, lanes))
+                same_depth = need_depth and any(
+                    (cfg.depth_base + 4 * pix[i]) // 64 ==
+                    (cfg.depth_base + 4 * pix[j]) // 64
+                    for i in range(lanes)
+                    for j in range(i + 1, lanes))
+                same_stencil = need_sec_stencil and any(
+                    (cfg.stencil_base + pix[i]) // 64 ==
+                    (cfg.stencil_base + pix[j]) // 64
+                    for i in range(lanes)
+                    for j in range(i + 1, lanes))
+                if same_pix or same_depth or same_stencil:
+                    hazard_groups += 1
+                if same_pix:
+                    collisions += 1
+            want3 = (1, 1 if groups else 0, groups, groups * lanes,
+                     res.passed, n - groups * lanes, hazard_groups,
+                     collisions)
+        else:
+            want3 = (0,) * 8
+        exp_wide3_ok = wide3 == want3
+        if not (ok and mem_ok and exp_wide_ok and exp_wide2_ok and
+                exp_wide3_ok):
             detail = ""
             if not ok:
                 detail += f" result got={(passed, fault, cleared, lines)} want={(res.passed, res.fault, res.cleared, res.clear_lines)}"
@@ -734,6 +997,8 @@ def main() -> int:
                 detail += f" wide={wide} want={case.expect_wide}"
             if not exp_wide2_ok:
                 detail += f" wide2={wide2} want={want2}"
+            if not exp_wide3_ok:
+                detail += f" wide3={wide3} want={want3}"
             if not mem_ok:
                 for off, (a, e) in enumerate(zip(got_mem, exp_mem)):
                     if a != e:
@@ -742,7 +1007,8 @@ def main() -> int:
             print(f"[rop-wide] {case.label}: FAIL{detail}")
             failures += 1
         else:
-            print(f"[rop-wide] {case.label}: PASS cycles={cyc} wide={wide} wide2={wide2}")
+            print(f"[rop-wide] {case.label}: PASS cycles={cyc} "
+                  f"wide={wide} wide2={wide2} wide3={wide3}")
 
     # Deterministic cycle comparisons: matching mode-0/mode-1 jobs differ only
     # in the profile selector; the wide plan must beat serial cycles and be

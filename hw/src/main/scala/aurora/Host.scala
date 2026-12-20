@@ -703,6 +703,26 @@ object HostRegs {
   val ROP_WIDE2_HAZARD_QUADS = 0x20f8 // RO quads with a shared line/pixel hazard
   val ROP_WIDE2_COLLISIONS = 0x20fc // RO quads with a same-pixel lane pair
   val ROP_WIDE2_END = 0x2100
+  // G6.5j.3 opt-in wide early-Z pairing window in the assigned free
+  // reservation 0x2660..0x26bf. `ROP_WIDE3_CFG` is RO geometry/capability;
+  // `ROP_WIDE3_CTL` bits[1:0] select 0 serial fallback, 1 2-lane pair,
+  // 2 4-lane quad, 3 reserved (fault 3 while wideMode 1 is selected). The
+  // eight per-job counters are reset at each ROP_START and read zero unless
+  // the wide early-Z selector is active; 1x non-Hi-Z early-Z jobs run wide,
+  // other jobs and tails stay on the exact serial path and count fallback.
+  val ROP_WIDE3_BASE = 0x2660
+  val ROP_WIDE3_CFG = 0x2660        // RO bit0 supported, [3:1] lanes=4|1,
+                                   //    [7:4] ver=1, [15:8] max frags/group=4
+  val ROP_WIDE3_CTL = 0x2664       // RW [1:0] early-Z group mode
+  val ROP_WIDE3_JOBS = 0x2668      // RO jobs ran with wide early-Z selected
+  val ROP_WIDE3_FAST_JOBS = 0x266c // RO jobs completing >=1 wide early-Z group
+  val ROP_WIDE3_GROUPS = 0x2670    // RO 2/4-lane early-Z groups tested
+  val ROP_WIDE3_FAST_FRAGS = 0x2674 // RO fragments tested in wide groups
+  val ROP_WIDE3_PASSED_FRAGS = 0x2678 // RO fragments passing in wide groups
+  val ROP_WIDE3_FALLBACK_FRAGS = 0x267c // RO fragments completed on serial path
+  val ROP_WIDE3_HAZARD_GROUPS = 0x2680 // RO groups sharing a line/pixel
+  val ROP_WIDE3_COLLISIONS = 0x2684 // RO groups with a same-pixel lane pair
+  val ROP_WIDE3_END = 0x2688
   // G3.2/G3.1b opt-in banked vector RF / operand-collector evidence and
   // control window (0x20a0..0x20d4), in the free tail between the sector-fill
   // window and the COPY/FILL window. `RF_CFG` reports configured banks /

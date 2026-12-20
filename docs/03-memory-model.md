@@ -1356,7 +1356,8 @@ existing `TLD` texel-fetch path over the earlier colour attachment; subpass
 transitions only issue a host memory fence and update tracked image layouts.
 No new MMIO window, register or counter is allocated for either slice; the free
 tail `0x22d0..0x22ff` remains unused and none of the active windows
-(`TS_MMU 0x1d80..0x1def`, `ROP_WIDE 0x1ed8..0x1efc`, `RF 0x20a0..0x20d4`,
+(`TS_MMU 0x1d80..0x1def`, `ROP_WIDE 0x1ed8..0x1efc`, `ROP_WIDE2 0x20e0..0x20fc`,
+`ROP_WIDE3 0x2660..0x2684`, `RF 0x20a0..0x20d4`,
 `MEMCTL 0x19b0..0x19ff`, `DMA 0x2200..0x22cf`, `DMAQ 0x27e0..0x283f`,
 peer reservations `0x20e0..0x21ff`, free reservation `0x2720..0x277f`) is touched. Unsupported
 dependency/attachment forms, >4 subpasses, MSAA/non-RGBA8 input attachments
@@ -1517,10 +1518,33 @@ job finishes, so resolve, query and clear jobs observe coherent attachments.
 The 64-bit occlusion-query RMW remains the existing single line read/modify/
 write at the end of the fragment loop; query accumulation over wide pairs and
 quads is exact. The profile is bounded to two/four lanes on the normal 1×
-path; 4–8 fragment/cycle throughput, wide MSAA pairing, wide early-Z/Hi-Z/MRT
+path; 4–8 fragment/cycle throughput, wide MSAA pairing, wide Hi-Z/MRT
 pairing and per-fragment atomics remain open. Evidence is in
 `docs/06-verification.md` §9 and the `ROP_WIDE_*`/`ROP_WIDE2_*` windows in
 `docs/perf.md` §3.19.
+
+The G6.5j.3 continuation adds `ROP_WIDE3_CTL` (`0x2664`) under `ROP_WIDE_CTL`
+mode 1: bits `[1:0]` select `0` serial fallback (default), `1` two-lane
+early-Z pairing, `2` four-lane early-Z pairing, and `3` reserved faults 3
+before touching memory (ignored when wide mode is 0). Eligibility is bounded
+to 1× non-Hi-Z early-Z jobs (no clear/resolve/query): two or four consecutive
+64-byte fragment records are loaded into lane registers, each unique depth
+line and optional separate D32 stencil line is read once per group, all
+lanes' invariant depth/stencil/bounds/bias test is evaluated together in one
+cycle without any attachment write, and survivors are compacted in exact
+stream order at `fragBase` using the untouched 64-byte record bytes. Shared
+pixels/lines are byte-identical to the serial survivor stream; out-of-range
+groups fall back to the serial path at the same index (preserving fault code
+2 and earlier effects), 1–3 trailing records use the serial tail, and Hi-Z,
+4×/8× MSAA, clear, resolve and non-early-Z jobs stay on the exact serial path.
+The disjoint `ROP_WIDE3_*` window at `0x2660..0x2684` (inside the assigned
+`0x2660..0x26bf` reservation) exposes CFG/CTL plus per-job jobs/fast-jobs/
+groups/fast-fragments/passed-fragments/fallback/hazard-groups/collisions
+evidence, all reset at `ROP_START` and zero for mode 0; the existing
+`ROP_WIDE_*`/`ROP_WIDE2_*` windows are unchanged. Default serial mode and all
+checked-in cycle contracts stay exact; the opt-in build keeps the same
+`AURORA_ROP_WIDE=1` profile and separate directories. Evidence is in
+`docs/06-verification.md` §9 and `docs/perf.md` §3.19.
 
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.
