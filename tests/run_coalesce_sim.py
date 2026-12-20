@@ -81,6 +81,9 @@ CASES = [
     # (64 word stores) and contiguous 64-bit store (4 line stores): 69 L1
     # requests vs 192 serialised.
     Case("coalesce_64_sameword", 32, fewer=True, max_l1=69),
+    # G2.10: 32 lanes x 128-bit contiguous: four lanes per 64-byte line,
+    # eight line loads + eight line stores = 16 L1 requests vs 256 serialised.
+    Case("coalesce_128_contig", 32, fewer=True, max_l1=16),
 ]
 
 CYCLES_RE = re.compile(r"cycles=(\d+) status=0x([0-9a-fA-F]+)")

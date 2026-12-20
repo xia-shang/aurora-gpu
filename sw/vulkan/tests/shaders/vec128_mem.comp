@@ -1,0 +1,19 @@
+// G2.10 bounded 128-bit vector global-memory compiler vector.
+// Whole vec4 / uvec4 storage-buffer loads and stores lower to LDG.128 /
+// STG.128 (naturally 16-byte aligned, four little-endian words), with
+// per-component arithmetic inside the vector window.
+#version 450
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer FIn { vec4 f[]; } fin;
+layout(std430, set = 0, binding = 1) buffer FOut { vec4 fo[]; } fout;
+layout(std430, set = 0, binding = 2) buffer UIn { uvec4 u[]; } uin;
+layout(std430, set = 0, binding = 3) buffer UOut { uvec4 uo[]; } uout;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec4 v = fin.f[i];
+    fout.fo[i] = vec4(v.x + 1.0, v.y + 2.0, v.z + 3.0, v.w + 4.0);
+    uvec4 w = uin.u[i];
+    uout.uo[i] = uvec4(w.x ^ 1u, w.y ^ 2u, w.z ^ 3u, w.w ^ 4u);
+}

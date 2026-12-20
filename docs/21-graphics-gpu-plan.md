@@ -19,11 +19,13 @@ shadows, A5b hardware COPY/FILL, G2.9 64-bit shared-memory lowering + bounded
 atomics, G4.2f L2 ECC scrub-on-read + bounded cache-policy hints, A5c
 COPY/FILL byte-granular memmove/scatter-gather/firmware producer, G2.9b
 all-selector 64-bit global/shared atomics, G6.6p 3D/volume/shadow-compare
-anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives and
-A4a/A1e graphics MMU translation. Batch-4 combined evidence is in
-[`06-verification.md`](06-verification.md) §9: 145 CTest entries / 86 skipped
+anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives,
+A4a/A1e graphics MMU translation and G2.10 bounded 128-bit vector global
+memory (LDG.128/STG.128 storage-buffer lowering on emulator/RTL/compiler/
+backends). Batch-4 combined evidence is in
+[`06-verification.md`](06-verification.md) §9: 147 CTest entries / 88 skipped
 without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` 57
-rows (55 passed + 2 skipped), Python 583 tests / 5 skipped; default contracts
+rows (55 passed + 2 skipped), Python 594 tests / 5 skipped; default contracts
 unchanged (vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 cycles; G3
 `g3_dual_mem` 297 grid cycles / `max_pending=2`; L1D 410; L1I 306; L2 1,064).
 Merged on master:
@@ -48,9 +50,11 @@ Merged on master:
   passes (MRT/shared depth, 4x/8x MSAA), descriptor indexing/BDA subsets
   (host-only BDA; RTL narrow-address rejected), indirect draw/dispatch and
   bounded count, query/occlusion/conditional rendering, timeline semaphores
-  with real CP FENCE, 2D/3D dispatch/builtins, bounded 64-bit integer ALU and
+  with real CP FENCE, 2D/3D dispatch/builtins, bounded 64-bit integer ALU,
   scalar 64-bit global/shared loads/stores, all-selector 64-bit global and
-  shared atomics, structured divergence and wave32 subgroup operations.
+  shared atomics, bounded 128-bit vector global memory (`LDG.128`/`STG.128`
+  and `<4 x i32>`/`<4 x float>` storage-buffer lowering), structured
+  divergence and wave32 subgroup operations.
   Unsupported combinations reject loudly; no real dEQP-VK CTS run yet.
 - **Front-end, memory and SoC:** CP Sv39 VM, packet ring, queue classes with
   `WAIT_OTHER` and firmware kernel command ring; A2 scheduler/services,

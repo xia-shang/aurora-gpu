@@ -544,6 +544,10 @@ struct Ptr {
     uint32_t coop_tile = 0;
     uint32_t tex_desc = 0;
     uint32_t storage_desc = 0;
+    // G2.10: a storage-buffer pointer is 16-byte aligned until a constant or
+    // dynamic offset can break that guarantee.  Whole-vector 128-bit lowering
+    // is only used while this holds (device allocations are >=16-byte aligned).
+    bool aligned16 = true;
     // Matrix stride when this pointer addresses a matrix (set from the struct
     // member's MatrixStride).  Zero means "packed columns" (local storage).
     uint32_t matrix_stride = 0;
@@ -3004,8 +3008,11 @@ private:
                 uint32_t idx = 0;
                 if (constant_u32(idx_id, &idx))
                     p.const_offset += static_cast<int64_t>(idx) * stride;
-                else if (!append_dynamic_index(&p, idx_id, stride, error))
-                    return false;
+                else {
+                    if ((stride % 16) != 0) p.aligned16 = false;
+                    if (!append_dynamic_index(&p, idx_id, stride, error))
+                        return false;
+                }
                 p.cur_type = cur->elem;
                 const Type* et = type_of(p.cur_type);
                 if (et && et->kind == Type::Matrix)
@@ -4300,6 +4307,42 @@ private:
             values_[result_id] = e;
             return true;
         }
+        if (rt->kind == Type::Vector && p.space == Ptr::Space::Storage) {
+            const Type* et = type_of(rt->elem);
+            const bool i32 = et && et->kind == Type::Int && et->width == 32;
+            const bool f32 = et && et->kind == Type::Float && et->width == 32;
+            if (rt->count == 4 && (i32 || f32)) {
+                if (p.const_offset % 16 != 0 || !p.aligned16)
+                    return fail(error,
+                                "misaligned 128-bit storage-buffer vector "
+                                "load (requires a 16-byte-aligned pointer)");
+                Ptr q = p;
+                ensure_base(&q);
+                flush_ptr(&q);
+                if (q.llvm.empty())
+                    return fail(error,
+                                "128-bit vector load from a pointer with no "
+                                "base");
+                const std::string vty = f32 ? "<4 x float>" : "<4 x i32>";
+                const std::string vec = tmp_expr(
+                    "load " + vty + ", ptr " + q.llvm + ", align 16");
+                Emitted v;
+                v.ty = llvm_scalar(*et);
+                v.uniform = false;
+                v.gx = Emitted::kZeroGrad;
+                v.gy = Emitted::kZeroGrad;
+                for (uint32_t c = 0; c < 4; ++c) {
+                    Emitted ce;
+                    ce.ty = v.ty;
+                    ce.uniform = false;
+                    ce.text = tmp_expr("extractelement " + vty + " " + vec +
+                                       ", i64 " + std::to_string(c));
+                    v.comps.push_back(ce);
+                }
+                values_[result_id] = v;
+                return true;
+            }
+        }
         if (rt->kind == Type::Matrix) {
             Emitted e;
             if (!load_matrix(p, result_type, &e, error)) return false;
@@ -4497,6 +4540,44 @@ private:
                 return fail(error, "vector value stored to a non-vector");
             if (v.count() != vt->count)
                 return fail(error, "vector store width mismatch");
+            if (p.space == Ptr::Space::Storage && vt->count == 4) {
+                const Type* et = type_of(vt->elem);
+                const bool i32 = et && et->kind == Type::Int &&
+                                 et->width == 32;
+                const bool f32 = et && et->kind == Type::Float &&
+                                 et->width == 32;
+                if (i32 || f32) {
+                    if (p.const_offset % 16 != 0 || !p.aligned16)
+                        return fail(error,
+                                    "misaligned 128-bit storage-buffer vector "
+                                    "store (requires a 16-byte-aligned "
+                                    "pointer)");
+                    Ptr q = p;
+                    ensure_base(&q);
+                    flush_ptr(&q);
+                    if (q.llvm.empty())
+                        return fail(error,
+                                    "128-bit vector store to a pointer with no "
+                                    "base");
+                    const std::string vty =
+                        f32 ? "<4 x float>" : "<4 x i32>";
+                    const std::string elem_ty = llvm_scalar(*et);
+                    std::string cur = "zeroinitializer";
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        if (v.comp(c).ty != elem_ty)
+                            return fail(error,
+                                        "128-bit vector store element type "
+                                        "mismatch");
+                        cur = tmp_expr("insertelement " + vty + " " + cur +
+                                       ", " + elem_ty + " " +
+                                       v.comp(c).text + ", i64 " +
+                                       std::to_string(c));
+                    }
+                    emit_line("store " + vty + " " + cur + ", ptr " + q.llvm +
+                              ", align 16");
+                    return true;
+                }
+            }
             if (!p.scalars.empty()) {
                 for (uint32_t c = 0; c < v.count(); ++c)
                     if (!store_slot(p, p.scalar_element + c, vt->elem,

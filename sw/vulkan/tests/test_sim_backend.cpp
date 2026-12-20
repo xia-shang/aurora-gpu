@@ -864,10 +864,176 @@ int main() {
         }
     }
 
-    // Unsupported 64-bit memory paths must be rejected before launching the
-    // simulator: 128-bit/vector memory and reserved signed modifiers on
-    // non-MIN/MAX atomics are outside the bounded contract even though the
-    // compiler/backend share one encoder.
+    // G2.10 bounded 128-bit vector global memory: compiled vec4/uvec4
+    // storage-buffer loads/stores (LDG.128/STG.128) execute on the RTL model
+    // and match the CPU reference byte-for-byte.
+    {
+        std::vector<uint8_t> vspv;
+        const std::string vpath =
+            std::string(AURORA_SPV_DIR) + "/vec128_mem.spv";
+        CHECK(read_file(vpath.c_str(), &vspv));
+        if (!vspv.empty()) {
+            aurora::CompileResult vcr =
+                aurora::compile_spirv(vspv.data(), vspv.size(), opts);
+            CHECK(vcr.ok);
+            if (!vcr.ok) {
+                std::fprintf(stderr, "test_sim_backend: vec128_mem: %s\n",
+                             vcr.error.c_str());
+            } else {
+                CHECK(vcr.bindings.size() == 4);
+                uint32_t ldg128 = 0, stg128 = 0;
+                for (uint64_t w : vcr.code) {
+                    const aurora::aisa::Instr in =
+                        aurora::aisa::Instr::decode(w);
+                    if (in.cls == aurora::aisa::CLS_MEM &&
+                        in.typ == aurora::aisa::TYP_128) {
+                        if (in.op_base() == aurora::aisa::mem::LDG) ++ldg128;
+                        if (in.op_base() == aurora::aisa::mem::STG) ++stg128;
+                    }
+                }
+                CHECK(ldg128 == 2 && stg128 == 2);
+                if (vcr.bindings.size() == 4) {
+                    constexpr uint32_t kLanes = 64;
+                    constexpr size_t kBytes = kLanes * 16;
+                    aurora::Memory vmem;
+                    const uint64_t fin = vmem.allocate(kBytes, 16, &err);
+                    const uint64_t fout = vmem.allocate(kBytes, 16, &err);
+                    const uint64_t uin = vmem.allocate(kBytes, 16, &err);
+                    const uint64_t uout = vmem.allocate(kBytes, 16, &err);
+                    CHECK(fin && fout && uin && uout);
+                    std::vector<uint8_t> hfin(kBytes), huin(kBytes),
+                        hfout(kBytes, 0xEE), huout(kBytes, 0xEE);
+                    for (uint32_t i = 0; i < kLanes * 4; ++i) {
+                        const float f = static_cast<float>(i) * 0.5f - 3.0f;
+                        const uint32_t u = 0x89ABCDEFu ^ (i * 2654435761u);
+                        std::memcpy(hfin.data() + 4 * i, &f, 4);
+                        std::memcpy(huin.data() + 4 * i, &u, 4);
+                    }
+                    CHECK(vmem.write(fin, hfin.data(), kBytes, &err));
+                    CHECK(vmem.write(uin, huin.data(), kBytes, &err));
+                    CHECK(vmem.write(fout, hfout.data(), kBytes, &err));
+                    CHECK(vmem.write(uout, huout.data(), kBytes, &err));
+                    aurora::Kernel vk;
+                    vk.name = "vec128_mem";
+                    vk.code = vcr.code;
+                    vk.entry_pc = vcr.entry_pc[0];
+                    vk.smem_bytes = vcr.smem_bytes;
+                    vk.num_gprs = vcr.num_gprs;
+                    vk.launch.grid[0] = kLanes / vcr.local_size[0];
+                    vk.launch.grid[1] = 1;
+                    vk.launch.grid[2] = 1;
+                    vk.launch.block[0] = vcr.local_size[0];
+                    vk.launch.block[1] = 1;
+                    vk.launch.block[2] = 1;
+                    vk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                    const uint64_t vbases[4] = {fin, fout, uin, uout};
+                    for (size_t i = 0; i < 4; ++i) {
+                        put(&vk.constants,
+                            vcr.bindings[i].const_bank_offset, vbases[i]);
+                        const uint64_t range = kBytes;
+                        put(&vk.constants,
+                            vcr.bindings[i].const_bank_offset + 8, range);
+                    }
+                    const aurora::DispatchResult vr =
+                        backend->dispatch(vk, vmem);
+                    CHECK(vr.ok);
+                    if (!vr.ok) {
+                        std::fprintf(stderr, "test_sim_backend: vec128_mem: "
+                                             "%s\n",
+                                     vr.fault.message.c_str());
+                    } else {
+                        std::vector<uint8_t> of(kBytes, 0), ou(kBytes, 0);
+                        CHECK(vmem.read(fout, of.data(), kBytes, &err));
+                        CHECK(vmem.read(uout, ou.data(), kBytes, &err));
+                        int bad = 0;
+                        for (uint32_t i = 0; i < kLanes * 4; ++i) {
+                            float in_f = 0, got_f = 0;
+                            uint32_t in_u = 0, got_u = 0;
+                            std::memcpy(&in_f, hfin.data() + 4 * i, 4);
+                            std::memcpy(&got_f, of.data() + 4 * i, 4);
+                            std::memcpy(&in_u, huin.data() + 4 * i, 4);
+                            std::memcpy(&got_u, ou.data() + 4 * i, 4);
+                            const float want_f =
+                                in_f + static_cast<float>(1 + (i & 3u));
+                            const uint32_t want_u = in_u ^ (1u + (i & 3u));
+                            if (std::memcmp(&got_f, &want_f, 4) != 0) ++bad;
+                            if (got_u != want_u) ++bad;
+                        }
+                        CHECK(bad == 0);
+                        std::printf("  vec128_mem RTL: %llu cycles, %u "
+                                    "mismatches (%u LDG.128 / %u STG.128)\n",
+                                    static_cast<unsigned long long>(vr.cycles),
+                                    bad, ldg128, stg128);
+                    }
+                }
+            }
+        }
+    }
+
+    // Raw AISA 128-bit global load/store on the RTL model and malformed
+    // windows/shared forms rejected before launch; a runtime misaligned
+    // address faults with code 2.
+    {
+        aurora::Memory rmem;
+        const uint64_t src = rmem.allocate(64, 16, &err);
+        const uint64_t dst = rmem.allocate(64, 16, &err);
+        CHECK(src && dst);
+        std::vector<uint8_t> pat(64), zero(64, 0);
+        for (size_t i = 0; i < pat.size(); ++i)
+            pat[i] = static_cast<uint8_t>(0x80 + i);
+        CHECK(rmem.write(src, pat.data(), pat.size(), &err));
+        CHECK(rmem.write(dst, zero.data(), zero.size(), &err));
+        aurora::Kernel rk;
+        rk.name = "raw_vec128_copy";
+        rk.code = {aurora::aisa::make_ldc(10, 0x100).encode(),
+                   aurora::aisa::make_ldc(11, 0x104).encode(),
+                   aurora::aisa::make_ldc(12, 0x110).encode(),
+                   aurora::aisa::make_ldc(13, 0x114).encode(),
+                   aurora::aisa::make_ldg(4, 10, 0,
+                                          aurora::aisa::TYP_128).encode(),
+                   aurora::aisa::make_stg(12, 4, 0,
+                                          aurora::aisa::TYP_128).encode(),
+                   aurora::aisa::make_exit().encode()};
+        rk.entry_pc = 0;
+        rk.smem_bytes = 0;
+        rk.num_gprs = 32;
+        rk.launch.grid[0] = rk.launch.grid[1] = rk.launch.grid[2] = 1;
+        rk.launch.block[0] = rk.launch.block[1] = rk.launch.block[2] = 1;
+        rk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+        put(&rk.constants, 0x100u, src);
+        put(&rk.constants, 0x108u, uint64_t(64));
+        put(&rk.constants, 0x110u, dst);
+        put(&rk.constants, 0x118u, uint64_t(64));
+        const aurora::DispatchResult rr = backend->dispatch(rk, rmem);
+        CHECK(rr.ok);
+        if (rr.ok) {
+            std::vector<uint8_t> got(64, 0);
+            CHECK(rmem.read(dst, got.data(), got.size(), &err));
+            int bad = 0;
+            for (size_t i = 0; i < 16; ++i)
+                if (got[i] != pat[i]) ++bad;
+            for (size_t i = 16; i < 64; ++i)
+                if (got[i] != 0) ++bad;
+            CHECK(bad == 0);
+            std::printf("  raw_vec128_copy RTL: %llu cycles, %d mismatches\n",
+                        static_cast<unsigned long long>(rr.cycles), bad);
+        }
+
+        // Misaligned runtime address (base aligned, immediate offset 8):
+        // RTL faults code 2 and the SimBackend reports MisalignedAccess.
+        aurora::Kernel mk = rk;
+        mk.code = {aurora::aisa::make_ldc(10, 0x100).encode(),
+                   aurora::aisa::make_ldc(11, 0x104).encode(),
+                   aurora::aisa::make_ldg(4, 10, 8,
+                                          aurora::aisa::TYP_128).encode(),
+                   aurora::aisa::make_exit().encode()};
+        const aurora::DispatchResult mr = backend->dispatch(mk, rmem);
+        CHECK(!mr.ok);
+        CHECK(mr.fault.code == aurora::FaultCode::MisalignedAccess);
+    }
+
+    // Malformed 128-bit forms and reserved signed modifiers reject loudly
+    // before launching the simulator.
     {
         auto expect_reject = [&](const char* label,
                                  const std::vector<uint64_t>& code,
@@ -891,8 +1057,23 @@ int main() {
             CHECK(nr.fault.code == aurora::FaultCode::IllegalInstruction);
             CHECK(nr.fault.message.find(needle) != std::string::npos);
         };
-        expect_reject("ldg128",
-                      {aurora::aisa::make_ldg(4, 10, 0,
+        expect_reject("lds128",
+                      {aurora::aisa::make_lds(4, 0, 0,
+                                              aurora::aisa::TYP_128).encode(),
+                       aurora::aisa::make_exit().encode()},
+                      "128-bit");
+        expect_reject("ldc128",
+                      {aurora::aisa::make_ldc(4, 0x100,
+                                              aurora::aisa::TYP_128).encode(),
+                       aurora::aisa::make_exit().encode()},
+                      "128-bit");
+        expect_reject("ldg128_odd_window",
+                      {aurora::aisa::make_ldg(5, 10, 0,
+                                              aurora::aisa::TYP_128).encode(),
+                       aurora::aisa::make_exit().encode()},
+                      "128-bit");
+        expect_reject("stg128_partial_window",
+                      {aurora::aisa::make_stg(10, 30, 0,
                                               aurora::aisa::TYP_128).encode(),
                        aurora::aisa::make_exit().encode()},
                       "128-bit");
@@ -911,7 +1092,6 @@ int main() {
                        aurora::aisa::make_exit().encode()},
                       "128-bit");
     }
-
     // Matrix breadth: std430 mat4/mat3 storage buffers, matrix*vector,
     // vector*matrix, mat3*mat3, transpose and matrix*scalar on the RTL model.
     {

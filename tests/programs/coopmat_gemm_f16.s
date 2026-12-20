@@ -10,8 +10,8 @@
 ;     tile slot (r,c) is at byte r*64 + c*4;
 ;   * the A fragment (4 words) is packed from eight 32-bit slots with LDS and
 ;     SHL/OR; each B N-tile fragment (2 words) from four slots;
-;   * the C accumulator is read with one LDS.128 and the D result written
-;     with one STS.128 per N tile;
+;   * the C accumulator is read with two LDS.64 and the D result written
+;     with two STS.64 per N tile;
 ;   * the result tile is copied to global memory (32-bit slots).
 ;
 ; This is deliberately the RefBackend sequence, including LDS.128/STS.128,
@@ -155,9 +155,11 @@
     LDS R4, [R5+0x40c]
     SHL R4, R4, 16
     OR R21, R21, R4
-    LDS.128 R22, [R5+0x800]
+    LDS.64 R22, [R5+0x800]
+    LDS.64 R24, [R5+0x808]
     MMA.M16N8K16.F16 R22, R16, R20, R22
-    STS.128 [R5+0xC00], R22
+    STS.64 [R5+0xC00], R22
+    STS.64 [R5+0xC08], R24
 
     ; ---- N tile 1 --------------------------------------------------------
     MOV R20, 0
@@ -172,9 +174,11 @@
     LDS R4, [R5+0x42c]
     SHL R4, R4, 16
     OR R21, R21, R4
-    LDS.128 R22, [R5+0x820]
+    LDS.64 R22, [R5+0x820]
+    LDS.64 R24, [R5+0x828]
     MMA.M16N8K16.F16 R22, R16, R20, R22
-    STS.128 [R5+0xC20], R22
+    STS.64 [R5+0xC20], R22
+    STS.64 [R5+0xC28], R24
 
     ; ---- copy the result tile to global C -------------------------------
     SHL R8, R1, 2            ; d*4

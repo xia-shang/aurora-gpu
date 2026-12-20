@@ -1309,6 +1309,21 @@ classes, `round`/`cacheop`/`aux`/`absneg`, `.F32x4`/`.F16x8`/`.S8x16`/`.S4x32`,
 128-bit atomics and a separate vector file are spec-only.  ELF integration,
 per-thread PCs and the remaining misnamed classes remain open G1/G2 items.
 
+**Distinct G2.10 128-bit global memory contract.** In addition to the v2-L
+16-byte-instruction `VLD.128`/`VST.128` reference slice above, the AISA v1
+memory word with `typ=7` on global `LDG`/`STG`/`LD`/`ST` now implements a
+bounded naturally 16-byte-aligned 128-bit vector contract across the
+assembler/emulator, RTL LSU/L1/L2/coalescer, LLVM narrow-address compiler,
+RefBackend and Vulkan `SimBackend` (`docs/01-isa.md` §6, `docs/03-memory-model.md`
+§5). It uses four contiguous little-endian 32-bit word transactions and an
+aligned even four-register GPR window (`R2n..R2n+3`; store source may be an
+even uniform UR window `UR2n..UR2n+3`), is explicitly non-atomic, faults code
+2 on misaligned active-lane addresses, code 1 on malformed/partial/odd windows
+and shared/constant 128-bit forms or 16-byte atomics, and code 3 on aligned
+out-of-range bounds. Whole `<4 x i32>`/`<4 x float>` storage-buffer
+loads/stores lower to `LDG.128`/`STG.128`, and the `unstructured i64` /
+vector-memory rejection boundary for 64-bit integer lowering is unchanged.
+
 ### 9.8 Subgroup/warp ops and capability descriptor (G1.2, G1.5)
 
 The §4.5 warp ops and the §3.4 capability registers are implemented in the
@@ -1495,20 +1510,25 @@ Implementation notes:
   G2.9b extends 64-bit atomics to all eight selectors on global `ATOM`/`RED`
   and shared `ATOMS` (`atomic64.comp`/`atomic64_breadth.comp`, `.U64`/
   `.S64` MIN/MAX, shared `SharedMem` two-word serialised RMW) with naturally
-  aligned word-pair RMW across LSU/SharedMem/L1D/L2/backing memory.
-  The Vulkan ICD does **not** advertise `shaderInt64`: vector 128-bit memory,
-  16-byte atomics, bit saturating/widening ops, class-7 scoped RTL forms and
-  the remaining v2-L 64-bit forms remain gaps.  Keep rejection loud rather
-  than advertising a partial feature.
+  aligned word-pair RMW across LSU/SharedMem/L1D/L2/backing memory.  G2.10
+  adds bounded 128-bit global vector memory (`LDG.128`/`STG.128`/`LD.128`/
+  `ST.128`; `<4 x i32>`/`<4 x float>` storage-buffer lowering, four
+  little-endian word transactions in aligned even GPR/UR windows, 16-byte
+  alignment faults, predication/divergence, line coalescing, non-atomic
+  four-word semantics) through the emulator, RTL, compiler and both backends.
+  The Vulkan ICD does **not** advertise `shaderInt64`: shared/constant
+  128-bit memory, 16-byte atomics, bit saturating/widening ops, class-7
+  scoped RTL forms and the remaining v2-L 64-bit forms remain gaps.  Keep
+  rejection loud rather than advertising a partial feature.
 
 **Deferred (not part of this slice):** 128-bit multiply/divide results and
 saturating min/max/abs forms, class-7 compare/select immediate forms,
-v1/v2-C access to `R32..R63` (v2-L only), 16-byte atomics, scoped class-7
-64-bit atomic RTL decode, other 64-bit / 128-bit vector memory in the RTL
-narrow-address path, 64-bit vector/type conversions beyond the bounded scalar
-set, v2-L 64-bit classes and `FP64` (spec-only), and gem5 interpreter coverage
-for the new class-7 64-bit ALU/memory ops (the gem5 interpreter is not updated
-in this slice).  Verification evidence for the RTL differential and the
+v1/v2-C access to `R32..R63` (v2-L only), 16-byte atomics, shared/constant
+128-bit memory, scoped class-7 64-bit atomic RTL decode, other 64-bit vector
+memory in the RTL narrow-address path, 64-bit vector/type conversions beyond
+the bounded scalar set, v2-L 64-bit classes and `FP64` (spec-only), and gem5
+interpreter coverage for the new class-7 64-bit ALU/memory ops (the gem5
+interpreter is not updated in this slice).  Verification evidence for the RTL differential and the
 compiler vectors is recorded in `docs/06-verification.md` and
 `docs/13-real-gpu-roadmap.md` (G1/G2/G3).
 

@@ -31,6 +31,10 @@ python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
 # Bounded 64-bit integer ALU corpus (mul/div/rem/min/max/neg/not + immediates)
 python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
   --seeds 16 --instructions 150 --kind i64
+
+# Bounded 128-bit vector global-memory corpus (LDG/STG/LD/ST .128)
+python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
+  --seeds 8 --instructions 60 --kind mem128
 ```
 
 The harness also asserts that the RTL executed exactly the assembled
@@ -60,6 +64,13 @@ truncated image or a skipped body cannot silently pass.
   operations and compares. The epilogue dumps R1..R27/P0..P7 and the runner
   compares the whole register/predicate and memory windows against the
   emulator.
+- `--kind mem128`: bounded G2.10 128-bit global loads/stores (`LDG`/`STG`/
+  `LD`/`ST` with `typ=7`) using aligned even four-register windows
+  (`R2..R5` .. `R24..R27`), naturally 16-byte-aligned offsets 0..240 in steps
+  of 16 over the same 256-byte per-lane region, optional predication and
+  per-component integer operations inside the windows.  The epilogue dumps
+  R1..R27/P0..P7 and the whole register/predicate and memory windows are
+  compared against the emulator.
 - `--kind i64`: aligned pair operations over `R2:R3..R26:R27` covering the
   v1 64-bit words, class-7 bitwise/shifts/compares/select/extend/LEA.64,
   `NEG64`/`NOT64`, the op-31 `MUL64`/`DIV64`/`REM64`/`MIN64`/`MAX64`
@@ -68,10 +79,11 @@ truncated image or a skipped body cannot silently pass.
   the bounded fixed-64-step RTL unit; the watchdog is enlarged for this kind.
 - Nothing in this corpus is performance evidence; cycles are recorded to show
   the RTL run and to detect a runaway.
-- Not covered yet: 128-bit memory accesses, unaligned/byte/half-word lanes,
-  atomics, shared/constant/local memory, cache operators, MMU translation,
-  miss-driven eviction/coalescing stress, control flow/divergence, fault
-  injection, uniform registers, FP conversions, MMA, and a coverage report.
+- Not covered yet: unaligned/byte/half-word lanes, shared/constant 128-bit
+  memory, atomics, shared/constant/local memory, cache operators, MMU
+  translation, miss-driven eviction/coalescing stress, control flow/divergence,
+  fault injection, uniform register windows, FP conversions, MMA, and a
+  coverage report.
   Opcodes absent from the RTL are excluded rather than expected to fault.
 
 A mismatch is a real differential failure: minimize it, decide whether the

@@ -1306,9 +1306,9 @@ class TestEmulatorCore(unittest.TestCase):
         self.assertEqual(_u32(memory, 0x104), 0x5678)
         self.assertEqual(_u32(memory, 0x108), 0x1234)
 
-    def test_shared_128bit_load_store(self) -> None:
-        # Cooperative-matrix staging width: four registers / 16 bytes per
-        # lane through shared memory, then back out to global memory.
+    def test_shared_128bit_load_store_rejected(self) -> None:
+        # G2.10 bounds 128-bit memory to global LDG/STG/LD/ST.  Shared 128-bit
+        # LDS/STS are unsupported and must fault loudly (ILLEGAL_INSTRUCTION).
         source = """
             MOV R2, 0
             MOV R10, 0x100
@@ -1325,8 +1325,9 @@ class TestEmulatorCore(unittest.TestCase):
         payload = bytes(range(16))
         memory[0x100:0x110] = payload
         result = _run_source(source, memory=memory)
-        self.assertTrue(result.ok, result.fault)
-        self.assertEqual(bytes(memory[0x200:0x210]), payload)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.code, 1)
+        self.assertEqual(memory[0x200:0x210], bytes(16))
 
     def test_wide_access_alignment_and_window_faults(self) -> None:
         # Misaligned 128-bit global load.

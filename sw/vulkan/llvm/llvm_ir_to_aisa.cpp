@@ -90,11 +90,22 @@ std::vector<std::string> words(const std::string& s) {
     return out;
 }
 
+bool is_vec4_ty(const std::string& ty) {
+    return ty == "<4 x i32>" || ty == "<4 x float>";
+}
+
+std::string vec4_elem_ty(const std::string& ty) {
+    if (ty == "<4 x i32>") return "i32";
+    if (ty == "<4 x float>") return "float";
+    return "";
+}
+
 uint32_t type_size(const std::string& ty) {
     if (ty == "i1" || ty == "i8") return 1;
     if (ty == "i16" || ty == "half") return 2;
     if (ty == "i32" || ty == "float") return 4;
     if (ty == "i64" || ty == "double" || ty == "ptr") return 8;
+    if (is_vec4_ty(ty)) return 16;
     return 0;
 }
 
@@ -159,6 +170,12 @@ private:
     bool lower_gep(const std::string& lhs, const std::string& rest);
     bool lower_load(const std::string& lhs, const std::string& rest);
     bool lower_store(const std::string& rest);
+    bool lower_extractelement(const std::string& lhs,
+                              const std::string& rest);
+    bool lower_insertelement(const std::string& lhs,
+                             const std::string& rest);
+    bool vec_source_operand(const std::string& raw, const std::string& ty,
+                            int* reg);
     bool lower_phi(const std::string& lhs, const std::string& rest);
     bool lower_branch(const std::string& rest);
     bool lower_switch(const std::string& rest);
@@ -175,6 +192,7 @@ private:
     void materialize_i64(int base, uint64_t v);
     void materialize_float(int rd, double f);
     int alloc_regs(int n);
+    int alloc_vec4();
     void free_regs(int r, int n);
     int alloc_pred();
     void free_pred(int p);
@@ -268,6 +286,10 @@ private:
     int next_pred_ = 0;
     int value_limit_ = kNormalValueEnd;
     bool used_regs_[32] = {};
+    // Reference counts let extractelement alias a component of a 128-bit
+    // vector window without copying it; alloc_regs/free_regs manage the
+    // underlying physical registers through these counts.
+    int reg_refs_[32] = {};
     bool used_preds_[8] = {};
     std::map<std::string, int> uses_left_;
     std::set<std::string> pinned_;
@@ -284,17 +306,23 @@ bool Backend::fail(const std::string& msg) {
 
 int Backend::alloc_regs(int n) {
     if (n <= 0) return -1;
+    auto take = [&](int r) {
+        for (int i = 0; i < n; ++i) {
+            used_regs_[r + i] = true;
+            reg_refs_[r + i] = 1;
+        }
+    };
     if (n == 1) {
         for (int r = 1; r < value_limit_; ++r) {
-            if (!used_regs_[r]) {
-                used_regs_[r] = true;
+            if (reg_refs_[r] == 0) {
+                take(r);
                 return r;
             }
         }
     } else if (n == 2) {
         for (int r = 2; r + 1 < value_limit_; r += 2) {
-            if (!used_regs_[r] && !used_regs_[r + 1]) {
-                used_regs_[r] = used_regs_[r + 1] = true;
+            if (reg_refs_[r] == 0 && reg_refs_[r + 1] == 0) {
+                take(r);
                 return r;
             }
         }
@@ -303,9 +331,10 @@ int Backend::alloc_regs(int n) {
         // contiguous GPR run.
         for (int r = 1; r + n - 1 < value_limit_; ++r) {
             bool free = true;
-            for (int i = 0; i < n && free; ++i) free = !used_regs_[r + i];
+            for (int i = 0; i < n && free; ++i)
+                free = reg_refs_[r + i] == 0;
             if (free) {
-                for (int i = 0; i < n; ++i) used_regs_[r + i] = true;
+                take(r);
                 return r;
             }
         }
@@ -317,9 +346,32 @@ int Backend::alloc_regs(int n) {
     return -1;
 }
 
+int Backend::alloc_vec4() {
+    // G2.10: 128-bit vector values live in an aligned even four-register GPR
+    // window (base 2, 4, ...; window must end before the scratch registers).
+    for (int r = 2; r + 3 < value_limit_; r += 2) {
+        bool free = true;
+        for (int i = 0; i < 4 && free; ++i)
+            free = reg_refs_[r + i] == 0;
+        if (free) {
+            for (int i = 0; i < 4; ++i) {
+                used_regs_[r + i] = true;
+                reg_refs_[r + i] = 1;
+            }
+            return r;
+        }
+    }
+    fail("LLVM backend: no free aligned even four-register GPR window for a "
+         "128-bit vector value (liveness allocation failed)");
+    return -1;
+}
+
 void Backend::free_regs(int r, int n) {
     if (r < 0) return;
-    for (int i = 0; i < n && r + i < 32; ++i) used_regs_[r + i] = false;
+    for (int i = 0; i < n && r + i < 32; ++i) {
+        if (reg_refs_[r + i] > 0) --reg_refs_[r + i];
+        if (reg_refs_[r + i] == 0) used_regs_[r + i] = false;
+    }
 }
 
 int Backend::alloc_pred() {
@@ -348,7 +400,16 @@ int Backend::label_for(const std::string& name) {
 
 bool Backend::parse_typed(const std::string& part, std::string* ty,
                           std::string* value) const {
-    const std::vector<std::string> w = words(part);
+    const std::string p = trim(part);
+    if (p.empty()) return false;
+    if (p[0] == '<') {
+        const size_t end = p.find('>');
+        if (end == std::string::npos) return false;
+        *ty = p.substr(0, end + 1);
+        *value = trim(p.substr(end + 1));
+        return !value->empty();
+    }
+    const std::vector<std::string> w = words(p);
     if (w.empty()) return false;
     if (w.size() == 1) {
         *ty = "";
@@ -528,7 +589,7 @@ void Backend::release_operands(const std::vector<std::string>& names) {
 
 void Backend::maybe_release(const std::string& name) {
     auto it = uses_left_.find(name);
-    if (it == uses_left_.end()) return;
+    if (it == uses_left_.end() || it->second <= 0) return;
     if (--it->second > 0) return;
     if (pinned_.count(name)) return;
     auto vit = vals_.find(name);
@@ -916,6 +977,17 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
     if (op == "bitcast") {
         if (type_size(from_ty) != type_size(to_ty))
             return fail("LLVM backend: bitcast between different sizes");
+        if (is_vec4_ty(from_ty) && is_vec4_ty(to_ty)) {
+            if ((v.kind != Val::Reg && v.kind != Val::Ptr) || v.nregs != 4)
+                return fail("LLVM backend: vector bitcast operand is not a "
+                            "four-register GPR window");
+            int rd = alloc_vec4();
+            if (rd < 0) return false;
+            for (int i = 0; i < 4; ++i)
+                b_.emit(aisa::make_mov(rd + i, v.reg + i));
+            vals_[lhs] = Val{Val::Reg, to_ty, rd, 4, 0, 0, 0};
+            return true;
+        }
         int n = type_size(to_ty) == 8 ? 2 : 1;
         int rd = alloc_regs(n);
         if (rd < 0) return false;
@@ -1387,11 +1459,15 @@ bool Backend::coop_muladd(int dst, int a, int b, int c, bool integer) {
                 }
             }
         }
-        b_.emit(aisa::make_lds(22, kScratchE, c + t * 32, aisa::TYP_128));
+        // Shared 128-bit accesses are outside the bounded G2.10 contract;
+        // stage the four C/D words as two little-endian 64-bit pairs.
+        b_.emit(aisa::make_lds64(22, kScratchE, c + t * 32));
+        b_.emit(aisa::make_lds64(24, kScratchE, c + t * 32 + 8));
         b_.emit(aisa::make_mma(integer ? aisa::mma::M16N8K16
                                        : aisa::mma::M16N8K16_F16,
                                22, 16, 20, 22));
-        b_.emit(aisa::make_sts(kScratchE, 22, dst + t * 32, aisa::TYP_128));
+        b_.emit(aisa::make_sts64(kScratchE, 22, dst + t * 32));
+        b_.emit(aisa::make_sts64(kScratchE, 24, dst + t * 32 + 8));
     }
     return true;
 }
@@ -2939,12 +3015,22 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
     const std::vector<std::string> parts = split_top(rest, ',');
     if (parts.size() < 3)
         return fail("LLVM backend: malformed getelementptr");
-    std::string head = parts[0];
+    std::string head = trim(parts[0]);
     {
-        const std::vector<std::string> hw = words(head);
-        if (hw.size() < 2)
+        if (head.empty())
             return fail("LLVM backend: malformed getelementptr head");
-        head = hw.back();
+        if (head[0] == '<') {
+            const size_t end = head.find('>');
+            if (end == std::string::npos)
+                return fail("LLVM backend: malformed getelementptr vector "
+                            "type");
+            head = head.substr(0, end + 1);
+        } else {
+            const std::vector<std::string> hw = words(head);
+            if (hw.size() < 2)
+                return fail("LLVM backend: malformed getelementptr head");
+            head = hw.back();
+        }
     }
     const uint32_t stride_unit = type_size(head);
     if (stride_unit == 0)
@@ -3036,9 +3122,21 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
 bool Backend::lower_load(const std::string& lhs, const std::string& rest) {
     const std::vector<std::string> parts = split_top(rest, ',');
     if (parts.size() < 2) return fail("LLVM backend: malformed load");
-    const std::vector<std::string> tw = words(parts[0]);
-    if (tw.empty()) return fail("LLVM backend: malformed load type");
-    const std::string ty = tw.back();
+    std::string ty;
+    {
+        const std::string t = trim(parts[0]);
+        if (t.empty()) return fail("LLVM backend: malformed load type");
+        if (t[0] == '<') {
+            const size_t end = t.find('>');
+            if (end == std::string::npos)
+                return fail("LLVM backend: malformed vector load type");
+            ty = t.substr(0, end + 1);
+        } else {
+            const std::vector<std::string> tw = words(t);
+            if (tw.empty()) return fail("LLVM backend: malformed load type");
+            ty = tw.back();
+        }
+    }
     std::string pty, pv;
     if (!parse_typed(parts[1], &pty, &pv))
         return fail("LLVM backend: malformed load pointer");
@@ -3046,6 +3144,33 @@ bool Backend::lower_load(const std::string& lhs, const std::string& rest) {
     if (!resolve(pv, pty, &p)) return false;
     if (p.kind != Val::Ptr)
         return fail("LLVM backend: load from a non-pointer value");
+    if (is_vec4_ty(ty)) {
+        // G2.10: <4 x i32>/<4 x float> storage-buffer loads lower to one
+        // naturally 16-byte-aligned LDG.128 into an even four-register window.
+        if (p.space == Val::Space::Shared)
+            return fail("LLVM backend: 128-bit shared-memory loads are not "
+                        "supported (bounded global path only)");
+        if (p.space != Val::Space::Global)
+            return fail("LLVM backend: 128-bit vector loads are only "
+                        "supported from global storage buffers");
+        if (p.const_offset % 16 != 0)
+            return fail("LLVM backend: misaligned 128-bit global load "
+                        "(constant offset " +
+                        std::to_string(p.const_offset) +
+                        " is not 16-byte aligned)");
+        const int base = p.reg;
+        const int coff = p.const_offset;
+        // The pointer operand is read by this load and dead afterwards when
+        // it has no remaining uses; release its pair so the four-register
+        // destination window can reuse the registers.  The AISA read of the
+        // base pair completes before the load writes its destination.
+        if (uses_left_[pv] == 1) maybe_release(pv);
+        const int rd = alloc_vec4();
+        if (rd < 0) return false;
+        b_.emit(aisa::make_ldg(rd, base, coff, aisa::TYP_128));
+        vals_[lhs] = Val{Val::Reg, ty, rd, 4, 0, 0, 0};
+        return true;
+    }
     const uint32_t size = type_size(ty);
     if (size == 0 || size > 8)
         return fail("LLVM backend: unsupported load type " + ty);
@@ -3074,6 +3199,200 @@ bool Backend::lower_load(const std::string& lhs, const std::string& rest) {
     return true;
 }
 
+bool Backend::vec_source_operand(const std::string& raw,
+                                 const std::string& ty, int* reg) {
+    const std::string v = trim(raw);
+    if (v.empty()) return fail("LLVM backend: empty 128-bit vector operand");
+    if (v[0] == '%') {
+        Val val;
+        if (!resolve(v, ty, &val)) return false;
+        if ((val.kind != Val::Reg && val.kind != Val::Ptr) ||
+            val.nregs != 4)
+            return fail("LLVM backend: 128-bit vector operand is not a "
+                        "four-register GPR window");
+        if ((val.reg & 1) != 0 || val.reg < 0 || val.reg + 3 > 28)
+            return fail("LLVM backend: 128-bit vector operand is not an "
+                        "aligned even four-register GPR window");
+        *reg = val.reg;
+        return true;
+    }
+    // Constant vector or zeroinitializer/undef/poison: materialise into the
+    // even four-register scratch window R24..R27 (kScratchA..kScratchD).
+    const int base = kScratchA;
+    if (v == "zeroinitializer" || v == "undef" || v == "poison") {
+        for (int i = 0; i < 4; ++i) materialize_int(base + i, 0);
+        *reg = base;
+        return true;
+    }
+    if (v.front() == '<' && v.back() == '>') {
+        const std::string body = trim(v.substr(1, v.size() - 2));
+        const std::vector<std::string> elems = split_top(body, ',');
+        if (elems.size() != 4)
+            return fail("LLVM backend: 128-bit vector constant must have "
+                        "four elements");
+        const std::string ety = vec4_elem_ty(ty);
+        for (int i = 0; i < 4; ++i) {
+            const std::string el = trim(elems[i]);
+            const size_t sp = el.find(' ');
+            if (sp == std::string::npos)
+                return fail("LLVM backend: malformed 128-bit vector constant "
+                            "element");
+            const std::string cty = trim(el.substr(0, sp));
+            const std::string cval = trim(el.substr(sp + 1));
+            if (cty != ety)
+                return fail("LLVM backend: 128-bit vector constant element "
+                            "type mismatch");
+            Val ev;
+            if (!resolve(cval, cty, &ev)) return false;
+            if (ev.kind == Val::ImmInt) {
+                materialize_int(base + i, ev.imm);
+            } else if (ev.kind == Val::ImmFloat) {
+                materialize_float(base + i, ev.fimm);
+            } else if (ev.kind == Val::Reg) {
+                b_.emit(aisa::make_mov(base + i, ev.reg));
+            } else {
+                return fail("LLVM backend: unsupported 128-bit vector "
+                            "constant element");
+            }
+        }
+        *reg = base;
+        return true;
+    }
+    return fail("LLVM backend: 128-bit vector source must be an SSA value "
+                "or constant vector");
+}
+
+bool Backend::lower_extractelement(const std::string& lhs,
+                                   const std::string& rest) {
+    const std::vector<std::string> parts = split_top(rest, ',');
+    if (parts.size() != 2)
+        return fail("LLVM backend: malformed extractelement");
+    std::string vty, vv, ity, iv;
+    if (!parse_typed(parts[0], &vty, &vv) ||
+        !parse_typed(parts[1], &ity, &iv))
+        return fail("LLVM backend: malformed extractelement operands");
+    if (!is_vec4_ty(vty))
+        return fail("LLVM backend: extractelement supports only <4 x i32> / "
+                    "<4 x float>");
+    Val v, idx;
+    if (!resolve(vv, vty, &v)) return false;
+    if ((v.kind != Val::Reg && v.kind != Val::Ptr) || v.nregs != 4)
+        return fail("LLVM backend: extractelement vector is not a "
+                    "four-register GPR window");
+    if (!resolve(iv, ity, &idx) || idx.kind != Val::ImmInt ||
+        idx.imm < 0 || idx.imm > 3)
+        return fail("LLVM backend: extractelement index must be constant "
+                    "0..3");
+    // Alias the component inside the loaded/live vector window instead of
+    // copying; the reference count keeps the physical register alive until
+    // both the vector value and every extracted component are released.
+    const int rd = v.reg + static_cast<int>(idx.imm);
+    if (reg_refs_[rd] <= 0)
+        return fail("LLVM backend: extractelement component register is "
+                    "not live");
+    ++reg_refs_[rd];
+    used_regs_[rd] = true;
+    vals_[lhs] = Val{Val::Reg, vec4_elem_ty(vty), rd, 1, 0, 0, 0};
+    return true;
+}
+
+bool Backend::lower_insertelement(const std::string& lhs,
+                                  const std::string& rest) {
+    const std::vector<std::string> parts = split_top(rest, ',');
+    if (parts.size() != 3)
+        return fail("LLVM backend: malformed insertelement");
+    std::string vty, vv, ety, ev, ity, iv;
+    if (!parse_typed(parts[0], &vty, &vv) ||
+        !parse_typed(parts[1], &ety, &ev) ||
+        !parse_typed(parts[2], &ity, &iv))
+        return fail("LLVM backend: malformed insertelement operands");
+    if (!is_vec4_ty(vty))
+        return fail("LLVM backend: insertelement supports only <4 x i32> / "
+                    "<4 x float>");
+    if (ety != vec4_elem_ty(vty))
+        return fail("LLVM backend: insertelement element type mismatch");
+    Val idx;
+    if (!resolve(iv, ity, &idx) || idx.kind != Val::ImmInt ||
+        idx.imm < 0 || idx.imm > 3)
+        return fail("LLVM backend: insertelement index must be constant 0..3");
+    Val elem;
+    if (!resolve(ev, ety, &elem)) return false;
+    int er = -1;
+    if (!reg_of(elem, kScratchE, &er)) return false;
+    const bool zero_src =
+        vv == "zeroinitializer" || vv == "undef" || vv == "poison";
+    const bool literal_src = vv.size() >= 2 && vv.front() == '<' &&
+                             vv.back() == '>';
+    Val vec;
+    if (!zero_src && !literal_src) {
+        if (!resolve(vv, vty, &vec)) return false;
+        if ((vec.kind != Val::Reg && vec.kind != Val::Ptr) || vec.nregs != 4)
+            return fail("LLVM backend: insertelement source is not a "
+                        "four-register GPR window");
+    }
+    // An insert chain (the usual way a stored vector is assembled) can reuse
+    // the source window in place when this is the source's final use and no
+    // extracted/aliased component still references it.  This keeps register
+    // pressure bounded on large vector/matrix shaders.
+    bool reuse = false;
+    if (!zero_src && !literal_src && !pinned_.count(vv) &&
+        uses_left_[vv] == 1) {
+        reuse = true;
+        for (int i = 0; i < 4; ++i)
+            if (reg_refs_[vec.reg + i] != 1) reuse = false;
+    }
+    int rd = -1;
+    if (reuse) {
+        rd = vec.reg;
+        // Suppress the later release_operands() for the SSA source: the new
+        // value now owns the same four-register window.
+        uses_left_.erase(vv);
+    } else {
+        rd = alloc_vec4();
+        if (rd < 0) return false;
+        if (zero_src) {
+            for (int i = 0; i < 4; ++i)
+                b_.emit(aisa::make_mov_imm(rd + i, 0));
+        } else if (literal_src) {
+            const std::string body = trim(vv.substr(1, vv.size() - 2));
+            const std::vector<std::string> elems = split_top(body, ',');
+            if (elems.size() != 4)
+                return fail("LLVM backend: 128-bit vector constant must have "
+                            "four elements");
+            for (int i = 0; i < 4; ++i) {
+                const std::string el = trim(elems[i]);
+                const size_t sp = el.find(' ');
+                if (sp == std::string::npos)
+                    return fail("LLVM backend: malformed 128-bit vector "
+                                "constant element");
+                const std::string cty = trim(el.substr(0, sp));
+                const std::string cval = trim(el.substr(sp + 1));
+                if (cty != ety)
+                    return fail("LLVM backend: 128-bit vector constant "
+                                "element type mismatch");
+                Val ev;
+                if (!resolve(cval, cty, &ev)) return false;
+                if (ev.kind == Val::ImmInt) {
+                    materialize_int(rd + i, ev.imm);
+                } else if (ev.kind == Val::ImmFloat) {
+                    materialize_float(rd + i, ev.fimm);
+                } else if (ev.kind == Val::Reg) {
+                    b_.emit(aisa::make_mov(rd + i, ev.reg));
+                } else {
+                    return fail("LLVM backend: unsupported 128-bit vector "
+                                "constant element");
+                }
+            }
+        } else {
+            for (int i = 0; i < 4; ++i)
+                b_.emit(aisa::make_mov(rd + i, vec.reg + i));
+        }
+    }
+    b_.emit(aisa::make_mov(rd + static_cast<int>(idx.imm), er));
+    vals_[lhs] = Val{Val::Reg, vty, rd, 4, 0, 0, 0};
+    return true;
+}
+
 bool Backend::lower_store(const std::string& rest) {
     const std::vector<std::string> parts = split_top(rest, ',');
     if (parts.size() < 2) return fail("LLVM backend: malformed store");
@@ -3083,10 +3402,29 @@ bool Backend::lower_store(const std::string& rest) {
     std::string pty, pv;
     if (!parse_typed(parts[1], &pty, &pv))
         return fail("LLVM backend: malformed store pointer");
-    Val val, p;
-    if (!resolve(v, ty, &val) || !resolve(pv, pty, &p)) return false;
+    Val p;
+    if (!resolve(pv, pty, &p)) return false;
     if (p.kind != Val::Ptr)
         return fail("LLVM backend: store to a non-pointer value");
+    if (is_vec4_ty(ty)) {
+        if (p.space == Val::Space::Shared)
+            return fail("LLVM backend: 128-bit shared-memory stores are not "
+                        "supported (bounded global path only)");
+        if (p.space != Val::Space::Global)
+            return fail("LLVM backend: 128-bit vector stores are only "
+                        "supported to global storage buffers");
+        if (p.const_offset % 16 != 0)
+            return fail("LLVM backend: misaligned 128-bit global store "
+                        "(constant offset " +
+                        std::to_string(p.const_offset) +
+                        " is not 16-byte aligned)");
+        int vr = -1;
+        if (!vec_source_operand(v, ty, &vr)) return false;
+        b_.emit(aisa::make_stg(p.reg, vr, p.const_offset, aisa::TYP_128));
+        return true;
+    }
+    Val val;
+    if (!resolve(v, ty, &val)) return false;
     if (val.kind == Val::Ptr)
         return fail("LLVM backend: storing pointers is not supported");
     const uint32_t size = type_size(ty);
@@ -4269,6 +4607,10 @@ bool Backend::lower_instr(const std::string& lhs, const std::string& text) {
     if (op == "getelementptr") return lower_gep(lhs, rest);
     if (op == "load") return lower_load(lhs, rest.substr(4));
     if (op == "store") return lower_store(rest.substr(5));
+    if (op == "extractelement")
+        return lower_extractelement(lhs, rest.substr(op.size()));
+    if (op == "insertelement")
+        return lower_insertelement(lhs, rest.substr(op.size()));
     if (op == "phi") return lower_phi(lhs, rest.substr(3));
     if (op == "br") return lower_branch(rest.substr(2));
     if (op == "switch") return lower_switch(rest.substr(6));
