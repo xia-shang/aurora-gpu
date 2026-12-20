@@ -105,11 +105,13 @@ Merged on master:
 
 
 Still open: real CTS/dEQP subset, true per-SIMD32 datapaths, full
-scalar/SGPR split, 64+/256 KiB-class physical RF banking beyond the bounded
-index-banked vector-RF/collector increment, export bus and wave64, physical
-four-TMU/SM sampler replication and a shared L0/instruction cache (the opt-in
-G6.6s four-slice requester front-end adds four requester context slots per CU
-over one shared sampler/cache), true
+scalar/SGPR split (A3.2 bounded opt-in scalar/uniform ALU + 16-record scalar
+export bus merged locally; full uniform scheduler split and per-lane fragment
+export remain open), 64+/256 KiB-class physical RF banking beyond the bounded
+index-banked vector-RF/collector increment, wave64, physical four-TMU/SM
+sampler replication and a shared L0/instruction cache (the opt-in G6.6s
+four-slice requester front-end adds four requester context slots per CU over
+one shared sampler/cache), true
 graphics/compute overlap on separate physical pipelines, async multi-queue
 DMA/copy and scanout translation, mid-DRAW/graphics state save/restore and a
 general multi-workgroup checkpoint scheduler beyond the opt-in single-CU A2f
@@ -310,8 +312,9 @@ Safe parallel bundles:
   against a real binary and reports SKIP when `DEQP_VK_BIN` is absent.
 - The checked-in default is 1 CU x 2 warps with one time-multiplexed SIMD32
   datapath; the opt-in wide build is a 2-CU cluster x 4 wave32 streams. Target
-  scale (4 CUs × 4 schedulers × 16 warps, per-SIMD32 datapaths, scalar/SGPR
-  split, RF banking/export, 4 TMUs/SM, wave64 compute-only) remains future
+  scale (4 CUs × 4 schedulers × 16 warps, per-SIMD32 datapaths, scalar/uniform
+  split (bounded scalar/export slice in branch), RF banking, 4 TMUs/SM,
+  wave64 compute-only) remains future
   work (the read-only shared L1T texture cache across CU TMUs landed opt-in in
   G6.6q and the four-slice requester front-end landed opt-in in G6.6s;
   physical four-sampler replication and shared L0/instruction caches remain
@@ -341,8 +344,8 @@ covers the six completed slices (G8.4 timing v4, G4.4 DTLB invalidation, G6.5j
 quad ROP, G6.9g secondary command buffers, G5.4 robust descriptors, G6.6s
 four-slice texture requester contexts). The Ready queue is currently empty
 because all five previously Ready slices (A5d.2, G6.6r.2, G4.2g.2, A3.2, A2h)
-were launched as the batch-8 parallel swarm; A2h is merged locally (combined batch-8
-verification pending) and the other four are in progress. See **§11** for the real-world scenario mapping,
+were launched as the batch-8 parallel swarm; A2h and A3.2 are merged locally (batch-8 combined
+verification pending) and the other three are in progress. See **§11** for the real-world scenario mapping,
 active slice tracking, backlog structure and acceptance blueprint.
 
 ## 8. Evidence rules
@@ -425,7 +428,7 @@ loud rejection for unsupported combinations.
 
 | Scenario | Representative workload | Required GPU capability | Ready next slices | Recent/current foundation | Backlog / follow-ups |
 |---|---|---|---|---|---|
-| **Real-time 3D rendering** | Headless game/engine frames: indexed/instanced meshes, textured materials, depth/shadow layers, MSAA, UI-over-scene blends | Fast fixed-function pipeline: raster/early-Z/Hi-Z, ROP fill rate, texture pipes, render-pass composition, predictable shader execution | A3.2 scalar/SGPR + export bus (batch-8 active); multi-subpass/input attachments backlog after bounded secondary command buffers landed | Immediate-mode RTL PA→raster→early-Z/Hi-Z→FS→ROP; render-pass draw-only secondary command-buffer inheritance/execution (single subpass); 1×/4×/8× MSAA, stencil-aware Hi-Z + all-eight early-Z, 4 varying blocks, dynamic colour/depth-stencil resolve, opt-in dual-lane 1× ROP, opt-in banked RF/collector | G6.5j.2 full 4–8 px/cycle ROP/wide MSAA-early-Z/per-fragment atomics; G3.4 4-scheduler/64+ RF/wave64; graphics-v2 umbrella; hardware geometry/tessellation decision only with measurement |
+| **Real-time 3D rendering** | Headless game/engine frames: indexed/instanced meshes, textured materials, depth/shadow layers, MSAA, UI-over-scene blends | Fast fixed-function pipeline: raster/early-Z/Hi-Z, ROP fill rate, texture pipes, render-pass composition, predictable shader execution | A3.2 scalar/uniform + export bus merged locally (batch-8 verification pending); multi-subpass/input attachments backlog after bounded secondary command buffers landed | Immediate-mode RTL PA→raster→early-Z/Hi-Z→FS→ROP; render-pass draw-only secondary command-buffer inheritance/execution (single subpass); 1×/4×/8× MSAA, stencil-aware Hi-Z + all-eight early-Z, 4 varying blocks, dynamic colour/depth-stencil resolve, opt-in dual-lane 1× ROP, opt-in banked RF/collector | G6.5j.2 full 4–8 px/cycle ROP/wide MSAA-early-Z/per-fragment atomics; G3.4 4-scheduler/64+ RF/wave64; graphics-v2 umbrella; hardware geometry/tessellation decision only with measurement |
 | **Textures, materials and shadowed scenes** | Dense material sets, mip/trilinear/anisotropic sampling, cube/array/3D shadow maps, compressed assets, alpha-tested/alpha-to-coverage foliage | 4 TMUs/SM throughput, shared L0/L1T/instruction caching, full LOD/Grad/anisotropy/shadow breadth, exact compressed decode and partial-edge/copy behavior | G6.6r.2 bounded ASTC HDR/3-partition/nonstandard footprint and partial compressed-copy breadth (batch-8 active) | All 14 standard 2D ASTC LDR footprints, 2D arrays/cube/cube-array/3D volumes, rotated ellipse + volume anisotropy, cube/3D shadow compare, explicit Grad/nonzero Lod lowering, opt-in shared cross-CU L1T service | G6.6q.2 production 4-TMU/SM scale-out + coherent shared L0 instruction cache + MMU-translated texture addresses; ASTC HDR/volume/compressed-volume breadth |
 | **General Vulkan compute (non-tensor)** | Post-processing/tonemap/blur chains, image-processing kernels, physics/particle simulation, storage-image and atomic-heavy workloads | Broad storage-buffer/image and descriptor-indexing semantics, robust access/null descriptors, subgroup/shared-memory/barrier/atomic breadth, scalar/SGPR efficiency, queue overlap | A5d.2 true graphics/compute physical overlap (batch-8 active); G5.4 robust descriptors and image descriptor arrays landed; broader descriptor-indexing backlog | Vulkan 1.3 compute subset through LLVM-only compiler and RefBackend/RTL SimBackend; 2D/3D dispatch, storage images, atomics, wave32 subgroup, scalar 64-bit with shaderInt64 advertised, bounded 128-bit global vector memory, timeline/conditional/query paths, dedicated engine classes and bounded async DMA copy master | G5 compute-breadth umbrella (RTL BDA path, broader descriptor/image classes and scope semantics, compiler-op breadth driven by real shaders); A3.4 multi-scheduler/RF scale-out; multi-queue async compute overlap after A5d.2 |
 | **Asset streaming, transfers and memory-bound work** | Async buffer/image uploads, mip generation/copies, vertex/index staging, compute kernels bottlenecked by cache/DRAM behavior | Efficient copy/fill DMA independent of shader/CP execution, cache/line/sector policy, controller timing/fairness, bandwidth/occupancy evidence | G4.2g.2 128 B L2 line/write-back mode, compressed backing and per-request cache-policy sideband (batch-8 active) | 1/2/4/8/16-slice L2, banked/pipelined fabric, FR-FCFS-like QoS, sector-fill MSHRs, ECC scrub/compression, opt-in bounded 4-entry/4-bank open-row/refresh/aging memory controller; A5d async COPY/FILL/list DMA with completion records/fences/IRQ and compute-overlap evidence | Full multi-outstanding DRAM protocol, cache-policy sideband breadth, 128 B lines, scanout/display translation (explicitly deferred scope) |
@@ -441,7 +444,7 @@ loud rejection for unsupported combinations.
 | Done (batch 7) | **G5.4** robust access/null descriptors + image-array/update-after-bind descriptor breadth | Real compute/graphics shaders index image/sampler arrays with partially bound/update-after-bind descriptors; needed for dEQP breadth. Bounded robustBufferAccess/nullDescriptor and 2..32 image descriptor arrays landed; dynamic descriptor offsets and remaining image robustness formats open | Feature query/validation matrix, RefBackend+RTL differentials, explicit loud unsupported forms |
 | In progress (batch 8) | **G6.6r.2** ASTC HDR/3-partition/nonstandard footprint + partial compressed-copy breadth | Extends the landed all-14 LDR ASTC contract toward content-pipeline asset breadth | Shared exact integer decoder/RTL/RefBackend bytes, edge/copy negative matrix, no silent overclaim |
 | In progress (batch 8) | **G4.2g.2** 128 B L2 line/write-back + compressed backing + per-request policy sideband | Memory-bound workloads need bigger line/policy options beyond the bounded 64 B controller profile | Exact coherence/ECC/compression/atomic behavior, opt-in bandwidth/cycles, default 64 B contract unchanged |
-| In progress (batch 8) | **A3.2** scalar/SGPR uniform datapath and export bus | Real shaders/compute spend issue/read bandwidth on uniform/address math; build on landed banked RF/collector | Chisel/Verilator/RTL exact corpus, measured issue/cycle/bank evidence, disjoint host window if needed |
+| Merged (batch 8, pending verification) | **A3.2** scalar/SGPR uniform datapath and export bus | Real shaders/compute spend issue/read bandwidth on uniform/address math; build on landed banked RF/collector | Chisel/Verilator/RTL exact corpus, measured issue/cycle/bank evidence, disjoint host window if needed |
 | Merged (batch 8, pending verification) | **A2h** protected queue doorbell and message-signalled interrupt | Multi-process OS integration needs isolated doorbells and efficient notification rather than shared polling | Firmware/RTL fault/IRQ tests, owner/queue validation, legacy path/cycle contracts unchanged |
 
 **Batch-7 verified foundation and current wave:** G8.4 offline analytical timing

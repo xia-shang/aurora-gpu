@@ -159,9 +159,12 @@ its resident wave32 streams are time-multiplexed on that datapath by the
 ready-mask scheduler; four resident warps do not mean four physical SIMD32
 pipelines. The wide model can have all four warps issue-ready and up to four
 memory instructions outstanding (four LSU slots), but still issues at most one
-warp instruction per CU per cycle. True per-SIMD32 datapaths, the scalar
-unit/SGPR split, vector-RF banking, the export bus and the wave64 compute-only
-option remain future A3 work. Evidence is in docs/06 §9: the wide model
+warp instruction per CU per cycle. True per-SIMD32 datapaths, a full
+scalar/uniform scheduler split, vector-RF banking, a per-lane fragment export
+bus and the wave64 compute-only option remain future A3 work; the bounded
+opt-in A3.2 branch slice adds a dedicated 32-bit scalar/uniform ALU and a
+16-record ordered scalar export bus (`SCALAR_*` `0x2480..0x24dc`) in its own
+profile while the default core/contracts stay unchanged. Evidence is in docs/06 §9: the wide model
 matches the fast model and emulator on the kernel corpus (including block-128
 4-warp workgroups on both CUs), all 27 checked aggregate counters sum the two
 per-CU windows, and the `cluster_grid` multi-workgroup kernel runs 10,055

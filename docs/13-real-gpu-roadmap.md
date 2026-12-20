@@ -793,7 +793,7 @@ reconvergence in RTL: a per-warp mask stack of depth 8, `BSSY`/`BSYNC`/
 opt-in bounded banked vector RF/operand collector (2/4/8 index banks, 1/2/4
 buffered collector entries, banked 64-bit pair writeback) with the default
 1 bank/0 entries unchanged; 32 GPRs/lane logical storage, the single issue
-port, 64+ GPR/256 KiB physical RF, scalar/SGPR split, MSHRs and the
+port, 64+ GPR/256 KiB physical RF, scalar/uniform split, MSHRs and the
 four-scheduler SM shell are still target. The functional PMU counters gained
 scoreboard/scheduler, shared-bank and `RF_*` register-file/collector fields.
 **Verification:** V0/V1/V2 + V3 L1 (calibration v2 on the current RTL + held-out v2: 4 PASS / 1 WARN / 0 FAIL; V3 open on structural gaps).
@@ -803,7 +803,7 @@ overlap G2.
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
 | G3.1 | SM shell: four sub-partition schedulers, GTO/loose-RR with age tracking, 16–32 resident warps, per-warp scoreboard and operand collector (D2). | RTL + scheduler/scoreboard unit TBs. | A warp stalls only on real dependencies; issue eligibility is checked by directed tests. |
-| G3.2 | Register file: 64+ registers/thread, banked 256 KiB/SM class RF, separate uniform file, wide operand reads (D3). **Partial:** opt-in index-banked vector RF + bounded operand collector + banked 64-bit pair writeback, `RF_*` evidence, standalone bench + full-RTL differential landed; default 1 bank/0 entries unchanged. | RF RTL + bank-conflict TB + synthesis/timing trial. | Directed bank patterns meet the read-port budget; the area/timing trial is recorded. |
+| G3.2 | Register file: 64+ registers/thread, banked 256 KiB/SM class RF, separate uniform file, wide operand reads (D3). **Partial:** opt-in index-banked vector RF + bounded operand collector + banked 64-bit pair writeback (`RF_*`), plus opt-in A3.2 bounded scalar/uniform ALU and scalar export bus (`SCALAR_*`, branch slice), evidence, standalone/Chisel/full-RTL differentials landed; default 1 bank/0 entries unchanged. | RF RTL + bank-conflict TB + synthesis/timing trial. | Directed bank patterns meet the read-port budget; the area/timing trial is recorded. |
 | G3.3 | Divergence in RTL: mask stack, `BSSY`/`BSYNC`/`PBREAK`, reconvergence tokens, subgroup ops. | Core changes + divergence TBs. | Divergent kernels execute and reconverge; the forward-progress rule is tested. |
 | G3.4 | LSU/coalescer v2: sector masks, same-word store merge, 1/2/4/8/16-byte lanes, multiple outstanding requests, per-sector MSHRs. | LSU RTL + random address-pattern differential. | Coalesced and serialised paths match the emulator; outstanding-request counters move as modelled. |
 | G3.5 | L1 v2: 32–64 KiB, 128 B lines/32 B sectors, set-associative, MSHRs, hit-under-miss, L1I MSHRs (D5). **First increments:** 32 KiB 2-way L1D (four MSHRs, 64 B lines/two 32 B sectors) and 32 KiB 2-way L1I (four MSHRs, 64 B lines). | Cache RTL + TB + formal/random checks. | Hit/miss/evict/replay behaviours pass; no starvation under a miss burst. |
@@ -889,9 +889,35 @@ overlap G2.
   and collection counters, measured opt-in cycle improvement, and negative
   configuration rejection in `RfSpec`; default build remains 1 bank/0 entries
   with all default contracts unchanged. **Not done:** 64+ GPRs/thread, 256
-  KiB/SM physical RF, independent scalar/SGPR datapath, 4 sub-partition
-  schedulers, area/timing trial, per-warp OoO, collector with `useMmu`, and
-  full physical multi-port banking; the G3 gate remains partial.
+  KiB/SM physical RF, full independent scalar/uniform scheduler/datapath
+  (bounded scalar ALU + scalar export bus in the opt-in A3.2 branch slice
+  below), 4 sub-partition schedulers, area/timing trial, per-warp OoO,
+  collector with `useMmu`, and full physical multi-port banking; the G3 gate
+  remains partial.
+* **A3.2 bounded scalar/uniform datapath and scalar export bus — branch slice
+  (opt-in).** `AuroraConfig.scalarExport` (default false; opt-in
+  `AURORA_SCALAR_EXPORT=1` with separate `build/rtl-scalar`/
+  `build/rtl-blocks-scalar`/`build/obj_dir_scalar` outputs; rejected with
+  `useMmu`, `rfBanks>1` or `operandCollectorEntries>0`) adds a dedicated
+  32-bit scalar lane `ScalarUniformUnit` executing eight bounded class-4
+  uniform ALU opcodes (`UADD/USUB/UAND/UOR/UXOR/USHL/USHR/USAR`) once per
+  warp from the existing 16-word uniform file (`UR0` hardwired zero) and
+  `UEXP` exporting one uniform word plus 16-bit tag through a round-robin
+  `ScalarExportBus` into a bounded 16-entry ordered ring. Host mode
+  validation accepts only mode 0; unsupported modes/reserved fields reject
+  loudly with sticky fault/count/last code/reject evidence; a full ring
+  back-pressures the warp with exact stall counters; a disabled bus faults
+  `UEXP` with code 8 (`EXPORT_FAULT`). Exact evidence lives in the disjoint
+  `SCALAR_*` window `0x2480..0x24dc` (capability/geometry, CTL/status,
+  accepted/popped/occupancy/stalls/rejects/faults/last, per-CU scalar
+  insts/reads/exports/export-stalls/inst-rejects/last-info, ring head/tail,
+  selected record meta/value, W1P pop/clear). The default profile elaborates
+  no scalar/export state, faults the opcodes as illegal instructions and
+  keeps all checked-in cycle contracts. Evidence: `tests/test_scalar_uniform.py`,
+  Chisel `ScalarSpec`, `tests/test_host_regs.py` disjointness, full-RTL
+  differential `tests/run_scalar_export_sim.py` (`scalar_export_sim_rtl`);
+  see docs/06 §9. Limits: not a separate issue port/scheduler or 64-register
+  uniform file, no compiler lowering, no per-lane fragment export bus.
 * **G3.4 partial (multiple outstanding requests, first increment).**
   `SIMTCore` now elaborates `AuroraConfig.lsuSlots` (default 2) independent
   memory-instruction slots. Each slot owns one warp access from decode to
@@ -988,8 +1014,12 @@ overlap G2.
   and the seed-14 `P3` mismatch is unchanged from master. **Still open:**
   128 B lines, L1I prefetch, a shared instruction cache/L0, and tag/data
   banking.  The read-only shared L1T texture cache across CU TMUs landed
-  opt-in in G6.6q. The four-slice texture requester front-end landed opt-in
-  in G6.6s. The G3 gate therefore remains partial.
+  for A3: true per-SIMD32 datapaths, full scalar/uniform scheduler split
+  (bounded scalar ALU + scalar export bus in the opt-in A3.2 branch slice),
+  vector RF banking beyond the bounded collector, per-lane fragment export
+  bus, shared L0/instruction cache (the read-only shared L1T texture cache
+  increment landed opt-in in G6.6q and the four-slice requester front-end in
+  G6.6s), more L2 slices with a pipelined
 * **A3 shader-cluster first increment (parameterised cluster / wide model).**
   `AuroraConfig.clusterCUs` groups complete CUs into a shader cluster
   (architectural default 2 CUs; fast simulation 1 CU). The fast model stays
@@ -1010,10 +1040,15 @@ overlap G2.
   32-lane SIMD datapath and one issue slot per cycle; the four resident wave32
   streams are time-multiplexed, not four physical SIMD32 engines, and the
   cluster grouping does not add a shared LDS, export bus or cache. Still open
-  for A3: true per-SIMD32 datapaths, scalar/SGPR split, vector RF banking,
-  export bus, shared L0/instruction cache (the read-only shared L1T texture
-  cache increment landed opt-in in G6.6q and the four-slice requester
-  front-end in G6.6s), more L2 slices with a pipelined
+  opt-in in G6.6q. The four-slice texture requester front-end landed opt-in in
+  G6.6s. The G3 gate therefore remains partial.
+* **A3.2 bounded scalar/uniform datapath and scalar export bus — branch slice
+  (opt-in).** See the G3 status bullet above: dedicated 32-bit scalar ALU for
+  eight bounded uniform ops, a 16-record ordered scalar export ring, the
+  disjoint `SCALAR_*` window `0x2480..0x24dc`, loud mode/disabled-bus
+  rejection and exact counters, with default cycle contracts unchanged. Full
+  scalar/uniform scheduler split, 64-register file and per-lane fragment export
+  remain future A3/scale-out work.
   arbiter, MMU/TLB hierarchy, cache-policy hints, and wave64 compute-only execution
   (wave32 only today).
 
@@ -1067,7 +1102,7 @@ overlap G2.
   scheduler eligible warp-cycles/grants, and shared bank conflicts/accesses/
   cycles. The metrics are documented in [perf](perf.md); no calibrated model.
 * **Still missing for the G3 exit gate:** G3.2 remainder (64+ GPRs, 256 KiB/SM
-  physical banked RF, independent scalar/SGPR datapath, wide operand reads
+  physical banked RF, independent scalar/uniform datapath, wide operand reads
   beyond the bounded opt-in collector; see the partial bullet above), G3.3 remainder (v2 subgroup ops in
   RTL; per-thread PCs are explicitly deferred), G3.4 (multiple outstanding
   requests across warps is done; sector masks, same-word store merge,

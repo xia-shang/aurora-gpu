@@ -84,7 +84,7 @@ modules and the stubs declare exactly the same bundle:
 | `GpuMcuIO(c)` | `GpuMcu`, `GpuMcuBlackBox` | `GpuMcu` | `host` (flipped `HostBus`), `mem`, `iommuMem`, `iommuPtMem`, `cp` (`McuCpCtrl`), `cpStatus` (`McuCpStatus`), `cpOwner`, `irq`, `gpuLaunch`, `gpuStatus`, `dbgTrap` |
 | `CommandProcessorIO(c)` | `CommandProcessor`, `CommandProcessorBlackBox` | `CP` | `rings` (4 × `CpRingConfig`), `ringStatus`, `irq`, `busy`, `activeCtx`, `clockCount`, `scratch`, `mem`, `launch`, `wgDone`, `raster` (`RasterCtl`), `rop` (`RopCtl`), `ropPassed` |
 | `ROPIO(c)` | `ROP`, `ROPBlackBox` | `ROP` | `start`, `cfg` (`RopConfig`), `busy`, `done`, `passed`, `fault`, `mem` |
-| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `sharedMmuReq`/`sharedMmuResp` (only with `sharedMmu`), `sharedTexReq`/`sharedTexResp`/`sharedTexStats` (only with `sharedL1t`), `tmuSliceStats` (only with `tmuSlices > 1`), `clockCount`, `coalesceEn`, `rfCollectorEn`/`rfClear` (G3.2/G3.1b opt-in RF control), `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`, including the 12 G3.2/G3.1b RF evidence counters), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
+| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `sharedMmuReq`/`sharedMmuResp` (only with `sharedMmu`), `sharedTexReq`/`sharedTexResp`/`sharedTexStats` (only with `sharedL1t`), `tmuSliceStats` (only with `tmuSlices > 1`), `clockCount`, `coalesceEn`, `rfCollectorEn`/`rfClear` (G3.2/G3.1b opt-in RF control), `scalarExportReq`/`scalarExportEnable`/`scalarClear`/`scalarPerf` (only with A3.2 `scalarExport`), `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`, including the 12 G3.2/G3.1b RF evidence counters), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
 
 `L2Stats`, `CuPerfCounters` (with its `Vec(c.warpsPerCU, …)`), `CuDebug` and
 `CuMmuConfig` were extracted for the same reason: a nested anonymous bundle in
@@ -708,7 +708,11 @@ scope (see the MMU limitation below).
   `AURORA_SIM_NAME`). The G3.2/G3.1b RF profile
   (`AURORA_RF_BANKS`/`AURORA_OP_COLLECTOR_ENTRIES`) auto-selects its own
   `build/rtl-rf`, `build/rtl-blocks-rf` and `build/obj_dir_rf/aurora_sim_rf`
-  directories; other profiles should be built in place only with `--force`.
+  directories; the A3.2 opt-in scalar/export profile
+  (`AURORA_SCALAR_EXPORT=1`) likewise selects `build/rtl-scalar`,
+  `build/rtl-blocks-scalar` and `build/obj_dir_scalar/aurora_sim_scalar`
+  (and is rejected when combined with other opt-in profiles); other profiles
+  should be built in place only with `--force`.
   `AURORA_SIM_NAME`) or pass `--force` when switching switches in place.
   The G4.2g memory controller is likewise top-only and opt-in
   (`AURORA_MEMCTL=1`): when off, `MemController.scala` is not instantiated
@@ -723,6 +727,14 @@ scope (see the MMU limitation below).
   opt-in `AURORA_MEMCTL=1` top build reused the unchanged blocks and
   compiled 70 modules / 264.331 MB → 229.723 MB in 314 C++ files in 564.115 s
   (2,436.984 MB alloc), same block ABI.
+  The A3.2 branch slice fresh-build measurements: default blocks 242 s + top
+  10 s + Verilator 468.563 s (72 modules, 270.598 MB → 235.697 MB / 323 C++
+  files, 2,487 MB alloc), ABI `L2 266 / GpuMcu 237 / CP 416 / ROP 124 / CU
+  236` OK; opt-in scalar top 11 s reusing scalar blocks (scalar block pass
+  299 s; CU 263.492 s) + Verilator 523.657 s (74 modules, 271.173 MB →
+  236.001 MB / 329 C++ files, 2,491.566 MB alloc), ABI `L2 266 / GpuMcu 237 /
+  CP 416 / ROP 124 / CU 249` OK (scalar profile adds the optional `scalar*`
+  CU ports; default CU port count stays 236).
   Elaborating 16 L2 slices multiplies the L2 block generation time (~26 s
   measured) and 2x state macros per slice when banked; Verilator source size
   grows from 245 MB (default 1 slice) to 304 MB (16-slice pipe/banked/QoS) and
@@ -733,10 +745,12 @@ scope (see the MMU limitation below).
   a cluster do not share an LDS, register file, export path or SIMD datapath.
   The wide model has 2 CU instances of the same `CU` module and the ABI check
   requires every instance's port set to match. True per-SIMD32 datapaths,
-  scalar/SGPR split, full 64+/256 KiB physical RF banking, export bus and
-  wave64 remain future A3 work; the bounded opt-in index-banked vector RF /
-  operand collector (`rfBanks`, `operandCollectorEntries`) adds a small amount
-  of CU/RTL state only in the opt-in profile and leaves the default CU
+  full scalar/uniform scheduler split, full 64+/256 KiB physical RF banking,
+  per-lane fragment export bus and wave64 remain future A3 work; the bounded
+  opt-in index-banked vector RF / operand collector (`rfBanks`,
+  `operandCollectorEntries`) and the bounded opt-in scalar ALU + scalar
+  export bus (`scalarExport`, separate `CU` ports only in that profile) add
+  small CU/RTL state in their opt-in profiles and leave the default CU
   elaboration/cycle contracts unchanged.
 * **Shared submodule collision (MMU).** `GpuMcu.sv` contains a
   `DeviceIommu`/`MMU` instance. The G4.4 continuation invalidation protocol

@@ -65,6 +65,7 @@ class FaultCode(IntEnum):
     BARRIER_DEADLOCK = 5
     TRAP = 6
     WATCHDOG_TIMEOUT = 7
+    EXPORT_FAULT = 8
 
 
 FAULT_NAMES = {
@@ -76,6 +77,7 @@ FAULT_NAMES = {
     FaultCode.BARRIER_DEADLOCK: "BARRIER_DEADLOCK",
     FaultCode.TRAP: "TRAP",
     FaultCode.WATCHDOG_TIMEOUT: "WATCHDOG_TIMEOUT",
+    FaultCode.EXPORT_FAULT: "EXPORT_FAULT",
 }
 
 
@@ -117,6 +119,8 @@ class Result:
     fault: Fault | None
     workgroups: int
     threads: int
+    #: Ordered scalar/uniform export records ``(warp_id, tag, value)``.
+    exports: list[tuple[int, int, int]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -611,6 +615,7 @@ class _Sim:
         self.exit_codes: dict[tuple[int, int, int], int] = {}
         self.exit_code = 0
         self.fault: Fault | None = None
+        self.exports: list[tuple[int, int, int]] = []
 
         self.current_wg = 0
         self.current_warp = 0
@@ -642,6 +647,7 @@ class _Sim:
             fault=self.fault,
             workgroups=total_wg,
             threads=total_wg * self.threads_per_wg,
+            exports=list(self.exports),
         )
 
     def _run_workgroup(self, wg: int) -> None:
@@ -1844,6 +1850,58 @@ class _Sim:
             for lane in _lanes(mask):
                 value = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
                 self._write_reg(warp, lane, inst.rd, _flo(value))
+            return
+        if 23 <= op <= 31:
+            # A3.2 bounded scalar/uniform datapath and export bus.
+            first = next(_lanes(mask), None)
+            common_bad = (inst.pe or inst.pi or inst.pred or inst.sat
+                          or inst.typ or inst.abs_a or inst.neg_a
+                          or inst.abs_b or inst.neg_b or inst.rc)
+            if op == 31:  # UEXP
+                bad = (common_bad or (inst.op & isa.OP_IMM_FORM)
+                       or not inst.ra_uni or inst.ra > 15
+                       or inst.rd or inst.rd_uni or inst.rb or inst.rb_uni
+                       or inst.imm18 > 0xFFFF)
+                if bad:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 "UEXP malformed uniform export", first)
+                value = 0 if inst.ra == 0 else warp.ur[inst.ra]
+                self.exports.append((warp.warp_id, inst.imm18, value))
+                return
+            bad = (common_bad or not inst.rd_uni or inst.rd > 15
+                   or not inst.ra_uni or inst.ra > 15)
+            if inst.imm_form:
+                if inst.rb or inst.rb_uni:
+                    bad = True
+            elif not inst.rb_uni or inst.rb > 15:
+                bad = True
+            if bad:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"{isa.SCALAR_MISC_OPS_BY_OP[op]} malformed "
+                             "uniform operand", first)
+            a = 0 if inst.ra == 0 else warp.ur[inst.ra]
+            if inst.imm_form:
+                b = isa.sign_extend(inst.imm18, 18) & MASK32
+            else:
+                b = 0 if inst.rb == 0 else warp.ur[inst.rb]
+            if op == 23:
+                result = (a + b) & MASK32
+            elif op == 24:
+                result = (a - b) & MASK32
+            elif op == 25:
+                result = a & b
+            elif op == 26:
+                result = a | b
+            elif op == 27:
+                result = a ^ b
+            elif op == 28:
+                result = (a << (b & 31)) & MASK32
+            elif op == 29:
+                result = (a & MASK32) >> (b & 31)
+            else:
+                result = (isa.sign_extend(a, 32) >> (b & 31)) & MASK32
+            if inst.rd != 0:
+                warp.ur[inst.rd] = result
             return
         if op in (16, 20, 21):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,

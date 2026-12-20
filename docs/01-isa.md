@@ -609,3 +609,4 @@ derived from the dispatch and the thread's warp/lane index.
 | 5 | barrier deadlock |
 | 6 | trap instruction |
 | 7 | watchdog timeout |
+| 8 | export fault (opt-in A3.2 scalar export bus disabled/unsupported request) |

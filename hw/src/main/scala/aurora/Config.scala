@@ -193,6 +193,21 @@ case class AuroraConfig(
       * translation keeps the legacy single-issue fetch state machine). */
     rfBanks: Int = 1,
     operandCollectorEntries: Int = 0,
+    /** A3.2 opt-in scalar/uniform datapath and scalar export bus
+      * (`AURORA_SCALAR_EXPORT=1`, separate profile/build directories). Default
+      * false leaves the legacy core, host map and every checked-in cycle
+      * contract unchanged and faults the class-4 U-op/UEXP extension opcodes as
+      * illegal instructions. When true the core executes the bounded 32-bit
+      * uniform ALU opcodes once per warp on a dedicated scalar lane, exports
+      * one uniform word per UEXP through a per-CU request port into a bounded
+      * top-level ordered record ring (16 records, selected/pop through the
+      * disjoint `0x2480..0x24dc` host window), and exposes exact scalar/export
+      * counters. The mode word is validated loudly: only mode 0 (scalar
+      * records) is accepted; unsupported modes reject with fault evidence. The
+      * profile is unsupported with `useMmu` and with banked RF/operand
+      * collector state (`rfBanks>1`/`operandCollectorEntries>0`) and rejects
+      * those combinations at elaboration. */
+    scalarExport: Boolean = false,
     /** G3.4: independent memory-instruction slots in the LSU. Each slot owns
       * one warp memory instruction (owner warp, lane walk and captured
       * operands) and the LSU keeps a small in-order request queue per port, so
@@ -274,6 +289,10 @@ case class AuroraConfig(
     "operandCollectorEntries requires rfBanks > 1")
   require(operandCollectorEntries == 0 || !useMmu,
     "operandCollectorEntries does not support useMmu")
+  require(!scalarExport || !useMmu,
+    "scalarExport does not support useMmu")
+  require(!scalarExport || (rfBanks == 1 && operandCollectorEntries == 0),
+    "scalarExport does not support banked RF/operand-collector state")
   /** Number of shader clusters (`numCU / clusterCUs`). */
   def numClusters: Int = numCU / clusterCUs
   /** Shader-cluster id of a CU index. */

@@ -1555,6 +1555,38 @@ interpreter is not updated in this slice).  Verification evidence for the RTL di
 compiler vectors is recorded in `docs/06-verification.md` and
 `docs/13-real-gpu-roadmap.md` (G1/G2/G3).
 
+### 9.10 Bounded scalar/uniform datapath extension (A3.2 branch slice, opt-in)
+
+The A3.2 branch adds a bounded class-4 MISC extension that executes complete
+32-bit arithmetic once per warp on a dedicated scalar lane, separate from the
+32-lane vector ALU. It reuses reserved class-4 opcodes (v2-only, not
+predicable); the default A3.2-off build faults every one as an illegal
+instruction, while the opt-in `AURORA_SCALAR_EXPORT=1` profile implements them:
+
+| Op | Mnemonic | Semantics |
+|---|---|---|
+| 23 | `UADD URd, URa, URb/imm` | `(URa + B) mod 2^32`; `B` register or signed-18-bit immediate |
+| 24 | `USUB` | `(URa - B) mod 2^32` |
+| 25 | `UAND` | bitwise AND |
+| 26 | `UOR` | bitwise OR |
+| 27 | `UXOR` | bitwise XOR |
+| 28 | `USHL` | logical left shift by `B[4:0]` |
+| 29 | `USHR` | logical right shift by `B[4:0]` |
+| 30 | `USAR` | arithmetic right shift by `B[4:0]` |
+| 31 | `UEXP URa, tag16` | export one uniform word (`URa`, `UR0` reads 0) with a 16-bit tag on the ordered scalar export bus |
+
+`URd` is uniform (`rd_uni=1`, `UR0` ignores writes), `URa` is uniform, and the
+second source is uniform or an immediate; uniform instructions must not carry
+a predicate/PE/PI, RC/type/saturation/abs-neg fields. Malformed fields fault
+code 1. `UEXP` requires `ra_uni=1`, `rd=rb=0`, no immediate-form bit, tag
+`imm18 <= 0xffff`, and when the runtime export bus is disabled faults code 8
+(`EXPORT_FAULT`); a full 16-record ring back-pressures the core (scalar export
+stall evidence) rather than dropping records. The reference assembler and
+emulator implement the same syntax/semantics, including ordered
+`Result.exports` `(warp, tag, value)` records. The extension is not advertised
+through the legacy `ISA_FEATURES` mask; it is a separate opt-in profile as
+described in `docs/perf.md` §3.23.
+
 ## 10. Non-goals and explicitly deferred items
 
 | Item | Why deferred |

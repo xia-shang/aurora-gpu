@@ -961,6 +961,7 @@ RB_IMM = _o("gpr_or_imm", "rb")
 UR_RD = _o("ur", "rd")
 UR_RA = _o("ur", "ra")
 UR_RA_IMM = _o("ur_or_imm", "ra")
+UR_RB_IMM = _o("ur_or_imm", "rb")
 UR_RA_PAIR = _o("ur_pair", "ra")
 P_RD = _o("pred", "rd")
 P_SRC = _o("pred_src", "pred")
@@ -1243,6 +1244,37 @@ _MISC_INFOS: list[OpInfo] = [
            fixed_imm18=5,
            v2_only=True, predicable=False,
            notes="v2: bitwise XOR over the active mask into URd"),
+    # A3.2 bounded scalar/uniform datapath extension (opt-in profile). These
+    # reuse reserved class-4 MISC opcodes; a default profile without the
+    # scalar datapath faithfully faults them as illegal instructions.
+    OpInfo("UADD", CLS_MISC, 23, (UR_RD, UR_RA, UR_RB_IMM),
+           typ_mode=TM_FIXED, v2_only=True, predicable=False,
+           notes="scalar/uniform 32-bit add modulo 2^32 into URd"),
+    OpInfo("USUB", CLS_MISC, 24, (UR_RD, UR_RA, UR_RB_IMM),
+           typ_mode=TM_FIXED, v2_only=True, predicable=False,
+           notes="scalar/uniform 32-bit subtract modulo 2^32 into URd"),
+    OpInfo("UAND", CLS_MISC, 25, (UR_RD, UR_RA, UR_RB_IMM),
+           typ_mode=TM_FIXED, v2_only=True, predicable=False,
+           notes="scalar/uniform 32-bit bitwise AND into URd"),
+    OpInfo("UOR", CLS_MISC, 26, (UR_RD, UR_RA, UR_RB_IMM),
+           typ_mode=TM_FIXED, v2_only=True, predicable=False,
+           notes="scalar/uniform 32-bit bitwise OR into URd"),
+    OpInfo("UXOR", CLS_MISC, 27, (UR_RD, UR_RA, UR_RB_IMM),
+           typ_mode=TM_FIXED, v2_only=True, predicable=False,
+           notes="scalar/uniform 32-bit bitwise XOR into URd"),
+    OpInfo("USHL", CLS_MISC, 28, (UR_RD, UR_RA, UR_RB_IMM),
+           typ_mode=TM_FIXED, v2_only=True, predicable=False,
+           notes="scalar/uniform logical left shift by source[4:0]"),
+    OpInfo("USHR", CLS_MISC, 29, (UR_RD, UR_RA, UR_RB_IMM),
+           typ_mode=TM_FIXED, v2_only=True, predicable=False,
+           notes="scalar/uniform logical right shift by source[4:0]"),
+    OpInfo("USAR", CLS_MISC, 30, (UR_RD, UR_RA, UR_RB_IMM),
+           typ_mode=TM_FIXED, v2_only=True, predicable=False,
+           notes="scalar/uniform arithmetic right shift by source[4:0]"),
+    OpInfo("UEXP", CLS_MISC, 31, (UR_RA, IMM_RAW),
+           typ_mode=TM_FIXED, v2_only=True, predicable=False,
+           notes="export one uniform word with a 16-bit tag on the scalar "
+                 "export bus (opt-in A3.2 profile)"),
 ]
 
 #: ``REDUX`` selector values (``imm18``) and their mnemonic suffixes.
@@ -1262,6 +1294,13 @@ SUBGROUP_MISC_OPS: dict[str, int] = {
     "MATCH.ANY": 19,
     "REDUX": 22,
 }
+
+#: A3.2 scalar/uniform datapath MISC opcodes (reserved in AISA v1).
+SCALAR_MISC_OPS: dict[str, int] = {
+    "UADD": 23, "USUB": 24, "UAND": 25, "UOR": 26, "UXOR": 27,
+    "USHL": 28, "USHR": 29, "USAR": 30, "UEXP": 31,
+}
+SCALAR_MISC_OPS_BY_OP: dict[int, str] = {v: k for k, v in SCALAR_MISC_OPS.items()}
 
 #: Opcode tables for the instruction classes.  G6.6b/c implements TEX/TXL/TLD
 #: in the emulator and RTL; the other class-5 ops stay decode-only.  The
@@ -1906,7 +1945,7 @@ def _format_operand(inst: Instruction, opnd: Operand,
     if kind == "ur_or_imm":
         if inst.imm_form:
             return str(inst.simm18)
-        return format_ur(inst.ra)
+        return format_ur(int(getattr(inst, opnd.role)))
     if kind == "imm_raw":
         if inst.cls == CLS_ALU and inst.op_base == 24:
             return f"0x{inst.imm18:02x}"

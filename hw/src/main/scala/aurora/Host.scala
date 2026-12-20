@@ -729,6 +729,53 @@ object HostRegs {
                                    //    [20:13] conflicts, [24:21] warp, bit25 valid
   val RF_END = 0x20d8
 
+  // A3.2 opt-in scalar/uniform datapath and scalar export-bus evidence window
+  // (0x2480..0x24dc), inside the disjoint 0x2480..0x24df reservation. All
+  // words read zero when the scalar export profile is not built; writes are
+  // ignored in that build. In the opt-in build `SCALAR_CAP`/`SCALAR_CFG`
+  // report capability/geometry, `SCALAR_CTL` validates enable/mode/clear,
+  // and the remaining words expose exact per-CU scalar datapath counters plus
+  // the bounded 16-record export ring (select a slot with `SCALAR_REC_SEL`,
+  // read `SCALAR_REC_META`/`SCALAR_REC_VALUE`, consume FIFO head with
+  // `SCALAR_POP`). Unsupported CTL modes and malformed writes reject loudly
+  // with sticky fault status, fault count, last-fault code and last-rejected
+  // word. See docs/perf.md §3.23 and tests/run_scalar_export_sim.py.
+  val SCALAR_BASE = 0x2480
+  val SCALAR_CAP = 0x2480          // RO [7:0] version=1, [15:8] depth=16,
+                                   //    [23:16] record words=2, [31:24] CUs
+  val SCALAR_CFG = 0x2484          // RO bit0 profile built, [15:8] uniform regs,
+                                   //    [23:16] scalar ALU ops, [31:24] CUs
+  val SCALAR_CTL = 0x2488          // RW bit0 enable, [2:1] mode (0 scalar,
+                                   //    1..3 rejected), bit3 W1P clear ring/
+                                   //    counters/faults; [31:4] reserved
+  val SCALAR_STATUS = 0x248c       // RO bit0 enable, [2:1] mode, bit3 sticky
+                                   //    host fault, bit4 ring empty, bit5 full,
+                                   //    [15:8] occupancy
+  val SCALAR_ACCEPTED = 0x2490     // RO records accepted into export ring
+  val SCALAR_POPPED = 0x2494       // RO records popped/consumed by host
+  val SCALAR_OCCUPANCY = 0x2498    // RO current ring occupancy (0..16)
+  val SCALAR_STALLS = 0x249c       // RO export-request backpressure CU-cycles
+  val SCALAR_REJECTS = 0x24a0      // RO export-bus request rejects (invalid mode)
+  val SCALAR_FAULTS = 0x24a4       // RO rejected host window writes
+  val SCALAR_LAST_FAULT = 0x24a8   // RO [7:0] last host fault code (1 CTL,
+                                   //    2 REC_SEL, 3 POP), bit8 sticky
+  val SCALAR_LAST_REJECT = 0x24ac  // RO raw last rejected host word
+  val SCALAR_INSTS = 0x24b0        // RO scalar uniform ALU instructions (all CUs)
+  val SCALAR_READS = 0x24b4        // RO scalar ALU uniform register reads (all CUs)
+  val SCALAR_EXPORTS = 0x24b8      // RO accepted scalar export instructions
+  val SCALAR_EXPORT_STALLS = 0x24bc // RO UEXP stall cycles waiting for bus
+  val SCALAR_INST_REJECTS = 0x24c0 // RO malformed/disabled scalar/export faults
+  val SCALAR_LAST_INFO = 0x24c4    // RO [31] valid, [30:27] warp, [26:25] kind
+                                   //    (0 alu,1 export,2 reject), [24:20] op,
+                                   //    [19:16] aux, [15:0] data/tag
+  val SCALAR_HEAD = 0x24c8         // RO export ring head index
+  val SCALAR_TAIL = 0x24cc         // RO export ring tail index
+  val SCALAR_REC_SEL = 0x24d0      // RW 0..15 host record slot selector
+  val SCALAR_REC_META = 0x24d4     // RO selected slot meta {seq,cu,warp,tag}
+  val SCALAR_REC_VALUE = 0x24d8    // RO selected slot exported word
+  val SCALAR_POP = 0x24dc          // W1P bit0 pop ring head
+  val SCALAR_END = 0x24e0
+
   // G4.4 continuation opt-in bounded remote/device-TLB invalidation protocol
   // window (0x2100..0x215f), directly after the RF window. It exposes the
   // capability/control/doorbell/queue/status/completion/timeout/fault/counters

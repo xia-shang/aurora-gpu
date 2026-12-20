@@ -88,6 +88,10 @@ object SimConfig {
     val simRfBanks = sys.env.get("AURORA_RF_BANKS").map(_.toInt).getOrElse(1)
     val simRfCollectorEntries =
       sys.env.get("AURORA_OP_COLLECTOR_ENTRIES").map(_.toInt).getOrElse(0)
+    // A3.2 opt-in scalar/uniform datapath and export bus profile
+    // (`AURORA_SCALAR_EXPORT=1`, separate rtl/blocks/obj directories).
+    val simScalarExport = sys.env.get("AURORA_SCALAR_EXPORT")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // Opt-in shared GPU MMU/TLB hierarchy (docs/mmu-integration.md §8). It
     // needs CU translation, so enabling it also turns `useMmu` on; the default
     // fast build stays byte-for-byte the per-engine physical path.
@@ -129,6 +133,7 @@ object SimConfig {
       l2Banked = simL2Banked, l2Qos = simL2Qos, memCtl = simMemCtl,
       lsuSlots = simLsuSlots,
       rfBanks = simRfBanks, operandCollectorEntries = simRfCollectorEntries,
+      scalarExport = simScalarExport,
       useMmu = simUseMmu,
       sharedMmu = simSharedMmu,
       tlbInvalidation = simTlbInv,

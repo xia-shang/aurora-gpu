@@ -165,6 +165,7 @@ CU_SOURCES=(
   "$SCALA/AstcDecode.scala"
   "$SCALA/SmemBank.scala"
   "$SCALA/Atomic.scala"
+  "$SCALA/ScalarUniform.scala"
   "$SCALA/ISA.scala"
   "$SCALA/MMU.scala"
   "$SCALA/SharedMmu.scala"
