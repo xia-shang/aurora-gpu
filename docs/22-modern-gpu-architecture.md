@@ -194,6 +194,24 @@ RTL + reference model → targeted CTest → docs.
 * Acceptance: wide config matches the fast config on the kernel corpus;
   scaled slices show expected bandwidth/latency improvements in standalone
   benches; no gem5 timing regressions.
+* **V3 breadth timing v4 (`g8timing-v4-breadth`) — landed offline over recorded
+  RTL evidence.** `thirdparty/aurora-gem5/tests/timing_baseline_v4.json`
+  + `timing_v4.py` + `fit_timing_v4.py` + `tests/test_timing_v4.py` model the
+  post-v3 slices only from checked-in master `0f635fb` RTL tables: L2
+  1/2/4/8/16-slice/banked/QoS burst/random/row-locality (fit MAPE 1.35%,
+  held-out 3.15% worst −8.5%, peak-outstanding checks exact), bounded memory
+  controller (`active=3·hits+7·misses` exact for standalone 1126 and full-RTL
+  44/548/59; 4/8-cycle latencies; CAP `0x40424441`; refresh-active 40), sector
+  fill (`installs+replays=22=fill_sectors`, 48/600 and 79/1,615 fixtures),
+  64-bit shared atomics + COPY traffic (508 cycles and 20/29 line traffic
+  exact), TMU sampling (`10.5156·line+0.9861·texel+3086.03`; held-out worst
+  −4.80%), ROP-wide (1.06x–1.46x, fallback cycle-equal, held-out clear
+  +3.81%) and banked RF (1,714→1,594). No gem5/RTL build or source change was
+  needed; defaults are unchanged and the gem5 functional/queued paths are not
+  altered. Remaining gaps: v4 is offline (not wired into gem5's event queue),
+  has no coherence/DRAM protocol, no per-phase sector-fill/controller
+  wall-cycle predictor, no global 64-bit atomic latency split, no cross-job
+  ROP-wide speedup equation and no two-stage MMU timing model.
 
 ### A4 — graphics fixed-function completeness
 
