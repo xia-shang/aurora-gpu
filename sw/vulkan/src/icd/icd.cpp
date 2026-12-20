@@ -700,6 +700,16 @@ struct VkCommandBuffer_T {
     VkRenderPass_T* inherited_render_pass = nullptr;
     uint32_t inherited_subpass = 0;
     VkFramebuffer_T* inherited_framebuffer = nullptr;
+    // G6.9g.3: dynamic-rendering secondary inheritance from
+    // VkCommandBufferInheritanceRenderingInfo.  The flags are the inherited
+    // VkRenderingInfo flags with the contents bit excluded.
+    bool inherited_dynamic_rendering = false;
+    VkRenderingFlags inherited_rendering_flags = 0;
+    std::vector<VkFormat> inherited_color_formats;
+    VkFormat inherited_depth_format = VK_FORMAT_UNDEFINED;
+    VkFormat inherited_stencil_format = VK_FORMAT_UNDEFINED;
+    VkSampleCountFlagBits inherited_samples = VK_SAMPLE_COUNT_1_BIT;
+    uint32_t inherited_view_mask = 0;
     bool secondary_drew = false;
     VkPipeline_T* pipeline = nullptr;
     std::vector<BoundDescriptorSet> bound_sets;
@@ -714,6 +724,7 @@ struct VkCommandBuffer_T {
     bool active_render_pass_drew = false;
     bool active_secondary_contents = false;
     bool active_dynamic_rendering = false;
+    VkRenderingFlags active_rendering_flags = 0;
     std::vector<VkImageView_T*> active_color_views;
     std::vector<VkFormat> active_color_formats;
     std::vector<VkImageView_T*> active_color_resolve_views;
@@ -8362,6 +8373,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
     VkFramebuffer_T* exec_framebuffer = nullptr;
     uint32_t exec_subpass = 0;
     bool exec_render_pass_drew = false;
+    bool exec_dynamic_rendering = false;
     auto run_draw_cmd = [&](const Cmd& dc) -> VkResult {
         const uint64_t start = gpu_start();
         if (dc.indirect) {
@@ -8942,6 +8954,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                              "a depth attachment";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
+                exec_dynamic_rendering = true;
                 break;
             }
             case Cmd::Kind::EndRendering: {
@@ -9041,6 +9054,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     c.depth_view->image->layout =
                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
                 }
+                exec_dynamic_rendering = false;
                 break;
             }
             case Cmd::Kind::CopyImage: {
@@ -9366,6 +9380,119 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             }
             case Cmd::Kind::ExecuteCommands: {
                 if (cond_skip) break;
+                if (c.dynamic_rendering) {
+                    if (!exec_dynamic_rendering) {
+                        *error = "vkCmdExecuteCommands: no active dynamic "
+                                 "rendering at execution time";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (c.color_views.empty() || !c.color_views[0] ||
+                        !c.color_views[0]->image ||
+                        !is_obj(&c.color_views[0]->image->h,
+                                ObjType::Image)) {
+                        *error = "vkCmdExecuteCommands: invalid dynamic "
+                                 "rendering colour attachment at execution";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    const VkSampleCountFlagBits active_samples =
+                        c.color_views[0]->image->info.samples;
+                    const VkFormat want_depth =
+                        c.has_depth ? c.depth_format : VK_FORMAT_UNDEFINED;
+                    const VkFormat want_stencil =
+                        c.has_stencil ? c.depth_format : VK_FORMAT_UNDEFINED;
+                    // Validate the entire list (and every recorded draw)
+                    // before executing any command, so a destroyed or
+                    // re-recorded secondary cannot leave partial output.
+                    for (VkCommandBuffer_T* sec : c.secondary_cmds) {
+                        if (!sec ||
+                            !is_obj(&sec->h, ObjType::CommandBuffer) ||
+                            !sec->is_secondary || sec->recording ||
+                            !sec->executable) {
+                            *error = "vkCmdExecuteCommands: a secondary "
+                                     "command buffer was destroyed or "
+                                     "re-recorded before submission";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        if (sec->device != device) {
+                            *error = "vkCmdExecuteCommands: secondary command "
+                                     "buffer belongs to a different device";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        if (!sec->inherited_dynamic_rendering ||
+                            sec->inherited_render_pass != nullptr ||
+                            sec->inherited_framebuffer != nullptr ||
+                            sec->inherited_rendering_flags != 0 ||
+                            sec->inherited_view_mask != 0) {
+                            *error = "vkCmdExecuteCommands: secondary command "
+                                     "buffer dynamic-rendering inheritance "
+                                     "does not match the active rendering";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        if (sec->inherited_color_formats !=
+                                c.color_formats ||
+                            sec->inherited_depth_format != want_depth ||
+                            sec->inherited_stencil_format != want_stencil ||
+                            sec->inherited_samples != active_samples) {
+                            *error = "vkCmdExecuteCommands: secondary command "
+                                     "buffer inherited attachment formats or "
+                                     "sample count do not match the active "
+                                     "dynamic rendering";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        for (const Cmd& sc : sec->cmds) {
+                            if (sc.kind != Cmd::Kind::Draw ||
+                                !sc.dynamic_rendering ||
+                                sc.render_pass != nullptr ||
+                                sc.framebuffer != nullptr ||
+                                sc.subpass != 0) {
+                                *error = "vkCmdExecuteCommands: dynamic "
+                                         "rendering secondary contains an "
+                                         "unsupported command";
+                                return VK_ERROR_INITIALIZATION_FAILED;
+                            }
+                            if (!sc.pipeline ||
+                                !is_obj(&sc.pipeline->h,
+                                        ObjType::Pipeline) ||
+                                !sc.pipeline->dynamic_rendering ||
+                                sc.pipeline->device != device ||
+                                sc.pipeline->dynamic_color_formats !=
+                                    c.color_formats ||
+                                sc.pipeline->dynamic_depth_format !=
+                                    want_depth ||
+                                sc.pipeline->dynamic_stencil_format !=
+                                    want_stencil ||
+                                sc.pipeline->dynamic_samples !=
+                                    active_samples) {
+                                *error = "vkCmdExecuteCommands: dynamic "
+                                         "rendering secondary draw pipeline "
+                                         "is invalid or incompatible";
+                                return VK_ERROR_INITIALIZATION_FAILED;
+                            }
+                        }
+                    }
+                    for (VkCommandBuffer_T* sec : c.secondary_cmds) {
+                        for (const Cmd& sc : sec->cmds) {
+                            Cmd eff = sc;
+                            eff.dynamic_rendering = true;
+                            eff.render_pass = nullptr;
+                            eff.framebuffer = nullptr;
+                            eff.subpass = 0;
+                            eff.color_views = c.color_views;
+                            eff.color_formats = c.color_formats;
+                            eff.color_resolve_views = c.color_resolve_views;
+                            eff.color_resolve_layouts =
+                                c.color_resolve_layouts;
+                            eff.depth_view = c.depth_view;
+                            eff.has_depth = c.has_depth;
+                            eff.stencil_view = c.stencil_view;
+                            eff.has_stencil = c.has_stencil;
+                            eff.depth_format = c.depth_format;
+                            VkResult r = run_draw_cmd(eff);
+                            if (r != VK_SUCCESS) return r;
+                        }
+                    }
+                    break;
+                }
                 if (!exec_render_pass || !exec_framebuffer) {
                     *error = "vkCmdExecuteCommands: no active render pass at "
                              "execution time";
@@ -15288,9 +15415,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->active_render_pass_drew = false;
         cb->active_secondary_contents = false;
         cb->active_dynamic_rendering = false;
+        cb->active_rendering_flags = 0;
         cb->inherited_render_pass = nullptr;
         cb->inherited_subpass = 0;
         cb->inherited_framebuffer = nullptr;
+        cb->inherited_dynamic_rendering = false;
+        cb->inherited_rendering_flags = 0;
+        cb->inherited_color_formats.clear();
+        cb->inherited_depth_format = VK_FORMAT_UNDEFINED;
+        cb->inherited_stencil_format = VK_FORMAT_UNDEFINED;
+        cb->inherited_samples = VK_SAMPLE_COUNT_1_BIT;
+        cb->inherited_view_mask = 0;
         cb->secondary_drew = false;
         cb->active_color_views.clear();
         cb->active_color_formats.clear();
@@ -15375,6 +15510,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     VkRenderPass_T* inherited_rp = nullptr;
     uint32_t inherited_subpass = 0;
     VkFramebuffer_T* inherited_fb = nullptr;
+    bool inherited_dynamic = false;
+    VkRenderingFlags inherited_render_flags = 0;
+    std::vector<VkFormat> inherited_color_formats;
+    VkFormat inherited_depth_format = VK_FORMAT_UNDEFINED;
+    VkFormat inherited_stencil_format = VK_FORMAT_UNDEFINED;
+    VkSampleCountFlagBits inherited_samples = VK_SAMPLE_COUNT_1_BIT;
+    uint32_t inherited_view_mask = 0;
     if (cb->is_secondary) {
         if (!pBeginInfo ||
             pBeginInfo->sType !=
@@ -15389,47 +15531,178 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
         }
         const VkCommandBufferInheritanceInfo* ih =
             pBeginInfo->pInheritanceInfo;
-        if (ih->pNext) {
-            ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
-                      "inheritance pNext chains (dynamic rendering or "
-                      "conditional inheritance) are not supported");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        inherited_rp =
-            reinterpret_cast<VkRenderPass_T*>(ih->renderPass);
-        if (!is_obj(&inherited_rp->h, ObjType::RenderPass) ||
-            inherited_rp->device != cb->device) {
-            ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
-                      "inheritance requires a valid render pass "
-                      "(renderPass=null/dynamic-rendering secondary command "
-                      "buffers are not supported)");
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (ih->subpass >= inherited_rp->subpasses.size()) {
-            ICD_ERROR("vkBeginCommandBuffer: inherited subpass %u is not "
-                      "part of the render pass (%zu subpass(es))",
-                      ih->subpass, inherited_rp->subpasses.size());
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        inherited_subpass = ih->subpass;
-        if (ih->occlusionQueryEnable != VK_FALSE ||
-            ih->queryFlags != 0 ||
+        if (ih->occlusionQueryEnable != VK_FALSE || ih->queryFlags != 0 ||
             ih->pipelineStatistics != 0) {
             ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
                       "inheritance of occlusion/pipeline-statistics queries "
                       "is not supported");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        inherited_fb =
-            reinterpret_cast<VkFramebuffer_T*>(ih->framebuffer);
-        if (inherited_fb &&
-            (!is_obj(&inherited_fb->h, ObjType::Framebuffer) ||
-             inherited_fb->device != cb->device ||
-             inherited_fb->render_pass != inherited_rp)) {
-            ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
-                      "inherited framebuffer is invalid or was not created "
-                      "for the inherited render pass");
-            return VK_ERROR_INITIALIZATION_FAILED;
+        inherited_rp =
+            reinterpret_cast<VkRenderPass_T*>(ih->renderPass);
+        if (inherited_rp) {
+            if (ih->pNext) {
+                ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
+                          "render-pass inheritance does not support pNext "
+                          "chains");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (!is_obj(&inherited_rp->h, ObjType::RenderPass) ||
+                inherited_rp->device != cb->device) {
+                ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
+                          "inheritance requires a valid render pass for the "
+                          "same device");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (ih->subpass >= inherited_rp->subpasses.size()) {
+                ICD_ERROR("vkBeginCommandBuffer: inherited subpass %u is not "
+                          "part of the render pass (%zu subpass(es))",
+                          ih->subpass, inherited_rp->subpasses.size());
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            inherited_subpass = ih->subpass;
+            inherited_fb =
+                reinterpret_cast<VkFramebuffer_T*>(ih->framebuffer);
+            if (inherited_fb &&
+                (!is_obj(&inherited_fb->h, ObjType::Framebuffer) ||
+                 inherited_fb->device != cb->device ||
+                 inherited_fb->render_pass != inherited_rp)) {
+                ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
+                          "inherited framebuffer is invalid or was not "
+                          "created for the inherited render pass");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        } else {
+            // G6.9g.3: dynamic-rendering secondary command buffer.  The
+            // VkCommandBufferInheritanceRenderingInfo structure describes the
+            // attachment formats/sample count the primary rendering must use
+            // when the secondary is executed.
+            if (ih->framebuffer != VK_NULL_HANDLE) {
+                ICD_ERROR("vkBeginCommandBuffer: dynamic-rendering secondary "
+                          "inheritance requires framebuffer VK_NULL_HANDLE");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (ih->subpass != 0) {
+                ICD_ERROR("vkBeginCommandBuffer: dynamic-rendering secondary "
+                          "inheritance requires subpass 0 (got %u)",
+                          ih->subpass);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            const VkCommandBufferInheritanceRenderingInfo* iri = nullptr;
+            for (const VkBaseInStructure* b =
+                     reinterpret_cast<const VkBaseInStructure*>(ih->pNext);
+                 b; b = b->pNext) {
+                if (b->sType ==
+                    VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO) {
+                    if (iri) {
+                        ICD_ERROR("vkBeginCommandBuffer: duplicate "
+                                  "VkCommandBufferInheritanceRenderingInfo "
+                                  "in the inheritance pNext chain");
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    iri = reinterpret_cast<
+                        const VkCommandBufferInheritanceRenderingInfo*>(b);
+                } else {
+                    ICD_ERROR("vkBeginCommandBuffer: unsupported secondary "
+                              "inheritance pNext structure sType %d "
+                              "(conditional/viewport-scissor/query "
+                              "inheritance is not supported)",
+                              static_cast<int>(b->sType));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+            if (!iri) {
+                ICD_ERROR("vkBeginCommandBuffer: dynamic-rendering secondary "
+                          "inheritance requires "
+                          "VkCommandBufferInheritanceRenderingInfo in the "
+                          "pNext chain");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (iri->flags != 0) {
+                ICD_ERROR("vkBeginCommandBuffer: unsupported dynamic "
+                          "rendering inheritance flags 0x%x (suspend/resume, "
+                          "inline/legacy dithering and contents flags are "
+                          "outside the subset)",
+                          static_cast<unsigned>(iri->flags));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (iri->viewMask != 0) {
+                ICD_ERROR("vkBeginCommandBuffer: multiview (viewMask 0x%x) is "
+                          "not supported for dynamic rendering secondary "
+                          "inheritance",
+                          iri->viewMask);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (iri->colorAttachmentCount < 1 ||
+                iri->colorAttachmentCount > 4 ||
+                !iri->pColorAttachmentFormats) {
+                ICD_ERROR("vkBeginCommandBuffer: dynamic rendering secondary "
+                          "inheritance supports 1..4 colour formats (got %u)",
+                          iri->colorAttachmentCount);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            inherited_color_formats.assign(
+                iri->pColorAttachmentFormats,
+                iri->pColorAttachmentFormats + iri->colorAttachmentCount);
+            for (uint32_t i = 0; i < inherited_color_formats.size(); ++i) {
+                const VkFormat f = inherited_color_formats[i];
+                if (!is_color_attachment_format(f)) {
+                    ICD_ERROR("vkBeginCommandBuffer: inherited dynamic colour "
+                              "format %d (attachment %u) is not a ROP v2 "
+                              "colour attachment",
+                              static_cast<int>(f), i);
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                }
+                if (i > 0 && f == VK_FORMAT_R16G16B16A16_UNORM) {
+                    ICD_ERROR("vkBeginCommandBuffer: RGBA16 inherited dynamic "
+                              "colour attachment %u is not supported (the "
+                              "batched ROP keeps RGBA16 at attachment 0 only)",
+                              i);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+            inherited_depth_format = iri->depthAttachmentFormat;
+            inherited_stencil_format = iri->stencilAttachmentFormat;
+            if (inherited_depth_format != VK_FORMAT_UNDEFINED) {
+                if (!is_depth_image_format(inherited_depth_format)) {
+                    ICD_ERROR("vkBeginCommandBuffer: inherited dynamic depth "
+                              "format %d is not supported (D32_SFLOAT, "
+                              "D24_UNORM_S8_UINT, D32_SFLOAT_S8_UINT)",
+                              static_cast<int>(inherited_depth_format));
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                }
+                if (is_stencil_image_format(inherited_depth_format)) {
+                    if (inherited_stencil_format != inherited_depth_format) {
+                        ICD_ERROR("vkBeginCommandBuffer: combined dynamic "
+                                  "depth/stencil format %d requires "
+                                  "stencilAttachmentFormat to match (got %d)",
+                                  static_cast<int>(inherited_depth_format),
+                                  static_cast<int>(inherited_stencil_format));
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                } else if (inherited_stencil_format != VK_FORMAT_UNDEFINED) {
+                    ICD_ERROR("vkBeginCommandBuffer: inherited dynamic "
+                              "stencilAttachmentFormat %d requires a matching "
+                              "combined depth/stencil depthAttachmentFormat",
+                              static_cast<int>(inherited_stencil_format));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            } else if (inherited_stencil_format != VK_FORMAT_UNDEFINED) {
+                ICD_ERROR("vkBeginCommandBuffer: inherited dynamic stencil "
+                          "attachment requires a depth attachment format");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (iri->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT &&
+                iri->rasterizationSamples != VK_SAMPLE_COUNT_4_BIT &&
+                iri->rasterizationSamples != VK_SAMPLE_COUNT_8_BIT) {
+                ICD_ERROR("vkBeginCommandBuffer: inherited dynamic "
+                          "rasterizationSamples %d is outside the 1x/4x/8x "
+                          "subset",
+                          static_cast<int>(iri->rasterizationSamples));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            inherited_samples = iri->rasterizationSamples;
+            inherited_dynamic = true;
         }
     }
     cb->recording = true;
@@ -15446,9 +15719,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->active_render_pass_drew = false;
     cb->active_secondary_contents = false;
     cb->active_dynamic_rendering = false;
+    cb->active_rendering_flags = 0;
     cb->inherited_render_pass = inherited_rp;
     cb->inherited_subpass = inherited_subpass;
     cb->inherited_framebuffer = inherited_fb;
+    cb->inherited_dynamic_rendering = inherited_dynamic;
+    cb->inherited_rendering_flags = inherited_render_flags;
+    cb->inherited_color_formats = std::move(inherited_color_formats);
+    cb->inherited_depth_format = inherited_depth_format;
+    cb->inherited_stencil_format = inherited_stencil_format;
+    cb->inherited_samples = inherited_samples;
+    cb->inherited_view_mask = inherited_view_mask;
     cb->secondary_drew = false;
     cb->active_color_views.clear();
     cb->active_color_formats.clear();
@@ -15532,9 +15813,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->active_render_pass_drew = false;
     cb->active_secondary_contents = false;
     cb->active_dynamic_rendering = false;
+    cb->active_rendering_flags = 0;
     cb->inherited_render_pass = nullptr;
     cb->inherited_subpass = 0;
     cb->inherited_framebuffer = nullptr;
+    cb->inherited_dynamic_rendering = false;
+    cb->inherited_rendering_flags = 0;
+    cb->inherited_color_formats.clear();
+    cb->inherited_depth_format = VK_FORMAT_UNDEFINED;
+    cb->inherited_stencil_format = VK_FORMAT_UNDEFINED;
+    cb->inherited_samples = VK_SAMPLE_COUNT_1_BIT;
+    cb->inherited_view_mask = 0;
     cb->secondary_drew = false;
     cb->active_color_views.clear();
     cb->active_color_formats.clear();
@@ -15600,7 +15889,8 @@ bool reject_secondary_command(VkCommandBuffer cb, const char* what) {
     VkCommandBuffer_T* c = cb;
     if (c && c->is_secondary) {
         ICD_ERROR("%s: secondary command buffers support only graphics-state "
-                  "binds and draws inside an inherited render pass", what);
+                  "binds and draws inside an inherited render pass or "
+                  "dynamic-rendering inheritance", what);
         return true;
     }
     return false;
@@ -15612,9 +15902,9 @@ bool reject_secondary_command(VkCommandBuffer cb, const char* what) {
 bool reject_inline_in_secondary_contents(const VkCommandBuffer_T* cb,
                                           const char* what) {
     if (cb->active_secondary_contents) {
-        ICD_ERROR("%s: the active render pass was begun with "
-                  "VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS; record the "
-                  "draw in a secondary command buffer and execute it with "
+        ICD_ERROR("%s: the active render pass or dynamic rendering was begun "
+                  "with secondary command buffer contents; record the draw "
+                  "in a secondary command buffer and execute it with "
                   "vkCmdExecuteCommands", what);
         return true;
     }
@@ -15626,6 +15916,11 @@ bool reject_inline_in_secondary_contents(const VkCommandBuffer_T* cb,
 // formats from VkPipelineRenderingCreateInfo instead of a VkRenderPass.
 bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
                                    const char* what) {
+    if (p->device != cb->device) {
+        ICD_ERROR("%s: the bound pipeline belongs to a different device",
+                  what);
+        return false;
+    }
     if (cb->active_dynamic_rendering) {
         if (!p->dynamic_rendering) {
             ICD_ERROR("%s: the bound pipeline was created with a render pass, "
@@ -15695,6 +15990,56 @@ bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
         }
         return true;
     }
+    if (cb->inherited_dynamic_rendering) {
+        if (!p->dynamic_rendering) {
+            ICD_ERROR("%s: the bound pipeline was created with a render pass, "
+                      "but the secondary command buffer inherited dynamic "
+                      "rendering",
+                      what);
+            return false;
+        }
+        if (p->dynamic_color_formats.size() !=
+            cb->inherited_color_formats.size()) {
+            ICD_ERROR("%s: pipeline declares %zu dynamic colour attachment(s) "
+                      "but the inherited dynamic rendering has %zu",
+                      what, p->dynamic_color_formats.size(),
+                      cb->inherited_color_formats.size());
+            return false;
+        }
+        for (size_t i = 0; i < p->dynamic_color_formats.size(); ++i) {
+            if (p->dynamic_color_formats[i] != cb->inherited_color_formats[i]) {
+                ICD_ERROR("%s: pipeline colour format %d for attachment %zu "
+                          "does not match the inherited dynamic colour "
+                          "attachment format %d",
+                          what,
+                          static_cast<int>(p->dynamic_color_formats[i]), i,
+                          static_cast<int>(cb->inherited_color_formats[i]));
+                return false;
+            }
+        }
+        if (p->dynamic_depth_format != cb->inherited_depth_format) {
+            ICD_ERROR("%s: pipeline depth format %d does not match the "
+                      "inherited dynamic depth attachment format %d",
+                      what, static_cast<int>(p->dynamic_depth_format),
+                      static_cast<int>(cb->inherited_depth_format));
+            return false;
+        }
+        if (p->dynamic_stencil_format != cb->inherited_stencil_format) {
+            ICD_ERROR("%s: pipeline stencil format %d does not match the "
+                      "inherited dynamic stencil attachment format %d",
+                      what, static_cast<int>(p->dynamic_stencil_format),
+                      static_cast<int>(cb->inherited_stencil_format));
+            return false;
+        }
+        if (p->dynamic_samples != cb->inherited_samples) {
+            ICD_ERROR("%s: pipeline sample count %d does not match the "
+                      "inherited dynamic rendering sample count %d",
+                      what, static_cast<int>(p->dynamic_samples),
+                      static_cast<int>(cb->inherited_samples));
+            return false;
+        }
+        return true;
+    }
     VkRenderPass_T* rp = recording_render_pass(cb);
     if (p->dynamic_rendering || p->render_pass != rp) {
         ICD_ERROR("%s: the bound pipeline was not created for the active "
@@ -15718,7 +16063,8 @@ void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
     c->render_pass = recording_render_pass(cb);
     c->framebuffer = recording_framebuffer(cb);
     c->subpass = recording_subpass(cb);
-    c->dynamic_rendering = cb->active_dynamic_rendering;
+    c->dynamic_rendering =
+        cb->active_dynamic_rendering || cb->inherited_dynamic_rendering;
     if (cb->active_render_pass) cb->active_render_pass_drew = true;
     if (cb->is_secondary) cb->secondary_drew = true;
     c->color_views = cb->active_color_views;
@@ -15816,7 +16162,8 @@ bool validate_indirect_count_buffer(VkBuffer_T* b, uint64_t offset,
 // Captures the same pipeline/target/vertex state as vkCmdDraw.
 bool prepare_indirect_draw(VkCommandBuffer_T* cb, const char* what, Cmd* c) {
     if (reject_inline_in_secondary_contents(cb, what)) return false;
-    if (!recording_render_pass(cb) && !cb->active_dynamic_rendering) {
+    if (!recording_render_pass(cb) && !cb->active_dynamic_rendering &&
+        !cb->inherited_dynamic_rendering) {
         ICD_ERROR("%s: no render pass or dynamic rendering is active", what);
         return false;
     }
@@ -16835,6 +17182,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
                   "point");
         return;
     }
+    if (p->device != commandBuffer->device) {
+        ICD_ERROR("vkCmdBindPipeline: the pipeline belongs to a different "
+                  "device");
+        return;
+    }
     commandBuffer->pipeline = p;
     trace_span.arg(aurora::trace::Args().str("kernel", p->kernel.name.c_str()));
 }
@@ -16863,6 +17215,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
         ICD_ERROR("vkCmdBindDescriptorSets: invalid pipeline layout");
         return;
     }
+    if (l->device != commandBuffer->device) {
+        ICD_ERROR("vkCmdBindDescriptorSets: the pipeline layout belongs to a "
+                  "different device");
+        return;
+    }
     if (descriptorSetCount > 0 && !pDescriptorSets) {
         ICD_ERROR("vkCmdBindDescriptorSets: null pDescriptorSets");
         return;
@@ -16883,6 +17240,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
             reinterpret_cast<VkDescriptorSet_T*>(pDescriptorSets[i]);
         if (!is_obj(&set->h, ObjType::DescriptorSet)) {
             ICD_ERROR("vkCmdBindDescriptorSets: invalid descriptor set %u", i);
+            return;
+        }
+        if (set->device != commandBuffer->device) {
+            ICD_ERROR("vkCmdBindDescriptorSets: descriptor set %u belongs to a "
+                      "different device", i);
             return;
         }
         const uint32_t set_index = firstSet + i;
@@ -16959,8 +17321,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(
     VkCommandBuffer commandBuffer, VkPipelineLayout layout,
     VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size,
     const void* pValues) {
-    (void)layout;
     if (!check_recording(commandBuffer, "vkCmdPushConstants")) return;
+    VkPipelineLayout_T* pipeline_layout =
+        reinterpret_cast<VkPipelineLayout_T*>(layout);
+    if (!is_obj(&pipeline_layout->h, ObjType::PipelineLayout) ||
+        pipeline_layout->device != commandBuffer->device) {
+        ICD_ERROR("vkCmdPushConstants: invalid pipeline layout or one from a "
+                  "different device");
+        return;
+    }
     (void)stageFlags;
     if (offset > kMaxPushConstantBytes || size > kMaxPushConstantBytes - offset) {
         ICD_ERROR("vkCmdPushConstants: range [%u, %u) exceeds %u bytes", offset,
@@ -17399,16 +17768,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                   "command buffer is not supported");
         return;
     }
-    if (!cb->active_render_pass) {
-        ICD_ERROR("vkCmdExecuteCommands: an active render pass is required "
-                  "(execution outside a render pass and under dynamic "
-                  "rendering are not supported)");
+    if (!cb->active_render_pass && !cb->active_dynamic_rendering) {
+        ICD_ERROR("vkCmdExecuteCommands: an active render pass or dynamic "
+                  "rendering is required");
         return;
     }
     if (!cb->active_secondary_contents) {
-        ICD_ERROR("vkCmdExecuteCommands: the active render pass was begun "
-                  "with VK_SUBPASS_CONTENTS_INLINE; use "
-                  "VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS");
+        if (cb->active_dynamic_rendering) {
+            ICD_ERROR("vkCmdExecuteCommands: the active dynamic rendering was "
+                      "begun without "
+                      "VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT");
+        } else {
+            ICD_ERROR("vkCmdExecuteCommands: the active render pass was begun "
+                      "with VK_SUBPASS_CONTENTS_INLINE; use "
+                      "VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS");
+        }
         return;
     }
     if (cb->active_query_pool) {
@@ -17428,6 +17802,98 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                   commandBufferCount);
         return;
     }
+    const VkSampleCountFlagBits active_samples =
+        (cb->active_color_views.empty() || !cb->active_color_views[0] ||
+         !cb->active_color_views[0]->image)
+            ? VK_SAMPLE_COUNT_1_BIT
+            : cb->active_color_views[0]->image->info.samples;
+    auto validate_dynamic_secondary = [&](VkCommandBuffer_T* sec,
+                                          uint32_t i) -> bool {
+        if (!sec->inherited_dynamic_rendering ||
+            sec->inherited_render_pass != nullptr) {
+            ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u was "
+                      "not recorded with dynamic-rendering inheritance "
+                      "(renderPass must be VK_NULL_HANDLE)", i);
+            return false;
+        }
+        if (sec->inherited_framebuffer != nullptr) {
+            ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
+                      "command buffer %u must inherit a null framebuffer", i);
+            return false;
+        }
+        if (sec->inherited_rendering_flags !=
+                (cb->active_rendering_flags &
+                 ~VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
+            sec->inherited_view_mask != 0) {
+            ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
+                      "command buffer %u inheritance flags/viewMask do not "
+                      "match the active rendering", i);
+            return false;
+        }
+        if (sec->inherited_color_formats.size() !=
+                cb->active_color_formats.size() ||
+            sec->inherited_color_formats != cb->active_color_formats) {
+            ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
+                      "command buffer %u inherited colour attachment formats "
+                      "that do not match the active rendering", i);
+            return false;
+        }
+        const VkFormat want_depth = cb->active_has_depth
+                                        ? cb->active_depth_format
+                                        : VK_FORMAT_UNDEFINED;
+        if (sec->inherited_depth_format != want_depth) {
+            ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
+                      "command buffer %u inherited depth format %d but the "
+                      "active depth attachment format is %d", i,
+                      static_cast<int>(sec->inherited_depth_format),
+                      static_cast<int>(want_depth));
+            return false;
+        }
+        const VkFormat want_stencil = cb->active_has_stencil
+                                          ? cb->active_depth_format
+                                          : VK_FORMAT_UNDEFINED;
+        if (sec->inherited_stencil_format != want_stencil) {
+            ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
+                      "command buffer %u inherited stencil format %d but the "
+                      "active stencil attachment format is %d", i,
+                      static_cast<int>(sec->inherited_stencil_format),
+                      static_cast<int>(want_stencil));
+            return false;
+        }
+        if (sec->inherited_samples != active_samples) {
+            ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
+                      "command buffer %u inherited %d samples but the active "
+                      "attachments use %d", i,
+                      static_cast<int>(sec->inherited_samples),
+                      static_cast<int>(active_samples));
+            return false;
+        }
+        for (const Cmd& sc : sec->cmds) {
+            if (sc.kind != Cmd::Kind::Draw) {
+                ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
+                          "command buffer %u contains a command outside the "
+                          "bounded draw-only subset", i);
+                return false;
+            }
+            if (!sc.dynamic_rendering || sc.render_pass != nullptr ||
+                sc.framebuffer != nullptr || sc.subpass != 0) {
+                ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
+                          "command buffer %u has a draw recorded outside its "
+                          "inherited dynamic rendering", i);
+                return false;
+            }
+            if (!sc.pipeline ||
+                !is_obj(&sc.pipeline->h, ObjType::Pipeline) ||
+                !sc.pipeline->dynamic_rendering ||
+                sc.pipeline->device != cb->device) {
+                ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
+                          "command buffer %u has an invalid or incompatible "
+                          "pipeline", i);
+                return false;
+            }
+        }
+        return true;
+    };
     std::vector<VkCommandBuffer_T*> secondary;
     secondary.reserve(commandBufferCount);
     bool any_draw = false;
@@ -17453,40 +17919,44 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                       "not executable (begin/end recording first)", i);
             return;
         }
-        if (sec->inherited_render_pass != cb->active_render_pass) {
-            ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
-                      "inherited a different render pass than the active "
-                      "render pass", i);
-            return;
-        }
-        if (sec->inherited_subpass != cb->active_subpass) {
-            ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
-                      "inherited subpass %u but subpass %u is active", i,
-                      sec->inherited_subpass, cb->active_subpass);
-            return;
-        }
-        if (sec->inherited_framebuffer &&
-            sec->inherited_framebuffer != cb->active_framebuffer) {
-            ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
-                      "inherited a different framebuffer than the active "
-                      "render pass framebuffer", i);
-            return;
-        }
-        for (const Cmd& sc : sec->cmds) {
-            if (sc.kind != Cmd::Kind::Draw) {
+        if (cb->active_dynamic_rendering) {
+            if (!validate_dynamic_secondary(sec, i)) return;
+        } else {
+            if (sec->inherited_render_pass != cb->active_render_pass) {
                 ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
-                          "contains a command outside the bounded draw-only "
-                          "subset", i);
+                          "inherited a different render pass than the active "
+                          "render pass", i);
                 return;
             }
-            if (sc.render_pass != cb->active_render_pass ||
-                (sc.framebuffer &&
-                 sc.framebuffer != cb->active_framebuffer) ||
-                sc.subpass != cb->active_subpass) {
+            if (sec->inherited_subpass != cb->active_subpass) {
                 ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
-                          "has a draw recorded for another render-pass "
-                          "subpass/framebuffer", i);
+                          "inherited subpass %u but subpass %u is active", i,
+                          sec->inherited_subpass, cb->active_subpass);
                 return;
+            }
+            if (sec->inherited_framebuffer &&
+                sec->inherited_framebuffer != cb->active_framebuffer) {
+                ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
+                          "inherited a different framebuffer than the active "
+                          "render pass framebuffer", i);
+                return;
+            }
+            for (const Cmd& sc : sec->cmds) {
+                if (sc.kind != Cmd::Kind::Draw) {
+                    ICD_ERROR("vkCmdExecuteCommands: secondary command buffer "
+                              "%u contains a command outside the bounded "
+                              "draw-only subset", i);
+                    return;
+                }
+                if (sc.render_pass != cb->active_render_pass ||
+                    (sc.framebuffer &&
+                     sc.framebuffer != cb->active_framebuffer) ||
+                    sc.subpass != cb->active_subpass) {
+                    ICD_ERROR("vkCmdExecuteCommands: secondary command buffer "
+                              "%u has a draw recorded for another render-pass "
+                              "subpass/framebuffer", i);
+                    return;
+                }
             }
         }
         any_draw = any_draw || sec->secondary_drew;
@@ -17494,9 +17964,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
     }
     Cmd c;
     c.kind = Cmd::Kind::ExecuteCommands;
+    if (cb->active_dynamic_rendering) {
+        c.dynamic_rendering = true;
+        c.color_views = cb->active_color_views;
+        c.color_formats = cb->active_color_formats;
+        c.color_resolve_views = cb->active_color_resolve_views;
+        c.color_resolve_layouts = cb->active_color_resolve_layouts;
+        c.depth_view = cb->active_depth_view;
+        c.has_depth = cb->active_has_depth;
+        c.stencil_view = cb->active_stencil_view;
+        c.has_stencil = cb->active_has_stencil;
+        c.depth_format = cb->active_depth_format;
+    }
     c.secondary_cmds = std::move(secondary);
     cb->cmds.push_back(std::move(c));
-    if (any_draw) cb->active_render_pass_drew = true;
+    if (any_draw && cb->active_render_pass) cb->active_render_pass_drew = true;
 }
 
 // Dynamic rendering is a second front end onto the same attachment machinery:
@@ -17540,10 +18022,15 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                   "must not span dynamic-rendering boundaries");
         return;
     }
-    if (pRenderingInfo->flags != 0) {
+    // G6.9g.3: dynamic rendering supports inline draws (flags 0) or
+    // VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT; suspend/resume,
+    // inline-content, legacy dithering and fragment-shading-rate flags remain
+    // outside the bounded subset.
+    if (pRenderingInfo->flags &
+        ~VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) {
         ICD_ERROR("vkCmdBeginRendering: flags 0x%x are not supported "
-                  "(secondary command buffers, suspend/resume and fragment "
-                  "shading rate are outside the subset)",
+                  "(suspend/resume, legacy dithering and fragment shading "
+                  "rate are outside the subset)",
                   static_cast<unsigned>(pRenderingInfo->flags));
         return;
     }
@@ -17593,6 +18080,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             !is_obj(&color_view->image->h, ObjType::Image)) {
             ICD_ERROR("vkCmdBeginRendering: invalid colour attachment %u view",
                       i);
+            return;
+        }
+        if (color_view->device != commandBuffer->device ||
+            color_view->image->device != commandBuffer->device) {
+            ICD_ERROR("vkCmdBeginRendering: colour attachment %u view or image "
+                      "belongs to a different device", i);
             return;
         }
         VkImage_T* color_image = color_view->image;
@@ -17734,6 +18227,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                           "invalid resolve image view", i);
                 return;
             }
+            if (rv->device != commandBuffer->device ||
+                rv->image->device != commandBuffer->device) {
+                ICD_ERROR("vkCmdBeginRendering: colour attachment %u resolve "
+                          "view or image belongs to a different device", i);
+                return;
+            }
             VkImage_T* rimg = rv->image;
             if (!rimg->bound) {
                 ICD_ERROR("vkCmdBeginRendering: colour attachment %u resolve "
@@ -17833,6 +18332,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             ICD_ERROR("vkCmdBeginRendering: invalid depth attachment view");
             return;
         }
+        if (depth_view->device != commandBuffer->device ||
+            depth_view->image->device != commandBuffer->device) {
+            ICD_ERROR("vkCmdBeginRendering: depth attachment view or image "
+                      "belongs to a different device");
+            return;
+        }
         depth_image = depth_view->image;
         if (depth_view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
             depth_image->info.arrayLayers != 1) {
@@ -17891,6 +18396,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                 !is_obj(&drv->image->h, ObjType::Image)) {
                 ICD_ERROR("vkCmdBeginRendering: invalid dynamic depth resolve "
                           "image view");
+                return;
+            }
+            if (drv->device != commandBuffer->device ||
+                drv->image->device != commandBuffer->device) {
+                ICD_ERROR("vkCmdBeginRendering: dynamic depth resolve view or "
+                          "image belongs to a different device");
                 return;
             }
             VkImage_T* rimg = drv->image;
@@ -18009,11 +18520,18 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       "attachment");
             return;
         }
-        stencil_view = reinterpret_cast<VkImageView_T*>(sa.imageView);
+        stencil_view =
+            reinterpret_cast<VkImageView_T*>(sa.imageView);
         if (!is_obj(&stencil_view->h, ObjType::ImageView) ||
             !stencil_view->image ||
             !is_obj(&stencil_view->image->h, ObjType::Image)) {
             ICD_ERROR("vkCmdBeginRendering: invalid stencil attachment view");
+            return;
+        }
+        if (stencil_view->device != commandBuffer->device ||
+            stencil_view->image->device != commandBuffer->device) {
+            ICD_ERROR("vkCmdBeginRendering: stencil attachment view or image "
+                      "belongs to a different device");
             return;
         }
         stencil_image = stencil_view->image;
@@ -18074,6 +18592,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                 !is_obj(&srv->image->h, ObjType::Image)) {
                 ICD_ERROR("vkCmdBeginRendering: invalid dynamic stencil "
                           "resolve image view");
+                return;
+            }
+            if (srv->device != commandBuffer->device ||
+                srv->image->device != commandBuffer->device) {
+                ICD_ERROR("vkCmdBeginRendering: dynamic stencil resolve view "
+                          "or image belongs to a different device");
                 return;
             }
             VkImage_T* rimg = srv->image;
@@ -18176,6 +18700,10 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     c.stencil_resolve_layout = stencil_resolve_layout;
     c.stencil_resolve_mode = stencil_resolve_mode;
     commandBuffer->active_dynamic_rendering = true;
+    commandBuffer->active_rendering_flags = pRenderingInfo->flags;
+    commandBuffer->active_secondary_contents =
+        (pRenderingInfo->flags &
+         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0;
     commandBuffer->active_color_views = color_views;
     commandBuffer->active_color_formats = color_formats;
     commandBuffer->active_color_resolve_views = color_resolve_views;
@@ -18234,6 +18762,8 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     c.stencil_resolve_mode = commandBuffer->active_stencil_resolve_mode;
     commandBuffer->cmds.push_back(std::move(c));
     commandBuffer->active_dynamic_rendering = false;
+    commandBuffer->active_secondary_contents = false;
+    commandBuffer->active_rendering_flags = 0;
     commandBuffer->active_color_views.clear();
     commandBuffer->active_color_formats.clear();
     commandBuffer->active_color_resolve_views.clear();
@@ -18269,6 +18799,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
                       firstBinding + i);
             return;
         }
+        if (b->device != commandBuffer->device) {
+            ICD_ERROR("vkCmdBindVertexBuffers: binding %u belongs to a "
+                      "different device",
+                      firstBinding + i);
+            return;
+        }
         commandBuffer->vertex_buffers[firstBinding + i] = {b, pOffsets[i]};
     }
 }
@@ -18286,6 +18822,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(
     VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(buffer);
     if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
         ICD_ERROR("vkCmdBindIndexBuffer: buffer is not bound");
+        return;
+    }
+    if (b->device != commandBuffer->device) {
+        ICD_ERROR("vkCmdBindIndexBuffer: buffer belongs to a different device");
         return;
     }
     uint32_t element = 0;
@@ -18330,7 +18870,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     if (reject_inline_in_secondary_contents(commandBuffer, "vkCmdDraw"))
         return;
     if (!recording_render_pass(commandBuffer) &&
-        !commandBuffer->active_dynamic_rendering) {
+        !commandBuffer->active_dynamic_rendering &&
+        !commandBuffer->inherited_dynamic_rendering) {
         ICD_ERROR("vkCmdDraw: no render pass or dynamic rendering is active");
         return;
     }
@@ -18387,7 +18928,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     if (reject_inline_in_secondary_contents(commandBuffer, "vkCmdDrawIndexed"))
         return;
     if (!recording_render_pass(commandBuffer) &&
-        !commandBuffer->active_dynamic_rendering) {
+        !commandBuffer->active_dynamic_rendering &&
+        !commandBuffer->inherited_dynamic_rendering) {
         ICD_ERROR("vkCmdDrawIndexed: no render pass or dynamic rendering is "
                   "active");
         return;

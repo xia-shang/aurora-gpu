@@ -4,7 +4,7 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
 
-Vulkan loader (199 CTest entries with AURORA_SIM configured, 122 of them
+Vulkan loader (201 CTest entries with AURORA_SIM configured, 123 of them
 `SKIP_RETURN_CODE 77` rows that skip when their optional simulator/special
 build/`DEQP_VK_BIN` prerequisite is absent; vecadd + saxpy + triangle +
 depth-tested cube + textured cube demos, plus compute **and a 64×64
@@ -38,8 +38,8 @@ depth/stencil resolve (`resolveMode`/`resolveImageView` on
 stencil sample-zero/min/max, one shared resolve view when both aspects
 resolve), fragment outputs 0..3 and 4×/8× MSAA MRT, and is validated against
 the same RTL/RefBackend subset; partial/mismatched colour or depth/stencil
-resolves, stencil AVERAGE, dynamic-rendering secondary execution, suspend/resume
-and non-full render areas are rejected loudly. **G6.9g** adds bounded
+resolves, stencil AVERAGE, suspend/resume and non-full render areas are
+rejected loudly. **G6.9g** adds bounded
 render-pass secondary command buffers for the existing single-subpass path:
 allocation, `VkCommandBufferInheritanceInfo` (matching render pass, subpass 0,
 optional matching framebuffer or null resolved at execution),
@@ -51,7 +51,12 @@ preserve attachment lists, bounded ordered subpass dependencies and 1×
 RGBA8_UNORM input-attachment sampling (`VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT`,
 `subpassInput`/`subpassLoad` lowered to exact per-pixel `TLD` reads on the
 existing texture path); per-subpass secondary command buffers inherit
-subpasses 0..N-1. **query pools** support
+subpasses 0..N-1. **G6.9g.3** adds bounded dynamic-rendering secondary command
+buffers (`VkRenderingInfo::flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT`,
+`VkCommandBufferInheritanceRenderingInfo` colour/depth/stencil format and
+sample inheritance, atomic execute-list validation, same-device ownership and
+the same RefBackend/RTL draw/ROP path with inline==secondary byte-exact
+output). **query pools** support
 timestamps (`vkCreateQueryPool`/`vkCmdWriteTimestamp`/reset/results write
 64-bit ticks from the host steady clock on RefBackend and from the RTL CP
 `TIMESTAMP` command on the simulator) and bounded **occlusion queries**
@@ -726,7 +731,7 @@ the 64-byte extension line is never lost by record compaction.
 | Fast clear | 4×/8× ROP fast clear fills 1..4 colour targets in their storage formats (each sample gets the format's clear word(s), RGBA16 alternating low/high words) and D32_SFLOAT/D24S8/D32S8 depth/stencil (stencil clear on D24S8 writes each packed word's top byte, on D32S8 fills N stencil bytes/pixel). Render-pass `loadOp=CLEAR`, `vkCmdClearColorImage`/`vkCmdClearDepthStencilImage` and dynamic-rendering clears use the same ROP clear job at 4×/8× on the RTL path |
 | Colour/MRT | 1..4 colour attachments in one batched fragment stream/ROP job, with mixed formats per target at 1× and 4×/8× (RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16; RGBA16 target 0 only); each active target applies its own per-sample blend mode and channel write mask |
 | Resolve | Render-pass `pResolveAttachments` accepts a full 1× matching-format resolve for every colour attachment in canonical attachment-index order (`color_count + has_depth + i`, all-or-none); dynamic rendering accepts the same all-or-none contract using `VkRenderingAttachmentInfo::resolveMode = AVERAGE` and a 1× matching-format `resolveImageView` for every colour attachment (per-attachment `resolveImageLayout`); `vkCmdResolveImage` resolves any single N× colour attachment to a 1× matching-format image. Every resolved colour texel is the exact per-field average `round((s0+...+sN-1)/N)` in the stored format representation: RGBA8 and sRGB8_ALPHA8 average each stored 8-bit channel byte (sRGB stays encoded), RGB10A2 averages its 10:10:10:2 fields, RGBA16 averages its four 16-bit fields; 64-bit RGBA16 storage is 8 bytes per 1× texel. Uncovered samples keep the clear/load value. A render-pass or dynamic partial colour resolve (some attachments resolved, others not) is not supported; use `vkCmdResolveImage` per attachment. Combined D24S8/D32S8 dynamic depth/stencil attachments require `pStencilAttachment` to reference the same non-arrayed 2D view and `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` layout as `pDepthAttachment`. Depth/stencil resolve attachments are supported through `vkCreateRenderPass2` + `VkSubpassDescriptionDepthStencilResolve` and dynamic `pDepthAttachment`/`pStencilAttachment` `resolveMode`/`resolveImageView`: depth modes are `SAMPLE_ZERO`, `AVERAGE`, `MIN` and `MAX`, and stencil modes are `SAMPLE_ZERO`, `MIN` and `MAX` (stencil `AVERAGE` is rejected loudly); `NONE` for one aspect of a depth/stencil resolve attachment leaves that aspect unchanged, while both modes `NONE` is rejected; when both dynamic depth and stencil modes are non-`NONE` they must share one `resolveImageView` and layout. Depth resolve is defined on the 24-bit depth quantization (D24/D24S8 low 24 bits; D32/D32S8 stored float via `depth24_from_float`), averaged/min/maxed with integer rounding and re-encoded for D32/D32S8 with `depth_from_24`; the resolved stencil is an 8-bit value. Resolve attachments must be 1×, matching format/extent, bound, use COLOR_ATTACHMENT / DEPTH_STENCIL_ATTACHMENT usage and a supported non-UNDEFINED layout; colour resolve views must not alias a colour source; `vkCmdResolveImage` remains colour-only in core Vulkan |
-| Validation | Colour/depth sample counts must match; a colour or depth/stencil resolve requires a 4×/8× attachment; RGBA16 is rejected at secondary MRT targets; stencil needs D24S8/D32S8 (stencil with D24 or D32_SFLOAT is rejected); combined dynamic depth/stencil requires a matching stencil view; dynamic colour resolve requires every colour attachment to use AVERAGE with a 1× matching-format view (partial or unsupported modes rejected); `minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one, MSAA points/lines, derivatives of flat inputs, of non-input expressions or of third/host-interpolated locations, depth bounds/bias with MSAA, unsupported resolve modes (stencil `AVERAGE`/unsupported bit combinations, both modes `NONE`, stencil mode on depth-only formats, mismatched dual resolve views), mismatched resolve format/sample count/usage/layout, dynamic-render secondary execution/suspend-resume/non-full render areas and partial resolves, multisampled sampled/transfer usage and empty sample masks are rejected loudly; framebuffer views must match the render-pass sample count; `rasterizationSamples` must match the render pass |
+| Validation | Colour/depth sample counts must match; a colour or depth/stencil resolve requires a 4×/8× attachment; RGBA16 is rejected at secondary MRT targets; stencil needs D24S8/D32S8 (stencil with D24 or D32_SFLOAT is rejected); combined dynamic depth/stencil requires a matching stencil view; dynamic colour resolve requires every colour attachment to use AVERAGE with a 1× matching-format view (partial or unsupported modes rejected); `minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one, MSAA points/lines, derivatives of flat inputs, of non-input expressions or of third/host-interpolated locations, depth bounds/bias with MSAA, unsupported resolve modes (stencil `AVERAGE`/unsupported bit combinations, both modes `NONE`, stencil mode on depth-only formats, mismatched dual resolve views), mismatched resolve format/sample count/usage/layout, dynamic-render secondary inheritance/execution mismatches, suspend-resume/non-full render areas and partial resolves, multisampled sampled/transfer usage and empty sample masks are rejected loudly; framebuffer views must match the render-pass sample count; `rasterizationSamples` must match the render pass |
 
 The rasterizer still has no top-left rule on the host path (a shared edge can
 cover a sample twice; the depth test disambiguates when a depth attachment is
@@ -934,9 +939,10 @@ active query per recording command buffer, matching pool/index at
 ended queries, unsupported control flags, active queries at
 `vkEndCommandBuffer`, and queries crossing render-pass or dynamic-rendering
 boundaries are rejected with diagnostics and record nothing. Secondary command
-buffers support only the render-pass graphics-state-bind/draw subset in §6;
-queries/timestamps/copies/conditional commands inside secondary buffers,
-nested execution and inherited query state are rejected loudly. Subpass
+buffers support only the render-pass and dynamic-rendering graphics-state-bind/
+draw subsets in §6; queries/timestamps/copies/conditional commands inside
+secondary buffers, nested execution and inherited query state are rejected
+loudly. Subpass
 suspend/resume doesn't exist in this subset. Begin/end outside a render pass is
 supported and an empty outside range returns 0.
 
@@ -973,8 +979,8 @@ while it is active), cannot be nested, and cannot be left open at
 `vkEndCommandBuffer` or ended without a begin; conditional rendering inside a
 secondary command buffer, conditional command inheritance (`pNext` chains) and
 `inheritedConditionalRendering` remain unsupported (the false feature value is
-advertised), while draw-only render-pass secondary command buffers exist under
-§6.
+advertised), while draw-only render-pass and dynamic-rendering secondary
+command buffers exist under §6.
 
 While the predicate disables execution, the ICD skips all work commands:
 draws (direct/indirect/indexed), compute dispatches (direct/indirect), buffer
@@ -1006,8 +1012,9 @@ gating with both nonzero and zero counts, conditional compute dispatch and
 the record validation matrix (`conditional_host`, `conditional_rtl`).
 
 Remaining conditional gaps: only the 32-bit EXT predicate form (no future
-64-bit/compare-op extensions), no secondary command-buffer inheritance, no
-conditional render-pass begin/end commands (boundaries are forbidden), and
+64-bit/compare-op extensions), no conditional secondary command-buffer
+inheritance, no conditional render-pass begin/end commands (boundaries are
+forbidden), and
 pending replay/render-pass recording validation beyond the bounded checks.
 
 ### 5.7 Subgroup operations (G5 general-compute increment)
@@ -1136,8 +1143,31 @@ mutation. Evidence: `multi_subpass_host` 0.26 s (inline/secondary expected
 pixels + negative matrix) and `multi_subpass_rtl` 399.25 s (8 dumps/1,024 B,
 inline==secondary on each backend, 0 RefBackend-vs-RTL colour byte differences
 and depth within 1 24-bit step, 4 RTL draws at 32 fragments each).
-Dynamic-rendering secondary command buffers and secondary inheritance of
-conditional/query state remain rejected.
+**G6.9g.3** adds bounded dynamic-rendering secondary command buffers.
+Secondary command buffers begin with `VkCommandBufferInheritanceInfo`
+`renderPass = VK_NULL_HANDLE`, `subpass = 0`, null framebuffer and exactly one
+`VkCommandBufferInheritanceRenderingInfo` in `pNext` (1–4 colour formats,
+optional D32/D24S8/D32S8 depth/stencil format pair, 1×/4×/8× sample count,
+`flags = 0`, `viewMask = 0`); query/conditional/viewport-scissor inheritance
+structures, occlusion/query inheritance fields and unsupported
+flags/formats/sample counts are rejected loudly. `vkCmdBeginRendering` accepts
+`VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` (inline draws are then
+rejected) or inline flags 0, and `vkCmdExecuteCommands` validates the whole
+list before recording: every entry must be an executable same-device
+dynamic-rendering secondary whose inherited formats, depth/stencil formats and
+sample count match the active primary attachments; `vkCmdEndRendering` closes
+the secondary-contents region. Draw recording in a dynamic secondary validates
+the bound pipeline's dynamic rendering formats/samples against the inherited
+rendering info and carries the pipeline's static viewport/scissor and other
+static state; pipelines using dynamic state remain rejected at creation.
+Execute-time prevalidation rejects a destroyed/re-recorded secondary before
+any draw runs, and rejected list entries/inline draws inside secondary contents
+record nothing. Accepted secondary draws expand onto the identical
+RefBackend/RTL rasterizer/shader/ROP path (including 2-target MRT and 4× MSAA
+colour/depth/resolve attachments); `dynamic_rendering_secondary_host` and
+`dynamic_rendering_secondary_rtl` compare inline/secondary and RefBackend/RTL
+dumps. Secondary inheritance of queries/conditional rendering, suspend/resume,
+multiview, nested execution and dynamic pipeline state remain rejected.
 
 Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
 `demo_cube`):
@@ -1145,7 +1175,7 @@ Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
 | Area | Supported | Gaps |
 |---|---|---|
 | Images | 2D, linear, RGBA8 UNORM colour (attachment/transfer), RGBA8/RGB10A2/sRGB/RGBA16 render targets and D32_SFLOAT/D24S8/D32S8 depth/stencil (depth attachment only), 1 mip/layer; colour/depth attachments at 1× or fixed-pattern 4×/8× (4×/8× attachment-only; MSAA colour covers RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 with RGBA16 attachment 0 only; depth D32/D24S8/D32S8), device-local + host-visible | optimal tiling, sRGB/BGRA/float colour formats, D16, mips, arrays, cubemaps, multisampled sampling/copy |
-| Render pass | 1–4 colour attachments (indices 0..N-1) + optional D32/D24S8/D32S8 depth at index N + optional per-attachment 1× colour resolves at indices N(+depth)+0..N-1 (all-or-none; single target keeps legacy index) + optional 1× depth/stencil resolve attachment via `VkSubpassDescriptionDepthStencilResolve` (vkCreateRenderPass2), per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, 1–4 subpasses with `vkCmdNextSubpass(2)`, per-subpass colour/depth references, preserve attachment lists, bounded ordered subpass dependencies and 1× RGBA8_UNORM input-attachment sampling (`VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT`, read-only `SHADER_READ_ONLY_OPTIMAL` view matching the active subpass input; resolves limited to the last subpass); G6.9g render-pass secondary command buffers support `VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands` with draw-only inheritance for subpass 0..N-1 (matching/optional null framebuffer, graphics-state binds + draws only; inline/secondary byte-exact pixels including 4×/8× MSAA resolves); 4×/8× MRT supports 1..4 mixed-format colour targets (RGBA16 target 0 only) + shared D32/D24S8/D32S8 depth (per-sample stencil supported; render-pass clears use the ROP fast-clear at 4×/8× for colour/depth/stencil); dynamic rendering supports the same 1–4 colour/optional D32/D24S8/D32S8 depth set with per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, all-or-none per-attachment 1× AVERAGE colour resolves, combined depth/stencil requiring matching `pStencilAttachment` view/layout, bounded depth/stencil resolve (one shared resolve view for dual aspects), full-extent render area and 4×/8× MRT. Unsupported resolve modes, partial/mismatched resolves, RGBA16 secondary MRT targets, >4 subpasses, MSAA/non-RGBA8/non-earlier/overlapping input attachments, invalid preserve/dependency forms, dynamic-rendering secondary execution, suspend/resume and partial render areas stay rejected loudly | >4 colour attachments, >4 subpasses, partial render-pass/dynamic resolves, MSAA/multi-subpass input-breadth beyond 1× RGBA8_UNORM, multiview, unsupported resolve modes, secondary queries/conditional/copies/dispatch |
+| Render pass | 1–4 colour attachments (indices 0..N-1) + optional D32/D24S8/D32S8 depth at index N + optional per-attachment 1× colour resolves at indices N(+depth)+0..N-1 (all-or-none; single target keeps legacy index) + optional 1× depth/stencil resolve attachment via `VkSubpassDescriptionDepthStencilResolve` (vkCreateRenderPass2), per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, 1–4 subpasses with `vkCmdNextSubpass(2)`, per-subpass colour/depth references, preserve attachment lists, bounded ordered subpass dependencies and 1× RGBA8_UNORM input-attachment sampling (`VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT`, read-only `SHADER_READ_ONLY_OPTIMAL` view matching the active subpass input; resolves limited to the last subpass); G6.9g render-pass secondary command buffers support `VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands` with draw-only inheritance for subpass 0..N-1 (matching/optional null framebuffer, graphics-state binds + draws only; inline/secondary byte-exact pixels including 4×/8× MSAA resolves); G6.9g.3 dynamic-rendering secondary command buffers support `VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` + `VkCommandBufferInheritanceRenderingInfo` format/sample inheritance and atomic `vkCmdExecuteCommands` validation with the same draw/ROP path; 4×/8× MRT supports 1..4 mixed-format colour targets (RGBA16 target 0 only) + shared D32/D24S8/D32S8 depth (per-sample stencil supported; render-pass clears use the ROP fast-clear at 4×/8× for colour/depth/stencil); dynamic rendering supports the same 1–4 colour/optional D32/D24S8/D32S8 depth set with per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, all-or-none per-attachment 1× AVERAGE colour resolves, combined depth/stencil requiring matching `pStencilAttachment` view/layout, bounded depth/stencil resolve (one shared resolve view for dual aspects), full-extent render area and 4×/8× MRT. Unsupported resolve modes, partial/mismatched resolves, RGBA16 secondary MRT targets, >4 subpasses, MSAA/non-RGBA8/non-earlier/overlapping input attachments, invalid preserve/dependency forms, mismatched dynamic-rendering secondary inheritance/execution, query/conditional secondary inheritance, suspend/resume and partial render areas stay rejected loudly | >4 colour attachments, >4 subpasses, partial render-pass/dynamic resolves, MSAA/multi-subpass input-breadth beyond 1× RGBA8_UNORM, multiview, unsupported resolve modes, secondary queries/conditional/copies/dispatch, dynamic pipeline state |
 | Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`/`POINT_LIST`/`LINE_LIST`/`LINE_STRIP` plus `LINE_LIST_WITH_ADJACENCY`/`LINE_STRIP_WITH_ADJACENCY`/`TRIANGLE_LIST_WITH_ADJACENCY`/`TRIANGLE_STRIP_WITH_ADJACENCY` (G6.11 + adjacency, 1×/no cull for points/lines/line adjacency; adjacency accepted without a geometry stage and only the main primitive rasterizes), wide lines `lineWidth` in `[1, 8]` in 1/16-pixel steps for line topologies including adjacency and indexed line-strip restart (width 1 keeps diamond-exit; wider lines are exact fixed-point butt-capped rectangles; limits report `lineWidthRange=[1,8]`, `lineWidthGranularity=1/16`), cull none/front/back (triangles), depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), per-target blend/mask (nine ROP modes, also per sample at 4×/8× MSAA), single front=back stencil test/write with all eight compares/ops and read/write masks on D24S8/D32S8 at 1× and 4×/8× MSAA | stippling, MSAA points/lines/line adjacency, wide lines with MSAA, line joins beyond butt caps, dynamic state, geometry/tessellation stages (compute-based staging only, [`geometry-staging.md`](geometry-staging.md); adjacency with tessellation unsupported), stencil on D24/D32_SFLOAT, split front/back stencil state |
 | Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
 | Readback | `vkCmdCopyImageToBuffer`/`2`, `vkCmdCopyBufferToImage`/`2`, `vkCmdCopyImage`/`2`, `vkCmdCopyBuffer`/`2`, `vkCmdBlitImage`/`2`, `vkCmdResolveImage`/`2` (4×/8×→1× colour, per attachment), mapped image memory; subregions, mips, array layers, 3D z slices, padded row/height pitches, compressed full-mip copies and bounded nearest/linear RGBA8 blits | format-converting copies/blits, 2D↔3D copy mixing, copy-transform pNext chains, multisampled copies, depth/stencil copies/resolves, blit formats beyond 4-byte RGBA8, linear blit beyond RGBA8_UNORM |
@@ -1390,8 +1420,8 @@ CPU model.
    draw/dispatch, occlusion-query-result gating) are implemented on host and
    RTL. Pipeline-statistics queries, 64-bit/compare-op conditional forms,
    secondary conditional inheritance, `vkCmdWriteTimestamp2` and
-   `vkCmdWaitEvents2` remain open; render-pass draw-only secondary command
-   buffers are implemented in §6.
+   `vkCmdWaitEvents2` remain open; render-pass and dynamic-rendering draw-only
+   secondary command buffers are implemented in §6.
 5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
    `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1
    deliverable**; results will be published per subset.

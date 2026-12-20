@@ -6746,8 +6746,7 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
             try_begin(ri);
         }
         for (VkRenderingFlags f :
-             {VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
-              VK_RENDERING_SUSPENDING_BIT, VK_RENDERING_RESUMING_BIT}) {
+             {VK_RENDERING_SUSPENDING_BIT, VK_RENDERING_RESUMING_BIT}) {
             VkRenderingInfo ri = base;
             ri.flags = f;
             try_begin(ri);
