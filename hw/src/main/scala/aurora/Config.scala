@@ -176,6 +176,24 @@ case class AuroraConfig(
     sharedL1tWays: Int = 2,
     /** Shared L1T MSHR fill entries (2..8). */
     sharedL1tMshrEntries: Int = 4,
+    /** G6.6q.3: opt-in shared read-only L0 texture line cache layered in
+      * front of the shared L1T service (`AURORA_SHARED_L0T=1`, requires
+      * `sharedL1t = true`). One top-level tagged service is shared by every CU
+      * texture requester port (and therefore by the CU's four-slice requester
+      * contexts); it is smaller/faster than L1T, has bounded geometry
+      * (`sharedL0tBytes`, `sharedL0tWays`, `sharedL0tMshrEntries`), exact LRU,
+      * merged MSHRs and per-port response FIFOs with backpressure. Coherent
+      * line invalidation on host/device writes and global invalidation from
+      * `TMU_CTL`/`L2_CTL`/`L1T_SHARED_CTL`/`L0T_SHARED_CTL` keep it coherent
+      * with the downstream L1T. The default false keeps the single shared L1T
+      * hierarchy and every checked-in cycle contract unchanged. */
+    sharedL0t: Boolean = false,
+    /** Shared L0T capacity per top-level instance in bytes (default 2 KiB). */
+    sharedL0tBytes: Int = 2 * 1024,
+    /** Shared L0T associativity per set (1, 2 or 4). */
+    sharedL0tWays: Int = 2,
+    /** Shared L0T MSHR fill entries (2..8). */
+    sharedL0tMshrEntries: Int = 2,
     /** G6.6s: opt-in bounded four-slice texture requester context pool per CU
       * (`AURORA_TMU_SLICES=2|4` / `AURORA_TMU4=1`).  The default 1 keeps the
       * checked-in single-TMU-per-CU path and every cycle contract unchanged.
@@ -291,6 +309,19 @@ case class AuroraConfig(
   require(sharedL1tWays == 1 || sharedL1tWays == 2 || sharedL1tWays == 4,
     "sharedL1tWays must be 1, 2 or 4")
   require(!sharedL1t || numCU <= 16, "sharedL1t supports up to 16 CU requesters")
+  require(sharedL0tWays == 1 || sharedL0tWays == 2 || sharedL0tWays == 4,
+    "sharedL0tWays must be 1, 2 or 4")
+  require(sharedL0tMshrEntries >= 2 && sharedL0tMshrEntries <= 8,
+    "sharedL0tMshrEntries must be between 2 and 8")
+  require(sharedL0tBytes > 0 && sharedL0tBytes % (64 * sharedL0tWays) == 0,
+    "sharedL0tBytes must divide into 64 B x sharedL0tWays")
+  require({
+    val sets = sharedL0tBytes / (64 * sharedL0tWays)
+    sets >= 1 && (sets & (sets - 1)) == 0
+  }, "shared L0T set count must be a power of two")
+  require(!sharedL0t || sharedL1t,
+    "sharedL0t requires sharedL1t=true (bounded L0 over shared L1T hierarchy)")
+  require(!sharedL0t || numCU <= 16, "sharedL0t supports up to 16 CU requester ports")
   require(tmuSlices == 1 || tmuSlices == 2 || tmuSlices == 4,
     "tmuSlices must be 1, 2 or 4 (bounded four texture request contexts per CU)")
   require(l2Slices >= 1 && l2Slices <= 16 &&

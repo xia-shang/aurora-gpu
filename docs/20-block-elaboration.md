@@ -310,6 +310,28 @@ reports the same ABI and Verilator 632.222 s (74 modules, 275.153 MB ->
 two new CP input ports; `tests/test_host_regs.py` pins the top-only `MEMHINT_*`
 window.
 
+
+**G6.6q.3 shared-L0 texture-cache ABI note.** `AuroraConfig.sharedL0t`
+(default `false`; `AURORA_SHARED_L0T=1`, which implies `AURORA_SHARED_L1T=1`)
+instantiates `SharedL0TextureCache` only inside `AuroraTop.sv` (a top-only
+module like `SharedTextureCache`, not a sixth block file). CU/block port
+lists are therefore unchanged from the existing `sharedL1t`/`tmuSlices`
+profiles; the top connects each CU `sharedTexReq`/`sharedTexResp` to L0 and
+wires L0's single tagged downstream port to `SharedTextureCache` port 0 (the
+shared L1T is elaborated with one requester port in this hierarchy). Default
+`sharedL0t=false` builds elaborate none of it and read the `L0T_SHARED_*`
+window as zero. The profile lives in separate directories
+(`build/rtl-shared-l1t-l0t[-tmu<S>]`,
+`build/rtl-blocks-shared-l1t-l0t[-tmu<S>]`,
+`build/obj_dir_shared_l1t_l0t[_tmu<S>]`) so default contracts and the plain
+shared-L1T profiles stay untouched; `TmuGen` emits `SharedL0TextureCache.sv`
+for the standalone four-port bench and the host window `0x2600..0x265f` is
+checked disjoint by `tests/test_host_regs.py`. Measured opt-in build
+(`AURORA_SHARED_L0T=1 AURORA_TMU_SLICES=4`): ABI `L2 275 / GpuMcu 240 /
+CP 437 / ROP 125 / CU 270` OK (L2/GpuMcu/CP/ROP blocks unchanged from the
+shared-L1T/TMU profile; CU adds the four-slice requester stats ports), CU.sv
+248,023 ms, top 17 s, Verilator 497.707 s (278.444 MB sources in 76 modules
+into 246.561 MB / 343 C++ files, 2,600.824 MB alloc).
 **G4.2g.2 L2 line/compressed-backing/sideband ABI note.** The opt-in
 increment adds `AuroraMemReq.cachePolicy` (3-bit per-request policy sideband,
 all existing masters drive 0), two `L2IO` inputs (`sidebandClear`,
@@ -405,6 +427,7 @@ Files:
 | `hw/build/rtl-wide/AuroraTop.sv` | `AURORA_WIDE_SIM=1 scripts/build_sim.sh` (via `Generator`) |
 | `build/obj_dir_wide/aurora_sim` | `AURORA_WIDE_SIM=1 scripts/build_sim.sh` |
 | `hw/build/rtl-tmu<S>`, `hw/build/rtl-blocks-tmu<S>`, `build/obj_dir_tmu<S>/aurora_sim` | `AURORA_TMU_SLICES=2|4` / `AURORA_TMU4=1 scripts/build_sim.sh` (G6.6s opt-in requester slices) |
+| `hw/build/rtl-shared-l1t-l0t[-tmu<S>]`, `hw/build/rtl-blocks-shared-l1t-l0t[-tmu<S>]`, `build/obj_dir_shared_l1t_l0t[_tmu<S>]/aurora_sim` | `AURORA_SHARED_L0T=1 [AURORA_TMU_SLICES=4] scripts/build_sim.sh` (G6.6q.3 opt-in shared L0 over shared L1T) |
 
 `build_sim.sh` adds all five block files and the top to Verilator's file list,
 plus `sim/main.cpp` and `thirdparty/picorv32/picorv32.v` (the PicoRV32 submodule

@@ -1494,6 +1494,15 @@ if(AURORA_TMU_SLICES_SIM)
 else()
   set(AURORA_TMU_SLICES_SIM_BIN "${AURORA_ROOT}/build/obj_dir_tmu4/aurora_sim")
 endif()
+# G6.6q.3 opt-in shared read-only L0 texture cache simulator (layered over the
+# shared L1T hierarchy; default build combines it with four requester slices).
+set(AURORA_TMU_L0_SIM "" CACHE FILEPATH
+    "Path to the opt-in shared-L0 texture aurora_sim (optional)")
+if(AURORA_TMU_L0_SIM)
+  set(AURORA_TMU_L0_SIM_BIN "${AURORA_TMU_L0_SIM}")
+else()
+  set(AURORA_TMU_L0_SIM_BIN "${AURORA_ROOT}/build/obj_dir_shared_l1t_l0t_tmu4/aurora_sim")
+endif()
 add_test(NAME demo_vecadd_sim
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim.sh"
           "$<TARGET_FILE:aurora_vk_demo>"
@@ -2755,6 +2764,27 @@ if(Python3_Interpreter_FOUND)
             "${AURORA_ROOT}/tests/run_tex_slices_sim.py"
             --sim "${AURORA_TMU_SLICES_SIM_BIN}")
   set_tests_properties(texture_tmu_slices_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+
+  # G6.6q.3 opt-in shared read-only L0 texture line cache layered over the
+  # shared cross-CU L1T cache, serving the four-slice requester contexts.
+  add_test(NAME texture_tmu_l0_config
+    COMMAND "${AURORA_ROOT}/scripts/sbt.sh" hw
+            "testOnly aurora.SharedL0Spec")
+  set_tests_properties(texture_tmu_l0_config PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    TIMEOUT 1200)
+  add_test(NAME texture_tmu_l0_unit
+    COMMAND "${AURORA_ROOT}/tests/tmu/run_l0.sh")
+  set_tests_properties(texture_tmu_l0_unit PROPERTIES
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
+  add_test(NAME texture_tmu_l0_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_tex_l0_sim.py"
+            --sim "${AURORA_TMU_L0_SIM_BIN}")
+  set_tests_properties(texture_tmu_l0_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
 

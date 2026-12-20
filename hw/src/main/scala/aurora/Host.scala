@@ -943,6 +943,40 @@ object HostRegs {
   val TMU_SLICE_PORT_FAULTS = 0x218c
   val TMU_SLICE_END = 0x21c0
 
+  // G6.6q.3 opt-in shared read-only L0 texture line-cache evidence window
+  // (0x2600..0x265f, assigned free reservation; disjoint from TMU_SLICE,
+  // L1T_SHARED, L2X, SCALAR, A2H and every earlier window). Reads return zero
+  // when the opt-in L0 hierarchy is not elaborated. `L0T_SHARED_CTL` is W1P
+  // bit0 (invalidate L0 lines only), reading back [0] enabled + [7:4]
+  // requester ports. Geometry mirrors the shared L0 configuration; the
+  // remaining words are aggregate evidence.
+  val L0T_SHARED_BASE = 0x2600
+  val L0T_SHARED_CTL = 0x2600
+  val L0T_SHARED_CAPACITY = 0x2604
+  val L0T_SHARED_SETS = 0x2608
+  val L0T_SHARED_WAYS = 0x260c
+  val L0T_SHARED_MSHRS = 0x2610
+  val L0T_SHARED_REQS = 0x2614
+  val L0T_SHARED_HITS = 0x2618
+  val L0T_SHARED_MISSES = 0x261c
+  val L0T_SHARED_MERGES = 0x2620
+  val L0T_SHARED_MSHR_FULL = 0x2624
+  val L0T_SHARED_FILLS = 0x2628
+  val L0T_SHARED_EVICTIONS = 0x262c
+  val L0T_SHARED_L1_REQS = 0x2630
+  val L0T_SHARED_L1_BYTES = 0x2634
+  val L0T_SHARED_INVALIDATIONS = 0x2638
+  val L0T_SHARED_LINE_INVALIDATIONS = 0x263c
+  val L0T_SHARED_HOST_INVALIDATIONS = 0x2640
+  val L0T_SHARED_WRITE_INVALIDATIONS = 0x2644
+  val L0T_SHARED_INVALIDATED_LINES = 0x2648
+  val L0T_SHARED_FILL_POISONED = 0x264c
+  val L0T_SHARED_HIT_UNDER_MISS = 0x2650
+  val L0T_SHARED_RESP_STALL_CYCLES = 0x2654
+  val L0T_SHARED_L1_STALL_CYCLES = 0x2658
+  val L0T_SHARED_ARB_STALL_CYCLES = 0x265c
+  val L0T_SHARED_END = 0x2660
+
   // Graphics virtual-memory translation evidence (0x1f00..0x1f37), in the
   // free tail after the COPY/FILL window and before the assembler window at
   // 0x2000. Covers the rasterizer, ROP and primitive-assembler memory ports.

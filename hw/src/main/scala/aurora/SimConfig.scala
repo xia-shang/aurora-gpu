@@ -128,6 +128,20 @@ object SimConfig {
       .map(_.toInt).getOrElse(2)
     val simSharedL1tMshrs = sys.env.get("AURORA_SHARED_L1T_MSHRS")
       .map(_.toInt).getOrElse(4)
+    // G6.6q.3 opt-in shared read-only L0 texture line cache in front of the
+    // shared L1T hierarchy. Enabling L0T implies shared L1T so the profile is
+    // always a coherent two-level hierarchy; geometry overrides are bounded
+    // by AuroraConfig.
+    val simSharedL0t = sys.env.get("AURORA_SHARED_L0T")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simSharedL0tBytes = sys.env.get("AURORA_SHARED_L0T_BYTES")
+      .map(_.toInt).getOrElse(2 * 1024)
+    val simSharedL0tWays = sys.env.get("AURORA_SHARED_L0T_WAYS")
+      .map(_.toInt).getOrElse(2)
+    val simSharedL0tMshrs = sys.env.get("AURORA_SHARED_L0T_MSHRS")
+      .map(_.toInt).getOrElse(2)
+    // L0T is always layered over the shared L1T service.
+    val simSharedL1tEff = simSharedL1t || simSharedL0t
     // The synthesis default is 2 CUs x 4 warps in one 2-CU shader cluster;
     // the fast simulation model is pinned to one CU so the Verilator C++
     // stays inside the host budget. The wide simulation profile changes all
@@ -148,9 +162,12 @@ object SimConfig {
       sharedMmu = simSharedMmu,
       tlbInvalidation = simTlbInv,
       ropWide = simRopWide,
-      sharedL1t = simSharedL1t, sharedL1tBytes = simSharedL1tBytes,
+      sharedL1t = simSharedL1tEff, sharedL1tBytes = simSharedL1tBytes,
       sharedL1tWays = simSharedL1tWays,
       sharedL1tMshrEntries = simSharedL1tMshrs,
+      sharedL0t = simSharedL0t, sharedL0tBytes = simSharedL0tBytes,
+      sharedL0tWays = simSharedL0tWays,
+      sharedL0tMshrEntries = simSharedL0tMshrs,
       tmuSlices = simTmuSlices)
   }
 }

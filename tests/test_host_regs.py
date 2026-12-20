@@ -255,6 +255,19 @@ class TestHostMmioWindows(unittest.TestCase):
             "TMU_SLICE_PORT_REQS", "TMU_SLICE_PORT_RESPS",
             "TMU_SLICE_PORT_TEXELS", "TMU_SLICE_PORT_FAULTS",
             "TMU_SLICE_END",
+            "L0T_SHARED_BASE", "L0T_SHARED_CTL", "L0T_SHARED_CAPACITY",
+            "L0T_SHARED_SETS", "L0T_SHARED_WAYS", "L0T_SHARED_MSHRS",
+            "L0T_SHARED_REQS", "L0T_SHARED_HITS", "L0T_SHARED_MISSES",
+            "L0T_SHARED_MERGES", "L0T_SHARED_MSHR_FULL", "L0T_SHARED_FILLS",
+            "L0T_SHARED_EVICTIONS", "L0T_SHARED_L1_REQS",
+            "L0T_SHARED_L1_BYTES", "L0T_SHARED_INVALIDATIONS",
+            "L0T_SHARED_LINE_INVALIDATIONS",
+            "L0T_SHARED_HOST_INVALIDATIONS",
+            "L0T_SHARED_WRITE_INVALIDATIONS",
+            "L0T_SHARED_INVALIDATED_LINES", "L0T_SHARED_FILL_POISONED",
+            "L0T_SHARED_HIT_UNDER_MISS", "L0T_SHARED_RESP_STALL_CYCLES",
+            "L0T_SHARED_L1_STALL_CYCLES", "L0T_SHARED_ARB_STALL_CYCLES",
+            "L0T_SHARED_END",
             "DMA_BASE", "DMA_CAP", "DMA_CTL", "DMA_CMD", "DMA_STATUS",
             "DMA_IRQ_STATUS", "DMA_IRQ_MASK", "DMA_IRQ_CLEAR",
             "DMA_RING_BASE_LO", "DMA_RING_BASE_HI", "DMA_RING_SIZE",
@@ -2168,6 +2181,39 @@ class TestHostMmioWindows(unittest.TestCase):
                          "MEMHINT window overlaps A2H")
         self.assertFalse(win & set(self.window("SCALAR_BASE", "SCALAR_END")),
                          "MEMHINT window overlaps SCALAR")
+
+    def test_l0t_shared_window_disjoint(self):
+        # G6.6q.3 opt-in shared read-only L0 texture-cache window occupies the
+        # assigned free reservation 0x2600..0x265f (24 32-bit registers).
+        win = set(self.window("L0T_SHARED_BASE", "L0T_SHARED_END"))
+        self.assertEqual(len(win), 0x60)
+        self.assertEqual(self.regs["L0T_SHARED_BASE"], 0x2600)
+        self.assertEqual(self.regs["L0T_SHARED_CTL"], 0x2600)
+        self.assertEqual(self.regs["L0T_SHARED_CAPACITY"], 0x2604)
+        self.assertEqual(self.regs["L0T_SHARED_L1_STALL_CYCLES"], 0x2658)
+        self.assertEqual(self.regs["L0T_SHARED_ARB_STALL_CYCLES"], 0x265c)
+        self.assertEqual(self.regs["L0T_SHARED_END"], 0x2660)
+        self.assertTrue(all(0x2600 <= a < 0x2660 for a in win))
+        blocks = {
+            "TMU slice": set(self.window("TMU_SLICE_BASE", "TMU_SLICE_END")),
+            "shared L1T": set(self.window("L1T_SHARED_BASE",
+                                          "L1T_SHARED_END")),
+            "L1T ports": set(self.window("L1T_SHARED_PORT_BASE",
+                                         "L1T_SHARED_PORT_END")),
+            "L2X": set(self.window("L2X_BASE", "L2X_END")),
+            "SCALAR": set(self.window("SCALAR_BASE", "SCALAR_END")),
+            "A2H": set(self.window("A2H_BASE", "A2H_END")),
+            "DMA": set(self.window("DMA_BASE", "DMA_END")),
+            "A5D2": set(self.window("A5D2_BASE", "A5D2_END")),
+        }
+        for name, block in blocks.items():
+            self.assertFalse(win & block, f"L0T window overlaps {name}")
+        for name, addr in self.regs.items():
+            if name.startswith("L0T_SHARED") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps the L0T window")
+        self.assertGreaterEqual(self.regs["L0T_SHARED_BASE"], 0x2600)
+        self.assertLessEqual(self.regs["L0T_SHARED_END"], 0x2660)
 
 
 if __name__ == "__main__":

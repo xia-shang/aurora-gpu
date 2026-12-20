@@ -37,7 +37,7 @@ object Generator extends App {
     s"l2CompBacking=${simConfig.l2CompBacking} " +
     s"l2Sideband=${simConfig.l2PolicySideband} " +
     s"useMMA=${simConfig.useMMA} sharedL1t=${simConfig.sharedL1t} " +
-    s"tmuSlices=${simConfig.tmuSlices}")
+    s"sharedL0t=${simConfig.sharedL0t} tmuSlices=${simConfig.tmuSlices}")
   ChiselStage.emitSystemVerilogFile(
     new AuroraTop(simConfig, monolithic = monolithic),
     Array("--target-dir", out))
