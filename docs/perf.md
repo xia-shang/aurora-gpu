@@ -1538,6 +1538,25 @@ legacy perf/cycle contracts. Directed full-RTL evidence is `dma_async_rtl`
 measured overlap/cycle evidence is recorded in [`06-verification.md`](06-verification.md)
 §9.
 
+### 3.23 A2h protected queue doorbell and message-interrupt window (`0x24e0..0x253f`)
+
+The 24-register `A2H_*` window lives in the assigned disjoint reservation
+`0x24e0..0x253f` and is served by the top-level `ProtectedDoorbell` engine
+with its own 64-byte-line master appended after the DMA master. It exposes an
+eight-slot hardware-validated queue table (`A2H_Q_SEL`, ring base/size/engine/
+write-only owner key, arm/disarm, per-queue state with generation/tail/last
+reason), the protected doorbell write/accept counter (`A2H_DB_RING`,
+`A2H_DB_ACCEPTED`), single-target message address/data/mask/pending/W1C ack/
+delivered rows (`A2H_MSI_*`), and fault evidence (`A2H_FAULTS`,
+`A2H_LAST_FAULT`, address lo/hi, data). The reset state is disabled and
+masked, emits no memory/arbiter traffic and preserves all legacy perf/cycle
+contracts; it is not part of `PERF_CTL.clear`. Exact layout, fault codes and
+MSI pending/mask/ack semantics are in [`11-gpu-mcu.md`](11-gpu-mcu.md)
+§3.1i/§4.17 and [`cp-abi.md`](cp-abi.md) §9.16. Directed full-RTL evidence is
+`a2h_protdoor_rtl` (`tests/run_a2h_protdoor_sim.py`) with model tests
+`tests/test_protected_doorbell.py`; measured register/dump differential and
+cycle evidence is recorded in [`06-verification.md`](06-verification.md) §9.
+
 ## 4. Commands
 
 Build the model (about five minutes; one CU, two warps, MMA off):
@@ -2211,7 +2230,8 @@ stall categories partition the 1,255 active cycles exactly.
 | `hw/src/main/scala/aurora/L2.scala` | shared write-back L2, flush/invalidate, L2 counters |
 | `hw/src/main/scala/aurora/MemController.scala` | opt-in bounded external memory controller (queue/open-row/refresh/aging/QoS) |
 | `hw/src/main/scala/aurora/ComputeUnit.scala` | per-CU workgroup trace ring, counter bundle |
-| `hw/src/main/scala/aurora/AuroraTop.scala` | MMIO window, CU sums, grid/kernel lifetime, master arbitration, L2 boundary flush |
+| `hw/src/main/scala/aurora/AuroraTop.scala` | MMIO window, CU sums, grid/kernel lifetime, master arbitration, L2 boundary flush, top-only DMA/protected-doorbell engines |
+| `hw/src/main/scala/aurora/ProtectedDoorbell.scala` | A2h hardware-protected queue doorbell table and single-vector message-interrupt master |
 | `hw/src/main/scala/aurora/Host.scala` | register offsets |
 | `sim/main.cpp` | `--perf`, `--perf-trace`, JSON writer |
 | `tools/perf/aurora_perf.py` | analyzer library + CLI |

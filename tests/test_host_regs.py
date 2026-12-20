@@ -274,6 +274,14 @@ class TestHostMmioWindows(unittest.TestCase):
             "DMA_LIST_ENTRIES", "DMA_ACTIVE_CYCLES",
             "DMA_OVERLAP_COMPUTE_CYCLES", "DMA_OVERLAP_GRAPHICS_CYCLES",
             "DMA_END",
+            "A2H_BASE", "A2H_CAP", "A2H_CTL", "A2H_STATUS", "A2H_FAULTS",
+            "A2H_LAST_FAULT", "A2H_FAULT_ADDR_LO", "A2H_FAULT_ADDR_HI",
+            "A2H_FAULT_DATA", "A2H_Q_SEL", "A2H_Q_BASE_LO", "A2H_Q_SIZE",
+            "A2H_Q_OWNER", "A2H_Q_ATTR", "A2H_Q_ARM", "A2H_Q_STATE",
+            "A2H_DB_RING", "A2H_DB_ACCEPTED", "A2H_MSI_ADDR_LO",
+            "A2H_MSI_ADDR_HI", "A2H_MSI_DATA", "A2H_MSI_MASK",
+            "A2H_MSI_PENDING", "A2H_MSI_ACK", "A2H_MSI_DELIVERED",
+            "A2H_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -905,6 +913,40 @@ class TestHostMmioWindows(unittest.TestCase):
         # disjoint from the DMA aperture.
         self.assertTrue(all(0x2200 <= a < 0x2300 for a in dma))
         self.assertFalse(any(0x1d80 <= a < 0x1df0 for a in dma))
+
+    def test_a2h_window_disjoint(self):
+        # A2h hardware-protected queue doorbell / message-interrupt window
+        # occupies the assigned disjoint reservation 0x24e0..0x253f.
+        a2h = set(self.window("A2H_BASE", "A2H_END"))
+        self.assertEqual(len(a2h), 0x60)  # 24 32-bit registers
+        self.assertEqual(self.regs["A2H_BASE"], 0x24E0)
+        self.assertEqual(self.regs["A2H_CAP"], 0x24E0)
+        self.assertEqual(self.regs["A2H_CTL"], 0x24E4)
+        self.assertEqual(self.regs["A2H_Q_SEL"], 0x2500)
+        self.assertEqual(self.regs["A2H_DB_RING"], 0x251C)
+        self.assertEqual(self.regs["A2H_MSI_ADDR_LO"], 0x2524)
+        self.assertEqual(self.regs["A2H_MSI_DELIVERED"], 0x253C)
+        self.assertEqual(self.regs["A2H_END"], 0x2540)
+        self.assertTrue(all(0x24E0 <= a < 0x2540 for a in a2h))
+        for name, value in self.regs.items():
+            if name.startswith("A2H_"):
+                continue
+            self.assertNotIn(value, a2h, f"{name} overlaps the A2H window")
+        # Peer-owned and planned reservations remain disjoint.
+        for lo, hi, owner in (
+            (0x2160, 0x21C0, "tmu4"),
+            (0x21C0, 0x2200, "free"),
+            (0x2200, 0x22D0, "DMA"),
+            (0x22D0, 0x2300, "rpsub"),
+            (0x2300, 0x2360, "robustdesc"),
+            (0x2360, 0x23C0, "A5d.2"),
+            (0x23C0, 0x2420, "ASTC2"),
+            (0x2420, 0x2480, "L2-128B"),
+            (0x2480, 0x24E0, "A3.2"),
+        ):
+            self.assertFalse(a2h & set(range(lo, hi)),
+                             f"A2H window overlaps {owner}")
+        self.assertEqual(self.regs["A2H_CAP_VALUE"], 0x00070801)
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -1558,6 +1600,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_DMA_OVERLAP_COMPUTE_CYCLES": "DMA_OVERLAP_COMPUTE_CYCLES",
             "REG_DMA_OVERLAP_GRAPHICS_CYCLES": "DMA_OVERLAP_GRAPHICS_CYCLES",
             "REG_DMA_END": "DMA_END",
+            "REG_A2H_BASE": "A2H_BASE",
+            "REG_A2H_CAP": "A2H_CAP",
+            "REG_A2H_CTL": "A2H_CTL",
+            "REG_A2H_STATUS": "A2H_STATUS",
+            "REG_A2H_FAULTS": "A2H_FAULTS",
+            "REG_A2H_LAST_FAULT": "A2H_LAST_FAULT",
+            "REG_A2H_FAULT_ADDR_LO": "A2H_FAULT_ADDR_LO",
+            "REG_A2H_FAULT_ADDR_HI": "A2H_FAULT_ADDR_HI",
+            "REG_A2H_FAULT_DATA": "A2H_FAULT_DATA",
+            "REG_A2H_Q_SEL": "A2H_Q_SEL",
+            "REG_A2H_Q_BASE_LO": "A2H_Q_BASE_LO",
+            "REG_A2H_Q_SIZE": "A2H_Q_SIZE",
+            "REG_A2H_Q_OWNER": "A2H_Q_OWNER",
+            "REG_A2H_Q_ATTR": "A2H_Q_ATTR",
+            "REG_A2H_Q_ARM": "A2H_Q_ARM",
+            "REG_A2H_Q_STATE": "A2H_Q_STATE",
+            "REG_A2H_DB_RING": "A2H_DB_RING",
+            "REG_A2H_DB_ACCEPTED": "A2H_DB_ACCEPTED",
+            "REG_A2H_MSI_ADDR_LO": "A2H_MSI_ADDR_LO",
+            "REG_A2H_MSI_ADDR_HI": "A2H_MSI_ADDR_HI",
+            "REG_A2H_MSI_DATA": "A2H_MSI_DATA",
+            "REG_A2H_MSI_MASK": "A2H_MSI_MASK",
+            "REG_A2H_MSI_PENDING": "A2H_MSI_PENDING",
+            "REG_A2H_MSI_ACK": "A2H_MSI_ACK",
+            "REG_A2H_MSI_DELIVERED": "A2H_MSI_DELIVERED",
+            "REG_A2H_END": "A2H_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

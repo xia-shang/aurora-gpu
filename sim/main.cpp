@@ -503,6 +503,34 @@ static constexpr uint16_t REG_DMA_ACTIVE_CYCLES = 0x22c4;
 static constexpr uint16_t REG_DMA_OVERLAP_COMPUTE_CYCLES = 0x22c8;
 static constexpr uint16_t REG_DMA_OVERLAP_GRAPHICS_CYCLES = 0x22cc;
 static constexpr uint16_t REG_DMA_END = 0x22d0;
+// A2h hardware-protected queue doorbell and message-signalled interrupt
+// window (0x24e0..0x253f). Keep in sync with HostRegs.A2H_* in Host.scala.
+static constexpr uint16_t REG_A2H_BASE = 0x24e0;
+static constexpr uint16_t REG_A2H_CAP = 0x24e0;
+static constexpr uint16_t REG_A2H_CTL = 0x24e4;
+static constexpr uint16_t REG_A2H_STATUS = 0x24e8;
+static constexpr uint16_t REG_A2H_FAULTS = 0x24ec;
+static constexpr uint16_t REG_A2H_LAST_FAULT = 0x24f0;
+static constexpr uint16_t REG_A2H_FAULT_ADDR_LO = 0x24f4;
+static constexpr uint16_t REG_A2H_FAULT_ADDR_HI = 0x24f8;
+static constexpr uint16_t REG_A2H_FAULT_DATA = 0x24fc;
+static constexpr uint16_t REG_A2H_Q_SEL = 0x2500;
+static constexpr uint16_t REG_A2H_Q_BASE_LO = 0x2504;
+static constexpr uint16_t REG_A2H_Q_SIZE = 0x2508;
+static constexpr uint16_t REG_A2H_Q_OWNER = 0x250c;
+static constexpr uint16_t REG_A2H_Q_ATTR = 0x2510;
+static constexpr uint16_t REG_A2H_Q_ARM = 0x2514;
+static constexpr uint16_t REG_A2H_Q_STATE = 0x2518;
+static constexpr uint16_t REG_A2H_DB_RING = 0x251c;
+static constexpr uint16_t REG_A2H_DB_ACCEPTED = 0x2520;
+static constexpr uint16_t REG_A2H_MSI_ADDR_LO = 0x2524;
+static constexpr uint16_t REG_A2H_MSI_ADDR_HI = 0x2528;
+static constexpr uint16_t REG_A2H_MSI_DATA = 0x252c;
+static constexpr uint16_t REG_A2H_MSI_MASK = 0x2530;
+static constexpr uint16_t REG_A2H_MSI_PENDING = 0x2534;
+static constexpr uint16_t REG_A2H_MSI_ACK = 0x2538;
+static constexpr uint16_t REG_A2H_MSI_DELIVERED = 0x253c;
+static constexpr uint16_t REG_A2H_END = 0x2540;
 // A2c firmware packet-job spec offsets (sw/gpu-fw/gpu_mcu.h).
 static constexpr uint32_t MCU_PKT_JOB_KIND = 0;
 static constexpr uint32_t MCU_PKT_JOB_QID = 1;
