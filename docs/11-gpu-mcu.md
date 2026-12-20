@@ -68,10 +68,19 @@ tail/result isolation; isolated owner/queue/tail validation faults; and a
 one-vector message interrupt with validated 32-bit target address/data,
 sticky per-source pending bits, per-source mask, W1C acknowledge and a real
 4-byte device-memory write through its own line master. The existing device
-IRQ line (including the MCU mailbox/fence/fault IRQ) is an edge source for the
-message pending bit, while the legacy A2b firmware-serviced doorbell and all
-existing windows/cycle contracts remain unchanged (the A2H engine is reset
-disabled and masked). See §3.1i/§4.17. The firmware is
+IRQ line (including the MCU mailbox/fence/fault IRQ and the A2g HWCQ/EVQ
+completion IRQ paths) is an edge source for the message pending bit, while
+the legacy A2b firmware-serviced doorbell and all existing windows/cycle
+contracts remain unchanged (the A2H engine is reset disabled and masked).
+**A2h.2** adds the bounded opt-in multi-vector message-interrupt table in the
+disjoint `A2H_MV_*` window at `0x26c0..0x271f`: eight validated target/data
+vectors with per-vector enable/mask, sticky pending/W1C acknowledge and
+delivered counters, ten routed event sources (eight per-queue accepted
+protected doorbells, fault and rising external device-IRQ edge), lowest-vector
+delivery arbitration sharing the legacy line master and loud
+reserved/vector/address/busy faults. Its reset state is disabled/masked and
+the legacy single-vector `A2H_*` window is unchanged. See §3.1i/§3.1j,
+§4.17/§4.18 and `docs/cp-abi.md` §9.16/§9.18. The firmware is
 built with the PicoRV32 compact instruction extension
 (`COMPRESSED_ISA=1`, `-march=rv32ic`) and linker relaxation so the full
 SHA-256/A2c/A2d/A2e control plane fits the 16 KiB SRAM image; this is a
@@ -106,8 +115,9 @@ state/counters and separated service opcode space only), authenticated boot
 with a hardware root of trust/live flash/power-fail store, indirect packet
 buffers, and a full per-process MMIO/IOMMU-protected doorbell/vector space
 (A2h adds a bounded hardware-validated owner/generation doorbell table and a
-single message-interrupt vector, without per-process MMIO page permissions or
-multiple vectors). A2d persists bounded queue/scheduler
+single message-interrupt vector; A2h.2 adds a bounded eight-vector,
+ten-source routing table over it, without per-process MMIO page permissions
+or an arbitrary-scale vector space). A2d persists bounded queue/scheduler
 state in MCU-surviving model registers (works across MCU reset/reload, not
 chip power loss). A2e moves completion record construction and aperture writes
 out of firmware into one hardware DMA engine with interrupt/status evidence,
@@ -528,6 +538,45 @@ semantics, fault codes and honest boundaries are in §4.17 and
 | `0x2538` | `A2H_MSI_ACK` | W1P | bits `[1:0]` W1C acknowledge (clears pending and delivery-sent state); reserved bits or writes while busy reject; reads 0 |
 | `0x253c` | `A2H_MSI_DELIVERED` | RO | completed message memory writes |
 | `0x2540` | `A2H_END` | — | end of window |
+
+### 3.1j A2h.2 bounded multi-vector message-interrupt window (`0x26c0..0x271f`)
+
+This 24-register window occupies the assigned disjoint reservation
+`0x26c0..0x271f`; it is served by the same top-level `ProtectedDoorbell`
+engine and shares its deterministic legacy-priority line master (no extra
+arbiter slot or block ABI change). Reset state is disabled and fully masked
+(`A2H_MV_CTL=0`, `A2H_MV_VEC_ENABLE=0`, `A2H_MV_VEC_MASK=0xff`,
+`A2H_MV_SRC_MASK=0x3ff`, zero pending/delivered), so the legacy `A2H_*`
+single-vector window, A2b firmware doorbell and every default cycle contract
+are unchanged. Exact semantics and faults are in §4.18 and
+[`cp-abi.md`](cp-abi.md) §9.18.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x26c0` | `A2H_MV_CAP` | RO | `0x070a_0801`: `[7:0]` version 1, `[15:8]` 8 vectors, `[23:16]` 10 sources, `[31:24]` feature flags 0x07 (routing, per-vector enable/mask, per-vector counters) |
+| `0x26c4` | `A2H_MV_CTL` | RW/W1P | bit0 multi-vector engine enable, bit1 W1P clear fault latch/evidence (reads 0); bits `[31:2]` reserved, rejected `0x69`/detail 1 |
+| `0x26c8` | `A2H_MV_STATUS` | RO | bit0 enable, bit1 any vector enabled, bit2 any pending, bit3 eligible pending waiting, bit4 vector write busy, bit5 fault latched, bit6 unmasked pending IRQ line (bit7 zero) |
+| `0x26cc` | `A2H_MV_FAULTS` | RO | cumulative multi-vector config faults (not cleared by `CTL.bit1`) |
+| `0x26d0` | `A2H_MV_LAST_FAULT` | RO | `[7:0]` code `0x69`, `[15:8]` source 3, `[23:16]` vector/raw id, `[31:24]` detail |
+| `0x26d4`/`0x26d8` | `A2H_MV_FAULT_ADDR_LO/HI` | RO | fault evidence address |
+| `0x26dc` | `A2H_MV_FAULT_DATA` | RO | offending configuration word |
+| `0x26e0` | `A2H_MV_VEC_SEL` | RW | selected vector 0..7; reserved bits or value >=8 reject detail 4 |
+| `0x26e4` | `A2H_MV_VEC_ADDR_LO` | RW | selected vector target `[31:0]`: 4-byte aligned, nonzero, `< 0x1000_0000`; busy/bad writes reject |
+| `0x26e8` | `A2H_MV_VEC_ADDR_HI` | RW | must be 0; wider targets reject detail 2; reads 0 |
+| `0x26ec` | `A2H_MV_VEC_DATA` | RW | selected vector 32-bit data word; busy writes reject |
+| `0x26f0` | `A2H_MV_VEC_ENABLE` | RW | bits `[7:0]` per-vector enable, reset 0; enabling a vector without a valid target rejects detail 5; `[31:8]` reserved |
+| `0x26f4` | `A2H_MV_VEC_MASK` | RW | bits `[7:0]` per-vector mask (1 = masked), reset `0xff`; reserved bits reject |
+| `0x26f8` | `A2H_MV_VEC_PENDING` | RO | bits `[7:0]` sticky per-vector pending |
+| `0x26fc` | `A2H_MV_VEC_ACK` | W1P | bits `[7:0]` W1C acknowledge clearing pending and delivery-sent latches; busy or reserved bits reject; reads 0 |
+| `0x2700` | `A2H_MV_VEC_DELIVERED` | RO | delivered count of the selected vector (reset 0) |
+| `0x2704` | `A2H_MV_VEC_STATE` | RO | selected vector: `[0]` enable, `[1]` mask, `[2]` pending, `[3]` sent |
+| `0x2708` | `A2H_MV_SRC_ROUTE` | RW | 10 packed 3-bit source-to-vector routes in `[29:0]` (source 0..7 queue accepted doorbells, 8 fault, 9 external IRQ edge), reset 0; `[31:30]` reserved |
+| `0x270c` | `A2H_MV_SRC_MASK` | RW | bits `[9:0]` per-source mask (1 = masked/ignored), reset `0x3ff`; reserved bits reject |
+| `0x2710` | `A2H_MV_DELIVERED_TOTAL` | RO | total completed vector message memory writes |
+| `0x2714` | `A2H_MV_LAST_VEC` | RO | bit3 valid, `[2:0]` last delivered vector |
+| `0x2718` | `A2H_MV_LAST_SOURCE` | RO | bit16 valid, `[10:8]` routed vector, `[3:0]` source id of last unmasked event |
+| `0x271c` | `A2H_MV_RESERVED` | RO | reserved zero |
+| `0x2720` | `A2H_MV_END` | — | end of window |
 
 ### 3.2 MCU (PicoRV32) address map
 
@@ -1699,12 +1748,82 @@ and single-vector message interrupt, not a full per-process protected
 doorbell/MSI ecosystem: host MMIO is still a flat register window with no
 per-process page-permission/IOMMU enforcement, the owner key/generation check
 is a hardware token/lock rather than an address-translation boundary, there
-is one message data/address vector (not MSI-X/multiple vectors), and the
+is one message data/address vector (the bounded multi-vector table in A2h.2
+below is opt-in and documented separately), and the
 protected doorbell commits queue tail/notification state but does not itself
 execute the referenced ring (firmware/CP ring execution remains the consumer
 path). Message write failures are not separately fault-injected beyond the
 line-master response; there is no coalescing counter beyond sticky pending and
 delivered count.
+
+### 4.18 A2h.2 bounded multi-vector message-interrupt table
+
+**Scope and reset.** `ProtectedDoorbell` also owns a runtime-opt-in,
+bounded eight-vector message-interrupt table in `A2H_MV_*`
+(`0x26c0..0x271f`, §3.1j) using the same dedicated line master as the legacy
+single-vector path. `A2H_MV_CTL.bit0` resets clear, all eight vectors are
+disabled (`A2H_MV_VEC_ENABLE=0`) and masked (`A2H_MV_VEC_MASK=0xff`), and all
+ten event sources are masked (`A2H_MV_SRC_MASK=0x3ff`), so reset/default
+configurations emit no added traffic and preserve the legacy `A2H_*`
+single-vector window, A2b firmware doorbell and every checked-in cycle
+contract. It is not part of `PERF_CTL.clear`.
+
+**Vector table and validation.** Each of the eight vectors owns a 32-bit
+target address (4-byte aligned, nonzero, below `0x1000_0000`; `ADDR_HI` must
+be zero) and a 32-bit data word, selected by `A2H_MV_VEC_SEL` 0..7. Per-vector
+enable and mask are 8-bit masks (`VEC_ENABLE` reset 0, `VEC_MASK` reset
+`0xff`, 1 = masked). Enabling any vector whose stored target is invalid
+rejects the whole `VEC_ENABLE` write with code `0x69`/source 3/detail 5 and
+preserves the previous enable mask. Vector target/data writes while a vector
+message write is in flight reject with detail 3 (busy) without changing state;
+control/enable/mask updates and `MV_CTL.bit1` fault clear are allowed while
+busy. All reserved-bit, invalid-selector (`VEC_SEL >= 8` or high bits),
+bad-address/high-word and busy writes are loud faults (`A2H_MV_LAST_FAULT`,
+`A2H_MV_FAULT_ADDR_LO/HI`, `A2H_MV_FAULT_DATA`, cumulative `A2H_MV_FAULTS`;
+`MV_CTL.bit1` clears the latch/evidence while preserving the counter).
+
+**Sources and routing.** Ten event sources feed the table: sources 0..7 are
+accepted protected doorbells for queue slots 0..7 (the same accepted pulse
+that raises legacy pending bit0), source 8 is any legacy or multi-vector
+fault pulse, and source 9 is a rising edge of the existing device IRQ line
+(including CP/MCU/DMA/legacy top IRQ and the A2g HWCQ/EVQ completion IRQ
+paths). `A2H_MV_SRC_ROUTE` packs ten 3-bit vector indices in bits `[29:0]`
+(reserved `[31:30]` reject) and `A2H_MV_SRC_MASK` masks individual sources
+(bits `[9:0]`, reserved bits reject). An unmasked source pulse sets its
+routed vector's sticky pending bit and updates `A2H_MV_LAST_SOURCE` (lowest
+active source priority if simultaneous); masked sources are ignored (unmasking
+does not replay a dropped pulse). A source event may route multiple sources to
+one vector, where pending/coalescing follows the same sticky rule as the
+single-vector path.
+
+**Pending, acknowledge, delivery and arbitration.** `A2H_MV_VEC_PENDING`
+holds per-vector sticky pending bits; `A2H_MV_VEC_ACK` bits `[7:0]` are W1C
+for pending and the delivery-sent latch (busy/reserved writes reject).
+Per-vector `A2H_MV_VEC_DELIVERED` (selected vector), total
+`A2H_MV_DELIVERED_TOTAL`, selected `A2H_MV_VEC_STATE` and `A2H_MV_LAST_VEC`
+provide observation. When `MV_CTL.bit0` is set, the engine arbitrates the
+lowest-index eligible vector (pending, enabled, unmasked, not sent), latches
+its target/data, and issues one real 64-byte-line write with a single 4-byte
+word strobe; on response completion it marks that vector sent, increments its
+per-vector and total counters, and records `LAST_VEC` (bit3 valid). Every
+eligible pending vector drains in lowest-index order; new events before
+acknowledge stay coalesced in the pending/sent bit and do not issue a second
+write until `MV_VEC_ACK` clears the vector. Unmasked pending with an enabled
+vector drives `io.mvIrq` and `A2H_MV_STATUS.bit6` as a level view. The legacy
+single-vector path has priority when both engines are eligible, and the master
+holds only one write at a time; legacy-only behavior is cycle-identical when
+the multi-vector engine is disabled.
+
+**Honest boundary.** A2h.2 is a bounded table of eight fixed target/data
+vectors with ten fixed event sources; there is no per-vector address
+translation/IOMMU permission boundary, no per-vector coalescing counter beyond
+sticky pending/sent, no interrupt-remapping or message-format interpretation,
+and no remapping of the legacy single-vector window. Routing/arbitration are
+fixed-function (lowest source priority for `LAST_SOURCE`, lowest vector for
+delivery); message-write failure injection beyond line-master response is not
+separately modelled. Ownership/generation protection remains the flat-MMIO
+hardware token/lock from A2h rather than a per-process page-permission
+boundary.
 
 ## 5. Boot flow
 
@@ -1907,7 +2026,7 @@ without touching another context.
   that survive MCU reset but not chip reset. A2h adds a bounded
   hardware-validated protected queue doorbell table and one message-interrupt
   vector, without per-process MMIO page permissions or multiple vectors;
-  full protected per-user doorbell/MSI-X semantics, live update,
+  full protected per-user doorbell/multi-vector message-interrupt semantics, live update,
   power-fail/flash persistence and true graphics/compute execution overlap
   remain future work.
 - **Launch spec is deliberately small.** `MCU_CMD_LAUNCH` takes one x-dimension
@@ -1917,7 +2036,7 @@ without touching another context.
   doorbell MMIO window over the queue table; A2h adds a separate
   hardware-validated protected doorbell table and single message-interrupt
   vector (`0x24e0..0x253f`), while a full per-process protected per-ring user
-  doorbell/MSI-X boundary remains future work.
+  doorbell/multi-vector message-interrupt boundary remains future work.
 - **Mailbox is single-outstanding; nesting is bounded and cooperative.** The
   default path polls; `IRQ_MODE` installs a real PicoRV32 IRQ handler. G7.4
   saves q0..q3, dispatches fence IRQs inside long commands at depth 2, and
@@ -1990,10 +2109,13 @@ without touching another context.
 | `tests/run_a2d_qpersist_sim.py` | A2d directed simulator-script test for persisted queue descriptors across MCU reset/reload, device-memory completion records, invalid completion-ring faults, explicit firmware/host persist wipe and legacy path regression |
 | `tests/run_a2e_hwcq_sim.py` | A2e directed simulator-script test for the host HWCQ window validation/IRQ evidence, hardware DMA-written 32/64-byte records, wipe/reconfig/abort and warm-reset cleanup |
 | `tests/run_a2g_evq_sim.py` | A2g directed simulator-script test for the bounded 8-entry event FIFO order/fill/full/backpressure, firmware burst/backpressure, completion-IRQ threshold/timer coalescing and W1C/mask/clear, abort/wipe/disable/reset metadata, opt-in warm-reset persistence and legacy A2d fallback |
-| `hw/src/main/scala/aurora/ProtectedDoorbell.scala` | A2h hardware-protected queue doorbell table and single-vector message-interrupt engine (independent line master in `AuroraTop`, disjoint `0x24e0..0x253f` window) |
-| `tests/protected_doorbell.py` | A2h independent Python reference model (queue/owner/generation validation, isolation, MSI pending/mask/ack/busy) |
+| `hw/src/main/scala/aurora/ProtectedDoorbell.scala` | A2h/A2h.2 hardware-protected queue doorbell table, legacy single-vector path and bounded multi-vector message-interrupt table (independent line master in `AuroraTop`, disjoint `0x24e0..0x253f` and `0x26c0..0x271f` windows) |
+| `tests/protected_doorbell.py` | A2h independent Python reference model (queue/owner/generation validation, isolation, message pending/mask/ack/busy) |
 | `tests/test_protected_doorbell.py` | A2h Python model unit tests (positive/negative/malformed matrices and isolated doorbell behavior) |
-| `tests/run_a2h_protdoor_sim.py` | A2h full-RTL differential script: model-checked register reads and device-memory dumps, firmware IRQ -> MSI, legacy A2b path isolation |
+| `tests/run_a2h_protdoor_sim.py` | A2h full-RTL differential script: model-checked register reads and device-memory dumps, firmware IRQ -> message write, legacy A2b path isolation |
+| `tests/multi_vector_irq.py` | A2h.2 independent Python model extending A2h with eight vectors, ten routed sources, per-vector counters/faults and shared-master arbitration |
+| `tests/test_multi_vector_irq.py` | A2h.2 model unit tests (defaults, validation/faults, routing, gating, arbitration, busy/control and legacy coexistence) |
+| `tests/run_a2h2_mvec_sim.py` | A2h.2 full-RTL differential script: model-checked MMIO reads/device-memory dumps, firmware/A2g EVQ IRQ -> vector writes, negative/fault/control matrix |
 | `hw/src/main/scala/aurora/DmaEngine.scala` | A5d bounded asynchronous COPY/FILL/list DMA engine (independent physical line master in `AuroraTop`, host ring/CQ window, completion records/fences/IRQ/overlap counters) |
 | `tests/run_dma_async_sim.py` | A5d full-RTL host-doorbell DMA test: concurrent compute overlap, byte/memmove/list dumps, completion records, negative matrix, abort/disable/wipe/reset/recovery |
 | `tests/test_dma_async.py` | A5d independent Python model tests for DMA descriptor validation, execution semantics and completion records |
@@ -2014,9 +2136,9 @@ with the serial, memory-capped build flow:
 | Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 439.5 s verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
 | `aurora_sim --gpu-fw ... --mcu-test` | **PASS**: full 202 named stages on the A2e/A5c firmware build via CTest `mcu_fw_rtl` (**5,304.98 s** on the batch-4 merged master; earlier 4,396.49 s and 5,420.93 s runs retained; historical A2d full-run cycle reference **1,337,984 cycles**); bounded A2d-only 25-stage subset also passes |
 | `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**: 202-stage A2e-build run (all required stages present, latest batch-4 CTest 5,304.98 s wall on merged master; earlier 4,396.49 s and 5,420.93 s runs retained); historical A2d-build PASS retained |
-| Directed RTL scripts (`run_a1c_engine_sim.py`, `run_a2b_sched_sim.py`, `run_a2c_fw_sim.py`, `run_a2d_qpersist_sim.py`, `run_a2e_hwcq_sim.py`, `run_a2g_evq_sim.py`, `run_a2h_protdoor_sim.py`, same commands wrapped by CTest `a1c_engines_rtl`/`a2b_sched_rtl`/`a2c_fw_rtl`/`a2d_qpersist_rtl`/`a2e_hwcq_rtl`/`a2g_evq_rtl`/`a2h_protdoor_rtl`/`mcu_fw_rtl`) | **PASS**: historical rows retained above; current A2g-branch reruns: A2d 260,957 cycles (968.79 s), A2e 207,651 cycles (727.98 s), A2g 159,477 cycles (553.02 s); bounded A2d-only 25 stages / 261,699 cycles PASS (891.28 s); 202-stage full MCU row not rerun on the bounded A2g batch (reported honestly); CTest row definitions and SKIP-77 behavior retained (`a2g_evq_rtl` added); A2h `a2h_protdoor_rtl` added in this worktree (full model-differential row and firmware IRQ -> MSI phase; see docs/06 §9 for exact counts/cycles) |
+| Directed RTL scripts (`run_a1c_engine_sim.py`, `run_a2b_sched_sim.py`, `run_a2c_fw_sim.py`, `run_a2d_qpersist_sim.py`, `run_a2e_hwcq_sim.py`, `run_a2g_evq_sim.py`, `run_a2h_protdoor_sim.py`, `run_a2h2_mvec_sim.py`, same commands wrapped by CTest `a1c_engines_rtl`/`a2b_sched_rtl`/`a2c_fw_rtl`/`a2d_qpersist_rtl`/`a2e_hwcq_rtl`/`a2g_evq_rtl`/`a2h_protdoor_rtl`/`a2h2_mvec_rtl`/`mcu_fw_rtl`) | **PASS**: historical rows retained above; current A2g-branch reruns: A2d 260,957 cycles (968.79 s), A2e 207,651 cycles (727.98 s), A2g 159,477 cycles (553.02 s); bounded A2d-only 25 stages / 261,699 cycles PASS (891.28 s); 202-stage full MCU row not rerun on the bounded A2g batch (reported honestly); CTest row definitions and SKIP-77 behavior retained (`a2g_evq_rtl`, `a2h_protdoor_rtl`, `a2h2_mvec_rtl` defined); A2h/A2h.2 full model-differential rows and firmware IRQ phases are recorded in this branch and see docs/06 §9 for exact counts/cycles |
 | Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl'`) | 57 host-filtered rows on the configured A2g branch (unchanged; host C++ rows not rebuilt/rerun on the bounded A2g batch; historical batch-4 run 55 pass + `shared_mmu_unit`/`cts_deqp_api` skip, 21.76 s) |
-| Python suite (`PYTHONPATH=sw:tests python3 -m unittest discover -s tests`) | **584 tests, 5 skipped, OK (7.622 s)**, including updated host-register disjointness and A2g firmware/MMIO offset checks |
+| Python suite (`PYTHONPATH=sw:tests python3 -m unittest discover -s tests`) | **732 tests, 5 skipped, OK (7.762 s)** on the fresh A2h.2 default build, including updated host-register window disjointness/sim-constant checks, A2h.2 model tests and scope-doc checks |
 | CP benches (`tests/cp/run.sh`, `run_ctx.sh`, `run_preempt.sh`, `run_vm.sh`, `run_pkt.sh`) | all PASS; A1c adds phases 12–14 to `cp_ctx_tb` (1,681 cycles) |
 | A2b directed script RTL (`tests/run_a2b_sched_sim.py` / CTest `a2b_sched_rtl`) | **PASS**: `quantum=1000`, compute `slices=3`/`expiries=2`/`slice_cycles=2754`, graphics `deferred=2`/`pixels=72/72`, doorbell `accepted=2`/`invalid=3`/`faults=1` |
 | A2c directed script RTL (`tests/run_a2c_fw_sim.py` / CTest `a2c_fw_rtl`) | **PASS**: 309,001 cycles, firmware-built packets=2/bytes=32, real 4-WG vecadd outputs exact, firmware-built DRAW descriptor/stream renders exact 16x16 colour buffer, SHA-256 update accepted/activated across cold firmware reload (v0x75), explicit rollback (v0x74, floor 0x75), downgrade/corrupt-payload rejected, failed-boot rollback (code 4/slot 1/source 1), recovery v0x76 active, independent Python `hashlib` digest |
@@ -2027,6 +2149,7 @@ with the serial, memory-capped build flow:
 | A2e directed script RTL (`tests/run_a2e_hwcq_sim.py` / CTest `a2e_hwcq_rtl`) | **PASS**: 207,187 cycles (677.52 s direct); `PASS a2e_hwcq: cycles=207187 records=6+1+1+1 writes=89 faults=5 aborts=1`; config faults 5 (base alignment/high/range code 1, size code 2, entry code 3) with status `0xA8`, code/source/field/addr/data, IRQ status `2` + masked line/MCU bit5, W1C keeps latch; 32-byte records 0..5 for compute completion/reset/fault/preempt/resumed completion/graphics completion (bit-exact device memory, tail `0xC0`, count/seq 6, writes 48, completion IRQ `0x1`/status `0xB3`/MCU bit5, clear→`0x13`), wipe restart (`tail 0x20`, writes 56), 64-byte reconfig record with zero padding (`STATUS=0x03`, writes 72, bit-exact), busy-wipe abort (`ABORTS=1`, no ring-state commit) then clean 64-byte restart record (`COMMITS=9`, writes 89), warm MCU reset clears every HWCQ config/state/fault/IRQ register, legacy mailbox ping passes |
 | A2g directed script RTL (`tests/run_a2g_evq_sim.py` / CTest `a2g_evq_rtl`) | **PASS**: 159,477 cycles / 553.02 s direct; `PASS a2g_evq: cycles=159477 records=14+10+9 enq=16 disc=12 aborts=3 high=8 thr_hits=1 timer_cycles=2000`; bounded 8-entry FIFO host fill/drain order/high-water 5, 8-event firmware kernel-ring reset burst in order (`KCMD_CMDS=8`), 64-byte full-queue firmware backpressure (`HIGH_WATER=8`, faults 0/full rejects 0), host overfill full rejection code 7 `0x00040107` with result 7/status `0x39`/IRQ `0x3` and valid-apply recovery, threshold-4 and timer-2000 completion IRQ coalescing (`EVQ_IRQ_LAST_CYCLES=2000`, `EVQ_STATUS=0xD1`, `HWCQ_STATUS=0xB3`, W1C `0x41`/`0x13`, mask line/MCU bit5), immediate default completion and immediate fault IRQ, wipe/disable/reset abort metadata (`ABORTS=3`, `DISCARDED=12`, `ENQUEUED=16`, clean restart record, diagnostics preserved), opt-in warm-reset config persistence (`EVQ_STATUS=0x141`, post-reset record `0x171`) and default reset-clears after disabling, plus legacy A2d fallback record with HWCQ commits/status 0. |
 | A2h protected queue doorbell + message-signalled interrupt (model tests, full-RTL differential, firmware IRQ -> MSI, fresh default build) | `PYTHONPATH=sw:tests python3 -m unittest tests.test_protected_doorbell tests.test_host_regs`; `python3 tests/run_a2h_protdoor_sim.py --sim build/obj_dir/aurora_sim` / CTest `a2h_protdoor_rtl` | **PASS**: `tests/protected_doorbell.py` model 7 tests + host-register window/disjointness checks PASS (18 tests, 0.163 s). Full-RTL differential **PASS** 137.94 s direct, **32,085 cycles**, `PASS a2h_protdoor_rtl: cycles=32085 checks=98 dumps=4 accepted=6 faults=34 msi_delivered=6`: all 98 register reads and four device-memory dumps match the independent model; arm/config negative matrix, isolated owner/queue/generation/tail faults with valid traffic on other queues, MSI target/data/mask/pending/coalescing/W1C-ack/busy/reserved-control faults, real 4-byte non-line-aligned memory writes with neighboring sentinels intact, and firmware boot + mailbox reply IRQ edge -> MSI write twice with A2b legacy doorbell pending/accepted remaining zero. Fresh default build ABI `L2 266 / GpuMcu 237 / CP 416 / ROP 124 / CU 236` OK, Verilator 483.550 s / 73 modules / 326 C++ files; firmware unchanged 14,703 B SHA-256 `62515a...457417`; Python 684 tests / 5 skipped; CTest row `a2h_protdoor_rtl` PASS 120.85 s; default contracts smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D 410 / L1I 306 / L2 1,064 exact. Detailed evidence in `docs/06-verification.md` §9. |
+| A2h.2 bounded multi-vector message-interrupt table (model tests, full-RTL differential with firmware/A2g EVQ IRQ, negative/fault/control matrix, fresh default build) | `PYTHONPATH=sw:tests python3 -m unittest tests.test_multi_vector_irq tests.test_protected_doorbell tests.test_host_regs tests.test_scope_docs`; `python3 tests/run_a2h2_mvec_sim.py --sim build/obj_dir/aurora_sim` / CTest `a2h2_mvec_rtl` | **PASS**: model 8 new tests + existing A2h/host/scope checks (32 tests, 0.231 s). Full-RTL differential **PASS** 121.64 s direct, **34,115 cycles**, `PASS a2h2_mvec_rtl: cycles=34115 checks=152 dumps=4 mv_total=18 mv_faults=16 legacy_delivered=1`: all 152 register reads and four byte-exact device-memory dumps match `tests/multi_vector_irq.py`; covers defaults, full reserved/invalid-vector/bad-address/high-word/enable-without-address/busy fault matrix, per-queue/fault/external source routing, per-vector pending/W1C ack/delivered/state counters, mask/enable gating, deterministic lowest-vector arbitration, legacy+multi-vector shared-master coexistence, and real firmware boot + A2g HWCQ/EVQ completion IRQ + firmware mailbox reply IRQ edges writing through the external-IRQ route (data change after ack) with legacy A2b doorbell pending/accepted zero. Fresh default build `JOBS=2 scripts/build_sim.sh` ABI `L2 275 / GpuMcu 240 / CP 437 / ROP 125 / CU 238` OK, Verilator 476.262 s / 73 modules / 328 C++ files / 2,499.531 MB alloc; firmware unchanged 14,703 B SHA-256 `62515a...457417` (`.bss` end `0x3d84`, 636-byte stack headroom); Python 732 tests / 5 skipped OK; CTest configured 190 rows / 116 skip entries, targeted `a2h_protdoor_rtl` PASS 124.90 s and `a2h2_mvec_rtl` PASS 153.26 s; default contracts smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D 410 / L1I 306 / L2 1,064 exact. Detailed evidence in `docs/06-verification.md` §9. |
 | A1c engine RTL (`tests/run_a1c_engine_sim.py` / CTest `a1c_engines_rtl`) | **PASS** 50.35 s: real triangle DRAW + vecadd on dedicated graphics/compute engines in both submission orders, cross-engine `WAIT_OTHER`, preempt/reset isolation, wrong-engine `0x55`/reserved `0x56`, legacy shared ring; `both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass |

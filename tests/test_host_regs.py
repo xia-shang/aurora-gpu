@@ -282,6 +282,15 @@ class TestHostMmioWindows(unittest.TestCase):
             "A2H_MSI_ADDR_HI", "A2H_MSI_DATA", "A2H_MSI_MASK",
             "A2H_MSI_PENDING", "A2H_MSI_ACK", "A2H_MSI_DELIVERED",
             "A2H_END",
+            "A2H_MV_BASE", "A2H_MV_CAP", "A2H_MV_CTL", "A2H_MV_STATUS",
+            "A2H_MV_FAULTS", "A2H_MV_LAST_FAULT", "A2H_MV_FAULT_ADDR_LO",
+            "A2H_MV_FAULT_ADDR_HI", "A2H_MV_FAULT_DATA", "A2H_MV_VEC_SEL",
+            "A2H_MV_VEC_ADDR_LO", "A2H_MV_VEC_ADDR_HI", "A2H_MV_VEC_DATA",
+            "A2H_MV_VEC_ENABLE", "A2H_MV_VEC_MASK", "A2H_MV_VEC_PENDING",
+            "A2H_MV_VEC_ACK", "A2H_MV_VEC_DELIVERED", "A2H_MV_VEC_STATE",
+            "A2H_MV_SRC_ROUTE", "A2H_MV_SRC_MASK",
+            "A2H_MV_DELIVERED_TOTAL", "A2H_MV_LAST_VEC",
+            "A2H_MV_LAST_SOURCE", "A2H_MV_RESERVED", "A2H_MV_END",
             "A5D2_BASE", "A5D2_CAP", "A5D2_CTL", "A5D2_STATUS",
             "A5D2_REJECTS", "A5D2_FAULT", "A5D2_LAST_REJECT",
             "A5D2_PARKS", "A5D2_PARKED_CYCLES", "A5D2_GFX_FIXED_CYCLES",
@@ -980,6 +989,36 @@ class TestHostMmioWindows(unittest.TestCase):
             self.assertFalse(a2h & set(range(lo, hi)),
                              f"A2H window overlaps {owner}")
         self.assertEqual(self.regs["A2H_CAP_VALUE"], 0x00070801)
+
+    def test_a2h_mv_window_disjoint(self):
+        # A2h.2 bounded multi-vector message-interrupt table occupies only
+        # the assigned free reservation 0x26c0..0x271f.
+        win = set(self.window("A2H_MV_BASE", "A2H_MV_END"))
+        self.assertEqual(len(win), 0x60)  # 24 32-bit registers
+        self.assertEqual(self.regs["A2H_MV_BASE"], 0x26C0)
+        self.assertEqual(self.regs["A2H_MV_CAP"], 0x26C0)
+        self.assertEqual(self.regs["A2H_MV_CTL"], 0x26C4)
+        self.assertEqual(self.regs["A2H_MV_VEC_SEL"], 0x26E0)
+        self.assertEqual(self.regs["A2H_MV_VEC_ACK"], 0x26FC)
+        self.assertEqual(self.regs["A2H_MV_SRC_ROUTE"], 0x2708)
+        self.assertEqual(self.regs["A2H_MV_LAST_SOURCE"], 0x2718)
+        self.assertEqual(self.regs["A2H_MV_END"], 0x2720)
+        self.assertTrue(all(0x26C0 <= a < 0x2720 for a in win))
+        self.assertEqual(self.regs["A2H_MV_CAP_VALUE"], 0x070A0801)
+        a2h = set(self.window("A2H_BASE", "A2H_END"))
+        self.assertFalse(win & a2h, "MV window overlaps the legacy A2H window")
+        for name, value in self.regs.items():
+            if name.startswith("A2H_MV_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(value, win, f"{name} overlaps the A2H MV window")
+        for lo, hi, owner in (
+            (0x2480, 0x24E0, "SCALAR"),
+            (0x24E0, 0x2540, "A2H"),
+            (0x2540, 0x26C0, "free"),  # untouched gap
+            (0x2720, 0x2800, "free"),
+        ):
+            self.assertFalse(win & set(range(lo, hi)),
+                             f"MV window overlaps {owner}")
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -1685,6 +1724,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_A2H_MSI_ACK": "A2H_MSI_ACK",
             "REG_A2H_MSI_DELIVERED": "A2H_MSI_DELIVERED",
             "REG_A2H_END": "A2H_END",
+            "REG_A2H_MV_BASE": "A2H_MV_BASE",
+            "REG_A2H_MV_CAP": "A2H_MV_CAP",
+            "REG_A2H_MV_CTL": "A2H_MV_CTL",
+            "REG_A2H_MV_STATUS": "A2H_MV_STATUS",
+            "REG_A2H_MV_FAULTS": "A2H_MV_FAULTS",
+            "REG_A2H_MV_LAST_FAULT": "A2H_MV_LAST_FAULT",
+            "REG_A2H_MV_FAULT_ADDR_LO": "A2H_MV_FAULT_ADDR_LO",
+            "REG_A2H_MV_FAULT_ADDR_HI": "A2H_MV_FAULT_ADDR_HI",
+            "REG_A2H_MV_FAULT_DATA": "A2H_MV_FAULT_DATA",
+            "REG_A2H_MV_VEC_SEL": "A2H_MV_VEC_SEL",
+            "REG_A2H_MV_VEC_ADDR_LO": "A2H_MV_VEC_ADDR_LO",
+            "REG_A2H_MV_VEC_ADDR_HI": "A2H_MV_VEC_ADDR_HI",
+            "REG_A2H_MV_VEC_DATA": "A2H_MV_VEC_DATA",
+            "REG_A2H_MV_VEC_ENABLE": "A2H_MV_VEC_ENABLE",
+            "REG_A2H_MV_VEC_MASK": "A2H_MV_VEC_MASK",
+            "REG_A2H_MV_VEC_PENDING": "A2H_MV_VEC_PENDING",
+            "REG_A2H_MV_VEC_ACK": "A2H_MV_VEC_ACK",
+            "REG_A2H_MV_VEC_DELIVERED": "A2H_MV_VEC_DELIVERED",
+            "REG_A2H_MV_VEC_STATE": "A2H_MV_VEC_STATE",
+            "REG_A2H_MV_SRC_ROUTE": "A2H_MV_SRC_ROUTE",
+            "REG_A2H_MV_SRC_MASK": "A2H_MV_SRC_MASK",
+            "REG_A2H_MV_DELIVERED_TOTAL": "A2H_MV_DELIVERED_TOTAL",
+            "REG_A2H_MV_LAST_VEC": "A2H_MV_LAST_VEC",
+            "REG_A2H_MV_LAST_SOURCE": "A2H_MV_LAST_SOURCE",
+            "REG_A2H_MV_RESERVED": "A2H_MV_RESERVED",
+            "REG_A2H_MV_END": "A2H_MV_END",
             "REG_A5D2_BASE": "A5D2_BASE",
             "REG_A5D2_CAP": "A5D2_CAP",
             "REG_A5D2_CTL": "A5D2_CTL",

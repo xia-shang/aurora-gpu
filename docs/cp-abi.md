@@ -298,7 +298,8 @@ and unmasked pending also drives the top-level `io.irq` line as a level view.
 Precise semantics and honest boundaries are in
 [`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1i/§4.17; evidence is the model suite
 `tests/test_protected_doorbell.py` and full-RTL differential
-`tests/run_a2h_protdoor_sim.py` (CTest `a2h_protdoor_rtl`).
+`tests/run_a2h_protdoor_sim.py` (CTest `a2h_protdoor_rtl`). The bounded
+multi-vector extension is in §9.18.
 
 ### 9.17 A5d.2 physical graphics/compute overlap window (`0x2360..0x23bf`)
 
@@ -367,6 +368,63 @@ Evidence: CP-level bench `tests/cp/run_overlap.sh`; independent model
 `tests/run_a5d2_overlap_sim.py` (CTest `a5d2_overlap_rtl`); see
 `docs/06-verification.md` §9.
 
+### 9.18 A2h.2 bounded multi-vector message-interrupt window (`0x26c0..0x271f`)
+
+The 24-register `A2H_MV_*` window occupies the assigned disjoint free
+reservation `0x26c0..0x271f`; `tests/test_host_regs.py` pins every offset,
+disjointness from `0x24e0..0x253f` and all other windows, and the
+`sim/main.cpp` constants. It is served by the same top-level
+`ProtectedDoorbell` engine and shares its deterministic legacy-priority line
+master (no extra arbiter slot/block ABI). Reset state is disabled and masked
+(`A2H_MV_CTL=0`, `A2H_MV_VEC_ENABLE=0`, `A2H_MV_VEC_MASK=0xff`,
+`A2H_MV_SRC_MASK=0x3ff`, zero pending/delivered); the legacy `A2H_*`
+single-vector window, A2b firmware doorbell and every default cycle contract
+are unchanged. It is not part of `PERF_CTL.clear`.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x26c0` | `A2H_MV_CAP` | RO | `0x070a_0801`: version 1, 8 vectors, 10 sources, feature flags 0x07 |
+| `0x26c4` | `A2H_MV_CTL` | RW/W1P | bit0 engine enable, bit1 W1P clear fault latch/evidence; `[31:2]` reserved reject `0x69`/detail 1 |
+| `0x26c8` | `A2H_MV_STATUS` | RO | bit0 enable, bit1 any vector enabled, bit2 any pending, bit3 eligible waiting, bit4 write busy, bit5 fault latched, bit6 unmasked pending IRQ line |
+| `0x26cc` | `A2H_MV_FAULTS` | RO | cumulative multi-vector faults |
+| `0x26d0` | `A2H_MV_LAST_FAULT` | RO | `[7:0]` code `0x69`, `[15:8]` source 3, `[23:16]` vector/raw id, `[31:24]` detail |
+| `0x26d4`/`0x26d8` | `A2H_MV_FAULT_ADDR_LO/HI` | RO | fault evidence address |
+| `0x26dc` | `A2H_MV_FAULT_DATA` | RO | offending configuration word |
+| `0x26e0` | `A2H_MV_VEC_SEL` | RW | selected vector 0..7; invalid selector rejects detail 4 |
+| `0x26e4` | `A2H_MV_VEC_ADDR_LO` | RW | selected vector target `[31:0]` (4-byte aligned, nonzero, `< 0x1000_0000`; busy/bad writes reject) |
+| `0x26e8` | `A2H_MV_VEC_ADDR_HI` | RW | must be 0 (wider targets reject detail 2); reads 0 |
+| `0x26ec` | `A2H_MV_VEC_DATA` | RW | selected vector 32-bit data word (busy writes reject) |
+| `0x26f0` | `A2H_MV_VEC_ENABLE` | RW | bits `[7:0]` per-vector enable, reset 0; enabling a vector without a valid target rejects detail 5; reserved bits reject |
+| `0x26f4` | `A2H_MV_VEC_MASK` | RW | bits `[7:0]` per-vector mask (1 = masked), reset `0xff`; reserved bits reject |
+| `0x26f8` | `A2H_MV_VEC_PENDING` | RO | bits `[7:0]` sticky per-vector pending |
+| `0x26fc` | `A2H_MV_VEC_ACK` | W1P | bits `[7:0]` W1C pending/sent; busy or reserved bits reject; reads 0 |
+| `0x2700` | `A2H_MV_VEC_DELIVERED` | RO | selected vector delivered count |
+| `0x2704` | `A2H_MV_VEC_STATE` | RO | selected vector `[0]` enable, `[1]` mask, `[2]` pending, `[3]` sent |
+| `0x2708` | `A2H_MV_SRC_ROUTE` | RW | ten packed 3-bit source->vector routes in `[29:0]`; `[31:30]` reserved reject |
+| `0x270c` | `A2H_MV_SRC_MASK` | RW | bits `[9:0]` per-source mask (1 = masked), reset `0x3ff`; reserved bits reject |
+| `0x2710` | `A2H_MV_DELIVERED_TOTAL` | RO | total completed vector message writes |
+| `0x2714` | `A2H_MV_LAST_VEC` | RO | bit3 valid, `[2:0]` last delivered vector |
+| `0x2718` | `A2H_MV_LAST_SOURCE` | RO | bit16 valid, `[10:8]` routed vector, `[3:0]` source id |
+| `0x271c` | `A2H_MV_RESERVED` | RO | reserved zero |
+| `0x2720` | `A2H_MV_END` | — | end of window |
+
+Sources: 0..7 accepted protected doorbells per queue slot, 8 any legacy or
+multi-vector fault pulse, 9 rising edge of the existing device IRQ line
+(including A2g HWCQ/EVQ completion IRQ paths). An unmasked source pulse sets
+its routed vector's sticky pending bit (masked sources are ignored; unmasking
+does not replay); `MV_VEC_ACK` clears pending/sent per vector. With
+`MV_CTL.bit0` set the engine delivers the lowest-index eligible vector
+(pending, enabled, unmasked, not sent) as a real 64-byte-line write with one
+4-byte word strobe, incrementing per-vector/total counters and `LAST_VEC`;
+legacy single-vector delivery has priority when both are eligible and the
+master holds one write at a time. Fault code `0x69`, source 3: detail 1
+reserved bits, 2 bad address/high word, 3 busy, 4 invalid vector, 5 enable
+without valid address. Precise semantics/honest boundary are in
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1j/§4.18; evidence is the model
+`tests/multi_vector_irq.py`, model tests `tests/test_multi_vector_irq.py`
+and full-RTL differential `tests/run_a2h2_mvec_sim.py` (CTest
+`a2h2_mvec_rtl`).
+
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines (A1d is opt-in), two-stage (first-level/second-level) translation,
 exact per-device shootdown outside the bounded invalidation protocol
@@ -375,8 +433,10 @@ multi-queue asynchronous DMA/copy engine with barriers and cache-policy hints
 (A5d lands a bounded physical single-ring async DMA engine with completion
 records/fences/IRQ and compute overlap), scanout translation,
 hardware completion queues, full per-process hardware-protected per-user
-doorbells/MSI-X (A2h adds a bounded hardware-validated owner/generation
-doorbell table and single message vector), packet indirect buffers, a general
+doorbells and multi-vector message interrupts (A2h adds a bounded
+hardware-validated owner/generation doorbell table and single message vector;
+A2h.2 adds a bounded eight-vector, ten-source routing table), packet indirect
+buffers, a general
 multi-job packet encoder, a hardware root of trust/secure boot, and
 instruction/warp/triangle preemption or full context save/restore of
 RF/shared/scores. Rasterizer/ROP/primitive-assembler graphics

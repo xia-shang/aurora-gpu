@@ -1187,8 +1187,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   dma.io.host.write := io.host.write
   dma.io.host.addr := io.host.addr
   dma.io.host.wdata := io.host.wdata
-  val pdmInGlobal = io.host.addr >= HostRegs.A2H_BASE.U(16.W) &&
-    io.host.addr < HostRegs.A2H_END.U(16.W)
+  val pdmInGlobal =
+    (io.host.addr >= HostRegs.A2H_BASE.U(16.W) &&
+      io.host.addr < HostRegs.A2H_END.U(16.W)) ||
+    (io.host.addr >= HostRegs.A2H_MV_BASE.U(16.W) &&
+      io.host.addr < HostRegs.A2H_MV_END.U(16.W))
   pdm.io.host.valid := io.host.valid && pdmInGlobal
   pdm.io.host.write := io.host.write
   pdm.io.host.addr := io.host.addr
@@ -3854,5 +3857,5 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     (doneReg || faultReg || rasterDone || ropDone)) ||
     cp.io.irq.asUInt.orR || mcu.io.irq || dma.io.irq
   pdm.io.extIrq := deviceIrqLine
-  io.irq := deviceIrqLine || pdm.io.irq
+  io.irq := deviceIrqLine || pdm.io.irq || pdm.io.mvIrq
 }

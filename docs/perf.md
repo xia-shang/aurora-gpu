@@ -1559,6 +1559,7 @@ MSI pending/mask/ack semantics are in [`11-gpu-mcu.md`](11-gpu-mcu.md)
 `a2h_protdoor_rtl` (`tests/run_a2h_protdoor_sim.py`) with model tests
 `tests/test_protected_doorbell.py`; measured register/dump differential and
 cycle evidence is recorded in [`06-verification.md`](06-verification.md) §9.
+A2h.2 extends the same engine with the bounded multi-vector table in §3.27.
 
 ### 3.24 A5d.2 physical graphics/compute overlap window (`0x2360..0x23bf`)
 
@@ -2321,7 +2322,7 @@ stall categories partition the 1,255 active cycles exactly.
 | `hw/src/main/scala/aurora/CompressedBacking.scala` | opt-in 8-entry compressed backing sidecar (zero/constant absorption, read elision, expansion/drain/coherence) |
 | `hw/src/main/scala/aurora/ComputeUnit.scala` | per-CU workgroup trace ring, counter bundle |
 | `hw/src/main/scala/aurora/AuroraTop.scala` | MMIO window, CU sums, grid/kernel lifetime, master arbitration, L2 boundary flush, top-only DMA/protected-doorbell engines |
-| `hw/src/main/scala/aurora/ProtectedDoorbell.scala` | A2h hardware-protected queue doorbell table and single-vector message-interrupt master |
+| `hw/src/main/scala/aurora/ProtectedDoorbell.scala` | A2h/A2h.2 hardware-protected queue doorbell table, single-vector and bounded multi-vector message-interrupt master |
 | `hw/src/main/scala/aurora/Host.scala` | register offsets |
 | `sim/main.cpp` | `--perf`, `--perf-trace`, JSON writer |
 | `tools/perf/aurora_perf.py` | analyzer library + CLI |
@@ -2393,3 +2394,48 @@ export bus policy; `tests/test_scalar_uniform.py` covers the ISA/emulator
 contract and malformed-field fault matrix. Limits: bounded scalar ALU/ring,
 not a separate issue port or 64-register uniform file; no compiler lowering
 and no per-lane fragment export interpolation path.
+
+### 3.27 A2h.2 bounded multi-vector message-interrupt window (`0x26c0..0x271f`)
+
+The 24-register `A2H_MV_*` window lives in the assigned disjoint free
+reservation `0x26c0..0x271f` and is served by the same top-level
+`ProtectedDoorbell` engine with its existing 64-byte-line master (no extra
+arbiter slot, so default arbitration/cycles are unchanged). Reset state is
+disabled and masked (`A2H_MV_CTL=0`, `A2H_MV_VEC_ENABLE=0`,
+`A2H_MV_VEC_MASK=0xff`, `A2H_MV_SRC_MASK=0x3ff`, zero pending/delivered), so
+the legacy single-vector `A2H_*` window (`0x24e0..0x253f`), all other windows,
+A2b firmware doorbell and every checked-in cycle contract are unchanged; it
+is not part of `PERF_CTL.clear`.
+
+The table defines eight fixed vectors with validated 32-bit target/data
+pairs (`A2H_MV_VEC_SEL/ADDR_LO/ADDR_HI/DATA`), per-vector enable/mask
+(`A2H_MV_VEC_ENABLE/MASK`, reset disabled/all-masked), sticky pending/W1C
+acknowledge (`A2H_MV_VEC_PENDING/ACK`), selected per-vector delivered count
+(`A2H_MV_VEC_DELIVERED`), selected state (`A2H_MV_VEC_STATE`), total
+delivered (`A2H_MV_DELIVERED_TOTAL`) and last delivered vector
+(`A2H_MV_LAST_VEC`). Ten sources route through the packed
+`A2H_MV_SRC_ROUTE` 3-bit-per-source table and `A2H_MV_SRC_MASK` (reset
+`0x3ff`): sources 0..7 are accepted protected doorbells per queue slot,
+source 8 is any legacy/multi-vector fault pulse and source 9 is a rising
+edge of the existing device IRQ line (including A2g HWCQ/EVQ completion IRQ
+paths). `A2H_MV_LAST_SOURCE` records the last unmasked routed event. With
+`A2H_MV_CTL.bit0` set, the lowest-index eligible vector (pending, enabled,
+unmasked, not sent) wins arbitration and issues one real 64-byte-line write
+with a single 4-byte word strobe; the legacy single-vector path has priority
+when both are eligible and only one write is in flight. Pending stays sticky
+and coalesces until per-vector `MV_VEC_ACK` clears pending/sent; unmasked
+pending also drives `io.mvIrq` and `A2H_MV_STATUS.bit6`. Loud fault code
+`0x69`/source 3 records reserved bits (detail 1), bad target/high word
+(detail 2), busy vector target/data/ack writes (detail 3), invalid vector
+selector (detail 4) and enable without valid target (detail 5) in
+`A2H_MV_FAULTS/LAST_FAULT/FAULT_ADDR_LO/HI/FAULT_DATA`; reset/default builds
+remain inactive and cycle-identical. Exact layout/faults are in
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1j/§4.18 and
+[`cp-abi.md`](cp-abi.md) §9.18. Evidence is the independent model
+`tests/multi_vector_irq.py`, model tests `tests/test_multi_vector_irq.py`
+and full-RTL differential `a2h2_mvec_rtl`
+(`tests/run_a2h2_mvec_sim.py` (CTest `a2h2_mvec_rtl`) PASS 34,115 cycles /
+152 register checks / 4 byte-exact dumps: firmware/A2g EVQ IRQ source,
+negative/fault/control matrix, legacy coexistence and default cycles
+unchanged; measured evidence is recorded in
+[`06-verification.md`](06-verification.md) §9.

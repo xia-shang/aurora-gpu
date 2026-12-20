@@ -558,6 +558,34 @@ static constexpr uint16_t REG_A2H_MSI_PENDING = 0x2534;
 static constexpr uint16_t REG_A2H_MSI_ACK = 0x2538;
 static constexpr uint16_t REG_A2H_MSI_DELIVERED = 0x253c;
 static constexpr uint16_t REG_A2H_END = 0x2540;
+// A2h.2 bounded multi-vector message-interrupt table (0x26c0..0x271f).
+// Keep in sync with HostRegs.A2H_MV_* in Host.scala.
+static constexpr uint16_t REG_A2H_MV_BASE = 0x26c0;
+static constexpr uint16_t REG_A2H_MV_CAP = 0x26c0;
+static constexpr uint16_t REG_A2H_MV_CTL = 0x26c4;
+static constexpr uint16_t REG_A2H_MV_STATUS = 0x26c8;
+static constexpr uint16_t REG_A2H_MV_FAULTS = 0x26cc;
+static constexpr uint16_t REG_A2H_MV_LAST_FAULT = 0x26d0;
+static constexpr uint16_t REG_A2H_MV_FAULT_ADDR_LO = 0x26d4;
+static constexpr uint16_t REG_A2H_MV_FAULT_ADDR_HI = 0x26d8;
+static constexpr uint16_t REG_A2H_MV_FAULT_DATA = 0x26dc;
+static constexpr uint16_t REG_A2H_MV_VEC_SEL = 0x26e0;
+static constexpr uint16_t REG_A2H_MV_VEC_ADDR_LO = 0x26e4;
+static constexpr uint16_t REG_A2H_MV_VEC_ADDR_HI = 0x26e8;
+static constexpr uint16_t REG_A2H_MV_VEC_DATA = 0x26ec;
+static constexpr uint16_t REG_A2H_MV_VEC_ENABLE = 0x26f0;
+static constexpr uint16_t REG_A2H_MV_VEC_MASK = 0x26f4;
+static constexpr uint16_t REG_A2H_MV_VEC_PENDING = 0x26f8;
+static constexpr uint16_t REG_A2H_MV_VEC_ACK = 0x26fc;
+static constexpr uint16_t REG_A2H_MV_VEC_DELIVERED = 0x2700;
+static constexpr uint16_t REG_A2H_MV_VEC_STATE = 0x2704;
+static constexpr uint16_t REG_A2H_MV_SRC_ROUTE = 0x2708;
+static constexpr uint16_t REG_A2H_MV_SRC_MASK = 0x270c;
+static constexpr uint16_t REG_A2H_MV_DELIVERED_TOTAL = 0x2710;
+static constexpr uint16_t REG_A2H_MV_LAST_VEC = 0x2714;
+static constexpr uint16_t REG_A2H_MV_LAST_SOURCE = 0x2718;
+static constexpr uint16_t REG_A2H_MV_RESERVED = 0x271c;
+static constexpr uint16_t REG_A2H_MV_END = 0x2720;
 
 // A5d.2 opt-in physical graphics/compute overlap window (0x2360..0x23bf).
 // Keep in sync with HostRegs.A5D2_* in Host.scala.
