@@ -183,14 +183,16 @@ CP 416 / ROP 124 / CU 236` all OK, and Verilator wall 455.011 s (elab 9.834 /
 cvt 26.686 / bld 397.882; 270.036 MB sources in 70 modules -> 235.018 MB in
 315 C++ files, 2,481.160 MB alloc).
 
-outputs: the fresh default-block check on the combined batch-7 revision
-reports `[abi] L2: 266 / GpuMcu: 237 / CP: 416 / ROP: 124 / CU: 236 ports,
-all OK` (GpuMcu 233 -> 237 from the G4.4 opt-in DTLB invalidation ports; ROP
-117 -> 124 from the G6.5j continuation `wideGroup`/`wide2*` ports; combined
-batch-7 default build wall 41m57.01 s including lock wait, Verilator 603.524 s
-with 72 modules / 270.558 MB -> 235.634 MB in 323 C++ files / 2,486.910 MB
-alloc, blocks `L2 8.192 s / GpuMcu 1.775 s / CP 2.611 s / ROP 19.471 s / CU
-285.179 s`). (the G3.5d table before the later A2g/A2f/vary4 merges was `L2 266 /
+outputs: the fresh default-block check on the combined batch-8 revision
+reports `[abi] L2: 275 / GpuMcu: 240 / CP: 437 / ROP: 125 / CU: 238 ports,
+all OK` (G4.2g.2 widens memory request bundles with the 3-bit `cachePolicy`
+sideband and adds L2 sideband-clear/stats ports; A5d.2 adds 19 CP overlap
+control/hazard/evidence ports; A2h/A3.2 default top/opt-in gates leave block
+port counts unchanged). Final combined batch-8 default top elaborated in 19 s
+after the `ProtectedDoorbell` cachePolicy-init integration fix; blocks
+elaborated in the first pass at `L2 9.095 s / GpuMcu 2.749 s / CP 2.817 s /
+ROP 21.696 s / CU 288.906 s`; Verilator 433.514 s with 73 modules / 271.345 MB
+-> 236.706 MB in 328 C++ files / 2,497.312 MB alloc, command wall 7m39.72 s. (the G3.5d table before the later A2g/A2f/vary4 merges was `L2 266 /
 GpuMcu 221 / CP 395 / ROP 108 / CU 180`; previous pre-G3.5d table was `L2 251
 / GpuMcu 215 / CP 384 / ROP 105 / CU 173`). The G6.5j continuation adds the `wideGroup` input and six `wide2*` evidence
 
@@ -292,7 +294,7 @@ ROP 19.069 s / CU 199.002 s`, reported the same ABI and Verilator
 274.355 MB sources -> 245.527 MB in 333 C++ files, 2,543.715 MB alloc).
 outputs, so the ROP interface is 124 ports in the default block elaboration;
 the opt-in wide elaboration uses the same `RopConfig`/`ROPIO` inputs/outputs.
-The fresh batch-7 default build row below records the measured counts. The G3.2/G3.1b increment adds two RF control inputs and twelve RF perf-counter
+The combined batch-8 default build row records the final measured counts. The G3.2/G3.1b increment adds two RF control inputs and twelve RF perf-counter
 outputs to `ComputeUnitIO`, hence CU 222 -> 236 after the A2f/rfbank merges. The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
 `AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`). The standalone blocks keep ports that
 firtool drops from the monolithic instance (unused or optimised away in
