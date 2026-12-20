@@ -1782,13 +1782,24 @@ depth/stencil/bounds/bias test in one cycle and compacts surviving records in
 exact stream order with full 64-byte record bytes; out-of-range groups fall
 back to serial at the same index, Hi-Z/MSAA/clear/resolve/non-early-Z jobs use
 the exact serial path and report fallback evidence, and wide3 mode 3 faults 3
-under wide mode 1. The focused standalone
+under wide mode 1. G6.5j.4a adds `ROP_WIDE4_CFG`/`ROP_WIDE4_CTL` and ten
+per-job counters at `0x2720..0x274c` inside the assigned `0x2720..0x277f`
+reservation: mode 1/2 pair or quad-group in-bounds 4× MSAA early-Z records
+with optional conservative Hi-Z (lane-order tile lookup with exact masks/
+counters), read each unique depth/optional-stencil line once per group,
+evaluate all lanes' per-sample depth/stencil/bounds/bias tests together and
+compact both 64-byte lines of each survivor in exact stream order; clear,
+resolve, MRT, 8×, non-early-Z jobs, truncated groups and out-of-range groups
+fall back to the exact serial path at the same index, and mode 3 faults 3
+under wide mode 1 (ignored in mode 0). The `wide4Mode` input and ten wide4
+outputs exist only in the opt-in build so the default block ABI stays
+unchanged. The focused standalone
 bench is `tests/rop/run_wide.py` (CTest `rop_wide_bench_rtl`) covering serial,
 pair, quad and wide early-Z jobs byte-for-byte plus a seeded-random early-Z
 differential and exact pair/quad/early-Z counters and measured cycle deltas;
 the host-window raw differential is
-`tests/graphics/run_rop_wide.py` (default-build mode-0/wide3-ignore/rejection
-verification and opt-in pair/quad/early-Z window checks; its CTest row
+`tests/graphics/run_rop_wide.py` (default-build mode-0/wide3/wide4-ignore/
+rejection verification and opt-in pair/quad/early-Z/MSAA-Hi-Z window checks; its CTest row
 `rop_wide_raw_rtl` skips 77 until the opt-in `build/obj_dir_rop_wide/aurora_sim`
 simulator is built). Default Vulkan/host behaviour and all existing ROP
 contracts are unchanged.

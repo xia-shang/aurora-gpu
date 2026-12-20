@@ -195,6 +195,9 @@ static void clear_cfg() {
   dut->io_cfg_wideMode = 0;
   dut->io_cfg_wideGroup = 0;
   dut->io_cfg_wide3Mode = 0;
+#ifdef AURORA_ROP_WIDE_TB
+  dut->io_cfg_wide4Mode = 0;
+#endif
 }
 
 static void reset_dut() {
@@ -240,6 +243,7 @@ struct Job {
   uint32_t clear_stencil = 0;
   uint32_t samples = 1;
   uint32_t sample_mask = 0xF;
+  uint32_t color_count = 1;
   uint64_t resolve_base = 0;
   uint64_t resolve_base1 = 0;
   uint64_t resolve_base2 = 0;
@@ -258,6 +262,7 @@ struct Job {
   uint32_t wide_mode = 0;
   uint32_t wide_group = 0;
   uint32_t wide3_mode = 0;
+  uint32_t wide4_mode = 0;
   uint32_t early_z = 0;
   uint64_t count_out = 0;
   uint32_t depth_bounds_enable = 0;
@@ -290,7 +295,15 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
                     uint32_t &wide3_passed_frags,
                     uint32_t &wide3_fallback_frags,
                     uint32_t &wide3_hazard_groups,
-                    uint32_t &wide3_collisions) {
+                    uint32_t &wide3_collisions,
+                    uint32_t &wide4_jobs, uint32_t &wide4_fast_jobs,
+                    uint32_t &wide4_groups, uint32_t &wide4_fast_frags,
+                    uint32_t &wide4_passed_frags,
+                    uint32_t &wide4_rejected_frags,
+                    uint32_t &wide4_fallback_frags,
+                    uint32_t &wide4_hazard_groups,
+                    uint32_t &wide4_collisions,
+                    uint32_t &wide4_hz_skips) {
   dut->io_cfg_fragBase = job.frag_base;
   dut->io_cfg_colorBase = job.color_base;
   dut->io_cfg_depthBase = job.depth_base;
@@ -320,6 +333,7 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_clearStencil = job.clear_stencil;
   dut->io_cfg_samples = job.samples;
   dut->io_cfg_sampleMask = job.sample_mask;
+  dut->io_cfg_colorCount = job.color_count;
   dut->io_cfg_resolveBase = job.resolve_base;
   dut->io_cfg_resolveBase1 = job.resolve_base1;
   dut->io_cfg_resolveBase2 = job.resolve_base2;
@@ -345,6 +359,9 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_wideMode = job.wide_mode;
   dut->io_cfg_wideGroup = job.wide_group;
   dut->io_cfg_wide3Mode = job.wide3_mode;
+#ifdef AURORA_ROP_WIDE_TB
+  dut->io_cfg_wide4Mode = job.wide4_mode;
+#endif
   dut->io_start = 1;
   step();
   dut->io_start = 0;
@@ -392,6 +409,18 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
       wide3_fallback_frags = dut->io_wide3FallbackFrags;
       wide3_hazard_groups = dut->io_wide3HazardGroups;
       wide3_collisions = dut->io_wide3Collisions;
+#ifdef AURORA_ROP_WIDE_TB
+      wide4_jobs = dut->io_wide4Jobs;
+      wide4_fast_jobs = dut->io_wide4FastJobs;
+      wide4_groups = dut->io_wide4Groups;
+      wide4_fast_frags = dut->io_wide4FastFrags;
+      wide4_passed_frags = dut->io_wide4PassedFrags;
+      wide4_rejected_frags = dut->io_wide4RejectedFrags;
+      wide4_fallback_frags = dut->io_wide4FallbackFrags;
+      wide4_hazard_groups = dut->io_wide4HazardGroups;
+      wide4_collisions = dut->io_wide4Collisions;
+      wide4_hz_skips = dut->io_wide4HzSkips;
+#endif
       job_cycles = cycle_count - start;
       step();  // consume the one-cycle done pulse, settle back in idle
       return true;
@@ -493,6 +522,10 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   job.wide_group = (uint32_t)v;
   v = job.wide3_mode; opt_u64(ss, v);
   job.wide3_mode = (uint32_t)v;
+  v = job.wide4_mode; opt_u64(ss, v);
+  job.wide4_mode = (uint32_t)v;
+  v = job.color_count; opt_u64(ss, v);
+  job.color_count = (uint32_t)v;
   return true;
 }
 
@@ -557,6 +590,11 @@ int main(int argc, char **argv) {
       uint32_t wide3_fast_frags = 0, wide3_passed_frags = 0;
       uint32_t wide3_fallback_frags = 0, wide3_hazard_groups = 0;
       uint32_t wide3_collisions = 0;
+      uint32_t wide4_jobs = 0, wide4_fast_jobs = 0, wide4_groups = 0;
+      uint32_t wide4_fast_frags = 0, wide4_passed_frags = 0;
+      uint32_t wide4_rejected_frags = 0, wide4_fallback_frags = 0;
+      uint32_t wide4_hazard_groups = 0, wide4_collisions = 0;
+      uint32_t wide4_hz_skips = 0;
       uint64_t job_cycles = 0;
       if (!run_job(job, passed, fault, cleared, lines, job_cycles,
                    z_tested, z_rejected, z_shaded, z_cycles, hz_tiles,
@@ -569,10 +607,39 @@ int main(int argc, char **argv) {
                    wide2_collisions, wide3_jobs, wide3_fast_jobs,
                    wide3_groups, wide3_fast_frags, wide3_passed_frags,
                    wide3_fallback_frags, wide3_hazard_groups,
-                   wide3_collisions)) {
+                   wide3_collisions, wide4_jobs, wide4_fast_jobs,
+                   wide4_groups, wide4_fast_frags, wide4_passed_frags,
+                   wide4_rejected_frags, wide4_fallback_frags,
+                   wide4_hazard_groups, wide4_collisions,
+                   wide4_hz_skips)) {
         std::printf("job %d timeout\n", job_index);
         return 3;
       }
+#ifdef AURORA_ROP_WIDE_TB
+      std::printf("job %d passed=%u fault=%u cleared=%u lines=%u cycles=%llu "
+                  "ez=%u/%u/%u ezcycles=%u hz=%u/%u/%u/%u "
+                  "hz1=%u/%u hz2=%u/%u hzl=%u "
+                  "wide=%u/%u/%u/%u/%u/%u/%u/%u "
+                  "wide2=%u/%u/%u/%u/%u/%u "
+                  "wide3=%u/%u/%u/%u/%u/%u/%u/%u "
+                  "wide4=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u\n",
+                  job_index, passed, fault, cleared, lines,
+                  (unsigned long long)job_cycles, z_tested, z_rejected,
+                  z_shaded, z_cycles, hz_tiles, hz_tiles_rejected, hz_skipped,
+                  hz_cycles, hz_l1_tiles, hz_l1_rejected, hz_l2_tiles,
+                  hz_l2_rejected, hz_levels, wide_jobs, wide_fast_jobs,
+                  wide_pairs, wide_fast_frags, wide_fallback_frags,
+                  wide_hazard_pairs, wide_collisions, wide_color_skips,
+                  wide2_fast_jobs, wide2_quads, wide2_fast_frags,
+                  wide2_fallback_frags, wide2_hazard_quads,
+                  wide2_collisions, wide3_jobs, wide3_fast_jobs,
+                  wide3_groups, wide3_fast_frags, wide3_passed_frags,
+                  wide3_fallback_frags, wide3_hazard_groups,
+                  wide3_collisions, wide4_jobs, wide4_fast_jobs,
+                  wide4_groups, wide4_fast_frags, wide4_passed_frags,
+                  wide4_rejected_frags, wide4_fallback_frags,
+                  wide4_hazard_groups, wide4_collisions, wide4_hz_skips);
+#else
       std::printf("job %d passed=%u fault=%u cleared=%u lines=%u cycles=%llu "
                   "ez=%u/%u/%u ezcycles=%u hz=%u/%u/%u/%u "
                   "hz1=%u/%u hz2=%u/%u hzl=%u "
@@ -592,6 +659,7 @@ int main(int argc, char **argv) {
                   wide3_groups, wide3_fast_frags, wide3_passed_frags,
                   wide3_fallback_frags, wide3_hazard_groups,
                   wide3_collisions);
+#endif
       std::fflush(stdout);
       job_index++;
     } else if (cmd == "dump") {

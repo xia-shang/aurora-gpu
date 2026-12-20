@@ -84,6 +84,17 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_WIDE2_FAST_FRAGS", "ROP_WIDE2_FALLBACK_FRAGS",
             "ROP_WIDE2_HAZARD_QUADS", "ROP_WIDE2_COLLISIONS",
             "ROP_WIDE2_END",
+            "ROP_WIDE3_BASE", "ROP_WIDE3_CFG", "ROP_WIDE3_CTL",
+            "ROP_WIDE3_JOBS", "ROP_WIDE3_FAST_JOBS", "ROP_WIDE3_GROUPS",
+            "ROP_WIDE3_FAST_FRAGS", "ROP_WIDE3_PASSED_FRAGS",
+            "ROP_WIDE3_FALLBACK_FRAGS", "ROP_WIDE3_HAZARD_GROUPS",
+            "ROP_WIDE3_COLLISIONS", "ROP_WIDE3_END",
+            "ROP_WIDE4_BASE", "ROP_WIDE4_CFG", "ROP_WIDE4_CTL",
+            "ROP_WIDE4_JOBS", "ROP_WIDE4_FAST_JOBS", "ROP_WIDE4_GROUPS",
+            "ROP_WIDE4_FAST_FRAGS", "ROP_WIDE4_PASSED_FRAGS",
+            "ROP_WIDE4_REJECTED_FRAGS", "ROP_WIDE4_FALLBACK_FRAGS",
+            "ROP_WIDE4_HAZARD_GROUPS", "ROP_WIDE4_COLLISIONS",
+            "ROP_WIDE4_HIZ_SKIPS", "ROP_WIDE4_END",
             "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
             "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
             "L1_V2_END", "L1I_V2_BASE", "L1I_REQS", "L1I_LINE_BYTES",
@@ -1736,6 +1747,20 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_WIDE3_HAZARD_GROUPS": "ROP_WIDE3_HAZARD_GROUPS",
             "REG_ROP_WIDE3_COLLISIONS": "ROP_WIDE3_COLLISIONS",
             "REG_ROP_WIDE3_END": "ROP_WIDE3_END",
+            "REG_ROP_WIDE4_BASE": "ROP_WIDE4_BASE",
+            "REG_ROP_WIDE4_CFG": "ROP_WIDE4_CFG",
+            "REG_ROP_WIDE4_CTL": "ROP_WIDE4_CTL",
+            "REG_ROP_WIDE4_JOBS": "ROP_WIDE4_JOBS",
+            "REG_ROP_WIDE4_FAST_JOBS": "ROP_WIDE4_FAST_JOBS",
+            "REG_ROP_WIDE4_GROUPS": "ROP_WIDE4_GROUPS",
+            "REG_ROP_WIDE4_FAST_FRAGS": "ROP_WIDE4_FAST_FRAGS",
+            "REG_ROP_WIDE4_PASSED_FRAGS": "ROP_WIDE4_PASSED_FRAGS",
+            "REG_ROP_WIDE4_REJECTED_FRAGS": "ROP_WIDE4_REJECTED_FRAGS",
+            "REG_ROP_WIDE4_FALLBACK_FRAGS": "ROP_WIDE4_FALLBACK_FRAGS",
+            "REG_ROP_WIDE4_HAZARD_GROUPS": "ROP_WIDE4_HAZARD_GROUPS",
+            "REG_ROP_WIDE4_COLLISIONS": "ROP_WIDE4_COLLISIONS",
+            "REG_ROP_WIDE4_HIZ_SKIPS": "ROP_WIDE4_HIZ_SKIPS",
+            "REG_ROP_WIDE4_END": "ROP_WIDE4_END",
             "REG_DMA_BASE": "DMA_BASE",
             "REG_DMA_CAP": "DMA_CAP",
             "REG_DMA_CTL": "DMA_CTL",
@@ -2082,6 +2107,40 @@ class TestHostMmioWindows(unittest.TestCase):
                                                "ROP_WIDE_END")))
         self.assertFalse(win & set(self.window("ROP_WIDE2_BASE",
                                                "ROP_WIDE2_END")))
+
+    def test_rop_wide4_window_disjoint(self):
+        # G6.5j.4a bounded wide 4x MSAA early-Z/Hi-Z grouping window in the
+        # assigned free reservation 0x2720..0x277f (12 32-bit registers, end
+        # 0x2750), immediately after A2H_MV_END and before G74_BASE.
+        win = set(self.window("ROP_WIDE4_BASE", "ROP_WIDE4_END"))
+        self.assertEqual(len(win), 0x30)
+        self.assertEqual(self.regs["ROP_WIDE4_BASE"], 0x2720)
+        self.assertEqual(self.regs["ROP_WIDE4_CFG"], 0x2720)
+        self.assertEqual(self.regs["ROP_WIDE4_CTL"], 0x2724)
+        self.assertEqual(self.regs["ROP_WIDE4_JOBS"], 0x2728)
+        self.assertEqual(self.regs["ROP_WIDE4_FAST_JOBS"], 0x272c)
+        self.assertEqual(self.regs["ROP_WIDE4_GROUPS"], 0x2730)
+        self.assertEqual(self.regs["ROP_WIDE4_FAST_FRAGS"], 0x2734)
+        self.assertEqual(self.regs["ROP_WIDE4_PASSED_FRAGS"], 0x2738)
+        self.assertEqual(self.regs["ROP_WIDE4_REJECTED_FRAGS"], 0x273c)
+        self.assertEqual(self.regs["ROP_WIDE4_FALLBACK_FRAGS"], 0x2740)
+        self.assertEqual(self.regs["ROP_WIDE4_HAZARD_GROUPS"], 0x2744)
+        self.assertEqual(self.regs["ROP_WIDE4_COLLISIONS"], 0x2748)
+        self.assertEqual(self.regs["ROP_WIDE4_HIZ_SKIPS"], 0x274c)
+        self.assertEqual(self.regs["ROP_WIDE4_END"], 0x2750)
+        self.assertTrue(all(0x2720 <= a < 0x2780 for a in win))
+        for name, addr in self.regs.items():
+            if name.startswith("ROP_WIDE4_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win,
+                             f"{name} overlaps ROP_WIDE4 window")
+        self.assertFalse(win & set(self.window("ROP_WIDE_BASE",
+                                               "ROP_WIDE_END")))
+        self.assertFalse(win & set(self.window("ROP_WIDE2_BASE",
+                                               "ROP_WIDE2_END")))
+        self.assertFalse(win & set(self.window("ROP_WIDE3_BASE",
+                                               "ROP_WIDE3_END")))
+        self.assertFalse(win & set(range(0x2780, 0x27e0)))
 
     def test_l2x_window_disjoint(self):
         # G4.2g.2 opt-in 128 B L2 / compressed backing / per-request sideband

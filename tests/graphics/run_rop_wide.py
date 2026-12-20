@@ -56,6 +56,11 @@ WIDE_REGS = [
     ("fast_jobs3", 0x266C), ("groups3", 0x2670), ("fast_frags3", 0x2674),
     ("passed_frags3", 0x2678), ("fallback_frags3", 0x267C),
     ("hazard_groups3", 0x2680), ("collisions3", 0x2684),
+    ("cfg4", 0x2720), ("ctl4", 0x2724), ("jobs4", 0x2728),
+    ("fast_jobs4", 0x272C), ("groups4", 0x2730), ("fast_frags4", 0x2734),
+    ("passed_frags4", 0x2738), ("rejected_frags4", 0x273C),
+    ("fallback_frags4", 0x2740), ("hazard_groups4", 0x2744),
+    ("collisions4", 0x2748), ("hiz_skips4", 0x274C),
 ]
 # ROP_CYCLES at 0x0434 is shadowed by the per-CU perf aperture on this
 # host-read path; deterministic cycle deltas are measured by the standalone
@@ -65,13 +70,7 @@ REG_RE = re.compile(r"reg\[0x([0-9a-fA-F]+)\]=0x([0-9a-fA-F]+)")
 
 
 def build_base(case: wide.Case) -> bytearray:
-    base = wide.initial_memory()
-    if case.samples >= 4:
-        for i, frag in enumerate(case.fragments):
-            off = wide.FRAG_BASE + i * 128
-            base[off:off + 128] = frag.msaa_record(case.samples)
-    else:
-        write_fragments(base, wide.FRAG_BASE, case.fragments)
+    base = wide.initial_for_case(case)
     struct.pack_into("<I", base, COUNT_ADDR, len(case.fragments))
     struct.pack_into("<II", base, EXIT_CODE, 0, 0x30C00000)
     return base
@@ -92,14 +91,15 @@ def o_line(case: wide.Case) -> str:
         case.resolve_base, int(case.resolve_enable), int(case.early_z),
         case.count_out, int(case.depth_bounds_enable), case.depth_bounds_min,
         case.depth_bounds_max, case.depth_bias & 0xFFFFFFFF,
-        int(case.hiz_enable), 1,
+        int(case.hiz_enable), case.color_count,
         0, 0, 0, 15, 0, 0, 0, 15, 0, 0, 0, 15,
         0, 0, 0, 0, 0, 0, case.query_addr,
         case.resolve_depth_mode, case.resolve_stencil_mode,
         case.resolve_depth_base, case.resolve_stencil_base,
         0, 0, case.wide_mode, case.wide_group, case.wide3_mode,
+        case.wide4_mode,
     ]
-    assert len(vals) == 67, len(vals)
+    assert len(vals) == 68, len(vals)
     return "O " + " ".join(str(int(v)) for v in vals)
 
 
@@ -121,7 +121,11 @@ def parse_regs(text: str, n: int) -> list[int | None]:
 def is_negative(case: wide.Case) -> bool:
     return (case.wide_mode in (2, 3) or
             (case.wide_mode == 1 and case.wide_group in (2, 3)) or
-            (case.wide_mode == 1 and case.wide3_mode > 2))
+            (case.wide_mode == 1 and case.wide3_mode > 2) or
+            (case.wide_mode == 1 and case.wide4_mode > 2) or
+            (case.early_z and case.query_addr != 0) or
+            any(f.x >= case.width or f.y >= case.height
+                for f in case.fragments))
 
 
 def main() -> int:
@@ -169,7 +173,9 @@ def main() -> int:
                         "same_line_serial", "collision_serial",
                         "msaa_mask_serial", "clear_serial",
                         "earlyz_serial", "resolve_serial",
-                        "w3_mode0_ignores_mode3")]
+                        "w3_mode0_ignores_mode3",
+                        "w4_mode0_ignores_wide4",
+                        "w4_mode0_ignores_wide4_quad")]
         for idx, case in enumerate(defaults):
             img = build_base(case)
             exp = bytearray(img)
@@ -196,10 +202,11 @@ def main() -> int:
             else:
                 print(f"[rop-wide-raw] default {case.label}: PASS "
                       f"cfg=0x{vals[0]:x} jobs={vals[2]}")
-            # Default mode-0 wide/wide2/wide3 counters must be zero.
+            # Default mode-0 wide/wide2/wide3/wide4 counters must be zero.
             if ok and (any(v != 0 for v in vals[2:10]) or
                        any(v != 0 for v in vals[12:18]) or
-                       any(v != 0 for v in vals[20:28])):
+                       any(v != 0 for v in vals[20:28]) or
+                       any(v != 0 for v in vals[30:40])):
                 print(f"[rop-wide-raw] default {case.label}: counters nonzero {vals}")
                 failures += 1
             if ok:
@@ -211,16 +218,27 @@ def main() -> int:
                 if (cfg3 & 1) != 0 or ((cfg3 >> 1) & 7) != 1:
                     print(f"[rop-wide-raw] default {case.label}: cfg3=0x{cfg3:x}")
                     failures += 1
-        # Mode 1, 2 and 3 (and reserved group/wide3 modes under mode 1) on
-        # the default build must fault 3.
-        for mode, group, w3 in ((1, 0, 0), (2, 0, 0), (3, 0, 0),
-                                (1, 2, 0), (1, 3, 0), (1, 0, 3)):
+                cfg4 = vals[28]
+                if (cfg4 & 1) != 0 or ((cfg4 >> 1) & 7) != 1:
+                    print(f"[rop-wide-raw] default {case.label}: cfg4=0x{cfg4:x}")
+                    failures += 1
+                ctl4 = vals[29]
+                if ctl4 != case.wide4_mode:
+                    print(f"[rop-wide-raw] default {case.label}: ctl4={ctl4} "
+                          f"want={case.wide4_mode}")
+                    failures += 1
+        # Mode 1, 2 and 3 (and reserved group/wide3/wide4 modes under mode 1)
+        # on the default build must fault 3.
+        for mode, group, w3, w4 in ((1, 0, 0, 0), (2, 0, 0, 0),
+                                    (3, 0, 0, 0), (1, 2, 0, 0),
+                                    (1, 3, 0, 0), (1, 0, 3, 0),
+                                    (1, 0, 0, 3)):
             case = wide.Case("neg_mode", [wide.Fragment(
                 0, 0, color=wide.rgba(1, 2, 3, 4))], wide_mode=mode,
-                wide_group=group, wide3_mode=w3)
+                wide_group=group, wide3_mode=w3, wide4_mode=w4)
             img = build_base(case)
-            ipath = os.path.join(args.out, f"n{mode}g{group}w{w3}.img")
-            spath = os.path.join(args.out, f"n{mode}g{group}w{w3}.sim")
+            ipath = os.path.join(args.out, f"n{mode}g{group}w{w3}x{w4}.img")
+            spath = os.path.join(args.out, f"n{mode}g{group}w{w3}x{w4}.sim")
             open(ipath, "wb").write(img)
             open(spath, "w").write(o_line(case) + "\n")
             proc = run_sim(args.sim, ipath, spath)
@@ -229,7 +247,8 @@ def main() -> int:
             ok = proc.returncode != 0 and fault_re is not None \
                 and int(fault_re.group(1)) == FAULT_UNSUPPORTED
             print(f"[rop-wide-raw] default mode{mode}/group{group}/wide3={w3}"
-                  f" rejection: {'PASS' if ok else 'FAIL'} rc={proc.returncode} "
+                  f"/wide4={w4} rejection: {'PASS' if ok else 'FAIL'} "
+                  f"rc={proc.returncode} "
                   f"fault={fault_re.group(1) if fault_re else 'none'}")
             if not ok:
                 failures += 1
@@ -249,7 +268,8 @@ def main() -> int:
         print(f"[rop-wide-raw] FAIL CFG geometry support={cfg & 1} "
               f"lanes={lanes} ver={version} maxfrags={maxfrags}")
         failures += 1
-    opt_cases = [c for c in cases if not c.label.startswith("w3rand")]
+    opt_cases = [c for c in cases if not c.label.startswith("w3rand")
+                 and not c.label.startswith("w4rand")]
     for idx, case in enumerate(opt_cases):
         img = build_base(case)
         exp = bytearray(img)
@@ -264,13 +284,15 @@ def main() -> int:
             text = proc.stdout + proc.stderr
             fault_re = re.search(r"rop fault=(\d+)", text)
             ok = (proc.returncode != 0 and fault_re is not None and
-                  int(fault_re.group(1)) == FAULT_UNSUPPORTED)
+                  int(fault_re.group(1)) == result.fault)
             if not ok:
                 print(f"[rop-wide-raw] {case.label}: FAIL rc={proc.returncode} "
+                      f"want_fault={result.fault} "
                       f"text={text[-300:]}")
                 failures += 1
             else:
-                print(f"[rop-wide-raw] {case.label}: PASS fault=3")
+                print(f"[rop-wide-raw] {case.label}: PASS "
+                      f"fault={result.fault}")
             continue
         script = "\n".join([
             o_line(case),
@@ -299,19 +321,29 @@ def main() -> int:
         wide_tuple = tuple(vals[2:10]) if len(vals) >= 10 and all(v is not None for v in vals[2:10]) else None
         wide2_tuple = tuple(vals[12:18]) if len(vals) >= 18 and all(v is not None for v in vals[12:18]) else None
         wide3_tuple = tuple(vals[20:28]) if len(vals) >= 28 and all(v is not None for v in vals[20:28]) else None
+        ctl4_ok = vals[29] == case.wide4_mode if len(vals) > 29 and vals[29] is not None else False
+        cfg4 = vals[28] if len(vals) > 28 and vals[28] is not None else None
+        cfg4_ok = (cfg4 is not None and
+                   (cfg4 & 1, (cfg4 >> 1) & 0x7, (cfg4 >> 4) & 0xF,
+                    (cfg4 >> 8) & 0xFF) == (1, 4, 1, 4))
+        wide4_tuple = tuple(vals[30:40]) if len(vals) >= 40 and all(v is not None for v in vals[30:40]) else None
         exp_ok = (case.expect_wide is None or
                   wide_tuple == case.expect_wide)
         want2 = case.expect_wide2 if case.expect_wide2 is not None else (0,) * 6
         exp2_ok = wide2_tuple == want2
         want3 = case.expect_wide3 if case.expect_wide3 is not None else (0,) * 8
         exp3_ok = wide3_tuple == want3
+        want4 = (case.expect_wide4 if case.expect_wide4 is not None
+                 else wide.expected_wide4(case, bytes(img), result))
+        exp4_ok = wide4_tuple == want4
         default_counters_ok = (case.wide_mode != 0 or
                                (wide_tuple == (0,) * 8 and
                                 wide2_tuple == (0,) * 6 and
-                                wide3_tuple == (0,) * 8))
+                                wide3_tuple == (0,) * 8 and
+                                wide4_tuple == (0,) * 10))
         ok = (result_ok and mem_ok and ctl_ok and ctl2_ok and ctl3_ok and
-              cfg2_ok and cfg3_ok and exp_ok and exp2_ok and exp3_ok and
-              default_counters_ok)
+              ctl4_ok and cfg2_ok and cfg3_ok and cfg4_ok and exp_ok and
+              exp2_ok and exp3_ok and exp4_ok and default_counters_ok)
         if not ok:
             detail = []
             if not result_ok:
@@ -324,18 +356,24 @@ def main() -> int:
                 detail.append(f"ctl2={vals[11]}")
             if not ctl3_ok:
                 detail.append(f"ctl3={vals[19]}")
+            if not ctl4_ok:
+                detail.append(f"ctl4={vals[29]}")
             if not cfg2_ok:
                 detail.append(f"cfg2={cfg2}")
             if not cfg3_ok:
                 detail.append(f"cfg3={cfg3}")
+            if not cfg4_ok:
+                detail.append(f"cfg4={cfg4}")
             if not exp_ok:
                 detail.append(f"wide={wide_tuple} want={case.expect_wide}")
             if not exp2_ok:
                 detail.append(f"wide2={wide2_tuple} want={want2}")
             if not exp3_ok:
                 detail.append(f"wide3={wide3_tuple} want={want3}")
+            if not exp4_ok:
+                detail.append(f"wide4={wide4_tuple} want={want4}")
             if not default_counters_ok:
-                detail.append(f"default counters={wide_tuple}/{wide2_tuple}/{wide3_tuple}")
+                detail.append(f"default counters={wide_tuple}/{wide2_tuple}/{wide3_tuple}/{wide4_tuple}")
             print(f"[rop-wide-raw] {case.label}: FAIL {' '.join(detail)}")
             if not mem_ok:
                 for off, (a, e) in enumerate(zip(got, exp)):
@@ -346,7 +384,8 @@ def main() -> int:
         else:
             cycles[case.label] = 0
             print(f"[rop-wide-raw] {case.label}: PASS wide={wide_tuple} "
-                  f"wide2={wide2_tuple} wide3={wide3_tuple}")
+                  f"wide2={wide2_tuple} wide3={wide3_tuple} "
+                  f"wide4={wide4_tuple}")
 
     print(f"[rop-wide-raw] {'PASS' if failures == 0 else 'FAIL'} "
           f"({failures} failures)")

@@ -397,6 +397,12 @@ class RopConfig:
     # G6.5j.3 wide early-Z selector under wide_mode=1: 0 serial fallback,
     # 1 two-lane pair, 2 four-lane quad. Still pixel-identical.
     wide3_mode: int = 0
+    # G6.5j.4a wide 4x MSAA early-Z/Hi-Z selector under wide_mode=1:
+    # 0 serial fallback, 1 two-lane pair, 2 four-lane quad; 3 reserved.
+    wide4_mode: int = 0
+    # Target count field used only to select the serial fallback for early-Z
+    # tests (the reference model evaluates the test-only pass target-agnostically).
+    color_count: int = 1
 
 
 @dataclass
@@ -495,6 +501,9 @@ def unsupported_config(cfg: RopConfig) -> bool:
         return True
     if (getattr(cfg, "wide_mode", 0) == 1 and
             getattr(cfg, "wide3_mode", 0) not in (0, 1, 2)):
+        return True
+    if (getattr(cfg, "wide_mode", 0) == 1 and
+            getattr(cfg, "wide4_mode", 0) not in (0, 1, 2)):
         return True
     if cfg.early_z and cfg.clear_mask:
         return True

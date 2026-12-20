@@ -256,17 +256,23 @@ The `ROP` count includes the two G6.5h `RopConfig` inputs
 continuation `wideGroup` config input, the eight `wide*` pair evidence
 outputs and six `wide2*` quad evidence outputs, the G6.5j.3 `wide3Mode` config
 input and eight `wide3*` early-Z evidence outputs, and the A4a/A1e `memFault`
-translation-fault input. The opt-in wide profile elaborates the same block
-ABI in its own `build/rtl-rop-wide*`/`build/rtl-blocks-rop-wide*` directories
-(`AURORA_ROP_WIDE=1 scripts/build_sim.sh`); the default block stays
-`ropWide=false`. The G6.5j.3 fresh default build (`JOBS=2 scripts/build_sim.sh`,
-wall 6,445 s including shared-lock wait) measured `[abi] L2 275 / GpuMcu 240 /
-CP 437 / ROP 134 / CU 238 ports, all OK`; blocks `L2 8.885 s / GpuMcu 2.254 s /
-CP 2.508 s / ROP 22.306 s / CU 282.182 s` (sbt 320 s, top 11 s), Verilator
-627.281 s (elab 10.324 / cvt 34.353 / bld 560.008; 73 modules, 271.590 MB
-sources -> 236.929 MB in 328 C++ files, 2,499.398 MB alloc). The standalone
-opt-in ROP elaboration used the same block ABI (ROP 134) and separate
-`build/rtl-rop-wide/rtl/ROP.sv`. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
+translation-fault input. The G6.5j.4a wide 4× MSAA early-Z/Hi-Z grouping
+profile adds one `wide4Mode` config input and ten `wide4*` evidence outputs
+only when `c.ropWide` is true, so the default `ROP` block port list stays 134
+and the opt-in wide profile grows to 145 ports while keeping the default ABI
+exact. The opt-in wide profile elaborates the same block files in its own
+`build/rtl-rop-wide*`/`build/rtl-blocks-rop-wide*` directories
+(`AURORA_ROP_WIDE=1 scripts/build_sim.sh`) with the opt-in ROP port list (145
+ports including the `wide4Mode` input and ten `wide4*` outputs); the default
+block stays `ropWide=false`. The G6.5j.4a fresh default build
+(`JOBS=2 scripts/build_sim.sh`, wall 2,208 s including shared-lock wait)
+measured `[abi] L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238 ports, all
+OK`; blocks `L2 7.667 s / GpuMcu 2.824 s / CP 2.966 s / ROP 14.836 s /
+CU 214.115 s` (sbt 244 s, top 11 s), Verilator 472.361 s (elab 8.717 /
+cvt 25.658 / bld 419.077; 75 modules, 273.060 MB sources -> 238.358 MB in 335
+C++ files, 2,519.938 MB alloc). The standalone opt-in ROP elaboration used
+145 ports in separate `build/rop-wide/rtl/ROP.sv` while the default standalone
+ROP elaboration stayed 134 ports in `build/rop/rtl/ROP.sv`. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
 block's `AuroraMemPort` request/response and the new `SECTOR_*` read-only stats
 
 

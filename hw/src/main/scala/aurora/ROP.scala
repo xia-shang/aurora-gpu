@@ -153,6 +153,13 @@ class RopConfig(c: AuroraConfig) extends Record {
   // 2 4-lane quad; 3 reserved (fault 3 when wideMode is 1). Bounded to 1x
   // non-Hi-Z early-Z jobs; other jobs stay on the exact serial path.
   val wide3Mode = UInt(2.W)
+  // G6.5j.4a opt-in MSAA/Hi-Z wide grouping selector: 0 serial fallback,
+  // 1 2-lane pair, 2 4-lane quad; 3 reserved (fault 3 when wideMode is 1).
+  // Bounded to in-bounds 4x MSAA early-Z (optional Hi-Z) fragment jobs;
+  // clears, resolves, MRT and other jobs remain on the exact serial path.
+  // The port exists only in the opt-in AURORA_ROP_WIDE build so the default
+  // block ABI is unchanged.
+  val wide4Mode: UInt = if (c.ropWide) UInt(2.W) else 0.U(2.W)
 
   val elements: SeqMap[String, Data] = SeqMap(
     "fragBase"         -> fragBase,
@@ -222,7 +229,8 @@ class RopConfig(c: AuroraConfig) extends Record {
     "wideMode"       -> wideMode,
     "wideGroup"      -> wideGroup,
     "wide3Mode"      -> wide3Mode
-  )
+  ) ++ (if (c.ropWide) SeqMap[String, Data]("wide4Mode" -> wide4Mode)
+        else SeqMap.empty[String, Data])
 }
 
 /** Fixed-function raster operations (G6.4 "ROP v2").
@@ -472,7 +480,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   // More than 22 states no longer fit Scala's pattern arity, so index the
   // Enum explicitly (the same style PrimitiveAssembler uses).
-  private val stEnc = Enum(81)
+  private val stEnc = Enum(96)
   val sIdle = stEnc(0)
   val sFragReq = stEnc(1)
   val sFragWait = stEnc(2)
@@ -556,6 +564,19 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sECompact = stEnc(77)
   val sECompactWait = stEnc(78)
   val sEAdvance = stEnc(79)
+  // G6.5j.4a opt-in 2/4-lane 4x MSAA early-Z/Hi-Z grouping states.
+  val sW4Init = stEnc(80)
+  val sW4FragReq = stEnc(81)
+  val sW4FragWait = stEnc(82)
+  val sW4Check = stEnc(83)
+  val sW4HzWait = stEnc(84)
+  val sW4HzCheck = stEnc(85)
+  val sW4Load = stEnc(86)
+  val sW4LoadWait = stEnc(87)
+  val sW4Test = stEnc(88)
+  val sW4Compact = stEnc(89)
+  val sW4CompactWait = stEnc(90)
+  val sW4Advance = stEnc(91)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -754,6 +775,34 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val wide3FallbackFrags = RegInit(0.U(32.W))
   val wide3HazardGroups = RegInit(0.U(32.W))
   val wide3Collisions = RegInit(0.U(32.W))
+  // G6.5j.4a opt-in bounded wide 4x MSAA early-Z/Hi-Z group state/evidence.
+  val wide4Selected = RegInit(false.B)
+  val wide4Eligible = RegInit(false.B)
+  val wide4GroupStart = RegInit(false.B)
+  val wide4Lanes = RegInit(2.U(3.W))
+  val wide4Jobs = RegInit(0.U(32.W))
+  val wide4FastJobs = RegInit(0.U(32.W))
+  val wide4Groups = RegInit(0.U(32.W))
+  val wide4FastFrags = RegInit(0.U(32.W))
+  val wide4PassedFrags = RegInit(0.U(32.W))
+  val wide4RejectedFrags = RegInit(0.U(32.W))
+  val wide4FallbackFrags = RegInit(0.U(32.W))
+  val wide4HazardGroups = RegInit(0.U(32.W))
+  val wide4Collisions = RegInit(0.U(32.W))
+  val wide4HzSkips = RegInit(0.U(32.W))
+  val w4FragLine = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val w4SideLine = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val w4DepthData = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val w4StencilData = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val w4ZeroCov = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val w4HzReject = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val w4Pass = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val w4RecIdx = RegInit(0.U(3.W))
+  val w4Side = RegInit(false.B)
+  val w4LoadStep = RegInit(0.U(4.W))
+  val w4HzIdx = RegInit(0.U(3.W))
+  val w4OutIdx = RegInit(0.U(3.W))
+  val w4OutSide = RegInit(false.B)
   val eLanes = RegInit(2.U(3.W))
   val eRecIdx = RegInit(0.U(2.W))
   val eOutIdx = RegInit(0.U(3.W))
@@ -883,6 +932,18 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   io.wide3FallbackFrags := wide3FallbackFrags
   io.wide3HazardGroups := wide3HazardGroups
   io.wide3Collisions := wide3Collisions
+  if (c.ropWide) {
+    io.wide4Jobs.get := wide4Jobs
+    io.wide4FastJobs.get := wide4FastJobs
+    io.wide4Groups.get := wide4Groups
+    io.wide4FastFrags.get := wide4FastFrags
+    io.wide4PassedFrags.get := wide4PassedFrags
+    io.wide4RejectedFrags.get := wide4RejectedFrags
+    io.wide4FallbackFrags.get := wide4FallbackFrags
+    io.wide4HazardGroups.get := wide4HazardGroups
+    io.wide4Collisions.get := wide4Collisions
+    io.wide4HzSkips.get := wide4HzSkips
+  }
 
   // ------------------------------------------------------------- memory port
   io.mem.req.valid := false.B
@@ -1128,6 +1189,40 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       .reduceOption(_ && _).getOrElse(true.B)
   val qColorLoadNeed = VecInit((0 until 4).map(k =>
     qColorActive(k) && qFirstActiveColor(k)))
+
+  // ------------------------------------- G6.5j.4a 4x MSAA group helpers
+  def w4FragWord(k: UInt, w: Int): UInt = wordOf(w4FragLine(k(1, 0)), w)
+  def w4SideWord(k: UInt, w: Int): UInt = wordOf(w4SideLine(k(1, 0)), w)
+  def w4X(k: UInt): UInt = w4FragWord(k, 0)
+  def w4Y(k: UInt): UInt = w4FragWord(k, 1)
+  def w4Pixel(k: UInt): UInt =
+    (w4Y(k) * width.pad(32) + w4X(k))(31, 0)
+  def w4DepthAddrOf(k: UInt): UInt =
+    depthBase + (w4Pixel(k) << 4).pad(c.addrBits)
+  def w4StencilAddrOf(k: UInt): UInt =
+    stencilBase + (w4Pixel(k) << 2).pad(c.addrBits)
+  def w4DepthLine(k: UInt): UInt = alignDown64(w4DepthAddrOf(k))
+  def w4DepthWordIdx(k: UInt): UInt = w4DepthAddrOf(k)(5, 2)
+  def w4StencilLine(k: UInt): UInt = alignDown64(w4StencilAddrOf(k))
+  def w4StencilByteIdx(k: UInt): UInt = w4StencilAddrOf(k)(5, 0)
+  val w4NeedDepthLine = depthEnable || (stencilEnable && depthFormat === 1.U)
+  val w4NeedSepStencil = stencilEnable && depthFormat === 2.U
+  def w4LaneActive(k: UInt): Bool =
+    (k < wide4Lanes) && !w4ZeroCov(k(1, 0)) && !w4HzReject(k(1, 0))
+  val w4NeedDepthRead = VecInit((0 until 4).map(k =>
+    w4LaneActive(k.U(3.W)) && w4NeedDepthLine))
+  val w4NeedStencilRead = VecInit((0 until 4).map(k =>
+    w4LaneActive(k.U(3.W)) && w4NeedSepStencil))
+  val w4DepthLoadNeed = VecInit((0 until 4).map(k =>
+    w4NeedDepthRead(k) &&
+      (0 until k).map(j => !(w4NeedDepthRead(j) &&
+        w4DepthLine(j.U(3.W)) === w4DepthLine(k.U(3.W))))
+        .reduceOption(_ && _).getOrElse(true.B)))
+  val w4StencilLoadNeed = VecInit((0 until 4).map(k =>
+    w4NeedStencilRead(k) &&
+      (0 until k).map(j => !(w4NeedStencilRead(j) &&
+        w4StencilLine(j.U(3.W)) === w4StencilLine(k.U(3.W))))
+        .reduceOption(_ && _).getOrElse(true.B)))
 
   // --------------------------------------------------------------- blending
   /** One blended channel.
@@ -1534,7 +1629,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     ((io.cfg.wideMode === 1.U) && (io.cfg.wideGroup > 1.U)) ||
     // G6.5j.3 wide early-Z selector: mode 3 reserved under wide profile;
     // mode 0 keeps the serial fallback and is ignored when wide mode is off.
-    ((io.cfg.wideMode === 1.U) && (io.cfg.wide3Mode > 2.U))
+    ((io.cfg.wideMode === 1.U) && (io.cfg.wide3Mode > 2.U)) ||
+    // G6.5j.4a wide MSAA/Hi-Z selector: mode 3 reserved under wide profile;
+    // mode 0 keeps the serial fallback/ignored selector when wide mode is off.
+    ((io.cfg.wideMode === 1.U) && (io.cfg.wide4Mode > 2.U))
 
   // ------------------------------------------------------ fast-clear pattern
   val clrColor4Data = VecInit(Seq.tabulate(16)(i =>
@@ -1735,6 +1833,24 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         val cfgWide3Quad =
           cfgWide3Eligible && (io.cfg.wide3Mode === 2.U) &&
           io.cfg.fragCount >= 4.U
+        // G6.5j.4a opt-in bounded 4x MSAA early-Z/Hi-Z grouping: only
+        // in-bounds full 4x MSAA early-Z fragment groups with optional Hi-Z
+        // are wide-eligible; clear/resolve/MRT/other jobs stay serial.
+        val cfgWide4Ok = c.ropWide.B && (io.cfg.wideMode === 1.U) &&
+          (io.cfg.wide4Mode =/= 0.U)
+        val cfgWide4Eligible =
+          cfgWide4Ok && io.cfg.earlyZ && !isClear &&
+          (io.cfg.samples === 4.U) && !io.cfg.resolveEnable &&
+          !cfgDepthResolve && !cfgStencilResolve &&
+          io.cfg.colorCount === 1.U && !mrt &&
+          !io.cfg.alphaToCoverage && !io.cfg.alphaToOne
+        val cfgWide4Pair =
+          cfgWide4Eligible && (io.cfg.wide4Mode === 1.U) &&
+          io.cfg.fragCount >= 2.U
+        val cfgWide4Quad =
+          cfgWide4Eligible && (io.cfg.wide4Mode === 2.U) &&
+          io.cfg.fragCount >= 4.U
+        val cfgWide4Group = cfgWide4Pair || cfgWide4Quad
         wideJobEnabled := cfgWideOk
         widePairActive := cfgWidePair
         latWideGroup := io.cfg.wideGroup
@@ -1748,6 +1864,35 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         wide3FallbackFrags := 0.U
         wide3HazardGroups := 0.U
         wide3Collisions := 0.U
+        wide4Selected := cfgWide4Ok
+        wide4Eligible := cfgWide4Eligible
+        wide4GroupStart := cfgWide4Group
+        wide4Lanes := Mux(io.cfg.wide4Mode === 2.U, 4.U(3.W), 2.U(3.W))
+        wide4Jobs := Mux(cfgWide4Ok, 1.U, 0.U)
+        wide4FastJobs := 0.U
+        wide4Groups := 0.U
+        wide4FastFrags := 0.U
+        wide4PassedFrags := 0.U
+        wide4RejectedFrags := 0.U
+        wide4FallbackFrags := 0.U
+        wide4HazardGroups := 0.U
+        wide4Collisions := 0.U
+        wide4HzSkips := 0.U
+        w4RecIdx := 0.U
+        w4Side := false.B
+        w4LoadStep := 0.U
+        w4HzIdx := 0.U
+        w4OutIdx := 0.U
+        w4OutSide := false.B
+        for (k <- 0 until 4) {
+          w4FragLine(k) := 0.U
+          w4SideLine(k) := 0.U
+          w4DepthData(k) := 0.U
+          w4StencilData(k) := 0.U
+          w4ZeroCov(k) := false.B
+          w4HzReject(k) := false.B
+          w4Pass(k) := false.B
+        }
         eRecIdx := 0.U
         eOutIdx := 0.U
         eStep := 0.U
@@ -1844,9 +1989,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           hzPix := 0.U
           state := sHzBuildStart
         }.otherwise {
-          state := Mux(cfgWide3Pair || cfgWide3Quad, sEFragReq,
-            Mux(cfgWideQuad, sQFragReq,
-              Mux(cfgWidePair, sWFragReq0, sFragReq)))
+          state := Mux(cfgWide4Group, sW4FragReq,
+            Mux(cfgWide4Ok, sFragReq,
+              Mux(cfgWide3Pair || cfgWide3Quad, sEFragReq,
+                Mux(cfgWideQuad, sQFragReq,
+                  Mux(cfgWidePair, sWFragReq0, sFragReq)))))
         }
       }
     }
@@ -2362,7 +2509,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         when(hzTile2 + 1.U === hzTile2Count) {
           zHzL2Tiles := hzTile2Count
           zHzLevels := 3.U
-          state := sFragReq
+          state := Mux(wide4GroupStart, sW4FragReq, sFragReq)
         }.otherwise {
           hzTile2 := hzTile2 + 1.U
           state := sHzL2Req
@@ -2675,6 +2822,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       }
       when(wide3Selected) {
         wide3FallbackFrags := wide3FallbackFrags + 1.U
+      }
+      when(wide4Selected) {
+        wide4FallbackFrags := wide4FallbackFrags + 1.U
       }
       when(idx + 1.U === fragCount) {
         when(earlyZ && countOut =/= 0.U) {
@@ -3967,6 +4117,366 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       }
     }
 
+    // ---------------- G6.5j.4a opt-in bounded wide 4x MSAA early-Z grouping
+    // Eligible 4x MSAA early-Z (optional Hi-Z) jobs fetch 2 or 4 consecutive
+    // 128-byte records (line 0 + side line) into lane registers. Whole-group
+    // bounds precheck preserves the exact serial fault index: any bad lane
+    // falls back to the serial stream at the group start. Optional Hi-Z tile
+    // lookup runs in lane order with the same masks/counters as serial, then
+    // each unique depth/stencil line is read once for active lanes, all lanes'
+    // per-sample tests evaluate together, and surviving records compact both
+    // lines in exact stream order. Tails and ineligible jobs use sFragReq.
+    is(sW4FragReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := fragBase +
+        ((idx + w4RecIdx.pad(32)) << 7) + Mux(w4Side, 64.U, 0.U)
+      when(io.mem.req.ready) { state := sW4FragWait }
+    }
+
+    is(sW4FragWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        when(w4Side) {
+          w4SideLine(w4RecIdx(1, 0)) := io.mem.resp.bits.data
+          w4Side := false.B
+          when(w4RecIdx + 1.U === wide4Lanes) {
+            w4RecIdx := 0.U
+            state := sW4Check
+          }.otherwise {
+            w4RecIdx := w4RecIdx + 1.U
+            state := sW4FragReq
+          }
+        }.otherwise {
+          w4FragLine(w4RecIdx(1, 0)) := io.mem.resp.bits.data
+          w4Side := true.B
+          state := sW4FragReq
+        }
+      }
+    }
+
+    is(sW4Check) {
+      val inBounds = (0 until 4).map { k =>
+        val active = k.U(3.W) < wide4Lanes
+        !active || ((w4FragWord(k.U(3.W), 0) < width.pad(32)) &&
+                    (w4FragWord(k.U(3.W), 1) < height.pad(32)))
+      }.reduce(_ && _)
+      when(inBounds) {
+        val covW = VecInit((0 until 4).map { k =>
+          val cov = w4SideWord(k.U(3.W), 0)(7, 0) &
+            sampleMask & fullCoverageMask
+          (k.U(3.W) >= wide4Lanes) || (cov.orR === false.B)
+        })
+        for (k <- 0 until 4) { w4ZeroCov(k) := covW(k) }
+        when(hizEnable) {
+          val firstActive = VecInit((0 until 4).map { k =>
+            (k.U(3.W) < wide4Lanes) && !covW(k)
+          })
+          when(firstActive.asUInt.orR) {
+            val first = PriorityEncoder(firstActive.asUInt)
+            val x = w4X(first)
+            val y = w4Y(first)
+            val bx = x >> 3
+            val by = y >> 3
+            val lx = bx >> 1
+            val ly = by >> 1
+            val mx = lx >> 1
+            val my = ly >> 1
+            val baseIdx = by * hzTilesX.pad(32) + bx
+            val l1Idx = ly * hzTiles1X.pad(32) + lx
+            val l2Idx = my * hzTiles2X.pad(32) + mx
+            hzReadAddr := baseIdx(7, 0)
+            hz1ReadAddr := l1Idx(5, 0)
+            hz2ReadAddr := l2Idx(3, 0)
+            w4HzIdx := first
+            state := sW4HzWait
+          }.otherwise {
+            state := sW4Load
+          }
+        }.otherwise {
+          state := sW4Load
+        }
+      }.otherwise {
+        // Whole-group fallback at the same stream index preserves serial
+        // partial effects and fault 2 for every earlier lane.
+        state := sFragReq
+      }
+    }
+
+    is(sW4HzWait) { state := sW4HzCheck }
+
+    is(sW4HzCheck) {
+      val k = w4HzIdx(1, 0)
+      val x = w4X(k)
+      val y = w4Y(k)
+      val maskCovHz = w4SideWord(k, 0)(7, 0) & sampleMask & fullCoverageMask
+      def rejEntry(entry: UInt): Bool = {
+        val tMax = entry(63, 32)
+        val tMin = entry(31, 0)
+        def rejSrc(srcV: UInt): Bool =
+          MuxLookup(depthFunc, false.B)(Seq(
+            0.U -> (srcV >= tMax),
+            1.U -> (srcV > tMax),
+            4.U -> (srcV <= tMin),
+            5.U -> (srcV < tMin)
+          ))
+        val sampleRej = (0 until 8).map { s =>
+          val active = (s.U < sampleCount) && maskCovHz(s)
+          val r = rejSrc(finalDepth(w4SideWord(k, s + 1)))
+          !active || r
+        }.reduce(_ && _)
+        sampleRej || stencilTileAllFail(entry)
+      }
+      val rej2 = rejEntry(hz2ReadData)
+      val rej1 = rejEntry(hz1ReadData)
+      val rej0 = rejEntry(hzReadData)
+      val hit2 = hzActive && rej2
+      val hit1 = hzActive && !rej2 && rej1
+      val hit0 = hzActive && !rej2 && !rej1 && rej0
+      val reject = hit2 || hit1 || hit0
+      val bx = x >> 3
+      val by = y >> 3
+      val lx = bx >> 1
+      val ly = by >> 1
+      val mx = lx >> 1
+      val my = ly >> 1
+      val baseIdx = by * hzTilesX.pad(32) + bx
+      val l1Idx = ly * hzTiles1X.pad(32) + lx
+      val l2Idx = my * hzTiles2X.pad(32) + mx
+      val baseTile = baseIdx(7, 0)
+      val l1Tile = l1Idx(5, 0)
+      val l2Tile = l2Idx(3, 0)
+      val baseAlready = hzRejectedMask(baseTile)
+      val l1Already = hzL1RejectedMask(l1Tile)
+      val l2Already = hzL2RejectedMask(l2Tile)
+      when(reject) {
+        w4HzReject(k) := true.B
+        wide4HzSkips := wide4HzSkips + 1.U
+        zHzFragsSkipped := zHzFragsSkipped + 1.U
+        when(!baseAlready) {
+          zHzTilesRejected := zHzTilesRejected + 1.U
+          hzRejectedMask := hzRejectedMask |
+            (1.U(HzTileCapacity.W) << baseTile)
+        }
+        when(hit2 && !l2Already) {
+          zHzL2TilesRejected := zHzL2TilesRejected + 1.U
+          hzL2RejectedMask := hzL2RejectedMask |
+            (1.U(HzL2Capacity.W) << l2Tile)
+        }
+        when(hit1 && !l1Already) {
+          zHzL1TilesRejected := zHzL1TilesRejected + 1.U
+          hzL1RejectedMask := hzL1RejectedMask |
+            (1.U(HzL1Capacity.W) << l1Tile)
+        }
+      }
+      val after = w4HzIdx + 1.U
+      val nextActive = VecInit((0 until 4).map { j =>
+        (j.U(3.W) >= after) && (j.U(3.W) < wide4Lanes) && !w4ZeroCov(j)
+      })
+      when(nextActive.asUInt.orR) {
+        val next = PriorityEncoder(nextActive.asUInt)
+        val nx = w4X(next)
+        val ny = w4Y(next)
+        val nbx = nx >> 3
+        val nby = ny >> 3
+        val nlx = nbx >> 1
+        val nly = nby >> 1
+        val nmx = nlx >> 1
+        val nmy = nly >> 1
+        val nBase = nby * hzTilesX.pad(32) + nbx
+        val nL1 = nly * hzTiles1X.pad(32) + nlx
+        val nL2 = nmy * hzTiles2X.pad(32) + nmx
+        hzReadAddr := nBase(7, 0)
+        hz1ReadAddr := nL1(5, 0)
+        hz2ReadAddr := nL2(3, 0)
+        w4HzIdx := next
+        state := sW4HzWait
+      }.otherwise {
+        state := sW4Load
+      }
+    }
+
+    is(sW4Load) {
+      val take = VecInit((0 until 8).map { i =>
+        val need = if (i < 4) w4DepthLoadNeed(i)
+                   else w4StencilLoadNeed(i - 4)
+        (i.U(4.W) >= w4LoadStep) && need
+      })
+      when(take.asUInt.orR) {
+        val pick = PriorityEncoder(take.asUInt)
+        io.mem.req.valid := true.B
+        io.mem.req.bits.addr := Mux(pick < 4.U,
+          w4DepthLine(pick(1, 0)),
+          w4StencilLine((pick - 4.U)(1, 0)))
+        when(io.mem.req.ready) {
+          w4LoadStep := pick.pad(4)
+          state := sW4LoadWait
+        }
+      }.otherwise {
+        state := sW4Test
+      }
+    }
+
+    is(sW4LoadWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        when(w4LoadStep < 4.U) {
+          w4DepthData(w4LoadStep(1, 0)) := io.mem.resp.bits.data
+        }.otherwise {
+          w4StencilData((w4LoadStep - 4.U)(1, 0)) := io.mem.resp.bits.data
+        }
+        val remaining = VecInit((0 until 8).map { i =>
+          val need = if (i < 4) w4DepthLoadNeed(i)
+                     else w4StencilLoadNeed(i - 4)
+          (i.U(4.W) > w4LoadStep) && need
+        })
+        w4LoadStep := w4LoadStep + 1.U
+        state := Mux(remaining.asUInt.orR, sW4Load, sW4Test)
+      }
+    }
+
+    is(sW4Test) {
+      val lanePass = Wire(Vec(4, Bool()))
+      for (k <- 0 until 4) {
+        val active = (k.U(3.W) < wide4Lanes) &&
+          !w4ZeroCov(k) && !w4HzReject(k)
+        val cov = w4SideWord(k.U(3.W), 0)(7, 0) &
+          sampleMask & fullCoverageMask
+        val dLine = (0 to k).foldLeft(w4DepthData(k)) { (acc, j) =>
+          Mux(w4DepthLoadNeed(j) &&
+              (w4DepthLine(k.U(3.W)) === w4DepthLine(j.U(3.W))),
+              w4DepthData(j), acc)
+        }
+        val sLine = (0 to k).foldLeft(w4StencilData(k)) { (acc, j) =>
+          Mux(w4StencilLoadNeed(j) &&
+              (w4StencilLine(k.U(3.W)) === w4StencilLine(j.U(3.W))),
+              w4StencilData(j), acc)
+        }
+        val sampleOk = (0 until 4).map { s =>
+          val covered = cov(s) && active
+          val dW = readWord(dLine, w4DepthWordIdx(k.U(3.W)) + s.U)
+          val dstD = Mux(depthFormat === 2.U, dW, dW(23, 0).pad(32))
+          val sVal = Mux(depthFormat === 2.U,
+            readByte(sLine, w4StencilByteIdx(k.U(3.W)) + s.U),
+            dW(31, 24))
+          val stOk = Mux(stencilEnable, stencilPass(sVal), true.B)
+          val srcD = finalDepth(w4SideWord(k.U(3.W), s + 1))
+          val depOk = Mux(depthEnable,
+            depthPass(srcD, dstD) && depthBoundsPass(srcD), true.B)
+          covered && stOk && depOk
+        }
+        lanePass(k) := active && sampleOk.reduce(_ || _)
+        w4Pass(k) := active && sampleOk.reduce(_ || _)
+      }
+      val passCount = (0 until 4).map(k =>
+        Mux(lanePass(k), 1.U(32.W), 0.U(32.W))).reduce(_ + _)
+      val samePixelAny = (for (i <- 0 until 4; j <- i + 1 until 4)
+        yield (i.U(3.W) < wide4Lanes) && (j.U(3.W) < wide4Lanes) &&
+          (w4Pixel(i.U(3.W)) === w4Pixel(j.U(3.W))))
+        .reduceOption(_ || _).getOrElse(false.B)
+      val depthActive = (0 until 4).map(k =>
+        (k.U(3.W) < wide4Lanes) && !w4ZeroCov(k) && !w4HzReject(k) &&
+          w4NeedDepthLine)
+      val sameDepthAny = w4NeedDepthLine &&
+        (for (i <- 0 until 4; j <- i + 1 until 4)
+          yield depthActive(i) && depthActive(j) &&
+            (w4DepthLine(i.U(3.W)) === w4DepthLine(j.U(3.W))))
+          .reduceOption(_ || _).getOrElse(false.B)
+      val stencilActive = (0 until 4).map(k =>
+        (k.U(3.W) < wide4Lanes) && !w4ZeroCov(k) && !w4HzReject(k) &&
+          w4NeedSepStencil)
+      val sameStencilAny = w4NeedSepStencil &&
+        (for (i <- 0 until 4; j <- i + 1 until 4)
+          yield stencilActive(i) && stencilActive(j) &&
+            (w4StencilLine(i.U(3.W)) === w4StencilLine(j.U(3.W))))
+          .reduceOption(_ || _).getOrElse(false.B)
+      val hazardGroup = samePixelAny || sameDepthAny || sameStencilAny
+      wide4Groups := wide4Groups + 1.U
+      wide4FastFrags := wide4FastFrags + wide4Lanes.pad(32)
+      wide4PassedFrags := wide4PassedFrags + passCount
+      wide4RejectedFrags := wide4RejectedFrags +
+        (wide4Lanes.pad(32) - passCount)
+      when(hazardGroup) { wide4HazardGroups := wide4HazardGroups + 1.U }
+      when(samePixelAny) { wide4Collisions := wide4Collisions + 1.U }
+      w4OutIdx := 0.U
+      w4OutSide := false.B
+      state := sW4Compact
+    }
+
+    is(sW4Compact) {
+      when(w4OutSide) {
+        io.mem.req.valid := true.B
+        io.mem.req.bits.write := true.B
+        io.mem.req.bits.addr := fragBase +
+          (passed << 7).pad(c.addrBits) + 64.U
+        io.mem.req.bits.data := w4SideLine(w4OutIdx(1, 0))
+        io.mem.req.bits.strb := Fill(64, 1.U)
+        when(io.mem.req.ready) { state := sW4CompactWait }
+      }.otherwise {
+        val remaining = VecInit((0 until 4).map(k =>
+          (k.U(3.W) >= w4OutIdx) && (k.U(3.W) < wide4Lanes) &&
+            w4Pass(k)))
+        when(!remaining.asUInt.orR) {
+          state := sW4Advance
+        }.otherwise {
+          val pick = PriorityEncoder(remaining.asUInt)
+          io.mem.req.valid := true.B
+          io.mem.req.bits.write := true.B
+          io.mem.req.bits.addr := fragBase +
+            (passed << 7).pad(c.addrBits)
+          io.mem.req.bits.data := w4FragLine(pick(1, 0))
+          io.mem.req.bits.strb := Fill(64, 1.U)
+          when(io.mem.req.ready) {
+            w4OutIdx := pick.pad(3)
+            state := sW4CompactWait
+          }
+        }
+      }
+    }
+
+    is(sW4CompactWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        when(!w4OutSide) {
+          w4OutSide := true.B
+          state := sW4Compact
+        }.otherwise {
+          passed := passed + 1.U
+          w4OutIdx := w4OutIdx + 1.U
+          w4OutSide := false.B
+          val nextOut = w4OutIdx + 1.U
+          val more = VecInit((0 until 4).map(k =>
+            (k.U(3.W) >= nextOut) && (k.U(3.W) < wide4Lanes) &&
+              w4Pass(k)))
+          state := Mux(more.asUInt.orR, sW4Compact, sW4Advance)
+        }
+      }
+    }
+
+    is(sW4Advance) {
+      val nextIdx = idx + wide4Lanes.pad(32)
+      when(nextIdx === fragCount) {
+        state := sWFragEnd
+      }.elsewhen(nextIdx + wide4Lanes.pad(32) <= fragCount) {
+        idx := nextIdx
+        w4RecIdx := 0.U
+        w4Side := false.B
+        w4LoadStep := 0.U
+        w4HzIdx := 0.U
+        w4OutIdx := 0.U
+        w4OutSide := false.B
+        for (k <- 0 until 4) {
+          w4ZeroCov(k) := false.B
+          w4HzReject(k) := false.B
+          w4Pass(k) := false.B
+        }
+        state := sW4FragReq
+      }.otherwise {
+        // 1..3 trailing records run through the exact serial path.
+        idx := nextIdx
+        state := sFragReq
+      }
+    }
+
     is(sWFragEnd) {
       when(earlyZ && countOut =/= 0.U) {
         state := sEzCountWr
@@ -3986,6 +4496,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       }
       when(wide3Selected) {
         wide3FastJobs := Mux(wide3Groups =/= 0.U, 1.U, 0.U)
+      }
+      when(wide4Selected) {
+        wide4FastJobs := Mux(wide4Groups =/= 0.U, 1.U, 0.U)
       }
       when(earlyZ) {
         zShaded := passed

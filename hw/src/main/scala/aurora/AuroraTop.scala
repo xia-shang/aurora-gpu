@@ -697,6 +697,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropWideMode = RegInit(0.U(2.W))
   val ropWideGroup = RegInit(0.U(2.W))
   val ropWide3Mode = RegInit(0.U(2.W))
+  val ropWide4Mode = RegInit(0.U(2.W))
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -1775,6 +1776,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_WIDE3_FALLBACK_FRAGS.U(16.W) -> rop.io.wide3FallbackFrags,
       HostRegs.ROP_WIDE3_HAZARD_GROUPS.U(16.W) -> rop.io.wide3HazardGroups,
       HostRegs.ROP_WIDE3_COLLISIONS.U(16.W) -> rop.io.wide3Collisions,
+      // G6.5j.4a wide 4x MSAA early-Z/Hi-Z grouping window (0x2720..0x274c).
+      HostRegs.ROP_WIDE4_CFG.U(16.W) ->
+        Cat(0.U(16.W), 4.U(8.W), 1.U(4.W),
+            Mux(c.ropWide.B, 4.U(3.W), 1.U(3.W)), c.ropWide.B.asUInt),
+      HostRegs.ROP_WIDE4_CTL.U(16.W) -> Cat(0.U(30.W), ropWide4Mode),
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -2146,7 +2152,32 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         a2fGlobalEn, a2fSelEn),
       HostRegs.A2F_VERSION.U(16.W) -> HostRegs.A2F_VERSION_VALUE.U(32.W),
       HostRegs.A2F_RESERVED.U(16.W) -> 0.U(32.W)
-    )
+    ) ++ (if (c.ropWide) Seq(
+      HostRegs.ROP_WIDE4_JOBS.U(16.W) -> rop.io.wide4Jobs.get,
+      HostRegs.ROP_WIDE4_FAST_JOBS.U(16.W) -> rop.io.wide4FastJobs.get,
+      HostRegs.ROP_WIDE4_GROUPS.U(16.W) -> rop.io.wide4Groups.get,
+      HostRegs.ROP_WIDE4_FAST_FRAGS.U(16.W) -> rop.io.wide4FastFrags.get,
+      HostRegs.ROP_WIDE4_PASSED_FRAGS.U(16.W) -> rop.io.wide4PassedFrags.get,
+      HostRegs.ROP_WIDE4_REJECTED_FRAGS.U(16.W) ->
+        rop.io.wide4RejectedFrags.get,
+      HostRegs.ROP_WIDE4_FALLBACK_FRAGS.U(16.W) ->
+        rop.io.wide4FallbackFrags.get,
+      HostRegs.ROP_WIDE4_HAZARD_GROUPS.U(16.W) ->
+        rop.io.wide4HazardGroups.get,
+      HostRegs.ROP_WIDE4_COLLISIONS.U(16.W) -> rop.io.wide4Collisions.get,
+      HostRegs.ROP_WIDE4_HIZ_SKIPS.U(16.W) -> rop.io.wide4HzSkips.get
+    ) else Seq(
+      HostRegs.ROP_WIDE4_JOBS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_WIDE4_FAST_JOBS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_WIDE4_GROUPS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_WIDE4_FAST_FRAGS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_WIDE4_PASSED_FRAGS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_WIDE4_REJECTED_FRAGS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_WIDE4_FALLBACK_FRAGS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_WIDE4_HAZARD_GROUPS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_WIDE4_COLLISIONS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_WIDE4_HIZ_SKIPS.U(16.W) -> 0.U(32.W)
+    ))
   )
     rdata
   }
@@ -2381,6 +2412,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.ROP_WIDE3_CTL.U(16.W)) {
         ropWide3Mode := io.host.wdata(1, 0)
+      }
+      is(HostRegs.ROP_WIDE4_CTL.U(16.W)) {
+        ropWide4Mode := io.host.wdata(1, 0)
       }
       is(HostRegs.ROP_RESOLVE_BASE.U(16.W)) { ropResolveBase := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_BASE1.U(16.W)) { ropResolveBase1 := io.host.wdata }
@@ -3099,6 +3133,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.wideMode := Mux(cpEnableSrc, 0.U, ropWideMode)
   rop.io.cfg.wideGroup := Mux(cpEnableSrc, 0.U, ropWideGroup)
   rop.io.cfg.wide3Mode := Mux(cpEnableSrc, 0.U, ropWide3Mode)
+  if (c.ropWide) {
+    rop.io.cfg.wide4Mode := Mux(cpEnableSrc, 0.U, ropWide4Mode)
+  }
   rop.io.cfg.resolveBase :=
     Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropResolveBase))
   rop.io.cfg.resolveBase1 :=

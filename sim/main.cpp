@@ -173,6 +173,20 @@ static constexpr uint16_t REG_ROP_WIDE3_FALLBACK_FRAGS = 0x267c;
 static constexpr uint16_t REG_ROP_WIDE3_HAZARD_GROUPS = 0x2680;
 static constexpr uint16_t REG_ROP_WIDE3_COLLISIONS = 0x2684;
 static constexpr uint16_t REG_ROP_WIDE3_END = 0x2688;
+static constexpr uint16_t REG_ROP_WIDE4_BASE = 0x2720;
+static constexpr uint16_t REG_ROP_WIDE4_CFG = 0x2720;
+static constexpr uint16_t REG_ROP_WIDE4_CTL = 0x2724;
+static constexpr uint16_t REG_ROP_WIDE4_JOBS = 0x2728;
+static constexpr uint16_t REG_ROP_WIDE4_FAST_JOBS = 0x272c;
+static constexpr uint16_t REG_ROP_WIDE4_GROUPS = 0x2730;
+static constexpr uint16_t REG_ROP_WIDE4_FAST_FRAGS = 0x2734;
+static constexpr uint16_t REG_ROP_WIDE4_PASSED_FRAGS = 0x2738;
+static constexpr uint16_t REG_ROP_WIDE4_REJECTED_FRAGS = 0x273c;
+static constexpr uint16_t REG_ROP_WIDE4_FALLBACK_FRAGS = 0x2740;
+static constexpr uint16_t REG_ROP_WIDE4_HAZARD_GROUPS = 0x2744;
+static constexpr uint16_t REG_ROP_WIDE4_COLLISIONS = 0x2748;
+static constexpr uint16_t REG_ROP_WIDE4_HIZ_SKIPS = 0x274c;
+static constexpr uint16_t REG_ROP_WIDE4_END = 0x2750;
 static constexpr uint16_t REG_ROP_EARLY_Z = 0x14e0;
 static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x14e4;
 static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
@@ -5345,6 +5359,9 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_WIDE2_CTL, (uint32_t)num(65, 0) & 3u);
       // G6.5j.3 optional token 66: wide early-Z group mode (0 off, 1 pair, 2 quad).
       host_write(REG_ROP_WIDE3_CTL, (uint32_t)num(66, 0) & 3u);
+      // G6.5j.4a optional token 67: wide 4x MSAA early-Z/Hi-Z group mode
+      // (0 off/serial fallback, 1 pair, 2 quad, 3 reserved -> fault 3).
+      host_write(REG_ROP_WIDE4_CTL, (uint32_t)num(67, 0) & 3u);
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {

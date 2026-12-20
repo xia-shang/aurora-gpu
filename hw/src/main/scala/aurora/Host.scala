@@ -725,6 +725,29 @@ object HostRegs {
   val ROP_WIDE3_HAZARD_GROUPS = 0x2680 // RO groups sharing a line/pixel
   val ROP_WIDE3_COLLISIONS = 0x2684 // RO groups with a same-pixel lane pair
   val ROP_WIDE3_END = 0x2688
+  // G6.5j.4a opt-in wide 4x MSAA early-Z/Hi-Z grouping window in the reserved
+  // free range 0x2720..0x277f (disjoint from A2H_MV_END 0x2720 and G74_BASE
+  // 0x2780). `ROP_WIDE4_CFG` is RO geometry/capability; `ROP_WIDE4_CTL`
+  // bits[1:0] select 0 serial fallback, 1 2-lane pair, 2 4-lane quad, 3
+  // reserved (fault 3 while wideMode 1 is selected). Counters are per-job,
+  // reset at each ROP start, and read zero on a default build. Eligible jobs
+  // are in-bounds 4x MSAA early-Z jobs (optional Hi-Z); clear/resolve/MRT and
+  // tails keep exact serial execution with fallback fragment evidence.
+  val ROP_WIDE4_BASE = 0x2720
+  val ROP_WIDE4_CFG = 0x2720        // RO bit0 supported, [3:1] lanes=4|1,
+                                   //    [7:4] ver=1, [15:8] max frags/group=4
+  val ROP_WIDE4_CTL = 0x2724       // RW [1:0] 4x MSAA early-Z group mode
+  val ROP_WIDE4_JOBS = 0x2728      // RO jobs ran with wide4 selected
+  val ROP_WIDE4_FAST_JOBS = 0x272c // RO jobs completing >=1 wide4 group
+  val ROP_WIDE4_GROUPS = 0x2730    // RO 2/4-lane 4x MSAA early-Z groups
+  val ROP_WIDE4_FAST_FRAGS = 0x2734 // RO fragments processed in wide4 groups
+  val ROP_WIDE4_PASSED_FRAGS = 0x2738 // RO fragments surviving in wide groups
+  val ROP_WIDE4_REJECTED_FRAGS = 0x273c // RO fragments rejected in wide groups
+  val ROP_WIDE4_FALLBACK_FRAGS = 0x2740 // RO fragments completed on serial path
+  val ROP_WIDE4_HAZARD_GROUPS = 0x2744 // RO groups sharing a line/pixel
+  val ROP_WIDE4_COLLISIONS = 0x2748 // RO groups with a same-pixel lane pair
+  val ROP_WIDE4_HIZ_SKIPS = 0x274c // RO wide-group fragments skipped by Hi-Z
+  val ROP_WIDE4_END = 0x2750
   // G3.2/G3.1b opt-in banked vector RF / operand-collector evidence and
   // control window (0x20a0..0x20d4), in the free tail between the sector-fill
   // window and the COPY/FILL window. `RF_CFG` reports configured banks /

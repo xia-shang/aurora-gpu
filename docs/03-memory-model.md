@@ -1450,9 +1450,9 @@ transitions only issue a host memory fence and update tracked image layouts.
 No new MMIO window, register or counter is allocated for either slice; the free
 tail `0x22d0..0x22ff` remains unused and none of the active windows
 (`TS_MMU 0x1d80..0x1def`, `ROP_WIDE 0x1ed8..0x1efc`, `ROP_WIDE2 0x20e0..0x20fc`,
-`ROP_WIDE3 0x2660..0x2684`, `RF 0x20a0..0x20d4`,
+`ROP_WIDE3 0x2660..0x2684`, `ROP_WIDE4 0x2720..0x274c`, `RF 0x20a0..0x20d4`,
 `MEMCTL 0x19b0..0x19ff`, `DMA 0x2200..0x22cf`, `DMAQ 0x27e0..0x283f`,
-peer reservations `0x20e0..0x21ff`, free reservation `0x2720..0x277f`) is touched. Unsupported
+peer reservations `0x20e0..0x21ff`, free reservation `0x2750..0x277f`) is touched. Unsupported
 dependency/attachment forms, >4 subpasses, MSAA/non-RGBA8 input attachments
 and dynamic-rendering secondary execution remain loudly rejected.
 
@@ -1638,6 +1638,33 @@ evidence, all reset at `ROP_START` and zero for mode 0; the existing
 checked-in cycle contracts stay exact; the opt-in build keeps the same
 `AURORA_ROP_WIDE=1` profile and separate directories. Evidence is in
 `docs/06-verification.md` §9 and `docs/perf.md` §3.19.
+
+The G6.5j.4a continuation adds `ROP_WIDE4_CTL` (`0x2724`) under
+`ROP_WIDE_CTL` mode 1: bits `[1:0]` select `0` serial fallback (default), `1`
+2-lane pair, `2` 4-lane quad, and `3` reserved faults 3 before touching memory
+(ignored when wide mode is 0). Eligibility is bounded to in-bounds 4× MSAA
+early-Z fragment jobs (optional conservative Hi-Z) with single target and no
+clear/resolve/query; two or four consecutive 128-byte records (line 0 plus
+side line) are loaded into lane registers, whole-group bounds precheck falls
+back to the serial path at the same stream index before any write, and group
+lane order preserves the exact serial fault/compaction ordering. With Hi-Z
+enabled, each active lane performs the identical per-sample tile rejection
+against the current tile masks, updating the same skip/tile-rejected counters
+as serial before any depth read. Each unique depth line and optional separate
+D32 stencil line is read once per group for active lanes, all lanes' per-sample
+depth/stencil/bounds/bias tests evaluate together, and survivors compact both
+64-byte lines in exact stream order at `fragBase`. Clear, resolve, MRT, 8×,
+non-early-Z jobs, out-of-range groups and 1–3 trailing records stay on the
+exact serial path. The disjoint 12-register `ROP_WIDE4_*` window at
+`0x2720..0x274c` (inside the assigned `0x2720..0x277f` reservation) exposes
+CFG/CTL plus per-job jobs/fast-jobs/groups/fast-fragments/passed-fragments/
+rejected-fragments/fallback/hazard-groups/collisions/Hi-Z-skips so
+passed+rejected equals the wide-group fragment count; all counters reset at
+`ROP_START` and read zero for mode 0 or a default build. The default build
+omits the `wide4Mode` input and ten evidence outputs from the ROP block port
+list, preserving the checked-in default ABI, cycles and pixels exactly. The
+existing `ROP_WIDE_*`/`ROP_WIDE2_*`/`ROP_WIDE3_*` windows are unchanged.
+Evidence is in `docs/06-verification.md` §9 and `docs/perf.md` §3.19.
 
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.
