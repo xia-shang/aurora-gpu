@@ -1592,6 +1592,17 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A2g directed simulator script: bounded multi-entry event queue FIFO
+  # order/high-water/full rejection/backpressure, completion IRQ threshold/
+  # timer coalescing and W1C/mask/clear, queue abort/wipe/disable/reset,
+  # opt-in warm-reset config persistence, and legacy A2d fallback.
+  add_test(NAME a2g_evq_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_a2g_evq_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(a2g_evq_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # Feed the compiler's AISA words to the reference assembler's static
   # divergence checker (BSSY target/nesting/PBREAK/depth), and pin the loud
   # rejection of a conditional-guard loop preheader.

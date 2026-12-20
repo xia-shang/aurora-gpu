@@ -203,12 +203,18 @@ IOMMU, so they are device memory traffic subject to the same L2/write-back and
 fence/flush rules as firmware aperture stores; the host sees committed records
 through the coherent host memory path and the separate IRQ/status evidence.
 There is no new cache-coherence protocol or separate DMA master: the MCU core
-has aperture priority over the single-event hardware writer, 64-byte entries
-are written as 32-bit strobed dwords with zero padding, and an aborted in-flight
-event can leave partial bytes in device memory while its tail/count/sequence
-and IRQ evidence stay uncommitted. Legacy A2d firmware-written records remain
-the default when the HWCQ window is not enabled; see
-[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1g/§4.15.
+has aperture priority over the hardware writer, 64-byte entries are written as
+32-bit strobed dwords with zero padding, and an aborted in-flight event or
+discarded queued event can leave partial bytes in device memory while its
+tail/count/sequence and IRQ evidence stay uncommitted. A2g extends the same
+engine with a bounded 8-entry pending-event FIFO (strict in-order drain, each
+record committing atomically after its final dword), precise full-rejection
+fault/status and firmware backpressure, opt-in completion-IRQ coalescing by
+threshold or deterministic cycle timer (fault IRQ stays immediate), and opt-in
+warm-MCU-reset persistence of HWCQ/EVQ configuration; the disjoint `EVQ_*`
+window at `0x1a80..0x1aff` exposes the queue/coalescing evidence. Legacy A2d
+firmware-written records remain the default when the HWCQ window is not
+enabled; see [`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1g/§3.1h/§4.15/§4.16.
 
 The MSHR table has `AuroraConfig.l2MshrEntries` entries (default 4, max 8). A
 request that misses a line already covered by an entry attaches to it instead

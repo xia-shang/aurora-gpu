@@ -176,6 +176,14 @@ class TestHostMmioWindows(unittest.TestCase):
             "HWCQ_IRQ_STATUS", "HWCQ_IRQ_MASK", "HWCQ_IRQ_CLEAR",
             "HWCQ_WRITES", "HWCQ_LAST_CYCLES", "HWCQ_COMMITS",
             "HWCQ_CFG_COUNT", "HWCQ_ABORTS", "HWCQ_END",
+            "EVQ_BASE", "EVQ_CTL", "EVQ_THRESHOLD", "EVQ_TIMER",
+            "EVQ_PERSIST_CTL", "EVQ_STATUS", "EVQ_QUEUE_COUNT",
+            "EVQ_QUEUE_DEPTH", "EVQ_ENQUEUED", "EVQ_DISCARDED",
+            "EVQ_FULL_REJECTS", "EVQ_HIGH_WATER", "EVQ_IRQ_PENDING",
+            "EVQ_IRQ_EVENTS", "EVQ_IRQ_RAISED", "EVQ_IRQ_THRESHOLD_HITS",
+            "EVQ_IRQ_TIMER_HITS", "EVQ_IRQ_LAST_CYCLES", "EVQ_IRQ_CLEAR",
+            "EVQ_EV_W1", "EVQ_EV_HEAD", "EVQ_EV_PAYLOAD", "EVQ_EV_FENCE_LO",
+            "EVQ_EV_FENCE_HI", "EVQ_EV_SUBMIT", "EVQ_EV_RESULT", "EVQ_END",
             "L2_POLICY_BASE", "L2_POLICY_CTL", "L2_POLICY_STATUS",
             "L2_POLICY_FAULTS", "L2_POLICY_LAST", "L2_POLICY_BYPASS_FILLS",
             "L2_POLICY_EVICT_FIRST", "L2_POLICY_END",
@@ -461,6 +469,36 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["HWCQ_IRQ_STATUS"], 0x1a50)
         self.assertEqual(self.regs["HWCQ_ABORTS"], 0x1a6c)
         self.assertEqual(self.regs["HWCQ_END"], 0x1a80)
+        # A2g bounded multi-entry event queue + completion IRQ coalescing
+        # window (0x1a80..0x1aff) sits directly after HWCQ and before the
+        # extended L2 window, disjoint from every other block.
+        evq = set(self.window("EVQ_BASE", "EVQ_END"))
+        self.assertEqual(len(evq), 0x80)  # 32 32-bit registers
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm),
+                            ("CP packet", cp_pkt),
+                            ("MCU scheduler", mcu_sched),
+                            ("L2 pipe", l2_pipe), ("launch3d", launch3d),
+                            ("CP engine", cp_eng), ("kernel ring", kcmd),
+                            ("A2b", a2b), ("A2c", a2c),
+                            ("shared MMU", sh_mmu), ("A2d", a2d),
+                            ("extended L2 slices", slice_ex),
+                            ("L2 QoS", qos), ("hardware CQ", hwcq)):
+            self.assertFalse(evq & block,
+                             f"event-queue window overlaps {name}")
+        self.assertFalse(evq & depth_state,
+                         "event-queue window overlaps depth state")
+        self.assertEqual(self.regs["HWCQ_END"], self.regs["EVQ_BASE"])
+        self.assertTrue(all(0x1a80 <= a < 0x1b00 for a in evq))
+        self.assertEqual(self.regs["EVQ_BASE"], 0x1a80)
+        self.assertEqual(self.regs["EVQ_CTL"], 0x1a80)
+        self.assertEqual(self.regs["EVQ_STATUS"], 0x1a90)
+        self.assertEqual(self.regs["EVQ_IRQ_CLEAR"], 0x1ac4)
+        self.assertEqual(self.regs["EVQ_EV_SUBMIT"], 0x1adc)
+        self.assertEqual(self.regs["EVQ_EV_RESULT"], 0x1ae0)
+        self.assertEqual(self.regs["EVQ_END"], 0x1b00)
         # A5b/A5c bounded COPY/FILL evidence window (0x1e00..0x1e73) sits after
         # L2 QoS (0x1d28) and before the assembler window at 0x2000.
         copy_win = set(self.window("COPY_BASE", "COPY_END"))
@@ -476,7 +514,8 @@ class TestHostMmioWindows(unittest.TestCase):
                             ("A2b", a2b), ("A2c", a2c),
                             ("shared MMU", sh_mmu), ("A2d", a2d),
                             ("extended L2 slices", slice_ex),
-                            ("L2 QoS", qos), ("hardware CQ", hwcq)):
+                            ("L2 QoS", qos), ("hardware CQ", hwcq),
+                            ("event queue", evq)):
             self.assertFalse(copy_win & block,
                              f"COPY/FILL window overlaps {name}")
         self.assertFalse(copy_win & depth_state,
@@ -530,7 +569,7 @@ class TestHostMmioWindows(unittest.TestCase):
                             ("shared MMU", sh_mmu), ("A2d", a2d),
                             ("extended L2 slices", slice_ex),
                             ("L2 QoS", qos), ("hardware CQ", hwcq),
-                            ("COPY/FILL", copy_win)):
+                            ("event queue", evq), ("COPY/FILL", copy_win)):
             self.assertFalse((l2_policy | l2_scrub) & block,
                              f"G4.2f L2 window overlaps {name}")
         self.assertFalse((l2_policy | l2_scrub) & depth_state,
@@ -547,7 +586,8 @@ class TestHostMmioWindows(unittest.TestCase):
                             ("shared MMU", sh_mmu), ("A2d", a2d),
                             ("extended L2 slices", slice_ex),
                             ("L2 QoS", qos), ("hardware CQ", hwcq),
-                            ("COPY/FILL", copy_win), ("L2 policy", l2_policy),
+                            ("event queue", evq), ("COPY/FILL", copy_win),
+                            ("L2 policy", l2_policy),
                             ("L2 scrub", l2_scrub)):
             self.assertFalse(gfx_vm & block,
                              f"graphics VM window overlaps {name}")
@@ -910,6 +950,33 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_HWCQ_CFG_COUNT": "HWCQ_CFG_COUNT",
             "REG_HWCQ_ABORTS": "HWCQ_ABORTS",
             "REG_HWCQ_END": "HWCQ_END",
+            "REG_EVQ_BASE": "EVQ_BASE",
+            "REG_EVQ_CTL": "EVQ_CTL",
+            "REG_EVQ_THRESHOLD": "EVQ_THRESHOLD",
+            "REG_EVQ_TIMER": "EVQ_TIMER",
+            "REG_EVQ_PERSIST_CTL": "EVQ_PERSIST_CTL",
+            "REG_EVQ_STATUS": "EVQ_STATUS",
+            "REG_EVQ_QUEUE_COUNT": "EVQ_QUEUE_COUNT",
+            "REG_EVQ_QUEUE_DEPTH": "EVQ_QUEUE_DEPTH",
+            "REG_EVQ_ENQUEUED": "EVQ_ENQUEUED",
+            "REG_EVQ_DISCARDED": "EVQ_DISCARDED",
+            "REG_EVQ_FULL_REJECTS": "EVQ_FULL_REJECTS",
+            "REG_EVQ_HIGH_WATER": "EVQ_HIGH_WATER",
+            "REG_EVQ_IRQ_PENDING": "EVQ_IRQ_PENDING",
+            "REG_EVQ_IRQ_EVENTS": "EVQ_IRQ_EVENTS",
+            "REG_EVQ_IRQ_RAISED": "EVQ_IRQ_RAISED",
+            "REG_EVQ_IRQ_THRESHOLD_HITS": "EVQ_IRQ_THRESHOLD_HITS",
+            "REG_EVQ_IRQ_TIMER_HITS": "EVQ_IRQ_TIMER_HITS",
+            "REG_EVQ_IRQ_LAST_CYCLES": "EVQ_IRQ_LAST_CYCLES",
+            "REG_EVQ_IRQ_CLEAR": "EVQ_IRQ_CLEAR",
+            "REG_EVQ_EV_W1": "EVQ_EV_W1",
+            "REG_EVQ_EV_HEAD": "EVQ_EV_HEAD",
+            "REG_EVQ_EV_PAYLOAD": "EVQ_EV_PAYLOAD",
+            "REG_EVQ_EV_FENCE_LO": "EVQ_EV_FENCE_LO",
+            "REG_EVQ_EV_FENCE_HI": "EVQ_EV_FENCE_HI",
+            "REG_EVQ_EV_SUBMIT": "EVQ_EV_SUBMIT",
+            "REG_EVQ_EV_RESULT": "EVQ_EV_RESULT",
+            "REG_EVQ_END": "EVQ_END",
             "REG_L2_POLICY_BASE": "L2_POLICY_BASE",
             "REG_L2_POLICY_CTL": "L2_POLICY_CTL",
             "REG_L2_POLICY_STATUS": "L2_POLICY_STATUS",

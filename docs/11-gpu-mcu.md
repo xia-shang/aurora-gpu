@@ -53,7 +53,14 @@ raising completion/fault IRQ status plus the top-level host IRQ line. Firmware
 submits scheduler completion/fault/preempt/reset events through a small MCU
 mirror/event block at CPU addresses `0x5000..0x50ff` only when the hardware
 engine is enabled; the legacy A2d firmware-written path remains the default
-when the new window is not enabled. The firmware is
+when the new window is not enabled. **A2g** extends the engine with a bounded
+8-entry pending-event FIFO (one active DMA record plus up to eight staged
+events), precise full/rejection evidence and firmware backpressure, and
+opt-in completion-IRQ coalescing by threshold or deterministic cycle timer;
+its disjoint `EVQ_*` host window at `0x1a80..0x1aff` exposes queue/coalescing
+status and counters, host-directed staging through the same validation/queue
+path, and opt-in warm-reset persistence of HWCQ/EVQ configuration (default
+remains reset-clears). The firmware is
 built with the PicoRV32 compact instruction extension
 (`COMPRESSED_ISA=1`, `-march=rv32ic`) and linker relaxation so the full
 SHA-256/A2c/A2d/A2e control plane fits the 16 KiB SRAM image; this is a
@@ -88,10 +95,13 @@ buffers and protected user doorbells. A2d persists bounded queue/scheduler
 state in MCU-surviving model registers (works across MCU reset/reload, not
 chip power loss). A2e moves completion record construction and aperture writes
 out of firmware into one hardware DMA engine with interrupt/status evidence,
-but the queue itself is a single 32/64-byte-stride record ring written one
-event at a time through the existing MCU aperture/device-IOMMU master; it is
-not a full scatter/gather DMA engine, a multi-writer fabric master, or a
-general host/page-table translated DMA channel. It is defined in
+but the queue itself is a single 32/64-byte-stride record ring written through
+the existing MCU aperture/device-IOMMU master. A2g adds a bounded 8-entry
+pending-event FIFO and completion-IRQ coalescing on that same single DMA
+channel, with firmware backpressure and opt-in warm-reset configuration
+persistence; it is still not a full scatter/gather DMA engine, a multi-writer
+fabric master, or a general host/page-table translated DMA channel. It is
+defined in
 [`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware)
 and [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) A2; its
 full-system evidence is V1/V2 in
@@ -380,13 +390,13 @@ path unchanged.
 | `0x1a18`/`0x1a1c` | `HWCQ_BASE_LO`/`_HI` | RO | active ring base low/high |
 | `0x1a20` | `HWCQ_SIZE` | RO | active ring size bytes |
 | `0x1a24` | `HWCQ_ENTRY_SIZE` | RO | active record stride bytes |
-| `0x1a28` | `HWCQ_STATUS` | RO | bit0 configured, bit1 enabled (configured && CTL.enable && !fault latched), bit2 DMA busy, bit3 fault latched, bit4 event done (last submit completed/rejected), bit5 any IRQ pending, bit7 masked IRQ line asserted (`io.irq` contribution) |
+| `0x1a28` | `HWCQ_STATUS` | RO | bit0 configured, bit1 enabled (configured && CTL.enable && !fault latched), bit2 engine busy (active DMA or queued events), bit3 fault latched, bit4 event done (all accepted submits drained/rejected, or an abort with pending work), bit5 any IRQ pending, bit6 pending FIFO full (8 staged events), bit7 masked IRQ line asserted (`io.irq` contribution) |
 | `0x1a2c` | `HWCQ_TAIL` | RO | next record write offset `(tail+entry)&(size-1)` |
 | `0x1a30` | `HWCQ_COUNT` | RO | records committed since last valid apply/wipe |
 | `0x1a34` | `HWCQ_SEQ` | RO | next record sequence number |
 | `0x1a38` | `HWCQ_LAST_RECORD` | RO | packed `w1` of the last committed record |
 | `0x1a3c` | `HWCQ_FAULTS` | RO | cumulative config/event/DMA faults (preserved across valid apply/wipe/reset; cleared by MCU reset) |
-| `0x1a40` | `HWCQ_LAST_FAULT` | RO | `[7:0]` code (`1` addr/base, `2` size, `3` entry, `4` event while not ready, `5` event while busy, `6` invalid event fields, `8` DMA/IOMMU fault), `[15:8]` source (`0` host config, `1` firmware event, `2` DMA), `[23:16]` field (`1` base, `2` size, `3` entry, `4` event, `5` DMA target), `[31:24]` zero |
+| `0x1a40` | `HWCQ_LAST_FAULT` | RO | `[7:0]` code (`1` addr/base, `2` size, `3` entry, `4` event while not ready, `5` legacy event-while-busy reserved/not emitted by A2g, `6` invalid event fields, `7` event while FIFO full, `8` DMA/IOMMU fault), `[15:8]` source (`0` host config, `1` event submit, `2` DMA), `[23:16]` field (`1` base, `2` size, `3` entry, `4` event, `5` DMA target), `[31:24]` zero |
 | `0x1a44`/`0x1a48` | `HWCQ_FAULT_ADDR_LO`/`_HI` | RO | offending config base (low/high), event `w1` (low), or DMA target address (low) |
 | `0x1a4c` | `HWCQ_FAULT_DATA` | RO | offending value: base low for base/range faults, size, entry, event `w1`, or DMA word index |
 | `0x1a50` | `HWCQ_IRQ_STATUS` | RO | sticky bit0 completion record committed, bit1 fault; cleared by `HWCQ_IRQ_CLEAR` or valid apply/wipe/reset |
@@ -402,6 +412,52 @@ path unchanged.
 masked it drives the real `io.irq` top-level host interrupt line (OR'd with the
 existing host/MCU IRQ sources). The existing `MCU_IRQ_STATUS` bits `[4:0]` are
 unchanged.
+
+### 3.1h A2g event-queue and interrupt-coalescing window (`0x1a80..0x1aff`)
+
+This 32-register window sits directly after HWCQ (`0x1a7f`) and before the
+extended L2 slice window (`0x1b00..0x1cff`), disjoint from every other host
+window. It exposes the bounded 8-entry pending-event FIFO plus the active DMA
+record, completion-IRQ coalescing controls/status/counters, host validation
+staging that shares the firmware mirror event staging registers, and the
+opt-in warm-reset configuration persistence control. The engine drains FIFO
+entries strictly in order; each accepted event snapshots its fields at submit
+and each record commits its own tail/count/sequence/last-record/IRQ state
+atomically only after all 8 or 16 dwords complete. `EVQ_EV_*` staging writes
+update the same registers as firmware mirror offsets `0x80..0x94`; writes to
+`EVQ_EV_SUBMIT` (bit0) or the firmware mirror submit register ring the same
+validation/enqueue path. Completion coalescing is disabled by default, which
+preserves the A2e immediate-completion IRQ behavior; fault IRQ is always
+immediate. Full contract and exact error/abort/persistence semantics are in
+§4.16.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1a80` | `EVQ_CTL` | RW | bit0 enable completion-IRQ coalescing (reset 0 = legacy immediate raise) |
+| `0x1a84` | `EVQ_THRESHOLD` | RW | completion coalesce threshold count; writes clamp to 1..16 (`0`→`1`, `>16`→`16`), reset 1 |
+| `0x1a88` | `EVQ_TIMER` | RW | completion coalesce timer in MCU cycles, `0` disables timer-only coalescing, reset 0 |
+| `0x1a8c` | `EVQ_PERSIST_CTL` | RW | bit0 opt-in: preserve HWCQ/EVQ configuration across warm `MCU_CTL.reset`; survives MCU reset, cleared by host write 0/chip reset, reset 0 |
+| `0x1a90` | `EVQ_STATUS` | RO | bit0 FIFO empty, bit1 FIFO full, bit2 active DMA busy, bit3 engine busy (DMA or FIFO nonempty), bit4 coalesce pending, bit5 coalesce timer active, bit6 coalesce enabled, bit7 completion IRQ status pending (`HWCQ_IRQ_STATUS.bit0`), bit8 persist enabled, bit9 fault latched |
+| `0x1a94` | `EVQ_QUEUE_COUNT` | RO | pending staged events in FIFO (`0..8`, excludes active DMA record) |
+| `0x1a98` | `EVQ_QUEUE_DEPTH` | RO | constant FIFO capacity (`8`) |
+| `0x1a9c` | `EVQ_ENQUEUED` | RO | cumulative accepted event submissions (survives apply/wipe/reset, cleared by MCU reset) |
+| `0x1aa0` | `EVQ_DISCARDED` | RO | cumulative queued events discarded by abort/wipe/disable/reset/apply/DMA fault (excludes the active record counted by `HWCQ_ABORTS`) |
+| `0x1aa4` | `EVQ_FULL_REJECTS` | RO | cumulative submissions rejected while FIFO full (code 7) |
+| `0x1aa8` | `EVQ_HIGH_WATER` | RO | peak pending FIFO count (`0..8`) since last reset/apply/wipe/disable/DMA-fault/abort lifecycle |
+| `0x1aac` | `EVQ_IRQ_PENDING` | RO | completion events accumulated in the current IRQ batch since last completion W1C/clear/apply/wipe/reset |
+| `0x1ab0` | `EVQ_IRQ_EVENTS` | RO | cumulative committed completion events counted for IRQ coalescing |
+| `0x1ab4` | `EVQ_IRQ_RAISED` | RO | cumulative completion IRQ 0→1 raises (immediate/threshold/timer) |
+| `0x1ab8` | `EVQ_IRQ_THRESHOLD_HITS` | RO | cumulative raises caused by reaching `EVQ_THRESHOLD` |
+| `0x1abc` | `EVQ_IRQ_TIMER_HITS` | RO | cumulative raises caused by timer expiry |
+| `0x1ac0` | `EVQ_IRQ_LAST_CYCLES` | RO | cycles from first pending completion in the batch to the most recent completion IRQ raise (`0` for an immediate first-commit raise) |
+| `0x1ac4` | `EVQ_IRQ_CLEAR` | W1P | alias of `HWCQ_IRQ_CLEAR` W1C bits `[1:0]`; bit0 clears completion status + pending/timer batch, bit1 clears fault IRQ status (fault latch remains); reads 0 |
+| `0x1ac8` | `EVQ_EV_W1` | RW | shared staged event word 1 (`qid/engine/status/flags`, same encoding as `HWCQ` event mirror) |
+| `0x1acc` | `EVQ_EV_HEAD` | RW | shared staged observed head |
+| `0x1ad0` | `EVQ_EV_PAYLOAD` | RW | shared staged payload |
+| `0x1ad4` | `EVQ_EV_FENCE_LO` | RW | shared staged fence sequence low |
+| `0x1ad8` | `EVQ_EV_FENCE_HI` | RW | shared staged fence sequence high |
+| `0x1adc` | `EVQ_EV_SUBMIT` | W1P | bit0 submit the shared staged event into the FIFO; reads 0 |
+| `0x1ae0` | `EVQ_EV_RESULT` | RO | last submit result code: `0` accepted, `4` not ready, `6` invalid fields, `7` FIFO full (cleared by reset/wipe/apply) |
 
 ### 3.2 MCU (PicoRV32) address map
 
@@ -1294,15 +1350,21 @@ not a hardware DMA completion queue.
 
 ### 4.15 A2e hardware completion-queue writer/DMA contract
 
-The A2e engine is a bounded single-event hardware writer inside `GpuMcu`. It
-shares the MCU aperture master and the G4.5 device IOMMU with the firmware
-core's own aperture traffic (core requests win arbitration); it has no
-separate top-level memory master or scatter/gather descriptor fetch. While the
-engine is enabled, the firmware scheduler no longer writes record words
-through the aperture: `cq_write_record` stages the event fields in the MCU
-block and rings submit, then waits for `EVENT_DONE`. The RTL builds the record
-itself, issues one 32-bit-strobed aperture write per little-endian dword, and
-commits the ring state only after the last dword write succeeds.
+The A2e engine is a bounded hardware writer inside `GpuMcu`; A2g extends it
+with an 8-entry pending-event FIFO, full/backpressure evidence, completion-IRQ
+coalescing and opt-in warm-reset configuration persistence (§4.16), while the
+single-event configuration/validation semantics below remain the base contract
+for each record. It shares the MCU aperture master and the G4.5 device IOMMU
+with the firmware core's own aperture traffic (core requests win arbitration);
+it has no separate top-level memory master or scatter/gather descriptor fetch.
+While the engine is enabled, the firmware scheduler no longer writes record
+words through the aperture: `cq_write_record` stages the event fields in the
+MCU block and rings submit. With A2g firmware it queues up to eight pending
+events and waits on the full status bit instead of waiting for each record's
+completion, then synchronizes once before publishing host-visible state. The
+RTL builds each record itself, issues one 32-bit-strobed aperture write per
+little-endian dword, and commits that record's ring state only after its last
+dword write succeeds.
 
 **Host configuration and validation.** The host writes the four staging
 registers (`HWCQ_CFG_BASE_LO/HI`, `HWCQ_CFG_SIZE`, `HWCQ_CFG_ENTRY_SIZE`) and
@@ -1331,15 +1393,17 @@ persistent; the host must reconfigure after an MCU reset).
 **Firmware event submission.** The MCU block stages `EV_W1` (the same packed
 record word 1: `qid[7:0] | engine[9:8] | status[23:16] | flags[31:24]`),
 `EV_HEAD`, `EV_PAYLOAD`, `EV_FENCE_LO`, `EV_FENCE_HI`, then writes
-`EV_SUBMIT=1`. An event is accepted only when configured, enabled, idle and
-valid: qid `< 8`, engine `<= 2`, reserved bits zero, status `<= 3`, flags only
-bits 0..3. Acceptance snapshots the event and starts the DMA dword sequence;
-rejection is loud with code `4` (not ready/fault latched), `5` (already busy)
-or `6` (bad event fields), source `1`, field `4`, and `w1` in the fault
-address/data registers. The recorded fields are identical to A2d §4.14:
-magic `0xA2D0C001`, `w1`, record sequence, 64-bit fence, observed head,
-payload, reserved zero; a 64-byte entry writes words 0..7 and zero-fills words
-8..15. The firmware continues to supply the scheduler's queue id, engine
+`EV_SUBMIT=1`; the A2g host window exposes the same staging registers plus
+`EVQ_EV_SUBMIT`. An event is accepted only when configured, enabled, valid
+(qid `< 8`, engine `<= 2`, reserved bits zero, status `<= 3`, flags only bits
+0..3) and the pending FIFO is not full. A2g acceptance snapshots the event
+into the FIFO and drains it in order (§4.16); rejection is loud with code `4`
+(not ready/fault latched), `6` (bad event fields) or `7` (FIFO full; code `5`
+is reserved as the legacy A2e event-while-busy code), source `1`, field `4`,
+and `w1` in the fault address/data registers. The recorded fields are identical
+to A2d §4.14: magic `0xA2D0C001`, `w1`, record sequence, 64-bit fence, observed
+head, payload, reserved zero; a 64-byte entry writes words 0..7 and zero-fills
+words 8..15. The firmware continues to supply the scheduler's queue id, engine
 class, status/flags, head, payload and fence; the RTL supplies magic, sequence,
 record layout, wrap, counts and DMA.
 
@@ -1361,17 +1425,131 @@ restarts at offset 0). A wipe during busy is the directed test case for this
 path; after the in-flight word finishes busy clears and the next event commits
 from tail 0.
 
-**Honest boundary.** This is one bounded hardware record writer, not a general
-DMA ring engine: one outstanding event (a second submit faults rather than
-queuing), no scatter/gather descriptors, no multiple rings/queues in hardware,
-no MSI or message-signalled interrupt, no protected consumer doorbell, no
-cache-maintenance/fence beyond the normal MCU aperture/L2 path and device-IOMMU
-translation, and no persistence across MCU/chip reset. Aborts can leave
-partially written bytes in device memory because an outstanding word cannot be
+**Honest boundary.** This is one bounded hardware record writer on the
+existing MCU aperture/device-IOMMU channel, extended by A2g to an 8-entry
+pending-event FIFO and completion-IRQ coalescing (§4.16), not a general DMA
+ring engine: no scatter/gather descriptors, no multiple rings/queues in
+hardware, no MSI or message-signalled interrupt, no protected consumer
+doorbell, no separate top-level DMA master, no cache-maintenance/fence beyond
+the normal MCU aperture/L2 path and device-IOMMU translation, and no chip-
+power-loss persistence (A2g offers opt-in warm-MCU-reset configuration
+persistence only; default remains reset-clears). Aborts can leave partially
+written bytes in device memory because an outstanding word cannot be
 cancelled; tail/count/sequence/IRQ evidence never advances for an aborted
-event. Legacy A2d firmware-written records remain the default whenever the
-A2e window is unconfigured/disabled, so existing A2d tests and cycle behavior
-are preserved.
+event or discarded queued event. Legacy A2d firmware-written records remain
+the default whenever the HWCQ window is unconfigured/disabled, so existing A2d
+tests and cycle behavior are preserved.
+
+### 4.16 A2g bounded multi-entry event queue and interrupt coalescing
+
+**Queue model.** The A2e single-event writer becomes a bounded FIFO of eight
+pending staged events plus one active DMA record (up to nine events in flight:
+one being written and eight waiting). `EVQ_QUEUE_DEPTH` reads 8; a submission
+snapshots `w1`, observed head, payload and 64-bit fence from the shared
+staging registers, so firmware or host staging can be rewritten immediately
+for the next event. Acceptance requires the engine enabled (configured,
+`HWCQ_CTL.enable`, not fault-latched), valid event fields (qid `< 8`, engine
+`<= 2`, reserved bits zero, status `<= 3`, flags only bits 0..3) and a non-full
+FIFO. Validation order is not-ready (code `4`), invalid-fields (code `6`),
+then FIFO-full (code `7`); all event rejections use source `1`, field `4`, the
+event `w1` in `HWCQ_FAULT_ADDR_LO`/`HWCQ_FAULT_DATA` and latch the fault/IRQ
+bit like A2e. A full rejection also increments `EVQ_FULL_REJECTS` and sets
+`EVQ_EV_RESULT=7`; accepted submissions set `EVQ_EV_RESULT=0` and increment
+`EVQ_ENQUEUED`. Accepted events already in flight continue to drain when a
+later submission is rejected. Code `5` remains reserved as the legacy A2e
+event-while-busy code and is not emitted now that submits queue while an event
+is active.
+
+**Ordered drain and atomic commit.** The DMA FSM pops the oldest FIFO entry
+only when idle, snapshots the active ring base/tail/stride/sequence and writes
+all 8 (32-byte) or 16 (64-byte, zero-padded words 8..15) little-endian dwords
+in order through the shared MCU aperture/device IOMMU. Only after the final
+dword response does it advance `tail`, `count`, `seq`, `last_record`,
+`commits`, `last_cycles` and completion/IRQ accounting for that record; a
+queued next record cannot start before that edge, so records commit in strict
+submission order and each commit is all-or-nothing. `HWCQ_STATUS.busy`
+(bit2) is true while a DMA record is active or any event is queued;
+`HWCQ_STATUS.full` (bit6) mirrors `EVQ_STATUS.full`. `EVQ_HIGH_WATER` records
+the peak pending FIFO depth (`0..8`) over the interval since MCU reset or the
+last reset/apply/wipe/disable/abort/fault lifecycle event. The firmware
+`hw_cq_write_record` path checks the full bit and waits (bounded) for a slot
+instead of waiting for each record's completion; scheduler ticks, kernel-ring
+poll batches and mailbox replies synchronize once with `hw_cq_wait_drain`
+before publishing host-visible completion state, so a burst can stage several
+events while the RTL drains them in order without losing or reordering any.
+
+**Abort/wipe/disable/reset/DMA-fault metadata.** Apply, wipe, reset,
+`HWCQ_CTL` disable or a DMA/IOMMU fault stops the active record after at most
+the already-issued word drains and flushes all queued FIFO entries.
+`HWCQ_ABORTS` increments once for the active record (if present and not
+already aborting); `EVQ_DISCARDED` increments by the number of queued events
+discarded (not including the active record). No aborted/discarded event
+advances tail/count/sequence/last-record or completion IRQ; partial bytes may
+remain in device memory until overwritten from the unchanged tail. Wipe
+clears tail/count/sequence/last-record/last-cycles/IRQ pending/timer/highwater
+and sets event-done; valid apply additionally clears the fault latch/IRQ and
+resets event-done when idle/empty (or keeps it set when aborting active/queued
+work); disable keeps config and last committed ring state but sets event-done
+when work was aborted; reset clears config/staging/CTL enable/fault latch/IRQ
+and coalescing controls to defaults (`EVQ_CTL=0`, threshold 1, timer 0),
+preserves cumulative HWCQ/EVQ diagnostics, fault evidence and the persistence
+opt-in, and sets event-done to whether active/queued work was aborted. A DMA
+fault records code `8`, source `2`, field `5`, target address and word index,
+increments `HWCQ_FAULTS`, latches fault/fault IRQ, aborts the active record and
+discards queued events with exact `EVQ_DISCARDED` count. Valid apply/wipe/reset
+preserve cumulative diagnostic counters (`HWCQ` writes/commits/cfg-count/
+aborts and `EVQ` enqueued/discarded/full-rejects/IRQ events/raises/threshold/
+timer/last-cycles) except runtime state and `EVQ_HIGH_WATER`; MCU reset clears
+all of them.
+
+**Completion IRQ coalescing.** `EVQ_CTL.bit0` defaults 0, preserving A2e:
+with coalescing disabled every commit that transitions
+`HWCQ_IRQ_STATUS.bit0` from 0 to 1 raises the completion IRQ immediately and
+updates `EVQ_IRQ_LAST_CYCLES` to 0 for that first event (subsequent commits
+while bit0 is still set increment pending/events but do not re-raise).
+With coalescing enabled, each commit increments `EVQ_IRQ_PENDING` and
+`EVQ_IRQ_EVENTS`; the first pending commit captures a start cycle and arms
+the timer if `EVQ_TIMER != 0`. If pending reaches `EVQ_THRESHOLD`, the engine
+sets `HWCQ_IRQ_STATUS.bit0`, increments `EVQ_IRQ_RAISED` and
+`EVQ_IRQ_THRESHOLD_HITS`, records the elapsed cycles in
+`EVQ_IRQ_LAST_CYCLES`, and deactivates the timer. Otherwise, while any
+completion is pending, status bit0 is clear and the timer is enabled, the
+engine compares `mcuCycleCount - start` against `EVQ_TIMER` every MCU cycle;
+on expiry it sets bit0, increments `EVQ_IRQ_RAISED` and
+`EVQ_IRQ_TIMER_HITS`, records the elapsed cycle count (deterministic and
+bounded at the configured timer threshold) and deactivates the timer. Faults
+always set `HWCQ_IRQ_STATUS.bit1` immediately regardless of coalescing.
+`HWCQ_IRQ_CLEAR` and `EVQ_IRQ_CLEAR` are equivalent W1C aliases: bit0 clears
+completion status bit0 and resets `EVQ_IRQ_PENDING=0` and the timer/start
+state, bit1 clears fault IRQ status bit1 while leaving the fault latch, and
+other bits are ignored. Valid apply/wipe/reset also clear pending/timer/IRQ
+status. Masking and the top-level line are unchanged: `HWCQ_IRQ_MASK[1:0]`
+gates `HWCQ_STATUS.bit7`/`io.irq`; raw any pending drives
+`HWCQ_IRQ_STATUS` and `MCU_IRQ_STATUS.bit5`.
+
+**Opt-in warm-reset persistence.** By default `MCU_CTL.reset` clears every
+HWCQ and EVQ register and counter exactly as A2e. When the host sets
+`EVQ_PERSIST_CTL.bit0=1`, a warm MCU reset preserves only the configuration:
+staged and active ring base/size/entry fields, configured flag, `HWCQ_CTL`
+enable, `HWCQ_IRQ_MASK`, coalescing controls (`EVQ_CTL`, threshold, timer)
+and the persist bit itself. It always clears the FIFO/DMA state,
+tail/count/sequence/last-record/last-cycles, fault latch/evidence, IRQ status,
+event-done, event staging, coalescing pending/timer state and all HWCQ/EVQ
+diagnostic counters; the preserved active ring restarts cleanly at tail 0
+with configured/enabled status set so firmware can immediately use the
+hardware path after a warm reboot. Writing `EVQ_PERSIST_CTL.bit0=0` (or a chip
+reset) restores default reset-clears behavior. This models bounded MCU-reset
+configuration survival in RTL registers, not chip power loss or flash/NVM.
+
+**Honest boundary.** A2g adds an 8-entry pending FIFO, precise full/backpressure
+evidence, deterministic completion-IRQ threshold/timer coalescing, and opt-in
+warm-reset configuration persistence on the same single MCU aperture/device-
+IOMMU DMA channel. It is still not a scatter/gather descriptor engine, multiple
+hardware rings, MSI/message-signalled interrupts, a protected consumer
+doorbell, a separate top-level DMA master, or chip-power-loss persistence;
+aborts can leave partial record bytes while metadata never advances. Legacy A2d
+firmware-written records remain the default whenever the HWCQ window is not
+enabled.
 
 ## 5. Boot flow
 
@@ -1488,6 +1666,17 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   line and `MCU_IRQ_STATUS` bit5. Wipe/reconfig/disable/reset abort an active
   record cleanly; legacy A2d firmware-written records remain the default when
   the window is not enabled.
+- A2g multi-entry event queue + completion-IRQ coalescing: a bounded 8-entry
+  pending FIFO plus one active DMA record drains accepted events in strict
+  order and commits each record atomically; full submissions reject with code
+  `7` and firmware backpressure on `HWCQ_STATUS.full`, while 0x1a80..0x1aff
+  `EVQ_*` exposes queue/coalescing status and counters, host staging through
+  the same validation path, opt-in threshold/timer completion-IRQ coalescing
+  with W1C/mask preservation (fault IRQ immediate, default immediate
+  completion) and opt-in warm-reset configuration persistence (default
+  reset-clears); apply/wipe/disable/reset/DMA-fault report exact active-abort
+  + queued-discard metadata and legacy A2d remains the default when HWCQ is
+  disabled.
 - Interrupt-driven mailbox mode: PicoRV32 `maskirq` + a real `retirq` handler
   in `start.S`; `IRQ_STATS` proves the command was serviced by the handler.
 - CP `TIMESTAMP` stores are line aligned internally, so timestamps at any
@@ -1632,6 +1821,7 @@ without touching another context.
 | `tests/run_copy_fw_sim.py` | A5c directed simulator-script test for firmware-built type-3 COPY/FILL packets/descriptors/lists executing through the full CP/engine path |
 | `tests/run_a2d_qpersist_sim.py` | A2d directed simulator-script test for persisted queue descriptors across MCU reset/reload, device-memory completion records, invalid completion-ring faults, explicit firmware/host persist wipe and legacy path regression |
 | `tests/run_a2e_hwcq_sim.py` | A2e directed simulator-script test for the host HWCQ window validation/IRQ evidence, hardware DMA-written 32/64-byte records, wipe/reconfig/abort and warm-reset cleanup |
+| `tests/run_a2g_evq_sim.py` | A2g directed simulator-script test for the bounded 8-entry event FIFO order/fill/full/backpressure, firmware burst/backpressure, completion-IRQ threshold/timer coalescing and W1C/mask/clear, abort/wipe/disable/reset metadata, opt-in warm-reset persistence and legacy A2d fallback |
 | `tests/iommu/` | standalone device-IOMMU Verilator TB + differential runner |
 | `tests/test_iommu_model.py` | independent Python model of the PASID table and translation |
 | `thirdparty/aurora-gem5/` | functional MCU model + `mcu-mailbox` smoke test |
@@ -1644,20 +1834,21 @@ with the serial, memory-capped build flow:
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32IC firmware build (`scripts/build_gpu_fw.sh`, `-Os -mrelax -msave-restore`, unused `.eh_frame` discarded by `link.ld`) | pass, `gpu_fw.bin` = 14,651 B (A5c COPY/FILL/list producer; 16 KiB limit; `.bss` ends at `0x3d4c`, 692-byte stack headroom; SHA-256 `85d770808303ff6dee784591eff7df60198caf4a46908e241271452b0bb3255f`) |
+| RV32IC firmware build (`scripts/build_gpu_fw.sh`, `-Os -mrelax -msave-restore`, unused `.eh_frame` discarded by `link.ld`) | pass, `gpu_fw.bin` = **14,703 B** on the A2g branch (A5c COPY/FILL/list producer + A2g full-status queue backpressure/drain firmware path; 16 KiB limit; `.bss` ends at `0x3d84`, 636-byte stack headroom; SHA-256 `62515a1eece9b4f31e75ac5085efbc8183f9647572063a8e8d1330869c457417`; prior A5c 14,651 B / `85d770...3255f` retained) |
 | Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass, block ABI check OK (`L2 251`, `GpuMcu 215`, `CP 391`, `ROP 106`, `CU 173` ports) |
 | Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 439.5 s verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
 | `aurora_sim --gpu-fw ... --mcu-test` | **PASS**: full 202 named stages on the A2e/A5c firmware build via CTest `mcu_fw_rtl` (**5,304.98 s** on the batch-4 merged master; earlier 4,396.49 s and 5,420.93 s runs retained; historical A2d full-run cycle reference **1,337,984 cycles**); bounded A2d-only 25-stage subset also passes |
 | `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**: 202-stage A2e-build run (all required stages present, latest batch-4 CTest 5,304.98 s wall on merged master; earlier 4,396.49 s and 5,420.93 s runs retained); historical A2d-build PASS retained |
-| Directed RTL scripts (`run_a1c_engine_sim.py`, `run_a2b_sched_sim.py`, `run_a2c_fw_sim.py`, `run_a2d_qpersist_sim.py`, `run_a2e_hwcq_sim.py`, same commands wrapped by CTest `a1c_engines_rtl`/`a2b_sched_rtl`/`a2c_fw_rtl`/`a2d_qpersist_rtl`/`a2e_hwcq_rtl`/`mcu_fw_rtl`) | **PASS**: A1c engine 17,871 cycles; A2b `slice_cycles=2754`; A2c 309,001 cycles; A2d re-run 259,629 cycles on A2e firmware; A2e 207,187 cycles; 202-stage A2e-firmware MCU full run PASS via CTest (5,420.93 s wall; historical A2d cycle reference 1,337,984), bounded A2d-only 25 stages 259,387 cycles; CTest row definitions and SKIP-77 behavior retained (`a2e_hwcq_rtl` added) |
-| Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl'`) | 57 rows: 55 pass + `shared_mmu_unit`/`cts_deqp_api` skip (21.76 s, batch-4 master; `gfx_vm_unit` now runs) |
-| Python suite (`PYTHONPATH=sw python3 -m unittest discover -s tests`) | 583 tests, 5 skipped, OK (7.50 s, batch-4 master) |
+| Directed RTL scripts (`run_a1c_engine_sim.py`, `run_a2b_sched_sim.py`, `run_a2c_fw_sim.py`, `run_a2d_qpersist_sim.py`, `run_a2e_hwcq_sim.py`, `run_a2g_evq_sim.py`, same commands wrapped by CTest `a1c_engines_rtl`/`a2b_sched_rtl`/`a2c_fw_rtl`/`a2d_qpersist_rtl`/`a2e_hwcq_rtl`/`a2g_evq_rtl`/`mcu_fw_rtl`) | **PASS**: historical rows retained above; current A2g-branch reruns: A2d 260,957 cycles (968.79 s), A2e 207,651 cycles (727.98 s), A2g 159,477 cycles (553.02 s); bounded A2d-only 25 stages / 261,699 cycles PASS (891.28 s); 202-stage full MCU row not rerun on the bounded A2g batch (reported honestly); CTest row definitions and SKIP-77 behavior retained (`a2g_evq_rtl` added) |
+| Host CTest (`ctest --test-dir build/vulkan -E 'sim|rtl'`) | 57 host-filtered rows on the configured A2g branch (unchanged; host C++ rows not rebuilt/rerun on the bounded A2g batch; historical batch-4 run 55 pass + `shared_mmu_unit`/`cts_deqp_api` skip, 21.76 s) |
+| Python suite (`PYTHONPATH=sw:tests python3 -m unittest discover -s tests`) | **584 tests, 5 skipped, OK (7.622 s)**, including updated host-register disjointness and A2g firmware/MMIO offset checks |
 | CP benches (`tests/cp/run.sh`, `run_ctx.sh`, `run_preempt.sh`, `run_vm.sh`, `run_pkt.sh`) | all PASS; A1c adds phases 12–14 to `cp_ctx_tb` (1,681 cycles) |
 | A2b directed script RTL (`tests/run_a2b_sched_sim.py` / CTest `a2b_sched_rtl`) | **PASS**: `quantum=1000`, compute `slices=3`/`expiries=2`/`slice_cycles=2754`, graphics `deferred=2`/`pixels=72/72`, doorbell `accepted=2`/`invalid=3`/`faults=1` |
 | A2c directed script RTL (`tests/run_a2c_fw_sim.py` / CTest `a2c_fw_rtl`) | **PASS**: 309,001 cycles, firmware-built packets=2/bytes=32, real 4-WG vecadd outputs exact, firmware-built DRAW descriptor/stream renders exact 16x16 colour buffer, SHA-256 update accepted/activated across cold firmware reload (v0x75), explicit rollback (v0x74, floor 0x75), downgrade/corrupt-payload rejected, failed-boot rollback (code 4/slot 1/source 1), recovery v0x76 active, independent Python `hashlib` digest |
 | A5c firmware COPY/FILL packet-producer script RTL (`tests/run_copy_fw_sim.py` / CTest `copy_fw_rtl`) | **PASS** (A5c firmware 14,651 B, SHA-256 `85d770808303ff6dee784591eff7df60198caf4a46908e241271452b0bb3255f`): **78,510 cycles**, `jobs=3 packets=6 copy_cmds=3 list_entries=2`; job 0 builds COPY packet+descriptor and executes an overlapping unaligned memmove, job 1 builds FILL and executes odd-length unaligned word fill with phase exact, job 2 builds a mode-bit1 2-entry COPY list descriptor/packets and executes both entries; `A2C_PKT_*` jobs=3/built=6/dwords=24/last kind 3/qid 2, CP packet counters 6 packets / 18 payload dwords / 0 faults, `COPY_CMDS=3`, `COPY_BYTES_COPIED=0xBB`, `COPY_BYTES_FILLED=0x45`, list count/head/tail/bytes 2/2/2/0x7A state 3, word-exact descriptor/ring dumps. The full 202-stage `mcu_fw_rtl` and long A2c/A2d/A2e directed rows were not rerun in the A5c slice; existing A2c/A2d/A2e stages/defaults were preserved in firmware. |
 | A2d directed script RTL (`tests/run_a2d_qpersist_sim.py` / CTest `a2d_qpersist_rtl`) | **PASS**: 259,629 cycles (850.01 s direct on the A2e firmware build; prior build 260,205); `PASS a2d_qpersist: cycles=259629 records=6+1 restored=5 wipe_count=2 inflight_fault=0x30002`; kernel-ring CQ config (`KCMD_CMD`/head 0x10, last QID/op 0x8ff), invalid CQ address/size (`CQ_FAULTS` 1/2, codes 1/2), exact device-memory 32-byte records for compute DISPATCH completion, DONE reset, graphics DRAW completion, bad-ring fault, 128-WG workgroup-boundary preemption and resumed completion (6 records, tail `0xc0`), 64-byte-stride rearmed packet DISPATCH completion with zero padding, persisted READY/DONE/FAULT/VM-root descriptors restored across warm reset (`valid=0x3e`, `restored=5`, QSTATE `0x126550`), firmware/host W1P wipes (`wipe_count=2`, no restore after reset), cold-reload in-flight RUNNING queue faulted (`last_fault=0x30002`, aux `0x60`), and legacy mailbox/kernel-ring/A2b/A2c paths |
 | A2e directed script RTL (`tests/run_a2e_hwcq_sim.py` / CTest `a2e_hwcq_rtl`) | **PASS**: 207,187 cycles (677.52 s direct); `PASS a2e_hwcq: cycles=207187 records=6+1+1+1 writes=89 faults=5 aborts=1`; config faults 5 (base alignment/high/range code 1, size code 2, entry code 3) with status `0xA8`, code/source/field/addr/data, IRQ status `2` + masked line/MCU bit5, W1C keeps latch; 32-byte records 0..5 for compute completion/reset/fault/preempt/resumed completion/graphics completion (bit-exact device memory, tail `0xC0`, count/seq 6, writes 48, completion IRQ `0x1`/status `0xB3`/MCU bit5, clear→`0x13`), wipe restart (`tail 0x20`, writes 56), 64-byte reconfig record with zero padding (`STATUS=0x03`, writes 72, bit-exact), busy-wipe abort (`ABORTS=1`, no ring-state commit) then clean 64-byte restart record (`COMMITS=9`, writes 89), warm MCU reset clears every HWCQ config/state/fault/IRQ register, legacy mailbox ping passes |
+| A2g directed script RTL (`tests/run_a2g_evq_sim.py` / CTest `a2g_evq_rtl`) | **PASS**: 159,477 cycles / 553.02 s direct; `PASS a2g_evq: cycles=159477 records=14+10+9 enq=16 disc=12 aborts=3 high=8 thr_hits=1 timer_cycles=2000`; bounded 8-entry FIFO host fill/drain order/high-water 5, 8-event firmware kernel-ring reset burst in order (`KCMD_CMDS=8`), 64-byte full-queue firmware backpressure (`HIGH_WATER=8`, faults 0/full rejects 0), host overfill full rejection code 7 `0x00040107` with result 7/status `0x39`/IRQ `0x3` and valid-apply recovery, threshold-4 and timer-2000 completion IRQ coalescing (`EVQ_IRQ_LAST_CYCLES=2000`, `EVQ_STATUS=0xD1`, `HWCQ_STATUS=0xB3`, W1C `0x41`/`0x13`, mask line/MCU bit5), immediate default completion and immediate fault IRQ, wipe/disable/reset abort metadata (`ABORTS=3`, `DISCARDED=12`, `ENQUEUED=16`, clean restart record, diagnostics preserved), opt-in warm-reset config persistence (`EVQ_STATUS=0x141`, post-reset record `0x171`) and default reset-clears after disabling, plus legacy A2d fallback record with HWCQ commits/status 0. |
 | A1c engine RTL (`tests/run_a1c_engine_sim.py` / CTest `a1c_engines_rtl`) | **PASS** 50.35 s: real triangle DRAW + vecadd on dedicated graphics/compute engines in both submission orders, cross-engine `WAIT_OTHER`, preempt/reset isolation, wrong-engine `0x55`/reserved `0x56`, legacy shared ring; `both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass |

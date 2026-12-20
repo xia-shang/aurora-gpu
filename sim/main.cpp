@@ -302,6 +302,36 @@ static constexpr uint16_t REG_HWCQ_COMMITS = 0x1a64;
 static constexpr uint16_t REG_HWCQ_CFG_COUNT = 0x1a68;
 static constexpr uint16_t REG_HWCQ_ABORTS = 0x1a6c;
 static constexpr uint16_t REG_HWCQ_END = 0x1a80;
+// A2g bounded multi-entry event queue + completion-IRQ coalescing window
+// (0x1a80..0x1aff), immediately after HWCQ and before the extended L2 slice
+// window at 0x1b00.
+static constexpr uint16_t REG_EVQ_BASE = 0x1a80;
+static constexpr uint16_t REG_EVQ_CTL = 0x1a80;
+static constexpr uint16_t REG_EVQ_THRESHOLD = 0x1a84;
+static constexpr uint16_t REG_EVQ_TIMER = 0x1a88;
+static constexpr uint16_t REG_EVQ_PERSIST_CTL = 0x1a8c;
+static constexpr uint16_t REG_EVQ_STATUS = 0x1a90;
+static constexpr uint16_t REG_EVQ_QUEUE_COUNT = 0x1a94;
+static constexpr uint16_t REG_EVQ_QUEUE_DEPTH = 0x1a98;
+static constexpr uint16_t REG_EVQ_ENQUEUED = 0x1a9c;
+static constexpr uint16_t REG_EVQ_DISCARDED = 0x1aa0;
+static constexpr uint16_t REG_EVQ_FULL_REJECTS = 0x1aa4;
+static constexpr uint16_t REG_EVQ_HIGH_WATER = 0x1aa8;
+static constexpr uint16_t REG_EVQ_IRQ_PENDING = 0x1aac;
+static constexpr uint16_t REG_EVQ_IRQ_EVENTS = 0x1ab0;
+static constexpr uint16_t REG_EVQ_IRQ_RAISED = 0x1ab4;
+static constexpr uint16_t REG_EVQ_IRQ_THRESHOLD_HITS = 0x1ab8;
+static constexpr uint16_t REG_EVQ_IRQ_TIMER_HITS = 0x1abc;
+static constexpr uint16_t REG_EVQ_IRQ_LAST_CYCLES = 0x1ac0;
+static constexpr uint16_t REG_EVQ_IRQ_CLEAR = 0x1ac4;
+static constexpr uint16_t REG_EVQ_EV_W1 = 0x1ac8;
+static constexpr uint16_t REG_EVQ_EV_HEAD = 0x1acc;
+static constexpr uint16_t REG_EVQ_EV_PAYLOAD = 0x1ad0;
+static constexpr uint16_t REG_EVQ_EV_FENCE_LO = 0x1ad4;
+static constexpr uint16_t REG_EVQ_EV_FENCE_HI = 0x1ad8;
+static constexpr uint16_t REG_EVQ_EV_SUBMIT = 0x1adc;
+static constexpr uint16_t REG_EVQ_EV_RESULT = 0x1ae0;
+static constexpr uint16_t REG_EVQ_END = 0x1b00;
 // A2c firmware packet-job spec offsets (sw/gpu-fw/gpu_mcu.h).
 static constexpr uint32_t MCU_PKT_JOB_KIND = 0;
 static constexpr uint32_t MCU_PKT_JOB_QID = 1;

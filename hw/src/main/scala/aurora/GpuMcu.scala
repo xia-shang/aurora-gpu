@@ -474,10 +474,43 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val hwCqDmaHead = RegInit(0.U(32.W))
   val hwCqDmaPayload = RegInit(0.U(32.W))
   val hwCqDmaStartCycle = RegInit(0.U(32.W))
+  // A2g bounded multi-entry event queue (8 pending staged events plus the
+  // active DMA record) and completion-IRQ coalescing state. The FIFO snapshots
+  // the 32-bit event fields on submit so firmware/host can restage the mirror
+  // immediately; the engine drains in FIFO order and commits each record's
+  // tail/count/sequence/last-record atomically after its final dword.
+  val EvqDepth = 8
+  val hwCqFifoW1 = RegInit(VecInit(Seq.fill(EvqDepth)(0.U(32.W))))
+  val hwCqFifoHead = RegInit(VecInit(Seq.fill(EvqDepth)(0.U(32.W))))
+  val hwCqFifoPayload = RegInit(VecInit(Seq.fill(EvqDepth)(0.U(32.W))))
+  val hwCqFifoFenceLo = RegInit(VecInit(Seq.fill(EvqDepth)(0.U(32.W))))
+  val hwCqFifoFenceHi = RegInit(VecInit(Seq.fill(EvqDepth)(0.U(32.W))))
+  val hwCqQHead = RegInit(0.U(3.W))
+  val hwCqQTail = RegInit(0.U(3.W))
+  val hwCqQCount = RegInit(0.U(4.W))
+  val evqCoalesceEn = RegInit(false.B)
+  val evqThreshold = RegInit(1.U(8.W))
+  val evqTimer = RegInit(0.U(32.W))
+  val evqPersistCtl = RegInit(false.B)
+  val evqEnqueued = RegInit(0.U(32.W))
+  val evqDiscarded = RegInit(0.U(32.W))
+  val evqFullRejects = RegInit(0.U(32.W))
+  val evqHighWater = RegInit(0.U(4.W))
+  val evqPendCount = RegInit(0.U(32.W))
+  val evqEvents = RegInit(0.U(32.W))
+  val evqRaised = RegInit(0.U(32.W))
+  val evqThreshHits = RegInit(0.U(32.W))
+  val evqTimerHits = RegInit(0.U(32.W))
+  val evqLastIrqCycles = RegInit(0.U(32.W))
+  val evqTimerActive = RegInit(false.B)
+  val evqTimerStart = RegInit(0.U(32.W))
+  val evqLastSubmit = RegInit(0.U(32.W))
   val hwCqIrqAny = hwCqIrqStatus.orR
   val hwCqIrqLine = (hwCqIrqStatus(0) && hwCqIrqMask(0)) ||
     (hwCqIrqStatus(1) && hwCqIrqMask(1))
   val hwCqEnabled = hwCqConfigured && hwCqEnable && !hwCqFaultLatched
+  val hwCqFull = hwCqQCount === EvqDepth.U(4.W)
+  val hwCqBusy = (hwCqDmaState =/= hwCqDmaIdle) || (hwCqQCount =/= 0.U)
   def hwCqReadData(off: UInt): UInt = MuxLookup(off, 0.U(32.W))(Seq(
     0x00.U(8.W) -> Cat(0.U(31.W), hwCqEnable),
     0x04.U(8.W) -> 0.U(32.W),
@@ -489,9 +522,8 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     0x1c.U(8.W) -> hwCqBaseHi,
     0x20.U(8.W) -> hwCqSize,
     0x24.U(8.W) -> hwCqEntry,
-    0x28.U(8.W) -> Cat(hwCqIrqLine, 0.U(1.W), hwCqIrqAny, hwCqEvDone,
-      hwCqFaultLatched, hwCqDmaState =/= hwCqDmaIdle, hwCqEnabled,
-      hwCqConfigured),
+    0x28.U(8.W) -> Cat(hwCqIrqLine, hwCqFull, hwCqIrqAny, hwCqEvDone,
+      hwCqFaultLatched, hwCqBusy, hwCqEnabled, hwCqConfigured),
     0x2c.U(8.W) -> hwCqTail,
     0x30.U(8.W) -> hwCqCount,
     0x34.U(8.W) -> hwCqSeq,
@@ -515,6 +547,36 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     0x8c.U(8.W) -> hwCqEvFenceLo,
     0x90.U(8.W) -> hwCqEvFenceHi,
     0x94.U(8.W) -> 0.U(32.W)
+  ))
+  def evqReadData(off: UInt): UInt = MuxLookup(off, 0.U(32.W))(Seq(
+    0x00.U(8.W) -> Cat(0.U(31.W), evqCoalesceEn),
+    0x04.U(8.W) -> Cat(0.U(24.W), evqThreshold),
+    0x08.U(8.W) -> evqTimer,
+    0x0c.U(8.W) -> Cat(0.U(31.W), evqPersistCtl),
+    0x10.U(8.W) -> Cat(0.U(22.W), hwCqFaultLatched, evqPersistCtl,
+      hwCqIrqStatus(0), evqCoalesceEn, evqTimerActive, evqPendCount =/= 0.U,
+      hwCqBusy, hwCqDmaState =/= hwCqDmaIdle, hwCqFull,
+      hwCqQCount === 0.U),
+    0x14.U(8.W) -> Cat(0.U(28.W), hwCqQCount),
+    0x18.U(8.W) -> EvqDepth.U(32.W),
+    0x1c.U(8.W) -> evqEnqueued,
+    0x20.U(8.W) -> evqDiscarded,
+    0x24.U(8.W) -> evqFullRejects,
+    0x28.U(8.W) -> Cat(0.U(28.W), evqHighWater),
+    0x2c.U(8.W) -> evqPendCount,
+    0x30.U(8.W) -> evqEvents,
+    0x34.U(8.W) -> evqRaised,
+    0x38.U(8.W) -> evqThreshHits,
+    0x3c.U(8.W) -> evqTimerHits,
+    0x40.U(8.W) -> evqLastIrqCycles,
+    0x44.U(8.W) -> 0.U(32.W),
+    0x48.U(8.W) -> hwCqEvW1,
+    0x4c.U(8.W) -> hwCqEvHead,
+    0x50.U(8.W) -> hwCqEvPayload,
+    0x54.U(8.W) -> hwCqEvFenceLo,
+    0x58.U(8.W) -> hwCqEvFenceHi,
+    0x5c.U(8.W) -> 0.U(32.W),
+    0x60.U(8.W) -> evqLastSubmit
   ))
 
   // The host drives RAM_WE while the core is held in reset; the MCU owns the
@@ -602,6 +664,11 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.host.addr < HostRegs.A2D_END.U(16.W)
   val hostHwcqSel = io.host.addr >= HostRegs.HWCQ_BASE.U(16.W) &&
     io.host.addr < HostRegs.HWCQ_END.U(16.W)
+  val hostEvqSel = io.host.addr >= HostRegs.EVQ_BASE.U(16.W) &&
+    io.host.addr < HostRegs.EVQ_END.U(16.W)
+  val evqHostWr = io.host.valid && io.host.write && hostEvqSel
+  val evqWrOff = (io.host.addr - HostRegs.EVQ_BASE.U(16.W))(7, 0)
+  val evqWrData = io.host.wdata
   val hostA2dWr = io.host.valid && io.host.write && hostA2dSel
   val hostPersistWipePulse = hostA2dWr &&
     io.host.addr === HostRegs.A2D_PERSIST_CTL.U(16.W) && io.host.wdata(0)
@@ -801,6 +868,9 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   }
   when(hostHwcqSel) {
     hostRdata := hwCqReadData((io.host.addr - HostRegs.HWCQ_BASE.U(16.W))(7, 0))
+  }
+  when(hostEvqSel) {
+    hostRdata := evqReadData((io.host.addr - HostRegs.EVQ_BASE.U(16.W))(7, 0))
   }
   io.host.rdata := hostRdata
   io.host.ready := true.B
@@ -1524,8 +1594,10 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val hwCqCmdReset = hwCqWrEn && hwCqWrOff === 0x04.U && hwCqWrData(2)
   val hwCqCtlDisable = hwCqWrEn && hwCqWrOff === 0x00.U &&
     !hwCqWrData(0)
-  val hwCqEvSubmitPulse = hwCqWrEn && hwCqWrOff === 0x94.U &&
+  val hwCqFwEvSubmit = hwCqWrEn && hwCqWrOff === 0x94.U &&
     hwCqWrData(0)
+  val evqEvSubmit = evqHostWr && evqWrOff === 0x5c.U && evqWrData(0)
+  val hwCqEvSubmitPulse = hwCqFwEvSubmit || evqEvSubmit
   val hwCqAbortNow = hwCqCmdApply || hwCqCmdWipe || hwCqCmdReset ||
     hwCqCtlDisable
 
@@ -1661,7 +1733,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     (isLocal || isMmio || isHwcq || isUnknown)) ||
     extCoreResp || extCoreFault
 
-  // --------------------------------- A2e hardware completion-queue engine
+  // --------------------------------- A2e/A2g hardware completion-queue engine
   val hwCqCfgBaseBad = (hwCqCfgBaseHi =/= 0.U(32.W)) ||
     (hwCqCfgBaseLo === 0.U(32.W)) || hwCqCfgBaseLo(5, 0).orR
   val hwCqCfgSizeBad = (hwCqCfgSize < 64.U(32.W)) ||
@@ -1673,9 +1745,24 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val hwCqCfgEntryBad =
     ((hwCqCfgEntry =/= 32.U(32.W)) && (hwCqCfgEntry =/= 64.U(32.W))) ||
     (hwCqCfgEntry > hwCqCfgSize)
+  val hwCqApplyValid = hwCqCmdApply && !hwCqCfgBaseBad && !hwCqCfgSizeBad &&
+    !hwCqCfgRangeBad && !hwCqCfgEntryBad
   val hwCqEvBad = (hwCqEvW1(7, 0) >= 8.U(8.W)) ||
     (hwCqEvW1(9, 8) === 3.U(2.W)) || hwCqEvW1(15, 10).orR ||
     (hwCqEvW1(23, 16) > 3.U(8.W)) || hwCqEvW1(31, 28).orR
+
+  val hwCqFaultPulse = WireDefault(false.B)
+  val hwCqCommitPulse = WireDefault(false.B)
+  val hwCqSubmitAccept = WireDefault(false.B)
+  val hwCqDmaFaultNow = !mcuResetPulse && !hwCqAbortNow &&
+    (hwCqDmaState === hwCqDmaBusy) && extDmaFault && !hwCqDmaAbort
+  val hwCqPop = !mcuResetPulse && !hwCqAbortNow && !hwCqDmaFaultNow &&
+    (hwCqDmaState === hwCqDmaIdle) && (hwCqQCount =/= 0.U)
+  val hwCqIrqClearHwcq = hwCqWrEn && hwCqWrOff === 0x58.U
+  val hwCqIrqClearEvq = evqHostWr && evqWrOff === 0x44.U
+  val hwCqIrqClearMask =
+    Mux(hwCqIrqClearHwcq, hwCqWrData(1, 0), 0.U(2.W)) |
+    Mux(hwCqIrqClearEvq, evqWrData(1, 0), 0.U(2.W))
 
   def hwCqSetFault(code: Int, source: Int, field: Int, addrLo: UInt,
                     addrHi: UInt, data: UInt): Unit = {
@@ -1686,21 +1773,29 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     hwCqFaultAddrLo := addrLo
     hwCqFaultAddrHi := addrHi
     hwCqFaultData := data
-    hwCqIrqStatus := hwCqIrqStatus | 2.U(2.W)
+    hwCqFaultPulse := true.B
   }
 
   when(mcuResetPulse) {
-    hwCqCfgBaseLo := 0.U
-    hwCqCfgBaseHi := 0.U
-    hwCqCfgSize := 0.U
-    hwCqCfgEntry := 0.U
-    hwCqConfigured := false.B
-    hwCqBaseLo := 0.U
-    hwCqBaseHi := 0.U
-    hwCqSize := 0.U
-    hwCqEntry := 0.U
-    hwCqEnable := false.B
-    hwCqIrqMask := 0.U
+    // Configuration survives a warm MCU reset only when the host opted in
+    // through the new EVQ_PERSIST_CTL bit; runtime state, event queue, DMA,
+    // IRQ/coalescing pending state, fault latches and diagnostics clear.
+    when(!evqPersistCtl) {
+      hwCqCfgBaseLo := 0.U
+      hwCqCfgBaseHi := 0.U
+      hwCqCfgSize := 0.U
+      hwCqCfgEntry := 0.U
+      hwCqConfigured := false.B
+      hwCqBaseLo := 0.U
+      hwCqBaseHi := 0.U
+      hwCqSize := 0.U
+      hwCqEntry := 0.U
+      hwCqEnable := false.B
+      hwCqIrqMask := 0.U
+      evqCoalesceEn := false.B
+      evqThreshold := 1.U
+      evqTimer := 0.U
+    }
     hwCqIrqStatus := 0.U
     hwCqFaultLatched := false.B
     hwCqTail := 0.U
@@ -1730,13 +1825,29 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     hwCqDmaBase := 0.U
     hwCqDmaEntry := 0.U
     hwCqDmaSize := 0.U
-    hwCqDmaW1 := 0.U
     hwCqDmaSeq := 0.U
+    hwCqDmaW1 := 0.U
     hwCqDmaFenceLo := 0.U
     hwCqDmaFenceHi := 0.U
     hwCqDmaHead := 0.U
     hwCqDmaPayload := 0.U
     hwCqDmaStartCycle := 0.U
+    hwCqQHead := 0.U
+    hwCqQTail := 0.U
+    hwCqQCount := 0.U
+    evqEnqueued := 0.U
+    evqDiscarded := 0.U
+    evqFullRejects := 0.U
+    evqHighWater := 0.U
+    evqPendCount := 0.U
+    evqEvents := 0.U
+    evqRaised := 0.U
+    evqThreshHits := 0.U
+    evqTimerHits := 0.U
+    evqLastIrqCycles := 0.U
+    evqTimerActive := false.B
+    evqTimerStart := 0.U
+    evqLastSubmit := 0.U
   }.otherwise {
     // Plain register writes (config staging, IRQ mask, event staging).
     when(hwCqWrEn) {
@@ -1747,9 +1858,6 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
         is(0x10.U(8.W)) { hwCqCfgSize := hwCqWrData }
         is(0x14.U(8.W)) { hwCqCfgEntry := hwCqWrData }
         is(0x54.U(8.W)) { hwCqIrqMask := hwCqWrData(1, 0) }
-        is(0x58.U(8.W)) {
-          hwCqIrqStatus := hwCqIrqStatus & ~hwCqWrData(1, 0)
-        }
         is(0x80.U(8.W)) { hwCqEvW1 := hwCqWrData }
         is(0x84.U(8.W)) { hwCqEvHead := hwCqWrData }
         is(0x88.U(8.W)) { hwCqEvPayload := hwCqWrData }
@@ -1757,8 +1865,27 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
         is(0x90.U(8.W)) { hwCqEvFenceHi := hwCqWrData }
       }
     }
+    // A2g host event-queue/coalescing window writes (host-only). Event
+    // staging shares the firmware mirror registers and submit validation.
+    when(evqHostWr) {
+      switch(evqWrOff) {
+        is(0x00.U(8.W)) { evqCoalesceEn := evqWrData(0) }
+        is(0x04.U(8.W)) {
+          val thr = evqWrData(7, 0)
+          evqThreshold := Mux(thr === 0.U, 1.U(8.W),
+            Mux(thr > 16.U, 16.U(8.W), thr))
+        }
+        is(0x08.U(8.W)) { evqTimer := evqWrData }
+        is(0x0c.U(8.W)) { evqPersistCtl := evqWrData(0) }
+        is(0x48.U(8.W)) { hwCqEvW1 := evqWrData }
+        is(0x4c.U(8.W)) { hwCqEvHead := evqWrData }
+        is(0x50.U(8.W)) { hwCqEvPayload := evqWrData }
+        is(0x54.U(8.W)) { hwCqEvFenceLo := evqWrData }
+        is(0x58.U(8.W)) { hwCqEvFenceHi := evqWrData }
+      }
+    }
 
-    // Abort/reset path or normal DMA/enqueue state machine.
+    // Abort/reset path or normal queue enqueue/DMA state machine.
     when(hwCqAbortNow) {
       when(hwCqDmaState =/= hwCqDmaIdle && !hwCqDmaAbort) {
         hwCqAborts := hwCqAborts + 1.U
@@ -1766,50 +1893,74 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       when(hwCqDmaState === hwCqDmaReq) {
         hwCqDmaState := hwCqDmaIdle
         hwCqDmaAbort := false.B
-        hwCqEvDone := true.B
       }.elsewhen(hwCqDmaState === hwCqDmaBusy) {
         when(extDmaResp) {
           hwCqWrites := hwCqWrites + 1.U
           hwCqDmaState := hwCqDmaIdle
           hwCqDmaAbort := false.B
-          hwCqEvDone := true.B
         }.elsewhen(extDmaFault) {
           hwCqDmaState := hwCqDmaIdle
           hwCqDmaAbort := false.B
-          hwCqEvDone := true.B
         }.otherwise {
           hwCqDmaAbort := true.B
         }
       }.otherwise {
         hwCqDmaAbort := false.B
       }
+      when(hwCqDmaState =/= hwCqDmaIdle || hwCqQCount =/= 0.U) {
+        hwCqEvDone := true.B
+      }
+      when(hwCqQCount =/= 0.U) {
+        evqDiscarded := evqDiscarded + hwCqQCount
+      }
+      hwCqQHead := 0.U
+      hwCqQTail := 0.U
+      hwCqQCount := 0.U
+      evqHighWater := 0.U
     }.otherwise {
+      // Event submission validation and FIFO enqueue (any DMA state). A
+      // second event while one record is in flight is queued up to depth 8;
+      // a submission when the FIFO is full faults loudly with code 7.
+      when(hwCqEvSubmitPulse && !hwCqDmaFaultNow) {
+        when(!hwCqEnabled) {
+          hwCqSetFault(4, 1, 4, hwCqEvW1, 0.U, hwCqEvW1)
+          evqLastSubmit := 4.U
+          when(!hwCqBusy) { hwCqEvDone := true.B }
+        }.elsewhen(hwCqEvBad) {
+          hwCqSetFault(6, 1, 4, hwCqEvW1, 0.U, hwCqEvW1)
+          evqLastSubmit := 6.U
+          when(!hwCqBusy) { hwCqEvDone := true.B }
+        }.elsewhen(hwCqFull) {
+          hwCqSetFault(7, 1, 4, hwCqEvW1, 0.U, hwCqEvW1)
+          evqFullRejects := evqFullRejects + 1.U
+          evqLastSubmit := 7.U
+          when(!hwCqBusy) { hwCqEvDone := true.B }
+        }.otherwise {
+          hwCqSubmitAccept := true.B
+          hwCqEvDone := false.B
+          evqLastSubmit := 0.U
+        }
+      }
+      // DMA FSM: pop the oldest queued event only while idle, so records
+      // drain strictly in FIFO order and each one commits atomically after
+      // all 8 or 16 dwords complete.
       when(hwCqDmaState === hwCqDmaIdle) {
-        when(hwCqEvSubmitPulse) {
-          when(!hwCqEnabled) {
-            hwCqSetFault(4, 1, 4, hwCqEvW1, 0.U, hwCqEvW1)
-            hwCqEvDone := true.B
-          }.elsewhen(hwCqEvBad) {
-            hwCqSetFault(6, 1, 4, hwCqEvW1, 0.U, hwCqEvW1)
-            hwCqEvDone := true.B
-          }.otherwise {
-            hwCqDmaState := hwCqDmaReq
-            hwCqDmaWord := 0.U
-            hwCqDmaTotal :=
-              Mux(hwCqEntry === 64.U(32.W), 16.U(5.W), 8.U(5.W))
-            hwCqDmaAbort := false.B
-            hwCqDmaBase := hwCqBaseLo + hwCqTail
-            hwCqDmaEntry := hwCqEntry
-            hwCqDmaSize := hwCqSize
-            hwCqDmaW1 := hwCqEvW1
-            hwCqDmaSeq := hwCqSeq
-            hwCqDmaFenceLo := hwCqEvFenceLo
-            hwCqDmaFenceHi := hwCqEvFenceHi
-            hwCqDmaHead := hwCqEvHead
-            hwCqDmaPayload := hwCqEvPayload
-            hwCqDmaStartCycle := mcuCycleCount
-            hwCqEvDone := false.B
-          }
+        when(hwCqPop) {
+          hwCqDmaState := hwCqDmaReq
+          hwCqDmaWord := 0.U
+          hwCqDmaTotal :=
+            Mux(hwCqEntry === 64.U(32.W), 16.U(5.W), 8.U(5.W))
+          hwCqDmaAbort := false.B
+          hwCqDmaBase := hwCqBaseLo + hwCqTail
+          hwCqDmaEntry := hwCqEntry
+          hwCqDmaSize := hwCqSize
+          hwCqDmaW1 := hwCqFifoW1(hwCqQHead)
+          hwCqDmaSeq := hwCqSeq
+          hwCqDmaFenceLo := hwCqFifoFenceLo(hwCqQHead)
+          hwCqDmaFenceHi := hwCqFifoFenceHi(hwCqQHead)
+          hwCqDmaHead := hwCqFifoHead(hwCqQHead)
+          hwCqDmaPayload := hwCqFifoPayload(hwCqQHead)
+          hwCqDmaStartCycle := mcuCycleCount
         }
       }.elsewhen(hwCqDmaState === hwCqDmaReq) {
         when(extDmaAccept) { hwCqDmaState := hwCqDmaBusy }
@@ -1819,7 +1970,6 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
           when(hwCqDmaAbort) {
             hwCqDmaState := hwCqDmaIdle
             hwCqDmaAbort := false.B
-            hwCqEvDone := true.B
           }.elsewhen(hwCqDmaWord === (hwCqDmaTotal - 1.U)) {
             hwCqTail := (hwCqTail + hwCqDmaEntry) & (hwCqDmaSize - 1.U)
             hwCqCount := hwCqCount + 1.U
@@ -1827,10 +1977,12 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
             hwCqLastRecord := hwCqDmaW1
             hwCqCommits := hwCqCommits + 1.U
             hwCqLastCycles := mcuCycleCount - hwCqDmaStartCycle
-            hwCqIrqStatus := hwCqIrqStatus | 1.U
+            hwCqCommitPulse := true.B
+            when(hwCqQCount === 0.U && !hwCqSubmitAccept) {
+              hwCqEvDone := true.B
+            }
             hwCqDmaState := hwCqDmaIdle
             hwCqDmaAbort := false.B
-            hwCqEvDone := true.B
           }.otherwise {
             hwCqDmaWord := hwCqDmaWord + 1.U
             hwCqDmaState := hwCqDmaReq
@@ -1839,20 +1991,44 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
           when(hwCqDmaAbort) {
             hwCqDmaState := hwCqDmaIdle
             hwCqDmaAbort := false.B
-            hwCqEvDone := true.B
           }.otherwise {
             hwCqSetFault(8, 2, 5, hwCqDmaWordAddr, 0.U, hwCqDmaWord)
+            hwCqEvDone := true.B
             hwCqDmaState := hwCqDmaIdle
             hwCqDmaAbort := false.B
-            hwCqEvDone := true.B
           }
         }
       }
-      // A second submit while a record is active is rejected loudly.
-      when(hwCqEvSubmitPulse && hwCqDmaState =/= hwCqDmaIdle) {
-        hwCqSetFault(5, 1, 4, hwCqEvW1, 0.U, hwCqEvW1)
-        hwCqEvDone := true.B
+      // FIFO pointer/count and high-water updates, or discard pending events
+      // when an active DMA record faults (already-staged events stop cleanly).
+      val hwCqQCountNext = Mux(hwCqSubmitAccept,
+        Mux(hwCqPop, hwCqQCount, hwCqQCount + 1.U(4.W)),
+        Mux(hwCqPop, hwCqQCount - 1.U(4.W), hwCqQCount))
+      when(hwCqDmaFaultNow) {
+        when(hwCqQCount =/= 0.U) {
+          evqDiscarded := evqDiscarded + hwCqQCount
+        }
+        hwCqQHead := 0.U
+        hwCqQTail := 0.U
+        hwCqQCount := 0.U
+        evqHighWater := 0.U
+      }.otherwise {
+        when(hwCqPop) { hwCqQHead := hwCqQHead + 1.U }
+        when(hwCqSubmitAccept) {
+          hwCqFifoW1(hwCqQTail) := hwCqEvW1
+          hwCqFifoHead(hwCqQTail) := hwCqEvHead
+          hwCqFifoPayload(hwCqQTail) := hwCqEvPayload
+          hwCqFifoFenceLo(hwCqQTail) := hwCqEvFenceLo
+          hwCqFifoFenceHi(hwCqQTail) := hwCqEvFenceHi
+          hwCqQTail := hwCqQTail + 1.U
+          evqEnqueued := evqEnqueued + 1.U
+        }
+        hwCqQCount := hwCqQCountNext
+        when(hwCqQCountNext > evqHighWater) {
+          evqHighWater := hwCqQCountNext
+        }
       }
+
     }
 
     // Host commands (reset has priority over wipe/apply if combined).
@@ -1873,23 +2049,26 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       hwCqLastRecord := 0.U
       hwCqLastCycles := 0.U
       hwCqFaultLatched := false.B
-      hwCqIrqStatus := 0.U
       hwCqEvW1 := 0.U
       hwCqEvHead := 0.U
       hwCqEvPayload := 0.U
       hwCqEvFenceLo := 0.U
       hwCqEvFenceHi := 0.U
-      hwCqEvDone := hwCqDmaState =/= hwCqDmaIdle
+      hwCqEvDone := hwCqBusy
       hwCqDmaState := hwCqDmaIdle
       hwCqDmaAbort := false.B
+      evqCoalesceEn := false.B
+      evqThreshold := 1.U
+      evqTimer := 0.U
+      evqLastSubmit := 0.U
     }.elsewhen(hwCqCmdWipe) {
       hwCqTail := 0.U
       hwCqCount := 0.U
       hwCqSeq := 0.U
       hwCqLastRecord := 0.U
       hwCqLastCycles := 0.U
-      hwCqIrqStatus := 0.U
       hwCqEvDone := true.B
+      evqLastSubmit := 0.U
     }.elsewhen(hwCqCmdApply) {
       when(hwCqCfgBaseBad) {
         hwCqSetFault(1, 0, 1, hwCqCfgBaseLo, hwCqCfgBaseHi,
@@ -1913,15 +2092,87 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
         hwCqLastRecord := 0.U
         hwCqLastCycles := 0.U
         hwCqFaultLatched := false.B
-        hwCqIrqStatus := 0.U
         hwCqCfgCount := hwCqCfgCount + 1.U
-        // An apply while idle presents a clean event-done=0; if it aborted an
-        // active event, keep event-done set so the firmware submitter exits.
-        when(hwCqDmaState === hwCqDmaIdle) { hwCqEvDone := false.B }
+        evqLastSubmit := 0.U
+        // An apply while idle/empty presents a clean event-done=0; if it
+        // aborted an active/queued event, keep event-done set so the
+        // firmware submitter exits after the at-most-one in-flight word
+        // drains.
+        when(hwCqBusy) { hwCqEvDone := true.B }
+          .otherwise { hwCqEvDone := false.B }
       }
     }
-  }
+        // Completion IRQ coalescing + W1C/clear semantics. Faults remain
+        // immediate; completion raises immediately when coalescing is disabled
+        // (preserving A2e default behavior), or on threshold/timer expiry.
+        val evqStatusAfterW1C = (hwCqIrqStatus & ~hwCqIrqClearMask) |
+          Mux(hwCqFaultPulse, 2.U(2.W), 0.U(2.W))
+        val evqPendBase = Mux(hwCqIrqClearMask(0), 0.U(32.W),
+          evqPendCount)
+        val evqCommitInc = Mux(hwCqCommitPulse, 1.U(32.W), 0.U(32.W))
+        val evqPendAfter = evqPendBase + evqCommitInc
+        val evqStatusBit0Base = evqStatusAfterW1C(0)
+        val evqThresholdHitNow = hwCqCommitPulse && evqCoalesceEn &&
+          !evqStatusBit0Base && (evqPendAfter >= evqThreshold)
+        val evqImmediateRaise = hwCqCommitPulse && !evqCoalesceEn &&
+          !evqStatusBit0Base
+        val evqTimerCfgActive = evqCoalesceEn && (evqTimer =/= 0.U)
+        val evqTimerBaseActive = evqTimerActive && !hwCqIrqClearMask(0)
+        val evqTimerElapsed = mcuCycleCount - evqTimerStart
+        val evqTimerExpireNow = evqTimerBaseActive && evqTimerCfgActive &&
+          !evqStatusBit0Base && !evqThresholdHitNow &&
+          !evqImmediateRaise && (evqTimerElapsed >= evqTimer)
+        val evqRaiseNow = evqImmediateRaise || evqThresholdHitNow ||
+          evqTimerExpireNow
+        val evqStartUsed = Mux(evqPendBase === 0.U, mcuCycleCount,
+          evqTimerStart)
+        val evqLatencyNow = mcuCycleCount - evqStartUsed
+        val evqCmdClearAll = hwCqCmdReset || hwCqCmdWipe || hwCqApplyValid
+        when(evqCmdClearAll) {
+          hwCqIrqStatus := 0.U
+          evqPendCount := 0.U
+          evqTimerActive := false.B
+          evqTimerStart := 0.U
+          evqEvents := evqEvents + evqCommitInc
+        }.otherwise {
+          hwCqIrqStatus := Cat(evqStatusAfterW1C(1),
+            evqStatusAfterW1C(0) || evqRaiseNow)
+          evqPendCount := evqPendAfter
+          evqEvents := evqEvents + evqCommitInc
+          when(evqRaiseNow) {
+            evqRaised := evqRaised + 1.U
+            evqLastIrqCycles := evqLatencyNow
+          }
+          when(evqThresholdHitNow) {
+            evqThreshHits := evqThreshHits + 1.U
+          }
+          when(evqTimerExpireNow) {
+            evqTimerHits := evqTimerHits + 1.U
+          }
+          when(hwCqCommitPulse && evqPendBase === 0.U) {
+            evqTimerStart := mcuCycleCount
+          }
+          when(hwCqIrqClearMask(0) && !hwCqCommitPulse) {
+            evqTimerStart := 0.U
+          }
+          when(evqRaiseNow) {
+            evqTimerActive := false.B
+          }.elsewhen(hwCqCommitPulse) {
+            evqTimerActive := evqCoalesceEn && evqTimerCfgActive &&
+              (evqPendBase === 0.U || evqTimerBaseActive)
+          }.otherwise {
+            when(hwCqIrqClearMask(0)) {
+              evqTimerActive := false.B
+            }.elsewhen(!evqCoalesceEn || !evqTimerCfgActive ||
+                evqTimerExpireNow) {
+              evqTimerActive := false.B
+            }.otherwise {
+              evqTimerActive := evqTimerBaseActive
+            }
+          }
+        }
 
+  }
   // ---------------------------------------------------------- status / CP wiring
   for (i <- 0 until nCpCtx) {
     io.cp.rings(i).enable := cpEnable(i)

@@ -2570,7 +2570,8 @@ ABI slice + G7.4a nested-IRQ/idle firmware + G7.7 compute workgroup-boundary
 preemption/restore + A1c bounded dedicated queue-engine classes/cross-engine
 wait/kernel command-interface control ring + A2d queue-state persistence/
 device-memory completion records + A2e bounded hardware completion-queue
-writer/DMA with IRQ/status evidence). The `CommandProcessor` now
+writer/DMA with IRQ/status evidence, A2g bounded 8-entry pending-event queue/
+backpressure and opt-in completion-IRQ coalescing/persistence). The `CommandProcessor` now
 has four hardware ring contexts: per-context base/size/head/tail, doorbell,
 fence sequence/ack, IRQ status/mask, fault latch, debug scratch, reset and
 priority/preempt controls. A command-boundary scheduler applies strict 2-bit
@@ -2758,12 +2759,17 @@ replaces that write path with one host-configured hardware completion-queue
 writer/DMA engine (32/64-byte little-endian records, precise config fault
 evidence, completion/fault IRQ status and top-level host IRQ line) integrated
 with the firmware scheduler's existing event flow while keeping A2d as the
-default when disabled. Remaining completion-queue gaps are explicit: one
-outstanding event at a time rather than a multi-entry/scatter-gather ring, no
+default when disabled. A2g adds a bounded eight-entry pending-event FIFO (active record plus eight
+staged events) with strict in-order atomic record commits, precise full-
+rejection/backpressure, opt-in threshold/timer completion-IRQ coalescing (fault
+IRQ immediate, default immediate completion preserved) and opt-in warm-
+reset configuration persistence. Remaining completion-queue gaps are explicit:
+no scatter/gather descriptor ring or multiple hardware rings, no
 MSI/message-signalled interrupt or protected consumer doorbell, no separate
 top-level DMA master/engine-cache maintenance beyond the MCU aperture/device
-IOMMU path, and partial at-most-one-word residue possible on abort; see
-`docs/11-gpu-mcu.md` §3.1g/§4.15 and `docs/06-verification.md`.
+IOMMU path, no chip-power-loss persistence, and partial in-flight-word residue
+possible on abort; see `docs/11-gpu-mcu.md` §3.1g/§3.1h/§4.15/§4.16 and
+`docs/06-verification.md`.
 
 **Deliverables:** multi-ring CP; context save/restore; preemption; production
 firmware; driver ABI; per-context reset. **Exit criteria:** (a) multi-context
