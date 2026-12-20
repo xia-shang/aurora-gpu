@@ -1191,7 +1191,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
         const uint64_t max_tris =
             static_cast<uint64_t>(job.prim_count) * 8u *
             job.instance_count;
-        const uint64_t tri_stride = job.attr2_offset ? 192u : 128u;
+        const uint64_t tri_stride = job.attr3_offset ? 256u
+                                     : job.attr2_offset ? 192u : 128u;
         const uint64_t vertex_span =
             static_cast<uint64_t>(job.vertex_count) * job.in_stride;
         const uint64_t instance_span =
@@ -1229,7 +1230,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
             }
         }
     } else {
-        const uint64_t tri_stride = job.attr2_offset ? 192u : 128u;
+        const uint64_t tri_stride = job.attr3_offset ? 256u
+                                     : job.attr2_offset ? 192u : 128u;
         if (!map_address(rel, job.vertex_base,
                          static_cast<uint64_t>(job.triangle_count) *
                              tri_stride, &vb, &err)) {
@@ -1238,9 +1240,10 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
         }
     }
     const bool raster_msaa = job.samples == 4 || job.samples == 8;
+    const bool raster_ext = job.attr3_offset != 0 || job.attr4_offset != 0;
     const uint64_t raster_record_bytes =
-        raster_msaa ? (job.derivatives ? 192u : 128u)
-                    : (job.derivatives ? 128u : 64u);
+        64u + (raster_msaa ? 64u : 0u) + (job.derivatives ? 64u : 0u) +
+        (raster_ext ? 64u : 0u);
     if (!map_address(rel, job.fragment_base, raster_record_bytes, &frag, &err))
         return failure(FaultCode::PageFault, "raster fragment buffer: " + err);
     if (!map_address(rel, job.count_addr, 4, &count, &err))
@@ -1282,8 +1285,12 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.samples) + " " +
                   std::to_string(job.derivatives ? 1 : 0) + " " +
                   std::to_string(job.sample_shading ? 1 : 0) + " " +
-                  std::to_string(job.shaded_samples) + " K " +
-                  std::to_string(job.prim_kind) + " " +
+                  std::to_string(job.shaded_samples) +
+                  ((job.attr3_offset != 0 || job.attr4_offset != 0)
+                       ? " V " + std::to_string(job.attr3_offset) + " " +
+                             std::to_string(job.attr4_offset)
+                       : std::string()) +
+                  " K " + std::to_string(job.prim_kind) + " " +
                   std::to_string(job.point_size) + " " +
                   std::to_string(job.line_width) + " P " +
                   std::to_string(job.topology) + " " +
@@ -1312,8 +1319,12 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.samples) + " " +
                   std::to_string(job.derivatives ? 1 : 0) + " " +
                   std::to_string(job.sample_shading ? 1 : 0) + " " +
-                  std::to_string(job.shaded_samples) + " K " +
-                  std::to_string(job.prim_kind) + " " +
+                  std::to_string(job.shaded_samples) +
+                  ((job.attr3_offset != 0 || job.attr4_offset != 0)
+                       ? " V " + std::to_string(job.attr3_offset) + " " +
+                             std::to_string(job.attr4_offset)
+                       : std::string()) +
+                  " K " + std::to_string(job.prim_kind) + " " +
                   std::to_string(job.point_size) + " " +
                   std::to_string(job.line_width) + "\n";
     }

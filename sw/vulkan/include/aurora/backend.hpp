@@ -984,29 +984,40 @@ struct RasterJob {
     // record then carries interpolated 1/w in word 5 and the four attributes
     // in words 8..11. Zero keeps the legacy flat-only ABI.
     uint32_t attr_offset = 0;
-    // G6.2 second varying block and interpolation mode. When `attr2_offset`
-    // is non-zero the assembler/rasterizer use the extended 192-byte
-    // triangle-record layout. `interp_mode` bit0/bit1 select screen-linear
-    // (noperspective) interpolation for block 0/1; bit2/bit3 select averaged
-    // centroid interpolation for block 0/1 (round-nearest Q16.16 average of
-    // the covered sample positions; sample shading overrides centroid with
-    // the selected sample position).
+    // G6.2 second varying block and G6.2e third/fourth blocks. Non-zero
+    // `attr2_offset` selects the 192-byte triangle-record layout (blocks
+    // 0/1); non-zero `attr3_offset` selects the 256-byte layout carrying
+    // blocks 0..3 (four lines: base v0/v1/v2, block1, block2, block3+brief
+    // flat/primitive trailer) and `attr4_offset` fills the fourth block.
+    // The assembler faults on a missing/duplicate/unaligned predecessor.
+    // `interp_mode` bit0/bit1 select screen-linear (noperspective)
+    // interpolation for blocks 0/1; bits4/5 select noperspective for blocks
+    // 2/3; bits2/3 and bits6/7 select averaged centroid interpolation for
+    // blocks 0/1 and 2/3 (round-nearest Q16.16 average of the covered sample
+    // positions; sample shading overrides centroid with the selected sample
+    // position).
     uint32_t attr2_offset = 0;
+    uint32_t attr3_offset = 0;
+    uint32_t attr4_offset = 0;
     uint32_t interp_mode = 0;
-    // G6.2d/G6.5i: request ddx/ddy for both interpolated blocks. The
-    // rasterizer appends a derivative line with ddx0/ddy0/ddx1/ddy1. At 1x
-    // it is line 1 (128-byte record); at 4x/8x MSAA it is line 2 after the
-    // MSAA side record (192-byte record).  The derivative uses the unqualified
-    // interpolation plane at the anchor (pixel centre, or selected sample
-    // position under sample shading).
+    // G6.2d/G6.5i: request ddx/ddy for the first two interpolated blocks.
+    // The rasterizer appends a 64-byte derivative line with
+    // ddx0/ddy0/ddx1/ddy1. At 1x it is byte offset 64; at 4x/8x MSAA it is
+    // byte offset 128 after the MSAA side record. G6.2e keeps that line and
+    // offset unchanged for 3/4 blocks and appends the block2/3 extension as
+    // the final 64-byte line (so record sizes are 64/128/192/256 bytes).
+    // The derivative uses the unqualified interpolation plane at the anchor
+    // (pixel centre, or selected sample position under sample shading).
     bool derivatives = false;
 
     // G6.5: fixed-pattern sample count (1, 4 or 8). At 4x/8x the rasterizer
-    // writes a 128-byte fragment record: line 0 is the A20 record above and
-    // line 1 carries the coverage mask (word 16, 4 or 8 bits) plus the N
+    // writes a 128-byte base fragment record: line 0 is the A20 record above
+    // and line 1 carries the coverage mask (word 16, 4 or 8 bits) plus the N
     // 24-bit sample depths (words 17..20 at 4x, words 17..24 at 8x).  With
-    // `derivatives` a third 64-byte line carries the derivative block
-    // (192-byte record).  Unsupported counts are rejected by the backend.
+    // `derivatives` the derivative line follows the MSAA side line
+    // (192-byte record for <=2 blocks); G6.2e appends the block2/3 extension
+    // line last (128/192/256 bytes for 3/4-block jobs). Unsupported counts
+    // are rejected by the backend.
     uint32_t samples = 1;
     // G6.5 sample-rate shading (4x/8x only): one fragment record per selected
     // covered sample, with sample-position depth/varyings and the sample

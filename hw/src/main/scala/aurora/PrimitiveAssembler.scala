@@ -78,6 +78,11 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   // 192-byte triangle-record layout with another four Q8.24 words per vertex.
   // Requires attrOffset to be non-zero.
   val attr2Offset = Input(UInt(16.W))
+  // G6.2e third/fourth varying blocks (blocks 2/3): non-zero selects the
+  // 256-byte extended triangle-record layout (blocks 0..3, 4 lines) and
+  // requires the preceding offset to be non-zero.
+  val attr3Offset = Input(UInt(16.W))
+  val attr4Offset = Input(UInt(16.W))
   val busy = Output(Bool())
   val done = Output(Bool())
   val triCount = Output(UInt(32.W))
@@ -167,6 +172,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val attr2_1 = SInt(32.W)
     val attr2_2 = SInt(32.W)
     val attr2_3 = SInt(32.W)
+    val attr3_0 = SInt(32.W)
+    val attr3_1 = SInt(32.W)
+    val attr3_2 = SInt(32.W)
+    val attr3_3 = SInt(32.W)
+    val attr4_0 = SInt(32.W)
+    val attr4_1 = SInt(32.W)
+    val attr4_2 = SInt(32.W)
+    val attr4_3 = SInt(32.W)
     val finite = Bool()
   }
 
@@ -184,9 +197,17 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val attr2_1 = SInt(32.W)
     val attr2_2 = SInt(32.W)
     val attr2_3 = SInt(32.W)
+    val attr3_0 = SInt(32.W)
+    val attr3_1 = SInt(32.W)
+    val attr3_2 = SInt(32.W)
+    val attr3_3 = SInt(32.W)
+    val attr4_0 = SInt(32.W)
+    val attr4_1 = SInt(32.W)
+    val attr4_2 = SInt(32.W)
+    val attr4_3 = SInt(32.W)
   }
 
-  private val stEnc = Enum(34)
+  private val stEnc = Enum(40)
   val sIdle = stEnc(0)
   val sPosReq = stEnc(1)
   val sPosWait = stEnc(2)
@@ -221,6 +242,12 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val sIdxReq = stEnc(31)
   val sIdxWait = stEnc(32)
   val sClipLine = stEnc(33)
+  val sAttr3Req = stEnc(34)
+  val sAttr3Wait = stEnc(35)
+  val sAttr4Req = stEnc(36)
+  val sAttr4Wait = stEnc(37)
+  val sWr3 = stEnc(38)
+  val sWr3Wait = stEnc(39)
 
   val state = RegInit(sIdle)
   val busy = RegInit(false.B)
@@ -261,8 +288,12 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val payloadOffset = RegInit(0.U(16.W))
   val attrOffset = RegInit(0.U(16.W))
   val attr2Offset = RegInit(0.U(16.W))
+  val attr3Offset = RegInit(0.U(16.W))
+  val attr4Offset = RegInit(0.U(16.W))
   val interp = attrOffset =/= 0.U
   val interp2 = attr2Offset =/= 0.U
+  val interp3 = attr3Offset =/= 0.U
+  val interp4 = attr4Offset =/= 0.U
 
   val inTris = RegInit(0.U(32.W))
   val maxOutTris = RegInit(0.U(32.W))
@@ -377,7 +408,20 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       ((io.attrOffset === 0.U) || (io.attr2Offset(1, 0) =/= 0.U) ||
        (io.attr2Offset > (io.inStride - 16.U)) ||
        (io.attr2Offset(5, 0) > 48.U) ||
-       (io.attr2Offset === io.attrOffset)))
+       (io.attr2Offset === io.attrOffset))) ||
+    (io.attr3Offset =/= 0.U &&
+      ((io.attr2Offset === 0.U) || (io.attr3Offset(1, 0) =/= 0.U) ||
+       (io.attr3Offset > (io.inStride - 16.U)) ||
+       (io.attr3Offset(5, 0) > 48.U) ||
+       (io.attr3Offset === io.attrOffset) ||
+       (io.attr3Offset === io.attr2Offset))) ||
+    (io.attr4Offset =/= 0.U &&
+      ((io.attr3Offset === 0.U) || (io.attr4Offset(1, 0) =/= 0.U) ||
+       (io.attr4Offset > (io.inStride - 16.U)) ||
+       (io.attr4Offset(5, 0) > 48.U) ||
+       (io.attr4Offset === io.attrOffset) ||
+       (io.attr4Offset === io.attr2Offset) ||
+       (io.attr4Offset === io.attr3Offset)))
 
   // ----------------------------------------------------- float -> Q32.32
   /** Convert an IEEE-754 binary32 bit pattern to signed Q32.32. Subnormals
@@ -473,6 +517,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     out.attr2_1 := v.attr2_1
     out.attr2_2 := v.attr2_2
     out.attr2_3 := v.attr2_3
+    out.attr3_0 := v.attr3_0
+    out.attr3_1 := v.attr3_1
+    out.attr3_2 := v.attr3_2
+    out.attr3_3 := v.attr3_3
+    out.attr4_0 := v.attr4_0
+    out.attr4_1 := v.attr4_1
+    out.attr4_2 := v.attr4_2
+    out.attr4_3 := v.attr4_3
     out
   }
 
@@ -596,13 +648,21 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val attr2Addr = curVertAddr + attr2Offset.pad(c.addrBits)
   val attr2LineAddr = alignDown64(attr2Addr)
   val attr2Off = attr2Addr(5, 0)
+  val attr3Addr = curVertAddr + attr3Offset.pad(c.addrBits)
+  val attr3LineAddr = alignDown64(attr3Addr)
+  val attr3Off = attr3Addr(5, 0)
+  val attr4Addr = curVertAddr + attr4Offset.pad(c.addrBits)
+  val attr4LineAddr = alignDown64(attr4Addr)
+  val attr4Off = attr4Addr(5, 0)
 
   def extractWord(bits: UInt, off: UInt): UInt =
     (bits >> (off << 3))(31, 0)
 
   // Triangle-record stride: 128 bytes in the legacy and single-varying
-  // layouts, 192 bytes when the second attribute block is present.
-  val triStrideBytes = Mux(interp2, 192.U(16.W), 128.U(16.W))
+  // layouts, 192 bytes when the second attribute block is present, and 256
+  // bytes when the third/fourth block selects the extended layout.
+  val triStrideBytes = Mux(interp3, 256.U(16.W),
+    Mux(interp2, 192.U(16.W), 128.U(16.W)))
   def triRecAddr(byte: Int): UInt =
     (triBase + (outTris * triStrideBytes).pad(c.addrBits) +
       byte.U(c.addrBits.W))(c.addrBits - 1, 0)
@@ -664,6 +724,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         payloadOffset := io.payloadOffset
         attrOffset := io.attrOffset
         attr2Offset := io.attr2Offset
+        attr3Offset := io.attr3Offset
+        attr4Offset := io.attr4Offset
         inTris := io.primCount
         maxOutTris := io.primCount * TrisPerInput.U *
           Mux(io.instanceCount === 0.U, 1.U, io.instanceCount)
@@ -763,6 +825,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         inV(vfetch).attr2_1 := 0.S
         inV(vfetch).attr2_2 := 0.S
         inV(vfetch).attr2_3 := 0.S
+        inV(vfetch).attr3_0 := 0.S
+        inV(vfetch).attr3_1 := 0.S
+        inV(vfetch).attr3_2 := 0.S
+        inV(vfetch).attr3_3 := 0.S
+        inV(vfetch).attr4_0 := 0.S
+        inV(vfetch).attr4_1 := 0.S
+        inV(vfetch).attr4_2 := 0.S
+        inV(vfetch).attr4_3 := 0.S
         when(payloadOffset =/= 0.U) { state := sPayReq }
           .elsewhen(attrOffset =/= 0.U) { state := sAttrReq }
           .otherwise { state := sNextVert }
@@ -815,6 +885,42 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         inV(vfetch).attr2_1 := f32ToQ24(extractWord(line, attr2Off + 4.U))
         inV(vfetch).attr2_2 := f32ToQ24(extractWord(line, attr2Off + 8.U))
         inV(vfetch).attr2_3 := f32ToQ24(extractWord(line, attr2Off + 12.U))
+        when(attr3Offset =/= 0.U) { state := sAttr3Req }
+          .otherwise { state := sNextVert }
+      }
+    }
+
+    is(sAttr3Req) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := attr3LineAddr
+      when(io.mem.req.ready) { state := sAttr3Wait }
+    }
+
+    is(sAttr3Wait) {
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        inV(vfetch).attr3_0 := f32ToQ24(extractWord(line, attr3Off))
+        inV(vfetch).attr3_1 := f32ToQ24(extractWord(line, attr3Off + 4.U))
+        inV(vfetch).attr3_2 := f32ToQ24(extractWord(line, attr3Off + 8.U))
+        inV(vfetch).attr3_3 := f32ToQ24(extractWord(line, attr3Off + 12.U))
+        when(attr4Offset =/= 0.U) { state := sAttr4Req }
+          .otherwise { state := sNextVert }
+      }
+    }
+
+    is(sAttr4Req) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := attr4LineAddr
+      when(io.mem.req.ready) { state := sAttr4Wait }
+    }
+
+    is(sAttr4Wait) {
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        inV(vfetch).attr4_0 := f32ToQ24(extractWord(line, attr4Off))
+        inV(vfetch).attr4_1 := f32ToQ24(extractWord(line, attr4Off + 4.U))
+        inV(vfetch).attr4_2 := f32ToQ24(extractWord(line, attr4Off + 8.U))
+        inV(vfetch).attr4_3 := f32ToQ24(extractWord(line, attr4Off + 12.U))
         state := sNextVert
       }
     }
@@ -901,6 +1007,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       isect.attr2_1 := interpAttr(a.attr2_1, b.attr2_1, t)
       isect.attr2_2 := interpAttr(a.attr2_2, b.attr2_2, t)
       isect.attr2_3 := interpAttr(a.attr2_3, b.attr2_3, t)
+      isect.attr3_0 := interpAttr(a.attr3_0, b.attr3_0, t)
+      isect.attr3_1 := interpAttr(a.attr3_1, b.attr3_1, t)
+      isect.attr3_2 := interpAttr(a.attr3_2, b.attr3_2, t)
+      isect.attr3_3 := interpAttr(a.attr3_3, b.attr3_3, t)
+      isect.attr4_0 := interpAttr(a.attr4_0, b.attr4_0, t)
+      isect.attr4_1 := interpAttr(a.attr4_1, b.attr4_1, t)
+      isect.attr4_2 := interpAttr(a.attr4_2, b.attr4_2, t)
+      isect.attr4_3 := interpAttr(a.attr4_3, b.attr4_3, t)
       isect.finite := true.B
 
       def writeDst(idx: UInt, v: ClipVertex): Unit = {
@@ -970,6 +1084,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       isect.attr2_1 := interpAttr(a.attr2_1, b.attr2_1, t)
       isect.attr2_2 := interpAttr(a.attr2_2, b.attr2_2, t)
       isect.attr2_3 := interpAttr(a.attr2_3, b.attr2_3, t)
+      isect.attr3_0 := interpAttr(a.attr3_0, b.attr3_0, t)
+      isect.attr3_1 := interpAttr(a.attr3_1, b.attr3_1, t)
+      isect.attr3_2 := interpAttr(a.attr3_2, b.attr3_2, t)
+      isect.attr3_3 := interpAttr(a.attr3_3, b.attr3_3, t)
+      isect.attr4_0 := interpAttr(a.attr4_0, b.attr4_0, t)
+      isect.attr4_1 := interpAttr(a.attr4_1, b.attr4_1, t)
+      isect.attr4_2 := interpAttr(a.attr4_2, b.attr4_2, t)
+      isect.attr4_3 := interpAttr(a.attr4_3, b.attr4_3, t)
       isect.finite := true.B
 
       def writeDst(idx: UInt, v: ClipVertex): Unit = {
@@ -1104,16 +1226,40 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       io.mem.req.valid := true.B
       io.mem.req.bits.write := true.B
       io.mem.req.bits.addr := triRecAddr(128)
-      io.mem.req.bits.data := Cat(
-        0.U(128.W),
-        triTrailer(provPayload, primId),
-        attrRecord(recVerts(2))
-      )
+      // 192-byte layout: block1 v2 + 32-byte flat/primitive trailer + zero
+      // padding. 256-byte layout: block1 v2 + blocks 2 for v0/v1/v2.
+      io.mem.req.bits.data := Mux(interp3,
+        Cat(attr3Record(recVerts(2)), attr3Record(recVerts(1)),
+            attr3Record(recVerts(0)), attrRecord(recVerts(2))),
+        Cat(0.U(128.W),
+            triTrailer(provPayload, primId),
+            attrRecord(recVerts(2))))
       io.mem.req.bits.strb := Fill(64, 1.U)
       when(io.mem.req.ready) { state := sWr2Wait }
     }
 
     is(sWr2Wait) {
+      when(io.mem.resp.valid) {
+        when(interp3) { state := sWr3 }
+          .otherwise { finishPrimitive() }
+      }
+    }
+
+    is(sWr3) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := triRecAddr(192)
+      io.mem.req.bits.data := Cat(
+        triTrailer16(provPayload, primId),
+        attr4Record(recVerts(2)),
+        attr4Record(recVerts(1)),
+        attr4Record(recVerts(0))
+      )
+      io.mem.req.bits.strb := Fill(64, 1.U)
+      when(io.mem.req.ready) { state := sWr3Wait }
+    }
+
+    is(sWr3Wait) {
       when(io.mem.resp.valid) { finishPrimitive() }
     }
 
@@ -1172,6 +1318,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         v.payload := 0.U
         v.attr0 := 0.S; v.attr1 := 0.S; v.attr2 := 0.S; v.attr3 := 0.S
         v.attr2_0 := 0.S; v.attr2_1 := 0.S; v.attr2_2 := 0.S; v.attr2_3 := 0.S
+        v.attr3_0 := 0.S; v.attr3_1 := 0.S; v.attr3_2 := 0.S; v.attr3_3 := 0.S
+        v.attr4_0 := 0.S; v.attr4_1 := 0.S; v.attr4_2 := 0.S; v.attr4_3 := 0.S
         v.finite := fx && fy && fz && fw
         val s = Wire(new ScreenVertex)
         s := toScreen(v)
@@ -1259,6 +1407,25 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       v.attr2_0(31, 0), v.attr2_1(31, 0),
       v.attr2_2(31, 0), v.attr2_3(31, 0)
     )).asUInt
+  }
+
+  /** Third/fourth Q8.24 blocks carried by the 256-byte extended layout. */
+  def attr3Record(v: ScreenVertex): UInt = {
+    VecInit(Seq(
+      v.attr3_0(31, 0), v.attr3_1(31, 0),
+      v.attr3_2(31, 0), v.attr3_3(31, 0)
+    )).asUInt
+  }
+
+  def attr4Record(v: ScreenVertex): UInt = {
+    VecInit(Seq(
+      v.attr4_0(31, 0), v.attr4_1(31, 0),
+      v.attr4_2(31, 0), v.attr4_3(31, 0)
+    )).asUInt
+  }
+
+  def triTrailer16(flat: UInt, prim: UInt): UInt = {
+    VecInit(Seq(flat, prim, 0.U(32.W), 0.U(32.W))).asUInt
   }
 
   def tvRecord(v: ScreenVertex): UInt = {

@@ -582,6 +582,24 @@ qualifiers (provoking-vertex value). A SPIR-V `Sample` input decoration
 forces per-sample shading (all covered samples) even when `sampleShadingEnable
 = VK_FALSE`.
 
+G6.2e extends the RTL interpolation contract from two to **up to four
+non-flat (smooth/noperspective) fragment input locations**: blocks 0/1 stay
+inline in fragment line 0 words 8..15, and blocks 2/3 are carried in a final
+64-byte extension line (bytes 0..15 block 2, bytes 16..31 block 3, zero
+padding) emitted after any MSAA/derivative side lines. The 192-byte
+triangle-record extension carries the inline block 0/1 pairs; when blocks
+2/3 are present the assembler/ICD use a 256-byte triangle record (base
+v0/v1/v2, block 1, block 2, block 3 and the 16-byte flat/primitive trailer),
+so existing ≤2-block 128/192-byte records and fragment strides stay
+bit-compatible. Each of the four blocks is independently smooth,
+noperspective or averaged centroid (centroid bits cover all four blocks) and
+follows the same MSAA/sample-shading rules; flat locations still use the
+provoking value and integer fragment inputs must be flat. A fragment shader
+with five or more non-flat input locations, or with unsupported varying
+precision (only 32-bit float/integer components are accepted; 64-bit double
+inputs are rejected loudly), fails pipeline creation with a diagnostic
+naming the limit; a raw RTL job with a missing block/qualifier faults 2.
+
 G6.5i also implements bounded **4×/8× MSAA derivatives**
 (`OpDPdx`/`OpDPdy`/`OpFwidth` and implicit-LOD sampling). The contract is a
 deterministic forward difference of the **unqualified** smooth/noperspective
@@ -595,11 +613,16 @@ interpolated value, never the derivative plane. Derivatives are computed by
 the rasterizer before shading, so pipeline sample masks and alpha-to-coverage
 gate only the sample writes; derivative-producing fragment records defer
 early-Z/Hi-Z loudly to the late-Z ROP (the existing policy). The RTL record
-is 128 bytes at 1× with derivatives, 128 bytes at 4×/8× without derivatives
-and 192 bytes at 4×/8× with derivatives (line 0 record, line 1 MSAA
-coverage/sample-depth side line, line 2 derivatives). Derivatives of flat
-inputs, of non-input expressions, of third/host-interpolated locations and on
-points/lines are rejected loudly.
+is 64 bytes at 1× without side lines, 128 bytes with either the 1× derivative
+line or the MSAA line, 192 bytes with two of {MSAA line, derivative line,
+block 2/3 extension} and 256 bytes when all three are present; the derivative
+line itself remains 64 bytes at byte 64 (1×) or byte 128 after the MSAA line
+and carries only blocks 0/1 even when blocks 2/3 are interpolated. Derivatives
+of flat inputs, of non-input expressions, of the third/fourth non-flat
+locations and on points/lines are rejected loudly (flat/non-input at
+pipeline creation, third/fourth non-flat locations at draw validation).
+3/4-block extension records defer early-Z/Hi-Z loudly to the late-Z ROP so
+the 64-byte extension line is never lost by record compaction.
 
 | Piece | Implemented subset |
 |---|---|
@@ -914,9 +937,12 @@ no far-plane clip. The render pass supports sample count 1 or fixed-pattern 4×/
 With `AURORA_VK_BACKEND=sim`, `vkCmdDraw` for the subset above runs the vertex
 shader, the G6.1 primitive assembler, the A20 rasterizer, the fragment shader
 and the ROP on the RTL model. The host performs only the work the RTL does not:
-vertex attribute fetch, scissor, host-side interpolation of further varying
-locations (at most two non-flat inputs run in the RTL rasterizer), float
-colour packing and D32↔24-bit depth staging.
+vertex attribute fetch, scissor, flat provoking-value forwarding, float
+colour packing and D32↔24-bit depth staging. Up to four non-flat
+(smooth/noperspective) fragment input locations run in the RTL rasterizer
+(blocks 0/1 in line 0, blocks 2/3 in the final extension line); a fragment
+shader requesting a fifth non-flat location rejects loudly at pipeline
+creation instead of falling back to host interpolation.
 Triangle-list/strip/fan and point/line assembly, near/far + guard-band
 clipping, culling, the perspective divide and the viewport transform execute in
 `PrimitiveAssembler.scala`. **G6.11** adds `VK_PRIMITIVE_TOPOLOGY_POINT_LIST`,
@@ -930,9 +956,10 @@ width 1.0 uses the documented half-open diamond-exit rule, while widths
 1.0..8.0 in 1/16 steps use an exact fixed-point butt-capped rectangle
 (`0 <= U < L2`, `4*V^2 <= L2*w^2`; lateral edges inclusive, final cap
 half-open) on the 1x path for line lists/strips, indexed strip restart and
-line adjacency. 1/w, depth and both Q8.24 varying blocks interpolate along the
-segment with the same t-projection; flat uses the provoking vertex and wide
-lines keep `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`; invalid widths
+line adjacency. 1/w, depth and up to four Q8.24 varying blocks (blocks 0/1
+inline, blocks 2/3 in the extension line) interpolate along the segment with
+the same t-projection; flat uses the provoking vertex and wide lines keep
+`lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`; invalid widths
 (`<=0`, NaN, `>8`), MSAA wide lines, culling/derivatives on lines and stipple
 remain loud rejections. **G6.1 adjacency** accepts
 `LINE_LIST_WITH_ADJACENCY`, `LINE_STRIP_WITH_ADJACENCY`,

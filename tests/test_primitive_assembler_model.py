@@ -85,6 +85,8 @@ class ClipVertex:
     payload: int = 0
     attrs: tuple[int, int, int, int] = (0, 0, 0, 0)
     attrs2: tuple[int, int, int, int] = (0, 0, 0, 0)
+    attrs3: tuple[int, int, int, int] = (0, 0, 0, 0)
+    attrs4: tuple[int, int, int, int] = (0, 0, 0, 0)
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,8 @@ class ScreenVertex:
     payload: int
     attrs: tuple[int, int, int, int] = (0, 0, 0, 0)
     attrs2: tuple[int, int, int, int] = (0, 0, 0, 0)
+    attrs3: tuple[int, int, int, int] = (0, 0, 0, 0)
+    attrs4: tuple[int, int, int, int] = (0, 0, 0, 0)
 
 
 @dataclass(frozen=True)
@@ -110,12 +114,15 @@ class Viewport:
 
 def clip_vertex(f: tuple[float, float, float, float], payload: int = 0,
                 attrs: tuple[int, int, int, int] = (0, 0, 0, 0),
-                attrs2: tuple[int, int, int, int] = (0, 0, 0, 0)
+                attrs2: tuple[int, int, int, int] = (0, 0, 0, 0),
+                attrs3: tuple[int, int, int, int] = (0, 0, 0, 0),
+                attrs4: tuple[int, int, int, int] = (0, 0, 0, 0)
                 ) -> ClipVertex | None:
     q = [f32_to_q32(v) for v in f]
     if any(v is None for v in q):
         return None
-    return ClipVertex(q[0], q[1], q[2], q[3], payload, attrs, attrs2)
+    return ClipVertex(q[0], q[1], q[2], q[3], payload, attrs, attrs2,
+                      attrs3, attrs4)
 
 
 def _plane_value(p: int, v: ClipVertex, guard: int) -> int:
@@ -162,6 +169,10 @@ def clip_polygon(poly: list[ClipVertex], guard: int) -> list[ClipVertex]:
                         tuple(_interp_attr(a.attrs[k], b.attrs[k], t)
                               for k in range(4)),
                         tuple(_interp_attr(a.attrs2[k], b.attrs2[k], t)
+                              for k in range(4)),
+                        tuple(_interp_attr(a.attrs3[k], b.attrs3[k], t)
+                              for k in range(4)),
+                        tuple(_interp_attr(a.attrs4[k], b.attrs4[k], t)
                               for k in range(4)),
                     )
                 )
@@ -210,6 +221,10 @@ def clip_line(a: ClipVertex, b: ClipVertex, guard: int,
             tuple(_interp_attr(a.attrs[k], b.attrs[k], t) for k in range(4)),
             tuple(_interp_attr(a.attrs2[k], b.attrs2[k], t)
                   for k in range(4)),
+            tuple(_interp_attr(a.attrs3[k], b.attrs3[k], t)
+                  for k in range(4)),
+            tuple(_interp_attr(a.attrs4[k], b.attrs4[k], t)
+                  for k in range(4)),
         )
         if ina:
             b = isect
@@ -242,7 +257,8 @@ def to_screen(v: ClipVertex, vp: Viewport) -> ScreenVertex:
     scaled = s64(dz * 16777215) >> 16
     depth = max(0, min(0xFFFFFF, scaled))
     invw = min(0xFFFFFFFF, (1 << 48) // w)
-    return ScreenVertex(sx, sy, depth, invw, v.payload, v.attrs, v.attrs2)
+    return ScreenVertex(sx, sy, depth, invw, v.payload, v.attrs, v.attrs2,
+                        v.attrs3, v.attrs4)
 
 
 @dataclass
@@ -442,6 +458,8 @@ def assemble(
     payloads: list[int] | None = None,
     attrs: list[tuple[float, float, float, float]] | None = None,
     attrs2: list[tuple[float, float, float, float]] | None = None,
+    attrs3: list[tuple[float, float, float, float]] | None = None,
+    attrs4: list[tuple[float, float, float, float]] | None = None,
     vp: Viewport = Viewport(),
     guard: int = 2,
     cull_front: bool = False,
@@ -466,6 +484,10 @@ def assemble(
             tuple(f32_to_q24(c) for c in attrs[i]),
             (0, 0, 0, 0) if attrs2 is None else
             tuple(f32_to_q24(c) for c in attrs2[i]),
+            (0, 0, 0, 0) if attrs3 is None else
+            tuple(f32_to_q24(c) for c in attrs3[i]),
+            (0, 0, 0, 0) if attrs4 is None else
+            tuple(f32_to_q24(c) for c in attrs4[i]),
         )
         for i, v in enumerate(vertices)
     ]
@@ -515,7 +537,7 @@ def assemble(
                 continue
             s = to_screen(verts[0], vp)
             s = ScreenVertex(s.sx, s.sy, s.depth, s.invw, prov,
-                             s.attrs, s.attrs2)
+                             s.attrs, s.attrs2, s.attrs3, s.attrs4)
             # One screen vertex duplicated into the three-slot record ABI.
             triangles.append((s, s, s))
             prim_ids.append(t)
@@ -531,9 +553,9 @@ def assemble(
                 continue
             s0, s1 = to_screen(poly[0], vp), to_screen(poly[1], vp)
             s0 = ScreenVertex(s0.sx, s0.sy, s0.depth, s0.invw, prov,
-                              s0.attrs, s0.attrs2)
+                              s0.attrs, s0.attrs2, s0.attrs3, s0.attrs4)
             s1 = ScreenVertex(s1.sx, s1.sy, s1.depth, s1.invw, prov,
-                              s1.attrs, s1.attrs2)
+                              s1.attrs, s1.attrs2, s1.attrs3, s1.attrs4)
             triangles.append((s0, s1, s1))
             prim_ids.append(t)
             continue
@@ -542,7 +564,8 @@ def assemble(
         # Triangle clipping is unchanged: the G6.1 path does not expose depth
         # clamp in this Python model.
         poly = clip_polygon(
-            [ClipVertex(v.x, v.y, v.z, v.w, 0, v.attrs, v.attrs2)
+            [ClipVertex(v.x, v.y, v.z, v.w, 0, v.attrs, v.attrs2,
+                        v.attrs3, v.attrs4)
              for v in tri], guard)
         provoking.append(prov)
         if len(poly) < 3:
@@ -551,11 +574,11 @@ def assemble(
         for k in range(1, len(screen) - 1):
             v0, v1, v2 = screen[0], screen[k], screen[k + 1]
             v0 = ScreenVertex(v0.sx, v0.sy, v0.depth, v0.invw, prov,
-                              v0.attrs, v0.attrs2)
+                              v0.attrs, v0.attrs2, v0.attrs3, v0.attrs4)
             v1 = ScreenVertex(v1.sx, v1.sy, v1.depth, v1.invw, prov,
-                              v1.attrs, v1.attrs2)
+                              v1.attrs, v1.attrs2, v1.attrs3, v1.attrs4)
             v2 = ScreenVertex(v2.sx, v2.sy, v2.depth, v2.invw, prov,
-                              v2.attrs, v2.attrs2)
+                              v2.attrs, v2.attrs2, v2.attrs3, v2.attrs4)
             area2 = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (
                 v1.sy - v0.sy
             ) * (v2.sx - v0.sx)
@@ -682,6 +705,33 @@ class TestClip(unittest.TestCase):
                 for v in tri_out:
                     self.assertGreaterEqual(v.attrs2[k], lo - 1)
                     self.assertLessEqual(v.attrs2[k], hi + 1)
+
+
+    def test_third_fourth_attribute_blocks_carry_and_clip(self) -> None:
+        tri = [(-0.5, -0.5, 0.5, 1.0), (0.5, -0.5, 0.5, 1.0),
+               (0.0, 0.5, 0.5, 1.0)]
+        attrs3 = [(0.0, 0.1, 0.2, 0.3), (0.4, 0.5, 0.6, 0.7),
+                  (0.8, 0.9, 0.1, 0.2)]
+        attrs4 = [(0.3, 0.2, 0.1, 0.0), (0.7, 0.6, 0.5, 0.4),
+                  (0.2, 0.4, 0.6, 0.8)]
+        a = assemble(tri, attrs3=attrs3, attrs4=attrs4)
+        want3 = [tuple(f32_to_q24(c) for c in at) for at in attrs3]
+        want4 = [tuple(f32_to_q24(c) for c in at) for at in attrs4]
+        self.assertEqual([v.attrs3 for v in a.triangles[0]], want3)
+        self.assertEqual([v.attrs4 for v in a.triangles[0]], want4)
+        clipped = [(-0.5, -0.5, 0.5, 1.0), (0.5, -0.5, 0.5, 1.0),
+                   (0.0, 0.5, -0.5, 1.0)]
+        b = assemble(clipped, attrs3=attrs3, attrs4=attrs4)
+        self.assertGreaterEqual(len(b.triangles), 1)
+        for key, want in (("attrs3", want3), ("attrs4", want4)):
+            for k in range(4):
+                lo = min(w[k] for w in want)
+                hi = max(w[k] for w in want)
+                for tri_out in b.triangles:
+                    for v in tri_out:
+                        got = getattr(v, key)
+                        self.assertGreaterEqual(got[k], lo - 1)
+                        self.assertLessEqual(got[k], hi + 1)
 
 
 class TestTopology(unittest.TestCase):

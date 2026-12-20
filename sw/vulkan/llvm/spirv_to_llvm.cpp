@@ -2023,6 +2023,20 @@ private:
                 16 + 16 * (output_locations_.empty() ? 0
                                                     : max_out_location_ + 1);
         } else {
+            // G6.2e: the RTL/graphics pipeline interpolates at most four
+            // non-flat (smooth/noperspective) fragment input locations; flat
+            // locations use the provoking-vertex path. Reject 5+ non-flat
+            // locations loudly at pipeline creation instead of silently
+            // dropping one.
+            const size_t nonflat =
+                input_locations_.size() - flat_input_locations_.size();
+            if (nonflat > 4) {
+                return fail(error,
+                            "fragment shader has " +
+                                std::to_string(nonflat) +
+                                " non-flat varying locations; at most four "
+                                "are supported");
+            }
             const uint32_t locs =
                 input_locations_.empty() ? 0 : max_in_location_ + 1;
             deriv_base_ = 32 + 16 * locs;

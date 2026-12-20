@@ -26,12 +26,16 @@ Contract reproduced here (see ``hw/src/main/scala/aurora/Rasterizer.scala``):
   interpolated 24-bit viewport depth, ``invw`` is v0 in legacy mode and the
   perspective-correct interpolated 1/w in ``interpolate`` mode, and words 8..11
   are four Q8.24 attributes, computed with area-scaled barycentrics exactly as
-  the RTL does.  ``interpolate2`` adds a second block in words 12..15;
+  the RTL does.  ``interpolate2`` adds a second block in words 12..15, and
+  G6.2e ``interpolate3``/``interpolate4`` add blocks 2/3 in a final 64-byte
+  extension line (bytes 0..15 block 2, bytes 16..31 block 3, zero padding;
+  256-byte triangle records, centroid on all four blocks);
   ``varying_modes`` selects 0 = perspective, 2 = noperspective per slot;
-  ``derivatives`` adds the derivative line as forward differences of the
-  unqualified interpolation plane to the helper-extrapolated ``(x+1, y)``
-  and ``(x, y+1)`` anchors (pixel centre, or selected sample under sample
-  shading); centroid uses the G6.5i averaged covered-sample position;
+  ``derivatives`` adds the 64-byte derivative line for blocks 0/1 as forward
+  differences of the unqualified interpolation plane to the
+  helper-extrapolated ``(x+1, y)`` and ``(x, y+1)`` anchors (pixel centre, or
+  selected sample under sample shading); centroid uses the G6.5i averaged
+  covered-sample position;
 * fragment writes stop with fault 1 when the ``2**20`` fragment cap is hit;
 * width/height of 0 or greater than 4096 are fault 2.
 
@@ -120,6 +124,9 @@ class Vertex:
     attrs: tuple[int, int, int, int] = (0, 0, 0, 0)
     # Extended layout: a second four-component Q8.24 varying block.
     attrs2: tuple[int, int, int, int] = (0, 0, 0, 0)
+    # G6.2e 256-byte layout: third and fourth blocks.
+    attrs3: tuple[int, int, int, int] = (0, 0, 0, 0)
+    attrs4: tuple[int, int, int, int] = (0, 0, 0, 0)
 
 
 def vertex_from_record(record: bytes, interpolate: bool = False) -> Vertex:
@@ -456,10 +463,9 @@ def wide_line(v0: Vertex, v1: Vertex, x: int, y: int,
     return covered, tq
 
 
-def _line_values(v0: Vertex, v1: Vertex, tq: int,
-                 modes: tuple[int, int]) -> tuple[
-                     int, int, tuple[int, int, int, int],
-                     tuple[int, int, int, int]]:
+def _line_values_all(v0: Vertex, v1: Vertex, tq: int, modes) -> tuple[
+        int, int, tuple[int, int, int, int], tuple[int, int, int, int],
+        tuple[int, int, int, int], tuple[int, int, int, int]]:
     """RTL point/line record values for a line projection ``tq``.
 
     Weights are normalised to Q16.16 after the parameter multiply, exactly as
@@ -488,8 +494,20 @@ def _line_values(v0: Vertex, v1: Vertex, tq: int,
             out.append(_sat_s32(q))
         return tuple(out)
 
-    return (depth, invw, slot(v0.attrs, v1.attrs, modes[0]),
-            slot(v0.attrs2, v1.attrs2, modes[1]))
+    def mode_at(i: int) -> int:
+        return modes[i] if i < len(modes) else 0
+
+    return (depth, invw, slot(v0.attrs, v1.attrs, mode_at(0)),
+            slot(v0.attrs2, v1.attrs2, mode_at(1)),
+            slot(v0.attrs3, v1.attrs3, mode_at(2)),
+            slot(v0.attrs4, v1.attrs4, mode_at(3)))
+
+
+def _line_values(v0: Vertex, v1: Vertex, tq: int,
+                 modes: tuple[int, int] = (0, 0)) -> tuple[
+                     int, int, tuple[int, int, int, int],
+                     tuple[int, int, int, int]]:
+    return _line_values_all(v0, v1, tq, modes)[:4]
 
 
 def quad_mask(
@@ -522,11 +540,12 @@ def quad_mask(
     return mask
 
 
-def _interpolate(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
-                 modes: tuple[int, int] = (0, 0),
-                 ox: int = 0x8000, oy: int = 0x8000
-                 ) -> tuple[int, int, tuple[int, int, int, int],
-                            tuple[int, int, int, int]]:
+def _interpolate_all(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
+                     modes=(0, 0), ox: int = 0x8000, oy: int = 0x8000
+                     ) -> tuple[int, int, tuple[int, int, int, int],
+                                tuple[int, int, int, int],
+                                tuple[int, int, int, int],
+                                tuple[int, int, int, int]]:
     """RTL depth, 1/w and both varying slots at an anchor offset.
 
     Barycentric weights stay scaled by the signed area, exactly like the
@@ -565,8 +584,20 @@ def _interpolate(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
             out.append(_sat_s32(q))
         return tuple(out)
 
-    return depth, invw, slot(v0.attrs, v1.attrs, v2.attrs, modes[0]), \
-        slot(v0.attrs2, v1.attrs2, v2.attrs2, modes[1])
+    def mode_at(i: int) -> int:
+        return modes[i] if i < len(modes) else 0
+
+    return (depth, invw, slot(v0.attrs, v1.attrs, v2.attrs, mode_at(0)),
+            slot(v0.attrs2, v1.attrs2, v2.attrs2, mode_at(1)),
+            slot(v0.attrs3, v1.attrs3, v2.attrs3, mode_at(2)),
+            slot(v0.attrs4, v1.attrs4, v2.attrs4, mode_at(3)))
+
+
+def _interpolate(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
+                 modes=(0, 0), ox: int = 0x8000, oy: int = 0x8000
+                 ) -> tuple[int, int, tuple[int, int, int, int],
+                            tuple[int, int, int, int]]:
+    return _interpolate_all(v0, v1, v2, x, y, modes, ox, oy)[:4]
 
 
 def perspective_interpolate(
@@ -632,6 +663,9 @@ class Fragment:
     sample_depths: tuple[int, ...] | None = None
     sample_id: int | None = None
     full_coverage: int | None = None
+    # G6.2e extension line fields for blocks 2/3 (None = extension absent).
+    attrs3: tuple[int, int, int, int] | None = None
+    attrs4: tuple[int, int, int, int] | None = None
 
 
 @dataclass
@@ -653,13 +687,15 @@ def rasterize(
     scissor: tuple[int, int, int, int] | None = None,
     interpolate: bool = False,
     interpolate2: bool = False,
-    varying_modes: tuple[int, int] = (0, 0),
+    interpolate3: bool = False,
+    interpolate4: bool = False,
+    varying_modes=(0, 0),
     derivatives: bool = False,
     prim_kind: int = 0,
     point_size: int = 1 << 16,
     line_width: int = 1 << 16,
     samples: int = 1,
-    centroid: tuple[int, int] = (0, 0),
+    centroid=(0, 0),
     sample_shading: bool = False,
     shaded_samples: int = 0,
 ) -> RasterResult:
@@ -668,7 +704,9 @@ def rasterize(
     Depth is always interpolated by the rasterizer (Vulkan viewport depth is
     affine in screen space).  ``interpolate`` additionally carries the
     interpolated 1/w (word 5) and four Q8.24 attributes (words 8..11);
-    ``interpolate2`` carries a second four-component block (words 12..15).
+    ``interpolate2`` carries a second four-component block (words 12..15);
+    ``interpolate3``/``interpolate4`` add blocks 2/3 in a final 64-byte
+    extension line (bytes 0..15 and 16..31 of that line).
     ``varying_modes`` selects 0 = perspective, 2 = noperspective per slot.
     ``derivatives`` appends the derivative line: ddx0/ddy0/ddx1/ddy1, the
     Q8.24 forward differences of the unqualified interpolation plane to
@@ -697,11 +735,23 @@ def rasterize(
         return RasterResult([], FAULT_BAD_CONFIG)
     if sample_shading and shaded_samples > samples:
         return RasterResult([], FAULT_BAD_CONFIG)
+    if interpolate2 and not interpolate:
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if interpolate3 and not interpolate2:
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if interpolate4 and not interpolate3:
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if len(varying_modes) > 4 or len(centroid) > 4:
+        return RasterResult([], FAULT_BAD_CONFIG)
     if derivatives and not interpolate and not interpolate2:
         return RasterResult([], FAULT_BAD_CONFIG)
     if centroid[0] and not interpolate:
         return RasterResult([], FAULT_BAD_CONFIG)
     if centroid[1] and not interpolate2:
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if (len(centroid) > 2 and centroid[2]) and not interpolate3:
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if (len(centroid) > 3 and centroid[3]) and not interpolate4:
         return RasterResult([], FAULT_BAD_CONFIG)
     if prim_kind == 1 and (point_size < (1 << 16) or
                            point_size > (64 << 16) or
@@ -748,18 +798,17 @@ def rasterize(
                         continue
                     depth = v0.depth
                     invw = v0.invw
-                    attrs = v0.attrs
-                    attrs2 = v0.attrs2
+                    attrs = v0.attrs if interpolate else None
+                    attrs2 = v0.attrs2 if interpolate2 else None
+                    attrs3 = v0.attrs3 if interpolate3 else None
+                    attrs4 = v0.attrs4 if interpolate4 else None
                     interp_invw = v0.invw
                     if len(fragments) >= max_fragments:
                         return RasterResult(fragments, FAULT_OVERFLOW)
-                    if not interpolate:
-                        attrs = None
-                    if not interpolate2:
-                        attrs2 = None
                     fragments.append(
                         Fragment(x, y, depth, tri_index, v0.color, v0.invw,
-                                 interp_invw, attrs, attrs2))
+                                 interp_invw, attrs, attrs2,
+                                 attrs3=attrs3, attrs4=attrs4))
                     continue
                 if prim_kind == 2:
                     if line_width == (1 << 16):
@@ -768,7 +817,8 @@ def rasterize(
                         ok, tq = wide_line(v0, v1, x, y, line_width)
                     if not ok:
                         continue
-                    depth, interp_invw, attrs, attrs2 = _line_values(
+                    (depth, interp_invw, attrs, attrs2,
+                     attrs3, attrs4) = _line_values_all(
                         v0, v1, tq, varying_modes)
                     invw = v0.invw
                     if len(fragments) >= max_fragments:
@@ -777,9 +827,12 @@ def rasterize(
                         attrs = None
                     if not interpolate2:
                         attrs2 = None
+                    attrs3 = attrs3 if interpolate3 else None
+                    attrs4 = attrs4 if interpolate4 else None
                     fragments.append(
                         Fragment(x, y, depth, tri_index, v0.color, invw,
-                                 interp_invw, attrs, attrs2))
+                                 interp_invw, attrs, attrs2,
+                                 attrs3=attrs3, attrs4=attrs4))
                     continue
 
                 cov = sample_mask(v0, v1, v2, x, y, samples)
@@ -812,12 +865,15 @@ def rasterize(
                             continue
                         off = (SAMPLE_OFFSETS8 if samples == 8
                                else SAMPLE_OFFSETS4)[s]
-                        depth, invw, plane_attrs, plane_attrs2 = _interpolate(
+                        (depth, invw, plane_attrs, plane_attrs2,
+                         plane_attrs3, plane_attrs4) = _interpolate_all(
                             v0, v1, v2, x, y, varying_modes, off[0], off[1])
                         # Sample shading overrides centroid with the selected
                         # sample position.
                         attrs = plane_attrs if interpolate else None
                         attrs2 = plane_attrs2 if interpolate2 else None
+                        attrs3 = plane_attrs3 if interpolate3 else None
+                        attrs4 = plane_attrs4 if interpolate4 else None
                         d0, d0y, d1, d1y = deriv_fields(
                             x, y, off[0], off[1], plane_attrs, plane_attrs2)
                         if len(fragments) >= max_fragments:
@@ -827,24 +883,36 @@ def rasterize(
                             Fragment(x, y, depth, tri_index, v0.color,
                                      v0.invw, invw if interpolate else None,
                                      attrs, attrs2, d0, d0y, d1, d1y,
-                                     cov_write, sample_depths_t, s, cov))
+                                     cov_write, sample_depths_t, s, cov,
+                                     attrs3=attrs3, attrs4=attrs4))
                     continue
 
                 # Non-sample-shaded (one fragment per covered pixel).  The
                 # anchor is the pixel centre; centroid blocks switch to the
                 # averaged covered-sample centroid.
-                depth, invw, plane_attrs, plane_attrs2 = _interpolate(
+                (depth, invw, plane_attrs, plane_attrs2,
+                 plane_attrs3, plane_attrs4) = _interpolate_all(
                     v0, v1, v2, x, y, varying_modes)
                 attrs = plane_attrs
                 attrs2 = plane_attrs2
-                if samples != 1 and (centroid[0] or centroid[1]):
+                attrs3 = plane_attrs3
+                attrs4 = plane_attrs4
+                def cent_at(i: int) -> int:
+                    return centroid[i] if i < len(centroid) else 0
+                any_centroid = any(cent_at(i) for i in range(4))
+                if samples != 1 and any_centroid:
                     cox, coy = averaged_centroid_offset(samples, cov)
-                    _, _, c_attrs, c_attrs2 = _interpolate(
+                    (_, _, c_attrs, c_attrs2,
+                     c_attrs3, c_attrs4) = _interpolate_all(
                         v0, v1, v2, x, y, varying_modes, cox, coy)
-                    if centroid[0]:
+                    if cent_at(0):
                         attrs = c_attrs
-                    if centroid[1]:
+                    if cent_at(1):
                         attrs2 = c_attrs2
+                    if cent_at(2):
+                        attrs3 = c_attrs3
+                    if cent_at(3):
+                        attrs4 = c_attrs4
                 d0, d0y, d1, d1y = deriv_fields(
                     x, y, 0x8000, 0x8000, plane_attrs, plane_attrs2)
                 if len(fragments) >= max_fragments:
@@ -853,11 +921,16 @@ def rasterize(
                     attrs = None
                 if not interpolate2:
                     attrs2 = None
+                if not interpolate3:
+                    attrs3 = None
+                if not interpolate4:
+                    attrs4 = None
                 if samples == 1:
                     fragments.append(
                         Fragment(x, y, depth, tri_index, v0.color, v0.invw,
                                  invw if interpolate else None, attrs,
-                                 attrs2, d0, d0y, d1, d1y))
+                                 attrs2, d0, d0y, d1, d1y,
+                                 attrs3=attrs3, attrs4=attrs4))
                 else:
                     sample_depths = []
                     for s in range(8):
@@ -874,7 +947,8 @@ def rasterize(
                         Fragment(x, y, depth, tri_index, v0.color, v0.invw,
                                  invw if interpolate else None, attrs,
                                  attrs2, d0, d0y, d1, d1y, cov,
-                                 tuple(sample_depths), 0, 0))
+                                 tuple(sample_depths), 0, 0,
+                                 attrs3=attrs3, attrs4=attrs4))
     return RasterResult(fragments, FAULT_NONE)
 
 
@@ -892,6 +966,16 @@ def fragment_words(fragment: Fragment) -> list[int]:
         return words + [0] * (FRAG_WORDS - len(words))
     attrs2 = fragment.attrs2 if fragment.attrs2 is not None else (0, 0, 0, 0)
     return words + [0, 0] + list(fragment.attrs) + list(attrs2)
+
+
+def fragment_ext_words(fragment: Fragment) -> list[int] | None:
+    """16 u32 words of the G6.2e block2/3 extension line (None if absent)."""
+    if fragment.attrs3 is None and fragment.attrs4 is None:
+        return None
+    a3 = fragment.attrs3 if fragment.attrs3 is not None else (0, 0, 0, 0)
+    a4 = fragment.attrs4 if fragment.attrs4 is not None else (0, 0, 0, 0)
+    return [int(v) & _M32 for v in a3] + [int(v) & _M32 for v in a4] + \
+        [0] * 8
 
 
 def fragment_derivative_words(fragment: Fragment) -> list[int]:
@@ -936,10 +1020,14 @@ def count_word(frag_count: int) -> bytes:
 
 def _v(x: float, y: float, *, depth: int = 0, invw: int = 0, color: int = 0,
        attrs: tuple[int, int, int, int] | None = None,
-       attrs2: tuple[int, int, int, int] | None = None) -> Vertex:
+       attrs2: tuple[int, int, int, int] | None = None,
+       attrs3: tuple[int, int, int, int] | None = None,
+       attrs4: tuple[int, int, int, int] | None = None) -> Vertex:
     return Vertex(fixed(x), fixed(y), depth, invw, color,
                   attrs if attrs is not None else (0, 0, 0, 0),
-                  attrs2 if attrs2 is not None else (0, 0, 0, 0))
+                  attrs2 if attrs2 is not None else (0, 0, 0, 0),
+                  attrs3 if attrs3 is not None else (0, 0, 0, 0),
+                  attrs4 if attrs4 is not None else (0, 0, 0, 0))
 
 
 def _pixels(result: RasterResult) -> list[tuple[int, int]]:
@@ -1255,6 +1343,140 @@ class TestPerspectiveInterpolation(unittest.TestCase):
                                          E2 * tri[1].attrs[0] +
                                          E0 * tri[2].attrs[0]), area))
         self.assertEqual(l.attrs[0], want)
+
+
+class TestVary4Interpolation(unittest.TestCase):
+    """G6.2e third/fourth Q8.24 varying blocks and extension line."""
+
+    TRI = (
+        _v(0, 0, invw=0x10000,
+           attrs=(0x100000, 0x200000, 0x300000, 0x400000),
+           attrs2=(0x500000, 0x600000, 0x700000, 0x800000),
+           attrs3=(0x900000, 0xA00000, 0xB00000, 0xC00000),
+           attrs4=(0xD00000, 0xE00000, 0xF00000, 0x100000)),
+        _v(8, 0, invw=0x08000,
+           attrs=(0x200000, 0x400000, 0x600000, 0x800000),
+           attrs2=(0xA00000, 0xC00000, 0xE00000, 0x100000),
+           attrs3=(0x120000, 0x140000, 0x160000, 0x180000),
+           attrs4=(0x1A0000, 0x1C0000, 0x1E0000, 0x200000)),
+        _v(0, 8, invw=0x04000,
+           attrs=(0x300000, 0x600000, 0x900000, 0xC00000),
+           attrs2=(0xF00000, 0x120000, 0x150000, 0x180000),
+           attrs3=(0x1B0000, 0x1E0000, 0x210000, 0x240000),
+           attrs4=(0x270000, 0x2A0000, 0x2D0000, 0x300000)),
+    )
+
+    def test_three_and_four_blocks_extension_line(self) -> None:
+        for interp4 in (False, True):
+            res = rasterize([self.TRI], 8, 8, interpolate=True,
+                            interpolate2=True, interpolate3=True,
+                            interpolate4=interp4,
+                            varying_modes=(0, 2, 2, 0),
+                            samples=1)
+            self.assertEqual(res.fault, FAULT_NONE)
+            self.assertGreater(res.frag_count, 0)
+            for f in res.fragments:
+                words = fragment_words(f)
+                self.assertEqual(len(words), 16)
+                self.assertEqual(words[8:12], list(f.attrs))
+                self.assertEqual(words[12:16], list(f.attrs2))
+                self.assertIsNotNone(f.attrs3)
+                self.assertEqual(f.attrs4 is not None, interp4)
+                ext = fragment_ext_words(f)
+                self.assertIsNotNone(ext)
+                self.assertEqual(len(ext), 16)
+                self.assertEqual(ext[:4], list(f.attrs3))
+                self.assertEqual(ext[4:8],
+                                 list(f.attrs4) if interp4 else [0, 0, 0, 0])
+                self.assertEqual(ext[8:], [0] * 8)
+                want = _interpolate_all(*self.TRI, f.x, f.y,
+                                        (0, 2, 2, 0))
+                self.assertEqual(f.attrs3, want[4])
+                if interp4:
+                    self.assertEqual(f.attrs4, want[5])
+
+    def test_centroid_and_sample_shading_cover_new_blocks(self) -> None:
+        attr = _v(0, 0, invw=0x10000,
+                  attrs=(0x100000,) * 4, attrs2=(0x180000,) * 4,
+                  attrs3=(0x280000,) * 4, attrs4=(0x300000,) * 4)
+        v0 = attr
+        v1 = Vertex(4 << 16, 0, 0x800000, 0x08000, 0,
+                    (0x180000,) * 4, (0x900000,) * 4,
+                    (0x800000,) * 4, (0xF00000,) * 4)
+        v2 = Vertex(0, 4 << 16, 0x800000, 0x04000, 0,
+                    (0x880000,) * 4, (0x480000,) * 4,
+                    (0xD80000,) * 4, (0x700000,) * 4)
+        tri = (v0, v1, v2)
+        for samples in (4, 8):
+            res = rasterize([tri], 8, 8, interpolate=True,
+                            interpolate2=True, interpolate3=True,
+                            interpolate4=True,
+                            varying_modes=(0, 2, 0, 2),
+                            centroid=(0, 0, 1, 1), samples=samples,
+                            derivatives=True)
+            self.assertEqual(res.fault, FAULT_NONE)
+            full = (1 << samples) - 1
+            partial_diff = 0
+            for f in res.fragments:
+                self.assertIsNotNone(f.deriv0)
+                self.assertIsNotNone(f.deriv1)
+                if f.coverage == full:
+                    centre = _interpolate_all(*tri, f.x, f.y,
+                                              (0, 2, 0, 2))
+                    self.assertEqual(f.attrs3, centre[4])
+                    self.assertEqual(f.attrs4, centre[5])
+                elif f.coverage not in (None, 0):
+                    plane = _interpolate_all(*tri, f.x, f.y,
+                                             (0, 2, 0, 2))
+                    if f.attrs3 != plane[4] or f.attrs4 != plane[5]:
+                        partial_diff += 1
+            self.assertGreater(partial_diff, 0)
+        shaded = rasterize([tri], 8, 8, interpolate=True,
+                           interpolate2=True, interpolate3=True,
+                           interpolate4=True, varying_modes=(0, 2, 0, 2),
+                           centroid=(0, 0, 1, 1), samples=4,
+                           sample_shading=True, shaded_samples=1)
+        self.assertEqual(shaded.fault, FAULT_NONE)
+        for f in shaded.fragments:
+            off = SAMPLE_OFFSETS4[f.sample_id]
+            want = _interpolate_all(*tri, f.x, f.y, (0, 2, 0, 2),
+                                    off[0], off[1])
+            self.assertEqual(f.attrs3, want[4])
+            self.assertEqual(f.attrs4, want[5])
+
+    def test_missing_block_negative_matrix(self) -> None:
+        tri = (self.TRI,)
+        for kwargs in (
+            dict(interpolate2=True),
+            dict(interpolate=True, interpolate3=True),
+            dict(interpolate=True, interpolate2=True, interpolate4=True),
+            dict(interpolate=True, interpolate2=True, samples=4,
+                 centroid=(0, 0, 1, 0)),
+            dict(interpolate=True, interpolate2=True, interpolate3=True,
+                 samples=4, centroid=(0, 0, 0, 1)),
+        ):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(rasterize(tri, 8, 8, **kwargs).fault,
+                                 FAULT_BAD_CONFIG)
+
+    def test_line_four_blocks_match_model(self) -> None:
+        v0 = _v(2.5, 2.5, depth=0x100000, invw=0x10000,
+                attrs=(0x100000,) * 4, attrs2=(0x200000,) * 4,
+                attrs3=(0x300000,) * 4, attrs4=(0x400000,) * 4)
+        v1 = _v(6.5, 2.5, depth=0x300000, invw=0x08000,
+                attrs=(0x500000,) * 4, attrs2=(0x600000,) * 4,
+                attrs3=(0x700000,) * 4, attrs4=(0x800000,) * 4)
+        res = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2,
+                        interpolate=True, interpolate2=True,
+                        interpolate3=True, interpolate4=True,
+                        varying_modes=(0, 2, 0, 2))
+        self.assertEqual(res.fault, FAULT_NONE)
+        self.assertGreater(res.frag_count, 0)
+        for f in res.fragments:
+            _, tq = line_diamond(v0, v1, f.x, f.y)
+            want = _line_values_all(v0, v1, tq, (0, 2, 0, 2))
+            self.assertEqual(f.attrs3, want[4])
+            self.assertEqual(f.attrs4, want[5])
 
 
 class TestDerivatives(unittest.TestCase):

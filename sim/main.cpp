@@ -61,6 +61,8 @@ static constexpr uint16_t REG_ASM_STATUS = 0x2048;
 static constexpr uint16_t REG_ASM_TRI_COUNT = 0x204c;
 static constexpr uint16_t REG_ASM_ATTR_OFF = 0x2054;
 static constexpr uint16_t REG_ASM_ATTR2_OFF = 0x2058;
+static constexpr uint16_t REG_ASM_ATTR3_OFF = 0x208c;
+static constexpr uint16_t REG_ASM_ATTR4_OFF = 0x2090;
 static constexpr uint16_t REG_ASM_TOPOLOGY = 0x205c;
 static constexpr uint16_t REG_ASM_PRIM_TOTAL = 0x2060;
 static constexpr uint16_t REG_ASM_INDEXED = 0x2064;
@@ -4074,30 +4076,34 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_ASM_ATTR_OFF, attr_off);
         // Optional G6.2 second block and interpolation-mode bits, then the
         // G6.5 sample count, derivative flag, sample-shading flag and
-        // optional fractional shaded-sample count (0 = all).
+        // optional fractional shaded-sample count (0 = all). G6.2e adds an
+        // optional `V <attr3> <attr4>` block (blocks 2/3, 256-byte ABI)
+        // before the K/P blocks.
         std::string attr2, mode;
-        uint32_t attr2_off = 0, interp_mode = 0, sample_count = 1;
+        uint32_t attr2_off = 0, attr3_off = 0, attr4_off = 0;
+        uint32_t interp_mode = 0, sample_count = 1;
         uint32_t deriv = 0, sample_shading = 0, shaded_samples = 0;
         if (ss >> attr2) {
           attr2_off =
               (uint32_t)std::strtoul(attr2.c_str(), nullptr, 0) & 0xFFFFu;
           if (ss >> mode) {
             interp_mode =
-                (uint32_t)std::strtoul(mode.c_str(), nullptr, 0) & 0xFu;
+                (uint32_t)std::strtoul(mode.c_str(), nullptr, 0) & 0xFFu;
             std::string samples;
             if (ss >> samples) {
               sample_count =
                   (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 0xFu;
               // G6.2d optional derivative flag, then optional G6.5
               // sample-shading flag and fractional shaded-sample count.
-              // Only numeric tokens are consumed; the optional `K` point/line
-              // or `P` topology block follows them.
+              // Only numeric tokens are consumed; the optional `V` G6.2e
+              // attribute-extension, `K` point/line or `P` topology block
+              // follows them.
               std::string tok;
               bool have_deriv = false;
               bool have_shading = false;
               ss >> std::ws;
               while (ss.peek() != 'P' && ss.peek() != 'K' &&
-                     ss.peek() != EOF && (ss >> tok)) {
+                     ss.peek() != 'V' && ss.peek() != EOF && (ss >> tok)) {
                 const uint32_t v =
                     (uint32_t)std::strtoul(tok.c_str(), nullptr, 0);
                 if (!have_deriv) {
@@ -4113,15 +4119,35 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               }
             }
           }
+          ss >> std::ws;
+          if (ss.peek() == 'V') {
+            std::string vtag, a3, a4;
+            if (!(ss >> vtag >> a3 >> a4)) {
+              fprintf(stderr, "script %d: bad A V\n", lineno);
+              return false;
+            }
+            attr3_off =
+                (uint32_t)std::strtoul(a3.c_str(), nullptr, 0) & 0xFFFFu;
+            attr4_off =
+                (uint32_t)std::strtoul(a4.c_str(), nullptr, 0) & 0xFFFFu;
+          }
         }
         host_write(REG_ASM_ATTR2_OFF, attr2_off);
+        host_write(REG_ASM_ATTR3_OFF, attr3_off);
+        host_write(REG_ASM_ATTR4_OFF, attr4_off);
         host_write(REG_RASTER_INTERP,
                    (attr_off != 0 ? 1u : 0u) |
                        (attr2_off != 0 ? 2u : 0u) |
                        ((interp_mode & 1u) ? 4u : 0u) |
                        ((interp_mode & 2u) ? 8u : 0u) |
                        ((interp_mode & 4u) ? 16u : 0u) |
-                       ((interp_mode & 8u) ? 32u : 0u));
+                       ((interp_mode & 8u) ? 32u : 0u) |
+                       (attr3_off != 0 ? (1u << 6) : 0u) |
+                       (attr4_off != 0 ? (1u << 7) : 0u) |
+                       ((interp_mode & 0x10u) ? (1u << 8) : 0u) |
+                       ((interp_mode & 0x20u) ? (1u << 9) : 0u) |
+                       ((interp_mode & 0x40u) ? (1u << 10) : 0u) |
+                       ((interp_mode & 0x80u) ? (1u << 11) : 0u));
         host_write(REG_RASTER_SAMPLES, sample_count);
         host_write(REG_RASTER_DERIV, deriv);
         host_write(REG_RASTER_SAMPLE_SHADING, sample_shading);
@@ -4129,6 +4155,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       } else {
         host_write(REG_ASM_ATTR_OFF, 0);
         host_write(REG_ASM_ATTR2_OFF, 0);
+        host_write(REG_ASM_ATTR3_OFF, 0);
+        host_write(REG_ASM_ATTR4_OFF, 0);
         host_write(REG_RASTER_INTERP, 0);
         host_write(REG_RASTER_SAMPLES, 1);
         host_write(REG_RASTER_DERIV, 0);
@@ -4309,6 +4337,10 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             if (m & 2u) bits |= 8u;
             if (m & 4u) bits |= 16u;
             if (m & 8u) bits |= 32u;
+            if (m & 0x10u) bits |= (1u << 8);
+            if (m & 0x20u) bits |= (1u << 9);
+            if (m & 0x40u) bits |= (1u << 10);
+            if (m & 0x80u) bits |= (1u << 11);
             std::string samples;
             if (ss >> samples) {
               sample_count =
@@ -4317,7 +4349,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               bool have_deriv = false;
               bool have_shading = false;
               ss >> std::ws;
-              while (ss.peek() != 'K' && ss.peek() != EOF && (ss >> tok)) {
+              while (ss.peek() != 'K' && ss.peek() != 'V' &&
+                     ss.peek() != EOF && (ss >> tok)) {
                 const uint32_t v =
                     (uint32_t)std::strtoul(tok.c_str(), nullptr, 0);
                 if (!have_deriv) {
@@ -4332,6 +4365,18 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                 }
               }
             }
+          }
+          // Optional G6.2e block-presence extension:
+          //   V <interp3 nonzero> <interp4 nonzero>
+          ss >> std::ws;
+          if (ss.peek() == 'V') {
+            std::string vtag, v3, v4;
+            if (!(ss >> vtag >> v3 >> v4)) {
+              fprintf(stderr, "script %d: bad R V\n", lineno);
+              return false;
+            }
+            if (std::strtoul(v3.c_str(), nullptr, 0) != 0) bits |= (1u << 6);
+            if (std::strtoul(v4.c_str(), nullptr, 0) != 0) bits |= (1u << 7);
           }
         }
         host_write(REG_RASTER_INTERP, bits);

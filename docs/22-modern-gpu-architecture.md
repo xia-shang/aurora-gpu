@@ -196,6 +196,11 @@ ROP throughput; ray tracing documented as deferred. Averaged centroid
 interpolation (G6.5i, rounded Q16.16 average of covered sample positions) and
 bounded 4×/8× MSAA derivatives (G6.5i, unqualified interpolation plane at the
 pixel-centre/selected-sample anchor) are part of the bounded MSAA contract.
+G6.2e's four RTL-interpolated smooth/noperspective varying locations keep the
+derivative line bounded to the first two non-flat locations (third/fourth
+derivative requests reject loudly at draw validation), use a final 64-byte
+extension line with backward-compatible ≤2-block records, and reject 5+
+non-flat locations or unsupported precision at pipeline creation.
 Alpha-to-coverage/alpha-to-one are part of the same bounded 4×/8× MSAA
 contract (ordered target-0 alpha threshold masks and format-max source alpha
 before blend/store). Per-sample 4×/8× early-Z and conservative multi-level

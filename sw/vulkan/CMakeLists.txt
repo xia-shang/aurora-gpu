@@ -531,6 +531,33 @@ add_custom_command(
 add_custom_target(shader_deriv_bad_frag ALL
   DEPENDS "${DEMO_SPV_DIR}/deriv_bad.frag.spv")
 
+# G6.2e 3/4 varying-location shaders (host/ICD differential and negative
+# pipeline/draw matrix).
+foreach(shader vary3 vary4 vary5_bad vary_bad_type vary4_deriv_bad)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+            -o "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+    COMMENT "glslangValidator ${shader}.frag (G6.2e)"
+    VERBATIM)
+  add_custom_target(shader_${shader}_frag ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
+endforeach()
+foreach(shader vary4 vary5)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.vert.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.vert"
+            -o "${DEMO_SPV_DIR}/${shader}.vert.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.vert"
+    COMMENT "glslangValidator ${shader}.vert (G6.2e)"
+    VERBATIM)
+  add_custom_target(shader_${shader}_vert ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.vert.spv")
+endforeach()
+
 # ----- sampled-image shaders (texture_sampling test) ------------------------
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/texture.vert.spv"
@@ -1168,6 +1195,19 @@ add_dependencies(test_msaa_centroid_deriv shader_centroid_vert
   shader_msaa_cent_frag shader_msaa_cent_deriv_frag
   shader_msaa_deriv_third_bad_frag shader_msaa_deriv_flat_bad_frag)
 add_test(NAME msaa_centroid_deriv_host COMMAND test_msaa_centroid_deriv)
+
+# G6.2e four RTL-interpolated varying locations (host + RTL byte-exact
+# differential and negative pipeline/draw matrix).
+add_executable(test_vary4 tests/test_vary4.cpp)
+target_include_directories(test_vary4 PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_vary4 PRIVATE vulkan_aurora)
+target_compile_definitions(test_vary4 PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_vary4 shader_vary4_vert shader_vary5_vert
+  shader_vary3_frag shader_vary4_frag shader_vary5_bad_frag
+  shader_vary_bad_type_frag shader_vary4_deriv_bad_frag)
+add_test(NAME vary4_host COMMAND test_vary4)
 
 add_executable(test_textures tests/test_textures.cpp)
 target_include_directories(test_textures PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1970,6 +2010,15 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.2e: bounded raw 3/4 varying-location assembler + rasterizer record
+  # differential against the independent integer models at 1x/4x/8x.
+  add_test(NAME vary4_raw_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/graphics/run_vary4.py")
+  set_tests_properties(vary4_raw_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.3e: bounded raw 4x/8x MSAA per-sample early-Z, stencil-aware compare,
   # depth bounds/bias and multi-level Hi-Z jobs through the host ROP window.
   add_test(NAME earlyz_msaa_rtl
@@ -2013,6 +2062,19 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(msaa_centroid_deriv_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.2e: 3/4 varying locations bounded 4x4 RefBackend-vs-RTL differential
+  # (1x/4x/8x smooth/noperspective/centroid/flat, validation matrix and
+  # fourth-location derivative draw rejection).
+  add_test(NAME vary4_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_vary4_rtl.py"
+            "$<TARGET_FILE:test_vary4>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(vary4_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

@@ -588,12 +588,16 @@ controls:
 | `0x052c` | `RASTER_SHADED_SAMPLES` | RW | 4-bit count of covered samples shaded per pixel under sample shading (0 = all; 1..samples valid; > samples or non-zero without `RASTER_SAMPLE_SHADING` faults 2) |
 
 `RASTER_INTERP` (`0x0510`) bits 4/5 select G6.5i averaged-centroid
-interpolation for the two RTL-interpolated varying blocks (rounded Q16.16
-average of the covered sample positions; sample shading overrides centroid
-with the selected sample position); centroid without the corresponding
-interpolation block faults 2. `RASTER_DERIV` (`0x0518`) requests the 64-byte
-derivative line: line 1 at 1× (128-byte record) or line 2 after the MSAA side
-line at 4×/8× (192-byte record); derivatives require at least one
+interpolation for RTL varying blocks 0/1 and bits 10/11 select it for G6.2e
+blocks 2/3 (rounded Q16.16 average of the covered sample positions; sample
+shading overrides centroid with the selected sample position); centroid
+without the corresponding interpolation block faults 2. `RASTER_INTERP` bits
+6/7 select the G6.2e third/fourth blocks (256-byte triangle record and final
+64-byte fragment extension line) and bits 8/9 select noperspective for
+blocks 2/3; missing/dense-predecessor combinations fault 2. `RASTER_DERIV`
+(`0x0518`) requests the 64-byte derivative line for blocks 0/1: byte 64 at
+1× or byte 128 after the MSAA side line at 4×/8× (unchanged when the block
+2/3 extension line is present); derivatives require at least one
 interpolated block and use the unqualified interpolation plane at the
 pixel-centre/selected-sample anchor (centroid does not change the plane).
 All six registers are draw configuration, not counters, and are
