@@ -87,7 +87,7 @@ system-memory integration (the current SoC uses 4 MiB of on-chip SRAM).
 | Path | Contents |
 |---|---|
 | `docs/` | Vision, ISA, architecture, memory model, driver API, Vulkan, verification, roadmap, build, host integration |
-| `hw/src/main/scala/aurora/` | Chisel RTL: `SIMTCore`, `ALU`, `FPU`, `Memory`, `MMU`, `TwoStageMmu`, `TlbInvalidation`, `GfxMemTranslator`, `ComputeUnit`, `Rasterizer`, `ROP`, `AuroraTop`, `ISA`, `Host` |
+| `hw/src/main/scala/aurora/` | Chisel RTL: `SIMTCore`, `ALU`, `FPU`, `Memory`, `MMU`, `TwoStageMmu`, `TlbInvalidation`, `GfxMemTranslator`, `ComputeUnit`, `RegisterFile`, `ScalarUniform`, `Rasterizer`, `ROP`, `AuroraTop`, `ISA`, `Host` |
 | `hw/src/test/scala/aurora/` | Empty; module-level Verilator testbenches live under `tests/{atomics,mmu,two_stage,tlb_inv,rop,cp}` |
 | `sw/aurora_asm/` | AISA assembler, encoder (`isa.py`), reference emulator, legacy kernels |
 | `sw/libaurora/` | User-space driver: BOs, launches, raster control, simulator backend |
@@ -210,8 +210,9 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 |---|---|
 
 
-| AISA v1 spec, assembler, reference emulator | Implemented (bring-up ISA); 620 Python tests pass (5 skipped) |
-| Chisel SIMT core (ALU/FP/MEM/CTRL/MISC subset) | Implemented; vecadd, saxpy, shared-memory reduction and 32-bit atomics pass in Verilator |
+| AISA v1 spec, assembler, reference emulator | Implemented (bring-up ISA); Python suite 686 tests / 5 skipped (fresh worktree run; docs/06 evidence) |
+| Chisel SIMT core (ALU/FP/MEM/CTRL/MISC subset) | Implemented; vecadd, saxpy, shared-memory reduction and 32-bit atomics pass in Verilator; opt-in A3.2 branch slice adds a bounded 32-bit scalar/uniform ALU + 16-record ordered export bus (`AURORA_SCALAR_EXPORT=1`, `SCALAR_*` window `0x2480..0x24dc`, loud mode/disabled rejection, default profile/cycle contracts unchanged) |
+| SIMD scalar/RF/export | Default keeps 32 GPRs/lane with legacy monolithic read path; opt-in G3.2/G3.1b index-banked vector RF + bounded operand collector (`RF_*`) and A3.2 scalar/uniform ALU + scalar export bus branch slice (`SCALAR_*`) are separate profiles; full 64+/256 KiB RF, multi-scheduler SM and wave64 remain A3 backlog |
 | L1I/L1D/shared memory | Implemented, 32 B sectors/64 B lines; shared 256 KiB 4-way write-back L2 integrated in `AuroraTop` (G4 slice) with 1/2/4/8/16 hashed slices, ECC/sector/compression, opt-in pipelined/banked/QoS wrapper, opt-in bounded external memory controller (`AURORA_MEMCTL=1`, open-row/refresh/aging + `MEMCTL_*` evidence; default off with 128 B modes loud-rejected), flush/invalidate, atomics forwarding, MMU-walk/CP/raster/ROP traffic and `L2_*` counters; `useL2=false` / `--l2 0` bypasses it |
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
 

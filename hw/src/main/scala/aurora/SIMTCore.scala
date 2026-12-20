@@ -54,6 +54,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val faultWarp = Output(UInt(4.W))
     val faultAddr = Output(UInt(64.W))
     val faultAccess = Output(UInt(2.W))
+    /** A3.2 opt-in scalar/uniform datapath and export-bus evidence/ports. */
+    val scalarPerf = if (c.scalarExport) Some(Output(new ScalarCuCounters))
+      else None
+    val scalarExportReq =
+      if (c.scalarExport) Some(Decoupled(new ScalarExportReq)) else None
+    val scalarExportEnable =
+      if (c.scalarExport) Some(Input(Bool())) else None
+    val scalarClear = if (c.scalarExport) Some(Input(Bool())) else None
 
     val ireq = Decoupled(new ICacheReq(c))
     val iresp = Flipped(Decoupled(new ICacheResp))
@@ -262,6 +270,41 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val rfDiscardCnt = RegInit(0.U(32.W))
   val rfBankedWritesCnt = RegInit(0.U(32.W))
   val rfLastInfoReg = RegInit(0.U(32.W))
+
+  // A3.2 opt-in scalar/uniform datapath and export bus. None of these state
+  // or control wires are elaborated in the default profile.
+  val scalarOn = c.scalarExport
+  val scalarInstsCnt = if (scalarOn) Some(RegInit(0.U(32.W))) else None
+  val scalarReadsCnt = if (scalarOn) Some(RegInit(0.U(32.W))) else None
+  val scalarExportsCnt = if (scalarOn) Some(RegInit(0.U(32.W))) else None
+  val scalarStallsCnt = if (scalarOn) Some(RegInit(0.U(32.W))) else None
+  val scalarRejectsCnt = if (scalarOn) Some(RegInit(0.U(32.W))) else None
+  val scalarLastInfoReg = if (scalarOn) Some(RegInit(0.U(32.W))) else None
+  val scalarReqValid = WireDefault(false.B)
+  val scalarReqValue = WireDefault(0.U(32.W))
+  val scalarReqTag = WireDefault(0.U(16.W))
+  val scalarReqWarp = WireDefault(0.U(4.W))
+  val scalarReqReady =
+    if (scalarOn) io.scalarExportReq.get.ready else false.B
+  val scalarExportEnable =
+    if (scalarOn) io.scalarExportEnable.get else false.B
+  if (scalarOn) {
+    val req = io.scalarExportReq.get
+    req.valid := scalarReqValid
+    req.bits.value := scalarReqValue
+    req.bits.tag := scalarReqTag
+    req.bits.warp := scalarReqWarp
+  }
+  val scalarAluExec = WireDefault(false.B)
+  val scalarAluReads = WireDefault(0.U(3.W))
+  val scalarExportFire = WireDefault(false.B)
+  val scalarExportHold = WireDefault(false.B)
+  val scalarRejectEvent = WireDefault(false.B)
+  val scalarLastEvent = WireDefault(false.B)
+  val scalarLastKind = WireDefault(0.U(2.W))
+  val scalarLastOp = WireDefault(0.U(5.W))
+  val scalarLastAux = WireDefault(0.U(4.W))
+  val scalarLastData = WireDefault(0.U(16.W))
 
   // G3.1: per-warp scoreboard and ready-mask scheduler. The scoreboard is the
   // single source of truth for "this warp has an outstanding memory access";
@@ -1185,6 +1228,22 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val predVal = Mux(d.predInv, ~predMask, predMask)
   val execMask = Mux(d.predEn, predVal, allOnes) & activeMask
   val imm32 = d.imm.pad(32).asUInt
+  val scalarUnitOpt =
+    if (scalarOn) Some(Module(new ScalarUniformUnit)) else None
+  val scalarResult = WireDefault(0.U(32.W))
+  val scalarAVal = WireDefault(0.U(32.W))
+  val scalarBVal = WireDefault(0.U(32.W))
+  if (scalarOn) {
+    val su = scalarUnitOpt.get
+    su.io.op := d.opBase
+    su.io.a := scalarAVal
+    su.io.b := scalarBVal
+    scalarResult := su.io.y
+    scalarAVal := Mux(d.ra === 0.U, 0.U(32.W),
+      uregs(w)(d.ra(3, 0)))
+    scalarBVal := Mux(d.immForm, imm32,
+      Mux(d.rb === 0.U, 0.U(32.W), uregs(w)(d.rb(3, 0))))
+  }
 
   // A memory instruction decoded while no LSU slot can accept it is parked
   // (the warp is re-fetched when a slot frees). It does not retire and is not
@@ -2728,6 +2787,78 @@ class SIMTCore(c: AuroraConfig) extends Module {
               }
             }
           }
+        }.elsewhen(scalarOn.B && op >= 23.U && op <= 31.U) {
+          // A3.2 bounded scalar/uniform datapath and export instruction.
+          // Uniform ops execute once per warp with reserved fields checked;
+          // only the opt-in profile decodes them (otherwise the default
+          // `otherwise` branch faults code 1 exactly as before).
+          val isExport = op === 31.U
+          val commonBad = d.predEn || d.predInv || d.pred =/= 0.U ||
+            d.sat || d.typ =/= 0.U || d.absA || d.negA || d.absB ||
+            d.negB || d.rc =/= 0.U
+          val aluBad = commonBad || !d.rdUni || d.rd > 15.U ||
+            !d.raUni || d.ra > 15.U ||
+            Mux(d.immForm, d.rb =/= 0.U || d.rbUni,
+              !d.rbUni || d.rb > 15.U)
+          val expBad = commonBad || d.immForm || !d.raUni || d.ra > 15.U ||
+            d.rd =/= 0.U || d.rdUni || d.rb =/= 0.U || d.rbUni ||
+            d.imm.asUInt > 0xFFFF.U
+          when(isExport) {
+            when(expBad) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+              scalarRejectEvent := true.B
+              scalarLastEvent := true.B
+              scalarLastKind := 2.U
+              scalarLastOp := op
+              scalarLastData := d.imm.asUInt(15, 0)
+            }.elsewhen(!scalarExportEnable) {
+              faultThis := true.B
+              faultCodeThis := 8.U
+              scalarRejectEvent := true.B
+              scalarLastEvent := true.B
+              scalarLastKind := 2.U
+              scalarLastOp := op
+              scalarLastData := d.imm.asUInt(15, 0)
+            }.otherwise {
+              scalarReqValid := true.B
+              scalarReqValue := scalarAVal
+              scalarReqTag := d.imm.asUInt(15, 0)
+              scalarReqWarp := w.pad(4)
+              when(scalarReqReady) {
+                scalarExportFire := true.B
+                scalarLastEvent := true.B
+                scalarLastKind := 1.U
+                scalarLastOp := op
+                scalarLastAux := w.pad(4)
+                scalarLastData := d.imm.asUInt(15, 0)
+              }.otherwise {
+                scalarExportHold := true.B
+              }
+            }
+          }.otherwise {
+            when(aluBad) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+              scalarRejectEvent := true.B
+              scalarLastEvent := true.B
+              scalarLastKind := 2.U
+              scalarLastOp := op
+              scalarLastData := d.imm.asUInt(15, 0)
+            }.otherwise {
+              when(d.rd =/= 0.U) {
+                uregs(w)(d.rd(3, 0)) := scalarResult
+              }
+              scalarAluExec := true.B
+              scalarAluReads := Mux(d.ra =/= 0.U, 1.U(3.W), 0.U) +
+                Mux(!d.immForm && d.rb =/= 0.U, 1.U(3.W), 0.U)
+              scalarLastEvent := true.B
+              scalarLastKind := 0.U
+              scalarLastOp := op
+              scalarLastAux := d.rd(3, 0)
+              scalarLastData := scalarResult(15, 0)
+            }
+          }
         }.otherwise {
           faultThis := true.B
           faultCodeThis := 1.U
@@ -3132,7 +3263,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     // advancing here would retire the instruction before sampling completes.
     when(!faultThis && d.cls =/= ISA.CLS_CTRL.U && d.cls =/= ISA.CLS_MEM.U &&
       d.cls =/= ISA.CLS_MMA.U && d.cls =/= ISA.CLS_TEX.U && !wrEn &&
-      !alu64IterStart) {
+      !alu64IterStart && !scalarExportHold) {
       pc(w) := nextPc
       state := sIdle
     }
@@ -3971,6 +4102,44 @@ class SIMTCore(c: AuroraConfig) extends Module {
     rfDiscardCnt := 0.U
     rfBankedWritesCnt := 0.U
     rfLastInfoReg := 0.U
+  }
+
+  // A3.2 scalar/uniform datapath evidence. Cleared by PERF_CTL.clear or the
+  // opt-in SCALAR_CTL clear bit (bridged through `scalarClear`).
+  if (scalarOn) {
+    val si = scalarInstsCnt.get
+    val sr = scalarReadsCnt.get
+    val se = scalarExportsCnt.get
+    val ss = scalarStallsCnt.get
+    val sj = scalarRejectsCnt.get
+    val sl = scalarLastInfoReg.get
+    when(io.perfClear || io.scalarClear.get) {
+      si := 0.U
+      sr := 0.U
+      se := 0.U
+      ss := 0.U
+      sj := 0.U
+      sl := 0.U
+    }.otherwise {
+      when(scalarAluExec) {
+        si := si + 1.U
+        sr := sr + scalarAluReads.pad(32)
+      }
+      when(scalarExportFire) { se := se + 1.U }
+      when(scalarExportHold) { ss := ss + 1.U }
+      when(scalarRejectEvent) { sj := sj + 1.U }
+      when(scalarLastEvent) {
+        sl := Cat(1.U(1.W), w.pad(4), scalarLastKind, scalarLastOp,
+          scalarLastAux, scalarLastData)
+      }
+    }
+    val sp = io.scalarPerf.get
+    sp.insts := si
+    sp.reads := sr
+    sp.exports := se
+    sp.exportStalls := ss
+    sp.rejects := sj
+    sp.lastInfo := sl
   }
 
   // Performance counters -----------------------------------------------------

@@ -77,8 +77,8 @@ All performance counters live in the `0x0200..0x12ff`, `0x1300..0x1348`,
 counters), `0x1d00..0x1d27` (A3b scheduler/bank counters),
 
 `0x1d40..0x1d7c` (G3.5d sector-fill evidence) and
-`0x1ed8..0x1efc` (G6.5j wide ROP evidence) and `0x20a0..0x20d4` (G3.2/G3.1b banked-RF/operand-collector evidence) MMIO windows,
-are cleared by `PERF_CTL.clear`, and
+`0x1ed8..0x1efc` (G6.5j wide ROP evidence), `0x20a0..0x20d4` (G3.2/G3.1b banked-RF/operand-collector evidence) and `0x2480..0x24dc` (A3.2 opt-in scalar/uniform datapath and export-bus evidence; zero when the profile is not built) MMIO windows,
+are cleared by `PERF_CTL.clear` (the scalar window also has its own CTL clear bit), and
 are free-running between clears. A script that runs several kernels can
 therefore be sampled once at the end (all counters aggregate) while the trace
 still contains every workgroup with its kernel id. The A1a CP-VM evidence
@@ -2167,3 +2167,59 @@ stall categories partition the 1,255 active cycles exactly.
 | `tests/memctl/run.sh`, `tests/run_memctl_sim.py` | G4.2g standalone controller bench + host MMIO/full-RTL opt-in differential |
 | `tests/programs/l2_bench.s` | 768-line (48 KiB) cold/warm L2 microbenchmark |
 | `tests/graphics/run_triangle.py` | optional `--perf-trace` for the demo |
+
+
+### 3.23 A3.2 opt-in scalar/uniform datapath and export-bus window (`0x2480..0x24dc`)
+
+This 24-word window occupies the assigned disjoint `0x2480..0x24df`
+reservation; the default build (`scalarExport=false`) reads every word as zero
+and ignores writes, keeping all existing host semantics and cycle contracts.
+The branch slice is enabled with `AURORA_SCALAR_EXPORT=1` (separate
+`build/rtl-scalar`, `build/rtl-blocks-scalar`,
+`build/obj_dir_scalar/aurora_sim_scalar`; rejected with `useMmu`, banked RF or
+collector entries). It elaborates one 32-bit scalar ALU per CU executing the
+bounded class-4 uniform opcodes (`UADD/USUB/UAND/UOR/UXOR/USHL/USHR/USAR`)
+once per warp, plus `UEXP` and a round-robin 16-record ordered export ring
+(metadata `{seq[7:0], cu[3:0], warp[3:0], tag[15:0]}`, value word). The ring
+back-pressures a warp instead of dropping records. CTL mode validation accepts
+only mode 0 (scalar/uniform); modes 1..3, reserved CTL bits, out-of-range
+`REC_SEL` and malformed POP words reject with sticky fault, fault count, last
+fault code and last rejected word; a valid CTL clear pulse resets ring and
+scalar/export counters/faults while preserving the requested enable bit.
+`PERF_CTL.clear` also clears per-CU scalar counters.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x2480` | `SCALAR_CAP` | RO | `[7:0]` version 1, `[15:8]` ring depth 16, `[23:16]` record words 2, `[31:24]` CUs |
+| `0x2484` | `SCALAR_CFG` | RO | bit0 profile built, `[15:8]` uniform regs per warp (16), `[23:16]` scalar ALU opcodes (8), `[31:24]` CUs |
+| `0x2488` | `SCALAR_CTL` | RW | bit0 enable, `[2:1]` mode (only 0 accepted), bit3 W1P clear ring/counters/faults; reserved bits reject |
+| `0x248c` | `SCALAR_STATUS` | RO | bit0 enable, `[2:1]` mode, bit3 sticky host fault, bit4 ring empty, bit5 full, `[15:8]` occupancy |
+| `0x2490` | `SCALAR_ACCEPTED` | RO | export records accepted into the ring |
+| `0x2494` | `SCALAR_POPPED` | RO | export records popped by the host |
+| `0x2498` | `SCALAR_OCCUPANCY` | RO | current ring occupancy (0..16) |
+| `0x249c` | `SCALAR_STALLS` | RO | CU request back-pressure cycles while enabled/mode 0 |
+| `0x24a0` | `SCALAR_REJECTS` | RO | export-bus requests rejected by an invalid mode |
+| `0x24a4` | `SCALAR_FAULTS` | RO | rejected host window writes |
+| `0x24a8` | `SCALAR_LAST_FAULT` | RO | `[7:0]` last host fault code (1 CTL, 2 REC_SEL, 3 POP), bit8 sticky |
+| `0x24ac` | `SCALAR_LAST_REJECT` | RO | raw last rejected host write word |
+| `0x24b0` | `SCALAR_INSTS` | RO | scalar uniform ALU instructions executed (all CUs) |
+| `0x24b4` | `SCALAR_READS` | RO | scalar ALU uniform register operand reads (all CUs; UR0/immediate excluded) |
+| `0x24b8` | `SCALAR_EXPORTS` | RO | accepted `UEXP` instructions (all CUs) |
+| `0x24bc` | `SCALAR_EXPORT_STALLS` | RO | core cycles a `UEXP` waited for bus/ring back-pressure |
+| `0x24c0` | `SCALAR_INST_REJECTS` | RO | malformed scalar/export instructions or disabled-bus faults (code 1/8) |
+| `0x24c4` | `SCALAR_LAST_INFO` | RO | `[31]` valid, `[30:27]` warp, `[26:25]` kind (0 ALU, 1 export, 2 reject), `[24:20]` opcode, `[19:16]` aux (URd/warp), `[15:0]` result low16/tag |
+| `0x24c8` | `SCALAR_HEAD` | RO | ring head index |
+| `0x24cc` | `SCALAR_TAIL` | RO | ring tail index |
+| `0x24d0` | `SCALAR_REC_SEL` | RW | record selector 0..15 (out-of-range rejects) |
+| `0x24d4` | `SCALAR_REC_META` | RO | selected record meta `{seq, cu, warp, tag}` |
+| `0x24d8` | `SCALAR_REC_VALUE` | RO | selected record exported word |
+| `0x24dc` | `SCALAR_POP` | W1P | bit0 pop ring head (reserved bits reject) |
+
+The full-RTL differential `tests/run_scalar_export_sim.py` checks exact
+emulator-vs-RTL words and ordered export records, all counters/rejections,
+disabled-bus fault code 8, default-build rejection (code 1, zero window) and
+two-warp arbitration. `ScalarSpec` exercises the standalone scalar ALU and
+export bus policy; `tests/test_scalar_uniform.py` covers the ISA/emulator
+contract and malformed-field fault matrix. Limits: bounded scalar ALU/ring,
+not a separate issue port or 64-register uniform file; no compiler lowering
+and no per-lane fragment export interpolation path.

@@ -1062,6 +1062,34 @@ static constexpr uint16_t REG_RF_COLLECTOR_DISCARDS = 0x20cc;
 static constexpr uint16_t REG_RF_BANKED_WRITES = 0x20d0;
 static constexpr uint16_t REG_RF_LAST_INFO = 0x20d4;
 static constexpr uint16_t REG_RF_END = 0x20d8;
+// A3.2 opt-in scalar/uniform datapath and export-bus window
+// (Host.scala SCALAR_* at the disjoint 0x2480..0x24dc reservation).
+static constexpr uint16_t REG_SCALAR_BASE = 0x2480;
+static constexpr uint16_t REG_SCALAR_CAP = 0x2480;
+static constexpr uint16_t REG_SCALAR_CFG = 0x2484;
+static constexpr uint16_t REG_SCALAR_CTL = 0x2488;
+static constexpr uint16_t REG_SCALAR_STATUS = 0x248c;
+static constexpr uint16_t REG_SCALAR_ACCEPTED = 0x2490;
+static constexpr uint16_t REG_SCALAR_POPPED = 0x2494;
+static constexpr uint16_t REG_SCALAR_OCCUPANCY = 0x2498;
+static constexpr uint16_t REG_SCALAR_STALLS = 0x249c;
+static constexpr uint16_t REG_SCALAR_REJECTS = 0x24a0;
+static constexpr uint16_t REG_SCALAR_FAULTS = 0x24a4;
+static constexpr uint16_t REG_SCALAR_LAST_FAULT = 0x24a8;
+static constexpr uint16_t REG_SCALAR_LAST_REJECT = 0x24ac;
+static constexpr uint16_t REG_SCALAR_INSTS = 0x24b0;
+static constexpr uint16_t REG_SCALAR_READS = 0x24b4;
+static constexpr uint16_t REG_SCALAR_EXPORTS = 0x24b8;
+static constexpr uint16_t REG_SCALAR_EXPORT_STALLS = 0x24bc;
+static constexpr uint16_t REG_SCALAR_INST_REJECTS = 0x24c0;
+static constexpr uint16_t REG_SCALAR_LAST_INFO = 0x24c4;
+static constexpr uint16_t REG_SCALAR_HEAD = 0x24c8;
+static constexpr uint16_t REG_SCALAR_TAIL = 0x24cc;
+static constexpr uint16_t REG_SCALAR_REC_SEL = 0x24d0;
+static constexpr uint16_t REG_SCALAR_REC_META = 0x24d4;
+static constexpr uint16_t REG_SCALAR_REC_VALUE = 0x24d8;
+static constexpr uint16_t REG_SCALAR_POP = 0x24dc;
+static constexpr uint16_t REG_SCALAR_END = 0x24e0;
 // A4a/A1e graphics virtual-memory translation evidence window (0x1f00..0x1f37).
 static constexpr uint16_t REG_GFX_VM_BASE = 0x1f00;
 static constexpr uint16_t REG_GFX_VM_REQUESTS = 0x1f00;

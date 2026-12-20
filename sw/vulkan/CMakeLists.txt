@@ -1391,6 +1391,16 @@ if(AURORA_RF_SIM)
 else()
   set(AURORA_RF_SIM_BIN "${AURORA_ROOT}/build/obj_dir_rf/aurora_sim_rf")
 endif()
+# A3.2 opt-in scalar/uniform datapath and export-bus sim (separate directory;
+# build with AURORA_SCALAR_EXPORT=1 JOBS=2 scripts/build_sim.sh). The
+# differential row skips 77 when the opt-in model is absent.
+set(AURORA_SCALAR_SIM "" CACHE FILEPATH
+    "Path to the opt-in scalar-export aurora_sim (optional)")
+if(AURORA_SCALAR_SIM)
+  set(AURORA_SCALAR_SIM_BIN "${AURORA_SCALAR_SIM}")
+else()
+  set(AURORA_SCALAR_SIM_BIN "${AURORA_ROOT}/build/obj_dir_scalar/aurora_sim_scalar")
+endif()
 # G6.6q opt-in shared-L1T texture-cache simulators (separate directories from
 # the default build; the RTL rows skip 77 when absent).
 set(AURORA_SHARED_L1T_SIM "" CACHE FILEPATH
@@ -1605,6 +1615,17 @@ if(Python3_Interpreter_FOUND)
             --sim "${AURORA_SIM_BIN}" --rf-sim "${AURORA_RF_SIM_BIN}"
             --skip-if-missing)
   set_tests_properties(rf_bank_sim_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
+  # A3.2 opt-in scalar/uniform datapath and export bus differential: exact
+  # scalar corpus and export ring/evidence vs the emulator, host mode/malformed
+  # rejection, disabled-bus fault 8, default-build rejection and two-warp
+  # arbitration. Skips (77) when the opt-in model is absent.
+  add_test(NAME scalar_export_sim_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_scalar_export_sim.py"
+            --sim "${AURORA_SCALAR_SIM_BIN}"
+            --default-sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(scalar_export_sim_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 1800)
   # A3 shader-cluster wide model differential: kernel corpus plus

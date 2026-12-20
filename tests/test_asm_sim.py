@@ -104,7 +104,8 @@ def _sample_instruction(info: isa.OpInfo) -> isa.Instruction:
         elif kind == "gpr_or_imm":
             inst = inst.replace(**{role: 5})
         elif kind == "ur_or_imm":
-            inst = inst.replace(ra=5, ra_uni=True)
+            inst = inst.replace(**{role: 5})
+            inst = inst.replace(**{role + "_uni": True})
         elif kind == "imm_raw":
             inst = inst.replace(imm18=0x96 if info.op == 24 else 0)
         elif kind == "sr":
@@ -221,8 +222,9 @@ class TestEncoding(unittest.TestCase):
         # 19 v1/v2-C control ops + 12 scoped MEMBAR/FENCE order/scope forms.
         self.assertEqual(by_class[isa.CLS_CTRL], 31)
         # 22 v1/v2-C misc ops + the 6 REDUX selector forms added by v2
-        # (BALLOT.SYNC/MATCH.ANY reuse the existing reserved entries).
-        self.assertEqual(by_class[isa.CLS_MISC], 28)
+        # (BALLOT.SYNC/MATCH.ANY reuse the existing reserved entries) + the
+        # 9 bounded A3.2 scalar/uniform ops (8 ALU + UEXP).
+        self.assertEqual(by_class[isa.CLS_MISC], 37)
         # 16 numeric v2-C ops + 300 scoped-memory forms + 22 64-bit ALU
         # forms (AND/OR/XOR/SHL/SHR/SAR64, 5 SETP64 selectors, SEL64,
         # SEXT/ZEXT/NEG/NOT64, MOV64, and the 5 wide-binary ops MUL/DIV/

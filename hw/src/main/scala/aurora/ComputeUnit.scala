@@ -32,6 +32,15 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   core.io.coalesceEn := io.coalesceEn
   core.io.rfCollectorEn := io.rfCollectorEn
   core.io.rfClear := io.rfClear
+  if (c.scalarExport) {
+    io.scalarExportReq.get.valid :=
+      core.io.scalarExportReq.get.valid
+    io.scalarExportReq.get.bits := core.io.scalarExportReq.get.bits
+    core.io.scalarExportReq.get.ready := io.scalarExportReq.get.ready
+    core.io.scalarExportEnable.get := io.scalarExportEnable.get
+    core.io.scalarClear.get := io.scalarClear.get
+    io.scalarPerf.get := core.io.scalarPerf.get
+  }
   core.io.perfClear := io.perfClear
   core.io.perfPcIndex := io.perfPcIndex
   core.io.gpuFenceAck := io.gpuFenceAck

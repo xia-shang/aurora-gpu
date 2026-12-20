@@ -68,6 +68,36 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       cu
     }
   }
+  // A3.2 opt-in scalar/uniform export bus and host control registers. None of
+  // the bus/ports are elaborated in the default profile.
+  val scalarExportBusOpt: Option[ScalarExportBus] =
+    if (c.scalarExport) Some(Module(new ScalarExportBus(c))) else None
+  val scalarEnableReg = RegInit(true.B)
+  val scalarSelReg = RegInit(0.U(4.W))
+  val scalarClearPulse = RegInit(false.B)
+  scalarClearPulse := false.B
+  val scalarPopPulse = RegInit(false.B)
+  scalarPopPulse := false.B
+  val scalarHostFault = RegInit(false.B)
+  val scalarHostFaults = RegInit(0.U(32.W))
+  val scalarHostLastFaultCode = RegInit(0.U(8.W))
+  val scalarHostLastReject = RegInit(0.U(32.W))
+  if (c.scalarExport) {
+    val eb = scalarExportBusOpt.get
+    eb.io.enable := scalarEnableReg
+    eb.io.mode := 0.U
+    eb.io.clear := scalarClearPulse
+    eb.io.pop := scalarPopPulse
+    eb.io.sel := scalarSelReg
+    for (i <- 0 until c.numCU) {
+      cus(i).io.scalarExportEnable.get := scalarEnableReg
+      cus(i).io.scalarClear.get := scalarClearPulse
+      val creq = cus(i).io.scalarExportReq.get
+      eb.io.req(i).valid := creq.valid
+      eb.io.req(i).bits := creq.bits
+      creq.ready := eb.io.req(i).ready
+    }
+  }
   val raster = Module(new Rasterizer(c))
   val asm = Module(new PrimitiveAssembler(c))
   val rop: ROPPorts =
@@ -1802,6 +1832,51 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         }
         when(io.host.wdata(1)) { rfClearPulse := true.B }
       }
+      is(HostRegs.SCALAR_CTL.U(16.W)) {
+        if (c.scalarExport) {
+          val bad = io.host.wdata(31, 4) =/= 0.U ||
+            io.host.wdata(2, 1) =/= 0.U
+          when(bad) {
+            scalarHostFault := true.B
+            scalarHostFaults := scalarHostFaults + 1.U
+            scalarHostLastFaultCode := 1.U
+            scalarHostLastReject := io.host.wdata
+          }.otherwise {
+            scalarEnableReg := io.host.wdata(0)
+            when(io.host.wdata(3)) {
+              scalarClearPulse := true.B
+              scalarHostFault := false.B
+              scalarHostFaults := 0.U
+              scalarHostLastFaultCode := 0.U
+              scalarHostLastReject := 0.U
+            }
+          }
+        }
+      }
+      is(HostRegs.SCALAR_REC_SEL.U(16.W)) {
+        if (c.scalarExport) {
+          when(io.host.wdata(31, 4) =/= 0.U) {
+            scalarHostFault := true.B
+            scalarHostFaults := scalarHostFaults + 1.U
+            scalarHostLastFaultCode := 2.U
+            scalarHostLastReject := io.host.wdata
+          }.otherwise {
+            scalarSelReg := io.host.wdata(3, 0)
+          }
+        }
+      }
+      is(HostRegs.SCALAR_POP.U(16.W)) {
+        if (c.scalarExport) {
+          when(io.host.wdata(31, 1) =/= 0.U) {
+            scalarHostFault := true.B
+            scalarHostFaults := scalarHostFaults + 1.U
+            scalarHostLastFaultCode := 3.U
+            scalarHostLastReject := io.host.wdata
+          }.elsewhen(io.host.wdata(0)) {
+            scalarPopPulse := true.B
+          }
+        }
+      }
       is(HostRegs.TMU_CTL.U(16.W)) { when(io.host.wdata(0)) { tmuInvalidate := true.B } }
       is(HostRegs.L1T_SHARED_CTL.U(16.W)) {
         when(c.sharedL1t.B && io.host.wdata(0)) {
@@ -3305,6 +3380,66 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(0xd4.U) { rfRdata := cus(0).io.perf.rfLastInfo }
     }
   }
+  // A3.2 scalar/uniform datapath and export-bus window (0x2480..0x24dc).
+  val scalarWindowSel = io.host.addr >= HostRegs.SCALAR_BASE.U &&
+    io.host.addr < HostRegs.SCALAR_END.U
+  val scalarRdata = WireDefault(0.U(32.W))
+  if (c.scalarExport) {
+    val bs = scalarExportBusOpt.get.io.stats
+    when(scalarWindowSel) {
+      switch(io.host.addr(7, 0)) {
+        is(0x80.U) { scalarRdata := Cat(c.numCU.U(8.W), 2.U(8.W),
+          16.U(8.W), 1.U(8.W)) }
+        is(0x84.U) { scalarRdata := Cat(c.numCU.U(8.W), 8.U(8.W),
+          16.U(8.W), 0.U(7.W), 1.U(1.W)) }
+        is(0x88.U) { scalarRdata := Cat(0.U(29.W), 0.U(2.W),
+          scalarEnableReg) }
+        is(0x8c.U) { scalarRdata := Cat(0.U(16.W), bs.occupancy,
+          0.U(2.W), bs.full, bs.empty, scalarHostFault, 0.U(2.W),
+          scalarEnableReg) }
+        is(0x90.U) { scalarRdata := bs.accepted }
+        is(0x94.U) { scalarRdata := bs.popped }
+        is(0x98.U) { scalarRdata := bs.occupancy.pad(32) }
+        is(0x9c.U) { scalarRdata := bs.stalls }
+        is(0xa0.U) { scalarRdata := bs.rejects }
+        is(0xa4.U) { scalarRdata := scalarHostFaults }
+        is(0xa8.U) { scalarRdata := Cat(0.U(23.W), scalarHostFault,
+          scalarHostLastFaultCode) }
+        is(0xac.U) { scalarRdata := scalarHostLastReject }
+        is(0xb0.U) { scalarRdata := perfSum(_.io.scalarPerf.get.insts) }
+        is(0xb4.U) { scalarRdata := perfSum(_.io.scalarPerf.get.reads) }
+        is(0xb8.U) { scalarRdata := perfSum(_.io.scalarPerf.get.exports) }
+        is(0xbc.U) { scalarRdata :=
+          perfSum(_.io.scalarPerf.get.exportStalls) }
+        is(0xc0.U) { scalarRdata := perfSum(_.io.scalarPerf.get.rejects) }
+        is(0xc4.U) { scalarRdata := cus(0).io.scalarPerf.get.lastInfo }
+        is(0xc8.U) { scalarRdata := bs.head.pad(32) }
+        is(0xcc.U) { scalarRdata := bs.tail.pad(32) }
+        is(0xd0.U) { scalarRdata := scalarSelReg.pad(32) }
+        is(0xd4.U) { scalarRdata := bs.selMeta }
+        is(0xd8.U) { scalarRdata := bs.selValue }
+        is(0xdc.U) { scalarRdata := 0.U }
+      }
+    }
+  }
+  // Kept in a helper method so the giant host CSR top-level mux does not
+  // exceed the JVM 64 KiB constructor bytecode limit.
+  private def hostRdataMux(): UInt = MuxCase(hostRdata, Seq(
+    dmaInGlobal -> dma.io.host.rdata,
+    mcuSel -> mcu.io.host.rdata,
+    rfInGlobal -> rfRdata,
+    scalarWindowSel -> scalarRdata,
+    (perfInGlobal || perfInCu) -> perfRdata,
+    gpuFenceInGlobal -> gpuFenceRdata,
+    (sharedL1tInGlobal || sharedL1tPortInGlobal) -> sharedL1tRdata,
+    l1InGlobal -> l1Rdata,
+    sectorInGlobal -> sectorRdata,
+    l1iInGlobal -> l1iRdata,
+    memCtlInGlobal -> memCtlRdata,
+    (l2InGlobal || l2ExtInGlobal || l2EccInGlobal || l2CompInGlobal ||
+      l2SlicesInGlobal || l2SliceExInGlobal || l2QosInGlobal ||
+      l2PipeInGlobal || l2PolicyInGlobal || l2ScrubInGlobal) -> l2Rdata
+  ))
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   io.host.rdata := Mux(dtiWindowSel, dtiRdata, hostRdataMux())
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The

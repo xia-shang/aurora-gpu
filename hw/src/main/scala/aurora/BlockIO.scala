@@ -555,6 +555,15 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   /** G3.2/G3.1b opt-in RF collector runtime enable and clear pulse. */
   val rfCollectorEn = Input(Bool())
   val rfClear = Input(Bool())
+  /** A3.2 opt-in scalar/uniform datapath and export-bus ports (only with
+    * `c.scalarExport`). The default CU port list is unchanged. */
+  val scalarExportReq =
+    if (c.scalarExport) Some(Decoupled(new ScalarExportReq)) else None
+  val scalarExportEnable =
+    if (c.scalarExport) Some(Input(Bool())) else None
+  val scalarClear = if (c.scalarExport) Some(Input(Bool())) else None
+  val scalarPerf =
+    if (c.scalarExport) Some(Output(new ScalarCuCounters)) else None
   /** One-cycle perf-counter clear pulse (host `PERF_CTL`). */
   val perfClear = Input(Bool())
   /** One-cycle texture-cache invalidate pulse (host `TMU_CTL`). */

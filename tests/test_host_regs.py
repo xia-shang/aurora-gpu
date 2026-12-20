@@ -1121,6 +1121,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_RF_BANKED_WRITES": "RF_BANKED_WRITES",
             "REG_RF_LAST_INFO": "RF_LAST_INFO",
             "REG_RF_END": "RF_END",
+            "REG_SCALAR_BASE": "SCALAR_BASE",
+            "REG_SCALAR_CAP": "SCALAR_CAP",
+            "REG_SCALAR_CFG": "SCALAR_CFG",
+            "REG_SCALAR_CTL": "SCALAR_CTL",
+            "REG_SCALAR_STATUS": "SCALAR_STATUS",
+            "REG_SCALAR_ACCEPTED": "SCALAR_ACCEPTED",
+            "REG_SCALAR_POPPED": "SCALAR_POPPED",
+            "REG_SCALAR_OCCUPANCY": "SCALAR_OCCUPANCY",
+            "REG_SCALAR_STALLS": "SCALAR_STALLS",
+            "REG_SCALAR_REJECTS": "SCALAR_REJECTS",
+            "REG_SCALAR_FAULTS": "SCALAR_FAULTS",
+            "REG_SCALAR_LAST_FAULT": "SCALAR_LAST_FAULT",
+            "REG_SCALAR_LAST_REJECT": "SCALAR_LAST_REJECT",
+            "REG_SCALAR_INSTS": "SCALAR_INSTS",
+            "REG_SCALAR_READS": "SCALAR_READS",
+            "REG_SCALAR_EXPORTS": "SCALAR_EXPORTS",
+            "REG_SCALAR_EXPORT_STALLS": "SCALAR_EXPORT_STALLS",
+            "REG_SCALAR_INST_REJECTS": "SCALAR_INST_REJECTS",
+            "REG_SCALAR_LAST_INFO": "SCALAR_LAST_INFO",
+            "REG_SCALAR_HEAD": "SCALAR_HEAD",
+            "REG_SCALAR_TAIL": "SCALAR_TAIL",
+            "REG_SCALAR_REC_SEL": "SCALAR_REC_SEL",
+            "REG_SCALAR_REC_META": "SCALAR_REC_META",
+            "REG_SCALAR_REC_VALUE": "SCALAR_REC_VALUE",
+            "REG_SCALAR_POP": "SCALAR_POP",
+            "REG_SCALAR_END": "SCALAR_END",
             "REG_L2_PIPE_CFG": "L2_PIPE_CFG",
             "REG_L2_PIPE_MAX_OUT": "L2_PIPE_MAX_OUT",
             "REG_L2_PIPE_BUSY_CYCLES": "L2_PIPE_BUSY_CYCLES",
@@ -1582,6 +1608,30 @@ class TestHostMmioWindows(unittest.TestCase):
             self.assertNotIn(addr, rf, f"{name} overlaps the RF window")
         # RF_CFG fields are documented: banks [3:0], entries [7:4], enable bit8.
         self.assertEqual(self.regs["RF_BASE"], 0x20A0)
+
+
+    def test_scalar_export_window_disjoint(self):
+        # A3.2 scalar/uniform datapath + export bus window uses the assigned
+        # disjoint 0x2480..0x24dc reservation (24 32-bit registers).
+        win = set(self.window("SCALAR_BASE", "SCALAR_END"))
+        self.assertEqual(len(win), 0x60)
+        self.assertEqual(self.regs["SCALAR_BASE"], 0x2480)
+        self.assertEqual(self.regs["SCALAR_CAP"], 0x2480)
+        self.assertEqual(self.regs["SCALAR_CTL"], 0x2488)
+        self.assertEqual(self.regs["SCALAR_STATUS"], 0x248c)
+        self.assertEqual(self.regs["SCALAR_INSTS"], 0x24b0)
+        self.assertEqual(self.regs["SCALAR_REC_SEL"], 0x24d0)
+        self.assertEqual(self.regs["SCALAR_REC_META"], 0x24d4)
+        self.assertEqual(self.regs["SCALAR_REC_VALUE"], 0x24d8)
+        self.assertEqual(self.regs["SCALAR_POP"], 0x24dc)
+        self.assertEqual(self.regs["SCALAR_END"], 0x24e0)
+        self.assertTrue(all(0x2480 <= a < 0x24e0 for a in win))
+        # Reserved neighbors stay free for planned A2h (0x24e0..0x253f).
+        self.assertFalse(win & set(range(0x24e0, 0x2540)))
+        for name, addr in self.regs.items():
+            if name.startswith("SCALAR_"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps the SCALAR window")
 
 
 if __name__ == "__main__":

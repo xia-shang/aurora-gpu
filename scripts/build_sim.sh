@@ -29,6 +29,10 @@
 # remote/device-TLB invalidation protocol into build/rtl-tlb-inv,
 # build/rtl-blocks-tlb-inv and build/obj_dir_tlb_inv/aurora_sim (default
 # unchanged; DTLB_CTL still resets clear).
+# AURORA_SCALAR_EXPORT=1 builds the A3.2 opt-in scalar/uniform datapath and
+# bounded scalar export bus into build/rtl-scalar, build/rtl-blocks-scalar and
+# build/obj_dir_scalar/aurora_sim_scalar (default unchanged; separate profile,
+# rejected with other opt-in profiles).
 #
 #   scripts/build_sim.sh                    # incremental block flow
 #   SKIP_RTL=1 scripts/build_sim.sh         # reuse existing SV
@@ -109,6 +113,14 @@ case "${AURORA_TLB_INV:-0}" in
   1|true|TRUE|yes|YES) TLB_INV=1; export AURORA_TLB_INV=1 ;;
   *) TLB_INV=0 ;;
 esac
+# A3.2 opt-in scalar/uniform datapath and scalar export bus profile. It is a
+# separate opt-in build (own rtl/blocks/obj directories) so the default build
+# and every checked-in cycle contract are untouched.
+SCALAR_EXPORT=0
+case "${AURORA_SCALAR_EXPORT:-0}" in
+  1|true|TRUE|yes|YES) SCALAR_EXPORT=1; export AURORA_SCALAR_EXPORT=1 ;;
+  *) SCALAR_EXPORT=0 ;;
+esac
 case "${AURORA_SHARED_MMU:-0}" in
   1|true|TRUE|yes|YES) SHARED_MMU=1; export AURORA_SHARED_MMU=1 ;;
   *) SHARED_MMU=0 ;;
@@ -154,8 +166,12 @@ if [[ "$ROP_WIDE" == 1 && ( "$SHARED_L1T" == 1 || "$SHARED_MMU" == 1 ) ]]; then
   echo "build_sim.sh: AURORA_ROP_WIDE and the shared L1T/MMU profiles are separate opt-in builds; set only one" >&2
   exit 2
 fi
-if [[ "$TLB_INV" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$RF_PROFILE" == 1 ) ]]; then
-  echo "build_sim.sh: AURORA_TLB_INV is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/RF profiles" >&2
+if [[ "$TLB_INV" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$RF_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 ) ]]; then
+  echo "build_sim.sh: AURORA_TLB_INV is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/RF/SCALAR profiles" >&2
+  exit 2
+fi
+if [[ "$SCALAR_EXPORT" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$RF_PROFILE" == 1 || "$TLB_INV" == 1 ) ]]; then
+  echo "build_sim.sh: AURORA_SCALAR_EXPORT is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/RF/TLB_INV profiles" >&2
   exit 2
 fi
 if [[ "$TLB_INV" == 1 ]]; then
@@ -166,6 +182,15 @@ if [[ "$TLB_INV" == 1 ]]; then
   OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_tlb_inv}"
   BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-tlb-inv}"
   SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
+  JOBS="${JOBS:-2}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+elif [[ "$SCALAR_EXPORT" == 1 ]]; then
+  # A3.2 opt-in scalar/uniform datapath and scalar export bus profile.
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-scalar}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_scalar}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-scalar}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim_scalar}"
   JOBS="${JOBS:-2}"
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
@@ -308,7 +333,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T rop_wide=$ROP_WIDE tlb_inv=$TLB_INV mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T rop_wide=$ROP_WIDE tlb_inv=$TLB_INV scalar=$SCALAR_EXPORT mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2

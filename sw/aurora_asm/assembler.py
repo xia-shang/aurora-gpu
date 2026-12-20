@@ -1038,6 +1038,8 @@ class _Assembler:
                 abs_b=bool(order & 2), neg_b=bool(order & 1))
         if info.mnemonic == "LOP3" and inst.imm18 > 0xFF:
             _fail(line, f"LOP3 LUT 0x{inst.imm18:x} does not fit in 8 bits")
+        if info.mnemonic == "UEXP" and inst.imm18 > 0xFFFF:
+            _fail(line, f"UEXP tag 0x{inst.imm18:x} does not fit in 16 bits")
         return inst
 
     def _encode_operand(self, inst: isa.Instruction, info: isa.OpInfo,
