@@ -1424,7 +1424,7 @@ and test the SPIR-V `OpImageSampleDref*` path, raw AISA and TMU contract, so
 only the GLSL spelling is absent; G6.6r additionally exercises it through the
 Vulkan ICD via patched SPIR-V), ASTC HDR formats/endpoint modes, 3/4
 partitions, ASTC 3D, four TMUs/SM, a shared instruction
-L0/L1 cache, MMU-translated texture addresses, MSAA fragment derivatives, and
+cache, MMU-translated texture addresses, MSAA fragment derivatives, and
 sRGB render-target encode.  The read-only shared L1T texture-cache service is
 available opt-in in G6.6q (`AURORA_SHARED_L1T=1`) across CU TMUs.  Vulkan
 exposes RGBA8 UINT/SINT only (nearest-only, one mip, TEX/TLD; no filtering or
@@ -1481,7 +1481,13 @@ matching in-flight fill is poisoned so stale data is never installed. Evidence
 is exposed in the disjoint `L1T_SHARED_*` host windows (`0x1e80..0x1ed7`,
 `0x1f40..0x1f7f`; docs/perf.md §3.18). The default per-CU 4 KiB cache and
 every checked-in cycle contract are unchanged; 4 TMUs/SM, a shared
-L0/instruction cache and MMU-translated texture addresses remain open.
+instruction cache and MMU-translated texture addresses remain open.  The
+opt-in G6.6q.3 shared read-only L0 texture line cache
+(`AURORA_SHARED_L0T=1`, requiring `AURORA_SHARED_L1T=1`) layers above this
+service with default 2 KiB/2-way/16-set/2-MSHR geometry, cross-port
+hits/merges, backpressure, host/device line invalidation with fill poisoning,
+global invalidates for both levels and an L0-only `L0T_SHARED_CTL` invalidate;
+its `L0T_SHARED_*` window is at `0x2600..0x265f` (docs/perf.md §3.18b).
 
 **G6.6s four-slice texture requester profile.**  With
 `AURORA_TMU_SLICES=2|4` (or `AURORA_TMU4=1`; `AuroraConfig.tmuSlices`) the CU
@@ -1499,7 +1505,9 @@ drained responses are discarded.  The `TMU_SLICE_*` window
 aggregate reqs/resps/texels/faults/stalls and per-slot
 reqs/resps/texels/faults.  This is requester breadth over one sampler/cache
 (not physical four-sampler replication); the default `tmuSlices=1` path, CU
-ABI, and all checked-in cycle contracts are unchanged.
+ABI, and all checked-in cycle contracts are unchanged.  Shared L0
+texture-cache breadth is the G6.6q.3 hierarchy above; physical four-TMU/SM
+sampler replication and a shared instruction cache remain open.
 
 **Counters.**  Per-CU `PERF_CU_TMU_REQS/HITS/MISSES/TEXELS`
 (`0x00f0..0x00fc`); the global `PERF_TEX_INSTS` counts executed TEX-class

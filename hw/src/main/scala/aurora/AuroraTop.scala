@@ -160,9 +160,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   gfx.io.in(0) <> raster.io.mem
   gfx.io.in(1) <> rop.io.mem
   gfx.io.in(2) <> asm.io.mem
-  // G6.6q opt-in shared read-only L1T texture cache across all CU TMUs.
+  // G6.6q.3 opt-in shared read-only L0 texture cache layered in front of the
+  // shared L1T service. When enabled, L1T exposes one downstream port to L0
+  // and L0 exposes one tagged requester port per CU (up to 16).
   val sharedTexOpt =
-    if (c.sharedL1t) Some(Module(new SharedTextureCache(c, c.numCU)))
+    if (c.sharedL1t) Some(Module(new SharedTextureCache(c,
+      if (c.sharedL0t) 1 else c.numCU)))
+    else None
+  val sharedL0Opt =
+    if (c.sharedL0t) Some(Module(new SharedL0TextureCache(c, c.numCU)))
     else None
   // G4.5: the MCU aperture adds a device-IOMMU page walker and a PASID-table
   // loader master (the aperture data itself still leaves on `mcu.io.mem`).
@@ -402,6 +408,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rfClearPulse := false.B
   val sharedL1tCtlInvalidate = RegInit(false.B)
   sharedL1tCtlInvalidate := false.B
+  val sharedL0tCtlInvalidate = RegInit(false.B)
+  sharedL0tCtlInvalidate := false.B
   val kernelSeq = RegInit(0.U(8.W))
   val perfGridStart = RegInit(0.U(64.W))
   val perfGridCycles = RegInit(0.U(32.W))
@@ -1140,25 +1148,58 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val sharedL1tHostLineInv = io.coh.valid && !sharedL1tCohPrev
   val sharedL1tWriteSnoop = arb.io.out.req.valid &&
     arb.io.out.req.ready && arb.io.out.req.bits.write
+  val sharedL1tGlobalInv = tmuInvalidate || l2HostInvalidate ||
+    sharedL1tCtlInvalidate
   sharedTexOpt.foreach { st =>
-    st.io.invalidate := tmuInvalidate || l2HostInvalidate ||
-      sharedL1tCtlInvalidate
+    st.io.invalidate := sharedL1tGlobalInv
     st.io.invalidateAddr :=
       Mux(sharedL1tHostLineInv, io.coh.addr, arb.io.out.req.bits.addr)
     st.io.invalidateAddrValid := sharedL1tHostLineInv || sharedL1tWriteSnoop
     st.io.invalidateAddrKind :=
       Mux(sharedL1tHostLineInv, 1.U(2.W), 2.U(2.W))
     st.io.perfClear := perfClear
+  }
+  sharedL0Opt.foreach { l0 =>
+    l0.io.invalidate := sharedL1tGlobalInv
+    l0.io.invalidateLocal := sharedL0tCtlInvalidate && !sharedL1tGlobalInv
+    l0.io.invalidateAddr :=
+      Mux(sharedL1tHostLineInv, io.coh.addr, arb.io.out.req.bits.addr)
+    l0.io.invalidateAddrValid := sharedL1tHostLineInv || sharedL1tWriteSnoop
+    l0.io.invalidateAddrKind :=
+      Mux(sharedL1tHostLineInv, 1.U(2.W), 2.U(2.W))
+    l0.io.perfClear := perfClear
+    val st = sharedTexOpt.get
+    st.io.req(0).valid := l0.io.l1Req.valid
+    st.io.req(0).bits := l0.io.l1Req.bits
+    l0.io.l1Req.ready := st.io.req(0).ready
+    l0.io.l1Resp.valid := st.io.resp(0).valid
+    l0.io.l1Resp.bits := st.io.resp(0).bits
+    st.io.resp(0).ready := l0.io.l1Resp.ready
     for (i <- 0 until c.numCU) {
       val creq = cus(i).io.sharedTexReq.get
       val cresp = cus(i).io.sharedTexResp.get
-      st.io.req(i).valid := creq.valid
-      st.io.req(i).bits := creq.bits
-      creq.ready := st.io.req(i).ready
-      cresp.valid := st.io.resp(i).valid
-      cresp.bits := st.io.resp(i).bits
-      st.io.resp(i).ready := cresp.ready
-      cus(i).io.sharedTexStats.get := st.io.portStats(i)
+      l0.io.req(i).valid := creq.valid
+      l0.io.req(i).bits := creq.bits
+      creq.ready := l0.io.req(i).ready
+      cresp.valid := l0.io.resp(i).valid
+      cresp.bits := l0.io.resp(i).bits
+      l0.io.resp(i).ready := cresp.ready
+      cus(i).io.sharedTexStats.get := l0.io.portStats(i)
+    }
+  }
+  if (sharedL0Opt.isEmpty) {
+    sharedTexOpt.foreach { st =>
+      for (i <- 0 until c.numCU) {
+        val creq = cus(i).io.sharedTexReq.get
+        val cresp = cus(i).io.sharedTexResp.get
+        st.io.req(i).valid := creq.valid
+        st.io.req(i).bits := creq.bits
+        creq.ready := st.io.req(i).ready
+        cresp.valid := st.io.resp(i).valid
+        cresp.bits := st.io.resp(i).bits
+        st.io.resp(i).ready := cresp.ready
+        cus(i).io.sharedTexStats.get := st.io.portStats(i)
+      }
     }
   }
   val l2RawFlushDone = l2.map(_.io.flushDone).getOrElse(false.B)
@@ -2121,6 +2162,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.L1T_SHARED_CTL.U(16.W)) {
         when(c.sharedL1t.B && io.host.wdata(0)) {
           sharedL1tCtlInvalidate := true.B
+        }
+      }
+      is(HostRegs.L0T_SHARED_CTL.U(16.W)) {
+        when(c.sharedL0t.B && io.host.wdata(0)) {
+          sharedL0tCtlInvalidate := true.B
         }
       }
       is(HostRegs.FB_BASE.U(16.W)) { fbBase := io.host.wdata }
@@ -3428,7 +3474,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
     }
     when(sharedL1tPortInGlobal) {
-      val shown = math.min(4, c.numCU)
+      val l1tPorts = if (c.sharedL0t) 1 else c.numCU
+      val shown = math.min(4, l1tPorts)
       val portIdx = ((io.host.addr - HostRegs.L1T_SHARED_PORT_BASE.U) >> 4)
       val field = (io.host.addr >> 2)(1, 0)
       val portWord = (0 until shown).map { i =>
@@ -3437,6 +3484,47 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         Mux(portIdx === i.U, fields(field), 0.U(32.W))
       }.reduce(_ | _)
       sharedL1tRdata := portWord
+    }
+  }
+  // G6.6q.3 shared read-only L0 texture cache evidence window (0x2600..0x265f).
+  // Reads return zero unless the opt-in L0-over-L1T hierarchy is elaborated.
+  val l0tInGlobal = c.sharedL0t.B &&
+    io.host.addr >= HostRegs.L0T_SHARED_BASE.U &&
+    io.host.addr < HostRegs.L0T_SHARED_END.U
+  val l0tRdata = WireDefault(0.U(32.W))
+  sharedL0Opt.foreach { l0 =>
+    val s = l0.io.stats
+    when(l0tInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0x00.U) {
+          l0tRdata := Cat(0.U(24.W), c.numCU.U(4.W), 0.U(3.W),
+            c.sharedL0t.B)
+        }
+        is(0x04.U) { l0tRdata := c.sharedL0tBytes.U(32.W) }
+        is(0x08.U) { l0tRdata :=
+          (c.sharedL0tBytes / (64 * c.sharedL0tWays)).U(32.W) }
+        is(0x0c.U) { l0tRdata := c.sharedL0tWays.U(32.W) }
+        is(0x10.U) { l0tRdata := c.sharedL0tMshrEntries.U(32.W) }
+        is(0x14.U) { l0tRdata := s.reqs }
+        is(0x18.U) { l0tRdata := s.hits }
+        is(0x1c.U) { l0tRdata := s.misses }
+        is(0x20.U) { l0tRdata := s.merges }
+        is(0x24.U) { l0tRdata := s.mshrFullCycles }
+        is(0x28.U) { l0tRdata := s.fills }
+        is(0x2c.U) { l0tRdata := s.evictions }
+        is(0x30.U) { l0tRdata := s.l1Reqs }
+        is(0x34.U) { l0tRdata := s.l1Bytes }
+        is(0x38.U) { l0tRdata := s.invalidations }
+        is(0x3c.U) { l0tRdata := s.lineInvalidations }
+        is(0x40.U) { l0tRdata := s.hostInvalidations }
+        is(0x44.U) { l0tRdata := s.writeInvalidations }
+        is(0x48.U) { l0tRdata := s.invalidatedLines }
+        is(0x4c.U) { l0tRdata := s.fillPoisoned }
+        is(0x50.U) { l0tRdata := s.hitUnderMiss }
+        is(0x54.U) { l0tRdata := s.respStallCycles }
+        is(0x58.U) { l0tRdata := s.l1StallCycles }
+        is(0x5c.U) { l0tRdata := s.arbStallCycles }
+      }
     }
   }
   // G6.6s opt-in multi-slice texture requester evidence window
@@ -3826,8 +3914,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       Mux(dmaInGlobal, dma.io.host.rdata,
         Mux(mcuSel, mcu.io.host.rdata,
           Mux(rfInGlobal, rfRdata,
-            Mux(tmuSliceInGlobal, tmuSliceRdata,
-              Mux(scalarWindowSel, scalarRdata,
+            Mux(l0tInGlobal, l0tRdata,
+              Mux(tmuSliceInGlobal, tmuSliceRdata,
+                Mux(scalarWindowSel, scalarRdata,
                 Mux(perfInGlobal || perfInCu, perfRdata,
                   Mux(gpuFenceInGlobal, gpuFenceRdata,
                     Mux(sharedL1tInGlobal || sharedL1tPortInGlobal, sharedL1tRdata,
@@ -3840,7 +3929,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
                                   l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
                                   l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
                                   l2ScrubInGlobal,
-                                  l2Rdata, hostRdata)))))))))))))))
+                                  l2Rdata, hostRdata))))))))))))))))
     r
   }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))

@@ -22,6 +22,11 @@
 # cache into build/rtl-shared-l1t, build/rtl-blocks-shared-l1t and
 # build/obj_dir_shared_l1t/aurora_sim (combine with AURORA_WIDE_SIM=1 for the
 # 2-CU wide shared profile in *-wide/*_wide directories; default unchanged).
+# AURORA_SHARED_L0T=1 builds the opt-in G6.6q.3 shared read-only L0 texture
+# line cache in front of the shared L1T service (implies AURORA_SHARED_L1T=1)
+# into build/rtl-shared-l1t-l0t[-tmuN] / build/obj_dir_shared_l1t_l0t[_tmuN]
+# directories (combine with AURORA_TMU_SLICES=2|4 or AURORA_WIDE_SIM=1;
+# default unchanged).
 # AURORA_TMU_SLICES=2|4 (or AURORA_TMU4=1) builds the opt-in G6.6s bounded
 # multi-slice texture requester profile into build/rtl-tmu<S>,
 # build/rtl-blocks-tmu<S> and build/obj_dir_tmu<S>/aurora_sim (combine with
@@ -108,6 +113,7 @@ done
 WIDE_SIM=0
 SHARED_MMU=0
 SHARED_L1T=0
+SHARED_L0T=0
 ROP_WIDE=0
 TLB_INV=0
 case "${AURORA_ROP_WIDE:-0}" in
@@ -133,6 +139,13 @@ esac
 case "${AURORA_SHARED_L1T:-0}" in
   1|true|TRUE|yes|YES) SHARED_L1T=1; export AURORA_SHARED_L1T=1 ;;
   *) SHARED_L1T=0 ;;
+esac
+case "${AURORA_SHARED_L0T:-0}" in
+  1|true|TRUE|yes|YES)
+    SHARED_L0T=1; export AURORA_SHARED_L0T=1
+    # L0T is always layered over the shared L1T service.
+    SHARED_L1T=1; export AURORA_SHARED_L1T=1 ;;
+  *) SHARED_L0T=0 ;;
 esac
 case "${AURORA_WIDE_SIM:-0}" in
   1|true|TRUE|yes|YES) WIDE_SIM=1; export AURORA_WIDE_SIM=1 ;;
@@ -271,19 +284,22 @@ elif [[ "$ROP_WIDE" == 1 ]]; then
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
 elif [[ "$SHARED_L1T" == 1 ]]; then
   # Opt-in shared L1T texture cache profile, with or without the 2-CU wide
-  # model or the G6.6s multi-slice proxy, in its own RTL/block/object
-  # directories so the default build and its cycle contracts are untouched.
+  # model, the G6.6s multi-slice proxy or the G6.6q.3 shared L0 line cache in
+  # its own RTL/block/object directories so the default build and its cycle
+  # contracts are untouched.
   TMU_SUFFIX=""
   if [[ "$TMU_PROFILE" == 1 ]]; then TMU_SUFFIX="-tmu${TMU_SLICES}"; fi
+  L0_SUFFIX=""
+  if [[ "$SHARED_L0T" == 1 ]]; then L0_SUFFIX="-l0t"; fi
   if [[ "$WIDE_SIM" == 1 ]]; then
-    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-l1t-wide${TMU_SUFFIX}}"
-    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_l1t_wide${TMU_SUFFIX}}"
-    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-l1t-wide${TMU_SUFFIX}}"
+    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-l1t-wide${L0_SUFFIX}${TMU_SUFFIX}}"
+    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_l1t_wide${L0_SUFFIX//-/_}${TMU_SUFFIX//-/_}}"
+    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-l1t-wide${L0_SUFFIX}${TMU_SUFFIX}}"
     JOBS="${JOBS:-1}"
   else
-    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-l1t${TMU_SUFFIX}}"
-    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_l1t${TMU_SUFFIX//-/_}}"
-    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-l1t${TMU_SUFFIX}}"
+    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-l1t${L0_SUFFIX}${TMU_SUFFIX}}"
+    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_l1t${L0_SUFFIX//-/_}${TMU_SUFFIX//-/_}}"
+    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-l1t${L0_SUFFIX}${TMU_SUFFIX}}"
     JOBS="${JOBS:-2}"
   fi
   SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
@@ -411,7 +427,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T tmu_slices=$TMU_SLICES rop_wide=$ROP_WIDE tlb_inv=$TLB_INV scalar=$SCALAR_EXPORT mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) l2x=$L2X_PROFILE(line=$L2_LINE comp=$L2_COMP side=$L2_SIDE) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T shared_l0t=$SHARED_L0T tmu_slices=$TMU_SLICES rop_wide=$ROP_WIDE tlb_inv=$TLB_INV scalar=$SCALAR_EXPORT mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) l2x=$L2X_PROFILE(line=$L2_LINE comp=$L2_COMP side=$L2_SIDE) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2

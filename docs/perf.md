@@ -383,7 +383,8 @@ decode and partial ASTC copy paths likewise reuse these counters (and the
 `L1T_SHARED_*` window when the opt-in shared cache is enabled); no new TMU perf
 register or host MMIO window is added.  G6.6s adds the separate `TMU_SLICE_*`
 requester-context window (§3.18a) and keeps the shared sampler/cache totals in
-these per-CU rows.  The raw `texture_volsurf_diff_sim` row records its cycles
+these per-CU rows; G6.6q.3 adds the opt-in `L0T_SHARED_*` shared-L0 window
+(§3.18b) above shared L1T.  The raw `texture_volsurf_diff_sim` row records its cycles
 in the G6.6r/G6.6r.2 evidence tables in `docs/06-verification.md`.
 Reading a trace entry: write the entry index to `0x074`, then read
 `0x078..0x08c`. Reading a PC entry: write `0x090`, read `0x094/0x098`.
@@ -1378,6 +1379,47 @@ per-slice slots at `0x2180 + slice*0x10` hold `reqs`, `resps`, `texels` and
 zero).  `PERF_CTL.clear` clears the counters; the geometry/CTL fields remain.
 
 
+
+### 3.18b G6.6q.3 opt-in shared L0 texture-cache window (`0x2600..0x265f`)
+
+This 24-word window occupies the assigned free reservation `0x2600..0x265f`
+and is disjoint from `TMU_SLICE_*` (`0x2160..0x21bf`), `L1T_SHARED_*`,
+`L2X_*`, `SCALAR_*`, `A2H_*` and every other host aperture (checked by
+`tests/test_host_regs.py`). Reads return zero unless the build has
+`AuroraConfig.sharedL0t` (`AURORA_SHARED_L0T=1`, which implies
+`AURORA_SHARED_L1T=1`). `L0T_SHARED_CTL` (`0x2600`) is W1P bit0: invalidate
+L0 lines only (the downstream shared L1T retains its resident lines and
+serves the refills as hits; an in-flight downstream L1T lookup is drained and
+discarded without install and counted in `L0T_SHARED_FILL_POISONED`); it
+reads back RO bit0 enabled and bits `[7:4]`
+the number of CU requester ports. `L0T_SHARED_CAPACITY` (`0x2604`, bytes),
+`L0T_SHARED_SETS` (`0x2608`), `L0T_SHARED_WAYS` (`0x260c`) and
+`L0T_SHARED_MSHRS` (`0x2610`) are geometry constants.
+
+The remaining words expose aggregate evidence: `L0T_SHARED_REQS` (`0x2614`),
+`L0T_SHARED_HITS` (`0x2618`), `L0T_SHARED_MISSES` (`0x261c`),
+`L0T_SHARED_MERGES` (`0x2620`), `L0T_SHARED_MSHR_FULL` (`0x2624`, stalled
+cycles), `L0T_SHARED_FILLS` (`0x2628`), `L0T_SHARED_EVICTIONS` (`0x262c`),
+`L0T_SHARED_L1_REQS` (`0x2630`, downstream shared-L1T lookups),
+`L0T_SHARED_L1_BYTES` (`0x2634`, 64 B per downstream lookup),
+`L0T_SHARED_INVALIDATIONS` (`0x2638`, global invalidate events),
+`L0T_SHARED_LINE_INVALIDATIONS` (`0x263c`, host/device line events),
+`L0T_SHARED_HOST_INVALIDATIONS` (`0x2640`),
+`L0T_SHARED_WRITE_INVALIDATIONS` (`0x2644`),
+`L0T_SHARED_INVALIDATED_LINES` (`0x2648`, resident lines and MSHRs dropped),
+`L0T_SHARED_FILL_POISONED` (`0x264c`, in-flight fills not installed after a
+line invalidate), `L0T_SHARED_HIT_UNDER_MISS` (`0x2650`),
+`L0T_SHARED_RESP_STALL_CYCLES` (`0x2654`, upstream request blocked by the
+per-port 8-entry response FIFO/outstanding cap),
+`L0T_SHARED_L1_STALL_CYCLES` (`0x2658`, pending miss queued behind the
+in-flight/fill-delivery slot or downstream L1T request backpressure) and
+`L0T_SHARED_ARB_STALL_CYCLES` (`0x265c`, request blocked behind fill
+return/delivery or invalidation). `PERF_CTL.clear` clears the counters
+(geometry/CTL fields remain). The per-CU `PERF_CU_TMU_*` rows report the CU's
+top-of-hierarchy L0 port activity when L0 is enabled, while `L1T_SHARED_*`
+reports the shared L1T downstream of L0. With L0 enabled, `TMU_CTL`,
+`L2_CTL` invalidate and `L1T_SHARED_CTL` globally invalidate both levels; host
+coherent writes and snooped device writes line-invalidate both levels.
 
 ### 3.19 G6.5j opt-in wide ROP profile window (`0x1ed8..0x1efc`, `0x20e0..0x20fc`)
 

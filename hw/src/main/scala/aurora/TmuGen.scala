@@ -25,6 +25,15 @@ object TmuGen extends App {
     s"mshrs=${cs.sharedL1tMshrEntries})")
   ChiselStage.emitSystemVerilogFile(new SharedTextureCache(cs, 4),
     Array("--target-dir", out))
+  // G6.6q.3 standalone shared read-only L0 cache over a tagged L1T-style
+  // downstream port (four requester ports, default 2 KiB 2-way / 2 MSHR).
+  val cl0 = SimConfig().copy(sharedL1t = true, sharedL0t = true,
+    sharedL0tBytes = 2 * 1024, sharedL0tWays = 2, sharedL0tMshrEntries = 2)
+  println(s"[aurora] elaborating SharedL0TextureCache (4 requester ports) -> $out " +
+    s"(bytes=${cl0.sharedL0tBytes}, ways=${cl0.sharedL0tWays}, " +
+    s"mshrs=${cl0.sharedL0tMshrEntries})")
+  ChiselStage.emitSystemVerilogFile(new SharedL0TextureCache(cl0, 4),
+    Array("--target-dir", out))
   // G6.6s standalone multi-slice texture requester unit bench (four slices
   // sharing one sampler/cache, private per-CU 4 KiB cache geometry).
   val csl = SimConfig().copy(tmuSlices = 4, warpsPerCU = 4, sharedL1t = false)

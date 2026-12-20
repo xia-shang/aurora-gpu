@@ -1,11 +1,13 @@
-# TMU unit testbenches (G6.6b increment 1 + G6.6c increment 2 + G6.6q shared L1T + G6.6s four requester slices)
+# TMU unit testbenches (G6.6b increment 1 + G6.6c increment 2 + G6.6q shared L1T + G6.6q.3 shared L0 + G6.6s four requester slices)
 
 `TmuGen` elaborates the standalone `TextureUnit`, the per-CU `TextureCache`,
 the opt-in shared `SharedTextureCache` (four tagged requester ports, 16 KiB
-2-way, 128 sets, 4 MSHRs) and the opt-in four-slice `TmuSliceUnit` (four
-requester context slots sharing one sampler/cache).  `run.sh`
-builds and runs three Verilator benches; `run_slices.sh` builds/runs the
-bounded slice bench:
+2-way, 128 sets, 4 MSHRs), the opt-in `SharedL0TextureCache` (four tagged
+requester ports over a tagged downstream L1T-style lookup port, 2 KiB 2-way,
+16 sets, 2 MSHRs) and the opt-in four-slice `TmuSliceUnit` (four requester
+context slots sharing one sampler/cache).  `run.sh` builds and runs three
+Verilator benches; `run_slices.sh` and `run_l0.sh` build/run the bounded slice
+and shared-L0 benches:
 
 * `tmu_tb.cpp` drives warp requests with descriptors/texels in a fake memory.
   It checks nearest/bilinear, clamp/repeat, TLD, negative and non-uniform
@@ -31,6 +33,23 @@ bounded slice bench:
   merges`, per-port counter sums and bounded memory reads.  The 78 checks pass
   with the summary below.
 
+* `l0_cache_tb.cpp` (G6.6q.3) drives the four tagged requester ports of
+  `SharedL0TextureCache` with a deterministic downstream L1T-style line model
+  and controllable request/response backpressure.  Directed phases cover cold
+  miss + cross-port hit, cross-port same-line MSHR merges (one downstream read),
+  hit-under-miss, 2-MSHR-full stalls, 8-entry response-FIFO/outstanding
+  backpressure and FIFO order, downstream L1T request backpressure,
+  exact 2-way LRU eviction, high-address/mip/format tag distinctness, host and
+  device-write line invalidation, in-flight fill poisoning (old accepted
+  response still completes, poisoned fill not installed and counted), global
+  invalidation, L0-only local invalidation with an in-flight downstream fill
+  drained/discarded (counted poisoned, no leak/install) and `perfClear` without
+  dropping resident lines.  A seeded
+  randomized 6,000-round phase with random downstream latency/ready and
+  response backpressure validates echoed tags/src, raw line data, exact
+  delivery (no drops), `reqs = hits + misses + merges`, per-port sums and
+  bounded downstream reads.  The bench passes **95 checks in 6,789 cycles**.
+
 * `slice_tb.cpp` (G6.6s) drives the four requester context slots of
   `TmuSliceUnit` with a deterministic line-memory model and exact RGBA8/255.0
   lane-0 checks.  Directed phases cover four concurrent contexts, deterministic
@@ -45,6 +64,7 @@ bounded slice bench:
 tests/tmu/run.sh              # elaborate, build, run all three benches
 tests/tmu/run_slices.sh       # build/run only the four-slot requester bench
 tests/tmu/run_shared.sh       # build/run only the shared-L1T cache bench
+tests/tmu/run_l0.sh           # build/run only the shared-L0 cache bench
 SKIP_RTL=1 tests/tmu/run.sh   # reuse hw/build/rtl-tmu/*.sv
 ```
 
@@ -132,6 +152,13 @@ shared-cache-tb summary: cycles=6659 mem=1009 reqs=1473 hits=237 misses=985
                          merge=251 full=3836 fill=979 evict=962 inv=1
                          line_inv=62 host_inv=37 write_inv=25 inv_lines=16
                          hum=237 arb_stall=1258 resp_stall=850
+l0-cache-tb summary: cycles=6789 reqs=1333 hits=245 misses=956 merges=132
+                     full=3152 fills=955 evict=934 l1_reqs=956 l1_bytes=61184
+                     inv=0 line_inv=62 host_inv=37 write_inv=25 inv_lines=14
+                     fill_poison=1 hum=245 arb_stall=2082 resp_stall=0
+                     l1_stall=5226 (95 checks; final seeded random phase;
+                     directed fill poisoning/global+local invalidate/perfClear
+                     checks precede it; l1 reads observed 984)
 tmu-slice-tb summary: cycles=2789 mem=8 reqs=60/60/60/60
                       resps=60/60/60/60 texels=60/60/60/60
                       faults=0/0/0/0 issue_wait=2393 req_stall=2589

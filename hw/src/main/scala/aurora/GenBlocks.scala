@@ -52,7 +52,8 @@ object GenBlocks extends App {
     s"l2CompBacking=${config.l2CompBacking} " +
     s"l2Sideband=${config.l2PolicySideband} " +
     s"useMMA=${config.useMMA} useMmu=${config.useMmu} " +
-    s"sharedL1t=${config.sharedL1t} tmuSlices=${config.tmuSlices} " +
+    s"sharedL1t=${config.sharedL1t} sharedL0t=${config.sharedL0t} " +
+    s"tmuSlices=${config.tmuSlices} " +
     s"addrBits=${config.addrBits} dataBits=${config.dataBits} " +
     s"cpContexts=${config.cpContexts}")
 
