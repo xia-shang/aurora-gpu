@@ -108,7 +108,7 @@ Design notes:
 |---|---|---|---|
 | Compute execution / memory model | SIMT compute with bounded 2-D/3-D dispatch (grid axes ≤65535, total ≤2^32−1, block axes ≤128/product ≤128, x-fastest order), 3-D invocation builtins, LDS, 32-bit atomics with all selectors plus the bounded 64-bit global atomic subset (`ATOM.ADD/EXCH/CAS.U64`, `RED.ADD/EXCH.U64`, atomic little-endian word-pair RMW), storage images, fences/litmus, timeline semaphores, indirect dispatch, structured divergence, bounded 64-bit integer ALU, aligned scalar 64-bit global memory loads/stores (non-atomic two-word split, 64-bit line coalescing, RTL + narrow-address compiler lowering) and 64-bit shared loads/stores (`LDS.64`/`STS.64`, dynamic index/divergence), wave32 subgroup vote/ballot/shuffle/quad/reduction/scan and subgroup builtins (Vulkan subgroup properties size 32, compute stage; clustered/partitioned/64-bit extended types rejected); G5.4 adds conservative `robustBufferAccess`/nullDescriptor semantics (all-or-nothing scalar/64/128-bit buffer guards, zero/discard null buffer/storage/sampled descriptors) and fixed 2..32 sampled/storage image descriptor arrays with partial/variable/update-after-bind breadth; A5b/A5c add bounded synchronous hardware COPY/FILL commands (legacy and packet opcodes 3/4, 64-byte descriptors, byte-granular addresses/lengths, 64 KiB bound, deterministic overlapping memmove direction, strict no-overlap mode, phase-aligned word/byte FILL, 1..16-entry scatter-gather lists with all-or-nothing validation/stop-at-fault, per-entry CP-VM translation, `COPY_*` evidence and firmware producer jobs) | async multi-queue copy/DMA with independent completion queues, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
 | Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; A1a CP ring/descriptor/TIMESTAMP translation; A5b/A5c CP-side COPY/FILL descriptor/list-entry and source/destination line translation through the same CP-VM unit (`0x4a`/`0x5a`/`0x5b` faults); A1d opt-in shared CP+CU TLB/PWC/walker hierarchy with ASID(PASID)/VMID tags and cross-engine flush-all/by-ASID/by-VMID drain + fault attribution (`SH_MMU_*`); A4a/A1e `GfxMemTranslator` graphics rasterizer/ROP/assembler translation; **G4.4 two-stage slice** adds opt-in `TwoStageMmu` VA->GPA->HPA on the per-engine graphics path with separate stage walkers/TLB/PWC, stage-attributed faults (codes 10/11 config/range rejections) and `TS_MMU_*` window `0x1d80..0x1def`; **G4.4 invalidation continuation** adds opt-in `TlbInvalidation` (`DTLB_*` window `0x2100..0x215f`) with four-entry global/VMID/ASID/VA-range scope queue, timeout/retry/stale-epoch/IRQ/completion evidence, exact `SharedMmu` VA-range TLB overlap + conservative PWC invalidation, and device-IOMMU flush ack wired through CP/CU/graphics/shared-MMU/device flushes | full nested PTE-GPA two-stage translation on CP/CU/MCU/graphics; PCIe-class page-request transport; independent async DMA/copy-engine master and scanout translation; unify MCU aperture IOMMU with shared hierarchy; per-dispatch PASID/VMID | A1 |
-| Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, separated service mailboxes, debug; A2c adds a real SHA-256 update/boot verification gate, persistent-modeled A/B slot flags and monotonic rollback floor with explicit/failed-boot rollback (functional model, no hardware root of trust/signature/flash) | real clock/power-domain gating model; hardware root of trust/signed boot, live flash/NVM update, power-fail atomicity, autonomous reset/recovery | A2/A5 |
+| Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, separated service mailboxes, debug; G7.4 adds PM/SEC service ownership/access locks, one-shot auth and isolated state/counter/fault evidence in `G74_*` (`0x2780..0x27df`, same MCU/flat MMIO, open reset default); A2c adds a real SHA-256 update/boot verification gate, persistent-modeled A/B slot flags and monotonic rollback floor with explicit/failed-boot rollback (functional model, no hardware root of trust/signature/flash) | real clock/power-domain gating model; hardware root of trust/signed boot, live flash/NVM update, power-fail atomicity, autonomous reset/recovery | A2/A5 |
 
 
 
@@ -340,6 +340,25 @@ for scheduler/VM paths.
   execution, hardware completion queues, a general/indirect packet encoder,
   shared TLB hierarchy, hardware root of trust/signed live flash update, and
   queue-state persistence across MCU reset.
+* **G7.4 service-split breadth — landed (PM/SEC ownership/access control +
+  isolated evidence).** The MCU mailbox front-end adds independent logical
+  power/clock (`PM`, `0x50..0x5f`) and update/security (`SEC`, `0x60..0x6f`)
+  service channels with claim/owner lock, one-shot `SVC_AUTH` authorization,
+  release/query/clear control opcodes (`0x80..0x84`)
+  and isolated 8-bit accept/reject/fault/auth counters, last
+  accept/reject/fault/argument/auth words and domain state (`PWR_CTL`; SEC
+  active slot/version/rollback floor/status) in the disjoint `G74_*` window
+  `0x2780..0x27df`. Reset default is open so legacy opcodes and the firmware
+  binary are unchanged; rejected commands are answered without waking firmware
+  and cannot mutate `PWR_CTL`, A2c boot slots/counters or the other service's
+  evidence. Admitted commands still execute in the existing firmware handlers.
+  Boundaries: one MCU with flat host MMIO (functional software access model,
+  not separate processors/MPU/cryptographic credentials), 8-bit wrapping
+  counters, `MCU_CTL.reset` clears sessions/evidence, and no
+  signature/live-flash/power-fail update. Evidence: independent model
+  `tests/service_split_model.py`, unit tests `tests/test_service_split.py`,
+  full-RTL differential `tests/run_g74_svc_sim.py` (CTest `g74_svc_rtl`) and
+  extended `--mcu-test` stages; docs/06 §9 and docs/11 §3.1j/§4.9.
 * **A1c first increment — landed (bounded queue-engine split + kernel command
   interface ring).** Hardware ring contexts gain a 2-bit engine class
   (`CP_CTX_ENGINE`, reset 0 = shared/legacy): class 1 dedicated graphics

@@ -300,6 +300,52 @@ class TestA2dWindows(unittest.TestCase):
         self.assertIn("HostRegs.A2D_END", sel)
 
 
+class TestG74ServiceSplit(unittest.TestCase):
+    def test_g74_host_and_header_offsets_match(self):
+        hosts = read(HOST_SCALA)
+        host_regs = dict(re.findall(
+            r"val (G74_\w+) = (0x[0-9a-fA-F]+)", hosts))
+        hdr = read(FW_HEADER)
+        hdr_host = {
+            name: value
+            for name, value in re.findall(
+                r"#define\s+(MCU_HOST_G74_\w+)\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+        }
+        self.assertTrue(host_regs)
+        self.assertTrue(hdr_host)
+        for name, value in hdr_host.items():
+            key = name.replace("MCU_HOST_", "", 1)
+            self.assertIn(key, host_regs, f"{key} missing from Host.scala")
+            self.assertEqual(int(host_regs[key], 16), int(value, 16), key)
+        for op in ("MCU_CMD_SVC_CLAIM", "MCU_CMD_SVC_AUTH",
+                   "MCU_CMD_SVC_RELEASE", "MCU_CMD_SVC_QUERY",
+                   "MCU_CMD_SVC_CLEAR", "MCU_SVC_ERR_AUTH",
+                   "MCU_SVC_ERR_OWNER", "MCU_SVC_ERR_LOCKED"):
+            self.assertIn("#define " + op, hdr, op)
+        self.assertIn("#define MCU_HOST_G74_CAP            0x2780u", hdr)
+        self.assertIn("#define MCU_HOST_G74_END            0x27e0u", hdr)
+        self.assertIn("#define MCU_G74_CAP_VALUE           0x0008A201u", hdr)
+
+    def test_g74_rtl_decode_and_service_model(self):
+        rtl = read(GPU_MCU)
+        for tok in ("hostG74Sel", "g74ReadData", "svcGateReject",
+                    "svcGateAccept", "svcCtlCommand", "svcRecordReject",
+                    "svcRecordAccept"):
+            self.assertIn(tok, rtl, tok)
+        top = read(os.path.join(ROOT, "hw", "src", "main", "scala",
+                                "aurora", "AuroraTop.scala"))
+        sel = top[top.index("val mcuSel ="):top.index("mcu.io.host.valid")]
+        self.assertIn("HostRegs.G74_BASE", sel)
+        self.assertIn("HostRegs.G74_END", sel)
+        sim = read(SIM)
+        for token in ("MCU_CMD_SVC_CLAIM", "MCU_CMD_SVC_AUTH",
+                      "MCU_CMD_SVC_RELEASE", "MCU_CMD_SVC_QUERY",
+                      "MCU_CMD_SVC_CLEAR", "REG_G74_CAP",
+                      "REG_G74_PM_STATE", "REG_G74_SEC_STATE"):
+            self.assertIn(token, sim, token)
+
+
 class TestA2eWindows(unittest.TestCase):
     def test_a2e_host_and_mmio_offsets_match(self):
         hosts = read(HOST_SCALA)
@@ -478,6 +524,12 @@ class TestFirmwareSources(unittest.TestCase):
             "mcu-a2d-persist-restore", "mcu-a2d-rearm-done",
             "mcu-a2d-persist-wipe", "mcu-a2d-host-wipe",
             "mcu-a2d-inflight-fault", "mcu-a2d-final-ping",
+            "mcu-g74-init", "mcu-svc-claim-pm",
+            "mcu-svc-claim-locked", "mcu-svc-pm-unauth",
+            "mcu-svc-sec-unauth", "mcu-svc-auth-pm",
+            "mcu-svc-pm-oneshot", "mcu-svc-sec-fail",
+            "mcu-svc-clear-sec", "mcu-svc-clear-pm",
+            "mcu-svc-reset-clear", "mcu-svc-open-after-reset",
         ):
             self.assertIn(f'"{stage}"', sim)
 
