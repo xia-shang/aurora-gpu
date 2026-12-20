@@ -86,7 +86,8 @@ front-end work still missing: true overlapping graphics+compute execution on
 separate physical engines, full scatter/gather or multi-entry hardware
 completion queues, MSI/message-signalled interrupts or a hardware-protected
 consumer doorbell, shared CP/DMA IOMMU translation across all engines,
-ATS/PRI translation, remote device-TLB invalidation, full CU state
+PCIe-class page-request transport (bounded device-TLB invalidation/ack landed
+in `DTLB_*`), full CU state
 save/restore for DRAW, CU/raster/ROP
 drain on reset, host-coherent (or uncached) ring publication, MCU I-cache/MPU/
 ECC, real clock/power-domain gating (G7.4/A2 provide the functional idle
@@ -626,9 +627,15 @@ the fault record keeps the code, exact IOVA, PASID and access type. The CP and
 its ring/descriptor fetches are **not** translated in this increment; they
 still use physical addresses. The top-level bounded two-stage slice
 (`TS_MMU_*`, `0x1d80..0x1def`) covers only the per-engine graphics memory
-translator (`GfxMemTranslator`), not this MCU aperture; unifying the aperture
-with a shared hierarchy and ATS/PRI remains open (`docs/mmu-integration.md`
-§9).
+translator (`GfxMemTranslator`), not this MCU aperture. The opt-in
+`G4.4` invalidation protocol (`AURORA_TLB_INV=1`, `DTLB_*` at
+`0x2100..0x215f`) also reaches this device IOMMU: `DeviceIommu` exposes a
+one-cycle `flushAck` after a flush/flushPasid/table-load flush is applied, and
+`GpuMcuIO` adds external `iommuInvAll`/`iommuInvPasid`/`iommuInvPasidVal`
+inputs plus `iommuInvAck`; protocol completion waits for that device-MMU ack.
+The firmware MMIO programming model above is unchanged. Unifying the aperture
+with the shared hierarchy, full nested two-stage and a PCIe-class page-request
+transport remain open (`docs/mmu-integration.md` §10).
 
 ## 4. Firmware ABI (mailbox)
 
@@ -1708,7 +1715,9 @@ without touching another context.
   SRAM; external instruction fetch works through the aperture but is slow and
   untested. The G4.5 IOMMU translates only the MCU aperture's *data* path, not
   instruction fetches or the SRAM bus, and remains single-stage (the G4.4
-  two-stage slice is confined to the top-level graphics translator). No
+  two-stage slice is confined to the top-level graphics translator; the
+  opt-in invalidation protocol can flush its IOTLB with device acknowledge
+  but does not add stage-2 translation here). No
   user/kernel isolation, no MPU/PMEM, no ECC on the SRAM.
 - **Preemption is at command boundaries.** The CP executes one command at a
   time and `preempt` takes effect only between commands; there is no
@@ -1869,6 +1878,7 @@ with the serial, memory-capped build flow:
 | SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | historical G7/A1a measurements retained: `--mmu` 198,946 cycles, default 10,697, `--ring` 12,004, `--ring-multi` 231,565, `--triangle32` 108,530 |
 | 202-stage MCU full run (A5c firmware) + combined default contracts | `ctest --test-dir build/vulkan -R '^mcu_fw_rtl$'`; `python3 tests/run_smoke_sim.py --sim build/obj_dir/aurora_sim`; `python3 tests/run_g3_sim.py --sim build/obj_dir/aurora_sim`; `ctest --test-dir build/vulkan -E 'sim|rtl'`; `ctest --test-dir build/vulkan --show-only=json-v1`; `PYTHONPATH=sw python3 -m unittest discover -s tests` | PASS: CTest `mcu_fw_rtl` **5,304.98 s** (all 202 named stages on the 14,651-byte A5c firmware in batch-4 merged master; earlier 4,396.49 s batch-3 run retained); host CTest 57 rows: 55 pass + 2 skip (`shared_mmu_unit`, `cts_deqp_api`) in 21.76 s; Python 583 tests / 5 skipped in 7.50 s; CTest json **145 rows / 86 skip**; smoke 1,018/6,138/3,066 cycles, G3 297 grid cycles / `max_pending=2`, 9-kernel coalescer, CP unit/VM, L1D 410 and L1I 306 cycles all PASS. |
 | gem5 functional MCU model | not rebuilt/run; the new A2e host window/event block and hardware-CQ IRQ evidence are RTL/firmware only. The RTL test above is the end-to-end reference. |
+| G4.4 continuation device-IOMMU invalidation/ack | `AURORA_TLB_INV=1 JOBS=2 scripts/build_sim.sh`; `python3 tests/iommu/run_iommu.py`; `python3 tests/run_tlb_inv_sim.py --sim build/obj_dir_tlb_inv/aurora_sim`; `PYTHONPATH=sw:tests python3 -m unittest tests.test_tlb_invalidation_model tests.test_host_regs` | **PASS**: `GpuMcuIO` adds `iommuInvAll`/`iommuInvPasid`/`iommuInvPasidVal`/`iommuInvAck` and `DeviceIommu` adds one-cycle `flushAck` after flush/flushPasid/table-load; opt-in ABI `L2 266 / GpuMcu 237 / CP 416 / ROP 117 / CU 236` OK; standalone device IOMMU 150/150 requests still match; full-RTL protocol test completes only after device-IOMMU ack (30,994 cycles, 14 completions, 5 timeouts, 12 fault events, epoch `0x04010c0c`, concurrent two-stage DRAW healthy); MCU `IOMMU_*` register ABI and firmware unchanged. |
 
 The 202 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
 bitmap, live status, remapped/read-only IOVA reads, contained fault

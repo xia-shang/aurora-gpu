@@ -288,6 +288,34 @@ static constexpr uint16_t REG_L2_SCRUB_FAULTS = 0x19ac;
 static constexpr uint16_t REG_L2_SCRUB_END = 0x19b0;
 
 // G4.2g opt-in bounded external memory controller window (0x19b0..0x19fc).
+// G4.4 continuation opt-in bounded remote/device-TLB invalidation protocol
+// host window (0x2100..0x215f); mirrors HostRegs.DTLB_*.
+static constexpr uint16_t REG_DTLB_BASE = 0x2100;
+static constexpr uint16_t REG_DTLB_CAP = 0x2100;
+static constexpr uint16_t REG_DTLB_CTL = 0x2104;
+static constexpr uint16_t REG_DTLB_DOORBELL = 0x2108;
+static constexpr uint16_t REG_DTLB_TAGS = 0x210c;
+static constexpr uint16_t REG_DTLB_VA_LO = 0x2110;
+static constexpr uint16_t REG_DTLB_VA_HI = 0x2114;
+static constexpr uint16_t REG_DTLB_RANGE = 0x2118;
+static constexpr uint16_t REG_DTLB_TIMEOUT = 0x211c;
+static constexpr uint16_t REG_DTLB_STATUS = 0x2120;
+static constexpr uint16_t REG_DTLB_QUEUE_COUNT = 0x2124;
+static constexpr uint16_t REG_DTLB_QUEUE_TAIL = 0x2128;
+static constexpr uint16_t REG_DTLB_QUEUE_ACK = 0x212c;
+static constexpr uint16_t REG_DTLB_COMPLETED = 0x2130;
+static constexpr uint16_t REG_DTLB_FLUSH_ALL = 0x2134;
+static constexpr uint16_t REG_DTLB_FLUSH_ASID = 0x2138;
+static constexpr uint16_t REG_DTLB_FLUSH_VMID = 0x213c;
+static constexpr uint16_t REG_DTLB_FLUSH_VA = 0x2140;
+static constexpr uint16_t REG_DTLB_TIMEOUTS = 0x2144;
+static constexpr uint16_t REG_DTLB_DEFERRALS = 0x2148;
+static constexpr uint16_t REG_DTLB_FAULTS = 0x214c;
+static constexpr uint16_t REG_DTLB_LAST_FAULT = 0x2150;
+static constexpr uint16_t REG_DTLB_LAST_COMPLETION = 0x2154;
+static constexpr uint16_t REG_DTLB_EPOCH = 0x2158;
+static constexpr uint16_t REG_DTLB_IRQ = 0x215c;
+static constexpr uint16_t REG_DTLB_END = 0x2160;
 static constexpr uint16_t REG_MEMCTL_BASE = 0x19b0;
 static constexpr uint16_t REG_MEMCTL_CAP = 0x19b0;
 static constexpr uint16_t REG_MEMCTL_CTL = 0x19b4;

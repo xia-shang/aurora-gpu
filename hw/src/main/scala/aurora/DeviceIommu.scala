@@ -122,6 +122,10 @@ class DeviceIommu(c: AuroraConfig) extends Module {
     /** Sticky fault record and its clear. */
     val fault = Output(new DevIommuFault)
     val faultClear = Input(Bool())
+    /** One-cycle acknowledge after a flush/flushPasid/table-load flush has
+      * been applied to the internal TLB/PWC. Used by the opt-in remote
+      * device-TLB invalidation protocol. */
+    val flushAck = Output(Bool())
   })
 
   // ---------------------------------------------------------- PASID table
@@ -149,6 +153,11 @@ class DeviceIommu(c: AuroraConfig) extends Module {
 
   val tableLoadStart = io.tableLoad && lState === lIdle
   val tableLoadDone = lState === lWait && io.ptMem.resp.valid
+  // Flush acknowledgement: the MMU clears its TLB/PWC at the clock edge of a
+  // flush/flushPasid/tableLoadDone cycle, so acknowledge one cycle later.
+  val flushAckReg = RegInit(false.B)
+  flushAckReg := io.flush || io.flushPasid || tableLoadDone
+  io.flushAck := flushAckReg
 
   when(tableLoadStart) {
     loaded := false.B

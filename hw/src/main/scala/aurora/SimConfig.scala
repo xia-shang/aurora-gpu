@@ -87,6 +87,11 @@ object SimConfig {
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simUseMmu = simSharedMmu || sys.env.get("AURORA_USE_MMU")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G4.4 continuation: opt-in bounded remote/device-TLB invalidation
+    // protocol (`AURORA_TLB_INV=1`). Default false keeps the module, its host
+    // window and every existing cycle contract out of the default build.
+    val simTlbInv = sys.env.get("AURORA_TLB_INV")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G6.5j opt-in bounded wide ROP profile (config + env/build knob). The
     // default false keeps the serial ROP path and every checked-in cycle
     // contract; `AURORA_ROP_WIDE=1` builds and enables the dual-lane profile.
@@ -118,6 +123,7 @@ object SimConfig {
       rfBanks = simRfBanks, operandCollectorEntries = simRfCollectorEntries,
       useMmu = simUseMmu,
       sharedMmu = simSharedMmu,
+      tlbInvalidation = simTlbInv,
       ropWide = simRopWide,
       sharedL1t = simSharedL1t, sharedL1tBytes = simSharedL1tBytes,
       sharedL1tWays = simSharedL1tWays,

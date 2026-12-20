@@ -98,8 +98,8 @@ names the shortcut, the production technique, and the tradeoff.
 |---|---|---|---|
 | Memory system | One merged 512-bit master stream through a shared write-back L2 to a flat 256 MiB Verilator array; 4 MiB SRAM SoC; `io.mem2` retained but tied off | Sliced L2 + memory controller + DRAM scheduling (FR-FCFS), ECC, refresh, QoS, address hashing; UMA over the SoC interconnect | A flat array with a fixed latency cannot answer bandwidth or contention questions. A real controller is a block with its own verification and calibration |
 | Coherence | None; uncached device mappings and explicit fences assumed | GPU L2 as the GPU point of coherence, I/O-coherent with the CPU's LLC over the SoC fabric (an ACE-Lite/CHI-class AMBA fabric or the SoC's native coherent fabric); L1 non-coherent, acquire/release at kernel boundaries; GPU page-table walkers coherent | Full MESI between CPU and GPU L1/L2 is expensive and unnecessary for a UMA device if the programming model is respected. "No coherence at all" makes shared buffers and CPU/GPU handoff fragile |
-| MMU | Per-CU Sv39 TLB + walker on `LDG`/`STG` and (G4.4b) instruction fetch; G4.4 first increment adds 9-bit ASIDs/global entries, flush-by-ASID, U/S+SUM/MXR and a software-managed A/D policy; the 32-bit fetch VA shares the LSU's MMU port through a round-robin arbiter; **G4.4 two-stage slice** adds opt-in graphics-path `TwoStageMmu` VA->GPA->HPA with stage-attributed faults/`TS_MMU_*`; still no fetch uTLB, full nested two-stage across engines, ATS/PRI or remote shootdown | Shared GPU MMU with per-process page tables, PASID/ASID, two-stage translation, dedicated fetch uTLB, hardware A/D, TLB shootdown, 48-bit VA/PA; RISC-V IOMMU on the SoC | Per-CU walkers duplicate state and cannot support contexts or isolation. A shared MMU + IOMMU is the only credible multi-process design |
-| Device IOMMU | G4.5 first increment: `DeviceIommu` translates the GPU MCU aperture with 8 PASID contexts, a 64-byte memory PASID table, Sv39 via the same walker/TLB, flush-by-PASID and a sticky exact-IOVA fault record; A1a/A5b/A5c give the CP its own per-context CP-VM record for ring/descriptor/TIMESTAMP and COPY/FILL descriptor/list-entry/line traffic, while rasterizer/ROP are covered by the per-engine graphics translator (with bounded two-stage `TS_MMU_*`) and an independent DMA master is still physical | One shared RISC-V IOMMU for every GPU engine (CP, MCU, copy/DMA, display), two-stage translation, ATS/PRI, device-TLB shootdown, 48-bit IOVA | Device DMA must be isolated per process; the MCU aperture moves first because it already has a single-outstanding line port and firmware to own the tables |
+| MMU | Per-CU Sv39 TLB + walker on `LDG`/`STG` and (G4.4b) instruction fetch; G4.4 first increment adds 9-bit ASIDs/global entries, flush-by-ASID, U/S+SUM/MXR and a software-managed A/D policy; the 32-bit fetch VA shares the LSU's MMU port through a round-robin arbiter; **G4.4 two-stage slice** adds opt-in graphics-path `TwoStageMmu` VA->GPA->HPA with stage-attributed faults/`TS_MMU_*`; **G4.4 invalidation continuation** adds opt-in `TlbInvalidation` (`DTLB_*` `0x2100..0x215f`) with four-entry global/VMID/ASID/VA-range queue, timeout/retry/stale-epoch/IRQ/completion evidence, exact `SharedMmu` VA-range TLB match and conservative PWC drop; still no fetch uTLB, full nested two-stage across engines, PCIe-class page-request transport or per-device shootdown outside `SharedMmu` | Shared GPU MMU with per-process page tables, PASID/ASID, two-stage translation, dedicated fetch uTLB, hardware A/D, TLB shootdown, 48-bit VA/PA; RISC-V IOMMU on the SoC | Per-CU walkers duplicate state and cannot support contexts or isolation. A shared MMU + IOMMU is the only credible multi-process design |
+| Device IOMMU | G4.5 first increment: `DeviceIommu` translates the GPU MCU aperture with 8 PASID contexts, a 64-byte memory PASID table, Sv39 via the same walker/TLB, flush-by-PASID and a sticky exact-IOVA fault record; A1a/A5b/A5c give the CP its own per-context CP-VM record for ring/descriptor/TIMESTAMP and COPY/FILL descriptor/list-entry/line traffic, while rasterizer/ROP are covered by the per-engine graphics translator (with bounded two-stage `TS_MMU_*`) and an independent DMA master is still physical; G4.4 invalidation continuation adds `DeviceIommu.flushAck`/`GpuMcuIO.iommuInv*` so protocol invalidations reach the MCU IOTLB and completion waits for its ack | One shared RISC-V IOMMU for every GPU engine (CP, MCU, copy/DMA, display), two-stage translation, PCIe-class page-request interface, device-TLB shootdown, 48-bit IOVA | Device DMA must be isolated per process; the MCU aperture moves first because it already has a single-outstanding line port and firmware to own the tables |
 | Atomics | 32-bit, best-effort SoC RMW; `MEMBAR` no-op | Device-scope SC atomics (32/64-bit, min/max/bitwise/CAS), red/atom in L2, memory-scope fences, forward-progress guarantees | A best-effort RMW silently loses updates. L2 atomics need serialisation per line and interaction with the coherence protocol |
 | Compression | None | Framebuffer/color/depth compression (AFBC/DCC-class), zero/constant lossless compression in L2; no lossy general compression in v2 | Compression saves UMA bandwidth but adds metadata, clears, and format-specific correctness cases |
 | Security | None | IOMMU isolation, firmware authentication (optional), fault containment, hang detection, per-context reset | An unprotected GPU can DMA over the CPU. Security is a gate, not a later feature, once contexts exist |
@@ -1122,8 +1122,8 @@ command-ring and doorbell publication (see the G4.3 status below).
 | G4.1 | Address map: 48-bit VA/PA (four-level page tables), UMA memory map, QoS policy; update [host integration](09-host-integration.md) and [memory model](03-memory-model.md). | Spec + config. | Every consumer uses one documented map; no 39-bit truncation. |
 | G4.2 | L2 and controller: 16+ hashed slices, 64 B lines, set-associative, MSHRs, write-back, ECC, zero/constant compression; FR-FCFS controller with refresh and QoS (D5). | L2/controller RTL + TB + formal on arbitration. | Traffic passes; ECC inject/correct; queue and bandwidth stats are reported. |
 | G4.3 | Coherence: I/O-coherent L2 over the SoC fabric, non-coherent write-through L1, acquire/release at kernel boundaries, coherent page walks (D6). **Partial:** coherent host-write aperture + bounded CTA/GPU/SYS RTL fences + a passing two-warp RTL MP/SB fence runner; the fabric protocol, weak visibility and a full RTL litmus runner over all six shapes remain. | Protocol RTL + litmus runner on gem5 and RTL. | Litmus tests observe only allowed outcomes on both models. |
-| G4.4 | MMU v2: shared GPU MMU, per-process page tables, PASID/ASID, I-fetch translation, two-stage translation, hardware A/D, TLB shootdown. | MMU RTL + TB + formal on the walker/TLB. **Partial:** per-CU I-fetch translation + faults (32-bit code VA), per-context CP-VM (A1a), opt-in shared CP+CU+graphics hierarchy (A1d/A4a/A1e), graphics rasterizer/ROP/assembler translation and bounded graphics-path two-stage Sv39 (`TwoStageMmu`/`TS_MMU_*`) landed; full nested two-stage across engines, fetch uTLB, ATS/PRI/remote shootdown and hardware A/D remain. | Multi-process isolation, I-fetch faults and shootdown tests pass. |
-| G4.5 | RISC-V IOMMU on the SoC aperture; device contexts, PASID, optional ATS. | IOMMU integration + fault-injection tests. **Partial:** MCU aperture device IOMMU plus CP-VM and graphics per-context/shared translation; DMA/scanout and unifying the MCU IOMMU remain. | One context cannot DMA another's memory; faults are precise and contained. |
+| G4.4 | MMU v2: shared GPU MMU, per-process page tables, PASID/ASID, I-fetch translation, two-stage translation, hardware A/D, TLB shootdown, bounded invalidation protocol. | MMU RTL + TB + formal on the walker/TLB. **Partial:** per-CU I-fetch translation + faults (32-bit code VA), per-context CP-VM (A1a), opt-in shared CP+CU+graphics hierarchy (A1d/A4a/A1e), graphics rasterizer/ROP/assembler translation, bounded graphics-path two-stage Sv39 (`TwoStageMmu`/`TS_MMU_*`) and bounded remote/device-TLB invalidation protocol (`TlbInvalidation`/`DTLB_*`, VA-range shared TLB match, timeout/retry/stale-epoch/IRQ, device-IOMMU ack) landed; full nested two-stage across engines, fetch uTLB, PCIe-class page-request transport, per-device shootdown outside SharedMmu and hardware A/D remain. | Multi-process isolation, I-fetch faults and shootdown tests pass. |
+| G4.5 | RISC-V IOMMU on the SoC aperture; device contexts, PASID, optional page-request interface. | IOMMU integration + fault-injection tests. **Partial:** MCU aperture device IOMMU (with flush acknowledge to the invalidation protocol) plus CP-VM and graphics per-context/shared translation; DMA/scanout and unifying the MCU IOMMU remain. | One context cannot DMA another's memory; faults are precise and contained. |
 | G4.6 | UMA boot on general-purpose system memory; CPU/GPU shared buffers and coherent handoff at submission boundaries. | SoC + firmware changes + boot test. | CPU+GPU share buffers without copy; the memory map is documented. |
 | G4.7 | Error handling: ECC correctable/uncorrectable injection, MSHR replay, fault reporting. | Fault-injection tests. | Correctable errors are logged; uncorrectable errors contain the context. |
 
@@ -1545,6 +1545,40 @@ cycles and G3 297/`max_pending=2` unchanged; CTest 164 rows / 98 skip
 properties. Honest limits: stage-1 PTE addresses are physical, permission
 checks are independent per stage, and no ATS/PRI, remote TLB shootdown,
 nested two-stage on CP/CU/MCU or independent DMA/scanout translation.
+
+**G4.4 bounded remote/device-TLB invalidation protocol continuation.** The
+opt-in `TlbInvalidation` (`AuroraConfig.tlbInvalidation`, `AURORA_TLB_INV=1`)
+adds a four-entry FIFO invalidation protocol with host window `DTLB_*`
+(`0x2100..0x215f`; capability `0x0140_043f`): global/VMID/ASID/VA-range
+scopes with descriptor validation, deterministic completion sequence and
+scope counters, drain-busy deferral, programmable timeout/retry with
+retry-exhausted terminal fault, stale-epoch suppression of descriptors covered
+by an applied global invalidation, and completion/fault IRQ mask/W1C
+semantics. Broadcasts are wired into the CP-VM/CU/graphics two-stage/
+`SharedMmu`/`DeviceIommu` flush paths; `SharedMmu` adds exact VA-range TLB
+span-overlap matching (matching-ASID/VMID PWC entries conservatively dropped)
+and `DeviceIommu`/`GpuMcuIO` add a one-cycle flush acknowledge that completion
+waits for. Default `tlbInvalidation=false` builds instantiate nothing and read
+zero; opt-in builds reset `DTLB_CTL=0`. Evidence: directed
+`tests/tlb_inv/run_tlb_inv.py` PASS 92 checks / 178 cycles; model
+`tests/test_tlb_invalidation_model.py` 9/9; extended
+`tests/shared_mmu/run_shared_mmu.py` PASS 40 requests (`flushVa=2`);
+`tests/run_tlb_inv_sim.py` PASS 1m56.4 s on the fresh opt-in build
+(30,994 cycles; window/scopes/negative/timeout/retry/stale/IRQ, raw two-stage
+graphics baseline byte-exact, stage-2 remap via DTLB invalidation wired to
+CP/GFX/TS flush paths with `graphics_flush_asid=12`/`ts_flush_asid=12`/
+`cp_flush_asid=12`, and a concurrent 7,323-cycle CP->DrawEngine two-stage
+DRAW matching the healthy colour with zero faults; final protocol
+`completed=14`, `epoch=0x04010c0c`, `timeouts=5`, `faults=12`,
+`deferrals=37`); fresh build ABI `L2 266 / GpuMcu 237 / CP 416 / ROP 117 /
+CU 236`, Verilator 426.098 s (71 modules, 266.583 MB sources -> 231.726 MB),
+default contracts unchanged (smoke 1,018/6,138/3,066, G3 297/`max_pending=2`,
+L1D/L1I/L2 410/306/1,064, two-stage RTL exact, gfxvm RTL unchanged, CTest 174
+rows / 106 skip, Python 643 tests / 5 skipped). Honest limits: no
+PCIe-class transport or page-request messages, per-engine CP/CU/graphics MMUs
+map VMID/VA-range conservatively to flush-all/flush-by-ASID, no per-device
+independent acknowledge ports, no multi-outstanding invalidations, and no
+stage-2 on CP/CU/MCU or independent DMA/scanout.
 
 **G4.5 status (first increment: device IOMMU on the MCU aperture).** The
 GPU MCU aperture is now translated by a small per-PASID device IOMMU

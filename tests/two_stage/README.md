@@ -24,3 +24,6 @@ python3 tests/two_stage/run_two_stage.py --skip-build
 The full-RTL default-simulator companion is `tests/run_two_stage_sim.py`; the
 independent Python model is `tests/test_two_stage_mmu_model.py`. The register
 window contract is in `docs/mmu-integration.md` §9 and `docs/cp-abi.md` §9.13.
+The opt-in invalidation-protocol benches live in `tests/tlb_inv/` and
+`tests/run_tlb_inv_sim.py` (with the `DTLB_*` window in `docs/mmu-integration.md`
+§10).

@@ -910,6 +910,22 @@ and `TS_MMU_FAULT_CLEAR` (`0x1de4`) clears sticky fault valid. `TS_MMU_CAP`
 build and zero in `sharedMmu=true` builds, where an active stage-2 request is
 rejected loudly with code 10.
 
+### 3.7d Bounded remote/device-TLB invalidation window (`0x2100..0x215f`, G4.4 continuation)
+
+`DTLB_*` (24 words, disjoint after RF at `0x20d8`) exposes the opt-in
+`TlbInvalidation` protocol (`docs/mmu-integration.md` §10). It is zero in
+the default build, resets `DTLB_CTL=0` in the `AURORA_TLB_INV=1` build, and
+reports capability `0x0140_043f` when present. The window carries
+capability/control/doorbell, descriptor TAGS/VA/RANGE/TIMEOUT, status,
+queue count/tail/ack/completed, per-scope flush counters (`FLUSH_ALL`,
+`FLUSH_ASID`, `FLUSH_VMID`, `FLUSH_VA`), `TIMEOUTS`, `DEFERRALS`, `FAULTS`,
+`LAST_FAULT`, `LAST_COMPLETION`, `EPOCH` and `IRQ` mask/pending/W1C. Counters
+are free-running (not cleared by `PERF_CTL`); completion/IRQ and timeout/retry
+counters are deterministic evidence for full-RTL regression scripts. Existing
+`GFX_VM_*`, `TS_MMU_*`, `CP_VM_*`, `SH_MMU_*` flush counters continue to
+observe the wired invalidations, and `DeviceIommu` exposes an internal flush
+acknowledge (through `GpuMcuIO.iommuInvAck`) rather than a new HOST window.
+
 ### 3.8 Command-processor packet-stream and conditional-status window (`0x1640..0x1663`, A1b/G6.9c)
 
 The A1b window exposes the additive packet-stream ABI (`docs/cp-abi.md`
