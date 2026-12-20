@@ -12,10 +12,11 @@ reference stays in [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.
 technique decisions and the historical G0–G8 work-package archive stay in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md).
 
-**Maintenance rule:** update this file by replacing the current snapshot,
-architecture-pillar status, active queue and backlog sections as a coherent
-whole — do not append batch-by-batch roadmap copies or maintain parallel live
-status tables in other documents.
+**Maintenance rule:** incremental additions are welcome, but they stay
+centralized here (current snapshot/status sections, scenario map, board/queue
+and a concise batch history when useful) plus measured evidence rows in
+[`06-verification.md`](06-verification.md). Do not scatter duplicate live
+roadmap/status snapshots across other documents.
 
 ## 1. Current project snapshot
 
