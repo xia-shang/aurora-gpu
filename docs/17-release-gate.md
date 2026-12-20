@@ -8,7 +8,7 @@ but are labelled `legacy`, excluded from the required denominator and not
 failed by `--strict`. The gate executes the available evidence, records what is
 stale or missing as `SKIP`, and maps each row to V0–V5. It is **not** a release:
 V1–V5 are open, the reused build artifacts are older than the checked-out
-revision, and there is no CTS, calibrated timing model or FPGA evidence.
+revision, and there is no CTS, full gem5 calibrated timing-model integration or FPGA evidence (offline recorded-table v1–v5 timing evidence exists).
 Nothing in this document turns a skip into a pass.
 
 The companion Vulkan subset plan is
@@ -39,7 +39,7 @@ command-level form of the G8.1 row. On every run it:
    G3 and L2 RTL differentials, the gem5 L0 architecture gate, the tracked
    dEQP-VK subset rows (`tests/cts/run_cts.py`; SKIP without `DEQP_VK_BIN`) and
    the V3/V4/V5 level meta rows;
-5. checks a fixed **count contract** per row (for example Python `436` tests
+5. checks a fixed **count contract** per row (for example Python `716` tests
    with no skip allowance for the legacy MMA suite, CTest `12` host
    API/compute + `7` host graphics + `8` RTL, `4` compiler tests, gem5 `32`
    vectors, `48` MCU stages), so a silently shrunken suite is a failure, not a
@@ -156,7 +156,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 436 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 716 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `libaurora-unit` | 415 checks |
 | `libaurora-integration` | 109 checks |
 | `litmus-emulator` | 54 variants, only permitted outcomes |
@@ -223,7 +223,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 436-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 716-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |
@@ -249,7 +249,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | `python-suite-legacy-mma` | V0 | legacy | excluded MMA model/coopmat suite; not scored |
 | `vulkan-ctest-legacy` | V5 | legacy | `llm_extensions`, `coopmat_lowering`, `demo_llm`, `demo_coopmat`; not scored |
 | `g5-mma-system` | V2/V5 | legacy | MMA system differential; no MMA build is required |
-| `v3-calibrated-timing` | V3 | meta | L1 calibration evidence exists, but the ±15% target is not met and the model is tied to an older RTL snapshot |
+| `v3-calibrated-timing` | V3 | meta | v1/v2/v3/v4/v5 recorded-table timing evidence exists; offline v5 adds event-queue structural traces, but full gem5 cache-event integration, coherence/DRAM protocol and generalization remain open |
 | `fpga-emulation` | V4 | meta | no synthesis/FPGA/board evidence |
 | `deqp-vk-api` | V5 | core | tracked dEQP-VK host subset (22 cases); SKIP without a user-supplied `DEQP_VK_BIN` |
 | `deqp-vk-sim` | V5 | core | tracked dEQP-VK RTL graphics/compute subset (21 cases); SKIP without `DEQP_VK_BIN` or `aurora_sim` |
@@ -261,7 +261,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | V0 | **PASS** (partial, closure open) | Python ISA suite and libaurora pass; module TBs/formal/coverage are not in the default run |
 | V1 | SKIP | litmus passes on the emulator; RTL atomics/coalescer/CP/TMU rows are SKIPs without an in-tree simulator; no RTL memory-model claim |
 | V2 | SKIP | no in-tree RTL/SoC artifacts; the SoC/RTL/graphics rows need a rebuild at this revision |
-| V3 | SKIP | gem5 **L0** passes 32 vectors; L1 calibration v1 and a 5-kernel held-out validation exist, so the ±15% target is not met and model v1 needs a refit |
+| V3 | SKIP | gem5 **L0** passes 32 vectors; offline recorded-table v1–v5 timing evidence exists, but full gem5 event-queue/cache-hierarchy integration remains open |
 | V4 | SKIP | no FPGA/emulation work |
 | V5 | SKIP | host API/graphics CTest and LLVM compiler rows are available; the dEQP-VK harness exists and SKIPs without `DEQP_VK_BIN`; RTL CTest, texture/MSAA coverage and a real Vulkan 1.3 graphics + general-compute CTS result are SKIPs |
 
@@ -279,7 +279,7 @@ authority.
   external binary, recorded by SHA-256 but not built here.
 - The legacy MMA model suite is excluded from the Python denominator; no MMA
   skip is counted as evidence.
-- V3 calibrated timing, V4 FPGA and a real V5 CTS result are absent; the CTS
+- Full gem5-integrated calibrated timing (offline v1–v5 recorded-table evidence exists), V4 FPGA and a real V5 CTS result are absent; the CTS
   harness is present and SKIPs without a user-supplied `DEQP_VK_BIN`.
 - A development diagnostic against the shared main-checkout `build/` executed
   stale rows. The gate now (a) rejects foreign project artifacts unless

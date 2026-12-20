@@ -222,6 +222,29 @@ RTL + reference model → targeted CTest → docs.
   has no coherence/DRAM protocol, no per-phase sector-fill/controller
   wall-cycle predictor, no global 64-bit atomic latency split, no cross-job
   ROP-wide speedup equation and no two-stage MMU timing model.
+* **V3 structural cache/event-level timing hierarchy v5 (`g8timing-v5-structural`,
+  G8.4.2) — landed offline over recorded RTL evidence.** New
+  `thirdparty/aurora-gem5/tests/timing_baseline_v5.json`, `timing_v5.py`,
+  `fit_timing_v5.py` and `tests/test_timing_v5.py` add a deterministic
+  discrete-event model with request/response traces across L1 slots/MSHRs,
+  hashed sliced/banked L2 slots/MSHRs/wrapper ids, FR-FCFS-like QoS ordering,
+  a bounded memory controller (queue/banks/open rows/refresh) and a
+  latency/bandwidth/concurrency DRAM stage.  The L2 cold-burst event sub-model
+  is fitted only on the declared recorded master `0f635fb` fit rows
+  (`lookup=1, issue=5, fill_response=1, hit_response=3, mshr_release=12`):
+  fit MAPE **0.88%** worst −2.17%, held-out slices 8/16 and serial 2/4 exact
+  (MAPE 0.00%), peak outstanding 4/8/15/15/15 and serial 1 exact.  The
+  recorded memory-controller contract is exact (CAP `0x40424441`, 4/8-cycle
+  event latencies, active 1126/44/548/59, refresh-active 40, max queue 4);
+  L1 MSHR-merge, bank parallel/conflict tracking, same-line ordering, MSHR
+  backpressure direction and a deterministic 24-request synthetic
+  L1→L2→controller→DRAM trace (537 cycles; L2 MSHRs=2 647 cycles) pass.
+  Recorded row-locality cycles remain fixtures (the simplified event model
+  does not reproduce the RTL FR-FCFS slot-priority cycle delta); QoS policy
+  ordering is checked directly and on a synthetic trace.  No RTL/gem5 source
+  or default contract changed and **this is not a gem5 event-queue
+  integration**; the model stays offline and does not claim coherence,
+  write-back, DRAM protocol or performance results.
 
 ### A4 — graphics fixed-function completeness
 
@@ -664,7 +687,7 @@ the order is:
 | General Vulkan compute (non-tensor) | SIMT compute/SIMD32, LSU/memory model, compiler/ICD, queues | A5 + A3 + A1 | G5.4 robust access/null descriptors and image-array/update-after-bind descriptor breadth landed; A5d.2 graphics/compute physical overlap merged locally (batch-8 verification pending); backlog compute-breadth umbrella (runtime arrays, dynamic descriptor offsets, image robustness formats) and 4-scheduler/RF/wave64 scale-out |
 | Asset streaming and memory-bound work | L2 slices/fabric/controller, copy/DMA engine, MMU translation | A3 + A5 + A1 | Async physical COPY/FILL/list DMA master verified; G4.2g.2 128 B L2/compressed-backing/per-request-sideband merged locally (batch-8 verification pending); backlog full multi-outstanding DRAM protocol and scanout translation |
 | Multi-process OS/virtualization | front-end/contexts, firmware, unified virtual memory, interrupt/doorbell path | A1 + A2 | Opt-in device-TLB invalidation continuation landed; A2h protected doorbell/MSI merged locally (batch-8 verification pending); backlog kernel/driver ABI, full coherent-fabric/nested-two-stage/PCIe page-request follow-ups |
-| Architecture prediction and release | caches/fabric/controller/fixed-function + gem5/CTS/SoC verification | A6 | Offline analytical timing v4 breadth landed; backlog full gem5 cache-event timing v5, external-blocked real dEQP-VK CTS subset, SoC/FPGA/release gate |
+| Architecture prediction and release | caches/fabric/controller/fixed-function + gem5/CTS/SoC verification | A6 | Offline analytical v4 breadth and structural event-hierarchy v5 landed; backlog full gem5 event-queue/coherence integration, external-blocked real dEQP-VK CTS subset, SoC/FPGA/release gate |
 
 **Execution rule.** Each active slice is a bounded opt-in (or loudly rejected
 unsupported) increment that keeps the default 1 CU × 2 warp, serial ROP,

@@ -2099,6 +2099,42 @@ recorded master `0f635fb` tables and is not a full gem5 cache/event model.
 Defaults are unchanged: smoke 1,018/6,138/3,066; G3 `g3_dual_mem` 297 grid
 cycles / `max_pending=2`; L1D 410 / L1I 306 / L2 1,064 cycles.
 
+### 6.7.1 Timing model v5 structural event hierarchy (offline)
+
+`thirdparty/aurora-gem5/tests/timing_baseline_v5.json` + `timing_v5.py` +
+`fit_timing_v5.py` add a deterministic discrete-event structural cache
+hierarchy over the recorded RTL tables; no gem5 or Verilator run is required:
+
+```sh
+python3 thirdparty/aurora-gem5/tests/timing_v5.py
+python3 thirdparty/aurora-gem5/tests/fit_timing_v5.py
+```
+
+Measured/model results: the L2 cold-burst event sub-model is fitted only on
+the declared fit rows (pipelined slices 1/2/4, serial slice 1) with
+`lookup=1, issue=5, fill_response=1, hit_response=3, mshr_release=12`:
+fit MAPE **0.88%** (worst −2.17%, slice-1 135 vs 138, slice-2 76 vs 75,
+slice-4 46 vs 46, serial 382 vs 382); held-out slices 8/16 and serial 2/4
+exact (held-out MAPE **0.00%**), peak outstanding **4/8/15/15/15** and serial **1**
+exact.  The event memory controller reproduces the recorded contract exactly:
+`MEMCTL_CAP=0x40424441`, 4/8-cycle single hit/miss latencies, active cycles
+1126/44/548/59, refresh-active 40, max queue 4; synthetic queue/refresh
+accounting checks `max_queue=2 <= 4`, `refreshes>=1`, deferred refresh>=1 and
+`active = 3·hits + 7·misses`.  The synthetic 24-request
+L1→L2(slice/bank/MSHR)→controller→DRAM trace produces **364** recorded events
+and completes in **537** cycles (L2 MSHRs=2 **647** cycles with MSHR-full
+backpressure), with deterministic event order, bounded capacities, same-line
+ordering, controller active accounting and DRAM request/response pairing;
+separate checks cover L1 MSHR merge and banked parallel/conflict tracking.
+The recorded row-locality RTL rows (76/35, 53/25, 50/22, 48/21) remain
+fixtures and are not claimed predicted (the simplified event model does not
+reproduce the RTL FR-FCFS slot-priority delta); QoS policy ordering and a
+synthetic interleaved trace are checked structurally.  This remains offline:
+not integrated into gem5's event queue, no coherence/write-back/DRAM protocol,
+not RTL measurements for synthetic scenarios and no performance claim.
+Defaults are unchanged: smoke 1,018/6,138/3,066; G3 `g3_dual_mem` 297 grid
+cycles / `max_pending=2`; L1D 410 / L1I 306 / L2 1,064 cycles.
+
 ### 6.8 G5.4 robust access and image descriptor arrays (no new counters)
 
 G5.4 is a compiler/ICD semantics increment, not a memory-hierarchy or RTL
