@@ -26,10 +26,10 @@ roadmap/status snapshots across other documents.
 - **Verified pushed baseline:** combined batch 8 on origin master `6b2cd79`
   (A2h doorbell/MSI, A3.2 scalar/uniform ALU + export bus, A5d.2 braided
   graphics/compute overlap, G4.2g.2 128 B L2/compressed backing/policy
-  sideband, G6.6r.2 ASTC breadth). Local master also contains the batch-9
-  `G8.4.2 timing v5` merge (`46f93e2`), pending batch-9 combined verification
-  and push.
-- **Board:** Backlog 9 / Ready 0 / In progress 10 / Review 1 / Done 74.
+  sideband, G6.6r.2 ASTC breadth). Local master also contains batch-9 merges
+  `G8.4.2 timing v5` (`46f93e2`) and `A2h.2 multi-vector interrupt table`
+  (`8eafe16`), pending combined batch-9 verification and push.
+- **Board:** Backlog 9 / Ready 0 / In progress 9 / Review 2 / Done 74.
 - **Verification snapshot:** Python **745 tests / 5 skipped**; configured
   Vulkan CTest **189 rows / 115 `SKIP_RETURN_CODE` properties**; clean host
   CTest `-E 'sim|rtl'` **67 rows (66 passed + `cts_deqp_api` skipped)**;
@@ -134,8 +134,8 @@ architecture reference, not a second roadmap.
 |---|---|---|
 | Backlog | 9 | Umbrella/follow-up/external-blocked work; split before launch |
 | Ready | 0 | No unlaunched bounded slice; batch 9 wave is in progress/review |
-| In progress | 10 | Active batch-9 worktrees |
-| Review | 1 | G8.4.2 timing v5 merged locally, awaiting batch-9 combined verification/push |
+| In progress | 9 | Active batch-9 worktrees |
+| Review | 2 | G8.4.2 timing v5 and A2h.2 multi-vector interrupt table merged locally, awaiting batch-9 combined verification/push |
 | Done | 74 | Merged, combined-verified, documented and pushed |
 
 ### 6.2 Batch 9 active/review queue
@@ -147,7 +147,7 @@ architecture reference, not a second roadmap.
 | G6.6q.3 shared read-only L0 texture cache | `feature/tmult0` / `tmult0` | In progress | `0x2600..0x265f` (if needed) |
 | G6.5j.3 wide ROP early-Z/Hi-Z continuation | `feature/ropez2` / `ropez2` | In progress | `0x2660..0x26bf` (if needed) |
 | G8.4.2 structural cache/event timing v5 | `feature/timingv5` / `timingv5` | Review (merged local) | none |
-| A2h.2 multi-vector message-interrupt table | `feature/msix2` / `msix2` | In progress | `0x26c0..0x271f` (if needed) |
+| A2h.2 multi-vector message-interrupt table | `feature/msix2` / `msix2` | Review (merged local) | `0x26c0..0x271f` (if needed) |
 | G6.9g.2 multi-subpass and input attachments | `feature/rpsub2` / `rpsub2` | In progress | `0x2720..0x277f` (if needed) |
 | G7.4 firmware service split breadth | `feature/fwsvc` / `fwsvc` | In progress | `0x2780..0x27df` (if needed) |
 | A5d.3 multi-ring/multi-outstanding async DMA | `feature/dmaq2` / `dmaq2` | In progress | `0x27e0..0x283f` (if needed) |
