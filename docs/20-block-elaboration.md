@@ -156,12 +156,12 @@ counts grow by those read-only outputs (measured after the fresh build below).
 `AURORA_SECTOR_FILL=1` into `build/rtl-l1-sf`/`build/rtl-l2-sf`; the default
 `build/rtl-blocks` build stays `sectorFill=false` and keeps the pre-G3.5d
 behavior/port semantics aside from the extra sideband/stats bits. A fresh
-default `JOBS=2 scripts/build_sim.sh` on this revision (G6.5j) measured block
-generation `L2 7.607 s`, `GpuMcu 1.799 s`, `CP 2.067 s`, `ROP 10.647 s`,
-`CU 203.308 s`, ABI `L2 266 / GpuMcu 233 / CP 416 / ROP 117 / CU 222` all OK,
-and Verilator wall 443.734 s (elab 13.577 / cvt 29.069 / bld 380.783;
-266.018 MB sources in 69 modules -> 230.805 MB in 310 C++ files, 2.446 GB
-alloc).
+default `JOBS=2 scripts/build_sim.sh` on this continuation revision measured
+block generation `L2 7.710 s`, `GpuMcu 2.483 s`, `CP 2.353 s`, `ROP 18.070 s`,
+`CU 206.210 s` (sbt block total 239 s; top 13 s), ABI `L2 266 / GpuMcu 233 /
+CP 416 / ROP 124 / CU 236` all OK, and Verilator wall 455.011 s (elab 9.834 /
+cvt 26.686 / bld 397.882; 270.036 MB sources in 70 modules -> 235.018 MB in
+315 C++ files, 2,481.160 MB alloc).
 
 `scripts/check_block_abi.py` compares the generated files without running
 Verilator:
@@ -196,27 +196,29 @@ Result on the measured revision:
 | `GpuMcu` | 233 | 1 | — | match |
 | `CP` (`CommandProcessor`) | 416 | 1 | — | match |
 
-| `ROP` | 117 | 1 | — | match |
+| `ROP` | 124 | 1 | — | match |
 | `CU` (`ComputeUnit`, fast) | 236 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`, pre-G3.5d) | 169 | 2 | — | pass |
 
 The `ROP` count includes the two G6.5h `RopConfig` inputs
-(`alphaToCoverage`/`alphaToOne`), the G6.5j `wideMode` config input and the
-eight `wide*` evidence outputs, and the A4a/A1e `memFault` translation-fault
-input. The opt-in wide profile elaborates the same block ABI in its own
-`build/rtl-rop-wide*`/`build/rtl-blocks-rop-wide*` directories
+(`alphaToCoverage`/`alphaToOne`), the G6.5j `wideMode` config input, the
+continuation `wideGroup` config input, the eight `wide*` pair evidence
+outputs and six `wide2*` quad evidence outputs, and the A4a/A1e `memFault`
+translation-fault input. The opt-in wide profile elaborates the same block
+ABI in its own `build/rtl-rop-wide*`/`build/rtl-blocks-rop-wide*` directories
 (`AURORA_ROP_WIDE=1 scripts/build_sim.sh`); the default block stays
 `ropWide=false`. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
 block's `AuroraMemPort` request/response and the new `SECTOR_*` read-only stats
 
 
-outputs: the fresh default-block check on the combined batch-5 revision
-reports `[abi] L2: 266 / GpuMcu: 233 / CP: 416 / ROP: 117 / CU: 236 ports,
-all OK` (the G3.5d table before the later A2g/A2f/vary4 merges was `L2 266 /
-GpuMcu 221 / CP 395 / ROP 108 / CU 180`; previous pre-G3.5d table was `L2 251
-/ GpuMcu 215 / CP 384 / ROP 105 / CU 173`). The G6.5j wide elaboration uses the same `RopConfig`/`ROPIO` `wideMode`
-input and eight evidence outputs accounted for in the 117-port ROP interface;
-its separate full-system ABI/build row was not run in this bounded lock window. The G3.2/G3.1b increment adds two RF control inputs and twelve RF perf-counter
+outputs: the combined batch-5 revision reported `[abi] L2: 266 / GpuMcu: 233 /
+CP: 416 / ROP: 117 / CU: 236 ports, all OK` (the G3.5d table before the later
+A2g/A2f/vary4 merges was `L2 266 / GpuMcu 221 / CP 395 / ROP 108 / CU 180`;
+previous pre-G3.5d table was `L2 251 / GpuMcu 215 / CP 384 / ROP 105 /
+CU 173`). The G6.5j continuation adds the `wideGroup` input and six `wide2*`
+evidence outputs, so the ROP interface is 124 ports in both default and opt-in
+block elaborations; the fresh build row below records the measured current
+counts. The G3.2/G3.1b increment adds two RF control inputs and twelve RF perf-counter
 outputs to `ComputeUnitIO`, hence CU 222 -> 236 after the A2f/rfbank merges. The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
 `AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`). The standalone blocks keep ports that
 firtool drops from the monolithic instance (unused or optimised away in

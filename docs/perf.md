@@ -1327,9 +1327,9 @@ counts in shared mode.
 
 
 
-### 3.19 G6.5j opt-in wide ROP profile window (`0x1ed8..0x1efc`)
+### 3.19 G6.5j opt-in wide ROP profile window (`0x1ed8..0x1efc`, `0x20e0..0x20fc`)
 
-This ten-register window occupies the free tail after the G3.5d `SECTOR_*`
+The ten-register pair window occupies the free tail after the G3.5d `SECTOR_*`
 block and before the COPY/FILL window at `0x1e00` (disjointness checked by
 `tests/test_host_regs.py`). `ROP_WIDE_CFG` reads `{max_frags_per_pair=2,
 version=1, max_lanes=2|1, build_supported}`; `ROP_WIDE_CTL` bits `[1:0]` select
@@ -1344,6 +1344,20 @@ wide mode was enabled, including odd tails and ineligible MSAA/early-Z/
 resolve/clear/MRT jobs), `ROP_WIDE_HAZARD_PAIRS` (pairs sharing a pixel or an
 active attachment line), `ROP_WIDE_COLLISIONS` (same-pixel pairs) and
 `ROP_WIDE_COLOR_SKIPS` (zero-write-mask colour RMWs skipped on either path).
+
+The continuation adds the disjoint eight-register quad window at
+`0x20e0..0x20fc` (after `RF_END` at `0x20d8`): `ROP_WIDE2_CFG` reads
+`{max_frags_per_group=4, version=1, max_lanes=4|1, quad_supported}`,
+`ROP_WIDE2_CTL` bits `[1:0]` select the group path (`0` legacy 2-lane pair,
+`1` 4-lane quad; `2/3` fault 3 while `ROP_WIDE_CTL` mode 1 is selected), and
+the six per-job quad counters are
+`ROP_WIDE2_FAST_JOBS` (at least one quad completed), `ROP_WIDE2_QUADS`,
+`ROP_WIDE2_FAST_FRAGS` (`4*quads`), `ROP_WIDE2_FALLBACK_FRAGS` (fragments
+completed by the serial path in quad group mode, including 1–3 tails and
+ineligible jobs), `ROP_WIDE2_HAZARD_QUADS` (quads with any shared pixel or
+active attachment line among lanes) and `ROP_WIDE2_COLLISIONS` (quads with at
+least one same-pixel lane pair). Legacy pair counters remain pair-only;
+`ROP_WIDE_COLOR_SKIPS` counts skips on both paths.
 The opt-in build (`AURORA_ROP_WIDE=1 scripts/build_sim.sh`) uses separate
 `build/rtl-rop-wide*`/`build/rtl-blocks-rop-wide*`/`build/obj_dir_rop_wide*`
 directories; default builds keep `ROP_WIDE_CFG.bit0=0`, all counters zero and
@@ -1354,6 +1368,14 @@ the module bench are 1.06x (independent lines 201->190 cycles), 1.46x
 (odd tail 126->94), 1.20x (query 77->64), 1.28x (bounds/bias 73->57) and 1.13x
 (MSAA zero-mask skip 51->45); fallback clear/early-Z/resolve cycles are
 unchanged (81/65/1,025), and a sparse mixed lane-pass case is 65 vs 59 cycles.
+The continuation quad path (`ROP_WIDE2_CTL` group 1) measures 1.07x
+(independent 8 fragments 201->188), 1.73x (same-line 201->116), 1.37x
+(same-pixel collisions 159->116), 1.71x (mixed same-line/same-pixel hazard
+101->59), 1.71x/1.92x (D24S8 101->59 / D32 125->65 stencil), 1.47x (all four
+colour formats 87->59), 1.52x/1.32x (5/7-fragment tails 126->83 / 176->133),
+1.26x (query 77->61) and 1.24x (bounds/bias and mixed pass/fail same-line/
+same-pixel 73->59) with unchanged fallback cycles for clear/early-Z/MSAA-
+resolve and all 83/83 standalone jobs byte-exact.
 The full-system opt-in simulator row remains skip-77 until that separate build
 is produced; see [docs/06-verification.md](06-verification.md) §9 and
 [docs/vulkan-rtl-backend.md](vulkan-rtl-backend.md) §5.9.

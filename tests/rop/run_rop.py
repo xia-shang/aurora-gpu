@@ -1632,6 +1632,7 @@ def scenario_line(cfg: RopConfig) -> str:
         int(getattr(cfg, "alpha_to_coverage", False)),
         int(getattr(cfg, "alpha_to_one", False)),
         int(getattr(cfg, "wide_mode", 0)),
+        int(getattr(cfg, "wide_group", 0)),
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 

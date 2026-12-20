@@ -687,6 +687,22 @@ object HostRegs {
   val ROP_WIDE_COLLISIONS = 0x1ef8 // RO pairs whose lanes hit the same pixel
   val ROP_WIDE_COLOR_SKIPS = 0x1efc // RO colour RMWs skipped by a zero mask
   val ROP_WIDE_END = 0x1f00
+  // G6.5j continuation: opt-in 4-lane quad normal-fragment group control and
+  // evidence window in the reserved free tail (0x20e0..0x20ff). `ROP_WIDE2_CFG`
+  // is RO geometry/capability; `ROP_WIDE2_CTL` bits[1:0] select the group path
+  // (0 legacy 2-lane pair, 1 4-lane quad; 2/3 reserved and fault 3 when wide
+  // mode 1 is selected). Counters are per-job and zero for mode 0 or pair mode.
+  val ROP_WIDE2_BASE = 0x20e0
+  val ROP_WIDE2_CFG = 0x20e0       // RO bit0 quad supported, [3:1] lanes=4,
+                                   //    [7:4] ver=1, [15:8] max frags/group=4
+  val ROP_WIDE2_CTL = 0x20e4       // RW [1:0] group mode (0 pair, 1 quad)
+  val ROP_WIDE2_FAST_JOBS = 0x20e8 // RO jobs completing >=1 quad
+  val ROP_WIDE2_QUADS = 0x20ec     // RO 4-lane groups processed
+  val ROP_WIDE2_FAST_FRAGS = 0x20f0 // RO fragments processed in groups (4*quads)
+  val ROP_WIDE2_FALLBACK_FRAGS = 0x20f4 // RO quad-mode fragments on serial path
+  val ROP_WIDE2_HAZARD_QUADS = 0x20f8 // RO quads with a shared line/pixel hazard
+  val ROP_WIDE2_COLLISIONS = 0x20fc // RO quads with a same-pixel lane pair
+  val ROP_WIDE2_END = 0x2100
   // G3.2/G3.1b opt-in banked vector RF / operand-collector evidence and
   // control window (0x20a0..0x20d4), in the free tail between the sector-fill
   // window and the COPY/FILL window. `RF_CFG` reports configured banks /

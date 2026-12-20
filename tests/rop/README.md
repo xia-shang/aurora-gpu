@@ -9,11 +9,14 @@ compares every byte/counter with `tests/test_rop_model.py`.
 
 `run_wide.py` builds the opt-in G6.5j profile in a separate directory
 (`AURORA_ROP_WIDE=1`, `hw/build/rop-wide/`) so the default bench artifacts are
-untouched. It runs matching mode-0 (serial) and mode-1 (wide) jobs from fresh
-images, verifies byte-identical colour/depth/stencil/resolve/query memory
-against the model, checks the `ROP_WIDE_*` port counters, rejects reserved
-selector modes 2/3 with fault 3, and asserts the measured cycle improvement
-for paired 1x jobs.
+untouched. It runs matching mode-0 (serial), mode-1/group-0 (2-lane pair) and
+mode-1/group-1 (4-lane quad) jobs from fresh images, verifies byte-identical
+colour/depth/stencil/resolve/query memory against the model, checks the
+`ROP_WIDE_*` pair and `ROP_WIDE2_*` quad port counters, rejects reserved
+selector/group modes 2/3 with fault 3, and asserts the measured cycle
+improvement for paired and quad 1x jobs (including same-pixel/same-line
+collisions, mixed hazards, odd tails, out-of-range fallback and all colour
+formats).
 
 ```sh
 python3 tests/rop/run_rop.py --random 100
@@ -24,4 +27,6 @@ CTest rows: `rop_wide_bench_rtl` (this standalone bench). The full-simulator
 host-window differential is `tests/graphics/run_rop_wide.py`
 (`rop_wide_raw_rtl`, skips 77 when
 `build/obj_dir_rop_wide/aurora_sim` is absent; build it with
-`AURORA_ROP_WIDE=1 JOBS=2 scripts/build_sim.sh`).
+`AURORA_ROP_WIDE=1 JOBS=2 scripts/build_sim.sh`). It checks the
+`ROP_WIDE_*`/`ROP_WIDE2_*` windows, mode/group readback, quad counters,
+negative selector/group faults and byte-exact memory against the model.

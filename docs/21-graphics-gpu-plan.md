@@ -63,11 +63,12 @@ Merged on master:
 
   evidence, plus the opt-in bounded two-stage `TwoStageMmu` graphics path
   (stage-1 VA->GPA / stage-2 GPA->HPA with `TS_MMU_*` capability/control/
-  stage-attributed fault/counter window `0x1d80..0x1def`, default off); G6.5j adds an opt-in bounded dual-lane 1x ROP profile
-  (`AuroraConfig.ropWide`, `AURORA_ROP_WIDE=1`, `ROP_WIDE_*` host window) with
-  pair-local depth/stencil/colour line buffers, exact same-pixel/same-line
-  ordering and serialized fallback for MSAA/MRT/early-Z/clear/resolve, while
-  the default remains serial and full 4–8 px/cycle throughput stays open.
+  stage-attributed fault/counter window `0x1d80..0x1def`, default off); G6.5j adds an opt-in bounded dual-lane/quad 1x ROP profile
+  (`AuroraConfig.ropWide`, `AURORA_ROP_WIDE=1`, `ROP_WIDE_*`/`ROP_WIDE2_*`
+  host windows) with pair-/quad-local depth/stencil/colour line buffers,
+  exact same-pixel/same-line ordering and serialized fallback for
+  MSAA/MRT/early-Z/clear/resolve, while the default remains serial and full
+  4–8 px/cycle throughput stays open.
 - **Vulkan 1.3 graphics + general compute ICD:** dynamic rendering/render
   passes (MRT/shared depth, 4x/8x MSAA), descriptor indexing/BDA subsets
   (host-only BDA; RTL narrow-address rejected), indirect draw/dispatch and

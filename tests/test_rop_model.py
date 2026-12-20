@@ -391,6 +391,9 @@ class RopConfig:
     # G6.5j wide profile selector: 0 serial default, 1 dual-lane wide profile;
     # reserved 2/3 fault 3. Semantics are pixel-identical to the serial path.
     wide_mode: int = 0
+    # G6.5j continuation group selector for wide_mode=1: 0 two-lane pair path,
+    # 1 four-lane quad path; 2/3 reserved (fault 3). Still pixel-identical.
+    wide_group: int = 0
 
 
 @dataclass
@@ -419,6 +422,12 @@ class RopResult:
     wide_hazard_pairs: int = 0
     wide_collisions: int = 0
     wide_color_skips: int = 0
+    wide2_fast_jobs: int = 0
+    wide2_quads: int = 0
+    wide2_fast_frags: int = 0
+    wide2_fallback_frags: int = 0
+    wide2_hazard_quads: int = 0
+    wide2_collisions: int = 0
 
 
 def valid_config(cfg: RopConfig) -> bool:
@@ -477,6 +486,9 @@ def unsupported_config(cfg: RopConfig) -> bool:
     # mode 1 as a semantics-preserving profile (the RTL additionally faults 3
     # on builds compiled without AuroraConfig.ropWide).
     if getattr(cfg, "wide_mode", 0) not in (0, 1):
+        return True
+    if (getattr(cfg, "wide_mode", 0) == 1 and
+            getattr(cfg, "wide_group", 0) not in (0, 1)):
         return True
     if cfg.early_z and cfg.clear_mask:
         return True

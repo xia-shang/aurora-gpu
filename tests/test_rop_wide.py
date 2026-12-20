@@ -76,8 +76,21 @@ class TestRopWideConfig(unittest.TestCase):
                      "ROP_WIDE_JOBS", "ROP_WIDE_FAST_JOBS", "ROP_WIDE_PAIRS",
                      "ROP_WIDE_FAST_FRAGS", "ROP_WIDE_FALLBACK_FRAGS",
                      "ROP_WIDE_HAZARD_PAIRS", "ROP_WIDE_COLLISIONS",
-                     "ROP_WIDE_COLOR_SKIPS", "ROP_WIDE_END"):
+                     "ROP_WIDE_COLOR_SKIPS", "ROP_WIDE_END",
+                     "ROP_WIDE2_BASE", "ROP_WIDE2_CFG", "ROP_WIDE2_CTL",
+                     "ROP_WIDE2_FAST_JOBS", "ROP_WIDE2_QUADS",
+                     "ROP_WIDE2_FAST_FRAGS", "ROP_WIDE2_FALLBACK_FRAGS",
+                     "ROP_WIDE2_HAZARD_QUADS", "ROP_WIDE2_COLLISIONS",
+                     "ROP_WIDE2_END"):
             self.assertIn(f"val {name} = 0x", host, name)
+        rop = (ROOT / "hw/src/main/scala/aurora/ROP.scala").read_text()
+        self.assertIn("val wideGroup = UInt(2.W)", rop)
+        self.assertIn("sQFragReq", rop)
+        block = (ROOT / "hw/src/main/scala/aurora/BlockIO.scala").read_text()
+        for name in ("wide2FastJobs", "wide2Quads", "wide2FastFrags",
+                     "wide2FallbackFrags", "wide2HazardQuads",
+                     "wide2Collisions"):
+            self.assertIn(f"val {name} = Output", block, name)
 
     def test_reserved_wide_modes_fault_without_writes(self):
         for mode in (2, 3):
@@ -93,9 +106,38 @@ class TestRopWideConfig(unittest.TestCase):
             self.assertEqual(res.fault, FAULT_UNSUPPORTED)
             self.assertEqual(bytes(mem), before)
 
+    def test_reserved_wide_group_modes_fault_without_writes(self):
+        for group in (2, 3):
+            mem = config_mem()
+            write_fragments(mem, 0x0000, [
+                Fragment(0, 0, color=rgba(1, 2, 3, 4)),
+            ])
+            before = bytes(mem)
+            cfg = RopConfig(frag_base=0, color_base=0x1000, depth_base=0x2000,
+                            frag_count=1, width=8, height=4,
+                            color_format=COLOR_RGBA8, wide_mode=1,
+                            wide_group=group)
+            res = run_rop(mem, cfg)
+            self.assertEqual(res.fault, FAULT_UNSUPPORTED)
+            self.assertEqual(bytes(mem), before)
+
+    def test_mode0_ignores_wide_group_selector(self):
+        mem0 = config_mem()
+        mem1 = config_mem()
+        frags = [Fragment(x, 0, color=rgba(x * 20, 40, 80, 0x80))
+                 for x in range(4)]
+        write_fragments(mem0, 0, frags)
+        write_fragments(mem1, 0, frags)
+        base = dict(frag_base=0, color_base=0x1000, depth_base=0x2000,
+                    frag_count=4, width=8, height=4)
+        r0 = run_rop(mem0, RopConfig(wide_mode=0, wide_group=0, **base))
+        r1 = run_rop(mem1, RopConfig(wide_mode=0, wide_group=1, **base))
+        self.assertEqual(copy_result(r1), copy_result(r0))
+        self.assertEqual(bytes(mem1), bytes(mem0))
+
 
 class TestRopWideModel(unittest.TestCase):
-    def run_pair(self, fragments, **kw):
+    def run_pair(self, fragments, wide_group=0, **kw):
         base = dict(frag_base=0x0000, color_base=0x1000, depth_base=0x2000,
                     frag_count=len(fragments), width=8, height=4)
         base.update(kw)
@@ -112,8 +154,8 @@ class TestRopWideModel(unittest.TestCase):
         mem1[:] = mem0
         write_fragments(mem0, base["frag_base"], fragments)
         write_fragments(mem1, base["frag_base"], fragments)
-        cfg0 = RopConfig(wide_mode=0, **base)
-        cfg1 = RopConfig(wide_mode=1, **base)
+        cfg0 = RopConfig(wide_mode=0, wide_group=0, **base)
+        cfg1 = RopConfig(wide_mode=1, wide_group=wide_group, **base)
         res0 = run_rop(mem0, cfg0)
         res1 = run_rop(mem1, cfg1)
         self.assertEqual(copy_result(res1), copy_result(res0))
@@ -175,6 +217,32 @@ class TestRopWideModel(unittest.TestCase):
                Fragment(2, 0, color=rgba(2, 2, 2, 2))]
         _, res = self.run_pair(oor, width=8, height=4)
         self.assertEqual(res.fault, FAULT_OUT_OF_RANGE)
+
+    def test_quad_group_model_equivalence(self):
+        # wide_mode=1 wide_group=1 (4-lane quad) has the same per-fragment
+        # ordering semantics as serial; the model rejects reserved groups and
+        # accepts group 0/1 identically.
+        frags = [
+            Fragment(1, 0, depth=0x100, color=rgba(200, 10, 90, 0xC0)),
+            Fragment(1, 0, depth=0x080, color=rgba(20, 240, 130, 0x40)),
+            Fragment(1, 0, depth=0x080, color=rgba(7, 8, 9, 10)),
+            Fragment(2, 0, depth=0x0C0, color=rgba(40, 50, 60, 0x80)),
+            Fragment(3, 0, depth=0x090, color=rgba(70, 80, 90, 0x20)),
+        ]
+        for kw in (
+            dict(depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+                 blend_mode=BLEND_ADDITIVE, write_mask=0xF),
+            dict(color_format=COLOR_RGBA16, blend_mode=BLEND_SRC_ALPHA,
+                 depth_format=DEPTH_D24S8, depth_enable=True,
+                 depth_write=True, depth_func=DEPTH_LESS),
+            dict(depth_format=DEPTH_D32, depth_enable=True, depth_write=True,
+                 depth_func=DEPTH_LESS, stencil_enable=True,
+                 stencil_func=STENCIL_EQUAL, stencil_ref=0x40,
+                 stencil_write_mask=0xFF, stencil_zpass=STENCIL_INCR_SAT,
+                 stencil_zfail=STENCIL_REPLACE, stencil_sfail=STENCIL_REPLACE,
+                 blend_mode=BLEND_ADDITIVE),
+        ):
+            self.run_pair(frags, wide_group=1, **kw)
 
     def test_wide_mode_preserves_other_jobs(self):
         # Clear and MSAA/resolve/early-Z jobs use the serial path in the RTL

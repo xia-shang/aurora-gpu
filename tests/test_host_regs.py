@@ -79,6 +79,11 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_WIDE_FAST_FRAGS", "ROP_WIDE_FALLBACK_FRAGS",
             "ROP_WIDE_HAZARD_PAIRS", "ROP_WIDE_COLLISIONS",
             "ROP_WIDE_COLOR_SKIPS", "ROP_WIDE_END",
+            "ROP_WIDE2_BASE", "ROP_WIDE2_CFG", "ROP_WIDE2_CTL",
+            "ROP_WIDE2_FAST_JOBS", "ROP_WIDE2_QUADS",
+            "ROP_WIDE2_FAST_FRAGS", "ROP_WIDE2_FALLBACK_FRAGS",
+            "ROP_WIDE2_HAZARD_QUADS", "ROP_WIDE2_COLLISIONS",
+            "ROP_WIDE2_END",
             "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
             "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
             "L1_V2_END", "L1I_V2_BASE", "L1I_REQS", "L1I_LINE_BYTES",
@@ -697,6 +702,33 @@ class TestHostMmioWindows(unittest.TestCase):
             self.assertNotIn(addr, wide_rop,
                              f"{name} overlaps the wide ROP window")
         self.assertTrue(all(0x1ed8 <= a < 0x1f00 for a in wide_rop))
+        # G6.5j continuation quad ROP group window (0x20e0..0x20fc) occupies
+        # the reserved free tail after RF_END (0x20d8), disjoint from all
+        # existing graphics/ROP windows.
+        wide2_rop = set(self.window("ROP_WIDE2_BASE", "ROP_WIDE2_END"))
+        self.assertEqual(len(wide2_rop), 0x20)  # eight 32-bit registers
+        self.assertEqual(self.regs["ROP_WIDE2_BASE"], 0x20E0)
+        self.assertEqual(self.regs["ROP_WIDE2_CFG"], 0x20E0)
+        self.assertEqual(self.regs["ROP_WIDE2_CTL"], 0x20E4)
+        self.assertEqual(self.regs["ROP_WIDE2_COLLISIONS"], 0x20FC)
+        self.assertEqual(self.regs["ROP_WIDE2_END"], 0x2100)
+        rf_win = set(self.window("RF_BASE", "RF_END"))
+        self.assertFalse(wide2_rop & rf_win,
+                         "wide2 ROP window overlaps RF")
+        self.assertFalse(wide2_rop & wide_rop,
+                         "wide2 ROP window overlaps wide ROP")
+        self.assertFalse(wide2_rop & gfx_vm,
+                         "wide2 ROP window overlaps graphics VM")
+        self.assertFalse(wide2_rop & sector,
+                         "wide2 ROP window overlaps SECTOR")
+        self.assertFalse(wide2_rop & copy_win,
+                         "wide2 ROP window overlaps COPY/FILL")
+        for name, addr in self.regs.items():
+            if name.startswith("ROP_WIDE2") or name.startswith("ROP_WIDE_") or name in ("ROP_WIDE_BASE", "ROP_WIDE_END"):
+                continue
+            self.assertNotIn(addr, wide2_rop,
+                             f"{name} overlaps the wide2 ROP window")
+        self.assertTrue(all(0x20e0 <= a < 0x2100 for a in wide2_rop))
 
         # A2f mid-workgroup checkpoint window (0x1f80..0x1fff) sits after the
         # shared-L1T per-requester window and before the assembler window.
@@ -1341,6 +1373,16 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_WIDE_COLLISIONS": "ROP_WIDE_COLLISIONS",
             "REG_ROP_WIDE_COLOR_SKIPS": "ROP_WIDE_COLOR_SKIPS",
             "REG_ROP_WIDE_END": "ROP_WIDE_END",
+            "REG_ROP_WIDE2_BASE": "ROP_WIDE2_BASE",
+            "REG_ROP_WIDE2_CFG": "ROP_WIDE2_CFG",
+            "REG_ROP_WIDE2_CTL": "ROP_WIDE2_CTL",
+            "REG_ROP_WIDE2_FAST_JOBS": "ROP_WIDE2_FAST_JOBS",
+            "REG_ROP_WIDE2_QUADS": "ROP_WIDE2_QUADS",
+            "REG_ROP_WIDE2_FAST_FRAGS": "ROP_WIDE2_FAST_FRAGS",
+            "REG_ROP_WIDE2_FALLBACK_FRAGS": "ROP_WIDE2_FALLBACK_FRAGS",
+            "REG_ROP_WIDE2_HAZARD_QUADS": "ROP_WIDE2_HAZARD_QUADS",
+            "REG_ROP_WIDE2_COLLISIONS": "ROP_WIDE2_COLLISIONS",
+            "REG_ROP_WIDE2_END": "ROP_WIDE2_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(
