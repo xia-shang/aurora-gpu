@@ -452,6 +452,33 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   /** Sticky first-fault record for this CU (G7.6b). */
   val faultRecord = Output(new CuFaultRecord)
   val mem = new AuroraMemPort(c)
+  /** A2f checkpoint spill/restore stream: a real 64-byte-line memory master
+    * joined to the top-level arbiter/L2 path so spill state lives in GPU/system
+    * memory and is visible to the CP and the host. */
+  val spill = new AuroraMemPort(c)
+  /** A2f mid-workgroup checkpoint request and configuration from the CP. */
+  val ckptReq = Input(Bool())
+  val ckptSpillBase = Input(UInt(c.addrBits.W))
+  val ckptSpillSize = Input(UInt(32.W))
+  val ckptCtx = Input(UInt(4.W))
+  val ckptBusy = Output(Bool())
+  val ckptDone = Output(Bool())
+  val ckptAccept = Output(Bool())
+  val ckptFaultCode = Output(UInt(8.W))
+  val ckptMetaWg = Output(UInt(32.W))
+  val ckptMetaPc = Output(UInt(32.W))
+  val ckptMetaActive = Output(UInt(32.W))
+  val ckptMetaWarps = Output(UInt(4.W))
+  val ckptMetaStateWords = Output(UInt(32.W))
+  val ckptMetaSmemWords = Output(UInt(32.W))
+  val ckptMetaBytes = Output(UInt(32.W))
+  val ckptMetaCycles = Output(UInt(32.W))
+  val ckptRestoreDone = Output(Bool())
+  val ckptRestoreFault = Output(Bool())
+  val ckptRestoreFaultCode = Output(UInt(8.W))
+  val ckptRestoreBytes = Output(UInt(32.W))
+  val ckptRestoreWg = Output(UInt(32.W))
+  val ckptRestorePc = Output(UInt(32.W))
   // Page-table walk port (only with c.useMmu): one more single-outstanding
   // master, joined into the top-level arbiter so no top-level port is added.
   val mmuMem = if (c.useMmu) Some(new AuroraMemPort(c)) else None

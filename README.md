@@ -156,6 +156,11 @@ scripts/build_gpu_fw.sh
 tests/cp/run_preempt.sh
 python3 tests/run_preempt_sim.py
 
+# A2f bounded mid-workgroup compute checkpoint/restore (opt-in profile): full
+# SIMT state + touched LDS spill/restore through the CU memory path, repeated
+# multi-context resume, spill-dump evidence and the rejection matrix
+python3 tests/run_preempt_ckpt_sim.py
+
 # Same SoC, but the CPU submits DISPATCH/DRAW through the command ring
 tests/soc/run_soc.sh --ring
 tests/soc/run_soc.sh --ring --triangle32

@@ -1420,6 +1420,17 @@ if(Python3_Interpreter_FOUND)
       TIMEOUT 3600
       ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   endif()
+  # A2f bounded mid-workgroup compute checkpoint/restore RTL test. Exercises
+  # the opt-in A2f profile end to end (real CU spill/restore via the top
+  # arbiter/L2, multi-context disjoint spill windows, repeated preempt/resume,
+  # spill-dump evidence and the unsupported-state/budget rejection matrix).
+  add_test(NAME a2f_wg_preempt_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_preempt_ckpt_sim.py"
+            --sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(a2f_wg_preempt_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A3 shader-cluster wide model differential: kernel corpus plus
   # multi-workgroup throughput on the fast (1 CU x 2 warps) and wide
   # (2 CUs in one cluster x 4 wave32 streams) models. Skips (77) when either

@@ -1020,6 +1020,54 @@ object HostRegs {
   val HWCQ_CFG_COUNT = 0x1a68     // RO valid configs applied
   val HWCQ_ABORTS = 0x1a6c        // RO active records aborted by cmd/disable
   val HWCQ_END = 0x1a80
+  // A2f mid-workgroup compute checkpoint/restore window (0x1a80..0x1aff), in
+  // the free tail between A2e and the extended L2 slice window at 0x1b00.
+  // The opt-in profile is off by default; when enabled per context a preempt
+  // request on a DISPATCH quiesces at a safe instruction boundary and spills
+  // the full SIMT state + touched shared-memory words to the configured GPU/
+  // system-memory window through the CU spill master/arbiter/L2 path. The
+  // row described by CP_CTX_PREEMPT_STATUS bit4 is resumed by re-launching
+  // the same workgroup with restore. Evidence/faults are sticky until
+  // A2F_CTL bit1 clears them (or block reset). See docs/cp-abi.md section 9.6.
+  val A2F_BASE = 0x1a80
+  val A2F_CTL = 0x1a80            // RW bit0 global enable; bit1 clear evidence
+  val A2F_CTX_SEL = 0x1a84        // RW selected context for spill config
+  val A2F_SPILL_BASE_LO = 0x1a88  // RW selected ctx spill base [31:0]
+  val A2F_SPILL_BASE_HI = 0x1a8c  // RW selected ctx spill base [39:32]
+  val A2F_SPILL_SIZE = 0x1a90     // RW selected ctx spill budget bytes
+  val A2F_CTX_CTL = 0x1a94        // RW bit0 per-ctx enable; bit1 wipe ctx state
+  val A2F_STATUS = 0x1a98         // RO bit0 global, bit1 any ctx enabled,
+                                  //    bit2 busy, bit3 last checkpoint valid,
+                                  //    bit4 last restore valid, bit5 fault
+  val A2F_FAULT = 0x1a9c          // RO [7:0] last reject/fault code, [15:8] ctx
+  val A2F_LAST_CTX = 0x1aa0       // RO last checkpoint/restore context
+  val A2F_LAST_WG = 0x1aa4        // RO last checkpoint wgId
+  val A2F_LAST_PC = 0x1aa8        // RO last checkpoint saved PC (warp 0)
+  val A2F_LAST_ACTIVE = 0x1aac    // RO last checkpoint active mask (warp 0)
+  val A2F_LAST_WARPS = 0x1ab0     // RO last checkpoint active warp count
+  val A2F_CHECKPOINTS = 0x1ab4    // RO accepted mid-WG checkpoints
+  val A2F_RESTORES = 0x1ab8       // RO completed mid-WG restores
+  val A2F_REJECTS = 0x1abc        // RO rejected checkpoint attempts
+  val A2F_FAULTS = 0x1ac0         // RO restore faults
+  val A2F_BYTES_SPILLED = 0x1ac4  // RO cumulative spill bytes written
+  val A2F_BYTES_RESTORED = 0x1ac8 // RO cumulative restore bytes read
+  val A2F_LAST_CYCLES = 0x1acc    // RO last checkpoint spill cycles
+  val A2F_LAST_SMEM_WORDS = 0x1ad0 // RO last checkpoint touched LDS words
+  val A2F_LAST_STATE_WORDS = 0x1ad4 // RO state words in the spill format
+  val A2F_LAST_SEQ = 0x1ad8       // RO accepted checkpoint sequence
+  val A2F_LAST_RESTORE_WG = 0x1adc // RO last restored wgId
+  val A2F_LAST_RESTORE_PC = 0x1ae0 // RO last restored PC
+  val A2F_LAST_FAULT_PC = 0x1ae4  // RO faulting PC of last reject/fault
+  val A2F_LAST_SPILL_BASE_LO = 0x1ae8 // RO base used by last checkpoint
+  val A2F_LAST_SPILL_BASE_HI = 0x1aec // RO base high used by last checkpoint
+  val A2F_LAST_SPILL_BYTES = 0x1af0 // RO bytes written by last checkpoint
+  val A2F_CTX_STATE = 0x1af4      // RO selected ctx: [0] enable, [1] global,
+                                  //    [2] ctx checkpoint valid, [3] base aligned,
+                                  //    [4] size non-zero
+  val A2F_VERSION = 0x1af8        // RO 0x0001_0000
+  val A2F_RESERVED = 0x1afc       // RO reserved zero
+  val A2F_END = 0x1b00
+  val A2F_VERSION_VALUE = 0x00010000L
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The
   // per-slice slots at 0x1460 also expose words 5..7 (busy cycles, peak

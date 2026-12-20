@@ -172,17 +172,21 @@ Result on the measured revision:
 | Block | Ports | Top instances | Extra ports kept by the standalone block | Monolithic table |
 |---|---|---|---|---|
 | `L2` | 251 | 1 | — | match |
-| `GpuMcu` | 215 | 1 | — | match |
-| `CP` (`CommandProcessor`) | 384 | 1 | — | match |
-| `ROP` | 105 | 1 | — | match |
-| `CU` (`ComputeUnit`, fast) | 173 | 1 | — | match |
-| `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`) | 169 | 2 | — | pass |
+| `GpuMcu` | 227 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 412 | 1 | — | match |
+| `ROP` | 106 | 1 | — | match |
+| `CU` (`ComputeUnit`, fast) | 213 | 1 | — | match |
+| `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`) | not re-measured (A2f adds checkpoint/spill ports; wide build not rebuilt in this increment) | 2 | — | pass (historical) |
 
 The `ROP` count includes the two G6.5h `RopConfig` inputs
 (`alphaToCoverage`/`alphaToOne`) and the A4a/A1e `memFault` translation-fault
 input. The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
-`AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`); the ABI check
-reports `L2 239 / GpuMcu 215 / CP 384 / ROP 106 / CU 173` ports, all OK. The standalone blocks keep ports that
+`AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`). A2f adds the
+CP per-context checkpoint configuration/handshake ports, the CU checkpoint
+request/result/evidence ports and one 512-bit `spill` memory master per CU
+(connected to an appended top arbiter slot so existing master ordering and
+default cycle contracts are unchanged); the ABI check reports
+`L2 251 / GpuMcu 227 / CP 412 / ROP 106 / CU 213` ports, all OK. The standalone blocks keep ports that
 firtool drops from the monolithic instance (unused or optimised away in
 context); the top connects all of them,
 leaving open the outputs it does not consume (`/* unused */`). That is the
@@ -578,6 +582,7 @@ bench below. Evidence on the block-flow build:
 | Smoke (vecadd/saxpy/shared reduce) | `python3 tests/run_smoke_sim.py` | **PASS**: 1 536 words each, 1 018/7 162/3 066 cycles |
 | G3 slice | `python3 tests/run_g3_sim.py` | **PASS**: two-warp scheduler and shared-bank probe counters |
 | MCU firmware (CP ring via MCU, IOMMU, preemption, A2 queue scheduler) | `python3 tests/run_gpu_mcu_sim.py` | **PASS**: 120 stages, 165 556 cycles |
+| A2f mid-WG checkpoint/restore + spill master plumbing | `python3 tests/run_preempt_ckpt_sim.py` | **PASS**: repeated multi-context mid-WG resume, spill dump/evidence and rejection matrix (see docs/06 §9) |
 | CP unit bench (`CP.sv`'s module class) | `tests/cp/run.sh` | **PASS**: 0 failures, 131 cycles, 8 launches, 1 raster start, 1 ROP start |
 | A3 wide shader-cluster model (`AURORA_WIDE_SIM=1`) | `AURORA_WIDE_SIM=1 scripts/build_sim.sh`; `python3 tests/run_cluster_sim.py` | **PASS**: wide `CU.sv` 544.4 s / 222 MB; ABI check `CU: 169 ports, 2 top instance(s)`, `[abi] OK`; fast ABI `CU: 167 ports, 1 top instance(s)`; corpus 1,536 words per smoke/G3 kernel + 256 `cluster_grid` + 256 `cluster_warps` (wide-only block 128) + 384 mixed match the emulator on both models; `cluster_grid` grid 8 x block 32 fast 10,055 / wide 5,052 grid cycles (1.99x); `cluster_warps` grid 2 x block 128 wide 440 grid cycles, both CUs `warp_issued=[16,16,16,16]` and `max_pending=4`; 27 aggregate counters equal the sum of both CU windows |
 | ROP unit bench (`ROP.sv`'s module class) | `python3 tests/rop/run_rop.py` | **PASS**: 10/10 jobs match the reference model (depth/blend/viewport/fault cases) |

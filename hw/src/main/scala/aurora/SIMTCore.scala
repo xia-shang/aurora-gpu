@@ -20,6 +20,31 @@ class LsuReqMeta(val slots: Int, val warps: Int, val lanes: Int) extends Bundle 
 class SIMTCore(c: AuroraConfig) extends Module {
   val io = IO(new Bundle {
     val launch = Flipped(Decoupled(new KernelLaunch(c)))
+    /** A2f checkpoint spill/restore memory stream (64-byte lines). */
+    val spill = new AuroraMemPort(c)
+    /** A2f mid-workgroup checkpoint request and configuration. */
+    val ckptReq = Input(Bool())
+    val ckptSpillBase = Input(UInt(c.addrBits.W))
+    val ckptSpillSize = Input(UInt(32.W))
+    val ckptCtx = Input(UInt(4.W))
+    val ckptBusy = Output(Bool())
+    val ckptDone = Output(Bool())
+    val ckptAccept = Output(Bool())
+    val ckptFaultCode = Output(UInt(8.W))
+    val ckptMetaWg = Output(UInt(32.W))
+    val ckptMetaPc = Output(UInt(32.W))
+    val ckptMetaActive = Output(UInt(32.W))
+    val ckptMetaWarps = Output(UInt(4.W))
+    val ckptMetaStateWords = Output(UInt(32.W))
+    val ckptMetaSmemWords = Output(UInt(32.W))
+    val ckptMetaBytes = Output(UInt(32.W))
+    val ckptMetaCycles = Output(UInt(32.W))
+    val ckptRestoreDone = Output(Bool())
+    val ckptRestoreFault = Output(Bool())
+    val ckptRestoreFaultCode = Output(UInt(8.W))
+    val ckptRestoreBytes = Output(UInt(32.W))
+    val ckptRestoreWg = Output(UInt(32.W))
+    val ckptRestorePc = Output(UInt(32.W))
     val done = Output(Bool())
     val fault = Output(Bool())
     val faultCode = Output(UInt(8.W))
@@ -290,6 +315,112 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val pcHist = RegInit(VecInit(Seq.fill(8)(0.U(32.W))))
   val instHist = RegInit(VecInit(Seq.fill(8)(0.U(64.W))))
 
+  // ---------------------------------------------- A2f checkpoint state/FSM
+  // Bounded mid-workgroup checkpoint layout in the context's spill window.
+  // Every dword of architectural state is stored little-endian in the header
+  // and fixed state region, followed by only the shared-memory words touched
+  // by the workgroup (high-water bounded). Everything is written/read as
+  // 64-byte lines through the real `spill` memory master joined to the top
+  // arbiter/L2 path.
+  val SmemTotalWords = c.smemBytes / 4
+  val SmemWordBits = log2Ceil(SmemTotalWords + 1)
+  val SmemAddrBits = log2Ceil(c.smemBytes)
+  // Line-aligned state layout: every section occupies whole 64-byte lines so
+  // the spill/restore engine emits/consumes one line per cycle without a giant
+  // per-dword decode mux. GPRs are ordered per warp, per register index, with
+  // L/16 lines of 16 lanes each; the mask-stack arrays use the same line
+  // grouping (16 pending entries per line).
+  val CkHeaderWords = 16
+  val CkLaneLines = L / 16
+  val CkWarpMetaWords = W * 4
+  val CkWarpMetaLines = (CkWarpMetaWords + 15) / 16
+  val CkPredWords = W * 8
+  val CkPredLines = (CkPredWords + 15) / 16
+  val CkURegWords = W * 16
+  val CkURegLines = (CkURegWords + 15) / 16
+  val CkGprLinesPerWarp = 32 * CkLaneLines
+  val CkGprLines = W * CkGprLinesPerWarp
+  val CkExitWords = W * L
+  val CkExitLines = (CkExitWords + 15) / 16
+  val CkStackWords = W * 8
+  val CkStackLines = (CkStackWords + 15) / 16
+  val CkPendHalves = PendDepth / 16
+  val CkPendLines = W * 8 * CkPendHalves
+  val LHeader = 0
+  val LWarpMeta = LHeader + 1
+  val LPred = LWarpMeta + CkWarpMetaLines
+  val LUReg = LPred + CkPredLines
+  val LGpr = LUReg + CkURegLines
+  val LExit = LGpr + CkGprLines
+  val LReconv = LExit + CkExitLines
+  val LSaved = LReconv + CkStackLines
+  val LWait = LSaved + CkStackLines
+  val LPendCnt = LWait + CkStackLines
+  val LPendMask = LPendCnt + CkStackLines
+  val LPendPc = LPendMask + CkPendLines
+  val CkStateLines = LPendPc + CkPendLines
+  val CkStateWords = CkHeaderWords + CkWarpMetaWords + CkPredWords +
+    CkURegWords + W * L * 32 + CkExitWords + CkStackWords * 4 +
+    W * 8 * PendDepth * 2
+  val CkStatePaddedWords = CkStateLines * 16
+  val CkStateBytes = CkStatePaddedWords * 4
+  val CkSmemOffsetBytes = CkStateLines * 64
+  val CkMagic = "h41324631".U(32.W) // "A2F1" little-endian checkpoint magic
+  val CkVersion = 1.U(32.W)
+  val CkAllBytes = ((BigInt(1) << (c.dataBits / 8)) - 1).U((c.dataBits / 8).W)
+
+  val cfIdle :: cfQuiesce :: cfCheck :: cfStateBuild :: cfStateWrite :: cfStateWait :: cfSmemReadReq :: cfSmemReadWait :: cfSmemWrite :: cfSmemWriteWait :: cfHalted :: cfRstHeaderReq :: cfRstHeaderWait :: cfRstLineReq :: cfRstLineWait :: cfRstCommit :: cfRstSmemLineReq :: cfRstSmemLineWait :: cfRstSmemCommit :: cfRstSmemWriteReq :: cfRstSmemWriteWait :: Nil = Enum(21)
+
+  val ckptFsm = RegInit(cfIdle)
+  val ckptActive = RegInit(false.B)
+  val ckptHalted = RegInit(false.B)
+  val ckptRestoreActive = RegInit(false.B)
+  val ckptReqHandled = RegInit(false.B)
+  val ckptBaseReg = RegInit(0.U(c.addrBits.W))
+  val ckptSizeReg = RegInit(0.U(32.W))
+  val ckptCtxReg = RegInit(0.U(4.W))
+  val ckptSpillWgReg = RegInit(0.U(32.W))
+  val ckptSpillPcReg = RegInit(0.U(32.W))
+  val ckptSpillActiveReg = RegInit(0.U(32.W))
+  val ckptSpillWarpsReg = RegInit(0.U(4.W))
+  val ckptSpillBytesReg = RegInit(0.U(32.W))
+  val ckptSpillCyclesReg = RegInit(0.U(32.W))
+  val ckptSmemWordsReg = RegInit(0.U(SmemWordBits.W))
+  val ckptCycleCnt = RegInit(0.U(32.W))
+  val ckptLineIdx = RegInit(0.U(11.W))
+  val ckptWordIdx = RegInit(0.U(16.W))
+  val ckptWordInLine = RegInit(0.U(4.W))
+  val ckptLineBuf = RegInit(VecInit(Seq.fill(16)(0.U(32.W))))
+  val ckptDonePulse = RegInit(false.B)
+  val ckptAcceptPulse = RegInit(false.B)
+  val ckptFaultCodeReg = RegInit(0.U(8.W))
+  val ckptRestoreDonePulse = RegInit(false.B)
+  val ckptRestoreFaultPulse = RegInit(false.B)
+  val ckptRestoreFaultCodeReg = RegInit(0.U(8.W))
+  val ckptRestoreBytesReg = RegInit(0.U(32.W))
+  val ckptRestoreWgReg = RegInit(0.U(32.W))
+  val ckptRestorePcReg = RegInit(0.U(32.W))
+  val ckptRestoreWordIdx = RegInit(0.U(18.W))
+  val ckptRestoreLineIdx = RegInit(0.U(11.W))
+  val ckptRestoreTotalWords = RegInit(0.U(18.W))
+  val ckptRestoreSmemWords = RegInit(0.U(SmemWordBits.W))
+  val ckptRestoreMemIssued = RegInit(false.B)
+  val ckptRestoreWordInLine = RegInit(0.U(4.W))
+  val smemHighWater = RegInit(0.U(SmemWordBits.W))
+  val ckptSmemWordBase = CkStatePaddedWords.U(16.W)
+  val ckptQuiesceLimit = 65535.U(32.W)
+  val ckptSreqValid = WireDefault(false.B)
+  val ckptSreqBits = WireDefault(0.U.asTypeOf(new SmemReq(c)))
+  val ckptSreqReady = WireDefault(false.B)
+  val ckptSspReady = WireDefault(true.B)
+  val ckptSpillReqValid = WireDefault(false.B)
+  val ckptSpillReqWrite = WireDefault(false.B)
+  val ckptSpillReqAddr = WireDefault(0.U(c.addrBits.W))
+  val ckptSpillReqStrb = WireDefault(0.U((c.dataBits / 8).W))
+  val ckptSpillReqData = WireDefault(0.U(c.dataBits.W))
+  val ckptSpillRespReady = WireDefault(false.B)
+  val ckptFreeze = ckptActive || ckptHalted || ckptRestoreActive
+
   // MMU state (only elaborated with translation enabled): one translation is in
   // flight at a time, matching the per-lane serialised LSU. The per-slot
   // translation completion is held in `mXlValid`/`mXlPaddr` above.
@@ -315,10 +446,50 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val sInflight = RegInit(false.B)
 
   // Launch -------------------------------------------------------------------
-  io.launch.ready := !started || (state === sIdle && doneReg)
+  io.launch.ready := !started || (state === sIdle && doneReg) ||
+    (ckptHalted && state === sIdle)
   when(io.launch.fire) {
     launchReg := io.launch.bits
     started := true.B
+    ckptDonePulse := false.B
+    ckptAcceptPulse := false.B
+    ckptRestoreDonePulse := false.B
+    ckptRestoreFaultPulse := false.B
+    ckptFaultCodeReg := 0.U
+    ckptRestoreFaultCodeReg := 0.U
+    ckptRestoreMemIssued := false.B
+    ckptRestoreWordIdx := 0.U
+    ckptRestoreLineIdx := 0.U
+    ckptRestoreWordInLine := 0.U
+    ckptRestoreSmemWords := 0.U
+    ckptRestoreTotalWords := 0.U
+    ckptWordIdx := 0.U
+    ckptLineIdx := 0.U
+    ckptWordInLine := 0.U
+    ckptCycleCnt := 0.U
+    when(io.launch.bits.checkpointRestore) {
+      ckptFsm := cfRstHeaderReq
+      ckptActive := false.B
+      ckptHalted := false.B
+      ckptRestoreActive := true.B
+      ckptRestoreBytesReg := 0.U
+      ckptRestoreWgReg := io.launch.bits.wgId
+      ckptRestorePcReg := io.launch.bits.codeAddr + io.launch.bits.entryPc
+      ckptBaseReg := io.ckptSpillBase
+      ckptSizeReg := io.ckptSpillSize
+      ckptCtxReg := io.ckptCtx
+      for (k <- 0 until 16) { ckptLineBuf(k) := 0.U }
+    }.otherwise {
+      ckptFsm := cfIdle
+      ckptActive := false.B
+      ckptHalted := false.B
+      ckptRestoreActive := false.B
+      ckptSmemWordsReg := 0.U
+      smemHighWater := 0.U
+      ckptBaseReg := io.ckptSpillBase
+      ckptSizeReg := io.ckptSpillSize
+      ckptCtxReg := io.ckptCtx
+    }
     doneReg := false.B
     faultReg := false.B
     faultCodeReg := 0.U
@@ -380,7 +551,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // cycle while it unwinds a region, so it must not trip the launch-done latch.
   val noOpenRegions = VecInit((0 until W).map(w => maskDepth(w) === 0.U)).asUInt.andR
   when(started && !doneReg && !io.launch.fire && !lsuBusy && !texActive &&
-    !gInflight && !sInflight &&
+    !gInflight && !sInflight && !ckptFreeze && !io.ckptReq &&
     (faultReg || (allZero && noOpenRegions && state =/= sPath))) {
     doneReg := true.B
   }
@@ -398,8 +569,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // scoreboard-stalled, and not parked behind a busy LSU. The scheduler adds
   // the round-robin / GTO policy and the pipeline enable.
   val warpEligible = VecInit((0 until W).map { w =>
-    started && !doneReg && !faultReg && active(w) =/= 0.U && !barWait(w) &&
-      sb.io.ready(w) && !memBlocked(w) && !texBlocked(w)
+    started && !doneReg && !faultReg && !ckptFreeze && active(w) =/= 0.U &&
+      !barWait(w) && sb.io.ready(w) && !memBlocked(w) && !texBlocked(w)
   })
   sched.io.enable :=
     (if (c.backgroundMemory) state === sIdle else state === sIdle && !lsuBusy)
@@ -933,21 +1104,774 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
   }
 
-  io.sreq.valid := sReqQ.io.deq.valid && !sInflight && !faultReg
-  io.sreq.bits := sReqQ.io.deq.bits
-  sReqQ.io.deq.ready := !sInflight && !faultReg && io.sreq.ready
+  val ckptSmemOwn = (ckptFsm === cfSmemReadReq) ||
+    (ckptFsm === cfSmemReadWait) ||
+    (ckptFsm === cfRstSmemWriteReq) ||
+    (ckptFsm === cfRstSmemWriteWait)
+  val normSreqValid = sReqQ.io.deq.valid && !sInflight && !faultReg &&
+    !ckptSmemOwn
+  io.sreq.valid := Mux(ckptSmemOwn, ckptSreqValid, normSreqValid)
+  io.sreq.bits := Mux(ckptSmemOwn, ckptSreqBits, sReqQ.io.deq.bits)
+  sReqQ.io.deq.ready := !ckptSmemOwn && !sInflight && !faultReg &&
+    io.sreq.ready
+  ckptSreqReady := ckptSmemOwn && io.sreq.ready
   sMetaQ.io.deq.ready := sReqQ.io.deq.ready
-  io.sresp.ready := sInflight
-  when(io.sreq.fire) {
+  io.sresp.ready := Mux(ckptSmemOwn, ckptSspReady, sInflight)
+  when(io.sreq.fire && !ckptSmemOwn) {
     sInflight := true.B
     sOwner := sMetaQ.io.deq.bits
   }
-  when(sInflight && io.sresp.valid) {
+  when(!ckptSmemOwn && sInflight && io.sresp.valid) {
     sRespSlot(sOwner.slot) := true.B
     sInflight := false.B
   }
 
   when(gEnq || sEnq) { reqId := reqId + 1.U }
+
+  // -------------------------------------------- A2f checkpoint/restore engine
+  // Default pulse/response values.
+  ckptDonePulse := false.B
+  ckptAcceptPulse := false.B
+  ckptRestoreDonePulse := false.B
+  ckptRestoreFaultPulse := false.B
+  ckptSpillRespReady := false.B
+  ckptSspReady := true.B
+  io.spill.req.valid := ckptSpillReqValid
+  io.spill.req.bits.write := ckptSpillReqWrite
+  io.spill.req.bits.addr := ckptSpillReqAddr
+  io.spill.req.bits.data := ckptSpillReqData
+  io.spill.req.bits.strb := ckptSpillReqStrb
+  io.spill.req.bits.id := 0.U
+  io.spill.req.bits.atomic := false.B
+  io.spill.req.bits.atomicOp := 0.U
+  io.spill.req.bits.atomicSize := 0.U
+  io.spill.req.bits.atomicData := 0.U
+  io.spill.req.bits.atomicCmp := 0.U
+  io.spill.req.bits.atomicSigned := false.B
+  io.spill.resp.ready := ckptSpillRespReady
+
+  io.ckptBusy := ckptActive || ckptRestoreActive
+  io.ckptDone := ckptDonePulse
+  io.ckptAccept := ckptAcceptPulse
+  io.ckptFaultCode := ckptFaultCodeReg
+  io.ckptMetaWg := ckptSpillWgReg
+  io.ckptMetaPc := ckptSpillPcReg
+  io.ckptMetaActive := ckptSpillActiveReg
+  io.ckptMetaWarps := ckptSpillWarpsReg
+  io.ckptMetaStateWords := CkStateWords.U(32.W)
+  io.ckptMetaSmemWords := ckptSmemWordsReg.pad(32)
+  io.ckptMetaBytes := ckptSpillBytesReg
+  io.ckptMetaCycles := ckptSpillCyclesReg
+  io.ckptRestoreDone := ckptRestoreDonePulse
+  io.ckptRestoreFault := ckptRestoreFaultPulse
+  io.ckptRestoreFaultCode := ckptRestoreFaultCodeReg
+  io.ckptRestoreBytes := ckptRestoreBytesReg
+  io.ckptRestoreWg := ckptRestoreWgReg
+  io.ckptRestorePc := ckptRestorePcReg
+
+  // Unsupported-state detector sampled while quiescing. Atomics, active
+  // barriers/fences, texture/gradient ops and multi-cycle fragment-unit state
+  // are rejected loudly instead of being checkpointed inconsistently.
+  val atomicSlotLive = (0 until NS).map(s => mValid(s) && mAtomic(s))
+    .reduceOption(_ || _).getOrElse(false.B)
+  val barInstrNow = state === sExec && d.cls === ISA.CLS_CTRL.U &&
+    (d.opBase === ISA.Ctrl.BAR_SYNC.U || d.opBase === ISA.Ctrl.BAR_ARRIVE.U ||
+      d.opBase === ISA.Ctrl.MEMBAR.U)
+  val texInstrNow = state === sExec && d.cls === ISA.CLS_TEX.U
+  val gradInstrNow = texInstrNow &&
+    (d.opBase === ISA.Tex.TEX_GRAD.U || d.opBase === ISA.Tex.TEX_CUBE.U)
+  val ckptUnsupportedNow = WireDefault(false.B)
+  val ckptUnsupportedCode = WireDefault(0.U(8.W))
+  when(memAtomicActive || atomicSlotLive || memAtomicDecode) {
+    ckptUnsupportedNow := true.B
+    ckptUnsupportedCode := 1.U
+  }.elsewhen(barWait.asUInt.orR || barArrived.asUInt.orR || barInstrNow ||
+             fenceActive || fenceReq.asUInt.orR || state === sFence) {
+    ckptUnsupportedNow := true.B
+    ckptUnsupportedCode := 2.U
+  }.elsewhen(gradInstrNow ||
+             (texActive && (d.opBase === ISA.Tex.TEX_GRAD.U ||
+               d.opBase === ISA.Tex.TEX_CUBE.U))) {
+    ckptUnsupportedNow := true.B
+    ckptUnsupportedCode := 4.U
+  }.elsewhen(texActive || texBlocked.asUInt.orR || texInstrNow ||
+             state === sTex) {
+    ckptUnsupportedNow := true.B
+    ckptUnsupportedCode := 3.U
+  }.elsewhen(state === sMma || mmaStarted) {
+    ckptUnsupportedNow := true.B
+    ckptUnsupportedCode := 5.U
+  }
+
+  // Safe instruction boundary: no instruction mid-execution, no live LSU slot,
+  // no outstanding response, no texture/fence activity. Completed stores have
+  // already committed and no partially executed instruction is captured.
+  val ckptQueuesEmpty = !gReqQ.io.deq.valid && !sReqQ.io.deq.valid
+  val ckptSafe = state === sIdle && !lsuBusy && !texActive && !fenceActive &&
+    !gInflight && !sInflight && !anySlotValid && ckptQueuesEmpty &&
+    !memBlocked.asUInt.orR && !texBlocked.asUInt.orR && !fenceReq.asUInt.orR
+
+  val ckptSmemLinesNow = ((smemHighWater + 15.U) >> 4)
+  val ckptSmemPaddedBytesNow = (ckptSmemLinesNow << 6).pad(32)
+  val ckptBaseAligned = ckptBaseReg(5, 0) === 0.U
+  val ckptRangeEnd = ckptBaseReg.pad(c.addrBits + 1) +
+    ckptSizeReg.pad(c.addrBits + 1)
+  val ckptRangeOk = ckptRangeEnd <= (BigInt(1) << c.addrBits).U((c.addrBits + 1).W)
+  val ckptConfigOk = ckptBaseAligned && ckptSizeReg =/= 0.U && ckptRangeOk
+  val ckptStateBudgetOk = ckptSizeReg >= CkStateBytes.U(32.W)
+  val ckptTotalBudgetOk = ckptSizeReg >=
+    (CkStateBytes.U(32.W) + ckptSmemPaddedBytesNow)
+  val ckptActiveWarpsNow = PopCount(VecInit((0 until W).map(w =>
+    active(w) =/= 0.U))).pad(4)
+
+  // Capture metadata and start quiesce on a fresh request.
+  when(!io.ckptReq) { ckptReqHandled := false.B }
+  when(io.ckptReq && !ckptReqHandled && !io.launch.fire && started &&
+       !doneReg && !faultReg && !ckptActive && !ckptHalted &&
+       !ckptRestoreActive) {
+    ckptReqHandled := true.B
+    ckptActive := true.B
+    ckptFsm := cfQuiesce
+    ckptCycleCnt := 0.U
+    ckptBaseReg := io.ckptSpillBase
+    ckptSizeReg := io.ckptSpillSize
+    ckptCtxReg := io.ckptCtx
+    ckptSpillWgReg := launchReg.wgId
+    ckptSpillPcReg := pc(0)
+    ckptSpillActiveReg := active(0).pad(32)
+    ckptSpillWarpsReg := ckptActiveWarpsNow
+    ckptSpillBytesReg := 0.U
+    ckptSpillCyclesReg := 0.U
+    ckptWordIdx := 0.U
+    ckptLineIdx := 0.U
+    ckptWordInLine := 0.U
+    ckptSmemWordsReg := 0.U
+    for (k <- 0 until 16) { ckptLineBuf(k) := 0.U }
+  }
+  when(ckptActive) {
+    ckptCycleCnt := ckptCycleCnt + 1.U
+    // Keep the evidence metadata aligned with the exact quiesce point (not
+    // the request-arrival cycle) for both accepted spills and rejections.
+    ckptSpillWgReg := launchReg.wgId
+    ckptSpillPcReg := pc(0)
+    ckptSpillActiveReg := active(0).pad(32)
+    ckptSpillWarpsReg := ckptActiveWarpsNow
+  }
+
+  // Combinational view of one 16-word state line for spill.
+  val ckptHdr = Wire(Vec(16, UInt(32.W)))
+  ckptHdr(0) := CkMagic
+  ckptHdr(1) := CkVersion
+  ckptHdr(2) := launchReg.wgId
+  ckptHdr(3) := ckptCtxReg.pad(32)
+  ckptHdr(4) := launchReg.codeAddr
+  ckptHdr(5) := launchReg.entryPc
+  ckptHdr(6) := launchReg.constAddr(31, 0)
+  ckptHdr(7) := (launchReg.constAddr >> 32).pad(32)
+  ckptHdr(8) := launchReg.gridDim.pad(32)
+  ckptHdr(9) := launchReg.blockDim.pad(32)
+  ckptHdr(10) := Cat(launchReg.gridY, launchReg.gridX)
+  ckptHdr(11) := Cat(launchReg.blockX, launchReg.gridZ)
+  ckptHdr(12) := Cat(launchReg.blockZ, launchReg.blockY)
+  ckptHdr(13) := ckptSmemWordsReg.pad(32)
+  ckptHdr(14) := CkStateWords.U(32.W)
+  ckptHdr(15) := 0.U
+
+  val ckptWarpMetaFlat = VecInit((0 until W).flatMap(w => Seq(
+    pc(w), active(w).pad(32), exited(w).pad(32),
+    Cat(0.U(26.W), barArrived(w), barWait(w), maskDepth(w)))))
+  val ckptPredFlat = VecInit((0 until W).flatMap(w =>
+    (0 until 8).map(p => preds(w)(p).pad(32))))
+  val ckptReconvFlat = VecInit((0 until W).flatMap(w =>
+    (0 until 8).map(e => msReconv(w)(e))))
+  val ckptSavedFlat = VecInit((0 until W).flatMap(w =>
+    (0 until 8).map(e => msSaved(w)(e).pad(32))))
+  val ckptWaitFlat = VecInit((0 until W).flatMap(w =>
+    (0 until 8).map(e => msWait(w)(e).pad(32))))
+  val ckptPendCntFlat = VecInit((0 until W).flatMap(w =>
+    (0 until 8).map(e => msPendCount(w)(e).pad(32))))
+  val CkWarpBits = math.max(1, log2Ceil(W))
+  val CkLaneHalfBits = math.max(1, log2Ceil(CkLaneLines))
+  val CkPredIdxBits = math.max(1, log2Ceil(CkPredWords))
+  val CkStackIdxBits = math.max(1, log2Ceil(CkStackWords))
+
+  val ckptLineWords = Wire(Vec(16, UInt(32.W)))
+  for (k <- 0 until 16) { ckptLineWords(k) := 0.U }
+  when(ckptLineIdx === LHeader.U) {
+    for (k <- 0 until 16) { ckptLineWords(k) := ckptHdr(k) }
+  }.elsewhen(ckptLineIdx === LWarpMeta.U) {
+    for (k <- 0 until CkWarpMetaWords) {
+      ckptLineWords(k) := ckptWarpMetaFlat(k)
+    }
+  }.elsewhen(ckptLineIdx >= LPred.U &&
+             ckptLineIdx < (LPred + CkPredLines).U) {
+    val base = Cat(ckptLineIdx - LPred.U, 0.U(4.W))
+    for (k <- 0 until 16) {
+      val wi = base + k.U
+      when(wi < CkPredWords.U) {
+        ckptLineWords(k) := ckptPredFlat(wi(CkPredIdxBits - 1, 0))
+      }
+    }
+  }.elsewhen(ckptLineIdx >= LUReg.U &&
+             ckptLineIdx < (LUReg + CkURegLines).U) {
+    val lw = ckptLineIdx - LUReg.U
+    for (w <- 0 until W) {
+      when(lw === w.U) {
+        for (k <- 0 until 16) { ckptLineWords(k) := uregs(w)(k) }
+      }
+    }
+  }.elsewhen(ckptLineIdx >= LGpr.U && ckptLineIdx < LExit.U) {
+    val gLocal = ckptLineIdx - LGpr.U
+    val gWarp = Wire(UInt(CkWarpBits.W))
+    gWarp := (gLocal / CkGprLinesPerWarp.U)(CkWarpBits - 1, 0)
+    val gRem = Wire(UInt(16.W))
+    gRem := gLocal % CkGprLinesPerWarp.U
+    val gReg = Wire(UInt(5.W))
+    gReg := (gRem / CkLaneLines.U)(4, 0)
+    val gHalf = Wire(UInt(CkLaneHalfBits.W))
+    gHalf := (gRem % CkLaneLines.U)(CkLaneHalfBits - 1, 0)
+    for (k <- 0 until 16) {
+      for (chunk <- 0 until CkLaneLines) {
+        when(gHalf === chunk.U) {
+          ckptLineWords(k) := regs(gWarp)((chunk * 16 + k).U)(gReg)
+        }
+      }
+    }
+  }.elsewhen(ckptLineIdx >= LExit.U && ckptLineIdx < LReconv.U) {
+    val eLocal = ckptLineIdx - LExit.U
+    val eWarp = Wire(UInt(CkWarpBits.W))
+    eWarp := (eLocal / CkLaneLines.U)(CkWarpBits - 1, 0)
+    val eChunk = Wire(UInt(CkLaneHalfBits.W))
+    eChunk := (eLocal % CkLaneLines.U)(CkLaneHalfBits - 1, 0)
+    for (k <- 0 until 16) {
+      for (chunk <- 0 until CkLaneLines) {
+        when(eChunk === chunk.U) {
+          ckptLineWords(k) := exitCodes(eWarp)((chunk * 16 + k).U)
+        }
+      }
+    }
+  }.elsewhen(ckptLineIdx >= LReconv.U &&
+             ckptLineIdx < (LReconv + CkStackLines).U) {
+    val base = Cat(ckptLineIdx - LReconv.U, 0.U(4.W))
+    for (k <- 0 until 16) {
+      val wi = base + k.U
+      when(wi < CkStackWords.U) {
+        ckptLineWords(k) := ckptReconvFlat(wi(CkStackIdxBits - 1, 0))
+      }
+    }
+  }.elsewhen(ckptLineIdx >= LSaved.U &&
+             ckptLineIdx < (LSaved + CkStackLines).U) {
+    val base = Cat(ckptLineIdx - LSaved.U, 0.U(4.W))
+    for (k <- 0 until 16) {
+      val wi = base + k.U
+      when(wi < CkStackWords.U) {
+        ckptLineWords(k) := ckptSavedFlat(wi(CkStackIdxBits - 1, 0))
+      }
+    }
+  }.elsewhen(ckptLineIdx >= LWait.U &&
+             ckptLineIdx < (LWait + CkStackLines).U) {
+    val base = Cat(ckptLineIdx - LWait.U, 0.U(4.W))
+    for (k <- 0 until 16) {
+      val wi = base + k.U
+      when(wi < CkStackWords.U) {
+        ckptLineWords(k) := ckptWaitFlat(wi(CkStackIdxBits - 1, 0))
+      }
+    }
+  }.elsewhen(ckptLineIdx >= LPendCnt.U &&
+             ckptLineIdx < (LPendCnt + CkStackLines).U) {
+    val base = Cat(ckptLineIdx - LPendCnt.U, 0.U(4.W))
+    for (k <- 0 until 16) {
+      val wi = base + k.U
+      when(wi < CkStackWords.U) {
+        ckptLineWords(k) := ckptPendCntFlat(wi(CkStackIdxBits - 1, 0))
+      }
+    }
+  }.elsewhen(ckptLineIdx >= LPendMask.U && ckptLineIdx < LPendPc.U) {
+    val pLocal = ckptLineIdx - LPendMask.U
+    val pLinesPerWarp = Wire(UInt(8.W))
+    pLinesPerWarp := (8 * CkPendHalves).U
+    val pWarp = Wire(UInt(CkWarpBits.W))
+    pWarp := (pLocal / pLinesPerWarp)(CkWarpBits - 1, 0)
+    val pRem = Wire(UInt(8.W))
+    pRem := pLocal % pLinesPerWarp
+    val pEntry = Wire(UInt(3.W))
+    pEntry := (pRem / CkPendHalves.U)(2, 0)
+    val pHalf = Wire(UInt(1.W))
+    pHalf := (pRem % CkPendHalves.U)(0)
+    for (k <- 0 until 16) {
+      val pIdx = Cat(pHalf, k.U(4.W))
+      ckptLineWords(k) := msPendMask(pWarp)(pEntry)(pIdx)
+    }
+  }.elsewhen(ckptLineIdx >= LPendPc.U && ckptLineIdx < CkStateLines.U) {
+    val pLocal = ckptLineIdx - LPendPc.U
+    val pLinesPerWarp = Wire(UInt(8.W))
+    pLinesPerWarp := (8 * CkPendHalves).U
+    val pWarp = Wire(UInt(CkWarpBits.W))
+    pWarp := (pLocal / pLinesPerWarp)(CkWarpBits - 1, 0)
+    val pRem = Wire(UInt(8.W))
+    pRem := pLocal % pLinesPerWarp
+    val pEntry = Wire(UInt(3.W))
+    pEntry := (pRem / CkPendHalves.U)(2, 0)
+    val pHalf = Wire(UInt(1.W))
+    pHalf := (pRem % CkPendHalves.U)(0)
+    for (k <- 0 until 16) {
+      val pIdx = Cat(pHalf, k.U(4.W))
+      ckptLineWords(k) := msPendPc(pWarp)(pEntry)(pIdx)
+    }
+  }
+
+  // Restore apply: write one decoded state line into the architectural state.
+  when(ckptFsm === cfRstCommit) {
+    when(ckptLineIdx === LWarpMeta.U) {
+      for (w <- 0 until W) {
+        pc(w) := ckptLineBuf(w * 4 + 0)
+        active(w) := ckptLineBuf(w * 4 + 1)(L - 1, 0)
+        exited(w) := ckptLineBuf(w * 4 + 2)(L - 1, 0)
+        maskDepth(w) := ckptLineBuf(w * 4 + 3)(3, 0)
+        barWait(w) := ckptLineBuf(w * 4 + 3)(4)
+        barArrived(w) := ckptLineBuf(w * 4 + 3)(5)
+      }
+    }
+    for (i <- 0 until CkPredWords) {
+      val line = LPred + i / 16
+      val pos = i % 16
+      when(ckptLineIdx === line.U) {
+        preds(i / 8)(i % 8) := ckptLineBuf(pos)(L - 1, 0)
+      }
+    }
+    for (w <- 0 until W) {
+      when(ckptLineIdx === (LUReg + w).U) {
+        for (k <- 0 until 16) { uregs(w)(k) := ckptLineBuf(k) }
+      }
+    }
+    when(ckptLineIdx >= LGpr.U && ckptLineIdx < LExit.U) {
+      val gLocal = ckptLineIdx - LGpr.U
+      val gWarp = Wire(UInt(CkWarpBits.W))
+      gWarp := (gLocal / CkGprLinesPerWarp.U)(CkWarpBits - 1, 0)
+      val gRem = Wire(UInt(16.W))
+      gRem := gLocal % CkGprLinesPerWarp.U
+      val gReg = Wire(UInt(5.W))
+      gReg := (gRem / CkLaneLines.U)(4, 0)
+      val gHalf = Wire(UInt(CkLaneHalfBits.W))
+      gHalf := (gRem % CkLaneLines.U)(CkLaneHalfBits - 1, 0)
+      for (chunk <- 0 until CkLaneLines) {
+        when(gHalf === chunk.U) {
+          for (k <- 0 until 16) {
+            regs(gWarp)((chunk * 16 + k).U)(gReg) := ckptLineBuf(k)
+          }
+        }
+      }
+    }
+    when(ckptLineIdx >= LExit.U && ckptLineIdx < LReconv.U) {
+      val eLocal = ckptLineIdx - LExit.U
+      val eWarp = Wire(UInt(CkWarpBits.W))
+      eWarp := (eLocal / CkLaneLines.U)(CkWarpBits - 1, 0)
+      val eChunk = Wire(UInt(CkLaneHalfBits.W))
+      eChunk := (eLocal % CkLaneLines.U)(CkLaneHalfBits - 1, 0)
+      for (chunk <- 0 until CkLaneLines) {
+        when(eChunk === chunk.U) {
+          for (k <- 0 until 16) {
+            exitCodes(eWarp)((chunk * 16 + k).U) := ckptLineBuf(k)
+          }
+        }
+      }
+    }
+    for (i <- 0 until CkStackWords) {
+      val lineR = LReconv + i / 16
+      val posR = i % 16
+      when(ckptLineIdx === lineR.U) {
+        msReconv(i / 8)(i % 8) := ckptLineBuf(posR)
+      }
+      val lineS = LSaved + i / 16
+      when(ckptLineIdx === lineS.U) {
+        msSaved(i / 8)(i % 8) := ckptLineBuf(posR)(L - 1, 0)
+      }
+      val lineW = LWait + i / 16
+      when(ckptLineIdx === lineW.U) {
+        msWait(i / 8)(i % 8) := ckptLineBuf(posR)(L - 1, 0)
+      }
+      val lineC = LPendCnt + i / 16
+      when(ckptLineIdx === lineC.U) {
+        msPendCount(i / 8)(i % 8) := ckptLineBuf(posR)(PendBits - 1, 0)
+      }
+    }
+    when(ckptLineIdx >= LPendMask.U && ckptLineIdx < LPendPc.U) {
+      val pLocal = ckptLineIdx - LPendMask.U
+      val pLinesPerWarp = Wire(UInt(8.W))
+      pLinesPerWarp := (8 * CkPendHalves).U
+      val pWarp = Wire(UInt(CkWarpBits.W))
+      pWarp := (pLocal / pLinesPerWarp)(CkWarpBits - 1, 0)
+      val pRem = Wire(UInt(8.W))
+      pRem := pLocal % pLinesPerWarp
+      val pEntry = Wire(UInt(3.W))
+      pEntry := (pRem / CkPendHalves.U)(2, 0)
+      val pHalf = Wire(UInt(1.W))
+      pHalf := (pRem % CkPendHalves.U)(0)
+      for (k <- 0 until 16) {
+        val pIdx = Cat(pHalf, k.U(4.W))
+        msPendMask(pWarp)(pEntry)(pIdx) := ckptLineBuf(k)(L - 1, 0)
+      }
+    }
+    when(ckptLineIdx >= LPendPc.U && ckptLineIdx < CkStateLines.U) {
+      val pLocal = ckptLineIdx - LPendPc.U
+      val pLinesPerWarp = Wire(UInt(8.W))
+      pLinesPerWarp := (8 * CkPendHalves).U
+      val pWarp = Wire(UInt(CkWarpBits.W))
+      pWarp := (pLocal / pLinesPerWarp)(CkWarpBits - 1, 0)
+      val pRem = Wire(UInt(8.W))
+      pRem := pLocal % pLinesPerWarp
+      val pEntry = Wire(UInt(3.W))
+      pEntry := (pRem / CkPendHalves.U)(2, 0)
+      val pHalf = Wire(UInt(1.W))
+      pHalf := (pRem % CkPendHalves.U)(0)
+      for (k <- 0 until 16) {
+        val pIdx = Cat(pHalf, k.U(4.W))
+        msPendPc(pWarp)(pEntry)(pIdx) := ckptLineBuf(k)
+      }
+    }
+  }
+
+  // Main checkpoint/restore FSM.
+  switch(ckptFsm) {
+    is(cfIdle) {}
+    is(cfHalted) {}
+    is(cfQuiesce) {
+      when(ckptUnsupportedNow) {
+        ckptActive := false.B
+        ckptFsm := cfIdle
+        ckptDonePulse := true.B
+        ckptAcceptPulse := false.B
+        ckptFaultCodeReg := ckptUnsupportedCode
+        ckptSpillCyclesReg := ckptCycleCnt
+        ckptSpillBytesReg := 0.U
+      }.elsewhen(ckptSafe) {
+        ckptFsm := cfCheck
+      }.elsewhen(ckptCycleCnt >= ckptQuiesceLimit) {
+        ckptActive := false.B
+        ckptFsm := cfIdle
+        ckptDonePulse := true.B
+        ckptAcceptPulse := false.B
+        ckptFaultCodeReg := 9.U
+        ckptSpillCyclesReg := ckptCycleCnt
+        ckptSpillBytesReg := 0.U
+      }
+    }
+    is(cfCheck) {
+      when(!ckptConfigOk) {
+        ckptActive := false.B
+        ckptFsm := cfIdle
+        ckptDonePulse := true.B
+        ckptAcceptPulse := false.B
+        ckptFaultCodeReg := 8.U
+        ckptSpillCyclesReg := ckptCycleCnt
+        ckptSpillBytesReg := 0.U
+      }.elsewhen(!ckptStateBudgetOk) {
+        ckptActive := false.B
+        ckptFsm := cfIdle
+        ckptDonePulse := true.B
+        ckptAcceptPulse := false.B
+        ckptFaultCodeReg := 6.U
+        ckptSpillCyclesReg := ckptCycleCnt
+        ckptSpillBytesReg := 0.U
+      }.elsewhen(!ckptTotalBudgetOk) {
+        ckptActive := false.B
+        ckptFsm := cfIdle
+        ckptDonePulse := true.B
+        ckptAcceptPulse := false.B
+        ckptFaultCodeReg := 7.U
+        ckptSpillCyclesReg := ckptCycleCnt
+        ckptSpillBytesReg := 0.U
+      }.otherwise {
+        ckptSmemWordsReg := smemHighWater
+        ckptLineIdx := 0.U
+        ckptWordIdx := 0.U
+        ckptWordInLine := 0.U
+        for (k <- 0 until 16) { ckptLineBuf(k) := 0.U }
+        ckptFsm := cfStateBuild
+      }
+    }
+    is(cfStateBuild) {
+      // The whole 16-word line is selected combinationally by ckptLineIdx;
+      // capture it and write it as one real 64-byte memory request.
+      for (k <- 0 until 16) { ckptLineBuf(k) := ckptLineWords(k) }
+      ckptFsm := cfStateWrite
+    }
+    is(cfStateWrite) {
+      ckptSpillReqValid := true.B
+      ckptSpillReqWrite := true.B
+      ckptSpillReqAddr := ckptBaseReg +
+        Cat(ckptLineIdx, 0.U(6.W)).pad(c.addrBits)
+      ckptSpillReqData := ckptLineBuf.asUInt
+      ckptSpillReqStrb := CkAllBytes
+      when(io.spill.req.ready) { ckptFsm := cfStateWait }
+    }
+    is(cfStateWait) {
+      ckptSpillRespReady := true.B
+      when(io.spill.resp.valid) {
+        when(ckptLineIdx === (CkStateLines - 1).U) {
+          when(ckptSmemWordsReg === 0.U) {
+            ckptActive := false.B
+            ckptHalted := true.B
+            ckptFsm := cfHalted
+            ckptDonePulse := true.B
+            ckptAcceptPulse := true.B
+            ckptFaultCodeReg := 0.U
+            ckptSpillCyclesReg := ckptCycleCnt
+            ckptSpillBytesReg := CkStateBytes.U(32.W) +
+              ckptSmemPaddedBytesNow
+          }.otherwise {
+            ckptLineIdx := 0.U
+            ckptWordIdx := 0.U
+            ckptWordInLine := 0.U
+            for (k <- 0 until 16) { ckptLineBuf(k) := 0.U }
+            ckptFsm := cfSmemReadReq
+          }
+        }.otherwise {
+          ckptLineIdx := ckptLineIdx + 1.U
+          ckptWordInLine := 0.U
+          for (k <- 0 until 16) { ckptLineBuf(k) := 0.U }
+          ckptFsm := cfStateBuild
+        }
+      }
+    }
+    is(cfSmemReadReq) {
+      ckptSreqValid := true.B
+      ckptSreqBits := 0.U.asTypeOf(new SmemReq(c))
+      ckptSreqBits.write := false.B
+      ckptSreqBits.addr := Cat(ckptWordIdx(SmemAddrBits - 3, 0), 0.U(2.W))
+      ckptSreqBits.data := 0.U
+      ckptSreqBits.strb := 0.U
+      when(io.sreq.ready) { ckptFsm := cfSmemReadWait }
+    }
+    is(cfSmemReadWait) {
+      when(io.sresp.valid) {
+        ckptLineBuf(ckptWordIdx(3, 0)) := io.sresp.bits.data
+        when(ckptWordIdx(3, 0) === 15.U ||
+             ckptWordIdx === (ckptSmemWordsReg - 1.U).pad(16)) {
+          ckptFsm := cfSmemWrite
+        }.otherwise {
+          ckptWordIdx := ckptWordIdx + 1.U
+          ckptFsm := cfSmemReadReq
+        }
+      }
+    }
+    is(cfSmemWrite) {
+      val lineStart = ckptWordIdx & ~15.U
+      val validWords = ckptSmemWordsReg.pad(16) - lineStart
+      val shiftAmt = ((16.U - validWords) << 2)(6, 0)
+      val smemStrb = Mux(validWords >= 16.U, CkAllBytes,
+        CkAllBytes >> shiftAmt)
+      ckptSpillReqValid := true.B
+      ckptSpillReqWrite := true.B
+      ckptSpillReqAddr := ckptBaseReg + CkSmemOffsetBytes.U(c.addrBits.W) +
+        Cat(ckptLineIdx, 0.U(6.W)).pad(c.addrBits)
+      ckptSpillReqData := ckptLineBuf.asUInt
+      ckptSpillReqStrb := smemStrb
+      when(io.spill.req.ready) { ckptFsm := cfSmemWriteWait }
+    }
+    is(cfSmemWriteWait) {
+      ckptSpillRespReady := true.B
+      when(io.spill.resp.valid) {
+        when(ckptWordIdx === (ckptSmemWordsReg - 1.U).pad(16)) {
+          ckptActive := false.B
+          ckptHalted := true.B
+          ckptFsm := cfHalted
+          ckptDonePulse := true.B
+          ckptAcceptPulse := true.B
+          ckptFaultCodeReg := 0.U
+          ckptSpillCyclesReg := ckptCycleCnt
+          ckptSpillBytesReg := CkStateBytes.U(32.W) + ckptSmemPaddedBytesNow
+        }.otherwise {
+          ckptLineIdx := ckptLineIdx + 1.U
+          ckptWordIdx := ckptWordIdx + 1.U
+          for (k <- 0 until 16) { ckptLineBuf(k) := 0.U }
+          ckptFsm := cfSmemReadReq
+        }
+      }
+    }
+    is(cfRstHeaderReq) {
+      ckptSpillReqValid := true.B
+      ckptSpillReqWrite := false.B
+      ckptSpillReqAddr := ckptBaseReg
+      ckptSpillReqData := 0.U
+      ckptSpillReqStrb := 0.U
+      when(io.spill.req.ready) { ckptFsm := cfRstHeaderWait }
+    }
+    is(cfRstHeaderWait) {
+      ckptSpillRespReady := true.B
+      when(io.spill.resp.valid) {
+        val hdr = io.spill.resp.bits.data
+        val hw = (0 until 16).map(k => hdr(32 * k + 31, 32 * k))
+        val hdrMagic = hw(0) === CkMagic
+        val hdrVersion = hw(1) === CkVersion
+        val hdrWg = hw(2) === launchReg.wgId
+        val hdrCtx = hw(3)(7, 0) === ckptCtxReg.pad(8)
+        val hdrCode = hw(4) === launchReg.codeAddr
+        val hdrEntry = hw(5) === launchReg.entryPc
+        val hdrStateWords = hw(14) === CkStateWords.U(32.W)
+        val hdrSmemWords = hw(13)(SmemWordBits - 1, 0)
+        val hdrSmemOk = hw(13)(31, SmemWordBits) === 0.U &&
+          hdrSmemWords <= SmemTotalWords.U
+        val hdrLines = ((hdrSmemWords + 15.U) >> 4)
+        val hdrRequired = CkStateBytes.U(32.W) +
+          Cat(hdrLines, 0.U(6.W)).pad(32)
+        val hdrBudgetOk = ckptBaseAligned && ckptRangeOk &&
+          ckptSizeReg =/= 0.U && ckptSizeReg >= hdrRequired
+        when(hdrMagic && hdrVersion && hdrWg && hdrCtx && hdrCode &&
+             hdrEntry && hdrStateWords && hdrSmemOk && hdrBudgetOk) {
+          ckptRestoreSmemWords := hdrSmemWords
+          smemHighWater := hdrSmemWords
+          ckptRestoreLineIdx := 1.U
+          ckptRestoreWordIdx := 0.U
+          ckptRestoreWordInLine := 0.U
+          ckptRestoreMemIssued := false.B
+          ckptRestoreBytesReg := 0.U
+          for (k <- 0 until 16) { ckptLineBuf(k) := 0.U }
+          ckptFsm := cfRstLineReq
+        }.otherwise {
+          ckptRestoreActive := false.B
+          ckptFsm := cfIdle
+          ckptRestoreFaultPulse := true.B
+          ckptRestoreFaultCodeReg := Mux(hdrMagic && hdrVersion,
+            Mux(hdrBudgetOk, 2.U, 4.U), 1.U)
+          faultReg := true.B
+          faultCodeReg := 0x5e.U
+          faultPcReg := ckptRestorePcReg
+          faultLaneReg := 0.U
+          faultWarpReg := 0.U
+          faultAddrReg := 0.U
+          faultAccessReg := 0.U
+          for (wb <- 0 until W) {
+            exited(wb) := exited(wb) | active(wb)
+            active(wb) := 0.U
+            maskDepth(wb) := 0.U
+            barWait(wb) := false.B
+            barArrived(wb) := false.B
+          }
+        }
+      }
+    }
+    is(cfRstLineReq) {
+      ckptSpillReqValid := true.B
+      ckptSpillReqWrite := false.B
+      ckptSpillReqAddr := ckptBaseReg +
+        Cat(ckptRestoreLineIdx, 0.U(6.W)).pad(c.addrBits)
+      ckptSpillReqData := 0.U
+      ckptSpillReqStrb := 0.U
+      when(io.spill.req.ready) { ckptFsm := cfRstLineWait }
+    }
+    is(cfRstLineWait) {
+      ckptSpillRespReady := true.B
+      when(io.spill.resp.valid) {
+        val ld = io.spill.resp.bits.data
+        for (k <- 0 until 16) {
+          ckptLineBuf(k) := ld(32 * k + 31, 32 * k)
+        }
+        ckptRestoreWordInLine := 0.U
+        ckptRestoreMemIssued := false.B
+        ckptFsm := cfRstCommit
+      }
+    }
+    is(cfRstCommit) {
+      // The combinational restore-apply block above writes this line's 16
+      // dwords into the architectural state in this cycle.
+      when(ckptRestoreLineIdx === (CkStateLines - 1).U) {
+        when(ckptRestoreSmemWords === 0.U) {
+          ckptRestoreActive := false.B
+          ckptFsm := cfIdle
+          ckptRestoreDonePulse := true.B
+          ckptRestoreBytesReg := CkStateBytes.U(32.W)
+        }.otherwise {
+          ckptRestoreLineIdx := 0.U
+          ckptRestoreWordInLine := 0.U
+          ckptRestoreMemIssued := false.B
+          for (k <- 0 until 16) { ckptLineBuf(k) := 0.U }
+          ckptFsm := cfRstSmemLineReq
+        }
+      }.otherwise {
+        ckptRestoreLineIdx := ckptRestoreLineIdx + 1.U
+        ckptRestoreWordInLine := 0.U
+        for (k <- 0 until 16) { ckptLineBuf(k) := 0.U }
+        ckptFsm := cfRstLineReq
+      }
+    }
+    is(cfRstSmemLineReq) {
+      ckptSpillReqValid := true.B
+      ckptSpillReqWrite := false.B
+      ckptSpillReqAddr := ckptBaseReg + CkSmemOffsetBytes.U(c.addrBits.W) +
+        Cat(ckptRestoreLineIdx, 0.U(6.W)).pad(c.addrBits)
+      ckptSpillReqData := 0.U
+      ckptSpillReqStrb := 0.U
+      when(io.spill.req.ready) { ckptFsm := cfRstSmemLineWait }
+    }
+    is(cfRstSmemLineWait) {
+      ckptSpillRespReady := true.B
+      when(io.spill.resp.valid) {
+        val ld = io.spill.resp.bits.data
+        for (k <- 0 until 16) {
+          ckptLineBuf(k) := ld(32 * k + 31, 32 * k)
+        }
+        ckptRestoreWordInLine := 0.U
+        ckptRestoreMemIssued := false.B
+        ckptFsm := cfRstSmemCommit
+      }
+    }
+    is(cfRstSmemCommit) {
+      val wordNow = Cat(ckptRestoreLineIdx, ckptRestoreWordInLine)
+      when(wordNow < ckptRestoreSmemWords.pad(15)) {
+        ckptFsm := cfRstSmemWriteReq
+      }.otherwise {
+        ckptRestoreActive := false.B
+        ckptFsm := cfIdle
+        ckptRestoreDonePulse := true.B
+        ckptRestoreBytesReg := CkStateBytes.U(32.W) +
+          (ckptRestoreLineIdx << 6).pad(32)
+      }
+    }
+    is(cfRstSmemWriteReq) {
+      val wordNow = Cat(ckptRestoreLineIdx, ckptRestoreWordInLine)
+      ckptSreqValid := true.B
+      ckptSreqBits := 0.U.asTypeOf(new SmemReq(c))
+      ckptSreqBits.write := true.B
+      ckptSreqBits.addr := Cat(wordNow(SmemAddrBits - 3, 0), 0.U(2.W))
+      ckptSreqBits.data := ckptLineBuf(ckptRestoreWordInLine)
+      ckptSreqBits.strb := "hf".U(4.W)
+      when(io.sreq.ready) { ckptFsm := cfRstSmemWriteWait }
+    }
+    is(cfRstSmemWriteWait) {
+      when(io.sresp.valid) {
+        val lastInLine = ckptRestoreWordInLine === 15.U
+
+        when(lastInLine) {
+          val smemLines = ((ckptRestoreSmemWords + 15.U) >> 4)
+          when(ckptRestoreLineIdx + 1.U >= smemLines.pad(11)) {
+            ckptRestoreActive := false.B
+            ckptFsm := cfIdle
+            ckptRestoreDonePulse := true.B
+            ckptRestoreBytesReg := CkStateBytes.U(32.W) +
+              (smemLines << 6).pad(32)
+          }.otherwise {
+            ckptRestoreLineIdx := ckptRestoreLineIdx + 1.U
+            ckptRestoreWordInLine := 0.U
+            for (k <- 0 until 16) { ckptLineBuf(k) := 0.U }
+            ckptFsm := cfRstSmemLineReq
+          }
+        }.otherwise {
+          val nextWord = Cat(ckptRestoreLineIdx, ckptRestoreWordInLine) + 1.U
+          when(nextWord >= ckptRestoreSmemWords.pad(15)) {
+            ckptRestoreActive := false.B
+            ckptFsm := cfIdle
+            ckptRestoreDonePulse := true.B
+            ckptRestoreBytesReg := CkStateBytes.U(32.W) +
+              (ckptRestoreLineIdx << 6).pad(32) + 64.U
+          }.otherwise {
+            ckptRestoreWordInLine := ckptRestoreWordInLine + 1.U
+            ckptFsm := cfRstSmemCommit
+          }
+        }
+      }
+    }
+  }
 
   // GPU-scope fence request defaults; asserted from `sFence` only.
   io.gpuFenceReq := false.B
@@ -1440,6 +2364,24 @@ class SIMTCore(c: AuroraConfig) extends Module {
               badAlign(l) := execMask(l) && (
                 (d.typ === ISA.TYP_U64.U && addr(2, 0) =/= 0.U) ||
                   (d.typ === ISA.TYP_128.U && addr(3, 0) =/= 0.U))
+            }
+            if (c.smemBytes >= 4) {
+              val smemWordsTouched = MuxLookup(d.typ, 1.U(3.W))(
+                Seq(6.U -> 2.U(3.W), 7.U -> 4.U(3.W)))
+              val smemEnd = Wire(Vec(L, UInt(SmemWordBits.W)))
+              for (l <- 0 until L) {
+                val widx = addrNow(l)(SmemAddrBits - 1, 2)
+                val end = widx.pad(SmemWordBits) + smemWordsTouched.pad(SmemWordBits)
+                smemEnd(l) := Mux(execMask(l) && isShared, end,
+                  smemHighWater)
+              }
+              val maxEnd = smemEnd.reduce((a, b) => Mux(a > b, a, b))
+              val capped = Mux(maxEnd > SmemTotalWords.U(SmemWordBits.W),
+                SmemTotalWords.U(SmemWordBits.W), maxEnd)
+              when(isShared && execMask.orR && !faultThis &&
+                   !memAdmitBlocked) {
+                when(capped > smemHighWater) { smemHighWater := capped }
+              }
             }
             mOp(allocSlot) := d.opBase
             mRd(allocSlot) := d.rd

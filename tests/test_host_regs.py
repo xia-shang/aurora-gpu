@@ -176,6 +176,7 @@ class TestHostMmioWindows(unittest.TestCase):
             "HWCQ_IRQ_STATUS", "HWCQ_IRQ_MASK", "HWCQ_IRQ_CLEAR",
             "HWCQ_WRITES", "HWCQ_LAST_CYCLES", "HWCQ_COMMITS",
             "HWCQ_CFG_COUNT", "HWCQ_ABORTS", "HWCQ_END",
+            "A2F_BASE", "A2F_CTL", "A2F_CTX_SEL", "A2F_SPILL_BASE_LO", "A2F_SPILL_BASE_HI", "A2F_SPILL_SIZE", "A2F_CTX_CTL", "A2F_STATUS", "A2F_FAULT", "A2F_LAST_CTX", "A2F_LAST_WG", "A2F_LAST_PC", "A2F_LAST_ACTIVE", "A2F_LAST_WARPS", "A2F_CHECKPOINTS", "A2F_RESTORES", "A2F_REJECTS", "A2F_FAULTS", "A2F_BYTES_SPILLED", "A2F_BYTES_RESTORED", "A2F_LAST_CYCLES", "A2F_LAST_SMEM_WORDS", "A2F_LAST_STATE_WORDS", "A2F_LAST_SEQ", "A2F_LAST_RESTORE_WG", "A2F_LAST_RESTORE_PC", "A2F_LAST_FAULT_PC", "A2F_LAST_SPILL_BASE_LO", "A2F_LAST_SPILL_BASE_HI", "A2F_LAST_SPILL_BYTES", "A2F_CTX_STATE", "A2F_VERSION", "A2F_RESERVED", "A2F_END",
             "L2_POLICY_BASE", "L2_POLICY_CTL", "L2_POLICY_STATUS",
             "L2_POLICY_FAULTS", "L2_POLICY_LAST", "L2_POLICY_BYPASS_FILLS",
             "L2_POLICY_EVICT_FIRST", "L2_POLICY_END",
@@ -559,6 +560,39 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["GFX_VM_FAULT_CLEAR"], 0x1F30)
         self.assertEqual(self.regs["GFX_VM_END"], 0x1F38)
 
+        # A2f mid-workgroup checkpoint window (0x1a80..0x1aff) sits between
+        # the A2e hardware CQ window and the extended L2 slice window.
+        a2f = set(self.window("A2F_BASE", "A2F_END"))
+        self.assertEqual(len(a2f), 0x80)
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm),
+                            ("CP packet", cp_pkt),
+                            ("MCU scheduler", mcu_sched),
+                            ("L2 pipe", l2_pipe), ("launch3d", launch3d),
+                            ("CP engine", cp_eng), ("kernel ring", kcmd),
+                            ("A2b", a2b), ("A2c", a2c),
+                            ("shared MMU", sh_mmu), ("A2d", a2d),
+                            ("extended L2 slices", slice_ex),
+                            ("L2 QoS", qos), ("hardware CQ", hwcq),
+                            ("COPY/FILL", copy_win), ("L2 policy", l2_policy),
+                            ("L2 scrub", l2_scrub), ("graphics VM", gfx_vm)):
+            self.assertFalse(a2f & block,
+                             f"A2f checkpoint window overlaps {name}")
+        self.assertFalse(a2f & depth_state,
+                         "A2f checkpoint window overlaps depth state")
+        self.assertTrue(all(0x1a80 <= a < 0x1b00 for a in a2f))
+        self.assertEqual(self.regs["A2F_BASE"], 0x1A80)
+        self.assertEqual(self.regs["A2F_CTL"], 0x1A80)
+        self.assertEqual(self.regs["A2F_SPILL_BASE_LO"], 0x1A88)
+        self.assertEqual(self.regs["A2F_CTX_CTL"], 0x1A94)
+        self.assertEqual(self.regs["A2F_STATUS"], 0x1A98)
+        self.assertEqual(self.regs["A2F_CHECKPOINTS"], 0x1AB4)
+        self.assertEqual(self.regs["A2F_VERSION"], 0x1AF8)
+        self.assertEqual(self.regs["A2F_END"], 0x1B00)
+        self.assertEqual(self.regs["A2F_END"], self.regs["L2_SLICE_EX_BASE"])
+
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
             if name.endswith("_VALUE"):
@@ -941,6 +975,40 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_GFX_VM_LAST_FAULT_TAGS": "GFX_VM_LAST_FAULT_TAGS",
             "REG_GFX_VM_FAULT_CLEAR": "GFX_VM_FAULT_CLEAR",
             "REG_GFX_VM_SHARED_FAULT_COUNT": "GFX_VM_SHARED_FAULT_COUNT",
+            "REG_A2F_BASE": "A2F_BASE",
+            "REG_A2F_CTL": "A2F_CTL",
+            "REG_A2F_CTX_SEL": "A2F_CTX_SEL",
+            "REG_A2F_SPILL_BASE_LO": "A2F_SPILL_BASE_LO",
+            "REG_A2F_SPILL_BASE_HI": "A2F_SPILL_BASE_HI",
+            "REG_A2F_SPILL_SIZE": "A2F_SPILL_SIZE",
+            "REG_A2F_CTX_CTL": "A2F_CTX_CTL",
+            "REG_A2F_STATUS": "A2F_STATUS",
+            "REG_A2F_FAULT": "A2F_FAULT",
+            "REG_A2F_LAST_CTX": "A2F_LAST_CTX",
+            "REG_A2F_LAST_WG": "A2F_LAST_WG",
+            "REG_A2F_LAST_PC": "A2F_LAST_PC",
+            "REG_A2F_LAST_ACTIVE": "A2F_LAST_ACTIVE",
+            "REG_A2F_LAST_WARPS": "A2F_LAST_WARPS",
+            "REG_A2F_CHECKPOINTS": "A2F_CHECKPOINTS",
+            "REG_A2F_RESTORES": "A2F_RESTORES",
+            "REG_A2F_REJECTS": "A2F_REJECTS",
+            "REG_A2F_FAULTS": "A2F_FAULTS",
+            "REG_A2F_BYTES_SPILLED": "A2F_BYTES_SPILLED",
+            "REG_A2F_BYTES_RESTORED": "A2F_BYTES_RESTORED",
+            "REG_A2F_LAST_CYCLES": "A2F_LAST_CYCLES",
+            "REG_A2F_LAST_SMEM_WORDS": "A2F_LAST_SMEM_WORDS",
+            "REG_A2F_LAST_STATE_WORDS": "A2F_LAST_STATE_WORDS",
+            "REG_A2F_LAST_SEQ": "A2F_LAST_SEQ",
+            "REG_A2F_LAST_RESTORE_WG": "A2F_LAST_RESTORE_WG",
+            "REG_A2F_LAST_RESTORE_PC": "A2F_LAST_RESTORE_PC",
+            "REG_A2F_LAST_FAULT_PC": "A2F_LAST_FAULT_PC",
+            "REG_A2F_LAST_SPILL_BASE_LO": "A2F_LAST_SPILL_BASE_LO",
+            "REG_A2F_LAST_SPILL_BASE_HI": "A2F_LAST_SPILL_BASE_HI",
+            "REG_A2F_LAST_SPILL_BYTES": "A2F_LAST_SPILL_BYTES",
+            "REG_A2F_CTX_STATE": "A2F_CTX_STATE",
+            "REG_A2F_VERSION": "A2F_VERSION",
+            "REG_A2F_RESERVED": "A2F_RESERVED",
+            "REG_A2F_END": "A2F_END",
             "REG_GFX_VM_END": "GFX_VM_END",
         }
         for sim_name, host_name in mapping.items():

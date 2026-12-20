@@ -210,6 +210,22 @@ and IRQ evidence stay uncommitted. Legacy A2d firmware-written records remain
 the default when the HWCQ window is not enabled; see
 [`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1g/§4.15.
 
+**A2f checkpoint spill/restore path.** The opt-in A2f mid-workgroup
+checkpoint profile writes/reads its spill image through a dedicated 64-byte-line
+`spill` master on each `ComputeUnit`, joined to the top-level round-robin
+arbiter and shared L2 path like the CU/CP/MCU masters (appended after the
+pre-existing masters so default arbitration and cycle contracts are unchanged).
+Spill traffic is ordinary GPU/system-memory traffic: it obeys the same L2
+write-back/coherence and fence/flush release rules, and the host observes
+checkpoint contents in the backing store only through the normal flush/release
+boundaries. On checkpoint the CU reaches a safe instruction boundary with all
+LSU/TEX/fence/response state drained, so completed stores have already
+committed and no partially executed instruction or partial store is captured;
+on rejection the CU resumes unchanged. The spill format, bounded touched-LDS
+high-water rule and loud rejection/fault codes are specified in
+[`cp-abi.md`](cp-abi.md) §9.6.1. Default profile-off runs issue no spill
+transactions and keep all existing memory-timing contracts.
+
 The MSHR table has `AuroraConfig.l2MshrEntries` entries (default 4, max 8). A
 request that misses a line already covered by an entry attaches to it instead
 of issuing a second fill (merging), and a request that hits while a fill is

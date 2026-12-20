@@ -2570,7 +2570,8 @@ ABI slice + G7.4a nested-IRQ/idle firmware + G7.7 compute workgroup-boundary
 preemption/restore + A1c bounded dedicated queue-engine classes/cross-engine
 wait/kernel command-interface control ring + A2d queue-state persistence/
 device-memory completion records + A2e bounded hardware completion-queue
-writer/DMA with IRQ/status evidence). The `CommandProcessor` now
+writer/DMA with IRQ/status evidence + opt-in A2f bounded mid-workgroup compute
+checkpoint/restore). The `CommandProcessor` now
 has four hardware ring contexts: per-context base/size/head/tail, doorbell,
 fence sequence/ack, IRQ status/mask, fault latch, debug scratch, reset and
 priority/preempt controls. A command-boundary scheduler applies strict 2-bit
@@ -2629,9 +2630,27 @@ drain bounded by one workgroup; a held-workgroup negative reports watchdog
 command-boundary) and `tests/run_preempt_sim.py` (two real compute grids on the
 Verilator top, 448 output words word-identical to the uninterrupted run and to
 the reference emulator; `savedWg=3`, measured drain 92 cycles). The granularity
-is explicitly workgroup-boundary: there is no register-file, shared-memory,
-mid-instruction, mid-warp or mid-DRAW save/restore, and an individual
-workgroup that cannot drain is reported by the watchdog, not silently paused.
+is workgroup-boundary by default: there is no default register-file,
+shared-memory, mid-instruction, mid-warp or mid-DRAW save/restore, and an
+individual workgroup that cannot drain is reported by the watchdog, not
+silently paused. The opt-in **A2f** profile extends this path to bounded
+mid-workgroup compute checkpoint/restore: on `CP_CTX_PREEMPT` the CU quiesces
+at a safe instruction boundary (drained LSU/TEX/fence, completed stores
+persisted, no partial instruction/store), rejects active
+atomics/barriers/textures/derivatives/unsupported execution-unit state by code
+or out-of-budget state/touched-LDS windows, and otherwise spills the complete
+SIMT state (GPRs, predicates, masks, divergence/mask-stack, PC, workgroup/thread
+metadata) plus touched shared-memory words through a real per-CU 64-byte-line
+spill master into the configured GPU/system-memory window. The CP records the
+in-flight WG cursor (`PREEMPT_STATUS.bit4`) and resumes by re-launching that
+same WG with restore; results are byte-identical to an uninterrupted run across
+repeated preempt/resume and two independently checkpointed contexts, with
+metadata/counters/fault evidence in the disjoint `A2F_*` window
+(`0x1a80..0x1aff`). Default profile-off WG-boundary/DRAW and cycle contracts
+are unchanged; mid-DRAW/graphics checkpointing is still open. Details and the
+spill format are in `docs/cp-abi.md` §9.6.1; evidence is
+`tests/run_preempt_ckpt_sim.py` (`a2f_wg_preempt_rtl`) and the extended CP
+bench (`tests/cp/run_preempt.sh`).
 G7.5's first increment (G7.5a) lands the **user-space half of the
 driver/kernel ABI**: opaque contexts with an allocated ASID/VMID, per-context
 GPU virtual-address maps over UMA BOs, context-private BOs, hardware queues
@@ -2651,9 +2670,9 @@ while the host RefBackend publishes at submission completion. **No kernel
 module, DRM or ioctl layer is included.**
 Missing: per-process page tables/IOMMU on the aperture (G4.4/G4.5), hardware
 ASID/VMID tagging, a kernel shim, the simulator driver `CP_CTX` submit hook,
-instruction/warp-level or mid-DRAW preemption, full CU/RF/shared-memory state
-save/restore, a general measured preemption latency budget beyond the
-workgroup-boundary drain, nested IRQ handling,
+mid-DRAW/graphics preemption, general multi-workgroup checkpoint scheduling
+beyond the opt-in single-CU A2f compute profile, a general measured preemption
+latency budget beyond the workgroup-boundary drain, nested IRQ handling,
 CU/rasterizer/ROP drain on per-context reset, first-fault replay (the G7.6b
 record is diagnostic, not an architectural snapshot), MCU I-cache/MPU/ECC and
 power/clock gating. The RV32I SoC ring publication path is now coherent
@@ -2671,7 +2690,7 @@ coherence); see cp-abi §9.2.
 | G7.4 | Firmware: GSP scheduler, power/clock gating, error handling, firmware update, interrupt handler; MCU I-cache/MPU/ECC. | Firmware + RTL + boot tests. | Firmware boots, handles IRQs, updates safely and gates clocks. **G7.4a done: nested IRQ + functional idle/wake + safe-boot handshake; real clock/power gating, live update and I-cache/MPU/ECC open.** |
 | G7.5 | Driver/kernel ABI for contexts, VM, queues and fences; document it and drive it from gem5 full-system. | ABI doc + driver + gem5 test. | A multi-process submission sequence runs in gem5 and RTL. **G7.5a done in user space/mock; kernel + gem5/RTL sequence still open.** |
 | G7.6 | Reset and fault containment: per-context reset, hang detection, precise fault reporting (PC/lane/address/context). | RTL + fault-injection tests. | A wedged context is reset without resetting the device. |
-| G7.7 | Compute mid-grid preemption/context restore: workgroup-boundary pause, saved next-WG cursor + descriptor, another context runs, bounded drain, loud rejection of unsupported mid-command state. | RTL + CP bench + two-context RTL system test + docs. | A preempted grid resumes at the saved workgroup with word-identical output; drain is measured; unsupported states report instead of corrupting. |
+| G7.7 | Compute mid-grid preemption/context restore: workgroup-boundary pause, saved next-WG cursor + descriptor, another context runs, bounded drain, loud rejection of unsupported mid-command state; opt-in A2f bounded mid-workgroup full-SIMT checkpoint/restore. | RTL + CP bench + two-context/repeated RTL system test + docs. | A preempted grid resumes at the saved workgroup with word-identical output; drain is measured; unsupported states report instead of corrupting; A2f mid-WG dump/restore and rejection matrix pass while defaults stay cycle-identical. |
 
 **Slice status (verified).** G7.1 is **partial**: four independent hardware
 rings retire at command boundaries, each with its own doorbell, head, fence,

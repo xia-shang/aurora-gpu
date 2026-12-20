@@ -72,6 +72,10 @@ class DrawRequest(c: AuroraConfig) extends Bundle {
   val startPhase = UInt(2.W)
   val startLaunchCount = UInt(32.W)
   val startFragCount = UInt(32.W)
+  /** A2f: the resumed workgroup is the in-flight workgroup whose full SIMT
+    * state was spilled to the context's checkpoint window; the first launch
+    * after resume carries `KernelLaunch.checkpointRestore`. */
+  val startCkpt = Bool()
 }
 
 /** Engine cursor saved at a workgroup boundary (G7.7). */
@@ -202,6 +206,9 @@ class DrawEngine(c: AuroraConfig) extends Module {
   val faultAddrReg = RegInit(0.U(64.W))
   val faultAccessReg = RegInit(0.U(2.W))
   val doneReg = RegInit(false.B)
+  // A2f: set for the first launch of a resume that restores a mid-WG
+  // checkpoint, cleared once the launch is accepted.
+  val ckptRestoreLaunch = RegInit(false.B)
 
   io.busy := state =/= sIdle
   io.done := doneReg
@@ -245,6 +252,7 @@ class DrawEngine(c: AuroraConfig) extends Module {
   io.launch.bits.blockY := Mux(phase === pFs, 1.U(10.W), reqReg.blockY)
   io.launch.bits.blockZ := Mux(phase === pFs, 1.U(10.W), reqReg.blockZ)
   io.launch.bits.entryPc := Mux(phase === pFs, reqReg.fsEntryPc, reqReg.entryPc)
+  io.launch.bits.checkpointRestore := ckptRestoreLaunch && phase === pDispatch
 
   io.wgDone.ready := state === sWait
 
@@ -314,10 +322,12 @@ class DrawEngine(c: AuroraConfig) extends Module {
           Mux(io.req.bits.kind === DrawKind.Draw, pVs, pDispatch))
         launchCount := Mux(resuming, io.req.bits.startLaunchCount,
           io.req.bits.wgCount)
+        ckptRestoreLaunch := resuming && io.req.bits.startCkpt
         when(Mux(resuming,
                  io.req.bits.startIdx >= io.req.bits.startLaunchCount,
                  io.req.bits.wgCount === 0.U)) {
           // Degenerate request: nothing left to launch.
+          ckptRestoreLaunch := false.B
           doneReg := true.B
         }.otherwise {
           state := sLaunch
@@ -328,6 +338,7 @@ class DrawEngine(c: AuroraConfig) extends Module {
     is(sLaunch) {
       when(io.launch.fire) {
         launchIdx := launchIdx + 1.U
+        ckptRestoreLaunch := false.B
         state := sWait
       }
     }
@@ -459,5 +470,6 @@ class DrawEngine(c: AuroraConfig) extends Module {
     faultAddrReg := 0.U
     faultAccessReg := 0.U
     launchIdx := 0.U
+    ckptRestoreLaunch := false.B
   }
 }

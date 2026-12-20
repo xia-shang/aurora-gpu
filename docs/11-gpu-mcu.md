@@ -95,7 +95,11 @@ general host/page-table translated DMA channel. It is defined in
 [`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware)
 and [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) A2; its
 full-system evidence is V1/V2 in
-[`14-verification-plan.md`](14-verification-plan.md).
+[`14-verification-plan.md`](14-verification-plan.md). The separate **A2f**
+mid-workgroup compute checkpoint/restore profile is a host CP/CU feature (not
+an MCU firmware change): it adds the `A2F_*` host window (`0x1a80..0x1aff`)
+and leaves the MCU-owned CP shadow's checkpoint fields disabled. See
+[`cp-abi.md`](cp-abi.md) §9.6.1 and `tests/run_preempt_ckpt_sim.py`.
 
 Aurora has a GPU-internal RISC-V **firmware / front-end processor** (the
 "GPU MCU") that runs GPU firmware, owns the GPU context and scheduler state,
@@ -1531,7 +1535,10 @@ without touching another context.
   independent heads/fences, no overlapping execution claim). The A2b quantum
   preempts compute DISPATCH at workgroup boundaries (G7.7 save/restore) and
   falls back to command-boundary completion for DRAW/unsupported commands;
-  there is no mid-workgroup or mid-DRAW preemption, and paused queues consume
+  the MCU path has no default mid-workgroup or mid-DRAW preemption (the
+  separate host-owned opt-in A2f profile adds bounded mid-workgroup compute
+  checkpoint/restore on the CP/CU path; see `cp-abi.md` §9.6.1), and paused
+  queues consume
   the four CP contexts (at most four suspended queues). Still missing: true
   concurrent graphics+compute execution on separate physical engines,
   hardware completion queues, indirect command buffers inside packets, a
@@ -1632,6 +1639,7 @@ without touching another context.
 | `tests/run_copy_fw_sim.py` | A5c directed simulator-script test for firmware-built type-3 COPY/FILL packets/descriptors/lists executing through the full CP/engine path |
 | `tests/run_a2d_qpersist_sim.py` | A2d directed simulator-script test for persisted queue descriptors across MCU reset/reload, device-memory completion records, invalid completion-ring faults, explicit firmware/host persist wipe and legacy path regression |
 | `tests/run_a2e_hwcq_sim.py` | A2e directed simulator-script test for the host HWCQ window validation/IRQ evidence, hardware DMA-written 32/64-byte records, wipe/reconfig/abort and warm-reset cleanup |
+| `tests/run_preempt_ckpt_sim.py` | A2f full-RTL mid-workgroup compute checkpoint/restore test (spill dump/state/LDS evidence, repeated multi-context resume, rejection matrix; CTest `a2f_wg_preempt_rtl`) |
 | `tests/iommu/` | standalone device-IOMMU Verilator TB + differential runner |
 | `tests/test_iommu_model.py` | independent Python model of the PASID table and translation |
 | `thirdparty/aurora-gem5/` | functional MCU model + `mcu-mailbox` smoke test |
@@ -1657,6 +1665,7 @@ with the serial, memory-capped build flow:
 | A2c directed script RTL (`tests/run_a2c_fw_sim.py` / CTest `a2c_fw_rtl`) | **PASS**: 309,001 cycles, firmware-built packets=2/bytes=32, real 4-WG vecadd outputs exact, firmware-built DRAW descriptor/stream renders exact 16x16 colour buffer, SHA-256 update accepted/activated across cold firmware reload (v0x75), explicit rollback (v0x74, floor 0x75), downgrade/corrupt-payload rejected, failed-boot rollback (code 4/slot 1/source 1), recovery v0x76 active, independent Python `hashlib` digest |
 | A5c firmware COPY/FILL packet-producer script RTL (`tests/run_copy_fw_sim.py` / CTest `copy_fw_rtl`) | **PASS** (A5c firmware 14,651 B, SHA-256 `85d770808303ff6dee784591eff7df60198caf4a46908e241271452b0bb3255f`): **78,510 cycles**, `jobs=3 packets=6 copy_cmds=3 list_entries=2`; job 0 builds COPY packet+descriptor and executes an overlapping unaligned memmove, job 1 builds FILL and executes odd-length unaligned word fill with phase exact, job 2 builds a mode-bit1 2-entry COPY list descriptor/packets and executes both entries; `A2C_PKT_*` jobs=3/built=6/dwords=24/last kind 3/qid 2, CP packet counters 6 packets / 18 payload dwords / 0 faults, `COPY_CMDS=3`, `COPY_BYTES_COPIED=0xBB`, `COPY_BYTES_FILLED=0x45`, list count/head/tail/bytes 2/2/2/0x7A state 3, word-exact descriptor/ring dumps. The full 202-stage `mcu_fw_rtl` and long A2c/A2d/A2e directed rows were not rerun in the A5c slice; existing A2c/A2d/A2e stages/defaults were preserved in firmware. |
 | A2d directed script RTL (`tests/run_a2d_qpersist_sim.py` / CTest `a2d_qpersist_rtl`) | **PASS**: 259,629 cycles (850.01 s direct on the A2e firmware build; prior build 260,205); `PASS a2d_qpersist: cycles=259629 records=6+1 restored=5 wipe_count=2 inflight_fault=0x30002`; kernel-ring CQ config (`KCMD_CMD`/head 0x10, last QID/op 0x8ff), invalid CQ address/size (`CQ_FAULTS` 1/2, codes 1/2), exact device-memory 32-byte records for compute DISPATCH completion, DONE reset, graphics DRAW completion, bad-ring fault, 128-WG workgroup-boundary preemption and resumed completion (6 records, tail `0xc0`), 64-byte-stride rearmed packet DISPATCH completion with zero padding, persisted READY/DONE/FAULT/VM-root descriptors restored across warm reset (`valid=0x3e`, `restored=5`, QSTATE `0x126550`), firmware/host W1P wipes (`wipe_count=2`, no restore after reset), cold-reload in-flight RUNNING queue faulted (`last_fault=0x30002`, aux `0x60`), and legacy mailbox/kernel-ring/A2b/A2c paths |
+| A2f mid-workgroup checkpoint/restore RTL (`tests/run_preempt_ckpt_sim.py` / CTest `a2f_wg_preempt_rtl`) | **PASS**: supported `checkpoints=3 restores=3 cycles=23055`, spill windows `0x10000`/`0x20000` with header/state/LDS dump evidence and byte-identical outputs; repeated/multi-context/reset/fault/random seeds and atomic/barrier/texture/gradient/budget rejection matrix pass; CP bench extended PASS 1,307 cycles; details docs/06 §9 |
 | A2e directed script RTL (`tests/run_a2e_hwcq_sim.py` / CTest `a2e_hwcq_rtl`) | **PASS**: 207,187 cycles (677.52 s direct); `PASS a2e_hwcq: cycles=207187 records=6+1+1+1 writes=89 faults=5 aborts=1`; config faults 5 (base alignment/high/range code 1, size code 2, entry code 3) with status `0xA8`, code/source/field/addr/data, IRQ status `2` + masked line/MCU bit5, W1C keeps latch; 32-byte records 0..5 for compute completion/reset/fault/preempt/resumed completion/graphics completion (bit-exact device memory, tail `0xC0`, count/seq 6, writes 48, completion IRQ `0x1`/status `0xB3`/MCU bit5, clear→`0x13`), wipe restart (`tail 0x20`, writes 56), 64-byte reconfig record with zero padding (`STATUS=0x03`, writes 72, bit-exact), busy-wipe abort (`ABORTS=1`, no ring-state commit) then clean 64-byte restart record (`COMMITS=9`, writes 89), warm MCU reset clears every HWCQ config/state/fault/IRQ register, legacy mailbox ping passes |
 | A1c engine RTL (`tests/run_a1c_engine_sim.py` / CTest `a1c_engines_rtl`) | **PASS** 50.35 s: real triangle DRAW + vecadd on dedicated graphics/compute engines in both submission orders, cross-engine `WAIT_OTHER`, preempt/reset isolation, wrong-engine `0x55`/reserved `0x56`, legacy shared ring; `both_pending=13251`, `switches=10`, `gfx_retired=6`, `cmp_retired=6` |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |

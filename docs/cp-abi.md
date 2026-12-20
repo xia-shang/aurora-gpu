@@ -33,6 +33,23 @@ descriptor are saved, another context runs, and the grid resumes with the same
 workgroup sequence. It is deliberately not register-file- or
 mid-instruction preemption, and graphics DRAW remains command-boundary.
 
+**A2f bounded mid-workgroup checkpoint/restore (opt-in profile).** The
+per-context `CP_CTX_PREEMPT` request can, when the A2f profile is enabled for
+that context, stop a `DISPATCH` inside its in-flight workgroup: the CU
+quiesces at a safe instruction boundary, drains outstanding memory, rejects
+unsupported states loudly, or spills the full SIMT architectural state plus
+the touched shared-memory words through a real 64-byte-line memory master into
+the context's configured GPU/system-memory window. The CP latches whether the
+saved cursor is the in-flight workgroup (`CP_CTX_PREEMPT_STATUS.bit4`) and
+re-launches that same workgroup on resume with `checkpointRestore`; the CU
+restores GPRs, predicates, masks/divergence/PC, workgroup/thread metadata and
+active LDS before execution continues. The reset default profile is off, so
+the G7.7 WG-boundary path, graphics DRAW command-boundary fallback and every
+default cycle contract are unchanged. The disjoint `A2F_*` host window
+(`0x1a80..0x1aff`) holds per-context spill base/size, checkpoint/restore
+counters, precise metadata and rejection/fault evidence; details and the
+memory side-effect contract are in §9.6.
+
 **A1a command-processor virtual memory.** The per-context page-table record
 now also drives a CP-side Sv39 translation unit (`CpVMU`, §1.2.1 and §9.7).
 When a context has `ptEnable=1`, ring header fetches, descriptor reads and
@@ -295,6 +312,9 @@ instantiated once per context and has no cross-context side effect.
 | `rings[i].irqClear` | in | 1 | Clear context `i`'s sticky `irqStatus` (one-cycle pulse or level) |
 | `rings[i].packetMode` | in | 1 | A1b framing mode: 0 = legacy 16-byte command ring (reset default), 1 = packet stream (§2.1) |
 | `rings[i].engine` | in | 2 | A1c queue-engine class: 0 shared/legacy (reset default), 1 dedicated graphics, 2 dedicated compute; 3 reserved and faults `0x56` |
+| `rings[i].ckptEnable` | in | 1 | A2f opt-in mid-WG checkpoint profile for context `i` (default 0: G7.7 workgroup-boundary path unchanged) |
+| `rings[i].ckptSpillBase` | in | `addrBits` (40) | A2f spill window base; 64-byte aligned, checked by the CU configuration validator |
+| `rings[i].ckptSpillSize` | in | 32 | A2f spill window budget in bytes; must hold the fixed state region plus padded touched-LDS bytes |
 | `ringStatus[i].head` | out | 32 | Consumer byte offset written back for context `i`; free-running |
 | `ringStatus[i].fenceAck` | out | 64 | Monotonic completed-fence sequence for context `i` |
 | `ringStatus[i].irqStatus` | out | 4 | Sticky IRQ status for context `i`, see §7 |
@@ -1449,7 +1469,7 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 | `0x1420` | `CP_CTX_FAULT_INFO` | RO | valid/context/lane/warp/access (§7.2); bits `[24:17]` detailed CP-VM code |
 | `0x14f8` | `CP_CTX_WG_PROGRESS` | RO | next workgroup index while a DISPATCH runs, saved cursor while paused (G7.7) |
 | `0x14fc` | `CP_CTX_SAVED_WG` | RO | saved next-workgroup cursor; valid when `CP_CTX_PREEMPT_STATUS.bit0` |
-| `0x1500` | `CP_CTX_PREEMPT_STATUS` | RO | bit0 paused at a WG boundary, bit1 resumed, bit2 deferred, bit3 unsupported mid-command (G7.7) |
+| `0x1500` | `CP_CTX_PREEMPT_STATUS` | RO | bit0 paused at a WG boundary (or mid-WG checkpoint), bit1 resumed, bit2 deferred, bit3 unsupported mid-command (G7.7), bit4 A2f mid-WG checkpointed cursor |
 | `0x1504` | `CP_CTX_PREEMPT_CYCLES` | RO | last request-to-pause drain in CP cycles (or to the command boundary) |
 | `0x1508` | `CP_CTX_RESUME` | W1P | write bit0=1 to clear the selected context's preempt request and resume its saved cursor |
 
@@ -1509,7 +1529,10 @@ and before the G7.4 MCU extension (`0x1520`).
   **not** cancelled; drain it separately. The host should disable the context
   or set `tail = 0` first if the reset ring should not replay.
 - `preempt(i)` is a preemption request. For a **DISPATCH** it now stops at the
-  next workgroup boundary (§9.6) and saves the cursor; for `DRAW` and every
+  next workgroup boundary (§9.6) and saves the cursor; with the opt-in A2f
+  profile it instead checkpoints the in-flight workgroup at a safe instruction
+  boundary (or rejects the unsupported state and falls back to the workgroup
+  boundary); for `DRAW` and every
   other command it remains command-boundary: the current command finishes, the
   context is skipped while `preempt` is set, and clearing it resumes at the
   saved head. `CP_CTX_RESUME` is an explicit equivalent of clearing the bit.
@@ -1566,6 +1589,73 @@ fault records, the selected page-table record, the dispatch descriptor
 (`codeAddr`, `constAddr`, `entryPc`, `GRID`/`BLOCK` dimensions) and the
 next-workgroup index. CU state is not saved because the CP waits for `WgDone`,
 which is emitted only after the workgroup's CU state has drained.
+
+#### 9.6.1 A2f bounded mid-workgroup checkpoint/restore (opt-in)
+
+The A2f profile is configured per context through the disjoint host window
+`A2F_*` at `0x1a80..0x1aff`; `A2F_CTL.bit0` is the global profile enable and
+`A2F_CTX_CTL.bit0` enables the selected context (`A2F_CTX_SEL`). Each enabled
+context supplies `A2F_SPILL_BASE_LO/HI` and `A2F_SPILL_SIZE`; the CU receives
+the active context's config from the top together with `CP_CTX_PREEMPT`.
+The A2F window also exposes status, last checkpoint/restore metadata, sequence,
+cycle/byte counters, rejection/fault code/context and per-context state
+readback. All of it is host-observable evidence; no host backdoor writes or
+reads the CU state directly.
+
+**Quiesce and side-effect contract.** On an accepted request the CU stops
+issuing new instructions and waits at a safe instruction boundary: no
+instruction is in decode/execute/path-walk state, no LSU slot or response is
+outstanding, no texture/fence/multi-cycle unit is active, and no pending
+SHARED/GLOBAL request remains. Existing in-flight instructions run to
+completion, so completed stores are architecturally committed and persist
+through the checkpoint; there is no partially executed instruction or partial
+store captured. On rejection the CU simply resumes the unchanged in-flight
+workgroup.
+
+**Spilled format (little-endian, 64-byte lines through the CU `spill` master,
+which joins the top arbiter/L2 path like any other device master).** The
+fixed state region starts with a 16-word header: magic `0x41324631`, version
+`1`, `wgId`, context id, `codeAddr`, `entryPc`, 64-bit `constAddr`,
+grid/block counts and 3-D axes, `smemWords` (touched LDS high-water words),
+`stateWords` (fixed `3272` raw words including the header for the
+1-CU/2-warp/32-lane build) and flags. The section-aligned header/state region
+continues with per-warp metadata (PC, active/exited masks, mask depth and
+barrier flags), `W*8` predicate masks, `W*16` uniform registers, all
+`W*L*32` GPRs ordered per warp/register with 16 lanes per line, exit codes,
+and the complete mask/reconvergence stack (`msReconv`, `msSaved`, `msWait`,
+`msPendCount`, `msPendMask`, `msPendPc`, 16 pending entries per line), padded
+to a line boundary (raw `3272` words, padded state bytes `13,120` on the
+default 1-CU/2-warp/32-lane build).
+The shared-memory section follows at `align64(state)` and contains the touched
+LDS words only (high-water bounded, final line strobed). Spill
+budget validation is loud: an unaligned/zero/out-of-range/overflowing window
+rejects code `8`, a too-small state/warp budget rejects code `6`, and a
+window that fits the state but not the touched LDS rejects code `7`.
+
+**Unsupported states.** Active/in-flight global/shared atomics reject code `1`;
+active barriers or fences reject code `2`; active texture operations reject
+code `3`; texture-gradient/derivative operations reject code `4`; and active
+multi-cycle fragment-unit state rejects code `5`; quiesce timeout rejects code
+`9`. A reject pulses `ckptDone` with `ckptAccept=0` and the code, leaves the
+CU running unchanged, and increments `A2F_REJECTS`/latches `A2F_FAULT`; the CP
+marks the request rejected for that assertion and falls back to the normal
+workgroup-boundary pause (so the host still sees a bounded pause and can
+resume). `reset(i)`, `clearFault(i)` or a new preempt request clears the
+one-shot rejection latch.
+
+**Resume and restore.** After an accepted checkpoint the CU stays halted with
+`CP_CTX_SAVED_WG = in-flight wgId`, `CP_CTX_PREEMPT_STATUS.bit0|bit4` set and
+the CP head still at the `DISPATCH`. Clearing `preempt`/writing
+`CP_CTX_RESUME` re-launches that same workgroup with `checkpointRestore=1`.
+The CU reads the header/state lines and touched LDS back, validates
+magic/version/context/wg/code/entry-PC/state-word/smem-word/budget fields
+(bad header faults `0x5e` with
+`A2F_FAULT` evidence and the normal per-context fault path), restores every
+architectural field before the first fetch, and then runs to `WgDone`; later
+workgroups continue normally. `A2F_RESTORES`/`A2F_BYTES_RESTORED` and
+last-restore wg/PC evidence are updated on completion. A reset clears
+per-context checkpoint-valid state; spill memory contents remain ordinary GPU
+memory until overwritten.
 
 ### 9.7 CP-side page-table translation, TLB policy and evidence (A1a)
 
@@ -2102,6 +2192,20 @@ uninterrupted run and to the AISA reference emulator. It reads the saved
 cursor, drain and resume evidence through the host window. It is registered as
 the `preempt_rtl` CTest when the Vulkan build is configured with
 `AURORA_SIM`, and as `preempt-rtl` in `tests/run_all_sim.sh`.
+
+`tests/run_preempt_ckpt_sim.py` is the full-RTL A2f test: it assembles
+`tests/programs/preempt_ckpt.s` and `preempt_ckpt_neg.s`, preempts a two-warp
+`DISPATCH` inside its in-flight workgroup while an open BSSY/BSYNC region and
+shared-memory writes are live, checkpoints two contexts into disjoint spill
+windows, checks the spilled header/state/LDS dump and the completed-store
+markers at checkpoint, resumes repeated times, and requires all outputs to be
+byte-identical to the uninterrupted run and the AISA emulator. It also runs the
+rejection matrix (state/warp budget `6`, LDS budget `7`, config `8`, active
+barrier `2`, active atomic `1`) with boundary fallback or clean release
+recovery. `tests/cp/run_preempt.sh` extends the CP bench with the mid-WG
+checkpoint handshake, `checkpointRestore` launch, and rejected-request
+fallback checks. The full RTL row is registered as `a2f_wg_preempt_rtl`
+(skips 77 without a simulator).
 
 The bench covers NOP, DISPATCH (3 workgroups), FENCE (twice, including the
 DRAW fence with the host sequence), DRAW (2 VS workgroups, raster with

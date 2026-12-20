@@ -19,11 +19,14 @@ shadows, A5b hardware COPY/FILL, G2.9 64-bit shared-memory lowering + bounded
 atomics, G4.2f L2 ECC scrub-on-read + bounded cache-policy hints, A5c
 COPY/FILL byte-granular memmove/scatter-gather/firmware producer, G2.9b
 all-selector 64-bit global/shared atomics, G6.6p 3D/volume/shadow-compare
-anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives and
-A4a/A1e graphics MMU translation. Batch-4 combined evidence is in
-[`06-verification.md`](06-verification.md) §9: 145 CTest entries / 86 skipped
-without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` 57
-rows (55 passed + 2 skipped), Python 583 tests / 5 skipped; default contracts
+anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives,
+A4a/A1e graphics MMU translation and A2f bounded mid-workgroup compute
+checkpoint/restore (opt-in profile). Combined batch-4 + A2f evidence is in
+[`06-verification.md`](06-verification.md) §9: 146 CTest entries / 87
+`SKIP_RETURN_CODE` properties with `AURORA_SIM` configured (145 / 86 without
+it), host CTest `-E 'sim|rtl'` 57 rows (55 passed + 2 skipped at batch 4;
+host behavior unchanged and A2f host-register coverage is in the Python
+suite), Python 583 tests / 5 skipped; default contracts
 unchanged (vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 cycles; G3
 `g3_dual_mem` 297 grid cycles / `max_pending=2`; L1D 410; L1I 306; L2 1,064).
 Merged on master:
@@ -59,7 +62,10 @@ Merged on master:
   masked IRQ; A5b/A5c bounded synchronous COPY/FILL with byte-granular
   memmove, strict no-overlap, 1..16-entry scatter-gather lists, per-entry
   CP-VM translation, firmware packet-producer jobs and `COPY_*` evidence;
-  opt-in shared GPU MMU/TLB/PWC hierarchy; L1D/L1I v2 32 KiB 2-way caches +
+  opt-in shared GPU MMU/TLB/PWC hierarchy; opt-in A2f mid-workgroup compute
+  checkpoint/restore (GPR/predicate/mask/divergence/PC + touched LDS spill via
+  a real CU memory master, repeated/multi-context resume, loud rejection
+  matrix, default WG-boundary path unchanged); L1D/L1I v2 32 KiB 2-way caches +
   MSHRs; L2 1/2/4/8/16 hashed slices, banked storage, pipelined fabric, QoS,
   ECC scrub-on-read + bounded global cache-policy hints; UMA/DRAM SoC path;
   opt-in 2-CU wide cluster and queued gem5 timing v3 (calibration predates
@@ -68,8 +74,9 @@ Merged on master:
 Still open: real CTS/dEQP subset, true per-SIMD32 datapaths/scalar SGPR/RF
 banking/export/wave64, 4 TMUs/SM and shared L0/L1T cache, true
 graphics/compute overlap on separate physical pipelines, async multi-queue
-DMA/copy and scanout translation, RF/shared-memory save/restore and
-mid-WG/mid-DRAW preemption, ATS/two-stage/remote shootdown and MCU IOMMU
+DMA/copy and scanout translation, mid-DRAW/graphics state save/restore and a
+general multi-workgroup checkpoint scheduler beyond the opt-in single-CU A2f
+profile, ATS/two-stage/remote shootdown and MCU IOMMU
 unification, hardware geometry/tessellation, anisotropy beyond the bounded
 ellipse and 3D GLSL shadow surface, 128 B L2 lines/sector-fill MSHRs/per-request
 policy sideband/full memory controller, 8/16-bit/FP64/R32..R63, 16-byte/128-bit
@@ -237,7 +244,8 @@ Safe parallel bundles:
   rotated-ellipse/3D contract (no GLSL `sampler3DShadow`; SPIR-V/raw/TMU
   covered),
   per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives,
-  true graphics/compute overlap, RF/mid-DRAW preemption, raster/ROP/DMA MMU
+  true graphics/compute overlap, mid-DRAW preemption (A2f covers bounded
+  mid-workgroup compute checkpoint/restore), raster/ROP/DMA MMU
   translation/two-stage/ATS, wider L2/memory-controller features and a real CTS
   subset run.
 - Vulkan ICD: graphics + general-compute subset with dynamic
@@ -308,7 +316,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M16 | Instancing, multiple vertex bindings, integer formats, dynamic state | Instancing/divisors 1..32 with `gl_InstanceIndex`, indexed/instanced/indirect draws, point/line/wide lines and vertex-format subset landed; multiple vertex bindings, broader integer/vertex formats and full dynamic state remain partial/open | `instancing_rtl`, `indirect_rtl`, `wide_lines_rtl`, `primitives_rtl`; negative matrix |
 | M17 | Indirect draw/dispatch, multi-draw indirect, instancing | Core `vkCmdDrawIndirect`/`vkCmdDrawIndexedIndirect`/`vkCmdDispatchIndirect` + bounded `VK_KHR_draw_indirect_count` landed (maxDrawIndirectCount=64; instanceCount/firstInstance with divisor 1..32 and gl_InstanceIndex, backend cap 64 instances); multi-draw indirect and full CTS coverage remain open | `indirect_host`/`indirect_compute_host` direct-vs-indirect differential, negative matrix, `indirect_rtl` and `instancing_rtl` RefBackend/RTL byte-exact |
 | M18 | Correct format/limit feature queries | Partial; core features false | Format-property matrix test |
-| M19 | Multi-process contexts/ASID/VMID, preemption, reset | Per-context CP Sv39 VM, shared opt-in GPU MMU/TLB/PWC hierarchy, engine classes, firmware scheduler/time-slice/doorbell, packet producer/verified boot-rollback model, queue persistence/completion records, worker-group-boundary compute preempt/restore and command-boundary graphics fallback landed; true graphics/compute overlap, RF/shared-memory save/restore, mid-WG/mid-DRAW preemption, live update/NVM and hardware DMA completion ring remain open | CP/MMU/firmware directed and RTL rows, `a1c_engines_rtl`, `shared_mmu_rtl`, `a2d_qpersist_rtl`, preemption/reset negative matrix |
+| M19 | Multi-process contexts/ASID/VMID, preemption, reset | Per-context CP Sv39 VM, shared opt-in GPU MMU/TLB/PWC hierarchy, engine classes, firmware scheduler/time-slice/doorbell, packet producer/verified boot-rollback model, queue persistence/completion records, workgroup-boundary compute preempt/restore, command-boundary graphics fallback and opt-in A2f bounded mid-workgroup compute checkpoint/restore (full SIMT architectural state + touched LDS via a real spill memory master, multi-context repeated resume, loud rejection/fault evidence) landed; true graphics/compute overlap, mid-DRAW/graphics save/restore, live update/NVM and hardware DMA completion ring remain open | CP/MMU/firmware directed and RTL rows, `a1c_engines_rtl`, `shared_mmu_rtl`, `a2d_qpersist_rtl`, `a2f_wg_preempt_rtl`, preemption/reset negative matrix |
 | M20 | Graphics/ROP/TMU calibrated timing and counters | Functional counters and queued gem5 timing v3 fit on recorded earlier tables; newest graphics/L2 features have counter/bench evidence only and no full cycle-level cache/event hierarchy recalibration | V3 report per RTL revision |
 
 ## 10. Parallel conflict rules

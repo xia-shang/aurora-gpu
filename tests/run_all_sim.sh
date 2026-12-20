@@ -276,6 +276,7 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "cp-packet" "fast" tests/cp/run_pkt.sh
   run_step "cp-copy" "fast" tests/cp/run_copy.sh
   run_step "preempt-rtl" "fast" python3 tests/run_preempt_sim.py --sim "$SIM"
+  run_step "preempt-ckpt-rtl" "fast" python3 tests/run_preempt_ckpt_sim.py --sim "$SIM"
   run_step "cpvm-rtl" "fast" python3 tests/run_cpvm_sim.py --sim "$SIM"
   run_step "packet-rtl" "fast" python3 tests/run_packet_sim.py --sim "$SIM"
   run_step "copy-rtl" "fast" python3 tests/run_copy_sim.py --sim "$SIM"
