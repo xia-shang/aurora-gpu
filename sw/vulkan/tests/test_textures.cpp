@@ -2992,10 +2992,12 @@ bool test_astc(Ctx& ctx, const char* out_path) {
         destroy_image(ctx, &cim);
     }
 
-    // Build an 8x8 4x4-block ASTC image from directed blocks.
+    // Build an 8x8 4x4-block ASTC image from directed blocks (G6.6r.3:
+    // includes a four-partition class/M block so the RTL draw path samples
+    // all four partitions; dual-plane remains covered by copy/model tests).
     std::vector<uint8_t> blocks;
     for (const char* bn : {"cem8_mixed_4x4", "cem8_zero_4x4",
-                           "cem12_dualplane_4x4", "two_part_sel0_4x4"}) {
+                           "four_part_class_4x4", "two_part_sel0_4x4"}) {
         const AstcTestBlock* tb = find_astc_block(bn);
         std::vector<uint8_t> blk = tb ? astc_hex(tb->hex) : std::vector<uint8_t>(16, 0);
         blocks.insert(blocks.end(), blk.begin(), blk.end());
@@ -3260,10 +3262,36 @@ bool test_astc(Ctx& ctx, const char* out_path) {
             "ASTC HDR CEM15 alpha offset-binary model bytes");
         chk(16, blk_of("hdr_void_4x4"), 0, 0, true, 255, 128, 64, 0,
             "ASTC HDR void-extent model bytes");
+        // G6.6r.3: generic four-partition decode (shared and class/M CEM).
+        chk(16, blk_of("four_part_shared_4x4"), 0, 0, false, 20, 20, 20, 255,
+            "ASTC 4-partition shared CEM model bytes");
+        chk(16, blk_of("four_part_shared_4x4"), 0, 1, false, 201, 201, 201,
+            255, "ASTC 4-partition shared CEM partition 2 bytes");
+        chk(16, blk_of("four_part_shared_4x4"), 1, 1, false, 241, 241, 241,
+            255, "ASTC 4-partition shared CEM partition 3 bytes");
+        chk(16, blk_of("four_part_class_4x4"), 0, 1, false, 85, 85, 85, 170,
+            "ASTC 4-partition class/M CEM model bytes");
+        chk(16, blk_of("four_part_class_4x4"), 1, 1, false, 230, 230, 230,
+            247, "ASTC 4-partition class/M CEM base+offset bytes");
+        chk(16, blk_of("hdr_four_part_4x4"), 1, 1, true, 255, 255, 255, 255,
+            "ASTC 4-partition HDR profile model bytes");
+        chk(16, blk_of("hdr_four_part_4x4"), 2, 1, true, 46, 46, 46, 255,
+            "ASTC 4-partition HDR profile luminance bytes");
+        for (const char* bn : {"neg_four_part_dual", "neg_four_part_endpoints",
+                               "neg_4part"}) {
+            const std::vector<uint8_t> nb = blk_of(bn);
+            if (aurora::tex::decode_astc(16, nb.data(), 0, 0, &c) ||
+                aurora::tex::decode_astc(16, nb.data(), 0, 0, &c, true)) {
+                EXPECT(false, "ASTC illegal four-partition block rejected");
+                mok = false;
+            }
+        }
         EXPECT(mok, "ASTC 3-partition/non-standard/HDR model matrix exact");
-        if (mok)
+        if (mok) {
             std::printf("ok   ASTC 3-partition/non-standard/HDR model bytes "
                         "exact\n");
+            std::printf("ok   ASTC 4-partition model bytes exact\n");
+        }
         ok = ok && mok;
     }
 

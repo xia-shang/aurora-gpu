@@ -34,6 +34,7 @@ MARKERS = (
     "ASTC HDR block-mode model matrix",
     "ASTC HDR block faults at submit loudly",
     "ASTC 3-partition/non-standard/HDR model bytes exact",
+    "ASTC 4-partition model bytes exact",
     "ASTC partial copy: block upload + padded/partial readbacks exact",
     "ASTC partial copy: edge block extent 2x4 exact",
     "ASTC partial copy: image-to-image (4,0)->(0,4) exact",

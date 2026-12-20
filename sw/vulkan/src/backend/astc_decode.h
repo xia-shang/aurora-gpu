@@ -10,16 +10,17 @@
 //     block row/column);
 //   * 2D LDR void-extent blocks;
 //   * all valid 2D block modes whose weight grid fits the footprint, all
-//     weight ranges, 24..96-bit weight stream bound, 1/2/3 partitions,
-//     dual-plane weights;
+//     weight ranges, 24..96-bit weight stream bound, 1/2/3/4 partitions,
+//     dual-plane weights (rejected with 4 partitions);
 //   * LDR endpoint modes 0, 1, 4, 5, 6, 8, 9, 10, 12, 13;
 //   * opt-in bounded HDR profile (hdr_profile=true): HDR endpoint modes
 //     2, 3, 7, 11, 14, 15 and HDR void-extent blocks, exact integer LNS
 //     interpolation to FP16 and exact saturating FP16->UNORM8 output (not
 //     an RGBA16F/HDR float surface).
-// By default HDR endpoint modes, HDR void-extent, 4 partitions, reserved
-// footprints and illegal block encodings return false so callers fault/
-// reject deterministically.
+// By default HDR endpoint modes, HDR void-extent, dual-plane 4-partition
+// blocks, blocks requiring more than 18 endpoint values, reserved footprints
+// and illegal block encodings return false so callers fault/reject
+// deterministically.
 #pragma once
 
 #include <cstdint>
@@ -1012,21 +1013,21 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
 
     const uint32_t part_m1 = bb.get(11, 2);
     const uint32_t part_count = part_m1 + 1u;
-    if (part_count > 3u) return false;
+    // The public specification forbids dual-plane 4-partition blocks.
+    if (part_count == 4u && bm.dual) return false;
     const uint32_t partition_index = bb.get(13, 10);
     uint32_t extra_cem_bits = 0;
-    uint32_t cem0 = 0, cem1 = 0, cem2 = 0, config_bottom = 17;
-    uint32_t n0 = 0, n1 = 0, n2 = 0, total_vals = 0;
+    uint32_t cems[4] = {0, 0, 0, 0};
+    uint32_t config_bottom = 17;
     if (part_count == 1u) {
-        cem0 = cem1 = cem2 = bb.get(13, 4);
+        cems[0] = cems[1] = cems[2] = cems[3] = bb.get(13, 4);
         config_bottom = 17;
-        n0 = astc_ep_vals(cem0);
-        total_vals = n0;
     } else {
         const uint32_t selector = bb.get(23, 2);
         config_bottom = 29;
         if (selector == 0u) {
-            cem0 = cem1 = cem2 = bb.get(25, 4);
+            const uint32_t shared_cem = bb.get(25, 4);
+            for (uint32_t i = 0; i < 4u; ++i) cems[i] = shared_cem;
             extra_cem_bits = 0;
         } else {
             extra_cem_bits = 3u * part_count - 4u;
@@ -1036,28 +1037,25 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
                 bb.get(23, 6) |
                 (bb.get(weight_start - extra_cem_bits, extra_cem_bits) << 6);
             const uint32_t base = selector - 1u;
-            uint32_t cems[3] = {0, 0, 0};
             for (uint32_t i = 0; i < part_count; ++i) {
                 const uint32_t cbit = (high >> (2u + i)) & 1u;
                 const uint32_t m =
                     (high >> (2u + part_count + 2u * i)) & 3u;
                 cems[i] = (((base + cbit) & 3u) << 2) | m;
             }
-            cem0 = cems[0];
-            cem1 = cems[1];
-            cem2 = part_count == 3u ? cems[2] : cems[0];
         }
-        n0 = astc_ep_vals(cem0);
-        n1 = astc_ep_vals(cem1);
-        n2 = part_count == 3u ? astc_ep_vals(cem2) : 0u;
-        total_vals = n0 + n1 + n2;
+    }
+    uint32_t ep_counts[4] = {0, 0, 0, 0};
+    uint32_t total_vals = 0;
+    for (uint32_t i = 0; i < part_count; ++i) {
+        ep_counts[i] = astc_ep_vals(cems[i]);
+        total_vals += ep_counts[i];
     }
     auto cem_ok = [&](uint32_t c) {
         return hdr_profile || astc_ldr_cem(c);
     };
-    if (!cem_ok(cem0) || (part_count >= 2u && !cem_ok(cem1)) ||
-        (part_count == 3u && !cem_ok(cem2)))
-        return false;
+    for (uint32_t i = 0; i < part_count; ++i)
+        if (!cem_ok(cems[i])) return false;
     if (total_vals > 18u) return false;
     const uint32_t reserved_extra =
         extra_cem_bits + (bm.dual ? 2u : 0u);
@@ -1097,20 +1095,10 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
         part = astc_select_partition(partition_index, x, y, 0, part_count,
                                      (bw * bh < 31u) ? 1u : 0u);
     }
-    uint32_t cem_sel, ep_offset, n_sel;
-    if (part == 2u) {
-        cem_sel = cem2;
-        ep_offset = n0 + n1;
-        n_sel = n2;
-    } else if (part == 1u) {
-        cem_sel = cem1;
-        ep_offset = n0;
-        n_sel = n1;
-    } else {
-        cem_sel = cem0;
-        ep_offset = 0;
-        n_sel = n0;
-    }
+    uint32_t cem_sel = cems[part];
+    uint32_t ep_offset = 0;
+    for (uint32_t i = 0; i < part; ++i) ep_offset += ep_counts[i];
+    const uint32_t n_sel = ep_counts[part];
 
     // Weight stream: reversed physical order, tail bits zero.
     AstcBits wstream = bb;

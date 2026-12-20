@@ -38,6 +38,7 @@ static const AstcTestBlock kAstcTestBlocks[] = {
   {"luma8_8x8_grid4_p1", 20, 8, 8, "5322f0b80100de6a6994609253cc0802", false},
   {"neg_hdr_cem2", 16, 4, 4, "5340c890010000000000000000000000", true},
   {"neg_hdr_cem11", 16, 4, 4, "5360030406080a0c0000000000000000", true},
+  // Four partitions are legal (not with dual-plane or >18 endpoint values).
   {"neg_4part", 16, 4, 4, "53780050555555555515000000000000", true},
   {"neg_reserved_mode", 16, 4, 4, "c0010000000000000000000000000000", true},
   {"neg_void_reserved", 16, 4, 4, "fc09000200000800ffff00800001ffff", true},
@@ -96,4 +97,11 @@ static const AstcTestBlock kAstcTestBlocks[] = {
   {"fp_11x9_srgb_cem8_57", 57, 11, 9, "5300cd2950f479900100a86e5433ca19", false},
   {"fp_11x11_cem8_58", 58, 11, 11, "5300cd2950f479900100a86e5433ca19", false},
   {"fp_11x11_srgb_cem8_59", 59, 11, 11, "5300cd2950f479900100a86e5433ca19", false},
+  {"four_part_shared_4x4", 16, 4, 4, "435800404191f1c86efc1f0000000000", false},
+  {"four_part_shared_4x4_srgb", 17, 4, 4, "435800404191f1c86efc1f0000000000", false},
+  {"four_part_class_4x4", 16, 4, 4, "435880385ea65297db1f110000000000", false},
+  {"four_part_shared_6x4", 44, 6, 4, "435800404191f1c86efc1f0000000000", false},
+  {"hdr_four_part_4x4", 16, 4, 4, "43580084e291f1a05af71f0000000000", false},
+  {"neg_four_part_dual", 16, 4, 4, "435c00404191f1c86efc1f0000000000", true},
+  {"neg_four_part_endpoints", 16, 4, 4, "435800504191f1c86efc1f0000000000", true},
 };

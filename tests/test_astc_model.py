@@ -1,4 +1,4 @@
-"""Focused model tests for the bounded ASTC breadth slice (G6.6r.2)."""
+"""Focused model tests for bounded ASTC breadth (G6.6r.2/G6.6r.3)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,11 @@ from aurora_asm import astc
 ROOT = Path(__file__).resolve().parents[1]
 
 THREE_PART = "53b0aa2c051a1e36be9329d0f0b0f1dd"
+FOUR_PART_SHARED = "435800404191f1c86efc1f0000000000"
+FOUR_PART_CLASS = "435880385ea65297db1f110000000000"
+HDR_FOUR_PART = "43580084e291f1a05af71f0000000000"
+NEG_FOUR_PART_DUAL = "435c00404191f1c86efc1f0000000000"
+NEG_FOUR_PART_ENDPOINTS = "435800504191f1c86efc1f0000000000"
 THREE_PART_ALT = "53700050555555555515000000000000"
 CEM8_MIXED = "5300cd2950f479900100a86e5433ca19"
 HDR_BLOCKS = {
@@ -33,10 +38,47 @@ class TestAstcBreadth(unittest.TestCase):
         self.assertEqual(astc.decode(16, bytes.fromhex(THREE_PART_ALT), 0, 0),
                          (51, 153, 51, 255))
 
-    def test_four_partition_still_rejected(self) -> None:
-        blk = bytes.fromhex("53780050555555555515000000000000")
+    def test_four_partition_shared_and_class_cem(self) -> None:
+        shared = bytes.fromhex(FOUR_PART_SHARED)
+        # Four partitions in one 4x4 block: shared CEM0, all-zero weights.
+        self.assertEqual(astc.decode(16, shared, 0, 0), (20, 20, 20, 255))
+        self.assertEqual(astc.decode(17, shared, 0, 0), (20, 20, 20, 255))
+        self.assertEqual(astc.decode(16, shared, 2, 1), (100, 100, 100, 255))
+        self.assertEqual(astc.decode(16, shared, 0, 1), (201, 201, 201, 255))
+        self.assertEqual(astc.decode(16, shared, 1, 1), (241, 241, 241, 255))
+        self.assertEqual(astc.decode(16, shared, 3, 3), (241, 241, 241, 255))
+        # Non-standard 6x4 footprint uses its own footprint/clamping.
+        self.assertEqual(astc.decode(44, shared, 5, 3)[3], 255)
+
+        # Selector 1 per-partition class/M layout: CEM0/1/4/5.
+        cls = bytes.fromhex(FOUR_PART_CLASS)
+        self.assertEqual(astc.decode(16, cls, 0, 0), (17, 17, 17, 255))
+        self.assertEqual(astc.decode(16, cls, 2, 1), (8, 8, 8, 255))
+        self.assertEqual(astc.decode(16, cls, 0, 1), (85, 85, 85, 170))
+        self.assertEqual(astc.decode(16, cls, 1, 1), (230, 230, 230, 247))
+
+    def test_four_partition_hdr_profile(self) -> None:
+        blk = bytes.fromhex(HDR_FOUR_PART)
         with self.assertRaises(astc.AstcError):
             astc.decode(16, blk, 0, 0)
+        self.assertEqual(astc.decode(16, blk, 0, 0, hdr=True),
+                         (0, 0, 0, 255))
+        self.assertEqual(astc.decode(16, blk, 2, 1, hdr=True),
+                         (46, 46, 46, 255))
+        self.assertEqual(astc.decode(16, blk, 0, 1, hdr=True),
+                         (255, 255, 255, 255))
+        self.assertEqual(astc.decode(16, blk, 1, 1, hdr=True),
+                         (255, 255, 255, 255))
+
+    def test_four_partition_illegal_forms_rejected(self) -> None:
+        with self.assertRaises(astc.AstcError):
+            astc.decode(16, bytes.fromhex(NEG_FOUR_PART_DUAL), 0, 0)
+        with self.assertRaises(astc.AstcError):
+            astc.decode(16, bytes.fromhex(NEG_FOUR_PART_ENDPOINTS), 0, 0)
+        # Legacy neg_4part exercises four partitions exceeding 18 endpoints.
+        with self.assertRaises(astc.AstcError):
+            astc.decode(16, bytes.fromhex("53780050555555555515000000000000"),
+                        0, 0)
 
     def test_nonstandard_footprints(self) -> None:
         expected = {

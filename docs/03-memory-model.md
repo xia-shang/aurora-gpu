@@ -1299,8 +1299,9 @@ sRGB; IDs 60..63 remain reserved and fault code 1). The shared exact integer
 decoder (`AstcDecode.scala`, `astc.py`, `astc_decode.h`) adds generic 1/2/3
 partition configuration (shared CEM or per-partition class/M bits with the
 additional CEM bits below the weight stream, `hash52` three-partition selection
-and per-partition endpoint offsets); four-partition blocks remain loudly
-rejected. Descriptor flag bit 31 opts into a bounded ASTC HDR profile on even
+and per-partition endpoint offsets). At the G6.6r.2 slice four-partition blocks
+were still loudly rejected; G6.6r.3 below adds their generic decode. Descriptor
+flag bit 31 opts into a bounded ASTC HDR profile on even
 ASTC footprint descriptors only (rejected on odd formats, non-ASTC formats and
 with flag bit 0): HDR endpoint modes 2, 3, 7, 11, 14 and 15 plus HDR
 void-extent blocks use the specification's exact integer LNS endpoint
@@ -1319,6 +1320,22 @@ non-aligned/misaligned/overlapping/out-of-range copies are rejected loudly, and
 compressed 3D volumes remain rejected. Unsupported hooks: no new host MMIO
 window, no new perf counter (existing TMU/cache counters count these fetches),
 and default smoke/G3/cache cycle contracts are unchanged.
+
+**G6.6r.3 generic four-partition ASTC decode.** The shared exact decoder
+(`AstcDecode.scala`, `astc.py`, `astc_decode.h`) now accepts 1, 2, 3 or 4
+partitions (the 2-bit `Part` field values 0..3) within the specification's
+18-endpoint-integer limit: four-partition shared CEM or per-partition
+class/M CEM with the generic `3*N-4` extra bits below the weight stream
+(8 bits for N=4), the 4-way `hash52` partition selector including the `d`
+term, and per-partition endpoint offsets. It covers the same 14 standard plus
+eight bounded non-standard 2D footprints, UNORM/sRGB variants and opt-in bit31
+HDR profile, with 16-bit endpoint interpolation and the same fixed-point
+filtering path. Four-partition blocks with dual-plane weights, blocks whose
+endpoint modes require more than 18 endpoint integers, reserved footprint IDs
+60..63, HDR blocks without bit31 and illegal/reserved encodings fault/reject
+code 1 loudly. No descriptor format/flag word, host MMIO window, perf counter
+or default cycle contract changes; existing TMU/cache counters count these
+fetches.
 
 ### 3.19 A5d bounded asynchronous COPY/FILL/list DMA engine
 

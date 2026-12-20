@@ -641,7 +641,8 @@ instructions perform nearest/linear lookup in device memory.  On
 RTL TMU (G6.6b/c/d).  The table below is the original G6.6b/c subset; the
 current bounded format/filter/3D/array/cube/ASTC contract is in
 [`docs/05-vulkan.md`](../docs/05-vulkan.md), including G6.6r all-14 ASTC
-footprints and explicit Grad/Lod lowering.  The opt-in G6.6s four-slice
+footprints, G6.6r.2 breadth and G6.6r.3 generic four-partition decode plus
+explicit Grad/Lod lowering.  The opt-in G6.6s four-slice
 texture requester profile (`AURORA_TMU4=1`/`AURORA_TMU_SLICES=4`,
 `TMU_SLICE_*` window) runs four requester context slots per CU over the
 existing sampler/cache without changing the default one-TMU profile or
@@ -1046,8 +1047,9 @@ nanosecond per tick, the nominal 1 GHz model clock), and
 `occlusionQueryPrecise` is advertised.
 
 Deliberately unsupported (returns an error + log): image Bias/Offset/ConstOffset
-operands, ASTC HDR/other non-standard footprints and non-full-level compressed
-copies, nonzero Dref Lod / compare+TXL, 2×/16× MSAA, multisampled sampling/copies, separate
+operands, Vulkan ASTC HDR/SFLOAT formats, unexposed footprint IDs 60..63,
+dual-plane four-partition/over-18-endpoint ASTC blocks and non-full-level
+BC copies, nonzero Dref Lod / compare+TXL, 2×/16× MSAA, multisampled sampling/copies, separate
 image+sampler objects, multiple
 samplers per shader, buffer views, optimal/mutable images, image formats other than
 R8G8B8A8_UNORM/SRGB and D32_SFLOAT, more than four colour attachments or more

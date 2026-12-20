@@ -12,9 +12,9 @@ subset of the public Khronos ASTC specification:
 * 2D LDR void-extent blocks with UNORM16 colour and extent validation;
 * all 2D block modes whose weight grid fits the footprint, using all 12
   weight ranges and the 24..96-bit weight-stream bound;
-* 1, 2 or 3 partitions (4-partition blocks remain loudly rejected),
-  partition selection via hash52, shared CEM or generic per-partition
-  class/M CEM selection;
+* 1, 2, 3 or 4 partitions (dual-plane with 4 partitions and more than 18
+  endpoint integers remain loudly rejected), partition selection via hash52,
+  shared CEM or generic per-partition class/M CEM selection;
 * dual-plane weights with the 2-bit component selector;
 * LDR endpoint modes 0, 1, 4, 5, 6, 8, 9, 10, 12 and 13 (direct and
   base+offset), including blue contraction and exact integer endpoint /
@@ -30,9 +30,10 @@ subset of the public Khronos ASTC specification:
   HDR-profile decode remain valid and produce the same linear bytes.
 
 By default (``hdr=False``) HDR endpoint modes and HDR void-extent blocks,
-3/4-partition blocks, reserved footprints and every illegal block encoding
-raise ``AstcError`` so the RTL, emulator and host backend reject
-deterministically instead of returning garbage.
+dual-plane 4-partition blocks, blocks requiring more than 18 endpoint
+integers, reserved footprints and every illegal block encoding raise
+``AstcError`` so the RTL, emulator and host backend reject deterministically
+instead of returning garbage.
 
 The API consumes a 16-byte block and the texel's block-local coordinates
 ``(x, y)`` in the range ``0..bw-1`` / ``0..bh-1`` and returns RGBA8 encoded
@@ -911,22 +912,21 @@ def decode(fmt: int, block: bytes, x: int, y: int,
 
     part_m1 = (b >> 11) & 3
     part_count = part_m1 + 1
-    if part_count > 3:
-        raise AstcError("more than 3 partitions is outside the subset")
+    # The public specification forbids dual-plane 4-partition blocks.
+    if part_count == 4 and dual:
+        raise AstcError("4 partitions with dual-plane weights are illegal")
 
     partition_index = (b >> 13) & 0x3FF
     extra_cem_bits = 0
+    cems = [0, 0, 0, 0]
     if part_count == 1:
-        cem0 = cem1 = cem2 = (b >> 13) & 0xF
+        cems[0] = cems[1] = cems[2] = cems[3] = (b >> 13) & 0xF
         config_bottom = 17
-        n0 = _endpoint_mode_vals(cem0)
-        n1 = n2 = 0
-        total_vals = n0
     else:
         selector = (b >> 23) & 3
         config_bottom = 29
         if selector == 0:
-            cem0 = cem1 = cem2 = (b >> 25) & 0xF
+            cems = [(b >> 25) & 0xF] * 4
             extra_cem_bits = 0
         else:
             extra_cem_bits = 3 * part_count - 4
@@ -937,22 +937,16 @@ def decode(fmt: int, block: bytes, x: int, y: int,
                 ((1 << extra_cem_bits) - 1)
             et = ((b >> 23) & 0x3F) | (high << 6)
             base = selector - 1
-            cems = []
             for i in range(part_count):
                 cbit = (et >> (2 + i)) & 1
                 m = (et >> (2 + part_count + 2 * i)) & 3
-                cems.append((((base + cbit) & 3) << 2) | m)
-            cem0 = cems[0]
-            cem1 = cems[1]
-            cem2 = cems[2] if part_count == 3 else cems[0]
-        n0 = _endpoint_mode_vals(cem0)
-        n1 = _endpoint_mode_vals(cem1)
-        n2 = _endpoint_mode_vals(cem2) if part_count == 3 else 0
-        total_vals = n0 + n1 + n2
+                cems[i] = (((base + cbit) & 3) << 2) | m
+    ep_counts = [_endpoint_mode_vals(c) if i < part_count else 0
+                 for i, c in enumerate(cems)]
+    total_vals = sum(ep_counts)
     def cem_ok(c: int) -> bool:
         return hdr or c in (0, 1, 4, 5, 6, 8, 9, 10, 12, 13)
-    if not cem_ok(cem0) or (part_count >= 2 and not cem_ok(cem1)) or \
-            (part_count == 3 and not cem_ok(cem2)):
+    if any(not cem_ok(cems[i]) for i in range(part_count)):
         raise AstcError("HDR or reserved endpoint mode is outside this profile")
     if total_vals > 18:
         raise AstcError("too many endpoint values")
@@ -984,18 +978,9 @@ def decode(fmt: int, block: bytes, x: int, y: int,
         part = select_partition(
             partition_index, x, y, 0, part_count,
             1 if bw * bh < 31 else 0)
-    if part == 2:
-        cem_sel = cem2
-        ep_offset = n0 + n1
-        n_sel = n2
-    elif part == 1:
-        cem_sel = cem1
-        ep_offset = n0
-        n_sel = n1
-    else:
-        cem_sel = cem0
-        ep_offset = 0
-        n_sel = n0
+    cem_sel = cems[part]
+    ep_offset = sum(ep_counts[:part])
+    n_sel = ep_counts[part]
 
     # Weight stream: physical bits [128-weight_bits..127], reversed so stream
     # bit k is physical bit 127-k.  Unused tail bits are zero.
