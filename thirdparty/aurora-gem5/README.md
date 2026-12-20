@@ -48,6 +48,9 @@ thirdparty/
     tests/timing_baseline_v4.json # v4 breadth recorded RTL evidence + fit
     tests/timing_v4.py            # v4 offline analytical/queued breadth model
     tests/fit_timing_v4.py        # v4 deterministic parameter refit check
+    tests/timing_baseline_v5.json # v5 structural event hierarchy evidence + fit
+    tests/timing_v5.py            # v5 offline discrete-event hierarchy model
+    tests/fit_timing_v5.py        # v5 deterministic grid refit check
     tests/programs/*.s            # instruction-level gate vectors
 ```
 
@@ -272,6 +275,42 @@ and [`docs/06-verification.md` §9](../../docs/06-verification.md).  It is not
 wired into gem5's event queue and does not claim a full cache/coherence/DRAM
 event model; global 64-bit atomic directed/random totals and COPY CP/SG/FW
 rows remain recorded fixtures.
+
+## v5 structural cache/event hierarchy (offline)
+
+`g8timing-v5-structural` adds a deterministic discrete-event structural model
+over the recorded-RTL v4 evidence without wiring anything into gem5's event
+queue or changing RTL/default behavior.  It models an L1 front-end with
+bounded slots/MSHRs, a hashed sliced/banked L2 with slots/MSHRs and a bounded
+external transaction table, a FR-FCFS-like QoS scheduler (row hit > atomic >
+read > write > age > round-robin), a bounded external memory controller
+(queue/banks/open row/refresh) and a latency/bandwidth/concurrency DRAM stage.
+When tracing is enabled it records request/response events for every stage.
+
+```sh
+python3 thirdparty/aurora-gem5/tests/timing_v5.py
+python3 thirdparty/aurora-gem5/tests/fit_timing_v5.py
+PYTHONPATH=sw python3 -m unittest -v \
+    tests.test_timing_v5 tests.test_timing_v4 tests.test_timing_v3 tests.test_timing_fit
+```
+
+Recorded-RTL calibration/checks: the L2 cold-burst event model is fitted only
+on the declared fit rows (slices 1/2/4 pipelined, 1 serial) with deterministic
+grid search and validated on held-out slices 8/16 plus serial 2/4: fit MAPE
+0.88% worst −2.17%, held-out MAPE 0.00%; all peak-outstanding checks exact
+(4/8/15/15/15, serial 1).  The memory-controller contract is exact
+(`0x40424441`, 4/8-cycle event latencies, active 1126/44/548/59,
+refresh-active 40, max queue 4).  Row-locality RTL cycles remain recorded
+fixtures; QoS policy ordering and a synthetic interleaved trace are checked
+structurally.  The synthetic L1→L2→controller→DRAM trace (24 requests) checks
+deterministic event order, bounded capacities, same-line ordering, bank
+parallel/conflict tracking, MSHR backpressure direction and controller/DRAM
+pairing; it is explicitly **not** an RTL measurement.  See
+[`docs/10-gem5.md` §5.7](../../docs/10-gem5.md#57-structural-cacheevent-hierarchy-v5-g8timing-v5-structural-g842)
+and [`docs/06-verification.md` §9](../../docs/06-verification.md).  Gaps: the
+model is offline (not a gem5 cache event hierarchy or coherence/write-back
+predictor), does not reproduce the recorded row-locality FR-FCFS RTL cycle
+delta, and makes no generalization or performance claim.
 
 ## Timing modes
 

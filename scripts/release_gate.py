@@ -322,7 +322,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("errors", r"errors=(\d+)", int),
             ("skipped", r"skipped=(\d+)", int),
         ),
-        expect={"tests": 436},
+        expect={"tests": 716},
         expect_text=("OK",),
         allow_skips=0,
         sub_skips_note="the legacy MMA model suite (tests/test_mma_model.py) "
@@ -599,13 +599,19 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
                "kernels, worst 7.7%) and a 5-kernel held-out validation "
                "(4 PASS / 1 WARN / 0 FAIL, MAPE 6.7%, worst -14.2%); "
                "g8timing-v3 queued hierarchy (8-kernel fit worst 7.9%, "
-               "held-out worst -13.2%) and g8timing-v4-breadth offline model "
+               "held-out worst -13.2%); g8timing-v4-breadth offline model "
                "over recorded L2/controller/sector-fill/atomic/COPY/TMU/ROP/"
                "RF tables (L2 fit MAPE 1.35% / held-out 3.15%, TMU held-out "
-               "worst -4.80%, exact contract checks). V3 stays open on a full "
-               "gem5 cache event hierarchy, bank-aware shared timing (the RTL "
-               "probe is observational), divergent-branch coverage, direction "
-               "checks and the wider coverage matrix (docs/10 sections 5.4-5.6)",
+               "worst -4.80%, exact contract checks); g8timing-v5-structural "
+               "offline discrete-event hierarchy (L2 burst fit MAPE 0.88% / "
+               "held-out exact, peak-outstanding exact, controller contract "
+               "exact, deterministic synthetic L1/L2-bank-MSHR/controller/DRAM "
+               "trace; row-locality RTL cycles retained fixtures). V3 stays "
+               "open on a full gem5 cache event hierarchy/integration, "
+               "coherence/write-back DRAM protocol, bank-aware shared timing "
+               "(the RTL probe is observational), divergent-branch coverage, "
+               "direction checks and the wider coverage matrix "
+               "(docs/10 sections 5.4-5.7)",
     ))
     specs.append(Spec(
         "fpga-emulation", "V4 FPGA/emulation evidence", ("V4",),
@@ -1443,14 +1449,19 @@ def main(argv=None) -> int:
     if levels["V3"]["status"] != "PASS":
         gaps.append("V3: calibration v2 (8 fit kernels worst 7.7%; held-out "
                     "4 PASS / 1 WARN / 0 FAIL, worst -14.2%), queued v3 "
-                    "(fit worst 7.9%, held-out worst -13.2%) and offline v4 "
+                    "(fit worst 7.9%, held-out worst -13.2%), offline v4 "
                     "breadth (L2 fit MAPE 1.35% / held-out 3.15%, exact "
                     "controller/atomic/COPY contracts, TMU held-out worst "
-                    "-4.80%) are green on recorded tables; V3 stays open on "
-                    "a full gem5 cache event hierarchy, bank-aware shared "
-                    "timing (the RTL bank probe is observational), "
-                    "divergent-branch coverage, direction checks and the wider "
-                    "coverage matrix (docs/10 sections 5.4-5.6)")
+                    "-4.80%) and offline structural v5 event hierarchy (L2 "
+                    "burst fit MAPE 0.88% / held-out exact, controller exact, "
+                    "deterministic synthetic L1/L2-bank-MSHR/controller/DRAM "
+                    "trace; row-locality RTL cycles retained fixtures) are "
+                    "green on recorded tables; V3 stays open on a full gem5 "
+                    "cache event hierarchy/integration, coherence/write-back "
+                    "DRAM protocol, bank-aware shared timing (the RTL bank "
+                    "probe is observational), divergent-branch coverage, "
+                    "direction checks and the wider coverage matrix "
+                    "(docs/10 sections 5.4-5.7)")
     if levels["V4"]["status"] != "PASS":
         gaps.append("V4: no FPGA/emulation evidence")
     if levels["V5"]["status"] != "PASS":
