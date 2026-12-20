@@ -1148,6 +1148,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.spill.req.bits.atomicData := 0.U
   io.spill.req.bits.atomicCmp := 0.U
   io.spill.req.bits.atomicSigned := false.B
+  io.spill.req.bits.sectorMask := MemSector.full(c)
   io.spill.resp.ready := ckptSpillRespReady
 
   io.ckptBusy := ckptActive || ckptRestoreActive

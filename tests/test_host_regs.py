@@ -646,8 +646,8 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(sector & qos, "sector window overlaps L2 QoS")
         self.assertTrue(all(0x1d40 <= a < 0x1e00 for a in sector))
 
-        # A2f mid-workgroup checkpoint window (0x1a80..0x1aff) sits between
-        # the A2e hardware CQ window and the extended L2 slice window.
+        # A2f mid-workgroup checkpoint window (0x1f80..0x1fff) sits after the
+        # shared-L1T per-requester window and before the assembler window.
         a2f = set(self.window("A2F_BASE", "A2F_END"))
         self.assertEqual(len(a2f), 0x80)
         for name, block in (("L2 slices", slices), ("early-Z", earlyz),
@@ -668,16 +668,21 @@ class TestHostMmioWindows(unittest.TestCase):
                              f"A2f checkpoint window overlaps {name}")
         self.assertFalse(a2f & depth_state,
                          "A2f checkpoint window overlaps depth state")
-        self.assertTrue(all(0x1a80 <= a < 0x1b00 for a in a2f))
-        self.assertEqual(self.regs["A2F_BASE"], 0x1A80)
-        self.assertEqual(self.regs["A2F_CTL"], 0x1A80)
-        self.assertEqual(self.regs["A2F_SPILL_BASE_LO"], 0x1A88)
-        self.assertEqual(self.regs["A2F_CTX_CTL"], 0x1A94)
-        self.assertEqual(self.regs["A2F_STATUS"], 0x1A98)
-        self.assertEqual(self.regs["A2F_CHECKPOINTS"], 0x1AB4)
-        self.assertEqual(self.regs["A2F_VERSION"], 0x1AF8)
-        self.assertEqual(self.regs["A2F_END"], 0x1B00)
-        self.assertEqual(self.regs["A2F_END"], self.regs["L2_SLICE_EX_BASE"])
+        self.assertTrue(all(0x1f80 <= a < 0x2000 for a in a2f))
+        self.assertEqual(self.regs["A2F_BASE"], 0x1F80)
+        self.assertEqual(self.regs["A2F_CTL"], 0x1F80)
+        self.assertEqual(self.regs["A2F_SPILL_BASE_LO"], 0x1F88)
+        self.assertEqual(self.regs["A2F_CTX_CTL"], 0x1F94)
+        self.assertEqual(self.regs["A2F_STATUS"], 0x1F98)
+        self.assertEqual(self.regs["A2F_CHECKPOINTS"], 0x1FB4)
+        self.assertEqual(self.regs["A2F_VERSION"], 0x1FF8)
+        self.assertEqual(self.regs["A2F_END"], 0x2000)
+        # EVQ (0x1a80..0x1aff) remains disjoint from A2f and HWCQ.
+        evq = set(self.window("EVQ_BASE", "EVQ_END"))
+        self.assertEqual(len(evq), 0x80)
+        self.assertFalse(evq & a2f, "EVQ overlaps A2f")
+        self.assertFalse(evq & hwcq, "EVQ overlaps A2e HWCQ")
+        self.assertTrue(all(0x1a80 <= a < 0x1b00 for a in evq))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
