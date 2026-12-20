@@ -556,3 +556,32 @@ for scheduler/VM paths.
   docs/perf §3.19. Full-system opt-in simulation build/raw execution is the
   remaining bounded-build gap; full 4–8 px/cycle throughput, wide
   MSAA/early-Z pairing and per-fragment atomics remain open.
+
+## 5. Workload-driven execution order and board blueprint
+
+The task board and product plan are linked by real workload scenarios rather
+than by feature-name checklists. `docs/21-graphics-gpu-plan.md` §11 is the
+normative task/blueprint map (scenario → required blocks → Ready slices →
+active/review wave → backlog follow-ups → acceptance). At architecture level
+the order is:
+
+| Scenario | Primary architecture blocks | Phase focus | Ready/active follow-ups |
+|---|---|---|---|
+| Real-time 3D rendering | fixed-function graphics (raster/ROP), shader cluster, render-pass composition | A4 + A3 | Active opt-in wide ROP pairing; Ready render-pass secondary/subpass/input attachments and scalar/SGPR/export; backlog full ROP throughput and 4-scheduler RF scale-out |
+| Textured/material-heavy rendering | TMU, shared L1T/L0 caches, render backend | A3 + A4 | Active opt-in 4-TMU/SM/shared-L0 breadth; Ready ASTC HDR/3-partition/nonstandard footprint breadth; backlog production 4-TMU/L0 scale-out |
+| General Vulkan compute (non-tensor) | SIMT compute/SIMD32, LSU/memory model, compiler/ICD, queues | A5 + A3 + A1 | Ready robust access/null descriptors + descriptor-indexing breadth and true graphics/compute overlap; backlog compute-breadth umbrella and 4-scheduler/RF/wave64 scale-out |
+| Asset streaming and memory-bound work | L2 slices/fabric/controller, copy/DMA engine, MMU translation | A3 + A5 + A1 | Active async COPY/FILL/list DMA master verification; Ready 128 B L2/cache-policy/compressed-backing breadth; backlog full multi-outstanding DRAM protocol and scanout translation |
+| Multi-process OS/virtualization | front-end/contexts, firmware, unified virtual memory, interrupt/doorbell path | A1 + A2 | Active ATS/PRI/device-TLB continuation; Ready protected doorbell/message-signalled IRQ; backlog kernel/driver ABI and full coherent-fabric/nested-two-stage follow-ups |
+| Architecture prediction and release | caches/fabric/controller/fixed-function + gem5/CTS/SoC verification | A6 | Active bounded analytical timing v4; backlog full gem5 cache-event timing v5, external-blocked real dEQP-VK CTS subset, SoC/FPGA/release gate |
+
+**Execution rule.** Each active slice is a bounded opt-in (or loudly rejected
+unsupported) increment that keeps the default 1 CU × 2 warp, serial ROP,
+legacy-RF, physical-pass-through behavior and every checked-in cycle contract
+unchanged; it must provide exact independent-model/emulator/RTL differentials,
+measured counters/cycles and explicit gaps. Ready tasks are scenario-driven and
+bounded; umbrella/follow-up/external-blocked items remain in Backlog until they
+can be split into such a slice. The integrator merges a wave through one
+combined rebuild/targeted regression, updates docs/06 and architecture/roadmap
+counts, pushes master and archives the board. Tensor/MMA/cooperative-matrix/AI
+acceleration stays outside the product plan and no vendor names, acronyms, code,
+tables or blobs are used.
