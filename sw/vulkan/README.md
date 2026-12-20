@@ -116,6 +116,7 @@ works: the RTL-simulator tests skip themselves (CTest `SKIP_RETURN_CODE 77`).
 ctest --test-dir build/vulkan --output-on-failure
 ```
 
+
 Expected: **163 entries**; 96 carry `SKIP_RETURN_CODE 77` (the RTL-simulator,
 special-model and CTS rows) and skip when their prerequisites (`aurora_sim`,
 special L2 build, `DEQP_VK_BIN`) are absent.  List the configured set and skip
@@ -623,7 +624,10 @@ the "texture unit": the fragment stage supplies a perspective-correct UV from
 the rasterizer's varying interpolation, and the class-5 `TEX`/`TLD`
 instructions perform nearest/linear lookup in device memory.  On
 `AURORA_VK_BACKEND=sim` the same `TEX`/`TXL`/`TLD` ops execute in the per-CU
-RTL TMU (G6.6b/c/d).
+RTL TMU (G6.6b/c/d).  The table below is the original G6.6b/c subset; the
+current bounded format/filter/3D/array/cube/ASTC contract is in
+[`docs/05-vulkan.md`](../docs/05-vulkan.md), including G6.6r all-14 ASTC
+footprints and explicit Grad/Lod lowering.
 
 | Piece | Implemented subset |
 |---|---|
@@ -631,7 +635,7 @@ RTL TMU (G6.6b/c/d).
 | View | `VK_IMAGE_VIEW_TYPE_2D`, base mip 0, up to all image mips, layer 0, no swizzle |
 | Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`/`REPEAT`/`MIRRORED_REPEAT`/`CLAMP_TO_BORDER` (transparent black, opaque black, opaque white) on U/V/W, `VK_SAMPLER_MIPMAP_MODE_NEAREST`/`LINEAR`, fixed `mipLodBias` in `[-8, 8]`, no anisotropy, no compare, no unnormalized coordinates |
 | Descriptor | `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` (GLSL `sampler2D`), `SAMPLED_IMAGE`; `SAMPLER` alone is accepted but separate `texture2D`+`sampler` lowering is rejected |
-| SPIR-V | `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS, sampled=1), `OpLoad` of `UniformConstant`, `OpImageSampleImplicitLod`, `OpImageSampleExplicitLod` with Lod 0 (how `glslang` lowers `texture()` in compute), `OpImageFetch` (+ `OpImage` extraction), `OpVectorTimesScalar`; gradient/explicit-LOD shaders are still rejected at pipeline creation. Vulkan integer sampled formats are rejected at image creation |
+| SPIR-V | `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D/array/cube/cube-array/3D, non-MS, sampled=1; `Depth=1` shadow), `OpLoad` of `UniformConstant`, `OpImageSampleImplicitLod`, `OpImageSampleExplicitLod` (Lod 0 or `TXL` for nonzero/dynamic Lod; `Grad` -> `TEX.GRAD`), `OpImageSampleDref*` (Lod 0 / Grad / implicit), `OpImageFetch` (+ `OpImage` extraction), `OpVectorTimesScalar`; **G6.6r** supports `textureGrad` and nonzero/dynamic `textureLod` for 2D/array/cube/3D, with 3D shadow compare exercised through patched SPIR-V draws; integer formats remain Lod 0/fetch only |
 | AISA | `TEX` (filtered 2D sample, implicit LOD = bias), `TXL` (explicit F32 LOD in `ra+2`), `TLD` (unfiltered mip-0 fetch); `ra/ra+1` = (u,v) or (x,y), `rb` = constant-bank TEX descriptor offset, `rd..rd+3` = RGBA F32 (raw integer words for the AISA-only UINT/SINT formats) |
 
 The TEX descriptor (48 bytes) is filled by the ICD for every
@@ -974,9 +978,9 @@ gate a later draw. Queue family 0 reports `timestampValidBits=64` and
 nanosecond per tick, the nominal 1 GHz model clock), and
 `occlusionQueryPrecise` is advertised.
 
-Deliberately unsupported (returns an error + log): derivative/explicit-LOD
-shader sampling (raw `TXL` exists but the compiler does not emit it),
-cube/array/3D images, 2×/16× MSAA, multisampled sampling/copies, separate
+Deliberately unsupported (returns an error + log): image Bias/Offset/ConstOffset
+operands, ASTC HDR/other non-standard footprints and non-full-level compressed
+copies, nonzero Dref Lod / compare+TXL, 2×/16× MSAA, multisampled sampling/copies, separate
 image+sampler objects, multiple
 samplers per shader, buffer views, optimal/mutable images, image formats other than
 R8G8B8A8_UNORM/SRGB and D32_SFLOAT, more than four colour attachments or more

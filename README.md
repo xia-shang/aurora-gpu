@@ -215,6 +215,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | `libaurora` user-space driver | Implemented (mock + simulator backend); OS/ioctl backend not scheduled |
 
 
+
 | Vulkan 1.3 subset (compute + graphics) | Bring-up compute + headless graphics ICD, 164 CTest entries (98 skip without optional simulators/toolchains); FP16/INT8 storage and arithmetic, timeline/sync2, `AURORA_VK_TRACE` + perf report; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP and the RTL triangle/cube subset, no CTS and no conformance claim |
 | Legacy accelerator kernels | Out of product scope; retained as regression assets only — see [Legacy, out of product scope](#legacy-out-of-product-scope) |
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd, 32×32 VS→raster→FS→ROP triangle and Sv39 MMU vecadd pass in Verilator, MMIO-driven and command-ring-driven |

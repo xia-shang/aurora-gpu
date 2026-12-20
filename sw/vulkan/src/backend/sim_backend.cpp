@@ -43,6 +43,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <utility>
+
+#include "astc_decode.h"
 #include <vector>
 
 #include "aurora/aisa.hpp"
@@ -711,16 +713,15 @@ bool SimBackendImpl::relocate_constant_addresses(
         const uint32_t depth = volume ? (mip_word >> 16) : 1u;
         const uint32_t layers =
             (arrayed || cube) ? (mip_word >> 16) : 1u;
-        const bool compressed = (format >= 4 && format <= 11) ||
-                                (format >= 16 && format <= 21);
+        const bool astc_fmt = tex::is_astc_format(format);
+        const bool compressed = (format >= 4 && format <= 11) || astc_fmt;
         uint32_t bw = 4, bh = 4, block_bytes = 0, bpp = 4;
         if (format >= 4 && format <= 11) {
             block_bytes = (format == 6 || format == 7 || format == 8 ||
                            format == 9 || format == 11) ? 16u : 8u;
-        } else if (format >= 16 && format <= 21) {
+        } else if (astc_fmt) {
             block_bytes = 16;
-            bw = bh = (format == 18 || format == 19) ? 6u
-                               : (format == 20 || format == 21) ? 8u : 4u;
+            tex::astc_block_dims(format, &bw, &bh);
         } else if (format == abi::TEXTURE_FORMAT_R8_UNORM) {
             bpp = 1;
         } else if (format == abi::TEXTURE_FORMAT_R16_UNORM ||

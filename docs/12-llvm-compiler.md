@@ -34,10 +34,10 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | 64-bit integer ALU/memory (bounded) | **Working** | i64 add/sub/mul/udiv/sdiv/urem/srem/smod, bitwise/shifts, signed/unsigned compares/select/`sext`/`zext`/`trunc`, `OpSNegate`/`OpNot`, and bounded structured `phi`/loops on aligned register pairs, lowered to `IADD64`/`ISUB64`/`SETP.EQ64` and class-7 `AND64..MOV64`/`SETP.*64`, `NEG64`/`NOT64`, and op-31 `MUL64..MAX64`; `int64_alu` and `int64_wide` run on RefBackend and the RTL `SimBackend`; scalar 64-bit global memory loads/stores (`int64_mem.spv`) lower to aligned-pair `LDG.U64`/`STG.U64`; G2.9 adds 64-bit shared loads/stores (`int64_shared.spv`) lowered to `LDS.64`/`STS.64` with dynamic index/divergence; G2.9b extends 64-bit atomics to all eight selectors on global `ATOM`/`RED` and shared `ATOMS` (`atomic64.spv`, `atomic64_breadth.spv`: SPIR-V all selectors including signed/unsigned MIN/MAX, EXCH and CAS, `.S64`/`.U64`), all executing on RefBackend and narrow-address RTL `SimBackend`; saturating/128-bit results, 16-byte atomics, vector 64-bit memory and unstructured i64 CFG remain rejected |
 | 128-bit vector global memory (bounded, G2.10) | **Working** | Whole `<4 x i32>`/`<4 x float>` storage-buffer (`uvec4`/`ivec4` use i32 lanes) loads and stores lower to one naturally 16-byte-aligned `LDG.128`/`STG.128` (four contiguous little-endian words in an even-base four-register GPR window) with extract/insert component handling, dynamic/constant 16-byte indices, predication and divergence; `vec128_mem.spv` (float + u32 copy/arithmetic) runs on RefBackend and the narrow-address RTL `SimBackend`; statically misaligned 128-bit constant offsets, shared/constant 128-bit accesses and 16-byte atomics reject/fault loudly; 64-bit/shared/other malformed forms unchanged |
 | Subgroup operations (wave32 compute) | **Working (bounded)** | SPIR-V `OpGroupNonUniform*` vote/ballot/ballot-bit/shuffle/quad/reduction/scan ops lower to AISA `VOTE.*`, `SHFL.*`, `MATCH.ANY`, `REDUX.*`, `POPC`/`CLZ`/`BREV` and bounded active-mask shuffle walks; subgroup builtins (`SubgroupSize`, `SubgroupMaxSize`, `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId`, `SubgroupMask` Eq/Ge/Gt/Le/Lt); `subgroup_*.spv` kernels run word-exact on RefBackend and the RTL `SimBackend`; clustered/partitioned and 64-bit/non-32-bit forms are rejected loudly |
-| Mipmapped/explicit-LOD sampling, other storage-image formats and image atomics, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
+| Explicit-LOD / gradient sampling, 3D volume surface and ASTC breadth | **Working (G6.6r)** | `textureGrad` -> `TEX.GRAD` (including volume W gradients in `rc`), nonzero/dynamic float `textureLod` -> `TXL` (`ra+2` Lod, `ra+7` W/layer; compare+TXL rejected), constant Lod 0 preserved as `TEX`/`TLD`; 3D Dref implicit/explicit lowering tested via patched SPIR-V; all 14 ASTC LDR 2D footprints + HDR loud rejection; other storage-image formats/image atomics, Bias/Offset image operands and lane-varying `OpSwitch` remain rejected |
 
-CTest: **147 entries** (`ctest --test-dir build/vulkan --output-on-failure`,
-88 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); the RTL-simulator rows
+CTest: **162 entries** (`ctest --test-dir build/vulkan --output-on-failure`,
+96 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); the RTL-simulator rows
 (including the subgroup, raw G3.3b and mem128 rows) skip with exit 77 without
 `aurora_sim`; the legacy matrix entries are listed under
 [Legacy](#legacy-out-of-product-scope).
@@ -344,11 +344,18 @@ Executed and tested (all through the LLVM path):
   declared default values (the pipeline has no specialization-info map yet);
   `OpSpecConstantOp` and specialization-constant `LocalSize`
   (`OpExecutionModeId`) are rejected;
-- `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS,
-  sampled=1), `UniformConstant` loads, `OpImageSampleImplicitLod`,
-  `OpImageSampleExplicitLod` with Lod 0, `OpImageFetch`/`OpImage`,
-  `OpVectorTimesScalar`; the `sampler2D` handle is the constant-bank offset of
-  the 48-byte TEX descriptor the ICD fills;
+- `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, 2D array, cube,
+  cube array and bounded 3D volume, non-MS, sampled=1; `Depth=1` for shadow
+  samplers), `UniformConstant` loads, `OpImageSampleImplicitLod`,
+  `OpImageSampleExplicitLod` (constant +0 Lod -> `TEX`; nonzero/dynamic float
+  Lod -> `TXL` in `ra+2`; Grad -> `TEX.GRAD`), `OpImageSampleDref*` (Lod 0 ->
+  `TEX`, Grad/implicit -> `TEX.GRAD`/`TEX.CUBE`; nonzero/dynamic Dref Lod
+  is rejected loudly because compare+TXL is unsupported), `OpImageFetch`/`OpImage`,
+  `OpVectorTimesScalar`; the combined-image handle is the constant-bank offset
+  of the 48-byte TEX descriptor the ICD fills. Arrayed layer and 3D W
+  coordinates use the additive `ra+7` slot, cube direction z `ra+6`, and
+  volume W derivatives the optional `rc` pair of `TEX.GRAD`; integer sampled
+  images stay nearest/fetch with constant Lod 0 only;
 - storage images (`OpTypeImage` sampled=2, 2D, non-array, non-MS, texel format
   `Rgba8`; SPIR-V `Unknown` maps to RGBA8): `OpImageRead`, `OpImageWrite`,
   `OpImageQuerySize`.  The handle is the constant-bank offset of the 32-byte
@@ -358,11 +365,14 @@ Executed and tested (all through the LLVM path):
   and an OOB write is discarded.  Image atomics (`OpImageTexelPointer`),
   `OpImageQuerySizeLod`/`Levels`/`Samples` and other texel formats are
   rejected with a diagnostic;
-- `InstanceIndex`, clip/cull distance, mipmapped sampling/explicit LOD ≠ 0,
-  the remaining deferred 64-bit forms (saturating and 128-bit results,
-  unstructured i64 CFG, 16-byte atomics and vector 64-bit memory), shared/
-  constant 128-bit memory, 64-bit vector ops and lane-varying `OpSwitch`
-  remain **rejected** with a diagnostic.
+- `InstanceIndex`, clip/cull distance, image Bias/Offset/ConstOffset operands,
+  nonzero/dynamic explicit Lod on integer sampled images, the remaining
+  deferred 64-bit forms (saturating and 128-bit results, unstructured i64 CFG,
+  16-byte atomics and vector 64-bit memory), shared/constant 128-bit memory,
+  64-bit vector ops and lane-varying `OpSwitch` remain **rejected** with a
+  diagnostic.  **G6.6r** explicit-Grad/nonzero-Lod lowering was added for 3D
+  volumes and the 2D/array/cube forms; GLSL 450 still has no
+  `sampler3DShadow` spelling (SPIR-V Dref 3D is covered by tests).
 
 ### Subgroup operations (wave32 compute)
 

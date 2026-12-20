@@ -8,15 +8,16 @@ import chisel3.util._
   * The combinational decoder below is the RTL copy of the normative integer
   * contract in `sw/aurora_asm/astc.py` and
   * `sw/vulkan/src/backend/astc_decode.h`:
-  *   - footprints 4x4, 6x6, 8x8 (UNORM/sRGB);
+  *   - all 14 standard 2D footprints 4x4..12x12 (UNORM/sRGB);
   *   - 2D LDR void-extent blocks with extent validation;
   *   - all 2D block modes whose weight grid fits the footprint, all 12 weight
   *     ranges, 24..96-bit weight streams, 1 or 2 partitions, dual-plane;
   *   - LDR endpoint modes 0,1,4,5,6,8,9,10,12,13;
   *   - exact integer BISE, unquantization, bilinear weight infill and endpoint
   *     interpolation with the sRGB `<<8|0x80` endpoint expansion.
-  * HDR modes, 3/4 partitions and illegal encodings assert `bad` so the TMU
-  * faults with code 1 (ILLEGAL_INSTRUCTION) instead of producing garbage.
+  * HDR modes, 3/4 partitions, illegal encodings and out-of-footprint local
+  * coordinates assert `bad` so the TMU faults with code 1
+  * (ILLEGAL_INSTRUCTION) instead of producing garbage.
   */
 object AstcDecode {
   private val epRanges = Seq(
@@ -577,11 +578,27 @@ object AstcDecode {
   /** Decode one texel from a 128-bit ASTC block. */
   def apply(block: UInt, fmt: UInt, localX: UInt, localY: UInt):
       (UInt, UInt, UInt, UInt, Bool) = {
-    val srgb = fmt === 17.U || fmt === 19.U || fmt === 21.U
-    val is6 = fmt === 18.U || fmt === 19.U
-    val is8 = fmt === 20.U || fmt === 21.U
-    val bw = Mux(is8, 8.U(4.W), Mux(is6, 6.U(4.W), 4.U(4.W)))
-    val bh = bw
+    val srgb = fmt(0)
+    val bw = MuxLookup(fmt, 4.U(4.W))(Seq(
+      18.U -> 6.U(4.W), 19.U -> 6.U(4.W), 20.U -> 8.U(4.W),
+      21.U -> 8.U(4.W), 22.U -> 5.U(4.W), 23.U -> 5.U(4.W),
+      24.U -> 5.U(4.W), 25.U -> 5.U(4.W), 26.U -> 6.U(4.W),
+      27.U -> 6.U(4.W), 28.U -> 8.U(4.W), 29.U -> 8.U(4.W),
+      30.U -> 8.U(4.W), 31.U -> 8.U(4.W), 32.U -> 10.U(4.W),
+      33.U -> 10.U(4.W), 34.U -> 10.U(4.W), 35.U -> 10.U(4.W),
+      36.U -> 10.U(4.W), 37.U -> 10.U(4.W), 38.U -> 10.U(4.W),
+      39.U -> 10.U(4.W), 40.U -> 12.U(4.W), 41.U -> 12.U(4.W),
+      42.U -> 12.U(4.W), 43.U -> 12.U(4.W)))
+    val bh = MuxLookup(fmt, 4.U(4.W))(Seq(
+      18.U -> 6.U(4.W), 19.U -> 6.U(4.W), 20.U -> 8.U(4.W),
+      21.U -> 8.U(4.W), 22.U -> 4.U(4.W), 23.U -> 4.U(4.W),
+      24.U -> 5.U(4.W), 25.U -> 5.U(4.W), 26.U -> 5.U(4.W),
+      27.U -> 5.U(4.W), 28.U -> 5.U(4.W), 29.U -> 5.U(4.W),
+      30.U -> 6.U(4.W), 31.U -> 6.U(4.W), 32.U -> 5.U(4.W),
+      33.U -> 5.U(4.W), 34.U -> 6.U(4.W), 35.U -> 6.U(4.W),
+      36.U -> 8.U(4.W), 37.U -> 8.U(4.W), 38.U -> 10.U(4.W),
+      39.U -> 10.U(4.W), 40.U -> 10.U(4.W), 41.U -> 10.U(4.W),
+      42.U -> 12.U(4.W), 43.U -> 12.U(4.W)))
 
     val mode = block(10, 0)
     val isVoid = mode(8, 0) === "h1fc".U
@@ -706,9 +723,13 @@ object AstcDecode {
 
     val xW = localX.pad(5)
     val yW = localY.pad(5)
-    val Dw = Mux(bw === 8.U, 146.U(16.W), Mux(bw === 6.U, 205.U(16.W), 342.U(16.W)))
+    def infillScale(b: UInt): UInt = MuxLookup(b, 342.U(16.W))(Seq(
+      4.U -> 342.U(16.W), 5.U -> 256.U(16.W), 6.U -> 205.U(16.W),
+      8.U -> 146.U(16.W), 10.U -> 114.U(16.W), 12.U -> 93.U(16.W)))
+    val Dw = infillScale(bw)
+    val Dh = infillScale(bh)
     val cs = (Dw * xW.pad(16))(15, 0)
-    val ct = (Dw * yW.pad(16))(15, 0)
+    val ct = (Dh * yW.pad(16))(15, 0)
     val gsFull = (cs.pad(20) * (wParsed - 1.U).pad(20))(19, 0) + 32.U(20.W)
     val gtFull = (ct.pad(20) * (hParsed - 1.U).pad(20))(19, 0) + 32.U(20.W)
     val gs = (gsFull >> 6)(9, 0)

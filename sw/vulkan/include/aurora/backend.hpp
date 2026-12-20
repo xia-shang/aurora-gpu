@@ -182,16 +182,39 @@ constexpr uint32_t TEXTURE_FORMAT_R8_UNORM = 12;
 constexpr uint32_t TEXTURE_FORMAT_R16_UNORM = 13;
 constexpr uint32_t TEXTURE_FORMAT_D16_UNORM = 14;
 constexpr uint32_t TEXTURE_FORMAT_D32_SFLOAT = 15;
-// G6.6h: bounded ASTC LDR 2D formats (16-byte blocks).  Supported footprints
-// are 4x4, 6x6 and 8x8 in UNORM and sRGB variants; other ASTC footprints and
-// all HDR/joint-partition modes outside the documented subset are rejected.
+// G6.6h/G6.6r: bounded ASTC LDR 2D formats (16-byte blocks).  Supported
+// footprints are the 14 standard 2D footprints in UNORM (even) and sRGB (odd)
+// variants; other footprints and all HDR/joint-partition modes outside the
+// documented subset are rejected.
 constexpr uint32_t TEXTURE_FORMAT_ASTC_4X4_UNORM = 16;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_4X4_SRGB = 17;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_6X6_UNORM = 18;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_6X6_SRGB = 19;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_8X8_UNORM = 20;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_8X8_SRGB = 21;
-constexpr uint32_t TEXTURE_FORMAT_MAX = 21;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_5X4_UNORM = 22;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_5X4_SRGB = 23;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_5X5_UNORM = 24;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_5X5_SRGB = 25;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_6X5_UNORM = 26;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_6X5_SRGB = 27;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_8X5_UNORM = 28;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_8X5_SRGB = 29;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_8X6_UNORM = 30;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_8X6_SRGB = 31;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_10X5_UNORM = 32;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_10X5_SRGB = 33;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_10X6_UNORM = 34;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_10X6_SRGB = 35;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_10X8_UNORM = 36;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_10X8_SRGB = 37;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_10X10_UNORM = 38;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_10X10_SRGB = 39;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_12X10_UNORM = 40;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_12X10_SRGB = 41;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_12X12_UNORM = 42;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_12X12_SRGB = 43;
+constexpr uint32_t TEXTURE_FORMAT_MAX = 43;
 
 constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
 constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips

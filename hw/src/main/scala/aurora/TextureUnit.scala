@@ -632,7 +632,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texFilter = Reg(Bool())
   val texWrapU = Reg(UInt(2.W))
   val texWrapV = Reg(UInt(2.W))
-  val texFormat = Reg(UInt(5.W))
+  val texFormat = Reg(UInt(6.W))
   val texCompressed = RegInit(false.B)
   val texAstc = RegInit(false.B)
   val texBlockW = RegInit(4.U(4.W))
@@ -913,7 +913,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
 
   /** Decode one texel of a compressed format from the two candidate block
     * extractions.  Format 4/5 BC1, 6/7 BC2, 8/9 BC3, 10 BC4, 11 BC5;
-    * formats 16..21 use the bounded ASTC LDR decoder.  Returns the block
+    * formats 16..43 use the bounded ASTC LDR decoder.  Returns the block
     * fault flag for unsupported/illegal ASTC blocks. */
   def decodeTap(b16: UInt, b8: UInt, localX: UInt, localY: UInt,
                 fmt: UInt, srgb: Bool):
@@ -1300,10 +1300,35 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val d = Mux(texVolume, levelDepth, 1.U(32.W))
     Mux(d === 0.U, 1.U, d)
   })
-  def ceilBlockDim(x: UInt, blk: UInt): UInt = {
-    Mux(blk === 8.U, (x + 7.U) >> 3,
-      Mux(blk === 6.U, (x + 5.U) / 6.U, (x + 3.U) >> 2))
+  def blockDimQuot(x: UInt, dim: UInt): UInt = {
+    val q = MuxLookup(dim, x >> 2)(Seq(
+      4.U(4.W) -> (x >> 2),
+      5.U(4.W) -> (x / 5.U),
+      6.U(4.W) -> (x / 6.U),
+      8.U(4.W) -> (x >> 3),
+      10.U(4.W) -> (x / 10.U),
+      12.U(4.W) -> (x / 12.U)))
+    q(31, 0)
   }
+  def blockDimRem(x: UInt, dim: UInt): UInt = {
+    // Remainder via x - floor(x/dim)*dim avoids unknown-width `%` results.
+    val q = blockDimQuot(x, dim)
+    val rem4 = (x - q * dim)(3, 0)
+    MuxLookup(dim, x(1, 0).pad(4))(Seq(
+      4.U(4.W) -> x(1, 0).pad(4),
+      5.U(4.W) -> rem4,
+      6.U(4.W) -> rem4,
+      8.U(4.W) -> x(2, 0).pad(4),
+      10.U(4.W) -> rem4,
+      12.U(4.W) -> rem4))
+  }
+  def ceilBlockDim(x: UInt, blk: UInt): UInt = MuxLookup(blk, (x + 3.U) >> 2)(Seq(
+    4.U(4.W) -> ((x + 3.U) >> 2),
+    5.U(4.W) -> ((x + 4.U) / 5.U),
+    6.U(4.W) -> ((x + 5.U) / 6.U),
+    8.U(4.W) -> ((x + 7.U) >> 3),
+    10.U(4.W) -> ((x + 9.U) / 10.U),
+    12.U(4.W) -> ((x + 11.U) / 12.U)))
   val mipRowsV = VecInit((0 until 13).map { i =>
     Mux(texCompressed, ceilBlockDim(mipH(i), texBlockH), mipH(i))
   })
@@ -1779,11 +1804,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
 
   def blockCoord(x: UInt, isY: Boolean): (UInt, UInt) = {
     val blockDim = if (isY) texBlockH else texBlockW
-    val b = Mux(blockDim === 8.U, x >> 3,
-      Mux(blockDim === 6.U, x / 6.U, x >> 2))
-    val l = Mux(blockDim === 8.U, x(2, 0),
-      Mux(blockDim === 6.U, (x % 6.U)(2, 0), x(1, 0)))
-    (b, l)
+    (blockDimQuot(x, blockDim), blockDimRem(x, blockDim))
   }
 
   val rawTapX = tapX(tapIdx)
@@ -1929,7 +1950,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
             layerCountRaw >= 1.U && layerCountRaw <= 64.U,
             layerCountRaw === 0.U)))
       val integer = format === 2.U || format === 3.U
-      val astcFmt = format >= 16.U && format <= 21.U
+      val astcFmt = format >= 16.U && format <= 43.U
       val compressed = (format >= 4.U && format <= 11.U) || astcFmt
       // G6.6e depth/shadow formats: 12 R8_UNORM, 13 R16_UNORM,
       // 14 D16_UNORM, 15 D32_SFLOAT.
@@ -1941,19 +1962,41 @@ class TextureUnit(c: AuroraConfig) extends Module {
         0.U -> 1.U(4.W), 1.U -> 2.U(4.W), 2.U -> 4.U(4.W),
         3.U -> 8.U(4.W)))
       // BC1/BC4 carry one 8-byte block; BC2/BC3/BC5 two 8-byte halves;
-      // ASTC 4x4/6x6/8x8 carry one 16-byte block.
+      // ASTC footprints 4x4..12x12 carry one 16-byte block.
       val bcTwoHalf = format === 6.U || format === 7.U ||
         format === 8.U || format === 9.U || format === 11.U
       val blockBytes = Mux(astcFmt, 16.U(8.W),
         Mux(bcTwoHalf, 16.U(8.W), 8.U(8.W)))
-      val blkW = Mux(format === 20.U || format === 21.U, 8.U(4.W),
-        Mux(format === 18.U || format === 19.U, 6.U(4.W), 4.U(4.W)))
-      val blkH = blkW
+      val blkW = MuxLookup(format, 4.U(4.W))(Seq(
+        18.U -> 6.U(4.W), 19.U -> 6.U(4.W), 20.U -> 8.U(4.W),
+        21.U -> 8.U(4.W), 22.U -> 5.U(4.W), 23.U -> 5.U(4.W),
+        24.U -> 5.U(4.W), 25.U -> 5.U(4.W), 26.U -> 6.U(4.W),
+        27.U -> 6.U(4.W), 28.U -> 8.U(4.W), 29.U -> 8.U(4.W),
+        30.U -> 8.U(4.W), 31.U -> 8.U(4.W), 32.U -> 10.U(4.W),
+        33.U -> 10.U(4.W), 34.U -> 10.U(4.W), 35.U -> 10.U(4.W),
+        36.U -> 10.U(4.W), 37.U -> 10.U(4.W), 38.U -> 10.U(4.W),
+        39.U -> 10.U(4.W), 40.U -> 12.U(4.W), 41.U -> 12.U(4.W),
+        42.U -> 12.U(4.W), 43.U -> 12.U(4.W)))
+      val blkH = MuxLookup(format, 4.U(4.W))(Seq(
+        18.U -> 6.U(4.W), 19.U -> 6.U(4.W), 20.U -> 8.U(4.W),
+        21.U -> 8.U(4.W), 22.U -> 4.U(4.W), 23.U -> 4.U(4.W),
+        24.U -> 5.U(4.W), 25.U -> 5.U(4.W), 26.U -> 5.U(4.W),
+        27.U -> 5.U(4.W), 28.U -> 5.U(4.W), 29.U -> 5.U(4.W),
+        30.U -> 6.U(4.W), 31.U -> 6.U(4.W), 32.U -> 5.U(4.W),
+        33.U -> 5.U(4.W), 34.U -> 6.U(4.W), 35.U -> 6.U(4.W),
+        36.U -> 8.U(4.W), 37.U -> 8.U(4.W), 38.U -> 10.U(4.W),
+        39.U -> 10.U(4.W), 40.U -> 10.U(4.W), 41.U -> 10.U(4.W),
+        42.U -> 12.U(4.W), 43.U -> 12.U(4.W)))
       val bpp = MuxLookup(format, 4.U(3.W))(Seq(
         12.U -> 1.U(3.W), 13.U -> 2.U(3.W), 14.U -> 2.U(3.W),
         15.U -> 4.U(3.W)))
-      val rowBlocks = Mux(blkW === 8.U, (width + 7.U) >> 3,
-        Mux(blkW === 6.U, (width + 5.U) / 6.U, (width + 3.U) >> 2))
+      val rowBlocks = MuxLookup(blkW, (width + 3.U) >> 2)(Seq(
+        4.U -> ((width + 3.U) >> 2),
+        5.U -> ((width + 4.U) / 5.U),
+        6.U -> ((width + 5.U) / 6.U),
+        8.U -> ((width + 7.U) >> 3),
+        10.U -> ((width + 9.U) / 10.U),
+        12.U -> ((width + 11.U) / 12.U)))
       val rowBytes = Mux(compressed,
         ((rowBlocks.pad(32) * blockBytes.pad(32))(31, 0)), width * bpp)
       val blockAlign = (rowPitch(7, 0) & (blockBytes - 1.U)) =/= 0.U ||
@@ -1961,9 +2004,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (mipStride =/= 0.U && (mipStride(7, 0) & (blockBytes - 1.U)) =/= 0.U)
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || rowPitch < rowBytes || filter > 1.U ||
-        wrapU > 3.U || wrapV > 3.U || format > 21.U ||
+        wrapU > 3.U || wrapV > 3.U || format > 43.U ||
         // 0 RGBA8_UNORM, 1 RGBA8_SRGB, 2/3 RGBA8 integer, 4..11 BC1..BC5,
-        // 12..15 depth/R formats, 16..21 bounded ASTC LDR formats.
+        // 12..15 depth/R formats, 16..43 bounded ASTC LDR 2D footprints.
         (compressed && blockAlign) ||
         // G6.6l: volume descriptors reject array/cube combinations, BC/ASTC
         // compression and W address bits outside a volume.  G6.6p supports
@@ -2004,7 +2047,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texFilter := filter(0)
       texWrapU := wrapU(1, 0)
       texWrapV := wrapV(1, 0)
-      texFormat := format(4, 0)
+      texFormat := format(5, 0)
       texCompressed := compressed
       texAstc := astcFmt
       texBlockW := blkW
@@ -2017,8 +2060,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texMips := mips
       texMipStride := mipStride
       texSrgb := format === 1.U || format === 5.U || format === 7.U ||
-        format === 9.U || format === 17.U || format === 19.U ||
-        format === 21.U || flags(0)
+        format === 9.U || (astcFmt && format(0)) || flags(0)
       texTrilinear := flags(1) && filter(0) && mips > 1.U
       texLodBias := flags(15, 8).asSInt
       texMinLod := flags(22, 19)

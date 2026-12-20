@@ -1657,7 +1657,7 @@ def main() -> int:
         ("integer format with trilinear flag", dict(filt=0, fmt=3, flags=2)),
         ("BC unaligned row pitch", dict(filt=0, fmt=4, pitch=20)),
         ("ASTC unaligned row pitch", dict(filt=0, fmt=16, pitch=20)),
-        ("ASTC unsupported format", dict(filt=0, fmt=22)),
+        ("ASTC unsupported format", dict(filt=0, fmt=44)),
         ("mip count above 13", dict(filt=0, mip_count=14)),
         ("reserved descriptor flags", dict(filt=0, flags=1 << 27)),
         ("unaligned mip stride", dict(filt=0, mip_stride=2)),

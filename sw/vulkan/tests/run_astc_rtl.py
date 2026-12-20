@@ -19,7 +19,7 @@ import os
 import subprocess
 import sys
 
-CASES = 3
+CASES = 6
 SIZE = 16
 TIMEOUT = 3600
 MARKERS = (
@@ -28,6 +28,10 @@ MARKERS = (
     "ASTC 4x4 nearest matches CPU decode",
     "ASTC 4x4 bilinear matches CPU decode",
     "ASTC 4x4 mip level1 selection",
+    "ASTC partial 6x5 footprint nearest",
+    "ASTC partial 6x5 footprint linear",
+    "ASTC 5x4 footprint nearest",
+    "ASTC HDR block-mode model matrix",
     "ASTC HDR block faults at submit loudly",
 )
 

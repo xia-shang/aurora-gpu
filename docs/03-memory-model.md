@@ -1018,6 +1018,7 @@ MMU-translated texture addresses remain open, and the TMU's physical reads
 remain bounded by the descriptor fields like the rest of the bring-up memory
 paths.
 
+
 ### 3.7 Banked register file and operand collector (G3.2/G3.1b, opt-in)
 
 The default SIMT core keeps the original single logical vector register file
@@ -1072,6 +1073,21 @@ checked-in cycle contract. The opt-in profile is a separate build
   dedicated scalar/SGPR execution unit, no per-warp out-of-order execution,
   and the collector is not supported with `useMmu`/fetch translation); the
   default and wide shader-cluster models remain unchanged.
+
+**G6.6r bounded 3D volume surface and ASTC LDR footprint breadth.** The 48-byte
+TEX descriptor ABI and memory bounds are unchanged; the format word now spans
+16..43 for all 14 standard 2D ASTC LDR footprints (even UNORM/odd sRGB, 16-byte
+blocks, padded `ceil(w/bw) x ceil(h/bh)` edge grids). Compiler lowering adds
+explicit `OpImageSampleExplicitLod` Lod (constant zero -> TEX, nonzero/dynamic
+float -> TXL with `ra+2` Lod and `ra+7` W/layer) and Grad
+(-> TEX.GRAD, including W gradients in `rc`) for 2D/array/cube/3D and compare
+forms; integer formats remain constant Lod 0 only. Every fetch remains inside the
+validated descriptor extent and ASTC block-row/column range. 3D shadow compare
+is additionally exercised through the Vulkan ICD RefBackend/RTL path with a
+patched SPIR-V `OpTypeImage` Dim=3D/Depth=1 fixture (real GLSL 450 still has no
+`sampler3DShadow` spelling). ASTC HDR formats/block modes, 3/4 partitions and
+non-standard footprints are rejected loudly; partial-footprint edges are
+decoded from the full padded block grid and clamped only at image edges.
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):

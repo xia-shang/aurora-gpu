@@ -20,7 +20,7 @@ import os
 import subprocess
 import sys
 
-CASES = 7
+CASES = 11
 SIZE = 16
 INT_BYTES = 4 * 32 * 16
 BYTES = CASES * SIZE * SIZE * 4 + INT_BYTES
@@ -38,6 +38,10 @@ MARKERS = (
     "volume trilinear linear",
     "volume trilinear mip blend",
     "volume explicit Lod0",
+    "volume explicit Grad",
+    "volume explicit Lod1 repeatW",
+    "volume shadow compare implicit nearest",
+    "volume shadow compare explicit Lod0 nearest",
     "volume aniso 4x U-major nearest",
     "volume aniso 4x U-major linear",
     "volume aniso 8x V/W-major linear",

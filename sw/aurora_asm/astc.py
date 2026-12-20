@@ -5,7 +5,9 @@ This module is the normative integer contract shared bit-for-bit with
 ``sw/vulkan/src/backend/astc_decode.h``.  It implements a documented bounded
 LDR subset of the public Khronos ASTC specification:
 
-* footprints 4x4, 6x6 and 8x8 in UNORM and sRGB variants (16-byte blocks);
+* all 14 standard 2D footprints (4x4, 5x4, 5x5, 6x5, 6x6, 8x5, 8x6, 8x8,
+  10x5, 10x6, 10x8, 10x10, 12x10, 12x12) in UNORM and sRGB variants
+  (16-byte blocks);
 * 2D LDR void-extent blocks with UNORM16 colour and extent validation;
 * all 2D block modes whose weight grid fits the footprint, using all 12
   weight ranges and the 24..96-bit weight-stream bound;
@@ -43,11 +45,22 @@ _ASTC_DIMS = {
     16: (4, 4), 17: (4, 4),
     18: (6, 6), 19: (6, 6),
     20: (8, 8), 21: (8, 8),
+    22: (5, 4), 23: (5, 4),
+    24: (5, 5), 25: (5, 5),
+    26: (6, 5), 27: (6, 5),
+    28: (8, 5), 29: (8, 5),
+    30: (8, 6), 31: (8, 6),
+    32: (10, 5), 33: (10, 5),
+    34: (10, 6), 35: (10, 6),
+    36: (10, 8), 37: (10, 8),
+    38: (10, 10), 39: (10, 10),
+    40: (12, 10), 41: (12, 10),
+    42: (12, 12), 43: (12, 12),
 }
 
 
 def is_astc(fmt: int) -> bool:
-    return 16 <= fmt <= 21
+    return 16 <= fmt <= 43
 
 
 def block_dims(fmt: int) -> tuple[int, int]:
@@ -575,7 +588,7 @@ def decode(fmt: int, block: bytes, x: int, y: int) -> tuple[int, int, int, int]:
     bw, bh = block_dims(fmt)
     if not (0 <= x < bw and 0 <= y < bh):
         raise ValueError(f"texel ({x},{y}) is outside the {bw}x{bh} block")
-    srgb = fmt in (17, 19, 21)
+    srgb = (fmt & 1) != 0
     b = int.from_bytes(block, "little")
     mode = b & 0x7FF
 

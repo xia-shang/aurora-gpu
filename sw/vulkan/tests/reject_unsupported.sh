@@ -13,25 +13,25 @@ mkdir -p "$WORKDIR"
 
 fail() { printf 'reject_unsupported: FAIL: %s\n' "$*" >&2; exit 1; }
 
-# 1. Mipmapped sampling is outside the subset (LOD 0 sampling and texelFetch
-#    are supported; a non-zero explicit LOD needs a mip chain).
-cat > "$WORKDIR/bad_image.comp" <<'GLSL'
+# 1. Explicit gradient/Lod sampling is supported, but ConstOffset image
+#    operands remain outside the bounded subset.
+cat > "$WORKDIR/bad_image.frag" <<'GLSL'
 #version 450
-layout(local_size_x = 32) in;
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 oColor;
 layout(binding = 0) uniform sampler2D tex;
-layout(std430, binding = 0) buffer Out { float v[]; };
 void main() {
-    v[gl_GlobalInvocationID.x] = textureLod(tex, vec2(0.5), 1.0).x;
+    oColor = textureOffset(tex, vUV, ivec2(1));
 }
 GLSL
-"$GLSLANG" -V --target-env vulkan1.1 "$WORKDIR/bad_image.comp" \
+"$GLSLANG" -V --target-env vulkan1.1 "$WORKDIR/bad_image.frag" \
     -o "$WORKDIR/bad_image.spv" >/dev/null
 if "$SPIRV2AISA" "$WORKDIR/bad_image.spv" -o "$WORKDIR/bad_image.bin" \
     2>"$WORKDIR/bad_image.err"; then
-    fail "mipmapped sampler shader was accepted"
+    fail "unsupported image operand shader was accepted"
 fi
 grep -Eqi "unsupported|not supported" "$WORKDIR/bad_image.err" ||
-    fail "LOD rejection has no clear diagnostic: $(cat "$WORKDIR/bad_image.err")"
+    fail "image-operand rejection has no clear diagnostic: $(cat "$WORKDIR/bad_image.err")"
 
 # 2. Integer division has no AISA instruction.
 cat > "$WORKDIR/bad_div.comp" <<'GLSL'

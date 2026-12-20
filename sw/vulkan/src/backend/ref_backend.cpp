@@ -1780,9 +1780,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                       format == abi::TEXTURE_FORMAT_BC1_SRGB ||
                       format == abi::TEXTURE_FORMAT_BC2_SRGB ||
                       format == abi::TEXTURE_FORMAT_BC3_SRGB ||
-                      format == abi::TEXTURE_FORMAT_ASTC_4X4_SRGB ||
-                      format == abi::TEXTURE_FORMAT_ASTC_6X6_SRGB ||
-                      format == abi::TEXTURE_FORMAT_ASTC_8X8_SRGB ||
+                      (astc_fmt && (format & 1u) != 0) ||
                       (flags & abi::TEXTURE_FLAG_SRGB) != 0;
     const bool trilinear = (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0 &&
                            filter == 1 && mips > 1;

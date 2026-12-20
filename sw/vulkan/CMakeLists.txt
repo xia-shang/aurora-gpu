@@ -601,7 +601,7 @@ add_custom_command(
 add_custom_target(shader_texture_vert ALL
   DEPENDS "${DEMO_SPV_DIR}/texture.vert.spv")
 foreach(shader texture_sample texture_wrap texture_fetch shadow shadow_aniso
-               discard frontfacing rop_style texture_lod_bad occ_discard)
+               discard frontfacing rop_style texture_lod_bad shadow_lod_bad occ_discard)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -653,7 +653,7 @@ foreach(shader array_fetch array_fetch_i array_bad_storage)
 endforeach()
 
 # ----- G6.6l bounded 3D/volume texture shaders ------------------------------
-foreach(shader volume_sample volume_lod volume_aniso)
+foreach(shader volume_sample volume_lod volume_aniso volume_grad volume_lod_nz volume_shadow_src volume_shadow_lod_src)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -969,7 +969,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_centroid_vert shader_centroid_frag shader_centroid_deriv_bad_frag
   shader_sample_qual_frag shader_msaa_cent_frag shader_msaa_cent_deriv_frag
   shader_msaa_deriv_third_bad_frag shader_msaa_deriv_flat_bad_frag
-  shader_texture_lod_bad_frag
+  shader_texture_lod_bad_frag shader_shadow_lod_bad_frag
   shader_array_sample_frag shader_array_shadow_frag
   shader_array_bad_3d_frag shader_array_fetch shader_array_fetch_i
   shader_array_bad_storage shader_cube_sample_frag
@@ -978,7 +978,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_cube_array_shadow_implicit_frag shader_cube_integer_lod_frag
   shader_cube_bad_implicit_shadow_frag
   shader_volume_sample_frag shader_volume_lod_frag
-  shader_volume_aniso_frag
+  shader_volume_aniso_frag shader_volume_grad_frag
+  shader_volume_lod_nz_frag shader_volume_shadow_src_frag
+  shader_volume_shadow_lod_src_frag
   shader_volume_fetch_u shader_volume_fetch_i
   shader_volume_sample_u shader_volume_sample_i
   shader_bda shader_descriptor_indexing shader_subgroup_vote
@@ -1257,7 +1259,9 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_cube_lod_frag shader_cube_shadow_frag
   shader_cube_shadow_implicit_frag shader_cube_array_shadow_implicit_frag
   shader_volume_sample_frag shader_volume_lod_frag
-  shader_volume_aniso_frag
+  shader_volume_aniso_frag shader_volume_grad_frag
+  shader_volume_lod_nz_frag shader_volume_shadow_src_frag
+  shader_volume_shadow_lod_src_frag
   shader_volume_fetch_u shader_volume_fetch_i
   shader_volume_sample_u shader_volume_sample_i)
 add_test(NAME texture_sampling COMMAND test_textures)
@@ -2427,6 +2431,16 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(texture_tmu_diff_sim PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
+
+  # G6.6r: bounded raw TEX/TLD/TXL differential for volume explicit-LOD and
+  # new/partial ASTC footprints against the fixed-point emulator.
+  add_test(NAME texture_volsurf_diff_sim
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/run_volsurf_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(texture_volsurf_diff_sim PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
 
   # G6.6q: directed/randomized standalone shared-L1T cache bench (four tagged
   # requester ports: sharing, merge, hit-under-miss, backpressure, LRU,

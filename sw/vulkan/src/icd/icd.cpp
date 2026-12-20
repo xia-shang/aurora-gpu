@@ -1035,7 +1035,8 @@ uint32_t bc_block_bytes(VkFormat format) {
     }
 }
 
-// G6.6h: bounded ASTC LDR 2D footprints (4x4, 6x6, 8x8, UNORM and sRGB).
+// G6.6h/G6.6r: bounded ASTC LDR 2D footprints (all 14 standard 2D
+// footprints, UNORM and sRGB).
 bool is_astc_image_format(VkFormat format) {
     switch (format) {
         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
@@ -1044,6 +1045,28 @@ bool is_astc_image_format(VkFormat format) {
         case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
         case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
         case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_5x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_6x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_8x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_8x6_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x6_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x8_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x10_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_12x10_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_12x12_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
             return true;
         default:
             return false;
@@ -1055,17 +1078,53 @@ bool is_compressed_image_format(VkFormat format) {
 }
 
 void compressed_block_dims(VkFormat format, uint32_t* bw, uint32_t* bh) {
-    if (format == VK_FORMAT_ASTC_6x6_UNORM_BLOCK ||
-        format == VK_FORMAT_ASTC_6x6_SRGB_BLOCK) {
-        *bw = 6;
-        *bh = 6;
-    } else if (format == VK_FORMAT_ASTC_8x8_UNORM_BLOCK ||
-               format == VK_FORMAT_ASTC_8x8_SRGB_BLOCK) {
-        *bw = 8;
-        *bh = 8;
-    } else {
-        *bw = 4;
-        *bh = 4;
+    switch (format) {
+        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+            *bw = 4; *bh = 4; return;
+        case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
+            *bw = 6; *bh = 6; return;
+        case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+            *bw = 8; *bh = 8; return;
+        case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
+            *bw = 5; *bh = 4; return;
+        case VK_FORMAT_ASTC_5x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
+            *bw = 5; *bh = 5; return;
+        case VK_FORMAT_ASTC_6x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
+            *bw = 6; *bh = 5; return;
+        case VK_FORMAT_ASTC_8x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
+            *bw = 8; *bh = 5; return;
+        case VK_FORMAT_ASTC_8x6_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
+            *bw = 8; *bh = 6; return;
+        case VK_FORMAT_ASTC_10x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
+            *bw = 10; *bh = 5; return;
+        case VK_FORMAT_ASTC_10x6_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
+            *bw = 10; *bh = 6; return;
+        case VK_FORMAT_ASTC_10x8_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
+            *bw = 10; *bh = 8; return;
+        case VK_FORMAT_ASTC_10x10_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
+            *bw = 10; *bh = 10; return;
+        case VK_FORMAT_ASTC_12x10_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
+            *bw = 12; *bh = 10; return;
+        case VK_FORMAT_ASTC_12x12_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
+            *bw = 12; *bh = 12; return;
+        default:
+            *bw = 4;
+            *bh = 4;
+            return;
     }
 }
 
@@ -2614,7 +2673,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             if (!is_sampled_color_format(image->info.format) &&
                 !shadow_image && !integer_image) {
                 *error = "sampled image must be RGBA8 UNORM/SRGB/UINT/SINT, "
-                         "BC1/BC2/BC3/BC4/BC5, ASTC 4x4/6x6/8x8 or a shadow "
+                         "BC1/BC2/BC3/BC4/BC5, an ASTC LDR 2D footprint or a shadow "
                          "R8/R16/D16/D32 format";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
@@ -2804,6 +2863,83 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     break;
                 case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
                     format = aurora::abi::TEXTURE_FORMAT_ASTC_8X8_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_5X4_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_5X4_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_5x5_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_5X5_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_5X5_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_6x5_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_6X5_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_6X5_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_8x5_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_8X5_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_8X5_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_8x6_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_8X6_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_8X6_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_10x5_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_10X5_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_10X5_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_10x6_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_10X6_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_10X6_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_10x8_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_10X8_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_10X8_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_10x10_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_10X10_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_10X10_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_12x10_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_12X10_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_12X10_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_12x12_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_12X12_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_12X12_SRGB;
                     srgb = true;
                     break;
                 case VK_FORMAT_R8_UNORM:
@@ -10798,9 +10934,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImage: format %d is not supported (RGBA8_UNORM, "
                   "A2B10G10R10_UNORM_PACK32, R8G8B8A8_SRGB, "
                   "R16G16B16A16_UNORM, R8G8B8A8_UINT/SINT, BC1/BC2/BC3 RGBA "
-                  "and BC4/BC5, ASTC 4x4/6x6/8x8 UNORM/SRGB, D32_SFLOAT, "
-                  "D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT); other ASTC "
-                  "footprints and R8/RG8 integer formats are rejected",
+                  "and BC4/BC5, ASTC LDR 2D footprints (4x4..12x12 UNORM/SRGB), "
+                  "D32_SFLOAT, D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT); ASTC "
+                  "HDR and R8/RG8 integer formats are rejected",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
