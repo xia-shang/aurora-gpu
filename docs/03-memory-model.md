@@ -4,7 +4,7 @@ Status: this document separates **current RTL** (what the Chisel in
 model. Most of the target now exists: Sv39 translation, the coalescer and
 32-bit atomics are implemented; the rows below mark what is still target.
 Memory-model changes are architecture changes, so they must pass the gem5 gate
-before RTL (`docs/07-roadmap.md` §4, `docs/10-gem5.md`).
+before RTL (`docs/07-roadmap.md` §7, `docs/10-gem5.md`).
 
 **Verification status:** this is a description of the bring-up model, not a
 proof of it. RTL `MEMBAR`/`FENCE` has a bounded CTA/GPU/SYS ordering path (G4.3

@@ -17,15 +17,19 @@ VS→raster→FS→ROP stages are also exercised directly in the Verilator RTL b
 non-ICD `tests/graphics/` demos. The host direction is an SoC-integrated GPU that
 shares general-purpose system memory with the CPU over the SoC interconnect
 (UMA), not a discrete PCIe card with VRAM; the RV32I SoC is the current vehicle,
-and PCIe/DRM are not near-term items. This tree is a **bring-up baseline with
-partial verification**, not a production GPU: the production gap analysis,
-technique decisions and normative G0–G8 execution plan are in
-[`docs/13-real-gpu-roadmap.md`](docs/13-real-gpu-roadmap.md); the layered
-verification plan (V0–V5, evidence rules, current-stage table) is in
-[`docs/14-verification-plan.md`](docs/14-verification-plan.md). **No G phase is
-complete in this revision**; G4–G7 have bring-up foundations only. New ISA or
+and PCIe/DRM are not near-term items. This tree is **under active graphics-GPU development** with a verified
+bring-up foundation and incremental hardware slices. The **single live
+whole-project roadmap, phase/board snapshot, active queue and backlog** are in
+[`docs/07-roadmap.md`](docs/07-roadmap.md); product scope and the v1 gap matrix
+are in [`docs/21-graphics-gpu-plan.md`](docs/21-graphics-gpu-plan.md), the
+architecture reference is
+[`docs/22-modern-gpu-architecture.md`](docs/22-modern-gpu-architecture.md), the
+historical technique/G0–G8 archive is
+[`docs/13-real-gpu-roadmap.md`](docs/13-real-gpu-roadmap.md) (not live status),
+and the layered verification plan (V0–V5, evidence rules, current-stage table)
+is in [`docs/14-verification-plan.md`](docs/14-verification-plan.md). New ISA or
 architecture changes (including SoC/UMA memory-map changes) must first pass
-the native-gem5 architecture gate ([roadmap §4](docs/07-roadmap.md), [gem5
+the native-gem5 architecture gate ([roadmap §7](docs/07-roadmap.md#7-verification-build-and-delivery-discipline), [gem5
 model](docs/10-gem5.md)); that gate remains mandatory in the production plan.
 The native gem5 model and its smoke/architecture-gate tests are implemented
 and recorded as passing at the pinned revision ([docs/10-gem5.md](docs/10-gem5.md)
@@ -247,8 +251,10 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | GPU firmware processor (`GpuMcu`) | RTL-verified: pinned PicoRV32 (ISC) submodule, Chisel BlackBox + 16 KiB SRAM/MMIO/aperture subsystem, host boot/mailbox/context window, RV32I firmware with a four-context scheduler that configures the CP ring, rings the doorbell, waits for fences and switches/preempts contexts. The firmware also builds and submits a real `DISPATCH` (ring header + descriptor written through the aperture) and the test checks the kernel's 32 output words; it also has a real PicoRV32 IRQ mailbox mode (`start.S` handler + `retirq`) proved by `IRQ_STATS`. Verilator `--mcu-test` runs the full sequence (ready/heartbeat, mailbox ping+heartbeat, aperture read, CP ownership, TIMESTAMP+FENCE ring, head/status readback, mailbox and hardware preemption, context restore, second ring, firmware DISPATCH, IRQ mailbox) and `tests/run_gpu_mcu_sim.py` asserts every stage; gem5 keeps a functional (non-RV32I) model of the same window. See [docs/11-gpu-mcu.md](docs/11-gpu-mcu.md) |
 | Host integration | RV32I SoC passes CPU→GPU vecadd, 32×32 triangle (legacy MMIO and CP ring) and Sv39 vecadd; target is a GPU on the SoC interconnect sharing general-purpose system memory (UMA); no discrete PCIe/VRAM plan |
 | Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject on shared UMA memory; ISA/arch changes must pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (9 golden vectors, smoke test) before RTL — see [docs/10-gem5.md](docs/10-gem5.md). This is the functional L0 gate, not a timing model |
-| Graphics-GPU plan | Normative product plan for the current graphics-GPU program: P0–P5 phases, W1–W7 parallel workstreams, v1 graphics gap matrix and conflict rules — see [docs/21-graphics-gpu-plan.md](docs/21-graphics-gpu-plan.md) |
-| Real-GPU technique/history roadmap | Bring-up vs production-grade gap analysis, technique decisions D1–D14, G0–G8 reference with work packages/exit gates and the G0–G8 status — see [docs/13-real-gpu-roadmap.md](docs/13-real-gpu-roadmap.md) |
+| Project roadmap | Single live whole-project roadmap: current phase/board snapshot, architecture pillars, scenario workstreams, active/backlog/batch queue and verification discipline — see [docs/07-roadmap.md](docs/07-roadmap.md) |
+| Product scope and gap matrix | Graphics product scope, target architecture, workstreams, v1 gap matrix and conflict rules — see [docs/21-graphics-gpu-plan.md](docs/21-graphics-gpu-plan.md) |
+| Architecture reference | Generic GPU block decomposition, block-by-block mapping, A0–A6 phases and implementation notes — see [docs/22-modern-gpu-architecture.md](docs/22-modern-gpu-architecture.md) |
+| Technique decisions / history archive | Historical bring-up-vs-production gap analysis, D1–D14 decisions and G0–G8 work-package archive (non-live) — see [docs/13-real-gpu-roadmap.md](docs/13-real-gpu-roadmap.md) |
 | Verification plan | Layered V0–V5 strategy (unit → subsystem → SoC → calibrated gem5 → FPGA → CTS), evidence rules, current-stage table and milestones to total-system verification — see [docs/14-verification-plan.md](docs/14-verification-plan.md) |
 | Bazel host build path | Optional and additive (Bazel 7.4.1): `libaurora`, `aurora-prof`, Vulkan core libraries/tests, gem5 `manual` wrappers; sbt/Verilator/CMake/SCons unchanged — see [docs/bazel.md](docs/bazel.md) |
 | CI, coverage, formal | Local checks only (per project direction); Python + CTest + RTL system TBs, standalone benches for `SharedMem`/MMU/ROP/CP/TMU and seeded random int/FP/memory differentials; no formal, coverage or CI yet |
@@ -279,8 +285,10 @@ is not part of the graphics-GPU product, roadmap or claims.
 - [Vulkan 1.3 subset](docs/05-vulkan.md)
 - [Vulkan on the RTL simulator](docs/vulkan-rtl-backend.md)
 - [Verification](docs/06-verification.md)
-- [Roadmap](docs/07-roadmap.md)
-- [Real-GPU architecture roadmap](docs/13-real-gpu-roadmap.md) — gap analysis, technique decisions, G0–G8 phases
+- [Project roadmap (single live roadmap)](docs/07-roadmap.md)
+- [Product scope and gap matrix](docs/21-graphics-gpu-plan.md)
+- [Architecture reference](docs/22-modern-gpu-architecture.md)
+- [Technique decisions and historical archive](docs/13-real-gpu-roadmap.md) — historical G0–G8 material, not live status
 - [Layered verification plan (V0–V5)](docs/14-verification-plan.md) — evidence rules, current verification status, path to total-system verification
 - [Build and run](docs/08-build.md)
 - [Bazel build path](docs/bazel.md)

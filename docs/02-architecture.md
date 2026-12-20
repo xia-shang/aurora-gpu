@@ -404,7 +404,7 @@ trace `config` object carries `cluster_cus`/`num_clusters`.
 - **Architecture gate:** every new instruction or architecture change runs
   through the native gem5 model (RISC-V CPU + `AuroraGPU` SimObject) before
   RTL, using `thirdparty/aurora-gem5/tests/run_arch_gate.sh`; see
-  [`docs/07-roadmap.md` §4](07-roadmap.md) and
+  [`docs/07-roadmap.md` §7](07-roadmap.md) and
   [`docs/10-gem5.md`](10-gem5.md). gem5 is a git submodule at
   `thirdparty/gem5/`.
 - **Unit level:** Verilator testbenches for `SharedMem` atomics, MMU, ROP and

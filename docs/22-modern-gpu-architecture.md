@@ -1,11 +1,13 @@
 # Modern graphics/compute GPU architecture reference
 
-Status: **normative architecture reference for Aurora's next-generation
-decomposition** (2026-12-14). `docs/21-graphics-gpu-plan.md` remains the
-product/graphics plan. This document defines the generic block decomposition
-and phased plan for evolving Aurora toward the structure common to current
-desktop/mobile graphics GPUs, without referencing any vendor's proprietary
-material or using vendor-specific names in the design.
+Status: **architecture reference** (non-roadmap). The single live
+whole-project roadmap, phase/board status, active/backlog/batch queue is
+[`07-roadmap.md`](07-roadmap.md); product scope and v1 gap matrix are in
+[`21-graphics-gpu-plan.md`](21-graphics-gpu-plan.md); verification evidence is
+in [`06-verification.md`](06-verification.md). This document defines the
+generic block decomposition, architecture mapping and A0–A6 subsystem plan for
+evolving Aurora toward current desktop/mobile graphics GPU structure, without
+referencing any vendor's proprietary material or using vendor-specific names.
 
 ## 0. Ground rules and provenance
 
@@ -289,7 +291,11 @@ ISA differential for the implemented subset, a real CTS/dEQP subset run,
 performance counters grouped by the blocks/queues above, and formal checks
 for scheduler/VM paths.
 
-## 4. Implementation status
+## 4. Architecture implementation notes
+
+This section records subsystem-level architecture implementation detail and
+evidence pointers; it is not the live roadmap/board (see
+[`07-roadmap.md`](07-roadmap.md) and [`06-verification.md`](06-verification.md)).
 
 * **A1a — landed (`f7b5a3d`).** The command processor now translates ring,
   descriptor and TIMESTAMP traffic through per-context Sv39 page tables when
@@ -673,31 +679,9 @@ for scheduler/VM paths.
 
 * **G5.4 conservative robust access/null descriptors + image descriptor-array breadth — landed.** Core `robustBufferAccess` and `VK_EXT_robustness2::nullDescriptor` guard storage-buffer scalar/64/128-bit loads, stores and atomics with an all-or-nothing descriptor-range check using existing predicated `LDG`/`STG`/`ATOM` words and two published scratch pointers (zero-load/discard-store), so out-of-range/null reads return zero and writes/atomics are discarded (atomic results zero). Null storage/sampled image descriptors return zero/discard with `imageSize=(0,0)` and a valid 1x1 zero-page sampled descriptor matching sampled type/array/cube/volume shape; `robustBufferAccess2`/`robustImageAccess2`/core `robustImageAccess` remain false. `VK_EXT_descriptor_indexing` breadth extends to fixed 2..32 sampled/storage image arrays with warp-uniform dynamic sampled TEX descriptor selection (non-uniform sampled indexing remains false), per-lane non-uniform storage-image selection, partial binding, variable descriptor count, update-after-bind and `dstArrayElement` updates, with a trailing null slot for out-of-range indices; runtime arrays, separate-sampler arrays, 1-element image arrays, dynamic descriptor offsets and unsupported descriptor classes reject loudly. No new ISA word, MMIO window or RTL module is added; one SIMTCore fix latches the uniform TEX/TXL/TLD descriptor address from the active lane when the instruction issues (avoiding an inactive-lane read when the block has fewer lanes than the descriptor register index), and default compiler output plus all checked-in cycle contracts remain unchanged. Evidence: `robust_descriptor_host`/`robust_descriptor_rtl` (CTest 223.24 s, byte-identical 464-word dump, exact uint words and normalized image bytes, update-after-bind/variable/null cases; eight 5,097-cycle robust dispatches and one 8,169-cycle image-array dispatch on RTL), `spirv_compiler`, `llm_extensions`, `llvm_compiler`, fresh-build default contracts (smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D/L1I/L2 410/306/1,064), configured CTest 189 rows / 115 skip properties with `AURORA_SIM`; details in docs/06 §9 and docs/05 §5.4.
 
-## 5. Workload-driven execution order and board blueprint
+## 5. Roadmap and execution order pointer
 
-The task board and product plan are linked by real workload scenarios rather
-than by feature-name checklists. `docs/21-graphics-gpu-plan.md` §11 is the
-normative task/blueprint map (scenario → required blocks → Ready slices →
-active/review wave → backlog follow-ups → acceptance). At architecture level
-the order is:
-
-| Scenario | Primary architecture blocks | Phase focus | Ready/active follow-ups |
-|---|---|---|---|
-| Real-time 3D rendering | fixed-function graphics (raster/ROP), shader cluster, render-pass composition | A4 + A3 | Active batch-9 G6.9g.2 multi-subpass/input attachments and G6.5j.3 wide ROP early-Z/Hi-Z; verified G6.9g secondary buffers, G6.5j pair/quad ROP, A3.2 scalar/export; backlog G6.5j.4 full throughput/atomics and A3.4 scale-out |
-| Textured/material-heavy rendering | TMU, shared L1T/L0 caches, render backend | A3 + A4 | Active batch-9 G6.6q.3 shared read-only L0 texture cache and G6.6r.3 ASTC continuation; verified G6.6r.2 ASTC/partial copies, G6.6q shared L1T and G6.6s four-slice requester contexts; backlog G6.6q.4 physical 4 TMU/L0 icache |
-| General Vulkan compute (non-tensor) | SIMT compute/SIMD32, LSU/memory model, compiler/ICD, queues | A5 + A3 + A1 | Active batch-9 G5.4.2 descriptor-indexing/robustness breadth; verified G5.4 robust/null/fixed arrays, scalar64, vector128, subgroup and A5d.2 overlap; backlog G5 storage-image/BDA/memory-model and A3.4 scale-out |
-| Asset streaming and memory-bound work | L2 slices/fabric/controller, copy/DMA engine, MMU translation | A3 + A5 + A1 | Active batch-9 A5d.3 multi-ring async DMA, G4.2g.3 policy-hint emission and G4.4.3 nested PTE walks; verified G4.2g.2 128 B/compressed-backing/sideband and G4.4 two-stage/DTLB; backlog coherent fabric/ATS PRI/scanout/full DRAM protocol |
-| Multi-process OS/virtualization | front-end/contexts, firmware, unified virtual memory, interrupt/doorbell path | A1 + A2 | Active batch-9 A2h.2 multi-vector message-interrupt table and G7.4 firmware service split; verified A2h doorbell/MSI, DTLB invalidation, CP/GPU VM and A5d.2 overlap; backlog G7.5 kernel/driver ABI/NVM and full protected MSI-X/fabric ecosystem |
-| Architecture prediction and release | caches/fabric/controller/fixed-function + gem5/CTS/SoC verification | A6 | Batch-9 G8.4.2 offline structural event-hierarchy v5 merged local/review; verified v3/v4/v5 offline models and release-gate harness; backlog full gem5 event-queue/coherence integration, external-blocked dEQP-VK CTS, SoC/FPGA/release bundle |
-
-**Execution rule.** Each active slice is a bounded opt-in (or loudly rejected
-unsupported) increment that keeps the default 1 CU × 2 warp, serial ROP,
-legacy-RF, physical-pass-through behavior and every checked-in cycle contract
-unchanged; it must provide exact independent-model/emulator/RTL differentials,
-measured counters/cycles and explicit gaps. Ready tasks are scenario-driven and
-bounded; umbrella/follow-up/external-blocked items remain in Backlog until they
-can be split into such a slice. The integrator merges a wave through one
-combined rebuild/targeted regression, updates docs/06 and architecture/roadmap
-counts, pushes master and archives the board. Tensor/MMA/cooperative-matrix/AI
-acceleration stays outside the product plan and no vendor names, acronyms, code,
-tables or blobs are used.
+The live scenario→architecture execution order, active/review task queue,
+backlog and next-batch plan are maintained only in
+[`07-roadmap.md`](07-roadmap.md) §5–§6. This document is the architecture
+reference (blocks, gaps, A0–A6 subsystem plan and implementation notes).

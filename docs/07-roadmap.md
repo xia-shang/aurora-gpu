@@ -1,258 +1,235 @@
-# Aurora GPU — Roadmap
+# Aurora GPU — Project Roadmap
 
-Status: **bring-up baseline + production plan.** This document is the concise
-execution summary. The **normative product plan for the current graphics-GPU
-program** is [`21-graphics-gpu-plan.md`](21-graphics-gpu-plan.md) (P0–P5
-phases, W1–W7 workstreams, graphics gap matrix). The broader technique/history
-reference is [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) (gap analysis,
-technique decisions D1–D14, G0–G8 work packages); the **verification** plan is
-[`14-verification-plan.md`](14-verification-plan.md) (levels V0–V5, evidence
-rules, current-stage table). The older M0–M6 and P0–P8 milestones are kept only
-as clearly-labelled bring-up history and mapping.
+Status: **single live project roadmap** (last updated 2026-12-20, batch 8
+verified; batch 9 active). This is the only document that carries the current
+whole-project phase status, board state, active/review queue, backlog and
+next-batch plan. Detailed measured evidence stays in
+[`06-verification.md`](06-verification.md) §9; verification levels and evidence
+rules stay in [`14-verification-plan.md`](14-verification-plan.md); product
+scope and the v1 gap matrix stay in
+[`21-graphics-gpu-plan.md`](21-graphics-gpu-plan.md); the architecture
+reference stays in [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md);
+technique decisions and the historical G0–G8 work-package archive stay in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md).
 
-**G0 is complete on revision `73bf4e2`** (strict gate 14/14 PASS, manifest
-`build/g0/20261203T160702Z/manifest.json`). G1 is in progress, G2 is done for
-the shipped shader set, G3 has a first partial slice (G3.1/G3.3/G3.6/G3.7, including
-RTL divergence/reconvergence), and G8 has its first
-increment (release gate + conformance plan); G4–G7 have bring-up foundations
-only (Sv39 data-path MMU, general compute, raster/ROP, four-context MCU
-firmware) and none meets its exit gate. "Implemented" below means the
-documented bring-up workload runs at a fixed configuration; it is not a
-production claim. The normative G8 status is
-[roadmap §G8](13-real-gpu-roadmap.md#g8--validation-performance-conformance-and-release).
+**Maintenance rule:** update this file by replacing the current snapshot,
+architecture-pillar status, active queue and backlog sections as a coherent
+whole — do not append batch-by-batch roadmap copies or maintain parallel live
+status tables in other documents.
 
-Counts on this revision: **391 Python tests (5 skipped)**, **31 CTest entries**
-(8 skip without `aurora_sim`), plus the Verilator
-system/unit tests recorded in [verification §9](06-verification.md#9-measured-bring-up-results-simulator).
-Dates are deliberately absent: the plan is ordered by dependency and by the
-architecture gate in §4, not by calendar time.
+## 1. Current project snapshot
 
-## 1. What exists today (bring-up baseline)
+- **Target:** clean-room, vendor-neutral, SoC-integrated UMA **graphics GPU
+  with general Vulkan 1.3 compute** (headless first; OpenGL/Vulkan graphics,
+  shader/compute breadth, real memory hierarchy and firmware/OS integration).
+- **Verified pushed baseline:** combined batch 8 on origin master `6b2cd79`
+  (A2h doorbell/MSI, A3.2 scalar/uniform ALU + export bus, A5d.2 braided
+  graphics/compute overlap, G4.2g.2 128 B L2/compressed backing/policy
+  sideband, G6.6r.2 ASTC breadth). Local master also contains the batch-9
+  `G8.4.2 timing v5` merge (`46f93e2`), pending batch-9 combined verification
+  and push.
+- **Board:** Backlog 9 / Ready 0 / In progress 10 / Review 1 / Done 74.
+- **Verification snapshot:** Python **745 tests / 5 skipped**; configured
+  Vulkan CTest **189 rows / 115 `SKIP_RETURN_CODE` properties**; clean host
+  CTest `-E 'sim|rtl'` **67 rows (66 passed + `cts_deqp_api` skipped)**;
+  default build ABI `L2 275 / GpuMcu 240 / CP 437 / ROP 125 / CU 238`.
+- **Checked-in default contracts:** smoke vecadd **1,018** / saxpy **6,138** /
+  shared_reduce **3,066** cycles; G3 `g3_dual_mem` **297 grid cycles /
+  `max_pending=2`**; L1D **410** / L1I **306** / L2 **1,064** cycles.
+- **External blockers:** real dEQP-VK CTS requires operator-pinned
+  `DEQP_VK_BIN` (harness reports SKIP until supplied); FPGA/trial and full
+  timing/coherency flows remain later-stage work.
 
-- **RTL (`AuroraTop`):** 1–2 CUs × 2–4 warps × 32 lanes, L1I/L1D, 32 KiB
-  shared memory, lane coalescer, 32-bit atomics, per-CU Sv39 MMU on global data
-  accesses, command processor + DrawEngine, rasterizer, ROP, and the `GpuMcu`
-  PicoRV32 firmware processor (RTL-verified control path).
-- **RTL (`AuroraSoC`):** RV32I core, 4 MiB on-chip SRAM, AXI4-Lite CSR path,
-  two AXI4 memory masters, bare-metal firmware for MMIO and ring launches.
-- **Software:** AISA assembler/emulator, `libaurora` (mock + simulator
-  backends), Vulkan ICD with an LLVM-based SPIR-V→AISA compiler, host
-  reference backend and compute `SimBackend`, `aurora-prof` counter analyzer.
-- **Verification:** Python suite, CTest entries, Verilator system tests
-  (vecadd/atomics/coalescer/triangle/cube/MMU/CP/SoC/MCU), standalone module
-  benches for `SharedMem`, MMU, ROP and the CP, and the native gem5 L0 gate.
-  Coverage, formal and CI are absent.
+## 2. Product scope and definition of done
 
-The precise per-workload numbers, limits and caveats are in
-[verification §9](06-verification.md#9-measured-bring-up-results-simulator) and
-[verification plan §5](14-verification-plan.md#5-current-stage-what-is-verified-today).
-Do not read this inventory as a feature-complete GPU.
+### 2.1 In scope
 
-## 2. G0–G8 execution summary
+- Vulkan 1.3 graphics pipeline on the RTL path: primitive assembly/clip/cull,
+  top-left rasterization, early-Z/Hi-Z, stencil/depth, ROP blend/MRT/MSAA,
+  resolve, render passes/composition, rich TMU/texture/compression breadth.
+- General Vulkan compute (non-accelerator): storage buffer/image arrays and
+  atomics, descriptors/robustness, shared memory/barriers, scalar 64-bit and
+  bounded 128-bit vector memory, subgroup operations, compiler lowering and
+  real RTL execution.
+- Real GPU infrastructure: command processor/queue engines, firmware
+  scheduler/services, contexts/VMID/ASID, GPU MMU/TLB/PWC, IOMMU and
+  invalidation, protected doorbells/MSI, asynchronous DMA and overlap,
+  preemption/checkpoint, UMA SoC integration.
+- Reproducible verification: exact model/emulator/RefBackend/RTL
+  differentials, standalone benches, targeted/full suites, calibration timing
+  models, release gate and tracked conformance evidence.
 
-This table is the index; [roadmap §4](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan)
-is normative and defines work packages, deliverables, exit criteria, risks and
-explicit deferrals for every phase.
+### 2.2 Out of scope (non-legacy statement)
 
-| Phase | Status | Focus | Exit gate | V-levels |
-|---|---|---|---|---|
-| **G0** Baseline freeze, measurement, relabelling | **done** | Freeze the bring-up baseline: manifest, gate re-run, counter baseline, relabel; **no architecture change** | Manifest + evidence table; reproducible counters; no unsupported claim | V0/V1 current + gem5 L0 |
-| **G1** AISA v2, memory model, reference semantics | in progress | 128-bit warp-SIMT ISA, 64+ registers, uniform datapath, divergence/reconvergence, FP16/BF16/INT8 numerics, 64-bit flat addressing, scoped memory model; assembler, emulator, gem5 interpreter | Spec frozen; assembler round-trip; divergence + litmus vectors; gem5 L0 gate `--strict`; no RTL change needed | V0 + L0 |
-| **G2** LLVM shader compiler | done for the shipped shader set | SPIR-V → LLVM IR → AISA backend; liveness RA, uniform-branch policy; legacy compiler removed | All loader/CTest entries run on LLVM; differential evidence recorded before legacy removal; pinned LLVM 18 toolchain | V0 + V5 CTest |
-| **G3** Microarchitecture v2 | partial (G3.1/G3.3/G3.6/G3.7 first slice) | 4 schedulers/SM, GTO, scoreboards, operand collector, banked 256 KiB/SM RF, 16–32 warps, mask-stack reconvergence, MSHR/sectored L1, 64/128-bit LSU, banked shared memory, PMU | Unit/subsystem/system tests; calibrated model; occupancy/stall counters explain cycles; area/timing trial | V0/V1/V2 + V3 L1 |
-| **G4** Memory/UMA, MMU/IOMMU, coherence | partial | Sliced write-back L2 + controller + ECC + zero/constant compression; I/O-coherent L2, non-coherent L1; shared GPU MMU + PASID/ASID + I-fetch translation (32-bit code VA, shared per-CU port) + shootdown; RISC-V IOMMU; 48-bit VA/PA | Litmus on gem5+RTL; IOMMU isolation; UMA boot; I-fetch/shootdown; ECC injection | V1/V2 + formal + V3 L1 |
-| **G5** General Vulkan compute | partial | Storage buffers/images, atomics, shared memory, barriers, 64-bit integer/float where required, compute/graphics interop and robust feature validation; no matrix or AI accelerator | General-compute workloads on RTL and gem5 with counters; validation errors are failures; no host-only compute claim | V0/V1/V2 + V5 |
-| **G6** Graphics v2 on the RTL path | partial (G6.1 assembly, G6.4 ROP v2, G6.6b/c TMU landed; raster/ROP/MSAA/geometry open) | Primitive assembly/clip/cull, top-left + 2×2 quads + perspective-correct, early-Z/Hi-Z, 4× MSAA, ROP resolve/compression, real TMUs/texture cache, geometry staging; graphics on the RTL ICD | Pixel-exact triangle/cube/textured/MSAA on RTL; graphics CTS subset; no host-only graphics claim | V1/V2 + V5 |
-| **G7** Front-end, contexts, preemption, firmware | partial | RISC-V GSP firmware, multi-ring CP, per-process contexts/ASID/VMID, doorbells, boundary-first + compute workgroup-boundary preemption/restore (G7.7), per-context reset, power/clock gating; no RF/mid-DRAW save/restore | Multi-context isolation; bounded preemption latency; save/restore correct; reset recovers a hang; gem5 full-system context test | V1/V2 + V3 L1 |
-| **G8** Validation, performance, conformance, release | partial (G8.1 release gate + conformance plan) | UVM/random/formal, random ISA differential RTL-vs-emulator, coverage, PMU/perf tooling, tracked dEQP-VK CTS subset, stress/soak, release criteria; **consumes [`14-verification-plan.md`](14-verification-plan.md)** | V0–V5 green for the release config; every earlier gate re-runs from clean; CTS expected-failure list; release evidence bundle | V0–V5 + release gate |
+- No vendor code, tables, blobs, names or incompatible register layouts;
+  Apache-2.0 clean-room implementation only.
+- No graph/accelerator matrix-core or AI feature development; historical
+  accelerator assets remain unmaintained regression history only.
+- No discrete PCIe/VRAM, Windows display driver, ray tracing or mesh-shader
+  product commitment in the current target (SoC/UMA is the integration path).
+- Unsupported feature combinations must reject/fault loudly, never silently
+  fall back or rely on host-only claims.
 
-G0 now has a runnable evidence harness: `scripts/run_g0_gate.sh` writes a
-manifest with revision, tool versions, artifact hashes and per-step results.
-The current no-rebuild run is **partial** (the MCU row fails on a stale
-prebuilt simulator and gem5 L0 is not built); see
-[`15-g0-baseline.md`](15-g0-baseline.md). G0 is complete for the frozen
-baseline; the frozen-SHA rebuild run is green.
+### 2.3 Definition of done — "a real graphics GPU"
 
-G8.1 adds a release gate: `scripts/run_release_gate.sh` reuses the G0 matrix,
-adds the Vulkan/LLVM/litmus/G3/L2/gem5 rows, checks expected counts and
-artifact provenance, and writes a V0–V5 manifest with explicit SKIPs for stale
-or missing evidence. See [`17-release-gate.md`](17-release-gate.md) and the
-Vulkan subset plan [`17-conformance.md`](17-conformance.md). No CTS result or
-calibrated timing number exists.
+A release-ready milestone requires all of the following together:
 
-Ordering: G1 freezes the ISA before RTL/compiler ABI work; G2 may start on
-AISA v1 and finish on v2; G3 may overlap G2; G5 and G6 need G2+G3+G4; G7 needs
-G3+G4; G8 closes the program. The critical path is
-**G0 → G1 → G3 → G4 → G5 → G8**, with **G7** co-critical at release and **G2**
-the longest parallel tooling stream. The full workstream table is
-[roadmap §4.2](13-real-gpu-roadmap.md#42-dependencies-critical-path-and-parallel-workstreams).
+1. Real graphics work executes through CP/DrawEngine/rasterizer/ROP/TMU and the
+   Vulkan ICD on RTL, not only host reference paths, with byte-exact
+   RefBackend/RTL evidence on the supported matrix.
+2. General compute and graphics share correct memory, cache, MMU/IOMMU and
+   synchronization semantics with default contracts preserved.
+3. Front-end/context/firmware/queue/interrupt/VM isolation is hardware-validated
+   with bounded fault and recovery behavior.
+4. The whole-project roadmap has no unacknowledged gaps: every remaining item
+   is implemented with evidence, explicitly deferred in product scope, or
+   external-blocked with a named dependency.
+5. A clean-tree release gate reproduces builds/tests/manifests; conformance is
+   tracked honestly once a pinned CTS binary is available.
 
-All Vulkan work uses only the standard extensions selected in
-[roadmap D14](13-real-gpu-roadmap.md#d14--software-vulkan-13-core-subset--standard-extensions-cts-subset);
-an extension is advertised only when the RTL path executes it. No vendor or
-invented extension.
+## 3. Architecture pillars and current status
 
-## 3. Bring-up history: M0–M6 (not the plan)
-
-These milestones are **history**. They record what the bring-up baseline
-delivered; a ✅ means the documented bring-up workload runs at a fixed
-configuration, not that the production phase is complete. The production plan
-continues the work in G0–G8.
-
-| Milestone | State | What was delivered |
-|---|---|---|
-| M0 Skeleton | ✅ bring-up | Specs and subsystem docs, rootless toolchain bootstrap, Chisel elaboration, Verilator harness, assembler/emulator, Python suite |
-| M1 SIMT core | ✅ bring-up | ALU/FP/MEM/CTRL/MISC subset matches the emulator for the tested kernels; vecadd and branch_loop complete with `STATUS.done` |
-| M2 Compute | ✅ bring-up (bounded 2-D/3-D dispatch) | Workgroup dispatch with bounded 2-D/3-D grids/blocks and 3-D invocation builtins, 32 KiB shared memory, `BAR.SYNC`, 32-bit atomics, conservative coalescer; vecadd/SAXPY/reduction/atomics pass in RTL |
-| M3 Graphics | ✅ bring-up core path | VS → rasterizer → FS → ROP with depth/blend, triangle and depth/cube demos, 32×32 SoC triangle; rasterizer gaps in §5 |
-| M4 Vulkan | ✅ bring-up subset | ICD through the system loader, compute + headless graphics, `SimBackend` compute on RTL, FP16/INT8 storage and arithmetic, timeline/sync2, tracing |
-| M6 Host / SoC | 🟡 partial | RV32I + GPU SoC (4 MiB SRAM) passes vecadd, triangle, CP ring and Sv39 MMU; in-GPU PicoRV32 firmware processor RTL-verified (contexts, CP ownership, command-boundary preemption). Target: UMA system memory; PCIe/DRM are not planned |
-
-Milestone tags (`m1-compute`, `m2-compute`, `m3-graphics`, `m3-rop`, `m4-*`,
-`m5-*`, `m6-*`, `m7-*`) mark checkpoints, not completion claims.
-
-## 4. Validation policy and gem5 gate
-
-Aurora has a **native gem5 model of the GPU for full-system simulation**: a
-RISC-V CPU plus an `AuroraGPU` SimObject on shared UMA memory. It is a
-**functional** model with analytical timing (atomic DMA, fixed per-instruction
-adders), not a substitute for RTL and not a performance model. The authoritative
-document is [`10-gem5.md`](10-gem5.md); the layered plan is
-[`14-verification-plan.md`](14-verification-plan.md).
-
-### 4.1 Required flow for every new instruction or architecture change
-
-1. **Specify + golden vectors.** Update the ISA/architecture text, the
-   assembler/emulator (`sw/aurora_asm/`) and the golden vectors first. The
-   emulator is the functional reference.
-2. **Pass the gem5 L0 architecture gate.** Run
-   `thirdparty/aurora-gem5/tests/run_arch_gate.sh` against the native gem5
-   model. Current vectors: vecadd, saxpy_f32, relu, shared_reduce, atomic_sum,
-   isa_alu, isa_fp, isa_misc. The gate is pinned to
-   `thirdparty/gem5` (`fed0e07`); evidence is in [`10-gem5.md`](10-gem5.md) §10.
-3. **Then change and test the RTL/SoC.** RTL implementation, Verilator system
-   tests, standalone module benches where they exist, and an SoC run if the
-   change crosses the host interface.
-
-A change without gem5-gate evidence is **not accepted**, even if the emulator
-and RTL tests pass. Docs-only corrections are exempt. The gate applies to new
-ISA instructions, MMU/coalescer/cache protocol changes, memory-model changes,
-SoC-bus/UMA/memory-map changes, and new blocks (texture, DMA). Pure bug fixes that restore documented behaviour still
-need the existing test commands but not a new gate run.
-
-The functional gate (P0) stays mandatory in G0/G1. The calibrated timing model
-(V3) is added on top; it does not replace the gate and is **not started**.
-
-### 4.2 Bring-up-era plan (P0–P8): mapping and history only
-
-The P-phase table is kept because its completed work is the baseline the G
-phases build on. It is not the forward plan; use §2 for that.
-
-| Phase | Work | State (bring-up) | Continues as |
+| Pillar | Verified foundation | Active/review batch 9 | Remaining roadmap / backlog |
 |---|---|---|---|
-| P0. gem5 architecture gate | Pinned gem5 submodule + native `AuroraGPU` SimObject, config, firmware, `run_arch_gate.sh` | ✅ implemented; still mandatory | G0/G1 gate; V3 calibration added by G8 |
-| P1. Legacy accelerator path | Retained as unmaintained regression assets | 🟡 legacy only | none (out of product scope; see §8) |
-| P2. Memory and MMU | I-fetch translation (32-bit code VA, shared per-CU port), ASIDs/privilege, hardware A/D, wide/unaligned coalescing | 🟡 partial (Sv39 on global data + fetch; wide accesses serialised; no shared MMU/fetch uTLB) | G1 (semantics), G3/G4 (implementation) |
-| P3. Vulkan graphics on RTL | Graphics in `SimBackend`; top-left, perspective-correct, culling, far clip, early-Z | 🟡 partial (RTL ICD path with G6.1 assembly/clip/cull; top-left/perspective-correct/early-Z open) | G6 |
-| P4. Textures / MSAA | Texture unit, samplers, texture cache, MSAA resolve, format expansion | 🟡 partial (RTL TMU: `TEX`/`TXL`/`TLD`/`TEX.GRAD`, mips/LOD/bias, trilinear, sRGB, BC1–BC5, bounded ASTC LDR all 14 standard 2D footprints, address modes, depth compare, bounded rotated elliptical derivative-covariance 1/2/4/8-tap anisotropy for `TEX.GRAD` (fixed U-axis maximum 1/2/4/8 for `TEX`/`TXL`), bounded 3D/volume U/V/W anisotropy, shadow-compare anisotropy and implicit-LOD cube shadow compare, 4 KiB 2-way cache; host RefBackend; anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse/3D budget, ASTC HDR/non-standard footprints, GLSL 3D-shadow surface, 4 TMUs and RTL MSAA open) | G6 |
-| P5. Performance | Complete counter set, trace, reproducible `aurora-prof` reports | 🟡 partial (functional counters) | G8 |
-| P6. SoC / UMA integration | General-purpose system memory, memory map/coherence policy, interrupt controller, gem5 full-system | 🟡 partial (4 MiB SRAM SoC; UMA target) | G4 + G7 |
-| P7. Build system | Additive Bazel path for host software | ✅ implemented (additive) | G0 (kept; not a G gate) |
-| P8. LLVM shader compiler | SPIR-V → LLVM IR → AISA backend, legacy fallback | ⏳ not started / planned | G2 |
+| Front-end, queues, overlap, firmware | CP rings/contexts, A1c engine classes/WAIT_OTHER, firmware scheduler/kernel ring, A2c–A2h queue/completion/doorbell/MSI, A5b/A5c COPY/FILL, A5d async DMA, A5d.2 braided graphics/compute overlap | G7.4 firmware service split (`fwsvc`); A2h.2 multi-vector message-interrupt table (`msix2`); A5d.3 multi-ring/multi-outstanding async DMA (`dmaq2`) | G7.5 kernel/driver ABI, live NVM/update boundaries, full multi-queue/protected MSI ecosystem; hardware completion-ring breadth |
+| Shader cluster / CU / RF | Banked RF/operand collector, A3.2 opt-in scalar/uniform ALU + 16-record export bus, scalar 64-bit, bounded 128-bit global memory, wave32 subgroup, divergence/scoreboard/scheduler benches | — (A3.4 backlog) | A3.4 4-scheduler SM, 64+ GPR/thread RF, wave64 and full scalar/uniform scheduler split |
+| Memory/cache/controller | L1D/L1I v2 32 KiB 2-way + MSHR/sectors, L2 1/2/4/8/16 slices, banked/pipelined/QoS, ECC scrub, compression, MEMCTL controller, opt-in 128 B L2/compressed backing/policy sideband | G4.2g.3 cache-policy hint emission (`policyhints`) | Coherent I/O fabric, full multi-outstanding DRAM protocol, L1 128 B lines, in-instruction policy breadth |
+| MMU / IOMMU / virtualization | Per-CU Sv39, CP-VM, shared GPU MMU/TLB/PWC, device IOMMU, graphics two-stage `TS_MMU_*`, bounded DTLB invalidation `DTLB_*` | G4.4.3 nested stage-1 PTE GPA walks (`nestedmmu`) | G4.3/G4.4.4 coherent fabric/ATS-PRI across engines, scanout translation, MCU IOMMU unification, hardware A/D, PCIe-class page-request path |
+| Graphics fixed-function / ROP / render pass | PA/clip/cull, top-left/quads, interpolated varyings, early-Z/Hi-Z, 4×/8× MSAA, depth/stencil resolves, dynamic rendering, G6.9g secondary buffers, G6.5j opt-in pair/quad 1× ROP | G6.9g.2 multi-subpass/preserve/input attachments (`rpsub2`); G6.5j.3 wide ROP early-Z/Hi-Z continuation (`ropez2`) | G6.5j.4 full 4–8 px/cycle throughput/per-fragment atomics, dependency/attachment breadth, geometry/tessellation decision only after measurement |
+| Textures / TMU / compression | RGBA8/BC1–BC5, all-14 standard ASTC LDR, G6.6r.2 1..3 partitions/8 non-standard footprints/HDR-profile-to-UNORM8/partial copies, arrays/cube/3D, anisotropy/shadow compare, shared cross-CU L1T, four-slice requester contexts | G6.6q.3 shared read-only L0 texture cache (`tmult0`); G6.6r.3 ASTC 4-partition/float-surface continuation (`astc3`) | G6.6q.4 physical 4 TMUs/SM + shared L0 instruction cache, MMU-translated texture addresses, compressed-volume/remaining HDR breadth |
+| Vulkan compiler / ICD / general compute | LLVM SPIR-V→AISA pipeline, graphics+compute ICD, dynamic rendering/query/sync2/timeline, copy_commands2, G6.9g, G5.4 robust access/null descriptors + fixed image arrays, scalar64, subgroup, storage images | G5.4.2 descriptor-indexing/robustness breadth (`g542desc`) | G5 umbrella storage-image format/atomic breadth, RTL BDA path, memory-model scope semantics, broader shader/conformance breadth |
+| Timing / verification / release | Offline analytical v3/v4 + structural event hierarchy v5 (`G8.4.2` merged local/review), host/configured CTest/Python, standalone benches, release gate, tracked CTS harness | Review: G8.4.2 timing v5 (`timingv5`) | Full gem5 event-queue/coherence integration, external-blocked dEQP-VK CTS subset, SoC V2 matrix, FPGA trial, release bundle hardening |
 
-Historical rationale (still true for P0): the gate came before architecture
-work, P1 was the nearest product-facing gap, P2 removed memory-model limits,
-P3/P4 were meant to make RTL graphics real, P6 changed the memory map, and P7
-was deliberately additive. The G plan reorders the *production* work: ISA and
-compiler first (G1/G2), then microarchitecture and memory (G3/G4), then
-general compute/graphics/front-end (G5–G7), with verification closing each phase.
+## 4. Whole-project phase plan
 
-## 5. Bring-up gaps (current state, not the full production gap list)
+These phases are the single project-level plan; subsystem detail is in the
+architecture reference, not a second roadmap.
 
-These are the concrete gaps in today's vertical slice. The production gap
-analysis (what a real GPU does instead, and the tradeoffs) is
-[`13-real-gpu-roadmap.md` §2](13-real-gpu-roadmap.md#2-gap-analysis-bring-up-baseline-vs-production-grade-gpu).
+| Phase | Goal | Current state | Exit criteria / next gate |
+|---|---|---|---|
+| **P0 Scope & documentation freeze** | Freeze graphics+general-compute product scope, clean-room rules, de-legacy product docs | Done | Product scope stable; no vendor or accelerator product claims |
+| **P1 Foundation: memory, MMU, SM, CPU/SoC** | Real cache hierarchy, controller, MMU/IOMMU, banked RF, dispatch, SoC/UMA | Largely landed through batch 8; active G4.4.3/G4.2g.3/G5.4.2/G6.6q.3 | Nested translation, policy hints, descriptor breadth, coherent fabric/ATS-PRI/scanout backlog |
+| **P2 Fixed-function graphics v2** | RTL PA/raster/early-Z/Hi-Z/ROP/MSAA/render-pass/TMU/compression breadth | Landed core through batch 8; active G6.9g.2/G6.5j.3/G6.6r.3 | Multi-subpass/input attachments, wide early-Z/throughput/atomics, ASTC continuation, geometry decision |
+| **P3 Front-end, contexts, firmware, driver** | Real queues/engines/firmware services/interrupts/DMA/preemption/OS ABI | Landed A1/A2/A5 layers; active G7.4/A2h.2/A5d.3 | Firmware service split, multi-vector interrupts, multi-ring DMA, kernel/driver ABI and NVM boundaries |
+| **P4 Vulkan 1.3 graphics+compute conformance** | Feature-complete supported subset, validation/negative matrices, descriptor/shader breadth, tracked CTS | Broad bounded subset, no CTS result; active G5.4.2/G6.9g.2/G6.6r.3 | Close bounded gaps, verify every advertised feature on the real RTL/ICD path, run pinned CTS subset |
+| **P5 Verification, timing, release** | Reproducible release gate, structural timing/cycle model, SoC/FPGA flow, honest conformance | v3/v4/v5 offline models and release gate; G8.4.2 in review | Full event/coherence timing integration, clean-tree release bundle, SoC/FPGA evidence where available |
 
-| # | Gap | State / consequence |
+## 5. Scenario-driven workstreams and current queue
+
+| Scenario | Representative workloads | Active/review batch 9 | Verified foundation | Backlog / next split |
+|---|---|---|---|---|
+| Real-time 3D rendering | Engine frames, materials, shadows, MSAA, UI compositing | G6.9g.2 multi-subpass/input attachments (`rpsub2`); G6.5j.3 wide ROP early-Z/Hi-Z (`ropez2`) | G6.9g secondary buffers, G6.5j pair/quad 1× ROP, A3.2 scalar/export, MSAA/early-Z/Hi-Z/varying/resolve breadth | G6.5j.4 full 4–8 px/cycle throughput/atomics; A3.4 scale-out; geometry/state breadth |
+| Textures, materials, shadowed scenes | Mip/trilinear/anisotropy, cube/array/3D shadows, compressed assets, alpha-to-coverage | G6.6q.3 shared read-only L0 texture cache (`tmult0`); G6.6r.3 ASTC continuation (`astc3`) | G6.6r.2 ASTC breadth/partial copies, all-14 LDR, shared L1T, four-slice requesters, volume/cube/anisotropy/shadow compare | G6.6q.4 physical 4 TMUs/SM + shared L0 instruction cache; remaining HDR/compressed-volume breadth |
+| General Vulkan compute | Post-processing, blur/tonemap, particle/physics, storage-image/atomic workloads | G5.4.2 descriptor-indexing/robustness (`g542desc`) | G5.4 robust access/null + fixed image arrays, scalar64/`shaderInt64`, 128-bit vectors, subgroup, storage images, A5d.2 overlap | G5 umbrella storage-image/atomic breadth, RTL BDA, memory-model scopes; A3.4 scale-out |
+| Asset streaming & memory-bound | Uploads/mip copies, staging, cache/DRAM-bound kernels | A5d.3 multi-ring DMA (`dmaq2`); G4.2g.3 policy-hint emission (`policyhints`); G4.4.3 nested PTE walks (`nestedmmu`) | G4.2g.2 128 B L2/backing/sideband, MEMCTL, ECC/policy, A5d DMA, two-stage/DTLB | G4.3/G4.4.4 coherent fabric/ATS-PRI/scanout/MCU IOMMU; full DRAM protocol |
+| Multi-process, virtualization, OS | Multiple contexts/apps, isolation, doorbells/interrupts, preemption | A2h.2 multi-vector interrupt table (`msix2`); G7.4 firmware service split (`fwsvc`) | A2h doorbell/MSI, DTLB invalidation, CP/GPU VM, shared MMU/PWC, firmware scheduler/kernel ring, A5d.2 overlap | G7.5 kernel/driver ABI, NVM/live-update, full protected MSI-X/fabric ecosystem |
+| Architecture prediction & release | Regression prediction, calibration, conformance/release evidence | Review: G8.4.2 structural event-hierarchy timing v5 (`timingv5`, merged local) | Offline v3/v4/v5 models, release gate, tracked CTS harness SKIP, host/configured suites | Full gem5 event-queue/coherence integration, pinned CTS subset (external), SoC V2/FPGA/release bundle |
+
+## 6. Board state, active batch and next batch
+
+### 6.1 Board columns
+
+| Column | Count | Meaning |
 |---|---|---|
-| 1 | Divergence/reconvergence | **G3.3/G3.3b RTL slice landed:** `BSSY`/`BSYNC`/`PBREAK` with a per-warp mask stack (depth 8), a bounded continuation list, `BALLOT.SYNC`/`MATCH.ANY`/all six `REDUX` selectors over the active/path mask, and per-lane `EXIT` codes via `S2R %exitcode`. **G2.4 compiler slice landed:** the LLVM pipeline lowers structured non-uniform branches and loops to those regions. Missing: per-thread PCs (deferred), unstructured/irreducible CFG, and compiler lowering of the subgroup ops |
-| 2 | I-fetch MMU | **G4.4b RTL slice landed:** global `LDG`/`STG` and instruction fetch translate under `useMmu` when `MMU_ENABLE=1`; the L1I is PA-indexed/tagged, fetch faults map to ISA code 3 and `MMU_FAULT[17]` is `exec`. Code VA is 32-bit; shared/constant accesses stay physical and there is no fetch uTLB or shared GPU MMU yet |
-| 3 | MMU details | 1 GiB/2 MiB/4 KiB leaves work; the G4.4 first increment adds ASIDs, global entries, flush-by-ASID and U/S+SUM/MXR checks. Hardware A/D updates and remote/device shootdown remain; Sv39 only (39 translated bits of the 48-bit container) (G4) |
-| 4 | Coalescer phase 2 | Only 4-byte-aligned global 32-bit accesses group; same-word stores, >4-byte widths, unaligned lanes, atomics and shared/constant use the serialised fallback; one outstanding request (G3) |
-| 5 | 64-bit/128-bit memory | `LDG`/`STG`/`LDS`/`STS`/`LDC` with `typ=6/7` are aligned 32-bit word transactions on the serialised lane path (no line coalescing). `LDGSTS`, `LDL`, `STL`, `LDSM` remain unimplemented (G3/G5) |
-| 6 | Textures / MSAA | **RTL TMU increments 1–8 (G6.6b–i):** class-5 `TEX`/`TXL`/`TLD`/`TEX.GRAD` execute on a per-CU TMU with a 4 KiB 2-way read-only cache (2 MSHRs), RGBA8/BC1–BC5/bounded ASTC LDR all 14 standard 2D footprints nearest/bilinear/trilinear, mips/LOD/bias, sRGB, address modes, depth compare (all ops, R8/R16/D16/D32, 2×2 linear PCF) and bounded anisotropic filtering (derivative-ratio U/V major-axis selection and 1/2/4 taps for `TEX.GRAD`; fixed U-axis maximum for `TEX`/`TXL`), all on the exact Q16.16/integer contract; raw, TB and ICD tests compare against the fixed-point model. Full rotated elliptical anisotropy (arbitrary eigenvector direction/minor-axis filtering), ASTC HDR/non-standard footprints, 4 TMUs/SM and RTL MSAA remain open |
-| 7 | Vulkan graphics on RTL | **Landed for the triangle/cube subset (G6):** `vkCmdDraw` on `AURORA_VK_BACKEND=sim` drives the A20 rasterizer, AISA VS/FS and RTL ROP (64×64 demos, pixel-checked). Textures, MSAA, geometry and early-Z remain; the non-ICD `tests/graphics/` demos still exercise the raw stage scripts |
-| 8 | Rasterizer features | G6.1 assembly/clip/cull landed in front of the rasterizer; the rasterizer itself has no top-left fill rule, perspective-correct interpolation or early-Z, and depth is copied from v0 and tested in the ROP (G6) |
-| 9 | Legacy matrix acceleration | Out of product scope; retained as unmaintained regression only, not a roadmap driver |
-| 10 | Legacy matrix API path | Out of product scope; not advertised or developed |
-| 11 | Atomics/fences | 32-bit only in RTL; the SoC AXI bridge does a best-effort RMW, so device-scope atomicity across masters is phase 2; `MEMBAR` is a no-op (G4) |
-| 12 | L2 integration | Shared 256 KiB **4-way set-associative** write-back L2 integrated in `AuroraTop` (G4.2): exact LRU, four MSHR fill entries (merge + hit-under-miss), all device masters merge into one stream, atomics are forwarded, MMU/CP/raster/ROP traffic passes through, dirty lines flush at host-visible boundaries, `L2_*`/MSHR counters; hashed slices/banks, ECC, sectors and a memory controller remain G4.2 |
-| 13 | Host platform / UMA | The SoC shares 4 MiB on-chip SRAM; general-purpose system memory (DRAM/UMA), its coherence policy and the SoC interrupt controller are not implemented (G4/G7) |
-| 14 | Verification depth | No Chisel module unit tests, no random ISA differential RTL-vs-emulator, no functional coverage, no formal, no CI (per project direction) (G8) |
-| 15 | Product claims | No Vulkan CTS, benchmark or hardware-FLOPS claim; the perf counters are a functional snapshot, not a PMU (G8) |
-| 16 | Launch geometry | Bounded 2-D/3-D dispatch landed across the AISA/CP/host/CU path (per-axis grid/block fields, x-fastest order, 3-D invocation builtins, `dispatch3d_host`/`dispatch3d_rtl`); larger limits remain future work (G7) |
-| 17 | GPU firmware processor | Implemented and RTL-verified for the bring-up scope: PicoRV32, four contexts, mailbox, CP ownership, command-boundary preemption, context restore (`--mcu-test`, 26 stages). Production gaps: MCU I-cache/MPU/ECC, hardware multi-ring contexts, mid-command preemption, IOMMU on the aperture, interrupt-driven mailbox, power/clock gating — see [docs/11-gpu-mcu.md](11-gpu-mcu.md) (G7) |
+| Backlog | 9 | Umbrella/follow-up/external-blocked work; split before launch |
+| Ready | 0 | No unlaunched bounded slice; batch 9 wave is in progress/review |
+| In progress | 10 | Active batch-9 worktrees |
+| Review | 1 | G8.4.2 timing v5 merged locally, awaiting batch-9 combined verification/push |
+| Done | 74 | Merged, combined-verified, documented and pushed |
 
-## 6. Non-goals
+### 6.2 Batch 9 active/review queue
 
-### 6.1 Bring-up baseline
+| Task | Branch / worktree | Status | MMIO reservation |
+|---|---|---|---|
+| G5.4.2 descriptor-indexing/robustness breadth | `feature/g542desc` / `g542desc` | In progress | `0x2540..0x259f` (if needed) |
+| G4.4.3 nested two-stage stage-1 PTE GPA walks | `feature/nestedmmu` / `nestedmmu` | In progress | `0x25a0..0x25ff` (if needed) |
+| G6.6q.3 shared read-only L0 texture cache | `feature/tmult0` / `tmult0` | In progress | `0x2600..0x265f` (if needed) |
+| G6.5j.3 wide ROP early-Z/Hi-Z continuation | `feature/ropez2` / `ropez2` | In progress | `0x2660..0x26bf` (if needed) |
+| G8.4.2 structural cache/event timing v5 | `feature/timingv5` / `timingv5` | Review (merged local) | none |
+| A2h.2 multi-vector message-interrupt table | `feature/msix2` / `msix2` | In progress | `0x26c0..0x271f` (if needed) |
+| G6.9g.2 multi-subpass and input attachments | `feature/rpsub2` / `rpsub2` | In progress | `0x2720..0x277f` (if needed) |
+| G7.4 firmware service split breadth | `feature/fwsvc` / `fwsvc` | In progress | `0x2780..0x27df` (if needed) |
+| A5d.3 multi-ring/multi-outstanding async DMA | `feature/dmaq2` / `dmaq2` | In progress | `0x27e0..0x283f` (if needed) |
+| G6.6r.3 ASTC 4-partition/float-surface breadth | `feature/astc3` / `astc3` | In progress | `0x2840..0x289f` (if needed) |
+| G4.2g.3 cache-policy hint emission breadth | `feature/policyhints` / `policyhints` | In progress | `0x28a0..0x28ff` (if needed) |
 
-- Full Vulkan conformance or a CTS pass (no CTS run).
-- Windows/display drivers, ray tracing, video decode.
-- Host cache coherence, ECC and IOMMU are **not implemented**; they are G4
-  requirements, not permanent non-goals. The v1 UMA assumption is explicit
-  fences/uncached mappings.
-- Performance targets or hardware FLOPS numbers.
-- Discrete PCIe/VRAM cards, MSI-X and Linux DRM: not part of this roadmap. A
-  PCIe transport is at most an optional long-term note in
-  [`09-host-integration.md`](09-host-integration.md).
+### 6.3 Backlog (9 items)
 
-### 6.2 Deferred in the production plan
+| Backlog item | Type | Promotion trigger |
+|---|---|---|
+| A3.4 4-scheduler SM, 64+ GPR/thread RF and multi-scheduler shell | Scale-out follow-up | Bounded opt-in scheduler/RF slice with default-cycle proof and exact corpus |
+| G6.2/G6 graphics-v2 umbrella | Umbrella | Split by concrete real-scenario gap; hardware geometry/tessellation decision only after measurement |
+| G7.5 kernel/driver ABI, live NVM/update and remaining firmware services | Follow-up after G7.4 | Bounded kernel ABI or NVM/update slice with firmware/RTL/driver tests |
+| G5 general-compute breadth without accelerator cores | Umbrella | Concrete storage-image/atomic, RTL BDA or memory-model slice after G5.4.2 |
+| G8.3–G8.7 SoC V2 matrix, FPGA trial, CTS subset and release gate | Release umbrella (part external/flow-blocked) | Long-budget SoC/fault/FPGA or clean-tree release slice; CTS requires pinned binary |
+| G6.6q.4 production 4 TMUs/SM and shared L0 instruction cache | Follow-up after G6.6q.3 | Active L0 texture-cache slice lands and remaining gap is bounded |
+| G4.3/G4.4.4 coherent I/O fabric, ATS/PRI across engines and scanout translation | Follow-up after G4.4.3 | Active nested PTE walk lands; remaining fabric/engine path bounded |
+| G6.5j.4 full 4–8 px/cycle ROP throughput and per-fragment atomics | Follow-up after G6.5j.3 | Active wide early-Z/Hi-Z slice lands with measured headroom |
+| G6.8/G8 tracked dEQP-VK CTS subset on RTL | External-blocked | Operator supplies pinned `DEQP_VK_BIN` and validation setup |
 
-Full CTS conformance (a tracked subset is the target), ray tracing, mesh
-shaders, video, multi-GPU, chiplets, per-thread-PC independent thread
-scheduling, TBDR, sparse matrix formats, FP64 and vendor-specific extensions.
-The full list is
-[`13-real-gpu-roadmap.md` §6.1](13-real-gpu-roadmap.md#61-non-goals-for-the-real-gpu-v2-program).
+### 6.4 Batch 10 Ready-queue promotion pipeline
 
-### 6.3 What would make it a toy
+When batch 9 closes (all 11 slices merged, one unified rebuild/targeted
+regression, docs/06 evidence and push complete), promote the next bounded Ready
+wave from §6.3. Seed candidates:
 
-The explicit failure-mode list is
-[`13-real-gpu-roadmap.md` §6.2](13-real-gpu-roadmap.md#62-what-would-make-it-a-toy):
-a scalar-only matrix API, no divergence, no L2/MSHRs, no coherence story,
-no contexts/preemption, host-only graphics, no texture/MSAA, a functional-only
-gem5 model used for performance claims, an LLVM-based shader compiler as the
-only compiler, claims without CTS/workload/counters, and no implementation
-target.
+| Candidate slice | Scenario | Acceptance focus |
+|---|---|---|
+| G6.6q.4a physical four-TMU/SM or coherent shared L0 instruction-cache increment | Textures/materials | Exact cache/requester semantics, measured contention/coherence, loud unsupported modes, default contracts unchanged |
+| G6.5j.4a bounded per-fragment atomics or wide MSAA/MRT pairing | Real-time 3D | Byte-exact serial equivalence, hazard/ordering matrix, measured speedup and fallback |
+| G5.xa storage-image format/atomic breadth or RTL BDA path | General compute | Feature/query/validation matrix, RefBackend/RTL differentials, explicit loud gaps |
+| G7.5a kernel/driver ioctl ABI or live NVM/update boundary | Multi-process/OS | Firmware/driver/RTL tests, fault/power-fail matrix, legacy paths/cycles unchanged |
+| G8.4.2a partial gem5 event-queue/coherence integration or release-bundle hardening | Architecture/release | Reproducible structural validation, clean-tree manifest, honest non-full-engine scope |
+| G6.9g.3 render-pass dependency/attachment breadth or bounded geometry/state slice | Real-time 3D | Strict Vulkan validation + RefBackend/RTL pixels, unsupported forms loud |
 
-## 7. Where to start
+Ready tasks are created only after batch-9 combined verification; each carries
+scenario, owned files, acceptance and a free MMIO reservation. Batch-10 agents
+run in parallel worktrees with the same no-merge/push, clean-branch and evidence
+rules. Batches 11+ repeat until every backlog item is implemented with evidence
+or explicitly external-blocked/archived.
 
-- Production plan and technique decisions: [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md).
-- Verification levels, evidence rules and current coverage:
-  [`14-verification-plan.md`](14-verification-plan.md).
-- Exact bring-up commands: [`06-verification.md`](06-verification.md).
-- gem5 model and L0 gate: [`10-gem5.md`](10-gem5.md).
-- Current vs target architecture: [`02-architecture.md`](02-architecture.md).
-- SoC/UMA contract: [`09-host-integration.md`](09-host-integration.md).
-- Why gem5 gates ISA changes: §4 above.
+## 7. Verification, build and delivery discipline
 
-## 8. Legacy, out of product scope
+- **Evidence:** every feature is verified through exact model/emulator/
+  RefBackend/RTL differentials plus negative/loud-rejection matrices; detailed
+  runtime tables live in [`06-verification.md`](06-verification.md) §9 and
+  [`perf.md`](perf.md). A SKIP is not a pass.
+- **Default contracts:** the fast default profile (1 CU × 2 warps, serial ROP,
+  legacy RF/physical pass-through unless opted in) must keep smoke
+  `1,018 / 6,138 / 3,066`, G3 `297 / max_pending=2`, L1D `410` / L1I `306` /
+  L2 `1,064`; every new feature is opt-in or loudly rejected when unsupported.
+- **Build safety:** all heavy elaboration/Verilator builds use
+  `JOBS=2 scripts/build_sim.sh` under the shared lock
+  `/tmp/opencode/aurora-build.lock`; never run raw concurrent high-job builds.
+- **Branch/board workflow:** one branch/worktree per bounded slice; agents
+  commit with the required trailer, never merge/push master and leave branches
+  clean. The integrator merges sequentially, resolves MMIO/document conflicts,
+  runs one combined rebuild + targeted regression, updates `06-verification.md`
+  and this roadmap, pushes master and archives Done tasks.
+- **MMIO ownership:** all host windows remain disjoint; active/reserved ranges
+  are assigned before launch and checked by `tests/test_host_regs.py`.
+- **Clean-room/legal:** Apache-2.0-only files; no vendor names, code, tables,
+  blobs or incompatible layouts; unsupported combinations fail loudly, no
+  host-only claims.
+- **gem5 gate:** new ISA/architecture changes must pass the native gem5
+  architecture gate before RTL (`docs/10-gem5.md`); the gate remains mandatory.
 
-The bring-up accelerator path is retained as unmaintained regression history.
-It does not gate this roadmap, is not advertised and is not developed further.
+## 8. Document map and maintenance boundaries
 
-- **M5 AI (legacy):** INT8 + FP16 `MMA.M16N8K16` in assembler/emulator/gem5/RTL;
-  tiled GEMM kernels; numerics and RTL/emulator differentials; 64/128-bit
-  shared staging. Open legacy items: BF16/FP8/TF32/INT4, `ldmatrix`/swizzle,
-  async copies, RTL cooperative matrix, multi-warp MMA.
-- **MMA gap (legacy):** INT8 and FP16 `M16N8K16` in RTL and gem5 (FP16 is a
-  16-cycle FP32 chain); TF32/`MMA.SYNC`/`WMMA.LOAD`/`WMMA.STORE` reserved; no
-  packed INT8 destination; the unit stays gated out of the default Verilator
-  config.
-- **Cooperative matrix (legacy):** `VK_KHR_cooperative_matrix` is advertised
-  for 16×16×16 Subgroup tiles and lowered to two `MMA.M16N8K16` ops; the Vulkan
-  runtime executes the lowering on the RefBackend. The RTL `SimBackend` path,
-  packed-fragment staging (`LDSM`/`WMMA.LOAD`) and wider-K encodings remain
-  open and are not planned.
-- **gem5 gate (legacy):** the `mma_f16` vector is a legacy regression vector and
-  is not part of the product gate list in §4.1.
+| Document | Role | Update rule |
+|---|---|---|
+| [`07-roadmap.md`](07-roadmap.md) (this file) | Single live whole-project roadmap, board state, active/backlog/batch queue | Replace current sections coherently per batch; no parallel roadmap copies |
+| [`06-verification.md`](06-verification.md) | Measured verification evidence, per-feature rows and exact counts | Append per-feature evidence rows; update summary counts |
+| [`14-verification-plan.md`](14-verification-plan.md) | V0–V5 verification levels, evidence rules, current-stage outline | Update for verification-process changes |
+| [`21-graphics-gpu-plan.md`](21-graphics-gpu-plan.md) | Product scope, target architecture, workstreams, v1 gap matrix, conflict rules | Update for product-scope/gap-matrix changes only; no live status |
+| [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) | Architecture decomposition, block mapping, A0–A6 architecture reference and implementation notes | Update for architectural/subsystem detail; no board/roadmap snapshot |
+| [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) | Technique decisions D1–D14 and historical G0–G8 work-package/evidence archive | Historical reference only; do not update live status |
+| `01`–`05`, `09`–`12`, `17`–`20`, subsystem docs (`cp-abi.md`, `perf.md`, `mmu-integration.md`, etc.) | Specifications, ABIs, implementation detail, measurements | Update when the corresponding subsystem/interface changes |
+
+## Legacy, out of product scope
+
+The bring-up accelerator path (legacy matrix instructions, legacy AI kernels,
+legacy cooperative-matrix validation) is retained as unmaintained regression
+history only. It does not gate this roadmap, is not advertised, and is not
+extended. See the historical archive in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) for the preserved material.

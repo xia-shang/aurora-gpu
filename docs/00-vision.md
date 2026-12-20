@@ -72,14 +72,14 @@ the verification plan is [`14-verification-plan.md`](14-verification-plan.md)
 These checkpoints record what the bring-up baseline delivered. A ✅ means the
 documented bring-up workload runs at a fixed configuration; it is **not** a
 production-completion claim for the matching G phase. The forward plan is
-G0–G8 in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md).
+Tracked in the single live roadmap [`07-roadmap.md`](07-roadmap.md); the G0–G8 work packages are preserved as history in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md).
 
 | Bring-up milestone | Checkpoint met |
 |---|---|
 | M0 Skeleton | ✅ Toolchain bootstrap, specs, Chisel elaboration, Verilator harness |
 | M1 SIMT core | ✅ AISA core executes ALU/FP/load-store/branch programs in Verilator |
 | M2 Compute | ✅ Workgroup dispatch, shared memory, barriers, 32-bit atomics; vector-add, SAXPY and atomic_sum pass |
-| M3 Graphics | ✅ Triangle pipeline in RTL produces a PPM/PNG framebuffer in Verilator, with depth test and blending (bring-up rasterizer limitations remain in [`07-roadmap.md` §5](07-roadmap.md#5-bring-up-gaps-current-state-not-the-full-production-gap-list)) |
+| M3 Graphics | ✅ Triangle pipeline in RTL produces a PPM/PNG framebuffer in Verilator, with depth test and blending (scope/status are tracked in [`07-roadmap.md`](07-roadmap.md)) |
 | M4 Vulkan | ✅ Bring-up compute + headless graphics subset runs through the real Vulkan loader (triangle and depth-tested cube); compute also runs on the RTL backend. The legacy matrix-extension path is out of product scope (see below) |
 | M6 Host / SoC | 🟡 RV32I + GPU SoC delivered (AXI4-Lite/AXI4, MMIO and CP ring, 4 MiB SRAM), and the in-GPU PicoRV32 firmware processor is RTL-verified for four-context, command-boundary preemption. Target is SoC/UMA system memory; PCIe/DRM are not near-term items |
 
@@ -94,7 +94,7 @@ is not verified today is in
 
 New ISA instructions and architecture changes must pass the native gem5
 architecture gate (RISC-V CPU + `AuroraGPU` SimObject) before RTL; see
-[`docs/07-roadmap.md` §4](07-roadmap.md) and [`docs/10-gem5.md`](10-gem5.md).
+[`docs/07-roadmap.md` §7](07-roadmap.md#7-verification-build-and-delivery-discipline) and [`docs/10-gem5.md`](10-gem5.md).
 
 ## Legacy, out of product scope
 

@@ -63,7 +63,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
    `AuroraGPU` SimObject) via
    `thirdparty/aurora-gem5/tests/run_arch_gate.sh`, and only then the RTL/SoC
    tests. A change without gate evidence is not accepted. See
-   `docs/07-roadmap.md` §4 and `docs/10-gem5.md` (owned by the gem5
+   `docs/07-roadmap.md` §7 and `docs/10-gem5.md` (owned by the gem5
    workstream); the recorded L0 result is in `docs/10-gem5.md` §10 and must be
    re-run on the G0 manifest/release revision, not inferred from this file.
 3. **ISA differential** (target): assemble each instruction, run emulator and

@@ -1,23 +1,19 @@
-# Aurora GPU — Real-GPU architecture roadmap
+# Aurora GPU — Technique decisions and historical G0–G8 archive
 
-Status: **forward-looking architecture plan.** The current tree is a *bring-up
-baseline*: it proves the vertical path (AISA kernels, Chisel/Verilator RTL, CP
-ring, rasterizer/ROP, Sv39 on the data path, Vulkan compute subset, gem5
-functional gate). It is **not** a production GPU architecture. This document
-separates the baseline from the production-grade techniques, records the
-technique decisions, and defines the phased plan (**G0–G8**) that turns the
-baseline into a real GPU. Current work is labelled *bring-up baseline*
-throughout; no performance claim is made here.
+Status: **historical/non-normative reference.** The live whole-project roadmap,
+phase/board state and task queue are maintained only in
+[`07-roadmap.md`](07-roadmap.md). The product scope/gap matrix is
+[`21-graphics-gpu-plan.md`](21-graphics-gpu-plan.md), the architecture
+reference is [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md),
+and verification evidence is [`06-verification.md`](06-verification.md) /
+[`14-verification-plan.md`](14-verification-plan.md). Do not update current
+status here.
 
-Normative companions: [vision](00-vision.md), [ISA](01-isa.md),
-[architecture](02-architecture.md), [memory model](03-memory-model.md),
-[Vulkan subset](05-vulkan.md), [verification](06-verification.md),
-[roadmap](07-roadmap.md), [host integration](09-host-integration.md),
-[gem5 model](10-gem5.md), [LLVM compiler](12-llvm-compiler.md),
-[layered verification plan](14-verification-plan.md). The gem5
-architecture gate in [roadmap §4](07-roadmap.md) remains mandatory: an
-ISA/architecture change is not accepted without emulator golden vectors and a
-passing native-gem5 gate.
+This archive preserves the bring-up-vs-production gap analysis, technique
+decisions D1–D14, and the historical G0–G8 work packages/evidence that led to
+the current program. The gem5 architecture gate (see
+[`07-roadmap.md`](07-roadmap.md) §7 and [`10-gem5.md`](10-gem5.md)) remains
+mandatory for ISA/architecture changes.
 
 # Legacy, out of product scope (technique/history reference)
 
@@ -35,12 +31,10 @@ analysis and verification records remain useful; no new work extends them.
   does instead, and the cost of each shortcut.
 - **§3** is the technique selection: one decision per block, with the
   alternatives that were rejected and the conditions that would reopen them.
-- **§4** is the normative G0–G8 execution plan: work packages, deliverables,
-  dependencies, exit criteria, verification levels and explicit deferrals;
-  §4.2 gives the critical path. **No phase is complete in this revision**:
-  G0 is complete for the frozen baseline (`73bf4e2`); G4–G7 have foundations only, except that G6 landed its first RTL graphics slice (triangle/cube through the ICD) and a host-RefBackend texture/sampler increment (sampled RGBA8, `TEX`/`TLD`, textured cube). A phase is "done" only when
-  its gate is green with recorded evidence; a feature is "real" only when it
-  runs in the RTL path, not only in a host reference model.
+- **§4** preserves the historical G0–G8 work packages, dependencies, exit
+  criteria, verification levels and explicit deferrals. It is an archive, not
+  the live plan: current phase status, board queue, backlog and batch state
+  are maintained only in [`07-roadmap.md`](07-roadmap.md).
 - **§5** defines how gem5 becomes a credible architecture model and what it
   cannot validate.
 - **§6** lists non-goals and the specific failure modes that would make this a
@@ -52,7 +46,7 @@ analysis and verification records remain useful; no new work extends them.
 
 "Current" below means *this revision of the tree*, not a claim about the target.
 The bring-up items are kept in the history and in
-[roadmap §1 and §3](07-roadmap.md#1-what-exists-today-bring-up-baseline); this
+[roadmap §1](07-roadmap.md#1-current-project-snapshot); this
 plan augments them, it does not erase them.
 
 ## 2. Gap analysis: bring-up baseline vs production-grade GPU
@@ -469,10 +463,10 @@ subset must fail loudly (`VK_ERROR_FEATURE_NOT_PRESENT`). **Reopen if** a
 required workload needs an extension outside the list; add it explicitly with
 CTS coverage, not silently.
 
-## 4. Phased roadmap G0–G8 — execution plan
+## 4. Historical G0–G8 work-package archive
 
 This section is the normative production plan. The old P0–P8 plan in
-[roadmap §4.2](07-roadmap.md#42-bring-up-era-plan-p0p8-mapping-and-history-only)
+[roadmap §4](07-roadmap.md#4-whole-project-phase-plan)
 is bring-up history, not the plan: P0 stays mandatory and each old item is
 mapped to the G phase that continues it.
 
@@ -518,7 +512,7 @@ semaphores, descriptor indexing, buffer device address), the
 `VK_KHR_16bit_storage` and `VK_KHR_8bit_storage` set the LLM path uses, and
 `VK_EXT_subgroup_size_control` only if variable subgroup size is implemented.
 
-### 4.1 Status dashboard
+### 4.1 Historical G0–G8 status dashboard (frozen; live status in 07-roadmap.md)
 
 | Phase | Status | Requires | Depends on | Verification for exit |
 |---|---|---|---|---|
@@ -3500,7 +3494,7 @@ Open decisions to settle before/at G1:
 - Every phase's exit criteria are commands or checks; a phase is not done
   because code merged.
 - Every ISA/architecture change runs the existing gate:
-  [`07-roadmap.md` §4](07-roadmap.md), [`10-gem5.md`](10-gem5.md).
+  [`07-roadmap.md` §7](07-roadmap.md), [`10-gem5.md`](10-gem5.md).
 - The layered evidence rules (record the revision, config, command, seed and
   artifact path; skips are not passes) are in
   [`14-verification-plan.md`](14-verification-plan.md) §1.
