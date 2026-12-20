@@ -89,6 +89,14 @@ reports `L2 266 / GpuMcu 237 / CP 435 / ROP 124 / CU 236` ports OK; A5d.2's
 branch build measured Verilator 544.438 s (72 modules, 270.895 MB -> 235.984 MB
 / 324 C++ files), with final incremental blocks `GpuMcu 5.723 s / CP 2.228 s`.
 
+A5d.3 extends the top-only `DmaEngine` into two `DmaQueueEngine` instances
+(queue 0 legacy `0x2200..0x22cf`, queue 1 compact `DMAQ_*` `0x27e0..0x283f`)
+that share one serialized 64-byte-line master through an internal mux and a
+fair descriptor scheduler. It adds no block port (the five block ABI counts
+are unchanged), no new top-level arbiter master (still one DMA arbiter slot),
+and its disabled reset state emits no traffic; the measured default Verilator
+module/source/cycle counts are recorded in docs/06 §9.
+
 ## 2. Port ABI
 
 ### 2.1 Named block IO

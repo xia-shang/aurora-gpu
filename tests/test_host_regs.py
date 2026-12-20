@@ -274,6 +274,14 @@ class TestHostMmioWindows(unittest.TestCase):
             "DMA_LIST_ENTRIES", "DMA_ACTIVE_CYCLES",
             "DMA_OVERLAP_COMPUTE_CYCLES", "DMA_OVERLAP_GRAPHICS_CYCLES",
             "DMA_END",
+            "DMAQ_BASE", "DMAQ_CAP", "DMAQ_CTL", "DMAQ_CMD", "DMAQ_STATUS",
+            "DMAQ_IRQ_STATUS", "DMAQ_IRQ_MASK", "DMAQ_IRQ_CLEAR",
+            "DMAQ_RING_BASE_LO", "DMAQ_RING_BASE_HI", "DMAQ_RING_SIZE",
+            "DMAQ_RING_TAIL", "DMAQ_RING_HEAD", "DMAQ_DOORBELL",
+            "DMAQ_DOORBELLS", "DMAQ_REJECTS", "DMAQ_FENCE_SEQ_LO",
+            "DMAQ_FENCE_SEQ_HI", "DMAQ_FENCE_ACK_LO", "DMAQ_FENCE_ACK_HI",
+            "DMAQ_CQ_BASE_LO", "DMAQ_CQ_BASE_HI", "DMAQ_CQ_SIZE",
+            "DMAQ_CQ_TAIL", "DMAQ_LAST_FAULT", "DMAQ_END",
             "A2H_BASE", "A2H_CAP", "A2H_CTL", "A2H_STATUS", "A2H_FAULTS",
             "A2H_LAST_FAULT", "A2H_FAULT_ADDR_LO", "A2H_FAULT_ADDR_HI",
             "A2H_FAULT_DATA", "A2H_Q_SEL", "A2H_Q_BASE_LO", "A2H_Q_SIZE",
@@ -955,6 +963,35 @@ class TestHostMmioWindows(unittest.TestCase):
         # disjoint from the DMA aperture.
         self.assertTrue(all(0x2200 <= a < 0x2300 for a in dma))
         self.assertFalse(any(0x1d80 <= a < 0x1df0 for a in dma))
+
+    def test_dma_queue_window_disjoint(self):
+        dmaq = set(self.window("DMAQ_BASE", "DMAQ_END"))
+        self.assertEqual(len(dmaq), 0x60)  # 24 32-bit registers
+        self.assertEqual(self.regs["DMAQ_BASE"], 0x27E0)
+        self.assertEqual(self.regs["DMAQ_CAP"], 0x27E0)
+        self.assertEqual(self.regs["DMAQ_STATUS"], 0x27EC)
+        self.assertEqual(self.regs["DMAQ_DOORBELL"], 0x2810)
+        self.assertEqual(self.regs["DMAQ_CQ_TAIL"], 0x2838)
+        self.assertEqual(self.regs["DMAQ_LAST_FAULT"], 0x283C)
+        self.assertEqual(self.regs["DMAQ_END"], 0x2840)
+        self.assertTrue(all(0x27E0 <= a < 0x2840 for a in dmaq))
+        dma = set(self.window("DMA_BASE", "DMA_END"))
+        for name, value in self.regs.items():
+            if name.startswith("DMAQ_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(value, dmaq, f"{name} overlaps the DMAQ window")
+        # Legacy DMA window is untouched and disjoint; peer reservations below
+        # the new assigned tail stay free.
+        self.assertFalse(dmaq & dma, "DMAQ overlaps legacy DMA")
+        for lo, hi, owner in (
+            (0x2200, 0x22D0, "DMA"),
+            (0x2360, 0x23C0, "A5d.2"),
+            (0x2420, 0x2480, "L2X"),
+            (0x2480, 0x24E0, "SCALAR"),
+            (0x24E0, 0x2540, "A2H"),
+        ):
+            self.assertFalse(dmaq & set(range(lo, hi)),
+                             f"DMAQ window overlaps {owner}")
 
     def test_a2h_window_disjoint(self):
         # A2h hardware-protected queue doorbell / message-interrupt window
@@ -1698,6 +1735,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_DMA_OVERLAP_COMPUTE_CYCLES": "DMA_OVERLAP_COMPUTE_CYCLES",
             "REG_DMA_OVERLAP_GRAPHICS_CYCLES": "DMA_OVERLAP_GRAPHICS_CYCLES",
             "REG_DMA_END": "DMA_END",
+            "REG_DMAQ_BASE": "DMAQ_BASE",
+            "REG_DMAQ_CAP": "DMAQ_CAP",
+            "REG_DMAQ_CTL": "DMAQ_CTL",
+            "REG_DMAQ_CMD": "DMAQ_CMD",
+            "REG_DMAQ_STATUS": "DMAQ_STATUS",
+            "REG_DMAQ_IRQ_STATUS": "DMAQ_IRQ_STATUS",
+            "REG_DMAQ_IRQ_MASK": "DMAQ_IRQ_MASK",
+            "REG_DMAQ_IRQ_CLEAR": "DMAQ_IRQ_CLEAR",
+            "REG_DMAQ_RING_BASE_LO": "DMAQ_RING_BASE_LO",
+            "REG_DMAQ_RING_BASE_HI": "DMAQ_RING_BASE_HI",
+            "REG_DMAQ_RING_SIZE": "DMAQ_RING_SIZE",
+            "REG_DMAQ_RING_TAIL": "DMAQ_RING_TAIL",
+            "REG_DMAQ_RING_HEAD": "DMAQ_RING_HEAD",
+            "REG_DMAQ_DOORBELL": "DMAQ_DOORBELL",
+            "REG_DMAQ_DOORBELLS": "DMAQ_DOORBELLS",
+            "REG_DMAQ_REJECTS": "DMAQ_REJECTS",
+            "REG_DMAQ_FENCE_SEQ_LO": "DMAQ_FENCE_SEQ_LO",
+            "REG_DMAQ_FENCE_SEQ_HI": "DMAQ_FENCE_SEQ_HI",
+            "REG_DMAQ_FENCE_ACK_LO": "DMAQ_FENCE_ACK_LO",
+            "REG_DMAQ_FENCE_ACK_HI": "DMAQ_FENCE_ACK_HI",
+            "REG_DMAQ_CQ_BASE_LO": "DMAQ_CQ_BASE_LO",
+            "REG_DMAQ_CQ_BASE_HI": "DMAQ_CQ_BASE_HI",
+            "REG_DMAQ_CQ_SIZE": "DMAQ_CQ_SIZE",
+            "REG_DMAQ_CQ_TAIL": "DMAQ_CQ_TAIL",
+            "REG_DMAQ_LAST_FAULT": "DMAQ_LAST_FAULT",
+            "REG_DMAQ_END": "DMAQ_END",
             "REG_A2H_BASE": "A2H_BASE",
             "REG_A2H_CAP": "A2H_CAP",
             "REG_A2H_CTL": "A2H_CTL",

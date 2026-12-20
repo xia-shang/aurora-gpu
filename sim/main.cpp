@@ -530,6 +530,35 @@ static constexpr uint16_t REG_DMA_ACTIVE_CYCLES = 0x22c4;
 static constexpr uint16_t REG_DMA_OVERLAP_COMPUTE_CYCLES = 0x22c8;
 static constexpr uint16_t REG_DMA_OVERLAP_GRAPHICS_CYCLES = 0x22cc;
 static constexpr uint16_t REG_DMA_END = 0x22d0;
+// A5d.3 second bounded asynchronous DMA queue window (0x27e0..0x283f),
+// compact view of queue 1 with independent ring/CQ/fence/IRQ/fault state.
+// Keep in sync with HostRegs.DMAQ_* in Host.scala.
+static constexpr uint16_t REG_DMAQ_BASE = 0x27e0;
+static constexpr uint16_t REG_DMAQ_CAP = 0x27e0;
+static constexpr uint16_t REG_DMAQ_CTL = 0x27e4;
+static constexpr uint16_t REG_DMAQ_CMD = 0x27e8;
+static constexpr uint16_t REG_DMAQ_STATUS = 0x27ec;
+static constexpr uint16_t REG_DMAQ_IRQ_STATUS = 0x27f0;
+static constexpr uint16_t REG_DMAQ_IRQ_MASK = 0x27f4;
+static constexpr uint16_t REG_DMAQ_IRQ_CLEAR = 0x27f8;
+static constexpr uint16_t REG_DMAQ_RING_BASE_LO = 0x27fc;
+static constexpr uint16_t REG_DMAQ_RING_BASE_HI = 0x2800;
+static constexpr uint16_t REG_DMAQ_RING_SIZE = 0x2804;
+static constexpr uint16_t REG_DMAQ_RING_TAIL = 0x2808;
+static constexpr uint16_t REG_DMAQ_RING_HEAD = 0x280c;
+static constexpr uint16_t REG_DMAQ_DOORBELL = 0x2810;
+static constexpr uint16_t REG_DMAQ_DOORBELLS = 0x2814;
+static constexpr uint16_t REG_DMAQ_REJECTS = 0x2818;
+static constexpr uint16_t REG_DMAQ_FENCE_SEQ_LO = 0x281c;
+static constexpr uint16_t REG_DMAQ_FENCE_SEQ_HI = 0x2820;
+static constexpr uint16_t REG_DMAQ_FENCE_ACK_LO = 0x2824;
+static constexpr uint16_t REG_DMAQ_FENCE_ACK_HI = 0x2828;
+static constexpr uint16_t REG_DMAQ_CQ_BASE_LO = 0x282c;
+static constexpr uint16_t REG_DMAQ_CQ_BASE_HI = 0x2830;
+static constexpr uint16_t REG_DMAQ_CQ_SIZE = 0x2834;
+static constexpr uint16_t REG_DMAQ_CQ_TAIL = 0x2838;
+static constexpr uint16_t REG_DMAQ_LAST_FAULT = 0x283c;
+static constexpr uint16_t REG_DMAQ_END = 0x2840;
 // A2h hardware-protected queue doorbell and message-signalled interrupt
 // window (0x24e0..0x253f). Keep in sync with HostRegs.A2H_* in Host.scala.
 static constexpr uint16_t REG_A2H_BASE = 0x24e0;

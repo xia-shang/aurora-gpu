@@ -35,6 +35,8 @@ object DmaCopy {
   val OpcodeCopy = 3
   val OpcodeFill = 4
   val CompletionMagic = 0x414D4431L // "1DMA" little-endian bytes
+  val QueueContexts = 2
+  val MultiQueueCap = 0x40024001L // max KiB 64, queue contexts 2, desc 64, v1
   val MaxRingBytes = 16 * 1024 * 1024
   val MaxCqBytes = 16 * 1024 * 1024
   val MaxBytes = CopyEngine.MaxBytes
@@ -62,15 +64,18 @@ class DmaCopyEngine(c: AuroraConfig) extends CopyEngine(c) {
   override def desiredName = "DmaCopyEngine"
 }
 
-/** A5d independent bounded asynchronous COPY/FILL/list DMA engine.
+/** A5d/A5d.3 independent bounded asynchronous COPY/FILL/list DMA queue.
   *
   * One active descriptor at a time, strict FIFO ring execution, one shared
   * 64-byte-line memory master for descriptor/list fetches, COPY/FILL data
   * lines, and completion-record stores, and a bounded CopyEngine for the
-  * byte-exact single-command/list-entry execution semantics.
+  * byte-exact single-command/list-entry execution semantics. Two instances
+  * are wrapped by [[DmaEngine]] with independent rings/completion rings/
+  * fences/IRQ/fault state and fair round-robin descriptor scheduling over
+  * the shared serialized physical transfer path.
   */
-class DmaEngine(c: AuroraConfig) extends Module {
-  require(c.dataBits == 512, "DmaEngine expects 64-byte memory lines")
+class DmaQueueEngine(c: AuroraConfig) extends Module {
+  require(c.dataBits == 512, "DmaQueueEngine expects 64-byte memory lines")
 
   val io = IO(new Bundle {
     val host = Flipped(new HostBus)
@@ -78,6 +83,10 @@ class DmaEngine(c: AuroraConfig) extends Module {
     val clockCount = Input(UInt(64.W))
     val gpuBusyCompute = Input(Bool())
     val gpuBusyGraphics = Input(Bool())
+    val allowStart = Input(Bool())
+    val engineBusy = Input(Bool())
+    val startable = Output(Bool())
+    val active = Output(Bool())
     val irq = Output(Bool())
   })
 
@@ -419,8 +428,9 @@ class DmaEngine(c: AuroraConfig) extends Module {
     }
   }
 
-  // Busy/overlap accounting.
-  when(busy) {
+  // Busy/active accounting (activeCycles/overlap are engine-wide views in
+  // the legacy queue window; per-queue data/fault counters remain isolated).
+  when(io.engineBusy) {
     activeCycles := activeCycles + 1.U
     when(io.gpuBusyCompute) { overlapCompute := overlapCompute + 1.U }
     when(io.gpuBusyGraphics) { overlapGraphics := overlapGraphics + 1.U }
@@ -428,7 +438,7 @@ class DmaEngine(c: AuroraConfig) extends Module {
 
   switch(state) {
     is(mIdle) {
-      when(enable && !faultSticky && !abortedLast &&
+      when(io.allowStart && enable && !faultSticky && !abortedLast &&
            ringHead =/= ringTail) {
         curSlotAddr := ringSlotAddr
         opStartCycle := io.clockCount
@@ -849,10 +859,9 @@ class DmaEngine(c: AuroraConfig) extends Module {
           listCmds := listCmds + 1.U
           listEntries := listEntries + execCount.pad(32)
         }
-        irqStatus := irqStatus | 1.U(4.W)
-        when(fenceSeq =/= 0.U && (completedSeq + 1.U) >= fenceSeq) {
-          irqStatus := irqStatus | 4.U(4.W)
-        }
+        irqStatus := irqStatus | 1.U(4.W) |
+          Mux(fenceSeq =/= 0.U && (completedSeq + 1.U) >= fenceSeq,
+            4.U(4.W), 0.U(4.W))
       }
       state := mIdle
     }
@@ -1042,4 +1051,109 @@ class DmaEngine(c: AuroraConfig) extends Module {
   }
   io.host.rdata := rdata
   io.host.ready := true.B
+  io.startable := enable && !faultSticky && !abortedLast &&
+    ringHead =/= ringTail
+  io.active := busy
+}
+
+/** A5d.3 two-queue bounded asynchronous COPY/FILL/list DMA wrapper.
+  *
+  * Two [[DmaQueueEngine]] instances own independent physical descriptor
+  * rings, completion rings, fences, IRQ/status/fault latches and counters.
+  * They share one serialized 64-byte-line memory master via a fair
+  * descriptor-level round-robin scheduler: only one descriptor executes at
+  * a time globally (so no queue-vs-queue same-line race), each queue stays
+  * strict FIFO within its own ring, and a fault latched in one queue halts
+  * only that queue while the other continues. Queue 0 keeps the legacy
+  * `DMA_*` window unchanged; queue 1 is reached through the compact
+  * `DMAQ_*` window (`0x27e0..0x283f`). The disabled reset state emits no
+  * memory/arbiter traffic.
+  */
+class DmaEngine(c: AuroraConfig) extends Module {
+  require(c.dataBits == 512, "DmaEngine expects 64-byte memory lines")
+
+  val io = IO(new Bundle {
+    val host = Flipped(new HostBus)
+    val mem = new AuroraMemPort(c)
+    val clockCount = Input(UInt(64.W))
+    val gpuBusyCompute = Input(Bool())
+    val gpuBusyGraphics = Input(Bool())
+    val irq = Output(Bool())
+  })
+
+  val q0 = Module(new DmaQueueEngine(c))
+  val q1 = Module(new DmaQueueEngine(c))
+
+  val q0Host = io.host.valid &&
+    io.host.addr >= HostRegs.DMA_BASE.U(16.W) &&
+    io.host.addr < HostRegs.DMA_END.U(16.W)
+  val q1Host = io.host.valid &&
+    io.host.addr >= HostRegs.DMAQ_BASE.U(16.W) &&
+    io.host.addr < HostRegs.DMAQ_END.U(16.W)
+  val q1Addr = Mux(io.host.addr === HostRegs.DMAQ_LAST_FAULT.U(16.W),
+    HostRegs.DMA_LAST_FAULT.U(16.W),
+    io.host.addr - HostRegs.DMAQ_BASE.U(16.W) + HostRegs.DMA_BASE.U(16.W))
+
+  q0.io.host.valid := q0Host
+  q0.io.host.write := io.host.write
+  q0.io.host.addr := io.host.addr
+  q0.io.host.wdata := io.host.wdata
+  q0.io.clockCount := io.clockCount
+  q0.io.gpuBusyCompute := io.gpuBusyCompute
+  q0.io.gpuBusyGraphics := io.gpuBusyGraphics
+  q0.io.engineBusy := q0.io.active || q1.io.active
+
+  q1.io.host.valid := q1Host
+  q1.io.host.write := io.host.write
+  q1.io.host.addr := q1Addr
+  q1.io.host.wdata := io.host.wdata
+  q1.io.clockCount := io.clockCount
+  q1.io.gpuBusyCompute := io.gpuBusyCompute
+  q1.io.gpuBusyGraphics := io.gpuBusyGraphics
+  q1.io.engineBusy := q0.io.active || q1.io.active
+
+  // Fair descriptor-level scheduler over the single serialized engine.
+  val rrNext = RegInit(false.B) // false prefers queue 0, true prefers queue 1
+  val busyAny = q0.io.active || q1.io.active
+  val elig0 = q0.io.startable
+  val elig1 = q1.io.startable
+  val grantValid = !busyAny && (elig0 || elig1)
+  val pick1 = Mux(elig0 && elig1, rrNext, elig1)
+  q0.io.allowStart := grantValid && !pick1
+  q1.io.allowStart := grantValid && pick1
+  val selAuxMem = RegInit(false.B)
+  when(grantValid) {
+    rrNext := !pick1
+    selAuxMem := pick1
+  }
+
+  // Single ordered memory master mux.
+  val memReqValid = WireDefault(false.B)
+  val memReqBits = WireDefault(0.U.asTypeOf(new AuroraMemReq(c)))
+  io.mem.req.valid := memReqValid
+  io.mem.req.bits := memReqBits
+  q0.io.mem.req.ready := false.B
+  q1.io.mem.req.ready := false.B
+  when(!selAuxMem) {
+    memReqValid := q0.io.mem.req.valid
+    memReqBits := q0.io.mem.req.bits
+    q0.io.mem.req.ready := io.mem.req.ready
+  }.otherwise {
+    memReqValid := q1.io.mem.req.valid
+    memReqBits := q1.io.mem.req.bits
+    q1.io.mem.req.ready := io.mem.req.ready
+  }
+  q0.io.mem.resp.valid := !selAuxMem && io.mem.resp.valid
+  q1.io.mem.resp.valid := selAuxMem && io.mem.resp.valid
+  q0.io.mem.resp.bits := io.mem.resp.bits
+  q1.io.mem.resp.bits := io.mem.resp.bits
+  io.mem.resp.ready := Mux(selAuxMem,
+    q1.io.mem.resp.ready, q0.io.mem.resp.ready)
+
+  io.irq := q0.io.irq || q1.io.irq
+  io.host.rdata := Mux(q1Host,
+    Mux(io.host.addr === HostRegs.DMAQ_CAP.U(16.W),
+      DmaCopy.MultiQueueCap.U(32.W), q1.io.host.rdata),
+    Mux(q0Host, q0.io.host.rdata, 0.U))
+  io.host.ready := q0.io.host.ready && q1.io.host.ready
 }

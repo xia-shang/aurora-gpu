@@ -245,6 +245,20 @@ configuration/doorbell faults use `0x5e`). The default disabled engine emits
 no memory/arbiter traffic and leaves every legacy path and cycle contract
 unchanged.
 
+**A5d.3 two-queue DMA breadth.** `DmaEngine` now contains two independent
+`DmaQueueEngine` contexts sharing the single serialized 64-byte-line master.
+Queue 0 retains the legacy `DMA_*` window (`0x2200..0x22cf`) unchanged; queue
+1 is reached through a compact 24-register `DMAQ_*` window
+(`0x27e0..0x283f`, §9.14a) with independent descriptor/completion-ring
+geometry, doorbell/fence/IRQ/fault state and completion records. A fair
+descriptor-level round-robin scheduler alternates startable queues; each
+queue remains strict FIFO within its ring. One descriptor executes globally at
+a time (serialized physical data path, so no queue-vs-queue line race), a
+latched fault halts only that queue while the other continues, and the legacy
+queue window's active/overlap counters remain engine-wide. Queue 1 uses the
+same physical-only COPY/FILL/list semantics and fault codes; translation
+rejection remains loud (`0x5d`).
+
 ### 9.16 A2h protected queue doorbell and message-interrupt window (`0x24e0..0x253f`)
 
 The 24-register `A2H_*` window occupies the assigned disjoint reservation
@@ -1195,6 +1209,23 @@ disjoint live ranges at submission/fence boundaries; the CU L1s remain
 non-coherent, so overlapping concurrent same-range CU/DMA accesses are
 unsupported and must be ordered by a CU fence/submission boundary or coherent
 host writes.
+
+**A5d.3 two-queue scheduling.** Queue 0 (legacy `DMA_*` window) and queue 1
+(compact `DMAQ_*` window) each hold independent ring base/size/head/tail,
+completion-ring base/size/tail/count/sequence, `fenceSeq`/completed sequence
+(`FENCE_ACK`), 4-bit sticky IRQ status/mask/clear, fault latch and cumulative
+completion/fault/byte/line/list state (queue 1's compact view exposes
+completion geometry/tail and last fault, with full per-descriptor evidence in
+the completion record). Both queues use the same 64-byte descriptor and
+completion-record formats above. Startable queues (`enable && !fault &&
+!abort-hold && head != tail`) are selected round-robin per descriptor; only
+one descriptor executes at a time globally so lines never interleave between
+queues, while each queue stays strict FIFO. A descriptor fault in one queue
+latches that queue, leaves its head unadvanced and writes its error record, but
+does not block the other queue; clearing that queue's fault allows repair and
+retry. Runtime wipe, soft reset and abort apply per queue window. Queue 1
+capability word `DMAQ_CAP` is `0x40024001` (`[7:0]` version 1, `[15:8]`
+descriptor bytes 64, `[23:16]` queue contexts 2, `[31:24]` max KiB 64).
 
 ## 6. Execution sequences
 
@@ -2449,6 +2480,49 @@ programmed geometry/enable/IRQ mask.
 
 Evidence: full-RTL `tests/run_dma_async_sim.py` (CTest `dma_async_rtl`) and
 model tests `tests/test_dma_async.py`; see `docs/06-verification.md` §9.
+
+### 9.14a A5d.3 second DMA queue window (`0x27e0..0x283f`)
+
+The 24-register `DMAQ_*` window occupies only the assigned disjoint tail
+reservation `0x27e0..0x283f`; the legacy 52-register `DMA_*` window and all
+earlier apertures are unchanged. It is a compact view of queue 1 (queue 0
+remains the legacy window): the first 23 rows match legacy semantics in order
+through `CQ_TAIL`, and the final row exposes last-fault evidence. Queue 1
+retains full internal completion/fault/byte/line/list counters, but the
+compact host view exposes only the completion-ring tail, doorbells/rejects,
+fence sequence/ack, status/IRQ and last fault; per-descriptor bytes/status and
+fault addresses are available from the 32-byte completion records in memory.
+Both queues share the single ordered physical master and fair round-robin
+descriptor scheduler. Reset state is disabled, so default builds emit no added
+traffic and preserve all legacy cycle contracts.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x27e0` | `DMAQ_CAP` | RO | `0x40024001`: `[7:0]` version 1, `[15:8]` descriptor 64, `[23:16]` queue contexts 2, `[31:24]` max KiB 64 |
+| `0x27e4` | `DMAQ_CTL` | RW | bit0 enable; bit1 translation request (rejected `0x5d`); bits 31:2 reserved (rejected `0x5e`) |
+| `0x27e8` | `DMAQ_CMD` | W1P | bit0 abort, bit1 wipe runtime (idle only), bit2 soft reset, bit3 clear fault/abort hold |
+| `0x27ec` | `DMAQ_STATUS` | RO | queue-1 copy of `DMA_STATUS` bits (enable/busy/fault/IRQ line/pending/CQ configured/last-op fault/abort hold) |
+| `0x27f0` | `DMAQ_IRQ_STATUS` | RO | sticky W1C bits: completion, fault, fence reached, abort |
+| `0x27f4` | `DMAQ_IRQ_MASK` | RW | bits 3:0 IRQ mask; masked queue-1 IRQ ORs into the engine IRQ line |
+| `0x27f8` | `DMAQ_IRQ_CLEAR` | W1C | bits 3:0 clear corresponding queue-1 IRQ status |
+| `0x27fc`/`0x2800` | `DMAQ_RING_BASE_LO/HI` | RW | queue-1 physical descriptor-ring base (idle writes only) |
+| `0x2804` | `DMAQ_RING_SIZE` | RW | queue-1 ring size bytes, power-of-two 64..16 MiB |
+| `0x2808` | `DMAQ_RING_TAIL` | RO | accepted queue-1 producer tail byte offset |
+| `0x280c` | `DMAQ_RING_HEAD` | RO | queue-1 consumer head byte offset |
+| `0x2810` | `DMAQ_DOORBELL` | W | queue-1 new 64-byte-aligned tail; validates queue geometry/enable/fault/abort state |
+| `0x2814` | `DMAQ_DOORBELLS` | RO | accepted queue-1 doorbells |
+| `0x2818` | `DMAQ_REJECTS` | RO | rejected queue-1 doorbells/config/control writes |
+| `0x281c`/`0x2820` | `DMAQ_FENCE_SEQ_LO/HI` | RW | queue-1 target completed-descriptor count |
+| `0x2824`/`0x2828` | `DMAQ_FENCE_ACK_LO/HI` | RO | queue-1 contiguous successful completion sequence |
+| `0x282c`/`0x2830` | `DMAQ_CQ_BASE_LO/HI` | RW | queue-1 completion-ring physical base (32-byte aligned) |
+| `0x2834` | `DMAQ_CQ_SIZE` | RW | queue-1 completion-ring bytes (power-of-two 32..16 MiB, 0 disables records) |
+| `0x2838` | `DMAQ_CQ_TAIL` | RO | queue-1 next completion record byte offset (completions = tail/32) |
+| `0x283c` | `DMAQ_LAST_FAULT` | RO | queue-1 last fault word with the `DMA_LAST_FAULT` packing; `DMAQ_CQ_COUNT`/`DMAQ_CQ_SEQ` are derivable as tail/32 and tail/32+1 |
+| `0x2840` | `DMAQ_END` | — | end of window |
+
+Evidence: full-RTL `tests/run_dma_mq_sim.py` (CTest `dma_mq_rtl`), model
+`tests/dma_queues.py` and tests `tests/test_dma_queues.py`; see
+`docs/06-verification.md` §9.
 
 ### 9.15 Bounded remote/device-TLB invalidation protocol window (G4.4 continuation, `0x2100..0x215f`)
 
