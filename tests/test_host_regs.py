@@ -187,6 +187,20 @@ class TestHostMmioWindows(unittest.TestCase):
             "EVQ_EV_W1", "EVQ_EV_HEAD", "EVQ_EV_PAYLOAD", "EVQ_EV_FENCE_LO",
             "EVQ_EV_FENCE_HI", "EVQ_EV_SUBMIT", "EVQ_EV_RESULT", "EVQ_END",
             "A2F_BASE", "A2F_CTL", "A2F_CTX_SEL", "A2F_SPILL_BASE_LO", "A2F_SPILL_BASE_HI", "A2F_SPILL_SIZE", "A2F_CTX_CTL", "A2F_STATUS", "A2F_FAULT", "A2F_LAST_CTX", "A2F_LAST_WG", "A2F_LAST_PC", "A2F_LAST_ACTIVE", "A2F_LAST_WARPS", "A2F_CHECKPOINTS", "A2F_RESTORES", "A2F_REJECTS", "A2F_FAULTS", "A2F_BYTES_SPILLED", "A2F_BYTES_RESTORED", "A2F_LAST_CYCLES", "A2F_LAST_SMEM_WORDS", "A2F_LAST_STATE_WORDS", "A2F_LAST_SEQ", "A2F_LAST_RESTORE_WG", "A2F_LAST_RESTORE_PC", "A2F_LAST_FAULT_PC", "A2F_LAST_SPILL_BASE_LO", "A2F_LAST_SPILL_BASE_HI", "A2F_LAST_SPILL_BYTES", "A2F_CTX_STATE", "A2F_VERSION", "A2F_RESERVED", "A2F_END",
+            "TS_MMU_BASE", "TS_MMU_CAP", "TS_MMU_CTL",
+            "TS_MMU_S2_SATP_LO", "TS_MMU_S2_SATP_HI", "TS_MMU_FLUSH",
+            "TS_MMU_FLUSH_ASID", "TS_MMU_STATUS", "TS_MMU_REQUESTS",
+            "TS_MMU_STAGE1_TLB_HITS", "TS_MMU_STAGE1_TLB_MISSES",
+            "TS_MMU_STAGE2_TLB_HITS", "TS_MMU_STAGE2_TLB_MISSES",
+            "TS_MMU_STAGE1_WALKS", "TS_MMU_STAGE2_WALKS",
+            "TS_MMU_WALK_LINES", "TS_MMU_TRANSLATIONS",
+            "TS_MMU_STAGE1_FAULTS", "TS_MMU_STAGE2_FAULTS",
+            "TS_MMU_REJECTS", "TS_MMU_LAST_FAULT_INFO",
+            "TS_MMU_LAST_FAULT_VA_LO", "TS_MMU_LAST_FAULT_VA_HI",
+            "TS_MMU_LAST_FAULT_GPA_LO", "TS_MMU_LAST_FAULT_GPA_HI",
+            "TS_MMU_LAST_FAULT_TAGS", "TS_MMU_FAULT_CLEAR",
+            "TS_MMU_FLUSH_COUNT", "TS_MMU_FLUSH_ASID_COUNT",
+            "TS_MMU_END", "TS_MMU_CAP_VALUE",
             "L2_POLICY_BASE", "L2_POLICY_CTL", "L2_POLICY_STATUS",
             "L2_POLICY_FAULTS", "L2_POLICY_LAST", "L2_POLICY_BYPASS_FILLS",
             "L2_POLICY_EVICT_FIRST", "L2_POLICY_END",
@@ -684,6 +698,45 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(evq & hwcq, "EVQ overlaps A2e HWCQ")
         self.assertTrue(all(0x1a80 <= a < 0x1b00 for a in evq))
 
+    def test_two_stage_mmu_window_disjoint(self):
+        ts = set(self.window("TS_MMU_BASE", "TS_MMU_END"))
+        self.assertEqual(len(ts), 0x70)  # 28 32-bit registers
+        self.assertEqual(self.regs["TS_MMU_BASE"], 0x1D80)
+        self.assertEqual(self.regs["TS_MMU_CAP"], 0x1D80)
+        self.assertEqual(self.regs["TS_MMU_CTL"], 0x1D84)
+        self.assertEqual(self.regs["TS_MMU_S2_SATP_LO"], 0x1D88)
+        self.assertEqual(self.regs["TS_MMU_S2_SATP_HI"], 0x1D8C)
+        self.assertEqual(self.regs["TS_MMU_FLUSH"], 0x1D90)
+        self.assertEqual(self.regs["TS_MMU_FLUSH_ASID"], 0x1D94)
+        self.assertEqual(self.regs["TS_MMU_STATUS"], 0x1D98)
+        self.assertEqual(self.regs["TS_MMU_REQUESTS"], 0x1D9C)
+        self.assertEqual(self.regs["TS_MMU_STAGE2_WALKS"], 0x1DB4)
+        self.assertEqual(self.regs["TS_MMU_TRANSLATIONS"], 0x1DBC)
+        self.assertEqual(self.regs["TS_MMU_LAST_FAULT_INFO"], 0x1DCC)
+        self.assertEqual(self.regs["TS_MMU_LAST_FAULT_TAGS"], 0x1DE0)
+        self.assertEqual(self.regs["TS_MMU_FAULT_CLEAR"], 0x1DE4)
+        self.assertEqual(self.regs["TS_MMU_FLUSH_ASID_COUNT"], 0x1DEC)
+        self.assertEqual(self.regs["TS_MMU_END"], 0x1DF0)
+        self.assertEqual(self.regs["TS_MMU_CAP_VALUE"], 0x27191F)
+        blocks = [
+            ("sector fill", self.window("SECTOR_BASE", "SECTOR_END")),
+            ("COPY/FILL", self.window("COPY_BASE", "COPY_END")),
+            ("shared L1T", self.window("L1T_SHARED_BASE", "L1T_SHARED_END")),
+            ("L1T port", self.window("L1T_SHARED_PORT_BASE",
+                                     "L1T_SHARED_PORT_END")),
+            ("graphics VM", self.window("GFX_VM_BASE", "GFX_VM_END")),
+            ("A2f", self.window("A2F_BASE", "A2F_END")),
+            ("shared MMU", self.window("SH_MMU_BASE", "SH_MMU_END")),
+            ("A2d", self.window("A2D_BASE", "A2D_END")),
+        ]
+        for name, rng in blocks:
+            self.assertFalse(ts & set(rng),
+                             f"two-stage MMU window overlaps {name}")
+        depth_state = set(range(self.regs["ROP_DEPTH_BOUNDS"],
+                                self.regs["ROP_DEPTH_BOUNDS"] + 0x18))
+        self.assertFalse(ts & depth_state,
+                         "two-stage MMU window overlaps depth state")
+
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
             if name.endswith("_VALUE"):
@@ -1148,6 +1201,36 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_A2F_RESERVED": "A2F_RESERVED",
             "REG_A2F_END": "A2F_END",
             "REG_GFX_VM_END": "GFX_VM_END",
+            "REG_TS_MMU_BASE": "TS_MMU_BASE",
+            "REG_TS_MMU_CAP": "TS_MMU_CAP",
+            "REG_TS_MMU_CTL": "TS_MMU_CTL",
+            "REG_TS_MMU_S2_SATP_LO": "TS_MMU_S2_SATP_LO",
+            "REG_TS_MMU_S2_SATP_HI": "TS_MMU_S2_SATP_HI",
+            "REG_TS_MMU_FLUSH": "TS_MMU_FLUSH",
+            "REG_TS_MMU_FLUSH_ASID": "TS_MMU_FLUSH_ASID",
+            "REG_TS_MMU_STATUS": "TS_MMU_STATUS",
+            "REG_TS_MMU_REQUESTS": "TS_MMU_REQUESTS",
+            "REG_TS_MMU_STAGE1_TLB_HITS": "TS_MMU_STAGE1_TLB_HITS",
+            "REG_TS_MMU_STAGE1_TLB_MISSES": "TS_MMU_STAGE1_TLB_MISSES",
+            "REG_TS_MMU_STAGE2_TLB_HITS": "TS_MMU_STAGE2_TLB_HITS",
+            "REG_TS_MMU_STAGE2_TLB_MISSES": "TS_MMU_STAGE2_TLB_MISSES",
+            "REG_TS_MMU_STAGE1_WALKS": "TS_MMU_STAGE1_WALKS",
+            "REG_TS_MMU_STAGE2_WALKS": "TS_MMU_STAGE2_WALKS",
+            "REG_TS_MMU_WALK_LINES": "TS_MMU_WALK_LINES",
+            "REG_TS_MMU_TRANSLATIONS": "TS_MMU_TRANSLATIONS",
+            "REG_TS_MMU_STAGE1_FAULTS": "TS_MMU_STAGE1_FAULTS",
+            "REG_TS_MMU_STAGE2_FAULTS": "TS_MMU_STAGE2_FAULTS",
+            "REG_TS_MMU_REJECTS": "TS_MMU_REJECTS",
+            "REG_TS_MMU_LAST_FAULT_INFO": "TS_MMU_LAST_FAULT_INFO",
+            "REG_TS_MMU_LAST_FAULT_VA_LO": "TS_MMU_LAST_FAULT_VA_LO",
+            "REG_TS_MMU_LAST_FAULT_VA_HI": "TS_MMU_LAST_FAULT_VA_HI",
+            "REG_TS_MMU_LAST_FAULT_GPA_LO": "TS_MMU_LAST_FAULT_GPA_LO",
+            "REG_TS_MMU_LAST_FAULT_GPA_HI": "TS_MMU_LAST_FAULT_GPA_HI",
+            "REG_TS_MMU_LAST_FAULT_TAGS": "TS_MMU_LAST_FAULT_TAGS",
+            "REG_TS_MMU_FAULT_CLEAR": "TS_MMU_FAULT_CLEAR",
+            "REG_TS_MMU_FLUSH_COUNT": "TS_MMU_FLUSH_COUNT",
+            "REG_TS_MMU_FLUSH_ASID_COUNT": "TS_MMU_FLUSH_ASID_COUNT",
+            "REG_TS_MMU_END": "TS_MMU_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

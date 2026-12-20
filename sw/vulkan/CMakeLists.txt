@@ -1627,6 +1627,26 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G4.4 bounded two-stage Sv39 translation directed Verilator bench:
+  # disabled pass-through, VA->GPA->HPA, per-stage faults, flush modes,
+  # stage-2 config/range rejection and counters.
+  add_test(NAME two_stage_mmu_unit
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/two_stage/run_two_stage.py"
+            --skip-if-missing)
+  set_tests_properties(two_stage_mmu_unit PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
+  # G4.4 full-RTL two-stage graphics path: capability/reset window, physical
+  # baseline, VA->GPA->HPA raw raster/ROP/assembler job, stage-2 remap+flush
+  # and counters/status. Skips (77) without the simulator.
+  add_test(NAME two_stage_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_two_stage_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(two_stage_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1d shared GPU MMU/TLB hierarchy directed Verilator differential (three
   # requester ports: CP + two CUs): cross-engine TLB/PWC sharing, ASID/VMID
   # isolation, flush-all/asid/vmid, concurrent drain and fault attribution.

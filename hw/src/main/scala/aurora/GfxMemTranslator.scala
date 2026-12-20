@@ -23,6 +23,10 @@ class GfxVmFaultRecord extends Bundle {
   val context = UInt(8.W)
   val asid = UInt(MMU.ASID_BITS.W)
   val vmid = UInt(8.W)
+  /** 0 = graphics-request rejection, 1 = stage-1 fault, 2 = stage-2 fault. */
+  val stage = UInt(2.W)
+  /** Stage-1 translated GPA for a two-stage translation fault (0 otherwise). */
+  val gpa = UInt(MMU.PA_BITS.W)
 }
 
 /** Free-running graphics translation evidence. */
@@ -77,6 +81,13 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
     val flush = Input(Bool())
     val flushAsid = Input(Bool())
     val flushAsidVal = Input(UInt(MMU.ASID_BITS.W))
+    /** Bounded two-stage translation configuration (G4.4 slice). With
+      * `s2Enable=0` (reset) the translator is the single-stage Sv39 unit. */
+    val s2Enable = Input(Bool())
+    val s2Satp = Input(UInt(64.W))
+    val tsFlush = Input(Bool())
+    val tsFlushAsid = Input(Bool())
+    val tsFlushAsidVal = Input(UInt(MMU.ASID_BITS.W))
     val faultClear = Input(Bool())
     /** One-cycle nonzero fault code (4) to the owning graphics block. */
     val portFault = Output(Vec(3, UInt(8.W)))
@@ -84,6 +95,11 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
     val fault = Output(new GfxVmFaultRecord)
     /** Internal walker master (tied off in a sharedMmu build). */
     val mmuMem = new AuroraMemPort(c)
+    /** Stage-2 walker master for the bounded two-stage path (tied off in a
+      * sharedMmu build, where two-stage translation is rejected loudly). */
+    val mmuMemS2 = new AuroraMemPort(c)
+    /** Two-stage evidence (all zeros when stage 2 is disabled/unsupported). */
+    val tsStats = Output(new TwoStageMmuStats)
     /** Shared-hierarchy client ports (only with c.sharedMmu). */
     val sharedMmuReq = if (c.sharedMmu) Some(Decoupled(new SharedMmuReq)) else None
     val sharedMmuResp =
@@ -101,6 +117,8 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
   val satpReg = RegInit(0.U(64.W))
   val vmidReg = RegInit(0.U(8.W))
   val ctxReg = RegInit(0.U(8.W))
+  val s2EnableReg = RegInit(false.B)
+  val s2SatpReg = RegInit(0.U(64.W))
   val paddrReg = RegInit(0.U(c.addrBits.W))
   val respDataReg = RegInit(0.U(c.dataBits.W))
   val respIdReg = RegInit(0.U(4.W))
@@ -114,6 +132,8 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
   val faultContextReg = RegInit(0.U(8.W))
   val faultAsidReg = RegInit(0.U(MMU.ASID_BITS.W))
   val faultVmidReg = RegInit(0.U(8.W))
+  val faultStageReg = RegInit(0.U(2.W))
+  val faultGpaReg = RegInit(0.U(MMU.PA_BITS.W))
 
   val reqCnt = RegInit(0.U(32.W))
   val faultCnt = RegInit(0.U(32.W))
@@ -130,6 +150,8 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
   io.fault.context := faultContextReg
   io.fault.asid := faultAsidReg
   io.fault.vmid := faultVmidReg
+  io.fault.stage := faultStageReg
+  io.fault.gpa := faultGpaReg
 
   // -------------------------------------------------------- default wiring
   for (i <- 0 until 3) {
@@ -140,6 +162,10 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
     io.in(i).resp.bits := 0.U.asTypeOf(new AuroraMemResp(c))
     io.out(i).resp.ready := false.B
   }
+  io.mmuMemS2.req.valid := false.B
+  io.mmuMemS2.req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+  io.mmuMemS2.resp.ready := false.B
+  io.tsStats := 0.U.asTypeOf(new TwoStageMmuStats)
   portFaultReg := VecInit(Seq.fill(3)(0.U(8.W)))
 
   // Physical pass-through: no state and no added latency when translation is
@@ -180,13 +206,18 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
 
   // ------------------------------------------------------- translation core
   val vmVaddr = Cat(0.U((64 - c.addrBits).W), reqReg.addr)
-  val reqUnsupported = reqReg.atomic
+  val reqAtomic = reqReg.atomic
+  val sharedS2Reject = if (c.sharedMmu) s2EnableReg else false.B
+  val reqUnsupported = reqAtomic || sharedS2Reject
   val xReqValid = WireDefault(false.B)
   val xReqReady = WireDefault(false.B)
   val xRespValid = WireDefault(false.B)
   val xRespFault = WireDefault(false.B)
   val xRespCode = WireDefault(0.U(8.W))
   val xRespPaddr = WireDefault(0.U(MMU.PA_BITS.W))
+  val xRespStage = WireDefault(0.U(2.W))
+  val xRespGpa = WireDefault(0.U(MMU.PA_BITS.W))
+  val clearNow = io.faultClear || io.flush || io.tsFlush
 
   if (c.sharedMmu) {
     val sreq = io.sharedMmuReq.get
@@ -211,6 +242,8 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
     xRespFault := sresp.bits.fault
     xRespCode := sresp.bits.faultCode
     xRespPaddr := sresp.bits.paddr(c.addrBits - 1, 0)
+    xRespStage := Mux(sresp.bits.fault, TwoStageMmu.STAGE_1.U, 0.U)
+    xRespGpa := 0.U
     io.mmuMem.req.valid := false.B
     io.mmuMem.req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
     io.mmuMem.resp.ready := false.B
@@ -219,51 +252,70 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
     io.stats.walks := st.walks
     io.stats.walkLines := st.walkLines
   } else {
-    val mmu = Module(new GfxVMU(c))
-    mmu.io.req.valid := (state === sXlateReq) && !reqUnsupported
-    mmu.io.req.bits.vaddr := vmVaddr
-    mmu.io.req.bits.write := reqReg.write
-    mmu.io.req.bits.exec := false.B
-    mmu.io.req.bits.user := false.B
-    mmu.io.resp.ready := state === sXlateWait
-    mmu.io.satp := satpReg
-    mmu.io.enable := true.B
-    mmu.io.flush := io.flush
-    mmu.io.flushAsid := io.flushAsid
-    mmu.io.flushAsidVal := io.flushAsidVal
-    mmu.io.sum := true.B
-    mmu.io.mxr := false.B
-    io.mmuMem.req.valid := mmu.io.mem.req.valid
-    io.mmuMem.req.bits := mmu.io.mem.req.bits
-    mmu.io.mem.req.ready := io.mmuMem.req.ready
-    mmu.io.mem.resp.valid := io.mmuMem.resp.valid
-    mmu.io.mem.resp.bits := io.mmuMem.resp.bits
-    io.mmuMem.resp.ready := mmu.io.mem.resp.ready
-    xReqValid := mmu.io.req.valid
-    xReqReady := mmu.io.req.ready
-    xRespValid := mmu.io.resp.valid
-    xRespFault := mmu.io.resp.bits.fault
-    xRespCode := mmu.io.resp.bits.faultCode
-    xRespPaddr := mmu.io.resp.bits.paddr(c.addrBits - 1, 0)
-    io.stats.tlbHits := mmu.io.statTlbHits
-    io.stats.tlbMisses := mmu.io.statTlbMisses
-    io.stats.walks := mmu.io.statWalks
+    val tsm = Module(new TwoStageMmu(c))
+    tsm.io.req.valid := (state === sXlateReq) && !reqUnsupported
+    tsm.io.req.bits.vaddr := vmVaddr
+    tsm.io.req.bits.write := reqReg.write
+    tsm.io.req.bits.exec := false.B
+    tsm.io.req.bits.user := false.B
+    tsm.io.resp.ready := state === sXlateWait
+    tsm.io.satp := satpReg
+    tsm.io.enable := true.B
+    tsm.io.s2Enable := s2EnableReg
+    tsm.io.s2Satp := s2SatpReg
+    tsm.io.flush := io.flush || io.tsFlush
+    tsm.io.flushAsid := io.flushAsid || io.tsFlushAsid
+    tsm.io.flushAsidVal :=
+      Mux(io.tsFlushAsid, io.tsFlushAsidVal, io.flushAsidVal)
+    tsm.io.s2Flush := false.B
+    tsm.io.sum := true.B
+    tsm.io.mxr := false.B
+    tsm.io.faultClear := clearNow
+    io.mmuMem.req.valid := tsm.io.memS1.req.valid
+    io.mmuMem.req.bits := tsm.io.memS1.req.bits
+    tsm.io.memS1.req.ready := io.mmuMem.req.ready
+    tsm.io.memS1.resp.valid := io.mmuMem.resp.valid
+    tsm.io.memS1.resp.bits := io.mmuMem.resp.bits
+    io.mmuMem.resp.ready := tsm.io.memS1.resp.ready
+    io.mmuMemS2.req.valid := tsm.io.memS2.req.valid
+    io.mmuMemS2.req.bits := tsm.io.memS2.req.bits
+    tsm.io.memS2.req.ready := io.mmuMemS2.req.ready
+    tsm.io.memS2.resp.valid := io.mmuMemS2.resp.valid
+    tsm.io.memS2.resp.bits := io.mmuMemS2.resp.bits
+    io.mmuMemS2.resp.ready := tsm.io.memS2.resp.ready
+    xReqValid := tsm.io.req.valid
+    xReqReady := tsm.io.req.ready
+    xRespValid := tsm.io.resp.valid
+    xRespFault := tsm.io.resp.bits.fault
+    xRespCode := tsm.io.resp.bits.faultCode
+    xRespPaddr := tsm.io.resp.bits.paddr(c.addrBits - 1, 0)
+    xRespStage := tsm.io.resp.bits.stage
+    xRespGpa := tsm.io.resp.bits.gpa
+    val s1Hits = tsm.io.stats.stage1TlbHits
+    val s1Miss = tsm.io.stats.stage1TlbMisses
+    val s1Walk = tsm.io.stats.stage1Walks
+    io.stats.tlbHits := s1Hits + tsm.io.stats.stage2TlbHits
+    io.stats.tlbMisses := s1Miss + tsm.io.stats.stage2TlbMisses
+    io.stats.walks := s1Walk + tsm.io.stats.stage2Walks
     io.stats.walkLines := walkLineCnt
+    io.tsStats := tsm.io.stats
     when(io.mmuMem.req.fire) { walkLineCnt := walkLineCnt + 1.U }
+    when(io.mmuMemS2.req.fire) { walkLineCnt := walkLineCnt + 1.U }
   }
 
-  when(io.flush) { flushAllCnt := flushAllCnt + 1.U }
-  when(io.flushAsid) { flushAsidCnt := flushAsidCnt + 1.U }
+  when(io.flush || io.tsFlush) { flushAllCnt := flushAllCnt + 1.U }
+  when((io.flushAsid || io.tsFlushAsid) && !(io.flush || io.tsFlush)) {
+    flushAsidCnt := flushAsidCnt + 1.U
+  }
 
   io.stats.requests := reqCnt
   io.stats.faults := faultCnt
   io.stats.flushAsid := flushAsidCnt
   io.stats.flushAll := flushAllCnt
 
-  val clearNow = io.faultClear || io.flush
   when(clearNow) { faultValidReg := false.B }
 
-  def latchFault(code: UInt): Unit = {
+  def latchFault(code: UInt, stage: UInt, gpa: UInt): Unit = {
     faultCnt := faultCnt + 1.U
     for (i <- 0 until 3) {
       when(portReg === i.U) { portFaultReg(i) := 4.U }
@@ -277,6 +329,8 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
       faultContextReg := ctxReg
       faultAsidReg := satpReg(59, 44)
       faultVmidReg := vmidReg
+      faultStageReg := stage
+      faultGpaReg := gpa
     }
   }
 
@@ -288,6 +342,8 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
         satpReg := io.satp
         vmidReg := io.vmid
         ctxReg := io.context
+        s2EnableReg := io.s2Enable
+        s2SatpReg := io.s2Satp
         portReg := selPort
         rr := Mux(selPort === 2.U, 0.U, selPort + 1.U)
         reqCnt := reqCnt + 1.U
@@ -296,7 +352,11 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
     }
     is(sXlateReq) {
       when(reqUnsupported) {
-        latchFault(9.U)
+        val rejectCode =
+          Mux(reqAtomic, 9.U, TwoStageMmu.FAULT_S2_CONFIG.U)
+        val rejectStage =
+          Mux(reqAtomic, 0.U, TwoStageMmu.STAGE_2.U)
+        latchFault(rejectCode, rejectStage, 0.U)
         state := sIdle
       }.elsewhen(xReqValid && xReqReady) {
         state := sXlateWait
@@ -305,7 +365,7 @@ class GfxMemTranslator(c: AuroraConfig) extends Module {
     is(sXlateWait) {
       when(xRespValid) {
         when(xRespFault) {
-          latchFault(xRespCode)
+          latchFault(xRespCode, xRespStage, xRespGpa)
           state := sIdle
         }.otherwise {
           paddrReg := xRespPaddr

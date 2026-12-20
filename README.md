@@ -87,14 +87,14 @@ system-memory integration (the current SoC uses 4 MiB of on-chip SRAM).
 | Path | Contents |
 |---|---|
 | `docs/` | Vision, ISA, architecture, memory model, driver API, Vulkan, verification, roadmap, build, host integration |
-| `hw/src/main/scala/aurora/` | Chisel RTL: `SIMTCore`, `ALU`, `FPU`, `Memory`, `MMU`, `ComputeUnit`, `Rasterizer`, `ROP`, `AuroraTop`, `ISA`, `Host` |
-| `hw/src/test/scala/aurora/` | Empty; module-level Verilator testbenches live under `tests/{atomics,mmu,rop,cp}` |
+| `hw/src/main/scala/aurora/` | Chisel RTL: `SIMTCore`, `ALU`, `FPU`, `Memory`, `MMU`, `TwoStageMmu`, `GfxMemTranslator`, `ComputeUnit`, `Rasterizer`, `ROP`, `AuroraTop`, `ISA`, `Host` |
+| `hw/src/test/scala/aurora/` | Empty; module-level Verilator testbenches live under `tests/{atomics,mmu,two_stage,rop,cp}` |
 | `sw/aurora_asm/` | AISA assembler, encoder (`isa.py`), reference emulator, legacy kernels |
 | `sw/libaurora/` | User-space driver: BOs, launches, raster control, simulator backend |
 | `sw/vulkan/` | Vulkan 1.3 graphics+compute ICD, SPIR-V→AISA compiler, reference backend |
 | `sw/soc/` | Bare-metal RV32I firmware and AISA kernels for `AuroraSoC` |
 | `sw/gpu-fw/` | Bare-metal RV32I GPU firmware for the in-GPU PicoRV32 control processor (`link.ld`, `start.S`, `main.c`, `gpu_mcu.h`) |
-| `tests/` | 391 Python tests, AISA kernels, driver tests, ROP/rasterizer/MMU/coalescer/perf models, triangle/cube demos, legacy kernels |
+| `tests/` | Python tests, AISA kernels, driver tests, ROP/rasterizer/MMU/two-stage/coalescer/perf models, triangle/cube demos, legacy kernels |
 | `tests/soc/` | Verilator CPU+GPU SoC testbench and runner |
 | `sim/main.cpp` | Verilator testbench: flat 256 MiB memory, host MMIO, dumps/PPM |
 | `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh`, `build_soc.sh`, `build_gpu_fw.sh` |
@@ -106,7 +106,7 @@ system-memory integration (the current SoC uses 4 MiB of on-chip SRAM).
 source scripts/env.sh
 mkdir -p build
 
-# Python assembler/emulator/MMU/coalescer/perf tests (391 tests)
+# Python assembler/emulator/MMU/two-stage/coalescer/perf tests
 PYTHONPATH=sw python3 -m unittest discover -s tests
 
 # Optional Bazel path for the host software (C driver, perf tool, Vulkan core).
@@ -203,7 +203,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | L1I/L1D/shared memory | Implemented, direct-mapped 64 B lines; shared 256 KiB direct-mapped write-back L2 integrated in `AuroraTop` (G4 slice) with flush/invalidate, atomics forwarding, MMU-walk/CP/raster/ROP traffic and `L2_*` counters; `useL2=false` / `--l2 0` bypasses it |
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
 | Graphics (VS + raster + FS + ROP) | Bring-up path works end-to-end (128×128 PPM/PNG); ROP depth test + blending wired into `AuroraTop`, two-triangle depth/blend demo checked pixel-exactly. The RTL rasterizer has the top-left fill rule, scissor, 2×2 quads, RTL-interpolated depth and up to four smooth/noperspective varying blocks (G6.2/G6.2e); production graphics (full CTS, ray tracing) is still open — G6 |
-| MMU / TLB / page walker | Sv39 per-CU MMU integrated on the global LSU path (`useMmu`), 32-entry TLB + 8-entry walker cache, walker master on the existing top port; MMIO `MMU_ENABLE`/`SATP`/`MMU_FLUSH`/`MMU_FAULT`; SoC vecadd runs mapped pages and faults with ISA code 3. I-fetch translation and ASIDs are planned |
+| MMU / TLB / page walker | Sv39 per-CU MMU on the global LSU/fetch paths (`useMmu`) with 9-bit ASIDs, global entries, flush-by-ASID shootdown, U/S+SUM/MXR checks and fault-and-software-manage A/D; opt-in shared CPU/CU/graphics TLB/PWC/walker hierarchy (`SH_MMU_*`, A1d); CP-VM ring/descriptor/TIMESTAMP/COPY translation (`CP_VM_*`); graphics rasterizer/ROP/assembler translation (`GfxMemTranslator`, `GFX_VM_*`); and the opt-in bounded two-stage graphics path (`TwoStageMmu`, stage-1 VA->GPA + stage-2 GPA->HPA, `TS_MMU_*` window `0x1d80..0x1def`, stage-attributed faults and codes 10/11 loud rejections). ATS/PRI, remote device-TLB invalidation, full nested two-stage on every engine and 48-bit VA remain open |
 | Memory coalescing | Conservative 32-lane LSU coalescer (`AuroraConfig.coalesce`, runtime `COALESCE_CTL`): 4-byte-aligned lanes grouped by 64-byte line, one line-mode L1D read/write per group, per-lane fallback for atomics, shared/constant, unaligned, non-4-byte and same-word store groups; 32 contiguous lanes drop from 64 to 4 L1 data requests. `tests/run_coalesce_sim.py` checks coalesced-vs-serialised data byte-identically and reports the counters. 64/128-bit `LDG`/`STG`/`LDS`/`STS`/`LDC` are bring-up aligned 32-bit word transactions on the serialised lane path; sector masks, same-word store merge and multiple outstanding requests are G3 |
 | Atomics | 32-bit `ATOM`/`RED` (global, standalone Verilator memory model) and `ATOMS` (shared) with ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS; old-value return, CAS success/failure, L1D/L2 bypass+invalidate; `tests/run_atomics_sim.py` and `tests/atomics/run_smem.py`; wider widths and SoC-scope atomicity are phase 2 |
 | Command processor / DrawEngine | Integrated in `AuroraTop`: ring DISPATCH (vecadd), DRAW (VS→raster→FS→ROP) and A5b/A5c bounded COPY/FILL (legacy/packet, byte-granular/memmove, scatter-gather lists, CP-VM/translated, `COPY_*` evidence) pass RTL; CP unit benches check launches, raster, ROP, fences/IRQs and COPY/FILL |

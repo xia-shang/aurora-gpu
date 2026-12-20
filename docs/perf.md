@@ -867,6 +867,37 @@ shootdown controls.
 Per-port counters also drive `CP_VM_*` for the CP port in shared mode; see
 `docs/mmu-integration.md` §8.3.
 
+### 3.7c Bounded two-stage translation window (`0x1d80..0x1def`, G4.4 slice)
+
+These free-running counters/controls expose the opt-in two-stage graphics
+translator (`TwoStageMmu`, `docs/mmu-integration.md` §9). They live in the
+free gap after `SECTOR_END` (`0x1d80`) and before the COPY/FILL window
+(`0x1e00`), are zero/disabled at reset, and are not cleared by
+`PERF_CTL.clear`. Stage-2-disabled operation issues no stage-2 walker reads
+and leaves every stage-2 counter at zero, so existing single-stage graphics
+cycle contracts and `GFX_VM_*` values are unchanged.
+
+| Offset | Name | Meaning |
+|---|---|---|
+| `0x1d98` | `TS_MMU_STATUS` | bit0 stage-2 enable, bit1 stage-2 config valid, bit2 busy, bit3 path available |
+| `0x1d9c` | `TS_MMU_REQUESTS` | accepted graphics translation requests |
+| `0x1da0`/`0x1da4` | `TS_MMU_STAGE1_TLB_HITS`/`MISSES` | stage-1 TLB hit/miss counts |
+| `0x1da8`/`0x1dac` | `TS_MMU_STAGE2_TLB_HITS`/`MISSES` | stage-2 TLB hit/miss counts |
+| `0x1db0`/`0x1db4` | `TS_MMU_STAGE1_WALKS`/`STAGE2_WALKS` | walk starts per stage |
+| `0x1db8` | `TS_MMU_WALK_LINES` | stage-1 + stage-2 PTE line reads on the merged L2 path |
+| `0x1dbc` | `TS_MMU_TRANSLATIONS` | completed VA->GPA->HPA translations |
+| `0x1dc0`/`0x1dc4` | `TS_MMU_STAGE1_FAULTS`/`STAGE2_FAULTS` | faults attributed to each stage |
+| `0x1dc8` | `TS_MMU_REJECTS` | stage-2 config/range loud rejections (codes 10/11) |
+| `0x1de8`/`0x1dec` | `TS_MMU_FLUSH_COUNT`/`FLUSH_ASID_COUNT` | applied both-stage flush pulses |
+
+`TS_MMU_LAST_FAULT_*` at `0x1dcc..0x1de3` carries valid/code/write/exec/stage,
+the faulting VA, intermediate GPA and ASID/VMID/context/engine/stage tags;
+`TS_MMU_FLUSH`/`TS_MMU_FLUSH_ASID` at `0x1d90`/`0x1d94` flush the two stages
+and `TS_MMU_FAULT_CLEAR` (`0x1de4`) clears sticky fault valid. `TS_MMU_CAP`
+(`0x1d80`) reports the feature word `0x0027_191f` in the default per-engine
+build and zero in `sharedMmu=true` builds, where an active stage-2 request is
+rejected loudly with code 10.
+
 ### 3.8 Command-processor packet-stream and conditional-status window (`0x1640..0x1663`, A1b/G6.9c)
 
 The A1b window exposes the additive packet-stream ABI (`docs/cp-abi.md`

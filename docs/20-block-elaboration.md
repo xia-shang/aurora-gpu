@@ -664,7 +664,10 @@ scope (see the MMU limitation below).
   scalar/SGPR split, vector-RF banking, export bus and wave64 remain future A3
   work.
 * **Shared submodule collision (MMU).** `GpuMcu.sv` contains a
-  `DeviceIommu`/`MMU` instance. With `useMmu = true` (the SoC build) each
+  `DeviceIommu`/`MMU` instance. (The G4.4 two-stage graphics path deliberately
+  names its two internal MMU instances `StageMmu`, distinct from `MMU`, so the
+  top and `GpuMcu.sv` still share no duplicate module definition.) With
+  `useMmu = true` (the SoC build) each
   `CU.sv` would contain another `MMU` and Verilator rejects the duplicate
   module. The block flow is therefore limited to the system model's
   `useMmu = false` configuration; the CU block prints a warning when
