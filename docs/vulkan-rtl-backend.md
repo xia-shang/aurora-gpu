@@ -1268,9 +1268,11 @@ Compressed mip geometry uses `ceil(w/4)*blockBytes` per block line and
 `ceil(h/4)` lines; level 0 uses the descriptor pitch.  Filtering and sRGB
 decode consume the decoded RGBA8 values exactly like the RGBA8 path.
 
-**Bounded ASTC LDR (G6.6h/G6.6r).**  ASTC formats 16..43 cover all 14 standard
-2D footprints (4x4,5x4,5x5,6x5,6x6,8x5,8x6,8x8,10x5,10x6,10x8,10x10,12x10,
-12x12) UNORM (even) / sRGB (odd) with 16-byte blocks.  A tap computes the block address from
+**Bounded ASTC (G6.6h/G6.6r/G6.6r.2).**  ASTC descriptor format words 16..43
+cover all 14 standard 2D footprints (4x4,5x4,5x5,6x5,6x6,8x5,8x6,8x8,10x5,
+10x6,10x8,10x10,12x10,12x12) and 44..59 cover eight bounded non-standard
+footprints (6x4,4x6,7x5,8x7,9x8,9x9,11x9,11x11), UNORM (even) / sRGB (odd)
+with 16-byte blocks (60..63 reserved/rejected).  A tap computes the block address from
 `(x/bw, y/bh)` and the descriptor pitch (bytes per block row) and slices the
 16-byte block from the resident 64-byte cache line (`(addr[5:4])*128` bits),
 so blocks never straddle a line because the descriptor enforces 16-byte
@@ -1279,25 +1281,32 @@ integer contract as `sw/aurora_asm/astc.py` and
 `sw/vulkan/src/backend/astc_decode.h`: 2D LDR void-extent blocks (UNORM16
 colour and extent validation); all valid 2D block modes whose weight grid fits
 the footprint with 24..96-bit weight streams and at most 64 weights; all 12
-weight ranges with exact BISE decode/unquantization; 1 or 2 partitions with
-`hash52` partition selection and shared or class/M CEM fields; dual-plane
-weights with CCS; LDR endpoint modes 0,1,4,5,6,8,9,10,12,13; fixed-point
-weight infill (`Ds = (1024+floor(bw/2))/(bw-1)`, `Dt =
-(1024+floor(bh/2))/(bh-1)` for non-square footprints, 4:4 grid coordinates and
-`w11=(fs*ft+8)>>4`, `i=(p00*w00+...+p11*w11+8)>>4`); and endpoint
-interpolation `C=floor((C0*(64-i)+C1*i+32)/64)` with 16-bit expansion
-`(c<<8)|c` in linear mode / `(c<<8)|0x80` for sRGB RGB endpoints.  The top 8
-bits feed the same filter and sRGB LUT as BC.  HDR endpoint modes (2,3,7,11,
-14,15), HDR void-extent, 3/4 partitions, reserved/illegal block modes, grid
-overflow and insufficient endpoint bits assert the decode fault flag and the
-TMU returns fault code 1; they never produce garbage.  Compressed mip geometry
+weight ranges with exact BISE decode/unquantization; 1, 2 or 3 partitions with
+`hash52` partition selection and shared CEM or generic per-partition class/M
+bits (additional CEM bits below the weight stream); dual-plane weights with
+CCS; LDR endpoint modes 0,1,4,5,6,8,9,10,12,13; fixed-point weight infill
+(`Ds = (1024+floor(bw/2))/(bw-1)`, `Dt = (1024+floor(bh/2))/(bh-1)` for
+non-square footprints, 4:4 grid coordinates and `w11=(fs*ft+8)>>4`,
+`i=(p00*w00+...+p11*w11+8)>>4`); and endpoint interpolation
+`C=floor((C0*(64-i)+C1*i+32)/64)` with 16-bit expansion `(c<<8)|c` in linear
+mode / `(c<<8)|0x80` for sRGB RGB endpoints.  The top 8 bits feed the same
+filter and sRGB LUT as BC.  Descriptor flag bit 31 opts into the bounded HDR
+profile on even ASTC descriptors only: HDR endpoint modes 2,3,7,11,14,15 and
+HDR void-extent decode with exact integer LNS endpoint unpacking, 16-bit
+interpolation, LNS-to-FP16 and saturating round-to-nearest FP16->UNORM8 output
+(not an RGBA16F/HDR float surface; LDR endpoints inside the HDR profile stay
+linear).  Without bit 31 (or on odd/non-ASTC descriptors) HDR endpoint
+modes/void-extent, 4 partitions, reserved/illegal block modes, grid overflow
+and insufficient endpoint bits assert the decode fault flag and the TMU
+returns fault code 1; they never produce garbage.  Compressed mip geometry
 uses `ceil(w/bw)*16` bytes per block row and `ceil(h/bh)` rows, with level 0
 using the descriptor pitch.  The same block geometry/alignment rules apply to all
-14 LDR footprints in the ICD and RefBackend; partial-footprint image edges
-use the padded `ceil(w/bw) x ceil(h/bh)` grid and decode the whole edge block
-with image-edge clamping. ASTC HDR (`*_SFLOAT_BLOCK`) formats and non-standard
-footprints are rejected loudly by the ICD; HDR block modes/void-extent,
-3/4 partitions and illegal blocks fault code 1.
+footprints in the ICD and RefBackend; partial-footprint image edges use the
+padded `ceil(w/bw) x ceil(h/bh)` grid and decode the whole edge block with
+image-edge clamping.  ASTC copies accept bounded block-aligned partial 2D/array
+subregions, padded row/height strides and edge blocks (image-buffer and
+image-image), while BC remains full-mip-only and compressed 3D volumes remain
+rejected; Vulkan ASTC HDR (`*_SFLOAT_BLOCK`) formats stay rejected by the ICD.
 
 **Mips and LOD (increment 2).**  Level geometry is the descriptor contract:
 level 0 uses `width/height/rowPitch`, level *i* is

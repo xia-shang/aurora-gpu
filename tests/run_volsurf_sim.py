@@ -103,7 +103,7 @@ def run_volume_txl(sim, tmp):
 
 
 def run_astc_case(sim, tmp, label, fmt, width, height, pitch, blocks,
-                  filts):
+                  filts, flags=0):
     prog = assembler.assemble_file(rt.SRC)
     bank = bytearray(0x10000)
     struct.pack_into("<III", bank, 0x00, 1, 1, 1)
@@ -127,7 +127,7 @@ def run_astc_case(sim, tmp, label, fmt, width, height, pitch, blocks,
         b = bytearray(bank)
         rt.put_desc(image, b, filt=filt, wu=0, wv=0, width=width,
                     height=height, pitch=pitch, fmt=fmt, mip_count=1,
-                    base=base)
+                    base=base, flags=flags)
         cycles += run_diff(
             sim, f"ASTC {label} {'linear' if filt else 'nearest'}", prog,
             image, b, tmp)
@@ -154,6 +154,25 @@ def main() -> int:
     part_blocks = blk("mixed") + blk("zero") + blk("dual") + blk("part")
     cycles += run_astc_case(args.sim, args.build, "4x4 partial", 16, 6, 5,
                             32, part_blocks, (0,))
+    # G6.6r.2 bounded breadth: 3-partition, non-standard footprints and the
+    # bounded HDR-profile flag path; all compare exact emulator/RTL bytes.
+    three = bytes.fromhex("53b0aa2c051a1e36be9329d0f0b0f1dd")
+    cycles += run_astc_case(args.sim, args.build, "3-part 4x4", 16, 4, 4,
+                            16, three, (0,))
+    # Non-standard 6x4 footprint with a padded 11x7 image (2x2 blocks).
+    cycles += run_astc_case(args.sim, args.build, "6x4 footprint", 44, 11, 7,
+                            32, five_blocks, (0, 1))
+    # Non-standard 7x5 footprint with a padded 15x11 image (3x3 blocks).
+    nine_blocks = (five_blocks * 3)[:9 * 16]
+    cycles += run_astc_case(args.sim, args.build, "7x5 footprint", 48, 15, 11,
+                            48, nine_blocks, (0,))
+    # Bounded HDR profile: HDR mode 7 and HDR void-extent with flag bit31.
+    hdr7 = bytes.fromhex("53e03e9af9ad02fb5e381fcdfc56817d")
+    cycles += run_astc_case(args.sim, args.build, "HDR CEM7", 16, 4, 4, 16,
+                            hdr7, (0,), flags=1 << 31)
+    hdrvoid = bytes.fromhex("fcffffffffffffff003c003800340000")
+    cycles += run_astc_case(args.sim, args.build, "HDR void", 16, 4, 4, 16,
+                            hdrvoid, (0,), flags=1 << 31)
     print(f"volsurf_sim: PASS cycles={cycles}")
     return 0
 

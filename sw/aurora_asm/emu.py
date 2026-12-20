@@ -1925,6 +1925,7 @@ class _Sim:
         cube = bool(flags & (1 << 27))
         volume = bool(flags & (1 << 28))
         wrap_w = (flags >> 29) & 3
+        hdr_profile = bool(flags & (1 << 31))
         integer = bc.is_integer(fmt)
         astc_fmt = astc.is_astc(fmt)
         compressed = bc.is_compressed(fmt) or astc_fmt
@@ -1944,12 +1945,16 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX descriptor is invalid (1..4096, filter 0/1, "
                          "wrap 0..3)")
-        if fmt > 43:
+        if fmt > 59:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX format {fmt} is not supported (RGBA8_UNORM=0, "
                          "RGBA8_SRGB=1, RGBA8_UINT=2, RGBA8_SINT=3, "
                          "BC1..BC5=4..11, R8=12, R16=13, D16=14, D32=15, "
-                         "ASTC 2D footprints=16..43)")
+                         "ASTC 2D footprints=16..59; 60..63 reserved)")
+        if hdr_profile and (not astc_fmt or (fmt & 1) != 0):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX ASTC HDR-profile flag requires an even (UNORM) "
+                         "ASTC footprint format 16..59")
         row_bytes = ((((width + bw - 1) // bw) * block_bytes)
                      if compressed else width * bpp)
         if pitch < row_bytes:
@@ -1997,18 +2002,18 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
-        # Bit 31 is reserved.  Bits 28..30 (volume flag + W address mode) are
-        # valid only for volume descriptors; older descriptors keep the
-        # strict 0..27 flag contract.
-        if ((flags & 0x80000000) != 0 or
-                (not volume and (flags & 0x70000000) != 0)):
+        # Bits 28..30 (volume flag + W address mode) are valid only for
+        # volume descriptors; bit 31 is the bounded ASTC HDR-profile selector
+        # validated above.  Older descriptors keep the strict 0..27 contract.
+        if not volume and (flags & 0x70000000) != 0:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX descriptor flags 0x{flags:08x} use reserved "
                          "bits (valid: bit0 sRGB, bit1 trilinear, "
                          "bits2..3 border colour, 4..5 anisotropy, bit6 "
                          "compare, bit7 arrayed, 8..15 bias, 16..18 compare "
                          "op, 19..22 minLod, 23..26 maxLod, bit27 cube, "
-                         "bit28 volume, bits29..30 W address mode)")
+                         "bit28 volume, bits29..30 W address mode, bit31 ASTC "
+                         "HDR profile)")
         if volume:
             if arrayed or cube:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -2073,8 +2078,9 @@ class _Sim:
         if min_lod > max_lod:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX minLod {min_lod} exceeds maxLod {max_lod}")
-        srgb_decode = (fmt in (1, 5, 7, 9) or (astc_fmt and (fmt & 1) != 0)
-                       or bool(flags & 0x1))
+        srgb_decode = (fmt in (1, 5, 7, 9) or
+                       (astc_fmt and (fmt & 1) != 0 and not hdr_profile) or
+                       bool(flags & 0x1))
         trilinear = bool(flags & 0x2) and filt == 1 and mips > 1
         lod_bias = isa.sign_extend((flags >> 8) & 0xFF, 8) / 16.0
         border_mode = (flags >> 2) & 0x3
@@ -2181,7 +2187,8 @@ class _Sim:
                 rawblk = bytes(self.memory[addr:addr + bs])
                 if astc_fmt:
                     try:
-                        return astc.decode(fmt, rawblk, x % bw, y % bh)
+                        return astc.decode(fmt, rawblk, x % bw, y % bh,
+                                           hdr=hdr_profile)
                     except astc.AstcError as exc:
                         raise _Fault(
                             FaultCode.ILLEGAL_INSTRUCTION,

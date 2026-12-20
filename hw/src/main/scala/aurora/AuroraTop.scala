@@ -3305,6 +3305,25 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(0xd4.U) { rfRdata := cus(0).io.perf.rfLastInfo }
     }
   }
+  // Kept in a helper method so the giant host CSR toplevel mux does not
+  // exceed the JVM 64 KiB constructor bytecode limit.
+  private def hostRdataMux(): UInt = {
+    Mux(dmaInGlobal, dma.io.host.rdata,
+      Mux(mcuSel, mcu.io.host.rdata,
+        Mux(rfInGlobal, rfRdata,
+          Mux(perfInGlobal || perfInCu, perfRdata,
+            Mux(gpuFenceInGlobal, gpuFenceRdata,
+              Mux(sharedL1tInGlobal || sharedL1tPortInGlobal, sharedL1tRdata,
+                Mux(l1InGlobal, l1Rdata,
+                  Mux(sectorInGlobal, sectorRdata,
+                    Mux(l1iInGlobal, l1iRdata,
+                      Mux(memCtlInGlobal, memCtlRdata,
+                        Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
+                          l2CompInGlobal || l2SlicesInGlobal ||
+                          l2SliceExInGlobal || l2QosInGlobal ||
+                          l2PipeInGlobal || l2PolicyInGlobal ||
+                          l2ScrubInGlobal, l2Rdata, hostRdata)))))))))))
+  }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   io.host.rdata := Mux(dtiWindowSel, dtiRdata, hostRdataMux())
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The

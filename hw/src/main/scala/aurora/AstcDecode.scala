@@ -3,21 +3,27 @@ package aurora
 import chisel3._
 import chisel3.util._
 
-/** Bounded Khronos ASTC LDR 2D decoder (G6.6h).
+/** Bounded Khronos ASTC 2D decoder (G6.6h/r/r.2).
   *
   * The combinational decoder below is the RTL copy of the normative integer
   * contract in `sw/aurora_asm/astc.py` and
   * `sw/vulkan/src/backend/astc_decode.h`:
-  *   - all 14 standard 2D footprints 4x4..12x12 (UNORM/sRGB);
-  *   - 2D LDR void-extent blocks with extent validation;
+  *   - all 14 standard 2D footprints 4x4..12x12 plus the eight bounded
+  *     non-standard footprints (6x4,4x6,7x5,8x7,9x8,9x9,11x9,11x11)
+  *     (UNORM/sRGB);
+  *   - 2D LDR/HDR void-extent blocks with extent validation;
   *   - all 2D block modes whose weight grid fits the footprint, all 12 weight
-  *     ranges, 24..96-bit weight streams, 1 or 2 partitions, dual-plane;
+  *     ranges, 24..96-bit weight streams, 1/2/3 partitions, dual-plane;
   *   - LDR endpoint modes 0,1,4,5,6,8,9,10,12,13;
   *   - exact integer BISE, unquantization, bilinear weight infill and endpoint
-  *     interpolation with the sRGB `<<8|0x80` endpoint expansion.
-  * HDR modes, 3/4 partitions, illegal encodings and out-of-footprint local
-  * coordinates assert `bad` so the TMU faults with code 1
-  * (ILLEGAL_INSTRUCTION) instead of producing garbage.
+  *     interpolation with the sRGB `<<8|0x80` endpoint expansion;
+  *   - opt-in bounded HDR profile (`hdr=true`): the specification's LDR + HDR
+  *     endpoint modes 2,3,7,11,14,15 and HDR void-extent, exact integer LNS
+  *     interpolation to FP16 and exact saturating FP16->UNORM8 output.
+  * By default HDR modes/void-extents, 4 partitions, reserved footprint IDs
+  * 60..63, illegal encodings and out-of-footprint local coordinates assert
+  * `bad` so the TMU faults with code 1 (ILLEGAL_INSTRUCTION) instead of
+  * producing garbage.
   */
 object AstcDecode {
   private val epRanges = Seq(
@@ -425,13 +431,14 @@ object AstcDecode {
     p(31, 0)
   }
 
-  private def selectPartition2(seedIn: UInt, xIn: UInt, yIn: UInt,
-                               smallBlock: Bool): UInt = {
+  private def selectPartition(seedIn: UInt, xIn: UInt, yIn: UInt,
+                              smallBlock: Bool, threeParts: Bool): UInt = {
     val x0 = xIn.pad(5)
     val y0 = yIn.pad(5)
     val x = Mux(smallBlock, (x0 +& x0)(4, 0).pad(5), x0)
     val y = Mux(smallBlock, (y0 +& y0)(4, 0).pad(5), y0)
-    val seed = (seedIn.pad(32) + 1024.U(32.W))(31, 0)
+    val seed = (seedIn.pad(32) +
+      Mux(threeParts, 2048.U(32.W), 1024.U(32.W)))(31, 0)
     val rnum = hash52(seed)
     val rawSeed = VecInit(Seq(
       rnum(3, 0), rnum(7, 4), rnum(11, 8), rnum(15, 12),
@@ -443,8 +450,9 @@ object AstcDecode {
       (v8 * v8)(7, 0)
     })
     val shA = Mux(seed(1), 4.U(4.W), 5.U(4.W))
-    val sh1 = Mux(seed(0), shA, 5.U(4.W))
-    val sh2 = Mux(!seed(0), shA, 5.U(4.W))
+    val shThree = Mux(threeParts, 6.U(4.W), 5.U(4.W))
+    val sh1 = Mux(seed(0), shA, shThree)
+    val sh2 = Mux(!seed(0), shA, shThree)
     val sh3 = Mux(seed(4), sh1, sh2)
     val s = Wire(Vec(12, UInt(8.W)))
     for (i <- 0 until 12) {
@@ -456,9 +464,15 @@ object AstcDecode {
       (s(1).pad(16) * y.pad(16))(15, 0) + shr32(rnum, 14))
     val bW = ((s(2).pad(16) * x.pad(16))(15, 0) +
       (s(3).pad(16) * y.pad(16))(15, 0) + shr32(rnum, 10))
+    val cW = ((s(4).pad(16) * x.pad(16))(15, 0) +
+      (s(5).pad(16) * y.pad(16))(15, 0) + shr32(rnum, 6))
     val a = aW(5, 0)
     val b = bW(5, 0)
-    Mux(a >= b, 0.U(1.W), 1.U(1.W))
+    val c = cW(5, 0)
+    val two = Mux(a >= b, 0.U(2.W), 1.U(2.W))
+    val three = Mux((a >= b) && (a >= c), 0.U(2.W),
+      Mux(b >= c, 1.U(2.W), 2.U(2.W)))
+    Mux(threeParts, three, two)
   }
 
   private def parseBlockMode(mode: UInt):
@@ -575,10 +589,382 @@ object AstcDecode {
     (trit, quint, bits, bad)
   }
 
+  private def clamp12(x: SInt): UInt = {
+    val v = x.pad(16)
+    val vu = v.asUInt
+    Mux(v < 0.S(16.W), 0.U(12.W),
+      Mux(v > 4095.S(16.W), 4095.U(12.W), vu(11, 0)))
+  }
+
+  private def lnsToHalf(cIn: UInt): UInt = {
+    val c = cIn.pad(16)(15, 0)
+    val e = c(15, 11)
+    val m = c(10, 0)
+    val mt = Wire(UInt(14.W))
+    when(m < 512.U) {
+      mt := (m * 3.U).pad(14)
+    }.elsewhen(m >= 1536.U) {
+      mt := (m * 5.U - 2048.U).pad(14)
+    }.otherwise {
+      mt := (m * 4.U - 512.U).pad(14)
+    }
+    val raw = ((e.pad(16) << 10)(15, 0) + mt(13, 3).pad(16))(15, 0)
+    Mux(e === 31.U, 0x7BFF.U(16.W), raw)
+  }
+
+  private def halfToUnorm8(hIn: UInt): UInt = {
+    val h = hIn.pad(16)(15, 0)
+    val sign = h(15)
+    val exp = h(14, 10)
+    val mant = h(9, 0)
+    val halfLut = Seq(
+      1.U -> (1 << 23).U(24.W), 2.U -> (1 << 22).U(24.W),
+      3.U -> (1 << 21).U(24.W), 4.U -> (1 << 20).U(24.W),
+      5.U -> (1 << 19).U(24.W), 6.U -> (1 << 18).U(24.W),
+      7.U -> (1 << 17).U(24.W), 8.U -> (1 << 16).U(24.W),
+      9.U -> (1 << 15).U(24.W), 10.U -> (1 << 14).U(24.W),
+      11.U -> (1 << 13).U(24.W), 12.U -> (1 << 12).U(24.W),
+      13.U -> (1 << 11).U(24.W), 14.U -> (1 << 10).U(24.W))
+    val half = MuxLookup(exp, 0.U(24.W))(halfLut)
+    val num = ((1024.U(16.W) + mant) * 255.U(8.W)).pad(24)(23, 0)
+    val sum = (num + half)(23, 0)
+    val sh = (25.U(6.W) - exp.pad(6))(4, 0)
+    val shifted = sum >> sh
+    val normal = Mux(shifted > 255.U, 255.U(8.W), shifted(7, 0))
+    val res = Mux(exp === 0.U, 0.U(8.W),
+      Mux(exp >= 15.U, 255.U(8.W), normal))
+    Mux(sign, 0.U(8.W), res)
+  }
+
+  private def hdrRgbUnpack(v: Seq[UInt]):
+      (Vec[UInt], Vec[UInt]) = {
+    val v0 = v(0); val v1 = v(1); val v2 = v(2)
+    val v3 = v(3); val v4 = v(4); val v5 = v(5)
+    val modeval = Cat(v3(7), v2(7), v1(7))
+    val majcomp = Cat(v5(7), v4(7))
+    val direct = majcomp === 3.U
+    val e0 = Wire(Vec(3, UInt(16.W)))
+    val e1 = Wire(Vec(3, UInt(16.W)))
+    when(direct) {
+      e0(0) := (v0.pad(16) << 8)(15, 0)
+      e0(1) := (v2.pad(16) << 8)(15, 0)
+      e0(2) := ((v4 & 0x7F.U).pad(16) << 9)(15, 0)
+      e1(0) := (v1.pad(16) << 8)(15, 0)
+      e1(1) := (v3.pad(16) << 8)(15, 0)
+      e1(2) := ((v5 & 0x7F.U).pad(16) << 9)(15, 0)
+    }.otherwise {
+      val bit0 = v2(6); val bit1 = v3(6)
+      val bit2 = v4(6); val bit3 = v5(6)
+      val bit4 = v4(5); val bit5 = v5(5)
+      val ohmod = MuxLookup(modeval, 0.U(8.W))(Seq(
+        0.U -> 1.U(8.W), 1.U -> 2.U(8.W), 2.U -> 4.U(8.W),
+        3.U -> 8.U(8.W), 4.U -> 16.U(8.W), 5.U -> 32.U(8.W),
+        6.U -> 64.U(8.W), 7.U -> 128.U(8.W)))
+      def addBit(acc: UInt, cond: Bool, bit: Bool, pos: Int): UInt =
+        acc | Mux(cond && bit, (1 << pos).U(16.W), 0.U(16.W))
+
+      var a = (v0 | ((v1 & 0x40.U) << 2)).pad(16)
+      var b0 = (v2 & 0x3F.U).pad(16)
+      var b1 = (v3 & 0x3F.U).pad(16)
+      var c = (v1 & 0x3F.U).pad(16)
+      var d0 = (v4 & 0x7F.U).pad(16)
+      var d1 = (v5 & 0x7F.U).pad(16)
+      a = addBit(a, (ohmod & 0xA4.U) =/= 0.U, bit0, 9)
+      a = addBit(a, (ohmod & 0x08.U) =/= 0.U, bit2, 9)
+      a = addBit(a, (ohmod & 0x50.U) =/= 0.U, bit4, 9)
+      a = addBit(a, (ohmod & 0x50.U) =/= 0.U, bit5, 10)
+      a = addBit(a, (ohmod & 0xA0.U) =/= 0.U, bit1, 10)
+      a = addBit(a, (ohmod & 0xC0.U) =/= 0.U, bit2, 11)
+      c = addBit(c, (ohmod & 0x04.U) =/= 0.U, bit1, 6)
+      c = addBit(c, (ohmod & 0xE8.U) =/= 0.U, bit3, 6)
+      c = addBit(c, (ohmod & 0x20.U) =/= 0.U, bit2, 7)
+      b0 = addBit(b0, (ohmod & 0x5B.U) =/= 0.U, bit0, 6)
+      b1 = addBit(b1, (ohmod & 0x5B.U) =/= 0.U, bit1, 6)
+      b0 = addBit(b0, (ohmod & 0x12.U) =/= 0.U, bit2, 7)
+      b1 = addBit(b1, (ohmod & 0x12.U) =/= 0.U, bit3, 7)
+      d0 = addBit(d0, (ohmod & 0xAF.U) =/= 0.U, bit4, 5)
+      d1 = addBit(d1, (ohmod & 0xAF.U) =/= 0.U, bit5, 5)
+      d0 = addBit(d0, (ohmod & 0x05.U) =/= 0.U, bit2, 6)
+      d1 = addBit(d1, (ohmod & 0x05.U) =/= 0.U, bit3, 6)
+
+      val dbits = MuxLookup(modeval, 7.U(4.W))(Seq(
+        0.U -> 7.U(4.W), 1.U -> 6.U(4.W), 2.U -> 7.U(4.W),
+        3.U -> 6.U(4.W), 4.U -> 5.U(4.W), 5.U -> 6.U(4.W),
+        6.U -> 5.U(4.W), 7.U -> 6.U(4.W)))
+      val dmask = MuxLookup(dbits, 0x7F.U(16.W))(Seq(
+        5.U -> 0x1F.U(16.W), 6.U -> 0x3F.U(16.W),
+        7.U -> 0x7F.U(16.W)))
+      val dsub = MuxLookup(dbits, 128.U(16.W))(Seq(
+        5.U -> 32.U(16.W), 6.U -> 64.U(16.W),
+        7.U -> 128.U(16.W)))
+      def sextDyn(x: UInt): SInt = {
+        val low = x.pad(16) & dmask
+        val sign = MuxLookup(dbits, false.B)(Seq(
+          5.U -> x(4), 6.U -> x(5), 7.U -> x(6)))
+        val res = Wire(SInt(16.W))
+        res := low.asSInt - Mux(sign, dsub.asSInt, 0.S(16.W))
+        res
+      }
+      val d0s = sextDyn(d0)
+      val d1s = sextDyn(d1)
+      val vsh = MuxLookup(modeval, 3.U(3.W))(Seq(
+        0.U -> 3.U(3.W), 1.U -> 3.U(3.W), 2.U -> 2.U(3.W),
+        3.U -> 2.U(3.W), 4.U -> 1.U(3.W), 5.U -> 1.U(3.W),
+        6.U -> 0.U(3.W), 7.U -> 0.U(3.W)))
+      val mult = MuxLookup(vsh, 1.U(17.W))(Seq(
+        0.U -> 1.U(17.W), 1.U -> 2.U(17.W), 2.U -> 4.U(17.W),
+        3.U -> 8.U(17.W)))
+      val aS = Wire(SInt(17.W)); aS := (a * mult)(15, 0).asSInt
+      val b0S = Wire(SInt(17.W)); b0S := (b0 * mult)(15, 0).asSInt
+      val b1S = Wire(SInt(17.W)); b1S := (b1 * mult)(15, 0).asSInt
+      val cS = Wire(SInt(17.W)); cS := (c * mult)(15, 0).asSInt
+      val d0S = Wire(SInt(17.W)); d0S :=
+        (d0s * mult.asSInt)(15, 0).asSInt
+      val d1S = Wire(SInt(17.W)); d1S :=
+        (d1s * mult.asSInt)(15, 0).asSInt
+      val red1 = clamp12(aS)
+      val green1 = clamp12(aS - b0S)
+      val blue1 = clamp12(aS - b1S)
+      val red0 = clamp12(aS - cS)
+      val green0 = clamp12(aS - b0S - cS - d0S)
+      val blue0 = clamp12(aS - b1S - cS - d1S)
+      val sw1 = majcomp === 1.U
+      val sw2 = majcomp === 2.U
+      val r0 = Mux(sw1, green0, Mux(sw2, blue0, red0))
+      val g0 = Mux(sw1, red0, green0)
+      val b0f = Mux(sw1, blue0, Mux(sw2, red0, blue0))
+      val r1 = Mux(sw1, green1, Mux(sw2, blue1, red1))
+      val g1 = Mux(sw1, red1, green1)
+      val b1f = Mux(sw1, blue1, Mux(sw2, red1, blue1))
+      e0(0) := Cat(r0, 0.U(4.W))
+      e0(1) := Cat(g0, 0.U(4.W))
+      e0(2) := Cat(b0f, 0.U(4.W))
+      e1(0) := Cat(r1, 0.U(4.W))
+      e1(1) := Cat(g1, 0.U(4.W))
+      e1(2) := Cat(b1f, 0.U(4.W))
+    }
+    (e0, e1)
+  }
+
+  private def hdrRgboUnpack(v: Seq[UInt]):
+      (Vec[UInt], Vec[UInt]) = {
+    val v0 = v(0); val v1 = v(1); val v2 = v(2); val v3 = v(3)
+    val modeval = Cat(v2(7), v1(7), v0(7), v0(6))
+    val lowClass = (modeval & 0xC.U) =/= 0xC.U
+    val majcomp = Wire(UInt(2.W))
+    val mode = Wire(UInt(3.W))
+    when(lowClass) {
+      majcomp := modeval(3, 2)
+      mode := modeval(1, 0)
+    }.elsewhen(modeval =/= 0xF.U) {
+      majcomp := modeval(1, 0)
+      mode := 4.U
+    }.otherwise {
+      majcomp := 0.U
+      mode := 5.U
+    }
+    val bit0 = v1(6); val bit1 = v1(5)
+    val bit2 = v2(6); val bit3 = v2(5)
+    val bit4 = v3(7); val bit5 = v3(6); val bit6 = v3(5)
+    val ohm = MuxLookup(mode, 0.U(8.W))(Seq(
+      0.U -> 1.U(8.W), 1.U -> 2.U(8.W), 2.U -> 4.U(8.W),
+      3.U -> 8.U(8.W), 4.U -> 16.U(8.W), 5.U -> 32.U(8.W)))
+    def addBit(acc: UInt, cond: Bool, bit: Bool, pos: Int): UInt =
+      acc | Mux(cond && bit, (1 << pos).U(16.W), 0.U(16.W))
+    def cond(mask: Int): Bool = (ohm & mask.U) =/= 0.U
+    var red = (v0 & 0x3F.U).pad(16)
+    var green = (v1 & 0x1F.U).pad(16)
+    var blue = (v2 & 0x1F.U).pad(16)
+    var scale = (v3 & 0x1F.U).pad(16)
+    green = addBit(green, cond(0x30), bit0, 6)
+    green = addBit(green, cond(0x3A), bit1, 5)
+    blue = addBit(blue, cond(0x30), bit2, 6)
+    blue = addBit(blue, cond(0x3A), bit3, 5)
+    scale = addBit(scale, cond(0x3D), bit6, 5)
+    scale = addBit(scale, cond(0x2D), bit5, 6)
+    scale = addBit(scale, cond(0x04), bit4, 7)
+    red = addBit(red, cond(0x3B), bit4, 6)
+    red = addBit(red, cond(0x04), bit3, 6)
+    red = addBit(red, cond(0x10), bit5, 7)
+    red = addBit(red, cond(0x0F), bit2, 7)
+    red = addBit(red, cond(0x05), bit1, 8)
+    red = addBit(red, cond(0x0A), bit0, 8)
+    red = addBit(red, cond(0x05), bit0, 9)
+    red = addBit(red, cond(0x02), bit6, 9)
+    red = addBit(red, cond(0x01), bit3, 10)
+    red = addBit(red, cond(0x02), bit5, 10)
+    val mult = MuxLookup(mode, 0.U(16.W))(Seq(
+      0.U -> 2.U(16.W), 1.U -> 2.U(16.W), 2.U -> 4.U(16.W),
+      3.U -> 8.U(16.W), 4.U -> 16.U(16.W), 5.U -> 32.U(16.W)))
+    val rMul = (red * mult)(15, 0)
+    val gMul = (green * mult)(15, 0)
+    val bMul = (blue * mult)(15, 0)
+    val scMul = (scale * mult)(15, 0)
+    val diff = mode =/= 5.U
+    val rS = rMul.pad(17).asSInt
+    val gS = Mux(diff, rS - gMul.pad(17).asSInt, gMul.pad(17).asSInt)
+    val bS = Mux(diff, rS - bMul.pad(17).asSInt, bMul.pad(17).asSInt)
+    val scS = scMul.pad(17).asSInt
+    val sw1 = majcomp === 1.U
+    val sw2 = majcomp === 2.U
+    val rFinal = Mux(sw1, gS, Mux(sw2, bS, rS))
+    val gFinal = Mux(sw1, rS, gS)
+    val bFinal = Mux(sw1, bS, Mux(sw2, rS, bS))
+    val r0 = clamp12(rFinal - scS)
+    val g0 = clamp12(gFinal - scS)
+    val b0 = clamp12(bFinal - scS)
+    val r1 = clamp12(rFinal)
+    val g1 = clamp12(gFinal)
+    val b1 = clamp12(bFinal)
+    val e0 = Wire(Vec(3, UInt(16.W)))
+    val e1 = Wire(Vec(3, UInt(16.W)))
+    e0(0) := Cat(r0, 0.U(4.W))
+    e0(1) := Cat(g0, 0.U(4.W))
+    e0(2) := Cat(b0, 0.U(4.W))
+    e1(0) := Cat(r1, 0.U(4.W))
+    e1(1) := Cat(g1, 0.U(4.W))
+    e1(2) := Cat(b1, 0.U(4.W))
+    (e0, e1)
+  }
+
+  private def hdrAlphaUnpack(v6In: UInt, v7In: UInt): (UInt, UInt) = {
+    // MATCHES the specification's ((v7 >> 6) & 2): the high bit of v7 is
+    // mode bit 1 (and the high bit of v6 is mode bit 0).
+    val modeval = Cat(v7In(7), v6In(7))
+    val v6 = WireDefault((v6In & 0x7F.U).pad(8))
+    val v7 = WireDefault((v7In & 0x7F.U).pad(8))
+    val out0 = Wire(UInt(16.W))
+    val out1 = Wire(UInt(16.W))
+    when(modeval === 3.U) {
+      out0 := (v6.pad(16) << 9)(15, 0)
+      out1 := (v7.pad(16) << 9)(15, 0)
+    }.otherwise {
+      val v7shift = MuxLookup(modeval, 0.U(16.W))(Seq(
+        0.U -> (v7.pad(16) << 1)(15, 0),
+        1.U -> (v7.pad(16) << 2)(15, 0),
+        2.U -> (v7.pad(16) << 3)(15, 0)))
+      val v6b = ((v6.pad(16) | (v7shift & 0x780.U)))(15, 0)
+      val mask7 = MuxLookup(modeval, 0x07.U(8.W))(Seq(
+        0.U -> 0x3F.U(8.W), 1.U -> 0x1F.U(8.W),
+        2.U -> 0x0F.U(8.W), 3.U -> 0x07.U(8.W)))
+      val bias = MuxLookup(modeval, 0x20.U(8.W))(Seq(
+        0.U -> 0x20.U(8.W), 1.U -> 0x10.U(8.W),
+        2.U -> 0x08.U(8.W), 3.U -> 0x04.U(8.W)))
+      val v7m = v7 & mask7
+      // Offset-binary to two's-complement: XOR the bias bit before subtracting.
+      val v7s = (v7m ^ bias).pad(16).asSInt - bias.pad(16).asSInt
+      val mult = MuxLookup(modeval, 16.U(16.W))(Seq(
+        0.U -> 16.U(16.W), 1.U -> 8.U(16.W),
+        2.U -> 4.U(16.W), 3.U -> 2.U(16.W)))
+      val v6sh = (v6b * mult)(15, 0)
+      val v7sh = Wire(SInt(16.W))
+      v7sh := v7s * mult.asSInt
+      val y = v6sh(11, 0).pad(16).asSInt + v7sh.pad(17)
+      out0 := Cat(v6sh(11, 0), 0.U(4.W))
+      out1 := Cat(clamp12(y), 0.U(4.W))
+    }
+    (out0, out1)
+  }
+
+  private def decodeEndpointsExt(cem: UInt, v: Seq[UInt], srgb: Bool,
+                                 hdr: Bool):
+      (Vec[UInt], Vec[UInt], Vec[Bool]) = {
+    val e0 = Wire(Vec(4, UInt(16.W)))
+    val e1 = Wire(Vec(4, UInt(16.W)))
+    val lns = Wire(Vec(4, Bool()))
+    for (i <- 0 until 4) {
+      e0(i) := 0.U
+      e1(i) := 0.U
+      lns(i) := false.B
+    }
+    val (ldr0, ldr1) = decodeEndpoints(cem, v)
+    when(ldrCem(cem)) {
+      for (ch <- 0 until 4) {
+        if (ch != 3) {
+          e0(ch) := Mux(srgb, Cat(ldr0(ch), 0x80.U(8.W)),
+            Cat(ldr0(ch), ldr0(ch)))
+          e1(ch) := Mux(srgb, Cat(ldr1(ch), 0x80.U(8.W)),
+            Cat(ldr1(ch), ldr1(ch)))
+        } else {
+          e0(ch) := Cat(ldr0(ch), ldr0(ch))
+          e1(ch) := Cat(ldr1(ch), ldr1(ch))
+        }
+      }
+    }
+    when(cem === 2.U) {
+      val v0 = v(0); val v1 = v(1)
+      val ge = v1 >= v0
+      val y0 = Mux(ge, (v0.pad(16) << 4)(15, 0),
+        ((v1.pad(16) << 4)(15, 0) + 8.U)(15, 0))
+      val y1 = Mux(ge, (v1.pad(16) << 4)(15, 0),
+        ((v0.pad(16) << 4)(15, 0) - 8.U)(15, 0))
+      for (ch <- 0 until 3) {
+        e0(ch) := (y0 << 4)(15, 0)
+        e1(ch) := (y1 << 4)(15, 0)
+        lns(ch) := true.B
+      }
+      e0(3) := 0x7800.U(16.W)
+      e1(3) := 0x7800.U(16.W)
+      lns(3) := true.B
+    }.elsewhen(cem === 3.U) {
+      val v0 = v(0); val v1 = v(1)
+      val modeBit = v0(7)
+      val y0 = Mux(modeBit,
+        (((v1 & 0xE0.U).pad(16) << 4)(15, 0) |
+          ((v0 & 0x7F.U).pad(16) << 2)(15, 0)),
+        (((v1 & 0xF0.U).pad(16) << 4)(15, 0) |
+          ((v0 & 0x7F.U).pad(16) << 1)(15, 0)))
+      val d = Mux(modeBit, ((v1 & 0x1F.U).pad(16) << 2)(15, 0),
+        ((v1 & 0x0F.U).pad(16) << 1)(15, 0))
+      val sum = (y0 + d)(15, 0)
+      val y1 = Mux(sum > 0xFFF.U, 0xFFF.U(16.W), sum)
+      for (ch <- 0 until 3) {
+        e0(ch) := (y0 << 4)(15, 0)
+        e1(ch) := (y1 << 4)(15, 0)
+        lns(ch) := true.B
+      }
+      e0(3) := 0x7800.U(16.W)
+      e1(3) := 0x7800.U(16.W)
+      lns(3) := true.B
+    }.elsewhen(cem === 7.U) {
+      val (r0, r1) = hdrRgboUnpack(v)
+      for (ch <- 0 until 3) {
+        e0(ch) := r0(ch)
+        e1(ch) := r1(ch)
+        lns(ch) := true.B
+      }
+      e0(3) := 0x7800.U(16.W)
+      e1(3) := 0x7800.U(16.W)
+      lns(3) := true.B
+    }.elsewhen(cem === 11.U || cem === 14.U || cem === 15.U) {
+      val (r0, r1) = hdrRgbUnpack(v)
+      for (ch <- 0 until 3) {
+        e0(ch) := r0(ch)
+        e1(ch) := r1(ch)
+        lns(ch) := true.B
+      }
+      when(cem === 11.U) {
+        e0(3) := 0x7800.U(16.W)
+        e1(3) := 0x7800.U(16.W)
+        lns(3) := true.B
+      }.elsewhen(cem === 14.U) {
+        e0(3) := (v(6).pad(16) * 257.U)(15, 0)
+        e1(3) := (v(7).pad(16) * 257.U)(15, 0)
+        lns(3) := false.B
+      }.otherwise {
+        val (a0, a1) = hdrAlphaUnpack(v(6), v(7))
+        e0(3) := a0
+        e1(3) := a1
+        lns(3) := true.B
+      }
+    }
+    (e0, e1, lns)
+  }
+
   /** Decode one texel from a 128-bit ASTC block. */
-  def apply(block: UInt, fmt: UInt, localX: UInt, localY: UInt):
+  def apply(block: UInt, fmt: UInt, localX: UInt, localY: UInt, hdr: Bool):
       (UInt, UInt, UInt, UInt, Bool) = {
-    val srgb = fmt(0)
+    val srgb = fmt(0) && !hdr
     val bw = MuxLookup(fmt, 4.U(4.W))(Seq(
       18.U -> 6.U(4.W), 19.U -> 6.U(4.W), 20.U -> 8.U(4.W),
       21.U -> 8.U(4.W), 22.U -> 5.U(4.W), 23.U -> 5.U(4.W),
@@ -588,7 +974,13 @@ object AstcDecode {
       33.U -> 10.U(4.W), 34.U -> 10.U(4.W), 35.U -> 10.U(4.W),
       36.U -> 10.U(4.W), 37.U -> 10.U(4.W), 38.U -> 10.U(4.W),
       39.U -> 10.U(4.W), 40.U -> 12.U(4.W), 41.U -> 12.U(4.W),
-      42.U -> 12.U(4.W), 43.U -> 12.U(4.W)))
+      42.U -> 12.U(4.W), 43.U -> 12.U(4.W),
+      44.U -> 6.U(4.W), 45.U -> 6.U(4.W), 46.U -> 4.U(4.W),
+      47.U -> 4.U(4.W), 48.U -> 7.U(4.W), 49.U -> 7.U(4.W),
+      50.U -> 8.U(4.W), 51.U -> 8.U(4.W), 52.U -> 9.U(4.W),
+      53.U -> 9.U(4.W), 54.U -> 9.U(4.W), 55.U -> 9.U(4.W),
+      56.U -> 11.U(4.W), 57.U -> 11.U(4.W), 58.U -> 11.U(4.W),
+      59.U -> 11.U(4.W)))
     val bh = MuxLookup(fmt, 4.U(4.W))(Seq(
       18.U -> 6.U(4.W), 19.U -> 6.U(4.W), 20.U -> 8.U(4.W),
       21.U -> 8.U(4.W), 22.U -> 4.U(4.W), 23.U -> 4.U(4.W),
@@ -598,14 +990,21 @@ object AstcDecode {
       33.U -> 5.U(4.W), 34.U -> 6.U(4.W), 35.U -> 6.U(4.W),
       36.U -> 8.U(4.W), 37.U -> 8.U(4.W), 38.U -> 10.U(4.W),
       39.U -> 10.U(4.W), 40.U -> 10.U(4.W), 41.U -> 10.U(4.W),
-      42.U -> 12.U(4.W), 43.U -> 12.U(4.W)))
+      42.U -> 12.U(4.W), 43.U -> 12.U(4.W),
+      44.U -> 4.U(4.W), 45.U -> 4.U(4.W), 46.U -> 6.U(4.W),
+      47.U -> 6.U(4.W), 48.U -> 5.U(4.W), 49.U -> 5.U(4.W),
+      50.U -> 7.U(4.W), 51.U -> 7.U(4.W), 52.U -> 8.U(4.W),
+      53.U -> 8.U(4.W), 54.U -> 9.U(4.W), 55.U -> 9.U(4.W),
+      56.U -> 9.U(4.W), 57.U -> 9.U(4.W), 58.U -> 11.U(4.W),
+      59.U -> 11.U(4.W)))
 
     val mode = block(10, 0)
     val isVoid = mode(8, 0) === "h1fc".U
 
     // ------------------------- void-extent path -------------------------
     val voidReservedBad = block(11, 10) =/= 3.U
-    val voidHdrBad = block(9)
+    val voidHdr = block(9)
+    val voidHdrBad = voidHdr && !hdr
     val minS = block(24, 12)
     val maxS = block(37, 25)
     val minT = block(50, 38)
@@ -614,10 +1013,14 @@ object AstcDecode {
       minT === 0x1FFF.U && maxT === 0x1FFF.U
     val extentBad = !allOnes && (minS >= maxS || minT >= maxT)
     val voidBad = voidReservedBad || voidHdrBad || extentBad
-    val vR = block(79, 72)
-    val vG = block(95, 88)
-    val vB = block(111, 104)
-    val vA = block(127, 120)
+    val hdrVoidCols = Wire(Vec(4, UInt(8.W)))
+    for (i <- 0 until 4) {
+      hdrVoidCols(i) := halfToUnorm8(block(64 + 16 * i + 15, 64 + 16 * i))
+    }
+    val vR = Mux(voidHdr, hdrVoidCols(0), block(79, 72))
+    val vG = Mux(voidHdr, hdrVoidCols(1), block(95, 88))
+    val vB = Mux(voidHdr, hdrVoidCols(2), block(111, 104))
+    val vA = Mux(voidHdr, hdrVoidCols(3), block(127, 120))
 
     // ------------------------- block mode path --------------------------
     val (wParsed, hParsed, planes, rho, modeBad0) = parseBlockMode(mode)
@@ -646,38 +1049,56 @@ object AstcDecode {
 
     // ------------------------- configuration ---------------------------
     val partM1 = block(12, 11)
-    val partBad = partM1 > 1.U
+    val partBad = partM1 > 2.U
     val isTwoParts = partM1 === 1.U
+    val isThreeParts = partM1 === 2.U
+    val isMulti = partM1 =/= 0.U
 
-    // Endpoint CEM / config bits
+    // Endpoint CEM / config bits (generic 2/3-partition class/M layout).
     val cemSingle = block(16, 13)
     val selector = block(24, 23)
-    val m0 = block(28, 27)
-    val c1 = block(26)
-    val c0 = block(25)
-    val baseClass = selector - 1.U
-    val class0 = (baseClass + c0)(1, 0)
-    val class1 = (baseClass + c1)(1, 0)
+    val sharedCem = block(28, 25)
+    val highSize = Mux(isThreeParts, 5.U(4.W), 2.U(4.W))
     val weightStartWide = 128.U(13.W) - weightBitsV.pad(13)
-    val weightStart = weightStartWide(7, 0)
-    val m1 = WireDefault(0.U(2.W))
-    when(weightStartWide >= 2.U && weightStartWide < 128.U) {
-      m1 := (block >> sh8(weightStartWide - 2.U))(1, 0)
-    }
-    val cemMulti0 = Mux(selector === 0.U, block(28, 25),
-      Cat(class0, m0))
-    val cemMulti1 = Mux(selector === 0.U, block(28, 25),
-      Cat(class1, m1))
-    val cem0 = Mux(isTwoParts, cemMulti0, cemSingle)
-    val cem1 = Mux(isTwoParts, cemMulti1, cemSingle)
-    val configBottom = Mux(isTwoParts, 29.U(6.W), 17.U(6.W))
-    val extraCem = Mux(isTwoParts && selector =/= 0.U, 2.U(3.W), 0.U(3.W))
-    val cemBad = !ldrCem(cem0) || (isTwoParts && !ldrCem(cem1))
+    val highPosWide = weightStartWide - highSize.pad(13)
+    val highPosOk = highPosWide >= 0.U && highPosWide < 128.U
+    val highRaw = Mux(highPosOk, (block >> sh8(highPosWide))(4, 0),
+      0.U(5.W))
+    val highBits = Mux(isThreeParts, highRaw, highRaw & 3.U(5.W))
+    val encType = Cat(highBits, block(28, 23))
+    val c0et = encType(2)
+    val c1et = encType(3)
+    val c2et = encType(4)
+    val m0et = Mux(isThreeParts, encType(6, 5), encType(5, 4))
+    val m1et = Mux(isThreeParts, encType(8, 7), encType(7, 6))
+    val m2et = encType(10, 9)
+    val baseClass = selector - 1.U
+    val class0 = (baseClass + c0et)(1, 0)
+    val class1 = (baseClass + c1et)(1, 0)
+    val class2 = (baseClass + c2et)(1, 0)
+    val cemMulti0 = Cat(class0, m0et)
+    val cemMulti1 = Cat(class1, m1et)
+    val cemMulti2 = Cat(class2, m2et)
+    val cem0 = Mux(isMulti,
+      Mux(selector === 0.U, sharedCem, cemMulti0), cemSingle)
+    val cem1 = Mux(isMulti,
+      Mux(selector === 0.U, sharedCem, cemMulti1), cemSingle)
+    val cem2 = Mux(isThreeParts,
+      Mux(selector === 0.U, sharedCem, cemMulti2), cem0)
+    val configBottom = Mux(isMulti, 29.U(6.W), 17.U(6.W))
+    val extraCem = Mux(isMulti && selector =/= 0.U, highSize, 0.U(4.W))
+    def cemOk(c: UInt): Bool = hdr || ldrCem(c)
+    val cemBad = !cemOk(cem0) || (isMulti && !cemOk(cem1)) ||
+      (isThreeParts && !cemOk(cem2))
     val n0 = epVals(cem0)
     val n1 = epVals(cem1)
-    val totalVals = Mux(isTwoParts, n0.pad(5) + n1.pad(5), n0.pad(5))
+    val n2 = epVals(cem2)
+    val totalVals = Mux(isThreeParts,
+      n0.pad(5) + n1.pad(5) + n2.pad(5),
+      Mux(isTwoParts, n0.pad(5) + n1.pad(5), n0.pad(5)))
     val valsBad = totalVals > 18.U
-    val reservedExtra = extraCem.pad(6) + Mux(dualParsed, 2.U(6.W), 0.U(6.W))
+    val reservedExtra = extraCem.pad(6) + Mux(dualParsed, 2.U(6.W),
+      0.U(6.W))
     val nonEndTotal = configBottom.pad(9) + reservedExtra.pad(9) +
       weightBitsV.pad(9)
     val remainingBad = nonEndTotal > 128.U
@@ -694,7 +1115,8 @@ object AstcDecode {
     val epTrit = VecInit(epRanges.map(r => (r._2 != 0).B))(epIdx)
     val epQuint = VecInit(epRanges.map(r => (r._3 != 0).B))(epIdx)
     val epNbits = VecInit(epRanges.map(r => r._4.U(4.W)))(epIdx)
-    val inBitsBad = remaining < ((13.U(12.W) * totalVals.pad(12) + 4.U) / 5.U)(7, 0)
+    val inBitsBad = remaining <
+      ((13.U(12.W) * totalVals.pad(12) + 4.U) / 5.U)(7, 0)
     val epBad = !anyFit || inBitsBad
 
     // CCS
@@ -708,11 +1130,14 @@ object AstcDecode {
 
     // partition selection
     val smallBlock = (bw.pad(6) * bh.pad(6)) < 31.U
-    val partIdx = selectPartition2(block(22, 13), localX, localY, smallBlock)
-    val part1 = isTwoParts && partIdx === 1.U
-    val cemSel = Mux(part1, cem1, cem0)
-    val nSel = Mux(part1, n1, n0)
-    val epOffset = Mux(part1, n0, 0.U(4.W))
+    val partIdx = selectPartition(block(22, 13), localX, localY,
+      smallBlock, isThreeParts)
+    val partIs1 = isMulti && partIdx === 1.U
+    val partIs2 = isThreeParts && partIdx === 2.U
+    val cemSel = Mux(partIs2, cem2, Mux(partIs1, cem1, cem0))
+    val nSel = Mux(partIs2, n2, Mux(partIs1, n1, n0))
+    val epOffset = Mux(partIs2, (n0.pad(5) + n1.pad(5))(4, 0),
+      Mux(partIs1, n0.pad(5), 0.U(5.W)))
 
     // ------------------------- weights -------------------------------
     val rev = VecInit(block.asBools.reverse).asUInt
@@ -725,7 +1150,8 @@ object AstcDecode {
     val yW = localY.pad(5)
     def infillScale(b: UInt): UInt = MuxLookup(b, 342.U(16.W))(Seq(
       4.U -> 342.U(16.W), 5.U -> 256.U(16.W), 6.U -> 205.U(16.W),
-      8.U -> 146.U(16.W), 10.U -> 114.U(16.W), 12.U -> 93.U(16.W)))
+      7.U -> 171.U(16.W), 8.U -> 146.U(16.W), 9.U -> 128.U(16.W),
+      10.U -> 114.U(16.W), 11.U -> 102.U(16.W), 12.U -> 93.U(16.W)))
     val Dw = infillScale(bw)
     val Dh = infillScale(bh)
     val cs = (Dw * xW.pad(16))(15, 0)
@@ -752,11 +1178,12 @@ object AstcDecode {
     val w00 = (16.U(6.W) - fs.pad(6) - ft.pad(6) + w11.pad(6))(4, 0)
 
     val planeW = (0 until 2).map { pl =>
-      val cornerW = locVec.zip(Seq(w00, w01, w10, w11)).map { case (loc, wc) =>
-        val idx = (((loc.pad(8) * planes.pad(8))(15, 0) + pl.U)(7, 0))
-        val raw = bise(wstream, idx, wTrit, wQuint, wNbits)
-        val pq = unquantWeight(raw, wTrit, wQuint, wNbits)
-        (pq.pad(16) * wc.pad(16))(15, 0)
+      val cornerW = locVec.zip(Seq(w00, w01, w10, w11)).map {
+        case (loc, wc) =>
+          val idx = (((loc.pad(8) * planes.pad(8))(15, 0) + pl.U)(7, 0))
+          val raw = bise(wstream, idx, wTrit, wQuint, wNbits)
+          val pq = unquantWeight(raw, wTrit, wQuint, wNbits)
+          (pq.pad(16) * wc.pad(16))(15, 0)
       }
       val sum = cornerW.map(_.pad(20)).reduce(_ + _) + 8.U(20.W)
       ((sum >> 4)(6, 0))
@@ -769,28 +1196,23 @@ object AstcDecode {
     val eMask = (((1.U(128.W) << remSafe)(127, 0)) - 1.U(128.W))
     val estream = (block >> configBottom(5, 0)) & eMask
     val epRaw = (0 until 8).map { k =>
-      val idx = (epOffset.pad(5) + k.U)(4, 0)
+      val idx = (epOffset + k.U)(4, 0)
       val raw = bise(estream, idx, epTrit, epQuint, epNbits)
       unquantColor(raw, epTrit, epQuint, epNbits)
     }
-    val (e0, e1) = decodeEndpoints(cemSel, epRaw)
+    val (e0, e1, lns) = decodeEndpointsExt(cemSel, epRaw, srgb, hdr)
 
     // ------------------------- interpolation -------------------------
     val out = Wire(Vec(4, UInt(8.W)))
     for (ch <- 0 until 4) {
-      val isSrgbCh = srgb && (ch != 3).B
-      val wSel = Mux(dualParsed && ccs === ch.U, w1, w0)
-      val c0 = e0(ch)
-      val c1 = e1(ch)
-      val x0 = Mux(isSrgbCh, Cat(c0, 0x80.U(8.W)), Cat(c0, c0))
-      val x1 = Mux(isSrgbCh, Cat(c1, 0x80.U(8.W)), Cat(c1, c1))
-      val w8 = wSel.pad(8)
-      val inv = (64.U(8.W) - w8)
-      val p0 = ((x0.pad(25) * inv.pad(25)))(24, 0)
-      val p1 = ((x1.pad(25) * w8.pad(25)))(24, 0)
+      val wSel = Mux(dualParsed && ccs === ch.U, w1, w0).pad(8)
+      val inv = (64.U(8.W) - wSel)
+      val p0 = ((e0(ch).pad(25) * inv.pad(25)))(24, 0)
+      val p1 = ((e1(ch).pad(25) * wSel.pad(25)))(24, 0)
       val sum = p0.pad(26) + p1.pad(26) + 32.U(26.W)
-      val shifted = sum >> 6
-      out(ch) := shifted(15, 8)
+      val c16 = (sum >> 6)(15, 0)
+      out(ch) := Mux(lns(ch), halfToUnorm8(lnsToHalf(c16)),
+        c16(15, 8))
     }
 
     val nonVoidBad = modeBad0 || rangeBad0 || gridBad || weightsBad ||

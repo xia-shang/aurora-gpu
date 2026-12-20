@@ -40,9 +40,18 @@ UNORM/sRGB): directed blocks from `tests/astc_test_blocks.h` cover void-extent,
 single/two-partition, dual-plane, all weight ranges, LDR CEM modes, sRGB, an
 ASTC mip ladder, per-footprint blocks (including separate width/height infill
 scaling) and HDR/partition/reserved/void/grid/weight-stream negative faults
-(HDR CEM modes 2/3/7/11/14/15 rejected). The bounded raw `run_volsurf_sim.py`
-row additionally pins 5x4 and partial-footprint 4x4 images against the fixed
-point emulator.
+(HDR CEM modes 2/3/7/11/14/15 rejected without the HDR-profile flag). The
+bounded raw `run_volsurf_sim.py` row additionally pins 5x4 and
+partial-footprint 4x4 images against the fixed point emulator.
+G6.6r.2 extends the directed matrix with generic three-partition LDR blocks
+(including the fixed shared/alternate CEM layout), the eight bounded
+non-standard footprints (6x4,4x6,7x5,8x7,9x8,9x9,11x9,11x11 as UNORM/sRGB
+descriptor IDs 44..59; 60..63 reserved), and the opt-in bounded HDR profile
+(CEM 2/3/7/11/14/15 plus HDR void-extent on even ASTC descriptors via flag
+bit 31, including the CEM15 offset-binary alpha sign-extension block that
+decodes to non-saturated alpha 10/11). Four-partition, HDR-without-flag,
+odd-format/non-ASTC flag combinations and reserved footprints remain loud
+code-1 faults.
 G6.6j adds bounded 2D array coverage: layer selection/rounding (`floor(x+0.5)`,
 ties/half values, negative/NaN/inf faults), per-layer mips and trilinear TXL,
 implicit `TEX.GRAD`, repeat/border inside a layer, TLD integer layer, RGBA8
@@ -100,9 +109,9 @@ gradients into the `rc` pair (`volume_aniso.frag`).
 Last run (one-CU/two-warp SimConfig, 32 lanes, 40-bit addresses):
 
 ```text
-tmu-tb summary: cycles=24764 mem=1195 insts=372 tlds=76 txl=18 texels=8034
-                bilinear=116 trilinear=97 faults=66 hits=7583 misses=1195
-                memReqs=1195
+tmu-tb summary: cycles=30643 mem=1366 insts=458 tlds=106 txl=18 texels=9833
+                bilinear=144 trilinear=97 faults=68 hits=9383 misses=1366
+                memReqs=1366
 cache-tb summary: cycles=91 mem=9 reqs=12 hits=2 misses=9 merge=1 full=4
                   fill=9 evict=2 inv=1
 shared-cache-tb summary: cycles=6659 mem=1009 reqs=1473 hits=237 misses=985
@@ -122,4 +131,9 @@ cases for all 14 standard 2D footprints (TLD, nearest/bilinear, non-square
 infill and HDR CEM negative faults) for +3,033 cycles / +90 line reads /
 +43 instructions / +17 TLDs / +907 texel fetches / +13 bilinear lanes /
 +4 faults over G6.6p; the cache bench remains unchanged at 91 cycles /
-12 checks and the shared cache bench at 6,659 cycles / 78 checks.
+12 checks and the shared cache bench at 6,659 cycles / 78 checks. The
+G6.6r.2 run added the 3-partition, non-standard footprint and HDR-profile
+blocks for +5,879 cycles / +171 line reads / +86 instructions / +30 TLDs /
++1,799 texel fetches / +28 bilinear lanes / +2 faults over the G6.6r row;
+the cache (91 cycles / 12 checks) and shared-cache (6,659 cycles / 78 checks)
+benches are unchanged.

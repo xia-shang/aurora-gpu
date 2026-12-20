@@ -1591,6 +1591,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const bool integer_fmt = format == abi::TEXTURE_FORMAT_RGBA8_UINT ||
                              format == abi::TEXTURE_FORMAT_RGBA8_SINT;
     const bool astc_fmt = tex::is_astc_format(format);
+    const bool astc_hdr_profile =
+        (flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0;
     const bool compressed = tex::is_bc_format(format) || astc_fmt;
     const bool depth_fmt =
         format >= abi::TEXTURE_FORMAT_R8_UNORM &&
@@ -1629,7 +1631,12 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX format " + std::to_string(format) +
                          " is not supported (RGBA8_UNORM/SRGB, RGBA8 "
-                         "UINT/SINT, BC1..BC5, R8/R16/D16/D32)");
+                         "UINT/SINT, BC1..BC5, R8/R16/D16/D32, ASTC 16..59)");
+    }
+    if (astc_hdr_profile && (!astc_fmt || (format & 1u) != 0)) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX ASTC HDR-profile flag requires an even (UNORM) "
+                     "ASTC footprint format 16..59");
     }
     if (depth_fmt && !compare) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -1882,7 +1889,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             tex::Rgba8 c{};
             if (astc_fmt) {
                 if (!tex::decode_astc(format, block, x % block_w,
-                                      y % block_h, &c)) {
+                                      y % block_h, &c,
+                                      astc_hdr_profile)) {
                     fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
                           "TEX ASTC block at mip " +
                               std::to_string(level) + " (" +

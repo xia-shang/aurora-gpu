@@ -6802,11 +6802,13 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     const uint32_t layer_count = r.imageSubresource.layerCount;
     const uint64_t mip_pitch = image_mip_pitch(image, mip);
     const bool compressed = is_compressed_image_format(image->info.format);
+    const bool astc_compressed = is_astc_image_format(image->info.format);
     const uint32_t bpp = format_bytes_per_pixel(image->info.format);
+    const uint32_t block_bytes =
+        compressed ? compressed_block_bytes(image->info.format) : 0;
     uint32_t block_w = 4, block_h = 4;
     if (compressed)
         compressed_block_dims(image->info.format, &block_w, &block_h);
-    (void)block_h;
     const uint64_t row_bytes =
         compressed ? format_row_bytes(image->info.format, width)
                    : static_cast<uint64_t>(width) * bpp;
@@ -6814,16 +6816,23 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
         compressed ? format_row_count(image->info.format, height) : height;
     const uint64_t buffer_row_bytes =
         compressed
-            ? row_bytes
+            ? (astc_compressed && r.bufferRowLength != 0
+                   ? static_cast<uint64_t>(r.bufferRowLength / block_w) *
+                         block_bytes
+                   : row_bytes)
             : static_cast<uint64_t>(r.bufferRowLength ? r.bufferRowLength
                                                       : width) *
                   bpp;
     const uint64_t slice_stride =
-        compressed ? buffer_row_bytes * rows
-                   : buffer_row_bytes *
-                         static_cast<uint64_t>(r.bufferImageHeight
-                                                   ? r.bufferImageHeight
-                                                   : height);
+        compressed
+            ? buffer_row_bytes *
+                  (astc_compressed && r.bufferImageHeight != 0
+                       ? static_cast<uint64_t>(r.bufferImageHeight / block_h)
+                       : rows)
+            : buffer_row_bytes *
+                  static_cast<uint64_t>(r.bufferImageHeight
+                                            ? r.bufferImageHeight
+                                            : height);
     const uint64_t image_slice_bytes = image_mip_slice_size(image, mip);
     const uint32_t depth_count = r.imageExtent.depth;
     const uint32_t z_offset = r.imageOffset.z;
@@ -6841,10 +6850,12 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
                 const uint64_t img_off =
                     slice_base +
                     (compressed
-                         ? y * mip_pitch +
+                         ? (static_cast<uint64_t>(r.imageOffset.y / block_h) +
+                            y) *
+                                   mip_pitch +
                                static_cast<uint64_t>(r.imageOffset.x /
                                                      block_w) *
-                                   compressed_block_bytes(image->info.format)
+                                   block_bytes
                          : static_cast<uint64_t>(r.imageOffset.y + y) *
                                    mip_pitch +
                                static_cast<uint64_t>(r.imageOffset.x) * bpp);
@@ -6891,19 +6902,35 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
     const uint32_t dst_mip = r.dst_subresource.mipLevel;
     const uint32_t layers = r.src_subresource.layerCount;
     if (compressed) {
-        const uint64_t bytes = image_mip_slice_size(src, src_mip);
-        const uint64_t dst_bytes = image_mip_slice_size(dst, dst_mip);
-        if (bytes != dst_bytes) {
-            *error = "image copy: compressed mip sizes differ";
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
+        uint32_t block_w = 4, block_h = 4;
+        compressed_block_dims(fmt, &block_w, &block_h);
+        const uint32_t block_bytes = compressed_block_bytes(fmt);
+        const uint64_t src_pitch = image_mip_pitch(src, src_mip);
+        const uint64_t dst_pitch = image_mip_pitch(dst, dst_mip);
+        const uint32_t row_blocks =
+            (r.extent.width + block_w - 1) / block_w;
+        const uint32_t rows = (r.extent.height + block_h - 1) / block_h;
+        const uint64_t row_bytes =
+            static_cast<uint64_t>(row_blocks) * block_bytes;
+        const uint32_t sx = r.src_offset.x / block_w;
+        const uint32_t sy = r.src_offset.y / block_h;
+        const uint32_t dx = r.dst_offset.x / block_w;
+        const uint32_t dy = r.dst_offset.y / block_h;
         for (uint32_t layer = 0; layer < layers; ++layer) {
-            const uint64_t src_off = image_subresource_offset(
+            const uint64_t src_base = image_subresource_offset(
                 src, r.src_subresource.baseArrayLayer + layer, src_mip);
-            const uint64_t dst_off = image_subresource_offset(
+            const uint64_t dst_base = image_subresource_offset(
                 dst, r.dst_subresource.baseArrayLayer + layer, dst_mip);
-            std::memmove(dp + dst_off, sp + src_off,
-                         static_cast<size_t>(bytes));
+            for (uint32_t by = 0; by < rows; ++by) {
+                const uint64_t src_off =
+                    src_base + static_cast<uint64_t>(sy + by) * src_pitch +
+                    static_cast<uint64_t>(sx) * block_bytes;
+                const uint64_t dst_off =
+                    dst_base + static_cast<uint64_t>(dy + by) * dst_pitch +
+                    static_cast<uint64_t>(dx) * block_bytes;
+                std::memmove(dp + dst_off, sp + src_off,
+                             static_cast<size_t>(row_bytes));
+            }
         }
         return VK_SUCCESS;
     }
@@ -14681,12 +14708,35 @@ bool image_copy_side_valid(const VkImage_T* image,
         return false;
     }
     if (is_compressed_image_format(image->info.format)) {
-        if (offset.x != 0 || offset.y != 0 || extent.width != mip_w ||
-            extent.height != mip_h ||
-            (volume && (offset.z != 0 || extent.depth != mip_d))) {
-            ICD_ERROR("%s: region %u %s compressed copies must cover the full "
-                      "mip level at zero offsets", what, index, side);
-            return false;
+        if (volume || !is_astc_image_format(image->info.format)) {
+            if (offset.x != 0 || offset.y != 0 || extent.width != mip_w ||
+                extent.height != mip_h ||
+                (volume && (offset.z != 0 || extent.depth != mip_d))) {
+                ICD_ERROR("%s: region %u %s compressed copies must cover the "
+                          "full mip level at zero offsets", what, index,
+                          side);
+                return false;
+            }
+        } else {
+            uint32_t bw = 4, bh = 4;
+            compressed_block_dims(image->info.format, &bw, &bh);
+            if (offset.x % static_cast<int>(bw) != 0 ||
+                offset.y % static_cast<int>(bh) != 0) {
+                ICD_ERROR("%s: region %u %s ASTC offset (%d,%d) must be "
+                          "block-aligned (%ux%u)", what, index, side,
+                          offset.x, offset.y, bw, bh);
+                return false;
+            }
+            if ((extent.width % bw != 0 &&
+                 static_cast<uint64_t>(offset.x) + extent.width != mip_w) ||
+                (extent.height % bh != 0 &&
+                 static_cast<uint64_t>(offset.y) + extent.height != mip_h)) {
+                ICD_ERROR("%s: region %u %s ASTC extent %ux%u is not a "
+                          "multiple of the %ux%u block and does not end at "
+                          "the mip edge", what, index, side, extent.width,
+                          extent.height, bw, bh);
+                return false;
+            }
         }
     }
     span->mip = mip;
@@ -14848,9 +14898,12 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
     const uint32_t layers = image_array_layers(image);
     const bool volume = image->info.imageType == VK_IMAGE_TYPE_3D;
     const bool compressed = is_compressed_image_format(fmt);
+    const bool astc_compressed = is_astc_image_format(fmt);
     const uint32_t bpp = format_bytes_per_pixel(fmt);
     const uint32_t block_bytes =
         compressed ? compressed_block_bytes(fmt) : bpp;
+    uint32_t block_w = 4, block_h = 4;
+    if (compressed) compressed_block_dims(fmt, &block_w, &block_h);
     struct BufferImageSpan {
         ImageRectSpan image;
         uint64_t b0 = 0;
@@ -14933,16 +14986,58 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
             return false;
         }
         if (compressed) {
-            if (r.imageOffset.x != 0 || r.imageOffset.y != 0 ||
-                r.imageExtent.width != mip_w ||
-                r.imageExtent.height != mip_h ||
-                (volume && (r.imageOffset.z != 0 ||
-                            r.imageExtent.depth != mip_d)) ||
-                r.bufferRowLength != 0 || r.bufferImageHeight != 0) {
-                ICD_ERROR("%s: region %u compressed copies must cover the full "
-                          "mip level with zero offsets, bufferRowLength=0 and "
-                          "bufferImageHeight=0", what, i);
-                return false;
+            if (!astc_compressed) {
+                // BC copies remain bounded to full-mip, unpadded copies.
+                if (r.imageOffset.x != 0 || r.imageOffset.y != 0 ||
+                    r.imageExtent.width != mip_w ||
+                    r.imageExtent.height != mip_h ||
+                    (volume && (r.imageOffset.z != 0 ||
+                                r.imageExtent.depth != mip_d)) ||
+                    r.bufferRowLength != 0 || r.bufferImageHeight != 0) {
+                    ICD_ERROR("%s: region %u BC compressed copies must cover "
+                              "the full mip level with zero offsets, "
+                              "bufferRowLength=0 and bufferImageHeight=0",
+                              what, i);
+                    return false;
+                }
+            } else {
+                // G6.6r.2 bounded ASTC partial compressed copies: block-
+                // aligned offsets, extents multiple of the block or ending at
+                // the mip edge, optional block-aligned padded row/height.
+                if (volume || r.imageOffset.x % block_w != 0 ||
+                    r.imageOffset.y % block_h != 0) {
+                    ICD_ERROR("%s: region %u ASTC partial copy offset (%d,%d) "
+                              "must be block-aligned (%ux%u) on 2D/array "
+                              "images", what, i, r.imageOffset.x,
+                              r.imageOffset.y, block_w, block_h);
+                    return false;
+                }
+                if ((r.imageExtent.width % block_w != 0 &&
+                     static_cast<uint64_t>(r.imageOffset.x) +
+                             r.imageExtent.width != mip_w) ||
+                    (r.imageExtent.height % block_h != 0 &&
+                     static_cast<uint64_t>(r.imageOffset.y) +
+                             r.imageExtent.height != mip_h)) {
+                    ICD_ERROR("%s: region %u ASTC partial extent %ux%u is not "
+                              "a multiple of the %ux%u block and does not "
+                              "end at the mip edge", what, i,
+                              r.imageExtent.width, r.imageExtent.height,
+                              block_w, block_h);
+                    return false;
+                }
+                if ((r.bufferRowLength != 0 &&
+                     (r.bufferRowLength % block_w != 0 ||
+                      r.bufferRowLength < r.imageExtent.width)) ||
+                    (r.bufferImageHeight != 0 &&
+                     (r.bufferImageHeight % block_h != 0 ||
+                      r.bufferImageHeight < r.imageExtent.height))) {
+                    ICD_ERROR("%s: region %u ASTC bufferRowLength=%u / "
+                              "bufferImageHeight=%u must be 0 or "
+                              "block-aligned and >= the extent",
+                              what, i, r.bufferRowLength,
+                              r.bufferImageHeight);
+                    return false;
+                }
             }
         } else {
             if (r.bufferRowLength != 0 &&
@@ -14971,19 +15066,26 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
             compressed ? format_row_bytes(fmt, r.imageExtent.width)
                        : static_cast<uint64_t>(r.imageExtent.width) * bpp;
         const uint64_t row_stride =
-            compressed ? row_bytes
-                       : static_cast<uint64_t>(r.bufferRowLength
-                                                   ? r.bufferRowLength
-                                                   : r.imageExtent.width) *
-                             bpp;
+            compressed
+                ? (astc_compressed && r.bufferRowLength != 0
+                       ? static_cast<uint64_t>(r.bufferRowLength / block_w) *
+                             block_bytes
+                       : row_bytes)
+                : static_cast<uint64_t>(r.bufferRowLength
+                                            ? r.bufferRowLength
+                                            : r.imageExtent.width) *
+                      bpp;
         const uint64_t rows =
             compressed ? format_row_count(fmt, r.imageExtent.height)
                        : static_cast<uint64_t>(r.imageExtent.height);
         const uint64_t slice_rows =
-            compressed ? rows
-                       : static_cast<uint64_t>(r.bufferImageHeight
-                                                   ? r.bufferImageHeight
-                                                   : r.imageExtent.height);
+            compressed
+                ? (astc_compressed && r.bufferImageHeight != 0
+                       ? static_cast<uint64_t>(r.bufferImageHeight / block_h)
+                       : rows)
+                : static_cast<uint64_t>(r.bufferImageHeight
+                                            ? r.bufferImageHeight
+                                            : r.imageExtent.height);
         uint64_t slice_stride = 0;
         if (!checked_mul_u64(row_stride, slice_rows, &slice_stride)) {
             ICD_ERROR("%s: region %u buffer slice stride overflows", what, i);

@@ -1,29 +1,38 @@
-"""Exact bounded Khronos ASTC LDR 2D block decoder.
+"""Exact bounded Khronos ASTC 2D block decoder (G6.6h/r/r.2).
 
 This module is the normative integer contract shared bit-for-bit with
 ``hw/src/main/scala/aurora/TextureUnit.scala`` and
 ``sw/vulkan/src/backend/astc_decode.h``.  It implements a documented bounded
-LDR subset of the public Khronos ASTC specification:
+subset of the public Khronos ASTC specification:
 
 * all 14 standard 2D footprints (4x4, 5x4, 5x5, 6x5, 6x6, 8x5, 8x6, 8x8,
-  10x5, 10x6, 10x8, 10x10, 12x10, 12x12) in UNORM and sRGB variants
-  (16-byte blocks);
+  10x5, 10x6, 10x8, 10x10, 12x10, 12x12) plus a bounded set of eight
+  non-standard 2D footprints (6x4, 4x6, 7x5, 8x7, 9x8, 9x9, 11x9, 11x11)
+  in UNORM and sRGB variants (16-byte blocks);
 * 2D LDR void-extent blocks with UNORM16 colour and extent validation;
 * all 2D block modes whose weight grid fits the footprint, using all 12
   weight ranges and the 24..96-bit weight-stream bound;
-* 1 or 2 partitions, partition selection via hash52, single shared CEM or
-  per-partition class/M CEM selection;
+* 1, 2 or 3 partitions (4-partition blocks remain loudly rejected),
+  partition selection via hash52, shared CEM or generic per-partition
+  class/M CEM selection;
 * dual-plane weights with the 2-bit component selector;
 * LDR endpoint modes 0, 1, 4, 5, 6, 8, 9, 10, 12 and 13 (direct and
   base+offset), including blue contraction and exact integer endpoint /
   weight unquantization and bilinear weight infill;
 * exact LDR endpoint interpolation, with the specification's separate sRGB
-  endpoint expansion (``<<8 | 0x80``) and linear bit replication.
+  endpoint expansion (``<<8 | 0x80``) and linear bit replication;
+* opt-in bounded HDR profile decode (``hdr=True``): HDR endpoint modes 2, 3,
+  7, 11, 14, 15 and HDR void-extent blocks, using the specification's exact
+  integer LNS endpoint/interpolation and FP16 intermediate.  The bounded
+  RGBA8 pipeline converts the FP16 result to saturated UNORM8 with exact
+  integer round-to-nearest (negative clamps to 0, >=1.0/Inf/NaN clamps to
+  255); it is not an RGBA16F/HDR float surface.  LDR endpoint modes inside an
+  HDR-profile decode remain valid and produce the same linear bytes.
 
-HDR endpoint modes (2, 3, 7, 11, 14, 15), HDR void-extent blocks,
-3/4-partition blocks and every illegal block encoding raise ``AstcError`` so
-the RTL, emulator and host backend reject deterministically instead of
-returning garbage.
+By default (``hdr=False``) HDR endpoint modes and HDR void-extent blocks,
+3/4-partition blocks, reserved footprints and every illegal block encoding
+raise ``AstcError`` so the RTL, emulator and host backend reject
+deterministically instead of returning garbage.
 
 The API consumes a 16-byte block and the texel's block-local coordinates
 ``(x, y)`` in the range ``0..bw-1`` / ``0..bh-1`` and returns RGBA8 encoded
@@ -56,11 +65,20 @@ _ASTC_DIMS = {
     38: (10, 10), 39: (10, 10),
     40: (12, 10), 41: (12, 10),
     42: (12, 12), 43: (12, 12),
+    # G6.6r.2 bounded non-standard 2D footprints (even UNORM, odd sRGB).
+    44: (6, 4), 45: (6, 4),
+    46: (4, 6), 47: (4, 6),
+    48: (7, 5), 49: (7, 5),
+    50: (8, 7), 51: (8, 7),
+    52: (9, 8), 53: (9, 8),
+    54: (9, 9), 55: (9, 9),
+    56: (11, 9), 57: (11, 9),
+    58: (11, 11), 59: (11, 11),
 }
 
 
 def is_astc(fmt: int) -> bool:
-    return 16 <= fmt <= 43
+    return 16 <= fmt <= 59
 
 
 def block_dims(fmt: int) -> tuple[int, int]:
@@ -559,11 +577,288 @@ def select_partition(seed: int, x: int, y: int, z: int,
     return 3
 
 
-def _decode_void_extent(block: int, srgb: bool):
+def _clamp12(x: int) -> int:
+    return 0 if x < 0 else (4095 if x > 4095 else x)
+
+
+def _hdr_rgb_unpack(v: list[int]):
+    """Exact integer ASTC HDR RGB direct/base+scale decoder (CEM 7/11/14/15).
+
+    Returns two RGB endpoint triplets as 16-bit endpoint values: the 12-bit
+    LNS component shifted left by 4, matching the specification endpoint
+    representation before interpolation."""
+    v0, v1, v2, v3, v4, v5 = v[:6]
+    modeval = ((v1 & 0x80) >> 7) | (((v2 & 0x80) >> 7) << 1) | \
+        (((v3 & 0x80) >> 7) << 2)
+    majcomp = ((v4 & 0x80) >> 7) | (((v5 & 0x80) >> 7) << 1)
+    if majcomp == 3:
+        return ((v0 << 8, v2 << 8, (v4 & 0x7F) << 9),
+                (v1 << 8, v3 << 8, (v5 & 0x7F) << 9))
+    a = v0 | ((v1 & 0x40) << 2)
+    b0 = v2 & 0x3F
+    b1 = v3 & 0x3F
+    c = v1 & 0x3F
+    d0 = v4 & 0x7F
+    d1 = v5 & 0x7F
+    dbits = (7, 6, 7, 6, 5, 6, 5, 6)[modeval]
+    bit0 = (v2 >> 6) & 1
+    bit1 = (v3 >> 6) & 1
+    bit2 = (v4 >> 6) & 1
+    bit3 = (v5 >> 6) & 1
+    bit4 = (v4 >> 5) & 1
+    bit5 = (v5 >> 5) & 1
+    ohmod = 1 << modeval
+    if ohmod & 0xA4:
+        a |= bit0 << 9
+    if ohmod & 0x08:
+        a |= bit2 << 9
+    if ohmod & 0x50:
+        a |= bit4 << 9
+    if ohmod & 0x50:
+        a |= bit5 << 10
+    if ohmod & 0xA0:
+        a |= bit1 << 10
+    if ohmod & 0xC0:
+        a |= bit2 << 11
+    if ohmod & 0x04:
+        c |= bit1 << 6
+    if ohmod & 0xE8:
+        c |= bit3 << 6
+    if ohmod & 0x20:
+        c |= bit2 << 7
+    if ohmod & 0x5B:
+        b0 |= bit0 << 6
+        b1 |= bit1 << 6
+    if ohmod & 0x12:
+        b0 |= bit2 << 7
+        b1 |= bit3 << 7
+    if ohmod & 0xAF:
+        d0 |= bit4 << 5
+        d1 |= bit5 << 5
+    if ohmod & 0x05:
+        d0 |= bit2 << 6
+        d1 |= bit3 << 6
+    def sext(x: int, bits: int) -> int:
+        x &= (1 << bits) - 1
+        if x & (1 << (bits - 1)):
+            x -= 1 << bits
+        return x
+    d0 = sext(d0, dbits)
+    d1 = sext(d1, dbits)
+    shamt = (modeval >> 1) ^ 3
+    a <<= shamt
+    b0 <<= shamt
+    b1 <<= shamt
+    c <<= shamt
+    d0 <<= shamt
+    d1 <<= shamt
+    red1 = a
+    green1 = a - b0
+    blue1 = a - b1
+    red0 = a - c
+    green0 = a - b0 - c - d0
+    blue0 = a - b1 - c - d1
+    red0, green0, blue0 = _clamp12(red0), _clamp12(green0), _clamp12(blue0)
+    red1, green1, blue1 = _clamp12(red1), _clamp12(green1), _clamp12(blue1)
+    if majcomp == 1:
+        red0, green0 = green0, red0
+        red1, green1 = green1, red1
+    elif majcomp == 2:
+        red0, blue0 = blue0, red0
+        red1, blue1 = blue1, red1
+    return ((red0 << 4, green0 << 4, blue0 << 4),
+            (red1 << 4, green1 << 4, blue1 << 4))
+
+
+def _hdr_alpha_unpack(v6: int, v7: int):
+    modeval = ((v6 >> 7) & 1) | ((v7 >> 6) & 2)
+    v6 &= 0x7F
+    v7 &= 0x7F
+    if modeval == 3:
+        return v6 << 9, v7 << 9
+    v6 |= (v7 << (modeval + 1)) & 0x780
+    v7 &= 0x3F >> modeval
+    v7 ^= 0x20 >> modeval
+    v7 -= 0x20 >> modeval
+    v6 <<= 4 - modeval
+    v7 <<= 4 - modeval
+    v7 = 0 if v6 + v7 < 0 else (0xFFF if v6 + v7 > 0xFFF else v6 + v7)
+    return v6 << 4, v7 << 4
+
+
+def _decode_endpoints_ext(cem: int, v: list[int], srgb: bool, hdr: bool):
+    """Return 16-bit endpoints + per-channel LNS flags for one partition."""
+    ldr_cems = (0, 1, 4, 5, 6, 8, 9, 10, 12, 13)
+    if cem in ldr_cems:
+        e0, e1 = _decode_endpoints(cem, v)
+        e0_16, e1_16 = [], []
+        for ch in range(4):
+            if srgb and ch != 3:
+                e0_16.append((e0[ch] << 8) | 0x80)
+                e1_16.append((e1[ch] << 8) | 0x80)
+            else:
+                e0_16.append((e0[ch] << 8) | e0[ch])
+                e1_16.append((e1[ch] << 8) | e1[ch])
+        return e0_16, e1_16, [False, False, False, False]
+    if not hdr or cem not in (2, 3, 7, 11, 14, 15):
+        raise AstcError(f"unsupported or reserved endpoint mode {cem}")
+    if cem == 2:
+        v0, v1 = v[0], v[1]
+        if v1 >= v0:
+            y0, y1 = v0 << 4, v1 << 4
+        else:
+            y0, y1 = (v1 << 4) + 8, (v0 << 4) - 8
+        e0 = [y0 << 4] * 3 + [0x7800]
+        e1 = [y1 << 4] * 3 + [0x7800]
+        return e0, e1, [True, True, True, True]
+    if cem == 3:
+        v0, v1 = v[0], v[1]
+        if v0 & 0x80:
+            y0 = ((v1 & 0xE0) << 4) | ((v0 & 0x7F) << 2)
+            d = (v1 & 0x1F) << 2
+        else:
+            y0 = ((v1 & 0xF0) << 4) | ((v0 & 0x7F) << 1)
+            d = (v1 & 0x0F) << 1
+        y1 = min(0xFFF, y0 + d)
+        e0 = [y0 << 4] * 3 + [0x7800]
+        e1 = [y1 << 4] * 3 + [0x7800]
+        return e0, e1, [True, True, True, True]
+    if cem == 7:
+        v0, v1, v2, v3 = v[0], v[1], v[2], v[3]
+        modeval = ((v0 & 0xC0) >> 6) | ((v1 & 0x80) >> 5) | \
+            ((v2 & 0x80) >> 4)
+        if (modeval & 0xC) != 0xC:
+            majcomp = modeval >> 2
+            mode = modeval & 3
+        elif modeval != 0xF:
+            majcomp = modeval & 3
+            mode = 4
+        else:
+            majcomp = 0
+            mode = 5
+        red = v0 & 0x3F
+        green = v1 & 0x1F
+        blue = v2 & 0x1F
+        scale = v3 & 0x1F
+        bit0 = (v1 >> 6) & 1
+        bit1 = (v1 >> 5) & 1
+        bit2 = (v2 >> 6) & 1
+        bit3 = (v2 >> 5) & 1
+        bit4 = (v3 >> 7) & 1
+        bit5 = (v3 >> 6) & 1
+        bit6 = (v3 >> 5) & 1
+        ohm = 1 << mode
+        if ohm & 0x30:
+            green |= bit0 << 6
+        if ohm & 0x3A:
+            green |= bit1 << 5
+        if ohm & 0x30:
+            blue |= bit2 << 6
+        if ohm & 0x3A:
+            blue |= bit3 << 5
+        if ohm & 0x3D:
+            scale |= bit6 << 5
+        if ohm & 0x2D:
+            scale |= bit5 << 6
+        if ohm & 0x04:
+            scale |= bit4 << 7
+        if ohm & 0x3B:
+            red |= bit4 << 6
+        if ohm & 0x04:
+            red |= bit3 << 6
+        if ohm & 0x10:
+            red |= bit5 << 7
+        if ohm & 0x0F:
+            red |= bit2 << 7
+        if ohm & 0x05:
+            red |= bit1 << 8
+        if ohm & 0x0A:
+            red |= bit0 << 8
+        if ohm & 0x05:
+            red |= bit0 << 9
+        if ohm & 0x02:
+            red |= bit6 << 9
+        if ohm & 0x01:
+            red |= bit3 << 10
+        if ohm & 0x02:
+            red |= bit5 << 10
+        shamt = (1, 1, 2, 3, 4, 5)[mode]
+        red <<= shamt
+        green <<= shamt
+        blue <<= shamt
+        scale <<= shamt
+        if mode != 5:
+            green = red - green
+            blue = red - blue
+        if majcomp == 1:
+            red, green = green, red
+        elif majcomp == 2:
+            red, blue = blue, red
+        r0 = _clamp12(red - scale)
+        g0 = _clamp12(green - scale)
+        b0 = _clamp12(blue - scale)
+        r1 = _clamp12(red)
+        g1 = _clamp12(green)
+        b1 = _clamp12(blue)
+        e0 = [r0 << 4, g0 << 4, b0 << 4, 0x7800]
+        e1 = [r1 << 4, g1 << 4, b1 << 4, 0x7800]
+        return e0, e1, [True, True, True, True]
+    if cem in (11, 14, 15):
+        rgb0, rgb1 = _hdr_rgb_unpack(v)
+        if cem == 11:
+            e0 = list(rgb0) + [0x7800]
+            e1 = list(rgb1) + [0x7800]
+            return e0, e1, [True, True, True, True]
+        if cem == 14:
+            e0 = list(rgb0) + [v[6] * 257]
+            e1 = list(rgb1) + [v[7] * 257]
+            return e0, e1, [True, True, True, False]
+        a0, a1 = _hdr_alpha_unpack(v[6], v[7])
+        e0 = list(rgb0) + [a0]
+        e1 = list(rgb1) + [a1]
+        return e0, e1, [True, True, True, True]
+    raise AstcError(f"unsupported endpoint mode {cem}")
+
+
+def _lns_to_half(c: int) -> int:
+    """Exact ASTC 16-bit LNS interpolation result -> FP16 bit pattern."""
+    c &= 0xFFFF
+    e = (c >> 11) & 0x1F
+    m = c & 0x7FF
+    if m < 512:
+        mt = 3 * m
+    elif m >= 1536:
+        mt = 5 * m - 2048
+    else:
+        mt = 4 * m - 512
+    h = ((e << 10) + (mt >> 3)) & 0xFFFF
+    if e == 31:
+        h = 0x7BFF
+    return h
+
+
+def _half_to_unorm8(h: int) -> int:
+    """Saturating round-to-nearest FP16 -> UNORM8 for the bounded HDR path."""
+    if h & 0x8000:
+        return 0
+    exp = (h >> 10) & 0x1F
+    mant = h & 0x3FF
+    if exp == 0:
+        return 0
+    if exp >= 15:
+        return 255
+    shift = 25 - exp
+    num = (1024 + mant) * 255
+    v = (num + (1 << (shift - 1))) >> shift
+    return 255 if v > 255 else v
+
+
+def _decode_void_extent(block: int, srgb: bool, hdr: bool):
     # bits 0..8 = 0x1FC, bit9 = dynamic range, bits10..11 must be 1.
     if ((block >> 10) & 3) != 3:
         raise AstcError("void-extent reserved bits are not 1")
-    if (block >> 9) & 1:
+    hdr_void = bool((block >> 9) & 1)
+    if hdr_void and not hdr:
         raise AstcError("HDR void-extent block is outside the LDR subset")
     min_s = (block >> 12) & 0x1FFF
     max_s = (block >> 25) & 0x1FFF
@@ -573,6 +868,12 @@ def _decode_void_extent(block: int, srgb: bool):
     if not (min_s == max_s == min_t == max_t == all_ones):
         if min_s >= max_s or min_t >= max_t:
             raise AstcError("void-extent min coordinate >= max coordinate")
+    if hdr_void:
+        out = []
+        for i in range(4):
+            h = (block >> (64 + 16 * i)) & 0xFFFF
+            out.append(_half_to_unorm8(h))
+        return tuple(out)
     r = ((block >> 64) >> 8) & 0xFF
     g = ((block >> 80) >> 8) & 0xFF
     b = ((block >> 96) >> 8) & 0xFF
@@ -580,7 +881,8 @@ def _decode_void_extent(block: int, srgb: bool):
     return (r, g, b, a)
 
 
-def decode(fmt: int, block: bytes, x: int, y: int) -> tuple[int, int, int, int]:
+def decode(fmt: int, block: bytes, x: int, y: int,
+           hdr: bool = False) -> tuple[int, int, int, int]:
     if not is_astc(fmt):
         raise ValueError(f"format {fmt} is not ASTC")
     if len(block) != 16:
@@ -588,14 +890,14 @@ def decode(fmt: int, block: bytes, x: int, y: int) -> tuple[int, int, int, int]:
     bw, bh = block_dims(fmt)
     if not (0 <= x < bw and 0 <= y < bh):
         raise ValueError(f"texel ({x},{y}) is outside the {bw}x{bh} block")
-    srgb = (fmt & 1) != 0
+    srgb = (fmt & 1) != 0 and not hdr
     b = int.from_bytes(block, "little")
     mode = b & 0x7FF
 
     # Void-extent detection is bits[8:0] == 0x1FC (bits 10..11 are checked
     # inside the void-extent decoder).
     if (b & 0x1FF) == 0x1FC:
-        return _decode_void_extent(b, srgb)
+        return _decode_void_extent(b, srgb, hdr)
 
     Ww, Wh, planes, p, rho, dual = _parse_block_mode(mode, bw, bh)
     if Ww > bw or Wh > bh or Ww <= 0 or Wh <= 0:
@@ -609,47 +911,49 @@ def decode(fmt: int, block: bytes, x: int, y: int) -> tuple[int, int, int, int]:
 
     part_m1 = (b >> 11) & 3
     part_count = part_m1 + 1
-    if part_count > 2:
-        raise AstcError("more than 2 partitions is outside the subset")
+    if part_count > 3:
+        raise AstcError("more than 3 partitions is outside the subset")
 
     partition_index = (b >> 13) & 0x3FF
     extra_cem_bits = 0
     if part_count == 1:
-        cem0 = (b >> 13) & 0xF
+        cem0 = cem1 = cem2 = (b >> 13) & 0xF
         config_bottom = 17
-        cem1 = cem0
         n0 = _endpoint_mode_vals(cem0)
+        n1 = n2 = 0
         total_vals = n0
-        # bits 11..12 are the partition field (0)
-        if part_m1 != 0:
-            raise AstcError("single partition with nonzero part field")
     else:
-        if part_m1 != 1:
-            raise AstcError("invalid partition count")
         selector = (b >> 23) & 3
+        config_bottom = 29
         if selector == 0:
-            cem0 = cem1 = (b >> 25) & 0xF
-            config_bottom = 29
+            cem0 = cem1 = cem2 = (b >> 25) & 0xF
             extra_cem_bits = 0
         else:
+            extra_cem_bits = 3 * part_count - 4
             weight_start = 128 - weight_bits
-            if weight_start < 2:
-                raise AstcError("weight stream overlaps configuration")
-            m1 = (b >> (weight_start - 2)) & 3
-            m0 = (b >> 27) & 3
-            c1 = (b >> 26) & 1
-            c0 = (b >> 25) & 1
+            if weight_start < extra_cem_bits:
+                raise AstcError("CEM configuration overlaps the weight stream")
+            high = (b >> (weight_start - extra_cem_bits)) & \
+                ((1 << extra_cem_bits) - 1)
+            et = ((b >> 23) & 0x3F) | (high << 6)
             base = selector - 1
-            cem0 = ((base + c0) & 3) << 2 | m0
-            cem1 = ((base + c1) & 3) << 2 | m1
-            config_bottom = 29
-            extra_cem_bits = 2
+            cems = []
+            for i in range(part_count):
+                cbit = (et >> (2 + i)) & 1
+                m = (et >> (2 + part_count + 2 * i)) & 3
+                cems.append((((base + cbit) & 3) << 2) | m)
+            cem0 = cems[0]
+            cem1 = cems[1]
+            cem2 = cems[2] if part_count == 3 else cems[0]
         n0 = _endpoint_mode_vals(cem0)
         n1 = _endpoint_mode_vals(cem1)
-        total_vals = n0 + n1
-    if cem0 not in (0, 1, 4, 5, 6, 8, 9, 10, 12, 13) or \
-            cem1 not in (0, 1, 4, 5, 6, 8, 9, 10, 12, 13):
-        raise AstcError("HDR or reserved endpoint mode is outside the LDR subset")
+        n2 = _endpoint_mode_vals(cem2) if part_count == 3 else 0
+        total_vals = n0 + n1 + n2
+    def cem_ok(c: int) -> bool:
+        return hdr or c in (0, 1, 4, 5, 6, 8, 9, 10, 12, 13)
+    if not cem_ok(cem0) or (part_count >= 2 and not cem_ok(cem1)) or \
+            (part_count == 3 and not cem_ok(cem2)):
+        raise AstcError("HDR or reserved endpoint mode is outside this profile")
     if total_vals > 18:
         raise AstcError("too many endpoint values")
     reserved_extra = extra_cem_bits + (2 if dual else 0)
@@ -680,7 +984,11 @@ def decode(fmt: int, block: bytes, x: int, y: int) -> tuple[int, int, int, int]:
         part = select_partition(
             partition_index, x, y, 0, part_count,
             1 if bw * bh < 31 else 0)
-    if part == 1:
+    if part == 2:
+        cem_sel = cem2
+        ep_offset = n0 + n1
+        n_sel = n2
+    elif part == 1:
         cem_sel = cem1
         ep_offset = n0
         n_sel = n1
@@ -733,22 +1041,16 @@ def decode(fmt: int, block: bytes, x: int, y: int) -> tuple[int, int, int, int]:
     # Pad to 8 values for the CEM decoder.
     while len(vals) < 8:
         vals.append(0)
-    e0, e1 = _decode_endpoints(cem_sel, vals)
-
-    def interp(c0: int, c1: int, w: int, is_color: bool) -> int:
-        if srgb and is_color:
-            x0 = (c0 << 8) | 0x80
-            x1 = (c1 << 8) | 0x80
-        else:
-            x0 = (c0 << 8) | c0
-            x1 = (c1 << 8) | c1
-        C = (x0 * (64 - w) + x1 * w + 32) >> 6
-        return (C >> 8) & 0xFF
+    e0, e1, lns = _decode_endpoints_ext(cem_sel, vals, srgb, hdr)
 
     w0 = plane_weights[0]
     w1 = plane_weights[1] if planes == 2 else w0
     out = []
     for ch in range(4):
         w = w1 if (planes == 2 and ch == ccs) else w0
-        out.append(interp(e0[ch], e1[ch], w, ch != 3))
+        C = (e0[ch] * (64 - w) + e1[ch] * w + 32) >> 6
+        if lns[ch]:
+            out.append(_half_to_unorm8(_lns_to_half(C)))
+        else:
+            out.append((C >> 8) & 0xFF)
     return tuple(out)  # type: ignore[return-value]

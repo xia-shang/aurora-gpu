@@ -449,11 +449,15 @@ four nibbles expanded as `a*17`; BC4 returns R only and BC5 R/G. Filtering
 operates on the decoded RGBA8 values, and sRGB BC formats decode the filtered
 8-bit result exactly like the RGBA8 sRGB path.
 
-**Bounded ASTC LDR decode (G6.6h).** The exact integer contract is shared by
+**Bounded ASTC decode (G6.6h/r/r.2).** The exact integer contract is shared by
 the RTL TMU (`AstcDecode.scala`), the Python emulator (`sw/aurora_asm/astc.py`)
-and the RefBackend (`sw/vulkan/src/backend/astc_decode.h`). Supported formats
-are all 14 standard 2D footprints 4x4, 5x4, 5x5, 6x5, 6x6, 8x5, 8x6, 8x8,
-10x5, 10x6, 10x8, 10x10, 12x10 and 12x12, UNORM and sRGB (16-byte blocks;
+and the RefBackend (`sw/vulkan/src/backend/astc_decode.h`). Supported descriptor
+format words are all 14 standard 2D footprints 4x4, 5x4, 5x5, 6x5, 6x6, 8x5,
+8x6, 8x8, 10x5, 10x6, 10x8, 10x10, 12x10 and 12x12 (16..43) plus the eight
+bounded non-standard 2D footprints 6x4, 4x6, 7x5, 8x7, 9x8, 9x9, 11x9 and
+11x11 (descriptor IDs 44..59; 60..63 reserved and rejected; the Vulkan ICD
+format enum still exposes only the 14 standard `VkFormat` tokens), UNORM and
+sRGB (16-byte blocks;
 block address row `y/bh`, column `x/bw`, texel inside block `(x%bw, y%bh)`;
 the 16-byte block is extracted from the resident 64-byte cache line without a
 second fetch). Partial-footprint edge images use the padded
@@ -476,15 +480,27 @@ fixed-point bilinear formula (`Ds = (1024 + floor(bw/2))/(bw-1)`, grid-space
 replication (`(c<<8)|c`) in linear mode and `(c<<8)|0x80` for sRGB RGB
 endpoints; the top 8 bits feed the same filtering/sRGB-LUT path as BC.
 Filtering happens on the decoded RGBA8 values in encoded space, exactly like
-BC. HDR endpoint modes (2, 3, 7, 11, 14, 15), HDR void-extent blocks, 3/4
-partitions, reserved/illegal block encodings, weight grids exceeding the
-footprint and insufficient endpoint bits are rejected deterministically with
-descriptor/block fault code 1 (RefBackend `IllegalInstruction`, emulator
-`AstcError`/`ILLEGAL_INSTRUCTION`) rather than returning garbage. Only the
-advertised ASTC formats are exposed by the ICD; ASTC HDR formats
-(`*_SFLOAT_BLOCK`), non-standard footprints, partial/non-full-level copies and
-attachment/storage usage are rejected loudly (HDR endpoint modes/void-extent,
-3/4 partitions and illegal encodings fault code 1 at submit).
+BC. Descriptor flag bit 31 opts into a **bounded ASTC HDR profile** on even
+(UNORM) ASTC footprints only (odd/sRGB, non-ASTC and sRGB-flag combinations
+fault code 1): HDR endpoint modes 2, 3, 7, 11, 14 and 15 plus HDR void-extent
+blocks decode with exact integer LNS endpoint unpacking, 16-bit interpolation,
+LNS-to-FP16 conversion and a documented saturating round-to-nearest
+FP16->UNORM8 conversion (LDR endpoints inside an HDR-profile descriptor stay
+linear). This is a bounded HDR-block-to-RGBA8 contract, not an RGBA16F/HDR float
+surface; without bit 31 HDR endpoint modes/void-extent, 4 partitions,
+reserved/illegal block encodings, weight grids exceeding the footprint and
+insufficient endpoint bits are rejected deterministically with descriptor/block
+fault code 1 (RefBackend `IllegalInstruction`, emulator
+`AstcError`/`ILLEGAL_INSTRUCTION`) rather than returning garbage. Only the 14
+standard ASTC `VkFormat` tokens are exposed by the ICD; Vulkan ASTC HDR
+(`*_SFLOAT_BLOCK`), unexposed non-standard footprints and attachment/storage
+usage are rejected loudly. ASTC copies in the ICD accept bounded block-aligned
+partial 2D/array subregions (offset multiple of the footprint, extent multiple
+of the footprint or ending at the mip edge, optional block-aligned
+`bufferRowLength`/`bufferImageHeight`, padded edge blocks, and block-aligned
+image-to-image subrects) while BC copies remain full-mip only; misaligned
+offsets/extents, block-unaligned strides/buffer offsets, overlaps, out-of-range
+regions and compressed 3D volumes are rejected loudly.
 
 Limits are deliberate and documented rather than silent: **G6.6r** explicit
 `textureLod` lowers nonzero/dynamic float Lod to `TXL` (compare+TXL is
@@ -500,9 +516,10 @@ while `TEX`/`TXL` retain the fixed U axis (extended to 8 taps). There are no mul
 bounded 2D arrays (`arrayLayers` up to 64), cube/cube-array images (6..60 face
 layers in multiples of 6) and bounded 3D volumes (`VK_IMAGE_TYPE_3D`,
 depth 1..256, `arrayLayers=1`) are implemented for the sampled formats above
-(RGBA8 UNORM/SRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR all 14 2D footprints,
-R8/R16/D16/D32 shadow; volumes accept the uncompressed RGBA8/UINT/SINT and
-shadow formats and reject BC/ASTC/numeric loudly) with sampled/transfer usage
+(RGBA8 UNORM/SRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR all 14 standard 2D
+footprints plus bounded partial ASTC copies, R8/R16/D16/D32 shadow; volumes
+accept the uncompressed RGBA8/UINT/SINT and shadow formats and reject
+BC/ASTC/numeric loudly) with sampled/transfer usage
 only, no array/volume attachments or storage images, and no partial-mip
 2D_ARRAY/CUBE/CUBE_ARRAY views. Cube filtering is seamless across face edges within one cube (G6.6n; square
 faces, non-square descriptors fault code 1; cube-array taps stay on the same

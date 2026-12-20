@@ -182,10 +182,12 @@ constexpr uint32_t TEXTURE_FORMAT_R8_UNORM = 12;
 constexpr uint32_t TEXTURE_FORMAT_R16_UNORM = 13;
 constexpr uint32_t TEXTURE_FORMAT_D16_UNORM = 14;
 constexpr uint32_t TEXTURE_FORMAT_D32_SFLOAT = 15;
-// G6.6h/G6.6r: bounded ASTC LDR 2D formats (16-byte blocks).  Supported
-// footprints are the 14 standard 2D footprints in UNORM (even) and sRGB (odd)
-// variants; other footprints and all HDR/joint-partition modes outside the
-// documented subset are rejected.
+// G6.6h/G6.6r/G6.6r.2: bounded ASTC 2D formats (16-byte blocks).  Supported
+// footprints are the 14 standard 2D footprints plus eight bounded
+// non-standard 2D footprints (6x4, 4x6, 7x5, 8x7, 9x8, 9x9, 11x9, 11x11) in
+// UNORM (even) and sRGB (odd) variants.  One to three partitions and the LDR
+// endpoint modes are supported; four partitions, reserved footprint IDs
+// 60..63 and HDR modes without TEXTURE_FLAG_ASTC_HDR are rejected loudly.
 constexpr uint32_t TEXTURE_FORMAT_ASTC_4X4_UNORM = 16;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_4X4_SRGB = 17;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_6X6_UNORM = 18;
@@ -214,7 +216,10 @@ constexpr uint32_t TEXTURE_FORMAT_ASTC_12X10_UNORM = 40;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_12X10_SRGB = 41;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_12X12_UNORM = 42;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_12X12_SRGB = 43;
-constexpr uint32_t TEXTURE_FORMAT_MAX = 43;
+// G6.6r.2 bounded non-standard 2D ASTC footprints: even UNORM, odd sRGB.
+// 44/45 6x4, 46/47 4x6, 48/49 7x5, 50/51 8x7, 52/53 9x8, 54/55 9x9,
+// 56/57 11x9, 58/59 11x11.  Descriptor IDs 60..63 are reserved/rejected.
+constexpr uint32_t TEXTURE_FORMAT_MAX = 59;
 
 constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
 constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
@@ -315,9 +320,15 @@ constexpr uint32_t TEXTURE_LOD_BIAS_SHIFT = 8;
 constexpr uint32_t TEXTURE_MIN_LOD_SHIFT = 19;
 constexpr uint32_t TEXTURE_MAX_LOD_SHIFT = 23;
 constexpr uint32_t TEXTURE_LOD_CLAMP_MASK = 0xfu;
+// G6.6r.2 bit 31 opts into the bounded ASTC HDR profile (HDR endpoint modes
+// 2/3/7/11/14/15 and HDR void-extent with exact LNS->FP16 and saturating
+// UNORM8 output, not an RGBA16F surface).  It is legal only on even (UNORM)
+// ASTC footprint descriptors; elsewhere it is rejected loudly.
+constexpr uint32_t TEXTURE_FLAG_ASTC_HDR = 1u << 31;
 // Bits 0..27 are valid for 2D/array/cube descriptors; bit 28 and bits 29..30
-// are valid only together with the volume flag (bit 31 stays reserved).
-constexpr uint32_t TEXTURE_FLAG_VALID = 0x7fffffffu;
+// are valid only together with the volume flag; bit 31 is the ASTC HDR-profile
+// selector above (rejected on non-ASTC/odd-format descriptors).
+constexpr uint32_t TEXTURE_FLAG_VALID = 0xffffffffu;
 // Maximum mip count for a 4096-wide base level (log2(4096)+1).
 constexpr uint32_t TEXTURE_MAX_MIPS = 13;
 

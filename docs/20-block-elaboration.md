@@ -628,6 +628,14 @@ is added/removed/retyped, if the top stops name-connecting a port (including
 `clock`/`reset`), if a module is defined in two generated files, or if a
 block's port table diverges from the monolithic one.
 
+**G6.6r.2 ASTC breadth elaboration note.** The bounded ASTC 3-partition,
+non-standard-footprint, HDR-profile-to-UNORM8 and descriptor-validation
+changes live entirely inside the existing `AstcDecode`/`TextureUnit`
+combinational logic in the `CU` block. They add no block port, top-level
+instantiation, host MMIO window or performance register, so the `CU`/top port
+ABI and every default cycle contract remain unchanged; the regenerated CU
+block and fresh-build evidence are recorded in `docs/06-verification.md` §9.
+
 Not re-run in this batch, and why: the Vulkan CTest matrix
 (`ctest --test-dir build/vulkan`, 22 tests, ~21 min in the pilot) and the
 `tests/graphics/run_triangle.py` render (a 128x128 triangle needs over a
