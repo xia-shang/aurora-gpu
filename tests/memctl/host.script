@@ -1,0 +1,51 @@
+# G4.2g memory-controller host MMIO validation script (run by
+# tests/run_memctl_sim.py). On an opt-in AURORA_MEMCTL=1 build the first
+# register exposes capability bit0=1 and every rejected write keeps the prior
+# control while latching sticky fault + count + last raw value. On a default
+# build capability bit0=0 and the whole window reads zero, with writes ignored.
+E
+RG 0x19b0
+RG 0x19b4
+RG 0x19b8
+RG 0x19bc
+RG 0x19c0
+# Valid control: enable only (refresh/aging off), then all three enabled.
+W 0x19b4 1
+RG 0x19b4
+W 0x19b4 7
+RG 0x19b4
+# Unsupported 128-byte line mode (CTL[5:4]=1) is rejected loudly.
+W 0x19b4 0x10
+RG 0x19b4
+RG 0x19b8
+RG 0x19bc
+RG 0x19c0
+# Reserved high bits are rejected loudly too.
+W 0x19b4 0x80000007
+RG 0x19b4
+RG 0x19bc
+RG 0x19c0
+# Reserved line modes 2 and 3 are rejected loudly.
+W 0x19b4 0x20
+RG 0x19bc
+RG 0x19c0
+W 0x19b4 0x30
+RG 0x19bc
+RG 0x19c0
+# Clear sticky fault with a valid control value (bit6 W1P).
+W 0x19b4 0x47
+RG 0x19b4
+RG 0x19b8
+RG 0x19bc
+# Disable everything (valid value 0) then clear counters + re-enable all
+# controls with bit7 W1P.
+W 0x19b4 0x80
+RG 0x19b4
+RG 0x19b8
+W 0x19b4 0x87
+RG 0x19b4
+RG 0x19b8
+# Idle counters remain zero.
+RG 0x19c4
+RG 0x19c8
+RG 0x19cc

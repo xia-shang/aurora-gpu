@@ -1925,6 +1925,28 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G4.2g opt-in bounded external memory controller: standalone unit bench
+  # (directed timing/refresh/aging/ordering + seeded random differential).
+  add_test(NAME memctl_rtl
+    COMMAND "${AURORA_ROOT}/tests/memctl/run.sh")
+  set_tests_properties(memctl_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # Host MMIO default (capability bit0=0, window reads zero) and opt-in
+  # (validated control + integrated L2/controller kernel differential) rows.
+  add_test(NAME memctl_mmio_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_memctl_sim.py"
+            --sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(memctl_mmio_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME memctl_opt_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_memctl_sim.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_memctl/aurora_sim_memctl"
+            --expect-opt-in --skip-if-missing)
+  set_tests_properties(memctl_opt_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   add_test(NAME l2_slice16_rtl
     COMMAND ${CMAKE_COMMAND} -E env AURORA_L2_SLICES=16
             "${AURORA_ROOT}/tests/l2/run.sh" --random)

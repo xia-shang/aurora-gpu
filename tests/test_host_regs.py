@@ -193,6 +193,15 @@ class TestHostMmioWindows(unittest.TestCase):
             "L2_SCRUB_BASE", "L2_SCRUB_CTL", "L2_SCRUB_STATUS",
             "L2_SCRUB_SCHEDULED", "L2_SCRUB_COMPLETED",
             "L2_SCRUB_ARRAY_REPAIRS", "L2_SCRUB_FAULTS", "L2_SCRUB_END",
+            "MEMCTL_BASE", "MEMCTL_CAP", "MEMCTL_CTL", "MEMCTL_STATUS",
+            "MEMCTL_FAULTS", "MEMCTL_LAST", "MEMCTL_REQUESTS",
+            "MEMCTL_ROW_HITS", "MEMCTL_ROW_MISSES", "MEMCTL_BANK_CONFLICTS",
+            "MEMCTL_REFRESHES", "MEMCTL_REFRESH_DEFERRED",
+            "MEMCTL_AGING_PICKS", "MEMCTL_READ_GRANTS",
+            "MEMCTL_WRITE_GRANTS", "MEMCTL_ATOMIC_GRANTS",
+            "MEMCTL_QUEUE_CYCLES", "MEMCTL_MAX_QUEUE",
+            "MEMCTL_ACTIVE_CYCLES", "MEMCTL_REFRESH_ACTIVE_CYCLES",
+            "MEMCTL_LAST_ADDR_LO", "MEMCTL_END",
             "L1T_SHARED_BASE", "L1T_SHARED_CTL", "L1T_SHARED_CAPACITY",
             "L1T_SHARED_SETS", "L1T_SHARED_WAYS", "L1T_SHARED_MSHRS",
             "L1T_SHARED_REQS", "L1T_SHARED_HITS", "L1T_SHARED_MISSES",
@@ -684,6 +693,27 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(evq & hwcq, "EVQ overlaps A2e HWCQ")
         self.assertTrue(all(0x1a80 <= a < 0x1b00 for a in evq))
 
+    def test_memctl_window_disjoint(self):
+        # G4.2g memory-controller window (0x19b0..0x19ff) sits between the
+        # G4.2f L2 scrub block and the A2e HWCQ block, above the reserved
+        # pending atsmmu range (0x1d80..0x1def).
+        win = set(self.window("MEMCTL_BASE", "MEMCTL_END"))
+        self.assertEqual(len(win), 0x50)  # twenty 32-bit registers
+        self.assertEqual(self.regs["MEMCTL_BASE"], 0x19B0)
+        self.assertEqual(self.regs["MEMCTL_CAP"], 0x19B0)
+        self.assertEqual(self.regs["MEMCTL_CTL"], 0x19B4)
+        self.assertEqual(self.regs["MEMCTL_STATUS"], 0x19B8)
+        self.assertEqual(self.regs["MEMCTL_LAST_ADDR_LO"], 0x19FC)
+        self.assertEqual(self.regs["MEMCTL_END"], 0x1A00)
+        self.assertEqual(self.regs["MEMCTL_BASE"], self.regs["L2_SCRUB_END"])
+        self.assertEqual(self.regs["MEMCTL_END"], self.regs["HWCQ_BASE"])
+        for name, addr in self.regs.items():
+            if name.startswith("MEMCTL_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps the MEMCTL window")
+        self.assertFalse(win & set(range(0x1D80, 0x1DF0)),
+                         "MEMCTL window overlaps the reserved atsmmu range")
+
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
             if name.endswith("_VALUE"):
@@ -1098,6 +1128,28 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_L2_SCRUB_ARRAY_REPAIRS": "L2_SCRUB_ARRAY_REPAIRS",
             "REG_L2_SCRUB_FAULTS": "L2_SCRUB_FAULTS",
             "REG_L2_SCRUB_END": "L2_SCRUB_END",
+            "REG_MEMCTL_BASE": "MEMCTL_BASE",
+            "REG_MEMCTL_CAP": "MEMCTL_CAP",
+            "REG_MEMCTL_CTL": "MEMCTL_CTL",
+            "REG_MEMCTL_STATUS": "MEMCTL_STATUS",
+            "REG_MEMCTL_FAULTS": "MEMCTL_FAULTS",
+            "REG_MEMCTL_LAST": "MEMCTL_LAST",
+            "REG_MEMCTL_REQUESTS": "MEMCTL_REQUESTS",
+            "REG_MEMCTL_ROW_HITS": "MEMCTL_ROW_HITS",
+            "REG_MEMCTL_ROW_MISSES": "MEMCTL_ROW_MISSES",
+            "REG_MEMCTL_BANK_CONFLICTS": "MEMCTL_BANK_CONFLICTS",
+            "REG_MEMCTL_REFRESHES": "MEMCTL_REFRESHES",
+            "REG_MEMCTL_REFRESH_DEFERRED": "MEMCTL_REFRESH_DEFERRED",
+            "REG_MEMCTL_AGING_PICKS": "MEMCTL_AGING_PICKS",
+            "REG_MEMCTL_READ_GRANTS": "MEMCTL_READ_GRANTS",
+            "REG_MEMCTL_WRITE_GRANTS": "MEMCTL_WRITE_GRANTS",
+            "REG_MEMCTL_ATOMIC_GRANTS": "MEMCTL_ATOMIC_GRANTS",
+            "REG_MEMCTL_QUEUE_CYCLES": "MEMCTL_QUEUE_CYCLES",
+            "REG_MEMCTL_MAX_QUEUE": "MEMCTL_MAX_QUEUE",
+            "REG_MEMCTL_ACTIVE_CYCLES": "MEMCTL_ACTIVE_CYCLES",
+            "REG_MEMCTL_REFRESH_ACTIVE_CYCLES": "MEMCTL_REFRESH_ACTIVE_CYCLES",
+            "REG_MEMCTL_LAST_ADDR_LO": "MEMCTL_LAST_ADDR_LO",
+            "REG_MEMCTL_END": "MEMCTL_END",
             "REG_GFX_VM_BASE": "GFX_VM_BASE",
             "REG_GFX_VM_REQUESTS": "GFX_VM_REQUESTS",
             "REG_GFX_VM_TLB_HITS": "GFX_VM_TLB_HITS",

@@ -85,7 +85,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | **G3.5 v2 first increment + G3.5d opt-in sector fills:** 32 KiB **2-way set-associative**, 64 B lines with two 32 B sector-valid bits, exact LRU, four MSHR fill entries (same-line merge + hit-under-miss), 512-bit port, write-through/no-write-allocate, request queue that accepts work during a fill (`AuroraConfig.l1Ways/l1MshrEntries`). `AuroraConfig.sectorFill` (`AURORA_SECTOR_FILL=1`, default false) adds bounded sector-granular fill MSHRs, request/response sector masks, in-place sector upgrades, per-sector poisoning and late-sector replay. The line stays 64 B because the L1/L2 transfer ABI is one 512-bit transaction | 32–64 KiB, 128 B lines/32 B sectors, write-back option, tag/data banking |
 | L1I | **G3.5 v2 first increment:** per-CU 32 KiB **2-way set-associative**, 64 B lines (256 sets), exact LRU, four MSHR fill entries with same-line merge and hit-under-miss, a request queue that accepts a fetch during a fill, and PA indexing/tagging (`AuroraConfig.l1iBytes/l1iWays/l1iMshrEntries`). Replies return in request order (`ICacheResp` has no id); the external fill stream stays single-outstanding. A flush drops resident lines and poisons in-flight fills: pre-flush fetches still complete but their lines are not installed. The 64 B line keeps the one-512-bit-transaction L1/L2 ABI | 64+ KiB, 128 B lines, L1I prefetch, a shared L1T for instructions and textures |
-| L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4|8|16`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same external ABI; the pipelined wrapper uses a 16-entry 4-bit external-id table so up to 16 slice transactions overlap. A3b adds opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, requires `l2Pipe`: even/odd set banks with independent `L2StateArray`/data/compression ports and fill-vs-slot overlap) and an opt-in **external-port FR-FCFS-like scheduler** (`AURORA_L2_QOS=1` or `L2_QOS_CTL.bit0`: 1 KiB row, priority atomic > read > write, wait-age, round-robin tie-break). **G4.2f** adds **ECC scrub-on-read** (corrected read repairs raw codewords and queues one bounded full-line scrub writeback, with sticky fault/counters and host enable/inject/clear in `0x1980..0x19af`) and **bounded global cache-policy hints** (`L2_POLICY_CTL`, reset default 0 = existing write-back/allocate-on-read; 1 = streaming/evict-first; 2 = no-allocate/write-through; value 3 and reserved bits rejected loudly with sticky fault/count/last-value evidence). `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 128 B lines/write-back sectors, sector-fill MSHRs, framebuffer/DCC and lossy compression, full memory controller with refresh/QoS timing and a single-slice reorder queue, per-request/in-instruction policy sideband |
+| L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4|8|16`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same external ABI; the pipelined wrapper uses a 16-entry 4-bit external-id table so up to 16 slice transactions overlap. A3b adds opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, requires `l2Pipe`: even/odd set banks with independent `L2StateArray`/data/compression ports and fill-vs-slot overlap) and an opt-in **external-port FR-FCFS-like scheduler** (`AURORA_L2_QOS=1` or `L2_QOS_CTL.bit0`: 1 KiB row, priority atomic > read > write, wait-age, round-robin tie-break). **G4.2f** adds **ECC scrub-on-read** (corrected read repairs raw codewords and queues one bounded full-line scrub writeback, with sticky fault/counters and host enable/inject/clear in `0x1980..0x19af`) and **bounded global cache-policy hints** (`L2_POLICY_CTL`, reset default 0 = existing write-back/allocate-on-read; 1 = streaming/evict-first; 2 = no-allocate/write-through; value 3 and reserved bits rejected loudly with sticky fault/count/last-value evidence). **G4.2g** adds an opt-in **bounded external memory controller** (`AuroraConfig.memCtl` / `AURORA_MEMCTL=1`, default false) between the L2 external port (or the pre-L2 bypass stream) and `io.mem`, with deterministic open-row bank timing, refresh and aging/priority arbitration and a disjoint host window (`MEMCTL_*` at `0x19b0..0x19ff`). The 64 B line ABI is unchanged; 128 B line mode and reserved control encodings are rejected loudly. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 128 B lines/write-back sectors, framebuffer/DCC and lossy compression, a full multi-bank/refresh DRAM protocol with per-request outstanding reordering, per-request/in-instruction policy sideband |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte, naturally aligned 8-byte and naturally 16-byte-aligned 128-bit lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and sub-word lanes |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all selectors, plus all-selector 64-bit global `ATOM`/`RED` and shared `ATOMS` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`; `.S64` signed MIN/MAX via the memory `S` bit, `.U64` unsigned; atomic little-endian word-pair RMW) in the standalone Verilator system; 16-bit/16-byte atomics and malformed 64-bit pairs/modifiers fault code 1, misalignment code 2; SoC/AXI is best-effort RMW (64-bit bridge path included); `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths and 16-byte atomics; cache operators; weak/TSO visibility and per-line coherence protocol |
 | Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
@@ -409,11 +409,63 @@ flush/fence/coherence waits drain every slice. Counters
 `L2_QOS_CTL..L2_QOS_ATOMIC_PICKS` at `0x1d00..0x1d1c` record grants, row
 hits/misses, age decisions and class picks. Single-slice builds have one core
 stream and remain FIFO at the external port (no wrapper scheduler); the
-scheduler is not a full DRAM controller (no refresh/bank/timing model). Not
-built yet: 128 B lines, per-request/in-instruction cache-policy sideband, a
-compressed backing store, MESI, and full FR-FCFS/QoS DRAM timing. (G4.2f adds
-ECC scrub-on-read and global cache-policy hints; G3.5d adds opt-in bounded
-sector-fill MSHRs.)
+wrapper scheduler is not a full DRAM controller (no refresh/bank timing; the
+opt-in G4.2g `MemController` below adds bounded open-row/refresh/aging timing
+on the external port). Not built yet: 128 B lines, per-request/in-instruction
+cache-policy sideband, a compressed backing store, MESI, and a full
+multi-outstanding FR-FCFS/QoS DRAM protocol. (G4.2f adds ECC scrub-on-read and
+global cache-policy hints; G3.5d adds opt-in bounded sector-fill MSHRs.)
+
+**Bounded external memory controller (G4.2g, opt-in `AURORA_MEMCTL=1`).**
+`MemController` (`MemController.scala`) sits on the external 64-byte-line
+port behind the L2 or its pre-L2 bypass. With `memCtl=false` (default) it is
+not instantiated and every checked-in cycle contract is untouched. When built,
+its host-visible profile is:
+
+* **Queue and geometry.** Bounded 4-entry request table (`MEMCTL_MAX_QUEUE`
+  reports its peak, `MEMCTL_QUEUE_CYCLES` occupancy cycles), 4 banks, 1 KiB
+  row encoded by address bits above the byte-offset+column bits (4 x 64 B
+  lines per bank row, bank bits `[9:8]`, row bits `[addrBits-1:10]`).
+  Same-line requests are granted in arrival order; atomics never overtake an
+  older queued request to the same line.
+* **Timing.** Fixed deterministic service time: 2-cycle row hit, 6-cycle row
+  miss (4-cycle precharge+activate penalty), one external transaction in
+  flight with response-id/sector-mask/atomic-sideband preservation. Writes,
+  atomics and flush writebacks use the same line transaction path. The
+  standalone bench measures the 2/6 scheduled service cycles plus a fixed
+  2-cycle queue/port overhead (4/8 acceptance-to-response cycles).
+* **Refresh.** Periodic 64-cycle interval with 4-cycle busy; any due refresh
+  is checked before a new grant and waits behind at most the active access
+  (bounded deferral counted in `MEMCTL_REFRESH_DEFERRED`, busy cycles in
+  `MEMCTL_REFRESH_ACTIVE_CYCLES`). Refresh invalidates every open row.
+* **Scheduling.** Aged requests (wait age >= 8 cycles, when aging is enabled)
+  are ordered oldest-first ahead of younger work; among the same age group a
+  row hit wins, then class atomic > read > write, then wait age and stable
+  index. Priority arbitration never crosses a same-line ordering dependency.
+* **Counters.** `MEMCTL_REQUESTS`, `ROW_HITS`, `ROW_MISSES`, `BANK_CONFLICTS`
+  (same-bank competitors at grant), `REFRESHES`, `REFRESH_DEFERRED`,
+  `AGING_PICKS`, `READ_GRANTS`, `WRITE_GRANTS`, `ATOMIC_GRANTS`,
+  `QUEUE_CYCLES`, `MAX_QUEUE`, `ACTIVE_CYCLES`,
+  `REFRESH_ACTIVE_CYCLES` and `LAST_ADDR_LO`, plus capability/status/control
+  at `0x19b0..0x19fc` (see docs/perf.md §3.19). Clearing controls/counters is
+  a host W1P pulse; disabling the controller while quiescent is a transparent
+  combinational bypass with no counter updates.
+* **Negative configuration rejection.** `MEMCTL_CTL` accepts only line mode
+  `0` (64 B) with reserved bits `[31:8]` zero. Line mode `1` (a 128 B line
+  request), modes `2/3` and any reserved bit are rejected loudly: previous
+  controls stay, sticky status bit4, `MEMCTL_FAULTS` increments and
+  `MEMCTL_LAST` latches the raw write. The default build exposes capability
+  bit0=0 and reads zero for the window. The external ABI stays one 512-bit
+  line; 128 B lines/write-back remain unimplemented and are never silently
+  selected.
+
+Because the controller sits outside the cache, L2 sector masks, SECDED/scrub,
+zero/constant compression, ECC fault injection, host-coherence apertures,
+MSHR merging/hit-under-miss, flush/invalidate and atomics keep their existing
+semantics. Evidence: standalone 70-check directed + 48-round seeded random
+`MemController` bench (`tests/memctl/run.sh`) and the opt-in full-RTL
+`tests/run_memctl_sim.py` host/window + `l2_wbstore`/`atomic_sum`/`l2_zero`
+differential; exact cycles/counters are in docs/06 §9.
 
 **Zero/constant sector compression (G4.2b).** Each 32-byte sector carries a
 2-bit compression tag inside the set-state macro: `0` raw (the data array

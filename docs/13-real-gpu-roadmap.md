@@ -89,7 +89,7 @@ names the shortcut, the production technique, and the tradeoff.
 | LSU/coalescing | Conservative naturally aligned 4-/8-/16-byte global line coalescer (64-bit accesses split/merged as little-endian word pairs; G2.10 bounded 128-bit global `LDG`/`STG`/`LD`/`ST` split/merged as four little-endian words in aligned even 4-register GPR/UR windows and line-coalesced; all non-atomic; all-selector 64-bit global `ATOM`/`RED` and shared `ATOMS` with `.U64`/`.S64` MIN/MAX; shared/constant 128-bit and 16-byte atomics fault/reject); one outstanding request; per-lane fallback | Full coalescer with sector masks, same-word store merge, 1/2/4/8/16-byte lanes, per-warp multiple outstanding requests, MSHRs per sector | One outstanding request and limited lane widths leave most of the memory level parallelism unused. MSHRs and sector masks are where the area and correctness work is |
 | L1 | **G3.5 v2 first increment:** L1D 32 KiB 2-way, 64 B lines with two 32 B sectors, exact LRU, four MSHRs (merge + hit-under-miss), write-through/no-write-allocate, 512-bit transfer; L1I 32 KiB 2-way (256 sets, 64 B lines) with exact LRU, four MSHRs, request queue and hit-under-miss, PA-tagged, single-outstanding fills. The 64 B line is forced by the existing L1/L2 ABI; the LSU still holds one request until its response | 32–64 KiB per SM, 128 B lines with 32 B sectors, write-back option, sector-fill MSHRs, L1I prefetch/shared L1T, tag/data banking, true LSU-side outstanding requests | 64 B-line/single-outstanding L1 turns strided/atomics traffic into a serial queue. Sector fills and LSU-side MSHRs are where the remaining concurrency work is |
 | Shared memory | 32 KiB single-ported 32-bit array, simple barrier; 64/128-bit LDS/STS are split into 32-bit word transactions (no bank parallelism or swizzle) | 32-bank (4 B) SRAM with conflict-free swizzle, 64/128-bit per-lane accesses, broadcast/multicast, named barriers, async-copy landing, bank-conflict counters | A single-ported array serialises every access and makes GEMM/attention kernels impossible to tune. Banking/swizzle constrains the compiler and the load/store layout |
-| L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the default device stream is single-outstanding); **G4.2f** adds **ECC scrub-on-read** (corrected read repairs raw codewords in place and queues one bounded full-line `kScrub` writeback ahead of later writes/atomics/flush/coherence, with `L2_SCRUB_*` host control/busy/fault/counters and injected-fault evidence) and validated **global cache-policy hints** (`L2_POLICY_CTL`: default, streaming/evict-first, no-allocate/write-through; reserved encodings rejected loudly with sticky fault/count/last); opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1) with per-slice tag/data/MSHR/compression/ECC state and per-slice counters (16-slot extended window); opt-in **A3b pipelined multi-outstanding fabric** (`AuroraConfig.l2Pipe`, `AURORA_L2_PIPE=1`) with per-slice pending tables, a 16-entry 4-bit external-id wrapper table, slice-tagged routing and ordering interlocks; opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, even/odd state/data ports) and **FR-FCFS-like external-port scheduler** (`AURORA_L2_QOS=1`/`L2_QOS_CTL`); **G3.5d** adds opt-in bounded sector-fill MSHRs (`AURORA_SECTOR_FILL=1`, request/response sector masks, partial installs/upgrades, dirty/compression/ECC-preserving partial paths, `0x1d40..0x1d7c` evidence); `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | The serial default still serialises device traffic, and even the A3b option is a bounded per-slice table (2/4 deep, 8-entry arbiters, 16 external ids), not a full memory controller with refresh/DRAM timing or an unbounded reorder network. Single-slice builds remain FIFO at the external port; 128 B lines, per-request/in-instruction policy sideband, and a full memory controller remain open (sector fills are opt-in bounded 64 B-ABI) |
+| L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the default device stream is single-outstanding); **G4.2g** adds an opt-in **bounded external memory controller** (`AuroraConfig.memCtl`/`AURORA_MEMCTL=1`, default off) with 4-entry queue, 4 banks/open rows, deterministic row-hit/miss timing, refresh with bounded deferral, priority/row/aging arbitration and `MEMCTL_*` host evidence (64 B line ABI; 128 B mode loud-rejected); **G4.2f** adds **ECC scrub-on-read** (corrected read repairs raw codewords in place and queues one bounded full-line `kScrub` writeback ahead of later writes/atomics/flush/coherence, with `L2_SCRUB_*` host control/busy/fault/counters and injected-fault evidence) and validated **global cache-policy hints** (`L2_POLICY_CTL`: default, streaming/evict-first, no-allocate/write-through; reserved encodings rejected loudly with sticky fault/count/last); opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1) with per-slice tag/data/MSHR/compression/ECC state and per-slice counters (16-slot extended window); opt-in **A3b pipelined multi-outstanding fabric** (`AuroraConfig.l2Pipe`, `AURORA_L2_PIPE=1`) with per-slice pending tables, a 16-entry 4-bit external-id wrapper table, slice-tagged routing and ordering interlocks; opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, even/odd state/data ports) and **FR-FCFS-like external-port scheduler** (`AURORA_L2_QOS=1`/`L2_QOS_CTL`); **G3.5d** adds opt-in bounded sector-fill MSHRs (`AURORA_SECTOR_FILL=1`, request/response sector masks, partial installs/upgrades, dirty/compression/ECC-preserving partial paths, `0x1d40..0x1d7c` evidence); `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | The serial default still serialises device traffic, and even the A3b option is a bounded per-slice table (2/4 deep, 8-entry arbiters, 16 external ids); the opt-in G4.2g profile adds a bounded external controller (4-entry queue/open rows/refresh/aging). Single-slice builds remain FIFO at the external port; 128 B lines, per-request/in-instruction policy sideband, and a full multi-outstanding DRAM protocol remain open (sector fills and controller are opt-in bounded 64 B-ABI) |
 | Clocks/area | Single clock, no synthesis target, abstract memory latency | Synthesis/FPGA trial, clock-domain plan, power domains, area/timing budget per block, latency/throughput targets from the model | Without an implementation target, "real GPU" is unverifiable. Synthesis is a schedule risk but cannot be skipped forever |
 
 ### 2.3 Memory, UMA and IOMMU
@@ -525,7 +525,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G1 AISA v2, memory model, reference semantics | in progress (spec + 64-bit, numeric, divergence, subgroup, scoped-memory and v2-L reference slices; some v2-L classes/ELF/weak memory open) | G0 | G0 | V0 + gem5 L0 |
 | G2 LLVM shader compiler | partial (LLVM-only pipeline + control-sensitive structured divergence + bounded wave32 subgroup lowering; scheduling/spill/object emission and broader SPIR-V open) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
 | G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.3b/G3.6/G3.7: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, RTL subgroup ops/exit codes, 32-bank smem + PMU; RF/LSU/L1 v2 open) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
-| G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression + opt-in 1/2/4/8/16 hashed slices with per-slice counters, opt-in A3b pipelined/banked-slice external scheduler, opt-in G3.5d bounded L1D/L2 sector-fill MSHRs, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; 128 B lines/ECC-scrub/cache-policy hints/full controller with refresh-DRAM timing/framebuffer-DCC-lossy compression/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
+| G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression + opt-in 1/2/4/8/16 hashed slices with per-slice counters, opt-in A3b pipelined/banked-slice external scheduler, opt-in G3.5d bounded L1D/L2 sector-fill MSHRs, opt-in G4.2f ECC scrub-on-read/cache-policy hints, opt-in G4.2g bounded external controller (4-entry queue/open rows/refresh/aging `MEMCTL_*`), host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; 128 B lines/multi-outstanding DRAM protocol/per-request sideband/framebuffer-DCC-lossy compression/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial (bounded 2-D/3-D compute dispatch and invocation builtins on RefBackend+RTL; bounded synchronous COPY/FILL hardware commands with CP/CP-VM integration, byte-granular memmove and scatter-gather lists, and `COPY_*` evidence (A5b/A5c); INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; storage-buffer descriptor arrays on RefBackend+RTL; BDA on RefBackend; BF16 integration in progress; async scatter-gather/multi-queue overlap/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube, RTL TMU/texture cache, rasterizer/ROP v2, RTL 4×/8× MSAA with fractional per-sample and centroid shading; geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware, A1c graphics/compute engine classes/WAIT_OTHER/kernel command-interface ring, A2d queue persistence/completion records, A2e bounded hardware completion-queue writer/DMA with IRQ; true overlapping execution, scatter/gather+MSI completion rings, contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
@@ -1267,12 +1267,33 @@ shows default line-0 reread hit vs evict-first miss and two no-allocate bypass
 fills with zero MSHR allocation; scrub schedules/completes/faults and full
 64-byte dirty-line writeback; fault-injected scrub; flush/atomic/eviction
 coherence) plus MMIO validation script `tests/run_l2_policy_sim.py`; docs/06
-§9 has exact evidence/counts. Remaining
-G4.2 gaps: single-slice builds stay FIFO at the external port, the scheduler
-has no refresh/DRAM-bank timing or request QoS sideband, 128 B lines/write-back
-sectors, per-request/in-instruction policy sideband, compressed backing
-store/MESI, and fabric-level coherence; G3.5d lands opt-in bounded sector-fill
-MSHRs behind the 64 B external ABI.
+§9 has exact evidence/counts. **G4.2g increment (opt-in bounded external memory
+controller).** `AuroraConfig.memCtl` (`AURORA_MEMCTL=1`, default false) inserts
+`MemController.scala` between the L2 external port (or pre-L2 bypass stream)
+and `io.mem`: a bounded 4-entry request table, 4 banks with per-bank 1 KiB open
+rows (4 x 64 B lines per bank row), deterministic 2-cycle row-hit / 6-cycle
+row-miss service, 64-cycle refresh interval / 4-cycle busy with bounded
+deferral behind at most one active transfer, priority class atomic > read >
+write, open-row preference, 8-cycle aging promotion with oldest-first ordering
+and strict same-line arrival order, preserving request id, sectorMask and
+atomic sidebands. The host window `MEMCTL_*` (`0x19b0..0x19ff`, 20 registers)
+exposes capability, validated control, status, fault/last-reject evidence and
+row-hit/miss, bank-conflict, refresh/deferral, aging, class-grant, queue-cycle,
+peak-queue, active/refresh-active and last-address counters. `MEMCTL_CTL`
+accepts only line mode 0 (64 B); line mode 1 (unsupported 128 B), modes 2/3
+and reserved bits reject loudly with sticky fault/count/last while keeping the
+previous controls. The default build stays bypassed and cycle-identical;
+128 B lines/write-back, per-request/in-instruction policy sideband, a
+multi-outstanding bank-parallel/DRAM-protocol controller and compressed
+backing/MESI remain open. Remaining
+G4.2 gaps: single-slice builds stay FIFO at the external port, the L2 wrapper
+scheduler has no refresh/DRAM-bank timing (the bounded opt-in G4.2g
+`MemController` on the external port adds that timing), 128 B
+lines/write-back sectors, per-request/in-instruction policy sideband,
+compressed backing store/MESI, and fabric-level coherence; G3.5d lands opt-in
+bounded sector-fill MSHRs behind the 64 B external ABI and G4.2g adds the
+bounded opt-in controller profile (standalone 70-check directed+random bench,
+opt-in full-RTL differential; docs/06 §9).
 
 **A3b status (pipelined multi-slice L2/fabric, opt-in).** `AuroraConfig.l2Pipe`
 (default false; `AURORA_L2_PIPE=1`, `AURORA_L2_PIPE_DEPTH=2|4`) adds bounded
@@ -1288,12 +1309,13 @@ gains `L2_PIPE_*` (`0x16c0..0x16dc`) plus per-slice busy/peak/resp words at
 `0x1460+i*0x20 + 0x14/0x18/0x1c`; `tests/l2/` (serial default and
 `AURORA_L2_PIPE=1` builds) and `tests/run_l2_pipe_sim.py` validate ordering,
 out-of-order response ids, byte-exact data and the measurements recorded in
-docs/06 §9. Still open: 128 B lines, ECC scrub-on-read, a full memory
-controller with refresh/DRAM timing (the bounded FR-FCFS-like wrapper
-scheduler landed in the scale-out increment), fabric-level coherence and
-unbounded/arbitrary transaction issue (the A3b port is a bounded per-slice
-table with a 16-id wrapper cap, and a lone fast CU is limited by its two
-resident warps).
+docs/06 §9. Still open: 128 B lines, per-request/in-instruction policy
+sideband, a multi-outstanding/DRAM-protocol controller (the bounded opt-in
+G4.2g open-row/refresh/aging controller landed; the wrapper bounded
+FR-FCFS-like scheduler landed in the scale-out increment), fabric-level
+coherence and unbounded/arbitrary transaction issue (the A3b port is a bounded
+per-slice table with a 16-id wrapper cap, and a lone fast CU is limited by its
+two resident warps).
 
 **G4.3 status (first increment: coherent host-write aperture).** The GPU now
 has an explicit host-coherent store path (`HostCohPort` on `AuroraTop`,

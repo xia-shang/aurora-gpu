@@ -548,7 +548,9 @@ bounded replay (one follow-up fill per missing mask); L2 widens a same-line
 MSHR mask before response and still issues one external fill. Remaining
 limits: no 128 B lines or sector-granular external DRAM bandwidth, no
 separate per-sector MSHR entry (one line MSHR with a sector mask), and no
-policy sideband/epilogue change.
+per-request policy sideband/epilogue change. The opt-in G4.2g controller
+(§3.19) keeps the same 64 B line ABI and rejects 128 B control modes loudly;
+its counters/full-RTL evidence are separate from the L2 sector-fill window.
 
 `--l2 0` (or `AURORA_L2=0` in the environment) bypasses the cache at run time;
 the same binary then runs the pre-G4 path. `AURORA_L2=0` at **build** time
@@ -1282,6 +1284,51 @@ read zero. `PERF_CTL.clear` clears the counters (geometry constants remain).
 The per-CU `PERF_CU_TMU_*` rows still report that CU port's request/hit/miss
 counts in shared mode.
 
+### 3.19 G4.2g opt-in bounded memory-controller window (`0x19b0..0x19ff`)
+
+This 20-register window sits in the free tail between the G4.2f L2 scrub
+block (`0x19b0` end) and the A2e hardware completion-queue window (`0x1a00`),
+disjoint from every earlier window and the reserved pending atsmmu range
+(`0x1d80..0x1def`), checked by `tests/test_host_regs.py`. It is populated only
+when the build sets `AuroraConfig.memCtl=true` (`AURORA_MEMCTL=1`; default
+false keeps the direct L2/arbiter external port). When not built the window
+reads zero and control writes are ignored; when built the profile is a
+4-entry/4-bank open-row/refresh/aging controller with the 64-byte-line ABI.
+
+| Offset | Name | R/W | Meaning |
+|---|---|---|---|
+| `0x19b0` | `MEMCTL_CAP` | RO | bit0 compiled; `[7:4]` queue entries (4); `[11:8]` banks (4); `[15:12]` lines per bank row (4); `[19:16]` row-hit cycles (2); `[23:20]` row-miss extra cycles (4); `[27:24]` reserved (0); `[31:28]` line bytes / 16 (4 = 64 B) |
+| `0x19b4` | `MEMCTL_CTL` | RW | bit0 enable, bit1 refresh enable, bit2 aging enable (reset 7 when built); bit3 force-refresh W1P; `[5:4]` line mode (`0`=64 B only, `1`=unsupported 128 B rejected, `2/3` rejected); bit6 clear sticky fault W1P; bit7 clear counters W1P; `[31:8]` reserved reject |
+| `0x19b8` | `MEMCTL_STATUS` | RO | bit0 enabled, bit1 busy, bit2 refresh active, bit3 refresh due, bit4 sticky fault; `[11:8]` queued count; `[15:12]` per-bank open-row valid mask; `[17:16]` zero |
+| `0x19bc` | `MEMCTL_FAULTS` | RO | rejected control writes (sticky count) |
+| `0x19c0` | `MEMCTL_LAST` | RO | last rejected raw control word |
+| `0x19c4` | `MEMCTL_REQUESTS` | RO | requests accepted into the controller queue |
+| `0x19c8` | `MEMCTL_ROW_HITS` | RO | grants whose bank open row matched |
+| `0x19cc` | `MEMCTL_ROW_MISSES` | RO | grants that opened a different row |
+| `0x19d0` | `MEMCTL_BANK_CONFLICTS` | RO | same-bank competing queued requests counted at grant |
+| `0x19d4` | `MEMCTL_REFRESHES` | RO | refresh intervals started |
+| `0x19d8` | `MEMCTL_REFRESH_DEFERRED` | RO | cycles a due refresh waited behind an active transfer |
+| `0x19dc` | `MEMCTL_AGING_PICKS` | RO | grants of requests whose wait age reached the 8-cycle threshold |
+| `0x19e0` | `MEMCTL_READ_GRANTS` | RO | read (fill) grants |
+| `0x19e4` | `MEMCTL_WRITE_GRANTS` | RO | write/writeback/through grants |
+| `0x19e8` | `MEMCTL_ATOMIC_GRANTS` | RO | atomic RMW grants |
+| `0x19ec` | `MEMCTL_QUEUE_CYCLES` | RO | summed queued-request occupancy cycles |
+| `0x19f0` | `MEMCTL_MAX_QUEUE` | RO | peak queued requests (bounded <=4) |
+| `0x19f4` | `MEMCTL_ACTIVE_CYCLES` | RO | cycles a service transaction was active |
+| `0x19f8` | `MEMCTL_REFRESH_ACTIVE_CYCLES` | RO | cycles refresh was active (4 per refresh) |
+| `0x19fc` | `MEMCTL_LAST_ADDR_LO` | RO | low 32 bits of the last granted address |
+
+The controller exposes a compact line-level timing model, not a full DRAM
+protocol: one external transaction is in flight at a time, scheduled row-hit
+service is 2 cycles and row-miss service 6 cycles (measured 4/8
+acceptance-to-response cycles with the fixed queue/port overhead), refresh
+lasts 4 cycles per 64-cycle interval, and the queue/aging/refresh numbers are
+free-running diagnostics
+(cleared by `MEMCTL_CTL.bit7` or block reset, not `PERF_CTL.clear`).
+`sim/main.cpp` prints a `memctl:` summary line only on an opt-in build and
+exposes scripted host validation through `tests/run_memctl_sim.py`; measured
+cycles/counters are in [`06-verification.md`](06-verification.md) §9.
+
 ## 4. Commands
 
 Build the model (about five minutes; one CU, two warps, MMA off):
@@ -1863,10 +1910,13 @@ stall categories partition the 1,255 active cycles exactly.
   follow-up work.
 * Branch resolution is single-cycle; `branch_resolving` is structurally zero.
 * The L2 has set/way/MSHR/eviction, ECC, sector and compression counters
-  (G4.2/G4.2b) but no banking/slicing, so there are no per-slice or queue-depth
-  counters. The flush is a linear scan (up to `sets * ways` cycles plus one
-  writeback per dirty line). `lts__*` are the L2 boundary and `dram__*` the
-  external memory boundary.
+  (G4.2/G4.2b) with opt-in 1/2/4/8/16 hashed-slice and pipeline counters. The
+  opt-in `memCtl` external controller adds a separate bounded 4-entry queue /
+  4-bank open-row/refresh/aging counter window (§3.19); it has no per-bank
+  parallel bandwidth model, no 128 B line ABI and only one external
+  transaction in flight. The flush is a linear scan (up to `sets * ways` cycles
+  plus one writeback per dirty line). `lts__*` are the L2 boundary and
+  `dram__*` the external memory boundary.
 * Memory latency is the Verilator harness's fixed 4-cycle model. Absolute
   cycles are simulation numbers, not silicon projections.
 * Trace ring: 512 workgroups per CU, saturating with a sticky overflow flag.
@@ -1895,6 +1945,7 @@ stall categories partition the 1,255 active cycles exactly.
 | `hw/src/main/scala/aurora/SIMTCore.scala` | core counters, instruction mix, PC hotspot table |
 | `hw/src/main/scala/aurora/Memory.scala` | L1D v2 sector/MSHR + L1I v2 LRU/MSHR/fill counters |
 | `hw/src/main/scala/aurora/L2.scala` | shared write-back L2, flush/invalidate, L2 counters |
+| `hw/src/main/scala/aurora/MemController.scala` | opt-in bounded external memory controller (queue/open-row/refresh/aging/QoS) |
 | `hw/src/main/scala/aurora/ComputeUnit.scala` | per-CU workgroup trace ring, counter bundle |
 | `hw/src/main/scala/aurora/AuroraTop.scala` | MMIO window, CU sums, grid/kernel lifetime, master arbitration, L2 boundary flush |
 | `hw/src/main/scala/aurora/Host.scala` | register offsets |
@@ -1904,5 +1955,6 @@ stall categories partition the 1,255 active cycles exactly.
 | `tests/test_perf.py` | synthetic analyzer unit tests |
 | `tests/perf/run_perf_sim.py`, `run_perf.sh` | end-to-end vecadd + triangle test |
 | `tests/run_l2_sim.py` | L2 on/off differential + hit/miss microbenchmark |
+| `tests/memctl/run.sh`, `tests/run_memctl_sim.py` | G4.2g standalone controller bench + host MMIO/full-RTL opt-in differential |
 | `tests/programs/l2_bench.s` | 768-line (48 KiB) cold/warm L2 microbenchmark |
 | `tests/graphics/run_triangle.py` | optional `--perf-trace` for the demo |

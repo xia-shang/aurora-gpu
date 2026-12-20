@@ -1046,6 +1046,42 @@ object HostRegs {
   val L2_SCRUB_ARRAY_REPAIRS = 0x19a8 // RO array codeword repairs
   val L2_SCRUB_FAULTS = 0x19ac        // RO rejected controls + scrub failures
   val L2_SCRUB_END = 0x19b0
+
+  // G4.2g opt-in bounded external memory controller window (0x19b0..0x19ff),
+  // in the free tail between the G4.2f scrub block and the A2e HWCQ window at
+  // 0x1a00. The profile is built with AuroraConfig.memCtl / AURORA_MEMCTL=1;
+  // when it is not built this window reads zero and writes are ignored.
+  // `MEMCTL_CTL` is validated: bits [0] enable, [1] refresh enable, [2] aging
+  // enable, [3] force-refresh W1P, [5:4] line mode (only 0 = 64 B accepted;
+  // 1 = 128 B is an unsupported-mode loud rejection), [6] clear sticky fault
+  // W1P, [7] clear counters W1P; any reserved bit [31:8] is rejected loudly
+  // with sticky fault + count + last raw value. See docs/03-memory-model.md
+  // and docs/perf.md.
+  val MEMCTL_BASE = 0x19b0
+  val MEMCTL_CAP = 0x19b0             // RO capability/geometry/timing fields
+  val MEMCTL_CTL = 0x19b4             // RW validated control (see above)
+  val MEMCTL_STATUS = 0x19b8          // RO [0] en, [1] busy, [2] refresh active,
+                                      //    [3] refresh due, [4] sticky fault,
+                                      //    [11:8] queued, [15:12] open rows,
+                                      //    [17:16] unused/zero
+  val MEMCTL_FAULTS = 0x19bc          // RO rejected control writes
+  val MEMCTL_LAST = 0x19c0            // RO last rejected raw control value
+  val MEMCTL_REQUESTS = 0x19c4        // RO requests accepted into the queue
+  val MEMCTL_ROW_HITS = 0x19c8        // RO grants whose bank row was open
+  val MEMCTL_ROW_MISSES = 0x19cc      // RO grants that opened a new row
+  val MEMCTL_BANK_CONFLICTS = 0x19d0  // RO same-bank competitors at grant
+  val MEMCTL_REFRESHES = 0x19d4       // RO refresh intervals started
+  val MEMCTL_REFRESH_DEFERRED = 0x19d8 // RO cycles refresh waited behind busy
+  val MEMCTL_AGING_PICKS = 0x19dc     // RO aged-request grants
+  val MEMCTL_READ_GRANTS = 0x19e0     // RO read grants (fills)
+  val MEMCTL_WRITE_GRANTS = 0x19e4    // RO write grants (writeback/through)
+  val MEMCTL_ATOMIC_GRANTS = 0x19e8   // RO atomic RMW grants
+  val MEMCTL_QUEUE_CYCLES = 0x19ec    // RO queued-request occupancy cycles
+  val MEMCTL_MAX_QUEUE = 0x19f0       // RO peak queued requests (bounded 4)
+  val MEMCTL_ACTIVE_CYCLES = 0x19f4   // RO cycles an external txn was active
+  val MEMCTL_REFRESH_ACTIVE_CYCLES = 0x19f8 // RO cycles refresh was active
+  val MEMCTL_LAST_ADDR_LO = 0x19fc    // RO low 32 bits of last granted addr
+  val MEMCTL_END = 0x1a00
   // A2e hardware completion-queue writer/DMA window (0x1a00..0x1a7f), in the
   // free tail between A2d and the extended L2 slice window at 0x1b00. The
   // engine has its own DMA path on the MCU aperture master/device IOMMU and

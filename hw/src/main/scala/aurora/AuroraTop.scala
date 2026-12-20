@@ -177,6 +177,20 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l2En = RegInit(c.useL2.B)
   // A3b external-port scheduler reset default (host `L2_QOS_CTL` bit0).
   val l2QosEnable = RegInit(c.l2Qos.B)
+  // G4.2g opt-in bounded external memory controller controls (`MEMCTL_*`
+  // window). Reset defaults follow `AuroraConfig.memCtl`: the profile is
+  // completely bypassed when the build switch is off. Host writes are
+  // validated below (64 B line mode only, reserved bits rejected loudly).
+  val memCtlEnable = RegInit(c.memCtl.B)
+  val memCtlRefreshEnable = RegInit(c.memCtl.B)
+  val memCtlAgingEnable = RegInit(c.memCtl.B)
+  val memCtlForceRefresh = WireDefault(false.B)
+  val memCtlClearCounters = WireDefault(false.B)
+  val memCtlFault = RegInit(false.B)
+  val memCtlFaults = RegInit(0.U(32.W))
+  val memCtlLastReject = RegInit(0.U(32.W))
+  val memCtlOpt: Option[MemController] =
+    if (c.memCtl) Some(Module(new MemController(c))) else None
   // G4.2b ECC injection controls (`L2_ECC_CTL`/`L2_ECC_ADDR`). The target bit
   // is a 9-bit index into the 64-byte line, addressed by the low 32 bits of a
   // line address. `l2EccClearFault` is a one-cycle host pulse.
@@ -212,12 +226,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       l2Stub.reset := reset.asBool
       l2Stub
     }
+  // Producer-side external memory stream from the L2 (or the pre-L2 arbiter
+  // when the L2 is bypassed). It feeds the opt-in memory controller when
+  // `AuroraConfig.memCtl` is true and connects directly to `io.mem` otherwise.
+  val extMem = Wire(new AuroraMemPort(c))
   l2.foreach { m =>
     m.io.in.req.valid := arb.io.out.req.valid && l2En
     m.io.in.req.bits := arb.io.out.req.bits
     m.io.in.resp.ready := arb.io.out.resp.ready
-    m.io.mem.resp.valid := io.mem.resp.valid
-    m.io.mem.resp.bits := io.mem.resp.bits
+    m.io.mem.resp.valid := extMem.resp.valid
+    m.io.mem.resp.bits := extMem.resp.bits
     m.io.coh.valid := io.coh.valid && l2En
     m.io.coh.addr := io.coh.addr
     m.io.eccInject.valid := l2EccInjectValid && l2En
@@ -231,17 +249,29 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     m.io.scrubFaultInject := l2ScrubFaultInject
     m.io.scrubClearFault := l2ScrubClearFault
 
-    io.mem.req.valid := Mux(l2En, m.io.mem.req.valid, arb.io.out.req.valid)
-    io.mem.req.bits := Mux(l2En, m.io.mem.req.bits, arb.io.out.req.bits)
-    m.io.mem.req.ready := io.mem.req.ready
-    arb.io.out.req.ready := Mux(l2En, m.io.in.req.ready, io.mem.req.ready)
+    extMem.req.valid := Mux(l2En, m.io.mem.req.valid, arb.io.out.req.valid)
+    extMem.req.bits := Mux(l2En, m.io.mem.req.bits, arb.io.out.req.bits)
+    m.io.mem.req.ready := extMem.req.ready
+    arb.io.out.req.ready := Mux(l2En, m.io.in.req.ready, extMem.req.ready)
 
-    io.mem.resp.ready := Mux(l2En, m.io.mem.resp.ready, arb.io.out.resp.ready)
-    arb.io.out.resp.valid := Mux(l2En, m.io.in.resp.valid, io.mem.resp.valid)
-    arb.io.out.resp.bits := Mux(l2En, m.io.in.resp.bits, io.mem.resp.bits)
+    extMem.resp.ready := Mux(l2En, m.io.mem.resp.ready, arb.io.out.resp.ready)
+    arb.io.out.resp.valid := Mux(l2En, m.io.in.resp.valid, extMem.resp.valid)
+    arb.io.out.resp.bits := Mux(l2En, m.io.in.resp.bits, extMem.resp.bits)
   }
   if (!c.useL2) {
-    io.mem <> arb.io.out
+    extMem <> arb.io.out
+  }
+  memCtlOpt match {
+    case Some(mc) =>
+      extMem <> mc.io.in
+      io.mem <> mc.io.out
+      mc.io.enable := memCtlEnable
+      mc.io.refreshEnable := memCtlRefreshEnable
+      mc.io.agingEnable := memCtlAgingEnable
+      mc.io.forceRefresh := memCtlForceRefresh
+      mc.io.clearCounters := memCtlClearCounters
+    case None =>
+      io.mem <> extMem
   }
   // With the L2 bypassed the backing store is already authoritative, so a host
   // write has no cached copy to clean and the aperture completes immediately.
@@ -1965,6 +1995,28 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
           }
         }
       }
+      is(HostRegs.MEMCTL_CTL.U(16.W)) {
+        if (c.memCtl) {
+          val w = io.host.wdata
+          val lineMode = w(5, 4)
+          val valid = !w(31, 8).orR && lineMode === 0.U
+          when(valid) {
+            memCtlEnable := w(0)
+            memCtlRefreshEnable := w(1)
+            memCtlAgingEnable := w(2)
+            when(w(3)) { memCtlForceRefresh := true.B }
+            when(w(6)) { memCtlFault := false.B }
+            when(w(7)) { memCtlClearCounters := true.B }
+          }.otherwise {
+            // Reserved bits, line mode 1 (unsupported 128 B) and modes 2/3
+            // are rejected loudly: previous controls stay, sticky fault +
+            // count + raw-value evidence latch.
+            memCtlFault := true.B
+            memCtlFaults := memCtlFaults + 1.U
+            memCtlLastReject := w
+          }
+        }
+      }
       is(HostRegs.SCRATCH0.U(16.W)) { scratch(0) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 4).U(16.W)) { scratch(1) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 8).U(16.W)) { scratch(2) := io.host.wdata }
@@ -2801,6 +2853,44 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     }
   }
   val l2Rdata = WireDefault(0.U(32.W))
+  val memCtlInGlobal = c.memCtl.B &&
+    io.host.addr >= HostRegs.MEMCTL_BASE.U &&
+    io.host.addr < HostRegs.MEMCTL_END.U
+  val memCtlRdata = WireDefault(0.U(32.W))
+  memCtlOpt.foreach { mc =>
+    val st = mc.io.stats
+    when(memCtlInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0xb0.U) { memCtlRdata := MemCtlConfig.Capability.U(32.W) }
+        is(0xb4.U) {
+          memCtlRdata := Cat(0.U(29.W), memCtlAgingEnable,
+            memCtlRefreshEnable, memCtlEnable)
+        }
+        is(0xb8.U) {
+          memCtlRdata := Cat(0.U(14.W), 0.U(2.W), st.openRowMask,
+            st.queueCount.pad(4), 0.U(3.W), memCtlFault, st.refreshDue,
+            st.refreshActive, st.busy, memCtlEnable)
+        }
+        is(0xbc.U) { memCtlRdata := memCtlFaults }
+        is(0xc0.U) { memCtlRdata := memCtlLastReject }
+        is(0xc4.U) { memCtlRdata := st.requests }
+        is(0xc8.U) { memCtlRdata := st.rowHits }
+        is(0xcc.U) { memCtlRdata := st.rowMisses }
+        is(0xd0.U) { memCtlRdata := st.bankConflicts }
+        is(0xd4.U) { memCtlRdata := st.refreshes }
+        is(0xd8.U) { memCtlRdata := st.refreshDeferred }
+        is(0xdc.U) { memCtlRdata := st.agingPicks }
+        is(0xe0.U) { memCtlRdata := st.readGrants }
+        is(0xe4.U) { memCtlRdata := st.writeGrants }
+        is(0xe8.U) { memCtlRdata := st.atomicGrants }
+        is(0xec.U) { memCtlRdata := st.queueCycles }
+        is(0xf0.U) { memCtlRdata := st.maxQueue }
+        is(0xf4.U) { memCtlRdata := st.activeCycles }
+        is(0xf8.U) { memCtlRdata := st.refreshActiveCycles }
+        is(0xfc.U) { memCtlRdata := st.lastAddrLo }
+      }
+    }
+  }
   l2.foreach { m =>
     val s = m.io.stats
     when(l2InGlobal) {
@@ -2961,11 +3051,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
           Mux(l1InGlobal, l1Rdata,
             Mux(sectorInGlobal, sectorRdata,
               Mux(l1iInGlobal, l1iRdata,
-                Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
-                  l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
-                  l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
-                  l2ScrubInGlobal,
-                  l2Rdata, hostRdata))))))))
+                Mux(memCtlInGlobal, memCtlRdata,
+                  Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
+                    l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
+                    l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
+                    l2ScrubInGlobal,
+                    l2Rdata, hostRdata)))))))))
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
   // diagnostics; the ring path uses the CP status ports below.

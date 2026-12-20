@@ -652,6 +652,19 @@ scope (see the MMU limitation below).
   `AURORA_L2_QOS` builds need their own RTL/block/object dirs; `build_sim.sh`
   accepts `AURORA_RTL_DIR`/`AURORA_BLOCK_RTL_DIR`/`AURORA_OBJ_DIR`/
   `AURORA_SIM_NAME`) or pass `--force` when switching switches in place.
+  The G4.2g memory controller is likewise top-only and opt-in
+  (`AURORA_MEMCTL=1`): when off, `MemController.scala` is not instantiated
+  and the default `AuroraTop.sv`/block ABI is unchanged; an opt-in build
+  emits `MemController` inside the top elaboration output and should use its
+  own RTL/object dirs (`build/rtl-memctl-top`, `build/obj_dir_memctl`).
+  `tests/memctl/run.sh` elaborates the standalone controller module into
+  `hw/build/rtl-memctl` and needs no new block port. Measured on this
+  revision: default fresh `JOBS=2 scripts/build_sim.sh` kept ABI `L2 266 /
+  GpuMcu 233 / CP 416 / ROP 108 / CU 222` and Verilator 570.865 s (69 modules,
+  264.189 MB sources → 229.068 MB in 310 C++ files, 2,434.402 MB alloc); the
+  opt-in `AURORA_MEMCTL=1` top build reused the unchanged blocks and
+  compiled 70 modules / 264.331 MB → 229.723 MB in 314 C++ files in 564.115 s
+  (2,436.984 MB alloc), same block ABI.
   Elaborating 16 L2 slices multiplies the L2 block generation time (~26 s
   measured) and 2x state macros per slice when banked; Verilator source size
   grows from 245 MB (default 1 slice) to 304 MB (16-slice pipe/banked/QoS) and
