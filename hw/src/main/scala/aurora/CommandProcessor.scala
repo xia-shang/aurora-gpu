@@ -459,6 +459,9 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   val engineStats = Output(new CpEngineStats(c))
   /** A5b bounded COPY/FILL engine evidence (counters/evidence window). */
   val copyStats = Output(new CpCopyStats)
+  /** G4.2g.3 COPY/FILL line request cache-policy hints (0 inherit global). */
+  val copyReadPolicy = Input(UInt(3.W))
+  val copyWritePolicy = Input(UInt(3.W))
   /** A5d.2 physical graphics/compute overlap evidence (runtime opt-in). */
   val overlapStats = Output(new CpOverlapStats(c))
   /** Runtime A5d.2 opt-in: park a DRAW on the graphics engine's fixed-function
@@ -719,6 +722,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val adFaultCode = RegInit(0.U(8.W))
   copyEng.io.start := state === sCopyStart
   copyEng.io.req := copyReqReg
+  copyEng.io.readPolicy := io.copyReadPolicy
+  copyEng.io.writePolicy := io.copyWritePolicy
   copyEng.io.lineReq.ready := state === sCopyWait && adState === adIdle
   copyEng.io.lineResp.valid :=
     adState === adResp || adState === adFaultResp
@@ -1201,7 +1206,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.mem.req.bits.atomicCmp := 0.U
   io.mem.req.bits.atomicSigned := false.B
   io.mem.req.bits.sectorMask := MemSector.full(c)
-  io.mem.req.bits.cachePolicy := 0.U
+  // G4.2g.3: only COPY/FILL data-line requests carry the configured request
+  // policy hint; ring/descriptor/packet/TIMESTAMP traffic inherits global 0.
+  io.mem.req.bits.cachePolicy :=
+    Mux(adState === adMemReq, adReq.policy, 0.U)
   io.mem.resp.ready := true.B
   copyEng.io.abort := faultNow ||
     ((state =/= sCopyWait) && (state =/= sCopyStart)) ||

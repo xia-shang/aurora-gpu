@@ -1867,9 +1867,6 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
-    SKIP_RETURN_CODE 77
-    TIMEOUT 1800
-    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1c dedicated graphics/compute queue engines + kernel command interface
   # ring system test (real triangle DRAW on graphics engine, real vecadd
   # DISPATCH on compute engine, both submission orders, cross-engine
@@ -2125,6 +2122,24 @@ if(Python3_Interpreter_FOUND)
             --sim "${AURORA_ROOT}/build/obj_dir_l2x/aurora_sim_l2x"
             --expect-opt-in --skip-if-missing)
   set_tests_properties(l2x_opt_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G4.2g.3 opt-in request cache-policy hint emission from CP COPY/FILL and
+  # async DMA data lines: default-window zero and opt-in MMIO + integrated
+  # COPY/FILL differential with exact counters and reserved fault matrix.
+  add_test(NAME memhint_mmio_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_policy_hint_sim.py"
+            --sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(memhint_mmio_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 900
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME memhint_opt_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_policy_hint_sim.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_l2x/aurora_sim_l2x"
+            --expect-opt-in --skip-if-missing)
+  set_tests_properties(memhint_opt_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

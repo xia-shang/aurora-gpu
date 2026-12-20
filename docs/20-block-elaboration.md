@@ -91,7 +91,7 @@ modules and the stubs declare exactly the same bundle:
 |---|---|---|---|
 | `L2IO(c)` | `L2`, `L2BlackBox` | `L2` | `in` (flipped `AuroraMemPort`), `mem`, `perfClear`, `flushStart`, `invalidate`, `flushBusy`, `flushDone`, `coh` (flipped `HostCohPort`), `dbgCohState`, `stats` (`L2Stats`) |
 | `GpuMcuIO(c)` | `GpuMcu`, `GpuMcuBlackBox` | `GpuMcu` | `host` (flipped `HostBus`), `mem`, `iommuMem`, `iommuPtMem`, `cp` (`McuCpCtrl`), `cpStatus` (`McuCpStatus`), `cpOwner`, `irq`, `gpuLaunch`, `gpuStatus`, `dbgTrap` |
-| `CommandProcessorIO(c)` | `CommandProcessor`, `CommandProcessorBlackBox` | `CP` | `rings` (4 × `CpRingConfig`), `ringStatus`, `irq`, `busy`, `activeCtx`, `clockCount`, `scratch`, `mem`, `launch`, `wgDone`, `raster` (`RasterCtl`), `rop` (`RopCtl`), `ropPassed` |
+| `CommandProcessorIO(c)` | `CommandProcessor`, `CommandProcessorBlackBox` | `CP` | `rings` (4 × `CpRingConfig`), `ringStatus`, `irq`, `busy`, `activeCtx`, `clockCount`, `scratch`, `mem`, `launch`, `wgDone`, `raster` (`RasterCtl`), `rop` (`RopCtl`), `ropPassed`, `copyReadPolicy`/`copyWritePolicy` (G4.2g.3 3-bit COPY/FILL line hints) |
 | `ROPIO(c)` | `ROP`, `ROPBlackBox` | `ROP` | `start`, `cfg` (`RopConfig`), `busy`, `done`, `passed`, `fault`, `mem` |
 | `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `sharedMmuReq`/`sharedMmuResp` (only with `sharedMmu`), `sharedTexReq`/`sharedTexResp`/`sharedTexStats` (only with `sharedL1t`), `tmuSliceStats` (only with `tmuSlices > 1`), `clockCount`, `coalesceEn`, `rfCollectorEn`/`rfClear` (G3.2/G3.1b opt-in RF control), `scalarExportReq`/`scalarExportEnable`/`scalarClear`/`scalarPerf` (only with A3.2 `scalarExport`), `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`, including the 12 G3.2/G3.1b RF evidence counters), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
 
@@ -194,7 +194,7 @@ alloc, blocks `L2 8.192 s / GpuMcu 1.775 s / CP 2.611 s / ROP 19.471 s / CU
 GpuMcu 221 / CP 395 / ROP 108 / CU 180`; previous pre-G3.5d table was `L2 251
 / GpuMcu 215 / CP 384 / ROP 105 / CU 173`). The G6.5j continuation adds the `wideGroup` input and six `wide2*` evidence
 
-G4.2g.2 widens the memory-request bundles with the 3-bit `cachePolicy` sideband (`L2 275 / GpuMcu 240 / CP 418 / ROP 125 / CU 238` in its branch build), adds the top-only `CompressedBacking` sidecar and `L2X_*` window; the combined batch-8 default build row below records the final merged ABI.
+G4.2g.2 widens the memory-request bundles with the 3-bit `cachePolicy` sideband (`L2 275 / GpuMcu 240 / CP 418 / ROP 125 / CU 238` in its branch build), adds the top-only `CompressedBacking` sidecar and `L2X_*` window; G4.2g.3 adds two 3-bit `copyReadPolicy`/`copyWritePolicy` inputs to `CommandProcessorIO` (the top drives them from the `MEMHINT_*` window, 0 in default builds) and an opt-in source of non-zero `cachePolicy` sideband on CP/DMA COPY/FILL data lines while the generated block files and block list are unchanged; the combined batch-8 default build row below records the final merged ABI.
 `scripts/check_block_abi.py` compares the generated files without running
 Verilator:
 
@@ -226,7 +226,7 @@ Result on the measured revision:
 |---|---|---|---|---|
 | `L2` | 275 | 1 | — | match |
 | `GpuMcu` | 240 | 1 | — | match |
-| `CP` (`CommandProcessor`) | 418 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 439 | 1 | — | match |
 
 | `ROP` | 125 | 1 | — | match |
 | `CU` (`ComputeUnit`, fast) | 238 | 1 | — | match |
@@ -264,6 +264,25 @@ default fast build `L2 266 / GpuMcu 233 / CP 416 / ROP 117 / CU 236`; the
 opt-in `AURORA_TMU4=1` proxy reports `CU 255` ports (the 19-port
 `TmuSliceSchedStats` evidence bundle) with every other block port count
 unchanged.
+**G4.2g.3 request cache-policy hint ABI note.** The opt-in window is top-only
+`MEMHINT_*` (`0x28a0..0x28c3`, 9 registers) and only populated when
+`l2PolicySideband` is built; default builds read zero/ignore writes. The only
+block port change is two 3-bit inputs on `CommandProcessorIO` (`copyReadPolicy`,
+`copyWritePolicy`) driven by `AuroraTop` (and 0 when the window is not built or
+disabled); `DmaEngine` is top-only and gains the same two inputs internally.
+`CopyLineReq` (an internal bundle used inside CP/DmaEngine) adds the 3-bit
+`policy` field; the external block ABI widths for `AuroraMemPort` are
+unchanged. No new block file is added. Measured fresh builds: default
+`JOBS=2 scripts/build_sim.sh` reports ABI `L2 275 / GpuMcu 240 / CP 439 / ROP
+125 / CU 238 ports, all OK` (blocks L2 8.614 s / GpuMcu 2.484 s / CP 2.561 s /
+ROP 17.883 s / CU 237.398 s, top 10 s; Verilator 541.720 s, 73 modules,
+271.375 MB sources -> 236.715 MB in 328 C++ files); the combined opt-in
+`AURORA_L2_LINE=128 AURORA_L2_COMP_BACKING=1 AURORA_L2_SIDEBAND=1` profile
+reports the same ABI and Verilator 632.222 s (74 modules, 275.153 MB ->
+246.635 MB in 338 C++ files). Prototype/helper names are unchanged except the
+two new CP input ports; `tests/test_host_regs.py` pins the top-only `MEMHINT_*`
+window.
+
 **G4.2g.2 L2 line/compressed-backing/sideband ABI note.** The opt-in
 increment adds `AuroraMemReq.cachePolicy` (3-bit per-request policy sideband,
 all existing masters drive 0), two `L2IO` inputs (`sidebandClear`,
@@ -329,7 +348,8 @@ scripts/build_sim.sh --parallel 4
 # rtl-wide / rtl-blocks-wide / obj_dir_wide directories:
 AURORA_WIDE_SIM=1 scripts/build_sim.sh
 
-# G4.2g.2 opt-in 128 B L2 / compressed backing / per-request sideband profile:
+# G4.2g.2/G4.2g.3 opt-in 128 B L2 / compressed backing / per-request sideband
+# profile (also enables CP COPY/FILL + async DMA request hint emission):
 AURORA_L2_LINE=128 AURORA_L2_COMP_BACKING=1 AURORA_L2_SIDEBAND=1 \
   scripts/build_sim.sh
 python3 tests/run_cluster_sim.py

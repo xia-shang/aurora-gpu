@@ -376,6 +376,18 @@ static constexpr uint16_t REG_L2X_COMP_EXPANSIONS = 0x2474;
 static constexpr uint16_t REG_L2X_COMP_DRAINS = 0x2478;
 static constexpr uint16_t REG_L2X_COMP_BACKING_REQS = 0x247c;
 static constexpr uint16_t REG_L2X_END = 0x2480;
+// G4.2g.3 opt-in request cache-policy hint emission window (0x28a0..0x28c3).
+static constexpr uint16_t REG_MEMHINT_BASE = 0x28a0;
+static constexpr uint16_t REG_MEMHINT_CAP = 0x28a0;
+static constexpr uint16_t REG_MEMHINT_CTL = 0x28a4;
+static constexpr uint16_t REG_MEMHINT_STATUS = 0x28a8;
+static constexpr uint16_t REG_MEMHINT_FAULTS = 0x28ac;
+static constexpr uint16_t REG_MEMHINT_LAST = 0x28b0;
+static constexpr uint16_t REG_MEMHINT_CP_READ_REQS = 0x28b4;
+static constexpr uint16_t REG_MEMHINT_CP_WRITE_REQS = 0x28b8;
+static constexpr uint16_t REG_MEMHINT_DMA_READ_REQS = 0x28bc;
+static constexpr uint16_t REG_MEMHINT_DMA_WRITE_REQS = 0x28c0;
+static constexpr uint16_t REG_MEMHINT_END = 0x28c4;
 // A2e hardware completion-queue window (0x1a00..0x1a7f).
 static constexpr uint16_t REG_HWCQ_BASE = 0x1a00;
 static constexpr uint16_t REG_HWCQ_CTL = 0x1a00;
@@ -6172,6 +6184,22 @@ int main(int argc, char **argv) {
               host_read(REG_L2X_COMP_EXPANSIONS),
               host_read(REG_L2X_COMP_DRAINS),
               host_read(REG_L2X_COMP_BACKING_REQS));
+    }
+  }
+  // G4.2g.3 opt-in request cache-policy hint emission evidence (only present
+  // when CAP bit0 is set; default builds read zero and print nothing).
+  {
+    const uint32_t mhcap = host_read(REG_MEMHINT_CAP);
+    if (mhcap & 1u) {
+      fprintf(stderr, "memhint: cap=0x%x ctl=0x%x status=0x%x faults=%u "
+                      "last=0x%x cp_r=%u cp_w=%u dma_r=%u dma_w=%u\n",
+              mhcap, host_read(REG_MEMHINT_CTL),
+              host_read(REG_MEMHINT_STATUS),
+              host_read(REG_MEMHINT_FAULTS), host_read(REG_MEMHINT_LAST),
+              host_read(REG_MEMHINT_CP_READ_REQS),
+              host_read(REG_MEMHINT_CP_WRITE_REQS),
+              host_read(REG_MEMHINT_DMA_READ_REQS),
+              host_read(REG_MEMHINT_DMA_WRITE_REQS));
     }
   }
   // A fault is sticky in STATUS (bit1 done, bit2 fault) and the per-CU

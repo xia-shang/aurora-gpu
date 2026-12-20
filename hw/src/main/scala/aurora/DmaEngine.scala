@@ -78,6 +78,9 @@ class DmaEngine(c: AuroraConfig) extends Module {
     val clockCount = Input(UInt(64.W))
     val gpuBusyCompute = Input(Bool())
     val gpuBusyGraphics = Input(Bool())
+    /** G4.2g.3 COPY/FILL data-line cache-policy hints (0 inherit global). */
+    val copyReadPolicy = Input(UInt(3.W))
+    val copyWritePolicy = Input(UInt(3.W))
     val irq = Output(Bool())
   })
 
@@ -271,12 +274,17 @@ class DmaEngine(c: AuroraConfig) extends Module {
   io.mem.req.bits.atomicCmp := 0.U
   io.mem.req.bits.atomicSigned := false.B
   io.mem.req.bits.sectorMask := MemSector.full(c)
-  io.mem.req.bits.cachePolicy := 0.U
+  // G4.2g.3: only COPY/FILL data-line requests carry the configured request
+  // policy hint; descriptor/list/CQ control traffic inherits global 0.
+  io.mem.req.bits.cachePolicy :=
+    Mux(adState === adReq, adReqReg.policy, 0.U)
   io.mem.resp.ready := true.B
 
   // CopyEngine line port adapter (execution states only).
   copyEng.io.start := state === mEntryStart
   copyEng.io.req := copyReqReg
+  copyEng.io.readPolicy := io.copyReadPolicy
+  copyEng.io.writePolicy := io.copyWritePolicy
   copyEng.io.abort := abortNow || softResetPulse || wipePulse ||
     (state =/= mExec && state =/= mEntryStart)
   copyEng.io.lineReq.ready := state === mExec && adState === adIdle && !abortNow
