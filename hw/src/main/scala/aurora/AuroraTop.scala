@@ -130,9 +130,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   gfx.io.in(0) <> raster.io.mem
   gfx.io.in(1) <> rop.io.mem
   gfx.io.in(2) <> asm.io.mem
+  // G6.6q opt-in shared read-only L1T texture cache across all CU TMUs.
+  val sharedTexOpt =
+    if (c.sharedL1t) Some(Module(new SharedTextureCache(c, c.numCU)))
+    else None
   // G4.5: the MCU aperture adds a device-IOMMU page walker and a PASID-table
   // loader master (the aperture data itself still leaves on `mcu.io.mem`).
-  val arb = Module(new MemArbiter(c, cuMasters + 9))
+  val sharedTexArbSlot = cuMasters + 9
+  val arb = Module(new MemArbiter(c, cuMasters + 9 + (if (c.sharedL1t) 1 else 0)))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -155,6 +160,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     arb.io.in(cuMasters + 7) <> cp.io.mmuMem
   }
   arb.io.in(cuMasters + 8) <> gfx.io.mmuMem
+  sharedTexOpt.foreach { st => arb.io.in(sharedTexArbSlot) <> st.io.mem }
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
@@ -259,6 +265,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   perfClear := false.B
   val tmuInvalidate = RegInit(false.B)
   tmuInvalidate := false.B
+  val sharedL1tCtlInvalidate = RegInit(false.B)
+  sharedL1tCtlInvalidate := false.B
   val kernelSeq = RegInit(0.U(8.W))
   val perfGridStart = RegInit(0.U(64.W))
   val perfGridCycles = RegInit(0.U(32.W))
@@ -825,6 +833,39 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l2FlushStart = WireDefault(false.B)
   val l2HostFlush = WireDefault(false.B)
   val l2HostInvalidate = WireDefault(false.B)
+
+  // G6.6q shared L1T control: global invalidation on TMU_CTL / L2 invalidate /
+  // the dedicated shared control pulse, plus coherent line invalidation on
+  // host coherent-write apertures and snooped device writes (CP COPY/FILL,
+  // STG/ROP image writes) leaving the merged memory arbiter.  The shared cache
+  // is deliberately retained across workgroup launches, so those write paths
+  // are the coherence points.
+  val sharedL1tCohPrev = RegInit(false.B)
+  sharedL1tCohPrev := io.coh.valid
+  val sharedL1tHostLineInv = io.coh.valid && !sharedL1tCohPrev
+  val sharedL1tWriteSnoop = arb.io.out.req.valid &&
+    arb.io.out.req.ready && arb.io.out.req.bits.write
+  sharedTexOpt.foreach { st =>
+    st.io.invalidate := tmuInvalidate || l2HostInvalidate ||
+      sharedL1tCtlInvalidate
+    st.io.invalidateAddr :=
+      Mux(sharedL1tHostLineInv, io.coh.addr, arb.io.out.req.bits.addr)
+    st.io.invalidateAddrValid := sharedL1tHostLineInv || sharedL1tWriteSnoop
+    st.io.invalidateAddrKind :=
+      Mux(sharedL1tHostLineInv, 1.U(2.W), 2.U(2.W))
+    st.io.perfClear := perfClear
+    for (i <- 0 until c.numCU) {
+      val creq = cus(i).io.sharedTexReq.get
+      val cresp = cus(i).io.sharedTexResp.get
+      st.io.req(i).valid := creq.valid
+      st.io.req(i).bits := creq.bits
+      creq.ready := st.io.req(i).ready
+      cresp.valid := st.io.resp(i).valid
+      cresp.bits := st.io.resp(i).bits
+      st.io.resp(i).ready := cresp.ready
+      cus(i).io.sharedTexStats.get := st.io.portStats(i)
+    }
+  }
   val l2FlushDone = l2.map(_.io.flushDone).getOrElse(false.B)
 
   // MCU host windows: the original 16-register aperture at 0x02c0..0x02ff
@@ -1286,6 +1327,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.FENCE_SEQ.U(16.W)) { fenceSeq := io.host.wdata }
       is(HostRegs.COALESCE_CTL.U(16.W)) { coalesceEn := io.host.wdata(0) }
       is(HostRegs.TMU_CTL.U(16.W)) { when(io.host.wdata(0)) { tmuInvalidate := true.B } }
+      is(HostRegs.L1T_SHARED_CTL.U(16.W)) {
+        when(c.sharedL1t.B && io.host.wdata(0)) {
+          sharedL1tCtlInvalidate := true.B
+        }
+      }
       is(HostRegs.FB_BASE.U(16.W)) { fbBase := io.host.wdata }
       is(HostRegs.FB_WIDTH.U(16.W)) { fbWidth := io.host.wdata }
       is(HostRegs.FB_HEIGHT.U(16.W)) { fbHeight := io.host.wdata }
@@ -2384,6 +2430,60 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(0xe8.U) { l1iRdata := cus(0).io.perf.iLineBytes.pad(32) }
     }
   }
+  // G6.6q shared L1T evidence window (0x1e80..0x1ed7 aggregate, 0x1f40..0x1f7f
+  // per-requester counters). Disjoint from the COPY/FILL and graphics-VM
+  // windows; reads return zero when the opt-in shared cache is not built.
+  val sharedL1tInGlobal = c.sharedL1t.B &&
+    io.host.addr >= HostRegs.L1T_SHARED_BASE.U &&
+    io.host.addr < HostRegs.L1T_SHARED_END.U
+  val sharedL1tPortInGlobal = c.sharedL1t.B &&
+    io.host.addr >= HostRegs.L1T_SHARED_PORT_BASE.U &&
+    io.host.addr < HostRegs.L1T_SHARED_PORT_END.U
+  val sharedL1tRdata = WireDefault(0.U(32.W))
+  sharedTexOpt.foreach { st =>
+    val s = st.io.stats
+    when(sharedL1tInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0x80.U) {
+          sharedL1tRdata := Cat(0.U(24.W), c.numCU.U(4.W), 0.U(3.W),
+            c.sharedL1t.B)
+        }
+        is(0x84.U) { sharedL1tRdata := c.sharedL1tBytes.U(32.W) }
+        is(0x88.U) { sharedL1tRdata :=
+          (c.sharedL1tBytes / (64 * c.sharedL1tWays)).U(32.W) }
+        is(0x8c.U) { sharedL1tRdata := c.sharedL1tWays.U(32.W) }
+        is(0x90.U) { sharedL1tRdata := c.sharedL1tMshrEntries.U(32.W) }
+        is(0x94.U) { sharedL1tRdata := s.reqs }
+        is(0x98.U) { sharedL1tRdata := s.hits }
+        is(0x9c.U) { sharedL1tRdata := s.misses }
+        is(0xa0.U) { sharedL1tRdata := s.merges }
+        is(0xa4.U) { sharedL1tRdata := s.mshrFullCycles }
+        is(0xa8.U) { sharedL1tRdata := s.fills }
+        is(0xac.U) { sharedL1tRdata := s.evictions }
+        is(0xb0.U) { sharedL1tRdata := s.memReqs }
+        is(0xb4.U) { sharedL1tRdata := s.memBytes }
+        is(0xb8.U) { sharedL1tRdata := s.invalidations }
+        is(0xbc.U) { sharedL1tRdata := s.lineInvalidations }
+        is(0xc0.U) { sharedL1tRdata := s.hostInvalidations }
+        is(0xc4.U) { sharedL1tRdata := s.writeInvalidations }
+        is(0xc8.U) { sharedL1tRdata := s.invalidatedLines }
+        is(0xcc.U) { sharedL1tRdata := s.hitUnderMiss }
+        is(0xd0.U) { sharedL1tRdata := s.arbStallCycles }
+        is(0xd4.U) { sharedL1tRdata := s.respStallCycles }
+      }
+    }
+    when(sharedL1tPortInGlobal) {
+      val shown = math.min(4, c.numCU)
+      val portIdx = ((io.host.addr - HostRegs.L1T_SHARED_PORT_BASE.U) >> 4)
+      val field = (io.host.addr >> 2)(1, 0)
+      val portWord = (0 until shown).map { i =>
+        val ps = st.io.portStats(i)
+        val fields = VecInit(Seq(ps.reqs, ps.hits, ps.misses, ps.merges))
+        Mux(portIdx === i.U, fields(field), 0.U(32.W))
+      }.reduce(_ | _)
+      sharedL1tRdata := portWord
+    }
+  }
   val l2Rdata = WireDefault(0.U(32.W))
   l2.foreach { m =>
     val s = m.io.stats
@@ -2541,13 +2641,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
     Mux(perfInGlobal || perfInCu, perfRdata,
       Mux(gpuFenceInGlobal, gpuFenceRdata,
-        Mux(l1InGlobal, l1Rdata,
-          Mux(l1iInGlobal, l1iRdata,
-            Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
-              l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
-              l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
-              l2ScrubInGlobal,
-              l2Rdata, hostRdata))))))
+        Mux(sharedL1tInGlobal || sharedL1tPortInGlobal, sharedL1tRdata,
+          Mux(l1InGlobal, l1Rdata,
+            Mux(l1iInGlobal, l1iRdata,
+              Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
+                l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
+                l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
+                l2ScrubInGlobal,
+                l2Rdata, hostRdata)))))))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for

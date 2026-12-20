@@ -1275,6 +1275,22 @@ if(AURORA_WIDE_SIM)
 else()
   set(AURORA_WIDE_SIM_BIN "${AURORA_ROOT}/build/obj_dir_wide/aurora_sim")
 endif()
+# G6.6q opt-in shared-L1T texture-cache simulators (separate directories from
+# the default build; the RTL rows skip 77 when absent).
+set(AURORA_SHARED_L1T_SIM "" CACHE FILEPATH
+    "Path to the opt-in shared-L1T aurora_sim (optional)")
+if(AURORA_SHARED_L1T_SIM)
+  set(AURORA_SHARED_L1T_SIM_BIN "${AURORA_SHARED_L1T_SIM}")
+else()
+  set(AURORA_SHARED_L1T_SIM_BIN "${AURORA_ROOT}/build/obj_dir_shared_l1t/aurora_sim")
+endif()
+set(AURORA_SHARED_L1T_WIDE_SIM "" CACHE FILEPATH
+    "Path to the opt-in wide shared-L1T aurora_sim (optional)")
+if(AURORA_SHARED_L1T_WIDE_SIM)
+  set(AURORA_SHARED_L1T_WIDE_SIM_BIN "${AURORA_SHARED_L1T_WIDE_SIM}")
+else()
+  set(AURORA_SHARED_L1T_WIDE_SIM_BIN "${AURORA_ROOT}/build/obj_dir_shared_l1t_wide/aurora_sim")
+endif()
 add_test(NAME demo_vecadd_sim
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim.sh"
           "$<TARGET_FILE:aurora_vk_demo>"
@@ -2122,6 +2138,31 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/run_tex_sim.py"
             --sim "${AURORA_SIM_BIN}")
   set_tests_properties(texture_tmu_diff_sim PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+
+  # G6.6q: directed/randomized standalone shared-L1T cache bench (four tagged
+  # requester ports: sharing, merge, hit-under-miss, backpressure, LRU,
+  # invalidation/coherence, address/mip/format tags).
+  add_test(NAME texture_shared_l1t_cache_rtl
+    COMMAND "${AURORA_ROOT}/tests/tmu/run_shared.sh")
+  set_tests_properties(texture_shared_l1t_cache_rtl PROPERTIES
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
+  # G6.6q: full-RTL raw shared-L1T tests on the opt-in fast (1 CU) and wide
+  # (2 CU) builds.  Both skip 77 when their simulator is absent.
+  add_test(NAME texture_shared_l1t_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_tex_shared_sim.py"
+            --mode fast --sim "${AURORA_SHARED_L1T_SIM_BIN}")
+  set_tests_properties(texture_shared_l1t_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+  add_test(NAME texture_shared_l1t_wide_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_tex_shared_sim.py"
+            --mode wide --sim "${AURORA_SHARED_L1T_WIDE_SIM_BIN}")
+  set_tests_properties(texture_shared_l1t_wide_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
 

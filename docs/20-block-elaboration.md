@@ -73,7 +73,7 @@ modules and the stubs declare exactly the same bundle:
 | `GpuMcuIO(c)` | `GpuMcu`, `GpuMcuBlackBox` | `GpuMcu` | `host` (flipped `HostBus`), `mem`, `iommuMem`, `iommuPtMem`, `cp` (`McuCpCtrl`), `cpStatus` (`McuCpStatus`), `cpOwner`, `irq`, `gpuLaunch`, `gpuStatus`, `dbgTrap` |
 | `CommandProcessorIO(c)` | `CommandProcessor`, `CommandProcessorBlackBox` | `CP` | `rings` (4 × `CpRingConfig`), `ringStatus`, `irq`, `busy`, `activeCtx`, `clockCount`, `scratch`, `mem`, `launch`, `wgDone`, `raster` (`RasterCtl`), `rop` (`RopCtl`), `ropPassed` |
 | `ROPIO(c)` | `ROP`, `ROPBlackBox` | `ROP` | `start`, `cfg` (`RopConfig`), `busy`, `done`, `passed`, `fault`, `mem` |
-| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `clockCount`, `coalesceEn`, `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
+| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `sharedMmuReq`/`sharedMmuResp` (only with `sharedMmu`), `sharedTexReq`/`sharedTexResp`/`sharedTexStats` (only with `sharedL1t`), `clockCount`, `coalesceEn`, `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
 
 `L2Stats`, `CuPerfCounters` (with its `Vec(c.warpsPerCU, …)`), `CuDebug` and
 `CuMmuConfig` were extracted for the same reason: a nested anonymous bundle in
@@ -177,6 +177,13 @@ Result on the measured revision:
 | `ROP` | 105 | 1 | — | match |
 | `CU` (`ComputeUnit`, fast) | 173 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`) | 169 | 2 | — | pass |
+| `CU` (`sharedL1t=true`, fast / wide) | 186 / 188 | 1 / 2 | — | pass |
+
+The `sharedL1t=true` opt-in adds 13 tagged-client ports (`sharedTexReq` 4,
+`sharedTexResp` 5, `sharedTexStats` 4) to `ComputeUnitIO`; the default fast
+and wide rows above stay unchanged when `sharedL1t=false`. A full shared
+wide Verilator build/run was not completed in the bounded G6.6q slice (its
+`CU.sv` elaboration and 188-port ABI check passed).
 
 The `ROP` count includes the two G6.5h `RopConfig` inputs
 (`alphaToCoverage`/`alphaToOne`) and the A4a/A1e `memFault` translation-fault

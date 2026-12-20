@@ -548,18 +548,73 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val invalidate = Input(Bool())
     val perfClear = Input(Bool())
     val stats = Output(new TexStats)
+    /** G6.6q opt-in shared L1T client port (only present with sharedL1t). */
+    val sharedReq =
+      if (c.sharedL1t) Some(Decoupled(new SharedTexReq(c))) else None
+    val sharedResp =
+      if (c.sharedL1t) Some(Flipped(Decoupled(new SharedTexResp(c)))) else None
+    val sharedStats =
+      if (c.sharedL1t) Some(Input(new SharedTexPortStats)) else None
   })
-
-  val cache = Module(new TextureCache(c))
-  cache.io.mem <> io.mem
-  cache.io.invalidate := io.invalidate
-  cache.io.perfClear := io.perfClear
 
   val L = c.lanes
   val addrBits = c.addrBits
   val sIdle :: sDesc0 :: sDescW0 :: sDesc1 :: sDescW1 :: sDecode :: sLane :: sTapAddr :: sTapWait :: sBlend :: sResp :: Nil = Enum(11)
   val state = RegInit(sIdle)
-  cache.io.hitBypass := state === sTapAddr
+
+  // Cache plumbing wrapper: default builds instantiate the original per-CU
+  // 4 KiB cache; sharedL1t builds forward tagged line lookups to the
+  // top-level shared cache instead.
+  val cache = if (!c.sharedL1t) Some(Module(new TextureCache(c))) else None
+  val cacheReqValid = WireDefault(false.B)
+  val cacheReqAddr = WireDefault(0.U(c.addrBits.W))
+  val cacheRespReady = WireDefault(false.B)
+  val cacheReqReady = Wire(Bool())
+  val cacheHitValid = Wire(Bool())
+  val cacheHitLine = Wire(UInt(c.dataBits.W))
+  val cacheRespValid = Wire(Bool())
+  val cacheRespLine = Wire(UInt(c.dataBits.W))
+  val cacheStats = Wire(new TexCacheStats)
+  cacheStats := 0.U.asTypeOf(new TexCacheStats)
+  if (!c.sharedL1t) {
+    val cc = cache.get
+    cc.io.mem <> io.mem
+    cc.io.invalidate := io.invalidate
+    cc.io.perfClear := io.perfClear
+    cc.io.req.valid := cacheReqValid
+    cc.io.req.bits.addr := cacheReqAddr
+    cc.io.resp.ready := cacheRespReady
+    cc.io.hitBypass := state === sTapAddr
+    cacheReqReady := cc.io.req.ready
+    cacheHitValid := cc.io.hitValid
+    cacheHitLine := cc.io.hitLine
+    cacheRespValid := cc.io.resp.valid
+    cacheRespLine := cc.io.resp.bits.line
+    cacheStats := cc.io.stats
+  } else {
+    val sreq = io.sharedReq.get
+    val sresp = io.sharedResp.get
+    val tagSeq = RegInit(0.U(8.W))
+    sreq.valid := cacheReqValid
+    sreq.bits.addr := cacheReqAddr
+    sreq.bits.tag := tagSeq
+    when(sreq.fire) { tagSeq := tagSeq + 1.U }
+    sresp.ready := cacheRespReady
+    cacheReqReady := sreq.ready
+    cacheRespValid := sresp.valid
+    cacheRespLine := sresp.bits.line
+    cacheHitValid := false.B
+    cacheHitLine := 0.U
+    io.mem.req.valid := false.B
+    io.mem.req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+    io.mem.resp.ready := false.B
+    // The shared service owns hits/misses/merges; expose this port's counts
+    // so the per-CU perf window still reports texture-cache activity.
+    cacheStats.reqs := io.sharedStats.get.reqs
+    cacheStats.hits := io.sharedStats.get.hits
+    cacheStats.misses := io.sharedStats.get.misses
+    cacheStats.merges := io.sharedStats.get.merges
+  }
 
   val reqReg = Reg(new TexReq(c))
   val descAddr = Reg(UInt(addrBits.W))
@@ -1070,8 +1125,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
       when(io.req.bits.tld) { stTlds := stTlds + 1.U }
       when(io.req.bits.txl) { stTxl := stTxl + 1.U }
     }
-    when((state === sTapAddr && cache.io.hitValid) ||
-         (state === sTapWait && cache.io.resp.valid)) {
+    when((state === sTapAddr && cacheHitValid) ||
+         (state === sTapWait && cacheRespValid)) {
       stTexels := stTexels + 1.U
     }
     when(state === sResp && io.resp.valid && io.resp.ready && respFault) {
@@ -1087,17 +1142,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
   io.stats.trilinear := stTrilinear
   io.stats.faults := stFaults
   io.stats.busyCycles := stBusy
-  io.stats.cache := cache.io.stats
-
-  // ---------------------------------------------------------------------
-  // Cache request plumbing shared by descriptor and texel fetches.
-  // ---------------------------------------------------------------------
-  val cacheReqValid = WireDefault(false.B)
-  val cacheReqAddr = WireDefault(0.U(addrBits.W))
-  cache.io.req.valid := cacheReqValid
-  cache.io.req.bits.addr := cacheReqAddr
-  val cacheRespReady = WireDefault(false.B)
-  cache.io.resp.ready := cacheRespReady
+  io.stats.cache := cacheStats
 
   // ---------------------------------------------------------------------
   // Helpers
@@ -1772,7 +1817,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     Mux(texCompressed, curTapY(1, 0).pad(4), 0.U(4.W)))
   val curTexel = Cat(curTapY(1, 0), curTapX(1, 0))
 
-  val cacheWord = (cache.io.resp.bits.line >>
+  val cacheWord = (cacheRespLine >>
     (curTapAddr(5, 2) * 32.U))(31, 0)
 
   /** Raw single-channel depth value: R8 (1 byte), R16/D16 (2 bytes) or
@@ -1805,7 +1850,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
 
   // Decode the current tap's block once (shared hit/response path).
   val decodeStateHit = state === sTapAddr
-  val decodeLine = Mux(decodeStateHit, cache.io.hitLine, cache.io.resp.bits.line)
+  val decodeLine = Mux(decodeStateHit, cacheHitLine, cacheRespLine)
   val decodeBlock16 = block16(decodeLine, curTapAddr)
   val decodeBlock8 = block8(decodeLine, curTapAddr)
   val (decR, decG, decB, decA, decBad) =
@@ -1829,24 +1874,24 @@ class TextureUnit(c: AuroraConfig) extends Module {
     is(sDesc0) {
       cacheReqValid := true.B
       cacheReqAddr := descAddr(addrBits - 1, 6) << 6
-      when(cache.io.req.ready) { state := sDescW0 }
+      when(cacheReqReady) { state := sDescW0 }
     }
     is(sDescW0) {
       cacheRespReady := true.B
-      when(cache.io.resp.valid) {
-        line0 := cache.io.resp.bits.line
+      when(cacheRespValid) {
+        line0 := cacheRespLine
         state := sDesc1
       }
     }
     is(sDesc1) {
       cacheReqValid := true.B
       cacheReqAddr := (descAddr(addrBits - 1, 6) + 1.U) << 6
-      when(cache.io.req.ready) { state := sDescW1 }
+      when(cacheReqReady) { state := sDescW1 }
     }
     is(sDescW1) {
       cacheRespReady := true.B
-      when(cache.io.resp.valid) {
-        line1 := cache.io.resp.bits.line
+      when(cacheRespValid) {
+        line1 := cacheRespLine
         state := sDecode
       }
     }
@@ -2097,7 +2142,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     is(sTapAddr) {
       cacheReqValid := true.B
       cacheReqAddr := curTapAddr
-      when(cache.io.hitValid) {
+      when(cacheHitValid) {
         // The common case: a hit is returned combinationally, so a tap costs
         // one cycle instead of a request/response round trip.
         when(decBad) {
@@ -2106,24 +2151,24 @@ class TextureUnit(c: AuroraConfig) extends Module {
           respFaultLane := laneCur
           state := sResp
         }.otherwise {
-          cR(tapIdx) := tapR(cache.io.hitLine, decR)
-          cG(tapIdx) := tapG(cache.io.hitLine, decG)
-          cB(tapIdx) := tapB(cache.io.hitLine, decB)
-          cA(tapIdx) := tapA(cache.io.hitLine, decA)
+          cR(tapIdx) := tapR(cacheHitLine, decR)
+          cG(tapIdx) := tapG(cacheHitLine, decG)
+          cB(tapIdx) := tapB(cacheHitLine, decB)
+          cA(tapIdx) := tapA(cacheHitLine, decA)
           when((tapIdx +& 1.U) === tapCount) {
             state := sBlend
           }.otherwise {
             tapIdx := tapIdx + 1.U
           }
         }
-      }.elsewhen(cache.io.req.ready) {
+      }.elsewhen(cacheReqReady) {
         state := sTapWait
       }
     }
     is(sTapWait) {
       cacheRespReady := true.B
-      val rline = cache.io.resp.bits.line
-      when(cache.io.resp.valid) {
+      val rline = cacheRespLine
+      when(cacheRespValid) {
         when(decBad) {
           respFault := true.B
           respFaultCode := 1.U

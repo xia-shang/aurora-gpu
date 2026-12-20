@@ -61,12 +61,13 @@ Merged on master:
   CP-VM translation, firmware packet-producer jobs and `COPY_*` evidence;
   opt-in shared GPU MMU/TLB/PWC hierarchy; L1D/L1I v2 32 KiB 2-way caches +
   MSHRs; L2 1/2/4/8/16 hashed slices, banked storage, pipelined fabric, QoS,
-  ECC scrub-on-read + bounded global cache-policy hints; UMA/DRAM SoC path;
-  opt-in 2-CU wide cluster and queued gem5 timing v3 (calibration predates
-  newest features).
+  ECC scrub-on-read + bounded global cache-policy hints; opt-in shared L1T
+  read-only texture cache across CU TMUs (`AURORA_SHARED_L1T=1`); UMA/DRAM
+  SoC path; opt-in 2-CU wide cluster and queued gem5 timing v3 (calibration
+  predates newest features).
 
 Still open: real CTS/dEQP subset, true per-SIMD32 datapaths/scalar SGPR/RF
-banking/export/wave64, 4 TMUs/SM and shared L0/L1T cache, true
+banking/export/wave64, 4 TMUs/SM and a shared L0/instruction cache, true
 graphics/compute overlap on separate physical pipelines, async multi-queue
 DMA/copy and scanout translation, RF/shared-memory save/restore and
 mid-WG/mid-DRAW preemption, ATS/two-stage/remote shootdown and MCU IOMMU
@@ -232,7 +233,8 @@ Safe parallel bundles:
   through rasterization, early-Z/Hi-Z, fragment shading, bounded texture
   sampling and ROP/MSAA resolve; the Vulkan ICD exercises it headlessly with
   pixel/reference differentials. Remaining product gaps are concentrated in
-  throughput/scale-out (SIMD datapaths, RF/export, 4 TMUs/SM, L0/L1T, ROP
+  throughput/scale-out (SIMD datapaths, RF/export, 4 TMUs/SM, L0 and shared
+  instruction cache, ROP
   rate), hardware geometry/tessellation, anisotropy beyond the bounded
   rotated-ellipse/3D contract (no GLSL `sampler3DShadow`; SPIR-V/raw/TMU
   covered),
@@ -254,7 +256,8 @@ Safe parallel bundles:
   datapath; the opt-in wide build is a 2-CU cluster x 4 wave32 streams. Target
   scale (4 CUs × 4 schedulers × 16 warps, per-SIMD32 datapaths, scalar/SGPR
   split, RF banking/export, 4 TMUs/SM, wave64 compute-only) remains future
-  work. Memory/front-end foundations landed incrementally: L1D/L1I v2,
+  work (the read-only shared L1T texture cache across CU TMUs landed opt-in in
+  G6.6q; shared L0/instruction caches remain open). Memory/front-end foundations landed incrementally: L1D/L1I v2,
   L2 1/2/4/8/16 hashed slices with pipelined/banked/QoS opt-ins, ECC
   scrub-on-read and bounded global cache-policy hints, shared GPU
   MMU/TLB/PWC opt-in, multi-ring CP/contexts, firmware scheduler/time-slice/
@@ -296,7 +299,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M4 | Stencil + D24S8/D32S8 and stencil ops | D24S8/D32S8 stencil ops, write masks, fast clear, per-sample MSAA stencil and stencil-aware early-Z landed; mutating-stencil early-Z shadow state and full CTS subset remain open | ROP v2 format/stencil TB, `msaa_stencil_rtl`, `earlyz_stencil_rtl`; CTS subset |
 | M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | ROP v2 RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 formats, nine blend modes, write masks, fast clear, D24/D32 depth/stencil and 1-4 MRT landed; one fragment/iteration throughput, blend factor/op pairs outside the nine modes and full CTS subset open | ROP v2 TB/random model, `rop_v2_rtl`/`mrt_rtl`, format × blend matrix vs reference |
 | M6 | 4× MSAA on RTL + resolve; 8× important | 4×/8× RTL fixed-pattern MSAA, exact resolve, per-sample D24S8/D32S8 stencil, fast clear, non-RGBA8 colour/depth-stencil resolve breadth, per-sample/fractional/centroid shading, alpha-to-coverage ordered target-0 threshold masks and alpha-to-one format-max alpha landed; per-sample early-Z/Hi-Z, MSAA derivatives and averaged-centroid subsets open | `msaa_rtl`, `msaa_stencil_rtl`, `msaa_breadth_rtl`, `sample_shading_rtl`, `centroid_fractional_rtl` byte-exact differentials; negative matrix |
-| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes with bounded U/V/W anisotropy, seamless cross-face cube filtering, bounded rotated elliptical anisotropy, compare+anisotropy and implicit-LOD cube shadow compare landed; 1 TMU/CU, anisotropy beyond the bounded 1/2/4/8-tap ellipse/3D budget, GLSL 3D-shadow surface, ASTC HDR/other block sizes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
+| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes with bounded U/V/W anisotropy, seamless cross-face cube filtering, bounded rotated elliptical anisotropy, compare+anisotropy and implicit-LOD cube shadow compare, and opt-in G6.6q shared read-only L1T cache across CU TMUs landed; 1 TMU/CU, 4 TMUs/SM, anisotropy beyond the bounded 1/2/4/8-tap ellipse/3D budget, GLSL 3D-shadow surface, ASTC HDR/other block sizes, compressed volumes and MMU-translated texture addresses open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
 | M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), non-RGBA8 colour/depth-stencil resolve breadth landed; one subpass; dynamic render-pass resolve/stencil/combined depth-stencil attachments, input attachments and full CTS subset open | `vkCmdBeginRendering`/MRT/subpass tests, `dynamic_rendering_mrt_rtl`; negative matrix |
 | M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | Bounded storage-buffer descriptor arrays with dynamic push-constant indexing and host validation landed; broad update-after-bind/dynamic-offset/partially-bound/image-array coverage and CTS subset remain open | `llm_extensions`, `sim_backend_unit`, descriptor-indexing shader; negative matrix |
 | M10 | Buffer device address | Host-side BDA validation and `buffer_reference` execution on RefBackend landed; compile/advertisement is bounded and RTL narrow-address BDA is loudly rejected | BDA positive/negative tests, CTS BDA subset |

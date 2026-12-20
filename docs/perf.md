@@ -1164,6 +1164,31 @@ path defines the sticky-fault/loud-report behavior. See
 [docs/03-memory-model.md](03-memory-model.md) §3 and the G4.2f evidence row in
 [docs/06-verification.md](06-verification.md).
 
+### 3.18 G6.6q opt-in shared L1T texture-cache window (`0x1e80..0x1ed7`, `0x1f40..0x1f7f`)
+
+These two windows are present when the build has
+`AuroraConfig.sharedL1t` (`AURORA_SHARED_L1T=1`); reads return zero otherwise.
+They occupy the free gap between the COPY/FILL window (`0x1e74`) and graphics
+VM (`0x1f00`), and the free tail after graphics VM (`0x1f38`) and below the
+assembler window (`0x2000`), checked disjoint by `tests/test_host_regs.py`.
+The aggregate block `0x1e80..0x1ed7` exposes `L1T_SHARED_CTL` (`0x1e80`: W1P
+bit0 global invalidate; RO bit0 enabled, bits `[7:4]` requester count),
+`L1T_SHARED_CAPACITY` (bytes), `L1T_SHARED_SETS`, `L1T_SHARED_WAYS`,
+`L1T_SHARED_MSHRS`, `L1T_SHARED_REQS`, `L1T_SHARED_HITS`,
+`L1T_SHARED_MISSES`, `L1T_SHARED_MERGES`, `L1T_SHARED_MSHR_FULL` (stalled
+cycles), `L1T_SHARED_FILLS`, `L1T_SHARED_EVICTIONS`, `L1T_SHARED_MEM_REQS`,
+`L1T_SHARED_MEM_BYTES`, `L1T_SHARED_INVALIDATIONS` (global invalidate
+events), `L1T_SHARED_LINE_INVALIDATIONS` (host/device line events),
+`L1T_SHARED_HOST_INVALIDATIONS`, `L1T_SHARED_WRITE_INVALIDATIONS`,
+`L1T_SHARED_INVALIDATED_LINES`, `L1T_SHARED_HIT_UNDER_MISS`,
+`L1T_SHARED_ARB_STALL_CYCLES` (blocked behind fill delivery/invalidate) and
+`L1T_SHARED_RESP_STALL_CYCLES` (requester response-FIFO backpressure). The
+per-requester block `0x1f40..0x1f7f` holds four words (`reqs`, `hits`,
+`misses`, `merges`) per requester port 0..3 at stride `0x10`; unused ports
+read zero. `PERF_CTL.clear` clears the counters (geometry constants remain).
+The per-CU `PERF_CU_TMU_*` rows still report that CU port's request/hit/miss
+counts in shared mode.
+
 ## 4. Commands
 
 Build the model (about five minutes; one CU, two warps, MMA off):

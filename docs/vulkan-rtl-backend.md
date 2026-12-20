@@ -1313,9 +1313,10 @@ seamless cross-face cube filtering), compressed/anisotropic 3D volumes and
 `sampler3DShadow` type; the shared TMU/emulator/RefBackend/compiler implement
 and test the SPIR-V `OpImageSampleDref*` path, raw AISA and TMU contract, so
 only the GLSL spelling is absent), ASTC HDR endpoint modes, 3/4 partitions, ASTC 3D
-and footprints other than 4x4/6x6/8x8, four TMUs/SM, a shared L1T,
-MMU-translated texture addresses, MSAA fragment derivatives, and sRGB
-render-target encode.  Vulkan
+and footprints other than 4x4/6x6/8x8, four TMUs/SM, a shared instruction
+L0/L1 cache, MMU-translated texture addresses, MSAA fragment derivatives, and
+sRGB render-target encode.  The read-only shared L1T texture-cache service is
+available opt-in in G6.6q (`AURORA_SHARED_L1T=1`) across CU TMUs.  Vulkan
 exposes RGBA8 UINT/SINT only (nearest-only, one mip, TEX/TLD; no filtering or
 LOD sampling); R8/RG8 integer formats and integer render targets/storage
 images are rejected loudly, and BC1..BC5 plus the bounded ASTC subset above
@@ -1345,8 +1346,32 @@ dispatches and four 16x16 draws (raster 5,021 / ROP 8,088 cycles, FS 21,481 /
 (`addr[10:6]` index, `addr[39:11]` tag), 4x16-byte sector-valid bits, LRU,
 read-only.  A miss issues exactly one 64-byte line read to L2; two MSHR entries
 merge same-line misses, and a third distinct miss stalls (`req.ready` low) and
-increments `mshrFull`.  The cache is invalidated on every launch and by a
-`TMU_CTL` write (W1P bit 0, host `0x01d8`).
+increments `mshrFull`.  The default cache is invalidated on every launch and
+by a `TMU_CTL` write (W1P bit 0, host `0x01d8`).
+
+**G6.6q opt-in shared L1T cache.**  With `AuroraConfig.sharedL1t`
+(`AURORA_SHARED_L1T=1`, separate RTL/object directories) each CU TMU sends
+tagged 64-byte line requests to one top-level `SharedTextureCache`
+(`SharedTextureCache.scala`) shared by all CU TMUs instead of a private cache.
+The bounded default geometry is 16 KiB, 2-way, 128 sets (64-byte lines), exact
+per-set LRU and 4 MSHRs; `AURORA_SHARED_L1T_BYTES`, `AURORA_SHARED_L1T_WAYS`
+(1/2/4) and `AURORA_SHARED_L1T_MSHRS` (2..8) select other bounded shapes.
+Round-robin arbitration accepts tagged requests from up to 16 requester ports
+(integrated for all CUs: 1 in the fast model, 2 in the wide model); hits,
+same-line MSHR merges and hit-under-miss are shared across ports, and each
+port has an 8-entry response FIFO with backpressure instead of request drops.
+Responses echo the transaction tag and source port (`src`). Exact matching
+covers the full physical line tag, so high address bits, mip/layer offsets and
+same-address format reinterpretation never alias. The shared cache is
+retained across workgroup launches and is invalidated coherently: `TMU_CTL`,
+`L2_CTL` invalidate or `L1T_SHARED_CTL` bit0 drops all lines/MSHRs; host
+coherent-write apertures drop the matching line; and device writes snooped on
+the merged arbiter output (COPY/FILL, STG, ROP) drop the matching line. A
+matching in-flight fill is poisoned so stale data is never installed. Evidence
+is exposed in the disjoint `L1T_SHARED_*` host windows (`0x1e80..0x1ed7`,
+`0x1f40..0x1f7f`; docs/perf.md §3.18). The default per-CU 4 KiB cache and
+every checked-in cycle contract are unchanged; 4 TMUs/SM, a shared
+L0/instruction cache and MMU-translated texture addresses remain open.
 
 **Counters.**  Per-CU `PERF_CU_TMU_REQS/HITS/MISSES/TEXELS`
 (`0x00f0..0x00fc`); the global `PERF_TEX_INSTS` counts executed TEX-class
@@ -1359,7 +1384,9 @@ pre-filter or fall back to the RefBackend: on `AURORA_VK_BACKEND=sim` the
 fragment shader's `TEX`/`TLD` executes in the TMU.
 
 **Evidence.**  `tests/tmu/run.sh` builds `TmuGen`'s `TextureUnit`/`TextureCache`
-and runs the fixed-point sampling and cache benches; on the current revision
+plus the standalone `SharedTextureCache` bench and runs the fixed-point
+sampling, per-CU cache and shared-L1T directed/randomized benches; on the
+current revision
 the sampling bench finishes in 441 cycles with 61 texel fetches (57 cache hits,
 26 misses) and the cache bench in 91 cycles (12 requests, 1 merge, 4
 MSHR-full cycles, 2 evictions).  `tests/run_tex_sim.py` runs

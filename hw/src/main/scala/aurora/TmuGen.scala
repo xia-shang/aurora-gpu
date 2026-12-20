@@ -16,4 +16,13 @@ object TmuGen extends App {
     s"(lanes=${c.lanes}, addrBits=${c.addrBits}, dataBits=${c.dataBits})")
   ChiselStage.emitSystemVerilogFile(new TextureUnit(c), Array("--target-dir", out))
   ChiselStage.emitSystemVerilogFile(new TextureCache(c), Array("--target-dir", out))
+  // Standalone shared L1T cache for the directed/randomized multi-requester
+  // bench (four tagged requester ports, bounded 16 KiB 2-way / 4 MSHR).
+  val cs = SimConfig().copy(sharedL1t = true, sharedL1tBytes = 16 * 1024,
+    sharedL1tWays = 2, sharedL1tMshrEntries = 4)
+  println(s"[aurora] elaborating SharedTextureCache (4 requester ports) -> $out " +
+    s"(bytes=${cs.sharedL1tBytes}, ways=${cs.sharedL1tWays}, " +
+    s"mshrs=${cs.sharedL1tMshrEntries})")
+  ChiselStage.emitSystemVerilogFile(new SharedTextureCache(cs, 4),
+    Array("--target-dir", out))
 }

@@ -18,6 +18,10 @@
 # build/rtl-wide, build/rtl-blocks-wide and build/obj_dir_wide/aurora_sim.
 # The default fast build stays 1 CU x 2 warps in build/rtl, build/rtl-blocks
 # and build/obj_dir/aurora_sim.
+# AURORA_SHARED_L1T=1 builds the opt-in G6.6q shared read-only L1T texture
+# cache into build/rtl-shared-l1t, build/rtl-blocks-shared-l1t and
+# build/obj_dir_shared_l1t/aurora_sim (combine with AURORA_WIDE_SIM=1 for the
+# 2-CU wide shared profile in *-wide/*_wide directories; default unchanged).
 #
 #   scripts/build_sim.sh                    # incremental block flow
 #   SKIP_RTL=1 scripts/build_sim.sh         # reuse existing SV
@@ -87,9 +91,14 @@ done
 # build byte-for-byte what every other test expects (build/obj_dir/aurora_sim).
 WIDE_SIM=0
 SHARED_MMU=0
+SHARED_L1T=0
 case "${AURORA_SHARED_MMU:-0}" in
   1|true|TRUE|yes|YES) SHARED_MMU=1; export AURORA_SHARED_MMU=1 ;;
   *) SHARED_MMU=0 ;;
+esac
+case "${AURORA_SHARED_L1T:-0}" in
+  1|true|TRUE|yes|YES) SHARED_L1T=1; export AURORA_SHARED_L1T=1 ;;
+  *) SHARED_L1T=0 ;;
 esac
 case "${AURORA_WIDE_SIM:-0}" in
   1|true|TRUE|yes|YES) WIDE_SIM=1; export AURORA_WIDE_SIM=1 ;;
@@ -108,7 +117,29 @@ if [[ "$SHARED_MMU" == 1 && "$WIDE_SIM" == 1 ]]; then
   echo "build_sim.sh: AURORA_SHARED_MMU and AURORA_WIDE_SIM are separate opt-in builds; set only one" >&2
   exit 2
 fi
-if [[ "$SHARED_MMU" == 1 ]]; then
+if [[ "$SHARED_L1T" == 1 && "$SHARED_MMU" == 1 ]]; then
+  echo "build_sim.sh: AURORA_SHARED_L1T and AURORA_SHARED_MMU are separate opt-in builds; set only one" >&2
+  exit 2
+fi
+if [[ "$SHARED_L1T" == 1 ]]; then
+  # Opt-in shared L1T texture cache profile, with or without the 2-CU wide
+  # model, in its own RTL/block/object directories so the default build and
+  # its cycle contracts are untouched.
+  if [[ "$WIDE_SIM" == 1 ]]; then
+    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-l1t-wide}"
+    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_l1t_wide}"
+    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-l1t-wide}"
+    JOBS="${JOBS:-1}"
+  else
+    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-l1t}"
+    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_l1t}"
+    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-l1t}"
+    JOBS="${JOBS:-2}"
+  fi
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+elif [[ "$SHARED_MMU" == 1 ]]; then
   RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared}"
   OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared}"
   SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
@@ -204,7 +235,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2

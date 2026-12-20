@@ -336,9 +336,11 @@ object HostRegs {
   val MMU_FAULT_ADDR_LO = 0x01f4 // RO faulting virtual address, low 32 bits
   val MMU_FAULT_ADDR_HI = 0x01f8 // RO faulting virtual address, high 32 bits
   val MMU_FLUSH_ASID = 0x01fc   // W: flush the non-global TLB/PWC entries of wdata[8:0]
-  // G6.6b texture-unit control. The cache is also invalidated on every launch;
-  // this W1P bit lets the host drop cached texels between launches.
-  val TMU_CTL = 0x01d8          // W1P bit0: invalidate the per-CU texture caches
+  // G6.6b texture-unit control. Per-CU caches are invalidated on every launch;
+  // the shared opt-in L1T retains lines across launches and relies on
+  // coherent host/device-write invalidation, with this W1P bit as the global
+  // drop-everything control.
+  val TMU_CTL = 0x01d8          // W1P bit0: invalidate texture caches
 
   // G6.1 primitive assembler window (0x2000..0x2050). This is deliberately
   // outside every existing block window: the 16-bit host bus has no other
@@ -636,6 +638,45 @@ object HostRegs {
                                         //    [23:16] fault code, [31:24] zero
   val COPY_LIST_LAST_BYTES = 0x1e70     // RO last list bytes completed
   val COPY_END = 0x1e74
+
+  // G6.6q opt-in shared L1T texture cache window (0x1e80..0x1ed7 aggregate
+  // evidence + 0x1f40..0x1f7f per-requester counters), in the free tail after
+  // the COPY/FILL window and before the graphics-VM window at 0x1f00.  The
+  // aggregate block mirrors the shared cache counters; `L1T_SHARED_CTL` is
+  // W1P bit0 global invalidate and reads back [0] enabled + [7:4] requesters.
+  // Per-requester slots are four words (reqs/hits/misses/merges) at
+  // `L1T_SHARED_PORT_BASE + port * L1T_SHARED_PORT_STRIDE` for ports 0..3.
+  val L1T_SHARED_BASE = 0x1e80
+  val L1T_SHARED_CTL = 0x1e80
+  val L1T_SHARED_CAPACITY = 0x1e84
+  val L1T_SHARED_SETS = 0x1e88
+  val L1T_SHARED_WAYS = 0x1e8c
+  val L1T_SHARED_MSHRS = 0x1e90
+  val L1T_SHARED_REQS = 0x1e94
+  val L1T_SHARED_HITS = 0x1e98
+  val L1T_SHARED_MISSES = 0x1e9c
+  val L1T_SHARED_MERGES = 0x1ea0
+  val L1T_SHARED_MSHR_FULL = 0x1ea4
+  val L1T_SHARED_FILLS = 0x1ea8
+  val L1T_SHARED_EVICTIONS = 0x1eac
+  val L1T_SHARED_MEM_REQS = 0x1eb0
+  val L1T_SHARED_MEM_BYTES = 0x1eb4
+  val L1T_SHARED_INVALIDATIONS = 0x1eb8
+  val L1T_SHARED_LINE_INVALIDATIONS = 0x1ebc
+  val L1T_SHARED_HOST_INVALIDATIONS = 0x1ec0
+  val L1T_SHARED_WRITE_INVALIDATIONS = 0x1ec4
+  val L1T_SHARED_INVALIDATED_LINES = 0x1ec8
+  val L1T_SHARED_HIT_UNDER_MISS = 0x1ecc
+  val L1T_SHARED_ARB_STALL_CYCLES = 0x1ed0
+  val L1T_SHARED_RESP_STALL_CYCLES = 0x1ed4
+  val L1T_SHARED_END = 0x1ed8
+  val L1T_SHARED_PORT_BASE = 0x1f40
+  val L1T_SHARED_PORT_STRIDE = 0x10
+  val L1T_SHARED_PORT_REQS = 0x1f40
+  val L1T_SHARED_PORT_HITS = 0x1f44
+  val L1T_SHARED_PORT_MISSES = 0x1f48
+  val L1T_SHARED_PORT_MERGES = 0x1f4c
+  val L1T_SHARED_PORT_END = 0x1f80
 
   // Graphics virtual-memory translation evidence (0x1f00..0x1f37), in the
   // free tail after the COPY/FILL window and before the assembler window at

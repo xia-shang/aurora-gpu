@@ -50,6 +50,7 @@ object GenBlocks extends App {
     s"l2Ways=${config.l2Ways} l2Mshr=${config.l2MshrEntries} " +
     s"l2Slices=${config.l2Slices} " +
     s"useMMA=${config.useMMA} useMmu=${config.useMmu} " +
+    s"sharedL1t=${config.sharedL1t} " +
     s"addrBits=${config.addrBits} dataBits=${config.dataBits} " +
     s"cpContexts=${config.cpContexts}")
 
