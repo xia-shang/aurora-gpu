@@ -55,6 +55,9 @@ struct RingCfg {
   uint64_t ptSatp = 0;
   uint32_t ptVmid = 0;
   uint32_t engine = 0;
+  bool ckptEnable = false;
+  uint64_t ckptSpillBase = 0;
+  uint32_t ckptSpillSize = 0;
 };
 
 static VCommandProcessor *dut;
@@ -92,6 +95,23 @@ static bool ropStartSeen = false;
 static int ropTimer = -1;
 static bool ropDonePulse = false;
 static uint32_t rasterFrags = 0;
+
+// A2f fake CU checkpoint responder (CP-level handshake test).
+static bool ckptAutoAccept = true;
+static int ckptLatency = 3;
+static int ckptTimer = -1;
+static bool ckptDonePulse = false;
+static bool ckptAcceptPulse = true;
+static uint32_t ckptFaultPulse = 0;
+static bool ckptReqActive = false;
+static bool ckptReqPrev = false;
+static uint64_t ckptReqs = 0;
+static uint64_t ckptDoneSeen = 0;
+static uint64_t lastCkptBase = 0;
+static uint64_t lastCkptSize = 0;
+static uint32_t lastCkptCtx = 0;
+static bool lastLaunchCkptRestore = false;
+static uint64_t ckptRestoreLaunches = 0;
 
 static void check(bool cond, const std::string &what) {
   if (!cond) {
@@ -185,6 +205,9 @@ static void driveInputs() {
   dut->io_rings_0_ptSatp = cfg[0].ptSatp;
   dut->io_rings_0_ptVmid = cfg[0].ptVmid;
   dut->io_rings_0_engine = cfg[0].engine;
+  dut->io_rings_0_ckptEnable = cfg[0].ckptEnable ? 1 : 0;
+  dut->io_rings_0_ckptSpillBase = cfg[0].ckptSpillBase;
+  dut->io_rings_0_ckptSpillSize = cfg[0].ckptSpillSize;
 
   dut->io_rings_1_enable = cfg[1].enable;
   dut->io_rings_1_base = cfg[1].base;
@@ -202,6 +225,9 @@ static void driveInputs() {
   dut->io_rings_1_ptSatp = cfg[1].ptSatp;
   dut->io_rings_1_ptVmid = cfg[1].ptVmid;
   dut->io_rings_1_engine = cfg[1].engine;
+  dut->io_rings_1_ckptEnable = cfg[1].ckptEnable ? 1 : 0;
+  dut->io_rings_1_ckptSpillBase = cfg[1].ckptSpillBase;
+  dut->io_rings_1_ckptSpillSize = cfg[1].ckptSpillSize;
 
   dut->io_rings_2_enable = cfg[2].enable;
   dut->io_rings_2_base = cfg[2].base;
@@ -219,6 +245,9 @@ static void driveInputs() {
   dut->io_rings_2_ptSatp = cfg[2].ptSatp;
   dut->io_rings_2_ptVmid = cfg[2].ptVmid;
   dut->io_rings_2_engine = cfg[2].engine;
+  dut->io_rings_2_ckptEnable = cfg[2].ckptEnable ? 1 : 0;
+  dut->io_rings_2_ckptSpillBase = cfg[2].ckptSpillBase;
+  dut->io_rings_2_ckptSpillSize = cfg[2].ckptSpillSize;
 
   dut->io_rings_3_enable = cfg[3].enable;
   dut->io_rings_3_base = cfg[3].base;
@@ -236,8 +265,15 @@ static void driveInputs() {
   dut->io_rings_3_ptSatp = cfg[3].ptSatp;
   dut->io_rings_3_ptVmid = cfg[3].ptVmid;
   dut->io_rings_3_engine = cfg[3].engine;
+  dut->io_rings_3_ckptEnable = cfg[3].ckptEnable ? 1 : 0;
+  dut->io_rings_3_ckptSpillBase = cfg[3].ckptSpillBase;
+  dut->io_rings_3_ckptSpillSize = cfg[3].ckptSpillSize;
 
   dut->io_clockCount = cycles;
+  dut->io_ckptBusy = (ckptTimer >= 0) ? 1 : 0;
+  dut->io_ckptDone = ckptDonePulse ? 1 : 0;
+  dut->io_ckptAccept = ckptAcceptPulse ? 1 : 0;
+  dut->io_ckptFaultCode = ckptFaultPulse;
 
   dut->io_mem_req_ready = memBusy ? 0 : 1;
   dut->io_mem_resp_valid = memRespValid ? 1 : 0;
@@ -326,6 +362,14 @@ static void resetBackend() {
   ropTimer = -1;
   ropDonePulse = false;
   rasterFrags = 0;
+  ckptAutoAccept = true;
+  ckptLatency = 3;
+  ckptTimer = -1;
+  ckptDonePulse = false;
+  ckptAcceptPulse = true;
+  ckptFaultPulse = 0;
+  ckptReqActive = false;
+  ckptReqPrev = false;
 }
 
 static void step() {
@@ -342,6 +386,11 @@ static void step() {
   // its cursor on the same edge, so sampling afterwards would name the next WG.
   const uint32_t launchWgNow = dut->io_launch_bits_wgId;
   const uint32_t launchCtxNow = dut->io_activeCtx;
+  const bool launchCkptNow = dut->io_launch_bits_checkpointRestore;
+  const bool ckptReqNow = dut->io_ckptReq;
+  const uint64_t ckptBaseNow = dut->io_ckptSpillBase;
+  const uint32_t ckptSizeNow = dut->io_ckptSpillSize;
+  const uint32_t ckptCtxNow = dut->io_ckptCtx;
   const bool wgDoneFire = dut->io_wgDone_valid && dut->io_wgDone_ready;
   const bool rasterStart = dut->io_raster_start && !dut->io_raster_busy;
   const bool ropStart = dut->io_rop_start && !dut->io_rop_busy;
@@ -367,7 +416,40 @@ static void step() {
     launchWg = launchWgNow;
     launchCtx = launchCtxNow;
     launches++;
+    lastLaunchCkptRestore = launchCkptNow;
+    if (launchCkptNow) ckptRestoreLaunches++;
   }
+  // A2f fake checkpoint responder: one bounded quiesce+spill latency, then a
+  // one-cycle done pulse with accept/fault evidence.
+  if (ckptReqNow && !ckptReqActive && !ckptDonePulse) {
+    ckptReqActive = true;
+    ckptReqs++;
+    lastCkptBase = ckptBaseNow;
+    lastCkptSize = ckptSizeNow;
+    lastCkptCtx = ckptCtxNow;
+    ckptTimer = ckptLatency;
+  }
+  if (!ckptReqNow) {
+    ckptReqActive = false;
+    ckptDonePulse = false;
+  } else if (ckptTimer >= 0) {
+    if (--ckptTimer <= 0) {
+      ckptDonePulse = true;
+      ckptAcceptPulse = ckptAutoAccept;
+      ckptFaultPulse = ckptAutoAccept ? 0 : 1;
+      ckptDoneSeen++;
+      ckptTimer = -1;
+      if (ckptAutoAccept) {
+        // The quiesced CU suspends the in-flight workgroup until restore.
+        launchActive = false;
+        launchTimer = 0;
+        pendingDone = false;
+      }
+    }
+  } else if (ckptDonePulse) {
+    // Keep the pulse for one clock; CP observes it and drops request next.
+  }
+  ckptReqPrev = ckptReqNow;
   if (launchActive && !holdWg) {
     if (--launchTimer <= 0) {
       writeWgOutput(launchCtx, launchWg);
@@ -514,6 +596,9 @@ static void configureRing(int c, uint32_t base, uint32_t tail, uint64_t fence,
   cfg[c].preempt = false;
   cfg[c].watchdog = 0;
   cfg[c].enable = false;
+  cfg[c].ckptEnable = false;
+  cfg[c].ckptSpillBase = 0;
+  cfg[c].ckptSpillSize = 0;
 }
 
 template <typename F>
@@ -714,6 +799,95 @@ int main(int argc, char **argv) {
   check(runUntil(drawDone, 200000, "DRAW ring drains after resume"),
         "DRAW ring completed after the request was released");
   check(fenceAck(0) == 0xD1, "DRAW reached its fence");
+
+  // -------------------------------------- A2f mid-workgroup checkpoint path
+  // The opt-in profile requests a CU spill while a DISPATCH is in-flight.
+  // The fake CU accepts, CP saves the in-flight WG index with the mid-WG bit,
+  // and resume re-launches that same WG with checkpointRestore set.
+  cfg[0].enable = false;
+  cfg[1].enable = false;
+  pulseReset(0);
+  pulseReset(1);
+  clearOutputs();
+  resetBackend();
+  wgLatency = 200;
+  configureRing(0, RA, 0x20, 0xA1, 3);
+  cfg[0].ckptEnable = true;
+  cfg[0].ckptSpillBase = 0x6000;
+  cfg[0].ckptSpillSize = 0x1000;
+  cfg[0].enable = true;
+  auto midStarted = [&]() { return progress(0) >= 1 && launchActive; };
+  check(runUntil(midStarted, 50000, "mid-WG A starts"), "mid-WG A in flight");
+  const uint64_t reqsBefore = ckptReqs;
+  const uint64_t restoreBefore = ckptRestoreLaunches;
+  cfg[0].preempt = true;
+  auto midPaused = [&]() { return (preStatus(0) & 0x11u) == 0x11u; };
+  check(runUntil(midPaused, 50000, "mid-WG A pauses on checkpoint"),
+        "mid-WG A checkpointed and paused");
+  check(savedWg(0) == 0, "mid-WG saved cursor names the in-flight WG");
+  check(head(0) == 0x00, "mid-WG paused head still names DISPATCH");
+  check(ckptReqs == reqsBefore + 1, "CP requested exactly one CU spill");
+  check(lastCkptBase == 0x6000 && lastCkptSize == 0x1000 &&
+        lastCkptCtx == 0, "CP forwarded the context spill config");
+  wgLatency = 16;
+  cfg[0].preempt = false;
+  auto restoreSeen = [&]() { return ckptRestoreLaunches == restoreBefore + 1; };
+  check(runUntil(restoreSeen, 50000, "mid-WG resume launches restore"),
+        "mid-WG resume re-launched the saved WG with restore");
+  check(lastLaunchCkptRestore, "resumed launch sets checkpointRestore");
+  auto aMidDone = [&]() { return head(0) == 0x20 && !dut->io_busy; };
+  check(runUntil(aMidDone, 200000, "mid-WG A completes after restore"),
+        "mid-WG A completed after restore");
+  check(!fault(0), "mid-WG A did not fault");
+  check(fenceAck(0) == 0xA1, "mid-WG A reached its fence");
+  check((preStatus(0) & 0x2u) != 0, "mid-WG resumed evidence bit is set");
+  for (uint32_t wg = 0; wg < 8; wg++)
+    for (uint32_t l = 0; l < 32; l++)
+      check(get32(outBase(0) + wg * 0x100u + l * 4u) == goldenA[wg * 32 + l],
+            "mid-WG restored A output matches uninterrupted run");
+
+  // Rejected checkpoint: CP falls back to the default WG-boundary pause with
+  // no mid-WG flag, and the workload's output is still the golden image.
+  cfg[0].enable = false;
+  pulseReset(0);
+  clearOutputs();
+  resetBackend();
+  ckptAutoAccept = false;
+  ckptLatency = 2;
+  wgLatency = 160;
+  configureRing(0, RA, 0x20, 0xA3, 3);
+  cfg[0].ckptEnable = true;
+  cfg[0].ckptSpillBase = 0x6000;
+  cfg[0].ckptSpillSize = 0x1000;
+  cfg[0].enable = true;
+  auto rejStarted = [&]() { return progress(0) >= 1 && launchActive; };
+  check(runUntil(rejStarted, 50000, "reject case A starts"),
+        "reject case A in flight");
+  const uint64_t doneBefore = ckptDoneSeen;
+  cfg[0].preempt = true;
+  auto rejHandled = [&]() { return ckptDoneSeen == doneBefore + 1; };
+  check(runUntil(rejHandled, 50000, "CU rejects checkpoint"),
+        "CU rejection observed by CP");
+  check((preStatus(0) & 0x11u) == 0,
+        "rejected checkpoint does not pause mid-workgroup");
+  auto fallbackPause = [&]() {
+    return (preStatus(0) & 0x1u) != 0 && (preStatus(0) & 0x10u) == 0;
+  };
+  check(runUntil(fallbackPause, 50000, "boundary fallback pause"),
+        "rejected checkpoint falls back to WG boundary");
+  check(savedWg(0) >= 1, "boundary fallback saved the next WG cursor");
+  cfg[0].preempt = false;
+  wgLatency = 16;
+  auto rejDone = [&]() { return head(0) == 0x20 && !dut->io_busy; };
+  check(runUntil(rejDone, 200000, "reject case A completes"),
+        "reject case A completed after boundary fallback");
+  check(!fault(0), "reject case A did not fault");
+  check(fenceAck(0) == 0xA1, "reject case A reached its fence");
+  for (uint32_t wg = 0; wg < 8; wg++)
+    for (uint32_t l = 0; l < 32; l++)
+      check(get32(outBase(0) + wg * 0x100u + l * 4u) == goldenA[wg * 32 + l],
+            "reject-fallback A output matches uninterrupted run");
+  ckptAutoAccept = true;
 
   std::printf("CP preempt test: %d failure(s), %llu cycles, %llu launches\n",
               failures, (unsigned long long)cycles,

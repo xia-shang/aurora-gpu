@@ -87,6 +87,15 @@ fence progression during skip, nested `0x40`, misaligned predicate `0x54`,
 CP-VM-unmapped predicate `0x53` and a translated predicate read that runs the
 following DISPATCH.
 
+It also contains the G7.7/A2f mid-grid CP bench: A is preempted at a
+workgroup boundary after N workgroups with B interleaved and resumed to
+word-exact outputs; the opt-in A2f profile requests a mid-WG checkpoint
+(CU handshake, spill base/size/context forwarding, `PREEMPT_STATUS.bit4`,
+saved in-flight WG cursor, `checkpointRestore` re-launch on resume, exact
+output), and a rejected checkpoint falls back to the default WG-boundary pause
+without corrupting output; held-WG watchdog and DRAW command-boundary
+negatives remain covered.
+
 `tests/cp/run_copy.sh` builds and runs `tests/cp/cp_copy_tb.cpp` (A5b/A5c
 bounded COPY/FILL engine and CP integration). It covers physical legacy
 COPY/FILL word/byte patterns, zero-length no-op, line-crossing boundaries,

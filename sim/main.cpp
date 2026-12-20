@@ -304,6 +304,7 @@ static constexpr uint16_t REG_HWCQ_COMMITS = 0x1a64;
 static constexpr uint16_t REG_HWCQ_CFG_COUNT = 0x1a68;
 static constexpr uint16_t REG_HWCQ_ABORTS = 0x1a6c;
 static constexpr uint16_t REG_HWCQ_END = 0x1a80;
+
 // A2g bounded multi-entry event queue + completion-IRQ coalescing window
 // (0x1a80..0x1aff), immediately after HWCQ and before the extended L2 slice
 // window at 0x1b00.
@@ -334,6 +335,41 @@ static constexpr uint16_t REG_EVQ_EV_FENCE_HI = 0x1ad8;
 static constexpr uint16_t REG_EVQ_EV_SUBMIT = 0x1adc;
 static constexpr uint16_t REG_EVQ_EV_RESULT = 0x1ae0;
 static constexpr uint16_t REG_EVQ_END = 0x1b00;
+// A2f mid-workgroup checkpoint/restore window (0x1f80..0x1fff).
+static constexpr uint16_t REG_A2F_BASE = 0x1f80;
+static constexpr uint16_t REG_A2F_CTL = 0x1f80;
+static constexpr uint16_t REG_A2F_CTX_SEL = 0x1f84;
+static constexpr uint16_t REG_A2F_SPILL_BASE_LO = 0x1f88;
+static constexpr uint16_t REG_A2F_SPILL_BASE_HI = 0x1f8c;
+static constexpr uint16_t REG_A2F_SPILL_SIZE = 0x1f90;
+static constexpr uint16_t REG_A2F_CTX_CTL = 0x1f94;
+static constexpr uint16_t REG_A2F_STATUS = 0x1f98;
+static constexpr uint16_t REG_A2F_FAULT = 0x1f9c;
+static constexpr uint16_t REG_A2F_LAST_CTX = 0x1fa0;
+static constexpr uint16_t REG_A2F_LAST_WG = 0x1fa4;
+static constexpr uint16_t REG_A2F_LAST_PC = 0x1fa8;
+static constexpr uint16_t REG_A2F_LAST_ACTIVE = 0x1fac;
+static constexpr uint16_t REG_A2F_LAST_WARPS = 0x1fb0;
+static constexpr uint16_t REG_A2F_CHECKPOINTS = 0x1fb4;
+static constexpr uint16_t REG_A2F_RESTORES = 0x1fb8;
+static constexpr uint16_t REG_A2F_REJECTS = 0x1fbc;
+static constexpr uint16_t REG_A2F_FAULTS = 0x1fc0;
+static constexpr uint16_t REG_A2F_BYTES_SPILLED = 0x1fc4;
+static constexpr uint16_t REG_A2F_BYTES_RESTORED = 0x1fc8;
+static constexpr uint16_t REG_A2F_LAST_CYCLES = 0x1fcc;
+static constexpr uint16_t REG_A2F_LAST_SMEM_WORDS = 0x1fd0;
+static constexpr uint16_t REG_A2F_LAST_STATE_WORDS = 0x1fd4;
+static constexpr uint16_t REG_A2F_LAST_SEQ = 0x1fd8;
+static constexpr uint16_t REG_A2F_LAST_RESTORE_WG = 0x1fdc;
+static constexpr uint16_t REG_A2F_LAST_RESTORE_PC = 0x1fe0;
+static constexpr uint16_t REG_A2F_LAST_FAULT_PC = 0x1fe4;
+static constexpr uint16_t REG_A2F_LAST_SPILL_BASE_LO = 0x1fe8;
+static constexpr uint16_t REG_A2F_LAST_SPILL_BASE_HI = 0x1fec;
+static constexpr uint16_t REG_A2F_LAST_SPILL_BYTES = 0x1ff0;
+static constexpr uint16_t REG_A2F_CTX_STATE = 0x1ff4;
+static constexpr uint16_t REG_A2F_VERSION = 0x1ff8;
+static constexpr uint16_t REG_A2F_RESERVED = 0x1ffc;
+static constexpr uint16_t REG_A2F_END = 0x2000;
 // A2c firmware packet-job spec offsets (sw/gpu-fw/gpu_mcu.h).
 static constexpr uint32_t MCU_PKT_JOB_KIND = 0;
 static constexpr uint32_t MCU_PKT_JOB_QID = 1;
@@ -4895,6 +4931,13 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       const uint16_t addr = (uint16_t)std::strtoull(as.c_str(), nullptr, 0);
       fprintf(stderr, "reg[0x%04x]=0x%x (%u)\n", addr, host_read(addr),
               host_read(addr));
+    } else if (cmd == "RM") {
+      // Print one backing-store word (directed memory side-effect evidence).
+      std::string as;
+      if (!(ss >> as)) { fprintf(stderr, "script %d: bad RM\n", lineno); return false; }
+      const uint64_t addr = std::strtoull(as.c_str(), nullptr, 0);
+      fprintf(stderr, "mem[0x%llx]=0x%x (%u)\n",
+              (unsigned long long)addr, get_word(addr), get_word(addr));
     } else if (cmd == "E") {
       // The script drives the CP directly; do not require the legacy host
       // grid STATUS bit at exit.

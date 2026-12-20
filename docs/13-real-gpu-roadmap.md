@@ -2746,9 +2746,9 @@ while the host RefBackend publishes at submission completion. **No kernel
 module, DRM or ioctl layer is included.**
 Missing: per-process page tables/IOMMU on the aperture (G4.4/G4.5), hardware
 ASID/VMID tagging, a kernel shim, the simulator driver `CP_CTX` submit hook,
-instruction/warp-level or mid-DRAW preemption, full CU/RF/shared-memory state
-save/restore, a general measured preemption latency budget beyond the
-workgroup-boundary drain, nested IRQ handling,
+mid-DRAW/graphics preemption, general multi-workgroup checkpoint scheduling
+beyond the opt-in single-CU A2f compute profile, a general measured preemption
+latency budget beyond the workgroup-boundary drain, nested IRQ handling,
 CU/rasterizer/ROP drain on per-context reset, first-fault replay (the G7.6b
 record is diagnostic, not an architectural snapshot), MCU I-cache/MPU/ECC and
 power/clock gating. The RV32I SoC ring publication path is now coherent
@@ -2766,7 +2766,7 @@ coherence); see cp-abi §9.2.
 | G7.4 | Firmware: GSP scheduler, power/clock gating, error handling, firmware update, interrupt handler; MCU I-cache/MPU/ECC. | Firmware + RTL + boot tests. | Firmware boots, handles IRQs, updates safely and gates clocks. **G7.4a done: nested IRQ + functional idle/wake + safe-boot handshake; real clock/power gating, live update and I-cache/MPU/ECC open.** |
 | G7.5 | Driver/kernel ABI for contexts, VM, queues and fences; document it and drive it from gem5 full-system. | ABI doc + driver + gem5 test. | A multi-process submission sequence runs in gem5 and RTL. **G7.5a done in user space/mock; kernel + gem5/RTL sequence still open.** |
 | G7.6 | Reset and fault containment: per-context reset, hang detection, precise fault reporting (PC/lane/address/context). | RTL + fault-injection tests. | A wedged context is reset without resetting the device. |
-| G7.7 | Compute mid-grid preemption/context restore: workgroup-boundary pause, saved next-WG cursor + descriptor, another context runs, bounded drain, loud rejection of unsupported mid-command state. | RTL + CP bench + two-context RTL system test + docs. | A preempted grid resumes at the saved workgroup with word-identical output; drain is measured; unsupported states report instead of corrupting. |
+| G7.7 | Compute mid-grid preemption/context restore: workgroup-boundary pause, saved next-WG cursor + descriptor, another context runs, bounded drain, loud rejection of unsupported mid-command state; opt-in A2f bounded mid-workgroup full-SIMT checkpoint/restore. | RTL + CP bench + two-context/repeated RTL system test + docs. | A preempted grid resumes at the saved workgroup with word-identical output; drain is measured; unsupported states report instead of corrupting; A2f mid-WG dump/restore and rejection matrix pass while defaults stay cycle-identical. |
 
 **Slice status (verified).** G7.1 is **partial**: four independent hardware
 rings retire at command boundaries, each with its own doorbell, head, fence,

@@ -136,8 +136,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     else None
   // G4.5: the MCU aperture adds a device-IOMMU page walker and a PASID-table
   // loader master (the aperture data itself still leaves on `mcu.io.mem`).
-  val sharedTexArbSlot = cuMasters + 9
-  val arb = Module(new MemArbiter(c, cuMasters + 9 + (if (c.sharedL1t) 1 else 0)))
+  val sharedTexArbSlot = cuMasters + 9 + c.numCU
+  val arb = Module(new MemArbiter(c,
+    cuMasters + 9 + c.numCU + (if (c.sharedL1t) 1 else 0)))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -160,6 +161,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     arb.io.in(cuMasters + 7) <> cp.io.mmuMem
   }
   arb.io.in(cuMasters + 8) <> gfx.io.mmuMem
+  // A2f checkpoint spill/restore masters are appended after every pre-existing
+  // master so the round-robin arbitration order (and default cycle contracts)
+  // of the original masters is unchanged.
+  for (i <- 0 until c.numCU) {
+    arb.io.in(cuMasters + 9 + i) <> cus(i).io.spill
+  }
   sharedTexOpt.foreach { st => arb.io.in(sharedTexArbSlot) <> st.io.mem }
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
@@ -524,6 +531,42 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cpClearFault = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpCtxReset = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpCtxSel = RegInit(0.U(cpCtxBits.W))
+  // A2f mid-workgroup compute checkpoint profile (0x1f80..0x1fff). Global
+  // mode enable + per-context spill window; default all disabled so existing
+  // WG-boundary preemption and every default cycle contract are unchanged.
+  val a2fGlobalEn = RegInit(false.B)
+  val a2fCtxSel = RegInit(0.U(cpCtxBits.W))
+  val a2fCtxEnable = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val a2fSpillBase = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(c.addrBits.W))))
+  val a2fSpillSize = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(32.W))))
+  val a2fEvClear = WireDefault(false.B)
+  val a2fLastCkptValid = RegInit(false.B)
+  val a2fLastRestoreValid = RegInit(false.B)
+  val a2fFaultLatched = RegInit(false.B)
+  val a2fLastFaultCode = RegInit(0.U(8.W))
+  val a2fLastFaultCtx = RegInit(0.U(8.W))
+  val a2fLastCtx = RegInit(0.U(8.W))
+  val a2fLastWg = RegInit(0.U(32.W))
+  val a2fLastPc = RegInit(0.U(32.W))
+  val a2fLastActive = RegInit(0.U(32.W))
+  val a2fLastWarps = RegInit(0.U(4.W))
+  val a2fCkptCount = RegInit(0.U(32.W))
+  val a2fRestoreCount = RegInit(0.U(32.W))
+  val a2fRejectCount = RegInit(0.U(32.W))
+  val a2fFaultCount = RegInit(0.U(32.W))
+  val a2fBytesSpilled = RegInit(0.U(32.W))
+  val a2fBytesRestored = RegInit(0.U(32.W))
+  val a2fLastCycles = RegInit(0.U(32.W))
+  val a2fLastSmemWords = RegInit(0.U(32.W))
+  val a2fLastStateWords = RegInit(0.U(32.W))
+  val a2fLastSeq = RegInit(0.U(32.W))
+  val a2fLastRestoreWg = RegInit(0.U(32.W))
+  val a2fLastRestorePc = RegInit(0.U(32.W))
+  val a2fLastFaultPc = RegInit(0.U(32.W))
+  val a2fLastBase = RegInit(0.U(32.W))
+  val a2fLastBaseHi = RegInit(0.U(32.W))
+  val a2fLastBytes = RegInit(0.U(32.W))
+  val a2fCtxCkptValid = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   // A1a CP-VM explicit shootdown pulses (host/MCU control; internal context
   // switch shootdowns are generated inside the CP).
   val cpVmFlushPulse = RegInit(false.B)
@@ -575,6 +618,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       Mux(mcuOwnsCp, mcu.io.cp.rings(i).packetMode, cpRingMode(i))
     cp.io.rings(i).engine :=
       Mux(mcuOwnsCp, mcu.io.cp.rings(i).engine, cpEngine(i))
+    cp.io.rings(i).ckptEnable := a2fGlobalEn && a2fCtxEnable(i)
+    cp.io.rings(i).ckptSpillBase := a2fSpillBase(i)
+    cp.io.rings(i).ckptSpillSize := a2fSpillSize(i)
   }
   // The ring path owns launch/raster/ROP when any hardware context is
   // enabled; with all contexts disabled the legacy host path is selected,
@@ -901,6 +947,144 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   mcu.io.host.write := io.host.write
   mcu.io.host.addr := io.host.addr
   mcu.io.host.wdata := io.host.wdata
+
+  // A2f mid-workgroup checkpoint handshake: broadcast the CP request/config to
+  // every CU (only the CU with the live workgroup responds) and return the
+  // accepting/rejecting CU's result to the CP. Spill data travels through each
+  // CU's real spill memory master and the top arbiter/L2 path.
+  val cpCkptActive = cpEnableSrc && cp.io.ckptReq
+  for (i <- 0 until c.numCU) {
+    cus(i).io.ckptReq := cpCkptActive
+    cus(i).io.ckptSpillBase := cp.io.ckptSpillBase
+    cus(i).io.ckptSpillSize := cp.io.ckptSpillSize
+    cus(i).io.ckptCtx := cp.io.ckptCtx
+  }
+  val cuCkptDoneVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptDone))
+  val cuCkptAcceptVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptAccept))
+  val cuCkptFaultVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptFaultCode))
+  val cuCkptBusyVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptBusy))
+  val cuCkptMetaWgVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptMetaWg))
+  val cuCkptMetaPcVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptMetaPc))
+  val cuCkptMetaActiveVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptMetaActive))
+  val cuCkptMetaWarpsVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptMetaWarps))
+  val cuCkptMetaStateWordsVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptMetaStateWords))
+  val cuCkptMetaSmemWordsVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptMetaSmemWords))
+  val cuCkptMetaBytesVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptMetaBytes))
+  val cuCkptMetaCyclesVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptMetaCycles))
+  val cuCkptDoneAny = cuCkptDoneVec.asUInt.orR
+  val cuCkptSel = PriorityEncoder(cuCkptDoneVec)
+  cp.io.ckptDone := cuCkptDoneAny
+  cp.io.ckptAccept := cuCkptAcceptVec(cuCkptSel)
+  cp.io.ckptFaultCode := cuCkptFaultVec(cuCkptSel)
+  cp.io.ckptBusy := cuCkptBusyVec.asUInt.orR
+  val a2fBusyAny = cuCkptBusyVec.asUInt.orR
+  val cuRestoreDoneVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptRestoreDone))
+  val cuRestoreFaultVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptRestoreFault))
+  val cuRestoreFaultCodeVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptRestoreFaultCode))
+  val cuRestoreBytesVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptRestoreBytes))
+  val cuRestoreWgVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptRestoreWg))
+  val cuRestorePcVec = VecInit((0 until c.numCU).map(i => cus(i).io.ckptRestorePc))
+  val cuRestoreDoneAny = cuRestoreDoneVec.asUInt.orR
+  val cuRestoreFaultAny = cuRestoreFaultVec.asUInt.orR
+  val cuRestoreDoneSel = PriorityEncoder(cuRestoreDoneVec)
+  val cuRestoreFaultSel = PriorityEncoder(cuRestoreFaultVec)
+
+  // A2f host-visible checkpoint metadata/fault evidence, latched from the CU
+  // result pulses (stays sticky until A2F_CTL.bit1 or reset).
+  when(a2fEvClear) {
+    a2fLastCkptValid := false.B
+    a2fLastRestoreValid := false.B
+    a2fFaultLatched := false.B
+    a2fLastFaultCode := 0.U
+    a2fLastFaultCtx := 0.U
+    a2fLastCtx := 0.U
+    a2fLastWg := 0.U
+    a2fLastPc := 0.U
+    a2fLastActive := 0.U
+    a2fLastWarps := 0.U
+    a2fCkptCount := 0.U
+    a2fRestoreCount := 0.U
+    a2fRejectCount := 0.U
+    a2fFaultCount := 0.U
+    a2fBytesSpilled := 0.U
+    a2fBytesRestored := 0.U
+    a2fLastCycles := 0.U
+    a2fLastSmemWords := 0.U
+    a2fLastStateWords := 0.U
+    a2fLastSeq := 0.U
+    a2fLastRestoreWg := 0.U
+    a2fLastRestorePc := 0.U
+    a2fLastFaultPc := 0.U
+    a2fLastBase := 0.U
+    a2fLastBaseHi := 0.U
+    a2fLastBytes := 0.U
+    for (i <- 0 until nCpCtx) { a2fCtxCkptValid(i) := false.B }
+  }.otherwise {
+    for (i <- 0 until nCpCtx) {
+      when(cp.io.rings(i).reset) { a2fCtxCkptValid(i) := false.B }
+    }
+    when(cuCkptDoneAny) {
+      a2fLastCtx := cp.io.ckptCtx.pad(8)
+      a2fLastWg := cuCkptMetaWgVec(cuCkptSel)
+      a2fLastPc := cuCkptMetaPcVec(cuCkptSel)
+      a2fLastActive := cuCkptMetaActiveVec(cuCkptSel)
+      a2fLastWarps := cuCkptMetaWarpsVec(cuCkptSel)
+      a2fLastSmemWords := cuCkptMetaSmemWordsVec(cuCkptSel)
+      a2fLastStateWords := cuCkptMetaStateWordsVec(cuCkptSel)
+      a2fLastCycles := cuCkptMetaCyclesVec(cuCkptSel)
+      a2fLastBytes := cuCkptMetaBytesVec(cuCkptSel)
+      when(cuCkptAcceptVec(cuCkptSel)) {
+        a2fLastCkptValid := true.B
+        a2fCkptCount := a2fCkptCount + 1.U
+        a2fBytesSpilled := a2fBytesSpilled + cuCkptMetaBytesVec(cuCkptSel)
+        a2fLastSeq := a2fLastSeq + 1.U
+        a2fLastBase := cp.io.ckptSpillBase(31, 0)
+        a2fLastBaseHi := (cp.io.ckptSpillBase >> 32).pad(32)
+        for (i <- 0 until nCpCtx) {
+          when(cp.io.ckptCtx === i.U) { a2fCtxCkptValid(i) := true.B }
+        }
+      }.otherwise {
+        a2fRejectCount := a2fRejectCount + 1.U
+        a2fFaultLatched := true.B
+        a2fLastFaultCode := cuCkptFaultVec(cuCkptSel)
+        a2fLastFaultCtx := cp.io.ckptCtx.pad(8)
+        a2fLastFaultPc := cuCkptMetaPcVec(cuCkptSel)
+      }
+    }
+    when(cuRestoreDoneAny) {
+      a2fLastRestoreValid := true.B
+      a2fRestoreCount := a2fRestoreCount + 1.U
+      a2fBytesRestored := a2fBytesRestored + cuRestoreBytesVec(cuRestoreDoneSel)
+      a2fLastRestoreWg := cuRestoreWgVec(cuRestoreDoneSel)
+      a2fLastRestorePc := cuRestorePcVec(cuRestoreDoneSel)
+      for (i <- 0 until nCpCtx) {
+        when(cp.io.ckptCtx === i.U) { a2fCtxCkptValid(i) := false.B }
+      }
+    }
+    when(cuRestoreFaultAny) {
+      a2fLastRestoreValid := false.B
+      a2fFaultCount := a2fFaultCount + 1.U
+      a2fFaultLatched := true.B
+      a2fLastFaultCode := 0x5e.U
+      a2fLastFaultCtx := cp.io.ckptCtx.pad(8)
+      a2fLastFaultPc := cuRestorePcVec(cuRestoreFaultSel)
+      for (i <- 0 until nCpCtx) {
+        when(cp.io.ckptCtx === i.U) { a2fCtxCkptValid(i) := false.B }
+      }
+    }
+  }
+
+  // An accepted mid-WG checkpoint halts the CU without a WgDone, so release
+  // that CU's workgroup-busy slot for the next workgroup/context launch (the
+  // halted state lives in the spill window until restore or a fresh launch).
+  for (i <- 0 until c.numCU) {
+    when(cus(i).io.ckptDone && cus(i).io.ckptAccept) { cuBusy(i) := false.B }
+  }
+
+  val a2fSelEn = a2fCtxEnable(a2fCtxSel)
+  val a2fSelValid = a2fCtxCkptValid(a2fCtxSel)
+  val a2fSelBase = a2fSpillBase(a2fCtxSel)
+  val a2fSelSize = a2fSpillSize(a2fCtxSel)
 
   // Legacy CP reads address context 0; the G7 bank reads the selected context.
   val cp0Status = cp.io.ringStatus(0)
@@ -1301,7 +1485,45 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       (HostRegs.DBG_INST_HIST + 48).U(16.W) -> cus(0).io.dbg.instHist(6)(31, 0),
       (HostRegs.DBG_INST_HIST + 52).U(16.W) -> cus(0).io.dbg.instHist(6)(63, 32),
       (HostRegs.DBG_INST_HIST + 56).U(16.W) -> cus(0).io.dbg.instHist(7)(31, 0),
-      (HostRegs.DBG_INST_HIST + 60).U(16.W) -> cus(0).io.dbg.instHist(7)(63, 32)
+      (HostRegs.DBG_INST_HIST + 60).U(16.W) -> cus(0).io.dbg.instHist(7)(63, 32),
+      // A2f mid-workgroup checkpoint window (0x1f80..0x1fff).
+      HostRegs.A2F_CTL.U(16.W) -> Cat(0.U(31.W), a2fGlobalEn),
+      HostRegs.A2F_CTX_SEL.U(16.W) -> a2fCtxSel.pad(32),
+      HostRegs.A2F_SPILL_BASE_LO.U(16.W) -> a2fSelBase(31, 0),
+      HostRegs.A2F_SPILL_BASE_HI.U(16.W) -> (a2fSelBase >> 32).pad(32),
+      HostRegs.A2F_SPILL_SIZE.U(16.W) -> a2fSelSize,
+      HostRegs.A2F_CTX_CTL.U(16.W) -> Cat(0.U(31.W), a2fSelEn),
+      HostRegs.A2F_STATUS.U(16.W) -> Cat(0.U(26.W), a2fFaultLatched,
+        a2fLastRestoreValid, a2fLastCkptValid, a2fBusyAny,
+        a2fCtxEnable.asUInt.orR, a2fGlobalEn),
+      HostRegs.A2F_FAULT.U(16.W) -> Cat(0.U(16.W), a2fLastFaultCtx,
+        a2fLastFaultCode),
+      HostRegs.A2F_LAST_CTX.U(16.W) -> a2fLastCtx.pad(32),
+      HostRegs.A2F_LAST_WG.U(16.W) -> a2fLastWg,
+      HostRegs.A2F_LAST_PC.U(16.W) -> a2fLastPc,
+      HostRegs.A2F_LAST_ACTIVE.U(16.W) -> a2fLastActive,
+      HostRegs.A2F_LAST_WARPS.U(16.W) -> a2fLastWarps.pad(32),
+      HostRegs.A2F_CHECKPOINTS.U(16.W) -> a2fCkptCount,
+      HostRegs.A2F_RESTORES.U(16.W) -> a2fRestoreCount,
+      HostRegs.A2F_REJECTS.U(16.W) -> a2fRejectCount,
+      HostRegs.A2F_FAULTS.U(16.W) -> a2fFaultCount,
+      HostRegs.A2F_BYTES_SPILLED.U(16.W) -> a2fBytesSpilled,
+      HostRegs.A2F_BYTES_RESTORED.U(16.W) -> a2fBytesRestored,
+      HostRegs.A2F_LAST_CYCLES.U(16.W) -> a2fLastCycles,
+      HostRegs.A2F_LAST_SMEM_WORDS.U(16.W) -> a2fLastSmemWords,
+      HostRegs.A2F_LAST_STATE_WORDS.U(16.W) -> a2fLastStateWords,
+      HostRegs.A2F_LAST_SEQ.U(16.W) -> a2fLastSeq,
+      HostRegs.A2F_LAST_RESTORE_WG.U(16.W) -> a2fLastRestoreWg,
+      HostRegs.A2F_LAST_RESTORE_PC.U(16.W) -> a2fLastRestorePc,
+      HostRegs.A2F_LAST_FAULT_PC.U(16.W) -> a2fLastFaultPc,
+      HostRegs.A2F_LAST_SPILL_BASE_LO.U(16.W) -> a2fLastBase,
+      HostRegs.A2F_LAST_SPILL_BASE_HI.U(16.W) -> a2fLastBaseHi,
+      HostRegs.A2F_LAST_SPILL_BYTES.U(16.W) -> a2fLastBytes,
+      HostRegs.A2F_CTX_STATE.U(16.W) -> Cat(0.U(27.W),
+        a2fSelSize =/= 0.U, a2fSelBase(5, 0) === 0.U, a2fSelValid,
+        a2fGlobalEn, a2fSelEn),
+      HostRegs.A2F_VERSION.U(16.W) -> HostRegs.A2F_VERSION_VALUE.U(32.W),
+      HostRegs.A2F_RESERVED.U(16.W) -> 0.U(32.W)
     )
   )
   io.host.ready := true.B
@@ -1595,6 +1817,36 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         // mid-grid cursor on its next scheduling pass.
         when(io.host.wdata(0)) { cpPreempt(cpCtxSel) := false.B }
       }
+      // A2f mid-workgroup checkpoint profile configuration/evidence control.
+      is(HostRegs.A2F_CTL.U(16.W)) {
+        a2fGlobalEn := io.host.wdata(0)
+        when(io.host.wdata(1)) { a2fEvClear := true.B }
+      }
+      is(HostRegs.A2F_CTX_SEL.U(16.W)) {
+        when(io.host.wdata(cpCtxBits - 1, 0) <= (nCpCtx - 1).U) {
+          a2fCtxSel := io.host.wdata(cpCtxBits - 1, 0)
+        }
+      }
+      is(HostRegs.A2F_SPILL_BASE_LO.U(16.W)) {
+        a2fSpillBase(a2fCtxSel) :=
+          Cat(a2fSpillBase(a2fCtxSel)(c.addrBits - 1, 32), io.host.wdata)
+      }
+      is(HostRegs.A2F_SPILL_BASE_HI.U(16.W)) {
+        a2fSpillBase(a2fCtxSel) :=
+          Cat(io.host.wdata(c.addrBits - 33, 0),
+            a2fSpillBase(a2fCtxSel)(31, 0))
+      }
+      is(HostRegs.A2F_SPILL_SIZE.U(16.W)) {
+        a2fSpillSize(a2fCtxSel) := io.host.wdata
+      }
+      is(HostRegs.A2F_CTX_CTL.U(16.W)) {
+        a2fCtxEnable(a2fCtxSel) := io.host.wdata(0)
+        when(io.host.wdata(1)) {
+          for (i <- 0 until nCpCtx) {
+            when(a2fCtxSel === i.U) { a2fCtxCkptValid(i) := false.B }
+          }
+        }
+      }
       // G7.2 per-context page-table state. Programming these while the
       // context is idle takes effect on its next schedule; the CP pulses
       // flush-by-ASID if the same ASID is repointed at a different root.
@@ -1828,6 +2080,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   hostLaunch.bits.blockY := launchBlockY
   hostLaunch.bits.blockZ := launchBlockZ
   hostLaunch.bits.entryPc := launchEntry
+  hostLaunch.bits.checkpointRestore := false.B
 
   val launchSrc = Wire(Decoupled(new KernelLaunch(c)))
   launchSrc.valid := Mux(cpEnableSrc, cp.io.launch.valid, hostLaunch.valid)
@@ -1843,6 +2096,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   launchSrc.bits.blockY := Mux(cpEnableSrc, cp.io.launch.bits.blockY, hostLaunch.bits.blockY)
   launchSrc.bits.blockZ := Mux(cpEnableSrc, cp.io.launch.bits.blockZ, hostLaunch.bits.blockZ)
   launchSrc.bits.entryPc := Mux(cpEnableSrc, cp.io.launch.bits.entryPc, hostLaunch.bits.entryPc)
+  launchSrc.bits.checkpointRestore := Mux(cpEnableSrc,
+    cp.io.launch.bits.checkpointRestore, false.B)
 
   // Workgroup dispatch: at most one new workgroup per cycle, lowest idle CU.
   val idle = VecInit((0 until c.numCU).map(i => !cuBusy(i)))

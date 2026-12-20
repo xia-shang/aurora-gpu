@@ -140,6 +140,10 @@ class KernelLaunch(c: AuroraConfig) extends Bundle {
   val blockY = UInt(10.W)
   val blockZ = UInt(10.W)
   val entryPc = UInt(32.W)
+  /** A2f: this dispatch resumes a mid-workgroup checkpoint spilled to the
+    * context's configured spill window. When set the CU restores the full
+    * SIMT checkpoint from memory before executing the same workgroup again. */
+  val checkpointRestore = Bool()
 }
 
 /** One workgroup's completion.

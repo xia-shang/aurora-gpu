@@ -119,6 +119,9 @@ object CpFault {
     * code, faulting VA, access and engine/context attribution live in the
     * `GFX_VM_*` window. */
   val GfxVm = 0x5c
+  /** A2f mid-workgroup checkpoint restore fault (bad/truncated spill header
+    * or a spill window that cannot hold the restored state). */
+  val CkptRestore = 0x5e
 }
 
 /** Dedicated queue-engine class per hardware ring context (A1c).
@@ -191,6 +194,12 @@ class CpRingConfig(c: AuroraConfig) extends Bundle {
   /** A1c queue-engine class (0 shared/legacy, 1 graphics, 2 compute; 3 is
     * rejected at schedule time). */
   val engine = UInt(2.W)
+  /** A2f opt-in mid-workgroup compute checkpoint profile for this context.
+    * Disabled by default so the workgroup-boundary path and all default cycle
+    * contracts are unchanged. */
+  val ckptEnable = Bool()
+  val ckptSpillBase = UInt(c.addrBits.W)
+  val ckptSpillSize = UInt(32.W)
 }
 
 /** CP-side translation unit: the shared [[MMU]] under a distinct block-flow
@@ -446,6 +455,18 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   val launch = Decoupled(new KernelLaunch(c))
   val wgDone = Flipped(Decoupled(new WgDone))
 
+  // A2f mid-workgroup checkpoint handshake with the active CU (routed by the
+  // top). The CP requests a bounded quiesce+spill and waits for the CU result
+  // while holding the DISPATCH command at its ring head.
+  val ckptReq = Output(Bool())
+  val ckptSpillBase = Output(UInt(c.addrBits.W))
+  val ckptSpillSize = Output(UInt(32.W))
+  val ckptCtx = Output(UInt(4.W))
+  val ckptBusy = Input(Bool())
+  val ckptDone = Input(Bool())
+  val ckptAccept = Input(Bool())
+  val ckptFaultCode = Input(UInt(8.W))
+
   // Fixed-function rasterizer control (its memory port stays separate).
   val raster = new RasterCtl(c)
 
@@ -684,6 +705,14 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val svLaunchCount = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
   val svFrag = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
   val svOpcode = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  // A2f: saved cursor names the in-flight workgroup whose full SIMT state was
+  // checkpointed to memory; resume launches it again with checkpointRestore.
+  val svMid = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  // A2f checkpoint request bookkeeping for the active command.
+  val ckptReqReg = RegInit(false.B)
+  val ckptReqActive = RegInit(false.B)
+  val ckptRejected = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val preMidWg = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   // G6.9b per-context occlusion-query active range (result u64 address).
   val queryActive = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   val queryAddr = RegInit(VecInit(Seq.fill(nCtx)(0.U(c.addrBits.W))))
@@ -1158,6 +1187,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           reqReg.startPhase := svPhase(schedSel)
           reqReg.startLaunchCount := svLaunchCount(schedSel)
           reqReg.startFragCount := svFrag(schedSel)
+          reqReg.startCkpt := svMid(schedSel)
           curOpcode := svOpcode(schedSel)
           stateNextRaw := sExecReq
         }
@@ -1590,6 +1620,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           reqReg.startPhase := 0.U
           reqReg.startLaunchCount := 0.U
           reqReg.startFragCount := 0.U
+          reqReg.startCkpt := false.B
           reqReg.codeAddr := code64(31, 0)
           reqReg.constAddr := const64(c.addrBits - 1, 0)
           reqReg.entryPc := word(3)
@@ -1679,6 +1710,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           reqReg.startPhase := 0.U
           reqReg.startLaunchCount := 0.U
           reqReg.startFragCount := 0.U
+          reqReg.startCkpt := false.B
           reqReg.codeAddr := vsCode64(31, 0)
           reqReg.constAddr := vsConst64(c.addrBits - 1, 0)
           reqReg.entryPc := 0.U // the DRAW ABI fixes the VS entry PC at zero
@@ -1938,6 +1970,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         // engine has accepted it. The head still names the DISPATCH command.
         when(engine.io.req.bits.resume) {
           svValid(curCtx) := false.B
+          svMid(curCtx) := false.B
           prePaused(curCtx) := false.B
           preResumed(curCtx) := true.B
         }
@@ -1947,6 +1980,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
 
     is(sExecWait) {
       when(engine.io.done) {
+        ckptReqReg := false.B
+        ckptReqActive := false.B
         when(engine.io.fault) {
           faultFromEngine := true.B
           fail(engine.io.faultCode)
@@ -1972,6 +2007,37 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
               (io.clockCount - preSeenCycle(curCtx))(31, 0)
           }
         }
+      }.elsewhen(ckptReqActive && io.ckptDone) {
+        // A2f mid-workgroup checkpoint result from the active CU. On accept
+        // the CU is quiesced and halted with its full SIMT state spilled;
+        // save the in-flight WG index and mark the resume as a checkpoint
+        // restore. On rejection the CU kept executing unchanged, so fall back
+        // to the normal WG-boundary path (the top latches precise evidence in
+        // the A2F window).
+        ckptReqReg := false.B
+        ckptReqActive := false.B
+        when(io.ckptAccept) {
+          svValid(curCtx) := true.B
+          svReq(curCtx) := reqReg
+          svIdx(curCtx) := Mux(engine.io.cursor.idx =/= 0.U,
+            engine.io.cursor.idx - 1.U, 0.U)
+          svPhase(curCtx) := engine.io.cursor.phase
+          svLaunchCount(curCtx) := engine.io.cursor.launchCount
+          svFrag(curCtx) := engine.io.cursor.fragCount
+          svOpcode(curCtx) := curOpcode
+          svMid(curCtx) := true.B
+          prePaused(curCtx) := true.B
+          preDeferred(curCtx) := false.B
+          preUnsupported(curCtx) := false.B
+          preMidWg(curCtx) := true.B
+          when(preSeen(curCtx)) {
+            preCycles(curCtx) := (io.clockCount - preSeenCycle(curCtx))(31, 0)
+          }
+          preemptAbort := true.B
+          stateNextRaw := sIdle
+        }.otherwise {
+          ckptRejected(curCtx) := true.B
+        }
       }.elsewhen(engine.io.boundary && io.rings(curCtx).preempt &&
                  curOpcode === CpOpcode.DISPATCH.U) {
         // G7.7: the current workgroup has retired and at least one more is
@@ -1980,6 +2046,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         // already drained the workgroup). The ring head stays at the DISPATCH
         // command and the context leaves the runnable set while `preempt` is
         // held; clearing it resumes from `svIdx`.
+        ckptReqReg := false.B
+        ckptReqActive := false.B
         svValid(curCtx) := true.B
         svReq(curCtx) := reqReg
         svIdx(curCtx) := engine.io.cursor.idx
@@ -1987,14 +2055,26 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         svLaunchCount(curCtx) := engine.io.cursor.launchCount
         svFrag(curCtx) := engine.io.cursor.fragCount
         svOpcode(curCtx) := curOpcode
+        svMid(curCtx) := false.B
         prePaused(curCtx) := true.B
         preDeferred(curCtx) := false.B
         preUnsupported(curCtx) := false.B
+        preMidWg(curCtx) := false.B
         when(preSeen(curCtx)) {
           preCycles(curCtx) := (io.clockCount - preSeenCycle(curCtx))(31, 0)
         }
         preemptAbort := true.B
         stateNextRaw := sIdle
+      }.elsewhen(io.rings(curCtx).preempt && curOpcode === CpOpcode.DISPATCH.U &&
+                 io.rings(curCtx).ckptEnable && !ckptReqActive &&
+                 !ckptRejected(curCtx) && !engine.io.boundary &&
+                 !engine.io.done && engine.io.busy &&
+                 engine.io.cursor.idx =/= 0.U) {
+        // A2f opt-in profile: ask the active CU to quiesce at a safe
+        // instruction boundary and spill the in-flight workgroup. The CU
+        // answers with ckptDone/ckptAccept; nothing is aborted until accept.
+        ckptReqReg := true.B
+        ckptReqActive := true.B
       }
     }
 
@@ -2298,8 +2378,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       preResumed(i) := false.B
       preDeferred(i) := false.B
       preUnsupported(i) := false.B
+      preMidWg(i) := false.B
       preCycles(i) := 0.U
+      ckptRejected(i) := false.B
     }
+    when(!req) { ckptRejected(i) := false.B }
     when(cmdActive && curCtx === i.U && req && !preSeen(i)) {
       preSeen(i) := true.B
       preSeenCycle(i) := io.clockCount
@@ -2427,7 +2510,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     faultCodeReg(faultCtx) := faultCodeReq
     // A faulted command cannot be resumed; drop any mid-grid save record.
     svValid(faultCtx) := false.B
+    svMid(faultCtx) := false.B
     prePaused(faultCtx) := false.B
+    preMidWg(faultCtx) := false.B
+    ckptReqReg := false.B
+    ckptReqActive := false.B
     evValidReg(faultCtx) := true.B
     evCtxIdReg(faultCtx) := faultCtx
     evPcReg(faultCtx) := Mux(faultFromEngine, engine.io.faultPc, 0.U)
@@ -2544,12 +2631,15 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       scratchReg(i) := VecInit(Seq.fill(8)(0.U(32.W)))
       // G7.7: a reset abandons any paused grid and its saved record.
       svValid(i) := false.B
+      svMid(i) := false.B
       prePaused(i) := false.B
       preResumed(i) := false.B
       preDeferred(i) := false.B
       preUnsupported(i) := false.B
+      preMidWg(i) := false.B
       preCycles(i) := 0.U
       preSeen(i) := false.B
+      ckptRejected(i) := false.B
       evValidReg(i) := false.B
       evCtxIdReg(i) := 0.U
       evPcReg(i) := 0.U
@@ -2701,9 +2791,19 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     io.preemptProgress(i) := Mux(live, engine.io.cursor.idx,
       Mux(svValid(i), svIdx(i), 0.U))
     io.preemptSavedWg(i) := svIdx(i)
-    io.preemptStatus(i) := Cat(0.U(4.W), preUnsupported(i), preDeferred(i),
-      preResumed(i), prePaused(i))
+    io.preemptStatus(i) := Cat(0.U(3.W), preMidWg(i), preUnsupported(i),
+      preDeferred(i), preResumed(i), prePaused(i))
     io.preemptCycles(i) := preCycles(i)
+  }
+
+  // A2f checkpoint handshake/config for the active context.
+  io.ckptReq := ckptReqReg && state === sExecWait && !faultNow
+  io.ckptSpillBase := io.rings(curCtx).ckptSpillBase
+  io.ckptSpillSize := io.rings(curCtx).ckptSpillSize
+  io.ckptCtx := curCtx.pad(4)
+  when(state =/= sExecWait) {
+    ckptReqReg := false.B
+    ckptReqActive := false.B
   }
 
   // ------------------------------------------------------------------ engine

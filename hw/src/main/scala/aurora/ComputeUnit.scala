@@ -35,6 +35,29 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   core.io.gpuFenceAck := io.gpuFenceAck
   io.gpuFenceReq := core.io.gpuFenceReq
   io.dbg <> core.io.dbg
+  core.io.spill <> io.spill
+  core.io.ckptReq := io.ckptReq
+  core.io.ckptSpillBase := io.ckptSpillBase
+  core.io.ckptSpillSize := io.ckptSpillSize
+  core.io.ckptCtx := io.ckptCtx
+  io.ckptBusy := core.io.ckptBusy
+  io.ckptDone := core.io.ckptDone
+  io.ckptAccept := core.io.ckptAccept
+  io.ckptFaultCode := core.io.ckptFaultCode
+  io.ckptMetaWg := core.io.ckptMetaWg
+  io.ckptMetaPc := core.io.ckptMetaPc
+  io.ckptMetaActive := core.io.ckptMetaActive
+  io.ckptMetaWarps := core.io.ckptMetaWarps
+  io.ckptMetaStateWords := core.io.ckptMetaStateWords
+  io.ckptMetaSmemWords := core.io.ckptMetaSmemWords
+  io.ckptMetaBytes := core.io.ckptMetaBytes
+  io.ckptMetaCycles := core.io.ckptMetaCycles
+  io.ckptRestoreDone := core.io.ckptRestoreDone
+  io.ckptRestoreFault := core.io.ckptRestoreFault
+  io.ckptRestoreFaultCode := core.io.ckptRestoreFaultCode
+  io.ckptRestoreBytes := core.io.ckptRestoreBytes
+  io.ckptRestoreWg := core.io.ckptRestoreWg
+  io.ckptRestorePc := core.io.ckptRestorePc
   core.io.dreq <> l1d.io.req
   core.io.dresp <> l1d.io.resp
   core.io.ireq <> l1i.io.req

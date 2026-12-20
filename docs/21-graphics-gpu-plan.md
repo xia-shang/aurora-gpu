@@ -69,7 +69,10 @@ Merged on master:
   masked IRQ; A5b/A5c bounded synchronous COPY/FILL with byte-granular
   memmove, strict no-overlap, 1..16-entry scatter-gather lists, per-entry
   CP-VM translation, firmware packet-producer jobs and `COPY_*` evidence;
-  opt-in shared GPU MMU/TLB/PWC hierarchy; L1D/L1I v2 32 KiB 2-way caches +
+  opt-in shared GPU MMU/TLB/PWC hierarchy; opt-in A2f mid-workgroup compute
+  checkpoint/restore (GPR/predicate/mask/divergence/PC + touched LDS spill via
+  a real CU memory master, repeated/multi-context resume, loud rejection
+  matrix, default WG-boundary path unchanged); L1D/L1I v2 32 KiB 2-way caches +
   MSHRs; L2 1/2/4/8/16 hashed slices, banked storage, pipelined fabric, QoS,
   ECC scrub-on-read + bounded global cache-policy hints; opt-in G3.5d
   sector-fill MSHRs for L1D/L2; UMA/DRAM SoC path;
@@ -79,8 +82,9 @@ Merged on master:
 Still open: real CTS/dEQP subset, true per-SIMD32 datapaths/scalar SGPR/RF
 banking/export/wave64, 4 TMUs/SM and a shared L0/instruction cache, true
 graphics/compute overlap on separate physical pipelines, async multi-queue
-DMA/copy and scanout translation, RF/shared-memory save/restore and
-mid-WG/mid-DRAW preemption, ATS/two-stage/remote shootdown and MCU IOMMU
+DMA/copy and scanout translation, mid-DRAW/graphics state save/restore and a
+general multi-workgroup checkpoint scheduler beyond the opt-in single-CU A2f
+profile, ATS/two-stage/remote shootdown and MCU IOMMU
 unification, hardware geometry/tessellation, anisotropy beyond the bounded
 ellipse and 3D GLSL shadow surface, 128 B L2 lines/per-request policy
 sideband/full memory controller (opt-in bounded sector-fill MSHRs landed in
@@ -250,7 +254,8 @@ Safe parallel bundles:
   rotated-ellipse/3D contract (no GLSL `sampler3DShadow`; SPIR-V/raw/TMU
   covered),
   per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives,
-  true graphics/compute overlap, RF/mid-DRAW preemption, raster/ROP/DMA MMU
+  true graphics/compute overlap, mid-DRAW preemption (A2f covers bounded
+  mid-workgroup compute checkpoint/restore), raster/ROP/DMA MMU
   translation/two-stage/ATS, wider L2/memory-controller features and a real CTS
   subset run.
 - Vulkan ICD: graphics + general-compute subset with dynamic
