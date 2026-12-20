@@ -173,6 +173,14 @@ def main() -> int:
     hdrvoid = bytes.fromhex("fcffffffffffffff003c003800340000")
     cycles += run_astc_case(args.sim, args.build, "HDR void", 16, 4, 4, 16,
                             hdrvoid, (0,), flags=1 << 31)
+    # G6.6r.3: four-partition shared and class/M CEM blocks (byte-exact raw
+    # emulator/RTL TEX/TLD differential).
+    four_shared = bytes.fromhex("435800404191f1c86efc1f0000000000")
+    cycles += run_astc_case(args.sim, args.build, "4-part shared", 16, 4, 4,
+                            16, four_shared, (0,))
+    four_class = bytes.fromhex("435880385ea65297db1f110000000000")
+    cycles += run_astc_case(args.sim, args.build, "4-part class", 16, 4, 4,
+                            16, four_class, (0, 1))
     print(f"volsurf_sim: PASS cycles={cycles}")
     return 0
 

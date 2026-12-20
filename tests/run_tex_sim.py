@@ -1080,6 +1080,25 @@ def check_astc_decode() -> None:
         check("ASTC HDR void-extent decode",
               astc.decode(hfmt, hblk, 0, 0, hdr=True) == (255, 128, 64, 0),
               "FP16 void-extent colours saturate/round to UNORM8")
+    if "four_part_shared_4x4" in by_name:
+        _n, ffmt, _bw, _bh, fblk, _neg = by_name["four_part_shared_4x4"]
+        check("ASTC 4-partition shared CEM decode",
+              astc.decode(ffmt, fblk, 0, 0) == (20, 20, 20, 255) and
+              astc.decode(ffmt, fblk, 0, 1) == (201, 201, 201, 255),
+              "all four partitions select per-texel endpoints")
+    if "four_part_class_4x4" in by_name:
+        _n, ffmt, _bw, _bh, fblk, _neg = by_name["four_part_class_4x4"]
+        check("ASTC 4-partition class/M CEM decode",
+              astc.decode(ffmt, fblk, 0, 1) == (85, 85, 85, 170) and
+              astc.decode(ffmt, fblk, 1, 1) == (230, 230, 230, 247),
+              "class bits and M bits decode CEM0/1/4/5 per partition")
+    if "hdr_four_part_4x4" in by_name:
+        _n, ffmt, _bw, _bh, fblk, _neg = by_name["hdr_four_part_4x4"]
+        check("ASTC 4-partition HDR profile decode",
+              astc.decode(ffmt, fblk, 2, 1, hdr=True) == (46, 46, 46, 255)
+              and astc.decode(ffmt, fblk, 0, 1, hdr=True) ==
+              (255, 255, 255, 255),
+              "HDR-profile flag supports four-partition endpoint modes")
     # Every negative directed block is rejected deterministically.
     negs = [b for b in load_astc_blocks() if b[5]]
     for name, fmt, bw, bh, blk, _neg in negs:
@@ -1218,6 +1237,9 @@ def main() -> int:
         "fp_9x9_cem8_54", "fp_11x9_srgb_cem8_57", "fp_11x11_cem8_58",
         "hdr_cem2_4x4", "hdr_cem3_4x4", "hdr_cem7_4x4", "hdr_cem11_4x4",
         "hdr_cem14_4x4", "hdr_cem15_4x4", "hdr_void_4x4",
+        # G6.6r.3: four partitions (shared, class/M, HDR profile, 6x4).
+        "four_part_shared_4x4", "four_part_shared_4x4_srgb",
+        "four_part_class_4x4", "four_part_shared_6x4", "hdr_four_part_4x4",
     ]
     by_name = {b[0]: b for b in astc_blocks}
     astc_cases = []
@@ -1229,7 +1251,8 @@ def main() -> int:
                 desc["flags"] = 1 << 31
             astc_cases.append((name, name, fmt, bw, bh, blk, dict(desc)))
             if nm in ("cem8_mixed_4x4", "cem12_dualplane_4x4",
-                      "cem8_8x8_grid4", "hdr_void_4x4"):
+                      "cem8_8x8_grid4", "hdr_void_4x4",
+                      "four_part_class_4x4"):
                 bdesc = dict(desc)
                 bdesc["filt"] = 1
                 astc_cases.append((name + " bilinear", name, fmt, bw, bh,

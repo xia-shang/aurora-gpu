@@ -63,9 +63,12 @@ non-standard footprints (6x4,4x6,7x5,8x7,9x8,9x9,11x9,11x11 as UNORM/sRGB
 descriptor IDs 44..59; 60..63 reserved), and the opt-in bounded HDR profile
 (CEM 2/3/7/11/14/15 plus HDR void-extent on even ASTC descriptors via flag
 bit 31, including the CEM15 offset-binary alpha sign-extension block that
-decodes to non-saturated alpha 10/11). Four-partition, HDR-without-flag,
-odd-format/non-ASTC flag combinations and reserved footprints remain loud
-code-1 faults.
+decodes to non-saturated alpha 10/11). G6.6r.3 adds generic four-partition
+blocks (shared CEM, class/M CEM, HDR profile and non-standard 6x4 footprint)
+and the shared 256-block random corpus in `tests/astc_random_blocks.h`
+compared C++ model vs Scala-generated RTL. Dual-plane four-partition,
+>18-endpoint, HDR-without-flag, odd-format/non-ASTC flag combinations and
+reserved footprints remain loud code-1 faults.
 G6.6j adds bounded 2D array coverage: layer selection/rounding (`floor(x+0.5)`,
 ties/half values, negative/NaN/inf faults), per-layer mips and trilinear TXL,
 implicit `TEX.GRAD`, repeat/border inside a layer, TLD integer layer, RGBA8
@@ -123,9 +126,9 @@ gradients into the `rc` pair (`volume_aniso.frag`).
 Last run (one-CU/two-warp SimConfig, 32 lanes, 40-bit addresses):
 
 ```text
-tmu-tb summary: cycles=30643 mem=1366 insts=458 tlds=106 txl=18 texels=9833
-                bilinear=144 trilinear=97 faults=68 hits=9383 misses=1366
-                memReqs=1366
+tmu-tb summary: cycles=44484 mem=2170 insts=731 tlds=369 txl=18 texels=12146
+                bilinear=149 trilinear=97 faults=269 hits=11438 misses=2170
+                memReqs=2170
 cache-tb summary: cycles=91 mem=9 reqs=12 hits=2 misses=9 merge=1 full=4
                   fill=9 evict=2 inv=1
 shared-cache-tb summary: cycles=6659 mem=1009 reqs=1473 hits=237 misses=985
@@ -154,4 +157,9 @@ G6.6r.2 run added the 3-partition, non-standard footprint and HDR-profile
 blocks for +5,879 cycles / +171 line reads / +86 instructions / +30 TLDs /
 +1,799 texel fetches / +28 bilinear lanes / +2 faults over the G6.6r row;
 the cache (91 cycles / 12 checks) and shared-cache (6,659 cycles / 78 checks)
-benches are unchanged.
+benches are unchanged. The G6.6r.3 run added directed four-partition
+shared/class-M/HDR/6x4 blocks and the shared 256-block random corpus
+(57 valid / 199 rejected) for +13,841 cycles / +273 instructions / +263 TLDs /
++2,313 texel fetches / +5 bilinear lanes / +201 faults / +2,055 hits /
++804 misses over the G6.6r.2 row; the cache and shared-cache benches stay
+unchanged.

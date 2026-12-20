@@ -13,17 +13,19 @@ import chisel3.util._
   *     (UNORM/sRGB);
   *   - 2D LDR/HDR void-extent blocks with extent validation;
   *   - all 2D block modes whose weight grid fits the footprint, all 12 weight
-  *     ranges, 24..96-bit weight streams, 1/2/3 partitions, dual-plane;
+  *     ranges, 24..96-bit weight streams, 1/2/3/4 partitions, dual-plane
+  *     (rejected with 4 partitions);
   *   - LDR endpoint modes 0,1,4,5,6,8,9,10,12,13;
   *   - exact integer BISE, unquantization, bilinear weight infill and endpoint
   *     interpolation with the sRGB `<<8|0x80` endpoint expansion;
   *   - opt-in bounded HDR profile (`hdr=true`): the specification's LDR + HDR
   *     endpoint modes 2,3,7,11,14,15 and HDR void-extent, exact integer LNS
   *     interpolation to FP16 and exact saturating FP16->UNORM8 output.
-  * By default HDR modes/void-extents, 4 partitions, reserved footprint IDs
-  * 60..63, illegal encodings and out-of-footprint local coordinates assert
-  * `bad` so the TMU faults with code 1 (ILLEGAL_INSTRUCTION) instead of
-  * producing garbage.
+  * By default HDR modes/void-extents, dual-plane 4-partition blocks, blocks
+  * requiring more than 18 endpoint values, reserved footprint IDs 60..63,
+  * illegal encodings and out-of-footprint local coordinates assert `bad` so
+  * the TMU faults with code 1 (ILLEGAL_INSTRUCTION) instead of producing
+  * garbage.
   */
 object AstcDecode {
   private val epRanges = Seq(
@@ -432,13 +434,14 @@ object AstcDecode {
   }
 
   private def selectPartition(seedIn: UInt, xIn: UInt, yIn: UInt,
-                              smallBlock: Bool, threeParts: Bool): UInt = {
+                              smallBlock: Bool, partM1: UInt): UInt = {
     val x0 = xIn.pad(5)
     val y0 = yIn.pad(5)
     val x = Mux(smallBlock, (x0 +& x0)(4, 0).pad(5), x0)
     val y = Mux(smallBlock, (y0 +& y0)(4, 0).pad(5), y0)
+    val threeParts = partM1 === 2.U
     val seed = (seedIn.pad(32) +
-      Mux(threeParts, 2048.U(32.W), 1024.U(32.W)))(31, 0)
+      Cat(partM1, 0.U(10.W)).pad(32))(31, 0)
     val rnum = hash52(seed)
     val rawSeed = VecInit(Seq(
       rnum(3, 0), rnum(7, 4), rnum(11, 8), rnum(15, 12),
@@ -466,13 +469,23 @@ object AstcDecode {
       (s(3).pad(16) * y.pad(16))(15, 0) + shr32(rnum, 10))
     val cW = ((s(4).pad(16) * x.pad(16))(15, 0) +
       (s(5).pad(16) * y.pad(16))(15, 0) + shr32(rnum, 6))
+    val dW = ((s(6).pad(16) * x.pad(16))(15, 0) +
+      (s(7).pad(16) * y.pad(16))(15, 0) + shr32(rnum, 2))
     val a = aW(5, 0)
     val b = bW(5, 0)
-    val c = cW(5, 0)
-    val two = Mux(a >= b, 0.U(2.W), 1.U(2.W))
-    val three = Mux((a >= b) && (a >= c), 0.U(2.W),
-      Mux(b >= c, 1.U(2.W), 2.U(2.W)))
-    Mux(threeParts, three, two)
+    val c = Mux(partM1 >= 2.U, cW(5, 0), 0.U(5.W))
+    val d = Mux(partM1 === 3.U, dW(5, 0), 0.U(5.W))
+    val res = WireDefault(0.U(2.W))
+    when(a >= b && a >= c && a >= d) {
+      res := 0.U
+    }.elsewhen(b >= c && b >= d) {
+      res := 1.U
+    }.elsewhen(c >= d) {
+      res := 2.U
+    }.otherwise {
+      res := 3.U
+    }
+    res
   }
 
   private def parseBlockMode(mode: UInt):
@@ -1049,54 +1062,67 @@ object AstcDecode {
 
     // ------------------------- configuration ---------------------------
     val partM1 = block(12, 11)
-    val partBad = partM1 > 2.U
-    val isTwoParts = partM1 === 1.U
     val isThreeParts = partM1 === 2.U
+    val isFourParts = partM1 === 3.U
     val isMulti = partM1 =/= 0.U
+    // Dual-plane weights with four partitions are an illegal block.
+    val partBad = isFourParts && dualParsed
 
-    // Endpoint CEM / config bits (generic 2/3-partition class/M layout).
+    // Endpoint CEM / config bits (generic 2/3/4-partition class/M layout).
     val cemSingle = block(16, 13)
     val selector = block(24, 23)
     val sharedCem = block(28, 25)
-    val highSize = Mux(isThreeParts, 5.U(4.W), 2.U(4.W))
+    val highSize = Mux(isFourParts, 8.U(4.W),
+      Mux(isThreeParts, 5.U(4.W), 2.U(4.W)))
     val weightStartWide = 128.U(13.W) - weightBitsV.pad(13)
     val highPosWide = weightStartWide - highSize.pad(13)
     val highPosOk = highPosWide >= 0.U && highPosWide < 128.U
-    val highRaw = Mux(highPosOk, (block >> sh8(highPosWide))(4, 0),
-      0.U(5.W))
-    val highBits = Mux(isThreeParts, highRaw, highRaw & 3.U(5.W))
+    val highRaw = Mux(highPosOk, (block >> sh8(highPosWide))(7, 0),
+      0.U(8.W))
+    val highBits = Mux(isFourParts, highRaw,
+      Mux(isThreeParts, highRaw & 0x1F.U(8.W), highRaw & 3.U(8.W)))
     val encType = Cat(highBits, block(28, 23))
     val c0et = encType(2)
     val c1et = encType(3)
     val c2et = encType(4)
-    val m0et = Mux(isThreeParts, encType(6, 5), encType(5, 4))
-    val m1et = Mux(isThreeParts, encType(8, 7), encType(7, 6))
-    val m2et = encType(10, 9)
+    val c3et = encType(5)
+    val m0et = Mux(isFourParts, encType(7, 6),
+      Mux(isThreeParts, encType(6, 5), encType(5, 4)))
+    val m1et = Mux(isFourParts, encType(9, 8),
+      Mux(isThreeParts, encType(8, 7), encType(7, 6)))
+    val m2et = Mux(isFourParts, encType(11, 10), encType(10, 9))
+    val m3et = encType(13, 12)
     val baseClass = selector - 1.U
     val class0 = (baseClass + c0et)(1, 0)
     val class1 = (baseClass + c1et)(1, 0)
     val class2 = (baseClass + c2et)(1, 0)
+    val class3 = (baseClass + c3et)(1, 0)
     val cemMulti0 = Cat(class0, m0et)
     val cemMulti1 = Cat(class1, m1et)
     val cemMulti2 = Cat(class2, m2et)
+    val cemMulti3 = Cat(class3, m3et)
     val cem0 = Mux(isMulti,
       Mux(selector === 0.U, sharedCem, cemMulti0), cemSingle)
     val cem1 = Mux(isMulti,
       Mux(selector === 0.U, sharedCem, cemMulti1), cemSingle)
-    val cem2 = Mux(isThreeParts,
+    val cem2 = Mux(isThreeParts || isFourParts,
       Mux(selector === 0.U, sharedCem, cemMulti2), cem0)
+    val cem3 = Mux(isFourParts,
+      Mux(selector === 0.U, sharedCem, cemMulti3), cem0)
     val configBottom = Mux(isMulti, 29.U(6.W), 17.U(6.W))
     val extraCem = Mux(isMulti && selector =/= 0.U, highSize, 0.U(4.W))
     def cemOk(c: UInt): Bool = hdr || ldrCem(c)
     val cemBad = !cemOk(cem0) || (isMulti && !cemOk(cem1)) ||
-      (isThreeParts && !cemOk(cem2))
+      ((isThreeParts || isFourParts) && !cemOk(cem2)) ||
+      (isFourParts && !cemOk(cem3))
     val n0 = epVals(cem0)
     val n1 = epVals(cem1)
     val n2 = epVals(cem2)
-    val totalVals = Mux(isThreeParts,
-      n0.pad(5) + n1.pad(5) + n2.pad(5),
-      Mux(isTwoParts, n0.pad(5) + n1.pad(5), n0.pad(5)))
-    val valsBad = totalVals > 18.U
+    val n3 = epVals(cem3)
+    val totalVals = (n0.pad(6) + Mux(isMulti, n1.pad(6), 0.U(6.W)) +
+      Mux(isThreeParts || isFourParts, n2.pad(6), 0.U(6.W)) +
+      Mux(isFourParts, n3.pad(6), 0.U(6.W)))
+    val valsBad = totalVals > 18.U(6.W)
     val reservedExtra = extraCem.pad(6) + Mux(dualParsed, 2.U(6.W),
       0.U(6.W))
     val nonEndTotal = configBottom.pad(9) + reservedExtra.pad(9) +
@@ -1131,13 +1157,19 @@ object AstcDecode {
     // partition selection
     val smallBlock = (bw.pad(6) * bh.pad(6)) < 31.U
     val partIdx = selectPartition(block(22, 13), localX, localY,
-      smallBlock, isThreeParts)
+      smallBlock, partM1)
     val partIs1 = isMulti && partIdx === 1.U
-    val partIs2 = isThreeParts && partIdx === 2.U
-    val cemSel = Mux(partIs2, cem2, Mux(partIs1, cem1, cem0))
-    val nSel = Mux(partIs2, n2, Mux(partIs1, n1, n0))
-    val epOffset = Mux(partIs2, (n0.pad(5) + n1.pad(5))(4, 0),
-      Mux(partIs1, n0.pad(5), 0.U(5.W)))
+    val partIs2 = (isThreeParts || isFourParts) && partIdx === 2.U
+    val partIs3 = isFourParts && partIdx === 3.U
+    val cemSel = Mux(partIs3, cem3,
+      Mux(partIs2, cem2, Mux(partIs1, cem1, cem0)))
+    val nSel = Mux(partIs3, n3,
+      Mux(partIs2, n2, Mux(partIs1, n1, n0)))
+    val offset1 = n0.pad(6)
+    val offset2 = offset1 + n1.pad(6)
+    val offset3 = offset2 + n2.pad(6)
+    val epOffset = Mux(partIs3, offset3,
+      Mux(partIs2, offset2, Mux(partIs1, offset1, 0.U(6.W))))
 
     // ------------------------- weights -------------------------------
     val rev = VecInit(block.asBools.reverse).asUInt

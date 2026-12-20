@@ -194,9 +194,10 @@ constexpr uint32_t TEXTURE_FORMAT_D32_SFLOAT = 15;
 // G6.6h/G6.6r/G6.6r.2: bounded ASTC 2D formats (16-byte blocks).  Supported
 // footprints are the 14 standard 2D footprints plus eight bounded
 // non-standard 2D footprints (6x4, 4x6, 7x5, 8x7, 9x8, 9x9, 11x9, 11x11) in
-// UNORM (even) and sRGB (odd) variants.  One to three partitions and the LDR
-// endpoint modes are supported; four partitions, reserved footprint IDs
-// 60..63 and HDR modes without TEXTURE_FLAG_ASTC_HDR are rejected loudly.
+// UNORM (even) and sRGB (odd) variants.  One to four partitions and the LDR
+// endpoint modes are supported; dual-plane four-partition blocks, blocks
+// requiring more than 18 endpoint values, reserved footprint IDs 60..63 and
+// HDR modes without TEXTURE_FLAG_ASTC_HDR are rejected loudly.
 constexpr uint32_t TEXTURE_FORMAT_ASTC_4X4_UNORM = 16;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_4X4_SRGB = 17;
 constexpr uint32_t TEXTURE_FORMAT_ASTC_6X6_UNORM = 18;

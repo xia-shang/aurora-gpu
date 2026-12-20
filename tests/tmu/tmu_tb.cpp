@@ -13,6 +13,7 @@
 #include "../../sw/vulkan/src/backend/bc_decode.h"
 #include "../../sw/vulkan/src/backend/astc_decode.h"
 #include "../../tests/astc_test_blocks.h"
+#include "../../tests/astc_random_blocks.h"
 
 #include <algorithm>
 #include <array>
@@ -1686,6 +1687,70 @@ int main(int argc, char **argv) {
       pulseInvalidate();
       std::snprintf(name, sizeof name, "ASTC bilinear %s", tb.name);
       runModelCase(name, dab, false, true, 0xff, u, v);
+    }
+    // G6.6r.3 random differential: the shared fixed corpus exercises the
+    // C++ exact model and the Scala-generated AstcDecode RTL bit-for-bit,
+    // including four-partition structured blocks and illegal/edge encodings.
+    {
+      int random_bad = 0;
+      int random_valid = 0;
+      int random_reject = 0;
+      uint32_t idx = 0;
+      for (const AstcRandomBlock &rb : kAstcRandomBlocks) {
+        uint8_t blk[16];
+        hexblk(rb.hex, blk);
+        uint32_t bw = 4, bh = 4;
+        aurora::tex::astc_block_dims(rb.fmt, &bw, &bh);
+        Desc dr;
+        dr.base = 0x38000 + (idx & 0xFu) * 0x40u;
+        dr.width = bw; dr.height = bh; dr.pitch = 16; dr.format = rb.fmt;
+        dr.flags = rb.hdr ? (1u << 31) : 0u;
+        putBlock(dr.base, dr.pitch, 0, 0, 16, blk);
+        writeDesc(0x900, dr);
+        pulseInvalidate();
+        uint32_t ru[32]{}, rv[32]{};
+        for (int l = 0; l < 32; l++) {
+          uint32_t x = static_cast<uint32_t>(l) % bw;
+          uint32_t y = (static_cast<uint32_t>(l) / bw) % bh;
+          std::memcpy(&ru[l], &x, 4);
+          std::memcpy(&rv[l], &y, 4);
+        }
+        aurora::tex::Rgba8 probe{};
+        const bool valid = aurora::tex::decode_astc(
+            rb.fmt, blk, 0, 0, &probe, rb.hdr != 0);
+        Sample got = runTmu(true, 0x900, 0xffffffffu, ru, rv, 200000);
+        if (!valid) {
+          random_reject++;
+          if (!got.fault || got.code != 1) {
+            if (random_bad < 4)
+              std::printf("FAIL ASTC random reject #%u fmt=%u hdr=%u "
+                          "fault=%d code=%u\n",
+                          idx, rb.fmt, rb.hdr, got.fault ? 1 : 0, got.code);
+            random_bad++;
+          }
+        } else {
+          random_valid++;
+          bool lane_ok = !got.fault;
+          for (int l = 0; l < 32 && lane_ok; l++) {
+            auto want = modelSample(dr, 3, false, ru[l], rv[l]);
+            lane_ok = got.r[l] == want[0] && got.g[l] == want[1] &&
+                      got.b[l] == want[2] && got.a[l] == want[3];
+          }
+          if (!lane_ok) {
+            if (random_bad < 4)
+              std::printf("FAIL ASTC random decode #%u fmt=%u hdr=%u "
+                          "fault=%d code=%u\n",
+                          idx, rb.fmt, rb.hdr, got.fault ? 1 : 0, got.code);
+            random_bad++;
+          }
+        }
+        idx++;
+      }
+      char rname[160];
+      std::snprintf(rname, sizeof rname,
+                    "ASTC random corpus %d blocks (%d valid / %d rejected)",
+                    static_cast<int>(idx), random_valid, random_reject);
+      check(random_bad == 0, rname);
     }
     // ASTC mip ladder: 8x8 format16 (4 blocks, pitch 32) then a 4x4 block at
     // base + 64; mip 1 selection via explicit LOD.

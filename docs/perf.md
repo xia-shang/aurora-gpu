@@ -377,14 +377,15 @@ Nsight PC-sampling replacement.
 
 G6.6j array layers reuse the same TMU/cache counters and path (the layer
 offset is added to the mip base address; no new performance register).
-G6.6l/G6.6p/G6.6q/G6.6r/G6.6r.2 volume/TXL 3D, anisotropy, shared-L1T,
-all-14 standard ASTC LDR + bounded non-standard/1..3-partition/HDR-profile
-decode and partial ASTC copy paths likewise reuse these counters (and the
-`L1T_SHARED_*` window when the opt-in shared cache is enabled); no new TMU perf
-register or host MMIO window is added.  G6.6s adds the separate `TMU_SLICE_*`
+G6.6l/G6.6p/G6.6q/G6.6r/G6.6r.2/G6.6r.3 volume/TXL 3D, anisotropy,
+shared-L1T, all-14 standard ASTC LDR + bounded
+non-standard/1..4-partition/HDR-profile decode and partial ASTC copy paths
+likewise reuse these counters (and the `L1T_SHARED_*` window when the opt-in
+shared cache is enabled); no new TMU perf register or host MMIO window is
+added.  G6.6s adds the separate `TMU_SLICE_*`
 requester-context window (§3.18a) and keeps the shared sampler/cache totals in
 these per-CU rows.  The raw `texture_volsurf_diff_sim` row records its cycles
-in the G6.6r/G6.6r.2 evidence tables in `docs/06-verification.md`.
+in the G6.6r/G6.6r.2/G6.6r.3 evidence tables in `docs/06-verification.md`.
 Reading a trace entry: write the entry index to `0x074`, then read
 `0x078..0x08c`. Reading a PC entry: write `0x090`, read `0x094/0x098`.
 
