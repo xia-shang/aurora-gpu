@@ -22,6 +22,9 @@
 # cache into build/rtl-shared-l1t, build/rtl-blocks-shared-l1t and
 # build/obj_dir_shared_l1t/aurora_sim (combine with AURORA_WIDE_SIM=1 for the
 # 2-CU wide shared profile in *-wide/*_wide directories; default unchanged).
+# AURORA_ROP_WIDE=1 builds the opt-in G6.5j wide ROP profile into
+# build/rtl-rop-wide, build/rtl-blocks-rop-wide and
+# build/obj_dir_rop_wide/aurora_sim (default unchanged).
 #
 #   scripts/build_sim.sh                    # incremental block flow
 #   SKIP_RTL=1 scripts/build_sim.sh         # reuse existing SV
@@ -92,6 +95,11 @@ done
 WIDE_SIM=0
 SHARED_MMU=0
 SHARED_L1T=0
+ROP_WIDE=0
+case "${AURORA_ROP_WIDE:-0}" in
+  1|true|TRUE|yes|YES) ROP_WIDE=1; export AURORA_ROP_WIDE=1 ;;
+  *) ROP_WIDE=0 ;;
+esac
 case "${AURORA_SHARED_MMU:-0}" in
   1|true|TRUE|yes|YES) SHARED_MMU=1; export AURORA_SHARED_MMU=1 ;;
   *) SHARED_MMU=0 ;;
@@ -121,7 +129,28 @@ if [[ "$SHARED_L1T" == 1 && "$SHARED_MMU" == 1 ]]; then
   echo "build_sim.sh: AURORA_SHARED_L1T and AURORA_SHARED_MMU are separate opt-in builds; set only one" >&2
   exit 2
 fi
-if [[ "$SHARED_L1T" == 1 ]]; then
+if [[ "$ROP_WIDE" == 1 && ( "$SHARED_L1T" == 1 || "$SHARED_MMU" == 1 ) ]]; then
+  echo "build_sim.sh: AURORA_ROP_WIDE and the shared L1T/MMU profiles are separate opt-in builds; set only one" >&2
+  exit 2
+fi
+if [[ "$ROP_WIDE" == 1 ]]; then
+  # Opt-in G6.5j wide ROP profile in its own RTL/block/object directories so
+  # the default build and every checked-in cycle contract are untouched.
+  if [[ "$WIDE_SIM" == 1 ]]; then
+    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-rop-wide-wide}"
+    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_rop_wide_wide}"
+    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-rop-wide-wide}"
+    JOBS="${JOBS:-1}"
+  else
+    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-rop-wide}"
+    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_rop_wide}"
+    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-rop-wide}"
+    JOBS="${JOBS:-2}"
+  fi
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+elif [[ "$SHARED_L1T" == 1 ]]; then
   # Opt-in shared L1T texture cache profile, with or without the 2-CU wide
   # model, in its own RTL/block/object directories so the default build and
   # its cycle contracts are untouched.
@@ -235,7 +264,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T rop_wide=$ROP_WIDE mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2

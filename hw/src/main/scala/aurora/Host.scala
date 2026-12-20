@@ -624,6 +624,26 @@ object HostRegs {
   val SECTOR_L2_MASK_MERGES = 0x1d7c // RO L2 MSHR merges that widened the mask
   val SECTOR_END = 0x1d80
 
+  // G6.5j opt-in wide ROP profile evidence window (0x1d80..0x1da7), in the
+  // free tail between the G3.5d SECTOR block and the COPY/FILL window at
+  // 0x1e00. `ROP_WIDE_CFG` is RO geometry/capability; `ROP_WIDE_CTL` selects
+  // the job profile (bits[1:0]: 0 serial default, 1 wide dual-lane profile;
+  // 2/3 reserved and rejected by the ROP with fault 3). Counters are per-job
+  // (cleared at each ROP start) and are zero for mode 0.
+  val ROP_WIDE_BASE = 0x1d80
+  val ROP_WIDE_CFG = 0x1d80        // RO bit0 supported, [3:1] lanes, [7:4] ver,
+                                   //    [15:8] max frags per pair
+  val ROP_WIDE_CTL = 0x1d84        // RW [1:0] profile mode
+  val ROP_WIDE_JOBS = 0x1d88       // RO jobs that ran with wide mode enabled
+  val ROP_WIDE_FAST_JOBS = 0x1d8c  // RO jobs that completed >=1 dual-lane pair
+  val ROP_WIDE_PAIRS = 0x1d90      // RO fragment pairs processed dual-lane
+  val ROP_WIDE_FAST_FRAGS = 0x1d94 // RO fragments processed dual-lane (2*pairs)
+  val ROP_WIDE_FALLBACK_FRAGS = 0x1d98 // RO fragments completed by serial path
+  val ROP_WIDE_HAZARD_PAIRS = 0x1d9c   // RO pairs with a shared line/pixel hazard
+  val ROP_WIDE_COLLISIONS = 0x1da0 // RO pairs whose lanes hit the same pixel
+  val ROP_WIDE_COLOR_SKIPS = 0x1da4 // RO colour RMWs skipped by a zero mask
+  val ROP_WIDE_END = 0x1da8
+
   // A5b/A5c bounded COPY/FILL engine evidence window (0x1e00..0x1e73), in the
   // free tail after the extended L2 slice/QoS windows and before the
   // assembler window at 0x2000. Counters are free-running since block reset;

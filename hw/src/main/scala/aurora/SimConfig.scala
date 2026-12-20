@@ -77,6 +77,11 @@ object SimConfig {
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simUseMmu = simSharedMmu || sys.env.get("AURORA_USE_MMU")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G6.5j opt-in bounded wide ROP profile (config + env/build knob). The
+    // default false keeps the serial ROP path and every checked-in cycle
+    // contract; `AURORA_ROP_WIDE=1` builds and enables the dual-lane profile.
+    val simRopWide = sys.env.get("AURORA_ROP_WIDE")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G6.6q opt-in shared read-only L1T texture cache across CU TMUs. Its
     // geometry is bounded and overridable for directed A/B builds; the default
     // fast build keeps each CU's private 4 KiB cache and cycle contracts.
@@ -101,6 +106,7 @@ object SimConfig {
       l2Banked = simL2Banked, l2Qos = simL2Qos,
       lsuSlots = simLsuSlots, useMmu = simUseMmu,
       sharedMmu = simSharedMmu,
+      ropWide = simRopWide,
       sharedL1t = simSharedL1t, sharedL1tBytes = simSharedL1tBytes,
       sharedL1tWays = simSharedL1tWays,
       sharedL1tMshrEntries = simSharedL1tMshrs)

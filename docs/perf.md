@@ -74,8 +74,9 @@ All performance counters live in the `0x0200..0x12ff`, `0x1300..0x1348`,
 `0x14e0..0x14f4`, `0x1520..0x1558`, `0x1560..0x1598` (L1D v2),
 `0x15b0..0x15e8` (L1I v2), `0x15ec..0x15fc` (multi-level Hi-Z evidence),
 `0x16c0..0x16dc` (A3b L2 pipe), `0x1b00..0x1cff` (extended 16-slice L2
-counters), `0x1d00..0x1d27` (A3b scheduler/bank counters) and
-`0x1d40..0x1d7c` (G3.5d sector-fill evidence) MMIO windows,
+counters), `0x1d00..0x1d27` (A3b scheduler/bank counters),
+`0x1d40..0x1d7c` (G3.5d sector-fill evidence) and
+`0x1d80..0x1da7` (G6.5j wide ROP evidence) MMIO windows,
 are cleared by `PERF_CTL.clear`, and
 are free-running between clears. A script that runs several kernels can
 therefore be sampled once at the end (all counters aggregate) while the trace
@@ -653,8 +654,10 @@ and no reads, instead of `P` fragment iterations. In the directed
 40x30 RGBA8 + D32 + stencil clear, 1200 pixels of three targets complete in
 846 cycles and 169 line writes, i.e. 1.42 target-pixels/cycle including all
 three attachments; the per-fragment path costs 8–10 cycles/pixel. The
-delivered fragment-path throughput is still one pixel per iteration (the
-4–8 px/cycle target is open, §9). With `ROP_SAMPLES = 4` or `8` the depth
+default fragment-path throughput is still one pixel per iteration; G6.5j adds
+an opt-in bounded dual-lane profile for normal 1× fragments (§3.19), while
+full 4–8 px/cycle throughput and wide MSAA pairing remain open. With
+`ROP_SAMPLES = 4` or `8` the depth
 array is N × 4 bytes/pixel (N interleaved u32 samples) and each colour target
 stores N samples in its own format: 4 bytes/sample for RGBA8/RGB10A2/sRGB8,
 8 bytes/sample for RGBA16 (`ROP_COLOR_FORMAT* = 3`), so an RGBA16 pixel is
@@ -1256,6 +1259,37 @@ per-requester block `0x1f40..0x1f7f` holds four words (`reqs`, `hits`,
 read zero. `PERF_CTL.clear` clears the counters (geometry constants remain).
 The per-CU `PERF_CU_TMU_*` rows still report that CU port's request/hit/miss
 counts in shared mode.
+
+### 3.19 G6.5j opt-in wide ROP profile window (`0x1d80..0x1da7`)
+
+This ten-register window occupies the free tail after the G3.5d `SECTOR_*`
+block and before the COPY/FILL window at `0x1e00` (disjointness checked by
+`tests/test_host_regs.py`). `ROP_WIDE_CFG` reads `{max_frags_per_pair=2,
+version=1, max_lanes=2|1, build_supported}`; `ROP_WIDE_CTL` bits `[1:0]` select
+the job profile (`0` serial default, `1` wide profile; `2/3` fault 3, and
+mode 1 faults 3 on a build with `AuroraConfig.ropWide=false`). The remaining
+eight counters are per-job ROP evidence, reset at each `ROP_START` and zero
+for mode 0: `ROP_WIDE_JOBS` (job ran with wide mode enabled),
+`ROP_WIDE_FAST_JOBS` (at least one dual-lane pair completed),
+`ROP_WIDE_PAIRS`, `ROP_WIDE_FAST_FRAGS`,
+`ROP_WIDE_FALLBACK_FRAGS` (fragments completed by the serialized path while
+wide mode was enabled, including odd tails and ineligible MSAA/early-Z/
+resolve/clear/MRT jobs), `ROP_WIDE_HAZARD_PAIRS` (pairs sharing a pixel or an
+active attachment line), `ROP_WIDE_COLLISIONS` (same-pixel pairs) and
+`ROP_WIDE_COLOR_SKIPS` (zero-write-mask colour RMWs skipped on either path).
+The opt-in build (`AURORA_ROP_WIDE=1 scripts/build_sim.sh`) uses separate
+`build/rtl-rop-wide*`/`build/rtl-blocks-rop-wide*`/`build/obj_dir_rop_wide*`
+directories; default builds keep `ROP_WIDE_CFG.bit0=0`, all counters zero and
+the serial cycle contracts byte-for-byte. Standalone opt-in measurements on
+the module bench are 1.06x (independent lines 201->190 cycles), 1.46x
+(same-line 201->138), 1.18x (same-pixel collision 123->104), 1.44x/1.45x
+(D24S8 101->70 / D32 125->86), 1.23x (all four colour formats 69->56), 1.34x
+(odd tail 126->94), 1.20x (query 77->64), 1.28x (bounds/bias 73->57) and 1.13x
+(MSAA zero-mask skip 51->45); fallback clear/early-Z/resolve cycles are
+unchanged (81/65/1,025), and a sparse mixed lane-pass case is 65 vs 59 cycles.
+The full-system opt-in simulator row remains skip-77 until that separate build
+is produced; see [docs/06-verification.md](06-verification.md) §9 and
+[docs/vulkan-rtl-backend.md](vulkan-rtl-backend.md) §5.9.
 
 ## 4. Commands
 

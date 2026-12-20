@@ -20,15 +20,19 @@ atomics, G4.2f L2 ECC scrub-on-read + bounded cache-policy hints, A5c
 COPY/FILL byte-granular memmove/scatter-gather/firmware producer, G2.9b
 all-selector 64-bit global/shared atomics, G6.6p 3D/volume/shadow-compare
 anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives,
-A4a/A1e graphics MMU translation and the bounded Vulkan 1.3 `copy_commands2`
-copy/blit/resolve increment. Combined evidence is in
-[`06-verification.md`](06-verification.md) §9: 148 CTest entries / 87 `SKIP_RETURN_CODE`
-rows without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'`
-configured 59 rows (focused affected rows 23/23 passed in 3.96 s; the two
-existing skips are `shared_mmu_unit` and `cts_deqp_api`), Python 583 tests / 5
-skipped; default contracts re-checked unchanged (vecadd 1,018 / saxpy 6,138 /
+A4a/A1e graphics MMU translation, the bounded Vulkan 1.3 `copy_commands2`
+copy/blit/resolve increment and the opt-in G6.5j bounded dual-lane 1x ROP
+profile. Combined evidence is in
+[`06-verification.md`](06-verification.md) §9: configure + CTest
+`--show-only=json-v1` reports 164 rows / 98 `SKIP_RETURN_CODE` entries
+without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'`
+configured 61 rows, Python 620 tests / 5 skipped; G6.5j opt-in wide ROP
+evidence and default cycle contracts (vecadd 1,018 / saxpy 6,138 /
 shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
-`max_pending=2`; L1D 410; L1I 306; L2 1,064).
+`max_pending=2`; L1D 410; L1I 306; L2 1,064) are recorded there. The opt-in
+wide RTL is covered by the standalone `rop_wide_bench_rtl` (41/41 byte/counter
+jobs with measured cycle deltas); the full-system `AURORA_ROP_WIDE=1`
+simulator/raw row remains a documented skip-77 gap at this bounded increment.
 Merged on master:
 - **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
   indexed draw, restart, adjacency, instancing/divisors, wide lines 1..8),
@@ -48,7 +52,11 @@ Merged on master:
   256, bounded 4x/8x MSAA derivatives; compute-based geometry staging (no
   hardware GS/TS); `GfxMemTranslator` per-context/shared Sv39 translation of
   rasterizer/ROP/primitive-assembler buffers with `GFX_VM_*`/fault `0x5c`
-  evidence.
+  evidence; G6.5j adds an opt-in bounded dual-lane 1x ROP profile
+  (`AuroraConfig.ropWide`, `AURORA_ROP_WIDE=1`, `ROP_WIDE_*` host window) with
+  pair-local depth/stencil/colour line buffers, exact same-pixel/same-line
+  ordering and serialized fallback for MSAA/MRT/early-Z/clear/resolve, while
+  the default remains serial and full 4–8 px/cycle throughput stays open.
 - **Vulkan 1.3 graphics + general compute ICD:** dynamic rendering/render
   passes (MRT/shared depth, 4x/8x MSAA), descriptor indexing/BDA subsets
   (host-only BDA; RTL narrow-address rejected), indirect draw/dispatch and
@@ -313,7 +321,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Top-left owner rule, 2×2 quads, perspective/noperspective varyings, bounded derivatives, scissor and shared-edge exactness landed; G6.5i adds averaged centroid and bounded 4×/8× MSAA derivatives (unqualified plane at the pixel-centre/selected-sample anchor, including centroid-qualified inputs; flat/third/point/line derivatives rejected loudly) | `raster_rules_rtl`, `perspective_rtl`/`perspective2_rtl`, `derivatives_rtl`, `msaa_centroid_deriv_*`, assembler random corpus; loud derivative negative matrix |
 | M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | 1× and per-sample 4×/8× stencil-aware early-Z (invariant stencil) + multi-level 8×8/16×16/32×32 depth/stencil Hi-Z + inclusive bounds/constant bias/clamp + all eight exact depth compares (EQUAL/NOTEQUAL/NEVER/ALWAYS per fragment/sample; NOTEQUAL same-draw depth writes deferred loudly) landed; stencil-mutating shadow state remains open | `earlyz_rtl`/`hiz_rtl`/`earlyz_stencil_rtl`/`hiz_multi_rtl`/`earlyz_msaa_rtl` byte-exact colour+depth/stencil; conservative depth/stencil tile differential; loud rejection matrix |
 | M4 | Stencil + D24S8/D32S8 and stencil ops | D24S8/D32S8 stencil ops, write masks, fast clear, per-sample MSAA stencil, stencil-aware early-Z and bounded per-tile stencil metadata for invariant-stencil Hi-Z landed; mutating-stencil early-Z shadow state and full CTS subset remain open | ROP v2 format/stencil TB, `msaa_stencil_rtl`, `earlyz_stencil_rtl`; CTS subset |
-| M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | ROP v2 RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 formats, nine blend modes, write masks, fast clear, D24/D32 depth/stencil and 1-4 MRT landed; one fragment/iteration throughput, blend factor/op pairs outside the nine modes and full CTS subset open | ROP v2 TB/random model, `rop_v2_rtl`/`mrt_rtl`, format × blend matrix vs reference |
+| M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | ROP v2 RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 formats, nine blend modes, write masks, fast clear, D24/D32 depth/stencil and 1-4 MRT landed; default serial one fragment/iteration plus opt-in G6.5j bounded dual-lane 1x profile landed (pair-local line buffers, exact collision ordering, serialized MSAA/MRT/early-Z/resolve fallback); wide MSAA/early-Z pairing, full 4–8 px/cycle throughput, blend factor/op pairs outside the nine modes and full CTS subset open | ROP v2 TB/random model, `rop_v2_rtl`/`mrt_rtl`, `rop_wide_bench_rtl`/`rop_wide_raw_rtl`, format × blend matrix vs reference |
 | M6 | 4× MSAA on RTL + resolve; 8× important | 4×/8× RTL fixed-pattern MSAA, exact resolve, per-sample D24S8/D32S8 stencil, fast clear, non-RGBA8 colour/depth-stencil resolve breadth, per-sample/fractional/centroid shading, alpha-to-coverage ordered target-0 threshold masks and alpha-to-one format-max alpha landed; per-sample early-Z/Hi-Z, MSAA derivatives and averaged-centroid subsets open | `msaa_rtl`, `msaa_stencil_rtl`, `msaa_breadth_rtl`, `sample_shading_rtl`, `centroid_fractional_rtl` byte-exact differentials; negative matrix |
 | M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes with bounded U/V/W anisotropy, seamless cross-face cube filtering, bounded rotated elliptical anisotropy, compare+anisotropy and implicit-LOD cube shadow compare landed; 1 TMU/CU, anisotropy beyond the bounded 1/2/4/8-tap ellipse/3D budget, GLSL 3D-shadow surface, ASTC HDR/other block sizes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
 | M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), non-RGBA8 colour/depth-stencil resolve breadth landed; one subpass; bounded `VK_KHR_copy_commands2` core+KHR copy2/blit2/resolve2 landed (buffer/image/buffer-image copy2 with mips/layers/3D slices/padded pitches/compressed full-mip image copy, nearest/linear RGBA8 blit2, existing full-image 4×/8× colour resolve2 with real RTL ROP resolve; pNext transform chains, format conversion, depth/stencil copies, multisampled copies and other blit formats rejected loudly); dynamic render-pass resolve/stencil/combined depth-stencil attachments, input attachments and full CTS subset open | `vkCmdBeginRendering`/MRT/subpass tests, `dynamic_rendering_mrt_rtl`, `copy_commands2_host`, `copy_commands2_negative_host`, `copy_commands2_rtl` byte-exact differential (2,336 B, 0 diffs); negative matrix |

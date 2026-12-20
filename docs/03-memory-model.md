@@ -1060,6 +1060,39 @@ reject loudly at draw validation. Derivative-producing records and G6.2e
 deferred loudly, so the extension line is never lost by ROP record
 compaction).
 
+**G6.5j opt-in wide ROP profile (`ropWide`, `AURORA_ROP_WIDE=1`).** The
+default ROP remains the serial 1-fragment/iteration path with every checked-in
+cycle contract. A separate opt-in build (`AuroraConfig.ropWide=true`) accepts
+`ROP_WIDE_CTL` mode 1 (`0x1d84`; mode 0 is serial, modes 2/3 and mode 1 on a
+build without `ropWide` fault 3 before touching memory). For normal 1×
+single-target fragment jobs (no clear, early-Z/Hi-Z, MSAA, MRT or
+colour/depth/stencil resolve) the ROP fetches two consecutive 64-byte fragment
+records into lane registers and executes both lanes' stencil/depth test and
+colour blend in the same cycle. Each attachment (depth, optional separate
+stencil, colour) owns two pair-local 64-byte line buffers: lane 0 uses slot 0
+and lane 1 uses slot 0 for a shared line or slot 1 for a distinct line. The
+pair reads each unique line once, writes each dirty line once with the union
+of the two lanes' byte strobes, and updates the line buffers in strict lane
+order. Lane 1's stencil/depth test and blend read the post-lane-0 line buffer,
+so same-pixel/same-sample read-modify-write blends, depth writes, packed
+D24S8 or separate D32 stencil operations, bounds/bias, write masks and colour
+formats are exactly the serial ordering. Different pixels in one line coalesce
+their writes; distinct lines serialize their memory transactions on the
+existing single-outstanding 512-bit port. An out-of-range lane pair falls back
+to the serial path at the pair's first fragment, preserving partial effects
+and fault code 2; an odd tail fragment also uses the serial path. Clear,
+early-Z/Hi-Z compaction, MSAA (including its resolve/depth/stencil resolve
+jobs) and MRT jobs stay on the exact serial path when wide mode is selected,
+with an opt-in zero-write-mask colour-RMW skip (`wideColorSkips`). All wide
+line buffers are flushed to memory before the job finishes, so resolve,
+query and clear jobs observe coherent attachments. The 64-bit occlusion-query
+RMW remains the existing single line read/modify/write at the end of the
+fragment loop; query accumulation over wide pairs is exact. The profile is
+bounded to two lanes on the normal 1× path; 4–8 fragment/cycle throughput,
+wide MSAA pairing, early-Z/Hi-Z pairing and per-fragment atomics remain open.
+Evidence is in `docs/06-verification.md` §9 and the `ROP_WIDE_*` window in
+`docs/perf.md` §3.5b.
+
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.
 - Global 1/2/4/8/16-byte accesses must be naturally aligned. The emulator

@@ -143,6 +143,9 @@ class RopConfig(c: AuroraConfig) extends Record {
   // before blending and storage.
   val alphaToCoverage = Bool()
   val alphaToOne = Bool()
+  // G6.5j opt-in wide profile selector: 0 serial default, 1 dual-lane wide
+  // profile; 2/3 reserved (fault 3). The build capability is AuroraConfig.ropWide.
+  val wideMode = UInt(2.W)
 
   val elements: SeqMap[String, Data] = SeqMap(
     "fragBase"         -> fragBase,
@@ -208,7 +211,8 @@ class RopConfig(c: AuroraConfig) extends Record {
     "resolveDepthBase" -> resolveDepthBase,
     "resolveStencilBase" -> resolveStencilBase,
     "alphaToCoverage" -> alphaToCoverage,
-    "alphaToOne"     -> alphaToOne
+    "alphaToOne"     -> alphaToOne,
+    "wideMode"       -> wideMode
   )
 }
 
@@ -459,7 +463,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   // More than 22 states no longer fit Scala's pattern arity, so index the
   // Enum explicitly (the same style PrimitiveAssembler uses).
-  private val stEnc = Enum(58)
+  private val stEnc = Enum(66)
   val sIdle = stEnc(0)
   val sFragReq = stEnc(1)
   val sFragWait = stEnc(2)
@@ -517,6 +521,15 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sHzL2Acc = stEnc(54)
   val sEzSideWr = stEnc(55)
   val sEzSideWrWait = stEnc(56)
+  // G6.5j opt-in wide dual-lane pair path.
+  val sWFragReq0 = stEnc(57)
+  val sWFragWait0 = stEnc(58)
+  val sWFragReq1 = stEnc(59)
+  val sWFragWait1 = stEnc(60)
+  val sWStep = stEnc(61)
+  val sWWait = stEnc(62)
+  val sWAdvance = stEnc(63)
+  val sWFragEnd = stEnc(64)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -686,6 +699,55 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sampleStencilNew = RegInit(VecInit(Seq.fill(8)(0.U(8.W))))
   val sampleStencilDirty = RegInit(0.U(8.W))
 
+  // G6.5j opt-in wide profile state and per-job evidence.
+  val wideJobEnabled = RegInit(false.B)
+  val widePairActive = RegInit(false.B)
+  val wideJobs = RegInit(0.U(32.W))
+  val wideFastJobs = RegInit(0.U(32.W))
+  val widePairs = RegInit(0.U(32.W))
+  val wideFastFrags = RegInit(0.U(32.W))
+  val wideFallbackFrags = RegInit(0.U(32.W))
+  val wideHazardPairs = RegInit(0.U(32.W))
+  val wideCollisions = RegInit(0.U(32.W))
+  val wideColorSkips = RegInit(0.U(32.W))
+  // Two fragment lanes and their pair-local read/modify/write line buffers.
+  // Slot 0 holds lane 0's line and slot 1 holds lane 1's line when it owns a
+  // distinct line; same-line lane 1 updates slot 0 in order. The pair writes
+  // each dirty line once with the union of the lanes' byte strobes.
+  val wLine0 = RegInit(0.U(c.dataBits.W))
+  val wLine1 = RegInit(0.U(c.dataBits.W))
+  val wX0 = RegInit(0.U(32.W))
+  val wY0 = RegInit(0.U(32.W))
+  val wDepth0 = RegInit(0.U(32.W))
+  val wColor0 = RegInit(0.U(32.W))
+  val wColor64_0 = RegInit(0.U(64.W))
+  val wX1 = RegInit(0.U(32.W))
+  val wY1 = RegInit(0.U(32.W))
+  val wDepth1 = RegInit(0.U(32.W))
+  val wColor1 = RegInit(0.U(32.W))
+  val wColor64_1 = RegInit(0.U(64.W))
+  val wPass0 = RegInit(false.B)
+  val wPass1 = RegInit(false.B)
+  val wStep = RegInit(0.U(4.W))
+  val wdData0 = RegInit(0.U(c.dataBits.W))
+  val wdData1 = RegInit(0.U(c.dataBits.W))
+  val wdStrb0 = RegInit(0.U(64.W))
+  val wdStrb1 = RegInit(0.U(64.W))
+  val wdDirty0 = RegInit(false.B)
+  val wdDirty1 = RegInit(false.B)
+  val wsData0 = RegInit(0.U(c.dataBits.W))
+  val wsData1 = RegInit(0.U(c.dataBits.W))
+  val wsStrb0 = RegInit(0.U(64.W))
+  val wsStrb1 = RegInit(0.U(64.W))
+  val wsDirty0 = RegInit(false.B)
+  val wsDirty1 = RegInit(false.B)
+  val wcData0 = RegInit(0.U(c.dataBits.W))
+  val wcData1 = RegInit(0.U(c.dataBits.W))
+  val wcStrb0 = RegInit(0.U(64.W))
+  val wcStrb1 = RegInit(0.U(64.W))
+  val wcDirty0 = RegInit(false.B)
+  val wcDirty1 = RegInit(false.B)
+
   val colorLine = RegInit(0.U(c.dataBits.W))
   val depthLine = RegInit(0.U(c.dataBits.W))
   val stencilLine = RegInit(0.U(c.dataBits.W))
@@ -732,6 +794,14 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   io.zHzL2TilesRejected := zHzL2TilesRejected
   io.zHzLevels := zHzLevels
   io.queryLast := queryLast
+  io.wideJobs := wideJobs
+  io.wideFastJobs := wideFastJobs
+  io.widePairs := widePairs
+  io.wideFastFrags := wideFastFrags
+  io.wideFallbackFrags := wideFallbackFrags
+  io.wideHazardPairs := wideHazardPairs
+  io.wideCollisions := wideCollisions
+  io.wideColorSkips := wideColorSkips
 
   // ------------------------------------------------------------- memory port
   io.mem.req.valid := false.B
@@ -900,6 +970,49 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val colorWordIdx = colorAddr(5, 2)
   val depthWordIdx = depthAddr(5, 2)
   val stencilByteIdx = stencilAddr(5, 0)
+
+  // ------------------------------------------------ wide pair helpers (G6.5j)
+  def wLanePixel(x: UInt, y: UInt): UInt =
+    (y.pad(32) * width.pad(32) + x.pad(32))(31, 0)
+  def wLaneColorAddr(x: UInt, y: UInt): UInt = {
+    val p = wLanePixel(x, y)
+    val fmt = colorFormatV(0)
+    val bpp = Mux(fmt === 3.U, 8.U(32.W), 4.U(32.W))
+    val off = (p.pad(c.addrBits) * bpp.pad(c.addrBits))(c.addrBits - 1, 0)
+    colorBaseV(0) + off
+  }
+  def wLaneDepthAddr(x: UInt, y: UInt): UInt = {
+    val p = wLanePixel(x, y)
+    depthBase + (p << 2).pad(c.addrBits)
+  }
+  def wLaneStencilAddr(x: UInt, y: UInt): UInt =
+    stencilBase + wLanePixel(x, y).pad(c.addrBits)
+
+  val wPixel0 = wLanePixel(wX0, wY0)
+  val wPixel1 = wLanePixel(wX1, wY1)
+  val wColorAddr0 = wLaneColorAddr(wX0, wY0)
+  val wColorAddr1 = wLaneColorAddr(wX1, wY1)
+  val wDepthAddr0 = wLaneDepthAddr(wX0, wY0)
+  val wDepthAddr1 = wLaneDepthAddr(wX1, wY1)
+  val wStencilAddr0 = wLaneStencilAddr(wX0, wY0)
+  val wStencilAddr1 = wLaneStencilAddr(wX1, wY1)
+  val wColorLine0 = alignDown64(wColorAddr0)
+  val wColorLine1 = alignDown64(wColorAddr1)
+  val wDepthLine0 = alignDown64(wDepthAddr0)
+  val wDepthLine1 = alignDown64(wDepthAddr1)
+  val wStencilLine0 = alignDown64(wStencilAddr0)
+  val wStencilLine1 = alignDown64(wStencilAddr1)
+  val wColorWordIdx0 = wColorAddr0(5, 2)
+  val wColorWordIdx1 = wColorAddr1(5, 2)
+  val wDepthWordIdx0 = wDepthAddr0(5, 2)
+  val wDepthWordIdx1 = wDepthAddr1(5, 2)
+  val wStencilByteIdx0 = wStencilAddr0(5, 0)
+  val wStencilByteIdx1 = wStencilAddr1(5, 0)
+  val wSameDepthLine = wDepthLine0 === wDepthLine1
+  val wSameStencilLine = wStencilLine0 === wStencilLine1
+  val wSameColorLine = wColorLine0 === wColorLine1
+  val wNeedDepthLine = depthEnable || (stencilEnable && depthFormat === 1.U)
+  val wNeedSepStencil = stencilEnable && depthFormat === 2.U
 
   // --------------------------------------------------------------- blending
   /** One blended channel.
@@ -1298,7 +1411,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     // G6.5h: alpha-to-coverage/alpha-to-one are 4x/8x MSAA fragment-job
     // features; 1x/other counts, clear and early-Z jobs fault loudly.
     ((io.cfg.alphaToCoverage || io.cfg.alphaToOne) &&
-      (!cfgMsaa || isClear || io.cfg.earlyZ))
+      (!cfgMsaa || isClear || io.cfg.earlyZ)) ||
+    // G6.5j wide profile selector: reserved modes 2/3 and mode 1 on a
+    // build compiled without the opt-in profile fault 3 loudly.
+    (io.cfg.wideMode > 1.U) ||
+    ((io.cfg.wideMode === 1.U) && !c.ropWide.B)
 
   // ------------------------------------------------------ fast-clear pattern
   val clrColor4Data = VecInit(Seq.tabulate(16)(i =>
@@ -1470,6 +1587,25 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         cleared := 0.U
         clearLines := 0.U
         cycles := 0.U
+        // G6.5j precompute pair-path eligibility from the job configuration.
+        val cfgWideOk = c.ropWide.B && (io.cfg.wideMode === 1.U)
+        val cfgWidePair =
+          cfgWideOk &&
+          !isClear && !io.cfg.earlyZ && !io.cfg.hizEnable &&
+          !msaaMode && !io.cfg.resolveEnable &&
+          !cfgDepthResolve && !cfgStencilResolve &&
+          io.cfg.colorCount === 1.U &&
+          io.cfg.fragCount >= 2.U
+        wideJobEnabled := cfgWideOk
+        widePairActive := cfgWidePair
+        wideJobs := Mux(cfgWideOk, 1.U, 0.U)
+        wideFastJobs := 0.U
+        widePairs := 0.U
+        wideFastFrags := 0.U
+        wideFallbackFrags := 0.U
+        wideHazardPairs := 0.U
+        wideCollisions := 0.U
+        wideColorSkips := 0.U
         fault := 0.U
         fragPass := false.B
         stencilDirty := false.B
@@ -1534,7 +1670,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           hzPix := 0.U
           state := sHzBuildStart
         }.otherwise {
-          state := sFragReq
+          state := Mux(cfgWidePair, sWFragReq0, sFragReq)
         }
       }
     }
@@ -2209,9 +2345,17 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
     // ------------------------------------------------------------ color blend
     is(sColorReq) {
-      io.mem.req.valid := true.B
-      io.mem.req.bits.addr := colorLineAddr
-      when(io.mem.req.ready) { state := sColorWait }
+      when(wideJobEnabled && writeMaskV(colorIdx).orR === false.B) {
+        // G6.5j wide profile: a target whose channel mask writes nothing needs
+        // no colour read/modify/write; sColorCheck still counts passing
+        // fragments/samples and advances the target cursor.
+        wideColorSkips := wideColorSkips + 1.U
+        state := sColorCheck
+      }.otherwise {
+        io.mem.req.valid := true.B
+        io.mem.req.bits.addr := colorLineAddr
+        when(io.mem.req.ready) { state := sColorWait }
+      }
     }
 
     is(sColorWait) {
@@ -2347,6 +2491,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
     // ----------------------------------------------------------------- next
     is(sNext) {
+      when(wideJobEnabled) {
+        wideFallbackFrags := wideFallbackFrags + 1.U
+      }
       when(idx + 1.U === fragCount) {
         when(earlyZ && countOut =/= 0.U) {
           state := sEzCountWr
@@ -2715,9 +2862,429 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       when(io.mem.resp.valid) { state := sFinish }
     }
 
+    // ------------------------------------- G6.5j opt-in wide dual-lane path
+    // Two fragment records are loaded into lane registers, their test/apply
+    // and blend/apply steps execute together, and each unique attachment line
+    // is read once and written once per pair. Lane 1 observes lane 0's updated
+    // line buffer (strict in-pair order) so same-pixel/same-line collisions
+    // are exact. Out-of-range pairs fall back to the serial path at the same
+    // index, preserving the original fault/partial-effect order.
+    is(sWFragReq0) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := fragAddr
+      when(io.mem.req.ready) { state := sWFragWait0 }
+    }
+
+    is(sWFragWait0) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        wLine0 := line
+        wX0 := wordOf(line, 0)
+        wY0 := wordOf(line, 1)
+        wDepth0 := wordOf(line, 2)
+        wColor0 := wordOf(line, 6)
+        wColor64_0 := Cat(wordOf(line, 8), wordOf(line, 7))
+        state := sWFragReq1
+      }
+    }
+
+    is(sWFragReq1) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := fragAddr + 64.U
+      when(io.mem.req.ready) { state := sWFragWait1 }
+    }
+
+    is(sWFragWait1) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        val lx1 = wordOf(line, 0)
+        val ly1 = wordOf(line, 1)
+        wLine1 := line
+        wX1 := lx1
+        wY1 := ly1
+        wDepth1 := wordOf(line, 2)
+        wColor1 := wordOf(line, 6)
+        wColor64_1 := Cat(wordOf(line, 8), wordOf(line, 7))
+        when(wX0 >= width.pad(32) || wY0 >= height.pad(32) ||
+             lx1 >= width.pad(32) || ly1 >= height.pad(32)) {
+          // Preserve serial fault/partial-effect order for out-of-range lanes.
+          state := sFragReq
+        }.otherwise {
+          wdDirty0 := false.B
+          wdDirty1 := false.B
+          wsDirty0 := false.B
+          wsDirty1 := false.B
+          wcDirty0 := false.B
+          wcDirty1 := false.B
+          wdStrb0 := 0.U
+          wdStrb1 := 0.U
+          wsStrb0 := 0.U
+          wsStrb1 := 0.U
+          wcStrb0 := 0.U
+          wcStrb1 := 0.U
+          wPass0 := false.B
+          wPass1 := false.B
+          wStep := 0.U
+          state := sWStep
+        }
+      }
+    }
+
+    is(sWStep) {
+      when(wStep === 0.U) {
+        when(!wNeedDepthLine) {
+          wStep := Mux(wNeedSepStencil, 2.U, 4.U)
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.addr := wDepthLine0
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.elsewhen(wStep === 1.U) {
+        when(wSameDepthLine || !wNeedDepthLine) {
+          wStep := Mux(wNeedSepStencil, 2.U, 4.U)
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.addr := wDepthLine1
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.elsewhen(wStep === 2.U) {
+        when(!wNeedSepStencil) {
+          wStep := 4.U
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.addr := wStencilLine0
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.elsewhen(wStep === 3.U) {
+        when(!wNeedSepStencil || wSameStencilLine) {
+          wStep := 4.U
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.addr := wStencilLine1
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.elsewhen(wStep === 4.U) {
+        // Dual-lane stencil/depth test and in-order line-buffer update.
+        val dWord0 = readWord(wdData0, wDepthWordIdx0)
+        val sVal0 = Mux(depthFormat === 2.U,
+          readByte(wsData0, wStencilByteIdx0), dWord0(31, 24))
+        val stOk0 = Mux(stencilEnable, stencilPass(sVal0), true.B)
+        val srcD0 = finalDepth(wDepth0)
+        val dstD0 = Mux(depthFormat === 2.U, dWord0, dWord0(23, 0).pad(32))
+        val depOk0 = Mux(depthEnable,
+          depthPass(srcD0, dstD0) && depthBoundsPass(srcD0), true.B)
+        val pass0 = stOk0 && depOk0
+        val op0 = Mux(!stOk0, stencilSfail,
+                      Mux(depOk0, stencilZpass, stencilZfail))
+        val rawSt0 = stencilApply(op0, sVal0)
+        val mergedSt0 = (rawSt0 & stencilWriteMask) |
+          (sVal0 & ~stencilWriteMask)
+        val sDirty0 = stencilEnable && (mergedSt0 =/= sVal0)
+        val dDirty0 = depthEnable && depthWrite && pass0
+        val sepSt0 = wNeedSepStencil && sDirty0
+        val wsLine0Out = Mux(sepSt0,
+          replaceByte(wsData0, wStencilByteIdx0, mergedSt0), wsData0)
+        val wsStrbAdd0 = Mux(sepSt0,
+          (1.U(64.W) << wStencilByteIdx0)(63, 0), 0.U(64.W))
+        val dWrite0 = dDirty0 || ((depthFormat === 1.U) && sDirty0)
+        val dNewWord0 = Mux(depthFormat === 2.U, srcD0,
+          Mux(depthFormat === 1.U,
+            Cat(Mux(sDirty0, mergedSt0, dWord0(31, 24)),
+                Mux(dDirty0, srcD0(23, 0), dWord0(23, 0))),
+            Cat(dWord0(31, 24),
+                Mux(dDirty0, srcD0(23, 0), dWord0(23, 0)))))
+        val dByteMask0 = Mux(depthFormat === 2.U, 0xF.U(4.W),
+          Mux(depthFormat === 1.U,
+            Mux(dDirty0, 0x7.U(4.W), 0.U(4.W)) |
+              Mux(sDirty0, 0x8.U(4.W), 0.U(4.W)),
+            0x7.U(4.W)))
+        val dStrobe0 = Mux(dWrite0,
+          pixelStrb(dByteMask0, wDepthWordIdx0), 0.U(64.W))
+        val dLine0Out = Mux(dWrite0,
+          replaceWord(wdData0, wDepthWordIdx0, dNewWord0), wdData0)
+
+        // Lane 1 starts from lane 0's updated slot when both share a line.
+        val dLine1Base = Mux(wSameDepthLine, dLine0Out, wdData1)
+        val sLine1Base = Mux(wSameStencilLine, wsLine0Out, wsData1)
+        val dWord1 = readWord(dLine1Base, wDepthWordIdx1)
+        val sVal1 = Mux(depthFormat === 2.U,
+          readByte(sLine1Base, wStencilByteIdx1), dWord1(31, 24))
+        val stOk1 = Mux(stencilEnable, stencilPass(sVal1), true.B)
+        val srcD1 = finalDepth(wDepth1)
+        val dstD1 = Mux(depthFormat === 2.U, dWord1, dWord1(23, 0).pad(32))
+        val depOk1 = Mux(depthEnable,
+          depthPass(srcD1, dstD1) && depthBoundsPass(srcD1), true.B)
+        val pass1 = stOk1 && depOk1
+        val op1 = Mux(!stOk1, stencilSfail,
+                      Mux(depOk1, stencilZpass, stencilZfail))
+        val rawSt1 = stencilApply(op1, sVal1)
+        val mergedSt1 = (rawSt1 & stencilWriteMask) |
+          (sVal1 & ~stencilWriteMask)
+        val sDirty1 = stencilEnable && (mergedSt1 =/= sVal1)
+        val dDirty1 = depthEnable && depthWrite && pass1
+        val sepSt1 = wNeedSepStencil && sDirty1
+        val wsLine1Updated = Mux(sepSt1,
+          replaceByte(sLine1Base, wStencilByteIdx1, mergedSt1), sLine1Base)
+        val wsStrbAdd1 = Mux(sepSt1,
+          (1.U(64.W) << wStencilByteIdx1)(63, 0), 0.U(64.W))
+        val dWrite1 = dDirty1 || ((depthFormat === 1.U) && sDirty1)
+        val dNewWord1 = Mux(depthFormat === 2.U, srcD1,
+          Mux(depthFormat === 1.U,
+            Cat(Mux(sDirty1, mergedSt1, dWord1(31, 24)),
+                Mux(dDirty1, srcD1(23, 0), dWord1(23, 0))),
+            Cat(dWord1(31, 24),
+                Mux(dDirty1, srcD1(23, 0), dWord1(23, 0)))))
+        val dByteMask1 = Mux(depthFormat === 2.U, 0xF.U(4.W),
+          Mux(depthFormat === 1.U,
+            Mux(dDirty1, 0x7.U(4.W), 0.U(4.W)) |
+              Mux(sDirty1, 0x8.U(4.W), 0.U(4.W)),
+            0x7.U(4.W)))
+        val dStrobe1 = Mux(dWrite1,
+          pixelStrb(dByteMask1, wDepthWordIdx1), 0.U(64.W))
+        val dLine1Updated = Mux(dWrite1,
+          replaceWord(dLine1Base, wDepthWordIdx1, dNewWord1), dLine1Base)
+
+        val wdData0Next = Mux(wSameDepthLine, dLine1Updated, dLine0Out)
+        val wdData1Next = Mux(wSameDepthLine, wdData1, dLine1Updated)
+        val wdStrb0Next = wdStrb0 | dStrobe0 |
+          Mux(wSameDepthLine, dStrobe1, 0.U(64.W))
+        val wdStrb1Next = wdStrb1 |
+          Mux(!wSameDepthLine, dStrobe1, 0.U(64.W))
+        val wdDirty0Next = wdDirty0 || dWrite0 ||
+          (wSameDepthLine && dWrite1)
+        val wdDirty1Next = wdDirty1 || (!wSameDepthLine && dWrite1)
+        val wsData0Next = Mux(wSameStencilLine, wsLine1Updated, wsLine0Out)
+        val wsData1Next = Mux(wSameStencilLine, wsData1, wsLine1Updated)
+        val wsStrb0Next = wsStrb0 | wsStrbAdd0 |
+          Mux(wSameStencilLine, wsStrbAdd1, 0.U(64.W))
+        val wsStrb1Next = wsStrb1 |
+          Mux(!wSameStencilLine, wsStrbAdd1, 0.U(64.W))
+        val wsDirty0Next = wsDirty0 || sepSt0 ||
+          (wSameStencilLine && sepSt1)
+        val wsDirty1Next = wsDirty1 || (!wSameStencilLine && sepSt1)
+
+        wdData0 := wdData0Next
+        wdData1 := wdData1Next
+        wdStrb0 := wdStrb0Next
+        wdStrb1 := wdStrb1Next
+        wdDirty0 := wdDirty0Next
+        wdDirty1 := wdDirty1Next
+        wsData0 := wsData0Next
+        wsData1 := wsData1Next
+        wsStrb0 := wsStrb0Next
+        wsStrb1 := wsStrb1Next
+        wsDirty0 := wsDirty0Next
+        wsDirty1 := wsDirty1Next
+        wPass0 := pass0
+        wPass1 := pass1
+        val passCount = Mux(pass0, 1.U(32.W), 0.U) +
+          Mux(pass1, 1.U(32.W), 0.U)
+        passed := passed + passCount
+        querySamples := querySamples + passCount
+        val samePixel = wPixel0 === wPixel1
+        val colorActive = writeMaskV(0).orR && (pass0 || pass1)
+        val hazardPair = samePixel ||
+          (wNeedDepthLine && wSameDepthLine) ||
+          (wNeedSepStencil && wSameStencilLine) ||
+          (colorActive && wSameColorLine)
+        when(hazardPair) { wideHazardPairs := wideHazardPairs + 1.U }
+        when(samePixel) { wideCollisions := wideCollisions + 1.U }
+        when(writeMaskV(0).orR === false.B && (pass0 || pass1)) {
+          wideColorSkips := wideColorSkips + passCount
+        }
+        wStep := 5.U
+      }.elsewhen(wStep === 5.U) {
+        when(!wdDirty0) {
+          wStep := 6.U
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.write := true.B
+          io.mem.req.bits.addr := wDepthLine0
+          io.mem.req.bits.data := wdData0
+          io.mem.req.bits.strb := wdStrb0
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.elsewhen(wStep === 6.U) {
+        when(!wdDirty1) {
+          wStep := 7.U
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.write := true.B
+          io.mem.req.bits.addr := wDepthLine1
+          io.mem.req.bits.data := wdData1
+          io.mem.req.bits.strb := wdStrb1
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.elsewhen(wStep === 7.U) {
+        when(!wsDirty0) {
+          wStep := 8.U
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.write := true.B
+          io.mem.req.bits.addr := wStencilLine0
+          io.mem.req.bits.data := wsData0
+          io.mem.req.bits.strb := wsStrb0
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.elsewhen(wStep === 8.U) {
+        when(!wsDirty1) {
+          wStep := 9.U
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.write := true.B
+          io.mem.req.bits.addr := wStencilLine1
+          io.mem.req.bits.data := wsData1
+          io.mem.req.bits.strb := wsStrb1
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.elsewhen(wStep === 9.U) {
+        when(!((wPass0 || wPass1) && writeMaskV(0).orR)) {
+          wStep := 14.U
+        }.elsewhen(!(wPass0 && writeMaskV(0).orR)) {
+          wStep := 10.U
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.addr := wColorLine0
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.elsewhen(wStep === 10.U) {
+        when(!(wPass1 && writeMaskV(0).orR &&
+               !(wPass0 && wSameColorLine))) {
+          wStep := 11.U
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.addr := wColorLine1
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.elsewhen(wStep === 11.U) {
+        val fmt = colorFormatV(0)
+        val cMask = writeMaskV(0)
+        val cMode = blendModeV(0)
+        val lane0Active = wPass0 && cMask.orR
+        val cWord0 = readWord(wcData0, wColorWordIdx0)
+        val cWord0Hi = readWord(wcData0, (wColorWordIdx0 + 1.U)(3, 0))
+        val (c16N0, c16N1) = blend16Words(wColor64_0,
+          Cat(cWord0Hi, cWord0), cMode, cMask)
+        val cLine16_0 = replaceWordPair(wcData0, wColorWordIdx0,
+                                        c16N0, c16N1)
+        val cStrobe16_0 =
+          (bytePairMask(cMask).pad(64) << (wColorWordIdx0 << 2))(63, 0)
+        val cBlend32_0 = Mux(fmt === 1.U,
+          blend10Word(wColor0, cWord0, cMode, cMask),
+          blend8Word(wColor0, cWord0, cMode, cMask, fmt))
+        val cLine32_0 = replaceWord(wcData0, wColorWordIdx0, cBlend32_0)
+        val cStrobe32_0 = pixelStrb(
+          Mux(fmt === 1.U, 0xF.U(4.W), cMask), wColorWordIdx0)
+        val cNewLine0 = Mux(fmt === 3.U, cLine16_0, cLine32_0)
+        val cStrobeLane0 = Mux(fmt === 3.U, cStrobe16_0, cStrobe32_0)
+        val cLine0Out = Mux(lane0Active, cNewLine0, wcData0)
+        val cStrbAdd0 = Mux(lane0Active, cStrobeLane0, 0.U(64.W))
+
+        val lane1Slot0 = wPass0 && wSameColorLine && cMask.orR
+        val cLine1Base = Mux(lane1Slot0, cLine0Out, wcData1)
+        val cWord1 = readWord(cLine1Base, wColorWordIdx1)
+        val cWord1Hi = readWord(cLine1Base, (wColorWordIdx1 + 1.U)(3, 0))
+        val (c16M0, c16M1) = blend16Words(wColor64_1,
+          Cat(cWord1Hi, cWord1), cMode, cMask)
+        val cLine16_1 = replaceWordPair(cLine1Base, wColorWordIdx1,
+                                        c16M0, c16M1)
+        val cStrobe16_1 =
+          (bytePairMask(cMask).pad(64) << (wColorWordIdx1 << 2))(63, 0)
+        val cBlend32_1 = Mux(fmt === 1.U,
+          blend10Word(wColor1, cWord1, cMode, cMask),
+          blend8Word(wColor1, cWord1, cMode, cMask, fmt))
+        val cLine32_1 = replaceWord(cLine1Base, wColorWordIdx1, cBlend32_1)
+        val cStrobe32_1 = pixelStrb(
+          Mux(fmt === 1.U, 0xF.U(4.W), cMask), wColorWordIdx1)
+        val cNewLine1 = Mux(fmt === 3.U, cLine16_1, cLine32_1)
+        val cStrobeLane1 = Mux(fmt === 3.U, cStrobe16_1, cStrobe32_1)
+        val lane1Active = wPass1 && cMask.orR
+        val cLine1Out = Mux(lane1Active, cNewLine1, cLine1Base)
+        val cStrbAdd1 = Mux(lane1Active, cStrobeLane1, 0.U(64.W))
+
+        wcData0 := Mux(lane1Slot0, cLine1Out, cLine0Out)
+        wcData1 := Mux(lane1Slot0, wcData1, cLine1Out)
+        wcStrb0 := wcStrb0 | cStrbAdd0 |
+          Mux(lane1Slot0, cStrbAdd1, 0.U(64.W))
+        wcStrb1 := wcStrb1 |
+          Mux(!lane1Slot0, cStrbAdd1, 0.U(64.W))
+        wcDirty0 := wcDirty0 || lane0Active ||
+          (lane1Slot0 && lane1Active)
+        wcDirty1 := wcDirty1 || (!lane1Slot0 && lane1Active)
+        wStep := 12.U
+      }.elsewhen(wStep === 12.U) {
+        when(!wcDirty0) {
+          wStep := 13.U
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.write := true.B
+          io.mem.req.bits.addr := wColorLine0
+          io.mem.req.bits.data := wcData0
+          io.mem.req.bits.strb := wcStrb0
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.elsewhen(wStep === 13.U) {
+        when(!wcDirty1) {
+          wStep := 14.U
+        }.otherwise {
+          io.mem.req.valid := true.B
+          io.mem.req.bits.write := true.B
+          io.mem.req.bits.addr := wColorLine1
+          io.mem.req.bits.data := wcData1
+          io.mem.req.bits.strb := wcStrb1
+          when(io.mem.req.ready) { state := sWWait }
+        }
+      }.otherwise {
+        state := sWAdvance
+      }
+    }
+
+    is(sWWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        when(wStep === 0.U) { wdData0 := io.mem.resp.bits.data }
+          .elsewhen(wStep === 1.U) { wdData1 := io.mem.resp.bits.data }
+          .elsewhen(wStep === 2.U) { wsData0 := io.mem.resp.bits.data }
+          .elsewhen(wStep === 3.U) { wsData1 := io.mem.resp.bits.data }
+          .elsewhen(wStep === 9.U) { wcData0 := io.mem.resp.bits.data }
+          .elsewhen(wStep === 10.U) { wcData1 := io.mem.resp.bits.data }
+        wStep := wStep + 1.U
+        state := sWStep
+      }
+    }
+
+    is(sWAdvance) {
+      widePairs := widePairs + 1.U
+      wideFastFrags := wideFastFrags + 2.U
+      when(idx + 2.U === fragCount) {
+        // The pair consumed the final two records.
+        state := sWFragEnd
+      }.elsewhen(idx + 3.U === fragCount) {
+        // One fragment remains: the serial path handles it exactly.
+        idx := idx + 2.U
+        state := sFragReq
+      }.otherwise {
+        idx := idx + 2.U
+        state := sWFragReq0
+      }
+    }
+
+    is(sWFragEnd) {
+      when(queryAddr =/= 0.U) {
+        state := sQueryRead
+      }.otherwise {
+        state := sFinish
+      }
+    }
+
     is(sFinish) {
       busy := false.B
       done := true.B
+      when(wideJobEnabled) {
+        wideFastJobs := Mux(widePairs =/= 0.U, 1.U, 0.U)
+      }
       when(earlyZ) {
         zShaded := passed
         zRejected := fragCount - passed

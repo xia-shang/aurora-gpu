@@ -192,6 +192,7 @@ static void clear_cfg() {
   dut->io_cfg_resolveStencilBase = 0;
   dut->io_cfg_alphaToCoverage = 0;
   dut->io_cfg_alphaToOne = 0;
+  dut->io_cfg_wideMode = 0;
 }
 
 static void reset_dut() {
@@ -252,6 +253,7 @@ struct Job {
   uint64_t resolve_stencil_base = 0;
   uint32_t alpha_to_coverage = 0;
   uint32_t alpha_to_one = 0;
+  uint32_t wide_mode = 0;
   uint32_t early_z = 0;
   uint64_t count_out = 0;
   uint32_t depth_bounds_enable = 0;
@@ -269,7 +271,11 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
                     uint32_t &hz_frags_skipped, uint32_t &hz_cycles,
                     uint32_t &hz_l1_tiles, uint32_t &hz_l1_rejected,
                     uint32_t &hz_l2_tiles, uint32_t &hz_l2_rejected,
-                    uint32_t &hz_levels) {
+                    uint32_t &hz_levels, uint32_t &wide_jobs,
+                    uint32_t &wide_fast_jobs, uint32_t &wide_pairs,
+                    uint32_t &wide_fast_frags, uint32_t &wide_fallback_frags,
+                    uint32_t &wide_hazard_pairs, uint32_t &wide_collisions,
+                    uint32_t &wide_color_skips) {
   dut->io_cfg_fragBase = job.frag_base;
   dut->io_cfg_colorBase = job.color_base;
   dut->io_cfg_depthBase = job.depth_base;
@@ -321,6 +327,7 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_resolveStencilBase = job.resolve_stencil_base;
   dut->io_cfg_alphaToCoverage = job.alpha_to_coverage;
   dut->io_cfg_alphaToOne = job.alpha_to_one;
+  dut->io_cfg_wideMode = job.wide_mode;
   dut->io_start = 1;
   step();
   dut->io_start = 0;
@@ -346,6 +353,14 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
       hz_l2_tiles = dut->io_zHzL2Tiles;
       hz_l2_rejected = dut->io_zHzL2TilesRejected;
       hz_levels = dut->io_zHzLevels;
+      wide_jobs = dut->io_wideJobs;
+      wide_fast_jobs = dut->io_wideFastJobs;
+      wide_pairs = dut->io_widePairs;
+      wide_fast_frags = dut->io_wideFastFrags;
+      wide_fallback_frags = dut->io_wideFallbackFrags;
+      wide_hazard_pairs = dut->io_wideHazardPairs;
+      wide_collisions = dut->io_wideCollisions;
+      wide_color_skips = dut->io_wideColorSkips;
       job_cycles = cycle_count - start;
       step();  // consume the one-cycle done pulse, settle back in idle
       return true;
@@ -441,6 +456,8 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   job.alpha_to_coverage = (uint32_t)v;
   v = job.alpha_to_one; opt_u64(ss, v);
   job.alpha_to_one = (uint32_t)v;
+  v = job.wide_mode; opt_u64(ss, v);
+  job.wide_mode = (uint32_t)v;
   return true;
 }
 
@@ -494,22 +511,32 @@ int main(int argc, char **argv) {
                hz_cycles = 0;
       uint32_t hz_l1_tiles = 0, hz_l1_rejected = 0, hz_l2_tiles = 0,
                hz_l2_rejected = 0, hz_levels = 0;
+      uint32_t wide_jobs = 0, wide_fast_jobs = 0, wide_pairs = 0;
+      uint32_t wide_fast_frags = 0, wide_fallback_frags = 0;
+      uint32_t wide_hazard_pairs = 0, wide_collisions = 0,
+               wide_color_skips = 0;
       uint64_t job_cycles = 0;
       if (!run_job(job, passed, fault, cleared, lines, job_cycles,
                    z_tested, z_rejected, z_shaded, z_cycles, hz_tiles,
                    hz_tiles_rejected, hz_skipped, hz_cycles, hz_l1_tiles,
-                   hz_l1_rejected, hz_l2_tiles, hz_l2_rejected, hz_levels)) {
+                   hz_l1_rejected, hz_l2_tiles, hz_l2_rejected, hz_levels,
+                   wide_jobs, wide_fast_jobs, wide_pairs, wide_fast_frags,
+                   wide_fallback_frags, wide_hazard_pairs, wide_collisions,
+                   wide_color_skips)) {
         std::printf("job %d timeout\n", job_index);
         return 3;
       }
       std::printf("job %d passed=%u fault=%u cleared=%u lines=%u cycles=%llu "
                   "ez=%u/%u/%u ezcycles=%u hz=%u/%u/%u/%u "
-                  "hz1=%u/%u hz2=%u/%u hzl=%u\n",
+                  "hz1=%u/%u hz2=%u/%u hzl=%u "
+                  "wide=%u/%u/%u/%u/%u/%u/%u/%u\n",
                   job_index, passed, fault, cleared, lines,
                   (unsigned long long)job_cycles, z_tested, z_rejected,
                   z_shaded, z_cycles, hz_tiles, hz_tiles_rejected, hz_skipped,
                   hz_cycles, hz_l1_tiles, hz_l1_rejected, hz_l2_tiles,
-                  hz_l2_rejected, hz_levels);
+                  hz_l2_rejected, hz_levels, wide_jobs, wide_fast_jobs,
+                  wide_pairs, wide_fast_frags, wide_fallback_frags,
+                  wide_hazard_pairs, wide_collisions, wide_color_skips);
       std::fflush(stdout);
       job_index++;
     } else if (cmd == "dump") {

@@ -156,10 +156,12 @@ counts grow by those read-only outputs (measured after the fresh build below).
 `AURORA_SECTOR_FILL=1` into `build/rtl-l1-sf`/`build/rtl-l2-sf`; the default
 `build/rtl-blocks` build stays `sectorFill=false` and keeps the pre-G3.5d
 behavior/port semantics aside from the extra sideband/stats bits. A fresh
-default `JOBS=2 scripts/build_sim.sh` on this revision measured block sbt 205 s
-(`L2` 7.9 s, `GpuMcu` 2.4 s, `CP` 2.3 s, `ROP` 9.4 s, `CU` 181.1 s), top 9 s,
-ABI `L2 266 / GpuMcu 221 / CP 395 / ROP 108 / CU 180` all OK, and Verilator
-393.605 s (69 modules, 303 C++ files, 2.30 GB alloc).
+default `JOBS=2 scripts/build_sim.sh` on this revision (G6.5j) measured block
+generation `L2 7.607 s`, `GpuMcu 1.799 s`, `CP 2.067 s`, `ROP 10.647 s`,
+`CU 203.308 s`, ABI `L2 266 / GpuMcu 233 / CP 416 / ROP 117 / CU 222` all OK,
+and Verilator wall 443.734 s (elab 13.577 / cvt 29.069 / bld 380.783;
+266.018 MB sources in 69 modules -> 230.805 MB in 310 C++ files, 2.446 GB
+alloc).
 
 `scripts/check_block_abi.py` compares the generated files without running
 Verilator:
@@ -191,20 +193,26 @@ Result on the measured revision:
 | Block | Ports | Top instances | Extra ports kept by the standalone block | Monolithic table |
 |---|---|---|---|---|
 | `L2` | 266 | 1 | — | match |
-| `GpuMcu` | 221 | 1 | — | match |
-| `CP` (`CommandProcessor`) | 395 | 1 | — | match |
-| `ROP` | 108 | 1 | — | match |
-| `CU` (`ComputeUnit`, fast) | 180 | 1 | — | match |
+| `GpuMcu` | 233 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 416 | 1 | — | match |
+| `ROP` | 117 | 1 | — | match |
+| `CU` (`ComputeUnit`, fast) | 222 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`, pre-G3.5d) | 169 | 2 | — | pass |
 
 The `ROP` count includes the two G6.5h `RopConfig` inputs
-(`alphaToCoverage`/`alphaToOne`) and the A4a/A1e `memFault` translation-fault
-input. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
+(`alphaToCoverage`/`alphaToOne`), the G6.5j `wideMode` config input and the
+eight `wide*` evidence outputs, and the A4a/A1e `memFault` translation-fault
+input. The opt-in wide profile elaborates the same block ABI in its own
+`build/rtl-rop-wide*`/`build/rtl-blocks-rop-wide*` directories
+(`AURORA_ROP_WIDE=1 scripts/build_sim.sh`); the default block stays
+`ropWide=false`. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
 block's `AuroraMemPort` request/response and the new `SECTOR_*` read-only stats
 outputs: the fresh default-block check on this revision reports
-`[abi] L2: 266 / GpuMcu: 221 / CP: 395 / ROP: 108 / CU: 180 ports, all OK`
+`[abi] L2: 266 / GpuMcu: 233 / CP: 416 / ROP: 117 / CU: 222 ports, all OK`
 (previous pre-G3.5d table was `L2 251 / GpuMcu 215 / CP 384 / ROP 105 / CU
-173`). The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
+173`). The G6.5j wide elaboration uses the same `RopConfig`/`ROPIO` `wideMode`
+input and eight evidence outputs accounted for in the 117-port ROP interface;
+its separate full-system ABI/build row was not run in this bounded lock window. The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
 `AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`). The standalone blocks keep ports that
 firtool drops from the monolithic instance (unused or optimised away in
 context); the top connects all of them,

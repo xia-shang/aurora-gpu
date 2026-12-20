@@ -1,0 +1,27 @@
+# Standalone ROP RTL bench
+
+`tb_rop.cpp` drives `ROP.sv`'s single 512-bit `AuroraMemPort` from a 2048-line
+(128 KiB) backing store and prints per-job pass/fault/clear/early-Z/Hi-Z and
+G6.5j wide-profile counters. `run_rop.py` elaborates the default ROP
+(`AuroraConfig.ropWide=false`), builds the Verilator bench, runs the directed
+G6.4/G6.5/G6.3 job matrix plus the optional seeded random differential, and
+compares every byte/counter with `tests/test_rop_model.py`.
+
+`run_wide.py` builds the opt-in G6.5j profile in a separate directory
+(`AURORA_ROP_WIDE=1`, `hw/build/rop-wide/`) so the default bench artifacts are
+untouched. It runs matching mode-0 (serial) and mode-1 (wide) jobs from fresh
+images, verifies byte-identical colour/depth/stencil/resolve/query memory
+against the model, checks the `ROP_WIDE_*` port counters, rejects reserved
+selector modes 2/3 with fault 3, and asserts the measured cycle improvement
+for paired 1x jobs.
+
+```sh
+python3 tests/rop/run_rop.py --random 100
+python3 tests/rop/run_wide.py
+```
+
+CTest rows: `rop_wide_bench_rtl` (this standalone bench). The full-simulator
+host-window differential is `tests/graphics/run_rop_wide.py`
+(`rop_wide_raw_rtl`, skips 77 when
+`build/obj_dir_rop_wide/aurora_sim` is absent; build it with
+`AURORA_ROP_WIDE=1 JOBS=2 scripts/build_sim.sh`).

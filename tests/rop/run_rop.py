@@ -147,6 +147,7 @@ class Job:
     resolve_stencil_base: int = 0
     alpha_to_coverage: bool = False
     alpha_to_one: bool = False
+    wide_mode: int = 0
 
     def config(self) -> RopConfig:
         count = len(self.fragments) if self.frag_count < 0 else self.frag_count
@@ -196,6 +197,7 @@ class Job:
             resolve_stencil_base=self.resolve_stencil_base,
             alpha_to_coverage=self.alpha_to_coverage,
             alpha_to_one=self.alpha_to_one,
+            wide_mode=self.wide_mode,
         )
 
 
@@ -1629,6 +1631,7 @@ def scenario_line(cfg: RopConfig) -> str:
         cfg.resolve_depth_base, cfg.resolve_stencil_base,
         int(getattr(cfg, "alpha_to_coverage", False)),
         int(getattr(cfg, "alpha_to_one", False)),
+        int(getattr(cfg, "wide_mode", 0)),
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 

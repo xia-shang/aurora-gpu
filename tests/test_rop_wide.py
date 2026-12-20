@@ -1,0 +1,259 @@
+"""G6.5j opt-in wide ROP profile configuration and model equivalence tests.
+
+The RTL profile is compiled behind ``AuroraConfig.ropWide``
+(``AURORA_ROP_WIDE=1``); the serial default is unchanged. The independent
+Python ROP model treats ``wide_mode=1`` as the same per-fragment ordering
+semantics as the serial path (lane pairs with strict in-pair ordering), and
+rejects reserved selector modes 2/3 with unsupported fault 3.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import random
+import struct
+import unittest
+
+from test_rop_model import (
+    BLEND_ADDITIVE,
+    BLEND_NONE,
+    BLEND_SRC_ALPHA,
+    COLOR_RGB10A2,
+    COLOR_RGBA8,
+    COLOR_RGBA16,
+    COLOR_SRGB8A8,
+    DEPTH_ALWAYS,
+    DEPTH_D24,
+    DEPTH_D24S8,
+    DEPTH_D32,
+    DEPTH_LESS,
+    FAULT_UNSUPPORTED,
+    STENCIL_ALWAYS,
+    STENCIL_EQUAL,
+    STENCIL_INCR_SAT,
+    STENCIL_REPLACE,
+    Fragment,
+    FAULT_OUT_OF_RANGE,
+    RopConfig,
+    rgba,
+    rgba16,
+    rgb10a2,
+    run_rop,
+    write_fragments,
+)
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def config_mem(size: int = 0x4000) -> bytearray:
+    return bytearray(size)
+
+
+def copy_result(r):
+    return (
+        r.passed, r.fault, r.cleared, r.clear_lines, r.z_tested,
+        r.z_rejected, r.z_shaded, r.hz_tiles, r.hz_tiles_rejected,
+        r.hz_frags_skipped, r.hz_l1_tiles, r.hz_l1_tiles_rejected,
+        r.hz_l2_tiles, r.hz_l2_tiles_rejected, r.hz_levels,
+    )
+
+
+class TestRopWideConfig(unittest.TestCase):
+    def test_config_and_build_knobs(self):
+        cfg = (ROOT / "hw/src/main/scala/aurora/Config.scala").read_text()
+        self.assertIn("ropWide: Boolean = false", cfg)
+        simconf = (ROOT / "hw/src/main/scala/aurora/SimConfig.scala").read_text()
+        self.assertIn("AURORA_ROP_WIDE", simconf)
+        self.assertIn("ropWide = simRopWide", simconf)
+        build = (ROOT / "scripts/build_sim.sh").read_text()
+        self.assertIn("AURORA_ROP_WIDE", build)
+        self.assertIn("build/rtl-rop-wide", build)
+        self.assertIn("build/obj_dir_rop_wide", build)
+        ropgen = (ROOT / "hw/src/main/scala/aurora/ROPGen.scala").read_text()
+        self.assertIn("SimConfig()", ropgen)
+        host = (ROOT / "hw/src/main/scala/aurora/Host.scala").read_text()
+        for name in ("ROP_WIDE_BASE", "ROP_WIDE_CFG", "ROP_WIDE_CTL",
+                     "ROP_WIDE_JOBS", "ROP_WIDE_FAST_JOBS", "ROP_WIDE_PAIRS",
+                     "ROP_WIDE_FAST_FRAGS", "ROP_WIDE_FALLBACK_FRAGS",
+                     "ROP_WIDE_HAZARD_PAIRS", "ROP_WIDE_COLLISIONS",
+                     "ROP_WIDE_COLOR_SKIPS", "ROP_WIDE_END"):
+            self.assertIn(f"val {name} = 0x", host, name)
+
+    def test_reserved_wide_modes_fault_without_writes(self):
+        for mode in (2, 3):
+            mem = config_mem()
+            write_fragments(mem, 0x0000, [
+                Fragment(0, 0, color=rgba(1, 2, 3, 4)),
+            ])
+            before = bytes(mem)
+            cfg = RopConfig(frag_base=0, color_base=0x1000, depth_base=0x2000,
+                            frag_count=1, width=8, height=4,
+                            color_format=COLOR_RGBA8, wide_mode=mode)
+            res = run_rop(mem, cfg)
+            self.assertEqual(res.fault, FAULT_UNSUPPORTED)
+            self.assertEqual(bytes(mem), before)
+
+
+class TestRopWideModel(unittest.TestCase):
+    def run_pair(self, fragments, **kw):
+        base = dict(frag_base=0x0000, color_base=0x1000, depth_base=0x2000,
+                    frag_count=len(fragments), width=8, height=4)
+        base.update(kw)
+        mem0 = config_mem()
+        mem1 = config_mem()
+        # Deterministic prefill of colour/depth/stencil state.
+        for off in range(0x1000, 0x1200, 4):
+            struct.pack_into("<I", mem0, off, (off * 2654435761) & 0xFFFFFFFF)
+        for off in range(0x2000, 0x2400, 4):
+            struct.pack_into("<I", mem0, off, ((off * 40503) & 0xFFFFFF) |
+                             ((0x20 + (off >> 2) & 0x3F) << 24))
+        for i in range(0x200):
+            mem0[0x3000 + i] = (0x40 + i * 7) & 0xFF
+        mem1[:] = mem0
+        write_fragments(mem0, base["frag_base"], fragments)
+        write_fragments(mem1, base["frag_base"], fragments)
+        cfg0 = RopConfig(wide_mode=0, **base)
+        cfg1 = RopConfig(wide_mode=1, **base)
+        res0 = run_rop(mem0, cfg0)
+        res1 = run_rop(mem1, cfg1)
+        self.assertEqual(copy_result(res1), copy_result(res0))
+        self.assertEqual(bytes(mem1), bytes(mem0))
+        return mem1, res1
+
+    def test_same_pixel_collision_order(self):
+        frags = [
+            Fragment(3, 2, depth=0x100, color=rgba(200, 10, 90, 0xC0),
+                     color64=rgba16(0x8000, 0x4000, 0x2000, 0xFFFF)),
+            Fragment(3, 2, depth=0x080, color=rgba(20, 240, 130, 0x40),
+                     color64=rgba16(0x1234, 0x5678, 0x9ABC, 0x8000)),
+            Fragment(3, 2, depth=0x080, color=rgba(7, 8, 9, 10),
+                     color64=rgba16(0x1111, 0x2222, 0x3333, 0x4444)),
+        ]
+        self.run_pair(frags, depth_format=DEPTH_D24, depth_enable=True,
+                      depth_write=True, depth_func=DEPTH_LESS,
+                      blend_mode=BLEND_ADDITIVE, write_mask=0xF)
+        self.run_pair(frags, depth_format=DEPTH_D24, depth_enable=True,
+                      depth_write=True, depth_func=DEPTH_LESS,
+                      blend_mode=BLEND_SRC_ALPHA, write_mask=0xF,
+                      color_format=COLOR_RGBA16,
+                      color_base=0x1000)
+        self.run_pair(frags, depth_format=DEPTH_D24, depth_enable=True,
+                      depth_write=True, depth_func=DEPTH_LESS,
+                      blend_mode=BLEND_ADDITIVE, write_mask=0xB,
+                      color_format=COLOR_RGB10A2)
+        self.run_pair(frags, depth_format=DEPTH_D24, depth_enable=True,
+                      depth_write=True, depth_func=DEPTH_LESS,
+                      blend_mode=BLEND_SRC_ALPHA, write_mask=0x7,
+                      color_format=COLOR_SRGB8A8)
+
+    def test_stencil_collision_d24s8_and_d32(self):
+        frags = [
+            Fragment(2, 1, depth=0x100, color=rgba(1, 2, 3, 4)),
+            Fragment(2, 1, depth=0x080, color=rgba(5, 6, 7, 8)),
+            Fragment(3, 1, depth=0x080, color=rgba(9, 10, 11, 12)),
+            Fragment(2, 1, depth=0x040, color=rgba(13, 14, 15, 16)),
+        ]
+        for dfmt in (DEPTH_D24S8, DEPTH_D32):
+            self.run_pair(
+                frags, depth_format=dfmt, depth_enable=True,
+                depth_write=True, depth_func=DEPTH_LESS,
+                stencil_enable=True, stencil_func=STENCIL_EQUAL,
+                stencil_ref=0x40, stencil_read_mask=0xFF,
+                stencil_write_mask=0xFF, stencil_zpass=STENCIL_INCR_SAT,
+                stencil_zfail=STENCIL_REPLACE,
+                stencil_sfail=STENCIL_REPLACE, stencil_base=0x3000)
+
+    def test_odd_tail_and_out_of_range_fallback(self):
+        frags = [Fragment(x, 0, depth=0x40 + x, color=rgba(x, 1, 2, 3))
+                 for x in range(5)]
+        self.run_pair(frags, depth_enable=True, depth_write=True,
+                      depth_func=DEPTH_LESS, blend_mode=BLEND_ADDITIVE)
+        # Pair starts in range; lane 1 is out of range: lane 0 effects stay,
+        # lane 1 faults with code 2 exactly like the serial stream.
+        oor = [Fragment(0, 0, color=rgba(9, 8, 7, 6)),
+               Fragment(8, 0, color=rgba(1, 1, 1, 1)),
+               Fragment(2, 0, color=rgba(2, 2, 2, 2))]
+        _, res = self.run_pair(oor, width=8, height=4)
+        self.assertEqual(res.fault, FAULT_OUT_OF_RANGE)
+
+    def test_wide_mode_preserves_other_jobs(self):
+        # Clear and MSAA/resolve/early-Z jobs use the serial path in the RTL
+        # while wide_mode=1 is selected; the model must preserve semantics.
+        for kw in (
+            dict(clear_mask=0x7, clear_depth=0x123456, clear_stencil=0x5A,
+                 depth_format=DEPTH_D24S8, stencil_base=0x3000),
+            dict(samples=4, sample_mask=0xF, depth_format=DEPTH_D24,
+                 depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+                 resolve_base=0x3800, resolve_enable=True),
+            dict(samples=4, sample_mask=0xF, depth_format=DEPTH_D24,
+                 depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+                 early_z=True, count_out=0x3F00),
+            dict(samples=8, sample_mask=0xFF, depth_format=DEPTH_D24,
+                 depth_enable=False, alpha_to_coverage=True,
+                 alpha_to_one=True),
+        ):
+            frags = []
+            if kw.get("samples", 1) >= 4 and not kw.get("clear_mask"):
+                frags = [Fragment(1, 0, depth=0x40, color=rgba(5, 6, 7, 0x80),
+                                  coverage=0xF,
+                                  sample_depths=(0x10, 0x20, 0x30, 0x40))]
+                if kw["samples"] == 8:
+                    frags[0] = Fragment(1, 0, depth=0x40,
+                                        color=rgba(5, 6, 7, 0x80),
+                                        coverage=0xFF,
+                                        sample_depths=(0x10, 0x20, 0x30, 0x40,
+                                                       0x50, 0x60, 0x70, 0x80))
+            self.run_pair(frags, **kw)
+
+    def test_random_model_equivalence(self):
+        rng = random.Random(0x6A5D)
+        for _ in range(60):
+            width = rng.randint(1, 8)
+            height = rng.randint(1, 4)
+            samples = rng.choice([1, 1, 4, 8])
+            color_format = rng.randrange(4)
+            depth_format = rng.choice([DEPTH_D24, DEPTH_D24S8, DEPTH_D32])
+            n = rng.randint(0, 6)
+            frags = []
+            for _i in range(n):
+                x = rng.randrange(width)
+                y = rng.randrange(height)
+                if samples >= 4:
+                    depths = tuple(rng.getrandbits(24) for _ in range(samples))
+                    frags.append(Fragment(
+                        x, y, depth=rng.getrandbits(24),
+                        color=rng.getrandbits(32),
+                        color64=rng.getrandbits(64),
+                        coverage=rng.randrange(1 << samples),
+                        sample_depths=depths))
+                else:
+                    frags.append(Fragment(
+                        x, y, depth=rng.getrandbits(24),
+                        color=rng.getrandbits(32),
+                        color64=rng.getrandbits(64)))
+            kw = dict(
+                width=width, height=height, samples=samples,
+                sample_mask=(1 << samples) - 1 if samples >= 4 else 0xFF,
+                color_format=color_format, depth_format=depth_format,
+                depth_enable=rng.random() < 0.7,
+                depth_write=rng.random() < 0.5,
+                depth_func=rng.randrange(8),
+                blend_mode=rng.randrange(9),
+                write_mask=rng.randrange(16),
+                stencil_enable=(depth_format != DEPTH_D24 and
+                                rng.random() < 0.4),
+                stencil_func=rng.randrange(8),
+                stencil_ref=rng.randrange(256),
+                stencil_read_mask=rng.randrange(256),
+                stencil_write_mask=rng.randrange(256),
+                stencil_sfail=rng.randrange(8), stencil_zfail=rng.randrange(8),
+                stencil_zpass=rng.randrange(8), stencil_base=0x3000,
+            )
+            if kw["stencil_enable"] and samples < 4:
+                # Ensure enough stencil storage for collision paths.
+                kw["stencil_write_mask"] = rng.randrange(256)
+            self.run_pair(frags, **kw)
+
+
+if __name__ == "__main__":
+    unittest.main()
