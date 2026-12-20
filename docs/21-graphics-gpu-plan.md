@@ -28,20 +28,24 @@ anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives,
 
 A4a/A1e graphics MMU translation, the bounded Vulkan 1.3 `copy_commands2`
 copy/blit/resolve increment, G6.9f dynamic colour AVERAGE resolves and
-combined D24S8/D32S8 depth/stencil attachments/resolve modes, G6.2e four
+combined D24S8/D32S8 depth/stencil attachments/resolve modes, G6.9g bounded
+render-pass secondary command buffers (single-subpass draw-only
+inheritance/execution), G6.2e four
 RTL-interpolated non-flat varying locations, G6.3f stencil-aware conservative
 multi-level Hi-Z + all-eight-compare exact early-Z, G5.x scalar 64-bit
 SPIR-V breadth with `shaderInt64` advertised, G2.10 bounded 128-bit global
 vector memory, G3.5d opt-in L1D/L2 sector-fill MSHRs, G6.6q opt-in shared
 cross-CU read-only L1T cache, A2g batched completion-event queue/IRQ
 coalescing/persistence and opt-in A2f bounded mid-workgroup SIMT+LDS
-checkpoint/restore. Combined batch-5 evidence is in
-[`06-verification.md`](06-verification.md) §9: 163 CTest entries / 97
-`SKIP_RETURN_CODE` rows without optional simulators or `DEQP_VK_BIN`, host
-CTest `-E 'sim|rtl'` 61 rows (60 passed + `cts_deqp_api` skipped in 41.59 s),
-Python 622 tests / 5 skipped; default contracts confirmed unchanged (vecadd
-1,018 / saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid
-cycles / `max_pending=2`; L1D 410; L1I 306; L2 1,064).
+checkpoint/restore. The combined batch-6 branch tree configures **175 CTest
+rows / 106 `SKIP_RETURN_CODE` entries** (with `AURORA_SIM` configured; base
+173/105 plus `secondary_commands_host` and skip-77 `secondary_commands_rtl`);
+new G6.9g host/RTL rows pass (`secondary_commands_host` 0.11 s;
+`secondary_commands_rtl` 711.16 s, 8 RTL draws) with 10 colour/depth/resolve
+dumps (inline == secondary byte-exact; RefBackend-vs-RTL colour/resolve exact
+and 1× depth within 1 24-bit step) and the full negative matrix; default contracts remain unchanged (vecadd 1,018 /
+saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
+`max_pending=2`; L1D 410; L1I 306; L2 1,064).
 Merged on master:
 - **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
   indexed draw, restart, adjacency, instancing/divisors, wide lines 1..8),
@@ -290,7 +294,12 @@ Safe parallel bundles:
   subset run.
 - Vulkan ICD: graphics + general-compute subset with dynamic
   rendering/sync2, timeline semaphores (host + CP-fence RTL signal path),
-  descriptor indexing and host-side BDA bounded; RTL BDA remains loudly
+  descriptor indexing and host-side BDA bounded; **G6.9g render-pass secondary
+  command buffers** (single-subpass draw-only inheritance/execution with
+  `VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands`,
+  byte-exact inline/secondary and RefBackend/RTL pixels; multi-subpass/input
+  attachments and dynamic-rendering secondary execution remain loudly
+  rejected); RTL BDA remains loudly
   rejected by the narrow-address compiler path. **G6.7 geometry staging** is
   the documented compute-based path ([`geometry-staging.md`](geometry-staging.md)):
   a compute shader expands control data into device vertex/index buffers and a
@@ -326,7 +335,9 @@ slices with explicit acceptance and disjoint ownership; **In progress / Review**
 umbrella programs, follow-ups after active slices, or external-blocked work;
 **Done** = merged, verified and documented. The current Ready queue (priority
 order) is: G6.9g render-pass secondary command buffers/multi-subpass/input
-attachments; G5.4 robust access/null descriptors and descriptor-indexing
+attachments (bounded single-subpass secondary command buffers landed;
+multi-subpass and input attachments remain); G5.4 robust access/null
+descriptors and descriptor-indexing
 breadth; G6.6r.2 bounded ASTC HDR/3-partition/nonstandard footprint/partial
 compressed-copy breadth; A5d.2 true graphics/compute physical pipeline overlap;
 G4.2g.2 128 B L2 line/write-back/cache-policy/compressed-backing breadth;
@@ -356,7 +367,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | ROP v2 RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 formats, nine blend modes, write masks, fast clear, D24/D32 depth/stencil and 1-4 MRT landed; default serial one fragment/iteration plus opt-in G6.5j bounded dual-lane 1x profile landed (pair-local line buffers, exact collision ordering, serialized MSAA/MRT/early-Z/resolve fallback); wide MSAA/early-Z pairing, full 4–8 px/cycle throughput, blend factor/op pairs outside the nine modes and full CTS subset open | ROP v2 TB/random model, `rop_v2_rtl`/`mrt_rtl`, `rop_wide_bench_rtl`/`rop_wide_raw_rtl`, format × blend matrix vs reference |
 | M6 | 4× MSAA on RTL + resolve; 8× important | 4×/8× RTL fixed-pattern MSAA, exact resolve, per-sample D24S8/D32S8 stencil, fast clear, non-RGBA8 colour/depth-stencil resolve breadth, per-sample/fractional/centroid shading, alpha-to-coverage ordered target-0 threshold masks and alpha-to-one format-max alpha landed; per-sample stencil-aware early-Z/Hi-Z, MSAA derivatives, averaged-centroid and bounded dynamic render-pass colour/combined depth-stencil resolves landed; full CTS subset open | `msaa_rtl`, `msaa_stencil_rtl`, `msaa_breadth_rtl`, `sample_shading_rtl`, `centroid_fractional_rtl` byte-exact differentials; negative matrix |
 | M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + all 14 standard 2D ASTC LDR footprints (4x4..12x12 UNORM/SRGB, padded edge blocks), mips/LOD/trilinear/TXL/explicit Grad, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes with bounded U/V/W anisotropy, seamless cross-face cube filtering, bounded rotated elliptical anisotropy, compare+anisotropy, implicit-LOD cube shadow compare, G6.6r patched-SPIR-V 3D shadow compare and opt-in shared cross-CU L1T cache landed; 1 TMU/CU, anisotropy beyond the bounded 1/2/4/8-tap ellipse/3D budget, GLSL 3D-shadow spelling, ASTC HDR/3-4-partition modes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
-| M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), non-RGBA8 colour/depth-stencil resolve breadth, all-or-none AVERAGE dynamic colour resolves and combined D24S8/D32S8 dynamic depth/stencil attachments/resolve modes landed; one subpass; bounded `VK_KHR_copy_commands2` core+KHR copy2/blit2/resolve2 landed (buffer/image/buffer-image copy2 with mips/layers/3D slices/padded pitches/compressed full-mip image copy, nearest/linear RGBA8 blit2, existing full-image 4×/8× colour resolve2 with real RTL ROP resolve; pNext transform chains, format conversion, depth/stencil copies, multisampled copies and other blit formats rejected loudly); partial/unmatched resolves, colour resolve modes other than AVERAGE, stencil AVERAGE, separate stencil-only formats, input attachments, subpasses beyond one and full CTS subset open | `vkCmdBeginRendering`/MRT/subpass tests, `dynamic_rendering_mrt_rtl`, `copy_commands2_host`, `copy_commands2_negative_host`, `copy_commands2_rtl` byte-exact differential (2,336 B, 0 diffs); negative matrix |
+| M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), non-RGBA8 colour/depth-stencil resolve breadth, all-or-none AVERAGE dynamic colour resolves and combined D24S8/D32S8 dynamic depth/stencil attachments/resolve modes landed; one subpass; **G6.9g bounded render-pass secondary command buffers** (allocation, inheritance validation for render pass/subpass 0/optional matching framebuffer or null, draw-only recording, `VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands`, inline/secondary byte-exact 1× colour/depth and 4× MSAA resolve, atomic loud negative matrix) landed; bounded `VK_KHR_copy_commands2` core+KHR copy2/blit2/resolve2 landed (buffer/image/buffer-image copy2 with mips/layers/3D slices/padded pitches/compressed full-mip image copy, nearest/linear RGBA8 blit2, existing full-image 4×/8× colour resolve2 with real RTL ROP resolve; pNext transform chains, format conversion, depth/stencil copies, multisampled copies and other blit formats rejected loudly); partial/unmatched resolves, colour resolve modes other than AVERAGE, stencil AVERAGE, separate stencil-only formats, input attachments, subpasses beyond one, dynamic-rendering secondary execution and full CTS subset open | `vkCmdBeginRendering`/MRT/subpass tests, `secondary_commands_host`/`secondary_commands_rtl` (10 dumps; 0 colour/resolve RefBackend-vs-RTL diffs, 1× depth <=1 step), `dynamic_rendering_mrt_rtl`, `copy_commands2_host`, `copy_commands2_negative_host`, `copy_commands2_rtl` byte-exact differential (2,336 B, 0 diffs); negative matrix |
 | M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | Bounded storage-buffer descriptor arrays with dynamic push-constant indexing and host validation landed; broad update-after-bind/dynamic-offset/partially-bound/image-array coverage and CTS subset remain open | `llm_extensions`, `sim_backend_unit`, descriptor-indexing shader; negative matrix |
 | M10 | Buffer device address | Host-side BDA validation and `buffer_reference` execution on RefBackend landed; compile/advertisement is bounded and RTL narrow-address BDA is loudly rejected | BDA positive/negative tests, CTS BDA subset |
 | M11 | Multiple queues/contexts, async compute/transfer, queue ownership | CP ring contexts, graphics/compute queue classes, cross-engine `WAIT_OTHER`, firmware scheduler/time-slice, kernel command ring, persistence/completion records, timeline fences and A2g multi-entry hardware completion-event queue/IRQ coalescing landed; execution path still serializes commands, so true overlap, async compute/transfer and full ownership semantics remain open | CP context/engine/preempt/firmware directed and RTL tests, `a2d_qpersist_rtl`, timeline/queue negative matrix |
@@ -415,7 +426,7 @@ loud rejection for unsupported combinations.
 
 | Scenario | Representative workload | Required GPU capability | Ready next slices | Recent/current foundation | Backlog / follow-ups |
 |---|---|---|---|---|---|
-| **Real-time 3D rendering** | Headless game/engine frames: indexed/instanced meshes, textured materials, depth/shadow layers, MSAA, UI-over-scene blends | Fast fixed-function pipeline: raster/early-Z/Hi-Z, ROP fill rate, texture pipes, render-pass composition, predictable shader execution | G6.9g secondary command buffers/multi-subpass/input attachments; A3.2 scalar/SGPR + export bus | Immediate-mode RTL PA→raster→early-Z/Hi-Z→FS→ROP; 1×/4×/8× MSAA, stencil-aware Hi-Z + all-eight early-Z, 4 varying blocks, dynamic colour/depth-stencil resolve, opt-in dual-lane 1× ROP, opt-in banked RF/collector | G6.5j.2 full 4–8 px/cycle ROP/wide MSAA-early-Z/per-fragment atomics; G3.4 4-scheduler/64+ RF/wave64; graphics-v2 umbrella; hardware geometry/tessellation decision only with measurement |
+| **Real-time 3D rendering** | Headless game/engine frames: indexed/instanced meshes, textured materials, depth/shadow layers, MSAA, UI-over-scene blends | Fast fixed-function pipeline: raster/early-Z/Hi-Z, ROP fill rate, texture pipes, render-pass composition, predictable shader execution | G6.9g multi-subpass/input attachments (bounded secondary command buffers landed); A3.2 scalar/SGPR + export bus | Immediate-mode RTL PA→raster→early-Z/Hi-Z→FS→ROP; render-pass draw-only secondary command-buffer inheritance/execution (single subpass); 1×/4×/8× MSAA, stencil-aware Hi-Z + all-eight early-Z, 4 varying blocks, dynamic colour/depth-stencil resolve, opt-in dual-lane 1× ROP, opt-in banked RF/collector | G6.5j.2 full 4–8 px/cycle ROP/wide MSAA-early-Z/per-fragment atomics; G3.4 4-scheduler/64+ RF/wave64; graphics-v2 umbrella; hardware geometry/tessellation decision only with measurement |
 | **Textures, materials and shadowed scenes** | Dense material sets, mip/trilinear/anisotropic sampling, cube/array/3D shadow maps, compressed assets, alpha-tested/alpha-to-coverage foliage | 4 TMUs/SM throughput, shared L0/L1T/instruction caching, full LOD/Grad/anisotropy/shadow breadth, exact compressed decode and partial-edge/copy behavior | G6.6r.2 bounded ASTC HDR/3-partition/nonstandard footprint and partial compressed-copy breadth | All 14 standard 2D ASTC LDR footprints, 2D arrays/cube/cube-array/3D volumes, rotated ellipse + volume anisotropy, cube/3D shadow compare, explicit Grad/nonzero Lod lowering, opt-in shared cross-CU L1T service | G6.6q.2 production 4-TMU/SM scale-out + coherent shared L0 instruction cache + MMU-translated texture addresses; ASTC HDR/volume/compressed-volume breadth |
 | **General Vulkan compute (non-tensor)** | Post-processing/tonemap/blur chains, image-processing kernels, physics/particle simulation, storage-image and atomic-heavy workloads | Broad storage-buffer/image and descriptor-indexing semantics, robust access/null descriptors, subgroup/shared-memory/barrier/atomic breadth, scalar/SGPR efficiency, queue overlap | G5.4 conservative robust access/null descriptors and image-array/update-after-bind descriptor-indexing breadth; A5d.2 true graphics/compute physical overlap | Vulkan 1.3 compute subset through LLVM-only compiler and RefBackend/RTL SimBackend; 2D/3D dispatch, storage images, atomics, wave32 subgroup, scalar 64-bit with shaderInt64 advertised, bounded 128-bit global vector memory, timeline/conditional/query paths, dedicated engine classes and bounded async DMA copy master | G5 compute-breadth umbrella (RTL BDA path, broader descriptor/image classes and scope semantics, compiler-op breadth driven by real shaders); A3.4 multi-scheduler/RF scale-out; multi-queue async compute overlap after A5d.2 |
 | **Asset streaming, transfers and memory-bound work** | Async buffer/image uploads, mip generation/copies, vertex/index staging, compute kernels bottlenecked by cache/DRAM behavior | Efficient copy/fill DMA independent of shader/CP execution, cache/line/sector policy, controller timing/fairness, bandwidth/occupancy evidence | G4.2g.2 128 B L2 line/write-back mode, compressed backing and per-request cache-policy sideband | 1/2/4/8/16-slice L2, banked/pipelined fabric, FR-FCFS-like QoS, sector-fill MSHRs, ECC scrub/compression, opt-in bounded 4-entry/4-bank open-row/refresh/aging memory controller; A5d async COPY/FILL/list DMA with completion records/fences/IRQ and compute-overlap evidence | Full multi-outstanding DRAM protocol, cache-policy sideband breadth, 128 B lines, scanout/display translation (explicitly deferred scope) |
@@ -426,7 +437,7 @@ loud rejection for unsupported combinations.
 
 | Priority | Ready slice | Why now (scenario) | Acceptance focus |
 |---|---|---|---|
-| 1 | **G6.9g** render-pass secondary command buffers, multi-subpass and input attachments | Closes a major real-application gap after dynamic rendering/MRT/resolve: deferred/UI-over-scene composition without host fallbacks | Strict validation + RefBackend/RTL byte-exact pixels; unsupported combinations loud; existing defaults unchanged |
+| 1 | **G6.9g** render-pass secondary command buffers, multi-subpass and input attachments | Closes a major real-application gap after dynamic rendering/MRT/resolve: deferred/UI-over-scene composition without host fallbacks. Bounded single-subpass draw-only secondary command buffers with inheritance/execution landed; multi-subpass/input attachments remain | Strict validation + RefBackend/RTL byte-exact pixels; unsupported combinations loud; existing defaults unchanged |
 | 2 | **A5d.2** true graphics/compute physical pipeline overlap | The async DMA/master slice shows real overlap is possible; next step is separating physical graphics/compute progress and independent fences/ordering | Braided timeline/overlap evidence, hazard negative matrix, default serial cycle contracts unchanged |
 | 3 | **G5.4** robust access/null descriptors + image-array/update-after-bind descriptor breadth | Real compute/graphics shaders index image/sampler arrays with partially bound/update-after-bind descriptors; needed for dEQP breadth | Feature query/validation matrix, RefBackend+RTL differentials, explicit loud unsupported forms |
 | 4 | **G6.6r.2** ASTC HDR/3-partition/nonstandard footprint + partial compressed-copy breadth | Extends the landed all-14 LDR ASTC contract toward content-pipeline asset breadth | Shared exact integer decoder/RTL/RefBackend bytes, edge/copy negative matrix, no silent overclaim |

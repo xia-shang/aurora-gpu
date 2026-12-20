@@ -563,15 +563,19 @@ bool test_validation(GfxContext& ctx) {
     EXPECT(read_query(ctx, pool, 6).available == 0,
            "unsupported query control flags rejected");
 
-    // Secondary command buffers are outside the subset (queries included).
+    // G6.9g: secondary command buffers allocate for the bounded render-pass
+    // draw-only subset; occlusion queries inside secondary buffers remain
+    // rejected (covered by test_secondary_commands).
     VkCommandBuffer sec = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo sai{};
     sai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     sai.commandPool = ctx.pool;
     sai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
     sai.commandBufferCount = 1;
-    EXPECT(vkAllocateCommandBuffers(ctx.device, &sai, &sec) != VK_SUCCESS,
-           "secondary command buffer allocation rejected");
+    EXPECT(vkAllocateCommandBuffers(ctx.device, &sai, &sec) == VK_SUCCESS,
+           "secondary command buffer allocation supported for render passes");
+    if (sec != VK_NULL_HANDLE)
+        vkFreeCommandBuffers(ctx.device, ctx.pool, 1, &sec);
 
     // Render-pass boundary crossing: begin outside / render pass rejected.
     Image color, depth;

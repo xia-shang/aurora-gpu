@@ -1132,6 +1132,19 @@ clears all registers. Evidence lives in the disjoint host window
 records. The default disabled path emits no arbitration or memory traffic and
 all legacy cycle contracts remain unchanged.
 
+### 3.20 G6.9g render-pass secondary command buffers and MMIO
+
+The bounded G6.9g render-pass secondary command buffer slice is host/ICD
+command-recording state only: `vkCmdBeginRenderPass(...,
+VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)` and `vkCmdExecuteCommands`
+validate inheritance and expand the accepted secondary draws into the same
+RefBackend/RTL draw/ROP path as inline draws. No new MMIO window or counter is
+allocated for it; the free tail `0x22d0..0x22ff` remains unused and none of the
+active windows (`TS_MMU 0x1d80..0x1def`, `ROP_WIDE 0x1ed8..0x1efc`, `RF
+0x20a0..0x20d4`, `MEMCTL 0x19b0..0x19ff`, `DMA 0x2200..0x22cf`, peer reservations
+`0x20e0..0x21ff`) is touched. Multi-subpass/input attachments and
+dynamic-rendering secondary execution remain loudly rejected.
+
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):
 
