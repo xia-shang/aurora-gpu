@@ -1376,24 +1376,35 @@ private:
                                     "`sampler2D`");
                     const Type* elem = pt;
                     bool is_array = false;
-                    if (pt->kind == Type::RuntimeArray)
-                        return fail(error,
-                                    "runtime image descriptor arrays are not "
-                                    "supported; declare a fixed array size "
-                                    "(bounded descriptor arrays only)");
-                    if (pt->kind == Type::Array) {
+                    uint32_t array_count = 1;
+                    if (pt->kind == Type::RuntimeArray) {
+                        is_array = true;
+                        auto cit = descriptor_counts_.find(kv.first);
+                        array_count =
+                            cit == descriptor_counts_.end() ? 0 : cit->second;
+                        if (array_count < 2)
+                            return fail(error,
+                                        "image descriptor array '" + label +
+                                            "' must have 2..32 elements");
+                        elem = type_of(pt->elem);
+                    } else if (pt->kind == Type::Array) {
                         is_array = true;
                         auto lit = array_lengths_.find(vt->elem);
                         if (lit == array_lengths_.end() || lit->second == 0)
                             return fail(error,
                                         "descriptor array '" + label +
                                             "' has an unknown length");
-                        if (lit->second > 32)
+                        array_count = lit->second;
+                        if (array_count > 32)
                             return fail(error,
                                         "descriptor array '" + label +
                                             "' has " +
-                                            std::to_string(lit->second) +
+                                            std::to_string(array_count) +
                                             " elements; the maximum is 32");
+                        if (array_count < 2)
+                            return fail(error,
+                                        "image descriptor array '" + label +
+                                            "' must have 2..32 elements");
                         elem = type_of(pt->elem);
                     }
                     if (!elem ||
@@ -1449,14 +1460,10 @@ private:
                                         "storage image array '" + label +
                                             "' must be an array of "
                                             "OpTypeImage");
-                        if (is_array) {
-                            uint32_t n = array_lengths_.at(vt->elem);
-                            if (n < 2)
-                                return fail(error,
-                                            "image descriptor array '" +
-                                                label +
-                                                "' must have 2..32 elements");
-                        }
+                        if (is_array && array_count < 2)
+                            return fail(error,
+                                        "image descriptor array '" + label +
+                                            "' must have 2..32 elements");
                         if (storage_slots_.find(kv.first) ==
                             storage_slots_.end())
                             return fail(error,
@@ -1476,13 +1483,10 @@ private:
                                     "sampled image '" + label +
                                         "' is outside the sampled "
                                         "2D/array/cube/3D subset");
-                    if (is_array) {
-                        uint32_t n = array_lengths_.at(vt->elem);
-                        if (n < 2)
-                            return fail(error,
-                                        "image descriptor array '" + label +
-                                            "' must have 2..32 elements");
-                    }
+                    if (is_array && array_count < 2)
+                        return fail(error,
+                                    "image descriptor array '" + label +
+                                        "' must have 2..32 elements");
                     bool sampled_int = false, sampled_signed = false;
                     if (!sampled_type_info(image, &sampled_int,
                                            &sampled_signed,
@@ -1656,6 +1660,7 @@ private:
             bool sampled_volume = false;
             bool sampled_depth = false;
             bool image_array = false;
+            bool runtime_array = false;
             uint32_t count;
             uint32_t input_attachment_index = 0;
         };
@@ -1670,6 +1675,7 @@ private:
             bool sampled_volume = false;
             bool sampled_depth = false;
             bool image_array = false;
+            bool runtime_array = false;
             uint32_t count = 1;
             uint32_t input_attachment_index = 0;
             if (v.storage == StorageUniformConstant) {
@@ -1685,12 +1691,41 @@ private:
                                 "separate sampler objects are not supported; "
                                 "declare a combined `sampler2D`");
                 const Type* elem = pt;
-                if (pt->kind == Type::RuntimeArray)
-                    return fail(error,
-                                "runtime image descriptor arrays are not "
-                                "supported; declare a fixed array size "
-                                "(bounded descriptor arrays only)");
-                if (pt->kind == Type::Array) {
+                if (pt->kind == Type::RuntimeArray) {
+                    auto dit0 = decorations_.find(kv.first);
+                    if (dit0 == decorations_.end() ||
+                        !dit0->second.has_binding || !dit0->second.has_set)
+                        return fail(error, "descriptor variable '" +
+                                               v.name +
+                                               "' is missing "
+                                               "DescriptorSet/Binding");
+                    auto bit = opts_.binding_counts.find(
+                        {dit0->second.set, dit0->second.binding});
+                    if (bit == opts_.binding_counts.end())
+                        return fail(error,
+                                    "runtime image descriptor array '" +
+                                        v.name +
+                                        "' requires a pipeline layout "
+                                        "descriptorCount (set " +
+                                        std::to_string(dit0->second.set) +
+                                        " binding " +
+                                        std::to_string(dit0->second.binding) +
+                                        ")");
+                    count = bit->second;
+                    if (count == 0 || count > 32)
+                        return fail(error,
+                                    "runtime image descriptor array '" +
+                                        v.name + "' layout descriptorCount " +
+                                        std::to_string(count) +
+                                        " is outside 1..32");
+                    if (count < 2)
+                        return fail(error,
+                                    "image descriptor array '" + v.name +
+                                        "' must have 2..32 elements");
+                    runtime_array = true;
+                    image_array = true;
+                    elem = type_of(pt->elem);
+                } else if (pt->kind == Type::Array) {
                     auto lit = array_lengths_.find(vt->elem);
                     if (lit == array_lengths_.end() || lit->second == 0)
                         return fail(error,
@@ -1801,12 +1836,34 @@ private:
                                                     : nullptr;
                 if (!pt) return fail(error, "descriptor variable has a bad "
                                            "type");
-                if (pt->kind == Type::Array || pt->kind == Type::RuntimeArray) {
-                    if (pt->kind == Type::RuntimeArray)
+                if (pt->kind == Type::RuntimeArray) {
+                    auto dit0 = decorations_.find(kv.first);
+                    if (dit0 == decorations_.end() ||
+                        !dit0->second.has_binding || !dit0->second.has_set)
+                        return fail(error, "descriptor variable '" +
+                                               v.name +
+                                               "' is missing "
+                                               "DescriptorSet/Binding");
+                    auto bit = opts_.binding_counts.find(
+                        {dit0->second.set, dit0->second.binding});
+                    if (bit == opts_.binding_counts.end())
                         return fail(error,
-                                    "runtime descriptor arrays are not "
-                                    "supported; declare a fixed array size "
-                                    "(bounded descriptor arrays only)");
+                                    "runtime descriptor array '" + v.name +
+                                        "' requires a pipeline layout "
+                                        "descriptorCount (set " +
+                                        std::to_string(dit0->second.set) +
+                                        " binding " +
+                                        std::to_string(dit0->second.binding) +
+                                        ")");
+                    count = bit->second;
+                    if (count == 0 || count > 32)
+                        return fail(error,
+                                    "runtime descriptor array '" + v.name +
+                                        "' layout descriptorCount " +
+                                        std::to_string(count) +
+                                        " is outside 1..32");
+                    runtime_array = true;
+                } else if (pt->kind == Type::Array) {
                     auto lit = array_lengths_.find(vt->elem);
                     if (lit == array_lengths_.end() || lit->second == 0)
                         return fail(error,
@@ -1830,7 +1887,7 @@ private:
             descs.push_back({dit->second.set, dit->second.binding, kv.first,
                              kind, sampled, sampled_arrayed, sampled_cube,
                              sampled_volume, sampled_depth, image_array,
-                             count, input_attachment_index});
+                             runtime_array, count, input_attachment_index});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
             if (a.set != b.set) return a.set < b.set;
@@ -1849,6 +1906,7 @@ private:
             slot.input_attachment_index =
                 descs[i].input_attachment_index;
             slot.count = descs[i].count;
+            slot.runtime_array = descs[i].runtime_array;
             const uint32_t extra_null =
                 descs[i].image_array ? 1u : 0u;
             if (!opts_.binding_offsets.empty()) {
@@ -2663,10 +2721,12 @@ private:
                     auto cit = descriptor_counts_.find(kv.first);
                     const uint32_t count =
                         cit == descriptor_counts_.end() ? 1 : cit->second;
-                    if (count > 1) {
-                        const Type* at = type_of(p.cur_type);
-                        if (!at || (at->kind != Type::Array &&
-                                    at->kind != Type::RuntimeArray))
+                    const Type* at = type_of(p.cur_type);
+                    const bool is_array =
+                        at && (at->kind == Type::Array ||
+                               at->kind == Type::RuntimeArray);
+                    if (count > 1 || is_array) {
+                        if (!is_array)
                             return fail(error,
                                         "descriptor array metadata does not "
                                         "match the variable type");
@@ -2689,14 +2749,19 @@ private:
                             std::to_string(texture_slots_.at(kv.first));
                     }
                     auto cit = descriptor_counts_.find(kv.first);
-                    if (cit != descriptor_counts_.end() && cit->second > 1) {
-                        const Type* at = type_of(p.cur_type);
-                        if (!at || at->kind != Type::Array)
+                    const uint32_t count =
+                        cit == descriptor_counts_.end() ? 1 : cit->second;
+                    const Type* at = type_of(p.cur_type);
+                    const bool is_array =
+                        at && (at->kind == Type::Array ||
+                               at->kind == Type::RuntimeArray);
+                    if (count > 1 || is_array) {
+                        if (!is_array)
                             return fail(error,
                                         "image descriptor array metadata "
                                         "does not match the variable type");
                         p.descriptor_array = true;
-                        p.descriptor_count = cit->second;
+                        p.descriptor_count = count;
                     }
                     break;
                 }

@@ -856,8 +856,10 @@ add_custom_command(
 add_custom_target(shader_descriptor_indexing ALL
   DEPENDS "${DEMO_SPV_DIR}/descriptor_indexing.spv")
 
-# G5.4 robust access / null descriptors and image descriptor arrays.
-foreach(shader robust_descriptor image_arrays)
+# G5.4 robust access / null descriptors and image descriptor arrays; G5.4.2
+# runtime descriptor arrays and dynamic descriptor offsets.
+foreach(shader robust_descriptor image_arrays runtime_arrays dynamic_offsets
+        runtime_bad_image)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
@@ -955,7 +957,8 @@ if(SPIRV_OPT)
 endif()
 add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_llm_features shader_bda shader_descriptor_indexing
-  shader_robust_descriptor shader_image_arrays)
+  shader_robust_descriptor shader_image_arrays shader_runtime_arrays
+  shader_dynamic_offsets)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -1363,7 +1366,8 @@ target_link_libraries(test_robust_descriptor PRIVATE vulkan_aurora)
 target_compile_definitions(test_robust_descriptor PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_robust_descriptor shader_robust_descriptor
-  shader_image_arrays)
+  shader_image_arrays shader_runtime_arrays shader_dynamic_offsets
+  shader_runtime_bad_image)
 add_test(NAME robust_descriptor_host COMMAND test_robust_descriptor)
 
 # G7/Vulkan 1.3 copy_commands2: bounded budget/image/3D copy2, blit2, resolve2

@@ -925,6 +925,23 @@ scope (see the MMU limitation below).
   including shared-lock wait. `a2h2_mvec_rtl` PASS 34,115 cycles / 152 checks
   / 4 dumps; see docs/06 §9.
 
+* **G5.4.2 descriptor breadth elaboration note.** G5.4.2 (bounded runtime
+  descriptor arrays and non-zero dynamic buffer descriptor offsets) changes
+  only the host shader front-end (`spirv_to_llvm.cpp`/`compiler.hpp`), ICD
+  descriptor/command validation and Vulkan tests/docs.  It adds no MMIO
+  window, ISA word, RTL module, block port or top-level instantiation, so the
+  five-block port ABI is unchanged and the default simulator profile and all
+  checked-in cycle contracts are exact.  Fresh default `JOBS=2 scripts/build_sim.sh`
+  on the merged tree: ABI `L2 275 / GpuMcu 240 / CP 437 / ROP 125 / CU 238` OK;
+  blocks `L2 8.239 s / GpuMcu 1.894 s / CP 2.043 s / ROP 16.531 s / CU 223.430 s`
+  (sbt total 254 s), top elaboration 12 s; Verilator 494.746 s (73 modules,
+  271.366 MB -> 236.706 MB in 328 C++ files, 2,496.543 MB alloc); smoke
+  1,018/6,138/3,066 and G3 1,016/297/`max_pending=2`/1,016 contracts exact.  The combined batch-8 merges also
+  needed the master one-line `ProtectedDoorbell` initialization of
+  `io.mem.req.bits.cachePolicy := 0.U` in the top-only A2h engine plus removal
+  of a duplicated `set_tests_properties` tail block in `sw/vulkan/CMakeLists.txt`
+  so the fresh build/configures cleanly; neither changes default behavior.
+
 ## 7. Remaining blocks
 
 | Block | Notes |

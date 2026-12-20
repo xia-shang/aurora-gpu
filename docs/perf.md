@@ -2242,6 +2242,25 @@ eight 5,097-cycle `robust_descriptor` dispatches with one thread each and one
 8,169-cycle `image_arrays` dispatch with two threads; 464-word byte-identical
 RefBackend/RTL dump).
 
+### 6.9 G5.4.2 runtime descriptor arrays and dynamic offsets (no new counters)
+
+G5.4.2 is also a compiler/ICD descriptor-semantics increment with no new MMIO
+window, performance register, ISA word, block port or RTL module.  Runtime
+`OpTypeRuntimeArray` descriptors lower to the same bounded constant-bank slot
+selection and `LDC`/`SETP`/predicated-`MOV` (or warp-uniform TEX offset)
+words as fixed descriptor arrays; the only new metadata is the layout
+`descriptorCount` passed to the compiler and `BindingSlot::runtime_array`.
+Transient `STORAGE_BUFFER_DYNAMIC` offsets replace the descriptor pair's base
+address at submission (the shader executes the same load/store/atomic words),
+and dynamic-offset validation happens in host ICD glue before any backend
+launch.  Therefore `inst_executed`, memory-request, line-read/write,
+cache/TEX and cycle counters reflect only the shader's ordinary memory/texture
+traffic, and every checked-in default cycle contract (smoke 1,018 / 6,138 /
+3,066, G3 297/`max_pending=2`, L1D 410, L1I 306, L2 1,064) is unchanged.  The
+`robust_descriptor` host/RTL differential extends its exact dump with
+runtime-array and dynamic-offset dispatches; per-dispatch `aurora-sim: kernel
+... cycles=N` lines report their cycle counts.
+
 ## 7. Real demo report: triangle (measured, pre-G4 baseline)
 
 > Captured before the L2 integration; `--l2 0` reproduces the same memory

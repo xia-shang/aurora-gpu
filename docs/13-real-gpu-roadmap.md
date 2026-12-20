@@ -1937,6 +1937,26 @@ host/RTL `robust_descriptor` rows check exact uint words, normalized image
 bytes and descriptor validation, and the default non-robust compiler path and
 all checked-in cycle contracts are unchanged.
 
+**G5.4.2 bounded runtime descriptor arrays and non-zero dynamic offsets.**
+`runtimeDescriptorArray` is advertised (and accepted at device creation).
+`OpTypeRuntimeArray` descriptor variables for storage/uniform buffers and
+sampled/storage images derive their bounded 1..32 (buffers) / 2..32 (images)
+length from the pipeline-layout `descriptorCount`; the compiler requires that
+bound (missing layout count rejects loudly; `spirv2aisa` accepts
+`--binding-count`). Runtime arrays reuse the fixed-array slot selection and
+compose with trailing image null slots, partial binding, update-after-bind,
+`dstArrayElement` and variable descriptor count. Fixed-count
+`STORAGE_BUFFER_DYNAMIC`/`UNIFORM_BUFFER_DYNAMIC` scalar and array bindings
+consume ordered 16-byte-aligned dynamic offsets, reject wrong counts and
+misalignment at bind without disturbing the prior binding, and apply the
+offset to the descriptor base at submission with a base+dynamic+range bounds
+check against the buffer size; offsets compose with update-after-bind.
+Variable-count dynamic buffers, missing runtime layout bounds, out-of-range
+dynamic offsets, separate-sampler arrays, 1-element image arrays and
+non-uniform sampled arrays remain loudly rejected; uniform block shaders stay
+outside the compiler subset. No ISA word, MMIO window or RTL module is added,
+so default compiler output and all checked-in cycle contracts stay exact.
+
 **Scalar 64-bit integer breadth and shaderInt64 (G5.x increment).** The LLVM
 front-end and backend complete the bounded scalar SPIR-V 64-bit surface on the
 existing AISA v2 class-7/memory words and 32-bit POPC/CLZ/BREV: bitfield

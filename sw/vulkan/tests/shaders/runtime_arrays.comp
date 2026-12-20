@@ -1,0 +1,38 @@
+#version 450
+// G5.4.2 bounded runtime-sized descriptor-array breadth.  The test compiler
+// patch converts the three descriptor-array OpTypeArray instructions
+// (bindings 0/1/2/7) to OpTypeRuntimeArray; the [4] lengths below keep
+// glslang emitting valid fixed-array SPIR-V before the patch, and the
+// pipeline-layout descriptorCount (4) supplies the bounded runtime length.
+layout(local_size_x = 2) in;
+
+layout(set = 0, binding = 0, std430) buffer Buf { uint v[4]; } bufs[4];
+layout(set = 0, binding = 1) uniform sampler2D samp[4];
+layout(set = 0, binding = 2, rgba8) uniform image2D img[4];
+layout(set = 0, binding = 3, std430) buffer OutC { vec4 c[2]; } outc;
+layout(set = 0, binding = 4, std430) buffer OutV { vec4 v[2]; } outv;
+layout(set = 0, binding = 5, std430) buffer OutS { ivec2 s[2]; } outs;
+layout(set = 0, binding = 6, std430) buffer OutB { uint b[4]; } outb;
+layout(set = 0, binding = 7, std430) buffer VBuf { uint v[4]; } vbufs[4];
+
+layout(push_constant) uniform PC {
+    uint si;
+    uint bi;
+    uint vbi;
+    uint vi;
+    ivec2 coord;
+} pc;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    vec2 uv = (vec2(pc.coord) + vec2(0.5, 0.5)) / 8.0;
+    outc.c[lane] = textureLod(samp[pc.si], uv, 0.0);
+    outs.s[lane] = imageSize(img[lane]);
+    outv.v[lane] = imageLoad(img[lane], pc.coord);
+    imageStore(img[lane], pc.coord,
+               vec4(0.25 + 0.25 * float(lane), 0.5, 0.75, 1.0));
+    outb.b[0] = bufs[pc.bi].v[pc.vi];
+    outb.b[1] = bufs[pc.bi].v[pc.vi + 1u];
+    outb.b[2] = vbufs[pc.vbi].v[pc.vi];
+    outb.b[3] = uint(textureLod(samp[pc.si], uv, 0.0).x * 255.0 + 0.5);
+}

@@ -16,6 +16,7 @@
 #include "aurora/backend.hpp"
 #include "aurora/compiler.hpp"
 #include "aurora/compiler_llvm.hpp"
+#include "spirv_patch.hpp"
 
 namespace {
 
@@ -793,6 +794,118 @@ void test_robust_and_image_arrays() {
     }
 }
 
+// G5.4.2 bounded runtime descriptor arrays: the SPIR-V front-end uses the
+// pipeline-layout descriptorCount for OpTypeRuntimeArray variables and rejects
+// the same shader loudly when no layout bound is supplied.
+void test_runtime_descriptor_arrays() {
+    const std::string spv =
+        std::string(AURORA_SPV_DIR) + "/runtime_arrays.spv";
+    const std::vector<uint8_t> fixed = read_file(spv);
+    CHECK(!fixed.empty(), "read runtime_arrays.spv");
+    const std::vector<uint8_t> runtime =
+        patch_descriptor_arrays_to_runtime(fixed);
+    CHECK(!runtime.empty(), "patch runtime_arrays.spv to OpTypeRuntimeArray");
+
+    aurora::CompileResult missing = aurora::compile_spirv(
+        runtime.data(), runtime.size(), aurora::CompileOptions{});
+    CHECK(!missing.ok, "runtime descriptor array without layout bound fails");
+    CHECK(missing.error.find("runtime") != std::string::npos &&
+              missing.error.find("descriptorCount") != std::string::npos,
+          "runtime array rejection names pipeline layout descriptorCount");
+
+    aurora::CompileOptions opts;
+    opts.binding_counts[{0, 0}] = 4;
+    opts.binding_counts[{0, 1}] = 4;
+    opts.binding_counts[{0, 2}] = 4;
+    opts.binding_counts[{0, 7}] = 4;
+    aurora::CompileResult cr =
+        aurora::compile_spirv(runtime.data(), runtime.size(), opts);
+    CHECK(cr.ok, error_text(cr).c_str());
+    if (!cr.ok) return;
+    CHECK(cr.bindings.size() == 8, "runtime array binding count");
+    CHECK(cr.bindings[0].runtime_array && cr.bindings[0].count == 4 &&
+              cr.bindings[0].const_bank_offset == 0x100,
+          "runtime buffer array metadata");
+    CHECK(cr.bindings[1].runtime_array && cr.bindings[1].count == 4 &&
+              cr.bindings[1].const_bank_offset == 0x140,
+          "runtime sampled-image array metadata");
+    CHECK(cr.bindings[2].runtime_array && cr.bindings[2].count == 4 &&
+              cr.bindings[2].const_bank_offset == 0x190,
+          "runtime storage-image array metadata reserves null slot");
+    CHECK(cr.bindings[7].runtime_array && cr.bindings[7].count == 4,
+          "runtime variable-count buffer array metadata");
+
+    // Execute the runtime-buffer path on RefBackend: the runtime array uses
+    // the same bounded slot selection as a fixed array.
+    const std::string dspv =
+        std::string(AURORA_SPV_DIR) + "/descriptor_indexing.spv";
+    const std::vector<uint8_t> rfixed = read_file(dspv);
+    const std::vector<uint8_t> rblob =
+        patch_descriptor_arrays_to_runtime(rfixed);
+    CHECK(!rblob.empty(), "patch descriptor_indexing.spv to runtime");
+    aurora::CompileOptions ropts;
+    ropts.binding_counts[{0, 0}] = 4;
+    aurora::CompileResult rcr =
+        aurora::compile_spirv(rblob.data(), rblob.size(), ropts);
+    CHECK(rcr.ok, error_text(rcr).c_str());
+    if (!rcr.ok) return;
+    CHECK(rcr.bindings.size() == 2 && rcr.bindings[0].runtime_array &&
+              rcr.bindings[0].count == 4 &&
+              rcr.bindings[1].const_bank_offset == 0x140,
+          "runtime descriptor-indexing metadata");
+    aurora::Memory mem;
+    std::string err;
+    uint64_t bufs[4] = {};
+    for (uint32_t i = 0; i < 4; ++i) {
+        bufs[i] = mem.allocate(256, 16, &err);
+        CHECK(bufs[i] != 0, "runtime array buffer allocation");
+        std::vector<uint8_t> data(16);
+        const float x = 20.0f * static_cast<float>(i + 1);
+        std::memcpy(data.data(), &x, 4);
+        CHECK(mem.write(bufs[i], data.data(), data.size(), &err),
+              err.c_str());
+    }
+    const uint64_t out = mem.allocate(256, 16, &err);
+    aurora::Kernel k = make_kernel(rcr, 1, addrs({{0, bufs[0]}, {1, out}}), {});
+    for (uint32_t i = 1; i < 4; ++i) {
+        put_u64(k.constants, 0x100 + 16 * i, bufs[i]);
+        put_u64(k.constants, 0x100 + 16 * i + 8, 256);
+    }
+    auto backend = aurora::make_ref_backend();
+    auto run_index = [&](uint32_t idx, float* result) {
+        std::vector<uint8_t> push(4);
+        put_u32(push, 0, idx);
+        std::memcpy(k.constants.data() + aurora::abi::PUSH_CONSTANT,
+                    push.data(), push.size());
+        aurora::DispatchResult r = backend->dispatch(k, mem);
+        if (!r.ok) return false;
+        std::vector<uint8_t> hout(4);
+        if (!mem.read(out, hout.data(), hout.size(), &err)) return false;
+        *result = get_f32(hout, 0);
+        return true;
+    };
+    float result = 0;
+    CHECK(run_index(3, &result) && result == 83.0f,
+          "runtime array index 3 selects fourth slot");
+    CHECK(run_index(1, &result) && result == 41.0f,
+          "runtime array index 1 selects second slot");
+    CHECK(!run_index(4, &result), "runtime array out-of-range index faults");
+
+    // Runtime image arrays use the 2..32 element range bound by the layout.
+    const std::string bspv =
+        std::string(AURORA_SPV_DIR) + "/runtime_bad_image.spv";
+    const std::vector<uint8_t> bad_blob =
+        patch_descriptor_arrays_to_runtime(read_file(bspv));
+    CHECK(!bad_blob.empty(), "patch runtime_bad_image.spv");
+    aurora::CompileOptions bad_opts;
+    bad_opts.binding_counts[{0, 0}] = 1;
+    aurora::CompileResult bad = aurora::compile_spirv(
+        bad_blob.data(), bad_blob.size(), bad_opts);
+    CHECK(!bad.ok &&
+              bad.error.find("must have 2..32 elements") != std::string::npos,
+          "runtime image array layout count 1 rejected loudly");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -802,6 +915,7 @@ int main() {
     test_buffer_device_address();
     test_descriptor_indexing();
     test_robust_and_image_arrays();
+    test_runtime_descriptor_arrays();
     test_diagnostics();
     if (g_failures) {
         std::fprintf(stderr, "test_compiler: %d failure(s)\n", g_failures);

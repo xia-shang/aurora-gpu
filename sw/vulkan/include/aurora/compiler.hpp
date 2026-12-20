@@ -41,11 +41,16 @@ struct BindingSlot {
     uint32_t set = 0;
     uint32_t binding = 0;
     uint32_t const_bank_offset = 0;
-    // Descriptor array length (>1).  The array occupies `count` consecutive
+    // Descriptor array length (>=1).  The array occupies `count` consecutive
     // 16-byte descriptor slots starting at const_bank_offset.  The ICD fills
     // every slot; the compiler lowers a dynamic array index by selecting
-    // among the slots (AISA LDC has an immediate offset only).
+    // among the slots (AISA LDC has an immediate offset only).  For a
+    // runtime-sized descriptor array (OpTypeRuntimeArray) this is the
+    // pipeline-layout descriptorCount bound supplied by CompileOptions.
     uint32_t count = 1;
+    // G5.4.2: SPIR-V variable was declared as a runtime-sized descriptor
+    // array (OpTypeRuntimeArray); `count` is the bounded layout maximum.
+    bool runtime_array = false;
     Kind kind = Kind::Buffer;
     SampledType sampled = SampledType::Float;
     // G6.6j: sampled image declared as a 2D array (sampler2DArray /
@@ -75,6 +80,13 @@ struct CompileOptions {
     // bindings still maps used ones correctly.  Empty means auto-assign slots
     // in ascending (set, binding) order.
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> binding_offsets;
+    // G5.4.2 bounded runtime descriptor arrays: (descriptor set, binding) ->
+    // pipeline-layout descriptorCount (1..32).  Required only when the shader
+    // declares an OpTypeRuntimeArray descriptor variable; fixed-size arrays
+    // take their length from the SPIR-V OpTypeArray instruction.  The ICD
+    // populates this from VkPipelineLayout; standalone compilation without a
+    // layout bound rejects runtime descriptor arrays loudly.
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> binding_counts;
     // Deprecated compatibility knob.  Structured non-uniform branches are now
     // lowered to AISA v2 mask-stack regions; genuinely unstructured divergent
     // CFG is always rejected by the AISA backend.

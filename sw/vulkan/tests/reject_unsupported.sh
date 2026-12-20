@@ -99,8 +99,10 @@ grep -qi "cooperative matrix shape" "$WORKDIR/bad_coopmat.err" ||
     fail "cooperative matrix rejection has no clear diagnostic: $(cat \
         "$WORKDIR/bad_coopmat.err")"
 
-# 6. Runtime-sized image descriptor arrays stay unimplemented; fixed-size
-#    image arrays are supported.  The runtime form must fail loudly.
+# 6. One-element/unsized GLSL image descriptor arrays (glslang emits a
+#    1-element OpTypeArray for `tex[]`) stay below the bounded 2..32 image
+#    array range and must fail loudly.  True runtime-sized arrays need a
+#    layout descriptorCount and are covered by the compiler/ICD tests.
 cat > "$WORKDIR/bad_runtime_image.comp" <<'GLSL'
 #version 450
 layout(local_size_x = 1) in;

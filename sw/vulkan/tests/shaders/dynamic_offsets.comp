@@ -1,0 +1,24 @@
+#version 450
+// G5.4.2 non-zero dynamic descriptor offsets: both buffer bindings are
+// VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC.  Binding 0 consumes two dynamic
+// offsets (a two-element array) and binding 1 one offset, in binding then
+// array-element order.
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer In { uint v[8]; } inb[2];
+layout(set = 0, binding = 1, std430) buffer Out { uint o[8]; } outb;
+
+layout(push_constant) uniform PC {
+    uint idx;
+    uint off;
+    uint val;
+} pc;
+
+void main() {
+    uint a = inb[pc.idx].v[pc.off];
+    inb[pc.idx].v[pc.off] = pc.val;
+    outb.o[0] = a;
+    outb.o[1] = inb[pc.idx].v[pc.off];
+    outb.o[2] = inb[pc.idx].v[pc.off + 1u];
+    outb.o[3] = inb[pc.idx].v[pc.off + 2u];
+}

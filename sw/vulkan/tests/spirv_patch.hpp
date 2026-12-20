@@ -4,9 +4,61 @@
 // the module's float 0.5 constant so the shader's third coordinate component
 // selects the volume W slice independently of the compare reference.
 #pragma once
+#include <map>
 #include <cstdint>
 #include <cstring>
+#include <set>
 #include <vector>
+
+// G5.4.2: convert fixed-size descriptor array types (pointed to by a
+// StorageBuffer or UniformConstant variable) into bounded runtime-sized
+// descriptor arrays (OpTypeRuntimeArray) and declare the RuntimeDescriptorArray
+// capability.  The pipeline layout descriptorCount supplies the length.
+inline std::vector<uint8_t> patch_descriptor_arrays_to_runtime(
+    const std::vector<uint8_t>& blob) {
+    if (blob.size() < 20 || (blob.size() % 4) != 0) return {};
+    std::vector<uint32_t> w(blob.size() / 4);
+    std::memcpy(w.data(), blob.data(), blob.size());
+    // Map type id -> opcode for OpTypeArray detection.
+    std::map<uint32_t, uint16_t> type_op;
+    std::set<uint32_t> array_ptrs;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t wc = w[i] >> 16;
+        const uint16_t op = static_cast<uint16_t>(w[i] & 0xffffu);
+        if (wc == 0 || i + wc > w.size()) return {};
+        if (op == 28 && wc >= 4) type_op[w[i + 1]] = 28;       // OpTypeArray
+        if (op == 32 && wc >= 4 && (w[i + 2] == 12 || w[i + 2] == 0))
+            array_ptrs.insert(w[i + 3]);  // StorageBuffer / UniformConstant
+        i += wc;
+    }
+    std::set<uint32_t> runtime_arrays;
+    for (uint32_t id : array_ptrs)
+        if (type_op.count(id)) runtime_arrays.insert(id);
+    if (runtime_arrays.empty()) return {};
+    std::vector<uint32_t> out;
+    out.reserve(w.size() + 8);
+    for (int k = 0; k < 5; ++k) out.push_back(w[k]);
+    out.push_back((2u << 16) | 17u);  // OpCapability RuntimeDescriptorArray
+    out.push_back(5302u);
+    bool converted = false;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t wc = w[i] >> 16;
+        const uint16_t op = static_cast<uint16_t>(w[i] & 0xffffu);
+        if (op == 28 && wc >= 4 && runtime_arrays.count(w[i + 1])) {
+            out.push_back((3u << 16) | 29u);  // OpTypeRuntimeArray
+            out.push_back(w[i + 1]);
+            out.push_back(w[i + 2]);
+            converted = true;
+        } else {
+            for (uint32_t k = 0; k < wc; ++k) out.push_back(w[i + k]);
+        }
+        i += wc;
+    }
+    if (!converted) return {};
+    std::vector<uint8_t> res(out.size() * 4);
+    std::memcpy(res.data(), out.data(), res.size());
+    return res;
+}
 
 inline std::vector<uint8_t> patch_shadow_2d_to_3d(
     const std::vector<uint8_t>& blob) {
