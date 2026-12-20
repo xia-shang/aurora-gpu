@@ -1037,6 +1037,49 @@ def check_astc_decode() -> None:
               srgb == (50, 220, 180, 255),
               "sRGB RGB endpoints use (c<<8)|0x80 instead of bit replication")
 
+    # G6.6r.2: 3-partition, bounded non-standard footprints and the opt-in
+    # bounded HDR profile decode to exact shared integer bytes.
+    by_name = {b[0]: b for b in load_astc_blocks()}
+    if "three_part_4x4" in by_name:
+        _n, fmt, _bw, _bh, blk, _neg = by_name["three_part_4x4"]
+        check("ASTC 3-partition decode",
+              astc.decode(fmt, blk, 0, 0) == (153, 0, 97, 255),
+              "3-partition block selects partition 0 CEM0 exactly")
+        _n, sf, _bw, _bh, sblk, _neg = by_name["three_part_4x4_srgb"]
+        check("ASTC 3-partition sRGB decode",
+              astc.decode(sf, sblk, 0, 0) == (153, 0, 97, 255),
+              "3-partition sRGB block decodes via the shared protocol")
+    if "cem8_mixed_4x4" in by_name:
+        _n, _f, _bw, _bh, mixed_blk, _neg = by_name["cem8_mixed_4x4"]
+        check("ASTC non-standard footprint dimensions",
+              astc.block_dims(44) == (6, 4) and
+              astc.block_dims(59) == (11, 11),
+              "8 bounded non-standard footprints map to distinct block dims")
+        # Width 7/9/11 change the infill scale, so pixel decode differs from
+        # the 4x4 footprint on the same block bytes.
+        check("ASTC non-standard footprint infill",
+              astc.decode(48, mixed_blk, 4, 3) !=
+              astc.decode(16, mixed_blk, 0, 0),
+              "non-standard footprint uses its own Dw/Dh infill scaling")
+    for hname in ("hdr_cem2_4x4", "hdr_cem3_4x4", "hdr_cem7_4x4",
+                  "hdr_cem11_4x4", "hdr_cem14_4x4", "hdr_cem15_4x4",
+                  "hdr_cem15_alpha_4x4", "hdr_void_4x4"):
+        if hname not in by_name:
+            continue
+        _n, hfmt, _bw, _bh, hblk, _neg = by_name[hname]
+        try:
+            astc.decode(hfmt, hblk, 0, 0)
+            ldr_reject = False
+        except astc.AstcError:
+            ldr_reject = True
+        check(f"ASTC HDR-block LDR rejection {hname}", ldr_reject,
+              "HDR blocks reject when hdr=False")
+        astc.decode(hfmt, hblk, 0, 0, hdr=True)
+    if "hdr_void_4x4" in by_name:
+        _n, hfmt, _bw, _bh, hblk, _neg = by_name["hdr_void_4x4"]
+        check("ASTC HDR void-extent decode",
+              astc.decode(hfmt, hblk, 0, 0, hdr=True) == (255, 128, 64, 0),
+              "FP16 void-extent colours saturate/round to UNORM8")
     # Every negative directed block is rejected deterministically.
     negs = [b for b in load_astc_blocks() if b[5]]
     for name, fmt, bw, bh, blk, _neg in negs:
@@ -1168,17 +1211,29 @@ def main() -> int:
         "two_part_sel1_4x4", "two_part_dualplane_4x4", "cem8_6x6",
         "cem8_6x6_srgb", "cem12_6x6_grid5", "cem8_8x8_grid4",
         "cem8_8x8_grid4_srgb", "cem12_8x8_dual", "luma8_8x8_grid4_p1",
+        # G6.6r.2: 3-partition, bounded non-standard footprints, HDR profile.
+        "three_part_4x4", "three_part_alt_4x4", "three_part_4x4_srgb",
+        "three_part_6x4", "fp_6x4_cem8_44", "fp_4x6_srgb_cem8_47",
+        "fp_7x5_cem8_48", "fp_8x7_srgb_cem8_51", "fp_9x8_cem8_52",
+        "fp_9x9_cem8_54", "fp_11x9_srgb_cem8_57", "fp_11x11_cem8_58",
+        "hdr_cem2_4x4", "hdr_cem3_4x4", "hdr_cem7_4x4", "hdr_cem11_4x4",
+        "hdr_cem14_4x4", "hdr_cem15_4x4", "hdr_void_4x4",
     ]
     by_name = {b[0]: b for b in astc_blocks}
     astc_cases = []
     for nm in astc_positive:
         if nm in by_name:
             name, fmt, bw, bh, blk, _neg = by_name[nm]
-            astc_cases.append((name, name, fmt, bw, bh, blk, dict(filt=0)))
+            desc = dict(filt=0)
+            if name.startswith("hdr_"):
+                desc["flags"] = 1 << 31
+            astc_cases.append((name, name, fmt, bw, bh, blk, dict(desc)))
             if nm in ("cem8_mixed_4x4", "cem12_dualplane_4x4",
-                      "cem8_8x8_grid4"):
+                      "cem8_8x8_grid4", "hdr_void_4x4"):
+                bdesc = dict(desc)
+                bdesc["filt"] = 1
                 astc_cases.append((name + " bilinear", name, fmt, bw, bh,
-                                   blk, dict(filt=1)))
+                                   blk, bdesc))
     for cname, bname, fmt, bw, bh, blk, desc in astc_cases:
         image = bytearray(base_image)
         bank = bytearray(base_bank)

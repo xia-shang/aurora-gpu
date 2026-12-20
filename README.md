@@ -81,8 +81,13 @@ The legacy matrix/fp16 accelerator path is gated out of the default Verilator
 system config and out of product scope (see
 [Legacy, out of product scope](#legacy-out-of-product-scope)); no new work
 extends it. 64/128-bit global/shared accesses are implemented as serialised word
-transactions. Still missing: I-fetch translation, a texture unit, and SoC/UMA
-system-memory integration (the current SoC uses 4 MiB of on-chip SRAM).
+transactions. The texture unit implements exact integer RGBA8/sRGB, BC1..BC5,
+shadow/compare, mips/LOD/anisotropy and ASTC 2D decode (all 14 standard LDR
+footprints plus bounded 3-partition, non-standard-footprint and
+HDR-profile-to-UNORM8 subsets, plus block-aligned partial ASTC copies); full
+RGBA16F HDR/volume compressed breadth and 4-TMUs/SM scale-out remain open.
+Still missing: I-fetch translation and SoC/UMA system-memory integration (the
+current SoC uses 4 MiB of on-chip SRAM).
 
 ## Repository layout
 | Path | Contents |

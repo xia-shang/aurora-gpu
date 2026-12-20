@@ -1267,6 +1267,35 @@ patched SPIR-V `OpTypeImage` Dim=3D/Depth=1 fixture (real GLSL 450 still has no
 non-standard footprints are rejected loudly; partial-footprint edges are
 decoded from the full padded block grid and clamped only at image edges.
 
+**G6.6r.2 bounded ASTC breadth and partial compressed copies.** The 48-byte TEX
+descriptor format word now spans 16..59: the 14 standard 2D footprints (16..43)
+plus eight bounded non-standard 2D footprints (44/45 6x4, 46/47 4x6, 48/49 7x5,
+50/51 8x7, 52/53 9x8, 54/55 9x9, 56/57 11x9, 58/59 11x11; even UNORM / odd
+sRGB; IDs 60..63 remain reserved and fault code 1). The shared exact integer
+decoder (`AstcDecode.scala`, `astc.py`, `astc_decode.h`) adds generic 1/2/3
+partition configuration (shared CEM or per-partition class/M bits with the
+additional CEM bits below the weight stream, `hash52` three-partition selection
+and per-partition endpoint offsets); four-partition blocks remain loudly
+rejected. Descriptor flag bit 31 opts into a bounded ASTC HDR profile on even
+ASTC footprint descriptors only (rejected on odd formats, non-ASTC formats and
+with flag bit 0): HDR endpoint modes 2, 3, 7, 11, 14 and 15 plus HDR
+void-extent blocks use the specification's exact integer LNS endpoint
+unpacking, 16-bit interpolation, 16-bit LNS-to-FP16 conversion and a documented
+saturating round-to-nearest FP16->UNORM8 conversion; LDR endpoints inside an
+HDR-profile descriptor stay linear. This is explicitly a bounded HDR-to-RGBA8
+decode contract, not an RGBA16F/HDR float surface, and HDR blocks/void-extents
+remain fault code 1 without bit 31. The memory bounds/alignment contract is
+unchanged (16-byte blocks, block-row pitch and mip ladder). ASTC
+`vkCmdCopyBufferToImage`/`vkCmdCopyImageToBuffer`/`vkCmdCopyImage` now accept
+bounded block-aligned partial subregions (x/y block aligned, extent multiple of
+the footprint or ending at the mip edge, optional block-aligned
+`bufferRowLength`/`bufferImageHeight` padding, edge blocks copied padded, and
+block-aligned image-to-image subrects); BC copies remain full-mip only,
+non-aligned/misaligned/overlapping/out-of-range copies are rejected loudly, and
+compressed 3D volumes remain rejected. Unsupported hooks: no new host MMIO
+window, no new perf counter (existing TMU/cache counters count these fetches),
+and default smoke/G3/cache cycle contracts are unchanged.
+
 ### 3.19 A5d bounded asynchronous COPY/FILL/list DMA engine
 
 `DmaEngine.scala` (instantiated in `AuroraTop`) is a real independent 64-byte-

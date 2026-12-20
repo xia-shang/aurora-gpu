@@ -1,19 +1,25 @@
-// Exact bounded Khronos ASTC LDR 2D block decoder for the Aurora backend.
+// Exact bounded Khronos ASTC 2D block decoder for the Aurora backend.
 //
 // This header is the C++ copy of the normative integer contract in
-// sw/aurora_asm/astc.py and hw/src/main/scala/aurora/TextureUnit.scala.
+// sw/aurora_asm/astc.py and hw/src/main/scala/aurora/AstcDecode.scala.
 // Supported subset (details in docs/05-vulkan.md and docs/13 G6.6):
 //   * all 14 standard 2D footprints (4x4, 5x4, 5x5, 6x5, 6x6, 8x5, 8x6,
-//     8x8, 10x5, 10x6, 10x8, 10x10, 12x10, 12x12), UNORM and sRGB (16-byte
-//     blocks; partial edge blocks are addressed by block row/column);
+//     8x8, 10x5, 10x6, 10x8, 10x10, 12x10, 12x12) plus eight bounded
+//     non-standard footprints (6x4, 4x6, 7x5, 8x7, 9x8, 9x9, 11x9, 11x11),
+//     UNORM and sRGB (16-byte blocks; padded edge blocks are addressed by
+//     block row/column);
 //   * 2D LDR void-extent blocks;
 //   * all valid 2D block modes whose weight grid fits the footprint, all
-//     weight ranges, 24..96-bit weight stream bound, 1 or 2 partitions,
+//     weight ranges, 24..96-bit weight stream bound, 1/2/3 partitions,
 //     dual-plane weights;
-//   * LDR endpoint modes 0, 1, 4, 5, 6, 8, 9, 10, 12, 13.
-// HDR endpoint modes, HDR void-extent, 3/4 partitions, illegal block
-// encodings and out-of-footprint local coordinates return false so callers
-// fault/reject deterministically.
+//   * LDR endpoint modes 0, 1, 4, 5, 6, 8, 9, 10, 12, 13;
+//   * opt-in bounded HDR profile (hdr_profile=true): HDR endpoint modes
+//     2, 3, 7, 11, 14, 15 and HDR void-extent blocks, exact integer LNS
+//     interpolation to FP16 and exact saturating FP16->UNORM8 output (not
+//     an RGBA16F/HDR float surface).
+// By default HDR endpoint modes, HDR void-extent, 4 partitions, reserved
+// footprints and illegal block encodings return false so callers fault/
+// reject deterministically.
 #pragma once
 
 #include <cstdint>
@@ -23,7 +29,7 @@
 namespace aurora {
 namespace tex {
 
-inline bool is_astc_format(uint32_t fmt) { return fmt >= 16 && fmt <= 43; }
+inline bool is_astc_format(uint32_t fmt) { return fmt >= 16 && fmt <= 59; }
 
 inline void astc_block_dims(uint32_t fmt, uint32_t* bw, uint32_t* bh) {
     switch (fmt) {
@@ -40,6 +46,14 @@ inline void astc_block_dims(uint32_t fmt, uint32_t* bw, uint32_t* bh) {
         case 38: case 39: *bw = 10; *bh = 10; break;
         case 40: case 41: *bw = 12; *bh = 10; break;
         case 42: case 43: *bw = 12; *bh = 12; break;
+        case 44: case 45: *bw = 6; *bh = 4; break;
+        case 46: case 47: *bw = 4; *bh = 6; break;
+        case 48: case 49: *bw = 7; *bh = 5; break;
+        case 50: case 51: *bw = 8; *bh = 7; break;
+        case 52: case 53: *bw = 9; *bh = 8; break;
+        case 54: case 55: *bw = 9; *bh = 9; break;
+        case 56: case 57: *bw = 11; *bh = 9; break;
+        case 58: case 59: *bw = 11; *bh = 11; break;
         default: *bw = 4; *bh = 4; break;
     }
 }
@@ -566,6 +580,313 @@ inline bool astc_decode_endpoints(uint32_t cem, const uint32_t v[8],
     }
 }
 
+inline int astc_clamp12(int x) {
+    if (x < 0) return 0;
+    if (x > 4095) return 4095;
+    return x;
+}
+
+inline int astc_clamp8(int x);  // defined above
+
+inline int astc_sext(int x, int bits) {
+    x &= (1 << bits) - 1;
+    const int sign = 1 << (bits - 1);
+    if (x & sign) x -= 1 << bits;
+    return x;
+}
+
+inline void astc_hdr_rgb_unpack(const int v[8], int e0[3], int e1[3]) {
+    const int v0 = v[0], v1 = v[1], v2 = v[2];
+    const int v3 = v[3], v4 = v[4], v5 = v[5];
+    const int modeval = ((v1 & 0x80) >> 7) |
+                        (((v2 & 0x80) >> 7) << 1) |
+                        (((v3 & 0x80) >> 7) << 2);
+    const int majcomp = ((v4 & 0x80) >> 7) |
+                        (((v5 & 0x80) >> 7) << 1);
+    if (majcomp == 3) {
+        e0[0] = v0 << 8;
+        e0[1] = v2 << 8;
+        e0[2] = (v4 & 0x7F) << 9;
+        e1[0] = v1 << 8;
+        e1[1] = v3 << 8;
+        e1[2] = (v5 & 0x7F) << 9;
+        return;
+    }
+    int a = v0 | ((v1 & 0x40) << 2);
+    int b0 = v2 & 0x3F;
+    int b1 = v3 & 0x3F;
+    int c = v1 & 0x3F;
+    int d0 = v4 & 0x7F;
+    int d1 = v5 & 0x7F;
+    static const int dbits_tab[8] = {7, 6, 7, 6, 5, 6, 5, 6};
+    const int dbits = dbits_tab[modeval];
+    const int bit0 = (v2 >> 6) & 1;
+    const int bit1 = (v3 >> 6) & 1;
+    const int bit2 = (v4 >> 6) & 1;
+    const int bit3 = (v5 >> 6) & 1;
+    const int bit4 = (v4 >> 5) & 1;
+    const int bit5 = (v5 >> 5) & 1;
+    const int ohmod = 1 << modeval;
+    if (ohmod & 0xA4) a |= bit0 << 9;
+    if (ohmod & 0x08) a |= bit2 << 9;
+    if (ohmod & 0x50) a |= bit4 << 9;
+    if (ohmod & 0x50) a |= bit5 << 10;
+    if (ohmod & 0xA0) a |= bit1 << 10;
+    if (ohmod & 0xC0) a |= bit2 << 11;
+    if (ohmod & 0x04) c |= bit1 << 6;
+    if (ohmod & 0xE8) c |= bit3 << 6;
+    if (ohmod & 0x20) c |= bit2 << 7;
+    if (ohmod & 0x5B) { b0 |= bit0 << 6; b1 |= bit1 << 6; }
+    if (ohmod & 0x12) { b0 |= bit2 << 7; b1 |= bit3 << 7; }
+    if (ohmod & 0xAF) { d0 |= bit4 << 5; d1 |= bit5 << 5; }
+    if (ohmod & 0x05) { d0 |= bit2 << 6; d1 |= bit3 << 6; }
+    d0 = astc_sext(d0, dbits);
+    d1 = astc_sext(d1, dbits);
+    const int shamt = (modeval >> 1) ^ 3;
+    a *= 1 << shamt;
+    b0 *= 1 << shamt;
+    b1 *= 1 << shamt;
+    c *= 1 << shamt;
+    d0 *= 1 << shamt;
+    d1 *= 1 << shamt;
+    int red1 = a;
+    int green1 = a - b0;
+    int blue1 = a - b1;
+    int red0 = a - c;
+    int green0 = a - b0 - c - d0;
+    int blue0 = a - b1 - c - d1;
+    red0 = astc_clamp12(red0);
+    green0 = astc_clamp12(green0);
+    blue0 = astc_clamp12(blue0);
+    red1 = astc_clamp12(red1);
+    green1 = astc_clamp12(green1);
+    blue1 = astc_clamp12(blue1);
+    if (majcomp == 1) {
+        int t = red0; red0 = green0; green0 = t;
+        t = red1; red1 = green1; green1 = t;
+    } else if (majcomp == 2) {
+        int t = red0; red0 = blue0; blue0 = t;
+        t = red1; red1 = blue1; blue1 = t;
+    }
+    e0[0] = red0 << 4; e0[1] = green0 << 4; e0[2] = blue0 << 4;
+    e1[0] = red1 << 4; e1[1] = green1 << 4; e1[2] = blue1 << 4;
+}
+
+inline void astc_hdr_alpha_unpack(int v6, int v7, int* out0, int* out1) {
+    const int modeval = ((v6 >> 7) & 1) | ((v7 >> 6) & 2);
+    v6 &= 0x7F;
+    v7 &= 0x7F;
+    if (modeval == 3) {
+        *out0 = v6 << 9;
+        *out1 = v7 << 9;
+        return;
+    }
+    v6 |= (v7 << (modeval + 1)) & 0x780;
+    v7 &= 0x3F >> modeval;
+    v7 ^= 0x20 >> modeval;
+    v7 -= 0x20 >> modeval;
+    v6 *= 1 << (4 - modeval);
+    v7 *= 1 << (4 - modeval);
+    int y = v6 + v7;
+    if (y < 0) y = 0;
+    if (y > 0xFFF) y = 0xFFF;
+    *out0 = v6 << 4;
+    *out1 = y << 4;
+}
+
+inline bool astc_decode_endpoints_ext(uint32_t cem, const uint32_t v[8],
+                                      bool srgb, bool hdr_profile,
+                                      int e0[4], int e1[4], bool lns[4]) {
+    for (int i = 0; i < 4; ++i) lns[i] = false;
+    if (astc_ldr_cem(cem)) {
+        int l0[4], l1[4];
+        if (!astc_decode_endpoints(cem, v, l0, l1)) return false;
+        for (int ch = 0; ch < 4; ++ch) {
+            if (srgb && ch != 3) {
+                e0[ch] = (l0[ch] << 8) | 0x80;
+                e1[ch] = (l1[ch] << 8) | 0x80;
+            } else {
+                e0[ch] = (l0[ch] << 8) | l0[ch];
+                e1[ch] = (l1[ch] << 8) | l1[ch];
+            }
+        }
+        return true;
+    }
+    if (!hdr_profile) return false;
+    int iv[8];
+    for (int i = 0; i < 8; ++i) iv[i] = static_cast<int>(v[i]);
+    switch (cem) {
+        case 2: {
+            const int v0 = iv[0], v1 = iv[1];
+            int y0, y1;
+            if (v1 >= v0) {
+                y0 = v0 << 4;
+                y1 = v1 << 4;
+            } else {
+                y0 = (v1 << 4) + 8;
+                y1 = (v0 << 4) - 8;
+            }
+            for (int ch = 0; ch < 3; ++ch) {
+                e0[ch] = y0 << 4;
+                e1[ch] = y1 << 4;
+                lns[ch] = true;
+            }
+            e0[3] = e1[3] = 0x7800;
+            lns[3] = true;
+            return true;
+        }
+        case 3: {
+            const int v0 = iv[0], v1 = iv[1];
+            int y0, d;
+            if (v0 & 0x80) {
+                y0 = ((v1 & 0xE0) << 4) | ((v0 & 0x7F) << 2);
+                d = (v1 & 0x1F) << 2;
+            } else {
+                y0 = ((v1 & 0xF0) << 4) | ((v0 & 0x7F) << 1);
+                d = (v1 & 0x0F) << 1;
+            }
+            int y1 = y0 + d;
+            if (y1 > 0xFFF) y1 = 0xFFF;
+            for (int ch = 0; ch < 3; ++ch) {
+                e0[ch] = y0 << 4;
+                e1[ch] = y1 << 4;
+                lns[ch] = true;
+            }
+            e0[3] = e1[3] = 0x7800;
+            lns[3] = true;
+            return true;
+        }
+        case 7: {
+            const int v0 = iv[0], v1 = iv[1], v2 = iv[2], v3 = iv[3];
+            const int modeval = ((v0 & 0xC0) >> 6) |
+                                ((v1 & 0x80) >> 5) |
+                                ((v2 & 0x80) >> 4);
+            int majcomp, mode;
+            if ((modeval & 0xC) != 0xC) {
+                majcomp = modeval >> 2;
+                mode = modeval & 3;
+            } else if (modeval != 0xF) {
+                majcomp = modeval & 3;
+                mode = 4;
+            } else {
+                majcomp = 0;
+                mode = 5;
+            }
+            int red = v0 & 0x3F;
+            int green = v1 & 0x1F;
+            int blue = v2 & 0x1F;
+            int scale = v3 & 0x1F;
+            const int bit0 = (v1 >> 6) & 1;
+            const int bit1 = (v1 >> 5) & 1;
+            const int bit2 = (v2 >> 6) & 1;
+            const int bit3 = (v2 >> 5) & 1;
+            const int bit4 = (v3 >> 7) & 1;
+            const int bit5 = (v3 >> 6) & 1;
+            const int bit6 = (v3 >> 5) & 1;
+            const int ohm = 1 << mode;
+            if (ohm & 0x30) green |= bit0 << 6;
+            if (ohm & 0x3A) green |= bit1 << 5;
+            if (ohm & 0x30) blue |= bit2 << 6;
+            if (ohm & 0x3A) blue |= bit3 << 5;
+            if (ohm & 0x3D) scale |= bit6 << 5;
+            if (ohm & 0x2D) scale |= bit5 << 6;
+            if (ohm & 0x04) scale |= bit4 << 7;
+            if (ohm & 0x3B) red |= bit4 << 6;
+            if (ohm & 0x04) red |= bit3 << 6;
+            if (ohm & 0x10) red |= bit5 << 7;
+            if (ohm & 0x0F) red |= bit2 << 7;
+            if (ohm & 0x05) red |= bit1 << 8;
+            if (ohm & 0x0A) red |= bit0 << 8;
+            if (ohm & 0x05) red |= bit0 << 9;
+            if (ohm & 0x02) red |= bit6 << 9;
+            if (ohm & 0x01) red |= bit3 << 10;
+            if (ohm & 0x02) red |= bit5 << 10;
+            static const int shamts[6] = {1, 1, 2, 3, 4, 5};
+            const int shamt = shamts[mode];
+            red <<= shamt;
+            green <<= shamt;
+            blue <<= shamt;
+            scale <<= shamt;
+            if (mode != 5) {
+                green = red - green;
+                blue = red - blue;
+            }
+            if (majcomp == 1) {
+                int t = red; red = green; green = t;
+            } else if (majcomp == 2) {
+                int t = red; red = blue; blue = t;
+            }
+            const int r0 = astc_clamp12(red - scale);
+            const int g0 = astc_clamp12(green - scale);
+            const int b0 = astc_clamp12(blue - scale);
+            const int r1 = astc_clamp12(red);
+            const int g1 = astc_clamp12(green);
+            const int b1 = astc_clamp12(blue);
+            e0[0] = r0 << 4; e0[1] = g0 << 4; e0[2] = b0 << 4;
+            e1[0] = r1 << 4; e1[1] = g1 << 4; e1[2] = b1 << 4;
+            e0[3] = e1[3] = 0x7800;
+            for (int ch = 0; ch < 4; ++ch) lns[ch] = true;
+            return true;
+        }
+        case 11:
+        case 14:
+        case 15: {
+            int rgb0[3], rgb1[3];
+            astc_hdr_rgb_unpack(iv, rgb0, rgb1);
+            for (int ch = 0; ch < 3; ++ch) {
+                e0[ch] = rgb0[ch];
+                e1[ch] = rgb1[ch];
+                lns[ch] = true;
+            }
+            if (cem == 11) {
+                e0[3] = e1[3] = 0x7800;
+                lns[3] = true;
+            } else if (cem == 14) {
+                e0[3] = iv[6] * 257;
+                e1[3] = iv[7] * 257;
+                lns[3] = false;
+            } else {
+                int a0 = 0, a1 = 0;
+                astc_hdr_alpha_unpack(iv[6], iv[7], &a0, &a1);
+                e0[3] = a0;
+                e1[3] = a1;
+                lns[3] = true;
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+inline uint32_t astc_lns_to_half(uint32_t c) {
+    c &= 0xFFFFu;
+    const uint32_t e = (c >> 11) & 0x1Fu;
+    const uint32_t m = c & 0x7FFu;
+    uint32_t mt;
+    if (m < 512u) {
+        mt = 3u * m;
+    } else if (m >= 1536u) {
+        mt = 5u * m - 2048u;
+    } else {
+        mt = 4u * m - 512u;
+    }
+    if (e == 31u) return 0x7BFFu;
+    return ((e << 10) + (mt >> 3)) & 0xFFFFu;
+}
+
+inline uint32_t astc_half_to_unorm8(uint32_t h) {
+    if (h & 0x8000u) return 0u;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    if (exp == 0u) return 0u;
+    if (exp >= 15u) return 255u;
+    const uint32_t shift = 25u - exp;
+    const uint32_t num = (1024u + mant) * 255u;
+    const uint32_t v = (num + (1u << (shift - 1u))) >> shift;
+    return v > 255u ? 255u : v;
+}
+
 inline uint32_t astc_hash52(uint32_t p) {
     p ^= p >> 15;
     p -= p << 17;
@@ -629,21 +950,24 @@ inline uint32_t astc_select_partition(uint32_t seed, uint32_t x, uint32_t y,
 }
 
 // Decode one texel.  Returns false for illegal or out-of-subset blocks.
+// hdr_profile opts into the bounded HDR endpoint/void-extent subset with
+// exact LNS->FP16->saturating-UNORM8 output; it is not an RGBA16F surface.
 inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
-                        uint32_t y, Rgba8* out) {
+                        uint32_t y, Rgba8* out, bool hdr_profile = false) {
     if (!is_astc_format(fmt)) return false;
     uint32_t bw, bh;
     astc_block_dims(fmt, &bw, &bh);
     if (x >= bw || y >= bh) return false;
-    const bool srgb = (fmt & 1u) != 0;
+    const bool srgb = (fmt & 1u) != 0 && !hdr_profile;
     AstcBits bb;
     std::memcpy(&bb.lo, block, 8);
     std::memcpy(&bb.hi, block + 8, 8);
     uint32_t mode = bb.get(0, 11);
     if ((mode & 0x1FFu) == 0x1FCu) {
-        // Void-extent block: bits10..11 reserved must be 1, bit9 LDR only.
+        // Void-extent block: bits10..11 reserved must be 1, bit9 selects HDR.
         if (bb.get(10, 2) != 3u) return false;
-        if (bb.get(9, 1) != 0u) return false;
+        const bool hdr_void = bb.get(9, 1) != 0u;
+        if (hdr_void && !hdr_profile) return false;
         const uint32_t min_s = bb.get(12, 13);
         const uint32_t max_s = bb.get(25, 13);
         const uint32_t min_t = bb.get(38, 13);
@@ -651,6 +975,19 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
         if (!(min_s == 0x1FFFu && max_s == 0x1FFFu && min_t == 0x1FFFu &&
               max_t == 0x1FFFu)) {
             if (min_s >= max_s || min_t >= max_t) return false;
+        }
+        if (hdr_void) {
+            const uint32_t cols[4] = {
+                astc_half_to_unorm8(bb.get(64, 16)),
+                astc_half_to_unorm8(bb.get(80, 16)),
+                astc_half_to_unorm8(bb.get(96, 16)),
+                astc_half_to_unorm8(bb.get(112, 16)),
+            };
+            out->r = static_cast<uint8_t>(cols[0]);
+            out->g = static_cast<uint8_t>(cols[1]);
+            out->b = static_cast<uint8_t>(cols[2]);
+            out->a = static_cast<uint8_t>(cols[3]);
+            return true;
         }
         out->r = static_cast<uint8_t>(bb.get(72, 8));
         out->g = static_cast<uint8_t>(bb.get(88, 8));
@@ -675,43 +1012,53 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
 
     const uint32_t part_m1 = bb.get(11, 2);
     const uint32_t part_count = part_m1 + 1u;
-    if (part_count > 2u) return false;
+    if (part_count > 3u) return false;
     const uint32_t partition_index = bb.get(13, 10);
     uint32_t extra_cem_bits = 0;
-    uint32_t cem0 = 0, cem1 = 0, config_bottom = 17;
-    uint32_t n0 = 0, n1 = 0, total_vals = 0;
+    uint32_t cem0 = 0, cem1 = 0, cem2 = 0, config_bottom = 17;
+    uint32_t n0 = 0, n1 = 0, n2 = 0, total_vals = 0;
     if (part_count == 1u) {
-        if (part_m1 != 0u) return false;
-        cem0 = cem1 = bb.get(13, 4);
+        cem0 = cem1 = cem2 = bb.get(13, 4);
         config_bottom = 17;
         n0 = astc_ep_vals(cem0);
         total_vals = n0;
     } else {
-        if (part_m1 != 1u) return false;
         const uint32_t selector = bb.get(23, 2);
+        config_bottom = 29;
         if (selector == 0u) {
-            cem0 = cem1 = bb.get(25, 4);
-            config_bottom = 29;
+            cem0 = cem1 = cem2 = bb.get(25, 4);
             extra_cem_bits = 0;
         } else {
+            extra_cem_bits = 3u * part_count - 4u;
             const uint32_t weight_start = 128u - weight_bits;
-            if (weight_start < 2u) return false;
-            const uint32_t m1 = bb.get(weight_start - 2u, 2);
-            const uint32_t m0 = bb.get(27, 2);
-            const uint32_t c1 = bb.get(26, 1);
-            const uint32_t c0 = bb.get(25, 1);
+            if (weight_start < extra_cem_bits) return false;
+            const uint32_t high =
+                bb.get(23, 6) |
+                (bb.get(weight_start - extra_cem_bits, extra_cem_bits) << 6);
             const uint32_t base = selector - 1u;
-            cem0 = (((base + c0) & 3u) << 2) | m0;
-            cem1 = (((base + c1) & 3u) << 2) | m1;
-            config_bottom = 29;
-            extra_cem_bits = 2;
+            uint32_t cems[3] = {0, 0, 0};
+            for (uint32_t i = 0; i < part_count; ++i) {
+                const uint32_t cbit = (high >> (2u + i)) & 1u;
+                const uint32_t m =
+                    (high >> (2u + part_count + 2u * i)) & 3u;
+                cems[i] = (((base + cbit) & 3u) << 2) | m;
+            }
+            cem0 = cems[0];
+            cem1 = cems[1];
+            cem2 = part_count == 3u ? cems[2] : cems[0];
         }
         n0 = astc_ep_vals(cem0);
         n1 = astc_ep_vals(cem1);
-        total_vals = n0 + n1;
+        n2 = part_count == 3u ? astc_ep_vals(cem2) : 0u;
+        total_vals = n0 + n1 + n2;
     }
-    if (!astc_ldr_cem(cem0) || !astc_ldr_cem(cem1)) return false;
-    if (total_vals > 18) return false;
+    auto cem_ok = [&](uint32_t c) {
+        return hdr_profile || astc_ldr_cem(c);
+    };
+    if (!cem_ok(cem0) || (part_count >= 2u && !cem_ok(cem1)) ||
+        (part_count == 3u && !cem_ok(cem2)))
+        return false;
+    if (total_vals > 18u) return false;
     const uint32_t reserved_extra =
         extra_cem_bits + (bm.dual ? 2u : 0u);
     if (config_bottom + reserved_extra + weight_bits > 128u) return false;
@@ -746,12 +1093,16 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
         ccs = bb.get(ccs_pos, 2);
     }
     uint32_t part = 0;
-    if (part_count == 2u) {
+    if (part_count > 1u) {
         part = astc_select_partition(partition_index, x, y, 0, part_count,
                                      (bw * bh < 31u) ? 1u : 0u);
     }
     uint32_t cem_sel, ep_offset, n_sel;
-    if (part == 1u) {
+    if (part == 2u) {
+        cem_sel = cem2;
+        ep_offset = n0 + n1;
+        n_sel = n2;
+    } else if (part == 1u) {
         cem_sel = cem1;
         ep_offset = n0;
         n_sel = n1;
@@ -807,24 +1158,24 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
         vals[k] = astc_unquant_color(raw, ep->trits, ep->quints, ep->bits);
     }
     int e0[4], e1[4];
-    if (!astc_decode_endpoints(cem_sel, vals, e0, e1)) return false;
+    bool lns[4];
+    if (!astc_decode_endpoints_ext(cem_sel, vals, srgb, hdr_profile, e0, e1,
+                                   lns))
+        return false;
     const uint32_t w0 = plane_weights[0];
     const uint32_t w1 = bm.planes == 2 ? plane_weights[1] : w0;
     uint8_t outc[4];
     for (uint32_t ch = 0; ch < 4; ++ch) {
         const uint32_t w = (bm.planes == 2 && ch == ccs) ? w1 : w0;
-        uint32_t x0, x1;
-        if (srgb && ch != 3) {
-            x0 = (static_cast<uint32_t>(e0[ch]) << 8) | 0x80u;
-            x1 = (static_cast<uint32_t>(e1[ch]) << 8) | 0x80u;
+        const uint32_t C = (static_cast<uint32_t>(e0[ch]) * (64u - w) +
+                            static_cast<uint32_t>(e1[ch]) * w + 32u) >>
+                           6;
+        if (lns[ch]) {
+            outc[ch] = static_cast<uint8_t>(astc_half_to_unorm8(
+                astc_lns_to_half(C)));
         } else {
-            x0 = (static_cast<uint32_t>(e0[ch]) << 8) |
-                 static_cast<uint32_t>(e0[ch]);
-            x1 = (static_cast<uint32_t>(e1[ch]) << 8) |
-                 static_cast<uint32_t>(e1[ch]);
+            outc[ch] = static_cast<uint8_t>((C >> 8) & 0xFFu);
         }
-        const uint32_t C = (x0 * (64u - w) + x1 * w + 32u) >> 6;
-        outc[ch] = static_cast<uint8_t>((C >> 8) & 0xFFu);
     }
     out->r = outc[0];
     out->g = outc[1];

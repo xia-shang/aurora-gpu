@@ -1,494 +1,679 @@
-# Aurora graphics GPU — re-scoped development plan
+# Modern graphics/compute GPU architecture reference
 
-Status: **normative plan revision (2026-12-12).** This revision narrows the
-product from a GPGPU/tensor/LLM target to a **full-featured graphics GPU** in
-the desktop-class sense. Vulkan **graphics and general compute** are
-in scope; tensor cores/MMA/cooperative matrix and AI/LLM acceleration are not.
-The older G0–G8 text in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md)
-remains the technique/verification reference; where it conflicts with this
-document on product scope, this document wins. The generic modern GPU block
-decomposition, gap table and A0–A6 evolution phases are in
-[`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md).
+Status: **normative architecture reference for Aurora's next-generation
+decomposition** (2026-12-14). `docs/21-graphics-gpu-plan.md` remains the
+product/graphics plan. This document defines the generic block decomposition
+and phased plan for evolving Aurora toward the structure common to current
+desktop/mobile graphics GPUs, without referencing any vendor's proprietary
+material or using vendor-specific names in the design.
 
-**Snapshot (2026-12-20).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-de-tensor) is complete. Latest merged and combined-verified increments: G4.4
-bounded two-stage graphics SV39 (`TS_MMU_*`) and opt-in remote/device-TLB
-invalidation protocol (`DTLB_*`), G6.5j opt-in dual-lane/quad 1x ROP
-(`ROP_WIDE_*`/`ROP_WIDE2_*`), G3.2/G3.1b banked RF/operand collector, G4.2g
-bounded external memory controller, G6.6r 3D Grad/Lod + all-14 standard 2D
-ASTC LDR footprints, G6.6q shared cross-CU L1T cache, G6.6s opt-in bounded
-four-slice texture requester contexts (`TMU_SLICE_*`), G6.9g bounded
-render-pass secondary command buffers, G5.4 robust access/null descriptors +
-fixed image descriptor arrays, A5d physical async COPY/FILL/list DMA, and
-G8.4 offline analytical timing v4 breadth. Combined batch-7 evidence is in
-[`06-verification.md`](06-verification.md) §9: fresh default build ABI
-`L2 266 / GpuMcu 237 / CP 416 / ROP 124 / CU 236` OK; 182 CTest entries / 110
-`SKIP_RETURN_CODE` properties with `AURORA_SIM` configured, host CTest
-`-E 'sim|rtl'` 67 rows (66 passed + `cts_deqp_api` skipped in 212.51 s),
-Python 683 tests / 5 skipped; combined targeted RTL `robust_descriptor_rtl`
-209.14 s, `secondary_commands_rtl` 743.30 s and `texture_tmu_diff_sim`
-2,288.27 s PASS (opt-in `texture_tmu_slices_rtl` skip-77 in the default tree,
-covered by the branch opt-in build/row); default contracts confirmed unchanged
-(vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297
-grid cycles / `max_pending=2`; L1D 410; L1I 306; L2 1,064). The batch-8
-parallel worktree swarm covers A5d.2, G6.6r.2, G4.2g.2, A3.2 and A2h; A5d.2,
-A3.2 and A2h are merged locally with combined batch-8 verification pending.
-Merged on master:
-- **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
-  indexed draw, restart, adjacency, instancing/divisors, wide lines 1..8),
-  clipping/culling/viewport, top-left/quads, perspective/noperspective
-  varyings, bounded derivatives, 1x/4x/8x per-sample stencil-aware early-Z
-  (all eight exact depth compares; NOTEQUAL same-draw depth writes deferred
-  loudly) + stencil-aware conservative multi-level 8x8/16x16/32x32 Hi-Z with
-  bounds/bias/clamp; ROP
-  v2 formats/stencil/blend/fast-clear, 1-4 colour attachments, 4x/8x MSAA with
-  per-sample D24S8/D32S8 stencil, non-RGBA8 colour/depth-resolve breadth,
-  fractional/centroid/alpha-to-coverage/alpha-to-one shading and averaged
-  covered-sample centroid; TMU RGBA8/sRGB, BC1-BC5, bounded ASTC LDR
-  all 14 standard 2D ASTC LDR footprints, mips/trilinear/TXL, explicit Grad,
-  mirror/border, R8/R16/D16/D32 shadow compare,
-  2x2 PCF, implicit LOD, bounded rotated elliptical 1/2/4/8-tap anisotropy for
-  2D/cube/volume and shadow compare, 2D arrays up to 64 layers, cube/arrays up
-  to 60 face layers with seamless cross-face filtering, 3D volumes up to depth
-  256, bounded 4x/8x MSAA derivatives; compute-based geometry staging (no
-  hardware GS/TS); `GfxMemTranslator` per-context/shared Sv39 translation of
-  rasterizer/ROP/primitive-assembler buffers with `GFX_VM_*`/fault `0x5c`
+## 0. Ground rules and provenance
 
-  evidence, plus the opt-in bounded two-stage `TwoStageMmu` graphics path
-  (stage-1 VA->GPA / stage-2 GPA->HPA with `TS_MMU_*` capability/control/
-  stage-attributed fault/counter window `0x1d80..0x1def`, default off) and the
-  opt-in bounded remote/device-TLB invalidation protocol (`TlbInvalidation`,
-  `DTLB_*` window `0x2100..0x215f`: four-entry global/VMID/ASID/VA-range
-  queue, timeout/retry/stale-epoch/IRQ/completion evidence, exact shared
-  hierarchy VA-range TLB match and device-IOMMU flush ack, default off);
-  G6.5j adds an opt-in bounded dual-lane/quad 1x ROP profile
-  (`AuroraConfig.ropWide`, `AURORA_ROP_WIDE=1`, `ROP_WIDE_*`/`ROP_WIDE2_*`
-  host windows) with pair-/quad-local depth/stencil/colour line buffers,
-  exact same-pixel/same-line ordering and serialized fallback for
-  MSAA/MRT/early-Z/clear/resolve, while the default remains serial and full
-  4–8 px/cycle throughput stays open.
-- **Vulkan 1.3 graphics + general compute ICD:** dynamic rendering/render
-  passes (MRT/shared depth, 4x/8x MSAA), descriptor indexing/BDA subsets
-  (host-only BDA; RTL narrow-address rejected), indirect draw/dispatch and
-  bounded count, query/occlusion/conditional rendering, timeline semaphores
-  with real CP FENCE, 2D/3D dispatch/builtins, bounded 64-bit integer ALU,
-  scalar 64-bit global/shared loads/stores, all-selector 64-bit global and
-  shared atomics, structured divergence and wave32 subgroup operations;
-  bounded `VK_KHR_copy_commands2` copy/blit/resolve (buffer/image/buffer-image
-  copy2 with subregions, mips, layers, 3D slices and padded pitches, compressed
-  full-mip image copy2, nearest/linear RGBA8 blit, full-image 4x/8x colour
-  resolve2 through the RTL ROP on SimBackend; pNext/transform chains and
-  unsupported formats/overlaps rejected loudly). Unsupported combinations
-  reject loudly; no real dEQP-VK CTS run yet.
-- **Front-end, memory and SoC:** CP Sv39 VM, packet ring, queue classes with
-  `WAIT_OTHER` and firmware kernel command ring; A2 scheduler/services,
-  time-slice/doorbell, A2c packet producer + SHA-256 verified A/B boot/update
-  rollback, A2d persistence/completion records, A2e hardware completion DMA +
-  masked IRQ; A5b/A5c bounded synchronous COPY/FILL with byte-granular
-  memmove, strict no-overlap, 1..16-entry scatter-gather lists, per-entry
-  CP-VM translation, firmware packet-producer jobs and `COPY_*` evidence; A5d independent host-doorbell async DMA ring engine with
-  a dedicated physical line master, 32-byte completion records, fence/IRQ and
-  counter evidence, real compute-overlap cycles, and loud rejection of
-  translation/config/descriptor faults; opt-in shared GPU MMU/TLB/PWC hierarchy; opt-in A2f mid-workgroup compute
-  checkpoint/restore (GPR/predicate/mask/divergence/PC + touched LDS spill via
-  a real CU memory master, repeated/multi-context resume, loud rejection
-  matrix, default WG-boundary path unchanged); L1D/L1I v2 32 KiB 2-way caches +
-  MSHRs; L2 1/2/4/8/16 hashed slices, banked storage, pipelined fabric, QoS,
-  ECC scrub-on-read + bounded global cache-policy hints; opt-in G3.5d
-  sector-fill MSHRs for L1D/L2; UMA/DRAM SoC path;
-  opt-in 2-CU wide cluster, bounded opt-in banked vector-RF/operand-collector
-  (`AURORA_RF_BANKS=2|4|8`, `AURORA_OP_COLLECTOR_ENTRIES=1|2|4`), queued gem5
-  timing v3 and the offline `g8timing-v4-breadth` analytical/queued model over
-  recorded slices (L2 1/2/4/8/16/banked/QoS, memory controller, sector-fill
-  accounting, 64-bit shared-atomic/COPY-FILL traffic, TMU sampling, ROP-wide
-  and RF-banking deltas; docs/10 §5.6).
+* **Own design, clean-room.** This document is Aurora's own architecture
+  description. It uses generic discipline terms (command processor, firmware
+  scheduler, hardware queue descriptor, packet stream, unified virtual
+  memory, shader cluster/SIMD engine, cache slice, render backend). It does
+  not copy any vendor's register names, packet tables, source code,
+  documentation text, figures or firmware.
+* **Licence.** The repository is Apache-2.0 (`LICENSE`). Do not copy
+  GPL-licensed GPU driver code, vendor firmware/microcode, VBIOS tables or
+  vendor headers into this tree. Any adapted permissive-licensed code must
+  keep its copyright/license header and be recorded in
+  `THIRD_PARTY_NOTICES.md`. All firmware is built from this repository's own
+  sources.
+* **No compatibility or trademark claim.** Aurora has its own ISA (AISA) and
+  ABI; naming in this document is descriptive only, and Aurora makes no
+  claim of compatibility with any other GPU's ISA, register layout or driver.
+* **Scope retained from docs/21.** Graphics GPU with general Vulkan compute:
+  no tensor/matrix cores or matrix instructions, no AI/LLM acceleration.
+  Ray-tracing acceleration is deferred to a later phase.
+* **Evidence rule.** A feature counts only when the reference model/emulator
+  and the RTL (or a documented block bench) agree byte/word exactly, with the
+  real ICD/backend path used for user-visible features.
 
+## 1. Target block decomposition
 
-Still open: real CTS/dEQP subset, true per-SIMD32 datapaths, full
-scalar/SGPR split (A3.2 bounded opt-in scalar/uniform ALU + 16-record scalar
-export bus merged locally; full uniform scheduler split and per-lane fragment
-export remain open), 64+/256 KiB-class physical RF banking beyond the bounded
-index-banked vector-RF/collector increment, wave64, physical four-TMU/SM
-sampler replication and a shared L0/instruction cache (the opt-in G6.6s
-four-slice requester front-end adds four requester context slots per CU over
-one shared sampler/cache), true
-graphics/compute overlap on separate physical pipelines, async multi-queue
-DMA/copy and scanout translation, mid-DRAW/graphics state save/restore and a
-general multi-workgroup checkpoint scheduler beyond the opt-in single-CU A2f
-profile, PCIe-class page-request transport, exact per-device remote shootdown
-outside `SharedMmu`, nested two-stage across engines (the bounded
-graphics-path two-stage slice and bounded invalidation protocol landed) and
-MCU IOMMU unification, hardware geometry/tessellation, anisotropy beyond the bounded
-ellipse and 3D GLSL shadow surface, L1 128 B lines/in-instruction policy
-sideband/multi-outstanding DRAM-protocol controller (opt-in bounded
-sector-fill MSHRs landed in G3.5d, the bounded opt-in open-row/refresh/
-aging controller landed in G4.2g, and the bounded opt-in 128 B L2 line/
-compressed-backing/per-request-sideband increment landed in G4.2g.2 on
-feature/l2line128; 128 B controller control modes reject loudly), 8/16-bit/FP64/R32..R63, 16-byte atomics and shared/constant 128-bit
-vector memory, scatter/gather hardware completion ring/MSI/protected
-doorbells, real CTS/FPGA/timing updates.
-The checked-in default remains 1 CU x 2 warps.
-
-## 1. Product scope
-
-**Target:** an SoC-integrated, UMA, open graphics GPU that runs real Vulkan 1.3
-graphics applications, with multi-process contexts and preemption, and that also
-executes general Vulkan compute (buffer/image/SSBO/atomic work). Headless first;
-a display/DDX driver remains out of scope.
-
-**In scope (v1 graphics GPU):**
-
-- Full immediate-mode graphics pipeline in RTL: primitive assembly
-  (lists/strips/fans, index fetch), culling, guard-band + near/far clipping,
-  provoking-vertex rules, perspective divide/viewport transform.
-- Vulkan raster rules: top-left fill, 2×2 quads, perspective-correct
-  interpolation, scissor, sample coverage.
-- Depth/stencil: early-Z, Hi-Z, depth bounds, stencil ops.
-- ROP: 32-bit depth + 8-bit stencil, 64-bit color targets, sRGB, blend modes,
-  write masks, fast clear, 4×/8× MSAA and resolve.
-- Texture: mipmaps/LOD/trilinear, clamp/repeat/mirror/border, sRGB, integer and
-  depth formats, shadow compare, bounded anisotropy, BC/ASTC decompression, texture
-  cache.
-- Vulkan 1.3 core subset: dynamic rendering/render passes, synchronization2,
-  timeline semaphores, descriptor indexing, buffer device address,
-  maintenance4, copy-commands2, shader integer dot product only where used by
-  general compute/graphics (not tensor paths).
-- General Vulkan compute: storage buffers/images, atomics, shared memory,
-  barriers, 64-bit integer/float where required, compute/graphics interop.
-- Front-end: RISC-V GSP-class firmware, multi-ring CP, per-process
-  contexts/ASID/VMID, context save/restore, boundary-first preemption,
-  per-context reset/fault records, driver/kernel-shim ABI.
-- Memory/UMA: L2 with sets/sectors/ECC, memory controller model, I/O-coherent
-  handoff, shared GPU MMU/PASID, UMA boot.
-- Verification: V0–V5, calibrated timing, tracked dEQP-VK **graphics+compute**
-  subset, FPGA/emulation trial, release gate.
-
-**Explicit non-goals (this program):**
-
-- Tensor cores, `MMA.*`, `VK_KHR_cooperative_matrix`, FP8/TF32/INT4 tensor
-  formats and AI/LLM kernels as product features or roadmap drivers.
-- Ray tracing, mesh/task shaders, video encode/decode, machine-learning
-  acceleration libraries.
-- Discrete PCIe/VRAM cards, multi-GPU, chiplets, Windows display drivers.
-- Full Vulkan CTS conformance; a tracked graphics+compute subset is the target.
-
-**Legacy policy.** The tree already contains MMA/cooperative-matrix/LLM code,
-tests and docs. They may remain as **legacy/unmaintained regression assets** and
-must not be advertised, must not gate the graphics roadmap, and must not appear
-as required product features. New work does not extend them. A later cleanup
-may delete the dead paths; until then, docs label them "legacy, out of scope".
-
-## 2. Target architecture (v1)
-
-| Block | Target |
-|---|---|
-| SMs/CUs | 4 CUs, 4 sub-partition schedulers each, 16 resident warps/SM, 32 lanes |
-| Register file | 64+ regs/thread, banked 256 KiB/SM class, uniform file, operand collector |
-| Issue/scoreboard | GTO/loose-RR, per-warp scoreboard, multiple outstanding memory, mask-stack divergence |
-| L1 | 32–64 KiB, 128 B lines/32 B sectors, set-associative, MSHRs, hit-under-miss; opt-in bounded 64 B-ABI sector-fill MSHRs landed (G3.5d); L1I |
-| L2 | sliced/hashed, 64 B lines by default, set-associative, MSHRs, write-back, ECC, zero/constant compression, memory controller (G4.2g opt-in bounded open-row/refresh/aging profile landed; opt-in serial 128 B line/write-back over two 64 B beats, 8-entry compressed backing sidecar and per-request cache-policy sideband landed in G4.2g.2 with unsupported combinations loudly rejected; full multi-outstanding DRAM protocol/unbounded reorder and L1 128 B lines open) |
-| MMU/IOMMU | shared GPU MMU, per-process page tables, PASID/ASID, I-fetch, shootdown; RISC-V IOMMU for device engines |
-| Graphics | full PA/clip/cull; top-left/quads; early-Z/Hi-Z; stencil; ROP v2; 4×/8× MSAA; 4 TMUs/SM |
-| Front-end | GSP firmware, 4+ rings, contexts, preemption, per-context reset, power/clock gating |
-| Software | LLVM-only AISA compiler; Vulkan 1.3 graphics+compute ICD; libaurora contexts/VM/queues/fences |
-
-## 3. Workstreams and file ownership
-
-Parallel work is organized by ownership so agents do not edit the same files:
-
-| Workstream | Owner files | Scope |
-|---|---|---|
-| **W1 SM** | `SIMTCore.scala`, `Scheduler.scala`, `ALU/FPU`, `ComputeUnit.scala`, `Config.scala` | RF/schedulers/collector, LSU/L1, divergence, PMU |
-| **W2 Memory** | `L2.scala`, `MemController.scala`, `MMU.scala`, `MmuArbiter.scala`, `Memory.scala`, `AuroraTop.scala` memory paths, `SoC.scala` | slices/ECC/controller, MMU/PASID, UMA, coherence handoff |
-| **W3 Fixed-function graphics** | `DrawEngine.scala`, `Rasterizer.scala`, `ROP.scala`, graphics MMIO | PA/clip/cull, raster rules/quads, early-Z, ROP/MSAA |
-| **W4 Texture** | `TextureUnit.scala`, `TmuGen.scala`, TMU CSRs, `tests/tmu`, `tests/run_tex_sim.py` | mips/LOD/sRGB/formats/filters/4 TMUs |
-| **W5 Vulkan/compiler** | `sw/vulkan/llvm`, `src/aisa.cpp`, `src/icd`, `tests`, `sw/aurora_asm` | Vulkan 1.3 graphics+compute subset, CTS harness, general compute, no tensor |
-| **W6 Front-end/driver** | `CommandProcessor.scala`, `GpuMcu.scala`, `sw/gpu-fw`, `sw/soc`, `sw/libaurora` | contexts, preemption, reset, firmware, driver ABI |
-| **W7 Verification** | `tests/`, `scripts/`, `thirdparty/aurora-gem5`, docs/14 | V0–V5, litmus, random differentials, timing, CTS, FPGA, release |
-
-Cross-cutting edits to `AuroraTop.scala`, `BlockIO.scala`, `Host.scala` and
-`docs/13` are serialized by the integrator (main session) and merged after the
-owning workstream lands.
-
-## 4. Phases and gates
-
-### P0 — Scope freeze and de-tensor (now)
-
-- Re-scope docs (`00`, `07`, `13`, `14`, README, `05`, `12`) and the board:
-  remove tensor/LLM/MMA from goals and required phases; label legacy code.
-- Ensure unsupported tensor/cooperative-matrix API features fail loudly.
-- Gate: a claim-word grep shows no product claim for tensor/LLM; board reflects
-  the graphics plan.
-
-### P1 — Memory and SM foundations (critical path)
-
-- W1: RF/4-scheduler/collector (bounded opt-in banked vector RF/collector
-  landed; 4-scheduler shell and 64+ regs remain), LSU v2/MSHR, L1 v2.
-- W2: L2 compression/slices/controller (32 B sectors + SECDED ECC + G4.2f
-  scrub-on-read and bounded cache-policy hints landed); shared MMU/PASID; UMA.
-- Gate: compute/graphics regression on RTL, litmus on gem5+RTL, timing model
-  direction check; no host-only shortcuts.
-
-### P2 — Fixed-function graphics v2
-
-- W3: PA/clip/cull/provoking vertex; top-left/quads/perspective/scissor;
-  early-Z/Hi-Z/stencil; ROP v2; 4×/8× MSAA + resolve.
-- W4: mips/LOD/trilinear/sRGB/formats/anisotropy/BC-ASTC.
-- Gate: pixel-exact triangle/cube/textured/MSAA/stencil demos on RTL across
-  formats/blends/sample counts; CTS graphics subset grows.
-
-### P3 — Front-end, contexts, preemption, driver
-
-- W6: GSP firmware, multi-ring contexts/ASID/VMID, save/restore, preemption
-  latency, per-context reset, driver/VM/queue/fence ABI.
-- Gate: multi-process isolation, bounded preemption, reset recovery, gem5
-  full-system context test.
-
-### P4 — Vulkan 1.3 graphics+compute conformance
-
-- W5: dynamic rendering, sync2, timeline semaphores, descriptor indexing, BDA,
-  compute/SSBO/atomics, robust feature validation; tracked dEQP-VK graphics+
-  compute subset with expected-failure list.
-- Gate: tracked subset passes; validation errors are failures; unsupported
-  features fail loudly; no host-only graphics/compute claim.
-
-### P5 — Verification, FPGA, release
-
-- W7: V0/V1 closure (formal/constrained-random/coverage), V2 SoC workload/fault/
-  soak matrix, V3 calibrated timing (L2/MSHR/DRAM), V4 FPGA trial, V5 CTS/LLM
-  removed, release gate from a clean tree.
-- Gate: every P0–P4 gate re-runs green; no toy failure in §6 of docs/13 for the
-  supported graphics path; evidence bundle.
-
-## 5. Parallel execution map
+Current-generation unified graphics/compute GPUs converge on the same
+high-level blocks. Aurora adopts this decomposition while keeping its own
+microarchitecture:
 
 ```
-P0 scope/docs ──┬─► W1 SM ───────┐
-                ├─► W2 memory ───┼─► P2 graphics ──► P4 Vulkan ──► P5 release
-                └─► W6 front-end ┘        ▲
-W3 graphics ──────────────────────────────┤
-W4 texture ───────────────────────────────┘
-W5 compiler/general compute ──────────────────────────────►
-W7 verification runs beside every phase; V5 closes after P4.
+                        host driver / user mode  (Vulkan, UMD/KMD)
+                                  │  rings, doorbells, packet queues
+  ┌───────────────────────────────▼───────────────────────────────────┐
+  │ Front-end / scheduler                                             │
+  │  • firmware scheduler (MCU firmware) over hardware queue records  │
+  │  • kernel command interface ring + user-mode queues/doors         │
+  │  • graphics queue engine + compute queue engines (packet streams) │
+  │  • unified virtual memory / system MMU (VMID + PASID) for CP,     │
+  │    DMA, shader cores, raster/ROP and scanout                      │
+  │  • fences/timelines, watchdog, preemption, reset, flush-by-PASID  │
+  └───────┬───────────────────────────────────────────┬───────────────┘
+          │ draw/dispatch descriptors                 │ indirect buffers
+  ┌───────▼─────────────────────────┐       ┌─────────▼───────────────┐
+  │ Shader clusters                 │       │ Cache / memory hierarchy│
+  │  cluster = 2 shader cores (CU)  │       │  L0/L1 V/I/T + LDS      │
+  │  CU = 4× SIMD32 (wave32)        │       │  L2 slices + scalable   │
+  │  scalar unit + scalar/vector RF │       │  fabric                 │
+  │  LDS, texture unit, export bus  │       │  memory controller, UMA │
+  └───────┬─────────────────────────┘       │  + cache-policy hints   │
+          │ primitives/fragments             └─────────────────────────┘
+  ┌───────▼──────────────────────────────────────────────────────────┐
+  │ Fixed-function graphics                                           │
+  │  primitive assembly + clip/cull/instancing/adjacency → optional   │
+  │  geometry/tessellation staging → rasterizer → pixel shader →     │
+  │  render backend/ROP (MRT, MSAA, blend, depth/stencil, resolves,  │
+  │  fast clear)                                                      │
+  └───────┬──────────────────────────────────────────────────────────┘
+          │
+  ┌───────▼──────────────────────────────────────────────────────────┐
+  │ Platform firmware services                                        │
+  │  • scheduling/context/preemption/reset firmware (queue scheduler) │
+  │  • power/clock/thermal management firmware                         │
+  │  • boot/security/update firmware                                   │
+  │  — on Aurora today: one PicoRV32 GpuMcu + firmware (G7.4)         │
+  └──────────────────────────────────────────────────────────────────┘
 ```
 
-Safe parallel bundles:
+Design notes:
 
-1. **W1 + W2** can overlap if W1 owns `SIMTCore/ComputeUnit` and W2 owns
-   `L2/MMU/Memory`; both touch `AuroraTop`, so the integrator merges.
-2. **W3 + W4** can overlap (PA/raster/ROP vs TMU/tests/tmu).
-3. **W5 + W6** can overlap (Vulkan/compiler vs CP/firmware/libaurora).
-4. **W7** runs continuously; do not block on feature phases.
+* **Scheduler split:** the hardware keeps the packet/descriptor execution
+  datapath, fences and context state; scheduling policy (queue selection,
+  priorities, preemption decisions) moves to firmware with hardware queue
+  descriptors and a kernel command interface ring. The host-facing ring ABI
+  remains additive: legacy ring commands stay the reset default while a new
+  packet mode is added.
+* **Unified virtual memory:** every engine that reads rings, descriptors or
+  buffers (command processor, DMA/copy, shaders, rasterizer, ROP) uses the
+  same per-context page tables with VMID/PASID tags, so a context's
+  descriptors and data share one address space and fault isolation is
+  uniform. A1a translates shader accesses, MCU aperture traffic and
+  (per-context, opt-in) command-processor rings/descriptors/TIMESTAMP/query/
+  predicate metadata; **A4a/A1e** extends the same per-context Sv39 record
+  (or the opt-in shared GPU MMU/TLB hierarchy) to the DrawEngine/ROP graphics
+  memory path: rasterizer vertex/fragment/count, ROP fragment/colour/depth/
+  stencil/resolve/clear/query and primitive-assembler index/vertex/triangle/
+  TV/count buffers. The physical `ptEnable=0` / legacy `MMU_ENABLE=0` path is
 
-## 6. Current baseline vs target (graphics-relevant)
+  the zero-latency reset default. Remaining: independent async DMA/copy
+  engine and scanout translation, nested two-stage translation on every engine
+  (a bounded `TwoStageMmu` graphics-path VA->GPA->HPA slice with `TS_MMU_*`
+  evidence landed in §4), bounded remote/device-TLB invalidation (protocol
+  landed, per-device shootdown outside SharedMmu still open) and MCU device-IOMMU
+  unification.
 
-- RTL graphics covers the immediate-mode pipeline from primitive assembly
-  through rasterization, early-Z/Hi-Z, fragment shading, bounded texture
-  sampling and ROP/MSAA resolve; the Vulkan ICD exercises it headlessly with
-  pixel/reference differentials. Remaining product gaps are concentrated in
-  throughput/scale-out (SIMD datapaths, RF/export, 4 TMUs/SM, L0 and shared
-  instruction cache, ROP
-  rate), hardware geometry/tessellation, anisotropy beyond the bounded
-  rotated-ellipse/3D contract (no GLSL `sampler3DShadow` spelling; SPIR-V /
-  patched-SPIR-V ICD draws/raw/TMU covered),
-  per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives,
-  opt-in bounded graphics/compute fixed-function/compute overlap (A5d.2
-  `feature/a5d2overlap` branch, two CP `DrawEngine` instances/independent
-  fences), full default-line overlap across all queues, mid-DRAW preemption (A2f covers bounded
-  mid-workgroup compute checkpoint/restore), full nested two-stage/ATS/PRI on
-  all engines and independent DMA/scanout MMU (bounded device-TLB
-  invalidation protocol landed), wider L2/memory-controller features and a real CTS
-  subset run.
-- Vulkan ICD: graphics + general-compute subset with dynamic
-  rendering/sync2, timeline semaphores (host + CP-fence RTL signal path),
-  descriptor indexing and host-side BDA bounded; **G6.9g render-pass secondary
-  command buffers** (single-subpass draw-only inheritance/execution with
-  `VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands`,
-  byte-exact inline/secondary and RefBackend/RTL pixels; multi-subpass/input
-  attachments and dynamic-rendering secondary execution remain loudly
-  rejected); RTL BDA remains loudly
-  rejected by the narrow-address compiler path. **G6.7 geometry staging** is
-  the documented compute-based path ([`geometry-staging.md`](geometry-staging.md)):
-  a compute shader expands control data into device vertex/index buffers and a
-  normal draw consumes them; there is no hardware GS/TS and
-  `geometryShader`/`tessellationShader` remain false/unadvertised. The tracked
-  dEQP-VK harness (`tests/cts/run_cts.py`, 43 exact cases) has not been run
-  against a real binary and reports SKIP when `DEQP_VK_BIN` is absent.
-- The checked-in default is 1 CU x 2 warps with one time-multiplexed SIMD32
-  datapath; the opt-in wide build is a 2-CU cluster x 4 wave32 streams. Target
-  scale (4 CUs × 4 schedulers × 16 warps, per-SIMD32 datapaths, scalar/uniform
-  split (bounded scalar/export slice in branch), RF banking, 4 TMUs/SM,
-  wave64 compute-only) remains future
-  work (the read-only shared L1T texture cache across CU TMUs landed opt-in in
-  G6.6q and the four-slice requester front-end landed opt-in in G6.6s;
-  physical four-sampler replication and shared L0/instruction caches remain
-  open). Memory/front-end foundations landed incrementally: L1D/L1I v2,
-  L2 1/2/4/8/16 hashed slices with pipelined/banked/QoS opt-ins, ECC
-  scrub-on-read and bounded global cache-policy hints, shared GPU
-  MMU/TLB/PWC opt-in, multi-ring CP/contexts, firmware scheduler/time-slice/
-  doorbell, verified boot/rollback model, persistence/completion records,
-  opt-in bounded external memory controller (G4.2g: 4-entry queue, 4 banks/
-  open rows, refresh, priority/aging and `MEMCTL_*` counters; 64 B line ABI),
-  opt-in bounded 128 B L2 line/write-back over two 64 B beats, 8-entry
-  compressed backing sidecar and per-request L2 policy sideband (G4.2g.2,
-  branch `feature/l2line128`) and UMA; full hardware persistence/NVM, DMA
-  completion ring, full multi-outstanding DRAM controller, in-instruction
-  sideband emission, L1 128 B lines/write-back and true overlap remain open
-  (128 B controller control modes are rejected loudly, not silently
-  selected).
-- Tensor/MMA/cooperative-matrix/LLM paths exist only as legacy/unmaintained
-  regression assets; they are out of scope and not extended.
+## 2. Block-by-block mapping and gaps
 
-## 7. Immediate board slices
-
-The board uses four actionable states: **Ready** = bounded, scenario-driven next
-slices with explicit acceptance and disjoint ownership; **In progress / Review**
-= active feature branches accumulated for one combined rebuild/regression batch
-(agents commit on their own worktrees and never merge/push); **Backlog** =
-umbrella programs, follow-ups after active slices, or external-blocked work;
-| Done (batch 7) | **G6.9g** render-pass secondary command buffers (bounded), multi-subpass/input attachments | Closes a major real-application gap after dynamic rendering/MRT/resolve: deferred/UI-over-scene composition without host fallbacks. Bounded single-subpass draw-only secondary command buffers with inheritance/execution landed; multi-subpass/input attachments remain backlog | Strict validation + RefBackend/RTL byte-exact pixels; unsupported combinations loud; existing defaults unchanged |
-| Merged (batch 8, pending verification) | **A5d.2** true graphics/compute physical pipeline overlap | The async DMA/master slice shows real overlap is possible; next step is separating physical graphics/compute progress and independent fences/ordering | Braided timeline/overlap evidence, hazard negative matrix, default serial cycle contracts unchanged |
-| Done (batch 7) | **G5.4** robust access/null descriptors + image-array/update-after-bind descriptor breadth | Real compute/graphics shaders index image/sampler arrays with partially bound/update-after-bind descriptors; needed for dEQP breadth. Bounded robustBufferAccess/nullDescriptor and 2..32 image descriptor arrays landed; dynamic descriptor offsets and remaining image robustness formats open | Feature query/validation matrix, RefBackend+RTL differentials, explicit loud unsupported forms |
-| In progress (batch 8) | **G6.6r.2** ASTC HDR/3-partition/nonstandard footprint + partial compressed-copy breadth | Extends the landed all-14 LDR ASTC contract toward content-pipeline asset breadth | Shared exact integer decoder/RTL/RefBackend bytes, edge/copy negative matrix, no silent overclaim |
-| Merged (batch 8, pending verification) | **G4.2g.2** 128 B L2 line/write-back + compressed backing + per-request policy sideband | Memory-bound workloads need bigger line/policy options beyond the bounded 64 B controller profile | Exact coherence/ECC/compression/atomic behavior, opt-in bandwidth/cycles, default 64 B contract unchanged |
-| Merged (batch 8, pending verification) | **A3.2** scalar/SGPR uniform datapath and export bus | Real shaders/compute spend issue/read bandwidth on uniform/address math; build on landed banked RF/collector | Chisel/Verilator/RTL exact corpus, measured issue/cycle/bank evidence, disjoint host window if needed |
-| Merged (batch 8, pending verification) | **A2h** protected queue doorbell and message-signalled interrupt | Multi-process OS integration needs isolated doorbells and efficient notification rather than shared polling | Firmware/RTL fault/IRQ tests, owner/queue validation, legacy path/cycle contracts unchanged |
-
-## 8. Evidence rules
-
-The evidence rules in [`14-verification-plan.md`](14-verification-plan.md) and
-docs/13 §8 still apply: revision, configuration, exact command, seed/iterations,
-pass criterion, artifact path; a skip is not a pass. Graphics claims must name
-an RTL command and a pixel/reference comparison. General-compute claims must
-name a workload and counters. Tensor/LLM results are not product evidence.
-
-## 9. v1 graphics gap matrix (must-have)
-
-| # | Area | Current | Acceptance evidence |
+| Target block | Aurora today | Gap / target | Phase |
 |---|---|---|---|
-| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans/points/lines + four adjacency topologies + UINT16/UINT32 `vkCmdDrawIndexed`, indexed strip/fan/adjacency-strip primitive restart; adjacency without a geometry/tessellation stage | `assembler_rtl` list/strip/fan/point/line/adjacency/indexed/restart differential + `indexed_rtl`/`primitives_rtl`/`adjacency_rtl` byte-exact pixel tests + negative index/type/range/restart/cull/MSAA matrix |
-| M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Top-left owner rule, 2×2 quads, perspective/noperspective varyings (up to four non-flat RTL-interpolated locations, G6.2e), bounded derivatives, scissor and shared-edge exactness landed; G6.5i adds averaged centroid and bounded 4×/8× MSAA derivatives (unqualified plane at the pixel-centre/selected-sample anchor, including centroid-qualified inputs; flat/third/point/line derivatives rejected loudly) | `raster_rules_rtl`, `perspective_rtl`/`perspective2_rtl`, `derivatives_rtl`, `msaa_centroid_deriv_*`, assembler random corpus; loud derivative negative matrix |
-| M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | 1× and per-sample 4×/8× stencil-aware early-Z (invariant stencil) + multi-level 8×8/16×16/32×32 depth/stencil Hi-Z + inclusive bounds/constant bias/clamp + all eight exact depth compares (EQUAL/NOTEQUAL/NEVER/ALWAYS per fragment/sample; NOTEQUAL same-draw depth writes deferred loudly) landed; stencil-mutating shadow state remains open | `earlyz_rtl`/`hiz_rtl`/`earlyz_stencil_rtl`/`hiz_multi_rtl`/`earlyz_msaa_rtl` byte-exact colour+depth/stencil; conservative depth/stencil tile differential; loud rejection matrix |
-| M4 | Stencil + D24S8/D32S8 and stencil ops | D24S8/D32S8 stencil ops, write masks, fast clear, per-sample MSAA stencil, stencil-aware early-Z and bounded per-tile stencil metadata for invariant-stencil Hi-Z landed; mutating-stencil early-Z shadow state and full CTS subset remain open | ROP v2 format/stencil TB, `msaa_stencil_rtl`, `earlyz_stencil_rtl`; CTS subset |
+| Compute execution / memory model | SIMT compute with bounded 2-D/3-D dispatch (grid axes ≤65535, total ≤2^32−1, block axes ≤128/product ≤128, x-fastest order), 3-D invocation builtins, LDS, 32-bit atomics with all selectors plus the bounded 64-bit global atomic subset (`ATOM.ADD/EXCH/CAS.U64`, `RED.ADD/EXCH.U64`, atomic little-endian word-pair RMW), storage images, fences/litmus, timeline semaphores, indirect dispatch, structured divergence, bounded 64-bit integer ALU, aligned scalar 64-bit global memory loads/stores (non-atomic two-word split, 64-bit line coalescing, RTL + narrow-address compiler lowering) and 64-bit shared loads/stores (`LDS.64`/`STS.64`, dynamic index/divergence), wave32 subgroup vote/ballot/shuffle/quad/reduction/scan and subgroup builtins (Vulkan subgroup properties size 32, compute stage; clustered/partitioned/64-bit extended types rejected); G5.4 adds conservative `robustBufferAccess`/nullDescriptor semantics (all-or-nothing scalar/64/128-bit buffer guards, zero/discard null buffer/storage/sampled descriptors) and fixed 2..32 sampled/storage image descriptor arrays with partial/variable/update-after-bind breadth; A5b/A5c add bounded synchronous hardware COPY/FILL commands (legacy and packet opcodes 3/4, 64-byte descriptors, byte-granular addresses/lengths, 64 KiB bound, deterministic overlapping memmove direction, strict no-overlap mode, phase-aligned word/byte FILL, 1..16-entry scatter-gather lists with all-or-nothing validation/stop-at-fault, per-entry CP-VM translation, `COPY_*` evidence and firmware producer jobs) | async multi-queue copy/DMA with independent completion queues, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
+| Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; A1a CP ring/descriptor/TIMESTAMP translation; A5b/A5c CP-side COPY/FILL descriptor/list-entry and source/destination line translation through the same CP-VM unit (`0x4a`/`0x5a`/`0x5b` faults); A1d opt-in shared CP+CU TLB/PWC/walker hierarchy with ASID(PASID)/VMID tags and cross-engine flush-all/by-ASID/by-VMID drain + fault attribution (`SH_MMU_*`); A4a/A1e `GfxMemTranslator` graphics rasterizer/ROP/assembler translation; **G4.4 two-stage slice** adds opt-in `TwoStageMmu` VA->GPA->HPA on the per-engine graphics path with separate stage walkers/TLB/PWC, stage-attributed faults (codes 10/11 config/range rejections) and `TS_MMU_*` window `0x1d80..0x1def`; **G4.4 invalidation continuation** adds opt-in `TlbInvalidation` (`DTLB_*` window `0x2100..0x215f`) with four-entry global/VMID/ASID/VA-range scope queue, timeout/retry/stale-epoch/IRQ/completion evidence, exact `SharedMmu` VA-range TLB overlap + conservative PWC invalidation, and device-IOMMU flush ack wired through CP/CU/graphics/shared-MMU/device flushes | full nested PTE-GPA two-stage translation on CP/CU/MCU/graphics; PCIe-class page-request transport; independent async DMA/copy-engine master and scanout translation; unify MCU aperture IOMMU with shared hierarchy; per-dispatch PASID/VMID | A1 |
+| Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, separated service mailboxes, debug; A2c adds a real SHA-256 update/boot verification gate, persistent-modeled A/B slot flags and monotonic rollback floor with explicit/failed-boot rollback (functional model, no hardware root of trust/signature/flash) | real clock/power-domain gating model; hardware root of trust/signed boot, live flash/NVM update, power-fail atomicity, autonomous reset/recovery | A2/A5 |
 
 
-| M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | ROP v2 RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 formats, nine blend modes, write masks, fast clear, D24/D32 depth/stencil and 1-4 MRT landed; default serial one fragment/iteration plus opt-in G6.5j bounded dual-lane 1x profile landed (pair-local line buffers, exact collision ordering, serialized MSAA/MRT/early-Z/resolve fallback); wide MSAA/early-Z pairing, full 4–8 px/cycle throughput, blend factor/op pairs outside the nine modes and full CTS subset open | ROP v2 TB/random model, `rop_v2_rtl`/`mrt_rtl`, `rop_wide_bench_rtl`/`rop_wide_raw_rtl`, format × blend matrix vs reference |
-| M6 | 4× MSAA on RTL + resolve; 8× important | 4×/8× RTL fixed-pattern MSAA, exact resolve, per-sample D24S8/D32S8 stencil, fast clear, non-RGBA8 colour/depth-stencil resolve breadth, per-sample/fractional/centroid shading, alpha-to-coverage ordered target-0 threshold masks and alpha-to-one format-max alpha landed; per-sample stencil-aware early-Z/Hi-Z, MSAA derivatives, averaged-centroid and bounded dynamic render-pass colour/combined depth-stencil resolves landed; full CTS subset open | `msaa_rtl`, `msaa_stencil_rtl`, `msaa_breadth_rtl`, `sample_shading_rtl`, `centroid_fractional_rtl` byte-exact differentials; negative matrix |
-| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + all 14 standard 2D ASTC LDR footprints (4x4..12x12 UNORM/SRGB, padded edge blocks), mips/LOD/trilinear/TXL/explicit Grad, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes with bounded U/V/W anisotropy, seamless cross-face cube filtering, bounded rotated elliptical anisotropy, compare+anisotropy, implicit-LOD cube shadow compare, G6.6r patched-SPIR-V 3D shadow compare, opt-in shared cross-CU L1T cache and G6.6s opt-in four-slice texture requester contexts landed; one shared sampler/cache datapath, anisotropy beyond the bounded 1/2/4/8-tap ellipse/3D budget, GLSL 3D-shadow spelling, ASTC HDR/3-4-partition modes, compressed volumes and physical 4 TMUs/SM + shared L0/instruction cache open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim`, four-slice raw differential and Vulkan texture rows; physical 4 TMUs/SM open |
-| M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), non-RGBA8 colour/depth-stencil resolve breadth, all-or-none AVERAGE dynamic colour resolves and combined D24S8/D32S8 dynamic depth/stencil attachments/resolve modes landed; one subpass; **G6.9g bounded render-pass secondary command buffers** (allocation, inheritance validation for render pass/subpass 0/optional matching framebuffer or null, draw-only recording, `VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands`, inline/secondary byte-exact 1× colour/depth and 4× MSAA resolve, atomic loud negative matrix) landed; bounded `VK_KHR_copy_commands2` core+KHR copy2/blit2/resolve2 landed (buffer/image/buffer-image copy2 with mips/layers/3D slices/padded pitches/compressed full-mip image copy, nearest/linear RGBA8 blit2, existing full-image 4×/8× colour resolve2 with real RTL ROP resolve; pNext transform chains, format conversion, depth/stencil copies, multisampled copies and other blit formats rejected loudly); partial/unmatched resolves, colour resolve modes other than AVERAGE, stencil AVERAGE, separate stencil-only formats, input attachments, subpasses beyond one, dynamic-rendering secondary execution and full CTS subset open | `vkCmdBeginRendering`/MRT/subpass tests, `secondary_commands_host`/`secondary_commands_rtl` (10 dumps; 0 colour/resolve RefBackend-vs-RTL diffs, 1× depth <=1 step), `dynamic_rendering_mrt_rtl`, `copy_commands2_host`, `copy_commands2_negative_host`, `copy_commands2_rtl` byte-exact differential (2,336 B, 0 diffs); negative matrix |
-| M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | Fixed 1..32 storage-buffer and 2..32 sampled/storage image descriptor arrays with dynamic push-constant indexing, uniform sampled / non-uniform storage-image indexing, partial binding, variable count, update-after-bind and `dstArrayElement` landed on RefBackend+RTL; runtime arrays, separate-sampler arrays, image arrays outside 2..32, dynamic descriptor offsets and non-uniform sampled indexing remain rejected loudly, and the full CTS subset remains open | `llm_extensions`, `sim_backend_unit`, descriptor-indexing and `robust_descriptor` shaders; negative matrix |
-| M10 | Buffer device address | Host-side BDA validation and `buffer_reference` execution on RefBackend landed; compile/advertisement is bounded and RTL narrow-address BDA is loudly rejected | BDA positive/negative tests, CTS BDA subset |
-| M11 | Multiple queues/contexts, async compute/transfer, queue ownership | CP ring contexts, graphics/compute queue classes, cross-engine `WAIT_OTHER`, firmware scheduler/time-slice, kernel command ring, persistence/completion records, timeline fences and  A2g multi-entry hardware completion-event queue/IRQ coalescing landed; opt-in A5d.2 adds braided graphics fixed-function + compute overlap on two physical CP engines with independent queue heads/fences/IRQs and a bounded same-line write hazard fault (`A5D2_*` `0x2360..0x23bf`, default off); default execution still serializes and full ownership/overlap breadth remains open | CP context/engine/preempt/firmware directed and RTL tests, `a2d_qpersist_rtl`, timeline/queue negative matrix |
-| M12 | Robust access, null descriptors, image robustness | Core `robustBufferAccess` and `VK_EXT_robustness2::nullDescriptor` landed with all-or-nothing scalar/64/128-bit buffer guards, zero/discard null buffer/storage/sampled descriptors and null page fallback; `robustBufferAccess2`/`robustImageAccess2`/core `robustImageAccess` remain false and image-format/attachment robustness breadth remains open | CTS robustness subset + feature query, `robust_descriptor_host`/`robust_descriptor_rtl` |
-| M13 | Query/timestamp/occlusion/pipeline-statistics pools | 64-bit timestamps (CP `TIMESTAMP`/host clock) and bounded occlusion queries (CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit counter, exact fragment/sample counts); pipeline-statistics rejected | Query pool tests, timestamp monotonicity, occlusion counts and validation |
-| M14 | Real synchronization/memory model/barriers | RTL `MEMBAR`/`FENCE`, atomics/coalescing, multi-warp litmus, timeline semaphores and conditional/query ordering landed; the execution path remains largely host-synchronous and full Vulkan scope/memory-model semantics, async copy and wide litmus remain open | RTL MEMBAR/fence litmus, atomics/fence benches, timeline/conditional RTL rows + negative matrix |
-| M15 | Shader breadth: `FragCoord`, `FrontFacing`, flat/integer varyings, matrices, GLSL.std.450, `OpSwitch`, functions, storage images, atomics, 64-bit ALU, specialization constants, `discard` | Supported on host and/or RTL as covered in docs/06: FragCoord/FrontFacing/flat/integer varyings, matrices/helpers, GLSL.std.450, OpSwitch, discard, storage images, atomics, bounded 64-bit integer ALU/control flow plus complete scalar 64-bit SPIR-V breadth with `shaderInt64` advertised (G5.x), bounded 128-bit vector global memory (G2.10), specialization constants, structured divergence and wave32 subgroup ops; 8/16-bit, FP64, R32..R63, extended/64-bit subgroup types, 16-byte atomics, arbitrary coverage subsets and 1× alpha flags remain rejected/open; centroid/MSAA derivatives and averaged centroid landed (G6.5i) and up to four non-flat RTL-interpolated locations with 5+ rejected loudly (G6.2e) | Per-feature compile+execute rows, `sim_backend_unit`, `llvm_compiler`, subgroup/storage-image/64-bit RTL tests; loud rejection matrix |
-| M16 | Instancing, multiple vertex bindings, integer formats, dynamic state | Instancing/divisors 1..32 with `gl_InstanceIndex`, indexed/instanced/indirect draws, point/line/wide lines and vertex-format subset landed; multiple vertex bindings, broader integer/vertex formats and full dynamic state remain partial/open | `instancing_rtl`, `indirect_rtl`, `wide_lines_rtl`, `primitives_rtl`; negative matrix |
-| M17 | Indirect draw/dispatch, multi-draw indirect, instancing | Core `vkCmdDrawIndirect`/`vkCmdDrawIndexedIndirect`/`vkCmdDispatchIndirect` + bounded `VK_KHR_draw_indirect_count` landed (maxDrawIndirectCount=64; instanceCount/firstInstance with divisor 1..32 and gl_InstanceIndex, backend cap 64 instances); multi-draw indirect and full CTS coverage remain open | `indirect_host`/`indirect_compute_host` direct-vs-indirect differential, negative matrix, `indirect_rtl` and `instancing_rtl` RefBackend/RTL byte-exact |
-| M18 | Correct format/limit feature queries | Partial; optional core features advertised only for implemented subsets (`robustBufferAccess`, descriptor array dynamic indexing, `occlusionQueryPrecise`, `sampleRateShading`, `shaderInt64`) and `VK_EXT_robustness2::nullDescriptor`; Float64/Int16/geometry/tessellation/`robustImageAccess`/robustness2 `*2` remain false | Format-property and `vkGetPhysicalDeviceFeatures`/`Features2` matrix tests |
-| M19 | Multi-process contexts/ASID/VMID, preemption, reset | Per-context CP Sv39 VM, shared opt-in GPU MMU/TLB/PWC hierarchy, engine classes, firmware scheduler/time-slice/doorbell, packet producer/verified boot-rollback model, queue persistence/completion records, workgroup-boundary compute preempt/restore, opt-in A2f bounded mid-workgroup SIMT+LDS checkpoint/restore via real spill master, A2g multi-entry completion queue/IRQ coalescing, command-boundary graphics fallback and A2h bounded hardware-validated queue doorbell table + single-vector message-signalled interrupt landed; true graphics/compute overlap, mid-DRAW/graphics save/restore, live update/NVM and scatter/gather hardware completion ring remain open | CP/MMU/firmware directed and RTL rows, `a1c_engines_rtl`, `shared_mmu_rtl`, `a2d_qpersist_rtl`, preemption/reset negative matrix |
-| M20 | Graphics/ROP/TMU calibrated timing and counters | Functional counters, queued gem5 timing v3 and offline `g8timing-v4-breadth` over recorded master `0f635fb` slices (L2 slices/banked/QoS fit MAPE 1.35% / held-out 3.15%, memory controller/atomic/COPY exact contracts, TMU held-out worst −4.80%, ROP-wide 1.06x–1.46x with fallback cycle-equal, RF 1,714→1,594); no full cycle-level cache/event hierarchy or gem5 integration of v4 breadth yet | V3 report per RTL revision |
 
-## 10. Parallel conflict rules
+| Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: fast sim 1 CU × 2 warps, wide sim 2 CU cluster × 4 wave32 streams (`warpsPerCU=4`, `clusterCUs=2`, `lsuSlots=4`), 32 lanes, GTO/round-robin ready mask, GPR file, 32-bank LDS, divergence; one time-multiplexed SIMD32 datapath per CU; opt-in G3.2/G3.1b index-banked vector RF (`rfBanks=2/4/8`) + bounded operand collector (`operandCollectorEntries=1/2/4`, uniform/R0 bypass, exact conflict/replay evidence); opt-in A3.2 branch scalar/uniform datapath (`scalarExport`) executing eight 32-bit uniform ALU ops once per warp plus a 16-record ordered scalar export bus (`SCALAR_*` `0x2480..0x24dc`, mode/disabled-bus rejection, exact evidence) | per-SIMD32 datapaths, full independent scalar scheduler/uniform file, vector RF banking, per-lane fragment export path, wave64 compute-only option; shared cluster resource beyond CU grouping | A3 |
 
-- **W3 graphics and W4 texture are disjoint**: Rasterizer/ROP/PA vs
-  `TextureUnit`/`tests/tmu`.
-- **W1 SM and W2 memory both touch `AuroraTop`**: keep the owners separate and
-  let the integrator merge; never run two agents on `SIMTCore` at once.
-- **W5 Vulkan and W6 front-end are disjoint** (ICD/compiler vs CP/firmware),
-  except `icd.cpp`: one W5 agent owns it at a time.
-- **W7 owns scripts/tests except `tests/tmu`**, which stays with W4.
-- Cross-cutting `AuroraTop`, `BlockIO`, `Host`, `Config` and the product docs
-  are integrator-owned.
-- Every slice must name its owned files and run the existing graphics +
-  compute regression before merge; no host-only graphics/compute claim.
+| Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4/8/16 with sectors/ECC/compression, opt-in G4.2g bounded external memory controller (4-entry queue, 4 banks/open rows, deterministic row timing, refresh/deferral, priority/row/aging, `MEMCTL_*` counters; 64 B line ABI with 128 B controller mode loud-rejected), **G4.2g.2** opt-in serial 128 B L2 line/write-back over two 64 B beats (coherent ECC/compression/atomic/coherence), 8-entry compressed backing sidecar (`CompressedBacking`, zero/constant write absorption/read elision/expand/drain, `L2X_*` counters) and per-request `AuroraMemReq.cachePolicy` sideband (inherit/default/evict-first/no-allocate, reserved loud fault), G4.2f ECC scrub-on-read and bounded global cache-policy hints (default/evict-first/no-allocate), opt-in A3b pipelined multi-outstanding L1D/arbiter/L2 fabric, opt-in banked slice storage and FR-FCFS-like external scheduler, opt-in G3.5d sector-fill L1D/L2 MSHRs, opt-in G6.6q shared 16 KiB 2-way 128-set 64 B-line read-only L1T service, opt-in G6.6s four-slice texture requester front-end over that cache, UMA | shared L0/instruction cache, physical four-TMU/SM sampler replication, L1 128 B lines, in-instruction policy sideband emission, general/framebuffer compressed backing, full multi-outstanding memory controller with multiple open banks/DRAM protocol, coherent host/device policy | A3 |
+| Fixed-function graphics | primitive assembly (list/strip/fan/point/line, restart, instancing, adjacency), clipping/culling/viewport, raster rules, derivatives, 1×/4×/8× per-sample stencil-aware early-Z + conservative multi-level (8×8/16×16/32×32) Hi-Z with inclusive bounds/constant bias/clamp, 4×/8× MSAA with per-sample D24S8/D32S8 stencil, non-RGBA8 colour breadth (RGB10A2/sRGB8_ALPHA8/RGBA16, mixed-format MRT), depth/stencil resolve (sample-zero/average/min/max depth, sample-zero/min/max stencil), dynamic-rendering all-or-none AVERAGE colour resolves and combined D24S8/D32S8 depth/stencil attach/resolve, fast clear, fractional sample-rate shading (minSampleShading in (0,1], lowest N covered sample ids shaded/replicated), alpha-to-coverage (4×/8× ordered target-0 alpha threshold mask) and alpha-to-one (format-max source alpha before blend/store), centroid/`Sample` interpolation qualifiers at the lowest covered sample with SampleID/SamplePosition/SampleMask builtins, MRT+MSAA, ROP v2 (opt-in G6.5j bounded dual-lane 1× profile with pair-local line buffers and exact collision ordering), TMU (BC/ASTC/mips/LOD/compare/integer; all 14 standard 2D ASTC LDR footprints plus G6.6r.2 1..3 partitions, 8 non-standard footprints (descriptor IDs 44..59), opt-in bounded HDR-profile-to-UNORM8 (flag bit31; not RGBA16F), and block-aligned partial ASTC copies; bounded 2D arrays up to 64 layers, cube/cube arrays up to 60 face layers and 3D volumes up to depth 256 with z-slice mips and trilinear U/V/W, slice-local 2D/3D filtering and seamless cross-face cube filtering within the same cube (square faces; non-square cube descriptors reject code 1), bounded rotated elliptical anisotropy (1/2/4/8-tap budget, derivative-covariance eigenvector axis and minor-axis LOD) implicit-LOD cube/cube-array shadow compare and G6.6r patched-SPIR-V 3D shadow compare on host/RTL) | geometry staging landed (compute path); hardware geometry/tessellation decision pending; centroid/MSAA derivatives and averaged-centroid subsets; wide MSAA/early-Z ROP pairing and full 4–8 px/cycle ROP throughput remain open (bounded opt-in 1× dual-lane profile landed); ray tracing deferred | A4 |
+| Graphics/compute command engines | `CommandProcessor.scala`: 4 hardware ring contexts, legacy 16-byte commands plus additive packet-stream mode (type-3-style opcode/count/payload header), fences/IRQ/watchdog, priority + workgroup-boundary preemption; A1c adds per-context shared/graphics/compute engine classes, fair per-class arbitration, cross-engine `WAIT_OTHER` and engine evidence; A5d.2 adds runtime-opt-in braided graphics fixed-function + compute overlap on a second physical `DrawEngine` with independent queue heads/fences/IRQs, a bounded same-line write hazard fault and `A5D2_*` window (`0x2360..0x23bf`, default off) | broader physical execution pipelines and default multi-queue overlap; indirect buffers inside packets | A1 |
+| Firmware scheduler, hardware queue descriptors, kernel command interface ring, user-mode queues/doors | `GpuMcu.scala` + `sw/gpu-fw`: boot/mailbox, CP context setup, nested IRQ, idle/wake, MCU aperture IOMMU self-test; host ABI has context/queue/fence ioctls; A1c adds a firmware-owned kernel command-interface control ring and per-engine-class queue dispatch with owner/state/VM validation; A2b adds bounded time-slice quantum (workgroup-boundary compute preempt, command-boundary fallback) and firmware-serviced host/user doorbell MMIO with validation/fault evidence; A2c adds a bounded firmware packet producer (builds type-3 packet streams and DISPATCH/DRAW descriptors in GPU memory, executes real compute/draw through the CP) and SHA-256 verified A/B boot/update/rollback metadata in the `A2C_*` window; A2d adds bounded queue/scheduler-state persistence across MCU reset/reload in MCU-surviving model registers with boot validation/restore/fault handling and explicit firmware/host wipe, plus firmware-written device-memory completion records (32/64-byte stride, configurable via mailbox/kernel ring, completion/fault/preempt/reset, invalid-config fault evidence) in the `A2D_*` window; A2e adds a bounded hardware completion-queue writer/DMA with masked completion/fault IRQ evidence in `HWCQ_*` (`0x1a00..0x1a7f`); A2g adds a bounded 8-entry pending-event FIFO with strict in-order atomic record commits, precise full backpressure/error evidence, firmware batched submission/drain, opt-in completion-IRQ threshold/cycle-timer coalescing with W1C, abort/wipe metadata and opt-in warm-reset config persistence in `EVQ_*` (`0x1a80..0x1aff`); opt-in A2f adds bounded mid-workgroup compute checkpoint/restore with a real per-CU spill master in `0x1f80..0x1fff`; A2h adds the top-level `ProtectedDoorbell` engine in `0x24e0..0x253f` with an eight-slot hardware-validated owner/generation queue doorbell table, isolated fault evidence and a single-vector message-signalled interrupt that issues a real 4-byte device-memory write with pending/mask/W1C-ack semantics | full scatter/gather or multi-ring hardware completion queue, full per-process MSI-X/multiple-vector and MMIO-permission-protected doorbell ecosystem (A2h is a bounded owner/generation table + single vector); chip-power-loss persistence; reset/flush by VMID/PASID; deeper per-queue preemption (mid-WG compute checkpoint/restore landed opt-in; mid-DRAW still open); indirect buffers/general packet encoder | A1/A2 |
 
-## 11. Real-world workload blueprint and board task queue
+## 3. Phased plan
 
-This section ties the board to real graphics/compute usage rather than to
-feature names alone. It is the working bridge between the product plan
-(§§1–6), the generic architecture reference in
-[`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) and the task
-queue. A task is only Ready if a real workload motivates it, its scope is a
-bounded increment, it names its default-contract invariant and it has a
-concrete model/emulator/RTL acceptance test. Large scale-out programs stay in
-Backlog as umbrellas or post-wave follow-ups; external prerequisites are named
-rather than hidden.
+Each phase lands as bounded increments through the normal loop: spec/ABI →
+RTL + reference model → targeted CTest → docs.
 
-### 11.1 Task-state rules
+### A0 — terminology and invariants
 
-| State | Meaning | Entry / exit gate |
-|---|---|---|
-| **Ready** | A single bounded slice a worktree agent can complete with scenario, owned files, acceptance and disjoint MMIO/build resources | Entry: no dependency on an unverified or external blocker; exit: branch committed clean with focused evidence and docs |
-| **In progress / Review** | Feature branches currently being developed or queued for the next combined batch | One worktree/branch per slice; agents never merge/push master; integrator relocates any colliding MMIO and resolves shared-file/doc conflicts |
-| **Backlog** | Umbrella programs (whole pipeline/conformance breadth), follow-ups that depend on an active wave, or external-blocked work (pinned CTS binary, FPGA/host flow) | Re-enter Ready only after being split into a bounded slice with a named scenario and acceptance |
-| **Done** | Merged into master through a single combined rebuild + targeted regression, evidence documented in docs/06/perf and pushed to GitHub | No "done" claim from a branch-only test, host-only shortcut or a SKIP; default cycle contracts must be re-confirmed |
+* Use this document as the generic architecture reference; keep docs/21 as
+  the product plan and map its work packages to A-phases.
+* ABI naming note: queue context ≈ hardware queue descriptor; ring = packet
+  buffer; existing opcodes stay legacy while packet mode is additive (no
+  silent break of the 0x10000 ABI).
+* Acceptance: docs cross-links, board tasks, no behaviour change.
 
-Every Ready task also carries a real-workload sentence in its board
-description. The default checked-in fast model (1 CU × 2 warps, serial ROP,
-legacy single-bank path, physical pass-through unless opted in) remains the
-regression contract; performance breadth must be opt-in and measured, with a
-loud rejection for unsupported combinations.
+### A1 — front-end engines and unified virtual memory
 
-### 11.2 Real-world GPU scenarios and task mapping
+1. **A1a: command-processor virtual memory.** Translate CP ring fetches,
+   command descriptors/payload address reads, TIMESTAMP writes and fault
+   metadata through per-context page tables (VMID/PASID aware) with a small
+   TLB and precise fault codes; flush by ASID on context switch or page-table
+   change. Legacy physical mode stays the reset default.
+2. **A1b: packet stream.** Define a packet header (type-3-style: opcode,
+   count, payload) for an additive ring mode; port DISPATCH/DRAW/TIMESTAMP/
+   FENCE/INDIRECT commands; indirect buffers; capability/version register.
+   Host and firmware producers.
+3. **A1c: queue engines.** Separate graphics queue engine and compute queue
+   engines with independent doorbells/fences, plus a kernel command
+   interface ring; legacy four-context ring remains fallback.
+* Acceptance: ring/descriptor in a remapped VA executes with identical
+  results; invalid VA/PASID faults precisely; packet and legacy streams are
+  byte-identical; graphics and compute queues can be pending simultaneously
+  with independent fences.
 
-| Scenario | Representative workload | Required GPU capability | Ready next slices | Recent/current foundation | Backlog / follow-ups |
-|---|---|---|---|---|---|
-| **Real-time 3D rendering** | Headless game/engine frames: indexed/instanced meshes, textured materials, depth/shadow layers, MSAA, UI-over-scene blends | Fast fixed-function pipeline: raster/early-Z/Hi-Z, ROP fill rate, texture pipes, render-pass composition, predictable shader execution | A3.2 scalar/uniform + export bus merged locally (batch-8 verification pending); multi-subpass/input attachments backlog after bounded secondary command buffers landed | Immediate-mode RTL PA→raster→early-Z/Hi-Z→FS→ROP; render-pass draw-only secondary command-buffer inheritance/execution (single subpass); 1×/4×/8× MSAA, stencil-aware Hi-Z + all-eight early-Z, 4 varying blocks, dynamic colour/depth-stencil resolve, opt-in dual-lane 1× ROP, opt-in banked RF/collector | G6.5j.2 full 4–8 px/cycle ROP/wide MSAA-early-Z/per-fragment atomics; G3.4 4-scheduler/64+ RF/wave64; graphics-v2 umbrella; hardware geometry/tessellation decision only with measurement |
-| **Textures, materials and shadowed scenes** | Dense material sets, mip/trilinear/anisotropic sampling, cube/array/3D shadow maps, compressed assets, alpha-tested/alpha-to-coverage foliage | 4 TMUs/SM throughput, shared L0/L1T/instruction caching, full LOD/Grad/anisotropy/shadow breadth, exact compressed decode and partial-edge/copy behavior | G6.6r.2 bounded ASTC HDR/3-partition/nonstandard footprint and partial compressed-copy breadth (batch-8 active) | All 14 standard 2D ASTC LDR footprints, 2D arrays/cube/cube-array/3D volumes, rotated ellipse + volume anisotropy, cube/3D shadow compare, explicit Grad/nonzero Lod lowering, opt-in shared cross-CU L1T service | G6.6q.2 production 4-TMU/SM scale-out + coherent shared L0 instruction cache + MMU-translated texture addresses; ASTC HDR/volume/compressed-volume breadth |
-| **General Vulkan compute (non-tensor)** | Post-processing/tonemap/blur chains, image-processing kernels, physics/particle simulation, storage-image and atomic-heavy workloads | Broad storage-buffer/image and descriptor-indexing semantics, robust access/null descriptors, subgroup/shared-memory/barrier/atomic breadth, scalar/SGPR efficiency, queue overlap | A5d.2 graphics/compute physical overlap merged locally (batch-8 verification pending); G5.4 robust descriptors and image descriptor arrays landed; broader descriptor-indexing backlog | Vulkan 1.3 compute subset through LLVM-only compiler and RefBackend/RTL SimBackend; 2D/3D dispatch, storage images, atomics, wave32 subgroup, scalar 64-bit with shaderInt64 advertised, bounded 128-bit global vector memory, timeline/conditional/query paths, dedicated engine classes and bounded async DMA copy master | G5 compute-breadth umbrella (RTL BDA path, broader descriptor/image classes and scope semantics, compiler-op breadth driven by real shaders); A3.4 multi-scheduler/RF scale-out; multi-queue async compute overlap after A5d.2 |
-| **Asset streaming, transfers and memory-bound work** | Async buffer/image uploads, mip generation/copies, vertex/index staging, compute kernels bottlenecked by cache/DRAM behavior | Efficient copy/fill DMA independent of shader/CP execution, cache/line/sector policy, controller timing/fairness, bandwidth/occupancy evidence | G4.2g.2 128 B L2 line/write-back, compressed backing and per-request cache-policy sideband merged locally (batch-8 verification pending) | 1/2/4/8/16-slice L2, banked/pipelined fabric, FR-FCFS-like QoS, sector-fill MSHRs, ECC scrub/compression, opt-in bounded 4-entry/4-bank open-row/refresh/aging memory controller; A5d async COPY/FILL/list DMA with completion records/fences/IRQ and compute-overlap evidence | Full multi-outstanding DRAM protocol, cache-policy sideband breadth, 128 B lines, scanout/display translation (explicitly deferred scope) |
-| **Multi-process, virtualization and OS integration** | Multiple applications/contexts submitting queues, process isolation, fault containment/reset, user-mode doorbells and interrupt delivery | Per-context VMID/ASID, shared MMU/TLB/PWC, coherent I/O fabric, ATS/PRI/device-TLB shootdown, protected doorbells/MSI, preemption/reset, firmware services, kernel/driver ABI | A2h protected queue doorbell and MSI merged locally (batch-8 verification pending); G4.4 opt-in DTLB invalidation landed; backlog PCIe page-request/kernel ABI | CP four-ring contexts + packet stream, per-context Sv39 VM, shared GPU TLB/PWC + cross-engine flush, firmware scheduler/time-slice/kernel ring, verified boot/rollback model, queue persistence/completion records, A2f mid-WG compute checkpoint/restore, A2g event queue/IRQ coalescing, bounded two-stage graphics translation and time-sliced/doorbell paths | G7.4/G7.5 production firmware service split (power/clock/live update/NVM boundaries), kernel shim/ioctl driver ABI, full protected doorbell/MSI ecosystem; G4.3/G4.4.2 coherent fabric + full nested two-stage/ATS PRI across CP/CU/MCU/DMA/scanout + MCU IOMMU unification |
-| **Architecture prediction and release readiness** | Predicting regressions across memory/slices/controller/shader/fixed-function changes; validating a release candidate through conformance and clean-tree gates | Reproducible analytical/gem5 timing model, calibrated error budgets, real CTS subset with expected-failure tracking, SoC/fault/soak matrix, FPGA feasibility, reproducible release bundle | — | Layered V0–V5 plan; L0 gem5 gate + queued analytical timing v3 fits on recorded RTL tables; host/configured CTest + Python + standalone block benches; tracked CTS harness present (SKIPs without binary); per-feature docs/06 evidence and default cycle contracts | G8.4.2 full gem5 cache-event hierarchy/timing v5 recalibration; G6.8/G8 real dEQP-VK CTS subset on RTL (blocked-external: pinned DEQP_VK_BIN required); G8.3–G8.7 SoC V2 matrix, FPGA trial and clean-tree release gate; gem5v4 offline analytical v4 breadth landed; full cache-event/timing v5 backlog |
+### A2 — firmware scheduler and platform services
 
-### 11.3 Ready queue detail and sequencing
+1. Firmware-owned queue-descriptor table and runnable scheduling policy
+   driven through the kernel command interface ring; hardware execution
+   datapath unchanged by scheduler policy. Measure schedule/preempt latency.
+2. Service split inside the MCU firmware: scheduling vs power/clock vs
+   boot/update with isolated mailboxes; boot image verification and update
+   rollback policy (functional model, honest strength claims).
+* Acceptance: firmware schedules two contexts with different priorities and
+  preemption on a real RTL run; queue state survives reset; boot rejects a
+  tampered image; idle/wake counters remain exact.
 
-| Priority / status | Slice | Why now (scenario) | Acceptance focus |
+### A3 — shader clusters, SIMD32 and cache hierarchy
+
+1. Parameterised cluster of 2 CUs × 4 SIMD32 wave32; keep the current fast
+   1 CU × 2-warp configuration for regression and add a wide-config
+   smoke/throughput test. Preserve cycle contracts on the fast build.
+   **First increment landed:** `AuroraConfig.clusterCUs` groups complete CUs
+   into shader clusters; `AURORA_WIDE_SIM=1 scripts/build_sim.sh` builds
+   2 CUs × 4 warps (`lsuSlots=4`) into separate `rtl-wide`/`rtl-blocks-wide`/
+   `obj_dir_wide` outputs while the default stays 1 CU × 2 warps. The four
+   resident wave32 streams per CU are time-multiplexed on one 32-lane SIMD
+   datapath (one issue per cycle), not four physical SIMD32 pipelines; all
+   four can be issue-ready and have up to four LSU slots outstanding. Evidence:
+   `tests/run_cluster_sim.py` (corpus and grid byte-exact vs emulator, wide
+   config/perf sums/CU distribution checked, measured cycles in
+   [docs/06](06-verification.md) §9: `cluster_grid` grid 8 x block 32 fast
+   10,055 vs wide 5,052 grid cycles = 1.99x; `cluster_warps` grid 2 x block 128
+   wide 440 grid cycles, both CUs 4 warp streams active, `max_pending=4`;
+   all 27 checked aggregate counters equal the sum of both CU windows). **Remaining A3.1:** true per-SIMD32
+   datapaths, scalar/uniform split, vector-RF banking, export bus, shared
+   cluster-level LDS/cache/export resources; **A3.2:** wave64 compute-only
+   option remains unimplemented (wave32 only).
+2. Wavefront-size selection (wave32 default, wave64 compute-only), scalar
+   unit/SGPR split, vector RF banking, export bus.
+3. Shared L0/instruction cache (the read-only L1T texture-cache sharing
+   increment landed opt-in in G6.6q, and the four-slice texture requester
+   front-end landed opt-in in G6.6s), more L2 slices with a pipelined arbiter,
+   MMU/TLB hierarchy and cache-policy hints (bounded global hints landed in
+   G4.2f; opt-in per-request sideband at the L2 boundary landed in G4.2g.2,
+  while in-instruction sideband emission remains open).  **G4.2g.2 landed
+  (opt-in):** `AuroraConfig.l2LineBytes=128` (`AURORA_L2_LINE=128`) makes the
+  L2 line 128 B (four 32 B sectors/two 64 B external beats) with coherent
+  ECC/scrub/compression/atomic/coherence behavior; `l2CompBacking` adds the
+  8-entry `CompressedBacking` sidecar (zero/constant write absorption/read
+  elision/expand/drain); `l2PolicySideband` adds `AuroraMemReq.cachePolicy`
+  (inherit/default/evict-first/no-allocate, reserved loud fault); the disjoint
+  `L2X_*` window is at `0x2420..0x247f`, unsupported combinations fail
+  elaboration loudly, and defaults/cycle contracts are unchanged.
+* Acceptance: wide config matches the fast config on the kernel corpus;
+  scaled slices show expected bandwidth/latency improvements in standalone
+  benches; no gem5 timing regressions.
+* **V3 breadth timing v4 (`g8timing-v4-breadth`) — landed offline over recorded
+  RTL evidence.** `thirdparty/aurora-gem5/tests/timing_baseline_v4.json`
+  + `timing_v4.py` + `fit_timing_v4.py` + `tests/test_timing_v4.py` model the
+  post-v3 slices only from checked-in master `0f635fb` RTL tables: L2
+  1/2/4/8/16-slice/banked/QoS burst/random/row-locality (fit MAPE 1.35%,
+  held-out 3.15% worst −8.5%, peak-outstanding checks exact), bounded memory
+  controller (`active=3·hits+7·misses` exact for standalone 1126 and full-RTL
+  44/548/59; 4/8-cycle latencies; CAP `0x40424441`; refresh-active 40), sector
+  fill (`installs+replays=22=fill_sectors`, 48/600 and 79/1,615 fixtures),
+  64-bit shared atomics + COPY traffic (508 cycles and 20/29 line traffic
+  exact), TMU sampling (`10.5156·line+0.9861·texel+3086.03`; held-out worst
+  −4.80%), ROP-wide (1.06x–1.46x, fallback cycle-equal, held-out clear
+  +3.81%) and banked RF (1,714→1,594). No gem5/RTL build or source change was
+  needed; defaults are unchanged and the gem5 functional/queued paths are not
+  altered. Remaining gaps: v4 is offline (not wired into gem5's event queue),
+  has no coherence/DRAM protocol, no per-phase sector-fill/controller
+  wall-cycle predictor, no global 64-bit atomic latency split, no cross-job
+  ROP-wide speedup equation and no two-stage MMU timing model.
+
+### A4 — graphics fixed-function completeness
+
+Continue docs/21 G6: geometry staging (G6.7) first, then decide on hardware
+geometry/tessellation; arbitrary implementation-chosen fractional sample
+subsets, full depth/stencil resolve mode breadth beyond the bounded
+sample-zero/average/min/max contract, partial/mismatched resolve attachments,
+ROP throughput; ray tracing documented as deferred. Averaged centroid
+interpolation (G6.5i, rounded Q16.16 average of covered sample positions) and
+bounded 4×/8× MSAA derivatives (G6.5i, unqualified interpolation plane at the
+pixel-centre/selected-sample anchor) are part of the bounded MSAA contract.
+G6.2e's four RTL-interpolated smooth/noperspective varying locations keep the
+derivative line bounded to the first two non-flat locations (third/fourth
+derivative requests reject loudly at draw validation), use a final 64-byte
+extension line with backward-compatible ≤2-block records, and reject 5+
+non-flat locations or unsupported precision at pipeline creation.
+Alpha-to-coverage/alpha-to-one are part of the same bounded 4×/8× MSAA
+contract (ordered target-0 alpha threshold masks and format-max source alpha
+before blend/store). Per-sample 4×/8× early-Z and conservative multi-level
+Hi-Z are part of the same bounded MSAA contract (sample-covered
+stencil/depth/bounds decisions, invariant-stencil compare and read masks,
+per-sample tile bounds, and G6.3f bounded per-tile masked stencil min/max so
+a tile rejects only when no covered sample can pass both depth and stencil).
+G6.3f also tests all eight depth compares exactly per fragment/sample in
+early-Z; Hi-Z stays limited to monotone LESS/LEQUAL/GREATER/GEQUAL (plus
+trivially monotone ALWAYS, which never depth-rejects) and stencil-mutating
+early-Z shadow state remains open (deferred loudly).
+
+### A5 — compute queue/breadth (no tensor)
+
+Packet compute queues, async copy engine and bounded hardware COPY/FILL
+commands, multi-queue overlap, workgroup fairness, cache-policy hints,
+memory-model extensions. Matrix/tensor instructions remain excluded. The
+opt-in A5d.2 increment lands bounded physical graphics/compute overlap on two
+CP `DrawEngine` instances and independent queue heads/fences/IRQs.
+Remaining: full multi-queue async compute/DMA breadth, broader hazard/
+coherence model and default-line overlap.
+
+### A6 — verification and conformance
+
+ISA differential for the implemented subset, a real CTS/dEQP subset run,
+performance counters grouped by the blocks/queues above, and formal checks
+for scheduler/VM paths.
+
+## 4. Implementation status
+
+* **A1a — landed (`f7b5a3d`).** The command processor now translates ring,
+  descriptor and TIMESTAMP traffic through per-context Sv39 page tables when
+  `ptEnable=1`, with a 32-entry ASID/global TLB, 8-entry PWC, flush-by-ASID
+  and explicit flush controls, precise faults `0x49/0x4a/0x4b`, and counters
+  at `0x1600..0x1630`. Physical contexts keep zero added latency. Evidence:
+  `tests/cp/run_vm.sh`, `cp_vm_rtl`, legacy CP/preempt/MCU/smoke/L1/L2/random
+  memory regressions. Remaining: dedicated queue engines (A1c), shared TLB
+  hierarchy/cross-engine shootdown, ATS/two-stage, DMA and scanout
+  translation; the rasterizer/ROP/primitive-assembler path is covered by the
+  A4a/A1e increment below.
+* **A1b — landed (additive packet-stream ring).** Each context has a framing
+  mode bit (`CP_CTX_RING_MODE`, reset 0 = legacy ring) selecting Aurora's own
+  type-3-style packet header (`type`/`count`/`opcode`) plus payload dwords.
+  NOP/DISPATCH/DRAW/FENCE/WAIT/TIMESTAMP/WRITE_REG reuse the legacy
+  descriptor/execution paths; packet validation faults (`0x4c..0x51`) carry
+  header/offset/opcode evidence and preserve the head; packet header/payload
+  line fetches reuse the A1a CP-VM translation when `ptEnable=1`; capability,
+  mode and counters live at `0x1640..0x165c`. Evidence: `tests/cp/run_pkt.sh`
+  (legacy 131-cycle regression, legacy/packet output equivalence, line
+  crossing, wrap, translated ring, mixed contexts, negative matrix) and
+  `packet_ring_rtl` (`tests/run_packet_sim.py`: physical + translated vecadd
+  packet rings, bad-type fault/evidence/clearFault recovery). A1c (below) adds
+  the bounded engine-class split and kernel command-interface ring; remaining
+  for A1: true overlapping graphics/compute execution, indirect command
+  buffers inside packets, MCU firmware packet producer/mailbox, and shared TLB
+  hierarchy/cross-engine shootdown.
+  Descriptor formats remain the legacy 64/128-byte DISPATCH/DRAW layouts.
+  **Bounded graphics query primitive (G6.9b):** the CP adds per-context
+  occlusion-query range commands (`QUERY_BEGIN` zeroes a little-endian u64
+  result and arms the context for following DRAWs, `QUERY_END` clears it) and
+  the ROP final job performs a 64-bit device-memory increment with carry for
+  passed fragments/samples; the test-only early-Z/Hi-Z pass (including the 4×/8× per-sample path) never
+  touches the counter. **Conditional skip (G6.9c):** `COND_BEGIN` reads a
+  32-bit device-memory predicate through the CP memory master (CP-VM
+  translated when enabled) with optional invert, and skips following
+  `DISPATCH`/`DRAW` units without descriptor fetch or engine launch until
+  `COND_END` while fences, head retirement and query commands still execute;
+  `CP_CTX_COND` exposes active/skip/invert/predicate state and predicate
+  address faults report `0x53` (CP-VM) / `0x54` (misaligned/out-of-range).
+  SimBackend maps Vulkan `VK_EXT_conditional_rendering` begin/end onto these
+  CP commands and RefBackend evaluates the same device-memory word; skipped
+  draws never launch the RTL rasterizer/FS/ROP or increment an occlusion query.
+  This remains an immediate-mode query/conditional primitive, not a general
+  statistics engine.
+* **A2 first increment — landed (firmware queue scheduler + service split).**
+  The MCU firmware now owns an eight-slot hardware queue-descriptor table in
+  SRAM and dispatches the highest-priority ready queue to a free CP hardware
+  context from its scheduler loop. The scheduler service mailbox
+  (`0x40..0x47`) supports descriptor configure/update (ring base/size, legacy
+  or packet framing, priority, VMID/page-table root, fence, owner), queue
+  doorbell, workgroup-boundary preempt/resume through the existing G7.7 CP
+  mechanism, status query and queue reset; fault isolation and
+  doorbell-to-completion/fence-IRQ counters are exposed in the
+  `MCU_SCHED_*` host window `0x1680..0x16af`. Power/idle (`0x50..0x52`) and
+  boot/update (`0x60..0x61`) have isolated service opcode spaces (same MCU,
+  functional-model boundaries; A2c upgrades update validation to a real
+  SHA-256 digest plus A/B slot/rollback metadata, still a functional model
+  with no hardware root of trust). Legacy direct CP programming and `LAUNCH`
+  remain the reset default and stay green. Evidence: extended `--mcu-test`
+  stages (priority-ordered two-queue vecadd, packet-mode queue, mid-grid
+  preempt/resume of real compute grids, fault isolation/reset, legacy direct
+  ring, service aliases) and the RTL build/Python suite. A1c (below) adds the
+  bounded graphics/compute queue classes and kernel command-interface ring;
+  **A2b** adds the bounded time-slice quantum (compute DISPATCH preempts at
+  workgroup boundaries; DRAW/unsupported commands fall back to
+  command-boundary completion) and a host/user doorbell MMIO window
+  (`0x1760..0x178f`) serviced by firmware with validation/fault evidence;
+  **A2c** (below) adds the firmware packet producer and verified
+  boot/update/rollback model. Remaining for A2/A1: true overlapping
+  execution, hardware completion queues, a general/indirect packet encoder,
+  shared TLB hierarchy, hardware root of trust/signed live flash update, and
+  queue-state persistence across MCU reset.
+* **A1c first increment — landed (bounded queue-engine split + kernel command
+  interface ring).** Hardware ring contexts gain a 2-bit engine class
+  (`CP_CTX_ENGINE`, reset 0 = shared/legacy): class 1 dedicated graphics
+  accepts DRAW/query/FENCE/TIMESTAMP and rejects DISPATCH with fault `0x55`;
+  class 2 dedicated compute accepts DISPATCH/FENCE/TIMESTAMP and rejects
+  DRAW/query with `0x55`; class 3 faults `0x56`. The CP runs two logical
+  per-class schedulers (priority/RR) with a fair command-boundary arbiter and
+  exposes per-engine pending/retired/switch/serial-block counters at
+  `0x16e0..0x1704`; `WAIT_OTHER` (legacy and packet opcode 13; current packet
+  bitmap `0x3fff` including A5b COPY/FILL) yields a context until the opposite
+  engine class retires a fence
+  sequence. Ring heads/fences/IRQs/faults/preempt/reset remain independent,
+  but a single shared `DrawEngine`/raster/ROP/CU execution path still executes
+  one command at a time, so this is honest independent pending/progress plus
+  serialization at the execution resource, not simultaneous graphics+compute
+  execution. The MCU firmware adds a kernel command-interface control ring
+  (mailbox service `0x70..0x73`, 16-byte records over the same queue table,
+  host evidence `0x1710..0x173f`) supporting queue configure (ring/mode/
+  priority/VM/engine/owner), enable/disable, doorbell, preempt, reset, query,
+  precise fault/recovery and independent active graphics/compute queues on
+  distinct CP contexts. The legacy four-context CSR/ring ABI and A2 mailbox
+  scheduler remain green. Evidence: `tests/cp/run_ctx.sh` A1c phases,
+  `tests/run_a1c_engine_sim.py` (`a1c_engines_rtl`: real triangle DRAW on
+  graphics + real vecadd on compute in both submission orders, cross-engine
+  waits, mid-grid compute preempt/graphics reset isolation, engine faults,
+  legacy shared ring), and the A2b extension; remaining A1c/A1 work:
+  true overlapping execution on separate physical engines, hardware completion
+  queues, full per-process MMIO-protected per-user doorbells/MSI-X (A2h lands
+  a bounded owner/generation table + single message vector), deeper per-queue preemption
+  (mid-workgroup/mid-DRAW), firmware packet builder, indirect command buffers
+  inside packets, shared GPU MMU/TLB hierarchy/cross-engine shootdown, and
+  PCIe-class page-request transport, per-device shootdown outside the opt-in invalidation protocol, nested two-stage/DMA translation across engines (bounded graphics two-stage and invalidation protocol slices landed).
+* **A3 first increment — landed (parameterised shader cluster / wide build).**
+  `AuroraConfig.clusterCUs` groups contiguous complete CUs into a shader
+  cluster (`numCU` must be a multiple); the architectural default is 2 CUs per
+  cluster and the fast simulation model is 1 CU per cluster. The wide model
+  (`AURORA_WIDE_SIM=1`) configures 2 CUs in one cluster with `warpsPerCU=4`
+  and `lsuSlots=4` in separate `build/rtl-wide`, `build/rtl-blocks-wide` and
+  `build/obj_dir_wide/aurora_sim` outputs; the default fast build and cycle
+  contracts are unchanged. Each CU has one 32-lane SIMD datapath, so its four
+  resident wave32 streams are time-multiplexed (one issue/cycle) and can all
+  be issue-ready; they are not four independent SIMD32 pipelines. Per-CU
+  counters/telemetry sum across both CUs (checked by `tests/run_cluster_sim.py`)
+  and `CLUSTER_INFO` (`0x143c`) plus perf-trace `cluster_cus`/`num_clusters`
+  report the grouping. Remaining A3 gaps: true per-SIMD32 datapaths,
+  vector-GPR/scalar-SGPR split, vector RF banking, export bus, per-CU LDS
+  remains private (no cluster-shared LDS), physical 4 TMUs/SM (G6.6s adds an
+  opt-in four-slice requester front-end over one sampler/cache), cache-policy
+  hints, and
+  the wave64 compute-only mode (the read-only shared L1T texture-cache
+  increment landed opt-in in G6.6q; L2 slice/fabric and shared-MMU increments
+  follow below). See docs/06 §9 for measured corpus/cycle evidence
+  (cluster_grid 10,055 fast vs 5,052 wide grid cycles = 1.99x; mixed two-grid
+  script 836 vs 452 grid cycles = 1.85x; block-128 `cluster_warps` 440 cycles
+  with `warp_issued=[16,16,16,16]` and `max_pending=4` on each CU).
+* **A3b first increment — landed (opt-in pipelined multi-slice L2 fabric).**
+  `AuroraConfig.l2Pipe` (`AURORA_L2_PIPE=1`, depth 2/4, default off) enables
+  bounded multiple outstanding requests through the SIMT LSU global queue,
+  per-CU L1D/L1I and `CuMemArbiter`, top `MemArbiter`, and per-slice L2
+  external transaction tables/response queues; the sliced wrapper tags and
+  routes pipelined requests/responses across hashed slices while the default
+  serial fast build keeps all checked-in cycle contracts. Same-line
+  read/write/atomic order, MSHR merge/hit-under-miss semantics, ECC/sector/
+  compression state, and fence/flush/coherence drains are preserved; evidence
+  and measured scaling are in docs/06 §9 and `tests/l2/`, `tests/run_l2_sim.py`,
+  `tests/run_l2_pipe_sim.py`.
+  **A3b scale-out increment — landed.** Hashed slices now extend to **8 and
+  16** (`AURORA_L2_SLICES=2|4|8|16`, power-of-two), elaborated as 16 private
+  `L2Slice` cores when selected; the wrapper uses a 16-entry 4-bit external-id
+  table (cap `min(16, slices x depth)`) with per-entry slice + core-tag routing
+  and exposes all 16 per-slice counters in the extended `0x1b00..0x1cff`
+  window (the old `0x1460` windows remain a slices-0..3 ABI alias; `L2_SLICES`
+  reads 1/2/4/8/16 and `L2_PIPE_CFG[12:8]` holds the 5-bit count). Two opt-in
+  features layer on the pipelined path: **banked slice storage**
+  (`AURORA_L2_BANKED=1`, requires `l2Pipe`; even/odd set banks with independent
+  state/data/compression ports, `L2_BANKS=2`, overlap of fill install with
+  opposite-bank slot actions, and bank parallel/conflict counters) and a
+  **bounded FR-FCFS-like external-port scheduler** (`AURORA_L2_QOS=1` or
+  `L2_QOS_CTL.bit0`: 1 KiB row hit > atomic/read/write class > wait age > RR,
+  across slice heads; per-slice same-line/atomic interlocks and flush/fence
+  drains preserved; counters at `0x1d00..0x1d27`). Directed evidence:
+  1/2/4/8/16-slice serial/pipe unit benches, same-line/atomic/fence/flush and
+  ECC/compression checks, randomized read/write/atomic mix vs a reference
+  model (`--random`), banked overlap, and a row-locality A/B (15 requests, 1
+  KiB row penalty 16: round-robin vs scheduler **76/35, 53/25, 50/22, 48/21
+  cycles** for 2/4/8/16 slices; 15-request cold burst 138/75/46/46/46 cycles
+  with peak external outstanding 4/8/15/15/15; exact matrix in docs/06 §9). Full-model ABI/build for 16-slice
+  pipelined+banked+QoS: `L2 239 / GpuMcu 215 / CP 362 / ROP 98 / CU 173`
+  (G4.2f adds 12 L2 ports -> `L2 251`)
+  ports, `L2.sv` 26.0 s / `CU.sv` 185.8 s, Verilator 303.8 MB sources, 82
+  modules, 430 C++ files, 474.1 s, 2.8 GB alloc. Remaining gaps: the serial
+  default still has one in-flight line and the scheduler is a bounded 16-id
+  wrapper arbiter over slice heads (single-slice pipe builds stay FIFO; no
+  refresh/DRAM-bank timing or per-request QoS sideband), a lone fast CU is
+  capped by its two resident warps, and shared L0/L1T, 128 B L2 lines,
+  per-request/in-instruction policy sideband, a full multi-outstanding memory
+  controller and wave64 remain open (opt-in bounded G3.5d sector-fill MSHRs
+  landed).
+  **G4.2g landed:** an opt-in bounded external memory controller
+  (`AuroraConfig.memCtl`, `AURORA_MEMCTL=1`, default off) adds a 4-entry
+  request table, 4 banks with 1 KiB open rows, deterministic 2-cycle hit /
+  6-cycle miss service, 64-cycle refresh / 4-cycle busy with bounded deferral,
+  priority (atomic > read > write) + row-hit + 8-cycle aging arbitration and
+  same-line ordering, with a validated `MEMCTL_*` window (`0x19b0..0x19ff`).
+  The 64 B external line ABI is preserved; line mode 1 (128 B), modes 2/3 and
+  reserved control bits are rejected loudly with sticky fault/count/last.
+  Default builds remain bypassed and every cycle contract is unchanged. This
+  is still a bounded single-outstanding line model, not a multi-outstanding
+  bank-parallel DRAM protocol.
+  **G4.2f landed:** ECC scrub-on-read now
+  repairs raw codewords and schedules bounded full-line scrub writebacks with
+  `L2_SCRUB_*` busy/fault/completion control and evidence (ordered with
+  concurrent writes/atomics/flush/eviction/coherence; double-bit still drops
+  the line; injected scrub fault reports sticky), and `L2_POLICY_CTL` provides
+  validated bounded global policy hints: 0 default, 1 streaming/evict-first,
+  2 no-allocate/write-through; value 3/reserved bits reject loudly with sticky
+  fault/count/last evidence. Default non-error behavior/timing is unchanged;
+  standalone scrub/policy evidence is `tests/l2/run.sh --policy --scrub
+  --scrub-random` plus `tests/run_l2_policy_sim.py`.
+* **A5b/A5c bounded hardware COPY/FILL command engine — landed.** Legacy
+  opcodes `COPY (3)`/`FILL (4)` and the same type-3 packet opcodes are
+  implemented through `CopyEngine.scala` integrated into the CP over the
+  existing CP memory master and per-context CP-VM path. The 64-byte
+  descriptor carries source/destination, byte-granular length up to 64 KiB,
+  FILL pattern, mode bits and optional list fields. A5c adds deterministic
+  overlapping memmove COPY direction (high-to-low when `dst > src` overlaps,
+  low-to-high otherwise), exact byte strobes for arbitrary byte addresses and
+  lengths, destination-phase-aligned word/byte FILL, explicit strict
+  no-overlap mode (`0x59`), and scatter-gather/batch lists of 1..16 64-byte
+  entries with all-or-nothing validation, sequential stop-at-fault execution,
+  per-entry CP-VM translation, firmware packet-producer COPY/FILL/list jobs
+  and extended `0x1e00..0x1e73` evidence (`COPY_LIST_*` head/tail/count/
+  status/bytes). Reserved/mode/alignment/size/range/list faults
+  (`0x57`/`0x58`/`0x59`) fault loudly, zero length is a validated no-op, and
+  CP-VM faults report `0x4a` (descriptor/list fetch) and `0x5a`/`0x5b` (data)
+  with detailed walker code and logical address/access evidence. Completion
+  retires through normal CP status/fence/IRQ semantics (`flags.fence-after`/
+  `irq-on-complete`, explicit `FENCE`/`WAIT`/`WAIT_OTHER`). Evidence: directed
+  CP bench `tests/cp/run_copy.sh` (25,146 cycles, expanded A5c matrix),
+  full-RTL `copy_ring_rtl` (`tests/run_copy_sim.py`, 5,499 cycles),
+  `copy_sg_rtl` (`tests/run_copy_sg_sim.py`, 20,167 cycles), firmware
+  producer `copy_fw_rtl` (`tests/run_copy_fw_sim.py`, 78,510 cycles, 3
+  firmware jobs / 6 packets), and Python reference tests
+  `tests/test_copy_engine.py` (suite 576 tests / 5 skipped); default
+  non-COPY/FILL legacy/packet cycle contracts are unchanged. Honest boundary: one bounded
+  synchronous command/list entry at a time (one line outstanding), list
+  execution stops at a data-translation/engine fault after earlier entries
+  commit, and there is still no async multi-queue overlap, independent
+  DMA/device-IOMMU master, cache-policy hint, or general packet encoder.
+* **A5d bounded asynchronous COPY/FILL/list DMA engine — landed (host-doorbell
+  ring, independent physical master, opt-in).** `DmaEngine.scala` is
+  instantiated in `AuroraTop` with a dedicated 64-byte-line master appended to
+  the shared memory arbiter/L2 path. The host programs a physical 64-byte-slot
+  descriptor ring and 32-byte-aligned completion ring, enables `DMA_CTL` and
+  rings `DMA_DOORBELL`; the engine fetches descriptors through its own master,
+  executes byte-exact COPY/FILL/list descriptors (same descriptor fields as
+  CP §5.1 plus `mode[9:8]` DMA COPY/FILL opcode selection), writes 32-byte
+  little-endian completion records before advancing head/sequence/fence/IRQ,
+  and exposes independent status/counters/fault/last-completion evidence in
+  the disjoint `0x2200..0x22cf` window (also wired to `io.irq` through a mask).
+  One descriptor executes at a time in strict FIFO order; data writes and the
+  completion record use the same master, and compute overlap is real and
+  measured by `DMA_OVERLAP_COMPUTE_CYCLES`/`DMA_OVERLAP_GRAPHICS_CYCLES` while
+  CUs/CP/raster/ROP/assembler work. Translation is not implemented: steering
+  `DMA_CTL.bit1` is rejected loudly (`0x5d`), and descriptor/list faults use
+  the CP-compatible `0x57`/`0x58`/`0x59` codes with precise address/access/
+  list-index evidence; config/doorbell faults use `0x5e`. Abort/disable,
+  runtime wipe, soft reset and post-reset recovery are bounded and tested.
+  Default builds keep the engine disabled with zero arbitration/memory traffic
+  and unchanged cycle contracts. Evidence: PASS dma_async_rtl cycles=13,231, overlap_compute=422, active=3,132, completions=6, copied=0x20fd, filled=0xc9, line_reads=137, line_writes=142, list_entries=3, c1_fault=0x57/c2_fault=0x59/c4_fault=0x5d plus `tests/test_dma_async.py`,
+  `tests/test_host_regs.py` and the revision CTest/Python/default-contract
+  reports in docs/06 §9. Honest boundary: physical-only, single ring/queue,
+  one active descriptor, no scanout/Vulkan-async-queue wiring, no cache-policy
+  sideband, no hardware race detector for same-range concurrent CU/DMA access
+  (use submission fences/coherent host writes; overlapping concurrent live
+  accesses are unsupported), and no MSI/multi-engine DMA arbitration beyond
+  the shared arbiter round-robin.
+* **A5d.2 opt-in physical graphics/compute overlap — branch increment
+  (default off).** `CommandProcessor` elaborates a second physical
+  `DrawEngine` for compute-class commands (held idle/aborted when disabled).
+  With `A5D2_CTL.bit0` set, a graphics `DRAW` parks once its graphics engine
+  reaches the autonomous rasterizer/early-Z/ROP stages, and the CP schedules
+  dedicated compute-class queue contexts on the second engine with independent
+  heads, fence acks, IRQs and fault evidence; compute commands can retire
+  while the graphics command is parked (braided progress), and the parked
+  DRAW finalizes through the normal DRAW fence path without advancing its head
+  early. `A5D2_*` (`0x2360..0x23bf`) exposes capability/enable/status,
+  reject/fault detail, parked/overlap/both-busy/braid counters and
+  hazard/park evidence. A bounded `AuroraTop` same-line write monitor tracks
+  the last four 64-byte lines written by CU data masters and raster/ROP
+  masters during the parked window; a collision faults both overlapping
+  contexts with `0x5f`, preserves both heads and aborts both engines when a
+  compute command is active (a compute command already retired before the
+  collision is not retroactively faulted).
+  Reserved control bits, writes while busy and writes to read-only A5D2
+  registers reject loudly. The two engines share the top's single launch/
+  wgDone stream (one outstanding workgroup launch; on the default single CU
+  the demonstrated overlap is compute CU work with graphics fixed-function
+  work, not two simultaneous CU workgroups). Honest boundary: one parked
+  graphics command at a time, shared/legacy contexts wait during a park,
+  parked commands leave the per-context hang-watchdog counter until
+  finalization, and the hazard detector covers only write/write same-line
+  activity in its four-line window (no DMA, read/write or cache ownership
+  tracking). Default serial behavior and every checked-in cycle contract stay
+  unchanged. Evidence: `tests/cp/run_overlap.sh`, `tests/overlap.py` /
+  `tests/test_overlap.py`, and full-RTL `tests/run_a5d2_overlap_sim.py`
+  (CTest `a5d2_overlap_rtl`); see docs/06 §9.
+* **A5 compute dispatch-shape increment — landed.** Bounded 2-D/3-D compute
+  dispatch runs through the same AISA/CP/host/CU path: per-axis grid/block
+  fields (`gx,gy,gz,bx,by,bz`) extend the descriptor and `KernelLaunch`
+  additively while legacy 1-D totals remain unchanged; workgroups schedule
+  once each in x-fastest order and the SIMT core derives 3-D workgroup/local/
+  global IDs and `LocalInvocationIndex`/`WorkgroupSize` from the existing
+  special registers. The CP preemption cursor stays the linear next-WG index,
+  so a paused grid resumes in the same 3-D order; the compiler, reference
+  emulator, RefBackend and RTL SimBackend share the exact limits (grid axes
+  1..65535 with total 1..2^32-1, block axes 1..128 with product 1..128).
+  Evidence: `dispatch3d_host`/`dispatch3d_rtl` (CPU-verified word-exact
+  direct/indirect 1-D/2-D/3-D plus negative shape/limit cases) and the
+  unchanged 1-D cycle contracts.
+* **A2b first increment — landed (bounded time-slice quantum + host/user doorbell MMIO).** The MCU firmware scheduler (`MCU_CMD_SCHED_QUANTUM`, mailbox `0x48`) accepts a configurable quantum in MCU clock cycles (`0` reset default disables time-slicing). Priority remains strict within each engine class: higher-priority READY work preempts at the next safe point, and equal-priority READY peers round-robin after quantum expiry. Compute DISPATCH preempts at workgroup boundaries through the existing CP G7.7 save/restore; DRAW and unsupported commands fall back honestly to command-boundary completion (deferred/unsupported status, next ring head preserved), counted separately. A host/user doorbell MMIO trigger (`A2B_DOORBELL_RING` at `0x178c`, queue bitmask + engine class + owner token) latches into RTL pending bits and is serviced by firmware, which validates existence/state/enable/owner/engine and reports accepted/invalid/fault/last evidence in the `0x1760..0x178f` window; existing mailbox doorbell and A1c kernel command-interface ring remain functional over the same queue table. No true overlap, default mid-workgroup or mid-DRAW preemption, or hardware-protected per-user doorbells are claimed (the separate opt-in A2f profile adds bounded mid-workgroup compute checkpoint/restore without changing this default path). Evidence: extended `--mcu-test` stages (two equal-priority compute queues armed via MMIO doorbells, real multi-WG DISPATCHes time-sliced with word-exact outputs and bounded slice/preempt cycle evidence; real triangle DRAW command-boundary fallback; unmapped/owner/engine/disabled/state/malformed doorbell rejection and fault evidence), RTL regressions, and the Python/host suites.
+* **A2d bound increment — landed (queue-state persistence + device-memory completion records).** The MCU firmware now saves each of the eight queue descriptors/state slots into MCU-surviving RTL registers on descriptor/state mutation (ring base/size/tail, fence, VM root, state/enabled/owner/priority/mode/engine/VMID, fault code/dispatch sequence, valid bit) plus persisted scheduler enabled/quantum globals. Boot restore validates each persisted descriptor (state, ring geometry/alignment, tail, VM mode, enabled/resume consistency), restores clean CONFIGURED/READY/DONE/FAULT queues (re-enabling a restored READY queue to run real work when persisted scheduler enable is set), clears invalid records, and marks in-flight RUNNING/PAUSED/auto-requeued slots FAULT with `MCU_QUEUE_FAULT_RESTORE=0x60`, restore counters and last-fault code/qid/state evidence. Explicit firmware `SCHED_PERSIST` (`0x4a` bit0) and host `A2D_PERSIST_CTL` W1P paths wipe persisted state; MCU reset alone preserves it, while A2c boot/rollback metadata compatibility is retained. Separately, firmware configures a completion ring in GPU memory via `CQ_CONFIG` (`0x4b`) or kernel-ring `KCMD_OP_CQ_CONFIG=8` (base/size/entry 32 or 64, strict validation; bad address/size/entry fault loudly with `MCU_CQ_ERR_*`/`KCMD_ERR_CQ`, `CQ_FAULTS`/`CQ_STATUS`/`CQ_LAST_FAULT` evidence) and writes exact little-endian 32-byte completion records through the MCU aperture for completion/fault/preempt/reset (queue id, engine class, status/flags, record sequence, 64-bit queue fence, queue head index, status-specific payload/tag), advancing tail/count/sequence/last-record evidence in the `A2D_*` window `0x1900..0x197f`. Honest boundary: persistence is modeled in RTL registers across MCU reset/reload, not chip power loss or flash/NVM; completion records are firmware-written log entries in host-configured memory, not a hardware DMA completion ring/interrupt; active rings are expected clean and in-flight/preempted state is faulted rather than resumed mid-command/mid-WG; protected user doorbells, live update, and true graphics/compute overlap remain future work. Evidence: extended `--mcu-test` (202 stages), new `a2d_qpersist_rtl` directed script (`tests/run_a2d_qpersist_sim.py`) covering compute DISPATCH + triangle DRAW work, warm reset/reload re-arm and in-flight fault, exact device-memory completion/fault/preempt/reset records, invalid completion-ring config faults, explicit firmware/host wipes, and legacy mailbox/kernel-ring/A2b/A2c paths; RTL/Python/host regressions.
+* **A2e bound increment — landed (hardware completion-queue writer/DMA).** `GpuMcu` now contains a bounded hardware completion-queue writer with its own DMA FSM on the existing MCU aperture master/device-IOMMU path. The disjoint `HWCQ_*` host window at `0x1a00..0x1a7f` provides host-writable staging/active base/size/entry configuration, enable/apply/wipe/reset commands, validation with precise code/source/field/address/data fault evidence, tail/count/sequence/last-record and cumulative DMA/commit/abort diagnostics, sticky completion/fault IRQ status/mask/clear and the masked IRQ-line evidence; raw pending is also `MCU_IRQ_STATUS` bit5 and masked pending drives the top-level host `io.irq` line. When enabled, the firmware scheduler's existing `cq_write_record` path stages completion/fault/preempt/reset events through a new MCU mirror/event block at `0x5000..0x50ff`; the RTL validates event fields, builds the same 32/64-byte little-endian records (64-byte entries zero-pad words 8..15) and commits them only after all 8/16 dword aperture writes succeed, raising completion IRQ status and updating ring evidence. Reconfig/wipe/disable/reset cleanly abort an in-flight record (counting `HWCQ_ABORTS`, leaving tail/count/seq unadvanced; partial bytes may remain); a valid apply/wipe/reset clears the relevant state and MCU reset clears every HWCQ register. Legacy A2d firmware-written records remain the default whenever the new window is not enabled, preserving existing tests and default cycle contracts. Honest boundary (at A2e; superseded in part by A2g below): one outstanding event at a time (no multi-entry queue/scatter-gather), no MSI/message-signalled interrupt or protected consumer doorbell, no separate top-level DMA master or per-event address translation beyond the existing device IOMMU, and no persistence across MCU/chip reset. Evidence: new directed RTL row `a2e_hwcq_rtl` (`tests/run_a2e_hwcq_sim.py`) passed 207,187 RTL cycles / 677.52 s direct (`records=6+1+1+1 writes=89 faults=5 aborts=1`), and the existing A2d row reran PASS at 259,629 cycles / 850.01 s; see docs/06 §9 and docs/11 §3.1g/§4.15.
+* **A2g bound increment — landed (multi-entry event queue + interrupt coalescing).** `GpuMcu` extends the A2e hardware completion writer with a bounded 8-entry pending-event FIFO plus one active DMA record: firmware (and the host validation staging in the new disjoint `EVQ_*` window at `0x1a80..0x1aff`) snapshots events at submit, the RTL drains them strictly in FIFO order and commits each record's tail/count/sequence/last-record/IRQ state atomically only after all 8 or 16 dwords complete. Full FIFO submissions reject loudly with code `7`/source `1`/field `4` plus `EVQ_FULL_REJECTS`/`EVQ_EV_RESULT`, accepted in-flight events continue draining, and firmware `hw_cq_write_record` waits on the full status bit rather than per-record completion, batching scheduler/kernel-ring events and synchronizing once before host-visible publication. Completion IRQ coalescing is opt-in (`EVQ_CTL` with clamped 1..16 threshold and 32-bit cycle timer): default disabled preserves A2e immediate completion IRQ and fault IRQ is always immediate; enabled batches completions by count or deterministic cycle expiry with sticky pending/event/raise/threshold/timer/last-latency counters, `HWCQ_IRQ_CLEAR`/`EVQ_IRQ_CLEAR` W1C aliases, and existing mask/line/MCU bit5 semantics. Apply/wipe/disable/reset/DMA-fault abort active and queued events with exact `HWCQ_ABORTS` active + `EVQ_DISCARDED` queued metadata and no metadata advance. Opt-in `EVQ_PERSIST_CTL` preserves only HWCQ/EVQ configuration across warm MCU reset (runtime state/counters always clear; default remains reset-clears). Legacy A2d firmware-written records remain the default while HWCQ is disabled. Honest boundary: still one MCU aperture/device-IOMMU DMA channel and one ring, no scatter/gather descriptors, MSI/message-signalled interrupts, protected consumer doorbell, separate fabric DMA master, or chip-power-loss persistence. Evidence: new directed RTL row `a2g_evq_rtl` (`tests/run_a2g_evq_sim.py`) covering host FIFO fill/drain order/full/backpressure, firmware burst/backpressure, coalescing/W1C/mask/clear, abort/wipe/disable/reset, opt-in persistence and legacy fallback; see docs/06 §9 and docs/11 §3.1h/§4.16.
+
+* **A2h bound increment — landed (protected queue doorbell + message-signalled interrupt).** `ProtectedDoorbell.scala` (top-only in `AuroraTop`, same pattern as A5d, no block ABI change) adds an eight-slot hardware-validated queue doorbell table and one validated 32-bit target/data message vector in the disjoint `A2H_*` window `0x24e0..0x253f`. Each queue slot stores a 40-bit 64-byte-aligned ring base, power-of-two 64 B..64 KiB size, engine class, write-only owner key, armed latch, 4-bit generation and last accepted tail/last reason. Config writes are locked while armed; arm validates base/size/owner/engine and rotates generation, and malformed config/selector/engine/arm bits reject loudly `0x67`. Doorbell writes validate enabled engine, queue index, armed state, generation, owner key and aligned in-range tail; rejects update global fault evidence (`0x61`..`0x66`, qid/detail/target base/raw word) and only the addressed queue's last-reason byte, without touching other queues or blocking valid doorbells. The message side validates address (4-byte aligned, nonzero, `< 0x1000_0000`, high word must be zero), supports per-source sticky pending bits (bit0 accepted protected doorbell; bit1 fault or rising edge of the existing device IRQ line), mask and W1C ack, busy rejection for target/data/ack writes, delivered count, and issues a real 64-byte line write with a single 4-byte strobe through a dedicated master appended after the DMA slot; unmasked pending also drives the top-level `io.irq` level view. Reset state is disabled/masked, so legacy A2b firmware doorbell, mailbox/ring, HWCQ/EVQ, DMA and all checked-in cycle contracts are unchanged. Honest boundary: flat host MMIO has no per-process page-permission boundary, one message vector only, and the protected doorbell commits queue tail/notification state without executing the referenced ring itself. Evidence: model tests `tests/test_protected_doorbell.py` and full-RTL differential `tests/run_a2h_protdoor_sim.py` (CTest `a2h_protdoor_rtl`) checking every register/dump against `tests/protected_doorbell.py`, including firmware IRQ -> MSI and legacy A2b isolation; see docs/06 §9, docs/11 §3.1i/§4.17 and docs/cp-abi.md §9.16.
+* **A2f bounded mid-workgroup compute preemption checkpoint/restore — landed (opt-in profile).** The per-context `CP_CTX_PREEMPT` request can now checkpoint an in-flight compute workgroup when the host enables the disjoint `A2F_*` window (`0x1f80..0x1fff`) for the context and provides a 64-byte-aligned spill base/budget. The CP asks the active CU to quiesce at a safe instruction boundary; the CU drains all LSU/TEX/fence/response state (completed stores persist, no partial instruction/store, no new instruction issues), rejects active atomics/barriers/textures/texture-gradients/multi-cycle fragment-unit state and out-of-budget state/warp or touched-LDS windows with precise codes, and otherwise spills the complete SIMT architectural state (per-lane GPRs, predicates, active/exited masks, PC, mask/reconvergence stack, workgroup/thread metadata) plus the touched shared-memory words through a real per-CU 64-byte-line spill master joined to the top arbiter/L2 path. Header/state/LDS content, magic/version/context/wg metadata, counters, cycles and fault/rejection evidence are latched in `A2F_*`. The CP records the in-flight WG index with `CP_CTX_PREEMPT_STATUS.bit4`, keeps the DISPATCH head, and resumes by re-launching the same workgroup with `checkpointRestore`; the CU restores every field and active LDS before issuing the first fetch, so a mid-WG preemption produces byte-identical outputs to an uninterrupted run, including repeated preempt/resume and two independently checkpointed contexts. The default profile is off: G7.7 WG-boundary preemption, DRAW command-boundary fallback and every default cycle contract (smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D 410, L1I 306, L2 1,064) are unchanged. Honest boundary: single-CU bounded state (32 KiB LDS high-water plus fixed state), no mid-DRAW/graphics checkpointing, and restore requires the original spill window/header to remain intact. Evidence: `tests/run_preempt_ckpt_sim.py` (`a2f_wg_preempt_rtl`) with directed and repeated real multi-warp/multi-context RTL runs, spill-dump and evidence checks, and the state/barrier/atomic/budget rejection matrix; extended `tests/cp/cp_preempt_tb.cpp`; docs/03/11/cp-abi/perf updates.
+* **G3.2/G3.1b bounded banked RF / operand collector — landed (opt-in).**
+  `AuroraConfig.rfBanks` (default 1) and `operandCollectorEntries` (default 0)
+  add the bounded vector-RF banking/collector mechanism described in A3.1
+  above. `RfBankReadScheduler`/`RfCollectorUnit` live in `RegisterFile.scala`;
+  `SIMTCore` uses the same scheduler for response-batch and replay grants,
+  captures unbuffered operands into bounded entries, and uses banked
+  even/odd write ports to skip `sAluHi` for 64-bit pairs. `RF_CTL` bit0 is a
+  runtime collector enable (reset on when configured), bit1 W1P clears
+  evidence; `RF_CFG` reports banks/entries/enable and `0x20a0..0x20d4` holds
+  the read/conflict/collection/issue/stall/discard/banked-write counters and
+  packed last-entry evidence. Negative configuration (`rfBanks=3`,
+  `operandCollectorEntries=3`, collector without banks or with `useMmu`) is
+  rejected by configuration `require`; default configuration elaborates no
+  collector state and preserves all checked-in default cycle contracts.
+  Evidence: standalone Verilator bench `tests/rf/run.sh` (`rf_bank_unit_rtl`),
+  full-RTL differential `tests/run_rf_sim.py` (`rf_bank_sim_rtl`), Chisel
+  `RfSpec`, and `tests/test_host_regs.py` (disjointness/sim constants); see
+  docs/06 §9 for measured cycle/conflict evidence.
+* **A3.2 bounded scalar/uniform datapath and scalar export bus — branch slice
+  (opt-in).** `AuroraConfig.scalarExport` (default false;
+  `AURORA_SCALAR_EXPORT=1` profile into `build/rtl-scalar`,
+  `build/rtl-blocks-scalar`, `build/obj_dir_scalar/aurora_sim_scalar`; rejects
+  `useMmu`, `rfBanks>1` and operand-collector combinations) adds a dedicated
+  single-lane 32-bit `ScalarUniformUnit` executing class-4 uniform
+  `UADD/USUB/UAND/UOR/UXOR/USHL/USHR/USAR` once per warp on the existing
+  16-word uniform file (`UR0` hardwired zero), and `UEXP` exporting one
+  uniform word plus 16-bit tag through a round-robin top-level
+  `ScalarExportBus` into a bounded 16-record ring. Back-pressure stalls the
+  warp with exact counters; unsupported host modes/malformed writes reject
+  loudly; a disabled bus faults code 8 (`EXPORT_FAULT`) rather than dropping
+  data. The disjoint `SCALAR_*` window `0x2480..0x24dc` reports
+  geometry/CTL/status, per-CU scalar instruction/read/export/stall/reject
+  counters, ring head/tail and selected meta/value with W1P pop/clear.
+  Default profile elaborates none of the bus, decodes these words as illegal
+  instructions and keeps all checked-in cycle contracts; this is a bounded
+  scalar observability/ALU slice, not a separate scalar issue port,
+  64-register file, per-lane fragment export bus or compiler lowering.
+  Evidence: `ScalarSpec`, `tests/test_scalar_uniform.py` and full-RTL
+  `tests/run_scalar_export_sim.py` (`scalar_export_sim_rtl`); docs/06 §9.
+* **G2.8 bounded scalar 64-bit global memory — landed.** The narrow-address path now accepts naturally aligned scalar `LDG.U64`/`STG.U64` and generic `LD.U64`/`ST.U64` global loads/stores (and the existing 64-bit shared staging path) in the assembler/emulator, RTL SIMT LSU/L1/L2, LLVM compiler and Vulkan `SimBackend`. Each lane access is split/merged as two little-endian 32-bit word transactions (low word at the lower address) into aligned even GPR pairs; there is no per-instruction atomicity (documented non-atomic split-store boundary, no 128-bit atomicity). The RTL validates base/destination/source pairs, uniform pair ranges and per-active-lane 8-byte alignment before issuing any word request (codes 1/2), supports predication and divergent BSSY/BSYNC paths, and extends the conservative L1D line coalescer to naturally aligned 64-bit global accesses (two adjacent word strobes per lane; same-start store groups still serialise; `COALESCE_L1_REQ/LINE/MEM` counters). 64-bit atomics, 128-bit vector memory and 64-bit shared compiler lowering are rejected/fault loudly. Evidence: `tests/run_mem64_sim.py` (direct/dynamic/predicated/divergent, sector/line boundary offsets, misaligned and raw illegal vectors), `tests/random_isa/run_random_isa.py --kind mem64`, `tests/run_coalesce_sim.py` 64-bit kernels, `tests/test_mem64.py`, `int64_mem.comp` on RefBackend/SimBackend and CTest rows `mem64_rtl`/`random_isa_mem64_rtl`; details and measured cycles are in docs/06 §9. Remaining gaps: 64-bit atomics and 64-bit shared compiler lowering, 128-bit vector memory in the narrow/SimBackend path, cross-instruction/warp coalescing, and non-atomic split-store semantics (no 128-bit atomicity).
+* **G2.9 bounded 64-bit shared lowering + 64-bit global atomics — landed.** The LLVM narrow-address compiler now lowers scalar `int64_t`/`uint64_t` shared loads/stores to dedicated `LDS.64`/`STS.64` with dynamic shared index GEPs, predication/divergence and little-endian pair semantics; statically misaligned constant shared offsets reject at compile time and runtime misalignment faults code 2 in RefBackend/RTL. The 64-bit global/shared atomic set is now complete for all eight selectors (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`) on global `ATOM`/`RED` and shared `ATOMS`, including signed `.S64` MIN/MAX and `RED.CAS.U64`, full `AtomicALU64`/SharedMem 8-byte serialized RMW with bank-select alignment, SIMTCore/L1/L2/AXI same-line ordering and L1 invalidation/MSHR poisoning, and LLVM/RefBackend/SimBackend lowering. Misaligned 8-byte atomics fault code 2; malformed pairs, 16-byte atomics and unsupported encodings reject/fault code 1; `shaderInt64` is advertised for the completed scalar surface from G5.x (16-byte atomics/scoped forms remain unsupported). Evidence: `tests/run_atomic64_sim.py` (CTest `atomic64_rtl`), `tests/random_isa/run_random_isa.py --kind atom64` (`random_isa_atomic64_rtl`), `tests/test_mem64.py`, `int64_shared.comp`/`atomic64.comp` on RefBackend and RTL `SimBackend`, plus `llvm_compiler`/`sim_backend_unit` directed checks. Remaining gaps: 16-byte/128-bit atomics and vector memory in the narrow path, weak/scoped ordering beyond the device-scope serialised model, gem5 interpreter coverage (scalar breadth and `shaderInt64` advertisement landed later in G5.x).
+* **G7/Vulkan 1.3 `copy_commands2` copy/blit/resolve — landed.** `VK_KHR_copy_commands2` (spec version 1) and the Vulkan 1.3 core + KHR entry points are advertised: `vkCmdCopyBuffer2`, `vkCmdCopyImage2`, `vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer2`, `vkCmdBlitImage2`, `vkCmdResolveImage2` plus core `vkCmdCopyImage`/`vkCmdBlitImage`.  Bounded real semantics: multi-region buffer copy2; buffer↔image copy2 with 2D/array/3D mip/layer/z-slice subresources, non-negative offsets/extents, validated/padded `bufferRowLength`/`bufferImageHeight`, texel-block alignment, overflow-safe bounds and overlap checks, and full-mip compressed copies; image↔image copy2 subregions across mips/layers/3D depth slices and full-mip BC1; nearest blit for 4-byte RGBA8 UNORM/SRGB/UINT/SINT and Q16.16 clamped bilinear blit for RGBA8_UNORM; the existing full-image 4×/8×→1× colour resolve contract executed through the real RTL ROP resolve job on `AURORA_VK_BACKEND=sim`.  Any non-null pNext chain (copy transform/extension structs), `sType` mismatch, wrong aspect/plane, unsupported format/filter, sample-count violation, layout/usage error, bad offsets/strides/extents, overlap or partial compressed copy is rejected loudly at record time with no partial mutation; no format conversion, 2D↔3D mixing, depth/stencil copy/resolve or multisampled copy is claimed.  Copy/blit moves execute in the ICD UMA memory glue on both backends (same as prior copy commands) while the RTL row proves interop with a real storage-image compute dispatch and two RTL ROP resolve jobs: 2,336-byte RefBackend/RTL dump with 0 differences, 2,025 compute cycles and 921 cycles per resolve job.  Evidence: `copy_commands2_host`, `copy_commands2_negative_host`, `copy_commands2_rtl`; CTest JSON 148 rows / 87 skip-77 rows; docs/05 §5.8, docs/06 §9, docs/vulkan-rtl-backend §5.10.
+* **G5.x scalar 64-bit integer breadth + shaderInt64 — landed.** The LLVM front-end and backend complete the bounded scalar SPIR-V 64-bit surface on the existing AISA v2 ALU/memory words and 32-bit `POPC`/`CLZ`/`BREV`: bitfield insert/extract, bit-reverse/count, carry/borrow and extended multiply, GLSL min/max/clamp/abs/sign and find-bit builtins, rotate idioms, exact integer<->binary32 conversions (round-to-nearest-even for integer->float, saturating truncation and NaN-to-zero for float->integer), 64-bit push-constant members, scalarised `u64vec2` std430 layout (16-byte stride), 64-bit graphics stage arithmetic and `instcombine` LLVM-intrinsic recognition. The class-0 `SETP` unsigned-selector encoding is corrected for 32-bit signed/unsigned compares. `VkPhysicalDeviceFeatures::shaderInt64` is now advertised and checked by the extension feature test; `int64_ops`, `int64_vec`, `int64_extended` and `int64_push.vert/frag` run directed/random compute and vertex/fragment staging on RefBackend and the RTL `SimBackend`, while 64-bit graphics stage I/O and `Float64` conversions reject loudly. Evidence: `llvm_compiler` (`int64_ops` 722 AISA words, directed + 4 random batches; `int64_extended` 241 words; `int64_vec` 57 words; `int64_push.vert/frag` 64/64 records/fragments), `sim_backend_unit` RTL runs, the extension feature test, docs/06 §9 and G5.x roadmap row. Remaining gaps: 16-byte atomics, 128-bit/saturating results, 64-bit stage I/O, `Float64`, vector `OpPhi`, scoped class-7 RTL forms, v2-L 64-bit classes and gem5 coverage of the new class-7 ops (128-bit vector global memory landed by G2.10).
+* **A2c bound increment — landed (firmware packet producer + verified boot/update rollback).** The MCU firmware (`MCU_CMD_PKT_JOB`, `0x49`) builds bounded type-3 packet streams and complete DISPATCH/DRAW/control descriptors in GPU memory from compact job specs (NOP/TIMESTAMP/FENCE, DISPATCH/FENCE, DRAW/FENCE; explicit FENCE, zero flags, 4-byte packet ring offsets, 64-byte-aligned ring base, 32-byte-aligned descriptors) and arms a packet-mode queue; the CP executes firmware-produced packets with word-exact vecadd/triangle outputs and fences identical to the legacy/direct path, while `A2C_PKT_*` and `CP_PKT_*` counters plus ring base/tail/head evidence record the job. Boot/update is upgraded from checksum/header only to a real SHA-256 digest gate over the 16-word-header payload, a re-hash at boot time for a pending slot, persistent-modeled A/B slot flags/version/length/address/digest in RTL registers surviving MCU reboot, and a monotonic anti-rollback version floor. Update-check rejects bad magic/length/header/checksum/hash/version (downgrade) with precise status/version/fault evidence; boot rejects a corrupted pending payload and rolls back to the prior active slot; `SVC_BOOT_ROLLBACK` (`0x62`) explicitly reverts to a valid known-good slot without lowering the floor; recovery with a fresh valid update is tested across real firmware reboots. Evidence lives in the `A2C_*` host window `0x17a0..0x184f`; the firmware is built as RV32IC (`COMPRESSED_ISA=1`) to keep full SHA-256/A2c metadata inside the 16 KiB SRAM. Honest boundary: this is a functional integrity/slot model, not a hardware root of trust, signature chain, live SRAM update, flash/NVM store or power-fail atomic update; indirect packet buffers and multi-job firmware packet chaining remain future work (COPY/FILL job emission is covered by the A5c firmware producer). Evidence: extended `--mcu-test` (177 stages), new `a2c_fw_rtl` directed script (`tests/run_a2c_fw_sim.py`) using Python `hashlib` for independent SHA-256, RTL/Python/host regressions.
+* **A1c first increment — landed (opt-in second physical engine added by A5d.2 below).** Hardware ring contexts gain shared/graphics/compute engine classes, fair per-class arbitration, cross-engine `WAIT_OTHER`, and per-engine evidence; the MCU firmware adds a kernel command-interface control ring over the queue-descriptor table (queue configure/enable/disable/doorbell/preempt/reset/query, precise fault/recovery). In the default path the shared execution path still serializes commands; A5d.2 (below) makes overlap an explicit runtime opt-in with a second physical `DrawEngine` and bounded hazard detection. Remaining A1c/A2/A1 work: full default/multi-queue async overlap breadth on every engine, hardware completion queues, hardware-protected per-user doorbells, per-queue preemption beyond bounded workgroup/command boundaries, firmware packet builder, indirect command buffers inside packets, and verified boot/update rollback.
+* **A1d shared GPU MMU/TLB hierarchy first increment — landed (opt-in, `sharedMmu=true`/`AURORA_SHARED_MMU=1`).** `SharedMmu.scala` adds one top-level 64-entry TLB / 16-entry PWC / Sv39 walker service shared by the CP and all CUs through per-engine Decoupled ports; entries are tagged by ASID(PASID)+VMID (and store provenance engine/context) with shared cross-engine hits, while global leaves match every tag. Flush-all, flush-by-ASID/PASID and flush-by-VMID pause new requests, drain the accepted request, invalidate matching TLB/PWC entries across all engines, advance the epoch and emit applied flush pulses that drop CU L1I/sticky-fault state; counters expose shootdowns, invalidated entries and drain cycles, and the last-fault record plus CP/CU-data/CU-fetch counters give VMID/ASID/context/VA/access attribution. The `0x1880..0x18e7` host window exposes evidence and explicit controls; the CP's `CP_CTX_PT_VMID` now feeds the shared tag, and A1a `CP_VM_*` counters reflect the shared CP port. Default `sharedMmu=false` builds remain per-engine and preserve all checked-in cycle contracts. Evidence: `tests/shared_mmu/run_shared_mmu.py` (3-port directed: CP/CU sharing+PWC, ASID/VMID isolation, global, flush-all/asid/vmid, concurrent drain, faults), `tests/run_shared_mmu_sim.py` (full RTL: two contexts same-VA private roots, CU+CP translation, remap+flush-by-ASID, fault/recovery, legacy physical bypass), `tests/mmu/run_mmu.py`, CP/RTL regressions and host-register checks. Remaining: PCIe-class page-request transport and exact per-device shootdown outside the bounded invalidation protocol, nested two-stage translation across all engines, independent DMA/copy-engine and scanout translation, unifying the MCU aperture device IOMMU/PASID table with the shared hierarchy, hardware A/D, and multiple walkers/outstanding requests. **G4.4 bounded two-stage slice — landed:** `TwoStageMmu.scala` chains two Sv39 units (stage 1 VA->GPA via the graphics `satp`; stage 2 GPA->HPA via `s2Satp` with supervisor device permissions) on the per-engine graphics data path (`GfxMemTranslator`), adding a second walker master appended to the existing arbiter/L2 stream, stage-attributed faults (`stage=1/2`, codes 0..8 plus 10 unsupported stage-2 config and 11 GPA bit39 range), flush-all / flush-by-ASID / stage-2-only flush with epochs, and the disjoint `TS_MMU_*` host capability/control/fault/counter window `0x1d80..0x1def`. Stage 1 PTE fetches remain physical and permission checks are independent per stage; ATS/PRI, remote TLB invalidation, CP/CU/MCU two-stage and stage-1-table GPA walks remain open. Evidence: `tests/two_stage/run_two_stage.py` (22 requests/371 cycles), `tests/test_two_stage_mmu_model.py` (10 tests), `tests/run_two_stage_sim.py` (full-RTL graphics raw job byte-exact physical vs VA->GPA->HPA, stage-2 remap+flush), default `tests/gfx_vm/run_gfx_vm.py` unchanged and default smoke/G3/L1/L1I/L2 contracts rechecked.
+* **G6.6q opt-in shared read-only L1T texture cache — landed (default unchanged).** `SharedTextureCache.scala` provides a bounded tagged service shared by all CU TMUs: default 16 KiB, 2-way, 128 sets (64-byte lines), exact LRU and 4 MSHRs (`AuroraConfig.sharedL1tBytes/sharedL1tWays/sharedL1tMshrEntries`; `AURORA_SHARED_L1T=1`, optional `_BYTES`/`_WAYS`/`_MSHRS`), 8-bit explicit request tags echoed with the `src` requester index, round-robin arbitration across up to 16 tagged ports (integrated for the 1-CU fast and 2-CU wide models), per-port 8-entry response FIFOs with request backpressure instead of drops, cross-port hits/merges/hit-under-miss, exact LRU, fill poisoning for invalidated in-flight lines, coherent line invalidation on host coherent-write apertures and snooped device writes leaving the merged arbiter (STG/COPY/FILL/ROP), and global invalidation on `TMU_CTL`/`L2_CTL`/`L1T_SHARED_CTL`. The disjoint host window `0x1e80..0x1ed7` (aggregate/geometry) and `0x1f40..0x1f7f` (four per-port counters) is verified disjoint by `tests/test_host_regs.py`; the default per-CU 4 KiB cache and all checked-in cycle contracts remain unchanged. Evidence: standalone 78-check directed+randomized shared-cache bench (6,659 cycles; 4 tagged requester ports), raw full-RTL fast tests (host-write invalidation, launch-retained descriptor hits with only the invalidated texel refilled, `TMU_CTL` and `L1T_SHARED_CTL` global refills, STG+MEMBAR device-write snoop coherence; 32.23 s), wide 2-CU block/top elaboration + ABI `CU 188 ports, 2 instances` (full wide Verilator/raw run not completed in the bounded build window), `tests/tmu` default sampling 21,731 cycles and cache 91 cycles unchanged, 7/7 targeted host texture rows, Python 584 tests / 5 skipped; details in docs/06 §9. Four TMUs/SM and a shared L0/instruction cache remain open.
+* **G6.6s opt-in four-slice texture requester contexts — landed (default unchanged).** The default `tmuSlices=1` path remains the single-TMU core/TMUE/CU ABI and all checked-in cycle contracts. `AURORA_TMU_SLICES=2|4` (or `AURORA_TMU4=1`) maintains 2 or 4 requester context slots per CU and assigns each texture instruction round-robin to the next free slot (up to `min(warps, slots)` outstanding concurrently; the default 2-warp fast CU rotates through all four slots). `TmuSliceScheduler` buffers one request per slot before round-robin issue into the existing `TextureUnit` sampler/cache (private per-CU 4 KiB or shared L1T), tags responses by owner slot with backpressure to the sampler, never drops requests and drives the exact same decoded operands, so texel/LOD/format/fault results match the single-TMU contract. A single-slot fault response aborts the kernel cleanly; drained in-flight responses are discarded. The opt-in `TMU_SLICE_*` host window (`0x2160..0x21bf`, reserved free range, disjoint from ATS/RF/MEMCTL/TS_MMU/ROP_WIDE) exposes enabled/slices/CU geometry, aggregate reqs/resps/texels/faults/stalls and per-slot reqs/resps/texels/faults. This is four requester contexts over one sampler datapath, not physical four-sampler replication; physical four TMUs/SM and shared L0/instruction cache remain open. Evidence: Scala `TmuSliceSpec` negative config rejection; Python cycle-model scheduler tests `tests/test_tmu_slices.py` (directed backpressure/fault/counters, six-request slot rotation, 25 seeded randomized rounds); standalone `tests/tmu/slice_tb.cpp` (263 checks / 2,789 cycles: four concurrent contexts, deterministic issue/response order, backpressure, per-slot counters, fault isolation, 240 seeded random TEX/TLD/TXL requests); full-RTL `tests/run_tex_slices_sim.py` (three 0x2800-byte outputs word-exact vs emulator, 10,171 cycles, slots `[2,2,1,1]`, per-slot texels/stalls and fault code 1; CTest `texture_tmu_slices_rtl` 50.95 s); default fresh build keeps `CU 236` ports (opt-in `CU 255`) and smoke/G3 contracts; details in docs/06 §9.
+
+* **G4.4 continuation bounded remote/device-TLB invalidation protocol — landed (opt-in, `tlbInvalidation=true`/`AURORA_TLB_INV=1`).** `TlbInvalidation.scala` owns a four-entry invalidation FIFO (`global`/`VMID`/`ASID`/bounded `VA-range` scopes with descriptor validation), deterministic completion sequencing (`QUEUE_TAIL`/`QUEUE_ACK`/`LAST_COMPLETION`), stale-epoch suppression of descriptors covered by an applied global invalidation, drain-busy deferral, programmable timeout/retry with terminal fault code 5 and status/IRQ mask/W1C pending semantics, and the disjoint `DTLB_*` window `0x2100..0x215f`. Its broadcasts are wired into the existing CP-VM/CU/graphics/`SharedMmu` and `DeviceIommu` flush paths: non-shared per-engine MMUs conservatively map VMID to flush-all and VA-range to flush-by-ASID, `SharedMmu` adds exact VA-range TLB span matching with conservative matching-ASID/VMID PWC drop (`flushVa`/`appliedFlushVa*`/`flushVa` stat), and `DeviceIommu`/`GpuMcuIO` add a one-cycle flush acknowledge (`flushAck`/`iommuInvAck`) that protocol completion waits for (alongside shared drain applied pulses). Default `tlbInvalidation=false` builds instantiate nothing and read zero; the opt-in build resets `DTLB_CTL=0`. Evidence: `tests/tlb_inv/run_tlb_inv.py` (92 checks/178 cycles), `tests/test_tlb_invalidation_model.py` (9 tests), extended `tests/shared_mmu/run_shared_mmu.py` (VA-range phase; 40 requests, `flushVa=2`), `tests/run_tlb_inv_sim.py` (full-RTL window/scopes/negative/timeout/retry/stale/IRQ, two-stage graphics raw byte-exact baseline, stage-2 remap via DTLB invalidation, concurrent CP two-stage DRAW), and `tests/test_host_regs.py` window disjointness. Remaining gaps: PCIe transport, page-request messages, exact VA-range on per-engine MMUs/PWC, per-device independent acknowledges, multi-outstanding invalidations, and nested two-stage across CP/CU/MCU.
+
+* **G6.6p bounded 3D/volume anisotropy + shadow-compare anisotropy — landed.** The shared clean-room Q16.16 contract extends G6.6o to 3D volumes and depth-compare sampling across the RTL TMU, Python emulator, RefBackend, ICD, compiler and TMU bench. `TEX.GRAD` on a volume descriptor reads optional `rc` as the first of two F32 registers holding the raw W derivatives `(ddx_w, ddy_w)`; the TMU scales them by the descriptor depth. The UV covariance/eigenvector ellipse and minor-axis LOD are unchanged; the W footprint `max(|ddx_w*depth|,|ddy_w*depth|)` selects 1/2/4/8 W taps from its ratio to the in-plane minor length (capped by the sampler maximum), the implicit-LOD minor length is `min(uvMinor,wLen)` when `wLen!=0`, and a bounded total sub-sample budget caps `uvTaps*wTaps` to 4 for linear filtering (8 raw fetches per 3D sample, at most 32 raw taps) or 8 for nearest filtering; W taps use the centred `(2*s+1-N)*32768` Q16.16 offsets and all sub-samples average with round-to-nearest. Fixed-axis `TEX`/`TXL` volumes use `min(maxAnisotropy,budget)` UV taps with one W slice. Compare+anisotropy is enabled for depth formats on 2D, 2D-array, cube/cube-array (`TEX`, `TEX.GRAD`, `TEX.CUBE`) and volumes: each ellipse/W tap is a nearest or 2x2 compare/PCF lookup and the resulting 0/255 samples average with the same exact equal-tap weights, separate from colour filtering. ICD accepts `compareEnable`+`anisotropyEnable` and volume anisotropy (still rejects `maxAnisotropy` outside [1,8] and unsupported integer/BC/ASTC anisotropy), descriptors reject compare on non-depth, depth without compare, compare with TLD/TXL, anisotropy on integer/compressed/TLD, legacy `TEX.GRAD` cube compare without `rc`, and non-cube `TEX.CUBE` code 1; the compiler propagates smooth W gradients (zero when W has no derivable gradient) and lowers `sampler3D` implicit LOD to `TEX.GRAD` with the W-gradient `rc` pair. GLSL 450 has no `sampler3DShadow`, so there is no GLSL source surface for 3D shadow compare; the SPIR-V `OpImageSampleDref*` 3D lowering, raw AISA and TMU/RTL contracts implement and test it, and that GLSL spelling gap is the remaining surface limitation. Evidence: `tests/tmu` 21,731 cycles / 62 faults / 1,105 line reads / 7,127 texel fetches (cache unchanged 91 cycles/12 checks), raw `tests/run_tex_sim.py` differential 169 positive / 70 fault cases, 374,542 counted cycles, 0 mismatched words (new 3D/compare section 26,558 cycles), host `texture_volume_host` (three smooth-W anisotropy draws 256/256 pixels each), `texture_sampling` (D16 shadow-compare anisotropy 4096/4096 exact), `texture_cube_host` (cube implicit compare anisotropy), `texture_anisotropy_host` (compare+anisotropy accepted), `llvm_compiler` 2.17 s (`volume_aniso.frag` W gradients in `rc`), host-only CTest 55 rows (53 pass + 2 skip), Python 573 tests / 5 skipped, CTest JSON 135 rows / 78 skip, docs/06 §9.
+* **G6.9g bounded render-pass secondary command buffers — landed.** `sw/vulkan` allocates secondary command buffers for the existing single-subpass render-pass path and validates `VkCommandBufferInheritanceInfo` (same-device render pass, subpass 0, matching framebuffer or null resolved at execution, no pNext/query inheritance). Secondary recording is bounded to graphics-state binds plus draws for the inherited render pass; the primary must use `VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` and `vkCmdExecuteCommands` validates the whole list atomically before execution (same pass/subpass, active or null framebuffer, ended/executable secondary, draw-only contents). Executed draws reuse the identical RefBackend/RTL rasterizer/shader/ROP path with inline vs secondary byte-identical 1× colour/depth and 4× MSAA colour/depth/resolve output, and RefBackend-vs-RTL colour/resolve 0 byte differences with depth within one 24-bit step (`secondary_commands_host` 0.11 s, `secondary_commands_rtl` 711.16 s, 8 RTL draws, 10 dumps). Multi-subpass/input attachments, dynamic-rendering secondary execution, direct queue submission, nested execution, active query/conditional contexts and unsupported commands inside secondaries reject loudly with no partial mutation. Configured CTest rows 182 / 110 `SKIP_RETURN_CODE` properties.
+* **G6.6r bounded 3D Grad/Lod surface + all-14 ASTC LDR footprints — landed.** The SPIR-V front-end now lowers `OpImageSampleExplicitLod` Grad operands (`textureGrad`) to the existing `TEX.GRAD` intrinsics for 2D/array/cube/3D colour and compare forms (volume explicit W gradients go through the optional `rc` W-gradient pair; integer images reject Grad) and lowers nonzero/dynamic float explicit Lod (`textureLod`) to new `@aurora.texture_sample_lod[_array|_3d|_cube|_cube_array]` intrinsics executed as class-5 `TXL` (`ra+2` Lod, `ra+7` layer/W, `ra+6` cube z; constant +0 Lod keeps the historical `TEX` encoding). Dref explicit accepts Lod 0 or Grad; nonzero/dynamic Dref Lod is rejected loudly because compare+TXL is unsupported. 3D shadow compare is exercised on the ICD RefBackend and RTL SimBackend through a patched-SPIR-V fixture (`OpTypeImage` Dim=2D->3D with Depth=1 and the Dref operand redirected to the 0.5 constant) for implicit and explicit Lod 0; GLSL 450 still has no `sampler3DShadow` spelling. ASTC LDR breadth extends the shared exact integer contract (`AstcDecode.scala`, `astc.py`, `astc_decode.h`) and descriptor format word (16..43) to all 14 standard 2D footprints (4x4,5x4,5x5,6x5,6x6,8x5,8x6,8x8,10x5,10x6,10x8,10x10,12x10,12x12) in UNORM (even) and sRGB (odd) variants, with per-footprint block dimensions and separate `Dw`/`Dh` bilinear weight infill scales. Partial-footprint image edges use the padded `ceil(w/bw) x ceil(h/bh)` block grid: full-level compressed copies include padded edge blocks, sampling clamps only at image edges and indexes `(x%bw, y%bh)`, and non-full/non-aligned copies remain rejected. ASTC HDR formats (`*_SFLOAT_BLOCK`) and non-standard footprints are rejected loudly by the ICD; HDR endpoint modes 2/3/7/11/14/15, HDR void-extent, 3/4 partitions and illegal encodings fault code 1 in the RTL/emulator/RefBackend decoder. Descriptor validation remains format 0..43 with 16-byte ASTC alignment and compressed volumes still rejected; default TMU/driver contracts are unchanged. Evidence: `tests/tmu` (all-14 footprint blocks and HDR negative matrix), bounded raw `tests/run_volsurf_sim.py` (3D TXL colour + ASTC 5x4/partial-footprint TEX/TLD differential), host `texture_volume_host` (textureGrad, nonzero textureLod with W repeat, and patched-SPIR-V 3D shadow compare implicit/Lod0 draws), `texture_astc_host` (all footprints, partial-edge nearest/linear, HDR model reject), `llvm_compiler` (volume Grad/Lod and patched 3D Dref lowering), `texture_volume_rtl`/`texture_astc_rtl` byte-exact RefBackend/RTL rows, Python 613 tests / 5 skipped, CTest JSON 162 rows / 96 skip, docs/06 §9.
+* **G6.6o bounded rotated elliptical anisotropy + implicit-LOD cube shadow compare — landed.** The TMU/emulator/RefBackend/ICD/TMU bench share one exact clean-room Q16.16 integer contract: signed derivative-scaled components form a 2x2 covariance, the major eigenvector rotates the filter taps, the minor footprint length selects implicit LOD, and squared-eigenvalue ratio tiers select 1/2/4/8 taps capped by the descriptor maximum (`maxSamplerAnisotropy` and `maxAnisotropy` 1..8; codes 0..3 = 1/2/4/8; linear at most 8 sub-samples x 4 bilinear fetches = 32 raw taps per mip). `TEX.GRAD` covers 2D/array/cube/cube-array with seamless cross-face taps; `TEX`/`TXL` retain the fixed U axis extended to odd-sixteenth offsets for 8 taps; non-anisotropic `TEX.GRAD` keeps its historical L-infinity LOD and single tap. At the G6.6o increment volume anisotropy, compare+anisotropy, integer/BC anisotropy, TLD anisotropy and non-cube `TEX.CUBE` were rejected loudly code 1; G6.6p above supersedes the volume and compare+anisotropy rejections. Implicit-LOD cube/cube-array shadow compare uses class-5 `TEX.CUBE` (opcode 9; x/y/z, gradients, layer/index, compare reference in `rc`) with the same seamless cube/cube-array tap mapping; legacy `TEX.GRAD` cube compare without `rc` stays rejected code 1. Evidence: `tests/tmu` 20,047 cycles/67 faults, raw `tests/run_tex_sim.py` differential including `tex_cube_shadow.s`, host/RTL `texture_anisotropy_*` and `texture_cube_*`, compiler `dref_grad_cube[_array]` lowering, docs/06 §9.
+
+* **G6.5j opt-in bounded dual-lane 1× ROP profile — landed (default
+  unchanged).** `AuroraConfig.ropWide` (`AURORA_ROP_WIDE=1`, separate
+  `build/rtl-rop-wide*`/`build/obj_dir_rop_wide*` directories) and the
+  `ROP_WIDE_CTL` profile selector add a deterministic two-fragment pair path
+  for normal 1× single-target jobs. Pair-local depth/optional-stencil/colour
+  64-byte line buffers read each unique line once and write each dirty line
+  once with combined byte strobes; lane 1 consumes lane 0's updated buffer so
+  same-pixel/same-sample blends, depth writes and packed/separate stencil ops
+  preserve exact serial ordering. Out-of-range pairs and odd tails fall back to
+  the serial path at the same index; clear, early-Z/Hi-Z, MSAA/resolve and
+  MRT jobs stay on the exact serial path with a zero-write-mask colour-RMW
+  skip. The disjoint `0x1ed8..0x1efc` host window exposes CFG/CTL and per-job
+  pairs/fast-frags/fallback/hazard/collision/colour-skip evidence; mode 0 and
+  default builds keep every checked-in ROP/graphics cycle and pixel contract.
+  Evidence: `tests/test_rop_wide.py`, `tests/test_rop_model.py`,
+  `tests/rop/run_wide.py` (CTest `rop_wide_bench_rtl`, 41/41 jobs, measured
+  1.06x–1.46x paired speedups on normal 1× jobs with unchanged fallback
+  cycles), default host raw `tests/graphics/run_rop_wide.py` (`ROP_WIDE_CFG`
+  support=0, 8/8 mode-0 jobs, mode 1/2/3 fault 3) and the added opt-in raw row
+  (skips 77 until `build/obj_dir_rop_wide/aurora_sim` exists); see docs/06 §9
+  (configure 182 CTest rows / 110 skip entries, Python 683 tests / 5 skipped) and docs/perf §3.19. Full-system opt-in simulation build/raw execution is the
+  remaining bounded-build gap; full 4–8 px/cycle throughput, wide
+  MSAA/early-Z pairing and per-fragment atomics remain open.
+
+* **G5.4 conservative robust access/null descriptors + image descriptor-array breadth — landed.** Core `robustBufferAccess` and `VK_EXT_robustness2::nullDescriptor` guard storage-buffer scalar/64/128-bit loads, stores and atomics with an all-or-nothing descriptor-range check using existing predicated `LDG`/`STG`/`ATOM` words and two published scratch pointers (zero-load/discard-store), so out-of-range/null reads return zero and writes/atomics are discarded (atomic results zero). Null storage/sampled image descriptors return zero/discard with `imageSize=(0,0)` and a valid 1x1 zero-page sampled descriptor matching sampled type/array/cube/volume shape; `robustBufferAccess2`/`robustImageAccess2`/core `robustImageAccess` remain false. `VK_EXT_descriptor_indexing` breadth extends to fixed 2..32 sampled/storage image arrays with warp-uniform dynamic sampled TEX descriptor selection (non-uniform sampled indexing remains false), per-lane non-uniform storage-image selection, partial binding, variable descriptor count, update-after-bind and `dstArrayElement` updates, with a trailing null slot for out-of-range indices; runtime arrays, separate-sampler arrays, 1-element image arrays, dynamic descriptor offsets and unsupported descriptor classes reject loudly. No new ISA word, MMIO window or RTL module is added; one SIMTCore fix latches the uniform TEX/TXL/TLD descriptor address from the active lane when the instruction issues (avoiding an inactive-lane read when the block has fewer lanes than the descriptor register index), and default compiler output plus all checked-in cycle contracts remain unchanged. Evidence: `robust_descriptor_host`/`robust_descriptor_rtl` (CTest 223.24 s, byte-identical 464-word dump, exact uint words and normalized image bytes, update-after-bind/variable/null cases; eight 5,097-cycle robust dispatches and one 8,169-cycle image-array dispatch on RTL), `spirv_compiler`, `llm_extensions`, `llvm_compiler`, fresh-build default contracts (smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D/L1I/L2 410/306/1,064), configured CTest 182 rows / 110 skip properties with `AURORA_SIM`; details in docs/06 §9 and docs/05 §5.4.
+
+## 5. Workload-driven execution order and board blueprint
+
+The task board and product plan are linked by real workload scenarios rather
+than by feature-name checklists. `docs/21-graphics-gpu-plan.md` §11 is the
+normative task/blueprint map (scenario → required blocks → Ready slices →
+active/review wave → backlog follow-ups → acceptance). At architecture level
+the order is:
+
+| Scenario | Primary architecture blocks | Phase focus | Ready/active follow-ups |
 |---|---|---|---|
-**Done** = merged, verified and documented. Combined batch-7 verification now
-covers the six completed slices (G8.4 timing v4, G4.4 DTLB invalidation, G6.5j
-quad ROP, G6.9g secondary command buffers, G5.4 robust descriptors, G6.6s
-four-slice texture requester contexts). The Ready queue is currently empty
-because all five previously Ready slices (A5d.2, G6.6r.2, G4.2g.2, A3.2, A2h)
-were launched as the batch-8 parallel swarm; A5d.2, A3.2, A2h and G4.2g.2 are merged locally (batch-8 combined
-verification pending) and ASTC remains in progress. See **§11** for the real-world scenario mapping,
-active slice tracking, backlog structure and acceptance blueprint.
+| Real-time 3D rendering | fixed-function graphics (raster/ROP), shader cluster, render-pass composition | A4 + A3 | Opt-in dual-lane/quad 1x ROP pairing and draw-only secondary command buffers landed; A3.2 scalar/uniform + export bus and G6.6r.2 ASTC breadth merged locally (batch-8 verification pending); backlog multi-subpass/input attachments, full ROP throughput and 4-scheduler RF scale-out |
+| Textured/material-heavy rendering | TMU, shared L1T/L0 caches, render backend | A3 + A4 | Opt-in shared cross-CU L1T and four-slice requester contexts landed; G6.6r.2 bounded ASTC 1..3-partition/HDR-profile/non-standard footprint + partial-copy breadth merged locally (batch-8 verification pending); backlog physical 4-TMU/L0 scale-out |
+| General Vulkan compute (non-tensor) | SIMT compute/SIMD32, LSU/memory model, compiler/ICD, queues | A5 + A3 + A1 | G5.4 robust access/null descriptors and image-array/update-after-bind descriptor breadth landed; A5d.2 graphics/compute physical overlap merged locally (batch-8 verification pending); backlog compute-breadth umbrella (runtime arrays, dynamic descriptor offsets, image robustness formats) and 4-scheduler/RF/wave64 scale-out |
+| Asset streaming and memory-bound work | L2 slices/fabric/controller, copy/DMA engine, MMU translation | A3 + A5 + A1 | Async physical COPY/FILL/list DMA master verified; G4.2g.2 128 B L2/compressed-backing/per-request-sideband merged locally (batch-8 verification pending); backlog full multi-outstanding DRAM protocol and scanout translation |
+| Multi-process OS/virtualization | front-end/contexts, firmware, unified virtual memory, interrupt/doorbell path | A1 + A2 | Opt-in device-TLB invalidation continuation landed; A2h protected doorbell/MSI merged locally (batch-8 verification pending); backlog kernel/driver ABI, full coherent-fabric/nested-two-stage/PCIe page-request follow-ups |
+| Architecture prediction and release | caches/fabric/controller/fixed-function + gem5/CTS/SoC verification | A6 | Offline analytical timing v4 breadth landed; backlog full gem5 cache-event timing v5, external-blocked real dEQP-VK CTS subset, SoC/FPGA/release gate |
 
-**Batch-7 verified foundation and current wave:** G8.4 offline analytical timing
-v4 breadth, G4.4 opt-in DTLB invalidation protocol, G6.5j opt-in quad 1x ROP,
-G6.9g bounded secondary command buffers, G5.4 robust access/null descriptors
-and fixed image descriptor arrays, and G6.6s opt-in four-slice texture requester
-contexts are merged and recorded in docs/06 batch-7 evidence (with branch-level
-opt-in build/standalone evidence for the opt-in profiles and combined default
-build/targeted rows for the merged tree). The batch-8 parallel worktrees cover A5d.2, G6.6r.2, G4.2g.2 and A3.2; A2h
-is merged locally and the whole wave merges only through the next combined
-batch rebuild and targeted regression. Backlog items remain umbrellas,
-follow-ups or external-blocked work until split into bounded Ready slices.
-
-### 11.4 Backlog structure
-
-| Backlog item | Type | Trigger to promote to Ready |
-|---|---|---|
-| **A3.4** 4-scheduler SM, 64+ GPR/thread RF and multi-scheduler shell | Scale-out follow-up after banked RF/collector | A bounded opt-in scheduler/RF slice with default-cycle proof and exact corpus |
-| **G6.2/G6** graphics-v2 umbrella (pipeline/conformance breadth, hardware geometry decision) | Umbrella | Split by concrete real-scenario gap (e.g., render-pass secondary/subpass, ASTC breadth, shader/state breadth); hardware GS/TS only after measurement |
-| **G7.4/G7.5** production firmware services and kernel/driver ABI | Multi-process/OS umbrella | Bounded service split or kernel ABI slice with firmware/RTL and driver-path tests |
-| **G5** general-compute breadth without tensor cores | Umbrella | Concrete workload slice (descriptor/robustness already split to G5.4; RTL BDA or image/format slice later) |
-| **G6.6q.2** shared L0 instruction/texture cache + production 4-TMU/SM follow-up | Follow-up after active 4-TMU/L0 slice | Active slice lands and its remaining gap is bounded with measured need |
-| **G6.5j.2** full 4–8 px/cycle ROP, wide MSAA/early-Z pairing, per-fragment atomics | Follow-up after active wide-ROP continuation | Active wide path lands and remaining throughput gap has measured headroom |
-| **G4.3/G4.4.2** I/O-coherent fabric, full nested two-stage/ATS PRI across engines, scanout translation | Follow-up after active two-stage/ATS slices | Active protocol slice lands; remaining fabric/engine path can be bounded |
-| **G8.4.2** full gem5 cache-event hierarchy / timing v5 recalibration | Follow-up after gem5v4 | v4 analytical calibration lands; structural cache-event model gap is scoped |
-| **G6.8/G8** tracked dEQP-VK graphics+general-compute CTS subset on RTL | **External-blocked** | Operator supplies pinned `DEQP_VK_BIN` and validation setup; harness already reports SKIP until then |
-| **G8.3–G8.7** SoC V2 matrix, FPGA trial, clean-tree release gate | Release umbrella (external/flow-blocked in part) | Long-budget soak/fault/formal/FPGA flow and clean-tree release run are scheduled |
-
-### 11.5 Batch cadence and evidence discipline
-
-Parallel agents work on one branch/worktree each, commit with the required
-trailer and leave branches clean; the integrator merges sequentially, resolves
-MMIO conflicts by documented relocation plus disjointness tests, and performs
-one rebuild and one combined targeted regression per batch. Every batch then
-updates docs/06 (§9 evidence row and exact CTest/Python counts), the relevant
-architecture/roadmap/ABI/docs, pushes master and moves completed board tasks to
-Done. Host-only shortcuts, silent serialization, unadvertised-but-claimed
-features, vendor names/acronyms or vendor tables/blobs are not accepted.
-Tensor/MMA/cooperative-matrix/AI acceleration remains explicitly out of product
-scope; legacy regression assets are not extended.
+**Execution rule.** Each active slice is a bounded opt-in (or loudly rejected
+unsupported) increment that keeps the default 1 CU × 2 warp, serial ROP,
+legacy-RF, physical-pass-through behavior and every checked-in cycle contract
+unchanged; it must provide exact independent-model/emulator/RTL differentials,
+measured counters/cycles and explicit gaps. Ready tasks are scenario-driven and
+bounded; umbrella/follow-up/external-blocked items remain in Backlog until they
+can be split into such a slice. The integrator merges a wave through one
+combined rebuild/targeted regression, updates docs/06 and architecture/roadmap
+counts, pushes master and archives the board. Tensor/MMA/cooperative-matrix/AI
+acceleration stays outside the product plan and no vendor names, acronyms, code,
+tables or blobs are used.
