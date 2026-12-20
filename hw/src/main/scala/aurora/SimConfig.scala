@@ -70,6 +70,12 @@ object SimConfig {
     // direct cycle/stall comparison; the checked-in default is two slots.
     val simLsuSlots = sys.env.get("AURORA_LSU_SLOTS").map(_.toInt)
       .getOrElse(if (simWide) 4 else 2)
+    // G3.2/G3.1b opt-in banked RF / operand collector. Defaults (1 bank,
+    // 0 collector entries) keep the legacy monolithic read path and every
+    // checked-in cycle contract.
+    val simRfBanks = sys.env.get("AURORA_RF_BANKS").map(_.toInt).getOrElse(1)
+    val simRfCollectorEntries =
+      sys.env.get("AURORA_OP_COLLECTOR_ENTRIES").map(_.toInt).getOrElse(0)
     // Opt-in shared GPU MMU/TLB hierarchy (docs/mmu-integration.md §8). It
     // needs CU translation, so enabling it also turns `useMmu` on; the default
     // fast build stays byte-for-byte the per-engine physical path.
@@ -99,7 +105,9 @@ object SimConfig {
       sectorFill = simSectorFill,
       l2Pipe = simL2Pipe, l2PipeDepth = simL2PipeDepth,
       l2Banked = simL2Banked, l2Qos = simL2Qos,
-      lsuSlots = simLsuSlots, useMmu = simUseMmu,
+      lsuSlots = simLsuSlots,
+      rfBanks = simRfBanks, operandCollectorEntries = simRfCollectorEntries,
+      useMmu = simUseMmu,
       sharedMmu = simSharedMmu,
       sharedL1t = simSharedL1t, sharedL1tBytes = simSharedL1tBytes,
       sharedL1tWays = simSharedL1tWays,

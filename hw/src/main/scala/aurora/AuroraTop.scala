@@ -272,6 +272,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   perfClear := false.B
   val tmuInvalidate = RegInit(false.B)
   tmuInvalidate := false.B
+  // G3.2/G3.1b opt-in RF evidence control: collector enable (reset on when
+  // configured) and one-cycle clear pulse for the RF_* counters.
+  val rfCollectorEn = RegInit((c.operandCollectorEntries > 0).B)
+  val rfClearPulse = RegInit(false.B)
+  rfClearPulse := false.B
   val sharedL1tCtlInvalidate = RegInit(false.B)
   sharedL1tCtlInvalidate := false.B
   val kernelSeq = RegInit(0.U(8.W))
@@ -286,6 +291,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cuPcIdx = RegInit(VecInit(Seq.fill(c.numCU)(0.U(6.W))))
   for (i <- 0 until c.numCU) {
     cus(i).io.perfClear := perfClear
+    cus(i).io.rfCollectorEn := rfCollectorEn
+    cus(i).io.rfClear := rfClearPulse
     cus(i).io.tmuInvalidate := tmuInvalidate
     cus(i).io.kernelId := kernelSeq
     cus(i).io.perfTraceIndex := cuTraceIdx(i)
@@ -1560,6 +1567,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ENTRY.U(16.W)) { entryReg := io.host.wdata }
       is(HostRegs.FENCE_SEQ.U(16.W)) { fenceSeq := io.host.wdata }
       is(HostRegs.COALESCE_CTL.U(16.W)) { coalesceEn := io.host.wdata(0) }
+      is(HostRegs.RF_CTL.U(16.W)) {
+        when((c.operandCollectorEntries > 0).B) {
+          rfCollectorEn := io.host.wdata(0)
+        }.otherwise {
+          rfCollectorEn := false.B
+        }
+        when(io.host.wdata(1)) { rfClearPulse := true.B }
+      }
       is(HostRegs.TMU_CTL.U(16.W)) { when(io.host.wdata(0)) { tmuInvalidate := true.B } }
       is(HostRegs.L1T_SHARED_CTL.U(16.W)) {
         when(c.sharedL1t.B && io.host.wdata(0)) {
@@ -2954,18 +2969,42 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
     }
   }
+  // G3.2/G3.1b banked RF / operand-collector evidence window (0x1da0..0x1dd4).
+  val rfInGlobal = io.host.addr >= HostRegs.RF_BASE.U &&
+    io.host.addr < HostRegs.RF_END.U
+  val rfRdata = WireDefault(0.U(32.W))
+  when(rfInGlobal) {
+    switch(io.host.addr(7, 0)) {
+      is(0xa0.U) { rfRdata := Cat(0.U(23.W), rfCollectorEn,
+        c.operandCollectorEntries.U(4.W), c.rfBanks.U(4.W)) }
+      is(0xa4.U) { rfRdata := Cat(0.U(31.W), rfCollectorEn) }
+      is(0xa8.U) { rfRdata := perfSum(_.io.perf.rfReads) }
+      is(0xac.U) { rfRdata := perfSum(_.io.perf.rfUniformReads) }
+      is(0xb0.U) { rfRdata := perfSum(_.io.perf.rfBankConflicts) }
+      is(0xb4.U) { rfRdata := perfSum(_.io.perf.rfConflictCycles) }
+      is(0xb8.U) { rfRdata := perfSum(_.io.perf.rfCollectCycles) }
+      is(0xbc.U) { rfRdata := perfSum(_.io.perf.rfCollectorEntered) }
+      is(0xc0.U) { rfRdata := perfSum(_.io.perf.rfCollectorIssued) }
+      is(0xc4.U) { rfRdata := perfSum(_.io.perf.rfCollectorBypass) }
+      is(0xc8.U) { rfRdata := perfSum(_.io.perf.rfCollectorStalls) }
+      is(0xcc.U) { rfRdata := perfSum(_.io.perf.rfCollectorDiscards) }
+      is(0xd0.U) { rfRdata := perfSum(_.io.perf.rfBankedWrites) }
+      is(0xd4.U) { rfRdata := cus(0).io.perf.rfLastInfo }
+    }
+  }
   io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
-    Mux(perfInGlobal || perfInCu, perfRdata,
-      Mux(gpuFenceInGlobal, gpuFenceRdata,
-        Mux(sharedL1tInGlobal || sharedL1tPortInGlobal, sharedL1tRdata,
-          Mux(l1InGlobal, l1Rdata,
-            Mux(sectorInGlobal, sectorRdata,
-              Mux(l1iInGlobal, l1iRdata,
-                Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
-                  l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
-                  l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
-                  l2ScrubInGlobal,
-                  l2Rdata, hostRdata))))))))
+    Mux(rfInGlobal, rfRdata,
+      Mux(perfInGlobal || perfInCu, perfRdata,
+        Mux(gpuFenceInGlobal, gpuFenceRdata,
+          Mux(sharedL1tInGlobal || sharedL1tPortInGlobal, sharedL1tRdata,
+            Mux(l1InGlobal, l1Rdata,
+              Mux(sectorInGlobal, sectorRdata,
+                Mux(l1iInGlobal, l1iRdata,
+                  Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
+                    l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
+                    l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
+                    l2ScrubInGlobal,
+                    l2Rdata, hostRdata)))))))))
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
   // diagnostics; the ring path uses the CP status ports below.

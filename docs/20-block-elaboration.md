@@ -73,7 +73,7 @@ modules and the stubs declare exactly the same bundle:
 | `GpuMcuIO(c)` | `GpuMcu`, `GpuMcuBlackBox` | `GpuMcu` | `host` (flipped `HostBus`), `mem`, `iommuMem`, `iommuPtMem`, `cp` (`McuCpCtrl`), `cpStatus` (`McuCpStatus`), `cpOwner`, `irq`, `gpuLaunch`, `gpuStatus`, `dbgTrap` |
 | `CommandProcessorIO(c)` | `CommandProcessor`, `CommandProcessorBlackBox` | `CP` | `rings` (4 × `CpRingConfig`), `ringStatus`, `irq`, `busy`, `activeCtx`, `clockCount`, `scratch`, `mem`, `launch`, `wgDone`, `raster` (`RasterCtl`), `rop` (`RopCtl`), `ropPassed` |
 | `ROPIO(c)` | `ROP`, `ROPBlackBox` | `ROP` | `start`, `cfg` (`RopConfig`), `busy`, `done`, `passed`, `fault`, `mem` |
-| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `sharedMmuReq`/`sharedMmuResp` (only with `sharedMmu`), `sharedTexReq`/`sharedTexResp`/`sharedTexStats` (only with `sharedL1t`), `clockCount`, `coalesceEn`, `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
+| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `sharedMmuReq`/`sharedMmuResp` (only with `sharedMmu`), `sharedTexReq`/`sharedTexResp`/`sharedTexStats` (only with `sharedL1t`), `clockCount`, `coalesceEn`, `rfCollectorEn`/`rfClear` (G3.2/G3.1b opt-in RF control), `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`, including the 12 G3.2/G3.1b RF evidence counters), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
 
 `L2Stats`, `CuPerfCounters` (with its `Vec(c.warpsPerCU, …)`), `CuDebug` and
 `CuMmuConfig` were extracted for the same reason: a nested anonymous bundle in
@@ -191,10 +191,10 @@ Result on the measured revision:
 | Block | Ports | Top instances | Extra ports kept by the standalone block | Monolithic table |
 |---|---|---|---|---|
 | `L2` | 266 | 1 | — | match |
-| `GpuMcu` | 221 | 1 | — | match |
-| `CP` (`CommandProcessor`) | 395 | 1 | — | match |
+| `GpuMcu` | 233 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 416 | 1 | — | match |
 | `ROP` | 108 | 1 | — | match |
-| `CU` (`ComputeUnit`, fast) | 180 | 1 | — | match |
+| `CU` (`ComputeUnit`, fast, G3.2/G3.1b RF fields) | 236 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`, pre-G3.5d) | 169 | 2 | — | pass |
 
 The `ROP` count includes the two G6.5h `RopConfig` inputs
@@ -202,9 +202,10 @@ The `ROP` count includes the two G6.5h `RopConfig` inputs
 input. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
 block's `AuroraMemPort` request/response and the new `SECTOR_*` read-only stats
 outputs: the fresh default-block check on this revision reports
-`[abi] L2: 266 / GpuMcu: 221 / CP: 395 / ROP: 108 / CU: 180 ports, all OK`
+`[abi] L2: 266 / GpuMcu: 233 / CP: 416 / ROP: 108 / CU: 236 ports, all OK`
 (previous pre-G3.5d table was `L2 251 / GpuMcu 215 / CP 384 / ROP 105 / CU
-173`). The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
+173`; the G3.2/G3.1b increment adds two RF control inputs and twelve RF
+perf-counter outputs to `ComputeUnitIO`, hence CU 222 -> 236 on this branch). The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
 `AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`). The standalone blocks keep ports that
 firtool drops from the monolithic instance (unused or optimised away in
 context); the top connects all of them,
@@ -650,7 +651,10 @@ scope (see the MMU limitation below).
   profile (`AURORA_L2_SLICES`/`AURORA_L2_PIPE`/`AURORA_L2_BANKED`/
   `AURORA_L2_QOS` builds need their own RTL/block/object dirs; `build_sim.sh`
   accepts `AURORA_RTL_DIR`/`AURORA_BLOCK_RTL_DIR`/`AURORA_OBJ_DIR`/
-  `AURORA_SIM_NAME`) or pass `--force` when switching switches in place.
+  `AURORA_SIM_NAME`). The G3.2/G3.1b RF profile
+  (`AURORA_RF_BANKS`/`AURORA_OP_COLLECTOR_ENTRIES`) auto-selects its own
+  `build/rtl-rf`, `build/rtl-blocks-rf` and `build/obj_dir_rf/aurora_sim_rf`
+  directories; other profiles should be built in place only with `--force`.
   Elaborating 16 L2 slices multiplies the L2 block generation time (~26 s
   measured) and 2x state macros per slice when banked; Verilator source size
   grows from 245 MB (default 1 slice) to 304 MB (16-slice pipe/banked/QoS) and
@@ -661,8 +665,11 @@ scope (see the MMU limitation below).
   a cluster do not share an LDS, register file, export path or SIMD datapath.
   The wide model has 2 CU instances of the same `CU` module and the ABI check
   requires every instance's port set to match. True per-SIMD32 datapaths,
-  scalar/SGPR split, vector-RF banking, export bus and wave64 remain future A3
-  work.
+  scalar/SGPR split, full 64+/256 KiB physical RF banking, export bus and
+  wave64 remain future A3 work; the bounded opt-in index-banked vector RF /
+  operand collector (`rfBanks`, `operandCollectorEntries`) adds a small amount
+  of CU/RTL state only in the opt-in profile and leaves the default CU
+  elaboration/cycle contracts unchanged.
 * **Shared submodule collision (MMU).** `GpuMcu.sv` contains a
   `DeviceIommu`/`MMU` instance. With `useMmu = true` (the SoC build) each
   `CU.sv` would contain another `MMU` and Verilator rejects the duplicate

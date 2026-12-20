@@ -1376,6 +1376,17 @@ if(AURORA_WIDE_SIM)
 else()
   set(AURORA_WIDE_SIM_BIN "${AURORA_ROOT}/build/obj_dir_wide/aurora_sim")
 endif()
+# G3.2/G3.1b opt-in banked RF / operand-collector sim (separate directory;
+# build with AURORA_RF_BANKS=2 AURORA_OP_COLLECTOR_ENTRIES=2
+# scripts/build_sim.sh). The differential row skips 77 when either model is
+# absent.
+set(AURORA_RF_SIM "" CACHE FILEPATH
+    "Path to the opt-in banked-RF/operand-collector aurora_sim (optional)")
+if(AURORA_RF_SIM)
+  set(AURORA_RF_SIM_BIN "${AURORA_RF_SIM}")
+else()
+  set(AURORA_RF_SIM_BIN "${AURORA_ROOT}/build/obj_dir_rf/aurora_sim_rf")
+endif()
 # G6.6q opt-in shared-L1T texture-cache simulators (separate directories from
 # the default build; the RTL rows skip 77 when absent).
 set(AURORA_SHARED_L1T_SIM "" CACHE FILEPATH
@@ -1581,6 +1592,17 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G3.2/G3.1b opt-in banked RF / operand-collector differential: default
+  # legacy config/counters zero, opt-in conflicts/collection/banked pair
+  # writes and measured cycle improvement, exact outputs vs emulator and the
+  # default model. Skips (77) when either simulator build is absent.
+  add_test(NAME rf_bank_sim_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_rf_sim.py"
+            --sim "${AURORA_SIM_BIN}" --rf-sim "${AURORA_RF_SIM_BIN}"
+            --skip-if-missing)
+  set_tests_properties(rf_bank_sim_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
   # A3 shader-cluster wide model differential: kernel corpus plus
   # multi-workgroup throughput on the fast (1 CU x 2 warps) and wide
   # (2 CUs in one cluster x 4 wave32 streams) models. Skips (77) when either
@@ -1886,6 +1908,10 @@ if(Python3_Interpreter_FOUND)
   # hit-under-miss, write-through, 512-bit line ABI, atomics, flush).
   add_test(NAME l1_rtl
     COMMAND "${AURORA_ROOT}/tests/l1/run.sh")
+  # G3.2/G3.1b standalone banked-RF/operand-collector policy bench.
+  add_test(NAME rf_bank_unit_rtl
+    COMMAND "${AURORA_ROOT}/tests/rf/run.sh")
+  set_tests_properties(rf_bank_unit_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
   # Both L1 bench rows elaborate/build through sbt + Verilator in the
   # shared hw tree; run them serially with respect to other tests.
   set_tests_properties(l1_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)

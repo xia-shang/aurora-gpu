@@ -880,6 +880,23 @@ static constexpr uint16_t REG_COPY_LIST_LAST_TAIL = 0x1e68;
 static constexpr uint16_t REG_COPY_LIST_LAST_STATUS = 0x1e6c;
 static constexpr uint16_t REG_COPY_LIST_LAST_BYTES = 0x1e70;
 static constexpr uint16_t REG_COPY_END = 0x1e74;
+// G3.2/G3.1b opt-in banked RF / operand-collector evidence (0x1da0..0x1dd4).
+static constexpr uint16_t REG_RF_BASE = 0x1da0;
+static constexpr uint16_t REG_RF_CFG = 0x1da0;
+static constexpr uint16_t REG_RF_CTL = 0x1da4;
+static constexpr uint16_t REG_RF_READS = 0x1da8;
+static constexpr uint16_t REG_RF_UNIFORM_READS = 0x1dac;
+static constexpr uint16_t REG_RF_BANK_CONFLICTS = 0x1db0;
+static constexpr uint16_t REG_RF_CONFLICT_CYCLES = 0x1db4;
+static constexpr uint16_t REG_RF_COLLECT_CYCLES = 0x1db8;
+static constexpr uint16_t REG_RF_COLLECTOR_ENTERED = 0x1dbc;
+static constexpr uint16_t REG_RF_COLLECTOR_ISSUED = 0x1dc0;
+static constexpr uint16_t REG_RF_COLLECTOR_BYPASS = 0x1dc4;
+static constexpr uint16_t REG_RF_COLLECTOR_STALLS = 0x1dc8;
+static constexpr uint16_t REG_RF_COLLECTOR_DISCARDS = 0x1dcc;
+static constexpr uint16_t REG_RF_BANKED_WRITES = 0x1dd0;
+static constexpr uint16_t REG_RF_LAST_INFO = 0x1dd4;
+static constexpr uint16_t REG_RF_END = 0x1dd8;
 // A4a/A1e graphics virtual-memory translation evidence window (0x1f00..0x1f37).
 static constexpr uint16_t REG_GFX_VM_BASE = 0x1f00;
 static constexpr uint16_t REG_GFX_VM_REQUESTS = 0x1f00;
@@ -5147,6 +5164,20 @@ static bool capture_perf(const std::string &path, bool print) {
   const uint32_t g_smem_bank_conflicts = host_read(REG_PERF_SMEM_BANK_CONFLICTS);
   const uint32_t g_gpu_fence_ops = host_read(REG_PERF_GPU_FENCE_OPS);
   const uint32_t g_gpu_fence_wait = host_read(REG_PERF_GPU_FENCE_WAIT_CYCLES);
+  const uint32_t g_rf_cfg = host_read(REG_RF_CFG);
+  const uint32_t g_rf_ctl = host_read(REG_RF_CTL);
+  const uint32_t g_rf_reads = host_read(REG_RF_READS);
+  const uint32_t g_rf_uniform = host_read(REG_RF_UNIFORM_READS);
+  const uint32_t g_rf_conflicts = host_read(REG_RF_BANK_CONFLICTS);
+  const uint32_t g_rf_conflict_cycles = host_read(REG_RF_CONFLICT_CYCLES);
+  const uint32_t g_rf_collect_cycles = host_read(REG_RF_COLLECT_CYCLES);
+  const uint32_t g_rf_entered = host_read(REG_RF_COLLECTOR_ENTERED);
+  const uint32_t g_rf_issued = host_read(REG_RF_COLLECTOR_ISSUED);
+  const uint32_t g_rf_bypass = host_read(REG_RF_COLLECTOR_BYPASS);
+  const uint32_t g_rf_stalls = host_read(REG_RF_COLLECTOR_STALLS);
+  const uint32_t g_rf_discards = host_read(REG_RF_COLLECTOR_DISCARDS);
+  const uint32_t g_rf_banked_writes = host_read(REG_RF_BANKED_WRITES);
+  const uint32_t g_rf_last_info = host_read(REG_RF_LAST_INFO);
 
   std::vector<PerfCu> cus(num_cu);
   std::vector<PerfWg> wgs;
@@ -5457,6 +5488,22 @@ static bool capture_perf(const std::string &path, bool print) {
     o << "\n";
   }
   o << "  ],\n";
+  o << "  \"register_file\": {\n";
+  o << "    \"cfg\": " << g_rf_cfg << ",\n";
+  o << "    \"ctl\": " << g_rf_ctl << ",\n";
+  o << "    \"reads\": " << g_rf_reads << ",\n";
+  o << "    \"uniform_reads\": " << g_rf_uniform << ",\n";
+  o << "    \"bank_conflicts\": " << g_rf_conflicts << ",\n";
+  o << "    \"conflict_cycles\": " << g_rf_conflict_cycles << ",\n";
+  o << "    \"collect_cycles\": " << g_rf_collect_cycles << ",\n";
+  o << "    \"collector_entered\": " << g_rf_entered << ",\n";
+  o << "    \"collector_issued\": " << g_rf_issued << ",\n";
+  o << "    \"collector_bypass\": " << g_rf_bypass << ",\n";
+  o << "    \"collector_stalls\": " << g_rf_stalls << ",\n";
+  o << "    \"collector_discards\": " << g_rf_discards << ",\n";
+  o << "    \"banked_writes\": " << g_rf_banked_writes << ",\n";
+  o << "    \"last_info\": " << g_rf_last_info << "\n";
+  o << "  },\n";
   o << "  \"workgroups\": [\n";
   for (size_t i = 0; i < wgs.size(); i++) {
     PerfWg &w = wgs[i];

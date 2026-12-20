@@ -143,7 +143,7 @@ names the shortcut, the production technique, and the tradeoff.
 | gem5 | Functional interpreter + analytical timing, atomic DMA, fixed adders | Functional → timing → cycle-level calibrated model; timing DMA, MSHRs/queues, cache models, DRAM model; stats and calibration against RTL | The current model can validate semantics, not performance. A calibrated model needs a microbenchmark suite, RTL traces and a maintained error budget |
 | RTL verification | Verilator system tests, a few module benches, Python models | UVM/constrained-random for blocks, formal for MMU/coherence/arbiters, random ISA differential RTL-vs-emulator, functional coverage, assertion-based verification | System tests alone cannot find corner-case bugs in caches/coherence/preemption. UVM/formal is a large but unavoidable investment |
 | Performance | Functional counters and an analyzer | PMU-style counters (issue, stalls, occupancy, sectors, DRAM bytes, queue depth), reproducible workloads, roofline-style analysis with stated assumptions | Counters without workloads are decoration. Never publish a FLOPS/bandwidth number without the workload, configuration and measurement method |
-| Vulkan | Compute + headless graphics subset; 148 CTest entries (87 skip without `aurora_sim`/special L2 build/`DEQP_VK_BIN`); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
+| Vulkan | Compute + headless graphics subset; 163 CTest entries (96 skip without `aurora_sim`/special L2 build/`DEQP_VK_BIN`); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
 | Driver/OS | User-space `libaurora` with mock/simulator backend; no ioctl | User-space driver + kernel shim for contexts/VM/queues/fences; SoC/UMA memory management; no PCIe/DRM for the SoC target | Without a kernel interface there are no real contexts, no isolation, and no multi-process |
 
 ## 3. Technique selection
@@ -780,10 +780,13 @@ warps can have an access outstanding and only the owning warps are blocked;
 the shared-memory array is physically banked (32 banks x 4 B) and reports
 warp-level bank conflicts.  G3.3's first increment adds warp divergence and
 reconvergence in RTL: a per-warp mask stack of depth 8, `BSSY`/`BSYNC`/
-`PBREAK`, and a bounded per-region continuation list. 32 GPRs/lane, the single
-issue port, the operand collector, MSHRs and the four-scheduler SM shell are
-still target. The functional PMU counters gained scoreboard/scheduler and
-bank-conflict fields.
+`PBREAK`, and a bounded per-region continuation list. **G3.2/G3.1b** adds an
+opt-in bounded banked vector RF/operand collector (2/4/8 index banks, 1/2/4
+buffered collector entries, banked 64-bit pair writeback) with the default
+1 bank/0 entries unchanged; 32 GPRs/lane logical storage, the single issue
+port, 64+ GPR/256 KiB physical RF, scalar/SGPR split, MSHRs and the
+four-scheduler SM shell are still target. The functional PMU counters gained
+scoreboard/scheduler, shared-bank and `RF_*` register-file/collector fields.
 **Verification:** V0/V1/V2 + V3 L1 (calibration v2 on the current RTL + held-out v2: 4 PASS / 1 WARN / 0 FAIL; V3 open on structural gaps).
 **Depends on:** G1; may
 overlap G2.
@@ -791,7 +794,7 @@ overlap G2.
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
 | G3.1 | SM shell: four sub-partition schedulers, GTO/loose-RR with age tracking, 16–32 resident warps, per-warp scoreboard and operand collector (D2). | RTL + scheduler/scoreboard unit TBs. | A warp stalls only on real dependencies; issue eligibility is checked by directed tests. |
-| G3.2 | Register file: 64+ registers/thread, banked 256 KiB/SM class RF, separate uniform file, wide operand reads (D3). | RF RTL + bank-conflict TB + synthesis/timing trial. | Directed bank patterns meet the read-port budget; the area/timing trial is recorded. |
+| G3.2 | Register file: 64+ registers/thread, banked 256 KiB/SM class RF, separate uniform file, wide operand reads (D3). **Partial:** opt-in index-banked vector RF + bounded operand collector + banked 64-bit pair writeback, `RF_*` evidence, standalone bench + full-RTL differential landed; default 1 bank/0 entries unchanged. | RF RTL + bank-conflict TB + synthesis/timing trial. | Directed bank patterns meet the read-port budget; the area/timing trial is recorded. |
 | G3.3 | Divergence in RTL: mask stack, `BSSY`/`BSYNC`/`PBREAK`, reconvergence tokens, subgroup ops. | Core changes + divergence TBs. | Divergent kernels execute and reconverge; the forward-progress rule is tested. |
 | G3.4 | LSU/coalescer v2: sector masks, same-word store merge, 1/2/4/8/16-byte lanes, multiple outstanding requests, per-sector MSHRs. | LSU RTL + random address-pattern differential. | Coalesced and serialised paths match the emulator; outstanding-request counters move as modelled. |
 | G3.5 | L1 v2: 32–64 KiB, 128 B lines/32 B sectors, set-associative, MSHRs, hit-under-miss, L1I MSHRs (D5). **First increments:** 32 KiB 2-way L1D (four MSHRs, 64 B lines/two 32 B sectors) and 32 KiB 2-way L1I (four MSHRs, 64 B lines). | Cache RTL + TB + formal/random checks. | Hit/miss/evict/replay behaviours pass; no starvation under a miss burst. |
@@ -811,8 +814,9 @@ overlap G2.
   warp is scoreboard-blocked. Since G3.4 two warps can be waiting on their own
   memory instruction at once (two LSU slots). Directed Chisel benches and a
   two-warp RTL kernel (`g3_warp_dual.s`, block 64) check the counters and the
-  result. **Not done:** four sub-partition schedulers, operand collector, 16-32
-  resident warps, per-warp out-of-order execution. `warpsPerCU=4` elaborates
+  result. **Not done:** four sub-partition schedulers, 16-32 resident warps,
+  per-warp out-of-order execution; the operand collector landed as the bounded
+  opt-in G3.2/G3.1b increment below. `warpsPerCU=4` elaborates
   (scheduler and scoreboard unit benches run at 4 warps; a 1-CU x 4-warp
   `AuroraTop` elaboration was run, but the simulation regression stays at 2
   warps); the checked-in Verilator model remains 2 warps. Because translation
@@ -857,6 +861,28 @@ overlap G2.
   independent scheduling (spec-only), unstructured/irreducible CFG (the G2.4
   front-end still rejects it), and clustered/partitioned/64-bit-extended
   subgroup forms (rejected loudly). `warpsPerCU=4` is unchanged.
+* **G3.2/G3.1b partial (bounded opt-in banked RF + operand collector).**
+  `AuroraConfig.rfBanks` (default 1; 2/4/8 opt-in) maps vector GPR index
+  `addr % rfBanks` to banks with one 32-lane role per bank per cycle; uniform
+  and R0 reads use the separate path. `operandCollectorEntries` (default 0;
+  1/2/4 opt-in) prefetches a ready non-executing warp's instruction during
+  another warp's execute cycle, captures its operand roles one-per-bank per
+  cycle and replays same-bank roles on later cycles; ready entries issue
+  directly to `sExec`, stale/mismatched entries are discarded by PC, and the
+  prefetch candidate excludes the executing warp and scoreboard-blocked warps
+  so PC/predicate/active/mask/register state is stable. With `rfBanks>1`,
+  64-bit pair results (including iterative `WIDE64`) commit even/odd words in
+  one cycle instead of `sAluHi`. Runtime `RF_CTL.bit0=0` restores the legacy
+  fetch path; `RF_CFG`/`RF_CTL` and counters/evidence live at `0x1da0..0x1dd4`
+  (`RF_*`) and in perf JSON `register_file`. Evidence: standalone
+  `RfCollectorUnit` Verilator bench (`tests/rf/run.sh`), full-RTL differential
+  (`tests/run_rf_sim.py`) with exact emulator/default outputs, bank-conflict
+  and collection counters, measured opt-in cycle improvement, and negative
+  configuration rejection in `RfSpec`; default build remains 1 bank/0 entries
+  with all default contracts unchanged. **Not done:** 64+ GPRs/thread, 256
+  KiB/SM physical RF, independent scalar/SGPR datapath, 4 sub-partition
+  schedulers, area/timing trial, per-warp OoO, collector with `useMmu`, and
+  full physical multi-port banking; the G3 gate remains partial.
 * **G3.4 partial (multiple outstanding requests, first increment).**
   `SIMTCore` now elaborates `AuroraConfig.lsuSlots` (default 2) independent
   memory-instruction slots. Each slot owns one warp access from decode to
@@ -1029,8 +1055,9 @@ overlap G2.
 * **G3.7 partial.** New MMIO/`aurora-prof` metrics: scoreboard pending cycles,
   scheduler eligible warp-cycles/grants, and shared bank conflicts/accesses/
   cycles. The metrics are documented in [perf](perf.md); no calibrated model.
-* **Still missing for the G3 exit gate:** G3.2 (64+ GPRs, 256 KiB/SM banked
-  RF, uniform file, wide operand reads), G3.3 remainder (v2 subgroup ops in
+* **Still missing for the G3 exit gate:** G3.2 remainder (64+ GPRs, 256 KiB/SM
+  physical banked RF, independent scalar/SGPR datapath, wide operand reads
+  beyond the bounded opt-in collector; see the partial bullet above), G3.3 remainder (v2 subgroup ops in
   RTL; per-thread PCs are explicitly deferred), G3.4 (multiple outstanding
   requests across warps is done; sector masks, same-word store merge,
   1/2/8/16-byte lanes, per-sector MSHRs and true L1D/L2 request concurrency

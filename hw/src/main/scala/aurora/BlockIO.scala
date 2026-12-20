@@ -349,6 +349,19 @@ class CuPerfCounters(c: AuroraConfig) extends Bundle {
   val smemBankAccesses = UInt(32.W)
   val smemBankCycles = UInt(32.W)
   val smemWarpAccesses = UInt(32.W)
+  // G3.2/G3.1b opt-in banked RF / operand-collector evidence.
+  val rfReads = UInt(32.W)
+  val rfUniformReads = UInt(32.W)
+  val rfBankConflicts = UInt(32.W)
+  val rfConflictCycles = UInt(32.W)
+  val rfCollectCycles = UInt(32.W)
+  val rfCollectorEntered = UInt(32.W)
+  val rfCollectorIssued = UInt(32.W)
+  val rfCollectorBypass = UInt(32.W)
+  val rfCollectorStalls = UInt(32.W)
+  val rfCollectorDiscards = UInt(32.W)
+  val rfBankedWrites = UInt(32.W)
+  val rfLastInfo = UInt(32.W)
   val warpIssued = Vec(c.warpsPerCU, UInt(32.W))
   val wgDone = UInt(32.W)
   val traceCount = UInt(16.W)
@@ -516,6 +529,9 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   val clockCount = Input(UInt(64.W))
   /** Lane-coalescer enable, broadcast from the host CSR file. */
   val coalesceEn = Input(Bool())
+  /** G3.2/G3.1b opt-in RF collector runtime enable and clear pulse. */
+  val rfCollectorEn = Input(Bool())
+  val rfClear = Input(Bool())
   /** One-cycle perf-counter clear pulse (host `PERF_CTL`). */
   val perfClear = Input(Bool())
   /** One-cycle texture-cache invalidate pulse (host `TMU_CTL`). */

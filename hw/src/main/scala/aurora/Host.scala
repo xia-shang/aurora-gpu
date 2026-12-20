@@ -624,6 +624,32 @@ object HostRegs {
   val SECTOR_L2_MASK_MERGES = 0x1d7c // RO L2 MSHR merges that widened the mask
   val SECTOR_END = 0x1d80
 
+  // G3.2/G3.1b opt-in banked vector RF / operand-collector evidence and
+  // control window (0x1da0..0x1dd4), in the free tail between the sector-fill
+  // window and the COPY/FILL window. `RF_CFG` reports configured banks /
+  // collector entries and the runtime enable, `RF_CTL.bit0` is the runtime
+  // collector enable (reset 1 when collector entries are configured, 0 on the
+  // default build) and bit1 is W1P clear evidence. Counters are zero on the
+  // default unbanked configuration. See docs/perf.md §3.18.
+  val RF_BASE = 0x1da0
+  val RF_CFG = 0x1da0              // RO [3:0] banks, [7:4] collector entries,
+                                   //    bit8 collector enabled
+  val RF_CTL = 0x1da4              // RW bit0 collector enable, bit1 W1P clear
+  val RF_READS = 0x1da8            // RO vector bank role reads collected
+  val RF_UNIFORM_READS = 0x1dac    // RO uniform-file/R0 role reads collected
+  val RF_BANK_CONFLICTS = 0x1db0   // RO extra same-bank role reads awaiting replay
+  val RF_CONFLICT_CYCLES = 0x1db4  // RO collector cycles with a bank conflict
+  val RF_COLLECT_CYCLES = 0x1db8   // RO total collector read-schedule cycles
+  val RF_COLLECTOR_ENTERED = 0x1dbc // RO instructions captured into collector
+  val RF_COLLECTOR_ISSUED = 0x1dc0 // RO instructions issued from collector
+  val RF_COLLECTOR_BYPASS = 0x1dc4 // RO instructions fetched on legacy path
+  val RF_COLLECTOR_STALLS = 0x1dc8 // RO ready-warp cycles waiting for collector
+  val RF_COLLECTOR_DISCARDS = 0x1dcc // RO stale collector entries discarded
+  val RF_BANKED_WRITES = 0x1dd0    // RO 64-bit pairs committed in one cycle
+  val RF_LAST_INFO = 0x1dd4        // RO [8:0] last needed mask, [12:9] cycles,
+                                   //    [20:13] conflicts, [24:21] warp, bit25 valid
+  val RF_END = 0x1dd8
+
   // A5b/A5c bounded COPY/FILL engine evidence window (0x1e00..0x1e73), in the
   // free tail after the extended L2 slice/QoS windows and before the
   // assembler window at 0x2000. Counters are free-running since block reset;

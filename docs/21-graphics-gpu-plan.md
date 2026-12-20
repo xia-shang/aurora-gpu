@@ -20,12 +20,13 @@ atomics, G4.2f L2 ECC scrub-on-read + bounded cache-policy hints, A5c
 COPY/FILL byte-granular memmove/scatter-gather/firmware producer, G2.9b
 all-selector 64-bit global/shared atomics, G6.6p 3D/volume/shadow-compare
 anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives,
-A4a/A1e graphics MMU translation and the bounded Vulkan 1.3 `copy_commands2`
-copy/blit/resolve increment. Combined evidence is in
-[`06-verification.md`](06-verification.md) §9: 148 CTest entries / 87 `SKIP_RETURN_CODE`
+A4a/A1e graphics MMU translation, the bounded G3.2/G3.1b opt-in banked
+vector-RF/operand-collector increment and the bounded Vulkan 1.3
+`copy_commands2` copy/blit/resolve increment. Combined evidence is in
+[`06-verification.md`](06-verification.md) §9: 163 CTest entries / 96 `SKIP_RETURN_CODE`
 rows without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'`
 configured 59 rows (focused affected rows 23/23 passed in 3.96 s; the two
-existing skips are `shared_mmu_unit` and `cts_deqp_api`), Python 583 tests / 5
+existing skips are `shared_mmu_unit` and `cts_deqp_api`), Python 614 tests / 5
 skipped; default contracts re-checked unchanged (vecadd 1,018 / saxpy 6,138 /
 shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
 `max_pending=2`; L1D 410; L1I 306; L2 1,064).
@@ -76,11 +77,13 @@ Merged on master:
   MSHRs; L2 1/2/4/8/16 hashed slices, banked storage, pipelined fabric, QoS,
   ECC scrub-on-read + bounded global cache-policy hints; opt-in G3.5d
   sector-fill MSHRs for L1D/L2; UMA/DRAM SoC path;
-  opt-in 2-CU wide cluster and queued gem5 timing v3 (calibration predates
-  newest features).
+  opt-in 2-CU wide cluster, bounded opt-in banked vector-RF/operand-collector
+  (`AURORA_RF_BANKS=2|4|8`, `AURORA_OP_COLLECTOR_ENTRIES=1|2|4`) and queued
+  gem5 timing v3 (calibration predates newest features).
 
-Still open: real CTS/dEQP subset, true per-SIMD32 datapaths/scalar SGPR/RF
-banking/export/wave64, 4 TMUs/SM and a shared L0/instruction cache, true
+Still open: real CTS/dEQP subset, true per-SIMD32 datapaths, full
+scalar/SGPR split, 64+/256 KiB-class physical RF banking beyond the bounded
+index-banked vector-RF/collector increment, export bus and wave64, 4 TMUs/SM and a shared L0/instruction cache, true
 graphics/compute overlap on separate physical pipelines, async multi-queue
 DMA/copy and scanout translation, mid-DRAW/graphics state save/restore and a
 general multi-workgroup checkpoint scheduler beyond the opt-in single-CU A2f
@@ -185,7 +188,8 @@ owning workstream lands.
 
 ### P1 — Memory and SM foundations (critical path)
 
-- W1: RF/4-scheduler/collector, LSU v2/MSHR, L1 v2.
+- W1: RF/4-scheduler/collector (bounded opt-in banked vector RF/collector
+  landed; 4-scheduler shell and 64+ regs remain), LSU v2/MSHR, L1 v2.
 - W2: L2 compression/slices/controller (32 B sectors + SECDED ECC + G4.2f
   scrub-on-read and bounded cache-policy hints landed); shared MMU/PASID; UMA.
 - Gate: compute/graphics regression on RTL, litmus on gem5+RTL, timing model
@@ -291,7 +295,8 @@ Safe parallel bundles:
   staging (`geometry_staging_host`/`geometry_staging_rtl`, contract in
   [`geometry-staging.md`](geometry-staging.md); no hardware GS/TS, features
   stay false); G6.8 Vulkan graphics subset.
-- G3.2 4-scheduler/RF/collector; G3.4/G3.5 LSU/L1 v2.
+- G3.2 4-scheduler/RF/collector (bounded opt-in banked RF/collector landed;
+  4-scheduler/64+ GPR/scalar-SGPR split/open); G3.4/G3.5 LSU/L1 v2.
 - G4.2b L2 ECC/sectors/controller; G4.3 coherence; G4.4c shared MMU/PASID;
   G4.6 UMA.
 - G7.2/G7.3 contexts/preemption; G7.5 driver ABI (running).

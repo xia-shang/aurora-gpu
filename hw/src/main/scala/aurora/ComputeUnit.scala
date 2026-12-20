@@ -30,6 +30,8 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   core.io.launch <> io.launch
   core.io.clockCount := io.clockCount
   core.io.coalesceEn := io.coalesceEn
+  core.io.rfCollectorEn := io.rfCollectorEn
+  core.io.rfClear := io.rfClear
   core.io.perfClear := io.perfClear
   core.io.perfPcIndex := io.perfPcIndex
   core.io.gpuFenceAck := io.gpuFenceAck
@@ -188,6 +190,18 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.perf.smemBankAccesses := core.io.perf.smemBankAccesses
   io.perf.smemBankCycles := core.io.perf.smemBankCycles
   io.perf.smemWarpAccesses := core.io.perf.smemWarpAccesses
+  io.perf.rfReads := core.io.perf.rfReads
+  io.perf.rfUniformReads := core.io.perf.rfUniformReads
+  io.perf.rfBankConflicts := core.io.perf.rfBankConflicts
+  io.perf.rfConflictCycles := core.io.perf.rfConflictCycles
+  io.perf.rfCollectCycles := core.io.perf.rfCollectCycles
+  io.perf.rfCollectorEntered := core.io.perf.rfCollectorEntered
+  io.perf.rfCollectorIssued := core.io.perf.rfCollectorIssued
+  io.perf.rfCollectorBypass := core.io.perf.rfCollectorBypass
+  io.perf.rfCollectorStalls := core.io.perf.rfCollectorStalls
+  io.perf.rfCollectorDiscards := core.io.perf.rfCollectorDiscards
+  io.perf.rfBankedWrites := core.io.perf.rfBankedWrites
+  io.perf.rfLastInfo := core.io.perf.rfLastInfo
   io.perf.warpIssued := core.io.perf.warpIssued
   io.perf.wgDone := wgDoneCnt
   io.perf.traceCount := traceCount.pad(16)

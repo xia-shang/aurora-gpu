@@ -140,6 +140,21 @@ case class AuroraConfig(
       * pre-G3 issue order exactly. GTO keeps a per-warp age counter and grants
       * the ready warp with the oldest last-issue stamp (ties: lowest index). */
     gto: Boolean = false,
+    /** G3.2/G3.1b opt-in banked vector register file and operand collector.
+      * `rfBanks=1` and `operandCollectorEntries=0` are the reset default and
+      * preserve the original monolithic operand-read path and every checked-in
+      * cycle contract. With `rfBanks` in {2,4,8}, vector GPR address `addr`
+      * maps to bank `addr % rfBanks`; each bank supplies one register role per
+      * cycle. The optional collector buffer prefetches a ready warp's next
+      * instruction during another warp's execute cycle and serialises its
+      * operand roles one-per-bank into captured operands, so same-bank roles
+      * are buffered/replayed instead of stalling execute. 64-bit pair
+      * writeback uses the even/odd bank write ports to commit both words in
+      * one cycle. `operandCollectorEntries` is 0 (off), 1, 2 or 4; enabling it
+      * requires `rfBanks > 1` and is unsupported with `useMmu` (MMU fetch
+      * translation keeps the legacy single-issue fetch state machine). */
+    rfBanks: Int = 1,
+    operandCollectorEntries: Int = 0,
     /** G3.4: independent memory-instruction slots in the LSU. Each slot owns
       * one warp memory instruction (owner warp, lane walk and captured
       * operands) and the LSU keeps a small in-order request queue per port, so
@@ -208,6 +223,15 @@ case class AuroraConfig(
     "l2PipeDepth must be 2 or 4")
   require(!l2Banked || l2Pipe, "l2Banked requires l2Pipe=true")
   require(!l2Qos || l2Pipe, "l2Qos requires l2Pipe=true")
+  require(rfBanks == 1 || rfBanks == 2 || rfBanks == 4 || rfBanks == 8,
+    "rfBanks must be 1, 2, 4 or 8")
+  require(operandCollectorEntries == 0 || operandCollectorEntries == 1 ||
+    operandCollectorEntries == 2 || operandCollectorEntries == 4,
+    "operandCollectorEntries must be 0, 1, 2 or 4")
+  require(operandCollectorEntries == 0 || rfBanks > 1,
+    "operandCollectorEntries requires rfBanks > 1")
+  require(operandCollectorEntries == 0 || !useMmu,
+    "operandCollectorEntries does not support useMmu")
   /** Number of shader clusters (`numCU / clusterCUs`). */
   def numClusters: Int = numCU / clusterCUs
   /** Shader-cluster id of a CU index. */

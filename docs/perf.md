@@ -74,8 +74,9 @@ All performance counters live in the `0x0200..0x12ff`, `0x1300..0x1348`,
 `0x14e0..0x14f4`, `0x1520..0x1558`, `0x1560..0x1598` (L1D v2),
 `0x15b0..0x15e8` (L1I v2), `0x15ec..0x15fc` (multi-level Hi-Z evidence),
 `0x16c0..0x16dc` (A3b L2 pipe), `0x1b00..0x1cff` (extended 16-slice L2
-counters), `0x1d00..0x1d27` (A3b scheduler/bank counters) and
-`0x1d40..0x1d7c` (G3.5d sector-fill evidence) MMIO windows,
+counters), `0x1d00..0x1d27` (A3b scheduler/bank counters),
+`0x1d40..0x1d7c` (G3.5d sector-fill evidence) and `0x1da0..0x1dd4`
+(G3.2/G3.1b banked-RF/operand-collector evidence) MMIO windows,
 are cleared by `PERF_CTL.clear`, and
 are free-running between clears. A script that runs several kernels can
 therefore be sampled once at the end (all counters aggregate) while the trace
@@ -186,6 +187,7 @@ encodings still fault but are counted as executed.
 | CP-VM counters (`CP_VM_*`, `0x1600..0x1630`) | CP-side page-table translation evidence: requests, TLB hits/misses, walks, walk lines, faults, shootdowns and last-fault code/address. Not part of the `PERF_CTL` clear set; see §3.7. |
 | Shared-MMU counters (`SH_MMU_*`, `0x1880..0x18e7`) | Opt-in shared GPU MMU/TLB hierarchy evidence: cross-engine requests, TLB hits/misses, walks, PWC hits, walk lines, faults by CP/CU-data/CU-fetch, shootdowns/flush-all/asid/vmid, invalidated entries, drain cycles/max and last-fault engine/context/ASID/VMID/VA/access. Not cleared by `PERF_CTL.clear`; see §3.7b. |
 | `l1tex__data_bank_conflicts_pipe_lsu` | Extra shared-memory bank cycles from the warp-level bank probe (G3.6): `sum(bank_cycles - 1)` over shared instructions. |
+| `RF_*` (`0x1da0..0x1dd4`) | G3.2/G3.1b opt-in banked vector-RF/operand-collector evidence: vector role reads, uniform/R0 reads, same-bank conflict roles/cycles, collection cycles, entries entered/issued/bypass/stalls/discards, single-cycle banked pair writes and last-entry packed evidence. Zero on the default unbanked build; see §3.19. |
 | `lts__t_requests` | Requests accepted by the shared L2 from the device masters. With `--l2 0` this degenerates to the external port count (pre-G4 semantics). |
 | `lts__t_hit_count` / `_miss_count` | L2 read hits / read misses. A miss is a line fill; a dirty-victim writeback may add an external write. |
 | `lts__t_writebacks` | Dirty lines written back on eviction, before a dirty-line atomic, or by a boundary flush. |
@@ -1256,6 +1258,51 @@ per-requester block `0x1f40..0x1f7f` holds four words (`reqs`, `hits`,
 read zero. `PERF_CTL.clear` clears the counters (geometry constants remain).
 The per-CU `PERF_CU_TMU_*` rows still report that CU port's request/hit/miss
 counts in shared mode.
+
+### 3.19 G3.2/G3.1b banked register file / operand collector window (`0x1da0..0x1dd4`)
+
+These registers live in the free gap between `SECTOR_END` (`0x1d80`) and
+`COPY_BASE` (`0x1e00`), disjoint from every other window (checked by
+`tests/test_host_regs.py`). On the default build (`rfBanks=1`,
+`operandCollectorEntries=0`) `RF_CFG` reads `0x1`, `RF_CTL` reads `0`, and all
+counter/evidence registers read zero. The opt-in build is selected with
+`AURORA_RF_BANKS=2|4|8` and/or `AURORA_OP_COLLECTOR_ENTRIES=1|2|4`; collector
+entries require `rfBanks > 1` and are rejected with `useMmu=true` at
+elaboration. Counters are cleared by `PERF_CTL.clear` or a W1P write to
+`RF_CTL.bit1`.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1da0` | `RF_CFG` | RO | `[3:0]` configured banks (1/2/4/8), `[7:4]` collector entries (0/1/2/4), bit8 runtime collector enabled |
+| `0x1da4` | `RF_CTL` | RW/W1P | bit0 runtime collector enable (reset 1 when entries configured, else 0); bit1 W1P clear evidence |
+| `0x1da8` | `RF_READS` | RO | vector-bank role reads collected (all CUs) |
+| `0x1dac` | `RF_UNIFORM_READS` | RO | uniform-file and R0 constant role reads (separate from vector banks) |
+| `0x1db0` | `RF_BANK_CONFLICTS` | RO | extra same-bank vector role reads that waited for a later collection cycle |
+| `0x1db4` | `RF_CONFLICT_CYCLES` | RO | collection cycles with at least one same-bank losing role |
+| `0x1db8` | `RF_COLLECT_CYCLES` | RO | total collector read-schedule cycles (first response batch + replay cycles) |
+| `0x1dbc` | `RF_COLLECTOR_ENTERED` | RO | instructions captured into a collector entry |
+| `0x1dc0` | `RF_COLLECTOR_ISSUED` | RO | instructions issued from a ready collector entry into `sExec` |
+| `0x1dc4` | `RF_COLLECTOR_BYPASS` | RO | opt-in model instructions fetched through the legacy `sIdle->sFetch->sExec` path (collector disabled or no ready entry) |
+| `0x1dc8` | `RF_COLLECTOR_STALLS` | RO | cycles a ready warp waited in `sIdle` for its prefetch response/collection |
+| `0x1dcc` | `RF_COLLECTOR_DISCARDS` | RO | stale collector entries dropped when their warp PC changed |
+| `0x1dd0` | `RF_BANKED_WRITES` | RO | 64-bit pair results committed through even/odd bank write ports in one cycle |
+| `0x1dd4` | `RF_LAST_INFO` | RO | last completed collection: `[8:0]` needed-role mask, `[12:9]` cycles (saturating), `[20:13]` conflicts, `[24:21]` warp, bit25 valid |
+
+The opt-in profile adds a 41-bit `AuroraConfig` spread
+(`rfBanks`, `operandCollectorEntries`) and elaborates `RfBankReadScheduler`
+(shared with the standalone `RfCollectorUnit` bench) plus bounded collector
+entries in `SIMTCore`: each role is one register read across all 32 lanes;
+vector roles map to `addr % rfBanks`, one role per bank per cycle, uniform/R0
+roles use the separate read path and complete immediately. A prefetched entry
+for a ready non-executing warp has stable PC/predicate/active/mask/register
+state until consumed (the scoreboard excludes memory-pending warps), and 64-bit
+pair writeback uses the even/odd bank write ports in one cycle instead of
+`sAluHi`. The same evidence is emitted in the perf JSON as
+`register_file.{cfg,ctl,reads,uniform_reads,bank_conflicts,conflict_cycles,
+collect_cycles,collector_entered,collector_issued,collector_bypass,
+collector_stalls,collector_discards,banked_writes,last_info}`. With
+`RF_CTL.bit0=0` the core uses the legacy fetch state machine while banked pair
+writes remain active.
 
 ## 4. Commands
 
