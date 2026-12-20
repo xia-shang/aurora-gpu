@@ -19,6 +19,7 @@
 #include "aurora/backend.hpp"
 #include "aurora/compiler.hpp"
 #include "aurora/compiler_llvm.hpp"
+#include "int64_reference.hpp"
 
 namespace {
 
@@ -54,6 +55,486 @@ bool read_file(const char* path, std::vector<uint8_t>* out) {
 template <typename T>
 void put(std::vector<uint8_t>* bank, uint32_t offset, const T& value) {
     std::memcpy(bank->data() + offset, &value, sizeof value);
+}
+
+void run_i64_breadth_rtl(aurora::AuroraBackend* backend,
+                         const aurora::CompileOptions& opts,
+                         std::string* err) {
+#ifdef AURORA_SPV_DIR
+    const std::string dir = std::string(AURORA_SPV_DIR) + "/";
+#else
+    const std::string dir;
+#endif
+    auto read_spv = [&](const char* name, std::vector<uint8_t>* out) {
+        return read_file((dir + name).c_str(), out);
+    };
+
+    // ---- compute: scalar ops, conversions, 64-bit vector and push constants
+    {
+        std::vector<uint8_t> spv;
+        CHECK(read_spv("int64_ops.spv", &spv));
+        aurora::CompileResult cr =
+            aurora::compile_spirv(spv.data(), spv.size(), opts);
+        CHECK(cr.ok);
+        if (!cr.ok) {
+            std::fprintf(stderr, "test_sim_backend: int64_ops: %s\n",
+                         cr.error.c_str());
+        } else {
+            CHECK(cr.bindings.size() == 1);
+            CHECK(cr.local_size[0] == 32);
+            if (cr.bindings.size() == 1) {
+                aurora::Memory mem;
+                const uint64_t buf = mem.allocate(8192, 16, err);
+                CHECK(buf != 0);
+                if (buf) {
+                    aurora::Kernel k;
+                    k.name = "int64_ops";
+                    k.code = cr.code;
+                    k.entry_pc = cr.entry_pc[0];
+                    k.smem_bytes = cr.smem_bytes;
+                    k.num_gprs = cr.num_gprs;
+                    k.launch.grid[0] = 1;
+                    k.launch.grid[1] = 1;
+                    k.launch.grid[2] = 1;
+                    k.launch.block[0] = cr.local_size[0];
+                    k.launch.block[1] = 1;
+                    k.launch.block[2] = 1;
+                    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                    put(&k.constants, aurora::abi::HEADER_GRID, 1u);
+                    put(&k.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                    put(&k.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                    put(&k.constants, aurora::abi::HEADER_BLOCK, 32u);
+                    put(&k.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                    put(&k.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                    put(&k.constants, aurora::abi::HEADER_SMEM, 0u);
+                    const uint32_t boff = cr.bindings[0].const_bank_offset;
+                    const uint64_t range = 8192;
+                    put(&k.constants, boff, buf);
+                    put(&k.constants, boff + 8, range);
+                    auto run_batch = [&](const uint64_t in[64], uint64_t seed,
+                                         const char* label) {
+                        std::vector<uint8_t> data(8192, 0);
+                        for (size_t i = 0; i < 64; ++i)
+                            std::memcpy(data.data() + 8 * i, &in[i], 8);
+                        CHECK(mem.write(buf, data.data(), data.size(), err));
+                        put(&k.constants, aurora::abi::PUSH_CONSTANT, seed);
+                        const aurora::DispatchResult r =
+                            backend->dispatch(k, mem);
+                        CHECK(r.ok);
+                        if (!r.ok) {
+                            std::fprintf(stderr,
+                                         "test_sim_backend: int64_ops %s: %s\n",
+                                         label, r.fault.message.c_str());
+                            return uint32_t{1};
+                        }
+                        std::vector<uint8_t> out(8192, 0);
+                        CHECK(mem.read(buf, out.data(), out.size(), err));
+                        uint32_t bad = 0;
+                        for (uint32_t lane = 0; lane < 32; ++lane) {
+                            uint64_t want[20] = {};
+                            aurora_i64_test::compute_ops_expected(
+                                in[2u * lane], in[2u * lane + 1u], seed,
+                                want);
+                            for (uint32_t j = 0; j < 20; ++j) {
+                                const size_t off =
+                                    8u * (64u + 20u * lane + j);
+                                uint64_t got = 0;
+                                std::memcpy(&got, out.data() + off, 8);
+                                if (got != want[j]) {
+                                    if (bad < 4)
+                                        std::fprintf(
+                                            stderr,
+                                            "int64_ops RTL %s lane %u out %u: "
+                                            "got %016llx want %016llx\n",
+                                            label, lane, j,
+                                            static_cast<unsigned long long>(
+                                                got),
+                                            static_cast<unsigned long long>(
+                                                want[j]));
+                                    ++bad;
+                                }
+                            }
+                        }
+                        CHECK(bad == 0);
+                        if (bad == 0)
+                            std::printf("int64_ops RTL %s: %llu cycles, "
+                                        "32 lanes x 20 results exact\n",
+                                        label,
+                                        static_cast<unsigned long long>(
+                                            r.cycles));
+                        return bad;
+                    };
+                    uint64_t inputs[64] = {};
+                    aurora_i64_test::fill_directed_inputs(inputs);
+                    run_batch(inputs, 0x0123456789ABCDEFull, "directed");
+                    aurora_i64_test::fill_random_inputs(
+                        0x13579BDF2468ACE0ull, inputs);
+                    run_batch(inputs, 0x55AA55AA55AA55AAull, "random");
+                }
+            }
+        }
+    }
+
+    // ---- compute: 64-bit vector storage layout (std430 u64vec2, 16 bytes)
+    {
+        std::vector<uint8_t> spv;
+        CHECK(read_spv("int64_vec.spv", &spv));
+        aurora::CompileResult cr =
+            aurora::compile_spirv(spv.data(), spv.size(), opts);
+        CHECK(cr.ok);
+        if (!cr.ok) {
+            std::fprintf(stderr, "test_sim_backend: int64_vec: %s\n",
+                         cr.error.c_str());
+        } else if (cr.bindings.size() == 1) {
+            aurora::Memory mem;
+            const uint64_t buf = mem.allocate(4096, 16, err);
+            CHECK(buf != 0);
+            if (buf) {
+                const uint64_t ax = 0xFFFFFFFFFFFFFFFBull;
+                const uint64_t ay = 0xFFFFFFFFFFFFFFFFull;
+                const uint64_t bx = 5ull;
+                const uint64_t by = 0x8000000000000000ull;
+                std::vector<uint8_t> data(4096, 0);
+                std::memcpy(data.data(), &ax, 8);
+                std::memcpy(data.data() + 8, &ay, 8);
+                std::memcpy(data.data() + 16, &bx, 8);
+                std::memcpy(data.data() + 24, &by, 8);
+                CHECK(mem.write(buf, data.data(), data.size(), err));
+                aurora::Kernel k;
+                k.name = "int64_vec";
+                k.code = cr.code;
+                k.entry_pc = cr.entry_pc[0];
+                k.smem_bytes = cr.smem_bytes;
+                k.num_gprs = cr.num_gprs;
+                k.launch.grid[0] = 1;
+                k.launch.grid[1] = 1;
+                k.launch.grid[2] = 1;
+                k.launch.block[0] = 1;
+                k.launch.block[1] = 1;
+                k.launch.block[2] = 1;
+                k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                put(&k.constants, aurora::abi::HEADER_GRID, 1u);
+                put(&k.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                put(&k.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                put(&k.constants, aurora::abi::HEADER_BLOCK, 1u);
+                put(&k.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                put(&k.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                put(&k.constants, aurora::abi::HEADER_SMEM, 0u);
+                const uint32_t boff = cr.bindings[0].const_bank_offset;
+                const uint64_t range = 4096;
+                put(&k.constants, boff, buf);
+                put(&k.constants, boff + 8, range);
+                const aurora::DispatchResult r = backend->dispatch(k, mem);
+                CHECK(r.ok);
+                if (!r.ok) {
+                    std::fprintf(stderr, "test_sim_backend: int64_vec: %s\n",
+                                 r.fault.message.c_str());
+                } else {
+                    std::vector<uint8_t> out(4096, 0);
+                    CHECK(mem.read(buf, out.data(), out.size(), err));
+                    auto u64at = [&](size_t off) {
+                        uint64_t x = 0;
+                        std::memcpy(&x, out.data() + off, 8);
+                        return x;
+                    };
+                    uint32_t bad = 0;
+                    if (u64at(32) != ax + bx || u64at(40) != ay + by) ++bad;
+                    if (u64at(48) != (ax > bx ? ax : bx) ||
+                        u64at(56) != (ay > by ? ay : by))
+                        ++bad;
+                    if (u64at(64) != 5ull || u64at(72) != by) ++bad;
+                    CHECK(bad == 0);
+                    if (bad == 0)
+                        std::printf("int64_vec RTL: %llu cycles, std430 "
+                                    "u64vec2 16-byte stride exact\n",
+                                    static_cast<unsigned long long>(
+                                        r.cycles));
+                }
+            }
+        }
+    }
+
+    // ---- standalone extended-operations SPIR-V (carry/borrow/mul-extended/
+    // bitfield/bitreverse/bitcount)
+    {
+        const std::vector<uint8_t> spv = aurora_i64_test::extended_spirv();
+        aurora::CompileResult cr =
+            aurora::compile_spirv(spv.data(), spv.size(), opts);
+        CHECK(cr.ok);
+        if (!cr.ok) {
+            std::fprintf(stderr, "test_sim_backend: int64_extended: %s\n",
+                         cr.error.c_str());
+        } else if (cr.bindings.size() == 1) {
+            aurora::Memory mem;
+            const uint64_t buf = mem.allocate(4096, 16, err);
+            CHECK(buf != 0);
+            if (buf) {
+                aurora::Kernel k;
+                k.name = "int64_extended";
+                k.code = cr.code;
+                k.entry_pc = cr.entry_pc[0];
+                k.smem_bytes = cr.smem_bytes;
+                k.num_gprs = cr.num_gprs;
+                k.launch.grid[0] = 1;
+                k.launch.grid[1] = 1;
+                k.launch.grid[2] = 1;
+                k.launch.block[0] = 1;
+                k.launch.block[1] = 1;
+                k.launch.block[2] = 1;
+                k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                put(&k.constants, aurora::abi::HEADER_GRID, 1u);
+                put(&k.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                put(&k.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                put(&k.constants, aurora::abi::HEADER_BLOCK, 1u);
+                put(&k.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                put(&k.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                put(&k.constants, aurora::abi::HEADER_SMEM, 0u);
+                const uint32_t boff = cr.bindings[0].const_bank_offset;
+                const uint64_t range = 4096;
+                put(&k.constants, boff, buf);
+                put(&k.constants, boff + 8, range);
+                const uint64_t pairs[][2] = {
+                    {0xFEDCBA9876543210ull, 0x123456789ABCDEF0ull},
+                    {0x8000000000000000ull, 0x7FFFFFFFFFFFFFFFull},
+                };
+                uint32_t bad_total = 0;
+                uint64_t cycles_total = 0;
+                for (const auto& pair : pairs) {
+                    std::vector<uint8_t> data(4096, 0);
+                    std::memcpy(data.data(), &pair[0], 8);
+                    std::memcpy(data.data() + 8, &pair[1], 8);
+                    CHECK(mem.write(buf, data.data(), data.size(), err));
+                    const aurora::DispatchResult r =
+                        backend->dispatch(k, mem);
+                    CHECK(r.ok);
+                    if (!r.ok) continue;
+                    cycles_total += r.cycles;
+                    std::vector<uint8_t> out(4096, 0);
+                    CHECK(mem.read(buf, out.data(), out.size(), err));
+                    uint64_t want[13] = {};
+                    aurora_i64_test::extended_expected(pair[0], pair[1], want);
+                    for (uint32_t j = 0; j < 13; ++j) {
+                        uint64_t got = 0;
+                        std::memcpy(&got, out.data() + 8u * (2u + j), 8);
+                        if (got != want[j]) {
+                            if (bad_total < 8)
+                                std::fprintf(
+                                    stderr,
+                                    "int64_extended RTL out %u: got %016llx "
+                                    "want %016llx\n",
+                                    j,
+                                    static_cast<unsigned long long>(got),
+                                    static_cast<unsigned long long>(want[j]));
+                            ++bad_total;
+                        }
+                    }
+                }
+                CHECK(bad_total == 0);
+                if (bad_total == 0)
+                    std::printf("int64_extended RTL: %llu cycles, 2x13 "
+                                "results exact\n",
+                                static_cast<unsigned long long>(
+                                    cycles_total));
+            }
+        }
+    }
+
+    // ---- vertex/fragment stages with 64-bit push constants and arithmetic
+    constexpr uint32_t kThreads = 64;
+    const uint64_t mul = 0x0000000123456789ull;
+    const uint64_t add = 0x0000000100000000ull;
+    {
+        std::vector<uint8_t> spv;
+        CHECK(read_spv("int64_push.vert.spv", &spv));
+        aurora::CompileResult cr =
+            aurora::compile_spirv(spv.data(), spv.size(), opts);
+        CHECK(cr.ok);
+        if (!cr.ok) {
+            std::fprintf(stderr, "test_sim_backend: int64_push.vert: %s\n",
+                         cr.error.c_str());
+        } else {
+            CHECK(cr.graphics.input_stride == 16);
+            CHECK(cr.graphics.output_stride == 32);
+            CHECK(cr.graphics.push_constant_bytes == 16);
+            aurora::Memory mem;
+            const uint32_t is = cr.graphics.input_stride;
+            const uint32_t os = cr.graphics.output_stride;
+            const uint64_t in = mem.allocate(kThreads * is, 16, err);
+            const uint64_t outb = mem.allocate(kThreads * os, 16, err);
+            CHECK(in && outb);
+            if (in && outb) {
+                std::vector<uint8_t> staged(kThreads * is, 0);
+                for (uint32_t tid = 0; tid < kThreads; ++tid) {
+                    const float pos[4] = {tid * 0.25f, -1.5f,
+                                          static_cast<float>(tid % 5), 1.0f};
+                    std::memcpy(staged.data() + tid * is, pos, sizeof pos);
+                }
+                CHECK(mem.write(in, staged.data(), staged.size(), err));
+                std::vector<uint8_t> out_zero(kThreads * os, 0);
+                CHECK(mem.write(outb, out_zero.data(), out_zero.size(), err));
+                aurora::Kernel k;
+                k.name = "int64_push.vert";
+                k.code = cr.code;
+                k.entry_pc = cr.entry_pc[0];
+                k.smem_bytes = cr.smem_bytes;
+                k.num_gprs = cr.num_gprs;
+                k.launch.grid[0] = 1;
+                k.launch.grid[1] = 1;
+                k.launch.grid[2] = 1;
+                k.launch.block[0] = kThreads;
+                k.launch.block[1] = 1;
+                k.launch.block[2] = 1;
+                k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                put(&k.constants, aurora::abi::HEADER_GRID, 1u);
+                put(&k.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                put(&k.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                put(&k.constants, aurora::abi::HEADER_BLOCK, kThreads);
+                put(&k.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                put(&k.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                put(&k.constants, aurora::abi::HEADER_SMEM, 0u);
+                put(&k.constants, aurora::abi::GRAPHICS_IN_BASE, in);
+                put(&k.constants, aurora::abi::GRAPHICS_IN_STRIDE, is);
+                put(&k.constants, aurora::abi::GRAPHICS_OUT_BASE, outb);
+                put(&k.constants, aurora::abi::GRAPHICS_OUT_STRIDE, os);
+                put(&k.constants, aurora::abi::PUSH_CONSTANT, mul);
+                put(&k.constants, aurora::abi::PUSH_CONSTANT + 8, add);
+                const aurora::DispatchResult r =
+                    backend->dispatch(k, mem);
+                CHECK(r.ok);
+                if (!r.ok) {
+                    std::fprintf(stderr,
+                                 "test_sim_backend: int64_push.vert: %s\n",
+                                 r.fault.message.c_str());
+                } else {
+                    std::vector<uint8_t> out(kThreads * os, 0);
+                    CHECK(mem.read(outb, out.data(), out.size(), err));
+                    uint32_t bad = 0;
+                    for (uint32_t tid = 0; tid < kThreads; ++tid) {
+                        const float pos[4] = {tid * 0.25f, -1.5f,
+                                              static_cast<float>(tid % 5),
+                                              1.0f};
+                        for (int j = 0; j < 4; ++j) {
+                            float got = 0.0f;
+                            std::memcpy(&got,
+                                        out.data() + tid * os + 4 * j, 4);
+                            if (got != pos[j]) ++bad;
+                        }
+                        const uint64_t t =
+                            (static_cast<uint64_t>(tid) + 1u) * mul + add;
+                        const uint64_t r64 = (t << 7) | (t >> 57);
+                        const uint32_t want_tag =
+                            static_cast<uint32_t>(r64 ^ (r64 >> 32));
+                        uint32_t got_tag = 0;
+                        std::memcpy(&got_tag, out.data() + tid * os + 16, 4);
+                        if (got_tag != want_tag) ++bad;
+                    }
+                    CHECK(bad == 0);
+                    if (bad == 0)
+                        std::printf("int64_push.vert RTL: %llu cycles, "
+                                    "64/64 vertex records exact\n",
+                                    static_cast<unsigned long long>(
+                                        r.cycles));
+                }
+            }
+        }
+    }
+    {
+        std::vector<uint8_t> spv;
+        CHECK(read_spv("int64_push.frag.spv", &spv));
+        aurora::CompileResult cr =
+            aurora::compile_spirv(spv.data(), spv.size(), opts);
+        CHECK(cr.ok);
+        if (!cr.ok) {
+            std::fprintf(stderr, "test_sim_backend: int64_push.frag: %s\n",
+                         cr.error.c_str());
+        } else {
+            CHECK(cr.graphics.input_stride == 48);
+            CHECK(cr.graphics.output_stride == 16);
+            CHECK(cr.graphics.push_constant_bytes == 16);
+            aurora::Memory mem;
+            const uint32_t is = cr.graphics.input_stride;
+            const uint32_t os = cr.graphics.output_stride;
+            const uint64_t in = mem.allocate(kThreads * is, 16, err);
+            const uint64_t outb = mem.allocate(kThreads * os, 16, err);
+            CHECK(in && outb);
+            if (in && outb) {
+                std::vector<uint8_t> staged(kThreads * is, 0);
+                std::vector<uint32_t> tags(kThreads, 0);
+                for (uint32_t tid = 0; tid < kThreads; ++tid) {
+                    tags[tid] = tid == 0
+                                    ? 0u
+                                    : 0x80000000u + tid * 0x01010101u;
+                    std::memcpy(staged.data() + tid * is + 32, &tags[tid], 4);
+                }
+                CHECK(mem.write(in, staged.data(), staged.size(), err));
+                std::vector<uint8_t> out_zero(kThreads * os, 0);
+                CHECK(mem.write(outb, out_zero.data(), out_zero.size(), err));
+                aurora::Kernel k;
+                k.name = "int64_push.frag";
+                k.code = cr.code;
+                k.entry_pc = cr.entry_pc[0];
+                k.smem_bytes = cr.smem_bytes;
+                k.num_gprs = cr.num_gprs;
+                k.launch.grid[0] = 1;
+                k.launch.grid[1] = 1;
+                k.launch.grid[2] = 1;
+                k.launch.block[0] = kThreads;
+                k.launch.block[1] = 1;
+                k.launch.block[2] = 1;
+                k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                put(&k.constants, aurora::abi::HEADER_GRID, 1u);
+                put(&k.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                put(&k.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                put(&k.constants, aurora::abi::HEADER_BLOCK, kThreads);
+                put(&k.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                put(&k.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                put(&k.constants, aurora::abi::HEADER_SMEM, 0u);
+                put(&k.constants, aurora::abi::GRAPHICS_IN_BASE, in);
+                put(&k.constants, aurora::abi::GRAPHICS_IN_STRIDE, is);
+                put(&k.constants, aurora::abi::GRAPHICS_OUT_BASE, outb);
+                put(&k.constants, aurora::abi::GRAPHICS_OUT_STRIDE, os);
+                put(&k.constants, aurora::abi::PUSH_CONSTANT, mul);
+                put(&k.constants, aurora::abi::PUSH_CONSTANT + 8, add);
+                const aurora::DispatchResult r =
+                    backend->dispatch(k, mem);
+                CHECK(r.ok);
+                if (!r.ok) {
+                    std::fprintf(stderr,
+                                 "test_sim_backend: int64_push.frag: %s\n",
+                                 r.fault.message.c_str());
+                } else {
+                    std::vector<uint8_t> out(kThreads * os, 0);
+                    CHECK(mem.read(outb, out.data(), out.size(), err));
+                    uint32_t bad = 0;
+                    const float inv = 1.0f / 65535.0f;
+                    for (uint32_t tid = 0; tid < kThreads; ++tid) {
+                        const uint64_t x =
+                            static_cast<uint64_t>(tags[tid]) * mul + add;
+                        const float f =
+                            static_cast<float>(
+                                static_cast<uint32_t>(x & 0xFFFFu)) * inv;
+                        const uint64_t above = x > add ? 1u : 0u;
+                        const uint64_t flag = (x & 1u) * above;
+                        const float want[4] = {
+                            flag != 0 ? f : 0.0f, flag != 0 ? 0.0f : f,
+                            0.0f, 1.0f};
+                        for (int j = 0; j < 4; ++j) {
+                            float got = 0.0f;
+                            std::memcpy(&got,
+                                        out.data() + tid * os + 4 * j, 4);
+                            if (got != want[j]) ++bad;
+                        }
+                    }
+                    CHECK(bad == 0);
+                    if (bad == 0)
+                        std::printf("int64_push.frag RTL: %llu cycles, "
+                                    "64/64 fragments exact\n",
+                                    static_cast<unsigned long long>(
+                                        r.cycles));
+                }
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -2042,6 +2523,8 @@ int main() {
                             static_cast<unsigned long long>(cycles), c.words);
         }
     }
+
+    run_i64_breadth_rtl(backend.get(), opts, &err);
 
     if (failures) {
         std::fprintf(stderr, "test_sim_backend: FAIL (%d/%d checks)\n",

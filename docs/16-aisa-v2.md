@@ -1496,21 +1496,30 @@ Implementation notes:
   and shared `ATOMS` (`atomic64.comp`/`atomic64_breadth.comp`, `.U64`/
   `.S64` MIN/MAX, shared `SharedMem` two-word serialised RMW) with naturally
   aligned word-pair RMW across LSU/SharedMem/L1D/L2/backing memory.
-  The Vulkan ICD does **not** advertise `shaderInt64`: vector 128-bit memory,
-  16-byte atomics, bit saturating/widening ops, class-7 scoped RTL forms and
-  the remaining v2-L 64-bit forms remain gaps.  Keep rejection loud rather
-  than advertising a partial feature.
+  G5.x completes the scalar SPIR-V 64-bit breadth without adding AISA
+  opcodes: `OpBitFieldInsert`/`SExtract`/`UExtract`, `OpBitReverse`/
+  `OpBitCount`, `OpIAddCarry`/`OpISubBorrow`, `OpUMulExtended`/
+  `OpSMulExtended`, GLSL `SAbs`/`SSign`/min/max/clamp and
+  `FindILsb`/`FindSMsb`/`FindUMsb`, rotate idioms, exact integer<->binary32
+  conversions, 64-bit push constants, and `u64vec2` storage layout lower to
+  sequences of the existing 64-bit ALU/memory words plus 32-bit
+  `POPC`/`CLZ`/`BREV`; LLVM intrinsics emitted by `instcombine`
+  (`abs`/`smin`/`smax`/`umin`/`umax`/`fshl`/`fshr`/`usub.sat`/`fabs`) are
+  handled by the backend.  The Vulkan ICD therefore advertises
+  `shaderInt64`; 64-bit graphics stage I/O, `Float64` conversions, 128-bit
+  vector memory, 16-byte atomics, saturating/128-bit results, class-7
+  scoped RTL forms and the v2-L 64-bit classes remain loud rejections.
 
 **Deferred (not part of this slice):** 128-bit multiply/divide results and
 saturating min/max/abs forms, class-7 compare/select immediate forms,
 v1/v2-C access to `R32..R63` (v2-L only), 16-byte atomics, scoped class-7
 64-bit atomic RTL decode, other 64-bit / 128-bit vector memory in the RTL
-narrow-address path, 64-bit vector/type conversions beyond the bounded scalar
-set, v2-L 64-bit classes and `FP64` (spec-only), and gem5 interpreter coverage
-for the new class-7 64-bit ALU/memory ops (the gem5 interpreter is not updated
-in this slice).  Verification evidence for the RTL differential and the
-compiler vectors is recorded in `docs/06-verification.md` and
-`docs/13-real-gpu-roadmap.md` (G1/G2/G3).
+narrow-address path, 64-bit graphics stage I/O, `Float64` (spec-only), v2-L
+64-bit classes, and gem5 interpreter coverage for the new class-7 64-bit
+ALU/memory ops (the gem5 interpreter is not updated in this slice).
+Verification evidence for the RTL differential and the compiler vectors is
+recorded in `docs/06-verification.md` and `docs/13-real-gpu-roadmap.md`
+(G1/G2/G3/G5).
 
 ## 10. Non-goals and explicitly deferred items
 

@@ -239,8 +239,8 @@ RTL (`sAluIter`, then the existing two-cycle pair writeback); all other ops
 stay single-cycle combinational plus pair writeback.  Explicitly deferred:
 128-bit results, saturating forms, compare/select immediate forms, access to
 `R32..R63` (v2-L only), 16-byte atomics, 128-bit vector memory in the
-narrow-address path, gem5 interpreter updates for the new ops, and Vulkan
-`shaderInt64` advertisement.  The bounded scalar 64-bit
+narrow-address path, gem5 interpreter updates for the new ops, and the v2-L
+64-bit classes.  The bounded scalar 64-bit
 global memory slice (aligned non-atomic `LDG.U64`/`STG.U64`/`LD.U64`/`ST.U64`
 split into little-endian 32-bit word transactions) is implemented in the
 assembler, emulator, RTL, compiler and Vulkan `SimBackend`.  G2.9 adds the
@@ -252,6 +252,20 @@ LSU/SharedMem/L1/L2 backing RMW, compiler and both backends; `.S64` selects
 signed MIN/MAX (encoded by the memory `S` bit) while `.U64` is unsigned.
 16-byte atomics, 128-bit/vector memory and non-serialised weak/scoped
 ordering remain outside the contract and fault/reject loudly.
+
+The Vulkan ICD advertises `shaderInt64` for scalar 64-bit integer shaders.
+The missing high-level operations lower onto the existing 64-bit ALU/memory
+words plus the 32-bit `POPC`/`CLZ`/`BREV` helpers: SPIR-V
+`OpBitFieldInsert`/`OpBitFieldSExtract`/`OpBitFieldUExtract`,
+`OpBitReverse`/`OpBitCount`, `OpIAddCarry`/`OpISubBorrow`,
+`OpUMulExtended`/`OpSMulExtended`, GLSL `SAbs`/`SSign`/min/max/clamp and
+`FindILsb`/`FindSMsb`/`FindUMsb`, rotate idioms (LLVM funnel-shift
+intrinsics), and exact integer<->binary32 conversions (round-to-nearest-even
+for integer to float, truncating saturating bounds and NaN-to-zero for float
+to integer).  64-bit push constants, storage/shared scalar and vector layouts
+(`u64vec2` is 16 bytes in std430), and compute/vertex/fragment stages work on
+both backends.  64-bit graphics stage inputs/outputs and `Float64`
+conversions are rejected loudly rather than truncated.
 
 ## 5. FP class (1)
 

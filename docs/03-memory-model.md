@@ -958,8 +958,9 @@ pipeline creation.
   non-MIN/MAX 64-bit atomics and malformed registers/types fault code 1; the
   compiler, emulator, `RefBackend` and `SimBackend` enforce the same contract.
   This does **not** provide weak/scoped ordering beyond the device-scope
-  serialised model and does not add 16-byte atomicity; full-width
-  `shaderInt64` remains unadvertised.
+  serialised model and does not add 16-byte atomicity; 16-byte/128-bit
+  vector memory and scoped atomic forms remain outside the contract even
+  though core `shaderInt64` is advertised for the bounded scalar subset.
 - RTL implements 64/128-bit `LDG`/`STG`/`LDS`/`STS` (including the dedicated
   `LDS.64`/`STS.64` opcodes) as naturally aligned 32-bit word transactions;
   see [`docs/01-isa.md`](01-isa.md) §6. The 64-bit global scalar subset is

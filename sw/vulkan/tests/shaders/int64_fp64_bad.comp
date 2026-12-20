@@ -1,0 +1,12 @@
+// Negative matrix: Float64 conversions are outside the advertised scalar
+// int64 subset (shaderFloat64 is not advertised) and must be rejected loudly.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_ARB_gpu_shader_fp64 : require
+layout(std430, binding = 0) buffer B { uint64_t v[]; };
+layout(local_size_x = 1) in;
+
+void main() {
+    double d = double(v[0]);
+    v[1] = uint64_t(d);
+}

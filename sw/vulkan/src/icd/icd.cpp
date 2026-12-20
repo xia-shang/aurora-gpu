@@ -880,6 +880,11 @@ VkPhysicalDevice_T* physical_device() {
         f.sampleRateShading = VK_TRUE;
         // G6.5h: alpha-to-one is supported on the bounded 4x/8x MSAA path.
         f.alphaToOne = VK_TRUE;
+        // G5.x: scalar 64-bit integer shaders (arithmetic, bit operations,
+        // conversions, 64-bit push constants and storage/shared memory) are
+        // lowered and execute on both backends; 64-bit graphics stage I/O
+        // and Float64 conversions are rejected loudly.
+        f.shaderInt64 = VK_TRUE;
 
         VkPhysicalDeviceMemoryProperties& mp = g_physical.memory;
         std::memset(&mp, 0, sizeof mp);
@@ -9189,6 +9194,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         f.shaderStorageBufferArrayDynamicIndexing = VK_FALSE;
         f.occlusionQueryPrecise = VK_FALSE;
         f.sampleRateShading = VK_FALSE;
+        f.shaderInt64 = VK_FALSE;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&f);
         for (size_t i = 0; i < sizeof f; ++i) {
             if (p[i] != 0) {
@@ -9220,6 +9226,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     VK_FALSE;
                 allowed_features.occlusionQueryPrecise = VK_FALSE;
                 allowed_features.sampleRateShading = VK_FALSE;
+                allowed_features.shaderInt64 = VK_FALSE;
                 if (nonzero(&allowed_features,
                             sizeof allowed_features)) {
                     ICD_ERROR("vkCreateDevice: requested optional core "

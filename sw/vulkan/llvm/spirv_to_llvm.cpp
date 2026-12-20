@@ -154,9 +154,18 @@ enum SpvOp : uint16_t {
     OpFOrdGreaterThan = 186,
     OpFOrdLessThanEqual = 188,
     OpFOrdGreaterThanEqual = 190,
+    OpIAddCarry = 149,
+    OpISubBorrow = 150,
+    OpUMulExtended = 151,
+    OpSMulExtended = 152,
     OpShiftRightLogical = 194,
     OpShiftRightArithmetic = 195,
     OpShiftLeftLogical = 196,
+    OpBitFieldInsert = 201,
+    OpBitFieldSExtract = 202,
+    OpBitFieldUExtract = 203,
+    OpBitReverse = 204,
+    OpBitCount = 205,
     OpBitwiseOr = 197,
     OpBitwiseXor = 198,
     OpBitwiseAnd = 199,
@@ -314,6 +323,7 @@ enum GlslStd450 : uint32_t {
     GlslTrunc = 3,
     GlslFAbs = 4,
     GlslSAbs = 5,
+    GlslSSign = 7,
     GlslFloor = 8,
     GlslCeil = 9,
     GlslFract = 10,
@@ -327,6 +337,9 @@ enum GlslStd450 : uint32_t {
     GlslFClamp = 43,
     GlslUClamp = 44,
     GlslSClamp = 45,
+    GlslFindILsb = 73,
+    GlslFindSMsb = 74,
+    GlslFindUMsb = 75,
 };
 
 enum SpvStorage : uint32_t {
@@ -486,6 +499,10 @@ struct Emitted {
     // AISA data path is scalar either way, but matrix operations need shape.
     bool matrix = false;
     uint32_t rows = 0;
+    // Two-field aggregate result of OpIAddCarry/OpISubBorrow/OpUMulExtended/
+    // OpSMulExtended.  `comps` holds the two field values (each may be a
+    // scalar or a scalarised vector); OpCompositeExtract selects a field.
+    bool tuple = false;
     // G6.2d provenance: a float loaded directly from fragment input
     // location `deriv_loc`, component `deriv_comp`.  Propagated through
     // OpCopyObject/OpCompositeExtract/OpVectorShuffle so dFdx(v.xy) works;
@@ -501,7 +518,7 @@ struct Emitted {
     std::string gy;
     static constexpr const char* kZeroGrad = "0.000000e+00";
 
-    bool is_vector() const { return !comps.empty() && !matrix; }
+    bool is_vector() const { return !comps.empty() && !matrix && !tuple; }
     bool is_matrix() const { return matrix; }
     uint32_t count() const {
         if (is_matrix()) return static_cast<uint32_t>(comps.size());
@@ -885,6 +902,10 @@ private:
             case OpTypeBool: t.kind = Type::Bool; break;
             case OpTypeInt:
                 if (a.size() < 3) return fail(error, "malformed OpTypeInt");
+                if (a[1] != 8 && a[1] != 16 && a[1] != 32 && a[1] != 64)
+                    return fail(error, "unsupported SPIR-V integer width " +
+                                           std::to_string(a[1]) +
+                                           " (8/16/32/64 bits only)");
                 t.kind = Type::Int;
                 t.width = a[1];
                 t.is_signed = a[2] != 0;
@@ -2631,6 +2652,10 @@ private:
             case OpFOrdGreaterThan: case OpFOrdLessThanEqual:
             case OpFOrdGreaterThanEqual:
             case OpNot: case OpSNegate: case OpFNegate:
+            case OpBitFieldInsert: case OpBitFieldSExtract:
+            case OpBitFieldUExtract: case OpBitReverse: case OpBitCount:
+            case OpIAddCarry: case OpISubBorrow:
+            case OpUMulExtended: case OpSMulExtended:
             case OpDPdx: case OpDPdy: case OpFwidth:
             case OpDPdxFine: case OpDPdyFine: case OpFwidthFine:
             case OpDPdxCoarse: case OpDPdyCoarse: case OpFwidthCoarse:
@@ -2772,6 +2797,24 @@ private:
             e.coop_tile = tile_it->second;
             e.coop_type = c.type;
             e.uniform = false;
+            *out = e;
+            return true;
+        }
+        // OpConstantNull for an aggregate is stored as a single zero word;
+        // materialise it as a zero scalarised vector/matrix.
+        if (!c.composite && t->kind == Type::Vector &&
+            c.words.size() == 1 && c.words[0] == 0) {
+            const Type* et = type_of(t->elem);
+            if (!et) return fail(error, "vector null constant has an unknown "
+                                         "element type");
+            e.ty = llvm_scalar(*et);
+            for (uint32_t k = 0; k < t->count; ++k) {
+                Emitted ce;
+                ce.ty = e.ty;
+                ce.text = zero_literal(e.ty);
+                ce.uniform = true;
+                e.comps.push_back(ce);
+            }
             *out = e;
             return true;
         }
@@ -3365,7 +3408,8 @@ private:
         }
         if (v.ty == "i64" || v.ty == "double")
             return fail(error, "64-bit subgroup operations are not supported "
-                               "(shaderInt64 is not advertised)");
+                               "(VK_KHR_shader_subgroup_extended_types is "
+                               "not advertised; subgroup values are 32-bit)");
         return fail(error, "unsupported subgroup scalar type '" + v.ty + "'");
     }
 
@@ -4075,10 +4119,16 @@ private:
             if (rt->kind == Type::Vector) {
                 Emitted v;
                 v.ty = llvm_scalar(*type_of(rt->elem));
+                const int64_t stride =
+                    static_cast<int64_t>(size_bytes(rt->elem));
+                if (stride <= 0)
+                    return fail(error, "push-constant vector element has an "
+                                       "unknown size");
                 for (uint32_t c = 0; c < rt->count; ++c) {
                     Emitted ce;
                     if (!load_push_scalar(rt->elem,
-                                          p.const_offset + 4 * c, &ce, error))
+                                          p.const_offset + stride * c, &ce,
+                                          error))
                         return false;
                     v.comps.push_back(ce);
                 }
@@ -4359,7 +4409,23 @@ private:
                              "call i32 @aurora.push_i32(i32 " +
                                  std::to_string(offset) + ")",
                              true, out);
-        return fail(error, "push constants must be 32-bit int/float members");
+        if (t->kind == Type::Int && t->width == 64) {
+            const std::string lo = tmp_expr(
+                "call i32 @aurora.push_i32(i32 " +
+                std::to_string(offset) + ")");
+            const std::string hi = tmp_expr(
+                "call i32 @aurora.push_i32(i32 " +
+                std::to_string(offset + 4) + ")");
+            const std::string lo64 = tmp_expr("zext i32 " + lo + " to i64");
+            const std::string hi64 = tmp_expr("zext i32 " + hi + " to i64");
+            const std::string hshift = tmp_expr("shl i64 " + hi64 + ", 32");
+            out->ty = "i64";
+            out->uniform = true;
+            out->text = tmp_expr("or i64 " + lo64 + ", " + hshift);
+            return true;
+        }
+        return fail(error, "push constants must be 32/64-bit int or 32-bit "
+                           "float members");
     }
 
     bool load_scalar(const Ptr& p, uint32_t type_id, Emitted* out,
@@ -4717,6 +4783,528 @@ private:
         e.uniform = false;
         e.text = tmp_expr(call);
         values_[result_id] = e;
+        return true;
+    }
+
+    // ----- 64-bit bitfield / bit-manipulation / extended arithmetic --------
+    bool bitfield_insn(const Insn& ins, std::string* error) {
+        const bool insert = ins.op == OpBitFieldInsert;
+        const size_t need = insert ? 6u : 5u;
+        if (ins.args.size() != need)
+            return fail(error, "malformed bitfield operation");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "bitfield op has an unknown type");
+        Emitted base, insval, off, cnt;
+        if (!operand(ins.args[2], &base, error)) return false;
+        size_t pos = 3;
+        if (insert) {
+            if (!operand(ins.args[pos++], &insval, error)) return false;
+        }
+        if (!operand(ins.args[pos++], &off, error)) return false;
+        if (!operand(ins.args[pos++], &cnt, error)) return false;
+
+        const bool is_vec = rt->kind == Type::Vector;
+        const uint32_t ncomp = is_vec ? rt->count : 1;
+        if (!is_vec && rt->kind != Type::Int)
+            return fail(error, "bitfield op result must be scalar or vector "
+                               "integer");
+        const uint32_t etid = is_vec ? rt->elem : result_type;
+        const Type* et = type_of(etid);
+        if (!et || et->kind != Type::Int ||
+            (et->width != 32 && et->width != 64))
+            return fail(error, "bitfield ops support only 32/64-bit integer "
+                               "components");
+        const uint32_t width = et->width;
+        const std::string ty = width == 64 ? "i64" : "i32";
+        if (base.ty != ty)
+            return fail(error, "bitfield base operand does not match the "
+                               "result width");
+        if (insert && insval.ty != ty)
+            return fail(error, "bitfield insert operand does not match the "
+                               "base width");
+
+        auto shape_of = [&](const Emitted& v, bool require_match,
+                            const char* what) -> bool {
+            if (require_match) {
+                if (is_vec) {
+                    if (!v.is_vector() || v.count() != ncomp) {
+                        fail(error, std::string("bitfield ") + what +
+                                       " must match the result vector shape");
+                        return false;
+                    }
+                } else if (v.is_vector()) {
+                    fail(error, std::string("bitfield ") + what +
+                                   " must be scalar");
+                    return false;
+                }
+            } else if (v.is_vector() && (!is_vec || v.count() != ncomp)) {
+                fail(error, std::string("bitfield ") + what +
+                               " vector shape mismatch");
+                return false;
+            }
+            return true;
+        };
+        if (!shape_of(base, true, "base")) return false;
+        if (insert && !shape_of(insval, true, "insert")) return false;
+        if (!shape_of(off, false, "offset")) return false;
+        if (!shape_of(cnt, false, "count")) return false;
+
+        auto scalar_op = [&](const Emitted& x, const Emitted& iv,
+                             const Emitted& o_in, const Emitted& c_in,
+                             Emitted* out) -> bool {
+            auto to_base = [&](const Emitted& v, Emitted* res) -> bool {
+                if (v.is_vector())
+                    return fail(error, "bitfield offset/count must be scalar "
+                                       "or match the result components");
+                if (v.ty == ty) {
+                    *res = v;
+                    return true;
+                }
+                if (v.ty == "i32" && ty == "i64") {
+                    res->ty = "i64";
+                    res->text = tmp_expr("zext i32 " + v.text + " to i64");
+                    return true;
+                }
+                if (v.ty == "i64" && ty == "i32") {
+                    res->ty = "i32";
+                    res->text = tmp_expr("trunc i64 " + v.text + " to i32");
+                    return true;
+                }
+                return fail(error, "bitfield offset/count must be integer");
+            };
+            Emitted o, c;
+            if (!to_base(o_in, &o) || !to_base(c_in, &c)) return false;
+            const std::string one = tmp_expr("add " + ty + " 0, 1");
+            const std::string cm = tmp_expr("and " + ty + " " + c.text +
+                                            ", " + std::to_string(width - 1));
+            const std::string one_sh = tmp_expr("shl " + ty + " " + one +
+                                                ", " + cm);
+            const std::string sh_m1 = tmp_expr("sub " + ty + " " + one_sh +
+                                               ", 1");
+            const std::string ge_w = tmp_expr(
+                "icmp uge " + ty + " " + c.text + ", " +
+                std::to_string(width));
+            const std::string mask = tmp_expr(
+                "select i1 " + ge_w + ", " + ty + " -1, " + ty + " " +
+                sh_m1);
+            const std::string is_zero = tmp_expr(
+                "icmp eq " + ty + " " + c.text + ", 0");
+            const std::string om = tmp_expr(
+                "and " + ty + " " + o.text + ", " +
+                std::to_string(width - 1));
+            const std::string shifted = tmp_expr(
+                "lshr " + ty + " " + x.text + ", " + om);
+            const std::string masked = tmp_expr(
+                "and " + ty + " " + shifted + ", " + mask);
+            std::string res;
+            if (ins.op == OpBitFieldUExtract) {
+                res = tmp_expr("select i1 " + is_zero + ", " + ty + " 0, " +
+                               ty + " " + masked);
+            } else if (ins.op == OpBitFieldSExtract) {
+                const std::string cm1_raw = tmp_expr(
+                    "sub " + ty + " " + c.text + ", 1");
+                const std::string cm1 = tmp_expr(
+                    "and " + ty + " " + cm1_raw + ", " +
+                    std::to_string(width - 1));
+                const std::string bit = tmp_expr(
+                    "lshr " + ty + " " + masked + ", " + cm1);
+                const std::string sbit = tmp_expr(
+                    "and " + ty + " " + bit + ", 1");
+                const std::string sgn = tmp_expr(
+                    "sub " + ty + " 0, " + sbit);
+                const std::string nmask = tmp_expr(
+                    "xor " + ty + " " + mask + ", -1");
+                const std::string extbits = tmp_expr(
+                    "and " + ty + " " + sgn + ", " + nmask);
+                const std::string ext = tmp_expr(
+                    "or " + ty + " " + masked + ", " + extbits);
+                res = tmp_expr("select i1 " + is_zero + ", " + ty + " 0, " +
+                               ty + " " + ext);
+            } else {
+                const std::string insm = tmp_expr(
+                    "and " + ty + " " + iv.text + ", " + mask);
+                const std::string shifted_ins = tmp_expr(
+                    "shl " + ty + " " + insm + ", " + om);
+                const std::string field = tmp_expr(
+                    "shl " + ty + " " + mask + ", " + om);
+                const std::string nfield = tmp_expr(
+                    "xor " + ty + " " + field + ", -1");
+                const std::string cleared = tmp_expr(
+                    "and " + ty + " " + x.text + ", " + nfield);
+                const std::string merged = tmp_expr(
+                    "or " + ty + " " + cleared + ", " + shifted_ins);
+                res = tmp_expr("select i1 " + is_zero + ", " + ty + " " +
+                               x.text + ", " + ty + " " + merged);
+            }
+            out->ty = ty;
+            out->text = res;
+            out->uniform = x.uniform && o.uniform && c.uniform &&
+                           (!insert || iv.uniform);
+            return true;
+        };
+
+        auto pick = [&](const Emitted& v, uint32_t c, Emitted* dst) -> bool {
+            if (!v.is_vector()) {
+                *dst = v;
+                return true;
+            }
+            if (c >= static_cast<uint32_t>(v.comps.size()))
+                return fail(error, "bitfield component out of range");
+            *dst = v.comp(c);
+            return true;
+        };
+        if (!is_vec) {
+            Emitted dummy;
+            dummy.ty = ty;
+            dummy.text = "0";
+            Emitted out;
+            if (!scalar_op(base, insert ? insval : dummy, off, cnt, &out))
+                return false;
+            values_[result_id] = out;
+            return true;
+        }
+        Emitted out;
+        out.ty = ty;
+        out.uniform = base.uniform && off.uniform && cnt.uniform &&
+                      (!insert || insval.uniform);
+        for (uint32_t c = 0; c < ncomp; ++c) {
+            Emitted bx, ix, ox, cx, ce;
+            if (!pick(base, c, &bx) ||
+                (insert && !pick(insval, c, &ix)) ||
+                !pick(off, c, &ox) || !pick(cnt, c, &cx))
+                return false;
+            if (insert) {
+                if (!scalar_op(bx, ix, ox, cx, &ce)) return false;
+            } else {
+                Emitted dummy;
+                dummy.ty = ty;
+                dummy.text = "0";
+                if (!scalar_op(bx, dummy, ox, cx, &ce)) return false;
+            }
+            out.comps.push_back(ce);
+            out.uniform = out.uniform && ce.uniform;
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
+    bool bit_ops(const Insn& ins, std::string* error) {
+        if (ins.args.size() != 3)
+            return fail(error, "malformed bit operation");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "bit operation has an unknown type");
+        Emitted a;
+        if (!operand(ins.args[2], &a, error)) return false;
+        const bool is_vec = rt->kind == Type::Vector;
+        const uint32_t ncomp = is_vec ? rt->count : 1;
+        const uint32_t etid = is_vec ? rt->elem : result_type;
+        const Type* et = type_of(etid);
+        if (!et || et->kind != Type::Int ||
+            (et->width != 32 && et->width != 64))
+            return fail(error, "bit operations support only 32/64-bit "
+                               "integer components");
+        const uint32_t rwidth = et->width;
+        const std::string rty = rwidth == 64 ? "i64" : "i32";
+        if (is_vec) {
+            if (!a.is_vector() || a.count() != ncomp)
+                return fail(error, "bit operation vector shape mismatch");
+        } else if (a.is_vector()) {
+            return fail(error, "bit operation operand must be scalar");
+        }
+        if (a.ty != "i32" && a.ty != "i64")
+            return fail(error, "bit operations require 32/64-bit integer "
+                               "operands");
+        const bool awide = a.ty == "i64";
+
+        auto scalar_op = [&](const Emitted& x, Emitted* out) -> bool {
+            if (ins.op == OpBitReverse) {
+                if (awide != (rwidth == 64))
+                    return fail(error, "OpBitReverse operand and result widths "
+                                       "must match");
+                if (!awide) {
+                    out->ty = "i32";
+                    out->text = tmp_expr("call i32 @aurora.brev(i32 " +
+                                         x.text + ")");
+                } else {
+                    const std::string lo = tmp_expr(
+                        "trunc i64 " + x.text + " to i32");
+                    const std::string hi_sh = tmp_expr(
+                        "lshr i64 " + x.text + ", 32");
+                    const std::string hi = tmp_expr(
+                        "trunc i64 " + hi_sh + " to i32");
+                    const std::string rlo = tmp_expr(
+                        "call i32 @aurora.brev(i32 " + hi + ")");
+                    const std::string rhi = tmp_expr(
+                        "call i32 @aurora.brev(i32 " + lo + ")");
+                    const std::string lo64 = tmp_expr(
+                        "zext i32 " + rlo + " to i64");
+                    const std::string hi64 = tmp_expr(
+                        "zext i32 " + rhi + " to i64");
+                    const std::string hi_shl = tmp_expr(
+                        "shl i64 " + hi64 + ", 32");
+                    out->ty = "i64";
+                    out->text = tmp_expr("or i64 " + lo64 + ", " + hi_shl);
+                }
+                out->uniform = x.uniform;
+                return true;
+            }
+            // OpBitCount: popcount across the 32-bit halves, then widen or
+            // truncate to the declared result width.
+            std::string count;
+            if (!awide) {
+                count = tmp_expr("call i32 @aurora.popc(i32 " + x.text +
+                                 ")");
+            } else {
+                const std::string lo = tmp_expr(
+                    "trunc i64 " + x.text + " to i32");
+                const std::string hi_sh = tmp_expr(
+                    "lshr i64 " + x.text + ", 32");
+                const std::string hi = tmp_expr(
+                    "trunc i64 " + hi_sh + " to i32");
+                const std::string p0 = tmp_expr(
+                    "call i32 @aurora.popc(i32 " + lo + ")");
+                const std::string p1 = tmp_expr(
+                    "call i32 @aurora.popc(i32 " + hi + ")");
+                count = tmp_expr("add i32 " + p0 + ", " + p1);
+            }
+            out->ty = rty;
+            out->uniform = x.uniform;
+            if (rwidth == 64)
+                out->text = tmp_expr("zext i32 " + count + " to i64");
+            else
+                out->text = count;
+            return true;
+        };
+
+        if (!is_vec) {
+            Emitted out;
+            if (!scalar_op(a, &out)) return false;
+            values_[result_id] = out;
+            return true;
+        }
+        Emitted out;
+        out.ty = rty;
+        out.uniform = a.uniform;
+        for (uint32_t c = 0; c < ncomp; ++c) {
+            Emitted ce;
+            if (!scalar_op(a.comp(c), &ce)) return false;
+            out.comps.push_back(ce);
+            out.uniform = out.uniform && ce.uniform;
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
+    bool extended_arith(const Insn& ins, std::string* error) {
+        if (ins.args.size() != 4)
+            return fail(error, "malformed extended integer arithmetic op");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt || rt->kind != Type::Struct || rt->members.size() != 2)
+            return fail(error,
+                        "extended integer arithmetic result must be a "
+                        "two-member struct");
+        auto shape = [&](uint32_t tid, uint32_t* width, uint32_t* count) -> bool {
+            const Type* t = type_of(tid);
+            if (!t) return false;
+            if (t->kind == Type::Int) {
+                *width = t->width;
+                *count = 1;
+                return true;
+            }
+            if (t->kind == Type::Vector) {
+                const Type* e = type_of(t->elem);
+                if (!e || e->kind != Type::Int) return false;
+                *width = e->width;
+                *count = t->count;
+                return true;
+            }
+            return false;
+        };
+        uint32_t w0 = 0, c0 = 0, w1 = 0, c1 = 0;
+        if (!shape(rt->members[0], &w0, &c0) ||
+            !shape(rt->members[1], &w1, &c1) || w0 != w1 || c0 != c1 ||
+            (w0 != 32 && w0 != 64))
+            return fail(error,
+                        "extended integer arithmetic requires matching "
+                        "32/64-bit integer struct members");
+        const uint32_t width = w0;
+        const uint32_t ncomp = c0;
+        const std::string ty = width == 64 ? "i64" : "i32";
+        Emitted a, b;
+        if (!operand(ins.args[2], &a, error) ||
+            !operand(ins.args[3], &b, error))
+            return false;
+        if (ncomp == 1) {
+            if (a.is_vector() || b.is_vector() || a.ty != ty || b.ty != ty)
+                return fail(error, "extended integer arithmetic operands must "
+                                   "be scalar integers of the result width");
+        } else {
+            if (!a.is_vector() || !b.is_vector() || a.count() != ncomp ||
+                b.count() != ncomp || a.ty != ty || b.ty != ty)
+                return fail(error, "extended integer arithmetic vector "
+                                   "operands must match the result shape");
+        }
+
+        auto scalar_op = [&](const Emitted& x, const Emitted& y,
+                             Emitted* low_out, Emitted* high_out) -> bool {
+            if (ins.op == OpIAddCarry || ins.op == OpISubBorrow) {
+                const bool add = ins.op == OpIAddCarry;
+                const std::string first = tmp_expr(
+                    std::string(add ? "add " : "sub ") + ty + " " +
+                    x.text + ", " + y.text);
+                const std::string pred = add
+                    ? tmp_expr("icmp ult " + ty + " " + first + ", " +
+                               x.text)
+                    : tmp_expr("icmp ult " + ty + " " + x.text + ", " +
+                               y.text);
+                const std::string flag = tmp_expr(
+                    "select i1 " + pred + ", " + ty + " 1, " + ty + " 0");
+                low_out->ty = ty;
+                low_out->text = first;
+                low_out->uniform = x.uniform && y.uniform;
+                high_out->ty = ty;
+                high_out->text = flag;
+                high_out->uniform = x.uniform && y.uniform;
+                return true;
+            }
+            const bool is_signed = ins.op == OpSMulExtended;
+            if (width == 32) {
+                std::string wa, wb;
+                if (is_signed) {
+                    wa = tmp_expr("sext i32 " + x.text + " to i64");
+                    wb = tmp_expr("sext i32 " + y.text + " to i64");
+                } else {
+                    wa = tmp_expr("zext i32 " + x.text + " to i64");
+                    wb = tmp_expr("zext i32 " + y.text + " to i64");
+                }
+                const std::string prod =
+                    tmp_expr("mul i64 " + wa + ", " + wb);
+                const std::string lo =
+                    tmp_expr("trunc i64 " + prod + " to i32");
+                const std::string hi_sh =
+                    tmp_expr("lshr i64 " + prod + ", 32");
+                const std::string hi =
+                    tmp_expr("trunc i64 " + hi_sh + " to i32");
+                low_out->ty = "i32";
+                low_out->text = lo;
+                low_out->uniform = x.uniform && y.uniform;
+                high_out->ty = "i32";
+                high_out->text = hi;
+                high_out->uniform = x.uniform && y.uniform;
+                return true;
+            }
+            // 64x64 -> 128 partial-product decomposition with the existing
+            // 64-bit MUL64 low-product, shifts and adds.
+            std::string corr;
+            if (is_signed) {
+                const std::string sa =
+                    tmp_expr("icmp slt i64 " + x.text + ", 0");
+                const std::string sb =
+                    tmp_expr("icmp slt i64 " + y.text + ", 0");
+                const std::string ta = tmp_expr(
+                    "select i1 " + sa + ", i64 " + y.text + ", i64 0");
+                const std::string tb = tmp_expr(
+                    "select i1 " + sb + ", i64 " + x.text + ", i64 0");
+                corr = tmp_expr("add i64 " + ta + ", " + tb);
+            }
+            const std::string alo32 =
+                tmp_expr("trunc i64 " + x.text + " to i32");
+            const std::string ahi_sh =
+                tmp_expr("lshr i64 " + x.text + ", 32");
+            const std::string ahi32 =
+                tmp_expr("trunc i64 " + ahi_sh + " to i32");
+            const std::string blo32 =
+                tmp_expr("trunc i64 " + y.text + " to i32");
+            const std::string bhi_sh =
+                tmp_expr("lshr i64 " + y.text + ", 32");
+            const std::string bhi32 =
+                tmp_expr("trunc i64 " + bhi_sh + " to i32");
+            const std::string alo =
+                tmp_expr("zext i32 " + alo32 + " to i64");
+            const std::string ahi =
+                tmp_expr("zext i32 " + ahi32 + " to i64");
+            const std::string blo =
+                tmp_expr("zext i32 " + blo32 + " to i64");
+            const std::string bhi =
+                tmp_expr("zext i32 " + bhi32 + " to i64");
+            const std::string p01 =
+                tmp_expr("mul i64 " + alo + ", " + bhi);
+            const std::string p10 =
+                tmp_expr("mul i64 " + ahi + ", " + blo);
+            const std::string p00 =
+                tmp_expr("mul i64 " + alo + ", " + blo);
+            const std::string p11 =
+                tmp_expr("mul i64 " + ahi + ", " + bhi);
+            const std::string mid = tmp_expr("add i64 " + p01 + ", " + p10);
+            const std::string mid_carry_p =
+                tmp_expr("icmp ult i64 " + mid + ", " + p01);
+            const std::string mid_carry = tmp_expr(
+                "select i1 " + mid_carry_p + ", i64 1, i64 0");
+            const std::string mid_carry_sh =
+                tmp_expr("shl i64 " + mid_carry + ", 32");
+            const std::string mid_shl = tmp_expr("shl i64 " + mid + ", 32");
+            const std::string lo = tmp_expr("add i64 " + p00 + ", " +
+                                            mid_shl);
+            const std::string lo_carry_p =
+                tmp_expr("icmp ult i64 " + lo + ", " + p00);
+            const std::string lo_carry = tmp_expr(
+                "select i1 " + lo_carry_p + ", i64 1, i64 0");
+            const std::string mid_hi = tmp_expr("lshr i64 " + mid + ", 32");
+            const std::string hi_tmp = tmp_expr("add i64 " + p11 + ", " +
+                                                mid_hi);
+            const std::string hi_adj = tmp_expr("add i64 " + hi_tmp + ", " +
+                                                mid_carry_sh);
+            const std::string hi = tmp_expr("add i64 " + hi_adj + ", " +
+                                            lo_carry);
+            std::string hi_final = hi;
+            if (is_signed)
+                hi_final = tmp_expr("sub i64 " + hi + ", " + corr);
+            low_out->ty = "i64";
+            low_out->text = lo;
+            low_out->uniform = x.uniform && y.uniform;
+            high_out->ty = "i64";
+            high_out->text = hi_final;
+            high_out->uniform = x.uniform && y.uniform;
+            return true;
+        };
+
+        if (ncomp == 1) {
+            Emitted f0, f1;
+            if (!scalar_op(a, b, &f0, &f1)) return false;
+            Emitted tup;
+            tup.tuple = true;
+            tup.ty = ty;
+            tup.uniform = a.uniform && b.uniform;
+            tup.comps.push_back(f0);
+            tup.comps.push_back(f1);
+            values_[result_id] = tup;
+            return true;
+        }
+        Emitted f0, f1;
+        f0.ty = ty;
+        f1.ty = ty;
+        f0.uniform = f1.uniform = a.uniform && b.uniform;
+        for (uint32_t c = 0; c < ncomp; ++c) {
+            Emitted lo, hi;
+            if (!scalar_op(a.comp(c), b.comp(c), &lo, &hi)) return false;
+            f0.comps.push_back(lo);
+            f1.comps.push_back(hi);
+            f0.uniform = f0.uniform && lo.uniform;
+            f1.uniform = f1.uniform && hi.uniform;
+        }
+        Emitted tup;
+        tup.tuple = true;
+        tup.ty = ty;
+        tup.uniform = f0.uniform && f1.uniform;
+        tup.comps.push_back(f0);
+        tup.comps.push_back(f1);
+        values_[result_id] = tup;
         return true;
     }
 
@@ -5109,14 +5697,200 @@ private:
         return true;
     }
 
+    // Exact 64-bit integer <-> binary32 conversions emitted as integer
+    // bit-manipulation sequences.  This keeps the operation portable across
+    // the RefBackend and the RTL SimBackend without relying on the unimplemented
+    // F2I64/I2F64 FP words; integer->float rounds to nearest even and
+    // float->integer truncates toward zero with the same saturating bounds as
+    // the 32-bit conversions (NaN -> 0).
+    bool emit_i64_to_f32(const Emitted& a, bool is_signed, Emitted* out,
+                         std::string* error) {
+        if (a.ty != "i64")
+            return fail(error, "64-bit integer to float conversion needs an "
+                               "i64 operand");
+        std::string mag = a.text;
+        std::string sign_pred;
+        if (is_signed) {
+            sign_pred =
+                tmp_expr("icmp slt i64 " + a.text + ", 0");
+            const std::string neg = tmp_expr("sub i64 0, " + a.text);
+            mag = tmp_expr("select i1 " + sign_pred + ", i64 " + neg +
+                           ", i64 " + a.text);
+        }
+        const std::string lo = tmp_expr("trunc i64 " + mag + " to i32");
+        const std::string hi_sh = tmp_expr("lshr i64 " + mag + ", 32");
+        const std::string hi = tmp_expr("trunc i64 " + hi_sh + " to i32");
+        const std::string clz_lo =
+            tmp_expr("call i32 @aurora.clz(i32 " + lo + ")");
+        const std::string clz_hi =
+            tmp_expr("call i32 @aurora.clz(i32 " + hi + ")");
+        const std::string hi_zero = tmp_expr("icmp eq i32 " + hi + ", 0");
+        const std::string p_hi = tmp_expr("sub i32 63, " + clz_hi);
+        const std::string p_lo = tmp_expr("sub i32 31, " + clz_lo);
+        const std::string p = tmp_expr("select i1 " + hi_zero + ", i32 " +
+                                       p_lo + ", i32 " + p_hi);
+        const std::string is_small =
+            tmp_expr("icmp sle i32 " + p + ", 23");
+
+        const std::string one64 = tmp_expr("add i64 0, 1");
+        const std::string sh_i = tmp_expr("sub i32 " + p + ", 23");
+        const std::string sh_m = tmp_expr("and i32 " + sh_i + ", 63");
+        const std::string sh64 = tmp_expr("zext i32 " + sh_m + " to i64");
+        const std::string keep = tmp_expr("lshr i64 " + mag + ", " + sh64);
+        const std::string one_sh = tmp_expr("shl i64 " + one64 + ", " + sh64);
+        const std::string rem_mask = tmp_expr("sub i64 " + one_sh + ", 1");
+        const std::string rem = tmp_expr("and i64 " + mag + ", " + rem_mask);
+        const std::string sh_m1_i = tmp_expr("sub i64 " + sh64 + ", 1");
+        const std::string sh_m1 = tmp_expr("and i64 " + sh_m1_i + ", 63");
+        const std::string half = tmp_expr("shl i64 " + one64 + ", " + sh_m1);
+        const std::string rm_gt = tmp_expr("icmp ugt i64 " + rem + ", " +
+                                           half);
+        const std::string rm_eq = tmp_expr("icmp eq i64 " + rem + ", " +
+                                           half);
+        const std::string odd = tmp_expr("and i64 " + keep + ", 1");
+        const std::string tie = tmp_expr("select i1 " + rm_eq + ", i64 " +
+                                         odd + ", i64 0");
+        const std::string inc = tmp_expr("select i1 " + rm_gt +
+                                         ", i64 1, i64 " + tie);
+        const std::string keep_r = tmp_expr("add i64 " + keep + ", " + inc);
+        const std::string carry =
+            tmp_expr("icmp uge i64 " + keep_r + ", 16777216");
+        const std::string keep_f = tmp_expr("select i1 " + carry +
+                                            ", i64 8388608, i64 " + keep_r);
+        const std::string p_plus = tmp_expr("add i32 " + p + ", 1");
+        const std::string p_adj = tmp_expr("select i1 " + carry + ", i32 " +
+                                           p_plus + ", i32 " + p);
+        const std::string exp_h_i = tmp_expr("add i32 " + p_adj + ", 127");
+        const std::string exp_h = tmp_expr("shl i32 " + exp_h_i + ", 23");
+        const std::string mant_h64 =
+            tmp_expr("and i64 " + keep_f + ", 8388607");
+        const std::string mant_h =
+            tmp_expr("trunc i64 " + mant_h64 + " to i32");
+        const std::string bits_h =
+            tmp_expr("or i32 " + exp_h + ", " + mant_h);
+
+        const std::string left_i = tmp_expr("sub i32 23, " + p);
+        const std::string left_m = tmp_expr("and i32 " + left_i + ", 63");
+        const std::string left64 = tmp_expr("zext i32 " + left_m + " to i64");
+        const std::string mag_l = tmp_expr("shl i64 " + mag + ", " + left64);
+        const std::string mant_l64 =
+            tmp_expr("and i64 " + mag_l + ", 8388607");
+        const std::string mant_l =
+            tmp_expr("trunc i64 " + mant_l64 + " to i32");
+        const std::string exp_l_i = tmp_expr("add i32 " + p + ", 127");
+        const std::string exp_l = tmp_expr("shl i32 " + exp_l_i + ", 23");
+        const std::string bits_l =
+            tmp_expr("or i32 " + exp_l + ", " + mant_l);
+        std::string bits = tmp_expr("select i1 " + is_small + ", i32 " +
+                                    bits_l + ", i32 " + bits_h);
+        if (is_signed) {
+            const std::string sgn = tmp_expr("select i1 " + sign_pred +
+                                             ", i32 -2147483648, i32 0");
+            bits = tmp_expr("or i32 " + bits + ", " + sgn);
+        }
+        const std::string mag_zero =
+            tmp_expr("icmp eq i64 " + mag + ", 0");
+        const std::string bits_z = tmp_expr("select i1 " + mag_zero +
+                                            ", i32 0, i32 " + bits);
+        out->ty = "float";
+        out->uniform = a.uniform;
+        out->text = tmp_expr("bitcast i32 " + bits_z + " to float");
+        return true;
+    }
+
+    bool emit_f32_to_i64(const Emitted& a, bool is_signed, Emitted* out,
+                         std::string* error) {
+        if (a.ty != "float")
+            return fail(error, "float to 64-bit integer conversion needs a "
+                               "32-bit float operand");
+        const std::string bits =
+            tmp_expr("bitcast float " + a.text + " to i32");
+        const std::string sign = tmp_expr("lshr i32 " + bits + ", 31");
+        const std::string sign_neg =
+            tmp_expr("icmp ne i32 " + sign + ", 0");
+        const std::string absb =
+            tmp_expr("and i32 " + bits + ", 2147483647");
+        const std::string exp = tmp_expr("lshr i32 " + absb + ", 23");
+        const std::string frac = tmp_expr("and i32 " + absb + ", 8388607");
+        const std::string is_ff = tmp_expr("icmp eq i32 " + exp + ", 255");
+        const std::string frac_nz = tmp_expr("icmp ne i32 " + frac + ", 0");
+        const std::string e_raw = tmp_expr("sub i32 " + exp + ", 127");
+        const std::string e_neg = tmp_expr("icmp slt i32 " + e_raw + ", 0");
+        const std::string e_pos =
+            tmp_expr("select i1 " + e_neg + ", i32 0, i32 " + e_raw);
+        const std::string mant = tmp_expr("or i32 " + frac + ", 8388608");
+        const std::string mant64 = tmp_expr("zext i32 " + mant + " to i64");
+        const std::string e_ge23 =
+            tmp_expr("icmp sge i32 " + e_pos + ", 23");
+        const std::string lsh_i = tmp_expr("sub i32 " + e_pos + ", 23");
+        const std::string lsh_m = tmp_expr("and i32 " + lsh_i + ", 63");
+        const std::string lsh = tmp_expr("zext i32 " + lsh_m + " to i64");
+        const std::string rsh_i = tmp_expr("sub i32 23, " + e_pos);
+        const std::string rsh_m = tmp_expr("and i32 " + rsh_i + ", 63");
+        const std::string rsh = tmp_expr("zext i32 " + rsh_m + " to i64");
+        const std::string mag_l =
+            tmp_expr("shl i64 " + mant64 + ", " + lsh);
+        const std::string mag_r =
+            tmp_expr("lshr i64 " + mant64 + ", " + rsh);
+        const std::string mag = tmp_expr("select i1 " + e_ge23 + ", i64 " +
+                                         mag_l + ", i64 " + mag_r);
+
+        std::string finite;
+        std::string inf_val;
+        if (is_signed) {
+            const std::string neg_mag = tmp_expr("sub i64 0, " + mag);
+            const std::string norm =
+                tmp_expr("select i1 " + sign_neg + ", i64 " + neg_mag +
+                         ", i64 " + mag);
+            const std::string zero =
+                tmp_expr("select i1 " + e_neg + ", i64 0, i64 " + norm);
+            const std::string e_big =
+                tmp_expr("icmp sge i32 " + e_pos + ", 63");
+            const std::string sat = tmp_expr(
+                "select i1 " + sign_neg +
+                ", i64 -9223372036854775808, i64 9223372036854775807");
+            finite = tmp_expr("select i1 " + e_big + ", i64 " + sat +
+                              ", i64 " + zero);
+            inf_val = sat;
+        } else {
+            const std::string sat =
+                tmp_expr("select i1 " + sign_neg + ", i64 0, i64 -1");
+            const std::string small =
+                tmp_expr("select i1 " + e_neg + ", i64 0, i64 " + mag);
+            const std::string finite_neg =
+                tmp_expr("select i1 " + sign_neg + ", i64 0, i64 " + small);
+            const std::string e_big =
+                tmp_expr("icmp sge i32 " + e_pos + ", 64");
+            finite = tmp_expr("select i1 " + e_big + ", i64 " + sat +
+                              ", i64 " + finite_neg);
+            inf_val = sat;
+        }
+        const std::string ff_val =
+            tmp_expr("select i1 " + frac_nz + ", i64 0, i64 " + inf_val);
+        out->ty = "i64";
+        out->uniform = a.uniform;
+        out->text = tmp_expr("select i1 " + is_ff + ", i64 " + ff_val +
+                             ", i64 " + finite);
+        return true;
+    }
+
     bool convert_scalar(uint16_t op, uint32_t type_id, const Emitted& a,
                         Emitted* out, std::string* error) {
         const Type* t = type_of(type_id);
         if (!t) return fail(error, "conversion result has an unknown type");
+        if (a.ty == "double" || (t->kind == Type::Float && t->width == 64))
+            return fail(error, "64-bit floating point (Float64) is not "
+                               "supported by the Aurora shader subset");
         out->uniform = a.uniform;
         switch (op) {
             case OpBitcast: {
-                if (t->kind == Type::Float && t->width == 32 && a.ty == "i32") {
+                if ((t->kind == Type::Float && t->width == 64) ||
+                    a.ty == "double")
+                    return fail(error, "64-bit floating point (Float64) is "
+                                       "not supported by the Aurora shader "
+                                       "subset");
+                if (t->kind == Type::Float && t->width == 32 &&
+                    a.ty == "i32") {
                     out->ty = "float";
                     out->text =
                         tmp_expr("bitcast i32 " + a.text + " to float");
@@ -5129,6 +5903,12 @@ private:
                         tmp_expr("bitcast float " + a.text + " to i32");
                     return true;
                 }
+                if ((t->kind == Type::Int && t->width == 64 &&
+                     a.ty != "i64") ||
+                    (t->kind == Type::Float && t->width == 32 &&
+                     a.ty != "float" && a.ty != "i32"))
+                    return fail(error, "OpBitcast operand and result widths "
+                                       "do not match");
                 out->ty = a.ty;
                 out->text = tmp_expr("add " + a.ty + " " + a.text + ", 0");
                 return true;
@@ -5181,23 +5961,45 @@ private:
                                    "float conversions");
             case OpConvertSToF:
             case OpConvertUToF:
+                if (t->kind != Type::Float || t->width != 32)
+                    return fail(error, "OpConvertSToF/UToF supports only a "
+                                       "32-bit float result");
+                if (a.ty == "i64")
+                    return emit_i64_to_f32(
+                        a, op == OpConvertSToF, out, error);
+                if (a.ty == "double")
+                    return fail(error, "64-bit floating point (Float64) is "
+                                       "not supported by the Aurora shader "
+                                       "subset");
                 out->ty = "float";
                 out->text = tmp_expr(
                     std::string(op == OpConvertSToF ? "sitofp" : "uitofp") +
-                    " i32 " + a.text + " to float");
+                    " " + a.ty + " " + a.text + " to float");
                 return true;
             case OpConvertFToS:
             case OpConvertFToU:
+                if (t->kind != Type::Int)
+                    return fail(error, "OpConvertFToS/FToU result must be "
+                                       "integer");
+                if (t->width == 64)
+                    return emit_f32_to_i64(
+                        a, op == OpConvertFToS, out, error);
+                if (a.ty == "double")
+                    return fail(error, "64-bit floating point (Float64) is "
+                                       "not supported by the Aurora shader "
+                                       "subset");
                 out->ty = "i32";
                 out->text = tmp_expr(
                     std::string(op == OpConvertFToS ? "fptosi" : "fptoui") +
-                    " float " + a.text + " to i32");
+                    " " + a.ty + " " + a.text + " to i32");
                 return true;
             case OpSConvert:
             case OpUConvert:
-                if (t->kind != Type::Int)
-                    return fail(error, "SConvert/UConvert result must be "
-                                       "integer");
+                if (t->kind != Type::Int ||
+                    (t->width != 8 && t->width != 16 && t->width != 32 &&
+                     t->width != 64))
+                    return fail(error, "SConvert/UConvert result must be an "
+                                       "8/16/32/64-bit integer");
                 if (t->width <= 32) {
                     out->ty = "i32";
                     if (a.ty == "i64") {
@@ -5282,6 +6084,12 @@ private:
         if (!operand(ins.args[2], &cur, error)) return false;
         for (size_t k = 3; k < ins.args.size(); ++k) {
             const uint32_t idx = ins.args[k];
+            if (cur.tuple) {
+                if (idx >= 2)
+                    return fail(error, "aggregate extract index out of range");
+                cur = cur.comps[idx];
+                continue;
+            }
             if (cur.is_matrix()) {
                 if (idx >= cur.comps.size() / cur.rows)
                     return fail(error, "matrix extract column out of range");
@@ -6729,14 +7537,135 @@ private:
         };
         auto int_binary = [&](const char* fn) -> bool {
             if (!need(2)) return false;
+            if (a[0].ty == "i64" || a[1].ty == "i64") {
+                if (a[0].ty != "i64" || a[1].ty != "i64")
+                    return fail(error, std::string("GLSL.std.450 ") + fn +
+                                           " needs matching integer widths");
+                const bool is_min =
+                    std::strcmp(fn, "imin") == 0 ||
+                    std::strcmp(fn, "umin") == 0;
+                const bool is_signed =
+                    std::strcmp(fn, "imin") == 0 ||
+                    std::strcmp(fn, "imax") == 0;
+                const std::string pred = is_min
+                    ? (is_signed ? "slt" : "ult")
+                    : (is_signed ? "sgt" : "ugt");
+                const std::string c = tmp_expr(
+                    "icmp " + pred + " i64 " + a[0].text + ", " +
+                    a[1].text);
+                out->ty = "i64";
+                out->uniform = a[0].uniform && a[1].uniform;
+                out->text = tmp_expr(
+                    "select i1 " + c + ", i64 " + a[0].text + ", i64 " +
+                    a[1].text);
+                return true;
+            }
             if (a[0].ty != "i32" || a[1].ty != "i32")
                 return fail(error, std::string("GLSL.std.450 ") + fn +
-                                       " needs 32-bit integer operands");
+                                       " needs 32/64-bit integer operands");
             out->ty = "i32";
             out->uniform = a[0].uniform && a[1].uniform;
             out->text = tmp_expr(std::string("call i32 @aurora.") + fn +
                                  "(i32 " + a[0].text + ", i32 " + a[1].text +
                                  ")");
+            return true;
+        };
+        auto find_bit = [&](uint32_t which) -> bool {
+            if (!need(1)) return false;
+            const Emitted& v = a[0];
+            if (v.ty != "i32" && v.ty != "i64")
+                return fail(error, "GLSL.std.450 FindILsb/FindSMsb/FindUMsb "
+                                   "needs a 32/64-bit integer operand");
+            if (t->kind != Type::Int || (t->width != 32 && t->width != 64))
+                return fail(error, "GLSL.std.450 Find* result must be a "
+                                   "32/64-bit integer");
+            const bool wide = v.ty == "i64";
+            std::string lo = v.text;
+            std::string hi;
+            if (wide) {
+                const std::string hi_sh =
+                    tmp_expr("lshr i64 " + v.text + ", 32");
+                lo = tmp_expr("trunc i64 " + v.text + " to i32");
+                hi = tmp_expr("trunc i64 " + hi_sh + " to i32");
+            }
+            std::string idx;
+            if (which == GlslFindILsb) {
+                if (!wide) {
+                    const std::string nz =
+                        tmp_expr("icmp ne i32 " + v.text + ", 0");
+                    const std::string ctz =
+                        tmp_expr("call i32 @aurora.ctz(i32 " + v.text +
+                                 ")");
+                    idx = tmp_expr("select i1 " + nz + ", i32 " + ctz +
+                                   ", i32 -1");
+                } else {
+                    const std::string lo_nz =
+                        tmp_expr("icmp ne i32 " + lo + ", 0");
+                    const std::string hi_nz =
+                        tmp_expr("icmp ne i32 " + hi + ", 0");
+                    const std::string lo_ctz =
+                        tmp_expr("call i32 @aurora.ctz(i32 " + lo + ")");
+                    const std::string hi_ctz =
+                        tmp_expr("call i32 @aurora.ctz(i32 " + hi + ")");
+                    const std::string hi_pos =
+                        tmp_expr("add i32 " + hi_ctz + ", 32");
+                    const std::string pick_hi = tmp_expr(
+                        "select i1 " + hi_nz + ", i32 " + hi_pos +
+                        ", i32 -1");
+                    idx = tmp_expr("select i1 " + lo_nz + ", i32 " +
+                                   lo_ctz + ", i32 " + pick_hi);
+                }
+            } else {
+                std::string src = v.text;
+                if (which == GlslFindSMsb) {
+                    const std::string neg =
+                        tmp_expr("icmp slt " + v.ty + " " + v.text + ", 0");
+                    const std::string inv = tmp_expr(
+                        "xor " + v.ty + " " + v.text + ", -1");
+                    src = tmp_expr("select i1 " + neg + ", " + v.ty + " " +
+                                   inv + ", " + v.ty + " " + v.text);
+                    if (wide) {
+                        const std::string hi_sh =
+                            tmp_expr("lshr i64 " + src + ", 32");
+                        lo = tmp_expr("trunc i64 " + src + " to i32");
+                        hi = tmp_expr("trunc i64 " + hi_sh + " to i32");
+                    }
+                }
+                if (!wide) {
+                    const std::string nz =
+                        tmp_expr("icmp ne i32 " + src + ", 0");
+                    const std::string clz =
+                        tmp_expr("call i32 @aurora.clz(i32 " + src + ")");
+                    const std::string msb =
+                        tmp_expr("sub i32 31, " + clz);
+                    idx = tmp_expr("select i1 " + nz + ", i32 " + msb +
+                                   ", i32 -1");
+                } else {
+                    const std::string lo_nz =
+                        tmp_expr("icmp ne i32 " + lo + ", 0");
+                    const std::string hi_nz =
+                        tmp_expr("icmp ne i32 " + hi + ", 0");
+                    const std::string clz_lo =
+                        tmp_expr("call i32 @aurora.clz(i32 " + lo + ")");
+                    const std::string clz_hi =
+                        tmp_expr("call i32 @aurora.clz(i32 " + hi + ")");
+                    const std::string msb_lo =
+                        tmp_expr("sub i32 31, " + clz_lo);
+                    const std::string msb_hi =
+                        tmp_expr("sub i32 63, " + clz_hi);
+                    const std::string pick_lo = tmp_expr(
+                        "select i1 " + lo_nz + ", i32 " + msb_lo +
+                        ", i32 -1");
+                    idx = tmp_expr("select i1 " + hi_nz + ", i32 " +
+                                   msb_hi + ", i32 " + pick_lo);
+                }
+            }
+            out->ty = t->width == 64 ? "i64" : "i32";
+            out->uniform = v.uniform;
+            if (t->width == 64)
+                out->text = tmp_expr("sext i32 " + idx + " to i64");
+            else
+                out->text = idx;
             return true;
         };
         switch (op) {
@@ -6752,10 +7681,43 @@ private:
                 return float_unary("fceil");
             case GlslFract:
                 return float_unary("ffract");
+            case GlslSSign:
+                if (!need(1)) return false;
+                if (a[0].ty != "i32" && a[0].ty != "i64")
+                    return fail(error, "GLSL.std.450 SSign needs a 32/64-bit "
+                                       "integer operand");
+                {
+                    const std::string ty = a[0].ty;
+                    const std::string neg = tmp_expr(
+                        "icmp slt " + ty + " " + a[0].text + ", 0");
+                    const std::string pos = tmp_expr(
+                        "icmp sgt " + ty + " " + a[0].text + ", 0");
+                    const std::string nz = tmp_expr(
+                        "select i1 " + neg + ", " + ty + " -1, " + ty +
+                        " 0");
+                    out->ty = ty;
+                    out->uniform = a[0].uniform;
+                    out->text = tmp_expr(
+                        "select i1 " + pos + ", " + ty + " 1, " + ty + " " +
+                        nz);
+                    return true;
+                }
             case GlslSAbs:
                 if (!need(1)) return false;
+                if (a[0].ty == "i64") {
+                    const std::string neg =
+                        tmp_expr("sub i64 0, " + a[0].text);
+                    const std::string lt =
+                        tmp_expr("icmp slt i64 " + a[0].text + ", 0");
+                    out->ty = "i64";
+                    out->uniform = a[0].uniform;
+                    out->text = tmp_expr(
+                        "select i1 " + lt + ", i64 " + neg + ", i64 " +
+                        a[0].text);
+                    return true;
+                }
                 if (a[0].ty != "i32")
-                    return fail(error, "GLSL.std.450 SAbs needs a 32-bit "
+                    return fail(error, "GLSL.std.450 SAbs needs a 32/64-bit "
                                        "integer operand");
                 out->ty = "i32";
                 out->uniform = a[0].uniform;
@@ -6793,6 +7755,30 @@ private:
             case GlslSClamp:
             case GlslUClamp: {
                 if (!need(3)) return false;
+                if (a[0].ty == "i64" || a[1].ty == "i64" || a[2].ty == "i64") {
+                    for (const Emitted& e : a)
+                        if (e.ty != "i64")
+                            return fail(error, "GLSL.std.450 i64 clamp needs "
+                                               "matching 64-bit integer "
+                                               "operands");
+                    const bool sign = op == GlslSClamp;
+                    const std::string hi_pred = tmp_expr(
+                        std::string("icmp ") + (sign ? "sgt" : "ugt") +
+                        " i64 " + a[0].text + ", " + a[1].text);
+                    const std::string lo = tmp_expr(
+                        "select i1 " + hi_pred + ", i64 " + a[0].text +
+                        ", i64 " + a[1].text);
+                    const std::string lo_pred = tmp_expr(
+                        std::string("icmp ") + (sign ? "slt" : "ult") +
+                        " i64 " + lo + ", " + a[2].text);
+                    out->ty = "i64";
+                    out->uniform =
+                        a[0].uniform && a[1].uniform && a[2].uniform;
+                    out->text = tmp_expr(
+                        "select i1 " + lo_pred + ", i64 " + lo + ", i64 " +
+                        a[2].text);
+                    return true;
+                }
                 for (const Emitted& e : a)
                     if (e.ty != "i32")
                         return fail(error, "GLSL.std.450 integer clamp needs "
@@ -6810,6 +7796,10 @@ private:
                     a[2].text + ")");
                 return true;
             }
+            case GlslFindILsb:
+            case GlslFindSMsb:
+            case GlslFindUMsb:
+                return find_bit(op);
             default:
                 return fail(error, "GLSL.std.450 instruction " +
                                        std::to_string(op) +
@@ -7076,6 +8066,18 @@ private:
             case OpLogicalOr:
                 return fail(error, "logical arithmetic on bool values is not "
                                    "supported");
+            case OpBitFieldInsert:
+            case OpBitFieldSExtract:
+            case OpBitFieldUExtract:
+                return bitfield_insn(ins, error);
+            case OpBitReverse:
+            case OpBitCount:
+                return bit_ops(ins, error);
+            case OpIAddCarry:
+            case OpISubBorrow:
+            case OpUMulExtended:
+            case OpSMulExtended:
+                return extended_arith(ins, error);
             case OpNot: {
                 Emitted a;
                 if (!operand(ins.args[2], &a, error)) return false;

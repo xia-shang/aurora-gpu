@@ -607,9 +607,13 @@ split/merge, 64-bit line coalescing, RTL + compiler + `SimBackend`) lands as
 G2.8; G2.9 adds bounded 64-bit shared loads/stores (`int64_shared`:
 `LDS.64`/`STS.64`); G2.9b extends 64-bit atomics to all eight selectors on
 global `ATOM`/`RED` and shared `ATOMS` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`,
-`.U64`/`.S64` MIN/MAX).  128-bit/saturating results, 16-byte/vector memory,
-scoped class-7 RTL forms, gem5 updates for the new ops and `shaderInt64`
-advertisement stay deferred.  They pass the emulator corpus (391 tests, 5 skipped), the host
+`.U64`/`.S64` MIN/MAX).  G5.x completes the scalar SPIR-V 64-bit breadth
+(bitfield/bitreverse/bitcount, carry/borrow/extended multiply, rotates,
+GLSL builtins, exact i64<->f32 conversions, 64-bit push constants, `u64vec2`
+storage layout, compute/vertex/fragment) and advertises `shaderInt64`; 128-bit/
+saturating results, 16-byte/128-bit vector memory, 64-bit graphics stage I/O,
+`Float64`, scoped class-7 RTL forms and gem5 updates for the new ops remain
+deferred.  They pass the emulator corpus (391 tests, 5 skipped), the host
 interpreter differential (27/27 vectors) and the native gem5 L0 gate
 (`run_arch_gate.sh --strict`, 27/27 vectors).
 **Remaining G1 work is not done** — the weak/TSO memory system, the v2-L
@@ -708,9 +712,13 @@ non-atomic two-word split contract.  G2.9 adds bounded 64-bit shared
 loads/stores (`int64_shared`: `LDS.64`/`STS.64`) and all-selector 64-bit global/shared
 atomics (`atomic64`, `atomic64_breadth`: `ATOM`/`RED`/`ATOMS` `.U64`/`.S64`
 ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS) with atomic little-endian word-pair RMW;
-16-byte atomics, saturating/128-bit forms, 128-bit vector memory and
-unstructured i64 CFG remain rejected loudly, and `shaderInt64` stays
-unadvertised.
+G5.x adds scalar 64-bit bitfield/bit-reverse/count, carry/borrow and extended
+multiply, rotates, GLSL min/max/clamp/abs/sign/find-bit builtins, exact
+i64<->f32 conversions, 64-bit push constants, `u64vec2` storage layout and
+vertex/fragment staging coverage, and the ICD advertises `shaderInt64` for
+that bounded scalar surface.  16-byte atomics, saturating/128-bit forms,
+64-bit graphics stage I/O, `Float64` conversions, 128-bit vector memory and
+unstructured i64 CFG remain rejected loudly.
 Evidence/commands:
 `ctest --test-dir build/vulkan` now has 84 CTest entries; the host slice is
 37 pass + 1 skip, and the targeted RTL rows (`demo_*_sim`,
@@ -742,8 +750,8 @@ lowering quality.
 | G2.5 | Subgroup and cooperative-matrix intrinsics lower to AISA MMA; vertex/fragment shaders for the graphics path. | Lowering tests + pixel-exact triangle/cube. | Done on RefBackend: MMA.M16N8K16 INT8/FP16 GEMM and pixel-checked triangle/cube/depth. Vertex/fragment stages now also execute on the RTL (G6), so the compile path is exercised on both backends. Graphics breadth: `discard`/`FragCoord`/`FrontFacing`, flat/integer varyings and uniform `OpSwitch`, with RefBackend and RTL pixel/differential tests. Shader breadth: `mat2/3/4`, `OpTranspose`, `OpDot`, `OpVectorShuffle`, helper functions and default specialization constants, differential-tested on RefBackend and the RTL (`matrix_ops`, `helper_functions`, `spec_const`). Bounded wave32 subgroup lowering: vote/ballot/ballot-bit/shuffle/quad/integer+float/logical reductions and scans plus subgroup builtins, differential-tested on RefBackend and RTL; clustered/partitioned/64-bit-extended forms rejected. |
 | G2.6 | Make LLVM the only compiler; integrate into loader tests. | CMake/CTest wiring + docs. | Done: legacy deleted, `AURORA_VK_COMPILER` removed, 39 CTest entries, missing LLVM fails loudly. |
 | G2.8 | Bounded narrow-address scalar 64-bit global memory (`int64_t`/`uint64_t` loads/stores). | AISA/assembler/emulator + RTL LSU/L1/L2 coalescing + LLVM/Vulkan lowering + directed/random differentials + docs. | Done: aligned `LDG.U64`/`STG.U64`/`LD.U64`/`ST.U64` little-endian word split/merge into aligned pairs, direct/dynamic/predicated/divergent forms, code-1/2 fault checks, 64-bit line coalescing and counters; `tests/run_mem64_sim.py`, `random_isa --kind mem64`, `int64_mem.spv` on RefBackend + RTL `SimBackend`; explicit non-atomic split-store boundary; 64-bit atomics, 64-bit shared compiler lowering and 128-bit vector memory rejected/fault loudly. |
-| G2.9 | Bounded 64-bit shared-memory compiler lowering + 64-bit global atomics (`ATOM.ADD/EXCH/CAS.U64`, `RED.ADD/EXCH.U64`). | AISA/assembler/emulator + RTL LSU/L1/L2 8-byte RMW + LLVM/RefBackend/SimBackend + directed/random differentials + docs. | Done: aligned 64-bit shared `LDS.64`/`STS.64` lowering (dynamic index, predication/divergence, little-endian pairs, compile-time/runtime alignment rejections) and bounded global atomics with same-line ordering, MSHR/coalescer interaction and code-1/2 faults; `int64_shared.spv`, `atomic64.spv`, `tests/run_atomic64_sim.py`, `random_isa --kind atom64`, `tests/test_mem64.py`; `shaderInt64` remains unadvertised. |
-| G2.9b | Remaining 64-bit global atomic selectors + shared 64-bit `ATOMS`. | AISA/assembler/emulator + RTL `AtomicALU64`/SIMTCore/`SharedMem`/L1/L2 + LLVM/RefBackend/SimBackend + directed/random differentials + docs. | Done: all eight selectors (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`) for global `ATOM`/`RED` and shared `ATOMS`, `.S64` signed MIN/MAX via the memory `S` bit and unsigned `.U64`, little-endian pair RMW and shared two-word serialised RMW, same-line ordering/MSHR/coalescer preservation, loud code-1/2 faults; `atomic64_breadth.comp`, `atomic64.spv`, extended `run_atomic64_sim.py`/`run_mem64_sim.py`/`test_mem64.py`/random `atom64`; 16-byte/vector memory and `shaderInt64` remain unadvertised. |
+| G2.9 | Bounded 64-bit shared-memory compiler lowering + 64-bit global atomics (`ATOM.ADD/EXCH/CAS.U64`, `RED.ADD/EXCH.U64`). | AISA/assembler/emulator + RTL LSU/L1/L2 8-byte RMW + LLVM/RefBackend/SimBackend + directed/random differentials + docs. | Done: aligned 64-bit shared `LDS.64`/`STS.64` lowering (dynamic index, predication/divergence, little-endian pairs, compile-time/runtime alignment rejections) and bounded global atomics with same-line ordering, MSHR/coalescer interaction and code-1/2 faults; `int64_shared.spv`, `atomic64.spv`, `tests/run_atomic64_sim.py`, `random_isa --kind atom64`, `tests/test_mem64.py`; 16-byte/128-bit vector memory remains unadvertised, and core `shaderInt64` is advertised for the bounded scalar surface from G5.x. |
+| G2.9b | Remaining 64-bit global atomic selectors + shared 64-bit `ATOMS`. | AISA/assembler/emulator + RTL `AtomicALU64`/SIMTCore/`SharedMem`/L1/L2 + LLVM/RefBackend/SimBackend + directed/random differentials + docs. | Done: all eight selectors (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`) for global `ATOM`/`RED` and shared `ATOMS`, `.S64` signed MIN/MAX via the memory `S` bit and unsigned `.U64`, little-endian pair RMW and shared two-word serialised RMW, same-line ordering/MSHR/coalescer preservation, loud code-1/2 faults; `atomic64_breadth.comp`, `atomic64.spv`, extended `run_atomic64_sim.py`/`run_mem64_sim.py`/`test_mem64.py`/random `atom64`; 16-byte/vector memory remains unadvertised, and core `shaderInt64` is advertised for the bounded scalar surface from G5.x. |
 
 **Deliverables:** LLVM-only compiler (done); pinned toolchain (done); liveness
 RA, structured divergence lowering and cooperative-matrix lowering (done);
@@ -1660,10 +1668,29 @@ arrays and image arrays are rejected at layout creation.
 `vkGetBufferDeviceAddress`, `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, and
 SPIR-V `PhysicalStorageBuffer` pointers (`OpConvertUToPtr`/`OpConvertPtrToU`,
 `OpLoad`/`OpStore`) lowered to 64-bit `LDG`/`STG`/`IMAD.WIDE`.  The RTL has no
-64-bit ALU, so BDA is hidden on `AURORA_VK_BACKEND=sim`, rejected at
-device/pipeline creation, and the compiler emits a `PhysicalStorageBuffer`
-diagnostic rather than narrowing the pointer.  **Verification:** V0/V5
-compiler+RefBackend tests and the RTL descriptor-array row.
+narrow-address compile path for `PhysicalStorageBuffer`/`inttoptr`, so BDA
+is hidden on `AURORA_VK_BACKEND=sim`, rejected at device/pipeline creation,
+and the compiler emits a `PhysicalStorageBuffer` diagnostic rather than
+narrowing the pointer.  **Verification:** V0/V5 compiler+RefBackend tests and
+the RTL descriptor-array row.
+
+**Scalar 64-bit integer breadth and shaderInt64 (G5.x increment).** The LLVM
+front-end and backend complete the bounded scalar SPIR-V 64-bit surface on the
+existing AISA v2 class-7/memory words and 32-bit POPC/CLZ/BREV: bitfield
+insert/extract, bit-reverse/count, carry/borrow and extended multiply, GLSL
+`SAbs`/`SSign`/min/max/clamp and `FindILsb`/`FindSMsb`/`FindUMsb`, rotate
+idioms, exact integer<->binary32 conversions (round-to-nearest-even and
+saturating truncation, NaN-to-zero), 64-bit push-constant members, scalarised
+`u64vec2` std430 storage layout, and `llvm.*` intrinsic recognition for
+`instcombine` output (`abs`/`smin`/`smax`/`umin`/`umax`/`fshl`/`fshr`/
+`usub.sat`/`fabs`).  The class-0 `SETP` unsigned-selector encoding is fixed so
+32-bit signed/unsigned compares match the emulator and RTL.  `int64_ops`,
+`int64_vec`, `int64_extended`, `int64_push.vert` and `int64_push.frag`
+(RefBackend + RTL `SimBackend`) cover directed/random compute and
+vertex/fragment staging; 64-bit graphics stage I/O and `Float64` conversions
+are rejected loudly.  The ICD sets `VkPhysicalDeviceFeatures::shaderInt64`
+true and `llm_extensions` checks the core and `Features2` queries and device
+creation.  **Verification:** V0/V2/V5 compiler, RefBackend and RTL rows.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|

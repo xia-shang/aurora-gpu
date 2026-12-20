@@ -40,7 +40,7 @@ tests run through
 `/usr/bin`'s Vulkan loader with
 `VK_ICD_FILENAMES`.  On top of the original compute subset it now provides
 general-compute shader features (FP16 arithmetic, 16/8-bit storage, packed INT8
-dot products), sampled 2D images with nearest/linear filtering and clamp/repeat
+dot products, scalar 64-bit integer `shaderInt64`), sampled 2D images with nearest/linear filtering and clamp/repeat
 addressing (the G6 software texture increment and the G6.6b RTL TMU increment),
 timeline semaphores and `synchronization2`, and an Nsight-Systems-style API/GPU
 trace (`AURORA_VK_TRACE`).  Everything outside the documented subset fails loudly
@@ -62,7 +62,7 @@ accelerator path is legacy and out of product scope (see
 | Commands | `vkCmdDispatch`, `vkCmdCopyBuffer`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`, `vkCmdPipelineBarrier`, `vkCmdPushConstants` |
 | Synchronisation | fences signal synchronously on submit; timeline semaphores with feature-gated creation, monotonic host/queue signals, host `vkWaitSemaphores` (ALL/ANY, timeout, threaded wake), and a real CP `FENCE` acknowledgement on the RTL path; `vkQueueSubmit2` + `vkCmdPipelineBarrier2`; binary semaphores and events |
 | Device extensions | 11 product extensions on the host RefBackend (10 on the RTL SimBackend; BDA is hidden there), see the [extension matrix](#extension-and-feature-matrix); the legacy matrix extension is quarantined in [Legacy](#legacy-out-of-product-scope) |
-| Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access, INT8 arithmetic, `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector); **RGBA8 storage images** (`imageLoad`/`imageStore`/`imageSize`); 10-binding mix tested on RefBackend |
+| Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access, INT8 arithmetic, scalar 64-bit integer shaders (`shaderInt64`: arithmetic, bit ops, bitfield/carry/extended multiply, rotates, GLSL builtins, exact i64↔f32 conversions, 64-bit push constants, storage/shared scalar and `u64vec2` layouts, compute + vertex/fragment staging), `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector); **RGBA8 storage images** (`imageLoad`/`imageStore`/`imageSize`); 10-binding mix tested on RefBackend |
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-5 `TEX`/`TLD` texture unit, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory; the legacy matrix units are documented in [Legacy](#legacy-out-of-product-scope) |
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled/**storage** and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `VK_IMAGE_USAGE_STORAGE_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL` and `GENERAL`) |
@@ -505,6 +505,7 @@ claim.
 
 | Extension | Advertised | Implemented behaviour | Honest limits |
 |---|---|---|---|
+| core `VkPhysicalDeviceFeatures::shaderInt64` | yes | scalar 64-bit integer SPIR-V (`int64_t`/`uint64_t`): add/sub/mul/div/rem, bitwise/shifts, compares/select, negate/not, extend/trunc, bitfield insert/extract, bitreverse/bitcount, carry/borrow, extended multiply, rotates, GLSL min/max/clamp/abs/sign and find-bit builtins, exact i64↔f32 conversions, 64-bit push constants, scalar/`u64vec2` storage and shared layout, atomics, compute + vertex/fragment staging | 64-bit graphics stage inputs/outputs and `Float64` conversions are rejected loudly; 16-byte atomics, 128-bit/saturating results, 128-bit vector memory, vector `OpPhi` and scoped class-7 forms remain outside the contract. `VK_EXT_shader_atomic_int64` is not advertised as an extension; 64-bit atomics execute through the existing `ATOM`/`RED`/`ATOMS` lowering |
 | `VK_KHR_shader_float16_int8` | yes (`shaderFloat16`, `shaderInt8`) | FP16 add/sub/mul/div, negate, compares, F16↔F32 conversion; INT8 storage, arithmetic and conversions | FP16 arithmetic is emulated by widening to FP32 and rounding back (F2F.F16/F2F.F32); INT8 arithmetic runs on 32-bit ALU with truncation. `shaderInt16` is not advertised |
 | `VK_KHR_16bit_storage` | yes (`storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | packed `f16`/`i16`/`u16` scalars and vectors in storage/uniform buffers (std430 `ArrayStride` honoured) | `storagePushConstant16` and `storageInputOutput16` are false; no 16-bit workgroup memory |
 | `VK_KHR_8bit_storage` | yes (`storageBuffer8BitAccess`, `uniformAndStorageBuffer8BitAccess`) | packed `i8`/`u8` scalars and vectors in storage/uniform buffers | `storagePushConstant8` is false; no 8-bit workgroup memory |

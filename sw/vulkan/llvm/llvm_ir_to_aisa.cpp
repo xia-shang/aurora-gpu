@@ -648,8 +648,41 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
     (void)bty;
     Val a, b;
     if (!resolve(av, ty, &a) || !resolve(bval, ty, &b)) return false;
-    if (ty == "i1")
-        return fail("LLVM backend: i1 arithmetic is not supported");
+    if (ty == "i1") {
+        if (op != "and" && op != "or" && op != "xor")
+            return fail("LLVM backend: unsupported i1 operation '" + op +
+                        "'");
+        auto to_bits = [&](const Val& v, int reg) -> bool {
+            if (v.kind == Val::Pred) {
+                b_.emit(aisa::make_p2r(reg, v.reg));
+                return true;
+            }
+            if (v.kind == Val::ImmInt) {
+                materialize_int(reg, v.imm ? 1 : 0);
+                return true;
+            }
+            if (v.kind == Val::Reg) {
+                b_.emit(aisa::make_mov(reg, v.reg));
+                return true;
+            }
+            return fail("LLVM backend: unsupported i1 operand");
+        };
+        if (!to_bits(a, kScratchA) || !to_bits(b, kScratchB)) return false;
+        const uint8_t aop = op == "and" ? aisa::alu::AND
+                          : op == "or" ? aisa::alu::OR : aisa::alu::XOR;
+        b_.emit(aisa::make_alu(aop, kScratchA, kScratchA, kScratchB,
+                               aisa::TYP_U32));
+        int pred = alloc_pred();
+        if (pred < 0) return false;
+        aisa::Instr r2p;
+        r2p.cls = aisa::CLS_MISC;
+        r2p.op = aisa::misc::R2P;
+        r2p.rd = static_cast<uint8_t>(pred);
+        r2p.ra = static_cast<uint8_t>(kScratchA);
+        b_.emit(r2p);
+        vals_[lhs] = Val{Val::Pred, "i1", pred, 1, 0, 0, 0};
+        return true;
+    }
     if (ty != "i32" && ty != "float" && ty != "i8" && ty != "i16" &&
         ty != "i64")
         return fail("LLVM backend: arithmetic on " + ty +
@@ -823,7 +856,10 @@ bool Backend::lower_icmp(const std::string& lhs, const std::string& rest) {
     else if (pred == "ugt" || pred == "sgt") aop = aisa::alu::SETP_GT;
     else if (pred == "uge" || pred == "sge") aop = aisa::alu::SETP_GE;
     else return fail("LLVM backend: unsupported icmp predicate " + pred);
-    const uint8_t typ = uns ? aisa::TYP_U32 : aisa::TYP_S32;
+    // For class-0 SETP/MIN/MAX the low typ bit is the unsigned selector
+    // (0 signed, 1 unsigned); the memory-width enum values are not the
+    // selector encoding here.
+    const uint8_t typ = uns ? 1 : 0;
     int pred_no = alloc_pred();
     if (pred_no < 0) return false;
     int ra = -1, rb = -1;
@@ -944,32 +980,46 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
             }
             return true;
         }
-        if (from_ty == "i1" && to_ty == "i32") {
-            int rd = alloc_regs(1);
-            if (rd < 0) return false;
+        if (from_ty == "i1" && (to_ty == "i32" || to_ty == "i64")) {
+            int r32 = alloc_regs(1);
+            if (r32 < 0) return false;
             if (v.kind == Val::Pred) {
-                b_.emit(aisa::make_p2r(rd, v.reg));
+                b_.emit(aisa::make_p2r(r32, v.reg));
                 if (op == "sext") {
                     materialize_int(kScratchA, 0);
-                    b_.emit(aisa::make_alu(aisa::alu::ISUB, rd, kScratchA, rd,
-                                           aisa::TYP_U32));
+                    b_.emit(aisa::make_alu(aisa::alu::ISUB, r32, kScratchA,
+                                           r32, aisa::TYP_U32));
                 }
             } else if (v.kind == Val::ImmInt) {
-                materialize_int(rd, v.imm ? (op == "sext" ? -1 : 1) : 0);
+                materialize_int(r32, v.imm ? (op == "sext" ? -1 : 1) : 0);
             } else {
                 int ra = -1;
-                if (!reg_of(v, kScratchA, &ra)) return false;
-                b_.emit(aisa::make_mov(rd, ra));
+                if (!reg_of(v, kScratchA, &ra)) {
+                    free_regs(r32, 1);
+                    return false;
+                }
+                b_.emit(aisa::make_mov(r32, ra));
                 if (op == "sext") {
-                    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, rd, rd, 31));
-                    b_.emit(aisa::make_alu_imm(aisa::alu::SAR, rd, rd, 31));
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, r32, r32, 31));
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SAR, r32, r32, 31));
                 } else {
                     materialize_int(kScratchB, 1);
-                    b_.emit(aisa::make_alu(aisa::alu::AND, rd, rd,
+                    b_.emit(aisa::make_alu(aisa::alu::AND, r32, r32,
                                            kScratchB, aisa::TYP_U32));
                 }
             }
-            vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+            if (to_ty == "i32") {
+                vals_[lhs] = Val{Val::Reg, "i32", r32, 1, 0, 0, 0};
+                return true;
+            }
+            int rd = alloc_regs(2);
+            if (rd < 0) {
+                free_regs(r32, 1);
+                return false;
+            }
+            b_.emit(aisa::make_sys_ext64(op == "sext", rd, r32));
+            free_regs(r32, 1);
+            vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
             return true;
         }
         if (from_ty == "i32" && to_ty == "i64") {
@@ -2893,6 +2943,68 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@llvm.usub.sat.i32" || name == "@llvm.usub.sat.i64") {
+        if (args.size() != 2)
+            return fail("LLVM backend: usub.sat expects 2 operands");
+        if (name == "@llvm.usub.sat.i32") {
+            int ra = -1, rb = -1;
+            if (!reg_of(args[0], kScratchA, &ra) ||
+                !reg_of(args[1], kScratchB, &rb))
+                return false;
+            b_.emit(aisa::make_mov(kScratchA, ra));
+            b_.emit(aisa::make_mov(kScratchB, rb));
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            b_.emit(aisa::make_alu(aisa::alu::ISUB, rd, kScratchA,
+                                   kScratchB, aisa::TYP_U32));
+            int pred = alloc_pred();
+            if (pred < 0) return false;
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, pred, kScratchA,
+                                   kScratchB, 1));
+            aisa::Instr zero_i = aisa::make_mov_imm(rd, 0);
+            zero_i.pe = true;
+            zero_i.pred = static_cast<uint8_t>(pred);
+            b_.emit(zero_i);
+            free_pred(pred);
+            vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+            return true;
+        }
+        int ra = -1, rb = -1;
+        if (!reg_pair_of(args[0], kScratchA, &ra) ||
+            !reg_pair_of(args[1], kScratchC, &rb))
+            return false;
+        if (ra != kScratchA)
+            b_.emit(aisa::make_sys_mov64(kScratchA, ra));
+        if (rb != kScratchC)
+            b_.emit(aisa::make_sys_mov64(kScratchC, rb));
+        materialize_i64(kImplScratch0, 0);
+        int pred = alloc_pred();
+        if (pred < 0) return false;
+        int rd = alloc_regs(2);
+        if (rd < 0) {
+            free_pred(pred);
+            return false;
+        }
+        b_.emit(aisa::make_alu(aisa::alu::ISUB64, rd, kScratchA, kScratchC,
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_sys_setp64(aisa::sys::CMP_LT, pred, kScratchA,
+                                      kScratchC, 1));
+        b_.emit(aisa::make_sys_sel64(rd, kImplScratch0, rd, pred));
+        free_pred(pred);
+        vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
+        return true;
+    }
+    if (name == "@llvm.fabs.f32") {
+        if (args.size() != 1)
+            return fail("LLVM backend: llvm.fabs expects 1 argument");
+        int ra = -1;
+        if (!reg_arg(0, kScratchA, &ra)) return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_fp1(aisa::fp::FABS, rd, ra));
+        vals_[lhs] = Val{Val::Reg, "float", rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.fmin" || name == "@aurora.fmax") {
         int ra = -1, rb = -1;
         if (!reg_arg(0, kScratchA, &ra) || !reg_arg(1, kScratchB, &rb))
@@ -2930,6 +3042,176 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_alu(is_min ? aisa::alu::MIN : aisa::alu::MAX, rd,
                                ra, rb, is_signed ? 0 : 1));
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    // LLVM integer intrinsics produced by instcombine from canonical
+    // min/max/abs/rotate idioms.  They lower to the existing 32-bit ALU
+    // operations or class-7 64-bit compare/select/shift primitives.
+    if (name == "@llvm.abs.i32" || name == "@llvm.abs.i64") {
+        if (args.empty())
+            return fail("LLVM backend: llvm.abs expects an operand");
+        if (name == "@llvm.abs.i32") {
+            int ra = -1;
+            if (!reg_of(args[0], kScratchA, &ra)) return false;
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            b_.emit(aisa::make_alu(aisa::alu::IABS, rd, ra, 0,
+                                   aisa::TYP_S32));
+            vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+            return true;
+        }
+        int ra = -1;
+        if (!reg_pair_of(args[0], kScratchA, &ra)) return false;
+        if (ra != kScratchA)
+            b_.emit(aisa::make_sys_mov64(kScratchA, ra));
+        materialize_i64(kImplScratch0, 0);
+        int pred = alloc_pred();
+        if (pred < 0) return false;
+        int rd = alloc_regs(2);
+        if (rd < 0) {
+            free_pred(pred);
+            return false;
+        }
+        b_.emit(aisa::make_sys_setp64(aisa::sys::CMP_LT, pred, kScratchA,
+                                      kImplScratch0, 0));
+        b_.emit(aisa::make_sys_neg64(kScratchC, kScratchA));
+        b_.emit(aisa::make_sys_sel64(rd, kScratchC, kScratchA, pred));
+        free_pred(pred);
+        vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
+        return true;
+    }
+    if (name == "@llvm.smin.i32" || name == "@llvm.smax.i32" ||
+        name == "@llvm.umin.i32" || name == "@llvm.umax.i32" ||
+        name == "@llvm.smin.i64" || name == "@llvm.smax.i64" ||
+        name == "@llvm.umin.i64" || name == "@llvm.umax.i64") {
+        if (args.size() != 2)
+            return fail("LLVM backend: min/max intrinsic expects 2 operands");
+        const bool wide = name.find(".i64") != std::string::npos;
+        const bool is_min =
+            name.find("min") != std::string::npos;
+        const bool is_signed =
+            name.find(".s") != std::string::npos;
+        if (!wide) {
+            int ra = -1, rb = -1;
+            if (!reg_of(args[0], kScratchA, &ra) ||
+                !reg_of(args[1], kScratchB, &rb))
+                return false;
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            b_.emit(aisa::make_alu(is_min ? aisa::alu::MIN : aisa::alu::MAX,
+                                   rd, ra, rb, is_signed ? 0 : 1));
+            vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+            return true;
+        }
+        int ra = -1, rb = -1;
+        if (!reg_pair_of(args[0], kScratchA, &ra) ||
+            !reg_pair_of(args[1], kScratchC, &rb))
+            return false;
+        if (ra != kScratchA)
+            b_.emit(aisa::make_sys_mov64(kScratchA, ra));
+        if (rb != kScratchC)
+            b_.emit(aisa::make_sys_mov64(kScratchC, rb));
+        int pred = alloc_pred();
+        if (pred < 0) return false;
+        int rd = alloc_regs(2);
+        if (rd < 0) {
+            free_pred(pred);
+            return false;
+        }
+        b_.emit(aisa::make_sys_setp64(
+            is_min ? aisa::sys::CMP_LT : aisa::sys::CMP_GT, pred,
+            kScratchA, kScratchC, is_signed ? 0 : 1));
+        b_.emit(aisa::make_sys_sel64(rd, kScratchA, kScratchC, pred));
+        free_pred(pred);
+        vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
+        return true;
+    }
+    if (name == "@llvm.fshl.i32" || name == "@llvm.fshr.i32" ||
+        name == "@llvm.fshl.i64" || name == "@llvm.fshr.i64") {
+        if (args.size() != 3)
+            return fail("LLVM backend: funnel shift expects 3 operands");
+        const bool wide = name.find(".i64") != std::string::npos;
+        const bool left = name.find("fshl") != std::string::npos;
+        if (!wide) {
+            int ra = -1, rb = -1, rc = -1;
+            if (!reg_of(args[0], kScratchA, &ra) ||
+                !reg_of(args[1], kScratchB, &rb) ||
+                !reg_of(args[2], kScratchC, &rc))
+                return false;
+            b_.emit(aisa::make_mov(kScratchA, ra));
+            b_.emit(aisa::make_mov(kScratchB, rb));
+            b_.emit(aisa::make_mov(kScratchC, rc));
+            materialize_int(kScratchD, 31);
+            b_.emit(aisa::make_alu(aisa::alu::AND, kScratchD, kScratchC,
+                                   kScratchD, aisa::TYP_U32));
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            if (left)
+                b_.emit(aisa::make_alu(aisa::alu::SHL, rd, kScratchA,
+                                       kScratchC, aisa::TYP_U32));
+            else
+                b_.emit(aisa::make_alu(aisa::alu::SHR, rd, kScratchA,
+                                       kScratchC, aisa::TYP_U32));
+            materialize_int(kScratchE, 0);
+            b_.emit(aisa::make_alu(aisa::alu::ISUB, kScratchE, kScratchE,
+                                   kScratchC, aisa::TYP_U32));
+            if (left)
+                b_.emit(aisa::make_alu(aisa::alu::SHR, kScratchB, kScratchB,
+                                       kScratchE, aisa::TYP_U32));
+            else
+                b_.emit(aisa::make_alu(aisa::alu::SHL, kScratchB, kScratchB,
+                                       kScratchE, aisa::TYP_U32));
+            b_.emit(aisa::make_alu(aisa::alu::OR, rd, rd, kScratchB,
+                                   aisa::TYP_U32));
+            int pred = alloc_pred();
+            if (pred < 0) return false;
+            b_.emit(aisa::make_alu_imm(aisa::alu::SETP_EQ, pred,
+                                       kScratchD, 0, aisa::TYP_U32));
+            aisa::Instr keep = aisa::make_mov(rd, kScratchA);
+            keep.pe = true;
+            keep.pred = static_cast<uint8_t>(pred);
+            b_.emit(keep);
+            free_pred(pred);
+            vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+            return true;
+        }
+        int ra = -1, rb = -1, rc = -1;
+        if (!reg_pair_of(args[0], kScratchA, &ra) ||
+            !reg_pair_of(args[1], kScratchC, &rb) ||
+            !reg_pair_of(args[2], kScratchE, &rc))
+            return false;
+        if (ra != kScratchA)
+            b_.emit(aisa::make_sys_mov64(kScratchA, ra));
+        if (rb != kScratchC)
+            b_.emit(aisa::make_sys_mov64(kScratchC, rb));
+        if (rc != kScratchE)
+            b_.emit(aisa::make_sys_mov64(kScratchE, rc));
+        int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        materialize_int(kImplScratch0, 63);
+        b_.emit(aisa::make_alu(aisa::alu::AND, kImplScratch0,
+                               kScratchE, kImplScratch0, aisa::TYP_U32));
+        if (left)
+            b_.emit(aisa::make_sys(aisa::sys::SHL64, rd, kScratchA,
+                                   kScratchE));
+        else
+            b_.emit(aisa::make_sys(aisa::sys::SHR64, rd, kScratchA,
+                                   kScratchE));
+        b_.emit(aisa::make_sys_neg64(kScratchE, kScratchE));
+        if (left)
+            b_.emit(aisa::make_sys(aisa::sys::SHR64, kScratchC,
+                                   kScratchC, kScratchE));
+        else
+            b_.emit(aisa::make_sys(aisa::sys::SHL64, kScratchC,
+                                   kScratchC, kScratchE));
+        b_.emit(aisa::make_sys(aisa::sys::OR64, rd, rd, kScratchC));
+        int pred = alloc_pred();
+        if (pred < 0) return false;
+        b_.emit(aisa::make_alu_imm(aisa::alu::SETP_EQ, pred,
+                                   kImplScratch0, 0, aisa::TYP_U32));
+        b_.emit(aisa::make_sys_sel64(rd, kScratchA, rd, pred));
+        free_pred(pred);
+        vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
         return true;
     }
     return fail("LLVM backend: unknown intrinsic '" + name + "'");
