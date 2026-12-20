@@ -667,7 +667,7 @@ for scheduler/VM paths.
   cycles), default host raw `tests/graphics/run_rop_wide.py` (`ROP_WIDE_CFG`
   support=0, 8/8 mode-0 jobs, mode 1/2/3 fault 3) and the added opt-in raw row
   (skips 77 until `build/obj_dir_rop_wide/aurora_sim` exists); see docs/06 §9
-  (configure 189 CTest rows / 115 skip entries, Python 723 tests / 5 skipped) and docs/perf §3.19. Full-system opt-in simulation build/raw execution is the
+  (configure 189 CTest rows / 115 skip entries, Python 745 tests / 5 skipped) and docs/perf §3.19. Full-system opt-in simulation build/raw execution is the
   remaining bounded-build gap; full 4–8 px/cycle throughput, wide
   MSAA/early-Z pairing and per-fragment atomics remain open.
 
@@ -683,12 +683,12 @@ the order is:
 
 | Scenario | Primary architecture blocks | Phase focus | Ready/active follow-ups |
 |---|---|---|---|
-| Real-time 3D rendering | fixed-function graphics (raster/ROP), shader cluster, render-pass composition | A4 + A3 | Opt-in dual-lane/quad 1x ROP pairing and draw-only secondary command buffers landed; A3.2 scalar/uniform + export bus and G6.6r.2 ASTC breadth verified (verified); backlog multi-subpass/input attachments, full ROP throughput and 4-scheduler RF scale-out |
-| Textured/material-heavy rendering | TMU, shared L1T/L0 caches, render backend | A3 + A4 | Opt-in shared cross-CU L1T and four-slice requester contexts landed; G6.6r.2 bounded ASTC 1..3-partition/HDR-profile/non-standard footprint + partial-copy breadth verified (verified); backlog physical 4-TMU/L0 scale-out |
-| General Vulkan compute (non-tensor) | SIMT compute/SIMD32, LSU/memory model, compiler/ICD, queues | A5 + A3 + A1 | G5.4 robust access/null descriptors and image-array/update-after-bind descriptor breadth landed; A5d.2 graphics/compute physical overlap verified (verified); backlog compute-breadth umbrella (runtime arrays, dynamic descriptor offsets, image robustness formats) and 4-scheduler/RF/wave64 scale-out |
-| Asset streaming and memory-bound work | L2 slices/fabric/controller, copy/DMA engine, MMU translation | A3 + A5 + A1 | Async physical COPY/FILL/list DMA master verified; G4.2g.2 128 B L2/compressed-backing/per-request-sideband verified (verified); backlog full multi-outstanding DRAM protocol and scanout translation |
-| Multi-process OS/virtualization | front-end/contexts, firmware, unified virtual memory, interrupt/doorbell path | A1 + A2 | Opt-in device-TLB invalidation continuation landed; A2h protected doorbell/MSI verified (verified); backlog kernel/driver ABI, full coherent-fabric/nested-two-stage/PCIe page-request follow-ups |
-| Architecture prediction and release | caches/fabric/controller/fixed-function + gem5/CTS/SoC verification | A6 | Offline analytical v4 breadth and structural event-hierarchy v5 landed; backlog full gem5 event-queue/coherence integration, external-blocked real dEQP-VK CTS subset, SoC/FPGA/release gate |
+| Real-time 3D rendering | fixed-function graphics (raster/ROP), shader cluster, render-pass composition | A4 + A3 | Active batch-9 G6.9g.2 multi-subpass/input attachments and G6.5j.3 wide ROP early-Z/Hi-Z; verified G6.9g secondary buffers, G6.5j pair/quad ROP, A3.2 scalar/export; backlog G6.5j.4 full throughput/atomics and A3.4 scale-out |
+| Textured/material-heavy rendering | TMU, shared L1T/L0 caches, render backend | A3 + A4 | Active batch-9 G6.6q.3 shared read-only L0 texture cache and G6.6r.3 ASTC continuation; verified G6.6r.2 ASTC/partial copies, G6.6q shared L1T and G6.6s four-slice requester contexts; backlog G6.6q.4 physical 4 TMU/L0 icache |
+| General Vulkan compute (non-tensor) | SIMT compute/SIMD32, LSU/memory model, compiler/ICD, queues | A5 + A3 + A1 | Active batch-9 G5.4.2 descriptor-indexing/robustness breadth; verified G5.4 robust/null/fixed arrays, scalar64, vector128, subgroup and A5d.2 overlap; backlog G5 storage-image/BDA/memory-model and A3.4 scale-out |
+| Asset streaming and memory-bound work | L2 slices/fabric/controller, copy/DMA engine, MMU translation | A3 + A5 + A1 | Active batch-9 A5d.3 multi-ring async DMA, G4.2g.3 policy-hint emission and G4.4.3 nested PTE walks; verified G4.2g.2 128 B/compressed-backing/sideband and G4.4 two-stage/DTLB; backlog coherent fabric/ATS PRI/scanout/full DRAM protocol |
+| Multi-process OS/virtualization | front-end/contexts, firmware, unified virtual memory, interrupt/doorbell path | A1 + A2 | Active batch-9 A2h.2 multi-vector message-interrupt table and G7.4 firmware service split; verified A2h doorbell/MSI, DTLB invalidation, CP/GPU VM and A5d.2 overlap; backlog G7.5 kernel/driver ABI/NVM and full protected MSI-X/fabric ecosystem |
+| Architecture prediction and release | caches/fabric/controller/fixed-function + gem5/CTS/SoC verification | A6 | Batch-9 G8.4.2 offline structural event-hierarchy v5 merged local/review; verified v3/v4/v5 offline models and release-gate harness; backlog full gem5 event-queue/coherence integration, external-blocked dEQP-VK CTS, SoC/FPGA/release bundle |
 
 **Execution rule.** Each active slice is a bounded opt-in (or loudly rejected
 unsupported) increment that keeps the default 1 CU × 2 warp, serial ROP,

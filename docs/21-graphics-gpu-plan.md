@@ -30,16 +30,17 @@ timing v4 breadth. Combined batch-8 evidence is in
 `L2 275 / GpuMcu 240 / CP 437 / ROP 125 / CU 238` OK; 189 CTest entries / 115
 `SKIP_RETURN_CODE` properties with `AURORA_SIM` configured, host CTest
 `-E 'sim|rtl'` 67 rows (66 passed + `cts_deqp_api` skipped in 190.37 s),
-Python 723 tests / 5 skipped, combined targeted RTL 6 passed + 2 opt-in skips
+Python 745 tests / 5 skipped (timing v5 merged), combined batch-8 targeted RTL 6 passed + 2 opt-in skips
 in 244.22 s; default contracts unchanged (vecadd 1,018 / saxpy 6,138 /
 shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
-`max_pending=2`; L1D 410; L1I 306; L2 1,064). Batch 9 is active with 11
-parallel worktrees: G5.4.2 descriptor-indexing/robustness breadth, G4.4.3
-nested stage-1 PTE GPA walks, G6.6q.3 shared read-only L0 texture cache,
-G6.5j.3 wide ROP early-Z/Hi-Z continuation, G8.4.2 structural cache/event
-timing v5, A2h.2 multi-vector message-interrupt table, G6.9g.2 multi-subpass /
-input attachments, G7.4 firmware service split, A5d.3 multi-ring async DMA,
-G6.6r.3 ASTC continuation and G4.2g.3 cache-policy hint emission.
+`max_pending=2`; L1D 410; L1I 306; L2 1,064). Batch 9 has 11 slices: G8.4.2 structural cache/event timing v5 is merged
+locally (review, awaiting combined batch-9 verification/push), and 10 slices
+remain active — G5.4.2 descriptor-indexing/robustness breadth, G4.4.3 nested
+stage-1 PTE GPA walks, G6.6q.3 shared read-only L0 texture cache, G6.5j.3 wide
+ROP early-Z/Hi-Z continuation, A2h.2 multi-vector message-interrupt table,
+G6.9g.2 multi-subpass/input attachments, G7.4 firmware service split, A5d.3
+multi-ring async DMA, G6.6r.3 ASTC continuation and G4.2g.3 cache-policy hint
+emission.
 Merged on master:
 - **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
   indexed draw, restart, adjacency, instancing/divisors, wide lines 1..8),
@@ -357,9 +358,10 @@ umbrella programs, follow-ups after active slices, or external-blocked work;
 covers the five batch-8 slices (A2h protected doorbell/MSI, A3.2 opt-in
 scalar/uniform ALU + export bus, A5d.2 opt-in braided graphics/compute
 overlap, G4.2g.2 opt-in 128 B L2/compressed backing/policy sideband, and
-G6.6r.2 bounded ASTC breadth). The Ready queue is currently empty; all 11
-batch-9 slices are active in parallel worktrees (G5.4.2, G4.4.3, G6.6q.3,
-G6.5j.3, G8.4.2, A2h.2, G6.9g.2, G7.4, A5d.3, G6.6r.3 and G4.2g.3). See
+G6.6r.2 bounded ASTC breadth). The Ready queue is currently empty; batch 9 has G8.4.2 merged locally
+(pending combined verification) and 10 slices active in parallel worktrees
+(G5.4.2, G4.4.3, G6.6q.3, G6.5j.3, A2h.2, G6.9g.2, G7.4, A5d.3, G6.6r.3 and
+G4.2g.3). See
 **§11** for the real-world scenario mapping, active slice tracking, backlog
 structure and acceptance blueprint.
 
@@ -441,14 +443,14 @@ loud rejection for unsupported combinations.
 
 ### 11.2 Real-world GPU scenarios and task mapping
 
-| Scenario | Representative workload | Required GPU capability | Ready next slices | Recent/current foundation | Backlog / follow-ups |
+| Scenario | Representative workload | Required GPU capability | Active/review batch-9 slices | Verified foundation | Backlog / next split |
 |---|---|---|---|---|---|
-| **Real-time 3D rendering** | Headless game/engine frames: indexed/instanced meshes, textured materials, depth/shadow layers, MSAA, UI-over-scene blends | Fast fixed-function pipeline: raster/early-Z/Hi-Z, ROP fill rate, texture pipes, render-pass composition, predictable shader execution | A3.2 scalar/uniform + export bus verified; multi-subpass/input attachments backlog after bounded secondary command buffers landed | Immediate-mode RTL PA→raster→early-Z/Hi-Z→FS→ROP; render-pass draw-only secondary command-buffer inheritance/execution (single subpass); 1×/4×/8× MSAA, stencil-aware Hi-Z + all-eight early-Z, 4 varying blocks, dynamic colour/depth-stencil resolve, opt-in dual-lane 1× ROP, opt-in banked RF/collector | G6.5j.2 full 4–8 px/cycle ROP/wide MSAA-early-Z/per-fragment atomics; G3.4 4-scheduler/64+ RF/wave64; graphics-v2 umbrella; hardware geometry/tessellation decision only with measurement |
-| **Textures, materials and shadowed scenes** | Dense material sets, mip/trilinear/anisotropic sampling, cube/array/3D shadow maps, compressed assets, alpha-tested/alpha-to-coverage foliage | 4 TMUs/SM throughput, shared L0/L1T/instruction caching, full LOD/Grad/anisotropy/shadow breadth, exact compressed decode and partial-edge/copy behavior | G6.6r.2 bounded ASTC 1..3-partition/nonstandard footprint/HDR-profile + partial-copy breadth verified | All 14 standard 2D ASTC LDR footprints, 2D arrays/cube/cube-array/3D volumes, rotated ellipse + volume anisotropy, cube/3D shadow compare, explicit Grad/nonzero Lod lowering, opt-in shared cross-CU L1T service | G6.6q.2 production 4-TMU/SM scale-out + coherent shared L0 instruction cache + MMU-translated texture addresses; ASTC HDR/volume/compressed-volume breadth |
-| **General Vulkan compute (non-tensor)** | Post-processing/tonemap/blur chains, image-processing kernels, physics/particle simulation, storage-image and atomic-heavy workloads | Broad storage-buffer/image and descriptor-indexing semantics, robust access/null descriptors, subgroup/shared-memory/barrier/atomic breadth, scalar/SGPR efficiency, queue overlap | A5d.2 graphics/compute physical overlap verified; G5.4 robust descriptors and image descriptor arrays landed; broader descriptor-indexing backlog | Vulkan 1.3 compute subset through LLVM-only compiler and RefBackend/RTL SimBackend; 2D/3D dispatch, storage images, atomics, wave32 subgroup, scalar 64-bit with shaderInt64 advertised, bounded 128-bit global vector memory, timeline/conditional/query paths, dedicated engine classes and bounded async DMA copy master | G5 compute-breadth umbrella (RTL BDA path, broader descriptor/image classes and scope semantics, compiler-op breadth driven by real shaders); A3.4 multi-scheduler/RF scale-out; multi-queue async compute overlap after A5d.2 |
-| **Asset streaming, transfers and memory-bound work** | Async buffer/image uploads, mip generation/copies, vertex/index staging, compute kernels bottlenecked by cache/DRAM behavior | Efficient copy/fill DMA independent of shader/CP execution, cache/line/sector policy, controller timing/fairness, bandwidth/occupancy evidence | G4.2g.2 128 B L2 line/write-back, compressed backing and per-request cache-policy sideband verified | 1/2/4/8/16-slice L2, banked/pipelined fabric, FR-FCFS-like QoS, sector-fill MSHRs, ECC scrub/compression, opt-in bounded 4-entry/4-bank open-row/refresh/aging memory controller; A5d async COPY/FILL/list DMA with completion records/fences/IRQ and compute-overlap evidence | Full multi-outstanding DRAM protocol, cache-policy sideband breadth, 128 B lines, scanout/display translation (explicitly deferred scope) |
-| **Multi-process, virtualization and OS integration** | Multiple applications/contexts submitting queues, process isolation, fault containment/reset, user-mode doorbells and interrupt delivery | Per-context VMID/ASID, shared MMU/TLB/PWC, coherent I/O fabric, ATS/PRI/device-TLB shootdown, protected doorbells/MSI, preemption/reset, firmware services, kernel/driver ABI | A2h protected queue doorbell and MSI verified; G4.4 opt-in DTLB invalidation landed; backlog PCIe page-request/kernel ABI | CP four-ring contexts + packet stream, per-context Sv39 VM, shared GPU TLB/PWC + cross-engine flush, firmware scheduler/time-slice/kernel ring, verified boot/rollback model, queue persistence/completion records, A2f mid-WG compute checkpoint/restore, A2g event queue/IRQ coalescing, bounded two-stage graphics translation and time-sliced/doorbell paths | G7.4/G7.5 production firmware service split (power/clock/live update/NVM boundaries), kernel shim/ioctl driver ABI, full protected doorbell/MSI ecosystem; G4.3/G4.4.2 coherent fabric + full nested two-stage/ATS PRI across CP/CU/MCU/DMA/scanout + MCU IOMMU unification |
-| **Architecture prediction and release readiness** | Predicting regressions across memory/slices/controller/shader/fixed-function changes; validating a release candidate through conformance and clean-tree gates | Reproducible analytical/gem5 timing model, calibrated error budgets, real CTS subset with expected-failure tracking, SoC/fault/soak matrix, FPGA feasibility, reproducible release bundle | — | Layered V0–V5 plan; L0 gem5 gate + queued analytical timing v3 fits on recorded RTL tables; host/configured CTest + Python + standalone block benches; tracked CTS harness present (SKIPs without binary); per-feature docs/06 evidence and default cycle contracts | G8.4.2 full gem5 cache-event hierarchy/timing v5 recalibration; G6.8/G8 real dEQP-VK CTS subset on RTL (blocked-external: pinned DEQP_VK_BIN required); G8.3–G8.7 SoC V2 matrix, FPGA trial and clean-tree release gate; gem5v4 offline analytical v4 and structural event-hierarchy v5 landed; backlog full gem5 event-queue/coherence integration |
+| **Real-time 3D rendering** | Headless game/engine frames: indexed/instanced meshes, textured materials, depth/shadow layers, MSAA, UI-over-scene blends | Fast fixed-function pipeline: raster/early-Z/Hi-Z, ROP fill rate, texture pipes, render-pass composition, predictable shader execution | G6.9g.2 multi-subpass/preserve/input attachments (`rpsub2`); G6.5j.3 wide ROP early-Z/Hi-Z continuation (`ropez2`) | G6.9g single-subpass secondary buffers; G6.5j opt-in pair/quad 1x ROP; A3.2 opt-in scalar/uniform ALU + export bus; 1x/4x/8x MSAA, stencil-aware Hi-Z + all-eight early-Z, 4 varying blocks, dynamic colour/depth-stencil resolves; banked RF/collector | G6.5j.4 full 4–8 px/cycle ROP throughput + per-fragment atomics; A3.4 4-scheduler SM / 64+ GPR RF / wave64; G6 umbrella hardware geometry/tessellation decision only after measurement |
+| **Textures, materials and shadowed scenes** | Dense material sets, mip/trilinear/anisotropic sampling, cube/array/3D shadow maps, compressed assets, alpha-tested/alpha-to-coverage foliage | 4 TMUs/SM throughput, shared L0/L1T/instruction caching, full LOD/Grad/anisotropy/shadow breadth, exact compressed decode and partial-edge/copy behavior | G6.6q.3 shared read-only L0 texture cache breadth (`tmult0`); G6.6r.3 ASTC 4-partition/float-surface continuation (`astc3`) | G6.6r.2 ASTC 1..3 partitions/non-standard footprints/HDR-profile/partial copies; G6.6r all-14 standard LDR; G6.6q shared cross-CU L1T; G6.6s four-slice requester contexts; G6.6o/p/l/cube/volume breadth | G6.6q.4 physical 4-TMU/SM replication + coherent shared L0 instruction cache; compressed-volume/remaining HDR/format breadth |
+| **General Vulkan compute (non-tensor)** | Post-processing/tonemap/blur chains, image-processing kernels, physics/particle simulation, storage-image and atomic-heavy workloads | Broad storage-buffer/image and descriptor-indexing semantics, robust access/null descriptors, subgroup/shared-memory/barrier/atomic breadth, scalar/SGPR efficiency, queue overlap | G5.4.2 descriptor-indexing/robustness breadth (`g542desc`) | G5.4 robustBufferAccess/nullDescriptor + fixed 2..32 image arrays; scalar 64-bit/`shaderInt64`; 128-bit vector memory; wave32 subgroup; G5.x compute breadth; A5d.2 braided graphics/compute overlap | G5 umbrella storage-image format/atomic breadth, RTL BDA path, memory-model scope semantics; A3.4 multi-scheduler/RF scale-out |
+| **Asset streaming, transfers and memory-bound work** | Async buffer/image uploads, mip generation/copies, vertex/index staging, compute kernels bottlenecked by cache/DRAM behavior | Efficient copy/fill DMA independent of shader/CP execution, cache/line/sector policy, controller timing/fairness, bandwidth/occupancy evidence | A5d.3 multi-ring/multi-outstanding async DMA breadth (`dmaq2`); G4.2g.3 cache-policy hint emission (`policyhints`); G4.4.3 nested stage-1 PTE GPA walks (`nestedmmu`) | G4.2g.2 opt-in 128 B L2/compressed backing/request sideband; G4.2g controller; G4.2f ECC scrub/policy; A5d async DMA; two-stage graphics translation + DTLB invalidation | G4.3/G4.4.4 coherent I/O fabric, ATS/PRI across engines, scanout translation, MCU IOMMU unification; full multi-outstanding DRAM protocol |
+| **Multi-process, virtualization and OS integration** | Multiple applications/contexts submitting queues, process isolation, fault containment/reset, user-mode doorbells and interrupt delivery | Per-context VMID/ASID, shared MMU/TLB/PWC, coherent I/O fabric, ATS/PRI/device-TLB shootdown, protected doorbells/MSI, preemption/reset, firmware services, kernel/driver ABI | A2h.2 multi-vector message-interrupt table (`msix2`); G7.4 firmware service split (`fwsvc`) | A2h protected queue doorbell + single-vector MSI; DTLB invalidation protocol; shared GPU TLB/PWC; CP four-ring contexts/VM; firmware scheduler/time-slice/kernel ring; A5d.2 overlap | G7.5 kernel/driver ABI, live NVM/update and remaining firmware services; G4.3/G4.4.4 coherent fabric/ATS PRI/scanout; full per-process MMIO-protected/MSI-X ecosystem |
+| **Architecture prediction and release readiness** | Predicting regressions across memory/slices/controller/shader/fixed-function changes; validating a release candidate through conformance and clean-tree gates | Reproducible analytical/gem5 timing model, calibrated error budgets, real CTS subset with expected-failure tracking, SoC/fault/soak matrix, FPGA feasibility, reproducible release bundle | G8.4.2 structural cache/event timing v5 (`timingv5`, merged local/review) | Offline analytical v3/v4 + structural event hierarchy v5; host/configured CTest/Python/standalone benches; tracked CTS harness SKIPs without binary; per-task docs/06 evidence and default contracts | G8.4.2 residual full gem5 event-queue/coherence integration; G6.8/G8 real dEQP-VK CTS subset (blocked-external: pinned `DEQP_VK_BIN`); G8.3–G8.7 SoC V2 matrix, FPGA trial, clean-tree release gate |
 
 ### 11.3 Ready queue detail and sequencing
 
@@ -461,30 +463,47 @@ loud rejection for unsupported combinations.
 | Done (batch 8) | **G4.2g.2** 128 B L2 line/write-back + compressed backing + per-request policy sideband | Memory-bound workloads need bigger line/policy options beyond the bounded 64 B controller profile | Exact coherence/ECC/compression/atomic behavior, opt-in bandwidth/cycles, default 64 B contract unchanged |
 | Done (batch 8) | **A3.2** scalar/SGPR uniform datapath and export bus | Real shaders/compute spend issue/read bandwidth on uniform/address math; build on landed banked RF/collector | Chisel/Verilator/RTL exact corpus, measured issue/cycle/bank evidence, disjoint host window if needed |
 | Done (batch 8) | **A2h** protected queue doorbell and message-signalled interrupt | Multi-process OS integration needs isolated doorbells and efficient notification rather than shared polling. Batch-9 A2h.2 extends multi-vector message-interrupt table breadth | Firmware/RTL fault/IRQ tests, owner/queue validation, legacy path/cycle contracts unchanged |
+| Review (batch 9, merged local) | **G8.4.2** structural cache/event hierarchy timing v5 | Offline structural event model over recorded RTL tables; active in batch 9 (`timingv5` merged locally, pending combined verification) | L2 burst fit 0.88% / held-out exact, controller contract exact, synthetic hierarchy deterministic/bounded, row-locality fixtures; no gem5 event-queue integration claim |
 
 **Batch-8 verified foundation and current wave:** A2h protected doorbell/MSI,
 A3.2 opt-in scalar/uniform ALU + export bus, A5d.2 opt-in braided
 graphics/compute overlap, G4.2g.2 opt-in 128 B L2/compressed backing/policy
 sideband, and G6.6r.2 bounded ASTC breadth are combined-verified and recorded
-in docs/06 batch-8 evidence. Batch-9 (11 slices) is active in parallel
-worktrees and merges only through the next combined batch rebuild and targeted
-regression. Backlog items remain umbrellas, follow-ups or external-blocked
+in docs/06 batch-8 evidence. Batch-9 has 11 slices: G8.4.2 timing v5 is merged locally (review,
+awaiting combined batch-9 verification/push) and 10 slices remain active in
+parallel worktrees; the wave merges only through the next combined batch
+rebuild and targeted regression. Backlog items remain umbrellas, follow-ups or external-blocked
 work until split into bounded Ready slices.
+
+### 11.3a Active batch-9 queue (board In progress / Review)
+
+| Task | Branch / worktree | Status | Scenario | MMIO reservation |
+|---|---|---|---|---|
+| G5.4.2 descriptor-indexing/robustness breadth | `feature/g542desc` / `g542desc` | In progress | General Vulkan compute | `0x2540..0x259f` (if needed) |
+| G4.4.3 nested two-stage stage-1 PTE GPA walks | `feature/nestedmmu` / `nestedmmu` | In progress | VM / asset translation | `0x25a0..0x25ff` (if needed) |
+| G6.6q.3 shared read-only L0 texture cache breadth | `feature/tmult0` / `tmult0` | In progress | Textures/materials | `0x2600..0x265f` (if needed) |
+| G6.5j.3 wide ROP early-Z/Hi-Z continuation | `feature/ropez2` / `ropez2` | In progress | Real-time 3D | `0x2660..0x26bf` (if needed) |
+| G8.4.2 structural cache/event timing v5 | `feature/timingv5` / `timingv5` | Review (merged local) | Architecture prediction | none (no RTL/MMIO) |
+| A2h.2 multi-vector message-interrupt table | `feature/msix2` / `msix2` | In progress | Multi-process/OS | `0x26c0..0x271f` (if needed) |
+| G6.9g.2 multi-subpass and input attachments | `feature/rpsub2` / `rpsub2` | In progress | Real-time 3D | `0x2720..0x277f` (if needed) |
+| G7.4 firmware service split breadth | `feature/fwsvc` / `fwsvc` | In progress | Multi-process/OS | `0x2780..0x27df` (if needed) |
+| A5d.3 multi-ring/multi-outstanding async DMA | `feature/dmaq2` / `dmaq2` | In progress | Asset streaming/memory | `0x27e0..0x283f` (if needed) |
+| G6.6r.3 ASTC 4-partition/float surface breadth | `feature/astc3` / `astc3` | In progress | Textures/materials | `0x2840..0x289f` (if needed) |
+| G4.2g.3 cache-policy hint emission breadth | `feature/policyhints` / `policyhints` | In progress | Asset streaming/memory | `0x28a0..0x28ff` (if needed) |
 
 ### 11.4 Backlog structure
 
 | Backlog item | Type | Trigger to promote to Ready |
 |---|---|---|
 | **A3.4** 4-scheduler SM, 64+ GPR/thread RF and multi-scheduler shell | Scale-out follow-up after banked RF/collector | A bounded opt-in scheduler/RF slice with default-cycle proof and exact corpus |
-| **G6.2/G6** graphics-v2 umbrella (pipeline/conformance breadth, hardware geometry decision) | Umbrella | Split by concrete real-scenario gap (e.g., render-pass secondary/subpass, ASTC breadth, shader/state breadth); hardware GS/TS only after measurement |
-| **G7.5** kernel/driver ABI, live NVM/update and remaining firmware services (after active batch-9 G7.4 split) | Follow-up after active firmware service split | Bounded kernel ABI or NVM/update slice with firmware/RTL/driver-path tests |
-| **G5** general-compute breadth without tensor cores | Umbrella | Concrete workload slice (descriptor/robustness already split to G5.4; RTL BDA or image/format slice later) |
-| **G6.6q.4** shared L0 instruction cache + production 4-TMU/SM follow-up (after active batch-9 G6.6q.3) | Follow-up after active L0 texture cache slice | Active slice lands and its remaining gap is bounded with measured need |
-| **G6.5j.4** full 4–8 px/cycle ROP throughput and per-fragment atomics (after active batch-9 G6.5j.3) | Follow-up after active wide-ROP early-Z/Hi-Z continuation | Active wide path lands and remaining throughput gap has measured headroom |
-| **G4.3/G4.4.2** I/O-coherent fabric, full nested two-stage/ATS PRI across engines, scanout translation | Follow-up after active two-stage/ATS slices | Active protocol slice lands; remaining fabric/engine path can be bounded |
-| **G8.4.2** full gem5 cache-event hierarchy / timing v5 recalibration | Follow-up after gem5v4 | v4 analytical calibration lands; structural cache-event model gap is scoped |
+| **G6.2/G6** graphics-v2 umbrella (pipeline/conformance breadth, hardware geometry decision) | Umbrella | Split by concrete real-scenario gap (multi-subpass breadth, geometry/state breadth); hardware GS/TS only after measurement |
+| **G7.5** kernel/driver ABI, live NVM/update and remaining firmware services | Follow-up after active batch-9 G7.4 split | Bounded kernel ABI or NVM/update slice with firmware/RTL/driver-path tests |
+| **G5** general-compute breadth without tensor cores | Umbrella | Concrete workload slice (storage-image format/atomic breadth, RTL BDA, memory-model scopes) after G5.4.2 lands |
+| **G8.3-G8.7** SoC V2 matrix, FPGA trial, CTS subset and release gate | Release umbrella (external/flow-blocked in part) | Long-budget SoC/fault/FPGA flow or clean-tree release slice; CTS remains blocked on pinned `DEQP_VK_BIN` |
+| **G6.6q.4** production 4 TMUs/SM and shared L0 instruction cache | Follow-up after active batch-9 G6.6q.3 | Active L0 texture-cache slice lands and remaining gap is bounded with measured need |
+| **G4.3/G4.4.4** coherent I/O fabric, ATS/PRI across engines and scanout translation | Follow-up after active batch-9 G4.4.3 and prior two-stage/ATS slices | Active nested PTE walk slice lands; remaining fabric/engine path bounded with acceptance |
+| **G6.5j.4** full 4–8 px/cycle ROP throughput and per-fragment atomics | Follow-up after active batch-9 G6.5j.3 | Active wide early-Z/Hi-Z slice lands and remaining throughput gap has measured headroom |
 | **G6.8/G8** tracked dEQP-VK graphics+general-compute CTS subset on RTL | **External-blocked** | Operator supplies pinned `DEQP_VK_BIN` and validation setup; harness already reports SKIP until then |
-| **G8.3–G8.7** SoC V2 matrix, FPGA trial, clean-tree release gate | Release umbrella (external/flow-blocked in part) | Long-budget soak/fault/formal/FPGA flow and clean-tree release run are scheduled |
 
 ### 11.5 Batch cadence and evidence discipline
 
@@ -498,3 +517,24 @@ Done. Host-only shortcuts, silent serialization, unadvertised-but-claimed
 features, vendor names/acronyms or vendor tables/blobs are not accepted.
 Tensor/MMA/cooperative-matrix/AI acceleration remains explicitly out of product
 scope; legacy regression assets are not extended.
+
+### 11.6 Batch-10 Ready-queue promotion pipeline
+
+When batch 9 closes (all 11 slices merged, unified rebuild/targeted regression
+and docs/06 evidence complete), promote a new bounded Ready wave from the
+remaining Backlog using these scenario-first candidates:
+
+| Candidate slice | Scenario | Why after batch 9 | Acceptance focus |
+|---|---|---|---|
+| **G6.6q.4a** physical four-TMU/SM or coherent shared L0 instruction-cache increment | Textures/materials | Builds on G6.6q.3 L0 texture cache and G6.6s requester contexts | Exact cache/requester semantics, measured contention/coherence evidence, loud unsupported combinations, default contracts unchanged |
+| **G6.5j.4a** bounded per-fragment atomics or wide MSAA/MRT pairing | Real-time 3D | Extends G6.5j.3 early-Z/Hi-Z continuation toward real fill-rate breadth | Byte-exact serial equivalence, hazard/ordering matrix, measured speedup + fallback |
+| **G5.xa** storage-image format/atomic breadth or RTL BDA path | General compute | Follows G5.4.2 descriptor/robustness breadth | Feature/query/validation matrix, RefBackend/RTL differentials, explicit loud gaps |
+| **G7.5a** kernel/driver ioctl ABI or live NVM/update boundary | Multi-process/OS | Follows G7.4 firmware service split | Firmware/driver/RTL tests, fault/power-fail matrix, legacy paths/cycles unchanged |
+| **G8.4.2a** partial gem5 event-queue/coherence integration or release-bundle hardening | Architecture/release | Follows timing v5 and release gate | Reproducible offline/structural validation, clean-tree manifest, honest non-full-engine scope |
+| **G6.9g.3 / G6 scope** render-pass dependency/attachment breadth or geometry/state slice | Real-time 3D | Follows G6.9g.2 multi-subpass/input-attachment work | Strict Vulkan validation + RefBackend/RTL pixels, unsupported forms loud |
+
+Ready tasks are only created after batch-9 combined verification; each carries
+scenario, owned files, acceptance and a free MMIO reservation. Batch-10 agents
+work in parallel worktrees with the same no-merge/push, clean-branch and
+evidence rules; batch 11+ cycles repeat until all backlog items are either
+implemented with evidence or explicitly external-blocked/archived.
