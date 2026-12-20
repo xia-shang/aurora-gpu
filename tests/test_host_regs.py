@@ -267,6 +267,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "DMA_LIST_ENTRIES", "DMA_ACTIVE_CYCLES",
             "DMA_OVERLAP_COMPUTE_CYCLES", "DMA_OVERLAP_GRAPHICS_CYCLES",
             "DMA_END",
+            "L2X_BASE",
+            "L2X_CAP",
+            "L2X_CTL",
+            "L2X_STATUS",
+            "L2X_FAULTS",
+            "L2X_LAST",
+            "L2X_LINE_BYTES",
+            "L2X_LINE_SECTORS",
+            "L2X_LINE_BEATS",
+            "L2X_SETS",
+            "L2X_L2_BUSY_CYCLES",
+            "L2X_SIDEBAND_REQS",
+            "L2X_SIDEBAND_REJECTS",
+            "L2X_COMP_ENTRIES",
+            "L2X_COMP_OCCUPANCY",
+            "L2X_COMP_PEAK",
+            "L2X_COMP_WRITES",
+            "L2X_COMP_AVOID_WRITES",
+            "L2X_COMP_AVOID_WRITE_BYTES",
+            "L2X_COMP_READ_HITS",
+            "L2X_COMP_AVOID_READS",
+            "L2X_COMP_AVOID_READ_BYTES",
+            "L2X_COMP_EXPANSIONS",
+            "L2X_COMP_DRAINS",
+            "L2X_COMP_BACKING_REQS",
+            "L2X_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -1505,6 +1531,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_DMA_OVERLAP_COMPUTE_CYCLES": "DMA_OVERLAP_COMPUTE_CYCLES",
             "REG_DMA_OVERLAP_GRAPHICS_CYCLES": "DMA_OVERLAP_GRAPHICS_CYCLES",
             "REG_DMA_END": "DMA_END",
+            "REG_L2X_BASE": "L2X_BASE",
+            "REG_L2X_CAP": "L2X_CAP",
+            "REG_L2X_CTL": "L2X_CTL",
+            "REG_L2X_STATUS": "L2X_STATUS",
+            "REG_L2X_FAULTS": "L2X_FAULTS",
+            "REG_L2X_LAST": "L2X_LAST",
+            "REG_L2X_LINE_BYTES": "L2X_LINE_BYTES",
+            "REG_L2X_LINE_SECTORS": "L2X_LINE_SECTORS",
+            "REG_L2X_LINE_BEATS": "L2X_LINE_BEATS",
+            "REG_L2X_SETS": "L2X_SETS",
+            "REG_L2X_L2_BUSY_CYCLES": "L2X_L2_BUSY_CYCLES",
+            "REG_L2X_SIDEBAND_REQS": "L2X_SIDEBAND_REQS",
+            "REG_L2X_SIDEBAND_REJECTS": "L2X_SIDEBAND_REJECTS",
+            "REG_L2X_COMP_ENTRIES": "L2X_COMP_ENTRIES",
+            "REG_L2X_COMP_OCCUPANCY": "L2X_COMP_OCCUPANCY",
+            "REG_L2X_COMP_PEAK": "L2X_COMP_PEAK",
+            "REG_L2X_COMP_WRITES": "L2X_COMP_WRITES",
+            "REG_L2X_COMP_AVOID_WRITES": "L2X_COMP_AVOID_WRITES",
+            "REG_L2X_COMP_AVOID_WRITE_BYTES": "L2X_COMP_AVOID_WRITE_BYTES",
+            "REG_L2X_COMP_READ_HITS": "L2X_COMP_READ_HITS",
+            "REG_L2X_COMP_AVOID_READS": "L2X_COMP_AVOID_READS",
+            "REG_L2X_COMP_AVOID_READ_BYTES": "L2X_COMP_AVOID_READ_BYTES",
+            "REG_L2X_COMP_EXPANSIONS": "L2X_COMP_EXPANSIONS",
+            "REG_L2X_COMP_DRAINS": "L2X_COMP_DRAINS",
+            "REG_L2X_COMP_BACKING_REQS": "L2X_COMP_BACKING_REQS",
+            "REG_L2X_END": "L2X_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(
@@ -1582,6 +1634,35 @@ class TestHostMmioWindows(unittest.TestCase):
             self.assertNotIn(addr, rf, f"{name} overlaps the RF window")
         # RF_CFG fields are documented: banks [3:0], entries [7:4], enable bit8.
         self.assertEqual(self.regs["RF_BASE"], 0x20A0)
+
+
+    def test_l2x_window_disjoint(self):
+        # G4.2g.2 opt-in 128 B L2 / compressed backing / per-request sideband
+        # window at the assigned disjoint reservation 0x2420..0x247f.
+        win = set(self.window("L2X_BASE", "L2X_END"))
+        self.assertEqual(len(win), 0x60)  # 24 32-bit registers
+        self.assertEqual(self.regs["L2X_BASE"], 0x2420)
+        self.assertEqual(self.regs["L2X_CAP"], 0x2420)
+        self.assertEqual(self.regs["L2X_COMP_BACKING_REQS"], 0x247c)
+        self.assertEqual(self.regs["L2X_END"], 0x2480)
+        self.assertTrue(all(0x2420 <= a < 0x2480 for a in win))
+        blocks = {
+            "DMA": set(self.window("DMA_BASE", "DMA_END")),
+            "L2 policy": set(self.window("L2_POLICY_BASE", "L2_POLICY_END")),
+            "L2 scrub": set(self.window("L2_SCRUB_BASE", "L2_SCRUB_END")),
+            "MEMCTL": set(self.window("MEMCTL_BASE", "MEMCTL_END")),
+            "TS_MMU": set(self.window("TS_MMU_BASE", "TS_MMU_END")),
+        }
+        for name, block in blocks.items():
+            self.assertFalse(win & block, f"L2X overlaps {name}")
+        for name, addr in self.regs.items():
+            if name.startswith("L2X_"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps the L2X window")
+        # A5d owns 0x2200..0x22cf (beside 0x2300..0x235f robustdesc and
+        # 0x2360..0x23bf A5d.2); 0x2420 must stay disjoint from all peers.
+        self.assertGreaterEqual(self.regs["L2X_BASE"], 0x2420)
+        self.assertLessEqual(self.regs["L2X_END"], 0x2480)
 
 
 if __name__ == "__main__":

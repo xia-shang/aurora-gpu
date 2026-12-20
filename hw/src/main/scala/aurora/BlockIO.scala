@@ -17,7 +17,7 @@ class L2EccInject(c: AuroraConfig) extends Bundle {
   val valid = Bool()
   val double = Bool()
   val addr = UInt(c.addrBits.W)
-  val bit = UInt(9.W)          // bit index within the 64-byte line
+  val bit = UInt(10.W)         // bit index within the 64/128-byte line
 }
 
 /** Named IO of the shared [[L2]] cache.
@@ -58,6 +58,10 @@ class L2IO(c: AuroraConfig) extends Bundle {
     * 2 = no-allocate/write-through. Reserved value 3 is rejected by the host
     * validation block and never reaches the cache. */
   val policy = Input(UInt(2.W))
+  /** Clear the sticky sideband rejection fault (host `L2X_CTL` bit6). */
+  val sidebandClear = Input(Bool())
+  /** Clear the per-request sideband request/reject counters (bits [7]). */
+  val sidebandClearCounters = Input(Bool())
   /** G4.2f ECC scrub-on-read enable (host `L2_SCRUB_CTL` bit0, reset 1). */
   val scrubEnable = Input(Bool())
   /** G4.2f test/integration fault indication for the next scrub writeback. */
@@ -153,6 +157,13 @@ class L2Stats extends Bundle {
   // G4.2f cache-policy hints and ECC scrub-on-read evidence.
   val policyEvictFirst = UInt(32.W)
   val policyBypass = UInt(32.W)
+  // G4.2g.2 per-request cache-policy sideband evidence.
+  val policySidebandReqs = UInt(32.W)
+  val policySidebandRejects = UInt(32.W)
+  val policySidebandFault = UInt(32.W)
+  // G4.2g.2 L2 line geometry (64/128 B) and 128 B external beat count.
+  val lineBytes = UInt(32.W)
+  val lineBeats = UInt(32.W)
   val eccScrubsScheduled = UInt(32.W)
   val eccScrubsCompleted = UInt(32.W)
   val eccScrubArrayRepairs = UInt(32.W)

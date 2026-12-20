@@ -859,6 +859,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   io.mem.req.bits.atomicCmp := 0.U
   io.mem.req.bits.atomicSigned := false.B
   io.mem.req.bits.sectorMask := MemSector.full(c)
+  io.mem.req.bits.cachePolicy := 0.U
   io.mem.resp.ready := false.B
 
   done := false.B

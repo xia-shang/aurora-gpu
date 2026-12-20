@@ -1,0 +1,70 @@
+# G4.2g.2 host MMIO validation for the L2X window (0x2420..0x247f).
+# Run on a default build: all reads are zero and writes are ignored.
+# Run on the combined opt-in build (128 B line + compressed backing +
+# per-request sideband): capability/status, valid controls, loud rejection of
+# mismatched line modes 0/2/3, reserved bits, sticky fault/count/last, and
+# clear-bit W1P paths. Every rejected write keeps the prior controls.
+E
+RG 0x2420
+RG 0x2424
+RG 0x2428
+RG 0x242c
+RG 0x2430
+RG 0x2434
+RG 0x2438
+RG 0x243c
+RG 0x2440
+# Disable the compressed backing sidecar with matching line mode 1: CTL 0x10.
+W 0x2424 0x10
+RG 0x2424
+RG 0x2428
+# Re-enable with clear fault + clear counters W1P (0x80|0x40|0x10|0x1 = 0xD1).
+W 0x2424 0xd1
+RG 0x2424
+RG 0x2428
+RG 0x242c
+RG 0x2430
+# Mismatched 64 B line mode (0) on a 128 B build is rejected loudly.
+W 0x2424 0x1
+RG 0x2424
+RG 0x2428
+RG 0x242c
+RG 0x2430
+# Valid clear-fault write keeps controls, drops sticky status bit 3.
+W 0x2424 0xd1
+RG 0x2424
+RG 0x2428
+RG 0x242c
+RG 0x2430
+# Reserved line modes 2 and 3 are rejected loudly.
+W 0x2424 0x21
+RG 0x242c
+RG 0x2430
+RG 0x2428
+W 0x2424 0x31
+RG 0x242c
+RG 0x2430
+# Clear fault with valid line mode 1 + comp enable + bit6 (0x51).
+W 0x2424 0x51
+RG 0x2428
+RG 0x242c
+RG 0x2430
+# Reserved low bit1 and high reserved bits reject loudly.
+W 0x2424 0x13
+RG 0x242c
+RG 0x2430
+RG 0x2428
+W 0x2424 0x80000011
+RG 0x242c
+RG 0x2430
+# Clear counters/fault, idle counters remain zero.
+W 0x2424 0xd1
+RG 0x2424
+RG 0x2428
+RG 0x242c
+RG 0x2430
+RG 0x2448
+RG 0x244c
+RG 0x2450
+RG 0x2454
+RG 0x245c

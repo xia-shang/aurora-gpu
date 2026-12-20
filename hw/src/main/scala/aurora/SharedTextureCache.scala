@@ -275,6 +275,7 @@ class SharedTextureCache(c: AuroraConfig, ports: Int) extends Module {
   io.mem.req.bits.atomicSigned := false.B
 
   io.mem.req.bits.sectorMask := MemSector.full(c)
+  io.mem.req.bits.cachePolicy := 0.U
   io.mem.resp.ready := memOutstanding
   val memReqFire = io.mem.req.valid && io.mem.req.ready
   val memRespFire = fillReturnNow

@@ -64,8 +64,28 @@ case class AuroraConfig(
     /** G4.2: ways per L2 set. 4 (the default) is the first set-associative
       * target; 1 reproduces the old direct-mapped geometry for an A/B build
       * (`AURORA_L2_WAYS=1 scripts/build_sim.sh`). 2 is the middle point.
-      * The line stays 64 B and the capacity stays `l2Bytes`. */
+      * The line stays 64 B by default and the capacity stays `l2Bytes`. */
     l2Ways: Int = 4,
+    /** G4.2g.2 opt-in L2 line geometry (`AURORA_L2_LINE=128`, default 64).
+      * 64 keeps the checked-in line/cycle contract. 128 doubles the internal
+      * line to four 32-byte sectors/two 64-byte external beats while keeping
+      * the 512-bit device/backing ABI; unsupported combinations (slices,
+      * pipeline, banked/QoS, sector fill, memory controller) are rejected at
+      * elaboration rather than silently degrading. */
+    l2LineBytes: Int = 64,
+    /** G4.2g.2 opt-in bounded compressed backing sidecar
+      * (`AURORA_L2_COMP_BACKING=1`, default false). Stores all-zero and
+      * all-same-word 64-byte lines in a small full-associative backing table,
+      * eliding backing writes/reads, and expands entries on flush, host
+      * coherence, eviction, atomic and disable. Unsupported with slices,
+      * pipeline, banked/QoS, sector fill or the memory controller. */
+    l2CompBacking: Boolean = false,
+    /** G4.2g.2 opt-in per-request cache-policy sideband
+      * (`AURORA_L2_SIDEBAND=1`, default false). Requests carry
+      * `AuroraMemReq.cachePolicy` (0 inherit global, 1 default, 2 evict-first,
+      * 3 no-allocate; 4..7 rejected loudly with sticky fault/counter/last).
+      * Default false keeps the global-policy path and every cycle contract. */
+    l2PolicySideband: Boolean = false,
     /** G4.2: MSHR (miss-status holding register) fill entries. Missing
       * requests to a line already being filled merge into the existing entry;
       * requests that hit while a fill is outstanding are hit-under-miss. */
@@ -224,7 +244,10 @@ case class AuroraConfig(
   require(l1iBytes % (64 * l1iWays) == 0,
     "l1iBytes must divide into 64 B x l1iWays")
   require(l2Ways == 1 || l2Ways == 2 || l2Ways == 4, "l2Ways must be 1, 2 or 4")
-  require(l2Bytes % (64 * l2Ways) == 0, "l2Bytes must divide into 64 B x l2Ways")
+  require(l2LineBytes == 64 || l2LineBytes == 128,
+    "l2LineBytes must be 64 or 128")
+  require(l2Bytes % (l2LineBytes * l2Ways) == 0,
+    "l2Bytes must divide into l2LineBytes x l2Ways")
   require(l2MshrEntries >= 1 && l2MshrEntries <= 8,
     "l2MshrEntries must be between 1 and 8")
   require(!sharedMmu || useMmu, "sharedMmu requires useMmu=true")
@@ -243,8 +266,23 @@ case class AuroraConfig(
     (l2Slices & (l2Slices - 1)) == 0,
     "l2Slices must be a power of two in 1..16")
   require(l2Bytes % l2Slices == 0, "l2Bytes must divide evenly across l2Slices")
-  require((l2Bytes / l2Slices) % (64 * l2Ways) == 0,
-    "l2Bytes / l2Slices must divide into 64 B x l2Ways sets")
+  require((l2Bytes / l2Slices) % (l2LineBytes * l2Ways) == 0,
+    "l2Bytes / l2Slices must divide into l2LineBytes x l2Ways sets")
+  require(l2Slices == 1 || l2LineBytes == 64,
+    "128 B L2 lines require l2Slices=1 (unsupported sliced 128 B mode)")
+  require(!sectorFill || l2LineBytes == 64,
+    "sectorFill requires l2LineBytes=64 (unsupported 128 B sector-fill mode)")
+  require(l2LineBytes == 64 ||
+    (useL2 && l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos &&
+      !sectorFill && !memCtl),
+    "128 B L2 line mode is unsupported with slices/pipe/banked/QoS/sectorFill/memCtl")
+  require(l2PolicySideband == false || useL2,
+    "l2PolicySideband requires useL2=true")
+  require(!l2CompBacking || useL2,
+    "l2CompBacking requires useL2=true")
+  require(!l2CompBacking ||
+    (l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !sectorFill && !memCtl),
+    "l2CompBacking is unsupported with slices/pipe/banked/QoS/sectorFill/memCtl")
   require(l2PipeDepth == 2 || l2PipeDepth == 4,
     "l2PipeDepth must be 2 or 4")
   require(!l2Banked || l2Pipe, "l2Banked requires l2Pipe=true")

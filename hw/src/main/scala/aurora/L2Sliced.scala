@@ -57,7 +57,7 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
   val slices = c.l2Slices
   require(slices >= 2 && slices <= 16 && (slices & (slices - 1)) == 0,
     "L2Sliced requires a power-of-two l2Slices in 2..16")
-  val lineBytes = c.dataBits / 8
+  val lineBytes = c.l2LineBytes
   val ways = c.l2Ways
   val offBits = log2Ceil(lineBytes)
   val logSlices = log2Ceil(slices)
@@ -116,6 +116,8 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
     core.io.eccInject.bit := io.eccInject.bit
     // G4.2f policy/scrub controls apply to every slice (one global policy).
     core.io.policy := io.policy
+    core.io.sidebandClear := io.sidebandClear
+    core.io.sidebandClearCounters := io.sidebandClearCounters
     core.io.scrubEnable := io.scrubEnable
     core.io.scrubFaultInject := io.scrubFaultInject
     core.io.scrubClearFault := io.scrubClearFault
@@ -424,6 +426,12 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
   io.stats.compAvoidedReads := sumField(_.compAvoidedReads)
   io.stats.policyEvictFirst := sumField(_.policyEvictFirst)
   io.stats.policyBypass := sumField(_.policyBypass)
+  io.stats.policySidebandReqs := sumField(_.policySidebandReqs)
+  io.stats.policySidebandRejects := sumField(_.policySidebandRejects)
+  io.stats.policySidebandFault := Cat(0.U(31.W),
+    cores.map(_.io.stats.policySidebandFault(0)).reduce(_ || _))
+  io.stats.lineBytes := lineBytes.U(32.W)
+  io.stats.lineBeats := (lineBytes / (c.dataBits / 8)).U(32.W)
   io.stats.eccScrubsScheduled := sumField(_.eccScrubsScheduled)
   io.stats.eccScrubsCompleted := sumField(_.eccScrubsCompleted)
   io.stats.eccScrubArrayRepairs := sumField(_.eccScrubArrayRepairs)

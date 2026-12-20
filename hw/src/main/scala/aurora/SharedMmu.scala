@@ -375,6 +375,7 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   io.mem.req.bits.atomicCmp := 0.U
   io.mem.req.bits.atomicSigned := false.B
   io.mem.req.bits.sectorMask := MemSector.full(c)
+  io.mem.req.bits.cachePolicy := 0.U
   io.mem.resp.ready := state === sMemWait
 
   def respondFault(r: SharedMmuReq, code: Int): Unit = {

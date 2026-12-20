@@ -70,6 +70,14 @@ object SimConfig {
     // keeps direct L2/arbiter external-port wiring and all cycle contracts.
     val simMemCtl = sys.env.get("AURORA_MEMCTL")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G4.2g.2 opt-in 128 B L2 line geometry, compressed backing sidecar and
+    // per-request policy sideband. Defaults keep the checked-in 64 B line,
+    // uncompressed backing and global-only policy path unchanged.
+    val simL2Line = sys.env.get("AURORA_L2_LINE").map(_.toInt).getOrElse(64)
+    val simL2CompBacking = sys.env.get("AURORA_L2_COMP_BACKING")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simL2Sideband = sys.env.get("AURORA_L2_SIDEBAND")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G3.4 A/B: `AURORA_LSU_SLOTS=1` builds the single-outstanding LSU for a
     // direct cycle/stall comparison; the checked-in default is two slots.
     val simLsuSlots = sys.env.get("AURORA_LSU_SLOTS").map(_.toInt)
@@ -116,6 +124,8 @@ object SimConfig {
       numCU = simCus, clusterCUs = simClusterCus, warpsPerCU = simWarps,
       useMMA = simMma, gto = simGto,
       useL2 = simL2, l2Ways = simL2Ways, l2Slices = simL2Slices,
+      l2LineBytes = simL2Line, l2CompBacking = simL2CompBacking,
+      l2PolicySideband = simL2Sideband,
       sectorFill = simSectorFill,
       l2Pipe = simL2Pipe, l2PipeDepth = simL2PipeDepth,
       l2Banked = simL2Banked, l2Qos = simL2Qos, memCtl = simMemCtl,

@@ -2002,6 +2002,32 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME l2_scrub_policy_rtl
     COMMAND "${AURORA_ROOT}/tests/l2/run.sh" --policy --scrub --scrub-random)
   set_tests_properties(l2_scrub_policy_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # G4.2g.2 opt-in 128 B L2 line/write-back/compressed-backing/sideband
+  # standalone benches (separate RTL elaboration; default unaffected).
+  add_test(NAME l2_line128_rtl
+    COMMAND "${AURORA_ROOT}/tests/l2/run_128.sh")
+  set_tests_properties(l2_line128_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  add_test(NAME l2_compbacking_rtl
+    COMMAND "${AURORA_ROOT}/tests/l2comp/run.sh")
+  set_tests_properties(l2_compbacking_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # Host MMIO default (window too zero) and opt-in (validated controls +
+  # integrated kernel differential) rows; both skip 77 when the simulator is
+  # absent.
+  add_test(NAME l2x_mmio_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_l2_line128_sim.py"
+            --sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(l2x_mmio_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 900
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME l2x_opt_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_l2_line128_sim.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_l2x/aurora_sim_l2x"
+            --expect-opt-in --skip-if-missing)
+  set_tests_properties(l2x_opt_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # Host MMIO validation/evidence for L2_POLICY_CTL/L2_SCRUB_CTL (skips 77
   # without the full simulator).
   add_test(NAME l2_policy_mmio_rtl
