@@ -156,6 +156,18 @@ case class AuroraConfig(
     sharedL1tWays: Int = 2,
     /** Shared L1T MSHR fill entries (2..8). */
     sharedL1tMshrEntries: Int = 4,
+    /** G6.6s: opt-in bounded four-slice texture requester context pool per CU
+      * (`AURORA_TMU_SLICES=2|4` / `AURORA_TMU4=1`).  The default 1 keeps the
+      * checked-in single-TMU-per-CU path and every cycle contract unchanged.
+      * With 2 or 4, up to `tmuSlices` texture instructions may be outstanding
+      * across warps; each dispatch is assigned round-robin to the next free
+      * requester slot.  A bounded [[TmuSliceScheduler]] buffers one request
+      * per slot, round-robins slot requests into the existing [[TextureUnit]]
+      * sampler/cache (private per-CU cache or opt-in shared L1T), and routes
+      * the tagged response back to the owner slot.  Works with the default
+      * 2-warp fast CU as well as 4-warp configurations (a 2-warp CU can have
+      * two concurrently outstanding requests and rotates through all slots). */
+    tmuSlices: Int = 1,
     /** Instantiate the conservative lane coalescer in the SIMT global LSU
       * (docs/03-memory-model.md §3.2). When false the LSU keeps the original
       * serialised one-lane-per-L1-request path and none of the line-mode
@@ -238,7 +250,11 @@ case class AuroraConfig(
     val sets = sharedL1tBytes / (64 * sharedL1tWays)
     sets >= 1 && (sets & (sets - 1)) == 0
   }, "shared L1T set count must be a power of two")
+  require(sharedL1tWays == 1 || sharedL1tWays == 2 || sharedL1tWays == 4,
+    "sharedL1tWays must be 1, 2 or 4")
   require(!sharedL1t || numCU <= 16, "sharedL1t supports up to 16 CU requesters")
+  require(tmuSlices == 1 || tmuSlices == 2 || tmuSlices == 4,
+    "tmuSlices must be 1, 2 or 4 (bounded four texture request contexts per CU)")
   require(l2Slices >= 1 && l2Slices <= 16 &&
     (l2Slices & (l2Slices - 1)) == 0,
     "l2Slices must be a power of two in 1..16")

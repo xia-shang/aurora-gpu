@@ -29,6 +29,14 @@ object SimConfig {
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simWide = sys.env.get("AURORA_WIDE_SIM")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G6.6s opt-in bounded four-slice texture requester contexts per CU.
+    // `AURORA_TMU_SLICES=2|4` (or `AURORA_TMU4=1` as the four-slice alias)
+    // enables the bounded requester slot pool; the default is 1 slice and
+    // keeps the checked-in one-TMU-per-CU model and 2-warp fast CU unchanged.
+    val simTmu4 = sys.env.get("AURORA_TMU4")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simTmuSlices = sys.env.get("AURORA_TMU_SLICES").map(_.toInt)
+      .getOrElse(if (simTmu4) 4 else 1)
     val simWarps = sys.env.get("AURORA_WARPS").map(_.toInt)
       .getOrElse(if (simWide) 4 else 2)
     val simCus = sys.env.get("AURORA_NUM_CU").map(_.toInt)
@@ -127,6 +135,7 @@ object SimConfig {
       ropWide = simRopWide,
       sharedL1t = simSharedL1t, sharedL1tBytes = simSharedL1tBytes,
       sharedL1tWays = simSharedL1tWays,
-      sharedL1tMshrEntries = simSharedL1tMshrs)
+      sharedL1tMshrEntries = simSharedL1tMshrs,
+      tmuSlices = simTmuSlices)
   }
 }

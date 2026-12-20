@@ -82,7 +82,7 @@ modules and the stubs declare exactly the same bundle:
 | `GpuMcuIO(c)` | `GpuMcu`, `GpuMcuBlackBox` | `GpuMcu` | `host` (flipped `HostBus`), `mem`, `iommuMem`, `iommuPtMem`, `cp` (`McuCpCtrl`), `cpStatus` (`McuCpStatus`), `cpOwner`, `irq`, `gpuLaunch`, `gpuStatus`, `dbgTrap` |
 | `CommandProcessorIO(c)` | `CommandProcessor`, `CommandProcessorBlackBox` | `CP` | `rings` (4 × `CpRingConfig`), `ringStatus`, `irq`, `busy`, `activeCtx`, `clockCount`, `scratch`, `mem`, `launch`, `wgDone`, `raster` (`RasterCtl`), `rop` (`RopCtl`), `ropPassed` |
 | `ROPIO(c)` | `ROP`, `ROPBlackBox` | `ROP` | `start`, `cfg` (`RopConfig`), `busy`, `done`, `passed`, `fault`, `mem` |
-| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `sharedMmuReq`/`sharedMmuResp` (only with `sharedMmu`), `sharedTexReq`/`sharedTexResp`/`sharedTexStats` (only with `sharedL1t`), `clockCount`, `coalesceEn`, `rfCollectorEn`/`rfClear` (G3.2/G3.1b opt-in RF control), `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`, including the 12 G3.2/G3.1b RF evidence counters), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
+| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `sharedMmuReq`/`sharedMmuResp` (only with `sharedMmu`), `sharedTexReq`/`sharedTexResp`/`sharedTexStats` (only with `sharedL1t`), `tmuSliceStats` (only with `tmuSlices > 1`), `clockCount`, `coalesceEn`, `rfCollectorEn`/`rfClear` (G3.2/G3.1b opt-in RF control), `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`, including the 12 G3.2/G3.1b RF evidence counters), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
 
 `L2Stats`, `CuPerfCounters` (with its `Vec(c.warpsPerCU, …)`), `CuDebug` and
 `CuMmuConfig` were extracted for the same reason: a nested anonymous bundle in
@@ -171,6 +171,28 @@ block generation `L2 7.710 s`, `GpuMcu 2.483 s`, `CP 2.353 s`, `ROP 18.070 s`,
 CP 416 / ROP 124 / CU 236` all OK, and Verilator wall 455.011 s (elab 9.834 /
 cvt 26.686 / bld 397.882; 270.036 MB sources in 70 modules -> 235.018 MB in
 315 C++ files, 2,481.160 MB alloc).
+
+**G6.6s multi-slice texture ABI note.** `AuroraConfig.tmuSlices` (default
+`1`; `AURORA_TMU_SLICES=2|4` or `AURORA_TMU4=1` in `SimConfig`) is part of the
+same configuration contract as the other opt-in profiles. The default
+`tmuSlices=1` build elaborates the unchanged single `TextureUnit` path and
+keeps the exact `CU.sv` port surface (single `sharedTexReq`/`sharedTexResp`/
+`sharedTexStats` when `sharedL1t`). With `tmuSlices > 1` the CU instantiates
+`TmuSliceUnit` (`TmuSliceScheduler` + one shared `TextureUnit`) and adds one
+`TmuSliceSchedStats` output bundle to `ComputeUnitIO` (per-slice
+request/response/texel/fault vectors plus request-stall, response-stall and
+issue-wait cycles). It adds no cache requester ports (one shared sampler/cache
+per CU unchanged). The opt-in profile builds into separate
+`build/rtl-tmu<S>`/`build/rtl-blocks-tmu<S>`/`build/obj_dir_tmu<S>`
+directories (`*-shared-l1t-tmu<S>` when combined with `AURORA_SHARED_L1T=1`),
+so default block ABIs and cycle contracts are untouched. The new
+`TMU_SLICE_*` host window (`0x2160..0x21bf`) is disjoint from every earlier
+window and is checked by `tests/test_host_regs.py`; `TmuSliceUnit.sv` is also
+emitted by `TmuGen` for the standalone four-requester bench. Measured ABI:
+default fast build `L2 266 / GpuMcu 233 / CP 416 / ROP 117 / CU 236`; the
+opt-in `AURORA_TMU4=1` proxy reports `CU 255` ports (the 19-port
+`TmuSliceSchedStats` evidence bundle) with every other block port count
+unchanged.
 
 `scripts/check_block_abi.py` compares the generated files without running
 Verilator:
@@ -288,6 +310,7 @@ Files:
 | `hw/build/rtl-blocks-wide/*.sv` | `AURORA_WIDE_SIM=1 scripts/build_sim.sh` (via `GenBlocks`) |
 | `hw/build/rtl-wide/AuroraTop.sv` | `AURORA_WIDE_SIM=1 scripts/build_sim.sh` (via `Generator`) |
 | `build/obj_dir_wide/aurora_sim` | `AURORA_WIDE_SIM=1 scripts/build_sim.sh` |
+| `hw/build/rtl-tmu<S>`, `hw/build/rtl-blocks-tmu<S>`, `build/obj_dir_tmu<S>/aurora_sim` | `AURORA_TMU_SLICES=2|4` / `AURORA_TMU4=1 scripts/build_sim.sh` (G6.6s opt-in requester slices) |
 
 `build_sim.sh` adds all five block files and the top to Verilator's file list,
 plus `sim/main.cpp` and `thirdparty/picorv32/picorv32.v` (the PicoRV32 submodule

@@ -3089,6 +3089,62 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       sharedL1tRdata := portWord
     }
   }
+  // G6.6s opt-in multi-slice texture requester evidence window
+  // (0x2160..0x21bf). Reads return zero when the profile is not elaborated.
+  // Header: CTL/SLICES/CUS/REQS/RESPS/TEXELS/FAULTS/STALLS. Per-slice slots
+  // 0..3 at 0x2180 + slice*0x10 hold reqs/resps/texels/faults aggregated
+  // across the CUs (unused slice ids read zero).
+  val tmuSliceInGlobal = (c.tmuSlices > 1).B &&
+    io.host.addr >= HostRegs.TMU_SLICE_BASE.U &&
+    io.host.addr < HostRegs.TMU_SLICE_END.U
+  val tmuSliceRdata = WireDefault(0.U(32.W))
+  if (c.tmuSlices > 1) {
+    def sumVec32(v: Vec[UInt]): UInt =
+      v.map(_.pad(32)).reduce((a, b) => (a +& b)(31, 0))
+    val aggReqs = perfSum(u => sumVec32(u.io.tmuSliceStats.get.reqs))
+    val aggResps = perfSum(u => sumVec32(u.io.tmuSliceStats.get.resps))
+    val aggTexels = perfSum(u => sumVec32(u.io.tmuSliceStats.get.texels))
+    val aggFaults = perfSum(u => sumVec32(u.io.tmuSliceStats.get.faults))
+    val aggStalls = perfSum { u =>
+      val ss = u.io.tmuSliceStats.get
+      (ss.reqStallCycles +& ss.respStallCycles +& ss.issueWaitCycles)(31, 0)
+    }
+    val sliceReqs = (0 until 4).map(s =>
+      if (s < c.tmuSlices) perfSum(u => u.io.tmuSliceStats.get.reqs(s))
+      else 0.U(32.W))
+    val sliceResps = (0 until 4).map(s =>
+      if (s < c.tmuSlices) perfSum(u => u.io.tmuSliceStats.get.resps(s))
+      else 0.U(32.W))
+    val sliceTexels = (0 until 4).map(s =>
+      if (s < c.tmuSlices) perfSum(u => u.io.tmuSliceStats.get.texels(s))
+      else 0.U(32.W))
+    val sliceFaults = (0 until 4).map(s =>
+      if (s < c.tmuSlices) perfSum(u => u.io.tmuSliceStats.get.faults(s))
+      else 0.U(32.W))
+    val sliceWords = VecInit((0 until 4).flatMap(s =>
+      Seq(sliceReqs(s), sliceResps(s), sliceTexels(s), sliceFaults(s))))
+    when(tmuSliceInGlobal) {
+      when(io.host.addr(7, 0) >= 0x80.U) {
+        val idx = ((io.host.addr(7, 0) - 0x80.U) >> 4)(1, 0)
+        val field = io.host.addr(3, 2)
+        tmuSliceRdata := sliceWords(Cat(idx, field))
+      }.otherwise {
+        switch(io.host.addr(7, 0)) {
+          is(0x60.U) {
+            tmuSliceRdata := Cat(0.U(16.W), c.numCU.U(4.W), 0.U(4.W),
+              c.tmuSlices.U(4.W), 0.U(3.W), 1.U(1.W))
+          }
+          is(0x64.U) { tmuSliceRdata := c.tmuSlices.U(32.W) }
+          is(0x68.U) { tmuSliceRdata := c.numCU.U(32.W) }
+          is(0x6c.U) { tmuSliceRdata := aggReqs }
+          is(0x70.U) { tmuSliceRdata := aggResps }
+          is(0x74.U) { tmuSliceRdata := aggTexels }
+          is(0x78.U) { tmuSliceRdata := aggFaults }
+          is(0x7c.U) { tmuSliceRdata := aggStalls }
+        }
+      }
+    }
+  }
   val l2Rdata = WireDefault(0.U(32.W))
   val memCtlInGlobal = c.memCtl.B &&
     io.host.addr >= HostRegs.MEMCTL_BASE.U &&
@@ -3304,6 +3360,27 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(0xd0.U) { rfRdata := perfSum(_.io.perf.rfBankedWrites) }
       is(0xd4.U) { rfRdata := cus(0).io.perf.rfLastInfo }
     }
+  }
+  // Kept in helper methods so the giant host CSR toplevel mux does not
+  // exceed the JVM 64 KiB constructor bytecode limit.
+  private def hostRdataMux(): UInt = {
+    val r = Mux(dmaInGlobal, dma.io.host.rdata,
+      Mux(mcuSel, mcu.io.host.rdata,
+        Mux(rfInGlobal, rfRdata,
+          Mux(tmuSliceInGlobal, tmuSliceRdata,
+            Mux(perfInGlobal || perfInCu, perfRdata,
+              Mux(gpuFenceInGlobal, gpuFenceRdata,
+                Mux(sharedL1tInGlobal || sharedL1tPortInGlobal, sharedL1tRdata,
+                  Mux(l1InGlobal, l1Rdata,
+                    Mux(sectorInGlobal, sectorRdata,
+                      Mux(l1iInGlobal, l1iRdata,
+                        Mux(memCtlInGlobal, memCtlRdata,
+                          Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
+                            l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
+                            l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
+                            l2ScrubInGlobal,
+                            l2Rdata, hostRdata))))))))))))
+    r
   }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   io.host.rdata := Mux(dtiWindowSel, dtiRdata, hostRdataMux())

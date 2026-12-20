@@ -449,6 +449,25 @@ class CuPerfCounters(c: AuroraConfig) extends Bundle {
   val tmuTexels = UInt(32.W)
 }
 
+/** G6.6s per-slot texture requester scheduler evidence (opt-in profile).
+  *
+  * Indexed by requester slot id 0..tmuSlices-1 (round-robin assigned to
+  * texture instructions), aggregated over the CUs.
+  * `reqs` counts requests accepted from the core's requester slot,
+  * `resps` counts responses delivered back to that slot, `texels` counts
+  * sampler texel fetches attributed to that slot, and `faults` counts fault
+  * responses on that slot.
+  */
+class TmuSliceSchedStats(c: AuroraConfig) extends Bundle {
+  val reqs = Vec(c.tmuSlices, UInt(32.W))
+  val resps = Vec(c.tmuSlices, UInt(32.W))
+  val texels = Vec(c.tmuSlices, UInt(32.W))
+  val faults = Vec(c.tmuSlices, UInt(32.W))
+  val reqStallCycles = UInt(32.W)
+  val respStallCycles = UInt(32.W)
+  val issueWaitCycles = UInt(32.W)
+}
+
 /** Per-CU post-mortem/debug registers (`DBG_*` host window). */
 class CuDebug extends Bundle {
   val pc = UInt(32.W)
@@ -549,6 +568,9 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
     if (c.sharedL1t) Some(Flipped(Decoupled(new SharedTexResp(c)))) else None
   val sharedTexStats =
     if (c.sharedL1t) Some(Input(new SharedTexPortStats)) else None
+  /** G6.6s opt-in multi-slice texture requester evidence. */
+  val tmuSliceStats =
+    if (c.tmuSlices > 1) Some(Output(new TmuSliceSchedStats(c))) else None
   val clockCount = Input(UInt(64.W))
   /** Lane-coalescer enable, broadcast from the host CSR file. */
   val coalesceEn = Input(Bool())

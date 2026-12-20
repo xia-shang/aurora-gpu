@@ -62,6 +62,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
     /** Texture-unit request/response (one warp instruction in flight). */
     val treq = Decoupled(new TexReq(c))
     val tresp = Flipped(Decoupled(new TexResp(c)))
+    /** G6.6s opt-in multi-slice texture request/response ports (only with
+      * `c.tmuSlices > 1`); the legacy single ports above are tied off then. */
+    val tmuReqVec =
+      if (c.tmuSlices > 1) Some(Vec(c.tmuSlices, Decoupled(new TexReq(c))))
+      else None
+    val tmuRespVec =
+      if (c.tmuSlices > 1) Some(Vec(c.tmuSlices, Flipped(Decoupled(new TexResp(c)))))
+      else None
     val sreq = Decoupled(new SmemReq(c))
     val sresp = Flipped(Decoupled(new SmemResp))
 
@@ -342,6 +350,53 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // descriptor address when the instruction issues.
   val texDescAddr = RegInit(0.U(c.addrBits.W))
 
+  // G6.6s opt-in bounded multi-slice requester contexts.  Up to four
+  // requester slots per CU are assigned round-robin to texture instructions;
+  // each slot owns one outstanding instruction until its tagged response
+  // returns, and the metadata below routes responses, retires register
+  // writeback and reports faults.
+  val tmuSliceBits = math.max(1, log2Ceil(c.tmuSlices))
+  val tmuBusyOpt =
+    if (c.tmuSlices > 1)
+      Some(RegInit(VecInit(Seq.fill(c.tmuSlices)(false.B))))
+    else None
+  val tmuNextSliceOpt =
+    if (c.tmuSlices > 1) Some(RegInit(0.U(tmuSliceBits.W))) else None
+  val tmuWarpOpt =
+    if (c.tmuSlices > 1)
+      Some(RegInit(VecInit(Seq.fill(c.tmuSlices)(0.U(log2Ceil(W).W)))))
+    else None
+  val tmuRdOpt =
+    if (c.tmuSlices > 1)
+      Some(RegInit(VecInit(Seq.fill(c.tmuSlices)(0.U(5.W)))))
+    else None
+  val tmuMaskOpt =
+    if (c.tmuSlices > 1)
+      Some(RegInit(VecInit(Seq.fill(c.tmuSlices)(0.U(L.W)))))
+    else None
+  val tmuDescOpt =
+    if (c.tmuSlices > 1)
+      Some(RegInit(VecInit(Seq.fill(c.tmuSlices)(0.U(c.addrBits.W)))))
+    else None
+  val optTmuDispatch = WireDefault(false.B)
+  val optTmuSlice = WireDefault(0.U(tmuSliceBits.W))
+  val tmuBusyAny: Bool =
+    if (c.tmuSlices > 1) tmuBusyOpt.get.asUInt.orR else texActive
+  val tmuNoFree: Bool =
+    if (c.tmuSlices > 1) tmuBusyOpt.get.asUInt.andR else false.B
+  val tmuAllocSlice: UInt =
+    if (c.tmuSlices > 1) {
+      val rr = tmuNextSliceOpt.get
+      val freeRot = VecInit((0 until c.tmuSlices).map { off =>
+        val idx = (rr + off.U)(tmuSliceBits - 1, 0)
+        !tmuBusyOpt.get(idx)
+      })
+      (rr + PriorityEncoder(freeRot.asUInt).pad(tmuSliceBits))(
+        tmuSliceBits - 1, 0)
+    } else 0.U(1.W)
+  val texBusyForWarp: Bool =
+    if (c.tmuSlices > 1) tmuNoFree else texActive
+
   // G4.3 in-flight fence state. A MEMBAR/FENCE has the whole LSU to itself
   // (all slots drained) and holds the generating warp live until the top-level
   // L2 flush + L1D invalidate handshake completes. The request is a short
@@ -567,6 +622,16 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
     texActive := false.B
     texIssued := false.B
+    if (c.tmuSlices > 1) {
+      tmuNextSliceOpt.get := 0.U
+      for (s <- 0 until c.tmuSlices) {
+        tmuBusyOpt.get(s) := false.B
+        tmuWarpOpt.get(s) := 0.U
+        tmuRdOpt.get(s) := 0.U
+        tmuMaskOpt.get(s) := 0.U
+        tmuDescOpt.get(s) := 0.U
+      }
+    }
     for (w <- 0 until W) {
       memBlocked(w) := false.B; texBlocked(w) := false.B
       fenceReq(w) := false.B; fenceHold(w) := 0.U
@@ -606,7 +671,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // reconvergence region / in-flight path walk. `sPath` can show active=0 for a
   // cycle while it unwinds a region, so it must not trip the launch-done latch.
   val noOpenRegions = VecInit((0 until W).map(w => maskDepth(w) === 0.U)).asUInt.andR
-  when(started && !doneReg && !io.launch.fire && !lsuBusy && !texActive &&
+  when(started && !doneReg && !io.launch.fire && !lsuBusy && !tmuBusyAny &&
     !gInflight && !sInflight && !ckptFreeze && !io.ckptReq &&
     (faultReg || (allZero && noOpenRegions && state =/= sPath))) {
     doneReg := true.B
@@ -1206,7 +1271,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val memAdmitBlocked = fenceActive || memSlotFull || memAtomicActive ||
     (memAtomicDecode && anySlotValid)
   val memBusyReject = memAdmitBlocked && d.cls === ISA.CLS_MEM.U && isMemOp(d.opBase)
-  val texBusyReject = texActive && d.cls === ISA.CLS_TEX.U
+  val texBusyReject = texBusyForWarp && d.cls === ISA.CLS_TEX.U
   val execValid = state === sExec && !memBusyReject && !texBusyReject
   when(execValid) {
     retired := retired + 1.U
@@ -1694,11 +1759,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
     ckptUnsupportedNow := true.B
     ckptUnsupportedCode := 2.U
   }.elsewhen(gradInstrNow ||
-             (texActive && (d.opBase === ISA.Tex.TEX_GRAD.U ||
+             (tmuBusyAny && (d.opBase === ISA.Tex.TEX_GRAD.U ||
                d.opBase === ISA.Tex.TEX_CUBE.U))) {
     ckptUnsupportedNow := true.B
     ckptUnsupportedCode := 4.U
-  }.elsewhen(texActive || texBlocked.asUInt.orR || texInstrNow ||
+  }.elsewhen(tmuBusyAny || texBlocked.asUInt.orR || texInstrNow ||
              state === sTex) {
     ckptUnsupportedNow := true.B
     ckptUnsupportedCode := 3.U
@@ -1711,7 +1776,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // no outstanding response, no texture/fence activity. Completed stores have
   // already committed and no partially executed instruction is captured.
   val ckptQueuesEmpty = !gReqQ.io.deq.valid && !sReqQ.io.deq.valid
-  val ckptSafe = state === sIdle && !lsuBusy && !texActive && !fenceActive &&
+  val ckptSafe = state === sIdle && !lsuBusy && !tmuBusyAny && !fenceActive &&
     !gInflight && !sInflight && !anySlotValid && ckptQueuesEmpty &&
     !memBlocked.asUInt.orR && !texBlocked.asUInt.orR && !fenceReq.asUInt.orR
 
@@ -2419,6 +2484,48 @@ class SIMTCore(c: AuroraConfig) extends Module {
     preds(w)(pd) := bits.asUInt
   }
 
+  /** Assemble the decoded texture request payload for the current warp.
+    * Shared by the default single-TMU path and the opt-in multi-slice path so
+    * both drive identical texel/LOD/format/fault semantics. */
+  def assembleTexReq(bits: TexReq, descAddr: UInt): Unit = {
+    bits.tld := d.opBase === ISA.Tex.TLD.U
+    bits.txl := d.opBase === ISA.Tex.TXL.U
+    bits.grad := d.opBase === ISA.Tex.TEX_GRAD.U ||
+      d.opBase === ISA.Tex.TEX_CUBE.U
+    bits.cubeGrad := d.opBase === ISA.Tex.TEX_CUBE.U
+    bits.descAddr := descAddr
+    bits.laneMask := execMask
+    for (l <- 0 until L) {
+      bits.u(l) := aVal(l)
+      bits.v(l) := srcVal((d.ra +& 1.U)(4, 0), d.raUni, l)
+      // G6.6k cube direction Z component: additive slot ra+6.  Ignored by
+      // non-cube descriptors (where TEX.GRAD compare still uses ra+6 as dref).
+      bits.z(l) := srcVal((d.ra +& 6.U)(4, 0), d.raUni, l)
+      bits.lod(l) := srcVal((d.ra +& 2.U)(4, 0), d.raUni, l)
+      bits.dxu(l) := srcVal((d.ra +& 2.U)(4, 0), d.raUni, l)
+      bits.dxv(l) := srcVal((d.ra +& 3.U)(4, 0), d.raUni, l)
+      bits.dyu(l) := srcVal((d.ra +& 4.U)(4, 0), d.raUni, l)
+      bits.dyv(l) := srcVal((d.ra +& 5.U)(4, 0), d.raUni, l)
+      // G6.6p volume W gradients: TEX.GRAD's rc names the first of two F32
+      // registers (ddx_w, ddy_w); non-volume paths ignore these fields.
+      bits.dxw(l) := Mux(d.opBase === ISA.Tex.TEX_GRAD.U,
+        srcVal(d.rc, false.B, l), 0.U)
+      bits.dyw(l) := Mux(d.opBase === ISA.Tex.TEX_GRAD.U,
+        srcVal((d.rc +& 1.U)(4, 0), false.B, l), 0.U)
+      // Compare reference: ra+6 for TEX.GRAD (ra+2..ra+5 are gradients),
+      // ra+3 for TXL (ra+2 is the LOD), ra+2 for TEX.
+      bits.dref(l) := MuxLookup(d.opBase, srcVal((d.ra +& 2.U)(4, 0),
+        d.raUni, l))(Seq(
+          ISA.Tex.TXL.U -> srcVal((d.ra +& 3.U)(4, 0), d.raUni, l),
+          ISA.Tex.TEX_GRAD.U -> srcVal((d.ra +& 6.U)(4, 0), d.raUni, l),
+          ISA.Tex.TEX_CUBE.U -> srcVal(d.rc, false.B, l)))
+      bits.drefRc(l) := srcVal(d.rc, false.B, l)
+      // G6.6j array layer coordinate: additive slot ra+7 (F32 for TEX/TXL/
+      // TEX.GRAD, signed i32 for TLD).  Non-arrayed descriptors ignore it.
+      bits.layer(l) := srcVal((d.ra +& 7.U)(4, 0), d.raUni, l)
+    }
+  }
+
   when(state === sExec) {
     switch(d.cls) {
       is(ISA.CLS_ALU.U) {
@@ -2572,8 +2679,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
               // A fence owns the whole LSU: it waits until every wiring slot
               // has drained. If another access is in flight, park this warp and
               // retry; otherwise start the bounded GPU flush wait, which
-              // provides the proven PC/scoreboard retire path.
-              when(lsuBusy) {
+              // provides the proven PC/scoreboard retire path.  The opt-in
+              // multi-slice profile also waits for all texture slices to drain.
+              val fenceLsuBusy =
+                if (c.tmuSlices > 1) lsuBusy || tmuBusyAny else lsuBusy
+              when(fenceLsuBusy) {
                 memBlocked(w) := true.B
                 state := sIdle
               }.otherwise {
@@ -2971,7 +3081,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
           // loudly instead of reading the wrong address space.
           faultThis := true.B
           faultCodeThis := 1.U
-        }.elsewhen(texActive) {
+        }.elsewhen(texBusyForWarp) {
           texBlocked(w) := true.B
           state := sIdle
         }.otherwise {
@@ -2981,12 +3091,40 @@ class SIMTCore(c: AuroraConfig) extends Module {
             faultThis := true.B
             faultCodeThis := 1.U
           }.otherwise {
-            texActive := true.B
-            texWarp := w
-            texDescAddr := descAddr
-            texIssued := false.B
-            sbDispatch(w) := true.B
-            state := sTex
+            if (c.tmuSlices > 1) {
+              // Opt-in multi-slice requester context pool: assign the next
+              // free slot round-robin, present the request this cycle and
+              // let the scheduler buffer/tag it.  The warp retires via its
+              // scoreboard entry without stalling the whole core.
+              val slice = tmuAllocSlice
+              optTmuDispatch := true.B
+              optTmuSlice := slice
+              val sliceReady = io.tmuReqVec.get(slice).ready
+              when(sliceReady) {
+                for (s <- 0 until c.tmuSlices) {
+                  when(slice === s.U) {
+                    tmuBusyOpt.get(s) := true.B
+                    tmuWarpOpt.get(s) := w
+                    tmuRdOpt.get(s) := d.rd
+                    tmuMaskOpt.get(s) := execMask
+                    tmuDescOpt.get(s) := descAddr
+                  }
+                }
+                tmuNextSliceOpt.get := (slice + 1.U)(tmuSliceBits - 1, 0)
+                sbDispatch(w) := true.B
+                state := sIdle
+              }.otherwise {
+                // Buffer full (bounded retry; no drop).
+                state := sIdle
+              }
+            } else {
+              texActive := true.B
+              texWarp := w
+              texDescAddr := descAddr
+              texIssued := false.B
+              sbDispatch(w) := true.B
+              state := sTex
+            }
           }
         }
       }
@@ -3295,44 +3433,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
     io.treq.bits.layer(l) := 0.U
   }
   io.tresp.ready := false.B
+  if (c.tmuSlices == 1) {
   when(state === sTex) {
     io.treq.valid := !texIssued
-    io.treq.bits.tld := d.opBase === ISA.Tex.TLD.U
-    io.treq.bits.txl := d.opBase === ISA.Tex.TXL.U
-    io.treq.bits.grad := d.opBase === ISA.Tex.TEX_GRAD.U ||
-      d.opBase === ISA.Tex.TEX_CUBE.U
-    io.treq.bits.cubeGrad := d.opBase === ISA.Tex.TEX_CUBE.U
-    io.treq.bits.descAddr := texDescAddr
-    io.treq.bits.laneMask := execMask
-    for (l <- 0 until L) {
-      io.treq.bits.u(l) := aVal(l)
-      io.treq.bits.v(l) := srcVal((d.ra +& 1.U)(4, 0), d.raUni, l)
-      // G6.6k cube direction Z component: additive slot ra+6.  Ignored by
-      // non-cube descriptors (where TEX.GRAD compare still uses ra+6 as dref).
-      io.treq.bits.z(l) := srcVal((d.ra +& 6.U)(4, 0), d.raUni, l)
-      io.treq.bits.lod(l) := srcVal((d.ra +& 2.U)(4, 0), d.raUni, l)
-      io.treq.bits.dxu(l) := srcVal((d.ra +& 2.U)(4, 0), d.raUni, l)
-      io.treq.bits.dxv(l) := srcVal((d.ra +& 3.U)(4, 0), d.raUni, l)
-      io.treq.bits.dyu(l) := srcVal((d.ra +& 4.U)(4, 0), d.raUni, l)
-      io.treq.bits.dyv(l) := srcVal((d.ra +& 5.U)(4, 0), d.raUni, l)
-      // G6.6p volume W gradients: TEX.GRAD's rc names the first of two F32
-      // registers (ddx_w, ddy_w); non-volume paths ignore these fields.
-      io.treq.bits.dxw(l) := Mux(d.opBase === ISA.Tex.TEX_GRAD.U,
-        srcVal(d.rc, false.B, l), 0.U)
-      io.treq.bits.dyw(l) := Mux(d.opBase === ISA.Tex.TEX_GRAD.U,
-        srcVal((d.rc +& 1.U)(4, 0), false.B, l), 0.U)
-      // Compare reference: ra+6 for TEX.GRAD (ra+2..ra+5 are gradients),
-      // ra+3 for TXL (ra+2 is the LOD), ra+2 for TEX.
-      io.treq.bits.dref(l) := MuxLookup(d.opBase, srcVal((d.ra +& 2.U)(4, 0),
-        d.raUni, l))(Seq(
-          ISA.Tex.TXL.U -> srcVal((d.ra +& 3.U)(4, 0), d.raUni, l),
-          ISA.Tex.TEX_GRAD.U -> srcVal((d.ra +& 6.U)(4, 0), d.raUni, l),
-          ISA.Tex.TEX_CUBE.U -> srcVal(d.rc, false.B, l)))
-      io.treq.bits.drefRc(l) := srcVal(d.rc, false.B, l)
-      // G6.6j array layer coordinate: additive slot ra+7 (F32 for TEX/TXL/
-      // TEX.GRAD, signed i32 for TLD).  Non-arrayed descriptors ignore it.
-      io.treq.bits.layer(l) := srcVal((d.ra +& 7.U)(4, 0), d.raUni, l)
-    }
+    assembleTexReq(io.treq.bits, texDescAddr)
     io.tresp.ready := true.B
     when(io.treq.fire) { texIssued := true.B }
     when(io.tresp.valid) {
@@ -3375,6 +3479,96 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }
         pc(texWarp) := pc(texWarp) + 8.U
         state := sIdle
+      }
+    }
+  }
+  } else {
+    // G6.6s opt-in multi-slice requester contexts.  Each slice has its own
+    // request/response port; the scheduler buffers/arbitrates into the single
+    // shared sampler.  The response carries the owner slice tag, so routing
+    // back to the owning warp is deterministic and drops are impossible.
+    // Build the decoded request payload once and broadcast it to the port
+    // selected by optTmuSlice; only that slice's valid is asserted.  This
+    // avoids replicating the wide per-lane operand network across slices.
+    val optTexReq = Wire(new TexReq(c))
+    optTexReq := 0.U.asTypeOf(new TexReq(c))
+    when(optTmuDispatch) {
+      assembleTexReq(optTexReq,
+        launchReg.constAddr + bVal(PriorityEncoder(execMask)).pad(c.addrBits))
+    }
+    for (k <- 0 until c.tmuSlices) {
+      val req = io.tmuReqVec.get(k)
+      req.valid := optTmuDispatch && optTmuSlice === k.U
+      req.bits := optTexReq
+    }
+    val respVec = io.tmuRespVec.get
+    val respValidVec = VecInit((0 until c.tmuSlices).map(k => respVec(k).valid))
+    val respAny = respValidVec.asUInt.orR
+    val respSel = PriorityEncoder(respValidVec.asUInt).pad(tmuSliceBits)
+    for (k <- 0 until c.tmuSlices) {
+      respVec(k).ready := respAny && respSel === k.U
+    }
+    val respBits = Wire(new TexResp(c))
+    respBits := respVec(respSel).bits
+    val selWarp = WireDefault(0.U(log2Ceil(W).W))
+    val selRd = WireDefault(0.U(5.W))
+    val selMask = WireDefault(0.U(L.W))
+    val selDesc = WireDefault(0.U(c.addrBits.W))
+    for (s <- 0 until c.tmuSlices) {
+      when(respSel === s.U) {
+        selWarp := tmuWarpOpt.get(s)
+        selRd := tmuRdOpt.get(s)
+        selMask := tmuMaskOpt.get(s)
+        selDesc := tmuDescOpt.get(s)
+      }
+    }
+    when(respAny) {
+      for (s <- 0 until c.tmuSlices) {
+        when(respSel === s.U) { tmuBusyOpt.get(s) := false.B }
+      }
+      when(!faultReg && !faultThis) {
+        when(respBits.fault) {
+          faultPcReg := pc(selWarp)
+          faultLaneReg := PriorityEncoder(selMask).pad(6)
+          faultWarpReg := selWarp.pad(4)
+          faultAddrReg := Cat(0.U((64 - c.addrBits).W), selDesc)
+          faultAccessReg := 1.U
+          faultReg := true.B
+          faultCodeReg := respBits.faultCode
+          sbComplete(selWarp) := true.B
+          for (wb <- 0 until W) {
+            exited(wb) := exited(wb) | active(wb)
+            active(wb) := 0.U
+            maskDepth(wb) := 0.U
+            fenceReq(wb) := false.B
+            fenceHold(wb) := 0.U
+            texBlocked(wb) := false.B
+          }
+          for (s <- 0 until NS) { mValid(s) := false.B; mBusy(s) := false.B }
+          fenceActive := false.B
+          if (c.useMmu) { ifPaddrValid.get := false.B }
+          state := sIdle
+        }.otherwise {
+          for (l <- 0 until L) {
+            when(selMask(l)) {
+              when((selRd +& 0.U)(4, 0) =/= 0.U) {
+                regs(selWarp)(l.U)((selRd +& 0.U)(4, 0)) := respBits.r(l)
+              }
+              when((selRd +& 1.U)(4, 0) =/= 0.U) {
+                regs(selWarp)(l.U)((selRd +& 1.U)(4, 0)) := respBits.g(l)
+              }
+              when((selRd +& 2.U)(4, 0) =/= 0.U) {
+                regs(selWarp)(l.U)((selRd +& 2.U)(4, 0)) := respBits.b(l)
+              }
+              when((selRd +& 3.U)(4, 0) =/= 0.U) {
+                regs(selWarp)(l.U)((selRd +& 3.U)(4, 0)) := respBits.a(l)
+              }
+            }
+          }
+          pc(selWarp) := pc(selWarp) + 8.U
+          sbComplete(selWarp) := true.B
+          for (wb <- 0 until W) { texBlocked(wb) := false.B }
+        }
       }
     }
   }

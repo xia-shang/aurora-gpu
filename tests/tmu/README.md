@@ -1,8 +1,11 @@
-# TMU unit testbenches (G6.6b increment 1 + G6.6c increment 2 + G6.6q shared L1T)
+# TMU unit testbenches (G6.6b increment 1 + G6.6c increment 2 + G6.6q shared L1T + G6.6s four requester slices)
 
-`TmuGen` elaborates the standalone `TextureUnit`, the per-CU `TextureCache` and
+`TmuGen` elaborates the standalone `TextureUnit`, the per-CU `TextureCache`,
 the opt-in shared `SharedTextureCache` (four tagged requester ports, 16 KiB
-2-way, 128 sets, 4 MSHRs).  `run.sh` builds and runs three Verilator benches:
+2-way, 128 sets, 4 MSHRs) and the opt-in four-slice `TmuSliceUnit` (four
+requester context slots sharing one sampler/cache).  `run.sh`
+builds and runs three Verilator benches; `run_slices.sh` builds/runs the
+bounded slice bench:
 
 * `tmu_tb.cpp` drives warp requests with descriptors/texels in a fake memory.
   It checks nearest/bilinear, clamp/repeat, TLD, negative and non-uniform
@@ -28,8 +31,19 @@ the opt-in shared `SharedTextureCache` (four tagged requester ports, 16 KiB
   merges`, per-port counter sums and bounded memory reads.  The 78 checks pass
   with the summary below.
 
+* `slice_tb.cpp` (G6.6s) drives the four requester context slots of
+  `TmuSliceUnit` with a deterministic line-memory model and exact RGBA8/255.0
+  lane-0 checks.  Directed phases cover four concurrent contexts, deterministic
+  round-robin issue/response order, per-slot request/response/texel/fault
+  counters, response-FIFO backpressure without drops, request-stuffer stall
+  evidence, a single-slot descriptor fault, and explicit-LOD TXL.  A seeded
+  randomized phase issues 240 nearest/TEX/TLD/TXL requests across all slots
+  with random response backpressure and checks exact results and per-slot sums.
+  The bench passes **263 checks in 2,789 cycles**.
+
 ```sh
 tests/tmu/run.sh              # elaborate, build, run all three benches
+tests/tmu/run_slices.sh       # build/run only the four-slot requester bench
 tests/tmu/run_shared.sh       # build/run only the shared-L1T cache bench
 SKIP_RTL=1 tests/tmu/run.sh   # reuse hw/build/rtl-tmu/*.sv
 ```
@@ -109,6 +123,10 @@ shared-cache-tb summary: cycles=6659 mem=1009 reqs=1473 hits=237 misses=985
                          merge=251 full=3836 fill=979 evict=962 inv=1
                          line_inv=62 host_inv=37 write_inv=25 inv_lines=16
                          hum=237 arb_stall=1258 resp_stall=850
+tmu-slice-tb summary: cycles=2789 mem=8 reqs=60/60/60/60
+                      resps=60/60/60/60 texels=60/60/60/60
+                      faults=0/0/0/0 issue_wait=2393 req_stall=2589
+                      resp_stall=3 (263 checks)
 ```
 
 The pre-G6.6c LOD-0 subset still runs with byte-identical results; the extra

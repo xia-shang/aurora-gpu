@@ -1062,6 +1062,24 @@ static constexpr uint16_t REG_RF_COLLECTOR_DISCARDS = 0x20cc;
 static constexpr uint16_t REG_RF_BANKED_WRITES = 0x20d0;
 static constexpr uint16_t REG_RF_LAST_INFO = 0x20d4;
 static constexpr uint16_t REG_RF_END = 0x20d8;
+// G6.6s opt-in multi-slice texture requester window (0x2160..0x21bf) in the
+// reserved free range above ATS (0x2100..0x215f).
+static constexpr uint16_t REG_TMU_SLICE_BASE = 0x2160;
+static constexpr uint16_t REG_TMU_SLICE_CTL = 0x2160;
+static constexpr uint16_t REG_TMU_SLICE_SLICES = 0x2164;
+static constexpr uint16_t REG_TMU_SLICE_CUS = 0x2168;
+static constexpr uint16_t REG_TMU_SLICE_REQS = 0x216c;
+static constexpr uint16_t REG_TMU_SLICE_RESPS = 0x2170;
+static constexpr uint16_t REG_TMU_SLICE_TEXELS = 0x2174;
+static constexpr uint16_t REG_TMU_SLICE_FAULTS = 0x2178;
+static constexpr uint16_t REG_TMU_SLICE_STALLS = 0x217c;
+static constexpr uint16_t REG_TMU_SLICE_PORT_BASE = 0x2180;
+static constexpr uint16_t REG_TMU_SLICE_PORT_STRIDE = 0x10;
+static constexpr uint16_t REG_TMU_SLICE_PORT_REQS = 0x2180;
+static constexpr uint16_t REG_TMU_SLICE_PORT_RESPS = 0x2184;
+static constexpr uint16_t REG_TMU_SLICE_PORT_TEXELS = 0x2188;
+static constexpr uint16_t REG_TMU_SLICE_PORT_FAULTS = 0x218c;
+static constexpr uint16_t REG_TMU_SLICE_END = 0x21c0;
 // A4a/A1e graphics virtual-memory translation evidence window (0x1f00..0x1f37).
 static constexpr uint16_t REG_GFX_VM_BASE = 0x1f00;
 static constexpr uint16_t REG_GFX_VM_REQUESTS = 0x1f00;

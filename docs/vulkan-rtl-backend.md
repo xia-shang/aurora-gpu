@@ -1474,6 +1474,24 @@ is exposed in the disjoint `L1T_SHARED_*` host windows (`0x1e80..0x1ed7`,
 every checked-in cycle contract are unchanged; 4 TMUs/SM, a shared
 L0/instruction cache and MMU-translated texture addresses remain open.
 
+**G6.6s four-slice texture requester profile.**  With
+`AURORA_TMU_SLICES=2|4` (or `AURORA_TMU4=1`; `AuroraConfig.tmuSlices`) the CU
+maintains 2 or 4 bounded requester context slots and assigns each texture
+instruction round-robin to the next free slot (up to `min(warps, slots)`
+outstanding concurrently; the default 2-warp fast CU rotates through all four
+slots).  `TmuSliceScheduler` buffers one request per slot, round-robins
+buffered slots into the existing `TextureUnit` sampler/cache (per-CU 4 KiB or
+shared L1T), tags the in-flight request with its owner slot and routes the
+response only to that slot with backpressure to the sampler.  Every slot
+drives the complete decoded operands, so texel/LOD/format/fault behavior
+matches the single-TMU path; a fault response aborts the kernel cleanly and
+drained responses are discarded.  The `TMU_SLICE_*` window
+(`0x2160..0x21bf`, docs/perf.md §3.18a) exposes enabled/slices/CU geometry,
+aggregate reqs/resps/texels/faults/stalls and per-slot
+reqs/resps/texels/faults.  This is requester breadth over one sampler/cache
+(not physical four-sampler replication); the default `tmuSlices=1` path, CU
+ABI, and all checked-in cycle contracts are unchanged.
+
 **Counters.**  Per-CU `PERF_CU_TMU_REQS/HITS/MISSES/TEXELS`
 (`0x00f0..0x00fc`); the global `PERF_TEX_INSTS` counts executed TEX-class
 instructions.  The TMU also exposes fills, evictions, merges, MSHR-full cycles,

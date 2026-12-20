@@ -117,8 +117,7 @@ ctest --test-dir build/vulkan --output-on-failure
 ```
 
 
-
-Expected: **163 entries**; 96 carry `SKIP_RETURN_CODE 77` (the RTL-simulator,
+Expected: **175 entries**; 105 carry `SKIP_RETURN_CODE 77` (the RTL-simulator,
 special-model and CTS rows) and skip when their prerequisites (`aurora_sim`,
 special L2 build, `DEQP_VK_BIN`) are absent.  List the configured set and skip
 properties with `ctest --test-dir build/vulkan -N` or
@@ -629,7 +628,11 @@ instructions perform nearest/linear lookup in device memory.  On
 RTL TMU (G6.6b/c/d).  The table below is the original G6.6b/c subset; the
 current bounded format/filter/3D/array/cube/ASTC contract is in
 [`docs/05-vulkan.md`](../docs/05-vulkan.md), including G6.6r all-14 ASTC
-footprints and explicit Grad/Lod lowering.
+footprints and explicit Grad/Lod lowering.  The opt-in G6.6s four-slice
+texture requester profile (`AURORA_TMU4=1`/`AURORA_TMU_SLICES=4`,
+`TMU_SLICE_*` window) runs four requester context slots per CU over the
+existing sampler/cache without changing the default one-TMU profile or
+Vulkan contract.
 
 | Piece | Implemented subset |
 |---|---|

@@ -22,6 +22,11 @@
 # cache into build/rtl-shared-l1t, build/rtl-blocks-shared-l1t and
 # build/obj_dir_shared_l1t/aurora_sim (combine with AURORA_WIDE_SIM=1 for the
 # 2-CU wide shared profile in *-wide/*_wide directories; default unchanged).
+# AURORA_TMU_SLICES=2|4 (or AURORA_TMU4=1) builds the opt-in G6.6s bounded
+# multi-slice texture requester profile into build/rtl-tmu<S>,
+# build/rtl-blocks-tmu<S> and build/obj_dir_tmu<S>/aurora_sim (combine with
+# AURORA_SHARED_L1T=1 for the shared-cache variant in *-shared-l1t-tmu<S>
+# directories; default unchanged).
 # AURORA_ROP_WIDE=1 builds the opt-in G6.5j wide ROP profile into
 # build/rtl-rop-wide, build/rtl-blocks-rop-wide and
 # build/obj_dir_rop_wide/aurora_sim (default unchanged).
@@ -125,6 +130,33 @@ case "${AURORA_MMA_SIM:-0}" in
   1|true|TRUE|yes|YES) MMA_SIM=1 ;;
   *) MMA_SIM=0 ;;
 esac
+# G6.6s opt-in bounded multi-slice texture requester contexts
+# (`AURORA_TMU_SLICES=2|4`, `AURORA_TMU4=1` alias for 4). Default 1 keeps the
+# checked-in one-TMU-per-CU profile, RTL and object directories unchanged.
+TMU4=0
+case "${AURORA_TMU4:-0}" in
+  1|true|TRUE|yes|YES) TMU4=1 ;;
+  *) TMU4=0 ;;
+esac
+if [[ -n "${AURORA_TMU_SLICES:-}" ]]; then
+  TMU_SLICES="${AURORA_TMU_SLICES}"
+elif [[ "$TMU4" == 1 ]]; then
+  TMU_SLICES=4
+else
+  TMU_SLICES=1
+fi
+case "$TMU_SLICES" in
+  1|2|4) ;;
+  *) echo "build_sim.sh: AURORA_TMU_SLICES must be 1, 2 or 4" >&2; exit 2 ;;
+esac
+if [[ "$TMU4" == 1 && "$TMU_SLICES" != "4" ]]; then
+  echo "build_sim.sh: AURORA_TMU4=1 is the four-slice alias; unset AURORA_TMU_SLICES or set it to 4" >&2
+  exit 2
+fi
+TMU_PROFILE=0
+if [[ "$TMU_SLICES" != "1" ]]; then TMU_PROFILE=1; fi
+export AURORA_TMU_SLICES="$TMU_SLICES"
+if [[ "$TMU4" == 1 ]]; then export AURORA_TMU4=1; else unset AURORA_TMU4 || true; fi
 # G3.2/G3.1b opt-in banked RF / operand collector profile
 # (AURORA_RF_BANKS=2|4|8 and/or AURORA_OP_COLLECTOR_ENTRIES=1|2|4). It builds
 # into its own rtl/blocks/obj directories so the default 1-bank/0-entry model
@@ -133,8 +165,8 @@ RF_BANKS="${AURORA_RF_BANKS:-1}"
 RF_ENTRIES="${AURORA_OP_COLLECTOR_ENTRIES:-0}"
 RF_PROFILE=0
 if [[ "$RF_BANKS" != "1" || "$RF_ENTRIES" != "0" ]]; then RF_PROFILE=1; fi
-if [[ "$RF_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 ) ]]; then
-  echo "build_sim.sh: the RF bank/collector profile is a separate opt-in build; do not combine AURORA_RF_BANKS/AURORA_OP_COLLECTOR_ENTRIES with WIDE/MMA/SHARED_*/ROP_WIDE" >&2
+if [[ "$RF_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$TMU_PROFILE" == 1 ) ]]; then
+  echo "build_sim.sh: the RF bank/collector profile is a separate opt-in build; do not combine AURORA_RF_BANKS/AURORA_OP_COLLECTOR_ENTRIES with WIDE/MMA/SHARED_*/ROP_WIDE/TMU_SLICES" >&2
   exit 2
 fi
 if [[ "$WIDE_SIM" == 1 && "$MMA_SIM" == 1 ]]; then
@@ -154,8 +186,12 @@ if [[ "$ROP_WIDE" == 1 && ( "$SHARED_L1T" == 1 || "$SHARED_MMU" == 1 ) ]]; then
   echo "build_sim.sh: AURORA_ROP_WIDE and the shared L1T/MMU profiles are separate opt-in builds; set only one" >&2
   exit 2
 fi
-if [[ "$TLB_INV" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$RF_PROFILE" == 1 ) ]]; then
-  echo "build_sim.sh: AURORA_TLB_INV is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/RF profiles" >&2
+if [[ "$TMU_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$RF_PROFILE" == 1 ) ]]; then
+  echo "build_sim.sh: AURORA_TMU_SLICES/AURORA_TMU4 is a separate opt-in build; combine it only with AURORA_SHARED_L1T" >&2
+  exit 2
+fi
+if [[ "$TLB_INV" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 ) ]]; then
+  echo "build_sim.sh: AURORA_TLB_INV is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/RF/TMU profiles" >&2
   exit 2
 fi
 if [[ "$TLB_INV" == 1 ]]; then
@@ -188,22 +224,34 @@ elif [[ "$ROP_WIDE" == 1 ]]; then
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
 elif [[ "$SHARED_L1T" == 1 ]]; then
   # Opt-in shared L1T texture cache profile, with or without the 2-CU wide
-  # model, in its own RTL/block/object directories so the default build and
-  # its cycle contracts are untouched.
+  # model or the G6.6s multi-slice proxy, in its own RTL/block/object
+  # directories so the default build and its cycle contracts are untouched.
+  TMU_SUFFIX=""
+  if [[ "$TMU_PROFILE" == 1 ]]; then TMU_SUFFIX="-tmu${TMU_SLICES}"; fi
   if [[ "$WIDE_SIM" == 1 ]]; then
-    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-l1t-wide}"
-    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_l1t_wide}"
-    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-l1t-wide}"
+    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-l1t-wide${TMU_SUFFIX}}"
+    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_l1t_wide${TMU_SUFFIX}}"
+    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-l1t-wide${TMU_SUFFIX}}"
     JOBS="${JOBS:-1}"
   else
-    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-l1t}"
-    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_l1t}"
-    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-l1t}"
+    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-l1t${TMU_SUFFIX}}"
+    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_l1t${TMU_SUFFIX//-/_}}"
+    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-l1t${TMU_SUFFIX}}"
     JOBS="${JOBS:-2}"
   fi
   SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+elif [[ "$TMU_PROFILE" == 1 ]]; then
+  # G6.6s opt-in bounded multi-slice texture requester profile in its own
+  # RTL/block/object directories so default contracts stay untouched.
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-tmu${TMU_SLICES}}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_tmu${TMU_SLICES}}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
+  JOBS="${JOBS:-2}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-tmu${TMU_SLICES}}"
 elif [[ "$SHARED_MMU" == 1 ]]; then
   RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared}"
   OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared}"
@@ -308,7 +356,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T rop_wide=$ROP_WIDE tlb_inv=$TLB_INV mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T tmu_slices=$TMU_SLICES rop_wide=$ROP_WIDE tlb_inv=$TLB_INV mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2

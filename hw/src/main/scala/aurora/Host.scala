@@ -850,6 +850,30 @@ object HostRegs {
   val L1T_SHARED_PORT_MERGES = 0x1f4c
   val L1T_SHARED_PORT_END = 0x1f80
 
+  // G6.6s opt-in bounded multi-slice texture requester evidence window
+  // (0x2160..0x21bf, in the reserved free range; disjoint from ATS
+  // 0x2100..0x215f, RF 0x20a0..0x20d4, MEMCTL 0x19b0..0x19ff, TS_MMU
+  // 0x1d80..0x1def and ROP_WIDE 0x1ed8..0x1efc). Reads return zero when the
+  // opt-in profile is not elaborated. CTL bit0 = enabled, [7:4] slices/CU,
+  // [15:12] CU count. Per-slice slots are four words (reqs/resps/texels/
+  // faults) at base + slice*0x10 for slice ids 0..3.
+  val TMU_SLICE_BASE = 0x2160
+  val TMU_SLICE_CTL = 0x2160
+  val TMU_SLICE_SLICES = 0x2164
+  val TMU_SLICE_CUS = 0x2168
+  val TMU_SLICE_REQS = 0x216c
+  val TMU_SLICE_RESPS = 0x2170
+  val TMU_SLICE_TEXELS = 0x2174
+  val TMU_SLICE_FAULTS = 0x2178
+  val TMU_SLICE_STALLS = 0x217c
+  val TMU_SLICE_PORT_BASE = 0x2180
+  val TMU_SLICE_PORT_STRIDE = 0x10
+  val TMU_SLICE_PORT_REQS = 0x2180
+  val TMU_SLICE_PORT_RESPS = 0x2184
+  val TMU_SLICE_PORT_TEXELS = 0x2188
+  val TMU_SLICE_PORT_FAULTS = 0x218c
+  val TMU_SLICE_END = 0x21c0
+
   // Graphics virtual-memory translation evidence (0x1f00..0x1f37), in the
   // free tail after the COPY/FILL window and before the assembler window at
   // 0x2000. Covers the rasterizer, ROP and primitive-assembler memory ports.
