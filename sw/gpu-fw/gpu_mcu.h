@@ -422,6 +422,7 @@
 #define MCU_HWCQ_STATUS_EVENT_DONE        0x10u
 #define MCU_HWCQ_STATUS_IRQ_PENDING       0x20u
 #define MCU_HWCQ_STATUS_IRQ_LINE          0x80u
+#define MCU_HWCQ_STATUS_FULL              0x40u
 #define MCU_HWCQ_IRQ_COMPLETE             0x1u
 #define MCU_HWCQ_IRQ_FAULT                0x2u
 #define MCU_HWCQ_ERR_NONE                 0u
@@ -432,6 +433,7 @@
 #define MCU_HWCQ_ERR_BUSY                 5u
 #define MCU_HWCQ_ERR_EVENT                6u
 #define MCU_HWCQ_ERR_DMA                  8u
+#define MCU_HWCQ_ERR_FULL                 7u
 
 /* A2e hardware completion-queue host window (0x1a00..0x1a7f). */
 #define HWCQ_HOST_BASE              0x1a00u
@@ -464,6 +466,38 @@
 #define HWCQ_HOST_CFG_COUNT         0x1a68u
 #define HWCQ_HOST_ABORTS            0x1a6cu
 #define HWCQ_HOST_END               0x1a80u
+
+/* A2g bounded multi-entry event-queue + completion IRQ coalescing host window
+ * (0x1a80..0x1aff). The queue holds 8 pending staged events beyond the active
+ * DMA record; completion IRQ coalescing is opt-in and fault IRQ stays
+ * immediate. Exact contract in docs/11-gpu-mcu.md sections 3.1h/4.16. */
+#define EVQ_HOST_BASE               0x1a80u
+#define EVQ_HOST_CTL                0x1a80u
+#define EVQ_HOST_THRESHOLD          0x1a84u
+#define EVQ_HOST_TIMER              0x1a88u
+#define EVQ_HOST_PERSIST_CTL        0x1a8cu
+#define EVQ_HOST_STATUS             0x1a90u
+#define EVQ_HOST_QUEUE_COUNT        0x1a94u
+#define EVQ_HOST_QUEUE_DEPTH        0x1a98u
+#define EVQ_HOST_ENQUEUED           0x1a9cu
+#define EVQ_HOST_DISCARDED          0x1aa0u
+#define EVQ_HOST_FULL_REJECTS       0x1aa4u
+#define EVQ_HOST_HIGH_WATER         0x1aa8u
+#define EVQ_HOST_IRQ_PENDING        0x1aacu
+#define EVQ_HOST_IRQ_EVENTS         0x1ab0u
+#define EVQ_HOST_IRQ_RAISED         0x1ab4u
+#define EVQ_HOST_IRQ_THRESHOLD_HITS 0x1ab8u
+#define EVQ_HOST_IRQ_TIMER_HITS     0x1abcu
+#define EVQ_HOST_IRQ_LAST_CYCLES    0x1ac0u
+#define EVQ_HOST_IRQ_CLEAR          0x1ac4u
+#define EVQ_HOST_EV_W1              0x1ac8u
+#define EVQ_HOST_EV_HEAD            0x1accu
+#define EVQ_HOST_EV_PAYLOAD         0x1ad0u
+#define EVQ_HOST_EV_FENCE_LO        0x1ad4u
+#define EVQ_HOST_EV_FENCE_HI        0x1ad8u
+#define EVQ_HOST_EV_SUBMIT          0x1adcu
+#define EVQ_HOST_EV_RESULT          0x1ae0u
+#define EVQ_HOST_END                0x1b00u
 
 /* Host MCU_STATUS bits. */
 #define MCU_STATUS_ENABLED      0x00000001u

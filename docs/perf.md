@@ -1126,7 +1126,7 @@ status plus the top-level host `io.irq` line when masked (`HWCQ_STATUS.bit7`
 reports that line); raw pending is also `MCU_IRQ_STATUS` bit5. Firmware
 scheduler events are staged through the MCU mirror block at
 `0x5000..0x50ff` when `STATUS.enabled` is set; otherwise the legacy A2d
-firmware-written path is unchanged. The contract is explicitly one outstanding
+firmware-written path is unchanged. The base A2e contract is one outstanding
 event at a time, no scatter/gather, no multiple rings and no MSI; aborts can
 leave partial record bytes but never advance tail/count/sequence/IRQ. The
 directed script `tests/run_a2e_hwcq_sim.py` verifies config fault evidence,
@@ -1135,11 +1135,33 @@ clearing with 207,187 RTL cycles (677.52 s direct), five config faults, 89 DMA
 dword writes and one busy-wipe abort; full evidence is recorded in
 [`06-verification.md`](06-verification.md).
 
+### 3.15b A2g event-queue and interrupt-coalescing window (`0x1a80..0x1aff`)
+
+This 32-register window sits directly after HWCQ (`0x1a7f`) and before the
+extended L2 slice window (`0x1b00..0x1cff`), disjoint from every other host
+window (checked by `tests/test_host_regs.py`). It exposes the bounded 8-entry
+pending-event FIFO (plus one active DMA record) and completion-IRQ coalescing
+extension to the A2e writer: coalescing control/threshold/timer/persist
+(`EVQ_CTL`, `EVQ_THRESHOLD`, `EVQ_TIMER`, `EVQ_PERSIST_CTL`), queue/DMA/IRQ
+status (`EVQ_STATUS`, `EVQ_QUEUE_COUNT`, `EVQ_QUEUE_DEPTH`), cumulative
+enqueue/discard/full-reject/high-water/event/raise/threshold/timer/latency
+counters (`EVQ_ENQUEUED`..`EVQ_IRQ_LAST_CYCLES`), W1C alias `EVQ_IRQ_CLEAR`,
+and shared event staging/submit registers (`EVQ_EV_*`) that drive the same
+validation/FIFO path as the firmware mirror. The exact order/atomic-commit,
+full-rejection code 7, firmware backpressure, W1C/mask, abort/wipe/disable/
+reset metadata, threshold/timer coalescing (fault IRQ immediate) and opt-in
+warm-reset config persistence contract is in
+[`11-gpu-mcu.md`](11-gpu-mcu.md) §3.1h/§4.16. The directed script
+`tests/run_a2g_evq_sim.py` covers FIFO order/fill/full/backpressure, firmware
+kernel-ring reset burst and full-queue backpressure, coalescing/W1C/mask,
+abort/wipe/disable/reset metadata, persist on/off behavior and legacy A2d
+fallback; measured evidence is in [`06-verification.md`](06-verification.md).
+
 ### 3.16 A5b/A5c bounded COPY/FILL evidence window (`0x1e00..0x1e73`)
 
 This 29-register window sits in the free tail after L2 QoS (`0x1d28`) and
 before the assembler window at `0x2000`; it is disjoint from the L2 extended
-slice (`0x1b00..0x1cff`), QoS, HWCQ, A2d and all earlier CP/L2/MCU/L1 blocks
+slice (`0x1b00..0x1cff`), QoS, HWCQ, EVQ, A2d and all earlier CP/L2/MCU/L1 blocks
 (checked by `tests/test_host_regs.py`). It exposes the bounded synchronous
 COPY/FILL engine integrated into the CP (`CopyEngine.scala`, docs/cp-abi.md
 §5.1/§9.11), including byte-granular/memmove and scatter-gather list

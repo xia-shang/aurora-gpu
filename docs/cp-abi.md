@@ -1956,6 +1956,7 @@ python3 tests/run_copy_sg_sim.py --sim build/obj_dir/aurora_sim  # A5c byte/memm
 python3 tests/run_copy_fw_sim.py --sim build/obj_dir/aurora_sim  # A5c firmware COPY/FILL producer test
 python3 tests/run_a1c_engine_sim.py --sim build/obj_dir/aurora_sim  # A1c engine/control test
 python3 tests/run_a2d_qpersist_sim.py --sim build/obj_dir/aurora_sim  # A2d persistence/CQ records
+python3 tests/run_a2g_evq_sim.py --sim build/obj_dir/aurora_sim  # A2g queue/coalescing/backpressure
 
 # Full GPU + CP integration in the RV32I SoC (DISPATCH and DRAW through the ring)
 scripts/build_soc.sh

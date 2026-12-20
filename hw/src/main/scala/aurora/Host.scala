@@ -1090,6 +1090,47 @@ object HostRegs {
   val HWCQ_CFG_COUNT = 0x1a68     // RO valid configs applied
   val HWCQ_ABORTS = 0x1a6c        // RO active records aborted by cmd/disable
   val HWCQ_END = 0x1a80
+  // A2g bounded multi-entry completion-event queue and interrupt-coalescing
+  // extension window (0x1a80..0x1aff), directly after HWCQ and before the
+  // extended L2 slice window at 0x1b00. Queue depth is 8 pending staged
+  // events plus one active DMA record. Event staging is shared with the
+  // firmware mirror so host-directed validation exercises the same queue path.
+  // Completion IRQ coalescing is opt-in (disabled = legacy immediate raise);
+  // fault IRQ remains immediate. See docs/11-gpu-mcu.md section 3.1h/4.16.
+  val EVQ_BASE = 0x1a80
+  val EVQ_CTL = 0x1a80              // RW bit0 enable completion IRQ coalescing
+  val EVQ_THRESHOLD = 0x1a84        // RW completion coalesce threshold 1..16
+  val EVQ_TIMER = 0x1a88            // RW completion coalesce timer cycles (0=off)
+  val EVQ_PERSIST_CTL = 0x1a8c      // RW bit0 opt-in HWCQ config across warm reset
+  val EVQ_STATUS = 0x1a90           // RO bit0 queue_empty, bit1 queue_full,
+                                    //    bit2 dma_busy, bit3 engine_busy,
+                                    //    bit4 coalesce_pending,
+                                    //    bit5 coalesce_timer_active,
+                                    //    bit6 coalesce_enabled,
+                                    //    bit7 completion_irq_pending,
+                                    //    bit8 persist_enabled,
+                                    //    bit9 fault_latched
+  val EVQ_QUEUE_COUNT = 0x1a94      // RO pending staged events in FIFO (0..8)
+  val EVQ_QUEUE_DEPTH = 0x1a98      // RO FIFO capacity (8)
+  val EVQ_ENQUEUED = 0x1a9c         // RO cumulative accepted event submissions
+  val EVQ_DISCARDED = 0x1aa0        // RO queued events discarded by abort/fault
+  val EVQ_FULL_REJECTS = 0x1aa4     // RO submissions rejected while FIFO full
+  val EVQ_HIGH_WATER = 0x1aa8       // RO peak pending queue count since reset
+  val EVQ_IRQ_PENDING = 0x1aac      // RO completion events awaiting W1C
+  val EVQ_IRQ_EVENTS = 0x1ab0       // RO cumulative completion events counted
+  val EVQ_IRQ_RAISED = 0x1ab4       // RO cumulative completion IRQ raises
+  val EVQ_IRQ_THRESHOLD_HITS = 0x1ab8 // RO raises by threshold
+  val EVQ_IRQ_TIMER_HITS = 0x1abc   // RO raises by timer expiry
+  val EVQ_IRQ_LAST_CYCLES = 0x1ac0  // RO cycles from first pending to last raise
+  val EVQ_IRQ_CLEAR = 0x1ac4        // W1P alias of HWCQ_IRQ_CLEAR bits [1:0]
+  val EVQ_EV_W1 = 0x1ac8            // RW shared event staging word 1
+  val EVQ_EV_HEAD = 0x1acc          // RW shared event staged head
+  val EVQ_EV_PAYLOAD = 0x1ad0       // RW shared event staged payload
+  val EVQ_EV_FENCE_LO = 0x1ad4      // RW shared event staged fence low
+  val EVQ_EV_FENCE_HI = 0x1ad8      // RW shared event staged fence high
+  val EVQ_EV_SUBMIT = 0x1adc        // W1P bit0 submit shared staged event
+  val EVQ_EV_RESULT = 0x1ae0        // RO last submit result (0 accepted)
+  val EVQ_END = 0x1b00
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The
   // per-slice slots at 0x1460 also expose words 5..7 (busy cycles, peak

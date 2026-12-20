@@ -233,6 +233,7 @@ enum {
     CQ_LAST_RECORD_E, CQ_NUM_REGS
 };
 static u32 cq[CQ_NUM_REGS];
+static u32 hw_cq_pending;
 
 /* G7.4 nested-IRQ accounting. `irq_depth` is > 1 only when a long command
  * calls irq_service_nested() at a safe point; hardware entries are serialised
@@ -251,6 +252,7 @@ static u32 irq_order;
 static u32 boot_info;
 
 static void irq_service_nested(void);
+static void hw_cq_wait_drain(void);
 
 /* maskirq x0: clear the PicoRV32 IRQ mask so the mailbox IRQ can be taken.
  * The core resets with all IRQs masked. */
@@ -602,6 +604,7 @@ static void irq_service_nested(void)
 
 static void respond(u32 value, u32 status)
 {
+    hw_cq_wait_drain();
     MCU_MMIO(MCU_REG_MBOX_OUT) = value;
     MCU_MMIO(MCU_REG_MBOX_OUT_SET) =
         1u | ((status ? 1u : 0u) << 1) | ((status & 0xffu) << 8);
@@ -925,14 +928,32 @@ static u32 cq_config_desc(u32 arg, u32 source)
  * and the RTL engine builds and DMA-writes the record through the MCU
  * aperture/device IOMMU. The legacy A2d firmware-write path below remains the
  * default when the hardware engine is not enabled. */
+static void hw_cq_wait_drain(void)
+{
+    if (!hw_cq_pending)
+        return;
+    hw_cq_pending = 0u;
+    for (u32 i = 0; i < 200000u; i++) {
+        u32 st = MCU_MMIO(MCU_REG_HWCQ_STATUS);
+        if ((st & MCU_HWCQ_STATUS_BUSY) == 0u)
+            break;
+    }
+}
+
 static void hw_cq_write_record(u32 qid, u32 status, u32 flags, u32 head,
                                u32 payload)
 {
     struct hw_queue *q = &queues[qid];
     u32 w1 = (qid & 0xffu) | ((q->engine & 3u) << 8) |
              ((status & 0xffu) << 16) | ((flags & 0xffu) << 24);
+    /* Wait only for a free FIFO slot; the RTL drains queued records in order
+     * and commits each atomically after all dwords complete. A full queue
+     * backpressures the scheduler without losing events. */
     for (u32 i = 0; i < 100000u; i++) {
-        if ((MCU_MMIO(MCU_REG_HWCQ_STATUS) & MCU_HWCQ_STATUS_BUSY) == 0u)
+        u32 st = MCU_MMIO(MCU_REG_HWCQ_STATUS);
+        if ((st & MCU_HWCQ_STATUS_ENABLED) == 0u)
+            return;
+        if ((st & MCU_HWCQ_STATUS_FULL) == 0u)
             break;
     }
     MCU_MMIO(MCU_REG_HWCQ_EV_W1) = w1;
@@ -941,11 +962,7 @@ static void hw_cq_write_record(u32 qid, u32 status, u32 flags, u32 head,
     MCU_MMIO(MCU_REG_HWCQ_EV_FENCE_LO) = q->fence_lo;
     MCU_MMIO(MCU_REG_HWCQ_EV_FENCE_HI) = q->fence_hi;
     MCU_MMIO(MCU_REG_HWCQ_EV_SUBMIT) = 1u;
-    for (u32 i = 0; i < 100000u; i++) {
-        if ((MCU_MMIO(MCU_REG_HWCQ_STATUS) &
-             MCU_HWCQ_STATUS_EVENT_DONE) != 0u)
-            break;
-    }
+    hw_cq_pending = 1u;
 }
 
 static void cq_write_record(u32 qid, u32 status, u32 flags, u32 head,
@@ -1437,6 +1454,7 @@ static void sched_tick(void)
         }
     }
     changed |= (u32)sched_dispatch();
+    hw_cq_wait_drain();
     if (changed)
         sched_publish();
 }
@@ -2608,6 +2626,7 @@ static void kcmd_poll(void)
         kcmd_head += 16u;
         kcmd_publish();
     }
+    hw_cq_wait_drain();
     kcmd_publish();
 }
 

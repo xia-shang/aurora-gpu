@@ -342,6 +342,40 @@ class TestA2eWindows(unittest.TestCase):
         self.assertIn("HostRegs.HWCQ_END", sel)
 
 
+class TestA2gWindows(unittest.TestCase):
+    def test_a2g_event_queue_host_and_mmio_offsets_match(self):
+        hosts = read(HOST_SCALA)
+        host_regs = dict(re.findall(
+            r"val (EVQ_\w+) = (0x[0-9a-fA-F]+)", hosts))
+        hdr = read(FW_HEADER)
+        hdr_host = {
+            name: value
+            for name, value in re.findall(
+                r"#define\s+(EVQ_HOST_\w+)\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+        }
+        self.assertTrue(host_regs)
+        self.assertTrue(hdr_host)
+        for name, value in hdr_host.items():
+            key = name.replace("EVQ_HOST_", "EVQ_", 1)
+            self.assertIn(key, host_regs, f"{key} missing from Host.scala")
+            self.assertEqual(int(host_regs[key], 16), int(value, 16), key)
+        for name in ("MCU_HWCQ_STATUS_FULL", "MCU_HWCQ_ERR_FULL"):
+            self.assertIn("#define " + name, hdr, name)
+        main_c = read(os.path.join(ROOT, "sw", "gpu-fw", "main.c"))
+        for tok in ("MCU_HWCQ_STATUS_FULL", "hw_cq_wait_drain",
+                    "MCU_REG_HWCQ_EV_SUBMIT"):
+            self.assertIn(tok, main_c, tok)
+        top = read(os.path.join(ROOT, "hw", "src", "main", "scala", "aurora",
+                                "AuroraTop.scala"))
+        sel = top[top.index("val mcuSel ="):top.index("mcu.io.host.valid")]
+        self.assertIn("HostRegs.EVQ_BASE", sel)
+        self.assertIn("HostRegs.EVQ_END", sel)
+        rtl = read(GPU_MCU)
+        self.assertIn("evqReadData", rtl)
+        self.assertIn("hwCqFifoW1", rtl)
+
+
 class TestFirmwareSources(unittest.TestCase):
     def test_firmware_files(self):
         for path in ("link.ld", "start.S", "main.c", "gpu_mcu.h"):
