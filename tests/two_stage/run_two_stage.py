@@ -12,7 +12,13 @@ Elaborates ``aurora.TwoStageMmuGen`` and builds the standalone bench in
 * GPA range rejection (code 11) and unsupported stage-2 configuration
   rejection (code 10) with no memory request issued;
 * flush-all, flush-by-ASID and stage-2-only flush remap observation;
-* translation/request/TLB/walk/flush counters and enable=0 bypass.
+* translation/request/TLB/walk/flush counters and enable=0 bypass;
+* G4.4.3 opt-in nested stage-1 PTE GPA->HPA fetch translation: translated
+  memS1 line addresses, stage-2 walk/TLB reuse, stage-1 PWC reuse, write PTE
+  read semantics with stage-2 D=0 table leaves, nested PTE-fetch and data
+  fault attribution, alternate-HPA table remap + flush/reload, in-flight
+  flush epoch protection, flush-by-ASID and the nested config-rejection
+  matrix (code 12 nested-without-stage-2, code 10 bad stage-2 config, bypass).
 
 Exit code 77 when Verilator is unavailable and ``--skip-if-missing`` is set.
 

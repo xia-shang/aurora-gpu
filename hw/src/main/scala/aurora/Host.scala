@@ -635,13 +635,15 @@ object HostRegs {
   // docs/mmu-integration.md §9.
   val TS_MMU_BASE = 0x1d80
   val TS_MMU_CAP = 0x1d80            // RO capability/version word
-  val TS_MMU_CTL = 0x1d84            // RW bit0: enable stage 2
+  val TS_MMU_CTL = 0x1d84            // RW bit0: enable stage 2; bit1: nested
+                                     //    stage-1 PTE GPA->HPA walk (needs bit0)
   val TS_MMU_S2_SATP_LO = 0x1d88     // RW stage-2 satp[31:0]
   val TS_MMU_S2_SATP_HI = 0x1d8c     // RW stage-2 satp[63:32]
   val TS_MMU_FLUSH = 0x1d90          // W1P bit0: flush both stages
   val TS_MMU_FLUSH_ASID = 0x1d94     // W: flush both stages for ASID wdata[8:0]
   val TS_MMU_STATUS = 0x1d98         // RO [0] enabled, [1] s2 config ok,
-                                     //    [2] busy, [3] path available
+                                     //    [2] busy, [3] path available,
+                                     //    [4] nested walk active
   val TS_MMU_REQUESTS = 0x1d9c       // RO accepted translated requests
   val TS_MMU_STAGE1_TLB_HITS = 0x1da0
   val TS_MMU_STAGE1_TLB_MISSES = 0x1da4
@@ -653,7 +655,7 @@ object HostRegs {
   val TS_MMU_TRANSLATIONS = 0x1dbc    // RO completed VA->GPA->HPA translations
   val TS_MMU_STAGE1_FAULTS = 0x1dc0
   val TS_MMU_STAGE2_FAULTS = 0x1dc4
-  val TS_MMU_REJECTS = 0x1dc8         // RO stage-2 config/range rejections
+  val TS_MMU_REJECTS = 0x1dc8         // RO stage-2 config/range/nested rejections
   val TS_MMU_LAST_FAULT_INFO = 0x1dcc // RO [7:0] code, [8] valid, [9] write,
                                       //    [10] exec, [12:11] stage
   val TS_MMU_LAST_FAULT_VA_LO = 0x1dd0
@@ -667,7 +669,7 @@ object HostRegs {
   val TS_MMU_FLUSH_COUNT = 0x1de8
   val TS_MMU_FLUSH_ASID_COUNT = 0x1dec
   val TS_MMU_END = 0x1df0
-  val TS_MMU_CAP_VALUE = 0x27191f
+  val TS_MMU_CAP_VALUE = 0x27193f
   // G6.5j opt-in wide ROP profile evidence window (0x1ed8..0x1efc), in the
   // free tail after the shared-L1T aggregate window and before the graphics-VM
   // window at 0x1f00. `ROP_WIDE_CFG` is RO geometry/capability; `ROP_WIDE_CTL` selects

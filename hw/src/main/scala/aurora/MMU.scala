@@ -111,6 +111,22 @@ class MmuResp extends Bundle {
   val faultCode = UInt(8.W)
 }
 
+/** Stage-1 page-table fetch request in nested two-stage mode. `lineAddr` is
+  * the guest-physical 64-byte line holding the PTE and `pteAddr` is the
+  * guest-physical byte address of the PTE itself (used for precise fault
+  * attribution). */
+class MmuPteReq extends Bundle {
+  val lineAddr = UInt(MMU.PA_BITS.W)
+  val pteAddr = UInt(MMU.PA_BITS.W)
+}
+
+/** Data returned for a nested stage-1 PTE fetch (the translated 64-byte line). */
+class MmuPteResp extends Bundle {
+  val data = UInt(512.W)
+  val fault = Bool()
+  val faultCode = UInt(8.W)
+}
+
 /** First page fault observed by a CU since the last launch. The CU maps it to
   * ISA fault code 3 (`docs/01-isa.md` §13) and exports the virtual address and
   * access type for the `MMU_FAULT*` CSR window. */
@@ -123,7 +139,7 @@ class MmuFault extends Bundle {
   val exec = Bool()
 }
 
-class MMU(c: AuroraConfig) extends Module {
+class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
   import MMU._
 
   require(c.addrBits == PA_BITS, s"MMU requires addrBits=$PA_BITS (got ${c.addrBits})")
@@ -157,7 +173,29 @@ class MMU(c: AuroraConfig) extends Module {
     val statTlbMisses = Output(UInt(32.W))
     val statWalks = Output(UInt(32.W))
     val statFaults = Output(UInt(32.W))
+    /** Nested two-stage PTE-fetch interface (elaborated only when the unit is
+      * instantiated as nested-capable). With `nestedMode=false` every path is
+      * the original physical `io.mem` fetch. With `nestedMode=true` each
+      * page-table line fetch is emitted on `pteReq` with a guest-physical
+      * address and the translated line is returned on `pteResp`; the walker
+      * still owns all TLB/PWC/epoch state and checks the returned PTE with the
+      * exact same Sv39 rules. `abort` cancels an in-flight walk when the
+      * enclosing two-stage wrapper rejects or faults a PTE translation; no
+      * response is produced for the aborted request. */
+    val nestedMode = if (nestedCapable) Some(Input(Bool())) else None
+    val pteReq = if (nestedCapable) Some(Decoupled(new MmuPteReq)) else None
+    val pteResp = if (nestedCapable) Some(Flipped(Decoupled(new MmuPteResp))) else None
+    val abort = if (nestedCapable) Some(Input(Bool())) else None
   })
+
+  if (nestedCapable) {
+    io.pteReq.get.valid := false.B
+    io.pteReq.get.bits := 0.U.asTypeOf(new MmuPteReq)
+    io.pteResp.get.ready := false.B
+  }
+  val reqNestedReg =
+    if (nestedCapable) Some(RegInit(false.B)) else None
+  val reqNested: Bool = reqNestedReg.getOrElse(false.B)
 
   // ---------------------------------------------------------------- TLB state
   val tlbValid = RegInit(VecInit(Seq.fill(TLB_ENTRIES)(false.B)))
@@ -272,7 +310,11 @@ class MMU(c: AuroraConfig) extends Module {
   io.mem.req.bits.atomicSigned := false.B
   io.mem.req.bits.sectorMask := MemSector.full(c)
   io.mem.req.bits.cachePolicy := 0.U
-  io.mem.resp.ready := state === sMemWait
+  val nestedActive = if (nestedCapable) reqNested else false.B
+  io.mem.resp.ready := (state === sMemWait) && !nestedActive
+  if (nestedCapable) {
+    io.pteResp.get.ready := (state === sMemWait) && nestedActive
+  }
 
   def respondFault(code: Int): Unit = {
     respReg.paddr := 0.U
@@ -286,6 +328,24 @@ class MMU(c: AuroraConfig) extends Module {
     respReg.fault := false.B
     respReg.faultCode := FAULT_NONE.U
     state := sResp
+  }
+
+  def acceptPteLine(data: UInt): Unit = {
+    val pteSel = MuxLookup(pteAddrReg(5, 3), 0.U(64.W))(
+      (0 until 8).map(i => i.U -> data(64 * i + 63, 64 * i))
+    )
+    pteReg := pteSel
+    when(!flushAny && reqEpoch === flushEpoch) {
+      pwcValid(pwcFillIdx) := true.B
+      pwcAddr(pwcFillIdx) := pteAddrReg
+      pwcPte(pwcFillIdx) := pteSel
+      pwcAsid(pwcFillIdx) := reqAsid
+      // A global PTE may be shared between address spaces; tag it so and the
+      // cache ignores the ASID on lookup. Non-global entries stay ASID-tagged.
+      pwcGlobal(pwcFillIdx) := pteSel(5)
+      pwcRr := Mux(pwcFillIdx === (PWC_ENTRIES - 1).U, 0.U, pwcFillIdx + 1.U)
+    }
+    state := sCheck
   }
 
   def leafPaddr(ppn: UInt, vaddr: UInt, leafLevel: UInt): UInt =
@@ -319,6 +379,7 @@ class MMU(c: AuroraConfig) extends Module {
     reqReg := io.req.bits
     reqAsid := satpAsid
     reqEpoch := flushEpoch
+    if (nestedCapable) { reqNestedReg.get := io.nestedMode.get }
     when(!io.enable) {
       // Bring-up bypass: PA = VA[39:0].
       respondPaddr(io.req.bits.vaddr(39, 0))
@@ -357,30 +418,52 @@ class MMU(c: AuroraConfig) extends Module {
       pteReg := pwcPte(pwcHitIdx)
       state := sCheck
     }.otherwise {
-      io.mem.req.valid := true.B
-      when(io.mem.req.fire) {
-        pteAddrReg := walkPteAddr
-        state := sMemWait
+      if (nestedCapable) {
+        when(reqNested) {
+          io.pteReq.get.valid := true.B
+          io.pteReq.get.bits.lineAddr := walkLineAddr
+          io.pteReq.get.bits.pteAddr := walkPteAddr
+          when(io.pteReq.get.fire) {
+            pteAddrReg := walkPteAddr
+            state := sMemWait
+          }
+        }.otherwise {
+          io.mem.req.valid := true.B
+          when(io.mem.req.fire) {
+            pteAddrReg := walkPteAddr
+            state := sMemWait
+          }
+        }
+      } else {
+        io.mem.req.valid := true.B
+        when(io.mem.req.fire) {
+          pteAddrReg := walkPteAddr
+          state := sMemWait
+        }
       }
     }
   }
 
-  when(state === sMemWait && io.mem.resp.fire) {
-    val pteSel = MuxLookup(pteAddrReg(5, 3), 0.U(64.W))(
-      (0 until 8).map(i => i.U -> io.mem.resp.bits.data(64 * i + 63, 64 * i))
-    )
-    pteReg := pteSel
-    when(!flushAny && reqEpoch === flushEpoch) {
-      pwcValid(pwcFillIdx) := true.B
-      pwcAddr(pwcFillIdx) := pteAddrReg
-      pwcPte(pwcFillIdx) := pteSel
-      pwcAsid(pwcFillIdx) := reqAsid
-      // A global PTE may be shared between address spaces; tag it so and the
-      // cache ignores the ASID on lookup. Non-global entries stay ASID-tagged.
-      pwcGlobal(pwcFillIdx) := pteSel(5)
-      pwcRr := Mux(pwcFillIdx === (PWC_ENTRIES - 1).U, 0.U, pwcFillIdx + 1.U)
+  if (nestedCapable) {
+    when(state === sMemWait) {
+      when(reqNested) {
+        when(io.pteResp.get.valid) {
+          when(io.pteResp.get.bits.fault) {
+            // The wrapper reports the stage-2 fault/rejection itself and
+            // aborts this walk without a stage-1 response.
+            state := sIdle
+          }.otherwise {
+            acceptPteLine(io.pteResp.get.bits.data)
+          }
+        }
+      }.elsewhen(io.mem.resp.fire) {
+        acceptPteLine(io.mem.resp.bits.data)
+      }
     }
-    state := sCheck
+  } else {
+    when(state === sMemWait && io.mem.resp.fire) {
+      acceptPteLine(io.mem.resp.bits.data)
+    }
   }
 
   when(state === sCheck) {
@@ -456,6 +539,16 @@ class MMU(c: AuroraConfig) extends Module {
   when(state === sResp && io.resp.fire) {
     when(respReg.fault) { faultCnt := faultCnt + 1.U }
     state := sIdle
+  }
+
+  // Nested wrapper abort: cancel an in-flight walk (stage-2 PTE fetch fault
+  // or rejection) without emitting a stage-1 response. The wrapper owns the
+  // returned response and fault attribution.
+  if (nestedCapable) {
+    when(io.abort.get &&
+      (state === sWalk || state === sMemWait || state === sCheck)) {
+      state := sIdle
+    }
   }
 
   // Invalidate the caches. Flush-all clears everything (global included).

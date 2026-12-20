@@ -1220,7 +1220,7 @@ static constexpr uint16_t REG_TS_MMU_FAULT_CLEAR = 0x1de4;
 static constexpr uint16_t REG_TS_MMU_FLUSH_COUNT = 0x1de8;
 static constexpr uint16_t REG_TS_MMU_FLUSH_ASID_COUNT = 0x1dec;
 static constexpr uint16_t REG_TS_MMU_END = 0x1df0;
-static constexpr uint32_t TS_MMU_CAP_VALUE = 0x27191f;
+static constexpr uint32_t TS_MMU_CAP_VALUE = 0x27193f;
 // A5b/A5c bounded COPY/FILL engine evidence window (0x1e00..0x1e73).
 static constexpr uint16_t REG_COPY_BASE = 0x1e00;
 static constexpr uint16_t REG_COPY_STATUS = 0x1e00;

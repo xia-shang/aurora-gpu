@@ -1155,7 +1155,7 @@ command-ring and doorbell publication (see the G4.3 status below).
 | G4.1 | Address map: 48-bit VA/PA (four-level page tables), UMA memory map, QoS policy; update [host integration](09-host-integration.md) and [memory model](03-memory-model.md). | Spec + config. | Every consumer uses one documented map; no 39-bit truncation. |
 | G4.2 | L2 and controller: 16+ hashed slices, 64 B lines, set-associative, MSHRs, write-back, ECC, zero/constant compression; FR-FCFS controller with refresh and QoS (D5). | L2/controller RTL + TB + formal on arbitration. | Traffic passes; ECC inject/correct; queue and bandwidth stats are reported. |
 | G4.3 | Coherence: I/O-coherent L2 over the SoC fabric, non-coherent write-through L1, acquire/release at kernel boundaries, coherent page walks (D6). **Partial:** coherent host-write aperture + bounded CTA/GPU/SYS RTL fences + a passing two-warp RTL MP/SB fence runner; the fabric protocol, weak visibility and a full RTL litmus runner over all six shapes remain. | Protocol RTL + litmus runner on gem5 and RTL. | Litmus tests observe only allowed outcomes on both models. |
-| G4.4 | MMU v2: shared GPU MMU, per-process page tables, PASID/ASID, I-fetch translation, two-stage translation, hardware A/D, TLB shootdown, bounded invalidation protocol. | MMU RTL + TB + formal on the walker/TLB. **Partial:** per-CU I-fetch translation + faults (32-bit code VA), per-context CP-VM (A1a), opt-in shared CP+CU+graphics hierarchy (A1d/A4a/A1e), graphics rasterizer/ROP/assembler translation, bounded graphics-path two-stage Sv39 (`TwoStageMmu`/`TS_MMU_*`) and bounded remote/device-TLB invalidation protocol (`TlbInvalidation`/`DTLB_*`, VA-range shared TLB match, timeout/retry/stale-epoch/IRQ, device-IOMMU ack) landed; full nested two-stage across engines, fetch uTLB, PCIe-class page-request transport, per-device shootdown outside SharedMmu and hardware A/D remain. | Multi-process isolation, I-fetch faults and shootdown tests pass. |
+| G4.4 | MMU v2: shared GPU MMU, per-process page tables, PASID/ASID, I-fetch translation, two-stage translation, hardware A/D, TLB shootdown, bounded invalidation protocol. | MMU RTL + TB + formal on the walker/TLB. **Partial:** per-CU I-fetch translation + faults (32-bit code VA), per-context CP-VM (A1a), opt-in shared CP+CU+graphics hierarchy (A1d/A4a/A1e), graphics rasterizer/ROP/assembler translation, bounded graphics-path two-stage Sv39 (`TwoStageMmu`/`TS_MMU_*`), opt-in nested stage-1 PTE GPA->HPA fetches (G4.4.3) and bounded remote/device-TLB invalidation protocol (`TlbInvalidation`/`DTLB_*`, VA-range shared TLB match, timeout/retry/stale-epoch/IRQ, device-IOMMU ack) landed; full nested two-stage across engines, fetch uTLB, PCIe-class page-request transport, per-device shootdown outside SharedMmu and hardware A/D remain. | Multi-process isolation, I-fetch faults and shootdown tests pass. |
 | G4.5 | RISC-V IOMMU on the SoC aperture; device contexts, PASID, optional page-request interface. | IOMMU integration + fault-injection tests. **Partial:** MCU aperture device IOMMU (with flush acknowledge to the invalidation protocol) plus CP-VM and graphics per-context/shared translation; DMA/scanout and unifying the MCU IOMMU remain. | One context cannot DMA another's memory; faults are precise and contained. |
 | G4.6 | UMA boot on general-purpose system memory; CPU/GPU shared buffers and coherent handoff at submission boundaries. | SoC + firmware changes + boot test. | CPU+GPU share buffers without copy; the memory map is documented. |
 | G4.7 | Error handling: ECC correctable/uncorrectable injection, MSHR replay, fault reporting. | Fault-injection tests. | Correctable errors are logged; uncorrectable errors contain the context. |
@@ -1633,6 +1633,38 @@ properties. Honest limits: stage-1 PTE addresses are physical, permission
 checks are independent per stage, and no ATS/PRI, remote TLB shootdown,
 nested two-stage on CP/CU/MCU or independent DMA/scanout translation.
 
+**G4.4.3 nested stage-1 PTE GPA->HPA continuation.** The opt-in nested walk
+(`TS_MMU_CTL` bit1, capability bit5, status bit4; requires stage-2 enable)
+extends `TwoStageMmu`/`NestedStageMmu` so every stage-1 PTE line fetch is a
+guest-physical address translated GPA->HPA through the existing stage-2 Sv39
+walker, TLB and PWC (supervisor read, `SUM=1`, `MXR=0`, `D=0` not required),
+then read at the translated HPA on the stage-1 master. Stage-1 root/table
+pointers/leaves are GPAs; stage-2 page tables remain physical; lower 39-bit
+GPAs sign-extend into the canonical Sv39 container and bit 39 rejects with
+code 11. Stage-1 PTE/leaf faults remain stage 1; a stage-2 translation fault
+on a PTE fetch aborts the stage-1 walk, increments `TS_MMU_STAGE2_FAULTS` and
+reports stage 2 with the faulting PTE GPA in `TS_MMU_LAST_FAULT_GPA_*`;
+nested-without-stage-2 rejects loudly with code 12 (`TS_MMU_REJECTS++`) and no
+memory request, and `sharedMmu=true` builds reject nested graphics requests
+with code 12. Both-stage `TS_MMU_FLUSH`/`FLUSH_ASID` clear nested PTE caches
+and in-flight pre-flush walks cannot refill stale stage-1/stage-2 entries;
+s2-only flush preserves stage-1 entries while data remaps reload. No new
+window or block port is added; default `TS_MMU_CTL=0` and mode bit0-only paths
+are unchanged. Evidence: directed `tests/two_stage/run_two_stage.py` PASS
+47 requests / 1,386 cycles (`s1hit=7 s1miss=33 s1walk=33 s2hit=9 s2miss=61
+s2walk=61 lines=163 s1lines=64 s2lines=99 trans=20 s1fault=7 s2fault=9
+reject=9 flush=19 flushAsid=2`); `tests.test_two_stage_mmu_model
+tests.test_host_regs` 34 tests pass; fresh default build ABI `L2 275 / GpuMcu
+240 / CP 437 / ROP 125 / CU 238` OK (Verilator 569.427 s, 74 modules, 330 C++
+files); full-RTL `tests/run_two_stage_sim.py` PASS 159.77 s (CTest
+`two_stage_rtl` 166.65 s) with nested table-page remap/flush, byte-exact raw
+baseline and code-12 CP graphics rejection; targeted CTest `two_stage_mmu_unit`
+22.45 s / `gfx_vm_unit` 24.40 s / `gfxvm_rtl` 231.71 s PASS; default contracts smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D/L1I/L2
+410/306/1,064 unchanged; Python 732 tests / 5 skipped; CTest 189 rows / 115
+skip properties. Remaining limits: single-outstanding nested graphics walk,
+independent per-stage permission checks, no nested two-stage on CP/CU/MCU,
+no ATS/PRI or hardware A/D.
+
 **G4.4 bounded remote/device-TLB invalidation protocol continuation.** The
 opt-in `TlbInvalidation` (`AuroraConfig.tlbInvalidation`, `AURORA_TLB_INV=1`)
 adds a four-entry FIFO invalidation protocol with host window `DTLB_*`
@@ -1720,7 +1752,7 @@ remains single-stage, an independent async DMA master is still physical
 VA->GPA->HPA stage-2 slice in `TS_MMU_*`), while the CP-side A1a unit
 translates rings/descriptors/TIMESTAMP and A5b/A5c bounded COPY/FILL
 list-entry/line traffic. There is no ATS/PRI or device-TLB invalidation
-protocol, no nested stage-1 PTE GPA translation, no memory-resident
+protocol, bounded graphics-path nested stage-1 PTE GPA translation landed in G4.4.3 (not on all engines), no memory-resident
 PASID-table walk per request, no 48-bit IOVA, no two-stage on the MCU/CP/CU
 paths and no shared SMMU. The MCU aperture is a single PASID at a time
 because it has one outstanding request. The device IOMMU is a host/device
