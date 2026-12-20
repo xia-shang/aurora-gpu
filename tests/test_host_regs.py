@@ -332,6 +332,10 @@ class TestHostMmioWindows(unittest.TestCase):
             "L2X_COMP_DRAINS",
             "L2X_COMP_BACKING_REQS",
             "L2X_END",
+            "MEMHINT_BASE", "MEMHINT_CAP", "MEMHINT_CTL", "MEMHINT_STATUS",
+            "MEMHINT_FAULTS", "MEMHINT_LAST", "MEMHINT_CP_READ_REQS",
+            "MEMHINT_CP_WRITE_REQS", "MEMHINT_DMA_READ_REQS",
+            "MEMHINT_DMA_WRITE_REQS", "MEMHINT_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -1896,6 +1900,17 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_L2X_COMP_DRAINS": "L2X_COMP_DRAINS",
             "REG_L2X_COMP_BACKING_REQS": "L2X_COMP_BACKING_REQS",
             "REG_L2X_END": "L2X_END",
+            "REG_MEMHINT_BASE": "MEMHINT_BASE",
+            "REG_MEMHINT_CAP": "MEMHINT_CAP",
+            "REG_MEMHINT_CTL": "MEMHINT_CTL",
+            "REG_MEMHINT_STATUS": "MEMHINT_STATUS",
+            "REG_MEMHINT_FAULTS": "MEMHINT_FAULTS",
+            "REG_MEMHINT_LAST": "MEMHINT_LAST",
+            "REG_MEMHINT_CP_READ_REQS": "MEMHINT_CP_READ_REQS",
+            "REG_MEMHINT_CP_WRITE_REQS": "MEMHINT_CP_WRITE_REQS",
+            "REG_MEMHINT_DMA_READ_REQS": "MEMHINT_DMA_READ_REQS",
+            "REG_MEMHINT_DMA_WRITE_REQS": "MEMHINT_DMA_WRITE_REQS",
+            "REG_MEMHINT_END": "MEMHINT_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(
@@ -2130,6 +2145,29 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(int(re.search(
             r"#define\s+MCU_G74_CAP_VALUE\s+(0x[0-9a-fA-F]+)u", hdr
         ).group(1), 16), self.regs["G74_CAP_VALUE"])
+
+    def test_memhint_window_disjoint(self):
+        # G4.2g.3 opt-in request cache-policy hint emission window sits in
+        # the assigned disjoint free reservation 0x28a0..0x28ff.
+        win = set(self.window("MEMHINT_BASE", "MEMHINT_END"))
+        self.assertEqual(len(win), 0x24)  # nine 32-bit registers
+        self.assertEqual(self.regs["MEMHINT_BASE"], 0x28A0)
+        self.assertEqual(self.regs["MEMHINT_CAP"], 0x28A0)
+        self.assertEqual(self.regs["MEMHINT_CTL"], 0x28A4)
+        self.assertEqual(self.regs["MEMHINT_STATUS"], 0x28A8)
+        self.assertEqual(self.regs["MEMHINT_DMA_WRITE_REQS"], 0x28C0)
+        self.assertEqual(self.regs["MEMHINT_END"], 0x28C4)
+        self.assertTrue(all(0x28A0 <= a < 0x2900 for a in win))
+        for name, addr in self.regs.items():
+            if name.startswith("MEMHINT_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps the MEMHINT window")
+        self.assertFalse(win & set(self.window("L2X_BASE", "L2X_END")),
+                         "MEMHINT window overlaps L2X")
+        self.assertFalse(win & set(self.window("A2H_BASE", "A2H_END")),
+                         "MEMHINT window overlaps A2H")
+        self.assertFalse(win & set(self.window("SCALAR_BASE", "SCALAR_END")),
+                         "MEMHINT window overlaps SCALAR")
 
 
 if __name__ == "__main__":

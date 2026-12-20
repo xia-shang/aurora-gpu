@@ -1,0 +1,48 @@
+# G4.2g.3 host MMIO validation for the MEMHINT window (0x28a0..0x28c3).
+# Default build: every read is zero and writes are ignored.
+# Opt-in build (AURORA_L2_SIDEBAND=1): capability, control readback,
+# reserved-bit loud rejection with sticky fault/count/last and controls kept,
+# clear-fault and clear-counter W1P paths, and zero idle emission counters.
+E
+RG 0x28a0
+RG 0x28a4
+RG 0x28a8
+RG 0x28ac
+RG 0x28b0
+RG 0x28b4
+RG 0x28b8
+RG 0x28bc
+RG 0x28c0
+# Valid control: CP+DMA enable, CP read=2 (evict-first), CP write=3
+# (no-allocate), DMA read=1 (default), DMA write=2 (evict-first), plus bit14
+# clear-fault W1P (0x516b; readback drops W1P -> 0x116b).
+W 0x28a4 0x516b
+RG 0x28a4
+RG 0x28a8
+# Reserved control bit16 rejects loudly and keeps the previous controls.
+W 0x28a4 0x00010003
+RG 0x28a4
+RG 0x28a8
+RG 0x28ac
+RG 0x28b0
+# Valid clear-fault write restores the previous valid controls.
+W 0x28a4 0x516b
+RG 0x28a8
+RG 0x28ac
+# High reserved bits reject loudly too (controls still kept).
+W 0x28a4 0x80000000
+RG 0x28a4
+RG 0x28a8
+RG 0x28ac
+RG 0x28b0
+# Clear fault and counters (bits 14/15) with controls enabled and policy
+# fields zero -> CTL reads 0x0003, status shows built+enabled only.
+W 0x28a4 0xc003
+RG 0x28a4
+RG 0x28a8
+RG 0x28ac
+RG 0x28b0
+RG 0x28b4
+RG 0x28b8
+RG 0x28bc
+RG 0x28c0

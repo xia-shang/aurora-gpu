@@ -1720,10 +1720,11 @@ encodings; standalone benches `tests/l2/run_128.sh` (128 B L2) and
 evidence in [`06-verification.md`](06-verification.md) §9. Limits: 128 B mode
 is single-slice serial only (no slices/pipeline/banked/QoS/sector-fill/memCtl),
 the compressed backing table is 8 entries of 64 B lines with full-line
-zero/constant absorption, and no existing shader instruction emits a non-zero
-per-request `cachePolicy` (sideband is an L2-interface contract tested by the
-standalone bench and model). Default 64 B builds and every checked-in cycle
-contract are unchanged.
+zero/constant absorption, and no shader instruction encodes a non-zero
+per-request `cachePolicy` yet (the opt-in G4.2g.3 `MEMHINT_*` window emits
+COPY/FILL and async DMA request hints; the L2 sideband remains the boundary
+contract). Default 64 B builds and every checked-in cycle contract are
+unchanged.
 
 ## 4. Commands
 
@@ -2455,6 +2456,7 @@ stall categories partition the 1,255 active cycles exactly.
 | `tests/l2/run_128.sh`, `tests/l2/l2_128_tb.cpp` | G4.2g.2 128 B L2 line/write-back/ECC/compression/atomic/coherence/sideband bench |
 | `tests/l2comp/run.sh`, `tests/l2comp/comp_tb.cpp` | G4.2g.2 compressed backing sidecar bench |
 | `tests/run_l2_line128_sim.py`, `tests/l2x/host.script` | G4.2g.2 host MMIO + integrated opt-in RTL differential |
+| `tests/run_policy_hint_sim.py`, `tests/memhint/host.script`, `tests/test_mem_policy_hints.py` | G4.2g.3 CP COPY/FILL + async DMA request policy hint MMIO/data-path differential and Python model |
 | `tests/programs/l2_bench.s` | 768-line (48 KiB) cold/warm L2 microbenchmark |
 | `tests/graphics/run_triangle.py` | optional `--perf-trace` for the demo |
 
@@ -2558,3 +2560,39 @@ and full-RTL differential `a2h2_mvec_rtl`
 negative/fault/control matrix, legacy coexistence and default cycles
 unchanged; measured evidence is recorded in
 [`06-verification.md`](06-verification.md) §9.
+
+### 3.28 G4.2g.3 opt-in request cache-policy hint window (`0x28a0..0x28c3`)
+
+The disjoint 9-register `MEMHINT_*` window occupies part of the assigned
+`0x28a0..0x28ff` reservation (`0x28a0..0x28c3`) and is populated only when
+`AuroraConfig.l2PolicySideband` (`AURORA_L2_SIDEBAND=1`) is built; default
+builds read zero and ignore writes. On the opt-in build, the CP COPY/FILL line
+adapter and the asynchronous DMA COPY/FILL data-line engine attach the
+configured 3-bit policy to `AuroraMemReq.cachePolicy` on COPY/FILL data-line
+reads/writes (source uses the read field, destination uses the write field;
+CP ring/descriptor/packet/TIMESTAMP, CP-VM page-walk and DMA
+descriptor/list/CQ requests stay 0/inherit). Encoding: 0 inherit global,
+1 default, 2 evict-first, 3 no-allocate, 4..7 reserved. Reserved control bits
+`[31:16]` reject loudly with sticky status/fault count/last raw word while
+previous controls remain; reserved policy fields `4..7` are intentionally
+forwarded to the L2, which loud-faults them through `L2X_STATUS` bit3 and
+`L2X_SIDEBAND_REQS`/`REJECTS` while completing with the global-policy fallback.
+`tests/test_host_regs.py` pins every offset, disjointness and the
+`sim/main.cpp` constants. Exact RTL evidence is in docs/06 §9 and the
+integrated differential `tests/run_policy_hint_sim.py`.
+
+| Offset | Name | R/W | Meaning |
+|---|---|---|---|
+| `0x28a0` | `MEMHINT_CAP` | RO | bit0 built, bit1 CP COPY/FILL, bit2 DMA COPY/FILL, `[15:8]` policy field width 3, `[23:16]` valid encodings 4, `[31:24]` version 1 |
+| `0x28a4` | `MEMHINT_CTL` | RW | bit0 CP enable, bit1 DMA enable, `[4:2]` CP read policy, `[7:5]` CP write policy, `[10:8]` DMA read policy, `[13:11]` DMA write policy, bit14 clear sticky host fault W1P, bit15 clear emission counters W1P; `[31:16]` reserved reject |
+| `0x28a8` | `MEMHINT_STATUS` | RO | bit0 built, bit1 CP enable, bit2 DMA enable, bit3 sticky host control fault, bits4..7 CP read/write and DMA read/write policy nonzero |
+| `0x28ac` | `MEMHINT_FAULTS` | RO | rejected `MEMHINT_CTL` writes (sticky) |
+| `0x28b0` | `MEMHINT_LAST` | RO | last rejected raw `MEMHINT_CTL` word |
+| `0x28b4` | `MEMHINT_CP_READ_REQS` | RO | accepted emitted CP COPY/FILL read hints (cleared by CTL bit15) |
+| `0x28b8` | `MEMHINT_CP_WRITE_REQS` | RO | accepted emitted CP COPY/FILL write hints |
+| `0x28bc` | `MEMHINT_DMA_READ_REQS` | RO | accepted emitted DMA COPY/FILL read hints |
+| `0x28c0` | `MEMHINT_DMA_WRITE_REQS` | RO | accepted emitted DMA COPY/FILL write hints |
+
+Limits: bounded master-request emission only; no shader ISA/compiler
+instruction encoding or per-command descriptor policy field, no new L1 hint
+path, and no claim about silicon bandwidth.

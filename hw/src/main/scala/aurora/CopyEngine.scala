@@ -71,13 +71,16 @@ class CopyEngineReq(c: AuroraConfig) extends Bundle {
   * `addr` is always a 64-byte aligned logical device line address. The CP
   * wrapper either uses it directly (physical context) or translates it through
   * the active context's CP-VM record before issuing the physical memory line
-  * request. `data`/`strb` are only used for writes.
+  * request. `data`/`strb` are only used for writes. `policy` is the bounded
+  * G4.2g.3 per-request cache-policy sideband carried to the L2 (0 inherits the
+  * global policy); it is set from the engine's read/write hint inputs.
   */
 class CopyLineReq(c: AuroraConfig) extends Bundle {
   val write = Bool()
   val addr = UInt(c.addrBits.W)
   val data = UInt(c.dataBits.W)
   val strb = UInt((c.dataBits / 8).W)
+  val policy = UInt(3.W)
 }
 
 /** Response from the CP line adapter: line data or a translation fault. */
@@ -122,6 +125,12 @@ class CopyEngine(c: AuroraConfig) extends Module {
     val linesWritten = Output(UInt(32.W))
     val lineReq = Decoupled(new CopyLineReq(c))
     val lineResp = Flipped(Decoupled(new CopyLineResp(c)))
+    /** G4.2g.3 per-request cache-policy hints attached to source-line reads
+      * and destination-line writes (0 inherit global, 1 default, 2
+      * evict-first, 3 no-allocate; 4..7 are reserved and rejected by the L2).
+      * The top drives 0 when the opt-in sideband profile is not built. */
+    val readPolicy = Input(UInt(3.W))
+    val writePolicy = Input(UInt(3.W))
   })
 
   val eIdle :: eZero :: eLoop :: eReadReq :: eReadWait :: eWriteReq :: eWriteWait :: Nil =
@@ -309,6 +318,7 @@ class CopyEngine(c: AuroraConfig) extends Module {
         io.lineReq.bits.addr := curSrcLine
         io.lineReq.bits.data := 0.U
         io.lineReq.bits.strb := 0.U
+        io.lineReq.bits.policy := io.readPolicy
         when(io.lineReq.fire) {
           state := eReadWait
         }
@@ -336,6 +346,7 @@ class CopyEngine(c: AuroraConfig) extends Module {
         io.lineReq.bits.addr := curDstLine
         io.lineReq.bits.data := Mux(isFill, fillLine, wrData)
         io.lineReq.bits.strb := Mux(isFill, dstStrobe, wrStrb)
+        io.lineReq.bits.policy := io.writePolicy
         when(io.lineReq.fire) {
           state := eWriteWait
         }

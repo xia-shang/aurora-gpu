@@ -194,15 +194,24 @@ RTL + reference model → targeted CTest → docs.
    front-end landed opt-in in G6.6s), more L2 slices with a pipelined arbiter,
    MMU/TLB hierarchy and cache-policy hints (bounded global hints landed in
    G4.2f; opt-in per-request sideband at the L2 boundary landed in G4.2g.2,
-  while in-instruction sideband emission remains open).  **G4.2g.2 landed
-  (opt-in):** `AuroraConfig.l2LineBytes=128` (`AURORA_L2_LINE=128`) makes the
-  L2 line 128 B (four 32 B sectors/two 64 B external beats) with coherent
-  ECC/scrub/compression/atomic/coherence behavior; `l2CompBacking` adds the
-  8-entry `CompressedBacking` sidecar (zero/constant write absorption/read
-  elision/expand/drain); `l2PolicySideband` adds `AuroraMemReq.cachePolicy`
+   bounded CP COPY/FILL + async DMA request hint emission landed in G4.2g.3,
+  while shader/compiler in-instruction sideband emission remains open).
+  **G4.2g.2 landed (opt-in):** `AuroraConfig.l2LineBytes=128`
+  (`AURORA_L2_LINE=128`) makes the L2 line 128 B (four 32 B sectors/two 64 B
+  external beats) with coherent ECC/scrub/compression/atomic/coherence
+  behavior; `l2CompBacking` adds the 8-entry `CompressedBacking` sidecar
+  (zero/constant write absorption/read elision/expand/drain);
+  `l2PolicySideband` adds `AuroraMemReq.cachePolicy`
   (inherit/default/evict-first/no-allocate, reserved loud fault); the disjoint
   `L2X_*` window is at `0x2420..0x247f`, unsupported combinations fail
   elaboration loudly, and defaults/cycle contracts are unchanged.
+  **G4.2g.3 landed (opt-in):** CP COPY/FILL line reads/writes and async DMA
+  COPY/FILL data lines emit per-direction policy hints through
+  `AuroraMemReq.cachePolicy`; the disjoint `MEMHINT_*` window
+  (`0x28a0..0x28c3`) exposes capability, validated controls, sticky control
+  faults and exact emitted-request counters, with reserved 4..7 loud-faulted
+  by the L2 and byte-exact fallback; ring/descriptor/page-walk/CQ traffic stays
+  0 and default builds/cycle contracts are unchanged.
 * Acceptance: wide config matches the fast config on the kernel corpus;
   scaled slices show expected bandwidth/latency improvements in standalone
   benches; no gem5 timing regressions.
@@ -465,9 +474,10 @@ evidence pointers; it is not the live roadmap/board (see
   wrapper arbiter over slice heads (single-slice pipe builds stay FIFO; no
   refresh/DRAM-bank timing or per-request QoS sideband), a lone fast CU is
   capped by its two resident warps, and shared L0/L1T, 128 B L2 lines,
-  per-request/in-instruction policy sideband, a full multi-outstanding memory
-  controller and wave64 remain open (opt-in bounded G3.5d sector-fill MSHRs
-  landed).
+  shader/compiler in-instruction policy sideband, a full multi-outstanding
+  memory controller and wave64 remain open (opt-in bounded G3.5d sector-fill
+  MSHRs landed; G4.2g.2 per-request L2 sideband and G4.2g.3 CP/DMA request
+  hint emission landed).
   **G4.2g landed:** an opt-in bounded external memory controller
   (`AuroraConfig.memCtl`, `AURORA_MEMCTL=1`, default off) adds a 4-entry
   request table, 4 banks with 1 KiB open rows, deterministic 2-cycle hit /
@@ -518,7 +528,8 @@ evidence pointers; it is not the live roadmap/board (see
   synchronous command/list entry at a time (one line outstanding), list
   execution stops at a data-translation/engine fault after earlier entries
   commit, and there is still no async multi-queue overlap, independent
-  DMA/device-IOMMU master, cache-policy hint, or general packet encoder.
+  DMA/device-IOMMU master, per-descriptor cache-policy field (the opt-in
+  G4.2g.3 master request hints are window-selected), or general packet encoder.
 * **A5d bounded asynchronous COPY/FILL/list DMA engine — landed (host-doorbell
   ring, independent physical master, opt-in).** `DmaEngine.scala` is
   instantiated in `AuroraTop` with a dedicated 64-byte-line master appended to

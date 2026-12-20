@@ -287,6 +287,60 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l2xSidebandClearCounters = WireDefault(false.B)
   val l2xClearCounters = WireDefault(false.B)
   val cbDrainStartPulse = WireDefault(false.B)
+  // G4.2g.3 opt-in bounded request cache-policy hint emission (CP COPY/FILL
+  // line adapter and asynchronous DMA COPY/FILL data lines). The window is
+  // populated only when l2PolicySideband is built; default builds read zero
+  // and ignore writes, and all masters continue to emit 0.
+  val memHintBuilt = c.l2PolicySideband
+  val memHintCpEn = RegInit(false.B)
+  val memHintDmaEn = RegInit(false.B)
+  val memHintCpReadPolicy = RegInit(0.U(3.W))
+  val memHintCpWritePolicy = RegInit(0.U(3.W))
+  val memHintDmaReadPolicy = RegInit(0.U(3.W))
+  val memHintDmaWritePolicy = RegInit(0.U(3.W))
+  val memHintFault = RegInit(false.B)
+  val memHintFaults = RegInit(0.U(32.W))
+  val memHintLast = RegInit(0.U(32.W))
+  val memHintCpReadReqs = RegInit(0.U(32.W))
+  val memHintCpWriteReqs = RegInit(0.U(32.W))
+  val memHintDmaReadReqs = RegInit(0.U(32.W))
+  val memHintDmaWriteReqs = RegInit(0.U(32.W))
+  val memHintClearCounters = WireDefault(false.B)
+  cp.io.copyReadPolicy :=
+    Mux(memHintBuilt.B && memHintCpEn, memHintCpReadPolicy, 0.U)
+  cp.io.copyWritePolicy :=
+    Mux(memHintBuilt.B && memHintCpEn, memHintCpWritePolicy, 0.U)
+  dma.io.copyReadPolicy :=
+    Mux(memHintBuilt.B && memHintDmaEn, memHintDmaReadPolicy, 0.U)
+  dma.io.copyWritePolicy :=
+    Mux(memHintBuilt.B && memHintDmaEn, memHintDmaWritePolicy, 0.U)
+  when(memHintBuilt.B) {
+    val cpReadFire = cp.io.mem.req.valid && cp.io.mem.req.ready &&
+      cp.io.mem.req.bits.cachePolicy =/= 0.U
+    val dmaReadFire = dma.io.mem.req.valid && dma.io.mem.req.ready &&
+      dma.io.mem.req.bits.cachePolicy =/= 0.U
+    when(memHintClearCounters) {
+      memHintCpReadReqs := 0.U
+      memHintCpWriteReqs := 0.U
+      memHintDmaReadReqs := 0.U
+      memHintDmaWriteReqs := 0.U
+    }.otherwise {
+      when(cpReadFire) {
+        when(cp.io.mem.req.bits.write) {
+          memHintCpWriteReqs := memHintCpWriteReqs + 1.U
+        }.otherwise {
+          memHintCpReadReqs := memHintCpReadReqs + 1.U
+        }
+      }
+      when(dmaReadFire) {
+        when(dma.io.mem.req.bits.write) {
+          memHintDmaWriteReqs := memHintDmaWriteReqs + 1.U
+        }.otherwise {
+          memHintDmaReadReqs := memHintDmaReadReqs + 1.U
+        }
+      }
+    }
+  }
   val compBackingOpt: Option[CompressedBacking] =
     if (c.l2CompBacking) Some(Module(new CompressedBacking(c))) else None
   // Producer-side external memory stream from the L2 (or the pre-L2 arbiter
@@ -2585,6 +2639,27 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
           }
         }
       }
+      is(HostRegs.MEMHINT_CTL.U(16.W)) {
+        if (c.l2PolicySideband) {
+          val w = io.host.wdata
+          when(!w(31, 16).orR) {
+            memHintCpEn := w(0)
+            memHintDmaEn := w(1)
+            memHintCpReadPolicy := w(4, 2)
+            memHintCpWritePolicy := w(7, 5)
+            memHintDmaReadPolicy := w(10, 8)
+            memHintDmaWritePolicy := w(13, 11)
+            when(w(14)) { memHintFault := false.B }
+            when(w(15)) { memHintClearCounters := true.B }
+          }.otherwise {
+            // Reserved control bits reject loudly while previous controls
+            // stay latched; sticky fault, count and raw value are kept.
+            memHintFault := true.B
+            memHintFaults := memHintFaults + 1.U
+            memHintLast := w
+          }
+        }
+      }
       is(HostRegs.L2_SCRUB_CTL.U(16.W)) {
         when(c.useL2.B) {
           when(!io.host.wdata(31, 3).orR) {
@@ -3714,6 +3789,31 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     }
   }
 
+  // G4.2g.3 opt-in request cache-policy hint emission window
+  // (0x28a0..0x28c3). Default builds read zero and ignore writes.
+  val memHintInGlobal = memHintBuilt.B &&
+    io.host.addr >= HostRegs.MEMHINT_BASE.U &&
+    io.host.addr < HostRegs.MEMHINT_END.U
+  val memHintRdata = WireDefault(0.U(32.W))
+  when(memHintInGlobal) {
+    switch(io.host.addr(7, 0)) {
+      is(0xa0.U) { memHintRdata := Cat(1.U(8.W), 4.U(8.W), 3.U(8.W),
+        7.U(8.W)) }
+      is(0xa4.U) { memHintRdata := Cat(0.U(2.W), memHintDmaWritePolicy,
+        memHintDmaReadPolicy, memHintCpWritePolicy, memHintCpReadPolicy,
+        memHintDmaEn, memHintCpEn) }
+      is(0xa8.U) { memHintRdata := Cat(0.U(24.W),
+        memHintDmaWritePolicy =/= 0.U, memHintDmaReadPolicy =/= 0.U,
+        memHintCpWritePolicy =/= 0.U, memHintCpReadPolicy =/= 0.U,
+        memHintFault, memHintDmaEn, memHintCpEn, memHintBuilt.B) }
+      is(0xac.U) { memHintRdata := memHintFaults }
+      is(0xb0.U) { memHintRdata := memHintLast }
+      is(0xb4.U) { memHintRdata := memHintCpReadReqs }
+      is(0xb8.U) { memHintRdata := memHintCpWriteReqs }
+      is(0xbc.U) { memHintRdata := memHintDmaReadReqs }
+      is(0xc0.U) { memHintRdata := memHintDmaWriteReqs }
+    }
+  }
   // G4.2g.2 opt-in L2 line/compressed-backing/sideband window
   // (0x2420..0x247f). Default builds read zero and ignore writes.
   val l2xInGlobal = l2xBuilt.B &&
@@ -3861,12 +3961,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
                         Mux(sectorInGlobal, sectorRdata,
                           Mux(l1iInGlobal, l1iRdata,
                             Mux(memCtlInGlobal, memCtlRdata,
-                              Mux(l2xInGlobal, l2xRdata,
-                                Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
-                                  l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
-                                  l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
-                                  l2ScrubInGlobal,
-                                  l2Rdata, hostRdata)))))))))))))))
+                              Mux(memHintInGlobal, memHintRdata,
+                                Mux(l2xInGlobal, l2xRdata,
+                                  Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
+                                    l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
+                                    l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
+                                    l2ScrubInGlobal,
+                                    l2Rdata, hostRdata))))))))))))))))
     r
   }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))

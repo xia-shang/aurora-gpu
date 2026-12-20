@@ -1757,6 +1757,43 @@ object HostRegs {
   val L2X_COMP_DRAINS = 0x2478     // RO entries drained at a flush boundary
   val L2X_COMP_BACKING_REQS = 0x247c // RO backing operations forwarded
   val L2X_END = 0x2480
+
+  // G4.2g.3 opt-in request cache-policy hint emission window
+  // (0x28a0..0x28c3), in the assigned disjoint free reservation
+  // 0x28a0..0x28ff. Disabled/default builds read zero and ignore writes.
+  // Built/profiled only with `AuroraConfig.l2PolicySideband`. The control
+  // enables per-direction hints for the CP COPY/FILL line adapter and the
+  // asynchronous DMA COPY/FILL data-line engine: each 3-bit field uses the
+  // G4.2g.2 encoding (0 inherit, 1 default, 2 evict-first, 3 no-allocate;
+  // 4..7 reserved and rejected loudly by the L2 when emitted). Bits [31:16]
+  // and the per-request reserved encodings are loud-fault: a reserved control
+  // write keeps the previous controls with sticky status/fault count/last
+  // raw word; a reserved hint emitted to the L2 raises the L2X sideband
+  // sticky fault/reject counters and completes with the global-policy
+  // fallback. Bit 14 clears the sticky control fault (W1P); bit 15 clears
+  // the emission counters (W1P).
+  val MEMHINT_BASE = 0x28a0
+  val MEMHINT_CAP = 0x28a0          // RO [0] built, bit1 CP COPY/FILL,
+                                    //    bit2 DMA COPY/FILL, [15:8] field
+                                    //    width 3, [23:16] valid encodings 4,
+                                    //    [31:24] version 1
+  val MEMHINT_CTL = 0x28a4          // RW bit0 CP enable, bit1 DMA enable,
+                                    //    [4:2] CP read policy, [7:5] CP write
+                                    //    policy, [10:8] DMA read policy,
+                                    //    [13:11] DMA write policy, bit14 clear
+                                    //    control fault W1P, bit15 clear
+                                    //    emission counters W1P; [31:16] reject
+  val MEMHINT_STATUS = 0x28a8       // RO bit0 built, bit1 CP enable, bit2 DMA
+                                    //    enable, bit3 sticky control fault,
+                                    //    bit4..7 CP read/write and DMA
+                                    //    read/write policy nonzero
+  val MEMHINT_FAULTS = 0x28ac       // RO rejected control writes (sticky)
+  val MEMHINT_LAST = 0x28b0         // RO last rejected raw control word
+  val MEMHINT_CP_READ_REQS = 0x28b4 // RO emitted CP COPY/FILL read hints
+  val MEMHINT_CP_WRITE_REQS = 0x28b8 // RO emitted CP COPY/FILL write hints
+  val MEMHINT_DMA_READ_REQS = 0x28bc // RO emitted DMA COPY/FILL read hints
+  val MEMHINT_DMA_WRITE_REQS = 0x28c0 // RO emitted DMA COPY/FILL write hints
+  val MEMHINT_END = 0x28c4
   val A2F_VERSION_VALUE = 0x00010000L
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The
