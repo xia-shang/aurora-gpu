@@ -267,6 +267,13 @@ class TestHostMmioWindows(unittest.TestCase):
             "DMA_LIST_ENTRIES", "DMA_ACTIVE_CYCLES",
             "DMA_OVERLAP_COMPUTE_CYCLES", "DMA_OVERLAP_GRAPHICS_CYCLES",
             "DMA_END",
+            "A5D2_BASE", "A5D2_CAP", "A5D2_CTL", "A5D2_STATUS",
+            "A5D2_REJECTS", "A5D2_FAULT", "A5D2_LAST_REJECT",
+            "A5D2_PARKS", "A5D2_PARKED_CYCLES", "A5D2_GFX_FIXED_CYCLES",
+            "A5D2_OVERLAP_CYCLES", "A5D2_BOTH_BUSY_CYCLES",
+            "A5D2_BRAID_RETIRED", "A5D2_HAZARD_COUNT",
+            "A5D2_HAZARD_LINE_LO", "A5D2_HAZARD_LINE_HI",
+            "A5D2_LAST_PARK_CTX", "A5D2_LAST_PARK_OPCODE", "A5D2_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -1505,6 +1512,25 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_DMA_OVERLAP_COMPUTE_CYCLES": "DMA_OVERLAP_COMPUTE_CYCLES",
             "REG_DMA_OVERLAP_GRAPHICS_CYCLES": "DMA_OVERLAP_GRAPHICS_CYCLES",
             "REG_DMA_END": "DMA_END",
+            "REG_A5D2_BASE": "A5D2_BASE",
+            "REG_A5D2_CAP": "A5D2_CAP",
+            "REG_A5D2_CTL": "A5D2_CTL",
+            "REG_A5D2_STATUS": "A5D2_STATUS",
+            "REG_A5D2_REJECTS": "A5D2_REJECTS",
+            "REG_A5D2_FAULT": "A5D2_FAULT",
+            "REG_A5D2_LAST_REJECT": "A5D2_LAST_REJECT",
+            "REG_A5D2_PARKS": "A5D2_PARKS",
+            "REG_A5D2_PARKED_CYCLES": "A5D2_PARKED_CYCLES",
+            "REG_A5D2_GFX_FIXED_CYCLES": "A5D2_GFX_FIXED_CYCLES",
+            "REG_A5D2_OVERLAP_CYCLES": "A5D2_OVERLAP_CYCLES",
+            "REG_A5D2_BOTH_BUSY_CYCLES": "A5D2_BOTH_BUSY_CYCLES",
+            "REG_A5D2_BRAID_RETIRED": "A5D2_BRAID_RETIRED",
+            "REG_A5D2_HAZARD_COUNT": "A5D2_HAZARD_COUNT",
+            "REG_A5D2_HAZARD_LINE_LO": "A5D2_HAZARD_LINE_LO",
+            "REG_A5D2_HAZARD_LINE_HI": "A5D2_HAZARD_LINE_HI",
+            "REG_A5D2_LAST_PARK_CTX": "A5D2_LAST_PARK_CTX",
+            "REG_A5D2_LAST_PARK_OPCODE": "A5D2_LAST_PARK_OPCODE",
+            "REG_A5D2_END": "A5D2_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(
@@ -1582,6 +1608,34 @@ class TestHostMmioWindows(unittest.TestCase):
             self.assertNotIn(addr, rf, f"{name} overlaps the RF window")
         # RF_CFG fields are documented: banks [3:0], entries [7:4], enable bit8.
         self.assertEqual(self.regs["RF_BASE"], 0x20A0)
+
+    def test_a5d2_window_disjoint(self):
+        # A5d.2 opt-in overlap window occupies only the disjoint reservation
+        # 0x2360..0x23bf, after DMA and before the planned ASTC2 window.
+        a5d2 = set(self.window("A5D2_BASE", "A5D2_END"))
+        self.assertEqual(len(a5d2), 0x60)
+        self.assertEqual(self.regs["A5D2_BASE"], 0x2360)
+        self.assertEqual(self.regs["A5D2_CAP"], 0x2360)
+        self.assertEqual(self.regs["A5D2_CTL"], 0x2364)
+        self.assertEqual(self.regs["A5D2_STATUS"], 0x2368)
+        self.assertEqual(self.regs["A5D2_HAZARD_LINE_HI"], 0x2398)
+        self.assertEqual(self.regs["A5D2_LAST_PARK_OPCODE"], 0x23A0)
+        self.assertEqual(self.regs["A5D2_END"], 0x23C0)
+        self.assertTrue(all(0x2360 <= a < 0x23c0 for a in a5d2))
+        self.assertEqual(self.regs["DMA_END"], 0x22d0)
+        for name, lo, hi in (("DMA", 0x22d0, 0x2300),
+                             ("RPSUB", 0x22d0, 0x2300),
+                             ("robustdesc", 0x2300, 0x2360),
+                             ("ASTC2 planned", 0x23c0, 0x2420),
+                             ("L2-128B planned", 0x2420, 0x2480),
+                             ("A3.2 planned", 0x2480, 0x24e0),
+                             ("A2h planned", 0x24e0, 0x2540)):
+            self.assertFalse(a5d2 & set(range(lo, hi)),
+                             f"A5d.2 window overlaps {name}")
+        for name, addr in self.regs.items():
+            if name.startswith("A5D2_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, a5d2, f"{name} overlaps the A5d.2 window")
 
 
 if __name__ == "__main__":

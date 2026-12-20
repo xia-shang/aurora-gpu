@@ -59,7 +59,7 @@ file, the workgroup scheduler/completion logic, the rasterizer, one
 `MemArbiter`, the perf/L2 windows and (A5d) the bounded `DmaEngine` module
 (an independent physical memory master appended to the arbiter; emitted inside
 `AuroraTop.sv`, not a sixth block): the pilot's top was 55.8 MiB because it
-still carried the CU, the CP and the ROP. The A5d `DmaEngine` is a top-only module (its `CopyEngine` wrapper is named `DmaCopyEngine` so it does not collide with the `CopyEngine` module inside `CP.sv`); the fresh build ABI check reports `L2 266 / GpuMcu 233 / CP 416 / ROP 108 / CU 222` ports OK, with 71 Verilator modules and the same five block files.
+still carried the CU, the CP and the ROP. The A5d `DmaEngine` is a top-only module (its `CopyEngine` wrapper is named `DmaCopyEngine` so it does not collide with the `CopyEngine` module inside `CP.sv`); A5d.2 adds the runtime-opt-in physical graphics/compute overlap control/hazard monitor and `A5D2_*` window (`0x2360..0x23bf`) to the top and a second `DrawEngine`/compute-lane scheduling state to the CP (the CP IO gains runtime `overlapEnable`/`overlapHazard*`/`overlapClear` inputs and an `overlapStats` output bundle with a launch-owner tag for hazard attribution). The final default block flow reports `L2 266 / GpuMcu 237 / CP 435 / ROP 124 / CU 236` ports OK; the fresh full block elaboration timings were `L2 7.367 s / GpuMcu 2.526 s / CP 2.761 s / ROP 18.601 s / CU 226.788 s`, and the final incremental A5d.2 rebuild regenerated `GpuMcu 5.723 s / CP 2.228 s` plus the top with Verilator wall 544.438 s (72 modules, 270.895 MB sources -> 235.984 MB / 324 C++ files, 2,489.035 MB alloc).
 
 ## 2. Port ABI
 

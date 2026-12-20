@@ -122,6 +122,11 @@ object CpFault {
   /** A2f mid-workgroup checkpoint restore fault (bad/truncated spill header
     * or a spill window that cannot hold the restored state). */
   val CkptRestore = 0x5e
+  /** A5d.2 physical overlap hazard or unsupported overlap configuration:
+    * overlapping same-line writes from the compute and fixed-function
+    * graphics pipelines while a graphics command is parked, or a reserved
+    * A5D2 control value. The faulted queue preserves its head. */
+  val Overlap = 0x5f
 }
 
 /** Dedicated queue-engine class per hardware ring context (A1c).
@@ -331,6 +336,33 @@ class CpEngineStats(c: AuroraConfig) extends Bundle {
   val cmpFaults = UInt(32.W)
 }
 
+/** A5d.2 opt-in physical graphics/compute overlap evidence. `parked` means
+  * a graphics DRAW is running on the graphics engine's fixed-function stages
+  * while the CP is free to schedule a compute-class command on the second
+  * engine; `overlapCycles` counts cycles where that parked fixed-function
+  * work and the compute engine are both active. Reset only by block reset or
+  * `overlapClear`. */
+class CpOverlapStats(c: AuroraConfig) extends Bundle {
+  val enabled = Bool()
+  val parked = Bool()
+  val gfxFixed = Bool()
+  val gfxBusy = Bool()
+  val cmpBusy = Bool()
+  /** The CU's current outstanding launch belongs to the compute engine
+    * (used by the top-level same-line write hazard monitor to distinguish
+    * compute shader writes from graphics VS/FS writes). */
+  val computeLaunch = Bool()
+  val parks = UInt(32.W)
+  val parkedCycles = UInt(32.W)
+  val gfxFixedCycles = UInt(32.W)
+  val overlapCycles = UInt(32.W)
+  val bothBusyCycles = UInt(32.W)
+  val braidRetired = UInt(32.W)
+  val hazards = UInt(32.W)
+  val lastParkCtx = UInt(8.W)
+  val lastParkOpcode = UInt(32.W)
+}
+
 /** Free-running A5b bounded COPY/FILL engine evidence (reset only by block
   * reset; exposed in the disjoint `0x1e00..0x1e73` host window). */
 class CpCopyStats extends Bundle {
@@ -427,6 +459,17 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   val engineStats = Output(new CpEngineStats(c))
   /** A5b bounded COPY/FILL engine evidence (counters/evidence window). */
   val copyStats = Output(new CpCopyStats)
+  /** A5d.2 physical graphics/compute overlap evidence (runtime opt-in). */
+  val overlapStats = Output(new CpOverlapStats(c))
+  /** Runtime A5d.2 opt-in: park a DRAW on the graphics engine's fixed-function
+    * stages so an independent compute command can run on the compute engine. */
+  val overlapEnable = Input(Bool())
+  /** One-cycle hazard pulse from the top-level memory monitor (same-line
+    * writes from both physical pipelines during an overlap window). */
+  val overlapHazard = Input(Bool())
+  val overlapHazardAddr = Input(UInt(c.addrBits.W))
+  /** One-cycle pulse clearing the A5d.2 evidence counters. */
+  val overlapClear = Input(Bool())
   /** Host/MCU shootdown requests for the CP-side translation unit. */
   val vmFlush = Input(Bool())
   val vmFlushAsid = Input(Bool())
@@ -529,16 +572,50 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // declares the same bundle, so `CP.sv` and the blackbox instance cannot
   // drift (docs/20-block-elaboration.md §2.1).
   val io = IO(new CommandProcessorIO(c))
+  /** Graphics pipeline engine: DISPATCH/DRAW in the default serial path and
+    * DRAW (including detached fixed-function stages) in overlap mode. */
   val engine = Module(new DrawEngine(c))
+  /** A5d.2 second physical engine: compute DISPATCH in overlap mode. It is
+    * held aborted/idle whenever `overlapEnable` is clear, so the default
+    * serial execution path and every cycle contract are unchanged. */
+  val engineC = Module(new DrawEngine(c))
 
   // ------------------------------------------------------------ engine wiring
-  io.launch.valid := engine.io.launch.valid
-  io.launch.bits := engine.io.launch.bits
-  engine.io.launch.ready := io.launch.ready
+  // A5d.2 runtime physical-overlap launch arbitration between the graphics
+  // engine (engine) and the compute engine (engineC). Both share the top's
+  // single launch/wgDone port; at most one workgroup launch is outstanding at
+  // a time, but a graphics engine in its fixed-function raster/ROP stages
+  // needs no launch and does not block compute launches. When overlap is
+  // disabled the original direct engine connection is preserved exactly.
+  val launchBusy = RegInit(false.B)
+  val launchOwnerC = RegInit(false.B)
+  val launchDrop = RegInit(false.B)
+  val launchLastC = RegInit(false.B)
+  val launchBoth = engine.io.launch.valid && engineC.io.launch.valid
+  val launchPickC = Mux(launchBoth, !launchLastC, engineC.io.launch.valid)
+  val launchFree = !launchBusy
+  val overlapLaunchValid = launchFree &&
+    (engine.io.launch.valid || engineC.io.launch.valid)
+  io.launch.valid := Mux(io.overlapEnable, overlapLaunchValid,
+    engine.io.launch.valid)
+  io.launch.bits := Mux(io.overlapEnable && launchPickC,
+    engineC.io.launch.bits, engine.io.launch.bits)
+  engine.io.launch.ready := Mux(io.overlapEnable,
+    launchFree && !launchPickC && io.launch.ready, io.launch.ready)
+  engineC.io.launch.ready := io.overlapEnable && launchFree && launchPickC &&
+    io.launch.ready
 
-  engine.io.wgDone.valid := io.wgDone.valid
+  engine.io.wgDone.valid := Mux(io.overlapEnable,
+    io.wgDone.valid && launchBusy && !launchOwnerC && !launchDrop,
+    io.wgDone.valid)
   engine.io.wgDone.bits := io.wgDone.bits
-  io.wgDone.ready := engine.io.wgDone.ready
+  engineC.io.wgDone.valid := io.overlapEnable && io.wgDone.valid &&
+    launchBusy && launchOwnerC && !launchDrop
+  engineC.io.wgDone.bits := io.wgDone.bits
+  io.wgDone.ready := Mux(io.overlapEnable,
+    launchBusy && (Mux(launchOwnerC, engineC.io.wgDone.ready,
+      engine.io.wgDone.ready) || launchDrop),
+    engine.io.wgDone.ready)
 
   io.raster.start := engine.io.raster.start
   io.raster.vertexBase := engine.io.raster.vertexBase
@@ -551,6 +628,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   engine.io.raster.done := io.raster.done
   engine.io.raster.fragCount := io.raster.fragCount
   engine.io.raster.fault := io.raster.fault
+  // engineC only runs DISPATCH and never enters the fixed-function states;
+  // mirror the inputs so no port is floating and ignore its control outputs.
+  engineC.io.raster.busy := io.raster.busy
+  engineC.io.raster.done := io.raster.done
+  engineC.io.raster.fragCount := io.raster.fragCount
+  engineC.io.raster.fault := io.raster.fault
 
   io.rop.start := engine.io.rop.start
   io.rop.fragBase := engine.io.rop.fragBase
@@ -571,10 +654,14 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   engine.io.rop.done := io.rop.done
   engine.io.rop.fault := io.rop.fault
   engine.io.rop.passed := io.rop.passed
+  engineC.io.rop.busy := io.rop.busy
+  engineC.io.rop.done := io.rop.done
+  engineC.io.rop.fault := io.rop.fault
+  engineC.io.rop.passed := io.rop.passed
   io.ropPassed := io.rop.passed
 
   // ------------------------------------------------------------- architecture
-  val states = Enum(31)
+  val states = Enum(32)
   val sIdle = states(0)
   val sFetchHdr = states(1)
   val sWaitHdr = states(2)
@@ -612,6 +699,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val sCopyStart = states(28)
   val sCopyWait = states(29)
   val sListDecode = states(30)
+  // A5d.2 parked graphics command completion/fault finalization.
+  val sParkFinish = states(31)
 
   val state = RegInit(sIdle)
   val stateNextRaw = WireDefault(state)
@@ -692,6 +781,36 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val lastWasCompute = RegInit(true.B)
   val lastCmdValid = RegInit(false.B)
   val lastCmdWasCompute = RegInit(false.B)
+
+  // A5d.2 physical graphics/compute overlap state. A graphics DRAW whose
+  // graphics engine has reached the fixed-function raster/ROP stages is
+  // parked here while the CP executes compute-class commands on engineC.
+  // The parked command's ring head/fence are not retired until the graphics
+  // engine completes and `sParkFinish` restores its metadata.
+  val parkActive = RegInit(false.B)
+  val parkReady = RegInit(false.B)
+  val parkCtx = RegInit(0.U(ctxBits.W))
+  val parkOpcode = RegInit(0.U(32.W))
+  val parkFlags = RegInit(0.U(16.W))
+  val parkSize = RegInit(0.U(16.W))
+  val parkPayload = RegInit(0.U(64.W))
+  val parkPktLen = RegInit(0.U(32.W))
+  val parkFault = RegInit(false.B)
+  val parkFaultCode = RegInit(0.U(8.W))
+  val parkFaultPc = RegInit(0.U(32.W))
+  val parkFaultLane = RegInit(0.U(6.W))
+  val parkFaultWarp = RegInit(0.U(4.W))
+  val parkFaultAddr = RegInit(0.U(64.W))
+  val parkFaultAccess = RegInit(0.U(2.W))
+  val ovParks = RegInit(0.U(32.W))
+  val ovParkCycles = RegInit(0.U(32.W))
+  val ovGfxFixedCycles = RegInit(0.U(32.W))
+  val ovOverlapCycles = RegInit(0.U(32.W))
+  val ovBothBusyCycles = RegInit(0.U(32.W))
+  val ovBraidRetired = RegInit(0.U(32.W))
+  val ovHazards = RegInit(0.U(32.W))
+  val ovLastParkCtx = RegInit(0.U(8.W))
+  val ovLastParkOpcode = RegInit(0.U(32.W))
 
   // G7.7 per-context mid-grid save area. Only a Dispatch is paused between
   // workgroups; the saved record is the already-validated descriptor plus the
@@ -971,6 +1090,32 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val chunkIdx = RegInit(0.U(8.W))
   val reqReg = Reg(new DrawRequest(c))
 
+  // A5d.2 engine selection: in overlap mode DISPATCH uses the independent
+  // compute engine and DRAW uses the graphics engine; with overlap disabled
+  // (reset default) every command uses the original graphics engine as before.
+  val useCmpEng = io.overlapEnable && curOpcode === CpOpcode.DISPATCH.U
+  val engReqReady = Mux(useCmpEng, engineC.io.req.ready, engine.io.req.ready)
+  val engReqResume =
+    Mux(useCmpEng, engineC.io.req.bits.resume, engine.io.req.bits.resume)
+  val engDone = Mux(useCmpEng, engineC.io.done, engine.io.done)
+  val engFault = Mux(useCmpEng, engineC.io.fault, engine.io.fault)
+  val engFaultCode = Mux(useCmpEng, engineC.io.faultCode, engine.io.faultCode)
+  val engFaultPc = Mux(useCmpEng, engineC.io.faultPc, engine.io.faultPc)
+  val engFaultLane = Mux(useCmpEng, engineC.io.faultLane, engine.io.faultLane)
+  val engFaultWarp = Mux(useCmpEng, engineC.io.faultWarp, engine.io.faultWarp)
+  val engFaultAddr = Mux(useCmpEng, engineC.io.faultAddr, engine.io.faultAddr)
+  val engFaultAccess =
+    Mux(useCmpEng, engineC.io.faultAccess, engine.io.faultAccess)
+  val engBusy = Mux(useCmpEng, engineC.io.busy, engine.io.busy)
+  val engBoundary = Mux(useCmpEng, engineC.io.boundary, engine.io.boundary)
+  val engCursorIdx = Mux(useCmpEng, engineC.io.cursor.idx, engine.io.cursor.idx)
+  val engCursorPhase =
+    Mux(useCmpEng, engineC.io.cursor.phase, engine.io.cursor.phase)
+  val engCursorLaunchCount = Mux(useCmpEng,
+    engineC.io.cursor.launchCount, engine.io.cursor.launchCount)
+  val engCursorFragCount = Mux(useCmpEng,
+    engineC.io.cursor.fragCount, engine.io.cursor.fragCount)
+
   val watchdog = RegInit(0.U(32.W))
 
   val faultNow = WireDefault(false.B)
@@ -987,6 +1132,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val faultFromPkt = WireDefault(false.B)
   // A5b COPY/FILL fault evidence (descriptor/argument/overlap/CP-VM).
   val faultFromCopy = WireDefault(false.B)
+  // A5d.2 parked graphics engine fault evidence.
+  val faultFromPark = WireDefault(false.B)
+  // A5d.2 overlap hazard pulse from the top-level memory monitor.
+  val overlapHazardNow = WireDefault(false.B)
+  overlapHazardNow := io.overlapEnable && io.overlapHazard
   val copyFaultAddr = WireDefault(0.U(64.W))
   val copyFaultAccess = WireDefault(0.U(2.W))
   val copyFaultDetail = WireDefault(0.U(8.W))
@@ -1085,6 +1235,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val runnable = VecInit((0 until nCtx).map { i =>
     io.rings(i).enable && !faultReg(i) && !io.rings(i).preempt &&
       !io.rings(i).reset && !waitOtherActive(i) &&
+      !(parkActive && parkCtx === i.U) &&
+      !(parkActive && io.rings(i).engine =/= CpEngine.Compute.U) &&
       (heads(i) =/= io.rings(i).tail || svValid(i))
   })
   // Two logical engine schedulers: graphics class includes shared/legacy (0)
@@ -1142,7 +1294,19 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // ------------------------------------------------------------------- FSM
   switch(state) {
     is(sIdle) {
-      when(anyRunnable) {
+      when(parkActive && parkReady) {
+        // A5d.2: finalize the parked graphics command before scheduling new
+        // work. The graphics engine already returned done/fault (latched in
+        // park* regs); restore the command metadata so the normal fence /
+        // retire / fault path retires the correct context and head.
+        curCtx := parkCtx
+        curOpcode := parkOpcode
+        curFlags := parkFlags
+        curSize := parkSize
+        curPayload := parkPayload
+        pktLenReg(parkCtx) := parkPktLen
+        stateNextRaw := sParkFinish
+      }.elsewhen(anyRunnable) {
         val r = io.rings(schedSel)
         val h = heads(schedSel)
         val resuming = svValid(schedSel)
@@ -1222,6 +1386,22 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         }
         lastCmdWasCompute := chooseCompute
         lastCmdValid := true.B
+      }
+    }
+
+    is(sParkFinish) {
+      // A5d.2: finish the parked graphics command once its engine completed.
+      // A DRAW uses the normal sFence retirement path (always fences); a
+      // parked graphics fault latches only the parked context and keeps head.
+      parkActive := false.B
+      parkReady := false.B
+      when(parkFault) {
+        faultFromPark := true.B
+        fail(parkFaultCode)
+      }.elsewhen(curOpcode === CpOpcode.DRAW.U) {
+        stateNextRaw := sFence
+      }.otherwise {
+        stateNextRaw := sRetire
       }
     }
 
@@ -1965,10 +2145,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
 
     is(sExecReq) {
-      when(engine.io.req.ready) {
+      when(engReqReady) {
         // A resumed command leaves the saved cursor behind only once the
         // engine has accepted it. The head still names the DISPATCH command.
-        when(engine.io.req.bits.resume) {
+        when(engReqResume) {
           svValid(curCtx) := false.B
           svMid(curCtx) := false.B
           prePaused(curCtx) := false.B
@@ -1979,12 +2159,43 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
 
     is(sExecWait) {
-      when(engine.io.done) {
+      when(io.overlapEnable && !useCmpEng &&
+           curOpcode === CpOpcode.DRAW.U && engine.io.fixed &&
+           engine.io.busy && !parkActive &&
+           !io.rings(curCtx).preempt && !io.rings(curCtx).reset &&
+           !overlapHazardNow) {
+        // A5d.2: the graphics engine has left the CU launch phases and is
+        // running raster/early-Z/ROP on its own. Park this DRAW context, let
+        // the CP return to idle and schedule an independent compute-class
+        // context on the second engine. The graphics head/fence stay intact
+        // until sParkFinish retires the command after completion.
+        parkActive := true.B
+        parkReady := false.B
+        parkCtx := curCtx
+        parkOpcode := curOpcode
+        parkFlags := curFlags
+        parkSize := curSize
+        parkPayload := curPayload
+        parkPktLen := pktLenReg(curCtx)
+        parkFault := false.B
+        parkFaultCode := 0.U
+        parkFaultPc := 0.U
+        parkFaultLane := 0.U
+        parkFaultWarp := 0.U
+        parkFaultAddr := 0.U
+        parkFaultAccess := 0.U
+        ovParks := ovParks + 1.U
+        ovLastParkCtx := curCtx.pad(8)
+        ovLastParkOpcode := curOpcode
         ckptReqReg := false.B
         ckptReqActive := false.B
-        when(engine.io.fault) {
+        stateNextRaw := sIdle
+      }.elsewhen(engDone) {
+        ckptReqReg := false.B
+        ckptReqActive := false.B
+        when(engFault) {
           faultFromEngine := true.B
-          fail(engine.io.faultCode)
+          fail(engFaultCode)
         }.elsewhen(curOpcode === CpOpcode.DRAW.U) {
           stateNextRaw := sFence
         }.otherwise {
@@ -2019,11 +2230,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         when(io.ckptAccept) {
           svValid(curCtx) := true.B
           svReq(curCtx) := reqReg
-          svIdx(curCtx) := Mux(engine.io.cursor.idx =/= 0.U,
-            engine.io.cursor.idx - 1.U, 0.U)
-          svPhase(curCtx) := engine.io.cursor.phase
-          svLaunchCount(curCtx) := engine.io.cursor.launchCount
-          svFrag(curCtx) := engine.io.cursor.fragCount
+          svIdx(curCtx) := Mux(engCursorIdx =/= 0.U,
+            engCursorIdx - 1.U, 0.U)
+          svPhase(curCtx) := engCursorPhase
+          svLaunchCount(curCtx) := engCursorLaunchCount
+          svFrag(curCtx) := engCursorFragCount
           svOpcode(curCtx) := curOpcode
           svMid(curCtx) := true.B
           prePaused(curCtx) := true.B
@@ -2038,7 +2249,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         }.otherwise {
           ckptRejected(curCtx) := true.B
         }
-      }.elsewhen(engine.io.boundary && io.rings(curCtx).preempt &&
+      }.elsewhen(engBoundary && io.rings(curCtx).preempt &&
                  curOpcode === CpOpcode.DISPATCH.U) {
         // G7.7: the current workgroup has retired and at least one more is
         // pending. Save the decoded descriptor and the next-WG cursor, then
@@ -2050,10 +2261,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         ckptReqActive := false.B
         svValid(curCtx) := true.B
         svReq(curCtx) := reqReg
-        svIdx(curCtx) := engine.io.cursor.idx
-        svPhase(curCtx) := engine.io.cursor.phase
-        svLaunchCount(curCtx) := engine.io.cursor.launchCount
-        svFrag(curCtx) := engine.io.cursor.fragCount
+        svIdx(curCtx) := engCursorIdx
+        svPhase(curCtx) := engCursorPhase
+        svLaunchCount(curCtx) := engCursorLaunchCount
+        svFrag(curCtx) := engCursorFragCount
         svOpcode(curCtx) := curOpcode
         svMid(curCtx) := false.B
         prePaused(curCtx) := true.B
@@ -2067,9 +2278,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         stateNextRaw := sIdle
       }.elsewhen(io.rings(curCtx).preempt && curOpcode === CpOpcode.DISPATCH.U &&
                  io.rings(curCtx).ckptEnable && !ckptReqActive &&
-                 !ckptRejected(curCtx) && !engine.io.boundary &&
-                 !engine.io.done && engine.io.busy &&
-                 engine.io.cursor.idx =/= 0.U) {
+                 !ckptRejected(curCtx) && !engBoundary &&
+                 !engDone && engBusy &&
+                 engCursorIdx =/= 0.U) {
         // A2f opt-in profile: ask the active CU to quiesce at a safe
         // instruction boundary and spill the in-flight workgroup. The CU
         // answers with ckptDone/ckptAccept; nothing is aborted until accept.
@@ -2398,6 +2609,37 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // A context reset of the active command aborts at a boundary without
   // advancing the head. A reset of another context is state-only.
   when(state =/= sIdle && io.rings(curCtx).reset) { stateNext := sIdle }
+  // A5d.2 overlap hazard aborts the overlapping command streams and returns
+  // the CP to idle; both offending contexts receive fault 0x5f below.
+  when(overlapHazardNow) { stateNext := sIdle }
+
+  // A5d.2 parked graphics completion latch and overlap cycle evidence. The
+  // graphics engine keeps running autonomously through raster/early-Z/ROP;
+  // once it pulses done/fault its result is latched for sParkFinish.
+  when(parkActive && !parkReady && engine.io.done) {
+    parkReady := true.B
+    parkFault := engine.io.fault
+    parkFaultCode := engine.io.faultCode
+    parkFaultPc := engine.io.faultPc
+    parkFaultLane := engine.io.faultLane
+    parkFaultWarp := engine.io.faultWarp
+    parkFaultAddr := engine.io.faultAddr
+    parkFaultAccess := engine.io.faultAccess
+  }
+  when(parkActive) {
+    ovParkCycles := ovParkCycles + 1.U
+    when(engine.io.fixed) {
+      ovGfxFixedCycles := ovGfxFixedCycles + 1.U
+      when(engineC.io.busy) { ovOverlapCycles := ovOverlapCycles + 1.U }
+    }
+    when(engine.io.busy && engineC.io.busy) {
+      ovBothBusyCycles := ovBothBusyCycles + 1.U
+    }
+  }
+  when(state === sRetire && curIsCompute && parkActive) {
+    ovBraidRetired := ovBraidRetired + 1.U
+  }
+  when(overlapHazardNow) { ovHazards := ovHazards + 1.U }
 
   state := stateNext
   when(state === sIdle || stateNext =/= state) {
@@ -2452,19 +2694,21 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     Mux(copyEng.io.faultIsDst, copyReqReg.dst.pad(64),
       copyReqReg.src.pad(64)), 0.U(64.W))
   val faultAddrValue = WireDefault(0.U(64.W))
-  faultAddrValue := Mux(faultFromEngine, engine.io.faultAddr,
-    Mux(faultFromVm, vmVaddr64,
-      Mux(faultFromCondAddr, curPayload,
-        Mux(faultFromPkt, headerVA64,
-          Mux(faultFromCopy, copyFaultAddr, copyFallbackAddr)))))
+  faultAddrValue := Mux(faultFromPark, parkFaultAddr,
+    Mux(faultFromEngine, engFaultAddr,
+      Mux(faultFromVm, vmVaddr64,
+        Mux(faultFromCondAddr, curPayload,
+          Mux(faultFromPkt, headerVA64,
+            Mux(faultFromCopy, copyFaultAddr, copyFallbackAddr))))))
   val faultAccessValue = WireDefault(0.U(2.W))
-  faultAccessValue := Mux(faultFromEngine, engine.io.faultAccess,
-    Mux(faultFromVm,
-      Mux(xPurpose === 2.U || xPurpose === 4.U, 2.U, 1.U),
-      Mux(faultFromCondAddr, 1.U,
-        Mux(faultFromCopy, copyFaultAccess,
-          Mux(state === sCopyWait,
-            Mux(copyEng.io.faultIsDst, 2.U, 1.U), 0.U)))))
+  faultAccessValue := Mux(faultFromPark, parkFaultAccess,
+    Mux(faultFromEngine, engFaultAccess,
+      Mux(faultFromVm,
+        Mux(xPurpose === 2.U || xPurpose === 4.U, 2.U, 1.U),
+        Mux(faultFromCondAddr, 1.U,
+          Mux(faultFromCopy, copyFaultAccess,
+            Mux(state === sCopyWait,
+              Mux(copyEng.io.faultIsDst, 2.U, 1.U), 0.U))))))
   val faultMmuCodeValue = WireDefault(0.U(8.W))
   faultMmuCodeValue := Mux(faultFromVm, faultVmCode,
     Mux(faultFromCopy, copyFaultDetail, 0.U))
@@ -2517,9 +2761,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     ckptReqActive := false.B
     evValidReg(faultCtx) := true.B
     evCtxIdReg(faultCtx) := faultCtx
-    evPcReg(faultCtx) := Mux(faultFromEngine, engine.io.faultPc, 0.U)
-    evLaneReg(faultCtx) := Mux(faultFromEngine, engine.io.faultLane, 0.U)
-    evWarpReg(faultCtx) := Mux(faultFromEngine, engine.io.faultWarp, 0.U)
+    evPcReg(faultCtx) := Mux(faultFromPark, parkFaultPc,
+      Mux(faultFromEngine, engFaultPc, 0.U))
+    evLaneReg(faultCtx) := Mux(faultFromPark, parkFaultLane,
+      Mux(faultFromEngine, engFaultLane, 0.U))
+    evWarpReg(faultCtx) := Mux(faultFromPark, parkFaultWarp,
+      Mux(faultFromEngine, engFaultWarp, 0.U))
     evAddrReg(faultCtx) := faultAddrValue
     evAccessReg(faultCtx) := faultAccessValue
     evOpcodeReg(faultCtx) := Mux(faultFromPkt, pktOpcodeNow, curOpcode)
@@ -2596,6 +2843,61 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       }
     }
   }
+  // A5d.2 overlap hazard: a same-line write collision between the parked
+  // fixed-function graphics pipeline and the active compute pipeline is
+  // unsupported, so fault both offending queue contexts loudly with 0x5f,
+  // preserve both ring heads, abort both physical engines and drop the park.
+  when(overlapHazardNow) {
+    val hzAddr64 = io.overlapHazardAddr.pad(64)
+    when(parkActive) {
+      faultReg(parkCtx) := true.B
+      faultCodeReg(parkCtx) := CpFault.Overlap.U(8.W)
+      irqStatusReg(parkCtx) := irqStatusReg(parkCtx) | CpIrq.Fault.U(4.W)
+      svValid(parkCtx) := false.B
+      svMid(parkCtx) := false.B
+      prePaused(parkCtx) := false.B
+      preMidWg(parkCtx) := false.B
+      evValidReg(parkCtx) := true.B
+      evCtxIdReg(parkCtx) := parkCtx
+      evPcReg(parkCtx) := 0.U
+      evLaneReg(parkCtx) := 0.U
+      evWarpReg(parkCtx) := 0.U
+      evAddrReg(parkCtx) := hzAddr64
+      evAccessReg(parkCtx) := 2.U
+      evOpcodeReg(parkCtx) := parkOpcode
+      evMmuCodeReg(parkCtx) := 0.U
+      evPktHeaderReg(parkCtx) := 0.U
+      evPktOffReg(parkCtx) := 0.U
+      when(io.rings(parkCtx).engine === CpEngine.Compute.U) {
+        cmpFaultCnt := cmpFaultCnt + 1.U
+      }.otherwise { gfxFaultCnt := gfxFaultCnt + 1.U }
+    }
+    when(state =/= sIdle && !(parkActive && curCtx === parkCtx)) {
+      faultReg(curCtx) := true.B
+      faultCodeReg(curCtx) := CpFault.Overlap.U(8.W)
+      irqStatusReg(curCtx) := irqStatusReg(curCtx) | CpIrq.Fault.U(4.W)
+      svValid(curCtx) := false.B
+      svMid(curCtx) := false.B
+      prePaused(curCtx) := false.B
+      preMidWg(curCtx) := false.B
+      evValidReg(curCtx) := true.B
+      evCtxIdReg(curCtx) := curCtx
+      evPcReg(curCtx) := 0.U
+      evLaneReg(curCtx) := 0.U
+      evWarpReg(curCtx) := 0.U
+      evAddrReg(curCtx) := hzAddr64
+      evAccessReg(curCtx) := 2.U
+      evOpcodeReg(curCtx) := curOpcode
+      evMmuCodeReg(curCtx) := 0.U
+      evPktHeaderReg(curCtx) := 0.U
+      evPktOffReg(curCtx) := 0.U
+      when(io.rings(curCtx).engine === CpEngine.Compute.U) {
+        cmpFaultCnt := cmpFaultCnt + 1.U
+      }.otherwise { gfxFaultCnt := gfxFaultCnt + 1.U }
+    }
+    parkActive := false.B
+    parkReady := false.B
+  }
   // Latch the hang evidence at trip time. `heads` does not advance until
   // retirement, so it is the head of the hung command; `curOpcode` is the
   // header decoded for it (0 if the header never arrived).
@@ -2661,6 +2963,13 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       waitOtherActive(i) := false.B
       waitOtherSeq(i) := 0.U
       waitOtherCycles(i) := 0.U
+    }
+    // A5d.2: resetting the parked graphics context abandons the park and
+    // aborts its autonomous graphics engine; no other context is affected.
+    when(parkActive && parkCtx === i.U && io.rings(i).reset) {
+      parkActive := false.B
+      parkReady := false.B
+      parkFault := false.B
     }
   }
   when(io.rings(curCtx).reset) {
@@ -2739,8 +3048,36 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     copyListLastIndex, copyListLastState)
   io.copyStats.listLastBytes := copyListLastBytes
 
+  // A5d.2 physical-overlap evidence and optional counter clear.
+  when(io.overlapClear) {
+    ovParks := 0.U
+    ovParkCycles := 0.U
+    ovGfxFixedCycles := 0.U
+    ovOverlapCycles := 0.U
+    ovBothBusyCycles := 0.U
+    ovBraidRetired := 0.U
+    ovHazards := 0.U
+    ovLastParkCtx := 0.U
+    ovLastParkOpcode := 0.U
+  }
+  io.overlapStats.enabled := io.overlapEnable
+  io.overlapStats.parked := parkActive
+  io.overlapStats.gfxFixed := engine.io.fixed
+  io.overlapStats.gfxBusy := engine.io.busy
+  io.overlapStats.cmpBusy := engineC.io.busy
+  io.overlapStats.computeLaunch := launchBusy && launchOwnerC
+  io.overlapStats.parks := ovParks
+  io.overlapStats.parkedCycles := ovParkCycles
+  io.overlapStats.gfxFixedCycles := ovGfxFixedCycles
+  io.overlapStats.overlapCycles := ovOverlapCycles
+  io.overlapStats.bothBusyCycles := ovBothBusyCycles
+  io.overlapStats.braidRetired := ovBraidRetired
+  io.overlapStats.hazards := ovHazards
+  io.overlapStats.lastParkCtx := ovLastParkCtx
+  io.overlapStats.lastParkOpcode := ovLastParkOpcode
+
   // ------------------------------------------------------------------ outputs
-  io.busy := state =/= sIdle
+  io.busy := state =/= sIdle || parkActive
   io.activeCtx := curCtx
   // The CU MMU follows the context that owns the in-flight command (or the
   // last context served while the CP is idle). This is stable before the
@@ -2755,7 +3092,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     io.ringStatus(i).head := heads(i)
     io.ringStatus(i).fenceAck := fenceAckReg(i)
     io.ringStatus(i).irqStatus := irqStatusReg(i)
-    io.ringStatus(i).busy := state =/= sIdle && curCtx === i.U
+    io.ringStatus(i).busy :=
+      (state =/= sIdle && curCtx === i.U) || (parkActive && parkCtx === i.U)
     io.ringStatus(i).fault := faultReg(i)
     io.ringStatus(i).faultCode := faultCodeReg(i)
     io.ringStatus(i).hang := hangReg(i)
@@ -2767,7 +3105,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     io.ringStatus(i).condInverted := condInverted(i)
     io.ringStatus(i).condPredicate := condPredicate(i)
     io.ringStatus(i).pending := heads(i) =/= io.rings(i).tail
-    io.ringStatus(i).active := state =/= sIdle && curCtx === i.U
+    io.ringStatus(i).active :=
+      (state =/= sIdle && curCtx === i.U) || (parkActive && parkCtx === i.U)
     io.irq(i) := (irqStatusReg(i) & io.rings(i).irqMask).orR
     io.scratch(i) := scratchReg(i)
     io.faultEvidence(i).valid := evValidReg(i)
@@ -2788,7 +3127,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     // request/decode states the engine may still hold the previous command's
     // cursor (including across contexts), so do not expose it as progress.
     val live = state === sExecWait && curCtx === i.U
-    io.preemptProgress(i) := Mux(live, engine.io.cursor.idx,
+    io.preemptProgress(i) := Mux(live, engCursorIdx,
       Mux(svValid(i), svIdx(i), 0.U))
     io.preemptSavedWg(i) := svIdx(i)
     io.preemptStatus(i) := Cat(0.U(3.W), preMidWg(i), preUnsupported(i),
@@ -2807,12 +3146,53 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   }
 
   // ------------------------------------------------------------------ engine
-  engine.io.req.valid := state === sExecReq
+  engine.io.req.valid := state === sExecReq && !useCmpEng
   engine.io.req.bits := reqReg
+  engineC.io.req.valid := state === sExecReq && useCmpEng
+  engineC.io.req.bits := reqReg
   // Abort only the context that faulted (or was reset), never a healthy
   // context that happens to share the device. Registered state avoids the
   // combinational loop through the engine's ready/done handshake. A G7.7
   // mid-grid pause uses the same one-cycle abort after latching the cursor.
-  engine.io.abort := faultReg(curCtx) ||
-    (state =/= sIdle && io.rings(curCtx).reset) || preemptAbort
+  // In A5d.2 overlap mode the two physical engines are aborted independently:
+  // resetting/aborting the compute context never aborts the parked graphics
+  // pipeline and vice versa, while a hazard aborts both.
+  val abortCur = faultReg(curCtx) ||
+    (state =/= sIdle && io.rings(curCtx).reset) || preemptAbort ||
+    overlapHazardNow
+  engine.io.abort := Mux(io.overlapEnable,
+    (state =/= sIdle && !useCmpEng && abortCur) || overlapHazardNow ||
+      (parkActive && (io.rings(parkCtx).reset || overlapHazardNow)),
+    abortCur)
+  engineC.io.abort := !io.overlapEnable ||
+    (state =/= sIdle && useCmpEng && abortCur) || overlapHazardNow
+
+  // A5d.2 launch-tracking and default-mode compatibility: when overlap is
+  // clear both engines are structurally bypassed/idle and the original launch
+  // handshake above is used directly.
+  when(io.overlapEnable) {
+    when(!launchBusy && io.launch.valid && io.launch.ready) {
+      launchBusy := true.B
+      launchOwnerC := launchPickC
+      launchLastC := launchPickC
+      // If the owner is aborted on the same edge the launch fires (fault,
+      // reset or hazard), consume the eventual completion without routing it
+      // to the now-idle engine; otherwise the one-outstanding launch tracker
+      // would stall the surviving physical pipeline.
+      launchDrop := Mux(launchPickC, engineC.io.abort, engine.io.abort)
+    }
+    when(launchBusy) {
+      val ownerAbort = Mux(launchOwnerC, engineC.io.abort, engine.io.abort)
+      when(ownerAbort) { launchDrop := true.B }
+      when(io.wgDone.valid && io.wgDone.ready) {
+        launchBusy := false.B
+        launchDrop := false.B
+      }
+    }
+  }.otherwise {
+    launchBusy := false.B
+    launchDrop := false.B
+    launchOwnerC := false.B
+    launchLastC := false.B
+  }
 }

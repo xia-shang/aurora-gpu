@@ -1435,6 +1435,48 @@ object HostRegs {
   val DMA_OVERLAP_COMPUTE_CYCLES = 0x22c8 // RO busy cycles with compute active
   val DMA_OVERLAP_GRAPHICS_CYCLES = 0x22cc // RO busy cycles with graphics active
   val DMA_END = 0x22d0
+
+  // A5d.2 opt-in physical graphics/compute pipeline overlap and multi-queue
+  // async evidence window (0x2360..0x23bf).  Runtime bit A5D2_CTL.bit0 parks a
+  // graphics DRAW on its autonomous fixed-function raster/early-Z/ROP stages
+  // and lets independent compute-class queue contexts run on a second
+  // physical command engine with independent heads/fences/IRQs.  Reserved
+  // control bits and writes while the CP is busy are rejected loudly; a
+  // same-line write hazard between the two pipelines faults both contexts
+  // with CP fault 0x5f.  Reset default is disabled and every legacy path and
+  // cycle contract is unchanged.  See docs/cp-abi.md section 9.15.
+  val A5D2_BASE = 0x2360
+  val A5D2_CAP = 0x2360             // RO [7:0] version 1, [15:8] physical
+                                    //    pipelines 2, [23:16] queue contexts 2,
+                                    //    [31:24] hazard guard 1
+  val A5D2_CTL = 0x2364             // RW bit0 enable overlap; bit1 W1P clear
+                                    //    counters/evidence/hazard latch;
+                                    //    bits 31:2 reserved (reject 0x5f)
+  val A5D2_STATUS = 0x2368          // RO [0] enabled, [1] parked graphics
+                                    //    DRAW, [2] graphics fixed-function
+                                    //    active, [3] graphics engine busy,
+                                    //    [4] compute engine busy, [5] hazard
+                                    //    latched, [6] overlap cycles observed,
+                                    //    [7] config reject latched
+  val A5D2_REJECTS = 0x236c         // RO rejected config/control writes
+  val A5D2_FAULT = 0x2370           // RO [7:0] last overlap fault/reject code
+  val A5D2_LAST_REJECT = 0x2374     // RO [3:0] reject detail: 1 reserved CTL
+                                    //    bits, 2 write while busy, 3 write to
+                                    //    read-only/reserved A5D2 register
+  val A5D2_PARKS = 0x2378           // RO graphics commands parked
+  val A5D2_PARKED_CYCLES = 0x237c   // RO cycles a graphics command was parked
+  val A5D2_GFX_FIXED_CYCLES = 0x2380 // RO parked cycles in fixed-function stage
+  val A5D2_OVERLAP_CYCLES = 0x2384  // RO parked fixed-function cycles with
+                                    //    the compute engine busy
+  val A5D2_BOTH_BUSY_CYCLES = 0x2388 // RO cycles both physical engines busy
+  val A5D2_BRAID_RETIRED = 0x238c   // RO compute commands retired while a
+                                    //    graphics command was parked
+  val A5D2_HAZARD_COUNT = 0x2390    // RO overlapping same-line write hazards
+  val A5D2_HAZARD_LINE_LO = 0x2394  // RO faulting line address [31:0]
+  val A5D2_HAZARD_LINE_HI = 0x2398  // RO faulting line address [63:32]
+  val A5D2_LAST_PARK_CTX = 0x239c   // RO last parked graphics context
+  val A5D2_LAST_PARK_OPCODE = 0x23a0 // RO last parked opcode (DRAW=2)
+  val A5D2_END = 0x23c0
   val A2F_VERSION_VALUE = 0x00010000L
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The

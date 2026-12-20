@@ -171,6 +171,11 @@ class DrawEngine(c: AuroraConfig) extends Module {
     val faultAddr = Output(UInt(64.W))
     val faultAccess = Output(UInt(2.W))
     val fragCount = Output(UInt(32.W))
+    /** A5d.2: the engine is executing the fixed-function graphics stages
+      * (rasterizer, early-Z or ROP) and no longer owns the CU launch stream.
+      * The command processor can let an independent compute engine make
+      * progress while this DrawEngine completes the DRAW on its own. */
+    val fixed = Output(Bool())
 
     /** G7.7: a workgroup completed and at least one more is pending. The CP
       * may stop the grid at this boundary; `cursor` is the next WG index plus
@@ -220,6 +225,9 @@ class DrawEngine(c: AuroraConfig) extends Module {
   io.faultAddr := faultAddrReg
   io.faultAccess := faultAccessReg
   io.fragCount := fragCountReg
+  io.fixed := state === sRasterStart || state === sRasterWait ||
+    state === sEarlyZStart || state === sEarlyZWait ||
+    state === sRopStart || state === sRopWait
 
   // G7.7 boundary/cursor: visible every cycle, but `boundary` only pulses on
   // the completion of a non-final WG. The CP samples it in its launch-wait

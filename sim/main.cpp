@@ -503,6 +503,27 @@ static constexpr uint16_t REG_DMA_ACTIVE_CYCLES = 0x22c4;
 static constexpr uint16_t REG_DMA_OVERLAP_COMPUTE_CYCLES = 0x22c8;
 static constexpr uint16_t REG_DMA_OVERLAP_GRAPHICS_CYCLES = 0x22cc;
 static constexpr uint16_t REG_DMA_END = 0x22d0;
+// A5d.2 opt-in physical graphics/compute overlap window (0x2360..0x23bf).
+// Keep in sync with HostRegs.A5D2_* in Host.scala.
+static constexpr uint16_t REG_A5D2_BASE = 0x2360;
+static constexpr uint16_t REG_A5D2_CAP = 0x2360;
+static constexpr uint16_t REG_A5D2_CTL = 0x2364;
+static constexpr uint16_t REG_A5D2_STATUS = 0x2368;
+static constexpr uint16_t REG_A5D2_REJECTS = 0x236c;
+static constexpr uint16_t REG_A5D2_FAULT = 0x2370;
+static constexpr uint16_t REG_A5D2_LAST_REJECT = 0x2374;
+static constexpr uint16_t REG_A5D2_PARKS = 0x2378;
+static constexpr uint16_t REG_A5D2_PARKED_CYCLES = 0x237c;
+static constexpr uint16_t REG_A5D2_GFX_FIXED_CYCLES = 0x2380;
+static constexpr uint16_t REG_A5D2_OVERLAP_CYCLES = 0x2384;
+static constexpr uint16_t REG_A5D2_BOTH_BUSY_CYCLES = 0x2388;
+static constexpr uint16_t REG_A5D2_BRAID_RETIRED = 0x238c;
+static constexpr uint16_t REG_A5D2_HAZARD_COUNT = 0x2390;
+static constexpr uint16_t REG_A5D2_HAZARD_LINE_LO = 0x2394;
+static constexpr uint16_t REG_A5D2_HAZARD_LINE_HI = 0x2398;
+static constexpr uint16_t REG_A5D2_LAST_PARK_CTX = 0x239c;
+static constexpr uint16_t REG_A5D2_LAST_PARK_OPCODE = 0x23a0;
+static constexpr uint16_t REG_A5D2_END = 0x23c0;
 // A2c firmware packet-job spec offsets (sw/gpu-fw/gpu_mcu.h).
 static constexpr uint32_t MCU_PKT_JOB_KIND = 0;
 static constexpr uint32_t MCU_PKT_JOB_QID = 1;

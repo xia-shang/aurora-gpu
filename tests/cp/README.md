@@ -96,6 +96,17 @@ output), and a rejected checkpoint falls back to the default WG-boundary pause
 without corrupting output; held-WG watchdog and DRAW command-boundary
 negatives remain covered.
 
+`tests/cp/run_overlap.sh` builds and runs `tests/cp/cp_overlap_tb.cpp`, the
+A5d.2 CP-level physical graphics/compute overlap bench. With `overlapEnable`
+set it parks a DRAW on the graphics engine's controlled fixed-function stage
+while independent compute-class commands retire on the second physical
+engine (checking independent heads/fences, overlap/both-busy/braid counters
+and relative completion order), injects a hazard pulse to verify both contexts
+fault with `0x5f` while preserving their heads and evidence, resets the parked
+graphics context while compute continues unaffected, and injects a parked
+rasterizer fault that latches `0x45` only on the parked context. With overlap
+disabled the original serial launch/raster/ROP path is exercised unchanged.
+
 `tests/cp/run_copy.sh` builds and runs `tests/cp/cp_copy_tb.cpp` (A5b/A5c
 bounded COPY/FILL engine and CP integration). It covers physical legacy
 COPY/FILL word/byte patterns, zero-length no-op, line-crossing boundaries,
