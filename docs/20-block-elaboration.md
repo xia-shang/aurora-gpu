@@ -191,20 +191,21 @@ Result on the measured revision:
 | Block | Ports | Top instances | Extra ports kept by the standalone block | Monolithic table |
 |---|---|---|---|---|
 | `L2` | 266 | 1 | — | match |
-| `GpuMcu` | 221 | 1 | — | match |
-| `CP` (`CommandProcessor`) | 395 | 1 | — | match |
+| `GpuMcu` | 233 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 416 | 1 | — | match |
 | `ROP` | 108 | 1 | — | match |
-| `CU` (`ComputeUnit`, fast) | 180 | 1 | — | match |
+| `CU` (`ComputeUnit`, fast) | 222 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`, pre-G3.5d) | 169 | 2 | — | pass |
 
 The `ROP` count includes the two G6.5h `RopConfig` inputs
 (`alphaToCoverage`/`alphaToOne`) and the A4a/A1e `memFault` translation-fault
 input. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
 block's `AuroraMemPort` request/response and the new `SECTOR_*` read-only stats
-outputs: the fresh default-block check on this revision reports
-`[abi] L2: 266 / GpuMcu: 221 / CP: 395 / ROP: 108 / CU: 180 ports, all OK`
-(previous pre-G3.5d table was `L2 251 / GpuMcu 215 / CP 384 / ROP 105 / CU
-173`). The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
+outputs: the fresh default-block check on the combined batch-5 revision
+reports `[abi] L2: 266 / GpuMcu: 233 / CP: 416 / ROP: 108 / CU: 222 ports,
+all OK` (the G3.5d table before the later A2g/A2f/vary4 merges was `L2 266 /
+GpuMcu 221 / CP 395 / ROP 108 / CU 180`; previous pre-G3.5d table was `L2 251
+/ GpuMcu 215 / CP 384 / ROP 105 / CU 173`). The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
 `AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`). The standalone blocks keep ports that
 firtool drops from the monolithic instance (unused or optimised away in
 context); the top connects all of them,

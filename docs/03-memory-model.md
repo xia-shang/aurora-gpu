@@ -1137,8 +1137,10 @@ compaction).
   non-MIN/MAX 64-bit atomics and malformed registers/types fault code 1; the
   compiler, emulator, `RefBackend` and `SimBackend` enforce the same contract.
   This does **not** provide weak/scoped ordering beyond the device-scope
-  serialised model and does not add 16-byte atomicity; full-width
-  `shaderInt64` remains unadvertised.
+  serialised model and does not add 16-byte atomicity; `shaderInt64` is
+  advertised for the bounded scalar 64-bit surface (G5.x), while 16-byte
+  atomics, scoped forms and remaining v2-L 64-bit classes stay loud
+  rejections.
 - RTL implements 64-bit `LDG`/`STG`/`LDS`/`STS` (including the dedicated
   `LDS.64`/`STS.64` opcodes) and bounded 128-bit global
   `LDG`/`STG`/`LD`/`ST` as naturally aligned 32-bit word transactions; see

@@ -1516,10 +1516,20 @@ Implementation notes:
   little-endian word transactions in aligned even GPR/UR windows, 16-byte
   alignment faults, predication/divergence, line coalescing, non-atomic
   four-word semantics) through the emulator, RTL, compiler and both backends.
-  The Vulkan ICD does **not** advertise `shaderInt64`: shared/constant
-  128-bit memory, 16-byte atomics, bit saturating/widening ops, class-7
-  scoped RTL forms and the remaining v2-L 64-bit forms remain gaps.  Keep
-  rejection loud rather than advertising a partial feature.
+  G5.x completes the scalar SPIR-V 64-bit breadth without adding AISA
+  opcodes: `OpBitFieldInsert`/`SExtract`/`UExtract`, `OpBitReverse`/
+  `OpBitCount`, `OpIAddCarry`/`OpISubBorrow`, `OpUMulExtended`/
+  `OpSMulExtended`, GLSL `SAbs`/`SSign`/min/max/clamp and
+  `FindILsb`/`FindSMsb`/`FindUMsb`, rotate idioms, exact integer<->binary32
+  conversions, 64-bit push constants, and `u64vec2` storage layout lower to
+  sequences of the existing 64-bit ALU/memory words plus 32-bit
+  `POPC`/`CLZ`/`BREV`; LLVM intrinsics emitted by `instcombine`
+  (`abs`/`smin`/`smax`/`umin`/`umax`/`fshl`/`fshr`/`usub.sat`/`fabs`) are
+  handled by the backend.  The Vulkan ICD therefore advertises
+  `shaderInt64`; 64-bit graphics stage I/O, `Float64` conversions, 16-byte
+  atomics, saturating/128-bit results, class-7 scoped RTL forms, vector
+  `OpPhi`, `OpSwitch` and the v2-L 64-bit classes remain loud rejections
+  (128-bit vector global memory landed separately in G2.10).
 
 **Deferred (not part of this slice):** 128-bit multiply/divide results and
 saturating min/max/abs forms, class-7 compare/select immediate forms,

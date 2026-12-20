@@ -611,9 +611,10 @@ global `ATOM`/`RED` and shared `ATOMS` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`,
 (bitfield/bitreverse/bitcount, carry/borrow/extended multiply, rotates,
 GLSL builtins, exact i64<->f32 conversions, 64-bit push constants, `u64vec2`
 storage layout, compute/vertex/fragment) and advertises `shaderInt64`; 128-bit/
-saturating results, 16-byte/128-bit vector memory, 64-bit graphics stage I/O,
-`Float64`, scoped class-7 RTL forms and gem5 updates for the new ops remain
-deferred.  They pass the emulator corpus (391 tests, 5 skipped), the host
+saturating results, 16-byte atomics, shared/constant 128-bit vector memory,
+64-bit graphics stage I/O, `Float64`, scoped class-7 RTL forms and gem5
+updates for the new ops remain deferred (bounded global 128-bit vector memory
+landed separately in G2.10).  They pass the emulator corpus (391 tests, 5 skipped), the host
 interpreter differential (27/27 vectors) and the native gem5 L0 gate
 (`run_arch_gate.sh --strict`, 27/27 vectors).
 **Remaining G1 work is not done** — the weak/TSO memory system, the v2-L
@@ -713,8 +714,14 @@ loads/stores (`int64_shared`: `LDS.64`/`STS.64`) and all-selector 64-bit global/
 atomics (`atomic64`, `atomic64_breadth`: `ATOM`/`RED`/`ATOMS` `.U64`/`.S64`
 ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS) with atomic little-endian word-pair RMW;
 16-byte atomics, saturating/128-bit forms, shared/constant 128-bit memory
-and unstructured i64 CFG remain rejected loudly, and `shaderInt64` stays
-unadvertised.  G2.10 adds the bounded 128-bit global vector memory contract
+and unstructured i64 CFG remain rejected loudly.  G5.x completes the bounded
+scalar 64-bit SPIR-V surface (bitfield insert/extract, bitreverse/bitcount,
+carry/borrow and extended multiply, saturating abs/sign/min/max/clamp,
+find-bit, rotate, exact i64<->f32 conversions, 64-bit push constants and
+`u64vec2` std430) and advertises `shaderInt64 = VK_TRUE` for that surface
+across compute/vertex/fragment; 64-bit graphics stage I/O, `Float64`
+conversions, vector `OpPhi` and 64-bit `OpSwitch` remain loud rejections.
+G2.10 adds the bounded 128-bit global vector memory contract
 (`LDG.128`/`STG.128`/`LD.128`/`ST.128` or whole `<4 x i32>`/`<4 x float>`
 storage-buffer lowering): naturally 16-byte-aligned four little-endian word
 transactions in aligned even four-register GPR/UR windows, code-1/2/3 fault
@@ -753,7 +760,7 @@ lowering quality.
 | G2.5 | Subgroup and cooperative-matrix intrinsics lower to AISA MMA; vertex/fragment shaders for the graphics path. | Lowering tests + pixel-exact triangle/cube. | Done on RefBackend: MMA.M16N8K16 INT8/FP16 GEMM and pixel-checked triangle/cube/depth. Vertex/fragment stages now also execute on the RTL (G6), so the compile path is exercised on both backends. Graphics breadth: `discard`/`FragCoord`/`FrontFacing`, flat/integer varyings and uniform `OpSwitch`, with RefBackend and RTL pixel/differential tests. Shader breadth: `mat2/3/4`, `OpTranspose`, `OpDot`, `OpVectorShuffle`, helper functions and default specialization constants, differential-tested on RefBackend and the RTL (`matrix_ops`, `helper_functions`, `spec_const`). Bounded wave32 subgroup lowering: vote/ballot/ballot-bit/shuffle/quad/integer+float/logical reductions and scans plus subgroup builtins, differential-tested on RefBackend and RTL; clustered/partitioned/64-bit-extended forms rejected. |
 | G2.6 | Make LLVM the only compiler; integrate into loader tests. | CMake/CTest wiring + docs. | Done: legacy deleted, `AURORA_VK_COMPILER` removed, 39 CTest entries, missing LLVM fails loudly. |
 | G2.8 | Bounded narrow-address scalar 64-bit global memory (`int64_t`/`uint64_t` loads/stores). | AISA/assembler/emulator + RTL LSU/L1/L2 coalescing + LLVM/Vulkan lowering + directed/random differentials + docs. | Done: aligned `LDG.U64`/`STG.U64`/`LD.U64`/`ST.U64` little-endian word split/merge into aligned pairs, direct/dynamic/predicated/divergent forms, code-1/2 fault checks, 64-bit line coalescing and counters; `tests/run_mem64_sim.py`, `random_isa --kind mem64`, `int64_mem.spv` on RefBackend + RTL `SimBackend`; explicit non-atomic split-store boundary; 64-bit atomics, 64-bit shared compiler lowering and 128-bit vector memory rejected/fault loudly. |
-| G2.9 | Bounded 64-bit shared-memory compiler lowering + 64-bit global atomics (`ATOM.ADD/EXCH/CAS.U64`, `RED.ADD/EXCH.U64`). | AISA/assembler/emulator + RTL LSU/L1/L2 8-byte RMW + LLVM/RefBackend/SimBackend + directed/random differentials + docs. | Done: aligned 64-bit shared `LDS.64`/`STS.64` lowering (dynamic index, predication/divergence, little-endian pairs, compile-time/runtime alignment rejections) and bounded global atomics with same-line ordering, MSHR/coalescer interaction and code-1/2 faults; `int64_shared.spv`, `atomic64.spv`, `tests/run_atomic64_sim.py`, `random_isa --kind atom64`, `tests/test_mem64.py`; `shaderInt64` remains unadvertised. |
+| G2.9 | Bounded 64-bit shared-memory compiler lowering + 64-bit global atomics (`ATOM.ADD/EXCH/CAS.U64`, `RED.ADD/EXCH.U64`). | AISA/assembler/emulator + RTL LSU/L1/L2 8-byte RMW + LLVM/RefBackend/SimBackend + directed/random differentials + docs. | Done: aligned 64-bit shared `LDS.64`/`STS.64` lowering (dynamic index, predication/divergence, little-endian pairs, compile-time/runtime alignment rejections) and bounded global atomics with same-line ordering, MSHR/coalescer interaction and code-1/2 faults; `int64_shared.spv`, `atomic64.spv`, `tests/run_atomic64_sim.py`, `random_isa --kind atom64`, `tests/test_mem64.py`; `shaderInt64` advertisement landed later in the G5.x scalar breadth row. |
 | G2.9b | Remaining 64-bit global atomic selectors + shared 64-bit `ATOMS`. | AISA/assembler/emulator + RTL `AtomicALU64`/SIMTCore/`SharedMem`/L1/L2 + LLVM/RefBackend/SimBackend + directed/random differentials + docs. | Done: all eight selectors (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`) for global `ATOM`/`RED` and shared `ATOMS`, `.S64` signed MIN/MAX via the memory `S` bit and unsigned `.U64`, little-endian pair RMW and shared two-word serialised RMW, same-line ordering/MSHR/coalescer preservation, loud code-1/2 faults; `atomic64_breadth.comp`, `atomic64.spv`, extended `run_atomic64_sim.py`/`run_mem64_sim.py`/`test_mem64.py`/random `atom64`; 16-byte atomics, shared/constant 128-bit memory and `shaderInt64` remain unadvertised. |
 | G2.10 | Bounded 128-bit vector global memory (`LDG.128`/`STG.128`/`LD.128`/`ST.128`, whole `<4 x i32>`/`<4 x float>` storage-buffer lowering). | AISA/assembler/emulator + RTL LSU/L1/L2/coalescer + LLVM/RefBackend/SimBackend + directed/random differentials + docs. | Done: naturally 16-byte-aligned four-word little-endian split/merge in aligned even four-register GPR/UR windows, code-1/2/3 fault checks, predication/divergence, line coalescing (`coalesce_128_contig`), explicit non-atomic four-word semantics; `tests/run_mem128_sim.py`, `random_isa --kind mem128`, `tests/test_mem128.py`, `vec128_mem.comp` on RefBackend + RTL `SimBackend`; shared/constant 128-bit, malformed/unaligned windows and 16-byte atomics fault/reject loudly. |
 
@@ -2645,7 +2652,8 @@ preemption/restore + A1c bounded dedicated queue-engine classes/cross-engine
 wait/kernel command-interface control ring + A2d queue-state persistence/
 device-memory completion records + A2e bounded hardware completion-queue
 writer/DMA with IRQ/status evidence, A2g bounded 8-entry pending-event queue/
-backpressure and opt-in completion-IRQ coalescing/persistence). The `CommandProcessor` now
+backpressure and opt-in completion-IRQ coalescing/persistence, and opt-in A2f
+bounded mid-workgroup compute checkpoint/restore). The `CommandProcessor` now
 has four hardware ring contexts: per-context base/size/head/tail, doorbell,
 fence sequence/ack, IRQ status/mask, fault latch, debug scratch, reset and
 priority/preempt controls. A command-boundary scheduler applies strict 2-bit
@@ -2704,9 +2712,27 @@ drain bounded by one workgroup; a held-workgroup negative reports watchdog
 command-boundary) and `tests/run_preempt_sim.py` (two real compute grids on the
 Verilator top, 448 output words word-identical to the uninterrupted run and to
 the reference emulator; `savedWg=3`, measured drain 92 cycles). The granularity
-is explicitly workgroup-boundary: there is no register-file, shared-memory,
-mid-instruction, mid-warp or mid-DRAW save/restore, and an individual
-workgroup that cannot drain is reported by the watchdog, not silently paused.
+is workgroup-boundary by default: there is no default register-file,
+shared-memory, mid-instruction, mid-warp or mid-DRAW save/restore, and an
+individual workgroup that cannot drain is reported by the watchdog, not
+silently paused. The opt-in **A2f** profile extends this path to bounded
+mid-workgroup compute checkpoint/restore: on `CP_CTX_PREEMPT` the CU quiesces
+at a safe instruction boundary (drained LSU/TEX/fence, completed stores
+persisted, no partial instruction/store), rejects active
+atomics/barriers/textures/derivatives/unsupported execution-unit state by code
+or out-of-budget state/touched-LDS windows, and otherwise spills the complete
+SIMT state (GPRs, predicates, masks, divergence/mask-stack, PC, workgroup/thread
+metadata) plus touched shared-memory words through a real per-CU 64-byte-line
+spill master into the configured GPU/system-memory window. The CP records the
+in-flight WG cursor (`PREEMPT_STATUS.bit4`) and resumes by re-launching that
+same WG with restore; results are byte-identical to an uninterrupted run across
+repeated preempt/resume and two independently checkpointed contexts, with
+metadata/counters/fault evidence in the disjoint `A2F_*` window
+(`0x1f80..0x1fff`). Default profile-off WG-boundary/DRAW and cycle contracts
+are unchanged; mid-DRAW/graphics checkpointing is still open. Details and the
+spill format are in `docs/cp-abi.md` §9.6.1; evidence is
+`tests/run_preempt_ckpt_sim.py` (`a2f_wg_preempt_rtl`) and the extended CP
+bench (`tests/cp/run_preempt.sh`).
 **Vulkan 1.3 copy-command breadth (G7/Vulkan 1.3 slice).** The ICD now
 advertises `VK_KHR_copy_commands2` and implements the six Vulkan 1.3 core
 entry points plus KHR aliases (`vkCmdCopyBuffer2`, `vkCmdCopyImage2`,

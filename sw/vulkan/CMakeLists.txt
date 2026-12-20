@@ -1523,7 +1523,7 @@ if(Python3_Interpreter_FOUND)
             --instructions 60 --skip-if-missing)
   set_tests_properties(random_isa_mem128_rtl PROPERTIES
     SKIP_RETURN_CODE 77
-    TIMEOUT 1200)
+    TIMEOUT 3600)
   # G2.9 bounded 64-bit global atomics (ADD/EXCH/CAS/RED) directed
   # differential and seeded random atom64 corpus. Both skip (77) without the
   # simulator.

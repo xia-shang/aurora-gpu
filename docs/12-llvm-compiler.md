@@ -468,9 +468,13 @@ loudly.  The emitted sequence stays inside the RTL narrow-address subset; the
 64-bit multiply/divide/remainder ops execute on the RTL bounded fixed-64-cycle
 iterative unit.  Still rejected with a diagnostic: saturating and 128-bit
 results, 16-byte atomics, shared/constant 128-bit memory, scoped class-7 RTL
-forms and unstructured/irreducible 64-bit control flow.  The Vulkan ICD still does
-not advertise `shaderInt64`; this is a bounded compiler/ISA path tested
-through unit vectors rather than an advertised feature.
+forms and unstructured/irreducible 64-bit control flow.  The Vulkan ICD does
+advertise `shaderInt64` for the completed bounded scalar 64-bit surface
+(compute/vertex/fragment, 32-bit stage I/O): bitfield/reverse/count,
+carry/borrow, extended multiply, saturating min/max/abs/sign/clamp, find-bit,
+rotate, exact i64<->f32 conversions, 64-bit push constants and `u64vec2`
+std430.  64-bit graphics stage I/O, `Float64` conversions, vector `OpPhi` and
+64-bit `OpSwitch` reject loudly.
 
 Explicitly rejected with a diagnostic (no partial lowering):
 
@@ -696,11 +700,13 @@ These are instruction counts and functional checks, not performance claims.
   extend and structured loop phis), bounded scalar 64-bit global/shared
   memory loads/stores (`int64_mem`, `int64_shared`) and all-selector 64-bit
   global/shared atomics (`atomic64`, `atomic64_breadth`: ADD/MIN/MAX/AND/OR/
-  XOR/EXCH/CAS with `.S64`/`.U64`) are implemented, but `shaderInt64` is
-  still not advertised because the full 64-bit integer feature
-  (saturation/widening, vector 64-bit memory, atomics load/store, scoped RTL
-  encodings) remains incomplete; bounded 128-bit vector global memory
-  (`vec4`/`uvec4` 32-bit storage buffers) is implemented by G2.10.
+  XOR/EXCH/CAS with `.S64`/`.U64`) are implemented, and the scalar 64-bit
+  breadth row (G5.x) advertises `shaderInt64` for the completed scalar
+  surface across compute/vertex/fragment; 16-byte atomics, 128-bit/saturating
+  results, 64-bit graphics stage I/O, vector `OpPhi`, scoped RTL 64-bit forms
+  and remaining v2-L classes stay loud rejections.  Bounded 128-bit vector
+  global memory (`vec4`/`uvec4` 32-bit storage buffers) is implemented by
+  G2.10.
 2. **Graphics v2:** `InstanceIndex`, clip/cull distance, centroid/sample
    interpolation, and 8/16-bit varyings.  Integer and flat/noperspective
    varyings, `FragCoord`, `FrontFacing` and `discard` are implemented, and a

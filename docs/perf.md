@@ -1157,6 +1157,31 @@ kernel-ring reset burst and full-queue backpressure, coalescing/W1C/mask,
 abort/wipe/disable/reset metadata, persist on/off behavior and legacy A2d
 fallback; measured evidence is in [`06-verification.md`](06-verification.md).
 
+### 3.15a A2f mid-workgroup checkpoint window (`0x1f80..0x1fff`)
+
+This 32-register window sits in the free tail after the shared-L1T
+per-requester window (`0x1f40..0x1f7f`) and before the assembler window at
+`0x2000`; it is disjoint from every other host window (and from A2g EVQ at
+`0x1a80..0x1aff`) and is not cleared by `PERF_CTL.clear`. It configures the
+opt-in per-context mid-workgroup checkpoint profile and exposes evidence from
+the CU spill/restore path. `A2F_CTL.bit0` is the global profile enable; each
+context has a spill base/size and per-context enable through `A2F_CTX_SEL`,
+`A2F_SPILL_BASE_LO/HI`, `A2F_SPILL_SIZE` and `A2F_CTX_CTL`. The profile is
+off after reset, so default runs issue no spill traffic and preserve all cycle
+contracts. `A2F_STATUS` reports enabled/busy/valid-last/fault-latched;
+`A2F_FAULT` reports the last rejection/fault code and context; metadata rows
+carry the last checkpoint WG/PC/active mask/warp count, state/LDS word counts,
+spill bytes/cycles, sequence number, spill base, and last restore WG/PC.
+Counters `A2F_CHECKPOINTS`, `A2F_RESTORES`, `A2F_REJECTS`, `A2F_FAULTS`,
+`A2F_BYTES_SPILLED` and `A2F_BYTES_RESTORED` are cumulative since reset or
+`A2F_CTL.bit1` clear. Spill bytes equal the padded fixed state region
+(`13,120` B on the default 1-CU/2-warp build) plus 64-byte-padded touched-LDS
+bytes; `A2F_LAST_SMEM_WORDS` is the LDS high-water word count. Exact layout,
+rejection code meanings and the memory side-effect contract are in
+[`cp-abi.md`](cp-abi.md) §9.6.1; the full-RTL directed/repeated/random evidence
+is in [`06-verification.md`](06-verification.md) and
+`tests/run_preempt_ckpt_sim.py`.
+
 ### 3.16 A5b/A5c bounded COPY/FILL evidence window (`0x1e00..0x1e73`)
 
 This 29-register window sits in the free tail after L2 QoS (`0x1d28`) and

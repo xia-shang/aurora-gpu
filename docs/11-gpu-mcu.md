@@ -107,7 +107,7 @@ and [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) A2; its
 full-system evidence is V1/V2 in
 [`14-verification-plan.md`](14-verification-plan.md). The separate **A2f**
 mid-workgroup compute checkpoint/restore profile is a host CP/CU feature (not
-an MCU firmware change): it adds the `A2F_*` host window (`0x1a80..0x1aff`)
+an MCU firmware change): it adds the `A2F_*` host window (`0x1f80..0x1fff`)
 and leaves the MCU-owned CP shadow's checkpoint fields disabled. See
 [`cp-abi.md`](cp-abi.md) §9.6.1 and `tests/run_preempt_ckpt_sim.py`.
 

@@ -46,7 +46,7 @@ restores GPRs, predicates, masks/divergence/PC, workgroup/thread metadata and
 active LDS before execution continues. The reset default profile is off, so
 the G7.7 WG-boundary path, graphics DRAW command-boundary fallback and every
 default cycle contract are unchanged. The disjoint `A2F_*` host window
-(`0x1a80..0x1aff`) holds per-context spill base/size, checkpoint/restore
+(`0x1f80..0x1fff`) holds per-context spill base/size, checkpoint/restore
 counters, precise metadata and rejection/fault evidence; details and the
 memory side-effect contract are in §9.6.
 
@@ -1593,7 +1593,7 @@ which is emitted only after the workgroup's CU state has drained.
 #### 9.6.1 A2f bounded mid-workgroup checkpoint/restore (opt-in)
 
 The A2f profile is configured per context through the disjoint host window
-`A2F_*` at `0x1a80..0x1aff`; `A2F_CTL.bit0` is the global profile enable and
+`A2F_*` at `0x1f80..0x1fff`; `A2F_CTL.bit0` is the global profile enable and
 `A2F_CTX_CTL.bit0` enables the selected context (`A2F_CTX_SEL`). Each enabled
 context supplies `A2F_SPILL_BASE_LO/HI` and `A2F_SPILL_SIZE`; the CU receives
 the active context's config from the top together with `CP_CTX_PREEMPT`.
