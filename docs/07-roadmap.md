@@ -23,16 +23,16 @@ roadmap/status snapshots across other documents.
 - **Target:** clean-room, vendor-neutral, SoC-integrated UMA **graphics GPU
   with general Vulkan 1.3 compute** (headless first; OpenGL/Vulkan graphics,
   shader/compute breadth, real memory hierarchy and firmware/OS integration).
-- **Verified pushed baseline:** combined batch 9 on origin master (verified on
-  merged code state `c3146e0`; 11 slices: G8.4.2 timing v5, A2h.2
+- **Verified pushed baseline:** combined batch 9 pushed on origin master `5fc8694`
+  (verified on merged code state `c3146e0`; 11 slices: G8.4.2 timing v5, A2h.2
   multi-vector interrupt table, G6.9g.2 multi-subpass/input attachments,
   A5d.3 two-queue async DMA, G6.5j.3 wide early-Z pairing, G7.4 firmware
   service split, G4.2g.3 cache-policy hint emission, G5.4.2
   descriptor-indexing/robustness breadth, G6.6r.3 four-partition ASTC decode,
   G4.4.3 nested stage-1 PTE GPA walks, G6.6q.3 shared read-only L0 texture
   cache). Prior baseline: batch 8 at `6b2cd79`.
-- **Board:** Backlog 9 / Ready 0 / In progress 0 / Review 11 / Done 74 (batch-9
-  Review tasks archive to Done after push; batch-10 split next).
+- **Board:** Backlog 9 / Ready 0 / In progress 9 / Review 0 / Done 85 (batch 10
+  active; batch-9 tasks archived Done).
 - **Verification snapshot:** Python **805 tests / 5 skipped**; configured
   Vulkan CTest **199 rows / 122 `SKIP_RETURN_CODE` properties**; clean host
   CTest `-E 'sim|rtl'` **70 rows (66 passed + 4 skipped)**; default build ABI
@@ -136,10 +136,10 @@ architecture reference, not a second roadmap.
 | Column | Count | Meaning |
 |---|---|---|
 | Backlog | 9 | Umbrella/follow-up/external-blocked work; split before launch |
-| Ready | 0 | Batch 10 Ready split prepared after batch-9 archive |
-| In progress | 0 | No active branch between batches |
-| Review | 11 | Batch-9 slices verified; moving to Done after push |
-| Done | 74 | Merged, combined-verified, documented and pushed |
+| Ready | 0 | No unlaunched bounded slice; batch 10 wave active |
+| In progress | 9 | Active batch-10 worktrees |
+| Review | 0 | No batch-10 branch completed yet |
+| Done | 85 | Merged, combined-verified, documented and pushed |
 
 ### 6.2 Batch 9 completed queue
 
@@ -157,6 +157,20 @@ architecture reference, not a second roadmap.
 | G6.6r.3 ASTC 4-partition/float-surface breadth | `feature/astc3` / `astc3` | Done (verified/pushed) | none |
 | G4.2g.3 cache-policy hint emission breadth | `feature/policyhints` / `policyhints` | Done (verified/pushed) | `0x28a0..0x28c3` |
 
+### 6.2b Batch 10 active queue
+
+| Task | Branch / worktree | Status | MMIO reservation |
+|---|---|---|---|
+| G6.5j.4a wide ROP MSAA/Hi-Z pairing continuation | `feature/ropwide4` / `ropwide4` | In progress | `0x2720..0x277f` (if needed) |
+| G6.9g.3 dynamic-rendering secondary command buffers | `feature/g693` / `g693` | In progress | none |
+| G6.6q.4a shared read-only L0 instruction cache | `feature/l0i` / `l0i` | In progress | `0x2840..0x289f` (if needed) |
+| G6.6r.4 compressed 3D ASTC volume sampling | `feature/astcvol` / `astcvol` | In progress | none |
+| G5.xa R32 storage-image load/store + image atomics | `feature/storimg` / `storimg` | In progress | none |
+| G7.5a kernel/driver ioctl ABI + submission shim | `feature/drvabi` / `drvabi` | In progress | none |
+| G4.4.4a cross-engine coherent I/O invalidation/fence broadcast | `feature/cohio` / `cohio` | In progress | `0x25a0..0x25ff` (if needed) |
+| G8.4.2a timing coherence/write-back + event-queue model | `feature/timingcoh` / `timingcoh` | In progress | none |
+| G8.6a clean-tree release bundle and manifest hardening | `feature/relgate` / `relgate` | In progress | none |
+
 ### 6.3 Backlog (9 items)
 
 | Backlog item | Type | Promotion trigger |
@@ -171,11 +185,10 @@ architecture reference, not a second roadmap.
 | G6.5j.4 full 4–8 px/cycle ROP throughput and per-fragment atomics | Follow-up after G6.5j.3 | Active wide early-Z/Hi-Z slice lands with measured headroom |
 | G6.8/G8 tracked dEQP-VK CTS subset on RTL | External-blocked | Operator supplies pinned `DEQP_VK_BIN` and validation setup |
 
-### 6.4 Batch 10 Ready-queue promotion pipeline
+### 6.4 Batch 11+ Ready-queue promotion pipeline
 
-When batch 9 closes (all 11 slices merged, one unified rebuild/targeted
-regression, docs/06 evidence and push complete), promote the next bounded Ready
-wave from §6.3. Seed candidates:
+Batch 10 is active (table §6.2b); when it closes, promote the next bounded
+Ready wave from §6.3. Seed candidates:
 
 | Candidate slice | Scenario | Acceptance focus |
 |---|---|---|
@@ -186,8 +199,8 @@ wave from §6.3. Seed candidates:
 | G8.4.2a partial gem5 event-queue/coherence integration or release-bundle hardening | Architecture/release | Reproducible structural validation, clean-tree manifest, honest non-full-engine scope |
 | G6.9g.3 render-pass dependency/attachment breadth or bounded geometry/state slice | Real-time 3D | Strict Vulkan validation + RefBackend/RTL pixels, unsupported forms loud |
 
-Ready tasks are created only after batch-9 combined verification; each carries
-scenario, owned files, acceptance and a free MMIO reservation. Batch-10 agents
+Ready tasks are created only after the previous batch combined verification; each carries
+scenario, owned files, acceptance and a free MMIO reservation. Batch agents
 run in parallel worktrees with the same no-merge/push, clean-branch and evidence
 rules. Batches 11+ repeat until every backlog item is implemented with evidence
 or explicitly external-blocked/archived.
@@ -238,7 +251,8 @@ in [`06-verification.md`](06-verification.md).
 | Batch | Status | Increment summary |
 |---|---|---|
 | Batch 8 | Done, merged/verified/pushed at `6b2cd79` | A2h protected doorbell/MSI, A3.2 scalar/uniform ALU+export bus, A5d.2 braided graphics/compute overlap, G4.2g.2 128 B L2/compressed backing/policy sideband, G6.6r.2 ASTC breadth |
-| Batch 9 | Done, merged/verified/pushed (code state `c3146e0`) | G8.4.2 timing v5, A2h.2 multi-vector interrupt table, G6.9g.2 multi-subpass/input attachments, A5d.3 two-queue async DMA, G6.5j.3 wide early-Z pairing, G7.4 firmware service split, G4.2g.3 cache-policy hint emission, G5.4.2 runtime descriptor arrays + dynamic offsets, G6.6r.3 four-partition ASTC decode, G4.4.3 nested stage-1 PTE GPA walks, G6.6q.3 shared read-only L0 texture cache; unified default build + 14 targeted RTL rows + host/Python/CTest/benches PASS (docs/06 §9) |
+| Batch 10 | In progress | Active: G6.5j.4a (`ropwide4`), G6.9g.3 (`g693`), G6.6q.4a (`l0i`), G6.6r.4 (`astcvol`), G5.xa (`storimg`), G7.5a (`drvabi`), G4.4.4a (`cohio`), G8.4.2a (`timingcoh`), G8.6a (`relgate`) |
+| Batch 9 | Done, merged/verified/pushed (`5fc8694`, code state `c3146e0`) | G8.4.2 timing v5, A2h.2 multi-vector interrupt table, G6.9g.2 multi-subpass/input attachments, A5d.3 two-queue async DMA, G6.5j.3 wide early-Z pairing, G7.4 firmware service split, G4.2g.3 cache-policy hint emission, G5.4.2 runtime descriptor arrays + dynamic offsets, G6.6r.3 four-partition ASTC decode, G4.4.3 nested stage-1 PTE GPA walks, G6.6q.3 shared read-only L0 texture cache; unified default build + 14 targeted RTL rows + host/Python/CTest/benches PASS (docs/06 §9) |
 
 ## Legacy, out of product scope
 
