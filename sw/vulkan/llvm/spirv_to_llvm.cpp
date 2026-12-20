@@ -289,6 +289,7 @@ enum SpvDecoration : uint32_t {
     DecBinding = 33,
     DecDescriptorSet = 34,
     DecOffset = 35,
+    DecInputAttachmentIndex = 43,
 };
 
 enum SpvBuiltIn : uint32_t {
@@ -428,8 +429,10 @@ struct Decoration {
     bool has_location = false, has_stride = false, block = false;
     bool has_flat = false, has_noperspective = false, has_centroid = false,
          has_sample = false;
+    bool has_input_attachment_index = false;
     uint32_t binding = 0, set = 0, builtin = 0, array_stride = 0;
     uint32_t location = 0;
+    uint32_t input_attachment_index = 0;
     std::map<uint32_t, uint32_t> member_offsets;
     std::map<uint32_t, uint32_t> member_builtins;
     // MatrixStride for struct members (std430/std140 column stride).
@@ -489,6 +492,9 @@ struct Emitted {
     bool sampled_arrayed = false;
     bool sampled_cube = false;
     bool sampled_volume = false;
+    // G6.9g.2: fragment subpass input attachment (Dim=SubpassData).
+    bool sampled_subpass = false;
+    uint32_t input_attachment_index = 0;
     // Constant-bank byte offset (an immediate) or an LLVM i32 expression for
     // a dynamically selected image-array descriptor.
     std::string tex_desc;
@@ -1092,6 +1098,10 @@ private:
                 d.has_set = true;
                 d.set = a.size() >= 3 ? a[2] : 0;
                 break;
+            case DecInputAttachmentIndex:
+                d.has_input_attachment_index = true;
+                d.input_attachment_index = a.size() >= 3 ? a[2] : 0;
+                break;
             default: break;
         }
         return true;
@@ -1400,6 +1410,39 @@ private:
                         return fail(error, "UniformConstant variable '" +
                                                label +
                                                "' has a bad image type");
+                    if (image->image_dim == 6) {
+                        // G6.9g.2 bounded subpass input attachment.
+                        if (exec_model_ != ExecutionModelFragment)
+                            return fail(error,
+                                        "subpass input attachment '" + label +
+                                            "' is only valid in a fragment "
+                                            "shader");
+                        if (is_array || image->image_depth != 0 ||
+                            image->image_arrayed != 0 ||
+                            image->image_ms != 0 ||
+                            image->image_sampled != 2)
+                            return fail(error,
+                                        "subpass input attachment '" + label +
+                                            "' must be a non-arrayed, non-MS "
+                                            "1x SubpassData OpTypeImage");
+                        const Type* st = type_of(image->elem);
+                        if (!st || st->kind != Type::Float || st->width != 32)
+                            return fail(error,
+                                        "subpass input attachment '" + label +
+                                            "' must have a 32-bit float "
+                                            "sampled type");
+                        if (!dec || !dec->has_input_attachment_index)
+                            return fail(error,
+                                        "subpass input attachment '" + label +
+                                            "' is missing the "
+                                            "InputAttachmentIndex decoration");
+                        if (texture_slots_.find(kv.first) ==
+                            texture_slots_.end())
+                            return fail(error,
+                                        "subpass input attachment '" + label +
+                                            "' is missing a descriptor slot");
+                        break;
+                    }
                     if (image->image_sampled == 2) {
                         if (is_array && elem->kind != Type::Image)
                             return fail(error,
@@ -1614,6 +1657,7 @@ private:
             bool sampled_depth = false;
             bool image_array = false;
             uint32_t count;
+            uint32_t input_attachment_index = 0;
         };
         std::vector<D> descs;
         for (const auto& kv : variables_) {
@@ -1627,6 +1671,7 @@ private:
             bool sampled_depth = false;
             bool image_array = false;
             uint32_t count = 1;
+            uint32_t input_attachment_index = 0;
             if (v.storage == StorageUniformConstant) {
                 const Type* vt = type_of(v.type);
                 const Type* pt =
@@ -1676,7 +1721,36 @@ private:
                     return fail(error,
                                 "UniformConstant variable has a bad image "
                                 "type");
-                if (image->image_sampled == 2) {
+                if (image->image_dim == 6) {
+                    if (exec_model_ != ExecutionModelFragment)
+                        return fail(error,
+                                    "subpass input attachment '" + v.name +
+                                        "' is only valid in a fragment "
+                                        "shader");
+                    if (image_array || image->image_depth != 0 ||
+                        image->image_arrayed != 0 || image->image_ms != 0 ||
+                        image->image_sampled != 2)
+                        return fail(error,
+                                    "subpass input attachment '" + v.name +
+                                        "' must be a non-arrayed, non-MS 1x "
+                                        "SubpassData OpTypeImage");
+                    const Type* st = type_of(image->elem);
+                    if (!st || st->kind != Type::Float || st->width != 32)
+                        return fail(error,
+                                    "subpass input attachment '" + v.name +
+                                        "' must have a 32-bit float sampled "
+                                        "type");
+                    auto dit_id = decorations_.find(kv.first);
+                    if (dit_id == decorations_.end() ||
+                        !dit_id->second.has_input_attachment_index)
+                        return fail(error,
+                                    "subpass input attachment '" + v.name +
+                                        "' is missing the "
+                                        "InputAttachmentIndex decoration");
+                    kind = aurora::BindingSlot::Kind::InputAttachment;
+                    input_attachment_index =
+                        dit_id->second.input_attachment_index;
+                } else if (image->image_sampled == 2) {
                     if (image_array && elem->kind != Type::Image)
                         return fail(error,
                                     "storage image array '" + v.name +
@@ -1756,7 +1830,7 @@ private:
             descs.push_back({dit->second.set, dit->second.binding, kv.first,
                              kind, sampled, sampled_arrayed, sampled_cube,
                              sampled_volume, sampled_depth, image_array,
-                             count});
+                             count, input_attachment_index});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
             if (a.set != b.set) return a.set < b.set;
@@ -1772,6 +1846,8 @@ private:
             slot.sampled_cube = descs[i].sampled_cube;
             slot.sampled_volume = descs[i].sampled_volume;
             slot.sampled_depth = descs[i].sampled_depth;
+            slot.input_attachment_index =
+                descs[i].input_attachment_index;
             slot.count = descs[i].count;
             const uint32_t extra_null =
                 descs[i].image_array ? 1u : 0u;
@@ -1802,7 +1878,9 @@ private:
             const uint32_t slot_index =
                 (slot.const_bank_offset - abi::DESCRIPTOR_TABLE) /
                 abi::DESCRIPTOR_SLOT_BYTES;
-            if (descs[i].kind == aurora::BindingSlot::Kind::SampledImage &&
+            if ((descs[i].kind == aurora::BindingSlot::Kind::SampledImage ||
+                 descs[i].kind ==
+                     aurora::BindingSlot::Kind::InputAttachment) &&
                 slot_index + slot.count + extra_null >
                     abi::TEXTURE_DESCRIPTOR_MAX)
                 return fail(error,
@@ -1815,7 +1893,9 @@ private:
                             "storage-image descriptor array exceeds the "
                             "constant-bank storage-image table");
             bindings_.push_back(slot);
-            if (descs[i].kind == aurora::BindingSlot::Kind::SampledImage)
+            if (descs[i].kind == aurora::BindingSlot::Kind::SampledImage ||
+                descs[i].kind ==
+                    aurora::BindingSlot::Kind::InputAttachment)
                 texture_slots_[descs[i].id] = abi::texture_descriptor_offset(
                     slot.const_bank_offset);
             else if (descs[i].kind ==
@@ -4297,6 +4377,7 @@ private:
             e.sampled_arrayed = img && img->image_arrayed != 0;
             e.sampled_cube = img && img->image_dim == 3;
             e.sampled_volume = img && img->image_dim == 2;
+            e.sampled_subpass = img && img->image_dim == 6;
             e.tex_desc = p.tex_desc;
             e.uniform = true;
             values_[result_id] = e;
@@ -7441,6 +7522,39 @@ private:
         if (!operand(ins.args[2], &image, error) ||
             !operand(ins.args[3], &coord, error))
             return false;
+        if (image.sampled_image && image.sampled_subpass) {
+            // G6.9g.2: subpassLoad() reads the input attachment at the current
+            // fragment's pixel coordinate.  glslang emits an ignored (0,0)
+            // coordinate; use the fragment record header x/y through TLD so
+            // the read returns the exact stored texel (1x RGBA8_UNORM).
+            if (ins.args.size() > 4 && ins.args[4] != 0)
+                return fail(error,
+                            "OpImageRead image operands are not supported for "
+                            "subpass input attachments");
+            const std::string xptr =
+                tmp_expr("call ptr @aurora.stage_in(i32 0)");
+            const std::string x =
+                tmp_expr("load i32, ptr " + xptr + ", align 4");
+            const std::string yptr =
+                tmp_expr("call ptr @aurora.stage_in(i32 4)");
+            const std::string y =
+                tmp_expr("load i32, ptr " + yptr + ", align 4");
+            Emitted out;
+            out.ty = "float";
+            out.uniform = false;
+            for (uint32_t c = 0; c < 4; ++c) {
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = false;
+                ce.text = tmp_expr(
+                    "call float @aurora.texture_fetch(i32 " +
+                    image.tex_desc + ", i32 " + x + ", i32 " + y +
+                    ", i32 " + std::to_string(c) + ")");
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
         if (!storage_image_handle(image, "OpImageRead", error)) return false;
         if (ins.args.size() > 4 && ins.args[4] != 0)
             return fail(error,

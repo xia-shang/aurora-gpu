@@ -768,6 +768,22 @@ within one 24-bit step from the pre-existing fixed-point depth conversion;
 assemble+raster 1,943, FS 2,025 or 3,049 and ROP 1,943 or 2,967 cycles per
 draw (ordinary RTL draw jobs; no new secondary-command hardware path).
 
+G6.9g.2 multi-subpass render passes and 1× RGBA8_UNORM input/preserve
+attachments likewise add no ROP/CP/RTL command, register or counter: subpass
+transitions (`vkCmdNextSubpass(2)`) issue a host sequence fence plus tracked
+image-layout updates, preserve lists are enforced by validation and untouched
+linear image memory, and `subpassInput` reads lower to the existing class-5
+`TLD` texel fetch at the current fragment's pixel coordinate. The disjoint MMIO
+tail `0x22d0..0x22ff` remains unused and no earlier window changes. Bounded
+host/RTL evidence: `multi_subpass_host` 0.26 s and `multi_subpass_rtl`
+399.25 s, 8 dumps/1,024 B (3 colour + depth, inline and secondary) with
+inline==secondary byte-identical on each backend, 0 RefBackend-vs-RTL colour
+byte differences and depth differences bounded by one 24-bit step; 4 RTL draws
+of 32 fragments each (subpass 0 MRT+depth: raster 1,943 / FS 3,049 / ROP 2,965
+cycles, early-Z on with 980 ez cycles and 1 Hi-Z tile; subpass 1 input
+attachment: raster 1,943 / FS 2,025 / ROP 917 cycles, early-Z off), plus
+917-cycle clear ROP jobs.
+
 ### 3.6 Early-Z and Hi-Z pass (`0x14e0..0x14f4`, `0x150c..0x151c`, `0x15a0..0x15ac`, `0x15ec..0x15fc`, G6.3)
 
 The ROP's test-only early-Z pass has its own control/counter window. It sits at

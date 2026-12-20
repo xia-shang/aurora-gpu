@@ -442,6 +442,20 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/depth_tri.${ext}.spv")
 endforeach()
 
+# G6.9g.2 multi-subpass input-attachment breadth shaders.
+foreach(shader subpass_mrt subpass_input)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+            -o "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+    COMMENT "glslangValidator ${shader}.frag (multi-subpass)"
+    VERBATIM)
+  add_custom_target(shader_${shader}_frag ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
+endforeach()
+
 # G6.2 perspective-correct varying interpolation pixel test.
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -1108,6 +1122,20 @@ target_compile_definitions(test_secondary_commands PRIVATE
 add_dependencies(test_secondary_commands shader_depth_tri_vert
   shader_depth_tri_frag)
 add_test(NAME secondary_commands_host COMMAND test_secondary_commands)
+
+# G6.9g.2 bounded multi-subpass render-pass composition with input/preserve
+# attachments, bounded subpass dependencies and per-subpass secondary command
+# buffers; byte-exact inline/secondary and RefBackend/RTL pixels plus the
+# validation matrix.
+add_executable(test_multi_subpass tests/test_multi_subpass.cpp)
+target_include_directories(test_multi_subpass PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_multi_subpass PRIVATE vulkan_aurora)
+target_compile_definitions(test_multi_subpass PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_multi_subpass shader_depth_tri_vert
+  shader_depth_tri_frag shader_subpass_mrt_frag shader_subpass_input_frag)
+add_test(NAME multi_subpass_host COMMAND test_multi_subpass)
 
 add_executable(test_occlusion tests/test_occlusion.cpp)
 target_include_directories(test_occlusion PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1867,9 +1895,6 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
-    SKIP_RETURN_CODE 77
-    TIMEOUT 1800
-    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1c dedicated graphics/compute queue engines + kernel command interface
   # ring system test (real triangle DRAW on graphics engine, real vecadd
   # DISPATCH on compute engine, both submission orders, cross-engine
@@ -2541,6 +2566,20 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(secondary_commands_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.9g.2 multi-subpass render passes with bounded input-attachment
+  # sampling, preserve attachments and per-subpass secondary command buffers:
+  # inline-vs-secondary and RefBackend-vs-RTL byte-exact pixels; skips (77)
+  # without AURORA_SIM.
+  add_test(NAME multi_subpass_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_multi_subpass_rtl.py"
+            "$<TARGET_FILE:test_multi_subpass>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(multi_subpass_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

@@ -1335,18 +1335,26 @@ clears all registers. Evidence lives in the disjoint host window
 records. The default disabled path emits no arbitration or memory traffic and
 all legacy cycle contracts remain unchanged.
 
-### 3.20 G6.9g render-pass secondary command buffers and MMIO
+### 3.20 G6.9g/G6.9g.2 render-pass secondary command buffers, multi-subpass and MMIO
 
-The bounded G6.9g render-pass secondary command buffer slice is host/ICD
-command-recording state only: `vkCmdBeginRenderPass(...,
-VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)` and `vkCmdExecuteCommands`
-validate inheritance and expand the accepted secondary draws into the same
-RefBackend/RTL draw/ROP path as inline draws. No new MMIO window or counter is
-allocated for it; the free tail `0x22d0..0x22ff` remains unused and none of the
-active windows (`TS_MMU 0x1d80..0x1def`, `ROP_WIDE 0x1ed8..0x1efc`, `RF
-0x20a0..0x20d4`, `MEMCTL 0x19b0..0x19ff`, `DMA 0x2200..0x22cf`, peer reservations
-`0x20e0..0x21ff`) is touched. Multi-subpass/input attachments and
-dynamic-rendering secondary execution remain loudly rejected.
+The bounded G6.9g/G6.9g.2 render-pass slice is host/ICD command-recording state
+only: `vkCmdBeginRenderPass(...,
+VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)`, `vkCmdExecuteCommands`,
+`vkCmdNextSubpass`/`vkCmdNextSubpass2` and per-subpass inheritance validate
+render-pass/subpass/framebuffer state and expand accepted secondary draws into
+the same RefBackend/RTL draw/ROP path as inline draws. G6.9g.2 multi-subpass
+composition (1–4 subpasses, preserve lists, bounded ordered dependencies and
+1× RGBA8_UNORM input-attachment sampling) performs attachment clear/load/store
+in the existing linear image memory and lowers `subpassInput` reads to the
+existing `TLD` texel-fetch path over the earlier colour attachment; subpass
+transitions only issue a host memory fence and update tracked image layouts.
+No new MMIO window, register or counter is allocated for either slice; the free
+tail `0x22d0..0x22ff` remains unused and none of the active windows
+(`TS_MMU 0x1d80..0x1def`, `ROP_WIDE 0x1ed8..0x1efc`, `RF 0x20a0..0x20d4`,
+`MEMCTL 0x19b0..0x19ff`, `DMA 0x2200..0x22cf`, peer reservations
+`0x20e0..0x21ff`, free reservation `0x2720..0x277f`) is touched. Unsupported
+dependency/attachment forms, >4 subpasses, MSAA/non-RGBA8 input attachments
+and dynamic-rendering secondary execution remain loudly rejected.
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):
