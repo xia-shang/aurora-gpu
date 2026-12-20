@@ -61,7 +61,7 @@ file, the workgroup scheduler/completion logic, the rasterizer, one
 `AuroraTop.sv`, not a sixth block), and (A2h) the top-only
 `ProtectedDoorbell` module (a second independent line master appended after
 the DMA slot; also emitted inside `AuroraTop.sv`): the pilot's top was 55.8 MiB because it
-still carried the CU, the CP and the ROP. The A5d `DmaEngine` is a top-only module (its `CopyEngine` wrapper is named `DmaCopyEngine` so it does not collide with the `CopyEngine` module inside `CP.sv`); the fresh build ABI check reports `L2 266 / GpuMcu 233 / CP 416 / ROP 108 / CU 222` ports OK, with 71 Verilator modules and the same five block files (A2h adds no block port change: its engine and `0x24e0..0x253f` window live in `AuroraTop.sv`, and its idle-disabled arbiter slot preserves default cycles; the fresh A2h build counts are recorded in docs/06 §9).
+still carried the CU, the CP and the ROP. The A5d `DmaEngine` is a top-only module (its `CopyEngine` wrapper is named `DmaCopyEngine` so it does not collide with the `CopyEngine` module inside `CP.sv`); the fresh build ABI check reports `L2 266 / GpuMcu 233 / CP 416 / ROP 108 / CU 222` ports OK, with 71 Verilator modules and the same five block files (A2h/A2h.2 add no block port change: the shared engine, single-vector `0x24e0..0x253f` window and multi-vector `0x26c0..0x271f` table live in `AuroraTop.sv`, and its idle-disabled arbiter slot preserves default cycles; the fresh A2h/A2h.2 build counts are recorded in docs/06 §9).
 
 G6.9g bounded render-pass secondary command buffers add no RTL block, port, ABI
 or configuration change: `vkCmdExecuteCommands` is ICD command-recording state
@@ -863,6 +863,22 @@ scope (see the MMU limitation below).
   branch because the base merge had left a stale `hostRdataMux()` reference;
   the restored helper covers all existing windows including the new A2H
   window.
+* **A2h.2 top-only multi-vector table (no ABI change).** The bounded
+  multi-vector message-interrupt table is implemented inside the same
+  top-only `ProtectedDoorbell` module and reuses its existing line master, so
+  it adds no block, port, arbiter slot or Verilator module-count change. Its
+  disjoint `A2H_MV_*` window `0x26c0..0x271f` is added to the top `pdmInGlobal`
+  host decode alongside `A2H_*` and mirrored in `sim/main.cpp`; reset
+  disabled/masked means zero added memory traffic and exact default cycle
+  contracts. `ProtectedDoorbell.scala` also initializes the G4.2g.2
+  `cachePolicy` request field to 0 alongside `sectorMask` (the merged base
+  integration fix). Fresh A2h.2 default build: blocks `L2 6.664 s / GpuMcu
+  2.030 s / CP 2.066 s / ROP 13.491 s / CU 208.397 s` (sbt 235 s), top 11 s,
+  ABI `L2 275 / GpuMcu 240 / CP 437 / ROP 125 / CU 238` ports OK (same five
+  block files; top-only engine), Verilator 476.262 s / 73 modules / 271.489 MB
+  -> 236.897 MB in 328 C++ files / 2,499.531 MB alloc; build wall 36m8.651 s
+  including shared-lock wait. `a2h2_mvec_rtl` PASS 34,115 cycles / 152 checks
+  / 4 dumps; see docs/06 §9.
 
 ## 7. Remaining blocks
 

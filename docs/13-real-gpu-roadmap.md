@@ -3151,15 +3151,22 @@ reset configuration persistence. A2h adds a separate top-level
 owner/queue/tail fault evidence) and one validated message-interrupt vector
 that issues real 4-byte device-memory writes with sticky pending/mask/W1C-ack
 semantics; the existing device IRQ line (including firmware mailbox/fence
-fault IRQ) is an edge source. It is a bounded hardware-validated table and
-single-vector message path, not per-process MMIO/IOMMU page protection or
-MSI-X. Remaining completion-queue/front-end gaps are explicit:
+fault IRQ and A2g HWCQ/EVQ completion IRQ) is an edge source. A2h.2 adds the
+bounded opt-in multi-vector table in the disjoint `A2H_MV_*` window
+(`0x26c0..0x271f`): eight validated target/data vectors with per-vector
+enable/mask, sticky pending/W1C acknowledge and delivered counters, ten routed
+sources (eight per-queue accepted doorbells, fault and external IRQ edge),
+lowest-vector delivery arbitration sharing the legacy line master and loud
+reserved/vector/address/busy faults; reset disabled/masked and legacy
+single-vector window unchanged. It is a bounded hardware-validated table and
+bounded multi-vector message path, not per-process MMIO/IOMMU page protection
+or an arbitrary-scale vector ecosystem. Remaining completion-queue/front-end gaps are explicit:
 no scatter/gather descriptor ring or multiple hardware rings, no full
-per-process protected doorbell/MSI-X ecosystem, no separate
+per-process protected doorbell/multi-vector message-interrupt ecosystem, no separate
 top-level DMA master/engine-cache maintenance beyond the MCU aperture/device
 IOMMU path, no chip-power-loss persistence, and partial in-flight-word residue
-possible on abort; see `docs/11-gpu-mcu.md` §3.1g/§3.1h/§3.1i/§4.15/§4.16/
-§4.17 and `docs/06-verification.md`.
+possible on abort; see `docs/11-gpu-mcu.md` §3.1g/§3.1h/§3.1i/§3.1j/§4.15/§4.16/
+§4.17/§4.18 and `docs/06-verification.md`.
 
 **Deliverables:** multi-ring CP; context save/restore; preemption; production
 firmware; driver ABI; per-context reset. **Exit criteria:** (a) multi-context

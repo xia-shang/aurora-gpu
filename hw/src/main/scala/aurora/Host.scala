@@ -1559,6 +1559,60 @@ object HostRegs {
   val A2H_END = 0x2540
   val A2H_CAP_VALUE = 0x00070801L
 
+  // A2h.2 opt-in bounded multi-vector message-interrupt table
+  // (0x26c0..0x271f, 24 registers). Eight vectors each own a validated
+  // 32-bit target/data pair, per-vector enable/mask, sticky pending/W1C
+  // acknowledge and delivered counter; ten sources (eight per-queue
+  // accepted doorbells, fault, external device IRQ edge) route through a
+  // 3-bit-per-source route table with a per-source mask. Delivery arbitrates
+  // the lowest eligible vector and shares the legacy A2H line master
+  // (legacy has priority when both are eligible), issuing a real 4-byte
+  // strobed device-memory write. Reset state is disabled/masked, so the
+  // legacy A2H single-vector window and every default cycle contract are
+  // unchanged. See docs/11-gpu-mcu.md §3.1j/§4.18 and docs/cp-abi.md §9.16.
+  val A2H_MV_BASE = 0x26c0
+  val A2H_MV_CAP = 0x26c0          // RO [7:0] version 1, [15:8] vectors 8,
+                                   //    [23:16] sources 10, [31:24] feature
+                                   //    flags 0x07 (routing, per-vector
+                                   //    enable/mask, per-vector counters)
+  val A2H_MV_CTL = 0x26c4          // RW bit0 engine enable; bit1 W1P clear
+                                   //    fault latch/evidence; bits [31:2]
+                                   //    reserved and fault loudly
+  val A2H_MV_STATUS = 0x26c8       // RO bit0 enable, bit1 any vector enabled,
+                                   //    bit2 any pending, bit3 eligible
+                                   //    pending, bit4 write busy, bit5 fault
+                                   //    latched, bit6 unmasked pending IRQ
+  val A2H_MV_FAULTS = 0x26cc       // RO cumulative multi-vector faults
+  val A2H_MV_LAST_FAULT = 0x26d0   // RO [7:0] code 0x69, [15:8] source 3,
+                                   //    [23:16] vector/raw id, [31:24] detail
+  val A2H_MV_FAULT_ADDR_LO = 0x26d4 // RO fault address low
+  val A2H_MV_FAULT_ADDR_HI = 0x26d8 // RO fault address high
+  val A2H_MV_FAULT_DATA = 0x26dc   // RO offending write/word
+  val A2H_MV_VEC_SEL = 0x26e0      // RW selected vector 0..7
+  val A2H_MV_VEC_ADDR_LO = 0x26e4  // RW selected vector target [31:0]
+  val A2H_MV_VEC_ADDR_HI = 0x26e8  // RW must be 0 (wider targets fault)
+  val A2H_MV_VEC_DATA = 0x26ec     // RW selected vector 32-bit data word
+  val A2H_MV_VEC_ENABLE = 0x26f0   // RW bits [7:0] per-vector enable, reset 0
+  val A2H_MV_VEC_MASK = 0x26f4     // RW bits [7:0] per-vector mask (1=masked),
+                                   //    reset 0xff
+  val A2H_MV_VEC_PENDING = 0x26f8  // RO bits [7:0] sticky per-vector pending
+  val A2H_MV_VEC_ACK = 0x26fc      // W1P bits [7:0] W1C pending/sent; busy or
+                                   //    reserved bits fault
+  val A2H_MV_VEC_DELIVERED = 0x2700 // RO selected vector delivered count
+  val A2H_MV_VEC_STATE = 0x2704    // RO selected vector [0] enable, [1] mask,
+                                   //    [2] pending, [3] sent
+  val A2H_MV_SRC_ROUTE = 0x2708    // RW 10 x 3-bit source->vector routes
+                                   //    (bits [29:0]); [31:30] reserved
+  val A2H_MV_SRC_MASK = 0x270c     // RW bits [9:0] per-source mask (1=masked),
+                                   //    reset 0x3ff
+  val A2H_MV_DELIVERED_TOTAL = 0x2710 // RO completed vector message writes
+  val A2H_MV_LAST_VEC = 0x2714     // RO bit3 valid, [2:0] last delivered vector
+  val A2H_MV_LAST_SOURCE = 0x2718  // RO bit16 valid, [10:8] routed vector,
+                                   //    [3:0] source id
+  val A2H_MV_RESERVED = 0x271c     // RO reserved zero
+  val A2H_MV_END = 0x2720
+  val A2H_MV_CAP_VALUE = 0x070A0801L
+
   // A5d.2 opt-in physical graphics/compute pipeline overlap and multi-queue
   // async evidence window (0x2360..0x23bf).  Runtime bit A5D2_CTL.bit0 parks a
   // graphics DRAW on its autonomous fixed-function raster/early-Z/ROP stages

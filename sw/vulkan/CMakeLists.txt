@@ -1855,6 +1855,17 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A2h.2 bounded multi-vector message-interrupt table full-RTL
+  # differential: vector/source routing, per-vector pending/W1C/delivered,
+  # mask/enable gating, arbitration, busy/reserved/bad-address faults,
+  # legacy shared-master coexistence, and A2g EVQ/mailbox IRQ -> vector write.
+  add_test(NAME a2h2_mvec_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_a2h2_mvec_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(a2h2_mvec_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A5d.2 opt-in physical graphics/compute overlap full-RTL test: real
   # triangle DRAW parked on fixed-function + independent compute DISPATCHes
   # with byte-exact outputs, independent fences/heads, overlap counters,

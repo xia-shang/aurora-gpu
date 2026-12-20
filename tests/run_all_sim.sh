@@ -271,6 +271,8 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "a2d-qpersist-rtl" "fast" python3 tests/run_a2d_qpersist_sim.py --sim "$SIM"
   run_step "a2e-hwcq-rtl" "fast" python3 tests/run_a2e_hwcq_sim.py --sim "$SIM"
   run_step "a2g-evq-rtl" "fast" python3 tests/run_a2g_evq_sim.py --sim "$SIM"
+  run_step "a2h-protdoor-rtl" "fast" python3 tests/run_a2h_protdoor_sim.py --sim "$SIM"
+  run_step "a2h2-mvec-rtl" "fast" python3 tests/run_a2h2_mvec_sim.py --sim "$SIM"
   run_step "cp-unit" "fast" tests/cp/run.sh
   run_step "cp-context" "fast" tests/cp/run_ctx.sh
   run_step "cp-preempt" "fast" tests/cp/run_preempt.sh

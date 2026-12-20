@@ -64,6 +64,19 @@ object ProtectedDoorbellMsi {
   val MsiBadAddress = 2
   val MsiBusy = 3
   val MsiEnableWithoutAddress = 4
+
+  // A2h.2 bounded multi-vector message-interrupt table constants.
+  val NumVectors = 8
+  val NumSources = 10
+  val SourceFault = 8
+  val SourceExternalIrq = 9
+  val FaultMultiVectorConfig = 0x69
+  val SourceMultiVector = 3
+  val MvReservedBits = 1
+  val MvBadAddress = 2
+  val MvBusy = 3
+  val MvBadVector = 4
+  val MvEnableWithoutAddress = 5
 }
 
 /** Top-only A2h protected doorbell / message-signalled interrupt engine. */
@@ -79,10 +92,14 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
     val extIrq = Input(Bool())
     /** Unmasked pending level view for existing line-IRQ consumers. */
     val irq = Output(Bool())
+    /** Multi-vector unmasked pending level view. */
+    val mvIrq = Output(Bool())
   })
 
   private val hiCopy = ProtectedDoorbellMsi
   private val nQ = hiCopy.NumQueues
+  private val nVec = hiCopy.NumVectors
+  private val nSrc = hiCopy.NumSources
   private val hiWidth = c.addrBits - 32
 
   def zeroExt32(v: UInt): UInt =
@@ -132,8 +149,44 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
   val msiBusy = msiState =/= msiIdle
   val msiEligible = msiPending & ~msiMask & ~msiSent
 
+  // ---------------------------------------- multi-vector message interrupt table
+  val mvEnable = RegInit(false.B)
+  val mvFaultLatched = RegInit(false.B)
+  val mvFaults = RegInit(0.U(32.W))
+  val mvLastFault = RegInit(0.U(32.W))
+  val mvFaultAddr = RegInit(0.U(c.addrBits.W))
+  val mvFaultData = RegInit(0.U(32.W))
+  val mvVecSel = RegInit(0.U(3.W))
+  val mvAddrLo = RegInit(VecInit(Seq.fill(nVec)(0.U(32.W))))
+  val mvData = RegInit(VecInit(Seq.fill(nVec)(0.U(32.W))))
+  val mvVecEnable = RegInit(0.U(nVec.W))
+  val mvVecMask = RegInit(((1 << nVec) - 1).U(nVec.W))
+  val mvVecPending = RegInit(0.U(nVec.W))
+  val mvVecSent = RegInit(0.U(nVec.W))
+  val mvDeliveredVec = RegInit(VecInit(Seq.fill(nVec)(0.U(32.W))))
+  val mvDeliveredTotal = RegInit(0.U(32.W))
+  val mvLastVec = RegInit(0.U(4.W))
+  val mvSrcRoute = RegInit(0.U((3 * nSrc).W))
+  val mvSrcMask = RegInit(((1 << nSrc) - 1).U(nSrc.W))
+  val mvLastSource = RegInit(0.U(17.W))
+  val mvIdle :: mvReq :: mvWait :: Nil = Enum(3)
+  val mvState = RegInit(mvIdle)
+  val mvActiveVec = RegInit(0.U(3.W))
+  val mvActiveAddr = RegInit(0.U(c.addrBits.W))
+  val mvActiveData = RegInit(0.U(32.W))
+  val mvBusy = mvState =/= mvIdle
+  val mvAddrOk = Wire(Vec(nVec, Bool()))
+  for (v <- 0 until nVec) {
+    mvAddrOk(v) := mvAddrLo(v) =/= 0.U &&
+      mvAddrLo(v)(1, 0) === 0.U &&
+      mvAddrLo(v) < hiCopy.MaxMsiAddress.U(32.W)
+  }
+  val mvEligible = mvVecPending & mvVecEnable & ~mvVecMask & ~mvVecSent
+  val legacyCanStart = enableMsi && msiAddrValid && msiEligible.orR
+
   // ------------------------------------------------------------- fault helpers
   val faultPulse = WireDefault(false.B)
+  val mvFaultPulse = WireDefault(false.B)
   val doorbellAccept = WireDefault(false.B)
   def raiseFault(code: Int, source: Int, qid: UInt, detail: Int,
                  addr: UInt, data: UInt): Unit = {
@@ -145,11 +198,23 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
     faultData := data
     faultPulse := true.B
   }
+  def raiseMvFault(code: Int, vec: UInt, detail: Int,
+                   addr: UInt, data: UInt): Unit = {
+    mvFaults := mvFaults + 1.U
+    mvFaultLatched := true.B
+    mvLastFault := Cat(detail.U(8.W), vec.pad(8),
+      hiCopy.SourceMultiVector.U(8.W), code.U(8.W))
+    mvFaultAddr := addr
+    mvFaultData := data
+    mvFaultPulse := true.B
+  }
 
   // --------------------------------------------------------------- host decode
   val hostWr = io.host.valid && io.host.write
   val pendingClear = WireDefault(0.U(2.W))
   val sentClear = WireDefault(0.U(2.W))
+  val mvPendingClear = WireDefault(0.U(nVec.W))
+  val mvSentClear = WireDefault(0.U(nVec.W))
 
   val attrHiRaw = io.host.wdata(31, 24)
   val attrExtraHi = if (hiWidth < 8)
@@ -414,6 +479,132 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
           sentClear := w(1, 0)
         }
       }
+
+      // ---------------------------------------- A2h.2 multi-vector registers
+      is(HostRegs.A2H_MV_CTL.U(16.W)) {
+        val w = io.host.wdata
+        when(w(31, 2).orR) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, 0xFF.U(8.W),
+            hiCopy.MvReservedBits, zeroExt32(mvAddrLo(mvVecSel)), w)
+        }.otherwise {
+          mvEnable := w(0)
+          when(w(1)) {
+            mvFaultLatched := false.B
+            mvLastFault := 0.U
+            mvFaultAddr := 0.U
+            mvFaultData := 0.U
+          }
+        }
+      }
+
+      is(HostRegs.A2H_MV_VEC_SEL.U(16.W)) {
+        val w = io.host.wdata
+        when(w(31, 3).orR) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, w(7, 0),
+            hiCopy.MvBadVector, 0.U(c.addrBits.W), w)
+        }.otherwise {
+          mvVecSel := w(2, 0)
+        }
+      }
+
+      is(HostRegs.A2H_MV_VEC_ADDR_LO.U(16.W)) {
+        val w = io.host.wdata
+        when(mvBusy) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, mvVecSel,
+            hiCopy.MvBusy, mvActiveAddr, w)
+        }.elsewhen(w === 0.U || w(1, 0) =/= 0.U ||
+            w >= hiCopy.MaxMsiAddress.U(32.W)) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, mvVecSel,
+            hiCopy.MvBadAddress, zeroExt32(w), w)
+        }.otherwise {
+          mvAddrLo(mvVecSel) := w
+        }
+      }
+
+      is(HostRegs.A2H_MV_VEC_ADDR_HI.U(16.W)) {
+        val w = io.host.wdata
+        val cand: UInt = if (c.addrBits > 32)
+          Cat(w(hiWidth - 1, 0), mvAddrLo(mvVecSel))
+        else zeroExt32(mvAddrLo(mvVecSel))
+        when(mvBusy) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, mvVecSel,
+            hiCopy.MvBusy, mvActiveAddr, w)
+        }.elsewhen(w =/= 0.U) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, mvVecSel,
+            hiCopy.MvBadAddress, cand, w)
+        }
+      }
+
+      is(HostRegs.A2H_MV_VEC_DATA.U(16.W)) {
+        val w = io.host.wdata
+        when(mvBusy) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, mvVecSel,
+            hiCopy.MvBusy, mvActiveAddr, w)
+        }.otherwise {
+          mvData(mvVecSel) := w
+        }
+      }
+
+      is(HostRegs.A2H_MV_VEC_ENABLE.U(16.W)) {
+        val w = io.host.wdata
+        val req = w(nVec - 1, 0)
+        val badEnable = VecInit((0 until nVec).map(i =>
+          req(i) && !mvAddrOk(i))).asUInt
+        when(w(31, nVec).orR) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, 0xFF.U(8.W),
+            hiCopy.MvReservedBits, zeroExt32(mvAddrLo(mvVecSel)), w)
+        }.elsewhen(badEnable.orR) {
+          val bv = PriorityEncoder(badEnable)
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, bv,
+            hiCopy.MvEnableWithoutAddress, zeroExt32(mvAddrLo(bv)), w)
+        }.otherwise {
+          mvVecEnable := req
+        }
+      }
+
+      is(HostRegs.A2H_MV_VEC_MASK.U(16.W)) {
+        val w = io.host.wdata
+        when(w(31, nVec).orR) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, 0xFF.U(8.W),
+            hiCopy.MvReservedBits, zeroExt32(mvAddrLo(mvVecSel)), w)
+        }.otherwise {
+          mvVecMask := w(nVec - 1, 0)
+        }
+      }
+
+      is(HostRegs.A2H_MV_VEC_ACK.U(16.W)) {
+        val w = io.host.wdata
+        when(mvBusy) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, mvActiveVec,
+            hiCopy.MvBusy, mvActiveAddr, w)
+        }.elsewhen(w(31, nVec).orR) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, 0xFF.U(8.W),
+            hiCopy.MvReservedBits, zeroExt32(mvAddrLo(mvVecSel)), w)
+        }.otherwise {
+          mvPendingClear := w(nVec - 1, 0)
+          mvSentClear := w(nVec - 1, 0)
+        }
+      }
+
+      is(HostRegs.A2H_MV_SRC_ROUTE.U(16.W)) {
+        val w = io.host.wdata
+        when(w(31, 3 * nSrc).orR) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, 0xFF.U(8.W),
+            hiCopy.MvReservedBits, zeroExt32(mvAddrLo(mvVecSel)), w)
+        }.otherwise {
+          mvSrcRoute := w(3 * nSrc - 1, 0)
+        }
+      }
+
+      is(HostRegs.A2H_MV_SRC_MASK.U(16.W)) {
+        val w = io.host.wdata
+        when(w(31, nSrc).orR) {
+          raiseMvFault(hiCopy.FaultMultiVectorConfig, 0xFF.U(8.W),
+            hiCopy.MvReservedBits, zeroExt32(mvAddrLo(mvVecSel)), w)
+        }.otherwise {
+          mvSrcMask := w(nSrc - 1, 0)
+        }
+      }
     }
   }
 
@@ -427,9 +618,43 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
   val sentSet = Mux(deliveryDone, msiActiveMask, 0.U(2.W))
   msiSent := (msiSent & ~sentClear) | sentSet
 
+  // ---------------------------------------- multi-vector event routing/pending
+  val mvSrcRouteVec = Wire(Vec(nSrc, UInt(3.W)))
+  for (s <- 0 until nSrc) {
+    mvSrcRouteVec(s) := mvSrcRoute(3 * s + 2, 3 * s)
+  }
+  val mvSrcEvt = Wire(Vec(nSrc, Bool()))
+  for (q <- 0 until nVec) {
+    mvSrcEvt(q) := doorbellAccept && dbQidIdx === q.U
+  }
+  mvSrcEvt(hiCopy.SourceFault) := faultPulse || mvFaultPulse
+  mvSrcEvt(hiCopy.SourceExternalIrq) := extIrqRise
+  val mvSrcActive = Wire(Vec(nSrc, Bool()))
+  for (s <- 0 until nSrc) {
+    mvSrcActive(s) := mvSrcEvt(s) && !mvSrcMask(s)
+  }
+  val mvPendingSetVec = Wire(Vec(nVec, Bool()))
+  for (v <- 0 until nVec) {
+    mvPendingSetVec(v) := (0 until nSrc).map(s =>
+      mvSrcActive(s) && mvSrcRouteVec(s) === v.U).reduce(_ || _)
+  }
+  val mvPendingSet = mvPendingSetVec.asUInt
+  mvVecPending := (mvVecPending & ~mvPendingClear) | mvPendingSet
+  val mvSrcAny = mvSrcActive.asUInt.orR
+  val mvSrcIdx = PriorityEncoder(mvSrcActive.asUInt)
+  when(mvSrcAny) {
+    mvLastSource := Cat(1.U(1.W), 0.U(5.W), mvSrcRouteVec(mvSrcIdx),
+      0.U(4.W), mvSrcIdx)
+  }
+
+  val mvDeliveryDone = (mvState === mvWait) && io.mem.resp.valid
+  val mvSentSet = Mux(mvDeliveryDone, UIntToOH(mvActiveVec, nVec),
+    0.U(nVec.W))
+  mvVecSent := (mvVecSent & ~mvSentClear) | mvSentSet
+
   // ---------------------------------------------------------- message write FSM
   when(msiState === msiIdle) {
-    when(enableMsi && msiAddrValid && msiEligible.orR) {
+    when(legacyCanStart && !mvBusy) {
       msiActiveMask := Mux(msiEligible(0), 1.U(2.W), 2.U(2.W))
       msiActiveAddr := zeroExt32(msiAddrLo)
       msiActiveData := msiData
@@ -444,14 +669,39 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
     }
   }
 
+  // Multi-vector delivery: lowest eligible vector, sharing the line master
+  // with the legacy single-vector path (legacy wins when both are eligible).
+  when(mvState === mvIdle) {
+    when(mvEnable && msiState === msiIdle && !legacyCanStart &&
+        mvEligible.orR) {
+      val v = PriorityEncoder(mvEligible)
+      mvActiveVec := v
+      mvActiveAddr := zeroExt32(mvAddrLo(v))
+      mvActiveData := mvData(v)
+      mvState := mvReq
+    }
+  }.elsewhen(mvState === mvReq) {
+    when(io.mem.req.fire) { mvState := mvWait }
+  }.elsewhen(mvState === mvWait) {
+    when(io.mem.resp.valid) {
+      mvState := mvIdle
+      mvDeliveredVec(mvActiveVec) := mvDeliveredVec(mvActiveVec) + 1.U
+      mvDeliveredTotal := mvDeliveredTotal + 1.U
+      mvLastVec := Cat(1.U(1.W), mvActiveVec)
+    }
+  }
+
   // A real 64-byte line write with exactly one 4-byte word strobe.
-  val wordIdx = msiActiveAddr(5, 2)
-  val lineAddr = Cat(msiActiveAddr(c.addrBits - 1, 6), 0.U(6.W))
+  val useMvMem = mvState =/= mvIdle
+  val activeAddr = Mux(useMvMem, mvActiveAddr, msiActiveAddr)
+  val activeData = Mux(useMvMem, mvActiveData, msiActiveData)
+  val wordIdx = activeAddr(5, 2)
+  val lineAddr = Cat(activeAddr(c.addrBits - 1, 6), 0.U(6.W))
   val lineData = VecInit((0 until 16).map(i =>
-    Mux(wordIdx === i.U, msiActiveData, 0.U(32.W)))).asUInt
+    Mux(wordIdx === i.U, activeData, 0.U(32.W)))).asUInt
   val lineStrb = VecInit((0 until 16).map(i =>
     Mux(wordIdx === i.U, 15.U(4.W), 0.U(4.W)))).asUInt
-  io.mem.req.valid := msiState === msiReq
+  io.mem.req.valid := (msiState === msiReq) || (mvState === mvReq)
   io.mem.req.bits.write := true.B
   io.mem.req.bits.addr := lineAddr
   io.mem.req.bits.data := lineData
@@ -465,7 +715,7 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
   io.mem.req.bits.atomicSigned := false.B
   io.mem.req.bits.sectorMask := MemSector.full(c)
   io.mem.req.bits.cachePolicy := 0.U
-  io.mem.resp.ready := msiState === msiWait
+  io.mem.resp.ready := (msiState === msiWait) || (mvState === mvWait)
 
   // ------------------------------------------------------------- host readback
   val qStateSelected = Cat(qTail(qSel), qLastReason(qSel), qGen(qSel),
@@ -477,6 +727,12 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
   val qBaseSelected = qBase(qSel)(31, 0)
   val irqLine = (msiPending & ~msiMask).orR
   io.irq := irqLine
+  val mvIrqLine = (mvVecPending & mvVecEnable & ~mvVecMask).orR
+  io.mvIrq := mvIrqLine
+  val mvStatus = Cat(0.U(25.W), mvIrqLine, mvFaultLatched, mvBusy,
+    mvEligible.orR, mvVecPending.orR, mvVecEnable.orR, mvEnable)
+  val mvSelectedState = Cat(0.U(28.W), mvVecSent(mvVecSel),
+    mvVecPending(mvVecSel), mvVecMask(mvVecSel), mvVecEnable(mvVecSel))
 
   io.host.rdata := MuxLookup(io.host.addr, 0.U(32.W))(Seq(
     HostRegs.A2H_CAP.U(16.W) -> HostRegs.A2H_CAP_VALUE.U(32.W),
@@ -505,7 +761,31 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
     HostRegs.A2H_MSI_MASK.U(16.W) -> Cat(0.U(30.W), msiMask),
     HostRegs.A2H_MSI_PENDING.U(16.W) -> Cat(0.U(30.W), msiPending),
     HostRegs.A2H_MSI_ACK.U(16.W) -> 0.U(32.W),
-    HostRegs.A2H_MSI_DELIVERED.U(16.W) -> msiDelivered
+    HostRegs.A2H_MSI_DELIVERED.U(16.W) -> msiDelivered,
+    HostRegs.A2H_MV_CAP.U(16.W) -> HostRegs.A2H_MV_CAP_VALUE.U(32.W),
+    HostRegs.A2H_MV_CTL.U(16.W) -> Cat(0.U(31.W), mvEnable),
+    HostRegs.A2H_MV_STATUS.U(16.W) -> mvStatus,
+    HostRegs.A2H_MV_FAULTS.U(16.W) -> mvFaults,
+    HostRegs.A2H_MV_LAST_FAULT.U(16.W) -> mvLastFault,
+    HostRegs.A2H_MV_FAULT_ADDR_LO.U(16.W) -> mvFaultAddr(31, 0),
+    HostRegs.A2H_MV_FAULT_ADDR_HI.U(16.W) -> readHi(mvFaultAddr),
+    HostRegs.A2H_MV_FAULT_DATA.U(16.W) -> mvFaultData,
+    HostRegs.A2H_MV_VEC_SEL.U(16.W) -> Cat(0.U(29.W), mvVecSel),
+    HostRegs.A2H_MV_VEC_ADDR_LO.U(16.W) -> mvAddrLo(mvVecSel),
+    HostRegs.A2H_MV_VEC_ADDR_HI.U(16.W) -> 0.U(32.W),
+    HostRegs.A2H_MV_VEC_DATA.U(16.W) -> mvData(mvVecSel),
+    HostRegs.A2H_MV_VEC_ENABLE.U(16.W) -> Cat(0.U(24.W), mvVecEnable),
+    HostRegs.A2H_MV_VEC_MASK.U(16.W) -> Cat(0.U(24.W), mvVecMask),
+    HostRegs.A2H_MV_VEC_PENDING.U(16.W) -> Cat(0.U(24.W), mvVecPending),
+    HostRegs.A2H_MV_VEC_ACK.U(16.W) -> 0.U(32.W),
+    HostRegs.A2H_MV_VEC_DELIVERED.U(16.W) -> mvDeliveredVec(mvVecSel),
+    HostRegs.A2H_MV_VEC_STATE.U(16.W) -> mvSelectedState,
+    HostRegs.A2H_MV_SRC_ROUTE.U(16.W) -> Cat(0.U(2.W), mvSrcRoute),
+    HostRegs.A2H_MV_SRC_MASK.U(16.W) -> Cat(0.U(22.W), mvSrcMask),
+    HostRegs.A2H_MV_DELIVERED_TOTAL.U(16.W) -> mvDeliveredTotal,
+    HostRegs.A2H_MV_LAST_VEC.U(16.W) -> mvLastVec.pad(32),
+    HostRegs.A2H_MV_LAST_SOURCE.U(16.W) -> mvLastSource.pad(32),
+    HostRegs.A2H_MV_RESERVED.U(16.W) -> 0.U(32.W)
   ))
   io.host.ready := true.B
 }
