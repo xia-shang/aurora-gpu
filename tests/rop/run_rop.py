@@ -67,6 +67,7 @@ from test_rop_model import (  # noqa: E402
     STENCIL_INCR_WRAP,
     STENCIL_INVERT,
     STENCIL_KEEP,
+    STENCIL_LESS,
     STENCIL_REPLACE,
     STENCIL_ZERO,
     Fragment,
@@ -1151,13 +1152,13 @@ def build_jobs(mem: bytearray) -> list[Job]:
     ))
     base += 0x100
     jobs.append(Job(
-        label="Hi-Z with stencil-aware early-Z rejected",
+        label="Hi-Z with mutating stencil-aware early-Z rejected",
         frag_base=base, fragments=[Fragment(0, 0, depth=10)],
         width=8, height=8, depth_format=DEPTH_D24S8,
         stencil_base=STENCIL_BASE, depth_enable=True, depth_write=False,
         depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
         stencil_enable=True, stencil_func=STENCIL_ALWAYS,
-        stencil_write_mask=0x00,
+        stencil_write_mask=0xFF, stencil_sfail=STENCIL_REPLACE,
     ))
     base += 0x100
 
@@ -1341,14 +1342,201 @@ def build_jobs(mem: bytearray) -> list[Job]:
         ))
         base += 0x100
 
+    # G6.3f directed coverage: non-monotone exact early-Z compares and
+    # stencil-aware conservative multi-level Hi-Z (all-pass/all-fail/partial
+    # tiles, 1x and per-sample 4x/8x, D24S8 and D32S8). Fragment staging uses
+    # the disjoint 0xC000..0x10000 window so later jobs cannot overwrite the
+    # earlier jobs' records before the sequential run executes.
+    new_frag = 0xC000
+
+    def alloc_frags(n: int, samples: int = 1) -> int:
+        nonlocal new_frag
+        stride = 128 if samples >= 4 else 64
+        b = new_frag
+        new_frag += ((n * stride + 63) // 64) * 64
+        return b
+
+    # Exact non-monotone early-Z point tests at 1x plus a late-Z replay.
+    jobs.append(Job(
+        label="G6.3f 1x seed depth 100", frag_base=0,
+        fragments=[], frag_count=0, width=8, height=4, clear_mask=2,
+        clear_depth=100))
+    nonmono = [
+        ("EQUAL", DEPTH_EQUAL, (100, 99, 101, 100), 2),
+        ("NOTEQUAL", DEPTH_NOTEQUAL, (100, 99, 101, 100), 2),
+        ("NEVER", DEPTH_NEVER, (100, 99, 101, 100), 0),
+    ]
+    for label, func, depths, survivors in nonmono:
+        frags = [Fragment(i, 0, depth=d, color=rgba(i, 1, 2, 0xFF))
+                 for i, d in enumerate(depths)]
+        fb = alloc_frags(len(frags))
+        jobs.append(Job(
+            label=f"G6.3f 1x early-Z {label} exact point",
+            frag_base=fb, fragments=frags, width=8, height=4,
+            depth_enable=True, depth_write=False, depth_func=func,
+            early_z=True, count_out=0x1F800))
+        if func != DEPTH_NEVER:
+            jobs.append(Job(
+                label=f"G6.3f 1x late-Z replay over {label} survivors",
+                frag_base=fb, fragments=[], frag_count=survivors,
+                width=8, height=4, depth_enable=True, depth_write=True,
+                depth_func=func))
+    frags = [Fragment(i, 0, depth=d, color=rgba(i, 3, 4, 0xFF))
+             for i, d in enumerate((100, 89, 111, 90))]
+    jobs.append(Job(
+        label="G6.3f 1x early-Z ALWAYS bounds+bias",
+        frag_base=alloc_frags(len(frags)), fragments=frags,
+        width=8, height=4, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_ALWAYS, early_z=True, depth_bounds_enable=True,
+        depth_bounds_min=90, depth_bounds_max=110, count_out=0x1F800))
+
+    # Stencil-aware Hi-Z at 1x on both stencil formats: an all-fail stencil
+    # tile rejects despite passing depth; an all-pass tile rejects on depth.
+    for fmt, flabel in ((DEPTH_D24S8, "D24S8"), (DEPTH_D32, "D32S8")):
+        jobs.append(Job(
+            label=f"G6.3f 1x {flabel} seed depth+stencil",
+            frag_base=0, fragments=[], frag_count=0, width=8, height=8,
+            depth_format=fmt, stencil_base=STENCIL_BASE, clear_mask=0x6,
+            clear_depth=100, clear_stencil=0x40))
+        frags = [Fragment(x, 1, depth=50, color=rgba(x, 5, 6, 0xFF))
+                 for x in range(4)]
+        jobs.append(Job(
+            label=f"G6.3f 1x {flabel} Hi-Z stencil all-fail tile",
+            frag_base=alloc_frags(len(frags)), fragments=frags,
+            width=8, height=8, depth_format=fmt, stencil_base=STENCIL_BASE,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            stencil_enable=True, stencil_func=STENCIL_LESS,
+            stencil_ref=0x50, stencil_read_mask=0xFF,
+            stencil_write_mask=0x00, early_z=True, hiz_enable=True,
+            count_out=0x1F800))
+        frags = [Fragment(x, 2, depth=150, color=rgba(x, 7, 8, 0xFF))
+                 for x in range(4)]
+        jobs.append(Job(
+            label=f"G6.3f 1x {flabel} Hi-Z stencil all-pass depth-fail",
+            frag_base=alloc_frags(len(frags)), fragments=frags,
+            width=8, height=8, depth_format=fmt, stencil_base=STENCIL_BASE,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            stencil_enable=True, stencil_func=STENCIL_EQUAL,
+            stencil_ref=0x40, stencil_read_mask=0xFF,
+            stencil_write_mask=0x00, early_z=True, hiz_enable=True,
+            count_out=0x1F800))
+        jobs.append(Job(
+            label=f"G6.3f 1x {flabel} patch stencil pixel 1 to 0x50",
+            frag_base=alloc_frags(1), fragments=[Fragment(1, 3, depth=0)],
+            width=8, height=8, depth_format=fmt, stencil_base=STENCIL_BASE,
+            depth_enable=False, depth_write=False, depth_func=DEPTH_ALWAYS,
+            stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+            stencil_ref=0x50, stencil_write_mask=0xFF,
+            stencil_zpass=STENCIL_REPLACE, write_mask=0x0))
+        frags = [
+            Fragment(0, 3, depth=50, color=rgba(1, 0, 0, 0xFF)),
+            Fragment(1, 3, depth=50, color=rgba(0, 1, 0, 0xFF)),
+            Fragment(0, 3, depth=150, color=rgba(0, 0, 1, 0xFF)),
+        ]
+        jobs.append(Job(
+            label=f"G6.3f 1x {flabel} Hi-Z partial stencil fallback+exact",
+            frag_base=alloc_frags(len(frags)), fragments=frags,
+            width=8, height=8, depth_format=fmt, stencil_base=STENCIL_BASE,
+            depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+            stencil_enable=True, stencil_func=STENCIL_EQUAL,
+            stencil_ref=0x50, stencil_read_mask=0xFF,
+            stencil_write_mask=0x00, early_z=True, hiz_enable=True,
+            count_out=0x1F800))
+
+    # Per-sample 4x/8x non-monotone early-Z exact tests and stencil-aware Hi-Z.
+    for samples in (4, 8):
+        mask = (1 << samples) - 1
+        jobs.append(Job(
+            label=f"G6.3f {samples}x seed depth 100", frag_base=0,
+            fragments=[], frag_count=0, width=8, height=4,
+            samples=samples, sample_mask=mask, clear_mask=2,
+            clear_depth=100))
+        frags = [
+            Fragment(0, 0, depth=999, color=rgba(1, 2, 3, 4),
+                     coverage=mask,
+                     sample_depths=tuple([100] * samples)),
+            Fragment(1, 0, depth=999, color=rgba(5, 6, 7, 8),
+                     coverage=mask,
+                     sample_depths=tuple([99] * samples)),
+        ]
+        for label, func in (("EQUAL", DEPTH_EQUAL),
+                            ("NOTEQUAL", DEPTH_NOTEQUAL)):
+            fb = alloc_frags(len(frags), samples)
+            jobs.append(Job(
+                label=f"G6.3f {samples}x early-Z {label} exact",
+                frag_base=fb, fragments=frags, width=8, height=4,
+                samples=samples, sample_mask=mask, depth_enable=True,
+                depth_write=False, depth_func=func, early_z=True,
+                count_out=0x1F800))
+        for fmt, flabel in ((DEPTH_D24S8, "D24S8"), (DEPTH_D32, "D32S8")):
+            jobs.append(Job(
+                label=f"G6.3f {samples}x {flabel} seed depth+stencil",
+                frag_base=0, fragments=[], frag_count=0, width=8, height=4,
+                samples=samples, sample_mask=mask, depth_format=fmt,
+                stencil_base=STENCIL_BASE, clear_mask=0x6,
+                clear_depth=100, clear_stencil=0x40))
+            frags = [
+                Fragment(p, 0, depth=999, coverage=mask,
+                         sample_depths=tuple([50] * samples))
+                for p in range(2)
+            ]
+            jobs.append(Job(
+                label=f"G6.3f {samples}x {flabel} Hi-Z stencil all-fail",
+                frag_base=alloc_frags(len(frags), samples), fragments=frags,
+                width=8, height=4, samples=samples, sample_mask=mask,
+                depth_format=fmt, stencil_base=STENCIL_BASE,
+                depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+                stencil_enable=True, stencil_func=STENCIL_LESS,
+                stencil_ref=0x50, stencil_read_mask=0xFF,
+                stencil_write_mask=0x00, early_z=True, hiz_enable=True,
+                count_out=0x1F800))
+            frags = [
+                Fragment(p, 1, depth=999, coverage=mask,
+                         sample_depths=tuple([150] * samples))
+                for p in range(2)
+            ]
+            jobs.append(Job(
+                label=f"G6.3f {samples}x {flabel} Hi-Z stencil all-pass dfail",
+                frag_base=alloc_frags(len(frags), samples), fragments=frags,
+                width=8, height=4, samples=samples, sample_mask=mask,
+                depth_format=fmt, stencil_base=STENCIL_BASE,
+                depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+                stencil_enable=True, stencil_func=STENCIL_EQUAL,
+                stencil_ref=0x40, stencil_read_mask=0xFF,
+                stencil_write_mask=0x00, early_z=True, hiz_enable=True,
+                count_out=0x1F800))
+            jobs.append(Job(
+                label=f"G6.3f {samples}x {flabel} patch stencil sample 1",
+                frag_base=alloc_frags(1, samples),
+                fragments=[Fragment(0, 2, depth=0, coverage=0x2,
+                                    sample_depths=tuple([0] * samples))],
+                width=8, height=4, samples=samples, sample_mask=mask,
+                depth_format=fmt, stencil_base=STENCIL_BASE,
+                depth_enable=False, depth_write=False, depth_func=DEPTH_ALWAYS,
+                stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+                stencil_ref=0x50, stencil_write_mask=0xFF,
+                stencil_zpass=STENCIL_REPLACE, write_mask=0x0))
+            frags = [
+                Fragment(0, 2, depth=999, color=rgba(1, 0, 0, 0xFF),
+                         coverage=0x2, sample_depths=tuple([50] * samples)),
+                Fragment(0, 2, depth=999, color=rgba(0, 1, 0, 0xFF),
+                         coverage=0x1, sample_depths=tuple([50] * samples)),
+            ]
+            jobs.append(Job(
+                label=f"G6.3f {samples}x {flabel} Hi-Z partial stencil exact",
+                frag_base=alloc_frags(len(frags), samples), fragments=frags,
+                width=8, height=4, samples=samples, sample_mask=mask,
+                depth_format=fmt, stencil_base=STENCIL_BASE,
+                depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+                stencil_enable=True, stencil_func=STENCIL_EQUAL,
+                stencil_ref=0x50, stencil_read_mask=0xFF,
+                stencil_write_mask=0x00, early_z=True, hiz_enable=True,
+                count_out=0x1F800))
+
     # Negative loud matrix for the MSAA extension: every configuration faults
     # 3 before touching memory.
     neg = base
     neg_cases = [
-        ("MSAA early-Z EQUAL rejected",
-         dict(samples=4, early_z=True, depth_func=DEPTH_EQUAL)),
-        ("MSAA early-Z NEVER rejected",
-         dict(samples=4, early_z=True, depth_func=DEPTH_NEVER)),
         ("MSAA early-Z clear rejected",
          dict(samples=4, early_z=True, clear_mask=0x2)),
         ("MSAA early-Z resolve rejected",
@@ -1362,15 +1550,24 @@ def build_jobs(mem: bytearray) -> list[Job]:
          dict(samples=4, early_z=True, depth_format=DEPTH_D24S8,
               stencil_base=STENCIL_BASE, stencil_enable=True,
               stencil_write_mask=0xFF, stencil_zpass=STENCIL_INCR_SAT)),
-        ("MSAA Hi-Z stencil rejected",
+        ("MSAA Hi-Z mutating stencil rejected",
          dict(samples=4, early_z=True, hiz_enable=True,
               depth_format=DEPTH_D24S8, stencil_base=STENCIL_BASE,
-              stencil_enable=True, stencil_write_mask=0x00)),
+              stencil_enable=True, stencil_write_mask=0xFF,
+              stencil_zpass=STENCIL_INCR_SAT)),
         ("MSAA Hi-Z depth write rejected",
          dict(samples=4, early_z=True, hiz_enable=True, depth_write=True)),
-        ("MSAA Hi-Z non-monotone rejected",
+        ("MSAA Hi-Z EQUAL rejected",
+         dict(samples=4, early_z=True, hiz_enable=True,
+              depth_func=DEPTH_EQUAL)),
+        ("MSAA Hi-Z NEVER rejected",
+         dict(samples=4, early_z=True, hiz_enable=True,
+              depth_func=DEPTH_NEVER)),
+        ("MSAA Hi-Z NOTEQUAL rejected",
          dict(samples=4, early_z=True, hiz_enable=True,
               depth_func=DEPTH_NOTEQUAL)),
+        ("invalid depth format rejected",
+         dict(samples=4, early_z=False, depth_format=3)),
     ]
     for label, kw in neg_cases:
         args = dict(width=8, height=4, frag_base=neg, frag_count=1,
@@ -1601,8 +1798,29 @@ def random_differential(trials: int, seed: int = 0x5EED) -> int:
                                      DEPTH_NOTEQUAL, DEPTH_NEVER])
         else:
             depth_func = rng.randrange(8)
+        stencil_func = rng.randrange(8)
+        stencil_ref = rng.randrange(256)
+        stencil_read_mask = rng.randrange(256)
+        stencil_write_mask = rng.randrange(256)
+        stencil_sfail = rng.randrange(8)
+        stencil_zfail = rng.randrange(8)
+        stencil_zpass = rng.randrange(8)
+        # Bias early-Z trials toward the invariant stencil encodings so both
+        # stencil-aware exact early-Z and stencil-aware Hi-Z are exercised;
+        # mutating stencil states still occur and must fault loudly.
+        if early_z and stencil_enable and rng.random() < 0.65:
+            if rng.random() < 0.5:
+                stencil_write_mask = 0
+            else:
+                stencil_sfail = STENCIL_KEEP
+                stencil_zfail = STENCIL_KEEP
+                stencil_zpass = STENCIL_KEEP
+        stencil_ok = (not stencil_enable or stencil_write_mask == 0 or
+                      (stencil_sfail == STENCIL_KEEP and
+                       stencil_zfail == STENCIL_KEEP and
+                       stencil_zpass == STENCIL_KEEP))
         hiz_enable = (early_z and depth_enable and not depth_write and
-                      not stencil_enable and
+                      stencil_ok and
                       depth_func in (DEPTH_LESS, DEPTH_LEQUAL,
                                      DEPTH_GREATER, DEPTH_GEQUAL) and
                       rng.random() < 0.45)
@@ -1649,11 +1867,11 @@ def random_differential(trials: int, seed: int = 0x5EED) -> int:
             write_mask=rng.randrange(16),
             color_format=color_format, depth_format=depth_format,
             stencil_enable=stencil_enable,
-            stencil_func=rng.randrange(8), stencil_ref=rng.randrange(256),
-            stencil_read_mask=rng.randrange(256),
-            stencil_write_mask=rng.randrange(256),
-            stencil_sfail=rng.randrange(8), stencil_zfail=rng.randrange(8),
-            stencil_zpass=rng.randrange(8), stencil_base=STENCIL_BASE,
+            stencil_func=stencil_func, stencil_ref=stencil_ref,
+            stencil_read_mask=stencil_read_mask,
+            stencil_write_mask=stencil_write_mask,
+            stencil_sfail=stencil_sfail, stencil_zfail=stencil_zfail,
+            stencil_zpass=stencil_zpass, stencil_base=STENCIL_BASE,
             clear_mask=clear_mask,
             clear_color0=rng.getrandbits(32),
             clear_color1=rng.getrandbits(32),

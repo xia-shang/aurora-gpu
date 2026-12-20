@@ -1778,8 +1778,12 @@ multi-level conservative Hi-Z pyramid (8×8 base plus 16×16/32×32 reductions),
 inclusive depth bounds, constant bias and depth clamp. G6.3e extends the same
 contract to fixed-pattern 4×/8× MSAA with per-sample coverage, depth, stencil
 compare/read masks, bounds/bias and per-sample conservative multi-level Hi-Z.
-Still open: non-monotone early-Z compares, stencil-mutating early-Z shadow
-state, geometry/tessellation, and CTS. **G6.5i averaged centroid + bounded
+G6.3f extends Hi-Z with bounded per-tile masked stencil min/max for invariant
+stencil states (rejecting only when no covered sample can pass both depth and
+stencil) and enables exact per-fragment/per-sample early-Z point tests for all
+eight depth compares, including EQUAL/NOTEQUAL/NEVER; NOTEQUAL with same-draw
+depth writes defers loudly, and Hi-Z remains monotone-only. Still open:
+stencil-mutating early-Z shadow state, geometry/tessellation, and CTS. **G6.5i averaged centroid + bounded
 MSAA derivatives** (G6.5i) are implemented across the host RefBackend and RTL
 rasterizer/ICD/SimBackend; arbitrary coverage subsets, ROP throughput and
 CTS remain open. The**G6.6b/c/d/e increments** now run class-5 `TEX`/`TXL`/`TLD` on the RTL
@@ -2565,9 +2569,11 @@ survives iff at least one covered sample passes and survivors compact in place.
 Hi-Z builds its job-local 8×8/16×16/32×32 tile bounds over every stored sample
 and rejects only when every covered unmasked sample provably fails the monotone
 compare (visible-sample rescue and uncovered-sample non-rescue). Clear/resolve,
-NEVER/EQUAL/NOTEQUAL, mutating stencil state, stencil+Hi-Z, depth-writing Hi-Z,
-alpha-to-coverage/alpha-to-one, `>128×128` Hi-Z grids fault 3 or defer loudly;
-derivative-producing records stay on late-Z. Evidence: `tests.test_rop_model`
+NEVER/EQUAL/NOTEQUAL with Hi-Z, mutating stencil state, invariant-stencil
+all-fail Hi-Z tile cases, depth-writing Hi-Z, alpha-to-coverage/alpha-to-one,
+`>128×128` Hi-Z grids fault 3 or defer loudly while G6.3f makes every depth
+compare an exact early-Z point test; derivative-producing records stay on
+late-Z. Evidence: `tests.test_rop_model`
 passes 101 tests; `tests/rop/run_rop.py --random 100` passes 120/120 directed
 plus 100/100 seeded random jobs with 40,680 cycles (705 fragment-path fragments
 in 32,434 cycles, 11,727 clear target-pixels in 8,246 cycles);
@@ -2579,6 +2585,8 @@ early-Z `272/272/0` (far) and `272/119/153` (near) plus Hi-Z `4/0`+`1/1`
 rejections and levels 3; fresh default build 435.795 s; Python suite 561 tests / 5
 skipped in 6.10 s; host CTest `-E 'sim|rtl'` 55 rows: 54 passed + `cts_deqp_api`
 skip in 46.62 s; CTest json-v1 133 rows / 76 skip rows.
+
+**G6.3f stencil-aware conservative Hi-Z + non-monotone early-Z evidence.** The ROP's three Hi-Z levels carry 80-bit job-local entries (32-bit depth min/max plus 8-bit masked stencil min/max per tile) for invariant D24S8/D32S8 stencil states; a tile rejects a fragment only when every covered unmasked sample fails the monotone depth bound or the tile stencil bounds prove every stored stencil value fails the stencil compare, so no covered sample can pass both. All eight depth compares are exact per-fragment/per-sample early-Z point tests (EQUAL/NOTEQUAL/NEVER/ALWAYS); NOTEQUAL with same-draw depth writes defers loudly in the ICD, and non-monotone Hi-Z or mutating stencil ops fault 3. Evidence: `tests.test_rop_model` passes 107 tests; standalone ROP bench passes 164/164 directed + 100/100 seeded random jobs in 47,377 cycles (781 fragment-path fragments in 38,537 cycles, 12,079 clear target-pixels in 8,840 cycles), including D24S8/D32S8 all-pass/all-fail/partial/multi-level stencil Hi-Z at 1×/4×/8×, all eight stencil compares, bounds/bias and the fault-3 matrix; full Python suite 589 tests / 5 skipped OK in 6.85 s; host CTest `-E 'sim|rtl'` 57 rows: 55 passed + 2 skipped (`shared_mmu_unit`, `cts_deqp_api`) in 40.80 s, CTest json-v1 145 rows / 86 skip rows (unchanged), `earlyz_stencil_host` PASS 1.02 s with the new G6.3f second pass. Raw host-window RTL `tests/graphics/run_msaa.py --only-earlyz-raw --sim build/obj_dir/aurora_sim` PASS in 183.36 s: 4×/8× EQUAL `1/1/1`, NOTEQUAL `1/1/1`, NEVER `0/2/0`, ALWAYS bounds+bias `2/1/2`; D24S8/D32S8 stencil all-fail `0/2/0` (`hz=1/L2=1/skip=2`), all-pass depth-fail `0/2/0`, and partial stencil fallback `1/1/1` (`hz=0/L2=0/skip=0`) match the independent model dump-for-dump through the full simulator host window. Fresh `JOBS=2 scripts/build_sim.sh` exit 0: block `CU` 250.780 s, `ROP` 9.935 s, ABI `L2 251 / GpuMcu 215 / CP 391 / ROP 106 / CU 173` OK, Verilator wall 593.085 s (elab 11.918, cvt 29.848, bld 532.607; 253.018 MB sources, 69 modules, 303 C++ files, 2,300.492 MB alloc). Defaults on the fresh model: smoke `vecadd` 1,018 / `saxpy` 6,138 / `shared_reduce` 3,066 cycles (1,536 words each); G3 `g3_warp_dual` 1,016, `g3_dual_mem` 297 grid cycles / `max_pending=2`, `g3_smem_bank` 1,016, divergence/peel 1,016 + fault code 1; L1D/L1I/L2 sources untouched (410/306/1,064-cycle contracts). The long full-ICD `earlyz_stencil_rtl` row was not rerun beyond host and bounded raw rows.
 
 **Deliverables:** primitive assembly; rasterizer v2; ROP v2; MSAA; TMU;
 RTL graphics through the ICD. **Exit criteria:** (a) triangle/cube/textured/

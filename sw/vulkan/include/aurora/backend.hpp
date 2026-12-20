@@ -1140,17 +1140,21 @@ struct RopJob {
     uint64_t resolve_base2 = 0;
     uint64_t resolve_base3 = 0;
     bool resolve_enable = false;
-    // G6.3: test-only pass. The ROP tests depth and (with stencil enabled,
-    // and the stencil attachment invariant across the pass) stencil, compacts
-    // surviving fragment records in place and writes the survivor count to
-    // `count_addr`. The normal ROP job must still run to write colour/depth/
-    // stencil (late-Z policy).
+    // G6.3/G6.3f: test-only pass. The ROP tests all eight depth compares
+    // exactly and (with stencil enabled, and the stencil attachment invariant
+    // across the pass) stencil, compacts surviving fragment records in place
+    // and writes the survivor count to `count_addr`. The normal ROP job must
+    // still run to write colour/depth/stencil (late-Z policy). NOTEQUAL with
+    // same-draw depth writes is deferred by the ICD because earlier passing
+    // writes can change later equality results.
     bool early_z = false;
-    // G6.3b depth state. Bounds are raw attachment values and inclusive; the
-    // bias is a signed integer offset in depth-storage units applied once
+    // G6.3b/G6.3f depth state. Bounds are raw attachment values and inclusive;
+    // the bias is a signed integer offset in depth-storage units applied once
     // before the test/write. `hiz_enable` is only valid with `early_z` on the
-    // 1x/4x/8x, no-stencil, no-clear, monotone path (multi-level pyramid
-    // 8x8/16x16/32x32 over every stored sample).
+    // 1x/4x/8x, no-clear, monotone-depth path (multi-level pyramid
+    // 8x8/16x16/32x32 over every stored sample, with bounded per-tile masked
+    // stencil min/max when stencil is enabled on an invariant D24S8/D32S8
+    // state).
     bool depth_bounds_enable = false;
     uint32_t depth_bounds_min = 0;
     uint32_t depth_bounds_max = 0xFFFFFFFFu;

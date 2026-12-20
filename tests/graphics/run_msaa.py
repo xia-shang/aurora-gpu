@@ -752,9 +752,11 @@ def run_earlyz_msaa_raw(sim: str, args: argparse.Namespace) -> None:
     independent model.
     """
     from test_rop_model import (
-        COLOR_RGBA8, DEPTH_D24, DEPTH_D24S8, DEPTH_D32, DEPTH_LESS,
-        STENCIL_EQUAL, STENCIL_INVERT, STENCIL_KEEP, STENCIL_REPLACE,
-        STENCIL_ZERO, Fragment, RopConfig, rgba, run_rop,
+        COLOR_RGBA8, DEPTH_ALWAYS, DEPTH_D24, DEPTH_D24S8, DEPTH_D32,
+        DEPTH_EQUAL, DEPTH_LESS, DEPTH_NEVER, DEPTH_NOTEQUAL,
+        STENCIL_ALWAYS, STENCIL_EQUAL, STENCIL_INVERT, STENCIL_KEEP,
+        STENCIL_LESS, STENCIL_REPLACE, STENCIL_ZERO, Fragment, RopConfig,
+        rgba, run_rop,
     )
     W, H = 8, 4
     HZ_W, HZ_H = 32, 32
@@ -952,6 +954,138 @@ def run_earlyz_msaa_raw(sim: str, args: argparse.Namespace) -> None:
                          (HZ_W - 1, HZ_H - 1))
         ]
         jobs.append(("earlyz_hiz", cfg5, frags5, b""))
+
+        # G6.3f: non-monotone early-Z compares are exact point tests (no
+        # Hi-Z). Seed a dedicated 8x4 depth region to 100 for all samples.
+        nm_depth = EB_DEPTH + 0x10000
+        nm_bounds = EB_DEPTH + 0x10800
+        for p in range(W * H):
+            for s in range(samples):
+                struct.pack_into("<I", image, nm_depth +
+                                 4 * (p * samples + s), 100)
+                struct.pack_into("<I", image, nm_bounds +
+                                 4 * (p * samples + s), 1000)
+        nm_frags = [
+            Fragment(0, 0, color=rgba(11, 0, 0, 0xFF), coverage=full,
+                     sample_depths=tuple([100] * samples)),
+            Fragment(1, 0, color=rgba(12, 0, 0, 0xFF), coverage=full,
+                     sample_depths=tuple([99] * samples)),
+        ]
+        for label, func in (("equal", DEPTH_EQUAL), ("notequal", DEPTH_NOTEQUAL),
+                            ("never", DEPTH_NEVER)):
+            cfg = RopConfig(
+                frag_base=0x12000 + 0x200 * len(jobs),
+                color_base=EB_COLOR, depth_base=nm_depth, width=W, height=H,
+                samples=samples, sample_mask=full, color_format=COLOR_RGBA8,
+                depth_format=DEPTH_D24, depth_enable=True, depth_write=False,
+                depth_func=func, early_z=True, hiz_enable=False,
+                count_out=0x920 + 4 * len(jobs))
+            jobs.append((f"earlyz_nonmono_{label}", cfg, nm_frags, b""))
+        nm_bounds_frags = [
+            Fragment(0, 0, color=rgba(13, 0, 0, 0xFF), coverage=full,
+                     sample_depths=tuple(
+                         [150 + 50 * s for s in range(samples)])),
+            Fragment(1, 0, color=rgba(14, 0, 0, 0xFF), coverage=full,
+                     sample_depths=tuple([150] * samples)),
+            Fragment(2, 0, color=rgba(15, 0, 0, 0xFF), coverage=full,
+                     sample_depths=tuple([100] * samples)),
+        ]
+        cfg_nb = RopConfig(
+            frag_base=0x12000 + 0x200 * len(jobs),
+            color_base=EB_COLOR, depth_base=nm_bounds, width=W, height=H,
+            samples=samples, sample_mask=full, color_format=COLOR_RGBA8,
+            depth_format=DEPTH_D24, depth_enable=True, depth_write=False,
+            depth_func=DEPTH_ALWAYS, early_z=True, hiz_enable=False,
+            depth_bounds_enable=True, depth_bounds_min=100,
+            depth_bounds_max=150, depth_bias=-50,
+            count_out=0x920 + 4 * len(jobs))
+        jobs.append(("earlyz_nonmono_always_bounds_bias", cfg_nb,
+                     nm_bounds_frags, b""))
+
+        # Stencil-aware Hi-Z at 4x/8x: all-fail stencil tile (depth passes),
+        # all-pass stencil tile with depth failure, and a partial per-sample
+        # stencil tile falling back to exact per-sample tests.
+        scene_idx = 0
+        for fmt, flabel in ((DEPTH_D24S8, "d24s8"), (DEPTH_D32, "d32s8")):
+            for kind in ("fail", "pass_depthfail", "partial"):
+                dbase = EB_DEPTH + 0x14000 + scene_idx * 0x800
+                stbase = EB_STENCIL + scene_idx * 0x200
+                scene_idx += 1
+                for p in range(W * H):
+                    for s in range(samples):
+                        d = 100
+                        sv = 0x40
+                        if kind == "fail":
+                            sv = 0x41
+                        elif kind == "partial" and p == 0 and s == 1:
+                            sv = 0x50
+                        addr = dbase + 4 * (p * samples + s)
+                        if fmt == DEPTH_D24S8:
+                            struct.pack_into("<I", image, addr,
+                                             d | (sv << 24))
+                        else:
+                            struct.pack_into("<I", image, addr, d)
+                            image[stbase + p * samples + s] = sv
+                if kind == "fail":
+                    frags = [
+                        Fragment(p, 0, color=rgba(20 + p, 0, 0, 0xFF),
+                                 coverage=full,
+                                 sample_depths=tuple([50] * samples))
+                        for p in range(2)
+                    ]
+                    cfg = RopConfig(
+                        frag_base=0x12000 + 0x200 * len(jobs),
+                        color_base=EB_COLOR, depth_base=dbase,
+                        stencil_base=stbase, width=W, height=H,
+                        samples=samples, sample_mask=full,
+                        color_format=COLOR_RGBA8, depth_format=fmt,
+                        depth_enable=True, depth_write=False,
+                        depth_func=DEPTH_LESS, stencil_enable=True,
+                        stencil_func=STENCIL_LESS, stencil_ref=0x50,
+                        stencil_read_mask=0xFF, stencil_write_mask=0x00,
+                        early_z=True, hiz_enable=True,
+                        count_out=0x920 + 4 * len(jobs))
+                elif kind == "pass_depthfail":
+                    frags = [
+                        Fragment(p, 0, color=rgba(30 + p, 0, 0, 0xFF),
+                                 coverage=full,
+                                 sample_depths=tuple([150] * samples))
+                        for p in range(2)
+                    ]
+                    cfg = RopConfig(
+                        frag_base=0x12000 + 0x200 * len(jobs),
+                        color_base=EB_COLOR, depth_base=dbase,
+                        stencil_base=stbase, width=W, height=H,
+                        samples=samples, sample_mask=full,
+                        color_format=COLOR_RGBA8, depth_format=fmt,
+                        depth_enable=True, depth_write=False,
+                        depth_func=DEPTH_LESS, stencil_enable=True,
+                        stencil_func=STENCIL_EQUAL, stencil_ref=0x40,
+                        stencil_read_mask=0xFF, stencil_write_mask=0x00,
+                        early_z=True, hiz_enable=True,
+                        count_out=0x920 + 4 * len(jobs))
+                else:
+                    frags = [
+                        Fragment(0, 0, color=rgba(40, 0, 0, 0xFF),
+                                 coverage=0x2,
+                                 sample_depths=tuple([50] * samples)),
+                        Fragment(0, 0, color=rgba(41, 0, 0, 0xFF),
+                                 coverage=0x1,
+                                 sample_depths=tuple([50] * samples)),
+                    ]
+                    cfg = RopConfig(
+                        frag_base=0x12000 + 0x200 * len(jobs),
+                        color_base=EB_COLOR, depth_base=dbase,
+                        stencil_base=stbase, width=W, height=H,
+                        samples=samples, sample_mask=full,
+                        color_format=COLOR_RGBA8, depth_format=fmt,
+                        depth_enable=True, depth_write=False,
+                        depth_func=DEPTH_LESS, stencil_enable=True,
+                        stencil_func=STENCIL_EQUAL, stencil_ref=0x50,
+                        stencil_read_mask=0xFF, stencil_write_mask=0x00,
+                        early_z=True, hiz_enable=True,
+                        count_out=0x920 + 4 * len(jobs))
+                jobs.append((f"earlyz_hiz_{flabel}_{kind}", cfg, frags, b""))
 
         # Stage fragments + count words, emit one script, then run the model.
         script_lines = []

@@ -200,8 +200,13 @@ Alpha-to-coverage/alpha-to-one are part of the same bounded 4×/8× MSAA
 contract (ordered target-0 alpha threshold masks and format-max source alpha
 before blend/store). Per-sample 4×/8× early-Z and conservative multi-level
 Hi-Z are part of the same bounded MSAA contract (sample-covered
-stencil/depth/bounds decisions, invariant-stencil compare and read masks, and
-per-sample tile bounds).
+stencil/depth/bounds decisions, invariant-stencil compare and read masks,
+per-sample tile bounds, and G6.3f bounded per-tile masked stencil min/max so
+a tile rejects only when no covered sample can pass both depth and stencil).
+G6.3f also tests all eight depth compares exactly per fragment/sample in
+early-Z; Hi-Z stays limited to monotone LESS/LEQUAL/GREATER/GEQUAL (plus
+trivially monotone ALWAYS, which never depth-rejects) and stencil-mutating
+early-Z shadow state remains open (deferred loudly).
 
 ### A5 — compute queue/breadth (no tensor)
 

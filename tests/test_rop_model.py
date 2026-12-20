@@ -460,36 +460,39 @@ def valid_config(cfg: RopConfig) -> bool:
 
 def unsupported_config(cfg: RopConfig) -> bool:
     """Stencil storage requires D24S8 or D32; D24 has no stencil byte."""
+    if cfg.depth_format not in (DEPTH_D24, DEPTH_D24S8, DEPTH_D32):
+        return True
     if cfg.early_z and cfg.clear_mask:
         return True
-    if cfg.early_z and cfg.stencil_enable:
-        # Early-Z is test-only. Stencil-aware early-Z is exact only when the
-        # stencil attachment is invariant across the pass (write mask zero or
-        # all three ops KEEP); mutating stencil state is rejected loudly.
-        stencil_noop = (cfg.stencil_write_mask == 0 or
-                        (cfg.stencil_sfail == STENCIL_KEEP and
-                         cfg.stencil_zfail == STENCIL_KEEP and
-                         cfg.stencil_zpass == STENCIL_KEEP))
-        if not stencil_noop:
-            return True
+    # Stencil-aware early-Z is conservative only when the stencil attachment
+    # is invariant across the pass (write mask zero or all three ops KEEP);
+    # mutating stencil state is rejected loudly.
+    stencil_noop = (cfg.stencil_write_mask == 0 or
+                    (cfg.stencil_sfail == STENCIL_KEEP and
+                     cfg.stencil_zfail == STENCIL_KEEP and
+                     cfg.stencil_zpass == STENCIL_KEEP))
+    if cfg.early_z and cfg.stencil_enable and not stencil_noop:
+        return True
     if cfg.early_z and getattr(cfg, "query_addr", 0):
         return True
     if cfg.early_z and (getattr(cfg, "resolve_enable", False) or
                         getattr(cfg, "resolve_depth_mode", 0) != 0 or
                         getattr(cfg, "resolve_stencil_mode", 0) != 0):
         return True
-    if cfg.early_z and cfg.depth_enable and cfg.depth_func in (
-            DEPTH_NEVER, DEPTH_EQUAL, DEPTH_NOTEQUAL):
-        return True
+    # G6.3f: all eight depth compares are exact point tests in early-Z. Hi-Z
+    # remains limited to the four monotone depth compares and invariant
+    # stencil state (D24S8/D32S8); any other Hi-Z combination faults loudly.
     if cfg.hiz_enable:
         tiles_x = (cfg.width + 7) // 8
         tiles_y = (cfg.height + 7) // 8
         samples = getattr(cfg, "samples", 1)
         hiz_ok = (cfg.early_z and cfg.depth_enable and not cfg.depth_write and
-                  samples in (1, 4, 8) and not cfg.stencil_enable and
+                  samples in (1, 4, 8) and
+                  (not cfg.stencil_enable or stencil_noop) and
                   not cfg.clear_mask and not getattr(cfg, "resolve_enable", False) and
-                  cfg.depth_func not in (DEPTH_NEVER, DEPTH_EQUAL,
-                                         DEPTH_NOTEQUAL) and
+                  cfg.depth_func in (DEPTH_LESS, DEPTH_LEQUAL,
+                                     DEPTH_ALWAYS, DEPTH_GREATER,
+                                     DEPTH_GEQUAL) and
                   tiles_x * tiles_y <= 256)
         if not hiz_ok:
             return True
@@ -541,45 +544,68 @@ def depth_test_passes(cfg: RopConfig, src: int, dst: int) -> bool:
     return depth_passes(cfg.depth_func, value, dst, _depth_max(cfg))
 
 
-def _hiz_tiles(cfg: RopConfig, mem: bytearray) -> tuple[list[int], list[int], int, int]:
-    """Build the 8x8 tile min/max table and return (mins, maxs, tx, ty).
+def _hiz_tiles(cfg: RopConfig, mem: bytearray
+               ) -> tuple[list[int], list[int], list[int], list[int], int, int]:
+    """Build the 8x8 tile depth/stencil min/max table.
 
-    At 4x/8x the bound covers every sample word of every pixel in the tile,
-    so a tile reject proves all covered samples of a fragment fail.
+    Returns ``(mins, maxs, smins, smaxs, tx, ty)``. At 4x/8x each bound covers
+    every sample word (and every per-sample stencil byte) of every pixel in
+    the tile. Stencil bounds are over the masked compare values
+    ``stencil & stencil_read_mask`` and are zero when stencil is disabled.
     """
     tx = (cfg.width + 7) // 8
     ty = (cfg.height + 7) // 8
     samples = cfg.samples if getattr(cfg, "samples", 1) >= 4 else 1
     mins: list[int] = []
     maxs: list[int] = []
+    smins: list[int] = []
+    smaxs: list[int] = []
     for tyi in range(ty):
         for txi in range(tx):
             lo = None
             hi = None
+            slo = None
+            shi = None
             for y in range(tyi * 8, min(tyi * 8 + 8, cfg.height)):
                 for x in range(txi * 8, min(txi * 8 + 8, cfg.width)):
                     pixel = y * cfg.width + x
                     for s in range(samples):
-                        d = (get_sample_depth(mem, cfg, pixel, s)
-                             if samples >= 4 else _read_depth(mem, cfg, pixel))
+                        if samples >= 4:
+                            d = get_sample_depth(mem, cfg, pixel, s)
+                        else:
+                            d = _read_depth(mem, cfg, pixel)
                         lo = d if lo is None or d < lo else lo
                         hi = d if hi is None or d > hi else hi
+                        if cfg.stencil_enable:
+                            sv = (get_sample_stencil(mem, cfg, pixel, s)
+                                  if samples >= 4 else
+                                  get_pixel_stencil(mem, cfg, x, y))
+                            sv &= cfg.stencil_read_mask
+                            slo = sv if slo is None or sv < slo else slo
+                            shi = sv if shi is None or sv > shi else shi
             mins.append(0 if lo is None else lo)
             maxs.append(0 if hi is None else hi)
-    return mins, maxs, tx, ty
+            smins.append(0 if slo is None else slo)
+            smaxs.append(0 if shi is None else shi)
+    return mins, maxs, smins, smaxs, tx, ty
 
 
 def _reduce_hiz(mins: list[int], maxs: list[int],
-                tx: int, ty: int) -> tuple[list[int], list[int], int, int]:
-    """Reduce one min/max grid by 2x2 to the next coarser level."""
+                smins: list[int], smaxs: list[int], tx: int, ty: int
+                ) -> tuple[list[int], list[int], list[int], list[int], int, int]:
+    """Reduce one depth/stencil min/max grid by 2x2 to the next level."""
     ntx = (tx + 1) // 2
     nty = (ty + 1) // 2
     nmins: list[int] = []
     nmaxs: list[int] = []
+    nsmins: list[int] = []
+    nsmaxs: list[int] = []
     for tyi in range(nty):
         for txi in range(ntx):
             lo = None
             hi = None
+            slo = None
+            shi = None
             for dy in range(2):
                 cy = 2 * tyi + dy
                 if cy >= ty:
@@ -591,9 +617,15 @@ def _reduce_hiz(mins: list[int], maxs: list[int],
                     idx = cy * tx + cx
                     lo = mins[idx] if lo is None or mins[idx] < lo else lo
                     hi = maxs[idx] if hi is None or maxs[idx] > hi else hi
+                    slo = (smins[idx]
+                           if slo is None or smins[idx] < slo else slo)
+                    shi = (smaxs[idx]
+                           if shi is None or smaxs[idx] > shi else shi)
             nmins.append(0 if lo is None else lo)
             nmaxs.append(0 if hi is None else hi)
-    return nmins, nmaxs, ntx, nty
+            nsmins.append(0 if slo is None else slo)
+            nsmaxs.append(0 if shi is None else shi)
+    return nmins, nmaxs, nsmins, nsmaxs, ntx, nty
 
 
 def _hiz_reject(func: int, src: int, lo: int, hi: int) -> bool:
@@ -605,6 +637,31 @@ def _hiz_reject(func: int, src: int, lo: int, hi: int) -> bool:
         return src <= lo
     if func == DEPTH_GEQUAL:
         return src < lo
+    return False
+
+
+def _stencil_tile_all_fail(cfg: RopConfig, slo: int, shi: int) -> bool:
+    """True when every masked stencil value in [slo, shi] fails the test."""
+    if not cfg.stencil_enable:
+        return False
+    r = cfg.stencil_ref & cfg.stencil_read_mask
+    f = cfg.stencil_func
+    if f == STENCIL_NEVER:
+        return True
+    if f == STENCIL_ALWAYS:
+        return False
+    if f == STENCIL_LESS:
+        return r >= shi
+    if f == STENCIL_EQUAL:
+        return r < slo or r > shi
+    if f == STENCIL_LEQUAL:
+        return r > shi
+    if f == STENCIL_GREATER:
+        return r <= slo
+    if f == STENCIL_NOTEQUAL:
+        return slo == shi == r
+    if f == STENCIL_GEQUAL:
+        return r < slo
     return False
 
 
@@ -1146,18 +1203,21 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
         # surviving records in stream order. No colour/depth/stencil write;
         # the caller's normal ROP pass still owns every write, so the image
         # is unchanged.
-        mins = maxs = None
+        mins = maxs = smins = smaxs = None
         tx = ty = 0
-        mins1 = maxs1 = mins2 = maxs2 = None
+        mins1 = maxs1 = smins1 = smaxs1 = None
+        mins2 = maxs2 = smins2 = smaxs2 = None
         tx1 = ty1 = tx2 = ty2 = 0
         hz_rejected: set[int] = set()
         hz_l1_rejected: set[int] = set()
         hz_l2_rejected: set[int] = set()
         hz_skipped = 0
         if cfg.hiz_enable and cfg.frag_count:
-            mins, maxs, tx, ty = _hiz_tiles(cfg, mem)
-            mins1, maxs1, tx1, ty1 = _reduce_hiz(mins, maxs, tx, ty)
-            mins2, maxs2, tx2, ty2 = _reduce_hiz(mins1, maxs1, tx1, ty1)
+            mins, maxs, smins, smaxs, tx, ty = _hiz_tiles(cfg, mem)
+            mins1, maxs1, smins1, smaxs1, tx1, ty1 = _reduce_hiz(
+                mins, maxs, smins, smaxs, tx, ty)
+            mins2, maxs2, smins2, smaxs2, tx2, ty2 = _reduce_hiz(
+                mins1, maxs1, smins1, smaxs1, tx1, ty1)
 
         def hiz_counts() -> dict:
             if mins is None:
@@ -1213,14 +1273,20 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
                 else:
                     srcs = [final_depth_value(cfg, frag.depth)]
 
-                def all_reject(lo: int, hi: int) -> bool:
-                    return all(_hiz_reject(cfg.depth_func, src, lo, hi)
-                               for src in srcs)
+                def all_reject(lo: int, hi: int,
+                               slo: int, shi: int) -> bool:
+                    st_fail = _stencil_tile_all_fail(cfg, slo, shi)
+                    return st_fail or all(
+                        _hiz_reject(cfg.depth_func, src, lo, hi)
+                        for src in srcs)
 
-                hit2 = all_reject(mins2[ti2], maxs2[ti2])
-                hit1 = (not hit2) and all_reject(mins1[ti1], maxs1[ti1])
+                hit2 = all_reject(mins2[ti2], maxs2[ti2],
+                                  smins2[ti2], smaxs2[ti2])
+                hit1 = (not hit2) and all_reject(
+                    mins1[ti1], maxs1[ti1], smins1[ti1], smaxs1[ti1])
                 hit0 = ((not hit2 and not hit1) and
-                        all_reject(mins[ti], maxs[ti]))
+                        all_reject(mins[ti], maxs[ti],
+                                   smins[ti], smaxs[ti]))
                 hz_hit = hit2 or hit1 or hit0
                 if hz_hit:
                     hz_skipped += 1
@@ -1627,6 +1693,81 @@ class TestEarlyZ(unittest.TestCase):
         cfg = _cfg(frag_count=0, early_z=True, clear_mask=0x1)
         self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
 
+    def test_all_eight_depth_compares_exact_early_z(self) -> None:
+        # G6.3f: every depth compare (including non-monotone NEVER/EQUAL/
+        # NOTEQUAL and ALWAYS) is an exact point test in early-Z. One fragment
+        # per pixel isolates the compare from same-draw ordering.
+        for func in range(8):
+            with self.subTest(func=func):
+                mem = _mem()
+                dcfg = _cfg(width=8, height=4)
+                dst = 100
+                for x in range(4):
+                    put_pixel_depth(mem, dcfg, x, 1, dst)
+                frags = [
+                    Fragment(0, 1, depth=100, color=rgba(1, 2, 3, 4)),
+                    Fragment(1, 1, depth=99, color=rgba(5, 6, 7, 8)),
+                    Fragment(2, 1, depth=101, color=rgba(9, 10, 11, 12)),
+                    Fragment(3, 1, depth=0, color=rgba(13, 14, 15, 16)),
+                ]
+                write_fragments(mem, 0, frags)
+                cfg = _cfg(frag_count=4, width=8, height=4,
+                           depth_enable=True, depth_write=False,
+                           depth_func=func, early_z=True, count_out=0x300)
+                res = run_rop(mem, cfg)
+                expected = sum(depth_passes(func, f.depth, dst, 0xFFFFFF)
+                               for f in frags)
+                self.assertEqual(res.fault, FAULT_NONE)
+                self.assertEqual((res.z_tested, res.z_rejected, res.z_shaded,
+                                  res.passed), (4, 4 - expected, expected,
+                                                expected))
+                self.assertEqual(_get_u32(mem, 0x300), expected)
+                # Early-Z never writes colour/depth, and is monotone for this
+                # one-fragment-per-pixel stream: late ROP equals direct.
+                for x in range(4):
+                    self.assertEqual(_read_depth(mem, cfg, 1 * 8 + x), dst)
+                direct = bytearray(_mem())
+                write_fragments(direct, 0, frags)
+                for x in range(4):
+                    put_pixel_depth(direct, dcfg, x, 1, dst)
+                direct_cfg = _cfg(frag_count=4, width=8, height=4,
+                                  depth_enable=True, depth_write=True,
+                                  depth_func=func)
+                run_rop(direct, direct_cfg)
+                late_cfg = _cfg(frag_count=expected, width=8, height=4,
+                                depth_enable=True, depth_write=True,
+                                depth_func=func)
+                run_rop(mem, late_cfg)
+                self.assertEqual(bytes(mem[0x1000:0x3000]),
+                                 bytes(direct[0x1000:0x3000]))
+
+    def test_non_monotone_early_z_bounds_and_bias(self) -> None:
+        # Bias applies once before the compare and inclusive bounds filter even
+        # for ALWAYS/NEVER; all exact point semantics match late-Z.
+        frags = [Fragment(0, 0, depth=d) for d in (50, 100, 150, 200)]
+        for func in (DEPTH_ALWAYS, DEPTH_NEVER, DEPTH_EQUAL, DEPTH_NOTEQUAL):
+            with self.subTest(func=func):
+                mem = _mem()
+                dcfg = _cfg(width=8, height=8)
+                for x in range(4):
+                    put_pixel_depth(mem, dcfg, x, 0, 100)
+                write_fragments(mem, 0, frags)
+                cfg = _cfg(frag_count=4, width=8, height=8,
+                           depth_enable=True, depth_write=False,
+                           depth_func=func, early_z=True,
+                           depth_bias=-50, depth_bounds_enable=True,
+                           depth_bounds_min=50, depth_bounds_max=150,
+                           count_out=0x100)
+                res = run_rop(mem, cfg)
+                expected = 0
+                for f in frags:
+                    v = max(0, min(0xFFFFFF, f.depth - 50))
+                    ok = 50 <= v <= 150 and depth_passes(
+                        func, v, 100, 0xFFFFFF)
+                    expected += int(ok)
+                self.assertEqual((res.z_shaded, res.z_rejected),
+                                 (expected, 4 - expected))
+
 
 class TestEarlyZStencilAndMultiLevelHz(unittest.TestCase):
     def _seed_stencil_scene(self, fmt: int):
@@ -1715,7 +1856,9 @@ class TestEarlyZStencilAndMultiLevelHz(unittest.TestCase):
             dict(depth_format=DEPTH_D32, stencil_write_mask=0xFF,
                  stencil_zfail=STENCIL_ZERO),
             dict(depth_format=DEPTH_D24S8, hiz_enable=True,
-                 depth_func=DEPTH_LESS, stencil_write_mask=0x00),
+                 stencil_write_mask=0xFF, stencil_zpass=STENCIL_INCR_SAT),
+            dict(depth_format=DEPTH_D32, hiz_enable=True,
+                 stencil_write_mask=0x0F, stencil_sfail=STENCIL_REPLACE),
         ):
             args = dict(frag_count=1, width=8, height=8,
                         depth_enable=True, depth_func=DEPTH_LESS,
@@ -1734,6 +1877,174 @@ class TestEarlyZStencilAndMultiLevelHz(unittest.TestCase):
         for y in range(height):
             for x in range(width):
                 put_pixel_depth(mem, cfg, x, y, value)
+
+    def _stencil_depth_scene(self, fmt, width, height, depth_val, stencil_fn):
+        mem = _mem(0x40000)
+        cfg = _cfg(width=width, height=height, color_base=0x4000,
+                   depth_base=0x10000, stencil_base=0x28000,
+                   depth_format=fmt)
+        for y in range(height):
+            for x in range(width):
+                pixel = y * width + x
+                _write_depth(mem, cfg, pixel, depth_val)
+                put_pixel_stencil(mem, cfg, x, y, stencil_fn(x, y))
+        return mem, cfg
+
+    def test_stencil_aware_hiz_all_eight_stencil_compares(self) -> None:
+        # G6.3f: invariant-stencil Hi-Z carries per-tile masked stencil
+        # min/max. An all-pass tile still rejects on depth; an all-fail tile
+        # rejects on stencil even when the source depth would pass. Exercise
+        # all eight stencil compares, both stencil formats and both invariant
+        # stencil encodings (write mask 0, or all three ops KEEP).
+        pass_ref = {STENCIL_NEVER: None, STENCIL_LESS: 0x30,
+                    STENCIL_EQUAL: 0x40, STENCIL_LEQUAL: 0x40,
+                    STENCIL_GREATER: 0x50, STENCIL_NOTEQUAL: 0x50,
+                    STENCIL_GEQUAL: 0x40, STENCIL_ALWAYS: 0x40}
+        fail_ref = {STENCIL_NEVER: 0x50, STENCIL_LESS: 0x40,
+                    STENCIL_EQUAL: 0x50, STENCIL_LEQUAL: 0x50,
+                    STENCIL_GREATER: 0x40, STENCIL_NOTEQUAL: 0x40,
+                    STENCIL_GEQUAL: 0x30, STENCIL_ALWAYS: None}
+        for fmt, all_keep in ((DEPTH_D24S8, False), (DEPTH_D32, True)):
+            for func in range(8):
+                modes = []
+                if pass_ref[func] is not None:
+                    modes += ["pass_depth_pass", "pass_depth_fail"]
+                if fail_ref[func] is not None:
+                    modes += ["fail_depth_pass"]
+                for mode in modes:
+                    with self.subTest(fmt=fmt, func=func, mode=mode):
+                        mem, _ = self._stencil_depth_scene(
+                            fmt, 8, 8, 100, lambda x, y: 0x40)
+                        depth = 150 if mode == "pass_depth_fail" else 50
+                        frags = [Fragment(x, 2, depth=depth)
+                                 for x in range(4)]
+                        write_fragments(mem, 0, frags)
+                        ref = (pass_ref[func] if mode.startswith("pass")
+                               else fail_ref[func])
+                        cfg = _cfg(
+                            frag_count=4, width=8, height=8,
+                            color_base=0x4000, depth_base=0x10000,
+                            stencil_base=0x28000, depth_format=fmt,
+                            depth_enable=True, depth_write=False,
+                            depth_func=DEPTH_LESS, early_z=True,
+                            hiz_enable=True, count_out=0x3000,
+                            stencil_enable=True, stencil_func=func,
+                            stencil_ref=ref, stencil_read_mask=0xFF,
+                            stencil_write_mask=0xFF if all_keep else 0x00,
+                            stencil_sfail=(STENCIL_KEEP if all_keep
+                                           else STENCIL_REPLACE),
+                            stencil_zfail=(STENCIL_KEEP if all_keep
+                                           else STENCIL_INVERT),
+                            stencil_zpass=(STENCIL_KEEP if all_keep
+                                           else STENCIL_ZERO))
+                        res = run_rop(mem, cfg)
+                        self.assertEqual(res.fault, FAULT_NONE)
+                        if mode == "pass_depth_pass":
+                            self.assertEqual((res.z_rejected, res.z_shaded),
+                                             (0, 4))
+                            self.assertEqual(res.hz_frags_skipped, 0)
+                        else:
+                            self.assertEqual((res.z_rejected, res.z_shaded),
+                                             (4, 0))
+                            self.assertEqual(res.hz_frags_skipped, 4)
+                            self.assertEqual(res.hz_tiles_rejected, 1)
+            # ALWAYS is trivially monotone: Hi-Z never depth-rejects it, but
+            # an all-fail stencil tile still rejects through stencil metadata
+            # and an all-pass stencil tile survives.
+            mem, _ = self._stencil_depth_scene(
+                fmt, 8, 8, 100, lambda x, y: 0x40)
+            write_fragments(mem, 0, [Fragment(0, 2, depth=150)])
+            cfg = _cfg(
+                frag_count=1, width=8, height=8, color_base=0x4000,
+                depth_base=0x10000, stencil_base=0x28000,
+                depth_format=fmt, depth_enable=True, depth_write=False,
+                depth_func=DEPTH_ALWAYS, early_z=True, hiz_enable=True,
+                count_out=0x3000, stencil_enable=True,
+                stencil_func=STENCIL_EQUAL, stencil_ref=0x40,
+                stencil_read_mask=0xFF, stencil_write_mask=0x00)
+            res = run_rop(mem, cfg)
+            self.assertEqual(res.fault, FAULT_NONE)
+            self.assertEqual((res.z_rejected, res.z_shaded), (0, 1))
+            self.assertEqual(res.hz_frags_skipped, 0)
+
+    def test_stencil_aware_hiz_partial_and_multilevel(self) -> None:
+        for fmt in (DEPTH_D24S8, DEPTH_D32):
+            with self.subTest(fmt=fmt):
+                # Partial stencil tile: min/max straddles the reference, so the
+                # tile is uncertain and falls back to exact per-fragment tests;
+                # a depth-only failing fragment still rejects at the tile.
+                mem, _ = self._stencil_depth_scene(
+                    fmt, 8, 8, 100,
+                    lambda x, y: 0x40 if (x + y) % 2 == 0 else 0x50)
+                frags = [
+                    Fragment(0, 0, depth=50),   # stencil 0x40 fails EQUAL 0x50
+                    Fragment(1, 0, depth=50),   # stencil 0x50 passes
+                    Fragment(0, 0, depth=150),  # depth tile reject
+                ]
+                write_fragments(mem, 0, frags)
+                cfg = _cfg(
+                    frag_count=3, width=8, height=8, color_base=0x4000,
+                    depth_base=0x10000, stencil_base=0x28000,
+                    depth_format=fmt, depth_enable=True, depth_write=False,
+                    depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+                    count_out=0x3000, stencil_enable=True,
+                    stencil_func=STENCIL_EQUAL, stencil_ref=0x50,
+                    stencil_read_mask=0xFF, stencil_write_mask=0x00,
+                    stencil_sfail=STENCIL_REPLACE,
+                    stencil_zfail=STENCIL_INVERT,
+                    stencil_zpass=STENCIL_ZERO)
+                res = run_rop(mem, cfg)
+                self.assertEqual(res.fault, FAULT_NONE)
+                self.assertEqual((res.z_tested, res.z_rejected, res.z_shaded),
+                                 (3, 2, 1))
+                self.assertEqual(res.hz_frags_skipped, 1)
+                self.assertEqual(res.hz_tiles_rejected, 1)
+
+                # 32x32 all-fail stencil tile rejects at the L2 level.
+                mem, _ = self._stencil_depth_scene(
+                    fmt, 32, 32, 100, lambda x, y: 0x40)
+                corners = [Fragment(x, y, depth=50) for x, y in
+                           ((0, 0), (31, 0), (0, 31), (31, 31))]
+                write_fragments(mem, 0, corners)
+                cfg_l2 = _cfg(
+                    frag_count=4, width=32, height=32, color_base=0x4000,
+                    depth_base=0x10000, stencil_base=0x28000,
+                    depth_format=fmt, depth_enable=True, depth_write=False,
+                    depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+                    count_out=0x3000, stencil_enable=True,
+                    stencil_func=STENCIL_LESS, stencil_ref=0x50,
+                    stencil_read_mask=0xFF, stencil_write_mask=0x00)
+                res_l2 = run_rop(mem, cfg_l2)
+                self.assertEqual((res_l2.z_rejected, res_l2.z_shaded), (4, 0))
+                self.assertEqual(res_l2.hz_l2_tiles_rejected, 1)
+                self.assertEqual(res_l2.hz_l1_tiles_rejected, 0)
+                self.assertEqual(res_l2.hz_tiles_rejected, 4)
+                self.assertEqual(res_l2.hz_frags_skipped, 4)
+
+                # Left 16x16 stencil fails EQUAL 0x50 (0x40), right 16x16
+                # passes (0x50): L2 straddles the reference, the left L1 tile
+                # rejects on stencil metadata, and the right fragment survives.
+                mem, _ = self._stencil_depth_scene(
+                    fmt, 32, 32, 100,
+                    lambda x, y: 0x40 if x < 16 else 0x50)
+                frags = [Fragment(5, 5, depth=50),
+                         Fragment(20, 20, depth=50)]
+                write_fragments(mem, 0, frags)
+                cfg_l1 = _cfg(
+                    frag_count=2, width=32, height=32, color_base=0x4000,
+                    depth_base=0x10000, stencil_base=0x28000,
+                    depth_format=fmt, depth_enable=True, depth_write=False,
+                    depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+                    count_out=0x3000, stencil_enable=True,
+                    stencil_func=STENCIL_EQUAL, stencil_ref=0x50,
+                    stencil_read_mask=0xFF, stencil_write_mask=0x00)
+                res_l1 = run_rop(mem, cfg_l1)
+                self.assertEqual((res_l1.z_rejected, res_l1.z_shaded),
+                                 (1, 1))
+                self.assertEqual(res_l1.hz_l1_tiles_rejected, 1)
+                self.assertEqual(res_l1.hz_l2_tiles_rejected, 0)
+                self.assertEqual(res_l1.hz_tiles_rejected, 1)
+                self.assertEqual(res_l1.hz_frags_skipped, 1)
 
     def test_multilevel_hiz_l1_and_l2_rejections(self) -> None:
         mem = _mem(0x20000)
@@ -3345,6 +3656,152 @@ class TestMsaaEarlyZHiZ(unittest.TestCase):
                 self.assertEqual((res_b.z_shaded, res_b.z_rejected), (1, 1))
                 self.assertEqual(res_b.hz_frags_skipped, 1)
 
+    def test_msaa_all_eight_depth_compares_exact_early_z(self) -> None:
+        for samples in (4, 8):
+            mask = (1 << samples) - 1
+            for func in range(8):
+                with self.subTest(samples=samples, func=func):
+                    cfg = self._cfg_for(samples, early_z=True,
+                                        depth_write=False, frag_count=4,
+                                        depth_func=func, count_out=0xE000)
+                    mem = _mem(0x10000)
+                    for p in range(4):
+                        for s in range(samples):
+                            put_sample_depth(mem, cfg, p, s, 100)
+                    frags = [
+                        Fragment(0, 0, depth=999, coverage=mask,
+                                 sample_depths=tuple([100] * samples)),
+                        Fragment(1, 0, depth=999, coverage=mask,
+                                 sample_depths=tuple([99]
+                                                     + [101] * (samples - 1))),
+                        Fragment(2, 0, depth=999, coverage=mask,
+                                 sample_depths=tuple([101]
+                                                     + [100] * (samples - 1))),
+                        Fragment(3, 0, depth=999, coverage=mask,
+                                 sample_depths=tuple([101] * samples)),
+                    ]
+                    write_msaa_fragments(mem, 0, frags, samples)
+                    res = run_rop(mem, cfg)
+                    expected = 0
+                    for frag in frags:
+                        if any(depth_passes(
+                                func,
+                                final_depth_value(cfg, sd), 100, 0xFFFFFF)
+                               for sd in frag.sample_depths[:samples]):
+                            expected += 1
+                    self.assertEqual(res.fault, FAULT_NONE)
+                    self.assertEqual(
+                        (res.z_tested, res.z_rejected, res.z_shaded,
+                         res.passed), (4, 4 - expected, expected, expected))
+                    self.assertEqual(_get_u32(mem, 0xE000), expected)
+
+    def test_msaa_stencil_aware_hiz_per_sample(self) -> None:
+        for fmt in (DEPTH_D24S8, DEPTH_D32):
+            for samples in (4, 8):
+                mask = (1 << samples) - 1
+                with self.subTest(fmt=fmt, samples=samples):
+                    def scene(width=8, height=8, depth_val=100,
+                              stencil_fn=lambda p, s: 0x40):
+                        cfg = self._cfg_for(
+                            samples, depth_format=fmt, depth_base=0x10000,
+                            stencil_base=0x30000, width=width, height=height,
+                            sample_mask=mask)
+                        mem = _mem(0x40000)
+                        for p in range(width * height):
+                            for s in range(samples):
+                                put_sample_depth(mem, cfg, p, s, depth_val)
+                                put_sample_stencil(mem, cfg, p, s,
+                                                   stencil_fn(p, s))
+                        return mem, cfg
+
+                    def ez_cfg(cfg, count, func=DEPTH_LESS, ref=0x40,
+                               sfunc=STENCIL_EQUAL, **kw):
+                        args = dict(
+                            frag_base=0x0000, frag_count=count, width=cfg.width,
+                            height=cfg.height, color_base=0x4000,
+                            depth_base=0x10000, stencil_base=0x30000,
+                            depth_format=fmt, samples=samples,
+                            sample_mask=mask, depth_enable=True,
+                            depth_write=False, depth_func=func,
+                            early_z=True, hiz_enable=True, count_out=0x3000,
+                            stencil_enable=True, stencil_func=sfunc,
+                            stencil_ref=ref, stencil_read_mask=0xFF,
+                            stencil_write_mask=0x00)
+                        args.update(kw)
+                        return _cfg(**args)
+
+                    # All-fail stencil tile rejects despite all-pass depth.
+                    mem, cfg = scene(stencil_fn=lambda p, s: 0x41)
+                    frags = [Fragment(0, 0, depth=999, coverage=mask,
+                                      sample_depths=tuple([50] * samples))]
+                    write_msaa_fragments(mem, 0, frags, samples)
+                    res = run_rop(mem, ez_cfg(cfg, 1))
+                    self.assertEqual((res.z_rejected, res.z_shaded), (1, 0))
+                    self.assertEqual((res.hz_tiles_rejected,
+                                      res.hz_frags_skipped), (1, 1))
+
+                    # All-pass stencil tile + depth-fail rejects on depth.
+                    mem, cfg = scene()
+                    frags = [Fragment(0, 0, depth=999, coverage=mask,
+                                      sample_depths=tuple([150] * samples))]
+                    write_msaa_fragments(mem, 0, frags, samples)
+                    res = run_rop(mem, ez_cfg(cfg, 1))
+                    self.assertEqual((res.z_rejected, res.z_shaded), (1, 0))
+                    self.assertEqual((res.hz_tiles_rejected,
+                                      res.hz_frags_skipped), (1, 1))
+
+                    # Partial per-sample stencil tile: only pixel 0 sample 1
+                    # has 0x40 (pass); other samples 0x41 fail EQUAL 0x40.
+                    # Metadata straddles the reference, so no tile reject and
+                    # exact per-sample tests decide coverage/sample masks.
+                    def partial(p, s):
+                        return 0x40 if p == 0 and s == 1 else 0x41
+                    mem, cfg = scene(stencil_fn=partial)
+                    frags = [
+                        Fragment(0, 0, depth=999, coverage=0x2,
+                                 sample_depths=tuple([50] * samples)),
+                        Fragment(0, 0, depth=999, coverage=0x1,
+                                 sample_depths=tuple([50] * samples)),
+                        Fragment(0, 0, depth=999, coverage=mask,
+                                 sample_depths=tuple([50] * samples)),
+                    ]
+                    write_msaa_fragments(mem, 0, frags, samples)
+                    res = run_rop(mem, ez_cfg(cfg, 3))
+                    self.assertEqual((res.z_rejected, res.z_shaded), (1, 2))
+                    self.assertEqual((res.hz_tiles_rejected,
+                                      res.hz_frags_skipped), (0, 0))
+
+                    # 32x32 all-fail stencil tiles reject at L2.
+                    mem, cfg = scene(32, 32,
+                                     stencil_fn=lambda p, s: 0x41)
+                    corners = [Fragment(x, y, depth=999, coverage=mask,
+                                        sample_depths=tuple([50] * samples))
+                               for x, y in ((0, 0), (31, 0), (0, 31),
+                                            (31, 31))]
+                    write_msaa_fragments(mem, 0, corners, samples)
+                    res = run_rop(mem, ez_cfg(cfg, 4))
+                    self.assertEqual((res.z_rejected, res.z_shaded), (4, 0))
+                    self.assertEqual(res.hz_l2_tiles_rejected, 1)
+                    self.assertEqual(res.hz_tiles_rejected, 4)
+                    self.assertEqual(res.hz_frags_skipped, 4)
+
+                    # Biased source depth with bounds and all-pass stencil:
+                    # 180-100=80 passes, 220-100=120 rejects at the tile.
+                    mem, cfg = scene()
+                    frags = [
+                        Fragment(1, 1, depth=999, coverage=mask,
+                                 sample_depths=tuple([180] * samples)),
+                        Fragment(2, 1, depth=999, coverage=mask,
+                                 sample_depths=tuple([220] * samples)),
+                    ]
+                    write_msaa_fragments(mem, 0, frags, samples)
+                    res = run_rop(mem, ez_cfg(
+                        cfg, 2, depth_bias=-100,
+                        depth_bounds_enable=True, depth_bounds_min=0,
+                        depth_bounds_max=150, stencil_func=STENCIL_ALWAYS))
+                    self.assertEqual((res.z_rejected, res.z_shaded), (1, 1))
+                    self.assertEqual(res.hz_frags_skipped, 1)
+
     def test_msaa_negative_matrix(self) -> None:
         def base(**kw):
             args = dict(width=8, height=8, color_base=0x4000,
@@ -3356,9 +3813,6 @@ class TestMsaaEarlyZHiZ(unittest.TestCase):
             args.update(kw)
             return _cfg(**args)
         cases = [
-            dict(depth_func=DEPTH_EQUAL),
-            dict(depth_func=DEPTH_NOTEQUAL),
-            dict(depth_func=DEPTH_NEVER),
             dict(clear_mask=0x2),
             dict(resolve_enable=True, resolve_base=0xC000),
             dict(query_addr=0xD000),
@@ -3369,9 +3823,15 @@ class TestMsaaEarlyZHiZ(unittest.TestCase):
             dict(stencil_enable=True, depth_format=DEPTH_D32,
                  stencil_write_mask=0x0F, stencil_sfail=STENCIL_REPLACE),
             dict(hiz_enable=True, stencil_enable=True,
-                 depth_format=DEPTH_D24S8, stencil_write_mask=0x00),
+                 depth_format=DEPTH_D24S8, stencil_write_mask=0xFF,
+                 stencil_zpass=STENCIL_INCR_SAT),
+            dict(hiz_enable=True, stencil_enable=True,
+                 depth_format=DEPTH_D32, stencil_write_mask=0x0F,
+                 stencil_sfail=STENCIL_REPLACE),
             dict(hiz_enable=True, depth_write=True),
             dict(hiz_enable=True, depth_func=DEPTH_EQUAL),
+            dict(hiz_enable=True, depth_func=DEPTH_NOTEQUAL),
+            dict(hiz_enable=True, depth_func=DEPTH_NEVER),
             dict(hiz_enable=True, width=136, height=128),
         ]
         for kw in cases:
