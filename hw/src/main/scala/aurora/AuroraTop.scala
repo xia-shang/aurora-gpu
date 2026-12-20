@@ -4063,7 +4063,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
                                     l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
                                     l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
                                     l2ScrubInGlobal,
-                                    l2Rdata, hostRdata))))))))))))))))
+                                    l2Rdata, hostRdata)))))))))))))))))
     r
   }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
