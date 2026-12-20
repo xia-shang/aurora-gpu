@@ -886,27 +886,46 @@ the later normal ROP as the sole writer, and faults code 3 on clear/resolve,
 non-monotone compares, mutating stencil state, stencil with Hi-Z, alpha
 flags, or incomplete coverage/unsupported configuration.
 
-**Averaged centroid and MSAA derivatives (G6.5i).** Neither feature changes
-the attachment layouts above. At 4×/8× the RTL/ICD rasterizer record grows
-from 128 to 192 bytes only when derivative-producing inputs are present:
-line 0 is the 64-byte fragment record, line 1 is the existing 64-byte MSAA
-coverage/sample-depth side line, and line 2 is the 64-byte derivative block
-(ddx0, ddy0, ddx1, ddy1 in Q8.24 words 16..31 of the line), so the ROP keeps
-consuming 64-byte records at 1× and 128-byte records at 4×/8×. Averaged
+**Averaged centroid, MSAA derivatives and four varying locations (G6.5i/G6.2e).**
+None of these features changes the attachment layouts above. The RTL/ICD
+fragment record is a sequence of 64-byte lines: line 0 is the 64-byte A20
+fragment record (x/y/depth/triangle/flat/1w/primitive plus inline Q8.24
+blocks 0/1 at words 8..15); an optional line 1 is the MSAA
+coverage/sample-depth side line at 4×/8×; the next optional line is the
+64-byte derivative block (ddx0, ddy0, ddx1, ddy1 in Q8.24 for blocks 0/1,
+at byte 64 at 1× or byte 128 after MSAA at 4×/8×); and the final optional
+line is the G6.2e block 2/3 extension (block 2 in bytes 0..15, block 3 in
+bytes 16..31, zero padding in bytes 32..63), appended only when 3 or 4
+non-flat varying locations are present. Existing ≤2-block records keep
+their 64/128/192-byte strides exactly; 3/4-block jobs use 128/192/256 bytes
+(1× without/with derivatives or 4×/8× without/with derivatives), and the
+ROP always consumes the unchanged 64-byte 1× or 128-byte 4×/8× prefix. The
+G6.2e triangle record grows to 256 bytes when the third/fourth block is
+present (base v0/v1/v2, block 1, block 2, block 3 plus the 16-byte
+flat/primitive trailer), with the legacy 128-byte and 192-byte layouts
+unchanged. Up to four non-flat smooth/noperspective fragment input locations
+are interpolated in the RTL (all with exact area-scaled Q8.24 arithmetic);
+a fifth non-flat location, unsupported varying precision (only 32-bit
+float/integer components are accepted; integer inputs must be flat), or a
+missing interpolation block/qualifier rejects or faults loudly. Averaged
 centroid smoothing/noperspective values are computed on-chip from the fixed
 sample offsets (`offset = floor((sum(covered_offsets) + floor(count/2)) /
 count)` in Q16.16, round-nearest ties toward +infinity; full coverage equals
 the pixel centre, zero coverage is discarded) and written into the existing
-fragment varying words; pipeline sample masks, `gl_SampleMask` and
-alpha-to-coverage gate sample writes rather than altering the centroid.
-Derivatives are forward differences of the unqualified interpolation plane at
-the pixel-centre anchor (non-sample-shaded) or selected-sample anchor
-(sample-shaded/fractional), extrapolated to helper neighbours at the same
-anchor offset; centroid qualifiers do not alter the derivative plane.
-Derivative-producing records stay on the late-Z ROP path (early-Z/Hi-Z are
-deferred loudly), and unsupported derivative locations (flat inputs,
-non-input expressions, third/host-interpolated locations) reject loudly at
-pipeline creation.
+fragment varying words for blocks 0..3; pipeline sample masks,
+`gl_SampleMask` and alpha-to-coverage gate sample writes rather than altering
+the centroid. Derivatives are forward differences of the unqualified
+interpolation plane at the pixel-centre anchor (non-sample-shaded) or
+selected-sample anchor (sample-shaded/fractional), extrapolated to helper
+neighbours at the same anchor offset; centroid qualifiers do not alter the
+derivative plane. The derivative line remains bounded to the first two
+non-flat locations (blocks 0/1) even with blocks 2/3 present; derivative
+requests for flat inputs or non-input expressions reject at pipeline
+creation, and derivative requests for the third/fourth non-flat locations
+reject loudly at draw validation. Derivative-producing records and G6.2e
+3/4-block extension records stay on the late-Z ROP path (early-Z/Hi-Z are
+deferred loudly, so the extension line is never lost by ROP record
+compaction).
 
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.

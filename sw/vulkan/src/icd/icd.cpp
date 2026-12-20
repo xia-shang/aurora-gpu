@@ -5382,11 +5382,53 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                       pixels);
     if (frag_cap == 0) frag_cap = 1;
 
-    // 4x/8x MSAA uses a 128-byte record: the A20 record plus coverage and the
-    // per-sample depths in the side line. G6.2d derivatives also use the
-    // 128-byte record: line 1 carries ddx/ddy for the two interpolated
-    // blocks. The two features share line 1, so the ICD rejects their
-    // combination before the job (see the derivative validation below).
+    // G6.2e: up to four non-flat (smooth/noperspective) fragment inputs run
+    // in the RTL rasterizer (blocks 0..3); flat locations keep the provoking
+    // payload path. Blocks 0/1 live in fragment line 0 words 8..15, blocks
+    // 2/3 in a final 64-byte extension line. Derivative lines remain bounded
+    // to blocks 0/1 (the first two non-flat locations).
+    auto is_flat = [&](uint32_t loc) {
+        return std::find(fi.flat_input_locations.begin(),
+                         fi.flat_input_locations.end(),
+                         loc) != fi.flat_input_locations.end();
+    };
+    auto is_noperspective = [&](uint32_t loc) {
+        return std::find(fi.noperspective_input_locations.begin(),
+                         fi.noperspective_input_locations.end(),
+                         loc) != fi.noperspective_input_locations.end();
+    };
+    auto is_centroid = [&](uint32_t loc) {
+        return std::find(fi.centroid_input_locations.begin(),
+                         fi.centroid_input_locations.end(),
+                         loc) != fi.centroid_input_locations.end();
+    };
+    std::vector<uint32_t> rtl_locs;
+    uint32_t flat_loc = 0;
+    bool have_flat = false;
+    for (uint32_t loc : frag_locs) {
+        if (is_flat(loc)) {
+            if (!have_flat) { flat_loc = loc; have_flat = true; }
+        } else {
+            rtl_locs.push_back(loc);
+        }
+    }
+    if (rtl_locs.size() > 4) {
+        *error = "vkCmdDraw: fragment shader has " +
+                 std::to_string(rtl_locs.size()) +
+                 " non-flat varying locations; at most four are supported";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const bool rtl_interp = !rtl_locs.empty();
+    const bool rtl_interp2 = rtl_locs.size() >= 2;
+    const bool rtl_interp3 = rtl_locs.size() >= 3;
+    const bool rtl_interp4 = rtl_locs.size() >= 4;
+    const uint32_t rtl_tri_stride =
+        rtl_interp3 ? 256u : (rtl_interp2 ? 192u : 128u);
+
+    // 4x/8x MSAA line 1 carries coverage and the per-sample depths. G6.2d
+    // derivatives use the next 64-byte line (offset 64 at 1x, 128 at 4x/8x).
+    // G6.2e blocks 2/3 occupy a final 64-byte extension line; existing
+    // <=2-block strides and the ROP prefix stay unchanged.
     const bool msaa = samples >= 4;
     const bool force_sample_shading =
         msaa && !fi.sample_input_locations.empty();
@@ -5399,12 +5441,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                    : shaded_sample_count(p->graphics.min_sample_shading,
                                          samples))
             : 0u;
-    // G6.5i record layout: 64 bytes at 1x, 128 bytes with either the MSAA
-    // side line (line 1) or the 1x derivative line, and 192 bytes when MSAA
-    // and derivatives are both active (line 1 MSAA, line 2 derivatives).
+    // Fragment record layout: line 0 (64 bytes) + optional MSAA side line +
+    // optional derivative line + optional G6.2e block2/3 extension line.
+    // Existing <=2-block records keep their 64/128/192-byte strides.
     const uint32_t frag_stride =
-        msaa ? (fi.has_derivatives ? 192u : 128u)
-             : (fi.has_derivatives ? 128u : 64u);
+        64u + (msaa ? 64u : 0u) + (fi.has_derivatives ? 64u : 0u) +
+        (rtl_interp3 ? 64u : 0u);
     // The derivative line is consumed by the host glue below; the RTL ROP
     // keeps its existing record stride (64 bytes, or 128 at 4x/8x MSAA).
     const uint32_t rop_stride = msaa ? 128u : 64u;
@@ -5427,7 +5469,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     ScratchAllocation tri_buf, tv_buf, prim_count_buf, frag_buf, count_buf, fin,
         depth_scratch, stencil_scratch;
     const size_t tri_bytes = std::max<size_t>(
-        static_cast<size_t>(max_out_tris) * 192u, 192u);
+        static_cast<size_t>(max_out_tris) * rtl_tri_stride, rtl_tri_stride);
     // The assembler writes 64-byte lines with a half-line strobe, so the last
     // transformed-vertex record can touch the rest of its line.
     const size_t tv_bytes = std::max<size_t>(
@@ -5519,71 +5561,49 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.provoking_last = true;  // VK_PROVOKING_VERTEX_LAST_VERTEX (Vulkan default)
     rj.guard = 2;
     rj.payload_offset = 0;
-    // G6.2: let the RTL carry up to two perspective/noperspective fragment
-    // inputs. Flat locations keep the provoking-vertex payload path. The
-    // staging ABI has room for one extra four-component block in the 192-byte
-    // record and two consecutive blocks in fragment words 8..15, so at most
-    // two non-flat locations run in the RTL; any further location remains
-    // host-interpolated.
-    auto is_flat = [&](uint32_t loc) {
-        return std::find(fi.flat_input_locations.begin(),
-                         fi.flat_input_locations.end(),
-                         loc) != fi.flat_input_locations.end();
-    };
-    auto is_noperspective = [&](uint32_t loc) {
-        return std::find(fi.noperspective_input_locations.begin(),
-                         fi.noperspective_input_locations.end(),
-                         loc) != fi.noperspective_input_locations.end();
-    };
-    auto is_centroid = [&](uint32_t loc) {
-        return std::find(fi.centroid_input_locations.begin(),
-                         fi.centroid_input_locations.end(),
-                         loc) != fi.centroid_input_locations.end();
-    };
-    std::vector<uint32_t> rtl_locs;
-    uint32_t flat_loc = 0;
-    bool have_flat = false;
-    for (uint32_t loc : frag_locs) {
-        if (is_flat(loc)) {
-            if (!have_flat) { flat_loc = loc; have_flat = true; }
-        } else if (rtl_locs.size() < 2) {
-            rtl_locs.push_back(loc);
-        }
-    }
-    const bool rtl_interp = !rtl_locs.empty();
-    const bool rtl_interp2 = rtl_locs.size() >= 2;
     rj.payload_offset = have_flat ? 16u + 16u * flat_loc : 0u;
     rj.attr_offset = rtl_interp ? 16u + 16u * rtl_locs[0] : 0u;
     rj.attr2_offset = rtl_interp2 ? 16u + 16u * rtl_locs[1] : 0u;
-    rj.interp_mode = (uint32_t)(rtl_interp && is_noperspective(rtl_locs[0]))
-                   | ((uint32_t)(rtl_interp2 && is_noperspective(rtl_locs[1])) << 1)
-                   | ((uint32_t)(rtl_interp && is_centroid(rtl_locs[0])) << 2)
-                   | ((uint32_t)(rtl_interp2 && is_centroid(rtl_locs[1])) << 3);
+    rj.attr3_offset = rtl_interp3 ? 16u + 16u * rtl_locs[2] : 0u;
+    rj.attr4_offset = rtl_interp4 ? 16u + 16u * rtl_locs[3] : 0u;
+    rj.interp_mode =
+        (uint32_t)(rtl_interp && is_noperspective(rtl_locs[0])) |
+        ((uint32_t)(rtl_interp2 && is_noperspective(rtl_locs[1])) << 1) |
+        ((uint32_t)(rtl_interp && is_centroid(rtl_locs[0])) << 2) |
+        ((uint32_t)(rtl_interp2 && is_centroid(rtl_locs[1])) << 3) |
+        ((uint32_t)(rtl_interp3 && is_noperspective(rtl_locs[2])) << 4) |
+        ((uint32_t)(rtl_interp4 && is_noperspective(rtl_locs[3])) << 5) |
+        ((uint32_t)(rtl_interp3 && is_centroid(rtl_locs[2])) << 6) |
+        ((uint32_t)(rtl_interp4 && is_centroid(rtl_locs[3])) << 7);
     rj.samples = samples;
     rj.sample_shading = sample_shading;
     rj.shaded_samples = shaded_samples;
-    // G6.2d: derivatives are available for exactly the locations the
-    // rasterizer interpolates (the first two non-flat inputs). Everything
-    // else -- a flat input, or a third smooth input that stays on the host --
-    // fails loudly instead of returning a fabricated gradient.
+    // G6.2d: derivative lines are bounded to the first two non-flat inputs
+    // (blocks 0/1). Flat inputs, non-input expressions and the third/fourth
+    // non-flat locations fail loudly instead of returning a fabricated
+    // gradient.
     const uint32_t max_loc = frag_locs.empty() ? 0 : frag_locs.back();
     const uint32_t deriv_base = 32u + 16u * (frag_locs.empty() ? 0 : max_loc + 1);
     rj.derivatives = fi.has_derivatives;
     if (fi.has_derivatives) {
         // G6.5i: derivatives are supported at 1x and 4x/8x MSAA and for
         // centroid-qualified inputs (the unqualified interpolation plane).
-        // The supported locations remain the first two non-flat inputs.
+        // The derivative line carries only the first two smooth/noperspective
+        // inputs even when blocks 2/3 are interpolated by the extension line.
         for (uint32_t loc : fi.derivative_input_locations) {
+            const auto it =
+                std::find(rtl_locs.begin(), rtl_locs.end(), loc);
             const bool supported =
-                !is_flat(loc) &&
-                std::find(rtl_locs.begin(), rtl_locs.end(), loc) !=
-                    rtl_locs.end();
+                !is_flat(loc) && it != rtl_locs.end() &&
+                static_cast<size_t>(it - rtl_locs.begin()) < 2u;
             if (!supported) {
                 *error = "vkCmdDraw: dFdx/dFdy/fwidth of fragment input "
                          "location " +
                          std::to_string(loc) +
-                         " is not supported: the RTL interpolates only the "
-                         "first two smooth/noperspective inputs";
+                         " is not supported: only the first two "
+                         "smooth/noperspective inputs carry derivatives "
+                         "(the RTL interpolates up to four locations, but "
+                         "the derivative line covers the first two)";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
@@ -5770,10 +5790,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     uint64_t ez_hz_l1_tiles = 0, ez_hz_l1_rejected = 0,
              ez_hz_l2_tiles = 0, ez_hz_l2_rejected = 0, ez_hz_levels = 0;
     bool early_z_used = false;
+    // G6.2e: the early-Z ROP compacts 64-byte 1x or 128-byte MSAA prefixes;
+    // fragment records with a final block 2/3 extension line (3/4 non-flat
+    // varying locations) cannot be compacted at a different stride without
+    // losing that extension, so they defer early-Z/Hi-Z loudly to late-Z.
     const bool ez_eligible =
         produced != 0 && (samples == 1 || msaa) && depth_image != nullptr &&
         (p->graphics.depth_test_enable || stencil_used) &&
-        stencil_early_z_safe && !fi.has_derivatives &&
+        stencil_early_z_safe && !fi.has_derivatives && !rtl_interp3 &&
         early_z_monotone && !alpha_early_z_unsafe && rtl_graphics_early_z();
     if (ez_eligible) {
         aurora::RopJob ez;
@@ -5860,6 +5884,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             std::fprintf(stderr,
                          "aurora-gfx-rtl: early-Z deferred for derivative-"
                          "producing fragment records (two-line record); "
+                         "shading every rasterized fragment\n");
+        } else if (rtl_interp3) {
+            std::fprintf(stderr,
+                         "aurora-gfx-rtl: early-Z deferred for G6.2e "
+                         "block2/3 varying extension records (3/4 locations); "
                          "shading every rasterized fragment\n");
         } else if (alpha_early_z_unsafe) {
             std::fprintf(stderr,
@@ -5970,10 +5999,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             return static_cast<uint32_t>(eff - din.base_vertex);
         };
         // The RTL rasterizer owns coverage and now also interpolates the
-        // 24-bit viewport depth and up to two non-flat varying blocks. The
-        // host only rewrites the fields the fragment staging ABI fills from
-        // the original vertex data: flat provoking values and any locations
-        // beyond the two RTL blocks.
+        // 24-bit viewport depth and up to four non-flat varying blocks (blocks
+        // 0/1 in line 0, blocks 2/3 in the final extension line). The host
+        // only rewrites flat provoking values from the original vertex data.
         double sx[3], sy[3], iw[3];
         for (int k = 0; k < 3; ++k) {
             const size_t vtx =
@@ -6093,32 +6121,32 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(fin_rec + off + 8, &bsy, 4);
             std::memcpy(fin_rec + off + 12, &mask_in, 4);
         }
+        // Blocks 0/1 are inline at bytes 32/48 of line 0; blocks 2/3 live
+        // in the final 64-byte extension line after the MSAA/derivative side
+        // lines. Its offset is fixed for the whole job.
+        const size_t ext_rec_off =
+            64u + (msaa ? 64u : 0u) + (fi.has_derivatives ? 64u : 0u);
         for (size_t li = 0; li < frag_locs.size(); ++li) {
             const uint32_t loc = frag_locs[li];
-            if (rtl_interp && loc == rtl_locs[0]) {
-                // RTL-interpolated Q8.24 vector in fragment words 8..11.
+            bool rtl_matched = false;
+            for (size_t bi = 0; bi < rtl_locs.size(); ++bi) {
+                if (loc != rtl_locs[bi]) continue;
+                const size_t blk_off = bi == 0
+                    ? 32u
+                    : bi == 1 ? 48u
+                              : ext_rec_off + 16u * (bi - 2u);
                 float value[4];
                 for (int c = 0; c < 4; ++c) {
                     uint32_t q = 0;
-                    std::memcpy(&q, rec + 32 + 4 * c, 4);
+                    std::memcpy(&q, rec + blk_off + 4 * c, 4);
                     value[c] = static_cast<float>(
                         static_cast<int32_t>(q) / 16777216.0);
                 }
                 std::memcpy(fin_rec + 32 + 16 * loc, value, 16);
-                continue;
+                rtl_matched = true;
+                break;
             }
-            if (rtl_interp2 && loc == rtl_locs[1]) {
-                // Second RTL block in fragment words 12..15.
-                float value[4];
-                for (int c = 0; c < 4; ++c) {
-                    uint32_t q = 0;
-                    std::memcpy(&q, rec + 48 + 4 * c, 4);
-                    value[c] = static_cast<float>(
-                        static_cast<int32_t>(q) / 16777216.0);
-                }
-                std::memcpy(fin_rec + 32 + 16 * loc, value, 16);
-                continue;
-            }
+            if (rtl_matched) continue;
             float v[3][4];
             for (int k = 0; k < 3; ++k) {
                 const size_t vtx =
@@ -6157,12 +6185,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(fin_rec + 32 + 16 * loc, value, 16);
         }
         if (fi.has_derivatives) {
-            // G6.2d/G6.5i: the derivative line (line 1 at 1x, line 2 after
-            // the MSAA side record at 4x/8x) carries ddx0/ddy0/ddx1/ddy1 in
-            // the same Q8.24 units as the interpolated slots. Convert to
-            // float the same way as fragment words 8..15.
+            // G6.2d/G6.5i: the derivative line (byte 64 at 1x, byte 128 after
+            // the MSAA side line at 4x/8x) carries ddx0/ddy0/ddx1/ddy1 in
+            // Q8.24 for blocks 0/1 only; blocks 2/3 never have derivative
+            // rows (draw validation rejects them before this point).
             const size_t deriv_rec_off = msaa ? 128u : 64u;
-            for (size_t bi = 0; bi < rtl_locs.size(); ++bi) {
+            const size_t deriv_blocks =
+                std::min<size_t>(rtl_locs.size(), 2u);
+            for (size_t bi = 0; bi < deriv_blocks; ++bi) {
                 for (int dir = 0; dir < 2; ++dir) {
                     for (int c = 0; c < 4; ++c) {
                         uint32_t q = 0;
@@ -6800,6 +6830,19 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
     // ---- primitive assembly: expand the topology into a triangle list and
     // gather the interpolated inputs per fragment ----
     const std::vector<uint32_t>& frag_locs = fi.input_locations;
+    size_t host_nonflat = 0;
+    for (uint32_t loc : frag_locs) {
+        if (std::find(fi.flat_input_locations.begin(),
+                      fi.flat_input_locations.end(),
+                      loc) == fi.flat_input_locations.end())
+            ++host_nonflat;
+    }
+    if (host_nonflat > 4) {
+        *error = "vkCmdDraw: fragment shader has " +
+                 std::to_string(host_nonflat) +
+                 " non-flat varying locations; at most four are supported";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     auto prim_slot = [&](uint32_t prim, uint32_t k) -> uint32_t {
         const uint32_t pos = din.prim_slots[3ull * prim + k];
         if (!cmd.indexed) return pos;
@@ -6952,7 +6995,8 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                          "location " +
                          std::to_string(loc) +
                          " is not supported: only the first two "
-                         "smooth/noperspective inputs carry derivatives";
+                         "smooth/noperspective inputs carry derivatives "
+                         "(the host interpolates up to four locations)";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }

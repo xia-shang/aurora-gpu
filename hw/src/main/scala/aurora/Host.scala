@@ -265,11 +265,16 @@ object HostRegs {
   // bit0: triangle records carry per-vertex Q8.24 attributes (assembler
   // interpolation mode); the rasterizer emits interpolated 1/w and attributes
   // in fragment words 5 and 8..11.
-  // bit2: extended 192-byte record with a second Q8.24 block (words 12..15).
+  // bit1: extended 192-byte record with a second Q8.24 block (words 12..15).
   // bit2/bit3: screen-linear (noperspective) interpolation for block 0/1.
   // bit4/bit5: averaged-centroid interpolation for block 0/1 (round-nearest
   // average of the covered sample positions; sample shading overrides it with
   // the selected sample position).
+  // G6.2e bits 6/7: third/fourth non-flat varying blocks present (selects the
+  // 256-byte triangle record and the 64-byte fragment extension line carrying
+  // blocks 2/3); bits 8/9 noperspective for blocks 2/3 and bits 10/11 averaged
+  // centroid for blocks 2/3. The extension line is the last fragment line so
+  // existing 1x/4x/8x ROP and derivative line offsets stay unchanged.
   val RASTER_INTERP = 0x0510
   // G6.5: 1 (legacy), 4 or 8 (fixed-pattern MSAA). Other values fault the
   // rasterizer (fault 2) instead of silently falling back to 1x.
@@ -368,6 +373,8 @@ object HostRegs {
   val ASM_DBG = 0x2050            // RO assembler FSM state
   val ASM_ATTR_OFF = 0x2054       // G6.2 varying block byte offset (0 = off)
   val ASM_ATTR2_OFF = 0x2058      // G6.2 second varying block (0 = 128-byte ABI)
+  val ASM_ATTR3_OFF = 0x208c      // G6.2e third varying block (selects 256-byte ABI)
+  val ASM_ATTR4_OFF = 0x2090      // G6.2e fourth varying block
   // G6.1b input assembly: 4-bit topology (0 list / 1 strip / 2 fan / 3 point /
   // 4 line list / 5 line strip / 6..9 adjacency), the number of
   // primitives derived from the vertex (or index) count, and the optional

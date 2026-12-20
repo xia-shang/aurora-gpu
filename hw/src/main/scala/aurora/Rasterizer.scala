@@ -38,6 +38,13 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   val interp2    = Input(Bool())
   val noPersp0   = Input(Bool())
   val noPersp1   = Input(Bool())
+  // G6.2e third/fourth non-flat varying blocks (blocks 2/3). interp3 selects
+  // the 256-byte triangle record and appends a 64-byte extension line to the
+  // fragment record; interp4 requires interp3.
+  val interp3    = Input(Bool())
+  val interp4    = Input(Bool())
+  val noPersp2   = Input(Bool())
+  val noPersp3   = Input(Bool())
   // G6.5i averaged centroid interpolation flags for the two RTL-interpolated
   // varying blocks: evaluate the block at the rounded Q16.16 average of the
   // pixel's covered sample positions when MSAA is active (a fully covered
@@ -47,6 +54,8 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   // plane at the fragment's anchor (pixel centre or selected sample).
   val centroid0  = Input(Bool())
   val centroid1  = Input(Bool())
+  val centroid2  = Input(Bool())
+  val centroid3  = Input(Bool())
   // G6.5: fixed-pattern sample count. 1x, 4x and 8x are implemented; any
   // other value faults with code 2 rather than silently rasterizing 1x.
   // Four bits: 8 does not fit in the legacy three-bit field.
@@ -104,10 +113,16 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "scissorH"   -> scissorH,
     "interp"     -> interp,
     "interp2"    -> interp2,
+    "interp3"    -> interp3,
+    "interp4"    -> interp4,
     "noPersp0"   -> noPersp0,
     "noPersp1"   -> noPersp1,
+    "noPersp2"   -> noPersp2,
+    "noPersp3"   -> noPersp3,
     "centroid0"  -> centroid0,
     "centroid1"  -> centroid1,
+    "centroid2"  -> centroid2,
+    "centroid3"  -> centroid3,
     "samples"    -> samples,
     "derivatives" -> derivatives,
     "sampleShading" -> sampleShading,
@@ -244,7 +259,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val MaxFrags = 1 << 20
   val MaxDim = 4096
 
-  val sIdle :: sFetch0 :: sWait0 :: sFetch1 :: sWait1 :: sSetup :: sScan :: sFrag :: sFragResp :: sCount :: sCountResp :: sAbort :: sFetch2 :: sWait2 :: sFrag2 :: sFrag2Resp :: sFrag3 :: sFrag3Resp :: Nil = Enum(18)
+  val sIdle :: sFetch0 :: sWait0 :: sFetch1 :: sWait1 :: sSetup :: sScan :: sFrag :: sFragResp :: sCount :: sCountResp :: sAbort :: sFetch2 :: sWait2 :: sFetch3 :: sWait3 :: Nil = Enum(16)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -268,6 +283,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val shadedSamples = RegInit(0.U(4.W))
   val centroid0 = RegInit(false.B)
   val centroid1 = RegInit(false.B)
+  val centroid2 = RegInit(false.B)
+  val centroid3 = RegInit(false.B)
   val scissorX = RegInit(0.S(32.W))
   val scissorY = RegInit(0.S(32.W))
   val scissorW = RegInit(0xFFFF.U(32.W))  // full-screen until programmed
@@ -277,6 +294,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val line0 = RegInit(0.U(c.dataBits.W))
   val line1 = RegInit(0.U(c.dataBits.W))
   val line2 = RegInit(0.U(c.dataBits.W))
+  val line3 = RegInit(0.U(c.dataBits.W))
+  val fragLine = RegInit(0.U(3.W))
 
   val minX = RegInit(0.U(16.W))
   val maxX = RegInit(0.U(16.W))
@@ -334,10 +353,13 @@ class Rasterizer(c: AuroraConfig) extends Module {
   // ------------------------------------------------------------- addressing
   def alignDown64(a: UInt): UInt = Cat(a(c.addrBits - 1, 6), 0.U(6.W))
 
-  val triBase = vertexBase + tri * Mux(io.interp2, 192.U, 128.U)
+  val triStrideBytes = Mux(io.interp3, 256.U,
+    Mux(io.interp2, 192.U, 128.U))
+  val triBase = vertexBase + tri * triStrideBytes
   val vtxLine0 = alignDown64(triBase)
   val vtxLine1 = alignDown64(triBase + 64.U)
   val vtxLine2 = alignDown64(triBase + 128.U)
+  val vtxLine3 = alignDown64(triBase + 192.U)
 
   // Fixed-pattern MSAA doubles the fragment record to 128 bytes: line 0 keeps
   // the A20 fragment fields unchanged, line 1 carries the coverage mask
@@ -348,15 +370,28 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val msaa = msaa4 || msaa8
   val sampleCount = Mux(msaa8, 8.U(4.W), 4.U(4.W))
   val perSample = sampleShading && msaa
-  // G6.2d derivatives and MSAA share the side record: line 1 is the MSAA
-  // coverage/sample-depth line (or the derivative line at 1x), and MSAA jobs
-  // with derivatives append line 2 (192-byte record).
+  // Fragment record line order (each line 64 bytes):
+  //   line 0            fragment fields + inline blocks 0/1 (words 8..15)
+  //   line 1 (MSAA)     coverage / per-sample depths / sample metadata
+  //   next line (deriv) ddx0, ddy0, ddx1, ddy1 (blocks 0/1)
+  //   last line (ext)   G6.2e blocks 2/3 when interp3/interp4 are present
+  // The side lines keep their legacy 1x/4x/8x offsets, so the ROP always
+  // reads the same 64-byte (1x) or 128-byte (MSAA) prefix and existing
+  // <=2-block records keep their 64/128/192-byte strides.
   val derivMode = derivEn
-  val twoLine = msaa || derivMode
-  val threeLine = msaa && derivMode
-  val fragStrideBytes = Mux(threeLine, 192.U,
-    Mux(twoLine, 128.U, 64.U))
-  val fragOff: UInt = (fragCount * fragStrideBytes).pad(c.addrBits)
+  val msaaLineIdx = 1.U(3.W)
+  val derivLineIdx = 1.U(3.W) + Mux(msaa, 1.U(3.W), 0.U(3.W))
+  val extP = io.interp3 || io.interp4
+  val extLineIdx = derivLineIdx + Mux(derivMode, 1.U(3.W), 0.U(3.W))
+  val fragLineCount: UInt = Mux(extP,
+    Mux(msaa,
+      Mux(derivMode, 4.U(4.W), 3.U(4.W)),
+      Mux(derivMode, 3.U(4.W), 2.U(4.W))),
+    Mux(msaa,
+      Mux(derivMode, 3.U(4.W), 2.U(4.W)),
+      Mux(derivMode, 2.U(4.W), 1.U(4.W))))
+  val fragStrideBytes: UInt = Cat(fragLineCount, 0.U(6.W))
+  val fragOff: UInt = (fragCount * fragStrideBytes)(c.addrBits - 1, 0)
   val fragAddr = fragBase + fragOff
 
   // -------------------------------------------------------- vertex records
@@ -750,6 +785,15 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val bv0 = attrWord(line1, 8)
   val bv1 = attrWord(line1, 12)
   val bv2 = attrWord(line2, 0)
+  // 256-byte layout: line2 bytes16..63 carry block2 for v0/v1/v2; line3
+  // bytes0..47 carry block3 for v0/v1/v2 and bytes48..63 the flat/prim id
+  // trailer (words12/13).
+  val cv0 = attrWord(line2, 4)
+  val cv1 = attrWord(line2, 8)
+  val cv2 = attrWord(line2, 12)
+  val dv0 = attrWord(line3, 0)
+  val dv1 = attrWord(line3, 4)
+  val dv2 = attrWord(line3, 8)
 
   // Weighted sums: S = area * sum(L_i / w_i) and
   // N_k = area * sum(L_i * a_ik / w_i); N_k/S is the perspective-correct
@@ -816,27 +860,41 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val centRaw0 = Mux(perSample, use0, Mux(msaa, cc0, use0))
   val centRaw1 = Mux(perSample, use1, Mux(msaa, cc1, use1))
   val centRaw2 = Mux(perSample, use2, Mux(msaa, cc2, use2))
+  val zeroAttrs = VecInit(Seq.fill(4)(0.U(32.W)))
   val attr0E0 = Mux(centroid0, centRaw0, use0)
   val attr0E1 = Mux(centroid0, centRaw1, use1)
   val attr0E2 = Mux(centroid0, centRaw2, use2)
   val attr1E0 = Mux(centroid1, centRaw0, use0)
   val attr1E1 = Mux(centroid1, centRaw1, use1)
   val attr1E2 = Mux(centroid1, centRaw2, use2)
+  val attr2E0 = Mux(centroid2, centRaw0, use0)
+  val attr2E1 = Mux(centroid2, centRaw1, use1)
+  val attr2E2 = Mux(centroid2, centRaw2, use2)
+  val attr3E0 = Mux(centroid3, centRaw0, use0)
+  val attr3E1 = Mux(centroid3, centRaw1, use1)
+  val attr3E2 = Mux(centroid3, centRaw2, use2)
   val interpAttrs = Mux(io.interp,
     interpSlotAt(attr0E0, attr0E1, attr0E2, io.noPersp0, av0, av1, av2),
-    VecInit(Seq.fill(4)(0.U(32.W))))
+    zeroAttrs)
   val interpAttrs2 = Mux(io.interp2,
     interpSlotAt(attr1E0, attr1E1, attr1E2, io.noPersp1, bv0, bv1, bv2),
-    VecInit(Seq.fill(4)(0.U(32.W))))
+    zeroAttrs)
+  val interpAttrs3 = Mux(io.interp3,
+    interpSlotAt(attr2E0, attr2E1, attr2E2, io.noPersp2, cv0, cv1, cv2),
+    zeroAttrs)
+  val interpAttrs4 = Mux(io.interp4,
+    interpSlotAt(attr3E0, attr3E1, attr3E2, io.noPersp3, dv0, dv1, dv2),
+    zeroAttrs)
   // Unqualified interpolation plane at the fragment anchor (pixel centre, or
   // the selected sample position under sample shading).  Derivative planes are
-  // independent of the centroid qualifier.
+  // independent of the centroid qualifier and remain 64-byte lines carrying
+  // blocks 0/1 only; blocks 2/3 use the selected (centroid/sample) anchor.
   val planeAttrs0 = Mux(io.interp,
     interpSlotAt(use0, use1, use2, io.noPersp0, av0, av1, av2),
-    VecInit(Seq.fill(4)(0.U(32.W))))
+    zeroAttrs)
   val planeAttrs2 = Mux(io.interp2,
     interpSlotAt(use0, use1, use2, io.noPersp1, bv0, bv1, bv2),
-    VecInit(Seq.fill(4)(0.U(32.W))))
+    zeroAttrs)
 
   // ------------------------------------------- point/line interpolation
   // Points take every attribute from their single vertex. Lines use the
@@ -857,30 +915,22 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val lineW1q = (mul128(lineW1, iw1) >> 32).asSInt
   val lineS = lineW0q + lineW1q
   val lineInvw = satU32(lineS)
-  def lineSlot(noPersp: Bool): Vec[UInt] = {
+  def lineSlotOf(noPersp: Bool, a0: Vec[SInt],
+                 a1: Vec[SInt]): Vec[UInt] = {
     VecInit(Seq.tabulate(4) { k =>
-      val perspN = (mul128(lineW0q, av0(k)) +
-                    mul128(lineW1q, av1(k)))(127, 0).asSInt
+      val perspN = (mul128(lineW0q, a0(k)) +
+                    mul128(lineW1q, a1(k)))(127, 0).asSInt
       val perspQ = signedDiv(perspN, lineS)
-      val linearN = (mul128(lineW0, av0(k)) +
-                     mul128(lineW1, av1(k)))(127, 0).asSInt
+      val linearN = (mul128(lineW0, a0(k)) +
+                     mul128(lineW1, a1(k)))(127, 0).asSInt
       val linearQ = signedDiv(linearN, 4294967296L.S(128.W))
       Mux(noPersp, satS32(linearQ), satS32(perspQ))
     })
   }
-  def lineSlot2(noPersp: Bool): Vec[UInt] = {
-    VecInit(Seq.tabulate(4) { k =>
-      val perspN = (mul128(lineW0q, bv0(k)) +
-                    mul128(lineW1q, bv1(k)))(127, 0).asSInt
-      val perspQ = signedDiv(perspN, lineS)
-      val linearN = (mul128(lineW0, bv0(k)) +
-                     mul128(lineW1, bv1(k)))(127, 0).asSInt
-      val linearQ = signedDiv(linearN, 4294967296L.S(128.W))
-      Mux(noPersp, satS32(linearQ), satS32(perspQ))
-    })
-  }
-  val lineAttrs = lineSlot(io.noPersp0)
-  val lineAttrs2 = lineSlot2(io.noPersp1)
+  val lineAttrs = lineSlotOf(io.noPersp0, av0, av1)
+  val lineAttrs2 = lineSlotOf(io.noPersp1, bv0, bv1)
+  val lineAttrs3 = lineSlotOf(io.noPersp2, cv0, cv1)
+  val lineAttrs4 = lineSlotOf(io.noPersp3, dv0, dv1)
   val lineDepthN = (mul128(lineW0, d0) + mul128(lineW1, d1))(127, 0).asSInt
   val lineDepth = satU24(signedDiv(lineDepthN, 4294967296L.S(128.W)))
 
@@ -892,6 +942,10 @@ class Rasterizer(c: AuroraConfig) extends Module {
     Mux(selLine, lineAttrs, interpAttrs))
   val attrsSel2 = Mux(selPoint, VecInit(Seq.tabulate(4)(k => satS32(bv0(k)))),
     Mux(selLine, lineAttrs2, interpAttrs2))
+  val attrsSel3 = Mux(selPoint, VecInit(Seq.tabulate(4)(k => satS32(cv0(k)))),
+    Mux(selLine, lineAttrs3, interpAttrs3))
+  val attrsSel4 = Mux(selPoint, VecInit(Seq.tabulate(4)(k => satS32(dv0(k)))),
+    Mux(selLine, lineAttrs4, interpAttrs4))
 
   // ---------------------------------------------- G6.2d fragment derivatives
   // Vulkan fine derivatives from the 2x2 quad neighbours: ddx is the forward
@@ -939,7 +993,6 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val by0 = Mux(perSample, sby0, cby0)
   val by1 = Mux(perSample, sby1, cby1)
   val by2 = Mux(perSample, sby2, cby2)
-  val zeroAttrs = VecInit(Seq.fill(4)(0.U(32.W)))
   val attrsRight = Mux(io.interp,
     interpSlotAt(rx0, rx1, rx2, io.noPersp0, av0, av1, av2), zeroAttrs)
   val attrsBelow = Mux(io.interp,
@@ -1000,10 +1053,12 @@ class Rasterizer(c: AuroraConfig) extends Module {
 
   // ------------------------------------------------------- fragment record
   // Little-endian 512-bit write payload; word 0 is in bits 31:0.
-  val flatWord = Mux(io.interp2, wordOf(line2, 4),
-    Mux(io.interp, wordOf(line1, 8), wordOf(line0, 4)))
-  val primWord = Mux(io.interp2, wordOf(line2, 5),
-    Mux(io.interp, wordOf(line1, 9), wordOf(line0, 5)))
+  val flatWord = Mux(io.interp3, wordOf(line3, 12),
+    Mux(io.interp2, wordOf(line2, 4),
+      Mux(io.interp, wordOf(line1, 8), wordOf(line0, 4))))
+  val primWord = Mux(io.interp3, wordOf(line3, 13),
+    Mux(io.interp2, wordOf(line2, 5),
+      Mux(io.interp, wordOf(line1, 9), wordOf(line0, 5))))
   val outInvw = Mux(primKind === 0.U,
     Mux(io.interp, outInvwInterp, wordOf(line0, 3)),
     outInvwInterp)
@@ -1041,6 +1096,28 @@ class Rasterizer(c: AuroraConfig) extends Module {
   ) ++ Seq.fill(5)(0.U(32.W)))
   val fragData2 = fragWords2.asUInt
 
+  // G6.2e extension line: blocks 2/3 in Q8.24 at bytes0..15 and 16..31,
+  // zeros in bytes32..63. It is emitted last so the ROP prefix and the
+  // derivative line offsets stay unchanged for every block count.
+  val fragExtWords = VecInit(Seq(
+    Mux(io.interp3, attrsSel3(0), 0.U(32.W)),
+    Mux(io.interp3, attrsSel3(1), 0.U(32.W)),
+    Mux(io.interp3, attrsSel3(2), 0.U(32.W)),
+    Mux(io.interp3, attrsSel3(3), 0.U(32.W)),
+    Mux(io.interp4, attrsSel4(0), 0.U(32.W)),
+    Mux(io.interp4, attrsSel4(1), 0.U(32.W)),
+    Mux(io.interp4, attrsSel4(2), 0.U(32.W)),
+    Mux(io.interp4, attrsSel4(3), 0.U(32.W))
+  ) ++ Seq.fill(8)(0.U(32.W)))
+  val fragExtData = fragExtWords.asUInt
+
+  def fragLineData(idx: UInt): UInt = {
+    Mux(msaa && idx === msaaLineIdx, fragData2,
+      Mux(derivMode && idx === derivLineIdx, fragDerivData,
+        Mux(extP && idx === extLineIdx, fragExtData, fragData)))
+  }
+
+
   val badConfig = (io.widthIn === 0.U) || (io.widthIn > MaxDim.U) ||
                   (io.heightIn === 0.U) || (io.heightIn > MaxDim.U) ||
                   (io.samples =/= 1.U && io.samples =/= 4.U &&
@@ -1055,11 +1132,21 @@ class Rasterizer(c: AuroraConfig) extends Module {
                   (io.shadedSamples =/= 0.U && !io.sampleShading) ||
                   (io.sampleShading && io.shadedSamples =/= 0.U &&
                    io.shadedSamples > io.samples) ||
+                  // Interpolation blocks must be dense and qualifiers require
+                  // their block; missing block/qualifier combinations fault
+                  // loudly rather than silently reading stale record bytes.
+                  (io.interp2 && !io.interp) ||
+                  (io.interp3 && !io.interp2) ||
+                  (io.interp4 && !io.interp3) ||
+                  (io.noPersp2 && !io.interp3) ||
+                  (io.noPersp3 && !io.interp4) ||
                   // Centroid flags require the corresponding interpolated
                   // block.  Centroid with derivatives is defined (the
                   // derivative uses the unqualified interpolation plane).
                   (io.centroid0 && !io.interp) ||
                   (io.centroid1 && !io.interp2) ||
+                  (io.centroid2 && !io.interp3) ||
+                  (io.centroid3 && !io.interp4) ||
                   // G6.11: point/line rasterization is 1x only. MSAA lines
                   // and points and derivatives on them are rejected loudly
                   // (fault 2) instead of silently using the triangle path.
@@ -1120,6 +1207,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
       val next = PriorityEncoder(sampRem)
       sampIdx := next
       sampRem := sampRem & ~(1.U(8.W) << next)
+      fragLine := 0.U
       state := sFrag
     }.otherwise {
       state := sScan
@@ -1151,6 +1239,9 @@ class Rasterizer(c: AuroraConfig) extends Module {
         shadedSamples := io.shadedSamples
         centroid0 := io.centroid0
         centroid1 := io.centroid1
+        centroid2 := io.centroid2
+        centroid3 := io.centroid3
+        fragLine := 0.U
         sampIdx := 0.U
         sampRem := 0.U
         firstSampIdx := 0.U
@@ -1212,6 +1303,20 @@ class Rasterizer(c: AuroraConfig) extends Module {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         line2 := io.mem.resp.bits.data
+        state := Mux(io.interp3, sFetch3, sSetup)
+      }
+    }
+
+    is(sFetch3) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := vtxLine3
+      when(io.mem.req.ready) { state := sWait3 }
+    }
+
+    is(sWait3) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        line3 := io.mem.resp.bits.data
         state := sSetup
       }
     }
@@ -1262,6 +1367,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
             firstSampIdx := first
             unshadedMask := cov & ~sel
           }
+          fragLine := 0.U
           state := sFrag
         }
       }
@@ -1270,8 +1376,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
     is(sFrag) {
       io.mem.req.valid := true.B
       io.mem.req.bits.write := true.B
-      io.mem.req.bits.addr := fragAddr
-      io.mem.req.bits.data := fragData
+      io.mem.req.bits.addr := fragAddr + (fragLine << 6).pad(c.addrBits)
+      io.mem.req.bits.data := fragLineData(fragLine)
       io.mem.req.bits.strb := Fill(64, 1.U)
       when(io.mem.req.ready) { state := sFragResp }
     }
@@ -1279,50 +1385,12 @@ class Rasterizer(c: AuroraConfig) extends Module {
     is(sFragResp) {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
-        when(twoLine) {
-          state := sFrag2
+        when(fragLine + 1.U < fragLineCount) {
+          fragLine := fragLine + 1.U
+          state := sFrag
         }.otherwise {
           completeFragmentWrite()
         }
-      }
-    }
-
-    is(sFrag2) {
-      io.mem.req.valid := true.B
-      io.mem.req.bits.write := true.B
-      io.mem.req.bits.addr := fragAddr + 64.U
-      // Line 1 is the MSAA coverage/sample-depth record when MSAA is active,
-      // otherwise the G6.2d derivative block.
-      io.mem.req.bits.data := Mux(msaa, fragData2, fragDerivData)
-      io.mem.req.bits.strb := Fill(64, 1.U)
-      when(io.mem.req.ready) { state := sFrag2Resp }
-    }
-
-    is(sFrag2Resp) {
-      io.mem.resp.ready := true.B
-      when(io.mem.resp.valid) {
-        when(threeLine) {
-          state := sFrag3
-        }.otherwise {
-          completeFragmentWrite()
-        }
-      }
-    }
-
-    is(sFrag3) {
-      io.mem.req.valid := true.B
-      io.mem.req.bits.write := true.B
-      io.mem.req.bits.addr := fragAddr + 128.U
-      // Line 2 carries the G6.2d derivative block for MSAA records.
-      io.mem.req.bits.data := fragDerivData
-      io.mem.req.bits.strb := Fill(64, 1.U)
-      when(io.mem.req.ready) { state := sFrag3Resp }
-    }
-
-    is(sFrag3Resp) {
-      io.mem.resp.ready := true.B
-      when(io.mem.resp.valid) {
-        completeFragmentWrite()
       }
     }
 

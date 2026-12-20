@@ -343,6 +343,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rNoPersp1 = RegInit(false.B)
   val rCentroid0 = RegInit(false.B)
   val rCentroid1 = RegInit(false.B)
+  val rInterp3 = RegInit(false.B)
+  val rInterp4 = RegInit(false.B)
+  val rNoPersp2 = RegInit(false.B)
+  val rNoPersp3 = RegInit(false.B)
+  val rCentroid2 = RegInit(false.B)
+  val rCentroid3 = RegInit(false.B)
   val rSamples = RegInit(1.U(4.W))
   val rDeriv = RegInit(false.B)
   val rPrimKind = RegInit(0.U(2.W))
@@ -375,6 +381,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val asmPayloadOff = RegInit(0.U(16.W))
   val asmAttrOff = RegInit(0.U(16.W))
   val asmAttr2Off = RegInit(0.U(16.W))
+  val asmAttr3Off = RegInit(0.U(16.W))
+  val asmAttr4Off = RegInit(0.U(16.W))
   val asmTopology = RegInit(0.U(4.W))
   val asmPrimCount = RegInit(0.U(32.W))
   val asmIndexed = RegInit(false.B)
@@ -891,7 +899,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_SCISSOR_Y.U(16.W) -> rScissorY.asUInt,
       HostRegs.RASTER_SCISSOR_W.U(16.W) -> rScissorW,
       HostRegs.RASTER_SCISSOR_H.U(16.W) -> rScissorH,
-      HostRegs.RASTER_INTERP.U(16.W) -> Cat(0.U(26.W), rCentroid1, rCentroid0, rNoPersp1, rNoPersp0, rInterp2, rInterp),
+      HostRegs.RASTER_INTERP.U(16.W) -> Cat(0.U(20.W), rCentroid3, rCentroid2,
+        rNoPersp3, rNoPersp2, rInterp4, rInterp3,
+        rCentroid1, rCentroid0, rNoPersp1, rNoPersp0, rInterp2, rInterp),
       HostRegs.RASTER_STATUS.U(16.W) -> Cat(0.U(29.W), rasterFault =/= 0.U, rasterDone, raster.io.busy),
       HostRegs.RASTER_COUNT.U(16.W) -> raster.io.fragCount,
       HostRegs.RASTER_DBG0.U(16.W) -> Cat(0.U(9.W), raster.io.dbgPending, raster.io.dbgState, 0.U(1.W)),
@@ -1306,6 +1316,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         rNoPersp1 := io.host.wdata(3)
         rCentroid0 := io.host.wdata(4)
         rCentroid1 := io.host.wdata(5)
+        rInterp3 := io.host.wdata(6)
+        rInterp4 := io.host.wdata(7)
+        rNoPersp2 := io.host.wdata(8)
+        rNoPersp3 := io.host.wdata(9)
+        rCentroid2 := io.host.wdata(10)
+        rCentroid3 := io.host.wdata(11)
       }
       is(HostRegs.RASTER_SAMPLES.U(16.W)) { rSamples := io.host.wdata(3, 0) }
       is(HostRegs.RASTER_DERIV.U(16.W)) { rDeriv := io.host.wdata(0) }
@@ -1344,6 +1360,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ASM_PAYLOAD_OFF.U(16.W)) { asmPayloadOff := io.host.wdata(15, 0) }
       is(HostRegs.ASM_ATTR_OFF.U(16.W)) { asmAttrOff := io.host.wdata(15, 0) }
       is(HostRegs.ASM_ATTR2_OFF.U(16.W)) { asmAttr2Off := io.host.wdata(15, 0) }
+      is(HostRegs.ASM_ATTR3_OFF.U(16.W)) { asmAttr3Off := io.host.wdata(15, 0) }
+      is(HostRegs.ASM_ATTR4_OFF.U(16.W)) { asmAttr4Off := io.host.wdata(15, 0) }
       is(HostRegs.ASM_TOPOLOGY.U(16.W)) { asmTopology := io.host.wdata(3, 0) }
       is(HostRegs.ASM_PRIM_COUNT.U(16.W)) { asmPrimCount := io.host.wdata }
       is(HostRegs.ASM_INDEXED.U(16.W)) { asmIndexed := io.host.wdata(0) }
@@ -1873,10 +1891,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   raster.io.scissorH := rScissorH
   raster.io.interp := rInterp
   raster.io.interp2 := rInterp2
+  raster.io.interp3 := rInterp3
+  raster.io.interp4 := rInterp4
   raster.io.noPersp0 := rNoPersp0
   raster.io.noPersp1 := rNoPersp1
+  raster.io.noPersp2 := rNoPersp2
+  raster.io.noPersp3 := rNoPersp3
   raster.io.centroid0 := Mux(cpEnableSrc, false.B, rCentroid0)
   raster.io.centroid1 := Mux(cpEnableSrc, false.B, rCentroid1)
+  raster.io.centroid2 := Mux(cpEnableSrc, false.B, rCentroid2)
+  raster.io.centroid3 := Mux(cpEnableSrc, false.B, rCentroid3)
   // The CP DRAW descriptor is still the 1x layout; host MMIO selects MSAA.
   raster.io.samples := Mux(cpEnableSrc, 1.U, rSamples)
   // The CP DRAW descriptor has no derivative bit either; host MMIO owns it.
@@ -1934,6 +1958,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   asm.io.payloadOffset := asmPayloadOff
   asm.io.attrOffset := asmAttrOff
   asm.io.attr2Offset := asmAttr2Off
+  asm.io.attr3Offset := asmAttr3Off
+  asm.io.attr4Offset := asmAttr4Off
   when(asm.io.done) {
     asmDone := true.B
     when(asm.io.fault =/= 0.U) { asmFault := asm.io.fault }
