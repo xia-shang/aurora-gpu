@@ -23,6 +23,7 @@
 #include "aurora/aisa.hpp"
 #include "../llvm/llvm_backend.hpp"
 #include "int64_reference.hpp"
+#include "spirv_patch.hpp"
 
 namespace {
 
@@ -1322,6 +1323,15 @@ void test_graphics() {
     CHECK(badlod.result.error.find("needs the fragment UV derivatives") !=
               std::string::npos,
           "the implicit-LOD rejection names the missing derivatives");
+    // G6.6r: Dref explicit Lod supports only Lod 0 (compare+TXL is
+    // unsupported and rejected loudly at pipeline creation).
+    aurora::LlvmCompileResult badshadowlod =
+        llvm_compile(shader("shadow_lod_bad.frag.spv"));
+    CHECK(!badshadowlod.result.ok,
+          "nonzero Dref explicit Lod is rejected loudly");
+    CHECK(badshadowlod.result.error.find("supports only Lod 0") !=
+              std::string::npos,
+          "Dref nonzero-Lod rejection names the bounded Lod 0 contract");
     // G6.5 sample-rate shading builtins: the optional 16-byte sample block
     // follows the varying/derivative area; shaders that do not use it keep
     // their existing input stride.
@@ -1519,7 +1529,11 @@ void test_array_textures() {
              "TEX.GRAD"},
             {"volume_aniso.frag.spv", "@aurora.texture_sample_grad_3d",
              "TEX.GRAD"},
+            {"volume_grad.frag.spv", "@aurora.texture_sample_grad_3d",
+             "TEX.GRAD"},
             {"volume_lod.frag.spv", "@aurora.texture_sample_3d", "TEX"},
+            {"volume_lod_nz.frag.spv", "@aurora.texture_sample_lod_3d",
+             "TXL"},
             {"volume_fetch_u.spv", "@aurora.texture_fetch_i32_3d", "TLD"},
             {"volume_sample_u.spv", "@aurora.texture_sample_i32_3d", "TEX"},
         };
@@ -1541,6 +1555,40 @@ void test_array_textures() {
                       "3D volume is non-arrayed and non-cube");
             }
             CHECK(found, "3D volume binding 0 present");
+        }
+        // G6.6r: patched 3D shadow compare SPIR-V (implicit LOD -> TEX.GRAD
+        // and explicit Lod 0 -> TEX) with volume metadata.
+        struct ShadowCase {
+            const char* spv;
+            const char* intrinsic;
+            const char* opcode;
+        } scases[] = {
+            {"volume_shadow_src.frag.spv",
+             "@aurora.texture_sample_dref_grad_3d", "TEX.GRAD"},
+            {"volume_shadow_lod_src.frag.spv",
+             "@aurora.texture_sample_dref_3d", "TEX"},
+        };
+        for (const ShadowCase& c : scases) {
+            const std::vector<uint8_t> blob = patch_shadow_2d_to_3d(
+                read_file(shader(c.spv)));
+            CHECK(!blob.empty(), "3D shadow SPIR-V patch");
+            if (blob.empty()) continue;
+            aurora::LlvmCompileResult lr =
+                aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+            CHECK(lr.result.ok, (std::string(c.spv) + " 3D shadow: " +
+                                 lr.result.error).c_str());
+            if (!lr.result.ok) continue;
+            CHECK(lr.spirv_ir.find(c.intrinsic) != std::string::npos,
+                  "3D shadow intrinsic selected");
+            CHECK(lr.result.listing.find(c.opcode) != std::string::npos,
+                  "3D shadow lowers to TEX/TEX.GRAD");
+            bool sfound = false;
+            for (const auto& b : lr.result.bindings) {
+                if (b.binding != 0) continue;
+                sfound = true;
+                CHECK(b.sampled_volume, "3D shadow volume metadata recorded");
+            }
+            CHECK(sfound, "3D shadow binding 0 present");
         }
     }
     // G6.6k cube / cube-array sampled image metadata and intrinsics.

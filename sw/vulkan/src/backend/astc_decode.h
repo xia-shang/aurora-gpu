@@ -3,14 +3,17 @@
 // This header is the C++ copy of the normative integer contract in
 // sw/aurora_asm/astc.py and hw/src/main/scala/aurora/TextureUnit.scala.
 // Supported subset (details in docs/05-vulkan.md and docs/13 G6.6):
-//   * 4x4, 6x6, 8x8 footprints, UNORM and sRGB (16-byte blocks);
+//   * all 14 standard 2D footprints (4x4, 5x4, 5x5, 6x5, 6x6, 8x5, 8x6,
+//     8x8, 10x5, 10x6, 10x8, 10x10, 12x10, 12x12), UNORM and sRGB (16-byte
+//     blocks; partial edge blocks are addressed by block row/column);
 //   * 2D LDR void-extent blocks;
 //   * all valid 2D block modes whose weight grid fits the footprint, all
 //     weight ranges, 24..96-bit weight stream bound, 1 or 2 partitions,
 //     dual-plane weights;
 //   * LDR endpoint modes 0, 1, 4, 5, 6, 8, 9, 10, 12, 13.
-// HDR endpoint modes, HDR void-extent, 3/4 partitions and illegal block
-// encodings return false so callers fault/reject deterministically.
+// HDR endpoint modes, HDR void-extent, 3/4 partitions, illegal block
+// encodings and out-of-footprint local coordinates return false so callers
+// fault/reject deterministically.
 #pragma once
 
 #include <cstdint>
@@ -20,18 +23,24 @@
 namespace aurora {
 namespace tex {
 
-inline bool is_astc_format(uint32_t fmt) { return fmt >= 16 && fmt <= 21; }
+inline bool is_astc_format(uint32_t fmt) { return fmt >= 16 && fmt <= 43; }
 
 inline void astc_block_dims(uint32_t fmt, uint32_t* bw, uint32_t* bh) {
-    if (fmt == 18 || fmt == 19) {
-        *bw = 6;
-        *bh = 6;
-    } else if (fmt == 20 || fmt == 21) {
-        *bw = 8;
-        *bh = 8;
-    } else {
-        *bw = 4;
-        *bh = 4;
+    switch (fmt) {
+        case 18: case 19: *bw = 6; *bh = 6; break;
+        case 20: case 21: *bw = 8; *bh = 8; break;
+        case 22: case 23: *bw = 5; *bh = 4; break;
+        case 24: case 25: *bw = 5; *bh = 5; break;
+        case 26: case 27: *bw = 6; *bh = 5; break;
+        case 28: case 29: *bw = 8; *bh = 5; break;
+        case 30: case 31: *bw = 8; *bh = 6; break;
+        case 32: case 33: *bw = 10; *bh = 5; break;
+        case 34: case 35: *bw = 10; *bh = 6; break;
+        case 36: case 37: *bw = 10; *bh = 8; break;
+        case 38: case 39: *bw = 10; *bh = 10; break;
+        case 40: case 41: *bw = 12; *bh = 10; break;
+        case 42: case 43: *bw = 12; *bh = 12; break;
+        default: *bw = 4; *bh = 4; break;
     }
 }
 
@@ -622,11 +631,11 @@ inline uint32_t astc_select_partition(uint32_t seed, uint32_t x, uint32_t y,
 // Decode one texel.  Returns false for illegal or out-of-subset blocks.
 inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
                         uint32_t y, Rgba8* out) {
-    if (!is_astc_format(fmt) || x >= 8 || y >= 8) return false;
+    if (!is_astc_format(fmt)) return false;
     uint32_t bw, bh;
     astc_block_dims(fmt, &bw, &bh);
     if (x >= bw || y >= bh) return false;
-    const bool srgb = fmt == 17 || fmt == 19 || fmt == 21;
+    const bool srgb = (fmt & 1u) != 0;
     AstcBits bb;
     std::memcpy(&bb.lo, block, 8);
     std::memcpy(&bb.hi, block + 8, 8);

@@ -11,24 +11,27 @@ decomposition, gap table and A0–A6 evolution phases are in
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md).
 
 **Snapshot (2026-12-20).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-de-tensor) is complete. Latest merged increments: G6.6n seamless cross-face
-cube filtering, G6.5h 4x/8x alpha-to-coverage/alpha-to-one, A2e hardware
-completion-queue writer/DMA/IRQ, G2.8 scalar 64-bit global memory, G6.3e 4x/8x
-per-sample MSAA early-Z/Hi-Z, G6.6o rotated elliptical anisotropy + cube
-shadows, A5b hardware COPY/FILL, G2.9 64-bit shared-memory lowering + bounded
-atomics, G4.2f L2 ECC scrub-on-read + bounded cache-policy hints, A5c
-COPY/FILL byte-granular memmove/scatter-gather/firmware producer, G2.9b
-all-selector 64-bit global/shared atomics, G6.6p 3D/volume/shadow-compare
-anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives,
-A4a/A1e graphics MMU translation and the bounded Vulkan 1.3 `copy_commands2`
-copy/blit/resolve increment. Combined evidence is in
-[`06-verification.md`](06-verification.md) §9: 148 CTest entries / 87 `SKIP_RETURN_CODE`
-rows without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'`
-configured 59 rows (focused affected rows 23/23 passed in 3.96 s; the two
-existing skips are `shared_mmu_unit` and `cts_deqp_api`), Python 583 tests / 5
-skipped; default contracts re-checked unchanged (vecadd 1,018 / saxpy 6,138 /
-shared_reduce 3,066 cycles; G3 `g3_dual_mem` 297 grid cycles /
-`max_pending=2`; L1D 410; L1I 306; L2 1,064).
+de-tensor) is complete. Latest increments: G6.6r bounded GLSL/Vulkan 3D volume
+`textureGrad`/nonzero-`textureLod` surface, patched-SPIR-V 3D shadow compare
+on the ICD RefBackend/RTL and all-14 standard 2D ASTC LDR footprints with hard
+HDR/partial-copy rejection; G6.6q opt-in shared L1T texture cache; G6.6n
+seamless cross-face cube filtering, G6.5h 4x/8x alpha-to-coverage/alpha-to-one,
+A2e hardware completion-queue writer/DMA/IRQ, G2.8 scalar 64-bit global
+memory, G6.3e 4x/8x per-sample MSAA early-Z/Hi-Z, G6.6o rotated elliptical
+anisotropy + cube shadows, A5b hardware COPY/FILL, G2.9 64-bit shared-memory
+lowering + bounded atomics, G4.2f L2 ECC scrub-on-read + bounded cache-policy
+hints, A5c COPY/FILL byte-granular memmove/scatter-gather/firmware producer,
+G2.9b all-selector 64-bit global/shared atomics, G6.6p
+3D/volume/shadow-compare anisotropy, G6.5i averaged centroid + bounded 4x/8x
+MSAA derivatives, A4a/A1e graphics MMU translation and the bounded Vulkan 1.3
+`copy_commands2` copy/blit/resolve increment. Combined evidence is in
+[`06-verification.md`](06-verification.md) §9: 162 CTest entries / 96
+`SKIP_RETURN_CODE` rows without optional simulators or `DEQP_VK_BIN`, host
+CTest `-E 'sim|rtl'` configured 61 rows (59 passed + 2 skipped
+`shared_mmu_unit`/`cts_deqp_api`), Python 613 tests / 5 skipped; default
+contracts re-checked unchanged (vecadd 1,018 / saxpy 6,138 / shared_reduce
+3,066 cycles; G3 `g3_dual_mem` 297 grid cycles / `max_pending=2`; L1D 410;
+L1I 306; L2 1,064).
 Merged on master:
 - **Graphics RTL:** primitive assembly (lists/strips/fans/points/lines,
   indexed draw, restart, adjacency, instancing/divisors, wide lines 1..8),
@@ -41,7 +44,8 @@ Merged on master:
   per-sample D24S8/D32S8 stencil, non-RGBA8 colour/depth-resolve breadth,
   fractional/centroid/alpha-to-coverage/alpha-to-one shading and averaged
   covered-sample centroid; TMU RGBA8/sRGB, BC1-BC5, bounded ASTC LDR
-  4x4/6x6/8x8, mips/trilinear, mirror/border, R8/R16/D16/D32 shadow compare,
+  all 14 standard 2D ASTC LDR footprints, mips/trilinear/TXL, explicit Grad,
+  mirror/border, R8/R16/D16/D32 shadow compare,
   2x2 PCF, implicit LOD, bounded rotated elliptical 1/2/4/8-tap anisotropy for
   2D/cube/volume and shadow compare, 2D arrays up to 64 layers, cube/arrays up
   to 60 face layers with seamless cross-face filtering, 3D volumes up to depth
@@ -251,8 +255,8 @@ Safe parallel bundles:
   throughput/scale-out (SIMD datapaths, RF/export, 4 TMUs/SM, L0 and shared
   instruction cache, ROP
   rate), hardware geometry/tessellation, anisotropy beyond the bounded
-  rotated-ellipse/3D contract (no GLSL `sampler3DShadow`; SPIR-V/raw/TMU
-  covered),
+  rotated-ellipse/3D contract (no GLSL `sampler3DShadow` spelling; SPIR-V /
+  patched-SPIR-V ICD draws/raw/TMU covered),
   per-sample MSAA early-Z/Hi-Z, centroid/MSAA derivatives,
   true graphics/compute overlap, mid-DRAW preemption (A2f covers bounded
   mid-workgroup compute checkpoint/restore), raster/ROP/DMA MMU
@@ -315,7 +319,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M4 | Stencil + D24S8/D32S8 and stencil ops | D24S8/D32S8 stencil ops, write masks, fast clear, per-sample MSAA stencil, stencil-aware early-Z and bounded per-tile stencil metadata for invariant-stencil Hi-Z landed; mutating-stencil early-Z shadow state and full CTS subset remain open | ROP v2 format/stencil TB, `msaa_stencil_rtl`, `earlyz_stencil_rtl`; CTS subset |
 | M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | ROP v2 RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 formats, nine blend modes, write masks, fast clear, D24/D32 depth/stencil and 1-4 MRT landed; one fragment/iteration throughput, blend factor/op pairs outside the nine modes and full CTS subset open | ROP v2 TB/random model, `rop_v2_rtl`/`mrt_rtl`, format × blend matrix vs reference |
 | M6 | 4× MSAA on RTL + resolve; 8× important | 4×/8× RTL fixed-pattern MSAA, exact resolve, per-sample D24S8/D32S8 stencil, fast clear, non-RGBA8 colour/depth-stencil resolve breadth, per-sample/fractional/centroid shading, alpha-to-coverage ordered target-0 threshold masks and alpha-to-one format-max alpha landed; per-sample early-Z/Hi-Z, MSAA derivatives and averaged-centroid subsets open | `msaa_rtl`, `msaa_stencil_rtl`, `msaa_breadth_rtl`, `sample_shading_rtl`, `centroid_fractional_rtl` byte-exact differentials; negative matrix |
-| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes with bounded U/V/W anisotropy, seamless cross-face cube filtering, bounded rotated elliptical anisotropy, compare+anisotropy and implicit-LOD cube shadow compare landed; 1 TMU/CU, anisotropy beyond the bounded 1/2/4/8-tap ellipse/3D budget, GLSL 3D-shadow surface, ASTC HDR/other block sizes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
+| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + all 14 standard 2D ASTC LDR footprints (4x4..12x12 UNORM/SRGB, padded edge blocks), mips/LOD/trilinear/TXL/explicit Grad, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes with bounded U/V/W anisotropy, seamless cross-face cube filtering, bounded rotated elliptical anisotropy, compare+anisotropy, implicit-LOD cube shadow compare and G6.6r patched-SPIR-V 3D shadow compare landed; 1 TMU/CU, anisotropy beyond the bounded 1/2/4/8-tap ellipse/3D budget, GLSL 3D-shadow spelling, ASTC HDR/3-4-partition modes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
 | M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), non-RGBA8 colour/depth-stencil resolve breadth landed; one subpass; bounded `VK_KHR_copy_commands2` core+KHR copy2/blit2/resolve2 landed (buffer/image/buffer-image copy2 with mips/layers/3D slices/padded pitches/compressed full-mip image copy, nearest/linear RGBA8 blit2, existing full-image 4×/8× colour resolve2 with real RTL ROP resolve; pNext transform chains, format conversion, depth/stencil copies, multisampled copies and other blit formats rejected loudly); dynamic render-pass resolve/stencil/combined depth-stencil attachments, input attachments and full CTS subset open | `vkCmdBeginRendering`/MRT/subpass tests, `dynamic_rendering_mrt_rtl`, `copy_commands2_host`, `copy_commands2_negative_host`, `copy_commands2_rtl` byte-exact differential (2,336 B, 0 diffs); negative matrix |
 | M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | Bounded storage-buffer descriptor arrays with dynamic push-constant indexing and host validation landed; broad update-after-bind/dynamic-offset/partially-bound/image-array coverage and CTS subset remain open | `llm_extensions`, `sim_backend_unit`, descriptor-indexing shader; negative matrix |
 | M10 | Buffer device address | Host-side BDA validation and `buffer_reference` execution on RefBackend landed; compile/advertisement is bounded and RTL narrow-address BDA is loudly rejected | BDA positive/negative tests, CTS BDA subset |

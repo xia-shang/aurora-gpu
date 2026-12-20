@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Bounded raw RTL differential for G6.6r (volume TXL + ASTC footprints).
+
+Exercises raw AISA TEX/TLD/TXL records against the fixed-point Python emulator
+and the Verilator RTL simulator, word-for-word, printing the compared byte
+counts and measured cycles.  Cases:
+  * 3D volume TXL colour nearest/linear (mip depth halving, W clamp/repeat)
+  * (3D volume shadow compare is covered by the ICD/RTL draw row; compare+TXL
+    is loudly rejected by the descriptor contract)
+  * ASTC 5x4 footprint image (7x6, 2x2 blocks) TEX/TLD nearest/linear
+  * ASTC 4x4 partial-footprint image (6x5, 2x2 blocks) TEX/TLD nearest
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import struct
+import sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+sys.path.insert(0, os.path.join(ROOT, "sw"))
+
+import run_tex_sim as rt  # noqa: E402
+from aurora_asm import assembler  # noqa: E402
+
+TXL3D_SRC = os.path.join(ROOT, "tests/programs/tex_txl3d.s")
+ASTC_HEX = {
+    "mixed": "5300cd2950f479900100a86e5433ca19",
+    "zero": "530015903db865e00100000000000000",
+    "dual": "418491293ca451b865cc01c0cc33cc33",
+    "part": "afc91930c31873711e042e2017118410",
+}
+
+
+def blk(name: str) -> bytes:
+    return bytes.fromhex(ASTC_HEX.get(name, ASTC_HEX["mixed"]))
+
+
+def run_diff(sim, name, prog, image, bank, tmp, dump_size=rt.DUMP_SIZE):
+    ref = rt.run_emulator(prog, bytes(image), bank, expect_fault=False,
+                          tld_oob=False)
+    dump = os.path.join(tmp, "volsurf.dump")
+    cycles, status, code, out = rt.run_rtl(sim, bytes(image), dump, tmp)
+    if status & 0x2 == 0 or status & 0x4 != 0:
+        raise SystemExit(f"FAIL {name}: status=0x{status:x} fault={code}\n{out}")
+    with open(dump, "rb") as fh:
+        got = fh.read()
+    want = bytes(ref.memory[rt.OUT_TEX:rt.OUT_TEX + dump_size])
+    if got != want:
+        for off in range(0, len(got), 4):
+            g = int.from_bytes(got[off:off + 4], "little")
+            w = int.from_bytes(want[off:off + 4], "little")
+            if g != w:
+                raise SystemExit(
+                    f"FAIL {name}: mismatch at 0x{rt.OUT_TEX + off:04x}: "
+                    f"{g:08x} != {w:08x}")
+    rt.check(name + " RTL exact", True,
+             f"{len(got)} bytes match, cycles={cycles}")
+    return cycles
+
+
+def fill_uv_lod_ref_w(image, uvs, lods, refs, ws):
+    for i in range(32):
+        u, v = uvs[i % len(uvs)]
+        struct.pack_into("<II", image, rt.UV_ADDR + i * 8, rt.f32_bits(u),
+                         rt.f32_bits(v))
+        struct.pack_into("<I", image, rt.LOD_ADDR + i * 4,
+                         rt.f32_bits(lods[i % len(lods)]))
+        struct.pack_into("<I", image, rt.REF_ADDR + i * 4,
+                         rt.f32_bits(refs[i % len(refs)]))
+        struct.pack_into("<I", image, rt.LAYER_F + i * 4,
+                         rt.f32_bits(ws[i % len(ws)]))
+
+
+def run_volume_txl(sim, tmp):
+    prog = assembler.assemble_file(TXL3D_SRC)
+    base_img = bytearray(prog.image())
+    if len(base_img) < 0x5000:
+        base_img.extend(b"\0" * (0x5000 - len(base_img)))
+    rt.fill_volume_color(base_img)
+    bank = bytearray(0x10000)
+    struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+    struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+    struct.pack_into("<I", bank, 0x20, 32 * 1024)
+    uvs = [(0.0, 0.0), (0.29, 0.71), (0.5, 0.5), (0.95, 0.14),
+           (-0.25, 1.25), (0.37, 0.83)]
+    lods = [0.0, 0.5, 1.0, 1.5, 2.0, 0.25]
+    refs = [0.05, 0.25, 0.5, 0.75, 0.95, 0.333]
+    ws = [-0.25, 0.0, 0.24, 0.51, 1.25, 2.75]
+    cycles = 0
+    for filt, label in ((0, "nearest"), (1, "linear")):
+        image = bytearray(base_img)
+        fill_uv_lod_ref_w(image, uvs, lods, refs, ws)
+        b = bytearray(bank)
+        rt.put_desc(image, b, filt=filt, wu=0, wv=0, width=8, height=8,
+                    pitch=32, mip_count=3, layer_count=4,
+                    base=rt.VOLUME_TEX,
+                    flags=(1 << 28) | (1 << 29) | (15 << 23))
+        cycles += run_diff(sim, "volume TXL colour " + label, prog, image, b,
+                           tmp)
+    return cycles
+
+
+def run_astc_case(sim, tmp, label, fmt, width, height, pitch, blocks,
+                  filts):
+    prog = assembler.assemble_file(rt.SRC)
+    bank = bytearray(0x10000)
+    struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+    struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+    struct.pack_into("<I", bank, 0x20, 32 * 1024)
+    uvs = [(0.0, 0.0), (0.13, 0.21), (0.33, 0.5), (0.61, 0.77),
+           (0.95, 0.08), (0.5, 0.95), (0.77, 0.33), (1.0, 1.0)]
+    cycles = 0
+    for filt in filts:
+        image = bytearray(prog.image())
+        if len(image) < 0x3000:
+            image.extend(b"\0" * (0x3000 - len(image)))
+        base = 0x2800
+        image[base:base + len(blocks)] = blocks
+        for i in range(32):
+            u, v = uvs[i % len(uvs)]
+            struct.pack_into("<II", image, rt.UV_ADDR + i * 8,
+                             rt.f32_bits(u), rt.f32_bits(v))
+            struct.pack_into("<ii", image, rt.XY_ADDR + i * 8,
+                             i % width, (i // width) % height)
+        b = bytearray(bank)
+        rt.put_desc(image, b, filt=filt, wu=0, wv=0, width=width,
+                    height=height, pitch=pitch, fmt=fmt, mip_count=1,
+                    base=base)
+        cycles += run_diff(
+            sim, f"ASTC {label} {'linear' if filt else 'nearest'}", prog,
+            image, b, tmp)
+    return cycles
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sim", required=True)
+    ap.add_argument("--build", default=os.path.join(ROOT, "build",
+                                                     "volsurf_sim"))
+    args = ap.parse_args()
+    if not os.path.exists(args.sim):
+        print(f"skip: simulator not found: {args.sim}")
+        return 77
+    os.makedirs(args.build, exist_ok=True)
+    cycles = 0
+    cycles += run_volume_txl(args.sim, args.build)
+    # ASTC 5x4 footprint: 7x6 image -> 2x2 blocks (64 bytes, pitch 32).
+    five_blocks = blk("mixed") + blk("zero") + blk("dual") + blk("part")
+    cycles += run_astc_case(args.sim, args.build, "5x4 footprint", 22, 7, 6,
+                            32, five_blocks, (0, 1))
+    # ASTC 4x4 partial footprint: 6x5 image -> 2x2 blocks (64 bytes, pitch 32).
+    part_blocks = blk("mixed") + blk("zero") + blk("dual") + blk("part")
+    cycles += run_astc_case(args.sim, args.build, "4x4 partial", 16, 6, 5,
+                            32, part_blocks, (0,))
+    print(f"volsurf_sim: PASS cycles={cycles}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

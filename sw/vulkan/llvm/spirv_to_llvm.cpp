@@ -7,9 +7,10 @@
 //     buffers, push constants, workgroup memory, barriers and integer dot
 //     products (SPV_KHR_integer_dot_product);
 //   * vertex/fragment graphics stages with the canonical Aurora staging ABI;
-//   * sampled 2D RGBA8 images (combined sampler2D / texture2D) with
-//     OpImageSampleImplicitLod, Lod-0 explicit sampling and OpImageFetch,
-//     lowered to the class-5 TEX/TLD host texture unit;
+//   * sampled 2D/array/cube/3D images (combined sampler forms) with
+//     OpImageSampleImplicitLod, explicit Lod (constant 0 -> TEX, nonzero/dynamic
+//     -> TXL), explicit Grad -> TEX.GRAD, depth compare and OpImageFetch,
+//     lowered to the class-5 TEX/TXL/TLD/TEX.GRAD/TEX.CUBE host texture unit;
 //   * VK_KHR_cooperative_matrix load/store/mul-add tiles.
 //
 // Vectors and 8/16-bit integers are scalarised: one AISA GPR holds one 32-bit
@@ -2339,6 +2340,16 @@ private:
                  "declare float @aurora.texture_sample_dref_grad_cube_array"
                  "(i32, float, float, float, float, float, float, float, float, "
                  "float)",
+                 "declare float @aurora.texture_sample_lod"
+                 "(i32, float, float, float, i32)",
+                 "declare float @aurora.texture_sample_lod_array"
+                 "(i32, float, float, float, float, i32)",
+                 "declare float @aurora.texture_sample_lod_3d"
+                 "(i32, float, float, float, float, i32)",
+                 "declare float @aurora.texture_sample_lod_cube"
+                 "(i32, float, float, float, float, i32)",
+                 "declare float @aurora.texture_sample_lod_cube_array"
+                 "(i32, float, float, float, float, float, i32)",
                  "declare float @aurora.texture_fetch(i32, i32, i32, i32)",
                  "declare float @aurora.texture_fetch_array"
                  "(i32, i32, i32, i32, i32)",
@@ -6546,28 +6557,6 @@ private:
         if (!sampled_result_type(ins.args[0], image.sampled_int,
                                  image.sampled_signed, what, error))
             return false;
-        if (explicit_lod) {
-            // Compute shaders have no derivatives, so glslang emits
-            // `texture()` as OpImageSampleExplicitLod with `Lod 0`.  Accept
-            // exactly that form; mip selection is not implemented.
-            if (ins.args.size() < 6 || ins.args[4] != 2) {
-                *error = std::string(what) +
-                         " requires an explicit Lod operand (no derivatives "
-                         "or mipmaps)";
-                return false;
-            }
-            uint32_t lod = 0;
-            if (!constant_u32(ins.args[5], &lod) || lod != 0)
-                return fail(error,
-                            "explicit-LOD sampling is not supported (no "
-                            "mipmaps); only Lod 0 is implemented");
-        } else if (ins.args.size() > 4) {
-            const uint32_t mask = ins.args[4];
-            if (mask != 0)
-                return fail(error,
-                            "OpImageSampleImplicitLod image operands (bias, "
-                            "gradients, offsets) are not supported");
-        }
         const bool arrayed = image.sampled_arrayed;
         const bool cube = image.sampled_cube;
         const bool volume = image.sampled_volume;
@@ -6581,14 +6570,85 @@ private:
                                                        : "vec3 (x, y, z)")
                                             : (arrayed ? "vec3 (u, v, layer)"
                                                        : "vec2"))));
+        // G6.6r: explicit-LOD sampling accepts Lod (any finite float for
+        // colour/Dref -> TXL; the historical constant +0.0 -> TEX) and Grad
+        // (explicit screen-space gradients -> TEX.GRAD) operands.
+        bool use_txl = false;
+        bool use_explicit_grad = false;
+        uint32_t lod_id = 0, gradx_id = 0, grady_id = 0;
+        if (explicit_lod) {
+            if (ins.args.size() < 6)
+                return fail(error, std::string(what) +
+                                       " requires an explicit Lod or Grad "
+                                       "image operand");
+            const uint32_t mask = ins.args[4];
+            if (mask == 2u) {
+                lod_id = ins.args[5];
+                if (ins.args.size() > 6)
+                    return fail(error, std::string(what) +
+                                           " has trailing operands after Lod");
+            } else if (mask == 4u) {
+                if (ins.args.size() < 7)
+                    return fail(error, std::string(what) +
+                                           " Grad requires two derivative "
+                                           "operands");
+                use_explicit_grad = true;
+                gradx_id = ins.args[5];
+                grady_id = ins.args[6];
+                if (ins.args.size() > 7)
+                    return fail(error, std::string(what) +
+                                           " has trailing operands after Grad");
+            } else {
+                return fail(error,
+                            std::string(what) +
+                                " supports only Lod or Grad image operands");
+            }
+        } else if (ins.args.size() > 4 && ins.args[4] != 0) {
+            return fail(error,
+                        "OpImageSampleImplicitLod image operands (bias, "
+                        "gradients, offsets) are not supported");
+        }
+        Emitted lod_val;
+        Emitted gradx, grady;
+        if (explicit_lod && !use_explicit_grad) {
+            if (!operand(lod_id, &lod_val, error)) return false;
+            if (lod_val.is_vector() || lod_val.ty != "float")
+                return fail(error, std::string(what) +
+                                       " Lod operand must be a 32-bit float "
+                                       "scalar");
+            uint32_t bits = 0;
+            if (!constant_u32(lod_id, &bits) || bits != 0u) use_txl = true;
+        }
+        if (use_explicit_grad) {
+            if (!operand(gradx_id, &gradx, error) ||
+                !operand(grady_id, &grady, error))
+                return false;
+            const uint32_t need = (volume || cube) ? 3u : 2u;
+            if (!gradx.is_vector() || !grady.is_vector() ||
+                gradx.count() < need || grady.count() < need)
+                return fail(error, std::string(what) + " Grad operands must be " +
+                                       (need == 3u ? "vec3 derivatives"
+                                                   : "vec2 derivatives"));
+            for (uint32_t k = 0; k < need; ++k) {
+                if (gradx.comp(k).ty != "float" ||
+                    grady.comp(k).ty != "float")
+                    return fail(error, std::string(what) +
+                                           " Grad components must be 32-bit "
+                                           "float");
+            }
+        }
         // Integer formats have no filtering or mip LODs: implicit-LOD
-        // sampling (TEX.GRAD) is rejected loudly instead of silently
-        // returning floats or picking a mip level.
+        // sampling (TEX.GRAD) and nonzero/dynamic explicit LOD are rejected
+        // loudly instead of silently returning floats or picking a mip level.
         if (image.sampled_int && !explicit_lod)
             return fail(error,
                         "implicit-LOD sampling of integer sampled images is "
                         "not supported (use texelFetch or explicit Lod 0 with "
                         "nearest filtering)");
+        if (image.sampled_int && (use_explicit_grad || use_txl))
+            return fail(error,
+                        "integer sampled images support only explicit Lod 0 "
+                        "with nearest filtering (no Grad/nonzero TXL)");
         // G6.6f: implicit LOD is computed on the TMU from the UV gradients.
         // They come from the fragment derivative staging area, so the sampled
         // coordinate must trace back to a smooth/noperspective fragment input
@@ -6598,7 +6658,16 @@ private:
         // part of the bounded AISA operand block).
         std::string gxu, gxv, gyu, gyv;
         std::string gxw = "0.000000e+00", gyw = "0.000000e+00";
-        if (!explicit_lod) {
+        if (use_explicit_grad) {
+            gxu = gradx.comp(0).text;
+            gxv = gradx.comp(1).text;
+            gyu = grady.comp(0).text;
+            gyv = grady.comp(1).text;
+            if (volume) {
+                gxw = gradx.comp(2).text;
+                gyw = grady.comp(2).text;
+            }
+        } else if (!explicit_lod) {
             const bool ok_grad =
                 value_derivative(coord.comp(0), false, &gxu, error) &&
                 value_derivative(coord.comp(1), false, &gxv, error) &&
@@ -6632,6 +6701,8 @@ private:
             (cube || volume) ? coord.comp(2).text : std::string();
         const std::string layer =
             arrayed ? coord.comp(cube ? 3u : 2u).text : std::string();
+        const std::string lod = use_txl ? lod_val.text : std::string();
+        const bool lod0_form = explicit_lod && !use_explicit_grad;
         for (uint32_t c = 0; c < 4; ++c) {
             Emitted ce;
             ce.ty = out.ty;
@@ -6663,9 +6734,38 @@ private:
                                   desc + ", float " + cx + ", float " + cy +
                                   ", i32 " + ci + ")");
                 }
+            } else if (use_txl) {
+                if (volume) {
+                    ce.text = tmp_expr(
+                        "call float @aurora.texture_sample_lod_3d(i32 " +
+                        desc + ", float " + cx + ", float " + cy + ", float " +
+                        cz + ", float " + lod + ", i32 " + ci + ")");
+                } else if (cube) {
+                    ce.text = tmp_expr(
+                        arrayed
+                            ? "call float "
+                              "@aurora.texture_sample_lod_cube_array(i32 " +
+                                  desc + ", float " + cx + ", float " + cy +
+                                  ", float " + cz + ", float " + layer +
+                                  ", float " + lod + ", i32 " + ci + ")"
+                            : "call float @aurora.texture_sample_lod_cube("
+                              "i32 " + desc + ", float " + cx + ", float " +
+                                  cy + ", float " + cz + ", float " + lod +
+                                  ", i32 " + ci + ")");
+                } else if (arrayed) {
+                    ce.text = tmp_expr(
+                        "call float @aurora.texture_sample_lod_array(i32 " +
+                        desc + ", float " + cx + ", float " + cy + ", float " +
+                        layer + ", float " + lod + ", i32 " + ci + ")");
+                } else {
+                    ce.text = tmp_expr(
+                        "call float @aurora.texture_sample_lod(i32 " + desc +
+                        ", float " + cx + ", float " + cy + ", float " + lod +
+                        ", i32 " + ci + ")");
+                }
             } else if (volume) {
                 ce.text = tmp_expr(
-                    explicit_lod
+                    lod0_form
                         ? "call float @aurora.texture_sample_3d(i32 " +
                               desc + ", float " + cx + ", float " + cy +
                               ", float " + cz + ", i32 " + ci + ")"
@@ -6677,7 +6777,7 @@ private:
                               ", float " + gyw + ", i32 " + ci + ")");
             } else if (cube) {
                 ce.text = tmp_expr(
-                    explicit_lod
+                    lod0_form
                         ? (arrayed
                                ? "call float @aurora.texture_sample_cube_array"
                                  "(i32 " + desc + ", float " + cx +
@@ -6703,7 +6803,7 @@ private:
                                      ", float " + gyv + ", i32 " + ci + ")"));
             } else if (arrayed) {
                 ce.text = tmp_expr(
-                    explicit_lod
+                    lod0_form
                         ? "call float @aurora.texture_sample_array(i32 " +
                               desc + ", float " + cx + ", float " + cy +
                               ", float " + layer + ", i32 " + ci + ")"
@@ -6714,7 +6814,7 @@ private:
                               ", float " + gyv + ", i32 " + ci + ")");
             } else {
                 ce.text = tmp_expr(
-                    explicit_lod
+                    lod0_form
                         ? "call float @aurora.texture_sample(i32 " + desc +
                               ", float " + cx + ", float " + cy + ", i32 " +
                               ci + ")"
@@ -6772,16 +6872,35 @@ private:
         if (dref.ty != "float")
             return fail(error, std::string(what) +
                                    " reference must be a float");
+        bool use_explicit_grad = false;
+        uint32_t lod_id = 0, gradx_id = 0, grady_id = 0;
         if (explicit_lod) {
-            if (ins.args.size() < 7 || ins.args[5] != 2) {
-                *error = std::string(what) +
-                         " requires an explicit Lod operand (no derivatives)";
-                return false;
-            }
-            uint32_t lod = 0;
-            if (!constant_u32(ins.args[6], &lod) || lod != 0)
+            if (ins.args.size() < 7)
+                return fail(error, std::string(what) +
+                                       " requires an explicit Lod or Grad "
+                                       "image operand");
+            const uint32_t mask = ins.args[5];
+            if (mask == 2u) {
+                lod_id = ins.args[6];
+                if (ins.args.size() > 7)
+                    return fail(error, std::string(what) +
+                                           " has trailing operands after Lod");
+            } else if (mask == 4u) {
+                use_explicit_grad = true;
+                gradx_id = ins.args[6];
+                if (ins.args.size() < 8)
+                    return fail(error, std::string(what) +
+                                           " Grad requires two derivative "
+                                           "operands");
+                grady_id = ins.args[7];
+                if (ins.args.size() > 8)
+                    return fail(error, std::string(what) +
+                                           " has trailing operands after Grad");
+            } else {
                 return fail(error,
-                            "explicit-LOD Dref sampling supports only Lod 0");
+                            std::string(what) +
+                                " supports only Lod or Grad image operands");
+            }
         } else if (ins.args.size() > 5) {
             if (ins.args[5] != 0)
                 return fail(error,
@@ -6789,47 +6908,45 @@ private:
                                 " image operands (bias/gradients/offsets) "
                                 "are not supported");
         }
-        Emitted out;
-        out.ty = "float";
-        out.uniform = false;
-        if (explicit_lod) {
-            if (volume) {
-                const std::string desc = std::to_string(image.tex_desc);
-                out.text = tmp_expr(
-                    "call float @aurora.texture_sample_dref_3d(i32 " + desc +
-                    ", float " + coord.comp(0).text + ", float " +
-                    coord.comp(1).text + ", float " + coord.comp(2).text +
-                    ", float " + dref.text + ")");
-            } else if (cube) {
-                const std::string desc = std::to_string(image.tex_desc);
-                const std::string cx = coord.comp(0).text;
-                const std::string cy = coord.comp(1).text;
-                const std::string cz = coord.comp(2).text;
-                out.text = tmp_expr(
-                    arrayed
-                        ? "call float @aurora.texture_sample_dref_cube_array("
-                          "i32 " + desc + ", float " + cx + ", float " + cy +
-                              ", float " + cz + ", float " + coord.comp(3).text +
-                              ", float " + dref.text + ")"
-                        : "call float @aurora.texture_sample_dref_cube("
-                          "i32 " + desc + ", float " + cx + ", float " + cy +
-                              ", float " + cz + ", float " + dref.text + ")");
-            } else {
-                out.text = tmp_expr(
-                    arrayed
-                        ? "call float @aurora.texture_sample_dref_array(i32 " +
-                              std::to_string(image.tex_desc) + ", float " +
-                              coord.comp(0).text + ", float " +
-                              coord.comp(1).text + ", float " +
-                              coord.comp(2).text + ", float " + dref.text + ")"
-                        : "call float @aurora.texture_sample_dref(i32 " +
-                              std::to_string(image.tex_desc) + ", float " +
-                              coord.comp(0).text + ", float " +
-                              coord.comp(1).text + ", float " + dref.text +
-                              ")");
+        Emitted gradx, grady;
+        if (explicit_lod && !use_explicit_grad) {
+            uint32_t bits = 0;
+            if (!constant_u32(lod_id, &bits) || bits != 0u)
+                return fail(error,
+                            "explicit-LOD Dref sampling supports only Lod 0 "
+                            "(use textureGrad or implicit LOD for depth "
+                            "compare; compare+TXL is rejected loudly)");
+        }
+        if (use_explicit_grad) {
+            if (!operand(gradx_id, &gradx, error) ||
+                !operand(grady_id, &grady, error))
+                return false;
+            const uint32_t need = (volume || cube) ? 3u : 2u;
+            if (!gradx.is_vector() || !grady.is_vector() ||
+                gradx.count() < need || grady.count() < need)
+                return fail(error, std::string(what) + " Grad operands must be " +
+                                       (need == 3u ? "vec3 derivatives"
+                                                   : "vec2 derivatives"));
+            for (uint32_t k = 0; k < need; ++k) {
+                if (gradx.comp(k).ty != "float" ||
+                    grady.comp(k).ty != "float")
+                    return fail(error, std::string(what) +
+                                           " Grad components must be 32-bit "
+                                           "float");
             }
-        } else {
-            std::string gxu, gxv, gyu, gyv;
+        }
+        std::string gxu, gxv, gyu, gyv;
+        std::string gxw = "0.000000e+00", gyw = "0.000000e+00";
+        if (use_explicit_grad) {
+            gxu = gradx.comp(0).text;
+            gxv = gradx.comp(1).text;
+            gyu = grady.comp(0).text;
+            gyv = grady.comp(1).text;
+            if (volume) {
+                gxw = gradx.comp(2).text;
+                gyw = grady.comp(2).text;
+            }
+        } else if (!explicit_lod) {
             const bool ok_grad =
                 value_derivative(coord.comp(0), false, &gxu, error) &&
                 value_derivative(coord.comp(1), false, &gxv, error) &&
@@ -6842,7 +6959,6 @@ private:
                                 "sampled coordinate is not a direct "
                                 "smooth/noperspective fragment input (or a "
                                 "linear expression of one)");
-            std::string gxw = "0.000000e+00", gyw = "0.000000e+00";
             if (volume) {
                 std::string ex, ey, derr;
                 if (value_derivative(coord.comp(2), false, &ex, &derr) &&
@@ -6851,50 +6967,80 @@ private:
                     gyw = ey;
                 }
             }
+        }
+        Emitted out;
+        out.ty = "float";
+        out.uniform = false;
+        const std::string desc = std::to_string(image.tex_desc);
+        const std::string cx = coord.comp(0).text;
+        const std::string cy = coord.comp(1).text;
+        const std::string cz =
+            (cube || volume) ? coord.comp(2).text : std::string();
+        const std::string layer =
+            arrayed ? coord.comp(cube ? 3u : 2u).text : std::string();
+        if (!use_explicit_grad && explicit_lod) {
+            if (volume) {
+                out.text = tmp_expr(
+                    "call float @aurora.texture_sample_dref_3d(i32 " + desc +
+                    ", float " + cx + ", float " + cy + ", float " + cz +
+                    ", float " + dref.text + ")");
+            } else if (cube) {
+                out.text = tmp_expr(
+                    arrayed
+                        ? "call float @aurora.texture_sample_dref_cube_array("
+                          "i32 " + desc + ", float " + cx + ", float " + cy +
+                              ", float " + cz + ", float " + layer +
+                              ", float " + dref.text + ")"
+                        : "call float @aurora.texture_sample_dref_cube("
+                          "i32 " + desc + ", float " + cx + ", float " + cy +
+                              ", float " + cz + ", float " + dref.text + ")");
+            } else {
+                out.text = tmp_expr(
+                    arrayed
+                        ? "call float @aurora.texture_sample_dref_array(i32 " +
+                              desc + ", float " + cx + ", float " + cy +
+                              ", float " + layer + ", float " + dref.text + ")"
+                        : "call float @aurora.texture_sample_dref(i32 " +
+                              desc + ", float " + cx + ", float " + cy +
+                              ", float " + dref.text + ")");
+            }
+        } else {
             if (volume) {
                 out.text = tmp_expr(
                     "call float @aurora.texture_sample_dref_grad_3d(i32 " +
-                    std::to_string(image.tex_desc) + ", float " +
-                    coord.comp(0).text + ", float " + coord.comp(1).text +
-                    ", float " + coord.comp(2).text + ", float " + gxu +
-                    ", float " + gxv + ", float " + gyu + ", float " + gyv +
-                    ", float " + gxw + ", float " + gyw + ", float " +
-                    dref.text + ")");
+                    desc + ", float " + cx + ", float " + cy + ", float " +
+                    cz + ", float " + gxu + ", float " + gxv + ", float " +
+                    gyu + ", float " + gyv + ", float " + gxw + ", float " +
+                    gyw + ", float " + dref.text + ")");
             } else if (cube) {
                 out.text = tmp_expr(
                     arrayed
                         ? "call float "
                           "@aurora.texture_sample_dref_grad_cube_array(i32 " +
-                              std::to_string(image.tex_desc) + ", float " +
-                              coord.comp(0).text + ", float " +
-                              coord.comp(1).text + ", float " +
-                              coord.comp(2).text + ", float " +
-                              coord.comp(3).text + ", float " + gxu +
-                              ", float " + gxv + ", float " + gyu +
-                              ", float " + gyv + ", float " + dref.text + ")"
+                              desc + ", float " + cx + ", float " + cy +
+                              ", float " + cz + ", float " + layer +
+                              ", float " + gxu + ", float " + gxv +
+                              ", float " + gyu + ", float " + gyv +
+                              ", float " + dref.text + ")"
                         : "call float "
                           "@aurora.texture_sample_dref_grad_cube(i32 " +
-                              std::to_string(image.tex_desc) + ", float " +
-                              coord.comp(0).text + ", float " +
-                              coord.comp(1).text + ", float " +
-                              coord.comp(2).text + ", float " + gxu +
+                              desc + ", float " + cx + ", float " + cy +
+                              ", float " + cz + ", float " + gxu +
                               ", float " + gxv + ", float " + gyu +
                               ", float " + gyv + ", float " + dref.text + ")");
             } else if (arrayed) {
                 out.text = tmp_expr(
                     "call float @aurora.texture_sample_dref_grad_array("
-                    "i32 " + std::to_string(image.tex_desc) + ", float " +
-                    coord.comp(0).text + ", float " + coord.comp(1).text +
-                    ", float " + coord.comp(2).text + ", float " + gxu +
-                    ", float " + gxv + ", float " + gyu + ", float " + gyv +
-                    ", float " + dref.text + ")");
+                    "i32 " + desc + ", float " + cx + ", float " + cy +
+                    ", float " + layer + ", float " + gxu + ", float " + gxv +
+                    ", float " + gyu + ", float " + gyv + ", float " +
+                    dref.text + ")");
             } else {
                 out.text = tmp_expr(
-                    "call float @aurora.texture_sample_dref_grad(i32 " +
-                    std::to_string(image.tex_desc) + ", float " +
-                    coord.comp(0).text + ", float " + coord.comp(1).text +
-                    ", float " + gxu + ", float " + gxv + ", float " + gyu +
-                    ", float " + gyv + ", float " + dref.text + ")");
+                    "call float @aurora.texture_sample_dref_grad(i32 " + desc +
+                    ", float " + cx + ", float " + cy + ", float " + gxu +
+                    ", float " + gxv + ", float " + gyu + ", float " + gyv +
+                    ", float " + dref.text + ")");
             }
         }
         values_[result_id] = out;

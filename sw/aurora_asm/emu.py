@@ -1944,12 +1944,12 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX descriptor is invalid (1..4096, filter 0/1, "
                          "wrap 0..3)")
-        if fmt > 21:
+        if fmt > 43:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX format {fmt} is not supported (RGBA8_UNORM=0, "
                          "RGBA8_SRGB=1, RGBA8_UINT=2, RGBA8_SINT=3, "
                          "BC1..BC5=4..11, R8=12, R16=13, D16=14, D32=15, "
-                         "ASTC 4x4/6x6/8x8=16..21)")
+                         "ASTC 2D footprints=16..43)")
         row_bytes = ((((width + bw - 1) // bw) * block_bytes)
                      if compressed else width * bpp)
         if pitch < row_bytes:
@@ -2073,7 +2073,8 @@ class _Sim:
         if min_lod > max_lod:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX minLod {min_lod} exceeds maxLod {max_lod}")
-        srgb_decode = fmt in (1, 5, 7, 9, 17, 19, 21) or bool(flags & 0x1)
+        srgb_decode = (fmt in (1, 5, 7, 9) or (astc_fmt and (fmt & 1) != 0)
+                       or bool(flags & 0x1))
         trilinear = bool(flags & 0x2) and filt == 1 and mips > 1
         lod_bias = isa.sign_extend((flags >> 8) & 0xFF, 8) / 16.0
         border_mode = (flags >> 2) & 0x3

@@ -17,6 +17,7 @@
 #include "../src/backend/bc_decode.h"
 #include "../../../tests/astc_test_blocks.h"
 #include "../src/backend/srgb_lut.h"
+#include "spirv_patch.hpp"
 #include "../include/aurora/backend.hpp"
 
 #include <algorithm>
@@ -274,9 +275,9 @@ void destroy_buffer(Ctx& ctx, VkBuffer b, VkDeviceMemory m) {
     if (m) vkFreeMemory(ctx.device, m, nullptr);
 }
 
-VkShaderModule make_module(Ctx& ctx, const std::string& path) {
-    std::vector<uint8_t> blob = read_file(path);
-    EXPECT(!blob.empty(), ("read shader " + path).c_str());
+VkShaderModule make_module_blob(Ctx& ctx, const std::vector<uint8_t>& blob,
+                                const std::string& label) {
+    EXPECT(!blob.empty(), ("read shader " + label).c_str());
     if (blob.empty()) return VK_NULL_HANDLE;
     VkShaderModuleCreateInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -285,11 +286,15 @@ VkShaderModule make_module(Ctx& ctx, const std::string& path) {
     VkShaderModule m = VK_NULL_HANDLE;
     if (vkCreateShaderModule(ctx.device, &si, nullptr, &m) != VK_SUCCESS) {
         std::fprintf(stderr, "vkCreateShaderModule('%s') failed\n",
-                     path.c_str());
+                     label.c_str());
         ++g_failures;
         return VK_NULL_HANDLE;
     }
     return m;
+}
+
+VkShaderModule make_module(Ctx& ctx, const std::string& path) {
+    return make_module_blob(ctx, read_file(path), path);
 }
 
 bool create_render_pass(Ctx& ctx, VkRenderPass* out, uint32_t samples = 1) {
@@ -366,11 +371,15 @@ struct Pipeline {
 bool create_texture_pipeline(Ctx& ctx, VkRenderPass rp,
                              const std::string& frag_name, Pipeline* out,
                              uint32_t size = kW, uint32_t samples = 1,
-                             VkResult* create_result = nullptr) {
+                             VkResult* create_result = nullptr,
+                             const std::vector<uint8_t>* frag_override =
+                                 nullptr) {
     out->vs = make_module(ctx,
                           std::string(AURORA_SPV_DIR) + "/texture.vert.spv");
-    out->fs = make_module(ctx, std::string(AURORA_SPV_DIR) + "/" +
-                                   frag_name + ".frag.spv");
+    out->fs = frag_override
+                  ? make_module_blob(ctx, *frag_override, frag_name)
+                  : make_module(ctx, std::string(AURORA_SPV_DIR) + "/" +
+                                         frag_name + ".frag.spv");
     if (!out->vs || !out->fs) return false;
 
     VkDescriptorSetLayoutBinding b{};
@@ -1245,11 +1254,34 @@ const AstcTestBlock* find_astc_block(const char* name) {
 
 uint32_t astc_test_format(VkFormat format) {
     switch (format) {
+        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: return 16;
         case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: return 17;
         case VK_FORMAT_ASTC_6x6_UNORM_BLOCK: return 18;
         case VK_FORMAT_ASTC_6x6_SRGB_BLOCK: return 19;
         case VK_FORMAT_ASTC_8x8_UNORM_BLOCK: return 20;
         case VK_FORMAT_ASTC_8x8_SRGB_BLOCK: return 21;
+        case VK_FORMAT_ASTC_5x4_UNORM_BLOCK: return 22;
+        case VK_FORMAT_ASTC_5x4_SRGB_BLOCK: return 23;
+        case VK_FORMAT_ASTC_5x5_UNORM_BLOCK: return 24;
+        case VK_FORMAT_ASTC_5x5_SRGB_BLOCK: return 25;
+        case VK_FORMAT_ASTC_6x5_UNORM_BLOCK: return 26;
+        case VK_FORMAT_ASTC_6x5_SRGB_BLOCK: return 27;
+        case VK_FORMAT_ASTC_8x5_UNORM_BLOCK: return 28;
+        case VK_FORMAT_ASTC_8x5_SRGB_BLOCK: return 29;
+        case VK_FORMAT_ASTC_8x6_UNORM_BLOCK: return 30;
+        case VK_FORMAT_ASTC_8x6_SRGB_BLOCK: return 31;
+        case VK_FORMAT_ASTC_10x5_UNORM_BLOCK: return 32;
+        case VK_FORMAT_ASTC_10x5_SRGB_BLOCK: return 33;
+        case VK_FORMAT_ASTC_10x6_UNORM_BLOCK: return 34;
+        case VK_FORMAT_ASTC_10x6_SRGB_BLOCK: return 35;
+        case VK_FORMAT_ASTC_10x8_UNORM_BLOCK: return 36;
+        case VK_FORMAT_ASTC_10x8_SRGB_BLOCK: return 37;
+        case VK_FORMAT_ASTC_10x10_UNORM_BLOCK: return 38;
+        case VK_FORMAT_ASTC_10x10_SRGB_BLOCK: return 39;
+        case VK_FORMAT_ASTC_12x10_UNORM_BLOCK: return 40;
+        case VK_FORMAT_ASTC_12x10_SRGB_BLOCK: return 41;
+        case VK_FORMAT_ASTC_12x12_UNORM_BLOCK: return 42;
+        case VK_FORMAT_ASTC_12x12_SRGB_BLOCK: return 43;
         default: return 16;
     }
 }
@@ -1352,6 +1384,64 @@ std::vector<uint8_t> cpu_astc_reference(const std::vector<uint8_t>& texels,
             cpu_bc_sample(texels, uv.u, uv.v, linear, 0, rgba, 0);
             std::memcpy(out.data() + (static_cast<size_t>(y) * size + x) * 4,
                         rgba, 4);
+        }
+    }
+    return out;
+}
+
+// Partial-footprint reference: arbitrary source width/height sampled with the
+// same clamp-to-edge nearest/linear float contract as cpu_bc_sample.
+std::vector<uint8_t> cpu_astc_reference_dims(
+    const std::vector<uint8_t>& texels, uint32_t sw, uint32_t sh,
+    bool linear, uint32_t size) {
+    auto texel = [&](int64_t x, int64_t y, uint8_t* dst) {
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x >= static_cast<int64_t>(sw)) x = sw - 1;
+        if (y >= static_cast<int64_t>(sh)) y = sh - 1;
+        const size_t p =
+            (static_cast<size_t>(y) * sw + static_cast<size_t>(x)) * 4;
+        for (int c = 0; c < 4; ++c) dst[c] = texels[p + c];
+    };
+    std::vector<uint8_t> out(static_cast<size_t>(size) * size * 4, 0);
+    for (uint32_t py = 0; py < size; ++py) {
+        for (uint32_t px = 0; px < size; ++px) {
+            const UV uv = interp_uv(px, py, size);
+            const float u = wrap_coord_mode(uv.u, 0);
+            const float v = wrap_coord_mode(uv.v, 0);
+            uint8_t rgba[4] = {0, 0, 0, 0};
+            if (!linear) {
+                texel(clamp_index(u * static_cast<float>(sw), sw),
+                      clamp_index(v * static_cast<float>(sh), sh), rgba);
+            } else {
+                const float fx = u * static_cast<float>(sw) - 0.5f;
+                const float fy = v * static_cast<float>(sh) - 0.5f;
+                const float x0f = std::floor(fx), y0f = std::floor(fy);
+                const float tx = fx - x0f, ty = fy - y0f;
+                uint8_t c00[4], c10[4], c01[4], c11[4];
+                texel(static_cast<int64_t>(x0f),
+                      static_cast<int64_t>(y0f), c00);
+                texel(static_cast<int64_t>(x0f) + 1,
+                      static_cast<int64_t>(y0f), c10);
+                texel(static_cast<int64_t>(x0f),
+                      static_cast<int64_t>(y0f) + 1, c01);
+                texel(static_cast<int64_t>(x0f) + 1,
+                      static_cast<int64_t>(y0f) + 1, c11);
+                for (int c = 0; c < 4; ++c) {
+                    const float top = lerp(c00[c] / 255.0f, c10[c] / 255.0f,
+                                           tx);
+                    const float bot = lerp(c01[c] / 255.0f, c11[c] / 255.0f,
+                                           tx);
+                    const float val = lerp(top, bot, ty);
+                    float scaled = val * 255.0f;
+                    if (!(scaled > 0.0f)) scaled = 0.0f;
+                    if (scaled > 255.0f) scaled = 255.0f;
+                    rgba[c] = static_cast<uint8_t>(std::lround(scaled));
+                }
+            }
+            const size_t off =
+                (static_cast<size_t>(py) * size + px) * 4;
+            std::memcpy(out.data() + off, rgba, 4);
         }
     }
     return out;
@@ -2292,10 +2382,32 @@ bool test_astc(Ctx& ctx, const char* out_path) {
     VkFormatProperties fp{};
     for (VkFormat fmt : {VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
                          VK_FORMAT_ASTC_4x4_SRGB_BLOCK,
+                         VK_FORMAT_ASTC_5x4_UNORM_BLOCK,
+                         VK_FORMAT_ASTC_5x4_SRGB_BLOCK,
+                         VK_FORMAT_ASTC_5x5_UNORM_BLOCK,
+                         VK_FORMAT_ASTC_5x5_SRGB_BLOCK,
+                         VK_FORMAT_ASTC_6x5_UNORM_BLOCK,
+                         VK_FORMAT_ASTC_6x5_SRGB_BLOCK,
                          VK_FORMAT_ASTC_6x6_UNORM_BLOCK,
                          VK_FORMAT_ASTC_6x6_SRGB_BLOCK,
+                         VK_FORMAT_ASTC_8x5_UNORM_BLOCK,
+                         VK_FORMAT_ASTC_8x5_SRGB_BLOCK,
+                         VK_FORMAT_ASTC_8x6_UNORM_BLOCK,
+                         VK_FORMAT_ASTC_8x6_SRGB_BLOCK,
                          VK_FORMAT_ASTC_8x8_UNORM_BLOCK,
-                         VK_FORMAT_ASTC_8x8_SRGB_BLOCK}) {
+                         VK_FORMAT_ASTC_8x8_SRGB_BLOCK,
+                         VK_FORMAT_ASTC_10x5_UNORM_BLOCK,
+                         VK_FORMAT_ASTC_10x5_SRGB_BLOCK,
+                         VK_FORMAT_ASTC_10x6_UNORM_BLOCK,
+                         VK_FORMAT_ASTC_10x6_SRGB_BLOCK,
+                         VK_FORMAT_ASTC_10x8_UNORM_BLOCK,
+                         VK_FORMAT_ASTC_10x8_SRGB_BLOCK,
+                         VK_FORMAT_ASTC_10x10_UNORM_BLOCK,
+                         VK_FORMAT_ASTC_10x10_SRGB_BLOCK,
+                         VK_FORMAT_ASTC_12x10_UNORM_BLOCK,
+                         VK_FORMAT_ASTC_12x10_SRGB_BLOCK,
+                         VK_FORMAT_ASTC_12x12_UNORM_BLOCK,
+                         VK_FORMAT_ASTC_12x12_SRGB_BLOCK}) {
         vkGetPhysicalDeviceFormatProperties(ctx.phys, fmt, &fp);
         const VkFormatFeatureFlags f = fp.linearTilingFeatures;
         EXPECT((f & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0 &&
@@ -2308,11 +2420,11 @@ bool test_astc(Ctx& ctx, const char* out_path) {
                    (f & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0,
                "ASTC format does not advertise attachment/storage");
     }
-    // Unsupported ASTC block sizes are rejected loudly everywhere.
-    for (VkFormat bad_fmt : {VK_FORMAT_ASTC_5x4_UNORM_BLOCK,
-                             VK_FORMAT_ASTC_8x6_SRGB_BLOCK,
-                             VK_FORMAT_ASTC_10x10_UNORM_BLOCK,
-                             VK_FORMAT_ASTC_12x12_SRGB_BLOCK}) {
+    // Unsupported ASTC HDR formats are rejected loudly everywhere.
+    for (VkFormat bad_fmt : {VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK,
+                             VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK,
+                             VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK,
+                             VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK}) {
         VkFormatProperties bfp{};
         vkGetPhysicalDeviceFormatProperties(ctx.phys, bad_fmt, &bfp);
         EXPECT(bfp.linearTilingFeatures == 0,
@@ -2359,26 +2471,30 @@ bool test_astc(Ctx& ctx, const char* out_path) {
                    VK_ERROR_FEATURE_NOT_PRESENT,
                "ASTC 4x4 storage image rejected");
     }
-    // Full-level block copy/readback rules for 4x4, 6x6 and 8x8 footprints.
-    for (VkFormat fmt : {VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
-                         VK_FORMAT_ASTC_6x6_UNORM_BLOCK,
-                         VK_FORMAT_ASTC_8x8_UNORM_BLOCK}) {
-        const uint32_t dim = fmt == VK_FORMAT_ASTC_6x6_UNORM_BLOCK ? 6
-                             : fmt == VK_FORMAT_ASTC_8x8_UNORM_BLOCK ? 8
-                                                                    : 4;
-        const char* bn = fmt == VK_FORMAT_ASTC_6x6_UNORM_BLOCK ? "cem8_6x6"
-                         : fmt == VK_FORMAT_ASTC_8x8_UNORM_BLOCK
-                               ? "cem8_8x8_grid4"
-                               : "cem8_mixed_4x4";
-        const AstcTestBlock* tb = find_astc_block(bn);
+    // Full-level block copy/readback rules across old and new footprints.
+    struct CopyCase {
+        VkFormat fmt;
+        uint32_t w, h;
+        const char* block;
+    } copy_cases[] = {
+        {VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 4, 4, "cem8_mixed_4x4"},
+        {VK_FORMAT_ASTC_6x6_UNORM_BLOCK, 6, 6, "cem8_6x6"},
+        {VK_FORMAT_ASTC_8x8_UNORM_BLOCK, 8, 8, "cem8_8x8_grid4"},
+        {VK_FORMAT_ASTC_5x4_UNORM_BLOCK, 5, 4, "cem8_mixed_4x4"},
+        {VK_FORMAT_ASTC_10x8_UNORM_BLOCK, 10, 8, "cem8_mixed_4x4"},
+        {VK_FORMAT_ASTC_12x12_SRGB_BLOCK, 12, 12, "cem8_8x8_grid4"},
+    };
+    for (const CopyCase& cc : copy_cases) {
+        VkFormat fmt = cc.fmt;
+        const AstcTestBlock* tb = find_astc_block(cc.block);
         std::vector<uint8_t> blk =
             tb ? astc_hex(tb->hex) : std::vector<uint8_t>(16, 0);
         Image im{};
         VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        ok = create_image_format(ctx, &im, dim, dim, usage, fmt) && ok;
-        ok = ok && upload_compressed(ctx, im, blk, dim, dim);
+        ok = create_image_format(ctx, &im, cc.w, cc.h, usage, fmt) && ok;
+        ok = ok && upload_compressed(ctx, im, blk, cc.w, cc.h);
         VkDeviceMemory rmem = VK_NULL_HANDLE;
         VkBuffer rb = make_buffer(ctx, blk.size(),
                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rmem);
@@ -2403,7 +2519,7 @@ bool test_astc(Ctx& ctx, const char* out_path) {
                                  nullptr, 0, nullptr, 1, &bar);
             VkBufferImageCopy reg{};
             reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            reg.imageExtent = {dim, dim, 1};
+            reg.imageExtent = {cc.w, cc.h, 1};
             vkCmdCopyImageToBuffer(
                 ctx.cb, im.image,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &reg);
@@ -2429,7 +2545,7 @@ bool test_astc(Ctx& ctx, const char* out_path) {
         }
         destroy_image(ctx, &im);
     }
-    std::printf("ok   ASTC transfer readback: 4x4/6x6/8x8 full-level copies\n");
+    std::printf("ok   ASTC transfer readback: legacy + new footprint full-level copies\n");
 
     // Negative copy matrix: a partial-block / non-full-level compressed copy
     // must be rejected by vkCmdCopyImageToBuffer (not queued/applied).
@@ -2688,6 +2804,84 @@ bool test_astc(Ctx& ctx, const char* out_path) {
     }
     draw_case("ASTC 4x4 mip level1 selection", mip_sampler, mip_tex, false,
               &want_mip, 0);
+
+    // G6.6r: partial-footprint edges (6x5 image with a 2x2 grid of 4x4
+    // blocks) and a new 5x4 footprint image.  Full-mip upload includes the
+    // padded edge block rows/columns; CPU decode matches every edge texel.
+    {
+        std::vector<uint8_t> pblocks;
+        for (const char* bn : {"cem8_mixed_4x4", "cem8_zero_4x4",
+                               "cem12_dualplane_4x4", "two_part_sel0_4x4"}) {
+            const AstcTestBlock* tb = find_astc_block(bn);
+            std::vector<uint8_t> blk =
+                tb ? astc_hex(tb->hex) : std::vector<uint8_t>(16, 0);
+            pblocks.insert(pblocks.end(), blk.begin(), blk.end());
+        }
+        Image ptex{};
+        bool pok = create_image_format(
+            ctx, &ptex, 6, 5,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
+        pok = pok && upload_compressed(ctx, ptex, pblocks, 6, 5);
+        ok = ok && pok;
+        if (pok) {
+            std::vector<uint8_t> ptexels = decode_astc_image(
+                pblocks, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 6, 5);
+            std::vector<uint8_t> wpn =
+                cpu_astc_reference_dims(ptexels, 6, 5, false, kA);
+            draw_case("ASTC partial 6x5 footprint nearest", nearest, ptex,
+                      false, &wpn, 0);
+            std::vector<uint8_t> wpl =
+                cpu_astc_reference_dims(ptexels, 6, 5, true, kA);
+            draw_case("ASTC partial 6x5 footprint linear", linear, ptex, true,
+                      &wpl, 1);
+        }
+        destroy_image(ctx, &ptex);
+
+        const AstcTestBlock* ftb = find_astc_block("fp_5x4_cem8");
+        std::vector<uint8_t> fblk =
+            ftb ? astc_hex(ftb->hex) : std::vector<uint8_t>(16, 0);
+        Image ftex{};
+        bool fok = create_image_format(
+            ctx, &ftex, 5, 4,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_FORMAT_ASTC_5x4_UNORM_BLOCK);
+        fok = fok && upload_compressed(ctx, ftex, fblk, 5, 4);
+        ok = ok && fok;
+        if (fok) {
+            std::vector<uint8_t> ftexels =
+                decode_astc_image(fblk, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, 5, 4);
+            std::vector<uint8_t> wfn =
+                cpu_astc_reference_dims(ftexels, 5, 4, false, kA);
+            draw_case("ASTC 5x4 footprint nearest", nearest, ftex, false,
+                      &wfn, 0);
+        }
+        destroy_image(ctx, &ftex);
+    }
+
+    // Out-of-subset HDR block modes/void-extent must fail the exact decoder
+    // across every footprint-independent encoding before any submit.
+    {
+        bool neg_ok = true;
+        for (const char* bn : {"neg_hdr_cem2", "neg_hdr_cem3",
+                               "neg_hdr_cem7", "neg_hdr_cem11",
+                               "neg_hdr_cem14", "neg_hdr_cem15",
+                               "neg_void_hdr"}) {
+            const AstcTestBlock* nb = find_astc_block(bn);
+            std::vector<uint8_t> blk =
+                nb ? astc_hex(nb->hex) : std::vector<uint8_t>(16, 0);
+            aurora::tex::Rgba8 c{};
+            if (aurora::tex::decode_astc(16, blk.data(), 0, 0, &c) ||
+                aurora::tex::decode_astc(42, blk.data(), 0, 0, &c)) {
+                neg_ok = false;
+                EXPECT(false, "ASTC HDR block rejected by model decoder");
+            }
+        }
+        EXPECT(neg_ok, "ASTC HDR block modes rejected by model decoder");
+        if (neg_ok)
+            std::printf("ok   ASTC HDR block-mode model matrix: 7 modes rejected\n");
+        ok = ok && neg_ok;
+    }
 
     if (ok && out_path && *out_path) {
         std::ofstream out(out_path, std::ios::binary);
@@ -4770,7 +4964,8 @@ bool test_volume(Ctx& ctx, const char* out_path) {
                                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     VkFramebuffer fb = VK_NULL_HANDLE;
     ok = ok && create_framebuffer(ctx, rp, target, &fb, kSize);
-    Pipeline p_sample{}, p_lod{}, p_2d{}, p_aniso{};
+    Pipeline p_sample{}, p_lod{}, p_2d{}, p_aniso{}, p_grad{}, p_lodnz{};
+    Pipeline p_volshadow{}, p_volshadow_lod{};
     ok = ok && create_texture_pipeline(ctx, rp, "volume_sample", &p_sample,
                                        kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "volume_lod", &p_lod, kSize);
@@ -4778,6 +4973,24 @@ bool test_volume(Ctx& ctx, const char* out_path) {
                                        kSize);
     ok = ok && create_texture_pipeline(ctx, rp, "volume_aniso", &p_aniso,
                                        kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "volume_grad", &p_grad,
+                                       kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "volume_lod_nz", &p_lodnz,
+                                       kSize);
+    const std::vector<uint8_t> vol_shadow_src_blob = patch_shadow_2d_to_3d(
+        read_file(std::string(AURORA_SPV_DIR) +
+                  "/volume_shadow_src.frag.spv"));
+    const std::vector<uint8_t> vol_shadow_lod_blob = patch_shadow_2d_to_3d(
+        read_file(std::string(AURORA_SPV_DIR) +
+                  "/volume_shadow_lod_src.frag.spv"));
+    EXPECT(!vol_shadow_src_blob.empty() && !vol_shadow_lod_blob.empty(),
+           "patched 3D shadow SPIR-V fixtures");
+    ok = ok && !vol_shadow_src_blob.empty() && !vol_shadow_lod_blob.empty() &&
+         create_texture_pipeline(ctx, rp, "volume_shadow_src", &p_volshadow,
+                                 kSize, 1, nullptr, &vol_shadow_src_blob);
+    ok = ok && create_texture_pipeline(
+                   ctx, rp, "volume_shadow_lod_src", &p_volshadow_lod, kSize,
+                   1, nullptr, &vol_shadow_lod_blob);
     VkDeviceMemory vb_mem = VK_NULL_HANDLE;
     VkBuffer vb = make_buffer(ctx, sizeof kQuad,
                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
@@ -4867,15 +5080,22 @@ bool test_volume(Ctx& ctx, const char* out_path) {
         float bias;
         int tolerance;
         bool trilinear_mips;
+        uint32_t mip;
+        int wrap_w;
+        float w_shift;
     } vol_cases[] = {
         {"volume nearest slices", &p_sample, 1.0f, VK_FILTER_NEAREST,
-         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0, false},
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0, false, 0, 0, 0.0f},
         {"volume trilinear linear", &p_sample, 1.0f, VK_FILTER_LINEAR,
-         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 1, false},
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 1, false, 0, 0, 0.0f},
         {"volume trilinear mip blend", &p_sample, 4.0f, VK_FILTER_LINEAR,
-         VK_SAMPLER_MIPMAP_MODE_LINEAR, -0.5f, 2, true},
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, -0.5f, 2, true, 0, 0, 0.0f},
         {"volume explicit Lod0", &p_lod, 1.0f, VK_FILTER_NEAREST,
-         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0, false},
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0, false, 0, 0, 0.0f},
+        {"volume explicit Grad", &p_grad, 1.0f, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0, false, 0, 0, 0.0f},
+        {"volume explicit Lod1 repeatW", &p_lodnz, 1.0f, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0, false, 1, 1, -1.0f},
     };
     std::vector<uint8_t> out_all;
     std::vector<uint8_t> nearest_img;
@@ -4901,8 +5121,14 @@ bool test_volume(Ctx& ctx, const char* out_path) {
         si.magFilter = sc.filter;
         si.minFilter = sc.filter;
         si.mipmapMode = sc.mipmode;
-        si.addressModeU = si.addressModeV = si.addressModeW =
+        const VkSamplerAddressMode wmode =
+            sc.wrap_w == 1   ? VK_SAMPLER_ADDRESS_MODE_REPEAT
+            : sc.wrap_w == 2 ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
+            : sc.wrap_w == 3 ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+                             : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeU = si.addressModeV =
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeW = wmode;
         si.mipLodBias = sc.bias;
         si.minLod = 0.0f;
         si.maxLod = 3.0f;
@@ -4917,8 +5143,9 @@ bool test_volume(Ctx& ctx, const char* out_path) {
         for (uint32_t py = 0; py < kSize; ++py) {
             const uint32_t band = static_cast<uint32_t>(
                 std::floor((static_cast<float>(py) + 0.5f) * 0.25f));
-            const float wcoord =
-                (static_cast<float>(band) + 0.5f) * 0.25f;
+            const float wcoord = wrap_coord_mode(
+                (static_cast<float>(band) + 0.5f) * 0.25f + sc.w_shift,
+                sc.wrap_w);
             for (uint32_t px = 0; px < kSize; ++px) {
                 const UV uv = interp_uv(px, py, kSize, sc.span, sc.span);
                 uint8_t rgba[4] = {0, 0, 0, 0};
@@ -4932,7 +5159,7 @@ bool test_volume(Ctx& ctx, const char* out_path) {
                                     static_cast<float>(b[c])) +
                             0.5f));
                 } else {
-                    cpu_vol_sample(0, uv.u, uv.v, wcoord,
+                    cpu_vol_sample(sc.mip, uv.u, uv.v, wcoord,
                                    sc.filter == VK_FILTER_LINEAR, rgba);
                 }
                 std::memcpy(want.data() +
@@ -4974,6 +5201,119 @@ bool test_volume(Ctx& ctx, const char* out_path) {
                         a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
                         c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3]);
         ok = ok && distinct;
+    }
+
+    // ---- G6.6r: 3D shadow compare through patched SPIR-V (implicit/explicit) -
+    {
+        constexpr uint32_t kSw = 4, kSh = 4, kSd = 2;
+        auto shval = [](uint32_t z, uint32_t x, uint32_t y) -> uint8_t {
+            return static_cast<uint8_t>((z * 96u + y * 31u + x * 17u + 9u) &
+                                        0xFFu);
+        };
+        Image shtex{};
+        bool sok = create_volume(
+            &shtex, kSw, kSh, kSd, 1, VK_FORMAT_R8_UNORM,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        if (sok) {
+            std::vector<uint8_t> src(kSw * kSh * kSd);
+            for (uint32_t z = 0; z < kSd; ++z)
+                for (uint32_t y = 0; y < kSh; ++y)
+                    for (uint32_t x = 0; x < kSw; ++x)
+                        src[(z * kSh + y) * kSw + x] = shval(z, x, y);
+            VkDeviceMemory sm = VK_NULL_HANDLE;
+            VkBuffer sb = make_buffer(ctx, src.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+            sok = sb != VK_NULL_HANDLE;
+            if (sok) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                std::memcpy(map, src.data(), src.size());
+                vkUnmapMemory(ctx.device, sm);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                VkBufferImageCopy r{};
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r.imageExtent = {kSw, kSh, kSd};
+                vkCmdCopyBufferToImage(ctx.cb, sb, shtex.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                       &r);
+                VkImageMemoryBarrier bar{};
+                bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                    VK_QUEUE_FAMILY_IGNORED;
+                bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                bar.image = shtex.image;
+                bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                                     0, nullptr, 0, nullptr, 1, &bar);
+                sok = submit_cb("volume shadow upload submit");
+            }
+            destroy_buffer(ctx, sb, sm);
+        }
+        ok = ok && sok;
+        VkSampler shsamp = VK_NULL_HANDLE;
+        if (sok)
+            sok = create_sampler(ctx, VK_FILTER_NEAREST,
+                                 VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                 &shsamp, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                                 true, VK_COMPARE_OP_LESS_OR_EQUAL);
+        ok = ok && sok;
+        std::vector<uint8_t> want_sh(kSize * kSize * 4, 0);
+        for (uint32_t py = 0; py < kSize; ++py) {
+            const uint32_t band = static_cast<uint32_t>(
+                std::floor((static_cast<float>(py) + 0.5f) * 0.25f));
+            const float wcoord =
+                wrap_coord_mode((static_cast<float>(band) + 0.5f) * 0.25f, 0);
+            for (uint32_t px = 0; px < kSize; ++px) {
+                const UV uv = interp_uv(px, py, kSize, 1.0f, 1.0f);
+                const uint32_t qu = q16c(uv.u), qv = q16c(uv.v),
+                               qw = q16c(wcoord);
+                const uint32_t x =
+                    std::min<uint32_t>((qu * kSw) >> 16, kSw - 1);
+                const uint32_t y =
+                    std::min<uint32_t>((qv * kSh) >> 16, kSh - 1);
+                const uint32_t z =
+                    std::min<uint32_t>((qw * kSd) >> 16, kSd - 1);
+                const uint8_t raw = shval(z, x, y);
+                const uint8_t pass = raw >= 128u ? 255u : 0u;
+                const size_t off =
+                    (static_cast<size_t>(py) * kSize + px) * 4;
+                want_sh[off + 0] = want_sh[off + 1] = want_sh[off + 2] =
+                    want_sh[off + 3] = pass;
+            }
+        }
+        struct ShCase {
+            const char* name;
+            Pipeline* pipe;
+        } shcases[] = {
+            {"volume shadow compare implicit nearest", &p_volshadow},
+            {"volume shadow compare explicit Lod0 nearest", &p_volshadow_lod},
+        };
+        for (const ShCase& sc : shcases) {
+            std::vector<uint8_t> got;
+            bool g = sok && draw_textured(ctx, sc.pipe, rp, fb, target, shtex,
+                                          shsamp, vb, rb, rb_mem, &got, nullptr,
+                                          kSize);
+            uint32_t mm = 0;
+            if (g) g = compare_images(got, want_sh, 0, sc.name, &mm) &&
+                        mm == 0;
+            EXPECT(g && mm == 0, sc.name);
+            if (g && mm == 0) {
+                std::printf("ok   %s: %u/%u pixels match the CPU reference\n",
+                            sc.name, kSize * kSize, kSize * kSize);
+                out_all.insert(out_all.end(), got.begin(), got.end());
+            }
+            ok = ok && g && mm == 0;
+        }
+        if (shsamp)
+            vkDestroySampler(ctx.device, shsamp, nullptr);
+        destroy_image(ctx, &shtex);
     }
 
     // ---- G6.6p volume anisotropy: smooth W gives nonzero W gradients ------
@@ -5568,6 +5908,10 @@ bool test_volume(Ctx& ctx, const char* out_path) {
     destroy_pipeline(ctx, &p_lod);
     destroy_pipeline(ctx, &p_2d);
     destroy_pipeline(ctx, &p_aniso);
+    destroy_pipeline(ctx, &p_grad);
+    destroy_pipeline(ctx, &p_lodnz);
+    destroy_pipeline(ctx, &p_volshadow);
+    destroy_pipeline(ctx, &p_volshadow_lod);
     destroy_buffer(ctx, vb, vb_mem);
     destroy_buffer(ctx, rb, rb_mem);
     if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);

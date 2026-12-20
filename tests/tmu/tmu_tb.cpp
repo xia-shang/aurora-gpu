@@ -125,7 +125,7 @@ struct Level {
 static bool is_volume(const Desc &d) { return (d.flags & (1u << 28)) != 0; }
 static uint32_t wrap_w(const Desc &d) { return (d.flags >> 29) & 3u; }
 static bool is_bc(uint32_t fmt) { return fmt >= 4 && fmt <= 11; }
-static bool is_astc(uint32_t fmt) { return fmt >= 16 && fmt <= 21; }
+static bool is_astc(uint32_t fmt) { return fmt >= 16 && fmt <= 43; }
 static bool is_comp(uint32_t fmt) { return is_bc(fmt) || is_astc(fmt); }
 static bool is_depth(uint32_t fmt) { return fmt >= 12 && fmt <= 15; }
 static uint32_t fmt_bpp(uint32_t fmt) {
@@ -429,8 +429,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   const bool cmp = compare_enabled(d);
   const uint32_t bpp = fmt_bpp(d.format);
   const bool srgb = d.format == 1 || d.format == 5 || d.format == 7 ||
-                    d.format == 9 || d.format == 17 || d.format == 19 ||
-                    d.format == 21 || (d.flags & 1u) != 0;
+                    d.format == 9 || (astc && (d.format & 1u) != 0) ||
+                    (d.flags & 1u) != 0;
   const uint32_t bb = comp ? block_bytes(d.format) : 0;
   uint32_t bw = 4, bh = 4;
   block_dims(d.format, &bw, &bh);
@@ -1727,7 +1727,7 @@ int main(int argc, char **argv) {
             "ASTC unaligned descriptor pitch faults code 1");
       Desc dfmt;
       dfmt.base = astcBase; dfmt.width = 4; dfmt.height = 4;
-      dfmt.pitch = 16; dfmt.format = 22;
+      dfmt.pitch = 16; dfmt.format = 44;
       putBlock(dfmt.base, dfmt.pitch, 0, 0, 16, vb);
       writeDesc(0x900, dfmt);
       pulseInvalidate();

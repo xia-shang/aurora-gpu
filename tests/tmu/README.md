@@ -34,10 +34,15 @@ tests/tmu/run_shared.sh       # build/run only the shared-L1T cache bench
 SKIP_RTL=1 tests/tmu/run.sh   # reuse hw/build/rtl-tmu/*.sv
 ```
 
-G6.6h adds the bounded ASTC LDR 4x4/6x6/8x8 differential: directed blocks
-from `tests/astc_test_blocks.h` cover void-extent, single/two-partition,
-dual-plane, all weight ranges, LDR CEM modes, sRGB, an ASTC mip ladder and the
-HDR/partition/reserved/void/grid/weight-stream negative faults.
+G6.6h/G6.6r adds the bounded ASTC LDR differential for all 14 standard 2D
+footprints (4x4,5x4,5x5,6x5,6x6,8x5,8x6,8x8,10x5,10x6,10x8,10x10,12x10,12x12
+UNORM/sRGB): directed blocks from `tests/astc_test_blocks.h` cover void-extent,
+single/two-partition, dual-plane, all weight ranges, LDR CEM modes, sRGB, an
+ASTC mip ladder, per-footprint blocks (including separate width/height infill
+scaling) and HDR/partition/reserved/void/grid/weight-stream negative faults
+(HDR CEM modes 2/3/7/11/14/15 rejected). The bounded raw `run_volsurf_sim.py`
+row additionally pins 5x4 and partial-footprint 4x4 images against the fixed
+point emulator.
 G6.6j adds bounded 2D array coverage: layer selection/rounding (`floor(x+0.5)`,
 ties/half values, negative/NaN/inf faults), per-layer mips and trilinear TXL,
 implicit `TEX.GRAD`, repeat/border inside a layer, TLD integer layer, RGBA8
@@ -95,9 +100,9 @@ gradients into the `rc` pair (`volume_aniso.frag`).
 Last run (one-CU/two-warp SimConfig, 32 lanes, 40-bit addresses):
 
 ```text
-tmu-tb summary: cycles=21731 mem=1105 insts=329 tlds=59 txl=18 texels=7127
-                bilinear=103 trilinear=97 faults=62 hits=6680 misses=1105
-                memReqs=1105
+tmu-tb summary: cycles=24764 mem=1195 insts=372 tlds=76 txl=18 texels=8034
+                bilinear=116 trilinear=97 faults=66 hits=7583 misses=1195
+                memReqs=1195
 cache-tb summary: cycles=91 mem=9 reqs=12 hits=2 misses=9 merge=1 full=4
                   fill=9 evict=2 inv=1
 shared-cache-tb summary: cycles=6659 mem=1009 reqs=1473 hits=237 misses=985
@@ -112,5 +117,9 @@ line fills. The G6.6p run added volume/compare anisotropy cases (budget caps,
 W slices, fixed-axis volume and 2D/cube/volume compare) for +1,684 cycles /
 +53 line reads / +1,100 texel fetches / +7 bilinear lanes / -5 faults
 (moved compare+anisotropy and volume-anisotropy descriptor rejections to
-accepted positive cases) over the G6.6o summary; the cache bench remains
-unchanged at 91 cycles / 12 checks.
+accepted positive cases) over the G6.6o summary. The G6.6r run added ASTC
+cases for all 14 standard 2D footprints (TLD, nearest/bilinear, non-square
+infill and HDR CEM negative faults) for +3,033 cycles / +90 line reads /
++43 instructions / +17 TLDs / +907 texel fetches / +13 bilinear lanes /
++4 faults over G6.6p; the cache bench remains unchanged at 91 cycles /
+12 checks and the shared cache bench at 6,659 cycles / 78 checks.

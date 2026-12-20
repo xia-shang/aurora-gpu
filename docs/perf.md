@@ -374,6 +374,11 @@ Nsight PC-sampling replacement.
 
 G6.6j array layers reuse the same TMU/cache counters and path (the layer
 offset is added to the mip base address; no new performance register).
+G6.6l/G6.6p/G6.6q/G6.6r volume/TXL 3D, anisotropy, shared-L1T and all-14 ASTC
+LDR footprint paths likewise reuse these counters (and the `L1T_SHARED_*`
+window when the opt-in shared cache is enabled); no new TMU perf register is
+added.  The raw `texture_volsurf_diff_sim` row records its cycles in the
+G6.6r evidence table in `docs/06-verification.md`.
 Reading a trace entry: write the entry index to `0x074`, then read
 `0x078..0x08c`. Reading a PC entry: write `0x090`, read `0x094/0x098`.
 

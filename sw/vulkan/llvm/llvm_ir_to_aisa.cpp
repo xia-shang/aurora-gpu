@@ -2799,6 +2799,45 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.texture_sample_lod" ||
+        name == "@aurora.texture_sample_lod_array" ||
+        name == "@aurora.texture_sample_lod_3d" ||
+        name == "@aurora.texture_sample_lod_cube" ||
+        name == "@aurora.texture_sample_lod_cube_array") {
+        // G6.6r explicit-LOD (TXL) sampling: ra+0/1=(u,v) or (x,y), ra+2=LOD,
+        // ra+6=cube direction z, ra+7=array layer or volume W.  The descriptor
+        // offset uses the free ra+3 slot.
+        const bool arr = name == "@aurora.texture_sample_lod_array";
+        const bool vol = name == "@aurora.texture_sample_lod_3d";
+        const bool cube = name == "@aurora.texture_sample_lod_cube" ||
+                          name == "@aurora.texture_sample_lod_cube_array";
+        const bool cube_arr = name == "@aurora.texture_sample_lod_cube_array";
+        const size_t comp_idx = cube_arr ? 6 : 5;
+        const size_t lod_idx = cube_arr ? 5 : 4;
+        int64_t desc = 0, comp = 0;
+        if (!int_arg(0, &desc) || !int_arg(comp_idx, &comp)) return false;
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: TXL descriptor offset out of range");
+        if (comp < 0 || comp > 3)
+            return fail("LLVM backend: TXL component out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 2, lod_idx))
+            return false;
+        if (arr || vol) {
+            if (!put_arg(kArrBlock + 7, 3)) return false;
+        } else if (cube) {
+            if (!put_arg(kArrBlock + 6, 3)) return false;
+            if (cube_arr && !put_arg(kArrBlock + 7, 4)) return false;
+        }
+        materialize_u32(kArrBlock + 3, static_cast<uint32_t>(desc));
+        b_.emit(aisa::make_tex(aisa::tex::TXL, kArrRd, kArrBlock,
+                               kArrBlock + 3, aisa::TYP_F32));
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.texture_sample_dref_array" ||
         name == "@aurora.texture_sample_dref_3d") {
         // ra+0=u, +1=v, +2=reference, +7=layer/W; ra+3 holds descriptor offset.
