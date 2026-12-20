@@ -67,7 +67,7 @@ accelerator path is legacy and out of product scope (see
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-5 `TEX`/`TLD` texture unit, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory; the legacy matrix units are documented in [Legacy](#legacy-out-of-product-scope) |
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled/**storage** and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `VK_IMAGE_USAGE_STORAGE_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL` and `GENERAL`) |
-| Render passes | one colour attachment plus an optional D32 depth attachment and an optional 1× colour resolve attachment (clear/load, store/dont-care, single subpass), framebuffers with colour/depth/resolve views, begin/end, clear at pass start, automatic 4×→1× resolve at pass end |
+| Render passes | 1–4 colour attachments plus an optional shared D32/D24S8/D32S8 depth/stencil attachment, optional 1× colour resolves (all-or-none) and optional 1× depth/stencil resolve (clear/load/store ops, single subpass), framebuffers with colour/depth/resolve views, begin/end, clear at pass start, automatic 4×/8×→1× resolves at pass end |
 | Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants, combined image sampler descriptors |
 | Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`, `vkCmdDraw`, `vkCmdDrawIndexed`, `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, and the bounded `vkCmdDraw*IndirectCount` forms; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth, fixed-pattern 4× coverage and per-sample depth) + host ROP; fragment `sampler2D` sampling through the `TEX`/`TEX.GRAD` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL TMU + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube/textured-cube subset; RGBA8 UNORM/sRGB TEX/TXL/TLD/TEX.GRAD with packed mips, derivative-based implicit LOD with sampler bias and min/max clamp, nearest/bilinear/trilinear, clamp/repeat; bounded 4×/8× MSAA derivatives and averaged centroid supported) |
 | Readback/transfer | `vkCmdCopyImageToBuffer`/`2`, `vkCmdCopyBufferToImage`/`2`, `vkCmdCopyImage`/`2`, `vkCmdBlitImage`/`2`, `vkCmdResolveImage`/`2` (4×/8×→1× colour), or mapped image memory (all memory is host visible/coherent); buffer copy2, 2D/array/3D mip/layer/z-slice copies with padded row/height pitches, full-mip compressed image copies, bounded nearest/linear RGBA8 blits and the existing full-image colour resolves; 4×/8× images are not directly copyable, and non-null copy pNext chains/format conversion/2D↔3D copy mixing/depth-stencil copies are rejected loudly (see docs/05 §5.8) |
@@ -771,8 +771,8 @@ written only if their sample index is within the record's threshold mask.
 | Raster/FS | One edge test per sample. Without sample shading: one fragment per pixel with ≥1 covered sample, shaded once at the pixel centre (centroid inputs at the averaged covered-sample centroid), colour written to every covered sample. With `sampleShadingEnable = VK_TRUE` and `minSampleShading` in `(0, 1]`: one fragment per selected covered sample (`N = max(1, ceil(minSampleShading * samples))`, lowest N covered ids), sample-position depth/smooth/noperspective/centroid interpolation, sample-id/position/sample-mask builtins, per-sample ROP depth test/write and colour writes, and replication of the first selected sample to the remaining covered samples. Bounded 1×/4×/8× derivatives use the unqualified plane forward difference at the pixel-centre or selected-sample anchor (centroid does not change the derivative plane; helper extrapolation) |
 | Stencil / clear | Per-sample 8-bit stencil on D24S8/D32S8 (all compare ops, pass/fail/depth-fail ops, read/write masks) and MSAA fast clear for 1..4 colour targets in any supported format and D24/D24S8/D32/D32S8 depth/stencil; render-pass, `vkCmdClear*Image` and dynamic-rendering clears use the ROP fast-clear on RTL |
 | Alpha / coverage | `alphaToCoverageEnable`/`alphaToOneEnable` at 4×/8×: ordered target-0 alpha threshold mask `a*N >= (s+1)*amax` (RGBA8/sRGB8_ALPHA8 8-bit, RGB10A2 2-bit, RGBA16 16-bit), intersected with raster coverage, pipeline sample mask and `gl_SampleMask`; applied to every MRT target uniformly with target-0 alpha only. Under per-sample/fractional shading each record uses its own alpha; replicated unshaded bits and depth/colour updates follow the same intersection. `alphaToOneEnable` replaces each target's source alpha with its format maximum before blend/store (coverage still uses the original alpha when both are set) |
-| Resolve | `VkSubpassDescription::pResolveAttachments` (1× matching format, after the colour/depth attachments) resolves at `vkCmdEndRenderPass`; `vkCmdResolveImage` performs the same full-image colour resolve. Every 1× colour texel is the exact per-field average `round((s0+...+sN-1)/N)` in the stored format: RGBA8/sRGB8_ALPHA8 average each stored 8-bit channel byte (sRGB stays encoded), RGB10A2 its 10:10:10:2 fields, RGBA16 its four 16-bit fields. `vkCreateRenderPass2` with `VkSubpassDescriptionDepthStencilResolve` resolves depth/stencil into a 1× matching-format attachment (depth SAMPLE_ZERO/AVERAGE/MIN/MAX on the 24-bit depth quantization, stencil SAMPLE_ZERO/MIN/MAX on 8-bit storage; stencil AVERAGE is rejected); dynamic rendering supports D32 depth resolve via `resolveMode`/`resolveImageView`. Uncovered samples keep the clear/load value; alpha-to-coverage only changes which samples are updated before resolve |
-| Validation | Colour/depth sample counts must match; colour and depth/stencil resolves require 4×/8× attachments; RGBA16 is target 0 only; resolve attachments must be 1× matching format/extent and bound; framebuffer views must match the render-pass samples; `minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one, derivatives of flat/third/host-interpolated inputs, point/line derivatives, unsupported resolve modes, mismatched/bad resolve attachments or stencil on D24/D32_SFLOAT are rejected loudly |
+| Resolve | `VkSubpassDescription::pResolveAttachments` (1× matching format, after the colour/depth attachments) resolves at `vkCmdEndRenderPass`; dynamic rendering accepts the same all-or-none per-attachment 1× AVERAGE colour resolve via `VkRenderingAttachmentInfo::resolveMode`/`resolveImageView`/`resolveImageLayout` (4×/8× source, 1× matching-format bound view, no source alias); `vkCmdResolveImage` performs the same full-image colour resolve. Every 1× colour texel is the exact per-field average `round((s0+...+sN-1)/N)` in the stored format: RGBA8/sRGB8_ALPHA8 average each stored 8-bit channel byte (sRGB stays encoded), RGB10A2 its 10:10:10:2 fields, RGBA16 its four 16-bit fields. `vkCreateRenderPass2` with `VkSubpassDescriptionDepthStencilResolve` and dynamic `pDepthAttachment`/`pStencilAttachment` resolve modes resolve depth/stencil into a 1× matching-format attachment (depth SAMPLE_ZERO/AVERAGE/MIN/MAX on the 24-bit depth quantization, stencil SAMPLE_ZERO/MIN/MAX on 8-bit storage; stencil AVERAGE is rejected); combined D24S8/D32S8 dynamic depth/stencil attachments require `pStencilAttachment` to reference the same non-arrayed 2D view/layout as `pDepthAttachment`, and when both dynamic aspects resolve they share one `resolveImageView`/layout. Uncovered samples keep the clear/load value; alpha-to-coverage only changes which samples are updated before resolve |
+| Validation | Colour/depth sample counts must match; colour and depth/stencil resolves require 4×/8× attachments; RGBA16 is target 0 only; resolve attachments must be 1× matching format/extent, bound, use the right usage and a supported non-UNDEFINED layout; dynamic colour resolve is all-or-none AVERAGE and colour resolve views cannot alias a source; combined dynamic depth/stencil needs a matching stencil attachment view/layout and dual resolve aspects need one shared resolve view; framebuffer views must match the render-pass samples; `minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one, derivatives of flat/third/host-interpolated inputs, point/line derivatives, unsupported resolve modes, mismatched/bad resolve attachments or stencil on D24/D32_SFLOAT are rejected loudly |
 
 The 1× path is unchanged (one fragment per covered pixel centre, no resolve).
 Limits: no 2×, fractional shading uses the deterministic lowest-N covered
@@ -781,11 +781,13 @@ documented Q16.16 round-nearest covered-sample average rather than arbitrary
 subsets, bounded 4×/8× derivatives use the unqualified-plane forward-difference
 contract at the pixel-centre/selected-sample anchor, alpha-to-coverage/
 alpha-to-one are bounded to the deterministic 4×/8× contract above, no
-multisampled sampling or copies, no RGBA16 secondary MRT target, no dynamic
-colour/stencil resolve, and
+multisampled sampling or copies, no RGBA16 secondary MRT target, and
 depth/stencil resolve is bounded to the render-pass depth/stencil resolve
-attachment path and dynamic D32 depth resolve described above (core Vulkan has
-no depth/stencil `vkCmdResolveImage`). `gl_FragCoord` stays at the pixel centre;
+attachment path and the dynamic depth/stencil/combined resolve contract
+described above (core Vulkan has no depth/stencil `vkCmdResolveImage`).
+Dynamic rendering supports the same bounded depth/stencil/combined resolve
+contract and all-or-none AVERAGE colour resolves; partial/unmatched resolves,
+mismatched dual resolve views and unsupported modes are rejected loudly. `gl_FragCoord` stays at the pixel centre;
 `gl_SamplePosition` reports the sample offset.  The top-left rule applies to each fixed sample
 position.  See
 [`docs/05-vulkan.md` §5.2](../../docs/05-vulkan.md#52-4-msaa-g65) and
@@ -846,7 +848,7 @@ perspective projection) and maps it through the viewport depth range:
 against the stored D32 value and writes it when the compare passes and
 `depthWriteEnable` is set.
 
-Limitations: depth attachments may be 1×/4×/8× (with the bounded depth/stencil resolve attachment/dynamic D32 depth resolve paths above on MSAA);
+Limitations: depth attachments may be 1×/4×/8× (with the bounded render-pass/dynamic depth/stencil/combined D24S8/D32S8 resolve paths above on MSAA);
 no far-plane clipping, so a fragment
 whose `z_f` falls outside `[0, 1]` is rejected when a depth attachment exists
 (rather than clipped); no depth bias/clamp/bounds; no stencil; early-Z is not
@@ -937,18 +939,21 @@ Vulkan 1.1+ `*Properties2`/`*Features2` queries, memory/buffer objects,
 descriptor set layouts/pools/sets and updates, pipeline layouts, compute
 pipelines, pipeline cache (empty), command pools/buffers and the compute
 command path, fences, semaphores, events, `vkDeviceWaitIdle`, plus the graphics
-subset: 2D linear RGBA8 images/image views, render passes/framebuffers with one
-colour attachment, an optional depth attachment and an optional 1× resolve
-attachment (1× or fixed-pattern 4× samples), graphics pipelines (vertex + fragment SPIR-V, static
+subset: 2D linear RGBA8 images/image views, render passes/framebuffers with 1–4
+colour attachments, an optional shared D32/D24S8/D32S8 depth/stencil attachment
+and optional 1× colour and depth/stencil resolve attachments (1× or fixed-pattern
+4×/8× samples), graphics pipelines (vertex + fragment SPIR-V, static
 viewport/scissor, triangle list), combined image samplers and a sampled RGBA8
 texture unit (`TEX`/`TLD`), `vkCmdClearColorImage`,
 `vkCmdBindVertexBuffers`, `vkCmdDraw`, `vkCmdCopyImageToBuffer`,
 `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), validated
 no-op image layout transitions, Vulkan 1.3 dynamic rendering
 (`vkCmdBeginRendering`/`vkCmdEndRendering` with a full-extent render area,
-1–4 colour attachments + optional shared D32 depth, per-attachment
-clear/load/store and 4x/8x RGBA8 MSAA MRT; no dynamic resolve/stencil or
-combined depth-stencil), and query pools: timestamps (`vkCreateQueryPool`/`vkDestroyQueryPool`,
+1–4 colour attachments + optional shared D32/D24S8/D32S8 depth/stencil,
+per-attachment clear/load/store, all-or-none per-attachment 1× AVERAGE colour
+resolves, bounded depth/stencil resolve with one shared view for dual aspects
+and 4x/8x MSAA MRT; partial/mismatched resolves and unsupported resolve modes
+rejected), and query pools: timestamps (`vkCreateQueryPool`/`vkDestroyQueryPool`,
 `vkResetQueryPool`/`vkCmdResetQueryPool`, `vkCmdWriteTimestamp`,
 `vkGetQueryPoolResults` with 32/64-bit values and availability) and bounded
 occlusion queries (`VK_QUERY_TYPE_OCCLUSION`, `vkCmdBeginQuery`/
@@ -984,9 +989,10 @@ pipeline-statistics query pools (creation is rejected loudly because no
 bounded statistics counter exists; occlusion pools are implemented),
 64-bit/compare-op conditional predicates and secondary conditional
 inheritance, `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`, dynamic
-rendering with secondary command buffers/suspend-resume/stencil/combined
-depth-stencil/dynamic resolve or a non-full render area, and queue-family
-ownership transfers.  Descriptor arrays
+rendering with secondary command buffers/suspend-resume, partial or
+unsupported resolve modes, mismatched resolve views, combined depth/stencil
+without a matching stencil attachment or a non-full render area, and
+queue-family ownership transfers.  Descriptor arrays
 are limited to fixed-size storage/uniform-buffer arrays (no runtime arrays or
 image arrays).  Buffer device address is a host-RefBackend feature: on the RTL
 SimBackend the extension is not enumerated, the feature query is false, and a

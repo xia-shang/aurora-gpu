@@ -1102,6 +1102,22 @@ add_dependencies(test_msaa_breadth shader_depth_tri_vert
   shader_triangle_frag shader_mrt_depth_frag)
 add_test(NAME msaa_breadth_host COMMAND test_msaa_breadth)
 
+# G6.9f: dynamic-rendering colour resolve and combined depth/stencil (D24S8/
+# D32S8) attachments with bounded depth/stencil resolve, alpha/centroid/sample
+# shading interactions and the negative validation matrix on 8x4 targets.
+add_executable(test_dynamic_rendering_resolve
+  tests/test_dynamic_rendering_resolve.cpp)
+target_include_directories(test_dynamic_rendering_resolve PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_dynamic_rendering_resolve PRIVATE vulkan_aurora)
+target_compile_definitions(test_dynamic_rendering_resolve PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_dynamic_rendering_resolve shader_depth_tri_vert
+  shader_triangle_frag shader_mrt_depth_frag shader_alpha_sample_frag
+  shader_centroid_vert shader_msaa_cent_frag)
+add_test(NAME dynamic_rendering_resolve_host
+  COMMAND test_dynamic_rendering_resolve)
+
 add_executable(test_sample_shading tests/test_sample_shading.cpp)
 target_include_directories(test_sample_shading PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -2022,6 +2038,19 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(msaa_breadth_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.9f: dynamic colour resolve + combined D24S8/D32S8 depth/stencil
+  # attachments and resolve modes byte-exact RefBackend vs RTL; bounded 8x4,
+  # skips (77) without AURORA_SIM.
+  add_test(NAME dynamic_rendering_resolve_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_dynamic_rendering_resolve_rtl.py"
+            "$<TARGET_FILE:test_dynamic_rendering_resolve>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(dynamic_rendering_resolve_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
