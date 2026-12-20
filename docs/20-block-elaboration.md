@@ -243,8 +243,13 @@ block's `AuroraMemPort` request/response and the new `SECTOR_*` read-only stats
 
 
 outputs: the fresh default-block check on the combined batch-7 revision
-reports `[abi] L2: 266 / GpuMcu: 233 / CP: 416 / ROP: 124 / CU: 236 ports,
-all OK` (the G3.5d table before the later A2g/A2f/vary4 merges was `L2 266 /
+reports `[abi] L2: 266 / GpuMcu: 237 / CP: 416 / ROP: 124 / CU: 236 ports,
+all OK` (GpuMcu 233 -> 237 from the G4.4 opt-in DTLB invalidation ports; ROP
+117 -> 124 from the G6.5j continuation `wideGroup`/`wide2*` ports; combined
+batch-7 default build wall 41m57.01 s including lock wait, Verilator 603.524 s
+with 72 modules / 270.558 MB -> 235.634 MB in 323 C++ files / 2,486.910 MB
+alloc, blocks `L2 8.192 s / GpuMcu 1.775 s / CP 2.611 s / ROP 19.471 s / CU
+285.179 s`). (the G3.5d table before the later A2g/A2f/vary4 merges was `L2 266 /
 GpuMcu 221 / CP 395 / ROP 108 / CU 180`; previous pre-G3.5d table was `L2 251
 / GpuMcu 215 / CP 384 / ROP 105 / CU 173`). The G6.5j continuation adds the `wideGroup` input and six `wide2*` evidence
 outputs, so the ROP interface is 124 ports in the default block elaboration;

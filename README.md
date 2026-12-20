@@ -183,7 +183,7 @@ sw/vulkan/scripts/fetch-vulkan.sh
 cmake -S sw/vulkan -B build/vulkan \
     -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim      # optional: enables the 8 RTL tests
 cmake --build build/vulkan -j8
-ctest --test-dir build/vulkan --output-on-failure   # 175 rows / 106 skip properties with AURORA_SIM (174/105 without)
+ctest --test-dir build/vulkan --output-on-failure   # 182 rows / 110 skip properties with AURORA_SIM
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
     build/vulkan/aurora_vk_demo build/vulkan/shaders/vecadd.spv
 ```
@@ -224,7 +224,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 
 
 
-| Vulkan 1.3 subset (compute + graphics) | Bring-up compute + headless graphics ICD, 175 CTest entries (106 skip without optional simulators/toolchains); bounded G6.9g render-pass secondary command buffers (single subpass, draw-only inheritance/execution, byte-exact host/RTL); FP16/INT8 storage and arithmetic, robustBufferAccess/nullDescriptor and fixed image descriptor arrays, timeline/sync2, `AURORA_VK_TRACE` + perf report; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP and the RTL triangle/cube subset, no CTS and no conformance claim |
+| Vulkan 1.3 subset (compute + graphics) | Bring-up compute + headless graphics ICD, 182 CTest entries (110 skip without optional simulators/toolchains); bounded G6.9g render-pass secondary command buffers (single subpass, draw-only inheritance/execution, byte-exact host/RTL); FP16/INT8 storage and arithmetic, robustBufferAccess/nullDescriptor and fixed image descriptor arrays, timeline/sync2, `AURORA_VK_TRACE` + perf report; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP and the RTL triangle/cube subset, no CTS and no conformance claim |
 | Legacy accelerator kernels | Out of product scope; retained as regression assets only — see [Legacy, out of product scope](#legacy-out-of-product-scope) |
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd, 32×32 VS→raster→FS→ROP triangle and Sv39 MMU vecadd pass in Verilator, MMIO-driven and command-ring-driven |
 | GPU firmware processor (`GpuMcu`) | RTL-verified: pinned PicoRV32 (ISC) submodule, Chisel BlackBox + 16 KiB SRAM/MMIO/aperture subsystem, host boot/mailbox/context window, RV32I firmware with a four-context scheduler that configures the CP ring, rings the doorbell, waits for fences and switches/preempts contexts. The firmware also builds and submits a real `DISPATCH` (ring header + descriptor written through the aperture) and the test checks the kernel's 32 output words; it also has a real PicoRV32 IRQ mailbox mode (`start.S` handler + `retirq`) proved by `IRQ_STATS`. Verilator `--mcu-test` runs the full sequence (ready/heartbeat, mailbox ping+heartbeat, aperture read, CP ownership, TIMESTAMP+FENCE ring, head/status readback, mailbox and hardware preemption, context restore, second ring, firmware DISPATCH, IRQ mailbox) and `tests/run_gpu_mcu_sim.py` asserts every stage; gem5 keeps a functional (non-RV32I) model of the same window. See [docs/11-gpu-mcu.md](docs/11-gpu-mcu.md) |
