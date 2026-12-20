@@ -19,11 +19,12 @@ shadows, A5b hardware COPY/FILL, G2.9 64-bit shared-memory lowering + bounded
 atomics, G4.2f L2 ECC scrub-on-read + bounded cache-policy hints, A5c
 COPY/FILL byte-granular memmove/scatter-gather/firmware producer, G2.9b
 all-selector 64-bit global/shared atomics, G6.6p 3D/volume/shadow-compare
-anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives and
-A4a/A1e graphics MMU translation. Batch-4 combined evidence is in
-[`06-verification.md`](06-verification.md) §9: 145 CTest entries / 86 skipped
-without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` 57
-rows (55 passed + 2 skipped), Python 583 tests / 5 skipped; default contracts
+anisotropy, G6.5i averaged centroid + bounded 4x/8x MSAA derivatives,
+A4a/A1e graphics MMU translation and G6.9f dynamic-rendering colour resolve +
+combined D24S8/D32S8 depth/stencil resolve breadth. Combined evidence is in
+[`06-verification.md`](06-verification.md) §9: 147 CTest entries / 87 skipped
+without optional simulators or `DEQP_VK_BIN`, host CTest `-E 'sim|rtl'` 58
+rows (56 passed + 2 skipped), Python 583 tests / 5 skipped; default contracts
 unchanged (vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066 cycles; G3
 `g3_dual_mem` 297 grid cycles / `max_pending=2`; L1D 410; L1I 306; L2 1,064).
 Merged on master:
@@ -297,7 +298,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | ROP v2 RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 formats, nine blend modes, write masks, fast clear, D24/D32 depth/stencil and 1-4 MRT landed; one fragment/iteration throughput, blend factor/op pairs outside the nine modes and full CTS subset open | ROP v2 TB/random model, `rop_v2_rtl`/`mrt_rtl`, format × blend matrix vs reference |
 | M6 | 4× MSAA on RTL + resolve; 8× important | 4×/8× RTL fixed-pattern MSAA, exact resolve, per-sample D24S8/D32S8 stencil, fast clear, non-RGBA8 colour/depth-stencil resolve breadth, per-sample/fractional/centroid shading, alpha-to-coverage ordered target-0 threshold masks and alpha-to-one format-max alpha landed; per-sample early-Z/Hi-Z, MSAA derivatives and averaged-centroid subsets open | `msaa_rtl`, `msaa_stencil_rtl`, `msaa_breadth_rtl`, `sample_shading_rtl`, `centroid_fractional_rtl` byte-exact differentials; negative matrix |
 | M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 2D arrays, cube/cube-arrays, 3D volumes with bounded U/V/W anisotropy, seamless cross-face cube filtering, bounded rotated elliptical anisotropy, compare+anisotropy and implicit-LOD cube shadow compare landed; 1 TMU/CU, anisotropy beyond the bounded 1/2/4/8-tap ellipse/3D budget, GLSL 3D-shadow surface, ASTC HDR/other block sizes, compressed volumes and 4 TMUs/SM open | TMU format/filter/LOD/array/cube/volume differentials, raw `texture_tmu_diff_sim` and Vulkan texture rows; 4 TMUs/SM open |
-| M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), non-RGBA8 colour/depth-stencil resolve breadth landed; one subpass; dynamic render-pass resolve/stencil/combined depth-stencil attachments, input attachments and full CTS subset open | `vkCmdBeginRendering`/MRT/subpass tests, `dynamic_rendering_mrt_rtl`; negative matrix |
+| M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional D32/D24S8/D32S8 depth on render pass and dynamic rendering (MRT + 4×/8× MSAA MRT), all-or-none 1× AVERAGE dynamic colour resolve, combined depth/stencil and bounded depth/stencil resolve modes (one shared resolve view when both aspects resolve) landed; one subpass; partial/unmatched resolves, resolve modes beyond the bounded contract, input attachments and full CTS subset open | `vkCmdBeginRendering`/MRT/resolve tests, `dynamic_rendering_mrt_rtl`, `dynamic_rendering_resolve_host`/`_rtl`; negative matrix |
 | M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | Bounded storage-buffer descriptor arrays with dynamic push-constant indexing and host validation landed; broad update-after-bind/dynamic-offset/partially-bound/image-array coverage and CTS subset remain open | `llm_extensions`, `sim_backend_unit`, descriptor-indexing shader; negative matrix |
 | M10 | Buffer device address | Host-side BDA validation and `buffer_reference` execution on RefBackend landed; compile/advertisement is bounded and RTL narrow-address BDA is loudly rejected | BDA positive/negative tests, CTS BDA subset |
 | M11 | Multiple queues/contexts, async compute/transfer, queue ownership | CP ring contexts, graphics/compute queue classes, cross-engine `WAIT_OTHER`, firmware scheduler/time-slice, kernel command ring, persistence/completion records and timeline fences landed; execution path still serializes commands, so true overlap, async compute/transfer and full ownership semantics remain open | CP context/engine/preempt/firmware directed and RTL tests, `a2d_qpersist_rtl`, timeline/queue negative matrix |

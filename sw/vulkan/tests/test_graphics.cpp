@@ -6419,11 +6419,23 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
                             VK_SAMPLE_COUNT_1_BIT,
                             VK_FORMAT_D24_UNORM_S8_UINT,
                             VK_FORMAT_UNDEFINED) != VK_SUCCESS,
-               "dynamic pipeline rejects D24S8 depth loudly");
+               "dynamic pipeline rejects D24S8 without a matching stencil "
+               "format");
+        EXPECT(try_pipeline({VK_FORMAT_R8G8B8A8_UNORM},
+                            VK_SAMPLE_COUNT_1_BIT,
+                            VK_FORMAT_D24_UNORM_S8_UINT,
+                            VK_FORMAT_D24_UNORM_S8_UINT) == VK_SUCCESS,
+               "dynamic pipeline accepts D24S8 with matching stencil format");
+        EXPECT(try_pipeline({VK_FORMAT_R8G8B8A8_UNORM},
+                            VK_SAMPLE_COUNT_1_BIT,
+                            VK_FORMAT_D24_UNORM_S8_UINT,
+                            VK_FORMAT_D32_SFLOAT_S8_UINT) != VK_SUCCESS,
+               "dynamic pipeline rejects mismatched depth/stencil formats");
         EXPECT(try_pipeline({VK_FORMAT_R8G8B8A8_UNORM},
                             VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_D32_SFLOAT,
                             VK_FORMAT_D24_UNORM_S8_UINT) != VK_SUCCESS,
-               "dynamic pipeline rejects stencil attachments loudly");
+               "dynamic pipeline rejects stencil format on a depth-only "
+               "attachment loudly");
         EXPECT(try_pipeline({VK_FORMAT_A2B10G10R10_UNORM_PACK32},
                             VK_SAMPLE_COUNT_4_BIT, VK_FORMAT_D32_SFLOAT,
                             VK_FORMAT_UNDEFINED) == VK_SUCCESS,
