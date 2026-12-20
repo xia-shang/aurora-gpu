@@ -92,6 +92,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
     /** Runtime enable for the lane coalescer (host CSR `COALESCE_CTL`). Only
       * consulted when `c.coalesce` is true. */
     val coalesceEn = Input(Bool())
+    /** G3.2/G3.1b opt-in banked RF/operand collector runtime enable and
+      * evidence-clear pulse (host `RF_CTL`). Ignored by the default build. */
+    val rfCollectorEn = Input(Bool())
+    val rfClear = Input(Bool())
     /** Re-usable cycle-accurate performance counters (docs/perf.md). `perfClear`
       * is a one-cycle pulse from the host `PERF_CTL` register; the counters are
       * free-running between clears so a whole script (several kernels) can be
@@ -127,6 +131,19 @@ class SIMTCore(c: AuroraConfig) extends Module {
       val smemBankAccesses = UInt(32.W)
       val smemBankCycles = UInt(32.W)
       val smemWarpAccesses = UInt(32.W)
+      // G3.2/G3.1b opt-in RF banking / operand-collector evidence.
+      val rfReads = UInt(32.W)
+      val rfUniformReads = UInt(32.W)
+      val rfBankConflicts = UInt(32.W)
+      val rfConflictCycles = UInt(32.W)
+      val rfCollectCycles = UInt(32.W)
+      val rfCollectorEntered = UInt(32.W)
+      val rfCollectorIssued = UInt(32.W)
+      val rfCollectorBypass = UInt(32.W)
+      val rfCollectorStalls = UInt(32.W)
+      val rfCollectorDiscards = UInt(32.W)
+      val rfBankedWrites = UInt(32.W)
+      val rfLastInfo = UInt(32.W)
       val warpIssued = Vec(c.warpsPerCU, UInt(32.W))
       val pcTag = UInt(32.W)
       val pcCount = UInt(32.W)
@@ -212,6 +229,39 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
   val instReg = Reg(UInt(64.W))
   val curWarp = Reg(UInt(log2Ceil(W).W))
+
+  // G3.2/G3.1b opt-in banked register file / operand collector. `ColOn` is a
+  // compile-time switch: with the default `operandCollectorEntries=0` none of
+  // the collector registers below are elaborated and the fetch/issue path is
+  // byte-for-byte the legacy state machine.
+  val ColEntries = c.operandCollectorEntries
+  val ColOn = ColEntries > 0
+  val ColRoles = 9
+  val colEntryBits = math.max(1, log2Ceil(math.max(1, ColEntries)))
+  val colWarpBits = math.max(1, log2Ceil(math.max(1, W)))
+  val colEntries = if (ColOn) Some(RegInit(VecInit(Seq.fill(ColEntries)(
+    0.U.asTypeOf(new RfCollectorEntry(L, ColRoles, colWarpBits)))))) else None
+  val colPfPending = if (ColOn) Some(RegInit(false.B)) else None
+  val colPfWarp = if (ColOn) Some(RegInit(0.U(colWarpBits.W))) else None
+  val colPfPc = if (ColOn) Some(RegInit(0.U(32.W))) else None
+  val colPfEntry = if (ColOn) Some(RegInit(0.U(colEntryBits.W))) else None
+  val colExecActive = if (ColOn) Some(RegInit(false.B)) else None
+  val colExecIdx = if (ColOn) Some(RegInit(0.U(colEntryBits.W))) else None
+  // Role values selected from the executing collector entry (driven in the
+  // opt-in fetch block and consumed by the execute/decode path below).
+  val colRoleVal = if (ColOn) Some(Wire(Vec(ColRoles, Vec(L, UInt(32.W))))) else None
+  val rfReadsCnt = RegInit(0.U(32.W))
+  val rfUniformCnt = RegInit(0.U(32.W))
+  val rfConflictCnt = RegInit(0.U(32.W))
+  val rfConflictCyclesCnt = RegInit(0.U(32.W))
+  val rfCollectCyclesCnt = RegInit(0.U(32.W))
+  val rfEnteredCnt = RegInit(0.U(32.W))
+  val rfIssuedCnt = RegInit(0.U(32.W))
+  val rfBypassCnt = RegInit(0.U(32.W))
+  val rfStallCnt = RegInit(0.U(32.W))
+  val rfDiscardCnt = RegInit(0.U(32.W))
+  val rfBankedWritesCnt = RegInit(0.U(32.W))
+  val rfLastInfoReg = RegInit(0.U(32.W))
 
   // G3.1: per-warp scoreboard and ready-mask scheduler. The scoreboard is the
   // single source of truth for "this warp has an outstanding memory access";
@@ -577,6 +627,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
   sched.io.ready := warpEligible.asUInt
   val chosen = sched.io.chosen
   val anyReady = sched.io.valid
+  val colIssueEvent = WireDefault(false.B)
+  val execColActive = if (ColOn) colExecActive.get && state === sExec else false.B
 
   // Instruction fetch --------------------------------------------------------
   // With `useMmu` and runtime translation enabled, the 32-bit virtual PC is
@@ -585,106 +637,544 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // for branches, `pc+8`, debug and the perf hotspot map.
   val ifTranslate = if (c.useMmu) io.mmuEnable.get else false.B
 
-  if (c.useMmu) {
-    val ifReq = io.ifMmuReq.get
-    val ifResp = io.ifMmuResp.get
-    ifReq.valid := state === sIdle && anyReady && ifTranslate
-    ifReq.bits.vaddr := Cat(0.U(32.W), pc(chosen))
-    ifReq.bits.write := false.B
-    ifReq.bits.exec := true.B
-    ifReq.bits.user := io.mmuUser.get
-    ifResp.ready := state === sIFXlate
+  if (ColOn) {
+    // G3.2/G3.1b opt-in banked RF / operand collector. The default config has
+    // ColEntries=0 so this whole branch is not elaborated; with the option on
+    // (and useMmu=false by config validation) the fetch/issue path prefetches
+    // the next ready warp during another warp's execute cycle, collects its
+    // operand roles one-per-bank per cycle into the collector entry and
+    // consumes ready entries directly into sExec. Fallback fetches walk the
+    // legacy sIdle->sFetch->sExec states when no entry is ready. A collector
+    // entry is only prefetched for a ready warp that is not currently
+    // executing; its PC/active/predicate/mask state and registers therefore
+    // stay stable until it is consumed, and the normal scoreboard prevents a
+    // memory-pending warp from being a prefetch candidate. A stale entry
+    // whose PC no longer matches is discarded. A runtime disable
+    // (`RF_CTL.bit0=0`) uses the exact legacy fetch path.
+    val es = colEntries.get
+    val colWork = started && !doneReg && !faultReg && !ckptFreeze &&
+      !io.launch.fire
+    val colActive = colWork && io.rfCollectorEn
 
-    // The scheduler advances only when the instruction fetch is committed to
-    // the L1I, so the round-robin pointer and the per-warp issue counters name
-    // the same warp even when an MMU translation sits in between.
-    sched.io.fire := io.ireq.fire
+    def colIsMem(op: UInt): Bool =
+      (op === ISA.Mem.LDG.U) || (op === ISA.Mem.STG.U) ||
+        (op === ISA.Mem.LD.U) || (op === ISA.Mem.ST.U) ||
+        (op === ISA.Mem.LDS.U) || (op === ISA.Mem.STS.U) ||
+        (op === ISA.Mem.LDS64.U) || (op === ISA.Mem.STS64.U) ||
+        (op === ISA.Mem.LDC.U) || (op === ISA.Mem.RED.U) ||
+        (op === ISA.Mem.ATOM.U) || (op === ISA.Mem.ATOMS.U)
 
-    when(state === sIdle && anyReady) {
-      when(ifTranslate) {
-        when(ifReq.ready) {
-          curWarp := chosen
-          ifVpc.get := pc(chosen)
-          ifPaddrValid.get := false.B
-          state := sIFXlate
+    def packLast(mask: UInt, cyc: UInt, conf: UInt, wp: UInt): UInt = {
+      val c4 = Mux(cyc > 15.U, 15.U(4.W), cyc(3, 0))
+      Cat(0.U(6.W), 1.U(1.W), wp.pad(4), conf(7, 0), c4, mask(8, 0))
+    }
+
+    // Clear collector state on a new launch, fault or completed grid. The
+    // evidence counters themselves are free-running until PERF_CTL.clear or
+    // RF_CTL clear (see the clear block after execution).
+    when(io.launch.fire || faultReg || doneReg) {
+      colPfPending.get := false.B
+      colExecActive.get := false.B
+      for (e <- 0 until ColEntries) {
+        es(e).state := RfCollectorState.Free.U
+        es(e).needed := 0.U
+        es(e).pending := 0.U
+      }
+    }
+
+    // Release the entry used by the instruction leaving sExec.
+    when(colExecActive.get && state =/= sExec) {
+      colExecActive.get := false.B
+      for (e <- 0 until ColEntries) {
+        when(colExecIdx.get === e.U) {
+          es(e).state := RfCollectorState.Free.U
+          es(e).pending := 0.U
         }
-      }.elsewhen(io.ireq.ready) {
-        // Runtime bypass (MMU_ENABLE=0): identical to the useMmu=false path.
+      }
+    }
+
+    // Present the executing entry's captured operands to the decode path.
+    for (r <- 0 until ColRoles) {
+      for (l <- 0 until L) {
+        colRoleVal.get(r)(l) := 0.U
+        for (e <- 0 until ColEntries) {
+          when(colExecIdx.get === e.U) {
+            colRoleVal.get(r)(l) := es(e).cap(r)(l)
+          }
+        }
+      }
+    }
+
+    // ---------- prefetch response decode and first bank batch ----------
+    val pfd = Wire(new DecodedInst)
+    pfd.decode(io.iresp.bits.inst)
+    val pfdMemOp = pfd.cls === ISA.CLS_MEM.U && colIsMem(pfd.opBase)
+    val pfdWide128 = pfd.typ === ISA.TYP_128.U
+    val pfdIsAlu = pfd.cls === ISA.CLS_ALU.U
+    val pfdIsFp = pfd.cls === ISA.CLS_FP.U
+    val pfdIsCtl = pfd.cls === ISA.CLS_CTRL.U
+    val pfdIsMisc = pfd.cls === ISA.CLS_MISC.U
+    val pfdIsMem = pfd.cls === ISA.CLS_MEM.U
+    val pfdIsTex = pfd.cls === ISA.CLS_TEX.U
+    val pfdIsMma = pfd.cls === ISA.CLS_MMA.U
+    val pfdIsSys = pfd.cls === ISA.CLS_SYS.U
+    val pfdIsStore = pfdIsMem && (pfd.opBase === ISA.Mem.STG.U ||
+      pfd.opBase === ISA.Mem.ST.U || pfd.opBase === ISA.Mem.STS.U ||
+      pfd.opBase === ISA.Mem.STS64.U)
+    val pfdIsAtomic = pfdIsMem && (pfd.opBase === ISA.Mem.ATOM.U ||
+      pfd.opBase === ISA.Mem.RED.U || pfd.opBase === ISA.Mem.ATOMS.U)
+    val pfdAlu64 = pfdIsAlu && (pfd.opBase === ISA.Alu.IMAD_WIDE.U ||
+      pfd.opBase === ISA.Alu.IADD64.U || pfd.opBase === ISA.Alu.ISUB64.U ||
+      pfd.opBase === ISA.Alu.SETP_EQ64.U)
+    val pfdAluC = pfdIsAlu && (pfd.opBase === ISA.Alu.IMAD.U ||
+      pfd.opBase === ISA.Alu.SHF.U || pfd.opBase === ISA.Alu.LOP3.U)
+    val pfdSysImm = pfdIsSys && pfd.opBase === ISA.Sys.WIDE64.U && pfd.rc(4)
+    val pfdSysB = pfdIsSys && pfd.opBase =/= ISA.Sys.EXT64.U &&
+      pfd.opBase =/= ISA.Sys.MOV64.U && !pfdSysImm
+    val pfdSysB1 = pfdSysB && pfd.opBase =/= ISA.Sys.LEA64.U
+    val pfdMiscA = pfdIsMisc && (pfd.opBase === ISA.Misc.MOV.U ||
+      pfd.opBase === ISA.Misc.SHFL_IDX.U || pfd.opBase === ISA.Misc.SHFL_UP.U ||
+      pfd.opBase === ISA.Misc.SHFL_DOWN.U ||
+      pfd.opBase === ISA.Misc.SHFL_XOR.U ||
+      pfd.opBase === ISA.Misc.PRMT.U || pfd.opBase === ISA.Misc.R2P.U ||
+      pfd.opBase === ISA.Misc.MATCH_ANY.U || pfd.opBase === ISA.Misc.REDUX.U)
+    val pfdMiscB = pfdIsMisc && (pfd.opBase === ISA.Misc.SHFL_IDX.U ||
+      pfd.opBase === ISA.Misc.SHFL_UP.U ||
+      pfd.opBase === ISA.Misc.SHFL_DOWN.U ||
+      pfd.opBase === ISA.Misc.SHFL_XOR.U || pfd.opBase === ISA.Misc.PRMT.U)
+    val pfdMiscC = pfdIsMisc && pfd.opBase === ISA.Misc.PRMT.U
+    val pfdMemB = pfdIsMem && pfdMemOp && (pfdIsStore || pfdIsAtomic)
+    val pfdMemB2 = pfdMemB && pfdIsStore && pfdWide128
+    val pfdMemC = pfdIsAtomic && (pfd.opBase === ISA.Mem.ATOM.U ||
+      pfd.opBase === ISA.Mem.ATOMS.U)
+    val roleAddr = Wire(Vec(ColRoles, UInt(5.W)))
+    val roleUni = Wire(Vec(ColRoles, Bool()))
+    val roleNeeded = Wire(Vec(ColRoles, Bool()))
+    def a5(base: UInt, off: Int): UInt = (base +& off.U)(4, 0)
+    // Role 0/1/2/3/4/5 = ra, ra+1, rb, rb+1, rc, rc+1; 6/7 = rb+2, rb+3
+    // (128-bit store window); 8 = EXIT code source rd. Only roles the decoded
+    // instruction can consume are collected, so branch/load/unary instructions
+    // do not consume bank ports for unused register fields.
+    roleAddr(0) := pfd.ra
+    roleUni(0) := pfd.raUni
+    roleNeeded(0) := pfdIsAlu || pfdIsFp || pfdIsSys ||
+      (pfdIsCtl && pfd.opBase === ISA.Ctrl.JMP_IND.U) ||
+      pfdMiscA || (pfdIsMem && pfdMemOp)
+    roleAddr(1) := a5(pfd.ra, 1)
+    roleUni(1) := pfd.raUni
+    roleNeeded(1) := pfdAlu64 ||
+      (pfdIsSys && pfd.opBase =/= ISA.Sys.EXT64.U)
+    roleAddr(2) := pfd.rb
+    roleUni(2) := pfd.rbUni
+    roleNeeded(2) := pfdIsAlu || pfdIsFp ||
+      (pfdIsSys && pfdSysB) ||
+      (pfdIsCtl && false.B) || pfdMiscB || (pfdIsMem && pfdMemB) ||
+      pfdIsTex
+    roleAddr(3) := a5(pfd.rb, 1)
+    roleUni(3) := pfd.rbUni
+    roleNeeded(3) := pfdAlu64 || (pfdIsSys && pfdSysB1) ||
+      (pfdIsMem && pfdMemB)
+    roleAddr(4) := pfd.rc
+    roleUni(4) := false.B
+    roleNeeded(4) := pfdAluC || pfdIsFp || pfdMiscC ||
+      (pfdIsMem && pfdMemC)
+    roleAddr(5) := a5(pfd.rc, 1)
+    roleUni(5) := false.B
+    roleNeeded(5) := (pfdIsAlu && pfd.opBase === ISA.Alu.IMAD_WIDE.U) ||
+      (pfdIsMem && pfdMemC)
+    roleAddr(6) := a5(pfd.rb, 2)
+    roleUni(6) := Mux(pfdWide128, pfd.rbUni, false.B)
+    roleNeeded(6) := pfdMemB2
+    roleAddr(7) := a5(pfd.rb, 3)
+    roleUni(7) := Mux(pfdWide128, pfd.rbUni, false.B)
+    roleNeeded(7) := pfdMemB2
+    val pfdIsExit = pfdIsCtl && pfd.opBase === ISA.Ctrl.EXIT.U
+    roleAddr(8) := pfd.rd; roleUni(8) := false.B; roleNeeded(8) := pfdIsExit
+
+    val respPending = Wire(Vec(ColRoles, Bool()))
+    val respBanked = Wire(Vec(ColRoles, Bool()))
+    for (r <- 0 until ColRoles) {
+      respPending(r) := colPfPending.get && roleNeeded(r)
+      respBanked(r) := respPending(r) && !roleUni(r) && roleAddr(r) =/= 0.U
+    }
+    val respSched = Module(new RfBankReadScheduler(ColRoles, c.rfBanks))
+    respSched.io.pending := respPending
+    respSched.io.addr := roleAddr
+    respSched.io.banked := respBanked
+    val pfRespFire = colWork && colPfPending.get && io.iresp.valid
+    val respLost = PopCount(VecInit((0 until ColRoles).map(r =>
+      respPending(r) && respBanked(r) && !respSched.io.grant(r)))).pad(8)
+    val respReads = PopCount(VecInit((0 until ColRoles).map(r =>
+      respPending(r) && respBanked(r) && respSched.io.grant(r)))).pad(32)
+    val respUniform = PopCount(VecInit((0 until ColRoles).map(r =>
+      respPending(r) && !respBanked(r) && respSched.io.grant(r)))).pad(32)
+    val respNeeded = VecInit((0 until ColRoles).map(r =>
+      Mux(respSched.io.grant(r), false.B, roleNeeded(r)))).asUInt
+    // Fast path: when the response arrives while the scheduler is idle on
+    // this exact warp/PC and the first bank batch already completed all
+    // collected roles, consume it directly into sExec (no extra Ready cycle).
+    val readyEntryForChosen = (0 until ColEntries).map(e =>
+      es(e).state === RfCollectorState.Ready.U &&
+        es(e).warp === chosen && es(e).pc === pc(chosen) &&
+        warpEligible(chosen)).reduce(_ || _)
+    val respDirect = colActive && state === sIdle && anyReady &&
+      !readyEntryForChosen && chosen === colPfWarp.get &&
+      pc(chosen) === colPfPc.get && respSched.io.done
+
+    when(pfRespFire) {
+      colPfPending.get := false.B
+      for (ei <- 0 until ColEntries) {
+        when(colPfEntry.get === ei.U) {
+          es(ei).state := Mux(respDirect, RfCollectorState.Exec.U,
+            Mux(respSched.io.done,
+              RfCollectorState.Ready.U, RfCollectorState.Collect.U))
+          es(ei).warp := colPfWarp.get
+          es(ei).pc := colPfPc.get
+          es(ei).inst := io.iresp.bits.inst
+          es(ei).needed := roleNeeded.asUInt
+          es(ei).pending := respNeeded
+          es(ei).cycles := 1.U
+          es(ei).conflicts := respLost
+          for (r <- 0 until ColRoles) {
+            es(ei).addr(r) := roleAddr(r)
+            es(ei).uni(r) := roleUni(r)
+            for (l <- 0 until L) {
+              val value = Mux(roleUni(r),
+                uregs(colPfWarp.get)(roleAddr(r)(3, 0)),
+                Mux(roleAddr(r) === 0.U, 0.U(32.W),
+                  regs(colPfWarp.get)(l.U)(roleAddr(r))))
+              es(ei).cap(r)(l) := Mux(
+                roleNeeded(r) && respSched.io.grant(r), value, 0.U(32.W))
+            }
+          }
+          when(respSched.io.done) {
+            rfLastInfoReg := packLast(roleNeeded.asUInt, 1.U, respLost,
+              colPfWarp.get.asUInt)
+          }
+        }
+      }
+      when(respDirect) {
+        instReg := io.iresp.bits.inst
+        curWarp := chosen
+        colExecActive.get := true.B
+        colExecIdx.get := colPfEntry.get
+        state := sExec
+        colIssueEvent := true.B
+        rfIssuedCnt := rfIssuedCnt + 1.U
+      }
+    }
+
+    // ---------- collection service for entries still pending ----------
+    val svcVec = VecInit((0 until ColEntries).map(e =>
+      es(e).state === RfCollectorState.Collect.U &&
+        es(e).pending =/= 0.U))
+    val svcAny = svcVec.asUInt.orR
+    val svcIdx = PriorityEncoder(svcVec).pad(colEntryBits)
+    val svcPending = Wire(Vec(ColRoles, Bool()))
+    val svcAddr = Wire(Vec(ColRoles, UInt(5.W)))
+    val svcUni = Wire(Vec(ColRoles, Bool()))
+    val svcBanked = Wire(Vec(ColRoles, Bool()))
+    for (r <- 0 until ColRoles) {
+      svcPending(r) := false.B
+      svcAddr(r) := 0.U
+      svcUni(r) := false.B
+      for (e <- 0 until ColEntries) {
+        when(svcAny && svcIdx === e.U) {
+          svcPending(r) := es(e).pending(r)
+          svcAddr(r) := es(e).addr(r)
+          svcUni(r) := es(e).uni(r)
+        }
+      }
+      svcBanked(r) := svcPending(r) && !svcUni(r) && svcAddr(r) =/= 0.U
+    }
+    val colSched = Module(new RfBankReadScheduler(ColRoles, c.rfBanks))
+    colSched.io.pending := svcPending
+    colSched.io.addr := svcAddr
+    colSched.io.banked := svcBanked
+    val svcLost = PopCount(VecInit((0 until ColRoles).map(r =>
+      svcPending(r) && svcBanked(r) && !colSched.io.grant(r)))).pad(8)
+    val svcReads = PopCount(VecInit((0 until ColRoles).map(r =>
+      svcPending(r) && svcBanked(r) && colSched.io.grant(r)))).pad(32)
+    val svcUniform = PopCount(VecInit((0 until ColRoles).map(r =>
+      svcPending(r) && !svcBanked(r) && colSched.io.grant(r)))).pad(32)
+
+    when(svcAny) {
+      for (e <- 0 until ColEntries) {
+        when(svcIdx === e.U) {
+          for (r <- 0 until ColRoles) {
+            for (l <- 0 until L) {
+              when(colSched.io.grant(r)) {
+                val value = Mux(svcUni(r),
+                  uregs(es(e).warp)(svcAddr(r)(3, 0)),
+                  Mux(svcAddr(r) === 0.U, 0.U(32.W),
+                    regs(es(e).warp)(l.U)(svcAddr(r))))
+                es(e).cap(r)(l) := value
+              }
+            }
+          }
+          val np = Wire(Vec(ColRoles, Bool()))
+          for (r <- 0 until ColRoles) {
+            np(r) := es(e).pending(r) && !colSched.io.grant(r)
+          }
+          val npAny = np.asUInt.orR
+          es(e).pending := np.asUInt
+          es(e).cycles := es(e).cycles + 1.U
+          es(e).conflicts := es(e).conflicts + svcLost
+          val svcDirect = colActive && state === sIdle && anyReady &&
+            !readyEntryForChosen && chosen === es(e).warp &&
+            pc(chosen) === es(e).pc && warpEligible(chosen)
+          when(!npAny) {
+            es(e).state := Mux(svcDirect, RfCollectorState.Exec.U,
+              RfCollectorState.Ready.U)
+            rfLastInfoReg := packLast(es(e).needed, es(e).cycles + 1.U,
+              es(e).conflicts + svcLost, es(e).warp.asUInt)
+            when(svcDirect) {
+              instReg := es(e).inst
+              curWarp := chosen
+              colExecActive.get := true.B
+              colExecIdx.get := svcIdx
+              state := sExec
+              colIssueEvent := true.B
+              rfIssuedCnt := rfIssuedCnt + 1.U
+            }
+          }
+        }
+      }
+    }
+
+    // ---------- stall/discard and ready-entry match ----------
+    val readyVec = VecInit((0 until ColEntries).map(e =>
+      es(e).state === RfCollectorState.Ready.U &&
+        es(e).warp === chosen && es(e).pc === pc(chosen) &&
+        warpEligible(chosen)))
+    val readyMatch = readyVec.asUInt.orR
+    val readyIdx = PriorityEncoder(readyVec).pad(colEntryBits)
+    val collectVec = VecInit((0 until ColEntries).map(e =>
+      es(e).state === RfCollectorState.Collect.U &&
+        es(e).warp === chosen && es(e).pc === pc(chosen)))
+    val collectMatch = collectVec.asUInt.orR
+
+    val staleVec = VecInit((0 until ColEntries).map(e =>
+      (es(e).state === RfCollectorState.Ready.U ||
+        es(e).state === RfCollectorState.Collect.U) &&
+        es(e).pc =/= pc(es(e).warp)))
+    when(colWork && staleVec.asUInt.orR) {
+      for (e <- 0 until ColEntries) {
+        when(staleVec(e)) {
+          es(e).state := RfCollectorState.Free.U
+          es(e).pending := 0.U
+        }
+      }
+      rfDiscardCnt := rfDiscardCnt + PopCount(staleVec).pad(32)
+    }
+
+    // ---------- prefetch candidate and issue ----------
+    val prefReadyVec = Wire(Vec(W, Bool()))
+    for (wi <- 0 until W) {
+      prefReadyVec(wi) := warpEligible(wi) &&
+        !(state === sExec && curWarp === wi.U)
+    }
+    val prefReadyMask = prefReadyVec.asUInt
+    val prefAny = prefReadyMask.orR
+    val prefCand = Mux(prefReadyVec(chosen), chosen,
+      PriorityEncoder(prefReadyMask).pad(math.max(1, log2Ceil(W))))
+    val freeVec = VecInit((0 until ColEntries).map(e =>
+      es(e).state === RfCollectorState.Free.U))
+    val freeAny = freeVec.asUInt.orR
+    val freeIdx = PriorityEncoder(freeVec).pad(colEntryBits)
+    val dupEntry = (0 until ColEntries).map(e =>
+      es(e).state =/= RfCollectorState.Free.U &&
+        es(e).warp === prefCand && es(e).pc === pc(prefCand)).reduce(_ || _)
+    val prefWant = colActive && state === sExec && !colPfPending.get &&
+      prefAny && freeAny && !dupEntry
+    val normalWant = state === sIdle && anyReady &&
+      (!colActive || (!colPfPending.get && !readyMatch && !collectMatch))
+
+    val ireqPrefetch = colActive && state === sExec && prefWant
+    io.ireq.valid := Mux(ireqPrefetch, true.B, normalWant)
+    io.ireq.bits.pc := Mux(ireqPrefetch, pc(prefCand), pc(chosen))
+    io.ireq.bits.paddr := Cat(0.U((c.addrBits - 32).W), io.ireq.bits.pc)
+
+    val consume = colActive && state === sIdle && anyReady && readyMatch
+    val normalFire = normalWant && io.ireq.fire
+    sched.io.fire := colIssueEvent
+
+    when(consume) {
+      val consumeInst = WireDefault(0.U(64.W))
+      for (e <- 0 until ColEntries) {
+        when(readyIdx === e.U) {
+          consumeInst := es(e).inst
+          es(e).state := RfCollectorState.Exec.U
+        }
+      }
+      instReg := consumeInst
+      curWarp := chosen
+      colExecActive.get := true.B
+      colExecIdx.get := readyIdx
+      state := sExec
+      colIssueEvent := true.B
+      rfIssuedCnt := rfIssuedCnt + 1.U
+    }
+
+    when(io.ireq.fire) {
+      when(ireqPrefetch) {
+        colPfPending.get := true.B
+        colPfWarp.get := prefCand
+        colPfPc.get := pc(prefCand)
+        colPfEntry.get := freeIdx
+        for (e <- 0 until ColEntries) {
+          when(freeIdx === e.U) {
+            es(e).state := RfCollectorState.Fetch.U
+            es(e).warp := prefCand
+            es(e).pc := pc(prefCand)
+            es(e).inst := 0.U
+            es(e).needed := 0.U
+            es(e).pending := 0.U
+          }
+        }
+      }.otherwise {
+        when(normalFire) {
+          curWarp := chosen
+          state := sFetch
+          colIssueEvent := true.B
+          rfBypassCnt := rfBypassCnt + 1.U
+        }
+      }
+    }
+
+    when(colActive && state === sIdle && anyReady && !readyMatch &&
+      (colPfPending.get || collectMatch)) {
+      rfStallCnt := rfStallCnt + 1.U
+    }
+
+    // ---------- response handshake and counter updates ----------
+    io.iresp.ready := colPfPending.get || state === sFetch
+    when(!colPfPending.get && state === sFetch && io.iresp.valid) {
+      instReg := io.iresp.bits.inst
+      state := sExec
+    }
+
+    val rfEvent = pfRespFire || svcAny
+    when(rfEvent) {
+      rfReadsCnt := rfReadsCnt + Mux(pfRespFire, respReads, 0.U(32.W)) +
+        Mux(svcAny, svcReads, 0.U(32.W))
+      rfUniformCnt := rfUniformCnt + Mux(pfRespFire, respUniform, 0.U(32.W)) +
+        Mux(svcAny, svcUniform, 0.U(32.W))
+      val respLost32 = Mux(pfRespFire, respLost.pad(32), 0.U(32.W))
+      val svcLost32 = Mux(svcAny, svcLost.pad(32), 0.U(32.W))
+      rfConflictCnt := rfConflictCnt + respLost32 + svcLost32
+      rfConflictCyclesCnt := rfConflictCyclesCnt +
+        Mux(pfRespFire && respSched.io.conflict, 1.U, 0.U) +
+        Mux(svcAny && colSched.io.conflict, 1.U, 0.U)
+      rfCollectCyclesCnt := rfCollectCyclesCnt +
+        Mux(pfRespFire, 1.U, 0.U) + Mux(svcAny, 1.U, 0.U)
+    }
+    when(pfRespFire) { rfEnteredCnt := rfEnteredCnt + 1.U }
+  } else {
+    // Legacy default fetch path: unchanged hardware and cycle behavior.
+    if (c.useMmu) {
+      val ifReq = io.ifMmuReq.get
+      val ifResp = io.ifMmuResp.get
+      ifReq.valid := state === sIdle && anyReady && ifTranslate
+      ifReq.bits.vaddr := Cat(0.U(32.W), pc(chosen))
+      ifReq.bits.write := false.B
+      ifReq.bits.exec := true.B
+      ifReq.bits.user := io.mmuUser.get
+      ifResp.ready := state === sIFXlate
+
+      // The scheduler advances only when the instruction fetch is committed to
+      // the L1I, so the round-robin pointer and the per-warp issue counters name
+      // the same warp even when an MMU translation sits in between.
+      sched.io.fire := io.ireq.fire
+
+      when(state === sIdle && anyReady) {
+        when(ifTranslate) {
+          when(ifReq.ready) {
+            curWarp := chosen
+            ifVpc.get := pc(chosen)
+            ifPaddrValid.get := false.B
+            state := sIFXlate
+          }
+        }.elsewhen(io.ireq.ready) {
+          // Runtime bypass (MMU_ENABLE=0): identical to the useMmu=false path.
+          curWarp := chosen
+          state := sFetch
+        }
+      }
+
+      when(state === sIFXlate && ifResp.valid) {
+        when(ifResp.bits.fault) {
+          // First fault wins: abort the kernel exactly like a data fault, but
+          // record the fetch access type (exec=1) and ISA code 3.
+          when(!faultReg) {
+            faultReg := true.B
+            faultCodeReg := 3.U
+            faultPcReg := ifVpc.get
+            faultLaneReg := 0.U
+            faultWarpReg := curWarp.pad(4)
+            faultAddrReg := Cat(0.U(32.W), ifVpc.get)
+            faultAccessReg := 3.U // fetch
+            mmuFaultValid := true.B
+            mmuFaultCode := ifResp.bits.faultCode
+            mmuFaultAddr := Cat(0.U(32.W), ifVpc.get)
+            mmuFaultWrite := false.B
+            mmuFaultExec := true.B
+          }
+          for (wb <- 0 until W) {
+            exited(wb) := exited(wb) | active(wb)
+            active(wb) := 0.U
+            maskDepth(wb) := 0.U
+            memBlocked(wb) := false.B
+          }
+          // Abort the background LSU too: no further lane translation or memory
+          // request may issue after the kernel fault, or a store could commit
+          // after STATUS.FAULT (G4.4 audit).
+          for (s <- 0 until NS) { mValid(s) := false.B; mBusy(s) := false.B }
+          fenceActive := false.B
+          ifPaddrValid.get := false.B
+          state := sIdle
+        }.otherwise {
+          ifPaddr.get := ifResp.bits.paddr
+          ifPaddrValid.get := true.B
+          state := sFetch
+        }
+      }
+
+      // While translating, the L1I request waits in sFetch until `ifPaddr` is
+      // valid; with translation off it is the original sIdle identity request.
+      // The bypass path also drains a fetch that was already translated when the
+      // host clears MMU_ENABLE, so the core cannot strand in sFetch.
+      val bypassFetch = (state === sIdle && anyReady) ||
+        (state === sFetch && ifPaddrValid.get)
+      io.ireq.valid := Mux(ifTranslate, state === sFetch && ifPaddrValid.get,
+        bypassFetch)
+      io.ireq.bits.pc := Mux(ifTranslate, ifVpc.get,
+        Mux(state === sFetch, ifVpc.get, pc(chosen)))
+      io.ireq.bits.paddr := Mux(ifTranslate, ifPaddr.get,
+        Mux(state === sFetch, ifPaddr.get,
+          Cat(0.U((c.addrBits - 32).W), pc(chosen))))
+      when(state === sFetch && io.ireq.fire) {
+        ifPaddrValid.get := false.B
+      }
+    } else {
+      sched.io.fire := io.ireq.fire
+      io.ireq.valid := anyReady
+      io.ireq.bits.pc := pc(chosen)
+      io.ireq.bits.paddr := Cat(0.U((c.addrBits - 32).W), pc(chosen))
+      when(state === sIdle && anyReady && io.ireq.ready) {
         curWarp := chosen
         state := sFetch
       }
     }
 
-    when(state === sIFXlate && ifResp.valid) {
-      when(ifResp.bits.fault) {
-        // First fault wins: abort the kernel exactly like a data fault, but
-        // record the fetch access type (exec=1) and ISA code 3.
-        when(!faultReg) {
-          faultReg := true.B
-          faultCodeReg := 3.U
-          faultPcReg := ifVpc.get
-          faultLaneReg := 0.U
-          faultWarpReg := curWarp.pad(4)
-          faultAddrReg := Cat(0.U(32.W), ifVpc.get)
-          faultAccessReg := 3.U // fetch
-          mmuFaultValid := true.B
-          mmuFaultCode := ifResp.bits.faultCode
-          mmuFaultAddr := Cat(0.U(32.W), ifVpc.get)
-          mmuFaultWrite := false.B
-          mmuFaultExec := true.B
-        }
-        for (wb <- 0 until W) {
-          exited(wb) := exited(wb) | active(wb)
-          active(wb) := 0.U
-          maskDepth(wb) := 0.U
-          memBlocked(wb) := false.B
-        }
-        // Abort the background LSU too: no further lane translation or memory
-        // request may issue after the kernel fault, or a store could commit
-        // after STATUS.FAULT (G4.4 audit).
-        for (s <- 0 until NS) { mValid(s) := false.B; mBusy(s) := false.B }
-        fenceActive := false.B
-        ifPaddrValid.get := false.B
-        state := sIdle
-      }.otherwise {
-        ifPaddr.get := ifResp.bits.paddr
-        ifPaddrValid.get := true.B
-        state := sFetch
-      }
-    }
-
-    // While translating, the L1I request waits in sFetch until `ifPaddr` is
-    // valid; with translation off it is the original sIdle identity request.
-    // The bypass path also drains a fetch that was already translated when the
-    // host clears MMU_ENABLE, so the core cannot strand in sFetch.
-    val bypassFetch = (state === sIdle && anyReady) ||
-      (state === sFetch && ifPaddrValid.get)
-    io.ireq.valid := Mux(ifTranslate, state === sFetch && ifPaddrValid.get,
-      bypassFetch)
-    io.ireq.bits.pc := Mux(ifTranslate, ifVpc.get,
-      Mux(state === sFetch, ifVpc.get, pc(chosen)))
-    io.ireq.bits.paddr := Mux(ifTranslate, ifPaddr.get,
-      Mux(state === sFetch, ifPaddr.get,
-        Cat(0.U((c.addrBits - 32).W), pc(chosen))))
-    when(state === sFetch && io.ireq.fire) {
-      ifPaddrValid.get := false.B
-    }
-  } else {
-    sched.io.fire := io.ireq.fire
-    io.ireq.valid := anyReady
-    io.ireq.bits.pc := pc(chosen)
-    io.ireq.bits.paddr := Cat(0.U((c.addrBits - 32).W), pc(chosen))
-    when(state === sIdle && anyReady && io.ireq.ready) {
-      curWarp := chosen
-      state := sFetch
+    io.iresp.ready := state === sFetch
+    when(state === sFetch && io.iresp.valid) {
+      instReg := io.iresp.bits.inst
+      state := sExec
     }
   }
 
-  io.iresp.ready := state === sFetch
-  when(state === sFetch && io.iresp.valid) {
-    instReg := io.iresp.bits.inst
-    state := sExec
-  }
+  val issueEvent = if (ColOn) colIssueEvent else io.ireq.fire
 
   // Decode -------------------------------------------------------------------
   val d = Wire(new DecodedInst)
@@ -730,6 +1220,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
   def srcVal(addr: UInt, uni: Bool, lane: Int): UInt =
     Mux(uni, uregs(w)(addr(3, 0)), Mux(addr === 0.U, 0.U(32.W), regs(w)(lane.U)(addr)))
 
+  def colRole(r: Int, lane: Int): UInt =
+    if (ColOn) colRoleVal.get(r)(lane) else 0.U(32.W)
+
   val aVal = Wire(Vec(L, UInt(32.W)))
   val bVal = Wire(Vec(L, UInt(32.W)))
   val cVal = Wire(Vec(L, UInt(32.W)))
@@ -737,13 +1230,17 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val bPairVal = Wire(Vec(L, UInt(64.W)))
   val cPairVal = Wire(Vec(L, UInt(64.W)))
   for (l <- 0 until L) {
-    aVal(l) := srcVal(d.ra, d.raUni, l)
-    bVal(l) := Mux(d.immForm, imm32, srcVal(d.rb, d.rbUni, l))
-    cVal(l) := srcVal(d.rc, false.B, l)
-    aPairVal(l) := Cat(srcVal((d.ra +& 1.U)(4, 0), d.raUni, l), aVal(l))
-    bPairVal(l) := Cat(srcVal((d.rb +& 1.U)(4, 0), d.rbUni, l),
-      srcVal(d.rb, d.rbUni, l))
-    cPairVal(l) := Cat(srcVal((d.rc +& 1.U)(4, 0), false.B, l), cVal(l))
+    aVal(l) := Mux(execColActive, colRole(0, l), srcVal(d.ra, d.raUni, l))
+    bVal(l) := Mux(d.immForm, imm32, Mux(execColActive, colRole(2, l),
+      srcVal(d.rb, d.rbUni, l)))
+    cVal(l) := Mux(execColActive, colRole(4, l), srcVal(d.rc, false.B, l))
+    aPairVal(l) := Cat(Mux(execColActive, colRole(1, l),
+      srcVal((d.ra +& 1.U)(4, 0), d.raUni, l)), aVal(l))
+    bPairVal(l) := Cat(Mux(execColActive, colRole(3, l),
+      srcVal((d.rb +& 1.U)(4, 0), d.rbUni, l)),
+      Mux(execColActive, colRole(2, l), srcVal(d.rb, d.rbUni, l)))
+    cPairVal(l) := Cat(Mux(execColActive, colRole(5, l),
+      srcVal((d.rc +& 1.U)(4, 0), false.B, l)), cVal(l))
   }
 
   // Execution units ----------------------------------------------------------
@@ -2020,7 +2517,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
             val remain = activeMask & ~execMask
             for (l <- 0 until L) {
               when(execMask(l)) {
-                exitCodes(w)(l) := srcVal(d.rd, false.B, l)
+                exitCodes(w)(l) := Mux(execColActive, colRole(8, l),
+                  srcVal(d.rd, false.B, l))
               }
             }
             exited(w) := exited(w) | execMask
@@ -2335,8 +2833,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
             val addrNow = Wire(Vec(L, UInt(c.addrBits.W)))
             for (l <- 0 until L) { badAlign(l) := false.B }
             for (l <- 0 until L) {
-              val lo = srcVal(d.ra, d.raUni, l)
-              val hi = srcVal(d.ra + 1.U, d.raUni, l)
+              val lo = Mux(execColActive, colRole(0, l),
+                srcVal(d.ra, d.raUni, l))
+              val hi = Mux(execColActive, colRole(1, l),
+                srcVal(d.ra + 1.U, d.raUni, l))
               val addr64 = Cat(hi, lo) + off64
               val addr = Mux(isConst, launchReg.constAddr + imm32,
                 Mux(isShared, lo + off32, addr64(c.addrBits - 1, 0)))
@@ -2354,18 +2854,22 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 // The index is truncated to five bits for narrow accesses,
                 // where words 1..3 are don't-care; wide accesses are window
                 // checked so the truncation never loses a real register.
-                mStoreW(allocSlot)(l)(k) := srcVal((d.rb +& k.U)(4, 0), uni, l)
+                val colBRole = if (k == 0) 2 else if (k == 1) 3 else if (k == 2) 6 else 7
+                mStoreW(allocSlot)(l)(k) := Mux(execColActive,
+                  colRole(colBRole, l), srcVal((d.rb +& k.U)(4, 0), uni, l))
               }
               // Narrow stores read their data combinationally from the
               // register file: `mStoreW` is a register, so reading it back
               // in the same decode would latch the previous instruction's
               // word.  Wide stores use the captured quad/pair above.
-              mStore(allocSlot)(l) := srcVal(d.rb, d.rbUni, l)
+              mStore(allocSlot)(l) := Mux(execColActive, colRole(2, l),
+                srcVal(d.rb, d.rbUni, l))
               // 64-bit CAS compares an aligned pair; the low word is all a
               // 32-bit CAS consumes.
-              mCmp(allocSlot)(l) := Cat(
-                srcVal((d.rc +& 1.U)(4, 0), false.B, l),
-                srcVal(d.rc, false.B, l))
+              mCmp(allocSlot)(l) := Mux(execColActive,
+                Cat(colRole(5, l), colRole(4, l)),
+                Cat(srcVal((d.rc +& 1.U)(4, 0), false.B, l),
+                  srcVal(d.rc, false.B, l)))
               mExec(allocSlot)(l) := execMask(l)
               mServed(allocSlot)(l) := false.B
               mLd(allocSlot)(l) := 0.U
@@ -2607,9 +3111,16 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
     when(wrEn && !faultThis && d.cls =/= ISA.CLS_MEM.U) {
       when(wrPair) {
-        pairHiAddr := pairHiAddrNext
-        for (l <- 0 until L) { pairHiData(l) := wrDataHi(l) }
-        state := sAluHi
+        if (c.rfBanks > 1) {
+          // Banked RF: even/odd pair words are different banks, so both
+          // commit through their bank write ports in this cycle.
+          pc(w) := nextPc
+          state := sIdle
+        } else {
+          pairHiAddr := pairHiAddrNext
+          for (l <- 0 until L) { pairHiData(l) := wrDataHi(l) }
+          state := sAluHi
+        }
       }.otherwise {
         pc(w) := nextPc
         state := sIdle
@@ -2632,9 +3143,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // captures the high word for the existing sAluHi writeback cycle.
   when(state === sAluIter) {
     when(!alu64Busy) {
-      pairHiAddr := pairHiAddrNext
-      for (l <- 0 until L) { pairHiData(l) := alu64Y(l)(63, 32) }
-      state := sAluHi
+      if (c.rfBanks > 1) {
+        pc(w) := nextPc
+        state := sIdle
+      } else {
+        pairHiAddr := pairHiAddrNext
+        for (l <- 0 until L) { pairHiData(l) := alu64Y(l)(63, 32) }
+        state := sAluHi
+      }
     }
   }
 
@@ -2665,6 +3181,24 @@ class SIMTCore(c: AuroraConfig) extends Module {
           when(wbAddr =/= 0.U) { regs(w)(l.U)(wbAddr) := wbData(l) }
         }
       }
+    }
+  }
+  if (c.rfBanks > 1) {
+    // Opt-in banked second write port: commit the odd-bank high word in the
+    // same cycle as the low word (both the sExec 64-bit result and the
+    // sAluIter wide-arithmetic result), eliminating the legacy sAluHi cycle.
+    val bankedPairWb = (state === sExec && wrEn && wrPair && !faultThis) ||
+      (state === sAluIter && !alu64Busy && !faultThis)
+    when(bankedPairWb) {
+      for (l <- 0 until L) {
+        when(execMask(l)) {
+          when(pairHiAddrNext =/= 0.U) {
+            regs(w)(l.U)(pairHiAddrNext) :=
+              Mux(state === sAluIter, alu64Y(l)(63, 32), wrDataHi(l))
+          }
+        }
+      }
+      rfBankedWritesCnt := rfBankedWritesCnt + 1.U
     }
   }
 
@@ -3423,6 +3957,22 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
   }
 
+  // G3.2/G3.1b RF evidence clear: host RF_CTL bit1 or the global PERF_CTL.
+  when(io.perfClear || io.rfClear) {
+    rfReadsCnt := 0.U
+    rfUniformCnt := 0.U
+    rfConflictCnt := 0.U
+    rfConflictCyclesCnt := 0.U
+    rfCollectCyclesCnt := 0.U
+    rfEnteredCnt := 0.U
+    rfIssuedCnt := 0.U
+    rfBypassCnt := 0.U
+    rfStallCnt := 0.U
+    rfDiscardCnt := 0.U
+    rfBankedWritesCnt := 0.U
+    rfLastInfoReg := 0.U
+  }
+
   // Performance counters -----------------------------------------------------
   //
   // All counters are exact cycle counts taken from the same pipeline state that
@@ -3466,7 +4016,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // A parked memory decode is not an executed instruction; it is re-fetched
   // when the LSU frees, so counting it would double-count the instruction mix.
   val perfExec = perfOn && execValid
-  val perfIssueFire = io.ireq.fire
+  val perfIssueFire = issueEvent
   val activeWarps = PopCount(VecInit((0 until W).map(wb => active(wb) =/= 0.U)))
 
   when(io.perfClear) {
@@ -3586,6 +4136,18 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.perf.smemBankAccesses := perfSmemBankAccesses
   io.perf.smemBankCycles := perfSmemBankCycles
   io.perf.smemWarpAccesses := perfSmemWarpAccesses
+  io.perf.rfReads := rfReadsCnt
+  io.perf.rfUniformReads := rfUniformCnt
+  io.perf.rfBankConflicts := rfConflictCnt
+  io.perf.rfConflictCycles := rfConflictCyclesCnt
+  io.perf.rfCollectCycles := rfCollectCyclesCnt
+  io.perf.rfCollectorEntered := rfEnteredCnt
+  io.perf.rfCollectorIssued := rfIssuedCnt
+  io.perf.rfCollectorBypass := rfBypassCnt
+  io.perf.rfCollectorStalls := rfStallCnt
+  io.perf.rfCollectorDiscards := rfDiscardCnt
+  io.perf.rfBankedWrites := rfBankedWritesCnt
+  io.perf.rfLastInfo := rfLastInfoReg
   io.perf.warpIssued := perfWarpIssued
   io.perf.pcTag := perfPcTag(io.perfPcIndex)
   io.perf.pcCount := perfPcCount(io.perfPcIndex).pad(32)

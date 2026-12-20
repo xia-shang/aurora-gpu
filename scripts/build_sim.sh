@@ -116,6 +116,18 @@ case "${AURORA_MMA_SIM:-0}" in
   1|true|TRUE|yes|YES) MMA_SIM=1 ;;
   *) MMA_SIM=0 ;;
 esac
+# G3.2/G3.1b opt-in banked RF / operand collector profile
+# (AURORA_RF_BANKS=2|4|8 and/or AURORA_OP_COLLECTOR_ENTRIES=1|2|4). It builds
+# into its own rtl/blocks/obj directories so the default 1-bank/0-entry model
+# and every checked-in cycle contract are untouched.
+RF_BANKS="${AURORA_RF_BANKS:-1}"
+RF_ENTRIES="${AURORA_OP_COLLECTOR_ENTRIES:-0}"
+RF_PROFILE=0
+if [[ "$RF_BANKS" != "1" || "$RF_ENTRIES" != "0" ]]; then RF_PROFILE=1; fi
+if [[ "$RF_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 ) ]]; then
+  echo "build_sim.sh: the RF bank/collector profile is a separate opt-in build; do not combine AURORA_RF_BANKS/AURORA_OP_COLLECTOR_ENTRIES with WIDE/MMA/SHARED_*/ROP_WIDE" >&2
+  exit 2
+fi
 if [[ "$WIDE_SIM" == 1 && "$MMA_SIM" == 1 ]]; then
   echo "build_sim.sh: AURORA_WIDE_SIM and AURORA_MMA_SIM are separate opt-in builds; set only one" >&2
   exit 2
@@ -194,6 +206,14 @@ elif [[ "$MMA_SIM" == 1 ]]; then
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-2000}"
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
   BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks}"
+elif [[ "$RF_PROFILE" == 1 ]]; then
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-rf}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_rf}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-rf}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim_rf}"
+  JOBS="${JOBS:-2}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
 else
   RTL_DIR="${AURORA_RTL_DIR:-build/rtl}"
   OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir}"
@@ -264,7 +284,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T rop_wide=$ROP_WIDE mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM shared_mmu=$SHARED_MMU shared_l1t=$SHARED_L1T rop_wide=$ROP_WIDE mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2

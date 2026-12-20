@@ -1002,6 +1002,22 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_SECTOR_L2_UPGRADES": "SECTOR_L2_UPGRADES",
             "REG_SECTOR_L2_MASK_MERGES": "SECTOR_L2_MASK_MERGES",
             "REG_SECTOR_END": "SECTOR_END",
+            "REG_RF_BASE": "RF_BASE",
+            "REG_RF_CFG": "RF_CFG",
+            "REG_RF_CTL": "RF_CTL",
+            "REG_RF_READS": "RF_READS",
+            "REG_RF_UNIFORM_READS": "RF_UNIFORM_READS",
+            "REG_RF_BANK_CONFLICTS": "RF_BANK_CONFLICTS",
+            "REG_RF_CONFLICT_CYCLES": "RF_CONFLICT_CYCLES",
+            "REG_RF_COLLECT_CYCLES": "RF_COLLECT_CYCLES",
+            "REG_RF_COLLECTOR_ENTERED": "RF_COLLECTOR_ENTERED",
+            "REG_RF_COLLECTOR_ISSUED": "RF_COLLECTOR_ISSUED",
+            "REG_RF_COLLECTOR_BYPASS": "RF_COLLECTOR_BYPASS",
+            "REG_RF_COLLECTOR_STALLS": "RF_COLLECTOR_STALLS",
+            "REG_RF_COLLECTOR_DISCARDS": "RF_COLLECTOR_DISCARDS",
+            "REG_RF_BANKED_WRITES": "RF_BANKED_WRITES",
+            "REG_RF_LAST_INFO": "RF_LAST_INFO",
+            "REG_RF_END": "RF_END",
             "REG_L2_PIPE_CFG": "L2_PIPE_CFG",
             "REG_L2_PIPE_MAX_OUT": "L2_PIPE_MAX_OUT",
             "REG_L2_PIPE_BUSY_CYCLES": "L2_PIPE_BUSY_CYCLES",
@@ -1283,6 +1299,29 @@ class TestHostMmioWindows(unittest.TestCase):
                 int(match.group(1), 16), self.regs[host_name],
                 f"{sim_name} does not match HostRegs.{host_name}",
             )
+
+
+    def test_rf_window_disjoint(self):
+        rf = set(self.window("RF_BASE", "RF_END"))
+        self.assertEqual(len(rf), 0x38)  # 14 32-bit registers
+        self.assertEqual(self.regs["RF_BASE"], 0x20A0)
+        self.assertEqual(self.regs["RF_CFG"], 0x20A0)
+        self.assertEqual(self.regs["RF_CTL"], 0x20A4)
+        self.assertEqual(self.regs["RF_LAST_INFO"], 0x20D4)
+        self.assertEqual(self.regs["RF_END"], 0x20D8)
+        self.assertTrue(all(0x20a0 <= a < 0x2100 for a in rf))
+        sector = set(self.window("SECTOR_BASE", "SECTOR_END"))
+        copy_win = set(self.window("COPY_BASE", "COPY_END"))
+        gfx_vm = set(self.window("GFX_VM_BASE", "GFX_VM_END"))
+        self.assertFalse(rf & sector, "RF window overlaps SECTOR")
+        self.assertFalse(rf & copy_win, "RF window overlaps COPY/FILL")
+        self.assertFalse(rf & gfx_vm, "RF window overlaps GFX_VM")
+        for name, addr in self.regs.items():
+            if name.startswith("RF_") or name in ("RF_BASE", "RF_END"):
+                continue
+            self.assertNotIn(addr, rf, f"{name} overlaps the RF window")
+        # RF_CFG fields are documented: banks [3:0], entries [7:4], enable bit8.
+        self.assertEqual(self.regs["RF_BASE"], 0x20A0)
 
 
 if __name__ == "__main__":

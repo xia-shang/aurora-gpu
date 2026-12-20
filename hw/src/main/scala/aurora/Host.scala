@@ -625,6 +625,7 @@ object HostRegs {
   val SECTOR_END = 0x1d80
 
 
+
   // G4.4 bounded two-stage translation window (0x1d80..0x1def), in the free
   // gap between SECTOR_END and the COPY/FILL window at 0x1e00. It exposes
   // the graphics-path two-stage unit's capability, control, sticky fault
@@ -686,6 +687,31 @@ object HostRegs {
   val ROP_WIDE_COLLISIONS = 0x1ef8 // RO pairs whose lanes hit the same pixel
   val ROP_WIDE_COLOR_SKIPS = 0x1efc // RO colour RMWs skipped by a zero mask
   val ROP_WIDE_END = 0x1f00
+  // G3.2/G3.1b opt-in banked vector RF / operand-collector evidence and
+  // control window (0x20a0..0x20d4), in the free tail between the sector-fill
+  // window and the COPY/FILL window. `RF_CFG` reports configured banks /
+  // collector entries and the runtime enable, `RF_CTL.bit0` is the runtime
+  // collector enable (reset 1 when collector entries are configured, 0 on the
+  // default build) and bit1 is W1P clear evidence. Counters are zero on the
+  // default unbanked configuration. See docs/perf.md §3.20.
+  val RF_BASE = 0x20a0
+  val RF_CFG = 0x20a0              // RO [3:0] banks, [7:4] collector entries,
+                                   //    bit8 collector enabled
+  val RF_CTL = 0x20a4              // RW bit0 collector enable, bit1 W1P clear
+  val RF_READS = 0x20a8            // RO vector bank role reads collected
+  val RF_UNIFORM_READS = 0x20ac    // RO uniform-file/R0 role reads collected
+  val RF_BANK_CONFLICTS = 0x20b0   // RO extra same-bank role reads awaiting replay
+  val RF_CONFLICT_CYCLES = 0x20b4  // RO collector cycles with a bank conflict
+  val RF_COLLECT_CYCLES = 0x20b8   // RO total collector read-schedule cycles
+  val RF_COLLECTOR_ENTERED = 0x20bc // RO instructions captured into collector
+  val RF_COLLECTOR_ISSUED = 0x20c0 // RO instructions issued from collector
+  val RF_COLLECTOR_BYPASS = 0x20c4 // RO instructions fetched on legacy path
+  val RF_COLLECTOR_STALLS = 0x20c8 // RO ready-warp cycles waiting for collector
+  val RF_COLLECTOR_DISCARDS = 0x20cc // RO stale collector entries discarded
+  val RF_BANKED_WRITES = 0x20d0    // RO 64-bit pairs committed in one cycle
+  val RF_LAST_INFO = 0x20d4        // RO [8:0] last needed mask, [12:9] cycles,
+                                   //    [20:13] conflicts, [24:21] warp, bit25 valid
+  val RF_END = 0x20d8
 
   // A5b/A5c bounded COPY/FILL engine evidence window (0x1e00..0x1e73), in the
   // free tail after the extended L2 slice/QoS windows and before the
