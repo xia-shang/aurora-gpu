@@ -136,6 +136,19 @@ static constexpr uint16_t REG_ROP_RESOLVE_DEPTH_BASE = 0x04a4;
 static constexpr uint16_t REG_ROP_RESOLVE_STENCIL_BASE = 0x04a8;
 static constexpr uint16_t REG_ROP_ALPHA_TO_COVERAGE = 0x04ac;
 static constexpr uint16_t REG_ROP_ALPHA_TO_ONE = 0x04b0;
+// G6.5j opt-in wide ROP profile evidence window (Host.scala 0x1ed8..0x1efc).
+static constexpr uint16_t REG_ROP_WIDE_BASE = 0x1ed8;
+static constexpr uint16_t REG_ROP_WIDE_CFG = 0x1ed8;
+static constexpr uint16_t REG_ROP_WIDE_CTL = 0x1edc;
+static constexpr uint16_t REG_ROP_WIDE_JOBS = 0x1ee0;
+static constexpr uint16_t REG_ROP_WIDE_FAST_JOBS = 0x1ee4;
+static constexpr uint16_t REG_ROP_WIDE_PAIRS = 0x1ee8;
+static constexpr uint16_t REG_ROP_WIDE_FAST_FRAGS = 0x1eec;
+static constexpr uint16_t REG_ROP_WIDE_FALLBACK_FRAGS = 0x1ef0;
+static constexpr uint16_t REG_ROP_WIDE_HAZARD_PAIRS = 0x1ef4;
+static constexpr uint16_t REG_ROP_WIDE_COLLISIONS = 0x1ef8;
+static constexpr uint16_t REG_ROP_WIDE_COLOR_SKIPS = 0x1efc;
+static constexpr uint16_t REG_ROP_WIDE_END = 0x1f00;
 static constexpr uint16_t REG_ROP_EARLY_Z = 0x14e0;
 static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x14e4;
 static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
@@ -4532,7 +4545,9 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       //          <depthEnable> <depthWrite> <depthFunc> <blendMode> <writeMask>
       //          [colorFormat depthFormat stencilEnable stencilFunc stencilRef
       //           stencilReadMask stencilWriteMask sfail zfail zpass stencilBase
-      //           clearMask clearColor0 clearColor1 clearDepth clearStencil]
+      //           clearMask clearColor0 clearColor1 clearDepth clearStencil
+      //           ... optional ROP v2/MSAA/resolve tokens 38..63 ...
+      //           wideMode (token 64, G6.5j ROP_WIDE_CTL, default 0)]
       // The fragment count is read from the rasterizer's count word, exactly
       // like LF, so the host does not have to duplicate it.  The optional
       // fields are the G6.4 ROP v2 configuration; absent values keep the
@@ -4616,6 +4631,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       // G6.5h optional tokens 62/63: alpha-to-coverage / alpha-to-one flags.
       host_write(REG_ROP_ALPHA_TO_COVERAGE, (uint32_t)num(62, 0) & 1u);
       host_write(REG_ROP_ALPHA_TO_ONE, (uint32_t)num(63, 0) & 1u);
+      // G6.5j optional token 64: wide profile mode (0 serial default).
+      host_write(REG_ROP_WIDE_CTL, (uint32_t)num(64, 0) & 3u);
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {

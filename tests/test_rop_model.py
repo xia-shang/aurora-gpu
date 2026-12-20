@@ -388,6 +388,9 @@ class RopConfig:
     # G6.5h alpha-to-coverage / alpha-to-one (4x/8x MSAA fragment jobs only).
     alpha_to_coverage: bool = False
     alpha_to_one: bool = False
+    # G6.5j wide profile selector: 0 serial default, 1 dual-lane wide profile;
+    # reserved 2/3 fault 3. Semantics are pixel-identical to the serial path.
+    wide_mode: int = 0
 
 
 @dataclass
@@ -408,6 +411,14 @@ class RopResult:
     hz_l2_tiles: int = 0
     hz_l2_tiles_rejected: int = 0
     hz_levels: int = 0
+    wide_jobs: int = 0
+    wide_fast_jobs: int = 0
+    wide_pairs: int = 0
+    wide_fast_frags: int = 0
+    wide_fallback_frags: int = 0
+    wide_hazard_pairs: int = 0
+    wide_collisions: int = 0
+    wide_color_skips: int = 0
 
 
 def valid_config(cfg: RopConfig) -> bool:
@@ -461,6 +472,11 @@ def valid_config(cfg: RopConfig) -> bool:
 def unsupported_config(cfg: RopConfig) -> bool:
     """Stencil storage requires D24S8 or D32; D24 has no stencil byte."""
     if cfg.depth_format not in (DEPTH_D24, DEPTH_D24S8, DEPTH_D32):
+        return True
+    # G6.5j wide profile selector: modes 2/3 are reserved; the model treats
+    # mode 1 as a semantics-preserving profile (the RTL additionally faults 3
+    # on builds compiled without AuroraConfig.ropWide).
+    if getattr(cfg, "wide_mode", 0) not in (0, 1):
         return True
     if cfg.early_z and cfg.clear_mask:
         return True

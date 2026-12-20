@@ -2183,6 +2183,25 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.5j: opt-in wide ROP profile standalone bench (builds AURORA_ROP_WIDE=1
+  # ROP.sv into hw/build/rop-wide, leaving the default bench untouched).
+  add_test(NAME rop_wide_bench_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/rop/run_wide.py")
+  set_tests_properties(rop_wide_bench_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
+  # G6.5j: host-window raw RTL differential over the ROP_WIDE_* evidence
+  # window; skips (77) when the opt-in AURORA_ROP_WIDE=1 simulator is absent.
+  add_test(NAME rop_wide_raw_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/graphics/run_rop_wide.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_rop_wide/aurora_sim")
+  set_tests_properties(rop_wide_raw_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.8: ROP v2 formats/blend/stencil/fast-clear/write-mask differential.
   add_test(NAME rop_v2_rtl
     COMMAND Python3::Interpreter

@@ -295,6 +295,15 @@ class ROPIO(c: AuroraConfig) extends Bundle {
   /** G6.9b occlusion query: count added by the last normal ROP job (0 when no
     * query address was armed or on an early-Z/clear job). */
   val queryLast = Output(UInt(32.W))
+  /** G6.5j opt-in wide profile per-job evidence counters. */
+  val wideJobs = Output(UInt(32.W))
+  val wideFastJobs = Output(UInt(32.W))
+  val widePairs = Output(UInt(32.W))
+  val wideFastFrags = Output(UInt(32.W))
+  val wideFallbackFrags = Output(UInt(32.W))
+  val wideHazardPairs = Output(UInt(32.W))
+  val wideCollisions = Output(UInt(32.W))
+  val wideColorSkips = Output(UInt(32.W))
   val mem = new AuroraMemPort(c)
 }
 

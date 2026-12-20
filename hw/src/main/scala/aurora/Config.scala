@@ -115,6 +115,14 @@ case class AuroraConfig(
       * invalidates all engines together. The default `false` keeps the
       * per-CU/per-CP MMU instances and every checked-in cycle contract. */
     sharedMmu: Boolean = false,
+    /** G6.5j: opt-in bounded wide ROP throughput profile (`AURORA_ROP_WIDE=1`).
+      * When false (the default) the ROP elaborates only the checked-in serial
+      * fragment path and every existing cycle contract is unchanged. When true
+      * the build can accept `ROP_WIDE_CTL` mode 1 and process independent 1x
+      * single-target fragment pairs through a deterministic dual-lane path
+      * with in-pair ordering for same-pixel/same-line collisions; other jobs
+      * stay on the exact serial path with mask-write skip evidence. */
+    ropWide: Boolean = false,
     /** G6.6q: opt-in shared read-only L1T texture cache (`AURORA_SHARED_L1T=1`).
       * When true, each CU's texture unit sends tagged line requests to one
       * top-level [[SharedTextureCache]] shared by all CU TMUs instead of a
