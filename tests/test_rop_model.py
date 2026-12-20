@@ -394,6 +394,9 @@ class RopConfig:
     # G6.5j continuation group selector for wide_mode=1: 0 two-lane pair path,
     # 1 four-lane quad path; 2/3 reserved (fault 3). Still pixel-identical.
     wide_group: int = 0
+    # G6.5j.3 wide early-Z selector under wide_mode=1: 0 serial fallback,
+    # 1 two-lane pair, 2 four-lane quad. Still pixel-identical.
+    wide3_mode: int = 0
 
 
 @dataclass
@@ -482,13 +485,16 @@ def unsupported_config(cfg: RopConfig) -> bool:
     """Stencil storage requires D24S8 or D32; D24 has no stencil byte."""
     if cfg.depth_format not in (DEPTH_D24, DEPTH_D24S8, DEPTH_D32):
         return True
-    # G6.5j wide profile selector: modes 2/3 are reserved; the model treats
-    # mode 1 as a semantics-preserving profile (the RTL additionally faults 3
-    # on builds compiled without AuroraConfig.ropWide).
+    # G6.5j wide profile selector: mode 1 is semantics-preserving, 2/3
+    # reserved. The G6.5j.3 early-Z selector modes 0..2 are semantics-
+    # preserving (0 serial fallback, 1 pair, 2 quad); mode 3 is reserved.
     if getattr(cfg, "wide_mode", 0) not in (0, 1):
         return True
     if (getattr(cfg, "wide_mode", 0) == 1 and
             getattr(cfg, "wide_group", 0) not in (0, 1)):
+        return True
+    if (getattr(cfg, "wide_mode", 0) == 1 and
+            getattr(cfg, "wide3_mode", 0) not in (0, 1, 2)):
         return True
     if cfg.early_z and cfg.clear_mask:
         return True

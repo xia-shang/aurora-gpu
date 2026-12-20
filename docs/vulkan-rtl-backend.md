@@ -1750,14 +1750,25 @@ four-lane quad path: four records are loaded, lanes 0..3 test/blend in strict
 order through shared attachment line buffers (each unique line read and
 written once per quad), same-pixel/same-line collisions and mixed hazard
 subsets are exact, and odd tails/out-of-range quads fall back to the same
-serial path. Group modes 2/3 fault 3 under wide mode 1. The focused standalone
+serial path. Group modes 2/3 fault 3 under wide mode 1. The G6.5j.3 continuation adds
+`ROP_WIDE3_CFG`/`ROP_WIDE3_CTL` and eight early-Z counters at
+`0x2660..0x2684` inside the assigned `0x2660..0x26bf` reservation: wide3 mode
+1/2 pairs 2 or 4 consecutive 1× non-Hi-Z early-Z records, reads each unique
+depth/optional-stencil line once per group, evaluates the invariant
+depth/stencil/bounds/bias test in one cycle and compacts surviving records in
+exact stream order with full 64-byte record bytes; out-of-range groups fall
+back to serial at the same index, Hi-Z/MSAA/clear/resolve/non-early-Z jobs use
+the exact serial path and report fallback evidence, and wide3 mode 3 faults 3
+under wide mode 1. The focused standalone
 bench is `tests/rop/run_wide.py` (CTest `rop_wide_bench_rtl`) covering serial,
-pair and quad jobs byte-for-byte plus exact pair/quad counters and measured
-cycle deltas; the host-window raw differential is
-`tests/graphics/run_rop_wide.py` (default-build mode-0/rejection verification
-and opt-in pair/quad window checks; its CTest row `rop_wide_raw_rtl` skips 77
-until the opt-in `build/obj_dir_rop_wide/aurora_sim` simulator is built).
-Default Vulkan/host behaviour and all existing ROP contracts are unchanged.
+pair, quad and wide early-Z jobs byte-for-byte plus a seeded-random early-Z
+differential and exact pair/quad/early-Z counters and measured cycle deltas;
+the host-window raw differential is
+`tests/graphics/run_rop_wide.py` (default-build mode-0/wide3-ignore/rejection
+verification and opt-in pair/quad/early-Z window checks; its CTest row
+`rop_wide_raw_rtl` skips 77 until the opt-in `build/obj_dir_rop_wide/aurora_sim`
+simulator is built). Default Vulkan/host behaviour and all existing ROP
+contracts are unchanged.
 
 ### 5.10 Copy, blit and resolve commands (Vulkan 1.3 copy_commands2)
 
