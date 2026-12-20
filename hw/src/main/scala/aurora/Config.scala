@@ -153,6 +153,18 @@ case class AuroraConfig(
       * no module is instantiated, the window reads zero and every existing
       * translation and cycle contract is bit-identical. */
     tlbInvalidation: Boolean = false,
+    /** G4.4.4a: opt-in bounded cross-engine coherent I/O invalidation and
+      * fence broadcast coordinator (`AURORA_COH_IO=1`). When true
+      * [[CohIoCoordinator]] and its host window (`COH_IO_*`,
+      * `0x25a0..0x25ff`) are elaborated and broadcast invalidate/flush
+      * commands with explicit coherence-domain epochs to the CP/CU/MCU/DMA
+      * participants with ordered acknowledgements, completion/fence and
+      * timeout/fault evidence. The default false elaborates no coordinator,
+      * no extra block ports, reads zero in the window and leaves every
+      * checked-in cycle and ABI contract bit-identical. `COH_IO_CTL.bit0`
+      * also resets clear in the opt-in build, so its runtime path stays
+      * traffic-free until software enables it. */
+    cohIo: Boolean = false,
     /** G6.5j: opt-in bounded wide ROP throughput profile (`AURORA_ROP_WIDE=1`).
       * When false (the default) the ROP elaborates only the checked-in serial
       * fragment path and every existing cycle contract is unchanged. When true

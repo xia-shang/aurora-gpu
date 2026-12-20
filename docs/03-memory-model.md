@@ -102,6 +102,18 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 > pass-through/cycle-identical; details and limits are in
 > `docs/mmu-integration.md` §10.
 
+> **G4.4.4a bounded coherent I/O invalidation and fence broadcast** adds
+> opt-in `CohIoCoordinator` (`AuroraConfig.cohIo`/`AURORA_COH_IO=1`) with host
+> window `COH_IO_*` (`0x25a0..0x25ff`): an explicit coherence-domain
+> command/epoch descriptor, four-entry FIFO, per-domain stale-epoch
+> suppression, fixed-order CP -> CU group -> MCU -> DMA broadcast with
+> ordered acknowledgements, optional L2 writeback flush before participant
+> invalidations for FLUSH/FENCE, fence sequence publication, timeout/retry and
+> precise fault/master/domain/attempt evidence, completion/fault IRQ mask/W1C
+> and per-master ack counters. The default build and opt-in reset state emit
+> no traffic and preserve every cycle and block ABI contract; details and
+> limits are in `docs/mmu-integration.md` §11.
+
 ## 1. Status
 | Area | Current RTL (this revision) | Target |
 |---|---|---|
@@ -116,7 +128,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 | Register file / operand read path | Default: 32 GPRs/lane × 2 warps with the legacy monolithic operand-read path (`rfBanks=1`, `operandCollectorEntries=0`, `scalarExport=false`); every checked-in cycle contract is unchanged. Opt-in G3.2/G3.1b (`rfBanks=2|4|8`, `operandCollectorEntries=0|1|2|4`; collector requires banks>1 and is rejected with `useMmu`) adds index-banked vector GPR reads (one role per bank per cycle), separate uniform/R0 role reads, a bounded collector that prefetches a ready non-executing warp during another warp's execute cycle and replays same-bank roles over later cycles, and banked even/odd write ports that commit 64-bit pair results in one cycle instead of `sAluHi`. Opt-in A3.2 branch slice (`scalarExport=true`/`AURORA_SCALAR_EXPORT=1`, rejected with `useMmu` or banked RF/collector) adds a bounded dedicated scalar/uniform ALU executing eight class-4 uniform ops once per warp and a 16-record ordered scalar export bus with exact `SCALAR_*` evidence at `0x2480..0x24dc`. Evidence in `0x20a0..0x20d4` (`RF_*`) and `register_file` perf JSON | 64+ GPRs/lane, 256 KiB/SM class banked RF, independent scalar/uniform scheduler and 64-register file, full timing/area characterization |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte, naturally aligned 8-byte and naturally 16-byte-aligned 128-bit lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and sub-word lanes |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all selectors, plus all-selector 64-bit global `ATOM`/`RED` and shared `ATOMS` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`; `.S64` signed MIN/MAX via the memory `S` bit, `.U64` unsigned; atomic little-endian word-pair RMW) in the standalone Verilator system; 16-bit/16-byte atomics and malformed 64-bit pairs/modifiers fault code 1, misalignment code 2; SoC/AXI is best-effort RMW (64-bit bridge path included); `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths and 16-byte atomics; cache operators; weak/TSO visibility and per-line coherence protocol |
-| Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
+| Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback. **G4.4.4a** adds the opt-in `CohIoCoordinator` (`AURORA_COH_IO=1`, `COH_IO_*` `0x25a0..0x25ff`) for explicit domain/epoch INVALIDATE/FLUSH/FENCE broadcasts with ordered CP/CU/MCU/DMA acks and L2 writeback before local invalidation; default builds read zero and add no traffic | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
 
 ## 2. Address spaces
 AISA addresses in register pairs are 64-bit containers. Aurora defines a
@@ -968,6 +980,58 @@ illegal scope/reserved-field faults against the reference model. Measured
 numbers are in [`06-verification.md`](06-verification.md) §9. The full 54
 variant emulator corpus remains in `tests/litmus/`; the RTL runner covers the
 subset the current CU can execute.
+
+### 3.4a Bounded coherent I/O invalidation and fence broadcast (G4.4.4a)
+
+The GPU's L1D/L1I/TMU caches are not continuously coherent; the L2 is the GPU
+point of coherence and the G4.3 host aperture only cleans/invalidates L2
+lines. **G4.4.4a** adds an opt-in bounded coordinator (`CohIoCoordinator`,
+`AuroraConfig.cohIo`, `AURORA_COH_IO=1`) for explicit host-ordered
+cross-engine coherence maintenance across the CP, CU (all L1D/L1I/TMU caches),
+MCU (device IOMMU) and DMA (copy) masters. It has its own disjoint host window
+`COH_IO_*` (`0x25a0..0x25ff`) documented in `docs/mmu-integration.md` §11.
+
+A command descriptor carries an explicit domain (`0..3`), request epoch
+(`8` bits) and master mask, plus one of three commands: `INVALIDATE` (drop
+selected local caches without touching L2), `FLUSH` (write back dirty L2
+lines to the backing store, then drop selected local caches) or `FENCE`
+(same L2 writeback/invalidate ordering plus publication of the captured
+32-bit `FENCE_ACK` sequence). The coordinator dispatches one participant at a
+time in fixed order **CP -> CU group -> MCU -> DMA** and waits for each
+ordered acknowledgement: CP flushes its CP-VM TLB/PWC and acknowledges when
+idle; each CU pulses L1D/L1I/texture invalidates and acknowledges after the
+flush and idle; the MCU flushes its device-IOMMU TLB/PWC; the DMA has no data
+cache but waits until both copy queues are quiescent. A command only completes
+after every selected master acknowledged (and the L2 flush, when requested,
+completed); the CU ack is held while a CU is busy so a host command can be
+observed parked on active master CU without advancing later participants.
+`COH_IO_LAST_FAULT`/`LAST_COMPLETION`/`EPOCH` and per-master `ACK_*` counters
+give exact evidence, including timeout/retry/terminal faults and L2-flush
+timeout (master id 5). Per-domain stale epochs retire commands with
+`epoch <= domainEpoch` with zero traffic. Unsupported commands (3), empty or
+out-of-range master masks, unsupported domains (`4..15`) and reserved
+descriptor bits reject loudly with distinct fault codes and no queue
+movement. Reset leaves `CTL.bit0=0`; flag-off builds instantiate no
+coordinator, add no CU/DMA ports, read all window words zero and ignore
+writes, so every existing cycle and ABI contract is unchanged.
+
+**Evidence.** Independent model `tests/test_coh_io_model.py`; directed
+Verilator bench `tests/cohio/run_coh_io.py`; full-RTL differential
+`tests/run_coh_io_sim.py` (L2 writeback visibility pre/post backing dumps, CU
+stale-line invalidation with an async spinning kernel, no-CU-invalidation
+negative, ordered-ack stall behind a running CU, FENCE sequence, stale epoch,
+timeout/retry/terminal fault and default-zero host window). See
+`docs/06-verification.md` for exact commands/results.
+
+**Honest gaps.** This is a bounded maintenance coordinator over the existing
+single-L2 path, not a coherent fabric: no per-line ownership/sharing protocol,
+no CPU-cache/peer-device coherence, no ATS/PRI page-request transport, no full
+scanout or MCU aperture IOMMU unification with the shared hierarchy, no 48-bit
+VA/four-level container, no two-stage translation on CP/CU/MCU, no DMA/copy
+or scanout translation, and no weak/TSO visibility model. FLUSH and FENCE
+share the same L2 writeback+invalidate path (FENCE additionally publishes its
+sequence and has its own counter); the CU-group handshake supports multiple
+CUs but only the default 1-CU build is exercised by the full-RTL differential.
 
 ### 3.5 L1D v2 (G3.5 first increment)
 

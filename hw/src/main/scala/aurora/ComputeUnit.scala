@@ -22,6 +22,9 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   val l1d = Module(new L1D(c))
   val l1i = Module(new L1I(c))
   val smem = Module(new SharedMem(c))
+  // G4.4.4a opt-in coherent-I/O invalidation: one pulse drops every local
+  // read cache (L1D, L1I, private texture cache) and acks one cycle later.
+  val cohInv = if (c.cohIo) io.cohInvalidate.get else false.B
   // Renamed module so `CU.sv` does not define a second `MemArbiter`
   // (the top has its own); see Memory.scala.
   val arb = Module(new CuMemArbiter(c))
@@ -105,7 +108,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     } else {
       arb.io.in(2) <> tmu.io.mem
     }
-    tmu.io.invalidate := io.launch.fire || io.tmuInvalidate
+    tmu.io.invalidate := io.launch.fire || io.tmuInvalidate || cohInv
     tmu.io.perfClear := io.perfClear
     tmuStats := tmu.io.stats
   } else {
@@ -142,7 +145,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     } else {
       arb.io.in(2) <> unit.io.mem
     }
-    unit.io.invalidate := io.launch.fire || io.tmuInvalidate
+    unit.io.invalidate := io.launch.fire || io.tmuInvalidate || cohInv
     unit.io.perfClear := io.perfClear
     tmuStats := unit.io.stats
     io.tmuSliceStats.get := unit.io.sliceStats
@@ -164,8 +167,13 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.l1Mem := l1MemCnt
 
   l1d.io.perfClear := io.perfClear
-  l1d.io.flush := io.l1Invalidate
+  l1d.io.flush := io.l1Invalidate || cohInv
   l1i.io.perfClear := io.perfClear
+  if (c.cohIo) {
+    val cohAckReg = RegInit(false.B)
+    cohAckReg := cohInv
+    io.cohAck.get := cohAckReg
+  }
 
   // Per-CU workgroup trace ring (docs/perf.md). One workgroup is resident per
   // CU at a time, so the dispatch records the start and stashes its slot; the
@@ -328,7 +336,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
 
     // A new kernel or a host TLB shootdown may have rewritten code or page
     // tables; drop the L1I (PA-tagged, so this is not needed for VA aliasing).
-    l1i.io.flush := cfg.flush || cfg.flushAsid || io.launch.fire
+    l1i.io.flush := cfg.flush || cfg.flushAsid || io.launch.fire || cohInv
 
     if (c.sharedMmu) {
       // A1d: route both LSU and I-fetch translations through the top-level
@@ -392,7 +400,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     fault.write := coreFault.write
     fault.exec := coreFault.exec
   } else {
-    l1i.io.flush := false.B
+    l1i.io.flush := cohInv
   }
 
   val curWg = Reg(UInt(32.W))
