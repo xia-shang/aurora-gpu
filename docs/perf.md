@@ -2339,7 +2339,7 @@ stall categories partition the 1,255 active cycles exactly.
 | `tests/graphics/run_triangle.py` | optional `--perf-trace` for the demo |
 
 
-### 3.23 A3.2 opt-in scalar/uniform datapath and export-bus window (`0x2480..0x24dc`)
+### 3.26 A3.2 opt-in scalar/uniform datapath and export-bus window (`0x2480..0x24dc`)
 
 This 24-word window occupies the assigned disjoint `0x2480..0x24df`
 reservation; the default build (`scalarExport=false`) reads every word as zero
