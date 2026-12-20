@@ -697,6 +697,102 @@ void test_descriptor_indexing() {
     CHECK(!run_index(7, &result), "descriptor array out-of-range index faults");
 }
 
+void test_robust_and_image_arrays() {
+    aurora::CompileOptions robust;
+    robust.robust_buffer_access = true;
+
+    const std::string rspv =
+        std::string(AURORA_SPV_DIR) + "/robust_descriptor.spv";
+    aurora::CompileResult rc = compile_file(rspv, robust);
+    CHECK(rc.ok, error_text(rc).c_str());
+    if (rc.ok) {
+        CHECK(rc.bindings.size() == 3, "robust shader binding count");
+        CHECK(rc.bindings[0].count == 2 && rc.bindings[0].const_bank_offset == 0x100,
+              "robust buffer array slot");
+        CHECK(rc.bindings[1].const_bank_offset == 0x120,
+              "robust vector slot");
+        CHECK(rc.bindings[2].const_bank_offset == 0x130,
+              "robust output slot");
+        aurora::CompileResult plain = compile_file(rspv);
+        CHECK(plain.ok, "robust shader default compile");
+        CHECK(plain.code.size() != rc.code.size(),
+              "robust option changes buffer access lowering");
+
+        aurora::Memory mem;
+        std::string err;
+        const uint64_t b0 = mem.allocate(32, 16, &err);
+        const uint64_t bvec = mem.allocate(32, 16, &err);
+        const uint64_t bout = mem.allocate(48, 16, &err);
+        const uint64_t scratch_load = mem.allocate(64, 16, &err);
+        const uint64_t scratch_store = mem.allocate(64, 16, &err);
+        CHECK(b0 && bvec && bout && scratch_load && scratch_store,
+              "robust allocations");
+        std::vector<uint32_t> init(16, 0);
+        for (uint32_t i = 0; i < 8; ++i) init[i] = 10 + i;
+        for (uint32_t i = 0; i < 8; ++i) init[8 + i] = 100 + i;
+        CHECK(mem.write(b0, init.data(), 32, &err), "robust b0 init");
+        CHECK(mem.write(bvec, init.data() + 8, 32, &err), "robust vec init");
+        std::vector<uint8_t> zero(48, 0);
+        CHECK(mem.write(bout, zero.data(), zero.size(), &err), "robust out init");
+        aurora::Kernel k = make_kernel(
+            rc, 1, addrs({{0, b0}, {1, bvec}, {2, bout}}), {});
+        put_u64(k.constants, 0x100, b0);
+        put_u64(k.constants, 0x108, 32);
+        put_u64(k.constants, 0x110, 0);
+        put_u64(k.constants, 0x118, 0);
+        put_u64(k.constants, 0x120, bvec);
+        put_u64(k.constants, 0x128, 32);
+        put_u64(k.constants, 0x130, bout);
+        put_u64(k.constants, 0x138, 48);
+        put_u64(k.constants, aurora::abi::ROBUST_NULL_LOAD_ADDR,
+                scratch_load);
+        put_u64(k.constants, aurora::abi::ROBUST_NULL_STORE_ADDR,
+                scratch_store);
+        auto backend = aurora::make_ref_backend();
+        auto run = [&](uint32_t idx, uint32_t off, uint32_t val,
+                       const std::vector<uint32_t>& expect) {
+            std::vector<uint8_t> push(12, 0);
+            put_u32(push, 0, idx);
+            put_u32(push, 4, off);
+            put_u32(push, 8, val);
+            std::memcpy(k.constants.data() + aurora::abi::PUSH_CONSTANT,
+                        push.data(), push.size());
+            aurora::DispatchResult r = backend->dispatch(k, mem);
+            if (!r.ok) return false;
+            std::vector<uint32_t> out(12, 0);
+            if (!mem.read(bout, out.data(), 48, &err)) return false;
+            for (size_t i = 0; i < 9; ++i)
+                if (out[i] != expect[i]) return false;
+            return true;
+        };
+        CHECK(run(0, 0, 5, {10, 100, 101, 102, 103, 10, 5, 6, 9}),
+              "robust in-range execution");
+        CHECK(run(1, 0, 7, {0, 6, 7, 8, 9, 0, 0, 8, 11}),
+              "robust null element execution");
+        CHECK(run(0, 8, 7, {0, 0, 0, 0, 0, 0, 0, 0, 0}),
+              "robust out-of-range execution");
+    }
+
+    const std::string ispv =
+        std::string(AURORA_SPV_DIR) + "/image_arrays.spv";
+    aurora::CompileResult ic = compile_file(ispv, robust);
+    CHECK(ic.ok, error_text(ic).c_str());
+    if (ic.ok) {
+        CHECK(ic.local_size[0] == 2, "image array local size");
+        CHECK(ic.bindings.size() == 8, "image array binding count");
+        CHECK(ic.bindings[0].count == 2 &&
+                  ic.bindings[0].const_bank_offset == 0x100,
+              "sampled image array slot");
+        CHECK(ic.bindings[1].count == 2 &&
+                  ic.bindings[1].const_bank_offset == 0x130,
+              "storage image array slot reserves trailing null slot");
+        CHECK(ic.bindings[7].const_bank_offset == 0x1b0,
+              "variable storage image array slot");
+        CHECK(ic.bindings[7].count == 2,
+              "variable storage image max count");
+    }
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -705,6 +801,7 @@ int main() {
     test_llm_features();
     test_buffer_device_address();
     test_descriptor_indexing();
+    test_robust_and_image_arrays();
     test_diagnostics();
     if (g_failures) {
         std::fprintf(stderr, "test_compiler: %d failure(s)\n", g_failures);

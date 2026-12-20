@@ -1975,6 +1975,29 @@ recorded master `0f635fb` tables and is not a full gem5 cache/event model.
 Defaults are unchanged: smoke 1,018/6,138/3,066; G3 `g3_dual_mem` 297 grid
 cycles / `max_pending=2`; L1D 410 / L1I 306 / L2 1,064 cycles.
 
+### 6.8 G5.4 robust access and image descriptor arrays (no new counters)
+
+G5.4 is a compiler/ICD semantics increment, not a memory-hierarchy or RTL
+counter change: no new MMIO window or counter block is added.  Robust buffer
+access uses the existing predicated `LDG`/`STG`/`ATOM` and ALU/LDC words, so
+`inst_executed`, memory-request, line-read/write and busy/idle counters reflect
+the extra guard instructions and any selected null-scratch accesses exactly as
+executed.  Sampled/storage image descriptor arrays reuse the existing TEX/TLD
+and global-memory counters; null sampled images are valid 1x1 TEX descriptors
+over a zero device page (ordinary TEX cache/line-read accounting).  The only
+RTL change is a SIMTCore latch of the uniform TEX/TXL/TLD descriptor address at
+issue (replacing an incorrect operand-vector index by descriptor register
+number); it adds no counter or pipeline cycle and keeps every checked-in cycle
+contract unchanged.  The
+default non-robust compile path is byte/instruction-identical, so every
+checked-in cycle contract (smoke 1,018 / 6,138 / 3,066, G3 297/_max_pending=2_,
+L1D 410, L1I 306, L2 1,064) is unchanged.  The `robust_descriptor` host/RTL
+differential tests verify exact outputs and surface the per-dispatch RTL
+cycle count in the normal `aurora-sim: kernel ... cycles=N` line (measured:
+eight 5,097-cycle `robust_descriptor` dispatches with one thread each and one
+8,169-cycle `image_arrays` dispatch with two threads; 464-word byte-identical
+RefBackend/RTL dump).
+
 ## 7. Real demo report: triangle (measured, pre-G4 baseline)
 
 > Captured before the L2 integration; `--l2 0` reproduces the same memory

@@ -2187,6 +2187,74 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.buffer_range") {
+        int64_t slot = 0;
+        if (!int_arg(0, &slot)) return false;
+        if (slot < 0 || slot + 16 > 0x800)
+            return fail("LLVM backend: descriptor range slot out of range");
+        int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(slot + 8),
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_ldc(rd + 1, static_cast<int32_t>(slot + 12),
+                               aisa::TYP_U32));
+        vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.buffer_array_range") {
+        int64_t slot = 0, count = 0;
+        if (!int_arg(0, &slot) || !int_arg(2, &count)) return false;
+        if (count < 1 || count > 32)
+            return fail("LLVM backend: descriptor array count " +
+                        std::to_string(count) + " is outside 1..32");
+        if (slot < 0 || slot + 16 * count > 0x800)
+            return fail("LLVM backend: descriptor array slot out of range");
+        int idx = -1;
+        if (!reg_arg(1, kScratchA, &idx)) return false;
+        const int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_mov_imm(rd, 0));
+        b_.emit(aisa::make_mov_imm(rd + 1, 0));
+        const int pred = alloc_pred();
+        if (pred < 0) return false;
+        for (int64_t i = 0; i < count; ++i) {
+            const int64_t off = slot + 16 * i + 8;
+            b_.emit(aisa::make_ldc(kScratchB,
+                                   static_cast<int32_t>(off), aisa::TYP_U32));
+            b_.emit(aisa::make_ldc(kScratchC,
+                                   static_cast<int32_t>(off + 4),
+                                   aisa::TYP_U32));
+            materialize_int(kScratchD, i);
+            b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, pred, idx, kScratchD,
+                                   aisa::TYP_U32));
+            aisa::Instr lo = aisa::make_mov(rd, kScratchB);
+            lo.pe = true;
+            lo.pred = static_cast<uint8_t>(pred);
+            b_.emit(lo);
+            aisa::Instr hi = aisa::make_mov(rd + 1, kScratchC);
+            hi.pe = true;
+            hi.pred = static_cast<uint8_t>(pred);
+            b_.emit(hi);
+        }
+        free_pred(pred);
+        vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.null_load_ptr" || name == "@aurora.null_store_ptr") {
+        if (!args.empty())
+            return fail("LLVM backend: " + name + " expects no arguments");
+        const uint32_t off = name == "@aurora.null_load_ptr"
+                                 ? abi::ROBUST_NULL_LOAD_ADDR
+                                 : abi::ROBUST_NULL_STORE_ADDR;
+        int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(off), aisa::TYP_U32));
+        b_.emit(aisa::make_ldc(rd + 1, static_cast<int32_t>(off + 4),
+                               aisa::TYP_U32));
+        vals_[lhs] = Val{Val::Ptr, "ptr", rd, 2, 0, 0, 0,
+                         Val::Space::Global};
+        return true;
+    }
     if (name == "@aurora.buffer") {
         int64_t slot = 0;
         if (!int_arg(0, &slot)) return false;
@@ -2391,67 +2459,167 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     }
     if (name == "@aurora.storage_image_load" ||
         name == "@aurora.storage_image_store" ||
-        name == "@aurora.storage_image_dim") {
-        int64_t desc = 0;
+        name == "@aurora.storage_image_dim" ||
+        name == "@aurora.storage_image_load_array" ||
+        name == "@aurora.storage_image_store_array" ||
+        name == "@aurora.storage_image_dim_array") {
+        const bool is_array =
+            name == "@aurora.storage_image_load_array" ||
+            name == "@aurora.storage_image_store_array" ||
+            name == "@aurora.storage_image_dim_array";
+        int64_t desc = 0, count = 1;
         if (!int_arg(0, &desc)) return false;
-        if (desc < 0 || desc + abi::STORAGE_IMAGE_DESCRIPTOR_BYTES > 0x10000)
+        if (is_array && !int_arg(1, &count)) return false;
+        if (count < 1 || count > 32)
+            return fail("LLVM backend: storage-image descriptor array count " +
+                        std::to_string(count) + " is outside 1..32");
+        if (desc < 0 ||
+            desc + count * static_cast<int64_t>(
+                              abi::STORAGE_IMAGE_DESCRIPTOR_BYTES) >
+                0x10000)
             return fail(
                 "LLVM backend: storage-image descriptor offset out of range");
-        if (name == "@aurora.storage_image_dim") {
+        const bool is_dim = name == "@aurora.storage_image_dim" ||
+                            name == "@aurora.storage_image_dim_array";
+        const bool is_store = name == "@aurora.storage_image_store" ||
+                              name == "@aurora.storage_image_store_array";
+        if (is_dim) {
             int64_t dim = 0;
-            if (!int_arg(1, &dim)) return false;
+            if (!int_arg(is_array ? 3 : 1, &dim)) return false;
             if (dim < 0 || dim > 1)
                 return fail("LLVM backend: storage-image dimension index must "
                             "be 0 (width) or 1 (height)");
-            int rd = alloc_regs(1);
-            if (rd < 0) return false;
-            b_.emit(aisa::make_ldc(
-                rd,
-                static_cast<int32_t>(desc + abi::STORAGE_IMAGE_WIDTH +
-                                     4 * dim),
-                aisa::TYP_U32));
+            if (!is_array) {
+                int rd = alloc_regs(1);
+                if (rd < 0) return false;
+                b_.emit(aisa::make_ldc(
+                    rd,
+                    static_cast<int32_t>(desc + abi::STORAGE_IMAGE_WIDTH +
+                                         4 * dim),
+                    aisa::TYP_U32));
+                vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+                return true;
+            }
+        }
+        int idxr = -1;
+        if (is_array && !reg_arg(2, kScratchA, &idxr)) return false;
+
+        // Select the five descriptor fields used by the store/load lowering:
+        // base (64-bit), width, height and row pitch.  A dynamic array index
+        // selects one element with LDC + SETP + predicated MOV, matching the
+        // buffer-array ABI; an out-of-range index leaves all fields zero,
+        // which is the conservative null storage image (reads zero, writes
+        // discarded, size zero).
+        const int rbase = alloc_regs(2);
+        const int rw = alloc_regs(1);
+        const int rh = alloc_regs(1);
+        const int rp = alloc_regs(1);
+        auto free_fields = [&]() {
+            if (rp >= 0) free_regs(rp, 1);
+            if (rh >= 0) free_regs(rh, 1);
+            if (rw >= 0) free_regs(rw, 1);
+            if (rbase >= 0) free_regs(rbase, 2);
+        };
+        if (rbase < 0 || rw < 0 || rh < 0 || rp < 0) {
+            free_fields();
+            return false;
+        }
+        if (is_array) {
+            b_.emit(aisa::make_mov_imm(rbase, 0));
+            b_.emit(aisa::make_mov_imm(rbase + 1, 0));
+            b_.emit(aisa::make_mov_imm(rw, 0));
+            b_.emit(aisa::make_mov_imm(rh, 0));
+            b_.emit(aisa::make_mov_imm(rp, 0));
+            const int pred = alloc_pred();
+            if (pred < 0) {
+                free_fields();
+                return false;
+            }
+            for (int64_t i = 0; i < count; ++i) {
+                const int64_t off = desc +
+                    i * static_cast<int64_t>(
+                            abi::STORAGE_IMAGE_DESCRIPTOR_BYTES);
+                materialize_int(kScratchE, i);
+                b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, pred, idxr,
+                                       kScratchE, aisa::TYP_U32));
+                auto select_field = [&](int dst, uint32_t field_off) {
+                    b_.emit(aisa::make_ldc(kScratchB,
+                                           static_cast<int32_t>(off +
+                                                                field_off),
+                                           aisa::TYP_U32));
+                    aisa::Instr mv = aisa::make_mov(dst, kScratchB);
+                    mv.pe = true;
+                    mv.pred = static_cast<uint8_t>(pred);
+                    b_.emit(mv);
+                };
+                select_field(rbase, abi::STORAGE_IMAGE_BASE);
+                select_field(rbase + 1, abi::STORAGE_IMAGE_BASE + 4);
+                select_field(rw, abi::STORAGE_IMAGE_WIDTH);
+                select_field(rh, abi::STORAGE_IMAGE_HEIGHT);
+                select_field(rp, abi::STORAGE_IMAGE_ROW_PITCH);
+            }
+            free_pred(pred);
+        } else {
+            b_.emit(aisa::make_ldc(rbase,
+                                   static_cast<int32_t>(desc +
+                                                        abi::STORAGE_IMAGE_BASE),
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_ldc(rbase + 1,
+                                   static_cast<int32_t>(desc +
+                                                        abi::STORAGE_IMAGE_BASE +
+                                                        4),
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_ldc(rw,
+                                   static_cast<int32_t>(desc +
+                                                        abi::STORAGE_IMAGE_WIDTH),
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_ldc(rh,
+                                   static_cast<int32_t>(desc +
+                                                        abi::STORAGE_IMAGE_HEIGHT),
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_ldc(rp,
+                                   static_cast<int32_t>(desc +
+                                                        abi::STORAGE_IMAGE_ROW_PITCH),
+                                   aisa::TYP_U32));
+        }
+        if (is_dim) {
+            int64_t dim = 0;
+            int_arg(is_array ? 3 : 1, &dim);
+            const int rd = alloc_regs(1);
+            if (rd < 0) {
+                free_fields();
+                return false;
+            }
+            b_.emit(aisa::make_mov(rd, dim == 0 ? rw : rh));
+            free_fields();
             vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
             return true;
         }
+        const size_t xarg = is_array ? 3 : 1;
+        const size_t yarg = xarg + 1;
         int xr = -1, yr = -1;
-        if (!reg_arg(1, kScratchA, &xr) || !reg_arg(2, kScratchB, &yr))
+        if (!reg_arg(xarg, kScratchA, &xr) ||
+            !reg_arg(yarg, kScratchB, &yr)) {
+            free_fields();
             return false;
-        // Keep the original coordinates separate from their clamped copies:
-        // the LDCs below overwrite the scratch registers, and an immediate
-        // coordinate is materialised into one of them.
+        }
         int xo = alloc_regs(1), yo = alloc_regs(1);
         int xc = alloc_regs(1), yc = alloc_regs(1);
-        if (xo < 0 || yo < 0 || xc < 0 || yc < 0) return false;
+        auto free_coords = [&]() {
+            if (yc >= 0) free_regs(yc, 1);
+            if (xc >= 0) free_regs(xc, 1);
+            if (yo >= 0) free_regs(yo, 1);
+            if (xo >= 0) free_regs(xo, 1);
+        };
+        if (xo < 0 || yo < 0 || xc < 0 || yc < 0) {
+            free_coords();
+            free_fields();
+            return false;
+        }
         b_.emit(aisa::make_mov(xo, xr));
         b_.emit(aisa::make_mov(yo, yr));
         b_.emit(aisa::make_mov(xc, xo));
         b_.emit(aisa::make_mov(yc, yo));
-        // Clamp the texel coordinate into [0, width-1] / [0, height-1] so the
-        // access can never leave the image (robust access: out-of-range reads
-        // return zero, out-of-range writes are discarded).  Coordinates are
-        // signed 32-bit; typ TYP_U32 selects signed MIN/MAX/SETP in the AISA
-        // models (docs/01-isa.md calls this field width/signedness).  The
-        // clamp difference is zero exactly for in-range coordinates, so one
-        // predicate covers both the negative and beyond-extent cases.
-        b_.emit(aisa::make_ldc(kScratchA,
-                               static_cast<int32_t>(desc +
-                                                    abi::STORAGE_IMAGE_WIDTH),
-                               aisa::TYP_U32));
-        b_.emit(aisa::make_ldc(
-            kScratchB, static_cast<int32_t>(desc + abi::STORAGE_IMAGE_HEIGHT),
-            aisa::TYP_U32));
-        b_.emit(aisa::make_ldc(
-            kScratchC,
-            static_cast<int32_t>(desc + abi::STORAGE_IMAGE_ROW_PITCH),
-            aisa::TYP_U32));
-        b_.emit(aisa::make_ldc(kImplScratch0,
-                               static_cast<int32_t>(desc +
-                                                    abi::STORAGE_IMAGE_BASE),
-                               aisa::TYP_U32));
-        b_.emit(aisa::make_ldc(kImplScratch1,
-                               static_cast<int32_t>(desc +
-                                                    abi::STORAGE_IMAGE_BASE + 4),
-                               aisa::TYP_U32));
         auto clamp_axis = [&](int reg, int extent) {
             materialize_int(kScratchD, 0);
             b_.emit(aisa::make_alu(aisa::alu::MAX, reg, reg, kScratchD,
@@ -2462,56 +2630,62 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             b_.emit(aisa::make_alu(aisa::alu::MIN, reg, reg, kScratchD,
                                    aisa::TYP_U32));
         };
-        clamp_axis(xc, kScratchA);
-        clamp_axis(yc, kScratchB);
-        // in-range predicate: (xo - xc) | (yo - yc) == 0
+        clamp_axis(xc, rw);
+        clamp_axis(yc, rh);
+        // In-range predicate: (xo - xc) | (yo - yc) | (width == 0) |
+        // (height == 0) == 0.  The explicit zero-extent terms make a null
+        // descriptor (all fields zero) always out of range even when the
+        // requested coordinate is -1 (which clamps to -1).
         b_.emit(aisa::make_alu(aisa::alu::ISUB, kScratchF, xo, xc));
         b_.emit(aisa::make_alu(aisa::alu::ISUB, kScratchD, yo, yc));
+        b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
+                               kScratchD));
+        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, kPredCmp, rw, 0,
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_p2r(kScratchD, kPredCmp));
+        b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
+                               kScratchD));
+        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, kPredCmp, rh, 0,
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_p2r(kScratchD, kPredCmp));
         b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
                                kScratchD));
         b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, kPredCmp, kScratchF, 0,
                                aisa::TYP_U32));
         // byte offset = yc * rowPitch + xc * 4
-        b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchF, yc, kScratchC));
+        b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchF, yc, rp));
         materialize_int(kScratchD, 4);
         b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchD, xc, kScratchD));
         b_.emit(aisa::make_alu(aisa::alu::IADD, kScratchF, kScratchF,
                                kScratchD));
-        if (!add_to_pair(kImplScratch0, kScratchF)) {
-            free_regs(xo, 1);
-            free_regs(yo, 1);
-            free_regs(xc, 1);
-            free_regs(yc, 1);
+        b_.emit(aisa::make_mov(kImplScratch0, rbase));
+        b_.emit(aisa::make_mov(kImplScratch1, rbase + 1));
+        const bool addr_ok = add_to_pair(kImplScratch0, kScratchF);
+        free_fields();
+        if (!addr_ok) {
+            free_coords();
             return false;
         }
-        if (name == "@aurora.storage_image_load") {
+        if (!is_store) {
             int rd = alloc_regs(1);
             if (rd < 0) {
-                free_regs(xo, 1);
-                free_regs(yo, 1);
-                free_regs(xc, 1);
-                free_regs(yc, 1);
+                free_coords();
                 return false;
             }
-            b_.emit(aisa::make_ldg(rd, kImplScratch0, 0, aisa::TYP_U32));
-            aisa::Instr zero = aisa::make_mov_imm(rd, 0);
-            zero.pe = true;
-            zero.pi = true;
-            zero.pred = kPredCmp;
-            b_.emit(zero);
-            free_regs(xo, 1);
-            free_regs(yo, 1);
-            free_regs(xc, 1);
-            free_regs(yc, 1);
+            b_.emit(aisa::make_mov_imm(rd, 0));
+            aisa::Instr ld =
+                aisa::make_ldg(rd, kImplScratch0, 0, aisa::TYP_U32);
+            ld.pe = true;
+            ld.pred = kPredCmp;
+            b_.emit(ld);
+            free_coords();
             vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
             return true;
         }
+        const size_t varg = yarg + 1;
         int vr = -1;
-        if (!reg_arg(3, kScratchD, &vr)) {
-            free_regs(xo, 1);
-            free_regs(yo, 1);
-            free_regs(xc, 1);
-            free_regs(yc, 1);
+        if (!reg_arg(varg, kScratchD, &vr)) {
+            free_coords();
             return false;
         }
         aisa::Instr st =
@@ -2519,10 +2693,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         st.pe = true;
         st.pred = kPredCmp;
         b_.emit(st);
-        free_regs(xo, 1);
-        free_regs(yo, 1);
-        free_regs(xc, 1);
-        free_regs(yc, 1);
+        free_coords();
         return true;
     }
     // G6.6j: 2D array sampled-image intrinsics.  The layer coordinate is
@@ -2556,6 +2727,23 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         }
         return fail("LLVM backend: array TEX operand has no value");
     };
+    auto put_desc = [&](int dst, size_t i) -> bool {
+        if (i >= args.size())
+            return fail("LLVM backend: missing TEX descriptor argument");
+        const Val& v = args[i];
+        if (v.kind == Val::ImmInt) {
+            if (v.imm < 0 ||
+                v.imm + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+                return fail("LLVM backend: TEX descriptor offset out of "
+                            "range");
+            materialize_u32(dst, static_cast<uint32_t>(v.imm));
+            return true;
+        }
+        int r = -1;
+        if (!reg_arg(i, kScratchF, &r)) return false;
+        b_.emit(aisa::make_mov(dst, r));
+        return true;
+    };
     const int kArrBlock = 24;  // R24..R31 contiguous operand block
     const int kArrRd = 28;     // destination tuple R28..R31
     // G6.6k: cube / cube-array intrinsics.  Direction x/y/z live in
@@ -2569,17 +2757,15 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         name == "@aurora.texture_sample_i32_cube_array") {
         const bool arr = name == "@aurora.texture_sample_cube_array" ||
                          name == "@aurora.texture_sample_i32_cube_array";
-        int64_t desc = 0, comp = 0;
-        if (!int_arg(0, &desc) || !int_arg(arr ? 5 : 4, &comp)) return false;
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: cube TEX descriptor offset out of range");
+        int64_t comp = 0;
+        if (!int_arg(arr ? 5 : 4, &comp)) return false;
         if (comp < 0 || comp > 3)
             return fail("LLVM backend: cube TEX component out of range");
         if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
             !put_arg(kArrBlock + 6, 3))
             return false;
         if (arr && !put_arg(kArrBlock + 7, 4)) return false;
-        materialize_u32(kArrBlock + 2, static_cast<uint32_t>(desc));
+        if (!put_desc(kArrBlock + 2, 0)) return false;
         b_.emit(aisa::make_tex(aisa::tex::TEX, kArrRd, kArrBlock,
                                kArrBlock + 2, aisa::TYP_F32));
         const int out = alloc_regs(1);
@@ -2591,16 +2777,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     if (name == "@aurora.texture_sample_dref_cube" ||
         name == "@aurora.texture_sample_dref_cube_array") {
         const bool arr = name == "@aurora.texture_sample_dref_cube_array";
-        int64_t desc = 0;
-        if (!int_arg(0, &desc))
-            return fail("LLVM backend: cube dref descriptor argument");
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: cube dref descriptor offset out of range");
         if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
             !put_arg(kArrBlock + 6, 3) || !put_arg(kArrBlock + 2, arr ? 5 : 4))
             return false;
         if (arr && !put_arg(kArrBlock + 7, 4)) return false;
-        materialize_u32(kArrBlock + 3, static_cast<uint32_t>(desc));
+        if (!put_desc(kArrBlock + 3, 0)) return false;
         b_.emit(aisa::make_tex(aisa::tex::TEX, kArrRd, kArrBlock,
                                kArrBlock + 3, aisa::TYP_F32));
         const int out = alloc_regs(1);
@@ -2612,10 +2793,6 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     if (name == "@aurora.texture_sample_dref_grad_cube" ||
         name == "@aurora.texture_sample_dref_grad_cube_array") {
         const bool arr = name == "@aurora.texture_sample_dref_grad_cube_array";
-        int64_t desc = 0;
-        if (!int_arg(0, &desc)) return false;
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: cube shadow TEX.CUBE descriptor offset out of range");
         if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
             !put_arg(kArrBlock + 6, 3) ||
             !put_arg(kArrBlock + 2, arr ? 5 : 4) ||
@@ -2626,7 +2803,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (arr && !put_arg(kArrBlock + 7, 4)) return false;
         const int desc_reg = alloc_regs(1);
         if (desc_reg < 0) return false;
-        materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+        if (!put_desc(desc_reg, 0)) {
+            free_regs(desc_reg, 1);
+            return false;
+        }
         const int ref_reg = alloc_regs(1);
         if (ref_reg < 0) {
             free_regs(desc_reg, 1);
@@ -2652,10 +2832,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     if (name == "@aurora.texture_sample_grad_cube" ||
         name == "@aurora.texture_sample_grad_cube_array") {
         const bool arr = name == "@aurora.texture_sample_grad_cube_array";
-        int64_t desc = 0, comp = 0;
-        if (!int_arg(0, &desc) || !int_arg(arr ? 9 : 8, &comp)) return false;
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: cube TEX.GRAD descriptor offset out of range");
+        int64_t comp = 0;
+        if (!int_arg(arr ? 9 : 8, &comp)) return false;
         if (comp < 0 || comp > 3)
             return fail("LLVM backend: cube TEX.GRAD component out of range");
         const int base = arr ? 1 : 0;  // array layer shifts gradient args
@@ -2669,7 +2847,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (arr && !put_arg(kArrBlock + 7, 4)) return false;
         const int desc_reg = alloc_regs(1);
         if (desc_reg < 0) return false;
-        materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+        if (!put_desc(desc_reg, 0)) {
+            free_regs(desc_reg, 1);
+            return false;
+        }
         b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd, kArrBlock,
                                desc_reg, aisa::TYP_F32));
         free_regs(desc_reg, 1);
@@ -2691,16 +2872,14 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                             name == "@aurora.texture_sample_i32_array" ||
                             name == "@aurora.texture_sample_3d" ||
                             name == "@aurora.texture_sample_i32_3d";
-        int64_t desc = 0, comp = 0;
-        if (!int_arg(0, &desc) || !int_arg(4, &comp)) return false;
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: TEX array descriptor offset out of range");
+        int64_t comp = 0;
+        if (!int_arg(4, &comp)) return false;
         if (comp < 0 || comp > 3)
             return fail("LLVM backend: TEX array component out of range");
         if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
             !put_arg(kArrBlock + 7, 3))
             return false;
-        materialize_u32(kArrBlock + 2, static_cast<uint32_t>(desc));
+        if (!put_desc(kArrBlock + 2, 0)) return false;
         b_.emit(sample
                     ? aisa::make_tex(aisa::tex::TEX, kArrRd, kArrBlock,
                                      kArrBlock + 2, aisa::TYP_F32)
@@ -2715,11 +2894,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         name == "@aurora.texture_sample_dref_grad_array") {
         // ra+0=u, +1=v, +2..+5=gradients, +6=reference (dref), +7=layer.
         const bool dref = name == "@aurora.texture_sample_dref_grad_array";
-        int64_t desc = 0, comp = 0;
-        if (!int_arg(0, &desc)) return false;
+        int64_t comp = 0;
         if (!dref && !int_arg(8, &comp)) return false;
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: TEX.GRAD array descriptor offset out of range");
         if (!dref && (comp < 0 || comp > 3))
             return fail("LLVM backend: TEX.GRAD array component out of range");
         if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
@@ -2732,9 +2908,12 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             if (!put_arg(kArrBlock + 6, 8)) return false;
             desc_reg = alloc_regs(1);
             if (desc_reg < 0) return false;
-            materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+            if (!put_desc(desc_reg, 0)) {
+                free_regs(desc_reg, 1);
+                return false;
+            }
         } else {
-            materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+            if (!put_desc(desc_reg, 0)) return false;
         }
         b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd, kArrBlock,
                                desc_reg, aisa::TYP_F32));
@@ -2753,11 +2932,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         // raw (ddx_w, ddy_w) F32 derivatives.  The intrinsic signature places
         // the W derivatives before the component/reference argument.
         const bool dref = name == "@aurora.texture_sample_dref_grad_3d";
-        int64_t desc = 0, comp = 0;
-        if (!int_arg(0, &desc)) return false;
+        int64_t comp = 0;
         if (!dref && !int_arg(10, &comp)) return false;
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: TEX.GRAD 3D descriptor offset out of range");
         if (!dref && (comp < 0 || comp > 3))
             return fail("LLVM backend: TEX.GRAD 3D component out of range");
         if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
@@ -2782,9 +2958,16 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 free_regs(wreg, 2);
                 return false;
             }
-            materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+            if (!put_desc(desc_reg, 0)) {
+                free_regs(desc_reg, 1);
+                free_regs(wreg, 2);
+                return false;
+            }
         } else {
-            materialize_u32(desc_reg, static_cast<uint32_t>(desc));
+            if (!put_desc(desc_reg, 0)) {
+                free_regs(wreg, 2);
+                return false;
+            }
         }
         aisa::Instr tex = aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd,
                                          kArrBlock, desc_reg, aisa::TYP_F32);
@@ -2814,10 +2997,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const bool cube_arr = name == "@aurora.texture_sample_lod_cube_array";
         const size_t comp_idx = cube_arr ? 6 : 5;
         const size_t lod_idx = cube_arr ? 5 : 4;
-        int64_t desc = 0, comp = 0;
-        if (!int_arg(0, &desc) || !int_arg(comp_idx, &comp)) return false;
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: TXL descriptor offset out of range");
+        int64_t comp = 0;
+        if (!int_arg(comp_idx, &comp)) return false;
         if (comp < 0 || comp > 3)
             return fail("LLVM backend: TXL component out of range");
         if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
@@ -2829,7 +3010,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             if (!put_arg(kArrBlock + 6, 3)) return false;
             if (cube_arr && !put_arg(kArrBlock + 7, 4)) return false;
         }
-        materialize_u32(kArrBlock + 3, static_cast<uint32_t>(desc));
+        if (!put_desc(kArrBlock + 3, 0)) return false;
         b_.emit(aisa::make_tex(aisa::tex::TXL, kArrRd, kArrBlock,
                                kArrBlock + 3, aisa::TYP_F32));
         const int out = alloc_regs(1);
@@ -2841,15 +3022,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     if (name == "@aurora.texture_sample_dref_array" ||
         name == "@aurora.texture_sample_dref_3d") {
         // ra+0=u, +1=v, +2=reference, +7=layer/W; ra+3 holds descriptor offset.
-        int64_t desc = 0;
-        if (!int_arg(0, &desc))
-            return fail("LLVM backend: Dref array descriptor argument");
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: Dref array descriptor offset out of range");
         if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
             !put_arg(kArrBlock + 2, 4) || !put_arg(kArrBlock + 7, 3))
             return false;
-        materialize_u32(kArrBlock + 3, static_cast<uint32_t>(desc));
+        if (!put_desc(kArrBlock + 3, 0)) return false;
         b_.emit(aisa::make_tex(aisa::tex::TEX, kArrRd, kArrBlock,
                                kArrBlock + 3, aisa::TYP_F32));
         const int out = alloc_regs(1);
@@ -2864,10 +3040,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         name == "@aurora.texture_fetch_i32") {
         const bool sample = name == "@aurora.texture_sample" ||
                             name == "@aurora.texture_sample_i32";
-        int64_t desc = 0, comp = 0;
-        if (!int_arg(0, &desc) || !int_arg(3, &comp)) return false;
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: TEX descriptor offset out of range");
+        int64_t comp = 0;
+        if (!int_arg(3, &comp)) return false;
         if (comp < 0 || comp > 3)
             return fail("LLVM backend: TEX component out of range");
         int a = -1, b = -1;
@@ -2883,7 +3057,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             free_regs(uv, 2);
             return false;
         }
-        materialize_int(desc_reg, desc);
+        if (!put_desc(desc_reg, 0)) {
+            free_regs(desc_reg, 1);
+            free_regs(uv, 2);
+            return false;
+        }
         const int rd = alloc_regs(4);
         if (rd < 0) {
             free_regs(desc_reg, 1);
@@ -2914,11 +3092,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         // (F32 bits); a Dref form carries the reference at ra+6.  The RTL TMU
         // computes rho/LOD from the gradients.
         const bool dref = name == "@aurora.texture_sample_dref_grad";
-        int64_t desc = 0, comp = 0;
-        if (!int_arg(0, &desc)) return false;
+        int64_t comp = 0;
         if (!dref && !int_arg(7, &comp)) return false;
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: TEX.GRAD descriptor offset out of range");
         if (!dref && (comp < 0 || comp > 3))
             return fail("LLVM backend: TEX.GRAD component out of range");
         const int nreg = dref ? 7 : 6;
@@ -2937,7 +3112,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             free_regs(uv, nreg);
             return false;
         }
-        materialize_int(desc_reg, desc);
+        if (!put_desc(desc_reg, 0)) {
+            free_regs(desc_reg, 1);
+            free_regs(uv, nreg);
+            return false;
+        }
         const int rd = alloc_regs(4);
         if (rd < 0) {
             free_regs(desc_reg, 1);
@@ -2969,11 +3148,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     if (name == "@aurora.texture_sample_dref") {
         // Compare sampling: ra/ra+1 = (u,v), ra+2 = reference, rd..rd+3 =
         // result (the RTL/emulator compare contract).
-        int64_t desc = 0;
-        if (!int_arg(0, &desc))
-            return fail("LLVM backend: Dref descriptor argument");
-        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
-            return fail("LLVM backend: Dref descriptor offset out of range");
+
         int a = -1, b = -1, r = -1;
         if (!reg_arg(1, kScratchA, &a) || !reg_arg(2, kScratchB, &b) ||
             !reg_arg(3, kScratchC, &r))
@@ -2990,7 +3165,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             free_regs(uv, 4);
             return false;
         }
-        materialize_int(desc_reg, desc);
+        if (!put_desc(desc_reg, 0)) {
+            free_regs(desc_reg, 1);
+            free_regs(uv, 4);
+            return false;
+        }
         const int rd = alloc_regs(4);
         if (rd < 0) {
             free_regs(desc_reg, 1);
@@ -4865,8 +5044,78 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ty, rd, 2, 0, 0, 0};
         return true;
     }
+    if (ty == "ptr") {
+        if ((a.kind != Val::Ptr && a.kind != Val::Reg) ||
+            (b.kind != Val::Ptr && b.kind != Val::Reg))
+            return fail("LLVM backend: pointer select requires two pointer "
+                        "operands");
+        if (a.reg < 0 || b.reg < 0 || a.nregs < 2 || b.nregs < 2)
+            return fail("LLVM backend: pointer select operand has no address");
+        // A pointer Val may carry a constant byte offset separately from its
+        // register pair (from getelementptr).  Fold each offset into a temporary
+        // address pair before selecting so the result includes it.
+        auto fold_offset = [&](const Val& v, int* out_reg, int* temp_reg,
+                               int* temp_n) -> bool {
+            *temp_reg = -1;
+            *temp_n = 0;
+            if (v.const_offset == 0) {
+                *out_reg = v.reg;
+                return true;
+            }
+            const int tmp = alloc_regs(2);
+            if (tmp < 0) return false;
+            *temp_reg = tmp;
+            *temp_n = 2;
+            b_.emit(aisa::make_mov(tmp, v.reg));
+            b_.emit(aisa::make_mov(tmp + 1, v.reg + 1));
+            const int64_t off = v.const_offset;
+            if (off >= -(1LL << 17) && off <= ((1LL << 17) - 1)) {
+                b_.emit(aisa::make_alu_imm(aisa::alu::IADD, tmp, tmp,
+                                           static_cast<int32_t>(off),
+                                           aisa::TYP_U32));
+            } else {
+                materialize_int(kScratchC, off);
+                if (!add_to_pair(tmp, kScratchC)) {
+                    free_regs(tmp, 2);
+                    *temp_reg = -1;
+                    *temp_n = 0;
+                    return false;
+                }
+            }
+            *out_reg = tmp;
+            return true;
+        };
+        int ar = -1, br = -1, atmp = -1, btmp = -1, an = 0, bn = 0;
+        if (!fold_offset(a, &ar, &atmp, &an) ||
+            !fold_offset(b, &br, &btmp, &bn)) {
+            if (atmp >= 0) free_regs(atmp, an);
+            if (btmp >= 0) free_regs(btmp, bn);
+            return false;
+        }
+        int rd = alloc_regs(2);
+        if (rd < 0) {
+            if (atmp >= 0) free_regs(atmp, an);
+            if (btmp >= 0) free_regs(btmp, bn);
+            return false;
+        }
+        b_.emit(aisa::make_mov(rd, br));
+        b_.emit(aisa::make_mov(rd + 1, br + 1));
+        aisa::Instr lo = aisa::make_mov(rd, ar);
+        lo.pe = true;
+        lo.pred = static_cast<uint8_t>(c.reg);
+        b_.emit(lo);
+        aisa::Instr hi = aisa::make_mov(rd + 1, ar + 1);
+        hi.pe = true;
+        hi.pred = static_cast<uint8_t>(c.reg);
+        b_.emit(hi);
+        if (atmp >= 0) free_regs(atmp, an);
+        if (btmp >= 0) free_regs(btmp, bn);
+        vals_[lhs] = Val{Val::Ptr, "ptr", rd, 2, 0, 0, 0,
+                         Val::Space::Global};
+        return true;
+    }
     if (ty != "float" && ty != "i32")
-        return fail("LLVM backend: select supports float/i32/i64/i1 only");
+        return fail("LLVM backend: select supports float/i32/i64/i1/ptr only");
     int rd = alloc_regs(1);
     if (rd < 0) return false;
     int ra = -1, rb = -1;

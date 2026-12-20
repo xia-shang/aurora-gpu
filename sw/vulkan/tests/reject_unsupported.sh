@@ -99,4 +99,26 @@ grep -qi "cooperative matrix shape" "$WORKDIR/bad_coopmat.err" ||
     fail "cooperative matrix rejection has no clear diagnostic: $(cat \
         "$WORKDIR/bad_coopmat.err")"
 
+# 6. Runtime-sized image descriptor arrays stay unimplemented; fixed-size
+#    image arrays are supported.  The runtime form must fail loudly.
+cat > "$WORKDIR/bad_runtime_image.comp" <<'GLSL'
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D tex[];
+void main() {
+    vec4 c = textureLod(tex[0], vec2(0.0), 0.0);
+}
+GLSL
+"$GLSLANG" -V --target-env vulkan1.2 "$WORKDIR/bad_runtime_image.comp" \
+    -o "$WORKDIR/bad_runtime_image.spv" >/dev/null
+if "$SPIRV2AISA" "$WORKDIR/bad_runtime_image.spv" \
+    -o "$WORKDIR/bad_runtime_image.bin" \
+    2>"$WORKDIR/bad_runtime_image.err"; then
+    fail "runtime image descriptor array was accepted"
+fi
+grep -Eqi "runtime image descriptor arrays|must have 2\.\.32 elements" \
+    "$WORKDIR/bad_runtime_image.err" ||
+    fail "runtime image array rejection has no clear diagnostic: $(cat \
+        "$WORKDIR/bad_runtime_image.err")"
+
 printf 'reject_unsupported: PASS (compiler diagnostics)\n'

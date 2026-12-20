@@ -399,6 +399,19 @@ while the base is 64 bits, and makes wraparound explicit.
 | Parameter | constant bank, offset 0 from the kernel descriptor | `LDC` |
 | Instruction | 64-bit VA | fetch |
 
+**Robust access lowering (G5.4, no new ISA).**  Vulkan robust buffer access
+and null descriptors are implemented in the compiler with existing memory/ALU
+words only: `LDC` reads descriptor ranges/scratch pointers, 64-bit compares
+and subtracts form the range predicate, predicated `MOV` selects a zero-load
+or discard-store scratch pointer, and predicated `LDG`/`STG`/`ATOM` perform or
+suppress each lane's access.  A 64/128-bit vector is guarded as one
+all-or-nothing access.  Fixed image descriptor arrays similarly select
+constant-bank descriptor offsets/fields with bounded `LDC` + `SETP.EQ` +
+predicated `MOV`; sampled-image arrays require a warp-uniform descriptor
+offset while storage-image arrays may vary per lane.  The RTL SIMTCore latches
+that uniform TEX/TXL/TLD descriptor address from the active lane when the
+instruction issues; no ISA word changes.
+
 ### 5.3 Atomics
 
 `ATOM` (global) and `ATOMS` (shared) take an explicit scope and memory order:

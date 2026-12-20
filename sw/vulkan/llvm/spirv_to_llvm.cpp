@@ -489,11 +489,18 @@ struct Emitted {
     bool sampled_arrayed = false;
     bool sampled_cube = false;
     bool sampled_volume = false;
-    uint32_t tex_desc = 0;
+    // Constant-bank byte offset (an immediate) or an LLVM i32 expression for
+    // a dynamically selected image-array descriptor.
+    std::string tex_desc;
     // Opaque storage-image handle (`layout(rgba8) uniform image2D`): the
-    // constant-bank byte offset of the storage-image descriptor.
+    // constant-bank byte offset of the storage-image descriptor.  Array
+    // elements select their descriptor fields at runtime through the
+    // storage_image_*_array lowering.
     bool storage_image = false;
     uint32_t storage_desc = 0;
+    bool storage_array = false;
+    uint32_t storage_array_count = 0;
+    std::string storage_array_index;
     std::vector<Emitted> comps;
     // Matrix values are scalarised column-major into `comps` with `rows`
     // entries per column.  `matrix` keeps them distinct from vectors: the
@@ -560,8 +567,17 @@ struct Ptr {
     int32_t location = -1;
     uint32_t component = 0;
     uint32_t coop_tile = 0;
-    uint32_t tex_desc = 0;
+    std::string tex_desc;
     uint32_t storage_desc = 0;
+    bool storage_array = false;
+    uint32_t storage_array_count = 0;
+    std::string storage_array_index;
+    // G5.4 robust-buffer pointer provenance.  `base_llvm` is the original
+    // descriptor base pointer and `range_llvm` the descriptor byte range;
+    // `offset_expr` accumulates the total i64 byte offset from that base.
+    std::string base_llvm;
+    std::string range_llvm;
+    std::string offset_expr;
     // G2.10: a storage-buffer pointer is 16-byte aligned until a constant or
     // dynamic offset can break that guarantee.  Whole-vector 128-bit lowering
     // is only used while this holds (device allocations are >=16-byte aligned).
@@ -1348,15 +1364,56 @@ private:
                                     "separate sampler objects are not "
                                     "supported; declare a combined "
                                     "`sampler2D`");
-                    if (pt->kind != Type::SampledImage &&
-                        pt->kind != Type::Image)
+                    const Type* elem = pt;
+                    bool is_array = false;
+                    if (pt->kind == Type::RuntimeArray)
+                        return fail(error,
+                                    "runtime image descriptor arrays are not "
+                                    "supported; declare a fixed array size "
+                                    "(bounded descriptor arrays only)");
+                    if (pt->kind == Type::Array) {
+                        is_array = true;
+                        auto lit = array_lengths_.find(vt->elem);
+                        if (lit == array_lengths_.end() || lit->second == 0)
+                            return fail(error,
+                                        "descriptor array '" + label +
+                                            "' has an unknown length");
+                        if (lit->second > 32)
+                            return fail(error,
+                                        "descriptor array '" + label +
+                                            "' has " +
+                                            std::to_string(lit->second) +
+                                            " elements; the maximum is 32");
+                        elem = type_of(pt->elem);
+                    }
+                    if (!elem ||
+                        (elem->kind != Type::SampledImage &&
+                         elem->kind != Type::Image))
                         return fail(error, "UniformConstant variable '" +
                                                label +
                                                "' is not a sampled image");
-                    if (pt->kind == Type::Image &&
-                        pt->image_sampled == 2) {
-                        // Storage image (declared in assign_bindings; format
-                        // and dimensionality are checked there).
+                    const Type* image =
+                        elem->kind == Type::SampledImage
+                            ? type_of(elem->elem)
+                            : elem;
+                    if (!image || image->kind != Type::Image)
+                        return fail(error, "UniformConstant variable '" +
+                                               label +
+                                               "' has a bad image type");
+                    if (image->image_sampled == 2) {
+                        if (is_array && elem->kind != Type::Image)
+                            return fail(error,
+                                        "storage image array '" + label +
+                                            "' must be an array of "
+                                            "OpTypeImage");
+                        if (is_array) {
+                            uint32_t n = array_lengths_.at(vt->elem);
+                            if (n < 2)
+                                return fail(error,
+                                            "image descriptor array '" +
+                                                label +
+                                                "' must have 2..32 elements");
+                        }
                         if (storage_slots_.find(kv.first) ==
                             storage_slots_.end())
                             return fail(error,
@@ -1364,38 +1421,27 @@ private:
                                             "' is missing a descriptor slot");
                         break;
                     }
-                    const Type* sample_img = nullptr;
                     auto sampled_dim_ok = [](const Type* im) {
                         if (im->image_dim == 2)
                             return im->image_arrayed == 0;  // 3D (no array)
                         return im->image_dim == 1 || im->image_dim == 3;
                     };
-                    if (pt->kind == Type::Image) {
-                        sample_img = pt;
-                        if (!sampled_dim_ok(pt) || pt->image_depth > 1 ||
-                            pt->image_arrayed > 1 || pt->image_ms != 0 ||
-                            pt->image_sampled != 1)
+                    if (!sampled_dim_ok(image) || image->image_depth > 1 ||
+                        image->image_arrayed > 1 || image->image_ms != 0 ||
+                        image->image_sampled != 1)
+                        return fail(error,
+                                    "sampled image '" + label +
+                                        "' is outside the sampled "
+                                        "2D/array/cube/3D subset");
+                    if (is_array) {
+                        uint32_t n = array_lengths_.at(vt->elem);
+                        if (n < 2)
                             return fail(error,
-                                        "image '" + label +
-                                            "' is outside the sampled "
-                                            "2D/array/cube/3D subset");
-                    } else {
-                        const Type* it = type_of(pt->elem);
-                        if (!it || it->kind != Type::Image)
-                            return fail(error,
-                                        "sampled image '" + label +
-                                            "' has a bad image type");
-                        sample_img = it;
-                        if (!sampled_dim_ok(it) || it->image_depth > 1 ||
-                            it->image_arrayed > 1 || it->image_ms != 0 ||
-                            it->image_sampled != 1)
-                            return fail(error,
-                                        "sampled image '" + label +
-                                            "' is outside the sampled "
-                                            "2D/array/cube/3D subset");
+                                        "image descriptor array '" + label +
+                                            "' must have 2..32 elements");
                     }
                     bool sampled_int = false, sampled_signed = false;
-                    if (!sampled_type_info(sample_img, &sampled_int,
+                    if (!sampled_type_info(image, &sampled_int,
                                            &sampled_signed,
                                            "sampled image '" + label + "'",
                                            error))
@@ -1565,6 +1611,8 @@ private:
             bool sampled_arrayed = false;
             bool sampled_cube = false;
             bool sampled_volume = false;
+            bool sampled_depth = false;
+            bool image_array = false;
             uint32_t count;
         };
         std::vector<D> descs;
@@ -1576,6 +1624,9 @@ private:
             bool sampled_arrayed = false;
             bool sampled_cube = false;
             bool sampled_volume = false;
+            bool sampled_depth = false;
+            bool image_array = false;
+            uint32_t count = 1;
             if (v.storage == StorageUniformConstant) {
                 const Type* vt = type_of(v.type);
                 const Type* pt =
@@ -1588,82 +1639,88 @@ private:
                     return fail(error,
                                 "separate sampler objects are not supported; "
                                 "declare a combined `sampler2D`");
-                if (pt->kind == Type::SampledImage) {
-                    kind = aurora::BindingSlot::Kind::SampledImage;
-                    const Type* it = type_of(pt->elem);
-                    bool is_int = false, is_signed = false;
-                    if (!sampled_type_info(it, &is_int, &is_signed,
-                                           "sampled image '" + v.name + "'",
-                                           error))
-                        return false;
-                    sampled_arrayed = it && it->image_arrayed != 0;
-                    sampled_cube = it && it->image_dim == 3;
-                    sampled_volume = it && it->image_dim == 2;
-                    sampled = !is_int
-                                  ? aurora::BindingSlot::SampledType::Float
-                                  : (is_signed
-                                         ? aurora::BindingSlot::SampledType::Sint
-                                         : aurora::BindingSlot::SampledType::Uint);
-                } else if (pt->kind == Type::Image) {
-                    if (pt->image_sampled == 2) {
-                        // G5 storage image: one 2D layer, no MS, no array.
-                        // The only implemented texel format is RGBA8; the
-                        // SPIR-V Unknown format is mapped to RGBA8 because the
-                        // ICD only creates RGBA8 storage images.
-                        if (pt->image_dim != 1 || pt->image_depth != 0 ||
-                            pt->image_arrayed != 0 || pt->image_ms != 0)
-                            return fail(
-                                error,
-                                "storage image '" + v.name +
-                                    "' must be a non-arrayed, non-MS 2D image");
-                        if (pt->image_format != 0 && pt->image_format != 4)
-                            return fail(
-                                error,
-                                "storage image '" + v.name + "' format " +
-                                    std::to_string(pt->image_format) +
-                                    " is not supported (declare "
-                                    "`layout(rgba8) uniform image2D`; only "
-                                    "RGBA8_UNORM is implemented)");
-                        const Type* st = type_of(pt->elem);
-                        if (!st || st->kind != Type::Float || st->width != 32)
-                            return fail(
-                                error,
-                                "storage image '" + v.name +
-                                    "' must have a 32-bit float sampled type "
-                                    "(RGBA8 uses `image2D`, not `uimage2D`/"
-                                    "`iimage2D`)");
-                        kind = aurora::BindingSlot::Kind::StorageImage;
-                    } else {
-                        kind = aurora::BindingSlot::Kind::SampledImage;
-                        bool is_int = false, is_signed = false;
-                        if (!sampled_type_info(
-                                pt, &is_int, &is_signed,
-                                "sampled image '" + v.name + "'", error))
-                            return false;
-                        sampled_arrayed = pt->image_arrayed != 0;
-                        sampled_cube = pt->image_dim == 3;
-                        sampled_volume = pt->image_dim == 2;
-                        sampled =
-                            !is_int
-                                ? aurora::BindingSlot::SampledType::Float
-                                : (is_signed
-                                       ? aurora::BindingSlot::SampledType::Sint
-                                       : aurora::BindingSlot::SampledType::Uint);
-                    }
-                } else {
+                const Type* elem = pt;
+                if (pt->kind == Type::RuntimeArray)
+                    return fail(error,
+                                "runtime image descriptor arrays are not "
+                                "supported; declare a fixed array size "
+                                "(bounded descriptor arrays only)");
+                if (pt->kind == Type::Array) {
+                    auto lit = array_lengths_.find(vt->elem);
+                    if (lit == array_lengths_.end() || lit->second == 0)
+                        return fail(error,
+                                    "descriptor array '" + v.name +
+                                        "' has an unknown length");
+                    count = lit->second;
+                    if (count > 32)
+                        return fail(error,
+                                    "descriptor array '" + v.name +
+                                        "' has " + std::to_string(count) +
+                                        " elements; the maximum is 32");
+                    if (count < 2)
+                        return fail(error,
+                                    "image descriptor array '" + v.name +
+                                        "' must have 2..32 elements");
+                    image_array = true;
+                    elem = type_of(pt->elem);
+                }
+                if (!elem ||
+                    (elem->kind != Type::SampledImage &&
+                     elem->kind != Type::Image))
                     return fail(error,
                                 "UniformConstant variable is not an image");
+                const Type* image =
+                    elem->kind == Type::SampledImage ? type_of(elem->elem)
+                                                     : elem;
+                if (!image || image->kind != Type::Image)
+                    return fail(error,
+                                "UniformConstant variable has a bad image "
+                                "type");
+                if (image->image_sampled == 2) {
+                    if (image_array && elem->kind != Type::Image)
+                        return fail(error,
+                                    "storage image array '" + v.name +
+                                        "' must be an array of OpTypeImage");
+                    if (image->image_dim != 1 || image->image_depth != 0 ||
+                        image->image_arrayed != 0 || image->image_ms != 0)
+                        return fail(error,
+                                    "storage image '" + v.name +
+                                        "' must be a non-arrayed, non-MS 2D "
+                                        "image");
+                    if (image->image_format != 0 && image->image_format != 4)
+                        return fail(error,
+                                    "storage image '" + v.name + "' format " +
+                                        std::to_string(image->image_format) +
+                                        " is not supported (declare "
+                                        "`layout(rgba8) uniform image2D`; "
+                                        "only RGBA8_UNORM is implemented)");
+                    const Type* st = type_of(image->elem);
+                    if (!st || st->kind != Type::Float || st->width != 32)
+                        return fail(error,
+                                    "storage image '" + v.name +
+                                        "' must have a 32-bit float sampled "
+                                        "type (RGBA8 uses `image2D`, not "
+                                        "`uimage2D`/`iimage2D`)");
+                    kind = aurora::BindingSlot::Kind::StorageImage;
+                } else {
+                    kind = aurora::BindingSlot::Kind::SampledImage;
+                    bool is_int = false, is_signed = false;
+                    if (!sampled_type_info(
+                            image, &is_int, &is_signed,
+                            "sampled image '" + v.name + "'", error))
+                        return false;
+                    sampled_arrayed = image->image_arrayed != 0;
+                    sampled_cube = image->image_dim == 3;
+                    sampled_volume = image->image_dim == 2;
+                    sampled_depth = image->image_depth != 0;
+                    sampled =
+                        !is_int
+                            ? aurora::BindingSlot::SampledType::Float
+                            : (is_signed
+                                   ? aurora::BindingSlot::SampledType::Sint
+                                   : aurora::BindingSlot::SampledType::Uint);
                 }
-            } else if (v.storage != StorageStorageBuffer &&
-                       v.storage != StorageUniform) {
-                continue;
-            }
-            // Descriptor arrays: only the StorageBuffer storage class has an
-            // implemented array path (the constant-bank slot table).  A
-            // sampler/image array would need a per-element TEX/storage-image
-            // descriptor and is rejected loudly.
-            uint32_t count = 1;
-            if (v.storage == StorageStorageBuffer) {
+            } else if (v.storage == StorageStorageBuffer) {
                 const Type* vt = type_of(v.type);
                 const Type* pt =
                     vt && vt->kind == Type::Pointer ? type_of(vt->elem)
@@ -1688,16 +1745,8 @@ private:
                                         "' has " + std::to_string(count) +
                                         " elements; the maximum is 32");
                 }
-            } else if (v.storage == StorageUniformConstant) {
-                const Type* vt = type_of(v.type);
-                const Type* pt =
-                    vt && vt->kind == Type::Pointer ? type_of(vt->elem)
-                                                    : nullptr;
-                if (pt && (pt->kind == Type::Array ||
-                           pt->kind == Type::RuntimeArray))
-                    return fail(error,
-                                "descriptor arrays of sampled/storage images "
-                                "are not supported (use storage buffers)");
+            } else if (v.storage != StorageUniform) {
+                continue;
             }
             auto dit = decorations_.find(kv.first);
             if (dit == decorations_.end() || !dit->second.has_binding ||
@@ -1706,7 +1755,8 @@ private:
                                        "' is missing DescriptorSet/Binding");
             descs.push_back({dit->second.set, dit->second.binding, kv.first,
                              kind, sampled, sampled_arrayed, sampled_cube,
-                             sampled_volume, count});
+                             sampled_volume, sampled_depth, image_array,
+                             count});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
             if (a.set != b.set) return a.set < b.set;
@@ -1721,7 +1771,10 @@ private:
             slot.sampled_arrayed = descs[i].sampled_arrayed;
             slot.sampled_cube = descs[i].sampled_cube;
             slot.sampled_volume = descs[i].sampled_volume;
+            slot.sampled_depth = descs[i].sampled_depth;
             slot.count = descs[i].count;
+            const uint32_t extra_null =
+                descs[i].image_array ? 1u : 0u;
             if (!opts_.binding_offsets.empty()) {
                 auto it = opts_.binding_offsets.find({slot.set, slot.binding});
                 if (it == opts_.binding_offsets.end())
@@ -1733,16 +1786,34 @@ private:
                 slot.const_bank_offset = it->second;
             } else {
                 // Auto-assignment packs descriptor arrays into consecutive
-                // 16-byte slots.
+                // 16-byte slots.  An image array reserves one trailing null
+                // descriptor slot so an out-of-range dynamic index selects a
+                // valid zero descriptor.
                 static constexpr uint32_t kFirst = 0x100;
                 uint32_t cursor = kFirst;
                 for (size_t k = 0; k < i; ++k)
-                    cursor += 16 * descs[k].count;
+                    cursor += 16 * (descs[k].count +
+                                    (descs[k].image_array ? 1u : 0u));
                 slot.const_bank_offset = cursor;
             }
             if (slot.const_bank_offset < 0x100 ||
-                slot.const_bank_offset + 16 * slot.count > 0x800)
+                slot.const_bank_offset + 16 * (slot.count + extra_null) > 0x800)
                 return fail(error, "descriptor slot offset out of range");
+            const uint32_t slot_index =
+                (slot.const_bank_offset - abi::DESCRIPTOR_TABLE) /
+                abi::DESCRIPTOR_SLOT_BYTES;
+            if (descs[i].kind == aurora::BindingSlot::Kind::SampledImage &&
+                slot_index + slot.count + extra_null >
+                    abi::TEXTURE_DESCRIPTOR_MAX)
+                return fail(error,
+                            "sampled-image descriptor array exceeds the "
+                            "constant-bank TEX table");
+            if (descs[i].kind == aurora::BindingSlot::Kind::StorageImage &&
+                slot_index + slot.count + extra_null >
+                    abi::STORAGE_IMAGE_DESCRIPTOR_MAX)
+                return fail(error,
+                            "storage-image descriptor array exceeds the "
+                            "constant-bank storage-image table");
             bindings_.push_back(slot);
             if (descs[i].kind == aurora::BindingSlot::Kind::SampledImage)
                 texture_slots_[descs[i].id] = abi::texture_descriptor_offset(
@@ -1756,6 +1827,7 @@ private:
                 buffer_slots_[descs[i].id] = slot.const_bank_offset;
                 descriptor_counts_[descs[i].id] = descs[i].count;
             }
+            descriptor_counts_[descs[i].id] = descs[i].count;
         }
         return true;
     }
@@ -2373,6 +2445,13 @@ private:
                  "declare i32 @aurora.storage_image_load(i32, i32, i32)",
                  "declare void @aurora.storage_image_store(i32, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_dim(i32, i32)",
+                 "declare i32 @aurora.storage_image_load_array(i32, i32, i32, i32, i32)",
+                 "declare void @aurora.storage_image_store_array(i32, i32, i32, i32, i32, i32)",
+                 "declare i32 @aurora.storage_image_dim_array(i32, i32, i32, i32)",
+                 "declare i64 @aurora.buffer_range(i32)",
+                 "declare i64 @aurora.buffer_array_range(i32, i32, i32)",
+                 "declare ptr @aurora.null_load_ptr()",
+                 "declare ptr @aurora.null_store_ptr()",
                  "declare float @aurora.fabs(float)",
                  "declare float @aurora.fsqrt(float)",
                  "declare float @aurora.fmin(float, float)",
@@ -2526,7 +2605,18 @@ private:
                         p.storage_desc = sit->second;
                     } else {
                         p.space = Ptr::Space::SampledImage;
-                        p.tex_desc = texture_slots_.at(kv.first);
+                        p.tex_desc =
+                            std::to_string(texture_slots_.at(kv.first));
+                    }
+                    auto cit = descriptor_counts_.find(kv.first);
+                    if (cit != descriptor_counts_.end() && cit->second > 1) {
+                        const Type* at = type_of(p.cur_type);
+                        if (!at || at->kind != Type::Array)
+                            return fail(error,
+                                        "image descriptor array metadata "
+                                        "does not match the variable type");
+                        p.descriptor_array = true;
+                        p.descriptor_count = cit->second;
                     }
                     break;
                 }
@@ -2946,14 +3036,28 @@ private:
         if (!p->llvm.empty()) return;
         if (p->space == Ptr::Space::Storage) {
             auto it = buffer_slots_.find(p->var_id);
-            if (it != buffer_slots_.end())
+            if (it != buffer_slots_.end()) {
                 p->llvm = tmp_expr("call ptr @aurora.buffer(i32 " +
                                    std::to_string(it->second) + ")");
+                p->base_llvm = p->llvm;
+                if (opts_.robust_buffer_access) {
+                    p->range_llvm = tmp_expr(
+                        "call i64 @aurora.buffer_range(i32 " +
+                        std::to_string(it->second) + ")");
+                    if (p->offset_expr.empty()) p->offset_expr = "0";
+                }
+            }
         }
     }
 
     void flush_ptr(Ptr* p) {
         if (p->const_offset == 0 || p->llvm.empty()) return;
+        if (opts_.robust_buffer_access && !p->base_llvm.empty()) {
+            const std::string cur =
+                p->offset_expr.empty() ? "0" : p->offset_expr;
+            p->offset_expr = tmp_expr(
+                "add i64 " + cur + ", " + std::to_string(p->const_offset));
+        }
         const std::string t = new_tmp();
         os_ << "  " << t << " = getelementptr i8, ptr " << p->llvm << ", i64 "
             << p->const_offset << "\n";
@@ -2976,6 +3080,21 @@ private:
             p->dyn = scaled;
         } else {
             p->dyn = tmp_expr("add " + idx.ty + " " + p->dyn + ", " + scaled);
+        }
+        if (opts_.robust_buffer_access && !p->base_llvm.empty()) {
+            const std::string wide =
+                idx.ty == "i64"
+                    ? idx.text
+                    : tmp_expr("sext i32 " + idx.text + " to i64");
+            const std::string term =
+                stride == 1
+                    ? wide
+                    : tmp_expr("mul i64 " + wide + ", " +
+                               std::to_string(stride));
+            const std::string cur =
+                p->offset_expr.empty() ? "0" : p->offset_expr;
+            p->offset_expr =
+                tmp_expr("add i64 " + cur + ", " + term);
         }
         flush_ptr(p);
         const std::string t = new_tmp();
@@ -3002,7 +3121,58 @@ private:
             if (p.descriptor_array &&
                 (cur->kind == Type::Array ||
                  cur->kind == Type::RuntimeArray)) {
-                // The first index into a descriptor array selects a
+                Emitted idx;
+                if (!operand(idx_id, &idx, error)) return false;
+                if (idx.is_vector() || (idx.ty != "i32" && idx.ty != "i64"))
+                    return fail(error,
+                                "descriptor array index must be a 32/64-bit "
+                                "integer");
+                if (p.space == Ptr::Space::SampledImage) {
+                    auto tit = texture_slots_.find(p.var_id);
+                    if (tit == texture_slots_.end())
+                        return fail(error,
+                                    "sampled-image descriptor array has no "
+                                    "constant-bank slot");
+                    const uint32_t base_off = tit->second;
+                    const uint32_t null_off =
+                        base_off + p.descriptor_count *
+                                       aurora::abi::TEXTURE_DESCRIPTOR_BYTES;
+                    std::string idx32 = idx.text;
+                    std::string ok;
+                    if (idx.ty == "i64") {
+                        ok = tmp_expr("icmp ult i64 " + idx.text + ", " +
+                                      std::to_string(p.descriptor_count));
+                        idx32 = tmp_expr("trunc i64 " + idx.text + " to i32");
+                    } else {
+                        ok = tmp_expr("icmp ult i32 " + idx.text + ", " +
+                                      std::to_string(p.descriptor_count));
+                    }
+                    const std::string scaled = tmp_expr(
+                        "mul i32 " + idx32 + ", " +
+                        std::to_string(aurora::abi::TEXTURE_DESCRIPTOR_BYTES));
+                    const std::string off = tmp_expr(
+                        "add i32 " + scaled + ", " +
+                        std::to_string(base_off));
+                    p.tex_desc = tmp_expr(
+                        "select i1 " + ok + ", i32 " + off + ", i32 " +
+                        std::to_string(null_off));
+                    p.descriptor_array = false;
+                    p.cur_type = cur->elem;
+                    continue;
+                }
+                if (p.space == Ptr::Space::StorageImage) {
+                    std::string idx32 = idx.text;
+                    if (idx.ty == "i64")
+                        idx32 = tmp_expr("trunc i64 " + idx.text +
+                                         " to i32");
+                    p.storage_array = true;
+                    p.storage_array_count = p.descriptor_count;
+                    p.storage_array_index = idx32;
+                    p.descriptor_array = false;
+                    p.cur_type = cur->elem;
+                    continue;
+                }
+                // Storage-buffer descriptor array: the first index selects a
                 // constant-bank slot, not buffer memory.  AISA LDC has an
                 // immediate offset, so lower the selection to the
                 // @aurora.buffer_array intrinsic (LDC + SETP + predicated
@@ -3011,17 +3181,20 @@ private:
                 if (sit == buffer_slots_.end())
                     return fail(error,
                                 "descriptor array has no constant-bank slot");
-                Emitted idx;
-                if (!operand(idx_id, &idx, error)) return false;
-                if (idx.is_vector() || (idx.ty != "i32" && idx.ty != "i64"))
-                    return fail(error,
-                                "descriptor array index must be a 32/64-bit "
-                                "integer");
                 p.llvm = tmp_expr(
                     "call ptr @aurora.buffer_array(i32 " +
                     std::to_string(sit->second) + ", " + idx.ty + " " +
                     idx.text + ", i32 " +
                     std::to_string(p.descriptor_count) + ")");
+                if (opts_.robust_buffer_access) {
+                    p.base_llvm = p.llvm;
+                    p.range_llvm = tmp_expr(
+                        "call i64 @aurora.buffer_array_range(i32 " +
+                        std::to_string(sit->second) + ", " + idx.ty + " " +
+                        idx.text + ", i32 " +
+                        std::to_string(p.descriptor_count) + ")");
+                    p.offset_expr = "0";
+                }
                 p.descriptor_array = false;
                 p.cur_type = cur->elem;
                 continue;
@@ -4137,6 +4310,9 @@ private:
             Emitted e;
             e.storage_image = true;
             e.storage_desc = p.storage_desc;
+            e.storage_array = p.storage_array;
+            e.storage_array_count = p.storage_array_count;
+            e.storage_array_index = p.storage_array_index;
             e.uniform = true;
             values_[result_id] = e;
             return true;
@@ -4398,9 +4574,13 @@ private:
                     return fail(error,
                                 "128-bit vector load from a pointer with no "
                                 "base");
+                std::string load_ptr;
+                std::string guard_ok;
+                if (!robust_guard_ptr(q, 16, false, &load_ptr, &guard_ok))
+                    return false;
                 const std::string vty = f32 ? "<4 x float>" : "<4 x i32>";
                 const std::string vec = tmp_expr(
-                    "load " + vty + ", ptr " + q.llvm + ", align 16");
+                    "load " + vty + ", ptr " + load_ptr + ", align 16");
                 Emitted v;
                 v.ty = llvm_scalar(*et);
                 v.uniform = false;
@@ -4496,6 +4676,35 @@ private:
                            "float members");
     }
 
+    // G5.4 robust buffer access: select a valid scratch pointer when the
+    // descriptor-relative byte range [offset, offset + size) is outside the
+    // descriptor range (or the descriptor is null).  Loads select the
+    // zero-filled load scratch; stores/atomics select the discard scratch.
+    bool robust_guard_ptr(const Ptr& q, uint32_t size, bool store,
+                          std::string* out_ptr, std::string* out_ok) {
+        *out_ptr = q.llvm;
+        out_ok->clear();
+        if (!opts_.robust_buffer_access ||
+            q.space != Ptr::Space::Storage || q.base_llvm.empty() ||
+            q.range_llvm.empty())
+            return true;
+        const std::string off = q.offset_expr.empty() ? "0" : q.offset_expr;
+        const std::string in_range =
+            tmp_expr("icmp ule i64 " + off + ", " + q.range_llvm);
+        const std::string rem =
+            tmp_expr("sub i64 " + q.range_llvm + ", " + off);
+        const std::string fits =
+            tmp_expr("icmp uge i64 " + rem + ", " + std::to_string(size));
+        const std::string ok = tmp_expr("and i1 " + in_range + ", " + fits);
+        const std::string safe = tmp_expr(
+            std::string("call ptr ") +
+            (store ? "@aurora.null_store_ptr()" : "@aurora.null_load_ptr()"));
+        *out_ptr = tmp_expr("select i1 " + ok + ", ptr " + q.llvm +
+                            ", ptr " + safe);
+        *out_ok = ok;
+        return true;
+    }
+
     bool load_scalar(const Ptr& p, uint32_t type_id, Emitted* out,
                      std::string* error) {
         const Type* t = type_of(type_id);
@@ -4507,10 +4716,15 @@ private:
             return fail(error, "load from a pointer with no base");
         const std::string irty = promoted_ty(*t);
         if (irty.empty()) return fail(error, "unsupported load type");
+        std::string load_ptr;
+        std::string guard_ok;
+        if (!robust_guard_ptr(q, static_cast<uint32_t>(size_bytes(type_id)),
+                              false, &load_ptr, &guard_ok))
+            return false;
         const std::string name = new_tmp();
         if (t->kind == Type::Int && t->width < 32) {
             const std::string raw_ty = llvm_scalar(*t);
-            os_ << "  " << name << " = load " << raw_ty << ", ptr " << q.llvm
+            os_ << "  " << name << " = load " << raw_ty << ", ptr " << load_ptr
                 << ", align " << align_of(raw_ty) << "\n";
             const std::string ext = t->is_signed ? "sext " : "zext ";
             Emitted e;
@@ -4523,10 +4737,10 @@ private:
             return true;
         }
         if (t->kind == Type::Float && t->width == 16) {
-            os_ << "  " << name << " = load i16, ptr " << q.llvm
+            os_ << "  " << name << " = load i16, ptr " << load_ptr
                 << ", align 2\n";
         } else {
-            os_ << "  " << name << " = load " << irty << ", ptr " << q.llvm
+            os_ << "  " << name << " = load " << irty << ", ptr " << load_ptr
                 << ", align " << align_of(irty) << "\n";
         }
         Emitted e;
@@ -4650,6 +4864,10 @@ private:
                         return fail(error,
                                     "128-bit vector store to a pointer with no "
                                     "base");
+                    std::string store_ptr;
+                    std::string guard_ok;
+                    if (!robust_guard_ptr(q, 16, true, &store_ptr, &guard_ok))
+                        return false;
                     const std::string vty =
                         f32 ? "<4 x float>" : "<4 x i32>";
                     const std::string elem_ty = llvm_scalar(*et);
@@ -4664,8 +4882,8 @@ private:
                                        v.comp(c).text + ", i64 " +
                                        std::to_string(c));
                     }
-                    emit_line("store " + vty + " " + cur + ", ptr " + q.llvm +
-                              ", align 16");
+                    emit_line("store " + vty + " " + cur + ", ptr " +
+                              store_ptr + ", align 16");
                     return true;
                 }
             }
@@ -4697,32 +4915,38 @@ private:
         if (q.llvm.empty())
             return fail(error, "store to a pointer with no base");
         const Type* t = type_of(type_id);
+        std::string store_ptr;
+        std::string guard_ok;
+        if (!robust_guard_ptr(q, static_cast<uint32_t>(size_bytes(type_id)),
+                              true, &store_ptr, &guard_ok))
+            return false;
         if (t && t->kind == Type::Bool) {
             std::string lit = v.text;
             if (v.integer_constant) lit = v.integer ? "true" : "false";
             if (v.ty != "i1")
                 return fail(error, "bool store from non-i1 value");
-            emit_line("store i1 " + lit + ", ptr " + q.llvm + ", align 1");
+            emit_line("store i1 " + lit + ", ptr " + store_ptr + ", align 1");
             return true;
         }
         if (t && t->kind == Type::Int && t->width == 8) {
             const std::string tmp =
                 tmp_expr("trunc i32 " + v.text + " to i8");
-            emit_line("store i8 " + tmp + ", ptr " + q.llvm + ", align 1");
+            emit_line("store i8 " + tmp + ", ptr " + store_ptr + ", align 1");
             return true;
         }
         if (t && t->kind == Type::Int && t->width == 16) {
             const std::string tmp =
                 tmp_expr("trunc i32 " + v.text + " to i16");
-            emit_line("store i16 " + tmp + ", ptr " + q.llvm + ", align 2");
+            emit_line("store i16 " + tmp + ", ptr " + store_ptr + ", align 2");
             return true;
         }
         if (t && t->kind == Type::Float && t->width == 16) {
-            emit_line("store i16 " + v.text + ", ptr " + q.llvm + ", align 2");
+            emit_line("store i16 " + v.text + ", ptr " + store_ptr +
+                      ", align 2");
             return true;
         }
         if (v.ty == "i32" || v.ty == "float" || v.ty == "i64") {
-            emit_line("store " + v.ty + " " + v.text + ", ptr " + q.llvm +
+            emit_line("store " + v.ty + " " + v.text + ", ptr " + store_ptr +
                       ", align " + std::to_string(align_of(v.ty)));
             return true;
         }
@@ -4872,6 +5096,10 @@ private:
         flush_ptr(&q);
         if (q.llvm.empty())
             return fail(error, "atomic pointer has no base");
+        std::string atomic_ptr;
+        std::string atomic_ok;
+        if (!robust_guard_ptr(q, width / 8, true, &atomic_ptr, &atomic_ok))
+            return false;
         const std::string typ = width == 64 ? "6" :
             (is_signed ? "5" : "4");  // TYP_U64 / TYP_S32 / TYP_U32
         const std::string fn = width == 64 ? "@aurora.atomic_i64"
@@ -4879,15 +5107,20 @@ private:
         const std::string signed_arg =
             width == 64 ? ", i32 " + std::to_string(is_signed ? 1 : 0) : "";
         const std::string call =
-            "call " + ity + " " + fn + "(ptr " + q.llvm + ", " + ity + " " +
-            value_text + ", " + ity + " " + compare_text + ", i32 " +
+            "call " + ity + " " + fn + "(ptr " + atomic_ptr + ", " + ity +
+            " " + value_text + ", " + ity + " " + compare_text + ", i32 " +
             std::to_string(selector) + ", i32 " + typ + ", i32 " +
             std::to_string(scope) + ", i32 " + std::to_string(semantics) +
             signed_arg + ")";
+        std::string result = tmp_expr(call);
+        if (!atomic_ok.empty()) {
+            result = tmp_expr("select i1 " + atomic_ok + ", " + ity + " " +
+                              result + ", " + ity + " 0");
+        }
         Emitted e;
         e.ty = ity;
         e.uniform = false;
-        e.text = tmp_expr(call);
+        e.text = result;
         values_[result_id] = e;
         return true;
     }
@@ -6694,7 +6927,7 @@ private:
         const bool int_result = image.sampled_int;
         out.ty = int_result ? "i32" : "float";
         out.uniform = false;
-        const std::string desc = std::to_string(image.tex_desc);
+        const std::string desc = image.tex_desc;
         const std::string cx = coord.comp(0).text;
         const std::string cy = coord.comp(1).text;
         const std::string cz =
@@ -6971,7 +7204,7 @@ private:
         Emitted out;
         out.ty = "float";
         out.uniform = false;
-        const std::string desc = std::to_string(image.tex_desc);
+        const std::string desc = image.tex_desc;
         const std::string cx = coord.comp(0).text;
         const std::string cy = coord.comp(1).text;
         const std::string cz =
@@ -7109,20 +7342,20 @@ private:
                 ce.text = tmp_expr(
                     volume
                         ? "call i32 @aurora.texture_fetch_i32_3d(i32 " +
-                              std::to_string(image.tex_desc) + ", i32 " +
+                              image.tex_desc + ", i32 " +
                               coord.comp(0).text + ", i32 " +
                               coord.comp(1).text + ", i32 " +
                               coord.comp(2).text + ", i32 " +
                               std::to_string(c) + ")"
                         : (arrayed
                                ? "call i32 @aurora.texture_fetch_i32_array(i32 " +
-                                     std::to_string(image.tex_desc) + ", i32 " +
+                                     image.tex_desc + ", i32 " +
                                      coord.comp(0).text + ", i32 " +
                                      coord.comp(1).text + ", i32 " +
                                      coord.comp(2).text + ", i32 " +
                                      std::to_string(c) + ")"
                                : "call i32 @aurora.texture_fetch_i32(i32 " +
-                                     std::to_string(image.tex_desc) + ", i32 " +
+                                     image.tex_desc + ", i32 " +
                                      coord.comp(0).text + ", i32 " +
                                      coord.comp(1).text + ", i32 " +
                                      std::to_string(c) + ")"));
@@ -7130,20 +7363,20 @@ private:
                 ce.text = tmp_expr(
                     volume
                         ? "call float @aurora.texture_fetch_3d(i32 " +
-                              std::to_string(image.tex_desc) + ", i32 " +
+                              image.tex_desc + ", i32 " +
                               coord.comp(0).text + ", i32 " +
                               coord.comp(1).text + ", i32 " +
                               coord.comp(2).text + ", i32 " +
                               std::to_string(c) + ")"
                         : (arrayed
                                ? "call float @aurora.texture_fetch_array(i32 " +
-                                     std::to_string(image.tex_desc) + ", i32 " +
+                                     image.tex_desc + ", i32 " +
                                      coord.comp(0).text + ", i32 " +
                                      coord.comp(1).text + ", i32 " +
                                      coord.comp(2).text + ", i32 " +
                                      std::to_string(c) + ")"
                                : "call float @aurora.texture_fetch(i32 " +
-                                     std::to_string(image.tex_desc) + ", i32 " +
+                                     image.tex_desc + ", i32 " +
                                      coord.comp(0).text + ", i32 " +
                                      coord.comp(1).text + ", i32 " +
                                      std::to_string(c) + ")"));
@@ -7215,9 +7448,16 @@ private:
                         "not supported for storage images");
         if (!storage_image_coord(coord, error)) return false;
         const std::string word = tmp_expr(
-            "call i32 @aurora.storage_image_load(i32 " +
-            std::to_string(image.storage_desc) + ", i32 " +
-            coord.comp(0).text + ", i32 " + coord.comp(1).text + ")");
+            image.storage_array
+                ? "call i32 @aurora.storage_image_load_array(i32 " +
+                      std::to_string(image.storage_desc) +
+                      ", i32 " + std::to_string(image.storage_array_count) +
+                      ", i32 " + image.storage_array_index + ", i32 " +
+                      coord.comp(0).text + ", i32 " + coord.comp(1).text + ")"
+                : "call i32 @aurora.storage_image_load(i32 " +
+                      std::to_string(image.storage_desc) + ", i32 " +
+                      coord.comp(0).text + ", i32 " + coord.comp(1).text +
+                      ")");
         const std::string inv255 = float_literal_bits(0x3B808081u);  // 1/255
         Emitted out;
         out.ty = "float";
@@ -7294,10 +7534,18 @@ private:
                        ? channel
                        : tmp_expr("or i32 " + word + ", " + channel);
         }
-        emit_line("call void @aurora.storage_image_store(i32 " +
-                  std::to_string(image.storage_desc) + ", i32 " +
-                  coord.comp(0).text + ", i32 " + coord.comp(1).text +
-                  ", i32 " + word + ")");
+        emit_line(
+            image.storage_array
+                ? "call void @aurora.storage_image_store_array(i32 " +
+                      std::to_string(image.storage_desc) + ", i32 " +
+                      std::to_string(image.storage_array_count) + ", i32 " +
+                      image.storage_array_index + ", i32 " +
+                      coord.comp(0).text + ", i32 " + coord.comp(1).text +
+                      ", i32 " + word + ")"
+                : "call void @aurora.storage_image_store(i32 " +
+                      std::to_string(image.storage_desc) + ", i32 " +
+                      coord.comp(0).text + ", i32 " + coord.comp(1).text +
+                      ", i32 " + word + ")");
         return true;
     }
 
@@ -7327,9 +7575,15 @@ private:
             ce.ty = "i32";
             ce.uniform = false;
             ce.text = tmp_expr(
-                "call i32 @aurora.storage_image_dim(i32 " +
-                std::to_string(image.storage_desc) + ", i32 " +
-                std::to_string(c) + ")");
+                image.storage_array
+                    ? "call i32 @aurora.storage_image_dim_array(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 " +
+                          std::to_string(image.storage_array_count) +
+                          ", i32 " + image.storage_array_index + ", i32 " +
+                          std::to_string(c) + ")"
+                    : "call i32 @aurora.storage_image_dim(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 " +
+                          std::to_string(c) + ")");
             out.comps.push_back(ce);
         }
         values_[result_id] = out;

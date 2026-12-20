@@ -24,7 +24,8 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | Divergence / reconvergence | **Working (G2.4b)** | control-sensitive uniformity analysis on the optimized LLVM IR (a phi after a divergent merge is lane-varying even when every operand is uniform); structured non-uniform branches lower to AISA v2 `BSSY`/`BSYNC`, per-lane loop exits to `PBREAK`; nested-if/else, per-lane break and uniform-constant-phi differential vectors run on RefBackend and the RTL sim |
 | Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI; `discard`/`OpKill`, `FragCoord`, `FrontFacing`, flat/integer varyings, bounded `OpDPdx`/`OpDPdy`/`OpFwidth` |
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
-| Storage images | **Working (G5 compute increment, RGBA8)** | `layout(rgba8) uniform image2D` `imageLoad`/`imageStore`/`imageSize` lowered to guarded `LDG`/`STG`/`LDC` plus `@aurora.storage_image_{load,store,dim}`; RefBackend + RTL `storage_image` tests, exact byte comparison and robust OOB read/write |
+| Storage images | **Working (G5 compute increment + G5.4 image arrays, RGBA8)** | `layout(rgba8) uniform image2D` and bounded `image2D` descriptor arrays `imageLoad`/`imageStore`/`imageSize` lowered to guarded predicated `LDG`/`STG`/`LDC` plus `@aurora.storage_image_{load,store,dim}[_array]`; array field selection uses bounded `LDC`+`SETP.EQ`+predicated `MOV`; RefBackend + RTL `storage_image` and `robust_descriptor` tests, exact byte/word comparison, robust OOB/null read/write |
+| Robust buffer access / null descriptors | **Working (G5.4)** | `CompileOptions::robust_buffer_access` guards every storage-buffer load/store/atomic with `offset <= range && range - offset >= size` (`@aurora.buffer_range`/`buffer_array_range`, pointer `select` to `@aurora.null_load_ptr`/`null_store_ptr` scratch addresses); all-or-nothing scalar/64/128-bit accesses; OOB/null reads zero, stores/atomics discard/return zero; sampled-image descriptor arrays select base+index*48 with null fallback | core `robustImageAccess` and `VK_EXT_robustness2` `*2` modes are not advertised; runtime/sampler arrays and image arrays outside 2..32 rejected |
 | GLSL.std.450 | **Working (common subset)** | `FClamp/FMin/FMax/Sqrt/FAbs/Floor/Ceil/Trunc/Fract/SAbs/SSign` and signed/unsigned min/max/clamp plus `FindILsb/FindSMsb/FindUMsb` for 32/64-bit integers; `glsl_math`, `glsl_int`, `int64_ops` differentials |
 | Integer atomics | **Working (32/64-bit all selectors, global + shared)** | SPIR-V `OpAtomicIAdd/ISub/SMin/SMax/UMin/UMax/And/Or/Xor/Exchange/CompareExchange` over `StorageBuffer`/`Workgroup` pointers lower to AISA `ATOM`/`ATOMS`; `atomic.spv` runs on RefBackend and the RTL `SimBackend`; 64-bit global/shared all-selector forms lower to `ATOM`/`RED`/`ATOMS` `.U64` (with `.S64` signed MIN/MAX) and run on both backends (`atomic64.spv`, `atomic64_breadth.spv`); FP, sub-word and 16-byte atomics rejected |
 | `OpSwitch` | **Working (uniform selector)** | lowered to an equality/branch chain; `switch.comp` differential |
@@ -36,8 +37,9 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | Subgroup operations (wave32 compute) | **Working (bounded)** | SPIR-V `OpGroupNonUniform*` vote/ballot/ballot-bit/shuffle/quad/reduction/scan ops lower to AISA `VOTE.*`, `SHFL.*`, `MATCH.ANY`, `REDUX.*`, `POPC`/`CLZ`/`BREV` and bounded active-mask shuffle walks; subgroup builtins (`SubgroupSize`, `SubgroupMaxSize`, `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId`, `SubgroupMask` Eq/Ge/Gt/Le/Lt); `subgroup_*.spv` kernels run word-exact on RefBackend and the RTL `SimBackend`; clustered/partitioned and 64-bit/non-32-bit forms are rejected loudly |
 | Explicit-LOD / gradient sampling, 3D volume surface and ASTC breadth | **Working (G6.6r)** | `textureGrad` -> `TEX.GRAD` (including volume W gradients in `rc`), nonzero/dynamic float `textureLod` -> `TXL` (`ra+2` Lod, `ra+7` W/layer; compare+TXL rejected), constant Lod 0 preserved as `TEX`/`TLD`; 3D Dref implicit/explicit lowering tested via patched SPIR-V; all 14 ASTC LDR 2D footprints + HDR loud rejection; other storage-image formats/image atomics, Bias/Offset image operands and lane-varying `OpSwitch` remain rejected |
 
-CTest: **162 entries** (`ctest --test-dir build/vulkan --output-on-failure`,
-96 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); the RTL-simulator rows
+CTest: **175 entries / 106 `SKIP_RETURN_CODE` properties** when configured with
+`-DAURORA_SIM=<path>` (174/105 without the optional path; `ctest --test-dir
+build/vulkan --output-on-failure`); the RTL-simulator rows
 (including the subgroup, raw G3.3b and mem128 rows) skip with exit 77 without
 `aurora_sim`; the legacy matrix entries are listed under
 [Legacy](#legacy-out-of-product-scope).
@@ -361,10 +363,30 @@ Executed and tested (all through the LLVM path):
   `OpImageQuerySize`.  The handle is the constant-bank offset of the 32-byte
   storage-image descriptor (base/width/height/row pitch/format).  The front end
   emits `@aurora.storage_image_load/store/dim`; the AISA backend clamps the
-  coordinate into the extent and guards the access, so an OOB read yields zero
-  and an OOB write is discarded.  Image atomics (`OpImageTexelPointer`),
-  `OpImageQuerySizeLod`/`Levels`/`Samples` and other texel formats are
-  rejected with a diagnostic;
+  coordinate into the extent and guards the access with a predicated
+  `LDG`/`STG`, so an OOB or null (zero-extent) read yields zero and an OOB/null
+  write is discarded.  Fixed 2..32-element `image2D` arrays lower dynamic
+  indices to `@aurora.storage_image_load/store/dim_array`, which select each
+  descriptor field with bounded `LDC`+`SETP.EQ`+predicated `MOV`; an
+  out-of-range index selects the zero-extent null descriptor.  Image atomics
+  (`OpImageTexelPointer`), `OpImageQuerySizeLod`/`Levels`/`Samples`, runtime
+  arrays and other texel formats are rejected with a diagnostic;
+- robust buffer access / null descriptors (G5.4): with
+  `CompileOptions::robust_buffer_access`, every storage-buffer access computes
+  `offset <= descriptor_range && descriptor_range - offset >= access_size` from
+  the constant-bank descriptor slot (or selected array element) and lowers a
+  pointer `select` to a zero-load or discard-store scratch pointer loaded from
+  the constant-bank ABI fields `ROBUST_NULL_LOAD_ADDR`/`ROBUST_NULL_STORE_ADDR`
+  (`@aurora.buffer_range`, `@aurora.buffer_array_range`,
+  `@aurora.null_load_ptr`, `@aurora.null_store_ptr`, pointer `select`).  The
+  guard is all-or-nothing for scalar, 64-bit and 128-bit vector accesses and
+  also masks 32/64-bit atomic results to zero when out of range; SSA live-range
+  pressure stays within the existing 23-GPR budget.  Fixed 2..32 sampled-image
+  descriptor arrays compute `base + index*48` in the descriptor table and
+  select a trailing null descriptor for out-of-range indices; the TEX
+  descriptor operand may be a register (uniform within a wave) as well as an
+  immediate.  Null sampled-image descriptors are valid zero-texel descriptors
+  filled by the ICD; non-uniform sampled array indexing stays rejected/faulting;
 - `InstanceIndex`, clip/cull distance, image Bias/Offset/ConstOffset operands,
   nonzero/dynamic explicit Lod on integer sampled images, the remaining
   deferred 64-bit forms (saturating and 128-bit results, unstructured i64 CFG,
@@ -591,6 +613,18 @@ ctest --test-dir build/vulkan --output-on-failure        # 39 entries (13 RTL en
   `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` and `vkCmdCopyImageToBuffer`, and the RTL
   `storage_images_rtl` row executes it on `aurora_sim` (1-D 64×1 workgroup,
   2025 cycles, exact bytes).
+- G5.4 robust access/null descriptors and image descriptor arrays:
+  `robust_descriptor.spv` (dynamic 2-element storage-buffer array, scalar +
+  128-bit vector + 32-bit atomic, OOB/null reads/writes) compiles to 645 AISA
+  words with the robust guard and 204 without it; `image_arrays.spv` (2-element
+  sampled array, per-lane non-uniform storage-image arrays, null descriptors
+  and variable-count storage image array) compiles to 1,051 robust words.
+  `spirv_compiler` verifies metadata and runs the robust shader on RefBackend
+  (in-range, null and OOB cases exact), `llvm_compiler`/`sim_backend_unit`
+  cover the direct backend path, and `robust_descriptor_host`/
+  `robust_descriptor_rtl` execute exact byte/word checks through the ICD on
+  RefBackend and RTL.  Runtime/sampler image arrays and 1-element image arrays
+  reject loudly.
 - G5 general-compute atomics: `atomic.spv` (2 workgroups × 64 threads) runs
   13 concurrent atomics per invocation over three storage buffers plus
   workgroup memory; the test

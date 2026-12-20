@@ -114,6 +114,15 @@ constexpr uint32_t DESCRIPTOR_SLOT_BYTES = 16;
 constexpr uint32_t DESCRIPTOR_MAX_SLOTS = 96;     // 0x100..0x700
 constexpr uint32_t PUSH_CONSTANT = 0x800;         // up to 256 bytes
 constexpr uint32_t PUSH_CONSTANT_MAX_BYTES = 256;
+// G5.4 robust buffer access / null descriptors: two 64-byte device scratch
+// allocations whose addresses the ICD publishes here when the device enables
+// robustBufferAccess or nullDescriptor.  Out-of-range/null loads select the
+// zero-filled load scratch; out-of-range/null stores/atomics select the
+// read-never store scratch and discard their result.  The simulator relocates
+// both u64 addresses with the other constant-bank device pointers.
+constexpr uint32_t ROBUST_NULL_LOAD_ADDR = 0x1c00;   // u64 device address
+constexpr uint32_t ROBUST_NULL_STORE_ADDR = 0x1c08;  // u64 device address
+constexpr uint32_t ROBUST_NULL_SCRATCH_BYTES = 64;
 
 // Graphics-stage ABI (vertex/fragment shaders).  Descriptor slots live in the
 // normal table at DESCRIPTOR_TABLE and are filled for both stages.  The ICD

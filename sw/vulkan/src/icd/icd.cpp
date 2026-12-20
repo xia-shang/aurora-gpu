@@ -384,7 +384,9 @@ struct VkDescriptorSet_T {
     // entry is either unwritten or, when the layout declares
     // VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, deliberately unbound.
     std::map<uint64_t, AuroraBufferDesc> buffers;
-    std::map<uint32_t, AuroraImageDesc> images;
+    // Image/sampler descriptor arrays share the same (binding << 32 | element)
+    // key.  A present entry with valid=false is an explicit null descriptor.
+    std::map<uint64_t, AuroraImageDesc> images;
     // Effective element count for a variable-count binding (last binding).
     std::map<uint32_t, uint32_t> variable_counts;
 };
@@ -776,6 +778,17 @@ struct VkDevice_T {
     // VK_EXT_conditional_rendering: enabled extension + feature. Commands are
     // rejected loudly unless both are present.
     bool conditional_rendering = false;
+    // G5.4: enabled robustness features.  robust_buffer_access emits guarded
+    // storage-buffer accesses; null_descriptor additionally treats unwritten
+    // null descriptors as zero/discard resources.
+    bool robust_buffer_access = false;
+    bool null_descriptor = false;
+    // Lazy 64-byte zero-load and discard-store scratch allocations backing
+    // guarded buffer accesses, plus a 4 KiB zero texture backing null sampled
+    // image descriptors.  Released in vkDestroyDevice.
+    uint64_t robust_load_addr = 0;
+    uint64_t robust_store_addr = 0;
+    uint64_t zero_texel_addr = 0;
 };
 
 namespace {
@@ -933,6 +946,12 @@ VkPhysicalDevice_T* physical_device() {
         // descriptor-indexing extension adds the non-uniform/partial/variable
         // binding flags below.
         f.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
+        // G5.4: image arrays support dynamically uniform sampled indexing and
+        // per-lane storage-image indexing; null/out-of-range buffer accesses
+        // return zero / discard stores when robustBufferAccess is enabled.
+        f.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+        f.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
+        f.robustBufferAccess = VK_TRUE;
         // G6.9b: the occlusion counter is exact (64-bit accumulation), so the
         // precise occlusion-query control flag is supported and advertised.
         f.occlusionQueryPrecise = VK_TRUE;
@@ -1650,6 +1669,7 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_EXT_vertex_attribute_divisor", 3},
     {"VK_EXT_descriptor_indexing", 2},
     {"VK_EXT_conditional_rendering", 2},
+    {"VK_EXT_robustness2", 1},
     {"VK_KHR_buffer_device_address", 1},
     {"VK_KHR_cooperative_matrix", 2},
 };
@@ -2357,6 +2377,14 @@ VkResult assign_pipeline_layout_slots(VkPipelineLayout_T* layout) {
                   if (x.set != y.set) return x.set < y.set;
                   return x.binding < y.binding;
               });
+    auto image_array_extra = [](const LayoutBinding* lb) -> uint32_t {
+        const bool image_array =
+            (lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+             lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) &&
+            lb->count > 1;
+        return image_array ? 1u : 0u;
+    };
     uint32_t slots = 0;
     for (const B& b : bindings) {
         const LayoutBinding* lb = find_layout_binding(layout, b.set, b.binding);
@@ -2364,7 +2392,7 @@ VkResult assign_pipeline_layout_slots(VkPipelineLayout_T* layout) {
             ICD_ERROR("internal error: missing layout binding");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        slots += lb->count ? lb->count : 1;
+        slots += (lb->count ? lb->count : 1) + image_array_extra(lb);
     }
     if (slots > aurora::abi::DESCRIPTOR_MAX_SLOTS) {
         ICD_ERROR("pipeline layout uses %u descriptor slots, max is %u", slots,
@@ -2374,10 +2402,28 @@ VkResult assign_pipeline_layout_slots(VkPipelineLayout_T* layout) {
     uint32_t cursor = 0;
     for (const B& b : bindings) {
         const LayoutBinding* lb = find_layout_binding(layout, b.set, b.binding);
+        const uint32_t stride =
+            (lb->count ? lb->count : 1) + image_array_extra(lb);
+        if (lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+            lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+            if (cursor + stride > aurora::abi::TEXTURE_DESCRIPTOR_MAX) {
+                ICD_ERROR("pipeline layout sampled-image descriptors end at "
+                          "slot %u, max is %u", cursor + stride,
+                          aurora::abi::TEXTURE_DESCRIPTOR_MAX);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+            cursor + stride > aurora::abi::STORAGE_IMAGE_DESCRIPTOR_MAX) {
+            ICD_ERROR("pipeline layout storage-image descriptors end at slot "
+                      "%u, max is %u", cursor + stride,
+                      aurora::abi::STORAGE_IMAGE_DESCRIPTOR_MAX);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         layout->slot_offsets[{b.set, b.binding}] =
             aurora::abi::DESCRIPTOR_TABLE +
             cursor * aurora::abi::DESCRIPTOR_SLOT_BYTES;
-        cursor += lb->count ? lb->count : 1;
+        cursor += stride;
     }
     return VK_SUCCESS;
 }
@@ -2474,12 +2520,14 @@ bool resolve_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
 }
 
 bool resolve_image_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
-                              AuroraImageDesc* out) {
+                              uint32_t element, AuroraImageDesc* out) {
     for (const auto& kv : cmd.sets) {
         if (kv.first != set) continue;
         VkDescriptorSet_T* ds = kv.second;
         if (!ds || ds->h.magic != kMagic) return false;
-        auto it = ds->images.find(binding);
+        const uint64_t key =
+            (static_cast<uint64_t>(binding) << 32) | element;
+        auto it = ds->images.find(key);
         if (it == ds->images.end()) return false;
         *out = it->second;
         return true;
@@ -2487,108 +2535,122 @@ bool resolve_image_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
     return false;
 }
 
-// Fills the descriptor-table slot and (for image bindings) the class-5 TEX
-// descriptor every shader command bank needs.  Shared by vkCmdDispatch and
-// vkCmdDraw so both paths validate layouts and image usage identically.
+bool ensure_robust_scratch(VkDevice_T* device, std::string* error) {
+    if (!device->robust_load_addr) {
+        std::string err;
+        device->robust_load_addr =
+            device->memory.allocate(aurora::abi::ROBUST_NULL_SCRATCH_BYTES, 64,
+                                    &err);
+        if (!device->robust_load_addr) {
+            *error = "robust buffer scratch allocation failed: " + err;
+            return false;
+        }
+    }
+    if (!device->robust_store_addr) {
+        std::string err;
+        device->robust_store_addr =
+            device->memory.allocate(aurora::abi::ROBUST_NULL_SCRATCH_BYTES, 64,
+                                    &err);
+        if (!device->robust_store_addr) {
+            *error = "robust buffer scratch allocation failed: " + err;
+            return false;
+        }
+    }
+    return true;
+}
+
+uint64_t ensure_zero_texel(VkDevice_T* device, std::string* error) {
+    if (device->zero_texel_addr) return device->zero_texel_addr;
+    std::string err;
+    const uint64_t base = device->memory.allocate(4096, 64, &err);
+    if (!base) {
+        *error = "null sampled-image descriptor allocation failed: " + err;
+        return 0;
+    }
+    device->zero_texel_addr = base;
+    return base;
+}
+
+// Conservative null sampled-image descriptor: a valid 1x1 descriptor over a
+// zero-filled 4 KiB device page with nearest/clamp sampling, format matching
+// the shader's sampled type (R8_UNORM + compare NEVER for shadow samplers),
+// and the binding's array/cube/volume shape so normal sampling returns zero
+// and in-range texel fetches return zero.  Out-of-range layer/volume
+// coordinates still follow the documented deterministic code-3 policy.
+bool fill_null_sampled_descriptor(VkDevice_T* device,
+                                  const aurora::BindingSlot& b,
+                                  uint32_t tex,
+                                  std::vector<uint8_t>* constants,
+                                  std::string* error) {
+    if (static_cast<uint64_t>(tex) +
+            aurora::abi::TEXTURE_DESCRIPTOR_BYTES >
+        constants->size()) {
+        *error = "null TEX descriptor offset is outside the constant bank";
+        return false;
+    }
+    const uint64_t base = ensure_zero_texel(device, error);
+    if (!base) return false;
+    uint8_t* d = constants->data() + tex;
+    std::memset(d, 0, aurora::abi::TEXTURE_DESCRIPTOR_BYTES);
+    const uint32_t one = 1;
+    const uint32_t height = 1;
+    const uint32_t row_pitch = 4;
+    uint32_t format = aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM;
+    if (b.sampled_depth)
+        format = aurora::abi::TEXTURE_FORMAT_R8_UNORM;
+    else if (b.sampled == aurora::BindingSlot::SampledType::Uint)
+        format = aurora::abi::TEXTURE_FORMAT_RGBA8_UINT;
+    else if (b.sampled == aurora::BindingSlot::SampledType::Sint)
+        format = aurora::abi::TEXTURE_FORMAT_RGBA8_SINT;
+    uint32_t high_word = 0;
+    uint32_t flags = 0;
+    if (b.sampled_volume) {
+        high_word = aurora::abi::TEXTURE_MAX_DEPTH;
+        flags |= aurora::abi::TEXTURE_FLAG_VOLUME;
+    } else if (b.sampled_cube) {
+        high_word = b.sampled_arrayed ? aurora::abi::TEXTURE_CUBE_MAX_LAYERS
+                                      : aurora::abi::TEXTURE_CUBE_FACES;
+        flags |= aurora::abi::TEXTURE_FLAG_CUBE;
+        if (b.sampled_arrayed) flags |= aurora::abi::TEXTURE_FLAG_ARRAYED;
+    } else if (b.sampled_arrayed) {
+        high_word = aurora::abi::TEXTURE_MAX_LAYERS;
+        flags |= aurora::abi::TEXTURE_FLAG_ARRAYED;
+    }
+    if (b.sampled_depth) {
+        flags |= aurora::abi::TEXTURE_FLAG_COMPARE;
+        // compare_op = VK_COMPARE_OP_NEVER (0): a shadow comparison yields
+        // false/zero.
+    }
+    const uint32_t mip_word = (1u & 0xFFFFu) | (high_word << 16);
+    std::memcpy(d + aurora::abi::TEXTURE_TEXEL_BASE, &base, 8);
+    std::memcpy(d + aurora::abi::TEXTURE_WIDTH, &one, 4);
+    std::memcpy(d + aurora::abi::TEXTURE_HEIGHT, &height, 4);
+    std::memcpy(d + aurora::abi::TEXTURE_ROW_PITCH, &row_pitch, 4);
+    std::memcpy(d + aurora::abi::TEXTURE_FORMAT, &format, 4);
+    std::memcpy(d + aurora::abi::TEXTURE_MIP_COUNT, &mip_word, 4);
+    std::memcpy(d + aurora::abi::TEXTURE_FLAGS, &flags, 4);
+    return true;
+}
+
 VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                    const VkPipeline_T* p,
                                    std::vector<uint8_t>* constants,
                                    std::string* error) {
-    (void)device;
-    for (const aurora::BindingSlot& b : p->used_bindings) {
-        AuroraImageDesc img;
-        if (b.kind == aurora::BindingSlot::Kind::StorageImage) {
-            if (!resolve_image_descriptor(cmd, b.set, b.binding, &img) ||
-                !img.valid || img.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-                !img.view || !img.view->image || !img.view->image->bound) {
-                *error = "descriptor set " + std::to_string(b.set) +
-                         " binding " + std::to_string(b.binding) +
-                         " is not a bound storage image";
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            VkImage_T* image = img.view->image;
-            if (img.view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
-                image->info.arrayLayers != 1) {
-                *error = "storage image descriptor requires a non-arrayed 2D "
-                         "view";
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if ((image->info.usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0) {
-                *error = "image for descriptor set " + std::to_string(b.set) +
-                         " binding " + std::to_string(b.binding) +
-                         " lacks VK_IMAGE_USAGE_STORAGE_BIT";
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (image->layout != VK_IMAGE_LAYOUT_GENERAL) {
-                *error = "storage image for descriptor set " +
-                         std::to_string(b.set) + " binding " +
-                         std::to_string(b.binding) + " is in layout " +
-                         std::to_string(static_cast<int>(image->layout)) +
-                         "; transition it to GENERAL before dispatch";
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const uint32_t fmt = image->info.format == VK_FORMAT_R8G8B8A8_UNORM
-                                     ? aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM
-                                     : 0xFFFFFFFFu;
-            if (fmt != aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM ||
-                image->info.mipLevels != 1 ||
-                image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
-                *error = "storage image must be 1x, mipLevels=1 RGBA8_UNORM";
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const uint32_t desc = aurora::abi::storage_image_descriptor_offset(
-                b.const_bank_offset);
-            if (static_cast<uint64_t>(desc) +
-                    aurora::abi::STORAGE_IMAGE_DESCRIPTOR_BYTES >
-                constants->size()) {
-                *error = "storage-image descriptor offset is outside the "
-                         "constant bank";
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const uint64_t base = image->device_address;
-            const uint32_t width = image->info.extent.width;
-            const uint32_t height = image->info.extent.height;
-            const uint32_t row_pitch = static_cast<uint32_t>(image->row_pitch);
-            const uint32_t zero = 0;
-            uint8_t* d = constants->data() + desc;
-            std::memcpy(d + aurora::abi::STORAGE_IMAGE_BASE, &base, 8);
-            std::memcpy(d + aurora::abi::STORAGE_IMAGE_WIDTH, &width, 4);
-            std::memcpy(d + aurora::abi::STORAGE_IMAGE_HEIGHT, &height, 4);
-            std::memcpy(d + aurora::abi::STORAGE_IMAGE_ROW_PITCH, &row_pitch,
-                        4);
-            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FORMAT, &fmt, 4);
-            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS, &zero, 4);
-            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS + 4, &zero, 4);
-            // Also publish the image range in the ordinary descriptor slot so
-            // the address is visible if the shader ever loads it as a buffer.
-            std::memcpy(constants->data() + b.const_bank_offset, &base, 8);
-            std::memcpy(constants->data() + b.const_bank_offset + 8,
-                        &image->size, 8);
-            continue;
-        }
-        if (b.kind == aurora::BindingSlot::Kind::SampledImage) {
-            const bool is_image =
-                resolve_image_descriptor(cmd, b.set, b.binding, &img);
-            if (!is_image) {
-                *error = "descriptor set " + std::to_string(b.set) +
-                         " binding " + std::to_string(b.binding) +
-                         " is not a bound sampled image";
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (img.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
-                img.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
-                *error = "descriptor set " + std::to_string(b.set) +
-                         " binding " + std::to_string(b.binding) +
-                         " is not a sampled-image descriptor";
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (!img.valid || !img.view || !img.view->image ||
-                !img.view->image->bound) {
-                *error = "descriptor set " + std::to_string(b.set) +
-                         " binding " + std::to_string(b.binding) +
-                         " is not a bound sampled image";
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
+    if (device->robust_buffer_access || device->null_descriptor) {
+        if (!ensure_robust_scratch(device, error))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        const uint64_t load_addr = device->robust_load_addr;
+        const uint64_t store_addr = device->robust_store_addr;
+        std::memcpy(constants->data() + aurora::abi::ROBUST_NULL_LOAD_ADDR,
+                    &load_addr, 8);
+        std::memcpy(constants->data() + aurora::abi::ROBUST_NULL_STORE_ADDR,
+                    &store_addr, 8);
+    }
+    const uint64_t zero = 0;
+
+    auto fill_sampled_valid = [&](uint32_t slot_off,
+                                  const aurora::BindingSlot& b,
+                                  const AuroraImageDesc& img) -> VkResult {
             VkImage_T* image = img.view->image;
             const bool view_cube =
                 img.view->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
@@ -2769,7 +2831,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 }
             }
             const uint32_t tex = aurora::abi::texture_descriptor_offset(
-                b.const_bank_offset);
+                slot_off);
             if (static_cast<uint64_t>(tex) +
                     aurora::abi::TEXTURE_DESCRIPTOR_BYTES >
                 constants->size()) {
@@ -3063,35 +3125,236 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             // shader that loads the slot as a buffer address sees a valid (if
             // unused) range rather than a stale value.
             const uint64_t image_base = image->device_address;
-            std::memcpy(constants->data() + b.const_bank_offset, &image_base,
+            std::memcpy(constants->data() + slot_off, &image_base,
                         8);
-            std::memcpy(constants->data() + b.const_bank_offset + 8,
+            std::memcpy(constants->data() + slot_off + 8,
                         &image->size, 8);
-            continue;
-        }
-        // Storage/uniform buffers (possibly a descriptor array).  The
-        // compiler reserves one 16-byte slot per element; the last binding
-        // may allocate fewer elements than the layout maximum (variable
-        // descriptor count), in which case the remaining slots stay zero.
+            return VK_SUCCESS;
+    };
+
+    auto fill_storage_valid = [&](uint32_t slot_off,
+                                  const aurora::BindingSlot& b,
+                                  const AuroraImageDesc& img) -> VkResult {
+            VkImage_T* image = img.view->image;
+            if (img.view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+                image->info.arrayLayers != 1) {
+                *error = "storage image descriptor requires a non-arrayed 2D "
+                         "view";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if ((image->info.usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0) {
+                *error = "image for descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         " lacks VK_IMAGE_USAGE_STORAGE_BIT";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (image->layout != VK_IMAGE_LAYOUT_GENERAL) {
+                *error = "storage image for descriptor set " +
+                         std::to_string(b.set) + " binding " +
+                         std::to_string(b.binding) + " is in layout " +
+                         std::to_string(static_cast<int>(image->layout)) +
+                         "; transition it to GENERAL before dispatch";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint32_t fmt = image->info.format == VK_FORMAT_R8G8B8A8_UNORM
+                                     ? aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM
+                                     : 0xFFFFFFFFu;
+            if (fmt != aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM ||
+                image->info.mipLevels != 1 ||
+                image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+                *error = "storage image must be 1x, mipLevels=1 RGBA8_UNORM";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint32_t desc = aurora::abi::storage_image_descriptor_offset(
+                slot_off);
+            if (static_cast<uint64_t>(desc) +
+                    aurora::abi::STORAGE_IMAGE_DESCRIPTOR_BYTES >
+                constants->size()) {
+                *error = "storage-image descriptor offset is outside the "
+                         "constant bank";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint64_t base = image->device_address;
+            const uint32_t width = image->info.extent.width;
+            const uint32_t height = image->info.extent.height;
+            const uint32_t row_pitch = static_cast<uint32_t>(image->row_pitch);
+            const uint32_t zero = 0;
+            uint8_t* d = constants->data() + desc;
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_BASE, &base, 8);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_WIDTH, &width, 4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_HEIGHT, &height, 4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_ROW_PITCH, &row_pitch,
+                        4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FORMAT, &fmt, 4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS, &zero, 4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS + 4, &zero, 4);
+            // Also publish the image range in the ordinary descriptor slot so
+            // the address is visible if the shader ever loads it as a buffer.
+            std::memcpy(constants->data() + slot_off, &base, 8);
+            std::memcpy(constants->data() + slot_off + 8,
+                        &image->size, 8);
+            return VK_SUCCESS;
+    };
+
+    for (const aurora::BindingSlot& b : p->used_bindings) {
         const uint32_t bc = b.count ? b.count : 1;
         uint32_t effective = bc;
+        bool partially_bound = false;
         for (const auto& kv : cmd.sets) {
             if (kv.first != b.set) continue;
             VkDescriptorSet_T* ds = kv.second;
             if (!ds || ds->h.magic != kMagic) continue;
             auto vit = ds->variable_counts.find(b.binding);
             if (vit != ds->variable_counts.end()) effective = vit->second;
-        }
-        bool partially_bound = false;
-        for (const auto& kv : cmd.sets) {
-            if (kv.first != b.set) continue;
-            VkDescriptorSet_T* ds = kv.second;
-            if (!ds || ds->h.magic != kMagic || !ds->layout) continue;
+            if (!ds->layout) continue;
             for (const LayoutBinding& lb : ds->layout->bindings)
                 if (lb.binding == b.binding &&
                     (lb.flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT))
                     partially_bound = true;
         }
+        auto allow_null_at = [&](uint32_t e) {
+            return partially_bound || device->null_descriptor || e >= effective;
+        };
+        if (b.kind == aurora::BindingSlot::Kind::StorageImage) {
+            for (uint32_t e = 0; e < bc; ++e) {
+                const uint32_t slot_off =
+                    b.const_bank_offset +
+                    e * aurora::abi::DESCRIPTOR_SLOT_BYTES;
+                if (slot_off + aurora::abi::DESCRIPTOR_SLOT_BYTES >
+                    constants->size()) {
+                    *error = "storage-image descriptor slot is outside the "
+                             "constant bank";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                AuroraImageDesc img;
+                const bool ok =
+                    resolve_image_descriptor(cmd, b.set, b.binding, e, &img) &&
+                    img.valid && img.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                    img.view && img.view->image && img.view->image->bound;
+                if (!ok) {
+                    if (allow_null_at(e)) {
+                        const uint32_t desc =
+                            aurora::abi::storage_image_descriptor_offset(
+                                slot_off);
+                        if (static_cast<uint64_t>(desc) +
+                                aurora::abi::STORAGE_IMAGE_DESCRIPTOR_BYTES >
+                            constants->size()) {
+                            *error = "storage-image descriptor offset is "
+                                     "outside the constant bank";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        std::memset(constants->data() + desc, 0,
+                                    aurora::abi::STORAGE_IMAGE_DESCRIPTOR_BYTES);
+                        std::memcpy(constants->data() + slot_off, &zero, 8);
+                        std::memcpy(constants->data() + slot_off + 8, &zero, 8);
+                        continue;
+                    }
+                    *error = "descriptor set " + std::to_string(b.set) +
+                             " binding " + std::to_string(b.binding) +
+                             " element " + std::to_string(e) +
+                             " is not a bound storage image";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const VkResult r = fill_storage_valid(slot_off, b, img);
+                if (r != VK_SUCCESS) return r;
+            }
+            if (bc > 1) {
+                const uint32_t slot_off =
+                    b.const_bank_offset +
+                    bc * aurora::abi::DESCRIPTOR_SLOT_BYTES;
+                if (slot_off + aurora::abi::DESCRIPTOR_SLOT_BYTES >
+                    constants->size()) {
+                    *error = "storage-image null slot is outside the constant "
+                             "bank";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const uint32_t desc =
+                    aurora::abi::storage_image_descriptor_offset(slot_off);
+                if (static_cast<uint64_t>(desc) +
+                        aurora::abi::STORAGE_IMAGE_DESCRIPTOR_BYTES >
+                    constants->size()) {
+                    *error = "storage-image null descriptor offset is outside "
+                             "the constant bank";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                std::memset(constants->data() + desc, 0,
+                            aurora::abi::STORAGE_IMAGE_DESCRIPTOR_BYTES);
+                std::memcpy(constants->data() + slot_off, &zero, 8);
+                std::memcpy(constants->data() + slot_off + 8, &zero, 8);
+            }
+            continue;
+        }
+        if (b.kind == aurora::BindingSlot::Kind::SampledImage) {
+            for (uint32_t e = 0; e < bc; ++e) {
+                const uint32_t slot_off =
+                    b.const_bank_offset +
+                    e * aurora::abi::DESCRIPTOR_SLOT_BYTES;
+                if (slot_off + aurora::abi::DESCRIPTOR_SLOT_BYTES >
+                    constants->size()) {
+                    *error = "sampled-image descriptor slot is outside the "
+                             "constant bank";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                AuroraImageDesc img;
+                const bool found =
+                    resolve_image_descriptor(cmd, b.set, b.binding, e, &img);
+                if (!found || !img.valid) {
+                    if (allow_null_at(e)) {
+                        const uint32_t tex =
+                            aurora::abi::texture_descriptor_offset(slot_off);
+                        if (!fill_null_sampled_descriptor(device, b, tex,
+                                                          constants, error))
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        std::memcpy(constants->data() + slot_off, &zero, 8);
+                        std::memcpy(constants->data() + slot_off + 8, &zero, 8);
+                        continue;
+                    }
+                    *error = "descriptor set " + std::to_string(b.set) +
+                             " binding " + std::to_string(b.binding) +
+                             " element " + std::to_string(e) +
+                             " is not a bound sampled image";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (img.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                    img.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                    *error = "descriptor set " + std::to_string(b.set) +
+                             " binding " + std::to_string(b.binding) +
+                             " element " + std::to_string(e) +
+                             " is not a sampled-image descriptor";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (!img.view || !img.view->image ||
+                    !img.view->image->bound) {
+                    *error = "descriptor set " + std::to_string(b.set) +
+                             " binding " + std::to_string(b.binding) +
+                             " element " + std::to_string(e) +
+                             " is not a bound sampled image";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const VkResult r = fill_sampled_valid(slot_off, b, img);
+                if (r != VK_SUCCESS) return r;
+            }
+            if (bc > 1) {
+                const uint32_t slot_off =
+                    b.const_bank_offset +
+                    bc * aurora::abi::DESCRIPTOR_SLOT_BYTES;
+                if (slot_off + aurora::abi::DESCRIPTOR_SLOT_BYTES >
+                    constants->size()) {
+                    *error = "sampled-image null slot is outside the constant "
+                             "bank";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const uint32_t tex =
+                    aurora::abi::texture_descriptor_offset(slot_off);
+                if (!fill_null_sampled_descriptor(device, b, tex, constants,
+                                                  error))
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                std::memcpy(constants->data() + slot_off, &zero, 8);
+                std::memcpy(constants->data() + slot_off + 8, &zero, 8);
+            }
+            continue;
+        }
+        // Storage/uniform buffers (possibly a descriptor array).
         for (uint32_t e = 0; e < bc; ++e) {
             const uint32_t slot_off =
                 b.const_bank_offset + e * aurora::abi::DESCRIPTOR_SLOT_BYTES;
@@ -3105,14 +3368,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 e < effective &&
                 resolve_descriptor(cmd, b.set, b.binding, e, &d) && d.valid;
             if (!present) {
-                if (partially_bound ||
-                    (e >= effective &&
-                     b.const_bank_offset + bc *
-                             aurora::abi::DESCRIPTOR_SLOT_BYTES <=
-                         constants->size())) {
-                    // Unwritten/partially bound element: zero is a faulting
-                    // address, so an unguarded shader access fails loudly.
-                    const uint64_t zero = 0;
+                if (allow_null_at(e)) {
                     std::memcpy(constants->data() + slot_off, &zero, 8);
                     std::memcpy(constants->data() + slot_off + 8, &zero, 8);
                     continue;
@@ -9268,6 +9524,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->descriptorIndexing = VK_TRUE;
                 f->shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
                 f->descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                f->shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+                f->descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+                f->descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
                 f->descriptorBindingPartiallyBound = VK_TRUE;
                 f->descriptorBindingVariableDescriptorCount = VK_TRUE;
                 // BDA needs 64-bit address arithmetic, which only the host
@@ -9387,6 +9646,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
                 f->shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
                 f->descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                // G5.4 image arrays: dynamic sampled images are warp-uniform
+                // (non-uniform stays false); storage-image arrays select
+                // per lane; partial/variable/update-after-bind extend to both.
+                f->shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+                f->descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+                f->descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
                 f->descriptorBindingPartiallyBound = VK_TRUE;
                 f->descriptorBindingVariableDescriptorCount = VK_TRUE;
                 break;
@@ -9398,6 +9663,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
                 f->bufferDeviceAddress =
                     sim_backend_requested() ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceRobustness2FeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+                f->nullDescriptor = VK_TRUE;
+                f->robustBufferAccess2 = VK_FALSE;
+                f->robustImageAccess2 = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: {
@@ -9541,9 +9817,27 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     g_physical.props.limits.maxPerStageDescriptorStorageBuffers;
                 p->maxDescriptorSetUpdateAfterBindStorageBuffers =
                     g_physical.props.limits.maxDescriptorSetStorageBuffers;
+                p->maxPerStageDescriptorUpdateAfterBindSampledImages =
+                    g_physical.props.limits.maxPerStageDescriptorSampledImages;
+                p->maxPerStageDescriptorUpdateAfterBindStorageImages =
+                    g_physical.props.limits.maxPerStageDescriptorStorageImages;
+                p->maxDescriptorSetUpdateAfterBindSampledImages =
+                    g_physical.props.limits.maxDescriptorSetSampledImages;
+                p->maxDescriptorSetUpdateAfterBindStorageImages =
+                    g_physical.props.limits.maxDescriptorSetStorageImages;
                 p->maxPerStageUpdateAfterBindResources =
                     g_physical.props.limits.maxPerStageResources;
                 p->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = 0;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceRobustness2PropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT;
+                p->robustStorageBufferAccessSizeAlignment = 1;
+                p->robustUniformBufferAccessSizeAlignment = 1;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
@@ -9881,11 +10175,18 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
+    bool robust_requested = false;
+    bool null_requested = false;
     if (pCreateInfo->pEnabledFeatures) {
         VkPhysicalDeviceFeatures f = *pCreateInfo->pEnabledFeatures;
+        robust_requested = f.robustBufferAccess == VK_TRUE;
         // The optional core features that are executed: dynamic indexing of
-        // storage-buffer descriptor arrays and precise occlusion queries.
+        // buffer/image descriptor arrays, robust buffer access and precise
+        // occlusion queries.
+        f.robustBufferAccess = VK_FALSE;
         f.shaderStorageBufferArrayDynamicIndexing = VK_FALSE;
+        f.shaderSampledImageArrayDynamicIndexing = VK_FALSE;
+        f.shaderStorageImageArrayDynamicIndexing = VK_FALSE;
         f.occlusionQueryPrecise = VK_FALSE;
         f.sampleRateShading = VK_FALSE;
         f.shaderInt64 = VK_FALSE;
@@ -9893,9 +10194,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         for (size_t i = 0; i < sizeof f; ++i) {
             if (p[i] != 0) {
                 ICD_ERROR("vkCreateDevice: an optional VkPhysicalDeviceFeature "
-                          "outside shaderStorageBufferArrayDynamicIndexing/"
-                          "occlusionQueryPrecise is not supported by the "
-                          "Aurora Vulkan ICD");
+                          "outside robustBufferAccess/descriptor-array "
+                          "dynamic indexing/occlusionQueryPrecise is not "
+                          "supported by the Aurora Vulkan ICD");
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
@@ -9916,7 +10217,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 const VkPhysicalDeviceFeatures2* f2 =
                     reinterpret_cast<const VkPhysicalDeviceFeatures2*>(s);
                 VkPhysicalDeviceFeatures allowed_features = f2->features;
+                robust_requested =
+                    allowed_features.robustBufferAccess == VK_TRUE;
+                allowed_features.robustBufferAccess = VK_FALSE;
                 allowed_features.shaderStorageBufferArrayDynamicIndexing =
+                    VK_FALSE;
+                allowed_features.shaderSampledImageArrayDynamicIndexing =
+                    VK_FALSE;
+                allowed_features.shaderStorageImageArrayDynamicIndexing =
                     VK_FALSE;
                 allowed_features.occlusionQueryPrecise = VK_FALSE;
                 allowed_features.sampleRateShading = VK_FALSE;
@@ -9963,6 +10271,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.descriptorIndexing = VK_TRUE;
                 allowed.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
                 allowed.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                allowed.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+                allowed.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+                allowed.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
                 allowed.descriptorBindingPartiallyBound = VK_TRUE;
                 allowed.descriptorBindingVariableDescriptorCount = VK_TRUE;
                 allowed.bufferDeviceAddress =
@@ -10080,6 +10391,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 VkPhysicalDeviceDescriptorIndexingFeatures allowed{};
                 allowed.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
                 allowed.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                allowed.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+                allowed.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+                allowed.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
                 allowed.descriptorBindingPartiallyBound = VK_TRUE;
                 allowed.descriptorBindingVariableDescriptorCount = VK_TRUE;
                 const auto* want = reinterpret_cast<const VkBool32*>(
@@ -10114,6 +10428,32 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                               "64-bit address arithmetic, which the RTL "
                               "SimBackend does not implement");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceRobustness2FeaturesEXT*>(s);
+                if (f->robustBufferAccess2 || f->robustImageAccess2) {
+                    ICD_ERROR("vkCreateDevice: robustness2 "
+                              "robustBufferAccess2/robustImageAccess2 are not "
+                              "implemented (core robustBufferAccess and "
+                              "nullDescriptor are the supported slice)");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->nullDescriptor) {
+                    bool enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_EXT_robustness2") == 0)
+                            enabled = true;
+                    if (!enabled) {
+                        ICD_ERROR("vkCreateDevice: nullDescriptor requires the "
+                                  "VK_EXT_robustness2 extension to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    null_requested = true;
                 }
                 break;
             }
@@ -10156,6 +10496,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->props = g_physical.props;
     dev->timeline_semaphore = timeline_enabled;
     dev->conditional_rendering = conditional_enabled;
+    dev->robust_buffer_access = robust_requested;
+    dev->null_descriptor = null_requested;
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();
@@ -10195,6 +10537,13 @@ vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     (void)pAllocator;
     if (!valid_device(device)) return;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    std::string scratch_err;
+    if (d->robust_load_addr)
+        d->memory.release(d->robust_load_addr, &scratch_err);
+    if (d->robust_store_addr)
+        d->memory.release(d->robust_store_addr, &scratch_err);
+    if (d->zero_texel_addr)
+        d->memory.release(d->zero_texel_addr, &scratch_err);
     if (d->memory.live_allocations() != 0) {
         ICD_WARN("vkDestroyDevice: %zu device memory allocation(s) were not "
                  "freed",
@@ -12596,6 +12945,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
         const bool buffer_type =
             b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
             b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        const bool image_array_type =
+            b.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+            b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+            b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        const bool array_type = buffer_type || image_array_type;
         if (b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
@@ -12615,10 +12969,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
             free_obj(l);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (b.descriptorCount > 1 && !buffer_type) {
+        if (b.descriptorCount > 1 && !array_type) {
             ICD_ERROR("vkCreateDescriptorSetLayout: descriptorCount %u for "
                       "descriptor type %d is not supported (arrays are "
-                      "implemented for storage/uniform buffers only)",
+                      "implemented for storage/uniform buffers and sampled/"
+                      "storage images; separate sampler arrays are not)",
                       b.descriptorCount, static_cast<int>(b.descriptorType));
             free_obj(l);
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -12647,10 +13002,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
             }
             if ((lb.flags & (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
                              VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)) &&
-                !buffer_type) {
+                !array_type) {
                 ICD_ERROR("vkCreateDescriptorSetLayout: partially-bound and "
                           "update-after-bind descriptors are implemented for "
-                          "buffers only");
+                          "buffers and combined/sampled/storage images only");
                 free_obj(l);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
@@ -12664,10 +13019,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
                     free_obj(l);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-                if (!buffer_type) {
+                if (!array_type) {
                     ICD_ERROR("vkCreateDescriptorSetLayout: variable "
                               "descriptor count is implemented for buffers "
-                              "only");
+                              "and combined/sampled/storage images only");
                     free_obj(l);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
@@ -12842,109 +13197,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                       static_cast<int>(w.descriptorType));
             continue;
         }
-        if (image_type) {
-            if (w.descriptorCount != 1 || !w.pImageInfo) {
-                ICD_ERROR("vkUpdateDescriptorSets: image descriptorCount must "
-                          "be 1 and pImageInfo must be set");
-                continue;
-            }
-            const VkDescriptorImageInfo& ii = w.pImageInfo[0];
-            AuroraImageDesc d;
-            d.type = w.descriptorType;
-            d.layout = ii.imageLayout;
-            if (w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
-                VkSampler_T* s = reinterpret_cast<VkSampler_T*>(ii.sampler);
-                if (ii.imageView != VK_NULL_HANDLE ||
-                    !is_obj(&s->h, ObjType::Sampler)) {
-                    ICD_ERROR("vkUpdateDescriptorSets: SAMPLER binding %u "
-                              "needs a valid sampler and no image view",
-                              w.dstBinding);
-                    set->images.erase(w.dstBinding);
-                    continue;
-                }
-                d.sampler = s;
-                d.valid = true;
-                set->images[w.dstBinding] = d;
-                continue;
-            }
-            VkImageView_T* v = reinterpret_cast<VkImageView_T*>(ii.imageView);
-            if (!is_obj(&v->h, ObjType::ImageView) || !v->image ||
-                !v->image->bound) {
-                ICD_ERROR("vkUpdateDescriptorSets: image view for binding %u "
-                          "is invalid or not bound to memory",
-                          w.dstBinding);
-                set->images.erase(w.dstBinding);
-                continue;
-            }
-            if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-                // No sampled-image shortcut: a storage image must carry
-                // STORAGE usage, a sampler is forbidden, and only RGBA8 is
-                // representable by the LDG/STG lowering.
-                if (ii.sampler != VK_NULL_HANDLE) {
-                    ICD_ERROR("vkUpdateDescriptorSets: STORAGE_IMAGE binding "
-                              "%u must not carry a sampler",
-                              w.dstBinding);
-                    set->images.erase(w.dstBinding);
-                    continue;
-                }
-                if (!(v->image->info.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
-                    ICD_ERROR("vkUpdateDescriptorSets: image for STORAGE_IMAGE "
-                              "binding %u was not created with "
-                              "VK_IMAGE_USAGE_STORAGE_BIT",
-                              w.dstBinding);
-                    set->images.erase(w.dstBinding);
-                    continue;
-                }
-                if (v->image->info.format != VK_FORMAT_R8G8B8A8_UNORM ||
-                    v->image->info.mipLevels != 1 ||
-                    v->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
-                    ICD_ERROR("vkUpdateDescriptorSets: STORAGE_IMAGE binding "
-                              "%u requires a 1x, mipLevels=1 RGBA8 image",
-                              w.dstBinding);
-                    set->images.erase(w.dstBinding);
-                    continue;
-                }
-                d.view = v;
-                d.valid = true;
-                set->images[w.dstBinding] = d;
-                continue;
-            }
-            if (!(v->image->info.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
-                ICD_ERROR("vkUpdateDescriptorSets: image for binding %u was "
-                          "not created with VK_IMAGE_USAGE_SAMPLED_BIT",
-                          w.dstBinding);
-                set->images.erase(w.dstBinding);
-                continue;
-            }
-            if (w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
-                if (ii.sampler != VK_NULL_HANDLE) {
-                    ICD_ERROR("vkUpdateDescriptorSets: SAMPLED_IMAGE binding "
-                              "%u must not carry a sampler",
-                              w.dstBinding);
-                    set->images.erase(w.dstBinding);
-                    continue;
-                }
-            } else {
-                VkSampler_T* s = reinterpret_cast<VkSampler_T*>(ii.sampler);
-                if (!is_obj(&s->h, ObjType::Sampler)) {
-                    ICD_ERROR("vkUpdateDescriptorSets: COMBINED_IMAGE_SAMPLER "
-                              "binding %u needs a sampler",
-                              w.dstBinding);
-                    set->images.erase(w.dstBinding);
-                    continue;
-                }
-                d.sampler = s;
-            }
-            d.view = v;
-            d.valid = true;
-            set->images[w.dstBinding] = d;
-            continue;
-        }
-        if (w.descriptorCount == 0 || !w.pBufferInfo) {
-            ICD_ERROR("vkUpdateDescriptorSets: buffer descriptorCount must be "
-                      "nonzero and pBufferInfo must be set");
-            continue;
-        }
+        VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
         const LayoutBinding* lb = nullptr;
         if (set->layout) {
             for (const LayoutBinding& candidate : set->layout->bindings)
@@ -12965,24 +13218,175 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
         uint32_t max_count = lb->count;
         auto vit = set->variable_counts.find(w.dstBinding);
         if (vit != set->variable_counts.end()) max_count = vit->second;
-        if (w.descriptorCount > max_count) {
-            ICD_ERROR("vkUpdateDescriptorSets: binding %u update has %u "
-                      "descriptors but the set has %u", w.dstBinding,
-                      w.descriptorCount, max_count);
+        const bool allow_null =
+            (lb->flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT) != 0 ||
+            (dev && dev->null_descriptor);
+        if (w.dstArrayElement > max_count ||
+            w.descriptorCount > max_count - w.dstArrayElement) {
+            ICD_ERROR("vkUpdateDescriptorSets: binding %u update range "
+                      "[%u, +%u) exceeds descriptor count %u",
+                      w.dstBinding, w.dstArrayElement, w.descriptorCount,
+                      max_count);
+            continue;
+        }
+        if (image_type) {
+            if (w.descriptorCount == 0 || !w.pImageInfo) {
+                ICD_ERROR("vkUpdateDescriptorSets: image descriptorCount "
+                          "must be nonzero and pImageInfo must be present");
+                continue;
+            }
+            if (w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER &&
+                w.descriptorCount != 1) {
+                ICD_ERROR("vkUpdateDescriptorSets: SAMPLER binding %u must "
+                          "be updated with descriptorCount 1", w.dstBinding);
+                continue;
+            }
+            for (uint32_t e = 0; e < w.descriptorCount; ++e) {
+                const uint32_t elem = w.dstArrayElement + e;
+                const uint64_t key =
+                    (static_cast<uint64_t>(w.dstBinding) << 32) | elem;
+                const VkDescriptorImageInfo& ii = w.pImageInfo[e];
+                AuroraImageDesc d;
+                d.type = w.descriptorType;
+                d.layout = ii.imageLayout;
+                if (w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                    VkSampler_T* s =
+                        reinterpret_cast<VkSampler_T*>(ii.sampler);
+                    if (ii.imageView != VK_NULL_HANDLE ||
+                        !is_obj(&s->h, ObjType::Sampler)) {
+                        ICD_ERROR("vkUpdateDescriptorSets: SAMPLER binding %u "
+                                  "needs a valid sampler and no image view",
+                                  w.dstBinding);
+                        set->images.erase(key);
+                        continue;
+                    }
+                    d.sampler = s;
+                    d.valid = true;
+                    set->images[key] = d;
+                    continue;
+                }
+                const bool view_null = ii.imageView == VK_NULL_HANDLE;
+                const bool sampler_null = ii.sampler == VK_NULL_HANDLE;
+                if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                    !sampler_null) {
+                    ICD_ERROR("vkUpdateDescriptorSets: STORAGE_IMAGE binding "
+                              "%u element %u must not carry a sampler",
+                              w.dstBinding, e);
+                    set->images.erase(key);
+                    continue;
+                }
+                if (w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                    !sampler_null) {
+                    ICD_ERROR("vkUpdateDescriptorSets: SAMPLED_IMAGE binding "
+                              "%u element %u must not carry a sampler",
+                              w.dstBinding, e);
+                    set->images.erase(key);
+                    continue;
+                }
+                const bool null_desc =
+                    view_null ||
+                    (w.descriptorType ==
+                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+                     sampler_null);
+                if (null_desc) {
+                    if (!allow_null) {
+                        ICD_ERROR("vkUpdateDescriptorSets: null image "
+                                  "descriptor for binding %u element %u "
+                                  "requires PARTIALLY_BOUND or the "
+                                  "nullDescriptor feature",
+                                  w.dstBinding, e);
+                        set->images.erase(key);
+                        continue;
+                    }
+                    d.valid = false;
+                    set->images[key] = d;
+                    continue;
+                }
+                VkImageView_T* v =
+                    reinterpret_cast<VkImageView_T*>(ii.imageView);
+                if (!is_obj(&v->h, ObjType::ImageView) || !v->image ||
+                    !v->image->bound) {
+                    ICD_ERROR("vkUpdateDescriptorSets: image view for binding "
+                              "%u element %u is invalid or not bound to memory",
+                              w.dstBinding, e);
+                    set->images.erase(key);
+                    continue;
+                }
+                if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+                    // No sampled-image shortcut: a storage image must carry
+                    // STORAGE usage, a sampler is forbidden, and only RGBA8 is
+                    // representable by the LDG/STG lowering.
+                    if (!(v->image->info.usage &
+                          VK_IMAGE_USAGE_STORAGE_BIT)) {
+                        ICD_ERROR("vkUpdateDescriptorSets: image for "
+                                  "STORAGE_IMAGE binding %u element %u was not "
+                                  "created with VK_IMAGE_USAGE_STORAGE_BIT",
+                                  w.dstBinding, e);
+                        set->images.erase(key);
+                        continue;
+                    }
+                    if (v->image->info.format != VK_FORMAT_R8G8B8A8_UNORM ||
+                        v->image->info.mipLevels != 1 ||
+                        v->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+                        ICD_ERROR("vkUpdateDescriptorSets: STORAGE_IMAGE "
+                                  "binding %u element %u requires a 1x, "
+                                  "mipLevels=1 RGBA8 image",
+                                  w.dstBinding, e);
+                        set->images.erase(key);
+                        continue;
+                    }
+                    d.view = v;
+                    d.valid = true;
+                    set->images[key] = d;
+                    continue;
+                }
+                if (!(v->image->info.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+                    ICD_ERROR("vkUpdateDescriptorSets: image for binding %u "
+                              "element %u was not created with "
+                              "VK_IMAGE_USAGE_SAMPLED_BIT",
+                              w.dstBinding, e);
+                    set->images.erase(key);
+                    continue;
+                }
+                if (w.descriptorType ==
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                    VkSampler_T* s =
+                        reinterpret_cast<VkSampler_T*>(ii.sampler);
+                    if (!is_obj(&s->h, ObjType::Sampler)) {
+                        ICD_ERROR("vkUpdateDescriptorSets: "
+                                  "COMBINED_IMAGE_SAMPLER binding %u element "
+                                  "%u needs a sampler",
+                                  w.dstBinding, e);
+                        set->images.erase(key);
+                        continue;
+                    }
+                    d.sampler = s;
+                }
+                d.view = v;
+                d.valid = true;
+                set->images[key] = d;
+            }
+            continue;
+        }
+        if (w.descriptorCount == 0 || !w.pBufferInfo) {
+            ICD_ERROR("vkUpdateDescriptorSets: buffer descriptorCount must be "
+                      "nonzero and pBufferInfo must be set");
             continue;
         }
         for (uint32_t e = 0; e < w.descriptorCount; ++e) {
+            const uint32_t elem = w.dstArrayElement + e;
             const uint64_t key =
-                (static_cast<uint64_t>(w.dstBinding) << 32) | e;
+                (static_cast<uint64_t>(w.dstBinding) << 32) | elem;
             const VkDescriptorBufferInfo& bi = w.pBufferInfo[e];
             if (bi.buffer == VK_NULL_HANDLE) {
-                if (lb->flags &
-                    VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT) {
-                    set->buffers.erase(key);
+                if (allow_null) {
+                    AuroraBufferDesc nd;
+                    set->buffers[key] = nd;  // explicit valid=false null
                     continue;
                 }
                 ICD_ERROR("vkUpdateDescriptorSets: binding %u element %u has "
-                          "a null buffer but is not partially bound",
+                          "a null buffer but is not partially bound and "
+                          "nullDescriptor is disabled",
                           w.dstBinding, e);
                 continue;
             }
@@ -13120,6 +13524,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         }
         aurora::CompileOptions opts;
         opts.binding_offsets = layout->slot_offsets;
+        opts.robust_buffer_access =
+            d->robust_buffer_access || d->null_descriptor;
         // Keep the simulator's narrow-address compile mode; compile
         // storage-buffer addressing with 32-bit adds when that backend is
         // active.
@@ -13893,6 +14299,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         opts.graphics_block = d->backend->rtl_graphics() ? 32 : 64;
         opts.narrow_addresses = d->backend->requires_narrow_addresses();
         opts.binding_offsets = layout->slot_offsets;
+        opts.robust_buffer_access =
+            d->robust_buffer_access || d->null_descriptor;
         auto compile_stage = [&](const VkPipelineShaderStageCreateInfo* st,
                                  aurora::CompileResult* out) -> bool {
             VkShaderModule_T* m =

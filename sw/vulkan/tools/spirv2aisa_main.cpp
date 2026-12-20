@@ -38,6 +38,8 @@ void usage() {
         "                          CFG is always rejected\n"
         "  --narrow-addresses      emit 32-bit (IADD) address arithmetic for\n"
         "                          the RTL simulator backend (no IMAD.WIDE)\n"
+        "  --robust-buffer-access  emit guarded storage-buffer accesses\n"
+        "                          (out-of-range/null reads zero, writes drop)\n"
         "  --quiet                 suppress warnings\n");
 }
 
@@ -128,6 +130,8 @@ int main(int argc, char** argv) {
             opts.reject_non_uniform_branches = true;
         } else if (a == "--narrow-addresses") {
             opts.narrow_addresses = true;
+        } else if (a == "--robust-buffer-access") {
+            opts.robust_buffer_access = true;
         } else if (a == "--quiet") {
             quiet = true;
         } else if (a == "-h" || a == "--help") {

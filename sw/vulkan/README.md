@@ -58,12 +58,12 @@ accelerator path is legacy and out of product scope (see
 | Loader/ICD interface | ICD interface version 5 (`vk_icdGetInstanceProcAddr`, `vk_icdGetPhysicalDeviceProcAddr`, `vk_icdNegotiateLoaderICDInterfaceVersion`); instance/device enumeration through `libvulkan.so.1` |
 | Device | 1 physical device ("Aurora GPU (AISA RefBackend)"), Vulkan 1.3, one compute+transfer queue, one 256 MiB host-visible/coherent memory type |
 | Buffers/memory | create/bind/destroy, `vkAllocateMemory`/map/unmap/flush/invalidate, buffer device addresses (RefBackend; 16-byte aligned), `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT` |
-| Descriptors | storage/uniform buffer, combined/sampled image, **storage image** and sampler bindings; **storage-buffer descriptor arrays** (1..32, fixed or variable count, partially bound/update-after-bind); pipeline layouts, pools/sets, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` |
+| Descriptors | storage/uniform buffer, combined/sampled image, **storage image** and sampler bindings; **storage-buffer descriptor arrays** (1..32) and **sampled/storage image descriptor arrays** (2..32), fixed or variable count, partially bound/update-after-bind, `dstArrayElement` updates; conservative **robustBufferAccess**/**nullDescriptor** zero/discard semantics; pipeline layouts, pools/sets, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` |
 | Pipelines | `vkCreateComputePipelines` compiles SPIR-V at pipeline creation; push constants (≤256 B); one entry point per module |
 | Commands | `vkCmdDispatch`, `vkCmdCopyBuffer`/`vkCmdCopyBuffer2` (+KHR aliases), `vkCmdCopyImage`/`vkCmdCopyImage2`, `vkCmdCopyBufferToImage`/`vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer`/`vkCmdCopyImageToBuffer2`, `vkCmdBlitImage`/`vkCmdBlitImage2`, `vkCmdResolveImage`/`vkCmdResolveImage2`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`, `vkCmdPipelineBarrier`, `vkCmdPushConstants` |
 | Synchronisation | fences signal synchronously on submit; timeline semaphores with feature-gated creation, monotonic host/queue signals, host `vkWaitSemaphores` (ALL/ANY, timeout, threaded wake), and a real CP `FENCE` acknowledgement on the RTL path; `vkQueueSubmit2` + `vkCmdPipelineBarrier2`; binary semaphores and events |
-| Device extensions | 14 product extensions on the host RefBackend (13 on the RTL SimBackend; BDA is hidden there), see the [extension matrix](#extension-and-feature-matrix); the legacy matrix extension is quarantined in [Legacy](#legacy-out-of-product-scope) |
-| Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access, INT8 arithmetic, `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector); **RGBA8 storage images** (`imageLoad`/`imageStore`/`imageSize`); 10-binding mix tested on RefBackend |
+| Device extensions | 16 product extensions on the host RefBackend (15 on the RTL SimBackend; BDA is hidden there), see the [extension matrix](#extension-and-feature-matrix); the legacy matrix extension is quarantined in [Legacy](#legacy-out-of-product-scope) |
+| Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access, INT8 arithmetic, `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector); **RGBA8 storage images** (`imageLoad`/`imageStore`/`imageSize`) and fixed image descriptor arrays; **robustBufferAccess/nullDescriptor** guarded scalar/64/128-bit buffer accesses and null buffer/image reads-zero/discard; 10-binding mix tested on RefBackend |
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-5 `TEX`/`TLD` texture unit, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory; the legacy matrix units are documented in [Legacy](#legacy-out-of-product-scope) |
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled/**storage** and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `VK_IMAGE_USAGE_STORAGE_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL` and `GENERAL`) |
@@ -530,7 +530,8 @@ claim.
 | `VK_KHR_synchronization2` | yes (`synchronization2`) | `vkQueueSubmit2`, `vkCmdPipelineBarrier2` (memory/buffer/image barriers, image layout tracking) | stage/access masks are accepted but ignored because execution is synchronous; `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2` and queue-family ownership transfers are not implemented |
 | `VK_KHR_copy_commands2` | yes (no feature struct; promoted to Vulkan 1.3 core) | Vulkan 1.3 core + KHR aliases for `vkCmdCopyBuffer2`, `vkCmdCopyImage2`, `vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer2`, `vkCmdBlitImage2`, `vkCmdResolveImage2` (plus core `vkCmdCopyImage`/`vkCmdBlitImage`): multi-region buffer copy, 2D/array/3D mip/layer/z-slice buffer↔image and image↔image copies with padded row/height pitches and full-mip compressed copies, nearest RGBA8 UNORM/SRGB/UINT/SINT blits, linear RGBA8_UNORM Q16.16 bilinear blit, full-image 4×/8×→1× colour resolve (real RTL ROP resolve on `AURORA_VK_BACKEND=sim`), full offset/stride/aspect/usage/sample/overlap/sType validation | non-null pNext chains (copy transforms/extensions), format conversion, 2D↔3D copy mixing, depth/stencil copies or resolves, multisampled copies, partial compressed copies, and blits outside 2D 4-byte RGBA8 are rejected loudly at record time. Copy/blit moves execute in the ICD UMA memory glue on both backends; `copy_commands2_rtl` proves interop with a real RTL storage-image dispatch and two RTL ROP resolve jobs |
 | `VK_EXT_vertex_attribute_divisor` | yes (`vertexAttributeInstanceRateDivisor`; `maxVertexAttribDivisor = 32`) | `VkPipelineVertexInputDivisorStateCreateInfoEXT`/KHR per binding, divisor 1..32, `floor((firstInstance + i) / divisor) * stride` fetch, `gl_InstanceIndex` in the vertex stage, instanceCount/firstInstance on direct and indirect draws | divisor 0 on an INSTANCE-rate binding, vertex-rate bindings with a divisor, divisor > 32, 64 instances per draw, and 1,048,576 staged instance-vertex records; `vertexAttributeInstanceRateZeroDivisor` is false. Executes on RefBackend and RTL |
-| `VK_EXT_descriptor_indexing` | yes, storage-buffer slice (`descriptorBindingPartiallyBound`, `descriptorBindingVariableDescriptorCount`, `descriptorBindingStorageBufferUpdateAfterBind`, `shaderStorageBufferArrayNonUniformIndexing`) | fixed 1..32 storage/uniform-buffer descriptor arrays in consecutive constant-bank slots; dynamic index lowered to bounded `LDC` + `SETP` + predicated `MOV`; variable count is allocated 1..layoutCount and unwritten slots stay zero | runtime descriptor arrays, image/texel-buffer arrays, non-buffer partial binding, update-unused-while-pending; all rejected at layout creation. Executes on RefBackend and RTL |
+| `VK_EXT_descriptor_indexing` | yes, storage-buffer + fixed sampled/storage-image slice (`descriptorBindingPartiallyBound`, `descriptorBindingVariableDescriptorCount`, `descriptorBindingStorageBufferUpdateAfterBind`, `descriptorBindingSampledImageUpdateAfterBind`, `descriptorBindingStorageImageUpdateAfterBind`, `shaderStorageBufferArrayNonUniformIndexing`, `shaderStorageImageArrayNonUniformIndexing`; core `shaderSampledImageArrayDynamicIndexing`/`shaderStorageImageArrayDynamicIndexing`) | fixed 1..32 storage/uniform-buffer and 2..32 sampled/storage image descriptor arrays in consecutive constant-bank slots; dynamic buffer/storage-image indices lower to bounded `LDC`+`SETP`+predicated `MOV`; sampled-image arrays use a warp-uniform dynamic TEX descriptor offset with a trailing null slot; variable count allocated 1..layoutCount and unwritten slots stay zero/null; `dstArrayElement` updates and update-after-bind observed at submit | runtime descriptor arrays, separate-sampler arrays, 1-element image arrays, image/texel-buffer update-unused-while-pending, dynamic descriptor offsets, non-uniform sampled-image arrays; all rejected loudly |
+| core `robustBufferAccess` + `VK_EXT_robustness2::nullDescriptor` | yes (`robustBufferAccess` core feature; `VK_EXT_robustness2` spec 1 with `nullDescriptor=TRUE`, `robustBufferAccess2=robustImageAccess2=FALSE`) | every storage-buffer load/store/atomic checks `offset <= range && range-offset >= size` and selects zero-load/discard-store scratch pointers; all-or-nothing scalar/64/128-bit vector semantics; out-of-range reads zero, writes/atomics discard (atomic result zero); null buffer/storage-image/sampled-image descriptors read zero/discard, storage `imageSize=(0,0)`, sampled uses a valid 1x1 zero device page descriptor matching sampled type and array/cube/volume shape | `robustBufferAccess2`, `robustImageAccess2`, core `robustImageAccess` remain false; null sampled volume/layer out-of-range coordinates retain the deterministic code-3 fault; request without extension/feature rejected loudly |
 | `VK_KHR_buffer_device_address` | yes on the host RefBackend (`bufferDeviceAddress`) | `vkGetBufferDeviceAddress` (16-byte aligned), `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, SPIR-V `PhysicalStorageBuffer` pointers via `OpConvertUToPtr`/`OpConvertPtrToU` (`inttoptr`/`ptrtoint`), 64-bit `LDG`/`STG`/`IMAD.WIDE` address arithmetic | capture replay and multi-device false. The RTL SimBackend now implements the bounded 64-bit integer ALU slice, but the PhysicalStorageBuffer/narrow-address compiler path is still rejected; the extension is hidden on the RTL path and device/pipeline creation plus the compiler reject BDA loudly |
 | `VK_EXT_conditional_rendering` | yes (`conditionalRendering`; `inheritedConditionalRendering` false) | 32-bit device-memory predicate from a buffer/offset, nonzero runs / zero skips, `VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT` flips, skips draws/dispatches/copies/clears/fills/updates while queries/barriers/fences still execute; nested/end-without-begin/cross-render-pass/dynamic-rendering/secondary cases rejected; CP `COND_BEGIN`/`COND_END` on RTL and RefBackend memory-image evaluation | only the 32-bit EXT predicate (no 64-bit/compare-op or secondary inheritance); predicates are sampled at `vkCmdBeginConditionalRenderingEXT` execution; `vkCmdCopyQueryPoolResults` supports bounded 32/64-bit result copies |
 
@@ -711,22 +712,47 @@ storage image rather than a sampled image.
 
 There is no new instruction class: the compiler emits the constant-bank
 storage descriptor offset, and the AISA backend turns `imageLoad` into a
-guarded 32-bit `LDG` of `base + y*rowPitch + x*4` (UNORM bytes expanded with
-`uitofp`/`fmul(1/255)`) and `imageStore` into a guarded 32-bit `STG` (clamp →
-`×255` → `+0.5` → `F2I.U32`).  `imageSize` is an `LDC` of the descriptor's
-width/height.  Coordinates are clamped into the extent so the access never
-leaves the image; an out-of-range read returns `(0,0,0,0)` and an
-out-of-range write is discarded.  The RefBackend and the RTL SimBackend
-execute the same words.
+guarded predicated 32-bit `LDG` of `base + y*rowPitch + x*4` (UNORM bytes
+expanded with `uitofp`/`fmul(1/255)`) and `imageStore` into a guarded 32-bit
+`STG` (clamp → `×255` → `+0.5` → `F2I.U32`).  `imageSize` is an `LDC` of the
+descriptor's width/height.  Coordinates are clamped into the extent so the
+access never leaves the image; an out-of-range read returns `(0,0,0,0)` and
+an out-of-range write is discarded.  Fixed 2..32-element `image2D` descriptor
+arrays select each descriptor field per lane with bounded `LDC` + `SETP.EQ` +
+predicated `MOV` (`@aurora.storage_image_*_array`); an out-of-range index
+selects a zero-extent null descriptor (size zero, reads zero, writes
+discarded).  The RefBackend and the RTL SimBackend execute the same words.
 
-Evidence: `storage_images` (ICD, exact byte comparison after
-`vkCmdCopyImageToBuffer`, plus negative format/usage/type cases),
-`storage_images_rtl` (same pipeline on `aurora_sim`, 2,025 cycles),
-`llvm_compiler` (16×16 RefBackend copy, 3×3 out-of-range grid, OOB read zero)
-and `sim_backend_unit` (1-D RTL copy, 2,025 cycles).  Deferred and rejected
-loudly: RGBA32F/UINT/SINT and other texel formats, mipmapped/arrayed/3D/
-multisample storage images, image atomics (`OpImageTexelPointer`) and sparse
-images.
+**G5.4 image descriptor arrays, robust buffer access and null descriptors.**
+Sampled-image descriptor arrays (2..32 `sampler2D` elements) select a TEX
+descriptor offset `base + index*48` with a trailing null fallback and require a
+warp-uniform dynamic index; non-uniform sampled indexing remains false and
+faults loudly.  Storage-image arrays support per-lane non-uniform indices.
+Partial binding, variable descriptor count (last binding), update-after-bind
+and `dstArrayElement` updates work for both image classes; null sampled
+descriptors use a valid zero-filled 4 KiB page with sampled type/shape matching
+the binding.  Core `robustBufferAccess` and `VK_EXT_robustness2`
+`nullDescriptor` guard all storage-buffer scalar/64/128-bit loads, stores and
+atomics with an all-or-nothing range check; out-of-range/null reads return
+zero and writes/atomics are discarded or return zero, with scratch addresses
+published in the constant bank and relocated by SimBackend.
+
+A SIMTCore fix latches the uniform TEX/TXL/TLD descriptor-bank address from
+the active lane when the instruction issues, so blocks smaller than the
+descriptor register index still select the intended descriptor; it adds no
+pipeline cycle or ISA word.  Evidence: `robust_descriptor_host`/
+`robust_descriptor_rtl` (ICD exact uint words, normalized image bytes,
+byte-exact image readbacks, null/out-of-range/update-after-bind/variable-count
+cases on RefBackend and `aurora_sim`),
+`spirv_compiler` (metadata + RefBackend robust cases and negative rejection),
+`storage_images`/`storage_images_rtl` (exact byte comparison), `llvm_compiler`
+(16×16 RefBackend copy, 3×3 out-of-range grid, OOB read zero) and
+`sim_backend_unit` (1-D RTL copy).  Deferred and rejected loudly:
+RGBA32F/UINT/SINT storage texel formats, mipmapped/arrayed/3D/multisample
+storage images, image atomics (`OpImageTexelPointer`), runtime descriptor
+arrays, separate-sampler arrays, 1-element image arrays, dynamic descriptor
+offsets, non-uniform sampled arrays, `robustImageAccess`, robustness2 `*2`
+modes and sparse images.
 
 ### Multisample anti-aliasing (G6.5)
 
@@ -991,8 +1017,9 @@ than one depth attachment, multiple subpasses, stencil (and D24S8/D32FS8), depth
 bounds/bias/clamp, blending, dynamic state, instancing,
 geometry/tessellation stages, non-RGBA8/mipmapped/arrayed storage images,
 image atomics, sparse binding, specialization
-constants, runtime/image descriptor arrays, dynamic descriptor offsets,
-uniform/storage texel buffers,
+constants, runtime descriptor arrays, separate-sampler arrays, 1-element
+image descriptor arrays, dynamic descriptor offsets, non-uniform sampled-image
+descriptor arrays, uniform/storage texel buffers,
 pipeline-statistics query pools (creation is rejected loudly because no
 bounded statistics counter exists; occlusion pools are implemented),
 64-bit/compare-op conditional predicates and secondary conditional
@@ -1003,8 +1030,7 @@ render-pass row above), secondary queries/copies/dispatch/clears/barriers/
 timestamps/conditional commands, partial or unsupported resolve modes,
 mismatched resolve views, combined depth/stencil without a matching stencil
 attachment or a non-full render area, and queue-family ownership transfers.  Descriptor arrays
-are limited to fixed-size storage/uniform-buffer arrays (no runtime arrays or
-image arrays).  Buffer device address is a host-RefBackend feature: on the RTL
+are limited to fixed 1..32 storage/uniform-buffer and 2..32 sampled/storage-image arrays (no runtime or separate-sampler arrays).  Buffer device address is a host-RefBackend feature: on the RTL
 SimBackend the extension is not enumerated, the feature query is false, and a
 BDA device/pipeline is rejected with `VK_ERROR_EXTENSION_NOT_PRESENT` /
 `VK_ERROR_FEATURE_NOT_PRESENT` or a `PhysicalStorageBuffer` compiler
