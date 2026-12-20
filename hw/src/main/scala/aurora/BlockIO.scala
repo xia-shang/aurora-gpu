@@ -479,6 +479,13 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   val sharedMmuReq = if (c.sharedMmu) Some(Decoupled(new SharedMmuReq)) else None
   val sharedMmuResp =
     if (c.sharedMmu) Some(Flipped(Decoupled(new SharedMmuResp))) else None
+  /** G6.6q shared L1T texture-cache client ports (only with c.sharedL1t). */
+  val sharedTexReq =
+    if (c.sharedL1t) Some(Decoupled(new SharedTexReq(c))) else None
+  val sharedTexResp =
+    if (c.sharedL1t) Some(Flipped(Decoupled(new SharedTexResp(c)))) else None
+  val sharedTexStats =
+    if (c.sharedL1t) Some(Input(new SharedTexPortStats)) else None
   val clockCount = Input(UInt(64.W))
   /** Lane-coalescer enable, broadcast from the host CSR file. */
   val coalesceEn = Input(Bool())

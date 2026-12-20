@@ -1,7 +1,8 @@
-# TMU unit testbenches (G6.6b increment 1 + G6.6c increment 2)
+# TMU unit testbenches (G6.6b increment 1 + G6.6c increment 2 + G6.6q shared L1T)
 
-`TmuGen` elaborates the standalone `TextureUnit` and `TextureCache`.
-`run.sh` builds and runs two Verilator benches:
+`TmuGen` elaborates the standalone `TextureUnit`, the per-CU `TextureCache` and
+the opt-in shared `SharedTextureCache` (four tagged requester ports, 16 KiB
+2-way, 128 sets, 4 MSHRs).  `run.sh` builds and runs three Verilator benches:
 
 * `tmu_tb.cpp` drives warp requests with descriptors/texels in a fake memory.
   It checks nearest/bilinear, clamp/repeat, TLD, negative and non-uniform
@@ -14,9 +15,22 @@
 * `cache_tb.cpp` drives the cache directly (so more than one lookup can be
   outstanding) and checks hit/miss, same-line MSHR merge, MSHR-full stall,
   invalidate and LRU eviction.
+* `shared_cache_tb.cpp` (G6.6q) drives the four tagged requester ports of
+  `SharedTextureCache` with a deterministic memory model.  Directed phases
+  cover cross-port hit/miss sharing, cross-port same-line MSHR merge,
+  hit-under-miss, MSHR-full stalls/backpressure, per-port response FIFO
+  backpressure and ordering, exact 2-way LRU eviction, high address / mip /
+  format transaction tags, host and device-write line invalidation (including
+  in-flight fill poisoning), and global invalidation.  A seeded randomized
+  phase (6,000 rounds, random per-port response backpressure and periodic
+  line invalidations) verifies every response's echoed tag/src and raw line
+  data, exact completion with no drops, aggregate `reqs = hits + misses +
+  merges`, per-port counter sums and bounded memory reads.  The 78 checks pass
+  with the summary below.
 
 ```sh
-tests/tmu/run.sh              # elaborate, build, run both
+tests/tmu/run.sh              # elaborate, build, run all three benches
+tests/tmu/run_shared.sh       # build/run only the shared-L1T cache bench
 SKIP_RTL=1 tests/tmu/run.sh   # reuse hw/build/rtl-tmu/*.sv
 ```
 
@@ -86,6 +100,10 @@ tmu-tb summary: cycles=21731 mem=1105 insts=329 tlds=59 txl=18 texels=7127
                 memReqs=1105
 cache-tb summary: cycles=91 mem=9 reqs=12 hits=2 misses=9 merge=1 full=4
                   fill=9 evict=2 inv=1
+shared-cache-tb summary: cycles=6659 mem=1009 reqs=1473 hits=237 misses=985
+                         merge=251 full=3836 fill=979 evict=962 inv=1
+                         line_inv=62 host_inv=37 write_inv=25 inv_lines=16
+                         hum=237 arb_stall=1258 resp_stall=850
 ```
 
 The pre-G6.6c LOD-0 subset still runs with byte-identical results; the extra

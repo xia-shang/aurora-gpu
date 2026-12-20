@@ -46,7 +46,29 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
 
   arb.io.in(0) <> l1d.io.mem
   arb.io.in(1) <> l1i.io.mem
-  arb.io.in(2) <> tmu.io.mem
+  if (c.sharedL1t) {
+    val creq = tmu.io.sharedReq.get
+    val cureq = io.sharedTexReq.get
+    cureq.valid := creq.valid
+    cureq.bits := creq.bits
+    creq.ready := cureq.ready
+    val tresp = tmu.io.sharedResp.get
+    val curesp = io.sharedTexResp.get
+    tresp.valid := curesp.valid
+    tresp.bits := curesp.bits
+    curesp.ready := tresp.ready
+    tmu.io.sharedStats.get := io.sharedTexStats.get
+    // The sharedL1t TMU does not use the private cache memory port; tie off
+    // its remaining inputs so the CU block has no uninitialized sinks.
+    tmu.io.mem.req.ready := false.B
+    tmu.io.mem.resp.valid := false.B
+    tmu.io.mem.resp.bits := 0.U.asTypeOf(new AuroraMemResp(c))
+    arb.io.in(2).req.valid := false.B
+    arb.io.in(2).req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+    arb.io.in(2).resp.ready := false.B
+  } else {
+    arb.io.in(2) <> tmu.io.mem
+  }
   io.mem <> arb.io.out
   tmu.io.invalidate := io.launch.fire || io.tmuInvalidate
   tmu.io.perfClear := io.perfClear

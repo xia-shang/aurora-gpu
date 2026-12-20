@@ -115,6 +115,21 @@ case class AuroraConfig(
       * invalidates all engines together. The default `false` keeps the
       * per-CU/per-CP MMU instances and every checked-in cycle contract. */
     sharedMmu: Boolean = false,
+    /** G6.6q: opt-in shared read-only L1T texture cache (`AURORA_SHARED_L1T=1`).
+      * When true, each CU's texture unit sends tagged line requests to one
+      * top-level [[SharedTextureCache]] shared by all CU TMUs instead of a
+      * private per-CU 4 KiB cache. The shared cache has bounded geometry
+      * (`sharedL1tBytes`, `sharedL1tWays`, `sharedL1tMshrEntries`), shared MSHR
+      * fills and coherent line invalidation on host/device writes as well as
+      * global `TMU_CTL` invalidate. The default `false` preserves the per-CU
+      * 4 KiB cache and every checked-in cycle contract. */
+    sharedL1t: Boolean = false,
+    /** Shared L1T capacity in bytes (default 16 KiB across the CUs). */
+    sharedL1tBytes: Int = 16 * 1024,
+    /** Shared L1T associativity per set (1, 2 or 4). */
+    sharedL1tWays: Int = 2,
+    /** Shared L1T MSHR fill entries (2..8). */
+    sharedL1tMshrEntries: Int = 4,
     /** Instantiate the conservative lane coalescer in the SIMT global LSU
       * (docs/03-memory-model.md §3.2). When false the LSU keeps the original
       * serialised one-lane-per-L1-request path and none of the line-mode
@@ -172,6 +187,17 @@ case class AuroraConfig(
   require(l2MshrEntries >= 1 && l2MshrEntries <= 8,
     "l2MshrEntries must be between 1 and 8")
   require(!sharedMmu || useMmu, "sharedMmu requires useMmu=true")
+  require(sharedL1tWays == 1 || sharedL1tWays == 2 || sharedL1tWays == 4,
+    "sharedL1tWays must be 1, 2 or 4")
+  require(sharedL1tMshrEntries >= 2 && sharedL1tMshrEntries <= 8,
+    "sharedL1tMshrEntries must be between 2 and 8")
+  require(sharedL1tBytes % (64 * sharedL1tWays) == 0,
+    "sharedL1tBytes must divide into 64 B x sharedL1tWays")
+  require({
+    val sets = sharedL1tBytes / (64 * sharedL1tWays)
+    sets >= 1 && (sets & (sets - 1)) == 0
+  }, "shared L1T set count must be a power of two")
+  require(!sharedL1t || numCU <= 16, "sharedL1t supports up to 16 CU requesters")
   require(l2Slices >= 1 && l2Slices <= 16 &&
     (l2Slices & (l2Slices - 1)) == 0,
     "l2Slices must be a power of two in 1..16")

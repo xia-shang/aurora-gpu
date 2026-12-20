@@ -858,12 +858,14 @@ data; the larger L1 is why `l2_bench` now uses a 48 KiB working set (§6.1 of
 docs/perf).
 
 
-### 3.6 Texture unit memory and filtering contract (G6.6b–p)
+### 3.6 Texture unit memory and filtering contract (G6.6b–q)
 
 The texture unit (`TextureUnit.scala`) is a read-only client of the memory
 hierarchy through a per-CU 4 KiB 2-way 64-byte-line texture cache
-(`TextureCache.scala`, 32 sets, 2 MSHRs): every texel/block fetch is a
-64-byte line fill or hit, and `TMU_CTL` invalidates the cache. Sampling uses
+(`TextureCache` in `TextureUnit.scala`, 32 sets, 2 MSHRs): every texel/block
+fetch is a 64-byte line fill or hit, and `TMU_CTL` invalidates the cache. The
+default build keeps this private per-CU cache and its exact cycle contracts.
+Sampling uses
 the exact Q16.16 fixed-point contract shared by the RTL, Python emulator,
 RefBackend and TMU testbench (`docs/05-vulkan.md` §"cube/cube-array
 contract"): point/bilinear/trilinear, 2×2 compare PCF, bounded rotated
@@ -894,10 +896,41 @@ and volume) with per-tap compare/PCF averaged by the same equal-tap weights.
 Unsupported integer/BC/ASTC/TLD anisotropy, compare on colour, depth without
 compare, compare with TLD/TXL, legacy cube-compare `TEX.GRAD` without `rc`,
 non-cube `TEX.CUBE` and non-square cube faces fault code 1 loudly. Volume
-descriptors still reject compression and bound depth to 1..256. The TMU still
-has no shared L0/L1T hierarchy or MMU-translated texture addresses; its
-physical reads remain bounded by the descriptor fields like the rest of the
-bring-up memory paths.
+descriptors still reject compression and bound depth to 1..256.
+
+**G6.6q opt-in shared L1T cache (`sharedL1t`, `AURORA_SHARED_L1T=1`).**
+`SharedTextureCache.scala` adds one bounded read-only set-associative cache
+and MSHR pool shared by all CU TMUs instead of one private cache per CU. The
+default geometry is 16 KiB, 2-way, 128 sets (64-byte lines), exact per-set
+LRU, and 4 MSHR entries (`AuroraConfig.sharedL1tBytes/sharedL1tWays/
+sharedL1tMshrEntries`; environment overrides `AURORA_SHARED_L1T_BYTES`,
+`AURORA_SHARED_L1T_WAYS` in {1,2,4}, `AURORA_SHARED_L1T_MSHRS` in 2..8). Each
+requester port sends a tagged request (`addr`, 8-bit transaction `tag`); the
+service arbitrates round-robin with backpressure, serves cross-port hits and
+hit-under-miss, merges same-line misses into shared MSHRs, and returns one
+response per accepted lookup on the originating port with the echoed `tag`
+and `src` port index. Per-port 8-entry response FIFOs and outstanding caps
+backpressure requests instead of dropping them; a fill drains its tagged
+responses one per cycle. The cache tag is the physical 64-byte line address
+(`addr[39:13]`) plus set index (`addr[12:6]`); mip-level, layer and format
+geometry is encoded in the sampler-computed base/offset address, so no extra
+mip/format tag is required and distinct high-address tags never alias. The
+service is retained across workgroup launches (so the wide 2-CU model shares
+lines between CUs), and coherence is explicit: a global invalidate from
+`TMU_CTL`, the host `L2_CTL` invalidate, or `L1T_SHARED_CTL` (host window
+`0x1e80`, W1P bit 0) drops all lines/MSHRs; a host coherent-write aperture
+drops the matching line; and a snoop of device writes leaving the merged
+memory arbiter (COPY/FILL, STG, ROP image writes) drops the matching line.
+An in-flight fill matching an invalidated line is poisoned so stale data is
+never installed, while already-accepted pre-invalidate responses complete as
+with the per-CU cache contract. Aggregate and up to four per-requester
+counters live in the disjoint `L1T_SHARED_*` windows (`0x1e80..0x1ed7`,
+`0x1f40..0x1f7f`; see `docs/perf.md`). The service supports up to 16
+requester ports and is integrated for every CU's single TMU (fast 1-CU and
+wide 2-CU models); 4 TMUs/SM, a shared L0/instruction cache and
+MMU-translated texture addresses remain open, and the TMU's physical reads
+remain bounded by the descriptor fields like the rest of the bring-up memory
+paths.
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):

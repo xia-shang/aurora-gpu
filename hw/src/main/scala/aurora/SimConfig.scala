@@ -77,6 +77,17 @@ object SimConfig {
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simUseMmu = simSharedMmu || sys.env.get("AURORA_USE_MMU")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G6.6q opt-in shared read-only L1T texture cache across CU TMUs. Its
+    // geometry is bounded and overridable for directed A/B builds; the default
+    // fast build keeps each CU's private 4 KiB cache and cycle contracts.
+    val simSharedL1t = sys.env.get("AURORA_SHARED_L1T")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simSharedL1tBytes = sys.env.get("AURORA_SHARED_L1T_BYTES")
+      .map(_.toInt).getOrElse(16 * 1024)
+    val simSharedL1tWays = sys.env.get("AURORA_SHARED_L1T_WAYS")
+      .map(_.toInt).getOrElse(2)
+    val simSharedL1tMshrs = sys.env.get("AURORA_SHARED_L1T_MSHRS")
+      .map(_.toInt).getOrElse(4)
     // The synthesis default is 2 CUs x 4 warps in one 2-CU shader cluster;
     // the fast simulation model is pinned to one CU so the Verilator C++
     // stays inside the host budget. The wide simulation profile changes all
@@ -89,6 +100,9 @@ object SimConfig {
       l2Pipe = simL2Pipe, l2PipeDepth = simL2PipeDepth,
       l2Banked = simL2Banked, l2Qos = simL2Qos,
       lsuSlots = simLsuSlots, useMmu = simUseMmu,
-      sharedMmu = simSharedMmu)
+      sharedMmu = simSharedMmu,
+      sharedL1t = simSharedL1t, sharedL1tBytes = simSharedL1tBytes,
+      sharedL1tWays = simSharedL1tWays,
+      sharedL1tMshrEntries = simSharedL1tMshrs)
   }
 }

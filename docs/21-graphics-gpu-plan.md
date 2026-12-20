@@ -77,7 +77,7 @@ Merged on master:
   newest features).
 
 Still open: real CTS/dEQP subset, true per-SIMD32 datapaths/scalar SGPR/RF
-banking/export/wave64, 4 TMUs/SM and shared L0/L1T cache, true
+banking/export/wave64, 4 TMUs/SM and a shared L0/instruction cache, true
 graphics/compute overlap on separate physical pipelines, async multi-queue
 DMA/copy and scanout translation, RF/shared-memory save/restore and
 mid-WG/mid-DRAW preemption, ATS/two-stage/remote shootdown and MCU IOMMU
@@ -244,7 +244,8 @@ Safe parallel bundles:
   through rasterization, early-Z/Hi-Z, fragment shading, bounded texture
   sampling and ROP/MSAA resolve; the Vulkan ICD exercises it headlessly with
   pixel/reference differentials. Remaining product gaps are concentrated in
-  throughput/scale-out (SIMD datapaths, RF/export, 4 TMUs/SM, L0/L1T, ROP
+  throughput/scale-out (SIMD datapaths, RF/export, 4 TMUs/SM, L0 and shared
+  instruction cache, ROP
   rate), hardware geometry/tessellation, anisotropy beyond the bounded
   rotated-ellipse/3D contract (no GLSL `sampler3DShadow`; SPIR-V/raw/TMU
   covered),
@@ -266,7 +267,8 @@ Safe parallel bundles:
   datapath; the opt-in wide build is a 2-CU cluster x 4 wave32 streams. Target
   scale (4 CUs × 4 schedulers × 16 warps, per-SIMD32 datapaths, scalar/SGPR
   split, RF banking/export, 4 TMUs/SM, wave64 compute-only) remains future
-  work. Memory/front-end foundations landed incrementally: L1D/L1I v2,
+  work (the read-only shared L1T texture cache across CU TMUs landed opt-in in
+  G6.6q; shared L0/instruction caches remain open). Memory/front-end foundations landed incrementally: L1D/L1I v2,
   L2 1/2/4/8/16 hashed slices with pipelined/banked/QoS opt-ins, ECC
   scrub-on-read and bounded global cache-policy hints, shared GPU
   MMU/TLB/PWC opt-in, multi-ring CP/contexts, firmware scheduler/time-slice/

@@ -183,8 +183,43 @@ class TestHostMmioWindows(unittest.TestCase):
             "L2_SCRUB_BASE", "L2_SCRUB_CTL", "L2_SCRUB_STATUS",
             "L2_SCRUB_SCHEDULED", "L2_SCRUB_COMPLETED",
             "L2_SCRUB_ARRAY_REPAIRS", "L2_SCRUB_FAULTS", "L2_SCRUB_END",
+            "L1T_SHARED_BASE", "L1T_SHARED_CTL", "L1T_SHARED_CAPACITY",
+            "L1T_SHARED_SETS", "L1T_SHARED_WAYS", "L1T_SHARED_MSHRS",
+            "L1T_SHARED_REQS", "L1T_SHARED_HITS", "L1T_SHARED_MISSES",
+            "L1T_SHARED_MERGES", "L1T_SHARED_MSHR_FULL", "L1T_SHARED_FILLS",
+            "L1T_SHARED_EVICTIONS", "L1T_SHARED_MEM_REQS",
+            "L1T_SHARED_MEM_BYTES", "L1T_SHARED_INVALIDATIONS",
+            "L1T_SHARED_LINE_INVALIDATIONS", "L1T_SHARED_HOST_INVALIDATIONS",
+            "L1T_SHARED_WRITE_INVALIDATIONS", "L1T_SHARED_INVALIDATED_LINES",
+            "L1T_SHARED_HIT_UNDER_MISS", "L1T_SHARED_ARB_STALL_CYCLES",
+            "L1T_SHARED_RESP_STALL_CYCLES", "L1T_SHARED_END",
+            "L1T_SHARED_PORT_BASE", "L1T_SHARED_PORT_STRIDE",
+            "L1T_SHARED_PORT_REQS", "L1T_SHARED_PORT_HITS",
+            "L1T_SHARED_PORT_MISSES", "L1T_SHARED_PORT_MERGES",
+            "L1T_SHARED_PORT_END",
         ):
             self.assertIn(name, self.regs, name)
+
+    def test_shared_l1t_window_disjoint(self):
+        agg = set(self.window("L1T_SHARED_BASE", "L1T_SHARED_END"))
+        port = set(self.window("L1T_SHARED_PORT_BASE", "L1T_SHARED_PORT_END"))
+        self.assertEqual(len(agg), 0x58)
+        self.assertEqual(len(port), 0x40)
+        copy_win = set(self.window("COPY_BASE", "COPY_END"))
+        gfx_vm = set(self.window("GFX_VM_BASE", "GFX_VM_END"))
+        self.assertFalse(agg & port, "shared L1T windows overlap each other")
+        self.assertFalse(agg & copy_win, "shared L1T aggregate overlaps COPY/FILL")
+        self.assertFalse(agg & gfx_vm, "shared L1T aggregate overlaps graphics VM")
+        self.assertFalse(port & gfx_vm, "shared L1T ports overlap graphics VM")
+        self.assertFalse(port & copy_win, "shared L1T ports overlap COPY/FILL")
+        self.assertTrue(all(0x1E80 <= a < 0x1F00 for a in agg))
+        self.assertTrue(all(0x1F40 <= a < 0x2000 for a in port))
+        # No other named register shares a word with the two new windows.
+        for name, addr in self.regs.items():
+            if name.startswith("L1T_SHARED"):
+                continue
+            self.assertNotIn(addr, agg, f"{name} overlaps shared L1T aggregate")
+            self.assertNotIn(addr, port, f"{name} overlaps shared L1T ports")
 
     def test_recent_windows_are_disjoint(self):
         # Four hashed L2 slices, the G6.3 early-Z block and the G7.4 MCU
