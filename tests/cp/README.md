@@ -109,6 +109,13 @@ evidence, and CP-VM translated cross-page COPY/FILL/list execution plus
 `0x4a` descriptor-list, `0x5a` source and `0x5b` destination translation
 faults with detailed walker evidence and `copyStats` counters.
 
+A5d's asynchronous COPY/FILL/list DMA engine is separate from the CP command
+engine (`hw/src/main/scala/aurora/DmaEngine.scala`): its directed full-RTL test
+is `tests/run_dma_async_sim.py` (CTest `dma_async_rtl`), with independent model
+tests in `tests/test_dma_async.py`. It exercises a host-configured physical
+ring/CQ with a dedicated top-level memory master, concurrent compute overlap,
+completion records/fence/IRQ/fault evidence and abort/wipe/reset recovery.
+
 ## Run
 
 From the repository root, with the toolchain and Chisel cache in place:

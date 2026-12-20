@@ -54,10 +54,12 @@ L2 l2Stub ( ... );
 GpuMcu mcuStub ( ... );
 ```
 
-and does not contain any of their bodies. Its own body is only the host
-register file, the workgroup scheduler/completion logic, the rasterizer, one
-`MemArbiter` and the perf/L2 windows: 4 714 lines / 428 KiB (the pilot's top
-was 55.8 MiB because it still carried the CU, the CP and the ROP).
+and does not contain any of their bodies. Its own body is the host register
+file, the workgroup scheduler/completion logic, the rasterizer, one
+`MemArbiter`, the perf/L2 windows and (A5d) the bounded `DmaEngine` module
+(an independent physical memory master appended to the arbiter; emitted inside
+`AuroraTop.sv`, not a sixth block): the pilot's top was 55.8 MiB because it
+still carried the CU, the CP and the ROP. The A5d `DmaEngine` is a top-only module (its `CopyEngine` wrapper is named `DmaCopyEngine` so it does not collide with the `CopyEngine` module inside `CP.sv`); the fresh build ABI check reports `L2 266 / GpuMcu 233 / CP 416 / ROP 108 / CU 222` ports OK, with 71 Verilator modules and the same five block files.
 
 ## 2. Port ABI
 

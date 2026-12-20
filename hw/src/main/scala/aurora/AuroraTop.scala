@@ -137,8 +137,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // G4.5: the MCU aperture adds a device-IOMMU page walker and a PASID-table
   // loader master (the aperture data itself still leaves on `mcu.io.mem`).
   val sharedTexArbSlot = cuMasters + 9 + c.numCU
-  val arb = Module(new MemArbiter(c,
-    cuMasters + 9 + c.numCU + (if (c.sharedL1t) 1 else 0)))
+  // A5d asynchronous COPY/FILL DMA engine: its own physical-line master,
+  // appended after every pre-existing master so the default round-robin
+  // order (and every legacy cycle contract) is preserved while disabled.
+  val dma = Module(new DmaEngine(c))
+  val dmaArbSlot = cuMasters + 9 + c.numCU + (if (c.sharedL1t) 1 else 0)
+  val arb = Module(new MemArbiter(c, dmaArbSlot + 1))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -168,6 +172,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     arb.io.in(cuMasters + 9 + i) <> cus(i).io.spill
   }
   sharedTexOpt.foreach { st => arb.io.in(sharedTexArbSlot) <> st.io.mem }
+  arb.io.in(dmaArbSlot) <> dma.io.mem
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
@@ -262,6 +267,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cycle = RegInit(0.U(64.W))
   cycle := cycle + 1.U
   for (i <- 0 until c.numCU) { cus(i).io.clockCount := cycle }
+  dma.io.clockCount := cycle
 
   // ------------------------------------------------------------ perf window
   // Cycle-accurate performance counters and the on-chip workgroup trace
@@ -831,6 +837,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val nextWg = RegInit(0.U(32.W))
   val doneCnt = RegInit(0.U(32.W))
   val cuBusy = RegInit(VecInit(Seq.fill(c.numCU)(false.B)))
+  dma.io.gpuBusyCompute :=
+    running || cuBusy.asUInt.orR || cp.io.busy
+  dma.io.gpuBusyGraphics :=
+    raster.io.busy || rop.io.busy || asm.io.busy
 
   val launchCode = RegInit(0.U(32.W))
   val launchConst = RegInit(0.U(32.W))
@@ -925,6 +935,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // MCU host windows: the original 16-register aperture at 0x02c0..0x02ff
   // plus the A2/A1c/A2b/A2c/A2d evidence windows. Host traffic is
   // gated into the MCU here; the top's CSR switch never sees these addresses.
+  val dmaInGlobal = io.host.addr >= HostRegs.DMA_BASE.U(16.W) &&
+    io.host.addr < HostRegs.DMA_END.U(16.W)
+  dma.io.host.valid := io.host.valid && dmaInGlobal
+  dma.io.host.write := io.host.write
+  dma.io.host.addr := io.host.addr
+  dma.io.host.wdata := io.host.wdata
   val mcuSel = (io.host.addr >= HostRegs.MCU_BASE.U(16.W) &&
     io.host.addr < HostRegs.MCU_END.U(16.W)) ||
     (io.host.addr >= HostRegs.MCU_EXT_BASE.U(16.W) &&
@@ -1094,7 +1110,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cpPendingMask = VecInit((0 until nCpCtx).map(i =>
     cp.io.ringStatus(i).pending)).asUInt
   // Host register read mux.
-  val hostRdata = MuxLookup(io.host.addr, 0.U(32.W))(
+  private def hostRdataLookup(): UInt = {
+    val rdata = MuxLookup(io.host.addr, 0.U(32.W))(
     Seq(
       HostRegs.MAGIC.U(16.W) -> HostRegs.MAGIC_VALUE.U(32.W),
       HostRegs.VERSION.U(16.W) -> HostRegs.VERSION_VALUE.U(32.W),
@@ -1526,6 +1543,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.A2F_RESERVED.U(16.W) -> 0.U(32.W)
     )
   )
+    rdata
+  }
+  val hostRdata = hostRdataLookup()
   io.host.ready := true.B
 
   when(io.host.valid && io.host.write) {
@@ -2954,7 +2974,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
     }
   }
-  io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
+  // Kept in a helper method so the giant host CSR toplevel mux does not
+  // exceed the JVM 64 KiB constructor bytecode limit (A5d adds one more
+  // disjoint window to the same read mux).
+  private def hostRdataMux(): UInt = {
+    val r = Mux(dmaInGlobal, dma.io.host.rdata,
+    Mux(mcuSel, mcu.io.host.rdata,
     Mux(perfInGlobal || perfInCu, perfRdata,
       Mux(gpuFenceInGlobal, gpuFenceRdata,
         Mux(sharedL1tInGlobal || sharedL1tPortInGlobal, sharedL1tRdata,
@@ -2965,12 +2990,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
                   l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
                   l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
                   l2ScrubInGlobal,
-                  l2Rdata, hostRdata))))))))
+                  l2Rdata, hostRdata)))))))))
+    r
+  }
+  io.host.rdata := hostRdataMux()
+
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
   // diagnostics; the ring path uses the CP status ports below.
   mcu.io.gpuStatus := Cat(0.U(29.W), faultReg, doneReg, running)
 
   io.irq := (irqEnable && (doneReg || faultReg || rasterDone || ropDone)) ||
-            cp.io.irq.asUInt.orR || mcu.io.irq
+            cp.io.irq.asUInt.orR || mcu.io.irq || dma.io.irq
 }

@@ -67,7 +67,8 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 > reads (`0x4a`) and each source/destination line through the active context's
 > CP-VM when `ptEnable=1` (`0x5a`/`0x5b` faults), including every entry of a
 > scatter-gather list, while `ptEnable=0` stays physical. The rasterizer/
-> ROP, scanout and a future independent DMA/copy master remain physical; there
+> ROP, scanout and the A5d independent async DMA master remain physical (A5d
+rejects translation requests loudly with `0x5d`); there
 > is still no shared GPU MMU/TLB hierarchy, ATS/PRI or two-stage translation
 > (`docs/mmu-integration.md` §3.7, `docs/cp-abi.md` §1.2.1/§9.7/§9.11).
 > **A1d** adds an opt-in shared GPU MMU/TLB
@@ -81,7 +82,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 |---|---|---|
 | Translation | Sv39 on global LSU accesses and instruction fetch when `useMmu=true` and `MMU_ENABLE=1`; **A1a** per-context Sv39 on CP ring/descriptor/TIMESTAMP when `CP_CTX_PT_ENABLE=1` with `ptEnable=0` physical bypass; **A5b/A5c** CP COPY/FILL descriptor/list-entry and line translation through the same CP-VM record with `0x4a`/`0x5a`/`0x5b` faults; shared/constant physical; code VA is 32-bit | 48-bit VA container, 40-bit PA |
 | MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master, one MMU port shared by LSU/fetch through a round-robin arbiter; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment + G4.4b fetch). **A1a** adds a private CP-VM 32-entry TLB + 8-entry PWC/walker with PTE reads on the shared L2 (`CP_VM_*` window `0x1600..0x1633`). **A1d** opt-in (`sharedMmu=true`) replaces the per-engine units with one shared 64-entry TLB / 16-entry PWC / walker service shared by CP and all CUs, tagged by ASID(PASID)+VMID and provenance context/engine, with drain-and-broadcast flush-all/by-ASID/by-VMID (`SH_MMU_*` window `0x1880..0x18e7`) | Remaining: ATS/PRI and remote device-TLB invalidation, two-stage translation, MCU aperture unification, hardware A/D; default fast build stays per-engine/cycle-identical |
-| Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; **A1a** gives the CP its own per-context translation unit (§3.7 of `docs/mmu-integration.md`) and **A5b/A5c** COPY/FILL uses it for descriptor/list-entry reads and source/destination lines, while rasterizer/ROP and a future independent DMA/copy master remain physical. G4.5 first increment | Shared system MMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
+| Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; **A1a** gives the CP its own per-context translation unit (§3.7 of `docs/mmu-integration.md`) and **A5b/A5c** COPY/FILL uses it for descriptor/list-entry reads and source/destination lines, while rasterizer/ROP and the independent **A5d** async DMA master remain physical (A5d rejects translation steering `0x5d`). G4.5 first increment | Shared system MMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | **G3.5 v2 first increment + G3.5d opt-in sector fills:** 32 KiB **2-way set-associative**, 64 B lines with two 32 B sector-valid bits, exact LRU, four MSHR fill entries (same-line merge + hit-under-miss), 512-bit port, write-through/no-write-allocate, request queue that accepts work during a fill (`AuroraConfig.l1Ways/l1MshrEntries`). `AuroraConfig.sectorFill` (`AURORA_SECTOR_FILL=1`, default false) adds bounded sector-granular fill MSHRs, request/response sector masks, in-place sector upgrades, per-sector poisoning and late-sector replay. The line stays 64 B because the L1/L2 transfer ABI is one 512-bit transaction | 32–64 KiB, 128 B lines/32 B sectors, write-back option, tag/data banking |
 | L1I | **G3.5 v2 first increment:** per-CU 32 KiB **2-way set-associative**, 64 B lines (256 sets), exact LRU, four MSHR fill entries with same-line merge and hit-under-miss, a request queue that accepts a fetch during a fill, and PA indexing/tagging (`AuroraConfig.l1iBytes/l1iWays/l1iMshrEntries`). Replies return in request order (`ICacheResp` has no id); the external fill stream stays single-outstanding. A flush drops resident lines and poisons in-flight fills: pre-flush fetches still complete but their lines are not installed. The 64 B line keeps the one-512-bit-transaction L1/L2 ABI | 64+ KiB, 128 B lines, L1I prefetch, a shared L1T for instructions and textures |
@@ -708,8 +709,9 @@ is still G4.3 proper). The GPU L1D/L1I stay non-coherent and write-through;
 the G4.5 device IOMMU translates the MCU aperture, and A1a adds a per-context
 CP-VM translation unit for CP ring/descriptor/TIMESTAMP traffic while A5b/A5c
 COPY/FILL descriptor/list-entry and line traffic uses the same unit with
-byte-granular memmove and bounded scatter-gather lists; rasterizer/ROP and a
-future independent async DMA/copy master remain physical, there is no shared TLB
+byte-granular memmove and bounded scatter-gather lists; rasterizer/ROP and the
+independent A5d async DMA master remain physical (A5d rejects translation
+steering `0x5d`), there is no shared TLB
 hierarchy, ATS or two-stage translation, there is no UMA/system-memory boot, and no
 acquire/release or litmus-observable weak model. Host reads are not
 announced; host-visible boundaries still flush dirty L2 lines, so a host read
@@ -953,6 +955,45 @@ wide 2-CU models); 4 TMUs/SM, a shared L0/instruction cache and
 MMU-translated texture addresses remain open, and the TMU's physical reads
 remain bounded by the descriptor fields like the rest of the bring-up memory
 paths.
+
+### 3.19 A5d bounded asynchronous COPY/FILL/list DMA engine
+
+`DmaEngine.scala` (instantiated in `AuroraTop`) is a real independent 64-byte-
+line memory master appended after every pre-existing master on the shared
+memory arbiter, so its traffic reaches the same L2 point of coherence as the
+CUs, CP, MCU, rasterizer and ROP without changing the round-robin order or
+any default cycle contract while disabled. The host configures a physical
+64-byte-slot descriptor ring (base/size/tail) and a 32-byte-aligned completion
+ring (base/size), enables `DMA_CTL.bit0`, and rings `DMA_DOORBELL` with a
+new 64-byte-aligned producer tail; the engine fetches each descriptor through
+its own master, decodes the same COPY/FILL/list semantics as the CP
+(`docs/cp-abi.md` §5.1 and §9.13, with DMA opcode bits `mode[9:8]` selecting
+COPY/FILL), executes byte-exact memmove/FILL/list semantics through its own
+`CopyEngine` instance/line port, and writes one little-endian 32-byte
+completion record per attempted descriptor before releasing the ring head,
+completion sequence, fence ack (`DMA_FENCE_ACK` counts contiguous successful
+descriptors) and completion/fault/fence IRQ status. One descriptor executes at
+a time in strict ring FIFO order; each line read/write and the completion
+record use the same master so a record cannot precede its data writes.
+
+The engine can make progress concurrently with compute/graphics execution
+(the `DMA_OVERLAP_COMPUTE_CYCLES`/`DMA_OVERLAP_GRAPHICS_CYCLES` counters count
+busy cycles while CU/CP compute or raster/ROP/assembler work is active), at
+bounded safe points: ordering across engines uses the existing GPU-submission
+and fence/coherent-host contracts, while concurrent accesses to the same live
+range from a CU L1 and the DMA master remain unsupported (CU L1s are
+non-coherent; launch fences invalidate them and host writes use the coherent
+aperture). A5d does not add a barrier or cache-policy sideband; translation is
+not implemented and requests are rejected loudly (`0x5d`), descriptor/list
+faults use the CP-compatible `0x57`/`0x58`/`0x59` codes with precise
+address/access/list-index evidence, and configuration/doorbell errors use
+`0x5e` with a field detail. Abort/disable-while-busy stop the active transfer
+without advancing the ring head and latch an abort hold until `DMA_CMD` clear,
+wipe clears runtime/counters while keeping geometry/enable, and soft reset
+clears all registers. Evidence lives in the disjoint host window
+`0x2100..0x21cf` (`docs/perf.md` §3.19) and in device-memory completion
+records. The default disabled path emits no arbitration or memory traffic and
+all legacy cycle contracts remain unchanged.
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):

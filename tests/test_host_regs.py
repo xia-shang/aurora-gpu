@@ -207,6 +207,25 @@ class TestHostMmioWindows(unittest.TestCase):
             "L1T_SHARED_PORT_REQS", "L1T_SHARED_PORT_HITS",
             "L1T_SHARED_PORT_MISSES", "L1T_SHARED_PORT_MERGES",
             "L1T_SHARED_PORT_END",
+            "DMA_BASE", "DMA_CAP", "DMA_CTL", "DMA_CMD", "DMA_STATUS",
+            "DMA_IRQ_STATUS", "DMA_IRQ_MASK", "DMA_IRQ_CLEAR",
+            "DMA_RING_BASE_LO", "DMA_RING_BASE_HI", "DMA_RING_SIZE",
+            "DMA_RING_TAIL", "DMA_RING_HEAD", "DMA_DOORBELL",
+            "DMA_DOORBELLS", "DMA_REJECTS", "DMA_FENCE_SEQ_LO",
+            "DMA_FENCE_SEQ_HI", "DMA_FENCE_ACK_LO", "DMA_FENCE_ACK_HI",
+            "DMA_CQ_BASE_LO", "DMA_CQ_BASE_HI", "DMA_CQ_SIZE",
+            "DMA_CQ_TAIL", "DMA_CQ_COUNT", "DMA_CQ_SEQ",
+            "DMA_CQ_LAST_RECORD", "DMA_CQ_FAULTS", "DMA_COMPLETIONS",
+            "DMA_ABORTS", "DMA_FAULT_COUNT", "DMA_LAST_FAULT",
+            "DMA_LAST_FAULT_ADDR_LO", "DMA_LAST_FAULT_ADDR_HI",
+            "DMA_LAST_DESC_LO", "DMA_LAST_DESC_HI", "DMA_LAST_SRC_LO",
+            "DMA_LAST_SRC_HI", "DMA_LAST_DST_LO", "DMA_LAST_DST_HI",
+            "DMA_LAST_LEN", "DMA_LAST_BYTES", "DMA_LAST_CYCLES",
+            "DMA_LAST_OP", "DMA_BYTES_COPIED", "DMA_BYTES_FILLED",
+            "DMA_LINE_READS", "DMA_LINE_WRITES", "DMA_LIST_CMDS",
+            "DMA_LIST_ENTRIES", "DMA_ACTIVE_CYCLES",
+            "DMA_OVERLAP_COMPUTE_CYCLES", "DMA_OVERLAP_GRAPHICS_CYCLES",
+            "DMA_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -684,6 +703,20 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(evq & hwcq, "EVQ overlaps A2e HWCQ")
         self.assertTrue(all(0x1a80 <= a < 0x1b00 for a in evq))
 
+    def test_dma_async_window_disjoint(self):
+        dma = set(self.window("DMA_BASE", "DMA_END"))
+        self.assertEqual(len(dma), 0xD0)  # 52 32-bit registers
+        self.assertEqual(self.regs["DMA_BASE"], 0x2100)
+        self.assertEqual(self.regs["DMA_END"], 0x21D0)
+        for name, value in self.regs.items():
+            if name.startswith("DMA_"):
+                continue
+            self.assertNotIn(value, dma, f"{name} overlaps the DMA window")
+        # The reserved 0x1d80..0x1def range and every documented window stay
+        # disjoint from the DMA aperture.
+        self.assertTrue(all(0x2100 <= a < 0x2200 for a in dma))
+        self.assertFalse(any(0x1d80 <= a < 0x1df0 for a in dma))
+
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
             if name.endswith("_VALUE"):
@@ -1148,6 +1181,60 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_A2F_RESERVED": "A2F_RESERVED",
             "REG_A2F_END": "A2F_END",
             "REG_GFX_VM_END": "GFX_VM_END",
+            "REG_DMA_BASE": "DMA_BASE",
+            "REG_DMA_CAP": "DMA_CAP",
+            "REG_DMA_CTL": "DMA_CTL",
+            "REG_DMA_CMD": "DMA_CMD",
+            "REG_DMA_STATUS": "DMA_STATUS",
+            "REG_DMA_IRQ_STATUS": "DMA_IRQ_STATUS",
+            "REG_DMA_IRQ_MASK": "DMA_IRQ_MASK",
+            "REG_DMA_IRQ_CLEAR": "DMA_IRQ_CLEAR",
+            "REG_DMA_RING_BASE_LO": "DMA_RING_BASE_LO",
+            "REG_DMA_RING_BASE_HI": "DMA_RING_BASE_HI",
+            "REG_DMA_RING_SIZE": "DMA_RING_SIZE",
+            "REG_DMA_RING_TAIL": "DMA_RING_TAIL",
+            "REG_DMA_RING_HEAD": "DMA_RING_HEAD",
+            "REG_DMA_DOORBELL": "DMA_DOORBELL",
+            "REG_DMA_DOORBELLS": "DMA_DOORBELLS",
+            "REG_DMA_REJECTS": "DMA_REJECTS",
+            "REG_DMA_FENCE_SEQ_LO": "DMA_FENCE_SEQ_LO",
+            "REG_DMA_FENCE_SEQ_HI": "DMA_FENCE_SEQ_HI",
+            "REG_DMA_FENCE_ACK_LO": "DMA_FENCE_ACK_LO",
+            "REG_DMA_FENCE_ACK_HI": "DMA_FENCE_ACK_HI",
+            "REG_DMA_CQ_BASE_LO": "DMA_CQ_BASE_LO",
+            "REG_DMA_CQ_BASE_HI": "DMA_CQ_BASE_HI",
+            "REG_DMA_CQ_SIZE": "DMA_CQ_SIZE",
+            "REG_DMA_CQ_TAIL": "DMA_CQ_TAIL",
+            "REG_DMA_CQ_COUNT": "DMA_CQ_COUNT",
+            "REG_DMA_CQ_SEQ": "DMA_CQ_SEQ",
+            "REG_DMA_CQ_LAST_RECORD": "DMA_CQ_LAST_RECORD",
+            "REG_DMA_CQ_FAULTS": "DMA_CQ_FAULTS",
+            "REG_DMA_COMPLETIONS": "DMA_COMPLETIONS",
+            "REG_DMA_ABORTS": "DMA_ABORTS",
+            "REG_DMA_FAULT_COUNT": "DMA_FAULT_COUNT",
+            "REG_DMA_LAST_FAULT": "DMA_LAST_FAULT",
+            "REG_DMA_LAST_FAULT_ADDR_LO": "DMA_LAST_FAULT_ADDR_LO",
+            "REG_DMA_LAST_FAULT_ADDR_HI": "DMA_LAST_FAULT_ADDR_HI",
+            "REG_DMA_LAST_DESC_LO": "DMA_LAST_DESC_LO",
+            "REG_DMA_LAST_DESC_HI": "DMA_LAST_DESC_HI",
+            "REG_DMA_LAST_SRC_LO": "DMA_LAST_SRC_LO",
+            "REG_DMA_LAST_SRC_HI": "DMA_LAST_SRC_HI",
+            "REG_DMA_LAST_DST_LO": "DMA_LAST_DST_LO",
+            "REG_DMA_LAST_DST_HI": "DMA_LAST_DST_HI",
+            "REG_DMA_LAST_LEN": "DMA_LAST_LEN",
+            "REG_DMA_LAST_BYTES": "DMA_LAST_BYTES",
+            "REG_DMA_LAST_CYCLES": "DMA_LAST_CYCLES",
+            "REG_DMA_LAST_OP": "DMA_LAST_OP",
+            "REG_DMA_BYTES_COPIED": "DMA_BYTES_COPIED",
+            "REG_DMA_BYTES_FILLED": "DMA_BYTES_FILLED",
+            "REG_DMA_LINE_READS": "DMA_LINE_READS",
+            "REG_DMA_LINE_WRITES": "DMA_LINE_WRITES",
+            "REG_DMA_LIST_CMDS": "DMA_LIST_CMDS",
+            "REG_DMA_LIST_ENTRIES": "DMA_LIST_ENTRIES",
+            "REG_DMA_ACTIVE_CYCLES": "DMA_ACTIVE_CYCLES",
+            "REG_DMA_OVERLAP_COMPUTE_CYCLES": "DMA_OVERLAP_COMPUTE_CYCLES",
+            "REG_DMA_OVERLAP_GRAPHICS_CYCLES": "DMA_OVERLAP_GRAPHICS_CYCLES",
+            "REG_DMA_END": "DMA_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

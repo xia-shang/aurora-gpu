@@ -1180,6 +1180,82 @@ object HostRegs {
   val A2F_VERSION = 0x1ff8        // RO 0x0001_0000
   val A2F_RESERVED = 0x1ffc       // RO reserved zero
   val A2F_END = 0x2000
+
+  // A5d opt-in bounded asynchronous COPY/FILL DMA engine window
+  // (0x2100..0x21cf), after the primitive-assembler window and disjoint from
+  // every existing aperture (0x1d80..0x1def stays reserved).  The engine owns
+  // an independent 64-byte-line memory master joined to the shared L2 path,
+  // fetches COPY/FILL/list descriptors from a host-configured physical ring,
+  // writes 32-byte little-endian completion records to a completion ring and
+  // exposes independent status/fence/IRQ/counter/fault evidence.  The reset
+  // default is disabled with every legacy path unchanged.  See docs/cp-abi.md
+  // §9.13 and docs/03-memory-model.md §3.18.
+  val DMA_BASE = 0x2100
+  val DMA_CAP = 0x2100              // RO: [7:0] version 1, [15:8] descriptor
+                                    //     bytes 64, [23:16] max list 16,
+                                    //     [31:24] max KiB 64
+  val DMA_CTL = 0x2104              // RW bit0 enable; bit1 translation request
+                                    //     is unsupported and rejected 0x5d
+  val DMA_CMD = 0x2108              // W1P: bit0 abort active, bit1 wipe runtime
+                                    //     state (idle only), bit2 soft reset
+                                    //     all config/counters, bit3 clear fault
+  val DMA_STATUS = 0x210C           // RO: [0] enable, [1] busy, [2] fault
+                                    //     latched, [3] IRQ line, [4] ring
+                                    //     pending, [5] CQ configured,
+                                    //     [6] last op fault, [7] aborted
+  val DMA_IRQ_STATUS = 0x2110       // RO sticky: bit0 done, bit1 fault,
+                                    //     bit2 fence reached, bit3 abort
+  val DMA_IRQ_MASK = 0x2114         // RW bits [3:0]
+  val DMA_IRQ_CLEAR = 0x2118        // W1C bits [3:0]
+  val DMA_RING_BASE_LO = 0x211C     // RW descriptor ring base [31:0]
+  val DMA_RING_BASE_HI = 0x2120     // RW descriptor ring base [63:32],
+                                    //     upper bits above addrBits fault
+  val DMA_RING_SIZE = 0x2124        // RW power-of-two bytes 64..16 MiB
+  val DMA_RING_TAIL = 0x2128        // RO accepted producer tail byte offset
+  val DMA_RING_HEAD = 0x212C        // RO consumer head byte offset
+  val DMA_DOORBELL = 0x2130         // W: new 64-byte-aligned producer tail
+  val DMA_DOORBELLS = 0x2134        // RO accepted doorbell writes
+  val DMA_REJECTS = 0x2138          // RO rejected doorbells/config writes
+  val DMA_FENCE_SEQ_LO = 0x213C     // RW completed-descriptor target [31:0]
+  val DMA_FENCE_SEQ_HI = 0x2140     // RW target [63:32]
+  val DMA_FENCE_ACK_LO = 0x2144     // RO contiguous completed descriptors [31:0]
+  val DMA_FENCE_ACK_HI = 0x2148     // RO ack [63:32]
+  val DMA_CQ_BASE_LO = 0x214C       // RW completion ring base [31:0]
+  val DMA_CQ_BASE_HI = 0x2150       // RW completion ring base [63:32]
+  val DMA_CQ_SIZE = 0x2154          // RW power-of-two bytes 32..16 MiB (0 off)
+  val DMA_CQ_TAIL = 0x2158          // RO next completion record byte offset
+  val DMA_CQ_COUNT = 0x215C         // RO completion records committed
+  val DMA_CQ_SEQ = 0x2160           // RO next completion record sequence
+  val DMA_CQ_LAST_RECORD = 0x2164   // RO packed w1 of last committed record
+  val DMA_CQ_FAULTS = 0x2168        // RO completion-record write faults
+  val DMA_COMPLETIONS = 0x216C      // RO successfully completed descriptors
+  val DMA_ABORTS = 0x2170           // RO aborted active operations
+  val DMA_FAULT_COUNT = 0x2174      // RO cumulative op/config faults
+  val DMA_LAST_FAULT = 0x2178       // RO [7:0] code, [15:8] source (0 op,
+                                    //     1 config/control), [23:16] detail/
+                                    //     list index, [31:24] opcode
+  val DMA_LAST_FAULT_ADDR_LO = 0x217C // RO fault address [31:0]
+  val DMA_LAST_FAULT_ADDR_HI = 0x2180 // RO fault address [63:32]
+  val DMA_LAST_DESC_LO = 0x2184     // RO last descriptor address [31:0]
+  val DMA_LAST_DESC_HI = 0x2188     // RO last descriptor address [63:32]
+  val DMA_LAST_SRC_LO = 0x218C      // RO last source address [31:0]
+  val DMA_LAST_SRC_HI = 0x2190      // RO last source address [63:32]
+  val DMA_LAST_DST_LO = 0x2194      // RO last destination address [31:0]
+  val DMA_LAST_DST_HI = 0x2198      // RO last destination address [63:32]
+  val DMA_LAST_LEN = 0x219C         // RO last descriptor length field
+  val DMA_LAST_BYTES = 0x21A0       // RO bytes moved by last descriptor
+  val DMA_LAST_CYCLES = 0x21A4      // RO cycles of last descriptor
+  val DMA_LAST_OP = 0x21A8          // RO packed status word == record w1
+  val DMA_BYTES_COPIED = 0x21AC     // RO cumulative COPY bytes
+  val DMA_BYTES_FILLED = 0x21B0     // RO cumulative FILL bytes
+  val DMA_LINE_READS = 0x21B4       // RO cumulative data line reads
+  val DMA_LINE_WRITES = 0x21B8      // RO cumulative data line writes
+  val DMA_LIST_CMDS = 0x21BC        // RO list-mode descriptors completed
+  val DMA_LIST_ENTRIES = 0x21C0     // RO list entries executed
+  val DMA_ACTIVE_CYCLES = 0x21C4    // RO cycles engine busy
+  val DMA_OVERLAP_COMPUTE_CYCLES = 0x21C8 // RO busy cycles with compute active
+  val DMA_OVERLAP_GRAPHICS_CYCLES = 0x21CC // RO busy cycles with graphics active
+  val DMA_END = 0x21D0
   val A2F_VERSION_VALUE = 0x00010000L
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The

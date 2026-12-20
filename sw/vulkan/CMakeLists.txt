@@ -1688,6 +1688,18 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A5d bounded asynchronous COPY/FILL/list DMA engine full-RTL test:
+  # host doorbell ring + independent memory master, concurrent compute overlap,
+  # exact completion records/fences/IRQ/error evidence, byte/memmove/list
+  # semantics, negative matrix, abort/disable/wipe/reset/recovery. Skips (77)
+  # when the simulator is absent.
+  add_test(NAME dma_async_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_dma_async_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(dma_async_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1c dedicated graphics/compute queue engines + kernel command interface
   # ring system test (real triangle DRAW on graphics engine, real vecadd
   # DISPATCH on compute engine, both submission orders, cross-engine
