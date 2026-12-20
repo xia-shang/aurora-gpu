@@ -96,8 +96,11 @@ Merged on master:
   ECC scrub-on-read + bounded global cache-policy hints; opt-in G3.5d
   sector-fill MSHRs for L1D/L2; UMA/DRAM SoC path;
   opt-in 2-CU wide cluster, bounded opt-in banked vector-RF/operand-collector
-  (`AURORA_RF_BANKS=2|4|8`, `AURORA_OP_COLLECTOR_ENTRIES=1|2|4`) and queued
-  gem5 timing v3 (calibration predates newest features).
+  (`AURORA_RF_BANKS=2|4|8`, `AURORA_OP_COLLECTOR_ENTRIES=1|2|4`), queued gem5
+  timing v3 and the offline `g8timing-v4-breadth` analytical/queued model over
+  recorded slices (L2 1/2/4/8/16/banked/QoS, memory controller, sector-fill
+  accounting, 64-bit shared-atomic/COPY-FILL traffic, TMU sampling, ROP-wide
+  and RF-banking deltas; docs/10 §5.6).
 
 Still open: real CTS/dEQP subset, true per-SIMD32 datapaths, full
 scalar/SGPR split, 64+/256 KiB-class physical RF banking beyond the bounded
@@ -359,7 +362,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M17 | Indirect draw/dispatch, multi-draw indirect, instancing | Core `vkCmdDrawIndirect`/`vkCmdDrawIndexedIndirect`/`vkCmdDispatchIndirect` + bounded `VK_KHR_draw_indirect_count` landed (maxDrawIndirectCount=64; instanceCount/firstInstance with divisor 1..32 and gl_InstanceIndex, backend cap 64 instances); multi-draw indirect and full CTS coverage remain open | `indirect_host`/`indirect_compute_host` direct-vs-indirect differential, negative matrix, `indirect_rtl` and `instancing_rtl` RefBackend/RTL byte-exact |
 | M18 | Correct format/limit feature queries | Partial; optional core features advertised only for implemented subsets (`shaderStorageBufferArrayDynamicIndexing`, `occlusionQueryPrecise`, `sampleRateShading`, `shaderInt64`); Float64/Int16/geometry/tessellation/robust access remain false | Format-property and `vkGetPhysicalDeviceFeatures`/`Features2` matrix tests |
 | M19 | Multi-process contexts/ASID/VMID, preemption, reset | Per-context CP Sv39 VM, shared opt-in GPU MMU/TLB/PWC hierarchy, engine classes, firmware scheduler/time-slice/doorbell, packet producer/verified boot-rollback model, queue persistence/completion records, workgroup-boundary compute preempt/restore, opt-in A2f bounded mid-workgroup SIMT+LDS checkpoint/restore via real spill master, A2g multi-entry completion queue/IRQ coalescing and command-boundary graphics fallback landed; true graphics/compute overlap, mid-DRAW/graphics save/restore, live update/NVM and scatter/gather hardware completion ring remain open | CP/MMU/firmware directed and RTL rows, `a1c_engines_rtl`, `shared_mmu_rtl`, `a2d_qpersist_rtl`, preemption/reset negative matrix |
-| M20 | Graphics/ROP/TMU calibrated timing and counters | Functional counters and queued gem5 timing v3 fit on recorded earlier tables; newest graphics/L2 features have counter/bench evidence only and no full cycle-level cache/event hierarchy recalibration | V3 report per RTL revision |
+| M20 | Graphics/ROP/TMU calibrated timing and counters | Functional counters, queued gem5 timing v3 and offline `g8timing-v4-breadth` over recorded master `0f635fb` slices (L2 slices/banked/QoS fit MAPE 1.35% / held-out 3.15%, memory controller/atomic/COPY exact contracts, TMU held-out worst −4.80%, ROP-wide 1.06x–1.46x with fallback cycle-equal, RF 1,714→1,594); no full cycle-level cache/event hierarchy or gem5 integration of v4 breadth yet | V3 report per RTL revision |
 
 ## 10. Parallel conflict rules
 

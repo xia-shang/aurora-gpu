@@ -1870,6 +1870,38 @@ lines; max 30,021 -> 29,981) with identical register and memory words. The
 fp seed-14 `P3` mismatch is pre-existing on master `e5cc8b3` and is unchanged
 by the L1I increment.
 
+### 6.7 Timing model v4 breadth cross-check over recorded counters (offline)
+
+`thirdparty/aurora-gem5/tests/timing_baseline_v4.json` + `timing_v4.py`
+recompute the analytical v4 breadth model directly from the checked-in RTL
+counter/bench rows in this document and `docs/06-verification.md`; no gem5 or
+Verilator run is required:
+
+```sh
+python3 thirdparty/aurora-gem5/tests/timing_v4.py
+python3 thirdparty/aurora-gem5/tests/fit_timing_v4.py
+```
+
+Measured/model results: L2 slice/fabric/banked/QoS fit MAPE 1.35% / held-out
+3.15% (worst −8.5%; 15-request burst 138/75/46/46/46 cycles with peak
+outstanding 4/8/15/15/15; row-locality 76/35, 53/25, 50/22, 48/21); memory
+controller active cycles exact (standalone 1126 = `3·16 + 7·154`, full-RTL
+`l2_wbstore` 44 / `atomic_sum` 548 / `l2_zero` 59; 4/8-cycle latency;
+`MEMCTL_CAP=0x40424441`; refresh-active 40; max queue 4); sector-fill
+accounting (`installs+replays=22=fill_sectors` with L1 48/600 and L2 79/1,615
+fixtures); shared-memory 211 requests = 168×2 + 43×4 = 508 cycles; COPY
+`copy_ring` traffic 20 reads / 29 writes / 900 copied / 396 filled / 10
+commands exact; TMU sampling formula `10.5156·line + 0.9861·texel + 3086.03`
+(fit MAPE 0.27%, held-out G6.6o/p/final +0.22%/+0.01%/−4.80%); ROP default
+49.343 cycles/fragment and 0.73185 cycles/clear-pixel with held-out clear
++3.81%, 13 wide pairs 1.06x–1.46x and serialized fallback cycle-equal
+(81/65/1,025); banked RF 1,714→1,594 cycles (saved 120, 7.00%, `0x122` config)
+exact. Global 64-bit atomic directed/random totals and the COPY CP/SG/FW rows
+remain recorded fixtures without a new latency split; v4 is offline over
+recorded master `0f635fb` tables and is not a full gem5 cache/event model.
+Defaults are unchanged: smoke 1,018/6,138/3,066; G3 `g3_dual_mem` 297 grid
+cycles / `max_pending=2`; L1D 410 / L1I 306 / L2 1,064 cycles.
+
 ## 7. Real demo report: triangle (measured, pre-G4 baseline)
 
 > Captured before the L2 integration; `--l2 0` reproduces the same memory

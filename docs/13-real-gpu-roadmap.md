@@ -3044,10 +3044,19 @@ comparison. The **held-out v1/v2** set (five kernels not used to fit,
 is met on this five-kernel set. **Queued v3 (`g8timing-v3`)** adds configurable
 L1/L2 latency, L1/L2 MSHRs, queue depth and DRAM latency/bandwidth/concurrency:
 8-kernel fit worst 7.9% / MAPE 3.5%, held-out 4 PASS / 1 WARN / 0 FAIL
-(MAPE 7.6%, worst −13.2%). It is a fit and a small held-out check, not a
-general or performance claim; the model has no full gem5 cache event
-hierarchy, no bank-aware shared timing and no divergent-branch coverage, so V3
-stays open on those structural gaps. The RTL/SoC rows are SKIP because the
+(MAPE 7.6%, worst −13.2%). **Breadth v4 (`g8timing-v4-breadth`)** is an
+offline analytical/queued model over the recorded master `0f635fb` RTL tables
+for 1/2/4/8/16-slice/banked/QoS L2 (fit MAPE 1.35%, held-out 3.15%, worst
+−8.5%), bounded memory controller (active-cycle/latency/CAP checks exact),
+sector-fill accounting, 64-bit shared-atomic/COPY-FILL traffic (508 cycles and
+20/29 line traffic exact), TMU sampling (fit MAPE 0.27%, held-out worst
+−4.80%), ROP-wide deltas (1.06x–1.46x with fallback cycle-equal) and the
+banked-RF delta (1,714→1,594 cycles); see `docs/10` §5.6 and
+`docs/06` §9. It is still not a full gem5 cache-event hierarchy and leaves
+two-stage MMU timing, per-phase sector-fill/controller wall cycles, global
+64-bit atomic latency split and graph/ROP-wide cross-job equations open. Both
+results are regression checks on recorded sets, not general or performance
+claims; V3 stays open on the broader structural gaps. The RTL/SoC rows are SKIP because the
 worktree has no in-tree simulator/SoC build, and the gate rejects project
 artifacts from another checkout. A diagnostic execution of the shared stale
 MCU image fails on the current 48-stage list, which is the artifact gap already recorded in
@@ -3068,7 +3077,7 @@ G8.2–G8.7 remain open.
 | G8.1 | Adopt [14-verification-plan.md](14-verification-plan.md) as the gate matrix; map every V0–V5 test to an owner, command and evidence path. | Gate matrix + scripts. | Partial: the release gate and V0–V5 rows exist; every layer has an entry/exit criterion, but V1–V5 closure is not recorded. |
 | G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | **Partial:** seeded random ISA differential (64×300 integer ALU/SETP/MISC and 32×200 finite FP32, every GPR/predicate word vs emulator; G8.2c adds 32×200 32-bit `LDG`/`STG` with the data window also compared; G2.8 adds the seeded `mem64` 64-bit `LDG.U64`/`STG.U64` corpus, G2.9 the seeded `atom64` 64-bit global atomic corpus and G2.10 the seeded `mem128` 128-bit vector global corpus, all with the data window compared), directed `tests/run_mem128_sim.py`/`tests/run_mem64_sim.py`/`tests/run_atomic64_sim.py`/`tests/run_alu64_sim.py`/`FPUSpec`/`MmuArbiterSpec` benches, and the L2 unit bench's deterministic 32-round randomized read/write/atomic mix vs reference model (`tests/l2/run.sh --random`) exist; formal, coverage reports and wider memory/control/fault random corpora remain (unaligned, shared, MMU, coalescing stress). |
 | G8.3 | V2 closure: SoC full-system workloads plus the fault matrix and long soak. | SoC suite + soak logs. | The workload/fault/soak matrix is green. |
-| G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v2` (8 fit kernels on current RTL, worst error 7.7%, `run_gem5_timing.sh --model v2`) and held-out v2 (5 unseen kernels: 4 PASS / 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2%, `run_gem5_holdout.sh --model v2`) exist; v1 snapshot tables are retained. **v3 (`g8timing-v3`, the queued hierarchy)** adds configurable L1/L2 latency, L1/L2 MSHRs, request-queue depth and DRAM latency/bandwidth/concurrency, with the memory stall derived from outstanding requests instead of the fitted per-instruction adder: 8-kernel fit worst 7.9% / MAPE 3.5% and 5-kernel held-out worst −13.2% / MAPE 7.6% (4 PASS / 1 WARN / 0 FAIL), both on the recorded current-RTL tables (`--model v3`). Remaining: a full gem5 cache event hierarchy, bank-aware shared timing (the RTL bank probe is observational), divergent-branch coverage, direction checks and wider benchmark coverage. |
+| G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v2` (8 fit kernels on current RTL, worst error 7.7%, `run_gem5_timing.sh --model v2`) and held-out v2 (5 unseen kernels: 4 PASS / 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2%, `run_gem5_holdout.sh --model v2`) exist; v1 snapshot tables are retained. **v3 (`g8timing-v3`, the queued hierarchy)** adds configurable L1/L2 latency, L1/L2 MSHRs, request-queue depth and DRAM latency/bandwidth/concurrency, with the memory stall derived from outstanding requests instead of the fitted per-instruction adder: 8-kernel fit worst 7.9% / MAPE 3.5% and 5-kernel held-out worst −13.2% / MAPE 7.6% (4 PASS / 1 WARN / 0 FAIL), both on the recorded current-RTL tables (`--model v3`). **v4 breadth (`g8timing-v4-breadth`, offline analytical over recorded master `0f635fb` evidence)** adds sliced/banked/QoS L2 (`tests/l2` table: fit MAPE 1.35%, held-out 3.15% worst −8.5%), bounded memory controller (exact active cycles/latencies/CAP), sector-fill MSHR accounting, 64-bit shared-atomic/COPY-FILL traffic (exact 508 cycles and 20/29 line traffic), TMU sampling (fit MAPE 0.27%, held-out worst −4.80%), ROP-wide deltas (1.06x–1.46x, fallback cycle-equal) and banked-RF delta (1,714→1,594 cycles); `python3 thirdparty/aurora-gem5/tests/timing_v4.py` and `tests/test_timing_v4.py` (21 tests) enforce budgets. Remaining: a full gem5 cache event hierarchy, bank-aware shared timing (the RTL bank probe is observational), divergent-branch coverage, direction checks, two-stage MMU/per-phase sector-fill/controller wall-cycle timing, global 64-bit atomic latency split and wider benchmark coverage. |
 | G8.5 | V4: synthesis + FPGA/emulation trial with frequency/utilization/power estimates and a 24-hour soak. | Bitstream + report. | The design runs real workloads on the board; the report is recorded. |
 | G8.6 | V5: tracked dEQP-VK CTS subset, expected-failure list, validation-layer errors as failures; LLM end-to-end workloads. | CTS results + expected-failure file + LLM report. | The tracked subset passes with no unexplained failure. |
 | G8.7 | Release gate: re-run every phase gate from a clean tree; release checklist, evidence table, documentation/link check. | Release checklist + evidence bundle. | Every G phase gate is green from clean; no §6.2 toy failure remains on the supported path. |
@@ -3137,11 +3146,16 @@ A **held-out v2** validation (five kernels not used to fit; [`10-gem5.md`
 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2% (`holdout_strided`). The v1 snapshot
 tables are retained in §5.2/§5.3 and stay selectable with `--model v1`. **Queued
 v3** (`g8timing-v3`) adds the analytical L1/L2/MSHR/queue/DRAM hierarchy
-(8-kernel fit worst 7.9%, held-out worst −13.2%). L1's small-suite
-kernel-cycle question is answered on this build, but the model has no full
-gem5 cache event hierarchy, no bank-aware shared timing (the RTL bank probe is
-observational), no divergent-branch coverage and only per-warp serialisation;
-L2 is not started and no performance claim rests on the model.
+(8-kernel fit worst 7.9%, held-out worst −13.2%). **Breadth v4**
+(`g8timing-v4-breadth`, docs/10 §5.6) covers the post-v3 recorded slices
+offline: L2 slices/banked/QoS fit MAPE 1.35% / held-out 3.15%, controller and
+shared-atomic/COPY traffic exact contracts, TMU sampling held-out worst
+−4.80%, ROP-wide and RF-banking cycle deltas; it is deterministic pure Python
+and not wired into gem5's event queue. L1's small-suite kernel-cycle question
+is answered on this build, but the model has no full gem5 cache event
+hierarchy, no bank-aware shared timing (the RTL bank probe is observational),
+no divergent-branch coverage and only per-warp serialisation; L2 is not
+started and no performance claim rests on the model.
 
 ### L0 — Functional (current; keep forever)
 

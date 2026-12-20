@@ -1,0 +1,788 @@
+{
+  "model_version": "g8timing-v4-breadth",
+  "calibrated_on": "2026-12-20",
+  "rtl_revision": "master 0f635fb recorded RTL tables (no fresh gem5 or Verilator build in this increment)",
+  "method": "Offline analytical/queued breadth model over recorded RTL measurements checked in on master: L2 slice/fabric/banked/QoS tables, bounded memory-controller service counters, sector-fill MSHR accounting, 64-bit shared-atomic/COPY-FILL traffic, TMU sampling throughput and ROP-wide/RF cycle deltas. Least-squares parameters are fitted only on the declared fit subsets; held-out rows are never used to choose their slice's parameters. The gem5 functional/queued paths are unchanged; this model does not claim cycle-accurate DRAM or cache-coherence behaviour.",
+  "evidence_policy": "Only values recorded in docs/06-verification.md, docs/perf.md and the checked-in testbench sources/tables on master 0f635fb are used. Every observation below names its source row or testbench. No fresh RTL run is claimed.",
+  "default_contracts": {
+    "source": "docs/06-verification.md post-merge batch 5 row and docs/perf.md \u00a76",
+    "smoke_vecadd_cycles": 1018,
+    "smoke_saxpy_cycles": 6138,
+    "smoke_shared_reduce_cycles": 3066,
+    "g3_dual_mem_grid_cycles": 297,
+    "g3_dual_mem_max_pending": 2,
+    "l1d_unit_cycles": 410,
+    "l1i_unit_cycles": 306,
+    "l2_unit_cycles": 1064
+  },
+  "budgets": {
+    "l2_fabric": {
+      "fit_mape_pct": 5.0,
+      "holdout_mape_pct": 10.0,
+      "worst_pct": 12.0
+    },
+    "mem_controller": {
+      "exact": true
+    },
+    "sector_fill": {
+      "accounting_exact": true
+    },
+    "atomic_copy_traffic": {
+      "exact": true
+    },
+    "tmu_sampling": {
+      "fit_mape_pct": 2.0,
+      "holdout_mape_pct": 10.0,
+      "worst_pct": 10.0
+    },
+    "rop": {
+      "heldout_worst_pct": 10.0
+    }
+  },
+  "observations": {
+    "l2_fabric": {
+      "source": "docs/06-verification.md \u00a79 G4.2c/A3b L2 scale-out row; tests/l2/l2_tb.cpp; docs/06-verification.md A3b pipelined multi-slice L2/fabric row",
+      "line_bytes": 64,
+      "pipe_depth": 4,
+      "wrapper_ext_ids": 16,
+      "burst_requests": 15,
+      "fit_split": {
+        "burst": [
+          1,
+          2,
+          4
+        ],
+        "serial_random": [
+          2,
+          4,
+          8
+        ],
+        "pipe_random": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "row": [
+          2,
+          4,
+          8
+        ]
+      },
+      "burst_pipe": [
+        {
+          "slices": 1,
+          "cycles": 138,
+          "peak_outstanding": 4,
+          "mem_latency": 24
+        },
+        {
+          "slices": 2,
+          "cycles": 75,
+          "peak_outstanding": 8,
+          "mem_latency": 24
+        },
+        {
+          "slices": 4,
+          "cycles": 46,
+          "peak_outstanding": 15,
+          "mem_latency": 24
+        },
+        {
+          "slices": 8,
+          "cycles": 46,
+          "peak_outstanding": 15,
+          "mem_latency": 24
+        },
+        {
+          "slices": 16,
+          "cycles": 46,
+          "peak_outstanding": 15,
+          "mem_latency": 24
+        }
+      ],
+      "burst_serial": [
+        {
+          "slices": 1,
+          "cycles": 382,
+          "peak_outstanding": 1,
+          "mem_latency": 24
+        },
+        {
+          "slices": 2,
+          "cycles": 382,
+          "peak_outstanding": 1,
+          "mem_latency": 24
+        },
+        {
+          "slices": 4,
+          "cycles": 382,
+          "peak_outstanding": 1,
+          "mem_latency": 24
+        }
+      ],
+      "serial_random": [
+        {
+          "slices": 2,
+          "cycles": 2019
+        },
+        {
+          "slices": 4,
+          "cycles": 1801
+        },
+        {
+          "slices": 8,
+          "cycles": 1672
+        },
+        {
+          "slices": 16,
+          "cycles": 1618
+        }
+      ],
+      "pipe_random": [
+        {
+          "slices": 1,
+          "cycles": 2610
+        },
+        {
+          "slices": 2,
+          "cycles": 2302
+        },
+        {
+          "slices": 4,
+          "cycles": 1937
+        },
+        {
+          "slices": 8,
+          "cycles": 1746
+        },
+        {
+          "slices": 16,
+          "cycles": 1664
+        }
+      ],
+      "row_locality": [
+        {
+          "slices": 2,
+          "round_robin_cycles": 76,
+          "row_first_cycles": 35
+        },
+        {
+          "slices": 4,
+          "round_robin_cycles": 53,
+          "row_first_cycles": 25
+        },
+        {
+          "slices": 8,
+          "round_robin_cycles": 50,
+          "row_first_cycles": 22
+        },
+        {
+          "slices": 16,
+          "round_robin_cycles": 48,
+          "row_first_cycles": 21
+        }
+      ],
+      "row_locality_params": {
+        "row_penalty_cycles": 16,
+        "mem_latency_cycles": 8,
+        "reads": 15,
+        "rows": 2
+      },
+      "structural_fixtures": {
+        "banked_parallel_cycles": 1,
+        "banked_conflict_cycles": 0,
+        "bank_parallel_ok": true,
+        "bank_conflict_ok": true,
+        "qos_grants_16slice_integrated": 44,
+        "qos_row_hits_16slice_integrated": 34,
+        "qos_row_misses_16slice_integrated": 10,
+        "default_serial_1slice_cycles": 1064,
+        "serial_16slice_base_cycles": 643,
+        "source": "docs/06-verification.md L2 scale-out row (G4.2c/A3b); 15-request burst at latency 24 and row-locality A/B at latency 8 / 1 KiB row penalty 16"
+      },
+      "notes": [
+        "The earlier A3b row records 139 cycles for the 1-slice pipelined cold burst; the newer G4.2c/A3b scale-out row records 138 for the same 15-request, latency-24 configuration. The v4 table uses the newer row.",
+        "Slices 8 and 16 are structural saturation rows (same one-wave capacity and timing as slice 4); they verify peak_outstanding and the wrapper 16-id cap, not independent timing constants."
+      ]
+    },
+    "mem_controller": {
+      "source": "docs/06-verification.md \u00a79 G4.2g memory-controller row; docs/perf.md \u00a73.21; tests/memctl/memctl_tb.cpp",
+      "standalone": {
+        "checks": 70,
+        "cycles": 1771,
+        "seed": 7,
+        "seed7_cycles": 1592,
+        "two_runs_identical": true,
+        "random_rounds": 48,
+        "requests": 170,
+        "row_hits": 16,
+        "row_misses": 154,
+        "bank_conflicts": 45,
+        "refreshes": 10,
+        "refresh_deferred": 39,
+        "aging_picks": 54,
+        "read_grants": 40,
+        "write_grants": 73,
+        "atomic_grants": 57,
+        "queue_cycles": 2037,
+        "max_queue": 4,
+        "active_cycles": 1126,
+        "refresh_active_cycles": 40,
+        "single_row_hit_latency": 4,
+        "single_row_miss_latency": 8,
+        "single_pair_active_cycles": 10
+      },
+      "host_mmio": {
+        "default_cap": 0,
+        "opt_in_cap": "0x40424441",
+        "default_checks": 28,
+        "opt_in_checks": 28,
+        "line_mode_1_rejected": true,
+        "line_mode_2_3_rejected": true,
+        "reserved_bits_rejected": true
+      },
+      "full_rtl": [
+        {
+          "name": "l2_wbstore",
+          "cycles": 1018,
+          "requests": 8,
+          "read_grants": 4,
+          "write_grants": 4,
+          "atomic_grants": 0,
+          "row_hits": 3,
+          "row_misses": 5,
+          "refreshes": 17,
+          "refresh_deferred": 0,
+          "queue_cycles": 10,
+          "max_queue": 1,
+          "active_cycles": 44
+        },
+        {
+          "name": "atomic_sum",
+          "cycles": 4090,
+          "requests": 108,
+          "read_grants": 19,
+          "write_grants": 17,
+          "atomic_grants": 72,
+          "row_hits": 52,
+          "row_misses": 56,
+          "refreshes": 61,
+          "refresh_deferred": 36,
+          "queue_cycles": 117,
+          "max_queue": 1,
+          "active_cycles": 548
+        },
+        {
+          "name": "l2_zero",
+          "cycles": 2042,
+          "requests": 9,
+          "read_grants": 5,
+          "write_grants": 4,
+          "atomic_grants": 0,
+          "row_hits": 1,
+          "row_misses": 8,
+          "refreshes": 32,
+          "refresh_deferred": 7,
+          "queue_cycles": 14,
+          "max_queue": 1,
+          "active_cycles": 59
+        }
+      ],
+      "notes": [
+        "Active cycles equal row_hits*(2+1) + row_misses*(6+1); single-request acceptance-to-response latency is 4/8 cycles with the fixed two-cycle queue/port overhead.",
+        "The standalone bench total cycle count includes testbench setup/idle/check phases and is not predicted by the event-service model; the service, latency, queue-bound and refresh-active contracts are exact."
+      ]
+    },
+    "sector_fill": {
+      "source": "docs/06-verification.md \u00a79 G3.5d sector-fill row; docs/perf.md \u00a76.5b; tests/sector/l1_sector_tb.cpp and l2_sector_tb.cpp",
+      "params": {
+        "sectors_per_line": 2,
+        "line_bytes": 64,
+        "opt_in_default": false
+      },
+      "l1": {
+        "checks": 48,
+        "cycles": 600,
+        "fill_reqs": 18,
+        "fill_sectors": 22,
+        "installs": 20,
+        "replays": 2,
+        "partial_fills": 14
+      },
+      "l2": {
+        "checks": 79,
+        "cycles": 1615,
+        "random_rounds": 60,
+        "partial_compression_ecc_scrub_coherence_checks": true
+      },
+      "default_contracts": {
+        "l1_cycles": 410,
+        "l1i_cycles": 306,
+        "l2_cycles": 1064,
+        "sector_cfg_bit0": 0,
+        "sectors_per_line_field": 2
+      },
+      "notes": [
+        "The external memory ABI remains one 64-byte line request; sector masks bound install/merge/upgrade work rather than external bytes.",
+        "No per-phase cycle trace is checked in, so the timing model covers MSHR/sector accounting and keeps the recorded bench cycle counts as fixtures; it does not claim a per-phase cycle predictor."
+      ]
+    },
+    "atomic_copy_traffic": {
+      "source": "docs/06-verification.md \u00a79 SharedMem atomic unit TB, G2.9/G2.9b rows and A5b/A5c COPY/FILL row; docs/perf.md \u00a73.16; tests/atomics/run_smem.py; tests/run_copy_sim.py",
+      "shared_atomics": {
+        "total_requests": 211,
+        "plain_requests": 168,
+        "wide_requests": 43,
+        "total_cycles": 508,
+        "wide_rmw_cycles": 4,
+        "plain_request_cycles": 2,
+        "notes": "211 response lines = 168 32-bit scenario requests plus 43 64-bit wide atomic requests; plain requests cost 2 cycles and the 64-bit shared RMW costs 4 cycles."
+      },
+      "copy": {
+        "copy_ring": {
+          "cycles": 5499,
+          "commands": 10,
+          "copied_bytes": 900,
+          "filled_bytes": 396,
+          "line_reads": 20,
+          "line_writes": 29,
+          "faults": 2,
+          "packet_opcodes": "0x3fff",
+          "vm_requests": 16,
+          "vm_walks": 8,
+          "fault": "0x59",
+          "recovered_head": "0x10"
+        },
+        "copy_ring_ops": [
+          {
+            "name": "copy_phys_100",
+            "src": 524288,
+            "dst": 532480,
+            "size": 256,
+            "is_fill": false
+          },
+          {
+            "name": "fill_word_44",
+            "src": 0,
+            "dst": 536576,
+            "size": 68,
+            "is_fill": true
+          },
+          {
+            "name": "fill_byte_84",
+            "src": 0,
+            "dst": 540672,
+            "size": 132,
+            "is_fill": true
+          },
+          {
+            "name": "copy_zero",
+            "src": 524288,
+            "dst": 524288,
+            "size": 0,
+            "is_fill": false
+          },
+          {
+            "name": "copy_bounds_104",
+            "src": 524348,
+            "dst": 544772,
+            "size": 260,
+            "is_fill": false
+          },
+          {
+            "name": "copy_pkt_40",
+            "src": 524320,
+            "dst": 548864,
+            "size": 64,
+            "is_fill": false
+          },
+          {
+            "name": "fill_pkt_44",
+            "src": 0,
+            "dst": 548928,
+            "size": 68,
+            "is_fill": true
+          },
+          {
+            "name": "copy_vm_100",
+            "src": 274368,
+            "dst": 282560,
+            "size": 256,
+            "is_fill": false
+          },
+          {
+            "name": "fill_vm_80",
+            "src": 0,
+            "dst": 290752,
+            "size": 128,
+            "is_fill": true
+          },
+          {
+            "name": "copy_recovered_40",
+            "src": 524288,
+            "dst": 552960,
+            "size": 64,
+            "is_fill": false
+          }
+        ],
+        "copy_sg": {
+          "cycles": 20167,
+          "commands": 12,
+          "copied_bytes": 1627,
+          "filled_bytes": 421,
+          "faults": 4,
+          "list_commands": 3,
+          "list_entries": 24,
+          "vm_requests": 15
+        },
+        "copy_fw": {
+          "cycles": 78510,
+          "jobs": 3,
+          "packets": 6,
+          "copy_commands": 3,
+          "list_entries": 2
+        },
+        "cp_copy_bench": {
+          "cycles": 25146,
+          "commands": 26,
+          "copied_bytes": 68164,
+          "filled_bytes": 851,
+          "faults": 35,
+          "mem_reads": 2390,
+          "mem_writes": 2150,
+          "walk_lines": 14
+        },
+        "atomic_fixtures": [
+          {
+            "name": "atomic64_direct",
+            "cycles": 7160,
+            "instructions": 78,
+            "note": "78 instructions, 0x1600 bytes word-exact; all global 64-bit selectors"
+          },
+          {
+            "name": "atomic64_selectors",
+            "cycles": 2040,
+            "instructions": 57,
+            "note": "57 instructions, 0x1200 bytes word-exact"
+          },
+          {
+            "name": "shared64_atomics",
+            "cycles": 8184,
+            "instructions": 88,
+            "note": "88 instructions, 0x1200 bytes word-exact; all shared 64-bit selectors"
+          },
+          {
+            "name": "atomic64_random",
+            "cycles_sum": 211359,
+            "cycles_max": 27615,
+            "note": "8 seeds x 60 body instructions, all words match emulator"
+          },
+          {
+            "name": "sim_backend_atomic64",
+            "cycles": 2025,
+            "note": "1x32 threads, 0 mismatches"
+          },
+          {
+            "name": "sim_backend_int64_shared",
+            "cycles": 1001,
+            "note": "1x32 threads, 0 mismatches"
+          },
+          {
+            "name": "sim_backend_atomic64_breadth",
+            "cycles": 14313,
+            "note": "1x32 threads, smem=2576 B, 0 mismatches"
+          }
+        ]
+      },
+      "notes": [
+        "COPY line traffic follows CopyEngine's line-clamped chunk rule (one source read and one destination write per chunk for COPY, one write per chunk for FILL); copy_ring's 10 commands including one zero-length copy and the recovered copy are checked exactly.",
+        "Global 64-bit atomic directed/random totals are recorded fixtures: no per-event trace is checked in to separate instruction/issue cost from shared/L1/L2 latency, so no new global-atomic latency constant is claimed."
+      ]
+    },
+    "tmu_sampling": {
+      "source": "docs/06-verification.md \u00a79 TMU benches G6.6h..G6.6q rows and docs/perf.md TMU bench summary (last run 24,764 cycles)",
+      "fit_split": {
+        "fit": [
+          "G6.6h",
+          "G6.6i",
+          "G6.6j",
+          "G6.6k",
+          "G6.6l",
+          "G6.6n"
+        ],
+        "holdout": [
+          "G6.6o",
+          "G6.6p",
+          "G6.6r_final"
+        ]
+      },
+      "runs": [
+        {
+          "name": "G6.6h",
+          "cycles": 12853,
+          "line_reads": 586,
+          "texel_fetches": 3727,
+          "instructions": 228
+        },
+        {
+          "name": "G6.6i",
+          "cycles": 13580,
+          "line_reads": 620,
+          "texel_fetches": 4006,
+          "instructions": 237
+        },
+        {
+          "name": "G6.6j",
+          "cycles": 14749,
+          "line_reads": 713,
+          "texel_fetches": 4185,
+          "instructions": 262
+        },
+        {
+          "name": "G6.6k",
+          "cycles": 16607,
+          "line_reads": 843,
+          "texel_fetches": 4663,
+          "instructions": 282
+        },
+        {
+          "name": "G6.6l",
+          "cycles": 18118,
+          "line_reads": 948,
+          "texel_fetches": 5143,
+          "instructions": 300
+        },
+        {
+          "name": "G6.6n",
+          "cycles": 18813,
+          "line_reads": 1002,
+          "texel_fetches": 5307,
+          "instructions": 311
+        },
+        {
+          "name": "G6.6o",
+          "cycles": 20047,
+          "line_reads": 1052,
+          "texel_fetches": 6027,
+          "instructions": 321
+        },
+        {
+          "name": "G6.6p",
+          "cycles": 21731,
+          "line_reads": 1105,
+          "texel_fetches": 7127,
+          "instructions": 321
+        },
+        {
+          "name": "G6.6r_final",
+          "cycles": 24764,
+          "line_reads": 1195,
+          "texel_fetches": 8034,
+          "instructions": 372
+        }
+      ],
+      "cache_bench_fixture": {
+        "cycles": 91,
+        "checks": 12,
+        "requests": 12,
+        "hits": 2,
+        "misses": 9,
+        "merge": 1,
+        "mshr_full_cycles": 4,
+        "evictions": 2
+      },
+      "notes": [
+        "The cumulative TMU sampling bench grows its directed test list across revisions; cycles are modeled by line reads, texel fetches and a fixed harness/check term. Earlier partial benches (441/1092/1933/6695/7300/7642 cycles) are deliberately not mixed into this fit.",
+        "The fixed_overhead_cycles parameter is a regression intercept for the bench, not a hardware launch latency claim."
+      ]
+    },
+    "rop": {
+      "source": "docs/06-verification.md \u00a79 G6.5j ROP-wide row; docs/perf.md \u00a73.5 and \u00a73.19; tests/rop/run_wide.py and tests/rop/run_rop.py",
+      "default_bench": {
+        "checks_directed": 164,
+        "checks_random": 100,
+        "total_cycles": 47377,
+        "fragment_path_fragments": 781,
+        "fragment_path_cycles": 38537,
+        "clear_pixels": 12079,
+        "clear_cycles": 8840
+      },
+      "clear_heldout": {
+        "name": "clear_40x30_three_attachments",
+        "clear_pixels": 1200,
+        "cycles": 846,
+        "line_writes": 169,
+        "note": "docs/perf.md \u00a73.5: 1200 pixels of three targets complete in 846 cycles and 169 line writes; used only as a held-out clear-rate check."
+      },
+      "wide_pairs": [
+        {
+          "name": "independent",
+          "serial_cycles": 201,
+          "wide_cycles": 190
+        },
+        {
+          "name": "same_line",
+          "serial_cycles": 201,
+          "wide_cycles": 138
+        },
+        {
+          "name": "collision",
+          "serial_cycles": 123,
+          "wide_cycles": 104
+        },
+        {
+          "name": "d24s8",
+          "serial_cycles": 101,
+          "wide_cycles": 70
+        },
+        {
+          "name": "d32",
+          "serial_cycles": 125,
+          "wide_cycles": 86
+        },
+        {
+          "name": "rgba8",
+          "serial_cycles": 69,
+          "wide_cycles": 56
+        },
+        {
+          "name": "rgb10a2",
+          "serial_cycles": 69,
+          "wide_cycles": 56
+        },
+        {
+          "name": "srgb8a8",
+          "serial_cycles": 69,
+          "wide_cycles": 56
+        },
+        {
+          "name": "rgba16",
+          "serial_cycles": 69,
+          "wide_cycles": 56
+        },
+        {
+          "name": "odd_tail",
+          "serial_cycles": 126,
+          "wide_cycles": 94
+        },
+        {
+          "name": "query",
+          "serial_cycles": 77,
+          "wide_cycles": 64
+        },
+        {
+          "name": "bounds_bias",
+          "serial_cycles": 73,
+          "wide_cycles": 57
+        },
+        {
+          "name": "lane_pass_mix",
+          "serial_cycles": 65,
+          "wide_cycles": 59
+        }
+      ],
+      "wide_fallback": [
+        {
+          "name": "clear",
+          "serial_cycles": 81,
+          "wide_cycles": 81
+        },
+        {
+          "name": "early_z",
+          "serial_cycles": 65,
+          "wide_cycles": 65
+        },
+        {
+          "name": "resolve",
+          "serial_cycles": 1025,
+          "wide_cycles": 1025
+        }
+      ],
+      "notes": [
+        "The opt-in dual-lane profile is checked by direction (wide < serial) and by exact cycle equality on serialized fallback jobs. A single cross-job speedup equation is not fitted because savings depend on line reuse, hazards, format width and job type."
+      ]
+    },
+    "rf_banking": {
+      "source": "docs/06-verification.md \u00a79 G3.2/G3.1b banked RF/collector row; docs/perf.md \u00a73.20; tests/run_rf_sim.py",
+      "default_cfg": "0x1",
+      "opt_in_cfg": "0x122",
+      "default_cycles": 1714,
+      "opt_in_cycles": 1594,
+      "saved_cycles": 120,
+      "saved_pct": 7.0,
+      "dumped_words_byte_exact": 9728,
+      "counters": {
+        "reads": 255,
+        "uniform_reads": 42,
+        "bank_conflicts": 102,
+        "conflict_cycles": 64,
+        "collect_cycles": 194,
+        "collector_entered": 130,
+        "collector_issued": 130,
+        "collector_bypass": 26,
+        "collector_stalls": 365,
+        "banked_writes": 54,
+        "last_info": "0x0220240d"
+      },
+      "notes": [
+        "Single-kernel calibration vector (rf_bank_collector) with exact cfg/counter/delta checks; it is not a general per-instruction RF timing predictor."
+      ]
+    }
+  },
+  "parameters": {
+    "l2_fabric": {
+      "burst_issue_cycles": 14.500000000000032,
+      "burst_wave_cycles": 30.785714285714278,
+      "serial_burst_per_request_cycles": 25.466666666666665,
+      "serial_random_base_cycles": 1563.0000000000007,
+      "serial_random_marginal_cycles": 917.7142857142841,
+      "pipe_random_base_cycles": 1695.2608695652175,
+      "pipe_random_marginal_cycles": 967.4434782608696,
+      "qos_row_base_cycles": 17.0,
+      "qos_row_marginal_cycles": 35.42857142857143,
+      "row_switch_base_cycles": 15.0,
+      "row_switch_wave_cycles": 13.0,
+      "pipe_depth": 4,
+      "wrapper_ext_ids": 16,
+      "burst_requests": 15,
+      "line_bytes": 64
+    },
+    "mem_controller": {
+      "queue_depth": 4,
+      "banks": 4,
+      "lines_per_row": 4,
+      "row_hit_cycles": 2,
+      "row_miss_extra_cycles": 4,
+      "refresh_interval_cycles": 64,
+      "refresh_cycles": 4,
+      "aging_threshold_cycles": 8,
+      "line_bytes": 64,
+      "active_overhead_cycles": 1,
+      "latency_overhead_cycles": 2
+    },
+    "sector_fill": {
+      "sectors_per_line": 2,
+      "line_bytes": 64,
+      "opt_in_default": false
+    },
+    "atomic_copy_traffic": {
+      "plain_request_cycles": 2,
+      "wide_request_cycles": 4,
+      "copy_line_bytes": 64
+    },
+    "tmu_sampling": {
+      "line_read_cycles": 10.515557668712578,
+      "texel_fetch_cycles": 0.9860728206920744,
+      "fixed_overhead_cycles": 3086.0263081498124
+    },
+    "rop": {
+      "fixed_job_overhead_cycles": 0.0,
+      "fragment_cycles": 49.34314980793854,
+      "clear_pixel_cycles": 0.7318486629687888
+    },
+    "rf_banking": {
+      "saved_cycles": 120
+    }
+  }
+}

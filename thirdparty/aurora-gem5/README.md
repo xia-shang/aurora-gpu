@@ -39,10 +39,15 @@ thirdparty/
     tests/gen_timing_vectors.py   # timing-calibration kernel manifest
     tests/timing_baseline.json    # v1 measured RTL cycles + fitted parameters
     tests/timing_baseline_v2.json # v2 current-RTL cycles + fitted parameters
+    tests/timing_baseline_v3.json # v3 queued-hierarchy table + parameters
     tests/gen_holdout_vectors.py  # held-out firmware header + RTL images
     tests/holdout_report.py       # PASS/WARN/FAIL error-table reporter
     tests/holdout_baseline.json   # v1 recorded held-out RTL counters
     tests/holdout_baseline_v2.json# v2 current-RTL held-out table
+    tests/holdout_baseline_v3.json# v3 queued-hierarchy held-out table
+    tests/timing_baseline_v4.json # v4 breadth recorded RTL evidence + fit
+    tests/timing_v4.py            # v4 offline analytical/queued breadth model
+    tests/fit_timing_v4.py        # v4 deterministic parameter refit check
     tests/programs/*.s            # instruction-level gate vectors
 ```
 
@@ -236,6 +241,37 @@ absent (useful for laptops/CI-disabled trees).  Add `--strict` (or
   retains its snapshot tables. See
   [`docs/10-gem5.md` §5.3](../../docs/10-gem5.md#53-held-out-validation-v1-five-kernels-not-used-to-fit)
   and [§5.4](../../docs/10-gem5.md#54-calibration-v2-g8timing-v2-current-rtl).
+
+## v4 breadth analytical model (offline, recorded RTL only)
+
+`g8timing-v4-breadth` extends the timing work beyond the gem5 ``queued`` v3
+path without changing gem5 or RTL.  It is a deterministic pure-Python
+analytical/queued model over the recorded RTL tables on master for: 1/2/4/8/16
+hashed L2 slices, pipelined/banked ports and the row-locality scheduler;
+the bounded external memory controller; opt-in sector-fill MSHR accounting;
+64-bit shared-atomic and COPY/FILL traffic; TMU sampling throughput; ROP
+wide-pair cycle deltas; and the banked-RF cycle delta.
+
+```sh
+python3 thirdparty/aurora-gem5/tests/timing_v4.py
+python3 thirdparty/aurora-gem5/tests/fit_timing_v4.py
+PYTHONPATH=sw python3 -m unittest -v \
+    tests.test_timing_v4 tests.test_timing_v3 tests.test_timing_fit
+```
+
+Recorded results: L2 fit MAPE 1.35% / held-out 3.15% with peak-outstanding
+checks exact; memory controller active cycles (1126/44/548/59), 4/8-cycle
+latencies, refresh-active 40 and `MEMCTL_CAP=0x40424441` exact; sector-fill
+L1 `installs+replays=22=fill_sectors`; shared atomics 168×2 + 43×4 = 508
+cycles and COPY `copy_ring` 20 reads / 29 writes / 900 copied / 396 filled /
+10 commands exact; TMU fit MAPE 0.27% / held-out worst −4.80%; ROP-wide
+13 pairs 1.06x–1.46x with fallback 81/65/1,025 cycle-equal and held-out clear
++3.81%; banked RF 1,714→1,594 cycles (saved 120).  See
+[`docs/10-gem5.md` §5.6](../../docs/10-gem5.md#56-breadth-timing-model-v4-g8timing-v4-breadth-g84v3)
+and [`docs/06-verification.md` §9](../../docs/06-verification.md).  It is not
+wired into gem5's event queue and does not claim a full cache/coherence/DRAM
+event model; global 64-bit atomic directed/random totals and COPY CP/SG/FW
+rows remain recorded fixtures.
 
 ## Timing modes
 
