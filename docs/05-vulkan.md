@@ -3,7 +3,7 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, the LLVM-based SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
-Vulkan loader (145 CTest entries, of which the RTL rows and the tracked CTS row
+Vulkan loader (148 CTest entries, of which the RTL rows and the tracked CTS row
 skip when `aurora_sim`/`DEQP_VK_BIN` is absent; vecadd + saxpy + triangle +
 depth-tested cube + textured cube demos, plus compute **and a 64×64
 triangle/cube graphics slice** on the Verilator RTL model when `aurora_sim` is
@@ -42,6 +42,24 @@ implemented for a single-layer RGBA8 2D image via `OpImageRead`/`OpImageWrite`/
 `OpImageQuerySize` lowered to the ordinary AISA memory path, on both the host
 RefBackend and the RTL SimBackend. Blending beyond replace, 8× MSAA, mipmapped
 storage images and conformance remain open.
+
+**Vulkan 1.3 copy commands (G7/Vulkan 1.3 increment).** `VK_KHR_copy_commands2`
+is advertised and accepted at device creation, and the six Vulkan 1.3 core
+entry points plus their KHR aliases are implemented: `vkCmdCopyBuffer2`,
+`vkCmdCopyImage2`, `vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer2`,
+`vkCmdBlitImage2` and `vkCmdResolveImage2` (plus the core
+`vkCmdCopyImage`/`vkCmdBlitImage` paths).  Copy2 covers multi-region buffer
+copies, 2D/array/3D mip/layer/z-slice image and buffer-image copies with
+offset/row/height pitches, compressed full-mip image copies and the existing
+4×/8×→1× colour resolve contract; bounded nearest/linear blits cover RGBA8
+UNORM/SRGB/UINT/SINT (linear only RGBA8_UNORM).  Any non-null pNext chain
+(copy-transform/extension structures) and every unsupported format, aspect,
+sample count, overlap or geometry case is rejected loudly at record time with
+no partial execution; exact rules and limits are in §5.8.  On
+`AURORA_VK_BACKEND=sim` explicit resolves execute the real RTL ROP resolve job,
+and the RTL row places copy2 upload/readback around a real storage-image
+compute dispatch (`copy_commands2_host`, `copy_commands2_negative_host`,
+`copy_commands2_rtl`).
 
 The general-compute subset is implemented and advertised only where it
 executes: FP16 (`shaderFloat16`) and INT8 arithmetic, 16/8-bit storage buffers,
@@ -809,6 +827,36 @@ subgroup forms fail pipeline creation with a diagnostic.  Evidence:
 `g3_subgroup_rtl`, and the ICD extension test (`test_extensions`)
 (properties/features).
 
+### 5.8 Copy, blit and resolve commands (Vulkan 1.3 copy_commands2)
+
+`VK_KHR_copy_commands2` (spec version 1) is enumerated and accepted by
+`vkCreateDevice`.  The extension has no feature struct (it was promoted to
+Vulkan 1.3 core); the core entry points are always exported and the KHR
+aliases resolve to the same code.  Every copy command validates its info and
+region `sType`, and **any non-null `pNext` chain is rejected loudly** at record
+time (no copy-transform/extension chain is implemented); rejected commands
+record nothing, so their source/destination memory stays byte-identical.
+
+| Piece | Implemented subset | Rejected loudly |
+|---|---|---|
+| Buffer copy | `vkCmdCopyBuffer` / `vkCmdCopyBuffer2` (+KHR): multiple regions, zero-size no-op regions, 64-bit bounds, `TRANSFER_SRC`/`TRANSFER_DST` usage, all-or-nothing validation; overlapping destination regions and same-buffer source/destination overlap | bounds/usage/sType/pNext errors, source/destination or destination/destination overlap |
+| Buffer↔image copy | `vkCmdCopyBufferToImage`/`2`, `vkCmdCopyImageToBuffer`/`2`: single-plane aspect check (depth-attachment formats use `DEPTH`, everything else `COLOR`), 2D/2D-array/cube/3D, mip levels, layer ranges, 3D `imageOffset.z`/`imageExtent.depth`, non-negative offsets, non-zero extents, `bufferRowLength`/`bufferImageHeight` ≥ extent or 0, `bufferOffset` aligned to the texel block, overflow-safe footprint/bounds check, region overlap on both buffer ranges and image subresources; compressed copies require the full mip level with zero offsets and zero row/height lengths | negative/out-of-range offsets or extents, bad layers/mips/z slices, short or misaligned pitches, buffer overrun, region overlap, wrong aspect/usage/layout, multisampled images, partial compressed copies, sType/pNext errors |
+| Image copy | `vkCmdCopyImage` / `vkCmdCopyImage2` (+KHR): matching format/type linear images, 1× samples, transfer usage, 2D/array/3D subresource and offset/extent copies (mip/layer/z-slice), compressed full-mip copies, row-by-row linear bit copy; overlap validation for destination regions and same-image source/destination regions | format/type mismatch (no format conversion or 2D↔3D mixing), layout/usage errors, bad subresources/offsets/extents, partial compressed copies, overlap, multisampled images, sType/pNext errors |
+| Blit | `vkCmdBlitImage` / `vkCmdBlitImage2` (+KHR): 2D/2D-array uncompressed 4-byte `RGBA8_UNORM/SRGB/UINT/SINT`, equal source/destination layer counts, `NEAREST` for all four formats (`sx = sx0 + floor((2*dx+1)*sw/(2*dw))`, same for y) and `LINEAR` for `RGBA8_UNORM` only (Q16.16 destination-centre sampling, clamp-to-edge, rounded 32-bit weighted bilinear) | 3D images, compressed/depth/shadow/other formats, mismatched formats/layer counts, reversed/mirrored offsets, zero/out-of-range extents, z other than `(0,1)`, linear filter on sRGB/integer, same-image overlap, multisampled images, bad filter enum, sType/pNext errors |
+| Resolve | `vkCmdResolveImage` / `vkCmdResolveImage2` (+KHR): existing 4×/8×→1× RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 colour-attachment contract, one full-image 2D region (mip 0, layer 0, zero offsets, depth 1), exact per-field `round((s0+…+sN-1)/N)` average; on `AURORA_VK_BACKEND=sim` the same RTL ROP resolve job as render-pass resolves executes on the model | non-4×/8× source or non-1× destination, format/usage/layout mismatch, non-full/partial/multi-region or array resolves, depth/stencil formats, pNext/sType errors |
+
+Copy/blit moves run in the ICD's UMA memory glue on both backends (the same
+existing copy path, so a dispatch/ROP sees the moved bytes in the simulator
+snapshot).  The RTL `copy_commands2_rtl` row therefore stages an image with
+`CopyBufferToImage2`, runs a real storage-image compute dispatch on the RTL
+model, reads it back with `CopyImageToBuffer2`, and runs 4×/8×
+`ResolveImage2` through the RTL ROP; the RefBackend/RTL dump is byte-identical
+(2,336 bytes, 0 differences; RTL compute 1 workgroup × 64 threads = 2,025
+cycles, two ROP resolve jobs = 921 cycles each on the default simulator).
+`copy_commands2_host` covers positive CPU-verified copy/blit/resolve paths and
+`copy_commands2_negative_host` the complete malformed/overlap/constraint
+matrix.  Exact results are in [`06-verification.md`](06-verification.md).
+
 ## 6. Render-pass mapping
 Implemented by `sw/vulkan` for one to four colour attachments plus an
 optional shared `D32_SFLOAT` depth attachment and one subpass (the `Aurora` column names the
@@ -836,7 +884,7 @@ Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
 | Render pass | 1–4 colour attachments (indices 0..N-1) + optional D32/D24S8/D32S8 depth at index N + optional per-attachment 1× colour resolves at indices N(+depth)+0..N-1 (all-or-none; single target keeps legacy index) + optional 1× depth/stencil resolve attachment via `VkSubpassDescriptionDepthStencilResolve` (vkCreateRenderPass2), per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted; 4×/8× MRT supports 1..4 mixed-format colour targets (RGBA16 target 0 only) + shared D32/D24S8/D32S8 depth (per-sample stencil supported; render-pass clears use the ROP fast-clear at 4×/8× for colour/depth/stencil); dynamic rendering supports the same 1–4 colour/optional D32 attachment set with per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, optional D32 depth resolve, full-extent render area and 4×/8× MRT (no dynamic colour resolve or combined depth-stencil). Unsupported resolve modes, RGBA16 secondary targets, dynamic colour resolve/stencil/combined depth-stencil/secondary/suspend-resume/partial render areas stay rejected loudly | >4 colour attachments, partial render-pass resolves, multiple subpasses, multiview, dynamic colour resolve/stencil/combined depth-stencil |
 | Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`/`POINT_LIST`/`LINE_LIST`/`LINE_STRIP` plus `LINE_LIST_WITH_ADJACENCY`/`LINE_STRIP_WITH_ADJACENCY`/`TRIANGLE_LIST_WITH_ADJACENCY`/`TRIANGLE_STRIP_WITH_ADJACENCY` (G6.11 + adjacency, 1×/no cull for points/lines/line adjacency; adjacency accepted without a geometry stage and only the main primitive rasterizes), wide lines `lineWidth` in `[1, 8]` in 1/16-pixel steps for line topologies including adjacency and indexed line-strip restart (width 1 keeps diamond-exit; wider lines are exact fixed-point butt-capped rectangles; limits report `lineWidthRange=[1,8]`, `lineWidthGranularity=1/16`), cull none/front/back (triangles), depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), per-target blend/mask (nine ROP modes, also per sample at 4×/8× MSAA), single front=back stencil test/write with all eight compares/ops and read/write masks on D24S8/D32S8 at 1× and 4×/8× MSAA | stippling, MSAA points/lines/line adjacency, wide lines with MSAA, line joins beyond butt caps, dynamic state, geometry/tessellation stages (compute-based staging only, [`geometry-staging.md`](geometry-staging.md); adjacency with tessellation unsupported), stencil on D24/D32_SFLOAT, split front/back stencil state |
 | Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
-| Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×/8×→1× colour, per attachment), mapped image memory | image↔image copies, blits, multisampled copies |
+| Readback | `vkCmdCopyImageToBuffer`/`2`, `vkCmdCopyBufferToImage`/`2`, `vkCmdCopyImage`/`2`, `vkCmdCopyBuffer`/`2`, `vkCmdBlitImage`/`2`, `vkCmdResolveImage`/`2` (4×/8×→1× colour, per attachment), mapped image memory; subregions, mips, array layers, 3D z slices, padded row/height pitches, compressed full-mip copies and bounded nearest/linear RGBA8 blits | format-converting copies/blits, 2D↔3D copy mixing, copy-transform pNext chains, multisampled copies, depth/stencil copies/resolves, blit formats beyond 4-byte RGBA8, linear blit beyond RGBA8_UNORM |
 
 The rasterizer does near-plane clipping, perspective divide, viewport transform,
 backface culling, edge-function coverage, perspective-correct varying
