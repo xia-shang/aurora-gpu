@@ -842,6 +842,20 @@ add_custom_command(
 add_custom_target(shader_descriptor_indexing ALL
   DEPENDS "${DEMO_SPV_DIR}/descriptor_indexing.spv")
 
+# G5.4 robust access / null descriptors and image descriptor arrays.
+foreach(shader robust_descriptor image_arrays)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp (vulkan1.2)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # ----- demo host program ----------------------------------------------------
 add_executable(aurora_vk_demo demos/host.c)
 target_include_directories(aurora_vk_demo PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -926,7 +940,8 @@ if(SPIRV_OPT)
     AURORA_SPIRV_OPT="${SPIRV_OPT}")
 endif()
 add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
-  shader_llm_features shader_bda shader_descriptor_indexing)
+  shader_llm_features shader_bda shader_descriptor_indexing
+  shader_robust_descriptor shader_image_arrays)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -1301,6 +1316,15 @@ target_compile_definitions(test_storage_images PRIVATE
 add_dependencies(test_storage_images shader_storage_image_rtl)
 add_test(NAME storage_images COMMAND test_storage_images)
 
+add_executable(test_robust_descriptor tests/test_robust_descriptor.cpp)
+target_include_directories(test_robust_descriptor PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_robust_descriptor PRIVATE vulkan_aurora)
+target_compile_definitions(test_robust_descriptor PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_robust_descriptor shader_robust_descriptor
+  shader_image_arrays)
+add_test(NAME robust_descriptor_host COMMAND test_robust_descriptor)
+
 # G7/Vulkan 1.3 copy_commands2: bounded budget/image/3D copy2, blit2, resolve2
 # and copy-compute interop on the host RefBackend (positive + negative rows).
 add_executable(test_copy_commands2 tests/test_copy_commands2.cpp)
@@ -1459,6 +1483,14 @@ add_test(NAME storage_images_rtl
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_storage_images_rtl.sh"
           "$<TARGET_FILE:test_storage_images>" "${AURORA_ROOT}")
 set_tests_properties(storage_images_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+add_test(NAME robust_descriptor_rtl
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_robust_descriptor_rtl.sh"
+          "$<TARGET_FILE:test_robust_descriptor>" "${AURORA_ROOT}")
+set_tests_properties(robust_descriptor_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

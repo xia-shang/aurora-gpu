@@ -1,0 +1,35 @@
+#version 450
+// G5.4 image descriptor arrays: dynamically uniform sampled-image array access,
+// per-lane non-uniform storage-image array access, partially-bound/null
+// sampled and storage descriptors, and a variable-count storage-image array.
+layout(local_size_x = 2) in;
+
+layout(set = 0, binding = 0) uniform sampler2D samp[2];
+layout(set = 0, binding = 1, rgba8) uniform image2D imgA[2];
+layout(set = 0, binding = 2, std430) buffer OutC { vec4 c[6]; } outc;
+layout(set = 0, binding = 3, std430) buffer OutVA { vec4 v[2]; } outva;
+layout(set = 0, binding = 4, std430) buffer OutSA { ivec2 s[2]; } outsa;
+layout(set = 0, binding = 5, std430) buffer OutVB { vec4 v[2]; } outvb;
+layout(set = 0, binding = 6, std430) buffer OutSB { ivec2 s[2]; } outsb;
+layout(set = 0, binding = 7, rgba8) uniform image2D imgB[2];
+
+layout(push_constant) uniform PC { uint si; uint pad; ivec2 coord; } pc;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    vec2 uv = (vec2(pc.coord) + vec2(0.5, 0.5)) / 8.0;
+    outc.c[lane * 3u + 0u] = textureLod(samp[pc.si], uv, 0.0);
+    outc.c[lane * 3u + 1u] = textureLod(samp[0], uv, 0.0);
+    outc.c[lane * 3u + 2u] = textureLod(samp[1], uv, 0.0);
+
+    uint idx = lane;
+    outsa.s[lane] = imageSize(imgA[idx]);
+    outva.v[lane] = imageLoad(imgA[idx], pc.coord);
+    imageStore(imgA[idx], pc.coord,
+               vec4(0.25 + 0.25 * float(idx), 0.5, 0.75, 1.0));
+
+    outsb.s[lane] = imageSize(imgB[idx]);
+    outvb.v[lane] = imageLoad(imgB[idx], pc.coord);
+    imageStore(imgB[idx], pc.coord,
+               vec4(1.0, 0.5 + 0.25 * float(idx), 0.25, 1.0));
+}

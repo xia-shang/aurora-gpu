@@ -145,7 +145,7 @@ names the shortcut, the production technique, and the tradeoff.
 | RTL verification | Verilator system tests, a few module benches, Python models | UVM/constrained-random for blocks, formal for MMU/coherence/arbiters, random ISA differential RTL-vs-emulator, functional coverage, assertion-based verification | System tests alone cannot find corner-case bugs in caches/coherence/preemption. UVM/formal is a large but unavoidable investment |
 | Performance | Functional counters and an analyzer | PMU-style counters (issue, stalls, occupancy, sectors, DRAM bytes, queue depth), reproducible workloads, roofline-style analysis with stated assumptions | Counters without workloads are decoration. Never publish a FLOPS/bandwidth number without the workload, configuration and measurement method |
 
-| Vulkan | Compute + headless graphics subset; 163 CTest entries (96 skip without `aurora_sim`/special L2 build/`DEQP_VK_BIN`); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
+| Vulkan | Compute + headless graphics subset; 175 CTest entries / 106 `SKIP_RETURN_CODE` properties with `AURORA_SIM` configured (174/105 without; optional simulators/toolchains/`DEQP_VK_BIN` absent rows skip); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
 | Driver/OS | User-space `libaurora` with mock/simulator backend; no ioctl | User-space driver + kernel shim for contexts/VM/queues/fences; SoC/UMA memory management; no PCIe/DRM for the SoC target | Without a kernel interface there are no real contexts, no isolation, and no multi-process |
 
 ## 3. Technique selection
@@ -529,7 +529,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.3b/G3.6/G3.7: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, RTL subgroup ops/exit codes, 32-bank smem + PMU; RF/LSU/L1 v2 open) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
 
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression + opt-in 1/2/4/8/16 hashed slices with per-slice counters, opt-in A3b pipelined/banked-slice external scheduler, opt-in G3.5d bounded L1D/L2 sector-fill MSHRs, opt-in G4.2f ECC scrub-on-read/cache-policy hints, opt-in G4.2g bounded external controller (4-entry queue/open rows/refresh/aging `MEMCTL_*`), host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention, bounded two-stage graphics path (`TS_MMU_*`); 128 B lines/multi-outstanding DRAM protocol/per-request sideband/framebuffer-DCC-lossy compression/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
-| G5 Compute/tensor and LLM | partial (bounded 2-D/3-D compute dispatch and invocation builtins on RefBackend+RTL; bounded synchronous COPY/FILL hardware commands with CP/CP-VM integration, byte-granular memmove and scatter-gather lists, and `COPY_*` evidence (A5b/A5c); INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; storage-buffer descriptor arrays on RefBackend+RTL; BDA on RefBackend; BF16 integration in progress; async scatter-gather/multi-queue overlap/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
+| G5 Compute/tensor and LLM | partial (bounded 2-D/3-D compute dispatch and invocation builtins on RefBackend+RTL; bounded synchronous COPY/FILL hardware commands with CP/CP-VM integration, byte-granular memmove and scatter-gather lists, and `COPY_*` evidence (A5b/A5c); INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; storage-buffer and fixed sampled/storage image descriptor arrays with conservative robustBufferAccess/nullDescriptor on RefBackend+RTL; BDA on RefBackend; BF16 integration in progress; async scatter-gather/multi-queue overlap/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube, RTL TMU/texture cache, rasterizer/ROP v2, RTL 4×/8× MSAA with fractional per-sample and centroid shading; geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware, A1c graphics/compute engine classes/WAIT_OTHER/kernel command-interface ring, A2d queue persistence/completion records, A2e bounded hardware completion-queue writer/DMA with IRQ; true overlapping execution, scatter/gather+MSI completion rings, contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
 |
@@ -1793,6 +1793,30 @@ is hidden on `AURORA_VK_BACKEND=sim`, rejected at device/pipeline creation,
 and the compiler emits a `PhysicalStorageBuffer` diagnostic rather than
 narrowing the pointer.  **Verification:** V0/V5 compiler+RefBackend tests and
 the RTL descriptor-array row.
+
+**G5.4 conservative robust access, null descriptors and image descriptor
+arrays.**  Core `robustBufferAccess` and `VK_EXT_robustness2::nullDescriptor`
+are implemented (the `*2` robustness2 features remain false and
+`robustImageAccess` stays false).  A robust compile guards every
+storage-buffer load/store/atomic with a descriptor-range check and selects a
+zero-load or discard-store scratch pointer from published constant-bank
+addresses, making scalar, 64-bit and 128-bit accesses all-or-nothing out of
+range and returning zero/discarding writes (and zeroing atomic results).
+Runtime descriptor arrays and non-buffer partial binding are no longer the
+only rejected forms: fixed 2..32-element sampled and storage image descriptor
+arrays now execute with dynamic uniformly indexed sampled images and
+per-lane non-uniform storage image indices, partial binding, variable
+descriptor count, update-after-bind and `dstArrayElement` updates; a trailing
+null descriptor slot makes out-of-range dynamic image indices conservative
+zero descriptors, and null sampled images are valid zero-page 1×1 descriptors
+matching the sampled type/array/cube/volume shape.  Runtime image arrays,
+separate-sampler arrays, 1-element image arrays and non-uniform sampled image
+indexing remain loudly rejected.  Both RefBackend and RTL SimBackend execute
+the same guarded/selected AISA words; a SIMTCore fix latches the uniform texturing
+descriptor address from the active lane at issue (no new ISA word or cycle), the
+host/RTL `robust_descriptor` rows check exact uint words, normalized image
+bytes and descriptor validation, and the default non-robust compiler path and
+all checked-in cycle contracts are unchanged.
 
 **Scalar 64-bit integer breadth and shaderInt64 (G5.x increment).** The LLVM
 front-end and backend complete the bounded scalar SPIR-V 64-bit surface on the

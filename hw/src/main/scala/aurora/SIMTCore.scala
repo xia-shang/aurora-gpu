@@ -335,6 +335,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val texWarp = Reg(UInt(log2Ceil(W).W))
   val texIssued = RegInit(false.B)
   val texBlocked = RegInit(VecInit(Seq.fill(W)(false.B)))
+  // Descriptor-bank address captured from the uniform descriptor operand of
+  // the in-flight TEX/TXL/TLD.  Indexing the operand vector by the descriptor
+  // register number would accidentally read that lane's value (zero when the
+  // register is outside the active lane mask), so latch the lane-selected
+  // descriptor address when the instruction issues.
+  val texDescAddr = RegInit(0.U(c.addrBits.W))
 
   // G4.3 in-flight fence state. A MEMBAR/FENCE has the whole LSU to itself
   // (all slots drained) and holds the generating warp live until the top-level
@@ -2942,11 +2948,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
         val isGrad = d.opBase === ISA.Tex.TEX_GRAD.U ||
           d.opBase === ISA.Tex.TEX_CUBE.U
         val rdOk = d.rd <= 28.U && !d.rdUni
+        val firstLane = PriorityEncoder(execMask)
+        val descFirst = bVal(firstLane)
+        val descAddr = launchReg.constAddr + descFirst.pad(c.addrBits)
         // A TEX/TXL/TLD fault is an address-related load of the descriptor the
         // instruction names; record the descriptor address for the CU window.
-        faultLaneThis := PriorityEncoder(execMask).pad(6)
-        faultAddrThis := Cat(0.U((64 - c.addrBits).W),
-          (launchReg.constAddr + bVal(d.rb).pad(c.addrBits)))
+        faultLaneThis := firstLane.pad(6)
+        faultAddrThis := Cat(0.U((64 - c.addrBits).W), descAddr)
         faultAccessThis := 1.U
         when(!isTex && !isTxl && !isTld && !isGrad) {
           faultThis := true.B
@@ -2967,8 +2975,6 @@ class SIMTCore(c: AuroraConfig) extends Module {
           texBlocked(w) := true.B
           state := sIdle
         }.otherwise {
-          val firstLane = PriorityEncoder(execMask)
-          val descFirst = bVal(firstLane)
           val nonUniform = (0 until L).map(l =>
             execMask(l) && bVal(l) =/= descFirst).reduce(_ || _)
           when(nonUniform) {
@@ -2977,6 +2983,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
           }.otherwise {
             texActive := true.B
             texWarp := w
+            texDescAddr := descAddr
             texIssued := false.B
             sbDispatch(w) := true.B
             state := sTex
@@ -3295,7 +3302,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     io.treq.bits.grad := d.opBase === ISA.Tex.TEX_GRAD.U ||
       d.opBase === ISA.Tex.TEX_CUBE.U
     io.treq.bits.cubeGrad := d.opBase === ISA.Tex.TEX_CUBE.U
-    io.treq.bits.descAddr := launchReg.constAddr + bVal(d.rb).pad(c.addrBits)
+    io.treq.bits.descAddr := texDescAddr
     io.treq.bits.laneMask := execMask
     for (l <- 0 until L) {
       io.treq.bits.u(l) := aVal(l)
@@ -3338,8 +3345,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
           faultPcReg := pc(texWarp)
           faultLaneReg := PriorityEncoder(execMask).pad(6)
           faultWarpReg := texWarp.pad(4)
-          faultAddrReg := Cat(0.U((64 - c.addrBits).W),
-            (launchReg.constAddr + bVal(d.rb).pad(c.addrBits)))
+          faultAddrReg := Cat(0.U((64 - c.addrBits).W), texDescAddr)
           faultAccessReg := 1.U
         }
         faultReg := true.B

@@ -101,10 +101,11 @@ int main() {
                "VK_ERROR_FEATURE_NOT_PRESENT");
     }
 
-    // Requesting any optional feature is rejected explicitly.
+    // Requesting an unimplemented optional feature is rejected explicitly
+    // (robustBufferAccess is implemented and accepted; geometryShader is not).
     {
         VkPhysicalDeviceFeatures f{};
-        f.robustBufferAccess = VK_TRUE;
+        f.geometryShader = VK_TRUE;
         VkDeviceCreateInfo d2 = dci;
         d2.pEnabledFeatures = &f;
         VkDevice dev2 = VK_NULL_HANDLE;

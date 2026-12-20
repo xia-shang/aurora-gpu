@@ -687,6 +687,25 @@ bool SimBackendImpl::relocate_constant_addresses(
         }
         std::memcpy(constants->data() + off, &mapped, 8);
     }
+    // G5.4 robust buffer access / null descriptors publish two 64-byte device
+    // scratch pointers; relocate those constant-bank u64 addresses as well.
+    const uint32_t robust_fields[2] = {abi::ROBUST_NULL_LOAD_ADDR,
+                                       abi::ROBUST_NULL_STORE_ADDR};
+    for (uint32_t off : robust_fields) {
+        if (static_cast<uint64_t>(off) + 8 > constants->size()) continue;
+        uint64_t addr = 0;
+        std::memcpy(&addr, constants->data() + off, 8);
+        if (addr == 0) continue;
+        uint64_t mapped = 0;
+        if (!map_address(rel, addr, abi::ROBUST_NULL_SCRATCH_BYTES, &mapped,
+                         error)) {
+            if (error)
+                *error = "robust scratch pointer at constant offset " +
+                         std::to_string(off) + ": " + *error;
+            return false;
+        }
+        std::memcpy(constants->data() + off, &mapped, 8);
+    }
     // Sampled-image descriptors live at TEXTURE_DESCRIPTOR_TABLE + slot*48.
     // Only the u64 texel base is a device address; relocate it so the shader's
     // constant-bank LDC/TEX path sees the image address.

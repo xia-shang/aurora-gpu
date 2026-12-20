@@ -1744,6 +1744,60 @@ only RGBA8_UNORM, and no hardware copy-engine command is issued by the Vulkan
 path (the A5b/A5c CP COPY/FILL engine remains reachable only through the CP
 packet/legacy tests).
 
+### 5.11 Robust access, null descriptors and image descriptor arrays (G5.4)
+
+The same G5.4 shader kernels execute on RefBackend and the RTL model:
+
+- **Robust buffer access / null descriptor guards** lower entirely to the
+  existing predicated memory path (`LDC` descriptor range, 64-bit range
+  predicate, pointer `select`, predicated `LDG`/`STG`/`ATOM`).  The ICD
+  lazily allocates two 64-byte device scratch blocks and publishes their
+  addresses at constant-bank `ROBUST_NULL_LOAD_ADDR`/`ROBUST_NULL_STORE_ADDR`;
+  `SimBackend::relocate_constant_addresses` relocates both pointers through
+  `map_address` exactly like other descriptor pointers.  In-range accesses
+  execute unchanged; out-of-range/null reads return zero and stores/atomics
+  are discarded (atomic results masked to zero).  A 64/128-bit access is
+  all-or-nothing.
+- **Sampled-image descriptor arrays** (2..32 elements) calculate a dynamic
+  TEX descriptor offset (`base + index*48`, out-of-range selects the trailing
+  null descriptor).  The RTL TMU still requires the descriptor offset to be
+  warp-uniform; this matches core `shaderSampledImageArrayDynamicIndexing`
+  and the advertised `shaderSampledImageArrayNonUniformIndexing = FALSE`,
+  while a lane-varying index faults loudly on both backends.
+- **Storage-image descriptor arrays** select base/width/height/row-pitch
+  fields per lane with bounded `LDC`+`SETP.EQ`+predicated `MOV` and issue the
+  ordinary predicated `LDG`/`STG` sequence; zero-extent null descriptors
+  return `imageSize=(0,0)`, load zero and discard stores.  Per-lane
+  non-uniform storage-image indexing executes because no TMU descriptor is
+  involved.
+- **Null sampled images** use a lazily allocated 4 KiB zero-filled device
+  page; the TEX descriptor is a valid 1x1 nearest/clamp image with the
+  binding's float/uint/sint/shadow format and array/cube/volume shape.  The
+  simulator relocates the zero page (and the null descriptor entries in the
+  constant bank) with the normal TEX descriptor table scan.
+
+The SIMTCore latches the uniform TEX/TXL/TLD descriptor-bank address from the
+active lane when the instruction issues (`texDescAddr`).  The previous RTL path
+indexed the per-lane operand vector by the descriptor register number, so a
+block with fewer active lanes than that number (for example the G5.4
+`local_size_x = 2` image-array shader) read zero instead of the selected
+descriptor.  The latch is combinational on the issue path, adds no pipeline
+cycle and does not change any TEX/TLD encoding.
+
+`robust_descriptor_rtl` runs `test_robust_descriptor` under
+`AURORA_VK_BACKEND=sim`: exact uint output words, normalized image outputs,
+byte-exact storage-image readbacks, explicit null descriptor, dynamic
+out-of-range index, update-after-bind and variable-count checks all match the
+host RefBackend expected values.  The CTest row passes in 223.24 s with a
+byte-identical 464-word RefBackend/RTL dump: `robust_descriptor.spv` runs eight
+dispatches at 5,097 RTL cycles each (1 workgroup x 1 thread) and
+`image_arrays.spv` runs one 1-workgroup x 2-thread dispatch in 8,169 cycles.
+No new MMIO window, RTL module or ISA word is added; default cycle contracts
+are unaffected.  Still deferred and rejected
+loudly: runtime descriptor arrays, separate-sampler arrays, 1-element image
+arrays, dynamic descriptor offsets, `robustImageAccess`, `robustBufferAccess2`
+and `robustImageAccess2`.
+
 ## 6. Build and simulator discovery
 
 The backend is built by default:
@@ -1793,6 +1847,8 @@ ctest --test-dir build/vulkan -R 'demo_vecadd_sim|demo_saxpy_sim|demo_matmul_sim
 | `demo_matmul_sim` | same for `matmul.spv`, an ordinary 16×16×16 FP32 GEMM (no cooperative matrix): checks all 256 outputs |
 | `sim_backend_unit` | links the ICD libraries directly: compiles `vecadd.spv`, builds the constant bank, dispatches twice through `SimBackend`, verifies 1024/1024 results each time (host-visible updates + new push constants), and checks that oversized blocks / 2-D grids are rejected |
 | `copy_commands2_rtl` | runs the copy2/blit/resolve positive suite on RefBackend and RTL: byte-exact 2,336-byte dump, one real `storage_image_rtl` dispatch (2,025 cycles) and two RTL ROP resolve jobs (921 cycles each for 4×/8× 8×8) |
+| `robust_descriptor_rtl` | runs the G5.4 robust buffer access/null descriptor and image descriptor array shader suite on the RTL SimBackend; exact uint words, normalized image bytes, image readback bytes and update-after-bind/variable-count checks must match the host RefBackend expectations; skips 77 without a simulator |
+| `robust_descriptor_host` | same suite on the default RefBackend (fast host validation) |
 | `demo_triangle_rtl` | renders the triangle at 64×64 twice (`ref`, then `sim`), requires the SimBackend device and one `raster`/`shade`/`rop` stage run, and compares the images pixel for pixel (§5) |
 | `demo_cube_rtl` | same at 64×64 for the depth-tested cube (two draws, culling and the ROP depth test); the cube demo also checks its CPU reference, hidden faces and depth buffer |
 
@@ -1884,6 +1940,7 @@ Useful environment knobs:
 | Concurrency | Every dispatch is a synchronous `fork`/`exec` of `aurora_sim`; no queue overlap, no async compute. |
 | Memory scale | 254 MiB usable (2 MiB reserved); every dispatch moves the full 256 MiB image. |
 | Relocation | Device addresses embedded in buffer *contents* are stale after relocation.  Not observable through the supported Vulkan subset. |
+| Descriptor indexing/robustness | Fixed 1..32 storage-buffer and 2..32 sampled/storage image descriptor arrays, partial binding, variable count, update-after-bind and conservative `robustBufferAccess`/`nullDescriptor` guards execute on both backends; runtime descriptor arrays, separate-sampler arrays, 1-element image arrays, non-uniform sampled-image indexing, dynamic descriptor offsets, `robustImageAccess` and robustness2 `*2` modes are rejected loudly. |
 | Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0, explicit Grad/nonzero TXL and (for float formats) implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU. Integer formats require `uvec4`/`ivec4` results and reject implicit LOD/linear filtering/mips. The bounded 64-bit integer ALU/control-flow lowering, scalar 64-bit global/shared memory loads/stores (`int64_t`/`uint64_t`, `int64_mem.spv`, `int64_shared.spv`), all-selector 64-bit global/shared atomics (`atomic64.spv` ADD/EXCH/CAS, `atomic64_breadth.spv` all selectors with `.S64`/`.U64` MIN/MAX and shared contention) and bounded 128-bit vector global memory (`vec128_mem.spv`: whole `<4 x i32>`/`<4 x float>` storage-buffer `LDG.128`/`STG.128` lowering with dynamic/constant 16-byte indices) run on the RTL `SimBackend`; 16-byte atomics, shared/constant 128-bit memory, saturating/128-bit ALU forms, function calls (outside the bounded helper path) and unstructured divergent control flow remain unsupported (the latter enforced by the LLVM front-end). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
 ## 10. Files

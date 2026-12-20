@@ -1,0 +1,29 @@
+#version 450
+// G5.4 robustBufferAccess / null descriptor coverage: dynamic storage-buffer
+// descriptor arrays, scalar and 128-bit vector accesses, a 32-bit atomic and
+// explicit out-of-range/null reads and writes.  The push constants select the
+// descriptor-array index, element index/vector slot and stored value.
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer Buf { uint v[8]; } bufs[2];
+layout(set = 0, binding = 1, std430) buffer Vec { uvec4 q[2]; } vecb;
+layout(set = 0, binding = 2, std430) buffer Out { uint o[12]; } outb;
+layout(push_constant) uniform PC { uint idx; uint off; uint val; } pc;
+
+void main() {
+    uint a = bufs[pc.idx].v[pc.off];
+    uvec4 w = vecb.q[pc.off];
+    uint old = atomicAdd(bufs[pc.idx].v[pc.off], pc.val);
+    outb.o[0] = a;
+    outb.o[1] = w.x;
+    outb.o[2] = w.y;
+    outb.o[3] = w.z;
+    outb.o[4] = w.w;
+    outb.o[5] = old;
+    bufs[pc.idx].v[pc.off] = pc.val;
+    vecb.q[pc.off] = uvec4(pc.val + 1u, pc.val + 2u, pc.val + 3u,
+                           pc.val + 4u);
+    outb.o[6] = bufs[pc.idx].v[pc.off];
+    outb.o[7] = vecb.q[pc.off].x;
+    outb.o[8] = vecb.q[pc.off].w;
+}

@@ -55,6 +55,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_synchronization2",
     "VK_KHR_copy_commands2",
     "VK_EXT_descriptor_indexing",
+    "VK_EXT_robustness2",
     "VK_KHR_buffer_device_address",
     "VK_KHR_cooperative_matrix",
 };
@@ -96,6 +97,8 @@ int main() {
                "copy_commands2 is advertised");
         EXPECT(has_extension(exts, "VK_EXT_descriptor_indexing"),
                "descriptor indexing is advertised");
+        EXPECT(has_extension(exts, "VK_EXT_robustness2"),
+               "robustness2 nullDescriptor is advertised");
         EXPECT(has_extension(exts, "VK_KHR_buffer_device_address"),
                "buffer device address is advertised");
         EXPECT(!has_extension(exts, "VK_KHR_shader_subgroup_extended_types"),
@@ -129,6 +132,9 @@ int main() {
         VkPhysicalDeviceDescriptorIndexingFeatures di{};
         di.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+        VkPhysicalDeviceRobustness2FeaturesEXT rob2{};
+        rob2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
         VkPhysicalDeviceBufferDeviceAddressFeatures bda{};
         bda.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
@@ -139,7 +145,8 @@ int main() {
         timeline.pNext = &sync2;
         sync2.pNext = &coop;
         coop.pNext = &di;
-        di.pNext = &bda;
+        di.pNext = &rob2;
+        rob2.pNext = &bda;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -169,14 +176,27 @@ int main() {
                "cooperativeMatrixRobustBufferAccess advertised");
         EXPECT(f2.features.shaderStorageBufferArrayDynamicIndexing == VK_TRUE,
                "storage-buffer descriptor array dynamic indexing advertised");
+        EXPECT(f2.features.shaderSampledImageArrayDynamicIndexing == VK_TRUE &&
+                   f2.features.shaderStorageImageArrayDynamicIndexing == VK_TRUE,
+               "image descriptor array dynamic indexing advertised");
+        EXPECT(f2.features.robustBufferAccess == VK_TRUE,
+               "core robustBufferAccess advertised");
         EXPECT(di.shaderStorageBufferArrayNonUniformIndexing == VK_TRUE &&
+                   di.shaderStorageImageArrayNonUniformIndexing == VK_TRUE &&
                    di.descriptorBindingPartiallyBound == VK_TRUE &&
                    di.descriptorBindingVariableDescriptorCount == VK_TRUE &&
-                   di.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE,
+                   di.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE &&
+                   di.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+                   di.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE,
                "implemented descriptor-indexing flags advertised");
         EXPECT(di.runtimeDescriptorArray == VK_FALSE &&
                    di.shaderSampledImageArrayNonUniformIndexing == VK_FALSE,
-               "runtime/image descriptor arrays not claimed");
+               "runtime/sampled non-uniform descriptor arrays not claimed");
+        EXPECT(rob2.nullDescriptor == VK_TRUE &&
+                   rob2.robustBufferAccess2 == VK_FALSE &&
+                   rob2.robustImageAccess2 == VK_FALSE,
+               "robustness2 nullDescriptor advertised, *2 features not");
+
         EXPECT(bda.bufferDeviceAddress == VK_TRUE,
                "bufferDeviceAddress advertised");
         EXPECT(bda.bufferDeviceAddressCaptureReplay == VK_FALSE,
@@ -258,6 +278,10 @@ int main() {
                    a12.shaderFloat16 == VK_TRUE &&
                    a12.storageBuffer8BitAccess == VK_TRUE,
                "1.2 aggregate fills timeline/fp16/8-bit storage");
+        EXPECT(a12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE &&
+                   a12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+                   a12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE,
+               "1.2 aggregate fills image descriptor-indexing flags");
         EXPECT(a13.synchronization2 == VK_TRUE &&
                    a13.shaderIntegerDotProduct == VK_TRUE,
                "1.3 aggregate fills sync2/dot product (pNext preserved)");
@@ -321,10 +345,14 @@ int main() {
         VkPhysicalDeviceCooperativeMatrixPropertiesKHR cmprops{};
         cmprops.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+        VkPhysicalDeviceRobustness2PropertiesEXT r2props{};
+        r2props.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT;
         fc.pNext = &dp;
         dp.pNext = &tp;
         tp.pNext = &v13;
         v13.pNext = &cmprops;
+        cmprops.pNext = &r2props;
         VkPhysicalDeviceProperties2 p2{};
         p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         p2.pNext = &fc;
@@ -338,6 +366,9 @@ int main() {
         EXPECT(cmprops.cooperativeMatrixSupportedStages &
                    VK_SHADER_STAGE_COMPUTE_BIT,
                "properties2 chain reports cooperative matrix compute support");
+        EXPECT(r2props.robustStorageBufferAccessSizeAlignment == 1 &&
+                   r2props.robustUniformBufferAccessSizeAlignment == 1,
+               "robustness2 properties report byte-granular alignment");
     }
 
     // ---- create a device with the advertised extensions ------------------
@@ -381,14 +412,24 @@ int main() {
     di.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
     di.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+    di.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
     di.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+    di.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+    di.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
     di.descriptorBindingPartiallyBound = VK_TRUE;
     di.descriptorBindingVariableDescriptorCount = VK_TRUE;
+    VkPhysicalDeviceRobustness2FeaturesEXT rob2{};
+    rob2.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+    rob2.nullDescriptor = VK_TRUE;
     VkPhysicalDeviceBufferDeviceAddressFeatures bda{};
     bda.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
     bda.bufferDeviceAddress = VK_TRUE;
+    base.features.robustBufferAccess = VK_TRUE;
     base.features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
+    base.features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+    base.features.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
     base.features.shaderInt64 = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -398,7 +439,8 @@ int main() {
     tl.pNext = &sync2;
     sync2.pNext = &coop;
     coop.pNext = &di;
-    di.pNext = &bda;
+    di.pNext = &rob2;
+    rob2.pNext = &bda;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -424,6 +466,42 @@ int main() {
         EXPECT(vkCreateDevice(phys, &d2, nullptr, &dev2) ==
                    VK_ERROR_EXTENSION_NOT_PRESENT,
                "an unimplemented device extension is refused");
+    }
+
+    // nullDescriptor requires VK_EXT_robustness2; *2 features are rejected.
+    {
+        const char* core_exts[] = {
+            "VK_KHR_shader_float16_int8",
+        };
+        VkPhysicalDeviceRobustness2FeaturesEXT r2{};
+        r2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+        r2.nullDescriptor = VK_TRUE;
+        VkPhysicalDeviceFeatures2 nf2{};
+        nf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        nf2.pNext = &r2;
+        VkDeviceCreateInfo d2 = dci;
+        d2.enabledExtensionCount = 1;
+        d2.ppEnabledExtensionNames = core_exts;
+        d2.pNext = &nf2;
+        VkDevice dev2 = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &d2, nullptr, &dev2) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "nullDescriptor without VK_EXT_robustness2 is refused");
+        r2.nullDescriptor = VK_FALSE;
+        r2.robustBufferAccess2 = VK_TRUE;
+        VkDevice dev3 = VK_NULL_HANDLE;
+        VkDeviceCreateInfo d3 = dci;
+        d3.pNext = &nf2;
+        EXPECT(vkCreateDevice(phys, &d3, nullptr, &dev3) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "robustBufferAccess2 is refused loudly");
+        r2.robustBufferAccess2 = VK_FALSE;
+        r2.robustImageAccess2 = VK_TRUE;
+        VkDevice dev4 = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &d3, nullptr, &dev4) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "robustImageAccess2 is refused loudly");
     }
 
     // cooperativeMatrix requires the extension to be enabled.
@@ -547,20 +625,45 @@ int main() {
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;
         VK_CHECK(vkCreateDescriptorSetLayout(dev, &li, nullptr, &layout));
 
-        // Image arrays are rejected loudly.
-        VkDescriptorSetLayoutBinding bad = {};
+        // Image descriptor arrays are accepted; separate-sampler arrays and
+        // over-limit arrays are rejected loudly.
+        VkDescriptorSetLayoutBinding img = {};
+        img.binding = 0;
+        img.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        img.descriptorCount = 2;
+        img.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo img_li{};
+        img_li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        img_li.bindingCount = 1;
+        img_li.pBindings = &img;
+        VkDescriptorSetLayout img_layout = VK_NULL_HANDLE;
+        EXPECT(vkCreateDescriptorSetLayout(dev, &img_li, nullptr, &img_layout) ==
+                   VK_SUCCESS,
+               "image descriptor arrays are accepted");
+        if (img_layout)
+            vkDestroyDescriptorSetLayout(dev, img_layout, nullptr);
+        VkDescriptorSetLayoutBinding bad = img;
+        bad.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         bad.binding = 0;
-        bad.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        bad.descriptorCount = 2;
-        bad.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-        VkDescriptorSetLayoutCreateInfo bad_li{};
-        bad_li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        bad_li.bindingCount = 1;
-        bad_li.pBindings = &bad;
-        VkDescriptorSetLayout bad_layout = VK_NULL_HANDLE;
-        EXPECT(vkCreateDescriptorSetLayout(dev, &bad_li, nullptr, &bad_layout) ==
+        VkDescriptorSetLayoutCreateInfo max_li{};
+        max_li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        max_li.bindingCount = 1;
+        max_li.pBindings = &bad;
+        VkDescriptorSetLayout max_layout = VK_NULL_HANDLE;
+        EXPECT(vkCreateDescriptorSetLayout(dev, &max_li, nullptr,
+                                           &max_layout) == VK_SUCCESS,
+               "storage-image descriptor arrays are accepted");
+        if (max_layout)
+            vkDestroyDescriptorSetLayout(dev, max_layout, nullptr);
+        VkDescriptorSetLayoutBinding samp = img;
+        samp.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        VkDescriptorSetLayoutCreateInfo samp_li = img_li;
+        samp_li.pBindings = &samp;
+        VkDescriptorSetLayout samp_layout = VK_NULL_HANDLE;
+        EXPECT(vkCreateDescriptorSetLayout(dev, &samp_li, nullptr,
+                                           &samp_layout) ==
                    VK_ERROR_FEATURE_NOT_PRESENT,
-               "image descriptor arrays are rejected");
+               "separate-sampler descriptor arrays are rejected loudly");
 
         VkDescriptorPoolSize ps{};
         ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;

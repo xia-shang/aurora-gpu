@@ -56,6 +56,10 @@ struct BindingSlot {
     // isampler3D / sampler3DShadow).  The ICD requires a VK_IMAGE_TYPE_3D
     // image and matching VK_IMAGE_VIEW_TYPE_3D view.
     bool sampled_volume = false;
+    // G5.4: shadow/depth sampled image (OpTypeImage Depth=1).  Null
+    // sampled-image descriptors use a conservative R8_UNORM compare
+    // descriptor whose compare op is NEVER and whose reads are zero.
+    bool sampled_depth = false;
 };
 
 struct CompileOptions {
@@ -78,6 +82,13 @@ struct CompileOptions {
     // narrow add cannot carry); the RTL also implements IMAD.WIDE and the
     // bounded 64-bit integer ALU slice, so wide-address kernels execute too.
     bool narrow_addresses = false;
+    // G5.4 conservative robust buffer access / null descriptors.  Every
+    // storage-buffer load/store/atomic is guarded by the descriptor range:
+    // out-of-range or null accesses read zero and discard writes (the whole
+    // access, including a 64/128-bit vector, is all-or-nothing).  The backend
+    // needs the two 64-byte scratch addresses at the ABI offsets
+    // ROBUST_NULL_LOAD_ADDR / ROBUST_NULL_STORE_ADDR in the constant bank.
+    bool robust_buffer_access = false;
 };
 
 // Graphics-stage metadata.  The staging layout is canonical:

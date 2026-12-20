@@ -1023,6 +1023,45 @@ paths.
 
 
 
+### 3.6a Robust buffer access, null descriptors and image descriptor arrays (G5.4)
+
+The flat device memory model is unchanged: no new address space, cache or ISA
+instruction is introduced.  `robustBufferAccess` and
+`VK_EXT_robustness2::nullDescriptor` are conservative compiler-side guards
+over storage-buffer accesses.  Each load/store/atomic checks its
+descriptor-relative byte range `[offset, offset+size)` against the 16-byte
+constant-bank descriptor pair (`base`, `range`); in range it accesses the
+bound allocation normally, otherwise the compiler selects either the
+zero-filled load scratch or discard-only store scratch whose 64-byte device
+addresses are published by the ICD at constant-bank offsets
+`ROBUST_NULL_LOAD_ADDR`/`ROBUST_NULL_STORE_ADDR`.  A 64-bit or 128-bit vector
+is valid only when its full width fits: any partial overlap yields an entire
+zero vector for loads and discards the entire store; out-of-range atomics
+operate only on discard scratch and return zero.  `offset` overflow is avoided
+by checking `offset <= range && range - offset >= size` as unsigned 64-bit.
+The simulator relocates both scratch addresses with the other device pointers,
+so the host RefBackend and RTL SimBackend observe the same zero/discard bytes
+and the same `LDG`/`STG`/`ATOM` instruction widths.
+
+Null and unwritten descriptors (buffer or image) follow the same rule: buffer
+descriptors resolve to zero base/range (all accesses out of range), storage
+image descriptors to zero base/width/height/row pitch (loads zero, stores
+discarded, `imageSize=(0,0)`), and sampled image descriptors to a valid 4 KiB
+zero-filled device page described as a 1x1 nearest/clamp texture matching the
+shader sampled type and array/cube/volume shape (shadow samplers use R8_UNORM
+with compare NEVER, returning zero).  Fixed 2..32 sampled/storage image
+descriptor arrays add no new memory model: sampled arrays select one of
+consecutive 48-byte TEX descriptors with a dynamically uniform index (per-lane
+non-uniform sampled descriptors still fault), storage arrays select one of
+consecutive 32-byte descriptors per lane with bounded `LDC`+predicated `MOV`,
+and out-of-range indices select a trailing null descriptor slot.  The zero
+page and scratch allocations are lazily allocated device allocations released
+at device destruction; no new MMIO window is required.  The only RTL change is
+a SIMTCore fix that latches the uniform TEX/TXL/TLD descriptor address from the
+active lane when the instruction issues instead of indexing the per-lane
+operand vector by the descriptor register number; it adds no pipeline cycle
+and leaves all default cycle contracts unchanged.
+
 ### 3.7 Banked register file and operand collector (G3.2/G3.1b, opt-in)
 
 The default SIMT core keeps the original single logical vector register file
