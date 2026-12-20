@@ -63,12 +63,22 @@ file, the workgroup scheduler/completion logic, the rasterizer, one
 the DMA slot; also emitted inside `AuroraTop.sv`): the pilot's top was 55.8 MiB because it
 still carried the CU, the CP and the ROP. The A5d `DmaEngine` is a top-only module (its `CopyEngine` wrapper is named `DmaCopyEngine` so it does not collide with the `CopyEngine` module inside `CP.sv`); the fresh build ABI check reports `L2 266 / GpuMcu 233 / CP 416 / ROP 108 / CU 222` ports OK, with 71 Verilator modules and the same five block files (A2h/A2h.2 add no block port change: the shared engine, single-vector `0x24e0..0x253f` window and multi-vector `0x26c0..0x271f` table live in `AuroraTop.sv`, and its idle-disabled arbiter slot preserves default cycles; the fresh A2h/A2h.2 build counts are recorded in docs/06 §9).
 
-G6.9g bounded render-pass secondary command buffers add no RTL block, port, ABI
-or configuration change: `vkCmdExecuteCommands` is ICD command-recording state
-that validates inheritance and submits the accepted secondary draws through the
-existing RefBackend/RTL draw/ROP path, so the five block files, top ABI and
-module count are unchanged and no new MMIO window is used (the free tail
-`0x22d0..0x22ff` remains unused).
+G6.9g/G6.9g.2 bounded render-pass secondary command buffers, multi-subpass
+composition and input/preserve attachment breadth add no RTL block, port, ABI
+or configuration change: `vkCmdExecuteCommands`, `vkCmdNextSubpass(2)` and
+per-subpass inheritance are ICD command-recording state that validates
+render-pass/subpass state and submits the accepted draws through the existing
+RefBackend/RTL draw/ROP path; input attachments reuse the existing texture
+descriptor/`TLD` path and subpass transitions issue only a host fence/layout
+state update. The five block files, top ABI and module count are unchanged and
+no new MMIO window is used (the free tail `0x22d0..0x22ff` remains unused).
+The combined-build top-only `ProtectedDoorbell` line master now drives the
+existing `io.mem.req.bits.cachePolicy` field to zero alongside `sectorMask`
+(a one-line elaboration fix only; no port/ABI change). Fresh default build for
+this slice: blocks `L2 8.3 s / GpuMcu 2.1 s / CP 2.6 s / ROP 19.6 s / CU 247.3 s`,
+top elaboration 11 s, ABI `L2 275 / GpuMcu 240 / CP 437 / ROP 125 / CU 238` OK,
+Verilator wall 626.132 s (elab 13.437 / cvt 30.254 / bld 560.767; 271.364 MB
+sources, 73 modules, 236.706 MB in 328 C++ files, 2,497.379 MB alloc).
 
 A5d.2 adds runtime-opt-in physical graphics/compute overlap control/hazard
 monitor and the `A5D2_*` window (`0x2360..0x23bf`) to the top and a second

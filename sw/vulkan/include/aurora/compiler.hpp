@@ -24,6 +24,11 @@ struct BindingSlot {
         Buffer = 0,
         SampledImage = 1,
         StorageImage = 2,
+        // G6.9g.2: fragment subpass input attachment (OpTypeImage with
+        // Dim=SubpassData). Reads the current subpass attachment at the
+        // fragment's pixel coordinate through the same 48-byte texture
+        // descriptor; bounded to 1x RGBA8_UNORM colour attachments.
+        InputAttachment = 3,
     };
     // SPIR-V sampled-image component type for a SampledImage binding.  The
     // ICD checks it against the bound VkImageView format so a usampler2D
@@ -60,6 +65,8 @@ struct BindingSlot {
     // sampled-image descriptors use a conservative R8_UNORM compare
     // descriptor whose compare op is NEVER and whose reads are zero.
     bool sampled_depth = false;
+    // G6.9g.2: InputAttachmentIndex decoration for InputAttachment bindings.
+    uint32_t input_attachment_index = 0;
 };
 
 struct CompileOptions {

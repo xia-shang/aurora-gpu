@@ -983,7 +983,8 @@ bool test_positive_and_dumps(GfxContext& ctx) {
                "execute under dynamic rendering rejected");
     }
 
-    // Multi-subpass and input attachment render passes stay loudly rejected.
+    // More than four subpasses and overlapping input attachments stay loudly
+    // rejected (G6.9g.2 supports 1..4 subpasses without same-subpass overlap).
     {
         VkAttachmentDescription atts[2]{};
         atts[0].format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1007,7 +1008,7 @@ bool test_positive_and_dumps(GfxContext& ctx) {
             0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         VkAttachmentReference dref{
             1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-        VkSubpassDescription subs[2]{};
+        VkSubpassDescription subs[5]{};
         for (auto& s : subs) {
             s.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
             s.colorAttachmentCount = 1;
@@ -1018,12 +1019,12 @@ bool test_positive_and_dumps(GfxContext& ctx) {
         rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
         rpi.attachmentCount = 2;
         rpi.pAttachments = atts;
-        rpi.subpassCount = 2;
+        rpi.subpassCount = 5;
         rpi.pSubpasses = subs;
         VkRenderPass bad_rp_handle = VK_NULL_HANDLE;
         EXPECT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &bad_rp_handle) !=
                    VK_SUCCESS,
-               "multi-subpass render pass rejected");
+               "five-subpass render pass rejected");
         EXPECT(bad_rp_handle == VK_NULL_HANDLE,
                "rejected multi-subpass render pass returns no handle");
         VkAttachmentReference inref{

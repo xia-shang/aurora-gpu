@@ -1,0 +1,1118 @@
+// G6.9g.2 bounded multi-subpass render-pass composition and input/preserve
+// attachment breadth (RefBackend + RTL).
+//
+// Implements the bounded increment on top of G6.9g single-subpass render-pass
+// secondary command buffers:
+//   * render passes with 1..4 subpasses, per-subpass colour/depth references,
+//     resolve attachments on the last subpass, input attachments referencing
+//     earlier 1x RGBA8_UNORM colour attachments, preserve attachment lists and
+//     bounded ordered subpass dependencies;
+//   * framebuffer/descriptor/pipeline validation for input attachments
+//     (VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT + InputAttachmentIndex SPIR-V
+//     lowering to an exact per-pixel texel read);
+//   * multi-subpass inline vs secondary command-buffer execution (per-subpass
+//     inheritance and vkCmdNextSubpass(2)) producing byte-identical output;
+//   * a loud validation matrix for unsupported subpass/input/preserve/resolve/
+//     dependency/pipeline forms with no partial mutation.
+#include <vulkan/vulkan.h>
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+extern "C" int aurora_icd_live_objects(void);
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT(cond, msg)                                                   \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__,        \
+                         __LINE__);                                         \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+#define VK_CHECK(expr)                                                      \
+    do {                                                                    \
+        VkResult _r = (expr);                                               \
+        if (_r != VK_SUCCESS) {                                             \
+            std::fprintf(stderr, "FAIL: %s -> %d (%s:%d)\n", #expr,         \
+                         static_cast<int>(_r), __FILE__, __LINE__);         \
+            ++g_failures;                                                   \
+            return false;                                                   \
+        }                                                                   \
+    } while (0)
+
+constexpr uint32_t kW = 8;
+constexpr uint32_t kH = 4;
+constexpr size_t kColorBytes = static_cast<size_t>(kW) * kH * 4;
+
+std::vector<uint8_t> read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                std::istreambuf_iterator<char>());
+}
+
+struct GfxContext {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+
+    bool init() {
+        EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
+        uint32_t count = 0;
+        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
+        EXPECT(count == 1, "exactly one physical device");
+        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
+        VkPhysicalDeviceFeatures feat{};
+        feat.occlusionQueryPrecise = VK_TRUE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.pEnabledFeatures = &feat;
+        VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
+        vkGetDeviceQueue(device, 0, 0, &queue);
+        VkCommandPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.queueFamilyIndex = 0;
+        VK_CHECK(vkCreateCommandPool(device, &pci, nullptr, &pool));
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(device, &ai, &cb));
+        return true;
+    }
+
+    VkCommandBuffer allocate(VkCommandBufferLevel level) {
+        VkCommandBuffer out = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool;
+        ai.level = level;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(device, &ai, &out) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        return out;
+    }
+};
+
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t samples = 1;
+};
+
+bool create_image(GfxContext& ctx, Image* out, VkFormat format,
+                  uint32_t samples, VkImageUsageFlags usage) {
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = format;
+    ii.extent = {kW, kH, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = samples == 4 ? VK_SAMPLE_COUNT_4_BIT
+                              : (samples == 8 ? VK_SAMPLE_COUNT_8_BIT
+                                              : VK_SAMPLE_COUNT_1_BIT);
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.usage = usage;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = 0;
+    if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
+            VK_SUCCESS ||
+        vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
+            VK_SUCCESS)
+        return false;
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = out->image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    const bool depth = format == VK_FORMAT_D32_SFLOAT ||
+                       format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                       format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    vi.subresourceRange = {
+        depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+        0, 1};
+    if (vkCreateImageView(ctx.device, &vi, nullptr, &out->view) != VK_SUCCESS)
+        return false;
+    out->format = format;
+    out->samples = samples;
+    return true;
+}
+
+bool read_image(GfxContext& ctx, const Image& img, std::vector<uint8_t>* out) {
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0,
+                         &mapped));
+    const size_t bytes =
+        static_cast<size_t>(kW) * kH * 4ull * img.samples;
+    out->assign(static_cast<const uint8_t*>(mapped),
+                static_cast<const uint8_t*>(mapped) + bytes);
+    vkUnmapMemory(ctx.device, img.memory);
+    return true;
+}
+
+struct Vertex3 {
+    float pos[3];
+    float color[3];
+};
+
+constexpr uint32_t kQuadVerts = 6;
+const Vertex3 kFullMid[kQuadVerts] = {
+    {{-1.0f, -1.0f, 0.5f}, {0.0f, 0.0f, 0.0f}},
+    {{1.0f, -1.0f, 0.5f}, {0.0f, 0.0f, 0.0f}},
+    {{1.0f, 1.0f, 0.5f}, {0.0f, 0.0f, 0.0f}},
+    {{-1.0f, -1.0f, 0.5f}, {0.0f, 0.0f, 0.0f}},
+    {{1.0f, 1.0f, 0.5f}, {0.0f, 0.0f, 0.0f}},
+    {{-1.0f, 1.0f, 0.5f}, {0.0f, 0.0f, 0.0f}},
+};
+
+struct VertexBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+};
+
+bool create_vertex_buffer(GfxContext& ctx, VertexBuffer* out) {
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = sizeof(kFullMid);
+    bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VK_CHECK(vkCreateBuffer(ctx.device, &bi, nullptr, &out->buffer));
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(ctx.device, out->buffer, &req);
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = 0;
+    VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory));
+    VK_CHECK(vkBindBufferMemory(ctx.device, out->buffer, out->memory, 0));
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, out->memory, 0, VK_WHOLE_SIZE, 0,
+                         &mapped));
+    std::memcpy(mapped, kFullMid, sizeof(kFullMid));
+    vkUnmapMemory(ctx.device, out->memory);
+    return true;
+}
+
+VkShaderModule make_module(GfxContext& ctx, const std::string& path) {
+    std::vector<uint8_t> blob = read_file(path);
+    EXPECT(!blob.empty(), ("read shader " + path).c_str());
+    if (blob.empty()) return VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    si.codeSize = blob.size();
+    si.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+    VkShaderModule m = VK_NULL_HANDLE;
+    VkResult r = vkCreateShaderModule(ctx.device, &si, nullptr, &m);
+    EXPECT(r == VK_SUCCESS, ("vkCreateShaderModule " + path).c_str());
+    return m;
+}
+
+VkDescriptorSetLayout create_input_layout(GfxContext& ctx,
+                                          VkDescriptorType type) {
+    VkDescriptorSetLayoutBinding bind{};
+    bind.binding = 1;
+    bind.descriptorType = type;
+    bind.descriptorCount = 1;
+    bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    ci.bindingCount = 1;
+    ci.pBindings = &bind;
+    VkDescriptorSetLayout l = VK_NULL_HANDLE;
+    VkResult r = vkCreateDescriptorSetLayout(ctx.device, &ci, nullptr, &l);
+    EXPECT(r == VK_SUCCESS, "input attachment set layout created");
+    return l;
+}
+
+VkPipelineLayout create_pipeline_layout(GfxContext& ctx,
+                                        VkDescriptorSetLayout dsl) {
+    VkPipelineLayoutCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    ci.setLayoutCount = dsl ? 1u : 0u;
+    ci.pSetLayouts = dsl ? &dsl : nullptr;
+    VkPipelineLayout l = VK_NULL_HANDLE;
+    VkResult r = vkCreatePipelineLayout(ctx.device, &ci, nullptr, &l);
+    EXPECT(r == VK_SUCCESS, "pipeline layout created");
+    return l;
+}
+
+VkResult create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
+                                  uint32_t subpass, const char* frag_name,
+                                  VkPipelineLayout layout,
+                                  uint32_t color_count, bool depth_test,
+                                  VkPipeline* out) {
+    VkShaderModule vs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
+    VkShaderModule fs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/" + frag_name);
+    if (!vs || !fs) return VK_ERROR_INITIALIZATION_FAILED;
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+    VkVertexInputBindingDescription bind{0, sizeof(Vertex3),
+                                         VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex3, pos))};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex3, color))};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &bind;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = attrs;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0, 0, static_cast<float>(kW), static_cast<float>(kH), 0, 1};
+    VkRect2D sc{{0, 0}, {kW, kH}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = depth_test ? VK_TRUE : VK_FALSE;
+    ds.depthWriteEnable = depth_test ? VK_TRUE : VK_FALSE;
+    ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    std::vector<VkPipelineColorBlendAttachmentState> cbas(color_count);
+    for (auto& c : cbas) {
+        c.blendEnable = VK_FALSE;
+        c.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
+                           VK_COLOR_COMPONENT_G_BIT |
+                           VK_COLOR_COMPONENT_B_BIT |
+                           VK_COLOR_COMPONENT_A_BIT;
+    }
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = color_count;
+    cbs.pAttachments = cbas.data();
+    VkGraphicsPipelineCreateInfo gp{};
+    gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp.stageCount = 2;
+    gp.pStages = stages;
+    gp.pVertexInputState = &vis;
+    gp.pInputAssemblyState = &ias;
+    gp.pViewportState = &vps;
+    gp.pRasterizationState = &rs;
+    gp.pMultisampleState = &ms;
+    gp.pDepthStencilState = &ds;
+    gp.pColorBlendState = &cbs;
+    gp.layout = layout;
+    gp.renderPass = rp;
+    gp.subpass = subpass;
+    VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gp,
+                                           nullptr, out);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    return r;
+}
+
+void begin_pass(GfxContext& ctx, VkRenderPass rp, VkFramebuffer fb,
+                VkSubpassContents contents) {
+    VkClearValue clears[4]{};
+    for (int i = 0; i < 3; ++i) {
+        clears[i].color.float32[0] = 0.125f;
+        clears[i].color.float32[1] = 0.25f;
+        clears[i].color.float32[2] = 0.375f;
+        clears[i].color.float32[3] = 1.0f;
+    }
+    clears[3].depthStencil.depth = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 4;
+    rbi.pClearValues = clears;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, contents);
+}
+
+bool begin_primary(GfxContext& ctx) {
+    VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    return true;
+}
+
+bool submit_primary(GfxContext& ctx) {
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    return true;
+}
+
+std::string g_outdir;
+
+void write_dump(const std::string& name, const std::vector<uint8_t>& bytes) {
+    if (g_outdir.empty()) return;
+    std::ofstream f(g_outdir + "/" + name, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+}
+
+VkAttachmentDescription color_attachment(VkFormat format,
+                                         VkSampleCountFlagBits samples) {
+    VkAttachmentDescription a{};
+    a.format = format;
+    a.samples = samples;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    a.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    a.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    return a;
+}
+
+VkAttachmentDescription depth_attachment(VkSampleCountFlagBits samples) {
+    VkAttachmentDescription a{};
+    a.format = VK_FORMAT_D32_SFLOAT;
+    a.samples = samples;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    a.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    a.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    return a;
+}
+
+struct MultiPass {
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    Image att[3];
+    Image depth;
+    VkPipeline pipe0 = VK_NULL_HANDLE;
+    VkPipeline pipe1 = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_input = VK_NULL_HANDLE;
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+    VkPipelineLayout layout0 = VK_NULL_HANDLE;
+    VkPipelineLayout layout1 = VK_NULL_HANDLE;
+    VertexBuffer vb;
+};
+
+bool create_multipass(GfxContext& ctx, MultiPass* m) {
+    for (int i = 0; i < 3; ++i)
+        if (!create_image(ctx, &m->att[i], VK_FORMAT_R8G8B8A8_UNORM, 1,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+            return false;
+    if (!create_image(ctx, &m->depth, VK_FORMAT_D32_SFLOAT, 1,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        return false;
+    VkAttachmentDescription atts[4] = {
+        color_attachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT),
+        color_attachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT),
+        color_attachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT),
+        depth_attachment(VK_SAMPLE_COUNT_1_BIT),
+    };
+    VkAttachmentReference c0{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference c2{2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference c1{1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference dref{
+        3, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference in0{
+        0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkAttachmentReference sub0_colors[2] = {c0, c2};
+    VkSubpassDescription subs[2]{};
+    subs[0].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subs[0].colorAttachmentCount = 2;
+    subs[0].pColorAttachments = sub0_colors;
+    subs[0].pDepthStencilAttachment = &dref;
+    subs[1].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subs[1].colorAttachmentCount = 1;
+    subs[1].pColorAttachments = &c1;
+    subs[1].inputAttachmentCount = 1;
+    subs[1].pInputAttachments = &in0;
+    uint32_t preserve[1] = {2};
+    subs[1].preserveAttachmentCount = 1;
+    subs[1].pPreserveAttachments = preserve;
+    VkSubpassDependency deps[3]{};
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = 1;
+    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[1].dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+    deps[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    deps[2].srcSubpass = 1;
+    deps[2].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[2].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[2].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[2].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 4;
+    rpi.pAttachments = atts;
+    rpi.subpassCount = 2;
+    rpi.pSubpasses = subs;
+    rpi.dependencyCount = 3;
+    rpi.pDependencies = deps;
+    VkResult rr = vkCreateRenderPass(ctx.device, &rpi, nullptr, &m->rp);
+    EXPECT(rr == VK_SUCCESS, "multi-subpass render pass created");
+    if (rr != VK_SUCCESS) return false;
+
+    VkImageView views[4] = {m->att[0].view, m->att[1].view, m->att[2].view,
+                            m->depth.view};
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = m->rp;
+    fbi.attachmentCount = 4;
+    fbi.pAttachments = views;
+    fbi.width = kW;
+    fbi.height = kH;
+    fbi.layers = 1;
+    VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &m->fb));
+
+    m->layout0 = create_pipeline_layout(ctx, VK_NULL_HANDLE);
+    m->dsl_input =
+        create_input_layout(ctx, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
+    m->layout1 = create_pipeline_layout(ctx, m->dsl_input);
+    VK_CHECK(create_graphics_pipeline(ctx, m->rp, 0, "subpass_mrt.frag.spv",
+                                      m->layout0, 2, true, &m->pipe0));
+    VK_CHECK(create_graphics_pipeline(ctx, m->rp, 1, "subpass_input.frag.spv",
+                                      m->layout1, 1, false, &m->pipe1));
+
+    VkDescriptorPoolSize ps{};
+    ps.type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    ps.descriptorCount = 1;
+    VkDescriptorPoolCreateInfo dpci{};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 1;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &ps;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpci, nullptr,
+                                    &m->dpool));
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = m->dpool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &m->dsl_input;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &m->dset));
+    VkDescriptorImageInfo ii{};
+    ii.sampler = VK_NULL_HANDLE;
+    ii.imageView = m->att[0].view;
+    ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = m->dset;
+    w.dstBinding = 1;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+    if (!create_vertex_buffer(ctx, &m->vb)) return false;
+    return true;
+}
+
+bool check_outputs(const std::vector<uint8_t>& a0,
+                   const std::vector<uint8_t>& a1,
+                   const std::vector<uint8_t>& a2,
+                   const std::vector<uint8_t>& depth, const char* label) {
+    if (a0.size() != kColorBytes || a1.size() != kColorBytes ||
+        a2.size() != kColorBytes || depth.size() != kColorBytes) {
+        std::fprintf(stderr, "FAIL: %s image sizes wrong\n", label);
+        ++g_failures;
+        return false;
+    }
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const size_t off = (static_cast<size_t>(y) * kW + x) * 4;
+            const uint8_t r =
+                static_cast<uint8_t>(std::lround((x + 0.5) / 8.0 * 255.0));
+            const uint8_t g =
+                static_cast<uint8_t>(std::lround((y + 0.5) / 4.0 * 255.0));
+            const uint8_t want0[4] = {r, g, 64, 255};
+            const uint8_t want1[4] = {64, g, r, 255};
+            const uint8_t want2[4] = {191, 128, 64, 255};
+            for (int c = 0; c < 4; ++c) {
+                if (a0[off + c] != want0[c] || a1[off + c] != want1[c] ||
+                    a2[off + c] != want2[c]) {
+                    std::fprintf(stderr,
+                                 "FAIL: %s pixel (%u,%u) got %u,%u,%u,%u "
+                                 "want %u,%u,%u,%u (att2 %u,%u,%u,%u)\n",
+                                 label, x, y, a0[off], a0[off + 1],
+                                 a0[off + 2], a0[off + 3], want0[0],
+                                 want0[1], want0[2], want0[3], a2[off],
+                                 a2[off + 1], a2[off + 2], a2[off + 3]);
+                    ++g_failures;
+                    return false;
+                }
+            }
+            float d = 0.0f;
+            std::memcpy(&d, depth.data() + off, 4);
+            if (std::fabs(d - 0.5f) > 1.0f / 16777215.0f) {
+                std::fprintf(stderr, "FAIL: %s depth (%u,%u) got %f\n",
+                             label, x, y, static_cast<double>(d));
+                ++g_failures;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool test_positive_and_dumps(GfxContext& ctx) {
+    MultiPass m;
+    if (!create_multipass(ctx, &m)) return false;
+    VkDeviceSize off = 0;
+
+    // ---- inline multi-subpass pass with record-time no-op rejections ----
+    if (!begin_primary(ctx)) return false;
+    begin_pass(ctx, m.rp, m.fb, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe0);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &m.vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    // Ending before the last subpass and an invalid contents enum are rejected
+    // without recording anything.
+    vkCmdEndRenderPass(ctx.cb);
+    vkCmdNextSubpass(ctx.cb, static_cast<VkSubpassContents>(7));
+    // Render-pass-2 transition with a bad sType/pNext is rejected loudly.
+    VkSubpassBeginInfo bad_begin{};
+    bad_begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    VkSubpassEndInfo bad_end{};
+    bad_end.sType = VK_STRUCTURE_TYPE_SUBPASS_END_INFO;
+    vkCmdNextSubpass2(ctx.cb, &bad_begin, &bad_end);
+    vkCmdNextSubpass2(ctx.cb, &bad_begin, nullptr);
+    vkCmdNextSubpass(ctx.cb, VK_SUBPASS_CONTENTS_INLINE);
+    // A pipeline created for subpass 0 cannot draw in subpass 1; the rejected
+    // draw records nothing and the valid subpass-1 draw below still runs.
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe0);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &m.vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe1);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            m.layout1, 0, 1, &m.dset, 0, nullptr);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &m.vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    std::vector<uint8_t> a0_in, a1_in, a2_in, d_in;
+    if (!read_image(ctx, m.att[0], &a0_in) ||
+        !read_image(ctx, m.att[1], &a1_in) ||
+        !read_image(ctx, m.att[2], &a2_in) ||
+        !read_image(ctx, m.depth, &d_in))
+        return false;
+    if (!check_outputs(a0_in, a1_in, a2_in, d_in, "inline multi-subpass"))
+        return false;
+    write_dump("msp_att0_inline.bin", a0_in);
+    write_dump("msp_att1_inline.bin", a1_in);
+    write_dump("msp_att2_inline.bin", a2_in);
+    write_dump("msp_depth_inline.bin", d_in);
+
+    // ---- per-subpass secondary command buffers (null fb for subpass 0) --
+    VkCommandBuffer sec0 =
+        ctx.allocate(VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+    VkCommandBuffer sec1 =
+        ctx.allocate(VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+    if (!sec0 || !sec1) return false;
+    VkCommandBufferInheritanceInfo ih0{};
+    ih0.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+    ih0.renderPass = m.rp;
+    ih0.subpass = 0;
+    ih0.framebuffer = VK_NULL_HANDLE;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+    bi.pInheritanceInfo = &ih0;
+    VK_CHECK(vkBeginCommandBuffer(sec0, &bi));
+    vkCmdBindPipeline(sec0, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe0);
+    vkCmdBindVertexBuffers(sec0, 0, 1, &m.vb.buffer, &off);
+    vkCmdDraw(sec0, kQuadVerts, 1, 0, 0);
+    vkCmdEndRenderPass(sec0);
+    vkCmdNextSubpass(sec0, VK_SUBPASS_CONTENTS_INLINE);
+    // Secondary command buffers cannot transition subpasses.
+    VK_CHECK(vkEndCommandBuffer(sec0));
+
+    VkCommandBufferInheritanceInfo ih1{};
+    ih1.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+    ih1.renderPass = m.rp;
+    ih1.subpass = 1;
+    ih1.framebuffer = m.fb;
+    bi.pInheritanceInfo = &ih1;
+    VK_CHECK(vkBeginCommandBuffer(sec1, &bi));
+    // Wrong-subpass pipeline in a secondary is rejected at record time.
+    vkCmdBindPipeline(sec1, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe0);
+    vkCmdBindVertexBuffers(sec1, 0, 1, &m.vb.buffer, &off);
+    vkCmdDraw(sec1, kQuadVerts, 1, 0, 0);
+    vkCmdBindPipeline(sec1, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe1);
+    vkCmdBindDescriptorSets(sec1, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            m.layout1, 0, 1, &m.dset, 0, nullptr);
+    vkCmdBindVertexBuffers(sec1, 0, 1, &m.vb.buffer, &off);
+    vkCmdDraw(sec1, kQuadVerts, 1, 0, 0);
+    VK_CHECK(vkEndCommandBuffer(sec1));
+
+    if (!begin_primary(ctx)) return false;
+    begin_pass(ctx, m.rp, m.fb,
+               VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    // Executing a subpass-1 secondary while subpass 0 is active is rejected
+    // atomically (both the mismatch and the valid entry produce no draw).
+    VkCommandBuffer bad_list[2] = {sec1, sec0};
+    vkCmdExecuteCommands(ctx.cb, 2, bad_list);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec0);
+    vkCmdNextSubpass(ctx.cb, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    // Inline draw under SECONDARY_COMMAND_BUFFERS is rejected and records
+    // nothing; executing the subpass-1 secondary produces the output.
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe1);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &m.vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec1);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    std::vector<uint8_t> a0_sec, a1_sec, a2_sec, d_sec;
+    if (!read_image(ctx, m.att[0], &a0_sec) ||
+        !read_image(ctx, m.att[1], &a1_sec) ||
+        !read_image(ctx, m.att[2], &a2_sec) ||
+        !read_image(ctx, m.depth, &d_sec))
+        return false;
+    EXPECT(a0_in == a0_sec, "multi-subpass att0 inline == secondary");
+    EXPECT(a1_in == a1_sec, "multi-subpass att1 inline == secondary");
+    EXPECT(a2_in == a2_sec, "multi-subpass att2 inline == secondary");
+    EXPECT(d_in == d_sec, "multi-subpass depth inline == secondary");
+    if (!check_outputs(a0_sec, a1_sec, a2_sec, d_sec,
+                       "secondary multi-subpass"))
+        return false;
+    write_dump("msp_att0_secondary.bin", a0_sec);
+    write_dump("msp_att1_secondary.bin", a1_sec);
+    write_dump("msp_att2_secondary.bin", a2_sec);
+    write_dump("msp_depth_secondary.bin", d_sec);
+    std::printf("multi_subpass: 3x colour (%zu B each) + depth (%zu B) "
+                "inline == secondary, input/preserve verified\n",
+                a0_sec.size(), d_sec.size());
+    return true;
+}
+
+bool expect_rp_fail(GfxContext& ctx, const VkRenderPassCreateInfo& rpi,
+                    const char* label) {
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkResult r = vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp);
+    const bool ok = r != VK_SUCCESS && rp == VK_NULL_HANDLE;
+    EXPECT(ok, label);
+    return ok;
+}
+
+bool test_validation(GfxContext& ctx) {
+    MultiPass m;
+    if (!create_multipass(ctx, &m)) return false;
+
+    // Base descriptions reused by malformed cases.
+    VkAttachmentDescription atts[4] = {
+        color_attachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT),
+        color_attachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT),
+        color_attachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT),
+        depth_attachment(VK_SAMPLE_COUNT_1_BIT),
+    };
+    VkAttachmentReference c0{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference c1{1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference c2{2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference dref{
+        3, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference in0{0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkAttachmentReference good_c0c2[2] = {c0, c2};
+    VkSubpassDescription good_subs[2]{};
+    for (auto& s : good_subs) s.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    good_subs[0].colorAttachmentCount = 2;
+    good_subs[0].pColorAttachments = good_c0c2;
+    good_subs[0].pDepthStencilAttachment = &dref;
+    good_subs[1].colorAttachmentCount = 1;
+    good_subs[1].pColorAttachments = &c1;
+    good_subs[1].inputAttachmentCount = 1;
+    good_subs[1].pInputAttachments = &in0;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.pAttachments = atts;
+    rpi.pSubpasses = good_subs;
+
+    // Nine (more than four) subpasses rejected.
+    {
+        VkSubpassDescription subs5[5]{};
+        for (auto& s : subs5) {
+            s.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            s.colorAttachmentCount = 1;
+            s.pColorAttachments = &c0;
+        }
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 5;
+        rpi.pSubpasses = subs5;
+        expect_rp_fail(ctx, rpi, "5 subpasses rejected");
+    }
+    // Zero colour attachments in a subpass rejected.
+    {
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        subs[0].colorAttachmentCount = 0;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi, "subpass with zero colour attachments rejected");
+    }
+    // Duplicate colour attachment in a subpass rejected.
+    {
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        VkAttachmentReference dup[3] = {c0, c0, c2};
+        subs[0].colorAttachmentCount = 3;
+        subs[0].pColorAttachments = dup;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi, "duplicate subpass colour attachment rejected");
+    }
+    // Input attachment wrong layout rejected.
+    {
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        VkAttachmentReference bad_in{
+            0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        subs[1].pInputAttachments = &bad_in;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi, "input attachment wrong layout rejected");
+    }
+    // Input attachment overlapping the same subpass colour rejected.
+    {
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        subs[1].pColorAttachments = &c0;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi,
+                       "input attachment overlapping colour rejected");
+    }
+    // Input attachment not written by an earlier subpass rejected.
+    {
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        VkAttachmentReference bad_c2 = c2;
+        VkAttachmentReference bad_in{
+            1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        subs[0].colorAttachmentCount = 1;
+        subs[0].pColorAttachments = &c0;
+        subs[1].pColorAttachments = &bad_c2;
+        subs[1].pInputAttachments = &bad_in;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi,
+                       "input attachment not written earlier rejected");
+    }
+    // Input attachment on subpass 0 (no earlier subpass) rejected.
+    {
+        VkSubpassDescription subs[1] = {good_subs[0]};
+        subs[0].inputAttachmentCount = 1;
+        subs[0].pInputAttachments = &in0;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi, "input attachment on subpass 0 rejected");
+    }
+    // MSAA input attachment rejected.
+    {
+        VkAttachmentDescription ms[4] = {atts[0], atts[1], atts[2], atts[3]};
+        for (auto& a : ms) a.samples = VK_SAMPLE_COUNT_4_BIT;
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        rpi.attachmentCount = 4;
+        rpi.pAttachments = ms;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi, "MSAA input attachment rejected");
+        rpi.pAttachments = atts;
+    }
+    // Non-RGBA8 input attachment rejected.
+    {
+        VkAttachmentDescription nonrgba[4] = {atts[0], atts[1], atts[2],
+                                              atts[3]};
+        nonrgba[0].format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        rpi.attachmentCount = 4;
+        rpi.pAttachments = nonrgba;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = good_subs;
+        expect_rp_fail(ctx, rpi, "non-RGBA8 input attachment rejected");
+        rpi.pAttachments = atts;
+    }
+    // Preserve attachment invalid index / duplicate / overlapping colour.
+    {
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        uint32_t pidx[1] = {99};
+        subs[1].preserveAttachmentCount = 1;
+        subs[1].pPreserveAttachments = pidx;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi, "out-of-range preserve attachment rejected");
+    }
+    {
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        uint32_t pidx[2] = {2, 2};
+        subs[1].preserveAttachmentCount = 2;
+        subs[1].pPreserveAttachments = pidx;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi, "duplicate preserve attachment rejected");
+    }
+    {
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        uint32_t pidx[1] = {1};
+        subs[1].preserveAttachmentCount = 1;
+        subs[1].pPreserveAttachments = pidx;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi,
+                       "preserve attachment overlapping subpass colour "
+                       "rejected");
+    }
+    // Dependencies: missing subpass, backwards edge, unsupported flags.
+    {
+        VkSubpassDependency bad{};
+        bad.srcSubpass = 2;
+        bad.dstSubpass = 0;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = good_subs;
+        rpi.dependencyCount = 1;
+        rpi.pDependencies = &bad;
+        expect_rp_fail(ctx, rpi, "dependency missing subpass rejected");
+        bad.srcSubpass = 1;
+        bad.dstSubpass = 0;
+        expect_rp_fail(ctx, rpi, "backwards subpass dependency rejected");
+        bad.srcSubpass = 0;
+        bad.dstSubpass = 1;
+        bad.dependencyFlags = 0x10;
+        expect_rp_fail(ctx, rpi,
+                       "unsupported dependency flags rejected");
+        rpi.dependencyCount = 0;
+        rpi.pDependencies = nullptr;
+    }
+    // Resolve attachments on a non-last subpass rejected.
+    {
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        VkAttachmentReference res[1] = {
+            2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        subs[0].pResolveAttachments = res;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi, "resolve on non-last subpass rejected");
+    }
+
+    // Pipeline creation: subpass out of range, input index out of range and
+    // descriptor-type mismatch are rejected loudly with no handle.
+    {
+        VkPipeline bad_pipe = VK_NULL_HANDLE;
+        VkResult r = create_graphics_pipeline(
+            ctx, m.rp, 2, "subpass_mrt.frag.spv", m.layout0, 1, false,
+            &bad_pipe);
+        EXPECT(r != VK_SUCCESS && bad_pipe == VK_NULL_HANDLE,
+               "pipeline subpass out of range rejected");
+        r = create_graphics_pipeline(ctx, m.rp, 0, "subpass_input.frag.spv",
+                                     m.layout1, 1, false, &bad_pipe);
+        EXPECT(r != VK_SUCCESS && bad_pipe == VK_NULL_HANDLE,
+               "pipeline input attachment index outside subpass rejected");
+        VkDescriptorSetLayout bad_dsl =
+            create_input_layout(ctx,
+                                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        VkPipelineLayout bad_layout = create_pipeline_layout(ctx, bad_dsl);
+        r = create_graphics_pipeline(ctx, m.rp, 1, "subpass_input.frag.spv",
+                                     bad_layout, 1, false, &bad_pipe);
+        EXPECT(r != VK_SUCCESS && bad_pipe == VK_NULL_HANDLE,
+               "pipeline input attachment layout type mismatch rejected");
+        vkDestroyPipelineLayout(ctx.device, bad_layout, nullptr);
+        vkDestroyDescriptorSetLayout(ctx.device, bad_dsl, nullptr);
+    }
+
+    // Secondary inheritance: subpass out of range rejected; recording subpass
+    // transitions, execute outside a pass and mismatched-list validation all
+    // fail without creating an executable command buffer or mutating output.
+    {
+        VkCommandBuffer sec =
+            ctx.allocate(VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+        if (!sec) return false;
+        VkCommandBufferInheritanceInfo ih{};
+        ih.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+        ih.renderPass = m.rp;
+        ih.subpass = 2;
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+        bi.pInheritanceInfo = &ih;
+        EXPECT(vkBeginCommandBuffer(sec, &bi) != VK_SUCCESS,
+               "secondary inheritance subpass out of range rejected");
+        EXPECT(vkEndCommandBuffer(sec) != VK_SUCCESS,
+               "rejected secondary begin leaves buffer not recording");
+    }
+    // Record-time rejections on a throwaway primary (not submitted).
+    {
+        VkCommandBuffer cb2 = ctx.allocate(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        if (!cb2) return false;
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(cb2, &bi));
+        // NextSubpass outside a render pass.
+        vkCmdNextSubpass(cb2, VK_SUBPASS_CONTENTS_INLINE);
+        VkSubpassBeginInfo sbi{};
+        sbi.sType = VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO;
+        sbi.contents = VK_SUBPASS_CONTENTS_INLINE;
+        VkSubpassEndInfo sei{};
+        sei.sType = VK_STRUCTURE_TYPE_SUBPASS_END_INFO;
+        VkBaseInStructure bad_next{};
+        bad_next.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        sbi.pNext = &bad_next;
+        vkCmdNextSubpass2(cb2, &sbi, &sei);
+        sbi.pNext = nullptr;
+        // NextSubpass2 outside a render pass.
+        vkCmdNextSubpass2(cb2, &sbi, &sei);
+        begin_pass(ctx, m.rp, m.fb, VK_SUBPASS_CONTENTS_INLINE);
+        // Execute secondary in the wrong subpass context is covered by the
+        // positive path; ending early and transitioning twice are rejected.
+        vkCmdEndRenderPass(cb2);
+        vkCmdNextSubpass(cb2, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdNextSubpass(cb2, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(cb2);
+        VK_CHECK(vkEndCommandBuffer(cb2));
+        vkResetCommandBuffer(cb2, 0);
+    }
+
+    // Descriptor update with the wrong layout is rejected; submitting a draw
+    // that consumes it fails loudly instead of silently sampling stale data.
+    {
+        VkDescriptorPoolSize ps{};
+        ps.type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        ps.descriptorCount = 1;
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = 1;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &ps;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &pool));
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &m.dsl_input;
+        VkDescriptorSet bad_set = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &bad_set));
+        VkDescriptorImageInfo ii{};
+        ii.imageView = m.att[0].view;
+        ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = bad_set;
+        w.dstBinding = 1;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+        if (!begin_primary(ctx)) return false;
+        begin_pass(ctx, m.rp, m.fb, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe0);
+        vkCmdNextSubpass(ctx.cb, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe1);
+        vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                m.layout1, 0, 1, &bad_set, 0, nullptr);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &m.vb.buffer, &off);
+        vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        VkResult sr =
+            vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+        EXPECT(sr != VK_SUCCESS,
+               "wrong-layout input attachment descriptor draw rejected");
+        if (sr == VK_SUCCESS) vkQueueWaitIdle(ctx.queue);
+        vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    }
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    const char* out = std::getenv("AURORA_VK_MULTI_SUBPASS_OUT");
+    if (out && out[0]) g_outdir = out;
+    GfxContext ctx;
+    if (!ctx.init()) return 1;
+    if (!test_positive_and_dumps(ctx)) return 1;
+    if (!test_validation(ctx)) return 1;
+    if (g_failures != 0) {
+        std::fprintf(stderr, "test_multi_subpass: %d failure(s)\n",
+                     g_failures);
+        return 1;
+    }
+    std::printf("test_multi_subpass: PASS\n");
+    return 0;
+}

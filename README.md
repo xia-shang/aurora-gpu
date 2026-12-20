@@ -207,7 +207,7 @@ sw/vulkan/scripts/fetch-vulkan.sh
 cmake -S sw/vulkan -B build/vulkan \
     -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim      # optional: enables the 8 RTL tests
 cmake --build build/vulkan -j8
-ctest --test-dir build/vulkan --output-on-failure   # 189 rows / 115 skip properties with AURORA_SIM
+ctest --test-dir build/vulkan --output-on-failure   # 191 rows / 116 skip properties with AURORA_SIM
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
     build/vulkan/aurora_vk_demo build/vulkan/shaders/vecadd.spv
 ```
@@ -234,7 +234,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 |---|---|
 
 
-| Vulkan 1.3 subset (compute + graphics) | Bring-up compute + headless graphics ICD, 189 CTest entries (115 skip without optional simulators/toolchains); bounded G6.9g render-pass secondary command buffers (single subpass, draw-only inheritance/execution, byte-exact host/RTL); FP16/INT8 storage and arithmetic, robustBufferAccess/nullDescriptor and fixed image descriptor arrays, timeline/sync2, `AURORA_VK_TRACE` + perf report; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP and the RTL triangle/cube subset, no CTS and no conformance claim |
+| Vulkan 1.3 subset (compute + graphics) | Bring-up compute + headless graphics ICD, 191 CTest entries (116 skip without optional simulators/toolchains); bounded G6.9g/G6.9g.2 render-pass secondary command buffers, multi-subpass composition and 1× RGBA8 input/preserve attachments (per-subpass inheritance/execution, byte-exact host/RTL); FP16/INT8 storage and arithmetic, robustBufferAccess/nullDescriptor and fixed image descriptor arrays, timeline/sync2, `AURORA_VK_TRACE` + perf report; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP and the RTL triangle/cube subset, no CTS and no conformance claim |
 | L1I/L1D/shared memory | Implemented, 32 B sectors/64 B lines; shared 256 KiB 4-way write-back L2 integrated in `AuroraTop` (G4 slice) with 1/2/4/8/16 hashed slices, ECC/sector/compression, opt-in pipelined/banked/QoS wrapper, opt-in bounded external memory controller (`AURORA_MEMCTL=1`, open-row/refresh/aging + `MEMCTL_*` evidence; default off with 128 B controller modes loud-rejected), opt-in G4.2g.2 serial 128 B L2 line mode over two 64 B beats, 8-entry compressed backing sidecar and per-request cache-policy sideband (`AURORA_L2_LINE=128`, `AURORA_L2_COMP_BACKING=1`, `AURORA_L2_SIDEBAND=1`; own `build/rtl-l2x`/`obj_dir_l2x` profile, `L2X_*` window, unsupported combinations loud-rejected), flush/invalidate, atomics forwarding, MMU-walk/CP/raster/ROP traffic and `L2_*` counters; `useL2=false` / `--l2 0` bypasses it |
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
 
