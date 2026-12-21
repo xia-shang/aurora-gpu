@@ -33,8 +33,11 @@
 > **G3 first slice (partial, not a G3 claim):** a ready-mask round-robin/GTO
 > warp scheduler, a per-warp memory scoreboard with a background
 > single-outstanding LSU, a 32-bank shared-memory array and warp-level
-> bank-conflict counters. The four-scheduler SM shell, banked 256 KiB register
-> file, operand collector, mask stack, MSHRs and L1 v2 remain target.
+> bank-conflict counters. The bounded opt-in A3.4a multi-scheduler warp shell
+> (2/4 scheduler contexts over the existing single shared issue slot) landed;
+> a full four-scheduler SM with four physical SIMD32 datapaths, 64+ GPR/thread
+> banked register file, full operand-collector/scalar scheduler split, wave64
+> and remaining cache/MSHR breadth stay target/backlog.
 >
 > **Not implemented / still target:** a sliced/MSHR/ECC L2 and memory
 > controller (the G4 slice has one shared write-back `L2` in `AuroraTop`, see
@@ -171,11 +174,17 @@ ready-mask scheduler; four resident warps do not mean four physical SIMD32
 pipelines. The wide model can have all four warps issue-ready and up to four
 memory instructions outstanding (four LSU slots), but still issues at most one
 warp instruction per CU per cycle. True per-SIMD32 datapaths, a full
-scalar/uniform scheduler split, vector-RF banking, a per-lane fragment export
-bus and the wave64 compute-only option remain future A3 work; the bounded
-opt-in A3.2 branch slice adds a dedicated 32-bit scalar/uniform ALU and a
-16-record ordered scalar export bus (`SCALAR_*` `0x2480..0x24dc`) in its own
-profile while the default core/contracts stay unchanged. Evidence is in docs/06 §9: the wide model
+scalar/uniform scheduler split, 64+ GPR/thread physical RF and the wave64
+compute-only option remain future A3 work; the bounded opt-in A3.2 branch
+slice adds a dedicated 32-bit scalar/uniform ALU and a 16-record ordered
+scalar export bus (`SCALAR_*` `0x2480..0x24dc`) in its own profile, and the
+bounded opt-in A3.4a multi-scheduler warp shell (`schedulers=2|4`) adds 2/4
+scheduler contexts owning resident warps with deterministic local
+round-robin/GTO and fair top-level round-robin/oldest-priority arbitration
+into the same single shared issue slot; default `schedulers=1` elaborates the
+legacy single-scheduler behavior with unchanged ABI and cycle contracts. The
+shell is a scheduler-context/evidence layer, not four physical SIMD32
+datapaths or a full four-scheduler SM. Evidence is in docs/06 §9: the wide model
 matches the fast model and emulator on the kernel corpus (including block-128
 4-warp workgroups on both CUs), all 27 checked aggregate counters sum the two
 per-CU windows, and the `cluster_grid` multi-workgroup kernel runs 10,055
@@ -206,6 +215,34 @@ stalls. Setting `backgroundMemory=false` restores the original blocking
 behaviour. This is still in-order per warp and single-issue; a
 multi-outstanding LSU and per-warp out-of-order execution remain G3.4/G3.1
 work in `docs/13-real-gpu-roadmap.md`.
+
+**Bounded opt-in multi-scheduler warp shell (A3.4a).** `AuroraConfig.schedulers`
+(default `1`) selects 1, 2 or 4 scheduler contexts over the CU's resident
+warps. Warp `w` is owned by scheduler `w % schedulers`, so each context owns
+`warpsPerCU / schedulers` resident wave32 streams. Each scheduler applies the
+existing `RoundRobin` or `Gto` policy to its own ready mask (the same mask
+derived from the per-warp scoreboard, barriers, active lanes and LSU/TEX slot
+back-pressure), then a deterministic top-level arbiter selects one ready
+scheduler candidate into the single shared issue slot: round-robin across
+eligible scheduler contexts (advancing only on `fire`) or greedy-then-oldest
+priority by the local candidate's age (ties: lowest scheduler index). The
+shell is cycle- and counter-equivalent to the legacy `WarpScheduler` at
+`schedulers=1` and exposes per-scheduler `eligible` (ready warp-cycles),
+`grant` (enabled cycles with a ready local candidate), `issue` (won shared
+issue slots) and `stall` (ready candidate not issued) counters in addition to
+the legacy aggregate counters. It does not add issue bandwidth, RAM/LSU
+ports, or a second SIMD32 datapath: scoreboard-blocked warps, operand-
+collector prefetches and banked-RF role scheduling still feed/consume the same
+single issue slot and per-warp readiness contract. The profile is a separate
+opt-in build (`AURORA_SCHEDULERS=2|4`, optionally combined with banked RF/
+operand collector, own `build/rtl-sched*`/`build/obj_dir_sched*` directories);
+invalid scheduler counts, non-divisible resident-warp counts and incompatible
+profiles reject loudly at config/build time. Per-scheduler evidence is exposed
+on an opt-in top-level debug port and in the `aurora.perf.v1` `scheduler_shell`
+JSON object (no new MMIO window); default `schedulers=1` omits the optional
+ports and keeps the CU/top block ABI and all checked-in cycle contracts
+unchanged. 64+ GPR/thread physical RF, wave64 and four physical SIMD32
+datapaths per CU remain separate backlog.
 
 ### 2.2 Memory path
 

@@ -44,6 +44,9 @@ object SimConfig {
     val simClusterCus = sys.env.get("AURORA_CLUSTER_CUS").map(_.toInt)
       .getOrElse(if (simWide) 2 else 1)
     val simGto = sys.env.get("AURORA_GTO").exists(v => v == "1" || v == "true")
+    // A3.4a opt-in bounded multi-scheduler warp shell. Default 1 preserves
+    // the legacy single scheduler and every checked-in cycle contract.
+    val simSchedulers = sys.env.get("AURORA_SCHEDULERS").map(_.toInt).getOrElse(1)
     // G4: build with the shared L2 instantiated (default) or with the pre-G4
     // bypass path, for area/behaviour comparison. The Verilator model also has
     // a runtime bypass (`--l2 0`), so this is only needed for an RTL A/B build.
@@ -168,7 +171,7 @@ object SimConfig {
     // four knobs together (2 CUs, clusterCUs=2, 4 warps/CU, 4 LSU slots).
     AuroraConfig.default.copy(
       numCU = simCus, clusterCUs = simClusterCus, warpsPerCU = simWarps,
-      useMMA = simMma, gto = simGto,
+      useMMA = simMma, gto = simGto, schedulers = simSchedulers,
       useL2 = simL2, l2Ways = simL2Ways, l2Slices = simL2Slices,
       l2LineBytes = simL2Line, l2CompBacking = simL2CompBacking,
       l2PolicySideband = simL2Sideband,

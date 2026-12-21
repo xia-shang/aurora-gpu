@@ -521,6 +521,18 @@ class TmuSliceSchedStats(c: AuroraConfig) extends Bundle {
   val issueWaitCycles = UInt(32.W)
 }
 
+/** A3.4a opt-in multi-scheduler warp shell per-CU evidence (only present
+  * when `c.schedulers > 1`). Four fixed slots are carried so the optional
+  * CU/top port shape does not depend on the configured scheduler count; slots
+  * at or above `c.schedulers` are tied to zero.
+  */
+class SchedShellCuStats extends Bundle {
+  val eligible = Vec(4, UInt(32.W))
+  val grants = Vec(4, UInt(32.W))
+  val issues = Vec(4, UInt(32.W))
+  val stalls = Vec(4, UInt(32.W))
+}
+
 /** Per-CU post-mortem/debug registers (`DBG_*` host window). */
 class CuDebug extends Bundle {
   val pc = UInt(32.W)
@@ -646,6 +658,10 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   val scalarClear = if (c.scalarExport) Some(Input(Bool())) else None
   val scalarPerf =
     if (c.scalarExport) Some(Output(new ScalarCuCounters)) else None
+  /** A3.4a opt-in multi-scheduler warp shell per-CU evidence (only with
+    * `schedulers > 1`). The default block ABI is unchanged. */
+  val schedShellPerf =
+    if (c.schedulers > 1) Some(Output(new SchedShellCuStats)) else None
   /** One-cycle perf-counter clear pulse (host `PERF_CTL`). */
   val perfClear = Input(Bool())
   /** One-cycle texture-cache invalidate pulse (host `TMU_CTL`). */

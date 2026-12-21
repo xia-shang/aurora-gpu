@@ -5880,6 +5880,15 @@ struct PerfWg {
   uint64_t end = 0;
 };
 
+struct SchedShellPerf {
+  bool enabled = false;
+  uint32_t cfg = 0;
+  uint32_t eligible[4] = {0, 0, 0, 0};
+  uint32_t grants[4] = {0, 0, 0, 0};
+  uint32_t issues[4] = {0, 0, 0, 0};
+  uint32_t stalls[4] = {0, 0, 0, 0};
+};
+
 struct PerfCu {
   uint32_t cycles_active = 0, warps_active = 0, issued = 0, issue_slots = 0;
   uint32_t sched_bubble = 0, mem_stall = 0, bar_stall = 0, fetch_stall = 0;
@@ -6028,6 +6037,29 @@ static bool capture_perf(const std::string &path, bool print) {
   const uint32_t g_rf_discards = host_read(REG_RF_COLLECTOR_DISCARDS);
   const uint32_t g_rf_banked_writes = host_read(REG_RF_BANKED_WRITES);
   const uint32_t g_rf_last_info = host_read(REG_RF_LAST_INFO);
+  SchedShellPerf sched_shell;
+#ifdef AURORA_SCHED_SHELL
+  // A3.4a opt-in multi-scheduler shell evidence comes from the optional
+  // top-level debug port (no new MMIO window; default builds omit the port).
+  sched_shell.enabled = true;
+  sched_shell.cfg = dut->io_schedShellCfg;
+  sched_shell.eligible[0] = dut->io_schedShellStats_0;
+  sched_shell.eligible[1] = dut->io_schedShellStats_1;
+  sched_shell.eligible[2] = dut->io_schedShellStats_2;
+  sched_shell.eligible[3] = dut->io_schedShellStats_3;
+  sched_shell.grants[0] = dut->io_schedShellStats_4;
+  sched_shell.grants[1] = dut->io_schedShellStats_5;
+  sched_shell.grants[2] = dut->io_schedShellStats_6;
+  sched_shell.grants[3] = dut->io_schedShellStats_7;
+  sched_shell.issues[0] = dut->io_schedShellStats_8;
+  sched_shell.issues[1] = dut->io_schedShellStats_9;
+  sched_shell.issues[2] = dut->io_schedShellStats_10;
+  sched_shell.issues[3] = dut->io_schedShellStats_11;
+  sched_shell.stalls[0] = dut->io_schedShellStats_12;
+  sched_shell.stalls[1] = dut->io_schedShellStats_13;
+  sched_shell.stalls[2] = dut->io_schedShellStats_14;
+  sched_shell.stalls[3] = dut->io_schedShellStats_15;
+#endif
 
   std::vector<PerfCu> cus(num_cu);
   std::vector<PerfWg> wgs;
@@ -6353,6 +6385,30 @@ static bool capture_perf(const std::string &path, bool print) {
   o << "    \"collector_discards\": " << g_rf_discards << ",\n";
   o << "    \"banked_writes\": " << g_rf_banked_writes << ",\n";
   o << "    \"last_info\": " << g_rf_last_info << "\n";
+  o << "  },\n";
+  o << "  \"scheduler_shell\": {\n";
+  const uint32_t sh_sched = sched_shell.enabled
+      ? (sched_shell.cfg & 0xffu) : 1u;
+  const uint32_t sh_wps = sched_shell.enabled
+      ? ((sched_shell.cfg >> 8) & 0xffu) : warps;
+  const uint32_t sh_cus = sched_shell.enabled
+      ? ((sched_shell.cfg >> 16) & 0xffu) : num_cu;
+  o << "    \"enabled\": " << (sched_shell.enabled ? "true" : "false")
+    << ",\n";
+  o << "    \"schedulers\": " << sh_sched << ",\n";
+  o << "    \"warps_per_scheduler\": " << sh_wps << ",\n";
+  o << "    \"cus\": " << sh_cus << ",\n";
+  const char *sh_names[4] = {"eligible", "grants", "issues", "stalls"};
+  const uint32_t *sh_arrays[4] = {sched_shell.eligible, sched_shell.grants,
+                                  sched_shell.issues, sched_shell.stalls};
+  for (int k = 0; k < 4; k++) {
+    o << "    \"" << sh_names[k] << "\": [";
+    for (int i = 0; i < 4; i++) {
+      if (i) o << ", ";
+      o << sh_arrays[k][i];
+    }
+    o << "]" << (k == 3 ? "\n" : ",\n");
+  }
   o << "  },\n";
   o << "  \"workgroups\": [\n";
   for (size_t i = 0; i < wgs.size(); i++) {

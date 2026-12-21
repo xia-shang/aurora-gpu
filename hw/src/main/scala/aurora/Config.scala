@@ -254,6 +254,18 @@ case class AuroraConfig(
       * pre-G3 issue order exactly. GTO keeps a per-warp age counter and grants
       * the ready warp with the oldest last-issue stamp (ties: lowest index). */
     gto: Boolean = false,
+    /** A3.4a opt-in bounded multi-scheduler warp shell. `1` is the default
+      * legacy single ready-mask scheduler and preserves every checked-in
+      * cycle contract. `2` or `4` partition the resident warps of a CU across
+      * 2 or 4 scheduler contexts (warp `w` owned by `w % schedulers`), each
+      * with a local ready mask (scoreboard/barrier/LSU/TEX/active-lane
+      * eligibility), local round-robin/GTO picker and deterministic fair
+      * round-robin/oldest-priority arbitration into the existing single
+      * shared issue slot. It adds no issue bandwidth and no second SIMD32
+      * datapath. `warpsPerCU` must be a multiple of `schedulers` and >= it.
+      * The profile is a separate opt-in build; unsupported combinations
+      * (non-1/2/4 values, warps not divisible, scalarExport) reject loudly. */
+    schedulers: Int = 1,
     /** G3.2/G3.1b opt-in banked vector register file and operand collector.
       * `rfBanks=1` and `operandCollectorEntries=0` are the reset default and
       * preserve the original monolithic operand-read path and every checked-in
@@ -419,6 +431,12 @@ case class AuroraConfig(
   require(operandCollectorEntries == 0 || operandCollectorEntries == 1 ||
     operandCollectorEntries == 2 || operandCollectorEntries == 4,
     "operandCollectorEntries must be 0, 1, 2 or 4")
+  require(schedulers == 1 || schedulers == 2 || schedulers == 4,
+    "schedulers must be 1, 2 or 4 (bounded multi-scheduler warp shell)")
+  require(warpsPerCU >= schedulers && warpsPerCU % schedulers == 0,
+    "warpsPerCU must be a multiple of schedulers (each scheduler owns resident warps)")
+  require(schedulers == 1 || !scalarExport,
+    "schedulers>1 does not support scalarExport (separate opt-in profiles)")
   require(operandCollectorEntries == 0 || rfBanks > 1,
     "operandCollectorEntries requires rfBanks > 1")
   require(operandCollectorEntries == 0 || !useMmu,

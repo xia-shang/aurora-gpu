@@ -38,6 +38,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     val mem = new AuroraMemPort(c)
     val mem2 = new AuroraMemPort(c)
     val irq = Output(Bool())
+    /** A3.4a opt-in multi-scheduler shell evidence (only with schedulers>1).
+      * `schedShellCfg` = [7:0] schedulers, [15:8] warps per scheduler,
+      * [23:16] CUs, [31:24] version (1); `schedShellStats` is 4 x 4 words:
+      * [0..3] eligible, [4..7] grants, [8..11] issues, [12..15] stalls,
+      * summed over CUs per scheduler slot. The default top omits these ports
+      * and adds no MMIO window. */
+    val schedShellCfg =
+      if (c.schedulers > 1) Some(Output(UInt(32.W))) else None
+    val schedShellStats =
+      if (c.schedulers > 1) Some(Output(Vec(16, UInt(32.W)))) else None
   })
 
   // Block-elaboration (docs/20-block-elaboration.md): the CU, the CP and the
@@ -66,6 +76,28 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       cu.clock := clock
       cu.reset := reset.asBool
       cu
+    }
+  }
+  // A3.4a opt-in multi-scheduler warp shell evidence: aggregate the optional
+  // per-CU counters into the opt-in top-level debug port (no MMIO window).
+  if (c.schedulers > 1) {
+    val cfg = io.schedShellCfg.get
+    cfg := Cat(1.U(8.W), c.numCU.U(8.W),
+      (c.warpsPerCU / c.schedulers).U(8.W), c.schedulers.U(8.W))
+    val stats = io.schedShellStats.get
+    for (slot <- 0 until 4) {
+      stats(slot) := (0 until c.numCU).map(i =>
+        cus(i).io.schedShellPerf.get.eligible(slot).pad(32))
+        .reduce((a, b) => (a +& b)(31, 0))
+      stats(4 + slot) := (0 until c.numCU).map(i =>
+        cus(i).io.schedShellPerf.get.grants(slot).pad(32))
+        .reduce((a, b) => (a +& b)(31, 0))
+      stats(8 + slot) := (0 until c.numCU).map(i =>
+        cus(i).io.schedShellPerf.get.issues(slot).pad(32))
+        .reduce((a, b) => (a +& b)(31, 0))
+      stats(12 + slot) := (0 until c.numCU).map(i =>
+        cus(i).io.schedShellPerf.get.stalls(slot).pad(32))
+        .reduce((a, b) => (a +& b)(31, 0))
     }
   }
   // A3.2 opt-in scalar/uniform export bus and host control registers. None of

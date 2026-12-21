@@ -1523,6 +1523,16 @@ if(AURORA_SCALAR_SIM)
 else()
   set(AURORA_SCALAR_SIM_BIN "${AURORA_ROOT}/build/obj_dir_scalar/aurora_sim_scalar")
 endif()
+# A3.4a opt-in bounded multi-scheduler warp shell sim (separate directory;
+# build with AURORA_SCHEDULERS=2|4 and AURORA_WARPS >= schedulers). The
+# differential row skips 77 when the opt-in model is absent.
+set(AURORA_SCHED_SIM "" CACHE FILEPATH
+    "Path to the opt-in multi-scheduler warp-shell aurora_sim (optional)")
+if(AURORA_SCHED_SIM)
+  set(AURORA_SCHED_SIM_BIN "${AURORA_SCHED_SIM}")
+else()
+  set(AURORA_SCHED_SIM_BIN "${AURORA_ROOT}/build/obj_dir_sched2/aurora_sim_sched2")
+endif()
 # G6.6q opt-in shared-L1T texture-cache simulators (separate directories from
 # the default build; the RTL rows skip 77 when absent).
 set(AURORA_SHARED_L1T_SIM "" CACHE FILEPATH
@@ -1811,6 +1821,27 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(scalar_export_sim_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 1800)
+  # A3.4a opt-in bounded multi-scheduler warp shell: config negative matrix,
+  # standalone directed/randomized reference-model bench, and full-RTL corpus
+  # differential with per-scheduler counters. The RTL row skips 77 when the
+  # opt-in simulator is absent.
+  add_test(NAME scheduler_shell_config
+    COMMAND "${AURORA_ROOT}/scripts/sbt.sh" hw
+            "testOnly aurora.SchedulerShellSpec")
+  set_tests_properties(scheduler_shell_config PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    TIMEOUT 1200)
+  add_test(NAME scheduler_shell_unit
+    COMMAND "${AURORA_ROOT}/tests/sched/run.sh")
+  set_tests_properties(scheduler_shell_unit PROPERTIES
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
+  add_test(NAME scheduler_shell_sim_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_sched_shell_sim.py"
+            --sim "${AURORA_SCHED_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(scheduler_shell_sim_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
   # A3 shader-cluster wide model differential: kernel corpus plus
   # multi-workgroup throughput on the fast (1 CU x 2 warps) and wide
   # (2 CUs in one cluster x 4 wave32 streams) models. Skips (77) when either
