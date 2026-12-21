@@ -1,0 +1,11 @@
+// G5.xc negative case: signed R32_SINT image atomics are outside the bounded
+// slice (only R32_UINT has image atomics) and must fail loudly.
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(r32i, set = 0, binding = 0) uniform iimage2D signedImage;
+
+void main() {
+    int old = imageAtomicAdd(signedImage, ivec2(0, 0), 1);
+}

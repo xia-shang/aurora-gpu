@@ -822,6 +822,8 @@ endforeach()
 # ----- compute storage-image shaders (G5) ----------------------------------
 foreach(shader storage_image storage_image_bad_format storage_image_robust
         storage_image_rtl storage_image_r32 storage_image_r32_bad_format
+        storage_image_r32sint storage_image_r32sint_atomic
+        storage_image_rgba16f storage_image_rgba16f_float_atomic
         storage_image_rgba8_float_atomic)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
@@ -976,6 +978,8 @@ add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_robust_descriptor shader_image_arrays shader_runtime_arrays
   shader_dynamic_offsets shader_storage_image shader_storage_image_rtl
   shader_storage_image_r32 shader_storage_image_r32_bad_format
+  shader_storage_image_r32sint shader_storage_image_r32sint_atomic
+  shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
@@ -1014,6 +1018,8 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_storage_image shader_storage_image_bad_format
   shader_storage_image_robust shader_storage_image_r32
   shader_storage_image_r32_bad_format
+  shader_storage_image_r32sint shader_storage_image_r32sint_atomic
+  shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic shader_integer_fetch_u shader_integer_fetch_i
   shader_integer_sample_u shader_integer_sample_i shader_integer_implicit
   shader_deriv_frag shader_deriv_bad_frag
@@ -1402,6 +1408,8 @@ target_compile_definitions(test_storage_images PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_storage_images shader_storage_image_rtl
   shader_storage_image_r32 shader_storage_image_r32_bad_format
+  shader_storage_image_r32sint shader_storage_image_r32sint_atomic
+  shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic)
 add_test(NAME storage_images COMMAND test_storage_images)
 
@@ -1614,6 +1622,8 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_int64_ops shader_int64_vec shader_int64_push_vert shader_int64_push_frag
   shader_storage_image shader_storage_image_rtl shader_descriptor_indexing
   shader_storage_image_r32 shader_storage_image_r32_bad_format
+  shader_storage_image_r32sint shader_storage_image_r32sint_atomic
+  shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic
   shader_bda shader_bda_breadth shader_bda_atomic shader_subgroup_vote shader_subgroup_arith
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent

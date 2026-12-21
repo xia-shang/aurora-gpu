@@ -907,12 +907,12 @@ inline uint32_t texture_descriptor_offset(uint32_t const_bank_offset) {
 }
 
 // Storage-image descriptor (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE), filled by the
-// ICD from a linear RGBA8_UNORM or R32_UINT image.  Storage images are
-// read/written by ordinary LDG/STG/ATOM in the AISA memory path; the compiler
-// materialises base + y*rowPitch + x*4 from these fields, so no new
-// instruction class is needed and both the RefBackend and the RTL SimBackend
-// execute them.  R32_UINT uses the same 4-byte texel addressing and the same
-// row-pitch contract.
+// ICD from a linear RGBA8_UNORM, R32_UINT, R32_SINT or RGBA16F image.  Storage
+// images are read/written by ordinary LDG/STG/ATOM in the AISA memory path;
+// the compiler materialises base + y*rowPitch + x*texelBytes from these
+// fields, so no new instruction class is needed and both the RefBackend and
+// the RTL SimBackend execute them.  Texels are 4 bytes except RGBA16F (8
+// bytes); rowPitch is always in bytes and matches width * texelBytes.
 // Layout, indexed by descriptor-table slot like the TEX descriptor:
 //   STORAGE_IMAGE_DESCRIPTOR_TABLE + slot * STORAGE_IMAGE_DESCRIPTOR_BYTES
 constexpr uint32_t STORAGE_IMAGE_DESCRIPTOR_TABLE = 0x1000;
@@ -931,6 +931,11 @@ constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA32F = 1;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_UINT = 2;
 // G5.xa: single-component 32-bit unsigned integer storage images (R32_UINT).
 constexpr uint32_t STORAGE_IMAGE_FORMAT_R32_UINT = 3;
+// G5.xc: signed 32-bit integer load/store (no atomics) and packed IEEE
+// binary16 RGBA load/store (no atomics).  Descriptor IDs 4 and 5 extend the
+// existing 32-byte descriptor without changing its layout.
+constexpr uint32_t STORAGE_IMAGE_FORMAT_R32_SINT = 4;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA16F = 5;
 
 // Descriptor offset for the storage-image binding at descriptor-table slot
 // `const_bank_offset` (the value returned in CompileResult::bindings).

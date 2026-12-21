@@ -1,11 +1,11 @@
-// G5.xa negative case: a signed R32 storage format is outside the bounded
-// integer storage-image slice (only RGBA8_UNORM and R32_UINT are accepted).
+// G5.xc negative case: R32F storage images are outside the bounded
+// RGBA8_UNORM/R32_UINT/R32_SINT/RGBA16F slice and must reject loudly.
 #version 450
 
 layout(local_size_x = 32) in;
 
-layout(r32i, set = 0, binding = 0) uniform iimage2D signedImage;
+layout(r32f, set = 0, binding = 0) uniform image2D floatImage;
 
 void main() {
-    imageStore(signedImage, ivec2(0, 0), ivec4(1, 2, 3, 4));
+    imageStore(floatImage, ivec2(0, 0), vec4(1.0, 2.0, 3.0, 4.0));
 }

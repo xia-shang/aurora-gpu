@@ -1,45 +1,53 @@
-"""Independent clean-room model and unit tests for R32_UINT storage images.
+"""Independent clean-room model and unit tests for bounded storage images.
 
 This module intentionally does not import the C++ compiler/backend or the
-Vulkan ICD.  It is an independent executable specification for the bounded
-G5.xa storage-image slice:
+Vulkan ICD.  It is an independent executable specification for the G5.xc
+bounded storage-image breadth:
 
-* R32_UINT texels are little-endian 32-bit words at
-  ``base + y * row_pitch + x * 4`` with row_pitch = width * 4.
-* imageLoad returns ``(r, 0, 0, 1)`` (missing components substitute 0,0,0,1)
-  and out-of-range/null coordinates return raw zero, which substitutes to
-  ``(0, 0, 0, 1)``.
-* imageStore writes only the red component; missing components are discarded;
-  out-of-range writes are discarded.
-* All eight integer atomics are unsigned 32-bit RMW operations returning the
-  pre-update value; out-of-range atomics discard and return zero.
-* Unsupported formats, signed/float image atomics, and non-zero sample
-  coordinates are rejected loudly.
+* R32_UINT (8x5 model): little-endian 32-bit words at
+  ``base + y * row_pitch + x * 4``, unsigned RMW atomics.
+* R32_SINT: the same 4-byte layout with signed component interpretation and
+  raws-bit stores; image atomics are rejected loudly.
+* RGBA16F: little-endian packed binary16 texels at
+  ``base + y * row_pitch + x * 8`` (row_pitch = width * 8); imageLoad widens
+  each half exactly to binary32 (preserving NaN payloads/subnormals/signed
+  zeros) and imageStore rounds binary32 to binary16 with round-to-nearest-even,
+  overflow to infinity and canonical quiet NaN (sign preserved, payload 0x200).
+  Out-of-range loads return ``+0.0`` bits and out-of-range stores are dropped.
+* All supported formats accept only STORAGE/TRANSFER usage with STORAGE
+  required; image atomics are limited to unsigned R32_UINT.
 """
 
 from __future__ import annotations
 
+import random
+import struct
 import unittest
 
+MASK16 = 0xFFFF
 MASK32 = 0xFFFFFFFF
-SUPPORTED_FORMATS = frozenset({"R32_UINT"})
+SUPPORTED_FORMATS = frozenset({"R32_UINT", "R32_SINT", "RGBA16F"})
+ATOMIC_FORMATS = frozenset({"R32_UINT"})
 SUPPORTED_ATOMIC_OPS = frozenset({
     "ADD", "MIN", "MAX", "AND", "OR", "XOR", "EXCH", "CAS",
 })
 UNSUPPORTED_FORMATS = (
     "RGBA8_UNORM", "RGBA32F", "RGBA8_UINT", "RGBA8_SINT",
-    "R32_SINT", "RGBA32UI", "R8_UINT",
+    "R32F", "RGBA32UI", "R8_UINT",
 )
 UNSUPPORTED_ATOMIC_OPS = (
     "SUB", "SMIN", "SMAX", "FADD", "EXCH64", "LOAD", "STORE",
 )
+STORAGE_USAGE_ALLOWED = frozenset({
+    "STORAGE", "TRANSFER_SRC", "TRANSFER_DST",
+})
 
 
 def validate_storage_format(fmt: str) -> None:
     if fmt not in SUPPORTED_FORMATS:
         raise ValueError(
             f"storage image format {fmt} is not supported "
-            "(only R32_UINT in this bounded integer slice)")
+            "(only R32_UINT, R32_SINT and RGBA16F in this bounded slice)")
 
 
 def validate_atomic_op(op: str) -> None:
@@ -51,21 +59,100 @@ def validate_atomic_op(op: str) -> None:
 
 def validate_texel_pointer(fmt: str, sample: int = 0) -> None:
     validate_storage_format(fmt)
+    if fmt not in ATOMIC_FORMATS:
+        raise ValueError(
+            "storage image atomics require R32_UINT; signed R32_SINT, "
+            "floating-point RGBA8_UNORM/RGBA16F and 64-bit image atomics "
+            "are not supported")
     if sample != 0:
         raise ValueError(
             "OpImageTexelPointer sample must be constant 0 for "
             "single-sampled storage images")
 
 
-class R32Image:
-    """Independent R32_UINT storage image model."""
+def validate_image_usage(fmt: str, usage) -> None:
+    validate_storage_format(fmt)
+    u = set(usage)
+    if not u or "STORAGE" not in u or not u <= STORAGE_USAGE_ALLOWED:
+        raise ValueError(
+            f"storage image format {fmt} usage {sorted(u)} is outside the "
+            "bounded STORAGE|TRANSFER_SRC|TRANSFER_DST subset with STORAGE "
+            "required")
 
-    def __init__(self, width: int, height: int, words=None):
+
+def signed32(word: int) -> int:
+    word &= MASK32
+    return word - (1 << 32) if word & 0x80000000 else word
+
+
+def f16_to_f32_bits(h: int) -> int:
+    """Independent IEEE binary16 -> binary32 bit conversion."""
+    h &= MASK16
+    sign = (h & 0x8000) << 16
+    exp = (h >> 10) & 0x1F
+    mant = h & 0x3FF
+    if exp == 0:
+        if mant == 0:
+            return sign
+        e = -14
+        while not (mant & 0x400):
+            mant <<= 1
+            e -= 1
+        mant &= 0x3FF
+        return sign | ((e + 127) << 23) | (mant << 13)
+    if exp == 31:
+        return sign | 0x7F800000 | (mant << 13)
+    return sign | ((exp - 15 + 127) << 23) | (mant << 13)
+
+
+def f32_to_f16_bits(x: int) -> int:
+    """Independent binary32 -> binary16 conversion (RNE, canonical NaN)."""
+    x &= MASK32
+    sign = (x >> 16) & 0x8000
+    exp = (x >> 23) & 0xFF
+    mant = x & 0x7FFFFF
+    if exp == 0xFF:
+        return sign | 0x7C00 | (0x200 if mant else 0)
+    e = int(exp) - 112
+    if e >= 31:
+        return sign | 0x7C00
+    if e <= 0:
+        if e < -10:
+            return sign
+        mant |= 0x800000
+        sh = 14 - e
+        half = mant >> sh
+        rem = mant & ((1 << sh) - 1)
+        halfway = 1 << (sh - 1)
+        if rem > halfway or (rem == halfway and (half & 1)):
+            half += 1
+        return sign | half
+    half = (e << 10) | (mant >> 13)
+    rem = mant & 0x1FFF
+    if rem > 0x1000 or (rem == 0x1000 and (half & 1)):
+        half += 1
+    return sign | half
+
+
+def f32_bits_to_float(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", bits & MASK32))[0]
+
+
+def float_to_f32_bits(value: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(value)))[0]
+
+
+class R32Image:
+    """Independent R32_UINT / R32_SINT storage image model."""
+
+    def __init__(self, width: int, height: int, words=None,
+                 signed: bool = False):
         if width <= 0 or height <= 0:
             raise ValueError("image dimensions must be positive")
         self.width = width
         self.height = height
         self.row_pitch = width * 4
+        self.signed = bool(signed)
         if words is None:
             self.words = [0] * (width * height)
         else:
@@ -81,12 +168,14 @@ class R32Image:
             raw = 0
         else:
             raw = self.words[y * self.width + x]
+        if self.signed:
+            return (signed32(raw), 0, 0, 1)
         return (raw, 0, 0, 1)
 
     def store(self, x: int, y: int, texel) -> None:
         if isinstance(texel, (tuple, list)):
             if len(texel) != 4:
-                raise ValueError("R32_UINT store texel must have 4 components")
+                raise ValueError("R32 store texel must have 4 components")
             value = texel[0]
         else:
             value = texel
@@ -95,6 +184,10 @@ class R32Image:
 
     def atomic(self, x: int, y: int, op: str, value: int,
                compare: int = 0) -> int:
+        if self.signed:
+            raise ValueError(
+                "storage image atomics require R32_UINT; signed R32_SINT "
+                "image atomics are not supported")
         validate_atomic_op(op)
         if not self.in_range(x, y):
             return 0
@@ -123,6 +216,59 @@ class R32Image:
 
     def bytes(self) -> bytes:
         return b"".join(w.to_bytes(4, "little") for w in self.words)
+
+
+class RGBA16FImage:
+    """Independent packed binary16 RGBA storage image model."""
+
+    def __init__(self, width: int, height: int, halfs=None):
+        if width <= 0 or height <= 0:
+            raise ValueError("image dimensions must be positive")
+        self.width = width
+        self.height = height
+        self.row_pitch = width * 8
+        if halfs is None:
+            self.halfs = [0] * (width * height * 4)
+        else:
+            self.halfs = [int(h) & MASK16 for h in halfs]
+            if len(self.halfs) != width * height * 4:
+                raise ValueError("initial half component count mismatch")
+
+    def in_range(self, x: int, y: int) -> bool:
+        return 0 <= x < self.width and 0 <= y < self.height
+
+    def _base(self, x: int, y: int) -> int:
+        return (y * self.width + x) * 4
+
+    def texel_halfs(self, x: int, y: int) -> tuple[int, int, int, int]:
+        base = self._base(x, y)
+        return tuple(self.halfs[base + c] for c in range(4))
+
+    def load_bits(self, x: int, y: int) -> tuple[int, int, int, int]:
+        if not self.in_range(x, y):
+            return (0, 0, 0, 0)
+        base = self._base(x, y)
+        return tuple(f16_to_f32_bits(self.halfs[base + c])
+                     for c in range(4))
+
+    def store_bits(self, x: int, y: int, bits) -> None:
+        if len(bits) != 4:
+            raise ValueError("RGBA16F store requires 4 floats")
+        if self.in_range(x, y):
+            base = self._base(x, y)
+            for c in range(4):
+                self.halfs[base + c] = f32_to_f16_bits(int(bits[c]))
+
+    def load(self, x: int, y: int) -> tuple[float, float, float, float]:
+        return tuple(f32_bits_to_float(b) for b in self.load_bits(x, y))
+
+    def store(self, x: int, y: int, floats) -> None:
+        if len(floats) != 4:
+            raise ValueError("RGBA16F store requires 4 floats")
+        self.store_bits(x, y, [float_to_f32_bits(v) for v in floats])
+
+    def bytes(self) -> bytes:
+        return b"".join(h.to_bytes(2, "little") for h in self.halfs)
 
 
 class TestR32StorageImageModel(unittest.TestCase):
@@ -189,7 +335,7 @@ class TestR32StorageImageModel(unittest.TestCase):
         self.assertEqual(img.words[1], 0xCAFEBABE)
 
     def test_shader_sequence_reference(self) -> None:
-        """Recompute the 32-lane shader sequence from tests/shaders."""
+        """Recompute the 32-lane R32_UINT shader sequence from tests/shaders."""
         lanes = 32
         src_words = [(0x10203040 + i * 0x01030507) & MASK32
                      for i in range(40)]
@@ -250,22 +396,215 @@ class TestR32StorageImageModel(unittest.TestCase):
                             ((0xCCCC0000 + 32 + j) & MASK32)
                             for j in range(8)))
 
+
+class TestR32SintStorageImageModel(unittest.TestCase):
+    def test_signed_components_layout_and_oob(self) -> None:
+        words = [0x80000000, 0xFFFFFFFF, 0x7FFFFFFF, 0x00000001] * 2
+        img = R32Image(4, 2, words, signed=True)
+        self.assertEqual(img.row_pitch, 16)
+        self.assertEqual(img.load(0, 0), (-2147483648, 0, 0, 1))
+        self.assertEqual(img.load(1, 0), (-1, 0, 0, 1))
+        self.assertEqual(img.load(2, 0), (2147483647, 0, 0, 1))
+        self.assertEqual(img.load(3, 0), (1, 0, 0, 1))
+        img.store(2, 1, (-123456789, 7, -9, 11))
+        self.assertEqual(img.words[1 * 4 + 2], int(-123456789) & MASK32)
+        self.assertEqual(img.load(2, 1), (-123456789, 0, 0, 1))
+        raw = img.bytes()
+        off = img.row_pitch + 2 * 4
+        self.assertEqual(raw[off:off + 4],
+                         (int(-123456789) & MASK32).to_bytes(4, "little"))
+        # Out-of-range load and store guards.
+        before = list(img.words)
+        self.assertEqual(img.load(100, 100), (0, 0, 0, 1))
+        self.assertEqual(img.load(-1, 0), (0, 0, 0, 1))
+        img.store(100, 100, (1, 2, 3, 4))
+        self.assertEqual(img.words, before)
+        with self.assertRaises(ValueError):
+            img.atomic(0, 0, "ADD", 1)
+        with self.assertRaises(ValueError):
+            validate_texel_pointer("R32_SINT", 0)
+
+    def test_shader_sequence_reference(self) -> None:
+        lanes = 32
+        width, height = 8, 4
+        src_words = []
+        for i in range(width * height):
+            if i & 1:
+                src_words.append((0xFF000000 + i * 0x01020304) & MASK32)
+            else:
+                src_words.append((0x80000000 + i * 0x0F0F0F0F) & MASK32)
+        src = R32Image(width, height, src_words, signed=True)
+        dst = R32Image(width, height, [(0xCCCC0000 + i) & MASK32
+                                       for i in range(width * height)],
+                       signed=True)
+        out_words = [0] * 320
+        for i in range(lanes):
+            x, y = i & 7, i >> 3
+            v = src.load(x, y)
+            out_words[i * 4 + 0] = v[0] & MASK32
+            out_words[i * 4 + 1] = v[1] & MASK32
+            out_words[i * 4 + 2] = v[2] & MASK32
+            out_words[i * 4 + 3] = v[3] & MASK32
+            ov = src.load(100, 100)
+            for c in range(4):
+                out_words[128 + i * 4 + c] = ov[c] & MASK32
+            out_words[256 + i * 2 + 0] = width
+            out_words[256 + i * 2 + 1] = height
+            dst.store(x, y, (signed32(src_words[i] + i), 7, -9, 11))
+        # OOB store is dropped; imageStore keeps only the red component.
+        dst.store(100, 100, (1234567, 0, 0, 0))
+        for i in range(lanes):
+            self.assertEqual(out_words[i * 4 + 1: i * 4 + 4], [0, 0, 1])
+            self.assertEqual(out_words[128 + i * 4: 128 + i * 4 + 4],
+                             [0, 0, 0, 1])
+            self.assertEqual(out_words[256 + i * 2: 256 + i * 2 + 2],
+                             [8, 4])
+            self.assertEqual(dst.words[i], (src_words[i] + i) & MASK32)
+
+
+class TestRGBA16FStorageImageModel(unittest.TestCase):
+    def test_half_to_float_exact_all_patterns(self) -> None:
+        for h in range(0x10000):
+            got = f16_to_f32_bits(h)
+            f = struct.unpack("<e", struct.pack("<H", h))[0]
+            want = struct.unpack("<I", struct.pack("<f", f))[0]
+            self.assertEqual(got, want, f"half {h:#06x}")
+
+    def test_float_to_half_rne_edges_and_random(self) -> None:
+        directed = [
+            0x00000000, 0x80000000, 0x00000001, 0x007FFFFF,
+            0x00800000, 0x33000000, 0x33000001, 0x33800000,
+            0x387FC000, 0x387FE000, 0x38800000, 0x3F800000,
+            0xBF800000, 0x3F801000, 0x3F803000, 0x477FE000,
+            0x477FF000, 0x47800000, 0x7F7FFFFF, 0xFF800000,
+            0x7FC00000, 0x7F800001, 0xFFC12345, 0x00000002,
+            0x00400000, 0x3EAAAAAB, 0x3EAAAAAA, 0x40490FDB,
+            0x7F000000, 0xFF000000,
+        ]
+        rng = random.Random(0x16F5C)
+        for _ in range(5000):
+            directed.append(rng.getrandbits(32))
+        for bits in directed:
+            got = f32_to_f16_bits(bits)
+            exp = (bits >> 23) & 0xFF
+            mant = bits & 0x7FFFFF
+            if exp == 0xFF and mant:
+                want = ((bits >> 16) & 0x8000) | 0x7E00
+            else:
+                f = struct.unpack("<f", struct.pack("<I", bits))[0]
+                try:
+                    want = struct.unpack("<H", struct.pack("<e", f))[0]
+                except OverflowError:
+                    want = ((bits >> 16) & 0x8000) | 0x7C00
+            self.assertEqual(got, want, f"f32 {bits:#010x}")
+
+    def test_layout_load_store_and_oob(self) -> None:
+        halfs = []
+        for t in range(4):
+            for c in range(4):
+                halfs.append((t * 0x1111 + c * 0x101) & MASK16)
+        img = RGBA16FImage(2, 2, halfs)
+        self.assertEqual(img.row_pitch, 16)
+        self.assertEqual(img.load_bits(1, 1),
+                         tuple(f16_to_f32_bits(halfs[12 + c])
+                               for c in range(4)))
+        # Store rounds to binary16 and keeps little-endian component order.
+        img.store_bits(0, 0, (0x3F801000, 0x3F803000, 0x7FC12345,
+                              0x7F800000))
+        self.assertEqual(img.texel_halfs(0, 0),
+                         (0x3C00, 0x3C02, 0x7E00, 0x7C00))
+        img.store(1, 0, (1.0, -2.0, 0.0, -0.0))
+        self.assertEqual(img.texel_halfs(1, 0),
+                         (0x3C00, 0xC000, 0x0000, 0x8000))
+        raw = img.bytes()
+        off = 0 * img.row_pitch + 1 * 8 + 2 * 2
+        self.assertEqual(raw[off:off + 2], (0x0000).to_bytes(2, "little"))
+        # Out-of-range loads return +0.0 bits; stores are discarded.
+        before = list(img.halfs)
+        self.assertEqual(img.load_bits(100, 100), (0, 0, 0, 0))
+        self.assertEqual(img.load_bits(-1, 0), (0, 0, 0, 0))
+        img.store_bits(100, 100, (0x3F800000,) * 4)
+        self.assertEqual(img.halfs, before)
+
+    def test_shader_sequence_reference(self) -> None:
+        k_half_patterns = [
+            0x0000, 0x8000, 0x0001, 0x03FF, 0x0400, 0x3C00, 0xBC00,
+            0x3C01, 0x7BFF, 0xFBFF, 0x7C00, 0xFC00, 0x7E00, 0xFE00,
+            0x3555, 0x3E00, 0x0401,
+        ]
+        k_f32_patterns = [
+            0x00000000, 0x80000000, 0x00000001, 0x007FFFFF,
+            0x00800000, 0x33000000, 0x33000001, 0x33800000,
+            0x387FC000, 0x387FE000, 0x38800000, 0x3F800000,
+            0xBF800000, 0x3F801000, 0x3F803000, 0x477FE000,
+            0x477FF000, 0x47800000, 0x7F7FFFFF, 0xFF800000,
+            0x7FC00000, 0x7F800001, 0xFFC12345, 0x00000002,
+            0x00400000, 0x3EAAAAAB, 0x3EAAAAAA, 0x40490FDB,
+            0x7F000000, 0xFF000000,
+        ]
+        width, height, lanes = 8, 4, 32
+        src_halfs = [
+            k_half_patterns[(k * 7 + 3) % len(k_half_patterns)]
+            for k in range(width * height * 4)
+        ]
+        in_bits = [
+            k_f32_patterns[(k * 11 + 5) % len(k_f32_patterns)]
+            for k in range(width * height * 4)
+        ]
+        src = RGBA16FImage(width, height, src_halfs)
+        dst = RGBA16FImage(width, height, [0xAAAA] * (width * height * 4))
+        out_words = [0] * 320
+        for i in range(lanes):
+            x, y = i & 7, i >> 3
+            loaded = src.load_bits(x, y)
+            for c in range(4):
+                out_words[i * 4 + c] = loaded[c]
+                out_words[128 + i * 4 + c] = src.load_bits(100, 100)[c]
+            out_words[256 + i * 2 + 0] = width
+            out_words[256 + i * 2 + 1] = height
+            dst.store_bits(x, y, in_bits[i * 4:i * 4 + 4])
+        dst.store(100, 100, (1.0, 2.0, 3.0, 4.0))
+        for k in range(width * height * 4):
+            self.assertEqual(out_words[k],
+                             f16_to_f32_bits(src_halfs[k]))
+            self.assertEqual(out_words[128 + k], 0)
+            self.assertEqual(dst.halfs[k], f32_to_f16_bits(in_bits[k]))
+        for i in range(lanes):
+            self.assertEqual(out_words[256 + i * 2: 256 + i * 2 + 2],
+                             [8, 4])
+
+
+class TestStorageImagePolicy(unittest.TestCase):
     def test_loud_unsupported_matrix(self) -> None:
         for fmt in UNSUPPORTED_FORMATS:
             with self.subTest(format=fmt):
                 with self.assertRaises(ValueError):
                     validate_storage_format(fmt)
+                with self.assertRaises(ValueError):
+                    validate_image_usage(fmt, {"STORAGE"})
         for op in UNSUPPORTED_ATOMIC_OPS:
             with self.subTest(op=op):
                 with self.assertRaises(ValueError):
                     validate_atomic_op(op)
         with self.assertRaises(ValueError):
             validate_texel_pointer("R32_UINT", sample=1)
-        with self.assertRaises(ValueError):
-            validate_texel_pointer("RGBA8_UNORM", sample=0)
+        for fmt in ("RGBA8_UNORM", "R32_SINT", "RGBA16F"):
+            with self.subTest(texel_pointer_format=fmt):
+                with self.assertRaises(ValueError):
+                    validate_texel_pointer(fmt, sample=0)
         validate_texel_pointer("R32_UINT", sample=0)
         for fmt in SUPPORTED_FORMATS:
             validate_storage_format(fmt)
+            validate_image_usage(fmt, {"STORAGE"})
+            validate_image_usage(fmt, {"STORAGE", "TRANSFER_SRC",
+                                       "TRANSFER_DST"})
+            for bad_usage in ([],
+                              {"TRANSFER_SRC", "TRANSFER_DST"},
+                              {"STORAGE", "SAMPLED"},
+                              {"STORAGE", "COLOR_ATTACHMENT"}):
+                with self.subTest(format=fmt, usage=bad_usage):
+                    with self.assertRaises(ValueError):
+                        validate_image_usage(fmt, bad_usage)
         for op in SUPPORTED_ATOMIC_OPS:
             validate_atomic_op(op)
 
