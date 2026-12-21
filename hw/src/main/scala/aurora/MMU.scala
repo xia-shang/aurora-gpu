@@ -139,11 +139,16 @@ class MmuFault extends Bundle {
   val exec = Bool()
 }
 
-class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
+class MMU(c: AuroraConfig, nestedCapable: Boolean = false,
+          perRequestCtx: Boolean = false) extends Module {
   import MMU._
 
   require(c.addrBits == PA_BITS, s"MMU requires addrBits=$PA_BITS (got ${c.addrBits})")
   require(c.dataBits == 512, s"MMU expects 64-byte memory lines (dataBits=512, got ${c.dataBits})")
+  /** Per-request descriptor-provided context port/tags are elaborated only for
+    * the CU-local MMU in an opt-in `textureMmu` build; CP/graphics/IOMMU MMUs
+    * keep their exact original port list and tags. */
+  val texCtx = c.textureMmu && perRequestCtx
 
   val io = IO(new Bundle {
     val req = Flipped(Decoupled(new MmuReq))
@@ -161,6 +166,10 @@ class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
     val sum = Input(Bool())
     /** sstatus.MXR: a load may read an execute-only page. */
     val mxr = Input(Bool())
+    /** Opt-in per-request translation context (G6.6q.4b). Present only in a
+      * `textureMmu` build so the shared per-CU MMU can serve descriptor-
+      * provided root/ASID/VMID requests alongside the CU data/fetch stream. */
+    val ctx = if (texCtx) Some(Input(new MmuPortCtx)) else None
     /** Free-running translation evidence (A1a CP-VM attachment).
       *
       * `statTlbHits`/`statTlbMisses` count translated requests that resolved
@@ -196,6 +205,31 @@ class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
   val reqNestedReg =
     if (nestedCapable) Some(RegInit(false.B)) else None
   val reqNested: Bool = reqNestedReg.getOrElse(false.B)
+  val satpIn: UInt = if (texCtx) io.ctx.get.satp else io.satp
+  val enableIn: Bool = if (texCtx) io.ctx.get.enable else io.enable
+  val sumIn: Bool = if (texCtx) io.ctx.get.sum else io.sum
+  val mxrIn: Bool = if (texCtx) io.ctx.get.mxr else io.mxr
+  val curVmid: UInt = if (texCtx) io.ctx.get.vmid else 0.U(8.W)
+  val curRoot: UInt = satpIn(27, 0)
+  val reqVmidReg =
+    if (texCtx) Some(RegInit(0.U(8.W))) else None
+  val reqRootReg =
+    if (texCtx) Some(RegInit(0.U(28.W))) else None
+  // The per-request context can change while a walk is in progress (the
+  // arbiter serves other ports); latch SUM/MXR with the request so the leaf
+  // permission checks use the accepted request's context.
+  val reqSumReg =
+    if (texCtx) Some(RegInit(false.B)) else None
+  val reqMxrReg =
+    if (texCtx) Some(RegInit(false.B)) else None
+  val tlbVmid =
+    if (texCtx) Some(Reg(Vec(TLB_ENTRIES, UInt(8.W)))) else None
+  val tlbRoot =
+    if (texCtx) Some(Reg(Vec(TLB_ENTRIES, UInt(28.W)))) else None
+  val pwcVmid =
+    if (texCtx) Some(Reg(Vec(PWC_ENTRIES, UInt(8.W)))) else None
+  val pwcRoot =
+    if (texCtx) Some(Reg(Vec(PWC_ENTRIES, UInt(28.W)))) else None
 
   // ---------------------------------------------------------------- TLB state
   val tlbValid = RegInit(VecInit(Seq.fill(TLB_ENTRIES)(false.B)))
@@ -253,7 +287,7 @@ class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
   io.statFaults := faultCnt
 
   // ------------------------------------------------------------ TLB lookup
-  val satpAsid = io.satp(59, 44)
+  val satpAsid = satpIn(59, 44)
 
   def vpnMask(size: UInt): UInt =
     Mux(size === SIZE_4K.U, "h7ffffff".U,
@@ -262,7 +296,12 @@ class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
   val reqVpn = io.req.bits.vaddr(38, 12)
   val tlbMatch = VecInit((0 until TLB_ENTRIES).map { i =>
     val m = vpnMask(tlbSize(i))
-    tlbValid(i) && (tlbGlobal(i) || tlbAsid(i) === satpAsid) &&
+    val asidMatch: Bool =
+      if (texCtx)
+        tlbAsid(i) === satpAsid && tlbVmid.get(i) === curVmid &&
+          tlbRoot.get(i) === curRoot
+      else tlbAsid(i) === satpAsid
+    tlbValid(i) && (tlbGlobal(i) || asidMatch) &&
       ((tlbVpn(i) & m) === (reqVpn & m))
   }).asUInt
   val tlbHit = tlbMatch.orR
@@ -281,7 +320,13 @@ class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
   val walkLineAddr = Cat(walkPteAddr(39, 6), 0.U(6.W))
 
   val pwcMatch = VecInit((0 until PWC_ENTRIES).map { i =>
-    pwcValid(i) && (pwcGlobal(i) || pwcAsid(i) === reqAsid) &&
+    val asidMatch: Bool =
+      if (texCtx)
+        pwcAsid(i) === reqAsid &&
+          pwcVmid.get(i) === reqVmidReg.get &&
+          pwcRoot.get(i) === reqRootReg.get
+      else pwcAsid(i) === reqAsid
+    pwcValid(i) && (pwcGlobal(i) || asidMatch) &&
       pwcAddr(i) === walkPteAddr
   }).asUInt
   val pwcHit = pwcMatch.orR
@@ -340,6 +385,10 @@ class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
       pwcAddr(pwcFillIdx) := pteAddrReg
       pwcPte(pwcFillIdx) := pteSel
       pwcAsid(pwcFillIdx) := reqAsid
+      if (texCtx) {
+        pwcVmid.get(pwcFillIdx) := reqVmidReg.get
+        pwcRoot.get(pwcFillIdx) := reqRootReg.get
+      }
       // A global PTE may be shared between address spaces; tag it so and the
       // cache ignores the ASID on lookup. Non-global entries stay ASID-tagged.
       pwcGlobal(pwcFillIdx) := pteSel(5)
@@ -358,29 +407,35 @@ class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
     Mux(user, !pU, pU && (exec || !sum))
 
   // -------------------------------------------------------------- request path
-  val mode = io.satp(63, 60)
-  val sv39 = io.enable && (mode === 8.U)
-  val badSatp = io.enable && (mode =/= 0.U) && (mode =/= 8.U)
-  val satpPpnBad = io.satp(43, 28).orR
+  val mode = satpIn(63, 60)
+  val sv39 = enableIn && (mode === 8.U)
+  val badSatp = enableIn && (mode =/= 0.U) && (mode =/= 8.U)
+  val satpPpnBad = satpIn(43, 28).orR
   val canonical = (io.req.bits.vaddr(63, 39) === 0.U) ||
     (io.req.bits.vaddr(63, 39) === ((BigInt(1) << 25) - 1).U)
 
   val hitPaddr = leafPaddr(tlbPpn(tlbHitIdx), io.req.bits.vaddr, tlbSize(tlbHitIdx))
-  val hitLoadOk = tlbR(tlbHitIdx) || (io.mxr && tlbX(tlbHitIdx))
+  val hitLoadOk = tlbR(tlbHitIdx) || (mxrIn && tlbX(tlbHitIdx))
   val hitPermOk =
     (!io.req.bits.exec || tlbX(tlbHitIdx)) &&
       (!io.req.bits.write || tlbW(tlbHitIdx)) &&
       (io.req.bits.exec || io.req.bits.write || hitLoadOk)
   val hitPrivFault =
-    privilegeFault(io.req.bits.user, tlbU(tlbHitIdx), io.req.bits.exec, io.sum)
+    privilegeFault(io.req.bits.user, tlbU(tlbHitIdx), io.req.bits.exec, sumIn)
   val hitAdOk = tlbA(tlbHitIdx) && (!io.req.bits.write || tlbD(tlbHitIdx))
 
   when(state === sIdle && io.req.fire) {
     reqReg := io.req.bits
     reqAsid := satpAsid
     reqEpoch := flushEpoch
+    if (texCtx) {
+      reqVmidReg.get := io.ctx.get.vmid
+      reqRootReg.get := satpIn(27, 0)
+      reqSumReg.get := io.ctx.get.sum
+      reqMxrReg.get := io.ctx.get.mxr
+    }
     if (nestedCapable) { reqNestedReg.get := io.nestedMode.get }
-    when(!io.enable) {
+    when(!enableIn) {
       // Bring-up bypass: PA = VA[39:0].
       respondPaddr(io.req.bits.vaddr(39, 0))
     }.elsewhen(badSatp || (sv39 && satpPpnBad)) {
@@ -406,7 +461,7 @@ class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
       walkCnt := walkCnt + 1.U
       vpn := reqVpn
       level := 2.U
-      tableBase := Cat(io.satp(27, 0), 0.U(12.W))
+      tableBase := Cat(satpIn(27, 0), 0.U(12.W))
       gWalkGlobal := false.B
       state := sWalk
     }
@@ -481,8 +536,10 @@ class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
     val ppnOutOfRange = pte(53, 38).orR
     val misaligned = Mux(level === 1.U, pte(18, 10).orR,
       Mux(level === 2.U, pte(27, 10).orR, false.B))
-    val privFault = privilegeFault(reqReg.user, pU, reqReg.exec, io.sum)
-    val loadOk = pR || (io.mxr && pX)
+    val reqSum: Bool = if (texCtx) reqSumReg.get else io.sum
+    val reqMxr: Bool = if (texCtx) reqMxrReg.get else io.mxr
+    val privFault = privilegeFault(reqReg.user, pU, reqReg.exec, reqSum)
+    val loadOk = pR || (reqMxr && pX)
     val permFault =
       (reqReg.exec && !pX) ||
         (reqReg.write && !pW) ||
@@ -512,6 +569,10 @@ class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
           tlbPpn(tlbFillIdx) := ppn
           tlbSize(tlbFillIdx) := level
           tlbAsid(tlbFillIdx) := reqAsid
+          if (texCtx) {
+            tlbVmid.get(tlbFillIdx) := reqVmidReg.get
+            tlbRoot.get(tlbFillIdx) := reqRootReg.get
+          }
           tlbGlobal(tlbFillIdx) := entryGlobal
           tlbU(tlbFillIdx) := pU
           tlbR(tlbFillIdx) := pR
@@ -569,4 +630,11 @@ class MMU(c: AuroraConfig, nestedCapable: Boolean = false) extends Module {
     }
     flushEpoch := flushEpoch + 1.U
   }
+}
+
+/** CU-local MMU module name (avoids defining a second `MMU` module alongside
+  * the MCU device-IOMMU's `MMU` in the block-elaboration flow). */
+class CuMmu(c: AuroraConfig, perRequestCtx: Boolean = false)
+    extends MMU(c, perRequestCtx = perRequestCtx) {
+  override def desiredName = "CuMmu"
 }

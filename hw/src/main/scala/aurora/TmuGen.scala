@@ -9,6 +9,17 @@ import circt.stage.ChiselStage
   * tests can drive more than one outstanding lookup, which the single-
   * outstanding sampler cannot produce.
   */
+/** Elaborate the opt-in G6.6q.4b texture unit with descriptor-provided
+  * address-translation ports for the standalone `tests/texmmu` bench. */
+object TexMmuGen extends App {
+  val out = args.headOption.getOrElse("build/rtl-texmmu-unit")
+  val c = SimConfig().copy(useMmu = true, textureMmu = true, sharedMmu = false,
+    sharedL1t = false, sharedL0t = false, tmuSlices = 1)
+  println(s"[aurora] elaborating TextureUnit(textureMmu) -> $out")
+  ChiselStage.emitSystemVerilogFile(new TextureUnit(c),
+    Array("--target-dir", out))
+}
+
 object TmuGen extends App {
   val out = args.headOption.getOrElse("build/rtl-tmu")
   val c = SimConfig()

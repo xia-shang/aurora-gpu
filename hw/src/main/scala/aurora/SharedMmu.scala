@@ -182,6 +182,11 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val tlbFillEngine = Reg(Vec(TLB_ENTRIES, UInt(2.W)))
   val tlbFillCtx = Reg(Vec(TLB_ENTRIES, UInt(8.W)))
   val tlbRr = RegInit(0.U(log2Ceil(TLB_ENTRIES).W))
+  // G6.6q.4b opt-in descriptor-root tag: a non-global entry matches only when
+  // the request root PPN matches too, so descriptors can carry different page
+  // tables under the same ASID/VMID without aliasing. Default builds omit it.
+  val tlbRoot =
+    if (c.textureMmu) Some(Reg(Vec(TLB_ENTRIES, UInt(28.W)))) else None
 
   // ------------------------------------------------------- page-walk cache
   val pwcValid = RegInit(VecInit(Seq.fill(PWC_ENTRIES)(false.B)))
@@ -191,6 +196,8 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val pwcVmid = Reg(Vec(PWC_ENTRIES, UInt(8.W)))
   val pwcGlobal = Reg(Vec(PWC_ENTRIES, Bool()))
   val pwcRr = RegInit(0.U(log2Ceil(PWC_ENTRIES).W))
+  val pwcRoot =
+    if (c.textureMmu) Some(Reg(Vec(PWC_ENTRIES, UInt(28.W)))) else None
 
   // ------------------------------------------------------------ walker state
   val sIdle :: sWalk :: sMemWait :: sCheck :: sResp :: Nil = Enum(5)
@@ -296,8 +303,12 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val reqVpn = reqNow.vaddr(38, 12)
   val tlbMatch = VecInit((0 until TLB_ENTRIES).map { i =>
     val m = vpnMask(tlbSize(i))
-    tlbValid(i) &&
-      (tlbGlobal(i) || (tlbAsid(i) === satpAsid && tlbVmid(i) === reqVmid)) &&
+    val tagMatch: Bool =
+      if (c.textureMmu)
+        tlbAsid(i) === satpAsid && tlbVmid(i) === reqVmid &&
+          tlbRoot.get(i) === reqNow.satp(27, 0)
+      else tlbAsid(i) === satpAsid && tlbVmid(i) === reqVmid
+    tlbValid(i) && (tlbGlobal(i) || tagMatch) &&
       ((tlbVpn(i) & m) === (reqVpn & m))
   }).asUInt
   val tlbHit = tlbMatch.orR
@@ -314,9 +325,12 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val walkPteAddr = Cat(tableBase(39, 12), walkVpn, 0.U(3.W))
   val walkLineAddr = Cat(walkPteAddr(39, 6), 0.U(6.W))
   val pwcMatch = VecInit((0 until PWC_ENTRIES).map { i =>
-    pwcValid(i) &&
-      (pwcGlobal(i) ||
-        (pwcAsid(i) === reqAsid && pwcVmid(i) === reqReg.vmid)) &&
+    val tagMatch: Bool =
+      if (c.textureMmu)
+        pwcAsid(i) === reqAsid && pwcVmid(i) === reqReg.vmid &&
+          pwcRoot.get(i) === reqReg.satp(27, 0)
+      else pwcAsid(i) === reqAsid && pwcVmid(i) === reqReg.vmid
+    pwcValid(i) && (pwcGlobal(i) || tagMatch) &&
       pwcAddr(i) === walkPteAddr
   }).asUInt
   val pwcHit = pwcMatch.orR
@@ -505,6 +519,9 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
       pwcPte(pwcFillIdx) := pteSel
       pwcAsid(pwcFillIdx) := reqAsid
       pwcVmid(pwcFillIdx) := reqReg.vmid
+      if (c.textureMmu) {
+        pwcRoot.get(pwcFillIdx) := reqReg.satp(27, 0)
+      }
       pwcGlobal(pwcFillIdx) := pteSel(5)
       pwcRr := Mux(pwcFillIdx === (PWC_ENTRIES - 1).U, 0.U, pwcFillIdx + 1.U)
     }
@@ -558,6 +575,9 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
           tlbSize(tlbFillIdx) := level
           tlbAsid(tlbFillIdx) := reqAsid
           tlbVmid(tlbFillIdx) := reqReg.vmid
+          if (c.textureMmu) {
+            tlbRoot.get(tlbFillIdx) := reqReg.satp(27, 0)
+          }
           tlbGlobal(tlbFillIdx) := entryGlobal
           tlbU(tlbFillIdx) := pU
           tlbR(tlbFillIdx) := pR

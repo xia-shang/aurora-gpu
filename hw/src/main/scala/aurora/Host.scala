@@ -1804,6 +1804,44 @@ object HostRegs {
   val A2H_MV_END = 0x2720
   val A2H_MV_CAP_VALUE = 0x070A0801L
 
+  // G6.6q.4b opt-in MMU-translated texture-address evidence and control window
+  // (0x268c..0x26bf, the assigned disjoint free reservation after ROP_WIDE3
+  // 0x2660..0x2688 and before A2h.2 at 0x26c0). Default builds read zero and
+  // ignore writes; the opt-in `AURORA_TEX_MMU=1` build elaborates descriptor-
+  // provided Sv39 texture line translation through the CU/shared-MMU
+  // TLB/PWC and resets CTL.enable=1. `TEX_MMU_CTL` bit0 enables translation
+  // descriptors (disabling rejects descriptor mode 1 loudly); bit1 (W1P)
+  // clears the sticky last-fault valid bit. Descriptor-format rejections and
+  // translation page faults both keep the existing texture response code
+  // (1 = descriptor/format, 3 = page fault); this window exposes the detailed
+  // walker code, guest VA, ASID/VMID and lane.
+  val TEX_MMU_BASE = 0x268c
+  val TEX_MMU_CAP = 0x268c            // RO [0] built, [1] Sv39, [2] desc
+                                      //    root/ASID/VMID, [3] uncompressed
+                                      //    only, [4] TEX/TLD/TXL, [11:8] ASID
+                                      //    bits 9, [15:12] version 1,
+                                      //    [23:16] max VA bits 39,
+                                      //    [31:24] root PPN bits 28
+  val TEX_MMU_CTL = 0x2690            // RW bit0 enable (reset 1), bit1 W1P
+                                      //    clear last-fault valid; reserved
+                                      //    write bits must be zero
+  val TEX_MMU_REQUESTS = 0x2694       // RO translated texture line requests
+  val TEX_MMU_MAPPED = 0x2698         // RO successful texture translations
+  val TEX_MMU_TLB_HITS = 0x269c       // RO TLB hits attributed to texture
+  val TEX_MMU_WALKS = 0x26a0          // RO TLB misses entering the walker
+  val TEX_MMU_FAULTS = 0x26a4         // RO translation page faults
+  val TEX_MMU_REJECTS = 0x26a8        // RO descriptor/format rejections
+  val TEX_MMU_FLUSHES = 0x26ac        // RO MMU flush pulses applied to texture
+  val TEX_MMU_LAST_FAULT_INFO = 0x26b0 // RO [7:0] detailed code, bit8 valid,
+                                      //    [10:9] kind (0 translation, 1
+                                      //    descriptor/format), [16:11] lane
+  val TEX_MMU_LAST_FAULT_ADDR_LO = 0x26b4 // RO faulting VA/descriptor base low
+  val TEX_MMU_LAST_FAULT_ADDR_HI = 0x26b8 // RO faulting VA/descriptor base high
+  val TEX_MMU_LAST_FAULT_TAGS = 0x26bc // RO [8:0] ASID, [16:9] VMID,
+                                      //    [24:17] CU index
+  val TEX_MMU_END = 0x26c0
+  val TEX_MMU_CAP_VALUE = 0x1C27191FL
+
   // A5d.2 opt-in physical graphics/compute pipeline overlap and multi-queue
   // async evidence window (0x2360..0x23bf).  Runtime bit A5D2_CTL.bit0 parks a
   // graphics DRAW on its autonomous fixed-function raster/early-Z/ROP stages

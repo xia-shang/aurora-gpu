@@ -187,6 +187,7 @@ object SimConfig {
       useMmu = simUseMmu,
       sharedMmu = simSharedMmu || simMcuSharedMmu,
       mcuSharedMmu = simMcuSharedMmu,
+      textureMmu = simTexMmu,
       tlbInvalidation = simTlbInv,
       cohIo = simCohIo,
       ropWide = simRopWide,

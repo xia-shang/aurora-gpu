@@ -357,6 +357,9 @@ case class AuroraConfig(
   require(!sharedMmu || useMmu, "sharedMmu requires useMmu=true")
   require(!mcuSharedMmu || sharedMmu,
     "mcuSharedMmu requires sharedMmu=true")
+  require(!textureMmu || useMmu, "textureMmu requires useMmu=true")
+  require(!textureMmu || !sharedL0i,
+    "textureMmu does not support sharedL0i (separate opt-in fetch profile)")
   require(sharedL1tWays == 1 || sharedL1tWays == 2 || sharedL1tWays == 4,
     "sharedL1tWays must be 1, 2 or 4")
   require(sharedL1tMshrEntries >= 2 && sharedL1tMshrEntries <= 8,

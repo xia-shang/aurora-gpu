@@ -935,6 +935,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   shFlushVmidPulse := false.B
   val shFlushVmidVal = RegInit(0.U(8.W))
   val mmuVmid = RegInit(0.U(8.W))
+  // G6.6q.4b opt-in texture-address MMU control (window 0x268c..0x26bf).
+  val texMmuEnable = RegInit(c.textureMmu.B)
+  val texMmuFaultClear = RegInit(false.B)
+  texMmuFaultClear := false.B
+  if (c.textureMmu) {
+    for (i <- 0 until c.numCU) {
+      cus(i).io.texMmuCtl.get.enable := texMmuEnable
+      cus(i).io.texMmuCtl.get.faultClear := texMmuFaultClear
+    }
+  }
   // G4.4 bounded two-stage translation controls (window 0x1d80..0x1def).
   val tsMmuEnable = RegInit(false.B)
   val tsMmuNested = RegInit(false.B)
@@ -1070,6 +1080,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       cresp.valid := sh.io.resp(1 + i).valid
       cresp.bits := sh.io.resp(1 + i).bits
       sh.io.resp(1 + i).ready := cresp.ready
+      if (c.textureMmu) {
+        cus(i).io.sharedMmuStats.get := sh.io.stats
+      }
     }
     val gsreq = gfx.io.sharedMmuReq.get
     val gsresp = gfx.io.sharedMmuResp.get
@@ -1417,8 +1430,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val sharedL1tHostLineInv = io.coh.valid && !sharedL1tCohPrev
   val sharedL1tWriteSnoop = arb.io.out.req.valid &&
     arb.io.out.req.ready && arb.io.out.req.bits.write
+  val texMmuShootdown = if (c.textureMmu)
+    anyMmuFlush || shAppliedFlush || dtiNonSharedAll || cuFlushAsidPulse
+  else false.B
   val sharedL1tGlobalInv = tmuInvalidate || l2HostInvalidate ||
-    sharedL1tCtlInvalidate
+    sharedL1tCtlInvalidate || texMmuShootdown
   sharedTexOpt.foreach { st =>
     st.io.invalidate := sharedL1tGlobalInv
     st.io.invalidateAddr :=
@@ -4424,6 +4440,53 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
     }
   }
+  // G6.6q.4b opt-in MMU-translated texture-address evidence/control window
+  // (0x268c..0x26bf). Reads return zero unless `textureMmu` is elaborated.
+  val texMmuInGlobal = c.textureMmu.B &&
+    io.host.addr >= HostRegs.TEX_MMU_BASE.U &&
+    io.host.addr < HostRegs.TEX_MMU_END.U
+  val texMmuRdata = WireDefault(0.U(32.W))
+  if (c.textureMmu) {
+    val stVec = VecInit((0 until c.numCU).map(i => cus(i).io.texMmuStats.get))
+    def texSum(f: TexMmuStats => UInt): UInt =
+      stVec.map(f(_).pad(32)).reduce((a, b) => (a +& b)(31, 0))
+    val lastValidVec = VecInit(stVec.map(_.lastFaultValid))
+    val lastIdx: UInt =
+      if (c.numCU == 1) 0.U(4.W) else PriorityEncoder(lastValidVec.asUInt)
+    val last = if (c.numCU == 1) stVec(0) else stVec(lastIdx)
+    val lastCtlValid = lastValidVec.asUInt.orR
+    when(texMmuInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0x8c.U) { texMmuRdata := HostRegs.TEX_MMU_CAP_VALUE.U(32.W) }
+        is(0x90.U) { texMmuRdata := Cat(0.U(31.W), texMmuEnable) }
+        is(0x94.U) { texMmuRdata := texSum(_.requests) }
+        is(0x98.U) { texMmuRdata := texSum(_.mapped) }
+        is(0x9c.U) { texMmuRdata := texSum(_.tlbHits) }
+        is(0xa0.U) { texMmuRdata := texSum(_.walks) }
+        is(0xa4.U) { texMmuRdata := texSum(_.faults) }
+        is(0xa8.U) { texMmuRdata := texSum(_.rejects) }
+        is(0xac.U) { texMmuRdata := texSum(_.flushes) }
+        is(0xb0.U) { texMmuRdata := Cat(0.U(15.W), last.lastFaultLane,
+          last.lastFaultKind, lastCtlValid, last.lastFaultCode) }
+        is(0xb4.U) { texMmuRdata := last.lastFaultAddr(31, 0) }
+        is(0xb8.U) { texMmuRdata := last.lastFaultAddr(63, 32) }
+        is(0xbc.U) { texMmuRdata := Cat(0.U(7.W), lastIdx.pad(8),
+          last.lastFaultVmid, last.lastFaultAsid) }
+      }
+    }
+  }
+  // G6.6q.4b opt-in texture-address MMU control writes (CTL bit0 enable,
+  // bit1 W1P clear sticky last-fault valid).
+  when(io.host.valid && io.host.write && texMmuInGlobal) {
+    switch(io.host.addr(7, 0)) {
+      is(0x90.U) {
+        when(io.host.wdata(31, 2) === 0.U) {
+          texMmuEnable := io.host.wdata(0)
+          when(io.host.wdata(1)) { texMmuFaultClear := true.B }
+        }
+      }
+    }
+  }
   // Kept in helper method so the giant host CSR toplevel mux does not
   // exceed the JVM 64 KiB constructor bytecode limit.
   private def hostRdataMux(): UInt = {
@@ -4453,8 +4516,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   val cohIoRdata = cohIoOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
-  io.host.rdata := Mux(cohIoWindowSel, cohIoRdata,
-    Mux(dtiWindowSel, dtiRdata, hostRdataMux()))
+  io.host.rdata := Mux(texMmuInGlobal, texMmuRdata,
+    Mux(cohIoWindowSel, cohIoRdata,
+      Mux(dtiWindowSel, dtiRdata, hostRdataMux())))
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
   // diagnostics; the ring path uses the CP status ports below.
