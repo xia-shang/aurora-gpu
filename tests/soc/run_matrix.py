@@ -6,8 +6,10 @@ Every row drives the full-system Verilator ``AuroraSoC`` model with a real
 RV32I bare-metal firmware image.  The runner is a host-side orchestrator only:
 it runs the simulator, parses the firmware/testbench evidence, checks exact
 word/count/fault fields, and records the exact cycle count for each row.  It
-does not substitute a host/model backend, claim CTS/FPGA, or claim the full
-SoC fault-injection/soak/board matrix.
+does not substitute a host/model backend, claim arbitrary hardware fault
+injection, or claim CTS/FPGA or the full SoC fault-injection/soak/board matrix.
+Its fault rows use explicit scripted firmware/harness writes to existing RTL
+controls and malformed descriptors/mailbox commands under bounded polls.
 
 Rows:
   legacy-vecadd       legacy MMIO launch + CPU/GPU vecadd
@@ -20,6 +22,16 @@ Rows:
   ring-preempt        multi-context CP mid-grid preemption + cursor restore
   boot-mcu            GPU MCU firmware download/boot, mailbox, CP ownership
                       handoff/handback and legacy-path fallback
+  fault-mem-l2        scripted CPU unmapped access, L2 SECDED single/double
+                      injection, scrub fault, policy rejection, coherence
+                      host-write invalidate and clean legacy rerun
+  fault-cp            scripted CP ring config/opcode/descriptor faults, CP-VM
+                      ring/descriptor translation faults, CU trap record,
+                      clear/reset recovery and clean legacy rerun
+  fault-mcu           scripted MCU boot trap, mailbox timeout/error replies,
+                      rejected boot-update header, warm reboot and legacy rerun
+  fault-dma           scripted async-DMA descriptor fault, fault isolation,
+                      repair/clear recovery, soft reset/reinit and legacy rerun
 
 Usage (after building the SoC model + firmware):
   python3 tests/soc/run_matrix.py
@@ -111,12 +123,51 @@ ROWS: tuple[Row, ...] = (
         "MCU firmware download/boot, mailbox ping/heartbeat, CP ownership "
         "handoff + MCU vecadd ring, handback + legacy fallback: 26 ev + 64 phys",
     ),
+    Row(
+        "fault-mem-l2", ("cpu_unmapped_access", "gpu_l2_ecc_fault",
+                         "l2_fault_recovery", "l2_coherence_invalidate",
+                         "scrub_fault_recovery", "legacy_rerun"),
+        "soc_fault_mem.bin", ("--fault-mem",), 10_000_000, 136,
+        "scripted unmapped CPU access, L2 single/double ECC injection, scrub "
+        "fault, policy reject/clear, host coherent invalidate and legacy rerun: "
+        "40 ev + 96 result words",
+    ),
+    Row(
+        "fault-cp", ("cp_ring_fault", "cp_descriptor_fault", "cp_vm_fault",
+                     "cu_fault", "reset_recovery", "legacy_rerun"),
+        "soc_fault_cp.bin", ("--fault-cp",), 15_000_000, 256,
+        "CP ring/descriptor/CU-trap/CP-VM faults with precise evidence, "
+        "clear/reset recovery and legacy rerun: 64 ev + 192 output words",
+    ),
+    Row(
+        "fault-mcu", ("mcu_boot_fault", "mcu_mailbox_timeout",
+                      "mcu_mailbox_fault", "mcu_update_fault",
+                      "mcu_reset_recovery", "legacy_rerun"),
+        "soc_fault_mcu.bin", ("--fault-mcu",), 20_000_000, 140,
+        "MCU boot trap, unbooted mailbox timeout/cancel, invalid opcode/arg, "
+        "rejected update header, warm reset/reboot and legacy rerun: "
+        "44 ev + 96 result words",
+    ),
+    Row(
+        "fault-dma", ("dma_fault", "dma_fault_isolation",
+                      "dma_reset_recovery", "legacy_rerun"),
+        "soc_fault_dma.bin", ("--fault-dma",), 10_000_000, 248,
+        "async-DMA reserved-word descriptor fault with completion record, "
+        "GPU isolation, repair/clear, soft reset/reinit and legacy rerun: "
+        "40 ev + 208 data/CQ/result words",
+    ),
 )
 
 REQUIRED_COVERAGE = frozenset({
     "multi_context", "preemption", "context_restore", "uma", "sv39",
     "faults", "l2_invalidate_repair", "firmware_boot", "mailbox",
     "ownership", "fault_isolation", "reset_recovery", "legacy",
+    "cpu_unmapped_access", "gpu_l2_ecc_fault", "l2_fault_recovery",
+    "l2_coherence_invalidate", "scrub_fault_recovery", "cp_ring_fault",
+    "cp_descriptor_fault", "cp_vm_fault", "cu_fault", "mcu_boot_fault",
+    "mcu_mailbox_timeout", "mcu_mailbox_fault", "mcu_update_fault",
+    "mcu_reset_recovery", "dma_fault", "dma_fault_isolation",
+    "dma_reset_recovery", "legacy_rerun",
 })
 
 ROW_BY_NAME = {row.name: row for row in ROWS}
@@ -141,6 +192,17 @@ def _int_field(line: str, name: str) -> int:
 def _need(cond: bool, message: str) -> None:
     if not cond:
         raise MatrixError(message)
+
+
+def _slash_ints(line: str, name: str, count: int) -> tuple[int, ...]:
+    raw = _field(line, name)
+    parts = raw.split("/")
+    if len(parts) != count:
+        raise MatrixError(f"field {name}={raw!r} expected {count} '/'-parts")
+    try:
+        return tuple(int(p, 0) for p in parts)
+    except ValueError as exc:
+        raise MatrixError(f"non-integer field {name}={raw!r}") from exc
 
 
 def _need_uart(output: str, *markers: str) -> None:
@@ -316,6 +378,143 @@ def verify_boot_mcu(output: str, line: str) -> dict[str, object]:
             "cmds": cmds, "words": 90}
 
 
+def _need_int(line: str, name: str, want: int) -> int:
+    got = _int_field(line, name)
+    _need(got == want, f"{name}={got:#x} expected {want:#x}")
+    return got
+
+
+def verify_fault_mem(output: str, line: str) -> dict[str, object]:
+    _need(_field(line, "mode") == "fault-mem", "mode mismatch")
+    _common_600d(line)
+    _need_uart(output, "FAULT MEM L2 OK\n")
+    _need(_field(line, "cpu_unmapped") == "0/0", "CPU unmapped contract mismatch")
+    for name, want in (
+            ("base_errors", 0), ("single_corr", 1), ("single_unc", 0),
+            ("single_fault", 0), ("single_errors", 0), ("double_unc", 1),
+            ("double_corr", 0), ("double_fault", 1), ("double_l2", 1),
+            ("double_errors", 16), ("double_clear", 0), ("double_recover", 0),
+            ("scrub_fault", 1), ("scrub_comp", 0), ("scrub_repair", 1),
+            ("scrub_bit", 1), ("scrub_clear", 1), ("scrub_errors", 0),
+            ("policy_status", 4), ("policy_count", 1), ("policy_last", 3),
+            ("policy_clear", 0), ("policy_valid", 1), ("policy_restore", 0),
+            ("coh_ok", 1), ("coh_errors", 0), ("flush_inv", 1),
+            ("legacy_errors", 0), ("evidence", 40), ("words", 136)):
+        _need_int(line, name, want)
+    _need(_slash_ints(line, "single_scrub", 3) == (1, 1, 1),
+          "single scrub deltas mismatch")
+    _need(_slash_ints(line, "double_scrub", 2) == (0, 0),
+          "double scrub deltas mismatch")
+    return {"mode": "fault-mem", "evidence_words": 40,
+            "single_corr": 1, "double_errors": 16, "legacy_errors": 0,
+            "words": 136}
+
+
+def verify_fault_cp(output: str, line: str) -> dict[str, object]:
+    _need(_field(line, "mode") == "fault-cp", "mode mismatch")
+    _common_600d(line)
+    _need_uart(output, "FAULT CP OK\n")
+    expected = {
+        "cp_count": 4,
+        "cfg_code": 0x42, "cfg_head": 0, "cfg_info": 1, "cfg_op": 0,
+        "cfg_addr_lo": 0, "cfg_recover_head": 0x20, "cfg_recover_fence": 0x90,
+        "cmd_code": 0x40, "cmd_head": 0, "cmd_info": 1, "cmd_op": 0xee,
+        "cmd_addr_lo": 0, "cmd_recover_head": 0x20,
+        "cmd_recover_fence": 0x90,
+        "desc_code": 0x41, "desc_head": 0, "desc_info": 1, "desc_op": 1,
+        "desc_addr_lo": 0, "desc_recover_head": 0x20,
+        "desc_recover_fence": 0x90, "desc_errors": 0,
+        "vmr_code": 0x49, "vmr_head": 0, "vmr_info": 0x00048001,
+        "vmr_op": 0, "vmr_addr_lo": 0x40000000, "vmr_mmu_code": 0x102,
+        "vmr_mmu_addr": 0x40000000, "vmr_recover_head": 0x20,
+        "vmr_recover_fence": 0x91,
+        "vmd_code": 0x4a, "vmd_head": 0, "vmd_info": 0x00048001,
+        "vmd_op": 1, "vmd_addr_lo": 0x40001000, "vmd_mmu_code": 0x102,
+        "vmd_mmu_addr": 0x40001000, "vmd_recover_head": 0x20,
+        "vmd_recover_fence": 0x92, "vmd_errors": 0,
+        "cu_code": 6, "cu_head": 0, "cu_pc": 0x41008, "cu_op": 1,
+        "cu_info": 1, "cu_addr_lo": 0, "cu_window": 0x00060001,
+        "cu_window_pc": 0x41008, "cu_reset_head": 0x20,
+        "cu_reset_fence": 0x93, "cu_reset_errors": 0,
+        "legacy_errors": 0, "legacy_fence": 0x44,
+        "run1_errors": 0, "run2_errors": 0, "run3_errors": 0,
+        "a_errors": 0, "b_errors": 0, "evidence": 64, "words": 256,
+    }
+    for name, want in expected.items():
+        _need_int(line, name, want)
+    return {"mode": "fault-cp", "evidence_words": 64,
+            "cp_faults": ["0x42", "0x40", "0x41", "0x49", "0x4a", "0x6"],
+            "words": 256}
+
+
+def verify_fault_mcu(output: str, line: str) -> dict[str, object]:
+    _need(_field(line, "mode") == "fault-mcu", "mode mismatch")
+    _common_600d(line)
+    _need_uart(output, "FAULT MCU OK\n")
+    _need(_int_field(line, "fw_words") > 0, "fw_words == 0")
+    _need(_int_field(line, "heartbeat") > 0, "heartbeat == 0")
+    hb = _slash_ints(line, "heartbeat_reply", 3)
+    _need(hb[0] > 0 and hb[1] == 0 and hb[2] == 0,
+          f"heartbeat_reply={hb}")
+    _need(_slash_ints(line, "ping", 3) == (0x12345678, 0, 0),
+          "ping mismatch")
+    _need(_slash_ints(line, "ping2", 3) == (0x2468ace0, 0, 0),
+          "ping2 mismatch")
+    _need(_slash_ints(line, "badop", 3) == (0xdead0007, 1, 1),
+          "bad-op mismatch")
+    _need(_slash_ints(line, "badarg", 3) == (0xffffffff, 1, 1),
+          "bad-arg mismatch")
+    _need(_slash_ints(line, "update", 3) == (0x10000174, 1, 1),
+          "update reject mismatch")
+    _need(_slash_ints(line, "update_last", 2) == (1, 0x101),
+          "update persistent fault mismatch")
+    _need(_slash_ints(line, "warm_ping", 3) == (0x13579bdf, 0, 0),
+          "warm ping mismatch")
+    _need(_int_field(line, "warm_heartbeat") > 0, "warm_heartbeat == 0")
+    expected = {
+        "trap_status": 0x5, "trap_irq": 0x4, "trap_heartbeat": 0,
+        "reset_status": 0, "timeout_status": 0x8, "timeout_out": 0,
+        "timeout_polls": 512, "cancel_status": 0, "boot_status": 0x3,
+        "update_rejected": 1, "boot_count_before": 1, "warm_status": 0x3,
+        "boot_count_after": 2, "legacy_errors": 0, "legacy_fence": 0x5a,
+        "a_errors": 0, "b_errors": 0, "c_errors": 0, "evidence": 44,
+        "words": 140,
+    }
+    for name, want in expected.items():
+        _need_int(line, name, want)
+    return {"mode": "fault-mcu", "evidence_words": 44,
+            "timeout_polls": 512, "boot_count_after": 2, "words": 140}
+
+
+def verify_fault_dma(output: str, line: str) -> dict[str, object]:
+    _need(_field(line, "mode") == "fault-dma", "mode mismatch")
+    _common_600d(line)
+    _need_uart(output, "FAULT DMA OK\n")
+    expected = {
+        "cap": 0x40104001, "fault_status": 5, "fault_count": 1,
+        "last_fault": 0x03000057, "last_addr_lo": 0x32040,
+        "last_addr_hi": 0, "last_desc_lo": 0x32040,
+        "last_op": 0x01005701, "head": 64, "completions": 1,
+        "cq_count": 2, "cq_seq": 3, "iso_errors": 0,
+        "fault_after_iso": 1, "head_after_iso": 64,
+        "recover_completions": 2, "recover_head": 128,
+        "recover_cq_count": 3, "recover_cq_seq": 4, "recover_fault": 0,
+        "recover_bytes": 0x80, "recover_last_op": 0,
+        "reset_ctl": 0, "reset_status": 0, "reset_ring_base": 0,
+        "reset_ring_size": 0, "reset_cq_base": 0, "reset_cq_size": 0,
+        "reset_cq_seq": 1, "reset_fault_count": 0, "reset_completions": 0,
+        "post_completions": 1, "post_head": 64, "post_cq_count": 1,
+        "post_cq_seq": 2, "post_fault_count": 0, "post_fault": 0,
+        "mem_errors": 0, "legacy_errors": 0, "a_errors": 0,
+        "b_errors": 0, "c_errors": 0, "evidence": 40, "words": 248,
+    }
+    for name, want in expected.items():
+        _need_int(line, name, want)
+    return {"mode": "fault-dma", "evidence_words": 40,
+            "dma_fault": "0x03000057", "dma_recovered": True,
+            "words": 248}
+
+
 VERIFIERS: dict[str, Callable[[str, str], dict[str, object]]] = {
     "legacy-vecadd": verify_legacy_vecadd,
     "legacy-ring": verify_legacy_ring,
@@ -325,6 +524,10 @@ VERIFIERS: dict[str, Callable[[str, str], dict[str, object]]] = {
     "ring-multi": verify_ring_multi,
     "ring-preempt": verify_ring_preempt,
     "boot-mcu": verify_boot_mcu,
+    "fault-mem-l2": verify_fault_mem,
+    "fault-cp": verify_fault_cp,
+    "fault-mcu": verify_fault_mcu,
+    "fault-dma": verify_fault_dma,
 }
 
 
@@ -438,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         cmd = [str(sim), "--max-cycles", str(row.max_cycles),
                "--firmware", str(fw), *row.args]
-        if row.name == "boot-mcu":
+        if row.name in ("boot-mcu", "fault-mcu"):
             cmd += ["--mcu-fw", str(mcu_fw)]
         try:
             proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
@@ -477,7 +680,8 @@ def main(argv: list[str] | None = None) -> int:
         "model": "Verilator AuroraSoC full-system RTL (RV32I CPU + GPU)",
         "profile": "default 1 CU x 2 warps, useMmu=true, serial ROP, "
                    "physical pass-through",
-        "scope": "bounded SoC integration rows; not full fault-injection, "
+        "scope": "bounded SoC integration and explicit scripted fault-injection/"
+                 "recovery rows; not arbitrary hardware fault injection, "
                  "CTS, FPGA or board soak evidence",
         "rows": results,
         "failures": failures,

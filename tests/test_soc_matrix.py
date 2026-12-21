@@ -49,7 +49,8 @@ class SocMatrixDefinitionTest(unittest.TestCase):
         self.assertEqual(set(names), {
             "legacy-vecadd", "legacy-ring", "legacy-triangle32",
             "uma-dram", "mmu-sv39", "ring-multi", "ring-preempt",
-            "boot-mcu",
+            "boot-mcu", "fault-mem-l2", "fault-cp", "fault-mcu",
+            "fault-dma",
         })
         covered = {tag for row in matrix.ROWS for tag in row.coverage}
         self.assertEqual(matrix.REQUIRED_COVERAGE - covered, set())
@@ -63,11 +64,17 @@ class SocMatrixDefinitionTest(unittest.TestCase):
         makefile = (ROOT / "sw/soc/Makefile").read_text(encoding="utf-8")
         for needle in ("preempt_grid_soc.s", "soc_ring_preempt.c",
                        "soc_boot_mcu.c", "soc_ring_preempt.bin",
-                       "soc_boot_mcu.bin", "preempt_grid_kernel.h"):
+                       "soc_boot_mcu.bin", "preempt_grid_kernel.h",
+                       "soc_fault_mem.c", "soc_fault_cp.c",
+                       "soc_fault_mcu.c", "soc_fault_dma.c",
+                       "soc_fault_mem.bin", "soc_fault_cp.bin",
+                       "soc_fault_mcu.bin", "soc_fault_dma.bin"):
             self.assertIn(needle, makefile)
         fixture_dir = ROOT / "tests/soc/fixtures"
         for name in ("soc_fw_common.h", "preempt_grid_soc.s",
-                     "soc_ring_preempt.c", "soc_boot_mcu.c"):
+                     "soc_ring_preempt.c", "soc_boot_mcu.c",
+                     "soc_fault_mem.c", "soc_fault_cp.c",
+                     "soc_fault_mcu.c", "soc_fault_dma.c"):
             self.assertTrue((fixture_dir / name).is_file(), name)
         for row in matrix.ROWS:
             self.assertRegex(row.firmware, r"^soc_[a-z0-9_]+\.bin$")
@@ -91,6 +98,38 @@ class SocMatrixDefinitionTest(unittest.TestCase):
         self.assertEqual(boot_c["GPU_A"], tb["BOOT_MCU_GPU_A"])
         self.assertEqual(boot_c["GPU_C"], tb["BOOT_MCU_GPU_C"])
         self.assertEqual(boot_c["GPU_ELEMS"], tb["GPU_ELEMS"])
+        fault_mem = c_defines(
+            ROOT / "tests/soc/fixtures/soc_fault_mem.c")
+        fault_cp = c_defines(
+            ROOT / "tests/soc/fixtures/soc_fault_cp.c")
+        fault_mcu = c_defines(
+            ROOT / "tests/soc/fixtures/soc_fault_mcu.c")
+        fault_dma = c_defines(
+            ROOT / "tests/soc/fixtures/soc_fault_dma.c")
+        self.assertEqual(fault_mem["FAULT_MEM_EVIDENCE_ADDR"],
+                         tb["FAULT_EVIDENCE"])
+        self.assertEqual(fault_mem["GPU_A"], tb["GPU_A"])
+        self.assertEqual(fault_mem["GPU_B"], tb["GPU_B"])
+        self.assertEqual(fault_mem["GPU_C"], tb["GPU_C"])
+        self.assertEqual(fault_mem["GPU_KERNEL_CODE"], tb["GPU_KERNEL_CODE"])
+        self.assertEqual(fault_cp["FAULT_CP_EVIDENCE_ADDR"],
+                         tb["FAULT_EVIDENCE"])
+        self.assertEqual(fault_cp["GPU_FAULT_CODE"], tb["GPU_FAULT_CODE"])
+        self.assertEqual(fault_cp["CP_RING_VA"], tb["CP_RING_VA"])
+        self.assertEqual(fault_cp["CP_DESC_VA"], tb["CP_DESC_VA"])
+        self.assertEqual(fault_cp["RUN1_C_COPY"], tb["CP_RUN1_C"])
+        self.assertEqual(fault_cp["RUN2_C_COPY"], tb["CP_RUN2_C"])
+        self.assertEqual(fault_cp["RUN3_C_COPY"], tb["CP_RUN3_C"])
+        self.assertEqual(fault_mcu["FAULT_MCU_EVIDENCE_ADDR"],
+                         tb["FAULT_EVIDENCE"])
+        self.assertEqual(fault_mcu["MCU_FW_INFO_ADDR"], tb["BOOT_MCU_INFO"])
+        self.assertEqual(fault_mcu["MCU_FW_PRELOAD_BASE"],
+                         tb["BOOT_MCU_PRELOAD"])
+        self.assertEqual(fault_dma["FAULT_DMA_EVIDENCE_ADDR"],
+                         tb["FAULT_EVIDENCE"])
+        for name in ("DMA_SRC", "DMA_DST", "DMA_RING", "DMA_CQ",
+                     "DMA_RECOVER2", "DMA_RING_POST", "DMA_CQ_POST"):
+            self.assertEqual(fault_dma[name], tb[name], name)
 
     def test_ring_preempt_kernel_uses_disjoint_output_regions(self) -> None:
         src = (ROOT / "tests/soc/fixtures/preempt_grid_soc.s").read_text(
@@ -118,8 +157,11 @@ class SocMatrixDefinitionTest(unittest.TestCase):
         self.assertNotIn("SOC_MATRIX_TABLE", text)
         self.assertIn("host-side orchestrator only", plain)
         self.assertIn("not a host/model substitute", plain)
-        self.assertIn("full fault-injection matrix, a 24 h soak", plain)
-        self.assertIn("a board/FPGA run, or a CTS claim", plain)
+        self.assertIn("not an arbitrary hardware fault-injection model", plain)
+        self.assertIn("scripted fault", plain)
+        self.assertIn("full hardware fault-injection matrix, a 24 h soak", plain)
+        self.assertIn("board/FPGA run, or a CTS claim", plain)
+        self.assertIn("clean legacy vecadd rerun", plain)
 
 
 class SocMatrixParserTest(unittest.TestCase):
@@ -263,6 +305,147 @@ class SocMatrixParserTest(unittest.TestCase):
         ):
             with self.assertRaises(matrix.MatrixError, msg=f"{old}->{new}"):
                 matrix.verify_row(row, good.replace(old, new))
+
+    def test_fault_mem_l2_verifier_checks_exact_status_and_rejects_bad(self) -> None:
+        row = matrix.ROW_BY_NAME["fault-mem-l2"]
+        good = (
+            "FAULT MEM L2 OK\n"
+            "soc_tb: PASS (mode=fault-mem exit=0x600d0000 status=0x600d0000 "
+            "cpu_unmapped=0/0 base_errors=0 single_corr=1 single_unc=0 "
+            "single_fault=0 single_scrub=1/1/1 single_errors=0 double_unc=1 "
+            "double_corr=0 double_fault=1 double_l2=1 double_errors=16 "
+            "double_scrub=0/0 double_clear=0 double_recover=0 scrub_fault=1 "
+            "scrub_comp=0 scrub_repair=1 scrub_bit=1 scrub_clear=1 "
+            "scrub_errors=0 policy_status=4 policy_count=1 policy_last=3 "
+            "policy_clear=0 policy_valid=1 policy_restore=0 coh_ok=1 "
+            "coh_errors=0 flush_inv=1 legacy_errors=0 evidence=40 words=136 "
+            "cycles=123456)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["words_checked"], 136)
+        self.assertEqual(ev["double_errors"], 16)
+        for old, new in (
+            ("cpu_unmapped=0/0", "cpu_unmapped=0/1"),
+            ("single_scrub=1/1/1", "single_scrub=1/1/0"),
+            ("double_errors=16", "double_errors=15"),
+            ("policy_status=4", "policy_status=0"),
+            ("scrub_fault=1", "scrub_fault=0"),
+            ("evidence=40", "evidence=39"),
+        ):
+            with self.assertRaises(matrix.MatrixError, msg=f"{old}->{new}"):
+                matrix.verify_row(row, good.replace(old, new))
+
+    def test_fault_cp_verifier_checks_precise_evidence_and_recovery(self) -> None:
+        row = matrix.ROW_BY_NAME["fault-cp"]
+        good = (
+            "FAULT CP OK\n"
+            "soc_tb: PASS (mode=fault-cp exit=0x600d0000 status=0x600d0000 "
+            "cp_count=4 cfg_code=0x42 cfg_head=0x0 cfg_info=0x1 cfg_op=0x0 "
+            "cfg_addr_lo=0x0 cfg_recover_head=0x20 cfg_recover_fence=0x90 "
+            "cmd_code=0x40 cmd_head=0x0 cmd_info=0x1 cmd_op=0xee "
+            "cmd_addr_lo=0x0 cmd_recover_head=0x20 cmd_recover_fence=0x90 "
+            "desc_code=0x41 desc_head=0x0 desc_info=0x1 desc_op=0x1 "
+            "desc_addr_lo=0x0 desc_recover_head=0x20 desc_recover_fence=0x90 "
+            "desc_errors=0 vmr_code=0x49 vmr_head=0x0 vmr_info=0x48001 "
+            "vmr_op=0x0 vmr_addr_lo=0x40000000 vmr_mmu_code=0x102 "
+            "vmr_mmu_addr=0x40000000 vmr_recover_head=0x20 "
+            "vmr_recover_fence=0x91 vmd_code=0x4a vmd_head=0x0 "
+            "vmd_info=0x48001 vmd_op=0x1 vmd_addr_lo=0x40001000 "
+            "vmd_mmu_code=0x102 vmd_mmu_addr=0x40001000 vmd_recover_head=0x20 "
+            "vmd_recover_fence=0x92 vmd_errors=0 cu_code=0x6 cu_head=0x0 "
+            "cu_pc=0x41008 cu_op=0x1 cu_info=0x1 cu_addr_lo=0x0 "
+            "cu_window=0x60001 cu_window_pc=0x41008 cu_reset_head=0x20 "
+            "cu_reset_fence=0x93 cu_reset_errors=0 legacy_errors=0 "
+            "legacy_fence=0x44 run1_errors=0 run2_errors=0 run3_errors=0 "
+            "a_errors=0 b_errors=0 evidence=64 words=256 cycles=123456)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["words_checked"], 256)
+        for old, new in (
+            ("cfg_code=0x42", "cfg_code=0x43"),
+            ("cmd_op=0xee", "cmd_op=0xed"),
+            ("desc_code=0x41", "desc_code=0x40"),
+            ("vmr_info=0x48001", "vmr_info=0x48000"),
+            ("vmr_mmu_code=0x102", "vmr_mmu_code=0x101"),
+            ("vmd_addr_lo=0x40001000", "vmd_addr_lo=0x40000000"),
+            ("cu_code=0x6", "cu_code=0x3"),
+            ("cu_window_pc=0x41008", "cu_window_pc=0x41000"),
+            ("legacy_errors=0", "legacy_errors=1"),
+        ):
+            with self.assertRaises(matrix.MatrixError, msg=f"{old}->{new}"):
+                matrix.verify_row(row, good.replace(old, new))
+
+    def test_fault_mcu_verifier_checks_timeout_boot_and_mailbox_faults(self) -> None:
+        row = matrix.ROW_BY_NAME["fault-mcu"]
+        good = (
+            "FAULT MCU OK\n"
+            "soc_tb: PASS (mode=fault-mcu exit=0x600d0000 status=0x600d0000 "
+            "fw_words=3676 trap_status=0x5 trap_irq=0x4 trap_heartbeat=0 "
+            "reset_status=0x0 timeout_status=0x8 timeout_out=0x0 "
+            "timeout_polls=512 cancel_status=0x0 boot_status=0x3 "
+            "heartbeat=0x1000 ping=0x12345678/0/0 ping2=0x2468ace0/0/0 "
+            "heartbeat_reply=0x1001/0/0 badop=0xdead0007/1/1 "
+            "badarg=0xffffffff/1/1 update=0x10000174/1/1 "
+            "update_last=0x1/0x101 update_rejected=1 boot_count_before=1 "
+            "warm_status=0x3 warm_ping=0x13579bdf/0/0 boot_count_after=2 "
+            "legacy_errors=0 legacy_fence=0x5a warm_heartbeat=0x1002 "
+            "a_errors=0 b_errors=0 c_errors=0 evidence=44 words=140 "
+            "cycles=123456)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["words_checked"], 140)
+        self.assertEqual(ev["timeout_polls"], 512)
+        for old, new in (
+            ("trap_status=0x5", "trap_status=0x1"),
+            ("timeout_status=0x8", "timeout_status=0x0"),
+            ("timeout_polls=512", "timeout_polls=511"),
+            ("badop=0xdead0007/1/1", "badop=0xdead0007/0/1"),
+            ("update=0x10000174/1/1", "update=0x10000174/0/1"),
+            ("update_last=0x1/0x101", "update_last=0x1/0x100"),
+            ("boot_count_after=2", "boot_count_after=1"),
+            ("warm_ping=0x13579bdf/0/0", "warm_ping=0x13579bde/0/0"),
+            ("legacy_errors=0", "legacy_errors=1"),
+        ):
+            with self.assertRaises(matrix.MatrixError, msg=f"{old}->{new}"):
+                matrix.verify_row(row, good.replace(old, new))
+
+    def test_fault_dma_verifier_checks_records_reset_and_isolation(self) -> None:
+        row = matrix.ROW_BY_NAME["fault-dma"]
+        good = (
+            "FAULT DMA OK\n"
+            "soc_tb: PASS (mode=fault-dma exit=0x600d0000 status=0x600d0000 "
+            "cap=0x40104001 fault_status=0x5 fault_count=1 "
+            "last_fault=0x3000057 last_addr_lo=0x32040 last_addr_hi=0x0 "
+            "last_desc_lo=0x32040 last_op=0x1005701 head=0x40 completions=1 "
+            "cq_count=2 cq_seq=3 iso_errors=0 fault_after_iso=1 "
+            "head_after_iso=0x40 recover_completions=2 recover_head=0x80 "
+            "recover_cq_count=3 recover_cq_seq=4 recover_fault=0 "
+            "recover_bytes=0x80 recover_last_op=0 reset_ctl=0 "
+            "reset_status=0x0 reset_ring_base=0x0 reset_ring_size=0x0 "
+            "reset_cq_base=0x0 reset_cq_size=0x0 reset_cq_seq=1 "
+            "reset_fault_count=0 reset_completions=0 post_completions=1 "
+            "post_head=0x40 post_cq_count=1 post_cq_seq=2 "
+            "post_fault_count=0 post_fault=0 mem_errors=0 legacy_errors=0 "
+            "a_errors=0 b_errors=0 c_errors=0 evidence=40 words=248 "
+            "cycles=123456)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["words_checked"], 248)
+        for old, new in (
+            ("cap=0x40104001", "cap=0x40104000"),
+            ("fault_status=0x5", "fault_status=0x4"),
+            ("last_fault=0x3000057", "last_fault=0x3000058"),
+            ("last_addr_lo=0x32040", "last_addr_lo=0x32000"),
+            ("last_op=0x1005701", "last_op=0x1005700"),
+            ("fault_after_iso=1", "fault_after_iso=0"),
+            ("recover_head=0x80", "recover_head=0x40"),
+            ("reset_cq_seq=1", "reset_cq_seq=2"),
+            ("post_fault=0", "post_fault=1"),
+            ("mem_errors=0", "mem_errors=1"),
+        ):
+            with self.assertRaises(matrix.MatrixError, msg=f"{old}->{new}"):
+                matrix.verify_row(row, good.replace(old, new))
+
 
 
 if __name__ == "__main__":
