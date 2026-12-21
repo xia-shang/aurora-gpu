@@ -1,0 +1,426 @@
+{
+  "model_version": "g8timing-v5-coherence",
+  "calibrated_on": "2026-12-21",
+  "rtl_revision": "recorded master 0f635fb RTL evidence imported from checked-in timing_baseline_v5.json and docs/06-verification.md (no fresh gem5 or Verilator build)",
+  "method": "Offline deterministic discrete-event structural coherence/write-back model layered on the recorded-evidence v5 L2/controller/DRAM hierarchy: bounded L1 requesters, coherent L2 directory with epochs, bounded write-back/snoop/event queues and an event-queue driver API. Coherence/write-back scenarios are synthetic structural checks, not RTL measurements, and the model is not wired into gem5's C++ event queue.",
+  "evidence_policy": "All timing calibration, fit/held-out rows, controller contracts and recorded fixture counts are copied from checked-in timing_baseline_v5.json, timing_baseline_v4.json and docs/06-verification.md. Synthetic coherence scenarios are explicitly labelled as not RTL measurements.",
+  "default_contracts": {
+    "source": "docs/06-verification.md post-merge batch 5 row and docs/perf.md \u00a76",
+    "smoke_vecadd_cycles": 1018,
+    "smoke_saxpy_cycles": 6138,
+    "smoke_shared_reduce_cycles": 3066,
+    "g3_dual_mem_grid_cycles": 297,
+    "g3_dual_mem_max_pending": 2,
+    "l1d_unit_cycles": 410,
+    "l1i_unit_cycles": 306,
+    "l2_unit_cycles": 1064
+  },
+  "budgets": {
+    "l2_event_burst": {
+      "fit_mape_pct": 3.0,
+      "holdout_mape_pct": 3.0,
+      "worst_pct": 4.0,
+      "peak_exact": true
+    },
+    "mem_controller": {
+      "exact": true
+    },
+    "recorded_fixtures": {
+      "check": true
+    },
+    "coherence_contract": {
+      "trace_pairs": true,
+      "causality_ok": true,
+      "order_ok": true,
+      "capacity_ok": true,
+      "deterministic": true,
+      "ctrl_active_ok": true,
+      "dram_ok": true,
+      "coherence_ok": true,
+      "stale_epoch_ok": true,
+      "stale_retry_fault_ok": true,
+      "backpressure_ok": true,
+      "fault_matrix_ok": true,
+      "event_driver_ok": true,
+      "recorded_fixture_ok": true
+    }
+  },
+  "observations": {
+    "l2_event_burst": {
+      "source": "docs/06-verification.md recorded master 0f635fb RTL tables imported from timing_baseline_v4.json (no fresh gem5/Verilator build); A3b/G4.2c L2 unit bench rows",
+      "geometry": {
+        "line_bytes": 64,
+        "pipe_depth": 4,
+        "wrapper_ext_ids": 16,
+        "l2_mshrs": 4,
+        "l2_req_slots": 6,
+        "requests": 15,
+        "mem_latency": 24
+      },
+      "fit_split": {
+        "pipe_slices": [
+          1,
+          2,
+          4
+        ],
+        "serial_slices": [
+          1
+        ],
+        "holdout_pipe_slices": [
+          8,
+          16
+        ],
+        "holdout_serial_slices": [
+          2,
+          4
+        ]
+      },
+      "rows": [
+        {
+          "name": "burst_pipe_s1",
+          "mode": "pipe",
+          "slices": 1,
+          "cycles": 138,
+          "peak_outstanding": 4
+        },
+        {
+          "name": "burst_pipe_s2",
+          "mode": "pipe",
+          "slices": 2,
+          "cycles": 75,
+          "peak_outstanding": 8
+        },
+        {
+          "name": "burst_pipe_s4",
+          "mode": "pipe",
+          "slices": 4,
+          "cycles": 46,
+          "peak_outstanding": 15
+        },
+        {
+          "name": "burst_pipe_s8",
+          "mode": "pipe",
+          "slices": 8,
+          "cycles": 46,
+          "peak_outstanding": 15
+        },
+        {
+          "name": "burst_pipe_s16",
+          "mode": "pipe",
+          "slices": 16,
+          "cycles": 46,
+          "peak_outstanding": 15
+        },
+        {
+          "name": "burst_serial_s1",
+          "mode": "serial",
+          "slices": 1,
+          "cycles": 382,
+          "peak_outstanding": 1
+        },
+        {
+          "name": "burst_serial_s2",
+          "mode": "serial",
+          "slices": 2,
+          "cycles": 382,
+          "peak_outstanding": 1
+        },
+        {
+          "name": "burst_serial_s4",
+          "mode": "serial",
+          "slices": 4,
+          "cycles": 382,
+          "peak_outstanding": 1
+        }
+      ],
+      "row_locality_fixture": {
+        "source": "docs/06-verification.md recorded A3b row-locality A/B rows; retained as recorded fixture, not an event-fit target",
+        "row_penalty_cycles": 16,
+        "mem_latency_cycles": 8,
+        "reads": 15,
+        "note": "Recorded fixture values are preserved; the simplified event model does not claim to reproduce the RTL FR-FCFS slot-priority cycle delta. QoS policy ordering is checked structurally.",
+        "cases": [
+          {
+            "slices": 2,
+            "round_robin_cycles": 76,
+            "row_first_cycles": 35
+          },
+          {
+            "slices": 4,
+            "round_robin_cycles": 53,
+            "row_first_cycles": 25
+          },
+          {
+            "slices": 8,
+            "round_robin_cycles": 50,
+            "row_first_cycles": 22
+          },
+          {
+            "slices": 16,
+            "round_robin_cycles": 48,
+            "row_first_cycles": 21
+          }
+        ],
+        "rows": 2
+      },
+      "structural_fixtures": {
+        "source": "recorded master 0f635fb RTL fixture rows in timing_baseline_v4.json",
+        "banked_parallel_cycles": 1,
+        "banked_conflict_cycles": 0,
+        "bank_parallel_ok": true,
+        "bank_conflict_ok": true,
+        "qos_grants_16slice_integrated": 44,
+        "qos_row_hits_16slice_integrated": 34,
+        "qos_row_misses_16slice_integrated": 10,
+        "default_serial_1slice_cycles": 1064,
+        "serial_16slice_base_cycles": 643,
+        "integrated_pipe16_latency16_grid_cycles": 2244,
+        "integrated_pipe16_latency64_grid_cycles": 3396,
+        "integrated_pipe16_peak_outstanding": 2
+      },
+      "notes": [
+        "Only recorded RTL table rows from timing_baseline_v4.json/docs/06 are used; no measurement is fabricated.",
+        "The event-model grid fit uses only the declared fit rows; held-out rows are not consulted by fit_parameters.",
+        "Row-locality RTL cycle rows are retained as fixtures; QoS ordering is checked on a deterministic scheduler policy vector and a synthetic interleaved trace."
+      ]
+    },
+    "mem_controller": {
+      "source": "recorded master 0f635fb memory-controller rows imported from timing_baseline_v4.json / docs/06-verification.md G4.2g",
+      "standalone": {
+        "checks": 70,
+        "cycles": 1771,
+        "seed": 7,
+        "seed7_cycles": 1592,
+        "two_runs_identical": true,
+        "random_rounds": 48,
+        "requests": 170,
+        "row_hits": 16,
+        "row_misses": 154,
+        "bank_conflicts": 45,
+        "refreshes": 10,
+        "refresh_deferred": 39,
+        "aging_picks": 54,
+        "read_grants": 40,
+        "write_grants": 73,
+        "atomic_grants": 57,
+        "queue_cycles": 2037,
+        "max_queue": 4,
+        "active_cycles": 1126,
+        "refresh_active_cycles": 40,
+        "single_row_hit_latency": 4,
+        "single_row_miss_latency": 8,
+        "single_pair_active_cycles": 10
+      },
+      "host_mmio": {
+        "default_cap": 0,
+        "opt_in_cap": "0x40424441",
+        "default_checks": 28,
+        "opt_in_checks": 28,
+        "line_mode_1_rejected": true,
+        "line_mode_2_3_rejected": true,
+        "reserved_bits_rejected": true
+      },
+      "full_rtl": [
+        {
+          "name": "l2_wbstore",
+          "cycles": 1018,
+          "requests": 8,
+          "read_grants": 4,
+          "write_grants": 4,
+          "atomic_grants": 0,
+          "row_hits": 3,
+          "row_misses": 5,
+          "refreshes": 17,
+          "refresh_deferred": 0,
+          "queue_cycles": 10,
+          "max_queue": 1,
+          "active_cycles": 44
+        },
+        {
+          "name": "atomic_sum",
+          "cycles": 4090,
+          "requests": 108,
+          "read_grants": 19,
+          "write_grants": 17,
+          "atomic_grants": 72,
+          "row_hits": 52,
+          "row_misses": 56,
+          "refreshes": 61,
+          "refresh_deferred": 36,
+          "queue_cycles": 117,
+          "max_queue": 1,
+          "active_cycles": 548
+        },
+        {
+          "name": "l2_zero",
+          "cycles": 2042,
+          "requests": 9,
+          "read_grants": 5,
+          "write_grants": 4,
+          "atomic_grants": 0,
+          "row_hits": 1,
+          "row_misses": 8,
+          "refreshes": 32,
+          "refresh_deferred": 7,
+          "queue_cycles": 14,
+          "max_queue": 1,
+          "active_cycles": 59
+        }
+      ],
+      "notes": [
+        "Active cycles equal row_hits*(2+1) + row_misses*(6+1); single-request acceptance-to-response latency is 4/8 cycles with the fixed two-cycle queue/port overhead.",
+        "The standalone bench total cycle count includes testbench setup/idle/check phases and is not predicted by the event-service model; the service, latency, queue-bound and refresh-active contracts are exact."
+      ],
+      "params": {
+        "queue_depth": 4,
+        "banks": 4,
+        "lines_per_row": 4,
+        "row_hit_cycles": 2,
+        "row_miss_extra_cycles": 4,
+        "refresh_interval_cycles": 64,
+        "refresh_cycles": 4,
+        "aging_threshold_cycles": 8,
+        "line_bytes": 64,
+        "active_overhead_cycles": 1,
+        "latency_overhead_cycles": 2
+      }
+    },
+    "hierarchy_contract": {
+      "source": "synthetic structural scenarios only (not RTL measurements); geometry/defaults come from recorded v3/v4 contracts and recorded controller parameters",
+      "l1": {
+        "enabled": true,
+        "mshrs": 8,
+        "slots": 8,
+        "hit_latency": 32,
+        "miss_issue_cycles": 2,
+        "fill_latency": 4,
+        "line_bytes": 64
+      },
+      "l2": {
+        "enabled": true,
+        "slices": 2,
+        "banked": true,
+        "qos": true,
+        "line_bytes": 64,
+        "mshrs": 4,
+        "slots": 6,
+        "pipe_depth": 4,
+        "wrapper_ext_ids": 16,
+        "lookup_cycles": 1,
+        "issue_cycles": 5,
+        "fill_response_cycles": 1,
+        "hit_response_cycles": 3,
+        "mshr_release_cycles": 12,
+        "mem_latency": 24
+      },
+      "mem_controller": {
+        "enabled": true,
+        "queue_depth": 4,
+        "banks": 4,
+        "lines_per_row": 4,
+        "row_hit_cycles": 2,
+        "row_miss_extra_cycles": 4,
+        "refresh_interval_cycles": 64,
+        "refresh_cycles": 4,
+        "aging_threshold_cycles": 8,
+        "line_bytes": 64,
+        "active_overhead_cycles": 1,
+        "latency_overhead_cycles": 2
+      },
+      "dram": {
+        "enabled": true,
+        "latency": 40,
+        "bandwidth_bytes_per_cycle_channel": 2,
+        "channels": 4,
+        "concurrency": 4,
+        "line_bytes": 64
+      }
+    },
+    "coherence_contract": {
+      "source": "synthetic structural scenario parameters only (not RTL measurements); timing/geometry inherited from the recorded v5 baseline and controller rows",
+      "protocol": "write-back",
+      "eviction": "lru",
+      "requesters": 2,
+      "l1_lines": 4,
+      "l2_lines": 32,
+      "l1_wb_queue_depth": 4,
+      "l2_wb_queue_depth": 4,
+      "snoop_queue_depth": 4,
+      "control_queue_depth": 4,
+      "event_queue_depth": 4096,
+      "stale_fill_retries": 4,
+      "line_bytes": 64
+    },
+    "recorded_coherence_fixtures": {
+      "source": "docs/06-verification.md recorded rows (G4.2c/A3b L2 scale-out, G3.5d sector-fill, G4.2g controller l2_wbstore) imported from checked-in evidence; fixtures only, no new RTL measurement",
+      "l2_default_cycles": 1064,
+      "l2_unit_checks": 120,
+      "l2_random_serial": [
+        {
+          "slices": 2,
+          "cycles": 2019
+        },
+        {
+          "slices": 4,
+          "cycles": 1801
+        },
+        {
+          "slices": 8,
+          "cycles": 1672
+        },
+        {
+          "slices": 16,
+          "cycles": 1618
+        }
+      ],
+      "l2_random_pipe": [
+        {
+          "slices": 1,
+          "cycles": 2610
+        },
+        {
+          "slices": 2,
+          "cycles": 2302
+        },
+        {
+          "slices": 4,
+          "cycles": 1937
+        },
+        {
+          "slices": 8,
+          "cycles": 1746
+        },
+        {
+          "slices": 16,
+          "cycles": 1664
+        }
+      ],
+      "l2_sector_random_cycles": 1615,
+      "l2_sector_random_rounds": 60,
+      "l2_wbstore_write_grants": 4,
+      "l2_wbstore_row_hits": 3,
+      "l2_wbstore_row_misses": 5,
+      "l2_wbstore_active_cycles": 44
+    }
+  },
+  "parameters": {
+    "l2_event": {
+      "geometry": {
+        "line_bytes": 64,
+        "pipe_depth": 4,
+        "wrapper_ext_ids": 16,
+        "l2_mshrs": 4,
+        "l2_req_slots": 6,
+        "requests": 15,
+        "mem_latency": 24
+      },
+      "timing": {
+        "lookup_cycles": 1,
+        "issue_cycles": 5,
+        "fill_response_cycles": 1,
+        "hit_response_cycles": 3,
+        "mshr_release_cycles": 12
+      }
+    }
+  }
+}
