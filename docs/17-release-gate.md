@@ -39,7 +39,7 @@ command-level form of the G8.1 row. On every run it:
    G3 and L2 RTL differentials, the gem5 L0 architecture gate, the tracked
    dEQP-VK subset rows (`tests/cts/run_cts.py`; SKIP without `DEQP_VK_BIN`) and
    the V3/V4/V5 level meta rows;
-5. checks a fixed **count contract** per row (for example Python `851` tests
+5. checks a fixed **count contract** per row (for example Python `912` tests
    with no skip allowance for the legacy MMA suite, CTest `12` host
    API/compute + `7` host graphics + `8` RTL, `4` compiler tests, gem5 `32`
    vectors, `48` MCU stages), so a silently shrunken suite is a failure, not a
@@ -142,6 +142,20 @@ python3 scripts/release_manifest.py verify \
 # Materialize a byte-reproducible staged bundle plus manifest.json.
 python3 scripts/release_manifest.py bundle --out-dir build/release-bundle
 
+# Also write a deterministic normalized source archive and check the archive
+# digest twice (normalized mtime/ownership/mode/order).
+python3 scripts/release_manifest.py bundle \
+    --out-dir build/release-bundle \
+    --archive build/release-bundle.tar --verify-twice
+
+# Standalone archive/verification of an existing manifest.
+python3 scripts/release_manifest.py archive \
+    --manifest build/release-bundle/manifest.json --root . \
+    --out build/release-bundle.tar --verify-twice
+python3 scripts/release_manifest.py verify \
+    --manifest build/release-bundle/manifest.json --root . \
+    --archive build/release-bundle.tar --archive-sha256 <sha256>
+
 # Include an explicitly built release artifact by hash (repeatable).
 python3 scripts/release_manifest.py build \
     --artifact build/obj_dir/aurora_sim \
@@ -151,7 +165,11 @@ python3 scripts/release_manifest.py build \
 
 What `build` enforces:
 
-* a clean git tree (`git status --porcelain`, including untracked files);
+* a clean git tree separating **tracked modifications** and
+  **untracked-and-unignored files** from **ignored build/environment artifacts**:
+  ignored files such as `.agents/`, `build/`, `*.log`, `*.out`, `.tools/` and
+  `.worktrees/` are allowed and never enter the manifest; unknown untracked
+  files are still rejected;
 * a real `HEAD` commit and the required commit trailer
   `Co-authored-by: dsh deepseek-v4.1-flash <dsh@deepseek.com>` separated by a
   blank line; `--no-trailer` is an explicit diagnostic override;
@@ -168,20 +186,30 @@ What `build` enforces:
   limited to PNGs under `docs/images/`, and explicit `--artifact` binaries are
   scanned for a small vendor/accelerator marker set; legacy tensor/MMA/LLM
   source assets are excluded from the bundle inventory rather than claimed as
-  product scope;
+  product scope; tracked symlinks/special files and paths traversing a symlink
+  component are rejected instead of followed;
 * optional `--scope-prefix PREFIX` checks that files changed by `HEAD` (or
   `--scope-base REF..HEAD`) stay inside the supplied path scope;
 * deterministic ordering and output: paths sorted, JSON keys sorted, no
   timestamps, mtimes, hostnames or durations.
 
-`verify` reports missing files/artifacts, SHA-256 or size/mode mismatches,
-policy violations, unsafe manifest paths, non-sorted manifests and unexpected
-files on disk (ignored local trees such as `.git`, `.tools`, `build/` and
-excluded legacy assets are skipped).  `bundle` copies the manifest files with
-normalized `0` mtimes and writes `manifest.json`; generated bundle output is
-git-ignored and is never checked in.  A successful bundle manifest does not
-claim a pinned dEQP-VK CTS result, FPGA/board evidence or a full SoC artifact
-matrix.
+`verify` reports four separate categories: tracked modifications, unexpected
+untracked-and-unignored files (never blessed, including untracked symlinks),
+ignored build/environment artifacts (allowed and counted, never tree dirt), and
+manifest drift (missing/extra manifest entries, missing files/artifacts,
+SHA-256/size/mode mismatches, missing required licence/notice entries, policy
+violations, unsafe paths/symlink escapes, non-sorted manifests and tampered
+summary/required metadata).  In a git worktree the classification comes from
+git's own tracked/untracked/ignored sets; in a staged bundle it walks files
+without following symlinks.  `--check-git` requires no tracked modifications or
+untracked-unignored files, a matching HEAD commit/tree and the commit trailer
+while allowing ignored environment artifacts.  `bundle` copies the manifest
+files with normalized `0` mtimes and `0644`/`0755` modes and writes
+`manifest.json`; an optional archive is a path-sorted USTAR stream with fixed
+`0` mtime, `0` uid/gid, empty owner names and normalized modes, whose SHA-256
+digest is reproducible and checked twice.  Generated bundle output/archives are
+git-ignored and never checked in.  A successful bundle manifest does not claim a
+pinned dEQP-VK CTS result, FPGA/board evidence or a full SoC artifact matrix.
 
 ## 3. Gate policy
 
@@ -217,7 +245,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 851 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 912 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `libaurora-unit` | 415 checks |
 | `libaurora-integration` | 109 checks |
 | `litmus-emulator` | 54 variants, only permitted outcomes |
@@ -282,10 +310,14 @@ timestamps: `revision` (commit/tree/subject/trailer/clean), `policy`
 (allowlists, required paths, Apache-2.0-only header rule, excluded legacy
 count), `summary` (category counts/bytes), `submodules` (gitlinks) and sorted
 `files` entries with `path`, `category`, `sha256`, `size`, `executable` and
-`required`.  `tests/test_release_manifest.py` covers modified, untracked,
-missing-artifact and dirty-tree detection, forbidden vendor/legacy names and
-blobs, Apache-2.0-only headers, scope/trailer checks, deterministic ordering
-and reproducibility across mtime changes.
+`required`.  The archive digest is not embedded in the manifest (which would
+be self-referential); it is reported by `bundle`/`archive` and can be supplied
+to `verify --archive-sha256`.  `tests/test_release_manifest.py` covers modified
+tracked files, unexpected untracked files, allowed ignored artifacts,
+missing-artifact/licence/notice detection, tampered/stale manifests, symlink
+escapes, forbidden vendor/legacy names and blobs, Apache-2.0-only headers,
+scope/trailer checks, deterministic ordering and reproducibility across mtime
+changes, and the normalized archive digest verified twice.
 
 ## 5. Current matrix
 
@@ -297,7 +329,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 851-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 912-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |

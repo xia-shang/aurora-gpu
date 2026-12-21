@@ -23,7 +23,9 @@ thirdparty/gem5/.sconsign.dblite
 thirdparty/gem5/**/__pycache__/
 thirdparty/gem5/**/*.pyc
 
-# Local SoC/Verilator logs and test outputs
-build_*.log
-soc_*.out
-ring_multi.out
+# Local agent worktrees and environment artifacts
+.agents/
+
+# Local build logs and captured test outputs (no .log/.out files are tracked)
+*.log
+*.out

@@ -43,12 +43,15 @@ import argparse
 import codecs
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from typing import Iterable
 
@@ -56,6 +59,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 SCHEMA = "aurora-release-bundle/1"
 LICENSE_ID = "Apache-2.0"
+ARCHIVE_FORMAT = tarfile.USTAR_FORMAT
+ARCHIVE_MANIFEST_NAME = "manifest.json"
 DEFAULT_TRAILER = (
     "Co-authored-by: dsh deepseek-v4.1-flash <dsh@deepseek.com>"
 )
@@ -144,8 +149,12 @@ SOURCE_SUFFIXES = frozenset({
 })
 
 SKIP_DIRS = frozenset({
-    ".git", ".tools", ".worktrees", "build", "target", "__pycache__",
-    "obj_dir", "soc_obj", ".venv",
+    ".git", ".tools", ".worktrees", ".agents", "build", "target",
+    "__pycache__", "obj_dir", "soc_obj", ".venv",
+})
+
+VALID_CATEGORIES = frozenset({
+    "artifact", "config", "doc", "license", "script", "source", "test",
 })
 
 # Header regions are kept deliberately small and local; this is a release
@@ -180,6 +189,125 @@ def _git_text(root: Path, *args: str) -> str | None:
     if p.returncode != 0:
         return None
     return p.stdout.decode("utf-8", "replace")
+
+
+def _git_z(root: Path, *args: str) -> list[str]:
+    """Run a NUL-delimited git command and return decoded entries."""
+    p = _git(root, *args)
+    if p.returncode != 0:
+        raise ManifestError(
+            f"git {' '.join(args)} failed: "
+            + p.stderr.decode("utf-8", "replace").strip()
+        )
+    return [
+        item.decode("utf-8", "replace")
+        for item in p.stdout.split(b"\x00") if item
+    ]
+
+
+def _is_git_root(root: Path) -> bool:
+    """True only when *root* itself is the top level of a git worktree."""
+    p = _git(root, "rev-parse", "--show-toplevel")
+    if p.returncode != 0:
+        return False
+    top = p.stdout.decode("utf-8", "replace").strip()
+    if not top:
+        return False
+    try:
+        return Path(top).resolve() == Path(root).resolve()
+    except OSError:
+        return False
+
+
+def _parse_porcelain_z(raw: bytes) -> list[dict]:
+    """Parse ``git status --porcelain=v1 -z`` (tracked entries only)."""
+    tokens = raw.split(b"\x00")
+    entries: list[dict] = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        i += 1
+        if not token:
+            continue
+        if len(token) < 4 or token[2:3] != b" ":
+            raise ManifestError(
+                f"unparseable git status entry: {token!r}"
+            )
+        try:
+            status = token[:2].decode("ascii")
+            path = token[3:].decode("utf-8", "replace")
+        except UnicodeDecodeError as exc:
+            raise ManifestError(f"unparseable git status entry: {token!r}") from exc
+        entries.append({"path": path, "status": status})
+        # -z rename/copy entries are followed by the source path token.
+        if "R" in status or "C" in status:
+            if i >= len(tokens):
+                raise ManifestError("truncated rename entry in git status")
+            i += 1
+    return entries
+
+
+def _git_tree_classification(root: Path) -> dict:
+    """Separate tracked changes, untracked-unignored files and ignored paths."""
+    p = _git(root, "status", "--porcelain=v1", "-z",
+             "--untracked-files=no")
+    if p.returncode != 0:
+        raise ManifestError(
+            "cannot read git status: "
+            + p.stderr.decode("utf-8", "replace").strip()
+        )
+    status_entries = _parse_porcelain_z(p.stdout)
+    tracked_status: dict[str, str] = {}
+    for item in status_entries:
+        tracked_status[item["path"]] = item["status"]
+    tracked_modifications = sorted(tracked_status)
+    untracked = sorted(set(_git_z(
+        root, "ls-files", "--others", "--exclude-standard", "-z"
+    )))
+    ignored = sorted(set(_git_z(
+        root, "ls-files", "--others", "--ignored", "--exclude-standard",
+        "--directory", "-z"
+    )))
+    return {
+        "tracked_modifications": tracked_modifications,
+        "tracked_status": {k: tracked_status[k] for k in tracked_modifications},
+        "untracked_files": untracked,
+        "ignored_artifacts": ignored,
+    }
+
+
+def _resolve_release_path(
+    root: Path, rel: str, *, allow_build: bool = False,
+) -> tuple[Path | None, str | None]:
+    """Resolve *rel* under *root* while rejecting symlink components/escapes.
+
+    Returns ``(path, issue)``.  ``path`` may not exist yet (the caller checks
+    existence); ``issue`` is non-None for unsafe paths or symlinks that would
+    escape the release root.
+    """
+    safe = _safe_rel_path(rel, allow_build=allow_build)
+    if safe is None or safe != rel:
+        return None, f"unsafe manifest path: {rel}"
+    root_res = root.resolve()
+    cur = root_res
+    parts = PurePosixPath(safe).parts
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return cur, None
+        except OSError as exc:
+            return None, f"cannot inspect release path: {rel} ({exc})"
+        if stat.S_ISLNK(st.st_mode):
+            return None, f"unsafe symlink in release path: {rel}"
+        if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+            return cur, None
+    try:
+        cur.resolve(strict=False).relative_to(root_res)
+    except (OSError, ValueError):
+        return None, f"release path escapes root: {rel}"
+    return cur, None
 
 
 def _tokenize_path(rel: str) -> set[str]:
@@ -225,7 +353,7 @@ def _safe_rel_path(rel: str, *, allow_build: bool = False) -> str | None:
     parts = PurePosixPath(rel).parts
     if any(part in ("", ".", "..") for part in parts):
         return None
-    forbidden_roots = {".git", ".tools", ".worktrees"}
+    forbidden_roots = {".git", ".tools", ".worktrees", ".agents"}
     if not allow_build:
         forbidden_roots.add("build")
     if parts[0] in forbidden_roots:
@@ -374,8 +502,13 @@ def _check_policy(rel: str, info: dict, artifact: bool = False) -> list[str]:
 
 
 def git_revision(root: Path) -> dict:
-    """Return deterministic HEAD metadata plus clean-tree status."""
-    issues: list[str] = []
+    """Return deterministic HEAD metadata plus clean-tree status.
+
+    The clean-tree policy is git-ignore aware: tracked modifications and
+    untracked *unignored* files make the tree dirty, while ignored build or
+    environment artifacts do not.  The categories are returned separately so
+    callers never need to parse a combined status string.
+    """
     head = _git_text(root, "rev-parse", "--verify", "HEAD")
     if head is None:
         raise ManifestError(f"not a git repository with a HEAD commit: {root}")
@@ -383,22 +516,20 @@ def git_revision(root: Path) -> dict:
     tree = (_git_text(root, "rev-parse", "HEAD^{tree}") or "").strip()
     subject = (_git_text(root, "log", "-1", "--format=%s") or "").strip()
     body = _git_text(root, "log", "-1", "--format=%B") or ""
-    status = _git_text(root, "status", "--porcelain=v1", "--untracked-files=all")
-    if status is None:
-        raise ManifestError(f"cannot read git status: {root}")
-    dirty_entries = [line for line in status.splitlines() if line.strip()]
-    if dirty_entries:
-        issues.append(
-            "dirty git tree: " + ", ".join(dirty_entries[:8]) +
-            (f" (+{len(dirty_entries) - 8} more)" if len(dirty_entries) > 8 else "")
-        )
+    state = _git_tree_classification(root)
+    dirty_files = sorted(set(state["tracked_modifications"])
+                         | set(state["untracked_files"]))
     return {
         "commit": head,
         "tree": tree,
         "subject": subject,
         "body": body,
-        "dirty": bool(dirty_entries),
-        "dirty_files": sorted(line[3:] for line in dirty_entries),
+        "dirty": bool(dirty_files),
+        "dirty_files": dirty_files,
+        "tracked_modifications": state["tracked_modifications"],
+        "tracked_status": state["tracked_status"],
+        "untracked_files": state["untracked_files"],
+        "ignored_artifacts": state["ignored_artifacts"],
     }
 
 
@@ -470,7 +601,10 @@ def _tracked_entries(root: Path) -> tuple[list[tuple[str, str, str]], list[dict]
         if stage != "0":
             raise ManifestError(f"unmerged git index entry: {rel}")
         if mode not in ("100644", "100755"):
-            raise ManifestError(f"unsupported tracked mode {mode}: {rel}")
+            detail = " (symlink/special file)" if mode == "120000" else ""
+            raise ManifestError(
+                f"unsupported tracked mode {mode}{detail}: {rel}"
+            )
         files.append((mode, oid, rel))
     files.sort(key=lambda item: item[2])
     submodules.sort(key=lambda item: item["path"])
@@ -545,8 +679,11 @@ def build_manifest(
             issues.append(f"duplicate manifest path: {rel}")
             continue
         seen.add(rel)
-        path = root / rel
-        if not path.is_file() or path.is_symlink():
+        path, path_issue = _resolve_release_path(root, rel, allow_build=False)
+        if path_issue is not None:
+            issues.append(path_issue)
+            continue
+        if path is None or not path.is_file():
             issues.append(f"missing tracked file: {rel}")
             continue
         info = _hash_and_inspect(path, artifact=False)
@@ -569,8 +706,11 @@ def build_manifest(
             issues.append(f"duplicate manifest path: {safe}")
             continue
         seen.add(safe)
-        path = root / safe
-        if not path.is_file() or path.is_symlink():
+        path, path_issue = _resolve_release_path(root, safe, allow_build=True)
+        if path_issue is not None:
+            issues.append(path_issue)
+            continue
+        if path is None or not path.is_file():
             issues.append(f"missing artifact: {safe}")
             continue
         info = _hash_and_inspect(path, artifact=True)
@@ -583,8 +723,10 @@ def build_manifest(
     entries.sort(key=lambda item: item["path"])
 
     # The licence file itself must be the Apache-2.0 text.
-    lic = root / "LICENSE"
-    if lic.is_file():
+    lic, lic_issue = _resolve_release_path(root, "LICENSE", allow_build=False)
+    if lic_issue is not None:
+        issues.append(lic_issue)
+    elif lic is not None and lic.is_file():
         try:
             lic_text = lic.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -632,6 +774,11 @@ def canonical_json(data: object) -> str:
     return json.dumps(data, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
 
 
+def manifest_digest(manifest: dict) -> str:
+    """SHA-256 of the canonical manifest JSON (deterministic, no timestamps)."""
+    return hashlib.sha256(canonical_json(manifest).encode("utf-8")).hexdigest()
+
+
 def write_manifest(manifest: dict, out: Path | str) -> Path | None:
     text = canonical_json(manifest)
     if str(out) == "-":
@@ -645,9 +792,16 @@ def write_manifest(manifest: dict, out: Path | str) -> Path | None:
     return out_path
 
 
-def _iter_tree_files(root: Path, skip_roots: Iterable[str] = ()) -> Iterable[str]:
+def _iter_tree_entries(
+    root: Path, skip_roots: Iterable[str] = ()
+) -> Iterable[tuple[str, bool]]:
+    """Yield (relative path, is_symlink) for a non-git release directory.
+
+    Symlink directories are reported but never traversed; symlink files are
+    reported as symlinks and never read through.
+    """
     skip = {p.strip("/") for p in skip_roots if p}
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         rel_dir = Path(dirpath).relative_to(root).as_posix()
         kept_dirs = []
         for d in sorted(dirnames):
@@ -655,6 +809,11 @@ def _iter_tree_files(root: Path, skip_roots: Iterable[str] = ()) -> Iterable[str
                 continue
             rel_d = d if rel_dir == "." else f"{rel_dir}/{d}"
             if rel_d in skip:
+                continue
+            full_d = Path(dirpath) / d
+            if full_d.is_symlink():
+                if not is_legacy_excluded(rel_d):
+                    yield rel_d, True
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
@@ -665,30 +824,189 @@ def _iter_tree_files(root: Path, skip_roots: Iterable[str] = ()) -> Iterable[str
             rel = full.relative_to(root).as_posix()
             if is_legacy_excluded(rel):
                 continue
-            yield rel
+            yield rel, full.is_symlink()
 
 
-def verify_manifest(
+def _iter_tree_files(root: Path, skip_roots: Iterable[str] = ()) -> Iterable[str]:
+    for rel, _is_link in _iter_tree_entries(root, skip_roots):
+        yield rel
+
+
+def classify_tree(
+    root: Path | str = ROOT,
+    manifest: dict | None = None,
+    *,
+    ignore_paths: Iterable[str] = (),
+) -> dict:
+    """Separate tree state into deterministic, non-overlapping categories.
+
+    For a git top-level root the categories come from git itself: tracked
+    modifications, untracked-and-unignored files, and ignored build/environment
+    artifacts.  Ignored artifacts are allowed and never treated as unexpected
+    tree dirt.  For a non-git staged bundle, filesystem entries absent from the
+    manifest are reported as untracked/unexpected and symlinks are surfaced
+    explicitly.  When *manifest* is supplied, tracked files missing from the
+    manifest and non-artifact manifest entries that are not tracked are also
+    returned.
+    """
+    root = Path(root).resolve()
+    ignore = set(ignore_paths)
+    expected: set[str] = set()
+    artifacts: set[str] = set()
+    if isinstance(manifest, dict) and isinstance(manifest.get("files"), list):
+        for item in manifest["files"]:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                rel = item["path"]
+                expected.add(rel)
+                if item.get("category") == "artifact":
+                    artifacts.add(rel)
+
+    if _is_git_root(root):
+        state = _git_tree_classification(root)
+        untracked = sorted(
+            rel for rel in state["untracked_files"] if rel not in ignore
+        )
+        missing: list[str] = []
+        extra: list[str] = []
+        symlinks: list[str] = []
+        for rel in untracked:
+            try:
+                if stat.S_ISLNK(os.lstat(root / rel).st_mode):
+                    symlinks.append(rel)
+            except OSError:
+                pass
+        if manifest is not None and isinstance(manifest.get("files"), list):
+            tracked, _submodules = _tracked_entries(root)
+            tracked_paths = {rel for _mode, _oid, rel in tracked}
+            missing = sorted(
+                rel for rel in tracked_paths
+                if not is_legacy_excluded(rel) and rel not in expected
+            )
+            for rel in sorted(expected):
+                if is_legacy_excluded(rel):
+                    extra.append(rel)
+                elif rel in artifacts:
+                    continue
+                elif rel not in tracked_paths:
+                    extra.append(rel)
+        return {
+            "root": str(root),
+            "git": True,
+            "tracked_modifications": list(state["tracked_modifications"]),
+            "tracked_status": dict(state["tracked_status"]),
+            "untracked_files": untracked,
+            "ignored_artifacts": list(state["ignored_artifacts"]),
+            "symlinks": sorted(symlinks),
+            "missing_manifest_entries": missing,
+            "extra_manifest_entries": sorted(set(extra)),
+        }
+
+    entries = list(_iter_tree_entries(root))
+    symlinks = sorted(rel for rel, is_link in entries if is_link)
+    scanned = sorted(rel for rel, _is_link in entries)
+    untracked = sorted(
+        rel for rel in scanned
+        if rel not in ignore and (manifest is None or rel not in expected)
+    )
+    extra: list[str] = []
+    if manifest is not None and isinstance(manifest.get("files"), list):
+        extra = sorted(rel for rel in expected if is_legacy_excluded(rel))
+    return {
+        "root": str(root),
+        "git": False,
+        "tracked_modifications": [],
+        "tracked_status": {},
+        "untracked_files": untracked,
+        "ignored_artifacts": [],
+        "symlinks": symlinks,
+        "missing_manifest_entries": [],
+        "extra_manifest_entries": extra,
+    }
+
+
+def _manifest_structure_issues(manifest: dict) -> list[str]:
+    """Validate manifest metadata/summary consistency (tamper/staleness)."""
+    issues: list[str] = []
+    policy = manifest.get("policy")
+    if not isinstance(policy, dict):
+        issues.append("manifest policy missing or malformed")
+    else:
+        if policy.get("required_paths") != list(REQUIRED_PATHS):
+            issues.append("manifest policy required_paths mismatch")
+        if policy.get("spdx_headers") != "Apache-2.0-only":
+            issues.append("manifest policy spdx_headers mismatch")
+    revision = manifest.get("revision")
+    if (not isinstance(revision, dict)
+            or not isinstance(revision.get("commit"), str)
+            or not isinstance(revision.get("tree"), str)):
+        issues.append("manifest revision metadata missing or malformed")
+
+    files = manifest["files"]
+    categories: dict[str, int] = {}
+    category_bytes: dict[str, int] = {}
+    total_bytes = 0
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        size = item.get("size")
+        cat = item.get("category")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            continue
+        if not isinstance(cat, str):
+            continue
+        categories[cat] = categories.get(cat, 0) + 1
+        category_bytes[cat] = category_bytes.get(cat, 0) + size
+        total_bytes += size
+    summary = manifest.get("summary")
+    if not isinstance(summary, dict):
+        issues.append("manifest summary missing or malformed")
+    else:
+        want_categories = {k: categories[k] for k in sorted(categories)}
+        want_bytes = {k: category_bytes[k] for k in sorted(category_bytes)}
+        if summary.get("files") != len(files):
+            issues.append(
+                f"manifest summary file count mismatch: "
+                f"{summary.get('files')!r} != {len(files)}"
+            )
+        if summary.get("total_bytes") != total_bytes:
+            issues.append(
+                f"manifest summary total_bytes mismatch: "
+                f"{summary.get('total_bytes')!r} != {total_bytes}"
+            )
+        if summary.get("categories") != want_categories:
+            issues.append("manifest summary categories mismatch")
+        if summary.get("category_bytes") != want_bytes:
+            issues.append("manifest summary category_bytes mismatch")
+    return issues
+
+
+def verify_manifest_report(
     manifest: dict,
     root: Path | str = ROOT,
     *,
     skip_unexpected: bool = False,
     manifest_path: Path | str | None = None,
-) -> list[str]:
-    """Verify files on disk against a manifest; return sorted issue strings."""
+) -> tuple[list[str], dict]:
+    """Verify a manifest and return ``(issues, classification_report)``."""
     root = Path(root).resolve()
     issues: list[str] = []
-    if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA:
-        return [f"unsupported manifest schema: {manifest.get('schema')!r}"]
+    report: dict = {"root": str(root), "skipped_unexpected": bool(skip_unexpected)}
+    if not isinstance(manifest, dict):
+        return ["unsupported manifest schema: None"], report
+    if manifest.get("schema") != SCHEMA:
+        return [f"unsupported manifest schema: {manifest.get('schema')!r}"], report
     if manifest.get("license") != LICENSE_ID:
         issues.append(f"unexpected manifest license: {manifest.get('license')!r}")
 
     files = manifest.get("files")
     if not isinstance(files, list):
-        return sorted(set(issues + ["manifest has no files list"]))
+        return sorted(set(issues + ["manifest has no files list"])), report
+
+    issues.extend(_manifest_structure_issues(manifest))
 
     paths: list[str] = []
     expected: set[str] = set()
+    entries_by_path: dict[str, dict] = {}
     for item in files:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             issues.append("malformed file entry in manifest")
@@ -698,17 +1016,51 @@ def verify_manifest(
         if rel in expected:
             issues.append(f"duplicate manifest path: {rel}")
         expected.add(rel)
-        artifact = item.get("category") == "artifact"
-        safe = _safe_rel_path(rel, allow_build=artifact)
-        if safe is None or safe != rel:
-            issues.append(f"unsafe manifest path: {rel}")
+        entries_by_path[rel] = item
+        sha = item.get("sha256")
+        size = item.get("size")
+        category = item.get("category")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            issues.append(f"malformed manifest digest: {rel}")
+        if (not isinstance(size, int) or isinstance(size, bool) or size < 0):
+            issues.append(f"malformed manifest size: {rel}")
+        if category not in VALID_CATEGORIES:
+            issues.append(f"malformed manifest category: {rel}")
+        if not isinstance(item.get("executable"), bool):
+            issues.append(f"malformed manifest executable flag: {rel}")
+        if not isinstance(item.get("required"), bool):
+            issues.append(f"malformed manifest required flag: {rel}")
+        if is_legacy_excluded(rel):
+            issues.append(f"extra manifest entry (legacy excluded): {rel}")
+
+    if paths != sorted(paths):
+        issues.append("manifest file ordering is not deterministic (not path-sorted)")
+
+    for required in REQUIRED_PATHS:
+        if required not in expected:
+            issues.append(f"missing required manifest entry: {required}")
+        elif entries_by_path[required].get("required") is not True:
+            issues.append(f"required path not marked required: {required}")
+
+    for item in files:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             continue
-        path = root / rel
-        if not path.is_file() or path.is_symlink():
+        rel = item["path"]
+        artifact = item.get("category") == "artifact"
+        if (not artifact and item.get("category") in VALID_CATEGORIES
+                and item.get("category") != classify(rel)):
+            issues.append(f"manifest category mismatch: {rel}")
+        path, path_issue = _resolve_release_path(root, rel, allow_build=artifact)
+        if path_issue is not None:
+            issues.append(path_issue)
+            continue
+        if path is None or not path.is_file():
             if artifact:
                 issues.append(f"missing artifact: {rel}")
             else:
                 issues.append(f"missing file: {rel}")
+            if rel == "LICENSE":
+                issues.append("missing required licence: LICENSE")
             continue
         try:
             info = _hash_and_inspect(path, artifact=artifact)
@@ -725,28 +1077,67 @@ def verify_manifest(
             if want_exec != got_exec:
                 issues.append(f"modified file (mode mismatch): {rel}")
         info["executable"] = os.access(path, os.X_OK)
-        policy = _check_policy(rel, info, artifact=artifact)
-        issues.extend(policy)
+        issues.extend(_check_policy(rel, info, artifact=artifact))
+        if rel == "LICENSE":
+            try:
+                lic_text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                lic_text = ""
+            if "Apache License" not in lic_text or "Version 2.0" not in lic_text:
+                issues.append("LICENSE is not Apache License 2.0")
 
-    if paths != sorted(paths):
-        issues.append("manifest file ordering is not deterministic (not path-sorted)")
-
+    skip_rels: set[str] = set()
+    if manifest_path is not None and str(manifest_path) != "-":
+        try:
+            mp = Path(manifest_path).resolve()
+            skip_rels.add(mp.relative_to(root).as_posix())
+        except (OSError, ValueError):
+            pass
+    classification = classify_tree(root, manifest, ignore_paths=skip_rels)
+    report.update(classification)
+    report["manifest_files"] = len(files)
     if not skip_unexpected:
-        skip_abs: Path | None = None
-        if manifest_path is not None and str(manifest_path) != "-":
-            skip_abs = Path(manifest_path).resolve()
-        submodule_roots = {
-            str(item.get("path", "")) for item in manifest.get("submodules", [])
-            if isinstance(item, dict)
-        }
-        for rel in _iter_tree_files(root, submodule_roots):
-            full = (root / rel).resolve()
-            if skip_abs is not None and full == skip_abs:
+        for rel in classification["tracked_modifications"]:
+            status = classification["tracked_status"].get(rel, "")
+            suffix = f" ({status})" if status else ""
+            issues.append(f"modified tracked file: {rel}{suffix}")
+        symlink_set = set(classification["symlinks"])
+        for rel in classification["untracked_files"]:
+            if rel in skip_rels:
                 continue
-            if rel not in expected:
+            if rel in symlink_set:
+                issues.append(f"unexpected symlink: {rel}")
+            elif rel in expected:
+                issues.append(f"untracked manifest entry: {rel}")
+            else:
                 issues.append(f"unexpected file: {rel}")
+        for rel in classification["missing_manifest_entries"]:
+            issues.append(
+                f"missing manifest entry: {rel} (tracked file not in manifest)"
+            )
+        for rel in classification["extra_manifest_entries"]:
+            if is_legacy_excluded(rel):
+                continue
+            issues.append(
+                f"extra manifest entry: {rel} (not tracked in repository)"
+            )
+    return sorted(set(issues)), report
 
-    return sorted(set(issues))
+
+def verify_manifest(
+    manifest: dict,
+    root: Path | str = ROOT,
+    *,
+    skip_unexpected: bool = False,
+    manifest_path: Path | str | None = None,
+) -> list[str]:
+    """Verify files on disk against a manifest; return sorted issue strings."""
+    issues, _report = verify_manifest_report(
+        manifest, root,
+        skip_unexpected=skip_unexpected,
+        manifest_path=manifest_path,
+    )
+    return issues
 
 
 def stage_bundle(
@@ -758,7 +1149,10 @@ def stage_bundle(
 ) -> Path:
     """Materialize the manifest into ``out_dir`` plus ``manifest.json``."""
     source_root = Path(source_root).resolve()
-    out = Path(out_dir).resolve()
+    out_raw = Path(out_dir)
+    if out_raw.is_symlink():
+        raise ManifestError(f"bundle output must not be a symlink: {out_raw}")
+    out = out_raw.resolve()
     if out.exists():
         if not out.is_dir():
             raise ManifestError(f"bundle output is not a directory: {out}")
@@ -783,11 +1177,22 @@ def stage_bundle(
 
     for item in sorted(manifest.get("files", []), key=lambda e: e["path"]):
         rel = item["path"]
-        src = source_root / rel
-        if not src.is_file() or src.is_symlink():
+        if rel == ARCHIVE_MANIFEST_NAME:
+            raise ManifestError(
+                f"manifest path collides with bundle metadata: {rel}"
+            )
+        artifact = item.get("category") == "artifact"
+        src, path_issue = _resolve_release_path(
+            source_root, rel, allow_build=artifact
+        )
+        if path_issue is not None:
+            raise ManifestError(path_issue)
+        if src is None or not src.is_file():
             raise ManifestError(f"missing source file while staging: {rel}")
         dst = out / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.is_symlink():
+            raise ManifestError(f"bundle destination is a symlink: {rel}")
         shutil.copyfile(src, dst)
         os.chmod(dst, 0o755 if item.get("executable") else 0o644)
         # Reproducible bundle: normalize mtimes away from wall-clock time.
@@ -797,6 +1202,282 @@ def stage_bundle(
     os.chmod(manifest_path, 0o644)
     os.utime(manifest_path, (0, 0))
     return manifest_path
+
+
+class _HashingSink:
+    """Streaming writer that also computes SHA-256 (optionally backed by a file)."""
+
+    def __init__(self, raw=None) -> None:
+        self.raw = raw
+        self.hasher = hashlib.sha256()
+        self.offset = 0
+
+    def write(self, data: bytes) -> int:
+        self.hasher.update(data)
+        self.offset += len(data)
+        if self.raw is not None:
+            self.raw.write(data)
+        return len(data)
+
+    def tell(self) -> int:
+        return self.offset
+
+    def flush(self) -> None:
+        if self.raw is not None:
+            self.raw.flush()
+
+    def hexdigest(self) -> str:
+        return self.hasher.hexdigest()
+
+
+class _VerifyingReader:
+    """File reader that hashes bytes as tarfile streams them."""
+
+    def __init__(self, handle) -> None:
+        self.handle = handle
+        self.hasher = hashlib.sha256()
+        self.count = 0
+
+    def read(self, size: int = -1) -> bytes:
+        data = self.handle.read(size)
+        if data:
+            self.hasher.update(data)
+            self.count += len(data)
+        return data
+
+
+def _archive_tarinfo(name: str, size: int, executable: bool) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.size = size
+    info.mtime = 0
+    info.mode = 0o755 if executable else 0o644
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    info.type = tarfile.REGTYPE
+    info.linkname = ""
+    return info
+
+
+def _write_bundle_archive(
+    manifest: dict,
+    source_root: Path | str,
+    out_path: Path | str | None = None,
+) -> tuple[str, int]:
+    """Write (or digest) a deterministic USTAR archive of the manifest payload.
+
+    Entries are path-sorted (including ``manifest.json``), timestamps are fixed
+    to 0, uid/gid are 0 with empty user/group names, and modes are normalized
+    from the manifest executable bit (0644/0755).  No symlinks are followed or
+    archived.
+    """
+    source_root = Path(source_root).resolve()
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
+        raise ManifestError("cannot archive an invalid manifest")
+    listed: dict[str, dict] = {}
+    for item in manifest["files"]:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            raise ManifestError("malformed file entry in manifest")
+        rel = item["path"]
+        if rel in listed:
+            raise ManifestError(f"duplicate manifest path: {rel}")
+        listed[rel] = item
+    if ARCHIVE_MANIFEST_NAME in listed:
+        raise ManifestError(
+            f"manifest path collides with archive metadata: {ARCHIVE_MANIFEST_NAME}"
+        )
+    manifest_bytes = canonical_json(manifest).encode("utf-8")
+    names = sorted([ARCHIVE_MANIFEST_NAME, *listed])
+
+    raw_file = None
+    tmp_path: Path | None = None
+    try:
+        if out_path is not None:
+            out = Path(out_path)
+            if out.is_symlink():
+                raise ManifestError(f"archive output must not be a symlink: {out}")
+            out = out.resolve()
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = out.with_name(out.name + ".tmp")
+            raw_file = open(tmp_path, "wb")
+            sink = _HashingSink(raw_file)
+        else:
+            sink = _HashingSink()
+        with tarfile.open(
+            fileobj=sink, mode="w", format=ARCHIVE_FORMAT, encoding="utf-8"
+        ) as tf:
+            for name in names:
+                if name == ARCHIVE_MANIFEST_NAME:
+                    info = _archive_tarinfo(name, len(manifest_bytes), False)
+                    tf.addfile(info, io.BytesIO(manifest_bytes))
+                    continue
+                item = listed[name]
+                artifact = item.get("category") == "artifact"
+                rel = item["path"]
+                src, path_issue = _resolve_release_path(
+                    source_root, rel, allow_build=artifact
+                )
+                if path_issue is not None:
+                    raise ManifestError(path_issue)
+                if src is None or not src.is_file():
+                    raise ManifestError(f"missing source file while archiving: {rel}")
+                expected_size = item.get("size")
+                expected_sha = item.get("sha256")
+                if not isinstance(expected_size, int) or expected_size < 0:
+                    raise ManifestError(f"invalid manifest size: {rel}")
+                if not isinstance(expected_sha, str):
+                    raise ManifestError(f"invalid manifest digest: {rel}")
+                st = src.stat()
+                if st.st_size != expected_size:
+                    raise ManifestError(f"source size mismatch while archiving: {rel}")
+                executable = bool(item.get("executable"))
+                info = _archive_tarinfo(name, expected_size, executable)
+                with open(src, "rb") as handle:
+                    reader = _VerifyingReader(handle)
+                    tf.addfile(info, reader)
+                    if reader.count != expected_size:
+                        raise ManifestError(
+                            f"short read while archiving: {rel}"
+                        )
+                    if reader.hasher.hexdigest() != expected_sha:
+                        raise ManifestError(
+                            f"source digest mismatch while archiving: {rel}"
+                        )
+        sink.flush()
+        digest = sink.hexdigest()
+        archive_size = sink.offset
+        if raw_file is not None:
+            raw_file.flush()
+            os.fsync(raw_file.fileno())
+            raw_file.close()
+            raw_file = None
+            assert tmp_path is not None and out_path is not None
+            final = Path(out_path).resolve()
+            os.replace(tmp_path, final)
+            tmp_path = None
+            os.chmod(final, 0o644)
+            os.utime(final, (0, 0))
+        return digest, archive_size
+    finally:
+        if raw_file is not None:
+            raw_file.close()
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def create_bundle_archive(
+    manifest: dict, source_root: Path | str, archive_path: Path | str
+) -> str:
+    """Create a deterministic source bundle archive and return its SHA-256."""
+    digest, _size = _write_bundle_archive(
+        manifest, source_root, out_path=archive_path
+    )
+    return digest
+
+
+def archive_digest(manifest: dict, source_root: Path | str) -> str:
+    """Return the deterministic archive SHA-256 without writing a file."""
+    digest, _size = _write_bundle_archive(manifest, source_root, out_path=None)
+    return digest
+
+
+def verify_bundle_archive(
+    archive_path: Path | str,
+    manifest: dict,
+    *,
+    expected_sha256: str | None = None,
+) -> list[str]:
+    """Verify a deterministic archive's digest, ordering, modes and contents."""
+    issues: list[str] = []
+    path = Path(archive_path)
+    try:
+        hasher = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(HASH_CHUNK), b""):
+                hasher.update(chunk)
+        actual_digest = hasher.hexdigest()
+    except OSError as exc:
+        return [f"cannot read bundle archive: {exc}"]
+    if expected_sha256 is not None and actual_digest != expected_sha256:
+        issues.append(
+            f"bundle archive digest mismatch: {actual_digest} != {expected_sha256}"
+        )
+
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, list):
+        return sorted(set(issues + ["manifest has no files list"]))
+    listed = {
+        item["path"]: item for item in files
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
+    expected_names = sorted([ARCHIVE_MANIFEST_NAME, *listed])
+    try:
+        with tarfile.open(path, "r:") as tf:
+            members = tf.getmembers()
+            names = [member.name for member in members]
+            if names != sorted(names):
+                issues.append("bundle archive ordering is not deterministic")
+            if len(set(names)) != len(names):
+                issues.append("bundle archive contains duplicate entries")
+            for name in sorted(set(names) - set(expected_names)):
+                issues.append(f"unexpected archive member: {name}")
+            for name in sorted(set(expected_names) - set(names)):
+                issues.append(f"missing archive member: {name}")
+            manifest_bytes = canonical_json(manifest).encode("utf-8")
+            for member in members:
+                name = member.name
+                if not member.isfile():
+                    issues.append(f"archive member is not a regular file: {name}")
+                    continue
+                if member.mtime != 0:
+                    issues.append(f"archive member mtime not normalized: {name}")
+                if (member.uid != 0 or member.gid != 0
+                        or member.uname != "" or member.gname != ""):
+                    issues.append(f"archive member owner not normalized: {name}")
+                if name == ARCHIVE_MANIFEST_NAME:
+                    want_mode = 0o644
+                    try:
+                        data = tf.extractfile(member).read()
+                    except (KeyError, OSError) as exc:
+                        issues.append(f"cannot read archive manifest: {exc}")
+                        continue
+                    if data != manifest_bytes:
+                        issues.append("archive manifest differs from manifest input")
+                else:
+                    item = listed.get(name)
+                    if item is None:
+                        continue
+                    executable = bool(item.get("executable"))
+                    want_mode = 0o755 if executable else 0o644
+                    try:
+                        handle = tf.extractfile(member)
+                    except (KeyError, OSError) as exc:
+                        issues.append(f"cannot read archive member: {name} ({exc})")
+                        continue
+                    if handle is None:
+                        issues.append(f"cannot read archive member: {name}")
+                        continue
+                    h = hashlib.sha256()
+                    size = 0
+                    for chunk in iter(lambda: handle.read(HASH_CHUNK), b""):
+                        h.update(chunk)
+                        size += len(chunk)
+                    if size != item.get("size"):
+                        issues.append(f"archive member size mismatch: {name}")
+                    if h.hexdigest() != item.get("sha256"):
+                        issues.append(f"archive member digest mismatch: {name}")
+                if member.mode != want_mode:
+                    issues.append(
+                        f"archive member mode mismatch: {name} "
+                        f"({oct(member.mode)} != {oct(want_mode)})"
+                    )
+    except (tarfile.TarError, OSError) as exc:
+        issues.append(f"cannot read bundle archive: {exc}")
+    return sorted(set(issues))
 
 
 # ---------------------------------------------------------------------------
@@ -823,11 +1504,13 @@ def _cmd_build(args: argparse.Namespace) -> int:
     if path is not None:
         print(f"release manifest: {path}")
     print(
-        "files={files} bytes={total_bytes} legacy_excluded={legacy_excluded}".format(
+        "files={files} bytes={total_bytes} legacy_excluded={legacy_excluded} "
+        "manifest_sha256={digest}".format(
             **{
                 "files": manifest["summary"]["files"],
                 "total_bytes": manifest["summary"]["total_bytes"],
                 "legacy_excluded": manifest["policy"]["legacy_excluded_count"],
+                "digest": manifest_digest(manifest),
             }
         ),
         file=sys.stderr if args.out == "-" else sys.stdout,
@@ -835,45 +1518,95 @@ def _cmd_build(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_verify(args: argparse.Namespace) -> int:
-    manifest_path = Path(args.manifest).resolve()
+def _load_manifest(manifest_arg: str) -> tuple[dict | None, str | None]:
+    manifest_path = Path(manifest_arg).resolve()
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        print(f"ERROR: cannot read manifest: {exc}", file=sys.stderr)
+        return None, f"cannot read manifest: {exc}"
+    return manifest, None
+
+
+def _file_sha256(path: Path) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(HASH_CHUNK), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    manifest_path = Path(args.manifest).resolve()
+    manifest, load_error = _load_manifest(args.manifest)
+    if load_error is not None or manifest is None:
+        print(f"ERROR: {load_error or 'cannot read manifest'}", file=sys.stderr)
         return 1
-    issues = verify_manifest(
+    issues, report = verify_manifest_report(
         manifest,
         Path(args.root).resolve(),
         skip_unexpected=args.skip_unexpected,
         manifest_path=manifest_path,
     )
+    archive_digest_value: str | None = None
+    if args.archive:
+        archive_path = Path(args.archive).resolve()
+        issues.extend(verify_bundle_archive(
+            archive_path, manifest, expected_sha256=args.archive_sha256
+        ))
+        archive_digest_value = _file_sha256(archive_path)
+    elif args.archive_sha256:
+        issues.append("--archive-sha256 requires --archive")
     if args.check_git:
         root = Path(args.root).resolve()
         try:
             rev = git_revision(root)
             if rev["dirty"]:
-                issues.append("dirty git tree: " + ", ".join(rev["dirty_files"][:8]))
+                issues.append(
+                    "dirty git tree: " + ", ".join(rev["dirty_files"][:8])
+                )
             if args.trailer:
                 issues.extend(check_commit_trailer(rev["body"], args.trailer))
-            recorded = (manifest.get("revision") or {}).get("commit")
+            revision = manifest.get("revision") if isinstance(manifest, dict) else None
+            if not isinstance(revision, dict):
+                revision = {}
+            recorded = revision.get("commit")
             if recorded and rev["commit"] != recorded:
                 issues.append(
                     f"manifest commit {recorded[:12]} != HEAD {rev['commit'][:12]}"
                 )
+            recorded_tree = revision.get("tree")
+            if recorded_tree and rev["tree"] != recorded_tree:
+                issues.append(
+                    f"manifest tree {recorded_tree[:12]} != HEAD {rev['tree'][:12]}"
+                )
         except ManifestError as exc:
             issues.append(str(exc))
-        issues = sorted(set(issues))
+    issues = sorted(set(issues))
     if issues:
         for issue in issues:
             print(f"ERROR: {issue}", file=sys.stderr)
         print(f"release manifest verification FAILED with {len(issues)} issue(s)",
               file=sys.stderr)
         return 1
-    print(
-        f"release manifest verified: files={len(manifest.get('files', []))} "
-        f"path={manifest_path}"
+    files = len(manifest.get("files", []))
+    summary = manifest.get("summary") if isinstance(manifest.get("summary"), dict) else {}
+    total_bytes = summary.get("total_bytes", 0)
+    tracked_mods = len(report.get("tracked_modifications", []))
+    untracked = len(report.get("untracked_files", []))
+    ignored = len(report.get("ignored_artifacts", []))
+    line = (
+        f"release manifest verified: files={files} bytes={total_bytes} "
+        f"manifest_sha256={manifest_digest(manifest)} "
+        f"tracked_modifications={tracked_mods} untracked={untracked} "
+        f"ignored_artifacts={ignored}"
     )
+    if args.archive:
+        line += f" archive_sha256={archive_digest_value}"
+    line += f" path={manifest_path}"
+    print(line)
     return 0
 
 
@@ -908,10 +1641,78 @@ def _cmd_bundle(args: argparse.Namespace) -> int:
         for issue in verify:
             print(f"ERROR: {issue}", file=sys.stderr)
         return 1
+    archive_path: Path | None = None
+    try:
+        if args.archive:
+            archive_path = Path(args.archive).resolve()
+            digest = create_bundle_archive(manifest, source_root, archive_path)
+            archive_issues = verify_bundle_archive(
+                archive_path, manifest, expected_sha256=digest
+            )
+            if archive_issues:
+                raise ManifestError("; ".join(archive_issues))
+        else:
+            digest = archive_digest(manifest, source_root)
+        if args.verify_twice:
+            digest2 = archive_digest(manifest, source_root)
+            if digest2 != digest:
+                raise ManifestError(
+                    f"non-reproducible bundle archive digest: {digest} != {digest2}"
+                )
+    except (ManifestError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(
         f"release bundle: {Path(args.out_dir).resolve()} "
         f"({manifest['summary']['files']} files, "
         f"{manifest['summary']['total_bytes']} bytes)"
+    )
+    archive_note = f" archive={archive_path}" if archive_path else ""
+    print(
+        f"bundle archive: sha256={digest} "
+        f"entries={manifest['summary']['files'] + 1} "
+        f"manifest_sha256={manifest_digest(manifest)}"
+        f"{archive_note}"
+    )
+    return 0
+
+
+def _cmd_archive(args: argparse.Namespace) -> int:
+    manifest, load_error = _load_manifest(args.manifest)
+    if load_error is not None or manifest is None:
+        print(f"ERROR: {load_error or 'cannot read manifest'}", file=sys.stderr)
+        return 1
+    if not isinstance(manifest, dict):
+        print("ERROR: unsupported manifest schema: None", file=sys.stderr)
+        return 1
+    if manifest.get("schema") != SCHEMA:
+        print(
+            f"ERROR: unsupported manifest schema: "
+            f"{manifest.get('schema')!r}",
+            file=sys.stderr,
+        )
+        return 1
+    out = Path(args.out).resolve()
+    try:
+        digest = create_bundle_archive(manifest, Path(args.root).resolve(), out)
+        issues = verify_bundle_archive(
+            out, manifest, expected_sha256=args.expected_sha256 or digest
+        )
+        if args.verify_twice:
+            second = archive_digest(manifest, Path(args.root).resolve())
+            if second != digest:
+                issues.append(
+                    f"non-reproducible bundle archive digest: {digest} != {second}"
+                )
+        if issues:
+            raise ManifestError("; ".join(issues))
+    except (ManifestError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"bundle archive: {out} sha256={digest} "
+        f"entries={len(manifest.get('files', [])) + 1} "
+        f"manifest_sha256={manifest_digest(manifest)}"
     )
     return 0
 
@@ -958,8 +1759,25 @@ def main(argv: list[str] | None = None) -> int:
                         help="do not scan for files absent from the manifest")
     verify.add_argument("--check-git", action="store_true",
                         help="also require a clean tree, matching HEAD and trailer")
+    verify.add_argument("--archive", default=None,
+                        help="also verify a deterministic bundle archive against "
+                             "the manifest")
+    verify.add_argument("--archive-sha256", default=None,
+                        help="expected SHA-256 for --archive")
     verify.add_argument("--trailer", default=DEFAULT_TRAILER)
     verify.set_defaults(func=_cmd_verify)
+
+    archive = sub.add_parser(
+        "archive", help="create/verify a deterministic normalized source archive"
+    )
+    archive.add_argument("--manifest", required=True)
+    archive.add_argument("--root", default=str(ROOT))
+    archive.add_argument("--out", required=True)
+    archive.add_argument("--expected-sha256", default=None)
+    archive.add_argument("--verify-twice", action="store_true",
+                         help="recompute the archive digest independently and "
+                              "require an identical result")
+    archive.set_defaults(func=_cmd_archive)
 
     bundle = sub.add_parser(
         "bundle", help="materialize the manifest files plus manifest.json"
@@ -968,6 +1786,11 @@ def main(argv: list[str] | None = None) -> int:
     bundle.add_argument("--out-dir", default=str(ROOT / "build" / "release-bundle"))
     bundle.add_argument("--force", action="store_true",
                         help="replace the contents of a non-empty --out-dir")
+    bundle.add_argument("--archive", default=None,
+                        help="also write a deterministic source archive")
+    bundle.add_argument("--verify-twice", action="store_true",
+                        help="recompute the archive digest independently and "
+                             "require an identical result")
     bundle.set_defaults(func=_cmd_bundle)
 
     args = ap.parse_args(argv)
