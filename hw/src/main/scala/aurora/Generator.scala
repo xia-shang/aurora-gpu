@@ -29,6 +29,7 @@ object Generator extends App {
   println(s"[aurora] config: numCU=${simConfig.numCU} " +
     s"clusterCUs=${simConfig.clusterCUs} clusters=${simConfig.numClusters} " +
     s"warpsPerCU=${simConfig.warpsPerCU} " +
+    s"schedulers=${simConfig.schedulers} " +
     s"gto=${simConfig.gto} backgroundMemory=${simConfig.backgroundMemory} " +
     s"lsuSlots=${simConfig.lsuSlots} " +
     s"smemBanks=${simConfig.smemBanks} useL2=${simConfig.useL2} " +

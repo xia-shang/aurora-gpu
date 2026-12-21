@@ -1946,12 +1946,30 @@ SKIP when the simulator is not built.
   "cus": [{"cu": 0, "metrics": {"...": 0}, "warp_issued": [16],
            "pc_hist": [[0, 1]], "l1": {"...": 0}, "icache": {"...": 0},
            "trace": {"count": 1, "capacity": 512, "overflow": false}}],
+  "scheduler_shell": {"enabled": false, "schedulers": 1,
+                      "warps_per_scheduler": 2, "cus": 1,
+                      "eligible": [0, 0, 0, 0], "grants": [0, 0, 0, 0],
+                      "issues": [0, 0, 0, 0], "stalls": [0, 0, 0, 0]},
   "workgroups": [{"wg": 0, "cu": 0, "kernel": 1, "start": 22, "end": 223,
                   "fault": false}],
   "pc_hist": [[0, 1]],
   "api_spans": []
 }
 ```
+
+The `scheduler_shell` object is populated by the opt-in A3.4a
+`AURORA_SCHEDULERS=2|4` profile from an optional top-level debug port (no new
+MMIO window; the default `schedulers=1` build omits the port and reports
+`enabled: false` with zero arrays). For an opt-in build, `schedulers`,
+`warps_per_scheduler` and `cus` report the configured geometry and each
+`eligible`/`grants`/`issues`/`stalls` array holds up to four scheduler slots
+(unused slots zero), summed across CUs: eligible = ready warp-cycles offered to
+that scheduler, grants = enabled cycles with a ready local candidate, issues =
+fired shared issue slots won, stalls = ready local candidates not issued
+(arbitration or pipeline stall). Their sums match the existing aggregate
+`smsp__scheduler_eligible_warp_cycles` and `smsp__inst_executed` counters; the
+shell adds no issue slot or MMIO window and leaves all default counters and
+ABI unchanged. See docs/06 §9 for the full-RTL differential evidence.
 
 `api_spans` is the overlay hook for the software side: a Vulkan/ICD trace can
 append `{"name": "vkQueueSubmit", "start": <cycle-or-ns>, "end": ..., "row":

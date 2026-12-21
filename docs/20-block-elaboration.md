@@ -111,7 +111,7 @@ modules and the stubs declare exactly the same bundle:
 | `GpuMcuIO(c)` | `GpuMcu`, `GpuMcuBlackBox` | `GpuMcu` | `host` (flipped `HostBus`), `mem`, `iommuMem`, `iommuPtMem`, `cp` (`McuCpCtrl`), `cpStatus` (`McuCpStatus`), `cpOwner`, `irq`, `gpuLaunch`, `gpuStatus`, `dbgTrap` |
 | `CommandProcessorIO(c)` | `CommandProcessor`, `CommandProcessorBlackBox` | `CP` | `rings` (4 × `CpRingConfig`), `ringStatus`, `irq`, `busy`, `activeCtx`, `clockCount`, `scratch`, `mem`, `launch`, `wgDone`, `raster` (`RasterCtl`), `rop` (`RopCtl`), `ropPassed`, `copyReadPolicy`/`copyWritePolicy` (G4.2g.3 3-bit COPY/FILL line hints) |
 | `ROPIO(c)` | `ROP`, `ROPBlackBox` | `ROP` | `start`, `cfg` (`RopConfig`), `busy`, `done`, `passed`, `fault`, `mem` |
-| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `sharedMmuReq`/`sharedMmuResp` (only with `sharedMmu`), `sharedTexReq`/`sharedTexResp`/`sharedTexStats` (only with `sharedL1t`), `tmuSliceStats` (only with `tmuSlices > 1`), `clockCount`, `coalesceEn`, `rfCollectorEn`/`rfClear` (G3.2/G3.1b opt-in RF control), `scalarExportReq`/`scalarExportEnable`/`scalarClear`/`scalarPerf` (only with A3.2 `scalarExport`), `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`, including the 12 G3.2/G3.1b RF evidence counters), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
+| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `sharedMmuReq`/`sharedMmuResp` (only with `sharedMmu`), `sharedTexReq`/`sharedTexResp`/`sharedTexStats` (only with `sharedL1t`), `tmuSliceStats` (only with `tmuSlices > 1`), `clockCount`, `coalesceEn`, `rfCollectorEn`/`rfClear` (G3.2/G3.1b opt-in RF control), `scalarExportReq`/`scalarExportEnable`/`scalarClear`/`scalarPerf` (only with A3.2 `scalarExport`), `schedShellPerf` (only with A3.4a `schedulers > 1`, 16 optional per-scheduler counter fields; default CU ABI unchanged), `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`, including the 12 G3.2/G3.1b RF evidence counters), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
 
 `L2Stats`, `CuPerfCounters` (with its `Vec(c.warpsPerCU, …)`), `CuDebug` and
 `CuMmuConfig` were extracted for the same reason: a nested anonymous bundle in
@@ -853,8 +853,15 @@ scope (see the MMU limitation below).
   directories; the A3.2 opt-in scalar/export profile
   (`AURORA_SCALAR_EXPORT=1`) likewise selects `build/rtl-scalar`,
   `build/rtl-blocks-scalar` and `build/obj_dir_scalar/aurora_sim_scalar`
-  (and is rejected when combined with other opt-in profiles); other profiles
-  should be built in place only with `--force`.
+  (and is rejected when combined with other opt-in profiles); the A3.4a
+  multi-scheduler warp shell (`AURORA_SCHEDULERS=2|4`, with `AURORA_WARPS`
+  >= schedulers and divisible; optionally combined with `AURORA_RF_BANKS`/
+  `AURORA_OP_COLLECTOR_ENTRIES`, which adds a `-rf<B>e<E>` suffix) selects
+  `build/rtl-sched<S>...`, `build/rtl-blocks-sched<S>...` and
+  `build/obj_dir_sched<S>.../aurora_sim_sched<S>...` and is rejected with
+  other opt-in profiles; invalid scheduler counts/warp geometry reject
+  before elaboration; other profiles should be built in place only with
+  `--force`.
   `AURORA_SIM_NAME`) or pass `--force` when switching switches in place.
   The G4.2g memory controller is likewise top-only and opt-in
   (`AURORA_MEMCTL=1`): when off, `MemController.scala` is not instantiated
@@ -887,13 +894,18 @@ scope (see the MMU limitation below).
   a cluster do not share an LDS, register file, export path or SIMD datapath.
   The wide model has 2 CU instances of the same `CU` module and the ABI check
   requires every instance's port set to match. True per-SIMD32 datapaths,
-  full scalar/uniform scheduler split, full 64+/256 KiB physical RF banking,
-  per-lane fragment export bus and wave64 remain future A3 work; the bounded
-  opt-in index-banked vector RF / operand collector (`rfBanks`,
-  `operandCollectorEntries`) and the bounded opt-in scalar ALU + scalar
-  export bus (`scalarExport`, separate `CU` ports only in that profile) add
-  small CU/RTL state in their opt-in profiles and leave the default CU
-  elaboration/cycle contracts unchanged.
+  full scalar/uniform scheduler split, 64+ GPR/thread physical RF, per-lane
+  fragment export bus, wave64 and a physical four-scheduler SM remain future
+  A3 work; the bounded opt-in index-banked vector RF / operand collector
+  (`rfBanks`, `operandCollectorEntries`), the bounded opt-in scalar ALU +
+  scalar export bus (`scalarExport`) and the bounded opt-in multi-scheduler
+  warp shell (`schedulers=2|4`; separate optional `CU` `schedShellPerf` port
+  only in that profile, plus an optional top-level debug evidence port and
+  `scheduler_shell` perf JSON object; no new MMIO window) add small CU/RTL
+  state in their opt-in profiles and leave the default CU elaboration/cycle
+  contracts unchanged. The scheduler shell is 2/4 scheduler contexts
+  time-multiplexed over the existing single shared issue slot, not four
+  physical SIMD32 datapaths or a full four-scheduler SM.
 * **Shared submodule collision (MMU).** `GpuMcu.sv` contains a
   `DeviceIommu`/`MMU` instance. The G4.4 continuation invalidation protocol
   adds four external device-IOMMU invalidation/ack ports to `GpuMcuIO`

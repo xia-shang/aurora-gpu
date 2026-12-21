@@ -44,6 +44,9 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     core.io.scalarClear.get := io.scalarClear.get
     io.scalarPerf.get := core.io.scalarPerf.get
   }
+  if (c.schedulers > 1) {
+    io.schedShellPerf.get := core.io.schedShellPerf.get
+  }
   core.io.perfClear := io.perfClear
   core.io.perfPcIndex := io.perfPcIndex
   core.io.gpuFenceAck := io.gpuFenceAck

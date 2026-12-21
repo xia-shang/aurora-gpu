@@ -62,6 +62,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val scalarExportEnable =
       if (c.scalarExport) Some(Input(Bool())) else None
     val scalarClear = if (c.scalarExport) Some(Input(Bool())) else None
+    /** A3.4a opt-in multi-scheduler shell per-scheduler counters. */
+    val schedShellPerf =
+      if (c.schedulers > 1) Some(Output(new SchedShellCuStats)) else None
 
     val ireq = Decoupled(new ICacheReq(c))
     val iresp = Flipped(Decoupled(new ICacheResp))
@@ -318,8 +321,24 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // single source of truth for "this warp has an outstanding memory access";
   // the scheduler picks among the warps whose scoreboard bit is clear.
   val sb = Module(new WarpScoreboard(W))
-  val sched = Module(new WarpScheduler(W,
+  val sched = Module(new WarpSchedulerShell(W, c.schedulers,
     if (c.gto) WarpSchedPolicy.Gto else WarpSchedPolicy.RoundRobin))
+  if (c.schedulers > 1) {
+    val sc = io.schedShellPerf.get
+    for (s <- 0 until 4) {
+      if (s < c.schedulers) {
+        sc.eligible(s) := sched.io.stats.perScheduler(s).eligible
+        sc.grants(s) := sched.io.stats.perScheduler(s).grants
+        sc.issues(s) := sched.io.stats.perScheduler(s).issues
+        sc.stalls(s) := sched.io.stats.perScheduler(s).stalls
+      } else {
+        sc.eligible(s) := 0.U
+        sc.grants(s) := 0.U
+        sc.issues(s) := 0.U
+        sc.stalls(s) := 0.U
+      }
+    }
+  }
   sb.io.flush := io.launch.fire
   sb.io.perfClear := io.perfClear
   sched.io.perfClear := io.perfClear
