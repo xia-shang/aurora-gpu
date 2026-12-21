@@ -98,6 +98,36 @@ class TestServiceSplitModel(unittest.TestCase):
                          (ERR_ARG, 1))
         self.assertEqual(self.m.registers()[4:14], [0] * 10)
 
+    def test_live_update_protocol_opcode_gating_and_failure(self):
+        # G7.5b uses the existing SEC service space (0x60..0x6f) and is gated
+        # by the same ownership/one-shot authorization rules; a handler
+        # failure maps its update status code into isolated SEC evidence.
+        sec = 0x63
+        self.m.control(OP_CLAIM, ao(SVC_SEC, 0x44))
+        self.assertEqual(self.m.gate_service(0x66, 0), (ERR_AUTH, 1))
+        self.assertEqual(self.m.gate_service(0x67, 0), (ERR_AUTH, 1))
+        self.assertEqual(self.m.control(OP_AUTH, ao(SVC_SEC, 0x44)),
+                         (0, 0))
+        self.assertIsNone(self.m.gate_service(sec, 0x3600))
+        # One-shot grant is consumed by the first step.
+        self.assertEqual(self.m.gate_service(0x64, 0), (ERR_AUTH, 1))
+        self.m.complete_service(sec, 0x3600, 0x00040076, 1, 4)
+        regs = self.m.registers()
+        self.assertEqual(regs[14], 0x63044405)  # op/err/owner/latched
+        self.assertEqual(regs[15], 0x01040400)  # 0 acc/4 rej/4 fault/1 auth
+        self.assertEqual(regs[18], 0x01010463)  # service/source1/err4/op63
+        self.assertEqual(regs[19], 0x3600)
+        self.assertEqual(regs[20], 0x01016304)  # source1/sec/op63/err4
+        self.assertEqual(regs[11], 0)           # PM untouched
+        self.assertEqual(regs[4:14], [0] * 10)  # PM evidence isolated
+        self.assertEqual(self.m.control(OP_AUTH, ao(SVC_SEC, 0x44)),
+                         (0, 0))
+        self.assertIsNone(self.m.gate_service(0x66, 0))
+        self.m.complete_service(0x66, 0, 0x00040076, 0)
+        regs = self.m.registers()
+        self.assertEqual(regs[15], 0x02040401)
+        self.assertEqual(regs[16], 0x00010066)  # sec/op66 accept
+
     def test_handler_failure_and_reset(self):
         self.m.control(OP_CLAIM, ao(SVC_SEC, 0x33))
         self.m.control(OP_AUTH, ao(SVC_SEC, 0x33))

@@ -301,7 +301,7 @@ static const u32 sha_iv[8] = {
     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
 };
 static u32 sha_rr(u32 x, u32 n) { return (x >> n) | (x << (32u - n)); }
-static u32 sha_bswap(u32 x)
+static __attribute__((noinline)) u32 sha_bswap(u32 x)
 {
     return (x << 24) | ((x & 0xff00u) << 8) | ((x >> 8) & 0xff00u) |
            (x >> 24);
@@ -363,13 +363,13 @@ static void sha256(u32 addr, u32 len, u32 *out)
  * The aperture adapter turns a 32-bit store into a strobed line beat, so two
  * stores update the two halves atomically enough for the single-threaded
  * firmware (no walker is using the table while it is built). */
-static void pte_write(u32 addr, u32 lo)
+static __attribute__((noinline)) void pte_write(u32 addr, u32 lo)
 {
     MCU_APERTURE(addr) = lo;
     MCU_APERTURE(addr + 4u) = 0u;
 }
 
-static void iommu_set_base(u32 base)
+static __attribute__((noinline)) void iommu_set_base(u32 base)
 {
     MCU_MMIO(MCU_REG_MEM_BASE_LO) = base;
     MCU_MMIO(MCU_REG_MEM_BASE_HI) = 0u;
@@ -766,30 +766,20 @@ static void sched_publish(void)
      * scheduler tick short). Packed state/qstate words are written after the
      * raw evidence so a host polling QSTATE never observes stale counters. */
     volatile u32 *dst = &MCU_MMIO(MCU_REG_A2B_SCHED_QUANTUM);
-    dst[0] = sched_a2b[0]; dst[1] = sched_a2b[1];
-    dst[2] = sched_a2b[2]; dst[3] = sched_a2b[3];
-    dst[4] = sched_a2b[4]; dst[5] = sched_a2b[5];
-    dst[6] = sched_a2b[6]; dst[7] = sched_a2b[7];
-    dst[8] = sched_a2b[8]; dst[9] = sched_a2b[9];
+    for (u32 i = 0; i < A2B_NUM_REGS; i++)
+        dst[i] = sched_a2b[i];
     dst = &MCU_MMIO(MCU_REG_PKT_JOBS);
-    dst[0] = sched_pkt[0]; dst[1] = sched_pkt[1];
-    dst[2] = sched_pkt[2]; dst[3] = sched_pkt[3];
-    dst[4] = sched_pkt[4]; dst[5] = sched_pkt[5];
-    dst[6] = sched_pkt[6]; dst[7] = sched_pkt[7];
-    dst[8] = sched_pkt[8];
+    for (u32 i = 0; i < PKT_NUM_REGS; i++)
+        dst[i] = sched_pkt[i];
     dst = &MCU_MMIO(MCU_REG_SCHED_SUBMITS);
-    dst[0] = sched_regs[SR_SUBMITS_E];
-    dst[1] = sched_regs[SR_DISPATCHES_E];
-    dst[2] = sched_regs[SR_COMPLETIONS_E];
-    dst[3] = sched_regs[SR_PREEMPTIONS_E];
-    dst[4] = sched_regs[SR_FAULTS_E];
+    for (u32 i = 0; i < 5u; i++)
+        dst[i] = sched_regs[i];
     dst = &MCU_MMIO(MCU_REG_SCHED_ORDER);
     dst[0] = sched_regs[SR_ORDER_E];
     dst[1] = sched_regs[SR_CP_IRQS_E];
     dst = &MCU_MMIO(MCU_REG_SCHED_LAST_FAULT);
-    dst[0] = sched_regs[SR_LAST_FAULT_E];
-    dst[1] = sched_regs[SR_PREEMPT_INFO_E];
-    dst[2] = sched_regs[SR_PREEMPT_CYCLES_E];
+    for (u32 i = 0; i < 3u; i++)
+        dst[i] = sched_regs[SR_LAST_FAULT_E + i];
     dst = &MCU_MMIO(MCU_REG_SCHED_STATE);
     dst[0] = sched_regs[SR_STATE_E];
     dst[6] = sched_regs[SR_QSTATE_E];
@@ -839,7 +829,7 @@ static void queue_clear(struct hw_queue *q)
  * record cannot safely continue on the physical CP context, so it is marked
  * FAULT with MCU_QUEUE_FAULT_RESTORE and counted as a restore fault. Invalid
  * descriptors are cleared to EMPTY, counted, and recorded in the fault word. */
-static void persist_save_global(void)
+static __attribute__((noinline)) void persist_save_global(void)
 {
     MCU_MMIO(MCU_REG_PERSIST_GSTATE) = sched_enabled & 1u;
     MCU_MMIO(MCU_REG_PERSIST_QUANTUM) = sched_quantum;
@@ -1905,7 +1895,7 @@ static __attribute__((noinline)) void sched_cmd_persist(u32 arg)
  * or DRAW, the descriptor itself in GPU memory, then installs a packet-mode
  * queue descriptor in the firmware table and arms it READY for the normal
  * scheduler/CP path. The host never writes packet headers or payloads. */
-static void pkt_emit(u32 ring, u32 *off, u32 *np, u32 *nd, u32 op,
+static __attribute__((noinline)) void pkt_emit(u32 ring, u32 *off, u32 *np, u32 *nd, u32 op,
                      u32 count, u32 a, u32 b, u32 c)
 {
     u32 o = *off;
@@ -1977,34 +1967,24 @@ static __attribute__((noinline)) void pkt_job_cmd(u32 arg)
     }
 
     if (kind == MCU_PKT_KIND_DISPATCH) {
+        volatile u32 *dw = &MCU_APERTURE(desc);
         for (u32 i = 0; i < 16u; i++)
-            MCU_APERTURE(desc + 4u * i) = 0u;
-        MCU_APERTURE(desc + 0u) = j[MCU_PKT_DISP_CODE];
-        MCU_APERTURE(desc + 12u) = j[MCU_PKT_DISP_ENTRY];
-        MCU_APERTURE(desc + 16u) = j[MCU_PKT_DISP_CONST];
+            dw[i] = 0u;
+        dw[0] = j[MCU_PKT_DISP_CODE];
+        dw[3] = j[MCU_PKT_DISP_ENTRY];
+        dw[4] = j[MCU_PKT_DISP_CONST];
         for (u32 i = 0; i < 6u; i++)
-            MCU_APERTURE(desc + 32u + 4u * i) =
-                j[MCU_PKT_DISP_GX + i];
+            dw[8u + i] = j[MCU_PKT_DISP_GX + i];
     } else if (kind == MCU_PKT_KIND_DRAW) {
+        volatile u32 *dw = &MCU_APERTURE(desc);
         for (u32 i = 0; i < 32u; i++)
-            MCU_APERTURE(desc + 4u * i) = 0u;
-        u32 jb = MCU_PKT_DRAW_VS_CODE;
-        MCU_APERTURE(desc + 0u) = j[jb + 0u];
-        MCU_APERTURE(desc + 8u) = j[jb + 1u];
-        for (u32 i = 0; i < 6u; i++)
-            MCU_APERTURE(desc + 16u + 4u * i) = j[jb + 2u + i];
-        MCU_APERTURE(desc + 40u) = j[jb + 19u];
-        MCU_APERTURE(desc + 44u) = j[jb + 8u];
-        MCU_APERTURE(desc + 48u) = j[jb + 9u];
-        MCU_APERTURE(desc + 56u) = j[jb + 10u];
-        MCU_APERTURE(desc + 64u) = j[jb + 11u];
-        MCU_APERTURE(desc + 72u) = j[jb + 18u];
-        MCU_APERTURE(desc + 80u) = j[jb + 12u];
-        MCU_APERTURE(desc + 88u) = j[jb + 13u];
-        MCU_APERTURE(desc + 96u) = j[jb + 14u];
-        MCU_APERTURE(desc + 108u) = j[jb + 15u];
-        MCU_APERTURE(desc + 112u) = j[jb + 16u];
-        MCU_APERTURE(desc + 116u) = j[jb + 17u];
+            dw[i] = 0u;
+        static const unsigned char dmap[] = {
+            0,11, 2,12, 4,13, 5,14, 6,15, 7,16, 8,17, 9,18,
+            10,30, 11,19, 12,20, 14,21, 16,22, 18,29,
+            20,23, 22,24, 24,25, 27,26, 28,27, 29,28 };
+        for (u32 i = 0; i < sizeof(dmap); i += 2u)
+            dw[dmap[i]] = j[dmap[i + 1u]];
     } else if (kind == MCU_PKT_KIND_COPY || kind == MCU_PKT_KIND_FILL) {
         u32 jb = MCU_PKT_COPY_SRC_LO;
         u32 nw = (j[jb + 6u] & MCU_PKT_COPY_MODE_LIST) != 0u ? 10u : 7u;
@@ -2127,50 +2107,36 @@ static void handle_power_command(u32 op, u32 arg)
     }
 }
 
-static u32 boot_slot_base(u32 slot)
+#define BOOT_SLOT0_W ((volatile u32 *)&MCU_MMIO(MCU_REG_BOOT_SLOT0))
+#define BOOT_SLOT1_W ((volatile u32 *)&MCU_MMIO(MCU_REG_BOOT_SLOT1))
+#define BOOT_SLOT_BASE(s) (MCU_REG_BOOT_SLOT0 + ((s) ? \
+    (MCU_REG_BOOT_SLOT1 - MCU_REG_BOOT_SLOT0) : 0u))
+#define BOOT_SLOT_FLAGS(s) MCU_MMIO(BOOT_SLOT_BASE(s) + MCU_BOOT_SLOT_FLAGS)
+#define BOOT_SLOT_VER(s) MCU_MMIO(BOOT_SLOT_BASE(s) + MCU_BOOT_SLOT_VERSION)
+#define BOOT_SLOT_LEN(s) MCU_MMIO(BOOT_SLOT_BASE(s) + MCU_BOOT_SLOT_LEN)
+#define BOOT_SLOT_ADDR(s) MCU_MMIO(BOOT_SLOT_BASE(s) + MCU_BOOT_SLOT_ADDR)
+#define BOOT_SLOT_SET_FLAGS(s, v) \
+    (MCU_MMIO(BOOT_SLOT_BASE(s) + MCU_BOOT_SLOT_FLAGS) = (v))
+#define BSLOT_FLAGS(w)  ((w)[0])
+#define BSLOT_VER(w)    ((w)[1])
+#define BSLOT_LEN(w)    ((w)[2])
+#define BSLOT_ADDR(w)   ((w)[3])
+#define BSLOT_HASH(w)   ((w) + 4)
+static int boot_slot_hash_eq(const volatile u32 *h, const u32 *digest)
 {
-    return MCU_REG_BOOT_SLOT0 + (slot ? (MCU_REG_BOOT_SLOT1 -
-                                         MCU_REG_BOOT_SLOT0) : 0u);
-}
-static u32 boot_slot_flags(u32 slot)
-{
-    return MCU_MMIO(boot_slot_base(slot) + MCU_BOOT_SLOT_FLAGS);
-}
-static void boot_slot_set_flags(u32 slot, u32 flags)
-{
-    MCU_MMIO(boot_slot_base(slot) + MCU_BOOT_SLOT_FLAGS) = flags;
-}
-static u32 boot_slot_ver(u32 slot)
-{
-    return MCU_MMIO(boot_slot_base(slot) + MCU_BOOT_SLOT_VERSION);
-}
-static u32 boot_slot_len(u32 slot)
-{
-    return MCU_MMIO(boot_slot_base(slot) + MCU_BOOT_SLOT_LEN);
-}
-static u32 boot_slot_addr(u32 slot)
-{
-    return MCU_MMIO(boot_slot_base(slot) + MCU_BOOT_SLOT_ADDR);
-}
-static int boot_slot_hash_eq(u32 slot, const u32 *digest)
-{
-    u32 b = boot_slot_base(slot) + MCU_BOOT_SLOT_HASH;
     for (u32 i = 0; i < 8u; i++) {
-        if (MCU_MMIO(b + 4u * i) != digest[i])
+        if (h[i] != digest[i])
             return 0;
     }
     return 1;
 }
-static void boot_slot_stage(u32 slot, u32 flags, u32 ver, u32 len,
+static void boot_slot_stage(volatile u32 *w, u32 flags, u32 ver, u32 len,
                             u32 addr, const u32 *digest)
 {
-    u32 b = boot_slot_base(slot);
-    MCU_MMIO(b + MCU_BOOT_SLOT_FLAGS) = flags;
-    MCU_MMIO(b + MCU_BOOT_SLOT_VERSION) = ver;
-    MCU_MMIO(b + MCU_BOOT_SLOT_LEN) = len;
-    MCU_MMIO(b + MCU_BOOT_SLOT_ADDR) = addr;
+    w[1] = ver; w[2] = len; w[3] = addr;
     for (u32 i = 0; i < 8u; i++)
-        MCU_MMIO(b + MCU_BOOT_SLOT_HASH + 4u * i) = digest[i];
+        w[4u + i] = digest[i];
+    w[0] = flags;
 }
 static void boot_fault(u32 status, u32 slot, u32 source, u32 version)
 {
@@ -2180,150 +2146,261 @@ static void boot_fault(u32 status, u32 slot, u32 source, u32 version)
         (status & 0xffu) | ((slot & 0xffu) << 8) |
         ((source & 0xffu) << 16);
 }
-static u32 boot_info_pack(u32 ver, u32 status, u32 len)
+static __attribute__((noinline)) u32 boot_info_pack(u32 ver, u32 status, u32 len)
 {
     boot_info = (ver & 0xffu) | ((status & 0xffu) << MCU_BOOT_STATUS_SHIFT) |
                 ((len & 0xffffu) << MCU_BOOT_LEN_SHIFT);
     MCU_MMIO(MCU_REG_BOOT_INFO) = boot_info;
     return boot_info;
 }
+static __attribute__((noinline)) u32 boot_active(void)
+{
+    return (BSLOT_FLAGS(BOOT_SLOT1_W) & MCU_BOOT_F_ACTIVE) ? 1u : 0u;
+}
+static u32 boot_header(u32 hdr, u32 *ver_p, u32 *len_p)
+{
+    volatile u32 *h = &MCU_APERTURE(hdr);
+    u32 magic = h[MCU_UPD_HDR_MAGIC];
+    u32 version = h[MCU_UPD_HDR_VERSION];
+    u32 length = h[MCU_UPD_HDR_LENGTH];
+    *ver_p = version; *len_p = length;
+    if (magic != MCU_UPD_MAGIC)
+        return MCU_UPD_BAD_MAGIC;
+    if (length == 0u || length > MCU_RAM_BYTES || (length & 3u) != 0u)
+        return MCU_UPD_BAD_LENGTH;
+    if (h[5] | h[6] | h[7])
+        return MCU_UPD_BAD_HDR;
+    if ((magic + version + length + h[MCU_UPD_HDR_ENTRY]) !=
+        h[MCU_UPD_HDR_CHECKSUM])
+        return MCU_UPD_BAD_CHECKSUM;
+    if (version <= MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR))
+        return MCU_UPD_BAD_VERSION;
+    return MCU_UPD_OK;
+}
+static u32 boot_hash_slot(const volatile u32 *w, u32 addr, u32 len)
+{
+    u32 digest[8];
+    sha256(addr, len, digest);
+    return boot_slot_hash_eq(BSLOT_HASH(w), digest) ?
+        MCU_UPD_OK : MCU_UPD_BAD_HASH;
+}
+static __attribute__((noinline)) void boot_reply(u32 slot, u32 ver,
+                                                 u32 len, u32 status)
+{
+    if (status != MCU_UPD_OK) {
+        MCU_MMIO(MCU_REG_BOOT_UPDATE_REJECTED) =
+            MCU_MMIO(MCU_REG_BOOT_UPDATE_REJECTED) + 1u;
+        if (status == MCU_UPD_BAD_VERSION)
+            MCU_MMIO(MCU_REG_BOOT_DOWNGRADE_REJECTED) =
+                MCU_MMIO(MCU_REG_BOOT_DOWNGRADE_REJECTED) + 1u;
+    }
+    boot_fault(status, slot, MCU_UPD_SRC_UPDATE, ver);
+    boot_info_pack(BOOT_SLOT_VER(boot_active()), status, len);
+    respond(boot_info, status != 0u);
+}
+static __attribute__((noinline)) void boot_apply_slot(volatile u32 *p, volatile u32 *o, u32 ver)
+{
+    if (ver > MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR))
+        MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR) = ver;
+    BSLOT_FLAGS(p) = MCU_BOOT_F_VALID | MCU_BOOT_F_ACTIVE |
+                     MCU_BOOT_F_BOOT_OK | MCU_BOOT_F_COMMITTED;
+    BSLOT_FLAGS(o) = MCU_BOOT_F_VALID | MCU_BOOT_F_BOOT_OK;
+    BSLOT_FLAGS(p) = MCU_BOOT_F_VALID | MCU_BOOT_F_ACTIVE |
+                     MCU_BOOT_F_BOOT_OK;
+}
+static u32 boot_check_slot(const volatile u32 *w, u32 pf, u32 ver, u32 len,
+                           u32 addr, u32 allow_floor_eq)
+{
+    if (!(pf & MCU_BOOT_F_VALID) || len == 0u || len > MCU_RAM_BYTES ||
+        (len & 3u) != 0u || addr >= 0x10000000u)
+        return MCU_UPD_BAD_LENGTH;
+    if (allow_floor_eq ?
+        (ver < MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR)) :
+        (ver <= MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR)))
+        return MCU_UPD_BAD_VERSION;
+    return boot_hash_slot(w, addr, len);
+}
 
-/* Called once at firmware entry. Persistent slot metadata lives in RTL
- * registers that survive MCU_CTL reset. A pending slot is re-hashed from its
- * stored payload; an invalid pending image is rejected and the previous
- * valid/active slot stays in control (failed-boot rollback). */
+/* Called once at firmware entry. All durable state lives in the persistent
+ * A2c boot slot/floor registers which survive MCU_CTL reset. A G7.5b
+ * committed journal slot completes activation/floor persistence; a legacy
+ * A2c pending slot is re-hashed unchanged; an uncommitted prepared/payload/
+ * verified candidate is discarded with deterministic status evidence. */
 static __attribute__((noinline)) void boot_start(void)
 {
     MCU_MMIO(MCU_REG_BOOT_COUNT) = MCU_MMIO(MCU_REG_BOOT_COUNT) + 1u;
-    u32 f0 = boot_slot_flags(0);
-    u32 f1 = boot_slot_flags(1);
-    u32 active = (f1 & MCU_BOOT_F_ACTIVE) ? 1u : 0u;
-    u32 status = MCU_UPD_OK;
-    if (f0 & MCU_BOOT_F_PENDING)
-        active = 0u; /* pending is handled below; active for info is old */
-    (void)active;
-    u32 pending_slot = CP_CTX_NONE;
-    if (f0 & MCU_BOOT_F_PENDING)
-        pending_slot = 0u;
-    else if (f1 & MCU_BOOT_F_PENDING)
-        pending_slot = 1u;
+    u32 f0 = BSLOT_FLAGS(BOOT_SLOT0_W), f1 = BSLOT_FLAGS(BOOT_SLOT1_W);
     u32 cur_active = (f1 & MCU_BOOT_F_ACTIVE) ? 1u : 0u;
-    if (pending_slot != CP_CTX_NONE) {
-        u32 p = pending_slot, o = p ^ 1u;
-        u32 pf = p ? f1 : f0;
-        u32 ver = boot_slot_ver(p);
-        u32 len = boot_slot_len(p);
-        u32 addr = boot_slot_addr(p);
-        u32 digest[8];
-        status = MCU_UPD_OK;
-        if (!(pf & MCU_BOOT_F_VALID) || len == 0u ||
-            len > MCU_RAM_BYTES || (len & 3u) != 0u ||
-            addr >= 0x10000000u) {
-            status = MCU_UPD_BAD_LENGTH;
-        } else if (ver <= MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR)) {
-            status = MCU_UPD_BAD_VERSION;
-        } else {
-            sha256(addr, len, digest);
-            if (!boot_slot_hash_eq(p, digest))
-                status = MCU_UPD_BAD_HASH;
-        }
+    u32 status = MCU_UPD_OK;
+    volatile u32 *p = 0;
+    u32 kind = 0u;
+    if (f0 & MCU_BOOT_F_COMMITTED) { p = BOOT_SLOT0_W; kind = 2u; }
+    else if (f1 & MCU_BOOT_F_COMMITTED) { p = BOOT_SLOT1_W; kind = 2u; }
+    else if (f0 & MCU_BOOT_F_PENDING) { p = BOOT_SLOT0_W; kind = 1u; }
+    else if (f1 & MCU_BOOT_F_PENDING) { p = BOOT_SLOT1_W; kind = 1u; }
+    if (p != 0) {
+        volatile u32 *o = (p == BOOT_SLOT0_W) ? BOOT_SLOT1_W : BOOT_SLOT0_W;
+        u32 pf = p == BOOT_SLOT0_W ? f0 : f1;
+        u32 of = o == BOOT_SLOT0_W ? f0 : f1;
+        u32 ver = BSLOT_VER(p), len = BSLOT_LEN(p);
+        status = boot_check_slot(p, pf, ver, len, BSLOT_ADDR(p),
+                                 kind == 2u);
         if (status == MCU_UPD_OK) {
-            boot_slot_set_flags(o, (o ? f1 : f0) & ~MCU_BOOT_F_ACTIVE);
-            boot_slot_set_flags(p, (pf | MCU_BOOT_F_ACTIVE |
-                                    MCU_BOOT_F_BOOT_OK |
-                                    MCU_BOOT_F_VALID) & ~MCU_BOOT_F_PENDING);
-            MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR) = ver;
-            cur_active = p;
-            boot_fault(MCU_UPD_OK, p, 1u, ver);
+            if (kind == 2u) {
+                boot_apply_slot(p, o, ver);
+                boot_fault(MCU_UPD_RECOVERED, p == BOOT_SLOT0_W ? 0u : 1u,
+                           MCU_UPD_SRC_BOOT, ver);
+                status = MCU_UPD_RECOVERED;
+            } else {
+                BSLOT_FLAGS(o) = of & ~MCU_BOOT_F_ACTIVE;
+                BSLOT_FLAGS(p) = (pf | MCU_BOOT_F_ACTIVE |
+                    MCU_BOOT_F_BOOT_OK | MCU_BOOT_F_VALID) &
+                    ~MCU_BOOT_F_PENDING;
+                MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR) = ver;
+                boot_fault(MCU_UPD_OK, p == BOOT_SLOT0_W ? 0u : 1u, 1u, ver);
+            }
+            cur_active = p == BOOT_SLOT0_W ? 0u : 1u;
         } else {
-            /* Failed boot verification: discard pending image, roll back to
-             * the previous active slot. The rollback floor is unchanged. */
-            boot_slot_set_flags(p, 0u);
-            boot_slot_set_flags(o, (o ? f1 : f0) | MCU_BOOT_F_ACTIVE |
-                                    MCU_BOOT_F_VALID | MCU_BOOT_F_BOOT_OK);
+            BSLOT_FLAGS(p) = 0u;
+            if (kind == 2u)
+                BSLOT_FLAGS(o) = MCU_BOOT_F_VALID |
+                    MCU_BOOT_F_ACTIVE | MCU_BOOT_F_BOOT_OK;
+            else
+                BSLOT_FLAGS(o) = of | MCU_BOOT_F_ACTIVE |
+                    MCU_BOOT_F_VALID | MCU_BOOT_F_BOOT_OK;
             MCU_MMIO(MCU_REG_BOOT_ROLLBACK_COUNT) =
                 MCU_MMIO(MCU_REG_BOOT_ROLLBACK_COUNT) + 1u;
-            boot_fault(status, p, 1u, ver);
-            cur_active = o;
+            boot_fault(status, p == BOOT_SLOT0_W ? 0u : 1u, 1u, ver);
+            cur_active = o == BOOT_SLOT0_W ? 0u : 1u;
         }
     } else {
-        boot_fault(MCU_UPD_OK, cur_active, 1u, boot_slot_ver(cur_active));
+        volatile u32 *target = cur_active ? BOOT_SLOT0_W : BOOT_SLOT1_W;
+        u32 cf = cur_active ? f0 : f1;
+        u32 ph = cf & MCU_BOOT_F_PHASE_MASK;
+        if (ph) {
+            u32 ver = BSLOT_VER(target);
+            status = 8u + (ph >> 4);
+            BSLOT_FLAGS(target) = 0u;
+            boot_fault(status, cur_active ? 0u : 1u, MCU_UPD_SRC_BOOT, ver);
+        } else {
+            boot_fault(MCU_UPD_OK, cur_active, 1u,
+                       BOOT_SLOT_VER(cur_active));
+        }
     }
-    (void)boot_info_pack(boot_slot_ver(cur_active), status,
-                         boot_slot_len(cur_active));
+    (void)boot_info_pack(BOOT_SLOT_VER(cur_active), status,
+                         BOOT_SLOT_LEN(cur_active));
 }
 
 static void do_update_check(u32 arg)
 {
     u32 hdr = arg & 0x0ffffffcu;
-    u32 magic = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_MAGIC);
-    u32 version = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_VERSION);
-    u32 length = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_LENGTH);
-    u32 entry = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_ENTRY);
-    u32 checksum = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_CHECKSUM);
-    u32 status = MCU_UPD_OK;
-    u32 f0 = boot_slot_flags(0), f1 = boot_slot_flags(1);
-    u32 active = (f1 & MCU_BOOT_F_ACTIVE) ? 1u : 0u;
-    u32 target = active ^ 1u;
+    u32 version = 0u, length = 0u;
+    u32 status = boot_header(hdr, &version, &length);
     u32 digest[8];
-    if (magic != MCU_UPD_MAGIC)
-        status = MCU_UPD_BAD_MAGIC;
-    else if (length == 0u || length > MCU_RAM_BYTES ||
-             (length & 3u) != 0u)
-        status = MCU_UPD_BAD_LENGTH;
-    else if (MCU_APERTURE(hdr + 20u) != 0u ||
-             MCU_APERTURE(hdr + 24u) != 0u ||
-             MCU_APERTURE(hdr + 28u) != 0u)
-        status = MCU_UPD_BAD_HDR;
-    else if ((magic + version + length + entry) != checksum)
-        status = MCU_UPD_BAD_CHECKSUM;
-    else if (version <= MCU_MMIO(MCU_REG_BOOT_ROLLBACK_CTR))
-        status = MCU_UPD_BAD_VERSION;
-    else {
+    u32 active = boot_active();
+    volatile u32 *tw = active ? BOOT_SLOT0_W : BOOT_SLOT1_W;
+    if (status == MCU_UPD_OK) {
+        volatile u32 *h = &MCU_APERTURE(hdr);
         sha256(hdr + MCU_UPD_PAYLOAD_OFFSET, length, digest);
         for (u32 i = 0; i < 8u; i++) {
-            if (MCU_APERTURE(hdr + 4u * (MCU_UPD_HDR_HASH + i)) !=
-                digest[i]) {
+            if (h[MCU_UPD_HDR_HASH + i] != digest[i]) {
                 status = MCU_UPD_BAD_HASH;
                 break;
             }
         }
     }
     if (status == MCU_UPD_OK) {
-        boot_slot_stage(target, MCU_BOOT_F_VALID | MCU_BOOT_F_PENDING,
+        boot_slot_stage(tw, MCU_BOOT_F_VALID | MCU_BOOT_F_PENDING,
                         version, length, hdr + MCU_UPD_PAYLOAD_OFFSET,
                         digest);
-        /* keep the active slot's flags but clear any stale pending bit on it */
-        boot_slot_set_flags(active, (active ? f1 : f0) & ~MCU_BOOT_F_PENDING);
+        volatile u32 *aw = active ? BOOT_SLOT1_W : BOOT_SLOT0_W;
+        BSLOT_FLAGS(aw) &= ~MCU_BOOT_F_PENDING;
         MCU_MMIO(MCU_REG_BOOT_UPDATE_ACCEPTED) =
             MCU_MMIO(MCU_REG_BOOT_UPDATE_ACCEPTED) + 1u;
-        boot_fault(MCU_UPD_OK, target, 0u, version);
-        boot_info_pack(boot_slot_ver(active), MCU_UPD_OK, length);
-        respond(boot_info, 0);
-    } else {
-        MCU_MMIO(MCU_REG_BOOT_UPDATE_REJECTED) =
-            MCU_MMIO(MCU_REG_BOOT_UPDATE_REJECTED) + 1u;
-        if (status == MCU_UPD_BAD_VERSION)
-            MCU_MMIO(MCU_REG_BOOT_DOWNGRADE_REJECTED) =
-                MCU_MMIO(MCU_REG_BOOT_DOWNGRADE_REJECTED) + 1u;
-        boot_fault(status, target, 0u, version);
-        boot_info_pack(boot_slot_ver(active), status, length);
-        respond(boot_info, 1);
     }
+    boot_reply(active ^ 1u, version, length, status);
+}
+
+static __attribute__((noinline)) void do_update_proto(u32 op, u32 arg)
+{
+    u32 active = boot_active(), t = active ^ 1u;
+    volatile u32 *w = active ? BOOT_SLOT0_W : BOOT_SLOT1_W;
+    u32 f = BSLOT_FLAGS(w), ver = BSLOT_VER(w), len = BSLOT_LEN(w);
+    u32 st = MCU_UPD_OK;
+    if (op == MCU_CMD_SVC_UPDATE_PREPARE) {
+        u32 hdr = arg & 0x0ffffffcu, hv = 0u, hl = 0u;
+        st = boot_header(hdr, &hv, &hl);
+        if (st != MCU_UPD_OK) {
+            boot_reply(t, hv, hl, st);
+            return;
+        }
+        volatile u32 *h = &MCU_APERTURE(hdr);
+        w[1] = hv; w[2] = hl; w[3] = hdr + MCU_UPD_PAYLOAD_OFFSET;
+        for (u32 i = 0; i < 8u; i++)
+            w[4u + i] = h[MCU_UPD_HDR_HASH + i];
+        w[0] = MCU_BOOT_F_VALID | MCU_BOOT_F_PREPARED;
+        MCU_MMIO(MCU_REG_BOOT_UPDATE_ACCEPTED) =
+            MCU_MMIO(MCU_REG_BOOT_UPDATE_ACCEPTED) + 1u;
+        boot_reply(t, hv, hl, MCU_UPD_OK);
+        return;
+    }
+    if (op == MCU_CMD_SVC_UPDATE_ACTIVATE) {
+        if (!(f & MCU_BOOT_F_VALID) || !(f & MCU_BOOT_F_COMMITTED)) {
+            boot_reply(t, ver, len, MCU_UPD_NOT_READY);
+            return;
+        }
+        st = boot_check_slot(w, f, ver, len, BSLOT_ADDR(w), 0u);
+        if (st != MCU_UPD_OK) {
+            BSLOT_FLAGS(w) = 0u;
+            MCU_MMIO(MCU_REG_BOOT_ROLLBACK_COUNT) =
+                MCU_MMIO(MCU_REG_BOOT_ROLLBACK_COUNT) + 1u;
+            boot_reply(t, ver, len, st);
+            return;
+        }
+        boot_apply_slot(w, active ? BOOT_SLOT1_W : BOOT_SLOT0_W, ver);
+        boot_reply(t, ver, len, MCU_UPD_OK);
+        return;
+    }
+    u32 need = (op == MCU_CMD_SVC_UPDATE_PAYLOAD) ?
+        (MCU_BOOT_F_VALID | MCU_BOOT_F_PREPARED) :
+        ((op == MCU_CMD_SVC_UPDATE_VERIFY) ?
+         (MCU_BOOT_F_VALID | MCU_BOOT_F_PAYLOAD) :
+         (MCU_BOOT_F_VALID | MCU_BOOT_F_VERIFIED));
+    if (f != need) {
+        boot_reply(t, ver, len, MCU_UPD_NOT_READY);
+        return;
+    }
+    if (op == MCU_CMD_SVC_UPDATE_PAYLOAD) {
+        BSLOT_FLAGS(w) = MCU_BOOT_F_VALID | MCU_BOOT_F_PAYLOAD;
+        boot_reply(t, ver, len, MCU_UPD_OK);
+        return;
+    }
+    st = boot_check_slot(w, f, ver, len, BSLOT_ADDR(w), 0u);
+    if (st != MCU_UPD_OK) {
+        BSLOT_FLAGS(w) = 0u;
+        boot_reply(t, ver, len, st);
+        return;
+    }
+    if (op == MCU_CMD_SVC_UPDATE_VERIFY)
+        BSLOT_FLAGS(w) = MCU_BOOT_F_VALID | MCU_BOOT_F_VERIFIED;
+    else
+        BSLOT_FLAGS(w) = MCU_BOOT_F_VALID | MCU_BOOT_F_PENDING |
+            MCU_BOOT_F_VERIFIED | MCU_BOOT_F_COMMITTED;
+    boot_reply(t, ver, len, MCU_UPD_OK);
 }
 
 static void do_boot_rollback(void)
 {
-    u32 f0 = boot_slot_flags(0), f1 = boot_slot_flags(1);
+    u32 f0 = BOOT_SLOT_FLAGS(0), f1 = BOOT_SLOT_FLAGS(1);
     u32 active = (f1 & MCU_BOOT_F_ACTIVE) ? 1u : 0u;
     u32 other = active ^ 1u;
     u32 of = other ? f1 : f0;
     if (!(of & MCU_BOOT_F_VALID) || !(of & MCU_BOOT_F_BOOT_OK)) {
         boot_fault(MCU_UPD_NO_ROLLBACK_SLOT, other, 2u,
-                   boot_slot_ver(active));
-        u32 v = boot_info_pack(boot_slot_ver(active),
+                   BOOT_SLOT_VER(active));
+        u32 v = boot_info_pack(BOOT_SLOT_VER(active),
                                MCU_UPD_NO_ROLLBACK_SLOT,
-                               boot_slot_len(active));
+                               BOOT_SLOT_LEN(active));
         respond(v, 1);
         return;
     }
@@ -2331,19 +2408,19 @@ static void do_boot_rollback(void)
      * ping-pong back to an unconfirmed slot; the rollback floor does not
      * decrease. */
     if (active)
-        boot_slot_set_flags(1, f1 & ~(MCU_BOOT_F_ACTIVE |
+        BOOT_SLOT_SET_FLAGS(1, f1 & ~(MCU_BOOT_F_ACTIVE |
                                       MCU_BOOT_F_BOOT_OK));
     else
-        boot_slot_set_flags(0, f0 & ~(MCU_BOOT_F_ACTIVE |
+        BOOT_SLOT_SET_FLAGS(0, f0 & ~(MCU_BOOT_F_ACTIVE |
                                       MCU_BOOT_F_BOOT_OK));
-    boot_slot_set_flags(other, (of | MCU_BOOT_F_ACTIVE |
+    BOOT_SLOT_SET_FLAGS(other, (of | MCU_BOOT_F_ACTIVE |
                                 MCU_BOOT_F_BOOT_OK | MCU_BOOT_F_VALID) &
                                ~MCU_BOOT_F_PENDING);
     MCU_MMIO(MCU_REG_BOOT_ROLLBACK_COUNT) =
         MCU_MMIO(MCU_REG_BOOT_ROLLBACK_COUNT) + 1u;
-    boot_fault(MCU_UPD_ROLLED_BACK, other, 2u, boot_slot_ver(other));
-    u32 v = boot_info_pack(boot_slot_ver(other), MCU_UPD_ROLLED_BACK,
-                           boot_slot_len(other));
+    boot_fault(MCU_UPD_ROLLED_BACK, other, 2u, BOOT_SLOT_VER(other));
+    u32 v = boot_info_pack(BOOT_SLOT_VER(other), MCU_UPD_ROLLED_BACK,
+                           BOOT_SLOT_LEN(other));
     respond(v, 0);
 }
 
@@ -2358,6 +2435,13 @@ static void handle_boot_command(u32 op, u32 arg)
         break;
     case MCU_CMD_SVC_BOOT_ROLLBACK:
         do_boot_rollback();
+        break;
+    case MCU_CMD_SVC_UPDATE_PREPARE:
+    case MCU_CMD_SVC_UPDATE_PAYLOAD:
+    case MCU_CMD_SVC_UPDATE_VERIFY:
+    case MCU_CMD_SVC_UPDATE_COMMIT:
+    case MCU_CMD_SVC_UPDATE_ACTIVATE:
+        do_update_proto(op, arg);
         break;
     default:
         respond(0xdead0000u | op, 1);
@@ -2392,7 +2476,7 @@ static void kcmd_fault_set(u32 code, u32 op, u32 qid, u32 off)
     kcmd_publish();
 }
 
-static u32 kcmd_map_qerr(u32 qerr)
+static __attribute__((noinline)) u32 kcmd_map_qerr(u32 qerr)
 {
     switch (qerr) {
     case QERR_BAD_ID:  return KCMD_ERR_QID;

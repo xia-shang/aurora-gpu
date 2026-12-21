@@ -247,7 +247,17 @@ class TestA2cWindows(unittest.TestCase):
             self.assertEqual(int(m.group(1), 16), mmio[name], key)
         self.assertIn("MCU_MMIO_BYTES      0x00000400u", hdr)
         for op in ("MCU_CMD_PKT_JOB", "MCU_CMD_SVC_BOOT_ROLLBACK",
-                   "MCU_UPD_BAD_HASH", "MCU_UPD_BAD_VERSION"):
+                   "MCU_UPD_BAD_HASH", "MCU_UPD_BAD_VERSION",
+                   "MCU_CMD_SVC_UPDATE_PREPARE",
+                   "MCU_CMD_SVC_UPDATE_PAYLOAD",
+                   "MCU_CMD_SVC_UPDATE_VERIFY",
+                   "MCU_CMD_SVC_UPDATE_COMMIT",
+                   "MCU_CMD_SVC_UPDATE_ACTIVATE",
+                   "MCU_UPD_INCOMPLETE", "MCU_UPD_UNVERIFIED",
+                   "MCU_UPD_UNCOMMITTED", "MCU_UPD_RECOVERED",
+                   "MCU_UPD_NOT_READY", "MCU_BOOT_F_PHASE_MASK",
+                   "MCU_BOOT_F_PREPARED", "MCU_BOOT_F_PAYLOAD",
+                   "MCU_BOOT_F_VERIFIED", "MCU_BOOT_F_COMMITTED"):
             self.assertIn("#define " + op, hdr)
 
 
@@ -326,6 +336,45 @@ class TestG74ServiceSplit(unittest.TestCase):
         self.assertIn("#define MCU_HOST_G74_CAP            0x2780u", hdr)
         self.assertIn("#define MCU_HOST_G74_END            0x27e0u", hdr)
         self.assertIn("#define MCU_G74_CAP_VALUE           0x0008A201u", hdr)
+
+    def test_g75b_live_update_protocol_contract(self):
+        # The G7.5b protocol adds no host MMIO window: it reuses the A2c boot
+        # slot/floor registers, existing SEC service opcodes 0x63..0x67 and
+        # the G74 front-end evidence. Check the firmware/RTL/script contract.
+        hdr = read(FW_HEADER)
+        for name in ("MCU_CMD_SVC_UPDATE_PREPARE",
+                     "MCU_CMD_SVC_UPDATE_PAYLOAD",
+                     "MCU_CMD_SVC_UPDATE_VERIFY",
+                     "MCU_CMD_SVC_UPDATE_COMMIT",
+                     "MCU_CMD_SVC_UPDATE_ACTIVATE",
+                     "MCU_UPD_INCOMPLETE", "MCU_UPD_UNVERIFIED",
+                     "MCU_UPD_UNCOMMITTED", "MCU_UPD_RECOVERED",
+                     "MCU_UPD_NOT_READY",
+                     "MCU_BOOT_F_PHASE_MASK", "MCU_BOOT_F_COMMITTED"):
+            self.assertIn("#define " + name, hdr, name)
+        rtl = read(GPU_MCU)
+        self.assertIn("svcInFlightOp >= 0x60.U && svcInFlightOp <= 0x6f.U",
+                      rtl)
+        main_c = read(os.path.join(ROOT, "sw", "gpu-fw", "main.c"))
+        for tok in ("do_update_proto", "boot_check_slot", "boot_apply_slot",
+                    "MCU_UPD_RECOVERED", "MCU_UPD_NOT_READY",
+                    "MCU_BOOT_F_PHASE_MASK", "MCU_BOOT_F_COMMITTED"):
+            self.assertIn(tok, main_c, tok)
+        # Existing legacy path and exact A2C/G74 window sizes are preserved.
+        self.assertIn("MCU_CMD_UPDATE_CHECK", main_c)
+        self.assertIn("MCU_CMD_SVC_UPDATE_CHECK", hdr)
+        hosts = read(HOST_SCALA)
+        self.assertIn("val A2C_BASE = 0x17a0", hosts)
+        self.assertIn("val A2C_END = 0x1850", hosts)
+        self.assertIn("val G74_END = 0x27e0", hosts)
+        script = os.path.join(ROOT, "tests", "run_fwpwr_sim.py")
+        self.assertTrue(os.path.isfile(script), script)
+        text = read(script)
+        for tok in ("UPDATE_PREPARE", "UPDATE_PAYLOAD", "UPDATE_VERIFY",
+                    "UPDATE_COMMIT", "UPDATE_ACTIVATE", "boot_reload",
+                    "UPD_INCOMPLETE", "UPD_UNVERIFIED", "UPD_UNCOMMITTED",
+                    "UPD_RECOVERED", "UPD_NOT_READY"):
+            self.assertIn(tok, text, tok)
 
     def test_g74_rtl_decode_and_service_model(self):
         rtl = read(GPU_MCU)
