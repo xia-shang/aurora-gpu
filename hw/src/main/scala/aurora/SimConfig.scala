@@ -122,6 +122,11 @@ object SimConfig {
     // contract; `AURORA_ROP_WIDE=1` builds and enables the dual-lane profile.
     val simRopWide = sys.env.get("AURORA_ROP_WIDE")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G6.5j.4b opt-in bounded per-fragment ROP colour-atomic RMW slice
+    // (`AURORA_ROP_ATOM=1`). Default false keeps the atom config/evidence
+    // ports out of the default ROP block ABI and every cycle contract.
+    val simRopAtom = sys.env.get("AURORA_ROP_ATOM")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G6.6q opt-in shared read-only L1T texture cache across CU TMUs. Its
     // geometry is bounded and overridable for directed A/B builds; the default
     // fast build keeps each CU's private 4 KiB cache and cycle contracts.
@@ -178,6 +183,7 @@ object SimConfig {
       tlbInvalidation = simTlbInv,
       cohIo = simCohIo,
       ropWide = simRopWide,
+      ropAtom = simRopAtom,
       sharedL1t = simSharedL1tEff, sharedL1tBytes = simSharedL1tBytes,
       sharedL1tWays = simSharedL1tWays,
       sharedL1tMshrEntries = simSharedL1tMshrs,

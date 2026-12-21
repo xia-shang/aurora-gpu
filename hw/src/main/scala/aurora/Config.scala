@@ -173,6 +173,17 @@ case class AuroraConfig(
       * with in-pair ordering for same-pixel/same-line collisions; other jobs
       * stay on the exact serial path with mask-write skip evidence. */
     ropWide: Boolean = false,
+    /** G6.5j.4b: opt-in bounded per-fragment ROP colour-atomic RMW slice
+      * (`AURORA_ROP_ATOM=1`). When false (the default) the ROP elaborates the
+      * existing serial/opt-in-wide paths only, omits the atom config fields
+      * and evidence outputs from the ROP block ABI, and every checked-in
+      * cycle/ABI/pixel contract is unchanged. When true the build accepts
+      * `ROP_ATOM_CTL` mode 1 with RGBA8_UINT/R32_UINT ADD/MIN/MAX/AND/OR/XOR/
+      * EXCH/CAS operations on eligible 1x single-target integer colour jobs,
+      * line-buffered in exact 4-fragment group order with strict serial atomic
+      * fallback for tails/out-of-range groups and strict existing serial
+      * fallback for unsupported modes/formats/MSAA/resolve/clear/MRT/alpha. */
+    ropAtom: Boolean = false,
     /** G6.6q: opt-in shared read-only L1T texture cache (`AURORA_SHARED_L1T=1`).
       * When true, each CU's texture unit sends tagged line requests to one
       * top-level [[SharedTextureCache]] shared by all CU TMUs instead of a

@@ -1574,7 +1574,8 @@ transitions only issue a host memory fence and update tracked image layouts.
 No new MMIO window, register or counter is allocated for either slice; the free
 tail `0x22d0..0x22ff` remains unused and none of the active windows
 (`TS_MMU 0x1d80..0x1def`, `ROP_WIDE 0x1ed8..0x1efc`, `ROP_WIDE2 0x20e0..0x20fc`,
-`ROP_WIDE3 0x2660..0x2684`, `ROP_WIDE4 0x2720..0x274c`, `RF 0x20a0..0x20d4`,
+`ROP_WIDE3 0x2660..0x2684`, `ROP_WIDE4 0x2720..0x274c`,
+`ROP_ATOM 0x2540..0x258c`, `RF 0x20a0..0x20d4`,
 `MEMCTL 0x19b0..0x19ff`, `DMA 0x2200..0x22cf`, `DMAQ 0x27e0..0x283f`,
 peer reservations `0x20e0..0x21ff`, free reservation `0x2750..0x277f`) is touched. Unsupported
 dependency/attachment forms, >4 subpasses, MSAA/non-RGBA8 input attachments
@@ -1736,7 +1737,8 @@ The 64-bit occlusion-query RMW remains the existing single line read/modify/
 write at the end of the fragment loop; query accumulation over wide pairs and
 quads is exact. The profile is bounded to two/four lanes on the normal 1×
 path; 4–8 fragment/cycle throughput, wide MSAA pairing, wide Hi-Z/MRT
-pairing and per-fragment atomics remain open. Evidence is in
+pairing and non-integer atomic formats remain open (G6.5j.4b adds a bounded
+opt-in per-fragment integer colour atomic RMW slice below). Evidence is in
 `docs/06-verification.md` §9 and the `ROP_WIDE_*`/`ROP_WIDE2_*` windows in
 `docs/perf.md` §3.19.
 
@@ -1789,6 +1791,69 @@ omits the `wide4Mode` input and ten evidence outputs from the ROP block port
 list, preserving the checked-in default ABI, cycles and pixels exactly. The
 existing `ROP_WIDE_*`/`ROP_WIDE2_*`/`ROP_WIDE3_*` windows are unchanged.
 Evidence is in `docs/06-verification.md` §9 and `docs/perf.md` §3.19.
+
+**G6.5j.4b opt-in bounded per-fragment atomic colour RMW (`ropAtom`,
+`AURORA_ROP_ATOM=1`).** A separate opt-in profile (`AuroraConfig.ropAtom`,
+default false, own `build/rtl-rop-atom*`/`build/rtl-blocks-rop-atom*`/
+`build/obj_dir_rop_atom` directories) adds a bounded hardware ROP colour-atomic
+primitive for integer targets; it is not a Vulkan fragment-shader attachment
+atomic API and makes no such claim. The default build omits the atom config
+inputs and evidence outputs from the ROP block ABI, keeps `ROP_ATOM_CFG.bit0=0`,
+all counters zero, the host window inert (reads zero/ignores writes), and every
+checked-in cycle/ABI/pixel contract unchanged. The disjoint `ROP_ATOM_*` window
+is at `0x2540..0x258c` (`END 0x2590`, inside the reserved `0x2540..0x259f`
+range): `ROP_ATOM_CFG` (RO: supported, format mask, ver=1, max frags/group=4,
+op mask 0xff), `ROP_ATOM_CTL` (RW: mode bits[1:0] 0 off/serial default, 1
+atomic RMW, 2/3 reserved; upper bits reserved), `ROP_ATOM_OP` (RW: format
+bits[1:0] 0 `RGBA8_UINT` / 1 `R32_UINT`, 2/3 reserved; op bits[7:4] 0 ADD, 1
+MIN, 2 MAX, 3 AND, 4 OR, 5 XOR, 6 EXCH, 7 CAS, 8..15 reserved; bits[3:2] and
+[31:8] reserved), plus 17 per-job counters reset at each `ROP_START` (jobs,
+fast jobs, groups, fast fragments, serial atomic fragments, fallback
+jobs/fragments, line loads/hits/writes, hazard groups, same-pixel collisions,
+RMW updates, mask skips, CAS ok/fail and atom rejects 0/1).
+
+The exact format contract uses the existing 64-byte fragment record with the
+legacy `colorFormat=0` (RGBA8 storage layout, 4 bytes/pixel, 4-byte-aligned
+`colorBase`, single target) reinterpreted as either `RGBA8_UINT` or
+`R32_UINT`. Fragment word 6 is the operation source (`src`); word 4 (the
+otherwise-ignored vertex colour) is the full 32-bit compare value for CAS and
+is ignored by all other ops. `RGBA8_UINT` applies unsigned 8-bit operations
+independently to each byte with wrapping ADD (mod 256); `R32_UINT` applies one
+unsigned 32-bit operation with wrapping ADD (mod 2^32). MIN/MAX are unsigned;
+AND/OR/XOR are bitwise; EXCH writes `src`; CAS compares the full 32-bit
+destination word to the compare value and replaces it with `src` only on
+equality. The job's 4-bit `writeMask` selects enabled bytes (bit i = byte i,
+R/G/B/A order in a packed pixel word) for every format/op; disabled bytes keep
+the destination value; `writeMask=0` performs no colour read/RMW and counts a
+mask skip.
+
+An atomic job is eligible when `atomMode=1`, the format/op/reserved validation
+passes, `colorFormat=0`, `colorCount=1`, `samples=1`, and clear, early-Z/Hi-Z,
+colour/depth/stencil resolve and alpha-to-coverage/one are all disabled.
+Eligible jobs with depth/stencil disabled and at least four fragments process
+full 4-fragment groups over four lane-local 64-byte colour-line buffers: each
+group loads its four records, prechecks all four lanes in range before any
+write, loads each unique colour line once, applies the four atomic RMWs in
+strict stream order with forwarding for same-line and same-pixel lanes (later
+lanes observe earlier updates), and writes each touched unique line once with
+the union of lane byte strobes. Out-of-range groups fall back to the serial
+atomic path at the same index preserving earlier partial effects and fault 2;
+1..3 trailing records and depth/stencil-enabled eligible jobs use the strict
+serial per-fragment atomic path (one read/modify/write per passing fragment,
+exact existing depth/stencil test/write ordering). Jobs with unsupported
+non-integer formats (`RGB10A2`/`sRGB8_ALPHA8`/`RGBA16`), MSAA 4×/8×, clear,
+early-Z/Hi-Z, resolve, MRT (`colorCount>1`) or alpha flags use the exact
+existing serial ROP path with normal semantics and report
+`fallback_jobs`/`fallback_fragments` (declared fragment count). Reserved modes
+2/3, format 2/3, ops 8..15 or reserved CTL/OP bits in mode 1 fault code 3
+before touching memory and set `atom_rejects=1`; mode 0 ignores the
+format/op/reserved selectors and stays the unchanged serial default. Occlusion
+query accumulation uses the same passed-fragment rule after the atomic writes
+(and is not applied on a faulted job). All memory traffic remains
+single-outstanding 64-byte lines with byte strobes; the ROP-atomic primitive is
+bounded to 1× single-target integer colour and is not wired to any Vulkan
+attachment-atomic API. Evidence is in `docs/06-verification.md` §9 and
+`docs/perf.md` §3.19.
 
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.

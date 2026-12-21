@@ -351,6 +351,26 @@ class ROPIO(c: AuroraConfig) extends Bundle {
   val wide4HazardGroups = if (c.ropWide) Some(Output(UInt(32.W))) else None
   val wide4Collisions = if (c.ropWide) Some(Output(UInt(32.W))) else None
   val wide4HzSkips = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  /** G6.5j.4b opt-in per-fragment colour-atomic RMW per-job evidence.
+    * Present only in the opt-in AURORA_ROP_ATOM profile so the default ROP
+    * block port list and checked-in ABI stay unchanged. */
+  val atomJobs = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomFastJobs = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomGroups = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomFastFrags = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomSerialFrags = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomFallbackJobs = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomFallbackFrags = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomLineLoads = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomLineHits = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomLineWrites = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomHazardGroups = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomCollisions = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomUpdates = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomMaskSkips = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomCasOk = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomCasFail = if (c.ropAtom) Some(Output(UInt(32.W))) else None
+  val atomRejects = if (c.ropAtom) Some(Output(UInt(32.W))) else None
   val mem = new AuroraMemPort(c)
 }
 

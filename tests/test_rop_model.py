@@ -202,6 +202,22 @@ STENCIL_INVERT = 5
 STENCIL_INCR_WRAP = 6
 STENCIL_DECR_WRAP = 7
 
+# G6.5j.4b opt-in ROP colour-atomic RMW encodings.
+ATOM_ADD = 0
+ATOM_MIN = 1
+ATOM_MAX = 2
+ATOM_AND = 3
+ATOM_OR = 4
+ATOM_XOR = 5
+ATOM_EXCH = 6
+ATOM_CAS = 7
+
+ATOM_FORMAT_RGBA8_UINT = 0
+ATOM_FORMAT_R32_UINT = 1
+
+ATOM_MODE_OFF = 0
+ATOM_MODE_ON = 1
+
 # Depth/stencil resolve modes (3-bit encoding in ROP config).
 RESOLVE_NONE = 0
 RESOLVE_SAMPLE_ZERO = 1
@@ -400,6 +416,15 @@ class RopConfig:
     # G6.5j.4a wide 4x MSAA early-Z/Hi-Z selector under wide_mode=1:
     # 0 serial fallback, 1 two-lane pair, 2 four-lane quad; 3 reserved.
     wide4_mode: int = 0
+    # G6.5j.4b opt-in per-fragment ROP colour-atomic RMW selector. mode 0 is
+    # the serial default, 1 enables the integer-colour atomic path and 2/3
+    # are reserved (fault 3). format selects RGBA8_UINT (0) or R32_UINT (1);
+    # op selects ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS (0..7); 2/3 formats, ops
+    # 8..15 and reserved argument bits fault 3 when mode 1 is selected.
+    atom_mode: int = 0
+    atom_format: int = 0
+    atom_op: int = 0
+    atom_reserved: bool = False
     # Target count field used only to select the serial fallback for early-Z
     # tests (the reference model evaluates the test-only pass target-agnostically).
     color_count: int = 1
@@ -437,6 +462,25 @@ class RopResult:
     wide2_fallback_frags: int = 0
     wide2_hazard_quads: int = 0
     wide2_collisions: int = 0
+    # G6.5j.4b opt-in colour-atomic evidence (all zero when atom_mode is 0
+    # or the job is rejected/unsupported).
+    atom_jobs: int = 0
+    atom_fast_jobs: int = 0
+    atom_groups: int = 0
+    atom_fast_frags: int = 0
+    atom_serial_frags: int = 0
+    atom_fallback_jobs: int = 0
+    atom_fallback_frags: int = 0
+    atom_line_loads: int = 0
+    atom_line_hits: int = 0
+    atom_line_writes: int = 0
+    atom_hazard_groups: int = 0
+    atom_collisions: int = 0
+    atom_updates: int = 0
+    atom_mask_skips: int = 0
+    atom_cas_ok: int = 0
+    atom_cas_fail: int = 0
+    atom_rejects: int = 0
 
 
 def valid_config(cfg: RopConfig) -> bool:
@@ -504,6 +548,8 @@ def unsupported_config(cfg: RopConfig) -> bool:
         return True
     if (getattr(cfg, "wide_mode", 0) == 1 and
             getattr(cfg, "wide4_mode", 0) not in (0, 1, 2)):
+        return True
+    if _atom_bad(cfg):
         return True
     if cfg.early_z and cfg.clear_mask:
         return True
@@ -1222,20 +1268,310 @@ def _run_rop_msaa(mem: bytearray, cfg: RopConfig) -> RopResult:
     return RopResult(passed, FAULT_NONE)
 
 
+def _atom_bad(cfg: RopConfig) -> bool:
+    """True when the atom selector requests a reserved/invalid encoding."""
+    mode = getattr(cfg, "atom_mode", 0)
+    if mode not in (0, 1):
+        return True
+    if mode != 1:
+        return False
+    if getattr(cfg, "atom_reserved", False):
+        return True
+    if getattr(cfg, "atom_format", 0) not in (ATOM_FORMAT_RGBA8_UINT,
+                                               ATOM_FORMAT_R32_UINT):
+        return True
+    if not (0 <= getattr(cfg, "atom_op", 0) <= ATOM_CAS):
+        return True
+    return False
+
+
+def _atom_job_ok(cfg: RopConfig) -> bool:
+    """Bounded eligibility for the per-fragment colour-atomic RMW path."""
+    if getattr(cfg, "atom_mode", 0) != ATOM_MODE_ON:
+        return False
+    if _atom_bad(cfg):
+        return False
+    if cfg.color_format != COLOR_RGBA8:
+        return False
+    if cfg.color_count != 1 or cfg.samples != 1:
+        return False
+    if cfg.clear_mask or cfg.early_z or cfg.hiz_enable:
+        return False
+    if getattr(cfg, "resolve_enable", False):
+        return False
+    if getattr(cfg, "resolve_depth_mode", 0) != 0:
+        return False
+    if getattr(cfg, "resolve_stencil_mode", 0) != 0:
+        return False
+    if getattr(cfg, "alpha_to_coverage", False):
+        return False
+    if getattr(cfg, "alpha_to_one", False):
+        return False
+    return True
+
+
+def atom_apply_word(dst: int, src: int, cmp_value: int, atom_format: int,
+                    atom_op: int, mask: int) -> int:
+    """Exact per-pixel atomic RMW result (before byte-mask merge).
+
+    RGBA8_UINT (format 0) applies unsigned 8-bit operations independently to
+    each byte; R32_UINT (format 1) applies a 32-bit unsigned operation to the
+    whole word. CAS compares the full 32-bit destination word with ``cmp``
+    and replaces on equality. ``mask`` bit i enables byte i in the final
+    merged word; disabled bytes keep the destination value.
+    """
+    mask &= 0xF
+    if atom_format == ATOM_FORMAT_RGBA8_UINT:
+        res = 0
+        for i in range(4):
+            d = (dst >> (8 * i)) & 0xFF
+            s = (src >> (8 * i)) & 0xFF
+            if atom_op == ATOM_ADD:
+                v = (d + s) & 0xFF
+            elif atom_op == ATOM_MIN:
+                v = min(d, s)
+            elif atom_op == ATOM_MAX:
+                v = max(d, s)
+            elif atom_op == ATOM_AND:
+                v = d & s
+            elif atom_op == ATOM_OR:
+                v = d | s
+            elif atom_op == ATOM_XOR:
+                v = d ^ s
+            elif atom_op == ATOM_EXCH:
+                v = s
+            else:  # CAS
+                v = s if (dst & _M32) == (cmp_value & _M32) else d
+            res |= v << (8 * i)
+    else:
+        d = dst & _M32
+        s = src & _M32
+        if atom_op == ATOM_ADD:
+            res = (d + s) & _M32
+        elif atom_op == ATOM_MIN:
+            res = min(d, s)
+        elif atom_op == ATOM_MAX:
+            res = max(d, s)
+        elif atom_op == ATOM_AND:
+            res = d & s
+        elif atom_op == ATOM_OR:
+            res = d | s
+        elif atom_op == ATOM_XOR:
+            res = d ^ s
+        elif atom_op == ATOM_EXCH:
+            res = s
+        else:
+            res = s if d == (cmp_value & _M32) else d
+    out = 0
+    for i in range(4):
+        if (mask >> i) & 1:
+            out |= ((res >> (8 * i)) & 0xFF) << (8 * i)
+        else:
+            out |= ((dst >> (8 * i)) & 0xFF) << (8 * i)
+    return out & _M32
+
+
+def _run_rop_atom(mem: bytearray, cfg: RopConfig) -> RopResult:
+    """Bounded per-fragment colour-atomic RMW path (G6.5j.4b).
+
+    Eligible 1x RGBA8-storage jobs with no depth/stencil process full
+    4-fragment groups through four lane-local line buffers: each unique
+    64-byte colour line is loaded once per group, lanes apply their atomic
+    RMWs in strict stream order (same-line/same-pixel lanes observe the
+    updated buffer), and each touched unique line is written back once with
+    the union of the lane byte strobes. 1..3 tails and depth/stencil jobs use
+    the strict serial atomic path; clear/early-Z/Hi-Z/MSAA/MRT/resolve/alpha
+    and non-RGBA8 formats stay on the existing serial path via the wrapper.
+    """
+    atom_format = cfg.atom_format
+    atom_op = cfg.atom_op
+    mask = cfg.write_mask & 0xF
+    res = RopResult(0, FAULT_NONE, atom_jobs=1)
+    passed = 0
+    i = 0
+    group_path = (not cfg.depth_enable and not cfg.stencil_enable and
+                  cfg.frag_count >= 4)
+    if group_path:
+        while i + 4 <= cfg.frag_count:
+            frags = []
+            for k in range(4):
+                off = cfg.frag_base + (i + k) * FRAG_STRIDE
+                record = mem[off:off + FRAG_STRIDE]
+                if len(record) < FRAG_STRIDE:
+                    raise ValueError("fragment buffer truncated")
+                frag = fragment_from_record(record)
+                if frag.x >= cfg.width or frag.y >= cfg.height:
+                    break
+                frags.append(frag)
+            if len(frags) < 4:
+                # Out-of-range lane: whole group falls back to serial at the
+                # same stream index (preserving earlier effects and fault 2).
+                break
+            res.atom_groups += 1
+            res.atom_fast_frags += 4
+            pixels = [f.y * cfg.width + f.x for f in frags]
+            addrs = [cfg.color_base + 4 * p for p in pixels]
+            lines = [a & ~0x3F for a in addrs]
+            same_line = any(lines[a] == lines[b]
+                            for a in range(4) for b in range(a + 1, 4))
+            same_pixel = any(pixels[a] == pixels[b]
+                             for a in range(4) for b in range(a + 1, 4))
+            if same_line or same_pixel:
+                res.atom_hazard_groups += 1
+            if same_pixel:
+                res.atom_collisions += 1
+            loaded = {}
+            strb = {}
+            for k in range(4):
+                line = lines[k]
+                if line not in loaded:
+                    loaded[line] = bytearray(mem[line:line + 64])
+                    strb[line] = 0
+                    res.atom_line_loads += 1
+                else:
+                    res.atom_line_hits += 1
+            for k, frag in enumerate(frags):
+                line = lines[k]
+                widx = (addrs[k] >> 2) & 15
+                buf = loaded[line]
+                dst = struct.unpack_from("<I", buf, widx * 4)[0]
+                if mask == 0:
+                    res.atom_mask_skips += 1
+                    continue
+                res.atom_updates += 1
+                if atom_op == ATOM_CAS:
+                    if dst == (frag.vertex_color & _M32):
+                        res.atom_cas_ok += 1
+                    else:
+                        res.atom_cas_fail += 1
+                out = atom_apply_word(dst, frag.color, frag.vertex_color,
+                                      atom_format, atom_op, mask)
+                struct.pack_into("<I", buf, widx * 4, out & _M32)
+                strb[line] |= (mask & 0xF) << (widx * 4)
+            seen = set()
+            for line in lines:
+                if line in seen:
+                    continue
+                seen.add(line)
+                if strb[line] == 0:
+                    continue
+                base = line
+                for b in range(64):
+                    if (strb[line] >> b) & 1:
+                        mem[base + b] = loaded[line][b]
+                res.atom_line_writes += 1
+            passed += 4
+            i += 4
+    # Strict serial path (also handles depth/stencil jobs and 1..3 tails).
+    for idx in range(i, cfg.frag_count):
+        off = cfg.frag_base + idx * FRAG_STRIDE
+        record = mem[off:off + FRAG_STRIDE]
+        if len(record) < FRAG_STRIDE:
+            raise ValueError("fragment buffer truncated")
+        frag = fragment_from_record(record)
+        if frag.x >= cfg.width or frag.y >= cfg.height:
+            res.passed = passed
+            res.fault = FAULT_OUT_OF_RANGE
+            if res.atom_groups:
+                res.atom_fast_jobs = 1
+            # Query accumulation does not run on a faulted job.
+            return res
+        res.atom_serial_frags += 1
+        pixel = frag.y * cfg.width + frag.x
+        stencil_ok = True
+        if cfg.stencil_enable:
+            old_stencil = get_pixel_stencil(mem, cfg, frag.x, frag.y)
+            stencil_ok = stencil_passes(
+                cfg.stencil_func, cfg.stencil_ref & cfg.stencil_read_mask,
+                old_stencil & cfg.stencil_read_mask)
+            if not stencil_ok:
+                new_stencil = stencil_op(cfg.stencil_sfail, old_stencil,
+                                         cfg.stencil_ref)
+                merged = ((new_stencil & cfg.stencil_write_mask) |
+                          (old_stencil & ~cfg.stencil_write_mask & 0xFF))
+                if merged != old_stencil:
+                    put_pixel_stencil(mem, cfg, frag.x, frag.y, merged)
+                continue
+        depth_ok = True
+        if cfg.depth_enable:
+            dst_depth = _read_depth(mem, cfg, pixel)
+            depth_ok = depth_test_passes(cfg, frag.depth, dst_depth)
+        new_stencil = None
+        if cfg.stencil_enable:
+            old_stencil = get_pixel_stencil(mem, cfg, frag.x, frag.y)
+            op = cfg.stencil_zpass if depth_ok else cfg.stencil_zfail
+            raw = stencil_op(op, old_stencil, cfg.stencil_ref)
+            merged = ((raw & cfg.stencil_write_mask) |
+                      (old_stencil & ~cfg.stencil_write_mask & 0xFF))
+            if merged != old_stencil:
+                new_stencil = merged
+        if not depth_ok:
+            if new_stencil is not None:
+                put_pixel_stencil(mem, cfg, frag.x, frag.y, new_stencil)
+            continue
+        passed += 1
+        if new_stencil is not None:
+            put_pixel_stencil(mem, cfg, frag.x, frag.y, new_stencil)
+        if cfg.depth_enable and cfg.depth_write:
+            _write_depth(mem, cfg, pixel, final_depth_value(cfg, frag.depth))
+        color_addr = cfg.color_base + 4 * pixel
+        if mask == 0:
+            res.atom_mask_skips += 1
+        else:
+            dst_color = _get_u32(mem, color_addr)
+            res.atom_line_loads += 1
+            res.atom_updates += 1
+            if atom_op == ATOM_CAS:
+                if dst_color == (frag.vertex_color & _M32):
+                    res.atom_cas_ok += 1
+                else:
+                    res.atom_cas_fail += 1
+            out = atom_apply_word(dst_color, frag.color, frag.vertex_color,
+                                  atom_format, atom_op, mask)
+            _put_u32(mem, color_addr, out)
+            res.atom_line_writes += 1
+    res.passed = passed
+    if res.atom_groups:
+        res.atom_fast_jobs = 1
+    query_addr = getattr(cfg, "query_addr", 0)
+    if query_addr:
+        total = (_get_u64(mem, query_addr) + passed) & _M64
+        _put_u64(mem, query_addr, total)
+    return res
+
+
 def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
     """Apply one ROP job to ``mem`` in place; returns passed/fault/counters."""
+    atom_bad = _atom_bad(cfg)
     if not valid_config(cfg):
-        return RopResult(0, FAULT_BAD_CONFIG)
+        return RopResult(0, FAULT_BAD_CONFIG,
+                         atom_rejects=1 if atom_bad else 0)
     if unsupported_config(cfg):
         if cfg.early_z:
             return RopResult(0, FAULT_UNSUPPORTED,
                              z_tested=cfg.frag_count,
-                             z_rejected=cfg.frag_count, z_shaded=0)
-        return RopResult(0, FAULT_UNSUPPORTED)
+                             z_rejected=cfg.frag_count, z_shaded=0,
+                             atom_rejects=1 if atom_bad else 0)
+        return RopResult(0, FAULT_UNSUPPORTED,
+                         atom_rejects=1 if atom_bad else 0)
+
+    atom_mode = getattr(cfg, "atom_mode", 0)
+    if atom_mode == ATOM_MODE_ON and _atom_job_ok(cfg):
+        return _run_rop_atom(mem, cfg)
+    atom_fallback = atom_mode == ATOM_MODE_ON
+    if atom_fallback:
+        # Strict serial fallback: run the existing serial/clear/early-Z/MSAA
+        # path with normal semantics and report the declared fragment count.
+        pass
 
     if cfg.clear_mask:
         cleared, lines = _apply_clear(mem, cfg)
-        return RopResult(0, FAULT_NONE, cleared, lines)
+        r = RopResult(0, FAULT_NONE, cleared, lines)
+        if atom_fallback:
+            r.atom_jobs = 1
+            r.atom_fallback_jobs = 1
+            r.atom_fallback_frags = cfg.frag_count
+        return r
 
     depth_max = _depth_max(cfg)
     passed = 0
@@ -1379,12 +1715,22 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
             passed += 1
         if cfg.count_out:
             _put_u32(mem, cfg.count_out, passed)
-        return RopResult(passed, FAULT_NONE, z_tested=cfg.frag_count,
-                         z_rejected=cfg.frag_count - passed, z_shaded=passed,
-                         **hiz_counts())
+        r = RopResult(passed, FAULT_NONE, z_tested=cfg.frag_count,
+                      z_rejected=cfg.frag_count - passed, z_shaded=passed,
+                      **hiz_counts())
+        if atom_fallback:
+            r.atom_jobs = 1
+            r.atom_fallback_jobs = 1
+            r.atom_fallback_frags = cfg.frag_count
+        return r
 
     if getattr(cfg, "samples", 1) >= 4:
-        return _run_rop_msaa(mem, cfg)
+        r = _run_rop_msaa(mem, cfg)
+        if atom_fallback:
+            r.atom_jobs = 1
+            r.atom_fallback_jobs = 1
+            r.atom_fallback_frags = cfg.frag_count
+        return r
 
     for i in range(cfg.frag_count):
         record = mem[cfg.frag_base + i * FRAG_STRIDE:
@@ -1394,7 +1740,12 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
         frag = fragment_from_record(record)
 
         if frag.x >= cfg.width or frag.y >= cfg.height:
-            return RopResult(passed, FAULT_OUT_OF_RANGE)
+            r = RopResult(passed, FAULT_OUT_OF_RANGE)
+            if atom_fallback:
+                r.atom_jobs = 1
+                r.atom_fallback_jobs = 1
+                r.atom_fallback_frags = cfg.frag_count
+            return r
 
         pixel = frag.y * cfg.width + frag.x
 
@@ -1460,7 +1811,12 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
     if query_addr:
         total = (_get_u64(mem, query_addr) + passed) & 0xFFFFFFFFFFFFFFFF
         _put_u64(mem, query_addr, total)
-    return RopResult(passed, FAULT_NONE)
+    r = RopResult(passed, FAULT_NONE)
+    if atom_fallback:
+        r.atom_jobs = 1
+        r.atom_fallback_jobs = 1
+        r.atom_fallback_frags = cfg.frag_count
+    return r
 
 
 # ---------------------------------------------------------------------------
@@ -3891,6 +4247,303 @@ class TestMsaaEarlyZHiZ(unittest.TestCase):
             with self.subTest(samples=samples):
                 cfg = base(samples=samples, hiz_enable=False)
                 self.assertEqual(run_rop(_mem(), cfg).fault, FAULT_BAD_CONFIG)
+
+
+class TestRopAtom(unittest.TestCase):
+    def _scene(self, fragments, **kw):
+        mem = _mem(0x8000)
+        # Recognisable destination colour bytes in every 4-byte pixel.
+        for i in range(0x8000 // 4):
+            struct.pack_into("<I", mem, i * 4,
+                             ((i * 2654435761) ^ (i << 11)) & _M32)
+        write_fragments(mem, 0x0000, fragments)
+        args = dict(frag_base=0x0000, color_base=0x4000,
+                    depth_base=0x6000, width=16, height=8,
+                    frag_count=len(fragments),
+                    atom_mode=ATOM_MODE_ON, atom_format=ATOM_FORMAT_RGBA8_UINT,
+                    atom_op=ATOM_ADD, write_mask=0xF)
+        args.update(kw)
+        return mem, RopConfig(**args)
+
+    def test_atom_ops_rgba8_and_r32(self):
+        for fmt in (ATOM_FORMAT_RGBA8_UINT, ATOM_FORMAT_R32_UINT):
+            for op in range(8):
+                for mask in (0xF, 0x5, 0xA):
+                    mem, cfg = self._scene([
+                        Fragment(1, 1, color=0x13579BDF,
+                                 vertex_color=0x2468ACE0),
+                        Fragment(1, 1, color=0x01020304,
+                                 vertex_color=0x12345678),
+                    ], atom_format=fmt, atom_op=op, write_mask=mask)
+                    addr = cfg.color_base + 4 * (cfg.width + 1)
+                    old = struct.unpack_from("<I", mem, addr)[0]
+                    expected = atom_apply_word(
+                        old, 0x13579BDF, 0x2468ACE0, fmt, op, mask)
+                    expected = atom_apply_word(
+                        expected, 0x01020304, 0x12345678, fmt, op, mask)
+                    res = run_rop(mem, cfg)
+                    self.assertEqual((res.fault, res.passed), (0, 2))
+                    self.assertEqual(struct.unpack_from("<I", mem, addr)[0],
+                                     expected, (fmt, op, mask))
+                    self.assertEqual(res.atom_jobs, 1)
+                    self.assertEqual(res.atom_serial_frags, 2)
+                    if mask:
+                        self.assertEqual(res.atom_updates, 2)
+                        self.assertEqual(res.atom_mask_skips, 0)
+                    else:
+                        self.assertEqual(res.atom_updates, 0)
+                        self.assertEqual(res.atom_mask_skips, 2)
+
+    def test_cas_compare_and_counters(self):
+        mem, cfg = self._scene([
+            Fragment(0, 0, color=0xAAAAAAAA, vertex_color=0x11111111),
+            Fragment(0, 0, color=0xBBBBBBBB, vertex_color=0x22222222),
+        ], atom_op=ATOM_CAS)
+        addr = cfg.color_base + 4 * (0)
+        old = struct.unpack_from("<I", mem, addr)[0]
+        # First compare mismatches; second compare is the current old word.
+        write_fragments(mem, 0, [
+            Fragment(0, 0, color=0xAAAAAAAA, vertex_color=old ^ 1),
+            Fragment(0, 0, color=0xBBBBBBBB, vertex_color=old),
+        ])
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.atom_cas_ok, 1)
+        self.assertEqual(res.atom_cas_fail, 1)
+        self.assertEqual(struct.unpack_from("<I", mem, addr)[0], 0xBBBBBBBB)
+
+    def test_group_line_buffering_and_hazards(self):
+        # 8 fragments: same-line (0..3) and same-pixel hazard, then a second
+        # group with distinct lines; group path must equal strict serial atomic.
+        frags = [
+            Fragment(0, 0, color=0x01010101, vertex_color=0),
+            Fragment(1, 0, color=0x02020202, vertex_color=0),
+            Fragment(0, 0, color=0x03030303, vertex_color=0),
+            Fragment(2, 0, color=0x04040404, vertex_color=0),
+            Fragment(0, 1, color=0x05050505, vertex_color=0),
+            Fragment(4, 2, color=0x06060606, vertex_color=0),
+            Fragment(1, 3, color=0x07070707, vertex_color=0),
+            Fragment(5, 4, color=0x08080808, vertex_color=0),
+        ]
+        mem, cfg = self._scene(frags, atom_op=ATOM_ADD)
+        serial_mem = bytearray(mem)
+        serial_cfg = RopConfig(**{**cfg.__dict__, "depth_enable": True,
+                                  "depth_write": False,
+                                  "depth_func": DEPTH_ALWAYS,
+                                  "depth_base": 0x6000})
+        serial_res = run_rop(serial_mem, serial_cfg)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.atom_groups, 2)
+        self.assertEqual(res.atom_fast_frags, 8)
+        self.assertEqual(res.atom_fast_jobs, 1)
+        self.assertEqual(res.atom_serial_frags, 0)
+        self.assertEqual(res.atom_hazard_groups, 1)
+        self.assertEqual(res.atom_collisions, 1)
+        # Group 1 is one shared row line (1 load + 3 hits); group 2 has four
+        # distinct row lines (4 loads). Total 5 loads, 3 hits, 5 writes.
+        self.assertEqual(res.atom_line_loads, 5)
+        self.assertEqual(res.atom_line_hits, 3)
+        self.assertEqual(res.atom_line_writes, 5)
+        self.assertEqual(serial_res.atom_serial_frags, 8)
+        self.assertEqual(serial_res.atom_groups, 0)
+        self.assertEqual(bytes(mem), bytes(serial_mem))
+        # Serial: 8 reads + 8 writes.
+        self.assertEqual(serial_res.atom_line_loads, 8)
+        self.assertEqual(serial_res.atom_line_writes, 8)
+
+    def test_tail_and_out_of_range_fallback(self):
+        # 7 fragments = one 4-lane group + 3-fragment serial tail.
+        frags = [Fragment(x, 0, color=0x01010101 * (x + 1),
+                          vertex_color=0) for x in range(7)]
+        mem, cfg = self._scene(frags, atom_op=ATOM_XOR)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.atom_groups, 1)
+        self.assertEqual(res.atom_fast_frags, 4)
+        self.assertEqual(res.atom_serial_frags, 3)
+        self.assertEqual(res.atom_fast_jobs, 1)
+        self.assertEqual(res.passed, 7)
+
+        # Out-of-range lane 2: first group falls back to serial at index 0,
+        # applies lanes 0 and 1, then faults code 2 without writing lane 2.
+        oor = [Fragment(0, 0, color=0x11223344),
+               Fragment(1, 0, color=0x55667788),
+               Fragment(99, 0, color=0x99AABBCC),
+               Fragment(3, 0, color=0xDDEEFF00)]
+        mem, cfg = self._scene(oor, atom_op=ATOM_ADD)
+        seed = bytearray(mem)
+        res = run_rop(mem, cfg)
+        self.assertEqual((res.fault, res.passed), (FAULT_OUT_OF_RANGE, 2))
+        self.assertEqual(res.atom_groups, 0)
+        self.assertEqual(res.atom_fast_frags, 0)
+        self.assertEqual(res.atom_serial_frags, 2)
+        # Lanes 0 and 1 applied, lane 3 never reached.
+        copy = bytearray(seed)
+        cfg1 = RopConfig(**{**cfg.__dict__, "frag_count": 2})
+        self.assertEqual(run_rop(copy, cfg1).passed, 2)
+        self.assertEqual(bytes(mem), bytes(copy))
+
+    def test_strict_serial_fallbacks(self):
+        # Non-RGBA8 format, MSAA, clear, early-Z, resolve, MRT and alpha flags
+        # stay on the existing serial path, counted as fallback.
+        base_frags = [Fragment(i, 0, color=rgba(10 + i, 20, 30, 0xFF))
+                      for i in range(4)]
+        cases = [
+            (dict(color_format=COLOR_RGB10A2), 4),
+            (dict(color_format=COLOR_SRGB8A8), 4),
+            (dict(color_format=COLOR_RGBA16), 4),
+            (dict(samples=4, sample_mask=0xF), 4),
+            (dict(clear_mask=0x1), 0),
+            (dict(early_z=True, depth_enable=True), 4),
+            (dict(resolve_enable=True, samples=4, sample_mask=0xF), 4),
+            (dict(color_count=2), 4),
+            (dict(alpha_to_coverage=True, samples=4), 4),
+        ]
+        for extra, n in cases:
+            with self.subTest(extra=extra):
+                kwargs = dict(width=4, height=2, samples=1, sample_mask=0xFF)
+                kwargs.update(extra)
+                mem0 = _mem(0x8000)
+                write_fragments(mem0, 0, base_frags)
+                mem1 = bytearray(mem0)
+                args = dict(frag_base=0, color_base=0x4000, depth_base=0x6000,
+                            frag_count=len(base_frags),
+                            width=kwargs["width"], height=kwargs["height"],
+                            samples=kwargs.get("samples", 1),
+                            sample_mask=kwargs.get("sample_mask", 0xFF),
+                            color_format=kwargs.get("color_format", 0),
+                            clear_mask=kwargs.get("clear_mask", 0),
+                            early_z=kwargs.get("early_z", False),
+                            depth_enable=kwargs.get("depth_enable", False),
+                            resolve_enable=kwargs.get("resolve_enable", False),
+                            color_count=kwargs.get("color_count", 1),
+                            alpha_to_coverage=kwargs.get("alpha_to_coverage", False))
+                cfg0 = RopConfig(**args)
+                cfg1 = RopConfig(**{**args, "atom_mode": ATOM_MODE_ON,
+                                    "atom_op": ATOM_ADD})
+                if kwargs.get("samples", 1) == 4:
+                    write_msaa_fragments(mem0, 0, base_frags, 4)
+                    write_msaa_fragments(mem1, 0, base_frags, 4)
+                r0 = run_rop(mem0, cfg0)
+                r1 = run_rop(mem1, cfg1)
+                self.assertEqual(r1.fault, r0.fault)
+                self.assertEqual(bytes(mem1), bytes(mem0))
+                self.assertEqual(r1.atom_jobs, 1)
+                self.assertEqual(r1.atom_fallback_jobs, 1)
+                self.assertEqual(r1.atom_fallback_frags, r0.passed if False else len(base_frags))
+                self.assertEqual(r1.atom_groups, 0)
+
+    def test_reserved_and_invalid_reject_loudly(self):
+        frags = [Fragment(0, 0, color=0x12345678)]
+        bad = [
+            dict(atom_mode=2),
+            dict(atom_mode=3),
+            dict(atom_mode=1, atom_format=2),
+            dict(atom_mode=1, atom_format=3),
+            dict(atom_mode=1, atom_op=8),
+            dict(atom_mode=1, atom_op=15),
+            dict(atom_mode=1, atom_reserved=True),
+        ]
+        for kw in bad:
+            with self.subTest(kw=kw):
+                mem, cfg = self._scene(frags, **kw)
+                before = bytes(mem)
+                res = run_rop(mem, cfg)
+                self.assertEqual(res.fault, FAULT_UNSUPPORTED)
+                self.assertEqual(bytes(mem), before)
+                self.assertEqual(res.atom_rejects, 1)
+        # Mode 0 ignores format/op/reserved selectors and stays serial.
+        mem, cfg = self._scene(frags, atom_mode=0, atom_format=3,
+                               atom_op=15, atom_reserved=True)
+        before = bytes(mem)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.fault, FAULT_NONE)
+        self.assertEqual(res.atom_jobs, 0)
+        self.assertEqual(res.atom_rejects, 0)
+        # Compare to a plain mode-0 job.
+        mem2 = bytearray(before)
+        r0 = run_rop(mem2, RopConfig(**{**cfg.__dict__, "atom_format": 0,
+                                       "atom_op": 0, "atom_reserved": False}))
+        self.assertEqual(bytes(mem), bytes(mem2))
+        self.assertEqual(r0.passed, res.passed)
+
+    def test_depth_stencil_serial_atomic(self):
+        frags = [
+            Fragment(0, 0, depth=0x100, color=0x01020304),
+            Fragment(0, 0, depth=0x200, color=0x05060708),
+            Fragment(1, 0, depth=0x050, color=0x090A0B0C),
+        ]
+        mem = _mem(0x8000)
+        for i in range(64):
+            struct.pack_into("<I", mem, 0x6000 + 4 * i, 0x1000)
+        write_fragments(mem, 0, frags)
+        cfg = RopConfig(frag_base=0, color_base=0x4000, depth_base=0x6000,
+                        frag_count=len(frags), width=16, height=8,
+                        depth_enable=True,
+                        depth_write=True, depth_func=DEPTH_LESS,
+                        atom_mode=ATOM_MODE_ON, atom_op=ATOM_ADD,
+                        atom_format=ATOM_FORMAT_R32_UINT)
+        before = bytearray(mem)
+        res = run_rop(mem, cfg)
+        self.assertEqual((res.fault, res.passed), (0, 2))
+        self.assertEqual(res.atom_groups, 0)
+        self.assertEqual(res.atom_serial_frags, 3)
+        self.assertEqual(res.atom_line_loads, 2)
+        self.assertEqual(res.atom_line_writes, 2)
+        # Second fragment at same pixel added after first; depth updated.
+        addr = cfg.color_base
+        d0 = struct.unpack_from("<I", before, addr)[0]
+        d1 = (d0 + 0x01020304) & _M32
+        self.assertEqual(struct.unpack_from("<I", mem, addr)[0], d1)
+        self.assertEqual(struct.unpack_from("<I", mem, 0x6000)[0], 0x100)
+        addr1 = cfg.color_base + 4
+        c0 = struct.unpack_from("<I", before, addr1)[0]
+        self.assertEqual(struct.unpack_from("<I", mem, addr1)[0],
+                         (c0 + 0x090A0B0C) & _M32)
+
+    def test_mask_zero_and_query(self):
+        frags = [Fragment(i, 0, color=0xFFFFFFFF) for i in range(4)]
+        mem, cfg = self._scene(frags, atom_op=ATOM_OR, write_mask=0,
+                               query_addr=0x7000)
+        struct.pack_into("<Q", mem, 0x7000, 0)
+        before = bytearray(mem)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.passed, 4)
+        self.assertEqual(res.atom_mask_skips, 4)
+        self.assertEqual(res.atom_updates, 0)
+        self.assertEqual(res.atom_line_loads, 1)
+        self.assertEqual(res.atom_line_hits, 3)
+        self.assertEqual(res.atom_line_writes, 0)
+        self.assertEqual(bytes(mem[0:0x4000]), bytes(before[0:0x4000]))
+        self.assertEqual(bytes(mem[0x4000:0x5000]), bytes(before[0x4000:0x5000]))
+        self.assertEqual(bytes(mem[0x6000:0x7000]), bytes(before[0x6000:0x7000]))
+        self.assertEqual(struct.unpack_from("<Q", mem, 0x7000)[0], 4)
+
+    def test_random_atom_group_vs_serial(self):
+        import random
+        for seed in range(12):
+            rng = random.Random(0xA70 + seed)
+            fmt = rng.choice((ATOM_FORMAT_RGBA8_UINT, ATOM_FORMAT_R32_UINT))
+            op = rng.randrange(8)
+            mask = rng.randrange(16)
+            n = rng.randrange(0, 13)
+            frags = []
+            for _ in range(n):
+                x = rng.randrange(4)
+                y = rng.randrange(2)
+                src = rng.getrandbits(32)
+                cmpv = rng.getrandbits(32)
+                frags.append(Fragment(x, y, color=src, vertex_color=cmpv))
+            mem, cfg = self._scene(frags, atom_format=fmt, atom_op=op,
+                                   write_mask=mask, width=4, height=2)
+            serial_mem = bytearray(mem)
+            serial_cfg = RopConfig(**{**cfg.__dict__,
+                                      "depth_enable": True,
+                                      "depth_write": False,
+                                      "depth_func": DEPTH_ALWAYS})
+            r0 = run_rop(serial_mem, serial_cfg)
+            r1 = run_rop(mem, cfg)
+            self.assertEqual((r1.fault, r1.passed),
+                             (r0.fault, r0.passed), seed)
+            self.assertEqual(bytes(mem), bytes(serial_mem), seed)
 
 
 if __name__ == "__main__":

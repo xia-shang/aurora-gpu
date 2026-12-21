@@ -748,6 +748,40 @@ object HostRegs {
   val ROP_WIDE4_COLLISIONS = 0x2748 // RO groups with a same-pixel lane pair
   val ROP_WIDE4_HIZ_SKIPS = 0x274c // RO wide-group fragments skipped by Hi-Z
   val ROP_WIDE4_END = 0x2750
+  // G6.5j.4b opt-in bounded per-fragment atomic colour RMW window in the
+  // assigned `0x2540..0x259f` reservation (disjoint from every existing
+  // window; 22 registers 0x2540..0x258c, END at 0x2590). `ROP_ATOM_CFG` is
+  // RO capability: bit0 supported, [3:1] format mask, [7:4] version=1,
+  // [15:8] max fragments/group=4, [23:16] op mask low 8 bits (all 8 ops).
+  // `ROP_ATOM_CTL` bits[1:0] select 0 off/serial default, 1 atomic RMW, 2/3
+  // reserved (fault 3); upper bits are reserved and fault 3 when mode != 0.
+  // `ROP_ATOM_OP` selects format bits[1:0] (0 RGBA8_UINT, 1 R32_UINT, 2/3
+  // reserved) and op bits[7:4] (0 ADD, 1 MIN, 2 MAX, 3 AND, 4 OR, 5 XOR,
+  // 6 EXCH, 7 CAS; 8..15 reserved); bits[3:2] and [31:8] are reserved. All
+  // atom counters are per-job, reset at each ROP start and read zero on a
+  // default build or mode 0.
+  val ROP_ATOM_BASE = 0x2540
+  val ROP_ATOM_CFG = 0x2540          // RO capability/geometry
+  val ROP_ATOM_CTL = 0x2544          // RW [1:0] mode, reserved bits fault 3
+  val ROP_ATOM_OP = 0x2548           // RW [1:0] format, [7:4] op, reserved
+  val ROP_ATOM_JOBS = 0x254c         // RO jobs with atomic mode selected
+  val ROP_ATOM_FAST_JOBS = 0x2550    // RO jobs completing >=1 group
+  val ROP_ATOM_GROUPS = 0x2554       // RO 4-fragment atomic groups
+  val ROP_ATOM_FAST_FRAGS = 0x2558   // RO fragments in groups (4*groups)
+  val ROP_ATOM_SERIAL_FRAGS = 0x255c // RO fragments on strict serial atomic path
+  val ROP_ATOM_FALLBACK_JOBS = 0x2560 // RO mode-1 ineligible fallback jobs
+  val ROP_ATOM_FALLBACK_FRAGS = 0x2564 // RO declared fallback fragments
+  val ROP_ATOM_LINE_LOADS = 0x2568   // RO unique colour-line loads
+  val ROP_ATOM_LINE_HITS = 0x256c    // RO same-line reuse hits within groups
+  val ROP_ATOM_LINE_WRITES = 0x2570  // RO colour-line writebacks
+  val ROP_ATOM_HAZARD_GROUPS = 0x2574 // RO groups sharing a line or pixel
+  val ROP_ATOM_COLLISIONS = 0x2578   // RO groups with a same-pixel lane pair
+  val ROP_ATOM_UPDATES = 0x257c      // RO RMW updates with nonzero mask
+  val ROP_ATOM_MASK_SKIPS = 0x2580   // RO zero-mask RMW skips
+  val ROP_ATOM_CAS_OK = 0x2584       // RO CAS compares matching
+  val ROP_ATOM_CAS_FAIL = 0x2588     // RO CAS compares mismatching
+  val ROP_ATOM_REJECTS = 0x258c      // RO invalid/reserved atom rejects (0/1)
+  val ROP_ATOM_END = 0x2590
   // G3.2/G3.1b opt-in banked vector RF / operand-collector evidence and
   // control window (0x20a0..0x20d4), in the free tail between the sector-fill
   // window and the COPY/FILL window. `RF_CFG` reports configured banks /

@@ -31,9 +31,23 @@ directed + seeded-random differentials for both pair and quad modes.
 ```sh
 python3 tests/rop/run_rop.py --random 100
 python3 tests/rop/run_wide.py
+python3 tests/rop/run_atom.py
 ```
 
-CTest rows: `rop_wide_bench_rtl` (this standalone bench). The full-simulator
+`run_atom.py` builds the opt-in G6.5j.4b bounded per-fragment atomic colour
+RMW slice in a separate directory (`AURORA_ROP_ATOM=1`, `hw/build/rop-atom/`)
+with `ROP_ATOM_*` counters. It compares every job byte-for-byte against the
+independent model and checks the exact group/tail/serial/fallback counters:
+RGBA8_UINT/R32_UINT ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS, byte masks, CAS
+success/failure, same-line/same-pixel 4-fragment group line buffering and
+forwarding, 1..3 tails and out-of-range group strict serial atomic fallback,
+depth/stencil serial atomic jobs, strict serial fallback for non-RGBA8
+formats/MSAA/clear/resolve/MRT/early-Z/Hi-Z/alpha, reserved mode/format/op/
+reserved-bit fault-3 rejects without writes, mode-0 selector ignores, query
+accumulation and seeded-random differentials.
+
+CTest rows: `rop_wide_bench_rtl` and `rop_atom_bench_rtl` (this standalone
+bench). The full-simulator
 host-window differential is `tests/graphics/run_rop_wide.py`
 (`rop_wide_raw_rtl`, skips 77 when
 `build/obj_dir_rop_wide/aurora_sim` is absent; build it with
@@ -41,3 +55,9 @@ host-window differential is `tests/graphics/run_rop_wide.py`
 `ROP_WIDE_*`/`ROP_WIDE2_*`/`ROP_WIDE3_*`/`ROP_WIDE4_*` windows,
 mode/group/wide3/wide4 readback, quad/early-Z/MSAA-Hi-Z counters, negative
 selector/group/wide3/wide4 faults and byte-exact memory against the model.
+`tests/graphics/run_rop_atom.py` (`rop_atom_raw_rtl`, skips 77 without
+`build/obj_dir_rop_atom/aurora_sim`, built with
+`AURORA_ROP_ATOM=1 JOBS=2 scripts/build_sim.sh`) checks the disjoint
+`ROP_ATOM_*` `0x2540..0x258c` window readbacks, mode/format/op reserved
+fault-3 negative matrix, byte-exact job dumps and counters, and default-build
+window-zero/inert serial behavior with `--default-ok`.
