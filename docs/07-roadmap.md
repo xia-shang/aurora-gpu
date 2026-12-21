@@ -239,17 +239,17 @@ architecture reference, not a second roadmap.
 
 ### 6.3 Backlog (9 items)
 
-| Backlog item | Type | Promotion trigger |
+| Backlog item | Type / current mapping | Promotion trigger |
 |---|---|---|
-| A3.4 4-scheduler SM, 64+ GPR/thread RF and multi-scheduler shell | Scale-out follow-up (batch 12 `rfwave` active) | Bounded opt-in scheduler/RF/wave64 slice with default-cycle proof and exact corpus |
-| G6.2/G6 graphics-v2 umbrella | Umbrella (batch 12 `rop8`/`rpdep` active) | Split by concrete real-scenario gap; hardware geometry/tessellation decision only after measurement |
-| G7.5 kernel/driver ABI, live NVM/update and remaining firmware services | Follow-up (batch 12 `drvmem` active) | Bounded kernel ABI/BO-VM slice; remaining NVM/root-of-trust/firmware services |
-| G5 general-compute breadth without accelerator cores | Umbrella (batch 12 `storfmt`/`mmorder` active) | Bounded storage-image/ordering slices; remaining broader compiler/shader/BDA graph breadth |
-| G8.3–G8.7 SoC V2 matrix, FPGA trial, CTS subset and release gate | Release umbrella (batch 12 `socfault`/`relclean`/`timingv6` active; CTS external-blocked) | Long-budget SoC fault/board/FPGA, full gem5 integration or clean-tree bundle; CTS requires pinned binary |
-| G6.6q.4 production 4 TMUs/SM and shared L0 instruction cache | Follow-up (batch 12 `l0ihier` active) | Bounded private-L1I+shared-L0I hierarchy and physical multi-TMU slice |
-| G4.3/G4.4.4 coherent I/O fabric, ATS/PRI across engines and scanout translation | Follow-up (batch 12 `atspr`/`l1line128` active) | Bounded ATS/PRI and cache-line slices; remaining scanout, hardware A/D, 48-bit VA breadth |
-| G6.5j.4 full 4–8 px/cycle ROP throughput and per-fragment atomics | Follow-up (batch 12 `rop8` active) | Wide 8× MSAA/MRT pairing slice; remaining full throughput/non-integer atomics |
-| G6.8/G8 tracked dEQP-VK CTS subset on RTL | External-blocked | Operator supplies pinned `DEQP_VK_BIN` and validation setup |
+| A3.4 4-scheduler SM, 64+ GPR/thread RF and multi-scheduler shell | Scale-out follow-up; batch 12 `rfwave` In progress → batch 13 `feature/rfscale` (5 slices) | Close after `rfscale` merged/verified or residual timing/area gaps deferred |
+| G6.2/G6 graphics-v2 umbrella | Umbrella; batch 12 `astchdr` Review, `rop8`/`l0ihier`/`rpdep` In progress → batch 13 `feature/ropfull`, `feature/rptmux`; batch 14 `feature/texbreadth`, `feature/rprobst` | Close when coarse graphics tasks are verified and geometry/tessellation/remaining breadth are resolved or explicitly deferred |
+| G7.5 kernel/driver ABI, live NVM/update and remaining firmware services | Follow-up; batch 12 `drvmem` Review → batch 13 `feature/drvcomplete`; batch 14 `feature/drvclose` | Close after driver/firmware/NVM coarse tasks merged/verified |
+| G5 general-compute breadth without accelerator cores | Umbrella; batch 12 `storfmt`/`mmorder` In progress → batch 13 `feature/compiler5`; batch 14 `feature/compclose` | Close after compute/compiler/memory-model coarse tasks verified |
+| G8.3–G8.7 SoC V2 matrix, FPGA trial, CTS subset and release gate | Release umbrella; batch 12 `socfault`/`relclean`/`timingv6` Review → batch 13 `feature/socrel`; batch 14 `feature/timing7`, `feature/xval`; batch 15 `feature/rcverify`/`rcfix`/`extclose` | Close after coarse verification/release wave; CTS requires pinned `DEQP_VK_BIN` |
+| G6.6q.4 production 4 TMUs/SM and shared L0 instruction cache | Follow-up; batch 12 `l0ihier` In progress → batch 13 `feature/rptmux` S3.3–S3.5 | Close after physical multi-TMU and shared-cache scale-out evidence |
+| G4.3/G4.4.4 coherent I/O fabric, ATS/PRI across engines and scanout translation | Follow-up; batch 12 `atspr` In progress / `l1line128` Review → batch 13 `feature/vaiommu`, `feature/memfabric`; batch 14 `feature/memclose` | Close after VA/IOMMU/fabric/DRAM coarse tasks verified |
+| G6.5j.4 full 4–8 px/cycle ROP throughput and per-fragment atomics | Follow-up; batch 12 `rop8` In progress → batch 13 `feature/ropfull`; batch 14 `feature/rprobst` | Close after full-width ROP/MSAA/MRT/atomic breadth verified or explicitly deferred |
+| G6.8/G8 tracked dEQP-VK CTS subset on RTL | External-blocked; batch 13 `feature/socrel` S8.5 / batch 15 `feature/extclose` E1 | Operator supplies pinned `DEQP_VK_BIN`; no completion claim without actual CTS results |
 
 ### 6.4 Batch 13–15 coarse execution plan
 
