@@ -1707,3 +1707,185 @@ PTE address and matching-ASID/VMID entries are dropped), hardware A/D,
 nested stage-1 PTE-GPA translation, two-stage on CP/CU/MCU, independent async
 DMA/scanout translation, and MCU device-IOMMU unification with the shared
 hierarchy.
+
+## 11. Bounded cross-engine coherent I/O invalidation and fence broadcast (G4.4.4a)
+
+Status: **opt-in RTL/model/full-RTL slice added** with `AuroraConfig.cohIo`
+(`AURORA_COH_IO=1 JOBS=2 scripts/build_sim.sh`, separate
+`build/rtl-cohio`, `build/rtl-blocks-cohio`, `build/obj_dir_cohio`).
+The default build (`cohIo=false`) instantiates no coordinator, adds no CU/DMA
+ports, reads zero from the `COH_IO_*` window, ignores its writes and leaves
+every existing cycle and ABI contract bit-identical. The opt-in profile is a
+separate build, not combined with the other opt-in profiles in
+`scripts/build_sim.sh`. Even in that build `COH_IO_CTL.bit0` resets clear, so
+the runtime path emits no traffic until software enables it.
+
+### 11.1 Module, command/epoch model and ordering
+
+`CohIoCoordinator` (`hw/src/main/scala/aurora/CohIoCoordinator.scala`) owns a
+four-entry FIFO of coherence-domain commands and a deterministic state machine
+(`idle -> L2 flush (flush/fence only) -> ordered participant dispatch/ack`).
+It is a bounded coherence-maintenance coordinator, not a cache-coherent
+interconnect or an ATS/PRI endpoint.
+
+- **Explicit domain/epoch descriptor.** `COH_IO_DESC` carries a 2-bit command
+  (`0` invalidate, `1` flush, `2` fence; `3` is the reserved/unsupported
+  encoding), a 4-bit coherence domain (`0..3` supported; `4..15` rejected
+  loudly), an 8-bit request epoch (`[15:8]`) and an 8-bit master mask
+  (`[23:16]`; bit0 CP, bit1 CU group, bit2 MCU, bit3 DMA; zero or bits
+  `[7:4]` reject loudly). Reserved bits `[7:6]` and `[31:24]` reject loudly.
+  Rejections are side-effect-free (no queue move/tail advance) and distinct
+  fault codes make the cause explicit: `1` bad descriptor/reserved bits,
+  `2` disabled doorbell, `3` queue full, `4` unsupported command,
+  `5` unsupported/empty master mask, `8` unsupported domain.
+- **Per-domain stale epoch.** Each domain records the last cleanly applied
+  epoch. Once a domain has completed once, a queued command with
+  `epoch <= domainEpoch` retires stale immediately with no L2 or participant
+  traffic, increments the stale counter and sets the completion record's stale
+  bit; it does not advance the applied epoch or command counters. A new
+  higher epoch in the same domain applies normally; an untouched domain
+  applies its first epoch (including `0`).
+- **L2 writeback ordering.** `INVALIDATE` never touches the L2;
+  `FLUSH`/`FENCE` first join the top-level single-outstanding L2 flush
+  sequencer (`l2FlushStart`/`l2FlushDone`, existing boundary-release FSM) so
+  every dirty L2 line is written back to the backing store before any local
+  cache copy is dropped. When the L2 is absent/bypassed the L2 phase is
+  skipped without traffic.
+- **Fixed-order participant broadcast and ordered acks.** Participants are
+  dispatched one at a time in fixed order CP (master id 1) -> CU group (id 2)
+  -> MCU (id 3) -> DMA (id 4). The coordinator pulses `mstStart` and holds
+  `mstBusy`/`mstSel` until the selected master returns a one-cycle `mstAck`;
+  only then is the next master dispatched. The CP participant flushes the
+  CP-VM TLB/PWC and acknowledges once the CP is idle; the CU group broadcasts
+  to every CU, flushes each CU's L1D, L1I and private/shared texture invalidate
+  path, and acknowledges only once every CU has applied the flush and is
+  idle; the MCU participant flushes its device-IOMMU TLB/PWC through the
+  existing `iommuInvAll`/`iommuInvAck` path; the DMA participant pulses both
+  copy queues' quiescence handshake and acknowledges only when both queues are
+  idle (the DMA has no local data cache). Per-master accepted-ack counters
+  (`ACK_CP/CU/MCU/DMA`) record every accepted acknowledgement, including a
+  re-acknowledgement on a retry.
+- **Completion and fence semantics.** A clean command retires only after all
+  selected participants acknowledged (and, for flush/fence, after the L2
+  writeback completed). `COMPLETED` counts every retired command (clean,
+  stale or faulted); `INVALIDATES`/`FLUSHES`/`FENCES` count clean applied
+  commands by kind; `FENCE_ACK` publishes the 32-bit `FENCE_SEQ` captured at
+  enqueue for a clean fence; `QUEUE_SEQ[7:0]`/`[15:8]` are the next enqueue
+  and completed sequence numbers; `LAST_COMPLETION` records sequence, command,
+  domain, stale/faulted/exhausted flags, retries used and request epoch; the
+  applied epoch advances only on clean completions.
+- **Timeout/retry/fault evidence.** `TIMEOUT[15:0]` bounds each L2 flush wait
+  and each participant-ack wait (zero behaves as 1), `TIMEOUT[19:16]` is the
+  retry budget. `CTL.bit1` withholds acknowledgement progression
+  deterministically for tests (models an unresponsive participant). On timeout
+  `TIMEOUTS`/`FAULTS` increment and `LAST_FAULT` records code `6` (master id,
+  domain, command, attempt, nonterminal); if retries remain the whole command
+  restarts from the L2 phase/participant head and re-broadcasts; otherwise it
+  retires with code `7`, terminal flag set, completion faulted+exhausted and
+  no applied counter/epoch change. `LAST_FAULT` fields are exact:
+  `[7:0]` code, `[15:8]` sequence, `[19:16]` master id (`0` none, `1` CP,
+  `2` CU, `3` MCU, `4` DMA, `5` L2 flush), `[23:20]` domain,
+  `[25:24]` command, bit26 terminal, `[31:27]` attempt.
+- **Interrupts.** `COH_IO_IRQ` holds the RW `[1:0]` completion/fault mask and
+  W1C pending bits at `[9:8]` (new events win in the same cycle);
+  `STATUS` exposes enabled/busy/idle/hold/pending/irq/retrying and the active
+  master id at `[11:8]`. The coordinator `irq` is ORed into the top-level
+  interrupt line (gated by `CTL.irqEnable` and mask; reset disabled).
+
+### 11.2 Host window (`COH_IO_*`, `0x25a0..0x25ff`)
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x25a0` | `COH_IO_CAP` | RO | bit0 present, bit1 queue, bit2 timeout/retry, bit3 stale-epoch, bit4 IRQ, bit5 flush, bit6 fence, bit7 hold; `[15:8]` queue depth 4, `[23:16]` supported master mask `0x0f`, `[31:24]` version 1 (`0x010f04ff`; zero without the opt-in build) |
+| `0x25a4` | `COH_IO_CTL` | RW | bit0 enable; bit1 hold acknowledgement progression; bit2 IRQ enable |
+| `0x25a8` | `COH_IO_DOORBELL` | W1P | bit0 enqueue the current descriptor |
+| `0x25ac` | `COH_IO_DESC` | RW | `[1:0]` command, `[5:2]` domain, `[7:6]` reserved zero, `[15:8]` epoch, `[23:16]` master mask, `[31:24]` reserved zero |
+| `0x25b0` | `COH_IO_TIMEOUT` | RW | `[15:0]` wait cycles (0 behaves as 1), `[19:16]` max retries |
+| `0x25b4` | `COH_IO_FENCE_SEQ` | RW | 32-bit fence sequence captured at enqueue |
+| `0x25b8` | `COH_IO_FENCE_ACK` | RO | last cleanly completed fence sequence |
+| `0x25bc` | `COH_IO_STATUS` | RO | bit0 enabled, bit1 busy, bit2 idle/empty, bit3 hold, bit4 completion IRQ pending, bit5 fault IRQ pending, bit6 IRQ asserted, bit7 retrying, `[11:8]` active master id |
+| `0x25c0` | `COH_IO_QUEUE_COUNT` | RO | pending commands 0..4 |
+| `0x25c4` | `COH_IO_QUEUE_SEQ` | RO | `[7:0]` next enqueue sequence, `[15:8]` completed sequence |
+| `0x25c8` | `COH_IO_COMPLETED` | RO | retired commands (clean, stale or faulted) |
+| `0x25cc` | `COH_IO_INVALIDATES` | RO | clean invalidate commands applied |
+| `0x25d0` | `COH_IO_FLUSHES` | RO | clean flush commands applied |
+| `0x25d4` | `COH_IO_FENCES` | RO | clean fence commands applied |
+| `0x25d8` | `COH_IO_ACK_CP` | RO | accepted CP acknowledgements |
+| `0x25dc` | `COH_IO_ACK_CU` | RO | accepted CU-master-group acknowledgements |
+| `0x25e0` | `COH_IO_ACK_MCU` | RO | accepted MCU acknowledgements |
+| `0x25e4` | `COH_IO_ACK_DMA` | RO | accepted DMA acknowledgements |
+| `0x25e8` | `COH_IO_TIMEOUTS` | RO | wait timeout events |
+| `0x25ec` | `COH_IO_FAULTS` | RO | fault events (rejects + timeout events) |
+| `0x25f0` | `COH_IO_LAST_FAULT` | RO | `[7:0]` code, `[15:8]` seq, `[19:16]` master, `[23:20]` domain, `[25:24]` cmd, bit26 terminal, `[31:27]` attempt |
+| `0x25f4` | `COH_IO_LAST_COMPLETION` | RO | `[7:0]` seq, `[9:8]` cmd, `[13:10]` domain, bit14 stale, bit15 faulted, bit16 exhausted, `[20:17]` retries used, `[28:21]` request epoch |
+| `0x25f8` | `COH_IO_EPOCH` | RO | `[7:0]` applied epoch, `[15:8]` last request epoch, `[23:16]` stale count, `[31:24]` total retries |
+| `0x25fc` | `COH_IO_IRQ` | RW/W1C | read `[1:0]` mask, `[9:8]` pending; write `[1:0]` mask, W1C `[9:8]` clear |
+
+The window occupies the assigned disjoint `0x25a0..0x25ff` reservation,
+between the A2h doorbell/MSI window (ends `0x2540`) and the shared L0T window
+(starts `0x2600`); it is checked by `tests/test_host_regs.py` and mirrored as
+`REG_COH_IO_*` in `sim/main.cpp`. Default builds read all zero and ignore
+writes. `sim/main.cpp` also adds an async `LA <code> <grid> <block> <const>
+<entry>` script command so a directed script can drive host coherence
+commands while a real kernel is running; existing script commands are
+unchanged.
+
+### 11.3 Integration and opt-in ports
+
+- `ComputeUnitIO` gains optional `cohInvalidate`/`cohAck` inputs only when
+  `c.cohIo` is true; the pulse flushes L1D, L1I and the texture cache in each
+  CU and acks one cycle after the flush. The default CU port ABI is unchanged.
+- `DmaEngine` gains optional `cohInvalidate`/`cohAck` ports only when
+  `c.cohIo` is true; the pulse requests quiescence of both copy queues and
+  `cohAck` pulses once both queues are idle. The default DMA port ABI is
+  unchanged.
+- `AuroraTop` wires the coordinator into the existing CP-VM flush
+  (`cp.io.vmFlush`), MCU device-IOMMU flush (`mcu.io.iommuInvAll` +
+  `iommuInvAck`), CU `cohInvalidate`/`cohAck` and DMA handshake, plus the
+  existing L2 flush sequencer (extra mask bit 5; an extra false OR term in the
+  default build) and the top interrupt line. No new memory master/arbiter slot
+  is added.
+- The CU group acknowledgement waits for every CU to have applied the flush and
+  for `!cuBusy`, so a command targeting a running CU stays visibly parked on
+  active master CU instead of completing early.
+
+### 11.4 Verification and honest limits
+
+- Independent model `tests/test_coh_io_model.py` (12 tests, including seeded
+  random invariants) covers domains/epochs, ordering, L2 flush ordering,
+  queue full/FIFO, stale suppression, malformed/unsupported matrix, timeout/
+  retry/exhausted evidence, L2 flush timeout, IRQ mask/W1C.
+- Directed Verilator bench `python3 tests/cohio/run_coh_io.py` builds
+  `CohIoCoordinator` and models programmable per-master ack delays and L2
+  flush latency, checking dispatch order, exact ack/command/epoch/fault
+  counters, queue FIFO, timeout/retry/exhausted faults, L2 timeout master id 5,
+  active-master status and IRQ mask/W1C.
+- Full-RTL differential `python3 tests/run_coh_io_sim.py --sim
+  build/obj_dir_cohio/aurora_sim` on the opt-in build proves: FLUSH writes a
+  dirty L2 line to the backing store before participant acks (backing dump
+  pre/post); a spinning kernel's cached stale flag/data line survives host
+  coherent writes until a CU-participating INVALIDATE drops it, after which
+  the kernel completes with the new data byte-exact, while the same script
+  excluding the CU participant leaves the kernel running; a FENCE publishes
+  `FENCE_ACK`; stale epoch suppresses traffic/counters; a real delay kernel
+  parks the ordered-ack command on active master CU with CP acked and
+  CU/MCU/DMA counters unchanged until the kernel retires; timeout/retry under
+  hold-ack recovers cleanly; a terminal exhausted fault reports exact
+  `LAST_FAULT`/`LAST_COMPLETION`/`EPOCH` fields and IRQ W1C. On a default
+  build the same script verifies all 24 window words read zero before and
+  after writes.
+
+Not claimed in this slice: no coherent fabric/protocol (ACE-Lite/CHI-class or
+native), no per-line ownership/sharing state, no ATS/PRI page-request
+transport, no full scanout or MCU aperture IOMMU unification with the shared
+hierarchy, no 48-bit VA or four-level page-table container, no hardware A/D,
+no two-stage translation on CP/CU/MCU, no DMA/copy or scanout translation,
+and no weak/TSO visibility model. The coordinator is host-ordered maintenance
+across the existing physical/L2 path: it drops local L1D/L1I/TMU copies,
+quiesces the copy DMA, flushes CP-VM/MCU IOMMU and L2 writes back, rather than
+keeping caches coherent continuously. `FLUSH` and `FENCE` share the same L2
+writeback+invalidate path; `FENCE` additionally publishes the captured fence
+sequence and has its own clean counter. The default single-CU profile is the
+primary verified configuration; the CU-group handshake broadcasts to all CUs
+in multi-CU builds but only the default 1-CU build is run in the full-RTL
+differential here.

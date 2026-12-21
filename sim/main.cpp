@@ -381,6 +381,35 @@ static constexpr uint16_t REG_DTLB_LAST_COMPLETION = 0x2154;
 static constexpr uint16_t REG_DTLB_EPOCH = 0x2158;
 static constexpr uint16_t REG_DTLB_IRQ = 0x215c;
 static constexpr uint16_t REG_DTLB_END = 0x2160;
+// G4.4.4a opt-in bounded cross-engine coherent I/O invalidation/fence window
+// (0x25a0..0x25ff); mirrors HostRegs.COH_IO_*.
+static constexpr uint16_t REG_COH_IO_BASE = 0x25a0;
+static constexpr uint16_t REG_COH_IO_CAP = 0x25a0;
+static constexpr uint16_t REG_COH_IO_CTL = 0x25a4;
+static constexpr uint16_t REG_COH_IO_DOORBELL = 0x25a8;
+static constexpr uint16_t REG_COH_IO_DESC = 0x25ac;
+static constexpr uint16_t REG_COH_IO_TIMEOUT = 0x25b0;
+static constexpr uint16_t REG_COH_IO_FENCE_SEQ = 0x25b4;
+static constexpr uint16_t REG_COH_IO_FENCE_ACK = 0x25b8;
+static constexpr uint16_t REG_COH_IO_STATUS = 0x25bc;
+static constexpr uint16_t REG_COH_IO_QUEUE_COUNT = 0x25c0;
+static constexpr uint16_t REG_COH_IO_QUEUE_SEQ = 0x25c4;
+static constexpr uint16_t REG_COH_IO_COMPLETED = 0x25c8;
+static constexpr uint16_t REG_COH_IO_INVALIDATES = 0x25cc;
+static constexpr uint16_t REG_COH_IO_FLUSHES = 0x25d0;
+static constexpr uint16_t REG_COH_IO_FENCES = 0x25d4;
+static constexpr uint16_t REG_COH_IO_ACK_CP = 0x25d8;
+static constexpr uint16_t REG_COH_IO_ACK_CU = 0x25dc;
+static constexpr uint16_t REG_COH_IO_ACK_MCU = 0x25e0;
+static constexpr uint16_t REG_COH_IO_ACK_DMA = 0x25e4;
+static constexpr uint16_t REG_COH_IO_TIMEOUTS = 0x25e8;
+static constexpr uint16_t REG_COH_IO_FAULTS = 0x25ec;
+static constexpr uint16_t REG_COH_IO_LAST_FAULT = 0x25f0;
+static constexpr uint16_t REG_COH_IO_LAST_COMPLETION = 0x25f4;
+static constexpr uint16_t REG_COH_IO_EPOCH = 0x25f8;
+static constexpr uint16_t REG_COH_IO_IRQ = 0x25fc;
+static constexpr uint16_t REG_COH_IO_END = 0x2600;
+static constexpr uint32_t REG_COH_IO_CAP_VALUE = 0x010f04ff;
 static constexpr uint16_t REG_MEMCTL_BASE = 0x19b0;
 static constexpr uint16_t REG_MEMCTL_CAP = 0x19b0;
 static constexpr uint16_t REG_MEMCTL_CTL = 0x19b4;
@@ -4859,6 +4888,14 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       uint64_t t0 = cycle_count;
       if (!wait_status(0x08, 0x2, 0x4, t0, max_cycles, "kernel")) return false;
       fprintf(stderr, "script: kernel done in %llu cycles\n", (unsigned long long)(cycle_count - t0));
+    } else if (cmd == "LA") {
+      // Launch a kernel asynchronously; the script can drive other host
+      // actions while the grid runs and wait later with a status condition.
+      std::string c, g, b, k, e;
+      if (!(ss >> c >> g >> b >> k >> e)) { fprintf(stderr, "script %d: bad LA\n", lineno); return false; }
+      launch_kernel(std::strtoul(c.c_str(), nullptr, 0), std::strtoul(g.c_str(), nullptr, 0),
+                    std::strtoul(b.c_str(), nullptr, 0), std::strtoul(k.c_str(), nullptr, 0),
+                    std::strtoul(e.c_str(), nullptr, 0));
     } else if (cmd == "L3") {
       std::string c, gx, gy, gz, bx, by, bz, k, e;
       if (!(ss >> c >> gx >> gy >> gz >> bx >> by >> bz >> k >> e)) {

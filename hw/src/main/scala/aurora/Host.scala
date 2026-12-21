@@ -1888,6 +1888,55 @@ object HostRegs {
   val MEMHINT_DMA_READ_REQS = 0x28bc // RO emitted DMA COPY/FILL read hints
   val MEMHINT_DMA_WRITE_REQS = 0x28c0 // RO emitted DMA COPY/FILL write hints
   val MEMHINT_END = 0x28c4
+
+  // G4.4.4a opt-in bounded cross-engine coherent I/O invalidation and fence
+  // broadcast coordinator window (0x25a0..0x25ff, 24 registers). Disjoint
+  // from the A2h doorbell/MSI window (ends 0x2540), the G6.6q.3 shared L0T
+  // window (starts 0x2600) and every earlier block. Default builds read zero
+  // and ignore writes; the opt-in `AURORA_COH_IO=1` build elaborates
+  // `CohIoCoordinator` with `COH_IO_CTL.bit0` reset clear. See
+  // docs/mmu-integration.md §11.
+  val COH_IO_BASE = 0x25a0
+  val COH_IO_CAP = 0x25a0            // RO capability/geometry word
+  val COH_IO_CTL = 0x25a4            // RW bit0 enable, bit1 hold ack, bit2 IRQ en
+  val COH_IO_DOORBELL = 0x25a8       // W1P bit0 enqueue current descriptor
+  val COH_IO_DESC = 0x25ac           // RW [1:0] cmd, [5:2] domain, [7:6] rsvd,
+                                     //    [15:8] epoch, [23:16] master mask,
+                                     //    [31:24] reserved zero
+  val COH_IO_TIMEOUT = 0x25b0        // RW [15:0] wait cycles (0->1),
+                                     //    [19:16] max retries, [31:20] reserved
+  val COH_IO_FENCE_SEQ = 0x25b4      // RW 32-bit fence sequence captured on enqueue
+  val COH_IO_FENCE_ACK = 0x25b8      // RO last cleanly completed fence sequence
+  val COH_IO_STATUS = 0x25bc         // RO [0] en, [1] busy, [2] idle, [3] hold,
+                                     //    [4] comp irq, [5] fault irq, [6] irq,
+                                     //    [7] retrying, [11:8] active master id
+  val COH_IO_QUEUE_COUNT = 0x25c0    // RO pending commands 0..4
+  val COH_IO_QUEUE_SEQ = 0x25c4      // RO [7:0] tail seq, [15:8] ack seq
+  val COH_IO_COMPLETED = 0x25c8      // RO retired commands (clean/stale/faulted)
+  val COH_IO_INVALIDATES = 0x25cc    // RO clean invalidate commands applied
+  val COH_IO_FLUSHES = 0x25d0        // RO clean flush commands applied
+  val COH_IO_FENCES = 0x25d4         // RO clean fence commands applied
+  val COH_IO_ACK_CP = 0x25d8         // RO accepted CP master acknowledgements
+  val COH_IO_ACK_CU = 0x25dc         // RO accepted CU-master-group acknowledgements
+  val COH_IO_ACK_MCU = 0x25e0        // RO accepted MCU master acknowledgements
+  val COH_IO_ACK_DMA = 0x25e4        // RO accepted DMA master acknowledgements
+  val COH_IO_TIMEOUTS = 0x25e8       // RO wait timeout events
+  val COH_IO_FAULTS = 0x25ec         // RO fault events (rejects + timeouts)
+  val COH_IO_LAST_FAULT = 0x25f0     // RO [7:0] code, [15:8] seq,
+                                     //    [19:16] master, [23:20] domain,
+                                     //    [25:24] cmd, bit26 terminal,
+                                     //    [31:27] attempt
+  val COH_IO_LAST_COMPLETION = 0x25f4 // RO [7:0] seq, [9:8] cmd,
+                                      //    [13:10] domain, bit14 stale,
+                                      //    bit15 faulted, bit16 exhausted,
+                                      //    [20:17] retries used,
+                                      //    [28:21] request epoch
+  val COH_IO_EPOCH = 0x25f8          // RO [7:0] applied epoch, [15:8] last
+                                     //    request epoch, [23:16] stale count,
+                                     //    [31:24] total retries
+  val COH_IO_IRQ = 0x25fc            // RW [1:0] mask, W1C [9:8] clear pending
+  val COH_IO_END = 0x2600
+  val COH_IO_CAP_VALUE = 0x010f04ff
   val A2F_VERSION_VALUE = 0x00010000L
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The

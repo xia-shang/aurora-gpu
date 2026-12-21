@@ -19,6 +19,17 @@
 > the Vulkan compute subset runs on the host reference backend and on the RTL
 > through `SimBackend`.
 >
+> **G4.4.4a opt-in coherent I/O broadcast slice:** `AuroraConfig.cohIo`
+> (`AURORA_COH_IO=1`) elaborates a top-level `CohIoCoordinator` with host window
+> `COH_IO_*` (`0x25a0..0x25ff`) that dispatches explicit domain/epoch
+> INVALIDATE/FLUSH/FENCE commands in fixed CP -> CU group -> MCU -> DMA order
+> with ordered acknowledgements, L2 writeback before local invalidations, CU
+> L1D/L1I/TMU flush, CP-VM/MCU-IOMMU flush, DMA quiescence, fence sequence,
+> timeout/retry/fault evidence and per-master ack counters. It is a bounded
+> maintenance coordinator, not a coherent fabric; default builds instantiate
+> nothing, add no block ports, read zero in the window and preserve every
+> cycle/ABI contract (`docs/mmu-integration.md` §11).
+>
 > **G3 first slice (partial, not a G3 claim):** a ready-mask round-robin/GTO
 > warp scheduler, a per-warp memory scoreboard with a background
 > single-outstanding LSU, a 32-bank shared-memory array and warp-level

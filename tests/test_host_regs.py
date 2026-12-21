@@ -230,6 +230,15 @@ class TestHostMmioWindows(unittest.TestCase):
             "DTLB_FLUSH_VA", "DTLB_TIMEOUTS", "DTLB_DEFERRALS",
             "DTLB_FAULTS", "DTLB_LAST_FAULT", "DTLB_LAST_COMPLETION",
             "DTLB_EPOCH", "DTLB_IRQ", "DTLB_END", "DTLB_CAP_VALUE",
+            "COH_IO_BASE", "COH_IO_CAP", "COH_IO_CTL", "COH_IO_DOORBELL",
+            "COH_IO_DESC", "COH_IO_TIMEOUT", "COH_IO_FENCE_SEQ",
+            "COH_IO_FENCE_ACK", "COH_IO_STATUS", "COH_IO_QUEUE_COUNT",
+            "COH_IO_QUEUE_SEQ", "COH_IO_COMPLETED", "COH_IO_INVALIDATES",
+            "COH_IO_FLUSHES", "COH_IO_FENCES", "COH_IO_ACK_CP",
+            "COH_IO_ACK_CU", "COH_IO_ACK_MCU", "COH_IO_ACK_DMA",
+            "COH_IO_TIMEOUTS", "COH_IO_FAULTS", "COH_IO_LAST_FAULT",
+            "COH_IO_LAST_COMPLETION", "COH_IO_EPOCH", "COH_IO_IRQ",
+            "COH_IO_END", "COH_IO_CAP_VALUE",
             "L2_POLICY_BASE", "L2_POLICY_CTL", "L2_POLICY_STATUS",
             "L2_POLICY_FAULTS", "L2_POLICY_LAST", "L2_POLICY_BYPASS_FILLS",
             "L2_POLICY_EVICT_FIRST", "L2_POLICY_END",
@@ -1700,6 +1709,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_TS_MMU_FLUSH_COUNT": "TS_MMU_FLUSH_COUNT",
             "REG_TS_MMU_FLUSH_ASID_COUNT": "TS_MMU_FLUSH_ASID_COUNT",
             "REG_TS_MMU_END": "TS_MMU_END",
+            "REG_COH_IO_BASE": "COH_IO_BASE",
+            "REG_COH_IO_CAP": "COH_IO_CAP",
+            "REG_COH_IO_CTL": "COH_IO_CTL",
+            "REG_COH_IO_DOORBELL": "COH_IO_DOORBELL",
+            "REG_COH_IO_DESC": "COH_IO_DESC",
+            "REG_COH_IO_TIMEOUT": "COH_IO_TIMEOUT",
+            "REG_COH_IO_FENCE_SEQ": "COH_IO_FENCE_SEQ",
+            "REG_COH_IO_FENCE_ACK": "COH_IO_FENCE_ACK",
+            "REG_COH_IO_STATUS": "COH_IO_STATUS",
+            "REG_COH_IO_QUEUE_COUNT": "COH_IO_QUEUE_COUNT",
+            "REG_COH_IO_QUEUE_SEQ": "COH_IO_QUEUE_SEQ",
+            "REG_COH_IO_COMPLETED": "COH_IO_COMPLETED",
+            "REG_COH_IO_INVALIDATES": "COH_IO_INVALIDATES",
+            "REG_COH_IO_FLUSHES": "COH_IO_FLUSHES",
+            "REG_COH_IO_FENCES": "COH_IO_FENCES",
+            "REG_COH_IO_ACK_CP": "COH_IO_ACK_CP",
+            "REG_COH_IO_ACK_CU": "COH_IO_ACK_CU",
+            "REG_COH_IO_ACK_MCU": "COH_IO_ACK_MCU",
+            "REG_COH_IO_ACK_DMA": "COH_IO_ACK_DMA",
+            "REG_COH_IO_TIMEOUTS": "COH_IO_TIMEOUTS",
+            "REG_COH_IO_FAULTS": "COH_IO_FAULTS",
+            "REG_COH_IO_LAST_FAULT": "COH_IO_LAST_FAULT",
+            "REG_COH_IO_LAST_COMPLETION": "COH_IO_LAST_COMPLETION",
+            "REG_COH_IO_EPOCH": "COH_IO_EPOCH",
+            "REG_COH_IO_IRQ": "COH_IO_IRQ",
+            "REG_COH_IO_END": "COH_IO_END",
             "REG_DTLB_BASE": "DTLB_BASE",
             "REG_DTLB_CAP": "DTLB_CAP",
             "REG_DTLB_CTL": "DTLB_CTL",
@@ -1999,6 +2034,61 @@ class TestHostMmioWindows(unittest.TestCase):
                 f"{sim_name} does not match HostRegs.{host_name}",
             )
 
+
+    def test_coh_io_window_disjoint(self):
+        # G4.4.4a opt-in coherent I/O coordinator window occupies
+        # 0x25a0..0x25ff (24 32-bit registers), disjoint from A2h
+        # (ends 0x2540) and the shared L0T window (starts 0x2600).
+        win = set(self.window("COH_IO_BASE", "COH_IO_END"))
+        self.assertEqual(len(win), 0x60)
+        self.assertEqual(self.regs["COH_IO_BASE"], 0x25A0)
+        self.assertEqual(self.regs["COH_IO_CAP"], 0x25A0)
+        self.assertEqual(self.regs["COH_IO_CTL"], 0x25A4)
+        self.assertEqual(self.regs["COH_IO_DOORBELL"], 0x25A8)
+        self.assertEqual(self.regs["COH_IO_DESC"], 0x25AC)
+        self.assertEqual(self.regs["COH_IO_TIMEOUT"], 0x25B0)
+        self.assertEqual(self.regs["COH_IO_FENCE_SEQ"], 0x25B4)
+        self.assertEqual(self.regs["COH_IO_FENCE_ACK"], 0x25B8)
+        self.assertEqual(self.regs["COH_IO_STATUS"], 0x25BC)
+        self.assertEqual(self.regs["COH_IO_QUEUE_COUNT"], 0x25C0)
+        self.assertEqual(self.regs["COH_IO_QUEUE_SEQ"], 0x25C4)
+        self.assertEqual(self.regs["COH_IO_COMPLETED"], 0x25C8)
+        self.assertEqual(self.regs["COH_IO_INVALIDATES"], 0x25CC)
+        self.assertEqual(self.regs["COH_IO_FLUSHES"], 0x25D0)
+        self.assertEqual(self.regs["COH_IO_FENCES"], 0x25D4)
+        self.assertEqual(self.regs["COH_IO_ACK_CP"], 0x25D8)
+        self.assertEqual(self.regs["COH_IO_ACK_CU"], 0x25DC)
+        self.assertEqual(self.regs["COH_IO_ACK_MCU"], 0x25E0)
+        self.assertEqual(self.regs["COH_IO_ACK_DMA"], 0x25E4)
+        self.assertEqual(self.regs["COH_IO_TIMEOUTS"], 0x25E8)
+        self.assertEqual(self.regs["COH_IO_FAULTS"], 0x25EC)
+        self.assertEqual(self.regs["COH_IO_LAST_FAULT"], 0x25F0)
+        self.assertEqual(self.regs["COH_IO_LAST_COMPLETION"], 0x25F4)
+        self.assertEqual(self.regs["COH_IO_EPOCH"], 0x25F8)
+        self.assertEqual(self.regs["COH_IO_IRQ"], 0x25FC)
+        self.assertEqual(self.regs["COH_IO_END"], 0x2600)
+        self.assertEqual(self.regs["COH_IO_CAP_VALUE"], 0x010F04FF)
+        self.assertTrue(all(0x25A0 <= a < 0x2600 for a in win))
+        blocks = {
+            "DTLB": set(self.window("DTLB_BASE", "DTLB_END")),
+            "L0T": set(self.window("L0T_SHARED_BASE", "L0T_SHARED_END")),
+            "A2H": set(self.window("A2H_BASE", "A2H_END")),
+            "A2H_MV": set(self.window("A2H_MV_BASE", "A2H_MV_END")),
+            "DMA": set(self.window("DMA_BASE", "DMA_END")),
+            "L2X": set(self.window("L2X_BASE", "L2X_END")),
+            "SCALAR": set(self.window("SCALAR_BASE", "SCALAR_END")),
+        }
+        for name, block in blocks.items():
+            self.assertFalse(win & block, f"COH_IO overlaps {name}")
+        for name, addr in self.regs.items():
+            if name.startswith("COH_IO_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps COH_IO window")
+        # The simulator constant mirror and capability value must match.
+        sim = read(SIM_MAIN)
+        self.assertIn("static constexpr uint32_t REG_COH_IO_CAP_VALUE = 0x010f04ff;",
+                      sim)
+        self.assertEqual(self.regs["COH_IO_END"], self.regs["L0T_SHARED_BASE"])
 
     def test_dtlb_window_disjoint(self):
         # G4.4 continuation remote/device-TLB invalidation protocol window

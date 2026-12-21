@@ -968,7 +968,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val dtiIommuAll = dtiInvAll || dtiInvVmid ||
     (dtiNonSharedAsid && dtiAsidFor(8, 3) =/= 0.U)
   val dtiIommuPasid = dtiNonSharedAsid && dtiAsidFor(8, 3) === 0.U
-  mcu.io.iommuInvAll := dtiIommuAll
+  // G4.4.4a opt-in coherent I/O participant pulses (driven in the coordinator
+  // block below; constant false when the profile is not built).
+  val cohCpPulse = WireDefault(false.B)
+  val cohMcuPulse = WireDefault(false.B)
+  mcu.io.iommuInvAll := dtiIommuAll || cohMcuPulse
   mcu.io.iommuInvPasid := dtiIommuPasid
   mcu.io.iommuInvPasidVal := dtiAsidFor(2, 0)
 
@@ -976,7 +980,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // legacy global MMU_FLUSH/MMU_FLUSH_ASID pulses so a driver that keeps
   // using the old address-space shootdown window also invalidates CP TLB
   // entries for that ASID. A1d shared-window controls are aliases too.
-  cp.io.vmFlush := cpVmFlushPulse || anyMmuFlush || dtiNonSharedAll
+  cp.io.vmFlush := cpVmFlushPulse || anyMmuFlush || dtiNonSharedAll ||
+    cohCpPulse
   cp.io.vmFlushAsid := cpVmFlushAsidPulse || anyMmuFlushAsid ||
     dtiNonSharedAsid
   cp.io.vmFlushAsidVal := Mux(dtiNonSharedAsid, dtiAsidFor,
@@ -1214,13 +1219,130 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     cus(i).io.gpuFenceAck := gpuFenceAck(i)
     cus(i).io.l1Invalidate := gpuFenceAck.asUInt.orR || submissionInvalidate(i)
   }
+  // G4.4.4a opt-in bounded cross-engine coherent I/O invalidation and fence
+  // broadcast coordinator (window 0x25a0..0x25ff). Absent in the default
+  // build: the window reads zero, writes are ignored, no block ports are
+  // added and every existing cycle contract is bit-identical. In the opt-in
+  // build the coordinator dispatches one participant at a time in fixed
+  // order CP -> CU group -> MCU -> DMA with ordered acknowledgements, and
+  // FLUSH/FENCE first join the existing single-outstanding L2 flush sequencer
+  // so dirty L2 lines reach the backing store before local caches drop them.
+  val cohIoWindowSel = io.host.addr >= HostRegs.COH_IO_BASE.U(16.W) &&
+    io.host.addr < HostRegs.COH_IO_END.U(16.W)
+  val cohIoHostWr = io.host.valid && io.host.write && cohIoWindowSel
+  val cohIoOff = io.host.addr - HostRegs.COH_IO_BASE.U(16.W)
+  val cohIoHostAddr = cohIoOff(6, 2)
+  val cohIoOpt: Option[CohIoCoordinator] =
+    if (c.cohIo) Some(Module(new CohIoCoordinator(c))) else None
+  val cohMstStart = cohIoOpt.map(_.io.mstStart).getOrElse(false.B)
+  val cohMstBusy = cohIoOpt.map(_.io.mstBusy).getOrElse(false.B)
+  val cohMstSel = cohIoOpt.map(_.io.mstSel).getOrElse(0.U(2.W))
+  val cohMstCmd = cohIoOpt.map(_.io.mstCmd).getOrElse(0.U(2.W))
+  val cohL2Req = cohIoOpt.map(_.io.l2FlushReq).getOrElse(false.B)
+  val cohL2FlushDonePulse = RegInit(false.B)
+  cohL2FlushDonePulse := false.B
+  val l2Active = c.useL2.B && l2En
+
+  // Ordered per-participant broadcast/acknowledgement adapters. Each master
+  // receives the one-cycle start pulse while `cohMstBusy`/`cohMstSel` select
+  // it, and returns a one-cycle acknowledgement only after its own operation
+  // has applied (CP/CU idle-gated, CU caches flushed, MCU device IOMMU
+  // flushed, DMA copy queues quiescent). A non-selected or aborted master's
+  // pending state is cleared when the coordinator is no longer holding it.
+  val cohCpStart = cohMstStart && cohMstSel === 0.U
+  val cohCpPend = RegInit(false.B)
+  val cohCpSeen = RegInit(false.B)
+  val cohCpActive = cohMstBusy && cohMstSel === 0.U
+  val cohCpAckFire = cohCpActive && cohCpPend && cohCpSeen
+  when(cohCpStart) {
+    cohCpPend := true.B
+    cohCpSeen := false.B
+    cohCpPulse := true.B
+  }.elsewhen(!cohCpActive) {
+    cohCpPend := false.B
+    cohCpSeen := false.B
+  }.elsewhen(cohCpPend && !cp.io.busy) {
+    cohCpSeen := true.B
+  }
+
+  val cohCuStart = cohMstStart && cohMstSel === 1.U
+  val cohCuActive = cohMstBusy && cohMstSel === 1.U
+  val cohCuAckFire: Bool = if (c.cohIo) {
+    val pend = RegInit(VecInit(Seq.fill(c.numCU)(false.B)))
+    val done = RegInit(VecInit(Seq.fill(c.numCU)(false.B)))
+    for (i <- 0 until c.numCU) {
+      cus(i).io.cohInvalidate.get := cohCuStart
+      when(cohCuStart) {
+        pend(i) := true.B
+        done(i) := false.B
+      }.elsewhen(!cohCuActive) {
+        pend(i) := false.B
+        done(i) := false.B
+      }.elsewhen(cus(i).io.cohAck.get) {
+        done(i) := true.B
+      }
+    }
+    val allAcked = (0 until c.numCU).map(i =>
+      pend(i) && done(i) && !cuBusy(i)).reduce(_ && _)
+    cohCuActive && allAcked
+  } else false.B
+
+  val cohMcuStart = cohMstStart && cohMstSel === 2.U
+  val cohMcuActive = cohMstBusy && cohMstSel === 2.U
+  val cohMcuAckFire: Bool = if (c.cohIo) {
+    val pend = RegInit(false.B)
+    val seen = RegInit(false.B)
+    when(cohMcuStart) {
+      pend := true.B
+      seen := false.B
+      cohMcuPulse := true.B
+    }.elsewhen(!cohMcuActive) {
+      pend := false.B
+      seen := false.B
+    }.elsewhen(pend && mcu.io.iommuInvAck) {
+      seen := true.B
+    }
+    cohMcuActive && pend && seen
+  } else false.B
+
+  val cohDmaStart = cohMstStart && cohMstSel === 3.U
+  val cohDmaActive = cohMstBusy && cohMstSel === 3.U
+  val cohDmaAckFire: Bool = if (c.cohIo) {
+    val pend = RegInit(false.B)
+    val seen = RegInit(false.B)
+    dma.io.cohInvalidate.get := cohDmaStart
+    when(cohDmaStart) {
+      pend := true.B
+      seen := false.B
+    }.elsewhen(!cohDmaActive) {
+      pend := false.B
+      seen := false.B
+    }.elsewhen(pend && dma.io.cohAck.get) {
+      seen := true.B
+    }
+    cohDmaActive && pend && seen
+  } else false.B
+
+  val cohMstAck = Mux(cohMstSel === 0.U, cohCpAckFire,
+    Mux(cohMstSel === 1.U, cohCuAckFire,
+      Mux(cohMstSel === 2.U, cohMcuAckFire, cohDmaAckFire)))
+  cohIoOpt.foreach { coh =>
+    coh.io.hostWr := cohIoHostWr
+    coh.io.hostAddr := cohIoHostAddr
+    coh.io.hostWdata := io.host.wdata
+    coh.io.mstAck := cohMstAck
+    coh.io.l2Active := l2Active
+    coh.io.l2FlushAck := cohL2FlushDonePulse
+  }
+  val cohIoIrq = cohIoOpt.map(_.io.irq).getOrElse(false.B)
+
   val l2InFlight = RegInit(false.B)
-  val l2FlushMask = RegInit(0.U(5.W))
+  val l2FlushMask = RegInit(0.U(6.W))
   val l2FenceMask = RegInit(0.U(nCpCtx.W))
   val l2FlushDoneSticky = RegInit(false.B)
+  val cohL2Pending = cohL2Req && !cohL2FlushDonePulse
   val l2AnyPend = l2PendKernel || l2PendRaster || l2PendRop ||
-    l2PendFence.asUInt.orR || gpuFencePend.orR
-  val l2Active = c.useL2.B && l2En
+    l2PendFence.asUInt.orR || gpuFencePend.orR || cohL2Pending
   val l2FlushStart = WireDefault(false.B)
   val l2HostFlush = WireDefault(false.B)
   val l2HostInvalidate = WireDefault(false.B)
@@ -3300,8 +3422,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   when(l2Active && l2AnyPend && !l2InFlight) {
     l2FlushStart := true.B
     l2InFlight := true.B
-    l2FlushMask := Cat(gpuFencePend.orR, l2PendFence.asUInt.orR,
-      l2PendRop, l2PendRaster, l2PendKernel)
+    l2FlushMask := Cat(cohL2Pending, gpuFencePend.orR,
+      l2PendFence.asUInt.orR, l2PendRop, l2PendRaster, l2PendKernel)
     l2FenceMask := l2PendFence.asUInt
     gpuFenceMask := gpuFencePend
   }
@@ -3328,6 +3450,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       gpuFenceAck := gpuFenceMask
       gpuFenceClear := gpuFenceMask
     }
+    when(l2FlushMask(5)) { cohL2FlushDonePulse := true.B }
     l2InFlight := false.B
   }
   // Keep a request that arrived during the flush pending for the next pass.
@@ -4209,7 +4332,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     r
   }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
-  io.host.rdata := Mux(dtiWindowSel, dtiRdata, hostRdataMux())
+  val cohIoRdata = cohIoOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
+  io.host.rdata := Mux(cohIoWindowSel, cohIoRdata,
+    Mux(dtiWindowSel, dtiRdata, hostRdataMux()))
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
   // diagnostics; the ring path uses the CP status ports below.
@@ -4219,5 +4344,5 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     (doneReg || faultReg || rasterDone || ropDone)) ||
     cp.io.irq.asUInt.orR || mcu.io.irq || dma.io.irq
   pdm.io.extIrq := deviceIrqLine
-  io.irq := deviceIrqLine || pdm.io.irq || pdm.io.mvIrq
+  io.irq := deviceIrqLine || pdm.io.irq || pdm.io.mvIrq || cohIoIrq
 }

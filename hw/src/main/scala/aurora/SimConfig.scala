@@ -112,6 +112,11 @@ object SimConfig {
     // window and every existing cycle contract out of the default build.
     val simTlbInv = sys.env.get("AURORA_TLB_INV")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G4.4.4a opt-in bounded cross-engine coherent I/O invalidation/fence
+    // broadcast coordinator (`AURORA_COH_IO=1`). Default false keeps the
+    // coordinator, block ports and host window out of the default build.
+    val simCohIo = sys.env.get("AURORA_COH_IO")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G6.5j opt-in bounded wide ROP profile (config + env/build knob). The
     // default false keeps the serial ROP path and every checked-in cycle
     // contract; `AURORA_ROP_WIDE=1` builds and enables the dual-lane profile.
@@ -171,6 +176,7 @@ object SimConfig {
       useMmu = simUseMmu,
       sharedMmu = simSharedMmu,
       tlbInvalidation = simTlbInv,
+      cohIo = simCohIo,
       ropWide = simRopWide,
       sharedL1t = simSharedL1tEff, sharedL1tBytes = simSharedL1tBytes,
       sharedL1tWays = simSharedL1tWays,

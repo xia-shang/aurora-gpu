@@ -636,6 +636,11 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   val gpuFenceAck = Input(Bool())
   /** One-cycle L1D invalidate pulse (the top broadcasts it on a GPU fence). */
   val l1Invalidate = Input(Bool())
+  /** G4.4.4a opt-in coherent-I/O invalidation input and one-cycle
+    * acknowledgement (only with `c.cohIo`). The pulse flushes L1D, L1I and
+    * the texture cache; the default CU port list is unchanged. */
+  val cohInvalidate = if (c.cohIo) Some(Input(Bool())) else None
+  val cohAck = if (c.cohIo) Some(Output(Bool())) else None
   /** Kernel sequence number, so a trace entry can be grouped into a kernel. */
   val kernelId = Input(UInt(8.W))
   /** Trace-ring read index selected by `PERF_CU_TRACE_INDEX`. */

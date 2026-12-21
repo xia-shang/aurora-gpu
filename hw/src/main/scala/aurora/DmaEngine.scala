@@ -1090,6 +1090,11 @@ class DmaEngine(c: AuroraConfig) extends Module {
     val copyReadPolicy = Input(UInt(3.W))
     val copyWritePolicy = Input(UInt(3.W))
     val irq = Output(Bool())
+    /** G4.4.4a opt-in coherent-I/O participation (only with `c.cohIo`): a
+      * pulse requests quiescence of both copy queues (they have no local data
+      * cache), and `cohAck` pulses once both queues are idle. */
+    val cohInvalidate = if (c.cohIo) Some(Input(Bool())) else None
+    val cohAck = if (c.cohIo) Some(Output(Bool())) else None
   })
 
   val q0 = Module(new DmaQueueEngine(c))
@@ -1166,6 +1171,23 @@ class DmaEngine(c: AuroraConfig) extends Module {
     q1.io.mem.resp.ready, q0.io.mem.resp.ready)
 
   io.irq := q0.io.irq || q1.io.irq
+  if (c.cohIo) {
+    // Coherent-I/O participant handshake. The DMA has no cache to drop, but
+    // its shared ordered memory master must be quiescent before the
+    // coordinator can acknowledge the copy master.
+    val cohPend = RegInit(false.B)
+    val cohAckReg = RegInit(false.B)
+    when(io.cohInvalidate.get) {
+      cohPend := true.B
+      cohAckReg := false.B
+    }.elsewhen(cohPend && !busyAny) {
+      cohPend := false.B
+      cohAckReg := true.B
+    }.otherwise {
+      cohAckReg := false.B
+    }
+    io.cohAck.get := cohAckReg
+  }
   io.host.rdata := Mux(q1Host,
     Mux(io.host.addr === HostRegs.DMAQ_CAP.U(16.W),
       DmaCopy.MultiQueueCap.U(32.W), q1.io.host.rdata),

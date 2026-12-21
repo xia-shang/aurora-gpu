@@ -1860,6 +1860,29 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G4.4.4a bounded cross-engine coherent I/O invalidation/fence coordinator
+  # directed Verilator bench (`CohIoCoordinator`): host window, ordered
+  # CP/CU/MCU/DMA acks, L2 writeback flush ordering, stale epochs,
+  # timeout/retry/exhausted fault evidence and IRQ. Skips (77) without
+  # Verilator.
+  add_test(NAME coh_io_unit
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/cohio/run_coh_io.py"
+            --skip-if-missing)
+  set_tests_properties(coh_io_unit PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
+  # G4.4.4a full-RTL coherent I/O test on the opt-in `AURORA_COH_IO=1`
+  # simulator: L2 writeback visibility, CU stale-line invalidation, ordered
+  # ack stall behind a busy CU, stale epoch, timeout/retry/terminal fault and
+  # host-window default-zero on default builds. Skips (77) when absent.
+  add_test(NAME coh_io_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_coh_io_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(coh_io_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1d shared GPU MMU/TLB hierarchy directed Verilator differential (three
   # requester ports: CP + two CUs): cross-engine TLB/PWC sharing, ASID/VMID
   # isolation, flush-all/asid/vmid, concurrent drain and fault attribution.
