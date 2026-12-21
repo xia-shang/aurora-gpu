@@ -126,7 +126,8 @@ class TestHostMmioWindows(unittest.TestCase):
             "SH_MMU_LAST_FAULT_INFO", "SH_MMU_LAST_FAULT_TAGS",
             "SH_MMU_LAST_FAULT_ADDR_LO", "SH_MMU_LAST_FAULT_ADDR_HI",
             "SH_MMU_FAULT_CP", "SH_MMU_FAULT_CU_DATA",
-            "SH_MMU_FAULT_CU_FETCH", "SH_MMU_STATUS", "SH_MMU_FLUSH_ALL",
+            "SH_MMU_FAULT_CU_FETCH", "SH_MMU_FAULT_MCU", "SH_MMU_STATUS",
+            "SH_MMU_FLUSH_ALL",
             "SH_MMU_FLUSH_ASID", "SH_MMU_FLUSH_VMID", "SH_MMU_VMID",
             "SH_MMU_END",
             "CP_PKT_BASE", "CP_PKT_CAP", "CP_PKT_OPCODES",
@@ -637,7 +638,7 @@ class TestHostMmioWindows(unittest.TestCase):
         # A1d shared GPU MMU/TLB hierarchy window (0x1880..0x18e7), between
         # the A2c block and the assembler window at 0x2000.
         sh_mmu = set(self.window("SH_MMU_BASE", "SH_MMU_END"))
-        self.assertEqual(len(sh_mmu), 0x68)  # 26 32-bit registers
+        self.assertEqual(len(sh_mmu), 0x6c)  # 27 32-bit registers
         # A2d queue-state persistence and completion-queue window sits after
         # A2c and before the assembler window at 0x2000 (32 registers).
         a2d = set(self.window("A2D_BASE", "A2D_END"))
@@ -1272,6 +1273,7 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_SH_MMU_FAULT_CP": "SH_MMU_FAULT_CP",
             "REG_SH_MMU_FAULT_CU_DATA": "SH_MMU_FAULT_CU_DATA",
             "REG_SH_MMU_FAULT_CU_FETCH": "SH_MMU_FAULT_CU_FETCH",
+            "REG_SH_MMU_FAULT_MCU": "SH_MMU_FAULT_MCU",
             "REG_SH_MMU_STATUS": "SH_MMU_STATUS",
             "REG_SH_MMU_FLUSH_ALL": "SH_MMU_FLUSH_ALL",
             "REG_SH_MMU_FLUSH_ASID": "SH_MMU_FLUSH_ASID",

@@ -144,6 +144,15 @@ case class AuroraConfig(
       * invalidates all engines together. The default `false` keeps the
       * per-CU/per-CP MMU instances and every checked-in cycle contract. */
     sharedMmu: Boolean = false,
+    /** G4.4.4b: opt-in bounded unification of the MCU aperture/device-IOMMU
+      * path with the shared GPU MMU/TLB/PWC service (`AURORA_MCU_SHARED_MMU=1`,
+      * requires `sharedMmu = true`). With this build switch the MCU can select
+      * shared translation at run time through `IOMMU_CTL` bit1; requests are
+      * tagged with PASID/ASID, an explicit 8-bit VMID and MCU context, reuse
+      * the central TLB/PWC, and coordinate table-reload/IOMMU flushes with the
+      * CP/CU/graphics hierarchy. The default `false` keeps the legacy private
+      * DeviceIommu path and the bypass reset default unchanged. */
+    mcuSharedMmu: Boolean = false,
     /** G4.4 continuation: opt-in bounded remote/device-TLB invalidation
       * protocol (`AURORA_TLB_INV=1`). When true [[TlbInvalidation]] and its
       * host window (`DTLB_*`, `0x2100..0x215f`) are elaborated and broadcast
@@ -323,6 +332,8 @@ case class AuroraConfig(
   require(l2MshrEntries >= 1 && l2MshrEntries <= 8,
     "l2MshrEntries must be between 1 and 8")
   require(!sharedMmu || useMmu, "sharedMmu requires useMmu=true")
+  require(!mcuSharedMmu || sharedMmu,
+    "mcuSharedMmu requires sharedMmu=true")
   require(sharedL1tWays == 1 || sharedL1tWays == 2 || sharedL1tWays == 4,
     "sharedL1tWays must be 1, 2 or 4")
   require(sharedL1tMshrEntries >= 2 && sharedL1tMshrEntries <= 8,

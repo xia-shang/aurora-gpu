@@ -215,6 +215,20 @@ class GpuMcuIO(c: AuroraConfig) extends Bundle {
   val iommuInvPasidVal = Input(UInt(DeviceIommu.PASID_BITS.W))
   /** One-cycle acknowledge after the device IOMMU applied the invalidation. */
   val iommuInvAck = Output(Bool())
+  /** G4.4.4b opt-in MCU shared-MMU path (only with `c.mcuSharedMmu`):
+    * the MCU aperture borrows a tagged port of the top-level [[SharedMmu]]
+    * service and forwards local table-reload/IOMMU flush requests into the
+    * shared shootdown controller. */
+  val iommuSharedReq =
+    if (c.mcuSharedMmu) Some(Decoupled(new SharedMmuReq)) else None
+  val iommuSharedResp =
+    if (c.mcuSharedMmu) Some(Flipped(Decoupled(new SharedMmuResp))) else None
+  val iommuSharedFlush =
+    if (c.mcuSharedMmu) Some(Output(Bool())) else None
+  val iommuSharedFlushAsid =
+    if (c.mcuSharedMmu) Some(Output(Bool())) else None
+  val iommuSharedFlushAsidVal =
+    if (c.mcuSharedMmu) Some(Output(UInt(MMU.ASID_BITS.W))) else None
 }
 
 /** Common port surface of the real [[L2]] and its [[L2BlackBox]] stub.

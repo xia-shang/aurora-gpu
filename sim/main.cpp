@@ -1111,6 +1111,7 @@ static constexpr uint16_t REG_SH_MMU_LAST_FAULT_ADDR_HI = 0x18c4;
 static constexpr uint16_t REG_SH_MMU_FAULT_CP = 0x18c8;
 static constexpr uint16_t REG_SH_MMU_FAULT_CU_DATA = 0x18cc;
 static constexpr uint16_t REG_SH_MMU_FAULT_CU_FETCH = 0x18d0;
+static constexpr uint16_t REG_SH_MMU_FAULT_MCU = 0x18e8;
 static constexpr uint16_t REG_SH_MMU_STATUS = 0x18d4;
 static constexpr uint16_t REG_SH_MMU_FLUSH_ALL = 0x18d8;
 static constexpr uint16_t REG_SH_MMU_FLUSH_ASID = 0x18dc;

@@ -8,6 +8,7 @@ object SharedMmuEngine {
   val CP = 0
   val CU = 1
   val Graphics = 2
+  val MCU = 3
 }
 
 /** One request to the shared GPU translation service (docs/mmu-integration.md §8).
@@ -17,8 +18,8 @@ object SharedMmuEngine {
   * `context` and `engine` are cache tags and fault-attribution provenance. A
   * context's ASID/PASID and VMID both have to match for a non-global shared
   * TLB/PWC entry to hit, so two engines cannot alias one another's entries
-  * even when they use the same VA. `engine` is 0 for the command processor and
-  * 1 for a compute unit.
+  * even when they use the same VA. `engine` is 0 for the command processor,
+  * 1 for a compute unit, 2 for graphics and 3 for the opt-in MCU aperture.
   */
 class SharedMmuReq extends Bundle {
   val vaddr = UInt(64.W)
@@ -81,6 +82,7 @@ class SharedMmuStats extends Bundle {
   val faultCUData = UInt(32.W)
   val faultCUFetch = UInt(32.W)
   val faultGraphics = UInt(32.W)
+  val faultMCU = UInt(32.W)
   val lastFaultValid = Bool()
   val lastFaultCode = UInt(8.W)
   val lastFaultAddr = UInt(64.W)
@@ -243,6 +245,7 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val faultCuDataCnt = RegInit(0.U(32.W))
   val faultCuFetchCnt = RegInit(0.U(32.W))
   val faultGraphicsCnt = RegInit(0.U(32.W))
+  val faultMcuCnt = RegInit(0.U(32.W))
   val lastValid = RegInit(false.B)
   val lastCode = RegInit(0.U(8.W))
   val lastAddr = RegInit(0.U(64.W))
@@ -598,6 +601,8 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
         faultCpCnt := faultCpCnt + 1.U
       }.elsewhen(respReg.engine === SharedMmuEngine.Graphics.U) {
         faultGraphicsCnt := faultGraphicsCnt + 1.U
+      }.elsewhen(respReg.engine === SharedMmuEngine.MCU.U) {
+        faultMcuCnt := faultMcuCnt + 1.U
       }.elsewhen(respReg.exec) {
         faultCuFetchCnt := faultCuFetchCnt + 1.U
       }.otherwise {
@@ -701,6 +706,7 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   io.stats.faultCUData := faultCuDataCnt
   io.stats.faultCUFetch := faultCuFetchCnt
   io.stats.faultGraphics := faultGraphicsCnt
+  io.stats.faultMCU := faultMcuCnt
   io.stats.lastFaultValid := lastValid
   io.stats.lastFaultCode := lastCode
   io.stats.lastFaultAddr := lastAddr

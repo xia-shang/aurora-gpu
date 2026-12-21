@@ -314,12 +314,21 @@ def build_scenario() -> Scenario:
     sc.waitflush()
     sc.req(0, VA1, sA9_66, PA2, lines=3, vmid=0x66, eng=0)
     sc.stats()  # snapshots[9]
+
+    # --- Phase I: MCU aperture engine class (engine=3) shares the same
+    # ASID/VMID-tagged hierarchy; a CP request can hit an MCU-filled entry
+    # and MCU faults are attributed separately.
+    sA11_77 = make_satp(ROOT_A, 11)
+    sc.req(1, VA0, sA11_77, PA1, lines=3, vmid=0x77, ctx=7, eng=3)
+    sc.req(0, VA0, sA11_77, PA1, lines=0, vmid=0x77, ctx=7, eng=0)
+    sc.req(1, VA_UNMAPPED, sA11_77, None, 1, 2,
+           vmid=0x77, ctx=7, eng=3)
+    sc.stats()  # snapshots[10]
     return sc
 
 
 def parse_output(out: str) -> dict:
-    resps, stats, flushes, accepts = [], [], [], []
-    last_stats = {}
+    resps, stats, flushes, accepts, lastfaults = [], [], [], [], []
     for line in out.splitlines():
         parts = line.strip().split()
         if not parts:
@@ -341,7 +350,7 @@ def parse_output(out: str) -> dict:
             for tok in parts[1:]:
                 k, v = tok.split("=", 1)
                 d[k] = int(v, 0)
-            last_stats = d
+            lastfaults.append(d)
         elif parts[0] == "FLUSH_DONE":
             d = {}
             for tok in parts[2:]:
@@ -351,8 +360,9 @@ def parse_output(out: str) -> dict:
             flushes.append(d)
         elif parts[0] == "ACCEPT":
             accepts.append((int(parts[1]), int(parts[2].split("=")[1], 0)))
-    return dict(resps=resps, stats=stats, lastfault=last_stats,
-                flushes=flushes, accepts=accepts)
+    return dict(resps=resps, stats=stats,
+                lastfault=lastfaults[-1] if lastfaults else {},
+                lastfaults=lastfaults, flushes=flushes, accepts=accepts)
 
 
 def main() -> int:
@@ -434,7 +444,7 @@ def main() -> int:
                  f"{ctxmsg} lines={got['lines']} expected {exp['lines']}")
 
     stats = parsed["stats"]
-    need(len(stats) == 10, f"expected 10 stat snapshots, got {len(stats)}")
+    need(len(stats) == 11, f"expected 11 stat snapshots, got {len(stats)}")
     # Phase A/B/C/D/E/F counter deltas.
     # snapshot 0: req 3, hit 1, miss 2, walks 2, pwc >=2, lines 4
     s0 = stats[0]
@@ -508,23 +518,42 @@ def main() -> int:
     # The ASID-9/VMID-0x66 VA1 walk after the two-page flush shows the range
     # match reached a second 4 KiB entry (walk 3 lines because matching PWC
     # entries were conservatively dropped).
+    # Phase I: MCU engine class shares a CP-visible TLB entry and gets its own
+    # fault attribution counter/last-fault tags.
+    s10 = stats[10]
+    need(s10["faultMCU"] == s9["faultMCU"] + 1,
+         f"phase I MCU fault counter {s10}")
+    need(s10["requests"] == s9["requests"] + 3 and
+         s10["hits"] == s9["hits"] + 1,
+         f"phase I MCU sharing counters {s10}")
+    # Phase H has no fault; preserve and check the earlier graphics fault.
+    gfx_lf = {}
+    for snap in parsed["lastfaults"]:
+        if snap.get("engine") == 2 and snap.get("ctx") == 3:
+            gfx_lf = snap
+    need(gfx_lf.get("valid") == 1 and gfx_lf.get("code") == 2 and
+         gfx_lf.get("addr") == VA_UNMAPPED and gfx_lf.get("write") == 0 and
+         gfx_lf.get("exec") == 0 and gfx_lf.get("asid") == 8 and
+         gfx_lf.get("vmid") == 0x55 and gfx_lf.get("engine") == 2 and
+         gfx_lf.get("ctx") == 3, f"graphics fault attribution {gfx_lf}")
     lf = parsed["lastfault"]
     need(lf.get("valid") == 1 and lf.get("code") == 2 and
          lf.get("addr") == VA_UNMAPPED and lf.get("write") == 0 and
-         lf.get("exec") == 0 and lf.get("asid") == 8 and
-         lf.get("vmid") == 0x55 and lf.get("engine") == 2 and
-         lf.get("ctx") == 3, f"graphics fault attribution {lf}")
+         lf.get("exec") == 0 and lf.get("asid") == 11 and
+         lf.get("vmid") == 0x77 and lf.get("engine") == 3 and
+         lf.get("ctx") == 7, f"MCU fault attribution {lf}")
 
     print("PASS shared_mmu: cross-engine share/hit, PWC reuse, ASID/VMID "
           "isolation, flush-all/asid/vmid, concurrent drain, faults, "
-          "graphics engine attribution")
-    print(f"  requests={s9['requests']} hits={s9['hits']} misses={s9['misses']} "
-          f"walks={s9['walks']} pwcHits={s9['pwcHits']} lines={s9['walkLines']} "
-          f"faults={s9['faults']} shootdowns={s9['shootdowns']} "
-          f"invalidated={s9['invalidated']} drainCycles={s9['drainCycles']} "
-          f"maxDrain={s9['maxDrain']} faultCP={s9['faultCP']} "
-          f"faultCUData={s9['faultCUData']} faultCUFetch={s9['faultCUFetch']} "
-          f"faultGraphics={s9['faultGraphics']} flushVa={s9['flushVa']}")
+          "graphics/MCU engine attribution")
+    print(f"  requests={s10['requests']} hits={s10['hits']} misses={s10['misses']} "
+          f"walks={s10['walks']} pwcHits={s10['pwcHits']} lines={s10['walkLines']} "
+          f"faults={s10['faults']} shootdowns={s10['shootdowns']} "
+          f"invalidated={s10['invalidated']} drainCycles={s10['drainCycles']} "
+          f"maxDrain={s10['maxDrain']} faultCP={s10['faultCP']} "
+          f"faultCUData={s10['faultCUData']} faultCUFetch={s10['faultCUFetch']} "
+          f"faultGraphics={s10['faultGraphics']} faultMCU={s10['faultMCU']} "
+          f"flushVa={s10['flushVa']}")
     return 0
 
 

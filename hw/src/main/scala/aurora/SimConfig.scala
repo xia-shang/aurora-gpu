@@ -105,7 +105,10 @@ object SimConfig {
     // fast build stays byte-for-byte the per-engine physical path.
     val simSharedMmu = sys.env.get("AURORA_SHARED_MMU")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
-    val simUseMmu = simSharedMmu || sys.env.get("AURORA_USE_MMU")
+    val simMcuSharedMmu = sys.env.get("AURORA_MCU_SHARED_MMU")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simUseMmu = simSharedMmu || simMcuSharedMmu ||
+      sys.env.get("AURORA_USE_MMU")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G4.4 continuation: opt-in bounded remote/device-TLB invalidation
     // protocol (`AURORA_TLB_INV=1`). Default false keeps the module, its host
@@ -174,7 +177,8 @@ object SimConfig {
       rfBanks = simRfBanks, operandCollectorEntries = simRfCollectorEntries,
       scalarExport = simScalarExport,
       useMmu = simUseMmu,
-      sharedMmu = simSharedMmu,
+      sharedMmu = simSharedMmu || simMcuSharedMmu,
+      mcuSharedMmu = simMcuSharedMmu,
       tlbInvalidation = simTlbInv,
       cohIo = simCohIo,
       ropWide = simRopWide,

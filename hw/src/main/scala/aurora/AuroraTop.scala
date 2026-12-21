@@ -150,7 +150,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // It owns the central TLB/PWC/walker for the CP and all CUs; its walker
   // uses the same CP-VM arbiter slot as the A1a CpVMU.
   val sharedMmuOpt =
-    if (c.sharedMmu) Some(Module(new SharedMmu(c, 1 + c.numCU + 1))) else None
+    if (c.sharedMmu) {
+      val nPorts = 1 + c.numCU + 1 + (if (c.mcuSharedMmu) 1 else 0)
+      Some(Module(new SharedMmu(c, nPorts)))
+    } else None
   // A4a/A1e: one graphics memory translator sits between the rasterizer, ROP
   // and primitive assembler slave ports and the arbiter's three graphics
   // master slots. With translation disabled (the reset default) it is a
@@ -991,12 +994,21 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // the CUs. The service drains, invalidates and reports applied shootdowns;
   // its applied pulses broadcast back to the engines for I-cache/fault state.
   sharedMmuOpt.foreach { sh =>
-    sh.io.flush := cpVmFlushPulse || anyMmuFlush || dtiInvAll
+    val mcuShFlush =
+      if (c.mcuSharedMmu) mcu.io.iommuSharedFlush.get else false.B
+    val mcuShFlushAsid =
+      if (c.mcuSharedMmu) mcu.io.iommuSharedFlushAsid.get else false.B
+    val mcuShFlushAsidVal =
+      if (c.mcuSharedMmu) mcu.io.iommuSharedFlushAsidVal.get
+      else 0.U(MMU.ASID_BITS.W)
+    sh.io.flush := cpVmFlushPulse || anyMmuFlush || dtiInvAll || mcuShFlush
     sh.io.flushAsid := cpAutoFlushAsid || cpVmFlushAsidPulse ||
-      anyMmuFlushAsid || dtiInvAsid
-    sh.io.flushAsidVal := Mux(dtiInvAsid, dtiInvAsidVal,
-      Mux(cpAutoFlushAsid, cpAutoFlushAsidVal,
-        Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, anyMmuFlushAsidVal)))
+      anyMmuFlushAsid || dtiInvAsid || (mcuShFlushAsid && !mcuShFlush)
+    sh.io.flushAsidVal := Mux(mcuShFlushAsid && !mcuShFlush,
+      mcuShFlushAsidVal,
+      Mux(dtiInvAsid, dtiInvAsidVal,
+        Mux(cpAutoFlushAsid, cpAutoFlushAsidVal,
+          Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, anyMmuFlushAsidVal))))
     sh.io.flushVmid := shFlushVmidPulse || dtiInvVmid
     sh.io.flushVmidVal := Mux(dtiInvVmid, dtiInvVmidVal, shFlushVmidVal)
     sh.io.flushVa := dtiInvVa
@@ -1033,6 +1045,17 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     gsresp.bits := sh.io.resp(gport).bits
     sh.io.resp(gport).ready := gsresp.ready
     gfx.io.sharedMmuStats.get := sh.io.portStats(gport)
+    if (c.mcuSharedMmu) {
+      val mport = gport + 1
+      val msreq = mcu.io.iommuSharedReq.get
+      val msresp = mcu.io.iommuSharedResp.get
+      sh.io.req(mport).valid := msreq.valid
+      sh.io.req(mport).bits := msreq.bits
+      msreq.ready := sh.io.req(mport).ready
+      msresp.valid := sh.io.resp(mport).valid
+      msresp.bits := sh.io.resp(mport).bits
+      sh.io.resp(mport).ready := msresp.ready
+    }
     shAppliedFlush := sh.io.appliedFlush
     shAppliedFlushAsid := sh.io.appliedFlushAsid
     shAppliedFlushAsidVal := sh.io.appliedFlushAsidVal
@@ -2057,6 +2080,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.SH_MMU_FAULT_CP.U(16.W) -> shStats.faultCP,
       HostRegs.SH_MMU_FAULT_CU_DATA.U(16.W) -> shStats.faultCUData,
       HostRegs.SH_MMU_FAULT_CU_FETCH.U(16.W) -> shStats.faultCUFetch,
+      HostRegs.SH_MMU_FAULT_MCU.U(16.W) -> shStats.faultMCU,
       HostRegs.SH_MMU_STATUS.U(16.W) ->
         Cat(0.U(30.W), c.sharedMmu.B, shFlushBusy),
       HostRegs.SH_MMU_FLUSH_ALL.U(16.W) -> 0.U(32.W),
