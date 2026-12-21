@@ -5,4 +5,6 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "test_libaurora.c",
     "test_vecadd.c",
+    "test_aurora_ioctl.c",
+    "test_aurora_ioctl_rtl.c",
 ])

@@ -2942,4 +2942,65 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "AURORA_GRAPHICS_BREADTH_ONLY=1")
+
+  # G7.5a bounded kernel/driver ioctl ABI + userspace submission shim.
+  # driver_ioctl_unit runs the mock transport without a simulator; the RTL
+  # row drives the real CP_CTX ring and ProtectedDoorbell/MSI engine through
+  # the existing aurora_sim script interface and skips (77) if absent.
+  add_library(aurora_driver_shim STATIC
+    "${AURORA_ROOT}/sw/driver/src/aurora_shim.c"
+    "${AURORA_ROOT}/sw/driver/src/aurora_shim_sim.c")
+  target_include_directories(aurora_driver_shim PUBLIC
+    "${AURORA_ROOT}/sw/driver/include"
+    "${AURORA_ROOT}/sw/driver/src")
+  target_compile_options(aurora_driver_shim PRIVATE
+    -std=c11 -Wall -Wextra -Werror -pedantic)
+  add_executable(test_aurora_ioctl
+    "${AURORA_ROOT}/tests/driver/test_aurora_ioctl.c")
+  target_link_libraries(test_aurora_ioctl PRIVATE aurora_driver_shim)
+  target_compile_options(test_aurora_ioctl PRIVATE
+    -std=c11 -Wall -Wextra -Werror -pedantic)
+  add_test(NAME driver_ioctl_unit COMMAND test_aurora_ioctl)
+  set_tests_properties(driver_ioctl_unit PROPERTIES TIMEOUT 120)
+
+  add_executable(test_aurora_ioctl_rtl
+    "${AURORA_ROOT}/tests/driver/test_aurora_ioctl_rtl.c")
+  target_link_libraries(test_aurora_ioctl_rtl PRIVATE aurora_driver_shim)
+  target_compile_options(test_aurora_ioctl_rtl PRIVATE
+    -std=c11 -Wall -Wextra -Werror -pedantic)
+  set(AURORA_DRIVER_FIX_DIR "${CMAKE_CURRENT_BINARY_DIR}/driver_ioctl_fixtures")
+  set(AURORA_DRIVER_VECADD_IMG "${AURORA_DRIVER_FIX_DIR}/vecadd.img")
+  set(AURORA_DRIVER_TRI_VS "${AURORA_DRIVER_FIX_DIR}/triangle_vs.bin")
+  set(AURORA_DRIVER_TRI_FS "${AURORA_DRIVER_FIX_DIR}/triangle_fs.bin")
+  add_custom_command(OUTPUT "${AURORA_DRIVER_VECADD_IMG}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${AURORA_DRIVER_FIX_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${AURORA_ROOT}/sw"
+            $<TARGET_FILE:Python3::Interpreter> -m aurora_asm.assembler
+            "${AURORA_ROOT}/tests/programs/vecadd.s"
+            --image "${AURORA_DRIVER_VECADD_IMG}" --quiet
+    DEPENDS "${AURORA_ROOT}/tests/programs/vecadd.s")
+  add_custom_command(OUTPUT "${AURORA_DRIVER_TRI_VS}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${AURORA_DRIVER_FIX_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${AURORA_ROOT}/sw"
+            $<TARGET_FILE:Python3::Interpreter> -m aurora_asm.assembler
+            "${AURORA_ROOT}/tests/programs/gfx_triangle_vs.s"
+            --bin "${AURORA_DRIVER_TRI_VS}" --quiet
+    DEPENDS "${AURORA_ROOT}/tests/programs/gfx_triangle_vs.s")
+  add_custom_command(OUTPUT "${AURORA_DRIVER_TRI_FS}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${AURORA_DRIVER_FIX_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${AURORA_ROOT}/sw"
+            $<TARGET_FILE:Python3::Interpreter> -m aurora_asm.assembler
+            "${AURORA_ROOT}/tests/programs/gfx_triangle_fs.s"
+            --bin "${AURORA_DRIVER_TRI_FS}" --quiet
+    DEPENDS "${AURORA_ROOT}/tests/programs/gfx_triangle_fs.s")
+  add_custom_target(aurora_driver_ioctl_fixtures ALL
+    DEPENDS "${AURORA_DRIVER_VECADD_IMG}" "${AURORA_DRIVER_TRI_VS}"
+            "${AURORA_DRIVER_TRI_FS}")
+  add_dependencies(test_aurora_ioctl_rtl aurora_driver_ioctl_fixtures)
+  add_test(NAME driver_ioctl_rtl COMMAND test_aurora_ioctl_rtl)
+  set_tests_properties(driver_ioctl_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 900
+    ENVIRONMENT
+      "AURORA_SIM=${AURORA_SIM_BIN};AURORA_VECADD_IMG=${AURORA_DRIVER_VECADD_IMG};AURORA_TRIANGLE_VS_BIN=${AURORA_DRIVER_TRI_VS};AURORA_TRIANGLE_FS_BIN=${AURORA_DRIVER_TRI_FS}")
 endif()

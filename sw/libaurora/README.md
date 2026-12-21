@@ -12,7 +12,12 @@ context ABI is described in
 
 **No kernel module, DRM or ioctl layer is included.** G7.5 here is the
 user-space half of the future driver/kernel ABI; the mock backend implements
-and enforces it, and the Verilator script backend rejects it loudly.
+and enforces it, and the Verilator script backend rejects it loudly. The
+separate bounded G7.5a kernel/driver ioctl UAPI header and userspace submission
+shim live in [`../driver/`](../driver/) and are specified in
+[`docs/driver-ioctl.md`](../../docs/driver-ioctl.md); they drive real CP_CTX
+and ProtectedDoorbell/MSI registers through the existing simulator script
+interface.
 
 ## Build
 
