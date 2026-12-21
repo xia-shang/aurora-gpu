@@ -1858,6 +1858,38 @@ list, preserving the checked-in default ABI, cycles and pixels exactly. The
 existing `ROP_WIDE_*`/`ROP_WIDE2_*`/`ROP_WIDE3_*` windows are unchanged.
 Evidence is in `docs/06-verification.md` §9 and `docs/perf.md` §3.19.
 
+The G6.5j.4c continuation extends the same opt-in `AURORA_ROP_WIDE` profile
+through the existing `ROP_WIDE4_CTL` (`0x2724`) register without a new MMIO
+reservation: bits `[3:2]` select `0` serial fallback/off (default), `1` 2-lane
+pair, `2` 4-lane quad and `3` reserved for in-bounds 8x MSAA single-target
+normal fragment jobs; bits `[31:4]` are reserved control and any reserved bit,
+mode 3, or simultaneous 4x early-Z/8x normal selectors faults 3 before memory
+under wide mode 1 (all selectors are ignored in wide mode 0). Eligibility is
+bounded to in-bounds 8x MSAA single-target (`colorCount=1`) normal fragment
+jobs with no clear, resolve, early-Z/Hi-Z, alpha-to-coverage/one or MRT; clear,
+resolve, MRT, alpha, early-Z/Hi-Z, 1x/4x, out-of-range groups and 1..3 tails
+stay on the exact serial path with fallback evidence. Two or four consecutive
+128-byte records (record plus side line) are fetched, whole-group bounds are
+prechecked before any write, and lanes 0..N-1 evaluate their eight samples in
+strict stream order through owner-lane depth/optional-separate-stencil line
+buffers: each unique active depth/stencil line is loaded once, later lanes
+sharing a pixel/line observe earlier lanes' per-sample depth and stencil
+updates, and each unique dirty line is written once with the union of all
+lanes' byte strobes. After the test/write phase, each unique active-passing
+colour line is loaded once, per-sample colour blends update the owner line in
+lane order with exact forwarding, and each unique dirty colour line is written
+once with the union strobes. The ten existing per-job `ROP_WIDE4_*` counters
+are shared between the two job classes (jobs/fast-jobs/groups/fast-fragments/
+passed-fragments/rejected-fragments/fallback/hazard-groups/collisions; Hi-Z
+skips remain 0 for the normal path) and reset at each `ROP_START`; passed and
+rejected count fragments in wide groups so passed+rejected equals
+fast-fragments, and hazards cover shared pixels plus active depth/separate-
+stencil/passing-colour lines. The default build omits the new
+`wide4NormalMode`/`wide4Reserved` config inputs so the checked-in default ROP
+ABI, cycles and pixels are unchanged; opt-in `AURORA_ROP_WIDE=1` builds grow
+the ROP block port list by two inputs while misleading host writes on default
+builds remain inert/zero.
+
 **G6.5j.4b opt-in bounded per-fragment atomic colour RMW (`ropAtom`,
 `AURORA_ROP_ATOM=1`).** A separate opt-in profile (`AuroraConfig.ropAtom`,
 default false, own `build/rtl-rop-atom*`/`build/rtl-blocks-rop-atom*`/

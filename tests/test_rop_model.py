@@ -416,6 +416,12 @@ class RopConfig:
     # G6.5j.4a wide 4x MSAA early-Z/Hi-Z selector under wide_mode=1:
     # 0 serial fallback, 1 two-lane pair, 2 four-lane quad; 3 reserved.
     wide4_mode: int = 0
+    # G6.5j.4c wide 8x MSAA normal-fragment selector under wide_mode=1:
+    # 0 serial fallback/off, 1 two-lane pair, 2 four-lane quad; 3 reserved.
+    # wide4_reserved_bits is the raw ROP_WIDE4_CTL[31:4] reserved field
+    # (zero means none; any non-zero value faults 3 under wide_mode=1).
+    wide4_normal_mode: int = 0
+    wide4_reserved_bits: int = 0
     # G6.5j.4b opt-in per-fragment ROP colour-atomic RMW selector. mode 0 is
     # the serial default, 1 enables the integer-colour atomic path and 2/3
     # are reserved (fault 3). format selects RGBA8_UINT (0) or R32_UINT (1);
@@ -548,6 +554,16 @@ def unsupported_config(cfg: RopConfig) -> bool:
         return True
     if (getattr(cfg, "wide_mode", 0) == 1 and
             getattr(cfg, "wide4_mode", 0) not in (0, 1, 2)):
+        return True
+    if (getattr(cfg, "wide_mode", 0) == 1 and
+            getattr(cfg, "wide4_normal_mode", 0) not in (0, 1, 2)):
+        return True
+    if (getattr(cfg, "wide_mode", 0) == 1 and
+            getattr(cfg, "wide4_reserved_bits", 0)):
+        return True
+    if (getattr(cfg, "wide_mode", 0) == 1 and
+            getattr(cfg, "wide4_mode", 0) != 0 and
+            getattr(cfg, "wide4_normal_mode", 0) != 0):
         return True
     if _atom_bad(cfg):
         return True

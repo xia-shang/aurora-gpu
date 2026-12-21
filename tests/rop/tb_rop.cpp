@@ -208,6 +208,8 @@ static void clear_cfg() {
   dut->io_cfg_wide3Mode = 0;
 #ifdef AURORA_ROP_WIDE_TB
   dut->io_cfg_wide4Mode = 0;
+  dut->io_cfg_wide4NormalMode = 0;
+  dut->io_cfg_wide4Reserved = 0;
 #endif
 #ifdef AURORA_ROP_ATOM_TB
   dut->io_cfg_atomMode = 0;
@@ -280,6 +282,8 @@ struct Job {
   uint32_t wide_group = 0;
   uint32_t wide3_mode = 0;
   uint32_t wide4_mode = 0;
+  uint32_t wide4_normal_mode = 0;
+  uint32_t wide4_reserved = 0;
   uint32_t atom_mode = 0;
   uint32_t atom_format = 0;
   uint32_t atom_op = 0;
@@ -386,6 +390,8 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_wide3Mode = job.wide3_mode;
 #ifdef AURORA_ROP_WIDE_TB
   dut->io_cfg_wide4Mode = job.wide4_mode;
+  dut->io_cfg_wide4NormalMode = job.wide4_normal_mode;
+  dut->io_cfg_wide4Reserved = job.wide4_reserved != 0;
 #endif
 #ifdef AURORA_ROP_ATOM_TB
   dut->io_cfg_atomMode = job.atom_mode & 3u;
@@ -588,6 +594,10 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   job.color_base1 = (uint32_t)v;
   v = job.write_mask1; opt_u64(ss, v);
   job.write_mask1 = (uint32_t)v;
+  v = job.wide4_normal_mode; opt_u64(ss, v);
+  job.wide4_normal_mode = (uint32_t)v;
+  v = job.wide4_reserved; opt_u64(ss, v);
+  job.wide4_reserved = (uint32_t)v;
   return true;
 }
 

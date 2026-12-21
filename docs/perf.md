@@ -677,10 +677,13 @@ default fragment-path throughput is still one pixel per iteration; G6.5j adds
 an opt-in bounded dual-lane/quad profile for normal 1× fragments (§3.19),
 G6.5j.3 adds opt-in 2/4-lane pairing for 1× non-Hi-Z early-Z groups,
 G6.5j.4a adds 2/4-lane grouping for 4× MSAA early-Z/Hi-Z fragment groups,
+G6.5j.4c adds bounded 2/4-lane grouping for 8× MSAA single-target normal
+fragments (shared `ROP_WIDE4_*` control/counters, unique line loads, per-sample
+lane forwarding, union-strobe writes and strict serial fallback),
 G6.5j.4b adds an opt-in bounded per-fragment integer colour atomic RMW slice
 (RGBA8_UINT/R32_UINT ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS with group line
-buffering and strict serial fallback, §3.19), while wide normal MSAA/MRT
-pairing, non-integer atomic formats and full 4–8 px/cycle throughput remain
+buffering and strict serial fallback, §3.19), while wide normal MRT pairing,
+non-integer atomic formats and full 4–8 px/cycle throughput remain
 open. With
 `ROP_SAMPLES = 4` or `8` the depth
 array is N × 4 bytes/pixel (N interleaved u32 samples) and each colour target
@@ -1610,6 +1613,26 @@ standalone measurements are reported in [docs/06-verification.md](06-verificatio
 quad 166→157, mixed Hi-Z 360→359/352, D24S8 stencil 374→360, D32 stencil
 396→398 and all-Hi-Z-reject 332→334 (bounded near-neutral cases reported
 honestly); clear/resolve/MRT/8× fallback cycles and memory are unchanged.
+
+G6.5j.4c reuses `ROP_WIDE4_CTL` bits `[3:2]` for bounded 2/4-lane 8x MSAA
+single-target normal-fragment grouping (`0` off/serial, `1` pair, `2` quad,
+`3` reserved; bits `[31:4]` reserved, conflict with the 4x early-Z selector
+rejected, all ignored in wide mode 0), sharing the ten existing `ROP_WIDE4_*`
+counters (`JOBS/FAST_JOBS/GROUPS/FAST_FRAGS/PASSED_FRAGS/REJECTED_FRAGS/
+FALLBACK_FRAGS/HAZARD_GROUPS/COLLISIONS/HIZ_SKIPS`; `HIZ_SKIPS` stays 0 for
+8x normal jobs). Eligible jobs are in-bounds 8x MSAA single-target normal
+fragments with no clear/resolve/alpha/early-Z/Hi-Z/MRT; each unique active
+depth/optional-D32-stencil line and each unique passing colour line is loaded
+once per group and written once with union strobes, lanes run in strict order
+through owner line buffers (later lanes observe earlier same-pixel/same-line
+per-sample updates), whole-group bounds precheck falls back to serial at the
+same index, and 1..3 tails plus ineligible clear/resolve/MRT/alpha/early-Z/
+Hi-Z/1x/4x jobs use the exact serial path with fallback counters. The eight
+per-fragment 8x sample test/blend operations and grouped line I/O reduce
+shared-line traffic but this slice makes no full 4–8 px/cycle throughput
+claim; measured cycle deltas and byte-exact differentials are in
+[docs/06-verification.md](06-verification.md) §9. No new MMIO reservation is
+used; `0x2590..0x259f` remains free.
 
 The G6.5j.4b continuation adds the disjoint 20-register atomic colour RMW
 window inside the reserved free range `0x2540..0x259f` (`ROP_ATOM_BASE=0x2540`,
