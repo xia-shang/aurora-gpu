@@ -31,8 +31,9 @@ roadmap/status snapshots across other documents.
   G8.3a bounded SoC V2 integration matrix, A3.4a multi-scheduler warp shell).
   Prior baseline: batch 10 at `2e9c270` (code state `8ad6487`); batch 9 at
   `5fc8694`; batch 8 at `6b2cd79`.
-- **Board:** Backlog 9 / Ready 0 / In progress 13 / Review 0 / Done 102 (batch 12
-  active; batch-11 tasks archived Done).
+- **Board:** Backlog 9 / Ready 18 / In progress 8 / Review 5 / Done 102
+  (batch 12 active with 8 in progress + 5 ready for merge review; batch 13–15
+  coarse tasks pre-created Ready; batch-11 tasks archived Done).
 - **Verification snapshot:** Python **941 tests / 5 skipped** (non-legacy
   release-gate denominator 912 PASS); configured Vulkan CTest **219 rows / 134
   `SKIP_RETURN_CODE` properties**; clean host CTest `-E 'sim|rtl'` **79 rows
@@ -137,9 +138,9 @@ architecture reference, not a second roadmap.
 | Column | Count | Meaning |
 |---|---|---|
 | Backlog | 9 | Umbrella/follow-up/external-blocked work; split before launch |
-| Ready | 0 | No unlaunched bounded slice; batch 12 wave active |
-| In progress | 13 | Active batch-12 worktrees |
-| Review | 0 | No batch-12 branch completed yet |
+| Ready | 18 | Coarse batch 13/14/15 tasks pre-created (5 slices each) awaiting launch |
+| In progress | 8 | Active batch-12 worktrees |
+| Review | 5 | Batch-12 branches committed/clean and awaiting integration |
 | Done | 102 | Merged, combined-verified, documented and pushed |
 
 ### 6.2 Batch 9 completed queue
@@ -192,16 +193,49 @@ architecture reference, not a second roadmap.
 | G6.5j.4c wide ROP 8× MSAA/MRT pairing continuation | `feature/rop8` / `rop8` | In progress | none preferred (free `0x2590..0x259f` if needed) |
 | G6.9g.4 bounded subpass dependency/attachment breadth | `feature/rpdep` / `rpdep` | In progress | none |
 | G6.6q.4c private-L1I + shared-L0I coherence hierarchy | `feature/l0ihier` / `l0ihier` | In progress | none |
-| G6.6r.6 bounded ASTC HDR RGBA16F float surface | `feature/astchdr` / `astchdr` | In progress | none |
+| G6.6r.6 bounded ASTC HDR RGBA16F float surface | `feature/astchdr` / `astchdr` | Review (commit `706cef5`) | none |
 | G4.4.4c bounded ATS/PRI page-request and invalidation queue | `feature/atspr` / `atspr` | In progress | none preferred (free `0x28c4..0x28ff` if needed) |
 | G5.xc R32_SINT/RGBA16F storage-image format breadth | `feature/storfmt` / `storfmt` | In progress | none |
-| G7.5c memory-object/VM ioctl ABI + shim extension | `feature/drvmem` / `drvmem` | In progress | none |
-| G8.3b bounded SoC fault-injection and recovery matrix | `feature/socfault` / `socfault` | In progress | none |
+| G7.5c memory-object/VM ioctl ABI + shim extension | `feature/drvmem` / `drvmem` | Review (commit `01ec987`) | none |
+| G8.3b bounded SoC fault-injection and recovery matrix | `feature/socfault` / `socfault` | Review (commit `a2613af`) | none |
 | A3.4b 64+ GPR/thread physical RF and wave64 opt-in | `feature/rfwave` / `rfwave` | In progress | none preferred (free `0x2900..0x293f` if needed) |
 | G4.2g.4 opt-in 128 B L1D line over two 64 B L2 beats | `feature/l1line128` / `l1line128` | In progress | none preferred (free `0x2940..0x297f` if needed) |
 | G5.xd bounded RTL scoped memory ordering/visibility | `feature/mmorder` / `mmorder` | In progress | none preferred (free `0x2980..0x29bf` if needed) |
-| G8.6b release manifest clean-tree and reproducible bundle | `feature/relclean` / `relclean` | In progress | none |
-| G8.4.2b full event-queue/coherence timing model integration | `feature/timingv6` / `timingv6` | In progress | none |
+| G8.6b release manifest clean-tree and reproducible bundle | `feature/relclean` / `relclean` | Review (commit `1ee78a0`) | none |
+| G8.4.2b full event-queue/coherence timing model integration | `feature/timingv6` / `timingv6` | Review (commit `341e84d`) | none |
+
+### 6.2e Batch 13 coarse Ready queue (pre-created, 8 tasks × ~5 slices)
+
+| Task | Branch / worktree | Status | MMIO reservation |
+|---|---|---|---|
+| A3.4c scale-out completion (64+ GPR RF, wave64, 4-scheduler SIMD) | `feature/rfscale` / `rfscale` | Ready | none preferred (0x29c0..0x29ff if needed) |
+| G6 full-width ROP/MSAA/MRT/atomics and resolve breadth | `feature/ropfull` / `ropfull` | Ready | reuse ROP windows (0x2a00..0x2a3f if needed) |
+| G6 render-pass + texture/TMU scale-out completion | `feature/rptmux` / `rptmux` | Ready | reuse L0T/L0I/MEMHINT (0x2a40..0x2a7f if needed) |
+| G4.4.4d 48-bit VA, scanout, hardware A/D, nested two-stage and full ATS/PRI | `feature/vaiommu` / `vaiommu` | Ready | reuse MMU windows (0x2a80..0x2abf if needed) |
+| G4 memory/coherence/DRAM fabric completion | `feature/memfabric` / `memfabric` | Ready | reuse L2X/MEMCTL/COH_IO (0x2ac0..0x2aff if needed) |
+| G5 compute/compiler/memory-model completion | `feature/compiler5` / `compiler5` | Ready | none preferred (0x2b00..0x2b3f if needed) |
+| G7 driver/firmware/front-end completion | `feature/drvcomplete` / `drvcomplete` | Ready | reuse driver/firmware windows (0x2b40..0x2b7f if needed) |
+| G8 SoC/verification/timing/release completion | `feature/socrel` / `socrel` | Ready | none preferred (0x2b80..0x2bbf if needed) |
+
+### 6.2f Batch 14 coarse Ready queue (pre-created, 7 tasks × ~5 slices)
+
+| Task | Branch / worktree | Status | MMIO reservation |
+|---|---|---|---|
+| G6 texture/format/filter breadth and geometry/tessellation decision | `feature/texbreadth` / `texbreadth` | Ready | reuse texture/TMU (0x2bc0..0x2bff if needed) |
+| G6.9g render-pass, robustness and validation matrix closure | `feature/rprobst` / `rprobst` | Ready | reuse render windows (0x2c00..0x2c3f if needed) |
+| G4 memory/MMU/ATS hardening and DRAM/coherence race closure | `feature/memclose` / `memclose` | Ready | reuse MMU/L2 windows (0x2c40..0x2c7f if needed) |
+| G7 driver/firmware/VM closure and OS protection matrix | `feature/drvclose` / `drvclose` | Ready | reuse driver/firmware windows (0x2c80..0x2cbf if needed) |
+| G5 compiler/conformance/shader breadth closure | `feature/compclose` / `compclose` | Ready | none preferred (0x2cc0..0x2cff if needed) |
+| G8 timing/gem5/SoC breadth and calibration closure | `feature/timing7` / `timing7` | Ready | none preferred (0x2d00..0x2d3f if needed) |
+| G8 cross-subsystem integration and validation closure | `feature/xval` / `xval` | Ready | none preferred (0x2d40..0x2d7f if needed) |
+
+### 6.2g Batch 15 contingency coarse Ready queue (pre-created, 3 tasks × ~5 slices)
+
+| Task | Branch / worktree | Status | MMIO reservation |
+|---|---|---|---|
+| Release-candidate verification and full-subsystem regression | `feature/rcverify` / `rcverify` | Ready (contingency) | none |
+| Release-candidate hardening and bugfix burst | `feature/rcfix` / `rcfix` | Ready (contingency) | none |
+| External blockers, CTS/FPGA and deferred closure | `feature/extclose` / `extclose` | Ready (contingency) | none |
 
 ### 6.3 Backlog (9 items)
 
@@ -217,31 +251,20 @@ architecture reference, not a second roadmap.
 | G6.5j.4 full 4–8 px/cycle ROP throughput and per-fragment atomics | Follow-up (batch 12 `rop8` active) | Wide 8× MSAA/MRT pairing slice; remaining full throughput/non-integer atomics |
 | G6.8/G8 tracked dEQP-VK CTS subset on RTL | External-blocked | Operator supplies pinned `DEQP_VK_BIN` and validation setup |
 
-### 6.4 Batch 13+ coarse Ready-queue pipeline
+### 6.4 Batch 13–15 coarse execution plan
 
-Batch 12 is active (table §6.2d). From batch 13 onward, ready tasks use **coarse
-bundling**: each task contains about **five concrete slices**, and every slice
-must state its own functional contract, owned files, positive/negative tests,
-acceptance evidence and unsupported-combination rejection before launch. No
-umbrella task without an enumerated five-slice list is promoted.
+The coarse tasks for batch 13 (8), batch 14 (7) and contingency batch 15 (3)
+are pre-created in Ready (tables §6.2e–§6.2g). Every task description enumerates
+its five concrete slices with explicit functional requirements, owned
+files/modules, positive/negative tests, unsupported-combination rejection and
+acceptance evidence. Batch agents do not start until their sessions are
+launched; batch 14/15 tasks stay queued while earlier coarse waves run.
 
-After batch 12 closes, the remaining plan targets **2–4 coarse batches**
-(3-batch baseline, one contingency):
-
-| Coarse batch | Target | Task shape / slices |
-|---|---|---|
-| Batch 13 | Complete architecture and feature breadth | ~8 tasks × ~5 slices: A3.4 scale-out; full ROP/MSAA/atomic throughput; render-pass + texture/TMU scale-out; VA/IOMMU/ATS/scanout; memory/coherence/DRAM; compute/compiler/memory model; driver/firmware/NVM/front-end; SoC/verification/release |
-| Batch 14 | Remaining breadth, conformance and integration closure | ~8 tasks × ~5 slices: remaining format/state/robustness matrix, geometry/tessellation measurement decision, external CTS bring-up when pinned binary is available, timing/SoC breadth, merge/conformance fixes |
-| Batch 15 | Hardening, full regression, external blockers and release closure | ~5 tasks × ~5 slices: cross-subsystem validation, release bundle/reproducibility, SoC/FPGA feasibility closure, explicit deferred/external-blocked records, final default-contract and unified build evidence |
-| Batch 16 (contingency) | Only if full hardware geometry/tessellation, CTS conformance fixes or FPGA/board evidence expand beyond the baseline | Remaining slices after measured gaps |
-
-Each coarse task still has a free/owned MMIO reservation where relevant, the
-default contracts unchanged, the same clean-room/Apache-2.0 rules, and the same
-worktree/agent workflow. Ready tasks are created only after the previous batch
-combined verification; agents run in parallel worktrees and never merge/push
-master. The 2–4 batch target is a planning objective; external `DEQP_VK_BIN`
-availability, FPGA hardware and any full hardware geometry/tessellation
-requirement are the named contingency triggers.
+Target: finish the current plan in **2–4 coarse batches after batch 12**
+(baseline batch 13 + batch 14 + batch 15 closure; batch 16 reserved only if
+full hardware geometry/tessellation, CTS fixes or FPGA/board evidence expand
+beyond the baseline). Default contracts and clean-room/evidence rules remain
+unchanged; `DEQP_VK_BIN` and FPGA hardware remain named external triggers.
 
 ## 7. Verification, build and delivery discipline
 
