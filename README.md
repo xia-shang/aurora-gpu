@@ -112,7 +112,7 @@ current SoC uses 4 MiB of on-chip SRAM).
 | `tests/` | Python tests, AISA kernels, driver tests, ROP/rasterizer/MMU/two-stage/coalescer/perf models, triangle/cube demos, legacy kernels |
 | `tests/soc/` | Verilator CPU+GPU SoC testbench and runner |
 | `sim/main.cpp` | Verilator testbench: flat 256 MiB memory, host MMIO, dumps/PPM |
-| `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh`, `build_soc.sh`, `build_gpu_fw.sh` |
+| `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh`, `build_soc.sh`, `build_gpu_fw.sh`, `run_release_gate.sh`, `release_manifest.py` |
 | `thirdparty/` | Pinned `picorv32` (ISC) and `gem5` submodules, Bazel dependency-discovery shims (Vulkan headers, glslang) |
 | `build/`, `hw/build/`, `.tools/` | Generated artifacts and the self-contained toolchain cache (git-ignored) |
 
@@ -162,6 +162,13 @@ python3 tests/run_coalesce_sim.py
 # build/triangle.ppm        one gradient triangle (ROP copy)
 # build/triangle_depth.ppm  two triangles, depth LESS + src-alpha blending
 python3 tests/graphics/run_triangle.py --max-cycles 500000
+
+# Deterministic offline release-bundle manifest: clean-tree/trailer/scope,
+# required docs+licences+artifacts with SHA-256, vendor/legacy-blob and
+# Apache-2.0-only header checks, reproducible sorted JSON (no timestamps).
+python3 scripts/release_manifest.py build --out build/release-bundle/manifest.json
+python3 scripts/release_manifest.py verify --manifest build/release-bundle/manifest.json --check-git
+python3 scripts/release_manifest.py bundle --out-dir build/release-bundle
 
 # Run the RV32I CPU + GPU SoC (bare-metal vecadd firmware)
 tests/soc/run_soc.sh
