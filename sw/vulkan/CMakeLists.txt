@@ -442,8 +442,9 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/depth_tri.${ext}.spv")
 endforeach()
 
-# G6.9g.2 multi-subpass input-attachment breadth shaders.
-foreach(shader subpass_mrt subpass_input)
+# G6.9g.2/G6.9g.4 multi-subpass input-attachment and dependency/attachment
+# breadth shaders.
+foreach(shader subpass_mrt subpass_input subpass_masked)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
@@ -1174,7 +1175,8 @@ target_link_libraries(test_multi_subpass PRIVATE vulkan_aurora)
 target_compile_definitions(test_multi_subpass PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_multi_subpass shader_depth_tri_vert
-  shader_depth_tri_frag shader_subpass_mrt_frag shader_subpass_input_frag)
+  shader_depth_tri_frag shader_subpass_mrt_frag shader_subpass_input_frag
+  shader_subpass_masked_frag)
 add_test(NAME multi_subpass_host COMMAND test_multi_subpass)
 
 add_executable(test_occlusion tests/test_occlusion.cpp)
