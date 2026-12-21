@@ -70,7 +70,7 @@ accelerator path is legacy and out of product scope (see
 | Render passes | 1–4 colour attachments plus an optional shared D32/D24S8/D32S8 depth/stencil attachment, optional 1× colour resolves (all-or-none) and optional 1× depth/stencil resolve (clear/load/store ops), framebuffers with colour/depth/resolve views, begin/end, clear at pass start, automatic 4×/8×→1× resolves at pass end; G6.9g.2 1–4 subpasses with `vkCmdNextSubpass`/`vkCmdNextSubpass2`, per-subpass colour/depth references, preserve attachment lists, bounded ordered subpass dependencies and 1× RGBA8_UNORM input-attachment sampling (`subpassInput`/`subpassLoad` -> exact `TLD` reads; read-only layout descriptor must match the active subpass view); G6.9g secondary command buffers with per-subpass inheritance/execution (`VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands`; draw-only, matching/optional null framebuffer, inline/secondary byte-exact); G6.9g.3 dynamic-rendering secondary command buffers (`VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` + `VkCommandBufferInheritanceRenderingInfo` format/sample inheritance, atomic execute validation, 1× and 2-target MRT/4× MSAA resolve, inline/secondary byte-exact) |
 | Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants, combined image sampler descriptors |
 | Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`, `vkCmdDraw`, `vkCmdDrawIndexed`, `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, and the bounded `vkCmdDraw*IndirectCount` forms; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth, fixed-pattern 4× coverage and per-sample depth) + host ROP; fragment `sampler2D` sampling through the `TEX`/`TEX.GRAD` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL TMU + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube/textured-cube subset; RGBA8 UNORM/sRGB TEX/TXL/TLD/TEX.GRAD with packed mips, derivative-based implicit LOD with sampler bias and min/max clamp, nearest/bilinear/trilinear, clamp/repeat; bounded 4×/8× MSAA derivatives and averaged centroid supported; G6.2e up to four RTL-interpolated non-flat smooth/noperspective varying locations) |
-| Readback/transfer | `vkCmdCopyImageToBuffer`/`2`, `vkCmdCopyBufferToImage`/`2`, `vkCmdCopyImage`/`2`, `vkCmdBlitImage`/`2`, `vkCmdResolveImage`/`2` (4×/8×→1× colour), or mapped image memory (all memory is host visible/coherent); buffer copy2, 2D/array/3D mip/layer/z-slice copies with padded row/height pitches, full-mip compressed image copies, bounded nearest/linear RGBA8 blits and the existing full-image colour resolves; 4×/8× images are not directly copyable, and non-null copy pNext chains/format conversion/2D↔3D copy mixing/depth-stencil copies are rejected loudly (see docs/05 §5.8) |
+| Readback/transfer | `vkCmdCopyImageToBuffer`/`2`, `vkCmdCopyBufferToImage`/`2`, `vkCmdCopyImage`/`2`, `vkCmdBlitImage`/`2`, `vkCmdResolveImage`/`2` (4×/8×→1× colour), or mapped image memory (all memory is host visible/coherent); buffer copy2, 2D/array/3D mip/layer/z-slice copies with padded row/height pitches, block-aligned partial compressed BC1..BC5/ASTC copies plus full-mip compressed copies, bounded nearest/linear RGBA8 blits and the existing full-image colour resolves; 4×/8× images are not directly copyable, and non-null copy pNext chains/format conversion/2D↔3D copy mixing/depth-stencil copies are rejected loudly (see docs/05 §5.8) |
 | Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `matmul` (plain 16×16×16 FP32 matrix multiply), `triangle` (256×256 RGBA8, per-vertex colors, PNG output), `cube` (512×512 depth-tested 3D cube, per-face colors, depth buffer + CPU reference verification, PNG/PPM), `textured_cube` (512×512 depth-tested cube with a 64×64 procedural checker sampled through a combined image sampler; CPU reference reproduces the TEX math exactly), `msaa_triangle` (256×256 1× vs 4× resolve comparison, edge pixel counts, PNGs) compiled from GLSL with `glslangValidator`, executed through the loader |
 | RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines plus the G6 64×64 triangle/cube graphics path on `build/obj_dir/aurora_sim` (see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)); the A20 has no TMU, so a graphics pipeline that binds a sampled image is rejected loudly |
 
@@ -117,7 +117,7 @@ ctest --test-dir build/vulkan --output-on-failure
 ```
 
 
-Expected: **201 entries**; 123 carry `SKIP_RETURN_CODE 77` (the RTL-simulator,
+Expected: **211 entries**; 129 carry `SKIP_RETURN_CODE 77` (the RTL-simulator,
 special-model and CTS rows) and skip when their prerequisites (`aurora_sim`,
 special L2 build, `DEQP_VK_BIN`) are absent.  List the configured set and skip
 properties with `ctest --test-dir build/vulkan -N` or
@@ -139,20 +139,32 @@ Legacy matrix entries are listed under
   `VK_KHR_copy_commands2` advertisement and all 12 core/KHR entry points,
   then exercises every supported copy2/blit2/resolve2 path against CPU
   references: multi-region buffer copy2, padded buffer↔image mip/layer/3D
-  subresource copies, image copy2 subregions and BC1 full-mip copy, nearest
-  and Q16.16 linear RGBA8 blits, 4×/8× resolve2 exact averages, and a
-  `CopyBufferToImage2` → storage-image compute dispatch →
-  `CopyImageToBuffer2` round trip.  Prints a deterministic 2,336-byte dump
-  (`AURORA_VK_COPY2_OUT`) for the RTL differential.
+  subresource copies, image copy2 subregions and BC1 full-mip copy, the
+  G6.6r.5 BC1..BC5 (UNORM/sRGB) block-aligned partial-copy matrix (padded
+  two-layer uploads/readbacks, partial edge blocks ending at non-multiple-of-4
+  mip extents and image-to-image subrects), nearest and Q16.16 linear RGBA8
+  blits, 4×/8× resolve2 exact averages, and a `CopyBufferToImage2` →
+  storage-image compute dispatch → `CopyImageToBuffer2` round trip.  Prints a
+  deterministic 6,464-byte dump (`AURORA_VK_COPY2_OUT`) for the RTL
+  differential.
+- `texture_bcpartial_host` — bounded BC1..BC5 partial-copy texture-side host
+  matrix: padded bufferRowLength/bufferImageHeight across two-layer arrays,
+  buffer↔image and image↔image subrects, edge-block padding, UNORM/sRGB exact
+  format rules and a loud negative matrix (non-block-aligned offsets/extents,
+  misaligned or small pitches, 8/16-byte block-offset misalignment, overlap,
+  out-of-range, compressed layer/format mismatches and compressed 3D BC
+  volume rejection); writes an optional deterministic dump
+  (`AURORA_VK_BCPARTIAL_OUT`).
 - `copy_commands2_negative_host` — the loud rejection matrix (malformed
   sType/pNext chains, sType/pNext on every info and region struct, bounds,
   usage, overlap, aspect/plane, mip/layer/3D shape, row/height pitch,
-  alignment, compressed partial-mip, format/filter/3D/mirrored blit and
-  non-full/multi-region resolve cases); all targets stay byte-identical.
+  alignment, BC partial-copy alignment/extent/stride/offset/overlap/format/
+  layer/3D-volume cases, format/filter/3D/mirrored blit and non-full/multi-
+  region resolve cases); all targets stay byte-identical.
 - `copy_commands2_rtl` — runs the positive suite on `ref` and `sim`, requires
-  a byte-exact 2,336-byte dump (0 differences), a real 64-thread
-  `storage_image_rtl` RTL compute dispatch (2,025 cycles) and two real RTL ROP
-  resolve jobs (4×/8× 8×8, 921 cycles each); 26.39 s measured CTest wall time.
+  a byte-exact 6,464-byte dump (0 differences, including BC1..BC5 partial
+  copies), a real 64-thread `storage_image_rtl` RTL compute dispatch (3,049
+  cycles) and two real RTL ROP resolve jobs (4×/8× 8×8, 913/1,937 cycles).
   Skips (77) without a simulator.
 - `multi_subpass_host` — G6.9g.2 bounded two-subpass composition (colour
   attachments 0/1/2 + shared D32 depth, subpass 0 MRT {0,2}+depth, subpass 1
@@ -556,7 +568,7 @@ claim.
 | `VK_KHR_shader_integer_dot_product` | yes (`shaderIntegerDotProduct`) | `OpSDot`/`OpUDot`/`OpSUDot` and the AccSat variants for packed `PackedVectorFormat4x8Bit` operands and 2–4-component i8 vectors, with saturating accumulator clamping | all `*_accelerated` property flags are false; dot is emulated with shifts and `IMAD`, not a matrix unit |
 | `VK_KHR_timeline_semaphore` | yes (`timelineSemaphore`; feature must be enabled at `vkCreateDevice`) | timeline semaphore type/initial value, host signal and counter query, queue wait/signal values from `VkTimelineSemaphoreSubmitInfo`/`VkSemaphoreSubmitInfo`, `vkWaitSemaphores` with timeout and ANY/ALL, strict monotonicity, no signal on a failed submission, binary/timeline mixing where Vulkan allows it | queue-side waits block the submitting thread (10 s cap, then `VK_ERROR_DEVICE_LOST`); binary semaphore waits are treated as already satisfied because submission is synchronous; on `AURORA_VK_BACKEND=sim` a timeline signal runs a CP `FENCE` and waits for `CP_FENCE_ACK >= value` before publishing |
 | `VK_KHR_synchronization2` | yes (`synchronization2`) | `vkQueueSubmit2`, `vkCmdPipelineBarrier2` (memory/buffer/image barriers, image layout tracking) | stage/access masks are accepted but ignored because execution is synchronous; `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2` and queue-family ownership transfers are not implemented |
-| `VK_KHR_copy_commands2` | yes (no feature struct; promoted to Vulkan 1.3 core) | Vulkan 1.3 core + KHR aliases for `vkCmdCopyBuffer2`, `vkCmdCopyImage2`, `vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer2`, `vkCmdBlitImage2`, `vkCmdResolveImage2` (plus core `vkCmdCopyImage`/`vkCmdBlitImage`): multi-region buffer copy, 2D/array/3D mip/layer/z-slice buffer↔image and image↔image copies with padded row/height pitches and full-mip compressed copies, nearest RGBA8 UNORM/SRGB/UINT/SINT blits, linear RGBA8_UNORM Q16.16 bilinear blit, full-image 4×/8×→1× colour resolve (real RTL ROP resolve on `AURORA_VK_BACKEND=sim`), full offset/stride/aspect/usage/sample/overlap/sType validation | non-null pNext chains (copy transforms/extensions), format conversion, 2D↔3D copy mixing, depth/stencil copies or resolves, multisampled copies, partial compressed copies, and blits outside 2D 4-byte RGBA8 are rejected loudly at record time. Copy/blit moves execute in the ICD UMA memory glue on both backends; `copy_commands2_rtl` proves interop with a real RTL storage-image dispatch and two RTL ROP resolve jobs |
+| `VK_KHR_copy_commands2` | yes (no feature struct; promoted to Vulkan 1.3 core) | Vulkan 1.3 core + KHR aliases for `vkCmdCopyBuffer2`, `vkCmdCopyImage2`, `vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer2`, `vkCmdBlitImage2`, `vkCmdResolveImage2` (plus core `vkCmdCopyImage`/`vkCmdBlitImage`): multi-region buffer copy, 2D/array/3D mip/layer/z-slice buffer↔image and image↔image copies with padded row/height pitches, block-aligned partial compressed BC1..BC5/ASTC copies and full-mip compressed copies, nearest RGBA8 UNORM/SRGB/UINT/SINT blits, linear RGBA8_UNORM Q16.16 bilinear blit, full-image 4×/8×→1× colour resolve (real RTL ROP resolve on `AURORA_VK_BACKEND=sim`), full offset/stride/aspect/usage/sample/overlap/sType validation | non-null pNext chains (copy transforms/extensions), format conversion, 2D↔3D copy mixing, depth/stencil copies or resolves, multisampled copies, non-block-aligned/misaligned/out-of-range/overlapping compressed copies, compressed 3D BC volumes, and blits outside 2D 4-byte RGBA8 are rejected loudly at record time. Copy/blit moves execute in the ICD UMA memory glue on both backends; `copy_commands2_rtl` proves interop with a real RTL storage-image dispatch and two RTL ROP resolve jobs |
 | `VK_EXT_vertex_attribute_divisor` | yes (`vertexAttributeInstanceRateDivisor`; `maxVertexAttribDivisor = 32`) | `VkPipelineVertexInputDivisorStateCreateInfoEXT`/KHR per binding, divisor 1..32, `floor((firstInstance + i) / divisor) * stride` fetch, `gl_InstanceIndex` in the vertex stage, instanceCount/firstInstance on direct and indirect draws | divisor 0 on an INSTANCE-rate binding, vertex-rate bindings with a divisor, divisor > 32, 64 instances per draw, and 1,048,576 staged instance-vertex records; `vertexAttributeInstanceRateZeroDivisor` is false. Executes on RefBackend and RTL |
 | `VK_EXT_descriptor_indexing` | yes, storage-buffer + fixed/runtime sampled/storage-image slice (`runtimeDescriptorArray`, `descriptorBindingPartiallyBound`, `descriptorBindingVariableDescriptorCount`, `descriptorBindingStorageBufferUpdateAfterBind`, `descriptorBindingSampledImageUpdateAfterBind`, `descriptorBindingStorageImageUpdateAfterBind`, `shaderStorageBufferArrayNonUniformIndexing`, `shaderStorageImageArrayNonUniformIndexing`; core `shaderSampledImageArrayDynamicIndexing`/`shaderStorageImageArrayDynamicIndexing`) | fixed/runtime 1..32 storage/uniform-buffer and 2..32 sampled/storage image descriptor arrays in consecutive constant-bank slots (runtime `OpTypeRuntimeArray` length comes from the pipeline-layout `descriptorCount`, 1..32 buffers / 2..32 images); dynamic buffer/storage-image indices lower to bounded `LDC`+`SETP`+predicated `MOV`; sampled-image arrays use a warp-uniform dynamic TEX descriptor offset with a trailing null slot; variable count allocated 1..layoutCount and unwritten slots stay zero/null; `dstArrayElement` updates and update-after-bind observed at submit; fixed-count `STORAGE_BUFFER_DYNAMIC`/`UNIFORM_BUFFER_DYNAMIC` scalar or array bindings consume aligned `pDynamicOffsets` and apply them to base+range with submit-time bounds validation | separate-sampler arrays, 1-element image arrays, image/texel-buffer update-unused-while-pending, non-uniform sampled-image arrays, variable-count dynamic buffers, missing layout runtime bound, wrong/misaligned/out-of-range dynamic offsets; all rejected loudly (uniform block shaders remain outside the compiler subset) |
 | core `robustBufferAccess` + `VK_EXT_robustness2::nullDescriptor` | yes (`robustBufferAccess` core feature; `VK_EXT_robustness2` spec 1 with `nullDescriptor=TRUE`, `robustBufferAccess2=robustImageAccess2=FALSE`) | every storage-buffer load/store/atomic checks `offset <= range && range-offset >= size` and selects zero-load/discard-store scratch pointers; all-or-nothing scalar/64/128-bit vector semantics; out-of-range reads zero, writes/atomics discard (atomic result zero); null buffer/storage-image/sampled-image descriptors read zero/discard, storage `imageSize=(0,0)`, sampled uses a valid 1x1 zero device page descriptor matching sampled type and array/cube/volume shape | `robustBufferAccess2`, `robustImageAccess2`, core `robustImageAccess` remain false; null sampled volume/layer out-of-range coordinates retain the deterministic code-3 fault; request without extension/feature rejected loudly |
@@ -666,7 +678,7 @@ Vulkan contract.
 
 | Piece | Implemented subset |
 |---|---|
-| Image | 2D, linear, 1..13 packed mip levels, array layer 0, `R8G8B8A8_UNORM`/`_SRGB` or BC1/BC2/BC3 (`_UNORM`/`_SRGB`) and BC4/BC5 `_UNORM`; sampled/transfer usage; per-level `vkCmdCopyBufferToImage` (compressed copies must cover the full level); barriers track the layout |
+| Image | 2D/array, linear, 1..13 packed mip levels, `R8G8B8A8_UNORM`/`_SRGB` or BC1/BC2/BC3 (`_UNORM`/`_SRGB`) and BC4/BC5 `_UNORM`; sampled/transfer usage; per-level `vkCmdCopyBufferToImage` (full-mip or block-aligned partial compressed copies with padded row/height/edge blocks); barriers track the layout |
 | View | `VK_IMAGE_VIEW_TYPE_2D`, base mip 0, up to all image mips, layer 0, no swizzle |
 | Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`/`REPEAT`/`MIRRORED_REPEAT`/`CLAMP_TO_BORDER` (transparent black, opaque black, opaque white) on U/V/W, `VK_SAMPLER_MIPMAP_MODE_NEAREST`/`LINEAR`, fixed `mipLodBias` in `[-8, 8]`, no anisotropy, no compare, no unnormalized coordinates |
 | Descriptor | `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` (GLSL `sampler2D`), `SAMPLED_IMAGE`, `STORAGE_IMAGE`, and G6.9g.2 `INPUT_ATTACHMENT` (GLSL `subpassInput`/`subpassLoad`, fragment stage only, `InputAttachmentIndex`-decorated, 1× RGBA8_UNORM colour attachment read-only view); `SAMPLER` alone is accepted but separate `texture2D`+`sampler` lowering is rejected |
@@ -1065,8 +1077,9 @@ nanosecond per tick, the nominal 1 GHz model clock), and
 
 Deliberately unsupported (returns an error + log): image Bias/Offset/ConstOffset
 operands, Vulkan ASTC HDR/SFLOAT formats, unexposed footprint IDs 60..63,
-dual-plane four-partition/over-18-endpoint ASTC blocks and non-full-level
-BC copies, nonzero Dref Lod / compare+TXL, 2×/16× MSAA, multisampled sampling/copies, separate
+dual-plane four-partition/over-18-endpoint ASTC blocks, non-block-aligned/
+misaligned compressed copies, compressed 3D BC volumes, nonzero Dref Lod /
+compare+TXL, 2×/16× MSAA, multisampled sampling/copies, separate
 image+sampler objects, multiple
 samplers per shader, buffer views, optimal/mutable images, image formats other than
 R8G8B8A8_UNORM/SRGB and D32_SFLOAT, more than four colour attachments or more

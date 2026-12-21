@@ -3409,6 +3409,505 @@ bool test_astc(Ctx& ctx, const char* out_path) {
 
 
 // ---------------------------------------------------------------------------
+// G6.6r.5: bounded BC1..BC5 block-aligned partial compressed copies.
+// Positive matrix: padded bufferRowLength/bufferImageHeight across a two-layer
+// array, partial buffer<->image and image<->image subrects, edge blocks ending
+// at non-multiple-of-4 mip extents, and UNORM/sRGB format coverage.  Negative
+// matrix: non-block-aligned offsets/extents, misaligned or too-small row/height
+// padding, 8/16-byte block-offset alignment, out-of-range/overlap, compressed
+// array layer mismatch, UNORM<->sRGB/BC1<->BC2 image-copy format mismatch and
+// compressed 3D BC volume rejection.  A deterministic dump can be written to
+// AURORA_VK_BCPARTIAL_OUT for a RefBackend/SimBackend byte comparison.
+// ---------------------------------------------------------------------------
+bool test_bcpartial(Ctx& ctx, const char* out_path) {
+    struct Fmt {
+        VkFormat fmt;
+        const char* name;
+        uint32_t bb;
+    };
+    const Fmt formats[] = {
+        {VK_FORMAT_BC1_RGBA_UNORM_BLOCK, "BC1_UNORM", 8},
+        {VK_FORMAT_BC1_RGBA_SRGB_BLOCK, "BC1_SRGB", 8},
+        {VK_FORMAT_BC2_UNORM_BLOCK, "BC2_UNORM", 16},
+        {VK_FORMAT_BC2_SRGB_BLOCK, "BC2_SRGB", 16},
+        {VK_FORMAT_BC3_UNORM_BLOCK, "BC3_UNORM", 16},
+        {VK_FORMAT_BC3_SRGB_BLOCK, "BC3_SRGB", 16},
+        {VK_FORMAT_BC4_UNORM_BLOCK, "BC4_UNORM", 8},
+        {VK_FORMAT_BC5_UNORM_BLOCK, "BC5_UNORM", 16},
+    };
+    const VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    bool ok = true;
+    std::vector<uint8_t> dump;
+    auto write_mem = [&](VkDeviceMemory mem, const std::vector<uint8_t>& v) {
+        astc_fill_buffer(ctx, mem, v.data(), v.size());
+    };
+    auto read_mem = [&](VkDeviceMemory mem, size_t n) {
+        std::vector<uint8_t> v(n, 0);
+        void* p = nullptr;
+        if (vkMapMemory(ctx.device, mem, 0, VK_WHOLE_SIZE, 0, &p) ==
+                VK_SUCCESS && p) {
+            std::memcpy(v.data(), p, n);
+            vkUnmapMemory(ctx.device, mem);
+        }
+        return v;
+    };
+    auto make_img = [&](uint32_t w, uint32_t h, uint32_t layers,
+                        VkFormat fmt, Image* out) -> bool {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = fmt;
+        ii.extent = {w, h, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = layers;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) != VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
+                VK_SUCCESS ||
+            vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
+                VK_SUCCESS)
+            return false;
+        return true;
+    };
+    auto fill_block = [](uint8_t* dst, uint32_t bb, uint32_t fi,
+                         uint32_t layer, uint32_t block, uint32_t seed) {
+        for (uint32_t i = 0; i < bb; ++i)
+            dst[i] = static_cast<uint8_t>(
+                (fi * 43 + layer * 67 + block * 19 + seed * 31 + i * 7 + 5) &
+                0xFFu);
+    };
+    uint32_t passed = 0;
+    for (uint32_t fi = 0; fi < sizeof(formats) / sizeof(formats[0]); ++fi) {
+        const Fmt& f = formats[fi];
+        const uint32_t bb = f.bb;
+        Image src{}, dst{}, edge{};
+        VkDeviceMemory smem = VK_NULL_HANDLE, rmem = VK_NULL_HANDLE;
+        VkBuffer stage = make_buffer(ctx, 256,
+                                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                     &smem);
+        VkBuffer readback = make_buffer(ctx, 256,
+                                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                        &rmem);
+        bool fok = make_img(8, 8, 2, f.fmt, &src) &&
+                   make_img(8, 8, 2, f.fmt, &dst) &&
+                   make_img(6, 5, 1, f.fmt, &edge) && stage && readback;
+        if (!fok) {
+            ok = false;
+            destroy_buffer(ctx, readback, rmem);
+            destroy_buffer(ctx, stage, smem);
+            destroy_image(ctx, &edge);
+            destroy_image(ctx, &dst);
+            destroy_image(ctx, &src);
+            continue;
+        }
+        std::vector<uint8_t> src_dense(8 * bb);
+        for (uint32_t layer = 0; layer < 2; ++layer)
+            for (uint32_t by = 0; by < 2; ++by)
+                for (uint32_t bx = 0; bx < 2; ++bx)
+                    fill_block(&src_dense[((layer * 2 + by) * 2 + bx) * bb], bb,
+                               fi, layer, by * 2 + bx, 1);
+        std::vector<uint8_t> src_expected = src_dense;
+        std::vector<uint8_t> stage_data(256, 0);
+        std::memcpy(stage_data.data(), src_dense.data(), src_dense.size());
+        write_mem(smem, stage_data);
+        fok = astc_begin_cb(ctx);
+        if (fok) {
+            VkBufferImageCopy init{};
+            init.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            init.imageExtent = {8, 8, 1};
+            vkCmdCopyBufferToImage(ctx.cb, stage, src.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &init);
+            fok = astc_submit_cb(ctx);
+        }
+        std::fill(stage_data.begin(), stage_data.end(), 0x11);
+        std::vector<uint8_t> stage_expected(256, 0x22);
+        for (uint32_t layer = 0; layer < 2; ++layer)
+            for (uint32_t by = 0; by < 2; ++by) {
+                const size_t off = bb + layer * 6 * bb + by * 2 * bb;
+                fill_block(&stage_data[off], bb, fi, layer, 2 + by, 2);
+                fill_block(&src_expected[((layer * 2 + by) * 2 + 1) * bb], bb,
+                           fi, layer, 2 + by, 2);
+                // The padded readback below copies block column x=0 (seed 1).
+                std::memcpy(&stage_expected[off],
+                            &src_dense[((layer * 2 + by) * 2 + 0) * bb], bb);
+            }
+        write_mem(smem, stage_data);
+        write_mem(rmem, std::vector<uint8_t>(256, 0xCC));
+        bool upload_ok = fok && astc_begin_cb(ctx);
+        if (upload_ok) {
+            VkBufferImageCopy up{};
+            up.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            up.imageOffset = {4, 0, 0};
+            up.imageExtent = {4, 8, 1};
+            up.bufferOffset = bb;
+            up.bufferRowLength = 8;
+            up.bufferImageHeight = 12;
+            vkCmdCopyBufferToImage(ctx.cb, stage, src.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &up);
+            VkBufferImageCopy rb{};
+            rb.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            rb.imageExtent = {8, 8, 1};
+            vkCmdCopyImageToBuffer(ctx.cb, src.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, readback, 1, &rb);
+            upload_ok = astc_submit_cb(ctx);
+        }
+        std::vector<uint8_t> rdata = read_mem(rmem, 256);
+        upload_ok = upload_ok &&
+                    std::memcmp(rdata.data(), src_expected.data(),
+                                src_expected.size()) == 0;
+        EXPECT(upload_ok, "BC partial upload padded row/height/layers exact");
+        if (upload_ok)
+            dump.insert(dump.end(), rdata.data(),
+                        rdata.data() + src_expected.size());
+        write_mem(smem, std::vector<uint8_t>(256, 0x22));
+        bool pad_ok = fok && astc_begin_cb(ctx);
+        if (pad_ok) {
+            VkBufferImageCopy down{};
+            down.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            down.imageOffset = {0, 0, 0};
+            down.imageExtent = {4, 8, 1};
+            down.bufferOffset = bb;
+            down.bufferRowLength = 8;
+            down.bufferImageHeight = 12;
+            vkCmdCopyImageToBuffer(ctx.cb, src.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, stage, 1, &down);
+            pad_ok = astc_submit_cb(ctx);
+        }
+        stage_data = read_mem(smem, 256);
+        pad_ok = pad_ok &&
+                 std::memcmp(stage_data.data(), stage_expected.data(), 256) ==
+                     0;
+        EXPECT(pad_ok, "BC partial padded row/height readback exact");
+        if (pad_ok) dump.insert(dump.end(), stage_data.begin(), stage_data.end());
+        std::vector<uint8_t> dst_dense(8 * bb), dst_expected;
+        for (uint32_t layer = 0; layer < 2; ++layer)
+            for (uint32_t by = 0; by < 2; ++by)
+                for (uint32_t bx = 0; bx < 2; ++bx)
+                    fill_block(&dst_dense[((layer * 2 + by) * 2 + bx) * bb], bb,
+                               fi, layer, by * 2 + bx, 3);
+        dst_expected = dst_dense;
+        for (uint32_t layer = 0; layer < 2; ++layer) {
+            const size_t from = ((layer * 2 + 0) * 2 + 1) * bb;
+            const size_t to = ((layer * 2 + 1) * 2 + 0) * bb;
+            std::memcpy(&dst_expected[to], &src_expected[from], bb);
+        }
+        std::fill(stage_data.begin(), stage_data.end(), 0);
+        std::memcpy(stage_data.data(), dst_dense.data(), dst_dense.size());
+        write_mem(smem, stage_data);
+        write_mem(rmem, std::vector<uint8_t>(256, 0xCC));
+        bool i2i_ok = fok && astc_begin_cb(ctx);
+        if (i2i_ok) {
+            VkBufferImageCopy init{};
+            init.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            init.imageExtent = {8, 8, 1};
+            vkCmdCopyBufferToImage(ctx.cb, stage, dst.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &init);
+            VkImageCopy2 ic{};
+            ic.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+            ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            ic.srcOffset = {4, 0, 0};
+            ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            ic.dstOffset = {0, 4, 0};
+            ic.extent = {4, 4, 1};
+            VkCopyImageInfo2 ci{};
+            ci.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+            ci.srcImage = src.image;
+            ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ci.dstImage = dst.image;
+            ci.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ci.regionCount = 1;
+            ci.pRegions = &ic;
+            vkCmdCopyImage2(ctx.cb, &ci);
+            VkBufferImageCopy rb{};
+            rb.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            rb.imageExtent = {8, 8, 1};
+            vkCmdCopyImageToBuffer(ctx.cb, dst.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, readback, 1, &rb);
+            i2i_ok = astc_submit_cb(ctx);
+        }
+        rdata = read_mem(rmem, 256);
+        i2i_ok = i2i_ok &&
+                 std::memcmp(rdata.data(), dst_expected.data(),
+                             dst_expected.size()) == 0;
+        EXPECT(i2i_ok, "BC partial image-to-image subrect exact");
+        if (i2i_ok)
+            dump.insert(dump.end(), rdata.data(),
+                        rdata.data() + dst_expected.size());
+        // Edge blocks on a 6x5 image (partial right and bottom block rows).
+        std::vector<uint8_t> edge_dense(4 * bb), edge_expected;
+        for (uint32_t by = 0; by < 2; ++by)
+            for (uint32_t bx = 0; bx < 2; ++bx)
+                fill_block(&edge_dense[(by * 2 + bx) * bb], bb, fi, 0,
+                           by * 2 + bx, 4);
+        edge_expected = edge_dense;
+        std::fill(stage_data.begin(), stage_data.end(), 0);
+        std::memcpy(stage_data.data(), edge_dense.data(), edge_dense.size());
+        fill_block(stage_data.data() + 4 * bb, bb, fi, 0, 0, 5);
+        write_mem(smem, stage_data);
+        bool edge_ok = fok && astc_begin_cb(ctx);
+        if (edge_ok) {
+            VkBufferImageCopy init{};
+            init.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            init.imageExtent = {6, 5, 1};
+            vkCmdCopyBufferToImage(ctx.cb, stage, edge.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &init);
+            VkBufferImageCopy right{};
+            right.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            right.imageOffset = {4, 0, 0};
+            right.imageExtent = {2, 4, 1};
+            right.bufferOffset = 4 * bb;
+            vkCmdCopyBufferToImage(ctx.cb, stage, edge.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &right);
+            edge_ok = astc_submit_cb(ctx);
+        }
+        if (edge_ok) {
+            std::fill(stage_data.begin(), stage_data.end(), 0);
+            fill_block(stage_data.data() + bb, bb, fi, 0, 0, 6);
+            write_mem(smem, stage_data);
+            write_mem(rmem, std::vector<uint8_t>(256, 0xCC));
+            edge_ok = astc_begin_cb(ctx);
+        }
+        if (edge_ok) {
+            VkBufferImageCopy bottom{};
+            bottom.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            bottom.imageOffset = {0, 4, 0};
+            bottom.imageExtent = {4, 1, 1};
+            bottom.bufferOffset = bb;
+            vkCmdCopyBufferToImage(ctx.cb, stage, edge.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &bottom);
+            VkBufferImageCopy rb{};
+            rb.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            rb.imageExtent = {6, 5, 1};
+            vkCmdCopyImageToBuffer(ctx.cb, edge.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, readback, 1, &rb);
+            edge_ok = astc_submit_cb(ctx);
+        }
+        fill_block(&edge_expected[(0 * 2 + 1) * bb], bb, fi, 0, 0, 5);
+        fill_block(&edge_expected[(1 * 2 + 0) * bb], bb, fi, 0, 0, 6);
+        rdata = read_mem(rmem, 256);
+        edge_ok = edge_ok &&
+                  std::memcmp(rdata.data(), edge_expected.data(),
+                              edge_expected.size()) == 0;
+        EXPECT(edge_ok, "BC partial edge-block copies exact");
+        if (edge_ok)
+            dump.insert(dump.end(), rdata.data(),
+                        rdata.data() + edge_expected.size());
+        if (upload_ok && pad_ok && i2i_ok && edge_ok) {
+            ++passed;
+        } else {
+            ok = false;
+            std::fprintf(stderr, "FAIL: BC partial format %s\n", f.name);
+        }
+        destroy_buffer(ctx, readback, rmem);
+        destroy_buffer(ctx, stage, smem);
+        destroy_image(ctx, &edge);
+        destroy_image(ctx, &dst);
+        destroy_image(ctx, &src);
+    }
+    EXPECT(passed == sizeof(formats) / sizeof(formats[0]),
+           "BC1..BC5 UNORM/sRGB partial copy positive matrix exact");
+    if (passed == sizeof(formats) / sizeof(formats[0]))
+        std::printf("ok   BC partial copy: padded uploads/readbacks, "
+                    "image-to-image and edge blocks exact for BC1/2/3 "
+                    "UNORM+sRGB and BC4/5\n");
+
+    // Negative matrix: all invalid BC partial copies are rejected at record
+    // time and leave every destination byte untouched.  The 3D BC volume
+    // create is rejected loudly (no compressed 3D BC volumes).
+    {
+        Image comp{}, comp2{}, compsrgb{}, oned{};
+        bool neg_ok = make_img(8, 8, 1, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, &comp) &&
+                      make_img(8, 8, 1, VK_FORMAT_BC2_UNORM_BLOCK, &comp2) &&
+                      make_img(8, 8, 1, VK_FORMAT_BC1_RGBA_SRGB_BLOCK,
+                               &compsrgb) &&
+                      make_img(8, 8, 2, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, &oned);
+        VkDeviceMemory bmem = VK_NULL_HANDLE;
+        VkBuffer buf = make_buffer(ctx, 512, VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   &bmem);
+        neg_ok = neg_ok && buf;
+        if (buf) write_mem(bmem, std::vector<uint8_t>(512, 0x7C));
+        Image* ims[4] = {&comp, &comp2, &compsrgb, &oned};
+        uint8_t fills[4] = {0x5A, 0x5B, 0x5C, 0x5D};
+        std::vector<std::vector<uint8_t>> img_before(4);
+        if (neg_ok) {
+            for (int i = 0; i < 4; ++i) {
+                VkMemoryRequirements req{};
+                vkGetImageMemoryRequirements(ctx.device, ims[i]->image, &req);
+                std::vector<uint8_t> fill(req.size, fills[i]);
+                void* p = nullptr;
+                if (vkMapMemory(ctx.device, ims[i]->memory, 0, VK_WHOLE_SIZE,
+                                0, &p) != VK_SUCCESS || !p) {
+                    neg_ok = false;
+                    break;
+                }
+                std::memcpy(p, fill.data(), fill.size());
+                vkUnmapMemory(ctx.device, ims[i]->memory);
+                img_before[i] = fill;
+            }
+        }
+        VkImageCreateInfo vii{};
+        vii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        vii.imageType = VK_IMAGE_TYPE_3D;
+        vii.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+        vii.extent = {8, 8, 2};
+        vii.mipLevels = 1;
+        vii.arrayLayers = 1;
+        vii.samples = VK_SAMPLE_COUNT_1_BIT;
+        vii.tiling = VK_IMAGE_TILING_LINEAR;
+        vii.usage = usage;
+        vii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        vii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage vol = VK_NULL_HANDLE;
+        if (vkCreateImage(ctx.device, &vii, nullptr, &vol) == VK_SUCCESS) {
+            neg_ok = false;
+            vkDestroyImage(ctx.device, vol, nullptr);
+        }
+        if (neg_ok && astc_begin_cb(ctx)) {
+            auto bad_up = [&](VkImage target, VkBufferImageCopy r) {
+                vkCmdCopyBufferToImage(ctx.cb, buf, target,
+                                       VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+            };
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {4, 4, 1};
+            VkBufferImageCopy bad = r;
+            bad.imageOffset = {2, 0, 0};
+            bad_up(comp.image, bad);
+            bad = r;
+            bad.imageOffset = {0, 2, 0};
+            bad_up(comp.image, bad);
+            bad = r;
+            bad.imageExtent = {6, 4, 1};
+            bad_up(comp.image, bad);
+            bad = r;
+            bad.imageExtent = {4, 6, 1};
+            bad_up(comp.image, bad);
+            bad = r;
+            bad.bufferRowLength = 6;
+            bad_up(comp.image, bad);
+            bad = r;
+            bad.bufferRowLength = 4;
+            bad.imageExtent = {8, 8, 1};
+            bad_up(comp.image, bad);
+            bad = r;
+            bad.bufferImageHeight = 6;
+            bad_up(comp.image, bad);
+            bad = r;
+            bad.bufferImageHeight = 4;
+            bad.imageExtent = {8, 8, 1};
+            bad_up(comp.image, bad);
+            bad = r;
+            bad.bufferOffset = 4;
+            bad_up(comp.image, bad);
+            bad = r;
+            bad.imageOffset = {4, 0, 0};
+            bad.imageExtent = {8, 4, 1};
+            bad_up(comp.image, bad);
+            bad = r;
+            bad.bufferOffset = 504;
+            bad.imageExtent = {8, 8, 1};
+            bad_up(comp.image, bad);
+            bad = r;
+            bad.bufferOffset = 8;
+            bad_up(comp2.image, bad);
+            bad = r;
+            bad.imageSubresource.layerCount = 2;
+            bad.imageOffset = {1, 0, 0};
+            bad_up(oned.image, bad);
+            VkBufferImageCopy pair[2] = {r, r};
+            vkCmdCopyBufferToImage(ctx.cb, buf, comp.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 2, pair);
+            VkImageCopy2 ic{};
+            ic.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+            ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            ic.extent = {4, 4, 1};
+            VkCopyImageInfo2 ci{};
+            ci.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+            ci.srcImage = comp.image;
+            ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ci.dstImage = comp.image;
+            ci.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ci.regionCount = 1;
+            VkImageCopy2 badc = ic;
+            badc.srcOffset = {2, 0, 0};
+            ci.pRegions = &badc;
+            vkCmdCopyImage2(ctx.cb, &ci);
+            badc = ic;
+            badc.extent = {6, 4, 1};
+            ci.pRegions = &badc;
+            vkCmdCopyImage2(ctx.cb, &ci);
+            badc = ic;
+            badc.extent = {8, 8, 1};
+            ci.dstImage = compsrgb.image;
+            ci.pRegions = &badc;
+            vkCmdCopyImage2(ctx.cb, &ci);
+            ci.srcImage = compsrgb.image;
+            ci.dstImage = comp.image;
+            vkCmdCopyImage2(ctx.cb, &ci);
+            ci.srcImage = comp.image;
+            ci.dstImage = comp2.image;
+            vkCmdCopyImage2(ctx.cb, &ci);
+            badc = ic;
+            badc.extent = {4, 4, 1};
+            badc.srcSubresource.layerCount = 2;
+            badc.dstSubresource.layerCount = 1;
+            ci.srcImage = oned.image;
+            ci.dstImage = comp.image;
+            ci.pRegions = &badc;
+            vkCmdCopyImage2(ctx.cb, &ci);
+            neg_ok = astc_submit_cb(ctx);
+        } else {
+            neg_ok = false;
+        }
+        if (neg_ok) {
+            for (int i = 0; i < 4; ++i) {
+                VkMemoryRequirements req{};
+                vkGetImageMemoryRequirements(ctx.device, ims[i]->image, &req);
+                std::vector<uint8_t> got = img_before[i];
+                img_before[i] = read_mem(ims[i]->memory, req.size);
+                if (img_before[i] != got) neg_ok = false;
+            }
+            const std::vector<uint8_t> bgot = read_mem(bmem, 512);
+            if (bgot != std::vector<uint8_t>(512, 0x7C)) neg_ok = false;
+        }
+        EXPECT(neg_ok, "BC partial copy negative matrix rejected loudly");
+        if (neg_ok)
+            std::printf("ok   BC partial copy negative matrix: alignment/"
+                        "extent/stride/offset/overlap/format/layer/3D rejected\n");
+        ok = ok && neg_ok;
+        destroy_buffer(ctx, buf, bmem);
+        destroy_image(ctx, &oned);
+        destroy_image(ctx, &compsrgb);
+        destroy_image(ctx, &comp2);
+        destroy_image(ctx, &comp);
+    }
+    if (ok && out_path && *out_path) {
+        std::ofstream out(out_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(dump.data()),
+                  static_cast<std::streamsize>(dump.size()));
+        ok = static_cast<bool>(out);
+    }
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
 // G6.6j: bounded 2D array texture Vulkan test (host RefBackend and RTL).
 // ---------------------------------------------------------------------------
 bool create_image_array(Ctx& ctx, Image* out, uint32_t w, uint32_t h,
@@ -6946,6 +7445,23 @@ int main() {
             return 1;
         }
         std::printf("test_textures array: PASS\n");
+        return 0;
+    }
+
+    // G6.6r.5 targeted row: bounded BC1..BC5 partial copies (host/SimBackend).
+    if (std::getenv("AURORA_VK_BCPARTIAL_ONLY") ||
+        std::getenv("AURORA_VK_BCPARTIAL_OUT")) {
+        const char* bc_out = std::getenv("AURORA_VK_BCPARTIAL_OUT");
+        const bool bc_ok = test_bcpartial(ctx, bc_out);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "BC partial test leaves no live ICD objects");
+        if (!bc_ok || g_failures) {
+            std::fprintf(stderr, "test_textures bcpartial: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures bcpartial: PASS\n");
         return 0;
     }
 

@@ -1477,9 +1477,10 @@ unchanged (16-byte blocks, block-row pitch and mip ladder). ASTC
 bounded block-aligned partial subregions (x/y block aligned, extent multiple of
 the footprint or ending at the mip edge, optional block-aligned
 `bufferRowLength`/`bufferImageHeight` padding, edge blocks copied padded, and
-block-aligned image-to-image subrects); BC copies remain full-mip only,
-non-aligned/misaligned/overlapping/out-of-range copies are rejected loudly, and
-compressed 3D volumes remain rejected. Unsupported hooks: no new host MMIO
+block-aligned image-to-image subrects); G6.6r.5 below extends the same
+block-aligned partial contract to BC1..BC5. Non-aligned/misaligned/overlapping/
+out-of-range copies are rejected loudly, and compressed 3D volumes remain
+rejected (including all BC 3D volumes). Unsupported hooks: no new host MMIO
 window, no new perf counter (existing TMU/cache counters count these fetches),
 and default smoke/G3/cache cycle contracts are unchanged.
 
@@ -1495,7 +1496,28 @@ depth-halving mips. Each mip packs `depth_i` z-slices at
 validated descriptor extent. Non-standard volume footprints 44..59, reserved
 IDs 60..63, HDR-profile volumes/HDR blocks, dual-plane volume blocks, BC
 volumes and arrayed/cube volume flags fault/reject descriptor code 1 loudly;
-no BC partial copies are added.
+G6.6r.5 below adds bounded BC1..BC5 partial copies for 2D/array images while
+BC compressed 3D volumes remain rejected.
+
+**G6.6r.5 bounded BC1..BC5 block-aligned partial copies.** No new TEX
+descriptor/flag/MMIO word or perf counter is added; the compressed-copy
+geometry/strides reuse the existing block-row pitch and mip ladder contracts.
+BC1/BC4 use 8-byte 4x4 blocks and BC2/BC3/BC5 use 16-byte 4x4 blocks
+(BC1/BC2/BC3 expose exact-format UNORM and sRGB variants; BC4/BC5 UNORM). The
+ICD `vkCmdCopyBufferToImage`/`vkCmdCopyImageToBuffer`/`vkCmdCopyImage` (+copy2)
+accept bounded block-aligned partial subregions for BC1..BC5 2D/array images:
+x/y offsets are multiples of the 4x4 block, extents are multiples of four
+texels or end exactly at the mip edge (padded edge blocks copy the whole
+compressed block), `bufferRowLength`/`bufferImageHeight` are 0 or block-
+aligned multiples of four and at least the extent with padded row/slice
+strides, `bufferOffset` aligns to the 8/16-byte block, and block-aligned
+image-to-image subrects require matching format/type/layerCount (BC
+UNORM<->sRGB and cross-BC-format copies reject loudly; no transcoding or
+conversion). Full-mip BC copies keep the existing zero-offset/unpadded
+behavior when requested; non-block-aligned/misaligned offsets, extents or
+strides, buffer-offset misalignment, out-of-range regions, overlaps and
+compressed array layer mismatches reject loudly with no partial mutation. BC
+3D compressed volumes and BC atomics remain unsupported/loud.
 
 **G6.6r.3 generic four-partition ASTC decode.** The shared exact decoder
 (`AstcDecode.scala`, `astc.py`, `astc_decode.h`) now accepts 1, 2, 3 or 4

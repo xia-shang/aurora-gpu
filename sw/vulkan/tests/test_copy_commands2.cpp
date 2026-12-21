@@ -309,6 +309,324 @@ void append_dump(std::vector<uint8_t>& dump, const void* data, size_t n) {
     dump.insert(dump.end(), p, p + n);
 }
 
+// G6.6r.5: BC1..BC5 partial-copy matrix helpers.  The compressed-copy
+// contract moves raw block bytes; no decode is performed by the copy path.
+uint32_t bc_block_bytes(VkFormat fmt) {
+    switch (fmt) {
+        case VK_FORMAT_BC2_UNORM_BLOCK:
+        case VK_FORMAT_BC2_SRGB_BLOCK:
+        case VK_FORMAT_BC3_UNORM_BLOCK:
+        case VK_FORMAT_BC3_SRGB_BLOCK:
+        case VK_FORMAT_BC5_UNORM_BLOCK:
+            return 16;
+        default:
+            return 8;
+    }
+}
+
+void fill_bc_block(uint8_t* dst, uint32_t bb, uint32_t fmt_index,
+                   uint32_t layer, uint32_t block, uint32_t seed) {
+    for (uint32_t i = 0; i < bb; ++i)
+        dst[i] = static_cast<uint8_t>(
+            (fmt_index * 43 + layer * 67 + block * 19 + seed * 31 + i * 7 +
+             5) & 0xFFu);
+}
+
+// Exercises bounded block-aligned partial buffer<->image and image<->image
+// copies for BC1..BC5 (including sRGB variants): padded bufferRowLength and
+// bufferImageHeight across a two-layer array, partial edge blocks (including
+// non-multiple-of-4 width and height ending at the mip edge), and a partial
+// block row/column image-to-image copy.  Appends the readback bytes to the
+// deterministic RefBackend/RTL dump.
+bool test_bc_partial_copies(Ctx& ctx, std::vector<uint8_t>& dump) {
+    struct Fmt {
+        VkFormat fmt;
+        const char* name;
+    };
+    const Fmt formats[] = {
+        {VK_FORMAT_BC1_RGBA_UNORM_BLOCK, "BC1_UNORM"},
+        {VK_FORMAT_BC1_RGBA_SRGB_BLOCK, "BC1_SRGB"},
+        {VK_FORMAT_BC2_UNORM_BLOCK, "BC2_UNORM"},
+        {VK_FORMAT_BC2_SRGB_BLOCK, "BC2_SRGB"},
+        {VK_FORMAT_BC3_UNORM_BLOCK, "BC3_UNORM"},
+        {VK_FORMAT_BC3_SRGB_BLOCK, "BC3_SRGB"},
+        {VK_FORMAT_BC4_UNORM_BLOCK, "BC4_UNORM"},
+        {VK_FORMAT_BC5_UNORM_BLOCK, "BC5_UNORM"},
+    };
+    const VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    bool ok = true;
+    uint32_t passed = 0;
+    for (uint32_t fi = 0; fi < sizeof(formats) / sizeof(formats[0]); ++fi) {
+        const VkFormat fmt = formats[fi].fmt;
+        const uint32_t bb = bc_block_bytes(fmt);
+        Image src{}, dst{}, edge{};
+        Buffer stage{}, readback{};
+        bool fok = create_image(ctx, VK_IMAGE_TYPE_2D, fmt, 8, 8, 1, 1, 2,
+                                VK_SAMPLE_COUNT_1_BIT, usage, &src) &&
+                   create_image(ctx, VK_IMAGE_TYPE_2D, fmt, 8, 8, 1, 1, 2,
+                                VK_SAMPLE_COUNT_1_BIT, usage, &dst) &&
+                   create_image(ctx, VK_IMAGE_TYPE_2D, fmt, 6, 5, 1, 1, 1,
+                                VK_SAMPLE_COUNT_1_BIT, usage, &edge) &&
+                   make_buffer(ctx, 256,
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               &stage) &&
+                   make_buffer(ctx, 256,
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               &readback);
+        if (!fok) {
+            ok = false;
+            destroy_buffer(ctx, &readback);
+            destroy_buffer(ctx, &stage);
+            destroy_image(ctx, &edge);
+            destroy_image(ctx, &dst);
+            destroy_image(ctx, &src);
+            continue;
+        }
+
+        // 8x8 two-layer compressed layout: layer-major dense 2x2 block ladders.
+        std::vector<uint8_t> src_dense(8 * bb);
+        for (uint32_t layer = 0; layer < 2; ++layer)
+            for (uint32_t by = 0; by < 2; ++by)
+                for (uint32_t bx = 0; bx < 2; ++bx)
+                    fill_bc_block(&src_dense[((layer * 2 + by) * 2 + bx) * bb],
+                                  bb, fi, layer, by * 2 + bx, 1);
+        std::memset(stage.mapped, 0, 256);
+        std::memcpy(stage.mapped, src_dense.data(), src_dense.size());
+        fok = begin_cb(ctx);
+        if (fok) {
+            VkBufferImageCopy init{};
+            init.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            init.imageExtent = {8, 8, 1};
+            vkCmdCopyBufferToImage(ctx.cb, stage.buffer, src.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &init);
+            fok = end_submit(ctx);
+        }
+
+        // Partial buffer->image upload (block column x=4, both block rows and
+        // both array layers) with padded bufferRowLength=8 and
+        // bufferImageHeight=12.  Padding bytes in the buffer stay untouched.
+        std::vector<uint8_t> src_expected = src_dense;
+        std::memset(stage.mapped, 0x11, 256);
+        for (uint32_t layer = 0; layer < 2; ++layer)
+            for (uint32_t by = 0; by < 2; ++by) {
+                const size_t buf_off = bb + layer * 6 * bb + by * 2 * bb;
+                fill_bc_block(static_cast<uint8_t*>(stage.mapped) + buf_off, bb, fi, layer,
+                              2 + by, 2);
+                fill_bc_block(&src_expected[((layer * 2 + by) * 2 + 1) * bb],
+                              bb, fi, layer, 2 + by, 2);
+            }
+        std::memset(readback.mapped, 0xCC, 256);
+        if (fok) fok = begin_cb(ctx);
+        if (fok) {
+            VkBufferImageCopy up{};
+            up.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            up.imageOffset = {4, 0, 0};
+            up.imageExtent = {4, 8, 1};
+            up.bufferOffset = bb;
+            up.bufferRowLength = 8;
+            up.bufferImageHeight = 12;
+            vkCmdCopyBufferToImage(ctx.cb, stage.buffer, src.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &up);
+            VkBufferImageCopy rb{};
+            rb.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            rb.imageExtent = {8, 8, 1};
+            vkCmdCopyImageToBuffer(ctx.cb, src.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, readback.buffer, 1,
+                                   &rb);
+            fok = end_submit(ctx);
+        }
+        const bool upload_ok =
+            fok && std::memcmp(readback.mapped, src_expected.data(),
+                               src_expected.size()) == 0;
+        EXPECT(upload_ok,
+               "BC partial upload with padded row/height + layers exact");
+        if (upload_ok) append_dump(dump, readback.mapped, src_expected.size());
+
+        // Partial image->buffer readback with padded row/height: read block
+        // column x=0 for both rows/layers; verify padding remains 0x22.
+        std::vector<uint8_t> padded_expect(256, 0x22);
+        for (uint32_t layer = 0; layer < 2; ++layer)
+            for (uint32_t by = 0; by < 2; ++by) {
+                const size_t buf_off = bb + layer * 6 * bb + by * 2 * bb;
+                const size_t img_off = ((layer * 2 + by) * 2 + 0) * bb;
+                std::memcpy(&padded_expect[buf_off], &src_expected[img_off],
+                            bb);
+            }
+        std::memset(stage.mapped, 0x22, 256);
+        bool pad_ok = fok && begin_cb(ctx);
+        if (pad_ok) {
+            VkBufferImageCopy down{};
+            down.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            down.imageOffset = {0, 0, 0};
+            down.imageExtent = {4, 8, 1};
+            down.bufferOffset = bb;
+            down.bufferRowLength = 8;
+            down.bufferImageHeight = 12;
+            vkCmdCopyImageToBuffer(ctx.cb, src.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, stage.buffer, 1,
+                                   &down);
+            pad_ok = end_submit(ctx);
+        }
+        pad_ok = pad_ok &&
+                 std::memcmp(stage.mapped, padded_expect.data(), 256) == 0;
+        EXPECT(pad_ok,
+               "BC partial padded readback leaves row/height padding intact");
+        if (pad_ok) append_dump(dump, stage.mapped, 256);
+
+        // Initialize dst, then block-aligned image->image partial copy of
+        // source block (x=4,y=0) to destination block (x=0,y=4) on both layers.
+        std::vector<uint8_t> dst_dense(8 * bb);
+        for (uint32_t layer = 0; layer < 2; ++layer)
+            for (uint32_t by = 0; by < 2; ++by)
+                for (uint32_t bx = 0; bx < 2; ++bx)
+                    fill_bc_block(&dst_dense[((layer * 2 + by) * 2 + bx) * bb],
+                                  bb, fi, layer, by * 2 + bx, 3);
+        std::memset(stage.mapped, 0, 256);
+        std::memcpy(stage.mapped, dst_dense.data(), dst_dense.size());
+        bool i2i_ok = fok && begin_cb(ctx);
+        if (i2i_ok) {
+            VkBufferImageCopy init{};
+            init.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            init.imageExtent = {8, 8, 1};
+            vkCmdCopyBufferToImage(ctx.cb, stage.buffer, dst.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &init);
+            if (fi == 7) {
+                VkImageCopy core{};
+                core.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+                core.srcOffset = {4, 0, 0};
+                core.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+                core.dstOffset = {0, 4, 0};
+                core.extent = {4, 4, 1};
+                vkCmdCopyImage(ctx.cb, src.image, VK_IMAGE_LAYOUT_GENERAL,
+                               dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &core);
+            } else {
+                VkImageCopy2 ic{};
+                ic.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+                ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+                ic.srcOffset = {4, 0, 0};
+                ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+                ic.dstOffset = {0, 4, 0};
+                ic.extent = {4, 4, 1};
+                VkCopyImageInfo2 ci{};
+                ci.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+                ci.srcImage = src.image;
+                ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                ci.dstImage = dst.image;
+                ci.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                ci.regionCount = 1;
+                ci.pRegions = &ic;
+                vkCmdCopyImage2(ctx.cb, &ci);
+            }
+            std::memset(readback.mapped, 0xCC, 256);
+            VkBufferImageCopy rb{};
+            rb.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            rb.imageExtent = {8, 8, 1};
+            vkCmdCopyImageToBuffer(ctx.cb, dst.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, readback.buffer, 1,
+                                   &rb);
+            i2i_ok = end_submit(ctx);
+        }
+        std::vector<uint8_t> dst_expected = dst_dense;
+        for (uint32_t layer = 0; layer < 2; ++layer) {
+            const size_t from = ((layer * 2 + 0) * 2 + 1) * bb;
+            const size_t to = ((layer * 2 + 1) * 2 + 0) * bb;
+            std::memcpy(&dst_expected[to], &src_expected[from], bb);
+        }
+        i2i_ok = i2i_ok &&
+                 std::memcmp(readback.mapped, dst_expected.data(),
+                             dst_expected.size()) == 0;
+        EXPECT(i2i_ok,
+               "BC block-aligned partial image-to-image copy leaves other "
+               "blocks/cells untouched");
+        if (i2i_ok) append_dump(dump, readback.mapped, dst_expected.size());
+
+        // Edge-block padding: 6x5 image (2x2 block grid, padded right/bottom
+        // blocks).  Copy a 2x4 width-edge subrect at x=4 and a 4x1
+        // height-edge subrect at y=4; whole padded blocks move, other blocks
+        // stay intact.
+        std::vector<uint8_t> edge_dense(4 * bb);
+        for (uint32_t by = 0; by < 2; ++by)
+            for (uint32_t bx = 0; bx < 2; ++bx)
+                fill_bc_block(&edge_dense[(by * 2 + bx) * bb], bb, fi, 0,
+                              by * 2 + bx, 4);
+        std::memset(stage.mapped, 0, 256);
+        std::memcpy(stage.mapped, edge_dense.data(), edge_dense.size());
+        fill_bc_block(static_cast<uint8_t*>(stage.mapped) + 4 * bb, bb, fi, 0, 0, 5);
+        bool edge_ok = fok && begin_cb(ctx);
+        if (edge_ok) {
+            VkBufferImageCopy init{};
+            init.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            init.imageExtent = {6, 5, 1};
+            vkCmdCopyBufferToImage(ctx.cb, stage.buffer, edge.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &init);
+            VkBufferImageCopy right{};
+            right.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            right.imageOffset = {4, 0, 0};
+            right.imageExtent = {2, 4, 1};
+            right.bufferOffset = 4 * bb;
+            vkCmdCopyBufferToImage(ctx.cb, stage.buffer, edge.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &right);
+            edge_ok = end_submit(ctx);
+        }
+        if (edge_ok) {
+            std::memset(stage.mapped, 0, 256);
+            fill_bc_block(static_cast<uint8_t*>(stage.mapped) + bb, bb, fi, 0, 0, 6);
+            edge_ok = begin_cb(ctx);
+            if (edge_ok) {
+                VkBufferImageCopy bottom{};
+                bottom.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                bottom.imageOffset = {0, 4, 0};
+                bottom.imageExtent = {4, 1, 1};
+                bottom.bufferOffset = bb;
+                vkCmdCopyBufferToImage(ctx.cb, stage.buffer, edge.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, 1, &bottom);
+                std::memset(readback.mapped, 0xCC, 256);
+                VkBufferImageCopy rb{};
+                rb.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                rb.imageExtent = {6, 5, 1};
+                vkCmdCopyImageToBuffer(ctx.cb, edge.image,
+                                       VK_IMAGE_LAYOUT_GENERAL,
+                                       readback.buffer, 1, &rb);
+                edge_ok = end_submit(ctx);
+            }
+        }
+        std::vector<uint8_t> edge_expected = edge_dense;
+        fill_bc_block(&edge_expected[(0 * 2 + 1) * bb], bb, fi, 0, 0, 5);
+        fill_bc_block(&edge_expected[(1 * 2 + 0) * bb], bb, fi, 0, 0, 6);
+        edge_ok = edge_ok &&
+                  std::memcmp(readback.mapped, edge_expected.data(),
+                              edge_expected.size()) == 0;
+        EXPECT(edge_ok,
+               "BC partial edge-block copies (2x4 at x=4, 4x1 at y=4) exact");
+        if (edge_ok) append_dump(dump, readback.mapped, edge_expected.size());
+
+        const bool all_ok = upload_ok && pad_ok && i2i_ok && edge_ok;
+        if (all_ok) {
+            ++passed;
+        } else {
+            ok = false;
+            std::fprintf(stderr, "FAIL: BC partial copy matrix %s\n",
+                         formats[fi].name);
+        }
+        destroy_buffer(ctx, &readback);
+        destroy_buffer(ctx, &stage);
+        destroy_image(ctx, &edge);
+        destroy_image(ctx, &dst);
+        destroy_image(ctx, &src);
+    }
+    EXPECT(passed == sizeof(formats) / sizeof(formats[0]),
+           "BC1/BC2/BC3 UNORM+SRGB and BC4/BC5 partial copies exact");
+    if (passed == sizeof(formats) / sizeof(formats[0])) {
+        ::printf("ok   BC partial copy matrix: BC1/BC2/BC3 UNORM+sRGB and "
+                 "BC4/BC5 uploads, padded readbacks, image-to-image and edge "
+                 "blocks exact\n");
+    }
+    return ok;
+}
+
 // ---------------- extension / entry points --------------------------------
 bool test_extension_advertised(Ctx& ctx) {
     uint32_t n = 0;
@@ -1192,6 +1510,7 @@ bool run_positive() {
     ok = test_resolve_image2(ctx, 4, dump) && ok;
     ok = test_resolve_image2(ctx, 8, dump) && ok;
     ok = test_copy_compute_interop(ctx, dump) && ok;
+    ok = test_bc_partial_copies(ctx, dump) && ok;
     const char* out = std::getenv("AURORA_VK_COPY2_OUT");
     if (out && *out) {
         std::ofstream f(out, std::ios::binary);
@@ -1353,7 +1672,8 @@ bool run_negative() {
 
     // ---- image copy / buffer-image negatives ----
     {
-        Image img{}, img2{}, fourx{}, bad_usage_img{}, compressed{}, d3d{};
+        Image img{}, img2{}, fourx{}, bad_usage_img{}, compressed{},
+            compressed16{}, compressed_srgb{}, bc_array{}, d3d{};
         Image srgb{};
         any_ok = make_img(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1,
                           2, 2, VK_SAMPLE_COUNT_1_BIT, xfer, &img, 0x44) &&
@@ -1375,9 +1695,44 @@ bool run_negative() {
                           xfer | VK_IMAGE_USAGE_SAMPLED_BIT, &compressed,
                           0x88) &&
                  any_ok;
+        any_ok = make_img(VK_IMAGE_TYPE_2D, VK_FORMAT_BC2_UNORM_BLOCK, 8,
+                          8, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                          xfer | VK_IMAGE_USAGE_SAMPLED_BIT, &compressed16,
+                          0x89) &&
+                 any_ok;
+        any_ok = make_img(VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_SRGB_BLOCK, 8,
+                          8, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                          xfer | VK_IMAGE_USAGE_SAMPLED_BIT,
+                          &compressed_srgb, 0x8A) &&
+                 any_ok;
+        any_ok = make_img(VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 8,
+                          8, 1, 1, 2, VK_SAMPLE_COUNT_1_BIT,
+                          xfer | VK_IMAGE_USAGE_SAMPLED_BIT, &bc_array,
+                          0x8B) &&
+                 any_ok;
         any_ok = make_img(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 4,
                           1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &d3d, 0x99) &&
                  any_ok;
+        // No compressed 3D BC volumes: BC1/BC5 3D creation must be rejected.
+        {
+            VkImageCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            vi.imageType = VK_IMAGE_TYPE_3D;
+            vi.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+            vi.extent = {8, 8, 2};
+            vi.mipLevels = 1;
+            vi.arrayLayers = 1;
+            vi.samples = VK_SAMPLE_COUNT_1_BIT;
+            vi.tiling = VK_IMAGE_TILING_LINEAR;
+            vi.usage = xfer | VK_IMAGE_USAGE_SAMPLED_BIT;
+            vi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            vi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage vol = VK_NULL_HANDLE;
+            const VkResult vr = vkCreateImage(ctx.device, &vi, nullptr, &vol);
+            EXPECT(vr != VK_SUCCESS, "3D BC1 compressed volume rejected");
+            if (vr == VK_SUCCESS)
+                vkDestroyImage(ctx.device, vol, nullptr);
+        }
         any_ok = make_img(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_SRGB, 8, 8, 1,
                           1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &srgb, 0x9A) &&
                  any_ok;
@@ -1398,6 +1753,18 @@ bool run_negative() {
         const std::vector<uint8_t> bad_before(bad_usage_img.mapped,
                                               bad_usage_img.mapped +
                                                   bad_usage_img.size);
+        const std::vector<uint8_t> comp_before(compressed.mapped,
+                                               compressed.mapped +
+                                                   compressed.size);
+        const std::vector<uint8_t> comp16_before(compressed16.mapped,
+                                                 compressed16.mapped +
+                                                     compressed16.size);
+        const std::vector<uint8_t> compsrgb_before(compressed_srgb.mapped,
+                                                   compressed_srgb.mapped +
+                                                       compressed_srgb.size);
+        const std::vector<uint8_t> bca_before(bc_array.mapped,
+                                              bc_array.mapped +
+                                                  bc_array.size);
         bool ok = begin_cb(ctx);
         // Buffer->image negatives: aspect, layers, mip, offsets, extents,
         // row/height pitch, alignment, overrun, overlap, compressed shape,
@@ -1476,27 +1843,86 @@ bool run_negative() {
             info2.pRegions = pair;
             vkCmdCopyBufferToImage2(ctx.cb, &info2);
         }
-        // compressed partial mip and padded row length
+        // G6.6r.5 BC1..BC5 partial-copy negatives: non-block-aligned
+        // offsets, extents not a block multiple and not ending at the mip
+        // edge, non-block-aligned/small padded row/height, misaligned buffer
+        // offsets for 8-byte (BC1/BC4) and 16-byte (BC2/BC3/BC5) blocks,
+        // out-of-range and overlapping regions must be dropped loudly.
         {
-            VkBufferImageCopy2 cr{};
-            cr.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
-            cr.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            cr.imageExtent = {4, 4, 1};
             VkCopyBufferToImageInfo2 ci{};
             ci.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2;
             ci.srcBuffer = buf.buffer;
             ci.dstImage = compressed.image;
             ci.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
             ci.regionCount = 1;
-            ci.pRegions = &cr;
-            vkCmdCopyBufferToImage2(ctx.cb, &ci);
-            cr = {};
-            cr.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
-            cr.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            auto bad_bc_b2i = [&](VkBufferImageCopy2 region,
+                                  VkCopyBufferToImageInfo2 info) {
+                info.regionCount = 1;
+                info.pRegions = &region;
+                vkCmdCopyBufferToImage2(ctx.cb, &info);
+            };
+            VkBufferImageCopy2 cr = bc;
+            cr.imageOffset = {2, 0, 0};  // x not multiple of 4
+            cr.imageExtent = {4, 4, 1};
+            bad_bc_b2i(cr, ci);
+            cr = bc;
+            cr.imageOffset = {0, 2, 0};  // y not multiple of 4
+            cr.imageExtent = {4, 4, 1};
+            bad_bc_b2i(cr, ci);
+            cr = bc;
+            cr.imageExtent = {6, 4, 1};  // non-multiple, not at 8-wide edge
+            bad_bc_b2i(cr, ci);
+            cr = bc;
+            cr.imageExtent = {4, 6, 1};  // non-multiple, not at 8-high edge
+            bad_bc_b2i(cr, ci);
+            cr = bc;
+            cr.imageExtent = {4, 4, 1};
+            cr.bufferRowLength = 6;  // not block-aligned
+            bad_bc_b2i(cr, ci);
+            cr = bc;
             cr.imageExtent = {8, 8, 1};
-            cr.bufferRowLength = 8;
-            ci.pRegions = &cr;
+            cr.bufferRowLength = 4;  // smaller than the extent width
+            bad_bc_b2i(cr, ci);
+            cr = bc;
+            cr.imageExtent = {4, 4, 1};
+            cr.bufferImageHeight = 6;  // not block-aligned
+            bad_bc_b2i(cr, ci);
+            cr = bc;
+            cr.imageExtent = {8, 8, 1};
+            cr.bufferImageHeight = 4;  // smaller than the extent height
+            bad_bc_b2i(cr, ci);
+            cr = bc;
+            cr.imageExtent = {4, 4, 1};
+            cr.bufferOffset = 4;  // BC1/BC4 need an 8-byte block offset
+            bad_bc_b2i(cr, ci);
+            cr = bc;
+            cr.imageExtent = {4, 4, 1};
+            cr.imageOffset = {4, 0, 0};
+            cr.imageExtent = {8, 4, 1};  // beyond the 8-wide mip edge
+            bad_bc_b2i(cr, ci);
+            cr = bc;
+            cr.imageExtent = {8, 8, 1};
+            cr.bufferOffset = 504;  // 32-byte footprint overruns 512 B
+            bad_bc_b2i(cr, ci);
+            cr = bc;
+            cr.imageExtent = {4, 4, 1};
+            VkBufferImageCopy2 pair[2] = {cr, cr};
+            ci.regionCount = 2;
+            ci.pRegions = pair;  // overlapping buffer/image region
             vkCmdCopyBufferToImage2(ctx.cb, &ci);
+            // BC2/BC3/BC5 require 16-byte buffer offsets.
+            ci.dstImage = compressed16.image;
+            cr = bc;
+            cr.imageExtent = {4, 4, 1};
+            cr.bufferOffset = 8;
+            bad_bc_b2i(cr, ci);
+            // BC array region still validates block alignment per layer.
+            ci.dstImage = bc_array.image;
+            cr = bc;
+            cr.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+            cr.imageExtent = {4, 4, 1};
+            cr.imageOffset = {1, 0, 0};
+            bad_bc_b2i(cr, ci);
         }
         // missing image transfer usage
         {
@@ -1657,13 +2083,46 @@ bool run_negative() {
                 b.pRegions = pair;
                 vkCmdCopyImage2(ctx.cb, &b);
             }
-            // compressed partial mip
+            // G6.6r.5 BC partial image-to-image negatives: misaligned
+            // offsets/extents and UNORM<->SRGB/BC1<->BC2 format mismatches.
             {
                 VkImageCopy2 r2 = ic;
+                r2.srcOffset = {2, 0, 0};
                 r2.extent = {4, 4, 1};
                 VkCopyImageInfo2 b = ii;
                 b.srcImage = compressed.image;
                 b.dstImage = compressed.image;
+                b.regionCount = 1;
+                b.pRegions = &r2;
+                vkCmdCopyImage2(ctx.cb, &b);
+                r2 = ic;
+                r2.extent = {6, 4, 1};  // non-multiple, not at edge
+                vkCmdCopyImage2(ctx.cb, &b);
+                r2 = ic;
+                r2.extent = {8, 8, 1};
+                b.dstImage = compressed_srgb.image;  // UNORM -> sRGB
+                vkCmdCopyImage2(ctx.cb, &b);
+                b.srcImage = compressed_srgb.image;
+                b.dstImage = compressed.image;  // sRGB -> UNORM
+                vkCmdCopyImage2(ctx.cb, &b);
+                b.srcImage = compressed.image;
+                b.dstImage = compressed16.image;  // BC1 -> BC2
+                vkCmdCopyImage2(ctx.cb, &b);
+                // Compressed copy layerCount mismatch (1 vs 2).
+                r2 = ic;
+                r2.extent = {4, 4, 1};
+                b.srcImage = bc_array.image;
+                b.dstImage = compressed.image;
+                r2.srcSubresource.layerCount = 2;
+                b.pRegions = &r2;
+                vkCmdCopyImage2(ctx.cb, &b);
+            }
+            // image-to-image layerCount mismatch on uncompressed arrays
+            {
+                VkImageCopy2 r2 = ic;
+                r2.extent = {8, 8, 1};
+                r2.srcSubresource.layerCount = 2;
+                VkCopyImageInfo2 b = ii;
                 b.regionCount = 1;
                 b.pRegions = &r2;
                 vkCmdCopyImage2(ctx.cb, &b);
@@ -1703,7 +2162,16 @@ bool run_negative() {
         const bool u_bad =
             std::memcmp(bad_usage_img.mapped, bad_before.data(),
                         bad_usage_img.size) == 0;
-        const bool untouched = u_img && u_img2 && u_bad;
+        const bool u_comp =
+            std::memcmp(compressed.mapped, comp_before.data(),
+                        compressed.size) == 0 &&
+            std::memcmp(compressed16.mapped, comp16_before.data(),
+                        compressed16.size) == 0 &&
+            std::memcmp(compressed_srgb.mapped, compsrgb_before.data(),
+                        compressed_srgb.size) == 0 &&
+            std::memcmp(bc_array.mapped, bca_before.data(),
+                        bc_array.size) == 0;
+        const bool untouched = u_img && u_img2 && u_bad && u_comp;
         if (!u_img) ::printf("info: img changed\n");
         if (!u_img2) {
             size_t at = 0;
@@ -1714,15 +2182,20 @@ bool run_negative() {
                      at < img2.size ? img2.mapped[at] : 0);
         }
         if (!u_bad) ::printf("info: bad_usage_img changed\n");
+        if (!u_comp) ::printf("info: BC partial-copy target changed\n");
         EXPECT(untouched, "image copy2 negative matrix left targets untouched");
         if (untouched)
             ::printf("ok   negative image/buffer copy2: aspect/layout/mip/"
-                     "layer/stride/offset/overlap/usage/format/pNext rejected\n");
+                     "layer/stride/offset/overlap/usage/format/BC-partial/"
+                     "pNext rejected\n");
         any_ok = any_ok && untouched;
         destroy_buffer(ctx, &bad_buf);
         destroy_buffer(ctx, &buf);
         destroy_image(ctx, &srgb);
         destroy_image(ctx, &d3d);
+        destroy_image(ctx, &bc_array);
+        destroy_image(ctx, &compressed_srgb);
+        destroy_image(ctx, &compressed16);
         destroy_image(ctx, &compressed);
         destroy_image(ctx, &bad_usage_img);
         destroy_image(ctx, &fourx);
