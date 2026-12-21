@@ -217,25 +217,31 @@ architecture reference, not a second roadmap.
 | G6.5j.4 full 4–8 px/cycle ROP throughput and per-fragment atomics | Follow-up (batch 12 `rop8` active) | Wide 8× MSAA/MRT pairing slice; remaining full throughput/non-integer atomics |
 | G6.8/G8 tracked dEQP-VK CTS subset on RTL | External-blocked | Operator supplies pinned `DEQP_VK_BIN` and validation setup |
 
-### 6.4 Batch 13+ Ready-queue promotion pipeline
+### 6.4 Batch 13+ coarse Ready-queue pipeline
 
-Batch 12 is active (table §6.2d); when it closes, promote the next bounded
-Ready wave from §6.3. Remaining candidate seeds:
+Batch 12 is active (table §6.2d). From batch 13 onward, ready tasks use **coarse
+bundling**: each task contains about **five concrete slices**, and every slice
+must state its own functional contract, owned files, positive/negative tests,
+acceptance evidence and unsupported-combination rejection before launch. No
+umbrella task without an enumerated five-slice list is promoted.
 
-| Candidate slice | Scenario | Acceptance focus |
+After batch 12 closes, the remaining plan targets **2–4 coarse batches**
+(3-batch baseline, one contingency):
+
+| Coarse batch | Target | Task shape / slices |
 |---|---|---|
-| Physical four-TMU/SM replication and wide 2-CU cache evidence beyond current requesters/slices | Textures/materials | Exact contention/coherence semantics, bounded opt-in profile, default contracts unchanged |
-| Geometry/tessellation measurement decision and remaining render-pass state breadth | Real-time 3D | Concrete bounded RTL/ICD slice after measurement, strict validation + pixels |
-| Scanout translation, hardware A/D update and 48-bit VA/four-level container | MMU/IO/OS | Fault/ordering matrix, model/RTL evidence, honest unsupported scope |
-| Kernel-module/DRM syscall transport and hardware NVM/root-of-trust boundaries | OS/firmware | Driver/firmware/RTL tests, fault/power-fail matrix, legacy paths unchanged |
-| Broader storage-image formats/atomics, compiler/shader conformance and generic BDA graphs | General compute | RefBackend/RTL differentials, negative/loud matrix, no accelerator scope |
-| SoC board/24h fault matrix, FPGA trial feasibility, full gem5 event queue; pinned CTS | Release/architecture | Reproducible clean-tree evidence, honest external/blocker status |
+| Batch 13 | Complete architecture and feature breadth | ~8 tasks × ~5 slices: A3.4 scale-out; full ROP/MSAA/atomic throughput; render-pass + texture/TMU scale-out; VA/IOMMU/ATS/scanout; memory/coherence/DRAM; compute/compiler/memory model; driver/firmware/NVM/front-end; SoC/verification/release |
+| Batch 14 | Remaining breadth, conformance and integration closure | ~8 tasks × ~5 slices: remaining format/state/robustness matrix, geometry/tessellation measurement decision, external CTS bring-up when pinned binary is available, timing/SoC breadth, merge/conformance fixes |
+| Batch 15 | Hardening, full regression, external blockers and release closure | ~5 tasks × ~5 slices: cross-subsystem validation, release bundle/reproducibility, SoC/FPGA feasibility closure, explicit deferred/external-blocked records, final default-contract and unified build evidence |
+| Batch 16 (contingency) | Only if full hardware geometry/tessellation, CTS conformance fixes or FPGA/board evidence expand beyond the baseline | Remaining slices after measured gaps |
 
-Ready tasks are created only after the previous batch combined verification; each carries
-scenario, owned files, acceptance and a free MMIO reservation. Batch agents
-run in parallel worktrees with the same no-merge/push, clean-branch and evidence
-rules. Batches 11+ repeat until every backlog item is implemented with evidence
-or explicitly external-blocked/archived.
+Each coarse task still has a free/owned MMIO reservation where relevant, the
+default contracts unchanged, the same clean-room/Apache-2.0 rules, and the same
+worktree/agent workflow. Ready tasks are created only after the previous batch
+combined verification; agents run in parallel worktrees and never merge/push
+master. The 2–4 batch target is a planning objective; external `DEQP_VK_BIN`
+availability, FPGA hardware and any full hardware geometry/tessellation
+requirement are the named contingency triggers.
 
 ## 7. Verification, build and delivery discipline
 
@@ -250,11 +256,13 @@ or explicitly external-blocked/archived.
 - **Build safety:** all heavy elaboration/Verilator builds use
   `JOBS=2 scripts/build_sim.sh` under the shared lock
   `/tmp/opencode/aurora-build.lock`; never run raw concurrent high-job builds.
-- **Branch/board workflow:** one branch/worktree per bounded slice; agents
-  commit with the required trailer, never merge/push master and leave branches
-  clean. The integrator merges sequentially, resolves MMIO/document conflicts,
-  runs one combined rebuild + targeted regression, updates `06-verification.md`
-  and this roadmap, pushes master and archives Done tasks.
+- **Branch/board workflow:** from batch 13 each branch/worktree is a coarse
+  task bundling about five concrete slices, each slice having an explicit
+  functional contract, owned files, tests and acceptance; agents commit with
+  the required trailer, never merge/push master and leave branches clean. The
+  integrator merges sequentially, resolves MMIO/document conflicts, runs one
+  combined rebuild + targeted regression, updates `06-verification.md` and this
+  roadmap, pushes master and archives Done tasks.
 - **MMIO ownership:** all host windows remain disjoint; active/reserved ranges
   are assigned before launch and checked by `tests/test_host_regs.py`.
 - **Clean-room/legal:** Apache-2.0-only files; no vendor names, code, tables,
