@@ -61,6 +61,16 @@ object DeviceIommu {
   val FAULT_NONE = MMU.FAULT_NONE
   /** PASID context is outside the table, invalid, or the table is not loaded. */
   val FAULT_PASID = 9
+  /** Unsupported IOMMU_CTL/PASID control mode or reserved configuration bits.
+    * Also used by hosts that select the opt-in shared mode in a build without
+    * `mcuSharedMmu`. */
+  val FAULT_UNSUPPORTED_MODE = 10
+  /** The 40-bit aperture IOVA sum overflowed the bounded 40-bit width in the
+    * opt-in shared path (unsupported wider aperture address). */
+  val FAULT_APERTURE_WIDTH = 11
+  /** IOMMU_STATUS capability bits (read-only). */
+  val STATUS_SHARED_BUILT_BIT = 19
+  val STATUS_SHARED_MODE_BIT = 20
 }
 
 /** One device translation request. `addr` is the exact (not line-aligned)
@@ -126,6 +136,27 @@ class DeviceIommu(c: AuroraConfig) extends Module {
       * been applied to the internal TLB/PWC. Used by the opt-in remote
       * device-TLB invalidation protocol. */
     val flushAck = Output(Bool())
+
+    /** G4.4.4b opt-in shared translation-service interface (only when
+      * `c.mcuSharedMmu`). When `sharedMode` is set, translated requests use
+      * the external [[SharedMmu]] service with engine=MCU, ASID=PASID,
+      * explicit 8-bit `sharedVmid`, MCU `sharedContext`, and the synthetic
+      * Sv39 root from the loaded PASID table. The legacy private [[MMU]]
+      * remains available when `sharedMode` is clear. */
+    val sharedReq =
+      if (c.mcuSharedMmu) Some(Decoupled(new SharedMmuReq)) else None
+    val sharedResp =
+      if (c.mcuSharedMmu) Some(Flipped(Decoupled(new SharedMmuResp))) else None
+    val sharedMode = if (c.mcuSharedMmu) Some(Input(Bool())) else None
+    val sharedVmid = if (c.mcuSharedMmu) Some(Input(UInt(8.W))) else None
+    val sharedContext = if (c.mcuSharedMmu) Some(Input(UInt(8.W))) else None
+    /** The 40-bit aperture IOVA sum overflowed (shared mode faults code 11). */
+    val apertureOverflow =
+      if (c.mcuSharedMmu) Some(Input(Bool())) else None
+    /** One-cycle pulse when a table load completes while shared mode is
+      * selected; the top-level shared hierarchy must apply flush-all. */
+    val sharedTableFlush =
+      if (c.mcuSharedMmu) Some(Output(Bool())) else None
   })
 
   // ---------------------------------------------------------- PASID table
@@ -186,12 +217,18 @@ class DeviceIommu(c: AuroraConfig) extends Module {
   val reqPasid = io.req.bits.pasid
   val ctxValid = loaded && (reqPasid < io.tableSize) && tabValid(reqPasid)
   val isBypass = !io.enable
-  val isImmFault = io.enable && !ctxValid
+  val useShared = if (c.mcuSharedMmu) io.sharedMode.get else false.B
+  val overflowFault =
+    if (c.mcuSharedMmu) useShared && io.apertureOverflow.get else false.B
+  val isImmFault = io.enable && (!ctxValid || overflowFault)
   val imm = isBypass || isImmFault
+  val immFaultCode =
+    Mux(useShared && overflowFault && ctxValid,
+      FAULT_APERTURE_WIDTH.U, FAULT_PASID.U)
 
   // Immediate results (bypass or missing PASID context) still need a one-cycle
   // register so the response handshake stays a normal Decoupled transfer and
-  // cannot collide with an in-flight MMU walk.
+  // cannot collide with an in-flight MMU/shared walk.
   val immPendReg = RegInit(false.B)
   val immRespReg = RegInit(0.U.asTypeOf(new DevIommuResp))
   val immReqReg = RegInit(0.U.asTypeOf(new DevIommuReq))
@@ -199,8 +236,11 @@ class DeviceIommu(c: AuroraConfig) extends Module {
 
   // A synthetic Sv39 satp: MODE=8, ASID=PASID ([59:44], upper bits zero),
   // root PPN in [27:0] and [43:28] zero. This is the only coupling between a
-  // PASID and the MMU: the rest of the translation is the CU MMU.
-  mmu.io.satp := Cat(8.U(4.W), 0.U(13.W), reqPasid, 0.U(16.W), tabRoot(reqPasid))
+  // PASID and the MMU/shared service: the rest of the translation is the
+  // shared MMU contract.
+  val syntheticSatp =
+    Cat(8.U(4.W), 0.U(13.W), reqPasid, 0.U(16.W), tabRoot(reqPasid))
+  mmu.io.satp := syntheticSatp
   mmu.io.enable := io.enable
   mmu.io.flush := io.flush || tableLoadDone
   mmu.io.flushAsid := io.flushPasid && !io.flush
@@ -208,13 +248,62 @@ class DeviceIommu(c: AuroraConfig) extends Module {
   mmu.io.sum := true.B
   mmu.io.mxr := true.B
 
-  mmu.io.req.valid := io.req.valid && !imm && !immPendReg
+  val backendReqValid = WireDefault(false.B)
+  val backendReqReady = WireDefault(false.B)
+  val backendRespValid = WireDefault(false.B)
+  val backendRespPaddr = WireDefault(0.U(PA_BITS.W))
+  val backendRespFault = WireDefault(false.B)
+  val backendRespCode = WireDefault(0.U(8.W))
+  val backendReqFire = WireDefault(false.B)
+  val backendRespFire = WireDefault(false.B)
+
+  val legacyReqValid = io.req.valid && !imm && !immPendReg && !useShared
+  mmu.io.req.valid := legacyReqValid
   mmu.io.req.bits.vaddr := Cat(0.U(24.W), io.req.bits.addr)
   mmu.io.req.bits.write := io.req.bits.write
   mmu.io.req.bits.exec := false.B
   mmu.io.req.bits.user := false.B
 
-  io.req.ready := !immPendReg && Mux(imm, !immPendReg, mmu.io.req.ready)
+  if (c.mcuSharedMmu) {
+    val sreq = io.sharedReq.get
+    val sresp = io.sharedResp.get
+    sreq.valid := io.req.valid && !imm && !immPendReg && useShared
+    sreq.bits.vaddr := Cat(0.U(24.W), io.req.bits.addr)
+    sreq.bits.write := io.req.bits.write
+    sreq.bits.exec := false.B
+    sreq.bits.user := false.B
+    sreq.bits.satp := syntheticSatp
+    sreq.bits.enable := true.B
+    sreq.bits.sum := true.B
+    sreq.bits.mxr := true.B
+    sreq.bits.vmid := io.sharedVmid.get
+    sreq.bits.context := io.sharedContext.get
+    sreq.bits.engine := SharedMmuEngine.MCU.U(2.W)
+    sresp.ready := io.resp.ready && !immPendReg && useShared
+    io.sharedTableFlush.get := tableLoadDone && useShared
+    backendReqValid := Mux(useShared, sreq.valid, legacyReqValid)
+    backendReqReady := Mux(useShared, sreq.ready, mmu.io.req.ready)
+    backendRespValid := Mux(useShared, sresp.valid, mmu.io.resp.valid)
+    backendRespPaddr :=
+      Mux(useShared, sresp.bits.paddr, mmu.io.resp.bits.paddr)
+    backendRespFault :=
+      Mux(useShared, sresp.bits.fault, mmu.io.resp.bits.fault)
+    backendRespCode :=
+      Mux(useShared, sresp.bits.faultCode, mmu.io.resp.bits.faultCode)
+    backendReqFire := Mux(useShared, sreq.fire, mmu.io.req.fire)
+    backendRespFire := Mux(useShared, sresp.fire, mmu.io.resp.fire)
+  } else {
+    backendReqValid := legacyReqValid
+    backendReqReady := mmu.io.req.ready
+    backendRespValid := mmu.io.resp.valid
+    backendRespPaddr := mmu.io.resp.bits.paddr
+    backendRespFault := mmu.io.resp.bits.fault
+    backendRespCode := mmu.io.resp.bits.faultCode
+    backendReqFire := mmu.io.req.fire
+    backendRespFire := mmu.io.resp.fire
+  }
+
+  io.req.ready := !immPendReg && Mux(imm, !immPendReg, backendReqReady)
 
   when(io.req.fire) {
     when(imm) {
@@ -222,19 +311,19 @@ class DeviceIommu(c: AuroraConfig) extends Module {
       immReqReg := io.req.bits
       immRespReg.paddr := Mux(isBypass, io.req.bits.addr, 0.U)
       immRespReg.fault := isImmFault
-      immRespReg.faultCode := Mux(isImmFault, FAULT_PASID.U, MMU.FAULT_NONE.U)
+      immRespReg.faultCode := Mux(isImmFault, immFaultCode, MMU.FAULT_NONE.U)
     }
   }
-  when(mmu.io.req.fire) { mmuReqReg := io.req.bits }
+  when(backendReqFire) { mmuReqReg := io.req.bits }
 
-  io.resp.valid := immPendReg || mmu.io.resp.valid
+  io.resp.valid := immPendReg || backendRespValid
   io.resp.bits.paddr :=
-    Mux(immPendReg, immRespReg.paddr, mmu.io.resp.bits.paddr)
+    Mux(immPendReg, immRespReg.paddr, backendRespPaddr)
   io.resp.bits.fault :=
-    Mux(immPendReg, immRespReg.fault, mmu.io.resp.bits.fault)
+    Mux(immPendReg, immRespReg.fault, backendRespFault)
   io.resp.bits.faultCode :=
-    Mux(immPendReg, immRespReg.faultCode, mmu.io.resp.bits.faultCode)
-  mmu.io.resp.ready := io.resp.ready && !immPendReg
+    Mux(immPendReg, immRespReg.faultCode, backendRespCode)
+  mmu.io.resp.ready := io.resp.ready && !immPendReg && !useShared
   when(immPendReg && io.resp.fire) { immPendReg := false.B }
 
   // ---------------------------------------------------------- fault record
@@ -245,9 +334,9 @@ class DeviceIommu(c: AuroraConfig) extends Module {
   val faultWrite = RegInit(false.B)
 
   when(io.faultClear) { faultValid := false.B }
-  when(mmu.io.resp.fire && mmu.io.resp.bits.fault) {
+  when(backendRespFire && backendRespFault) {
     faultValid := true.B
-    faultCode := mmu.io.resp.bits.faultCode
+    faultCode := backendRespCode
     faultAddr := mmuReqReg.addr
     faultPasid := mmuReqReg.pasid
     faultWrite := mmuReqReg.write

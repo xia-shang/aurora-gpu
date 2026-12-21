@@ -38,6 +38,7 @@ object Generator extends App {
     s"l2CompBacking=${simConfig.l2CompBacking} " +
     s"l2Sideband=${simConfig.l2PolicySideband} " +
     s"useMMA=${simConfig.useMMA} sharedL1t=${simConfig.sharedL1t} " +
+    s"sharedMmu=${simConfig.sharedMmu} mcuSharedMmu=${simConfig.mcuSharedMmu} " +
     s"sharedL0t=${simConfig.sharedL0t} sharedL0i=${simConfig.sharedL0i} " +
     s"tmuSlices=${simConfig.tmuSlices}")
   ChiselStage.emitSystemVerilogFile(

@@ -1977,6 +1977,17 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G4.4.4b opt-in MCU aperture/device-IOMMU shared-MMU unification: full-RTL
+  # MCU aperture differential plus cross-engine shared-TLB CP/MCU run and
+  # host shared-flush invalidation. Opt-in AURORA_MCU_SHARED_MMU=1 build.
+  add_test(NAME mcu_shared_mmu_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/mcu/run_mcuio.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_mcuio/aurora_sim"
+            --skip-if-missing)
+  set_tests_properties(mcu_shared_mmu_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A1b additive packet-stream ring system test (physical and translated packet
   # rings on real vecadd, capability/counters, fault evidence and recovery).
   add_test(NAME packet_ring_rtl

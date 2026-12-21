@@ -789,34 +789,61 @@ The MMIO registers are at `0x40a4..0x40d4` in the MCU window:
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
-| `0x40a4` | `IOMMU_CTL` | RW | bit0: global enable (0 = bypass, `PA = IOVA`) |
-| `0x40a8` | `IOMMU_PASID` | RW | bits[2:0]: PASID used by the aperture |
+| `0x40a4` | `IOMMU_CTL` | RW | bit0: global enable (0 = bypass, `PA = IOVA`); bit1: shared-MMU mode when built (`AURORA_MCU_SHARED_MMU=1`); other bits reserved and fault code 10 |
+| `0x40a8` | `IOMMU_PASID` | RW | bits[2:0]: PASID used by the aperture (also shared ASID); bits[10:3]: explicit 8-bit VMID for shared mode; bits[31:11] reserved/fault 10 |
 | `0x40ac`/`0x40b0` | `IOMMU_TABLE_BASE_LO/HI` | RW | PASID-table physical base (64-byte aligned) |
 | `0x40b4` | `IOMMU_TABLE_SIZE` | RW | number of valid table entries (0..8) |
-| `0x40b8` | `IOMMU_TABLE_LOAD` | W1P | load the table's 64-byte line; pulses a flush-all |
-| `0x40bc` | `IOMMU_FLUSH` | W1P | flush every PASID's IOTLB/page-walk entries |
-| `0x40c0` | `IOMMU_FLUSH_PASID` | W1P | flush the current `IOMMU_PASID`'s non-global entries |
-| `0x40c4` | `IOMMU_STATUS` | RO | bit0 enable, bit1 table loaded, bit2 fault valid, bit3 fault was a write, `[7:4]` table size, `[15:8]` fault code, `[18:16]` fault PASID |
+| `0x40b8` | `IOMMU_TABLE_LOAD` | W1P | load the table's 64-byte line; pulses a flush-all (shared flush-all in shared mode) |
+| `0x40bc` | `IOMMU_FLUSH` | W1P | flush every PASID's IOTLB/page-walk entries (shared flush-all in shared mode) |
+| `0x40c0` | `IOMMU_FLUSH_PASID` | W1P | flush the current `IOMMU_PASID`'s non-global entries (shared flush-by-ASID in shared mode) |
+| `0x40c4` | `IOMMU_STATUS` | RO | bit0 enable, bit1 table loaded, bit2 fault valid, bit3 fault was a write, `[7:4]` table size, `[15:8]` fault code, `[18:16]` fault PASID, bit19 shared-mode build capability, bit20 shared mode selected |
 | `0x40c8`/`0x40cc` | `IOMMU_FAULT_ADDR_LO/HI` | RO | exact faulting IOVA (40 bits) |
-| `0x40d0` | `IOMMU_FAULT_CLEAR` | W1P | clear the sticky fault `VALID` |
+| `0x40d0` | `IOMMU_FAULT_CLEAR` | W1P | clear the sticky fault `VALID` (including code 10 control faults) |
 | `0x40d4` | `IOMMU_TEST_RESULT` | RW | firmware self-test bitmap (`0xff` = all stages pass) |
 
 The aperture is single-outstanding, so one PASID is in flight at a time; the
 firmware changes `IOMMU_PASID` only while quiescent. A fault is contained: the
 faulting aperture read returns `0xffff_ffff`, a faulting write is dropped, and
 the fault record keeps the code, exact IOVA, PASID and access type. The CP and
-its ring/descriptor fetches are **not** translated in this increment; they
-still use physical addresses. The top-level bounded two-stage slice
-(`TS_MMU_*`, `0x1d80..0x1def`) covers only the per-engine graphics memory
-translator (`GfxMemTranslator`), not this MCU aperture. The opt-in
-`G4.4` invalidation protocol (`AURORA_TLB_INV=1`, `DTLB_*` at
+its ring/descriptor fetches are **not** translated by this block; they have
+their own per-context CP-VM / shared hierarchy path. The top-level bounded
+two-stage slice (`TS_MMU_*`, `0x1d80..0x1def`) covers only the per-engine
+graphics memory translator (`GfxMemTranslator`), not this MCU aperture. The
+opt-in `G4.4` invalidation protocol (`AURORA_TLB_INV=1`, `DTLB_*` at
 `0x2100..0x215f`) also reaches this device IOMMU: `DeviceIommu` exposes a
 one-cycle `flushAck` after a flush/flushPasid/table-load flush is applied, and
 `GpuMcuIO` adds external `iommuInvAll`/`iommuInvPasid`/`iommuInvPasidVal`
 inputs plus `iommuInvAck`; protocol completion waits for that device-MMU ack.
-The firmware MMIO programming model above is unchanged. Unifying the aperture
-with the shared hierarchy, full nested two-stage and a PCIe-class page-request
-transport remain open (`docs/mmu-integration.md` §10).
+
+**G4.4.4b opt-in shared-MMU unification.** The opt-in
+`AURORA_MCU_SHARED_MMU=1` profile (`AuroraConfig.mcuSharedMmu`, requiring
+`sharedMmu=true`; no new MMIO window) lets firmware write `IOMMU_CTL` bit1 to
+route aperture translation through the shared GPU MMU/TLB/PWC service while
+keeping the legacy private `DeviceIommu` path as the reset/default selection.
+Requests carry ASID=PASID, the VMID from `IOMMU_PASID[10:3]`, MCU
+`CONTEXT_ID[7:0]`, engine=3, and preserve the device permission policy
+(`user=0`, `SUM=1`, `MXR=1`); the shared service checks R/W/X and A/D and
+matches only entries with the same ASID+VMID (or global leaves), so MCU and
+CP/CU/graphics entries share on identical tags. Table load, `IOMMU_FLUSH`,
+`IOMMU_FLUSH_PASID` and entering shared mode pulse the shared flush-all or
+flush-by-ASID controller, and host/CP/CU/graphics shared shootdowns invalidate
+MCU entries in the same hierarchy. Shared faults are recorded in
+`SH_MMU_LAST_FAULT_*` with engine=3/context/ASID/VMID/access/address/code and
+counted in `SH_MMU_FAULT_MCU` (`0x18e8`); the MCU retains its exact-IOVA
+sticky record and returns `0xffff_ffff` on faulting reads.
+
+Unsupported combinations reject loudly: reserved `IOMMU_CTL`/`IOMMU_PASID`
+bits or selecting shared mode in a build without `mcuSharedMmu` latch fault
+code 10 and leave state unchanged; a shared-mode 40-bit aperture IOVA sum
+carrying out of bit 39 latches code 11 instead of wrapping; a bit-39-set IOVA
+faults non-canonical code 1; missing/invalid/not-loaded PASID context faults
+code 9. The 40-bit aperture/39-bit Sv39 container is still the limit (no
+48-bit VA); there is no ATS/PRI, scanout translation or nested two-stage on
+the MCU. The firmware image and boot self-test are unchanged: they exercise
+the legacy private path; the opt-in full-RTL differential
+`tests/mcu/run_mcuio.py` and independent model
+`tests/test_mcu_shared_mmu_model.py` cover the unified path without a firmware
+change. Exact commands/results are in `docs/06-verification.md`.
 
 ## 4. Firmware ABI (mailbox)
 
@@ -2310,6 +2337,8 @@ without touching another context.
 | `tests/test_dma_async.py` | A5d independent Python model tests for DMA descriptor validation, execution semantics and completion records |
 | `tests/iommu/` | standalone device-IOMMU Verilator TB + differential runner |
 | `tests/test_iommu_model.py` | independent Python model of the PASID table and translation |
+| `tests/mcu/` | G4.4.4b clean-room RV32I firmware emitter, full-RTL MCU aperture shared-MMU differential (`run_mcuio.py`) and README |
+| `tests/test_mcu_shared_mmu_model.py` | independent Python model/unit tests for MCU shared tags, permission/fault/width rejection, flush/root-change and seeded random differential |
 | `thirdparty/aurora-gem5/` | functional MCU model + `mcu-mailbox` smoke test |
 
 ## 9. Build and verification status

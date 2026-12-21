@@ -67,6 +67,20 @@ physical. The contract, host window `0x1d80..0x1def` and honest limits (no
 nested PTE result permission intersection, no ATS/PRI, no two-stage on
 CP/CU/MCU) are in §9.
 
+**G4.4.4b (bounded MCU aperture shared-MMU unification)** adds an opt-in
+build/profile (`AuroraConfig.mcuSharedMmu` / `AURORA_MCU_SHARED_MMU=1`,
+requiring `sharedMmu=true`) that lets the MCU aperture's per-PASID device
+IOMMU use the same shared GPU MMU/TLB/PWC service as CP/CU/graphics (§12).
+Runtime `IOMMU_CTL` bit1 selects the shared path; the legacy private
+`DeviceIommu` path, disabled bypass reset state, firmware image and all
+default contracts are unchanged. Requests carry ASID=PASID, an explicit 8-bit
+VMID (packed in `IOMMU_PASID[10:3]`), MCU context and engine=3; local table
+reloads/IOMMU flushes coordinate with the shared shootdown controller, while
+faults are attributed in the shared `SH_MMU_*` window (`0x18e8` adds
+`SH_MMU_FAULT_MCU`). Unsupported modes/reserved control bits (code 10),
+40-bit aperture overflow (code 11) and non-canonical 40-bit IOVAs (code 1)
+fault loudly; there is no ATS/PRI, scanout translation or 48-bit VA.
+
 Every
 `ComputeUnit` instantiates one `MMU` in its own clock domain when
 `AuroraConfig.useMmu=true`; the LSU translates global `LDG`/`STG`/`LD`/`ST`
@@ -1083,18 +1097,21 @@ Implemented and verified:
 
 Not claimed (remaining G4.5 / G4):
 
-- **The device IOMMU remains MCU-only.** A1a translates CP ring/descriptor/
+- **Default builds remain MCU-private.** In the default profile the device
+  IOMMU is a private MMU/TLB/PWC instance. The opt-in G4.4.4b profile (§12)
+  lets firmware select the shared hierarchy (`IOMMU_CTL` bit1) with
+  ASID/VMID tags and coordinated flushes; a future DMA/copy engine and
+  scanout remain outside this increment. A1a translates CP ring/descriptor/
   `TIMESTAMP` traffic through the CP-side `CpVMU` unit and the per-context
   `satp`/VMID record (§3.7), and A4a/A1e translates the DrawEngine/ROP
-  rasterizer/ROP/assembler traffic through `GfxMemTranslator` (§3.8), not
-  through this PASID-table block. A future DMA/copy engine, scanout and a
-  unified shared system MMU would unify these paths.
+  rasterizer/ROP/assembler traffic through `GfxMemTranslator` (§3.8).
 - **No two-stage translation**, no stage-2 IPA→PA, no nested page tables, no
   ATS/PRI, no device-TLB invalidation protocol and no PASID capability
   discovery; no 48-bit IOVA/PA.
-- **No shared system MMU/TLB hierarchy** across engines; the MCU's IOTLB, the
-  per-CU TLBs and the A1a CP-VM TLB are private and would need a shared,
-  coherent hierarchy for cross-engine shootdown.
+- **No shared system MMU/TLB hierarchy in the default build** across engines;
+  the opt-in `AURORA_MCU_SHARED_MMU=1` profile (§12) unifies the MCU aperture
+  with the existing shared service for CP/CU/graphics and the MCU, but the
+  default profile still keeps private MCU/per-CU/CP-VM TLBs.
 - The PASID table is a single 64-byte line loaded on demand, not a
   RISC-V-IOMMU device-directory/PASID-table walk per request and not
   extensible past eight contexts.
@@ -1200,7 +1217,7 @@ work that cannot tolerate that, matching the per-CU MMU contract. A request
 that arrives during the drain waits and then walks/fills against the new
 mapping; the directed concurrent-drain test verifies this with a root change.
 
-### 8.3 Host window (`0x1880..0x18e7`)
+### 8.3 Host window (`0x1880..0x18eb`)
 
 Free tail after the A2c block, before the assembler window; checked disjoint by
 `tests/test_host_regs.py` and mirrored in `sim/main.cpp`. In a
@@ -1235,6 +1252,12 @@ aliases only for the existing per-CU/CP-VM shootdowns.
 | `0x18dc` | `SH_MMU_FLUSH_ASID` | W | flush-by-ASID/PASID `wdata[8:0]` |
 | `0x18e0` | `SH_MMU_FLUSH_VMID` | W | flush-by-VMID `wdata[7:0]` |
 | `0x18e4` | `SH_MMU_VMID` | RW | VMID for the legacy host-path CU MMU config |
+| `0x18e8` | `SH_MMU_FAULT_MCU` | RO | faults attributed to MCU aperture engine (`engine=3`) |
+
+The window ends at `0x18ec`; `0x18e8` is the G4.4.4b MCU fault-attribution
+counter. `SharedMmuEngine` assigns 0=CP, 1=CU, 2=Graphics and 3=MCU; the
+MCU engine class is exercised by the opt-in MCU shared-MMU profile (§12) and
+the standalone shared-MMU directed bench.
 
 Per-requester port counters (`requests/hits/misses/walks/pwcHits/walkLines/
 faults`) feed `CP_VM_*` for port 0 in shared mode, so the A1a window keeps
@@ -1889,3 +1912,113 @@ sequence and has its own clean counter. The default single-CU profile is the
 primary verified configuration; the CU-group handshake broadcasts to all CUs
 in multi-CU builds but only the default 1-CU build is run in the full-RTL
 differential here.
+
+## 12. Bounded MCU aperture/device-IOMMU shared-MMU unification (G4.4.4b)
+
+Status: **opt-in profile, RTL + model verified** (`AuroraConfig.mcuSharedMmu`,
+`AURORA_MCU_SHARED_MMU=1`, separate profile directories `build/rtl-mcuio`,
+`build/rtl-blocks-mcuio`, `build/obj_dir_mcuio/aurora_sim`). It requires
+`sharedMmu=true` at elaboration and adds no new top-level MMIO window, no
+memory master and no changed port on the default blocks.
+
+### 12.1 Contract and runtime selection
+
+- The legacy private `DeviceIommu` path remains the reset/default behaviour
+  even in the opt-in build: firmware must write `IOMMU_CTL` bit1=1 (shared
+  mode, together with bit0=1 enable) to route MCU aperture translations
+  through the top-level `SharedMmu` service. `IOMMU_CTL` bit0=0 stays the
+  byte-for-byte bypass path (`PA = IOVA[39:0]`) and bypasses the overflow
+  check; default firmware and the G4.5 self-test keep using the private path
+  unchanged.
+- `IOMMU_PASID` packs `PASID[2:0]` (also the shared ASID) and an explicit
+  8-bit `VMID` in bits `[10:3]`; bits `[31:11]` are reserved. The MCU
+  context tag comes from `CONTEXT_ID[7:0]`, and requests carry
+  `engine = 3 (MCU)`. The synthetic Sv39 `satp` remains
+  `MODE=8, ASID=PASID, PPN=PASID-table root`.
+- `IOMMU_STATUS` keeps its low layout and adds capability bits:
+  bit19 = `mcuSharedMmu` built, bit20 = shared mode selected. A rejected
+  control write leaves the previous enable/shared mode unchanged and latches
+  sticky fault code 10 (`FAULT_UNSUPPORTED_MODE`); `IOMMU_FAULT_CLEAR`
+  clears it with the ordinary fault record.
+- Device permission policy is preserved from the G4.5 block: supervisor data
+  access (`user=0`, `exec=0`) with `SUM=1`/`MXR=1` in both the private MMU and
+  shared service. U pages and execute-only pages are readable by the device,
+  while R/W/X permission mismatches and missing A/D remain faults 3 and 7.
+- The shared TLB/PWC is keyed by `(ASID, VMID, VA)` (global leaves match all
+  tags), so MCU fills are reusable by CP/CU/graphics and vice versa when the
+  tags and root match; changing `PASID` or `VMID` cannot alias cached entries.
+  `AuroraConfig.mcuSharedMmu` requires `sharedMmu=true`, and the normal
+  `AURORA_SHARED_MMU` profile rejects the combination in `build_sim.sh` as a
+  separate open profile.
+
+### 12.2 Invalidation, flush coordination and root changes
+
+- In shared mode, `IOMMU_TABLE_LOAD` completion pulses a shared flush-all
+  (root table changes cannot leave stale translations in any engine);
+  `IOMMU_FLUSH` maps to shared flush-all; `IOMMU_FLUSH_PASID` maps to shared
+  flush-by-ASID with the current 3-bit PASID zero-extended to the 9-bit ASID.
+  Entering shared mode (0->1) also pulses flush-all so entries from a
+  previously loaded legacy table cannot be reused.
+- Existing shared shootdowns (`SH_MMU_FLUSH_ALL/ASID/VMID`, `CP_VM_FLUSH*`,
+  legacy `MMU_FLUSH*`, CP same-ASID root changes, opt-in DTLB/coh paths as
+  wired by their profiles) drain and invalidate the same central TLB/PWC, so
+  MCU shared entries are dropped by CP/CU/graphics-initiated shootdowns and
+  MCU-initiated flushes reach them too. PWC entries matching the ASID/VMID
+  are conservatively dropped; the shared drain pauses new requests until the
+  invalidation applies, including the request immediately following
+  `IOMMU_FLUSH_PASID`.
+- External device-IOMMU invalidation inputs (`iommuInvAll/Pasid/Ack`) keep
+  their existing legacy/DTLB/coh semantics; the shared profile forwards only
+  firmware-local flush/table-reload events into the shared controller to
+  avoid double-counting shootdowns already supplied by the top-level shared
+  flush wiring.
+
+### 12.3 Fault attribution and unsupported combinations
+
+- The shared window records `SH_MMU_LAST_FAULT_INFO` (code, valid, write,
+  exec), `SH_MMU_LAST_FAULT_TAGS` (ASID, VMID, context, engine=3),
+  `SH_MMU_LAST_FAULT_ADDR_LO/HI` (exact IOVA) and the new
+  `SH_MMU_FAULT_MCU` (`0x18e8`) counter; `DeviceIommu`'s sticky record keeps
+  the exact 40-bit IOVA, PASID, access and code for the MCU formula.
+- Loud rejection matrix:
+  - reserved `IOMMU_CTL` bits `[31:2]`, or selecting shared mode when the
+    build lacks `mcuSharedMmu`: sticky fault code 10, no state change;
+  - reserved `IOMMU_PASID` bits `[31:11]`: code 10, no state change;
+  - missing/unloaded/invalid PASID context: code 9 (shared or legacy);
+  - a 40-bit aperture IOVA sum with carry out of bit 39 (`MEM_BASE + offset`
+    > 40 bits) in shared mode: code 11 (`FAULT_APERTURE_WIDTH`), no wrap or
+    alias;
+  - a 40-bit IOVA with bit 39 set: non-canonical IOVA code 1 from the shared
+    walker, exact 40-bit address preserved;
+  - graphics two-stage/nested requests in the shared hierarchy remain
+    rejected loudly by `GfxMemTranslator` (codes 10/12), and MCU has no
+    nested two-stage mode.
+- Deliberate limits: 3-bit PASID (8 contexts), 8-bit VMID, 39-bit canonical
+  Sv39 IOVA within a 40-bit aperture, single-outstanding aperture, no
+  PASID-table walk per request, no ATS/PRI or PCIe page-request transport,
+  no scanout translation, no 48-bit VA/four-level container, no hardware A/D
+  update. The default build/profile, all block ABIs and every checked-in
+  cycle contract are unchanged.
+
+### 12.4 Evidence
+
+- Independent model/unit tests: `tests/test_mcu_shared_mmu_model.py` (9 tests:
+  config requirement, control/pasid decode rejection, mapped/remapped/unmapped/
+  permission/AD/MXR/SUM, ASID/VMID sharing, global leaves and flush scopes,
+  VA-range/root-reload, overflow/non-canonical, fault attribution, seeded
+  random differential against the independent Sv39 walker).
+- Standalone shared-MMU bench updated (`tests/shared_mmu/run_shared_mmu.py`,
+  `tb_shared_mmu.cpp`) with an MCU-engine phase (`engine=3` shares a
+  CP-fillable TLB entry and increments `faultMCU`/last-fault tags): PASS 43
+  requests (`faultMCU=1`, 8 faults, 7 shootdowns).
+- Full-RTL differential `tests/mcu/run_mcuio.py` on the opt-in simulator:
+  two tiny RV32I firmware images loaded through the normal host RAM path run
+  the main aperture mapped/remapped/unmapped/permission/AD/PASID/VMID/root
+  change/config-fault/overflow/non-canonical/bypass matrix and a real
+  CP-context cross-engine hit/flush scenario. Measured result: PASS main
+  (`sh_req=25 hits=10 miss=14 walks=14 lines=27 faultMCU=4 flushAll=3
+  flushAsid=1`, 43 result words and five 32-byte memory dumps matching the
+  independent model) and PASS cross-engine (`cp_hits=2 walks=2`,
+  shared hits 0->2->3, shared walks 0->2->3 across CP fill, MCU re-read and
+  host-flush remap; 78.73 s via CTest). Evidence is recorded in
+  `docs/06-verification.md`.

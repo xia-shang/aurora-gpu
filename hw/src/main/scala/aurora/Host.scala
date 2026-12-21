@@ -1306,7 +1306,8 @@ object HostRegs {
   val A2C_BOOT_COUNT = 0x1844
   val A2C_END = 0x1850
   // A1d shared GPU MMU/TLB hierarchy evidence and shootdown control window
-  // (0x1880..0x18e7), in the free tail between A2c and the assembler window.
+  // (0x1880..0x18eb), in the free tail between A2c and the assembler window.
+  // 0x18e8 stores MCU-engine fault attribution (G4.4.4b opt-in shared path).
   // Zero/read-only in builds without `sharedMmu`; controls are W1P/W writes.
   val SH_MMU_BASE = 0x1880
   val SH_MMU_REQUESTS = 0x1880
@@ -1335,7 +1336,8 @@ object HostRegs {
   val SH_MMU_FLUSH_ASID = 0x18dc
   val SH_MMU_FLUSH_VMID = 0x18e0
   val SH_MMU_VMID = 0x18e4
-  val SH_MMU_END = 0x18e8
+  val SH_MMU_FAULT_MCU = 0x18e8
+  val SH_MMU_END = 0x18ec
   // A2d queue-state persistence and device-memory completion queue evidence
   // (0x1900..0x197f), in the free tail after the shared MMU window and before the assembler
   // window at 0x2000. Persistent queue slots and the global scheduler state

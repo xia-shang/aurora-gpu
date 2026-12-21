@@ -311,7 +311,8 @@ static void printStats() {
   std::printf("STAT requests=%u hits=%u misses=%u walks=%u pwcHits=%u "
               "walkLines=%u faults=%u shootdowns=%u flushAll=%u flushAsid=%u "
               "flushVmid=%u flushVa=%u invalidated=%u drainCycles=%u maxDrain=%u "
-              "faultCP=%u faultCUData=%u faultCUFetch=%u faultGraphics=%u\n",
+              "faultCP=%u faultCUData=%u faultCUFetch=%u faultGraphics=%u "
+              "faultMCU=%u\n",
               dut->io_stats_requests, dut->io_stats_tlbHits,
               dut->io_stats_tlbMisses, dut->io_stats_walks,
               dut->io_stats_pwcHits, dut->io_stats_walkLines,
@@ -321,7 +322,8 @@ static void printStats() {
               dut->io_stats_invalidated,
               dut->io_stats_drainCycles, dut->io_stats_maxDrainCycles,
               dut->io_stats_faultCP, dut->io_stats_faultCUData,
-              dut->io_stats_faultCUFetch, dut->io_stats_faultGraphics);
+              dut->io_stats_faultCUFetch, dut->io_stats_faultGraphics,
+              dut->io_stats_faultMCU);
   std::printf("LASTFAULT valid=%d code=%u addr=0x%llx write=%d exec=%d "
               "asid=%u vmid=%u engine=%u ctx=%u\n",
               dut->io_stats_lastFaultValid ? 1 : 0, dut->io_stats_lastFaultCode,

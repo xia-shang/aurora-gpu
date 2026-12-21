@@ -126,12 +126,15 @@ L2_SOURCES=(
 # GpuMcu instantiates PicoRV32Core (BlackBox -> thirdparty/picorv32/picorv32.v),
 # the CP bundles (McuCpCtrl/McuCpStatus live in CommandProcessor.scala) and
 # DeviceIommu -> MMU.
+# MCU_SOURCES also needs SharedMmu.scala for DeviceIommu's optional shared
+# translation request/response types (G4.4.4b).
 MCU_SOURCES=(
   "${COMMON_SOURCES[@]}"
   "$SCALA/GpuMcu.scala"
   "$SCALA/PicoRV32.scala"
   "$SCALA/DeviceIommu.scala"
   "$SCALA/MMU.scala"
+  "$SCALA/SharedMmu.scala"
   "$SCALA/CommandProcessor.scala"
 )
 # The CP drives its own DrawEngine.
