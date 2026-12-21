@@ -2060,7 +2060,20 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   operations onto the CP context bank (`CP_CTX_*`) and protected
   doorbell/MSI onto the A2h window, with the equivalent MCU mailbox commands
   documented in [`docs/driver-ioctl.md`](driver-ioctl.md) §3.1; no mailbox
-  opcode or wire format changed.
+  opcode or wire format changed. G7.5c extends the clean-room ioctl UAPI
+  (ABI v2) additively with bounded buffer objects (alloc/free/query/export
+  metadata), CPU mmap offset/size bounds and per-context Sv39 VM
+  bind/unbind/query. VM bind allocates/reserves bounded BO and page-table
+  pages inside the existing flat 256 MiB aperture, builds 4 KiB Sv39 tables
+  and programs the existing `CP_CTX_PT_ENABLE/SATP_LO/SATP_HI/VMID`,
+  `CP_VM_FLUSH` and `L2_POLICY_CTL` registers (or the existing A2 queue
+  descriptor page-table/VMID fields when firmware owns queue setup). No new
+  MCU mailbox opcode, MMIO register or firmware image field is added; the
+  shim enforces bounded roots/sizes/cache policies, overlap rollback and the
+  documented unsupported matrix, and the default `useMmu=false` profile keeps
+  CU fetch/data physical pass-through while CP-VM translates ring/descriptor/
+  TIMESTAMP metadata (no per-process IOMMU isolation or persistent kernel page
+  tables are claimed).
 - A2 firmware queue scheduler: eight SRAM hardware queue descriptors with
   validation, owner/state/priority/framing/page-table fields; doorbell-driven
   highest-priority dispatch to the four CP contexts; completion and fence-IRQ

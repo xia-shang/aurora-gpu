@@ -47,6 +47,12 @@
 #define REG_CP_CTX_RING_MODE 0x1648u
 #define REG_CP_CTX_ENGINE 0x1740u
 
+#define REG_CP_VM_FLUSH_ALL_COUNT 0x161Cu
+#define REG_CP_VM_FLUSH 0x162Cu
+
+#define REG_L2_POLICY_CTL 0x1980u
+#define REG_L2_POLICY_STATUS 0x1984u
+
 #define REG_A2H_CAP 0x24E0u
 #define REG_A2H_CTL 0x24E4u
 #define REG_A2H_STATUS 0x24E8u
@@ -83,12 +89,42 @@
 struct shim_context;
 struct shim_queue;
 
+struct shim_bo_cpu_map {
+    bool used;
+    uint64_t offset;
+    uint64_t size;
+};
+
+struct shim_bo {
+    bool used;
+    uint32_t id;
+    uint64_t addr;
+    uint64_t size;
+    uint64_t reserved_size;
+    uint32_t flags;
+    uint32_t cache_policy;
+    uint32_t owner_context_id;
+    uint32_t vm_count;
+    struct shim_bo_cpu_map maps[AURORA_IOCTL_MAX_BO_CPU_MAPS];
+};
+
+struct shim_vm_map {
+    bool used;
+    uint64_t va;
+    uint64_t size;
+    uint64_t bo_offset;
+    uint32_t bo_slot;
+    uint32_t flags;
+    uint32_t cache_policy;
+};
+
 struct shim_queue {
     bool used;
     uint32_t id;
     uint32_t context_id;
     uint32_t hw_context;
-    uint64_t ring_base;
+    uint64_t ring_base; /* logical/VA ring base programmed into CP_CTX_* */
+    uint64_t ring_pa;   /* physical backing base in the flat device image */
     uint32_t ring_size;
     uint32_t priority;
     uint32_t engine;
@@ -125,6 +161,17 @@ struct shim_context {
     uint64_t timeline_seq;
     uint64_t completed_seq;
     uint32_t queue_id; /* 0 = none (bounded slice: one queue per context) */
+
+    /* G7.5c per-context virtual memory (default disabled = physical path). */
+    bool vm_enabled;
+    uint64_t pt_root;
+    uint32_t pt_size;
+    uint32_t vm_vmid;
+    uint32_t vm_cache_policy;
+    uint32_t vm_mapping_count;
+    struct shim_vm_map vm_maps[AURORA_IOCTL_MAX_VM_MAPPINGS];
+    uint64_t pt_pages[AURORA_IOCTL_MAX_VM_PT_PAGES];
+    uint32_t pt_page_count;
 };
 
 struct shim_msi {
@@ -201,6 +248,7 @@ struct shim_backend_ops {
     int (*queue_submit)(aurora_shim *s, struct shim_queue *q,
                         const uint8_t cmd[16], uint32_t new_tail,
                         uint64_t seq, bool fence_requested,
+                        uint64_t payload_pa,
                         struct shim_submit_result *out);
     int (*doorbell_ring)(aurora_shim *s, struct shim_queue *q,
                          uint32_t generation, uint32_t owner, uint32_t tail,
@@ -208,6 +256,7 @@ struct shim_backend_ops {
     int (*msi_config)(aurora_shim *s, struct shim_msi_result *out);
     int (*msi_ack)(aurora_shim *s, uint32_t mask,
                    struct shim_msi_result *out);
+    int (*vm_program)(aurora_shim *s, struct shim_context *ctx);
 };
 
 struct aurora_shim {
@@ -221,8 +270,11 @@ struct aurora_shim {
 
     struct shim_context contexts[AURORA_IOCTL_MAX_CONTEXTS];
     struct shim_queue queues[AURORA_IOCTL_MAX_CONTEXTS];
+    struct shim_bo bos[AURORA_IOCTL_MAX_BUFFER_OBJECTS];
+    uint8_t *page_used; /* one byte per 4 KiB page of the flat device image */
     uint32_t next_context_id;
     uint32_t next_queue_id;
+    uint32_t next_bo_id;
     uint32_t next_doorbell_slot;
     uint32_t next_asid;
     struct shim_msi msi;
@@ -237,6 +289,7 @@ uint32_t aurora_shim_read_u32(const uint8_t *p);
 uint64_t aurora_shim_read_u64(const uint8_t *p);
 void aurora_shim_write_u32(uint8_t *p, uint32_t v);
 void aurora_shim_write_u64(uint8_t *p, uint64_t v);
+uint64_t aurora_shim_make_satp(uint64_t root, uint32_t asid);
 int aurora_shim_set_error(aurora_shim *s, int code, const char *fmt, ...);
 void aurora_shim_clear_error(aurora_shim *s);
 

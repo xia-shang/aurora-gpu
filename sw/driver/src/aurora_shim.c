@@ -17,6 +17,14 @@
 #include <unistd.h>
 
 #define SHIM_MEM_BYTES ((size_t)AURORA_IOCTL_DEVICE_MEMORY_BYTES)
+#define SHIM_PAGE_BYTES ((size_t)AURORA_IOCTL_VM_PAGE_SIZE)
+#define SHIM_PAGES (SHIM_MEM_BYTES / SHIM_PAGE_BYTES)
+#define PTE_V 0x001ull
+#define PTE_R 0x002ull
+#define PTE_W 0x004ull
+#define PTE_X 0x008ull
+#define PTE_A 0x040ull
+#define PTE_D 0x080ull
 
 /* ------------------------------------------------------------------------- */
 /* Common helpers                                                            */
@@ -398,6 +406,7 @@ static void mock_msi_deliver_if_ready(aurora_shim *s,
 static int mock_queue_submit(aurora_shim *s, struct shim_queue *q,
                              const uint8_t cmd[16], uint32_t new_tail,
                              uint64_t seq, bool fence_requested,
+                             uint64_t payload_pa,
                              struct shim_submit_result *out) {
     memset(out, 0, sizeof(*out));
     out->cp_head = q->ring_head;
@@ -409,11 +418,11 @@ static int mock_queue_submit(aurora_shim *s, struct shim_queue *q,
 
     uint32_t fault_code = 0u;
     uint64_t fault_addr = 0u;
-    if (size != 0u && payload < AURORA_IOCTL_DEVICE_MEMORY_BYTES &&
-        size <= AURORA_IOCTL_DEVICE_MEMORY_BYTES - payload) {
+    if (size != 0u && payload_pa < AURORA_IOCTL_DEVICE_MEMORY_BYTES &&
+        size <= AURORA_IOCTL_DEVICE_MEMORY_BYTES - payload_pa) {
         if (opcode == AURORA_IOCTL_WORK_DISPATCH &&
-            (!valid_dispatch_desc(s->mem, payload) ||
-             aurora_shim_read_u64(s->mem + payload) >=
+            (!valid_dispatch_desc(s->mem, payload_pa) ||
+             aurora_shim_read_u64(s->mem + payload_pa) >=
                  AURORA_IOCTL_DEVICE_MEMORY_BYTES)) {
             /* The mock transport does not execute AISA; a code address
              * outside the flat 256 MiB image is its deterministic stand-in
@@ -421,7 +430,7 @@ static int mock_queue_submit(aurora_shim *s, struct shim_queue *q,
             fault_code = 0x41u;
             fault_addr = payload;
         } else if (opcode == AURORA_IOCTL_WORK_DRAW &&
-                   !valid_draw_desc(s->mem, payload)) {
+                   !valid_draw_desc(s->mem, payload_pa)) {
             fault_code = 0x41u;
             fault_addr = payload;
         }
@@ -566,6 +575,12 @@ static int mock_msi_ack(aurora_shim *s, uint32_t mask,
     return AURORA_IOCTL_OK;
 }
 
+static int mock_vm_program(aurora_shim *s, struct shim_context *ctx) {
+    (void)s;
+    (void)ctx;
+    return AURORA_IOCTL_OK;
+}
+
 static const struct shim_backend_ops mock_ops = {
     .name = "mock",
     .query_version = mock_query_version,
@@ -577,6 +592,7 @@ static const struct shim_backend_ops mock_ops = {
     .doorbell_ring = mock_doorbell_ring,
     .msi_config = mock_msi_config,
     .msi_ack = mock_msi_ack,
+    .vm_program = mock_vm_program,
 };
 
 int aurora_shim_backend_mock_open(aurora_shim *s, const char *sim_path,
@@ -610,6 +626,12 @@ aurora_shim *aurora_shim_open(const char *sim_path, const char *workdir) {
         free(s);
         return NULL;
     }
+    s->page_used = calloc(SHIM_PAGES, 1u);
+    if (s->page_used == NULL) {
+        free(s->mem);
+        free(s);
+        return NULL;
+    }
     s->msi.mask = 3u; /* A2H reset mask: both sources masked */
     bool mock = sim_path == NULL || sim_path[0] == '\0' ||
                 strcmp(sim_path, "mock") == 0;
@@ -623,6 +645,7 @@ aurora_shim *aurora_shim_open(const char *sim_path, const char *workdir) {
                 aurora_shim_set_error(s, AURORA_IOCTL_ERR_IO,
                                       "cannot create workdir '%s': %s", workdir,
                                       strerror(-drc));
+                free(s->page_used);
                 free(s->mem);
                 free(s);
                 return NULL;
@@ -636,6 +659,7 @@ aurora_shim *aurora_shim_open(const char *sim_path, const char *workdir) {
         if (s->workdir == NULL) {
             aurora_shim_set_error(s, AURORA_IOCTL_ERR_IO,
                                   "cannot create shim workdir");
+            free(s->page_used);
             free(s->mem);
             free(s);
             return NULL;
@@ -647,6 +671,7 @@ aurora_shim *aurora_shim_open(const char *sim_path, const char *workdir) {
             rmdir(s->workdir);
         }
         free(s->workdir);
+        free(s->page_used);
         free(s->mem);
         free(s);
         return NULL;
@@ -676,6 +701,7 @@ int aurora_shim_close(aurora_shim *s) {
         (void)rmdir(s->workdir);
     }
     free(s->workdir);
+    free(s->page_used);
     free(s->mem);
     free(s);
     return AURORA_IOCTL_OK;
@@ -776,6 +802,477 @@ static bool ring_ranges_overlap(uint64_t a_base, uint64_t a_size,
     uint64_t a_end = a_base + a_size;
     uint64_t b_end = b_base + b_size;
     return a_base < b_end && b_base < a_end;
+}
+
+/* ------------------------------------------------------------------------- */
+/* G7.5c memory-object, mmap and Sv39 VM helpers                             */
+/* ------------------------------------------------------------------------- */
+
+struct vm_pt_save {
+    uint64_t off;
+    uint64_t old_value;
+};
+
+struct vm_pt_txn {
+    struct vm_pt_save *saves;
+    size_t save_count;
+    size_t save_cap;
+    uint64_t new_pages[AURORA_IOCTL_MAX_VM_PT_PAGES];
+    uint32_t new_page_count;
+};
+
+uint64_t aurora_shim_make_satp(uint64_t root, uint32_t asid) {
+    return ((uint64_t)AURORA_IOCTL_VM_SATP_MODE_SV39 << 60) |
+           (((uint64_t)(asid & 0x1ffu)) << 44) |
+           ((root >> 12) & 0x000000ffffffffffull);
+}
+
+static bool valid_cache_policy(uint32_t policy) {
+    return policy == AURORA_IOCTL_CACHE_DEFAULT ||
+           policy == AURORA_IOCTL_CACHE_EVICT_FIRST ||
+           policy == AURORA_IOCTL_CACHE_NO_ALLOCATE;
+}
+
+static uint32_t bo_map_count(const struct shim_bo *bo) {
+    uint32_t n = 0;
+    for (unsigned i = 0; i < AURORA_IOCTL_MAX_BO_CPU_MAPS; i++) {
+        if (bo->maps[i].used) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static struct shim_bo *find_live_bo(aurora_shim *s, uint32_t handle) {
+    if (s == NULL || handle == 0u) {
+        return NULL;
+    }
+    for (unsigned i = 0; i < AURORA_IOCTL_MAX_BUFFER_OBJECTS; i++) {
+        if (s->bos[i].used && s->bos[i].id == handle) {
+            return &s->bos[i];
+        }
+    }
+    return NULL;
+}
+
+static int find_free_bo_slot(aurora_shim *s) {
+    for (int i = 0; i < (int)AURORA_IOCTL_MAX_BUFFER_OBJECTS; i++) {
+        if (!s->bos[i].used) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool range_overlaps_live_rings(const aurora_shim *s, uint64_t addr,
+                                      uint64_t len) {
+    for (unsigned i = 0; i < AURORA_IOCTL_MAX_CONTEXTS; i++) {
+        const struct shim_queue *q = &s->queues[i];
+        if (!q->used) {
+            continue;
+        }
+        if (ring_ranges_overlap(addr, len, q->ring_base, q->ring_size) ||
+            ring_ranges_overlap(addr, len, q->ring_pa, q->ring_size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool range_overlaps_live_bos(const aurora_shim *s, uint64_t addr,
+                                    uint64_t len) {
+    for (unsigned i = 0; i < AURORA_IOCTL_MAX_BUFFER_OBJECTS; i++) {
+        const struct shim_bo *bo = &s->bos[i];
+        if (bo->used && ring_ranges_overlap(addr, len, bo->addr,
+                                            bo->reserved_size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool range_has_locked_page(const aurora_shim *s, uint64_t addr,
+                                  uint64_t len) {
+    if (len == 0u) {
+        return false;
+    }
+    uint64_t end = addr + len;
+    if (end < addr || end > (uint64_t)SHIM_MEM_BYTES) {
+        return true;
+    }
+    uint64_t first = addr >> 12;
+    uint64_t last = (end + SHIM_PAGE_BYTES - 1u) >> 12;
+    for (uint64_t p = first; p < last; p++) {
+        if (s->page_used[p] != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void release_device_pages(aurora_shim *s, uint64_t addr,
+                                 uint64_t len) {
+    if (len == 0u || (addr & (SHIM_PAGE_BYTES - 1u)) != 0u ||
+        (len & (SHIM_PAGE_BYTES - 1u)) != 0u) {
+        return;
+    }
+    uint64_t first = addr >> 12;
+    uint64_t count = len >> 12;
+    if (first > SHIM_PAGES || count > SHIM_PAGES - first) {
+        return;
+    }
+    for (uint64_t p = 0; p < count; p++) {
+        s->page_used[first + p] = 0u;
+    }
+}
+
+static int reserve_device_pages(aurora_shim *s, uint64_t addr, uint64_t len) {
+    if (len == 0u || (addr & (SHIM_PAGE_BYTES - 1u)) != 0u ||
+        (len & (SHIM_PAGE_BYTES - 1u)) != 0u) {
+        return aurora_shim_set_error(s, AURORA_IOCTL_ERR_INVAL,
+                                     "device page range is not aligned");
+    }
+    if (addr >= (uint64_t)SHIM_MEM_BYTES ||
+        len > (uint64_t)SHIM_MEM_BYTES - addr) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_FAULT,
+            "device page range [0x%llx,+0x%llx) exceeds the 256 MiB image",
+            (unsigned long long)addr, (unsigned long long)len);
+    }
+    if (range_overlaps_live_rings(s, addr, len)) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_BUSY,
+            "device page range [0x%llx,+0x%llx) overlaps a live ring",
+            (unsigned long long)addr, (unsigned long long)len);
+    }
+    uint64_t first = addr >> 12;
+    uint64_t count = len >> 12;
+    for (uint64_t p = 0; p < count; p++) {
+        if (s->page_used[first + p] != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_BUSY,
+                "device page 0x%llx is already allocated",
+                (unsigned long long)((first + p) << 12));
+        }
+    }
+    for (uint64_t p = 0; p < count; p++) {
+        s->page_used[first + p] = 1u;
+    }
+    memset(s->mem + addr, 0, (size_t)len);
+    aurora_shim_touch(s, addr + len);
+    return AURORA_IOCTL_OK;
+}
+
+static int alloc_device_pages(aurora_shim *s, uint64_t bytes,
+                              uint64_t *out_addr) {
+    if (bytes == 0u || (bytes & (SHIM_PAGE_BYTES - 1u)) != 0u) {
+        return aurora_shim_set_error(s, AURORA_IOCTL_ERR_INVAL,
+                                     "allocation size is not page aligned");
+    }
+    uint64_t pages = bytes >> 12;
+    if (pages == 0u || pages > (uint64_t)SHIM_PAGES) {
+        return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOMEM,
+                                     "allocation exceeds device memory");
+    }
+    for (uint64_t idx = (uint64_t)SHIM_PAGES - pages + 1u; idx > 0u;
+         idx--) {
+        uint64_t start_page = idx - 1u;
+        uint64_t addr = start_page << 12;
+        bool free = true;
+        for (uint64_t p = 0; p < pages; p++) {
+            if (s->page_used[start_page + p] != 0u) {
+                free = false;
+                break;
+            }
+        }
+        if (free && range_overlaps_live_rings(s, addr, bytes)) {
+            free = false;
+        }
+        if (!free) {
+            continue;
+        }
+        for (uint64_t p = 0; p < pages; p++) {
+            s->page_used[start_page + p] = 1u;
+        }
+        memset(s->mem + addr, 0, (size_t)bytes);
+        aurora_shim_touch(s, addr + bytes);
+        *out_addr = addr;
+        return AURORA_IOCTL_OK;
+    }
+    return aurora_shim_set_error(
+        s, AURORA_IOCTL_ERR_NOMEM,
+        "no free %llu-byte contiguous device allocation",
+        (unsigned long long)bytes);
+}
+
+static uint64_t vm_leaf_flags(uint32_t flags) {
+    uint64_t pte = PTE_V | PTE_A | PTE_D;
+    if ((flags & (AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE)) != 0u) {
+        pte |= PTE_R;
+    }
+    if ((flags & AURORA_IOCTL_VM_F_WRITE) != 0u) {
+        pte |= PTE_W;
+    }
+    if ((flags & AURORA_IOCTL_VM_F_EXEC) != 0u) {
+        pte |= PTE_X;
+    }
+    return pte;
+}
+
+static bool vm_resolve_pa(const aurora_shim *s, const struct shim_context *ctx,
+                          uint64_t va, uint64_t size, uint32_t need,
+                          uint64_t *pa_out) {
+    for (unsigned i = 0; i < AURORA_IOCTL_MAX_VM_MAPPINGS; i++) {
+        const struct shim_vm_map *m = &ctx->vm_maps[i];
+        if (!m->used) {
+            continue;
+        }
+        if (va < m->va || va - m->va > m->size || size > m->size ||
+            va - m->va > m->size - size) {
+            continue;
+        }
+        if ((m->flags & need) != need) {
+            return false;
+        }
+        if (m->bo_slot >= AURORA_IOCTL_MAX_BUFFER_OBJECTS) {
+            return false;
+        }
+        const struct shim_bo *bo = &s->bos[m->bo_slot];
+        if (!bo->used) {
+            return false;
+        }
+        uint64_t off = m->bo_offset + (va - m->va);
+        if (off < m->bo_offset || off > bo->size ||
+            size > bo->size - off || bo->addr > (uint64_t)SHIM_MEM_BYTES ||
+            off > (uint64_t)SHIM_MEM_BYTES - bo->addr ||
+            size > (uint64_t)SHIM_MEM_BYTES - (bo->addr + off)) {
+            return false;
+        }
+        *pa_out = bo->addr + off;
+        return true;
+    }
+    return false;
+}
+
+static int vm_txn_write(aurora_shim *s, struct vm_pt_txn *txn, uint64_t off,
+                        uint64_t value) {
+    if (off > (uint64_t)SHIM_MEM_BYTES - 8u) {
+        return aurora_shim_set_error(s, AURORA_IOCTL_ERR_PROTO,
+                                     "page-table write outside device image");
+    }
+    if (txn->save_count == txn->save_cap) {
+        size_t ncap = txn->save_cap == 0u ? 32u : txn->save_cap * 2u;
+        struct vm_pt_save *ns = realloc(txn->saves, ncap * sizeof(*ns));
+        if (ns == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOMEM,
+                                         "cannot track page-table update");
+        }
+        txn->saves = ns;
+        txn->save_cap = ncap;
+    }
+    txn->saves[txn->save_count].off = off;
+    txn->saves[txn->save_count].old_value =
+        aurora_shim_read_u64(s->mem + off);
+    txn->save_count++;
+    aurora_shim_write_u64(s->mem + off, value);
+    aurora_shim_touch(s, off + 8u);
+    return AURORA_IOCTL_OK;
+}
+
+static void vm_txn_rollback(aurora_shim *s, struct vm_pt_txn *txn) {
+    for (size_t i = txn->save_count; i > 0u; i--) {
+        const struct vm_pt_save *sv = &txn->saves[i - 1u];
+        aurora_shim_write_u64(s->mem + sv->off, sv->old_value);
+    }
+    for (uint32_t i = 0; i < txn->new_page_count; i++) {
+        release_device_pages(s, txn->new_pages[i], SHIM_PAGE_BYTES);
+    }
+    free(txn->saves);
+    memset(txn, 0, sizeof(*txn));
+}
+
+static void vm_txn_commit(struct shim_context *ctx, struct vm_pt_txn *txn) {
+    for (uint32_t i = 0; i < txn->new_page_count; i++) {
+        if (ctx->pt_page_count < AURORA_IOCTL_MAX_VM_PT_PAGES) {
+            ctx->pt_pages[ctx->pt_page_count++] = txn->new_pages[i];
+        }
+    }
+    free(txn->saves);
+    memset(txn, 0, sizeof(*txn));
+}
+
+static int vm_txn_alloc_table(aurora_shim *s, struct shim_context *ctx,
+                              struct vm_pt_txn *txn, uint64_t *out) {
+    if (ctx->pt_page_count + txn->new_page_count >=
+        AURORA_IOCTL_MAX_VM_PT_PAGES) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_NOMEM,
+            "context page-table page budget exhausted (%u pages)",
+            AURORA_IOCTL_MAX_VM_PT_PAGES);
+    }
+    uint64_t page = 0u;
+    int rc = alloc_device_pages(s, SHIM_PAGE_BYTES, &page);
+    if (rc != AURORA_IOCTL_OK) {
+        return rc;
+    }
+    txn->new_pages[txn->new_page_count++] = page;
+    *out = page;
+    return AURORA_IOCTL_OK;
+}
+
+static int vm_walk_table(aurora_shim *s, struct shim_context *ctx,
+                         struct vm_pt_txn *txn, uint64_t table_pa,
+                         unsigned idx, bool create, uint64_t *next_pa) {
+    if (table_pa > (uint64_t)SHIM_MEM_BYTES - 4096u) {
+        return aurora_shim_set_error(s, AURORA_IOCTL_ERR_PROTO,
+                                     "page-table page outside device image");
+    }
+    uint64_t off = table_pa + 8u * (uint64_t)idx;
+    uint64_t pte = aurora_shim_read_u64(s->mem + off);
+    if ((pte & PTE_V) != 0u) {
+        if ((pte & (PTE_R | PTE_W | PTE_X)) != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_BUSY,
+                "page-table entry 0x%llx is a leaf, expected a table",
+                (unsigned long long)off);
+        }
+        uint64_t child = (pte >> 10) << 12;
+        if (child >= (uint64_t)SHIM_MEM_BYTES ||
+            child > (uint64_t)SHIM_MEM_BYTES - 4096u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_PROTO,
+                "page-table child 0x%llx is outside device image",
+                (unsigned long long)child);
+        }
+        *next_pa = child;
+        return AURORA_IOCTL_OK;
+    }
+    if (!create) {
+        return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                     "page-table entry 0x%llx is not present",
+                                     (unsigned long long)off);
+    }
+    uint64_t child = 0u;
+    int rc = vm_txn_alloc_table(s, ctx, txn, &child);
+    if (rc != AURORA_IOCTL_OK) {
+        return rc;
+    }
+    uint64_t entry = ((child >> 12) << 10) | PTE_V;
+    rc = vm_txn_write(s, txn, off, entry);
+    if (rc != AURORA_IOCTL_OK) {
+        return rc;
+    }
+    *next_pa = child;
+    return AURORA_IOCTL_OK;
+}
+
+static int vm_install_range(aurora_shim *s, struct shim_context *ctx,
+                            struct vm_pt_txn *txn, uint64_t root,
+                            uint64_t va, uint64_t bo_pa, uint64_t size,
+                            uint32_t flags) {
+    uint64_t leaf_flags = vm_leaf_flags(flags);
+    for (uint64_t off = 0u; off < size; off += SHIM_PAGE_BYTES) {
+        uint64_t page_va = va + off;
+        uint64_t page_pa = bo_pa + off;
+        if (page_pa >= (uint64_t)SHIM_MEM_BYTES ||
+            page_pa > (uint64_t)SHIM_MEM_BYTES - SHIM_PAGE_BYTES) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_FAULT,
+                "mapped physical page 0x%llx is outside the device image",
+                (unsigned long long)page_pa);
+        }
+        uint64_t l1 = 0u, l0 = 0u;
+        int rc = vm_walk_table(s, ctx, txn, root,
+                               (unsigned)((page_va >> 30) & 0x1ffu), true,
+                               &l1);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        rc = vm_walk_table(s, ctx, txn, l1,
+                           (unsigned)((page_va >> 21) & 0x1ffu), true, &l0);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        uint64_t leaf_off = l0 + 8u * ((page_va >> 12) & 0x1ffu);
+        uint64_t old = aurora_shim_read_u64(s->mem + leaf_off);
+        if ((old & PTE_V) != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_BUSY,
+                "VA 0x%llx already has a page-table leaf",
+                (unsigned long long)page_va);
+        }
+        uint64_t pte = ((page_pa >> 12) << 10) | leaf_flags;
+        rc = vm_txn_write(s, txn, leaf_off, pte);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+    }
+    return AURORA_IOCTL_OK;
+}
+
+static int vm_clear_range(aurora_shim *s, struct shim_context *ctx,
+                          struct vm_pt_txn *txn, uint64_t root, uint64_t va,
+                          uint64_t size) {
+    for (uint64_t off = 0u; off < size; off += SHIM_PAGE_BYTES) {
+        uint64_t page_va = va + off;
+        uint64_t l1 = 0u, l0 = 0u;
+        int rc = vm_walk_table(s, ctx, txn, root,
+                               (unsigned)((page_va >> 30) & 0x1ffu), false,
+                               &l1);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        rc = vm_walk_table(s, ctx, txn, l1,
+                           (unsigned)((page_va >> 21) & 0x1ffu), false, &l0);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        uint64_t leaf_off = l0 + 8u * ((page_va >> 12) & 0x1ffu);
+        uint64_t old = aurora_shim_read_u64(s->mem + leaf_off);
+        if ((old & PTE_V) == 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_NOENT,
+                "VA 0x%llx has no page-table leaf",
+                (unsigned long long)page_va);
+        }
+        rc = vm_txn_write(s, txn, leaf_off, 0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+    }
+    return AURORA_IOCTL_OK;
+}
+
+static void vm_release_context_pages(aurora_shim *s,
+                                     struct shim_context *ctx) {
+    for (uint32_t i = 0; i < ctx->pt_page_count; i++) {
+        release_device_pages(s, ctx->pt_pages[i], SHIM_PAGE_BYTES);
+    }
+    ctx->pt_page_count = 0u;
+    if (ctx->pt_root != 0u) {
+        release_device_pages(s, ctx->pt_root, SHIM_PAGE_BYTES);
+        ctx->pt_root = 0u;
+    }
+    ctx->pt_size = 0u;
+    ctx->vm_enabled = false;
+    ctx->vm_mapping_count = 0u;
+    ctx->vm_vmid = 0u;
+    ctx->vm_cache_policy = 0u;
+}
+
+static int vm_latch_fault(aurora_shim *s, struct shim_context *ctx,
+                          struct shim_queue *q, uint32_t code,
+                          uint64_t addr) {
+    ctx->faulted = true;
+    ctx->fault_code = code;
+    ctx->fault_addr = addr;
+    if (q != NULL) {
+        q->faulted = true;
+    }
+    return aurora_shim_set_error(
+        s, AURORA_IOCTL_ERR_FAULT,
+        "CP-VM translation fault 0x%x at VA 0x%llx; context %u requires reset",
+        code, (unsigned long long)addr, ctx->id);
 }
 
 static int alloc_doorbell_slot(aurora_shim *s, uint32_t *out) {
@@ -916,13 +1413,15 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             return rc;
         }
         req->kernel_abi_version = AURORA_IOCTL_ABI_VERSION;
-        req->driver_version = 0x00010000u;
+        req->driver_version = 0x00020000u;
         req->capability_flags =
             AURORA_IOCTL_CAP_CONTEXTS | AURORA_IOCTL_CAP_QUEUE_RING |
             AURORA_IOCTL_CAP_LEGACY_COMMAND_RING |
             AURORA_IOCTL_CAP_FENCE_TIMELINE |
             AURORA_IOCTL_CAP_PROTECTED_DOORBELL |
-            AURORA_IOCTL_CAP_MSI_SINGLE | AURORA_IOCTL_CAP_MCU_MAILBOX_ABI;
+            AURORA_IOCTL_CAP_MSI_SINGLE | AURORA_IOCTL_CAP_MCU_MAILBOX_ABI |
+            AURORA_IOCTL_CAP_BUFFER_OBJECTS | AURORA_IOCTL_CAP_CPU_MMAP |
+            AURORA_IOCTL_CAP_VM_BIND | AURORA_IOCTL_CAP_VM_PT_ROOT;
         req->max_contexts = AURORA_IOCTL_MAX_CONTEXTS;
         req->max_queues_per_context = AURORA_IOCTL_MAX_QUEUES_PER_CONTEXT;
         req->max_ring_bytes = AURORA_IOCTL_MAX_RING_BYTES;
@@ -989,6 +1488,27 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
                 "context %u still owns queue %u; destroy it first",
                 ctx->id, ctx->queue_id);
         }
+        for (unsigned i = 0; i < AURORA_IOCTL_MAX_BUFFER_OBJECTS; i++) {
+            if (s->bos[i].used &&
+                s->bos[i].owner_context_id == ctx->id) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_BUSY,
+                    "context %u still owns private BO handle %u; free it first",
+                    ctx->id, s->bos[i].id);
+            }
+        }
+        for (unsigned i = 0; i < AURORA_IOCTL_MAX_VM_MAPPINGS; i++) {
+            struct shim_vm_map *m = &ctx->vm_maps[i];
+            if (m->used) {
+                if (m->bo_slot < AURORA_IOCTL_MAX_BUFFER_OBJECTS &&
+                    s->bos[m->bo_slot].used &&
+                    s->bos[m->bo_slot].vm_count > 0u) {
+                    s->bos[m->bo_slot].vm_count--;
+                }
+                memset(m, 0, sizeof(*m));
+            }
+        }
+        vm_release_context_pages(s, ctx);
         memset(ctx, 0, sizeof(*ctx));
         return AURORA_IOCTL_OK;
     }
@@ -1107,11 +1627,44 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
                 "ring [0x%llx,+0x%x) exceeds the 40-bit device address range",
                 (unsigned long long)req->ring_base, req->ring_size);
         }
-        if (!mem_range_ok(req->ring_base, req->ring_size)) {
+        bool vm_active = ctx->vm_mapping_count != 0u;
+        uint64_t ring_pa = req->ring_base;
+        if (vm_active) {
+            if (!vm_resolve_pa(
+                    s, ctx, req->ring_base, req->ring_size,
+                    AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE,
+                    &ring_pa)) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_FAULT,
+                    "ring VA [0x%llx,+0x%x) is not mapped R/W in context %u",
+                    (unsigned long long)req->ring_base, req->ring_size,
+                    ctx->id);
+            }
+        } else {
+            if (!mem_range_ok(req->ring_base, req->ring_size)) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_FAULT,
+                    "ring [0x%llx,+0x%x) exceeds the 256 MiB device image",
+                    (unsigned long long)req->ring_base, req->ring_size);
+            }
+            if (range_overlaps_live_bos(s, req->ring_base, req->ring_size)) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_BUSY,
+                    "ring [0x%llx,+0x%x) overlaps a live BO",
+                    (unsigned long long)req->ring_base, req->ring_size);
+            }
+            if (range_has_locked_page(s, req->ring_base, req->ring_size)) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_BUSY,
+                    "ring [0x%llx,+0x%x) overlaps allocated device pages",
+                    (unsigned long long)req->ring_base, req->ring_size);
+            }
+        }
+        if (!mem_range_ok(ring_pa, req->ring_size)) {
             return aurora_shim_set_error(
                 s, AURORA_IOCTL_ERR_FAULT,
-                "ring [0x%llx,+0x%x) exceeds the 256 MiB device image",
-                (unsigned long long)req->ring_base, req->ring_size);
+                "ring backing [0x%llx,+0x%x) exceeds the 256 MiB image",
+                (unsigned long long)ring_pa, req->ring_size);
         }
         if (req->priority > 3u) {
             return aurora_shim_set_error(s, AURORA_IOCTL_ERR_RANGE,
@@ -1133,13 +1686,12 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         for (unsigned i = 0; i < AURORA_IOCTL_MAX_CONTEXTS; i++) {
             const struct shim_queue *other = &s->queues[i];
             if (other->used &&
-                ring_ranges_overlap(req->ring_base, req->ring_size,
-                                    other->ring_base, other->ring_size)) {
+                ring_ranges_overlap(ring_pa, req->ring_size,
+                                    other->ring_pa, other->ring_size)) {
                 return aurora_shim_set_error(
                     s, AURORA_IOCTL_ERR_BUSY,
-                    "ring [0x%llx,+0x%x) overlaps live queue %u",
-                    (unsigned long long)req->ring_base, req->ring_size,
-                    other->id);
+                    "ring backing [0x%llx,+0x%x) overlaps live queue %u",
+                    (unsigned long long)ring_pa, req->ring_size, other->id);
             }
         }
         int qslot = find_free_queue_slot(s);
@@ -1159,6 +1711,7 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         q.context_id = ctx->id;
         q.hw_context = ctx->hw_context;
         q.ring_base = req->ring_base;
+        q.ring_pa = ring_pa;
         q.ring_size = req->ring_size;
         q.priority = req->priority;
         q.engine = req->engine;
@@ -1173,9 +1726,10 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             (q.flags & AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL) ? 1u : 0u;
         q.doorbell_armed =
             (q.flags & AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL) != 0u;
-        /* Zero the ring window so stale bytes cannot be mistaken for work. */
-        memset(s->mem + req->ring_base, 0, req->ring_size);
-        aurora_shim_touch(s, req->ring_base + req->ring_size);
+        /* Zero the ring backing window so stale bytes cannot be mistaken
+         * for work. */
+        memset(s->mem + ring_pa, 0, req->ring_size);
+        aurora_shim_touch(s, ring_pa + req->ring_size);
         rc = s->ops->queue_arm(s, &q);
         if (rc != AURORA_IOCTL_OK) {
             return rc;
@@ -1358,9 +1912,11 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         uint32_t opcode = req->opcode;
         uint32_t work_flags = req->hdr.flags;
         uint64_t payload = req->payload;
+        uint64_t payload_pa = payload;
         uint16_t size = 0u;
         uint64_t cmd_payload = payload;
         bool fence_requested = false;
+        bool vm_active = ctx->vm_mapping_count != 0u;
         switch (opcode) {
         case AURORA_IOCTL_WORK_NOP:
             if (payload != 0u) {
@@ -1376,13 +1932,18 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
                     "DISPATCH descriptor 0x%llx is not 32-byte aligned",
                     (unsigned long long)payload);
             }
-            if (!mem_range_ok(payload, 64u)) {
+            if (vm_active &&
+                !vm_resolve_pa(s, ctx, payload, 64u, AURORA_IOCTL_VM_F_READ,
+                               &payload_pa)) {
+                return vm_latch_fault(s, ctx, q, 0x4au, payload);
+            }
+            if (!mem_range_ok(payload_pa, 64u)) {
                 return aurora_shim_set_error(
                     s, AURORA_IOCTL_ERR_FAULT,
                     "DISPATCH descriptor 0x%llx lies outside device memory",
                     (unsigned long long)payload);
             }
-            if (!valid_dispatch_desc(s->mem, payload)) {
+            if (!valid_dispatch_desc(s->mem, payload_pa)) {
                 return aurora_shim_set_error(
                     s, AURORA_IOCTL_ERR_INVAL,
                     "DISPATCH descriptor 0x%llx violates the CP ABI "
@@ -1398,13 +1959,18 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
                     "DRAW descriptor 0x%llx is not 32-byte aligned",
                     (unsigned long long)payload);
             }
-            if (!mem_range_ok(payload, 128u)) {
+            if (vm_active &&
+                !vm_resolve_pa(s, ctx, payload, 128u, AURORA_IOCTL_VM_F_READ,
+                               &payload_pa)) {
+                return vm_latch_fault(s, ctx, q, 0x4au, payload);
+            }
+            if (!mem_range_ok(payload_pa, 128u)) {
                 return aurora_shim_set_error(
                     s, AURORA_IOCTL_ERR_FAULT,
                     "DRAW descriptor 0x%llx lies outside device memory",
                     (unsigned long long)payload);
             }
-            if (!valid_draw_desc(s->mem, payload)) {
+            if (!valid_draw_desc(s->mem, payload_pa)) {
                 return aurora_shim_set_error(
                     s, AURORA_IOCTL_ERR_INVAL,
                     "DRAW descriptor 0x%llx violates the CP ABI "
@@ -1429,7 +1995,12 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
                     "TIMESTAMP address 0x%llx is not 8-byte aligned",
                     (unsigned long long)payload);
             }
-            if (!mem_range_ok(payload, 8u)) {
+            if (vm_active &&
+                !vm_resolve_pa(s, ctx, payload, 8u, AURORA_IOCTL_VM_F_WRITE,
+                               &payload_pa)) {
+                return vm_latch_fault(s, ctx, q, 0x4bu, payload);
+            }
+            if (!mem_range_ok(payload_pa, 8u)) {
                 return aurora_shim_set_error(
                     s, AURORA_IOCTL_ERR_FAULT,
                     "TIMESTAMP address 0x%llx lies outside device memory",
@@ -1472,14 +2043,14 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         cmd[7] = (uint8_t)((size >> 8) & 0xffu);
         aurora_shim_write_u32(cmd + 8, (uint32_t)(cmd_payload & 0xffffffffu));
         aurora_shim_write_u32(cmd + 12, (uint32_t)(cmd_payload >> 32));
-        uint64_t cmd_addr = q->ring_base + off;
+        uint64_t cmd_addr = q->ring_pa + off;
         memcpy(s->mem + cmd_addr, cmd, sizeof(cmd));
         aurora_shim_touch(s, cmd_addr + 16u);
         uint32_t new_tail = q->ring_tail + 16u;
         struct shim_submit_result res;
         memset(&res, 0, sizeof(res));
         rc = s->ops->queue_submit(s, q, cmd, new_tail, seq, fence_requested,
-                                  &res);
+                                  payload_pa, &res);
         if (rc != AURORA_IOCTL_OK && rc != AURORA_IOCTL_ERR_FAULT) {
             return rc;
         }
@@ -1849,6 +2420,601 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         req->fault_data = s->msi.fault_data;
         return AURORA_IOCTL_OK;
     }
+    case AURORA_IOCTL_BO_ALLOC: {
+        int rc = check_hdr(
+            s, hdr, sizeof(struct aurora_ioctl_bo_alloc),
+            AURORA_IOCTL_BO_F_HOST_VISIBLE | AURORA_IOCTL_BO_F_UNCACHED, 0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_bo_alloc *req =
+            (struct aurora_ioctl_bo_alloc *)arg;
+        if ((rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        if (req->context_id != 0u &&
+            aurora_shim_live_context(s, req->context_id) == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                         "unknown context %u",
+                                         req->context_id);
+        }
+        if (req->size == 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL, "BO size must be non-zero");
+        }
+        if (req->size > AURORA_IOCTL_MAX_BO_BYTES) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_RANGE,
+                "BO size %llu exceeds bounded maximum %llu",
+                (unsigned long long)req->size,
+                (unsigned long long)AURORA_IOCTL_MAX_BO_BYTES);
+        }
+        if (!valid_cache_policy(req->cache_policy)) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_RANGE,
+                "cache policy %u is reserved (valid: 0 default, 1 evict-first, "
+                "2 no-allocate)",
+                req->cache_policy);
+        }
+        int slot = find_free_bo_slot(s);
+        if (slot < 0) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_NOMEM,
+                "buffer-object table full (max %u)",
+                AURORA_IOCTL_MAX_BUFFER_OBJECTS);
+        }
+        uint64_t alloc_size =
+            (req->size + (uint64_t)SHIM_PAGE_BYTES - 1u) &
+            ~((uint64_t)SHIM_PAGE_BYTES - 1u);
+        if (alloc_size < req->size) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_RANGE,
+                                         "BO size overflow");
+        }
+        uint64_t addr = 0u;
+        rc = alloc_device_pages(s, alloc_size, &addr);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        uint32_t handle = next_nonzero_id(&s->next_bo_id);
+        while (find_live_bo(s, handle) != NULL) {
+            handle = next_nonzero_id(&s->next_bo_id);
+        }
+        struct shim_bo *bo = &s->bos[slot];
+        memset(bo, 0, sizeof(*bo));
+        bo->used = true;
+        bo->id = handle;
+        bo->addr = addr;
+        bo->size = req->size;
+        bo->reserved_size = alloc_size;
+        bo->flags = req->hdr.flags;
+        bo->cache_policy = req->cache_policy;
+        bo->owner_context_id = req->context_id;
+        req->handle = handle;
+        req->gpu_addr = addr;
+        req->alloc_size = alloc_size;
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_BO_FREE: {
+        int rc = check_hdr(s, hdr, sizeof(struct aurora_ioctl_bo_free), 0u,
+                           0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_bo_free *req =
+            (struct aurora_ioctl_bo_free *)arg;
+        if ((rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct shim_bo *bo = find_live_bo(s, req->handle);
+        if (bo == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                         "unknown BO handle %u",
+                                         req->handle);
+        }
+        if (bo_map_count(bo) != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_BUSY,
+                "BO handle %u has %u live CPU mapping(s)", bo->id,
+                bo_map_count(bo));
+        }
+        if (bo->vm_count != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_BUSY,
+                "BO handle %u is referenced by %u VM mapping(s)", bo->id,
+                bo->vm_count);
+        }
+        release_device_pages(s, bo->addr, bo->reserved_size);
+        memset(bo, 0, sizeof(*bo));
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_BO_QUERY: {
+        int rc = check_hdr(s, hdr, sizeof(struct aurora_ioctl_bo_query), 0u,
+                           0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_bo_query *req =
+            (struct aurora_ioctl_bo_query *)arg;
+        if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct shim_bo *bo = find_live_bo(s, req->handle);
+        if (bo == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                         "unknown BO handle %u",
+                                         req->handle);
+        }
+        req->flags = bo->flags;
+        req->size = bo->size;
+        req->alloc_size = bo->reserved_size;
+        req->gpu_addr = bo->addr;
+        req->context_id = bo->owner_context_id;
+        req->cache_policy = bo->cache_policy;
+        req->map_count = bo_map_count(bo);
+        req->vm_count = bo->vm_count;
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_BO_MMAP: {
+        int rc = check_hdr(s, hdr, sizeof(struct aurora_ioctl_bo_mmap), 0u,
+                           0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_bo_mmap *req =
+            (struct aurora_ioctl_bo_mmap *)arg;
+        if ((rc = check_reserved(s, &req->reserved0, 1u)) != AURORA_IOCTL_OK ||
+            (rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct shim_bo *bo = find_live_bo(s, req->handle);
+        if (bo == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                         "unknown BO handle %u",
+                                         req->handle);
+        }
+        if ((bo->flags & AURORA_IOCTL_BO_F_HOST_VISIBLE) == 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_NOSYS,
+                "BO handle %u is device-only (HOST_VISIBLE flag not set)",
+                bo->id);
+        }
+        if (req->size == 0u || (req->offset & (SHIM_PAGE_BYTES - 1u)) != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL,
+                "CPU mmap offset 0x%llx must be 4 KiB aligned and size "
+                "nonzero",
+                (unsigned long long)req->offset);
+        }
+        if (req->offset > bo->size || req->size > bo->size - req->offset) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_FAULT,
+                "CPU mmap [0x%llx,+0x%llx) exceeds BO size %llu",
+                (unsigned long long)req->offset,
+                (unsigned long long)req->size,
+                (unsigned long long)bo->size);
+        }
+        uint32_t maps = bo_map_count(bo);
+        if (maps >= AURORA_IOCTL_MAX_BO_CPU_MAPS) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_NOMEM,
+                "BO handle %u already has %u CPU mappings (max %u)", bo->id,
+                maps, AURORA_IOCTL_MAX_BO_CPU_MAPS);
+        }
+        for (unsigned i = 0; i < AURORA_IOCTL_MAX_BO_CPU_MAPS; i++) {
+            const struct shim_bo_cpu_map *m = &bo->maps[i];
+            if (!m->used) {
+                continue;
+            }
+            if (req->offset < m->offset + m->size &&
+                m->offset < req->offset + req->size) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_BUSY,
+                    "CPU mmap [0x%llx,+0x%llx) overlaps existing mapping "
+                    "[0x%llx,+0x%llx)",
+                    (unsigned long long)req->offset,
+                    (unsigned long long)req->size,
+                    (unsigned long long)m->offset,
+                    (unsigned long long)m->size);
+            }
+        }
+        for (unsigned i = 0; i < AURORA_IOCTL_MAX_BO_CPU_MAPS; i++) {
+            if (!bo->maps[i].used) {
+                bo->maps[i].used = true;
+                bo->maps[i].offset = req->offset;
+                bo->maps[i].size = req->size;
+                req->mmap_offset = bo->addr + req->offset;
+                req->map_count = maps + 1u;
+                return AURORA_IOCTL_OK;
+            }
+        }
+        return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOMEM,
+                                     "no free BO CPU mapping slot");
+    }
+    case AURORA_IOCTL_BO_MUNMAP: {
+        int rc = check_hdr(s, hdr, sizeof(struct aurora_ioctl_bo_munmap), 0u,
+                           0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_bo_munmap *req =
+            (struct aurora_ioctl_bo_munmap *)arg;
+        if ((rc = check_reserved(s, &req->reserved0, 1u)) != AURORA_IOCTL_OK ||
+            (rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct shim_bo *bo = find_live_bo(s, req->handle);
+        if (bo == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                         "unknown BO handle %u",
+                                         req->handle);
+        }
+        for (unsigned i = 0; i < AURORA_IOCTL_MAX_BO_CPU_MAPS; i++) {
+            struct shim_bo_cpu_map *m = &bo->maps[i];
+            if (m->used && m->offset == req->offset &&
+                m->size == req->size) {
+                memset(m, 0, sizeof(*m));
+                req->map_count = bo_map_count(bo);
+                return AURORA_IOCTL_OK;
+            }
+        }
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_NOENT,
+            "no CPU mapping at [0x%llx,+0x%llx) for BO handle %u",
+            (unsigned long long)req->offset,
+            (unsigned long long)req->size, bo->id);
+    }
+    case AURORA_IOCTL_VM_BIND: {
+        int rc = check_hdr(s, hdr, sizeof(struct aurora_ioctl_vm_bind),
+                           AURORA_IOCTL_VM_F_ALLPERM, 0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_vm_bind *req =
+            (struct aurora_ioctl_vm_bind *)arg;
+        if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct shim_context *ctx =
+            aurora_shim_live_context(s, req->context_id);
+        if (ctx == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                         "unknown context %u",
+                                         req->context_id);
+        }
+        struct shim_bo *bo = find_live_bo(s, req->bo_handle);
+        if (bo == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                         "unknown BO handle %u",
+                                         req->bo_handle);
+        }
+        if (bo->owner_context_id != 0u &&
+            bo->owner_context_id != ctx->id) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_PERM,
+                "private BO handle %u belongs to context %u, not context %u",
+                bo->id, bo->owner_context_id, ctx->id);
+        }
+        uint32_t perm = req->hdr.flags != 0u ? req->hdr.flags
+                                             : AURORA_IOCTL_VM_F_ALLPERM;
+        if (!valid_cache_policy(req->cache_policy)) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_RANGE,
+                "cache policy %u is reserved (valid: 0..2)",
+                req->cache_policy);
+        }
+        if (req->vmid > 255u) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_RANGE,
+                                         "VMID %u exceeds the 8-bit field",
+                                         req->vmid);
+        }
+        uint32_t vmid = req->vmid != 0u
+                            ? req->vmid
+                            : (ctx->pt_root != 0u && ctx->vm_vmid != 0u
+                                   ? ctx->vm_vmid
+                                   : ctx->asid);
+        if (req->size == 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL, "VM bind size must be non-zero");
+        }
+        if ((req->va & (SHIM_PAGE_BYTES - 1u)) != 0u ||
+            (req->bo_offset & (SHIM_PAGE_BYTES - 1u)) != 0u ||
+            (req->size & (SHIM_PAGE_BYTES - 1u)) != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL,
+                "VM va/bo_offset/size must be 4 KiB aligned");
+        }
+        if (req->va >= AURORA_IOCTL_VM_VA_LIMIT ||
+            req->size > AURORA_IOCTL_VM_VA_LIMIT - req->va) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_FAULT,
+                "VM range [0x%llx,+0x%llx) exceeds the 40-bit VA limit",
+                (unsigned long long)req->va,
+                (unsigned long long)req->size);
+        }
+        if (req->bo_offset > bo->size ||
+            req->size > bo->size - req->bo_offset) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_FAULT,
+                "VM range [offset 0x%llx,+0x%llx) exceeds BO size %llu",
+                (unsigned long long)req->bo_offset,
+                (unsigned long long)req->size,
+                (unsigned long long)bo->size);
+        }
+        if (req->pt_size != 0u &&
+            req->pt_size != AURORA_IOCTL_VM_PT_ROOT_BYTES) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_RANGE,
+                "page-table root size %u is unsupported (only %u-byte Sv39 "
+                "root pages)",
+                req->pt_size, AURORA_IOCTL_VM_PT_ROOT_BYTES);
+        }
+        if (req->pt_root != 0u &&
+            req->pt_size != AURORA_IOCTL_VM_PT_ROOT_BYTES) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL,
+                "explicit pt_root requires pt_size == %u",
+                AURORA_IOCTL_VM_PT_ROOT_BYTES);
+        }
+        if (req->pt_root != 0u) {
+            if ((req->pt_root & (SHIM_PAGE_BYTES - 1u)) != 0u) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_INVAL,
+                    "pt_root 0x%llx is not 4 KiB aligned",
+                    (unsigned long long)req->pt_root);
+            }
+            if (req->pt_root >= (uint64_t)SHIM_MEM_BYTES ||
+                req->pt_root > (uint64_t)SHIM_MEM_BYTES - SHIM_PAGE_BYTES) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_FAULT,
+                    "pt_root 0x%llx is outside the 256 MiB device image",
+                    (unsigned long long)req->pt_root);
+            }
+        }
+        if (ctx->pt_root != 0u) {
+            if (req->pt_root != 0u && req->pt_root != ctx->pt_root) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_BUSY,
+                    "context %u already uses page-table root 0x%llx",
+                    ctx->id, (unsigned long long)ctx->pt_root);
+            }
+            if (vmid != ctx->vm_vmid) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_BUSY,
+                    "context %u already uses VMID %u (requested %u)", ctx->id,
+                    ctx->vm_vmid, vmid);
+            }
+            if (ctx->vm_mapping_count != 0u &&
+                req->cache_policy != ctx->vm_cache_policy) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_BUSY,
+                    "context %u VM mappings already use cache policy %u",
+                    ctx->id, ctx->vm_cache_policy);
+            }
+        }
+        for (unsigned i = 0; i < AURORA_IOCTL_MAX_VM_MAPPINGS; i++) {
+            const struct shim_vm_map *m = &ctx->vm_maps[i];
+            if (!m->used) {
+                continue;
+            }
+            if (req->va < m->va + m->size && m->va < req->va + req->size) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_BUSY,
+                    "VM range [0x%llx,+0x%llx) overlaps mapping "
+                    "[0x%llx,+0x%llx)",
+                    (unsigned long long)req->va,
+                    (unsigned long long)req->size,
+                    (unsigned long long)m->va,
+                    (unsigned long long)m->size);
+            }
+        }
+        int map_slot = -1;
+        for (int i = 0; i < (int)AURORA_IOCTL_MAX_VM_MAPPINGS; i++) {
+            if (!ctx->vm_maps[i].used) {
+                map_slot = i;
+                break;
+            }
+        }
+        if (map_slot < 0) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_NOMEM,
+                "context %u VM mapping table full (max %u)", ctx->id,
+                AURORA_IOCTL_MAX_VM_MAPPINGS);
+        }
+        uint64_t old_root = ctx->pt_root;
+        uint32_t old_pt_size = ctx->pt_size;
+        uint32_t old_vmid = ctx->vm_vmid;
+        uint32_t old_policy = ctx->vm_cache_policy;
+        bool old_enabled = ctx->vm_enabled;
+        uint32_t old_map_count = ctx->vm_mapping_count;
+        bool new_root = false;
+        uint64_t root = ctx->pt_root;
+        if (root == 0u) {
+            if (req->pt_root != 0u) {
+                rc = reserve_device_pages(s, req->pt_root, SHIM_PAGE_BYTES);
+                if (rc != AURORA_IOCTL_OK) {
+                    return rc;
+                }
+                root = req->pt_root;
+            } else {
+                rc = alloc_device_pages(s, SHIM_PAGE_BYTES, &root);
+                if (rc != AURORA_IOCTL_OK) {
+                    return rc;
+                }
+            }
+            new_root = true;
+        }
+        struct vm_pt_txn txn;
+        memset(&txn, 0, sizeof(txn));
+        uint64_t bo_pa = bo->addr + req->bo_offset;
+        rc = vm_install_range(s, ctx, &txn, root, req->va, bo_pa, req->size,
+                              perm);
+        if (rc != AURORA_IOCTL_OK) {
+            vm_txn_rollback(s, &txn);
+            if (new_root) {
+                release_device_pages(s, root, SHIM_PAGE_BYTES);
+            }
+            return rc;
+        }
+        uint32_t bo_slot = (uint32_t)(bo - s->bos);
+        struct shim_vm_map *m = &ctx->vm_maps[map_slot];
+        memset(m, 0, sizeof(*m));
+        m->used = true;
+        m->va = req->va;
+        m->size = req->size;
+        m->bo_offset = req->bo_offset;
+        m->bo_slot = bo_slot;
+        m->flags = perm;
+        m->cache_policy = req->cache_policy;
+        ctx->pt_root = root;
+        ctx->pt_size = AURORA_IOCTL_VM_PT_ROOT_BYTES;
+        ctx->vm_vmid = vmid;
+        ctx->vm_cache_policy = req->cache_policy;
+        ctx->vm_mapping_count = old_map_count + 1u;
+        ctx->vm_enabled = true;
+        bo->vm_count++;
+        rc = s->ops->vm_program(s, ctx);
+        if (rc != AURORA_IOCTL_OK) {
+            bo->vm_count--;
+            memset(m, 0, sizeof(*m));
+            ctx->pt_root = old_root;
+            ctx->pt_size = old_pt_size;
+            ctx->vm_vmid = old_vmid;
+            ctx->vm_cache_policy = old_policy;
+            ctx->vm_mapping_count = old_map_count;
+            ctx->vm_enabled = old_enabled;
+            vm_txn_rollback(s, &txn);
+            if (new_root) {
+                release_device_pages(s, root, SHIM_PAGE_BYTES);
+            }
+            return rc;
+        }
+        vm_txn_commit(ctx, &txn);
+        req->pt_root = root;
+        req->pt_size = AURORA_IOCTL_VM_PT_ROOT_BYTES;
+        req->vmid = vmid;
+        req->mapping_count = ctx->vm_mapping_count;
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_VM_UNBIND: {
+        int rc = check_hdr(s, hdr, sizeof(struct aurora_ioctl_vm_unbind), 0u,
+                           0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_vm_unbind *req =
+            (struct aurora_ioctl_vm_unbind *)arg;
+        if ((rc = check_reserved(s, &req->reserved0, 1u)) != AURORA_IOCTL_OK ||
+            (rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct shim_context *ctx =
+            aurora_shim_live_context(s, req->context_id);
+        if (ctx == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                         "unknown context %u",
+                                         req->context_id);
+        }
+        if (req->size == 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL, "VM unbind size must be non-zero");
+        }
+        if ((req->va & (SHIM_PAGE_BYTES - 1u)) != 0u ||
+            (req->size & (SHIM_PAGE_BYTES - 1u)) != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL,
+                "VM unbind va/size must be 4 KiB aligned");
+        }
+        if (req->va >= AURORA_IOCTL_VM_VA_LIMIT ||
+            req->size > AURORA_IOCTL_VM_VA_LIMIT - req->va) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_FAULT,
+                "VM unbind range exceeds the 40-bit VA limit");
+        }
+        int map_slot = -1;
+        for (int i = 0; i < (int)AURORA_IOCTL_MAX_VM_MAPPINGS; i++) {
+            if (ctx->vm_maps[i].used && ctx->vm_maps[i].va == req->va &&
+                ctx->vm_maps[i].size == req->size) {
+                map_slot = i;
+                break;
+            }
+        }
+        if (map_slot < 0) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_NOENT,
+                "no exact VM mapping [0x%llx,+0x%llx) in context %u",
+                (unsigned long long)req->va,
+                (unsigned long long)req->size, ctx->id);
+        }
+        struct shim_vm_map saved_map = ctx->vm_maps[map_slot];
+        uint32_t old_count = ctx->vm_mapping_count;
+        uint32_t old_policy = ctx->vm_cache_policy;
+        bool old_enabled = ctx->vm_enabled;
+        struct shim_bo *bo = NULL;
+        if (saved_map.bo_slot < AURORA_IOCTL_MAX_BUFFER_OBJECTS) {
+            bo = &s->bos[saved_map.bo_slot];
+        }
+        struct vm_pt_txn txn;
+        memset(&txn, 0, sizeof(txn));
+        rc = vm_clear_range(s, ctx, &txn, ctx->pt_root, req->va, req->size);
+        if (rc != AURORA_IOCTL_OK) {
+            vm_txn_rollback(s, &txn);
+            return rc;
+        }
+        memset(&ctx->vm_maps[map_slot], 0, sizeof(ctx->vm_maps[map_slot]));
+        ctx->vm_mapping_count = old_count - 1u;
+        ctx->vm_enabled = ctx->vm_mapping_count != 0u;
+        if (ctx->vm_mapping_count == 0u) {
+            ctx->vm_cache_policy = 0u;
+        }
+        if (bo != NULL && bo->vm_count > 0u) {
+            bo->vm_count--;
+        }
+        rc = s->ops->vm_program(s, ctx);
+        if (rc != AURORA_IOCTL_OK) {
+            if (bo != NULL) {
+                bo->vm_count++;
+            }
+            vm_txn_rollback(s, &txn);
+            ctx->vm_maps[map_slot] = saved_map;
+            ctx->vm_mapping_count = old_count;
+            ctx->vm_cache_policy = old_policy;
+            ctx->vm_enabled = old_enabled;
+            (void)s->ops->vm_program(s, ctx);
+            return rc;
+        }
+        free(txn.saves);
+        req->mapping_count = ctx->vm_mapping_count;
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_VM_QUERY: {
+        int rc = check_hdr(s, hdr, sizeof(struct aurora_ioctl_vm_query), 0u,
+                           0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_vm_query *req =
+            (struct aurora_ioctl_vm_query *)arg;
+        if ((rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct shim_context *ctx =
+            aurora_shim_live_context(s, req->context_id);
+        if (ctx == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                         "unknown context %u",
+                                         req->context_id);
+        }
+        req->state_flags = ctx->vm_mapping_count != 0u
+                               ? AURORA_IOCTL_VM_STATE_ENABLED
+                               : 0u;
+        req->pt_root = ctx->pt_root;
+        req->pt_size = ctx->pt_root != 0u ? ctx->pt_size : 0u;
+        req->vmid = ctx->vm_vmid;
+        req->asid = ctx->asid;
+        req->cache_policy = ctx->vm_cache_policy;
+        req->mapping_count = ctx->vm_mapping_count;
+        return AURORA_IOCTL_OK;
+    }
     default:
         return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOSYS,
                                      "unsupported ioctl request 0x%x",
@@ -2071,6 +3237,107 @@ int aurora_shim_msi_query(aurora_shim *s,
     }
     FILL_HDR(out, struct aurora_ioctl_msi_query);
     return aurora_shim_ioctl(s, AURORA_IOCTL_MSI_QUERY, out);
+}
+
+int aurora_shim_bo_alloc(aurora_shim *s, uint32_t context_id, uint64_t size,
+                         uint32_t flags, uint32_t cache_policy,
+                         struct aurora_ioctl_bo_alloc *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR(out, struct aurora_ioctl_bo_alloc);
+    out->hdr.flags = flags;
+    out->context_id = context_id;
+    out->size = size;
+    out->cache_policy = cache_policy;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_BO_ALLOC, out);
+}
+
+int aurora_shim_bo_free(aurora_shim *s, uint32_t handle) {
+    struct aurora_ioctl_bo_free req;
+    FILL_HDR(&req, struct aurora_ioctl_bo_free);
+    req.handle = handle;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_BO_FREE, &req);
+}
+
+int aurora_shim_bo_query(aurora_shim *s, uint32_t handle,
+                         struct aurora_ioctl_bo_query *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR(out, struct aurora_ioctl_bo_query);
+    out->handle = handle;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_BO_QUERY, out);
+}
+
+int aurora_shim_bo_mmap(aurora_shim *s, uint32_t handle, uint64_t offset,
+                        uint64_t size, struct aurora_ioctl_bo_mmap *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR(out, struct aurora_ioctl_bo_mmap);
+    out->handle = handle;
+    out->offset = offset;
+    out->size = size;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_BO_MMAP, out);
+}
+
+int aurora_shim_bo_munmap(aurora_shim *s, uint32_t handle, uint64_t offset,
+                          uint64_t size,
+                          struct aurora_ioctl_bo_munmap *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR(out, struct aurora_ioctl_bo_munmap);
+    out->handle = handle;
+    out->offset = offset;
+    out->size = size;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_BO_MUNMAP, out);
+}
+
+int aurora_shim_vm_bind(aurora_shim *s, uint32_t context_id,
+                        uint32_t bo_handle, uint64_t va, uint64_t bo_offset,
+                        uint64_t size, uint32_t flags, uint32_t cache_policy,
+                        uint32_t vmid, uint64_t pt_root, uint32_t pt_size,
+                        struct aurora_ioctl_vm_bind *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR(out, struct aurora_ioctl_vm_bind);
+    out->hdr.flags = flags;
+    out->context_id = context_id;
+    out->bo_handle = bo_handle;
+    out->va = va;
+    out->bo_offset = bo_offset;
+    out->size = size;
+    out->cache_policy = cache_policy;
+    out->vmid = vmid;
+    out->pt_root = pt_root;
+    out->pt_size = pt_size;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_VM_BIND, out);
+}
+
+int aurora_shim_vm_unbind(aurora_shim *s, uint32_t context_id, uint64_t va,
+                          uint64_t size,
+                          struct aurora_ioctl_vm_unbind *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR(out, struct aurora_ioctl_vm_unbind);
+    out->context_id = context_id;
+    out->va = va;
+    out->size = size;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_VM_UNBIND, out);
+}
+
+int aurora_shim_vm_query(aurora_shim *s, uint32_t context_id,
+                         struct aurora_ioctl_vm_query *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR(out, struct aurora_ioctl_vm_query);
+    out->context_id = context_id;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_VM_QUERY, out);
 }
 
 int aurora_shim_mem_write(aurora_shim *s, uint64_t addr, const void *buf,

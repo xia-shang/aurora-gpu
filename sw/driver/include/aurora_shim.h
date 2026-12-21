@@ -1,5 +1,5 @@
 /*
- * Aurora GPU bounded userspace submission shim (G7.5a).
+ * Aurora GPU bounded userspace submission shim (G7.5a/G7.5c).
  *
  * SPDX-License-Identifier: Apache-2.0
  *
@@ -21,10 +21,15 @@
  * Doorbell generation to the host-tracked value.  A kernel backend would
  * instead keep MMIO live and wait on the real fence IRQ.
  *
+ * G7.5c adds bounded buffer objects with handle lookup/export metadata and
+ * CPU mmap offset bounds, plus per-context Sv39 VM bind/unbind that builds
+ * real page tables in the flat device image and programs the existing
+ * CP_CTX_PT_* / L2_POLICY_CTL registers.  Contexts with no VM bindings keep
+ * the legacy physical-address pass-through profile unchanged.
+ *
  * Memory helpers (aurora_shim_mem_write/read) stage/read the flat 256 MiB
- * device image used by the bring-up transport.  They are not part of the
- * bounded ioctl ABI; a production kernel module would replace them with
- * buffer-object/VM ioctls (documented as not implemented in this slice).
+ * device image used by the bring-up transport.  They remain debug/test
+ * helpers, not substitutes for the BO/VM ioctls.
  */
 #ifndef AURORA_SHIM_H
 #define AURORA_SHIM_H
@@ -120,6 +125,30 @@ int aurora_shim_msi_ack(aurora_shim *s, uint32_t mask,
                         struct aurora_ioctl_msi_ack *out);
 int aurora_shim_msi_query(aurora_shim *s,
                           struct aurora_ioctl_msi_query *out);
+
+/* G7.5c buffer objects, CPU mmap bounds and virtual memory. */
+int aurora_shim_bo_alloc(aurora_shim *s, uint32_t context_id, uint64_t size,
+                         uint32_t flags, uint32_t cache_policy,
+                         struct aurora_ioctl_bo_alloc *out);
+int aurora_shim_bo_free(aurora_shim *s, uint32_t handle);
+int aurora_shim_bo_query(aurora_shim *s, uint32_t handle,
+                         struct aurora_ioctl_bo_query *out);
+int aurora_shim_bo_mmap(aurora_shim *s, uint32_t handle, uint64_t offset,
+                        uint64_t size, struct aurora_ioctl_bo_mmap *out);
+int aurora_shim_bo_munmap(aurora_shim *s, uint32_t handle, uint64_t offset,
+                          uint64_t size,
+                          struct aurora_ioctl_bo_munmap *out);
+
+int aurora_shim_vm_bind(aurora_shim *s, uint32_t context_id,
+                        uint32_t bo_handle, uint64_t va, uint64_t bo_offset,
+                        uint64_t size, uint32_t flags, uint32_t cache_policy,
+                        uint32_t vmid, uint64_t pt_root, uint32_t pt_size,
+                        struct aurora_ioctl_vm_bind *out);
+int aurora_shim_vm_unbind(aurora_shim *s, uint32_t context_id, uint64_t va,
+                          uint64_t size,
+                          struct aurora_ioctl_vm_unbind *out);
+int aurora_shim_vm_query(aurora_shim *s, uint32_t context_id,
+                         struct aurora_ioctl_vm_query *out);
 
 /* Bring-up flat-image helpers (not ioctls; see file header). */
 int aurora_shim_mem_write(aurora_shim *s, uint64_t addr, const void *buf,
