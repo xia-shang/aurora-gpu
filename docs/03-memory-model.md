@@ -1123,8 +1123,10 @@ requester ports and is integrated for every CU's single TMU (fast 1-CU and
 wide 2-CU models); physical 4-TMU sampler replication (G6.6s instead adds an
 opt-in bounded four-slice requester front-end over one sampler/cache; G6.6q.3
 adds a bounded shared read-only L0 texture line cache over shared L1T), a
-shared instruction cache (the shared read-only L0/L1T texture-side half now
-exists opt-in) and MMU-translated texture addresses remain open, and the TMU's physical reads
+private-L1I-plus-shared-L0I hierarchy (the shared read-only L0 instruction-line
+cache landed opt-in in G6.6q.4a; the shared read-only L0/L1T texture-side half
+landed in G6.6q.3) and MMU-translated texture addresses remain open, and the
+TMU's physical reads
 remain bounded by the descriptor fields like the rest of the bring-up memory
 paths.
 
@@ -1148,9 +1150,10 @@ slice: four requester context slots share one sampler datapath, not four
 physical TMU pipelines.  Per-slot `reqs`, `resps`, `texels` and `faults` plus
 aggregate request-stall, issue-wait and response-stall cycles are exposed in
 the disjoint `TMU_SLICE_*` window (`0x2160..0x21bf`; see `docs/perf.md`).
-Physical four-TMU/SM replication and a shared instruction cache remain open
-(the opt-in bounded shared read-only L0 texture line cache above landed in
-G6.6q.3).
+Physical four-TMU/SM replication and a private-L1I-plus-shared-L0I hierarchy
+remain open (the opt-in bounded shared read-only L0 texture line cache above
+landed in G6.6q.3 and the shared read-only L0 instruction-line cache landed
+in G6.6q.4a).
 
 **G6.6q.3 opt-in shared read-only L0 texture line cache (`sharedL0t`,
 `AURORA_SHARED_L0T=1`, requires `sharedL1t`).** `SharedL0TextureCache.scala`
@@ -1197,9 +1200,52 @@ and the per-request tag/line ABI remains the existing 64-byte line path.
 zero, and preserves the private per-CU 4 KiB cache, shared L1T-only profile and
 every checked-in cycle contract.
 
+**G6.6q.4a opt-in shared read-only L0 instruction-line cache (`sharedL0i`,
+`AURORA_SHARED_L0I=1`).** `SharedL0InstructionCache.scala` adds one bounded
+top-level read-only instruction-line cache shared by all CU instruction fetch
+requesters. The default geometry is 2 KiB, 2-way, 16 sets of 64-byte lines,
+exact per-set LRU and 2 MSHRs
+(`AuroraConfig.sharedL0iBytes/sharedL0iWays/sharedL0iMshrEntries`; environment
+overrides `AURORA_SHARED_L0I_BYTES`, `AURORA_SHARED_L0I_WAYS` in {1,2,4},
+`AURORA_SHARED_L0I_MSHRS` in 2..8). Each requester port sends a tagged line
+lookup (`addr`, 8-bit `tag`); the service arbitrates round-robin with
+backpressure, serves cross-port hits and hit-under-miss, merges same-line
+misses into shared MSHRs, and returns one tagged response (`line`, echoed
+`tag`, `src` port index) per accepted lookup. Per-port 8-entry response FIFOs
+and outstanding caps backpressure requests instead of dropping them, fills
+drain one tagged response per cycle, and the cache is retained across
+workgroup launches. The tag is the physical 64-byte line address plus set
+index; the opt-in CU adapter turns each core `ICacheReq` (`paddr`/`pc`) into a
+line lookup and extracts the requested 64-bit instruction pair from the
+returned line, preserving exact fetch and in-order reply semantics.
+
+In the opt-in profile the top-level service is the CU instruction-fetch path:
+the per-CU private L1I is not elaborated and misses issue one tagged
+downstream line lookup through `SharedL0ILineBridge` on a read-only memory
+master appended to the merged arbiter/L2 stream. Coherence is explicit: host
+coherent-write apertures and snooped device writes (STG/COPY/FILL/ROP leaving
+the merged arbiter) line-invalidate matching resident lines and poison
+matching in-flight fills so stale instructions are never installed while
+already-accepted pre-invalidate responses complete; `L2_CTL` invalidate and
+`L0I_SHARED_CTL` bit1 globally invalidate all resident lines/MSHRs/queues;
+`L0I_SHARED_CTL` bit0 performs an L0-only invalidate that drains/discards an
+in-flight downstream lookup without leak/install. The disjoint host window
+`L0I_SHARED_*` (`0x2840..0x289f`, 24 words; see `docs/perf.md` §3.18c)
+exposes geometry, aggregate requests/hits/misses/merges/MSHR-full/fills/
+evictions, downstream line requests/bytes, global and host/device line
+invalidations, invalidated lines, fill poisoning, hit-under-miss and
+response/downstream/arbitration stall cycles. Default `sharedL0i=false`
+elaborates none of it, keeps the per-CU L1I path, CU/block/top ABI and all
+checked-in cycle contracts, and reads the window as zero. Unsupported
+combinations (MMU/shared-MMU fetch translation, shared L1T/L0T, banked
+RF/operand collector, scalar export, multi-slice TMU, wide ROP, TLB
+invalidation, L2 extension/pipe/slices/sector-fill/memory-controller profiles)
+are rejected loudly at elaboration and by the build profile guard. This is a
+bounded shared L0 instruction-line service with one downstream line port, not
+a private-L1I-plus-L0I hierarchy, not physical four-TMU/sampler replication,
+not MMU-translated texture addresses, and fixed 64-byte lines remain.
 
 
-### 3.6a Robust buffer access, null descriptors and image descriptor arrays (G5.4)
 
 The flat device memory model is unchanged: no new address space, cache or ISA
 instruction is introduced.  `robustBufferAccess` and

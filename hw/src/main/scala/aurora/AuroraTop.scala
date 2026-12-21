@@ -170,11 +170,27 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val sharedL0Opt =
     if (c.sharedL0t) Some(Module(new SharedL0TextureCache(c, c.numCU)))
     else None
-  // G4.5: the MCU aperture adds a device-IOMMU page walker and a PASID-table
-  // loader master (the aperture data itself still leaves on `mcu.io.mem`).
+  // G6.6q.4a opt-in shared read-only L0 instruction-line cache.  Each CU's
+  // instruction fetch is routed to this one top-level tagged service and its
+  // single downstream line-lookup port is bridged to one read-only memory
+  // master appended after every pre-existing arbiter master.
+  val sharedL0iOpt =
+    if (c.sharedL0i) Some(Module(new SharedL0InstructionCache(c, c.numCU)))
+    else None
+  val sharedL0iBridgeOpt =
+    if (c.sharedL0i) Some(Module(new SharedL0ILineBridge(c))) else None
+  sharedL0iOpt.foreach { l0i =>
+    val b = sharedL0iBridgeOpt.get
+    b.io.req.valid := l0i.io.downReq.valid
+    b.io.req.bits := l0i.io.downReq.bits
+    l0i.io.downReq.ready := b.io.req.ready
+    l0i.io.downResp.valid := b.io.resp.valid
+    l0i.io.downResp.bits := b.io.resp.bits
+    b.io.resp.ready := l0i.io.downResp.ready
+  }
   val sharedTexArbSlot = cuMasters + 9 + c.numCU
   val gfxS2ArbSlot =
-    cuMasters + 9 + c.numCU + (if (c.sharedL1t) 1 else 0)
+    sharedTexArbSlot + (if (c.sharedL1t) 1 else 0)
   // A5d asynchronous COPY/FILL DMA engine: its own physical-line master,
   // appended after every pre-existing master so the default round-robin
   // order (and every legacy cycle contract) is preserved while disabled.
@@ -186,7 +202,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // disabled at reset.
   val pdm = Module(new ProtectedDoorbell(c))
   val pdmArbSlot = dmaArbSlot + 1
-  val arb = Module(new MemArbiter(c, pdmArbSlot + 1))
+  val sharedL0iArbSlot = pdmArbSlot + 1
+  val arb = Module(new MemArbiter(c, sharedL0iArbSlot + 1))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -223,6 +240,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   arb.io.in(gfxS2ArbSlot) <> gfx.io.mmuMemS2
   arb.io.in(dmaArbSlot) <> dma.io.mem
   arb.io.in(pdmArbSlot) <> pdm.io.mem
+  sharedL0iBridgeOpt match {
+    case Some(b) => arb.io.in(sharedL0iArbSlot) <> b.io.mem
+    case None =>
+      arb.io.in(sharedL0iArbSlot).req.valid := false.B
+      arb.io.in(sharedL0iArbSlot).req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+      arb.io.in(sharedL0iArbSlot).resp.ready := false.B
+  }
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
@@ -464,6 +488,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   sharedL1tCtlInvalidate := false.B
   val sharedL0tCtlInvalidate = RegInit(false.B)
   sharedL0tCtlInvalidate := false.B
+  val sharedL0iCtlLocal = RegInit(false.B)
+  sharedL0iCtlLocal := false.B
+  val sharedL0iCtlGlobal = RegInit(false.B)
+  sharedL0iCtlGlobal := false.B
   val kernelSeq = RegInit(0.U(8.W))
   val perfGridStart = RegInit(0.U(64.W))
   val perfGridCycles = RegInit(0.U(32.W))
@@ -1259,6 +1287,34 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         st.io.resp(i).ready := cresp.ready
         cus(i).io.sharedTexStats.get := st.io.portStats(i)
       }
+    }
+  }
+  // G6.6q.4a shared L0 instruction-line cache control and coherence.
+  val sharedL0iCohPrev = RegInit(false.B)
+  sharedL0iCohPrev := io.coh.valid
+  val sharedL0iHostLineInv = io.coh.valid && !sharedL0iCohPrev
+  val sharedL0iWriteSnoop = arb.io.out.req.valid &&
+    arb.io.out.req.ready && arb.io.out.req.bits.write
+  val sharedL0iGlobalInv = l2HostInvalidate || sharedL0iCtlGlobal
+  sharedL0iOpt.foreach { l0i =>
+    l0i.io.invalidate := sharedL0iGlobalInv
+    l0i.io.invalidateLocal := sharedL0iCtlLocal && !sharedL0iGlobalInv
+    l0i.io.invalidateAddr :=
+      Mux(sharedL0iHostLineInv, io.coh.addr, arb.io.out.req.bits.addr)
+    l0i.io.invalidateAddrValid := sharedL0iHostLineInv || sharedL0iWriteSnoop
+    l0i.io.invalidateAddrKind :=
+      Mux(sharedL0iHostLineInv, 1.U(2.W), 2.U(2.W))
+    l0i.io.perfClear := perfClear
+    for (i <- 0 until c.numCU) {
+      val creq = cus(i).io.sharedL0iReq.get
+      val cresp = cus(i).io.sharedL0iResp.get
+      l0i.io.req(i).valid := creq.valid
+      l0i.io.req(i).bits := creq.bits
+      creq.ready := l0i.io.req(i).ready
+      cresp.valid := l0i.io.resp(i).valid
+      cresp.bits := l0i.io.resp(i).bits
+      l0i.io.resp(i).ready := cresp.ready
+      cus(i).io.sharedL0iStats.get := l0i.io.portStats(i)
     }
   }
   val l2RawFlushDone = l2.map(_.io.flushDone).getOrElse(false.B)
@@ -2247,6 +2303,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.L0T_SHARED_CTL.U(16.W)) {
         when(c.sharedL0t.B && io.host.wdata(0)) {
           sharedL0tCtlInvalidate := true.B
+        }
+      }
+      is(HostRegs.L0I_SHARED_CTL.U(16.W)) {
+        when(c.sharedL0i.B) {
+          when(io.host.wdata(0)) { sharedL0iCtlLocal := true.B }
+          when(io.host.wdata(1)) { sharedL0iCtlGlobal := true.B }
         }
       }
       is(HostRegs.FB_BASE.U(16.W)) { fbBase := io.host.wdata }
@@ -3635,6 +3697,48 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
     }
   }
+  // G6.6q.4a shared read-only L0 instruction-line cache evidence window
+  // (0x2840..0x289f). Reads return zero unless the opt-in L0I service is
+  // elaborated.
+  val l0iInGlobal = c.sharedL0i.B &&
+    io.host.addr >= HostRegs.L0I_SHARED_BASE.U &&
+    io.host.addr < HostRegs.L0I_SHARED_END.U
+  val l0iRdata = WireDefault(0.U(32.W))
+  sharedL0iOpt.foreach { l0i =>
+    val s = l0i.io.stats
+    when(l0iInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0x40.U) {
+          l0iRdata := Cat(0.U(24.W), c.numCU.U(4.W), 0.U(3.W),
+            c.sharedL0i.B)
+        }
+        is(0x44.U) { l0iRdata := c.sharedL0iBytes.U(32.W) }
+        is(0x48.U) { l0iRdata :=
+          (c.sharedL0iBytes / (64 * c.sharedL0iWays)).U(32.W) }
+        is(0x4c.U) { l0iRdata := c.sharedL0iWays.U(32.W) }
+        is(0x50.U) { l0iRdata := c.sharedL0iMshrEntries.U(32.W) }
+        is(0x54.U) { l0iRdata := s.reqs }
+        is(0x58.U) { l0iRdata := s.hits }
+        is(0x5c.U) { l0iRdata := s.misses }
+        is(0x60.U) { l0iRdata := s.merges }
+        is(0x64.U) { l0iRdata := s.mshrFullCycles }
+        is(0x68.U) { l0iRdata := s.fills }
+        is(0x6c.U) { l0iRdata := s.evictions }
+        is(0x70.U) { l0iRdata := s.downReqs }
+        is(0x74.U) { l0iRdata := s.downBytes }
+        is(0x78.U) { l0iRdata := s.invalidations }
+        is(0x7c.U) { l0iRdata := s.lineInvalidations }
+        is(0x80.U) { l0iRdata := s.hostInvalidations }
+        is(0x84.U) { l0iRdata := s.writeInvalidations }
+        is(0x88.U) { l0iRdata := s.invalidatedLines }
+        is(0x8c.U) { l0iRdata := s.fillPoisoned }
+        is(0x90.U) { l0iRdata := s.hitUnderMiss }
+        is(0x94.U) { l0iRdata := s.respStallCycles }
+        is(0x98.U) { l0iRdata := s.downStallCycles }
+        is(0x9c.U) { l0iRdata := s.arbStallCycles }
+      }
+    }
+  }
   // G6.6s opt-in multi-slice texture requester evidence window
   // (0x2160..0x21bf). Reads return zero when the profile is not elaborated.
   // Header: CTL/SLICES/CUS/REQS/RESPS/TEXELS/FAULTS/STALLS. Per-slice slots
@@ -4047,8 +4151,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       Mux(dmaInGlobal, dma.io.host.rdata,
         Mux(mcuSel, mcu.io.host.rdata,
           Mux(rfInGlobal, rfRdata,
-            Mux(l0tInGlobal, l0tRdata,
-              Mux(tmuSliceInGlobal, tmuSliceRdata,
+            Mux(l0iInGlobal, l0iRdata,
+              Mux(l0tInGlobal, l0tRdata,
+                Mux(tmuSliceInGlobal, tmuSliceRdata,
                 Mux(scalarWindowSel, scalarRdata,
                 Mux(perfInGlobal || perfInCu, perfRdata,
                   Mux(gpuFenceInGlobal, gpuFenceRdata,
@@ -4063,7 +4168,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
                                     l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
                                     l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
                                     l2ScrubInGlobal,
-                                    l2Rdata, hostRdata)))))))))))))))))
+                                    l2Rdata, hostRdata))))))))))))))))))
     r
   }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))

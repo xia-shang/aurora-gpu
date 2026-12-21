@@ -268,6 +268,19 @@ class TestHostMmioWindows(unittest.TestCase):
             "L0T_SHARED_HIT_UNDER_MISS", "L0T_SHARED_RESP_STALL_CYCLES",
             "L0T_SHARED_L1_STALL_CYCLES", "L0T_SHARED_ARB_STALL_CYCLES",
             "L0T_SHARED_END",
+            "L0I_SHARED_BASE", "L0I_SHARED_CTL", "L0I_SHARED_CAPACITY",
+            "L0I_SHARED_SETS", "L0I_SHARED_WAYS", "L0I_SHARED_MSHRS",
+            "L0I_SHARED_REQS", "L0I_SHARED_HITS", "L0I_SHARED_MISSES",
+            "L0I_SHARED_MERGES", "L0I_SHARED_MSHR_FULL", "L0I_SHARED_FILLS",
+            "L0I_SHARED_EVICTIONS", "L0I_SHARED_DOWN_REQS",
+            "L0I_SHARED_DOWN_BYTES", "L0I_SHARED_INVALIDATIONS",
+            "L0I_SHARED_LINE_INVALIDATIONS",
+            "L0I_SHARED_HOST_INVALIDATIONS",
+            "L0I_SHARED_WRITE_INVALIDATIONS",
+            "L0I_SHARED_INVALIDATED_LINES", "L0I_SHARED_FILL_POISONED",
+            "L0I_SHARED_HIT_UNDER_MISS", "L0I_SHARED_RESP_STALL_CYCLES",
+            "L0I_SHARED_DOWN_STALL_CYCLES", "L0I_SHARED_ARB_STALL_CYCLES",
+            "L0I_SHARED_END",
             "DMA_BASE", "DMA_CAP", "DMA_CTL", "DMA_CMD", "DMA_STATUS",
             "DMA_IRQ_STATUS", "DMA_IRQ_MASK", "DMA_IRQ_CLEAR",
             "DMA_RING_BASE_LO", "DMA_RING_BASE_HI", "DMA_RING_SIZE",
@@ -1924,6 +1937,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_MEMHINT_DMA_READ_REQS": "MEMHINT_DMA_READ_REQS",
             "REG_MEMHINT_DMA_WRITE_REQS": "MEMHINT_DMA_WRITE_REQS",
             "REG_MEMHINT_END": "MEMHINT_END",
+            "REG_L0I_SHARED_BASE": "L0I_SHARED_BASE",
+            "REG_L0I_SHARED_CTL": "L0I_SHARED_CTL",
+            "REG_L0I_SHARED_CAPACITY": "L0I_SHARED_CAPACITY",
+            "REG_L0I_SHARED_SETS": "L0I_SHARED_SETS",
+            "REG_L0I_SHARED_WAYS": "L0I_SHARED_WAYS",
+            "REG_L0I_SHARED_MSHRS": "L0I_SHARED_MSHRS",
+            "REG_L0I_SHARED_REQS": "L0I_SHARED_REQS",
+            "REG_L0I_SHARED_HITS": "L0I_SHARED_HITS",
+            "REG_L0I_SHARED_MISSES": "L0I_SHARED_MISSES",
+            "REG_L0I_SHARED_MERGES": "L0I_SHARED_MERGES",
+            "REG_L0I_SHARED_MSHR_FULL": "L0I_SHARED_MSHR_FULL",
+            "REG_L0I_SHARED_FILLS": "L0I_SHARED_FILLS",
+            "REG_L0I_SHARED_EVICTIONS": "L0I_SHARED_EVICTIONS",
+            "REG_L0I_SHARED_DOWN_REQS": "L0I_SHARED_DOWN_REQS",
+            "REG_L0I_SHARED_DOWN_BYTES": "L0I_SHARED_DOWN_BYTES",
+            "REG_L0I_SHARED_INVALIDATIONS": "L0I_SHARED_INVALIDATIONS",
+            "REG_L0I_SHARED_LINE_INVALIDATIONS": "L0I_SHARED_LINE_INVALIDATIONS",
+            "REG_L0I_SHARED_HOST_INVALIDATIONS": "L0I_SHARED_HOST_INVALIDATIONS",
+            "REG_L0I_SHARED_WRITE_INVALIDATIONS": "L0I_SHARED_WRITE_INVALIDATIONS",
+            "REG_L0I_SHARED_INVALIDATED_LINES": "L0I_SHARED_INVALIDATED_LINES",
+            "REG_L0I_SHARED_FILL_POISONED": "L0I_SHARED_FILL_POISONED",
+            "REG_L0I_SHARED_HIT_UNDER_MISS": "L0I_SHARED_HIT_UNDER_MISS",
+            "REG_L0I_SHARED_RESP_STALL_CYCLES": "L0I_SHARED_RESP_STALL_CYCLES",
+            "REG_L0I_SHARED_DOWN_STALL_CYCLES": "L0I_SHARED_DOWN_STALL_CYCLES",
+            "REG_L0I_SHARED_ARB_STALL_CYCLES": "L0I_SHARED_ARB_STALL_CYCLES",
+            "REG_L0I_SHARED_END": "L0I_SHARED_END",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(
@@ -2214,6 +2253,39 @@ class TestHostMmioWindows(unittest.TestCase):
             self.assertNotIn(addr, win, f"{name} overlaps the L0T window")
         self.assertGreaterEqual(self.regs["L0T_SHARED_BASE"], 0x2600)
         self.assertLessEqual(self.regs["L0T_SHARED_END"], 0x2660)
+
+    def test_l0i_shared_window_disjoint(self):
+        # G6.6q.4a opt-in shared read-only L0 instruction-cache window occupies
+        # the assigned free reservation 0x2840..0x289f (24 32-bit registers).
+        win = set(self.window("L0I_SHARED_BASE", "L0I_SHARED_END"))
+        self.assertEqual(len(win), 0x60)
+        self.assertEqual(self.regs["L0I_SHARED_BASE"], 0x2840)
+        self.assertEqual(self.regs["L0I_SHARED_CTL"], 0x2840)
+        self.assertEqual(self.regs["L0I_SHARED_CAPACITY"], 0x2844)
+        self.assertEqual(self.regs["L0I_SHARED_SETS"], 0x2848)
+        self.assertEqual(self.regs["L0I_SHARED_WAYS"], 0x284c)
+        self.assertEqual(self.regs["L0I_SHARED_MSHRS"], 0x2850)
+        self.assertEqual(self.regs["L0I_SHARED_DOWN_REQS"], 0x2870)
+        self.assertEqual(self.regs["L0I_SHARED_DOWN_STALL_CYCLES"], 0x2898)
+        self.assertEqual(self.regs["L0I_SHARED_ARB_STALL_CYCLES"], 0x289c)
+        self.assertEqual(self.regs["L0I_SHARED_END"], 0x28a0)
+        self.assertTrue(all(0x2840 <= a < 0x28a0 for a in win))
+        self.assertEqual(self.regs["DMAQ_END"], self.regs["L0I_SHARED_BASE"])
+        self.assertEqual(self.regs["L0I_SHARED_END"], self.regs["MEMHINT_BASE"])
+        blocks = {
+            "DMAQ": set(self.window("DMAQ_BASE", "DMAQ_END")),
+            "MEMHINT": set(self.window("MEMHINT_BASE", "MEMHINT_END")),
+            "L0T": set(self.window("L0T_SHARED_BASE", "L0T_SHARED_END")),
+            "L1T": set(self.window("L1T_SHARED_BASE", "L1T_SHARED_END")),
+            "L2X": set(self.window("L2X_BASE", "L2X_END")),
+            "SCALAR": set(self.window("SCALAR_BASE", "SCALAR_END")),
+        }
+        for name, block in blocks.items():
+            self.assertFalse(win & block, f"L0I window overlaps {name}")
+        for name, addr in self.regs.items():
+            if name.startswith("L0I_SHARED") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps the L0I window")
 
 
 if __name__ == "__main__":

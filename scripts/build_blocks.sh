@@ -162,6 +162,7 @@ CU_SOURCES=(
   "$SCALA/TextureUnit.scala"
   "$SCALA/TmuSlices.scala"
   "$SCALA/SharedTextureCache.scala"
+  "$SCALA/SharedL0InstructionCache.scala"
   "$SCALA/AstcDecode.scala"
   "$SCALA/SmemBank.scala"
   "$SCALA/Atomic.scala"

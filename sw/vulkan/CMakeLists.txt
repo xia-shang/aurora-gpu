@@ -1527,6 +1527,15 @@ if(AURORA_TMU_L0_SIM)
 else()
   set(AURORA_TMU_L0_SIM_BIN "${AURORA_ROOT}/build/obj_dir_shared_l1t_l0t_tmu4/aurora_sim")
 endif()
+# G6.6q.4a opt-in shared read-only L0 instruction-line cache simulator
+# (separate profile build/obj_dir_shared_l0i/aurora_sim; skip 77 when absent).
+set(AURORA_L0I_SIM "" CACHE FILEPATH
+    "Path to the opt-in shared-L0I aurora_sim (optional)")
+if(AURORA_L0I_SIM)
+  set(AURORA_L0I_SIM_BIN "${AURORA_L0I_SIM}")
+else()
+  set(AURORA_L0I_SIM_BIN "${AURORA_ROOT}/build/obj_dir_shared_l0i/aurora_sim")
+endif()
 add_test(NAME demo_vecadd_sim
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim.sh"
           "$<TARGET_FILE:aurora_vk_demo>"
@@ -2839,6 +2848,35 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(texture_tmu_l0_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
+
+  # G6.6q.4a opt-in shared read-only L0 instruction-line cache: config
+  # negative matrix, standalone four-port bench, full-RTL differential and
+  # default-window zero/ignored check.
+  add_test(NAME texture_l0i_config
+    COMMAND "${AURORA_ROOT}/scripts/sbt.sh" hw
+            "testOnly aurora.SharedL0ISpec")
+  set_tests_properties(texture_l0i_config PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    TIMEOUT 1200)
+  add_test(NAME texture_l0i_unit
+    COMMAND "${AURORA_ROOT}/tests/l0i/run.sh")
+  set_tests_properties(texture_l0i_unit PROPERTIES
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
+  add_test(NAME texture_l0i_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_l0i_sim.py"
+            --sim "${AURORA_L0I_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(texture_l0i_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+  add_test(NAME texture_l0i_window_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_l0i_sim.py"
+            --sim "${AURORA_SIM_BIN}" --mode window --skip-if-missing)
+  set_tests_properties(texture_l0i_window_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 600)
 
   # G6.6f: implicit texture LOD pixel test.  The direct RefBackend and RTL
   # images must be byte-identical across nearest/trilinear, both bias signs and

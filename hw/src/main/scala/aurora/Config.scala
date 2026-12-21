@@ -194,6 +194,21 @@ case class AuroraConfig(
     sharedL0tWays: Int = 2,
     /** Shared L0T MSHR fill entries (2..8). */
     sharedL0tMshrEntries: Int = 2,
+    /** G6.6q.4a: opt-in shared read-only L0 instruction-line cache
+      * (`AURORA_SHARED_L0I=1`, separate profile).  One bounded tagged service
+      * serves every CU's instruction fetch (default 2 KiB, 2-way, 16 sets of
+      * 64 B lines, exact LRU, 2 MSHRs) with cross-CU hits, same-line MSHR
+      * merges, hit-under-miss, per-port response FIFOs/backpressure, single
+      * downstream line lookup, fill poisoning, host/device line invalidation
+      * and global/L0-only invalidation.  Default false keeps the per-CU L1I
+      * path, CU/block/top ABI and every checked-in cycle contract unchanged. */
+    sharedL0i: Boolean = false,
+    /** Shared L0I capacity in bytes (default 2 KiB). */
+    sharedL0iBytes: Int = 2 * 1024,
+    /** Shared L0I associativity per set (1, 2 or 4). */
+    sharedL0iWays: Int = 2,
+    /** Shared L0I MSHR fill entries (2..8). */
+    sharedL0iMshrEntries: Int = 2,
     /** G6.6s: opt-in bounded four-slice texture requester context pool per CU
       * (`AURORA_TMU_SLICES=2|4` / `AURORA_TMU4=1`).  The default 1 keeps the
       * checked-in single-TMU-per-CU path and every cycle contract unchanged.
@@ -322,6 +337,33 @@ case class AuroraConfig(
   require(!sharedL0t || sharedL1t,
     "sharedL0t requires sharedL1t=true (bounded L0 over shared L1T hierarchy)")
   require(!sharedL0t || numCU <= 16, "sharedL0t supports up to 16 CU requester ports")
+  require(sharedL0iWays == 1 || sharedL0iWays == 2 || sharedL0iWays == 4,
+    "sharedL0iWays must be 1, 2 or 4")
+  require(sharedL0iMshrEntries >= 2 && sharedL0iMshrEntries <= 8,
+    "sharedL0iMshrEntries must be between 2 and 8")
+  require(sharedL0iBytes > 0 && sharedL0iBytes % (64 * sharedL0iWays) == 0,
+    "sharedL0iBytes must divide into 64 B x sharedL0iWays")
+  require({
+    val sets = sharedL0iBytes / (64 * sharedL0iWays)
+    sets >= 1 && (sets & (sets - 1)) == 0
+  }, "shared L0I set count must be a power of two")
+  require(!sharedL0i || numCU <= 16, "sharedL0i supports up to 16 CU requester ports")
+  require(!sharedL0i || !useMmu,
+    "sharedL0i does not support useMmu=true (instruction-fetch translation is a separate path)")
+  require(!sharedL0i || !sharedMmu,
+    "sharedL0i does not support sharedMmu")
+  require(!sharedL0i || !sharedL1t,
+    "sharedL0i is a separate opt-in profile; unsupported with sharedL1t/sharedL0t")
+  require(!sharedL0i || (rfBanks == 1 && operandCollectorEntries == 0),
+    "sharedL0i does not support banked RF or operand collector state")
+  require(!sharedL0i || !scalarExport,
+    "sharedL0i is a separate opt-in profile; unsupported with scalarExport")
+  require(!sharedL0i || (tmuSlices == 1 && !ropWide && !tlbInvalidation),
+    "sharedL0i is a separate opt-in profile; unsupported with tmuSlices/ropWide/tlbInvalidation")
+  require(!sharedL0i ||
+    (l2LineBytes == 64 && !l2CompBacking && !l2PolicySideband &&
+      l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !sectorFill && !memCtl),
+    "sharedL0i requires the default 64 B serial L2 path (unsupported with L2 extension, pipe, slice, sectorFill or memCtl)")
   require(tmuSlices == 1 || tmuSlices == 2 || tmuSlices == 4,
     "tmuSlices must be 1, 2 or 4 (bounded four texture request contexts per CU)")
   require(l2Slices >= 1 && l2Slices <= 16 &&

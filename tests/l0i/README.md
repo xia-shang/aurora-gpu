@@ -1,0 +1,27 @@
+# Shared L0 instruction-cache testbench (G6.6q.4a)
+
+`tests/l0i/run.sh` elaborates `SharedL0InstructionCache` with `aurora.L0IGen`
+and builds/runs `l0i_tb.cpp` with Verilator.  The bench drives four tagged
+requester ports against a tagged downstream L1I-style line-lookup model
+(default geometry: 2 KiB, 2-way, 16 sets of 64-byte instruction lines, 2
+MSHRs, exact LRU).
+
+Directed phases cover cold miss + cross-port hit, cross-port same-line MSHR
+merges, hit-under-miss, MSHR-full stalls, response-FIFO/outstanding
+backpressure, downstream request backpressure, exact 2-way LRU eviction,
+high-address/tag distinctness, host and device-write line invalidation,
+in-flight fill poisoning, global invalidate, L0-only local invalidate that
+drains/discards an in-flight downstream lookup without leak/install, and
+`perfClear`.  A seeded 6,000-round randomized multi-port phase verifies echoed
+tags/src, raw line data, exact delivery without drops,
+`reqs = hits + misses + merges`, per-port counter sums and bounded downstream
+reads.
+
+```sh
+tests/l0i/run.sh
+SKIP_RTL=1 tests/l0i/run.sh
+```
+
+The full-RTL differential is `tests/run_l0i_sim.py` (run against the opt-in
+`AURORA_SHARED_L0I=1 scripts/build_sim.sh` simulator); `--mode window` checks
+the default build's `L0I_SHARED_*` window reads zero and ignores writes.
