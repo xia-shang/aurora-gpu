@@ -27,9 +27,24 @@ opt-in bounded sector-fill behavior is exercised separately by
 `tests/sector/run.sh l1` (`AURORA_SECTOR_FILL=1`, 48 checks in 600 cycles)
 without changing this default contract.
 
+The opt-in G4.2g.4 128 B line mode is exercised by `l1_128_tb.cpp` /
+`tests/l1/run_128.sh` built from `AURORA_L1_LINE=128` (and a second variant
+with `AURORA_SECTOR_FILL=1`). It drives two ordered 64 B fill beats per 128 B
+miss, half-line hits and line-mode beat ABI, partial-sector write
+invalidation preserving clean untouched sectors, MSHR same-line merge and
+sector-fill upgrades/replays, hit-under-miss, flush/invalidate poisoning
+between beats, request-queue backpressure, eviction and atomic cleanup. The
+base variant passes 61/61 checks in 1,291 cycles; the 128 B + sector-fill
+variant passes 36/36 checks in 620 cycles (`sector_fill_reqs=27
+sector_installs=26 sector_partial=27`). The full-RTL differential is
+`tests/run_l1_line128_sim.py`, and the independent Python model is
+`tests/test_l1_line128.py`.
+
 ```sh
 tests/l1/run.sh              # elaborate if needed, build and run
 SKIP_RTL=1 tests/l1/run.sh   # reuse hw/build/rtl-l1/L1D.sv
+tests/l1/run_128.sh          # 128 B line base + sectorFill variants
+SKIP_RTL=1 tests/l1/run_128.sh
 ```
 
 Last run: 58/58 checks pass in 410 cycles.

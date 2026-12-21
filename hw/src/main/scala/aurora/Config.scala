@@ -32,6 +32,15 @@ case class AuroraConfig(
     l1Ways: Int = 2,
     /** G3.5 v2: MSHR fill entries (merge + hit-under-miss). */
     l1MshrEntries: Int = 4,
+    /** G4.2g.4 opt-in L1D line geometry (`AURORA_L1_LINE=128`, default 64).
+      * 64 keeps the checked-in line/cycle/ABI contract. 128 doubles the
+      * internal L1D line to four 32-byte sectors and fetches/stores it as two
+      * ordered 64-byte beats over the existing L1/L2 512-bit transaction ABI;
+      * the line stays write-through/no-write-allocate with per-sector valid
+      * state. Unsupported combinations (non-serial/banked/sliced/QoS/pipe L2,
+      * memory controller, or L2 128 B lines with sector fill) reject loudly at
+      * elaboration. */
+    l1LineBytes: Int = 64,
     /** G3.5 v2: per-CU L1I capacity and geometry. The instruction line stays
       * 64 B for the same reason as the L1D: the L1/L2 fill ABI is one 512-bit
       * line, so a 128 B I-line would need two external transactions and a new
@@ -349,7 +358,10 @@ case class AuroraConfig(
   require(l1Ways == 1 || l1Ways == 2 || l1Ways == 4, "l1Ways must be 1, 2 or 4")
   require(l1MshrEntries >= 2 && l1MshrEntries <= 8,
     "l1MshrEntries must be between 2 and 8")
-  require(l1Bytes % (64 * l1Ways) == 0, "l1Bytes must divide into 64 B x l1Ways")
+  require(l1LineBytes == 64 || l1LineBytes == 128,
+    "l1LineBytes must be 64 or 128")
+  require(l1Bytes % (l1LineBytes * l1Ways) == 0,
+    "l1Bytes must divide into l1LineBytes x l1Ways")
   require(l1iWays == 1 || l1iWays == 2 || l1iWays == 4,
     "l1iWays must be 1, 2 or 4")
   require(l1iMshrEntries >= 2 && l1iMshrEntries <= 8,
@@ -438,6 +450,11 @@ case class AuroraConfig(
     (useL2 && l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos &&
       !sectorFill && !memCtl),
     "128 B L2 line mode is unsupported with slices/pipe/banked/QoS/sectorFill/memCtl")
+  require(l1LineBytes == 64 ||
+    (useL2 && l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !memCtl),
+    "128 B L1D line mode requires the serial single-slice L2 path (unsupported with useL2=false/slices/pipe/banked/QoS/memCtl)")
+  require(!(l1LineBytes == 128 && l2LineBytes == 128 && sectorFill),
+    "128 B L1D line mode with 128 B L2 lines is unsupported with sectorFill")
   require(l2PolicySideband == false || useL2,
     "l2PolicySideband requires useL2=true")
   require(!l2CompBacking || useL2,

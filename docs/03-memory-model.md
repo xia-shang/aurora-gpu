@@ -135,7 +135,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 | MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master, one MMU port shared by LSU/fetch through a round-robin arbiter; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment + G4.4b fetch). **A1a** adds a private CP-VM 32-entry TLB + 8-entry PWC/walker with PTE reads on the shared L2 (`CP_VM_*` window `0x1600..0x1633`). **A1d** opt-in (`sharedMmu=true`) replaces the per-engine units with one shared 64-entry TLB / 16-entry PWC / walker service shared by CP and all CUs, tagged by ASID(PASID)+VMID and provenance context/engine, with drain-and-broadcast flush-all/by-ASID/by-VMID (`SH_MMU_*` window `0x1880..0x18eb`, including `SH_MMU_FAULT_MCU` for the opt-in MCU shared path); **G4.4.4b** opt-in `mcuSharedMmu` adds an MCU engine port (ASID=PASID, VMID/context tags, engine=3). **G4.4 two-stage slice** adds opt-in `TwoStageMmu` on the per-engine graphics translator: stage-1 VA->GPA and stage-2 GPA->HPA with separate walkers/TLB/PWC, stage-attributed faults (codes 0..8 + 10 config/11 range), flush-all/by-ASID/stage-2-only, and `TS_MMU_*` host window `0x1d80..0x1def`. **G4.4.3 nested continuation** adds opt-in (`TS_MMU_CTL` bit1) stage-1 PTE GPA->HPA fetches through the stage-2 walker/TLB/PWC with stage-attributed PTE-fetch faults and code 12 nested-without-stage-2 rejection. **G4.4 continuation** adds opt-in `TlbInvalidation` (`DTLB_*` `0x2100..0x215f`): four-entry global/VMID/ASID/VA-range queue, timeout/retry/stale-epoch/IRQ/completion evidence, exact shared VA-range TLB span matching, conservative PWC drop and device-IOMMU flush ack. Remaining: PCIe-class page-request transport, two-stage on every engine, hardware A/D; default fast build stays per-engine/cycle-identical |
 | Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; **G4.4.4b** opt-in (`AURORA_MCU_SHARED_MMU=1`) allows `IOMMU_CTL` bit1 shared-MMU mode using the top-level hierarchy with explicit ASID/VMID tags, coordinated flush/root-reload invalidation and engine=3 fault attribution (`SH_MMU_FAULT_MCU`), while the default legacy private path and bypass stay unchanged; unsupported modes/widths fault codes 10/11/1. **A1a** gives the CP its own per-context translation unit (§3.7 of `docs/mmu-integration.md`) and **A5b/A5c** COPY/FILL uses it for descriptor/list-entry reads and source/destination lines, while rasterizer/ROP and a future independent DMA/copy master remain physical. G4.5 first increment + G4.4.4b opt-in | Shared system MMU for every GPU engine, ATS/PRI, remote device-TLB shootdown, nested two-stage across engines (bounded graphics-path two-stage slice landed) |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
-| L1D | **G3.5 v2 first increment + G3.5d opt-in sector fills:** 32 KiB **2-way set-associative**, 64 B lines with two 32 B sector-valid bits, exact LRU, four MSHR fill entries (same-line merge + hit-under-miss), 512-bit port, write-through/no-write-allocate, request queue that accepts work during a fill (`AuroraConfig.l1Ways/l1MshrEntries`). `AuroraConfig.sectorFill` (`AURORA_SECTOR_FILL=1`, default false) adds bounded sector-granular fill MSHRs, request/response sector masks, in-place sector upgrades, per-sector poisoning and late-sector replay. The line stays 64 B because the L1/L2 transfer ABI is one 512-bit transaction | 32–64 KiB, 128 B lines/32 B sectors, write-back option, tag/data banking |
+| L1D | **G3.5 v2 first increment + G3.5d opt-in sector fills + G4.2g.4 opt-in 128 B lines:** 32 KiB **2-way set-associative**, 64 B lines with two 32 B sector-valid bits by default, exact LRU, four MSHR fill entries (same-line merge + hit-under-miss), 512-bit port, write-through/no-write-allocate, request queue that accepts work during a fill (`AuroraConfig.l1Ways/l1MshrEntries`). `AuroraConfig.sectorFill` (`AURORA_SECTOR_FILL=1`, default false) adds bounded sector-granular fill MSHRs, request/response sector masks, in-place sector upgrades, per-sector poisoning and late-sector replay. `AuroraConfig.l1LineBytes=128` (`AURORA_L1_LINE=128`, default 64) layers 128 B lines / four 32 B sectors over the same 64 B beat ABI: two ordered low-then-high beats per fill, per-sector clean-valid/MSHR merge/upgrade, hit-under-miss, request-queue backpressure, flush poisoning, and coherent coexistence with sector-fill (64 B L2) or L2 128 B lines; unsupported L2 slices/pipe/banked/QoS/memCtl (and 128 B L2 + sectorFill) reject loudly | 32–64 KiB, write-back L1D option, tag/data banking, prefetch |
 | L1I | **G3.5 v2 first increment:** per-CU 32 KiB **2-way set-associative**, 64 B lines (256 sets), exact LRU, four MSHR fill entries with same-line merge and hit-under-miss, a request queue that accepts a fetch during a fill, and PA indexing/tagging (`AuroraConfig.l1iBytes/l1iWays/l1iMshrEntries`). Replies return in request order (`ICacheResp` has no id); the external fill stream stays single-outstanding. A flush drops resident lines and poisons in-flight fills: pre-flush fetches still complete but their lines are not installed. The 64 B line keeps the one-512-bit-transaction L1/L2 ABI | 64+ KiB, 128 B lines, L1I prefetch, a shared L1T for instructions and textures |
 
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4|8|16`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same external ABI; the pipelined wrapper uses a 16-entry 4-bit external-id table so up to 16 slice transactions overlap. A3b adds opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, requires `l2Pipe`: even/odd set banks with independent `L2StateArray`/data/compression ports and fill-vs-slot overlap) and an opt-in **external-port FR-FCFS-like scheduler** (`AURORA_L2_QOS=1` or `L2_QOS_CTL.bit0`: 1 KiB row, priority atomic > read > write, wait-age, round-robin tie-break). **G4.2f** adds **ECC scrub-on-read** (corrected read repairs raw codewords and queues one bounded full-line scrub writeback, with sticky fault/counters and host enable/inject/clear in `0x1980..0x19af`) and **bounded global cache-policy hints** (`L2_POLICY_CTL`, reset default 0 = existing write-back/allocate-on-read; 1 = streaming/evict-first; 2 = no-allocate/write-through; value 3 and reserved bits rejected loudly with sticky fault/count/last-value evidence). **G4.2g** adds an opt-in **bounded external memory controller** (`AuroraConfig.memCtl` / `AURORA_MEMCTL=1`, default false) between the L2 external port (or the pre-L2 bypass stream) and `io.mem`, with deterministic open-row bank timing, refresh and aging/priority arbitration and a disjoint host window (`MEMCTL_*` at `0x19b0..0x19ff`). On the default controller the 64 B line ABI is unchanged and controller 128 B line mode/reserved control encodings are rejected loudly; **G4.2g.2** adds an opt-in L2-internal 128 B line mode over two 64 B external beats (four 32 B sectors, coherent ECC/compression/atomic/coherence; slices/pipe/banked/QoS/sector-fill/memCtl combinations rejected loudly), an 8-entry compressed backing sidecar (`CompressedBacking`, zero/constant write absorption/read elision/expand/drain) and per-request `AuroraMemReq.cachePolicy` sideband (inherit/default/evict-first/no-allocate; reserved values loud fault), with `L2X_*` `0x2420..0x247f` evidence; **G4.2g.3** adds opt-in bounded request cache-policy hint emission from the CP COPY/FILL line adapter and the asynchronous DMA COPY/FILL data-line engine through that sideband, selected per-direction in the disjoint `MEMHINT_*` `0x28a0..0x28c3` window (default builds read zero/ignore writes, all control/ring/descriptor/page-walk/CQ traffic stays 0, shader/compiler instruction emission remains open). `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 128 B lines/write-back sectors, framebuffer/DCC and lossy compression, a full multi-bank/refresh DRAM protocol with per-request outstanding reordering, shader/compiler in-instruction policy sideband |
@@ -752,7 +752,9 @@ accesses are unsupported and fault rather than reaching the fallback.
 
 **L1D line mode.** `L1Req` gains `line`, `lineData[511:0]` and `lineStrb[63:0]`;
 `L1Resp` gains `line` and `lineData[511:0]`. A line read uses the 64-byte base
-as its address, fills L1D once on a miss and returns the whole line; the LSU
+as its address, fills L1D once on a miss and returns the whole line (in the
+opt-in 128 B L1D line mode it addresses the low/high 64-byte beat of the
+containing 128-byte line selected by `addr[6]` and returns that beat); the LSU
 hands every 32-bit member lane the word at `addr[5:2]` and then applies the
 existing zero/sign extension; for a 64-bit member lane it hands the two
 little-endian words at `addr[5:2]` and `addr[5:2]+1` into the lane's aligned
@@ -1054,14 +1056,14 @@ CUs but only the default 1-CU build is exercised by the full-RTL differential.
 
 ### 3.5 L1D v2 (G3.5 first increment)
 
-`L1D` in `Memory.scala` is now **32 KiB, 2-way set-associative** (256 sets at
+`L1D` in `Memory.scala` is **32 KiB, 2-way set-associative** (256 sets at
 64 B x 2), with exact LRU replacement, **two 32-byte sectors** per line and a
-per-sector valid mask. The line is deliberately kept at **64 B**: the existing
-L1/L2 ABI moves exactly one 512-bit line per fill or strobed line write, so a
-128 B L1 line would need two external line transactions and a new L2-side
-contract. The rest of the G3.5 target is in place, plus the bounded **G3.5d
+per-sector valid mask. The default line stays **64 B**: the L1/L2 ABI moves
+exactly one 512-bit line per fill or strobed line write. The bounded **G3.5d
 sector-fill MSHR** option (`AuroraConfig.sectorFill`, `AURORA_SECTOR_FILL=1`,
-default false):
+default false) is layered over that path, and the bounded **G4.2g.4 opt-in
+128 B line mode** (`AuroraConfig.l1LineBytes=128`, `AURORA_L1_LINE=128`) layers
+128 B / four-sector lines over the same 512-bit beat transactions:
 
 * **Misses and MSHRs.** `AuroraConfig.l1MshrEntries` (default 4, minimum 2)
   tracks line fills. A miss to a line already covered by an MSHR merges
@@ -1127,11 +1129,44 @@ uses one bounded replay fill for the missing mask. L2 widens a same-line MSHR
 mask before fill response and installs the union from the full-line payload,
 so concurrent same-line different-sector reads issue one external fill. One
 line-tagged MSHR carries a sector mask (not a separate MSHR per sector),
-128 B lines/write-back L1D remain open, and ECC scrub writebacks are masked to
+write-back L1D/tag-data banking remain open (the opt-in 128 B L1D line mode is
+described below), and ECC scrub writebacks are masked to
 valid sectors so unrequested sectors are never overwritten. Integrated
 vecadd/SAXPY/shared-reduce/coalescer/L2/random-memory runs are unchanged in
 data; the larger L1 is why `l2_bench` now uses a 48 KiB working set (§6.1 of
 docs/perf).
+
+**G4.2g.4 opt-in 128 B L1D line mode (default unchanged).** With
+`AuroraConfig.l1LineBytes=128` (`AURORA_L1_LINE=128`, separate `-l1line128*`
+RTL/block/object build directories), the L1D geometry becomes 128 sets x 2
+ways x 128 B lines with four 32-byte sectors; the external L1/L2 ABI is still
+one 512-bit / 64-byte transaction. A read miss issues two ordered fill beats
+to low `line+0` then high `line+64` (contiguous in the bounded op queue,
+`SECTOR_L1_*` still reports `SECTOR_CFG.sectors_per_line=4` through the
+existing window), installs each received beat's sectors, and wakes waiters
+whose requested sectors are covered; a 64-byte `L1Req.line` request addresses
+the low/high beat selected by `addr[6]`, and `L1Resp.lineData` returns that
+beat from the cached 128-byte line. `l1MshrEntries` (still 4) track the full
+128-byte line: same-line misses merge their required-sector masks, a partial
+line with the same tag upgrades in place preserving valid sectors, late
+merges trigger bounded low-to-high follow-up beats (or single-beat re-issues
+under sector fill), and hit-under-miss continues to be served while fills are
+outstanding. L1D stays **write-through / no-write-allocate** and therefore
+clean (`dirty` is structurally zero; there are no L1 writebacks): writes and
+atomics enter the external stream in order, invalidate and poison only the
+touched 32-byte sector(s) of an existing 128-byte line or in-flight fill, and
+leave the remaining sectors valid and clean. Flush/invalidate epochs drop all
+sector-valid bits and poison all four sectors of in-flight fills, so a
+pre-flush fill replies to its original waiters but never re-validates a line;
+the bounded 4-entry request queue and reply queue provide backpressure and
+in-order replies. The opt-in profile coexists coherently with `sectorFill`
+when the L2 remains 64 B (beat-local sector masks/touched sectors map to the
+two 32 B sectors of each 64 B L2 line) and with G4.2g.2 128 B L2 lines when
+sector fill is off (the two L1 beats hit the low/high 64 B half of one L2
+line); unsupported combinations — L2 slices/pipe/banked/QoS, `memCtl`,
+`useL2=false`, or 128 B L2 + sector fill — reject loudly at elaboration/build
+validation. This is a bounded 128 B L1D line/fill contract over 64 B beats,
+not a full write-back L1D or sector-granular DRAM protocol.
 
 
 ### 3.6 Texture unit memory and filtering contract (G6.6b–q)

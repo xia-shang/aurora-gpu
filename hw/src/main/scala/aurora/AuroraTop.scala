@@ -3804,7 +3804,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     io.host.addr >= HostRegs.L2_SCRUB_BASE.U &&
     io.host.addr < HostRegs.L2_SCRUB_END.U
   // G3.5d sector-fill evidence window (0x1d40..0x1d7c).
-  val sectorsU = ((c.dataBits / 8) / 32).U(32.W)
+  val sectorsU = (if (c.l1LineBytes > (c.dataBits / 8)) c.l1LineBytes / 32
+    else (c.dataBits / 8) / 32).U(32.W)
   val sectorInGlobal = io.host.addr >= HostRegs.SECTOR_BASE.U &&
     io.host.addr < HostRegs.SECTOR_END.U
   val sectorRdata = WireDefault(0.U(32.W))
@@ -3854,8 +3855,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l1InGlobal = io.host.addr >= HostRegs.L1_V2_BASE.U &&
     io.host.addr < HostRegs.L1_V2_END.U
   val l1Rdata = WireDefault(0.U(32.W))
+  val l1HostOff = io.host.addr - HostRegs.L1_V2_BASE.U
   when(l1InGlobal) {
-    switch(io.host.addr(7, 0)) {
+    // L1_V2_BASE (0x1560) is not 256-byte aligned: decode the window-relative
+    // word offset, not the absolute low address byte.
+    switch(l1HostOff(7, 0)) {
       is(0x00.U) { l1Rdata := perfSum(_.io.perf.l1ReadMisses) }
       is(0x04.U) { l1Rdata := perfSum(_.io.perf.l1WriteHits) }
       is(0x08.U) { l1Rdata := perfSum(_.io.perf.l1SectorReads) }

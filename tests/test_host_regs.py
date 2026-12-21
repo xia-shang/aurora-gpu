@@ -2571,5 +2571,19 @@ class TestHostMmioWindows(unittest.TestCase):
                              f"TEX_MMU window overlaps {name}")
 
 
+    def test_l1_line128_reuses_existing_windows(self):
+        # G4.2g.4 opt-in 128 B L1D line mode reports geometry/evidence through
+        # the existing L1_V2 and SECTOR windows and allocates no new MMIO
+        # (the free 0x2940..0x297f tail stays unused/reserved).
+        self.assertEqual(self.regs["L1_LINE_BYTES"], 0x1598)
+        self.assertEqual(self.regs["L1_SECTOR_BYTES"], 0x1594)
+        self.assertEqual(self.regs["L1_SETS"], 0x1588)
+        self.assertEqual(self.regs["SECTOR_CFG"], 0x1D40)
+        used = set(self.regs.values())
+        self.assertFalse(
+            [a for a in used if 0x2940 <= a < 0x2980],
+            "L1 line128 must not allocate new MMIO in 0x2940..0x297f")
+
+
 if __name__ == "__main__":
     unittest.main()

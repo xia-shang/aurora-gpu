@@ -41,6 +41,10 @@
 # build/rtl-blocks-tmu<S> and build/obj_dir_tmu<S>/aurora_sim (combine with
 # AURORA_SHARED_L1T=1 for the shared-cache variant in *-shared-l1t-tmu<S>
 # directories; default unchanged).
+# AURORA_L1_LINE=128 builds the opt-in G4.2g.4 bounded 128 B L1D line mode
+# (two ordered 64 B beats / four 32 B sectors over the unchanged 512-bit
+# L1/L2 ABI) into build/rtl-l1line128[-sf][-l2line128][-l2comp][-l2sb],
+# matching rtl-blocks-* and obj_dir_* directories (default 64 unchanged).
 # AURORA_ROP_WIDE=1 builds the opt-in G6.5j wide ROP profile into
 # build/rtl-rop-wide, build/rtl-blocks-rop-wide and
 # build/obj_dir_rop_wide/aurora_sim (default unchanged).
@@ -286,6 +290,31 @@ L2X_PROFILE=0
 if [[ "$L2_LINE" != "64" || "$L2_COMP" == 1 || "$L2_SIDE" == 1 ]]; then
   L2X_PROFILE=1
 fi
+# G4.2g.4 opt-in 128 B L1D line profile. Separate rtl/blocks/obj directories
+# keep the default 64 B model and every checked-in cycle/ABI contract intact;
+# it may combine with the opt-in L2X profile and sectorFill where the config
+# permits them coherently.
+L1_LINE="${AURORA_L1_LINE:-64}"
+L1_X_PROFILE=0
+case "$L1_LINE" in
+  64) ;;
+  128) L1_X_PROFILE=1 ;;
+  *) echo "build_sim.sh: AURORA_L1_LINE must be 64 or 128 (got '$L1_LINE')" >&2; exit 2 ;;
+esac
+export AURORA_L1_LINE="$L1_LINE"
+SF_ACTIVE=0
+case "${AURORA_SECTOR_FILL:-0}" in
+  1|true|TRUE|yes|YES) SF_ACTIVE=1 ;;
+  *) SF_ACTIVE=0 ;;
+esac
+if [[ "$L1_X_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1 ) ]]; then
+  echo "build_sim.sh: AURORA_L1_LINE=128 is a separate opt-in L1D profile; do not combine it with WIDE/MMA/SHARED_*/ROP/TLB_INV/COH_IO/RF/TMU/SCALAR/SCHED/MCUIO/TEXMMU/MEMCTL/L2 pipe/banked/QoS profiles" >&2
+  exit 2
+fi
+if [[ "$L1_X_PROFILE" == 1 && "$L2_LINE" == "128" && "$SF_ACTIVE" == 1 ]]; then
+  echo "build_sim.sh: AURORA_L1_LINE=128 with AURORA_L2_LINE=128 is unsupported with AURORA_SECTOR_FILL=1" >&2
+  exit 2
+fi
 if [[ "$L2X_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1  || "$TEX_MMU" == 1) ]]; then
   echo "build_sim.sh: the L2 extension profile is a separate opt-in build; do not combine AURORA_L2_LINE/AURORA_L2_COMP_BACKING/AURORA_L2_SIDEBAND with WIDE/MMA/SHARED_*/ROP_WIDE/TLB_INV/COH_IO/RF profiles" >&2
   exit 2
@@ -351,7 +380,24 @@ if [[ "$TEX_MMU" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_L1T" 
   echo "build_sim.sh: AURORA_TEX_MMU is a separate opt-in build profile; combine it only with AURORA_SHARED_MMU" >&2
   exit 2
 fi
-if [[ "$COH_IO" == 1 ]]; then
+if [[ "$L1_X_PROFILE" == 1 ]]; then
+  # G4.2g.4 opt-in 128 B L1D line mode in its own RTL/block/object
+  # directories. The directory tag includes the coherent opt-in L2/sector
+  # variants so stale block SV from a different profile is never reused.
+  L1X_SUFFIX="-l1line${L1_LINE}"
+  if [[ "$SF_ACTIVE" == 1 ]]; then L1X_SUFFIX+="-sf"; fi
+  if [[ "$L2_LINE" != "64" ]]; then L1X_SUFFIX+="-l2line${L2_LINE}"; fi
+  if [[ "$L2_COMP" == 1 ]]; then L1X_SUFFIX+="-l2comp"; fi
+  if [[ "$L2_SIDE" == 1 ]]; then L1X_SUFFIX+="-l2sb"; fi
+  L1X_TAG="${L1X_SUFFIX#-}"
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl${L1X_SUFFIX}}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_${L1X_TAG//-/_}}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks${L1X_SUFFIX}}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim_${L1X_TAG//-/_}}"
+  JOBS="${JOBS:-2}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+elif [[ "$COH_IO" == 1 ]]; then
   # G4.4.4a opt-in bounded cross-engine coherent I/O invalidation/fence
   # broadcast profile in its own RTL/block/object directories so the default
   # build and every checked-in cycle/ABI contract are untouched.
@@ -605,7 +651,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] wide=$WIDE_SIM sched=$SCHEDULERS(${SCHED_WARPS:-2}w) shared_mmu=$SHARED_MMU mcu_shared_mmu=$MCU_SHARED_MMU tex_mmu=$TEX_MMU shared_l1t=$SHARED_L1T shared_l0t=$SHARED_L0T shared_l0i=$SHARED_L0I coh_io=$COH_IO tmu_slices=$TMU_SLICES rop_wide=$ROP_WIDE rop_atom=$ROP_ATOM tlb_inv=$TLB_INV scalar=$SCALAR_EXPORT mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) l2x=$L2X_PROFILE(line=$L2_LINE comp=$L2_COMP side=$L2_SIDE) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM sched=$SCHEDULERS(${SCHED_WARPS:-2}w) shared_mmu=$SHARED_MMU mcu_shared_mmu=$MCU_SHARED_MMU tex_mmu=$TEX_MMU shared_l1t=$SHARED_L1T shared_l0t=$SHARED_L0T shared_l0i=$SHARED_L0I coh_io=$COH_IO tmu_slices=$TMU_SLICES rop_wide=$ROP_WIDE rop_atom=$ROP_ATOM tlb_inv=$TLB_INV scalar=$SCALAR_EXPORT mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) l1x=$L1_X_PROFILE(line=$L1_LINE sf=$SF_ACTIVE) l2x=$L2X_PROFILE(line=$L2_LINE comp=$L2_COMP side=$L2_SIDE) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2
