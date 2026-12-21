@@ -709,6 +709,10 @@ evidence pointers; it is not the live roadmap/board (see
   skip. The disjoint `0x1ed8..0x1efc` host window exposes CFG/CTL and per-job
   pairs/fast-frags/fallback/hazard/collision/colour-skip evidence; mode 0 and
   default builds keep every checked-in ROP/graphics cycle and pixel contract.
+  G6.5j.3 adds 1× non-Hi-Z early-Z pairing (`ROP_WIDE3_*`) and G6.5j.4a adds
+  bounded 4× MSAA early-Z/Hi-Z pair/quad grouping (`ROP_WIDE4_*`, unique
+  depth/optional-stencil line reads, exact per-sample survivor compaction and
+  strict serial fallback for clear/resolve/MRT/tails/unsupported modes).
   Evidence: `tests/test_rop_wide.py`, `tests/test_rop_model.py`,
   `tests/rop/run_wide.py` (CTest `rop_wide_bench_rtl`, 41/41 jobs, measured
   1.06x–1.46x paired speedups on normal 1× jobs with unchanged fallback
@@ -716,8 +720,8 @@ evidence pointers; it is not the live roadmap/board (see
   support=0, 8/8 mode-0 jobs, mode 1/2/3 fault 3) and the added opt-in raw row
   (skips 77 until `build/obj_dir_rop_wide/aurora_sim` exists); see docs/06 §9
   (configure 189 CTest rows / 115 skip entries, Python 745 tests / 5 skipped) and docs/perf §3.19. Full-system opt-in simulation build/raw execution is the
-  remaining bounded-build gap; full 4–8 px/cycle throughput, wide
-  MSAA/early-Z pairing and per-fragment atomics remain open.
+  remaining bounded-build gap; full 4–8 px/cycle throughput, wide normal
+  MSAA/MRT pairing and per-fragment atomics remain open.
 
 * **G5.4 conservative robust access/null descriptors + image descriptor-array breadth — landed.** Core `robustBufferAccess` and `VK_EXT_robustness2::nullDescriptor` guard storage-buffer scalar/64/128-bit loads, stores and atomics with an all-or-nothing descriptor-range check using existing predicated `LDG`/`STG`/`ATOM` words and two published scratch pointers (zero-load/discard-store), so out-of-range/null reads return zero and writes/atomics are discarded (atomic results zero). Null storage/sampled image descriptors return zero/discard with `imageSize=(0,0)` and a valid 1x1 zero-page sampled descriptor matching sampled type/array/cube/volume shape; `robustBufferAccess2`/`robustImageAccess2`/core `robustImageAccess` remain false. `VK_EXT_descriptor_indexing` breadth extends to fixed 2..32 sampled/storage image arrays with warp-uniform dynamic sampled TEX descriptor selection (non-uniform sampled indexing remains false), per-lane non-uniform storage-image selection, partial binding, variable descriptor count, update-after-bind and `dstArrayElement` updates, with a trailing null slot for out-of-range indices; runtime arrays, separate-sampler arrays, 1-element image arrays, dynamic descriptor offsets and unsupported descriptor classes reject loudly. No new ISA word, MMIO window or RTL module is added; one SIMTCore fix latches the uniform TEX/TXL/TLD descriptor address from the active lane when the instruction issues (avoiding an inactive-lane read when the block has fewer lanes than the descriptor register index), and default compiler output plus all checked-in cycle contracts remain unchanged. Evidence: `robust_descriptor_host`/`robust_descriptor_rtl` (CTest 223.24 s, byte-identical 464-word dump, exact uint words and normalized image bytes, update-after-bind/variable/null cases; eight 5,097-cycle robust dispatches and one 8,169-cycle image-array dispatch on RTL), `spirv_compiler`, `llm_extensions`, `llvm_compiler`, fresh-build default contracts (smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D/L1I/L2 410/306/1,064), configured CTest 189 rows / 115 skip properties with `AURORA_SIM`; details in docs/06 §9 and docs/05 §5.4.
 

@@ -338,6 +338,19 @@ class ROPIO(c: AuroraConfig) extends Bundle {
   val wide3FallbackFrags = Output(UInt(32.W))
   val wide3HazardGroups = Output(UInt(32.W))
   val wide3Collisions = Output(UInt(32.W))
+  /** G6.5j.4a opt-in wide 4x MSAA early-Z/Hi-Z grouping evidence. Only
+    * present in the opt-in AURORA_ROP_WIDE profile so the default block
+    * port list and checked-in ABI stay unchanged. */
+  val wide4Jobs = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val wide4FastJobs = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val wide4Groups = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val wide4FastFrags = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val wide4PassedFrags = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val wide4RejectedFrags = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val wide4FallbackFrags = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val wide4HazardGroups = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val wide4Collisions = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val wide4HzSkips = if (c.ropWide) Some(Output(UInt(32.W))) else None
   val mem = new AuroraMemPort(c)
 }
 

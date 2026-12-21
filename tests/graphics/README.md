@@ -13,7 +13,7 @@ and ROP attachments against independent Python models under `tests/`:
 | `run_msaa_centroid_deriv.py` | `msaa_centroid_deriv_raw_rtl` | G6.5i averaged centroid and bounded 4×/8× MSAA derivative lines for the two-block layout |
 | `run_vary4.py` | `vary4_raw_rtl` | G6.2e 3/4 non-flat varying locations: 256-byte triangle records, block2/3 extension line, centroid on all four blocks, derivative-line offset preservation, and missing-block fault matrix |
 | `run_rop_v2.py` | `rop_v2_rtl` | G6.4/G6.8 ROP formats, blend, stencil and fast clear |
-| `run_rop_wide.py` | `rop_wide_raw_rtl` | G6.5j opt-in wide ROP profile host windows (`ROP_WIDE_*` pair and `ROP_WIDE2_*` quad), mode-0/pair/quad byte-exact differential, collisions/fallback, counters and negative selector/group matrix (requires `AURORA_ROP_WIDE=1 scripts/build_sim.sh`) |
+| `run_rop_wide.py` | `rop_wide_raw_rtl` | G6.5j/6.5j.3/6.5j.4a opt-in wide ROP profile host windows (`ROP_WIDE_*`, `ROP_WIDE2_*`, `ROP_WIDE3_*` and `ROP_WIDE4_*` 4× MSAA early-Z/Hi-Z grouping), mode-0/pair/quad/early-Z/MSAA byte-exact differential, collisions/fallback/Hi-Z counters and negative selector/group/mode matrix (requires `AURORA_ROP_WIDE=1 scripts/build_sim.sh`) |
 
 Run one directly with `PYTHONPATH=sw:tests python3 tests/graphics/<script> --sim build/obj_dir/aurora_sim`
 (exit 77 when the simulator is absent). The Vulkan/ICD host and RefBackend-vs-RTL

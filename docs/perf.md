@@ -78,7 +78,7 @@ counters), `0x1d00..0x1d27` (A3b scheduler/bank counters),
 
 `0x1d40..0x1d7c` (G3.5d sector-fill evidence) and
 `0x1ed8..0x1efc` (G6.5j wide ROP evidence), `0x20e0..0x20fc` (G6.5j continuation quad evidence),
-`0x2660..0x2684` (G6.5j.3 wide early-Z pairing evidence), `0x20a0..0x20d4` (G3.2/G3.1b banked-RF/operand-collector evidence) and `0x2480..0x24dc` (A3.2 opt-in scalar/uniform datapath and export-bus evidence; zero when the profile is not built) MMIO windows,
+`0x2660..0x2684` (G6.5j.3 wide early-Z pairing evidence), `0x2720..0x274c` (G6.5j.4a wide 4× MSAA early-Z/Hi-Z grouping evidence), `0x20a0..0x20d4` (G3.2/G3.1b banked-RF/operand-collector evidence) and `0x2480..0x24dc` (A3.2 opt-in scalar/uniform datapath and export-bus evidence; zero when the profile is not built) MMIO windows,
 are cleared by `PERF_CTL.clear` (the scalar window also has its own CTL clear bit), and
 are free-running between clears. A script that runs several kernels can
 therefore be sampled once at the end (all counters aggregate) while the trace
@@ -674,9 +674,11 @@ and no reads, instead of `P` fragment iterations. In the directed
 846 cycles and 169 line writes, i.e. 1.42 target-pixels/cycle including all
 three attachments; the per-fragment path costs 8–10 cycles/pixel. The
 default fragment-path throughput is still one pixel per iteration; G6.5j adds
-an opt-in bounded dual-lane/quad profile for normal 1× fragments (§3.19) and
-G6.5j.3 adds opt-in 2/4-lane pairing for 1× non-Hi-Z early-Z groups, while
-Hi-Z/MSAA pairing and full 4–8 px/cycle throughput remain open. With
+an opt-in bounded dual-lane/quad profile for normal 1× fragments (§3.19),
+G6.5j.3 adds opt-in 2/4-lane pairing for 1× non-Hi-Z early-Z groups,
+G6.5j.4a adds 2/4-lane grouping for 4× MSAA early-Z/Hi-Z fragment groups,
+while wide normal MSAA/MRT pairing and full 4–8 px/cycle throughput remain
+open. With
 `ROP_SAMPLES = 4` or `8` the depth
 array is N × 4 bytes/pixel (N interleaved u32 samples) and each colour target
 stores N samples in its own format: 4 bytes/sample for RGBA8/RGB10A2/sRGB8,
@@ -1546,7 +1548,8 @@ two-lane pair, `2` four-lane quad; `3` is reserved and faults 3 while
 `ROP_WIDE_CTL` mode 1 is selected (ignored in mode 0). Under wide mode 1 the
 eight per-job counters reset at each `ROP_START` and read zero for wide3 mode
 0: `ROP_WIDE3_JOBS` (wide early-Z selected), `ROP_WIDE3_FAST_JOBS` (at least
-one wide early-Z group tested), `ROP_WIDE3_GROUPS`, `ROP_WIDE3_FAST_FRAGS`,
+one wide early-Z group tested), `ROP_WIDE3_GROUPS`,
+`ROP_WIDE3_FAST_FRAGS` (fragments in wide early-Z groups),
 `ROP_WIDE3_PASSED_FRAGS` (survivors in wide groups), `ROP_WIDE3_FALLBACK_FRAGS`
 (fragments completed by the serial path while wide3 is selected, including
 1-lane tails and ineligible Hi-Z/MSAA/clear/normal jobs),
@@ -1572,6 +1575,39 @@ bounds/bias 57→48 (1.19x)/39 (1.46x), 5/7-record tails 80→78 (1.03x)/
 73 (1.10x) and 110→103 (1.07x), with Hi-Z 171, MSAA-early-Z 51 and clear 81
 fallback cycles unchanged; see [docs/06-verification.md](06-verification.md)
 §9 and [docs/03-memory-model.md](03-memory-model.md) §4.
+
+The G6.5j.4a continuation adds the disjoint 12-register wide 4× MSAA
+early-Z/Hi-Z grouping window at `0x2720..0x274c` (inside the assigned
+`0x2720..0x277f` reservation, immediately after `A2H_MV_END` and before
+`G74_BASE`). `ROP_WIDE4_CFG` reads `{max_frags_per_group=4, version=1,
+max_lanes=4|1, build_supported}`; `ROP_WIDE4_CTL` bits `[1:0]` select `0`
+serial fallback (reset default), `1` 2-lane pair, `2` 4-lane quad; `3` faults 3
+while `ROP_WIDE_CTL` mode 1 is selected (ignored in mode 0). The ten per-job
+counters reset at each `ROP_START` and read zero for wide4 mode 0 (and zero on
+a default build, where the `wide4Mode` input and ten evidence outputs are
+omitted from the ROP block ABI): `ROP_WIDE4_JOBS` (wide4 selected),
+`ROP_WIDE4_FAST_JOBS` (at least one wide4 group), `ROP_WIDE4_GROUPS`,
+`ROP_WIDE4_FAST_FRAGS` (`2/4 * groups`), `ROP_WIDE4_PASSED_FRAGS`,
+`ROP_WIDE4_REJECTED_FRAGS` (passed + rejected = wide-group fragments),
+`ROP_WIDE4_FALLBACK_FRAGS` (serial-path fragments while wide4 is selected,
+including clear/resolve/MRT/8×/non-early-Z jobs, out-of-range groups and
+1..3 tails), `ROP_WIDE4_HAZARD_GROUPS` (groups sharing a pixel, active depth
+line or separate stencil line), `ROP_WIDE4_COLLISIONS` (same-pixel lane pair)
+and `ROP_WIDE4_HIZ_SKIPS` (wide-group fragments rejected by conservative Hi-Z
+tiles, also counted in rejected). Eligibility is bounded to in-bounds 4× MSAA
+early-Z fragment jobs with optional Hi-Z and no clear/resolve/MRT/query; each
+group loads its 128-byte records, performs whole-group bounds precheck, runs
+lane-ordered Hi-Z tile lookup with the exact serial masks/counters, reads each
+unique depth/optional-D32-stencil line once for active lanes, evaluates all
+lanes' per-sample depth/stencil/bounds/bias tests together and compacts both
+64-byte lines of survivors in exact stream order. Directed and seeded-random
+standalone measurements are reported in [docs/06-verification.md](06-verification.md)
+§9. Measured standalone directed cycles (mode 0 → wide4 pair/quad): independent
+81→76/73, same-line/pixel 97→84/77, 5-record tail 120→114/111, 7-record tail
+quad 166→157, mixed Hi-Z 360→359/352, D24S8 stencil 374→360, D32 stencil
+396→398 and all-Hi-Z-reject 332→334 (bounded near-neutral cases reported
+honestly); clear/resolve/MRT/8× fallback cycles and memory are unchanged.
+
 ### 3.20 G3.2/G3.1b banked register file / operand collector window (`0x20a0..0x20d4`)
 
 These registers live in the free gap between `SECTOR_END` (`0x2080`) and
