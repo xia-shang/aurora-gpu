@@ -1585,6 +1585,26 @@ ABI, and all checked-in cycle contracts are unchanged.  Shared L0
 texture-cache breadth is the G6.6q.3 hierarchy above; physical four-TMU/SM
 sampler replication and a shared instruction cache remain open.
 
+**G6.6q.4b opt-in MMU-translated texture addresses.**  With
+`AuroraConfig.textureMmu` / `AURORA_TEX_MMU=1` (requires `useMmu`, separate
+build profile) a descriptor extension at bytes 48..63 provides a Sv39 root
+PPN, 9-bit ASID, 8-bit VMID, mode and `TEXM` magic. Mode 1 translates each
+computed TEX/TLD/TXL texel-line guest VA through the existing per-CU
+MMU/shared-MMU TLB/PWC/walker before the texture cache lookup; mode 0 (all-zero
+extension) keeps physical descriptor-computed fetching. Root/ASID/VMID tag
+the caches, MMU flush/ASID shootdowns also drop texture/shared-cache lines and
+host/device coherent writes retain their line invalidation. Translation faults
+return the existing texture page-fault code 3 and descriptor/format rejects
+return code 1; detailed walker code, faulting VA, lane, ASID/VMID and CU are
+reported in the disjoint `TEX_MMU_*` window `0x268c..0x26bf`. Unsupported
+descriptor extensions/formats (reserved bits, bad magic, mode 2/3, compressed
+formats under translation, CTL-disabled translation) reject loudly. Default
+builds read zero in this window and preserve every cycle/ABI contract. This
+slice is raw/ICD-model-level only: existing Vulkan sampled-image setup still
+fills zero extension bytes (physical path), compressed translated formats and
+nested CP/CU/DMA two-stage translation remain open, and physical 4-TMU/SM
+replication is not claimed.
+
 **Counters.**  Per-CU `PERF_CU_TMU_REQS/HITS/MISSES/TEXELS`
 (`0x00f0..0x00fc`); the global `PERF_TEX_INSTS` counts executed TEX-class
 instructions.  The TMU also exposes fills, evictions, merges, MSHR-full cycles,

@@ -3207,10 +3207,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }.elsewhen(execMask === 0.U) {
           pc(w) := nextPc
           state := sIdle
-        }.elsewhen(c.useMmu.B) {
-          // Increment 1 samples physical image addresses only. With the MMU
-          // enabled the texture path would need its own translation port; fail
-          // loudly instead of reading the wrong address space.
+        }.elsewhen(c.useMmu.B && !c.textureMmu.B) {
+          // Without the opt-in texture-address translation port (`textureMmu`),
+          // a useMmu build must fail loudly instead of reading the wrong
+          // address space. With `textureMmu` the descriptor is parsed and the
+          // tap line addresses are translated by the TextureUnit/MMU path.
           faultThis := true.B
           faultCodeThis := 1.U
         }.elsewhen(texBusyForWarp) {

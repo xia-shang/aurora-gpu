@@ -1795,6 +1795,21 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_WIDE3_HAZARD_GROUPS": "ROP_WIDE3_HAZARD_GROUPS",
             "REG_ROP_WIDE3_COLLISIONS": "ROP_WIDE3_COLLISIONS",
             "REG_ROP_WIDE3_END": "ROP_WIDE3_END",
+            "REG_TEX_MMU_BASE": "TEX_MMU_BASE",
+            "REG_TEX_MMU_CAP": "TEX_MMU_CAP",
+            "REG_TEX_MMU_CTL": "TEX_MMU_CTL",
+            "REG_TEX_MMU_REQUESTS": "TEX_MMU_REQUESTS",
+            "REG_TEX_MMU_MAPPED": "TEX_MMU_MAPPED",
+            "REG_TEX_MMU_TLB_HITS": "TEX_MMU_TLB_HITS",
+            "REG_TEX_MMU_WALKS": "TEX_MMU_WALKS",
+            "REG_TEX_MMU_FAULTS": "TEX_MMU_FAULTS",
+            "REG_TEX_MMU_REJECTS": "TEX_MMU_REJECTS",
+            "REG_TEX_MMU_FLUSHES": "TEX_MMU_FLUSHES",
+            "REG_TEX_MMU_LAST_FAULT_INFO": "TEX_MMU_LAST_FAULT_INFO",
+            "REG_TEX_MMU_LAST_FAULT_ADDR_LO": "TEX_MMU_LAST_FAULT_ADDR_LO",
+            "REG_TEX_MMU_LAST_FAULT_ADDR_HI": "TEX_MMU_LAST_FAULT_ADDR_HI",
+            "REG_TEX_MMU_LAST_FAULT_TAGS": "TEX_MMU_LAST_FAULT_TAGS",
+            "REG_TEX_MMU_END": "TEX_MMU_END",
             "REG_ROP_WIDE4_BASE": "ROP_WIDE4_BASE",
             "REG_ROP_WIDE4_CFG": "ROP_WIDE4_CFG",
             "REG_ROP_WIDE4_CTL": "ROP_WIDE4_CTL",
@@ -2435,6 +2450,44 @@ class TestHostMmioWindows(unittest.TestCase):
             if name.startswith("L0I_SHARED") or name.endswith("_END"):
                 continue
             self.assertNotIn(addr, win, f"{name} overlaps the L0I window")
+
+
+    def test_tex_mmu_window_disjoint(self):
+        # G6.6q.4b opt-in MMU-translated texture-address window occupies the
+        # assigned disjoint 0x268c..0x26bf reservation (13 words, end 0x26c0).
+        win = set(self.window("TEX_MMU_BASE", "TEX_MMU_END"))
+        self.assertEqual(len(win), 0x34)
+        self.assertEqual(self.regs["TEX_MMU_BASE"], 0x268C)
+        self.assertEqual(self.regs["TEX_MMU_CAP"], 0x268C)
+        self.assertEqual(self.regs["TEX_MMU_CTL"], 0x2690)
+        self.assertEqual(self.regs["TEX_MMU_REQUESTS"], 0x2694)
+        self.assertEqual(self.regs["TEX_MMU_MAPPED"], 0x2698)
+        self.assertEqual(self.regs["TEX_MMU_TLB_HITS"], 0x269C)
+        self.assertEqual(self.regs["TEX_MMU_WALKS"], 0x26A0)
+        self.assertEqual(self.regs["TEX_MMU_FAULTS"], 0x26A4)
+        self.assertEqual(self.regs["TEX_MMU_REJECTS"], 0x26A8)
+        self.assertEqual(self.regs["TEX_MMU_FLUSHES"], 0x26AC)
+        self.assertEqual(self.regs["TEX_MMU_LAST_FAULT_INFO"], 0x26B0)
+        self.assertEqual(self.regs["TEX_MMU_LAST_FAULT_ADDR_LO"], 0x26B4)
+        self.assertEqual(self.regs["TEX_MMU_LAST_FAULT_ADDR_HI"], 0x26B8)
+        self.assertEqual(self.regs["TEX_MMU_LAST_FAULT_TAGS"], 0x26BC)
+        self.assertEqual(self.regs["TEX_MMU_END"], 0x26C0)
+        self.assertEqual(self.regs["TEX_MMU_CAP_VALUE"], 0x1C27191F)
+        self.assertTrue(all(0x268C <= a < 0x26C0 for a in win))
+        self.assertEqual(self.regs["ROP_WIDE3_END"], 0x2688)
+        self.assertEqual(self.regs["A2H_MV_BASE"], 0x26C0)
+        for name, addr in self.regs.items():
+            if name.startswith("TEX_MMU_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps TEX_MMU window")
+        for name, lo, hi in (
+            ("ROP_WIDE3", 0x2660, 0x2688),
+            ("A2H_MV", 0x26C0, 0x2720),
+            ("COH_IO", 0x25A0, 0x2600),
+            ("L0T_SHARED", 0x2600, 0x2660),
+        ):
+            self.assertFalse(win & set(range(lo, hi)),
+                             f"TEX_MMU window overlaps {name}")
 
 
 if __name__ == "__main__":

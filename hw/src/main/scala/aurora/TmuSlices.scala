@@ -163,6 +163,12 @@ class TmuSliceUnit(c: AuroraConfig) extends Module {
       if (c.sharedL1t) Some(Flipped(Decoupled(new SharedTexResp(c)))) else None
     val sharedStats =
       if (c.sharedL1t) Some(Input(new SharedTexPortStats)) else None
+    val mmuReq = if (c.textureMmu) Some(Decoupled(new TexMmuReq)) else None
+    val mmuResp =
+      if (c.textureMmu) Some(Flipped(Decoupled(new MmuResp))) else None
+    val mmuCtl = if (c.textureMmu) Some(Input(new TexMmuCtl)) else None
+    val mmuFlush = if (c.textureMmu) Some(Input(Bool())) else None
+    val mmuStats = if (c.textureMmu) Some(Output(new TexMmuStats)) else None
   })
 
   val sched = Module(new TmuSliceScheduler(c))
@@ -204,6 +210,21 @@ class TmuSliceUnit(c: AuroraConfig) extends Module {
     tmu.io.sharedStats.get := io.sharedStats.get
   }
 
+  if (c.textureMmu) {
+    val uReq = io.mmuReq.get
+    val tReq = tmu.io.mmuReq.get
+    uReq.valid := tReq.valid
+    uReq.bits := tReq.bits
+    tReq.ready := uReq.ready
+    val uResp = io.mmuResp.get
+    val tResp = tmu.io.mmuResp.get
+    tResp.valid := uResp.valid
+    tResp.bits := uResp.bits
+    uResp.ready := tResp.ready
+    tmu.io.mmuCtl.get := io.mmuCtl.get
+    tmu.io.mmuFlush.get := io.mmuFlush.get
+    io.mmuStats.get := tmu.io.mmuStats.get
+  }
   io.stats := tmu.io.stats
   io.sliceStats := sched.io.stats
 }

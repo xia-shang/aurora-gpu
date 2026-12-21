@@ -258,6 +258,30 @@ class TexCacheResp(c: AuroraConfig) extends Bundle {
   val line = UInt(c.dataBits.W)
 }
 
+/** Host control/evidence for the opt-in G6.6q.4b texture-address MMU path. */
+class TexMmuStats extends Bundle {
+  val requests = UInt(32.W)
+  val mapped = UInt(32.W)
+  val tlbHits = UInt(32.W)
+  val walks = UInt(32.W)
+  val faults = UInt(32.W)
+  val rejects = UInt(32.W)
+  val flushes = UInt(32.W)
+  val lastFaultValid = Bool()
+  val lastFaultCode = UInt(8.W)
+  /** 0 = translation fault, 1 = descriptor/format rejection. */
+  val lastFaultKind = UInt(2.W)
+  val lastFaultAddr = UInt(64.W)
+  val lastFaultAsid = UInt(MMU.ASID_BITS.W)
+  val lastFaultVmid = UInt(8.W)
+  val lastFaultLane = UInt(6.W)
+}
+
+class TexMmuCtl extends Bundle {
+  val enable = Bool()
+  val faultClear = Bool()
+}
+
 class TexCacheStats extends Bundle {
   val reqs = UInt(32.W)
   val hits = UInt(32.W)
@@ -557,12 +581,21 @@ class TextureUnit(c: AuroraConfig) extends Module {
       if (c.sharedL1t) Some(Flipped(Decoupled(new SharedTexResp(c)))) else None
     val sharedStats =
       if (c.sharedL1t) Some(Input(new SharedTexPortStats)) else None
+    /** G6.6q.4b opt-in descriptor-provided texture-address translation. */
+    val mmuReq = if (c.textureMmu) Some(Decoupled(new TexMmuReq)) else None
+    val mmuResp =
+      if (c.textureMmu) Some(Flipped(Decoupled(new MmuResp))) else None
+    val mmuCtl = if (c.textureMmu) Some(Input(new TexMmuCtl)) else None
+    val mmuFlush = if (c.textureMmu) Some(Input(Bool())) else None
+    val mmuStats = if (c.textureMmu) Some(Output(new TexMmuStats)) else None
   })
 
   val L = c.lanes
   val addrBits = c.addrBits
-  val sIdle :: sDesc0 :: sDescW0 :: sDesc1 :: sDescW1 :: sDecode :: sLane :: sTapAddr :: sTapWait :: sBlend :: sResp :: Nil = Enum(11)
+  val sIdle :: sDesc0 :: sDescW0 :: sDesc1 :: sDescW1 :: sDecode :: sLane :: sTapAddr :: sTapWait :: sBlend :: sResp :: sTapXlateReq :: sTapXlateWait :: sTapCache :: Nil = Enum(14)
   val state = RegInit(sIdle)
+  require(!c.textureMmu || (c.useMmu && c.addrBits == MMU.PA_BITS),
+    "textureMmu requires useMmu with 40-bit physical addresses")
 
   // Cache plumbing wrapper: default builds instantiate the original per-CU
   // 4 KiB cache; sharedL1t builds forward tagged line lookups to the
@@ -586,7 +619,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     cc.io.req.valid := cacheReqValid
     cc.io.req.bits.addr := cacheReqAddr
     cc.io.resp.ready := cacheRespReady
-    cc.io.hitBypass := state === sTapAddr
+    cc.io.hitBypass := state === sTapAddr || state === sTapCache
     cacheReqReady := cc.io.req.ready
     cacheHitValid := cc.io.hitValid
     cacheHitLine := cc.io.hitLine
@@ -624,6 +657,72 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val line1 = Reg(UInt(c.dataBits.W))
   val laneMask = Reg(UInt(L.W))
   val laneCur = RegInit(0.U(6.W))
+
+  // G6.6q.4b opt-in descriptor-provided paging state (none in default build).
+  val texMmuMode =
+    if (c.textureMmu) Some(RegInit(false.B)) else None
+  val texMmuSatp =
+    if (c.textureMmu) Some(Reg(UInt(64.W))) else None
+  val texMmuVmid =
+    if (c.textureMmu) Some(Reg(UInt(8.W))) else None
+  val texBase64 =
+    if (c.textureMmu) Some(Reg(UInt(64.W))) else None
+  val curBase64 =
+    if (c.textureMmu) Some(Reg(UInt(64.W))) else None
+  val xlatePaddr =
+    if (c.textureMmu) Some(Reg(UInt(addrBits.W))) else None
+  val texMmuOn = if (c.textureMmu) texMmuMode.get else false.B
+  val xlatePaddrNow =
+    if (c.textureMmu) xlatePaddr.get else 0.U(addrBits.W)
+  val texMmuRequests =
+    if (c.textureMmu) Some(RegInit(0.U(32.W))) else None
+  val texMmuMapped =
+    if (c.textureMmu) Some(RegInit(0.U(32.W))) else None
+  val texMmuFaults =
+    if (c.textureMmu) Some(RegInit(0.U(32.W))) else None
+  val texMmuRejects =
+    if (c.textureMmu) Some(RegInit(0.U(32.W))) else None
+  val texMmuFlushes =
+    if (c.textureMmu) Some(RegInit(0.U(32.W))) else None
+  val texMmuLastValid =
+    if (c.textureMmu) Some(RegInit(false.B)) else None
+  val texMmuLastCode =
+    if (c.textureMmu) Some(RegInit(0.U(8.W))) else None
+  val texMmuLastKind =
+    if (c.textureMmu) Some(RegInit(0.U(2.W))) else None
+  val texMmuLastAddr =
+    if (c.textureMmu) Some(RegInit(0.U(64.W))) else None
+  val texMmuLastAsid =
+    if (c.textureMmu) Some(RegInit(0.U(MMU.ASID_BITS.W))) else None
+  val texMmuLastVmid =
+    if (c.textureMmu) Some(RegInit(0.U(8.W))) else None
+  val texMmuLastLane =
+    if (c.textureMmu) Some(RegInit(0.U(6.W))) else None
+  if (c.textureMmu) {
+    val st = io.mmuStats.get
+    st.requests := texMmuRequests.get
+    st.mapped := texMmuMapped.get
+    st.tlbHits := 0.U
+    st.walks := 0.U
+    st.faults := texMmuFaults.get
+    st.rejects := texMmuRejects.get
+    st.flushes := texMmuFlushes.get
+    st.lastFaultValid := texMmuLastValid.get
+    st.lastFaultCode := texMmuLastCode.get
+    st.lastFaultKind := texMmuLastKind.get
+    st.lastFaultAddr := texMmuLastAddr.get
+    st.lastFaultAsid := texMmuLastAsid.get
+    st.lastFaultVmid := texMmuLastVmid.get
+    st.lastFaultLane := texMmuLastLane.get
+  }
+  if (c.textureMmu) {
+    when(io.mmuCtl.get.faultClear) {
+      texMmuLastValid.get := false.B
+    }
+    when(io.mmuFlush.get) {
+      texMmuFlushes.get := texMmuFlushes.get + 1.U
+    }
+  }
 
   // Decoded descriptor.
   val texBase = Reg(UInt(addrBits.W))
@@ -1380,6 +1479,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val addr = texBase.pad(64) + layer.pad(64) * layerStride + inLayer
     addr(addrBits - 1, 0)
   }
+  def mipBaseFor64(level: UInt, layer: UInt): UInt = {
+    val inLayer = Mux(texMipStride =/= 0.U,
+      level.pad(64) * texMipStride.pad(64), mipOffV(level).pad(64))
+    val addr = texBase64.get + layer.pad(64) * layerStride + inLayer
+    addr(63, 0)
+  }
 
   def setupTaps(level: UInt, lane: UInt, uvTaps: UInt, wTaps: UInt,
                 ellipse: Bool, cosQ: SInt, sinQ: SInt, qu: UInt, qv: UInt,
@@ -1834,6 +1939,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val curTapZ = tapZ(tapIdx)
   val curTapLayer = laneCubeBase + tapMapFace.pad(16)
   val curTapBase = Mux(texCube, mipBaseFor(curLevel, curTapLayer), curBase)
+  val curTapBase64 =
+    if (c.textureMmu)
+      Some(Mux(texCube, mipBaseFor64(curLevel, curTapLayer), curBase64.get))
+    else None
 
   def texelAddress(x: UInt, y: UInt, z: UInt): UInt = {
     val (bx, lx) = blockCoord(x, isY = false)
@@ -1849,6 +1958,21 @@ class TextureUnit(c: AuroraConfig) extends Module {
   }
 
   val curTapAddr = texelAddress(curTapX, curTapY, curTapZ)
+  def texelAddress64(x: UInt, y: UInt, z: UInt): UInt = {
+    val (bx, _lx) = blockCoord(x, isY = false)
+    val (by, _ly) = blockCoord(y, isY = true)
+    val row = Mux(texCompressed, by, y)
+    val col = Mux(texCompressed,
+      (bx.pad(32) * texBlockBytes.pad(32))(31, 0),
+      (x.pad(32) * texBpp.pad(32))(31, 0))
+    val zOff = Mux(texVolume, z.pad(64) * curSlice, 0.U(64.W))
+    val wide = curTapBase64.get + zOff + row.pad(64) * curPitch.pad(64) +
+      col.pad(64)
+    wide(63, 0)
+  }
+  val curTapAddr64 =
+    if (c.textureMmu) Some(texelAddress64(curTapX, curTapY, curTapZ))
+    else None
   val curBlockXbd = blockCoord(curTapX, isY = false)
   val curBlockYbd = blockCoord(curTapY, isY = true)
   val curLocalX = Mux(texAstc, curBlockXbd._2.pad(4),
@@ -1889,13 +2013,19 @@ class TextureUnit(c: AuroraConfig) extends Module {
       Mux(texCompressed, ha, cacheWordOf(line)(31, 24)))
 
   // Decode the current tap's block once (shared hit/response path).
-  val decodeStateHit = state === sTapAddr
+  val decodeStateHit = state === sTapAddr || state === sTapCache
   val decodeLine = Mux(decodeStateHit, cacheHitLine, cacheRespLine)
   val decodeBlock16 = block16(decodeLine, curTapAddr)
   val decodeBlock8 = block8(decodeLine, curTapAddr)
   val (decR, decG, decB, decA, decBad) =
     decodeTap(decodeBlock16, decodeBlock8, curLocalX, curLocalY,
       texFormat, texSrgb)
+
+  if (c.textureMmu) {
+    io.mmuReq.get.valid := false.B
+    io.mmuReq.get.bits := 0.U.asTypeOf(new TexMmuReq)
+    io.mmuResp.get.ready := false.B
+  }
 
   switch(state) {
     is(sIdle) {
@@ -1908,6 +2038,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         respFaultCode := 0.U
         respFaultLane := 0.U
         descAddr := io.req.bits.descAddr
+        if (c.textureMmu) { texMmuMode.get := false.B }
         state := sDesc0
       }
     }
@@ -1936,11 +2067,40 @@ class TextureUnit(c: AuroraConfig) extends Module {
       }
     }
     is(sDecode) {
-      // One 384-bit packed descriptor: the 48-byte record can straddle the two
-      // 64-byte lines fetched above.  Build the dynamic shift once instead of
+      // One 384-bit packed descriptor plus an optional 16-byte paging
+      // extension (G6.6q.4b): the 64-byte record can straddle the two 64-byte
+      // lines fetched above.  Build the dynamic shift once instead of
       // re-elaborating it for every field.
-      val desc = (Cat(line1, line0) >> (descAddr(5, 0) * 8.U))(383, 0)
+      val desc = (Cat(line1, line0) >> (descAddr(5, 0) * 8.U))(511, 0)
       val base = desc(63, 0)
+      // G6.6q.4b descriptor-provided paging extension (bytes 48..63):
+      //   ext0 [27:0] root PPN, [31:28] reserved zero
+      //   ext1 [8:0] ASID, [16:9] VMID, [18:17] mode, [31:19] reserved zero
+      //   ext2 magic 0x5445584d ("TEXM") when mode=1, else zero
+      //   ext3 reserved zero
+      // mode 0 keeps physical descriptor-computed fetching (all-zero ext),
+      // mode 1 selects Sv39 guest-VA translation, modes 2/3 reject loudly.
+      val ext0 = desc(415, 384)
+      val ext1 = desc(447, 416)
+      val ext2 = desc(479, 448)
+      val ext3 = desc(511, 480)
+      val extMode = ext1(18, 17)
+      val extRoot = ext0(27, 0)
+      val extAsid = ext1(8, 0)
+      val extVmid = ext1(16, 9)
+      val extAllZero = ext0 === 0.U && ext1 === 0.U &&
+        ext2 === 0.U && ext3 === 0.U
+      val extReservedBad = ext0(31, 28).orR || ext1(31, 19).orR ||
+        ext3 =/= 0.U
+      val extMagicOk = ext2 === "h5445584d".U
+      val extOk: Bool =
+        if (c.textureMmu)
+          Mux(extMode === 0.U, extAllZero,
+            Mux(extMode === 1.U,
+              !extReservedBad && extMagicOk && io.mmuCtl.get.enable,
+              false.B))
+        else true.B
+      val extBad: Bool = if (c.textureMmu) !extOk else false.B
       val width = desc(95, 64)
       val height = desc(127, 96)
       val rowPitch = desc(159, 128)
@@ -1971,6 +2131,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val astcFmt = format >= 16.U && format <= 59.U
       val astcVolumeFmt = astcFmt && format >= 16.U && format <= 43.U
       val compressed = (format >= 4.U && format <= 11.U) || astcFmt
+      val texMmuFmtBad: Bool =
+        if (c.textureMmu) extMode === 1.U && compressed else false.B
       // G6.6e depth/shadow formats: 12 R8_UNORM, 13 R16_UNORM,
       // 14 D16_UNORM, 15 D32_SFLOAT.
       val depth = format >= 12.U && format <= 15.U
@@ -2082,7 +2244,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
         flags(3, 2) > 2.U ||
         flags(22, 19) > flags(26, 23) ||
         (cube && width =/= height) ||
-        (cube && reqReg.tld)
+        (cube && reqReg.tld) ||
+        extBad || texMmuFmtBad
       texBase := base
       texWidth := width
       texHeight := height
@@ -2120,9 +2283,28 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texDepth := Mux(volume, layerCountRaw, 1.U)
       texWrapW := Mux(volume, wrapW, 0.U)
       descBad := bad
+      if (c.textureMmu) {
+        texBase64.get := base
+        texMmuMode.get := extMode === 1.U
+        texMmuSatp.get := Cat(8.U(4.W), 0.U(7.W), extAsid,
+          0.U(16.W), extRoot)
+        texMmuVmid.get := extVmid
+      }
       when(bad) {
         respFault := true.B
         respFaultCode := 1.U
+        if (c.textureMmu) {
+          texMmuRejects.get := texMmuRejects.get + 1.U
+          when(!texMmuLastValid.get) {
+            texMmuLastValid.get := true.B
+            texMmuLastCode.get := 1.U
+            texMmuLastKind.get := 1.U
+            texMmuLastAddr.get := base
+            texMmuLastAsid.get := extAsid
+            texMmuLastVmid.get := extVmid
+            texMmuLastLane.get := 0.U
+          }
+        }
         state := sResp
       }.otherwise {
         when(!reqReg.tld && filter(0)) { stBilinear := stBilinear + 1.U }
@@ -2190,6 +2372,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         when(reqReg.tld) {
           curLevel := 0.U
           curBase := mipBaseFor(0.U, rawLayerSel)
+          if (c.textureMmu) { curBase64.get := mipBaseFor64(0.U, rawLayerSel) }
           curW := texWidth
           curH := texHeight
           curPitch := texRowPitch
@@ -2212,6 +2395,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
           laneQw := startQw
           curLevel := selA
           curBase := mipBaseFor(selA, rawLayerSel)
+          if (c.textureMmu) { curBase64.get := mipBaseFor64(selA, rawLayerSel) }
           curW := mipW(selA)
           curH := mipH(selA)
           curPitch := mipPitchV(selA)
@@ -2223,7 +2407,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
           setupTaps(selA, nextLane, effUVTaps, effWTaps, ellipseOn, effCos,
             effSin, startQu, startQv, startQw)
         }
-        state := sTapAddr
+        state := (if (c.textureMmu) Mux(texMmuOn, sTapXlateReq, sTapAddr)
+                  else sTapAddr)
       }
     }
     is(sTapAddr) {
@@ -2270,7 +2455,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
             state := sBlend
           }.otherwise {
             tapIdx := tapIdx + 1.U
-            state := sTapAddr
+            state := (if (c.textureMmu) Mux(texMmuOn, sTapXlateReq, sTapAddr)
+                      else sTapAddr)
           }
         }
       }
@@ -2327,13 +2513,15 @@ class TextureUnit(c: AuroraConfig) extends Module {
           (laneTaps * 8.U)(5, 0), Cat(laneTaps, 0.U(2.W)))
         curLevel := mipHi
         curBase := mipBaseFor(mipHi, laneLayer)
+        if (c.textureMmu) { curBase64.get := mipBaseFor64(mipHi, laneLayer) }
         curW := mipW(mipHi)
         curH := mipH(mipHi)
         curPitch := mipPitchV(mipHi)
         curSlice := mipSliceV(mipHi)
         setupTaps(mipHi, laneCur, laneUVTaps, laneWTaps, laneEllipse,
           laneCos, laneSin, laneQu, laneQv, laneQw)
-        state := sTapAddr
+        state := (if (c.textureMmu) Mux(texMmuOn, sTapXlateReq, sTapAddr)
+                  else sTapAddr)
       }.otherwise {
         def mipBlend(c0: UInt, c1: UInt): UInt =
           ((c0 * (65536.U - mipFrac) + c1 * mipFrac + 32768.U) >> 16)(7, 0)
@@ -2357,6 +2545,72 @@ class TextureUnit(c: AuroraConfig) extends Module {
     }
     is(sResp) {
       when(io.resp.ready) { state := sIdle }
+    }
+  }
+
+  if (c.textureMmu) {
+    when(state === sTapXlateReq) {
+      val req = io.mmuReq.get
+      req.valid := true.B
+      req.bits.vaddr := curTapAddr64.get
+      req.bits.satp := texMmuSatp.get
+      req.bits.enable := true.B
+      req.bits.vmid := texMmuVmid.get
+      when(req.fire) {
+        texMmuRequests.get := texMmuRequests.get + 1.U
+        state := sTapXlateWait
+      }
+    }
+    when(state === sTapXlateWait) {
+      val resp = io.mmuResp.get
+      resp.ready := true.B
+      when(resp.valid) {
+        when(resp.bits.fault) {
+          respFault := true.B
+          respFaultCode := 3.U
+          respFaultLane := laneCur
+          texMmuFaults.get := texMmuFaults.get + 1.U
+          when(!texMmuLastValid.get) {
+            texMmuLastValid.get := true.B
+            texMmuLastCode.get := resp.bits.faultCode
+            texMmuLastKind.get := 0.U
+            texMmuLastAddr.get := curTapAddr64.get
+            texMmuLastAsid.get := texMmuSatp.get(52, 44)
+            texMmuLastVmid.get := texMmuVmid.get
+            texMmuLastLane.get := laneCur
+          }
+          state := sResp
+        }.otherwise {
+          xlatePaddr.get := resp.bits.paddr
+          texMmuMapped.get := texMmuMapped.get + 1.U
+          state := sTapCache
+        }
+      }
+    }
+    when(state === sTapCache) {
+      cacheReqValid := true.B
+      cacheReqAddr := xlatePaddrNow
+      when(cacheHitValid) {
+        when(decBad) {
+          respFault := true.B
+          respFaultCode := 1.U
+          respFaultLane := laneCur
+          state := sResp
+        }.otherwise {
+          cR(tapIdx) := tapR(cacheHitLine, decR)
+          cG(tapIdx) := tapG(cacheHitLine, decG)
+          cB(tapIdx) := tapB(cacheHitLine, decB)
+          cA(tapIdx) := tapA(cacheHitLine, decA)
+          when((tapIdx +& 1.U) === tapCount) {
+            state := sBlend
+          }.otherwise {
+            tapIdx := tapIdx + 1.U
+            state := Mux(texMmuOn, sTapXlateReq, sTapAddr)
+          }
+        }
+      }.elsewhen(cacheReqReady) {
+        state := sTapWait
+      }
     }
   }
 

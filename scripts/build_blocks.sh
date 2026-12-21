@@ -141,6 +141,7 @@ CP_SOURCES=(
   "$SCALA/CopyEngine.scala"
   "$SCALA/DrawEngine.scala"
   "$SCALA/MMU.scala"
+  "$SCALA/MmuArbiter.scala"
   "$SCALA/SharedMmu.scala"
 )
 ROP_SOURCES=(
@@ -169,6 +170,7 @@ CU_SOURCES=(
   "$SCALA/ScalarUniform.scala"
   "$SCALA/ISA.scala"
   "$SCALA/MMU.scala"
+  "$SCALA/MmuArbiter.scala"
   "$SCALA/SharedMmu.scala"
 )
 

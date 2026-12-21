@@ -1309,7 +1309,32 @@ bounded shared L0 instruction-line service with one downstream line port, not
 a private-L1I-plus-L0I hierarchy, not physical four-TMU/sampler replication,
 not MMU-translated texture addresses, and fixed 64-byte lines remain.
 
-
+**G6.6q.4b opt-in MMU-translated texture addresses (`textureMmu`,
+`AURORA_TEX_MMU=1`, requires `useMmu`).** A 16-byte descriptor extension
+(`descAddr+48..63`: root PPN, ASID, VMID, mode and magic `TEXM`) lets mode 1
+translate each TEX/TLD/TXL (and shared tap-path) computed texture byte address
+from a 64-bit Sv39 guest VA to a 40-bit physical address through the existing
+per-CU MMU or A1d `SharedMmu` TLB/PWC/walker before the texture cache lookup;
+mode 0 with an all-zero extension preserves physical descriptor-computed
+fetches. Root, ASID and VMID all tag non-global TLB/PWC entries (global leaves
+still match every tag), and MMU flush/ASID shootdown pulses also drop texture
+and shared L1T/L0T cache lines so a leaf-PTE remap + flush refetches through
+the new mapping; host/device coherent line invalidation continues through the
+existing L1T/L0T hooks. Descriptor/format rejects (mode 2/3, reserved
+extension bits, bad magic, non-zero mode-0 extension, compressed formats under
+translation, or `TEX_MMU_CTL` disable) fault code 1 with no translation
+request; translation faults map to the existing page-fault response code 3
+with detailed walker code/VA/lane/ASID/VMID/CU evidence in the disjoint
+`TEX_MMU_*` window (`0x268c..0x26bf`, 13 words; `TEX_MMU_CTL` bit0 enable
+reset 1 in the opt-in build, bit1 W1P fault-valid clear). Default builds read
+the window as zero, keep the per-CU cache, shared L1T/L0T profiles, physical
+descriptor fetching, CU/block/top ABI and all checked-in cycle contracts
+unchanged. Unsupported descriptor/format combinations are rejected loudly at
+descriptor decode and configuration/build time; compressed formats are
+physical-only in this bounded slice, descriptor fetch/LDC remains physical,
+and physical four-TMU/SM replication and full nested CP/CU/DMA two-stage
+translation remain open. The contract is in `docs/mmu-integration.md` §12;
+evidence is recorded in `docs/06-verification.md`.
 
 The flat device memory model is unchanged: no new address space, cache or ISA
 instruction is introduced.  `robustBufferAccess` and

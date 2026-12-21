@@ -144,6 +144,15 @@ case class AuroraConfig(
       * invalidates all engines together. The default `false` keeps the
       * per-CU/per-CP MMU instances and every checked-in cycle contract. */
     sharedMmu: Boolean = false,
+    /** G6.6q.4b: opt-in bounded MMU-translated texture-address path
+      * (`AURORA_TEX_MMU=1`, requires `useMmu = true`). Texture descriptors may
+      * carry a 16-byte paging extension selecting Sv39 guest-VA translation of
+      * TEX/TLD/TXL texel line addresses through the existing per-CU/shared-MMU
+      * TLB/PWC/walker with descriptor-provided root/ASID/VMID tags. The default
+      * false keeps physical descriptor-computed texture fetching and every
+      * checked-in cycle contract unchanged. Unsupported combinations reject
+      * loudly at descriptor/config/build time. */
+    textureMmu: Boolean = false,
     /** G4.4 continuation: opt-in bounded remote/device-TLB invalidation
       * protocol (`AURORA_TLB_INV=1`). When true [[TlbInvalidation]] and its
       * host window (`DTLB_*`, `0x2100..0x215f`) are elaborated and broadcast
@@ -323,6 +332,9 @@ case class AuroraConfig(
   require(l2MshrEntries >= 1 && l2MshrEntries <= 8,
     "l2MshrEntries must be between 1 and 8")
   require(!sharedMmu || useMmu, "sharedMmu requires useMmu=true")
+  require(!textureMmu || useMmu, "textureMmu requires useMmu=true")
+  require(!textureMmu || !sharedL0i,
+    "textureMmu does not support sharedL0i (separate opt-in fetch profile)")
   require(sharedL1tWays == 1 || sharedL1tWays == 2 || sharedL1tWays == 4,
     "sharedL1tWays must be 1, 2 or 4")
   require(sharedL1tMshrEntries >= 2 && sharedL1tMshrEntries <= 8,

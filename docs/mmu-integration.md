@@ -1889,3 +1889,125 @@ sequence and has its own clean counter. The default single-CU profile is the
 primary verified configuration; the CU-group handshake broadcasts to all CUs
 in multi-CU builds but only the default 1-CU build is run in the full-RTL
 differential here.
+
+## 12. Bounded MMU-translated texture addresses (G6.6q.4b)
+
+**Opt-in profile.** `AuroraConfig.textureMmu` (`AURORA_TEX_MMU=1`, requires
+`useMmu=true`; a separate build profile and object directory) lets a texture
+descriptor opt into Sv39 guest-VA translation of its sampled/TEX/TLD/TXL line
+addresses through the existing per-CU Sv39 MMU (or the A1d `SharedMmu`
+service when `sharedMmu=true`) without adding a second TLB/PWC/walker. Default
+`textureMmu=false` builds retain physical descriptor-computed fetching and
+every checked-in cycle contract. The translation path is bounded: line
+granularity is the existing 64-byte texture cache/L1/L2 ABI; the descriptor
+record itself stays in the physical constant bank at the physical
+`descAddr`; only the computed texel/tap byte addresses are translated. There
+is no new memory master or arbiter slot (the existing per-CU MMU walker master
+or shared walker master is reused).
+
+**Descriptor paging extension (bytes 48..63).** The existing 48-byte texture
+descriptor at `descAddr` is extended by 16 bytes that already fall inside the
+two 64-byte cache lines fetched by the descriptor read (the runner/writer
+writes them at `descAddr+48`; default descriptors have them zero):
+
+| Word | Bits | Meaning |
+|---|---|---|
+| `EXT0` | `[27:0]` | root PPN (`root PA = PPN << 12`) |
+| `EXT0` | `[31:28]` | reserved zero |
+| `EXT1` | `[8:0]` | ASID (placed at `satp[52:44]`, upper ASID bits zero) |
+| `EXT1` | `[16:9]` | VMID cache tag |
+| `EXT1` | `[18:17]` | mode: `0` physical (all 16 extension bytes must be zero), `1` Sv39 guest-VA translation, `2/3` reserved and rejected loudly |
+| `EXT1` | `[31:19]` | reserved zero |
+| `EXT2` | `[31:0]` | magic `0x5445584d` ("TEXM") required for mode 1; must be zero for mode 0 |
+| `EXT3` | `[31:0]` | reserved zero |
+
+Mode 1 constructs `satp = {MODE=8, 7'b0, ASID[8:0], 16'b0, rootPPN[27:0]}` and
+uses supervisor reads (`user=false, sum=true, mxr=false`, write=false,
+exec=false) on the per-CU/shared translation ports. `TEX`, `TLD`, `TXL` and
+the shared tap path (`TEX.GRAD`/`TEX.CUBE`) translate each computed tap byte
+address (`curTapAddr64`) before the cache lookup, so cache lookup/tagging uses
+the translated physical address (a VA remap cannot alias cached lines). The
+16-byte extension is parsed in the opt-in profile only; disabled/default
+builds ignore bytes 48..63 exactly as before.
+
+**Root/ASID/VMID tagging and invalidation.** In a `textureMmu` build the
+per-CU MMU and `SharedMmu` TLB/PWC tags gain the request root PPN (and the
+local MMU gains VMID matching) in addition to the existing ASID/global tags:
+a non-global entry matches only when root, ASID and VMID all match, and a
+global leaf still matches every tag. Thus two descriptors may name different
+page-table roots under the same ASID/VMID without aliasing even without a
+flush. Descriptor extension/format rejects and translation page faults use
+the existing texture response codes (code 1 for descriptor/format rejection,
+code 3 for an MMU translation fault) and leave the kernel fault record/ISA
+path intact; the next request after a response fault returns the unit to
+idle (recovery). Existing MMU flush paths (`MMU_FLUSH`, `MMU_FLUSH_ASID`,
+shared shootdowns, CP auto-flush) also invalidate the texture cache and the
+shared L1T/L0T service in this profile so a leaf-PTE remap + flush refetches
+through the new mapping; host coherent writes and device-write snoops retain
+their existing line-invalidation hooks.
+
+**Loud rejections.** In mode 1 the descriptor parser rejects (texture fault
+code 1, no translation request issued) mode 2/3, non-zero reserved extension
+bits, a wrong magic, any non-zero extension on a mode-0 descriptor, and
+compressed formats (BC1..BC5 and ASTC, format IDs 4..11 and 16..59). The
+bounded translated profile therefore supports the uncompressed RGBA8/depth
+format range (including integer nearest/TLD and mip/array/cube/volume
+geometry), while compressed descriptors remain physical-only. Setting
+`TEX_MMU_CTL.enable=0` rejects a mode-1 descriptor loudly rather than silently
+falling back to physical. Malformed base VAs fault through the MMU detailed
+codes (noncanonical 1, invalid PTE 2, permission 3, reserved 4, misaligned 5,
+bad satp 6, A/D 7, privilege 8), exposed in the evidence window below.
+
+**Host window (`TEX_MMU_*`, `0x268c..0x26bf`, 13 words).** Occupies only the
+assigned `0x268c..0x26bf` free reservation after `ROP_WIDE3` (ends `0x2688`)
+and before A2h.2 (starts `0x26c0`); default builds read zero and ignore
+writes.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x268c` | `TEX_MMU_CAP` | RO | bit0 built, bit1 Sv39, bit2 descriptor root/ASID/VMID, bit3 uncompressed-only, bit4 TEX/TLD/TXL, `[11:8]` ASID bits 9, `[15:12]` version 1, `[23:16]` max VA bits 39, `[31:24]` root PPN bits 28 (`0x1c27191f`) |
+| `0x2690` | `TEX_MMU_CTL` | RW/W1P | bit0 enable translation (reset 1 in the opt-in build), bit1 W1P clear sticky last-fault valid; bits `[31:2]` must be zero (writes with reserved bits are ignored) |
+| `0x2694` | `TEX_MMU_REQUESTS` | RO | translated texture line requests accepted |
+| `0x2698` | `TEX_MMU_MAPPED` | RO | successful translations |
+| `0x269c` | `TEX_MMU_TLB_HITS` | RO | TLB hits attributed to texture requests |
+| `0x26a0` | `TEX_MMU_WALKS` | RO | TLB misses entering the walker (PWC hits included) |
+| `0x26a4` | `TEX_MMU_FAULTS` | RO | translation page faults (TexResp code 3) |
+| `0x26a8` | `TEX_MMU_REJECTS` | RO | descriptor/format rejections (TexResp code 1) |
+| `0x26ac` | `TEX_MMU_FLUSHES` | RO | MMU flush/flush-ASID pulses applied to the texture path |
+| `0x26b0` | `TEX_MMU_LAST_FAULT_INFO` | RO | `[7:0]` detailed code, bit8 valid, `[10:9]` kind (0 translation fault, 1 descriptor/format reject), `[16:11]` lane |
+| `0x26b4` | `TEX_MMU_LAST_FAULT_ADDR_LO` | RO | faulting guest VA (translation) or descriptor base (reject), low 32 bits |
+| `0x26b8` | `TEX_MMU_LAST_FAULT_ADDR_HI` | RO | high 32 bits |
+| `0x26bc` | `TEX_MMU_LAST_FAULT_TAGS` | RO | `[8:0]` ASID, `[16:9]` VMID, `[24:17]` CU index |
+
+Counters are free-running since block reset and summed across CUs; the last
+fault is sticky until `TEX_MMU_CTL.bit1` clear (or reset) and reports the
+lowest-index valid CU in multi-CU builds. TLB hit/walk attribution snapshots
+the shared/per-CU MMU counters around each accepted texture request (the MMU
+remains single-outstanding per port, so no other request can interleave);
+`MAPPED + FAULTS = REQUESTS` for a run without descriptor rejects. The
+existing `SH_MMU_*`/`MMU_FAULT*` windows remain unchanged and continue to
+report aggregate/shared-hierarchy and core fault evidence.
+
+**Integration details.** `MmuPortArbiterExt` adds a third single-outstanding
+round-robin port to the CU's per-CU MMU (or the CU's existing `SharedMmu`
+client port) for texture requests, carrying per-request `satp`/`enable`/
+`vmid`/`sum`/`mxr` context; `TextureUnit` (and `TmuSliceUnit`) expose optional
+`TexMmuReq`/`MmuResp`/control/stats ports only with `textureMmu=true`, and
+`ComputeUnitIO` exposes optional `texMmuCtl`/`texMmuStats` (plus
+`sharedMmuStats` for the shared-MMU attribution case). The local per-CU MMU's
+`MmuPortCtx` sideband and VMID/root TLB/PWC tags are elaborated only in the
+opt-in build. Default CU/block/top port lists and cycle contracts are
+unchanged.
+
+**Honest limits.** This slice is a bounded single-outstanding texture-address
+translation profile, not physical four-TMU/SM sampler replication and not a
+full nested two-stage CP/CU/DMA path: only the texture tap line fetch is
+translated (the descriptor record and constant-bank/LDC accesses remain
+physical), compressed formats are rejected under translation, there is no
+per-descriptor `MMU_ENABLE` register beyond the extension mode/CTL enable, and
+the descriptor extension is limited to a 28-bit root PPN/9-bit ASID/8-bit VMID.
+`AuroraConfig` continues to reject unsupported profile combinations loudly;
+no hardware A/D or PTE writeback is added (A/D remains fault-and-software-
+manage). Multi-CU last-fault selection is priority based, and the opt-in
+profile's full layout is described in the verification table
+`docs/06-verification.md`.

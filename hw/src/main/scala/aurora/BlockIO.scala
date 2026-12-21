@@ -608,6 +608,16 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
     if (c.sharedL0i) Some(Flipped(Decoupled(new SharedL0IResp(c)))) else None
   val sharedL0iStats =
     if (c.sharedL0i) Some(Input(new SharedL0IPortStats)) else None
+  /** G6.6q.4b opt-in texture-address MMU control/evidence (only with
+    * `textureMmu`). */
+  val texMmuCtl = if (c.textureMmu) Some(Input(new TexMmuCtl)) else None
+  val texMmuStats =
+    if (c.textureMmu) Some(Output(new TexMmuStats)) else None
+  /** Global shared-MMU counters for texture TLB hit/walk attribution when
+    * both `sharedMmu` and `textureMmu` are enabled. */
+  val sharedMmuStats =
+    if (c.sharedMmu && c.textureMmu) Some(Input(new SharedMmuStats))
+    else None
   /** G6.6s opt-in multi-slice texture requester evidence. */
   val tmuSliceStats =
     if (c.tmuSlices > 1) Some(Output(new TmuSliceSchedStats(c))) else None
