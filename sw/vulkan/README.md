@@ -67,7 +67,7 @@ accelerator path is legacy and out of product scope (see
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-5 `TEX`/`TLD` texture unit, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory; the legacy matrix units are documented in [Legacy](#legacy-out-of-product-scope) |
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled/**storage** and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `VK_IMAGE_USAGE_STORAGE_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL` and `GENERAL`) |
-| Render passes | 1–4 colour attachments plus an optional shared D32/D24S8/D32S8 depth/stencil attachment, optional 1× colour resolves (all-or-none) and optional 1× depth/stencil resolve (clear/load/store ops), framebuffers with colour/depth/resolve views, begin/end, clear at pass start, automatic 4×/8×→1× resolves at pass end; G6.9g.2 1–4 subpasses with `vkCmdNextSubpass`/`vkCmdNextSubpass2`, per-subpass colour/depth references, preserve attachment lists, bounded ordered subpass dependencies and 1× RGBA8_UNORM input-attachment sampling (`subpassInput`/`subpassLoad` -> exact `TLD` reads; read-only layout descriptor must match the active subpass view); G6.9g secondary command buffers with per-subpass inheritance/execution (`VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands`; draw-only, matching/optional null framebuffer, inline/secondary byte-exact) |
+| Render passes | 1–4 colour attachments plus an optional shared D32/D24S8/D32S8 depth/stencil attachment, optional 1× colour resolves (all-or-none) and optional 1× depth/stencil resolve (clear/load/store ops), framebuffers with colour/depth/resolve views, begin/end, clear at pass start, automatic 4×/8×→1× resolves at pass end; G6.9g.2 1–4 subpasses with `vkCmdNextSubpass`/`vkCmdNextSubpass2`, per-subpass colour/depth references, preserve attachment lists, bounded ordered subpass dependencies and 1× RGBA8_UNORM input-attachment sampling (`subpassInput`/`subpassLoad` -> exact `TLD` reads; read-only layout descriptor must match the active subpass view); G6.9g secondary command buffers with per-subpass inheritance/execution (`VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands`; draw-only, matching/optional null framebuffer, inline/secondary byte-exact); G6.9g.3 dynamic-rendering secondary command buffers (`VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` + `VkCommandBufferInheritanceRenderingInfo` format/sample inheritance, atomic execute validation, 1× and 2-target MRT/4× MSAA resolve, inline/secondary byte-exact) |
 | Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants, combined image sampler descriptors |
 | Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`, `vkCmdDraw`, `vkCmdDrawIndexed`, `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, and the bounded `vkCmdDraw*IndirectCount` forms; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth, fixed-pattern 4× coverage and per-sample depth) + host ROP; fragment `sampler2D` sampling through the `TEX`/`TEX.GRAD` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL TMU + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube/textured-cube subset; RGBA8 UNORM/sRGB TEX/TXL/TLD/TEX.GRAD with packed mips, derivative-based implicit LOD with sampler bias and min/max clamp, nearest/bilinear/trilinear, clamp/repeat; bounded 4×/8× MSAA derivatives and averaged centroid supported; G6.2e up to four RTL-interpolated non-flat smooth/noperspective varying locations) |
 | Readback/transfer | `vkCmdCopyImageToBuffer`/`2`, `vkCmdCopyBufferToImage`/`2`, `vkCmdCopyImage`/`2`, `vkCmdBlitImage`/`2`, `vkCmdResolveImage`/`2` (4×/8×→1× colour), or mapped image memory (all memory is host visible/coherent); buffer copy2, 2D/array/3D mip/layer/z-slice copies with padded row/height pitches, full-mip compressed image copies, bounded nearest/linear RGBA8 blits and the existing full-image colour resolves; 4×/8× images are not directly copyable, and non-null copy pNext chains/format conversion/2D↔3D copy mixing/depth-stencil copies are rejected loudly (see docs/05 §5.8) |
@@ -117,16 +117,17 @@ ctest --test-dir build/vulkan --output-on-failure
 ```
 
 
-Expected: **191 entries**; 116 carry `SKIP_RETURN_CODE 77` (the RTL-simulator,
+Expected: **201 entries**; 123 carry `SKIP_RETURN_CODE 77` (the RTL-simulator,
 special-model and CTS rows) and skip when their prerequisites (`aurora_sim`,
 special L2 build, `DEQP_VK_BIN`) are absent.  List the configured set and skip
 properties with `ctest --test-dir build/vulkan -N` or
-`ctest --test-dir build/vulkan --show-only=json-v1`.  The new copy-command
-rows are:
+`ctest --test-dir build/vulkan --show-only=json-v1`.  The copy-command and
+dynamic-rendering secondary rows are:
 
 ```
 copy_commands2_host            copy_commands2_negative_host
-copy_commands2_rtl
+copy_commands2_rtl             dynamic_rendering_secondary_host
+dynamic_rendering_secondary_rtl
 ```
 
 Legacy matrix entries are listed under
@@ -166,6 +167,21 @@ Legacy matrix entries are listed under
   backend, 0 RefBackend-vs-RTL colour differences and depth within one 24-bit
   step, 4 RTL draws at 32 fragments each (399.25 s; skips 77 without a
   simulator).
+- `dynamic_rendering_secondary_host` — G6.9g.3 dynamic-rendering secondary
+  command buffers on the bounded 8×4 target: `vkCmdBeginRendering` with
+  `VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` +
+  `VkCommandBufferInheritanceRenderingInfo` (1× two-secondary RGBA8+D32,
+  1× 2-target RGBA8/RGB10A2 MRT+D32 with a static left-half scissor, 4× MSAA
+  RGBA8+D32+1× resolve) must match inline output byte-for-byte; the negative
+  matrix validates inheritance structures/formats/samples/query/conditional/
+  flags/viewMask/framebuffer/subpass, pipeline/record-time mismatches,
+  execute-time format/depth/sample/count/render-pass/cross-device/active-query
+  rejection, inline draws under secondary contents, atomic list rejection and
+  execution-time re-record prevalidation.
+- `dynamic_rendering_secondary_rtl` — runs that suite on `ref` and `sim`:
+  16 dumps with inline==secondary byte-identical on each backend and
+  RefBackend-vs-RTL colour/resolve dumps byte-identical with depth within one
+  24-bit step; skips 77 without a simulator.
 - `spirv_compiler` — compiles the demo shaders plus a shared-memory/barrier
   kernel, executes them on the RefBackend, compares against the CPU; also runs
   a `spirv-opt -O` variant to exercise `OpPhi`.
@@ -853,8 +869,9 @@ multisampled sampling or copies, no RGBA16 secondary MRT target, no >4
 subpasses, no MSAA/multi-subpass input-attachment breadth beyond 1×
 RGBA8_UNORM (`subpassInput` reads the current fragment pixel through `TLD`;
 resolves only on the last subpass), no unsupported/backwards subpass
-dependencies, no dynamic-rendering secondary execution (per-subpass render-pass
-draw-only secondary command buffers exist under G6.9g/G6.9g.2), and
+dependencies, no dynamic-rendering secondary query/conditional/suspend-resume
+inheritance (per-subpass render-pass and dynamic-rendering draw-only secondary
+command buffers exist under G6.9g/G6.9g.2/G6.9g.3), and
 depth/stencil resolve is bounded to the render-pass depth/stencil resolve
 attachment path and the dynamic depth/stencil/combined resolve contract
 described above (core Vulkan has no depth/stencil `vkCmdResolveImage`).
@@ -1066,9 +1083,10 @@ pipeline-statistics query pools (creation is rejected loudly because no
 bounded statistics counter exists; occlusion pools are implemented),
 64-bit/compare-op conditional predicates and secondary conditional
 inheritance, `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`, unsupported
-multi-subpass dependency/preserve/input forms, dynamic rendering with secondary
-command buffers/suspend-resume (per-subpass render-pass draw-only secondary
-command buffers are implemented in the render-pass row above), secondary
+multi-subpass dependency/preserve/input forms, dynamic rendering with
+secondary query/conditional/suspend-resume inheritance (per-subpass
+render-pass and dynamic-rendering draw-only secondary command buffers are
+implemented in the render-pass row above), secondary
 queries/copies/dispatch/clears/barriers/
 timestamps/conditional commands, partial or unsupported resolve modes,
 mismatched resolve views, combined depth/stencil without a matching stencil

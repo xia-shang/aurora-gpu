@@ -1131,6 +1131,23 @@ add_dependencies(test_secondary_commands shader_depth_tri_vert
   shader_depth_tri_frag)
 add_test(NAME secondary_commands_host COMMAND test_secondary_commands)
 
+# G6.9g.3 dynamic-rendering secondary command buffers with
+# VkCommandBufferInheritanceRenderingInfo inheritance, execution under
+# VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT and inline==secondary
+# byte-exact output (1x, 2-target MRT + static scissor, 4x MSAA resolve) plus
+# the negative inheritance/execution/same-device matrix.
+add_executable(test_dynamic_rendering_secondary
+  tests/test_dynamic_rendering_secondary.cpp)
+target_include_directories(test_dynamic_rendering_secondary PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_dynamic_rendering_secondary PRIVATE vulkan_aurora)
+target_compile_definitions(test_dynamic_rendering_secondary PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_dynamic_rendering_secondary shader_depth_tri_vert
+  shader_depth_tri_frag shader_mrt_depth_frag)
+add_test(NAME dynamic_rendering_secondary_host
+  COMMAND test_dynamic_rendering_secondary)
+
 # G6.9g.2 bounded multi-subpass render-pass composition with input/preserve
 # attachments, bounded subpass dependencies and per-subpass secondary command
 # buffers; byte-exact inline/secondary and RefBackend/RTL pixels plus the
@@ -2653,6 +2670,19 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(secondary_commands_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.9g.3 dynamic-rendering secondary command buffers: inline-vs-secondary
+  # and RefBackend-vs-RTL byte-exact colour/depth/resolve dumps plus the
+  # inheritance/execution validation matrix; skips (77) without AURORA_SIM.
+  add_test(NAME dynamic_rendering_secondary_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_dynamic_rendering_secondary_rtl.py"
+            "$<TARGET_FILE:test_dynamic_rendering_secondary>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(dynamic_rendering_secondary_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.9g.2 multi-subpass render passes with bounded input-attachment
   # sampling, preserve attachments and per-subpass secondary command buffers:
