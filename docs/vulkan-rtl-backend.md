@@ -1873,6 +1873,16 @@ block with fewer active lanes than that number (for example the G5.4
 descriptor.  The latch is combinational on the issue path, adds no pipeline
 cycle and does not change any TEX/TLD encoding.
 
+No new RTL port, MMIO window or block ABI is added for R32_UINT: the compiled
+kernel emits the existing guarded `LDG.U32`/`STG.U32` plus predicated
+`ATOM.{ADD,MIN,MAX,AND,OR,XOR,EXCH,CAS}.U32` against the same 32-byte
+storage-image descriptor; the RTL SimBackend relocates the descriptor base
+through the same `pitch * height` scan.  The bounded G5.xa differential is
+driven by `sw/vulkan/tests/run_storage_images_rtl.py` (32×1 kernel on RefBackend
+and RTL, byte-identical address/format checks, byte-exact image/buffer dumps
+and loud unsupported format/op monitor rows), without changing any default
+cycle contract.
+
 `robust_descriptor_rtl` runs `test_robust_descriptor` under
 `AURORA_VK_BACKEND=sim`: exact uint output words, normalized image outputs,
 byte-exact storage-image readbacks, explicit null descriptor, dynamic
