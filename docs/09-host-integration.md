@@ -21,17 +21,23 @@ an explicitly optional long-term transport.
 > RISC-V IOMMU; the "no hardware coherence" row below is the v1 baseline, not
 > a permanent restriction.
 
-**Verification status:** the simulated SoC runs fixed bring-up workloads
-(vecadd, 32×32 triangle, CP ring, Sv39 MMU) against the 4 MiB SRAM, and a
-CPU-initialised / GPU-computed / CPU-read-back vecadd against the 16 MiB UMA
-aperture (`tests/soc/run_soc.sh --uma`). It is not a general-purpose UMA/DRAM
-system: the memory is a flat model, and there is no CPU cache/coherent fabric,
-IOMMU isolation for general buffers, or context isolation. The UMA/IOMMU exit
-gates are G4/G7 in
+**Verification status:** the simulated SoC runs a bounded deterministic
+`AuroraSoC` V2 matrix (`tests/soc/run_matrix.py`) over the real Verilator
+RTL with RV32I firmware: legacy MMIO/CP-ring/32×32 triangle fallback,
+CPU-initialised / GPU-computed / CPU-read-back vecadd in the 16 MiB UMA
+aperture, Sv39 remap + data/fetch faults, multi-context CP rings with
+per-context page tables, fault/hang/CU/page-fault isolation, per-context reset
+recovery and L2 coherent invalidate/repair, mid-grid CP preemption/cursor
+restore, and GPU MCU firmware download/boot + mailbox + CP ownership
+handoff/handback. Each row records exact cycle and word/pixel/fault checks in
+`docs/soc.md` §8.1 and `docs/06` §11. It is still not a general-purpose
+UMA/DRAM system: the memory is a flat model, and there is no CPU
+cache/coherent fabric, IOMMU isolation for general buffers, or OS/process
+context isolation. The UMA/IOMMU exit gates are G4/G7 in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan)
 and the evidence layers are V2 in
 [`14-verification-plan.md`](14-verification-plan.md).
-G7.5 now defines the user-space context/VM/queue handoff (§3.1) and the mock
+G7.5 defines the user-space context/VM/queue handoff (§3.1) and the mock
 backend enforces its isolation rules, but this is not an OS/IOMMU isolation
 test and no kernel module or DRM is included.
 
@@ -48,7 +54,7 @@ test and no kernel module or DRM is included.
 | Coherence | No hardware coherence; explicit fences | I/O-coherent L2 with a non-coherent L1 (G4); acquire/release + kernel-boundary maintenance |
 | Linux / DRM | None | Not near-term; userspace `libaurora`/Vulkan only |
 | Contexts / VM / queues (G7.5) | User-space ABI in `libaurora`, enforced by the mock backend; no kernel/DRM | Kernel shim + shared GPU page tables/IOMMU on the SoC |
-| Firmware | Bare-metal RV32I loads kernels and rings the CP | SoC boot firmware + memory-map/DT description |
+| Firmware | Bare-metal RV32I loads kernels, rings the CP, and in the matrix `--boot-mcu` row downloads/boots the GPU MCU firmware and tests mailbox/CP ownership handoff + legacy fallback | SoC boot firmware + memory-map/DT description |
 
 ## 2. Block diagram
 
@@ -177,6 +183,14 @@ DRM deliverable in this revision.
 - Firmware copies kernels and data into system memory, writes the launch
   registers (legacy path) or the ring registers (`CP_ENABLE`), rings the
   doorbell and waits for completion/fence. `tests/soc/` exercises both paths.
+- The bounded `--boot-mcu` SoC row (`tests/soc/fixtures/soc_boot_mcu.c`) also
+  preloads the real `gpu_fw.bin` into a free shared-SRAM window, streams it
+  into the GPU MCU private SRAM through the BAR0 RAM-load window, checks firmware-ready,
+  heartbeat and mailbox PING/HEARTBEAT, hands CP ownership to the MCU
+  (`MCU_CTL.cp_owner`) for a mailbox-submitted vecadd ring, then hands
+  ownership back and re-runs the legacy MMIO path. This is a bounded
+  control-plane regression on the simulated SoC, not a secure bootloader,
+  root of trust or production firmware-update flow.
 - Userspace accesses the GPU through `libaurora` and the Vulkan ICD; both
   currently use the simulator backend. The G7.5 context/VM/queue calls are the
   user-space side of the future SoC kernel shim; a future OS port would add an

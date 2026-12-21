@@ -32,6 +32,10 @@ FAULT_KERNEL_HDR := $(BUILD)/mmu_fault_kernel.h
 CP_FAULT_KERNEL_SRC := kernels/cp_fault.s
 CP_FAULT_KERNEL_BIN := $(BUILD)/cp_fault.bin
 CP_FAULT_KERNEL_HDR := $(BUILD)/cp_fault_kernel.h
+FIXTURE_DIR := $(ROOT)/tests/soc/fixtures
+PREEMPT_KERNEL_SRC := $(FIXTURE_DIR)/preempt_grid_soc.s
+PREEMPT_KERNEL_BIN := $(BUILD)/preempt_grid_soc.bin
+PREEMPT_KERNEL_HDR := $(BUILD)/preempt_grid_kernel.h
 VS_SRC := kernels/triangle_vs.s
 FS_SRC := kernels/triangle_fs.s
 FS32_SRC := kernels/triangle_fs32.s
@@ -57,6 +61,11 @@ MMU_ELF := $(BUILD)/soc_mmu.elf
 MMU_BIN := $(BUILD)/soc_mmu.bin
 UMA_ELF := $(BUILD)/soc_uma.elf
 UMA_BIN := $(BUILD)/soc_uma.bin
+RING_PREEMPT_ELF := $(BUILD)/soc_ring_preempt.elf
+RING_PREEMPT_BIN := $(BUILD)/soc_ring_preempt.bin
+BOOT_MCU_ELF := $(BUILD)/soc_boot_mcu.elf
+BOOT_MCU_BIN := $(BUILD)/soc_boot_mcu.bin
+GPU_FW_BIN := $(ROOT)/build/gpu-fw/gpu_fw.bin
 
 ARCH := -march=rv32i -mabi=ilp32 -mno-relax
 CFLAGS := $(ARCH) -O2 -g -ffreestanding -fno-builtin -nostdlib -nostartfiles \
@@ -66,7 +75,8 @@ LDFLAGS := $(ARCH) -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
 .PHONY: all clean check-toolchain
 
 all: $(BIN) $(TRI_BIN) $(TRI32_BIN) $(RING_BIN) $(RING_MULTI_BIN) \
-     $(RING_TRI32_BIN) $(MMU_BIN) $(UMA_BIN)
+     $(RING_TRI32_BIN) $(MMU_BIN) $(UMA_BIN) $(RING_PREEMPT_BIN) \
+     $(BOOT_MCU_BIN)
 
 check-toolchain:
 	@if [ ! -x "$(CC)" ]; then \
@@ -115,6 +125,12 @@ $(CP_FAULT_KERNEL_BIN): $(CP_FAULT_KERNEL_SRC) | $(BUILD)
 $(CP_FAULT_KERNEL_HDR): $(CP_FAULT_KERNEL_BIN) gen_kernel_blob.py
 	$(PYTHON) gen_kernel_blob.py $< cp_fault_kernel > $@
 
+$(PREEMPT_KERNEL_BIN): $(PREEMPT_KERNEL_SRC) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
+$(PREEMPT_KERNEL_HDR): $(PREEMPT_KERNEL_BIN) gen_kernel_blob.py
+	$(PYTHON) gen_kernel_blob.py $< preempt_grid_kernel > $@
+
 $(VS_BIN): $(VS_SRC) | $(BUILD)
 	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
 
@@ -159,6 +175,21 @@ $(MMU_ELF): start.S main.c link.ld $(MMU_KERNEL_HDR) $(MMU64_KERNEL_HDR) $(FAULT
 $(UMA_ELF): start.S main.c link.ld $(UMA_KERNEL_HDR) check-toolchain | $(BUILD)
 	$(CC) $(CFLAGS) -DSOC_UMA -T link.ld -o $@ start.S main.c
 
+$(RING_PREEMPT_ELF): start.S link.ld $(PREEMPT_KERNEL_HDR) \
+                     $(FIXTURE_DIR)/soc_ring_preempt.c \
+                     $(FIXTURE_DIR)/soc_fw_common.h check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -I$(FIXTURE_DIR) -T link.ld -o $@ start.S \
+	    $(FIXTURE_DIR)/soc_ring_preempt.c
+
+$(BOOT_MCU_ELF): start.S link.ld $(KERNEL_HDR) \
+                 $(FIXTURE_DIR)/soc_boot_mcu.c \
+                 $(FIXTURE_DIR)/soc_fw_common.h check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -I$(FIXTURE_DIR) -T link.ld -o $@ start.S \
+	    $(FIXTURE_DIR)/soc_boot_mcu.c
+
+$(GPU_FW_BIN): $(ROOT)/scripts/build_gpu_fw.sh $(wildcard $(ROOT)/sw/gpu-fw/*)
+	$(ROOT)/scripts/build_gpu_fw.sh
+
 $(BIN): $(ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_firmware.lst
@@ -197,6 +228,21 @@ $(MMU_BIN): $(MMU_ELF)
 $(UMA_BIN): $(UMA_ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_uma.lst
+	@ls -l $@
+
+$(RING_PREEMPT_BIN): $(RING_PREEMPT_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_ring_preempt.lst
+	@ls -l $@
+
+$(BOOT_MCU_BIN): $(BOOT_MCU_ELF) $(GPU_FW_BIN)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_boot_mcu.lst
+	@bytes=$$(wc -c < $@); \
+	 if [ $$bytes -gt 11264 ]; then \
+	   echo "error: soc_boot_mcu.bin ($$bytes B) overlaps MCU IOMMU self-test scratch at 0x2c00" >&2; \
+	   rm -f $@; exit 1; \
+	 fi
 	@ls -l $@
 
 clean:

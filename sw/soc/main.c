@@ -1384,6 +1384,8 @@ static u32 wait_gpu_done(u32 limit) {
 #define GPU_ELEMS2W 64u
 /* Firmware-published G4.4c evidence block read by the testbench. */
 #define MMU_2W_EVIDENCE_ADDR 0x00003060u
+/* G8.3a SoC V2 matrix evidence: observed remap/data/fetch fault words. */
+#define MMU_EVIDENCE_ADDR 0x00003080u
 
 /* Remapped instruction-fetch window: VA 0x4000_3000 -> PA GPU_KERNEL_CODE.
  * `root[1] -> l1[0] -> l0[3]` is a second mapping of the same code page, so a
@@ -1445,6 +1447,13 @@ static void mmu_build_tables(void) {
 
 /* Repoint the remapped code leaf while keeping the other entries intact. The
  * fetch tests below vary X/U/A/V to force each fault class. */
+static u32 mmu_fetch_fault_obs[4];
+static u32 mmu_fetch_va_obs[4];
+static u32 mmu_data_fault_obs;
+static u32 mmu_data_va_obs;
+static u32 mmu_data_va_hi_obs;
+static u32 mmu_data_flush_valid_obs;
+
 static void mmu_set_code_pte(u32 flags) {
     mmu_set_pte((vu32 *)MMU_L0, 3u, ((GPU_KERNEL_CODE >> 12) << 10) | flags);
 }
@@ -1716,7 +1725,7 @@ static u32 mmu_launch_and_wait(u32 code_va, u32 fence) {
 }
 
 static void mmu_expect_fetch_fault(u32 flags, u32 expect, u32 fail_code,
-                                   u32 fence) {
+                                   u32 fence, u32 slot) {
     u32 status;
     u32 fault;
     u32 va;
@@ -1732,6 +1741,10 @@ static void mmu_expect_fetch_fault(u32 flags, u32 expect, u32 fail_code,
     }
     fault = GPU_REG(R_MMU_FAULT);
     va = GPU_REG(R_MMU_FAULT_ADDR_LO);
+    if (slot < 4u) {
+        mmu_fetch_fault_obs[slot] = fault;
+        mmu_fetch_va_obs[slot] = va;
+    }
     uart_puts("mmu: ifetch fault=");
     uart_hex(fault);
     uart_puts(" va=");
@@ -1783,11 +1796,11 @@ static void run_mmu_ifetch_tests(void) {
     uart_puts("IFETCH OK\n");
 
     /* X=0 permission, A=0 A/D, V=0 invalid, U code in S-mode privilege. */
-    mmu_expect_fetch_fault(rw, 0x03020301u, 0x63u, 0x21u);
+    mmu_expect_fetch_fault(rw, 0x03020301u, 0x63u, 0x21u, 0u);
     mmu_expect_fetch_fault(PTE_V | PTE_R | PTE_X | PTE_D, 0x03020701u,
-                           0x65u, 0x22u);
-    mmu_expect_fetch_fault(0u, 0x03020201u, 0x67u, 0x23u);
-    mmu_expect_fetch_fault(rx | PTE_U, 0x03020801u, 0x69u, 0x24u);
+                           0x65u, 0x22u, 1u);
+    mmu_expect_fetch_fault(0u, 0x03020201u, 0x67u, 0x23u, 2u);
+    mmu_expect_fetch_fault(rx | PTE_U, 0x03020801u, 0x69u, 0x24u, 3u);
 
     /* Restore the supervisor base layout for the TB's PTE-word check. The
      * flush also clears the sticky MMU_FAULT VALID bit. */
@@ -1991,6 +2004,9 @@ static void run_vecadd_mmu(void) {
         }
         fmmu = GPU_REG(R_MMU_FAULT);
         fva = GPU_REG(R_MMU_FAULT_ADDR_LO);
+        mmu_data_fault_obs = fmmu;
+        mmu_data_va_obs = fva;
+        mmu_data_va_hi_obs = GPU_REG(R_MMU_FAULT_ADDR_HI);
         uart_puts("mmu: fault status=");
         uart_hex(fstatus);
         uart_puts(" fault=");
@@ -2012,7 +2028,8 @@ static void run_vecadd_mmu(void) {
         }
         GPU_REG(R_MMU_FLUSH) = 1u;
         /* MMU_FLUSH clears VALID; the latched detail/address stay readable. */
-        if ((GPU_REG(R_MMU_FAULT) & 1u) != 0u) {
+        mmu_data_flush_valid_obs = GPU_REG(R_MMU_FAULT) & 1u;
+        if (mmu_data_flush_valid_obs != 0u) {
             fail(0x48u, GPU_REG(R_MMU_FAULT));
         }
         uart_puts("MMU FAULT OK\n");
@@ -2021,6 +2038,25 @@ static void run_vecadd_mmu(void) {
     run_mmu_v2_tests();
     run_mmu_ifetch_tests();
     run_mmu_2warp_tests();
+    {
+        vu32 *ev = (vu32 *)MMU_EVIDENCE_ADDR;
+        ev[0] = 0x47346d01u;
+        ev[1] = mmu_data_fault_obs;
+        ev[2] = mmu_data_va_obs;
+        ev[3] = mmu_data_va_hi_obs;
+        ev[4] = mmu_data_flush_valid_obs;
+        ev[5] = mmu_fetch_fault_obs[0];
+        ev[6] = mmu_fetch_fault_obs[1];
+        ev[7] = mmu_fetch_fault_obs[2];
+        ev[8] = mmu_fetch_fault_obs[3];
+        ev[9] = mmu_fetch_va_obs[0];
+        ev[10] = mmu_fetch_va_obs[1];
+        ev[11] = mmu_fetch_va_obs[2];
+        ev[12] = mmu_fetch_va_obs[3];
+        ev[13] = 4u;
+        ev[14] = GPU_ELEMS2W;
+        ev[15] = 0xc0deu;
+    }
 }
 #endif /* SOC_MMU */
 
