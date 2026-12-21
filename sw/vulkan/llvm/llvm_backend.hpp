@@ -30,6 +30,7 @@ struct FrontendResult {
     std::string entry_name;         // SPIR-V entry point name
     uint32_t smem_bytes = 0;        // workgroup + cooperative-matrix tiles
     GraphicsInfo graphics;          // stage/staging layout (graphics only)
+    bool uses_bda = false;          // PhysicalStorageBuffer / BDA pointer use
 };
 
 // SPIR-V reader + LLVM IR emitter for the documented Aurora shader subset.

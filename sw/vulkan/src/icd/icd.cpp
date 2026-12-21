@@ -831,6 +831,10 @@ struct VkDevice_T {
     // null descriptors as zero/discard resources.
     bool robust_buffer_access = false;
     bool null_descriptor = false;
+    // G5.xb: bufferDeviceAddress feature was requested at device creation.
+    // Pipelines using PhysicalStorageBuffer are rejected unless it is enabled;
+    // on the RTL SimBackend it also selects the image-address device space.
+    bool buffer_device_address = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null sampled
     // image descriptors.  Released in vkDestroyDevice.
@@ -2761,6 +2765,27 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     &load_addr, 8);
         std::memcpy(constants->data() + aurora::abi::ROBUST_NULL_STORE_ADDR,
                     &store_addr, 8);
+    }
+    // G5.xb: publish the contiguous live-allocation window for the
+    // compiler-emitted PhysicalStorageBuffer range/alignment guard.  The
+    // fields live in previously unused constant-bank space (no MMIO/ISA
+    // change) and are ignored by shaders that do not use BDA.
+    {
+        const std::vector<aurora::Memory::RegionInfo> regions =
+            device->memory.regions();
+        if (!regions.empty()) {
+            uint64_t lo = ~uint64_t{0}, hi = 0;
+            for (const aurora::Memory::RegionInfo& r : regions) {
+                if (r.base < lo) lo = r.base;
+                if (r.base + r.size > hi) hi = r.base + r.size;
+            }
+            if (lo != ~uint64_t{0} && hi > lo) {
+                std::memcpy(constants->data() + aurora::abi::BDA_VALID_BASE,
+                            &lo, 8);
+                std::memcpy(constants->data() + aurora::abi::BDA_VALID_LIMIT,
+                            &hi, 8);
+            }
+        }
     }
     const uint64_t zero = 0;
 
@@ -10024,10 +10049,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->descriptorBindingPartiallyBound = VK_TRUE;
                 f->descriptorBindingVariableDescriptorCount = VK_TRUE;
                 f->runtimeDescriptorArray = VK_TRUE;
-                // BDA needs 64-bit address arithmetic, which only the host
-                // RefBackend implements; do not advertise it on the RTL path.
-                f->bufferDeviceAddress =
-                    sim_backend_requested() ? VK_FALSE : VK_TRUE;
+                // G5.xb: bounded PhysicalStorageBuffer execution is available
+                // on both the host RefBackend and the RTL SimBackend
+                // (capture replay/multi-device stay unadvertised).
+                f->bufferDeviceAddress = VK_TRUE;
                 // OpGroupNonUniformBroadcast/Shuffle accept a non-constant
                 // per-lane source id through the AISA SHFL register form.
                 f->subgroupBroadcastDynamicId = VK_TRUE;
@@ -10157,8 +10182,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VkPhysicalDeviceBufferDeviceAddressFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
-                f->bufferDeviceAddress =
-                    sim_backend_requested() ? VK_FALSE : VK_TRUE;
+                f->bufferDeviceAddress = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT: {
@@ -10569,15 +10593,8 @@ vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
     (void)physicalDevice;
     if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
-    const uint32_t total =
+    const uint32_t count =
         sizeof(kDeviceExtensions) / sizeof(kDeviceExtensions[0]);
-    const bool hide_bda = sim_backend_requested();
-    uint32_t count = 0;
-    for (uint32_t i = 0; i < total; ++i)
-        if (!(hide_bda &&
-              std::strcmp(kDeviceExtensions[i].name,
-                          "VK_KHR_buffer_device_address") == 0))
-            ++count;
     if (!pProperties) {
         *pPropertyCount = count;
         return VK_SUCCESS;
@@ -10586,18 +10603,12 @@ vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
         *pPropertyCount = count;
         return VK_INCOMPLETE;
     }
-    uint32_t out = 0;
-    for (uint32_t i = 0; i < total; ++i) {
-        if (hide_bda &&
-            std::strcmp(kDeviceExtensions[i].name,
-                        "VK_KHR_buffer_device_address") == 0)
-            continue;
-        std::memset(&pProperties[out], 0, sizeof pProperties[out]);
-        std::snprintf(pProperties[out].extensionName,
-                      sizeof pProperties[out].extensionName, "%s",
+    for (uint32_t i = 0; i < count; ++i) {
+        std::memset(&pProperties[i], 0, sizeof pProperties[i]);
+        std::snprintf(pProperties[i].extensionName,
+                      sizeof pProperties[i].extensionName, "%s",
                       kDeviceExtensions[i].name);
-        pProperties[out].specVersion = kDeviceExtensions[i].spec_version;
-        ++out;
+        pProperties[i].specVersion = kDeviceExtensions[i].spec_version;
     }
     *pPropertyCount = count;
     return VK_SUCCESS;
@@ -10641,13 +10652,6 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                       name);
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
-        if (sim_backend_requested() &&
-            std::strcmp(name, "VK_KHR_buffer_device_address") == 0) {
-            ICD_ERROR("vkCreateDevice: VK_KHR_buffer_device_address needs "
-                      "64-bit address arithmetic, which the RTL SimBackend "
-                      "does not implement");
-            return VK_ERROR_EXTENSION_NOT_PRESENT;
-        }
     }
     if (pCreateInfo->enabledLayerCount > 0) {
         ICD_ERROR("vkCreateDevice: device layers are not supported");
@@ -10676,6 +10680,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     }
     bool robust_requested = false;
     bool null_requested = false;
+    bool bda_requested = false;
     if (pCreateInfo->pEnabledFeatures) {
         VkPhysicalDeviceFeatures f = *pCreateInfo->pEnabledFeatures;
         robust_requested = f.robustBufferAccess == VK_TRUE;
@@ -10778,8 +10783,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.descriptorBindingPartiallyBound = VK_TRUE;
                 allowed.descriptorBindingVariableDescriptorCount = VK_TRUE;
                 allowed.runtimeDescriptorArray = VK_TRUE;
-                allowed.bufferDeviceAddress =
-                    sim_backend_requested() ? VK_FALSE : VK_TRUE;
+                allowed.bufferDeviceAddress = VK_TRUE;
+                if (f->bufferDeviceAddress) bda_requested = true;
                 allowed.subgroupBroadcastDynamicId = VK_TRUE;
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->samplerMirrorClampToEdge);  // first feature field
@@ -10926,12 +10931,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                               "replay and multi-device are not implemented");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-                if (f->bufferDeviceAddress && sim_backend_requested()) {
-                    ICD_ERROR("vkCreateDevice: bufferDeviceAddress requires "
-                              "64-bit address arithmetic, which the RTL "
-                              "SimBackend does not implement");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->bufferDeviceAddress) bda_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT: {
@@ -11001,6 +11001,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->conditional_rendering = conditional_enabled;
     dev->robust_buffer_access = robust_requested;
     dev->null_descriptor = null_requested;
+    dev->buffer_device_address = bda_requested;
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();
@@ -11020,6 +11021,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                   backend);
         free_obj(dev);
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (dev->backend && dev->backend->requires_narrow_addresses() &&
+        dev->buffer_device_address) {
+        // G5.xb: give allocations deterministic 64-bit image addresses so
+        // vkGetBufferDeviceAddress values are directly usable by the RTL
+        // physical-storage-buffer path without rewriting pointer graphs.
+        dev->memory.use_image_address_space(aurora::abi::SIM_IMAGE_BUFFER_BASE,
+                                            aurora::abi::SIM_IMAGE_BYTES);
     }
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
         dev->enabled_extensions.insert(
@@ -11817,9 +11826,9 @@ vkGetBufferDeviceAddress(VkDevice device,
         return 0;
     }
     VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
-    if (dev->backend && dev->backend->requires_narrow_addresses()) {
-        ICD_ERROR("vkGetBufferDeviceAddress: the RTL SimBackend cannot express "
-                  "PhysicalStorageBuffer addresses");
+    if (!dev->buffer_device_address) {
+        ICD_ERROR("vkGetBufferDeviceAddress: the bufferDeviceAddress feature "
+                  "was not enabled on this device");
         return 0;
     }
     VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(pInfo->buffer);
@@ -14353,6 +14362,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
+        if (cr.uses_bda && !d->buffer_device_address) {
+            ICD_ERROR("compute pipeline for '%s' rejected: "
+                      "PhysicalStorageBuffer requires the bufferDeviceAddress "
+                      "feature to be enabled at device creation",
+                      stage.pName);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
         const uint64_t local_invocations =
             static_cast<uint64_t>(cr.local_size[0]) * cr.local_size[1] *
             cr.local_size[2];
@@ -15152,6 +15169,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         aurora::CompileResult vcr, fcr;
         if (!compile_stage(vs, &vcr) || !compile_stage(fs, &fcr)) {
             overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (vcr.uses_bda || fcr.uses_bda) {
+            if (!d->buffer_device_address) {
+                ICD_ERROR("graphics pipeline rejected: PhysicalStorageBuffer "
+                          "requires the bufferDeviceAddress feature to be "
+                          "enabled at device creation");
+            } else {
+                ICD_ERROR("graphics pipeline rejected: PhysicalStorageBuffer "
+                          "(buffer device address) is implemented for compute "
+                          "pipelines only in the bounded G5.xb slice");
+            }
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
         if (vcr.graphics.stage != aurora::GraphicsInfo::Vertex) {

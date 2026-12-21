@@ -4844,6 +4844,116 @@ void test_i64_graphics() {
     }
 }
 
+// G5.xb bounded buffer-device-address lowering and negative matrix.
+void test_bda_llvm() {
+    const std::vector<uint8_t> blob = read_file(shader("bda_breadth.spv"));
+    CHECK(!blob.empty(), "bda_breadth.spv present");
+    if (blob.empty()) return;
+    aurora::CompileOptions narrow;
+    narrow.narrow_addresses = true;
+    aurora::LlvmCompileResult wide =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    aurora::LlvmCompileResult rtl =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), narrow);
+    maybe_dump("bda_breadth.before.ll", wide.spirv_ir);
+    maybe_dump("bda_breadth.after.ll", wide.optimized_ir);
+    CHECK(wide.result.ok, ("bda_breadth: " + wide.result.error).c_str());
+    CHECK(rtl.result.ok, ("bda_breadth narrow: " +
+                          rtl.result.error).c_str());
+    if (!wide.result.ok || !rtl.result.ok) return;
+    CHECK(wide.result.uses_bda && rtl.result.uses_bda,
+          "bda_breadth records uses_bda");
+    CHECK(wide.result.bindings.size() == 2, "bda_breadth bindings");
+    CHECK(wide.spirv_ir.find("inttoptr") != std::string::npos &&
+              wide.spirv_ir.find("ptrtoint") != std::string::npos,
+          "BDA IR carries inttoptr/ptrtoint boundary");
+    CHECK(rtl.result.listing.find("IMAD.WIDE") != std::string::npos,
+          "narrow BDA dynamic address math keeps IMAD.WIDE");
+    CHECK(rtl.result.listing.find("LDG.128") != std::string::npos ||
+              rtl.result.listing.find("STG.128") != std::string::npos,
+          "BDA vector access lowers to 128-bit global memory");
+    CHECK(rtl.result.listing.find("BSSY") != std::string::npos &&
+              rtl.result.listing.find("BSYNC") != std::string::npos &&
+              rtl.result.listing.find("CTRL.7") != std::string::npos,
+          "BDA guards emit BSSY/BSYNC/TRAP");
+    CHECK(rtl.result.listing.find("SETP.LT64") != std::string::npos &&
+              rtl.result.listing.find("SEL64") != std::string::npos,
+          "BDA guard uses 64-bit compare/select");
+
+    // Negative shader: PhysicalStorageBuffer atomics reject loudly before
+    // LLVM emission.
+    const std::vector<uint8_t> atomic_blob =
+        read_file(shader("bda_atomic.spv"));
+    CHECK(!atomic_blob.empty(), "bda_atomic.spv present");
+    if (!atomic_blob.empty()) {
+        aurora::LlvmCompileResult bad =
+            aurora::compile_spirv_llvm(atomic_blob.data(), atomic_blob.size(),
+                                       narrow);
+        CHECK(!bad.result.ok, "BDA atomic shader rejected");
+        CHECK(bad.result.error.find("PhysicalStorageBuffer") !=
+                      std::string::npos &&
+                  bad.result.error.find("atomic") != std::string::npos,
+              "BDA atomic diagnostic names PhysicalStorageBuffer/atomic");
+    }
+
+    // Misaligned constant-offset PhysicalStorageBuffer access rejected at
+    // compile time (dynamic misalignment faults through the runtime guard).
+    const std::string mis_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %p = inttoptr i64 2097152 to ptr\n"
+        "  %q = getelementptr i8, ptr %p, i64 4\n"
+        "  %v = load i64, ptr %q, align 8\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult mis =
+        aurora::llvm_backend::llvm_ir_to_aisa(mis_ir, {}, {}, 0);
+    CHECK(!mis.ok, "misaligned PhysicalStorageBuffer load rejected");
+    CHECK(mis.error.find("misaligned 8-byte PhysicalStorageBuffer") !=
+              std::string::npos,
+          "misaligned BDA diagnostic names alignment");
+
+    // PhysicalStorageBuffer atomics are also rejected at the AISA backend
+    // boundary if a direct IR producer bypasses the SPIR-V front-end.
+    const std::string atomic_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %p = inttoptr i64 2097152 to ptr\n"
+        "  %v = call i32 @aurora.atomic_i32(ptr %p, i32 1, i32 0, "
+        "i32 0, i32 4, i32 1, i32 0)\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult ares =
+        aurora::llvm_backend::llvm_ir_to_aisa(atomic_ir, {}, {}, 0);
+    CHECK(!ares.ok, "PhysicalStorageBuffer atomic IR rejected");
+    CHECK(ares.error.find("PhysicalStorageBuffer") != std::string::npos &&
+              ares.error.find("atomics") != std::string::npos,
+          "BDA atomic IR diagnostic is explicit");
+
+    // Pointer phis would model a generic BDA pointer graph/loop; reject.
+    const std::string phi_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %p = call ptr @aurora.buffer(i32 256)\n"
+        "  %i = call i32 @aurora.global_id_x()\n"
+        "  %c = icmp eq i32 %i, 0\n"
+        "  br i1 %c, label %a, label %b\n"
+        "a:\n"
+        "  br label %m\n"
+        "b:\n"
+        "  br label %m\n"
+        "m:\n"
+        "  %q = phi ptr [ %p, %a ], [ %p, %b ]\n"
+        "  store i32 1, ptr %q, align 4\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult ph =
+        aurora::llvm_backend::llvm_ir_to_aisa(phi_ir, {}, {}, 0);
+    CHECK(!ph.ok, "pointer phi rejected for bounded BDA subset");
+    CHECK(ph.error.find("pointer phi") != std::string::npos,
+          "pointer phi diagnostic is explicit");
+}
+
 }  // namespace
 
 int main() {
@@ -4891,6 +5001,7 @@ int main() {
     test_subgroup_primitive_words();
     test_sparse_layout();
     test_storage_images();
+    test_bda_llvm();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;

@@ -795,8 +795,12 @@ int main() {
         }
     }
 
-    // BDA cannot be expressed by the RTL narrow-address subset: the compiler
-    // must reject it loudly while the RefBackend executes the same shader.
+    // G5.xb: bounded PhysicalStorageBuffer BDA executes on the RTL
+    // narrow-address path and matches the RefBackend bit-for-bit.  The direct
+    // backend test uses the simulator's deterministic image address space for
+    // device addresses (the ICD enables the same mode when bufferDeviceAddress
+    // is enabled).  Invalid/low and misaligned addresses fault through the
+    // compiler-emitted range/alignment guard.
     {
         std::vector<uint8_t> bspv;
         const std::string bpath = std::string(AURORA_SPV_DIR) + "/bda.spv";
@@ -804,9 +808,138 @@ int main() {
         if (!bspv.empty()) {
             aurora::CompileResult bcr =
                 aurora::compile_spirv(bspv.data(), bspv.size(), opts);
-            CHECK(!bcr.ok);
-            CHECK(bcr.error.find("PhysicalStorageBuffer") !=
-                  std::string::npos);
+            CHECK(bcr.ok);
+            if (bcr.ok) {
+                CHECK(bcr.uses_bda);
+                CHECK(bcr.listing.find("CTRL.7") != std::string::npos);
+                CHECK(bcr.bindings.size() == 2);
+                aurora::Memory bmem;
+                bmem.use_image_address_space(
+                    aurora::abi::SIM_IMAGE_BUFFER_BASE,
+                    aurora::abi::SIM_IMAGE_BYTES);
+                std::string berr;
+                auto setup = [&](bool reset_only, uint64_t* root_out,
+                                 uint64_t* node_out, uint64_t* out_out) {
+                    uint64_t root = (root_out && *root_out)
+                                        ? *root_out
+                                        : bmem.allocate(4096, 16, &berr);
+                    uint64_t node = (node_out && *node_out)
+                                        ? *node_out
+                                        : bmem.allocate(4096, 16, &berr);
+                    uint64_t out = (out_out && *out_out)
+                                       ? *out_out
+                                       : bmem.allocate(4096, 16, &berr);
+                    CHECK(root && node && out);
+                    if (!root || !node || !out) return false;
+                    std::vector<uint8_t> hroot(16, 0), hnode(16, 0),
+                        hout(16, 0);
+                    put(&hroot, 0, node);
+                    const float value = 3.5f;
+                    std::memcpy(hnode.data(), &value, 4);
+                    put(&hnode, 4, 7u);
+                    CHECK(bmem.write(root, hroot.data(), hroot.size(),
+                                     &berr));
+                    CHECK(bmem.write(node, hnode.data(), hnode.size(),
+                                     &berr));
+                    CHECK(bmem.write(out, hout.data(), hout.size(),
+                                     &berr));
+                    (void)reset_only;
+                    if (root_out) *root_out = root;
+                    if (node_out) *node_out = node;
+                    if (out_out) *out_out = out;
+                    return true;
+                };
+                uint64_t root = 0, node = 0, out = 0;
+                if (setup(false, &root, &node, &out)) {
+                    aurora::Kernel bk;
+                    bk.name = "bda";
+                    bk.code = bcr.code;
+                    bk.entry_pc = bcr.entry_pc[0];
+                    bk.smem_bytes = bcr.smem_bytes;
+                    bk.num_gprs = bcr.num_gprs;
+                    bk.launch.grid[0] = 1;
+                    bk.launch.grid[1] = 1;
+                    bk.launch.grid[2] = 1;
+                    bk.launch.block[0] = 1;
+                    bk.launch.block[1] = 1;
+                    bk.launch.block[2] = 1;
+                    bk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                    put(&bk.constants, aurora::abi::HEADER_GRID, 1u);
+                    put(&bk.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                    put(&bk.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                    put(&bk.constants, aurora::abi::HEADER_BLOCK, 1u);
+                    put(&bk.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                    put(&bk.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                    put(&bk.constants, bcr.bindings[0].const_bank_offset,
+                        root);
+                    put(&bk.constants, bcr.bindings[0].const_bank_offset + 8,
+                        4096ull);
+                    put(&bk.constants, bcr.bindings[1].const_bank_offset,
+                        out);
+                    put(&bk.constants, bcr.bindings[1].const_bank_offset + 8,
+                        4096ull);
+                    const uint64_t lo = root;
+                    const uint64_t hi = out + 4096;
+                    put(&bk.constants, aurora::abi::BDA_VALID_BASE, lo);
+                    put(&bk.constants, aurora::abi::BDA_VALID_LIMIT, hi);
+                    aurora::DispatchResult rr = backend->dispatch(bk, bmem);
+                    CHECK(rr.ok);
+                    if (rr.ok) {
+                        std::vector<uint8_t> hout(4), hnode(16);
+                        CHECK(bmem.read(out, hout.data(), hout.size(), &berr));
+                        CHECK(bmem.read(node, hnode.data(), hnode.size(),
+                                        &berr));
+                        float f = 0;
+                        std::memcpy(&f, hout.data(), 4);
+                        CHECK(f == 10.5f);
+                        std::memcpy(&f, hnode.data(), 4);
+                        CHECK(f == 10.5f);
+                        uint32_t idx = 0;
+                        std::memcpy(&idx, hnode.data() + 4, 4);
+                        CHECK(idx == 8u);
+                        std::printf("bda RTL: %llu cycles, pointer read/write "
+                                    "exact\n",
+                                    static_cast<unsigned long long>(
+                                        rr.cycles));
+                    }
+                    // RefBackend on the same synthetic-address memory image:
+                    // byte-identical output.
+                    CHECK(setup(true, &root, &node, &out));
+                    auto ref = aurora::make_ref_backend();
+                    aurora::DispatchResult fr = ref->dispatch(bk, bmem);
+                    CHECK(fr.ok);
+                    if (fr.ok) {
+                        std::vector<uint8_t> hout(4), hnode(16);
+                        CHECK(bmem.read(out, hout.data(), hout.size(), &berr));
+                        CHECK(bmem.read(node, hnode.data(), hnode.size(),
+                                        &berr));
+                        float f = 0;
+                        std::memcpy(&f, hout.data(), 4);
+                        CHECK(f == 10.5f);
+                        std::memcpy(&f, hnode.data(), 4);
+                        CHECK(f == 10.5f);
+                        uint32_t idx = 0;
+                        std::memcpy(&idx, hnode.data() + 4, 4);
+                        CHECK(idx == 8u);
+                    }
+                    // Low/out-of-window address faults via the guard.
+                    std::vector<uint8_t> hroot(16, 0);
+                    put(&hroot, 0, 0x10ull);
+                    CHECK(bmem.write(root, hroot.data(), hroot.size(),
+                                     &berr));
+                    aurora::DispatchResult bad = backend->dispatch(bk, bmem);
+                    CHECK(!bad.ok);
+                    CHECK(bad.fault.code == aurora::FaultCode::Trap);
+                    // Misaligned BDA base (node + 1) traps via the alignment
+                    // check, matching the intended bounded alignment contract.
+                    put(&hroot, 0, node + 1);
+                    CHECK(bmem.write(root, hroot.data(), hroot.size(),
+                                     &berr));
+                    aurora::DispatchResult mis = backend->dispatch(bk, bmem);
+                    CHECK(!mis.ok);
+                    CHECK(mis.fault.code == aurora::FaultCode::Trap);
+                }
+            }
         }
     }
 

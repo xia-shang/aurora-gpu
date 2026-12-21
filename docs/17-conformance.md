@@ -82,10 +82,10 @@ semantics. Candidate families:
 - `dEQP-VK.descriptor_indexing.*` — the implemented fixed/variable-count
   storage-buffer descriptor-array, partial-binding and update-after-bind slice
   (runtime and image arrays are not advertised and their cases stay out);
-- `dEQP-VK.binding_model.buffer_device_address.*` — host RefBackend only
-  (`VK_KHR_buffer_device_address`); these cases are not Tier B RTL evidence
-  because the narrow-address RTL compile mode rejects `PhysicalStorageBuffer`
-  pointer lowering/BDA;
+- `dEQP-VK.binding_model.buffer_device_address.*` — bounded G5.xb
+  `PhysicalStorageBuffer` scalar/vector compute load/store slice on both
+  RefBackend and the RTL SimBackend (atomics, pointer arithmetic/comparison,
+  pointer phis and graphics BDA are rejected loudly and are not claimed);
 - `dEQP-VK.pipeline.*.compute.*` — compute pipeline creation/binding subset;
 - `dEQP-VK.synchronization.*` — only the timeline/synchronization2 cases that
   match the advertised feature set.
@@ -114,9 +114,13 @@ work as the advertised path. Candidate families:
 - `dEQP-VK.compute.*` — general compute dispatch, shared memory and barriers,
   including the bounded `vkCmdDispatchIndirect` path;
 - `dEQP-VK.ssbo.*` and `dEQP-VK.ubo.*` — storage/uniform buffer paths;
+- `dEQP-VK.binding_model.buffer_device_address.*` — only the bounded G5.xb
+  compute `PhysicalStorageBuffer` scalar/vector load/store slice (same
+  RefBackend/RTL lowering; unsupported pointer arithmetic/atomics/graphics
+  forms stay out of the subset);
 - `dEQP-VK.descriptor_indexing.*` — the storage-buffer descriptor-array slice
   (the RTL descriptor-array test executes through the same LDC/SETP/MOV
-  lowering; buffer device address is not part of this tier);
+  lowering);
 - `dEQP-VK.synchronization.*` — timeline-semaphore/synchronization2 cases on
   the same queue submit path;
 - `dEQP-VK.query_pool.*` — timestamp and bounded occlusion create/reset/

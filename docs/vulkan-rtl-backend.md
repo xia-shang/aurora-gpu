@@ -12,7 +12,10 @@ lower to the A20 rasterizer, the AISA vertex/fragment stages and the ROP
 falling back to the host rasterizer.  Vulkan 1.3 `copy_commands2` copy/blit
 commands run on the same SimBackend memory image, explicit 4×/8× colour
 resolves execute the real RTL ROP resolve job, and the bounded 2,336-byte
-RefBackend/RTL copy/resolve dump is byte-identical (§5.10).  The non-ICD
+RefBackend/RTL copy/resolve dump is byte-identical (§5.10).  G5.xb promotes the
+bounded buffer-device-address/`buffer_reference` scalar/vector path to the RTL
+SimBackend/narrow-address mode, with exact feature/pipeline gating and loud
+rejection of unsupported pointer graphs/arithmetic/atomics (§2, §3).  The non-ICD
 `tests/graphics/` demos still
 drive the raw stage scripts directly.  The LLM feature set
 (FP16, 16/8-bit storage, INT8 dot) is **not** part of the RTL test matrix: the
@@ -103,10 +106,24 @@ writes.  Consequences:
 - **Per-dispatch full-image copy**: the simulator's only reliable result path
   is `--save`, so every dispatch writes and reads 256 MiB.  This dominates the
   runtime of small kernels (see §8).
-- **Device addresses stored inside buffers are not rewritten.**  The ICD does
-  not expose buffer device addresses (no `VK_KHR_buffer_device_address`), and
-  the compiler subset has no pointer loads/stores, so this only affects apps
-  that smuggle host pointers through `vkCmdUpdateBuffer`.
+- **Buffer device addresses (G5.xb).**  The default relocation above is
+  unchanged for devices that do not enable `bufferDeviceAddress`.  When the
+  RTL SimBackend device enables the `bufferDeviceAddress` feature (with
+  `VK_KHR_buffer_device_address`), `Memory` switches to its deterministic
+  image-address mode: every `vkAllocateMemory` allocation receives a 16-byte-
+  aligned 64-bit device address inside `[0x00200000, 256 MiB)` and is placed at
+  that same offset in the simulator image.  `vkGetBufferDeviceAddress` values
+  stored in buffers or push constants are therefore directly valid RTL memory
+  addresses and need no pointer-graph rewrite; the host bytes remain behind
+  `Memory::host_pointer`/`vkMapMemory`.  Live allocation addresses are stable
+  until released (first-fit reuse may assign a freed address to a new
+  allocation); each allocation consumes address space equal to its requested
+  alignment and size, and the per-dispatch image must still fit under 254 MiB.
+  Compute `PhysicalStorageBuffer` loads/stores are checked against the live
+  allocation window with natural alignment; null/low/out-of-window/misaligned
+  addresses trap loudly instead of wrapping modulo 256 MiB.  There is no
+  rewrite of arbitrary host pointers smuggled through `vkCmdUpdateBuffer`, no
+  generic BDA pointer graph/loop/atomics claim, and graphics BDA is rejected.
 - Device memory used per dispatch must fit under ~254 MiB (2 MiB is reserved).
 
 ## 3. RTL AISA limits and the narrow-address compile mode
@@ -139,11 +156,42 @@ are still rejected/fault loudly.  The SPIR-V compiler keeps emitting
 still selects the narrow-address mode for `SimBackend` for unchanged existing
 behavior.
 
-`aurora::CompileOptions::narrow_addresses` switches dynamic address lowering
-sites to a 32-bit `IADD` on the address low word.  It is safe because every
-simulator image address fits in 32 bits (the relocation above), so the add
-cannot carry into the high word.  The ICD sets this automatically when the
+`aurora::CompileOptions::narrow_addresses` switches dynamic descriptor address
+lowering sites to a 32-bit `IADD` on the address low word.  It is safe because
+every simulator image address fits in 32 bits (the relocation above), so the
+add cannot carry into the high word.  The ICD sets this automatically when the
 device uses `SimBackend`; the compiler CLI exposes it as `--narrow-addresses`.
+`PhysicalStorageBuffer`/`buffer_reference` pointers are deliberately outside
+that 32-bit shortening: even in narrow-address mode they stay a full 64-bit
+GPR pair, `inttoptr`/`ptrtoint` copy both words, dynamic `OpAccessChain`
+indexing uses the existing 64-bit `IMAD.WIDE` word (constant offsets use the
+instruction immediate or `IADD64`), and 64-bit/128-bit scalar/vector loads and
+stores lower to `LDG.U64`/`STG.U64`/`LDG.128`/`STG.128`.  No new ISA word is
+added; the RTL's existing 64-bit ALU and memory slice executes the result.
+
+Every physical load/store is wrapped by a compiler-emitted guard built from
+existing words (`LDC`, unsigned 64-bit `SETP`/`SEL64`, `IADD64`/`ISUB64`,
+`AND`, `BSSY`/`BRA.P`/`BSYNC`, `TRAP`).  The guard requires natural alignment
+and checks `[addr, addr+size)` against the contiguous live-allocation window
+published by the ICD at the additive constant-bank offsets `BDA_VALID_BASE`
+(`0x1c10`) and `BDA_VALID_LIMIT` (`0x1c18`); direct compiler/backend launches
+can publish their own window (SimBackend fills it from `Memory::regions()` when
+left zero, and a zero limit disables only the range check for direct callers,
+never alignment).  Failures execute `TRAP` (fault code 6) on both RefBackend and
+RTL.  This is a bounded window guard, not per-allocation
+`robustBufferAccess2` (still unadvertised), and does not add an MMIO window or
+change the default constant-bank layout (the fields were previously unused).
+
+Supported BDA forms on the RTL path are compute scalar/vector
+`PhysicalStorageBuffer` loads/stores, constant/dynamic `OpAccessChain`
+field/array offsets, one-hop pointer load/store and explicit
+`OpConvertPtrToU`/`OpConvertUToPtr`/`OpBitcast` address round-trips, including
+divergent lane-0 blocks.  `OpPtrAccessChain`/`OpInBoundsPtrAccessChain`,
+pointer comparisons/differences, pointer phis (generic pointer graphs/loops),
+`PhysicalStorageBuffer` atomics, misaligned constant offsets and BDA graphics
+pipelines are rejected loudly at compile/pipeline creation.  These gaps are
+intentional: the RTL path does not claim generic BDA pointer graphs, barriers
+or atomics.
 
 The graphics stages use the same mode.  Their staging pointer is
 `base + invocation × stride`, where both the base and the stride come from
@@ -2110,7 +2158,7 @@ Useful environment knobs:
 | Bounds checking | The RTL does not bounds-check against Vulkan allocations.  An out-of-range access lands somewhere in the 256 MiB image; only live allocations are copied back, so corruption can be silent.  `RefBackend` remains the bounds-checked reference. |
 | Concurrency | Every dispatch is a synchronous `fork`/`exec` of `aurora_sim`; no queue overlap, no async compute. |
 | Memory scale | 254 MiB usable (2 MiB reserved); every dispatch moves the full 256 MiB image. |
-| Relocation | Device addresses embedded in buffer *contents* are stale after relocation.  Not observable through the supported Vulkan subset. |
+| Relocation / BDA | Default relocated-image addresses are unchanged for non-BDA devices; with `bufferDeviceAddress` enabled, image-address allocation makes device addresses directly valid in the simulator image, with compiler range/alignment guards and no generic pointer-graph rewrite. |
 | Descriptor indexing/robustness | Fixed 1..32 storage-buffer and 2..32 sampled/storage image descriptor arrays, partial binding, variable count, update-after-bind and conservative `robustBufferAccess`/`nullDescriptor` guards execute on both backends; runtime descriptor arrays, separate-sampler arrays, 1-element image arrays, non-uniform sampled-image indexing, dynamic descriptor offsets, `robustImageAccess` and robustness2 `*2` modes are rejected loudly. |
 | Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0, explicit Grad/nonzero TXL and (for float formats) implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU. Integer formats require `uvec4`/`ivec4` results and reject implicit LOD/linear filtering/mips. The bounded 64-bit integer ALU/control-flow lowering, scalar 64-bit global/shared memory loads/stores (`int64_t`/`uint64_t`, `int64_mem.spv`, `int64_shared.spv`), all-selector 64-bit global/shared atomics (`atomic64.spv` ADD/EXCH/CAS, `atomic64_breadth.spv` all selectors with `.S64`/`.U64` MIN/MAX and shared contention) and bounded 128-bit vector global memory (`vec128_mem.spv`: whole `<4 x i32>`/`<4 x float>` storage-buffer `LDG.128`/`STG.128` lowering with dynamic/constant 16-byte indices) run on the RTL `SimBackend`; 16-byte atomics, shared/constant 128-bit memory, saturating/128-bit ALU forms, function calls (outside the bounded helper path) and unstructured divergent control flow remain unsupported (the latter enforced by the LLVM front-end). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
