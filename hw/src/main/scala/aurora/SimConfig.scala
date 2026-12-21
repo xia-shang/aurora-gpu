@@ -110,7 +110,9 @@ object SimConfig {
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simMcuSharedMmu = sys.env.get("AURORA_MCU_SHARED_MMU")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
-    val simUseMmu = simSharedMmu || simMcuSharedMmu ||
+    val simTexMmu = sys.env.get("AURORA_TEX_MMU")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simUseMmu = simSharedMmu || simMcuSharedMmu || simTexMmu ||
       sys.env.get("AURORA_USE_MMU")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G4.4 continuation: opt-in bounded remote/device-TLB invalidation
