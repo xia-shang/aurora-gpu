@@ -90,7 +90,17 @@ window `G74_*` at `0x2780..0x27df`, plus service-control mailbox opcodes
 unchanged (the RV32IC firmware image is byte-identical); rejected or
 front-end-handled commands never wake the firmware and cannot mutate the
 service-domain registers (`PWR_CTL` or A2c boot/update metadata) or the other
-service's evidence. See §3.1k/§4.9. The firmware is
+service's evidence. See §3.1k/§4.9. **G7.5b** extends the A2c verified
+boot/update model with a bounded live-update and power-fail atomicity protocol
+over the same persistent A/B slot/floor registers and the existing SEC service
+opcode space (`SVC_UPDATE_PREPARE/PAYLOAD/VERIFY/COMMIT/ACTIVATE`,
+`0x63..0x67`): durable candidate phases in the existing slot flags, a
+single-word atomic commit journal marker, explicit interruption points
+(header/payload/verify/slot-switch), deterministic boot recovery, explicit
+activation and precise status/error evidence for tampered, downgraded,
+incomplete and out-of-order images. It adds no host MMIO window and no new
+firmware-visible register, and preserves the legacy A2c update-check/boot/
+rollback paths; see §4.7/§4.9/§4.13. The firmware is
 built with the PicoRV32 compact instruction extension
 (`COMPRESSED_ISA=1`, `-march=rv32ic`) and linker relaxation so the full
 SHA-256/A2c/A2d/A2e control plane fits the 16 KiB SRAM image; this is a
@@ -122,7 +132,9 @@ save/restore for DRAW, CU/raster/ROP
 drain on reset, host-coherent (or uncached) ring publication, MCU I-cache/MPU/
 ECC, real clock/power-domain gating (G7.4/A2 provide the functional idle
 state/counters and separated service opcode space only), authenticated boot
-with a hardware root of trust/live flash/power-fail store, indirect packet
+with a hardware root of trust/signed live flash/real chip-power-loss store
+(G7.5b adds only a bounded functional journal/power-fail-recovery model),
+indirect packet
 buffers, and a full per-process MMIO/IOMMU-protected doorbell/vector space
 (A2h adds a bounded hardware-validated owner/generation doorbell table and a
 single message-interrupt vector; A2h.2 adds a bounded eight-vector,
@@ -356,7 +368,7 @@ persistent slot store and anti-rollback counter. They are not part of
 | `0x17b8` | `A2C_PKT_BASE` | RO | last job ring base low 32 bits |
 | `0x17bc` | `A2C_PKT_BYTES` | RO | last job packet-stream byte length |
 | `0x17c0` | `A2C_PKT_FENCE` | RO | last job fence sequence low 32 bits |
-| `0x17c4`/`0x17c8`/`0x17cc`/`0x17d0` | `A2C_BOOT_SLOT0_{FLAGS,VERSION,LEN,ADDR}` | RO | slot A metadata: flags (bit0 valid, bit1 active, bit2 pending, bit3 boot_ok), version, length, payload GPU address |
+| `0x17c4`/`0x17c8`/`0x17cc`/`0x17d0` | `A2C_BOOT_SLOT0_{FLAGS,VERSION,LEN,ADDR}` | RO | slot A metadata: flags (bit0 valid, bit1 active, bit2 pending, bit3 boot_ok, `[6:4]` G7.5b candidate phase 1 prepared/2 payload/3 verified, bit7 atomic commit journal marker), version, length, payload GPU address |
 | `0x17d4..0x17f0` | `A2C_BOOT_SLOT0_HASH` | RO | slot A SHA-256 digest words 0..7 (big-endian digest words) |
 | `0x17f4`/`0x17f8`/`0x17fc`/`0x1800` | `A2C_BOOT_SLOT1_{FLAGS,VERSION,LEN,ADDR}` | RO | slot B metadata (same layout) |
 | `0x1804..0x1820` | `A2C_BOOT_SLOT1_HASH` | RO | slot B SHA-256 digest words 0..7 |
@@ -365,7 +377,7 @@ persistent slot store and anti-rollback counter. They are not part of
 | `0x182c` | `A2C_BOOT_UPDATE_ACCEPTED` | RO | update checks accepted and staged |
 | `0x1830` | `A2C_BOOT_UPDATE_REJECTED` | RO | update checks rejected |
 | `0x1834` | `A2C_BOOT_DOWNGRADE_REJECTED` | RO | update checks rejected for version <= rollback floor |
-| `0x1838` | `A2C_BOOT_LAST_STATUS` | RO | `[7:0]` last update/boot status code (`MCU_UPD_*`) |
+| `0x1838` | `A2C_BOOT_LAST_STATUS` | RO | `[7:0]` last update/boot status code (`MCU_UPD_*`, including G7.5b boot-recovery codes `INCOMPLETE=9`, `UNVERIFIED=10`, `UNCOMMITTED=11`, `RECOVERED=12`, `NOT_READY=13`) |
 | `0x183c` | `A2C_BOOT_LAST_VERSION` | RO | version associated with the last update/boot event |
 | `0x1840` | `A2C_BOOT_LAST_FAULT` | RO | `[7:0]` fault code, `[15:8]` fault slot (0 or 1), `[23:16]` source (0 update check, 1 boot, 2 rollback) |
 | `0x1844` | `A2C_BOOT_COUNT` | RO | firmware boot entries observed |
@@ -375,7 +387,11 @@ packet counters at `0x41c0..0x41e0`, slot blocks at `0x41e4`/`0x4214`,
 boot counters/status at `0x4244..0x4264`); the firmware owns these registers
 and the host reads the window above. A5c COPY/FILL jobs reuse the same
 `A2C_PKT_*` evidence with `A2C_PKT_LAST[7:0]` = 3/4 and advance the CP
-packet and `COPY_*` counters (no separate host window is added).
+packet and `COPY_*` counters (no separate host window is added). G7.5b also
+reuses this same 44-word `A2C_*` window and the existing slot/floor/status
+registers for its live-update transaction evidence; no new host window or
+register offset is introduced, so the existing disjointness checks are
+unchanged (the reserved `0x268c..0x26bf` tail is not used).
 
 ### 3.1f A2d queue-persistence and completion-queue window (`0x1900..0x197f`)
 
@@ -1084,11 +1100,49 @@ and A/B rollback model** while keeping the same mailbox opcodes (`0x1e`,
   status `ROLLED_BACK=6`, and leaves the rollback floor unchanged (so the
   rolled-back-to old version cannot be re-staged as an update). With no valid
   known-good alternate slot it rejects with `NO_ROLLBACK_SLOT=7`, status 1.
+- **G7.5b bounded live-update / power-fail atomicity protocol.** The same
+  `SEC` service space adds five bounded opcodes (no new MMIO window and no new
+  MCU register): `SVC_UPDATE_PREPARE` (`0x63`, header GPU address) validates
+  the 16-word header (magic/length/reserved/checksum/version floor), stages
+  version/length/payload-address/SHA-256 digest into the inactive slot and
+  commits phase `1` (`valid|prepared`); `SVC_UPDATE_PAYLOAD` (`0x64`) records
+  phase `2` (`valid|payload`) after the payload is staged; `SVC_UPDATE_VERIFY`
+  (`0x65`) re-checks metadata/floor/SHA-256 and records phase `3`
+  (`valid|verified`); `SVC_UPDATE_COMMIT` (`0x66`) re-checks metadata/floor/
+  SHA-256 and persists the single-word atomic commit marker
+  `valid|pending|verified|committed` (bit7); `SVC_UPDATE_ACTIVATE` (`0x67`)
+  verifies a committed slot and completes floor persistence + activation
+  without reboot. A committed slot is also completed by the next boot.
+  Candidate metadata is written before the phase word so a prepared image is
+  never partially visible, and the commit marker is one store (the journal/
+  slot-switch point). Boot recovery is deterministic at the defined
+  interruption points: prepared-header loss discards the candidate with
+  `INCOMPLETE=9`; payload-stage loss discards with `UNVERIFIED=10`;
+  verified-but-uncommitted loss discards with `UNCOMMITTED=11`; committed
+  slot-switch loss completes verification, floor persistence and activation
+  with `RECOVERED=12`; out-of-order protocol steps reject with `NOT_READY=13`.
+  Discarded uncommitted candidates never change the active slot or rollback
+  floor; committed activation persists the floor before finalising the active
+  flags and is idempotent if interrupted inside the switch (the `committed`
+  bit remains as the recovery journal until the old active bit is cleared).
+  Tampering at verify/commit/activate/boot rejects with `BAD_HASH=4`,
+  downgrades reject with `BAD_VERSION=5` + `DOWNGRADE_REJECTED`, and all
+  rejections latch precise `A2C_BOOT_LAST_STATUS/VERSION/FAULT` and isolated
+  `G74_SEC_*` accept/reject/fault evidence (the front-end maps handler status
+  codes for the whole `0x60..0x6f` SEC range). The legacy `UPDATE_CHECK`
+  (`0x61`/`0x1e`), pending-slot boot apply, explicit rollback (`0x62`) and
+  exact slot flags (`pending=0x05`, `active/ok=0x0b`, inactive ok `0x09`)
+  remain unchanged.
 - **Honest limits.** This models slot metadata and persistent state in RTL
   registers that survive MCU reset, and re-hashes a payload still present in
   GPU memory; it is **not** a hardware root of trust, signed firmware chain,
-  one-way OTP/fuse anti-rollback, flash/NVM slot store, live SRAM update, or
-  power-loss-atomic update. The SHA-256 algorithm and firmware itself are
+  one-way OTP/fuse anti-rollback, flash/NVM slot store, real chip-power-loss
+  flash/DMA engine, or live SRAM overwrite. G7.5b's atomicity is a bounded
+  functional journal protocol at defined interruption points between steps
+  (simulated by MCU reset/reload with persistent model registers), not
+  hardware transactional flash, a flash controller, or a signed secure-boot
+  chain; the host still loads firmware and update payloads through ordinary
+  memory. The SHA-256 algorithm and firmware itself are
   host-loaded through the existing RAM window, so an attacker with host RAM
   access is outside the threat model. The original 8-word header and its
   tests were extended to the 16-word header; an 8-word header with zero or
@@ -1210,7 +1264,8 @@ The mailbox service split is structural in firmware, not a security
 boundary: all service spaces run on the same PicoRV32 MCU with the same
 privilege and SRAM. Scheduler commands are `0x40..0x4b`, power/idle and
 mailbox IRQ commands are `0x50..0x52`, and boot/update commands are
-`0x60..0x62` (legacy opcodes remain aliases). Power/idle service writes the
+`0x60..0x67` (legacy opcodes remain aliases; `0x63..0x67` are the G7.5b
+live-update prepare/payload/verify/commit/activate steps in §4.7). Power/idle service writes the
 same functional `PWR_CTL` register the host window uses; the RTL still models
 idle/clock gating functionally with counters, not real clock/power-domain
 gating. Boot/update service is the A2c SHA-256-verified A/B slot/rollback
@@ -1234,7 +1289,9 @@ service's reject/fault counters and last-reject/fault/argument evidence. An
 admitted command still executes in the existing firmware handler, and its
 reply outcome updates the same service's accept/reject counters and last
 accept/fault evidence (handler failures use the firmware reply status or the
-A2c update status code). The SEC domain word reflects active slot/version,
+A2c update status code; the SEC front-end maps nonzero `BOOT_INFO` status for
+all `0x60..0x6f` SEC opcodes, including G7.5b prepare/payload/verify/commit/
+activate errors). The SEC domain word reflects active slot/version,
 monotonic rollback floor and last boot/update status; the PM domain word
 reflects the functional `PWR_CTL`. `SVC_CLEAR` clears one service's fault
 latch/counters/last evidence while preserving lock/owner (requires owner match
@@ -1426,9 +1483,15 @@ at the next boot for a pending slot; slot metadata is stored in persistent
 MCU-modeled RTL registers that are not cleared by `MCU_CTL.reset`, and the
 firmware loads/stores them through the MCU MMIO window `0x41e4..0x4264`.
 `BOOT_INFO` keeps its existing packing (`[7:0]` active version, `[15:8]`
-last status code, `[31:16]` staged/active length). No signature key,
-certificate, secure-boot ROM, live SRAM update, or power-fail atomicity is
-implemented or claimed.
+last status code, `[31:16]` staged/active length). **G7.5b** adds the bounded
+live-update transaction state machine and power-fail recovery model described
+in §4.7 over those same persistent registers and the existing `A2C_*`/`G74_*`
+windows; header/payload/verify/slot-switch interruption points, committed
+recovery, explicit activation, tampered/downgraded/incomplete/out-of-order
+rejection and legacy update-check staging are covered by
+`tests/run_fwpwr_sim.py`. No signature key, certificate, secure-boot ROM,
+live SRAM overwrite, flash controller, hardware root of trust, or real
+chip-power-loss NVM store is implemented or claimed.
 
 ### 4.14 A2d queue-state persistence, boot restore and completion records
 
@@ -1990,6 +2053,18 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   outcome. A full-RTL differential (`g74_svc_rtl`) matches every reply and
   all 24 window words to an independent model and exercises a Python
   `hashlib` update plus pending-slot boot activation.
+- G7.5b live-update/power-fail atomicity and service protocol: SEC opcodes
+  `0x63..0x67` stage header/payload/verified phases in persistent slot flags,
+  atomically commit with a single journal word, activate explicitly or on
+  boot, and recover deterministically after simulated power loss between
+  steps (`INCOMPLETE=9`, `UNVERIFIED=10`, `UNCOMMITTED=11`, `RECOVERED=12`,
+  `NOT_READY=13`); tampered, downgraded and incomplete images reject with
+  A2C status/fault and isolated G74 SEC evidence, while legacy update-check/
+  boot/rollback paths remain unchanged. Full-RTL differential
+  `tests/run_fwpwr_sim.py` PASS (477,001 cycles, 38 actions, 2,552 reads)
+  models every reply and all persistent A2C/G74 words; legacy `a2c_fw_rtl`
+  (320,861 cycles) and `g74_svc_rtl` (118,899 cycles) also pass; no new MMIO
+  window/register was added.
 - A1c kernel command-interface ring and dedicated engine scheduling:
   four-word ring configuration/control records with owner checks, precise
   faults and recovery, positive enable/disable/doorbell/query/reset/preempt
@@ -2187,10 +2262,10 @@ without touching another context.
   private SRAM; the hand-written `start.S` uses `.option norvc` for fixed
   32-bit entry/IRQ instructions. This is an encoding/size optimization, not a
   reduction in the verification gate. `link.ld` discards the unused bare-metal
-  `.eh_frame` table; the A5c firmware keeps `.bss` end `0x3d4c` and 692 bytes
-  of stack headroom below `_stack_top=0x4000` (the prior worst static
-  main+IRQ chain was 640 B; the COPY/FILL producer branch in `pkt_job_cmd`
-  reuses the existing 208-byte frame and does not deepen that chain). Persistent queue slots and completion state also fit in the existing
+  `.eh_frame` table; the G7.5b firmware is 14,788 bytes with `.bss` end
+  `0x3dd8` and 552 bytes of stack headroom below `_stack_top=0x4000`
+  (the G7.5b protocol helpers stay within the existing worst-case call chain;
+  SHA-256 remains the deepest frame). Persistent queue slots and completion state also fit in the existing
   1 KiB MCU MMIO window (`0x4268..0x43f4`); the A2e mirror/event block uses the
   separate `0x5000..0x50ff` range.
 - **The direct `GPU_LAUNCH` doorbell** is a bring-up path for running a legacy
@@ -2215,6 +2290,7 @@ without touching another context.
 | `tests/run_a1c_engine_sim.py` | A1c dedicated graphics/compute engine + kernel-ring RTL system test |
 | `tests/run_a2b_sched_sim.py` | A2b directed simulator-script test for mailbox quantum config, MMIO doorbells and time-slicing |
 | `tests/run_a2c_fw_sim.py` | A2c directed simulator-script test for firmware-built packets, verified update, explicit/failed-boot rollback and recovery |
+| `tests/run_fwpwr_sim.py` | G7.5b full-RTL differential for bounded live-update protocol steps, header/payload/verify/slot-switch power-loss recovery, tampered/downgraded/incomplete rejection, G74 SEC service evidence and legacy UPDATE_CHECK staging |
 | `tests/run_copy_fw_sim.py` | A5c directed simulator-script test for firmware-built type-3 COPY/FILL packets/descriptors/lists executing through the full CP/engine path |
 | `tests/run_a2d_qpersist_sim.py` | A2d directed simulator-script test for persisted queue descriptors across MCU reset/reload, device-memory completion records, invalid completion-ring faults, explicit firmware/host persist wipe and legacy path regression |
 | `tests/run_a2e_hwcq_sim.py` | A2e directed simulator-script test for the host HWCQ window validation/IRQ evidence, hardware DMA-written 32/64-byte records, wipe/reconfig/abort and warm-reset cleanup |
@@ -2244,7 +2320,7 @@ with the serial, memory-capped build flow:
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32IC firmware build (`scripts/build_gpu_fw.sh`, `-Os -mrelax -msave-restore`, unused `.eh_frame` discarded by `link.ld`) | pass, `gpu_fw.bin` = **14,703 B** on the A2g branch (A5c COPY/FILL/list producer + A2g full-status queue backpressure/drain firmware path; 16 KiB limit; `.bss` ends at `0x3d84`, 636-byte stack headroom; SHA-256 `62515a1eece9b4f31e75ac5085efbc8183f9647572063a8e8d1330869c457417`; prior A5c 14,651 B / `85d770...3255f` retained) |
+| RV32IC firmware build (`scripts/build_gpu_fw.sh`, `-Os -mrelax -msave-restore`, unused `.eh_frame` discarded by `link.ld`) | pass, `gpu_fw.bin` = **14,788 B** on branch `feature/fwpwr` (G7.5b live-update/power-fail atomicity protocol + unchanged legacy A2c/A5c/A2g/A2d paths; 16 KiB limit; `.bss` ends at `0x3dd8`, 552-byte stack headroom; SHA-256 `4ea36f5b4a99a81fbef69ea2bb2aa7a3c036ca4c44051ac6e939af8ca6c33370`; prior A2g 14,703 B / `62515a...457417` retained) |
 | Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass, block ABI check OK (`L2 251`, `GpuMcu 215`, `CP 391`, `ROP 106`, `CU 173` ports) |
 | Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 439.5 s verilator walltime (2 compile jobs); see [08-build.md](08-build.md) for the `-O0` default |
 | `aurora_sim --gpu-fw ... --mcu-test` | **PASS**: full 202 named stages on the A2e/A5c firmware build via CTest `mcu_fw_rtl` (**5,304.98 s** on the batch-4 merged master; earlier 4,396.49 s and 5,420.93 s runs retained; historical A2d full-run cycle reference **1,337,984 cycles**); bounded A2d-only 25-stage subset also passes |

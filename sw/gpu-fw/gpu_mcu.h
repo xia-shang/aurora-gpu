@@ -169,6 +169,13 @@
 #define MCU_BOOT_F_ACTIVE                0x2u
 #define MCU_BOOT_F_PENDING               0x4u
 #define MCU_BOOT_F_BOOT_OK               0x8u
+/* G7.5b live-update candidate phase in [6:4] (1 header prepared, 2 payload
+ * staged, 3 SHA-256 verified) plus bit7 atomic commit journal marker. */
+#define MCU_BOOT_F_PHASE_MASK            0x70u
+#define MCU_BOOT_F_PREPARED              0x10u
+#define MCU_BOOT_F_PAYLOAD               0x20u
+#define MCU_BOOT_F_VERIFIED              0x30u
+#define MCU_BOOT_F_COMMITTED             0x80u
 #define MCU_REG_BOOT_ROLLBACK_CTR        0x244u
 #define MCU_REG_BOOT_ROLLBACK_COUNT      0x248u
 #define MCU_REG_BOOT_UPDATE_ACCEPTED     0x24cu
@@ -592,6 +599,16 @@
 #define MCU_CMD_SVC_BOOT_INFO    0x60u /* arg = 0; boot/update word */
 #define MCU_CMD_SVC_UPDATE_CHECK 0x61u /* arg = 16-word image header; validate */
 #define MCU_CMD_SVC_BOOT_ROLLBACK 0x62u /* arg = 0; explicit rollback to prior valid slot */
+/* G7.5b bounded live-update protocol (SEC service space 0x60..0x6f):
+ * PREPARE header -> PAYLOAD staged -> VERIFY hash -> COMMIT atomic slot
+ * switch -> boot or ACTIVATE completes floor persistence/activation.
+ * Each step persists durable state; power loss between steps is recovered
+ * deterministically by boot_start(). */
+#define MCU_CMD_SVC_UPDATE_PREPARE  0x63u /* arg = 16-word header GPU address */
+#define MCU_CMD_SVC_UPDATE_PAYLOAD  0x64u /* arg = 0; mark payload staged */
+#define MCU_CMD_SVC_UPDATE_VERIFY   0x65u /* arg = 0; SHA-256 verify candidate */
+#define MCU_CMD_SVC_UPDATE_COMMIT   0x66u /* arg = 0; atomic commit record */
+#define MCU_CMD_SVC_UPDATE_ACTIVATE 0x67u /* arg = 0; activate committed slot */
 
 /* G7.4 service-split access control and isolated evidence mailbox space
  * (0x80..0x84). The MCU mailbox front-end enforces per-service ownership,
@@ -849,6 +866,14 @@
 #define MCU_UPD_ROLLED_BACK     6u
 #define MCU_UPD_NO_ROLLBACK_SLOT 7u
 #define MCU_UPD_BAD_HDR         8u
+#define MCU_UPD_INCOMPLETE      9u  /* header prepared (payload absent) discarded at boot */
+#define MCU_UPD_UNVERIFIED      10u /* payload staged but not hash-verified discarded at boot */
+#define MCU_UPD_UNCOMMITTED     11u /* verified but uncommitted candidate discarded at boot */
+#define MCU_UPD_RECOVERED       12u /* committed candidate activated at boot after interruption */
+#define MCU_UPD_NOT_READY       13u /* out-of-order protocol step / no candidate */
+#define MCU_UPD_SRC_UPDATE      0u
+#define MCU_UPD_SRC_BOOT        1u
+#define MCU_UPD_SRC_ROLLBACK    2u
 
 /* MCU_REG_BOOT_INFO fields. */
 #define MCU_BOOT_VERSION        0x74u   /* G7.4 firmware version */

@@ -166,7 +166,9 @@ object McuMmio {
   // A2c persistent boot/update metadata (modeled as MCU-surviving RTL
   // registers). Slot blocks are 12 words: flags, version, length, payload
   // address, SHA-256 digest words 0..7. flags: bit0 valid, bit1 active,
-  // bit2 pending, bit3 boot_ok. The rollback floor is monotonic.
+  // bit2 pending, bit3 boot_ok, bit4 prepared, bit5 payload, bit6 verified,
+  // bit7 committed (atomic live-update journal marker). The rollback floor is
+  // monotonic.
   val BOOT_SLOT0 = 0x1e4
   val BOOT_SLOT1 = 0x214
   val BOOT_SLOT_FLAGS = 0x0              // offset within slot block
@@ -1832,7 +1834,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       val secCode = Mux(mboxOutData(15, 8) =/= 0.U(8.W), mboxOutData(15, 8),
         replyStatus)
       val failCode = Mux(svcInFlightId === 1.U(2.W) &&
-        (svcInFlightOp === 0x61.U || svcInFlightOp === 0x62.U ||
+        ((svcInFlightOp >= 0x60.U && svcInFlightOp <= 0x6f.U) ||
          svcInFlightOp === 0x1e.U), secCode, replyStatus)
       svcInFlight := false.B
       for (i <- 0 until 2) {
