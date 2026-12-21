@@ -28,6 +28,13 @@ subset of the public Khronos ASTC specification:
   integer round-to-nearest (negative clamps to 0, >=1.0/Inf/NaN clamps to
   255); it is not an RGBA16F/HDR float surface.  LDR endpoint modes inside an
   HDR-profile decode remain valid and produce the same linear bytes.
+* opt-in bounded compressed-volume decode (``volume=True``): 2D-slice
+  compressed volumes may use the 14 standard 2D ASTC footprints (format IDs
+  16..43, UNORM/sRGB).  Non-standard volume footprints (44..59), reserved IDs
+  60..63, HDR-profile/HDR endpoint blocks and dual-plane blocks are rejected
+  loudly for volumes.  The per-texel block decoder is identical to the 2D
+  slice contract; volume z-slice selection, padded edge blocks and mip
+  geometry live in the TMU/emulator/RefBackend/ICD path.
 
 By default (``hdr=False``) HDR endpoint modes and HDR void-extent blocks,
 dual-plane 4-partition blocks, blocks requiring more than 18 endpoint
@@ -44,7 +51,8 @@ contract.
 
 from __future__ import annotations
 
-__all__ = ["AstcError", "is_astc", "block_dims", "block_bytes", "decode"]
+__all__ = ["AstcError", "is_astc", "is_volume_format", "block_dims",
+           "block_bytes", "decode"]
 
 
 class AstcError(ValueError):
@@ -80,6 +88,11 @@ _ASTC_DIMS = {
 
 def is_astc(fmt: int) -> bool:
     return 16 <= fmt <= 59
+
+
+def is_volume_format(fmt: int) -> bool:
+    """True for the standard 2D ASTC footprints allowed in 2D-slice volumes."""
+    return 16 <= fmt <= 43
 
 
 def block_dims(fmt: int) -> tuple[int, int]:
@@ -883,7 +896,7 @@ def _decode_void_extent(block: int, srgb: bool, hdr: bool):
 
 
 def decode(fmt: int, block: bytes, x: int, y: int,
-           hdr: bool = False) -> tuple[int, int, int, int]:
+           hdr: bool = False, volume: bool = False) -> tuple[int, int, int, int]:
     if not is_astc(fmt):
         raise ValueError(f"format {fmt} is not ASTC")
     if len(block) != 16:
@@ -891,6 +904,13 @@ def decode(fmt: int, block: bytes, x: int, y: int,
     bw, bh = block_dims(fmt)
     if not (0 <= x < bw and 0 <= y < bh):
         raise ValueError(f"texel ({x},{y}) is outside the {bw}x{bh} block")
+    if volume:
+        if hdr:
+            raise AstcError("ASTC HDR profile is not supported for volumes")
+        if not is_volume_format(fmt):
+            raise AstcError(
+                f"ASTC volume footprint {fmt} is not a standard 2D footprint "
+                "(16..43 UNORM/sRGB)")
     srgb = (fmt & 1) != 0 and not hdr
     b = int.from_bytes(block, "little")
     mode = b & 0x7FF
@@ -903,6 +923,8 @@ def decode(fmt: int, block: bytes, x: int, y: int,
     Ww, Wh, planes, p, rho, dual = _parse_block_mode(mode, bw, bh)
     if Ww > bw or Wh > bh or Ww <= 0 or Wh <= 0:
         raise AstcError("weight grid exceeds block footprint")
+    if volume and dual:
+        raise AstcError("dual-plane ASTC blocks are not supported for volumes")
     trits, quints, wbits = _weight_range_params(p, rho)
     grid_count = Ww * Wh
     num_weights = grid_count * planes

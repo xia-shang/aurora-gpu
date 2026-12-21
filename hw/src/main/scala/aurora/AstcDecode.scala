@@ -21,6 +21,12 @@ import chisel3.util._
   *   - opt-in bounded HDR profile (`hdr=true`): the specification's LDR + HDR
   *     endpoint modes 2,3,7,11,14,15 and HDR void-extent, exact integer LNS
   *     interpolation to FP16 and exact saturating FP16->UNORM8 output.
+  *   - opt-in bounded compressed-volume slice contract (`volume=true`): only
+  *     the 14 standard 2D ASTC footprints (format IDs 16..43, UNORM/sRGB) are
+  *     accepted; non-standard volumes (44..59), reserved IDs (60..63), HDR
+  *     profile/HDR blocks and dual-plane volume blocks assert `bad` loudly.
+  *     Per-texel decode matches the 2D slice contract; volume z-slice/mip
+  *     geometry and padded edge blocks are handled by the TMU/ICD path.
   * By default HDR modes/void-extents, dual-plane 4-partition blocks, blocks
   * requiring more than 18 endpoint values, reserved footprint IDs 60..63,
   * illegal encodings and out-of-footprint local coordinates assert `bad` so
@@ -975,9 +981,12 @@ object AstcDecode {
   }
 
   /** Decode one texel from a 128-bit ASTC block. */
-  def apply(block: UInt, fmt: UInt, localX: UInt, localY: UInt, hdr: Bool):
+  def apply(block: UInt, fmt: UInt, localX: UInt, localY: UInt, hdr: Bool,
+            volume: Bool = false.B):
       (UInt, UInt, UInt, UInt, Bool) = {
     val srgb = fmt(0) && !hdr
+    val volumeBad = volume &&
+      (hdr || fmt < 16.U(6.W) || fmt > 43.U(6.W))
     val bw = MuxLookup(fmt, 4.U(4.W))(Seq(
       18.U -> 6.U(4.W), 19.U -> 6.U(4.W), 20.U -> 8.U(4.W),
       21.U -> 8.U(4.W), 22.U -> 5.U(4.W), 23.U -> 5.U(4.W),
@@ -1065,8 +1074,9 @@ object AstcDecode {
     val isThreeParts = partM1 === 2.U
     val isFourParts = partM1 === 3.U
     val isMulti = partM1 =/= 0.U
-    // Dual-plane weights with four partitions are an illegal block.
-    val partBad = isFourParts && dualParsed
+    // Dual-plane weights with four partitions are an illegal block; the
+    // bounded compressed-volume contract also rejects all dual-plane blocks.
+    val partBad = (isFourParts && dualParsed) || (volume && dualParsed)
 
     // Endpoint CEM / config bits (generic 2/3/4-partition class/M layout).
     val cemSingle = block(16, 13)
@@ -1248,8 +1258,9 @@ object AstcDecode {
     }
 
     val nonVoidBad = modeBad0 || rangeBad0 || gridBad || weightsBad ||
-      partBad || cemBad || valsBad || remainingBad || epBad || ccsBad
-    val anyBad = Mux(isVoid, voidBad, nonVoidBad)
+      partBad || cemBad || valsBad || remainingBad || epBad || ccsBad ||
+      volumeBad
+    val anyBad = Mux(isVoid, voidBad || volumeBad, nonVoidBad)
     val r = Mux(isVoid, vR, out(0))
     val g = Mux(isVoid, vG, out(1))
     val b = Mux(isVoid, vB, out(2))

@@ -1,4 +1,4 @@
-"""Focused model tests for bounded ASTC breadth (G6.6r.2/G6.6r.3)."""
+"""Focused model tests for bounded ASTC breadth (G6.6r.2/G6.6r.3/G6.6r.4)."""
 
 from __future__ import annotations
 
@@ -110,6 +110,52 @@ class TestAstcBreadth(unittest.TestCase):
             with self.subTest(fmt=fmt):
                 with self.assertRaises(ValueError):
                     astc.decode(fmt, bytes(16), 0, 0)
+
+
+    def test_volume_contract_standard_footprints_and_slice_parity(self) -> None:
+        blk = bytes.fromhex(CEM8_MIXED)
+        # Every standard 2D footprint (UNORM/sRGB) decodes identically in the
+        # bounded 2D-slice volume contract.
+        for fmt in range(16, 44):
+            with self.subTest(fmt=fmt):
+                self.assertEqual(astc.decode(fmt, blk, 0, 0),
+                                 astc.decode(fmt, blk, 0, 0, volume=True))
+        # 4x4/6x6/8x8 UNORM/sRGB at edge texels of the footprint.
+        for fmt in (16, 17, 18, 19, 20, 21):
+            bw, bh = astc.block_dims(fmt)
+            with self.subTest(fmt=fmt):
+                for x, y in ((0, 0), (bw - 1, 0), (0, bh - 1),
+                             (bw - 1, bh - 1)):
+                    self.assertEqual(
+                        astc.decode(fmt, blk, x, y),
+                        astc.decode(fmt, blk, x, y, volume=True))
+
+    def test_volume_contract_loud_rejections(self) -> None:
+        blk = bytes.fromhex(CEM8_MIXED)
+        # Non-standard 2D footprints (44..59) are outside the volume subset.
+        for fmt in range(44, 60):
+            with self.subTest(fmt=fmt):
+                with self.assertRaises(astc.AstcError):
+                    astc.decode(fmt, blk, 0, 0, volume=True)
+        # Reserved/3D footprint IDs 60..63 are already outside ASTC.
+        for fmt in (60, 61, 62, 63):
+            with self.subTest(fmt=fmt):
+                with self.assertRaises(ValueError):
+                    astc.decode(fmt, blk, 0, 0, volume=True)
+        # HDR profile and HDR endpoint blocks are unsupported for volumes.
+        hdr = bytes.fromhex(HDR_BLOCKS["hdr_cem7_4x4"][0])
+        for hdr_flag in (False, True):
+            with self.subTest(hdr_flag=hdr_flag):
+                with self.assertRaises(astc.AstcError):
+                    astc.decode(16, hdr, 0, 0, hdr=hdr_flag, volume=True)
+        # Dual-plane blocks are rejected in the volume contract while still
+        # decoding on the 2D path.
+        for dual_hex in ("418491293ca451b865cc01c0cc33cc33",
+                         "1f2d2b100b57562cf8f3633497116902"):
+            dual = bytes.fromhex(dual_hex)
+            astc.decode(16, dual, 0, 0)
+            with self.assertRaises(astc.AstcError):
+                astc.decode(16, dual, 0, 0, volume=True)
 
     def test_directed_header_matrix(self) -> None:
         text = (ROOT / "tests/astc_test_blocks.h").read_text(encoding="utf-8")

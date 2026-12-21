@@ -1937,8 +1937,12 @@ class _Sim:
         W address mode in flags bits 29..30, normalized W / signed TLD z in
         ra+7): nearest, trilinear U/V+W, mip depth halving, integer/compare,
         G6.6p bounded U/V/W anisotropy and compare+anisotropy, and
-        deterministic z faults; compressed volumes reject
-        loudly.
+        deterministic z faults.  G6.6r.4 adds bounded 2D-slice compressed
+        ASTC volumes: standard 2D ASTC footprints (format IDs 16..43,
+        UNORM/sRGB), depth 1..256, mips/nearest/linear/trilinear z-slice
+        sampling and padded edge blocks; BC volumes, non-standard ASTC
+        volume footprints (44..59), HDR-profile/HDR endpoints and dual-plane
+        volume blocks reject/fault loudly.
         """
         op = inst.op_base
         if op not in (0, 1, 3, 6, 9):
@@ -2013,6 +2017,9 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX ASTC HDR-profile flag requires an even (UNORM) "
                          "ASTC footprint format 16..59")
+        if volume and hdr_profile:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX ASTC HDR profile is not supported for volumes")
         row_bytes = ((((width + bw - 1) // bw) * block_bytes)
                      if compressed else width * bpp)
         if pitch < row_bytes:
@@ -2078,8 +2085,15 @@ class _Sim:
                              "TEX volume descriptors cannot be arrayed or "
                              "cube")
             if compressed:
-                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                             "TEX 3D compressed formats are not supported")
+                if not astc_fmt:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 "TEX 3D BC compressed formats are not "
+                                 "supported (only bounded 2D-slice ASTC "
+                                 "volumes)")
+                if not astc.is_volume_format(fmt):
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 f"TEX ASTC volume footprint {fmt} is not a "
+                                 "standard 2D footprint (16..43 UNORM/sRGB)")
             if layer_count_raw < 1 or layer_count_raw > 256:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"TEX 3D depth {layer_count_raw} is outside "
@@ -2214,10 +2228,11 @@ class _Sim:
 
         def texel_addr(i: int, x: int, y: int, layer: int = 0,
                        z: int = 0) -> int:
-            if compressed:
-                return (level_base(i, layer) + (y // bh) * level_pitch(i) +
-                        (x // bw) * block_bytes)
             zoff = z * level_slice(i) if volume else 0
+            if compressed:
+                return (level_base(i, layer) + zoff +
+                        (y // bh) * level_pitch(i) +
+                        (x // bw) * block_bytes)
             return (level_base(i, layer) + zoff + y * level_pitch(i) +
                     bpp * x)
 
@@ -2246,7 +2261,7 @@ class _Sim:
                 if astc_fmt:
                     try:
                         return astc.decode(fmt, rawblk, x % bw, y % bh,
-                                           hdr=hdr_profile)
+                                           hdr=hdr_profile, volume=volume)
                     except astc.AstcError as exc:
                         raise _Fault(
                             FaultCode.ILLEGAL_INSTRUCTION,

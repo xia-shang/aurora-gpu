@@ -1259,12 +1259,14 @@ bool is_shadow_sample_format(VkFormat format) {
            format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT;
 }
 
-// G6.6l: bounded 3D/volume sampled formats.  Compressed BC/ASTC volumes are
-// rejected loudly (slice block layouts are not part of this increment); the
-// supported set is uncompressed RGBA8 UNORM/sRGB/UINT/SINT plus the scalar
-// shadow formats R8/R16/D16/D32.
+// G6.6l/G6.6r.4: bounded 3D/volume sampled formats.  Supported are
+// uncompressed RGBA8 UNORM/sRGB/UINT/SINT, the scalar shadow formats
+// R8/R16/D16/D32 and bounded 2D-slice ASTC volumes using the standard 2D
+// ASTC footprints (4x4..12x12 UNORM/sRGB).  BC volumes, non-standard ASTC
+// footprints (internal descriptors 44..59), HDR-profile volumes and ASTC
+// HDR *SFLOAT formats are rejected loudly.
 bool is_volume_image_format(VkFormat format) {
-    if (is_compressed_image_format(format)) return false;
+    if (is_compressed_image_format(format)) return is_astc_image_format(format);
     return format == VK_FORMAT_R8G8B8A8_UNORM ||
            format == VK_FORMAT_R8G8B8A8_SRGB ||
            format == VK_FORMAT_R8G8B8A8_UINT ||
@@ -7430,6 +7432,8 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
         const uint32_t block_bytes = compressed_block_bytes(fmt);
         const uint64_t src_pitch = image_mip_pitch(src, src_mip);
         const uint64_t dst_pitch = image_mip_pitch(dst, dst_mip);
+        const uint64_t src_slice = image_mip_slice_size(src, src_mip);
+        const uint64_t dst_slice = image_mip_slice_size(dst, dst_mip);
         const uint32_t row_blocks =
             (r.extent.width + block_w - 1) / block_w;
         const uint32_t rows = (r.extent.height + block_h - 1) / block_h;
@@ -7439,20 +7443,31 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
         const uint32_t sy = r.src_offset.y / block_h;
         const uint32_t dx = r.dst_offset.x / block_w;
         const uint32_t dy = r.dst_offset.y / block_h;
+        const uint32_t depth = r.extent.depth;
         for (uint32_t layer = 0; layer < layers; ++layer) {
             const uint64_t src_base = image_subresource_offset(
                 src, r.src_subresource.baseArrayLayer + layer, src_mip);
             const uint64_t dst_base = image_subresource_offset(
                 dst, r.dst_subresource.baseArrayLayer + layer, dst_mip);
-            for (uint32_t by = 0; by < rows; ++by) {
-                const uint64_t src_off =
-                    src_base + static_cast<uint64_t>(sy + by) * src_pitch +
-                    static_cast<uint64_t>(sx) * block_bytes;
-                const uint64_t dst_off =
-                    dst_base + static_cast<uint64_t>(dy + by) * dst_pitch +
-                    static_cast<uint64_t>(dx) * block_bytes;
-                std::memmove(dp + dst_off, sp + src_off,
-                             static_cast<size_t>(row_bytes));
+            for (uint32_t z = 0; z < depth; ++z) {
+                const uint64_t src_slice_base =
+                    src_base +
+                    static_cast<uint64_t>(r.src_offset.z + z) * src_slice;
+                const uint64_t dst_slice_base =
+                    dst_base +
+                    static_cast<uint64_t>(r.dst_offset.z + z) * dst_slice;
+                for (uint32_t by = 0; by < rows; ++by) {
+                    const uint64_t src_off =
+                        src_slice_base +
+                        static_cast<uint64_t>(sy + by) * src_pitch +
+                        static_cast<uint64_t>(sx) * block_bytes;
+                    const uint64_t dst_off =
+                        dst_slice_base +
+                        static_cast<uint64_t>(dy + by) * dst_pitch +
+                        static_cast<uint64_t>(dx) * block_bytes;
+                    std::memmove(dp + dst_off, sp + src_off,
+                                 static_cast<size_t>(row_bytes));
+                }
             }
         }
         return VK_SUCCESS;
@@ -11752,9 +11767,11 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     if (volume_image && !is_volume_image_format(pCreateInfo->format)) {
         ICD_ERROR("vkCreateImage: 3D images support only uncompressed "
-                  "RGBA8 UNORM/SRGB/UINT/SINT and R8/R16/D16/D32 shadow "
-                  "formats (format %d rejected: compressed/numeric/other "
-                  "formats are not supported as volumes)",
+                  "RGBA8 UNORM/SRGB/UINT/SINT, R8/R16/D16/D32 shadow formats "
+                  "and bounded 2D-slice ASTC standard 2D footprints "
+                  "(4x4..12x12 UNORM/SRGB); format %d rejected: BC/numeric/"
+                  "non-standard ASTC/HDR or other formats are not supported "
+                  "as volumes",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -16039,12 +16056,12 @@ bool image_copy_side_valid(const VkImage_T* image,
         return false;
     }
     if (is_compressed_image_format(image->info.format)) {
-        if (volume || !is_astc_image_format(image->info.format)) {
+        if (!is_astc_image_format(image->info.format)) {
             if (offset.x != 0 || offset.y != 0 || extent.width != mip_w ||
                 extent.height != mip_h ||
                 (volume && (offset.z != 0 || extent.depth != mip_d))) {
-                ICD_ERROR("%s: region %u %s compressed copies must cover the "
-                          "full mip level at zero offsets", what, index,
+                ICD_ERROR("%s: region %u %s BC compressed copies must cover "
+                          "the full mip level at zero offsets", what, index,
                           side);
                 return false;
             }
@@ -16332,13 +16349,15 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
                     return false;
                 }
             } else {
-                // G6.6r.2 bounded ASTC partial compressed copies: block-
-                // aligned offsets, extents multiple of the block or ending at
-                // the mip edge, optional block-aligned padded row/height.
-                if (volume || r.imageOffset.x % block_w != 0 ||
+                // G6.6r.2/G6.6r.4 bounded ASTC partial compressed copies:
+                // block-aligned offsets, extents multiple of the block or
+                // ending at the mip edge, optional block-aligned padded
+                // row/height.  Volumes may upload arbitrary z-slice ranges
+                // (imageOffset.z/imageExtent.depth) of the mip.
+                if (r.imageOffset.x % block_w != 0 ||
                     r.imageOffset.y % block_h != 0) {
                     ICD_ERROR("%s: region %u ASTC partial copy offset (%d,%d) "
-                              "must be block-aligned (%ux%u) on 2D/array "
+                              "must be block-aligned (%ux%u) on 2D/array/3D "
                               "images", what, i, r.imageOffset.x,
                               r.imageOffset.y, block_w, block_h);
                     return false;

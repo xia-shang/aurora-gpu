@@ -3286,6 +3286,46 @@ bool test_astc(Ctx& ctx, const char* out_path) {
                 mok = false;
             }
         }
+        // G6.6r.4 bounded 2D-slice ASTC volume decoder contract.
+        {
+            const std::vector<uint8_t> mix = blk_of("cem8_mixed_4x4");
+            for (uint32_t fmt = 16; fmt <= 43; ++fmt) {
+                aurora::tex::Rgba8 a{}, b{};
+                const bool aok = aurora::tex::decode_astc(
+                    fmt, mix.data(), 0, 0, &a);
+                const bool bok = aurora::tex::decode_astc(
+                    fmt, mix.data(), 0, 0, &b, false, true);
+                if (!aok || !bok || a.r != b.r || a.g != b.g || a.b != b.b ||
+                    a.a != b.a) {
+                    EXPECT(false, "ASTC volume standard footprint parity");
+                    mok = false;
+                }
+            }
+            for (const char* bn : {"cem12_dualplane_4x4",
+                                   "two_part_dualplane_4x4"}) {
+                const std::vector<uint8_t> db = blk_of(bn);
+                if (aurora::tex::decode_astc(16, db.data(), 0, 0, &c, false,
+                                             true)) {
+                    EXPECT(false, "ASTC volume dual-plane block rejected");
+                    mok = false;
+                }
+            }
+            for (uint32_t fmt : {44u, 48u, 58u, 59u, 60u, 63u}) {
+                if (aurora::tex::decode_astc(fmt, mix.data(), 0, 0, &c, false,
+                                             true)) {
+                    EXPECT(false, "ASTC volume unsupported footprint rejected");
+                    mok = false;
+                }
+            }
+            const std::vector<uint8_t> hdrv = blk_of("hdr_cem7_4x4");
+            if (aurora::tex::decode_astc(16, hdrv.data(), 0, 0, &c, false,
+                                         true) ||
+                aurora::tex::decode_astc(16, hdrv.data(), 0, 0, &c, true,
+                                         true)) {
+                EXPECT(false, "ASTC volume HDR block rejected");
+                mok = false;
+            }
+        }
         EXPECT(mok, "ASTC 3-partition/non-standard/HDR model matrix exact");
         if (mok) {
             std::printf("ok   ASTC 3-partition/non-standard/HDR model bytes "
@@ -6038,6 +6078,376 @@ bool test_volume(Ctx& ctx, const char* out_path) {
         ok = ok && iok;
     }
 
+    // ---- G6.6r.4 bounded 2D-slice ASTC volume sampling (padded edge blocks,
+    // mips, depth 2 W nearest/linear, transfer/readback).
+    {
+        auto astc_void_block = [](uint8_t r, uint8_t g, uint8_t b,
+                                  uint8_t a) {
+            std::array<uint8_t, 16> blk{};
+            const uint64_t lo = 0xFFFFFFFFFFFFFDFCull;
+            std::memcpy(blk.data(), &lo, 8);
+            blk[9] = r;
+            blk[11] = g;
+            blk[13] = b;
+            blk[15] = a;
+            return blk;
+        };
+        const uint32_t av_w = 10, av_h = 7, av_d = 2, av_mips = 2;
+        uint32_t mw[8] = {}, mh[8] = {}, md[8] = {}, mp[8] = {},
+                 mr[8] = {}, ms[8] = {};
+        uint64_t mo[8] = {};
+        for (uint32_t m = 0; m < av_mips; ++m) {
+            mw[m] = std::max(1u, av_w >> m);
+            mh[m] = std::max(1u, av_h >> m);
+            md[m] = std::max(1u, av_d >> m);
+            const uint32_t nx = (mw[m] + 3u) / 4u;
+            mr[m] = (mh[m] + 3u) / 4u;
+            mp[m] = nx * 16u;
+            ms[m] = mp[m] * mr[m];
+            if (m) mo[m] = mo[m - 1] + static_cast<uint64_t>(ms[m - 1]) *
+                                           md[m - 1];
+        }
+        const uint64_t av_total = mo[av_mips - 1] +
+                                  static_cast<uint64_t>(ms[av_mips - 1]) *
+                                      md[av_mips - 1];
+        std::vector<uint8_t> av_data(static_cast<size_t>(av_total), 0);
+        std::vector<std::vector<uint8_t>> av_texels(av_mips);
+        bool avok = true;
+        for (uint32_t m = 0; m < av_mips; ++m) {
+            const uint32_t nx = (mw[m] + 3u) / 4u;
+            av_texels[m].assign(static_cast<size_t>(mw[m]) * mh[m] * md[m] *
+                                    4,
+                                0);
+            for (uint32_t z = 0; z < md[m]; ++z)
+                for (uint32_t by = 0; by < mr[m]; ++by)
+                    for (uint32_t bx = 0; bx < nx; ++bx) {
+                        const uint8_t r = static_cast<uint8_t>(
+                            (23 + m * 47 + z * 71 + bx * 19 + by * 29) & 0xff);
+                        const uint8_t g = static_cast<uint8_t>(
+                            (211 - m * 37 - z * 53 - bx * 13 - by * 17) &
+                            0xff);
+                        const uint8_t b = static_cast<uint8_t>(
+                            (37 + m * 29 + z * 43 + bx * 31 + by * 11) & 0xff);
+                        const auto blk = astc_void_block(r, g, b, 255);
+                        const uint64_t off = mo[m] +
+                                             static_cast<uint64_t>(z) * ms[m] +
+                                             static_cast<uint64_t>(by) * mp[m] +
+                                             static_cast<uint64_t>(bx) * 16u;
+                        std::memcpy(av_data.data() + off, blk.data(), 16);
+                        for (uint32_t ly = 0; ly < 4; ++ly)
+                            for (uint32_t lx = 0; lx < 4; ++lx) {
+                                const uint32_t tx = bx * 4u + lx;
+                                const uint32_t ty = by * 4u + ly;
+                                if (tx >= mw[m] || ty >= mh[m]) continue;
+                                aurora::tex::Rgba8 c{};
+                                if (!aurora::tex::decode_astc(
+                                        16, blk.data(), lx, ly, &c, false,
+                                        true))
+                                    avok = false;
+                                const size_t ti =
+                                    ((static_cast<size_t>(z) * mh[m] + ty) *
+                                         mw[m] +
+                                     tx) *
+                                    4;
+                                av_texels[m][ti + 0] = c.r;
+                                av_texels[m][ti + 1] = c.g;
+                                av_texels[m][ti + 2] = c.b;
+                                av_texels[m][ti + 3] = c.a;
+                            }
+                    }
+        }
+        Image atex{};
+        avok = avok && create_volume(&atex, av_w, av_h, av_d, av_mips,
+                                     VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+                                     vol_usage);
+        if (avok) {
+            bool lay_ok = true;
+            for (uint32_t m = 0; m < av_mips; ++m) {
+                VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, m, 0};
+                VkSubresourceLayout lay{};
+                vkGetImageSubresourceLayout(ctx.device, atex.image, &sub,
+                                            &lay);
+                if (lay.offset != mo[m] || lay.rowPitch != mp[m] ||
+                    lay.depthPitch != ms[m] ||
+                    lay.size != static_cast<uint64_t>(ms[m]) * md[m] ||
+                    lay.arrayPitch != 0)
+                    lay_ok = false;
+            }
+            EXPECT(lay_ok, "3D ASTC subresource layout uses block rows/slices");
+            if (lay_ok)
+                std::printf("ok   ASTC 3D layout: 2 mips (10x7x2, 5x3x1), "
+                            "rowPitches 48/32, slice strides 96/32\n");
+            avok = avok && lay_ok;
+            VkDeviceMemory sm = VK_NULL_HANDLE;
+            VkBuffer sb = make_buffer(ctx, av_data.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+            avok = avok && sb != VK_NULL_HANDLE;
+            if (sb) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                std::memcpy(map, av_data.data(), av_data.size());
+                vkUnmapMemory(ctx.device, sm);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                for (uint32_t m = 0; m < av_mips; ++m) {
+                    VkBufferImageCopy r{};
+                    r.bufferOffset = mo[m];
+                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+                    r.imageExtent = {mw[m], mh[m], md[m]};
+                    vkCmdCopyBufferToImage(
+                        ctx.cb, sb, atex.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+                }
+                VkImageMemoryBarrier bar{};
+                bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                    VK_QUEUE_FAMILY_IGNORED;
+                bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT |
+                                    VK_ACCESS_SHADER_READ_BIT;
+                bar.image = atex.image;
+                bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                        av_mips, 0, 1};
+                vkCmdPipelineBarrier(
+                    ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT |
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    0, 0, nullptr, 0, nullptr, 1, &bar);
+                avok = avok && submit_cb("ASTC volume upload submit");
+                destroy_buffer(ctx, sb, sm);
+            }
+            // Round-trip compressed bytes through image->buffer.
+            VkDeviceMemory rm = VK_NULL_HANDLE;
+            VkBuffer rb2 = make_buffer(ctx, av_data.size(),
+                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rm);
+            bool rb_ok = rb2 != VK_NULL_HANDLE;
+            if (rb2) {
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                for (uint32_t m = 0; m < av_mips; ++m) {
+                    VkBufferImageCopy r{};
+                    r.bufferOffset = mo[m];
+                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+                    r.imageExtent = {mw[m], mh[m], md[m]};
+                    vkCmdCopyImageToBuffer(ctx.cb, atex.image,
+                                           VK_IMAGE_LAYOUT_GENERAL, rb2, 1,
+                                           &r);
+                }
+                rb_ok = rb_ok && submit_cb("ASTC volume readback submit");
+                if (rb_ok) {
+                    void* map = nullptr;
+                    VK_CHECK(vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0,
+                                         &map));
+                    rb_ok = std::memcmp(map, av_data.data(),
+                                        av_data.size()) == 0;
+                    vkUnmapMemory(ctx.device, rm);
+                }
+            }
+            EXPECT(rb_ok, "ASTC volume compressed transfer/readback exact");
+            if (rb_ok)
+                std::printf("ok   ASTC volume transfer/readback: %llu bytes "
+                            "padded blocks exact\n",
+                            static_cast<unsigned long long>(av_total));
+            avok = avok && rb_ok;
+            destroy_buffer(ctx, rb2, rm);
+
+            // Partial z-slice readback of the ASTC volume (imageOffset.z=1).
+            {
+                VkDeviceMemory zm = VK_NULL_HANDLE;
+                VkBuffer zb = make_buffer(
+                    ctx, static_cast<size_t>(ms[0]),
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, &zm);
+                bool zok = zb != VK_NULL_HANDLE;
+                if (zok) {
+                    VkCommandBufferBeginInfo bi{};
+                    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                    VkBufferImageCopy r{};
+                    r.bufferOffset = 0;
+                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    r.imageOffset = {0, 0, 1};
+                    r.imageExtent = {mw[0], mh[0], 1};
+                    vkCmdCopyImageToBuffer(ctx.cb, atex.image,
+                                           VK_IMAGE_LAYOUT_GENERAL, zb, 1,
+                                           &r);
+                    zok = zok &&
+                          submit_cb("ASTC volume z-slice readback submit");
+                    if (zok) {
+                        void* map = nullptr;
+                        VK_CHECK(vkMapMemory(ctx.device, zm, 0, VK_WHOLE_SIZE,
+                                             0, &map));
+                        zok = std::memcmp(
+                                  map,
+                                  av_data.data() + mo[0] + ms[0],
+                                  static_cast<size_t>(ms[0])) == 0;
+                        vkUnmapMemory(ctx.device, zm);
+                    }
+                }
+                EXPECT(zok, "ASTC volume z-offset partial slice readback");
+                if (zok)
+                    std::printf("ok   ASTC volume z-slice copy: "
+                                "imageOffset.z=1 depth=1 %u bytes exact\n",
+                                ms[0]);
+                avok = avok && zok;
+                destroy_buffer(ctx, zb, zm);
+            }
+
+            auto cpu_astc_vol = [&](const std::vector<uint8_t>& tex,
+                                    uint32_t tw, uint32_t th, uint32_t td,
+                                    float u, float v, float ww, bool linear,
+                                    uint8_t out[4]) {
+                u = wrap_coord_mode(u, 0);
+                v = wrap_coord_mode(v, 0);
+                ww = wrap_coord_mode(ww, 0);
+                auto at = [&](int32_t zi, int32_t xi, int32_t yi,
+                              uint32_t c) -> float {
+                    const uint32_t z = zi < 0 ? 0
+                                        : static_cast<uint32_t>(zi) >= td
+                                            ? td - 1
+                                            : static_cast<uint32_t>(zi);
+                    const uint32_t x = xi < 0 ? 0
+                                        : static_cast<uint32_t>(xi) >= tw
+                                            ? tw - 1
+                                            : static_cast<uint32_t>(xi);
+                    const uint32_t y = yi < 0 ? 0
+                                        : static_cast<uint32_t>(yi) >= th
+                                            ? th - 1
+                                            : static_cast<uint32_t>(yi);
+                    return static_cast<float>(
+                        tex[((static_cast<size_t>(z) * th + y) * tw + x) *
+                                4 +
+                            c]);
+                };
+                if (!linear) {
+                    const uint32_t x = std::min<uint32_t>(
+                        static_cast<uint32_t>(std::floor(
+                            u * static_cast<float>(tw))),
+                        tw - 1);
+                    const uint32_t y = std::min<uint32_t>(
+                        static_cast<uint32_t>(std::floor(
+                            v * static_cast<float>(th))),
+                        th - 1);
+                    const uint32_t z = std::min<uint32_t>(
+                        static_cast<uint32_t>(std::floor(
+                            ww * static_cast<float>(td))),
+                        td - 1);
+                    const size_t ti =
+                        ((static_cast<size_t>(z) * th + y) * tw + x) * 4;
+                    for (uint32_t c = 0; c < 4; ++c) out[c] = tex[ti + c];
+                    return;
+                }
+                const float fx = u * static_cast<float>(tw) - 0.5f;
+                const float fy = v * static_cast<float>(th) - 0.5f;
+                const float fz = ww * static_cast<float>(td) - 0.5f;
+                const int32_t x0 = static_cast<int32_t>(std::floor(fx));
+                const int32_t y0 = static_cast<int32_t>(std::floor(fy));
+                const int32_t z0 = static_cast<int32_t>(std::floor(fz));
+                const float tx = fx - static_cast<float>(x0);
+                const float ty = fy - static_cast<float>(y0);
+                const float tz = fz - static_cast<float>(z0);
+                auto bilin = [&](int32_t zi, float col[4]) {
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const float top =
+                            lerp(at(zi, x0, y0, c), at(zi, x0 + 1, y0, c), tx);
+                        const float bot =
+                            lerp(at(zi, x0, y0 + 1, c),
+                                 at(zi, x0 + 1, y0 + 1, c), tx);
+                        col[c] = lerp(top, bot, ty);
+                    }
+                };
+                float b0[4], b1[4];
+                bilin(z0, b0);
+                bilin(z0 + 1, b1);
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const float val = lerp(b0[c], b1[c], tz);
+                    out[c] = static_cast<uint8_t>(std::min(
+                        255.0f, std::max(0.0f, std::floor(val + 0.5f))));
+                }
+            };
+            auto make_av_sampler = [&](VkFilter filter,
+                                       VkSamplerMipmapMode mipmode,
+                                       float minLod, float maxLod,
+                                       VkSampler* out_s) {
+                VkSamplerCreateInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+                si.magFilter = si.minFilter = filter;
+                si.mipmapMode = mipmode;
+                si.addressModeU = si.addressModeV = si.addressModeW =
+                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                si.minLod = minLod;
+                si.maxLod = maxLod;
+                return vkCreateSampler(ctx.device, &si, nullptr, out_s) ==
+                       VK_SUCCESS;
+            };
+            VkSampler av_near = VK_NULL_HANDLE, av_lin = VK_NULL_HANDLE,
+                      av_mip = VK_NULL_HANDLE;
+            avok = avok &&
+                   make_av_sampler(VK_FILTER_NEAREST,
+                                   VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 3.0f,
+                                   &av_near) &&
+                   make_av_sampler(VK_FILTER_LINEAR,
+                                   VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 3.0f,
+                                   &av_lin) &&
+                   make_av_sampler(VK_FILTER_NEAREST,
+                                   VK_SAMPLER_MIPMAP_MODE_NEAREST, 1.0f, 1.0f,
+                                   &av_mip);
+            auto draw_av = [&](const char* name, VkSampler smp, bool linear,
+                               uint32_t mip, int tol) -> bool {
+                std::vector<uint8_t> got;
+                bool g = draw_textured(ctx, &p_sample, rp, fb, target, atex,
+                                       smp, vb, rb, rb_mem, &got, nullptr,
+                                       kSize);
+                std::vector<uint8_t> want(kSize * kSize * 4, 0);
+                for (uint32_t py = 0; py < kSize; ++py) {
+                    const uint32_t band = static_cast<uint32_t>(
+                        std::floor((static_cast<float>(py) + 0.5f) * 0.25f));
+                    const float wcoord =
+                        (static_cast<float>(band) + 0.5f) * 0.25f;
+                    for (uint32_t px = 0; px < kSize; ++px) {
+                        const UV uv =
+                            interp_uv(px, py, kSize, 1.0f, 1.0f);
+                        cpu_astc_vol(av_texels[mip], mw[mip], mh[mip],
+                                     md[mip], uv.u, uv.v, wcoord, linear,
+                                     want.data() +
+                                         (static_cast<size_t>(py) * kSize +
+                                          px) *
+                                             4);
+                    }
+                }
+                uint32_t mm = 0;
+                if (g)
+                    g = compare_images(got, want, tol, name, &mm) && mm == 0;
+                EXPECT(g, name);
+                if (g)
+                    std::printf("ok   %s: %u/%u pixels match CPU ASTC volume "
+                                "decode\n",
+                                name, kSize * kSize, kSize * kSize);
+                if (g) out_all.insert(out_all.end(), got.begin(), got.end());
+                return g;
+            };
+            if (avok) {
+                avok = draw_av("ASTC 4x4 volume nearest z slices", av_near,
+                               false, 0, 0) &&
+                       draw_av("ASTC 4x4 volume linear padded edge/W blend",
+                               av_lin, true, 0, 1) &&
+                       draw_av("ASTC 4x4 volume mip level1 selection", av_mip,
+                               false, 1, 0) &&
+                       avok;
+            }
+            if (av_near) vkDestroySampler(ctx.device, av_near, nullptr);
+            if (av_lin) vkDestroySampler(ctx.device, av_lin, nullptr);
+            if (av_mip) vkDestroySampler(ctx.device, av_mip, nullptr);
+        }
+        EXPECT(avok, "ASTC 3D volume sampling/transfer/padded edge matrix");
+        ok = ok && avok;
+        destroy_image(ctx, &atex);
+    }
+
     // ---- negative matrix: formats, usage, views, sampler mismatches, copies
     {
         auto expect_image_fail = [&](const char* what, VkImageType type,
@@ -6086,8 +6496,8 @@ bool test_volume(Ctx& ctx, const char* out_path) {
             "3D BC1 compressed", k3D, 4, 1, VK_SAMPLE_COUNT_1_BIT,
             0, vol_usage, VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
         ok = ok && expect_image_fail(
-            "3D ASTC compressed", k3D, 4, 1, VK_SAMPLE_COUNT_1_BIT,
-            0, vol_usage, VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
+            "3D ASTC HDR SFLOAT format", k3D, 4, 1, VK_SAMPLE_COUNT_1_BIT,
+            0, vol_usage, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK);
         ok = ok && expect_image_fail(
             "3D D24S8 depth format", k3D, 4, 1,
             VK_SAMPLE_COUNT_1_BIT, 0, vol_usage, VK_FORMAT_D24_UNORM_S8_UINT);
@@ -6338,6 +6748,70 @@ bool test_volume(Ctx& ctx, const char* out_path) {
         out.write(reinterpret_cast<const char*>(out_all.data()),
                   static_cast<std::streamsize>(out_all.size()));
         ok = static_cast<bool>(out);
+    }
+
+    // G6.6r.4: a dual-plane ASTC block in a volume faults loudly at submit.
+    {
+        Image badvol{};
+        bool neg_ok = create_volume(
+            &badvol, 4, 4, 1, 1, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, vol_usage);
+        const AstcTestBlock* dblk = find_astc_block("cem12_dualplane_4x4");
+        std::vector<uint8_t> badblk =
+            dblk ? astc_hex(dblk->hex) : std::vector<uint8_t>(16, 0);
+        VkDeviceMemory sm = VK_NULL_HANDLE;
+        VkBuffer sb = neg_ok ? make_buffer(ctx, badblk.size(),
+                                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                           &sm)
+                             : VK_NULL_HANDLE;
+        neg_ok = neg_ok && sb != VK_NULL_HANDLE;
+        if (neg_ok) {
+            void* map = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0, &map));
+            std::memcpy(map, badblk.data(), badblk.size());
+            vkUnmapMemory(ctx.device, sm);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {4, 4, 1};
+            vkCmdCopyBufferToImage(ctx.cb, sb, badvol.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                   &r);
+            VkImageMemoryBarrier bar{};
+            bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+                VK_QUEUE_FAMILY_IGNORED;
+            bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            bar.image = badvol.image;
+            bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                                 0, nullptr, 0, nullptr, 1, &bar);
+            neg_ok = neg_ok && submit_cb("ASTC volume bad upload submit");
+        }
+        VkSampler smp = VK_NULL_HANDLE;
+        if (neg_ok)
+            neg_ok = create_sampler(
+                ctx, VK_FILTER_NEAREST,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &smp);
+        VkResult sr = VK_SUCCESS;
+        std::vector<uint8_t> got;
+        neg_ok = neg_ok &&
+                 draw_textured(ctx, &p_sample, rp, fb, target, badvol, smp,
+                               vb, rb, rb_mem, &got, &sr, kSize) &&
+                 sr != VK_SUCCESS;
+        EXPECT(neg_ok, "ASTC volume dual-plane block faults at submit loudly");
+        if (neg_ok)
+            std::printf("ok   ASTC volume dual-plane block faults at submit "
+                        "loudly\n");
+        ok = ok && neg_ok;
+        if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+        destroy_buffer(ctx, sb, sm);
+        destroy_image(ctx, &badvol);
     }
 
     destroy_pipeline(ctx, &p_sample);

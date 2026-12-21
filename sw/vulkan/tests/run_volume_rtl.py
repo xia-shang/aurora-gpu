@@ -5,7 +5,9 @@ Runs ``test_textures`` in volume-only mode on the host RefBackend and on the
 RTL SimBackend.  The executable checks limits, volume create/view validation,
 tightly packed z-slice mip layout, dense/padded transfer/readback, per-slice
 nearest/linear/trilinear sampling, explicit Lod0, 3D shadow compare, integer
-3D texelFetch/nearest compute, and the negative matrix.  This driver requires
+3D texelFetch/nearest compute, G6.6r.4 bounded 2D-slice ASTC volume
+layout/transfer/padded-edge/nearest/linear/trilinear-mip sampling and its loud
+negative matrix.  This driver requires
 byte-identical concatenated case images and compute records from the two
 backends and that the RTL run really executed both a compute dispatch and a
 graphics draw.
@@ -20,7 +22,7 @@ import os
 import subprocess
 import sys
 
-CASES = 11
+CASES = 14
 SIZE = 16
 INT_BYTES = 4 * 32 * 16
 BYTES = CASES * SIZE * SIZE * 4 + INT_BYTES
@@ -50,12 +52,18 @@ MARKERS = (
     "volume RGBA8_SINT texelFetch",
     "volume RGBA8_UINT nearest Lod-0 sample",
     "volume RGBA8_SINT nearest Lod-0 sample",
+    "ASTC 3D layout",
+    "ASTC volume transfer/readback",
+    "ASTC 4x4 volume nearest z slices",
+    "ASTC 4x4 volume linear padded edge/W blend",
+    "ASTC 4x4 volume mip level1 selection",
+    "ASTC volume dual-plane block faults at submit loudly",
     "3D arrayLayers 2 rejected loudly",
     "3D 4x MSAA rejected loudly",
     "3D colour attachment usage rejected loudly",
     "3D storage usage rejected loudly",
     "3D BC1 compressed rejected loudly",
-    "3D ASTC compressed rejected loudly",
+    "3D ASTC HDR SFLOAT format rejected loudly",
     "3D D24S8 depth format rejected loudly",
     "3D RGB10A2 numeric format rejected loudly",
     "3D cube-compatible flag rejected loudly",

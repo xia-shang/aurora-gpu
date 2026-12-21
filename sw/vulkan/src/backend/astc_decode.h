@@ -16,7 +16,13 @@
 //   * opt-in bounded HDR profile (hdr_profile=true): HDR endpoint modes
 //     2, 3, 7, 11, 14, 15 and HDR void-extent blocks, exact integer LNS
 //     interpolation to FP16 and exact saturating FP16->UNORM8 output (not
-//     an RGBA16F/HDR float surface).
+//     an RGBA16F/HDR float surface);
+//   * opt-in bounded compressed-volume slice contract (volume=true): only
+//     the 14 standard 2D ASTC footprints (format IDs 16..43, UNORM/sRGB) are
+//     accepted; non-standard volumes (44..59), reserved IDs (60..63), the
+//     HDR profile/HDR blocks and dual-plane volume blocks are rejected loudly.
+//     The per-texel decode matches the 2D slice contract; volume/z-slice
+//     geometry and padded edge blocks are handled by the sampler/ICD.
 // By default HDR endpoint modes, HDR void-extent, dual-plane 4-partition
 // blocks, blocks requiring more than 18 endpoint values, reserved footprints
 // and illegal block encodings return false so callers fault/reject
@@ -31,6 +37,11 @@ namespace aurora {
 namespace tex {
 
 inline bool is_astc_format(uint32_t fmt) { return fmt >= 16 && fmt <= 59; }
+
+// Standard 2D ASTC footprints allowed in bounded 2D-slice 3D volumes.
+inline bool is_astc_volume_format(uint32_t fmt) {
+    return fmt >= 16 && fmt <= 43;
+}
 
 inline void astc_block_dims(uint32_t fmt, uint32_t* bw, uint32_t* bh) {
     switch (fmt) {
@@ -953,9 +964,13 @@ inline uint32_t astc_select_partition(uint32_t seed, uint32_t x, uint32_t y,
 // Decode one texel.  Returns false for illegal or out-of-subset blocks.
 // hdr_profile opts into the bounded HDR endpoint/void-extent subset with
 // exact LNS->FP16->saturating-UNORM8 output; it is not an RGBA16F surface.
+// volume selects the bounded 2D-slice volume contract (standard 2D footprints
+// only, no HDR profile/HDR blocks and no dual-plane blocks).
 inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
-                        uint32_t y, Rgba8* out, bool hdr_profile = false) {
+                        uint32_t y, Rgba8* out, bool hdr_profile = false,
+                        bool volume = false) {
     if (!is_astc_format(fmt)) return false;
+    if (volume && (hdr_profile || !is_astc_volume_format(fmt))) return false;
     uint32_t bw, bh;
     astc_block_dims(fmt, &bw, &bh);
     if (x >= bw || y >= bh) return false;
@@ -1002,6 +1017,7 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
     astc_parse_block_mode(mode, bw, bh, &bm, &valid);
     if (!valid) return false;
     if (bm.Ww > bw || bm.Wh > bh || bm.Ww == 0 || bm.Wh == 0) return false;
+    if (volume && bm.dual) return false;
     uint32_t trits = 0, quints = 0, wbits = 0;
     if (!astc_weight_range(bm.P, bm.rho, &trits, &quints, &wbits))
         return false;
