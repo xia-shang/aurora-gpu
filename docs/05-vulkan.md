@@ -110,11 +110,13 @@ shuffle-relative/quad; clustered/partitioned and 64-bit extended types are not
 advertised and are rejected loudly). **Descriptor arrays**
 (`VK_EXT_descriptor_indexing`, bounded fixed or variable count) are implemented
 for storage buffers and execute on both the RefBackend and the RTL SimBackend.
-**Buffer device address** (`VK_KHR_buffer_device_address`) is implemented on
-the RefBackend via `PhysicalStorageBuffer`/`OpConvertUToPtr`; the RTL
-narrow-address backend cannot express 64-bit pointers, so the extension/feature
-is hidden on `AURORA_VK_BACKEND=sim` and a BDA pipeline is rejected with a
-diagnostic. `AURORA_VK_TRACE` writes an
+**Buffer device address** (`VK_KHR_buffer_device_address`) is implemented for
+the bounded `PhysicalStorageBuffer`/`buffer_reference` scalar/vector path on
+both the host RefBackend and the RTL SimBackend (G5.xb): 64-bit device
+addresses from `vkGetBufferDeviceAddress`, 64-bit AISA ALU/memory lowering,
+bounded range/alignment/null checks, and exact feature gating; atomics,
+pointer arithmetic/comparison, pointer phis and graphics BDA remain rejected
+loudly (see §5.4). `AURORA_VK_TRACE` writes an
 API/GPU Chrome trace with a `tools/perf/aurora_api_trace.py` summary. See
 [`../sw/vulkan/README.md`](../sw/vulkan/README.md#extension-and-feature-matrix)
 for the exact extension matrix and emulation limits. Unsupported work fails at
@@ -158,13 +160,13 @@ byte-exact rows are `geometry_staging_host` and `geometry_staging_rtl`.
 |---|---|---|
 | Loader / ICD | Implemented, ICD interface v5; loader-enumerated | keep |
 | Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
-| Memory, buffers, images | One host-visible 256 MiB heap, buffers/map (**buffer device address** on RefBackend), 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
+| Memory, buffers, images | One host-visible 256 MiB heap, buffers/map (**buffer device address** on RefBackend and the bounded RTL SimBackend path), 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, **bounded fixed/runtime descriptor arrays**, **non-zero dynamic buffer offsets**, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state, combined image samplers); **indirect draw/indexed draw/dispatch and bounded indirect-count** | Full subset below |
 | Render pass / graphics | 1–4 colour attachments + optional shared depth, per-attachment load/store/clear, depth test/write, one subpass; fixed-pattern 4×/8× MSAA (1..4 colour targets in RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 with RGBA16 at target 0, shared depth, per-attachment resolves); depth/stencil resolve attachments with bounded `VkResolveMode` modes; dynamic rendering (`VkRenderingInfo`, 1–4 colour + optional D32/D24S8/D32S8 depth with optional all-or-none AVERAGE colour resolves and bounded depth/stencil resolve, per-attachment load/store/clear, 4×/8× MSAA MRT, full-extent render area) through the same path; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | partial/unmatched resolves, subpasses, quads/lines |
 | Textures / samplers | **G6 software + RTL TMU increments 1–12 (G6.6b–s):** sampled 2D images, bounded 2D arrays (up to 64 layers) and bounded cube/cube-array images (6 faces per cube up to 60 face layers) (RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR all 14 standard 2D footprints 4x4..12x12 UNORM/sRGB or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with derivative-based implicit LOD (bias + integer-quantized `minLod`/`maxLod` clamp) and trilinear blending; `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod` lower to class-5 `TEX.GRAD`, constant Lod 0/Grad to `TEX`/`TEX.GRAD` and nonzero/dynamic Lod to `TXL`, and `OpImageFetch` to `TLD`. Integer `usampler2D`/`usampler2DArray`/`usamplerCube[Array]`/`isampler2D[Array]` sampling returns raw `uvec4`/`ivec4` words (nearest-only, one mip, no implicit LOD) with zero/sign extension of 8-bit channels. G6.6j adds `sampler2DArray`/`usampler2DArray`/`isampler2DArray`/`sampler2DArrayShadow`, vec3/ivec3/vec4 coordinates and layer selection; G6.6k adds `samplerCube`/`samplerCubeArray` (+ integer/shadow variants) with vec3/vec4 direction coordinates, exact fixed-point face selection (`+X,-X,+Y,-Y,+Z,-Z`, signed sc/tc, Q16.16 S/T), cube layer `face + cubeIndex*6`, tightly packed layer-major mip layouts, seamless cross-face filtering within a cube (G6.6n) and deterministic code-3 faults for zero directions/out-of-range cube indices. The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC/ASTC decode, the TMU selects the mip, G6.6o forms the derivative covariance for rotated elliptical anisotropy (major-eigenvector taps, minor-axis LOD, bounded 1/2/4/8-tap budget) and supports implicit-LOD cube/cube-array shadow compare through `TEX.CUBE`; G6.6l adds bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W) and G6.6p extends the bounded anisotropy contract to volumes (U/V/W footprint, capped UV×W sub-samples) and shadow-compare anisotropy on 2D/array/cube/cube-array/volume depth formats; G6.6s adds an opt-in 2/4-slice texture requester front-end over the shared sampler/cache (default one-TMU behavior unchanged) and G6.6q.3 adds an opt-in bounded shared read-only L0 texture line cache over shared L1T (`AURORA_SHARED_L0T=1`, `L0T_SHARED_*` window) | R8/RG8 integer formats, anisotropy above 8 taps, 3D/multisample-array images, ASTC RGBA16F/HDR float imports, compressed 3D volumes, physical 4 TMUs/SM, MSAA derivatives, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | Query pools | Timestamp and occlusion pools: create/destroy, host and command-buffer reset, 32/64-bit results with availability, WAIT/PARTIAL bits, `vkCmdCopyQueryPoolResults` into a device buffer; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion counts passed fragments (1x) or passed samples (4x/8x) exactly per draw/multi-draw range, with `occlusionQueryPrecise` advertised; GPU path is CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit device-memory increment; pipeline-statistics pools remain rejected loudly. `VK_EXT_conditional_rendering` (32-bit predicate, inverted bit, CP `COND_BEGIN`/`COND_END`, conditional draws and dispatches, occlusion-query-result gating) is implemented on host and RTL. See §5.5 and §5.6 | Pipeline statistics, 64-bit/compare-op conditional predicates, inherited/secondary conditional rendering |
-| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, **scalar 64-bit integer ops/builtins/conversions and i64<->f32** (`shaderInt64`, including bitfield/reverse/count, carry/borrow/extended multiply, rotates and 64-bit push constants), **wave32 subgroup `GroupNonUniform` vote/ballot/shuffle/quad/reduction/scan and subgroup builtins**, `image2D`/`uimage2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`, plus R32_UINT `OpImageTexelPointer` and bounded `ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS` image atomics), **`PhysicalStorageBuffer` + `OpConvertUToPtr`/`OpConvertPtrToU`** (64-bit `LDG`/`STG`/`IMAD.WIDE`), **dynamic storage-buffer and fixed/runtime sampled/storage-image descriptor-array indexing, non-zero dynamic buffer descriptor offsets and robust/null buffer guards**; vertex/fragment staging subset (scalar 64-bit arithmetic with 32-bit stage I/O); `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops); 64-bit stage I/O and `Float64` rejected |
+| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, **scalar 64-bit integer ops/builtins/conversions and i64<->f32** (`shaderInt64`, including bitfield/reverse/count, carry/borrow/extended multiply, rotates and 64-bit push constants), **wave32 subgroup `GroupNonUniform` vote/ballot/shuffle/quad/reduction/scan and subgroup builtins**, `image2D`/`uimage2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`, plus R32_UINT `OpImageTexelPointer` and bounded `ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS` image atomics), **bounded `PhysicalStorageBuffer` + `OpConvertUToPtr`/`OpConvertPtrToU`/`OpBitcast` pointer forms on RefBackend and RTL SimBackend** (64-bit `LDG`/`STG`/`LDG.128`/`STG.128`/`IMAD.WIDE`/`IADD64` plus compiler range/alignment guard), **dynamic storage-buffer and fixed/runtime sampled/storage-image descriptor-array indexing, non-zero dynamic buffer descriptor offsets and robust/null buffer guards**; vertex/fragment staging subset (scalar 64-bit arithmetic with 32-bit stage I/O); `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops); 64-bit stage I/O and `Float64` rejected |
 | CTS | Not started | No conformance claim |
 
 ## 2. Exposed subset
@@ -807,27 +809,65 @@ supports the same combined D24S8/D32S8 attachments and resolve modes with an
 all-or-none AVERAGE colour resolve contract. Exact commands and results are in
 [`../sw/vulkan/README.md`](../sw/vulkan/README.md#multisample-antialiasing-g65).
 
-### 5.4 Buffer device address, robust access and descriptor arrays (G5 increment)
+### 5.4 Buffer device address, robust access and descriptor arrays (G5 increment + G5.xb bounded RTL BDA)
 
-**Buffer device address.** `VK_KHR_buffer_device_address` is advertised on the
-host RefBackend, and `VkPhysicalDeviceBufferDeviceAddressFeatures
-::bufferDeviceAddress` is true there.  A buffer must be created with
-`VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`; `vkGetBufferDeviceAddress`
-returns its 16-byte-aligned device address (the memory model is flat host
-address space, so the address is the mapped pointer).  Capture-replay and
-multi-device are false.  On the RTL SimBackend the extension is not enumerated
-and the feature is false; `vkCreateDevice`/`vkGetBufferDeviceAddress` and the
-compiler reject BDA loudly instead of emitting 32-bit addressing for a 64-bit
-pointer.
+**Buffer device address (G5.xb bounded RefBackend + RTL SimBackend path).**
+`VK_KHR_buffer_device_address` is advertised (and
+`VkPhysicalDeviceBufferDeviceAddressFeatures::bufferDeviceAddress` and the
+Vulkan 1.2 aggregate field are true) on both the host RefBackend and the RTL
+SimBackend.  Capture-replay and multi-device are false and requesting either
+is rejected at device creation.  A buffer must be created with
+`VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT` and bound; `vkGetBufferDeviceAddress`
+returns its 16-byte-aligned device address only when the
+`bufferDeviceAddress` feature was enabled at device creation (otherwise the
+query returns 0 and BDA pipeline creation returns `VK_ERROR_FEATURE_NOT_PRESENT`).
+On the RefBackend the memory model is flat host address space, so the address
+is the mapped pointer.  On the RTL SimBackend with `bufferDeviceAddress`
+enabled, `Memory` allocates deterministic 64-bit device addresses inside the
+simulator image space `[0x00200000, 256 MiB)` and the simulator uses those
+addresses directly (the default non-BDA SimBackend relocation/cycle behavior is
+unchanged).  Because Vulkan device addresses on that path are image addresses,
+they are usable by the RTL physical-storage-buffer memory instructions without
+rewriting host pointer graphs; a zero/out-of-window/misaligned address is
+rejected instead of silently wrapping.
 
 The compiler maps SPIR-V `PhysicalStorageBuffer` pointers to the ordinary
 64-bit AISA global pointer pair: `OpConvertUToPtr` emits `inttoptr i64 -> ptr`
-(which the AISA backend lowers to a 64-bit address pair), `OpConvertPtrToU`
-emits `ptrtoint`, `OpAccessChain` becomes `getelementptr`/`IMAD.WIDE` (the
-AISA 64-bit LEA), and `OpLoad`/`OpStore` become `LDG`/`STG` with the full
+(which the AISA backend lowers to a full 64-bit address pair, also in
+narrow-address mode), `OpConvertPtrToU` emits `ptrtoint`, `OpAccessChain`
+becomes `getelementptr` (constant offsets stay in the 17-bit immediate; dynamic
+indices use the existing 64-bit `IMAD.WIDE` word even when narrow descriptor
+addressing is active), and `OpLoad`/`OpStore` become `LDG`/`STG` (including
+`LDG.U64`/`STG.U64` and 16-byte-aligned `LDG.128`/`STG.128`) with the full
 64-bit address.  Pointer values can also be loaded from and stored to
-Function/private variables and memory, so `buffer_reference` temporaries and
-linked-list node pointers lower without a special case.
+Function/private variables and `PhysicalStorageBuffer` memory, so bounded
+`buffer_reference` temporaries and one-hop node pointers lower without a
+special case.  A compile-time mismatch between the access size and a constant
+offset is rejected loudly.
+
+Every physical load/store emits a bounded validation guard using only existing
+AISA words (`LDC`, 64-bit compares/selects, `IADD64`/`ISUB64`, `AND`, `BSSY`,
+`BRA.P`, `BSYNC`, `TRAP`): the access must be naturally aligned and its
+`[address, address+size)` range must fall inside the live-allocation window
+published at the additive constant-bank offsets `BDA_VALID_BASE`/`BDA_VALID_LIMIT`
+(`0x1c10`/`0x1c18`, previously unused, no MMIO/ISA change).  The ICD fills that
+window from `Memory::regions()` per dispatch; direct compiler/backend launches
+may publish it themselves (SimBackend fills it when left zero).  Null, low,
+out-of-window and misaligned accesses fault loudly (AISA `TRAP`, code 6) on
+both backends; this is a bounded window check, not per-allocation
+`robustBufferAccess2` remapping (which remains unadvertised).  Core
+`robustBufferAccess`/`nullDescriptor` descriptor-buffer guards are unchanged.
+
+Supported BDA forms are bounded to compute `PhysicalStorageBuffer` scalar/vector
+loads and stores, constant and dynamic `OpAccessChain` field/array offsets,
+one-hop pointer load/store and explicit integer address round-trips.  The
+following are rejected loudly (`VK_ERROR_FEATURE_NOT_PRESENT` at pipeline
+creation or a compiler diagnostic): `OpPtrAccessChain`/`OpInBoundsPtrAccessChain`
+pointer arithmetic, pointer comparisons/differences, pointer phis (generic BDA
+pointer graphs/loops), atomics through `PhysicalStorageBuffer`, misaligned
+constant offsets, and BDA in graphics pipelines.  There is no claim of full
+generic BDA pointer-graph, barrier, atomic, robustBufferAccess2 or graphics
+support.
 
 **Descriptor arrays.** `VK_EXT_descriptor_indexing` is advertised for the
 implemented slice only: `shaderStorageBufferArrayNonUniformIndexing`,
@@ -934,8 +974,8 @@ remain rejected loudly at layout creation/compilation.
 
 | Piece | Implemented | Rejected loudly |
 |---|---|---|
-| BDA query/usage | `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, 16-byte alignment, unbound/without-usage query returns 0 | capture replay, multi-device, RTL SimBackend |
-| SPIR-V | `OpConvertUToPtr`, `OpConvertPtrToU`, `OpBitcast` pointer forms, `OpLoad`/`OpStore` through `PhysicalStorageBuffer`, `buffer_reference` access chains | non-Physical pointer conversion, 32-bit address mode |
+| BDA query/usage | `VK_KHR_buffer_device_address` + `bufferDeviceAddress` feature on RefBackend and RTL SimBackend (Vulkan 1.2 aggregate too), `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, 16-byte alignment, feature/pipeline gating, unbound/without-usage query returns 0 | capture replay, multi-device, query/pipeline without the enabled feature, graphics BDA |
+| SPIR-V | `OpConvertUToPtr`, `OpConvertPtrToU`, `OpBitcast` pointer forms, scalar/vector `OpLoad`/`OpStore` through `PhysicalStorageBuffer`, constant/dynamic `buffer_reference` access chains, pointer load/store, natural alignment + bounded window guard (fault on null/out-of-range/misaligned) on both backends | `OpPtrAccessChain`/`OpInBoundsPtrAccessChain`, pointer compare/diff, pointer phi, `PhysicalStorageBuffer` atomics, misaligned constant offsets, non-Physical pointer conversion, 32-bit host-pointer truncation |
 | Descriptor arrays | fixed 1..32 storage/uniform buffers and runtime `OpTypeRuntimeArray` buffers bounded by layout; fixed/runtime 2..32 sampled/storage images; dynamic uniform sampled and uniform/non-uniform storage-buffer/storage-image indices; variable count, partial binding, update-after-bind, `dstArrayElement` | separate-sampler arrays, 1-element image arrays, runtime/bounded counts >32 or image <2, missing layout bound, >32 elements, non-uniform sampled images |
 | Dynamic offsets | fixed-count `STORAGE_BUFFER_DYNAMIC`/`UNIFORM_BUFFER_DYNAMIC` scalar and array bindings, 16-byte alignment, submit-time base/offset/range bounds check, update-after-bind composition | wrong offset count, misaligned offsets, out-of-range dynamic offset, variable-count dynamic bindings |
 | Robust/null access | core `robustBufferAccess`, `VK_EXT_robustness2::nullDescriptor`, all-or-nothing scalar/64/128-bit guarded loads/stores/atomics, null buffer/storage-image/sampled-image zero/discard semantics | `robustBufferAccess2`, `robustImageAccess2`, core `robustImageAccess` |

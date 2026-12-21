@@ -87,6 +87,8 @@ enum SpvOp : uint16_t {
     OpStore = 62,
     OpAccessChain = 65,
     OpInBoundsAccessChain = 66,
+    OpPtrAccessChain = 67,
+    OpInBoundsPtrAccessChain = 68,
     OpSampledImage = 86,
     OpImageSampleImplicitLod = 87,
     OpImageSampleExplicitLod = 88,
@@ -654,6 +656,7 @@ public:
         r.local_size[2] = local_size_[2];
         r.entry_name = entry_name_;
         r.smem_bytes = smem_bytes_;
+        r.uses_bda = uses_bda_;
         if (graphics_) {
             r.graphics.stage = exec_model_ == ExecutionModelVertex
                                    ? GraphicsInfo::Vertex
@@ -3658,6 +3661,7 @@ private:
         p.cur_type = rt->elem;
         p.llvm = tmp_expr("inttoptr i64 " + a.text + " to ptr");
         ptrs_[ins.args[1]] = p;
+        uses_bda_ = true;
         // Also expose the integer form so a Function-storage pointer variable
         // can be written without a second conversion.
         Emitted e;
@@ -4453,6 +4457,7 @@ private:
             np.cur_type = rt->elem;
             np.llvm = tmp_expr("inttoptr i64 " + e.text + " to ptr");
             ptrs_[result_id] = np;
+            uses_bda_ = true;
             values_[result_id] = e;
             return true;
         }
@@ -4748,7 +4753,9 @@ private:
             values_[result_id] = e;
             return true;
         }
-        if (rt->kind == Type::Vector && p.space == Ptr::Space::Storage) {
+        if (rt->kind == Type::Vector &&
+            (p.space == Ptr::Space::Storage ||
+             p.space == Ptr::Space::Physical)) {
             const Type* et = type_of(rt->elem);
             const bool i32 = et && et->kind == Type::Int && et->width == 32;
             const bool f32 = et && et->kind == Type::Float && et->width == 32;
@@ -5035,7 +5042,8 @@ private:
                 return fail(error, "vector value stored to a non-vector");
             if (v.count() != vt->count)
                 return fail(error, "vector store width mismatch");
-            if (p.space == Ptr::Space::Storage && vt->count == 4) {
+            if ((p.space == Ptr::Space::Storage ||
+                 p.space == Ptr::Space::Physical) && vt->count == 4) {
                 const Type* et = type_of(vt->elem);
                 const bool i32 = et && et->kind == Type::Int &&
                                  et->width == 32;
@@ -5207,6 +5215,13 @@ private:
         if (pit == ptrs_.end())
             return fail(error, "atomic operand is not a pointer");
         Ptr p = pit->second;
+        if (p.space == Ptr::Space::Physical) {
+            return fail(error,
+                        "PhysicalStorageBuffer (buffer device address) "
+                        "atomics are not supported by the bounded Aurora BDA "
+                        "subset; use descriptor-backed storage-buffer or "
+                        "workgroup atomics");
+        }
         if (p.space == Ptr::Space::ImageTexel) {
             if (rt->kind != Type::Int || rt->width != 32 || rt->is_signed)
                 return fail(error,
@@ -8972,6 +8987,21 @@ private:
             case OpStore: return store(ins, error);
             case OpAccessChain:
             case OpInBoundsAccessChain: return access_chain(ins, error);
+            case OpPtrAccessChain:
+            case OpInBoundsPtrAccessChain:
+                return fail(error,
+                            "PhysicalStorageBuffer pointer arithmetic "
+                            "(OpPtrAccessChain/OpInBoundsPtrAccessChain) is "
+                            "not supported by the bounded Aurora BDA subset; "
+                            "convert the 64-bit address and use OpAccessChain "
+                            "field/array indices only");
+            case 401:  // OpPtrEqual
+            case 402:  // OpPtrNotEqual
+            case 403:  // OpPtrDiff
+                return fail(error,
+                            "PhysicalStorageBuffer pointer comparison/"
+                            "difference is not supported by the bounded Aurora "
+                            "BDA subset");
             case OpCopyObject: {
                 if (ins.args.size() < 3) return fail(error, "malformed copy");
                 Emitted v;
@@ -9325,6 +9355,7 @@ private:
     std::map<uint32_t, Type> types_;
     std::map<uint32_t, Constant> constants_;
     std::map<uint32_t, Decoration> decorations_;
+    bool uses_bda_ = false;
     std::map<uint32_t, Variable> variables_;
     std::map<uint32_t, std::string> names_;
     std::map<uint32_t, uint32_t> input_builtins_;

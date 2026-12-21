@@ -204,6 +204,11 @@ struct CompileResult {
     uint32_t local_size[3] = {1, 1, 1};
     std::vector<BindingSlot> bindings;
     GraphicsInfo graphics;
+    // G5.xb: the shader uses PhysicalStorageBuffer / buffer_reference pointers
+    // (OpConvertUToPtr / OpConvertPtrToU).  The ICD gates pipeline creation on
+    // the bufferDeviceAddress feature and enables the numeric BDA device
+    // address space before any allocation.
+    bool uses_bda = false;
     std::string listing;          // address / word / disassembly
 };
 

@@ -217,6 +217,12 @@ Memory::~Memory() {
     for (auto& b : blocks_) std::free(b.second.ptr);
 }
 
+void Memory::use_image_address_space(uint64_t base, uint64_t limit) {
+    image_addresses_ = true;
+    image_base_ = base;
+    image_limit_ = limit;
+}
+
 uint64_t Memory::allocate(size_t bytes, size_t alignment, std::string* error) {
     if (bytes == 0) {
         if (error) *error = "zero-sized device allocation";
@@ -234,22 +240,60 @@ uint64_t Memory::allocate(size_t bytes, size_t alignment, std::string* error) {
         return 0;
     }
     std::memset(ptr, 0, bytes);
-    const uint64_t base = reinterpret_cast<uint64_t>(ptr);
-    // A fresh mapping can in principle overlap a tracked range after
-    // free/realloc; tracked regions are erased on release, so only live ranges
-    // exist.  Reject accidental overlap to keep resolution unambiguous.
-    auto next = regions_.lower_bound(base);
-    if (next != regions_.end() && base + bytes > next->first) {
-        std::free(ptr);
-        if (error) *error = "device address collision";
-        return 0;
-    }
-    if (next != regions_.begin()) {
-        auto prev = std::prev(next);
-        if (prev->first + prev->second.size > base) {
+    uint64_t base = 0;
+    if (image_addresses_) {
+        // First-fit allocation in the flat simulator image address range.
+        // Keep device addresses deterministic and inside [base, limit); the
+        // host pointer stays private to Memory.
+        const uint64_t mask = static_cast<uint64_t>(align) - 1;
+        if (bytes > image_limit_ || image_base_ > image_limit_ - bytes) {
+            std::free(ptr);
+            if (error)
+                *error = "device allocation of " + std::to_string(bytes) +
+                         " bytes does not fit in the simulator image address "
+                         "space";
+            return 0;
+        }
+        uint64_t candidate = (image_base_ + mask) & ~mask;
+        for (const auto& kv : regions_) {
+            const uint64_t rbase = kv.first;
+            const uint64_t rend = rbase + kv.second.size;
+            if (candidate + bytes <= rbase) break;
+            if (candidate < rend) {
+                if (rend > image_limit_ || mask > image_limit_ - rend) {
+                    candidate = image_limit_;
+                    break;
+                }
+                candidate = (rend + mask) & ~mask;
+            }
+        }
+        if (candidate > image_limit_ || bytes > image_limit_ - candidate) {
+            std::free(ptr);
+            if (error)
+                *error = "simulator image address space exhausted (" +
+                         std::to_string(bytes) + " bytes requested)";
+            return 0;
+        }
+        base = candidate;
+    } else {
+        base = reinterpret_cast<uint64_t>(ptr);
+        // A fresh mapping can in principle overlap a tracked range after
+        // free/realloc; tracked regions are erased on release, so only live
+        // ranges exist.  Reject accidental overlap to keep resolution
+        // unambiguous.
+        auto next = regions_.lower_bound(base);
+        if (next != regions_.end() && base + bytes > next->first) {
             std::free(ptr);
             if (error) *error = "device address collision";
             return 0;
+        }
+        if (next != regions_.begin()) {
+            auto prev = std::prev(next);
+            if (prev->first + prev->second.size > base) {
+                std::free(ptr);
+                if (error) *error = "device address collision";
+                return 0;
+            }
         }
     }
     regions_[base] = Region{bytes, 0};

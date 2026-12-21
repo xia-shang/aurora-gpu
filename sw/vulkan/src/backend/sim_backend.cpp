@@ -604,24 +604,43 @@ bool SimBackendImpl::build_relocated(Memory& memory, Relocated* rel,
     rel->image.clear();
     rel->placements.clear();
     const std::vector<Memory::RegionInfo> live = memory.regions();
+    const bool direct_image = memory.uses_image_address_space();
     uint64_t cursor = kBufferBase;
+    uint64_t max_end = kConstBase + abi::CONST_BANK_BYTES;
     for (const Memory::RegionInfo& r : live) {
-        cursor = (cursor + (kAllocAlign - 1)) & ~(kAllocAlign - 1);
         Placement p;
-        p.image_offset = cursor;
-        p.size = r.size;
-        rel->placements[r.base] = p;
-        cursor += r.size;
-        if (cursor > kImageBytes) {
-            if (error)
-                *error = "device memory does not fit in the 256 MiB simulator "
-                         "image (" +
-                         std::to_string(live.size()) + " allocations)";
-            return false;
+        if (direct_image) {
+            // G5.xb: allocations already carry deterministic image addresses,
+            // so buffer device addresses taken through vkGetBufferDeviceAddress
+            // need no translation in shader-visible memory.
+            if (r.base < kBufferBase || r.size > kImageBytes ||
+                r.base > kImageBytes - r.size) {
+                if (error)
+                    *error = "device allocation " + hex64(r.base) + "+" +
+                             std::to_string(r.size) +
+                             " is outside the simulator image address space";
+                return false;
+            }
+            p.image_offset = r.base;
+            p.size = r.size;
+            if (r.base + r.size > max_end) max_end = r.base + r.size;
+        } else {
+            cursor = (cursor + (kAllocAlign - 1)) & ~(kAllocAlign - 1);
+            p.image_offset = cursor;
+            p.size = r.size;
+            cursor += r.size;
+            if (cursor > kImageBytes) {
+                if (error)
+                    *error = "device memory does not fit in the 256 MiB "
+                             "simulator image (" +
+                             std::to_string(live.size()) + " allocations)";
+                return false;
+            }
+            if (cursor > max_end) max_end = cursor;
         }
+        rel->placements[r.base] = p;
     }
-    uint64_t extent = kConstBase + abi::CONST_BANK_BYTES;
-    if (cursor > extent) extent = cursor;
+    const uint64_t extent = max_end;
     if (extent > kImageBytes) {
         if (error) *error = "simulator image extent exceeds 256 MiB";
         return false;
@@ -1015,6 +1034,25 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
     std::vector<uint8_t> constants = kernel.constants;
     if (constants.size() < abi::CONST_BANK_BYTES)
         constants.resize(abi::CONST_BANK_BYTES, 0);
+    // G5.xb: direct backend launches do not pass through the ICD; publish the
+    // live-allocation window for the compiler-emitted BDA range guard when the
+    // caller left the fields zero.
+    {
+        uint64_t bda_base = 0, bda_limit = 0;
+        std::memcpy(&bda_base, constants.data() + abi::BDA_VALID_BASE, 8);
+        std::memcpy(&bda_limit, constants.data() + abi::BDA_VALID_LIMIT, 8);
+        if (bda_limit == 0 && memory.live_allocations() != 0) {
+            uint64_t lo = UINT64_MAX, hi = 0;
+            for (const Memory::RegionInfo& r : memory.regions()) {
+                if (r.base < lo) lo = r.base;
+                if (r.base + r.size > hi) hi = r.base + r.size;
+            }
+            if (lo != UINT64_MAX && hi > lo) {
+                std::memcpy(constants.data() + abi::BDA_VALID_BASE, &lo, 8);
+                std::memcpy(constants.data() + abi::BDA_VALID_LIMIT, &hi, 8);
+            }
+        }
+    }
     if (!relocate_constant_addresses(&constants, rel, &err))
         return failure(FaultCode::PageFault, err);
     std::memcpy(rel.image.data() + kConstBase, constants.data(),

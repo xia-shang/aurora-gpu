@@ -1,0 +1,15 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Negative matrix: PhysicalStorageBuffer atomics are outside the bounded
+// G5.xb BDA subset and must be rejected loudly by the compiler.
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer AtomicNode {
+    uint v;
+};
+layout(set = 0, binding = 0, std430) buffer Root { uint64_t address; } root;
+layout(set = 0, binding = 1, std430) buffer Out { uint old; } outb;
+void main() {
+    AtomicNode n = AtomicNode(root.address);
+    outb.old = atomicAdd(n.v, 1u);
+}

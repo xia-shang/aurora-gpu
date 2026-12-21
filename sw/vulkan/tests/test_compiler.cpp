@@ -3,6 +3,7 @@
 // Compiles the glslang-produced demo shaders, executes them on the reference
 // backend with hand-built descriptor/push-constant memory, and checks results
 // against the CPU.  Also covers diagnostics for unsupported input.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -600,61 +601,124 @@ void test_llm_features() {
 }
 }  // namespace
 
-// VK_KHR_buffer_device_address: OpConvertUToPtr / PhysicalStorageBuffer
-// lowered to a 64-bit AISA global address pair, exercised through both a read
-// and a write of shader-visible device memory on the RefBackend.
+// G5.xb bounded buffer-device-address path: PhysicalStorageBuffer pointers
+// lower to a full 64-bit AISA address pair with 64-bit ALU/memory words and
+// compiler-emitted range/alignment guards in both wide (RefBackend) and
+// narrow-address (RTL SimBackend) modes.
 void test_buffer_device_address() {
     const std::string spv = std::string(AURORA_SPV_DIR) + "/bda.spv";
+    aurora::CompileOptions narrow;
+    narrow.narrow_addresses = true;
     aurora::CompileResult cr = compile_file(spv);
+    aurora::CompileResult rtl = compile_file(spv, narrow);
     CHECK(cr.ok, error_text(cr).c_str());
-    if (!cr.ok) return;
+    CHECK(rtl.ok, error_text(rtl).c_str());
+    if (!cr.ok || !rtl.ok) return;
+    CHECK(cr.uses_bda && rtl.uses_bda, "BDA compiler metadata");
     CHECK(cr.bindings.size() == 2, "bda binding count");
     CHECK(cr.bindings[0].const_bank_offset == 0x100, "bda root slot");
     CHECK(cr.bindings[1].const_bank_offset == 0x110, "bda out slot");
+    for (const aurora::CompileResult* r : {&cr, &rtl}) {
+        CHECK(r->listing.find("LDG.U32") != std::string::npos,
+              "BDA lowering emits LDG.U32");
+        CHECK(r->listing.find("STG.U32") != std::string::npos,
+              "BDA lowering emits STG.U32");
+        CHECK(r->listing.find("BSSY") != std::string::npos &&
+                  r->listing.find("BSYNC") != std::string::npos &&
+                  r->listing.find("CTRL.7") != std::string::npos,
+              "BDA lowering emits range/alignment guard and TRAP stub");
+        CHECK(r->listing.find("SETP.LT64") != std::string::npos &&
+                  r->listing.find("SEL64") != std::string::npos,
+              "BDA guard uses existing 64-bit compare/select words");
+    }
+    CHECK(rtl.listing.find("IADD64") != std::string::npos,
+          "narrow BDA pointer offset uses 64-bit IADD64");
 
-    aurora::Memory mem;
-    std::string err;
-    const uint64_t root = mem.allocate(4096, 16, &err);
-    const uint64_t node = mem.allocate(4096, 16, &err);
-    const uint64_t out = mem.allocate(4096, 16, &err);
-    CHECK(root && node && out, "bda device memory");
-    std::vector<uint8_t> hroot(16);
-    put_u64(hroot, 0, node);
-    std::vector<uint8_t> hnode(16);
-    const float value = 3.5f;
-    std::memcpy(hnode.data(), &value, 4);
-    put_u32(hnode, 4, 7);
-    CHECK(mem.write(root, hroot.data(), hroot.size(), &err), err.c_str());
-    CHECK(mem.write(node, hnode.data(), hnode.size(), &err), err.c_str());
-
-    aurora::Kernel k = make_kernel(cr, 1, addrs({{0, root}, {1, out}}), {});
     auto backend = aurora::make_ref_backend();
-    aurora::DispatchResult r = backend->dispatch(k, mem);
-    CHECK(r.ok, r.fault.message.c_str());
-    if (r.ok) {
-        std::vector<uint8_t> hout(4), hnode2(16);
-        CHECK(mem.read(out, hout.data(), hout.size(), &err), err.c_str());
-        CHECK(get_f32(hout, 0) == 10.5f, "bda read result");
-        CHECK(mem.read(node, hnode2.data(), hnode2.size(), &err), err.c_str());
-        CHECK(get_f32(hnode2, 0) == 10.5f, "bda pointer write");
-        CHECK(get_u32(hnode2, 4) == 8, "bda pointer index write");
+    auto run_bda = [&](const aurora::CompileResult& r, const char* label) {
+        aurora::Memory mem;
+        std::string err;
+        const uint64_t root = mem.allocate(4096, 16, &err);
+        const uint64_t node = mem.allocate(4096, 16, &err);
+        const uint64_t out = mem.allocate(4096, 16, &err);
+        CHECK(root && node && out, "bda device memory");
+        if (!root || !node || !out) return;
+        std::vector<uint8_t> hroot(16);
+        put_u64(hroot, 0, node);
+        std::vector<uint8_t> hnode(16);
+        const float value = 3.5f;
+        std::memcpy(hnode.data(), &value, 4);
+        put_u32(hnode, 4, 7);
+        CHECK(mem.write(root, hroot.data(), hroot.size(), &err), err.c_str());
+        CHECK(mem.write(node, hnode.data(), hnode.size(), &err), err.c_str());
+        aurora::Kernel k = make_kernel(r, 1, addrs({{0, root}, {1, out}}), {});
+        const uint64_t lo = std::min(root, std::min(node, out));
+        const uint64_t hi = std::max(root, std::max(node, out)) + 4096;
+        put_u64(k.constants, aurora::abi::BDA_VALID_BASE, lo);
+        put_u64(k.constants, aurora::abi::BDA_VALID_LIMIT, hi);
+        aurora::DispatchResult d = backend->dispatch(k, mem);
+        CHECK(d.ok, (std::string(label) + ": " + d.fault.message).c_str());
+        if (d.ok) {
+            std::vector<uint8_t> hout(4), hnode2(16);
+            CHECK(mem.read(out, hout.data(), hout.size(), &err), err.c_str());
+            CHECK(get_f32(hout, 0) == 10.5f, "bda read result");
+            CHECK(mem.read(node, hnode2.data(), hnode2.size(), &err),
+                  err.c_str());
+            CHECK(get_f32(hnode2, 0) == 10.5f, "bda pointer write");
+            CHECK(get_u32(hnode2, 4) == 8, "bda pointer index write");
+        }
+        // Null/low and out-of-window device addresses fault through the
+        // compiler range guard instead of reading unrelated host memory.
+        put_u64(hroot, 0, 0x10);
+        CHECK(mem.write(root, hroot.data(), hroot.size(), &err), err.c_str());
+        aurora::DispatchResult bad = backend->dispatch(k, mem);
+        CHECK(!bad.ok, "bda invalid low address must fault");
+        put_u64(hroot, 0, 0xFFFFFFFFFFFFF000ull);
+        CHECK(mem.write(root, hroot.data(), hroot.size(), &err), err.c_str());
+        bad = backend->dispatch(k, mem);
+        CHECK(!bad.ok, "bda out-of-window address must fault");
+    };
+    run_bda(cr, "wide");
+    run_bda(rtl, "narrow");
+
+    // Breadth shader compiles in both modes; narrow keeps the 64-bit
+    // IMAD.WIDE pointer-index path and the guard.
+    const std::string bspv = std::string(AURORA_SPV_DIR) + "/bda_breadth.spv";
+    aurora::CompileResult bw = compile_file(bspv);
+    aurora::CompileResult bn = compile_file(bspv, narrow);
+    CHECK(bw.ok, error_text(bw).c_str());
+    CHECK(bn.ok, error_text(bn).c_str());
+    if (bw.ok && bn.ok) {
+        CHECK(bw.uses_bda && bn.uses_bda, "BDA breadth metadata");
+        CHECK(bw.local_size[0] == 32 && bn.local_size[0] == 32,
+              "BDA breadth local size");
+        CHECK(bn.listing.find("IMAD.WIDE") != std::string::npos,
+              "narrow BDA dynamic indexing uses IMAD.WIDE");
+        CHECK(bn.listing.find("LDG.128") != std::string::npos ||
+                  bn.listing.find("STG.128") != std::string::npos,
+              "BDA breadth uses 128-bit global vector memory");
+        CHECK(bn.listing.find("LDG.U64") != std::string::npos,
+              "BDA breadth uses 64-bit scalar memory");
     }
 
-    // A device address that is not a live allocation must fault, not read
-    // unrelated host memory.
-    put_u64(hroot, 0, 0x10);
-    CHECK(mem.write(root, hroot.data(), hroot.size(), &err), err.c_str());
-    aurora::DispatchResult bad = backend->dispatch(k, mem);
-    CHECK(!bad.ok, "bda invalid address must fault");
-
-    // The RTL SimBackend/narrow-address mode cannot express 64-bit pointers;
-    // the compiler must reject the shader loudly instead of miscompiling it.
-    aurora::CompileOptions narrow;
-    narrow.narrow_addresses = true;
-    aurora::CompileResult rtl = compile_file(spv, narrow);
-    CHECK(!rtl.ok, "bda must be rejected in narrow-address/RTL mode");
-    CHECK(rtl.error.find("PhysicalStorageBuffer") != std::string::npos,
-          "bda RTL rejection names PhysicalStorageBuffer");
+    // Negative matrix: PhysicalStorageBuffer atomics and pointer arithmetic
+    // (OpPtrAccessChain) are rejected loudly with BDA diagnostics.
+    const std::string aspv = std::string(AURORA_SPV_DIR) + "/bda_atomic.spv";
+    aurora::CompileResult atom = compile_file(aspv);
+    CHECK(!atom.ok, "BDA atomic shader rejected");
+    CHECK(atom.error.find("PhysicalStorageBuffer") != std::string::npos &&
+              atom.error.find("atomic") != std::string::npos,
+          "BDA atomic diagnostic names PhysicalStorageBuffer/atomic");
+    std::vector<uint8_t> ptrarith = read_file(spv);
+    if (patch_spirv_opcode(ptrarith, 65, 67)) {  // AccessChain -> PtrAccessChain
+        aurora::CompileResult pa = aurora::compile_spirv(
+            ptrarith.data(), ptrarith.size(), narrow);
+        CHECK(!pa.ok, "BDA OpPtrAccessChain rejected loudly");
+        CHECK(pa.error.find("pointer arithmetic") != std::string::npos,
+              "BDA pointer arithmetic diagnostic is explicit");
+    } else {
+        CHECK(false, "could not patch bda.spv OpAccessChain");
+    }
 }
 
 // Descriptor arrays: four storage-buffer descriptors occupy consecutive

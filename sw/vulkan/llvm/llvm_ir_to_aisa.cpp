@@ -134,8 +134,11 @@ struct Val {
     double fimm = 0;
     int const_offset = 0;
     // Pointer address space.  Appended last so the existing aggregate
-    // initialisers keep working.
-    enum class Space { Global, Shared, StageIn, StageOut } space =
+    // initialisers keep working.  Physical marks a Vulkan
+    // PhysicalStorageBuffer/buffer_reference pointer carried as a full 64-bit
+    // address pair; its address arithmetic and access checks use the 64-bit
+    // AISA ALU/memory path even when narrow descriptor addressing is active.
+    enum class Space { Global, Shared, StageIn, StageOut, Physical } space =
         Space::Global;
 };
 
@@ -170,6 +173,14 @@ private:
     bool lower_gep(const std::string& lhs, const std::string& rest);
     bool lower_load(const std::string& lhs, const std::string& rest);
     bool lower_store(const std::string& rest);
+    // G5.xb PhysicalStorageBuffer range/alignment guard.  begin emits the
+    // validation predicate and opens a local mask-stack region; the caller
+    // emits the memory instruction and then end closes the region.  Any lane
+    // that fails validation branches to a shared TRAP stub (fault code 6).
+    bool physical_guard_begin(const Val& p, uint32_t size,
+                              int64_t const_offset, int* reconv);
+    void physical_guard_end(int reconv);
+    int physical_trap_label();
     bool lower_extractelement(const std::string& lhs,
                               const std::string& rest);
     bool lower_insertelement(const std::string& lhs,
@@ -263,6 +274,8 @@ private:
     std::map<std::string, int> labels_;
     std::string current_block_;
     aisa::Builder b_;
+    int physical_trap_label_ = -1;
+    bool physical_trap_used_ = false;
 
     // Structured-control-flow facts computed once over the optimized IR.
     // They drive BSSY/BSYNC/PBREAK emission without changing the uniform path.
@@ -977,32 +990,30 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
     const std::string from_ty = fw[fi];
     Val v;
     if (!resolve(fw[fi + 1], from_ty, &v)) return false;
-    // PhysicalStorageBuffer pointers are carried as 64-bit addresses.  The
-    // front-end inserts inttoptr/ptrtoint at the Vulkan BDA boundary; AISA
-    // already represents a global address as an (lo,hi) GPR pair.
+    // PhysicalStorageBuffer pointers are carried as full 64-bit addresses.
+    // The front-end inserts inttoptr/ptrtoint at the Vulkan BDA boundary; AISA
+    // already represents a global address as an (lo,hi) GPR pair.  This is
+    // deliberately independent of narrow_addresses: descriptor pointers may
+    // use 32-bit address arithmetic on the RTL, while BDA pointers keep the
+    // 64-bit pair, use the existing 64-bit ALU words for GEP, and are guarded.
     if (op == "inttoptr") {
         if (from_ty != "i64" || to_ty != "ptr")
             return fail("LLVM backend: inttoptr requires i64 -> ptr");
-        if (opts_.narrow_addresses)
-            return fail("LLVM backend: PhysicalStorageBuffer (buffer device "
-                        "address) needs 64-bit address arithmetic, which the "
-                        "RTL SimBackend/narrow-address mode does not implement; "
-                        "the RefBackend supports this shader");
         int ra = -1;
-        if (!reg_of(v, kScratchA, &ra)) return false;
+        if (!reg_pair_of(v, kImplScratch0, &ra)) return false;
         int rd = alloc_regs(2);
         if (rd < 0) return false;
         b_.emit(aisa::make_mov(rd, ra));
         b_.emit(aisa::make_mov(rd + 1, ra + 1));
         vals_[lhs] = Val{Val::Ptr, "ptr", rd, 2, 0, 0, 0,
-                         Val::Space::Global};
+                         Val::Space::Physical};
         return true;
     }
     if (op == "ptrtoint") {
         if (from_ty != "ptr" || to_ty != "i64")
             return fail("LLVM backend: ptrtoint requires ptr -> i64");
         int ra = -1;
-        if (!reg_of(v, kScratchA, &ra)) return false;
+        if (!reg_pair_of(v, kImplScratch0, &ra)) return false;
         int rd = alloc_regs(2);
         if (rd < 0) return false;
         b_.emit(aisa::make_mov(rd, ra));
@@ -1999,6 +2010,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (args[0].kind != Val::Ptr)
             return fail("LLVM backend: atomic address is not a pointer");
         const Val& p = args[0];
+        if (p.space == Val::Space::Physical)
+            return fail("LLVM backend: PhysicalStorageBuffer (buffer device "
+                        "address) atomics are not supported by the bounded "
+                        "Aurora BDA subset");
         if (p.space != Val::Space::Global && p.space != Val::Space::Shared)
             return fail("LLVM backend: atomics require a global (storage "
                         "buffer) or shared pointer");
@@ -2090,6 +2105,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (args[0].kind != Val::Ptr)
             return fail("LLVM backend: atomic address is not a pointer");
         const Val& p = args[0];
+        if (p.space == Val::Space::Physical)
+            return fail("LLVM backend: PhysicalStorageBuffer (buffer device "
+                        "address) 64-bit atomics are not supported by the "
+                        "bounded Aurora BDA subset");
         if (p.space != Val::Space::Global && p.space != Val::Space::Shared)
             return fail("LLVM backend: 64-bit atomics require a global "
                         "(storage buffer) or shared pointer");
@@ -3661,7 +3680,8 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
                 imad.rc = static_cast<uint8_t>(reg);
                 b_.emit(imad);
             }
-        } else if (opts_.narrow_addresses) {
+        } else if (opts_.narrow_addresses &&
+                   space != Val::Space::Physical) {
             if (stride_unit != 1) {
                 materialize_int(kScratchA,
                                 static_cast<int64_t>(stride_unit));
@@ -3672,6 +3692,9 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
                                    stride_unit == 1 ? idx.reg : kScratchA,
                                    reg));
         } else {
+            // PhysicalStorageBuffer dynamic indexing keeps the full 64-bit
+            // pointer pair and uses the existing AISA IMAD.WIDE word even in
+            // narrow-address (RTL) mode.
             materialize_int(kScratchA, static_cast<int64_t>(stride_unit));
             b_.emit(aisa::make_imad_wide(reg, idx.reg, kScratchA, reg));
         }
@@ -3685,6 +3708,97 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
     out.space = space;
     vals_[lhs] = out;
     return true;
+}
+
+int Backend::physical_trap_label() {
+    if (physical_trap_label_ < 0) physical_trap_label_ = b_.label();
+    physical_trap_used_ = true;
+    return physical_trap_label_;
+}
+
+bool Backend::physical_guard_begin(const Val& p, uint32_t size,
+                                   int64_t const_offset, int* reconv) {
+    *reconv = -1;
+    if (p.space != Val::Space::Physical) return true;
+    if (p.reg < 0 || p.nregs < 2 || (p.reg & 1) != 0)
+        return fail("LLVM backend: PhysicalStorageBuffer pointer is not an "
+                    "aligned register pair");
+    const uint32_t align = size ? size : 1;
+    if (align > 1 &&
+        (static_cast<uint64_t>(const_offset) % align) != 0)
+        return fail("LLVM backend: misaligned " + std::to_string(align) +
+                    "-byte PhysicalStorageBuffer access (constant offset " +
+                    std::to_string(const_offset) +
+                    "); BDA accesses must be naturally aligned");
+    // Full 64-bit address = pointer pair + constant byte offset (R24/R25).
+    b_.emit(aisa::make_mov(kScratchA, p.reg));
+    b_.emit(aisa::make_mov(kScratchB, p.reg + 1));
+    if (const_offset != 0) {
+        materialize_i64(kImplScratch0,
+                        static_cast<uint64_t>(const_offset));
+        b_.emit(aisa::make_alu(aisa::alu::IADD64, kScratchA, kScratchA,
+                               kImplScratch0, aisa::TYP_U32));
+    }
+    // Live-allocation window from the constant bank (R26/R27 base, R28/R29
+    // limit).  A zero limit disables range checking but not alignment checks.
+    b_.emit(aisa::make_ldc(kScratchC,
+                           static_cast<int32_t>(abi::BDA_VALID_BASE),
+                           aisa::TYP_U32));
+    b_.emit(aisa::make_ldc(kScratchD,
+                           static_cast<int32_t>(abi::BDA_VALID_BASE + 4),
+                           aisa::TYP_U32));
+    b_.emit(aisa::make_ldc(kScratchE,
+                           static_cast<int32_t>(abi::BDA_VALID_LIMIT),
+                           aisa::TYP_U32));
+    b_.emit(aisa::make_ldc(kScratchF,
+                           static_cast<int32_t>(abi::BDA_VALID_LIMIT + 4),
+                           aisa::TYP_U32));
+    int pred = alloc_pred();
+    if (pred < 0) return false;
+    b_.emit(aisa::make_alu(aisa::alu::OR, kImplScratch0, kScratchE,
+                           kScratchF, aisa::TYP_U32));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SETP_EQ, pred, kImplScratch0, 0,
+                               aisa::TYP_U32));
+    materialize_i64(kImplScratch0, ~uint64_t{0});
+    b_.emit(aisa::make_sys_sel64(kScratchE, kImplScratch0, kScratchE, pred));
+    materialize_i64(kImplScratch0, 0);
+    b_.emit(aisa::make_sys_sel64(kScratchC, kImplScratch0, kScratchC, pred));
+    free_pred(pred);
+    // Upper bound for the access is limit - size (limit is a byte count).
+    materialize_i64(kImplScratch0, size);
+    b_.emit(aisa::make_alu(aisa::alu::ISUB64, kScratchE, kScratchE,
+                           kImplScratch0, aisa::TYP_U32));
+    const int reconv_label = b_.label();
+    b_.bssy(reconv_label);
+    auto branch_if = [&](uint8_t cmp, int lhs, int rhs) -> bool {
+        int pr = alloc_pred();
+        if (pr < 0) return false;
+        b_.emit(aisa::make_sys_setp64(cmp, pr, lhs, rhs, 1));
+        b_.bra_pred(pr, false, physical_trap_label());
+        free_pred(pr);
+        return true;
+    };
+    if (!branch_if(aisa::sys::CMP_LT, kScratchA, kScratchC)) return false;
+    if (!branch_if(aisa::sys::CMP_GT, kScratchA, kScratchE)) return false;
+    if (size > 1) {
+        b_.emit(aisa::make_alu_imm(aisa::alu::AND, kImplScratch0, kScratchA,
+                                   static_cast<int32_t>(size - 1),
+                                   aisa::TYP_U32));
+        int pr = alloc_pred();
+        if (pr < 0) return false;
+        b_.emit(aisa::make_alu_imm(aisa::alu::SETP_NE, pr, kImplScratch0, 0,
+                                   aisa::TYP_U32));
+        b_.bra_pred(pr, false, physical_trap_label());
+        free_pred(pr);
+    }
+    *reconv = reconv_label;
+    return true;
+}
+
+void Backend::physical_guard_end(int reconv) {
+    if (reconv < 0) return;
+    b_.bind(reconv);
+    b_.bsync();
 }
 
 bool Backend::lower_load(const std::string& lhs, const std::string& rest) {
@@ -3713,12 +3827,14 @@ bool Backend::lower_load(const std::string& lhs, const std::string& rest) {
     if (p.kind != Val::Ptr)
         return fail("LLVM backend: load from a non-pointer value");
     if (is_vec4_ty(ty)) {
-        // G2.10: <4 x i32>/<4 x float> storage-buffer loads lower to one
-        // naturally 16-byte-aligned LDG.128 into an even four-register window.
+        // G2.10/G5.xb: <4 x i32>/<4 x float> storage-buffer and bounded
+        // PhysicalStorageBuffer loads lower to one naturally 16-byte-aligned
+        // LDG.128 into an even four-register window.
         if (p.space == Val::Space::Shared)
             return fail("LLVM backend: 128-bit shared-memory loads are not "
                         "supported (bounded global path only)");
-        if (p.space != Val::Space::Global)
+        if (p.space != Val::Space::Global &&
+            p.space != Val::Space::Physical)
             return fail("LLVM backend: 128-bit vector loads are only "
                         "supported from global storage buffers");
         if (p.const_offset % 16 != 0)
@@ -3726,6 +3842,9 @@ bool Backend::lower_load(const std::string& lhs, const std::string& rest) {
                         "(constant offset " +
                         std::to_string(p.const_offset) +
                         " is not 16-byte aligned)");
+        int guard = -1;
+        if (!physical_guard_begin(p, 16, p.const_offset, &guard))
+            return false;
         const int base = p.reg;
         const int coff = p.const_offset;
         // The pointer operand is read by this load and dead afterwards when
@@ -3736,12 +3855,16 @@ bool Backend::lower_load(const std::string& lhs, const std::string& rest) {
         const int rd = alloc_vec4();
         if (rd < 0) return false;
         b_.emit(aisa::make_ldg(rd, base, coff, aisa::TYP_128));
+        physical_guard_end(guard);
         vals_[lhs] = Val{Val::Reg, ty, rd, 4, 0, 0, 0};
         return true;
     }
     const uint32_t size = type_size(ty);
     if (size == 0 || size > 8)
         return fail("LLVM backend: unsupported load type " + ty);
+    int guard = -1;
+    if (!physical_guard_begin(p, size, p.const_offset, &guard))
+        return false;
     const int nregs = size == 8 ? 2 : 1;
     int rd = alloc_regs(nregs);
     if (rd < 0) return false;
@@ -3763,6 +3886,7 @@ bool Backend::lower_load(const std::string& lhs, const std::string& rest) {
     } else {
         b_.emit(aisa::make_ldg(rd, p.reg, p.const_offset, typ));
     }
+    physical_guard_end(guard);
     vals_[lhs] = Val{Val::Reg, ty, rd, nregs, 0, 0, 0};
     return true;
 }
@@ -3978,7 +4102,8 @@ bool Backend::lower_store(const std::string& rest) {
         if (p.space == Val::Space::Shared)
             return fail("LLVM backend: 128-bit shared-memory stores are not "
                         "supported (bounded global path only)");
-        if (p.space != Val::Space::Global)
+        if (p.space != Val::Space::Global &&
+            p.space != Val::Space::Physical)
             return fail("LLVM backend: 128-bit vector stores are only "
                         "supported to global storage buffers");
         if (p.const_offset % 16 != 0)
@@ -3986,9 +4111,13 @@ bool Backend::lower_store(const std::string& rest) {
                         "(constant offset " +
                         std::to_string(p.const_offset) +
                         " is not 16-byte aligned)");
+        int guard = -1;
+        if (!physical_guard_begin(p, 16, p.const_offset, &guard))
+            return false;
         int vr = -1;
         if (!vec_source_operand(v, ty, &vr)) return false;
         b_.emit(aisa::make_stg(p.reg, vr, p.const_offset, aisa::TYP_128));
+        physical_guard_end(guard);
         return true;
     }
     Val val;
@@ -3998,6 +4127,9 @@ bool Backend::lower_store(const std::string& rest) {
     const uint32_t size = type_size(ty);
     if (size == 0 || size > 8)
         return fail("LLVM backend: unsupported store type " + ty);
+    int guard = -1;
+    if (!physical_guard_begin(p, size, p.const_offset, &guard))
+        return false;
     int vr = -1;
     if (size == 8) {
         // A 64-bit store consumes an aligned GPR pair; use reg_pair_of so an
@@ -4025,6 +4157,7 @@ bool Backend::lower_store(const std::string& rest) {
     } else {
         b_.emit(aisa::make_stg(p.reg, vr, p.const_offset, typ));
     }
+    physical_guard_end(guard);
     return true;
 }
 
@@ -4038,6 +4171,11 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
         words(rest.substr(0, first_bracket));
     if (head.empty()) return fail("LLVM backend: malformed phi type");
     const std::string ty = head.back();
+    if (ty == "ptr")
+        return fail("LLVM backend: pointer phi is not supported for the "
+                    "bounded buffer-device-address subset (no generic BDA "
+                    "pointer graph/loop); use a select or straight-line "
+                    "OpAccessChain");
     Phi phi;
     phi.name = lhs;
     phi.ty = ty;
@@ -5119,6 +5257,13 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
                         "operands");
         if (a.reg < 0 || b.reg < 0 || a.nregs < 2 || b.nregs < 2)
             return fail("LLVM backend: pointer select operand has no address");
+        const bool physical = a.space == Val::Space::Physical ||
+                              b.space == Val::Space::Physical;
+        if (physical &&
+            (a.space != Val::Space::Physical ||
+             b.space != Val::Space::Physical))
+            return fail("LLVM backend: pointer select across address spaces "
+                        "is not supported");
         // A pointer Val may carry a constant byte offset separately from its
         // register pair (from getelementptr).  Fold each offset into a temporary
         // address pair before selecting so the result includes it.
@@ -5137,7 +5282,12 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
             b_.emit(aisa::make_mov(tmp, v.reg));
             b_.emit(aisa::make_mov(tmp + 1, v.reg + 1));
             const int64_t off = v.const_offset;
-            if (off >= -(1LL << 17) && off <= ((1LL << 17) - 1)) {
+            if (physical) {
+                materialize_i64(kImplScratch0,
+                                static_cast<uint64_t>(off));
+                b_.emit(aisa::make_alu(aisa::alu::IADD64, tmp, tmp,
+                                       kImplScratch0, aisa::TYP_U32));
+            } else if (off >= -(1LL << 17) && off <= ((1LL << 17) - 1)) {
                 b_.emit(aisa::make_alu_imm(aisa::alu::IADD, tmp, tmp,
                                            static_cast<int32_t>(off),
                                            aisa::TYP_U32));
@@ -5179,7 +5329,8 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
         if (atmp >= 0) free_regs(atmp, an);
         if (btmp >= 0) free_regs(btmp, bn);
         vals_[lhs] = Val{Val::Ptr, "ptr", rd, 2, 0, 0, 0,
-                         Val::Space::Global};
+                         physical ? Val::Space::Physical
+                                  : Val::Space::Global};
         return true;
     }
     if (ty != "float" && ty != "i32")
@@ -5345,6 +5496,13 @@ bool Backend::parse_and_lower(const std::string& ir) {
         if (!lower_line(t)) return false;
     }
     if (in_function) return fail("LLVM backend: unterminated function");
+    if (physical_trap_used_) {
+        b_.bind(physical_trap_label_);
+        aisa::Instr trap;
+        trap.cls = aisa::CLS_CTRL;
+        trap.op = aisa::ctrl::TRAP;
+        b_.emit(trap);
+    }
     if (b_.num_instructions() == 0)
         return fail("LLVM backend: no AISA instructions were emitted");
     return true;

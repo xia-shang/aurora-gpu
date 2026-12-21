@@ -1,0 +1,58 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// G5.xb bounded buffer-device-address breadth: two 64-bit device addresses
+// loaded from a descriptor, vector/scalar/64-bit loads and stores through
+// PhysicalStorageBuffer pointers, dynamic access-chain indexing, a pointer
+// load from memory (OpLoad pointer + inttoptr), OpConvertPtrToU round-trip,
+// and a lane-0 divergent block.  No atomics or pointer graphs/loops.
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Node {
+    uvec4 q;        // @0
+    uint64_t wide;  // @16
+    uint64_t next;  // @24
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Arrays {
+    uint vals[32];  // @0
+    float f[32];    // @128
+};
+
+layout(set = 0, binding = 0, std430) buffer Root {
+    uint64_t node_address;
+    uint64_t arrays_address;
+} root;
+
+layout(set = 0, binding = 1, std430) buffer Out {
+    uvec4 q;        // @0
+    uint64_t wide;  // @16
+    uint vals[32];  // @24
+    float f[32];    // @152
+} outb;
+
+layout(push_constant) uniform PC { uint idx; uint add; } pc;
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x & 31u;
+    Node n = Node(root.node_address);
+    Arrays a = Arrays(root.arrays_address);
+    uint i = (lane + pc.idx) & 31u;
+    uint v = a.vals[i];
+    outb.vals[lane] = v + pc.add + i;
+    a.vals[i] = v ^ (pc.add + i);
+    float fv = a.f[i];
+    outb.f[lane] = fv * 2.0 + float(pc.add);
+    a.f[i] = fv + 1.0;
+    if (lane == 0u) {
+        outb.q = n.q + uvec4(1u, 2u, 3u, 4u);
+        n.q = n.q + uvec4(5u, 6u, 7u, 8u);
+        uint64_t w = n.wide;
+        outb.wide = w + 0x0000000100000005ul;
+        n.wide = w ^ 0x00000000FFFFFFFFul;
+        Node same = Node(uint64_t(n));
+        Node next = Node(n.next);
+        outb.wide += uint64_t(same.q.x + next.q.x);
+        n.next = uint64_t(next);
+    }
+}

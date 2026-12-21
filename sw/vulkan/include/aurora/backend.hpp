@@ -35,6 +35,15 @@ public:
     uint64_t allocate(size_t bytes, size_t alignment, std::string* error);
     bool release(uint64_t base, std::string* error);
 
+    // Opt-in flat image-address allocation mode.  When configured, allocation
+    // device addresses are deterministic addresses inside [base, limit) rather
+    // than host pointers, so a 64-bit buffer device address is directly usable
+    // as the simulator image address (the host bytes stay behind host_pointer).
+    // Used only by the RTL SimBackend when bufferDeviceAddress is enabled; the
+    // default host-address allocation path is unchanged.
+    void use_image_address_space(uint64_t base, uint64_t limit);
+    bool uses_image_address_space() const { return image_addresses_; }
+
     bool contains(uint64_t addr, size_t bytes) const;
     bool read(uint64_t addr, void* dst, size_t bytes, std::string* error);
     bool write(uint64_t addr, const void* src, size_t bytes, std::string* error);
@@ -69,6 +78,9 @@ private:
     std::map<uint64_t, Region> regions_;
     std::map<uint64_t, Block> blocks_;
     size_t live_bytes_ = 0;
+    bool image_addresses_ = false;
+    uint64_t image_base_ = 0;
+    uint64_t image_limit_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -123,6 +135,16 @@ constexpr uint32_t PUSH_CONSTANT_MAX_BYTES = 256;
 constexpr uint32_t ROBUST_NULL_LOAD_ADDR = 0x1c00;   // u64 device address
 constexpr uint32_t ROBUST_NULL_STORE_ADDR = 0x1c08;  // u64 device address
 constexpr uint32_t ROBUST_NULL_SCRATCH_BYTES = 64;
+// G5.xb bounded PhysicalStorageBuffer (buffer device address) validation
+// window: [BDA_VALID_BASE, BDA_VALID_LIMIT) is filled by the ICD (and by the
+// SimBackend for direct backend launches) with the contiguous live-allocation
+// window.  A zero limit disables the range check for direct compiler/backend
+// users that did not publish the fields; alignment checks stay active.
+constexpr uint32_t BDA_VALID_BASE = 0x1c10;   // u64 device address
+constexpr uint32_t BDA_VALID_LIMIT = 0x1c18;  // u64 one-past-end
+// RTL simulator image layout shared with SimBackend/Memory image-address mode.
+constexpr uint64_t SIM_IMAGE_BYTES = 256ull << 20;
+constexpr uint64_t SIM_IMAGE_BUFFER_BASE = 0x00200000ull;
 
 // Graphics-stage ABI (vertex/fragment shaders).  Descriptor slots live in the
 // normal table at DESCRIPTOR_TABLE and are filled for both stages.  The ICD
