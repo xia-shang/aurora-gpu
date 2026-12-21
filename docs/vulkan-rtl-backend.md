@@ -998,9 +998,11 @@ have a 3600 s timeout.
   `TEX.GRAD` and bounds linear filtering to 8 sub-samples/32 raw taps; `TEX`/
   `TXL` keep the fixed U axis extended to 8 taps; G6.6p extends the same
   contract to 3D/volume U/V/W footprints with a capped total budget and to
-  shadow-compare anisotropy on depth formats), 3D/multisample-array, ASTC
-  RGBA16F/HDR float surfaces or 3D ASTC block footprints (bounded 2D-slice ASTC
-  volumes using standard 2D footprints and 2D arrays up to 64 layers and
+  shadow-compare anisotropy on depth formats), 3D/multisample-array, Vulkan
+  ASTC `*_SFLOAT_BLOCK`/RGBA16F render-target surfaces or 3D ASTC block
+  footprints (G6.6r.6 adds only the bounded additive-ID 64..77 nearest 2D
+  single-mip RGBA16F readback/sampling slice; bounded 2D-slice ASTC volumes
+  using standard 2D footprints and 2D arrays up to 64 layers and
   cube/cube-array up to 60 face layers are supported with slice-local 2D/3D
   filtering and seamless cross-face cube filtering within a cube; BC volumes
   and non-standard/HDR/dual-plane ASTC volume combinations are loud faults),
@@ -1381,7 +1383,7 @@ Compressed mip geometry uses `ceil(w/4)*blockBytes` per block line and
 `ceil(h/4)` lines; level 0 uses the descriptor pitch.  Filtering and sRGB
 decode consume the decoded RGBA8 values exactly like the RGBA8 path.
 
-**Bounded ASTC (G6.6h/G6.6r/G6.6r.2/G6.6r.3/G6.6r.4).**  ASTC descriptor format words 16..43
+**Bounded ASTC (G6.6h/G6.6r/G6.6r.2/G6.6r.3/G6.6r.4/G6.6r.6).**  ASTC descriptor format words 16..43
 cover all 14 standard 2D footprints (4x4,5x4,5x5,6x5,6x6,8x5,8x6,8x8,10x5,
 10x6,10x8,10x10,12x10,12x12) and 44..59 cover eight bounded non-standard
 footprints (6x4,4x6,7x5,8x7,9x8,9x9,11x9,11x11), UNORM (even) / sRGB (odd)
@@ -1411,7 +1413,19 @@ profile on even ASTC descriptors only: HDR endpoint modes 2,3,7,11,14,15 and
 HDR void-extent decode with exact integer LNS endpoint unpacking, 16-bit
 interpolation, LNS-to-FP16 and saturating round-to-nearest FP16->UNORM8 output
 (not an RGBA16F/HDR float surface; LDR endpoints inside the HDR profile stay
-linear).  Without bit 31 (or on odd/non-ASTC descriptors) HDR endpoint
+linear).  G6.6r.6 adds additive internal format IDs 64..77 for the 14 standard
+2D footprints as bounded ASTC HDR-profile RGBA16F surfaces: the shared decoder
+returns four binary16 words (exact `lnsToHalf`, exact integer
+`unorm16ToHalf(C/65536)` for LDR/CEM14-alpha linear channels, raw HDR
+void-extent half words and `(c<<8)|c` LDR void-extent expansion) and the TMU,
+emulator and RefBackend convert them to F32 output bit-for-bit via
+`AstcDecode.halfToF32`/`astc_half_to_f32`.  This bounded slice is 2D
+single-layer nearest TEX/TLD with one mip; bit31, sRGB/trilinear/compare/
+anisotropy/array/cube/volume, multi-mip, TXL/TEX.GRAD, dual-plane blocks and
+non-standard/reserved IDs fault/reject code 1 loudly.  The RTL widens the
+internal format register to 8 bits, adds `texAstcF16` and 16-bit per-tap half
+capture, and leaves all existing UNORM/sRGB/RGBA8 and bit31 HDR-profile paths
+unchanged.  Without bit 31 (or on odd/non-ASTC descriptors) HDR endpoint
 modes/void-extent, dual-plane four-partition blocks, blocks requiring more
 than 18 endpoint values, reserved footprint IDs 60..63, reserved/illegal block
 modes, grid overflow and insufficient endpoint bits assert the decode fault
@@ -1527,8 +1541,11 @@ seamless cross-face cube filtering), anisotropy on compressed/3D volumes,
 `sampler3DShadow` type; the shared TMU/emulator/RefBackend/compiler implement
 and test the SPIR-V `OpImageSampleDref*` path, raw AISA and TMU contract, so
 only the GLSL spelling is absent; G6.6r additionally exercises it through the
-Vulkan ICD via patched SPIR-V), ASTC RGBA16F/HDR float surfaces, 3D ASTC block
-footprints, compressed 3D BC volumes, four TMUs/SM, a shared instruction L0/L1 cache,
+Vulkan ICD via patched SPIR-V), Vulkan ASTC HDR `*_SFLOAT_BLOCK` tokens,
+RGBA16F render-target/blit surfaces, 3D ASTC block footprints (the additive
+internal descriptor IDs 64..77 provide only the bounded 2D nearest RGBA16F
+readback/sampling slice), compressed 3D BC volumes, four TMUs/SM, a shared
+instruction L0/L1 cache,
 MMU-translated texture addresses, MSAA fragment derivatives, and sRGB
 render-target encode. G6.6r.3 supplies the generic four-partition decode path
 (shared/class-M, 4-way hash52 selector and per-partition offsets) on the same
@@ -1578,6 +1595,38 @@ cycles + 5 faults at 1,018 cycles); `tests/tmu/run.sh` passes under the shared b
 z-slice compressed transfer/readback, padded 10x7x2 blocks, mip1 selection and
 loud dual-plane submit fault.  Fresh default build/ABI/Verilator and smoke/G3
 contracts are unchanged.
+
+**G6.6r.6 bounded ASTC HDR RGBA16F evidence.**  Additive internal descriptor
+formats 64..77 select the 14 standard 2D footprints as bounded ASTC HDR-profile
+RGBA16F surfaces; the shared exact decoder returns four binary16 words (exact
+`lns_to_half`, exact integer `unorm16_to_half(C/65536)` for LDR/CEM14-alpha,
+raw HDR void-extent half words and `(c<<8)|c` LDR void-extent) and
+`half_to_f32_bits` converts them bit-for-bit to F32 for nearest TEX/TLD output.
+The Python/C++ deterministic differential matches **13,872 cases / 0
+mismatches** (existing 10,045 unchanged at 3,577 valid / 6,468 rejected; new
+HDR RGBA16F 3,827: 823 valid / 3,004 rejected).  `tests/tmu/run.sh` under the
+shared lock passes with sampling **65,008 cycles / 3,186 line reads / 1,125
+instructions / 702 TLD / 19 TXL / 16,002 texel fetches / 153 bilinear + 104
+trilinear / 485 faults / 15,066 hits / 3,186 misses**, cache 91 cycles / 12
+checks, shared cache 6,659 cycles / 78 checks, covering all-14 directed
+HDR/LDR/four-partition/void TEX/TLD cases, a 143-block random corpus (39 valid
+/ 104 rejected) and loud code-1 reserved/flag/filter/multi-mip/array/cube/
+volume/aniso/dual-plane negatives.  Raw `run_volsurf_sim.py` passes **59 cases
+/ 101,022 cycles / 0 mismatches** in 724 s (20 new positive HDR RGBA16F cases
+3,072 bytes exact at 2,042 cycles = 40,840 cycles, 14 faults at 1,018 cycles =
+14,252 cycles, prior 45,930-cycle baseline unchanged).  Host
+`texture_astc_host` includes the exact readback/conversion matrix and loud
+rejection checks; targeted host texture/copy rows pass 10/10 in 1.10 s.
+Configured CTest JSON has 219 rows / 134 skip properties.  Fresh default
+`JOBS=2 scripts/build_sim.sh` passes (blocks L2 9,587 / GpuMcu 3,249 / CP
+2,827 / ROP 19,247 / CU 315,473 ms; ABI L2 275 / GpuMcu 240 / CP 439 / ROP 134
+/ CU 238 unchanged; Verilator 536.339 s, 75 modules, 273.616 MB -> 238.684 MB
+in 337 C++ files, 2,529.309 MB alloc); smoke vecadd 1,018 / saxpy 6,138 /
+shared_reduce 3,066 cycles and G3 297 grid cycles / max_pending=2 contracts
+remain exact.  Additive IDs are internal descriptors, not Vulkan `VkFormat`
+tokens; Vulkan ASTC `*_SFLOAT_BLOCK`, RGBA16F render targets, linear/trilinear/
+aniso/mipped/arrayed/cubed/volume HDR RGBA16F, dual-plane blocks, 3D ASTC block
+footprints and compressed 3D BC volumes remain loud/deferred.
 
 **Texture cache.**  4 KiB per CU, 64-byte lines, 2-way, 32 sets
 (`addr[10:6]` index, `addr[39:11]` tag), 4x16-byte sector-valid bits, LRU,
@@ -2180,7 +2229,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL (including G6.9g/G6.9g.2 render-pass secondary command-buffer inheritance/execution, G6.9g.3 dynamic-rendering secondary command buffers with embedded format/sample inheritance and bounded 1..4-subpass input/preserve composition expanded into the same draw jobs; >4 subpasses, MSAA/non-RGBA8 input attachments, query/conditional/suspend-resume/multiview secondary inheritance and nested secondary execution rejected): linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops (1× and 4×/8× MSAA); static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1×/4×/8× per-sample stencil-aware early-Z with conservative multi-level (8×8/16×16/32×32) Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/stencil/colour, MSAA fast clear and per-attachment exact resolves, fractional sample-rate shading (`minSampleShading` in `(0,1]`, lowest N covered sample ids shaded/replicated), alpha-to-coverage/alpha-to-one at 4×/8× (ordered target-0 alpha threshold masks and format-max alpha before blend/store) and centroid/`Sample` interpolation qualifiers evaluated at the lowest covered sample with `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask`, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 mixed-format colour targets (RGBA16 attachment 0 only) + shared D24/D24S8/D32/D32S8 depth through render passes and dynamic rendering, bounded depth/stencil resolve attachments and dynamic depth/stencil/combined D24S8/D32S8 resolve (one shared resolve view for dual aspects), and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR all 14 standard 2D footprints 4x4..12x12 UNORM/sRGB (padded partial edge blocks), G6.6r.2/G6.6r.3 generic 1..4 partitions, 8 non-standard 2D footprints and opt-in bounded HDR-profile-to-UNORM8 (not RGBA16F) and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded rotated elliptical derivative-covariance/eigenvector anisotropy with minor-axis LOD and a 1/2/4/8-tap budget for `TEX.GRAD` (fixed U-axis maximum extended to 8 taps for `TEX`/`TXL`, G6.6p volume/3D U/V/W anisotropy via the optional `TEX.GRAD` `rc` W-gradient pair with capped UV×W sub-samples, and shadow-compare anisotropy on depth formats) at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results; bounded 2D arrays (up to 64 layers, layer-major mip ladders, additive `ra+7` layer operand, deterministic code-3 out-of-range layer faults) and cube/cube-array images (6 faces per cube up to 60 face layers, seamless cross-face filtering within the same cube, square faces with non-square descriptors rejected code 1, explicit-Lod0 `TEX` shadow compare and implicit-LOD `TEX.CUBE` shadow compare with seamless compare taps, cube-array layer = face + cubeIndex*6) run through the same TMU. No MSAA derivatives or anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse/3D budget; derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. Centroid/MSAA derivatives and 1× alpha flags are rejected; centroid uses the lowest covered sample position (not an averaged centroid), fractional shading uses the deterministic lowest-N covered subset, alpha-to-coverage/alpha-to-one use the bounded 4×/8× ordered-threshold/format-max contract, and `gl_FragCoord` remains the pixel centre. No partial/unmatched dynamic or render-pass resolves, mismatched dual-aspect resolve views, stencil resolve AVERAGE, resolve modes beyond the bounded sample-zero/average/min/max depth and sample-zero/min/max stencil contract, MRT with an RGBA16 secondary target, MSAA derivatives, anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse/3D budget, 3D shadow compare GLSL source spelling, 3D/multisample arrays and cube-array attachments/storage; ASTC RGBA16F/HDR float surfaces, reserved footprint IDs 60..63 and compressed 3D volumes, geometry, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL (including G6.9g/G6.9g.2 render-pass secondary command-buffer inheritance/execution, G6.9g.3 dynamic-rendering secondary command buffers with embedded format/sample inheritance and bounded 1..4-subpass input/preserve composition expanded into the same draw jobs; >4 subpasses, MSAA/non-RGBA8 input attachments, query/conditional/suspend-resume/multiview secondary inheritance and nested secondary execution rejected): linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops (1× and 4×/8× MSAA); static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1×/4×/8× per-sample stencil-aware early-Z with conservative multi-level (8×8/16×16/32×32) Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/stencil/colour, MSAA fast clear and per-attachment exact resolves, fractional sample-rate shading (`minSampleShading` in `(0,1]`, lowest N covered sample ids shaded/replicated), alpha-to-coverage/alpha-to-one at 4×/8× (ordered target-0 alpha threshold masks and format-max alpha before blend/store) and centroid/`Sample` interpolation qualifiers evaluated at the lowest covered sample with `gl_SampleID`/`gl_SamplePosition`/`gl_SampleMaskIn`/`gl_SampleMask`, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 mixed-format colour targets (RGBA16 attachment 0 only) + shared D24/D24S8/D32/D32S8 depth through render passes and dynamic rendering, bounded depth/stencil resolve attachments and dynamic depth/stencil/combined D24S8/D32S8 resolve (one shared resolve view for dual aspects), and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR all 14 standard 2D footprints 4x4..12x12 UNORM/sRGB (padded partial edge blocks), G6.6r.2/G6.6r.3 generic 1..4 partitions, 8 non-standard 2D footprints and opt-in bounded HDR-profile-to-UNORM8 (bit31) plus G6.6r.6 additive internal IDs 64..77 bounded HDR-profile RGBA16F nearest 2D single-mip TEX/TLD (exact half/binary32 output; no Vulkan SFLOAT render target) and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded rotated elliptical derivative-covariance/eigenvector anisotropy with minor-axis LOD and a 1/2/4/8-tap budget for `TEX.GRAD` (fixed U-axis maximum extended to 8 taps for `TEX`/`TXL`, G6.6p volume/3D U/V/W anisotropy via the optional `TEX.GRAD` `rc` W-gradient pair with capped UV×W sub-samples, and shadow-compare anisotropy on depth formats) at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results; bounded 2D arrays (up to 64 layers, layer-major mip ladders, additive `ra+7` layer operand, deterministic code-3 out-of-range layer faults) and cube/cube-array images (6 faces per cube up to 60 face layers, seamless cross-face filtering within the same cube, square faces with non-square descriptors rejected code 1, explicit-Lod0 `TEX` shadow compare and implicit-LOD `TEX.CUBE` shadow compare with seamless compare taps, cube-array layer = face + cubeIndex*6) run through the same TMU. No MSAA derivatives or anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse/3D budget; derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. Centroid/MSAA derivatives and 1× alpha flags are rejected; centroid uses the lowest covered sample position (not an averaged centroid), fractional shading uses the deterministic lowest-N covered subset, alpha-to-coverage/alpha-to-one use the bounded 4×/8× ordered-threshold/format-max contract, and `gl_FragCoord` remains the pixel centre. No partial/unmatched dynamic or render-pass resolves, mismatched dual-aspect resolve views, stencil resolve AVERAGE, resolve modes beyond the bounded sample-zero/average/min/max depth and sample-zero/min/max stencil contract, MRT with an RGBA16 secondary target, MSAA derivatives, anisotropy beyond the bounded 1/2/4/8-tap rotated ellipse/3D budget, 3D shadow compare GLSL source spelling, 3D/multisample arrays and cube-array attachments/storage; Vulkan ASTC `*_SFLOAT_BLOCK`/RGBA16F render-target surfaces, reserved footprint IDs 60..63 and compressed 3D volumes, geometry, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
 | Indirect commands | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect` and the bounded `vkCmdDraw*IndirectCount` forms read the argument block from the UMA image on the host at submit time (the RTL CP has no indirect fetch); the existing direct draw/dispatch path then runs in the model. `maxDrawIndirectCount = 64`; instancing supports `instanceCount` 1..64 and any 32-bit `firstInstance` whose range does not overflow. |
 | Dispatch shape | Bounded 2-D/3-D: grid axes 1..65535 with total workgroups 1..2^32-1 in x-fastest order; blocks axes 1..128 with total ≤128 threads. Legacy 1-D `GRID`/`BLOCK` registers remain totals; the per-axis `GRID_X..BLOCK_Z` window `0x1664..0x1678` carries 2-D/3-D. Zero axes, over-limit axes and total-count overflow are rejected loudly. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes) with each axis ≤128.  Larger blocks are rejected because the RTL would silently drop the extra threads. |

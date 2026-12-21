@@ -752,12 +752,14 @@ bool SimBackendImpl::relocate_constant_addresses(
         const uint32_t layers =
             (arrayed || cube) ? (mip_word >> 16) : 1u;
         const bool astc_fmt = tex::is_astc_format(format);
-        const bool compressed = (format >= 4 && format <= 11) || astc_fmt;
+        const bool astc_hdr_f16 = tex::is_astc_hdr_f16_format(format);
+        const bool astc_any = astc_fmt || astc_hdr_f16;
+        const bool compressed = (format >= 4 && format <= 11) || astc_any;
         uint32_t bw = 4, bh = 4, block_bytes = 0, bpp = 4;
         if (format >= 4 && format <= 11) {
             block_bytes = (format == 6 || format == 7 || format == 8 ||
                            format == 9 || format == 11) ? 16u : 8u;
-        } else if (astc_fmt) {
+        } else if (astc_any) {
             block_bytes = 16;
             tex::astc_block_dims(format, &bw, &bh);
         } else if (format == abi::TEXTURE_FORMAT_R8_UNORM) {

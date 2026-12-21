@@ -1513,9 +1513,10 @@ with flag bit 0): HDR endpoint modes 2, 3, 7, 11, 14 and 15 plus HDR
 void-extent blocks use the specification's exact integer LNS endpoint
 unpacking, 16-bit interpolation, 16-bit LNS-to-FP16 conversion and a documented
 saturating round-to-nearest FP16->UNORM8 conversion; LDR endpoints inside an
-HDR-profile descriptor stay linear. This is explicitly a bounded HDR-to-RGBA8
-decode contract, not an RGBA16F/HDR float surface, and HDR blocks/void-extents
-remain fault code 1 without bit 31. The memory bounds/alignment contract is
+HDR-profile descriptor stay linear. At the G6.6r.2 slice this was explicitly a
+bounded HDR-to-RGBA8 decode contract, not an RGBA16F/HDR float surface (G6.6r.6
+below adds the bounded additive-ID RGBA16F readback/sampling slice); HDR
+blocks/void-extents remain fault code 1 without bit 31. The memory bounds/alignment contract is
 unchanged (16-byte blocks, block-row pitch and mip ladder). ASTC
 `vkCmdCopyBufferToImage`/`vkCmdCopyImageToBuffer`/`vkCmdCopyImage` now accept
 bounded block-aligned partial subregions (x/y block aligned, extent multiple of
@@ -1578,6 +1579,33 @@ endpoint modes require more than 18 endpoint integers, reserved footprint IDs
 code 1 loudly. No descriptor format/flag word, host MMIO window, perf counter
 or default cycle contract changes; existing TMU/cache counters count these
 fetches.
+
+**G6.6r.6 bounded ASTC HDR-profile RGBA16F readback/sampling slice.** The
+48-byte TEX descriptor layout and all memory bounds/alignment are unchanged (no
+new MMIO window or perf counter). Descriptor format words gain additive
+internal IDs 64..77 mapping the 14 standard 2D ASTC footprints (64=4x4,
+65=6x6, 66=8x8, 67=5x4, 68=5x5, 69=6x5, 70=8x5, 71=8x6, 72=10x5, 73=10x6,
+74=10x8, 75=10x10, 76=12x10, 77=12x12; 60..63 remain reserved and 78+
+reject). The shared exact decoder (`AstcDecode.scala`, `astc.py`,
+`astc_decode.h`) implements HDR-profile LNS/HDR endpoint mode 2/3/7/11/14/15
+plus LDR/CEM14-alpha endpoint decode to four IEEE binary16 words:
+`lns_to_half` for LNS channels, exact integer round-to-nearest-even
+`unorm16_to_half(C / 65536)` for LNS-off linear channels, raw half words for
+HDR void-extent and `(c<<8)|c` expansion for LDR void-extent. A shared exact
+integer `half_to_f32_bits` / `astc_half_to_f32` / `AstcDecode.halfToF32`
+converts binary16 to binary32 bit-for-bit (signed zero, subnormals, Inf, NaN
+payloads); the TMU/emulator/RefBackend nearest TEX/TLD output for these formats
+is the resulting F32 bit pattern. The bounded slice accepts only 2D
+single-layer descriptors with nearest filtering, one mip, no sRGB/trilinear/
+compare/anisotropy/array/cube/volume flags and TEX/TLD only; dual-plane blocks,
+bit31 HDR-profile flag on additive IDs, reserved/non-standard formats and
+mip/LOD/aniso/array/cube/volume combinations reject or fault descriptor/block
+code 1 loudly. The RTL widens the internal format register to 8 bits and adds
+`texAstcF16` plus 16-bit per-tap half capture; existing UNORM/sRGB/RGBA8 and
+bit31 HDR-profile-to-UNORM8 paths, default cycle contracts and all TMU/cache
+counters are unchanged. Additive IDs are internal descriptor/test formats, not
+Vulkan `VkFormat` tokens; Vulkan ASTC HDR `*_SFLOAT_BLOCK`, RGBA16F render
+targets and 3D ASTC block footprints remain out of scope.
 
 ### 3.19 A5d bounded asynchronous COPY/FILL/list DMA engine
 

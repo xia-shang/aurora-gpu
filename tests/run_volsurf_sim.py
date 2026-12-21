@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import struct
 import sys
 
@@ -25,7 +26,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 sys.path.insert(0, os.path.join(ROOT, "sw"))
 
 import run_tex_sim as rt  # noqa: E402
-from aurora_asm import assembler  # noqa: E402
+from aurora_asm import assembler, astc  # noqa: E402
 
 TXL3D_SRC = os.path.join(ROOT, "tests/programs/tex_txl3d.s")
 ASTC_HEX = {
@@ -269,6 +270,134 @@ def run_astc_volume(sim, tmp):
     return cycles
 
 
+
+
+def expect_fault(sim, tmp, label, prog, image, bank, code):
+    rt.run_emulator(prog, bytes(image), bank, expect_fault=True, tld_oob=False)
+    dump = os.path.join(tmp, "volsurf_fault.dump")
+    cyc, status, fcode, out = rt.run_rtl(sim, bytes(image), dump, tmp)
+    if not (status & 0x4 != 0 and fcode == code):
+        raise SystemExit(
+            f"FAIL {label}: status=0x{status:x} fault={fcode} want {code}\n"
+            f"{out}")
+    rt.check(label, True, f"cycles={cyc} fault={fcode}")
+    return cyc
+
+
+def run_astc_hdr_f16(sim, tmp):
+    """G6.6r.6 bounded ASTC HDR RGBA16F nearest TEX/TLD differential."""
+    prog = assembler.assemble_file(rt.SRC)
+    bank = bytearray(0x10000)
+    struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+    struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+    struct.pack_into("<I", bank, 0x20, 32 * 1024)
+    hx = {
+        "cem2": "5340c0341ed3cf4d847d601a8fe9e726",
+        "cem3": "536048fd9e179b7d3c31a47ecf8bcd3e",
+        "cem7": "53e03e9af9ad02fb5e381fcdfc56817d",
+        "cem11": "5360ffaee77ecdb6da457fd773bf665b",
+        "cem14": "53c03f9af9ad02fb5e381fcdfc56817d",
+        "cem15": "53e03f9af9ad02fb5e381fcdfc56817d",
+        "alpha": "53e03f9af9ed02fb56281fcdfc56817d",
+        "hdrvoid": "fcffffffffffffff003c003800340000",
+        "ldrvoid": "fcfdffffffffffff34127856bc9af0de",
+        "mixed": "5300cd2950f479900100a86e5433ca19",
+        "fourhdr": "43580084e291f1a05af71f0000000000",
+        "fourshared": "435800404191f1c86efc1f0000000000",
+    }
+    cases = [
+        ("HDR RGBA16F 4x4 CEM2", 64, "cem2", 4, 4),
+        ("HDR RGBA16F 4x4 CEM3", 64, "cem3", 4, 4),
+        ("HDR RGBA16F 4x4 CEM7", 64, "cem7", 4, 4),
+        ("HDR RGBA16F 4x4 CEM11", 64, "cem11", 4, 4),
+        ("HDR RGBA16F 4x4 CEM14 linear alpha", 64, "cem14", 4, 4),
+        ("HDR RGBA16F 4x4 CEM15 alpha", 64, "cem15", 4, 4),
+        ("HDR RGBA16F 4x4 CEM15 offset alpha", 64, "alpha", 4, 4),
+        ("HDR RGBA16F 4x4 HDR void", 64, "hdrvoid", 4, 4),
+        ("HDR RGBA16F 4x4 LDR void", 64, "ldrvoid", 4, 4),
+        ("HDR RGBA16F 4x4 LDR endpoints", 64, "mixed", 4, 4),
+        ("HDR RGBA16F 4x4 four-part HDR", 64, "fourhdr", 4, 4),
+        ("HDR RGBA16F 4x4 four-part shared", 64, "fourshared", 4, 4),
+        ("HDR RGBA16F 6x6 CEM7", 65, "cem7", 6, 6),
+        ("HDR RGBA16F 8x8 CEM14", 66, "cem14", 8, 8),
+        ("HDR RGBA16F 5x4 CEM15", 67, "cem15", 5, 4),
+        ("HDR RGBA16F 10x10 HDR void", 75, "hdrvoid", 10, 10),
+        ("HDR RGBA16F 12x10 LDR mixed", 76, "mixed", 12, 10),
+    ]
+    cycles = 0
+    for label, fmt, key, w, h in cases:
+        cycles += run_astc_case(sim, tmp, label, fmt, w, h, 16,
+                                bytes.fromhex(hx[key]), (0,), flags=0)
+    # Deterministic random valid blocks from the shared 256-block corpus.
+    corpus = open(os.path.join(ROOT, "tests/astc_random_blocks.h"),
+                  encoding="utf-8").read()
+    pat = re.compile(r'\{(\d+),\s*(\d+),\s*"([0-9a-f]+)"\}')
+    taken = 0
+    for fmt_s, _hdr_s, blk_hex in pat.findall(corpus):
+        fmt = int(fmt_s)
+        if not (16 <= fmt <= 43):
+            continue
+        blk = bytes.fromhex(blk_hex)
+        addfmt = 64 + (fmt - 16) // 2
+        try:
+            astc.decode_hdr_f16(addfmt, blk, 0, 0)
+        except astc.AstcError:
+            continue
+        bw, bh = astc.block_dims(addfmt)
+        cycles += run_astc_case(
+            sim, tmp, f"HDR RGBA16F random#{taken} fmt{addfmt}", addfmt,
+            bw, bh, 16, blk, (0,), flags=0)
+        taken += 1
+        if taken >= 3:
+            break
+    # Loud rejection matrix: descriptor/flag combinations and dual-plane block.
+    base_image = bytearray(prog.image())
+    if len(base_image) < 0x3000:
+        base_image.extend(b"\0" * (0x3000 - len(base_image)))
+    base_image[0x2800:0x2810] = bytes.fromhex(hx["cem7"])
+    for label, over in [
+        ("ASTC HDR RGBA16F format 60 faults code 1", dict(fmt=60)),
+        ("ASTC HDR RGBA16F format 63 faults code 1", dict(fmt=63)),
+        ("ASTC HDR RGBA16F format 78 faults code 1", dict(fmt=78)),
+        ("ASTC HDR RGBA16F bit31 profile faults code 1",
+         dict(fmt=64, flags=1 << 31)),
+        ("ASTC HDR RGBA16F sRGB flag faults code 1",
+         dict(fmt=64, flags=1 << 0)),
+        ("ASTC HDR RGBA16F trilinear fault code 1",
+         dict(fmt=64, flags=1 << 1)),
+        ("ASTC HDR RGBA16F compare flag faults code 1",
+         dict(fmt=64, flags=1 << 6)),
+        ("ASTC HDR RGBA16F linear filter faults code 1",
+         dict(fmt=64, filt=1)),
+        ("ASTC HDR RGBA16F multi-mip faults code 1",
+         dict(fmt=64, mip_count=2)),
+        ("ASTC HDR RGBA16F arrayed faults code 1",
+         dict(fmt=64, flags=1 << 7, layer_count=1)),
+        ("ASTC HDR RGBA16F cube faults code 1",
+         dict(fmt=64, flags=1 << 27, layer_count=6)),
+        ("ASTC HDR RGBA16F volume faults code 1",
+         dict(fmt=64, flags=1 << 28, layer_count=1)),
+        ("ASTC HDR RGBA16F anisotropy faults code 1",
+         dict(fmt=64, flags=1 << 4)),
+    ]:
+        image = bytearray(base_image)
+        b = bytearray(bank)
+        desc = dict(filt=0, wu=0, wv=0, width=4, height=4, pitch=16,
+                    fmt=64, mip_count=1, base=0x2800, flags=0)
+        desc.update(over)
+        rt.put_desc(image, b, **desc)
+        cycles += expect_fault(sim, tmp, label, prog, image, b, 1)
+    image = bytearray(base_image)
+    image[0x2800:0x2810] = bytes.fromhex("418491293ca451b865cc01c0cc33cc33")
+    b = bytearray(bank)
+    rt.put_desc(image, b, filt=0, wu=0, wv=0, width=4, height=4, pitch=16,
+                fmt=64, mip_count=1, base=0x2800, flags=0)
+    cycles += expect_fault(sim, tmp,
+                           "ASTC HDR RGBA16F dual-plane block faults code 1",
+                           prog, image, b, 1)
+    return cycles
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", required=True)
@@ -318,6 +447,8 @@ def main() -> int:
                             16, four_class, (0, 1))
     # G6.6r.4: bounded compressed 3D ASTC volumes through raw TXL/TLD.
     cycles += run_astc_volume(args.sim, args.build)
+    # G6.6r.6: bounded ASTC HDR RGBA16F additive-format sampling matrix.
+    cycles += run_astc_hdr_f16(args.sim, args.build)
     print(f"volsurf_sim: PASS cycles={cycles}")
     return 0
 

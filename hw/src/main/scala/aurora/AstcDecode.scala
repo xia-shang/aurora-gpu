@@ -21,6 +21,13 @@ import chisel3.util._
   *   - opt-in bounded HDR profile (`hdr=true`): the specification's LDR + HDR
   *     endpoint modes 2,3,7,11,14,15 and HDR void-extent, exact integer LNS
   *     interpolation to FP16 and exact saturating FP16->UNORM8 output.
+  *   - G6.6r.6 bounded HDR RGBA16F readback decode (`f16=true`): additive
+  *     internal format IDs 64..77 select the 14 standard 2D footprints and
+  *     return four IEEE binary16 words (LNS channels use lnstoHalf, LNS-off
+  *     linear C/65536 uses exact integer unorm16ToHalf, HDR void-extent keeps
+  *     raw half words, LDR void-extent expands (c<<8)|c).  Dual-plane blocks,
+  *     non-standard footprints and volume/3D reject loudly.  halfToF32 is the
+  *     exact shared binary16->binary32 conversion for nearest TEX/TLD output.
   *   - opt-in bounded compressed-volume slice contract (`volume=true`): only
   *     the 14 standard 2D ASTC footprints (format IDs 16..43, UNORM/sRGB) are
   *     accepted; non-standard volumes (44..59), reserved IDs (60..63), HDR
@@ -631,6 +638,61 @@ object AstcDecode {
     Mux(e === 31.U, 0x7BFF.U(16.W), raw)
   }
 
+  /** Exact integer UNORM16 (C/65536) -> IEEE binary16 round-to-nearest-even.
+    * Shared by HDR-profile LDR/CEM14-alpha channels and LDR void-extent in
+    * the RGBA16F float path. */
+  private def unorm16ToHalf(cIn: UInt): UInt = {
+    val c = cIn.pad(16)(15, 0)
+    val c32 = c.pad(32)
+    val k = WireDefault(0.U(5.W))
+    for (i <- 0 until 16) { when(c32(i)) { k := i.U(5.W) } }
+    val zero = c32 === 0.U
+    val sub = k <= 1.U
+    val e0 = (k - 1.U)(3, 0)
+    val highShift = Mux(k > 10.U, k - 10.U, 1.U(5.W))
+    val lowShift = Mux(k <= 10.U, 10.U - k, 0.U(5.W))
+    val oneSh = (1.U(32.W) << k)(31, 0)
+    val r = (c32 - oneSh)(31, 0)
+    val q = (r >> highShift)(31, 0)
+    val remMask = ((1.U(32.W) << highShift)(31, 0) - 1.U(32.W))
+    val rem = r & remMask
+    val halfBit = (1.U(32.W) << (highShift - 1.U))(31, 0)
+    val roundUp = (k > 10.U) &&
+      ((rem > halfBit) || (rem === halfBit && q(0)))
+    val mBase = Mux(k > 10.U, q, (r << lowShift)(31, 0))
+    val mRound = (mBase + roundUp.asUInt)(31, 0)
+    val carry = mRound >= 1024.U
+    val mFinal = Mux(carry, mRound - 1024.U, mRound)(9, 0)
+    val eFinal = (e0.pad(5) + carry.asUInt)(4, 0)
+    val normal = Cat(0.U(1.W), 0.U(1.W), eFinal(3, 0), mFinal)
+    val subMant = (c32 << 8)(9, 0)
+    Mux(zero, 0.U(16.W),
+      Mux(sub, subMant.pad(16), normal))
+  }
+
+  /** Exact IEEE binary16 -> binary32 bit conversion (no float ops).  Handles
+    * signed zero, subnormals, infinities and NaN payloads bit-for-bit across
+    * the RTL, C++ RefBackend and Python emulator. */
+  def halfToF32(hIn: UInt): UInt = {
+    val h = hIn.pad(16)(15, 0)
+    val sign = h(15)
+    val exp = h(14, 10)
+    val mant = h(9, 0)
+    val k = WireDefault(0.U(4.W))
+    for (i <- 0 until 10) { when(mant(i)) { k := i.U(4.W) } }
+    val fExpSub = (k.pad(8) + 103.U(8.W))(7, 0)
+    val fMantSub = ((mant.pad(32) << (23.U(5.W) - k.pad(5)))(31, 0) &
+      0x7FFFFF.U(32.W))(22, 0)
+    val subBits = Cat(sign, fExpSub, fMantSub)
+    val zeroBits = Cat(sign, 0.U(31.W))
+    val subOut = Mux(mant === 0.U, zeroBits, subBits)
+    val normBits = Cat(sign, (exp.pad(8) + 112.U(8.W))(7, 0), mant,
+      0.U(13.W))
+    val infNan = Cat(sign, 255.U(8.W), mant, 0.U(13.W))
+    Mux(exp === 0.U, subOut,
+      Mux(exp === 31.U, infNan, normBits))
+  }
+
   private def halfToUnorm8(hIn: UInt): UInt = {
     val h = hIn.pad(16)(15, 0)
     val sign = h(15)
@@ -980,14 +1042,27 @@ object AstcDecode {
     (e0, e1, lns)
   }
 
-  /** Decode one texel from a 128-bit ASTC block. */
+  /** Decode one texel from a 128-bit ASTC block.  Returns four 16-bit
+    * channels (low 8 bits zero-extended for the RGBA8/HDR-to-UNORM8 paths;
+    * binary16 words when `f16` is set) plus the loud-fault flag. */
   def apply(block: UInt, fmt: UInt, localX: UInt, localY: UInt, hdr: Bool,
-            volume: Bool = false.B):
+            volume: Bool = false.B, f16: Bool = false.B):
       (UInt, UInt, UInt, UInt, Bool) = {
-    val srgb = fmt(0) && !hdr
+    val isHdrF16Id = fmt >= 64.U && fmt <= 77.U
+    val fmapped = Mux(isHdrF16Id, MuxLookup(fmt, 16.U(8.W))(Seq(
+      64.U -> 16.U(8.W), 65.U -> 18.U(8.W), 66.U -> 20.U(8.W),
+      67.U -> 22.U(8.W), 68.U -> 24.U(8.W), 69.U -> 26.U(8.W),
+      70.U -> 28.U(8.W), 71.U -> 30.U(8.W), 72.U -> 32.U(8.W),
+      73.U -> 34.U(8.W), 74.U -> 36.U(8.W), 75.U -> 38.U(8.W),
+      76.U -> 40.U(8.W), 77.U -> 42.U(8.W))), fmt)
+    val hdrEff = hdr || f16
+    val f16FmtOk = (fmt >= 16.U && fmt <= 43.U) ||
+      (fmt >= 64.U && fmt <= 77.U)
+    val f16Bad = f16 && !f16FmtOk
+    val srgb = fmapped(0) && !hdrEff && !f16
     val volumeBad = volume &&
-      (hdr || fmt < 16.U(6.W) || fmt > 43.U(6.W))
-    val bw = MuxLookup(fmt, 4.U(4.W))(Seq(
+      (hdrEff || f16 || fmt < 16.U || fmt > 43.U)
+    val bw = MuxLookup(fmapped, 4.U(4.W))(Seq(
       18.U -> 6.U(4.W), 19.U -> 6.U(4.W), 20.U -> 8.U(4.W),
       21.U -> 8.U(4.W), 22.U -> 5.U(4.W), 23.U -> 5.U(4.W),
       24.U -> 5.U(4.W), 25.U -> 5.U(4.W), 26.U -> 6.U(4.W),
@@ -1003,7 +1078,7 @@ object AstcDecode {
       53.U -> 9.U(4.W), 54.U -> 9.U(4.W), 55.U -> 9.U(4.W),
       56.U -> 11.U(4.W), 57.U -> 11.U(4.W), 58.U -> 11.U(4.W),
       59.U -> 11.U(4.W)))
-    val bh = MuxLookup(fmt, 4.U(4.W))(Seq(
+    val bh = MuxLookup(fmapped, 4.U(4.W))(Seq(
       18.U -> 6.U(4.W), 19.U -> 6.U(4.W), 20.U -> 8.U(4.W),
       21.U -> 8.U(4.W), 22.U -> 4.U(4.W), 23.U -> 4.U(4.W),
       24.U -> 5.U(4.W), 25.U -> 5.U(4.W), 26.U -> 5.U(4.W),
@@ -1026,7 +1101,7 @@ object AstcDecode {
     // ------------------------- void-extent path -------------------------
     val voidReservedBad = block(11, 10) =/= 3.U
     val voidHdr = block(9)
-    val voidHdrBad = voidHdr && !hdr
+    val voidHdrBad = voidHdr && !hdrEff
     val minS = block(24, 12)
     val maxS = block(37, 25)
     val minT = block(50, 38)
@@ -1035,14 +1110,26 @@ object AstcDecode {
       minT === 0x1FFF.U && maxT === 0x1FFF.U
     val extentBad = !allOnes && (minS >= maxS || minT >= maxT)
     val voidBad = voidReservedBad || voidHdrBad || extentBad
+    val hdrVoidRaw = Wire(Vec(4, UInt(16.W)))
     val hdrVoidCols = Wire(Vec(4, UInt(8.W)))
+    val ldrVoidByte = Wire(Vec(4, UInt(8.W)))
     for (i <- 0 until 4) {
-      hdrVoidCols(i) := halfToUnorm8(block(64 + 16 * i + 15, 64 + 16 * i))
+      hdrVoidRaw(i) := block(64 + 16 * i + 15, 64 + 16 * i)
+      hdrVoidCols(i) := halfToUnorm8(hdrVoidRaw(i))
+      ldrVoidByte(i) := block(64 + 16 * i + 15, 64 + 16 * i + 8)
     }
-    val vR = Mux(voidHdr, hdrVoidCols(0), block(79, 72))
-    val vG = Mux(voidHdr, hdrVoidCols(1), block(95, 88))
-    val vB = Mux(voidHdr, hdrVoidCols(2), block(111, 104))
-    val vA = Mux(voidHdr, hdrVoidCols(3), block(127, 120))
+    val vR8 = Mux(voidHdr, hdrVoidCols(0), ldrVoidByte(0))
+    val vG8 = Mux(voidHdr, hdrVoidCols(1), ldrVoidByte(1))
+    val vB8 = Mux(voidHdr, hdrVoidCols(2), ldrVoidByte(2))
+    val vA8 = Mux(voidHdr, hdrVoidCols(3), ldrVoidByte(3))
+    val vR16 = Mux(voidHdr, hdrVoidRaw(0),
+      unorm16ToHalf(Cat(ldrVoidByte(0), ldrVoidByte(0))))
+    val vG16 = Mux(voidHdr, hdrVoidRaw(1),
+      unorm16ToHalf(Cat(ldrVoidByte(1), ldrVoidByte(1))))
+    val vB16 = Mux(voidHdr, hdrVoidRaw(2),
+      unorm16ToHalf(Cat(ldrVoidByte(2), ldrVoidByte(2))))
+    val vA16 = Mux(voidHdr, hdrVoidRaw(3),
+      unorm16ToHalf(Cat(ldrVoidByte(3), ldrVoidByte(3))))
 
     // ------------------------- block mode path --------------------------
     val (wParsed, hParsed, planes, rho, modeBad0) = parseBlockMode(mode)
@@ -1076,7 +1163,8 @@ object AstcDecode {
     val isMulti = partM1 =/= 0.U
     // Dual-plane weights with four partitions are an illegal block; the
     // bounded compressed-volume contract also rejects all dual-plane blocks.
-    val partBad = (isFourParts && dualParsed) || (volume && dualParsed)
+    val partBad = (isFourParts && dualParsed) ||
+      ((volume || f16) && dualParsed)
 
     // Endpoint CEM / config bits (generic 2/3/4-partition class/M layout).
     val cemSingle = block(16, 13)
@@ -1121,7 +1209,7 @@ object AstcDecode {
       Mux(selector === 0.U, sharedCem, cemMulti3), cem0)
     val configBottom = Mux(isMulti, 29.U(6.W), 17.U(6.W))
     val extraCem = Mux(isMulti && selector =/= 0.U, highSize, 0.U(4.W))
-    def cemOk(c: UInt): Bool = hdr || ldrCem(c)
+    def cemOk(c: UInt): Bool = hdrEff || ldrCem(c)
     val cemBad = !cemOk(cem0) || (isMulti && !cemOk(cem1)) ||
       ((isThreeParts || isFourParts) && !cemOk(cem2)) ||
       (isFourParts && !cemOk(cem3))
@@ -1242,10 +1330,11 @@ object AstcDecode {
       val raw = bise(estream, idx, epTrit, epQuint, epNbits)
       unquantColor(raw, epTrit, epQuint, epNbits)
     }
-    val (e0, e1, lns) = decodeEndpointsExt(cemSel, epRaw, srgb, hdr)
+    val (e0, e1, lns) = decodeEndpointsExt(cemSel, epRaw, srgb, hdrEff)
 
     // ------------------------- interpolation -------------------------
-    val out = Wire(Vec(4, UInt(8.W)))
+    val out8 = Wire(Vec(4, UInt(8.W)))
+    val out16 = Wire(Vec(4, UInt(16.W)))
     for (ch <- 0 until 4) {
       val wSel = Mux(dualParsed && ccs === ch.U, w1, w0).pad(8)
       val inv = (64.U(8.W) - wSel)
@@ -1253,18 +1342,28 @@ object AstcDecode {
       val p1 = ((e1(ch).pad(25) * wSel.pad(25)))(24, 0)
       val sum = p0.pad(26) + p1.pad(26) + 32.U(26.W)
       val c16 = (sum >> 6)(15, 0)
-      out(ch) := Mux(lns(ch), halfToUnorm8(lnsToHalf(c16)),
-        c16(15, 8))
+      val h = lnsToHalf(c16)
+      val lin16 = unorm16ToHalf(c16)
+      out8(ch) := Mux(lns(ch), halfToUnorm8(h), c16(15, 8))
+      out16(ch) := Mux(lns(ch), h, lin16)
     }
 
     val nonVoidBad = modeBad0 || rangeBad0 || gridBad || weightsBad ||
       partBad || cemBad || valsBad || remainingBad || epBad || ccsBad ||
-      volumeBad
-    val anyBad = Mux(isVoid, voidBad || volumeBad, nonVoidBad)
-    val r = Mux(isVoid, vR, out(0))
-    val g = Mux(isVoid, vG, out(1))
-    val b = Mux(isVoid, vB, out(2))
-    val a = Mux(isVoid, vA, out(3))
+      volumeBad || f16Bad
+    val anyBad = Mux(isVoid, voidBad || volumeBad || f16Bad, nonVoidBad)
+    val r8 = Mux(isVoid, vR8, out8(0))
+    val g8 = Mux(isVoid, vG8, out8(1))
+    val b8 = Mux(isVoid, vB8, out8(2))
+    val a8 = Mux(isVoid, vA8, out8(3))
+    val r16 = Mux(isVoid, vR16, out16(0))
+    val g16 = Mux(isVoid, vG16, out16(1))
+    val b16 = Mux(isVoid, vB16, out16(2))
+    val a16 = Mux(isVoid, vA16, out16(3))
+    val r = Mux(f16, r16, r8.pad(16))
+    val g = Mux(f16, g16, g8.pad(16))
+    val b = Mux(f16, b16, b8.pad(16))
+    val a = Mux(f16, a16, a8.pad(16))
     (r, g, b, a, anyBad)
   }
 }
