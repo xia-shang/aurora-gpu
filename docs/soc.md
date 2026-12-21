@@ -336,6 +336,38 @@ The G4.6 UMA variant is built as `soc_uma.bin` (`-DSOC_UMA`) from
 tests/soc/run_soc.sh --uma
 ```
 
+The G8.3a bounded SoC V2 matrix adds two firmware fixtures built by the same
+`make -C sw/soc` (no new RTL/MMIO registers):
+
+- `soc_ring_preempt.bin` (`tests/soc/fixtures/soc_ring_preempt.c` plus the
+  two-grid `preempt_grid_soc.s` kernel) pauses context 0 at a workgroup
+  boundary via `CP_CTX_PREEMPT`, runs context 1's independent grid, resumes
+  context 0 through `CP_CTX_RESUME` from the saved cursor, and checks all
+  256+192 output words. Its result is checked by firmware and independently by
+  `tests/soc/soc_tb.cpp` through the debug port. Run with
+  `tests/soc/run_soc.sh --ring-preempt` (or the matrix runner below).
+- `soc_boot_mcu.bin` (`tests/soc/fixtures/soc_boot_mcu.c`) first runs the
+  legacy MMIO vecadd path, then the testbench preloads the real
+  `build/gpu-fw/gpu_fw.bin` into the free shared-SRAM window at `0x0008_0000`.
+  The host firmware streams it into the GPU MCU private SRAM through the BAR0 RAM-load
+  window, boots the MCU, checks `fw_ready`/heartbeat/mailbox `PING` and
+  `HEARTBEAT`, hands CP ownership to the MCU (`MCU_CTL.cp_owner`) to submit a
+  real vecadd ring through the mailbox (`CTX_CONFIG`/`DOORBELL`/`FENCE_WAIT`/
+  `CP_STATUS`/`CP_HEAD`), hands ownership back to the host, and re-runs the
+  legacy MMIO path. Run with `tests/soc/run_soc.sh --boot-mcu` or the matrix.
+
+The bounded deterministic matrix runner drives all eight SoC rows and
+records per-row exact cycles, checked word/pixel/fault counts, firmware/sim
+hashes and raw logs:
+
+```sh
+# Build once under the shared build lock, then run the matrix
+flock /tmp/opencode/aurora-build.lock env JOBS=2 VERILATOR_OPT=-O0 scripts/build_soc.sh
+python3 tests/soc/run_matrix.py --json build/soc/soc_matrix.json
+python3 tests/soc/run_matrix.py --list
+python3 tests/soc/run_matrix.py --only legacy-vecadd,ring-preempt,boot-mcu
+```
+
 The firmware builds a 1 GiB identity leaf plus two remapped 4 KiB vecadd pages
 at PA `0x50000`/`0x51000`/`0x52000`, programs `SATP` (`MODE=8`, root PPN
 `0x50`), sets `MMU_ENABLE`, pulses `MMU_FLUSH`, and launches `vecadd_mmu.s`
@@ -466,6 +498,38 @@ address space.
   The 128×128 variant reaches FS but runs at only a few hundred SoC
   cycles/second in the `-O0` model, so it is not part of the automated pass
   result yet; an optimized Verilator build is the next step for it.
+
+## 8.1 Bounded SoC V2 integration matrix (G8.3a)
+
+`tests/soc/run_matrix.py` is a host-side orchestrator only; every row executes
+the full-system Verilator `AuroraSoC` model (RV32I CPU + GPU RTL/firmware) and
+parses exact testbench evidence. It is **not** a host/model substitute, a
+full fault-injection matrix, a 24 h soak, a board/FPGA run, or a CTS claim.
+The table below records the bounded matrix and is updated with the measured
+cycle evidence in [`06-verification.md` §11](06-verification.md#11-command-processor-integration-verilator)
+after G8.3a verification.
+
+| Row | Coverage | Bounded full-system evidence (final default SoC build) |
+|---|---|---|
+| `legacy-vecadd` | legacy MMIO, CPU boot, compute | PASS, **10,695 cycles**, 64 words (32 A + 32 C) and status/exit `0x600d0000` exact; UART `VECADD OK` |
+| `legacy-ring` | legacy CP ring DISPATCH/TIMESTAMP/FENCE | PASS, **11,998 cycles**, 64 words, `CP_IRQ_STATUS=0x5`, head==tail; UART `VECADD OK (ring)` |
+| `legacy-triangle32` | legacy 32×32 triangle (VS→raster→FS→ROP) | PASS, **109,107 cycles**, 392 fragments / 392 pixels, center `0xffff2020`, 1,024 framebuffer words checked |
+| `uma-dram` | UMA/DRAM shared memory, coherence, alias probe | PASS, **18,750 cycles**, 74 words; CPU init / GPU compute / CPU read-back in place, second in-place launch `4*i+107`, SRAM/DRAM alias probes `5a5a5a5a`/`a5a5a5a5`, DRAM accesses=440 / writes=193 |
+| `mmu-sv39` | Sv39 remap, ASID/context, data+fetch faults, 2-warp | PASS, **212,132 cycles**, 151 words; data fault `0x03000201` at VA `0x40002000` cleared by `MMU_FLUSH`, fetch faults `0x03020301`/`0x03020701`/`0x03020201`/`0x03020801` at VA `0x40003000`, ASID/context/US+SUM stages, 64-word two-warp output, 7 PTE checks |
+| `ring-multi` | multi-context CP, per-context PT, fault/hang/reset isolation, L2 invalidate/repair | PASS, **489,550 cycles**, 200 words; isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44; hang fault 0x48 head=0/opcode=6; CU fault code=6 pc=0x40008 info=0x1; per-context page fault code=3; `coh w=100 hit=2 wb=0 inv=2 wait=432 pub0=3 pub1=3` (coherent host-write/L2 invalidate repair active) |
+| `ring-preempt` | multi-context CP mid-grid preemption + cursor restore | PASS, **35,178 cycles**, 464 words (16 evidence + 448 output); saved_wg=1, drain=233 cycles, pause status `0x1` → resume status `0x2`, ctx1 head/fence `0x20`/`0xb1`, ctx0 head/fence `0x20`/`0xa1`, 256 A + 192 B words exact |
+| `boot-mcu` | GPU MCU firmware download/boot, mailbox, CP ownership handoff/handback, legacy fallback | PASS, **184,956 cycles**, 90 words; 3,676 firmware words streamed to MCU SRAM, heartbeat `0x1000`, PING echo `0x12345678`, 7 mailbox commands, `MCU_STATUS` owner `0x83`→handback `0x03`, MCU-owned ring fence `0x21`/head `0x20`, ring/legacy output word errors 0, final legacy C/A words exact |
+
+
+The rows are deliberately focused: `ring-preempt` covers workgroup-boundary
+CP preemption and saved-cursor restore (not the opt-in A2f mid-workgroup CU
+spill/restore profile, which remains a separate host-window test);
+`boot-mcu` covers GPU MCU firmware download/boot, mailbox and CP-ownership
+handoff/handback in the simulated SoC (not a hardware root of trust, secure
+boot, live-flash update or OS bootloader); `ring-multi` covers coherent
+host-write L2 invalidate/repair plus explicit flush/invalidate diagnostic
+registers; and the UMA/DRAM aperture remains a flat functional/timing model,
+not a DDR controller or board memory system.
 
 ## 9. Real-hardware gaps
 

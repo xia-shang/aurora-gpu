@@ -7,6 +7,8 @@
 #   tests/soc/run_soc.sh --ring      # vecadd submitted through the command ring
 #   tests/soc/run_soc.sh --ring-multi  # two hardware CP contexts, private page
 #                                      # tables for the same VAs, fault isolation
+#   tests/soc/run_soc.sh --ring-preempt # multi-context mid-grid preempt/restore
+#   tests/soc/run_soc.sh --boot-mcu    # GPU MCU firmware boot/mailbox/CP owner
 #   tests/soc/run_soc.sh --ring --triangle32  # DRAW through the command ring
 #   tests/soc/run_soc.sh --mmu       # vecadd through Sv39 page tables + fault test
 #   tests/soc/run_soc.sh --uma       # CPU+GPU vecadd in the DRAM/UMA aperture (G4.6)

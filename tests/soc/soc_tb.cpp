@@ -28,6 +28,7 @@ static constexpr uint32_t GPU_ELEMS = 32u;
 static constexpr uint32_t GPU_C2W = 0x00016000u;
 static constexpr uint32_t GPU_ELEMS2W = 64u;
 static constexpr uint32_t MMU_2W_EVIDENCE = 0x00003060u;
+static constexpr uint32_t MMU_EVIDENCE = 0x00003080u;
 static constexpr uint32_t TRI_COUNT = 0x00012000u;
 static constexpr uint32_t TRI_FB = 0x00200000u;
 // Sv39 tables built by the SOC_MMU firmware (sw/soc/main.c).
@@ -46,6 +47,18 @@ static constexpr uint32_t CP_PT_B = 0x00010080u;
 static constexpr uint32_t CP_PT_C0 = 0x00011000u;
 static constexpr uint32_t CP_PT_A1 = 0x00017000u;
 static constexpr uint32_t CP_PT_C1 = 0x00018000u;
+// G8.3a SoC V2 matrix firmware fixtures (tests/soc/fixtures/).
+static constexpr uint32_t PREEMPT_OUT_A = 0x00018000u;
+static constexpr uint32_t PREEMPT_OUT_B = 0x00018800u;
+static constexpr uint32_t PREEMPT_GRID_A = 8u;
+static constexpr uint32_t PREEMPT_GRID_B = 6u;
+static constexpr uint32_t PREEMPT_BLOCK = 32u;
+static constexpr uint32_t PREEMPT_EVIDENCE = 0x00003500u;
+static constexpr uint32_t BOOT_MCU_EVIDENCE = 0x00003500u;
+static constexpr uint32_t BOOT_MCU_INFO = 0x00003040u;
+static constexpr uint32_t BOOT_MCU_PRELOAD = 0x00080000u;
+static constexpr uint32_t BOOT_MCU_GPU_A = 0x00010000u;
+static constexpr uint32_t BOOT_MCU_GPU_C = 0x00011000u;
 static uint32_t tri_w = 128u;
 static uint32_t tri_h = 128u;
 
@@ -153,8 +166,11 @@ int main(int argc, char **argv) {
   bool triangle32 = false;
   bool ring = false;
   bool ring_multi = false;
+  bool ring_preempt = false;
+  bool boot_mcu = false;
   bool mmu = false;
   bool uma = false;
+  std::string mcu_fw_path = "build/gpu-fw/gpu_fw.bin";
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if ((a == "--firmware" || a == "-f") && i + 1 < argc) {
@@ -173,6 +189,13 @@ int main(int argc, char **argv) {
     } else if (a == "--ring-multi") {
       ring = true;
       ring_multi = true;
+    } else if (a == "--ring-preempt") {
+      ring = true;
+      ring_preempt = true;
+    } else if (a == "--boot-mcu") {
+      boot_mcu = true;
+    } else if (a == "--mcu-fw" && i + 1 < argc) {
+      mcu_fw_path = argv[++i];
     } else if (a == "--mmu") {
       mmu = true;
     } else if (a == "--uma") {
@@ -191,6 +214,10 @@ int main(int argc, char **argv) {
           : "build/soc/soc_triangle.bin";
     } else if (ring_multi) {
       firmware = "build/soc/soc_ring_multi.bin";
+    } else if (ring_preempt) {
+      firmware = "build/soc/soc_ring_preempt.bin";
+    } else if (boot_mcu) {
+      firmware = "build/soc/soc_boot_mcu.bin";
     } else if (ring) {
       firmware = "build/soc/soc_ring.bin";
     } else if (mmu) {
@@ -241,6 +268,36 @@ int main(int argc, char **argv) {
   }
   std::fprintf(stderr, "soc_tb: loaded %zu bytes of firmware at 0x0 (%llu cycles)\n",
                image.size(), (unsigned long long)cycles);
+
+  uint32_t mcu_fw_words = 0;
+  if (boot_mcu) {
+    std::vector<uint8_t> mcu_image;
+    if (!load_file(mcu_fw_path, mcu_image)) {
+      std::fprintf(stderr, "soc_tb: cannot open GPU MCU firmware %s\n",
+                   mcu_fw_path.c_str());
+      return 1;
+    }
+    if (mcu_image.empty() || mcu_image.size() > 16384u) {
+      std::fprintf(stderr, "soc_tb: GPU MCU firmware is %zu bytes, outside 1..16384\n",
+                   mcu_image.size());
+      return 1;
+    }
+    mcu_fw_words = uint32_t((mcu_image.size() + 3u) / 4u);
+    dbg_write(BOOT_MCU_INFO,
+              uint64_t(0x4d435531u) | (uint64_t(BOOT_MCU_PRELOAD) << 32));
+    dbg_write(BOOT_MCU_INFO + 8u,
+              uint64_t(mcu_fw_words) | (uint64_t(mcu_image.size()) << 32));
+    for (size_t off = 0; off < mcu_image.size(); off += 8) {
+      uint64_t word = 0;
+      for (size_t b = 0; b < 8 && off + b < mcu_image.size(); ++b) {
+        word |= uint64_t(mcu_image[off + b]) << (8 * b);
+      }
+      dbg_write(BOOT_MCU_PRELOAD + uint32_t(off), word);
+    }
+    std::fprintf(stderr,
+                 "soc_tb: loaded %zu bytes of GPU MCU firmware at 0x%08x (%llu cycles)\n",
+                 mcu_image.size(), BOOT_MCU_PRELOAD, (unsigned long long)cycles);
+  }
 
   dut->io_run = 1;
   dut->eval();
@@ -420,6 +477,131 @@ int main(int argc, char **argv) {
     return ok ? 0 : 1;
   }
 
+  if (ring_preempt) {
+    uint32_t ev[16] = {0};
+    for (uint32_t i = 0; i < 16; i += 2) {
+      uint64_t pair = dbg_read_value(PREEMPT_EVIDENCE + i * 4);
+      ev[i] = uint32_t(pair & 0xffffffffu);
+      ev[i + 1] = uint32_t(pair >> 32);
+    }
+    unsigned a_errors = 0;
+    for (uint32_t wg = 0; wg < PREEMPT_GRID_A; ++wg) {
+      for (uint32_t lane = 0; lane < PREEMPT_BLOCK; ++lane) {
+        uint32_t idx = wg * PREEMPT_BLOCK + lane;
+        uint32_t got = dbg_read_u32(PREEMPT_OUT_A + idx * 4u);
+        uint32_t expected = wg * 37u + idx;
+        if (got != expected) {
+          if (a_errors < 8) {
+            std::fprintf(stderr, "soc_tb: preempt A[%u] = 0x%08x, expected 0x%08x\n",
+                         idx, got, expected);
+          }
+          ++a_errors;
+        }
+      }
+    }
+    unsigned b_errors = 0;
+    for (uint32_t wg = 0; wg < PREEMPT_GRID_B; ++wg) {
+      for (uint32_t lane = 0; lane < PREEMPT_BLOCK; ++lane) {
+        uint32_t idx = wg * PREEMPT_BLOCK + lane;
+        uint32_t got = dbg_read_u32(PREEMPT_OUT_B + idx * 4u);
+        uint32_t expected = wg * 53u + idx + 7u;
+        if (got != expected) {
+          if (b_errors < 8) {
+            std::fprintf(stderr, "soc_tb: preempt B[%u] = 0x%08x, expected 0x%08x\n",
+                         idx, got, expected);
+          }
+          ++b_errors;
+        }
+      }
+    }
+    bool ok = got_exit && exit_code == 0x600D0000u &&
+              ((status >> 16) == 0x600Du) &&
+              uart.find("CP RING PREEMPT OK") != std::string::npos &&
+              ev[0] == 0x47377001u && ev[1] >= 1u && ev[1] < PREEMPT_GRID_A &&
+              (ev[2] & 0x1u) != 0u && (ev[2] & 0xcu) == 0u &&
+              ev[3] > 0u && ev[3] <= 1000u &&
+              ev[4] == 0u && ev[5] == ev[1] &&
+              ev[6] == 0x20u && ev[7] == 0xB1u &&
+              ev[8] == 0x20u && ev[9] == 0xA1u &&
+              (ev[10] & 0x1u) == 0u && (ev[10] & 0x2u) != 0u &&
+              ev[11] == 0u && ev[12] == 0u &&
+              ev[13] == 0u && ev[14] == 0u && ev[15] == 0xc0deu &&
+              a_errors == 0 && b_errors == 0;
+    std::printf("soc_tb: %s (mode=ring-preempt exit=0x%08x status=0x%08x "
+                "saved_wg=%u drain=%u pause_status=0x%x final_status=0x%x "
+                "ctx1_h=0x%x ctx1_f=0x%x ctx0_h=0x%x ctx0_f=0x%x "
+                "a_words=%u b_words=%u total_words=%u a_errors=%u b_errors=%u "
+                "cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status, ev[1], ev[3], ev[2],
+                ev[10], ev[6], ev[7], ev[8], ev[9],
+                PREEMPT_GRID_A * PREEMPT_BLOCK,
+                PREEMPT_GRID_B * PREEMPT_BLOCK,
+                (PREEMPT_GRID_A + PREEMPT_GRID_B) * PREEMPT_BLOCK,
+                a_errors, b_errors, (unsigned long long)cycles);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
+
+  if (boot_mcu) {
+    uint32_t ev[26] = {0};
+    for (uint32_t i = 0; i < 26; i += 2) {
+      uint64_t pair = dbg_read_value(BOOT_MCU_EVIDENCE + i * 4);
+      ev[i] = uint32_t(pair & 0xffffffffu);
+      ev[i + 1] = uint32_t(pair >> 32);
+    }
+    unsigned c_errors = 0;
+    for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
+      uint32_t got = dbg_read_u32(BOOT_MCU_GPU_C + i * 4);
+      uint32_t expected = (i << 2) + 51u;
+      if (got != expected) {
+        if (c_errors < 8) {
+          std::fprintf(stderr, "soc_tb: boot-mcu C[%u] = 0x%08x, expected 0x%08x\n",
+                       i, got, expected);
+        }
+        ++c_errors;
+      }
+    }
+    unsigned a_errors = 0;
+    for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
+      uint32_t got = dbg_read_u32(BOOT_MCU_GPU_A + i * 4);
+      uint32_t expected = (i << 1) + i + 40u;
+      if (got != expected) ++a_errors;
+    }
+    bool ok = got_exit && exit_code == 0x4D430000u &&
+              ((status >> 16) == 0x4D43u) &&
+              uart.find("BOOT-MCU: legacy pre OK") != std::string::npos &&
+              uart.find("MCU BOOT OK") != std::string::npos &&
+              uart.find("MCU OWNER OK") != std::string::npos &&
+              uart.find("MCU HANDBACK OK") != std::string::npos &&
+              uart.find("BOOT MCU OK") != std::string::npos &&
+              ev[0] == 0x4d435531u && ev[1] == mcu_fw_words &&
+              (ev[2] & 0x83u) == 0x03u && ev[3] != 0u &&
+              ev[4] == 0x12345678u && ev[5] == 0u &&
+              ev[6] != 0u && ev[7] == 0u &&
+              (ev[8] & 0x87u) == 0x83u &&
+              ev[9] == 0u && ev[10] == 0u &&
+              ev[11] == 0x20u && ev[12] == 0u &&
+              ev[13] == 0x21u && ev[14] == 0u &&
+              (ev[15] & 0x1ffu) == 0x4u && (ev[15] >> 16) == 0x20u &&
+              ev[16] == 0x20u && (ev[17] & 0x83u) == 0x03u &&
+              ev[18] == 0u && ev[19] == 0u && ev[20] == 0u &&
+              ev[21] == 14u && ev[22] == 138u && ev[23] == 0xc0deu &&
+              ev[24] == 7u && ev[25] == 51u &&
+              c_errors == 0 && a_errors == 0;
+    std::printf("soc_tb: %s (mode=boot-mcu exit=0x%08x status=0x%08x "
+                "fw_words=%u heartbeat=0x%x ping=0x%x owned=0x%x "
+                "handback=0x%x fence=0x%x cp_head=0x%x cmds=%u "
+                "ring_words=%u legacy_c_words=%u a_words=%u "
+                "c_errors=%u a_errors=%u cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status, ev[1], ev[3], ev[4],
+                ev[8], ev[17], ev[13], ev[16], ev[24], GPU_ELEMS, GPU_ELEMS,
+                GPU_ELEMS, c_errors, a_errors, (unsigned long long)cycles);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
+
   if (uma) {
     // The firmware publishes what the CPU observed after each launch; the
     // testbench independently reads the final C[] and A[] straight out of the
@@ -543,6 +725,7 @@ int main(int argc, char **argv) {
   bool ptes_ok = true;
   unsigned mmu2w_errors = 0;
   bool mmu2w_ev_ok = true;
+  bool mmu_ev_ok = true;
   if (mmu) {
     const uint32_t expected_root0 = 0x000000CFu;                   // 1 GiB identity leaf
     const uint32_t expected_root1 = ((MMU_L1 >> 12) << 10) | 1u;   // -> level-1 table
@@ -595,17 +778,37 @@ int main(int argc, char **argv) {
                  "soc_tb: two-warp mmu C2W errors=%u evidence=0x%08x elems=%u "
                  "fence=0x%x status=0x%08x\n",
                  mmu2w_errors, ev0, ev1, ev2, ev3);
+    uint32_t mev[16] = {0};
+    for (uint32_t i = 0; i < 16; i += 2) {
+      uint64_t pair = dbg_read_value(MMU_EVIDENCE + i * 4);
+      mev[i] = uint32_t(pair & 0xffffffffu);
+      mev[i + 1] = uint32_t(pair >> 32);
+    }
+    mmu_ev_ok = mev[0] == 0x47346d01u &&
+                mev[1] == 0x03000201u && mev[2] == 0x40002000u &&
+                mev[3] == 0u && mev[4] == 0u &&
+                mev[5] == 0x03020301u && mev[6] == 0x03020701u &&
+                mev[7] == 0x03020201u && mev[8] == 0x03020801u &&
+                mev[9] == 0x40003000u && mev[10] == 0x40003000u &&
+                mev[11] == 0x40003000u && mev[12] == 0x40003000u &&
+                mev[13] == 4u && mev[14] == GPU_ELEMS2W &&
+                mev[15] == 0xc0deu;
+    std::fprintf(stderr,
+                 "soc_tb: mmu fault evidence data=0x%08x va=0x%08x flush=%u "
+                 "ifetch=0x%08x/0x%08x/0x%08x/0x%08x ok=%d\n",
+                 mev[1], mev[2], mev[4], mev[5], mev[6], mev[7], mev[8],
+                 int(mmu_ev_ok));
   }
 
   bool ok = got_exit && (exit_code == 0x600D0000u) &&
             ((status >> 16) == 0x600Du) && errors == 0 && ab_errors == 0 &&
-            ptes_ok && mmu2w_errors == 0 && mmu2w_ev_ok;
+            ptes_ok && mmu2w_errors == 0 && mmu2w_ev_ok && mmu_ev_ok;
   std::printf("soc_tb: %s (mode=%s exit=0x%08x status=0x%08x errors=%u "
               "ab_errors=%u ptes_ok=%d mmu2w_errors=%u mmu2w_ev=%d "
-              "cycles=%llu)\n",
+              "mmu_ev=%d cycles=%llu)\n",
               ok ? "PASS" : "FAIL", mmu ? "mmu" : "vecadd", exit_code, status,
               errors, ab_errors, int(ptes_ok), mmu2w_errors, int(mmu2w_ev_ok),
-              (unsigned long long)cycles);
+              int(mmu_ev_ok), (unsigned long long)cycles);
   std::printf("soc_tb: uart=%s\n", uart.c_str());
   delete dut;
   return ok ? 0 : 1;

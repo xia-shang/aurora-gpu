@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Unit/negative checks for the bounded SoC V2 matrix runner and fixtures.
+
+No simulator is required: these tests pin the matrix row/coverage contract,
+check that the firmware fixture addresses agree with tests/soc/soc_tb.cpp,
+and exercise the evidence parser's pass/fail boundaries.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests" / "soc"))
+
+import run_matrix as matrix  # noqa: E402
+
+
+def c_defines(path: Path) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"#define\s+([A-Za-z_]\w*)\s+(0x[0-9a-fA-F]+|\d+)u?\s*$",
+                     line)
+        if m:
+            out[m.group(1)] = int(m.group(2), 0)
+    return out
+
+
+def cpp_consts(path: Path) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(
+            r"static constexpr uint32_t\s+([A-Za-z_]\w*)\s*=\s*"
+            r"(0x[0-9a-fA-F]+|\d+)u?;", line)
+        if m:
+            out[m.group(1)] = int(m.group(2), 0)
+    return out
+
+
+class SocMatrixDefinitionTest(unittest.TestCase):
+    def test_rows_cover_required_v2_dimensions(self) -> None:
+        names = [row.name for row in matrix.ROWS]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(names), {
+            "legacy-vecadd", "legacy-ring", "legacy-triangle32",
+            "uma-dram", "mmu-sv39", "ring-multi", "ring-preempt",
+            "boot-mcu",
+        })
+        covered = {tag for row in matrix.ROWS for tag in row.coverage}
+        self.assertEqual(matrix.REQUIRED_COVERAGE - covered, set())
+        for row in matrix.ROWS:
+            self.assertGreater(row.words, 0)
+            self.assertGreater(row.max_cycles, 0)
+            self.assertTrue(row.firmware.endswith(".bin"))
+            self.assertIn(row.name, matrix.VERIFIERS)
+
+    def test_fixture_build_and_runner_references_exist(self) -> None:
+        makefile = (ROOT / "sw/soc/Makefile").read_text(encoding="utf-8")
+        for needle in ("preempt_grid_soc.s", "soc_ring_preempt.c",
+                       "soc_boot_mcu.c", "soc_ring_preempt.bin",
+                       "soc_boot_mcu.bin", "preempt_grid_kernel.h"):
+            self.assertIn(needle, makefile)
+        fixture_dir = ROOT / "tests/soc/fixtures"
+        for name in ("soc_fw_common.h", "preempt_grid_soc.s",
+                     "soc_ring_preempt.c", "soc_boot_mcu.c"):
+            self.assertTrue((fixture_dir / name).is_file(), name)
+        for row in matrix.ROWS:
+            self.assertRegex(row.firmware, r"^soc_[a-z0-9_]+\.bin$")
+
+    def test_fixture_define_and_testbench_constants_agree(self) -> None:
+        tb = cpp_consts(ROOT / "tests/soc/soc_tb.cpp")
+        main_c = c_defines(ROOT / "sw/soc/main.c")
+        preempt_c = c_defines(ROOT / "tests/soc/fixtures/soc_ring_preempt.c")
+        boot_c = c_defines(ROOT / "tests/soc/fixtures/soc_boot_mcu.c")
+        self.assertEqual(main_c["MMU_EVIDENCE_ADDR"], tb["MMU_EVIDENCE"])
+        self.assertEqual(preempt_c["PREEMPT_EVIDENCE_ADDR"],
+                         tb["PREEMPT_EVIDENCE"])
+        self.assertEqual(preempt_c["OUT_A"], tb["PREEMPT_OUT_A"])
+        self.assertEqual(preempt_c["OUT_B"], tb["PREEMPT_OUT_B"])
+        self.assertEqual(preempt_c["GRID_A"], tb["PREEMPT_GRID_A"])
+        self.assertEqual(preempt_c["GRID_B"], tb["PREEMPT_GRID_B"])
+        self.assertEqual(boot_c["BOOT_MCU_EVIDENCE_ADDR"],
+                         tb["BOOT_MCU_EVIDENCE"])
+        self.assertEqual(boot_c["MCU_FW_INFO_ADDR"], tb["BOOT_MCU_INFO"])
+        self.assertEqual(boot_c["MCU_FW_PRELOAD_BASE"], tb["BOOT_MCU_PRELOAD"])
+        self.assertEqual(boot_c["GPU_A"], tb["BOOT_MCU_GPU_A"])
+        self.assertEqual(boot_c["GPU_C"], tb["BOOT_MCU_GPU_C"])
+        self.assertEqual(boot_c["GPU_ELEMS"], tb["GPU_ELEMS"])
+
+    def test_ring_preempt_kernel_uses_disjoint_output_regions(self) -> None:
+        src = (ROOT / "tests/soc/fixtures/preempt_grid_soc.s").read_text(
+            encoding="utf-8")
+        self.assertIn("MOV R6, 0x18000", src)
+        self.assertIn("MOV R6, 0x18800", src)
+        self.assertIn("IMAD R5, R2, 37, R1", src)
+        self.assertIn("IMAD R5, R2, 53, R1", src)
+
+    def test_cli_list_is_deterministic_and_lists_all_rows(self) -> None:
+        cmd = [sys.executable, str(ROOT / "tests/soc/run_matrix.py"), "--list"]
+        a = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        b = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        for row in matrix.ROWS:
+            self.assertIn(row.name, a.stdout)
+
+
+    def test_docs_matrix_table_lists_all_rows_and_scope(self) -> None:
+        text = (ROOT / "docs/soc.md").read_text(encoding="utf-8")
+        plain = text.replace("**", "").replace("\n", " ")
+        for row in matrix.ROWS:
+            self.assertIn(f"`{row.name}`", text)
+        self.assertNotIn("SOC_MATRIX_TABLE", text)
+        self.assertIn("host-side orchestrator only", plain)
+        self.assertIn("not a host/model substitute", plain)
+        self.assertIn("full fault-injection matrix, a 24 h soak", plain)
+        self.assertIn("a board/FPGA run, or a CTS claim", plain)
+
+
+class SocMatrixParserTest(unittest.TestCase):
+    def test_legacy_vecadd_accepts_exact_and_rejects_errors(self) -> None:
+        row = matrix.ROW_BY_NAME["legacy-vecadd"]
+        good = (
+            "VECADD OK\nGPU done, fence_ack=0x00000001\n"
+            "soc_tb: PASS (mode=vecadd exit=0x600d0000 status=0x600d0000 "
+            "errors=0 ab_errors=0 ptes_ok=1 mmu2w_errors=0 mmu2w_ev=1 "
+            "mmu_ev=1 cycles=10697)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["cycles"], 10697)
+        self.assertEqual(ev["words_checked"], 64)
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(row, good.replace("errors=0", "errors=1"))
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(row, good.replace("cycles=10697", "cycles=0"))
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(row, good.replace("VECADD OK\n", ""))
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(row, good.replace("soc_tb: PASS", "soc_tb: FAIL"))
+
+    def test_ring_preempt_accepts_bounded_restore_and_rejects_bad_state(self) -> None:
+        row = matrix.ROW_BY_NAME["ring-preempt"]
+        good = (
+            "ring-preempt: ctx0 paused saved_wg=0x00000003 drain=0x00000040\n"
+            "CP RING PREEMPT OK\n"
+            "soc_tb: PASS (mode=ring-preempt exit=0x600d0000 status=0x600d0000 "
+            "saved_wg=3 drain=64 pause_status=0x1 final_status=0x2 "
+            "ctx1_h=0x20 ctx1_f=0xb1 ctx0_h=0x20 ctx0_f=0xa1 "
+            "a_words=256 b_words=192 total_words=448 a_errors=0 b_errors=0 "
+            "cycles=123456)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["saved_wg"], 3)
+        self.assertEqual(ev["drain"], 64)
+        self.assertEqual(ev["words_checked"], 464)
+        for old, new in (
+            ("saved_wg=3", "saved_wg=0"),
+            ("drain=64", "drain=1001"),
+            ("a_errors=0", "a_errors=1"),
+            ("final_status=0x2", "final_status=0x1"),
+            ("ctx0_f=0xa1", "ctx0_f=0xa0"),
+        ):
+            bad = good.replace(old, new)
+            with self.assertRaises(matrix.MatrixError, msg=f"{old}->{new}"):
+                matrix.verify_row(row, bad)
+
+    def test_mmu_fault_evidence_line_is_exact(self) -> None:
+        row = matrix.ROW_BY_NAME["mmu-sv39"]
+        good = (
+            "VECADD OK (mmu)\nMMU FAULT OK\nMMU CTX OK\nIFETCH OK\n"
+            "IFETCH FAULT OK\nMMU 2WARP OK\n"
+            "soc_tb: mmu fault evidence data=0x03000201 va=0x40002000 "
+            "flush=0 ifetch=0x03020301/0x03020701/0x03020201/0x03020801 ok=1\n"
+            "soc_tb: PASS (mode=mmu exit=0x600d0000 status=0x600d0000 "
+            "errors=0 ab_errors=0 ptes_ok=1 mmu2w_errors=0 mmu2w_ev=1 "
+            "mmu_ev=1 cycles=211097)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["words_checked"], 151)
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(row, good.replace("0x03020301", "0x03020300"))
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(row, good.replace("mmu_ev=1", "mmu_ev=0"))
+
+
+    def test_ring_multi_parses_isolation_coherence_and_fault_evidence(self) -> None:
+        row = matrix.ROW_BY_NAME["ring-multi"]
+        good = (
+            "CP RING MULTI OK\n"
+            "ring-multi: context fault isolated, context 0 drained\n"
+            "ring-multi: ctx0 drained while ctx1 hung\n"
+            "ring-multi: hang cleared, ctx1 recovered\n"
+            "ring-multi: second hang reset, both contexts healthy\n"
+            "ring-multi: fault evidence cleared, ctx1 untouched\n"
+            "ring-multi: ctx1 page fault isolated, ctx0 completed\n"
+            "soc_tb: PASS (mode=ring-multi exit=0x600d0000 status=0x600d0000 "
+            "iso ctx0 h=0x60 f=0x33 fault=0x0 ctx1 h=0x40 f=0x22 fault=0x40 "
+            "| final ctx0 h=0x80 f=0x55 fault=0x0 ctx1 h=0x20 f=0x44 fault=0x0 "
+            "| coh w=100 hit=2 wb=0 inv=2 wait=432 pub0=3 pub1=3 "
+            "| hang f=0x48 head=0x0 op=0x6 st=0x10 rec h=0xa0 f=0x77 "
+            "| reset f=0x48 head=0x10 op=0x6 h=0x0 cycles=123456 "
+            "| ev code=0x6 pc=0x40008 info=0x1 op=0x1 cu=0x60001 "
+            "cupc=0x40008 ctx1 h=0x20 f=0xaa)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["cycles"], 123456)
+        self.assertEqual(ev["words_checked"], 200)
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(row, good.replace("pub1=3", "pub1=2"))
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(row, good.replace("info=0x1", "info=0x0"))
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(row, good.replace("coh w=100", "coh w=0"))
+
+    def test_uma_and_triangle_rows_check_exact_tokens(self) -> None:
+        uma = matrix.ROW_BY_NAME["uma-dram"]
+        uma_out = (
+            "UMA OK\n"
+            "soc_tb: PASS (mode=uma exit=0x554d0000 status=0x554d0000 "
+            "C_errors=0 A_errors=0 ev=554d4101/32/7/131 "
+            "alias=5a5a5a5a/a5a5a5a5 ev2=554d4102/100/107/231 "
+            "dram_acc=440 dram_wr=193 cycles=18795)\n"
+        )
+        self.assertEqual(matrix.verify_row(uma, uma_out)["dram_acc"], 440)
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(uma, uma_out.replace("ev2=554d4102", "ev2=554d4101"))
+        tri = matrix.ROW_BY_NAME["legacy-triangle32"]
+        tri_out = (
+            "TRIANGLE OK\n"
+            "soc_tb: PASS (triangle32x32 exit=0x7a110000 status=0x7a110000 "
+            "fragments=392 pixels=392 center=0xffff2020 cycles=109529)\n"
+        )
+        self.assertEqual(matrix.verify_row(tri, tri_out)["words_checked"], 1024)
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(tri, tri_out.replace("fragments=392", "fragments=391"))
+
+    def test_boot_mcu_requires_ownership_and_legacy_fallback(self) -> None:
+        row = matrix.ROW_BY_NAME["boot-mcu"]
+        good = (
+            "BOOT-MCU: legacy pre OK\nMCU BOOT OK\nMCU OWNER OK\n"
+            "MCU HANDBACK OK\nBOOT MCU OK\n"
+            "soc_tb: PASS (mode=boot-mcu exit=0x4d430000 status=0x4d430000 "
+            "fw_words=3676 heartbeat=0x1000 ping=0x12345678 owned=0x83 "
+            "handback=0x3 fence=0x21 cp_head=0x20 cmds=7 ring_words=32 "
+            "legacy_c_words=32 a_words=32 c_errors=0 a_errors=0 "
+            "cycles=345678)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["fw_words"], 3676)
+        self.assertEqual(ev["owned"], 0x83)
+        self.assertEqual(ev["words_checked"], 90)
+        for old, new in (
+            ("owned=0x83", "owned=0x03"),
+            ("handback=0x3", "handback=0x83"),
+            ("fence=0x21", "fence=0x22"),
+            ("c_errors=0", "c_errors=1"),
+            ("BOOT MCU OK\n", ""),
+        ):
+            with self.assertRaises(matrix.MatrixError, msg=f"{old}->{new}"):
+                matrix.verify_row(row, good.replace(old, new))
+
+
+if __name__ == "__main__":
+    unittest.main()
