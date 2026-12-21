@@ -95,6 +95,15 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_WIDE4_REJECTED_FRAGS", "ROP_WIDE4_FALLBACK_FRAGS",
             "ROP_WIDE4_HAZARD_GROUPS", "ROP_WIDE4_COLLISIONS",
             "ROP_WIDE4_HIZ_SKIPS", "ROP_WIDE4_END",
+            "ROP_ATOM_BASE", "ROP_ATOM_CFG", "ROP_ATOM_CTL", "ROP_ATOM_OP",
+            "ROP_ATOM_JOBS", "ROP_ATOM_FAST_JOBS", "ROP_ATOM_GROUPS",
+            "ROP_ATOM_FAST_FRAGS", "ROP_ATOM_SERIAL_FRAGS",
+            "ROP_ATOM_FALLBACK_JOBS", "ROP_ATOM_FALLBACK_FRAGS",
+            "ROP_ATOM_LINE_LOADS", "ROP_ATOM_LINE_HITS",
+            "ROP_ATOM_LINE_WRITES", "ROP_ATOM_HAZARD_GROUPS",
+            "ROP_ATOM_COLLISIONS", "ROP_ATOM_UPDATES",
+            "ROP_ATOM_MASK_SKIPS", "ROP_ATOM_CAS_OK", "ROP_ATOM_CAS_FAIL",
+            "ROP_ATOM_REJECTS", "ROP_ATOM_END",
             "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
             "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
             "L1_V2_END", "L1I_V2_BASE", "L1I_REQS", "L1I_LINE_BYTES",
@@ -1101,7 +1110,8 @@ class TestHostMmioWindows(unittest.TestCase):
         for lo, hi, owner in (
             (0x2480, 0x24E0, "SCALAR"),
             (0x24E0, 0x2540, "A2H"),
-            (0x2540, 0x26C0, "free"),  # untouched gap
+            (0x2540, 0x2590, "ROP_ATOM"),
+            (0x2590, 0x26C0, "free"),  # untouched gap
             (0x2720, 0x2800, "free"),
         ):
             self.assertFalse(win & set(range(lo, hi)),
@@ -1809,6 +1819,28 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_WIDE4_COLLISIONS": "ROP_WIDE4_COLLISIONS",
             "REG_ROP_WIDE4_HIZ_SKIPS": "ROP_WIDE4_HIZ_SKIPS",
             "REG_ROP_WIDE4_END": "ROP_WIDE4_END",
+            "REG_ROP_ATOM_BASE": "ROP_ATOM_BASE",
+            "REG_ROP_ATOM_CFG": "ROP_ATOM_CFG",
+            "REG_ROP_ATOM_CTL": "ROP_ATOM_CTL",
+            "REG_ROP_ATOM_OP": "ROP_ATOM_OP",
+            "REG_ROP_ATOM_JOBS": "ROP_ATOM_JOBS",
+            "REG_ROP_ATOM_FAST_JOBS": "ROP_ATOM_FAST_JOBS",
+            "REG_ROP_ATOM_GROUPS": "ROP_ATOM_GROUPS",
+            "REG_ROP_ATOM_FAST_FRAGS": "ROP_ATOM_FAST_FRAGS",
+            "REG_ROP_ATOM_SERIAL_FRAGS": "ROP_ATOM_SERIAL_FRAGS",
+            "REG_ROP_ATOM_FALLBACK_JOBS": "ROP_ATOM_FALLBACK_JOBS",
+            "REG_ROP_ATOM_FALLBACK_FRAGS": "ROP_ATOM_FALLBACK_FRAGS",
+            "REG_ROP_ATOM_LINE_LOADS": "ROP_ATOM_LINE_LOADS",
+            "REG_ROP_ATOM_LINE_HITS": "ROP_ATOM_LINE_HITS",
+            "REG_ROP_ATOM_LINE_WRITES": "ROP_ATOM_LINE_WRITES",
+            "REG_ROP_ATOM_HAZARD_GROUPS": "ROP_ATOM_HAZARD_GROUPS",
+            "REG_ROP_ATOM_COLLISIONS": "ROP_ATOM_COLLISIONS",
+            "REG_ROP_ATOM_UPDATES": "ROP_ATOM_UPDATES",
+            "REG_ROP_ATOM_MASK_SKIPS": "ROP_ATOM_MASK_SKIPS",
+            "REG_ROP_ATOM_CAS_OK": "ROP_ATOM_CAS_OK",
+            "REG_ROP_ATOM_CAS_FAIL": "ROP_ATOM_CAS_FAIL",
+            "REG_ROP_ATOM_REJECTS": "ROP_ATOM_REJECTS",
+            "REG_ROP_ATOM_END": "ROP_ATOM_END",
             "REG_DMA_BASE": "DMA_BASE",
             "REG_DMA_CAP": "DMA_CAP",
             "REG_DMA_CTL": "DMA_CTL",
@@ -2271,6 +2303,52 @@ class TestHostMmioWindows(unittest.TestCase):
                                                "ROP_WIDE3_END")))
         self.assertFalse(win & set(range(0x2780, 0x27e0)))
 
+    def test_rop_atom_window_disjoint(self):
+        # G6.5j.4b opt-in bounded per-fragment atomic colour RMW window in the
+        # assigned disjoint reservation 0x2540..0x259f (20 32-bit registers,
+        # 0x2540..0x258c, END 0x2590; leaves 0x2590..0x25a0 free).
+        win = set(self.window("ROP_ATOM_BASE", "ROP_ATOM_END"))
+        self.assertEqual(len(win), 0x50)
+        self.assertEqual(self.regs["ROP_ATOM_BASE"], 0x2540)
+        self.assertEqual(self.regs["ROP_ATOM_CFG"], 0x2540)
+        self.assertEqual(self.regs["ROP_ATOM_CTL"], 0x2544)
+        self.assertEqual(self.regs["ROP_ATOM_OP"], 0x2548)
+        self.assertEqual(self.regs["ROP_ATOM_JOBS"], 0x254c)
+        self.assertEqual(self.regs["ROP_ATOM_FAST_JOBS"], 0x2550)
+        self.assertEqual(self.regs["ROP_ATOM_GROUPS"], 0x2554)
+        self.assertEqual(self.regs["ROP_ATOM_FAST_FRAGS"], 0x2558)
+        self.assertEqual(self.regs["ROP_ATOM_SERIAL_FRAGS"], 0x255c)
+        self.assertEqual(self.regs["ROP_ATOM_FALLBACK_JOBS"], 0x2560)
+        self.assertEqual(self.regs["ROP_ATOM_FALLBACK_FRAGS"], 0x2564)
+        self.assertEqual(self.regs["ROP_ATOM_LINE_LOADS"], 0x2568)
+        self.assertEqual(self.regs["ROP_ATOM_LINE_HITS"], 0x256c)
+        self.assertEqual(self.regs["ROP_ATOM_LINE_WRITES"], 0x2570)
+        self.assertEqual(self.regs["ROP_ATOM_HAZARD_GROUPS"], 0x2574)
+        self.assertEqual(self.regs["ROP_ATOM_COLLISIONS"], 0x2578)
+        self.assertEqual(self.regs["ROP_ATOM_UPDATES"], 0x257c)
+        self.assertEqual(self.regs["ROP_ATOM_MASK_SKIPS"], 0x2580)
+        self.assertEqual(self.regs["ROP_ATOM_CAS_OK"], 0x2584)
+        self.assertEqual(self.regs["ROP_ATOM_CAS_FAIL"], 0x2588)
+        self.assertEqual(self.regs["ROP_ATOM_REJECTS"], 0x258c)
+        self.assertEqual(self.regs["ROP_ATOM_END"], 0x2590)
+        self.assertTrue(all(0x2540 <= a < 0x2590 for a in win))
+        for name, addr in self.regs.items():
+            if name.startswith("ROP_ATOM_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win,
+                             f"{name} overlaps ROP_ATOM window")
+        self.assertFalse(win & set(self.window("A2H_BASE", "A2H_END")))
+        self.assertFalse(win & set(self.window("A2H_MV_BASE", "A2H_MV_END")))
+        self.assertFalse(win & set(self.window("ROP_WIDE_BASE",
+                                               "ROP_WIDE_END")))
+        self.assertFalse(win & set(self.window("ROP_WIDE2_BASE",
+                                               "ROP_WIDE2_END")))
+        self.assertFalse(win & set(self.window("ROP_WIDE3_BASE",
+                                               "ROP_WIDE3_END")))
+        self.assertFalse(win & set(self.window("ROP_WIDE4_BASE",
+                                               "ROP_WIDE4_END")))
+        self.assertFalse(win & set(range(0x25A0, 0x2600)))
+
     def test_l2x_window_disjoint(self):
         # G4.2g.2 opt-in 128 B L2 / compressed backing / per-request sideband
         # window at the assigned disjoint reservation 0x2420..0x247f.
@@ -2324,7 +2402,8 @@ class TestHostMmioWindows(unittest.TestCase):
             self.assertNotIn(value, win,
                              f"{name} overlaps the G74 service window")
         for lo, hi, owner in (
-            (0x2540, 0x2600, "post-A2H free tail"),
+            (0x2540, 0x2590, "ROP_ATOM"),
+            (0x2590, 0x2600, "post-A2H free tail"),
             (0x2600, 0x2780, "pre-G74 free tail"),
             (0x27E0, 0x2800, "post-G74 free tail"),
         ):

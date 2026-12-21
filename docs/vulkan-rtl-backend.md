@@ -1913,7 +1913,16 @@ the host-window raw differential is
 `tests/graphics/run_rop_wide.py` (default-build mode-0/wide3/wide4-ignore/
 rejection verification and opt-in pair/quad/early-Z/MSAA-Hi-Z window checks; its CTest row
 `rop_wide_raw_rtl` skips 77 until the opt-in `build/obj_dir_rop_wide/aurora_sim`
-simulator is built). Default Vulkan/host behaviour and all existing ROP
+simulator is built). G6.5j.4b adds a separate opt-in bounded per-fragment atomic colour RMW slice
+(`AURORA_ROP_ATOM=1`, `ROP_ATOM_*` `0x2540..0x258c`) over the existing host ROP
+window/fragment records: `RGBA8_UINT`/`R32_UINT` ADD/MIN/MAX/AND/OR/XOR/EXCH/
+CAS with byte masks and CAS compare in word 4, 4-fragment line-buffered group
+forwarding, strict serial atomic fallback for tails/depth-stencil/out-of-range
+groups, strict serial fallback for non-integer formats/MSAA/clear/resolve/MRT/
+alpha, and loud reserved mode/format/op/bit fault-3 rejects. It is a hardware
+ROP-atomic primitive driven only by raw ROP jobs; no Vulkan fragment-shader
+attachment-atomic API path is implemented and none is claimed.
+Default Vulkan/host behaviour and all existing ROP
 contracts are unchanged.
 
 ### 5.10 Copy, blit and resolve commands (Vulkan 1.3 copy_commands2)

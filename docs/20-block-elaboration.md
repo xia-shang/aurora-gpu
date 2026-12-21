@@ -264,7 +264,13 @@ exact. The opt-in wide profile elaborates the same block files in its own
 `build/rtl-rop-wide*`/`build/rtl-blocks-rop-wide*` directories
 (`AURORA_ROP_WIDE=1 scripts/build_sim.sh`) with the opt-in ROP port list (145
 ports including the `wide4Mode` input and ten `wide4*` outputs); the default
-block stays `ropWide=false`. The G6.5j.4a fresh default build
+block stays `ropWide=false`. The G6.5j.4b opt-in atomic colour RMW profile
+(`AURORA_ROP_ATOM=1`) similarly adds four config inputs (`atomMode`,
+`atomFormat`, `atomOp`, `atomReserved`) and seventeen `atom*` evidence outputs
+only when `c.ropAtom` is true (155 ports in the opt-in atom elaboration),
+leaving the default ROP block at 134 ports in its own
+`build/rtl-rop-atom*`/`build/rtl-blocks-rop-atom*` directories; the default
+block stays `ropAtom=false`. The G6.5j.4a fresh default build
 (`JOBS=2 scripts/build_sim.sh`, wall 2,208 s including shared-lock wait)
 measured `[abi] L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238 ports, all
 OK`; blocks `L2 7.667 s / GpuMcu 2.824 s / CP 2.966 s / ROP 14.836 s /

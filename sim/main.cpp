@@ -187,6 +187,28 @@ static constexpr uint16_t REG_ROP_WIDE4_HAZARD_GROUPS = 0x2744;
 static constexpr uint16_t REG_ROP_WIDE4_COLLISIONS = 0x2748;
 static constexpr uint16_t REG_ROP_WIDE4_HIZ_SKIPS = 0x274c;
 static constexpr uint16_t REG_ROP_WIDE4_END = 0x2750;
+static constexpr uint16_t REG_ROP_ATOM_BASE = 0x2540;
+static constexpr uint16_t REG_ROP_ATOM_CFG = 0x2540;
+static constexpr uint16_t REG_ROP_ATOM_CTL = 0x2544;
+static constexpr uint16_t REG_ROP_ATOM_OP = 0x2548;
+static constexpr uint16_t REG_ROP_ATOM_JOBS = 0x254c;
+static constexpr uint16_t REG_ROP_ATOM_FAST_JOBS = 0x2550;
+static constexpr uint16_t REG_ROP_ATOM_GROUPS = 0x2554;
+static constexpr uint16_t REG_ROP_ATOM_FAST_FRAGS = 0x2558;
+static constexpr uint16_t REG_ROP_ATOM_SERIAL_FRAGS = 0x255c;
+static constexpr uint16_t REG_ROP_ATOM_FALLBACK_JOBS = 0x2560;
+static constexpr uint16_t REG_ROP_ATOM_FALLBACK_FRAGS = 0x2564;
+static constexpr uint16_t REG_ROP_ATOM_LINE_LOADS = 0x2568;
+static constexpr uint16_t REG_ROP_ATOM_LINE_HITS = 0x256c;
+static constexpr uint16_t REG_ROP_ATOM_LINE_WRITES = 0x2570;
+static constexpr uint16_t REG_ROP_ATOM_HAZARD_GROUPS = 0x2574;
+static constexpr uint16_t REG_ROP_ATOM_COLLISIONS = 0x2578;
+static constexpr uint16_t REG_ROP_ATOM_UPDATES = 0x257c;
+static constexpr uint16_t REG_ROP_ATOM_MASK_SKIPS = 0x2580;
+static constexpr uint16_t REG_ROP_ATOM_CAS_OK = 0x2584;
+static constexpr uint16_t REG_ROP_ATOM_CAS_FAIL = 0x2588;
+static constexpr uint16_t REG_ROP_ATOM_REJECTS = 0x258c;
+static constexpr uint16_t REG_ROP_ATOM_END = 0x2590;
 static constexpr uint16_t REG_ROP_EARLY_Z = 0x14e0;
 static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x14e4;
 static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
@@ -5426,6 +5448,9 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       // G6.5j.4a optional token 67: wide 4x MSAA early-Z/Hi-Z group mode
       // (0 off/serial fallback, 1 pair, 2 quad, 3 reserved -> fault 3).
       host_write(REG_ROP_WIDE4_CTL, (uint32_t)num(67, 0) & 3u);
+      // G6.5j.4b optional tokens 68/69: raw ROP_ATOM_CTL and ROP_ATOM_OP.
+      host_write(REG_ROP_ATOM_CTL, (uint32_t)num(68, 0));
+      host_write(REG_ROP_ATOM_OP, (uint32_t)num(69, 0));
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {

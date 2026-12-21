@@ -78,7 +78,7 @@ counters), `0x1d00..0x1d27` (A3b scheduler/bank counters),
 
 `0x1d40..0x1d7c` (G3.5d sector-fill evidence) and
 `0x1ed8..0x1efc` (G6.5j wide ROP evidence), `0x20e0..0x20fc` (G6.5j continuation quad evidence),
-`0x2660..0x2684` (G6.5j.3 wide early-Z pairing evidence), `0x2720..0x274c` (G6.5j.4a wide 4× MSAA early-Z/Hi-Z grouping evidence), `0x20a0..0x20d4` (G3.2/G3.1b banked-RF/operand-collector evidence) and `0x2480..0x24dc` (A3.2 opt-in scalar/uniform datapath and export-bus evidence; zero when the profile is not built) MMIO windows,
+`0x2660..0x2684` (G6.5j.3 wide early-Z pairing evidence), `0x2720..0x274c` (G6.5j.4a wide 4× MSAA early-Z/Hi-Z grouping evidence), `0x2540..0x258c` (G6.5j.4b opt-in bounded per-fragment atomic colour RMW evidence), `0x20a0..0x20d4` (G3.2/G3.1b banked-RF/operand-collector evidence) and `0x2480..0x24dc` (A3.2 opt-in scalar/uniform datapath and export-bus evidence; zero when the profile is not built) MMIO windows,
 are cleared by `PERF_CTL.clear` (the scalar window also has its own CTL clear bit), and
 are free-running between clears. A script that runs several kernels can
 therefore be sampled once at the end (all counters aggregate) while the trace
@@ -677,7 +677,10 @@ default fragment-path throughput is still one pixel per iteration; G6.5j adds
 an opt-in bounded dual-lane/quad profile for normal 1× fragments (§3.19),
 G6.5j.3 adds opt-in 2/4-lane pairing for 1× non-Hi-Z early-Z groups,
 G6.5j.4a adds 2/4-lane grouping for 4× MSAA early-Z/Hi-Z fragment groups,
-while wide normal MSAA/MRT pairing and full 4–8 px/cycle throughput remain
+G6.5j.4b adds an opt-in bounded per-fragment integer colour atomic RMW slice
+(RGBA8_UINT/R32_UINT ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS with group line
+buffering and strict serial fallback, §3.19), while wide normal MSAA/MRT
+pairing, non-integer atomic formats and full 4–8 px/cycle throughput remain
 open. With
 `ROP_SAMPLES = 4` or `8` the depth
 array is N × 4 bytes/pixel (N interleaved u32 samples) and each colour target
@@ -1607,6 +1610,40 @@ standalone measurements are reported in [docs/06-verification.md](06-verificatio
 quad 166→157, mixed Hi-Z 360→359/352, D24S8 stencil 374→360, D32 stencil
 396→398 and all-Hi-Z-reject 332→334 (bounded near-neutral cases reported
 honestly); clear/resolve/MRT/8× fallback cycles and memory are unchanged.
+
+The G6.5j.4b continuation adds the disjoint 20-register atomic colour RMW
+window inside the reserved free range `0x2540..0x259f` (`ROP_ATOM_BASE=0x2540`,
+`ROP_ATOM_END=0x2590`; `0x2590..0x25a0` remains free). `ROP_ATOM_CFG` reads
+`{op_mask=0xff, max_frags_per_group=4, version=1, format_mask=3,
+build_supported}` (`0x00ff0417` in the opt-in profile, `0` on a default
+build). `ROP_ATOM_CTL` bits `[1:0]` select `0` off/serial default (reset),
+`1` atomic RMW, `2/3` reserved; bits `[31:2]` are reserved. `ROP_ATOM_OP`
+bits `[1:0]` select format `0 RGBA8_UINT`, `1 R32_UINT`, `2/3` reserved;
+bits `[7:4]` select op `0 ADD`, `1 MIN`, `2 MAX`, `3 AND`, `4 OR`, `5 XOR`,
+`6 EXCH`, `7 CAS`, `8..15` reserved; bits `[3:2]` and `[31:8]` are reserved.
+Reserved/invalid mode/format/op/reserved-bit combinations in mode 1 fault 3
+before touching memory; mode 0 ignores format/op/reserved selectors. The 17
+per-job counters reset at each `ROP_START` and read zero on a default build or
+mode 0: `ROP_ATOM_JOBS`, `ROP_ATOM_FAST_JOBS` (at least one 4-fragment group),
+`ROP_ATOM_GROUPS`, `ROP_ATOM_FAST_FRAGS` (`4*groups`),
+`ROP_ATOM_SERIAL_FRAGS` (strict serial atomic path fragments),
+`ROP_ATOM_FALLBACK_JOBS`/`ROP_ATOM_FALLBACK_FRAGS` (unsupported-format/MSAA/
+clear/resolve/MRT/alpha jobs routed to the existing serial path; fallback
+fragments is the declared job count), `ROP_ATOM_LINE_LOADS` (unique line
+loads, including group lines loaded even for a zero mask),
+`ROP_ATOM_LINE_HITS` (same-group reused-line hits), `ROP_ATOM_LINE_WRITES`
+(dirty/touched line writebacks), `ROP_ATOM_HAZARD_GROUPS` (groups sharing a
+line or pixel), `ROP_ATOM_COLLISIONS` (groups with a same-pixel pair),
+`ROP_ATOM_UPDATES` (nonzero-mask RMW attempts), `ROP_ATOM_MASK_SKIPS`
+(zero-mask RMW skips), `ROP_ATOM_CAS_OK`/`ROP_ATOM_CAS_FAIL`, and
+`ROP_ATOM_REJECTS` (0/1 invalid/reserved atom selection). The opt-in profile
+builds the ROP with `AURORA_ROP_ATOM=1 scripts/build_sim.sh` into separate
+`build/rtl-rop-atom`/`build/rtl-blocks-rop-atom`/`build/obj_dir_rop_atom`
+directories; the default build keeps `ROP_ATOM_CFG.bit0=0`, reads zero in the
+window, ignores writes and leaves all cycles/ABI/pixels unchanged. The
+format/op semantics and exact serial/group/fallback contract are in
+[docs/03-memory-model.md](03-memory-model.md) §4; evidence is in
+[docs/06-verification.md](06-verification.md) §9.
 
 ### 3.20 G3.2/G3.1b banked register file / operand collector window (`0x20a0..0x20d4`)
 

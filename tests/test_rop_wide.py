@@ -67,13 +67,19 @@ class TestRopWideConfig(unittest.TestCase):
     def test_config_and_build_knobs(self):
         cfg = (ROOT / "hw/src/main/scala/aurora/Config.scala").read_text()
         self.assertIn("ropWide: Boolean = false", cfg)
+        self.assertIn("ropAtom: Boolean = false", cfg)
         simconf = (ROOT / "hw/src/main/scala/aurora/SimConfig.scala").read_text()
         self.assertIn("AURORA_ROP_WIDE", simconf)
         self.assertIn("ropWide = simRopWide", simconf)
+        self.assertIn("AURORA_ROP_ATOM", simconf)
+        self.assertIn("ropAtom = simRopAtom", simconf)
         build = (ROOT / "scripts/build_sim.sh").read_text()
         self.assertIn("AURORA_ROP_WIDE", build)
         self.assertIn("build/rtl-rop-wide", build)
         self.assertIn("build/obj_dir_rop_wide", build)
+        self.assertIn("AURORA_ROP_ATOM", build)
+        self.assertIn("build/rtl-rop-atom", build)
+        self.assertIn("build/obj_dir_rop_atom", build)
         ropgen = (ROOT / "hw/src/main/scala/aurora/ROPGen.scala").read_text()
         self.assertIn("SimConfig()", ropgen)
         host = (ROOT / "hw/src/main/scala/aurora/Host.scala").read_text()
@@ -98,12 +104,28 @@ class TestRopWideConfig(unittest.TestCase):
                      "ROP_WIDE4_PASSED_FRAGS", "ROP_WIDE4_REJECTED_FRAGS",
                      "ROP_WIDE4_FALLBACK_FRAGS", "ROP_WIDE4_HAZARD_GROUPS",
                      "ROP_WIDE4_COLLISIONS", "ROP_WIDE4_HIZ_SKIPS",
-                     "ROP_WIDE4_END"):
+                     "ROP_WIDE4_END", "ROP_ATOM_BASE", "ROP_ATOM_CFG",
+                     "ROP_ATOM_CTL", "ROP_ATOM_OP", "ROP_ATOM_JOBS",
+                     "ROP_ATOM_FAST_JOBS", "ROP_ATOM_GROUPS",
+                     "ROP_ATOM_FAST_FRAGS", "ROP_ATOM_SERIAL_FRAGS",
+                     "ROP_ATOM_FALLBACK_JOBS", "ROP_ATOM_FALLBACK_FRAGS",
+                     "ROP_ATOM_LINE_LOADS", "ROP_ATOM_LINE_HITS",
+                     "ROP_ATOM_LINE_WRITES", "ROP_ATOM_HAZARD_GROUPS",
+                     "ROP_ATOM_COLLISIONS", "ROP_ATOM_UPDATES",
+                     "ROP_ATOM_MASK_SKIPS", "ROP_ATOM_CAS_OK",
+                     "ROP_ATOM_CAS_FAIL", "ROP_ATOM_REJECTS",
+                     "ROP_ATOM_END"):
             self.assertIn(f"val {name} = 0x", host, name)
         rop = (ROOT / "hw/src/main/scala/aurora/ROP.scala").read_text()
         self.assertIn("val wideGroup = UInt(2.W)", rop)
         self.assertIn("val wide3Mode = UInt(2.W)", rop)
         self.assertIn("val wide4Mode", rop)
+        self.assertIn("val atomMode", rop)
+        self.assertIn("val atomFormat", rop)
+        self.assertIn("val atomOp", rop)
+        self.assertIn("val atomReserved", rop)
+        self.assertIn("sAGFragReq", rop)
+        self.assertIn("atomApplyWord", rop)
         self.assertIn("sQFragReq", rop)
         self.assertIn("sEFragReq", rop)
         self.assertIn("sW4Init", rop)
@@ -117,12 +139,24 @@ class TestRopWideConfig(unittest.TestCase):
                      "wide4Groups", "wide4FastFrags", "wide4PassedFrags",
                      "wide4RejectedFrags", "wide4FallbackFrags",
                      "wide4HazardGroups", "wide4Collisions",
-                     "wide4HzSkips"):
+                     "wide4HzSkips", "atomJobs", "atomFastJobs",
+                     "atomGroups", "atomFastFrags", "atomSerialFrags",
+                     "atomFallbackJobs", "atomFallbackFrags",
+                     "atomLineLoads", "atomLineHits", "atomLineWrites",
+                     "atomHazardGroups", "atomCollisions", "atomUpdates",
+                     "atomMaskSkips", "atomCasOk", "atomCasFail",
+                     "atomRejects"):
             self.assertIn(f"val {name}", block, name)
         self.assertIn("if (c.ropWide) Some(Output", block)
+        self.assertIn("if (c.ropAtom) Some(Output", block)
         top = (ROOT / "hw/src/main/scala/aurora/AuroraTop.scala").read_text()
         self.assertIn("ropWide4Mode", top)
         self.assertIn("HostRegs.ROP_WIDE4_CTL", top)
+        self.assertIn("ropAtomCtlRaw", top)
+        self.assertIn("HostRegs.ROP_ATOM_CTL", top)
+        sim = (ROOT / "sim/main.cpp").read_text()
+        self.assertIn("REG_ROP_ATOM_CFG", sim)
+        self.assertIn("REG_ROP_ATOM_OP", sim)
 
     def test_reserved_wide_modes_fault_without_writes(self):
         for mode in (2, 3):

@@ -726,6 +726,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropWideGroup = RegInit(0.U(2.W))
   val ropWide3Mode = RegInit(0.U(2.W))
   val ropWide4Mode = RegInit(0.U(2.W))
+  // G6.5j.4b opt-in atomic colour RMW raw control/op registers (host window
+  // always readable; only wired into the opt-in AURORA_ROP_ATOM ROP profile).
+  val ropAtomCtlRaw = RegInit(0.U(32.W))
+  val ropAtomOpRaw = RegInit(0.U(32.W))
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -1959,6 +1963,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         Cat(0.U(16.W), 4.U(8.W), 1.U(4.W),
             Mux(c.ropWide.B, 4.U(3.W), 1.U(3.W)), c.ropWide.B.asUInt),
       HostRegs.ROP_WIDE4_CTL.U(16.W) -> Cat(0.U(30.W), ropWide4Mode),
+      // G6.5j.4b opt-in atomic colour RMW window (0x2540..0x258c).
+      HostRegs.ROP_ATOM_CFG.U(16.W) ->
+        Mux(c.ropAtom.B, "h00ff0417".U(32.W), 0.U(32.W)),
+      HostRegs.ROP_ATOM_CTL.U(16.W) ->
+        Mux(c.ropAtom.B, ropAtomCtlRaw, 0.U(32.W)),
+      HostRegs.ROP_ATOM_OP.U(16.W) ->
+        Mux(c.ropAtom.B, ropAtomOpRaw, 0.U(32.W)),
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -2355,6 +2366,45 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_WIDE4_HAZARD_GROUPS.U(16.W) -> 0.U(32.W),
       HostRegs.ROP_WIDE4_COLLISIONS.U(16.W) -> 0.U(32.W),
       HostRegs.ROP_WIDE4_HIZ_SKIPS.U(16.W) -> 0.U(32.W)
+    )) ++ (if (c.ropAtom) Seq(
+      HostRegs.ROP_ATOM_JOBS.U(16.W) -> rop.io.atomJobs.get,
+      HostRegs.ROP_ATOM_FAST_JOBS.U(16.W) -> rop.io.atomFastJobs.get,
+      HostRegs.ROP_ATOM_GROUPS.U(16.W) -> rop.io.atomGroups.get,
+      HostRegs.ROP_ATOM_FAST_FRAGS.U(16.W) -> rop.io.atomFastFrags.get,
+      HostRegs.ROP_ATOM_SERIAL_FRAGS.U(16.W) -> rop.io.atomSerialFrags.get,
+      HostRegs.ROP_ATOM_FALLBACK_JOBS.U(16.W) ->
+        rop.io.atomFallbackJobs.get,
+      HostRegs.ROP_ATOM_FALLBACK_FRAGS.U(16.W) ->
+        rop.io.atomFallbackFrags.get,
+      HostRegs.ROP_ATOM_LINE_LOADS.U(16.W) -> rop.io.atomLineLoads.get,
+      HostRegs.ROP_ATOM_LINE_HITS.U(16.W) -> rop.io.atomLineHits.get,
+      HostRegs.ROP_ATOM_LINE_WRITES.U(16.W) -> rop.io.atomLineWrites.get,
+      HostRegs.ROP_ATOM_HAZARD_GROUPS.U(16.W) ->
+        rop.io.atomHazardGroups.get,
+      HostRegs.ROP_ATOM_COLLISIONS.U(16.W) -> rop.io.atomCollisions.get,
+      HostRegs.ROP_ATOM_UPDATES.U(16.W) -> rop.io.atomUpdates.get,
+      HostRegs.ROP_ATOM_MASK_SKIPS.U(16.W) -> rop.io.atomMaskSkips.get,
+      HostRegs.ROP_ATOM_CAS_OK.U(16.W) -> rop.io.atomCasOk.get,
+      HostRegs.ROP_ATOM_CAS_FAIL.U(16.W) -> rop.io.atomCasFail.get,
+      HostRegs.ROP_ATOM_REJECTS.U(16.W) -> rop.io.atomRejects.get
+    ) else Seq(
+      HostRegs.ROP_ATOM_JOBS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_FAST_JOBS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_GROUPS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_FAST_FRAGS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_SERIAL_FRAGS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_FALLBACK_JOBS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_FALLBACK_FRAGS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_LINE_LOADS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_LINE_HITS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_LINE_WRITES.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_HAZARD_GROUPS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_COLLISIONS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_UPDATES.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_MASK_SKIPS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_CAS_OK.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_CAS_FAIL.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_ATOM_REJECTS.U(16.W) -> 0.U(32.W)
     ))
   )
     rdata
@@ -2599,6 +2649,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.ROP_WIDE4_CTL.U(16.W)) {
         ropWide4Mode := io.host.wdata(1, 0)
+      }
+      is(HostRegs.ROP_ATOM_CTL.U(16.W)) {
+        when(c.ropAtom.B) { ropAtomCtlRaw := io.host.wdata }
+      }
+      is(HostRegs.ROP_ATOM_OP.U(16.W)) {
+        when(c.ropAtom.B) { ropAtomOpRaw := io.host.wdata }
       }
       is(HostRegs.ROP_RESOLVE_BASE.U(16.W)) { ropResolveBase := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_BASE1.U(16.W)) { ropResolveBase1 := io.host.wdata }
@@ -3319,6 +3375,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.wide3Mode := Mux(cpEnableSrc, 0.U, ropWide3Mode)
   if (c.ropWide) {
     rop.io.cfg.wide4Mode := Mux(cpEnableSrc, 0.U, ropWide4Mode)
+  }
+  if (c.ropAtom) {
+    val atomReservedBits = ropAtomCtlRaw(31, 2).orR ||
+      ropAtomOpRaw(3, 2).orR || ropAtomOpRaw(31, 8).orR
+    rop.io.cfg.atomMode := Mux(cpEnableSrc, 0.U, ropAtomCtlRaw(1, 0))
+    rop.io.cfg.atomFormat := Mux(cpEnableSrc, 0.U, ropAtomOpRaw(1, 0))
+    rop.io.cfg.atomOp := Mux(cpEnableSrc, 0.U, ropAtomOpRaw(7, 4))
+    rop.io.cfg.atomReserved := Mux(cpEnableSrc, false.B, atomReservedBits)
   }
   rop.io.cfg.resolveBase :=
     Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropResolveBase))

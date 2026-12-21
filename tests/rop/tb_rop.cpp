@@ -59,6 +59,17 @@ struct Pending {
 
 static Pending pend;
 
+#ifdef AURORA_ROP_ATOM_TB
+static uint32_t atom_jobs = 0, atom_fast_jobs = 0, atom_groups = 0;
+static uint32_t atom_fast_frags = 0, atom_serial_frags = 0;
+static uint32_t atom_fallback_jobs = 0, atom_fallback_frags = 0;
+static uint32_t atom_line_loads = 0, atom_line_hits = 0;
+static uint32_t atom_line_writes = 0, atom_hazard_groups = 0;
+static uint32_t atom_collisions = 0, atom_updates = 0;
+static uint32_t atom_mask_skips = 0, atom_cas_ok = 0, atom_cas_fail = 0;
+static uint32_t atom_rejects = 0;
+#endif
+
 static uint32_t get_word(uint64_t addr) {
   uint32_t v = 0;
   for (int i = 0; i < 4; i++) v |= (uint32_t)mem[(addr + i) % MEM_BYTES] << (8 * i);
@@ -198,6 +209,12 @@ static void clear_cfg() {
 #ifdef AURORA_ROP_WIDE_TB
   dut->io_cfg_wide4Mode = 0;
 #endif
+#ifdef AURORA_ROP_ATOM_TB
+  dut->io_cfg_atomMode = 0;
+  dut->io_cfg_atomFormat = 0;
+  dut->io_cfg_atomOp = 0;
+  dut->io_cfg_atomReserved = 0;
+#endif
 }
 
 static void reset_dut() {
@@ -263,6 +280,12 @@ struct Job {
   uint32_t wide_group = 0;
   uint32_t wide3_mode = 0;
   uint32_t wide4_mode = 0;
+  uint32_t atom_mode = 0;
+  uint32_t atom_format = 0;
+  uint32_t atom_op = 0;
+  uint32_t atom_reserved = 0;
+  uint32_t color_base1 = 0;
+  uint32_t write_mask1 = 0xF;
   uint32_t early_z = 0;
   uint64_t count_out = 0;
   uint32_t depth_bounds_enable = 0;
@@ -334,6 +357,8 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_samples = job.samples;
   dut->io_cfg_sampleMask = job.sample_mask;
   dut->io_cfg_colorCount = job.color_count;
+  dut->io_cfg_colorBase1 = job.color_base1;
+  dut->io_cfg_writeMask1 = job.write_mask1;
   dut->io_cfg_resolveBase = job.resolve_base;
   dut->io_cfg_resolveBase1 = job.resolve_base1;
   dut->io_cfg_resolveBase2 = job.resolve_base2;
@@ -361,6 +386,12 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_wide3Mode = job.wide3_mode;
 #ifdef AURORA_ROP_WIDE_TB
   dut->io_cfg_wide4Mode = job.wide4_mode;
+#endif
+#ifdef AURORA_ROP_ATOM_TB
+  dut->io_cfg_atomMode = job.atom_mode & 3u;
+  dut->io_cfg_atomFormat = job.atom_format & 3u;
+  dut->io_cfg_atomOp = job.atom_op & 0xFu;
+  dut->io_cfg_atomReserved = job.atom_reserved & 1u;
 #endif
   dut->io_start = 1;
   step();
@@ -420,6 +451,25 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
       wide4_hazard_groups = dut->io_wide4HazardGroups;
       wide4_collisions = dut->io_wide4Collisions;
       wide4_hz_skips = dut->io_wide4HzSkips;
+#endif
+#ifdef AURORA_ROP_ATOM_TB
+      atom_jobs = dut->io_atomJobs;
+      atom_fast_jobs = dut->io_atomFastJobs;
+      atom_groups = dut->io_atomGroups;
+      atom_fast_frags = dut->io_atomFastFrags;
+      atom_serial_frags = dut->io_atomSerialFrags;
+      atom_fallback_jobs = dut->io_atomFallbackJobs;
+      atom_fallback_frags = dut->io_atomFallbackFrags;
+      atom_line_loads = dut->io_atomLineLoads;
+      atom_line_hits = dut->io_atomLineHits;
+      atom_line_writes = dut->io_atomLineWrites;
+      atom_hazard_groups = dut->io_atomHazardGroups;
+      atom_collisions = dut->io_atomCollisions;
+      atom_updates = dut->io_atomUpdates;
+      atom_mask_skips = dut->io_atomMaskSkips;
+      atom_cas_ok = dut->io_atomCasOk;
+      atom_cas_fail = dut->io_atomCasFail;
+      atom_rejects = dut->io_atomRejects;
 #endif
       job_cycles = cycle_count - start;
       step();  // consume the one-cycle done pulse, settle back in idle
@@ -526,6 +576,18 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   job.wide4_mode = (uint32_t)v;
   v = job.color_count; opt_u64(ss, v);
   job.color_count = (uint32_t)v;
+  v = job.atom_mode; opt_u64(ss, v);
+  job.atom_mode = (uint32_t)v;
+  v = job.atom_format; opt_u64(ss, v);
+  job.atom_format = (uint32_t)v;
+  v = job.atom_op; opt_u64(ss, v);
+  job.atom_op = (uint32_t)v;
+  v = job.atom_reserved; opt_u64(ss, v);
+  job.atom_reserved = (uint32_t)v;
+  v = job.color_base1; opt_u64(ss, v);
+  job.color_base1 = (uint32_t)v;
+  v = job.write_mask1; opt_u64(ss, v);
+  job.write_mask1 = (uint32_t)v;
   return true;
 }
 
@@ -659,6 +721,15 @@ int main(int argc, char **argv) {
                   wide3_groups, wide3_fast_frags, wide3_passed_frags,
                   wide3_fallback_frags, wide3_hazard_groups,
                   wide3_collisions);
+#endif
+#ifdef AURORA_ROP_ATOM_TB
+      std::printf(" atom=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u\n",
+                  atom_jobs, atom_fast_jobs, atom_groups, atom_fast_frags,
+                  atom_serial_frags, atom_fallback_jobs,
+                  atom_fallback_frags, atom_line_loads, atom_line_hits,
+                  atom_line_writes, atom_hazard_groups, atom_collisions,
+                  atom_updates, atom_mask_skips, atom_cas_ok,
+                  atom_cas_fail, atom_rejects);
 #endif
       std::fflush(stdout);
       job_index++;

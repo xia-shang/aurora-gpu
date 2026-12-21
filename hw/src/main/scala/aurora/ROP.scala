@@ -160,6 +160,16 @@ class RopConfig(c: AuroraConfig) extends Record {
   // The port exists only in the opt-in AURORA_ROP_WIDE build so the default
   // block ABI is unchanged.
   val wide4Mode: UInt = if (c.ropWide) UInt(2.W) else 0.U(2.W)
+  // G6.5j.4b opt-in bounded per-fragment atomic colour RMW configuration.
+  // mode 0 off, 1 atomic RMW, 2/3 reserved; format 0 RGBA8_UINT / 1 R32_UINT;
+  // op 0 ADD, 1 MIN, 2 MAX, 3 AND, 4 OR, 5 XOR, 6 EXCH, 7 CAS (8..15
+  // reserved); reserved is the OR of all reserved register bits. These ports
+  // exist only in the opt-in AURORA_ROP_ATOM build so the default block ABI
+  // stays unchanged.
+  val atomMode: UInt = if (c.ropAtom) UInt(2.W) else 0.U(2.W)
+  val atomFormat: UInt = if (c.ropAtom) UInt(2.W) else 0.U(2.W)
+  val atomOp: UInt = if (c.ropAtom) UInt(4.W) else 0.U(4.W)
+  val atomReserved: Bool = if (c.ropAtom) Bool() else false.B
 
   val elements: SeqMap[String, Data] = SeqMap(
     "fragBase"         -> fragBase,
@@ -230,7 +240,11 @@ class RopConfig(c: AuroraConfig) extends Record {
     "wideGroup"      -> wideGroup,
     "wide3Mode"      -> wide3Mode
   ) ++ (if (c.ropWide) SeqMap[String, Data]("wide4Mode" -> wide4Mode)
-        else SeqMap.empty[String, Data])
+        else SeqMap.empty[String, Data]) ++
+    (if (c.ropAtom) SeqMap[String, Data](
+      "atomMode" -> atomMode, "atomFormat" -> atomFormat,
+      "atomOp" -> atomOp, "atomReserved" -> atomReserved)
+     else SeqMap.empty[String, Data])
 }
 
 /** Fixed-function raster operations (G6.4 "ROP v2").
@@ -480,7 +494,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   // More than 22 states no longer fit Scala's pattern arity, so index the
   // Enum explicitly (the same style PrimitiveAssembler uses).
-  private val stEnc = Enum(96)
+  private val stEnc = Enum(128)
   val sIdle = stEnc(0)
   val sFragReq = stEnc(1)
   val sFragWait = stEnc(2)
@@ -577,6 +591,16 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sW4Compact = stEnc(89)
   val sW4CompactWait = stEnc(90)
   val sW4Advance = stEnc(91)
+  // G6.5j.4b opt-in bounded per-fragment atomic colour RMW group path.
+  val sAGFragReq = stEnc(92)
+  val sAGFragWait = stEnc(93)
+  val sAGCheck = stEnc(94)
+  val sAGLoad = stEnc(95)
+  val sAGLoadWait = stEnc(96)
+  val sAGApply = stEnc(97)
+  val sAGWrite = stEnc(98)
+  val sAGWriteWait = stEnc(99)
+  val sAGAdvance = stEnc(100)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -758,6 +782,36 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val wideHazardPairs = RegInit(0.U(32.W))
   val wideCollisions = RegInit(0.U(32.W))
   val wideColorSkips = RegInit(0.U(32.W))
+  // G6.5j.4b opt-in bounded per-fragment atomic colour RMW evidence/state.
+  val atomJobs = RegInit(0.U(32.W))
+  val atomFastJobs = RegInit(0.U(32.W))
+  val atomGroups = RegInit(0.U(32.W))
+  val atomFastFrags = RegInit(0.U(32.W))
+  val atomSerialFrags = RegInit(0.U(32.W))
+  val atomFallbackJobs = RegInit(0.U(32.W))
+  val atomFallbackFrags = RegInit(0.U(32.W))
+  val atomLineLoads = RegInit(0.U(32.W))
+  val atomLineHits = RegInit(0.U(32.W))
+  val atomLineWrites = RegInit(0.U(32.W))
+  val atomHazardGroups = RegInit(0.U(32.W))
+  val atomCollisions = RegInit(0.U(32.W))
+  val atomUpdates = RegInit(0.U(32.W))
+  val atomMaskSkips = RegInit(0.U(32.W))
+  val atomCasOk = RegInit(0.U(32.W))
+  val atomCasFail = RegInit(0.U(32.W))
+  val atomRejects = RegInit(0.U(32.W))
+  val atomActive = RegInit(false.B)
+  val atomSerialActive = RegInit(false.B)
+  val atomFallbackActive = RegInit(false.B)
+  val aRecIdx = RegInit(0.U(2.W))
+  val aStep = RegInit(0.U(3.W))
+  val aX = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val aY = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val aSrc = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val aCmp = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val aLineData = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val aStrb = RegInit(VecInit(Seq.fill(4)(0.U(64.W))))
+  val aDirty = RegInit(VecInit(Seq.fill(4)(false.B)))
   // G6.5j continuation quad (wideGroup=1) per-job counters and lane state.
   val wide2FastJobs = RegInit(0.U(32.W))
   val wide2Quads = RegInit(0.U(32.W))
@@ -943,6 +997,25 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     io.wide4HazardGroups.get := wide4HazardGroups
     io.wide4Collisions.get := wide4Collisions
     io.wide4HzSkips.get := wide4HzSkips
+  }
+  if (c.ropAtom) {
+    io.atomJobs.get := atomJobs
+    io.atomFastJobs.get := atomFastJobs
+    io.atomGroups.get := atomGroups
+    io.atomFastFrags.get := atomFastFrags
+    io.atomSerialFrags.get := atomSerialFrags
+    io.atomFallbackJobs.get := atomFallbackJobs
+    io.atomFallbackFrags.get := atomFallbackFrags
+    io.atomLineLoads.get := atomLineLoads
+    io.atomLineHits.get := atomLineHits
+    io.atomLineWrites.get := atomLineWrites
+    io.atomHazardGroups.get := atomHazardGroups
+    io.atomCollisions.get := atomCollisions
+    io.atomUpdates.get := atomUpdates
+    io.atomMaskSkips.get := atomMaskSkips
+    io.atomCasOk.get := atomCasOk
+    io.atomCasFail.get := atomCasFail
+    io.atomRejects.get := atomRejects
   }
 
   // ------------------------------------------------------------- memory port
@@ -1311,6 +1384,58 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   def pixelStrb(mask: UInt, widx: UInt): UInt =
     (mask.pad(64) << (widx << 2))(63, 0)
 
+  // ------------------------------------------- G6.5j.4b atomic colour RMW
+  // Byte-wise operations for RGBA8_UINT (format 0) and word-wide operations
+  // for R32_UINT (format 1). CAS compares the full destination word against
+  // `cmp` before choosing src/dst; the final result merges each byte by the
+  // 4-bit byte write mask (bit i enables byte i). All ops are exact unsigned
+  // integer operations with wrapping ADD (mod 256 / 2^32).
+  def atomByteOp(d: UInt, s: UInt, eq: Bool, op: UInt): UInt = {
+    val sum = (d.pad(9) +& s.pad(9))(7, 0)
+    MuxLookup(op, d)(Seq(
+      0.U -> sum,
+      1.U -> Mux(s < d, s, d),
+      2.U -> Mux(s > d, s, d),
+      3.U -> (d & s),
+      4.U -> (d | s),
+      5.U -> (d ^ s),
+      6.U -> s,
+      7.U -> Mux(eq, s, d)
+    ))
+  }
+
+  def atomWordOp(d: UInt, s: UInt, eq: Bool, op: UInt): UInt = {
+    val sum = (d.pad(33) +& s.pad(33))(31, 0)
+    MuxLookup(op, d)(Seq(
+      0.U -> sum,
+      1.U -> Mux(s < d, s, d),
+      2.U -> Mux(s > d, s, d),
+      3.U -> (d & s),
+      4.U -> (d | s),
+      5.U -> (d ^ s),
+      6.U -> s,
+      7.U -> Mux(eq, s, d)
+    ))
+  }
+
+  def atomApplyWord(dst: UInt, src: UInt, cmp: UInt, fmt: UInt, op: UInt,
+                    mask: UInt): UInt = {
+    val eq = dst === cmp
+    val b0 = atomByteOp(dst(7, 0), src(7, 0), eq, op)
+    val b1 = atomByteOp(dst(15, 8), src(15, 8), eq, op)
+    val b2 = atomByteOp(dst(23, 16), src(23, 16), eq, op)
+    val b3 = atomByteOp(dst(31, 24), src(31, 24), eq, op)
+    val byteRes = Cat(b3, b2, b1, b0)
+    val wordRes = atomWordOp(dst, src, eq, op)
+    val res = Mux(fmt === 1.U, wordRes, byteRes)
+    Cat(
+      Mux(mask(3), res(31, 24), dst(31, 24)),
+      Mux(mask(2), res(23, 16), dst(23, 16)),
+      Mux(mask(1), res(15, 8), dst(15, 8)),
+      Mux(mask(0), res(7, 0), dst(7, 0))
+    )
+  }
+
   // ---------------------------------------------------------- test functions
   def stencilPass(value: UInt): Bool =
     MuxLookup(stencilFunc, false.B)(Seq(
@@ -1462,6 +1587,15 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   // ---------------------------------------------------------- configuration
   val isClear = io.cfg.clearMask.orR
+  // G6.5j.4b opt-in atomic config locals: zero/ignored in the default build.
+  val atomMode = if (c.ropAtom) io.cfg.atomMode else 0.U(2.W)
+  val atomFormat = if (c.ropAtom) io.cfg.atomFormat else 0.U(2.W)
+  val atomOp = if (c.ropAtom) io.cfg.atomOp else 0.U(4.W)
+  val atomReserved = if (c.ropAtom) io.cfg.atomReserved else false.B
+  val atomBad = c.ropAtom.B && (
+    (atomMode === 2.U) || (atomMode === 3.U) ||
+    ((atomMode === 1.U) && (atomReserved || atomFormat > 1.U ||
+                            atomOp > 7.U)))
   def colorAlignBadOf(base: UInt, fmt: UInt): Bool =
     Mux(fmt === 3.U, base(2, 0) =/= 0.U, base(1, 0) =/= 0.U)
   val colorAlignBad = colorAlignBadOf(io.cfg.colorBase, io.cfg.colorFormat)
@@ -1632,7 +1766,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     ((io.cfg.wideMode === 1.U) && (io.cfg.wide3Mode > 2.U)) ||
     // G6.5j.4a wide MSAA/Hi-Z selector: mode 3 reserved under wide profile;
     // mode 0 keeps the serial fallback/ignored selector when wide mode is off.
-    ((io.cfg.wideMode === 1.U) && (io.cfg.wide4Mode > 2.U))
+    ((io.cfg.wideMode === 1.U) && (io.cfg.wide4Mode > 2.U)) ||
+    // G6.5j.4b opt-in atomic selector: reserved modes/formats/ops/bits fault
+    // 3 before touching memory. Mode 0 ignores the format/op fields.
+    atomBad
 
   // ------------------------------------------------------ fast-clear pattern
   val clrColor4Data = VecInit(Seq.tabulate(16)(i =>
@@ -1695,6 +1832,23 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     Mux(depthFormat === 2.U, stencilBase, depthBase)
   def stencilClearBytes: UInt =
     clrNpix << clrStencilShift(msaa, msaa8, depthFormat === 2.U)
+
+  // ------------------------------------------- G6.5j.4b atomic group helpers
+  def aPixelOf(k: Int): UInt =
+    (aY(k).pad(32) * width.pad(32) + aX(k).pad(32))(31, 0)
+  def aColorAddrOf(k: Int): UInt = {
+    val off = (aPixelOf(k).pad(c.addrBits) * 4.U)(c.addrBits - 1, 0)
+    colorBase + off
+  }
+  val aColorLineV = VecInit((0 until 4).map(k =>
+    alignDown64(aColorAddrOf(k))))
+  val aWordIdxV = VecInit((0 until 4).map(k => aColorAddrOf(k)(5, 2)))
+  val aPixelV = VecInit((0 until 4).map(k => aPixelOf(k)))
+  def aSameColor(k: Int, j: Int): Bool = aColorLineV(k) === aColorLineV(j)
+  def aSamePixel(k: Int, j: Int): Bool = aPixelV(k) === aPixelV(j)
+  val aFirstV = VecInit((0 until 4).map(k =>
+    (0 until k).map(j => !aSameColor(k, j)).reduceOption(_ && _)
+      .getOrElse(true.B)))
 
   // ---------------------------------------------------------------- control
   switch(state) {
@@ -1851,6 +2005,55 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           cfgWide4Eligible && (io.cfg.wide4Mode === 2.U) &&
           io.cfg.fragCount >= 4.U
         val cfgWide4Group = cfgWide4Pair || cfgWide4Quad
+        // G6.5j.4b atomic colour RMW eligibility: valid mode 1, legacy 32-bit
+        // RGBA8-storage layout, single 1x target, no clear/early-Z/Hi-Z/
+        // resolve/alpha; depth/stencil are allowed on the strict serial atomic
+        // path, while depth/stencil-less full 4-fragment groups take the
+        // line-buffered group path. Other jobs stay on the existing serial
+        // path as fallback evidence.
+        val cfgAtomModeValid = c.ropAtom.B && (atomMode === 1.U) && !atomBad
+        val cfgAtomJobOk = cfgAtomModeValid &&
+          (io.cfg.colorFormat === 0.U) && (io.cfg.colorCount === 1.U) &&
+          (io.cfg.samples === 1.U) && !isClear && !io.cfg.earlyZ &&
+          !io.cfg.hizEnable && !io.cfg.resolveEnable &&
+          !cfgDepthResolve && !cfgStencilResolve &&
+          !io.cfg.alphaToCoverage && !io.cfg.alphaToOne
+        val cfgAtomAccepted = cfgAtomModeValid && !badConfig && !unsupported
+        val cfgAtomFallback = cfgAtomAccepted && !cfgAtomJobOk
+        val cfgAtomGroup = cfgAtomAccepted && cfgAtomJobOk &&
+          !io.cfg.depthEnable && !io.cfg.stencilEnable &&
+          (io.cfg.fragCount >= 4.U)
+        atomJobs := Mux(cfgAtomAccepted, 1.U, 0.U)
+        atomFastJobs := 0.U
+        atomGroups := 0.U
+        atomFastFrags := 0.U
+        atomSerialFrags := 0.U
+        atomFallbackJobs := Mux(cfgAtomFallback, 1.U, 0.U)
+        atomFallbackFrags := Mux(cfgAtomFallback, io.cfg.fragCount, 0.U)
+        atomLineLoads := 0.U
+        atomLineHits := 0.U
+        atomLineWrites := 0.U
+        atomHazardGroups := 0.U
+        atomCollisions := 0.U
+        atomUpdates := 0.U
+        atomMaskSkips := 0.U
+        atomCasOk := 0.U
+        atomCasFail := 0.U
+        atomRejects := Mux(atomBad, 1.U, 0.U)
+        atomActive := cfgAtomAccepted && cfgAtomJobOk
+        atomSerialActive := cfgAtomAccepted && cfgAtomJobOk
+        atomFallbackActive := cfgAtomFallback
+        aRecIdx := 0.U
+        aStep := 0.U
+        for (k <- 0 until 4) {
+          aX(k) := 0.U
+          aY(k) := 0.U
+          aSrc(k) := 0.U
+          aCmp(k) := 0.U
+          aLineData(k) := 0.U
+          aStrb(k) := 0.U
+          aDirty(k) := false.B
+        }
         wideJobEnabled := cfgWideOk
         widePairActive := cfgWidePair
         latWideGroup := io.cfg.wideGroup
@@ -1989,11 +2192,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           hzPix := 0.U
           state := sHzBuildStart
         }.otherwise {
-          state := Mux(cfgWide4Group, sW4FragReq,
-            Mux(cfgWide4Ok, sFragReq,
-              Mux(cfgWide3Pair || cfgWide3Quad, sEFragReq,
-                Mux(cfgWideQuad, sQFragReq,
-                  Mux(cfgWidePair, sWFragReq0, sFragReq)))))
+          state := Mux(cfgAtomGroup, sAGFragReq,
+            Mux(cfgWide4Group, sW4FragReq,
+              Mux(cfgWide4Ok, sFragReq,
+                Mux(cfgWide3Pair || cfgWide3Quad, sEFragReq,
+                  Mux(cfgWideQuad, sQFragReq,
+                    Mux(cfgWidePair, sWFragReq0, sFragReq))))))
         }
       }
     }
@@ -2067,17 +2271,25 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       when(fragX >= width.pad(32) || fragY >= height.pad(32)) {
         fault := 2.U
         state := sFinish
-      }.elsewhen(msaa &&
-                 (fragCoverageEff & sampleMask).orR === false.B) {
-        state := sNext
-      }.elsewhen(needDepthRead) {
-        auxPhase := 0.U
-        state := sAuxReq
-      }.elsewhen(needStencilRead) {
-        auxPhase := 1.U
-        state := sAuxReq
       }.otherwise {
-        state := sTest
+        // Serial atomic fallback evidence counts in-range fragments completed
+        // by the strict per-fragment path (tails, depth/stencil jobs, and
+        // out-of-range group fallback lanes before the faulting lane).
+        when(atomSerialActive) {
+          atomSerialFrags := atomSerialFrags + 1.U
+        }
+        when(msaa &&
+             (fragCoverageEff & sampleMask).orR === false.B) {
+          state := sNext
+        }.elsewhen(needDepthRead) {
+          auxPhase := 0.U
+          state := sAuxReq
+        }.elsewhen(needStencilRead) {
+          auxPhase := 1.U
+          state := sAuxReq
+        }.otherwise {
+          state := sTest
+        }
       }
     }
 
@@ -2668,16 +2880,23 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
     // ------------------------------------------------------------ color blend
     is(sColorReq) {
-      when(wideJobEnabled && writeMaskV(colorIdx).orR === false.B) {
-        // G6.5j wide profile: a target whose channel mask writes nothing needs
-        // no colour read/modify/write; sColorCheck still counts passing
-        // fragments/samples and advances the target cursor.
-        wideColorSkips := wideColorSkips + 1.U
+      when((wideJobEnabled || atomSerialActive) &&
+           writeMaskV(colorIdx).orR === false.B) {
+        // G6.5j wide profile / G6.5j.4b atomic path: a target whose channel
+        // mask writes nothing needs no colour read/modify/write; sColorCheck
+        // still counts passing fragments/samples and advances the target.
+        when(wideJobEnabled) { wideColorSkips := wideColorSkips + 1.U }
+        when(atomSerialActive) { atomMaskSkips := atomMaskSkips + 1.U }
         state := sColorCheck
       }.otherwise {
         io.mem.req.valid := true.B
         io.mem.req.bits.addr := colorLineAddr
-        when(io.mem.req.ready) { state := sColorWait }
+        when(io.mem.req.ready) {
+          when(atomSerialActive) {
+            atomLineLoads := atomLineLoads + 1.U
+          }
+          state := sColorWait
+        }
       }
     }
 
@@ -2708,6 +2927,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val curMask = writeMaskV(colorIdx)
       val curMode = blendModeV(colorIdx)
       val curFmt = colorFormatV(colorIdx)
+      val atomDst = readWord(colorLine, idxWord)
+      val atomCmp = wordOf(fragLine, 4)
       // G6.5h alpha-to-one: replace each target's source alpha with 1.0 in
       // its storage format before blending/storage. Coverage above used the
       // unmodified target-0 alpha.
@@ -2717,6 +2938,14 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         curSrcColor)
       val src64One = Mux(alphaToOne,
         fragColor64 | "hFFFF000000000000".U(64.W), fragColor64)
+      when(atomSerialActive) {
+        // G6.5j.4b strict serial atomic colour RMW (tails, depth/stencil jobs
+        // and out-of-range group fallback lanes). Exact per-fragment order.
+        val atomOut = atomApplyWord(atomDst, fragColor, atomCmp, atomFormat,
+                                    atomOp, curMask)
+        io.mem.req.bits.data := replaceWord(colorLine, idxWord, atomOut)
+        io.mem.req.bits.strb := pixelStrb(curMask, idxWord)
+      }.otherwise {
       when(msaa) {
         // Per-sample colour words: 32-bit formats store one word/sample,
         // RGBA16 stores two words/sample. Only passing covered samples
@@ -2788,10 +3017,24 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           io.mem.req.bits.strb := pixelStrb(strbMask, idxWord)
         }
       }
+      }
       io.mem.req.valid := true.B
       io.mem.req.bits.write := true.B
       io.mem.req.bits.addr := colorLineAddr
-      when(io.mem.req.ready) { state := sColorWrWait }
+      when(io.mem.req.ready) {
+        when(atomSerialActive) {
+          atomLineWrites := atomLineWrites + 1.U
+          atomUpdates := atomUpdates + 1.U
+          when(atomOp === 7.U) {
+            when(atomDst === atomCmp) {
+              atomCasOk := atomCasOk + 1.U
+            }.otherwise {
+              atomCasFail := atomCasFail + 1.U
+            }
+          }
+        }
+        state := sColorWrWait
+      }
     }
 
     is(sColorWrWait) {
@@ -4477,6 +4720,178 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       }
     }
 
+    // -------- G6.5j.4b opt-in bounded per-fragment atomic colour RMW path
+    // Eligible 1x single-target jobs with no depth/stencil process full
+    // 4-fragment groups. Each group loads its four records, checks all lanes
+    // in bounds before any write, loads each unique colour line once (lane
+    // slots 0..3), applies the four atomic ops in strict lane order with
+    // forwarding for shared lines/pixels, and writes each touched unique line
+    // once with the union of lane byte strobes. Out-of-range groups and 1..3
+    // tails fall back to the strict serial atomic path at the same index.
+    is(sAGFragReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := fragBase +
+        ((idx + aRecIdx.pad(32)) << 6)
+      when(io.mem.req.ready) { state := sAGFragWait }
+    }
+
+    is(sAGFragWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        aX(aRecIdx) := wordOf(line, 0)
+        aY(aRecIdx) := wordOf(line, 1)
+        aCmp(aRecIdx) := wordOf(line, 4)
+        aSrc(aRecIdx) := wordOf(line, 6)
+        when(aRecIdx === 3.U) {
+          aRecIdx := 0.U
+          state := sAGCheck
+        }.otherwise {
+          aRecIdx := aRecIdx + 1.U
+          state := sAGFragReq
+        }
+      }
+    }
+
+    is(sAGCheck) {
+      val inBounds = (0 until 4).map(k =>
+        (aX(k) < width.pad(32)) && (aY(k) < height.pad(32)))
+        .reduce(_ && _)
+      when(inBounds) {
+        aStep := 0.U
+        state := sAGLoad
+      }.otherwise {
+        // Whole-group fallback at the same stream index preserves serial
+        // fault 2 and earlier lane partial effects.
+        state := sFragReq
+      }
+    }
+
+    is(sAGLoad) {
+      when(aStep === 4.U) {
+        state := sAGApply
+      }.elsewhen(aFirstV(aStep(1, 0))) {
+        io.mem.req.valid := true.B
+        io.mem.req.bits.addr := aColorLineV(aStep(1, 0))
+        when(io.mem.req.ready) {
+          atomLineLoads := atomLineLoads + 1.U
+          state := sAGLoadWait
+        }
+      }.otherwise {
+        aStep := aStep + 1.U
+      }
+    }
+
+    is(sAGLoadWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        aLineData(aStep(1, 0)) := io.mem.resp.bits.data
+        aStep := aStep + 1.U
+        state := sAGLoad
+      }
+    }
+
+    is(sAGApply) {
+      var after: Seq[UInt] = Seq.empty
+      var dstWords: Seq[UInt] = Seq.empty
+      for (k <- 0 until 4) {
+        val base = (0 until k).foldLeft(aLineData(k)) { (acc, j) =>
+          Mux(aSameColor(k, j), after(j), acc)
+        }
+        val dst = readWord(base, aWordIdxV(k))
+        dstWords = dstWords :+ dst
+        val out = atomApplyWord(dst, aSrc(k), aCmp(k), atomFormat, atomOp,
+                                writeMaskV(0))
+        after = after :+ replaceWord(base, aWordIdxV(k), out)
+      }
+      val maskNz = writeMaskV(0).orR
+      val anySameLine = (for (i <- 0 until 4; j <- i + 1 until 4)
+        yield aSameColor(i, j)).reduce(_ || _)
+      val anySamePixel = (for (i <- 0 until 4; j <- i + 1 until 4)
+        yield aSamePixel(i, j)).reduce(_ || _)
+      when(anySameLine || anySamePixel) {
+        atomHazardGroups := atomHazardGroups + 1.U
+      }
+      when(anySamePixel) { atomCollisions := atomCollisions + 1.U }
+      val unique = PopCount(aFirstV.asUInt).pad(32)
+      atomLineHits := atomLineHits + (4.U - unique)
+      when(maskNz) {
+        atomUpdates := atomUpdates + 4.U
+        when(atomOp === 7.U) {
+          val eqs = VecInit((0 until 4).map(k => dstWords(k) === aCmp(k)))
+          val ok = PopCount(eqs.asUInt).pad(32)
+          atomCasOk := atomCasOk + ok
+          atomCasFail := atomCasFail + (4.U - ok)
+        }
+      }.otherwise {
+        atomMaskSkips := atomMaskSkips + 4.U
+      }
+      atomGroups := atomGroups + 1.U
+      atomFastFrags := atomFastFrags + 4.U
+      for (k <- 0 until 4) {
+        val finalLine = (k + 1 until 4).foldLeft(after(k)) { (acc, j) =>
+          Mux(aSameColor(k, j), after(j), acc)
+        }
+        val strbK = (0 until 4).map { j =>
+          Mux(aSameColor(k, j) && maskNz,
+              pixelStrb(writeMaskV(0), aWordIdxV(j)), 0.U(64.W))
+        }.reduce(_ | _)
+        aLineData(k) := finalLine
+        aStrb(k) := strbK
+        aDirty(k) := aFirstV(k) && maskNz
+      }
+      aStep := 0.U
+      state := sAGWrite
+    }
+
+    is(sAGWrite) {
+      when(aStep === 4.U) {
+        state := sAGAdvance
+      }.elsewhen(aFirstV(aStep(1, 0)) && aDirty(aStep(1, 0))) {
+        io.mem.req.valid := true.B
+        io.mem.req.bits.write := true.B
+        io.mem.req.bits.addr := aColorLineV(aStep(1, 0))
+        io.mem.req.bits.data := aLineData(aStep(1, 0))
+        io.mem.req.bits.strb := aStrb(aStep(1, 0))
+        when(io.mem.req.ready) {
+          atomLineWrites := atomLineWrites + 1.U
+          state := sAGWriteWait
+        }
+      }.otherwise {
+        aStep := aStep + 1.U
+      }
+    }
+
+    is(sAGWriteWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        aStep := aStep + 1.U
+        state := sAGWrite
+      }
+    }
+
+    is(sAGAdvance) {
+      val nextIdx = idx + 4.U
+      passed := passed + 4.U
+      querySamples := querySamples + 4.U
+      when(nextIdx === fragCount) {
+        state := sWFragEnd
+      }.elsewhen(nextIdx + 4.U <= fragCount) {
+        idx := nextIdx
+        aRecIdx := 0.U
+        aStep := 0.U
+        for (k <- 0 until 4) {
+          aDirty(k) := false.B
+          aStrb(k) := 0.U
+        }
+        state := sAGFragReq
+      }.otherwise {
+        // 1..3 trailing records run through the strict serial atomic path.
+        idx := nextIdx
+        state := sFragReq
+      }
+    }
+
     is(sWFragEnd) {
       when(earlyZ && countOut =/= 0.U) {
         state := sEzCountWr
@@ -4499,6 +4914,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       }
       when(wide4Selected) {
         wide4FastJobs := Mux(wide4Groups =/= 0.U, 1.U, 0.U)
+      }
+      when(atomActive) {
+        atomFastJobs := Mux(atomGroups =/= 0.U, 1.U, 0.U)
       }
       when(earlyZ) {
         zShaded := passed
