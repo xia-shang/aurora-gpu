@@ -153,6 +153,15 @@ case class AuroraConfig(
       * CP/CU/graphics hierarchy. The default `false` keeps the legacy private
       * DeviceIommu path and the bypass reset default unchanged. */
     mcuSharedMmu: Boolean = false,
+    /** G6.6q.4b: opt-in bounded MMU-translated texture-address path
+      * (`AURORA_TEX_MMU=1`, requires `useMmu = true`). Texture descriptors may
+      * carry a 16-byte paging extension selecting Sv39 guest-VA translation of
+      * TEX/TLD/TXL texel line addresses through the existing per-CU/shared-MMU
+      * TLB/PWC/walker with descriptor-provided root/ASID/VMID tags. The default
+      * false keeps physical descriptor-computed texture fetching and every
+      * checked-in cycle contract unchanged. Unsupported combinations reject
+      * loudly at descriptor/config/build time. */
+    textureMmu: Boolean = false,
     /** G4.4 continuation: opt-in bounded remote/device-TLB invalidation
       * protocol (`AURORA_TLB_INV=1`). When true [[TlbInvalidation]] and its
       * host window (`DTLB_*`, `0x2100..0x215f`) are elaborated and broadcast
