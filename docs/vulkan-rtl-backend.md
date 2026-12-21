@@ -1372,11 +1372,14 @@ uses `ceil(w/bw)*16` bytes per block row and `ceil(h/bh)` rows, with level 0
 using the descriptor pitch.  The same block geometry/alignment rules apply to all
 footprints in the ICD and RefBackend; partial-footprint image edges use the
 padded `ceil(w/bw) x ceil(h/bh)` grid and decode the whole edge block with
-image-edge clamping.  ASTC copies accept bounded block-aligned partial 2D/array
-subregions, padded row/height strides and edge blocks (image-buffer and
-image-image), including 2D-slice z ranges in ASTC volumes, while BC remains
-full-mip-only and non-standard/HDR/dual-plane volume combinations are rejected
-loudly; Vulkan ASTC HDR (`*_SFLOAT_BLOCK`) formats stay rejected by the ICD.
+image-edge clamping.  G6.6r.2/G6.6r.5 compressed copies accept bounded
+block-aligned partial 2D/array subregions, block-aligned padded row/height
+strides and padded edge blocks (image-buffer and image-image) for both ASTC
+and BC1..BC5 (8-byte BC1/BC4 and 16-byte BC2/BC3/BC5 4x4 blocks, UNORM/sRGB
+exact-format), including 2D-slice z ranges in ASTC volumes; BC compressed 3D
+volumes and non-standard/HDR/dual-plane volume combinations are rejected
+loudly, and Vulkan ASTC HDR (`*_SFLOAT_BLOCK`) formats stay rejected by the
+ICD.
 The `AstcDecode` volume flag accepts only standard 2D footprints 16..43 and
 rejects HDR-profile/HDR blocks, non-standard footprints 44..59, reserved
 60..63 and dual-plane blocks with fault code 1; the exact per-texel bytes are
@@ -1477,7 +1480,7 @@ seamless cross-face cube filtering), anisotropy on compressed/3D volumes,
 and test the SPIR-V `OpImageSampleDref*` path, raw AISA and TMU contract, so
 only the GLSL spelling is absent; G6.6r additionally exercises it through the
 Vulkan ICD via patched SPIR-V), ASTC RGBA16F/HDR float surfaces, 3D ASTC block
-footprints, BC 3D volumes/partial copies, four TMUs/SM, a shared instruction L0/L1 cache,
+footprints, compressed 3D BC volumes, four TMUs/SM, a shared instruction L0/L1 cache,
 MMU-translated texture addresses, MSAA fragment derivatives, and sRGB
 render-target encode. G6.6r.3 supplies the generic four-partition decode path
 (shared/class-M, 4-way hash52 selector and per-partition offsets) on the same
@@ -1888,13 +1891,15 @@ the RTL SimBackend:
 `copy_commands2_rtl` runs `test_copy_commands2 positive` on `ref` and `sim`
 and requires:
 
-- byte-exact concatenated dump (2,336 bytes: buffer copy, padded 2D
+- byte-exact concatenated dump (6,464 bytes: buffer copy, padded 2D
   upload/readback, 3D z-slice copies, BC1 full-mip copy, nearest/linear blits,
-  4×/8× resolves and the storage-image compute readback) with 0 differences;
+  4×/8× resolves, the storage-image compute readback and the G6.6r.5
+  BC1..BC5 partial-copy matrix: padded two-layer uploads/readbacks,
+  image-to-image subrects and padded edge blocks) with 0 differences;
 - one real RTL compute dispatch (`storage_image_rtl`, 1 workgroup × 64 threads,
-  2,025 cycles) between `CopyBufferToImage2` and `CopyImageToBuffer2`;
-- two real RTL ROP resolve jobs (`aurora-rtl: rop 0 fragment(s), ... 921
-  cycles` each for the 4× and 8× 8×8 resolves).
+  3,049 cycles) between `CopyBufferToImage2` and `CopyImageToBuffer2`;
+- two real RTL ROP resolve jobs (`aurora-rtl: rop 0 fragment(s), ... 913
+  cycles` for the 4× and 1,937 cycles for the 8× 8×8 resolves).
 
 Measured CTest wall time on the default `-O0` model: 26.39 s (29.20 s in a
 re-run with `-V`).  The negative matrix stays host-validated at record time
@@ -2017,7 +2022,7 @@ ctest --test-dir build/vulkan -R 'demo_vecadd_sim|demo_saxpy_sim|demo_matmul_sim
 | `demo_saxpy_sim` | same for `saxpy.spv` (4-iteration shader loop) |
 | `demo_matmul_sim` | same for `matmul.spv`, an ordinary 16×16×16 FP32 GEMM (no cooperative matrix): checks all 256 outputs |
 | `sim_backend_unit` | links the ICD libraries directly: compiles `vecadd.spv`, builds the constant bank, dispatches twice through `SimBackend`, verifies 1024/1024 results each time (host-visible updates + new push constants), and checks that oversized blocks / 2-D grids are rejected |
-| `copy_commands2_rtl` | runs the copy2/blit/resolve positive suite on RefBackend and RTL: byte-exact 2,336-byte dump, one real `storage_image_rtl` dispatch (2,025 cycles) and two RTL ROP resolve jobs (921 cycles each for 4×/8× 8×8) |
+| `copy_commands2_rtl` | runs the copy2/blit/resolve positive suite on RefBackend and RTL: byte-exact 6,464-byte dump (including the BC1..BC5 partial-copy matrix), one real `storage_image_rtl` dispatch (3,049 cycles) and two RTL ROP resolve jobs (913/1,937 cycles for 4×/8× 8×8) |
 | `robust_descriptor_rtl` | runs the G5.4 robust buffer access/null descriptor and image descriptor array shader suite on the RTL SimBackend; exact uint words, normalized image bytes, image readback bytes and update-after-bind/variable-count checks must match the host RefBackend expectations; skips 77 without a simulator |
 | `robust_descriptor_host` | same suite on the default RefBackend (fast host validation) |
 | `demo_triangle_rtl` | renders the triangle at 64×64 twice (`ref`, then `sim`), requires the SimBackend device and one `raster`/`shade`/`rop` stage run, and compares the images pixel for pixel (§5) |
@@ -2104,7 +2109,7 @@ Useful environment knobs:
 | Workgroup size | ≤128 threads (4 warps × 32 lanes) with each axis ≤128.  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | Each axis ≤65535 workgroups with total ≤2^32-1. |
 | Shared memory | ≤32 KiB; barriers work (warp-synchronous release); 32-bit and 64-bit `ATOMS`/`ATOM`/`RED` exist in the RTL, and the Vulkan compiler lowers 32/64-bit workgroup atomics (all selectors, `.U64`/`.S64` MIN/MAX) to `ATOMS`.  The RTL `MMAUnit` implements both INT8 `MMA.M16N8K16` and `MMA.M16N8K16.F16`; the Vulkan cooperative-matrix lowering still runs on the reference backend because the `SimBackend` staging sequence is not implemented yet. |
-| Copy/blit/resolve | `VK_KHR_copy_commands2` (core 1.3 + KHR aliases) with buffer copy2, buffer↔image copy2 (2D/array/3D mips/layers/z slices, padded row/height, compressed full mip), image copy2 subregions, bounded nearest/linear RGBA8 blits, and full-image 4×/8× colour `ResolveImage2` on the RTL ROP; copy/blit moves run in the ICD UMA memory glue on both backends. Unsupported formats, aspects, sample counts, transform/pNext chains, overlaps and subresource/strides reject loudly at record time. |
+| Copy/blit/resolve | `VK_KHR_copy_commands2` (core 1.3 + KHR aliases) with buffer copy2, buffer↔image copy2 (2D/array/3D mips/layers/z slices, padded row/height, block-aligned partial BC1..BC5/ASTC compressed subrects and full-mip compressed copies), image copy2 subregions, bounded nearest/linear RGBA8 blits, and full-image 4×/8× colour `ResolveImage2` on the RTL ROP; copy/blit moves run in the ICD UMA memory glue on both backends. Unsupported formats, aspects, sample counts, transform/pNext chains, non-block-aligned/misaligned/out-of-range/overlapping compressed copies, compressed 3D BC volumes, and subresource/strides reject loudly at record time. |
 | Compute RF/operand reads | Default RTL keeps the 32-GPR/lane monolithic operand-read path; the G3.2/G3.1b opt-in banked vector-RF/operand-collector profile (`AURORA_RF_BANKS=2|4|8`, `AURORA_OP_COLLECTOR_ENTRIES=1|2|4`, separate `build/obj_dir_rf/aurora_sim_rf`) preserves word-exact results and exposes `RF_*` evidence, while the default Vulkan SimBackend path and default cycle contracts are unchanged. No 64+ GPR, scalar/SGPR datapath or physical 256 KiB RF is claimed. |
 | Memory ops | 32-bit and smaller loads/stores plus the bounded narrow-address scalar 64-bit `int64_t`/`uint64_t` global/shared loads/stores (little-endian split into two 32-bit word transactions per lane, naturally aligned, non-atomic; 64-bit global line coalescing; 64-bit shared compiler lowering to `LDS.64`/`STS.64` with dynamic index/divergence) and all-selector 64-bit global/shared atomics (`ATOM`/`RED`/`ATOMS` `ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`, `.U64`/`.S64` MIN/MAX; atomic little-endian word-pair RMW, same-line ordering). 128-bit/vector memory (`vec2`/`vec4` at 16 bytes per thread), 16-byte atomics and unimplemented encodings fault/reject loudly. The bounded 64-bit integer ALU slice also executes in the RTL; the default simulator compile mode still uses 32-bit narrow addressing for unchanged behavior. |
 | Bounds checking | The RTL does not bounds-check against Vulkan allocations.  An out-of-range access lands somewhere in the 256 MiB image; only live allocations are copied back, so corruption can be silent.  `RefBackend` remains the bounds-checked reference. |

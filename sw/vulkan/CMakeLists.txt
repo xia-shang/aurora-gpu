@@ -1373,6 +1373,12 @@ set_tests_properties(texture_cube_host PROPERTIES
 add_test(NAME texture_volume_host COMMAND test_textures)
 set_tests_properties(texture_volume_host PROPERTIES
   ENVIRONMENT "AURORA_VK_VOLUME_ONLY=1")
+# G6.6r.5: bounded BC1..BC5 block-aligned partial compressed copies (padded
+# buffer<->image and image<->image subregions, edge blocks, sRGB/UNORM and a
+# loud negative matrix).
+add_test(NAME texture_bcpartial_host COMMAND test_textures)
+set_tests_properties(texture_bcpartial_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_BCPARTIAL_ONLY=1")
 
 add_executable(test_storage_images tests/test_storage_images.cpp)
 target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")

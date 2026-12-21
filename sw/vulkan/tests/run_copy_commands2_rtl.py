@@ -12,6 +12,9 @@ to execute the real RTL paths:
 * the explicit 4x/8x vkCmdResolveImage2 ROP resolve jobs
   (``aurora-rtl: rop``).
 
+The 6,464-byte dump includes the G6.6r.5 BC1..BC5 block-aligned partial-copy
+matrix (padded uploads/readbacks, edge blocks and image-to-image subrects).
+
 Usage: run_copy_commands2_rtl.py <test_copy_commands2> <icd.json> <outdir>
 Exit: 0 pass, 1 failure, 77 skip (no simulator).
 """
@@ -24,7 +27,7 @@ import subprocess
 import sys
 
 TIMEOUT = 3600
-DUMP_BYTES = 2336
+DUMP_BYTES = 6464
 
 
 def skip(message: str) -> "None":
@@ -85,6 +88,10 @@ def main() -> int:
     if rtl_log.count("aurora-rtl: rop") < 2:
         failures.append("RTL run did not execute both explicit resolve ROP "
                         "jobs")
+    for log, backend in ((ref_log, "RefBackend"), (rtl_log, "RTL")):
+        if "BC partial copy matrix: BC1/BC2/BC3 UNORM+sRGB and BC4/BC5" not in log:
+            failures.append(f"{backend} run did not execute the BC partial "
+                            "copy matrix")
 
     ref = open(ref_out, "rb").read() if os.path.exists(ref_out) else b""
     rtl = open(rtl_out, "rb").read() if os.path.exists(rtl_out) else b""

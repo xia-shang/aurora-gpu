@@ -7338,7 +7338,6 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     const uint32_t layer_count = r.imageSubresource.layerCount;
     const uint64_t mip_pitch = image_mip_pitch(image, mip);
     const bool compressed = is_compressed_image_format(image->info.format);
-    const bool astc_compressed = is_astc_image_format(image->info.format);
     const uint32_t bpp = format_bytes_per_pixel(image->info.format);
     const uint32_t block_bytes =
         compressed ? compressed_block_bytes(image->info.format) : 0;
@@ -7350,9 +7349,13 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
                    : static_cast<uint64_t>(width) * bpp;
     const uint64_t rows =
         compressed ? format_row_count(image->info.format, height) : height;
+    // BC1..BC5 and ASTC share the bounded compressed-copy contract: the
+    // optional bufferRowLength/bufferImageHeight are in image texels, must be
+    // block-aligned, and stride the buffer in whole blocks (8/16 bytes for
+    // BC1/BC4 or BC2/BC3/BC5, 16 bytes for ASTC).
     const uint64_t buffer_row_bytes =
         compressed
-            ? (astc_compressed && r.bufferRowLength != 0
+            ? (r.bufferRowLength != 0
                    ? static_cast<uint64_t>(r.bufferRowLength / block_w) *
                          block_bytes
                    : row_bytes)
@@ -7362,7 +7365,7 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     const uint64_t slice_stride =
         compressed
             ? buffer_row_bytes *
-                  (astc_compressed && r.bufferImageHeight != 0
+                  (r.bufferImageHeight != 0
                        ? static_cast<uint64_t>(r.bufferImageHeight / block_h)
                        : rows)
             : buffer_row_bytes *
@@ -16403,35 +16406,32 @@ bool image_copy_side_valid(const VkImage_T* image,
         return false;
     }
     if (is_compressed_image_format(image->info.format)) {
-        if (!is_astc_image_format(image->info.format)) {
-            if (offset.x != 0 || offset.y != 0 || extent.width != mip_w ||
-                extent.height != mip_h ||
-                (volume && (offset.z != 0 || extent.depth != mip_d))) {
-                ICD_ERROR("%s: region %u %s BC compressed copies must cover "
-                          "the full mip level at zero offsets", what, index,
-                          side);
-                return false;
-            }
-        } else {
-            uint32_t bw = 4, bh = 4;
-            compressed_block_dims(image->info.format, &bw, &bh);
-            if (offset.x % static_cast<int>(bw) != 0 ||
-                offset.y % static_cast<int>(bh) != 0) {
-                ICD_ERROR("%s: region %u %s ASTC offset (%d,%d) must be "
-                          "block-aligned (%ux%u)", what, index, side,
-                          offset.x, offset.y, bw, bh);
-                return false;
-            }
-            if ((extent.width % bw != 0 &&
-                 static_cast<uint64_t>(offset.x) + extent.width != mip_w) ||
-                (extent.height % bh != 0 &&
-                 static_cast<uint64_t>(offset.y) + extent.height != mip_h)) {
-                ICD_ERROR("%s: region %u %s ASTC extent %ux%u is not a "
-                          "multiple of the %ux%u block and does not end at "
-                          "the mip edge", what, index, side, extent.width,
-                          extent.height, bw, bh);
-                return false;
-            }
+        if (volume && !is_astc_image_format(image->info.format)) {
+            ICD_ERROR("%s: region %u %s BC compressed 3D volume copies are "
+                      "not supported", what, index, side);
+            return false;
+        }
+        uint32_t bw = 4, bh = 4;
+        compressed_block_dims(image->info.format, &bw, &bh);
+        // G6.6r.2/G6.6r.5 bounded compressed partial copies (BC1..BC5 and
+        // ASTC): block-aligned offsets and extents that are either a whole
+        // number of blocks or end at the mip edge (padded edge blocks).
+        if (offset.x % static_cast<int>(bw) != 0 ||
+            offset.y % static_cast<int>(bh) != 0) {
+            ICD_ERROR("%s: region %u %s compressed offset (%d,%d) must be "
+                      "block-aligned (%ux%u)", what, index, side, offset.x,
+                      offset.y, bw, bh);
+            return false;
+        }
+        if ((extent.width % bw != 0 &&
+             static_cast<uint64_t>(offset.x) + extent.width != mip_w) ||
+            (extent.height % bh != 0 &&
+             static_cast<uint64_t>(offset.y) + extent.height != mip_h)) {
+            ICD_ERROR("%s: region %u %s compressed extent %ux%u is not a "
+                      "multiple of the %ux%u block and does not end at the "
+                      "mip edge", what, index, side, extent.width,
+                      extent.height, bw, bh);
+            return false;
         }
     }
     span->mip = mip;
@@ -16681,60 +16681,47 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
             return false;
         }
         if (compressed) {
-            if (!astc_compressed) {
-                // BC copies remain bounded to full-mip, unpadded copies.
-                if (r.imageOffset.x != 0 || r.imageOffset.y != 0 ||
-                    r.imageExtent.width != mip_w ||
-                    r.imageExtent.height != mip_h ||
-                    (volume && (r.imageOffset.z != 0 ||
-                                r.imageExtent.depth != mip_d)) ||
-                    r.bufferRowLength != 0 || r.bufferImageHeight != 0) {
-                    ICD_ERROR("%s: region %u BC compressed copies must cover "
-                              "the full mip level with zero offsets, "
-                              "bufferRowLength=0 and bufferImageHeight=0",
-                              what, i);
-                    return false;
-                }
-            } else {
-                // G6.6r.2/G6.6r.4 bounded ASTC partial compressed copies:
-                // block-aligned offsets, extents multiple of the block or
-                // ending at the mip edge, optional block-aligned padded
-                // row/height.  Volumes may upload arbitrary z-slice ranges
-                // (imageOffset.z/imageExtent.depth) of the mip.
-                if (r.imageOffset.x % block_w != 0 ||
-                    r.imageOffset.y % block_h != 0) {
-                    ICD_ERROR("%s: region %u ASTC partial copy offset (%d,%d) "
-                              "must be block-aligned (%ux%u) on 2D/array/3D "
-                              "images", what, i, r.imageOffset.x,
-                              r.imageOffset.y, block_w, block_h);
-                    return false;
-                }
-                if ((r.imageExtent.width % block_w != 0 &&
-                     static_cast<uint64_t>(r.imageOffset.x) +
-                             r.imageExtent.width != mip_w) ||
-                    (r.imageExtent.height % block_h != 0 &&
-                     static_cast<uint64_t>(r.imageOffset.y) +
-                             r.imageExtent.height != mip_h)) {
-                    ICD_ERROR("%s: region %u ASTC partial extent %ux%u is not "
-                              "a multiple of the %ux%u block and does not "
-                              "end at the mip edge", what, i,
-                              r.imageExtent.width, r.imageExtent.height,
-                              block_w, block_h);
-                    return false;
-                }
-                if ((r.bufferRowLength != 0 &&
-                     (r.bufferRowLength % block_w != 0 ||
-                      r.bufferRowLength < r.imageExtent.width)) ||
-                    (r.bufferImageHeight != 0 &&
-                     (r.bufferImageHeight % block_h != 0 ||
-                      r.bufferImageHeight < r.imageExtent.height))) {
-                    ICD_ERROR("%s: region %u ASTC bufferRowLength=%u / "
-                              "bufferImageHeight=%u must be 0 or "
-                              "block-aligned and >= the extent",
-                              what, i, r.bufferRowLength,
-                              r.bufferImageHeight);
-                    return false;
-                }
+            if (volume && !astc_compressed) {
+                ICD_ERROR("%s: region %u BC compressed 3D volume copies are "
+                          "not supported", what, i);
+                return false;
+            }
+            // G6.6r.2/G6.6r.4/G6.6r.5 bounded compressed partial copies
+            // (BC1..BC5 and ASTC): block-aligned offsets, extents multiple of
+            // the block or ending at the mip edge, optional block-aligned
+            // padded row/height.  Standard 2D ASTC volumes may also upload
+            // arbitrary z-slice ranges (imageOffset.z/imageExtent.depth).
+            if (r.imageOffset.x % static_cast<int>(block_w) != 0 ||
+                r.imageOffset.y % static_cast<int>(block_h) != 0) {
+                ICD_ERROR("%s: region %u compressed partial copy offset "
+                          "(%d,%d) must be block-aligned (%ux%u)", what, i,
+                          r.imageOffset.x, r.imageOffset.y, block_w, block_h);
+                return false;
+            }
+            if ((r.imageExtent.width % block_w != 0 &&
+                 static_cast<uint64_t>(r.imageOffset.x) +
+                         r.imageExtent.width != mip_w) ||
+                (r.imageExtent.height % block_h != 0 &&
+                 static_cast<uint64_t>(r.imageOffset.y) +
+                         r.imageExtent.height != mip_h)) {
+                ICD_ERROR("%s: region %u compressed partial extent %ux%u is "
+                          "not a multiple of the %ux%u block and does not "
+                          "end at the mip edge", what, i,
+                          r.imageExtent.width, r.imageExtent.height,
+                          block_w, block_h);
+                return false;
+            }
+            if ((r.bufferRowLength != 0 &&
+                 (r.bufferRowLength % block_w != 0 ||
+                  r.bufferRowLength < r.imageExtent.width)) ||
+                (r.bufferImageHeight != 0 &&
+                 (r.bufferImageHeight % block_h != 0 ||
+                  r.bufferImageHeight < r.imageExtent.height))) {
+                ICD_ERROR("%s: region %u compressed bufferRowLength=%u / "
+                          "bufferImageHeight=%u must be 0 or block-aligned "
+                          "and >= the extent", what, i, r.bufferRowLength,
+                          r.bufferImageHeight);
+                return false;
             }
         } else {
             if (r.bufferRowLength != 0 &&
@@ -16764,7 +16751,7 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
                        : static_cast<uint64_t>(r.imageExtent.width) * bpp;
         const uint64_t row_stride =
             compressed
-                ? (astc_compressed && r.bufferRowLength != 0
+                ? (r.bufferRowLength != 0
                        ? static_cast<uint64_t>(r.bufferRowLength / block_w) *
                              block_bytes
                        : row_bytes)
@@ -16777,7 +16764,7 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
                        : static_cast<uint64_t>(r.imageExtent.height);
         const uint64_t slice_rows =
             compressed
-                ? (astc_compressed && r.bufferImageHeight != 0
+                ? (r.bufferImageHeight != 0
                        ? static_cast<uint64_t>(r.bufferImageHeight / block_h)
                        : rows)
                 : static_cast<uint64_t>(r.bufferImageHeight
@@ -16908,6 +16895,13 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
     dst_spans.reserve(regions.size());
     for (uint32_t i = 0; i < regions.size(); ++i) {
         const ImageCopyRegion& r = regions[i];
+        if (r.src_subresource.layerCount != r.dst_subresource.layerCount) {
+            ICD_ERROR("%s: region %u source layerCount %u differs from "
+                      "destination layerCount %u", what, i,
+                      r.src_subresource.layerCount,
+                      r.dst_subresource.layerCount);
+            return false;
+        }
         ImageRectSpan ss, ds;
         if (!image_copy_side_valid(src, r.src_subresource, r.src_offset,
                                    r.extent, what, i, "source", &ss) ||
