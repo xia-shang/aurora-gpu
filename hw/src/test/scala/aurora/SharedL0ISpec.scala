@@ -33,6 +33,26 @@ class SharedL0ISpec extends FunSuite {
     assertEquals(twoCu.numCU, 2)
   }
 
+  test("sharedHier combines the shared L0/L1T and L0I hierarchies") {
+    val c = AuroraConfig(numCU = 2, clusterCUs = 2, sharedL1t = true,
+      sharedL0t = true, sharedL0i = true, sharedHier = true,
+      tmuSlices = 4, warpsPerCU = 2)
+    assertEquals(c.sharedHier, true)
+    assertEquals(c.sharedL1t, true)
+    assertEquals(c.sharedL0t, true)
+    assertEquals(c.sharedL0i, true)
+    intercept[IllegalArgumentException] {
+      AuroraConfig(sharedL1t = true, sharedL0t = true, sharedL0i = true,
+        sharedHier = true, sharedL0iBytes = 100)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(sharedL1t = true, sharedL0i = true, sharedHier = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(sharedL1t = true, sharedL0t = true, sharedHier = true)
+    }
+  }
+
   test("negative L0I configurations and unsupported combinations are rejected loudly") {
     intercept[IllegalArgumentException] {
       AuroraConfig(sharedL0i = true, sharedL0iWays = 3)

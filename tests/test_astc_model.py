@@ -105,6 +105,72 @@ class TestAstcBreadth(unittest.TestCase):
                     astc.decode(16, blk, 0, 0)
                 self.assertEqual(astc.decode(16, blk, 0, 0, hdr=True), want)
 
+    def test_hdr_rgba16f_f16_readback_and_conversion(self) -> None:
+        expected = {
+            "hdr_cem2_4x4": (0x20F2, 0x20F2, 0x20F2, 0x3C00),
+            "hdr_cem3_4x4": (0x366B, 0x366B, 0x366B, 0x3C00),
+            "hdr_cem7_4x4": (0x4DB4, 0x2751, 0x0FF1, 0x3C00),
+            "hdr_cem11_4x4": (0x2E07, 0x2C31, 0x28E1, 0x3C00),
+            "hdr_cem14_4x4": (0x3B20, 0x37AF, 0x38E5, 0x3677),
+            "hdr_cem15_4x4": (0x3B20, 0x37AF, 0x38E5, 0x61AE),
+            "hdr_cem15_alpha_4x4": (0x3B20, 0x3787, 0x38E5, 0x29AE),
+            "hdr_void_4x4": (0x3C00, 0x3800, 0x3400, 0x0000),
+        }
+        for i, fp in enumerate((16, 18, 20, 22, 24, 26, 28, 30, 32, 34,
+                                36, 38, 40, 42)):
+            self.assertEqual(astc.block_dims(64 + i), astc.block_dims(fp))
+            self.assertEqual(astc.block_dims(78 + i), astc.block_dims(fp))
+        for name, want in expected.items():
+            blk = bytes.fromhex(HDR_BLOCKS[name][0])
+            self.assertEqual(astc.decode_hdr_f16(64, blk, 0, 0), want)
+            self.assertEqual(astc.decode_hdr_f16(16, blk, 0, 0), want)
+            # Volume HDR IDs decode the same texel on the slice contract.
+            self.assertEqual(astc.decode_hdr_f16(78, blk, 0, 0, volume=True),
+                             want)
+        mix = bytes.fromhex(CEM8_MIXED)
+        self.assertEqual(astc.decode_hdr_f16(64, mix, 0, 0),
+                         (0x3B37, 0x3105, 0x3388, 0x3C00))
+        four = bytes.fromhex(HDR_FOUR_PART)
+        self.assertEqual(astc.decode_hdr_f16(64, four, 2, 1),
+                         (0x31C0, 0x31C0, 0x31C0, 0x3C00))
+        self.assertEqual(astc.half_to_f32_bits(0x3C00), 0x3F800000)
+        self.assertEqual(astc.half_to_f32_bits(0x0000), 0x00000000)
+        self.assertEqual(astc.half_to_f32_bits(0x8000), 0x80000000)
+        self.assertEqual(astc.half_to_f32_bits(0x0001), 0x33800000)
+        self.assertEqual(astc.half_to_f32_bits(0x7C00), 0x7F800000)
+        self.assertEqual(astc.half_to_f32_bits(0x7E01), 0x7FC02000)
+        for c, half in ((0, 0x0000), (1, 0x0100), (2, 0x0200),
+                        (3, 0x0300), (4, 0x0400), (32, 0x1000),
+                        (1024, 0x2400), (32768, 0x3800), (65535, 0x3C00)):
+            self.assertEqual(astc.unorm16_to_half(c), half)
+        for hx, want in ((64, (2, 2, 2, 255)),):
+            # LDR endpoint blocks remain valid in the HDR f16 decode.
+            self.assertEqual(astc.decode_hdr_f16(hx, mix, 0, 0),
+                             (0x3B37, 0x3105, 0x3388, 0x3C00))
+
+    def test_hdr_rgba16f_and_bc6_bc7_loud_rejections(self) -> None:
+        text = (ROOT / "tests/astc_test_blocks.h").read_text(encoding="utf-8")
+        pat = re.compile(
+            r'\{"([^"]+)",\s*(\d+),\s*(\d+),\s*(\d+),\s*"([0-9a-f]+)",'
+            r'\s*(true|false)\}')
+        by_name = {m.group(1): bytes.fromhex(m.group(5))
+                   for m in pat.finditer(text)}
+        for name in ("cem12_dualplane_4x4", "two_part_dualplane_4x4"):
+            with self.assertRaises(astc.AstcError):
+                astc.decode_hdr_f16(64, by_name[name], 0, 0)
+        for fmt in (44, 58, 60, 63, 92, 93, 94, 95):
+            with self.assertRaises(ValueError):
+                astc.decode_hdr_f16(fmt, bytes.fromhex(CEM8_MIXED), 0, 0)
+        with self.assertRaises(ValueError):
+            astc.decode_hdr_f16(78, bytes.fromhex(CEM8_MIXED), 0, 0)
+        with self.assertRaises(astc.AstcError):
+            astc.decode_hdr_f16(64, bytes.fromhex(CEM8_MIXED), 0, 0,
+                                volume=True)
+        with self.assertRaises(astc.AstcError):
+            astc.decode_hdr_f16(64, bytes(15), 0, 0)
+        with self.assertRaises(ValueError):
+            astc.decode_hdr_f16(64, bytes.fromhex(CEM8_MIXED), 4, 0)
+
     def test_reserved_footprint_ids_rejected(self) -> None:
         for fmt in (60, 61, 62, 63):
             with self.subTest(fmt=fmt):

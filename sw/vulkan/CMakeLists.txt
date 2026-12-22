@@ -1557,6 +1557,14 @@ if(AURORA_TMU_SLICES_SIM)
 else()
   set(AURORA_TMU_SLICES_SIM_BIN "${AURORA_ROOT}/build/obj_dir_tmu4/aurora_sim")
 endif()
+# G6.9g/rptmux opt-in physical 4-TMU/SM sampler replication simulator.
+set(AURORA_PHYS_TMU_SIM "" CACHE FILEPATH
+    "Path to the opt-in physical 4-TMU aurora_sim (optional)")
+if(AURORA_PHYS_TMU_SIM)
+  set(AURORA_PHYS_TMU_SIM_BIN "${AURORA_PHYS_TMU_SIM}")
+else()
+  set(AURORA_PHYS_TMU_SIM_BIN "${AURORA_ROOT}/build/obj_dir_phys_tmu/aurora_sim")
+endif()
 # G6.6q.3 opt-in shared read-only L0 texture cache simulator (layered over the
 # shared L1T hierarchy; default build combines it with four requester slices).
 set(AURORA_TMU_L0_SIM "" CACHE FILEPATH
@@ -2950,6 +2958,37 @@ if(Python3_Interpreter_FOUND)
             "${AURORA_ROOT}/tests/run_tex_slices_sim.py"
             --sim "${AURORA_TMU_SLICES_SIM_BIN}")
   set_tests_properties(texture_tmu_slices_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+
+  # G6.9g/rptmux 8-requester shared cache scale-out benches: L1T plus the L0
+  # texture and L0 instruction wrappers (wide 2-CU / multi-requester; default
+  # 4-port profile and contracts unchanged).
+  add_test(NAME texture_shared_l1t_scale8_rtl
+    COMMAND "${AURORA_ROOT}/tests/tmu/run_shared8.sh")
+  set_tests_properties(texture_shared_l1t_scale8_rtl PROPERTIES
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
+
+  # G6.9g/rptmux physical 4-TMU/SM sampler replication: config contract,
+  # standalone four-sampler/arbiter bench and top-level raw differential
+  # against the same emulator output (TMU_SLICE per-slot == per-TMU counters).
+  add_test(NAME texture_tmu_physical_config
+    COMMAND "${AURORA_ROOT}/scripts/sbt.sh" hw
+            "testOnly aurora.TmuPhysicalSpec")
+  set_tests_properties(texture_tmu_physical_config PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    TIMEOUT 1200)
+  add_test(NAME texture_tmu_physical_unit
+    COMMAND "${AURORA_ROOT}/tests/tmu/run_physical.sh")
+  set_tests_properties(texture_tmu_physical_unit PROPERTIES
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
+  add_test(NAME texture_tmu_physical_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_tex_slices_sim.py"
+            --sim "${AURORA_PHYS_TMU_SIM_BIN}")
+  set_tests_properties(texture_tmu_physical_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
 

@@ -1658,8 +1658,10 @@ void test_validation(GfxContext& ctx) {
         return;
     }
     VkImageView d24_view2 = VK_NULL_HANDLE, d24_res_view2 = VK_NULL_HANDLE;
+    VkImageView c4_view2 = VK_NULL_HANDLE;
     if (!create_extra_view(ctx, d24, &d24_view2) ||
-        !create_extra_view(ctx, d24_res, &d24_res_view2)) {
+        !create_extra_view(ctx, d24_res, &d24_res_view2) ||
+        !create_extra_view(ctx, c4, &c4_view2)) {
         EXPECT(false, "validation extra views created");
         return;
     }
@@ -1783,6 +1785,14 @@ void test_validation(GfxContext& ctx) {
         ca.resolveImageView = res_badlay.view;
         ca.resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkRenderingInfo ri = base_ri(&ca, 1);
+        try_bad(ri);
+    }
+    // G6.9g.4 S3.2: aliased colour attachments (distinct views of the same
+    // image) are rejected loudly instead of silently corrupting MRT output.
+    {
+        VkRenderingAttachmentInfo ca[2] = {make_attr(c4.view),
+                                           make_attr(c4_view2)};
+        VkRenderingInfo ri = base_ri(ca, 2);
         try_bad(ri);
     }
     // Combined depth/stencil attachment errors.
@@ -1994,6 +2004,7 @@ void test_validation(GfxContext& ctx) {
            "combined D24S8 depth/stencil pipeline accepted");
     std::printf("dynamic_rendering_resolve: validation matrix PASS\n");
 
+    if (c4_view2) vkDestroyImageView(ctx.device, c4_view2, nullptr);
     if (d24_res_view2) vkDestroyImageView(ctx.device, d24_res_view2, nullptr);
     if (d24_view2) vkDestroyImageView(ctx.device, d24_view2, nullptr);
     destroy_image(ctx, &d24_1x);

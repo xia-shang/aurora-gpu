@@ -36,11 +36,82 @@
 namespace aurora {
 namespace tex {
 
+struct AstcF16 {
+    uint16_t r = 0;
+    uint16_t g = 0;
+    uint16_t b = 0;
+    uint16_t a = 0;
+};
+
 inline bool is_astc_format(uint32_t fmt) { return fmt >= 16 && fmt <= 59; }
+inline bool is_astc_hdr_f16_format(uint32_t fmt) {
+    return fmt >= 64 && fmt <= 91;
+}
+inline bool is_astc_hdr_f16_volume_format(uint32_t fmt) {
+    return fmt >= 78 && fmt <= 91;
+}
+
+// Additive internal IDs 64..77 (2D) and 78..91 (2D-slice volumes) map each of
+// the 14 standard 2D footprints to the HDR RGBA16F contract.
+inline uint32_t astc_hdr_f16_std_format(uint32_t fmt) {
+    if (fmt >= 64 && fmt <= 77)
+        return 16u + 2u * (fmt - 64u);
+    if (fmt >= 78 && fmt <= 91)
+        return 16u + 2u * (fmt - 78u);
+    return fmt;
+}
 
 // Standard 2D ASTC footprints allowed in bounded 2D-slice 3D volumes.
 inline bool is_astc_volume_format(uint32_t fmt) {
     return fmt >= 16 && fmt <= 43;
+}
+
+// Exact UNORM16 (C/65536) -> binary16 round-to-nearest-even.
+inline uint16_t astc_unorm16_to_half(uint32_t c) {
+    c &= 0xFFFFu;
+    if (c == 0u) return 0u;
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < 16u; ++i)
+        if ((c >> i) & 1u) k = i;
+    if (k <= 1u) return static_cast<uint16_t>((c << 8) & 0x3FFu);
+    uint32_t e = k - 1u;
+    uint32_t r = c - (1u << k);
+    uint32_t m;
+    if (k <= 10u) {
+        m = r << (10u - k);
+    } else {
+        const uint32_t sh = k - 10u;
+        uint32_t q = r >> sh;
+        const uint32_t rem = r & ((1u << sh) - 1u);
+        const uint32_t half = 1u << (sh - 1u);
+        if (rem > half || (rem == half && (q & 1u))) q += 1u;
+        if (q == 1024u) {
+            q = 0u;
+            e += 1u;
+        }
+        m = q;
+    }
+    return static_cast<uint16_t>(((e & 0x1Fu) << 10) | (m & 0x3FFu));
+}
+
+// Exact binary16 -> binary32 bit conversion (no host float ops).
+inline uint32_t astc_half_to_f32(uint32_t h) {
+    h &= 0xFFFFu;
+    const uint32_t sign = (h >> 15) & 1u;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return sign << 31;
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < 10u; ++i)
+            if ((mant >> i) & 1u) k = i;
+        const uint32_t f_exp = k + 103u;
+        const uint32_t f_mant = (mant << (23u - k)) & 0x7FFFFFu;
+        return (sign << 31) | (f_exp << 23) | f_mant;
+    }
+    if (exp == 31u)
+        return (sign << 31) | (0xFFu << 23) | (mant << 13);
+    return (sign << 31) | ((exp + 112u) << 23) | (mant << 13);
 }
 
 inline void astc_block_dims(uint32_t fmt, uint32_t* bw, uint32_t* bh) {
@@ -966,15 +1037,27 @@ inline uint32_t astc_select_partition(uint32_t seed, uint32_t x, uint32_t y,
 // exact LNS->FP16->saturating-UNORM8 output; it is not an RGBA16F surface.
 // volume selects the bounded 2D-slice volume contract (standard 2D footprints
 // only, no HDR profile/HDR blocks and no dual-plane blocks).
-inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
-                        uint32_t y, Rgba8* out, bool hdr_profile = false,
-                        bool volume = false) {
-    if (!is_astc_format(fmt)) return false;
-    if (volume && (hdr_profile || !is_astc_volume_format(fmt))) return false;
+inline bool decode_astc_ext(uint32_t fmt, const uint8_t* block, uint32_t x,
+                            uint32_t y, Rgba8* out, AstcF16* outf16,
+                            bool hdr_profile, bool volume, bool f16) {
+    if (f16) {
+        if (!is_astc_hdr_f16_format(fmt) &&
+            !(fmt >= 16u && fmt <= 43u))
+            return false;
+        if (volume && !is_astc_hdr_f16_volume_format(fmt)) return false;
+        if (!volume && is_astc_hdr_f16_volume_format(fmt)) return false;
+    } else {
+        if (!is_astc_format(fmt)) return false;
+        if (volume &&
+            (hdr_profile || !is_astc_volume_format(fmt)))
+            return false;
+    }
+    const uint32_t std_fmt = f16 ? astc_hdr_f16_std_format(fmt) : fmt;
     uint32_t bw, bh;
-    astc_block_dims(fmt, &bw, &bh);
+    astc_block_dims(std_fmt, &bw, &bh);
     if (x >= bw || y >= bh) return false;
-    const bool srgb = (fmt & 1u) != 0 && !hdr_profile;
+    const bool srgb = (std_fmt & 1u) != 0 &&
+                      !hdr_profile && !f16;
     AstcBits bb;
     std::memcpy(&bb.lo, block, 8);
     std::memcpy(&bb.hi, block + 8, 8);
@@ -983,7 +1066,7 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
         // Void-extent block: bits10..11 reserved must be 1, bit9 selects HDR.
         if (bb.get(10, 2) != 3u) return false;
         const bool hdr_void = bb.get(9, 1) != 0u;
-        if (hdr_void && !hdr_profile) return false;
+        if (hdr_void && !hdr_profile && !f16) return false;
         const uint32_t min_s = bb.get(12, 13);
         const uint32_t max_s = bb.get(25, 13);
         const uint32_t min_t = bb.get(38, 13);
@@ -992,12 +1075,25 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
               max_t == 0x1FFFu)) {
             if (min_s >= max_s || min_t >= max_t) return false;
         }
+        const uint32_t raw[4] = {bb.get(64, 16), bb.get(80, 16),
+                                 bb.get(96, 16), bb.get(112, 16)};
+        if (f16) {
+            const uint32_t ldr[4] = {bb.get(72, 8), bb.get(88, 8),
+                                     bb.get(104, 8), bb.get(120, 8)};
+            outf16->r = static_cast<uint16_t>(
+                hdr_void ? raw[0] : astc_unorm16_to_half((ldr[0] << 8) | ldr[0]));
+            outf16->g = static_cast<uint16_t>(
+                hdr_void ? raw[1] : astc_unorm16_to_half((ldr[1] << 8) | ldr[1]));
+            outf16->b = static_cast<uint16_t>(
+                hdr_void ? raw[2] : astc_unorm16_to_half((ldr[2] << 8) | ldr[2]));
+            outf16->a = static_cast<uint16_t>(
+                hdr_void ? raw[3] : astc_unorm16_to_half((ldr[3] << 8) | ldr[3]));
+            return true;
+        }
         if (hdr_void) {
             const uint32_t cols[4] = {
-                astc_half_to_unorm8(bb.get(64, 16)),
-                astc_half_to_unorm8(bb.get(80, 16)),
-                astc_half_to_unorm8(bb.get(96, 16)),
-                astc_half_to_unorm8(bb.get(112, 16)),
+                astc_half_to_unorm8(raw[0]), astc_half_to_unorm8(raw[1]),
+                astc_half_to_unorm8(raw[2]), astc_half_to_unorm8(raw[3]),
             };
             out->r = static_cast<uint8_t>(cols[0]);
             out->g = static_cast<uint8_t>(cols[1]);
@@ -1017,7 +1113,7 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
     astc_parse_block_mode(mode, bw, bh, &bm, &valid);
     if (!valid) return false;
     if (bm.Ww > bw || bm.Wh > bh || bm.Ww == 0 || bm.Wh == 0) return false;
-    if (volume && bm.dual) return false;
+    if ((volume || f16) && bm.dual) return false;
     uint32_t trits = 0, quints = 0, wbits = 0;
     if (!astc_weight_range(bm.P, bm.rho, &trits, &quints, &wbits))
         return false;
@@ -1068,7 +1164,7 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
         total_vals += ep_counts[i];
     }
     auto cem_ok = [&](uint32_t c) {
-        return hdr_profile || astc_ldr_cem(c);
+        return hdr_profile || f16 || astc_ldr_cem(c);
     };
     for (uint32_t i = 0; i < part_count; ++i)
         if (!cem_ok(cems[i])) return false;
@@ -1163,29 +1259,55 @@ inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
     }
     int e0[4], e1[4];
     bool lns[4];
-    if (!astc_decode_endpoints_ext(cem_sel, vals, srgb, hdr_profile, e0, e1,
-                                   lns))
+    if (!astc_decode_endpoints_ext(cem_sel, vals, srgb,
+                                   hdr_profile || f16, e0, e1, lns))
         return false;
     const uint32_t w0 = plane_weights[0];
     const uint32_t w1 = bm.planes == 2 ? plane_weights[1] : w0;
     uint8_t outc[4];
+    uint16_t outf[4];
     for (uint32_t ch = 0; ch < 4; ++ch) {
         const uint32_t w = (bm.planes == 2 && ch == ccs) ? w1 : w0;
         const uint32_t C = (static_cast<uint32_t>(e0[ch]) * (64u - w) +
                             static_cast<uint32_t>(e1[ch]) * w + 32u) >>
                            6;
-        if (lns[ch]) {
+        if (f16) {
+            outf[ch] = static_cast<uint16_t>(
+                lns[ch] ? astc_lns_to_half(C) : astc_unorm16_to_half(C));
+        } else if (lns[ch]) {
             outc[ch] = static_cast<uint8_t>(astc_half_to_unorm8(
                 astc_lns_to_half(C)));
         } else {
             outc[ch] = static_cast<uint8_t>((C >> 8) & 0xFFu);
         }
     }
-    out->r = outc[0];
-    out->g = outc[1];
-    out->b = outc[2];
-    out->a = outc[3];
+    if (f16) {
+        outf16->r = outf[0];
+        outf16->g = outf[1];
+        outf16->b = outf[2];
+        outf16->a = outf[3];
+    } else {
+        out->r = outc[0];
+        out->g = outc[1];
+        out->b = outc[2];
+        out->a = outc[3];
+    }
     return true;
+}
+
+inline bool decode_astc(uint32_t fmt, const uint8_t* block, uint32_t x,
+                        uint32_t y, Rgba8* out, bool hdr_profile = false,
+                        bool volume = false) {
+    return decode_astc_ext(fmt, block, x, y, out, nullptr, hdr_profile,
+                           volume, false);
+}
+
+inline bool decode_astc_hdr_f16(uint32_t fmt, const uint8_t* block,
+                                uint32_t x, uint32_t y, AstcF16* out,
+                                bool volume = false) {
+    if (!out) return false;
+    return decode_astc_ext(fmt, block, x, y, nullptr, out, true, volume,
+                           true);
 }
 
 }  // namespace tex

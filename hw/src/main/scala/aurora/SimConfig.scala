@@ -35,8 +35,11 @@ object SimConfig {
     // keeps the checked-in one-TMU-per-CU model and 2-warp fast CU unchanged.
     val simTmu4 = sys.env.get("AURORA_TMU4")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G6.9g/rptmux opt-in physical 4-TMU/SM sampler replication
+    // (`AURORA_PHYS_TMU=4`). Default 1 preserves the single shared sampler.
+    val simPhysTmu = sys.env.get("AURORA_PHYS_TMU").map(_.toInt).getOrElse(1)
     val simTmuSlices = sys.env.get("AURORA_TMU_SLICES").map(_.toInt)
-      .getOrElse(if (simTmu4) 4 else 1)
+      .getOrElse(if (simTmu4 || simPhysTmu == 4) 4 else 1)
     val simWarps = sys.env.get("AURORA_WARPS").map(_.toInt)
       .getOrElse(if (simWide) 4 else 2)
     val simCus = sys.env.get("AURORA_NUM_CU").map(_.toInt)
@@ -150,7 +153,9 @@ object SimConfig {
     // shared L1T hierarchy. Enabling L0T implies shared L1T so the profile is
     // always a coherent two-level hierarchy; geometry overrides are bounded
     // by AuroraConfig.
-    val simSharedL0t = sys.env.get("AURORA_SHARED_L0T")
+    val simSharedHier = sys.env.get("AURORA_SHARED_HIER")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simSharedL0t = simSharedHier || sys.env.get("AURORA_SHARED_L0T")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simSharedL0tBytes = sys.env.get("AURORA_SHARED_L0T_BYTES")
       .map(_.toInt).getOrElse(2 * 1024)
@@ -160,7 +165,8 @@ object SimConfig {
       .map(_.toInt).getOrElse(2)
     // G6.6q.4a opt-in shared read-only L0 instruction-line cache over CU
     // instruction fetch.  Separate profile and bounded geometry overrides.
-    val simSharedL0i = sys.env.get("AURORA_SHARED_L0I")
+    // G6.9g/rptmux opt-in combined shared L0T/L1T + shared L0I hierarchy.
+    val simSharedL0i = simSharedHier || sys.env.get("AURORA_SHARED_L0I")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simSharedL0iBytes = sys.env.get("AURORA_SHARED_L0I_BYTES")
       .map(_.toInt).getOrElse(2 * 1024)
@@ -169,7 +175,7 @@ object SimConfig {
     val simSharedL0iMshrs = sys.env.get("AURORA_SHARED_L0I_MSHRS")
       .map(_.toInt).getOrElse(2)
     // L0T is always layered over the shared L1T service.
-    val simSharedL1tEff = simSharedL1t || simSharedL0t
+    val simSharedL1tEff = simSharedL1t || simSharedL0t || simSharedHier
     // The synthesis default is 2 CUs x 4 warps in one 2-CU shader cluster;
     // the fast simulation model is pinned to one CU so the Verilator C++
     // stays inside the host budget. The wide simulation profile changes all
@@ -198,11 +204,13 @@ object SimConfig {
       sharedL1tWays = simSharedL1tWays,
       sharedL1tMshrEntries = simSharedL1tMshrs,
       sharedL0t = simSharedL0t, sharedL0tBytes = simSharedL0tBytes,
+      sharedHier = simSharedHier,
       sharedL0tWays = simSharedL0tWays,
       sharedL0tMshrEntries = simSharedL0tMshrs,
       sharedL0i = simSharedL0i, sharedL0iBytes = simSharedL0iBytes,
       sharedL0iWays = simSharedL0iWays,
       sharedL0iMshrEntries = simSharedL0iMshrs,
-      tmuSlices = simTmuSlices)
+      tmuSlices = simTmuSlices,
+      physicalTmus = simPhysTmu)
   }
 }

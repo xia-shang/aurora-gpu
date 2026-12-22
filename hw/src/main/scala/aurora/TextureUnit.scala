@@ -732,10 +732,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texFilter = Reg(Bool())
   val texWrapU = Reg(UInt(2.W))
   val texWrapV = Reg(UInt(2.W))
-  val texFormat = Reg(UInt(6.W))
+  val texFormat = Reg(UInt(8.W))
   val texCompressed = RegInit(false.B)
   val texAstc = RegInit(false.B)
   val texAstcHdr = RegInit(false.B)
+  val texAstcF16 = RegInit(false.B)
   val texBlockW = RegInit(4.U(4.W))
   val texBlockH = RegInit(4.U(4.W))
   val texBlockBytes = RegInit(8.U(8.W))
@@ -829,6 +830,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val cG = Reg(Vec(32, UInt(8.W)))
   val cB = Reg(Vec(32, UInt(8.W)))
   val cA = Reg(Vec(32, UInt(8.W)))
+  // G6.9g ASTC HDR RGBA16F binary16 cache (nearest single-tap paths).
+  val cHR = Reg(Vec(32, UInt(16.W)))
+  val cHG = Reg(Vec(32, UInt(16.W)))
+  val cHB = Reg(Vec(32, UInt(16.W)))
+  val cHA = Reg(Vec(32, UInt(16.W)))
 
   // First mip's blended colour, held for the trilinear pass.
   val firstR = Reg(UInt(8.W))
@@ -1041,13 +1047,15 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val a = MuxLookup(fmt, c1._4)(Seq(
       4.U -> c1._4, 5.U -> c1._4, 6.U -> c2a, 7.U -> c2a,
       8.U -> c3a, 9.U -> c3a, 10.U -> 255.U, 11.U -> 255.U))
-    val isAstc = fmt >= 16.U && fmt <= 59.U
-    val (ar, ag, ab, aa, abad) =
-      AstcDecode(b16, fmt, localX, localY, texAstcHdr, texVolume)
-    val or = Mux(isAstc, ar, r)
-    val og = Mux(isAstc, ag, g)
-    val ob = Mux(isAstc, ab, b)
-    val oa = Mux(isAstc, aa, a)
+    val isAstc = (fmt >= 16.U && fmt <= 59.U) ||
+      (fmt >= 64.U && fmt <= 91.U)
+    val (ar, ag, ab, aa, abad) = AstcDecode(
+      b16, fmt, localX, localY, texAstcHdr || texAstcF16, texVolume,
+      texAstcF16)
+    val or = Mux(isAstc, ar, r.pad(16))
+    val og = Mux(isAstc, ag, g.pad(16))
+    val ob = Mux(isAstc, ab, b.pad(16))
+    val oa = Mux(isAstc, aa, a.pad(16))
     (or, og, ob, oa, isAstc && abad)
   }
 
@@ -2017,9 +2025,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val decodeLine = Mux(decodeStateHit, cacheHitLine, cacheRespLine)
   val decodeBlock16 = block16(decodeLine, curTapAddr)
   val decodeBlock8 = block8(decodeLine, curTapAddr)
-  val (decR, decG, decB, decA, decBad) =
+  val (decR16, decG16, decB16, decA16, decBad) =
     decodeTap(decodeBlock16, decodeBlock8, curLocalX, curLocalY,
       texFormat, texSrgb)
+  val decR = decR16(7, 0)
+  val decG = decG16(7, 0)
+  val decB = decB16(7, 0)
+  val decA = decA16(7, 0)
 
   if (c.textureMmu) {
     io.mmuReq.get.valid := false.B
@@ -2129,8 +2141,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
             layerCountRaw === 0.U)))
       val integer = format === 2.U || format === 3.U
       val astcFmt = format >= 16.U && format <= 59.U
-      val astcVolumeFmt = astcFmt && format >= 16.U && format <= 43.U
-      val compressed = (format >= 4.U && format <= 11.U) || astcFmt
+      val astcHdrF16 = format >= 64.U && format <= 91.U
+      val astcHdrF16Vol = format >= 78.U && format <= 91.U
+      val astcAny = astcFmt || astcHdrF16
+      val astcVolumeFmt = (astcFmt && format >= 16.U && format <= 43.U) ||
+        (astcHdrF16 && astcHdrF16Vol)
+      val compressed = (format >= 4.U && format <= 11.U) || astcAny
       val texMmuFmtBad: Bool =
         if (c.textureMmu) extMode === 1.U && compressed else false.B
       // G6.6e depth/shadow formats: 12 R8_UNORM, 13 R16_UNORM,
@@ -2146,7 +2162,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
       // ASTC footprints 4x4..12x12 carry one 16-byte block.
       val bcTwoHalf = format === 6.U || format === 7.U ||
         format === 8.U || format === 9.U || format === 11.U
-      val blockBytes = Mux(astcFmt, 16.U(8.W),
+      val blockBytes = Mux(astcAny, 16.U(8.W),
         Mux(bcTwoHalf, 16.U(8.W), 8.U(8.W)))
       val blkW = MuxLookup(format, 4.U(4.W))(Seq(
         18.U -> 6.U(4.W), 19.U -> 6.U(4.W), 20.U -> 8.U(4.W),
@@ -2163,7 +2179,17 @@ class TextureUnit(c: AuroraConfig) extends Module {
         50.U -> 8.U(4.W), 51.U -> 8.U(4.W), 52.U -> 9.U(4.W),
         53.U -> 9.U(4.W), 54.U -> 9.U(4.W), 55.U -> 9.U(4.W),
         56.U -> 11.U(4.W), 57.U -> 11.U(4.W), 58.U -> 11.U(4.W),
-        59.U -> 11.U(4.W)))
+        59.U -> 11.U(4.W),
+        65.U -> 6.U(4.W), 66.U -> 8.U(4.W), 67.U -> 5.U(4.W),
+        68.U -> 5.U(4.W), 69.U -> 6.U(4.W), 70.U -> 8.U(4.W),
+        71.U -> 8.U(4.W), 72.U -> 10.U(4.W), 73.U -> 10.U(4.W),
+        74.U -> 10.U(4.W), 75.U -> 10.U(4.W), 76.U -> 12.U(4.W),
+        77.U -> 12.U(4.W),
+        79.U -> 6.U(4.W), 80.U -> 8.U(4.W), 81.U -> 5.U(4.W),
+        82.U -> 5.U(4.W), 83.U -> 6.U(4.W), 84.U -> 8.U(4.W),
+        85.U -> 8.U(4.W), 86.U -> 10.U(4.W), 87.U -> 10.U(4.W),
+        88.U -> 10.U(4.W), 89.U -> 10.U(4.W), 90.U -> 12.U(4.W),
+        91.U -> 12.U(4.W)))
       val blkH = MuxLookup(format, 4.U(4.W))(Seq(
         18.U -> 6.U(4.W), 19.U -> 6.U(4.W), 20.U -> 8.U(4.W),
         21.U -> 8.U(4.W), 22.U -> 4.U(4.W), 23.U -> 4.U(4.W),
@@ -2179,7 +2205,17 @@ class TextureUnit(c: AuroraConfig) extends Module {
         50.U -> 7.U(4.W), 51.U -> 7.U(4.W), 52.U -> 8.U(4.W),
         53.U -> 8.U(4.W), 54.U -> 9.U(4.W), 55.U -> 9.U(4.W),
         56.U -> 9.U(4.W), 57.U -> 9.U(4.W), 58.U -> 11.U(4.W),
-        59.U -> 11.U(4.W)))
+        59.U -> 11.U(4.W),
+        65.U -> 6.U(4.W), 66.U -> 8.U(4.W), 67.U -> 4.U(4.W),
+        68.U -> 5.U(4.W), 69.U -> 5.U(4.W), 70.U -> 5.U(4.W),
+        71.U -> 6.U(4.W), 72.U -> 5.U(4.W), 73.U -> 6.U(4.W),
+        74.U -> 8.U(4.W), 75.U -> 10.U(4.W), 76.U -> 10.U(4.W),
+        77.U -> 12.U(4.W),
+        79.U -> 6.U(4.W), 80.U -> 8.U(4.W), 81.U -> 4.U(4.W),
+        82.U -> 5.U(4.W), 83.U -> 5.U(4.W), 84.U -> 5.U(4.W),
+        85.U -> 6.U(4.W), 86.U -> 5.U(4.W), 87.U -> 6.U(4.W),
+        88.U -> 8.U(4.W), 89.U -> 10.U(4.W), 90.U -> 10.U(4.W),
+        91.U -> 12.U(4.W)))
       val bpp = MuxLookup(format, 4.U(3.W))(Seq(
         12.U -> 1.U(3.W), 13.U -> 2.U(3.W), 14.U -> 2.U(3.W),
         15.U -> 4.U(3.W)))
@@ -2201,21 +2237,29 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val astcHdr = flags(31)
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || rowPitch < rowBytes || filter > 1.U ||
-        wrapU > 3.U || wrapV > 3.U || format > 59.U ||
+        wrapU > 3.U || wrapV > 3.U || format > 91.U ||
+        (format >= 60.U && format <= 63.U) ||
         // 0 RGBA8_UNORM, 1 RGBA8_SRGB, 2/3 RGBA8 integer, 4..11 BC1..BC5,
         // 12..15 depth/R formats, 16..43 standard ASTC LDR footprints,
-        // 44..59 bounded non-standard ASTC footprints, 60..63 reserved.
-        // G6.6r.2: flag bit31 selects the bounded ASTC HDR profile only on
-        // even (UNORM) ASTC descriptors; no sRGB flag with HDR profile.
+        // 44..59 bounded non-standard ASTC footprints, 60..63 reserved,
+        // 64..77 ASTC HDR RGBA16F 2D, 78..91 ASTC HDR RGBA16F 2D-slice
+        // volumes; BC6H/BC7 IDs 92..95 are loudly rejected.
         (astcHdr && !(astcFmt && !format(0))) ||
         (astcHdr && flags(0)) ||
+        (astcHdrF16 && (astcHdr || flags(0) || flags(1) || flags(6) ||
+          flags(7) || flags(27) || filter === 1.U || mips > 1.U ||
+          reqReg.txl || reqReg.grad || anisoCode =/= 0.U ||
+          Mux(volume, !astcHdrF16Vol || format < 78.U || format > 91.U,
+            astcHdrF16Vol || (format < 64.U || format > 77.U)))) ||
         (compressed && blockAlign) ||
         // G6.6l/G6.6r.4: volume descriptors reject array/cube combinations
         // and W address bits outside a volume; compressed volumes are bounded
         // to 2D-slice ASTC with standard 2D footprints (format IDs 16..43,
         // UNORM/sRGB), rejecting BC, non-standard footprints and HDR-profile
         // volumes loudly.  G6.6p supports bounded volume anisotropy.
-        (volume && (arrayed || cube || astcHdr || (compressed && !astcVolumeFmt))) ||
+        (volume && (arrayed || cube || astcHdr ||
+          (compressed && !astcHdrF16 && !astcVolumeFmt) ||
+          (compressed && astcHdrF16 && !astcHdrF16Vol))) ||
         (!volume && wrapW =/= 0.U) ||
         // Integer formats support only unfiltered texel fetch (TLD) and
         // nearest coordinate sampling (TEX) with a single mip level: no
@@ -2253,10 +2297,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texFilter := filter(0)
       texWrapU := wrapU(1, 0)
       texWrapV := wrapV(1, 0)
-      texFormat := format(5, 0)
+      texFormat := format(7, 0)
       texCompressed := compressed
-      texAstc := astcFmt
+      texAstc := astcAny
       texAstcHdr := astcHdr
+      texAstcF16 := astcHdrF16
       texBlockW := blkW
       texBlockH := blkH
       texBlockBytes := blockBytes
@@ -2427,6 +2472,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cG(tapIdx) := tapG(cacheHitLine, decG)
           cB(tapIdx) := tapB(cacheHitLine, decB)
           cA(tapIdx) := tapA(cacheHitLine, decA)
+          cHR(tapIdx) := decR16
+          cHG(tapIdx) := decG16
+          cHB(tapIdx) := decB16
+          cHA(tapIdx) := decA16
           when((tapIdx +& 1.U) === tapCount) {
             state := sBlend
           }.otherwise {
@@ -2451,6 +2500,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cG(tapIdx) := tapG(rline, decG)
           cB(tapIdx) := tapB(rline, decB)
           cA(tapIdx) := tapA(rline, decA)
+          cHR(tapIdx) := decR16
+          cHG(tapIdx) := decG16
+          cHB(tapIdx) := decB16
+          cHA(tapIdx) := decA16
           when((tapIdx +& 1.U) === tapCount) {
             state := sBlend
           }.otherwise {
@@ -2535,10 +2588,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
           Mux(texCompare, u8ToF32(c),
             Mux(texIsInt, intEnc(c),
               Mux(texSrgb, srgbToF32(c), u8ToF32(c))))
-        outR(laneCur(4, 0)) := encode(fr)
-        outG(laneCur(4, 0)) := encode(fg)
-        outB(laneCur(4, 0)) := encode(fb)
-        outA(laneCur(4, 0)) := encode(fa)
+        outR(laneCur(4, 0)) := Mux(texAstcF16,
+          AstcDecode.halfToF32(cHR(0)), encode(fr))
+        outG(laneCur(4, 0)) := Mux(texAstcF16,
+          AstcDecode.halfToF32(cHG(0)), encode(fg))
+        outB(laneCur(4, 0)) := Mux(texAstcF16,
+          AstcDecode.halfToF32(cHB(0)), encode(fb))
+        outA(laneCur(4, 0)) := Mux(texAstcF16,
+          AstcDecode.halfToF32(cHA(0)), encode(fa))
         laneCur := laneCur + 1.U
         state := sLane
       }
@@ -2601,6 +2658,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
           cG(tapIdx) := tapG(cacheHitLine, decG)
           cB(tapIdx) := tapB(cacheHitLine, decB)
           cA(tapIdx) := tapA(cacheHitLine, decA)
+          cHR(tapIdx) := decR16
+          cHG(tapIdx) := decG16
+          cHB(tapIdx) := decB16
+          cHA(tapIdx) := decA16
           when((tapIdx +& 1.U) === tapCount) {
             state := sBlend
           }.otherwise {

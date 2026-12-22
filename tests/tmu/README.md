@@ -4,10 +4,16 @@
 the opt-in shared `SharedTextureCache` (four tagged requester ports, 16 KiB
 2-way, 128 sets, 4 MSHRs), the opt-in `SharedL0TextureCache` (four tagged
 requester ports over a tagged downstream L1T-style lookup port, 2 KiB 2-way,
-16 sets, 2 MSHRs) and the opt-in four-slice `TmuSliceUnit` (four requester
-context slots sharing one sampler/cache).  `run.sh` builds and runs three
-Verilator benches; `run_slices.sh` and `run_l0.sh` build/run the bounded slice
-and shared-L0 benches:
+16 sets, 2 MSHRs), the opt-in four-slice `TmuSliceUnit` (four requester
+context slots sharing one sampler/cache), the opt-in physical 4-TMU/SM
+`TmuPhysicalUnit` (four independent `TextureUnit` samplers with private
+caches and a round-robin downstream memory arbiter), and the G6.9g/rptmux
+8-requester scale-out wrappers `SharedTextureCache8`, `SharedL0TextureCache8`
+and `SharedL0InstructionCache8` (the default 4-port modules and benches keep
+their exact names/contracts).  `run.sh` builds and runs three Verilator
+benches; `run_slices.sh`, `run_l0.sh`, `run_physical.sh` and `run_shared8.sh`
+build/run the bounded slice, shared-L0, physical-TMU and 8-requester scale-out
+benches:
 
 * `tmu_tb.cpp` drives warp requests with descriptors/texels in a fake memory.
   It checks nearest/bilinear, clamp/repeat, TLD, negative and non-uniform
@@ -60,11 +66,56 @@ and shared-L0 benches:
   with random response backpressure and checks exact results and per-slot sums.
   The bench passes **263 checks in 2,789 cycles**.
 
+* `physical_tb.cpp` (G6.9g/rptmux S3.4) drives `TmuPhysicalUnit` under the
+  opt-in `AURORA_PHYS_TMU=4` profile: four independent `TextureUnit`
+  samplers/private caches, four requester contexts, and one round-robin
+  single-outstanding memory arbiter.  Directed phases check four concurrent
+  contexts, deterministic round-robin issue/response ordering, per-TMU
+  request/response/texel/fault counters, response and request backpressure
+  without drops, per-TMU cache hits, one slice's descriptor fault isolation,
+  explicit-LOD TXL, and arbiter contention/wait/grant/max-wait-age evidence.
+  A seeded randomized phase checks exact lane results and per-slice sums.
+  The bench passes **267 checks in 816 cycles / 26 memory reads**
+  (`reqs/resps/texels 60/60/60 per TMU`, `issue_wait=10`, `req_stall=674`,
+  `resp_stall=7`).
+
+* `shared_cache8_tb.cpp` (G6.9g/rptmux S3.5) drives the 8-requester
+  `SharedTextureCache8` scale-out wrapper (wide 2-CU / multi-requester
+  profile, default 4-port module untouched) with a deterministic memory model.
+  Directed phases cover all-8-port same-line miss merging, exact
+  req/miss/merge/fill counters, per-port hit responses, held response
+  backpressure, 8-entry per-port response-FIFO full stall and tag order,
+  host line invalidation/refill, in-flight fill poisoning, global
+  invalidation, and per-port counter sums equal to the shared counters.  A
+  seeded 4,000-round random phase with random response backpressure and
+  periodic line invalidations verifies every tagged response/data/src, no
+  drops, bounded memory reads and exact aggregate counters.  The bench passes
+  **11 checks / 4,169 cycles**.
+
+* `shared_l0_8_tb.cpp` (G6.9g/rptmux S3.5) is compiled twice against the
+  8-requester `SharedL0TextureCache8` (downstream `l1Req`/`l1Resp`) and
+  `SharedL0InstructionCache8` (`downReq`/`downResp`) wrappers.  Each bench
+  checks all-8-port same-line miss merging (one downstream lookup, exact
+  req/miss/merge/fill counters), hit responses under held backpressure,
+  8-entry response-FIFO full backpressure and exact tag order, host line
+  invalidation refill, in-flight fill poisoning (stale completion still
+  delivered but never installed; next lookup refills), global invalidation,
+  and a seeded 2,500-round 8-port random phase with backpressure and periodic
+  line invalidations verifying exact tag/src/data, one completion per
+  accepted request, aggregate `reqs = hits + misses + merges` and per-port
+  counter sums.  Both pass **11 checks / 2,653 cycles**.  The matching
+  pure-Python multi-requester model in `tests/test_shared_hier_scale.py`
+  exercises 8 and 16 requester ports on the same L0 texture/L0 instruction
+  transaction models plus combined sharedHier coherence/fetch-order
+  invariants.
+
 ```sh
 tests/tmu/run.sh              # elaborate, build, run all three benches
 tests/tmu/run_slices.sh       # build/run only the four-slot requester bench
 tests/tmu/run_shared.sh       # build/run only the shared-L1T cache bench
 tests/tmu/run_l0.sh           # build/run only the shared-L0 cache bench
+tests/tmu/run_physical.sh     # build/run only the physical 4-TMU bench
+tests/tmu/run_shared8.sh      # build/run only the 8-requester shared-L1T bench
 SKIP_RTL=1 tests/tmu/run.sh   # reuse hw/build/rtl-tmu/*.sv
 ```
 

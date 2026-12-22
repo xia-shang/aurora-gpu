@@ -45,10 +45,10 @@ int main() {
   std::ios::sync_with_stdio(false);
   std::string line;
   while (std::getline(std::cin, line)) {
-    unsigned fmt = 0, x = 0, y = 0, hdr = 0, volume = 0;
+    unsigned fmt = 0, x = 0, y = 0, hdr = 0, volume = 0, f16 = 0;
     char hex[128] = {0};
-    if (std::sscanf(line.c_str(), "%u %u %u %u %u %64s", &fmt, &x, &y, &hdr,
-                    &volume, hex) != 6)
+    if (std::sscanf(line.c_str(), "%u %u %u %u %u %u %64s", &fmt, &x, &y,
+                    &hdr, &volume, &f16, hex) != 7)
       continue;
     unsigned char blk[16];
     bool hex_ok = std::strlen(hex) == 32;
@@ -56,6 +56,17 @@ int main() {
       unsigned v = 0;
       if (std::sscanf(hex + 2 * i, "%2x", &v) != 1) { hex_ok = false; break; }
       blk[i] = static_cast<unsigned char>(v);
+    }
+    if (f16) {
+      aurora::tex::AstcF16 c{};
+      if (!hex_ok ||
+          !aurora::tex::decode_astc_hdr_f16(fmt, blk, x, y, &c,
+                                             volume != 0)) {
+        std::printf("ERR\n");
+      } else {
+        std::printf("F %u %u %u %u\n", c.r, c.g, c.b, c.a);
+      }
+      continue;
     }
     aurora::tex::Rgba8 c{};
     if (!hex_ok ||
@@ -192,6 +203,37 @@ def make_cases(n_random: int, n_structured: int, n_volume: int = 1024):
         x = vrng.next() % bw
         y = vrng.next() % bh
         cases.append((fmt, x, y, False, True, vrng.bytes16()))
+    # G6.9g ASTC HDR RGBA16F additive 2D (64..77) and 2D-slice volume
+    # (78..91) cases: HDR/LDR/void directed blocks plus seeded random blocks.
+    hdr_blks = [
+        bytes.fromhex("5340c0341ed3cf4d847d601a8fe9e726"),
+        bytes.fromhex("536048fd9e179b7d3c31a47ecf8bcd3e"),
+        bytes.fromhex("53e03e9af9ad02fb5e381fcdfc56817d"),
+        bytes.fromhex("53c03f9af9ad02fb5e381fcdfc56817d"),
+        bytes.fromhex("53e03f9af9ed02fb56281fcdfc56817d"),
+        bytes.fromhex("fcffffffffffffff003c003800340000"),
+        bytes.fromhex("5300cd2950f479900100a86e5433ca19"),
+        bytes.fromhex("435800404191f1c86efc1f0000000000"),
+    ]
+    frng = XorShift32(0xA57CF16)
+    for base in (64, 78):
+        volume = base == 78
+        for off in range(14):
+            fmt = base + off
+            bw, bh = astc.block_dims(fmt)
+            for hx in hdr_blks:
+                cases.append((fmt, 0, 0, False, volume, hx))
+                cases.append((fmt, bw - 1, bh - 1, False, volume, hx))
+            for _ in range(16):
+                cases.append((fmt, frng.next() % bw, frng.next() % bh,
+                              False, volume, frng.bytes16()))
+    # Wrong volume flag combinations and out-of-subset BC6/BC7 IDs.
+    for fmt in (64, 77, 16, 43, 92, 93, 94, 95):
+        cases.append((fmt, 0, 0, False, True, bytes.fromhex(
+            "5340c0341ed3cf4d847d601a8fe9e726")))
+    for fmt in (78, 91, 92, 93, 94, 95):
+        cases.append((fmt, 0, 0, False, False, bytes.fromhex(
+            "5340c0341ed3cf4d847d601a8fe9e726")))
     return cases
 
 
@@ -214,7 +256,7 @@ def run_differential(n_random: int = 4000, n_structured: int = 512,
         exe = build_helper(Path(td))
         stdin = "".join(
             f"{fmt} {x} {y} {1 if hdr else 0} {1 if volume else 0} "
-            f"{blk.hex()}\n"
+            f"{1 if fmt >= 64 else 0} {blk.hex()}\n"
             for fmt, x, y, hdr, volume, blk in cases)
         proc = subprocess.run([str(exe)], input=stdin, text=True,
                               stdout=subprocess.PIPE, check=True)
@@ -228,21 +270,35 @@ def run_differential(n_random: int = 4000, n_structured: int = 512,
     volume_cases = 0
     volume_valid = 0
     volume_rejected = 0
+    f16_cases = 0
+    f16_valid = 0
+    f16_rejected = 0
     for case, got in zip(cases, out_lines):
         fmt, x, y, hdr, volume, blk = case
         if volume:
             volume_cases += 1
+        f16 = fmt >= 64
+        if f16:
+            f16_cases += 1
         try:
-            want = astc.decode(fmt, blk, x, y, hdr=hdr, volume=volume)
-            want_s = "%d %d %d %d" % want
+            if f16:
+                want = astc.decode_hdr_f16(fmt, blk, x, y, volume=volume)
+                want_s = "F %d %d %d %d" % want
+            else:
+                want = astc.decode(fmt, blk, x, y, hdr=hdr, volume=volume)
+                want_s = "%d %d %d %d" % want
             valid += 1
             if volume:
                 volume_valid += 1
+            if f16:
+                f16_valid += 1
         except (astc.AstcError, ValueError):
             want_s = "ERR"
             rejected += 1
             if volume:
                 volume_rejected += 1
+            if f16:
+                f16_rejected += 1
         if want_s != got:
             mismatches += 1
             if mismatches <= 8:
@@ -251,7 +307,9 @@ def run_differential(n_random: int = 4000, n_structured: int = 512,
                       f"python={want_s} cpp={got}")
     return {"cases": len(cases), "valid": valid, "rejected": rejected,
             "volume_cases": volume_cases, "volume_valid": volume_valid,
-            "volume_rejected": volume_rejected, "mismatches": mismatches}
+            "volume_rejected": volume_rejected,
+            "f16_cases": f16_cases, "f16_valid": f16_valid,
+            "f16_rejected": f16_rejected, "mismatches": mismatches}
 
 
 def main() -> int:
@@ -266,7 +324,8 @@ def main() -> int:
     print(f"astc_differential: {r['cases']} cases, {r['valid']} valid, "
           f"{r['rejected']} rejected, {r['mismatches']} mismatches "
           f"(volume {r['volume_cases']}: {r['volume_valid']} valid / "
-          f"{r['volume_rejected']} rejected)")
+          f"{r['volume_rejected']} rejected; HDR F16 {r['f16_cases']}: "
+          f"{r['f16_valid']} valid / {r['f16_rejected']} rejected)")
     return 0 if r["mismatches"] == 0 else 1
 
 

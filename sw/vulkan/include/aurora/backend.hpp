@@ -251,7 +251,21 @@ constexpr uint32_t TEXTURE_FORMAT_ASTC_12X12_SRGB = 43;
 // G6.6r.2 bounded non-standard 2D ASTC footprints: even UNORM, odd sRGB.
 // 44/45 6x4, 46/47 4x6, 48/49 7x5, 50/51 8x7, 52/53 9x8, 54/55 9x9,
 // 56/57 11x9, 58/59 11x11.  Descriptor IDs 60..63 are reserved/rejected.
-constexpr uint32_t TEXTURE_FORMAT_MAX = 59;
+// G6.9g/rptmux additive internal ASTC HDR RGBA16F IDs: 64..77 select the 14
+// standard 2D footprints (64=4x4 ... 77=12x12) as nearest 2D RGBA16F
+// surfaces; 78..91 select the same footprints as bounded 2D-slice HDR
+// RGBA16F volumes.  They are internal descriptor IDs, not Vulkan VkFormat
+// tokens.  BC6H/BC7 IDs 92..95 are outside the bounded subset and are
+// rejected loudly (no vendor tables/decoders).
+constexpr uint32_t TEXTURE_FORMAT_ASTC_HDR_F16_BASE = 64;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_HDR_F16_MAX = 77;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_HDR_F16_VOLUME_BASE = 78;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_HDR_F16_VOLUME_MAX = 91;
+constexpr uint32_t TEXTURE_FORMAT_BC6H_UF16 = 92;
+constexpr uint32_t TEXTURE_FORMAT_BC6H_SF16 = 93;
+constexpr uint32_t TEXTURE_FORMAT_BC7_UNORM = 94;
+constexpr uint32_t TEXTURE_FORMAT_BC7_SRGB = 95;
+constexpr uint32_t TEXTURE_FORMAT_MAX = 91;
 
 constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
 constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips

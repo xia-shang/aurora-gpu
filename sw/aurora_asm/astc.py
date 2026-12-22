@@ -51,8 +51,10 @@ contract.
 
 from __future__ import annotations
 
-__all__ = ["AstcError", "is_astc", "is_volume_format", "block_dims",
-           "block_bytes", "decode"]
+__all__ = ["AstcError", "is_astc", "is_astc_hdr_f16",
+           "is_astc_hdr_f16_volume", "is_volume_format", "block_dims",
+           "block_bytes", "unorm16_to_half", "half_to_f32_bits", "decode",
+           "decode_hdr_f16"]
 
 
 class AstcError(ValueError):
@@ -85,9 +87,34 @@ _ASTC_DIMS = {
     58: (11, 11), 59: (11, 11),
 }
 
+# G6.9g/rptmux additive internal descriptor IDs: 64..77 select the 14 standard
+# 2D ASTC footprints as HDR-profile RGBA16F surfaces; 78..91 select the same
+# standard footprints as bounded 2D-slice HDR RGBA16F volumes.
+_HDR_F16_STD = {
+    64: 16, 65: 18, 66: 20, 67: 22, 68: 24, 69: 26, 70: 28,
+    71: 30, 72: 32, 73: 34, 74: 36, 75: 38, 76: 40, 77: 42,
+}
+_HDR_F16_VOL_STD = {
+    78: 16, 79: 18, 80: 20, 81: 22, 82: 24, 83: 26, 84: 28,
+    85: 30, 86: 32, 87: 34, 88: 36, 89: 38, 90: 40, 91: 42,
+}
+_HDR_F16_TO_STD = {**_HDR_F16_STD, **_HDR_F16_VOL_STD}
+for _hdr_fmt, _std_fmt in _HDR_F16_TO_STD.items():
+    _ASTC_DIMS[_hdr_fmt] = _ASTC_DIMS[_std_fmt]
+
 
 def is_astc(fmt: int) -> bool:
     return 16 <= fmt <= 59
+
+
+def is_astc_hdr_f16(fmt: int) -> bool:
+    """True for additive ASTC HDR RGBA16F formats (2D 64..77, volumes 78..91)."""
+    return 64 <= fmt <= 91
+
+
+def is_astc_hdr_f16_volume(fmt: int) -> bool:
+    """True for the bounded 2D-slice HDR RGBA16F volume IDs 78..91."""
+    return 78 <= fmt <= 91
 
 
 def is_volume_format(fmt: int) -> bool:
@@ -867,7 +894,51 @@ def _half_to_unorm8(h: int) -> int:
     return 255 if v > 255 else v
 
 
-def _decode_void_extent(block: int, srgb: bool, hdr: bool):
+def unorm16_to_half(c: int) -> int:
+    """Exact UNORM16 (C/65536) -> IEEE binary16 round-to-nearest-even."""
+    c &= 0xFFFF
+    if c == 0:
+        return 0
+    k = c.bit_length() - 1
+    if k <= 1:
+        return (c << 8) & 0x3FF
+    e = k - 1
+    r = c - (1 << k)
+    if k <= 10:
+        m = r << (10 - k)
+    else:
+        sh = k - 10
+        q = r >> sh
+        rem = r & ((1 << sh) - 1)
+        half = 1 << (sh - 1)
+        if rem > half or (rem == half and (q & 1)):
+            q += 1
+        if q == 1024:
+            q = 0
+            e += 1
+        m = q
+    return ((e & 0x1F) << 10) | (m & 0x3FF)
+
+
+def half_to_f32_bits(h: int) -> int:
+    """Exact IEEE binary16 -> binary32 bit conversion without host floats."""
+    h &= 0xFFFF
+    sign = (h >> 15) & 1
+    exp = (h >> 10) & 0x1F
+    mant = h & 0x3FF
+    if exp == 0:
+        if mant == 0:
+            return sign << 31
+        k = mant.bit_length() - 1
+        f_exp = k + 103
+        f_mant = (mant << (23 - k)) & 0x7FFFFF
+        return (sign << 31) | (f_exp << 23) | f_mant
+    if exp == 31:
+        return (sign << 31) | (0xFF << 23) | (mant << 13)
+    return (sign << 31) | ((exp + 112) << 23) | (mant << 13)
+
+
+def _decode_void_extent(block: int, srgb: bool, hdr: bool, f16: bool = False):
     # bits 0..8 = 0x1FC, bit9 = dynamic range, bits10..11 must be 1.
     if ((block >> 10) & 3) != 3:
         raise AstcError("void-extent reserved bits are not 1")
@@ -886,45 +957,57 @@ def _decode_void_extent(block: int, srgb: bool, hdr: bool):
         out = []
         for i in range(4):
             h = (block >> (64 + 16 * i)) & 0xFFFF
-            out.append(_half_to_unorm8(h))
+            out.append(h if f16 else _half_to_unorm8(h))
         return tuple(out)
     r = ((block >> 64) >> 8) & 0xFF
     g = ((block >> 80) >> 8) & 0xFF
     b = ((block >> 96) >> 8) & 0xFF
     a = ((block >> 112) >> 8) & 0xFF
+    if f16:
+        return tuple(unorm16_to_half((c << 8) | c) for c in (r, g, b, a))
     return (r, g, b, a)
 
 
-def decode(fmt: int, block: bytes, x: int, y: int,
-           hdr: bool = False, volume: bool = False) -> tuple[int, int, int, int]:
-    if not is_astc(fmt):
-        raise ValueError(f"format {fmt} is not ASTC")
+def _decode_block(fmt: int, block: bytes, x: int, y: int, *,
+                  hdr: bool, volume: bool, f16: bool,
+                  reject_dual: bool) -> tuple[int, int, int, int]:
     if len(block) != 16:
         raise AstcError("ASTC block must be 16 bytes")
-    bw, bh = block_dims(fmt)
+    std_fmt = _HDR_F16_TO_STD.get(fmt, fmt)
+    bw, bh = block_dims(std_fmt)
     if not (0 <= x < bw and 0 <= y < bh):
         raise ValueError(f"texel ({x},{y}) is outside the {bw}x{bh} block")
     if volume:
-        if hdr:
-            raise AstcError("ASTC HDR profile is not supported for volumes")
-        if not is_volume_format(fmt):
-            raise AstcError(
-                f"ASTC volume footprint {fmt} is not a standard 2D footprint "
-                "(16..43 UNORM/sRGB)")
-    srgb = (fmt & 1) != 0 and not hdr
+        if f16:
+            if not is_astc_hdr_f16_volume(fmt):
+                raise AstcError(
+                    f"ASTC HDR RGBA16F volume format {fmt} must be 78..91")
+        else:
+            if hdr:
+                raise AstcError("ASTC HDR profile is not supported for volumes")
+            if not is_volume_format(fmt):
+                raise AstcError(
+                    f"ASTC volume footprint {fmt} is not a standard 2D footprint "
+                    "(16..43 UNORM/sRGB)")
+    elif f16 and not (64 <= fmt <= 77 or 16 <= fmt <= 43):
+        raise AstcError(
+            f"ASTC HDR RGBA16F 2D format {fmt} must be 64..77 or a standard "
+            "2D footprint 16..43")
+    srgb = (std_fmt & 1) != 0 and not hdr and not f16
     b = int.from_bytes(block, "little")
     mode = b & 0x7FF
 
-    # Void-extent detection is bits[8:0] == 0x1FC (bits 10..11 are checked
-    # inside the void-extent decoder).
     if (b & 0x1FF) == 0x1FC:
-        return _decode_void_extent(b, srgb, hdr)
+        return _decode_void_extent(b, srgb, hdr, f16)
 
     Ww, Wh, planes, p, rho, dual = _parse_block_mode(mode, bw, bh)
     if Ww > bw or Wh > bh or Ww <= 0 or Wh <= 0:
         raise AstcError("weight grid exceeds block footprint")
     if volume and dual:
         raise AstcError("dual-plane ASTC blocks are not supported for volumes")
+    if reject_dual and dual:
+        raise AstcError(
+            "dual-plane ASTC blocks are not supported for HDR RGBA16F")
     trits, quints, wbits = _weight_range_params(p, rho)
     grid_count = Ww * Wh
     num_weights = grid_count * planes
@@ -967,7 +1050,7 @@ def decode(fmt: int, block: bytes, x: int, y: int,
                  for i, c in enumerate(cems)]
     total_vals = sum(ep_counts)
     def cem_ok(c: int) -> bool:
-        return hdr or c in (0, 1, 4, 5, 6, 8, 9, 10, 12, 13)
+        return hdr or f16 or c in (0, 1, 4, 5, 6, 8, 9, 10, 12, 13)
     if any(not cem_ok(cems[i]) for i in range(part_count)):
         raise AstcError("HDR or reserved endpoint mode is outside this profile")
     if total_vals > 18:
@@ -1048,7 +1131,7 @@ def decode(fmt: int, block: bytes, x: int, y: int,
     # Pad to 8 values for the CEM decoder.
     while len(vals) < 8:
         vals.append(0)
-    e0, e1, lns = _decode_endpoints_ext(cem_sel, vals, srgb, hdr)
+    e0, e1, lns = _decode_endpoints_ext(cem_sel, vals, srgb, hdr or f16)
 
     w0 = plane_weights[0]
     w1 = plane_weights[1] if planes == 2 else w0
@@ -1056,8 +1139,40 @@ def decode(fmt: int, block: bytes, x: int, y: int,
     for ch in range(4):
         w = w1 if (planes == 2 and ch == ccs) else w0
         C = (e0[ch] * (64 - w) + e1[ch] * w + 32) >> 6
-        if lns[ch]:
+        if f16:
+            out.append(_lns_to_half(C) if lns[ch] else unorm16_to_half(C))
+        elif lns[ch]:
             out.append(_half_to_unorm8(_lns_to_half(C)))
         else:
             out.append((C >> 8) & 0xFF)
     return tuple(out)  # type: ignore[return-value]
+
+
+def decode(fmt: int, block: bytes, x: int, y: int,
+           hdr: bool = False, volume: bool = False) -> tuple[int, int, int, int]:
+    if not is_astc(fmt):
+        raise ValueError(f"format {fmt} is not ASTC")
+    return _decode_block(fmt, block, x, y, hdr=hdr, volume=volume,
+                         f16=False, reject_dual=False)
+
+
+def decode_hdr_f16(fmt: int, block: bytes, x: int, y: int,
+                   volume: bool = False) -> tuple[int, int, int, int]:
+    """Bounded ASTC HDR-profile RGBA16F decode returning four binary16 words.
+
+    IDs 64..77 select the 14 standard 2D footprints; IDs 78..91 select the
+    bounded 2D-slice HDR volumes (volume=True only).  Standard 2D footprint
+    IDs 16..43 are also accepted as 2D HDR-profile sources.
+    """
+    if is_astc_hdr_f16_volume(fmt):
+        if not volume:
+            raise AstcError("ASTC HDR RGBA16F volume ID requires volume=True")
+    elif 64 <= fmt <= 77 or 16 <= fmt <= 43:
+        if volume:
+            raise AstcError(
+                "ASTC HDR RGBA16F volume requires additive volume IDs 78..91")
+    else:
+        raise ValueError(
+            f"format {fmt} is not a supported ASTC HDR RGBA16F format")
+    return _decode_block(fmt, block, x, y, hdr=True, volume=volume,
+                         f16=True, reject_dual=True)
