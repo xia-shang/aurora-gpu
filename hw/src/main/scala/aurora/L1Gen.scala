@@ -14,15 +14,18 @@ object L1Gen extends App {
     .exists(v => v == "1" || v == "true" || v == "TRUE")
   val sectorFill = sys.env.get("AURORA_SECTOR_FILL")
     .exists(v => v == "1" || v == "true" || v == "TRUE")
+  val l1Line = sys.env.get("AURORA_L1_LINE").map(_.toInt).getOrElse(64)
   val c = AuroraConfig.default.copy(
     numCU = 1, clusterCUs = 1,
     warpsPerCU = 2,
     l1Bytes = 32 * 1024,
     l1Ways = 2,
     l1MshrEntries = 4,
+    l1LineBytes = l1Line,
     l2Pipe = pipe, sectorFill = sectorFill)
   println(s"[aurora] elaborating L1D -> $out (${c.l1Bytes} B, " +
-    s"${c.l1Ways}-way, ${c.l1MshrEntries} MSHRs)")
+    s"${c.l1Ways}-way, ${c.l1MshrEntries} MSHRs, line=${c.l1LineBytes} B, " +
+    s"sectorFill=${c.sectorFill})")
   ChiselStage.emitSystemVerilogFile(
     new L1D(c),
     Array("--target-dir", out))

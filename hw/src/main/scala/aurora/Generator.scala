@@ -34,6 +34,7 @@ object Generator extends App {
     s"lsuSlots=${simConfig.lsuSlots} " +
     s"smemBanks=${simConfig.smemBanks} useL2=${simConfig.useL2} " +
     s"l2Ways=${simConfig.l2Ways} l2Mshr=${simConfig.l2MshrEntries} " +
+    s"l1Line=${simConfig.l1LineBytes} " +
     s"l2Line=${simConfig.l2LineBytes} " +
     s"l2CompBacking=${simConfig.l2CompBacking} " +
     s"l2Sideband=${simConfig.l2PolicySideband} " +

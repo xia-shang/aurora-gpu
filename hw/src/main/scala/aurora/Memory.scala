@@ -135,24 +135,30 @@ class MemArbiter(c: AuroraConfig, n: Int) extends Module {
 }
 
 /** Per-CU L1 data cache, G3.5 v2: 32 KiB, 2-way set-associative, 64-byte
-  * lines with two 32-byte sectors, write-through / no-write-allocate.
+  * lines with two 32-byte sectors by default, write-through / no-write-allocate.
   *
-  * The line stays 64 B because the existing L1/L2 transfer ABI is one 512-bit
-  * line read/write (`AuroraMemPort.data` plus `L1Req.lineData`); a 128 B L1
-  * line would need two external line transactions per fill and a new L2-side
-  * ABI. The bounded v2 increment therefore keeps the 64 B line and implements
-  * the rest of the L1 target: 2 ways, per-sector valid bits, exact LRU, four
-  * MSHR fill entries (merge and hit-under-miss), write-through stores and a
-  * request queue so a hit can be accepted while a fill is outstanding.
+  * The default line stays 64 B because the existing L1/L2 transfer ABI is one
+  * 512-bit line read/write (`AuroraMemPort.data` plus `L1Req.lineData`). The
+  * G4.2g.4 opt-in `AuroraConfig.l1LineBytes = 128` mode (`AURORA_L1_LINE=128`)
+  * layers 128-byte / four-32-byte-sector L1D lines over that same 64 B beat
+  * ABI: a miss issues two ordered low-then-high 64 B fill beats, `L1Req.line`
+  * selects the addressed 64 B beat, per-sector MSHR merge/upgrade and
+  * write-through sector invalidation/poisoning apply across all four sectors,
+  * and lines remain clean (no write-back L1D). Unsupported combinations reject
+  * loudly in `AuroraConfig`. The bounded v2 increment implements 2 ways,
+  * per-sector valid bits, exact LRU, four MSHR fill entries (merge and
+  * hit-under-miss), write-through stores and a request queue so a hit can be
+  * accepted while a fill is outstanding.
   *
   * Policy and structure:
   *
   *  - 32 KiB / (64 B x 2) = 256 sets. `l1Ways` is fixed at 2 in the current
   *    increment.
-  *  - Each way has two 32-byte sector-valid bits. A full-line fill installs
-  *    both sectors (the external line ABI returns 64 B). A read requires the
-  *    sector(s) it touches to be valid. Sector hit/miss counters show the
-  *    granularity even though fills are full-line.
+  *  - Each way has two 32-byte sector-valid bits (four in the opt-in 128 B
+  *    line mode). A full-line fill installs the requested sectors; the 128 B
+  *    mode installs each received 64 B beat's sectors and wakes waiters whose
+  *    requested sectors are covered. A read requires the sector(s) it touches
+  *    to be valid. Sector hit/miss counters show the granularity.
   *  - Write-through, no write allocate: a write hit invalidates the line and
   *    forwards the store; a write miss forwards it without allocating. There
   *    is no dirty data, so evictions are clean and need no writeback.
@@ -216,8 +222,18 @@ class L1D(c: AuroraConfig) extends Module {
   })
 
   // ------------------------------------------------------------- geometry
-  val lineBytes = c.dataBits / 8
+  val is128 = c.l1LineBytes == 128
+  val lineBytes = c.l1LineBytes
+  require(lineBytes == 64 || lineBytes == 128,
+    "L1D line must be 64 or 128 bytes")
+  val lineBits = lineBytes * 8
   val words = lineBytes / 4
+  val beatBytes = c.dataBits / 8
+  val beatBits = c.dataBits
+  val beats = lineBytes / beatBytes
+  val beatOffBits = log2Ceil(beatBytes)
+  val beatWords = beatBytes / 4
+  require(beats == 1 || beats == 2, "L1D supports one or two 64-byte beats")
   val sectorBytes = 32
   val sectors = lineBytes / sectorBytes
   require(sectors >= 1 && lineBytes % sectorBytes == 0,
@@ -252,6 +268,16 @@ class L1D(c: AuroraConfig) extends Module {
   def strobeSectorMask(strb: UInt): UInt =
     VecInit(Seq.tabulate(sectors)(sec =>
       strb((sec + 1) * sectorBytes - 1, sec * sectorBytes).orR)).asUInt
+  // A 128 B line write still carries the existing 64 B `lineStrb` beat, so
+  // map its two local sector strobes onto the addressed 64 B half of the
+  // 128 B line. Default 64 B behavior delegates to the original helper.
+  def lineStrobeSectorMask(a: UInt, strb: UInt): UInt =
+    if (is128) {
+      val local = VecInit(Seq.tabulate(2)(sec =>
+        strb((sec + 1) * sectorBytes - 1, sec * sectorBytes).orR)).asUInt
+      Mux(a(beatOffBits), Cat(local, 0.U(2.W)), Cat(0.U(2.W), local))
+    } else strobeSectorMask(strb)
+  val fullSectorMask0 = ((1 << sectors) - 1).U(sectors.W)
 
   val mshrEntries = c.l1MshrEntries
   require(mshrEntries >= 2 && mshrEntries <= 8,
@@ -280,7 +306,7 @@ class L1D(c: AuroraConfig) extends Module {
     val issuedMask = UInt(sectors.W)
     val receivedMask = UInt(sectors.W)
     val poisonMask = UInt(sectors.W)
-    val lineData = UInt(c.dataBits.W)
+    val lineData = UInt(lineBits.W)
     val replay = Bool()
   }
   class MemOp extends Bundle {
@@ -302,7 +328,7 @@ class L1D(c: AuroraConfig) extends Module {
     val ready = Bool()
     val line = Bool()
     val wordIdx = UInt(wordBits.W)
-    val lineData = UInt(c.dataBits.W)
+    val lineData = UInt(lineBits.W)
     val wordData = UInt(64.W)
     val useWordData = Bool()
     val waitMshr = Bool()
@@ -310,6 +336,9 @@ class L1D(c: AuroraConfig) extends Module {
     val waitOp = Bool()
     val opTag = UInt(opTagBits.W)
     val sectorMask = UInt(sectors.W)
+    // 64 B beat selector for a 128 B line-mode reply; absent in default 64 B
+    // builds so their RTL/ABI stay unchanged.
+    val beat = if (is128) Some(Bool()) else None
   }
 
   // -------------------------------------------------------------- arrays
@@ -337,7 +366,9 @@ class L1D(c: AuroraConfig) extends Module {
   val replyReady = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
   val replyLine = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
   val replyWordIdx = RegInit(VecInit(Seq.fill(replyDepth)(0.U(wordBits.W))))
-  val replyLineData = RegInit(VecInit(Seq.fill(replyDepth)(0.U(c.dataBits.W))))
+  val replyLineData = RegInit(VecInit(Seq.fill(replyDepth)(0.U(lineBits.W))))
+  val replyBeatOpt: Option[Vec[Bool]] =
+    if (is128) Some(RegInit(VecInit(Seq.fill(replyDepth)(false.B)))) else None
   val replyWordData = RegInit(VecInit(Seq.fill(replyDepth)(0.U(64.W))))
   val replyUseWordData = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
   val replyWaitMshr = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
@@ -354,10 +385,15 @@ class L1D(c: AuroraConfig) extends Module {
 
   io.resp.valid := replyHeadValid && replyHeadReady
   io.resp.bits.line := replyLine(replyHead)
-  io.resp.bits.lineData := replyLineData(replyHead)
+  val replyLineFull = replyLineData(replyHead)
+  io.resp.bits.lineData := (if (is128) {
+    val rb = replyBeatOpt.get
+    Mux(rb(replyHead), replyLineFull(lineBits - 1, c.dataBits),
+      replyLineFull(c.dataBits - 1, 0))
+  } else replyLineFull)
   val replySelectedWord = Mux(replyUseWordData(replyHead),
     replyWordData(replyHead)(31, 0),
-    VecInit(Seq.tabulate(words)(i => replyLineData(replyHead)(32 * i + 31,
+    VecInit(Seq.tabulate(words)(i => replyLineFull(32 * i + 31,
       32 * i)))(replyWordIdx(replyHead)))
   io.resp.bits.data := replySelectedWord
   io.resp.bits.dataHi := Mux(replyUseWordData(replyHead),
@@ -372,18 +408,46 @@ class L1D(c: AuroraConfig) extends Module {
     mshrs(m).valid && mshrs(m).replay))
   val replayAny = replayVec.asUInt.orR
   val replayIdx = PriorityEncoder(replayVec).pad(mshrBits)
+  // 128 B line mode: a miss tracks four 32 B sectors across two ordered
+  // 64 B beats. Any MSHR with fetched-but-unissued sectors in either beat is
+  // served one beat at a time (low beat first) before the request worker
+  // advances, so a line's two beats stay contiguous and ordered in opQ.
+  val pendingBeatVec = VecInit((0 until mshrEntries).map { m =>
+    if (is128) {
+      val desired = if (c.sectorFill) mshrs(m).sectorMask else fullSectorMask0
+      val unissued = desired & ~mshrs(m).issuedMask & ~mshrs(m).receivedMask
+      mshrs(m).valid && unissued.orR
+    } else false.B
+  })
+  val pendingBeatAny = pendingBeatVec.asUInt.orR
+  val pendingBeatIdx = PriorityEncoder(pendingBeatVec).pad(mshrBits)
+  val pendingBeatSel = if (is128) {
+    val m = mshrs(pendingBeatIdx)
+    val desired = if (c.sectorFill) m.sectorMask else fullSectorMask0
+    val unissued = desired & ~m.issuedMask & ~m.receivedMask
+    (unissued & "b0011".U(4.W)) === 0.U
+  } else false.B
+  val pendingBeatMask = if (is128) {
+    val m = mshrs(pendingBeatIdx)
+    val desired = if (c.sectorFill) m.sectorMask else fullSectorMask0
+    val unissued = desired & ~m.issuedMask & ~m.receivedMask
+    Mux(pendingBeatSel, "b1100".U(4.W), "b0011".U(4.W)) & unissued
+  } else 0.U(sectors.W)
 
   // ------------------------------------------------------------ request view
   val req = reqQ.io.deq.bits
-  // Line address for tag/MSHR/fill use is always 64-byte aligned, including a
-  // word-mode lane address (the fill ABI and L2 line read are line-aligned).
+  // Line address for tag/MSHR/fill use is aligned to the L1D line (64 B or
+  // opt-in 128 B), including a word-mode lane address.
   val reqLineAddr = Cat(req.addr(c.addrBits - 1, offBits), 0.U(offBits.W))
   val reqIdx = reqLineAddr(offBits + idxBits - 1, offBits)
   val reqTag = reqLineAddr(c.addrBits - 1, offBits + idxBits)
   val reqWordIdx = Mux(req.line, 0.U, req.addr(offBits - 1, 2))
   val reqSector = req.addr(offBits - 1, sectorOffBits)
-  val fullSectorMask = ((1 << sectors) - 1).U(sectors.W)
-  val reqSectorMask = Mux(req.line, fullSectorMask,
+  val reqBeat = if (is128) req.addr(beatOffBits) else false.B
+  val fullSectorMask = fullSectorMask0
+  val reqSectorMask = Mux(req.line,
+    if (is128) Mux(req.addr(beatOffBits), "b1100".U(4.W), "b0011".U(4.W))
+    else fullSectorMask,
     (1.U(sectors.W) << reqSector))
 
   // A read hits when every touched sector is valid and the tag matches.
@@ -406,8 +470,11 @@ class L1D(c: AuroraConfig) extends Module {
   val mshrFree = mshrFreeVec.asUInt.orR
   val mshrFreeIdx = PriorityEncoder(mshrFreeVec)
   val mshrMergeVec = VecInit(mshrs.map(m =>
-    m.valid && (if (c.sectorFill) !m.poisoned &&
-      ((m.poisonMask & reqSectorMask) === 0.U) else !m.poisoned) &&
+    m.valid &&
+      (if (is128) ((m.poisonMask & reqSectorMask) === 0.U)
+       else if (c.sectorFill) !m.poisoned &&
+         ((m.poisonMask & reqSectorMask) === 0.U)
+       else !m.poisoned) &&
       (m.lineAddr === reqLineAddr)))
   val mshrMerge = mshrMergeVec.asUInt.orR
   val mshrMergeIdx = PriorityEncoder(mshrMergeVec)
@@ -441,7 +508,7 @@ class L1D(c: AuroraConfig) extends Module {
     }
   }
   val victimWasValid = validMask(reqIdx)(victimWay).orR
-  val sectorExisting = if (c.sectorFill) sameLinePresent else false.B
+  val sectorExisting = if (is128 || c.sectorFill) sameLinePresent else false.B
   val sectorTargetWay = Mux(sectorExisting, sameLineWay, victimWay)
   val sectorTargetReserved = VecInit((0 until ways).map(w =>
     wayReserved(w) && (sectorTargetWay === w.U))).asUInt.orR
@@ -465,8 +532,11 @@ class L1D(c: AuroraConfig) extends Module {
   val needMshr = reqIsRead && !readHit && !mshrMerge
   // Avoid a same-cycle push and pop: the simple single-pointer reply queue
   // would otherwise have to reconcile two `replyCount` writers.
-  val canProcess = reqPresent && replySpace && !replyPop &&
-    !(if (c.sectorFill) replayAny else false.B)
+  val followStall =
+    if (is128) pendingBeatAny
+    else if (c.sectorFill) replayAny
+    else false.B
+  val canProcess = reqPresent && replySpace && !replyPop && !followStall
   val canEnqOp = opQ.io.enq.ready
   val canAlloc = needMshr && mshrFree && targetAvailable && canEnqOp
 
@@ -480,6 +550,7 @@ class L1D(c: AuroraConfig) extends Module {
 
   // Combinational template for the reply produced by this cycle's worker.
   val curReply = WireDefault(0.U.asTypeOf(new ReplyEntry))
+  if (is128) { curReply.beat.get := reqBeat }
   val nextOpTag = RegInit(0.U(opTagBits.W))
   val reqPop = WireDefault(false.B)
   reqQ.io.deq.ready := reqPop
@@ -503,19 +574,32 @@ class L1D(c: AuroraConfig) extends Module {
         when(!mshrMerge) {
           // Reserve the victim way immediately so a second miss in the set
           // cannot pick the same way before the fill returns.
+          val initDesired = if (is128) {
+            if (c.sectorFill) reqSectorMask else fullSectorMask
+          } else reqSectorMask
+          val initBeatSel = if (is128) {
+            (initDesired & "b0011".U(4.W)) === 0.U
+          } else false.B
+          val initBeatMask = if (is128) {
+            Mux(initBeatSel, "b1100".U(4.W), "b0011".U(4.W)) & initDesired
+          } else reqSectorMask
           mshrs(target).valid := true.B
           mshrs(target).lineAddr := reqLineAddr
           mshrs(target).set := reqIdx
           mshrs(target).way := sectorTargetWay
           mshrs(target).tag := reqTag
           mshrs(target).poisoned := false.B
-          mshrs(target).sectorMask := reqSectorMask
-          mshrs(target).issuedMask := 0.U
+          mshrs(target).sectorMask := initDesired
+          mshrs(target).issuedMask := (if (is128) initBeatMask else 0.U)
           mshrs(target).receivedMask := 0.U
           mshrs(target).poisonMask := 0.U
           mshrs(target).lineData := 0.U
           mshrs(target).replay := false.B
-          if (c.sectorFill) {
+          if (is128) {
+            when(!sameLinePresent) {
+              validMask(reqIdx)(sectorTargetWay) := 0.U
+            }
+          } else if (c.sectorFill) {
             when(sameLinePresent) {
               // Upgrade the partial line in place; preserve its valid sectors.
             }.otherwise {
@@ -527,11 +611,14 @@ class L1D(c: AuroraConfig) extends Module {
           lru(reqIdx) := Mux(sectorTargetWay === 0.U, 1.U, 0.U)
           opQ.io.enq.valid := true.B
           opQ.io.enq.bits.kind := 0.U
-          opQ.io.enq.bits.addr := reqLineAddr
+          opQ.io.enq.bits.addr := (if (is128)
+            reqLineAddr + Mux(initBeatSel, beatBytes.U(c.addrBits.W),
+              0.U(c.addrBits.W))
+            else reqLineAddr)
           opQ.io.enq.bits.data := 0.U
           opQ.io.enq.bits.strb := 0.U
           opQ.io.enq.bits.mshrIdx := target
-          opQ.io.enq.bits.sectorMask := reqSectorMask
+          opQ.io.enq.bits.sectorMask := initBeatMask
           opQ.io.enq.bits.tag := 0.U
           opQ.io.enq.bits.atomicOp := 0.U
           opQ.io.enq.bits.atomicSize := 0.U
@@ -539,7 +626,9 @@ class L1D(c: AuroraConfig) extends Module {
           opQ.io.enq.bits.atomicCmp := 0.U
           opQ.io.enq.bits.atomicSigned := false.B
         }.otherwise {
-          if (c.sectorFill) {
+          if (is128) {
+            mshrs(target).sectorMask := mshrs(target).sectorMask | reqSectorMask
+          } else if (c.sectorFill) {
             mshrs(target).sectorMask := mshrs(target).sectorMask | reqSectorMask
           }
         }
@@ -555,7 +644,29 @@ class L1D(c: AuroraConfig) extends Module {
       // Write-through store or uncached atomic: invalidate the line and any
       // in-flight fill for it, then enqueue the external operation.
       when(canEnqOp) {
-        if (c.sectorFill) {
+        val writeTouchMask128 = if (is128) {
+          Mux(req.line, lineStrobeSectorMask(req.addr, req.lineStrb),
+            Mux(req.atomic,
+              Mux(req.atomicSize === 3.U,
+                addrSectorMask(req.addr) | addrSectorMask(req.addr + 7.U),
+                addrSectorMask(req.addr)),
+              reqSectorMask))
+        } else 0.U(sectors.W)
+        if (is128) {
+          // 128 B line mode keeps write-through/no-write-allocate behavior
+          // but invalidates/poisons only the touched 32 B sector(s) so
+          // untouched sectors remain valid and clean.
+          when(anyHit) {
+            validMask(reqIdx)(anyHitWay) :=
+              validMask(reqIdx)(anyHitWay) & ~writeTouchMask128
+          }
+          for (m <- 0 until mshrEntries) {
+            when(mshrs(m).valid && (mshrs(m).lineAddr === reqLineAddr)) {
+              mshrs(m).poisoned := true.B
+              mshrs(m).poisonMask := mshrs(m).poisonMask | writeTouchMask128
+            }
+          }
+        } else if (c.sectorFill) {
           val touchMask = Mux(req.line, strobeSectorMask(req.lineStrb),
             Mux(req.atomic,
               Mux(req.atomicSize === 3.U,
@@ -588,7 +699,8 @@ class L1D(c: AuroraConfig) extends Module {
         opQ.io.enq.bits.strb := Mux(req.line, req.lineStrb,
           req.strb.pad(c.dataBits / 8))
         opQ.io.enq.bits.mshrIdx := 0.U
-        opQ.io.enq.bits.sectorMask := 0.U
+        opQ.io.enq.bits.sectorMask :=
+          (if (is128) writeTouchMask128 else 0.U)
         opQ.io.enq.bits.tag := nextOpTag
         opQ.io.enq.bits.atomicOp := req.atomicOp
         opQ.io.enq.bits.atomicSize := req.atomicSize
@@ -608,7 +720,25 @@ class L1D(c: AuroraConfig) extends Module {
     }
   }
 
-  if (c.sectorFill) {
+  if (is128) {
+    // Issue the next low-to-high 64 B beat for an MSHR with unissued sectors.
+    // The worker is stalled while any beat is pending, keeping the two beats
+    // of a line contiguous/ordered and providing bounded backpressure when
+    // opQ is full. Do not enqueue a follow-up beat in the same cycle as a
+    // memory response so the response's received/issued update has a single
+    // writer per MSHR register.
+    when(pendingBeatAny && !memRespBusy && opQ.io.enq.ready) {
+      opQ.io.enq.valid := true.B
+      opQ.io.enq.bits := 0.U.asTypeOf(new MemOp)
+      opQ.io.enq.bits.kind := 0.U
+      opQ.io.enq.bits.addr := mshrs(pendingBeatIdx).lineAddr +
+        Mux(pendingBeatSel, beatBytes.U(c.addrBits.W), 0.U(c.addrBits.W))
+      opQ.io.enq.bits.mshrIdx := pendingBeatIdx
+      opQ.io.enq.bits.sectorMask := pendingBeatMask
+      mshrs(pendingBeatIdx).issuedMask :=
+        mshrs(pendingBeatIdx).issuedMask | pendingBeatMask
+    }
+  } else if (c.sectorFill) {
     // Follow-up fill for sectors that arrived after the in-flight fill was
     // issued. Bound: at most one replay op waits in opQ per MSHR.
     when(replayAny && opQ.io.enq.ready) {
@@ -649,7 +779,7 @@ class L1D(c: AuroraConfig) extends Module {
   val fillSendMask = opDeq.bits.sectorMask |
     (mshrs(opDeq.bits.mshrIdx).sectorMask &
       ~mshrs(opDeq.bits.mshrIdx).receivedMask)
-  if (c.sectorFill) {
+  if (!is128 && c.sectorFill) {
     when(memFire && (opDeq.bits.kind === 0.U)) {
       mshrs(opDeq.bits.mshrIdx).issuedMask := fillSendMask
     }
@@ -668,7 +798,12 @@ class L1D(c: AuroraConfig) extends Module {
   // G3.5d: fills carry the current MSHR sector mask (union of coalesced
   // same-line requests); writes/atomics carry their touched sectors. With the
   // feature disabled the legacy full-line mask is sent.
-  io.mem.req.bits.sectorMask := (if (c.sectorFill)
+  io.mem.req.bits.sectorMask := (if (is128) {
+    if (c.sectorFill) {
+      val lineMask = opDeq.bits.sectorMask
+      Mux(opDeq.bits.addr(beatOffBits), lineMask(3, 2), lineMask(1, 0))
+    } else MemSector.full(c)
+  } else if (c.sectorFill)
     Mux(opDeq.bits.kind === 0.U, fillSendMask,
       Mux(opDeq.bits.kind === 1.U, strobeSectorMask(opDeq.bits.strb),
         addrSectorMask(opDeq.bits.addr + Mux(opDeq.bits.atomicSize === 3.U,
@@ -718,7 +853,7 @@ class L1D(c: AuroraConfig) extends Module {
     when(memRespFire) { memBusy := false.B }
   }
 
-  val fillWords = VecInit(Seq.tabulate(words)(i =>
+  val fillWords = VecInit(Seq.tabulate(beatWords)(i =>
     io.mem.resp.bits.data(32 * i + 31, 32 * i)))
   when(memRespFire) {
     when(memRespOp.kind === 0.U) {
@@ -726,7 +861,63 @@ class L1D(c: AuroraConfig) extends Module {
       val idx = memRespOp.mshrIdx
       val set = mshrs(idx).set
       val way = mshrs(idx).way
-      if (c.sectorFill) {
+      if (is128) {
+        // One ordered 64 B beat of a 128 B line fill. The beat address bit
+        // selects the low/high half of the four-sector line; the 2-bit
+        // response mask maps to the corresponding line sector bits. Received
+        // sectors are merged into the full 128 B line and wake every waiter
+        // whose requested sectors are now covered. Poisoned sectors are
+        // delivered to the original waiters but never installed.
+        val beat = memRespOp.addr(beatOffBits)
+        val returnedLocal = Mux(io.mem.resp.bits.sectorMask.orR,
+          io.mem.resp.bits.sectorMask, "b11".U(2.W))
+        val returnedLine = Mux(beat, Cat(returnedLocal, 0.U(2.W)),
+          Cat(0.U(2.W), returnedLocal))
+        val respMask = returnedLine & memRespOp.sectorMask
+        val beatData = io.mem.resp.bits.data
+        val freshLine = Mux(beat,
+          Cat(beatData, 0.U((lineBits - beatBits).W)),
+          Cat(0.U((lineBits - beatBits).W), beatData))
+        val mergedData = mergeSectorLine(mshrs(idx).lineData,
+          freshLine, respMask)
+        val received = mshrs(idx).receivedMask | respMask
+        val installMask = respMask & ~mshrs(idx).poisonMask
+        when(installMask.orR) {
+          val beatWordsVec = VecInit(Seq.tabulate(beatWords)(i =>
+            beatData(32 * i + 31, 32 * i)))
+          val fillWordsLine = VecInit(Seq.tabulate(words) { i =>
+            if (i < beatWords) {
+              Mux(beat, 0.U(32.W), beatWordsVec(i))
+            } else {
+              Mux(beat, beatWordsVec(i - beatWords), 0.U(32.W))
+            }
+          })
+          data.write(set * ways.U + way, fillWordsLine,
+            (0 until words).map(i => installMask(i / wordsPerSector)))
+          tags(set)(way) := mshrs(idx).tag
+          validMask(set)(way) := validMask(set)(way) | installMask
+          lru(set) := Mux(way === 0.U, 1.U, 0.U)
+        }
+        for (i <- 0 until replyDepth) {
+          when(replyValid(i) && !replyReady(i) && replyWaitMshr(i) &&
+               (replyMshrIdx(i) === idx) &&
+               ((replySectorMask(i) & ~received) === 0.U)) {
+            replyLineData(i) := mergedData
+            replyReady(i) := true.B
+          }
+        }
+        mshrs(idx).receivedMask := received
+        mshrs(idx).lineData := mergedData
+        mshrs(idx).issuedMask :=
+          mshrs(idx).issuedMask & ~memRespOp.sectorMask
+        val desired = if (c.sectorFill) mshrs(idx).sectorMask
+          else fullSectorMask
+        val remaining = desired & ~received
+        when(remaining === 0.U) {
+          mshrs(idx).valid := false.B
+          mshrs(idx).replay := false.B
+        }
+      } else if (c.sectorFill) {
         val returnedMask = Mux(io.mem.resp.bits.sectorMask.orR,
           io.mem.resp.bits.sectorMask, MemSector.full(c))
         val respMask = returnedMask & mshrs(idx).issuedMask
@@ -822,6 +1013,7 @@ class L1D(c: AuroraConfig) extends Module {
     replyWaitOp(tail) := replyPushBits.waitOp
     replyOpTag(tail) := replyPushBits.opTag
     replySectorMask(tail) := replyPushBits.sectorMask
+    if (is128) { replyBeatOpt.get(tail) := replyPushBits.beat.get }
     replyCount := replyCount + 1.U
   }
 
@@ -876,7 +1068,10 @@ class L1D(c: AuroraConfig) extends Module {
         .otherwise { stReadReqs := stReadReqs + 1.U }
     }
     // Hit/miss/sector/MSHR events are counted when the request is processed.
-    when(canProcess) {
+    // In 128 B mode gate on an actual request pop so a miss stalled behind
+    // opQ/MSHR backpressure is not counted repeatedly; default 64 B timing
+    // and counter behavior stay unchanged.
+    when(canProcess && (if (is128) reqPop else true.B)) {
       when(reqIsRead) {
         stSectorReads := stSectorReads + PopCount(reqSectorMask).pad(32)
         when(readHit) {
@@ -905,17 +1100,23 @@ class L1D(c: AuroraConfig) extends Module {
     }
     when(memFire) {
       stMemReqs := stMemReqs + 1.U
+      val fillBytes = if (is128) beatBytes.U(32.W) else lineBytes.U(32.W)
       stMemBytes := stMemBytes + Mux(opDeq.bits.kind === 1.U,
         PopCount(opDeq.bits.strb).pad(32),
         Mux(opDeq.bits.kind === 2.U,
           Mux(opDeq.bits.atomicSize === 3.U, 8.U(32.W), 4.U(32.W)),
-          lineBytes.U(32.W)))
+          fillBytes))
       if (c.sectorFill) {
         when(opDeq.bits.kind === 0.U) {
-          val fm = fillSendMask
+          val fm = if (is128) opDeq.bits.sectorMask else fillSendMask
           stSectorFillReqs := stSectorFillReqs + 1.U
           stSectorFillRequested := stSectorFillRequested + PopCount(fm).pad(32)
-          when(fm =/= fullSectorMask) {
+          val fullForBeat = if (is128) {
+            val beatMask = Mux(opDeq.bits.addr(beatOffBits),
+              "b1100".U(4.W), "b0011".U(4.W))
+            (fm & beatMask) =/= beatMask
+          } else fm =/= fullSectorMask
+          when(fullForBeat) {
             stSectorPartialFills := stSectorPartialFills + 1.U
           }
         }
@@ -924,14 +1125,27 @@ class L1D(c: AuroraConfig) extends Module {
     if (c.sectorFill) {
       when(memRespFire && (memRespOp.kind === 0.U)) {
         val idx = memRespOp.mshrIdx
-        val returnedMask = Mux(io.mem.resp.bits.sectorMask.orR,
-          io.mem.resp.bits.sectorMask, MemSector.full(c))
-        val respMask = returnedMask & mshrs(idx).issuedMask
-        stSectorInstalls := stSectorInstalls +
-          PopCount(respMask & ~mshrs(idx).poisonMask).pad(32)
+        if (is128) {
+          val beat = memRespOp.addr(beatOffBits)
+          val returnedLocal = Mux(io.mem.resp.bits.sectorMask.orR,
+            io.mem.resp.bits.sectorMask, "b11".U(2.W))
+          val returnedLine = Mux(beat, Cat(returnedLocal, 0.U(2.W)),
+            Cat(0.U(2.W), returnedLocal))
+          val respMask = returnedLine & memRespOp.sectorMask
+          stSectorInstalls := stSectorInstalls +
+            PopCount(respMask & ~mshrs(idx).poisonMask).pad(32)
+        } else {
+          val returnedMask = Mux(io.mem.resp.bits.sectorMask.orR,
+            io.mem.resp.bits.sectorMask, MemSector.full(c))
+          val respMask = returnedMask & mshrs(idx).issuedMask
+          stSectorInstalls := stSectorInstalls +
+            PopCount(respMask & ~mshrs(idx).poisonMask).pad(32)
+        }
       }
-      when(replayAny && opQ.io.enq.ready) {
-        stSectorReplays := stSectorReplays + 1.U
+      if (!is128) {
+        when(replayAny && opQ.io.enq.ready) {
+          stSectorReplays := stSectorReplays + 1.U
+        }
       }
     }
   }

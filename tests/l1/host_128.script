@@ -1,0 +1,9 @@
+# G4.2g.4 L1D 128 B geometry readback (existing L1_V2/SECTOR windows).
+# RG order: sets, ways, MSHR entries, sector bytes, line bytes, SECTOR_CFG.
+E
+RG 0x1588
+RG 0x158c
+RG 0x1590
+RG 0x1594
+RG 0x1598
+RG 0x1d40

@@ -63,6 +63,9 @@ object SimConfig {
     // full-line fill cycle contracts unchanged.
     val simSectorFill = sys.env.get("AURORA_SECTOR_FILL")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G4.2g.4 opt-in 128 B L1D line geometry. Default 64 keeps the checked-in
+    // line/cycle/ABI contract; 128 layers two 64 B beats over the same ABI.
+    val simL1Line = sys.env.get("AURORA_L1_LINE").map(_.toInt).getOrElse(64)
     // A3b opt-in pipelined multi-outstanding L2/fabric path. Default 0 keeps
     // the single-outstanding stream and every existing cycle contract.
     val simL2Pipe = sys.env.get("AURORA_L2_PIPE")
@@ -188,6 +191,7 @@ object SimConfig {
       useL2 = simL2, l2Ways = simL2Ways, l2Slices = simL2Slices,
       l2LineBytes = simL2Line, l2CompBacking = simL2CompBacking,
       l2PolicySideband = simL2Sideband,
+      l1LineBytes = simL1Line,
       sectorFill = simSectorFill,
       l2Pipe = simL2Pipe, l2PipeDepth = simL2PipeDepth,
       l2Banked = simL2Banked, l2Qos = simL2Qos, memCtl = simMemCtl,
