@@ -4285,16 +4285,17 @@ void test_storage_images() {
                 CHECK(rl.result.listing.find(op) != std::string::npos,
                       (std::string("R32 listing contains ") + op).c_str());
         }
-        // Signed R32 formats and unsupported image atomic opcodes reject.
+        // Unsupported R32f format and unsupported image atomic opcodes reject.
         const std::vector<uint8_t> rbad =
             read_file(shader("storage_image_r32_bad_format.spv"));
         if (!rbad.empty()) {
             aurora::LlvmCompileResult b =
                 aurora::compile_spirv_llvm(rbad.data(), rbad.size(), {});
-            CHECK(!b.result.ok, "R32i storage image rejected");
-            CHECK(b.result.error.find("format 24") != std::string::npos &&
-                      b.result.error.find("R32_UINT") != std::string::npos,
-                  "R32i rejection names the format and supported R32_UINT");
+            CHECK(!b.result.ok, "R32f storage image rejected");
+            CHECK(b.result.error.find("format 3") != std::string::npos &&
+                      b.result.error.find("R32_SINT") != std::string::npos &&
+                      b.result.error.find("RGBA16F") != std::string::npos,
+                  "R32f rejection names the format and supported slice");
         }
         const std::vector<uint8_t> fatomic =
             read_file(shader("storage_image_rgba8_float_atomic.spv"));
@@ -4333,8 +4334,82 @@ void test_storage_images() {
                   "image atomic rejection names R32_UINT op matrix");
         }
     }
-    std::printf("  storage images/LLVM: RGBA8 + R32_UINT load/store/atomics "
-                "+ negatives\n");
+    // ---- G5.xc: R32_SINT load/store + RGBA16F load/store conversions ---
+    const std::vector<uint8_t> sint =
+        read_file(shader("storage_image_r32sint.spv"));
+    if (!sint.empty()) {
+        aurora::LlvmCompileResult sl =
+            aurora::compile_spirv_llvm(sint.data(), sint.size(), {});
+        CHECK(sl.result.ok, ("R32_SINT compile: " +
+                             sl.result.error).c_str());
+        if (sl.result.ok) {
+            CHECK(sl.result.bindings.size() == 3,
+                  "R32_SINT storage image has three bindings");
+            for (size_t i = 0; i < 2 && i < sl.result.bindings.size(); ++i)
+                CHECK(sl.result.bindings[i].kind ==
+                          aurora::BindingSlot::Kind::StorageImage &&
+                          sl.result.bindings[i].storage_format ==
+                              aurora::BindingSlot::StorageFormat::R32Sint,
+                      "R32_SINT binding metadata records R32_SINT");
+            CHECK(sl.result.listing.find("LDG.U32") != std::string::npos &&
+                      sl.result.listing.find("STG.U32") != std::string::npos,
+                  "R32_SINT listing uses guarded LDG/STG.U32");
+            CHECK(sl.result.listing.find("ATOM") == std::string::npos,
+                  "R32_SINT listing contains no image atomics");
+        }
+    }
+    const std::vector<uint8_t> satomic =
+        read_file(shader("storage_image_r32sint_atomic.spv"));
+    if (!satomic.empty()) {
+        aurora::LlvmCompileResult b =
+            aurora::compile_spirv_llvm(satomic.data(), satomic.size(), {});
+        CHECK(!b.result.ok, "R32_SINT image atomic rejected");
+        CHECK(b.result.error.find("R32_UINT") != std::string::npos &&
+                  b.result.error.find("atomics") != std::string::npos,
+              "R32_SINT atomic rejection names bounded atomics slice");
+    }
+    const std::vector<uint8_t> f16 =
+        read_file(shader("storage_image_rgba16f.spv"));
+    if (!f16.empty()) {
+        aurora::LlvmCompileResult fl =
+            aurora::compile_spirv_llvm(f16.data(), f16.size(), {});
+        CHECK(fl.result.ok, ("RGBA16F compile: " +
+                             fl.result.error).c_str());
+        if (fl.result.ok) {
+            CHECK(fl.result.bindings.size() == 4,
+                  "RGBA16F storage image has four bindings");
+            for (size_t i = 0; i < 2 && i < fl.result.bindings.size(); ++i)
+                CHECK(fl.result.bindings[i].kind ==
+                          aurora::BindingSlot::Kind::StorageImage &&
+                          fl.result.bindings[i].storage_format ==
+                              aurora::BindingSlot::StorageFormat::Rgba16f,
+                      "RGBA16F binding metadata records RGBA16F");
+            CHECK(fl.spirv_ir.find("@aurora.storage_image_load_rgba16f") !=
+                      std::string::npos &&
+                      fl.spirv_ir.find(
+                          "@aurora.storage_image_store_rgba16f") !=
+                          std::string::npos,
+                  "RGBA16F lowering uses f16x4 load/store intrinsics");
+            CHECK(fl.result.listing.find("CLZ") != std::string::npos &&
+                      fl.result.listing.find("LDG.U32") != std::string::npos &&
+                      fl.result.listing.find("STG.U32") != std::string::npos,
+                  "RGBA16F listing uses integer CLZ and guarded LDG/STG");
+            CHECK(fl.result.listing.find("F2F") == std::string::npos,
+                  "RGBA16F listing avoids F2F instructions");
+        }
+    }
+    const std::vector<uint8_t> fatomic =
+        read_file(shader("storage_image_rgba16f_float_atomic.spv"));
+    if (!fatomic.empty()) {
+        aurora::LlvmCompileResult b =
+            aurora::compile_spirv_llvm(fatomic.data(), fatomic.size(), {});
+        CHECK(!b.result.ok, "RGBA16F float image atomic rejected");
+        CHECK(b.result.error.find("R32_UINT") != std::string::npos &&
+                  b.result.error.find("atomics") != std::string::npos,
+              "RGBA16F atomic rejection names bounded atomics slice");
+    }
+    std::printf("  storage images/LLVM: RGBA8 + R32_UINT + R32_SINT + "
+                "RGBA16F load/store/atomics + negatives\n");
 }
 
 void test_i64_ops_breadth() {

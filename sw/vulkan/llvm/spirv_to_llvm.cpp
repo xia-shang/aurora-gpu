@@ -1825,6 +1825,29 @@ private:
                                             "uimage2D`)");
                         storage_format =
                             aurora::BindingSlot::StorageFormat::R32Uint;
+                    } else if (image->image_format == 24) {
+                        // G5.xc bounded R32_SINT load/store (no atomics).
+                        if (!st || st->kind != Type::Int || st->width != 32 ||
+                            !st->is_signed)
+                            return fail(error,
+                                        "storage image '" + v.name +
+                                            "' format R32i requires a "
+                                            "32-bit signed integer sampled "
+                                            "type (`layout(r32i) uniform "
+                                            "iimage2D`)");
+                        storage_format =
+                            aurora::BindingSlot::StorageFormat::R32Sint;
+                    } else if (image->image_format == 2) {
+                        // G5.xc bounded RGBA16F load/store/exact conversion.
+                        if (!st || st->kind != Type::Float || st->width != 32)
+                            return fail(error,
+                                        "storage image '" + v.name +
+                                            "' format Rgba16f requires a "
+                                            "32-bit float sampled type "
+                                            "(`layout(rgba16f) uniform "
+                                            "image2D`)");
+                        storage_format =
+                            aurora::BindingSlot::StorageFormat::Rgba16f;
                     } else if (image->image_format == 0 ||
                                image->image_format == 4) {
                         if (!st || st->kind != Type::Float || st->width != 32)
@@ -1841,10 +1864,12 @@ private:
                                     "storage image '" + v.name + "' format " +
                                         std::to_string(image->image_format) +
                                         " is not supported (declare "
-                                        "`layout(rgba8) uniform image2D` or "
-                                        "`layout(r32ui) uniform uimage2D`; "
-                                        "only RGBA8_UNORM and R32_UINT are "
-                                        "implemented)");
+                                        "`layout(rgba8) uniform image2D`, "
+                                        "`layout(rgba16f) uniform image2D`, "
+                                        "`layout(r32ui) uniform uimage2D` or "
+                                        "`layout(r32i) uniform iimage2D`; "
+                                        "only RGBA8_UNORM, RGBA16F, R32_UINT "
+                                        "and R32_SINT are implemented)");
                     }
                     kind = aurora::BindingSlot::Kind::StorageImage;
                 } else {
@@ -2629,6 +2654,10 @@ private:
                  "declare void @aurora.storage_image_store_u32(i32, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_load_u32_array(i32, i32, i32, i32, i32)",
                  "declare void @aurora.storage_image_store_u32_array(i32, i32, i32, i32, i32, i32)",
+                 "declare i64 @aurora.storage_image_load_rgba16f(i32, i32, i32)",
+                 "declare i64 @aurora.storage_image_load_rgba16f_array(i32, i32, i32, i32, i32)",
+                 "declare void @aurora.storage_image_store_rgba16f(i32, i32, i32, i32, i32)",
+                 "declare void @aurora.storage_image_store_rgba16f_array(i32, i32, i32, i32, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_atomic(i32, i32, i32, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_atomic_array(i32, i32, i32, i32, i32, i32, i32, i32)",
                  "declare i64 @aurora.buffer_range(i32)",
@@ -7705,8 +7734,9 @@ private:
         if (!e.storage_image)
             return fail(error, std::string(what) +
                                    " requires a loaded storage image "
-                                   "(`layout(rgba8) uniform image2D` or "
-                                   "`layout(r32ui) uniform uimage2D`)");
+                                   "(`layout(rgba8)`/`layout(rgba16f)` "
+                                   "image2D or `layout(r32ui)`/`layout(r32i)` "
+                                   "uimage2D/iimage2D)");
         return true;
     }
 
@@ -7723,17 +7753,196 @@ private:
         return true;
     }
 
-    bool storage_u32_result_type(uint32_t type_id, const char* what,
-                                 std::string* error) {
+    // Exact IEEE binary16 -> binary32 bit conversion emitted as integer ALU
+    // operations (no F2F.F16/F2F.F32 instruction: the RTL build has no FP16
+    // conversion unit, so storage-image RGBA16F conversions must execute the
+    // same integer words on both backends).  `h` is an i32 containing the
+    // half bits in bits 15..0; the return is an i32 with the exact binary32
+    // bit pattern (NaN payloads preserved, subnormals normalised, signed
+    // zeros preserved).
+    std::string storage_f16_to_f32_bits(const std::string& h) {
+        const std::string sign_h = tmp_expr(
+            "and i32 " + h + ", 32768");
+        const std::string sign = tmp_expr(
+            "shl i32 " + sign_h + ", 16");
+        const std::string exp_shift = tmp_expr(
+            "lshr i32 " + h + ", 10");
+        const std::string exp = tmp_expr(
+            "and i32 " + exp_shift + ", 31");
+        const std::string mant = tmp_expr(
+            "and i32 " + h + ", 1023");
+        const std::string lz = tmp_expr(
+            "call i32 @aurora.clz(i32 " + mant + ")");
+        const std::string sub_exp = tmp_expr(
+            "sub i32 134, " + lz);
+        const std::string sub_shift = tmp_expr(
+            "sub i32 " + lz + ", 8");
+        const std::string sub_shifted = tmp_expr(
+            "shl i32 " + mant + ", " + sub_shift);
+        const std::string sub_mant = tmp_expr(
+            "and i32 " + sub_shifted + ", 8380416");
+        const std::string norm_exp = tmp_expr(
+            "add i32 " + exp + ", 112");
+        const std::string norm_mant = tmp_expr(
+            "shl i32 " + mant + ", 13");
+        const std::string is_exp_zero = tmp_expr(
+            "icmp eq i32 " + exp + ", 0");
+        const std::string is_exp_spec = tmp_expr(
+            "icmp eq i32 " + exp + ", 31");
+        const std::string exp_field0 = tmp_expr(
+            "select i1 " + is_exp_zero + ", i32 " + sub_exp + ", i32 " +
+            norm_exp);
+        const std::string exp_field = tmp_expr(
+            "select i1 " + is_exp_spec + ", i32 255, i32 " + exp_field0);
+        const std::string mant_field = tmp_expr(
+            "select i1 " + is_exp_zero + ", i32 " + sub_mant + ", i32 " +
+            norm_mant);
+        const std::string exp_bits = tmp_expr(
+            "shl i32 " + exp_field + ", 23");
+        const std::string body = tmp_expr(
+            "or i32 " + exp_bits + ", " + mant_field);
+        const std::string bits = tmp_expr(
+            "or i32 " + sign + ", " + body);
+        const std::string mant_zero = tmp_expr(
+            "icmp eq i32 " + mant + ", 0");
+        const std::string is_signed_zero = tmp_expr(
+            "and i1 " + is_exp_zero + ", " + mant_zero);
+        return tmp_expr(
+            "select i1 " + is_signed_zero + ", i32 " + sign + ", i32 " +
+            bits);
+    }
+
+    // Exact binary32 -> IEEE binary16 bit conversion with round-to-nearest-
+    // even, overflow to infinity, underflow to signed zero and canonical
+    // quiet NaN (sign preserved, payload 0x200).  Same integer-only path as
+    // the decoder above so both backends execute identical AISA words.
+    std::string storage_f32_to_f16_bits(const std::string& fbits) {
+        const std::string sign_shift = tmp_expr(
+            "lshr i32 " + fbits + ", 16");
+        const std::string sign16 = tmp_expr(
+            "and i32 " + sign_shift + ", 32768");
+        const std::string exp_shift = tmp_expr(
+            "lshr i32 " + fbits + ", 23");
+        const std::string exp = tmp_expr(
+            "and i32 " + exp_shift + ", 255");
+        const std::string mant = tmp_expr(
+            "and i32 " + fbits + ", 8388607");
+        const std::string e = tmp_expr(
+            "sub i32 " + exp + ", 112");
+        // Normal path.
+        const std::string e_shift = tmp_expr(
+            "shl i32 " + e + ", 10");
+        const std::string mant_hi = tmp_expr(
+            "lshr i32 " + mant + ", 13");
+        const std::string half_norm0 = tmp_expr(
+            "or i32 " + e_shift + ", " + mant_hi);
+        const std::string norm_rem = tmp_expr(
+            "and i32 " + mant + ", 8191");
+        const std::string norm_gt = tmp_expr(
+            "icmp ugt i32 " + norm_rem + ", 4096");
+        const std::string norm_eq = tmp_expr(
+            "icmp eq i32 " + norm_rem + ", 4096");
+        const std::string norm_lsb = tmp_expr(
+            "and i32 " + half_norm0 + ", 1");
+        const std::string norm_odd = tmp_expr(
+            "icmp ne i32 " + norm_lsb + ", 0");
+        const std::string norm_tie = tmp_expr(
+            "and i1 " + norm_eq + ", " + norm_odd);
+        const std::string norm_round = tmp_expr(
+            "or i1 " + norm_gt + ", " + norm_tie);
+        const std::string norm_inc = tmp_expr(
+            "select i1 " + norm_round + ", i32 1, i32 0");
+        const std::string half_norm = tmp_expr(
+            "add i32 " + half_norm0 + ", " + norm_inc);
+        // Subnormal / underflow path.  The shift is clamped to 4..24 so it
+        // is always a defined 32-bit shift; values with e < -10 select zero.
+        const std::string sh_raw = tmp_expr(
+            "sub i32 14, " + e);
+        const std::string sh_lt4 = tmp_expr(
+            "icmp slt i32 " + sh_raw + ", 4");
+        const std::string sh_lo = tmp_expr(
+            "select i1 " + sh_lt4 + ", i32 4, i32 " + sh_raw);
+        const std::string sh_gt24 = tmp_expr(
+            "icmp sgt i32 " + sh_lo + ", 24");
+        const std::string sh = tmp_expr(
+            "select i1 " + sh_gt24 + ", i32 24, i32 " + sh_lo);
+        const std::string mant_s = tmp_expr(
+            "or i32 " + mant + ", 8388608");
+        const std::string half_sub = tmp_expr(
+            "lshr i32 " + mant_s + ", " + sh);
+        const std::string one = "1";
+        const std::string mask_shift = tmp_expr(
+            "shl i32 " + one + ", " + sh);
+        const std::string mask = tmp_expr(
+            "sub i32 " + mask_shift + ", 1");
+        const std::string rem = tmp_expr(
+            "and i32 " + mant_s + ", " + mask);
+        const std::string sh_m1 = tmp_expr(
+            "sub i32 " + sh + ", 1");
+        const std::string halfway = tmp_expr(
+            "shl i32 " + one + ", " + sh_m1);
+        const std::string sub_gt = tmp_expr(
+            "icmp ugt i32 " + rem + ", " + halfway);
+        const std::string sub_eq = tmp_expr(
+            "icmp eq i32 " + rem + ", " + halfway);
+        const std::string sub_lsb = tmp_expr(
+            "and i32 " + half_sub + ", 1");
+        const std::string sub_odd = tmp_expr(
+            "icmp ne i32 " + sub_lsb + ", 0");
+        const std::string sub_tie = tmp_expr(
+            "and i1 " + sub_eq + ", " + sub_odd);
+        const std::string sub_round = tmp_expr(
+            "or i1 " + sub_gt + ", " + sub_tie);
+        const std::string sub_inc = tmp_expr(
+            "select i1 " + sub_round + ", i32 1, i32 0");
+        const std::string half_sub_r = tmp_expr(
+            "add i32 " + half_sub + ", " + sub_inc);
+        const std::string e_le0 = tmp_expr(
+            "icmp sle i32 " + e + ", 0");
+        const std::string e_lt_m10 = tmp_expr(
+            "icmp slt i32 " + e + ", -10");
+        const std::string sub_bits = tmp_expr(
+            "select i1 " + e_lt_m10 + ", i32 0, i32 " + half_sub_r);
+        const std::string finite_bits = tmp_expr(
+            "select i1 " + e_le0 + ", i32 " + sub_bits + ", i32 " +
+            half_norm);
+        const std::string finite = tmp_expr(
+            "or i32 " + sign16 + ", " + finite_bits);
+        // Overflow to infinity for e >= 31, and canonical quiet NaN/Inf for
+        // exponent 0xff (payload ignored, NaN quiet bit 0x0200 set).
+        const std::string e_ge31 = tmp_expr(
+            "icmp sge i32 " + e + ", 31");
+        const std::string inf_bits = tmp_expr(
+            "or i32 " + sign16 + ", 31744");
+        const std::string overflow = tmp_expr(
+            "select i1 " + e_ge31 + ", i32 " + inf_bits + ", i32 " + finite);
+        const std::string exp_ff = tmp_expr(
+            "icmp eq i32 " + exp + ", 255");
+        const std::string mant_nz = tmp_expr(
+            "icmp ne i32 " + mant + ", 0");
+        const std::string nan_bit = tmp_expr(
+            "select i1 " + mant_nz + ", i32 512, i32 0");
+        const std::string spec_body = tmp_expr(
+            "or i32 " + inf_bits + ", " + nan_bit);
+        const std::string special = tmp_expr(
+            "select i1 " + exp_ff + ", i32 " + spec_body + ", i32 " +
+            overflow);
+        return tmp_expr("and i32 " + special + ", 65535");
+    }
+
+    bool storage_r32_int_result_type(uint32_t type_id, bool is_signed,
+                                     const char* what, std::string* error) {
         const Type* t = type_of(type_id);
         if (!t || t->kind != Type::Vector || t->count != 4)
-            return fail(error, std::string(what) +
-                                   " R32_UINT result must be a uvec4");
+            return fail(error, std::string(what) + " R32 result must be an " +
+                                   (is_signed ? "ivec4" : "uvec4"));
         const Type* e = type_of(t->elem);
-        if (!e || e->kind != Type::Int || e->width != 32 || e->is_signed)
-            return fail(error, std::string(what) +
-                                   " R32_UINT result must have unsigned "
-                                   "32-bit integer components (uvec4)");
+        if (!e || e->kind != Type::Int || e->width != 32 ||
+            e->is_signed != is_signed)
+            return fail(error, std::string(what) + " R32 result must have " +
+                                   (is_signed ? "signed" : "unsigned") +
+                                   " 32-bit integer components (" +
+                                   (is_signed ? "ivec4" : "uvec4") + ")");
         return true;
     }
 
@@ -7788,8 +7997,14 @@ private:
                         "not supported for storage images");
         if (!storage_image_coord(coord, error)) return false;
         if (image.storage_format ==
-            aurora::BindingSlot::StorageFormat::R32Uint) {
-            if (!storage_u32_result_type(result_type, "OpImageRead", error))
+                aurora::BindingSlot::StorageFormat::R32Uint ||
+            image.storage_format ==
+                aurora::BindingSlot::StorageFormat::R32Sint) {
+            const bool is_signed =
+                image.storage_format ==
+                aurora::BindingSlot::StorageFormat::R32Sint;
+            if (!storage_r32_int_result_type(result_type, is_signed,
+                                             "OpImageRead", error))
                 return false;
             const std::string word = tmp_expr(
                 image.storage_array
@@ -7807,8 +8022,10 @@ private:
             Emitted out;
             out.ty = "i32";
             out.uniform = false;
-            // R32_UINT texel decode: (R, G, B, A) = (word, 0, 0, 1) per the
-            // Vulkan component-substitution contract for missing components.
+            // R32 integer texel decode: (R, G, B, A) = (word, 0, 0, 1) per
+            // the Vulkan component-substitution contract for missing
+            // components.  The raw word bit pattern is identical for
+            // unsigned and two's-complement signed formats.
             for (uint32_t c = 0; c < 4; ++c) {
                 Emitted ce;
                 ce.ty = "i32";
@@ -7820,6 +8037,55 @@ private:
                     ce.integer = c == 3 ? 1 : 0;
                     ce.text = c == 3 ? "1" : "0";
                 }
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (image.storage_format ==
+            aurora::BindingSlot::StorageFormat::Rgba16f) {
+            if (!image_result_type(result_type, "OpImageRead", error))
+                return false;
+            // RGBA16F is two little-endian words: word0 = R|G<<16,
+            // word1 = B|A<<16.  The backend loads both 32-bit halves under
+            // the same out-of-range predicate and returns them as an i64.
+            const std::string pair = tmp_expr(
+                image.storage_array
+                    ? "call i64 @aurora.storage_image_load_rgba16f_array(i32 " +
+                          std::to_string(image.storage_desc) +
+                          ", i32 " +
+                          std::to_string(image.storage_array_count) +
+                          ", i32 " + image.storage_array_index + ", i32 " +
+                          coord.comp(0).text + ", i32 " +
+                          coord.comp(1).text + ")"
+                    : "call i64 @aurora.storage_image_load_rgba16f(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 " +
+                          coord.comp(0).text + ", i32 " +
+                          coord.comp(1).text + ")");
+            const std::string lo = tmp_expr("trunc i64 " + pair + " to i32");
+            const std::string hi_shift =
+                tmp_expr("lshr i64 " + pair + ", 32");
+            const std::string hi =
+                tmp_expr("trunc i64 " + hi_shift + " to i32");
+            Emitted out;
+            out.ty = "float";
+            out.uniform = false;
+            for (uint32_t c = 0; c < 4; ++c) {
+                std::string half_bits;
+                if (c == 0)
+                    half_bits = tmp_expr("and i32 " + lo + ", 65535");
+                else if (c == 1)
+                    half_bits = tmp_expr("lshr i32 " + lo + ", 16");
+                else if (c == 2)
+                    half_bits = tmp_expr("and i32 " + hi + ", 65535");
+                else
+                    half_bits = tmp_expr("lshr i32 " + hi + ", 16");
+                const std::string fbits =
+                    storage_f16_to_f32_bits(half_bits);
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = false;
+                ce.text = tmp_expr("bitcast i32 " + fbits + " to float");
                 out.comps.push_back(ce);
             }
             values_[result_id] = out;
@@ -7876,9 +8142,10 @@ private:
             et->is_signed)
             return fail(error,
                         "OpImageTexelPointer result must point to a 32-bit "
-                        "unsigned integer texel (floating-point/signed image "
-                        "atomics are not supported; only R32_UINT uimage2D "
-                        "atomics are implemented)");
+                        "unsigned integer texel (signed R32_SINT, floating-"
+                        "point RGBA8_UNORM/RGBA16F and 64-bit image atomics "
+                        "are not supported; only R32_UINT uimage2D atomics "
+                        "are implemented)");
         auto pit = ptrs_.find(ins.args[2]);
         if (pit == ptrs_.end() ||
             pit->second.space != Ptr::Space::StorageImage)
@@ -7891,8 +8158,8 @@ private:
             return fail(error,
                         "OpImageTexelPointer/atomic operations require an "
                         "R32_UINT storage image (`layout(r32ui) uniform "
-                        "uimage2D`); RGBA8_UNORM image atomics are not "
-                        "supported");
+                        "uimage2D`); other storage-image formats do not "
+                        "support image atomics");
         Emitted coord;
         if (!operand(ins.args[3], &coord, error)) return false;
         if (!storage_image_coord(coord, error)) return false;
@@ -7925,16 +8192,19 @@ private:
                         "storage images");
         if (!storage_image_coord(coord, error)) return false;
         if (image.storage_format ==
-            aurora::BindingSlot::StorageFormat::R32Uint) {
+                aurora::BindingSlot::StorageFormat::R32Uint ||
+            image.storage_format ==
+                aurora::BindingSlot::StorageFormat::R32Sint) {
             if (!texel.is_vector() || texel.count() != 4)
                 return fail(error,
-                            "OpImageWrite R32_UINT texel must be a uvec4");
+                            "OpImageWrite R32 integer texel must be a "
+                            "4-component 32-bit integer vector");
             for (uint32_t c = 0; c < 4; ++c)
                 if (texel.comp(c).ty != "i32")
                     return fail(error,
-                                "OpImageWrite R32_UINT texel must have "
-                                "unsigned 32-bit integer components");
-            // R32_UINT writes the red component; missing components are
+                                "OpImageWrite R32 integer texel must have "
+                                "32-bit integer components");
+            // R32 writes the red component; missing components are
             // discarded by the image format.
             emit_line(
                 image.storage_array
@@ -7959,6 +8229,45 @@ private:
                 return fail(error,
                             "OpImageWrite texel must have 32-bit float "
                             "components");
+        if (image.storage_format ==
+            aurora::BindingSlot::StorageFormat::Rgba16f) {
+            // Convert each channel f32 -> binary16 (RNE, canonical NaN) and
+            // pack R|G<<16 (low word), B|A<<16 (high word).
+            std::string half[4];
+            for (uint32_t c = 0; c < 4; ++c) {
+                const std::string fbits = tmp_expr(
+                    "bitcast float " + texel.comp(c).text + " to i32");
+                half[c] = storage_f32_to_f16_bits(fbits);
+            }
+            const std::string r = tmp_expr(
+                "and i32 " + half[0] + ", 65535");
+            const std::string g_shift = tmp_expr(
+                "shl i32 " + half[1] + ", 16");
+            const std::string lo = tmp_expr(
+                "or i32 " + r + ", " + g_shift);
+            const std::string b = tmp_expr(
+                "and i32 " + half[2] + ", 65535");
+            const std::string a_shift = tmp_expr(
+                "shl i32 " + half[3] + ", 16");
+            const std::string hi = tmp_expr(
+                "or i32 " + b + ", " + a_shift);
+            emit_line(
+                image.storage_array
+                    ? "call void @aurora.storage_image_store_rgba16f_array("
+                      "i32 " +
+                          std::to_string(image.storage_desc) + ", i32 " +
+                          std::to_string(image.storage_array_count) +
+                          ", i32 " + image.storage_array_index + ", i32 " +
+                          coord.comp(0).text + ", i32 " +
+                          coord.comp(1).text + ", i32 " + lo + ", i32 " + hi +
+                          ")"
+                    : "call void @aurora.storage_image_store_rgba16f(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 " +
+                          coord.comp(0).text + ", i32 " +
+                          coord.comp(1).text + ", i32 " + lo + ", i32 " + hi +
+                          ")");
+            return true;
+        }
         // RGBA8_UNORM write: clamp to [0,1], scale by 255 and round to
         // nearest.  NaN maps to zero through the saturating float->uint
         // conversion; the exact NaN payload rules are documented as

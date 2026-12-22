@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""RefBackend vs RTL differential for the G5.xa R32_UINT storage-image slice.
+"""RefBackend vs RTL differential for the bounded storage-image slices.
 
 Runs ``test_storage_images`` on the host RefBackend and on the Verilator RTL
 SimBackend with ``AURORA_VK_STORAGE_OUT`` set.  The executable validates the
-independent CPU model for R32_UINT load/store and all eight image atomics,
-the format/usage negative matrix, and descriptor-format mismatches.  This
-driver requires both runs to pass, exercises a real one-warp kernel on the RTL
-model, and requires the byte-exact concatenated image/buffer dumps (dst image,
-atomic image and output buffer) to be identical across the two backends.
+independent CPU model for R32_UINT load/store + all eight image atomics,
+R32_SINT load/store/imageSize, and RGBA16F exact f16<->f32 load/store
+conversions, plus the format/usage/atomic negative matrices and
+descriptor-format mismatches.  This driver requires both runs to pass,
+exercises real one-warp kernels on the RTL model, and requires the byte-exact
+concatenated image/buffer dumps (R32_UINT dst+atom+output, R32_SINT dst+output,
+RGBA16F dst+output) to be identical across the two backends.
 
 Usage: run_storage_images_rtl.py <test_storage_images> <icd.json> <outdir>
 Exit: 0 pass, 1 failure, 77 skip (no simulator).
@@ -21,7 +23,10 @@ import subprocess
 import sys
 
 TIMEOUT = 3600
-DUMP_BYTES = 160 + 160 + 2560  # 8x5 dst image + 8x5 atom image + 640 words
+# R32_UINT (8x5 dst image + 8x5 atom image + 640-word output) = 2880 bytes;
+# R32_SINT (8x4 dst image + 320-word output) = 1408 bytes;
+# RGBA16F (8x4 dst image + 320-word output) = 1536 bytes.
+DUMP_BYTES = 2880 + 1408 + 1536
 
 
 def skip(message: str) -> "None":
@@ -97,6 +102,9 @@ def main() -> int:
     for log, backend in ((ref_log, "ref"), (rtl_log, "sim")):
         for marker in (
             "R32 storage images: load/store + 8 atomics x 32 lanes exact",
+            "R32_SINT storage images: load/store + imageSize x 32 lanes exact",
+            "RGBA16F storage images: load/store conversions + imageSize "
+            "x 32 lanes exact",
             "compute pipeline for 'main' rejected",
             "storage image descriptor format mismatch",
         ):
@@ -108,8 +116,9 @@ def main() -> int:
     cycles = re.findall(
         r"aurora-sim: kernel '[^']*': 1 workgroup\(s\) x 32 thread\(s\), "
         r"cycles=(\d+)", rtl_log)
-    if not cycles:
-        failures.append("RTL run did not execute the 32x1 R32 kernel")
+    if len(cycles) < 3:
+        failures.append(
+            "RTL run did not execute all three 32x1 storage-image kernels")
     else:
         print("info: RTL 32x1 kernel cycles: " + ", ".join(cycles))
 

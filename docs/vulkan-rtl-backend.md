@@ -2087,15 +2087,24 @@ block with fewer active lanes than that number (for example the G5.4
 descriptor.  The latch is combinational on the issue path, adds no pipeline
 cycle and does not change any TEX/TLD encoding.
 
-No new RTL port, MMIO window or block ABI is added for R32_UINT: the compiled
-kernel emits the existing guarded `LDG.U32`/`STG.U32` plus predicated
-`ATOM.{ADD,MIN,MAX,AND,OR,XOR,EXCH,CAS}.U32` against the same 32-byte
-storage-image descriptor; the RTL SimBackend relocates the descriptor base
-through the same `pitch * height` scan.  The bounded G5.xa differential is
-driven by `sw/vulkan/tests/run_storage_images_rtl.py` (32×1 kernel on RefBackend
-and RTL, byte-identical address/format checks, byte-exact image/buffer dumps
-and loud unsupported format/op monitor rows), without changing any default
-cycle contract.
+No new RTL port, MMIO window or block ABI is added for R32_UINT, R32_SINT or
+RGBA16F: the compiled kernels emit the existing guarded `LDG.U32`/`STG.U32`
+(plus predicated `ATOM.{ADD,MIN,MAX,AND,OR,XOR,EXCH,CAS}.U32` only for
+R32_UINT) against the same 32-byte storage-image descriptor.  R32_SINT uses
+the identical 4-byte address stride and raw word path with signed result
+typing (image atomics rejected at compile time).  RGBA16F uses two predicated
+32-bit `LDG`/`STG` at +0/+4 with an 8-byte texel stride and emits the exact
+f16↔f32 conversion as integer ALU (`CLZ`/shifts/masks/selects) because the
+RTL has no `F2F.F16`/`F2F.F32` unit; the RTL SimBackend relocates the
+descriptor base through the same `pitch * height` scan (the row pitch is
+bytes, so 8-byte texels are covered unchanged).  The bounded G5.xa/G5.xc
+differential is driven by `sw/vulkan/tests/run_storage_images_rtl.py`: on
+RefBackend and RTL it validates R32_UINT (32×1, 11,241 cycles), R32_SINT
+(32×1, 3,049 cycles) and RGBA16F (32×1, 7,145 cycles), requiring byte-identical
+address/format checks, a byte-exact 5,824-byte concatenated image/buffer dump
+(0 RefBackend-vs-RTL differences) and loud unsupported format/op/descriptor
+mismatch monitor rows, without changing any default cycle contract or
+RTL/Scala source.
 
 `robust_descriptor_rtl` runs `test_robust_descriptor` under
 `AURORA_VK_BACKEND=sim`: exact uint output words, normalized image outputs,

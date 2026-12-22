@@ -1,0 +1,12 @@
+// G5.xc negative case: floating-point image atomics on RGBA16F are outside
+// the bounded load/store slice and must fail loudly.
+#version 450
+#extension GL_EXT_shader_atomic_float : require
+
+layout(local_size_x = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) uniform image2D floatImage;
+
+void main() {
+    float old = imageAtomicAdd(floatImage, ivec2(0, 0), 1.0);
+}

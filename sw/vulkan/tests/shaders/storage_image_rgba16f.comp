@@ -1,0 +1,51 @@
+// G5.xc bounded RGBA16F storage-image load/store/conversion kernel.
+//
+// One warp (32x1) addresses an 8x4 RGBA16F image (8-byte texels).  It records
+// the exact binary32 bits produced by imageLoad (f16 -> f32), stores four
+// caller-supplied binary32 values through imageStore (f32 -> f16 RNE with
+// canonical NaN), queries imageSize and exercises the out-of-range guards.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(rgba16f, set = 0, binding = 0) uniform readonly image2D srcImage;
+layout(rgba16f, set = 0, binding = 1) uniform writeonly image2D dstImage;
+
+layout(std430, set = 0, binding = 2) buffer Out {
+    uint loadv[128];      // 32 lanes * vec4 load bits
+    uint oobv[128];       // 32 lanes * vec4 out-of-range load bits
+    uint sizev[64];       // 32 lanes * (width,height)
+} outb;
+
+layout(std430, set = 0, binding = 3) buffer In {
+    float vals[128];      // 32 lanes * vec4 store inputs (binary32)
+} inb;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int(i >> 3u);
+    ivec2 p = ivec2(x, y);
+    ivec2 oob = ivec2(100, 100);
+
+    vec4 v = imageLoad(srcImage, p);
+    outb.loadv[i * 4u + 0u] = floatBitsToUint(v.x);
+    outb.loadv[i * 4u + 1u] = floatBitsToUint(v.y);
+    outb.loadv[i * 4u + 2u] = floatBitsToUint(v.z);
+    outb.loadv[i * 4u + 3u] = floatBitsToUint(v.w);
+
+    vec4 ov = imageLoad(srcImage, oob);
+    outb.oobv[i * 4u + 0u] = floatBitsToUint(ov.x);
+    outb.oobv[i * 4u + 1u] = floatBitsToUint(ov.y);
+    outb.oobv[i * 4u + 2u] = floatBitsToUint(ov.z);
+    outb.oobv[i * 4u + 3u] = floatBitsToUint(ov.w);
+
+    ivec2 sz = imageSize(srcImage);
+    outb.sizev[i * 2u + 0u] = uint(sz.x);
+    outb.sizev[i * 2u + 1u] = uint(sz.y);
+
+    vec4 w = vec4(inb.vals[i * 4u + 0u], inb.vals[i * 4u + 1u],
+                  inb.vals[i * 4u + 2u], inb.vals[i * 4u + 3u]);
+    imageStore(dstImage, p, w);
+    imageStore(dstImage, oob, vec4(1.0, 2.0, 3.0, 4.0));
+}

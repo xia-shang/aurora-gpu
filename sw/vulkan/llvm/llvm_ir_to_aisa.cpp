@@ -2486,6 +2486,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         name == "@aurora.storage_image_store_u32" ||
         name == "@aurora.storage_image_load_u32_array" ||
         name == "@aurora.storage_image_store_u32_array" ||
+        name == "@aurora.storage_image_load_rgba16f" ||
+        name == "@aurora.storage_image_store_rgba16f" ||
+        name == "@aurora.storage_image_load_rgba16f_array" ||
+        name == "@aurora.storage_image_store_rgba16f_array" ||
         name == "@aurora.storage_image_atomic" ||
         name == "@aurora.storage_image_atomic_array") {
         const bool is_array =
@@ -2494,9 +2498,16 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             name == "@aurora.storage_image_dim_array" ||
             name == "@aurora.storage_image_load_u32_array" ||
             name == "@aurora.storage_image_store_u32_array" ||
+            name == "@aurora.storage_image_load_rgba16f_array" ||
+            name == "@aurora.storage_image_store_rgba16f_array" ||
             name == "@aurora.storage_image_atomic_array";
         const bool is_atomic = name == "@aurora.storage_image_atomic" ||
                                name == "@aurora.storage_image_atomic_array";
+        const bool is_rgba16f =
+            name == "@aurora.storage_image_load_rgba16f" ||
+            name == "@aurora.storage_image_store_rgba16f" ||
+            name == "@aurora.storage_image_load_rgba16f_array" ||
+            name == "@aurora.storage_image_store_rgba16f_array";
         int64_t desc = 0, count = 1;
         if (!int_arg(0, &desc)) return false;
         if (is_array && !int_arg(1, &count)) return false;
@@ -2514,7 +2525,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const bool is_store = name == "@aurora.storage_image_store" ||
                               name == "@aurora.storage_image_store_array" ||
                               name == "@aurora.storage_image_store_u32" ||
-                              name == "@aurora.storage_image_store_u32_array";
+                              name == "@aurora.storage_image_store_u32_array" ||
+                              name == "@aurora.storage_image_store_rgba16f" ||
+                              name ==
+                                  "@aurora.storage_image_store_rgba16f_array";
         if (is_dim) {
             int64_t dim = 0;
             if (!int_arg(is_array ? 3 : 1, &dim)) return false;
@@ -2684,9 +2698,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                                kScratchD));
         b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, kPredCmp, kScratchF, 0,
                                aisa::TYP_U32));
-        // byte offset = yc * rowPitch + xc * 4
+        // byte offset = yc * rowPitch + xc * texelBytes (4 or 8)
         b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchF, yc, rp));
-        materialize_int(kScratchD, 4);
+        materialize_int(kScratchD, is_rgba16f ? 8 : 4);
         b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchD, xc, kScratchD));
         b_.emit(aisa::make_alu(aisa::alu::IADD, kScratchF, kScratchF,
                                kScratchD));
@@ -2754,6 +2768,30 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             return true;
         }
         if (!is_store) {
+            if (is_rgba16f) {
+                // Two guarded 32-bit loads (R|G<<16 and B|A<<16) returned as
+                // an i64 pair; the front-end expands the half components.
+                int rd = alloc_regs(2);
+                if (rd < 0) {
+                    free_coords();
+                    return false;
+                }
+                b_.emit(aisa::make_mov_imm(rd, 0));
+                b_.emit(aisa::make_mov_imm(rd + 1, 0));
+                aisa::Instr ld0 = aisa::make_ldg(rd, kImplScratch0, 0,
+                                                 aisa::TYP_U32);
+                ld0.pe = true;
+                ld0.pred = kPredCmp;
+                b_.emit(ld0);
+                aisa::Instr ld1 = aisa::make_ldg(rd + 1, kImplScratch0, 4,
+                                                 aisa::TYP_U32);
+                ld1.pe = true;
+                ld1.pred = kPredCmp;
+                b_.emit(ld1);
+                free_coords();
+                vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
+                return true;
+            }
             int rd = alloc_regs(1);
             if (rd < 0) {
                 free_coords();
@@ -2770,6 +2808,26 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             return true;
         }
         const size_t varg = yarg + 1;
+        if (is_rgba16f) {
+            int vlo = -1, vhi = -1;
+            if (!reg_arg(varg, kScratchC, &vlo) ||
+                !reg_arg(varg + 1, kScratchD, &vhi)) {
+                free_coords();
+                return false;
+            }
+            aisa::Instr st0 = aisa::make_stg(kImplScratch0, vlo, 0,
+                                             aisa::TYP_U32);
+            st0.pe = true;
+            st0.pred = kPredCmp;
+            b_.emit(st0);
+            aisa::Instr st1 = aisa::make_stg(kImplScratch0, vhi, 4,
+                                             aisa::TYP_U32);
+            st1.pe = true;
+            st1.pred = kPredCmp;
+            b_.emit(st1);
+            free_coords();
+            return true;
+        }
         int vr = -1;
         if (!reg_arg(varg, kScratchD, &vr)) {
             free_coords();
