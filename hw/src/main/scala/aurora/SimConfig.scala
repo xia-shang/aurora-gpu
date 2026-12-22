@@ -99,6 +99,15 @@ object SimConfig {
     val simRfBanks = sys.env.get("AURORA_RF_BANKS").map(_.toInt).getOrElse(1)
     val simRfCollectorEntries =
       sys.env.get("AURORA_OP_COLLECTOR_ENTRIES").map(_.toInt).getOrElse(0)
+    // A3.4b opt-in 64-GPR/lane physical RF and 64-lane wave64 execution
+    // profile. `AURORA_RF_GPRS=64` enables the physical 64-register file
+    // (requires a banked RF); `AURORA_RF_WAVE64=1` additionally selects
+    // 64-lane wave64 semantics and implies gprs=64 unless explicitly set.
+    val simRfWave64 = sys.env.get("AURORA_RF_WAVE64")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simRfGprs = sys.env.get("AURORA_RF_GPRS").map(_.toInt)
+      .getOrElse(if (simRfWave64) 64 else 32)
+    val simLanes = if (simRfWave64) 64 else 32
     // A3.2 opt-in scalar/uniform datapath and export bus profile
     // (`AURORA_SCALAR_EXPORT=1`, separate rtl/blocks/obj directories).
     val simScalarExport = sys.env.get("AURORA_SCALAR_EXPORT")
@@ -184,6 +193,7 @@ object SimConfig {
       l2Pipe = simL2Pipe, l2PipeDepth = simL2PipeDepth,
       l2Banked = simL2Banked, l2Qos = simL2Qos, memCtl = simMemCtl,
       lsuSlots = simLsuSlots,
+      lanes = simLanes, gprs = simRfGprs, rfWave64 = simRfWave64,
       rfBanks = simRfBanks, operandCollectorEntries = simRfCollectorEntries,
       scalarExport = simScalarExport,
       useMmu = simUseMmu,

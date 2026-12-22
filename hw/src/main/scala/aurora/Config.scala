@@ -299,6 +299,18 @@ case class AuroraConfig(
       * translation keeps the legacy single-issue fetch state machine). */
     rfBanks: Int = 1,
     operandCollectorEntries: Int = 0,
+    /** A3.4b opt-in 64-lane wave64 execution profile. Default false keeps the
+      32-lane wave32 ABI, fetch width and every checked-in cycle contract.
+      When true `lanes` must be 64 and `gprs` must be 64 with a banked vector
+      RF (`rfBanks > 1`): the core stores 64 GPRs/lane, fetches the 16-byte
+      aligned AISA v2-L 128-bit instruction form for R32..R63 and executes the
+      bounded v2-L scalar/vector register subset (R0 hardwired zero, 4-lane
+      vector register groups V0..V15) with a 64-lane warp active/prefix mask,
+      lane IDs 0..63, per-warp barrier/predicate state and the existing
+      deterministic banked read/write/collector policy. Unsupported
+      combinations (useMmu, scalarExport, MMA fragment unit, 32-lane-only
+      paths) are rejected loudly at configuration/elaboration time. */
+    rfWave64: Boolean = false,
     /** A3.2 opt-in scalar/uniform datapath and scalar export bus
       * (`AURORA_SCALAR_EXPORT=1`, separate profile/build directories). Default
       * false leaves the legacy core, host map and every checked-in cycle
@@ -339,6 +351,8 @@ case class AuroraConfig(
   require(clusterCUs >= 1 && clusterCUs <= numCU, "clusterCUs must be between 1 and numCU")
   require(numCU % clusterCUs == 0, "numCU must be a multiple of clusterCUs")
   require(warpsPerCU > 0 && (warpsPerCU & (warpsPerCU - 1)) == 0, "warpsPerCU must be a power of two")
+  require(lanes == 32 || lanes == 64, "lanes must be 32 or 64 (wave32 default or opt-in wave64)")
+  require(gprs == 32 || gprs == 64, "gprs must be 32 or 64 (32 default or opt-in 64-GPR physical RF)")
   require(lanes % sublanes == 0)
   require(smemBanks > 1 && (smemBanks & (smemBanks - 1)) == 0, "smemBanks must be a power of two >= 2")
   require((smemBytes / 4) % smemBanks == 0, "smemBanks must divide smemBytes/4")
@@ -460,6 +474,16 @@ case class AuroraConfig(
     "warpsPerCU must be a multiple of schedulers (each scheduler owns resident warps)")
   require(schedulers == 1 || !scalarExport,
     "schedulers>1 does not support scalarExport (separate opt-in profiles)")
+  require(rfWave64 == (lanes == 64),
+    "rfWave64 selects 64-lane wave64 execution and requires lanes=64 (and vice versa)")
+  require(gprs == 32 || rfBanks > 1,
+    "64-GPR physical RF (gprs=64) requires banked RF (rfBanks > 1)")
+  require(!rfWave64 || (gprs == 64 && rfBanks > 1),
+    "rfWave64 requires gprs=64 and banked RF (rfBanks > 1)")
+  require(gprs == 32 || !useMmu,
+    "64-GPR/wave64 RF profile does not support useMmu (classic MMU fetch path is incompatible)")
+  require(!rfWave64 || !useMMA,
+    "rfWave64 does not support useMMA (32-lane MMA fragment unit is incompatible)")
   require(operandCollectorEntries == 0 || rfBanks > 1,
     "operandCollectorEntries requires rfBanks > 1")
   require(operandCollectorEntries == 0 || !useMmu,
@@ -468,6 +492,10 @@ case class AuroraConfig(
     "scalarExport does not support useMmu")
   require(!scalarExport || (rfBanks == 1 && operandCollectorEntries == 0),
     "scalarExport does not support banked RF/operand-collector state")
+  /** True for the opt-in A3.4b extended physical RF profile (64 GPRs/lane
+    * and/or 64-lane wave64). Default builds return false and elaborate no
+    * optional RF-wave evidence ports or 128-bit fetch state. */
+  def rfExtended: Boolean = gprs > 32 || rfWave64
   /** Number of shader clusters (`numCU / clusterCUs`). */
   def numClusters: Int = numCU / clusterCUs
   /** Shader-cluster id of a CU index. */

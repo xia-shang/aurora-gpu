@@ -114,7 +114,7 @@ Design notes:
 
 
 
-| Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: fast sim 1 CU × 2 warps, wide sim 2 CU cluster × 4 wave32 streams (`warpsPerCU=4`, `clusterCUs=2`, `lsuSlots=4`), 32 lanes, GTO/round-robin ready mask, GPR file, 32-bank LDS, divergence; one time-multiplexed SIMD32 datapath per CU; opt-in G3.2/G3.1b index-banked vector RF (`rfBanks=2/4/8`) + bounded operand collector (`operandCollectorEntries=1/2/4`, uniform/R0 bypass, exact conflict/replay evidence); opt-in A3.2 scalar/uniform datapath (`scalarExport`) executing eight 32-bit uniform ALU ops once per warp plus a 16-record ordered scalar export bus (`SCALAR_*` `0x2480..0x24dc`, mode/disabled-bus rejection, exact evidence); opt-in A3.4a bounded multi-scheduler warp shell (`schedulers=2|4`, default 1) partitioning resident warps across 2/4 scheduler contexts with deterministic local round-robin/GTO and fair top-level round-robin/oldest-priority arbitration into the existing single shared issue slot, per-scheduler eligible/grant/issue/stall evidence in the opt-in top debug port + `aurora.perf.v1` (no new MMIO window) | per-SIMD32 datapaths, full independent scalar scheduler/uniform file, 64+ GPR/thread physical RF, per-lane fragment export path, wave64 compute-only option, physical four-scheduler SM; shared cluster resource beyond CU grouping | A3 |
+| Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: fast sim 1 CU × 2 warps, wide sim 2 CU cluster × 4 wave32 streams (`warpsPerCU=4`, `clusterCUs=2`, `lsuSlots=4`), 32 lanes, GTO/round-robin ready mask, GPR file, 32-bank LDS, divergence; one time-multiplexed SIMD32 datapath per CU; opt-in G3.2/G3.1b index-banked vector RF (`rfBanks=2/4/8`) + bounded operand collector (`operandCollectorEntries=1/2/4`, uniform/R0 bypass, exact conflict/replay evidence); opt-in A3.2 scalar/uniform datapath (`scalarExport`) executing eight 32-bit uniform ALU ops once per warp plus a 16-record ordered scalar export bus (`SCALAR_*` `0x2480..0x24dc`, mode/disabled-bus rejection, exact evidence); opt-in A3.4a bounded multi-scheduler warp shell (`schedulers=2|4`, default 1) partitioning resident warps across 2/4 scheduler contexts with deterministic local round-robin/GTO and fair top-level round-robin/oldest-priority arbitration into the existing single shared issue slot, per-scheduler eligible/grant/issue/stall evidence in the opt-in top debug port + `aurora.perf.v1` (no new MMIO window); opt-in A3.4b bounded 64-GPR/lane physical RF and wave64 execution profile (`gprs=64`, `rfWave64=true`, `lanes=64`, banked RF/collector; AISA v2-L 128-bit fetch/decode for `R0..R63`/`V0..V15` scalar+vector register ops, 64-bit lane/predicate masks, `%laneid`/`%tid.x`/`%warpid`, barriers, deterministic 6-bit bank roles and per-bank vector-group write commits, optional top debug-port + `register_file` perf JSON evidence, no new MMIO window) | per-SIMD32 physical datapaths, full independent scalar scheduler/uniform file, production 256 KiB/SM RF timing/area, full v2-L memory/texture/MMA + compiler lowering, per-lane fragment export path, wave64 texture/MMA/checkpoint (loudly rejected), physical four-scheduler SM; shared cluster resource beyond CU grouping | A3 |
 
 | Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4/8/16 with sectors/ECC/compression, opt-in G4.2g bounded external memory controller (4-entry queue, 4 banks/open rows, deterministic row timing, refresh/deferral, priority/row/aging, `MEMCTL_*` counters; 64 B line ABI with 128 B controller mode loud-rejected), **G4.2g.2** opt-in serial 128 B L2 line/write-back over two 64 B beats (coherent ECC/compression/atomic/coherence), 8-entry compressed backing sidecar (`CompressedBacking`, zero/constant write absorption/read elision/expand/drain, `L2X_*` counters) and per-request `AuroraMemReq.cachePolicy` sideband (inherit/default/evict-first/no-allocate, reserved loud fault), G4.2f ECC scrub-on-read and bounded global cache-policy hints (default/evict-first/no-allocate), opt-in A3b pipelined multi-outstanding L1D/arbiter/L2 fabric, opt-in banked slice storage and FR-FCFS-like external scheduler, opt-in G3.5d sector-fill L1D/L2 MSHRs, opt-in G6.6q shared 16 KiB 2-way 128-set 64 B-line read-only L1T service, opt-in G6.6s four-slice texture requester front-end over that cache, UMA | private-L1I-plus-shared-L0I hierarchy, physical four-TMU/SM sampler replication, L1 128 B lines, in-instruction policy sideband emission, general/framebuffer compressed backing, full multi-outstanding memory controller with multiple open banks/DRAM protocol, coherent host/device policy | A3 |
 | Fixed-function graphics | primitive assembly (list/strip/fan/point/line, restart, instancing, adjacency), clipping/culling/viewport, raster rules, derivatives, 1×/4×/8× per-sample stencil-aware early-Z + conservative multi-level (8×8/16×16/32×32) Hi-Z with inclusive bounds/constant bias/clamp, 4×/8× MSAA with per-sample D24S8/D32S8 stencil, non-RGBA8 colour breadth (RGB10A2/sRGB8_ALPHA8/RGBA16, mixed-format MRT), depth/stencil resolve (sample-zero/average/min/max depth, sample-zero/min/max stencil), dynamic-rendering all-or-none AVERAGE colour resolves and combined D24S8/D32S8 depth/stencil attach/resolve, fast clear, fractional sample-rate shading (minSampleShading in (0,1], lowest N covered sample ids shaded/replicated), alpha-to-coverage (4×/8× ordered target-0 alpha threshold mask) and alpha-to-one (format-max source alpha before blend/store), centroid/`Sample` interpolation qualifiers at the lowest covered sample with SampleID/SamplePosition/SampleMask builtins, MRT+MSAA, ROP v2 (opt-in G6.5j bounded dual-lane/quad 1× profiles with local line buffers and exact collision ordering, plus G6.5j.3 opt-in 2/4-lane wide early-Z pairing with exact survivor compaction), TMU (BC/ASTC/mips/LOD/compare/integer; all 14 standard 2D ASTC LDR footprints plus G6.6r.2 1..3 partitions, 8 non-standard footprints (descriptor IDs 44..59), opt-in bounded HDR-profile-to-UNORM8 (flag bit31; not RGBA16F), and block-aligned partial BC1..BC5/ASTC copies (padded row/height strides and edge blocks); bounded 2D arrays up to 64 layers, cube/cube arrays up to 60 face layers and 3D volumes up to depth 256 with z-slice mips and trilinear U/V/W, slice-local 2D/3D filtering and seamless cross-face cube filtering within the same cube (square faces; non-square cube descriptors reject code 1), bounded rotated elliptical anisotropy (1/2/4/8-tap budget, derivative-covariance eigenvector axis and minor-axis LOD) implicit-LOD cube/cube-array shadow compare and G6.6r patched-SPIR-V 3D shadow compare on host/RTL) | geometry staging landed (compute path); hardware geometry/tessellation decision pending; centroid/MSAA derivatives and averaged-centroid subsets; wide MSAA/Hi-Z/MRT ROP pairing and full 4–8 px/cycle ROP throughput remain open (bounded opt-in 1× dual-lane/quad normal and early-Z profiles landed); ray tracing deferred | A4 |
@@ -689,7 +689,43 @@ evidence pointers; it is not the live roadmap/board (see
   measured results. Honest limits: this is 2/4 scheduler contexts/time-
   multiplexed over the existing single 32-lane SIMT execution pipeline and one
   issue slot, not four physical SIMD32 datapaths or a full four-scheduler SM;
-  64+ GPR/thread physical RF and wave64 compute-only remain separate backlog.
+  64+ GPR/thread physical RF and wave64 compute-only remained separate
+  backlog at A3.4a; the bounded A3.4b profile below adds those opt-in.
+* **A3.4b bounded opt-in 64-GPR/lane physical RF and wave64 execution —
+  landed (default unchanged, no new MMIO window).** `AuroraConfig.gprs=64`
+  (requires `rfBanks>1`) and `rfWave64=true` (`lanes=64`, `gprs=64`, banked
+  RF; `AURORA_RF_GPRS=64`, `AURORA_RF_WAVE64=1`, separate
+  `*rf-g64w64b2e2` profile directories; optional combination with
+  `AURORA_SCHEDULERS=2|4`) extend the banked RF/collector and A3.4a shell.
+  The core stores 64 physical GPRs/lane × 64 lanes per warp, keeps R0
+  hardwired zero, fetches 16-byte-aligned AISA v2-L 128-bit instructions as
+  two sequential L1I words and executes the bounded v2-L scalar
+  (`IADD/ISUB/IMUL/MOV.S32`) and vector (`VMOV/VADD/VSUB/VAND/VOR/VXOR`,
+  `V0..V15` alias `R4n..R4n+3`) subset with 64-bit predicate masks and
+  `%laneid` 0..63 / `%tid.x` / `%warpid` metadata. Collector/scheduler role
+  addressing widens to 6 bits (`addr % rfBanks` deterministic lowest-role
+  grant, same-bank replay/conflict evidence, uniform/R0 bypass, two-half
+  long-instruction prefetch); scalar writes, banked pair writes and
+  deterministic per-bank four-word vector-group write-port commits (one word
+  per bank per cycle) cover R0..R63. `RF_CFG` extends bits 9/10
+  (`gpr64`/`wave64`); optional opt-in top debug ports feed additional
+  `register_file` fields in `aurora.perf.v1` (`gprs`, `lanes`, `wave64`,
+  `long_insts`, `high_reads`, `high_writes`, `vec_groups`, `vec_wb_cycles`,
+  ...); default CU/top ABI, 32-GPR x 2-warp behavior and every checked-in
+  cycle contract are unchanged. Unsupported combinations reject loudly:
+  `gprs`/`lanes` outside 32/64, unbaked 64-GPR, any `useMmu`, `useMMA`,
+  `scalarExport`, wave64 checkpoint code 7, texture fault 1 and unsupported
+  v2-L classes fault 1. Evidence: `RfWaveSpec` config/negative/6-bit bank
+  tests, independent model `tests/rf/rfwave_model.py` +
+  `tests/rf/test_rfwave.py`, standalone 64x64 Verilator bench
+  `tests/rf/run_wave.sh`, and full-RTL differential
+  `tests/run_rfwave_sim.py` (word-exact vs independent model at block 64/128,
+  CE evidence and default v2-L rejection); see docs/06 §9 for measured
+  results. Honest limits: bounded v2-L scalar/vector register subset (no v2-L
+  memory/texture/MMA classes, no compiler lowering; wave64 texture faults),
+  no full 256 KiB/SM physical timing/area or four physical SIMD32 datapaths,
+  `%lanemask`/ballot retain 32-bit destination width, and A2f checkpoint/
+  restore is rejected in wave64 mode.
 * **A3.2 bounded scalar/uniform datapath and scalar export bus — branch slice
   (opt-in).** `AuroraConfig.scalarExport` (default false;
   `AURORA_SCALAR_EXPORT=1` profile into `build/rtl-scalar`,
