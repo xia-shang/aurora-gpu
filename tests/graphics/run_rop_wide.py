@@ -92,15 +92,26 @@ def o_line(case: wide.Case) -> str:
         case.count_out, int(case.depth_bounds_enable), case.depth_bounds_min,
         case.depth_bounds_max, case.depth_bias & 0xFFFFFFFF,
         int(case.hiz_enable), case.color_count,
-        0, 0, 0, 15, 0, 0, 0, 15, 0, 0, 0, 15,
+        # Secondary MRT targets stay disabled (writeMask 0) so wide fallback
+        # jobs match the independent single-target model byte-for-byte.
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, case.query_addr,
         case.resolve_depth_mode, case.resolve_stencil_mode,
         case.resolve_depth_base, case.resolve_stencil_base,
         0, 0, case.wide_mode, case.wide_group, case.wide3_mode,
         case.wide4_mode,
+        0, 0,  # tokens 68/69: ROP_ATOM_CTL/OP unused by wide benches
+        case.wide4_normal_mode,
+        case.wide4_reserved_bits,
     ]
-    assert len(vals) == 68, len(vals)
+    assert len(vals) == 72, len(vals)
     return "O " + " ".join(str(int(v)) for v in vals)
+
+
+def wide4_ctl_value(case: wide.Case) -> int:
+    return ((case.wide4_mode & 3) |
+            ((case.wide4_normal_mode & 3) << 2) |
+            (case.wide4_reserved_bits & 0xFFFFFFF0))
 
 
 def run_sim(sim: str, image_path: str, script_path: str) -> subprocess.CompletedProcess:
@@ -123,6 +134,10 @@ def is_negative(case: wide.Case) -> bool:
             (case.wide_mode == 1 and case.wide_group in (2, 3)) or
             (case.wide_mode == 1 and case.wide3_mode > 2) or
             (case.wide_mode == 1 and case.wide4_mode > 2) or
+            (case.wide_mode == 1 and case.wide4_normal_mode > 2) or
+            (case.wide_mode == 1 and case.wide4_reserved_bits != 0) or
+            (case.wide_mode == 1 and case.wide4_mode != 0 and
+             case.wide4_normal_mode != 0) or
             (case.early_z and case.query_addr != 0) or
             any(f.x >= case.width or f.y >= case.height
                 for f in case.fragments))
@@ -175,7 +190,11 @@ def main() -> int:
                         "earlyz_serial", "resolve_serial",
                         "w3_mode0_ignores_mode3",
                         "w4_mode0_ignores_wide4",
-                        "w4_mode0_ignores_wide4_quad")]
+                        "w4_mode0_ignores_wide4_quad",
+                        "w8_mode0_ignores_normal",
+                        "w8_mode0_ignores_reserved",
+                        "w8_indep_pair_serial",
+                        "w8_collision_quad_serial")]
         for idx, case in enumerate(defaults):
             img = build_base(case)
             exp = bytearray(img)
@@ -223,22 +242,30 @@ def main() -> int:
                     print(f"[rop-wide-raw] default {case.label}: cfg4=0x{cfg4:x}")
                     failures += 1
                 ctl4 = vals[29]
-                if ctl4 != case.wide4_mode:
+                want_ctl4 = wide4_ctl_value(case)
+                if ctl4 != want_ctl4:
                     print(f"[rop-wide-raw] default {case.label}: ctl4={ctl4} "
-                          f"want={case.wide4_mode}")
+                          f"want={want_ctl4}")
                     failures += 1
-        # Mode 1, 2 and 3 (and reserved group/wide3/wide4 modes under mode 1)
-        # on the default build must fault 3.
-        for mode, group, w3, w4 in ((1, 0, 0, 0), (2, 0, 0, 0),
-                                    (3, 0, 0, 0), (1, 2, 0, 0),
-                                    (1, 3, 0, 0), (1, 0, 3, 0),
-                                    (1, 0, 0, 3)):
+        # Mode 1, 2 and 3 (and reserved group/wide3/wide4 controls under
+        # mode 1) on the default build must fault 3. The raw host window must
+        # never enable an instead-of-opt-in path.
+        neg_cases = (
+            (1, 0, 0, 0, 0, 0), (2, 0, 0, 0, 0, 0),
+            (3, 0, 0, 0, 0, 0), (1, 2, 0, 0, 0, 0),
+            (1, 3, 0, 0, 0, 0), (1, 0, 3, 0, 0, 0),
+            (1, 0, 0, 3, 0, 0), (1, 0, 0, 0, 1, 0),
+            (1, 0, 0, 0, 2, 0), (1, 0, 0, 0, 3, 0),
+            (1, 0, 0, 0, 1, 0x10), (1, 0, 0, 1, 1, 0))
+        for mode, group, w3, w4, w8, wres in neg_cases:
             case = wide.Case("neg_mode", [wide.Fragment(
                 0, 0, color=wide.rgba(1, 2, 3, 4))], wide_mode=mode,
-                wide_group=group, wide3_mode=w3, wide4_mode=w4)
+                wide_group=group, wide3_mode=w3, wide4_mode=w4,
+                wide4_normal_mode=w8, wide4_reserved_bits=wres)
             img = build_base(case)
-            ipath = os.path.join(args.out, f"n{mode}g{group}w{w3}x{w4}.img")
-            spath = os.path.join(args.out, f"n{mode}g{group}w{w3}x{w4}.sim")
+            tag = f"n{mode}g{group}w{w3}x{w4}y{w8}r{wres:x}"
+            ipath = os.path.join(args.out, f"{tag}.img")
+            spath = os.path.join(args.out, f"{tag}.sim")
             open(ipath, "wb").write(img)
             open(spath, "w").write(o_line(case) + "\n")
             proc = run_sim(args.sim, ipath, spath)
@@ -247,8 +274,8 @@ def main() -> int:
             ok = proc.returncode != 0 and fault_re is not None \
                 and int(fault_re.group(1)) == FAULT_UNSUPPORTED
             print(f"[rop-wide-raw] default mode{mode}/group{group}/wide3={w3}"
-                  f"/wide4={w4} rejection: {'PASS' if ok else 'FAIL'} "
-                  f"rc={proc.returncode} "
+                  f"/wide4={w4}/w8={w8}/wres=0x{wres:x} rejection: "
+                  f"{'PASS' if ok else 'FAIL'} rc={proc.returncode} "
                   f"fault={fault_re.group(1) if fault_re else 'none'}")
             if not ok:
                 failures += 1
@@ -269,7 +296,8 @@ def main() -> int:
               f"lanes={lanes} ver={version} maxfrags={maxfrags}")
         failures += 1
     opt_cases = [c for c in cases if not c.label.startswith("w3rand")
-                 and not c.label.startswith("w4rand")]
+                 and not c.label.startswith("w4rand")
+                 and not c.label.startswith("w8rand")]
     for idx, case in enumerate(opt_cases):
         img = build_base(case)
         exp = bytearray(img)
@@ -321,7 +349,8 @@ def main() -> int:
         wide_tuple = tuple(vals[2:10]) if len(vals) >= 10 and all(v is not None for v in vals[2:10]) else None
         wide2_tuple = tuple(vals[12:18]) if len(vals) >= 18 and all(v is not None for v in vals[12:18]) else None
         wide3_tuple = tuple(vals[20:28]) if len(vals) >= 28 and all(v is not None for v in vals[20:28]) else None
-        ctl4_ok = vals[29] == case.wide4_mode if len(vals) > 29 and vals[29] is not None else False
+        ctl4_ok = (vals[29] == wide4_ctl_value(case)
+                   if len(vals) > 29 and vals[29] is not None else False)
         cfg4 = vals[28] if len(vals) > 28 and vals[28] is not None else None
         cfg4_ok = (cfg4 is not None and
                    (cfg4 & 1, (cfg4 >> 1) & 0x7, (cfg4 >> 4) & 0xF,

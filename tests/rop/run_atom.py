@@ -332,6 +332,8 @@ def scenario_line(cfg: RopConfig, color_base1: int = 0,
         cfg.wide_mode, cfg.wide_group, cfg.wide3_mode, cfg.wide4_mode,
         cfg.color_count, cfg.atom_mode, cfg.atom_format, cfg.atom_op,
         int(cfg.atom_reserved), color_base1, write_mask1,
+        int(getattr(cfg, "wide4_normal_mode", 0)),
+        int(getattr(cfg, "wide4_reserved_bits", 0)),
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 

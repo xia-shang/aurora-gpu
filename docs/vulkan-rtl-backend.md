@@ -1972,9 +1972,20 @@ evaluate all lanes' per-sample depth/stencil/bounds/bias tests together and
 compact both 64-byte lines of each survivor in exact stream order; clear,
 resolve, MRT, 8×, non-early-Z jobs, truncated groups and out-of-range groups
 fall back to the exact serial path at the same index, and mode 3 faults 3
-under wide mode 1 (ignored in mode 0). The `wide4Mode` input and ten wide4
-outputs exist only in the opt-in build so the default block ABI stays
-unchanged. The focused standalone
+under wide mode 1 (ignored in mode 0). G6.5j.4c reuses the same register's
+bits `[3:2]` for bounded 2/4-lane 8x MSAA single-target normal-fragment
+grouping (0 off/serial, 1 pair, 2 quad, 3 reserved; bits `[31:4]` reserved and
+4x/8x selector conflicts fault 3 under wide mode 1, ignored in mode 0),
+sharing the ten wide4 counters (`HIZ_SKIPS` stays 0 for the normal path).
+Eligible in-bounds 8x MSAA normal groups precheck bounds, read each unique
+active depth/optional-separate-stencil line once, evaluate lanes in exact
+order through owner line buffers with per-sample forwarding and union-strobe
+writes, then load/blend/write each unique passing colour line once in lane
+order; clear/resolve/MRT/alpha/early-Z/Hi-Z/1x/4x jobs, out-of-range groups
+and 1..3 tails stay on the exact serial path with fallback evidence. The
+`wide4Mode`/`wide4NormalMode`/`wide4Reserved` inputs and ten wide4 outputs
+exist only in the opt-in build so the default block ABI stays unchanged. The
+focused standalone
 bench is `tests/rop/run_wide.py` (CTest `rop_wide_bench_rtl`) covering serial,
 pair, quad and wide early-Z jobs byte-for-byte plus a seeded-random early-Z
 differential and exact pair/quad/early-Z counters and measured cycle deltas;

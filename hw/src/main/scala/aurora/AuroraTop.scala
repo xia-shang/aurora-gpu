@@ -760,7 +760,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropWideMode = RegInit(0.U(2.W))
   val ropWideGroup = RegInit(0.U(2.W))
   val ropWide3Mode = RegInit(0.U(2.W))
-  val ropWide4Mode = RegInit(0.U(2.W))
+  // G6.5j.4a/4c: raw ROP_WIDE4_CTL register. bits[1:0] are the 4x MSAA
+  // early-Z selector, bits[3:2] the 8x MSAA normal-fragment selector and
+  // bits[31:4] reserved (fault 3 under wide mode 1).
+  val ropWide4CtlRaw = RegInit(0.U(32.W))
+  val ropWide4Mode = ropWide4CtlRaw(1, 0)
+  val ropWide4NormalMode = ropWide4CtlRaw(3, 2)
+  val ropWide4Reserved = ropWide4CtlRaw(31, 4).orR
   // G6.5j.4b opt-in atomic colour RMW raw control/op registers (host window
   // always readable; only wired into the opt-in AURORA_ROP_ATOM ROP profile).
   val ropAtomCtlRaw = RegInit(0.U(32.W))
@@ -2033,7 +2039,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_WIDE4_CFG.U(16.W) ->
         Cat(0.U(16.W), 4.U(8.W), 1.U(4.W),
             Mux(c.ropWide.B, 4.U(3.W), 1.U(3.W)), c.ropWide.B.asUInt),
-      HostRegs.ROP_WIDE4_CTL.U(16.W) -> Cat(0.U(30.W), ropWide4Mode),
+      HostRegs.ROP_WIDE4_CTL.U(16.W) -> ropWide4CtlRaw,
       // G6.5j.4b opt-in atomic colour RMW window (0x2540..0x258c).
       HostRegs.ROP_ATOM_CFG.U(16.W) ->
         Mux(c.ropAtom.B, "h00ff0417".U(32.W), 0.U(32.W)),
@@ -2720,7 +2726,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         ropWide3Mode := io.host.wdata(1, 0)
       }
       is(HostRegs.ROP_WIDE4_CTL.U(16.W)) {
-        ropWide4Mode := io.host.wdata(1, 0)
+        ropWide4CtlRaw := io.host.wdata
       }
       is(HostRegs.ROP_ATOM_CTL.U(16.W)) {
         when(c.ropAtom.B) { ropAtomCtlRaw := io.host.wdata }
@@ -3447,6 +3453,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.wide3Mode := Mux(cpEnableSrc, 0.U, ropWide3Mode)
   if (c.ropWide) {
     rop.io.cfg.wide4Mode := Mux(cpEnableSrc, 0.U, ropWide4Mode)
+    rop.io.cfg.wide4NormalMode :=
+      Mux(cpEnableSrc, 0.U, ropWide4NormalMode)
+    rop.io.cfg.wide4Reserved :=
+      Mux(cpEnableSrc, false.B, ropWide4Reserved)
   }
   if (c.ropAtom) {
     val atomReservedBits = ropAtomCtlRaw(31, 2).orR ||

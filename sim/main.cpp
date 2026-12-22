@@ -5462,9 +5462,15 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_WIDE2_CTL, (uint32_t)num(65, 0) & 3u);
       // G6.5j.3 optional token 66: wide early-Z group mode (0 off, 1 pair, 2 quad).
       host_write(REG_ROP_WIDE3_CTL, (uint32_t)num(66, 0) & 3u);
-      // G6.5j.4a optional token 67: wide 4x MSAA early-Z/Hi-Z group mode
-      // (0 off/serial fallback, 1 pair, 2 quad, 3 reserved -> fault 3).
-      host_write(REG_ROP_WIDE4_CTL, (uint32_t)num(67, 0) & 3u);
+      // G6.5j.4a/4c optional ROP_WIDE4_CTL write: token 67 is the 4x MSAA
+      // early-Z/Hi-Z group mode bits[1:0] (0 off, 1 pair, 2 quad, 3 reserved),
+      // token 70 is the 8x MSAA normal-fragment mode bits[3:2] (same
+      // encodings), and token 71 carries reserved control bits [31:4].
+      const uint32_t wide4_ctl =
+          ((uint32_t)num(67, 0) & 3u) |
+          (((uint32_t)num(70, 0) & 3u) << 2) |
+          ((uint32_t)num(71, 0) & 0xFFFFFFF0u);
+      host_write(REG_ROP_WIDE4_CTL, wide4_ctl);
       // G6.5j.4b optional tokens 68/69: raw ROP_ATOM_CTL and ROP_ATOM_OP.
       host_write(REG_ROP_ATOM_CTL, (uint32_t)num(68, 0));
       host_write(REG_ROP_ATOM_OP, (uint32_t)num(69, 0));

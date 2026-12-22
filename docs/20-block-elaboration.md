@@ -258,13 +258,16 @@ outputs and six `wide2*` quad evidence outputs, the G6.5j.3 `wide3Mode` config
 input and eight `wide3*` early-Z evidence outputs, and the A4a/A1e `memFault`
 translation-fault input. The G6.5j.4a wide 4× MSAA early-Z/Hi-Z grouping
 profile adds one `wide4Mode` config input and ten `wide4*` evidence outputs
-only when `c.ropWide` is true, so the default `ROP` block port list stays 134
-and the opt-in wide profile grows to 145 ports while keeping the default ABI
-exact. The opt-in wide profile elaborates the same block files in its own
+only when `c.ropWide` is true; the G6.5j.4c 8x normal continuation adds two
+more opt-in config inputs (`wide4NormalMode`, `wide4Reserved`) sharing that
+same evidence/counter bundle and no new MMIO or output ports. The default
+`ROP` block port list therefore stays 134 and the opt-in wide profile grows
+to 147 ports while keeping the default ABI exact. The opt-in wide profile
+elaborates the same block files in its own
 `build/rtl-rop-wide*`/`build/rtl-blocks-rop-wide*` directories
-(`AURORA_ROP_WIDE=1 scripts/build_sim.sh`) with the opt-in ROP port list (145
-ports including the `wide4Mode` input and ten `wide4*` outputs); the default
-block stays `ropWide=false`. The G6.5j.4b opt-in atomic colour RMW profile
+(`AURORA_ROP_WIDE=1 scripts/build_sim.sh`) with the opt-in ROP port list (147
+ports including `wide4Mode`, `wide4NormalMode`, `wide4Reserved` and ten
+`wide4*` outputs); the default block stays `ropWide=false`. The G6.5j.4b opt-in atomic colour RMW profile
 (`AURORA_ROP_ATOM=1`) similarly adds four config inputs (`atomMode`,
 `atomFormat`, `atomOp`, `atomReserved`) and seventeen `atom*` evidence outputs
 only when `c.ropAtom` is true (155 ports in the opt-in atom elaboration),
@@ -276,9 +279,12 @@ measured `[abi] L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238 ports, all
 OK`; blocks `L2 7.667 s / GpuMcu 2.824 s / CP 2.966 s / ROP 14.836 s /
 CU 214.115 s` (sbt 244 s, top 11 s), Verilator 472.361 s (elab 8.717 /
 cvt 25.658 / bld 419.077; 75 modules, 273.060 MB sources -> 238.358 MB in 335
-C++ files, 2,519.938 MB alloc). The standalone opt-in ROP elaboration used
-145 ports in separate `build/rop-wide/rtl/ROP.sv` while the default standalone
-ROP elaboration stayed 134 ports in `build/rop/rtl/ROP.sv`. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
+C++ files, 2,519.938 MB alloc). The standalone opt-in ROP elaboration
+uses the opt-in port list in separate `build/rop-wide/rtl/ROP.sv`: G6.5j.4a
+measured 145 ports, and G6.5j.4c adds two opt-in config inputs
+(`wide4NormalMode`/`wide4Reserved`) with no new outputs for 147 ports, while
+the default standalone ROP elaboration stays 134 ports in
+`build/rop/rtl/ROP.sv`. The G3.5d sector-fill ABI carries the 2-bit `sectorMask` fields on every
 block's `AuroraMemPort` request/response and the new `SECTOR_*` read-only stats
 
 

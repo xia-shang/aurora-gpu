@@ -160,6 +160,16 @@ class RopConfig(c: AuroraConfig) extends Record {
   // The port exists only in the opt-in AURORA_ROP_WIDE build so the default
   // block ABI is unchanged.
   val wide4Mode: UInt = if (c.ropWide) UInt(2.W) else 0.U(2.W)
+  // G6.5j.4c opt-in 8x MSAA normal-fragment grouping selector
+  // (ROP_WIDE4_CTL bits[3:2]): 0 serial fallback/off, 1 2-lane pair,
+  // 2 4-lane quad, 3 reserved (fault 3 when wideMode is 1). Bounded to
+  // in-bounds 8x MSAA single-target normal fragment jobs; clear/resolve/
+  // MRT/alpha/early-Z/Hi-Z and 1x/4x jobs stay on the exact serial path.
+  // wide4Reserved reports any reserved ROP_WIDE4_CTL bits [31:4] (fault 3
+  // under wide mode 1, ignored when wide mode is 0). Both ports exist only
+  // in the opt-in AURORA_ROP_WIDE build so the default ABI is unchanged.
+  val wide4NormalMode: UInt = if (c.ropWide) UInt(2.W) else 0.U(2.W)
+  val wide4Reserved: Bool = if (c.ropWide) Bool() else false.B
   // G6.5j.4b opt-in bounded per-fragment atomic colour RMW configuration.
   // mode 0 off, 1 atomic RMW, 2/3 reserved; format 0 RGBA8_UINT / 1 R32_UINT;
   // op 0 ADD, 1 MIN, 2 MAX, 3 AND, 4 OR, 5 XOR, 6 EXCH, 7 CAS (8..15
@@ -239,7 +249,10 @@ class RopConfig(c: AuroraConfig) extends Record {
     "wideMode"       -> wideMode,
     "wideGroup"      -> wideGroup,
     "wide3Mode"      -> wide3Mode
-  ) ++ (if (c.ropWide) SeqMap[String, Data]("wide4Mode" -> wide4Mode)
+  ) ++ (if (c.ropWide) SeqMap[String, Data](
+        "wide4Mode" -> wide4Mode,
+        "wide4NormalMode" -> wide4NormalMode,
+        "wide4Reserved" -> wide4Reserved)
         else SeqMap.empty[String, Data]) ++
     (if (c.ropAtom) SeqMap[String, Data](
       "atomMode" -> atomMode, "atomFormat" -> atomFormat,
@@ -601,6 +614,17 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sAGWrite = stEnc(98)
   val sAGWriteWait = stEnc(99)
   val sAGAdvance = stEnc(100)
+  // G6.5j.4c opt-in 2/4-lane 8x MSAA normal-fragment grouping states.
+  val sM8FragReq = stEnc(101)
+  val sM8FragWait = stEnc(102)
+  val sM8Check = stEnc(103)
+  val sM8Load = stEnc(104)
+  val sM8LoadWait = stEnc(105)
+  val sM8LaneTest = stEnc(106)
+  val sM8Step = stEnc(107)
+  val sM8Wait = stEnc(108)
+  val sM8ColorLane = stEnc(109)
+  val sM8Advance = stEnc(110)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -834,6 +858,28 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val wide4Eligible = RegInit(false.B)
   val wide4GroupStart = RegInit(false.B)
   val wide4Lanes = RegInit(2.U(3.W))
+  // G6.5j.4c opt-in bounded wide 8x MSAA normal-fragment group state.
+  val wide8GroupStart = RegInit(false.B)
+  val wide8Lanes = RegInit(2.U(3.W))
+  val m8FragLine = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val m8SideLine = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val m8Cov = RegInit(VecInit(Seq.fill(4)(0.U(8.W))))
+  val m8Pass = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val m8SamplePass = RegInit(VecInit(Seq.fill(4)(0.U(8.W))))
+  val m8DData = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val m8DStrb = RegInit(VecInit(Seq.fill(4)(0.U(64.W))))
+  val m8DDirty = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val m8SData = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val m8SStrb = RegInit(VecInit(Seq.fill(4)(0.U(64.W))))
+  val m8SDirty = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val m8CData = RegInit(VecInit(Seq.fill(4)(0.U(c.dataBits.W))))
+  val m8CStrb = RegInit(VecInit(Seq.fill(4)(0.U(64.W))))
+  val m8CDirty = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val m8RecIdx = RegInit(0.U(3.W))
+  val m8Side = RegInit(false.B)
+  val m8LoadStep = RegInit(0.U(4.W))
+  val m8LaneIdx = RegInit(0.U(2.W))
+  val m8Step = RegInit(0.U(5.W))
   val wide4Jobs = RegInit(0.U(32.W))
   val wide4FastJobs = RegInit(0.U(32.W))
   val wide4Groups = RegInit(0.U(32.W))
@@ -1297,6 +1343,61 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         w4StencilLine(j.U(3.W)) === w4StencilLine(k.U(3.W))))
         .reduceOption(_ && _).getOrElse(true.B)))
 
+  // ------------------------------------- G6.5j.4c 8x MSAA group helpers
+  // 8x MSAA layout: colour pixel is 8*4 bytes (32 B, shift 5) for the 32-bit
+  // formats or 8*8 bytes (64 B, shift 6) for RGBA16; depth pixel is 32 B
+  // (shift 5); separate D32 stencil is 8 bytes/pixel (shift 3). Alignment
+  // checks keep every per-pixel sample group inside one 64-byte line.
+  def m8FragWord(k: UInt, w: Int): UInt = wordOf(m8FragLine(k(1, 0)), w)
+  def m8SideWord(k: UInt, w: Int): UInt = wordOf(m8SideLine(k(1, 0)), w)
+  def m8X(k: UInt): UInt = m8FragWord(k, 0)
+  def m8Y(k: UInt): UInt = m8FragWord(k, 1)
+  def m8Pixel(k: UInt): UInt =
+    (m8Y(k) * width.pad(32) + m8X(k))(31, 0)
+  val m8Fmt = colorFormatV(0)
+  def m8ColorAddrOf(k: UInt): UInt = {
+    val p = m8Pixel(k)
+    val off = Mux(m8Fmt === 3.U, (p << 6), (p << 5)).pad(c.addrBits)
+    colorBaseV(0) + off
+  }
+  def m8DepthAddrOf(k: UInt): UInt =
+    depthBase + (m8Pixel(k) << 5).pad(c.addrBits)
+  def m8StencilAddrOf(k: UInt): UInt =
+    stencilBase + (m8Pixel(k) << 3).pad(c.addrBits)
+  def m8ColorLine(k: UInt): UInt = alignDown64(m8ColorAddrOf(k))
+  def m8DepthLine(k: UInt): UInt = alignDown64(m8DepthAddrOf(k))
+  def m8StencilLine(k: UInt): UInt = alignDown64(m8StencilAddrOf(k))
+  def m8ColorWordIdx(k: UInt): UInt = m8ColorAddrOf(k)(5, 2)
+  def m8DepthWordIdx(k: UInt): UInt = m8DepthAddrOf(k)(5, 2)
+  def m8StencilByteIdx(k: UInt): UInt = m8StencilAddrOf(k)(5, 0)
+  val m8NeedDepthLine = depthEnable || (stencilEnable && depthFormat === 1.U)
+  val m8NeedSepStencil = stencilEnable && depthFormat === 2.U
+  val m8ActiveV = VecInit((0 until 4).map(k =>
+    (k.U(3.W) < wide8Lanes) && (m8Cov(k) =/= 0.U)))
+  val m8NeedDepthV = VecInit((0 until 4).map(k =>
+    m8ActiveV(k) && m8NeedDepthLine))
+  val m8NeedStencilV = VecInit((0 until 4).map(k =>
+    m8ActiveV(k) && m8NeedSepStencil))
+  val m8DepthLoadNeedV = VecInit((0 until 4).map(k =>
+    m8NeedDepthV(k) &&
+      (0 until k).map(j => !(m8NeedDepthV(j) &&
+        m8DepthLine(j.U(3.W)) === m8DepthLine(k.U(3.W))))
+        .reduceOption(_ && _).getOrElse(true.B)))
+  val m8StencilLoadNeedV = VecInit((0 until 4).map(k =>
+    m8NeedStencilV(k) &&
+      (0 until k).map(j => !(m8NeedStencilV(j) &&
+        m8StencilLine(j.U(3.W)) === m8StencilLine(k.U(3.W))))
+        .reduceOption(_ && _).getOrElse(true.B)))
+  val m8ColorActiveV = VecInit((0 until 4).map(k =>
+    m8Pass(k) && writeMaskV(0).orR))
+  val m8ColorLoadNeedV = VecInit((0 until 4).map(k =>
+    m8ColorActiveV(k) &&
+      (0 until k).map(j => !(m8ColorActiveV(j) &&
+        m8ColorLine(j.U(3.W)) === m8ColorLine(k.U(3.W))))
+        .reduceOption(_ && _).getOrElse(true.B)))
+  val m8ColorActiveAt = (k: UInt) =>
+    m8Pass(k(1, 0)) && writeMaskV(0).orR
+
   // --------------------------------------------------------------- blending
   /** One blended channel.
     *
@@ -1592,6 +1693,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val atomFormat = if (c.ropAtom) io.cfg.atomFormat else 0.U(2.W)
   val atomOp = if (c.ropAtom) io.cfg.atomOp else 0.U(4.W)
   val atomReserved = if (c.ropAtom) io.cfg.atomReserved else false.B
+  // G6.5j.4c opt-in 8x MSAA normal-fragment mode locals (constant 0/off in
+  // the default build).
+  val wide4NormalMode = if (c.ropWide) io.cfg.wide4NormalMode else 0.U(2.W)
+  val wide4Reserved = if (c.ropWide) io.cfg.wide4Reserved else false.B
   val atomBad = c.ropAtom.B && (
     (atomMode === 2.U) || (atomMode === 3.U) ||
     ((atomMode === 1.U) && (atomReserved || atomFormat > 1.U ||
@@ -1767,6 +1872,13 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     // G6.5j.4a wide MSAA/Hi-Z selector: mode 3 reserved under wide profile;
     // mode 0 keeps the serial fallback/ignored selector when wide mode is off.
     ((io.cfg.wideMode === 1.U) && (io.cfg.wide4Mode > 2.U)) ||
+    // G6.5j.4c wide 8x MSAA normal selector: mode 3, reserved ROP_WIDE4_CTL
+    // bits [31:4], and simultaneous early-Z/normal selectors fault 3 under
+    // wide mode 1; every selector is ignored when wide mode is 0.
+    ((io.cfg.wideMode === 1.U) && (wide4NormalMode > 2.U)) ||
+    ((io.cfg.wideMode === 1.U) && wide4Reserved) ||
+    ((io.cfg.wideMode === 1.U) && (io.cfg.wide4Mode =/= 0.U) &&
+      (wide4NormalMode =/= 0.U)) ||
     // G6.5j.4b opt-in atomic selector: reserved modes/formats/ops/bits fault
     // 3 before touching memory. Mode 0 ignores the format/op fields.
     atomBad
@@ -1990,10 +2102,15 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         // G6.5j.4a opt-in bounded 4x MSAA early-Z/Hi-Z grouping: only
         // in-bounds full 4x MSAA early-Z fragment groups with optional Hi-Z
         // are wide-eligible; clear/resolve/MRT/other jobs stay serial.
-        val cfgWide4Ok = c.ropWide.B && (io.cfg.wideMode === 1.U) &&
+        val cfgWide4EarlyOk = c.ropWide.B && (io.cfg.wideMode === 1.U) &&
           (io.cfg.wide4Mode =/= 0.U)
+        val cfgWide4NormalOk = c.ropWide.B && (io.cfg.wideMode === 1.U) &&
+          (wide4NormalMode =/= 0.U)
+        val cfgWide4Ok = cfgWide4EarlyOk || cfgWide4NormalOk ||
+          (c.ropWide.B && (io.cfg.wideMode === 1.U) && wide4Reserved)
         val cfgWide4Eligible =
-          cfgWide4Ok && io.cfg.earlyZ && !isClear &&
+          cfgWide4EarlyOk && (wide4NormalMode === 0.U) &&
+          io.cfg.earlyZ && !isClear &&
           (io.cfg.samples === 4.U) && !io.cfg.resolveEnable &&
           !cfgDepthResolve && !cfgStencilResolve &&
           io.cfg.colorCount === 1.U && !mrt &&
@@ -2005,6 +2122,24 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           cfgWide4Eligible && (io.cfg.wide4Mode === 2.U) &&
           io.cfg.fragCount >= 4.U
         val cfgWide4Group = cfgWide4Pair || cfgWide4Quad
+        // G6.5j.4c opt-in bounded 8x MSAA normal-fragment grouping: only
+        // in-bounds 8x single-target normal fragment jobs are eligible;
+        // early-Z/Hi-Z, clear, resolve, MRT, alpha-to-coverage/one, 1x/4x
+        // and ineligible tails stay on the exact serial path.
+        val cfgWide8Eligible =
+          cfgWide4NormalOk && (io.cfg.wide4Mode === 0.U) &&
+          !io.cfg.earlyZ && !io.cfg.hizEnable && !isClear &&
+          (io.cfg.samples === 8.U) && !io.cfg.resolveEnable &&
+          !cfgDepthResolve && !cfgStencilResolve &&
+          (io.cfg.colorCount === 1.U) && !mrt &&
+          !io.cfg.alphaToCoverage && !io.cfg.alphaToOne
+        val cfgWide8Pair =
+          cfgWide8Eligible && (wide4NormalMode === 1.U) &&
+          io.cfg.fragCount >= 2.U
+        val cfgWide8Quad =
+          cfgWide8Eligible && (wide4NormalMode === 2.U) &&
+          io.cfg.fragCount >= 4.U
+        val cfgWide8Group = cfgWide8Pair || cfgWide8Quad
         // G6.5j.4b atomic colour RMW eligibility: valid mode 1, legacy 32-bit
         // RGBA8-storage layout, single 1x target, no clear/early-Z/Hi-Z/
         // resolve/alpha; depth/stencil are allowed on the strict serial atomic
@@ -2071,6 +2206,29 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         wide4Eligible := cfgWide4Eligible
         wide4GroupStart := cfgWide4Group
         wide4Lanes := Mux(io.cfg.wide4Mode === 2.U, 4.U(3.W), 2.U(3.W))
+        wide8GroupStart := cfgWide8Group
+        wide8Lanes := Mux(wide4NormalMode === 2.U, 4.U(3.W), 2.U(3.W))
+        m8RecIdx := 0.U
+        m8Side := false.B
+        m8LoadStep := 0.U
+        m8LaneIdx := 0.U
+        m8Step := 0.U
+        for (k <- 0 until 4) {
+          m8FragLine(k) := 0.U
+          m8SideLine(k) := 0.U
+          m8Cov(k) := 0.U
+          m8Pass(k) := false.B
+          m8SamplePass(k) := 0.U
+          m8DData(k) := 0.U
+          m8DStrb(k) := 0.U
+          m8DDirty(k) := false.B
+          m8SData(k) := 0.U
+          m8SStrb(k) := 0.U
+          m8SDirty(k) := false.B
+          m8CData(k) := 0.U
+          m8CStrb(k) := 0.U
+          m8CDirty(k) := false.B
+        }
         wide4Jobs := Mux(cfgWide4Ok, 1.U, 0.U)
         wide4FastJobs := 0.U
         wide4Groups := 0.U
@@ -2193,11 +2351,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           state := sHzBuildStart
         }.otherwise {
           state := Mux(cfgAtomGroup, sAGFragReq,
-            Mux(cfgWide4Group, sW4FragReq,
-              Mux(cfgWide4Ok, sFragReq,
-                Mux(cfgWide3Pair || cfgWide3Quad, sEFragReq,
-                  Mux(cfgWideQuad, sQFragReq,
-                    Mux(cfgWidePair, sWFragReq0, sFragReq))))))
+            Mux(cfgWide8Group, sM8FragReq,
+              Mux(cfgWide4Group, sW4FragReq,
+                Mux(cfgWide4Ok, sFragReq,
+                  Mux(cfgWide3Pair || cfgWide3Quad, sEFragReq,
+                    Mux(cfgWideQuad, sQFragReq,
+                      Mux(cfgWidePair, sWFragReq0, sFragReq)))))))
         }
       }
     }
@@ -4887,6 +5046,387 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         state := sAGFragReq
       }.otherwise {
         // 1..3 trailing records run through the strict serial atomic path.
+        idx := nextIdx
+        state := sFragReq
+      }
+    }
+
+    // ---------------- G6.5j.4c opt-in bounded wide 8x MSAA normal grouping
+    // Eligible 8x MSAA single-target normal fragment jobs fetch 2 or 4
+    // consecutive 128-byte records (record + side line), precheck whole-group
+    // bounds (out-of-range groups fall back to serial at the same index),
+    // load each unique active depth/optional-separate-stencil line once,
+    // evaluate lanes 0..N-1 one at a time through the per-attachment owner
+    // line buffers so later lanes observe earlier same-pixel/same-line
+    // updates, write each unique dirty depth/stencil line once with the union
+    // of lanes' byte strobes, then load/blend/write unique colour lines with
+    // per-sample exact ordering and union strobes. Tails and ineligible jobs
+    // use sFragReq. The owner lane of each attachment line is the first active
+    // lane touching it, so every unique line is loaded once and written once.
+    is(sM8FragReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := fragBase +
+        ((idx + m8RecIdx.pad(32)) << 7) + Mux(m8Side, 64.U, 0.U)
+      when(io.mem.req.ready) { state := sM8FragWait }
+    }
+
+    is(sM8FragWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        when(m8Side) {
+          m8SideLine(m8RecIdx(1, 0)) := io.mem.resp.bits.data
+          m8Side := false.B
+          when(m8RecIdx + 1.U === wide8Lanes) {
+            m8RecIdx := 0.U
+            state := sM8Check
+          }.otherwise {
+            m8RecIdx := m8RecIdx + 1.U
+            state := sM8FragReq
+          }
+        }.otherwise {
+          m8FragLine(m8RecIdx(1, 0)) := io.mem.resp.bits.data
+          m8Side := true.B
+          state := sM8FragReq
+        }
+      }
+    }
+
+    is(sM8Check) {
+      val inBounds = (0 until 4).map { k =>
+        val active = k.U(3.W) < wide8Lanes
+        !active || ((m8X(k.U(3.W)) < width.pad(32)) &&
+                    (m8Y(k.U(3.W)) < height.pad(32)))
+      }.reduce(_ && _)
+      when(inBounds) {
+        for (k <- 0 until 4) {
+          val cov = m8SideWord(k.U(3.W), 0)(7, 0) & sampleMask
+          m8Cov(k) := Mux(k.U(3.W) < wide8Lanes, cov, 0.U)
+          m8Pass(k) := false.B
+          m8SamplePass(k) := 0.U
+          m8DStrb(k) := 0.U
+          m8DDirty(k) := false.B
+          m8SStrb(k) := 0.U
+          m8SDirty(k) := false.B
+          m8CStrb(k) := 0.U
+          m8CDirty(k) := false.B
+        }
+        m8LoadStep := 0.U
+        m8LaneIdx := 0.U
+        m8Step := 0.U
+        state := sM8Load
+      }.otherwise {
+        // Whole-group fallback at the same stream index preserves serial
+        // partial effects and fault 2 for every earlier lane.
+        state := sFragReq
+      }
+    }
+
+    is(sM8Load) {
+      val take = VecInit((0 until 8).map { i =>
+        val need = if (i < 4) m8DepthLoadNeedV(i)
+                   else m8StencilLoadNeedV(i - 4)
+        (i.U(4.W) >= m8LoadStep) && need
+      })
+      when(take.asUInt.orR) {
+        val pick = PriorityEncoder(take.asUInt)
+        io.mem.req.valid := true.B
+        io.mem.req.bits.addr := Mux(pick < 4.U,
+          m8DepthLine(pick(1, 0)),
+          m8StencilLine((pick - 4.U)(1, 0)))
+        when(io.mem.req.ready) {
+          m8LoadStep := pick.pad(4)
+          state := sM8LoadWait
+        }
+      }.otherwise {
+        m8LaneIdx := 0.U
+        state := sM8LaneTest
+      }
+    }
+
+    is(sM8LoadWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        when(m8LoadStep < 4.U) {
+          m8DData(m8LoadStep(1, 0)) := io.mem.resp.bits.data
+        }.otherwise {
+          m8SData((m8LoadStep - 4.U)(1, 0)) := io.mem.resp.bits.data
+        }
+        val remaining = VecInit((0 until 8).map { i =>
+          val need = if (i < 4) m8DepthLoadNeedV(i)
+                     else m8StencilLoadNeedV(i - 4)
+          (i.U(4.W) > m8LoadStep) && need
+        })
+        m8LoadStep := m8LoadStep + 1.U
+        state := Mux(remaining.asUInt.orR, sM8Load, sM8LaneTest)
+      }
+    }
+
+    is(sM8LaneTest) {
+      val k = m8LaneIdx
+      val active = m8ActiveV(k)
+      val covK = m8Cov(k)
+      val needD = m8NeedDepthV(k)
+      val needS = m8NeedStencilV(k)
+      val candD = VecInit((0 until 4).map(j =>
+        m8DepthLoadNeedV(j) &&
+          (m8DepthLine(j.U(3.W)) === m8DepthLine(k.pad(3))))).asUInt
+      val candS = VecInit((0 until 4).map(j =>
+        m8StencilLoadNeedV(j) &&
+          (m8StencilLine(j.U(3.W)) === m8StencilLine(k.pad(3))))).asUInt
+      val ownerD = PriorityEncoder(candD)
+      val ownerS = PriorityEncoder(candS)
+      val baseD = m8DData(ownerD(1, 0))
+      val baseS = m8SData(ownerS(1, 0))
+
+      var lineD = baseD
+      var lineS = baseS
+      var strbD = 0.U(64.W)
+      var strbS = 0.U(64.W)
+      var dirtyD = false.B
+      var dirtyS = false.B
+      var samplePassBits = 0.U(8.W)
+      for (s <- 0 until 8) {
+        val covered = active && covK(s)
+        val dWidx = (m8DepthWordIdx(k.pad(3)) + s.U)(3, 0)
+        val oldW = readWord(lineD, dWidx)
+        val dstD = Mux(depthFormat === 2.U, oldW, oldW(23, 0).pad(32))
+        val sBidx = (m8StencilByteIdx(k.pad(3)) + s.U)(5, 0)
+        val sVal = Mux(depthFormat === 2.U, readByte(lineS, sBidx),
+                       oldW(31, 24))
+        val stOk = Mux(stencilEnable, stencilPass(sVal), true.B)
+        val srcD = finalDepth(m8SideWord(k.pad(3), s + 1))
+        val depOk = Mux(depthEnable,
+          depthPass(srcD, dstD) && depthBoundsPass(srcD), true.B)
+        val passS = covered && stOk && depOk
+        samplePassBits = samplePassBits |
+          Mux(passS, (1.U(8.W) << s), 0.U(8.W))
+        val op = Mux(!stOk, stencilSfail,
+          Mux(depOk, stencilZpass, stencilZfail))
+        val rawSt = stencilApply(op, sVal)
+        val mergedSt = (rawSt & stencilWriteMask) |
+          (sVal & ~stencilWriteMask)
+        val sDirty = covered && stencilEnable && (mergedSt =/= sVal)
+        val depthHit = passS && depthEnable && depthWrite
+        val newWord = Mux(depthFormat === 2.U,
+          Mux(depthHit, srcD, oldW),
+          Mux(depthFormat === 1.U,
+            Cat(Mux(sDirty, mergedSt, oldW(31, 24)),
+                Mux(depthHit, srcD(23, 0), oldW(23, 0))),
+            Cat(oldW(31, 24),
+                Mux(depthHit, srcD(23, 0), oldW(23, 0)))))
+        val wordDirty = depthHit || ((depthFormat === 1.U) && sDirty)
+        lineD = Mux(wordDirty, replaceWord(lineD, dWidx, newWord), lineD)
+        val dByteMask = Mux(depthFormat === 0.U, 0x7.U(4.W), 0xF.U(4.W))
+        strbD = strbD | Mux(wordDirty,
+          pixelStrb(dByteMask, dWidx), 0.U(64.W))
+        dirtyD = dirtyD || wordDirty
+        val sepDirty = (depthFormat === 2.U) && sDirty
+        lineS = Mux(sepDirty, replaceByte(lineS, sBidx, mergedSt), lineS)
+        strbS = strbS | Mux(sepDirty,
+          (1.U(64.W) << sBidx)(63, 0), 0.U(64.W))
+        dirtyS = dirtyS || sepDirty
+      }
+      val lanePass = active && samplePassBits.orR
+      for (j <- 0 until 4) {
+        when(m8LaneIdx === j.U) {
+          m8Pass(j) := lanePass
+          m8SamplePass(j) := samplePassBits
+        }
+      }
+      when(active && m8NeedDepthLine) {
+        for (j <- 0 until 4) {
+          when(ownerD === j.U) {
+            m8DData(j) := lineD
+            m8DStrb(j) := m8DStrb(j) | strbD
+            m8DDirty(j) := m8DDirty(j) || dirtyD
+          }
+        }
+      }
+      when(active && m8NeedSepStencil) {
+        for (j <- 0 until 4) {
+          when(ownerS === j.U) {
+            m8SData(j) := lineS
+            m8SStrb(j) := m8SStrb(j) | strbS
+            m8SDirty(j) := m8SDirty(j) || dirtyS
+          }
+        }
+      }
+      when(lanePass) {
+        passed := passed + 1.U
+        querySamples := querySamples + PopCount(samplePassBits).pad(32)
+        wide4PassedFrags := wide4PassedFrags + 1.U
+        when(writeMaskV(0).orR === false.B) {
+          wideColorSkips := wideColorSkips + 1.U
+        }
+      }.otherwise {
+        wide4RejectedFrags := wide4RejectedFrags + 1.U
+      }
+      when(m8LaneIdx +& 1.U === wide8Lanes) {
+        m8Step := 0.U
+        state := sM8Step
+      }.otherwise {
+        m8LaneIdx := m8LaneIdx + 1.U
+      }
+    }
+
+    is(sM8Step) {
+      for (k <- 0 until 4) {
+        when(m8Step === k.U) {
+          when(m8DepthLoadNeedV(k) && m8DDirty(k)) {
+            io.mem.req.valid := true.B
+            io.mem.req.bits.write := true.B
+            io.mem.req.bits.addr := m8DepthLine(k.U(3.W))
+            io.mem.req.bits.data := m8DData(k)
+            io.mem.req.bits.strb := m8DStrb(k)
+            when(io.mem.req.ready) { state := sM8Wait }
+          }.otherwise {
+            m8Step := m8Step + 1.U
+          }
+        }
+        when(m8Step === (4 + k).U) {
+          when(m8StencilLoadNeedV(k) && m8SDirty(k)) {
+            io.mem.req.valid := true.B
+            io.mem.req.bits.write := true.B
+            io.mem.req.bits.addr := m8StencilLine(k.U(3.W))
+            io.mem.req.bits.data := m8SData(k)
+            io.mem.req.bits.strb := m8SStrb(k)
+            when(io.mem.req.ready) { state := sM8Wait }
+          }.otherwise {
+            m8Step := m8Step + 1.U
+          }
+        }
+        when(m8Step === (8 + k).U) {
+          when(m8ColorLoadNeedV(k)) {
+            io.mem.req.valid := true.B
+            io.mem.req.bits.addr := m8ColorLine(k.U(3.W))
+            when(io.mem.req.ready) { state := sM8Wait }
+          }.otherwise {
+            m8Step := m8Step + 1.U
+          }
+        }
+      }
+      when(m8Step === 12.U) {
+        m8LaneIdx := 0.U
+        state := sM8ColorLane
+      }
+      for (k <- 0 until 4) {
+        when(m8Step === (13 + k).U) {
+          when(m8ColorLoadNeedV(k) && m8CDirty(k)) {
+            io.mem.req.valid := true.B
+            io.mem.req.bits.write := true.B
+            io.mem.req.bits.addr := m8ColorLine(k.U(3.W))
+            io.mem.req.bits.data := m8CData(k)
+            io.mem.req.bits.strb := m8CStrb(k)
+            when(io.mem.req.ready) { state := sM8Wait }
+          }.otherwise {
+            m8Step := m8Step + 1.U
+          }
+        }
+      }
+      when(m8Step === 17.U) { state := sM8Advance }
+    }
+
+    is(sM8Wait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        when(m8Step >= 8.U && m8Step < 12.U) {
+          m8CData((m8Step - 8.U)(1, 0)) := io.mem.resp.bits.data
+        }
+        m8Step := m8Step + 1.U
+        state := sM8Step
+      }
+    }
+
+    is(sM8ColorLane) {
+      val k = m8LaneIdx
+      val activeC = m8ColorActiveAt(k.pad(3))
+      val candC = VecInit((0 until 4).map(j =>
+        m8ColorLoadNeedV(j) &&
+          (m8ColorLine(j.U(3.W)) === m8ColorLine(k.pad(3))))).asUInt
+      val ownerC = PriorityEncoder(candC)
+      val baseC = m8CData(ownerC(1, 0))
+      val fmt = m8Fmt
+      val mode = blendModeV(0)
+      val mask = writeMaskV(0)
+      val src32 = m8FragWord(k.pad(3), 6)
+      val src64 = Cat(m8FragWord(k.pad(3), 8), m8FragWord(k.pad(3), 7))
+      val sp = m8SamplePass(k)
+      var lineC = baseC
+      var strbC = 0.U(64.W)
+      for (s <- 0 until 8) {
+        val take = activeC && sp(s)
+        val widx32 = (m8ColorWordIdx(k.pad(3)) + s.U)(3, 0)
+        val old32 = readWord(lineC, widx32)
+        val blend32 = Mux(fmt === 1.U,
+          blend10Word(src32, old32, mode, mask),
+          blend8Word(src32, old32, mode, mask, fmt))
+        val line32 = replaceWord(lineC, widx32, blend32)
+        val strb32 = pixelStrb(Mux(fmt === 1.U, 0xF.U(4.W), mask), widx32)
+        val widx16 = (m8ColorWordIdx(k.pad(3)) + (2 * s).U)(3, 0)
+        val d0 = readWord(lineC, widx16)
+        val d1 = readWord(lineC, (widx16 + 1.U)(3, 0))
+        val (n0, n1) = blend16Words(src64, Cat(d1, d0), mode, mask)
+        val line16 = replaceWordPair(lineC, widx16, n0, n1)
+        val strb16 =
+          (bytePairMask(mask).pad(64) << (widx16 << 2))(63, 0)
+        lineC = Mux(take, Mux(fmt === 3.U, line16, line32), lineC)
+        strbC = strbC | Mux(take, Mux(fmt === 3.U, strb16, strb32),
+                            0.U(64.W))
+      }
+      when(activeC) {
+        for (j <- 0 until 4) {
+          when(ownerC === j.U) {
+            m8CData(j) := lineC
+            m8CStrb(j) := m8CStrb(j) | strbC
+            m8CDirty(j) := true.B
+          }
+        }
+      }
+      when(m8LaneIdx +& 1.U === wide8Lanes) {
+        m8Step := 13.U
+        state := sM8Step
+      }.otherwise {
+        m8LaneIdx := m8LaneIdx + 1.U
+      }
+    }
+
+    is(sM8Advance) {
+      val samePixelAny = (for (i <- 0 until 4; j <- i + 1 until 4)
+        yield (i.U(3.W) < wide8Lanes) && (j.U(3.W) < wide8Lanes) &&
+          (m8Pixel(i.U(3.W)) === m8Pixel(j.U(3.W))))
+        .reduceOption(_ || _).getOrElse(false.B)
+      val sameDepthAny = m8NeedDepthLine &&
+        (for (i <- 0 until 4; j <- i + 1 until 4)
+          yield m8NeedDepthV(i) && m8NeedDepthV(j) &&
+            (m8DepthLine(i.U(3.W)) === m8DepthLine(j.U(3.W))))
+        .reduceOption(_ || _).getOrElse(false.B)
+      val sameStencilAny = m8NeedSepStencil &&
+        (for (i <- 0 until 4; j <- i + 1 until 4)
+          yield m8NeedStencilV(i) && m8NeedStencilV(j) &&
+            (m8StencilLine(i.U(3.W)) === m8StencilLine(j.U(3.W))))
+        .reduceOption(_ || _).getOrElse(false.B)
+      val sameColorAny = (for (i <- 0 until 4; j <- i + 1 until 4)
+        yield m8ColorActiveV(i) && m8ColorActiveV(j) &&
+          (m8ColorLine(i.U(3.W)) === m8ColorLine(j.U(3.W))))
+        .reduceOption(_ || _).getOrElse(false.B)
+      val hazardGroup = samePixelAny || sameDepthAny ||
+        sameStencilAny || sameColorAny
+      wide4Groups := wide4Groups + 1.U
+      wide4FastFrags := wide4FastFrags + wide8Lanes.pad(32)
+      when(hazardGroup) { wide4HazardGroups := wide4HazardGroups + 1.U }
+      when(samePixelAny) { wide4Collisions := wide4Collisions + 1.U }
+      val nextIdx = idx + wide8Lanes.pad(32)
+      when(nextIdx === fragCount) {
+        state := sWFragEnd
+      }.elsewhen(nextIdx + wide8Lanes.pad(32) <= fragCount) {
+        idx := nextIdx
+        m8RecIdx := 0.U
+        m8Side := false.B
+        m8LoadStep := 0.U
+        m8LaneIdx := 0.U
+        m8Step := 0.U
+        state := sM8FragReq
+      }.otherwise {
         idx := nextIdx
         state := sFragReq
       }

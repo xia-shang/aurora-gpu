@@ -27,6 +27,14 @@ line reads, per-sample survivor compaction of both record lines, optional
 conservative Hi-Z tile skips with exact masks/counters, strict serial fallback
 for clear/resolve/MRT/8×/tails/out-of-range, reserved mode-3 rejection, and
 directed + seeded-random differentials for both pair and quad modes.
+G6.5j.4c extends the same `ROP_WIDE4_*` window (`ROP_WIDE4_CTL` bits `[3:2]`)
+with bounded 2/4-lane 8× MSAA single-target normal-fragment grouping:
+whole-group bounds precheck, unique active depth/optional-separate-stencil
+line loads, lane-ordered owner-line per-sample test/stencil/depth updates and
+union-strobe writes, unique passing colour line loads/blends/writes in lane
+order, deterministic shared wide4 counters, strict serial fallback for
+clear/resolve/MRT/alpha/early-Z/Hi-Z/1x/4x/tails/out-of-range, and loud
+reserved/conflict control fault 3 (ignored in wide mode 0).
 
 ```sh
 python3 tests/rop/run_rop.py --random 100
@@ -53,8 +61,9 @@ host-window differential is `tests/graphics/run_rop_wide.py`
 `build/obj_dir_rop_wide/aurora_sim` is absent; build it with
 `AURORA_ROP_WIDE=1 JOBS=2 scripts/build_sim.sh`). It checks the
 `ROP_WIDE_*`/`ROP_WIDE2_*`/`ROP_WIDE3_*`/`ROP_WIDE4_*` windows,
-mode/group/wide3/wide4 readback, quad/early-Z/MSAA-Hi-Z counters, negative
-selector/group/wide3/wide4 faults and byte-exact memory against the model.
+mode/group/wide3/wide4/wide4-normal readback, quad/early-Z/MSAA-Hi-Z/8x-normal
+counters, negative selector/group/wide3/wide4/reserved/conflict faults and
+byte-exact memory against the model.
 `tests/graphics/run_rop_atom.py` (`rop_atom_raw_rtl`, skips 77 without
 `build/obj_dir_rop_atom/aurora_sim`, built with
 `AURORA_ROP_ATOM=1 JOBS=2 scripts/build_sim.sh`) checks the disjoint
