@@ -2144,3 +2144,130 @@ no hardware A/D or PTE writeback is added (A/D remains fault-and-software-
 manage). Multi-CU last-fault selection is priority based, and the opt-in
 profile's full layout is described in the verification table
 `docs/06-verification.md`.
+
+## 14. Bounded ATS/PRI page-request and invalidation service (G4.4.4c)
+
+**Opt-in profile.** `AuroraConfig.atsPri` (`AURORA_ATS_PRI=1`) elaborates the
+clean-room bounded `AtsPri` service (`hw/src/main/scala/aurora/AtsPri.scala`)
+and its host window `ATSPRI_*` at `0x28c4..0x28ff` (15 32-bit registers; last
+word `0x28fc`, end sentinel `0x2900`). The profile is separate: it requires
+`useMmu=true`, `sharedMmu=true` and `tlbInvalidation=true` (and rejects
+`textureMmu`, `cohIo`, `mcuSharedMmu`, `scalarExport` and other opt-in profile
+combinations loudly at elaboration/build time). It builds into
+`build/rtl-atspr`, `build/rtl-blocks-atspr` and
+`build/obj_dir_atspr/aurora_sim`. Default builds instantiate no module, add no
+ports, read every window word as zero and ignore writes, preserving every
+checked-in cycle/ABI contract. This is not a PCIe endpoint/TLP transport, a
+real host IOMMU, a 48-bit/four-level VA implementation or scanout translation.
+
+### 14.1 Descriptor contract and validation
+
+The service owns a four-entry FIFO of PRG page-request and PRGI
+page-request-group invalidation descriptors. Software writes `DESC`, `VA_LO`,
+`VA_HI`, `RANGE_TIMEOUT` and rings `DOORBELL`; an accepted descriptor captures
+the current `globalEpoch` and is retired in FIFO order. Descriptor fields:
+
+| Field | Bits | Meaning |
+|---|---|---|
+| opcode | `DESC[1:0]` | `0` PRG page request, `1` PRGI page-request-group invalidation; `2/3` unsupported |
+| access | `DESC[4:2]` | `0` read, `1` write, `2` exec; `3..7` unsupported |
+| perm | `DESC[8:5]` | `R,W,X,U` page permission bits |
+| form | `DESC[10:9]` | `0` bounded PRG/PRGI form; `1..3` unsupported request/response forms |
+| scope | `DESC[12:11]` | PRGI: `0` global, `1` VMID, `2` ASID, `3` VA-range; PRG requires `0` |
+| ASID | `DESC[21:13]` | 9-bit ASID/PASID |
+| VMID | `DESC[29:22]` | 8-bit VMID |
+| user | `DESC[30]` | request privilege bit (must equal `perm.U`) |
+| reserved | `DESC[31]` | must be zero |
+| VA | `VA_HI:VA_LO` | descriptor VA; 4 KiB aligned and low 39-bit canonical (no 48-bit/high-half VA) |
+| pages | `RANGE_TIMEOUT[7:0]` | `1..64` 4 KiB pages for PRG or PRGI VA-range; page index plus count must stay inside the 27-bit Sv39 page space |
+| timeout | `RANGE_TIMEOUT[23:8]` | wait cycles, `0` behaves as `1` |
+| max retries | `RANGE_TIMEOUT[27:24]` | retry budget `0..15` |
+| reserved | `RANGE_TIMEOUT[31:28]` | must be zero |
+
+Validation priority at the doorbell is: disabled -> unsupported form ->
+unsupported opcode -> unsupported access -> malformed descriptor/range
+(reserved bits, PRG scope, alignment/canonical/overflow, page count) -> bad
+permission (empty `R/W/X` or `W` without `R`) -> privilege mismatch
+(`user != perm.U`) -> requested access not permitted (`read` needs `R`, `write`
+needs `W&R`, `exec` needs `X`) -> queue full. A rejected doorbell increments
+the fault/reject counters and latches `LAST_FAULT` (code, next sequence,
+opcode, scope, terminal, attempt) but never consumes a queue slot, sequence
+number or translation/flush traffic.
+
+### 14.2 Execution, response ordering and flush coordination
+
+Each PRG descriptor moves the FIFO head into `sPrgResp` and presents an
+ordered response record (`prgValid`/`prgReady` with sequence, ASID, VMID, VA,
+pages, access, permission and response code `0` success or `2` response
+failure). A response is clean only when accepted while `CTL.hold` is clear;
+otherwise backpressure cycles are counted and the wait times out, retries if
+the budget remains, or retires as a terminal response-failure fault. PRG
+responses are strictly head-only and FIFO-ordered; the next descriptor cannot
+start until the current one retires.
+
+Each PRGI descriptor emits one-cycle invalidation broadcasts in the same scope
+encoding as the `DTLB` protocol: global (`invAll`), VMID (`invVmid` +
+`invVmidVal`), ASID (`invAsid` + `invAsidVal`), or VA-range (`invVa` +
+`invVaVal`/`invVaPages`/`invVaAsid`/`invVaVmid`). The top level ORs these
+pulses into the existing CP-VM, CU, graphics, SharedMmu and device-IOMMU
+flush paths with the same conservative widening as `TlbInvalidation`
+(CP/CU/graphics widen VMID to flush-all and VA-range to flush-by-ASID;
+the shared hierarchy receives the exact scope; the device IOMMU maps ASID
+values below eight to its PASID and otherwise flushes all). `AtsPri` waits for
+a consolidated acknowledgement (`MCU device-IOMMU flushAck` plus the
+`SharedMmu` applied-flush pulse); `invBusy` (shared-hierarchy drain) and
+`startBlock` (a pending/active `TlbInvalidation` queue) defer dispatch and
+count backpressure. `TlbInvalidation` has start priority: while a PRGI flush
+is active its `localBusy` includes `AtsPri.invActive`, so the two queues
+serialize their broadcasts and never interleave. Stale non-global PRGI
+descriptors captured before a completed global invalidation retire with no
+pulse, increment the stale counter and set the stale completion bit.
+
+### 14.3 Host window (`ATSPRI_*`, `0x28c4..0x28ff`)
+
+The window occupies only the assigned free reservation directly after
+`MEMHINT` (ends `0x28c4`) and is disjoint from every other host window; default
+builds read zero and ignore writes. `ATSPRI_CTL.bit0` resets clear.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x28c4` | `ATSPRI_CAP` | RO | capability/geometry: bits 0..7 present/PRG/PRGI/retry/timeout/stale/IRQ/flush, `[15:8]` queue depth 4, `[23:16]` max pages 64, `[31:24]` version 1 (`0x0140_04ff`) |
+| `0x28c8` | `ATSPRI_CTL` | RW | bit0 enable, bit1 hold response/ack, bit2 IRQ enable |
+| `0x28cc` | `ATSPRI_DOORBELL` | W1P | bit0 enqueue current descriptor |
+| `0x28d0` | `ATSPRI_DESC` | RW | descriptor opcode/access/perm/form/scope/ASID/VMID/user/reserved |
+| `0x28d4` | `ATSPRI_VA_LO` | RW | descriptor VA `[31:0]` |
+| `0x28d8` | `ATSPRI_VA_HI` | RW | descriptor VA `[63:32]` |
+| `0x28dc` | `ATSPRI_RANGE_TIMEOUT` | RW | pages `[7:0]`, timeout `[23:8]`, max retries `[27:24]`, reserved `[31:28]` |
+| `0x28e0` | `ATSPRI_STATUS` | RO | bit0 enabled, bit1 busy, bit2 idle/empty, bit3 hold, bit4 completion IRQ pending, bit5 fault IRQ pending, bit6 IRQ asserted, bit7 retrying, `[11:8]` state (`0` idle, `1` PRG response, `2` invalidation dispatch, `3` invalidation wait-ack) |
+| `0x28e4` | `ATSPRI_QUEUE` | RO | `[7:0]` pending count `0..4`, `[15:8]` tail sequence, `[23:16]` completed/head sequence, `[31:24]` peak occupancy |
+| `0x28e8` | `ATSPRI_COMPLETED` | RO | retired descriptors (clean, stale or faulted) |
+| `0x28ec` | `ATSPRI_COUNTERS` | RO | `[7:0]` clean PRG responses, `[15:8]` clean PRGI invalidations, `[23:16]` timeout events, `[31:24]` retries issued (8-bit wrapping) |
+| `0x28f0` | `ATSPRI_EVENTS` | RO | `[7:0]` fault events (rejects + timeout events), `[15:8]` enqueue rejects, `[23:16]` backpressure wait cycles, `[31:24]` stale completions (8-bit wrapping) |
+| `0x28f4` | `ATSPRI_LAST_COMPLETION` | RO | `[7:0]` seq, `[9:8]` opcode, `[11:10]` scope, `[13:12]` response code, bit14 stale, bit15 faulted, bit16 exhausted, `[20:17]` retries used, `[31:24]` epoch at completion |
+| `0x28f8` | `ATSPRI_LAST_FAULT` | RO | `[7:0]` code (`1` bad desc, `2` disabled, `3` queue full, `4` unsupported form, `5` unsupported opcode, `6` unsupported access, `7` bad permission, `8` privilege, `9` permission, `10` ack timeout, `11` retry exhausted), `[15:8]` seq, `[17:16]` opcode, `[19:18]` scope, bit20 terminal, `[31:24]` attempt |
+| `0x28fc` | `ATSPRI_IRQ` | RW/W1C | read: `[1:0]` mask (bit0 completion, bit1 fault), `[9:8]` pending; write: `[1:0]` mask, W1C `[9:8]` clear |
+
+### 14.4 Verification and honest limits
+
+Independent cycle-level model `tests/atspr/model.py` with unit tests
+`tests/test_atspr.py` (validation matrix, ordered responses, queue capacity/
+peak/backpressure, PRGI scopes/flush ack, stale epoch, response and
+invalidation timeout/retry/terminal faults, start-block priority, IRQ mask/W1C
+and seeded random FIFO invariants). Standalone Verilator bench
+`tests/atspr/run_atspr.py` (`tb_atspr.cpp`) exercises the module directly;
+full-RTL differential `tests/run_atspr_sim.py` compares the opt-in simulator
+against the independent model cycle-for-cycle for the host-window/PRG/fault
+matrix phase and then checks wired SharedMmu/CP/graphics flush counters and
+`TlbInvalidation` start-block serialization. Evidence commands and results are
+recorded in `docs/06-verification.md`.
+
+**Honest gaps.** This slice is a bounded local page-request/invalidation
+service, not a PCIe TLP transport or real host IOMMU: PRG descriptors are
+validated and answered with ordered local responses but do not perform a page
+table walk or return a translated physical address; PRGI invalidations drive
+the existing GPU translation/flush hierarchy only. No 48-bit/four-level VA,
+no scanout translation, no hardware A/D update, no multi-queue/outstanding
+reordering beyond the four-entry FIFO, no external requester port beyond the
+modeled response handshake, and no per-VA-range exact invalidation on the
+per-engine CP/CU/graphics MMUs (they keep their conservative widening). The
+8-bit evidence counters wrap and are intended for bounded verification runs.

@@ -972,6 +972,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val shAppliedFlushVa = WireDefault(false.B)
   val shStats = WireDefault(0.U.asTypeOf(new SharedMmuStats))
   val shFlushBusy = WireDefault(false.B)
+  // Register the shared-hierarchy drain-busy for the invalidation services:
+  // their broadcast pulse feeds SharedMmu.io.flush, whose combinational
+  // flushBusy includes that pulse. A direct connection would form a
+  // combinational loop when the shared MMU and invalidation modules are
+  // combined (the ATS/PRI profile); one-cycle deferral is equivalent because
+  // the broadcast itself moves the service into its wait-ack state.
+  val shFlushBusyInv =
+    if (c.tlbInvalidation || c.atsPri) RegNext(shFlushBusy, false.B)
+    else false.B
 
   // G4.4 continuation: opt-in bounded remote/device-TLB invalidation
   // protocol (window 0x2100..0x215f). Absent in the default build so its host
@@ -985,8 +994,37 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val dtiOff = io.host.addr - HostRegs.DTLB_BASE.U(16.W)
   val dtiHostAddr = dtiOff(6, 2)
   val dtiClientAck = WireDefault(false.B)
+  val priClientAck = WireDefault(false.B)
   val tlbInvOpt: Option[TlbInvalidation] =
     if (c.tlbInvalidation) Some(Module(new TlbInvalidation(c))) else None
+  val tlbInvBusy = tlbInvOpt.map(_.io.busy).getOrElse(false.B)
+  // G4.4.4c opt-in bounded ATS/PRI-style page-request and invalidation
+  // service (window 0x28c4..0x28ff). Absent in the default build: the window
+  // reads zero, writes are ignored and no path changes. In the opt-in build
+  // PRG descriptors produce ordered responses and PRGI descriptors broadcast
+  // into the same CP/CU/graphics/shared-MMU/device-IOMMU flush paths, with
+  // TlbInvalidation given start priority and the AtsPri invalidation owner
+  // held as drain-busy while a PRGI flush is active.
+  val atsPriWindowSel = io.host.addr >= HostRegs.ATSPRI_BASE.U(16.W) &&
+    io.host.addr < HostRegs.ATSPRI_END.U(16.W)
+  val atsPriHostWr = io.host.valid && io.host.write && atsPriWindowSel
+  val atsPriOff = io.host.addr - HostRegs.ATSPRI_BASE.U(16.W)
+  val atsPriHostAddr = atsPriOff(6, 2)
+  val atsPriOpt: Option[AtsPri] =
+    if (c.atsPri) Some(Module(new AtsPri(c))) else None
+  val priInvAll = atsPriOpt.map(_.io.invAll).getOrElse(false.B)
+  val priInvAsid = atsPriOpt.map(_.io.invAsid).getOrElse(false.B)
+  val priInvAsidVal = atsPriOpt.map(_.io.invAsidVal)
+    .getOrElse(0.U(MMU.ASID_BITS.W))
+  val priInvVmid = atsPriOpt.map(_.io.invVmid).getOrElse(false.B)
+  val priInvVmidVal = atsPriOpt.map(_.io.invVmidVal).getOrElse(0.U(8.W))
+  val priInvVa = atsPriOpt.map(_.io.invVa).getOrElse(false.B)
+  val priInvVaVal = atsPriOpt.map(_.io.invVaVal).getOrElse(0.U(64.W))
+  val priInvVaPages = atsPriOpt.map(_.io.invVaPages).getOrElse(0.U(8.W))
+  val priInvVaAsid = atsPriOpt.map(_.io.invVaAsid)
+    .getOrElse(0.U(MMU.ASID_BITS.W))
+  val priInvVaVmid = atsPriOpt.map(_.io.invVaVmid).getOrElse(0.U(8.W))
+  val priInvActive = atsPriOpt.map(_.io.invActive).getOrElse(false.B)
   val dtiInvAll = tlbInvOpt.map(_.io.invAll).getOrElse(false.B)
   val dtiInvAsid = tlbInvOpt.map(_.io.invAsid).getOrElse(false.B)
   val dtiInvAsidVal = tlbInvOpt.map(_.io.invAsidVal)
@@ -1003,37 +1041,56 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     d.io.hostWr := dtiHostWr
     d.io.hostAddr := dtiHostAddr
     d.io.hostWdata := io.host.wdata
-    d.io.localBusy := shFlushBusy
+    d.io.localBusy := shFlushBusyInv || priInvActive
     d.io.localAck := dtiClientAck
+  }
+  atsPriOpt.foreach { a =>
+    a.io.hostWr := atsPriHostWr
+    a.io.hostAddr := atsPriHostAddr
+    a.io.hostWdata := io.host.wdata
+    a.io.prgReady := true.B
+    a.io.invBusy := shFlushBusyInv
+    a.io.invAck := priClientAck
+    a.io.startBlock := tlbInvBusy
   }
   // Engines without an exact VMID/VA-range filter (CP/CU/graphics per-engine
   // MMUs) conservatively widen VMID to flush-all and VA-range to flush-by-
   // ASID; the shared hierarchy receives the exact scope below. The MCU device
   // IOMMU has a 3-bit PASID: ASID/VA-range with an ASID below eight flushes
   // the matching PASID, otherwise it conservatively flushes all.
-  val dtiAsidFor = Mux(dtiInvVa, dtiInvVaAsid, dtiInvAsidVal)
-  val dtiNonSharedAll = dtiInvAll || dtiInvVmid
-  val dtiNonSharedAsid = dtiInvAsid || dtiInvVa
-  val dtiIommuAll = dtiInvAll || dtiInvVmid ||
-    (dtiNonSharedAsid && dtiAsidFor(8, 3) =/= 0.U)
-  val dtiIommuPasid = dtiNonSharedAsid && dtiAsidFor(8, 3) === 0.U
+  val invAllAny = dtiInvAll || priInvAll
+  val invAsidAny = dtiInvAsid || priInvAsid
+  val invAsidValAny = Mux(dtiInvAsid, dtiInvAsidVal, priInvAsidVal)
+  val invVmidAny = dtiInvVmid || priInvVmid
+  val invVmidValAny = Mux(dtiInvVmid, dtiInvVmidVal, priInvVmidVal)
+  val invVaAny = dtiInvVa || priInvVa
+  val invVaValAny = Mux(dtiInvVa, dtiInvVaVal, priInvVaVal)
+  val invVaPagesAny = Mux(dtiInvVa, dtiInvVaPages, priInvVaPages)
+  val invVaAsidAny = Mux(dtiInvVa, dtiInvVaAsid, priInvVaAsid)
+  val invVaVmidAny = Mux(dtiInvVa, dtiInvVaVmid, priInvVaVmid)
+  val extAsidFor = Mux(invVaAny, invVaAsidAny, invAsidValAny)
+  val extNonSharedAll = invAllAny || invVmidAny
+  val extNonSharedAsid = invAsidAny || invVaAny
+  val extIommuAll = invAllAny || invVmidAny ||
+    (extNonSharedAsid && extAsidFor(8, 3) =/= 0.U)
+  val extIommuPasid = extNonSharedAsid && extAsidFor(8, 3) === 0.U
   // G4.4.4a opt-in coherent I/O participant pulses (driven in the coordinator
   // block below; constant false when the profile is not built).
   val cohCpPulse = WireDefault(false.B)
   val cohMcuPulse = WireDefault(false.B)
-  mcu.io.iommuInvAll := dtiIommuAll || cohMcuPulse
-  mcu.io.iommuInvPasid := dtiIommuPasid
-  mcu.io.iommuInvPasidVal := dtiAsidFor(2, 0)
+  mcu.io.iommuInvAll := extIommuAll || cohMcuPulse
+  mcu.io.iommuInvPasid := extIommuPasid
+  mcu.io.iommuInvPasidVal := extAsidFor(2, 0)
 
   // A1a CP-VM unit shootdowns: host CP_VM_FLUSH/CP_VM_FLUSH_ASID, plus the
   // legacy global MMU_FLUSH/MMU_FLUSH_ASID pulses so a driver that keeps
   // using the old address-space shootdown window also invalidates CP TLB
   // entries for that ASID. A1d shared-window controls are aliases too.
-  cp.io.vmFlush := cpVmFlushPulse || anyMmuFlush || dtiNonSharedAll ||
+  cp.io.vmFlush := cpVmFlushPulse || anyMmuFlush || extNonSharedAll ||
     cohCpPulse
   cp.io.vmFlushAsid := cpVmFlushAsidPulse || anyMmuFlushAsid ||
-    dtiNonSharedAsid
-  cp.io.vmFlushAsidVal := Mux(dtiNonSharedAsid, dtiAsidFor,
+    extNonSharedAsid
+  cp.io.vmFlushAsidVal := Mux(extNonSharedAsid, extAsidFor,
     Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, anyMmuFlushAsidVal))
 
   // A1d shared translation-service wiring: port 0 is the CP, ports 1..N are
@@ -1047,21 +1104,21 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     val mcuShFlushAsidVal =
       if (c.mcuSharedMmu) mcu.io.iommuSharedFlushAsidVal.get
       else 0.U(MMU.ASID_BITS.W)
-    sh.io.flush := cpVmFlushPulse || anyMmuFlush || dtiInvAll || mcuShFlush
+    sh.io.flush := cpVmFlushPulse || anyMmuFlush || invAllAny || mcuShFlush
     sh.io.flushAsid := cpAutoFlushAsid || cpVmFlushAsidPulse ||
-      anyMmuFlushAsid || dtiInvAsid || (mcuShFlushAsid && !mcuShFlush)
+      anyMmuFlushAsid || invAsidAny || (mcuShFlushAsid && !mcuShFlush)
     sh.io.flushAsidVal := Mux(mcuShFlushAsid && !mcuShFlush,
       mcuShFlushAsidVal,
-      Mux(dtiInvAsid, dtiInvAsidVal,
+      Mux(invAsidAny, invAsidValAny,
         Mux(cpAutoFlushAsid, cpAutoFlushAsidVal,
           Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, anyMmuFlushAsidVal))))
-    sh.io.flushVmid := shFlushVmidPulse || dtiInvVmid
-    sh.io.flushVmidVal := Mux(dtiInvVmid, dtiInvVmidVal, shFlushVmidVal)
-    sh.io.flushVa := dtiInvVa
-    sh.io.flushVaVal := dtiInvVaVal
-    sh.io.flushVaPages := dtiInvVaPages
-    sh.io.flushVaAsid := dtiInvVaAsid
-    sh.io.flushVaVmid := dtiInvVaVmid
+    sh.io.flushVmid := shFlushVmidPulse || invVmidAny
+    sh.io.flushVmidVal := Mux(invVmidAny, invVmidValAny, shFlushVmidVal)
+    sh.io.flushVa := invVaAny
+    sh.io.flushVaVal := invVaValAny
+    sh.io.flushVaPages := invVaPagesAny
+    sh.io.flushVaAsid := invVaAsidAny
+    sh.io.flushVaVmid := invVaVmidAny
     val cpsreq = cp.io.sharedMmuReq.get
     val cpsresp = cp.io.sharedMmuResp.get
     sh.io.req(0).valid := cpsreq.valid
@@ -1138,6 +1195,27 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   }
   dtiClientAck := dtiAckPend && dtiAckIommuSeen && dtiAckSharedSeen
 
+  // Parallel acknowledgement tracker for the opt-in ATS/PRI PRGI invalidation
+  // owner. The top-level serializes it against TlbInvalidation (startBlock /
+  // priInvActive) so the two queues never interleave broadcasts, and the
+  // shared hierarchy returns appliedFlush* after draining.
+  val priIssue = priInvAll || priInvAsid || priInvVmid || priInvVa
+  val priAckPend = RegInit(false.B)
+  val priAckIommuSeen = RegInit(false.B)
+  val priAckSharedSeen = RegInit(false.B)
+  when(priAckPend && !priIssue) {
+    when(mcu.io.iommuInvAck) { priAckIommuSeen := true.B }
+    when(!c.sharedMmu.B) { priAckSharedSeen := true.B }
+    when(c.sharedMmu.B && dtiSharedApplied) { priAckSharedSeen := true.B }
+    when(priAckIommuSeen && priAckSharedSeen) { priAckPend := false.B }
+  }
+  when(priIssue) {
+    priAckPend := true.B
+    priAckIommuSeen := false.B
+    priAckSharedSeen := !c.sharedMmu.B
+  }
+  priClientAck := priAckPend && priAckIommuSeen && priAckSharedSeen
+
   // Sticky first page fault (cleared by MMU_FLUSH).
   val mmuFaultValid = RegInit(false.B)
   val mmuFaultCode = RegInit(0.U(8.W))
@@ -1181,10 +1259,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   gfx.io.satp := Mux(cpEnableSrc, cp.io.mmuSatp, mmuSatp)
   gfx.io.vmid := Mux(cpEnableSrc, cp.io.mmuVmid, mmuVmid)
   gfx.io.context := Mux(cpEnableSrc, cp.io.activeCtx.pad(8), 0.U(8.W))
-  gfx.io.flush := cpVmFlushPulse || anyMmuFlush || dtiNonSharedAll
+  gfx.io.flush := cpVmFlushPulse || anyMmuFlush || extNonSharedAll
   gfx.io.flushAsid := cpAutoFlushAsid || cpVmFlushAsidPulse ||
-    anyMmuFlushAsid || dtiNonSharedAsid
-  gfx.io.flushAsidVal := Mux(dtiNonSharedAsid, dtiAsidFor,
+    anyMmuFlushAsid || extNonSharedAsid
+  gfx.io.flushAsidVal := Mux(extNonSharedAsid, extAsidFor,
     Mux(cpAutoFlushAsid, cpAutoFlushAsidVal,
       Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, anyMmuFlushAsidVal)))
   gfx.io.s2Enable := tsMmuEnable
@@ -1202,8 +1280,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cuFlushAsidPulse = WireDefault(false.B)
   cuFlushAsidPulse := Mux(cpOwnsMmu,
     cpAutoFlushAsid || anyMmuFlushAsid, anyMmuFlushAsid) ||
-    shAppliedFlushAsid || dtiNonSharedAsid
-  val cuFlushAsidVal = Mux(dtiNonSharedAsid, dtiAsidFor,
+    shAppliedFlushAsid || extNonSharedAsid
+  val cuFlushAsidVal = Mux(extNonSharedAsid, extAsidFor,
     Mux(shAppliedFlushAsid, shAppliedFlushAsidVal,
       Mux(cpOwnsMmu && cpAutoFlushAsid,
         cpAutoFlushAsidVal, anyMmuFlushAsidVal)))
@@ -1212,7 +1290,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       val cfg = cus(i).io.mmuCfg.get
       cfg.enable := Mux(cpOwnsMmu, cp.io.mmuEnable, mmuEnable)
       cfg.satp := Mux(cpOwnsMmu, cp.io.mmuSatp, mmuSatp)
-      cfg.flush := anyMmuFlush || shAppliedFlush || dtiNonSharedAll
+      cfg.flush := anyMmuFlush || shAppliedFlush || extNonSharedAll
       cfg.user := mmuPriv(0)
       cfg.sum := mmuPriv(1)
       cfg.mxr := mmuPriv(2)
@@ -1407,6 +1485,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     coh.io.l2FlushAck := cohL2FlushDonePulse
   }
   val cohIoIrq = cohIoOpt.map(_.io.irq).getOrElse(false.B)
+  val atsPriIrq = atsPriOpt.map(_.io.irq).getOrElse(false.B)
 
   val l2InFlight = RegInit(false.B)
   val l2FlushMask = RegInit(0.U(6.W))
@@ -1431,7 +1510,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val sharedL1tWriteSnoop = arb.io.out.req.valid &&
     arb.io.out.req.ready && arb.io.out.req.bits.write
   val texMmuShootdown = if (c.textureMmu)
-    anyMmuFlush || shAppliedFlush || dtiNonSharedAll || cuFlushAsidPulse
+    anyMmuFlush || shAppliedFlush || extNonSharedAll || cuFlushAsidPulse
   else false.B
   val sharedL1tGlobalInv = tmuInvalidate || l2HostInvalidate ||
     sharedL1tCtlInvalidate || texMmuShootdown
@@ -4516,9 +4595,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   val cohIoRdata = cohIoOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
+  val atsPriRdata = atsPriOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   io.host.rdata := Mux(texMmuInGlobal, texMmuRdata,
-    Mux(cohIoWindowSel, cohIoRdata,
-      Mux(dtiWindowSel, dtiRdata, hostRdataMux())))
+    Mux(atsPriWindowSel, atsPriRdata,
+      Mux(cohIoWindowSel, cohIoRdata,
+        Mux(dtiWindowSel, dtiRdata, hostRdataMux()))))
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
   // diagnostics; the ring path uses the CP status ports below.
@@ -4528,5 +4609,6 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     (doneReg || faultReg || rasterDone || ropDone)) ||
     cp.io.irq.asUInt.orR || mcu.io.irq || dma.io.irq
   pdm.io.extIrq := deviceIrqLine
-  io.irq := deviceIrqLine || pdm.io.irq || pdm.io.mvIrq || cohIoIrq
+  io.irq := deviceIrqLine || pdm.io.irq || pdm.io.mvIrq || cohIoIrq ||
+    atsPriIrq
 }

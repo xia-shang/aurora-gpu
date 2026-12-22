@@ -509,6 +509,26 @@ static constexpr uint16_t REG_MEMHINT_CP_WRITE_REQS = 0x28b8;
 static constexpr uint16_t REG_MEMHINT_DMA_READ_REQS = 0x28bc;
 static constexpr uint16_t REG_MEMHINT_DMA_WRITE_REQS = 0x28c0;
 static constexpr uint16_t REG_MEMHINT_END = 0x28c4;
+// G4.4.4c opt-in bounded ATS/PRI page-request/invalidation service window
+// (0x28c4..0x28ff, 15 words); mirrors HostRegs.ATSPRI_*.
+static constexpr uint16_t REG_ATSPRI_BASE = 0x28c4;
+static constexpr uint16_t REG_ATSPRI_CAP = 0x28c4;
+static constexpr uint16_t REG_ATSPRI_CTL = 0x28c8;
+static constexpr uint16_t REG_ATSPRI_DOORBELL = 0x28cc;
+static constexpr uint16_t REG_ATSPRI_DESC = 0x28d0;
+static constexpr uint16_t REG_ATSPRI_VA_LO = 0x28d4;
+static constexpr uint16_t REG_ATSPRI_VA_HI = 0x28d8;
+static constexpr uint16_t REG_ATSPRI_RANGE_TIMEOUT = 0x28dc;
+static constexpr uint16_t REG_ATSPRI_STATUS = 0x28e0;
+static constexpr uint16_t REG_ATSPRI_QUEUE = 0x28e4;
+static constexpr uint16_t REG_ATSPRI_COMPLETED = 0x28e8;
+static constexpr uint16_t REG_ATSPRI_COUNTERS = 0x28ec;
+static constexpr uint16_t REG_ATSPRI_EVENTS = 0x28f0;
+static constexpr uint16_t REG_ATSPRI_LAST_COMPLETION = 0x28f4;
+static constexpr uint16_t REG_ATSPRI_LAST_FAULT = 0x28f8;
+static constexpr uint16_t REG_ATSPRI_IRQ = 0x28fc;
+static constexpr uint16_t REG_ATSPRI_END = 0x2900;
+static constexpr uint32_t REG_ATSPRI_CAP_VALUE = 0x014004ff;
 // G6.6q.4a opt-in shared read-only L0 instruction-cache window (0x2840..0x289f).
 static constexpr uint16_t REG_L0I_SHARED_BASE = 0x2840;
 static constexpr uint16_t REG_L0I_SHARED_CTL = 0x2840;

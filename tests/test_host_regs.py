@@ -249,6 +249,12 @@ class TestHostMmioWindows(unittest.TestCase):
             "COH_IO_TIMEOUTS", "COH_IO_FAULTS", "COH_IO_LAST_FAULT",
             "COH_IO_LAST_COMPLETION", "COH_IO_EPOCH", "COH_IO_IRQ",
             "COH_IO_END", "COH_IO_CAP_VALUE",
+            "ATSPRI_BASE", "ATSPRI_CAP", "ATSPRI_CTL", "ATSPRI_DOORBELL",
+            "ATSPRI_DESC", "ATSPRI_VA_LO", "ATSPRI_VA_HI",
+            "ATSPRI_RANGE_TIMEOUT", "ATSPRI_STATUS", "ATSPRI_QUEUE",
+            "ATSPRI_COMPLETED", "ATSPRI_COUNTERS", "ATSPRI_EVENTS",
+            "ATSPRI_LAST_COMPLETION", "ATSPRI_LAST_FAULT", "ATSPRI_IRQ",
+            "ATSPRI_END", "ATSPRI_CAP_VALUE",
             "L2_POLICY_BASE", "L2_POLICY_CTL", "L2_POLICY_STATUS",
             "L2_POLICY_FAULTS", "L2_POLICY_LAST", "L2_POLICY_BYPASS_FILLS",
             "L2_POLICY_EVICT_FIRST", "L2_POLICY_END",
@@ -2046,6 +2052,23 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_MEMHINT_DMA_READ_REQS": "MEMHINT_DMA_READ_REQS",
             "REG_MEMHINT_DMA_WRITE_REQS": "MEMHINT_DMA_WRITE_REQS",
             "REG_MEMHINT_END": "MEMHINT_END",
+            "REG_ATSPRI_BASE": "ATSPRI_BASE",
+            "REG_ATSPRI_CAP": "ATSPRI_CAP",
+            "REG_ATSPRI_CTL": "ATSPRI_CTL",
+            "REG_ATSPRI_DOORBELL": "ATSPRI_DOORBELL",
+            "REG_ATSPRI_DESC": "ATSPRI_DESC",
+            "REG_ATSPRI_VA_LO": "ATSPRI_VA_LO",
+            "REG_ATSPRI_VA_HI": "ATSPRI_VA_HI",
+            "REG_ATSPRI_RANGE_TIMEOUT": "ATSPRI_RANGE_TIMEOUT",
+            "REG_ATSPRI_STATUS": "ATSPRI_STATUS",
+            "REG_ATSPRI_QUEUE": "ATSPRI_QUEUE",
+            "REG_ATSPRI_COMPLETED": "ATSPRI_COMPLETED",
+            "REG_ATSPRI_COUNTERS": "ATSPRI_COUNTERS",
+            "REG_ATSPRI_EVENTS": "ATSPRI_EVENTS",
+            "REG_ATSPRI_LAST_COMPLETION": "ATSPRI_LAST_COMPLETION",
+            "REG_ATSPRI_LAST_FAULT": "ATSPRI_LAST_FAULT",
+            "REG_ATSPRI_IRQ": "ATSPRI_IRQ",
+            "REG_ATSPRI_END": "ATSPRI_END",
             "REG_L0I_SHARED_BASE": "L0I_SHARED_BASE",
             "REG_L0I_SHARED_CTL": "L0I_SHARED_CTL",
             "REG_L0I_SHARED_CAPACITY": "L0I_SHARED_CAPACITY",
@@ -2465,6 +2488,50 @@ class TestHostMmioWindows(unittest.TestCase):
                          "MEMHINT window overlaps A2H")
         self.assertFalse(win & set(self.window("SCALAR_BASE", "SCALAR_END")),
                          "MEMHINT window overlaps SCALAR")
+
+    def test_atspri_window_disjoint(self):
+        # G4.4.4c opt-in bounded ATS/PRI page-request/invalidation service
+        # occupies only the assigned free reservation 0x28c4..0x28ff (15
+        # 32-bit registers; end sentinel 0x2900).
+        win = set(self.window("ATSPRI_BASE", "ATSPRI_END"))
+        self.assertEqual(len(win), 0x3C)
+        self.assertEqual(self.regs["ATSPRI_BASE"], 0x28C4)
+        self.assertEqual(self.regs["ATSPRI_CAP"], 0x28C4)
+        self.assertEqual(self.regs["ATSPRI_CTL"], 0x28C8)
+        self.assertEqual(self.regs["ATSPRI_DOORBELL"], 0x28CC)
+        self.assertEqual(self.regs["ATSPRI_DESC"], 0x28D0)
+        self.assertEqual(self.regs["ATSPRI_VA_LO"], 0x28D4)
+        self.assertEqual(self.regs["ATSPRI_VA_HI"], 0x28D8)
+        self.assertEqual(self.regs["ATSPRI_RANGE_TIMEOUT"], 0x28DC)
+        self.assertEqual(self.regs["ATSPRI_STATUS"], 0x28E0)
+        self.assertEqual(self.regs["ATSPRI_QUEUE"], 0x28E4)
+        self.assertEqual(self.regs["ATSPRI_COMPLETED"], 0x28E8)
+        self.assertEqual(self.regs["ATSPRI_COUNTERS"], 0x28EC)
+        self.assertEqual(self.regs["ATSPRI_EVENTS"], 0x28F0)
+        self.assertEqual(self.regs["ATSPRI_LAST_COMPLETION"], 0x28F4)
+        self.assertEqual(self.regs["ATSPRI_LAST_FAULT"], 0x28F8)
+        self.assertEqual(self.regs["ATSPRI_IRQ"], 0x28FC)
+        self.assertEqual(self.regs["ATSPRI_END"], 0x2900)
+        self.assertEqual(self.regs["ATSPRI_CAP_VALUE"], 0x014004FF)
+        self.assertTrue(all(0x28C4 <= a < 0x2900 for a in win))
+        self.assertEqual(self.regs["MEMHINT_END"], self.regs["ATSPRI_BASE"])
+        blocks = {
+            "MEMHINT": set(self.window("MEMHINT_BASE", "MEMHINT_END")),
+            "L0I": set(self.window("L0I_SHARED_BASE", "L0I_SHARED_END")),
+            "DTLB": set(self.window("DTLB_BASE", "DTLB_END")),
+            "COH_IO": set(self.window("COH_IO_BASE", "COH_IO_END")),
+        }
+        for name, block in blocks.items():
+            self.assertFalse(win & block, f"ATSPRI overlaps {name}")
+        for name, addr in self.regs.items():
+            if name.startswith("ATSPRI_") or name.endswith("_VALUE") or \
+                    name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps ATSPRI window")
+        sim = read(SIM_MAIN)
+        self.assertIn(
+            "static constexpr uint32_t REG_ATSPRI_CAP_VALUE = 0x014004ff;",
+            sim)
 
     def test_l0t_shared_window_disjoint(self):
         # G6.6q.3 opt-in shared read-only L0 texture-cache window occupies the
