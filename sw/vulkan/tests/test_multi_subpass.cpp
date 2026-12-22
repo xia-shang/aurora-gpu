@@ -191,6 +191,16 @@ bool read_image(GfxContext& ctx, const Image& img, std::vector<uint8_t>* out) {
     return true;
 }
 
+bool write_image_bytes(GfxContext& ctx, const Image& img,
+                       const std::vector<uint8_t>& bytes) {
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0,
+                         &mapped));
+    std::memcpy(mapped, bytes.data(), bytes.size());
+    vkUnmapMemory(ctx.device, img.memory);
+    return true;
+}
+
 struct Vertex3 {
     float pos[3];
     float color[3];
@@ -757,9 +767,437 @@ bool expect_rp_fail(GfxContext& ctx, const VkRenderPassCreateInfo& rpi,
                     const char* label) {
     VkRenderPass rp = VK_NULL_HANDLE;
     VkResult r = vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp);
-    const bool ok = r != VK_SUCCESS && rp == VK_NULL_HANDLE;
+    const bool rejected = r != VK_SUCCESS && rp == VK_NULL_HANDLE;
+    EXPECT(rejected, label);
+    return rejected;
+}
+
+bool expect_rp_ok(GfxContext& ctx, const VkRenderPassCreateInfo& rpi,
+                  const char* label) {
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkResult r = vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp);
+    const bool ok = r == VK_SUCCESS && rp != VK_NULL_HANDLE;
     EXPECT(ok, label);
+    if (rp != VK_NULL_HANDLE) vkDestroyRenderPass(ctx.device, rp, nullptr);
     return ok;
+}
+
+// G6.9g.4 dependency/attachment-breadth scene: three subpasses over four
+// 1x RGBA8_UNORM colour attachments (no depth/resolve, so every colour dump
+// is bit-exact between RefBackend and RTL).
+//   subpass 0: colours {0,2} with masked MRT writer (right half only):
+//              att0 loadOp LOAD keeps seeded left pixels; att2 loadOp CLEAR
+//              shows the clear value in the left half and constant in right;
+//   subpass 1: colour {1}, input att0 (swap R/B), preserve [2];
+//   subpass 2: colour {3}, input att1 (swap R/B back), preserve [0,2].
+// Dependencies exercise an external source, chain edges 0->1, 1->2, a skip
+// edge 0->2, a valid self-dependency on subpass 1, and external destination.
+struct ChainPass {
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    Image att[4];
+    VkPipeline pipe0 = VK_NULL_HANDLE;
+    VkPipeline pipe1 = VK_NULL_HANDLE;
+    VkPipeline pipe2 = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_input = VK_NULL_HANDLE;
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    VkDescriptorSet dset0 = VK_NULL_HANDLE;
+    VkDescriptorSet dset1 = VK_NULL_HANDLE;
+    VkPipelineLayout layout0 = VK_NULL_HANDLE;
+    VkPipelineLayout layout1 = VK_NULL_HANDLE;
+    VertexBuffer vb;
+};
+
+void chain_seed_pixels(std::vector<uint8_t>* bytes) {
+    bytes->assign(kColorBytes, 0);
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const size_t off = (static_cast<size_t>(y) * kW + x) * 4;
+            (*bytes)[off + 0] = static_cast<uint8_t>(20 + 10 * x);
+            (*bytes)[off + 1] = static_cast<uint8_t>(60 + 20 * y);
+            (*bytes)[off + 2] = static_cast<uint8_t>(180 + x);
+            (*bytes)[off + 3] = 255;
+        }
+    }
+}
+
+bool create_chain_pass(GfxContext& ctx, ChainPass* m) {
+    for (int i = 0; i < 4; ++i)
+        if (!create_image(ctx, &m->att[i], VK_FORMAT_R8G8B8A8_UNORM, 1,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+            return false;
+
+    // Exercise vkCreateRenderPass2 + VkSubpassDependency2 validation for the
+    // multi-dependency chain (external source -> 0 -> 1 -> 2 -> external plus
+    // a direct 0->2 edge and an intra-subpass self dependency).
+    VkAttachmentDescription2 atts2[4]{};
+    for (int i = 0; i < 4; ++i) {
+        atts2[i].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+        atts2[i].format = VK_FORMAT_R8G8B8A8_UNORM;
+        atts2[i].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts2[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        atts2[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        atts2[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts2[i].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
+    atts2[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    atts2[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    atts2[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    atts2[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    atts2[2].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    atts2[2].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    atts2[3].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    atts2[3].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkAttachmentReference2 ref0{};
+    ref0.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+    ref0.attachment = 0;
+    ref0.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference2 ref1{};
+    ref1.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+    ref1.attachment = 1;
+    ref1.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference2 ref2{};
+    ref2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+    ref2.attachment = 2;
+    ref2.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference2 ref3{};
+    ref3.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+    ref3.attachment = 3;
+    ref3.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference2 in0{};
+    in0.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+    in0.attachment = 0;
+    in0.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkAttachmentReference2 in1{};
+    in1.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+    in1.attachment = 1;
+    in1.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkAttachmentReference2 sp0_colors[2] = {ref0, ref2};
+    uint32_t sp1_preserve[1] = {2};
+    uint32_t sp2_preserve[2] = {0, 2};
+
+    VkSubpassDescription2 subs2[3]{};
+    for (int s = 0; s < 3; ++s) {
+        subs2[s].sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+        subs2[s].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    }
+    subs2[0].colorAttachmentCount = 2;
+    subs2[0].pColorAttachments = sp0_colors;
+    subs2[1].colorAttachmentCount = 1;
+    subs2[1].pColorAttachments = &ref1;
+    subs2[1].inputAttachmentCount = 1;
+    subs2[1].pInputAttachments = &in0;
+    subs2[1].preserveAttachmentCount = 1;
+    subs2[1].pPreserveAttachments = sp1_preserve;
+    subs2[2].colorAttachmentCount = 1;
+    subs2[2].pColorAttachments = &ref3;
+    subs2[2].inputAttachmentCount = 1;
+    subs2[2].pInputAttachments = &in1;
+    subs2[2].preserveAttachmentCount = 2;
+    subs2[2].pPreserveAttachments = sp2_preserve;
+
+    VkSubpassDependency2 deps2[6]{};
+    for (auto& d : deps2)
+        d.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
+    // external -> subpass 0 (TOP_OF_PIPE / NONE flags).
+    deps2[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps2[0].dstSubpass = 0;
+    deps2[0].srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    deps2[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps2[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    // 0 -> 1 input dependency with BY_REGION.
+    deps2[1].srcSubpass = 0;
+    deps2[1].dstSubpass = 1;
+    deps2[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps2[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    deps2[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps2[1].dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+    deps2[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    // 1 -> 2 input dependency without BY_REGION.
+    deps2[2].srcSubpass = 1;
+    deps2[2].dstSubpass = 2;
+    deps2[2].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps2[2].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    deps2[2].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps2[2].dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+    // Direct 0 -> 2 skip edge with multi-stage/destination access.
+    deps2[3].srcSubpass = 0;
+    deps2[3].dstSubpass = 2;
+    deps2[3].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps2[3].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps2[3].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps2[3].dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps2[3].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    // Valid framebuffer-space self-dependency on subpass 1.
+    deps2[4].srcSubpass = 1;
+    deps2[4].dstSubpass = 1;
+    deps2[4].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps2[4].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    deps2[4].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps2[4].dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+    deps2[4].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    // subpass 2 -> external destination (BOTTOM_OF_PIPE / no accesses).
+    deps2[5].srcSubpass = 2;
+    deps2[5].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps2[5].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps2[5].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    deps2[5].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+    VkRenderPassCreateInfo2 rpi2{};
+    rpi2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+    rpi2.attachmentCount = 4;
+    rpi2.pAttachments = atts2;
+    rpi2.subpassCount = 3;
+    rpi2.pSubpasses = subs2;
+    rpi2.dependencyCount = 6;
+    rpi2.pDependencies = deps2;
+    VkResult rr = vkCreateRenderPass2(ctx.device, &rpi2, nullptr, &m->rp);
+    EXPECT(rr == VK_SUCCESS, "multi-dependency chain render pass created");
+    if (rr != VK_SUCCESS) return false;
+
+    VkImageView views[4] = {m->att[0].view, m->att[1].view, m->att[2].view,
+                            m->att[3].view};
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = m->rp;
+    fbi.attachmentCount = 4;
+    fbi.pAttachments = views;
+    fbi.width = kW;
+    fbi.height = kH;
+    fbi.layers = 1;
+    VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &m->fb));
+
+    m->layout0 = create_pipeline_layout(ctx, VK_NULL_HANDLE);
+    m->dsl_input =
+        create_input_layout(ctx, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
+    m->layout1 = create_pipeline_layout(ctx, m->dsl_input);
+    VK_CHECK(create_graphics_pipeline(ctx, m->rp, 0, "subpass_masked.frag.spv",
+                                      m->layout0, 2, false, &m->pipe0));
+    VK_CHECK(create_graphics_pipeline(ctx, m->rp, 1, "subpass_input.frag.spv",
+                                      m->layout1, 1, false, &m->pipe1));
+    VK_CHECK(create_graphics_pipeline(ctx, m->rp, 2, "subpass_input.frag.spv",
+                                      m->layout1, 1, false, &m->pipe2));
+
+    VkDescriptorPoolSize ps{};
+    ps.type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    ps.descriptorCount = 2;
+    VkDescriptorPoolCreateInfo dpci{};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 2;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &ps;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpci, nullptr,
+                                    &m->dpool));
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = m->dpool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &m->dsl_input;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &m->dset0));
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &m->dset1));
+    for (int i = 0; i < 2; ++i) {
+        VkDescriptorImageInfo ii{};
+        ii.imageView = m->att[i].view;
+        ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = i == 0 ? m->dset0 : m->dset1;
+        w.dstBinding = 1;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+    }
+    return create_vertex_buffer(ctx, &m->vb);
+}
+
+bool check_chain_outputs(const std::vector<uint8_t>& a0,
+                         const std::vector<uint8_t>& a1,
+                         const std::vector<uint8_t>& a2,
+                         const std::vector<uint8_t>& a3,
+                         const char* label) {
+    if (a0.size() != kColorBytes || a1.size() != kColorBytes ||
+        a2.size() != kColorBytes || a3.size() != kColorBytes) {
+        std::fprintf(stderr, "FAIL: %s image sizes wrong\n", label);
+        ++g_failures;
+        return false;
+    }
+    std::vector<uint8_t> seed;
+    chain_seed_pixels(&seed);
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const size_t off = (static_cast<size_t>(y) * kW + x) * 4;
+            const uint8_t r =
+                static_cast<uint8_t>(std::lround((x + 0.5) / 8.0 * 255.0));
+            const uint8_t g =
+                static_cast<uint8_t>(std::lround((y + 0.5) / 4.0 * 255.0));
+            uint8_t want0[4], want1[4], want2[4], want3[4];
+            if (x < 4) {
+                for (int c = 0; c < 4; ++c) want0[c] = seed[off + c];
+                want1[0] = seed[off + 2];
+                want1[1] = seed[off + 1];
+                want1[2] = seed[off + 0];
+                want1[3] = 255;
+                want2[0] = 32;
+                want2[1] = 64;
+                want2[2] = 96;
+                want2[3] = 255;
+                for (int c = 0; c < 4; ++c) want3[c] = seed[off + c];
+            } else {
+                want0[0] = r;
+                want0[1] = g;
+                want0[2] = 64;
+                want0[3] = 255;
+                want1[0] = 64;
+                want1[1] = g;
+                want1[2] = r;
+                want1[3] = 255;
+                want2[0] = 191;
+                want2[1] = 128;
+                want2[2] = 64;
+                want2[3] = 255;
+                want3[0] = r;
+                want3[1] = g;
+                want3[2] = 64;
+                want3[3] = 255;
+            }
+            const std::vector<uint8_t>* got[4] = {&a0, &a1, &a2, &a3};
+            const uint8_t* want[4] = {want0, want1, want2, want3};
+            for (int t = 0; t < 4; ++t) {
+                for (int c = 0; c < 4; ++c) {
+                    if ((*got[t])[off + c] != want[t][c]) {
+                        std::fprintf(stderr,
+                                     "FAIL: %s att%u pixel (%u,%u) channel %d "
+                                     "got %u want %u\n",
+                                     label, t, x, y, c,
+                                     (*got[t])[off + c], want[t][c]);
+                        ++g_failures;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool record_chain_secondary(GfxContext& ctx, ChainPass& m,
+                            VkCommandBuffer sec, uint32_t subpass,
+                            VkFramebuffer fb, VkPipeline pipe,
+                            VkDescriptorSet dset, VkDeviceSize off) {
+    VkCommandBufferInheritanceInfo ih{};
+    ih.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+    ih.renderPass = m.rp;
+    ih.subpass = subpass;
+    ih.framebuffer = fb;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+    bi.pInheritanceInfo = &ih;
+    VK_CHECK(vkBeginCommandBuffer(sec, &bi));
+    vkCmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    if (dset) {
+        vkCmdBindDescriptorSets(sec, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                m.layout1, 0, 1, &dset, 0, nullptr);
+    }
+    vkCmdBindVertexBuffers(sec, 0, 1, &m.vb.buffer, &off);
+    vkCmdDraw(sec, kQuadVerts, 1, 0, 0);
+    VK_CHECK(vkEndCommandBuffer(sec));
+    return true;
+}
+
+bool test_dependency_attachment_breadth(GfxContext& ctx) {
+    ChainPass m;
+    if (!create_chain_pass(ctx, &m)) return false;
+    std::vector<uint8_t> seed;
+    chain_seed_pixels(&seed);
+    VkDeviceSize off = 0;
+
+    // ---- inline three-subpass chain ----
+    if (!write_image_bytes(ctx, m.att[0], seed)) return false;
+    if (!begin_primary(ctx)) return false;
+    begin_pass(ctx, m.rp, m.fb, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe0);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &m.vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdNextSubpass(ctx.cb, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe1);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            m.layout1, 0, 1, &m.dset0, 0, nullptr);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &m.vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdNextSubpass(ctx.cb, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipe2);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            m.layout1, 0, 1, &m.dset1, 0, nullptr);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &m.vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    std::vector<uint8_t> in0, in1, in2, in3;
+    if (!read_image(ctx, m.att[0], &in0) ||
+        !read_image(ctx, m.att[1], &in1) ||
+        !read_image(ctx, m.att[2], &in2) ||
+        !read_image(ctx, m.att[3], &in3))
+        return false;
+    if (!check_chain_outputs(in0, in1, in2, in3, "inline chain"))
+        return false;
+    write_dump("msp_chain_att0_inline.bin", in0);
+    write_dump("msp_chain_att1_inline.bin", in1);
+    write_dump("msp_chain_att2_inline.bin", in2);
+    write_dump("msp_chain_att3_inline.bin", in3);
+
+    // ---- per-subpass secondary chain (null fb for 0/2, matching fb for 1) ----
+    VkCommandBuffer sec0 =
+        ctx.allocate(VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+    VkCommandBuffer sec1 =
+        ctx.allocate(VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+    VkCommandBuffer sec2 =
+        ctx.allocate(VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+    if (!sec0 || !sec1 || !sec2) return false;
+    if (!record_chain_secondary(ctx, m, sec0, 0, VK_NULL_HANDLE, m.pipe0,
+                                VK_NULL_HANDLE, off) ||
+        !record_chain_secondary(ctx, m, sec1, 1, m.fb, m.pipe1, m.dset0,
+                                off) ||
+        !record_chain_secondary(ctx, m, sec2, 2, VK_NULL_HANDLE, m.pipe2,
+                                m.dset1, off))
+        return false;
+    if (!write_image_bytes(ctx, m.att[0], seed)) return false;
+    if (!begin_primary(ctx)) return false;
+    begin_pass(ctx, m.rp, m.fb,
+               VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec0);
+    vkCmdNextSubpass(ctx.cb,
+                     VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec1);
+    vkCmdNextSubpass(ctx.cb,
+                     VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec2);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    std::vector<uint8_t> s0, s1, s2, s3;
+    if (!read_image(ctx, m.att[0], &s0) ||
+        !read_image(ctx, m.att[1], &s1) ||
+        !read_image(ctx, m.att[2], &s2) ||
+        !read_image(ctx, m.att[3], &s3))
+        return false;
+    EXPECT(in0 == s0, "chain att0 inline == secondary");
+    EXPECT(in1 == s1, "chain att1 inline == secondary");
+    EXPECT(in2 == s2, "chain att2 inline == secondary");
+    EXPECT(in3 == s3, "chain att3 inline == secondary");
+    if (!check_chain_outputs(s0, s1, s2, s3, "secondary chain"))
+        return false;
+    write_dump("msp_chain_att0_secondary.bin", s0);
+    write_dump("msp_chain_att1_secondary.bin", s1);
+    write_dump("msp_chain_att2_secondary.bin", s2);
+    write_dump("msp_chain_att3_secondary.bin", s3);
+    std::printf("multi_subpass_chain: 3 subpasses/4 colour attachments, "
+                "external+internal dependency chain and preserve/load/store "
+                "combinations inline == secondary, byte-exact\n");
+    return true;
 }
 
 bool test_validation(GfxContext& ctx) {
@@ -953,6 +1391,254 @@ bool test_validation(GfxContext& ctx) {
         rpi.dependencyCount = 0;
         rpi.pDependencies = nullptr;
     }
+    // G6.9g.4 dependency breadth: external source/destination semantics,
+    // stage/access subset, self-dependencies and multi-dependency forms.
+    {
+        VkSubpassDependency d{};
+        rpi.attachmentCount = 4;
+        rpi.pAttachments = atts;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = good_subs;
+        rpi.dependencyCount = 1;
+        rpi.pDependencies = &d;
+        // Both sides VK_SUBPASS_EXTERNAL rejected loudly.
+        d.srcSubpass = VK_SUBPASS_EXTERNAL;
+        d.dstSubpass = VK_SUBPASS_EXTERNAL;
+        d.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        d.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        expect_rp_fail(ctx, rpi, "external-to-external dependency rejected");
+        // External source into a non-zero subpass is valid.
+        d.srcSubpass = VK_SUBPASS_EXTERNAL;
+        d.dstSubpass = 1;
+        d.srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        d.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        d.srcAccessMask = 0;
+        d.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+        d.dependencyFlags = 0;
+        expect_rp_ok(ctx, rpi, "external source dependency to subpass 1");
+        // External destination from an earlier subpass (with BY_REGION) is
+        // valid.
+        d.srcSubpass = 0;
+        d.dstSubpass = VK_SUBPASS_EXTERNAL;
+        d.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        d.dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        d.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        d.dstAccessMask = 0;
+        d.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+        expect_rp_ok(ctx, rpi, "external destination dependency from subpass 0");
+        // Zero stage masks rejected.
+        d.srcSubpass = 0;
+        d.dstSubpass = 1;
+        d.srcStageMask = 0;
+        d.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        d.dependencyFlags = 0;
+        expect_rp_fail(ctx, rpi, "zero source stage mask dependency rejected");
+        d.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        d.dstStageMask = 0;
+        expect_rp_fail(ctx, rpi, "zero destination stage mask dependency rejected");
+        // Unsupported dependency flags.
+        d.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        d.dependencyFlags = VK_DEPENDENCY_VIEW_LOCAL_BIT;
+        expect_rp_fail(ctx, rpi, "VIEW_LOCAL dependency flag rejected");
+        d.dependencyFlags = VK_DEPENDENCY_DEVICE_GROUP_BIT;
+        expect_rp_fail(ctx, rpi, "DEVICE_GROUP dependency flag rejected");
+        d.dependencyFlags = 0;
+        // Unsupported graphics/compute/transfer stages.
+        const VkPipelineStageFlags bad_stages[] = {
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        };
+        for (size_t i = 0; i < sizeof(bad_stages) / sizeof(bad_stages[0]);
+             ++i) {
+            d.srcStageMask = bad_stages[i];
+            d.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            expect_rp_fail(ctx, rpi, "unsupported source dependency stage rejected");
+            d.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            d.dstStageMask = bad_stages[i];
+            expect_rp_fail(ctx, rpi, "unsupported destination dependency stage rejected");
+        }
+        // Unsupported access bits.
+        d.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        d.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        d.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        d.dstAccessMask = 0;
+        expect_rp_fail(ctx, rpi, "unsupported source dependency access rejected");
+        d.srcAccessMask = 0;
+        d.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        expect_rp_fail(ctx, rpi, "unsupported destination dependency access rejected");
+        // Self dependency: valid with framebuffer-space stages + BY_REGION.
+        d.srcSubpass = 1;
+        d.dstSubpass = 1;
+        d.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        d.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        d.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        d.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+        d.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+        expect_rp_ok(ctx, rpi, "framebuffer-space self-dependency with BY_REGION");
+        d.dependencyFlags = 0;
+        expect_rp_fail(ctx, rpi, "self-dependency without BY_REGION rejected");
+        d.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+        d.dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        expect_rp_fail(ctx, rpi, "self-dependency non-framebuffer destination rejected");
+        // Multi-edge chain on two subpasses: external->0, 0->1, 1->external.
+        VkSubpassDependency chain[3]{};
+        chain[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        chain[0].dstSubpass = 0;
+        chain[0].srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        chain[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        chain[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        chain[1].srcSubpass = 0;
+        chain[1].dstSubpass = 1;
+        chain[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        chain[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        chain[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        chain[1].dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+        chain[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+        chain[2].srcSubpass = 1;
+        chain[2].dstSubpass = VK_SUBPASS_EXTERNAL;
+        chain[2].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        chain[2].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        chain[2].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        rpi.dependencyCount = 3;
+        rpi.pDependencies = chain;
+        expect_rp_ok(ctx, rpi, "external/internal/external dependency chain");
+        rpi.dependencyCount = 0;
+        rpi.pDependencies = nullptr;
+    }
+    // G6.9g.4 attachment breadth: preserve of an unused depth attachment is
+    // valid, preserve overlapping the same subpass input is rejected, and
+    // invalid resolve load/store ops are rejected.
+    {
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        uint32_t pidx[1] = {3};
+        subs[1].preserveAttachmentCount = 1;
+        subs[1].pPreserveAttachments = pidx;
+        rpi.attachmentCount = 4;
+        rpi.pAttachments = atts;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_ok(ctx, rpi, "preserve unused depth attachment accepted");
+        uint32_t pin[1] = {0};
+        subs[1].pPreserveAttachments = pin;
+        expect_rp_fail(ctx, rpi, "preserve input attachment same subpass rejected");
+    }
+    {
+        VkAttachmentDescription res_atts[2] = {
+            color_attachment(VK_FORMAT_R8G8B8A8_UNORM,
+                             VK_SAMPLE_COUNT_4_BIT),
+            color_attachment(VK_FORMAT_R8G8B8A8_UNORM,
+                             VK_SAMPLE_COUNT_1_BIT),
+        };
+        VkAttachmentReference cref{
+            0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference rref{
+            1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &cref;
+        sub.pResolveAttachments = &rref;
+        VkRenderPassCreateInfo rrpi{};
+        rrpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rrpi.attachmentCount = 2;
+        rrpi.pAttachments = res_atts;
+        rrpi.subpassCount = 1;
+        rrpi.pSubpasses = &sub;
+        expect_rp_ok(ctx, rrpi, "resolve attachment baseline");
+        res_atts[1].loadOp = static_cast<VkAttachmentLoadOp>(99);
+        expect_rp_fail(ctx, rrpi, "invalid resolve loadOp rejected");
+        res_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        res_atts[1].storeOp = static_cast<VkAttachmentStoreOp>(99);
+        expect_rp_fail(ctx, rrpi, "invalid resolve storeOp rejected");
+        res_atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        res_atts[0].loadOp = static_cast<VkAttachmentLoadOp>(99);
+        expect_rp_fail(ctx, rrpi, "invalid colour loadOp rejected");
+        res_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        res_atts[0].storeOp = static_cast<VkAttachmentStoreOp>(99);
+        expect_rp_fail(ctx, rrpi, "invalid colour storeOp rejected");
+    }
+    // G6.9g.4 vkCreateRenderPass2 dependency/attachment validation.
+    {
+        VkAttachmentDescription2 a2{};
+        a2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+        a2.format = VK_FORMAT_R8G8B8A8_UNORM;
+        a2.samples = VK_SAMPLE_COUNT_1_BIT;
+        a2.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        a2.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a2.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        a2.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a2.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        a2.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference2 c2{};
+        c2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+        c2.attachment = 0;
+        c2.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkSubpassDescription2 sp2{};
+        sp2.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+        sp2.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sp2.colorAttachmentCount = 1;
+        sp2.pColorAttachments = &c2;
+        VkSubpassDependency2 dep2{};
+        dep2.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
+        dep2.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep2.dstSubpass = 0;
+        dep2.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep2.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep2.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkRenderPassCreateInfo2 rpi2{};
+        rpi2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+        rpi2.attachmentCount = 1;
+        rpi2.pAttachments = &a2;
+        rpi2.subpassCount = 1;
+        rpi2.pSubpasses = &sp2;
+        rpi2.dependencyCount = 1;
+        rpi2.pDependencies = &dep2;
+        auto rp2_fail = [&](const char* label) {
+            VkRenderPass rp = VK_NULL_HANDLE;
+            VkResult r = vkCreateRenderPass2(ctx.device, &rpi2, nullptr, &rp);
+            EXPECT(r != VK_SUCCESS && rp == VK_NULL_HANDLE, label);
+        };
+        auto rp2_ok = [&](const char* label) {
+            VkRenderPass rp = VK_NULL_HANDLE;
+            VkResult r = vkCreateRenderPass2(ctx.device, &rpi2, nullptr, &rp);
+            EXPECT(r == VK_SUCCESS && rp != VK_NULL_HANDLE, label);
+            if (rp != VK_NULL_HANDLE)
+                vkDestroyRenderPass(ctx.device, rp, nullptr);
+        };
+        rp2_ok("render pass2 baseline with dependency");
+        rpi2.pDependencies = nullptr;
+        rp2_fail("render pass2 null pDependencies rejected");
+        rpi2.pDependencies = &dep2;
+        VkBaseInStructure bogus{};
+        bogus.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        dep2.pNext = &bogus;
+        rp2_fail("render pass2 dependency pNext rejected");
+        dep2.pNext = nullptr;
+        dep2.dependencyFlags = VK_DEPENDENCY_VIEW_LOCAL_BIT;
+        rp2_fail("render pass2 dependency VIEW_LOCAL rejected");
+        dep2.dependencyFlags = 0;
+        dep2.srcStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        rp2_fail("render pass2 dependency compute stage rejected");
+        dep2.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep2.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        rp2_fail("render pass2 dependency transfer access rejected");
+        dep2.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep2.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep2.dstSubpass = VK_SUBPASS_EXTERNAL;
+        rp2_fail("render pass2 external-to-external dependency rejected");
+        dep2.dstSubpass = 0;
+        a2.pNext = &bogus;
+        rp2_fail("render pass2 attachment pNext rejected");
+        a2.pNext = nullptr;
+        sp2.flags = static_cast<VkSubpassDescriptionFlags>(1);
+        rp2_fail("render pass2 subpass flags rejected");
+        sp2.flags = 0;
+        rpi2.pNext = &bogus;
+        rp2_fail("render pass2 render-pass pNext rejected");
+        rpi2.pNext = nullptr;
+    }
     // Resolve attachments on a non-last subpass rejected.
     {
         VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
@@ -1042,6 +1728,92 @@ bool test_validation(GfxContext& ctx) {
         vkResetCommandBuffer(cb2, 0);
     }
 
+    // G6.9g.4 attachment aliasing is rejected loudly at framebuffer creation,
+    // both for the same view reused in two slots and for distinct views of
+    // the same image, with no framebuffer handle returned.
+    {
+        VkImageView alias_views[4] = {
+            m.att[0].view, m.att[0].view, m.att[2].view, m.depth.view};
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = m.rp;
+        fbi.attachmentCount = 4;
+        fbi.pAttachments = alias_views;
+        fbi.width = kW;
+        fbi.height = kH;
+        fbi.layers = 1;
+        VkFramebuffer bad_fb = VK_NULL_HANDLE;
+        VkResult r = vkCreateFramebuffer(ctx.device, &fbi, nullptr, &bad_fb);
+        EXPECT(r != VK_SUCCESS && bad_fb == VK_NULL_HANDLE,
+               "aliased colour attachment view rejected");
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = m.att[0].image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView alias_view = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateImageView(ctx.device, &vi, nullptr, &alias_view));
+        VkImageView alias_views2[4] = {
+            m.att[0].view, alias_view, m.att[2].view, m.depth.view};
+        fbi.pAttachments = alias_views2;
+        r = vkCreateFramebuffer(ctx.device, &fbi, nullptr, &bad_fb);
+        EXPECT(r != VK_SUCCESS && bad_fb == VK_NULL_HANDLE,
+               "aliased colour image through distinct views rejected");
+        vkDestroyImageView(ctx.device, alias_view, nullptr);
+    }
+    // Positive bounded load/store combination: CLEAR load and DONT_CARE store
+    // (contents are undefined after the pass and intentionally not asserted)
+    // plus depth DONT_CARE load/store submits cleanly without spurious faults.
+    {
+        VkAttachmentDescription a{};
+        a.format = VK_FORMAT_R8G8B8A8_UNORM;
+        a.samples = VK_SAMPLE_COUNT_1_BIT;
+        a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        a.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        a.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference cref{
+            0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &cref;
+        VkSubpassDependency dep{};
+        dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep.dstSubpass = 0;
+        dep.srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkRenderPassCreateInfo rrpi{};
+        rrpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rrpi.attachmentCount = 1;
+        rrpi.pAttachments = &a;
+        rrpi.subpassCount = 1;
+        rrpi.pSubpasses = &sub;
+        rrpi.dependencyCount = 1;
+        rrpi.pDependencies = &dep;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateRenderPass(ctx.device, &rrpi, nullptr, &rp));
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = rp;
+        fbi.attachmentCount = 1;
+        fbi.pAttachments = &m.att[0].view;
+        fbi.width = kW;
+        fbi.height = kH;
+        fbi.layers = 1;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb));
+        if (!begin_primary(ctx)) return false;
+        begin_pass(ctx, rp, fb, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(ctx.cb);
+        if (!submit_primary(ctx)) return false;
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+    }
     // Descriptor update with the wrong layout is rejected; submitting a draw
     // that consumes it fails loudly instead of silently sampling stale data.
     {
@@ -1107,6 +1879,7 @@ int main() {
     GfxContext ctx;
     if (!ctx.init()) return 1;
     if (!test_positive_and_dumps(ctx)) return 1;
+    if (!test_dependency_attachment_breadth(ctx)) return 1;
     if (!test_validation(ctx)) return 1;
     if (g_failures != 0) {
         std::fprintf(stderr, "test_multi_subpass: %d failure(s)\n",

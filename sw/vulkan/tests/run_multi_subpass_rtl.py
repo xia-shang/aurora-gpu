@@ -2,13 +2,18 @@
 """G6.9g.2 multi-subpass render-pass host/RTL differential.
 
 Runs ``test_multi_subpass`` once on the RefBackend and once on the RTL
-SimBackend.  The test builds a two-subpass render pass with colour attachments
-0/1/2, shared depth, a subpass-0 MRT draw, a subpass-1 input-attachment draw
-sampling attachment 0 (swapping red/blue into attachment 1) and attachment 2
-preserved across subpass 1, plus bounded subpass dependencies and per-subpass
+SimBackend.  The test builds (a) the G6.9g.2 two-subpass render pass with
+colour attachments 0/1/2, shared depth, a subpass-0 MRT draw, a subpass-1
+input-attachment draw sampling attachment 0 (swapping red/blue into attachment
+1) and attachment 2 preserved across subpass 1 and (b) the G6.9g.4
+three-subpass dependency/attachment-breadth pass over four 1x RGBA8 colour
+attachments exercising external/internal dependency edges, LOAD/CLEAR/
+DONT_CARE load and STORE combinations, multiple preserve lists and chained
+input attachments.  Both use bounded subpass dependencies and per-subpass
 secondary command buffers.  Inline/secondary dumps must match byte-for-byte on
 each backend and every RefBackend dump must match the RTL dump byte-for-byte
-(depth allows at most one 24-bit step for the fixed-point RTL vs host path).
+(the original depth dump allows at most one 24-bit step for the fixed-point
+RTL vs host path; all colour dumps are bit-exact).
 
 Usage: run_multi_subpass_rtl.py <test_multi_subpass> <icd.json> <outdir>
 Exit: 0 pass, 1 failure, 77 skip (no simulator).
@@ -23,12 +28,16 @@ import subprocess
 import sys
 
 TIMEOUT = 3600
-EXPECTED_FILES = 8
+EXPECTED_FILES = 16
 PAIRS = (
     ("msp_att0_inline.bin", "msp_att0_secondary.bin"),
     ("msp_att1_inline.bin", "msp_att1_secondary.bin"),
     ("msp_att2_inline.bin", "msp_att2_secondary.bin"),
     ("msp_depth_inline.bin", "msp_depth_secondary.bin"),
+    ("msp_chain_att0_inline.bin", "msp_chain_att0_secondary.bin"),
+    ("msp_chain_att1_inline.bin", "msp_chain_att1_secondary.bin"),
+    ("msp_chain_att2_inline.bin", "msp_chain_att2_secondary.bin"),
+    ("msp_chain_att3_inline.bin", "msp_chain_att3_secondary.bin"),
 )
 
 

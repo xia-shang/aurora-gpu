@@ -280,6 +280,9 @@ struct VkRenderPass_T {
     // paths alias subpass 0).  All attachment properties below describe the
     // canonical colour/depth/resolve attachment list shared by the subpasses.
     std::vector<VkRenderSubpassDesc> subpasses;
+    // G6.9g.4: validated bounded subpass dependency chain in declaration
+    // order, including VK_SUBPASS_EXTERNAL source/destination edges.
+    std::vector<VkSubpassDependency> dependencies;
     // G6.9: one entry per colour attachment (1..4). The scalar fields below
     // remain the target-0 aliases used by older paths.
     std::vector<VkFormat> color_formats;
@@ -1419,6 +1422,131 @@ bool is_supported_depth_layout(VkImageLayout layout) {
 bool is_supported_image_layout(VkImageLayout layout) {
     return is_supported_color_layout(layout) ||
            is_supported_depth_layout(layout);
+}
+
+// G6.9g.4 bounded subpass-dependency validation.  The synchronous host/RTL
+// render-pass path supports graphics stages that can take part in the bounded
+// attachment flow (plus the standard pipe-boundary stages) and attachment
+// access bits; broad compute/transfer/geometry/tessellation/host stages and
+// unknown flags are rejected loudly at vkCreateRenderPass(2).
+bool is_supported_subpass_stage_mask(VkPipelineStageFlags mask) {
+    const VkPipelineStageFlags supported =
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT |
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT |
+        VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+    return (mask & ~supported) == 0;
+}
+
+bool is_supported_subpass_access_mask(VkAccessFlags mask) {
+    const VkAccessFlags supported =
+        VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_MEMORY_READ_BIT |
+        VK_ACCESS_MEMORY_WRITE_BIT;
+    return (mask & ~supported) == 0;
+}
+
+// Framebuffer-space stages for the bounded Vulkan 1.0 self-dependency rule.
+VkPipelineStageFlags framebuffer_space_stages() {
+    return VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+}
+
+bool validate_subpass_dependency(const VkSubpassDependency& d,
+                                 uint32_t subpass_count, uint32_t index,
+                                 const char* api, std::string* error) {
+    const bool src_external = d.srcSubpass == VK_SUBPASS_EXTERNAL;
+    const bool dst_external = d.dstSubpass == VK_SUBPASS_EXTERNAL;
+    const bool src_ok = src_external || d.srcSubpass < subpass_count;
+    const bool dst_ok = dst_external || d.dstSubpass < subpass_count;
+    if (!src_ok || !dst_ok) {
+        *error = std::string(api) +
+                 ": subpass dependency " + std::to_string(index) +
+                 " refers to a missing subpass (src=" +
+                 std::to_string(d.srcSubpass) + " dst=" +
+                 std::to_string(d.dstSubpass) + ", count=" +
+                 std::to_string(subpass_count) + ")";
+        return false;
+    }
+    if (src_external && dst_external) {
+        *error = std::string(api) + ": subpass dependency " +
+                 std::to_string(index) +
+                 " uses VK_SUBPASS_EXTERNAL for both source and destination";
+        return false;
+    }
+    if (!src_external && !dst_external && d.srcSubpass > d.dstSubpass) {
+        *error = std::string(api) + ": subpass dependency " +
+                 std::to_string(index) + " goes backwards from subpass " +
+                 std::to_string(d.srcSubpass) + " to " +
+                 std::to_string(d.dstSubpass);
+        return false;
+    }
+    if (d.dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) {
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "0x%x",
+                      static_cast<unsigned>(d.dependencyFlags));
+        *error = std::string(api) + ": subpass dependency " +
+                 std::to_string(index) +
+                 " uses unsupported dependencyFlags " + buf;
+        return false;
+    }
+    if (d.srcStageMask == 0 || d.dstStageMask == 0) {
+        *error = std::string(api) + ": subpass dependency " +
+                 std::to_string(index) +
+                 " has a zero source/destination stage mask";
+        return false;
+    }
+    if (!is_supported_subpass_stage_mask(d.srcStageMask) ||
+        !is_supported_subpass_stage_mask(d.dstStageMask)) {
+        char buf[128];
+        std::snprintf(buf, sizeof buf, "0x%x -> 0x%x",
+                      static_cast<unsigned>(d.srcStageMask),
+                      static_cast<unsigned>(d.dstStageMask));
+        *error = std::string(api) + ": subpass dependency " +
+                 std::to_string(index) +
+                 " uses unsupported stage masks " + buf;
+        return false;
+    }
+    if (!is_supported_subpass_access_mask(d.srcAccessMask) ||
+        !is_supported_subpass_access_mask(d.dstAccessMask)) {
+        char buf[128];
+        std::snprintf(buf, sizeof buf, "0x%x -> 0x%x",
+                      static_cast<unsigned>(d.srcAccessMask),
+                      static_cast<unsigned>(d.dstAccessMask));
+        *error = std::string(api) + ": subpass dependency " +
+                 std::to_string(index) +
+                 " uses unsupported access masks " + buf;
+        return false;
+    }
+    if (!src_external && !dst_external && d.srcSubpass == d.dstSubpass) {
+        const VkPipelineStageFlags fb = framebuffer_space_stages();
+        if ((d.srcStageMask & fb) && (d.dstStageMask & ~fb)) {
+            *error = std::string(api) + ": self-dependency " +
+                     std::to_string(index) +
+                     " with a framebuffer-space source stage requires only "
+                     "framebuffer-space destination stages";
+            return false;
+        }
+        if ((d.srcStageMask & fb) && (d.dstStageMask & fb) &&
+            !(d.dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT)) {
+            *error = std::string(api) + ": framebuffer-space self-dependency " +
+                     std::to_string(index) +
+                     " requires VK_DEPENDENCY_BY_REGION_BIT";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
@@ -8696,6 +8824,19 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                              "framebuffer";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
+                // G6.9g.4: VK_SUBPASS_EXTERNAL source dependencies order the
+                // render pass after prior submission work.  The synchronous
+                // backends execute commands in order; issue the same host
+                // fence used for subpass transitions so the dependency has
+                // observable barrier semantics.
+                for (const VkSubpassDependency& dep :
+                     c.render_pass->dependencies) {
+                    if (dep.srcSubpass == VK_SUBPASS_EXTERNAL) {
+                        std::atomic_thread_fence(
+                            std::memory_order_seq_cst);
+                        break;
+                    }
+                }
                 const std::vector<VkImageView_T*>& fb_colors =
                     c.framebuffer->color_views.empty()
                         ? std::vector<VkImageView_T*>{
@@ -8969,6 +9110,18 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     VkImage_T* dimg = c.framebuffer->depth_view->image;
                     if (is_obj(&dimg->h, ObjType::Image))
                         dimg->layout = c.render_pass->depth_final_layout;
+                }
+                // G6.9g.4: VK_SUBPASS_EXTERNAL destination dependencies order
+                // later submission work after the pass (including resolves).
+                if (c.render_pass) {
+                    for (const VkSubpassDependency& dep :
+                         c.render_pass->dependencies) {
+                        if (dep.dstSubpass == VK_SUBPASS_EXTERNAL) {
+                            std::atomic_thread_fence(
+                                std::memory_order_seq_cst);
+                            break;
+                        }
+                    }
                 }
                 exec_render_pass = nullptr;
                 exec_framebuffer = nullptr;
@@ -12440,6 +12593,11 @@ static VkResult create_render_pass_impl(
         ICD_ERROR("vkCreateRenderPass: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (pCreateInfo->pNext) {
+        ICD_ERROR("vkCreateRenderPass: render-pass pNext chains are not "
+                  "supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     if (pCreateInfo->attachmentCount < 1 ||
         pCreateInfo->attachmentCount > 10) {
         ICD_ERROR("vkCreateRenderPass: 1..4 colour attachments, an optional "
@@ -12776,6 +12934,21 @@ static VkResult create_render_pass_impl(
                           static_cast<int>(r.samples));
                 return VK_ERROR_FORMAT_NOT_SUPPORTED;
             }
+            if (r.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+                r.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+                r.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+                ICD_ERROR("vkCreateRenderPass: unsupported loadOp %d on "
+                          "resolve attachment %u",
+                          static_cast<int>(r.loadOp), j);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (r.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+                r.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+                ICD_ERROR("vkCreateRenderPass: unsupported storeOp %d on "
+                          "resolve attachment %u",
+                          static_cast<int>(r.storeOp), j);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if (!is_supported_color_layout(r.initialLayout) ||
                 !is_supported_color_layout(r.finalLayout)) {
                 ICD_ERROR("vkCreateRenderPass: resolve attachment %u layouts "
@@ -12948,32 +13121,16 @@ static VkResult create_render_pass_impl(
                   "no subpass has a pDepthStencilAttachment", depth_index);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    // Bounded subpass dependency subset: valid subpass indices, internal
-    // edges ordered src <= dst, and no device-group/view-local flags.
+    // G6.9g.4 bounded subpass dependency chain: ordered edges (internal
+    // src <= dst, self-dependencies with the BY_REGION/framebuffer rule),
+    // VK_SUBPASS_EXTERNAL source/destination validation, bounded stage/access
+    // masks and only NONE/BY_REGION dependency flags.
     for (uint32_t i = 0; i < pCreateInfo->dependencyCount; ++i) {
         const VkSubpassDependency& d = pCreateInfo->pDependencies[i];
-        const bool src_ok = d.srcSubpass == VK_SUBPASS_EXTERNAL ||
-                            d.srcSubpass < subpass_count;
-        const bool dst_ok = d.dstSubpass == VK_SUBPASS_EXTERNAL ||
-                            d.dstSubpass < subpass_count;
-        if (!src_ok || !dst_ok) {
-            ICD_ERROR("vkCreateRenderPass: subpass dependency %u refers to a "
-                      "missing subpass (src=%u dst=%u, count=%u)", i,
-                      d.srcSubpass, d.dstSubpass, subpass_count);
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (d.dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) {
-            ICD_ERROR("vkCreateRenderPass: subpass dependency %u uses "
-                      "unsupported dependencyFlags 0x%x", i,
-                      static_cast<unsigned>(d.dependencyFlags));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (d.srcSubpass != VK_SUBPASS_EXTERNAL &&
-            d.dstSubpass != VK_SUBPASS_EXTERNAL &&
-            d.srcSubpass > d.dstSubpass) {
-            ICD_ERROR("vkCreateRenderPass: subpass dependency %u goes "
-                      "backwards from subpass %u to %u", i, d.srcSubpass,
-                      d.dstSubpass);
+        std::string derr;
+        if (!validate_subpass_dependency(d, subpass_count, i,
+                                         "vkCreateRenderPass", &derr)) {
+            ICD_ERROR("%s", derr.c_str());
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
@@ -12981,6 +13138,10 @@ static VkResult create_render_pass_impl(
     rp->h.type = ObjType::RenderPass;
     rp->device = reinterpret_cast<VkDevice_T*>(device);
     rp->subpasses = std::move(subpasses);
+    if (pCreateInfo->dependencyCount)
+        rp->dependencies.assign(
+            pCreateInfo->pDependencies,
+            pCreateInfo->pDependencies + pCreateInfo->dependencyCount);
     for (uint32_t i = 0; i < color_count; ++i) {
         const VkAttachmentDescription& ca = pCreateInfo->pAttachments[i];
         rp->color_formats.push_back(ca.format);
@@ -13052,6 +13213,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
         ICD_ERROR("vkCreateRenderPass2: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (pCreateInfo->pNext) {
+        ICD_ERROR("vkCreateRenderPass2: render-pass pNext chains are not "
+                  "supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     if (pCreateInfo->attachmentCount < 1 ||
         pCreateInfo->attachmentCount > 10) {
         ICD_ERROR("vkCreateRenderPass2: 1..10 attachments are supported "
@@ -13076,6 +13242,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
     std::vector<VkAttachmentDescription> atts(pCreateInfo->attachmentCount);
     for (uint32_t i = 0; i < pCreateInfo->attachmentCount; ++i) {
         const VkAttachmentDescription2& a = pCreateInfo->pAttachments[i];
+        if (a.sType != VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2) {
+            ICD_ERROR("vkCreateRenderPass2: attachment %u has a bad sType",
+                      i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (a.pNext) {
+            ICD_ERROR("vkCreateRenderPass2: attachment %u pNext chains are "
+                      "not supported", i);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         atts[i].flags = a.flags;
         atts[i].format = a.format;
         atts[i].samples = a.samples;
@@ -13099,9 +13275,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
     const VkSubpassDescriptionDepthStencilResolve* ds_resolve = nullptr;
     for (uint32_t s = 0; s < subpass_count; ++s) {
         const VkSubpassDescription2& sp2 = pCreateInfo->pSubpasses[s];
+        if (sp2.sType != VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2) {
+            ICD_ERROR("vkCreateRenderPass2: subpass %u has a bad sType", s);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         if (sp2.viewMask != 0) {
             ICD_ERROR("vkCreateRenderPass2: multiview subpass %u viewMask "
                       "0x%x is not supported", s, sp2.viewMask);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (sp2.flags != 0) {
+            ICD_ERROR("vkCreateRenderPass2: subpass %u flags 0x%x are not "
+                      "supported", s, static_cast<unsigned>(sp2.flags));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         for (const VkBaseInStructure* b =
@@ -13112,6 +13297,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
                 if (s + 1 != subpass_count) {
                     ICD_ERROR("vkCreateRenderPass2: depth/stencil resolve is "
                               "only supported on the last subpass");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (ds_resolve) {
+                    ICD_ERROR("vkCreateRenderPass2: duplicate "
+                              "VkSubpassDescriptionDepthStencilResolve in "
+                              "subpass %u pNext", s);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
                 ds_resolve = reinterpret_cast<
@@ -13194,10 +13385,21 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     std::vector<VkSubpassDependency> deps;
+    if (pCreateInfo->dependencyCount && !pCreateInfo->pDependencies) {
+        ICD_ERROR("vkCreateRenderPass2: null pDependencies with "
+                  "dependencyCount %u", pCreateInfo->dependencyCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     if (pCreateInfo->dependencyCount && pCreateInfo->pDependencies) {
         deps.resize(pCreateInfo->dependencyCount);
         for (uint32_t i = 0; i < pCreateInfo->dependencyCount; ++i) {
-            const VkSubpassDependency2& d = pCreateInfo->pDependencies[i];
+            const VkSubpassDependency2& d =
+                pCreateInfo->pDependencies[i];
+            if (d.sType != VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2) {
+                ICD_ERROR("vkCreateRenderPass2: subpass dependency %u has a "
+                          "bad sType", i);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if (d.pNext) {
                 ICD_ERROR("vkCreateRenderPass2: subpass dependency pNext is "
                           "not supported");
@@ -13483,6 +13685,35 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
                   view->image->info.extent.width,
                   view->image->info.extent.height);
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    // G6.9g.4: the bounded render-pass/framebuffer path does not support
+    // aliased attachment storage.  Reject any two attachment slots backed by
+    // the same image (even through distinct views) loudly at creation time.
+    {
+        struct Slot {
+            VkImageView_T* view;
+            const char* role;
+            uint32_t index;
+        };
+        std::vector<Slot> slots;
+        for (uint32_t i = 0; i < color_views.size(); ++i)
+            slots.push_back({color_views[i], "colour", i});
+        if (depth_view) slots.push_back({depth_view, "depth/stencil", 0});
+        for (uint32_t i = 0; i < resolve_views.size(); ++i)
+            slots.push_back({resolve_views[i], "resolve", i});
+        if (ds_resolve_view)
+            slots.push_back({ds_resolve_view, "depth/stencil resolve", 0});
+        for (size_t a = 0; a < slots.size(); ++a) {
+            for (size_t b = a + 1; b < slots.size(); ++b) {
+                if (slots[a].view->image == slots[b].view->image) {
+                    ICD_ERROR("vkCreateFramebuffer: attachment storage alias "
+                              "is not supported (%s %u and %s %u share an "
+                              "image)", slots[a].role, slots[a].index,
+                              slots[b].role, slots[b].index);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+        }
     }
     VkFramebuffer_T* fb = new_obj<VkFramebuffer_T>();
     fb->h.type = ObjType::Framebuffer;
