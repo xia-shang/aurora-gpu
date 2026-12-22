@@ -4,12 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * This header defines the userspace <-> kernel ioctl contract for the bounded
- * G7.5a driver slice: contexts, one ring/queue per context, legacy 16-byte
- * AuroraCmd submissions, timeline fences, the ProtectedDoorbell queue doorbell
- * and the single-vector message-signalled interrupt.  It deliberately maps
- * onto the existing host MMIO/CP_CTX and A2H_* hardware contracts documented in
- * docs/cp-abi.md and docs/11-gpu-mcu.md; no new MMIO window or RTL register is
- * introduced.
+ * G7.5a/G7.5c driver slice: contexts, one ring/queue per context, legacy
+ * 16-byte AuroraCmd submissions, timeline fences, the ProtectedDoorbell queue
+ * doorbell and single-vector message-signalled interrupt, plus G7.5c buffer
+ * objects, CPU mmap bounds and per-context Sv39 virtual-memory bind/unbind.
+ * It deliberately maps onto the existing host MMIO/CP_CTX/CP-VM, L2 policy
+ * and A2H_* hardware contracts documented in docs/cp-abi.md and
+ * docs/11-gpu-mcu.md; no new MMIO window or RTL register is introduced.
  *
  * There is no kernel module in this tree.  sw/driver implements the same
  * request validation and state machine in a userspace submission shim with a
@@ -40,8 +41,10 @@
 extern "C" {
 #endif
 
-/* UAPI version.  Bumped on incompatible structure/command changes. */
-#define AURORA_IOCTL_ABI_VERSION 1u
+/* UAPI version.  Bumped on incompatible structure/command changes.
+ * Version 2 adds the additive G7.5c BO/CPU-mmap/VM request families while
+ * keeping every version-1 request structure and encoding unchanged. */
+#define AURORA_IOCTL_ABI_VERSION 2u
 
 /* Linux-style ioctl request encoding (self-contained; no kernel headers).
  * The encoding matches the standard _IOC layout so a future module can use
@@ -108,6 +111,17 @@ enum aurora_ioctl_status {
 #define AURORA_IOCTL_RING_ADDRESS_LIMIT (1ull << 40)
 #define AURORA_IOCTL_DEVICE_MEMORY_BYTES (256ull * 1024ull * 1024ull)
 
+/* G7.5c bounded memory-object and virtual-memory limits. */
+#define AURORA_IOCTL_MAX_BUFFER_OBJECTS 64u
+#define AURORA_IOCTL_MAX_BO_BYTES (16ull * 1024ull * 1024ull)
+#define AURORA_IOCTL_MAX_BO_CPU_MAPS 4u
+#define AURORA_IOCTL_VM_PAGE_SIZE 4096ull
+#define AURORA_IOCTL_VM_VA_LIMIT (1ull << 40)
+#define AURORA_IOCTL_MAX_VM_MAPPINGS 16u
+#define AURORA_IOCTL_MAX_VM_PT_PAGES 64u
+#define AURORA_IOCTL_VM_PT_ROOT_BYTES 4096u
+#define AURORA_IOCTL_VM_SATP_MODE_SV39 8u
+
 /* Version ioctl capability bits. */
 #define AURORA_IOCTL_CAP_CONTEXTS (1u << 0)
 #define AURORA_IOCTL_CAP_QUEUE_RING (1u << 1)
@@ -117,6 +131,31 @@ enum aurora_ioctl_status {
 #define AURORA_IOCTL_CAP_MSI_SINGLE (1u << 5)
 #define AURORA_IOCTL_CAP_MCU_MAILBOX_ABI (1u << 6)
 #define AURORA_IOCTL_CAP_PACKET_RING (1u << 7) /* not implemented by this slice */
+#define AURORA_IOCTL_CAP_BUFFER_OBJECTS (1u << 8)
+#define AURORA_IOCTL_CAP_CPU_MMAP (1u << 9)
+#define AURORA_IOCTL_CAP_VM_BIND (1u << 10)
+#define AURORA_IOCTL_CAP_VM_PT_ROOT (1u << 11)
+
+/* BO allocation/query flags (carried in aurora_ioctl_hdr.flags for ALLOC and
+ * returned in bo_query.flags).  These mirror the libaurora BO flags. */
+#define AURORA_IOCTL_BO_F_HOST_VISIBLE (1u << 0)
+#define AURORA_IOCTL_BO_F_UNCACHED (1u << 1)
+
+/* Cache-policy encoding shared with the existing G4.2f L2_POLICY_CTL ABI
+ * (0 default, 1 evict-first, 2 no-allocate/write-through; 3 reserved). */
+#define AURORA_IOCTL_CACHE_DEFAULT 0u
+#define AURORA_IOCTL_CACHE_EVICT_FIRST 1u
+#define AURORA_IOCTL_CACHE_NO_ALLOCATE 2u
+
+/* VM bind permission flags (aurora_ioctl_hdr.flags).  Zero means RWX. */
+#define AURORA_IOCTL_VM_F_READ (1u << 0)
+#define AURORA_IOCTL_VM_F_WRITE (1u << 1)
+#define AURORA_IOCTL_VM_F_EXEC (1u << 2)
+#define AURORA_IOCTL_VM_F_ALLPERM \
+    (AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE | AURORA_IOCTL_VM_F_EXEC)
+
+/* VM query state flags. */
+#define AURORA_IOCTL_VM_STATE_ENABLED (1u << 0)
 
 /* Queue/ring creation flags (carried in aurora_ioctl_hdr.flags). */
 #define AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL (1u << 0)
@@ -431,6 +470,104 @@ struct aurora_ioctl_msi_query {
 };
 
 /* ------------------------------------------------------------------------- */
+/* G7.5c buffer objects and CPU mmap (additive, ABI version 2)               */
+/* ------------------------------------------------------------------------- */
+
+struct aurora_ioctl_bo_alloc {
+    struct aurora_ioctl_hdr hdr; /* flags: AURORA_IOCTL_BO_F_* */
+    uint32_t context_id; /* in: 0 = device-global, nonzero = private owner */
+    uint32_t handle;     /* out: process-local nonzero BO handle */
+    uint64_t size;       /* in: requested bytes, 1..MAX_BO_BYTES */
+    uint64_t gpu_addr;   /* out: page-aligned device byte address */
+    uint64_t alloc_size; /* out: page-rounded reserved bytes */
+    uint32_t cache_policy; /* in/out: AURORA_IOCTL_CACHE_* (0..2) */
+    uint32_t reserved[3];
+};
+
+struct aurora_ioctl_bo_free {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t handle;
+    uint32_t reserved[3];
+};
+
+struct aurora_ioctl_bo_query {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t handle; /* in */
+    uint32_t flags;  /* out: AURORA_IOCTL_BO_F_* */
+    uint64_t size;   /* out: requested bytes */
+    uint64_t alloc_size; /* out: reserved page-rounded bytes */
+    uint64_t gpu_addr;   /* out: GPU/device address (export metadata) */
+    uint32_t context_id; /* out: owner context id, 0 = device-global */
+    uint32_t cache_policy; /* out: AURORA_IOCTL_CACHE_* */
+    uint32_t map_count;    /* out: live CPU mappings */
+    uint32_t vm_count;     /* out: live VM bindings referencing this BO */
+    uint32_t reserved[2];
+};
+
+struct aurora_ioctl_bo_mmap {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t handle; /* in */
+    uint32_t reserved0;
+    uint64_t offset; /* in: 4 KiB-aligned offset inside BO */
+    uint64_t size;   /* in: nonzero mapped length, offset+size <= BO size */
+    uint64_t mmap_offset; /* out: device-image byte offset for the CPU map */
+    uint32_t map_count;   /* out: live CPU mappings after success */
+    uint32_t reserved[3];
+};
+
+struct aurora_ioctl_bo_munmap {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t handle; /* in */
+    uint32_t reserved0;
+    uint64_t offset; /* in: exact offset of a live CPU mapping */
+    uint64_t size;   /* in: exact size of a live CPU mapping */
+    uint32_t map_count; /* out: live CPU mappings after success */
+    uint32_t reserved[3];
+};
+
+/* ------------------------------------------------------------------------- */
+/* G7.5c virtual memory bind/unbind/query (additive, ABI version 2)          */
+/* ------------------------------------------------------------------------- */
+
+struct aurora_ioctl_vm_bind {
+    struct aurora_ioctl_hdr hdr; /* flags: AURORA_IOCTL_VM_F_*; 0 = RWX */
+    uint32_t context_id;
+    uint32_t bo_handle;
+    uint64_t va;        /* GPU VA, 4 KiB aligned */
+    uint64_t bo_offset; /* BO offset, 4 KiB aligned */
+    uint64_t size;      /* mapping bytes, nonzero 4 KiB multiple */
+    uint32_t cache_policy; /* in: AURORA_IOCTL_CACHE_* (0..2) */
+    uint32_t vmid;      /* in: 0 = default context ASID; out: effective */
+    uint64_t pt_root;   /* in: 0 = auto-allocate; out: Sv39 root PA */
+    uint32_t pt_size;   /* in: 0 auto / 4096 explicit; out: 4096 */
+    uint32_t mapping_count; /* out: live mappings in the context */
+    uint32_t reserved[2];
+};
+
+struct aurora_ioctl_vm_unbind {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t context_id;
+    uint32_t reserved0;
+    uint64_t va;   /* exact VA of a live mapping */
+    uint64_t size; /* exact size of a live mapping */
+    uint32_t mapping_count; /* out: live mappings after success */
+    uint32_t reserved[3];
+};
+
+struct aurora_ioctl_vm_query {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t context_id; /* in */
+    uint32_t state_flags; /* out: AURORA_IOCTL_VM_STATE_* */
+    uint64_t pt_root;     /* out: Sv39 root PA (0 if unmapped) */
+    uint32_t pt_size;     /* out: root bytes (0 or 4096) */
+    uint32_t vmid;        /* out: effective 8-bit VMID tag */
+    uint32_t asid;        /* out: context 8-bit ASID (SATP.ASID) */
+    uint32_t cache_policy; /* out: context VM cache policy */
+    uint32_t mapping_count; /* out: live mappings */
+    uint32_t reserved[3];
+};
+
+/* ------------------------------------------------------------------------- */
 /* Ioctl request numbers                                                     */
 /* ------------------------------------------------------------------------- */
 
@@ -470,6 +607,22 @@ struct aurora_ioctl_msi_query {
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x51u, struct aurora_ioctl_msi_ack)
 #define AURORA_IOCTL_MSI_QUERY \
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x52u, struct aurora_ioctl_msi_query)
+#define AURORA_IOCTL_BO_ALLOC \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x60u, struct aurora_ioctl_bo_alloc)
+#define AURORA_IOCTL_BO_FREE \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x61u, struct aurora_ioctl_bo_free)
+#define AURORA_IOCTL_BO_QUERY \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x62u, struct aurora_ioctl_bo_query)
+#define AURORA_IOCTL_BO_MMAP \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x63u, struct aurora_ioctl_bo_mmap)
+#define AURORA_IOCTL_BO_MUNMAP \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x64u, struct aurora_ioctl_bo_munmap)
+#define AURORA_IOCTL_VM_BIND \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x70u, struct aurora_ioctl_vm_bind)
+#define AURORA_IOCTL_VM_UNBIND \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x71u, struct aurora_ioctl_vm_unbind)
+#define AURORA_IOCTL_VM_QUERY \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x72u, struct aurora_ioctl_vm_query)
 
 #ifdef __cplusplus
 }

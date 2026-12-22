@@ -1,5 +1,5 @@
 /*
- * Host unit tests for the bounded G7.5a kernel/driver ioctl ABI and the
+ * Host unit tests for the bounded G7.5a/G7.5c kernel/driver ioctl ABI and the
  * userspace submission shim's mock transport (no simulator required).
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -59,6 +59,14 @@ _Static_assert(sizeof(struct aurora_ioctl_doorbell_ring) == 80u, "db ring");
 _Static_assert(sizeof(struct aurora_ioctl_msi_config) == 64u, "msi config");
 _Static_assert(sizeof(struct aurora_ioctl_msi_ack) == 40u, "msi ack");
 _Static_assert(sizeof(struct aurora_ioctl_msi_query) == 88u, "msi query");
+_Static_assert(sizeof(struct aurora_ioctl_bo_alloc) == 64u, "bo alloc");
+_Static_assert(sizeof(struct aurora_ioctl_bo_free) == 32u, "bo free");
+_Static_assert(sizeof(struct aurora_ioctl_bo_query) == 72u, "bo query");
+_Static_assert(sizeof(struct aurora_ioctl_bo_mmap) == 64u, "bo mmap");
+_Static_assert(sizeof(struct aurora_ioctl_bo_munmap) == 56u, "bo munmap");
+_Static_assert(sizeof(struct aurora_ioctl_vm_bind) == 80u, "vm bind");
+_Static_assert(sizeof(struct aurora_ioctl_vm_unbind) == 56u, "vm unbind");
+_Static_assert(sizeof(struct aurora_ioctl_vm_query) == 64u, "vm query");
 _Static_assert(AURORA_IOC_TYPE(AURORA_IOCTL_GET_VERSION) == AURORA_IOCTL_MAGIC,
                "ioctl magic");
 _Static_assert(AURORA_IOC_NR(AURORA_IOCTL_GET_VERSION) == 0x00u, "version nr");
@@ -147,7 +155,8 @@ static void test_version_and_abi_errors(void) {
     CHECK(ver.hdr.abi_version == AURORA_IOCTL_ABI_VERSION);
     CHECK(ver.hdr.size == sizeof(ver));
     CHECK(ver.kernel_abi_version == AURORA_IOCTL_ABI_VERSION);
-    CHECK(ver.driver_version == 0x00010000u);
+    CHECK(AURORA_IOCTL_ABI_VERSION == 2u);
+    CHECK(ver.driver_version == 0x00020000u);
     CHECK(ver.device_version == 0x00010000u);
     CHECK((ver.capability_flags & AURORA_IOCTL_CAP_CONTEXTS) != 0u);
     CHECK((ver.capability_flags & AURORA_IOCTL_CAP_QUEUE_RING) != 0u);
@@ -155,6 +164,10 @@ static void test_version_and_abi_errors(void) {
     CHECK((ver.capability_flags & AURORA_IOCTL_CAP_FENCE_TIMELINE) != 0u);
     CHECK((ver.capability_flags & AURORA_IOCTL_CAP_PROTECTED_DOORBELL) != 0u);
     CHECK((ver.capability_flags & AURORA_IOCTL_CAP_MSI_SINGLE) != 0u);
+    CHECK((ver.capability_flags & AURORA_IOCTL_CAP_BUFFER_OBJECTS) != 0u);
+    CHECK((ver.capability_flags & AURORA_IOCTL_CAP_CPU_MMAP) != 0u);
+    CHECK((ver.capability_flags & AURORA_IOCTL_CAP_VM_BIND) != 0u);
+    CHECK((ver.capability_flags & AURORA_IOCTL_CAP_VM_PT_ROOT) != 0u);
     CHECK((ver.capability_flags & AURORA_IOCTL_CAP_PACKET_RING) == 0u);
     CHECK(ver.max_contexts == AURORA_IOCTL_MAX_CONTEXTS);
     CHECK(ver.max_queues_per_context == 1u);
@@ -177,6 +190,11 @@ static void test_version_and_abi_errors(void) {
     CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_GET_VERSION, &bad) ==
           AURORA_IOCTL_ERR_PROTO);
     CHECK(strstr(aurora_shim_last_error_string(s), "version") != NULL);
+    /* Version-1 requests are rejected loudly after the version-2 bump. */
+    bad = ver;
+    bad.hdr.abi_version = 1u;
+    CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_GET_VERSION, &bad) ==
+          AURORA_IOCTL_ERR_PROTO);
     bad = ver;
     bad.hdr.size = (uint32_t)sizeof(ver) - 4u;
     CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_GET_VERSION, &bad) ==
@@ -716,6 +734,543 @@ static void test_memory_helpers(void) {
     CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);
 }
 
+static void test_bo_and_cpu_mmap(void) {
+    aurora_shim *s = aurora_shim_open(NULL, NULL);
+    CHECK(s != NULL);
+    if (s == NULL) {
+        return;
+    }
+    struct aurora_ioctl_ctx_create cr;
+    CHECK(aurora_shim_ctx_create(s, 0u, &cr) == AURORA_IOCTL_OK);
+    uint32_t ctx = cr.context_id;
+
+    struct aurora_ioctl_bo_alloc ba;
+    CHECK(aurora_shim_bo_alloc(s, 0u, 0u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                               AURORA_IOCTL_CACHE_DEFAULT, &ba) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_bo_alloc(s, 0u, AURORA_IOCTL_MAX_BO_BYTES + 1u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                               AURORA_IOCTL_CACHE_DEFAULT, &ba) ==
+          AURORA_IOCTL_ERR_RANGE);
+    CHECK(aurora_shim_bo_alloc(s, 9999u, 4096u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                               AURORA_IOCTL_CACHE_DEFAULT, &ba) ==
+          AURORA_IOCTL_ERR_NOENT);
+    CHECK(aurora_shim_bo_alloc(s, 0u, 4096u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                               AURORA_IOCTL_CACHE_DEFAULT + 3u, &ba) ==
+          AURORA_IOCTL_ERR_RANGE);
+    CHECK(aurora_shim_bo_alloc(s, 0u, 4096u, 0x80u,
+                               AURORA_IOCTL_CACHE_DEFAULT, &ba) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_bo_free(s, 0u) == AURORA_IOCTL_ERR_NOENT);
+    CHECK(aurora_shim_bo_query(s, 123u, NULL) == AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_bo_mmap(s, 1u, 0u, 4096u, NULL) ==
+          AURORA_IOCTL_ERR_INVAL);
+
+    /* Device-global host-visible BO with a non-page-aligned requested size. */
+    CHECK(aurora_shim_bo_alloc(
+              s, 0u, 9000u,
+              AURORA_IOCTL_BO_F_HOST_VISIBLE | AURORA_IOCTL_BO_F_UNCACHED,
+              AURORA_IOCTL_CACHE_EVICT_FIRST, &ba) == AURORA_IOCTL_OK);
+    uint32_t bo = ba.handle;
+    uint64_t bo_addr = ba.gpu_addr;
+    CHECK(bo != 0u);
+    CHECK(bo_addr != 0u && (bo_addr & 4095u) == 0u);
+    CHECK(ba.size == 9000u && ba.alloc_size == 12288u);
+    CHECK(ba.cache_policy == AURORA_IOCTL_CACHE_EVICT_FIRST);
+    CHECK(bo_addr + ba.alloc_size <= AURORA_IOCTL_DEVICE_MEMORY_BYTES);
+
+    /* New BO memory is zeroed and readable/writable via flat-image helper. */
+    uint8_t zeros[16];
+    memset(zeros, 0xff, sizeof(zeros));
+    CHECK(aurora_shim_mem_read(s, bo_addr, zeros, sizeof(zeros)) ==
+          AURORA_IOCTL_OK);
+    for (unsigned i = 0; i < sizeof(zeros); i++) {
+        CHECK(zeros[i] == 0u);
+    }
+    uint8_t pattern[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+    CHECK(aurora_shim_mem_write(s, bo_addr + 16u, pattern, sizeof(pattern)) ==
+          AURORA_IOCTL_OK);
+
+    /* Handle lookup/export metadata. */
+    struct aurora_ioctl_bo_query bq;
+    CHECK(aurora_shim_bo_query(s, bo, &bq) == AURORA_IOCTL_OK);
+    CHECK(bq.handle == bo);
+    CHECK(bq.flags == (AURORA_IOCTL_BO_F_HOST_VISIBLE |
+                       AURORA_IOCTL_BO_F_UNCACHED));
+    CHECK(bq.size == 9000u && bq.alloc_size == 12288u);
+    CHECK(bq.gpu_addr == bo_addr);
+    CHECK(bq.context_id == 0u);
+    CHECK(bq.cache_policy == AURORA_IOCTL_CACHE_EVICT_FIRST);
+    CHECK(bq.map_count == 0u && bq.vm_count == 0u);
+    CHECK(aurora_shim_bo_query(s, 0u, &bq) == AURORA_IOCTL_ERR_NOENT);
+
+    /* Device-only BO rejects CPU mmap with NOSYS. */
+    struct aurora_ioctl_bo_alloc bd;
+    CHECK(aurora_shim_bo_alloc(s, 0u, 4096u, 0u,
+                               AURORA_IOCTL_CACHE_DEFAULT, &bd) ==
+          AURORA_IOCTL_OK);
+    struct aurora_ioctl_bo_mmap bm;
+    CHECK(aurora_shim_bo_mmap(s, bd.handle, 0u, 4096u, &bm) ==
+          AURORA_IOCTL_ERR_NOSYS);
+
+    /* CPU mmap offset/range validation and overlapping-map rollback. */
+    CHECK(aurora_shim_bo_mmap(s, bo, 1u, 4096u, &bm) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_bo_mmap(s, bo, 0u, 0u, &bm) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_bo_mmap(s, bo, 16384u, 4096u, &bm) ==
+          AURORA_IOCTL_ERR_FAULT);
+    CHECK(aurora_shim_bo_mmap(s, bo, 4096u, 8192u, &bm) ==
+          AURORA_IOCTL_ERR_FAULT);
+    CHECK(aurora_shim_bo_mmap(s, bo, 0u, UINT64_MAX, &bm) ==
+          AURORA_IOCTL_ERR_FAULT);
+    CHECK(aurora_shim_bo_mmap(s, bo, 0u, 4096u, &bm) == AURORA_IOCTL_OK);
+    CHECK(bm.mmap_offset == bo_addr && bm.map_count == 1u);
+    CHECK(aurora_shim_bo_mmap(s, bo, 4096u, 4096u, &bm) == AURORA_IOCTL_OK);
+    CHECK(bm.mmap_offset == bo_addr + 4096u && bm.map_count == 2u);
+    CHECK(aurora_shim_bo_mmap(s, bo, 0u, 4096u, &bm) ==
+          AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_bo_mmap(s, bo, 0u, 8192u, &bm) ==
+          AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_bo_mmap(s, bo, 4096u, 4096u, &bm) ==
+          AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_bo_query(s, bo, &bq) == AURORA_IOCTL_OK);
+    CHECK(bq.map_count == 2u);
+    CHECK(aurora_shim_bo_free(s, bo) == AURORA_IOCTL_ERR_BUSY);
+    uint8_t readback[8];
+    CHECK(aurora_shim_mem_read(s, bo_addr + 16u, readback,
+                               sizeof(readback)) == AURORA_IOCTL_OK);
+    CHECK(memcmp(pattern, readback, sizeof(pattern)) == 0);
+
+    struct aurora_ioctl_bo_munmap bu;
+    CHECK(aurora_shim_bo_munmap(s, bo, 0u, 8192u, &bu) ==
+          AURORA_IOCTL_ERR_NOENT);
+    CHECK(aurora_shim_bo_munmap(s, bo, 0u, 4096u, &bu) == AURORA_IOCTL_OK);
+    CHECK(bu.map_count == 1u);
+    CHECK(aurora_shim_bo_munmap(s, bo, 0u, 4096u, &bu) ==
+          AURORA_IOCTL_ERR_NOENT);
+    CHECK(aurora_shim_bo_munmap(s, bo, 4096u, 4096u, &bu) == AURORA_IOCTL_OK);
+    CHECK(bu.map_count == 0u);
+    CHECK(aurora_shim_bo_free(s, bo) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_query(s, bo, &bq) == AURORA_IOCTL_ERR_NOENT);
+    CHECK(aurora_shim_bo_free(s, bo) == AURORA_IOCTL_ERR_NOENT);
+
+    /* Context-private BO ownership blocks context destruction until free. */
+    struct aurora_ioctl_bo_alloc bp;
+    CHECK(aurora_shim_bo_alloc(s, ctx, 4096u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                               AURORA_IOCTL_CACHE_DEFAULT, &bp) ==
+          AURORA_IOCTL_OK);
+    CHECK(bp.handle != bo && bp.handle != bd.handle);
+    CHECK(aurora_shim_bo_query(s, bp.handle, &bq) == AURORA_IOCTL_OK);
+    CHECK(bq.context_id == ctx);
+    CHECK(aurora_shim_ctx_destroy(s, ctx) == AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_bo_free(s, bp.handle) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_ctx_destroy(s, ctx) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_free(s, bd.handle) == AURORA_IOCTL_OK);
+
+    /* Bounded BO handle table exhausts with NOMEM and recovers on free. */
+    uint32_t handles[AURORA_IOCTL_MAX_BUFFER_OBJECTS];
+    unsigned allocated = 0;
+    for (unsigned i = 0; i < AURORA_IOCTL_MAX_BUFFER_OBJECTS; i++) {
+        struct aurora_ioctl_bo_alloc tmp;
+        int rc = aurora_shim_bo_alloc(s, 0u, 4096u, 0u,
+                                      AURORA_IOCTL_CACHE_DEFAULT, &tmp);
+        CHECK(rc == AURORA_IOCTL_OK);
+        if (rc != AURORA_IOCTL_OK) {
+            break;
+        }
+        handles[allocated++] = tmp.handle;
+    }
+    CHECK(allocated == AURORA_IOCTL_MAX_BUFFER_OBJECTS);
+    struct aurora_ioctl_bo_alloc extra;
+    CHECK(aurora_shim_bo_alloc(s, 0u, 4096u, 0u,
+                               AURORA_IOCTL_CACHE_DEFAULT, &extra) ==
+          AURORA_IOCTL_ERR_NOMEM);
+    for (unsigned i = 0; i < allocated; i++) {
+        CHECK(aurora_shim_bo_free(s, handles[i]) == AURORA_IOCTL_OK);
+    }
+    CHECK(aurora_shim_bo_alloc(s, 0u, 4096u, 0u,
+                               AURORA_IOCTL_CACHE_DEFAULT, &extra) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_free(s, extra.handle) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);
+}
+
+static void test_vm_bind_unbind_and_page_tables(void) {
+    aurora_shim *s = aurora_shim_open(NULL, NULL);
+    CHECK(s != NULL);
+    if (s == NULL) {
+        return;
+    }
+    struct aurora_ioctl_ctx_create c0, c1;
+    CHECK(aurora_shim_ctx_create(s, 0u, &c0) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_ctx_create(s, 0u, &c1) == AURORA_IOCTL_OK);
+    uint32_t ctx0 = c0.context_id;
+    uint32_t ctx1 = c1.context_id;
+
+    struct aurora_ioctl_bo_alloc ba, bp, b2;
+    CHECK(aurora_shim_bo_alloc(s, 0u, 0x3000u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                               AURORA_IOCTL_CACHE_DEFAULT, &ba) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_alloc(s, ctx0, 0x2000u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                               AURORA_IOCTL_CACHE_DEFAULT, &bp) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_alloc(s, 0u, 0x1000u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                               AURORA_IOCTL_CACHE_DEFAULT, &b2) ==
+          AURORA_IOCTL_OK);
+    CHECK(ba.gpu_addr != bp.gpu_addr && ba.gpu_addr != b2.gpu_addr);
+
+    struct aurora_ioctl_vm_query vq;
+    CHECK(aurora_shim_vm_query(s, ctx0, &vq) == AURORA_IOCTL_OK);
+    CHECK(vq.state_flags == 0u && vq.pt_root == 0u && vq.pt_size == 0u);
+    CHECK(vq.asid == c0.asid && vq.mapping_count == 0u);
+    CHECK(aurora_shim_vm_query(s, 9999u, &vq) == AURORA_IOCTL_ERR_NOENT);
+
+    struct aurora_ioctl_vm_bind vb;
+    const uint64_t va0 = 0x40000000ull;
+    CHECK(aurora_shim_vm_bind(s, 9999u, ba.handle, va0, 0u, 0x2000u,
+                              0u, 0u, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_NOENT);
+    CHECK(aurora_shim_vm_bind(s, ctx0, 9999u, va0, 0u, 0x2000u,
+                              0u, 0u, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_NOENT);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0 + 1u, 0u, 0x2000u,
+                              0u, 0u, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 1u, 0x2000u,
+                              0u, 0u, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0u, 0u,
+                              0u, 0u, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0u, 0x1001u,
+                              0u, 0u, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle,
+                              AURORA_IOCTL_VM_VA_LIMIT - 0x1000ull, 0u,
+                              0x2000u, 0u, 0u, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_FAULT);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0x2000u, 0x2000u,
+                              0u, 0u, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_FAULT);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0u, 0x2000u,
+                              0u, 3u, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_RANGE);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0u, 0x2000u,
+                              0u, 0u, 256u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_RANGE);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0u, 0x2000u,
+                              0u, 0u, 0u, 0u, 8192u, &vb) ==
+          AURORA_IOCTL_ERR_RANGE);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0u, 0x2000u,
+                              0u, 0u, 0u, 0x1001u, 4096u, &vb) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0u, 0x2000u,
+                              0u, 0u, 0u, AURORA_IOCTL_DEVICE_MEMORY_BYTES,
+                              4096u, &vb) == AURORA_IOCTL_ERR_FAULT);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0u, 0x2000u,
+                              0u, 0u, 0u, 0x50000u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0u, 0x2000u,
+                              0u, 0u, 0u, bp.gpu_addr, 4096u, &vb) ==
+          AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0u, 0x2000u,
+                              0x80u, 0u, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_INVAL);
+    /* Wrong context cannot bind a private BO. */
+    CHECK(aurora_shim_vm_bind(s, ctx1, bp.handle, va0, 0u, 0x1000u,
+                              0u, 0u, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_ERR_PERM);
+    /* Failed requests leave no mapping/root/count behind. */
+    CHECK(aurora_shim_vm_query(s, ctx0, &vq) == AURORA_IOCTL_OK);
+    CHECK(vq.state_flags == 0u && vq.pt_root == 0u &&
+          vq.mapping_count == 0u);
+    struct aurora_ioctl_bo_query bq;
+    CHECK(aurora_shim_bo_query(s, ba.handle, &bq) == AURORA_IOCTL_OK);
+    CHECK(bq.vm_count == 0u);
+
+    /* Valid bind allocates a 4 KiB Sv39 root and installs real PTEs. */
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0x1000u, 0x2000u,
+                              AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE,
+                              AURORA_IOCTL_CACHE_EVICT_FIRST, 0u, 0u, 0u,
+                              &vb) == AURORA_IOCTL_OK);
+    uint64_t root0 = vb.pt_root;
+    CHECK(root0 != 0u && (root0 & 4095u) == 0u);
+    CHECK(vb.pt_size == 4096u && vb.vmid == c0.asid);
+    CHECK(vb.mapping_count == 1u);
+    CHECK(root0 + 4096u <= AURORA_IOCTL_DEVICE_MEMORY_BYTES);
+    CHECK(aurora_shim_vm_query(s, ctx0, &vq) == AURORA_IOCTL_OK);
+    CHECK((vq.state_flags & AURORA_IOCTL_VM_STATE_ENABLED) != 0u);
+    CHECK(vq.pt_root == root0 && vq.pt_size == 4096u);
+    CHECK(vq.vmid == c0.asid && vq.asid == c0.asid);
+    CHECK(vq.cache_policy == AURORA_IOCTL_CACHE_EVICT_FIRST);
+    CHECK(vq.mapping_count == 1u);
+    /* Root index 1 (VA 0x4000_0000) has a valid table pointer. */
+    uint8_t root_entry[8];
+    CHECK(aurora_shim_mem_read(s, root0 + 8u, root_entry, 8u) ==
+          AURORA_IOCTL_OK);
+    CHECK(get_u32(root_entry, 0) != 0u || get_u32(root_entry, 4) != 0u);
+    CHECK(aurora_shim_bo_query(s, ba.handle, &bq) == AURORA_IOCTL_OK);
+    CHECK(bq.vm_count == 1u);
+
+    /* Overlapping/double-map requests fail BUSY with rollback. */
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0, 0x1000u, 0x2000u,
+                              0u, AURORA_IOCTL_CACHE_EVICT_FIRST, 0u, 0u,
+                              0u, &vb) == AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, va0 + 0x1000u, 0u, 0x1000u,
+                              0u, AURORA_IOCTL_CACHE_EVICT_FIRST, 0u, 0u,
+                              0u, &vb) == AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_vm_bind(s, ctx0, b2.handle, va0, 0u, 0x1000u,
+                              0u, AURORA_IOCTL_CACHE_EVICT_FIRST, 0u, 0u,
+                              0u, &vb) == AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_vm_query(s, ctx0, &vq) == AURORA_IOCTL_OK);
+    CHECK(vq.pt_root == root0 && vq.mapping_count == 1u);
+    CHECK(aurora_shim_bo_query(s, ba.handle, &bq) == AURORA_IOCTL_OK);
+    CHECK(bq.vm_count == 1u);
+
+    /* Disjoint second mapping reuses the context root; policy/vmid must
+     * match a live VM. */
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, 0x50000000ull, 0u, 0x1000u,
+                              AURORA_IOCTL_VM_F_READ,
+                              AURORA_IOCTL_CACHE_DEFAULT, 0u, 0u, 0u,
+                              &vb) == AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, 0x50000000ull, 0u, 0x1000u,
+                              AURORA_IOCTL_VM_F_READ,
+                              AURORA_IOCTL_CACHE_EVICT_FIRST, 0x77u, 0u, 0u,
+                              &vb) == AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_vm_bind(s, ctx0, ba.handle, 0x50000000ull, 0u, 0x1000u,
+                              AURORA_IOCTL_VM_F_READ,
+                              AURORA_IOCTL_CACHE_EVICT_FIRST, 0u, 0u, 0u,
+                              &vb) == AURORA_IOCTL_OK);
+    CHECK(vb.pt_root == root0 && vb.mapping_count == 2u);
+    CHECK(aurora_shim_bo_query(s, ba.handle, &bq) == AURORA_IOCTL_OK);
+    CHECK(bq.vm_count == 2u);
+
+    /* Global BO can be mapped in a second context with its own root. */
+    CHECK(aurora_shim_vm_bind(s, ctx1, ba.handle, va0, 0u, 0x2000u,
+                              AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE,
+                              AURORA_IOCTL_CACHE_DEFAULT, 0x5au, 0u, 0u,
+                              &vb) == AURORA_IOCTL_OK);
+    uint64_t root1 = vb.pt_root;
+    CHECK(root1 != 0u && root1 != root0 && vb.vmid == 0x5au);
+    CHECK(aurora_shim_vm_bind(s, ctx1, b2.handle, 0x60000000ull, 0u, 0x1000u,
+                              0u, AURORA_IOCTL_CACHE_DEFAULT, 0u, 0u, 0u,
+                              &vb) == AURORA_IOCTL_OK);
+    CHECK(vb.pt_root == root1 && vb.mapping_count == 2u);
+    CHECK(aurora_shim_bo_query(s, ba.handle, &bq) == AURORA_IOCTL_OK);
+    CHECK(bq.vm_count == 3u);
+
+    /* Unmap validation, rollback and exact-range semantics. */
+    struct aurora_ioctl_vm_unbind vu;
+    CHECK(aurora_shim_vm_unbind(s, ctx0, va0 + 0x1000u, 0x1000u, &vu) ==
+          AURORA_IOCTL_ERR_NOENT);
+    CHECK(aurora_shim_vm_unbind(s, ctx0, va0, 0x1000u, &vu) ==
+          AURORA_IOCTL_ERR_NOENT);
+    CHECK(aurora_shim_vm_unbind(s, ctx0, va0 + 1u, 0x2000u, &vu) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_vm_unbind(s, ctx0, va0, 0u, &vu) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_vm_unbind(s, ctx0, 0x50000000ull, 0x1000u, &vu) ==
+          AURORA_IOCTL_OK);
+    CHECK(vu.mapping_count == 1u);
+    CHECK(aurora_shim_bo_query(s, ba.handle, &bq) == AURORA_IOCTL_OK);
+    CHECK(bq.vm_count == 2u);
+    CHECK(aurora_shim_vm_unbind(s, ctx0, va0, 0x2000u, &vu) ==
+          AURORA_IOCTL_OK);
+    CHECK(vu.mapping_count == 0u);
+    CHECK(aurora_shim_vm_query(s, ctx0, &vq) == AURORA_IOCTL_OK);
+    CHECK((vq.state_flags & AURORA_IOCTL_VM_STATE_ENABLED) == 0u);
+    CHECK(vq.mapping_count == 0u && vq.cache_policy == 0u);
+    CHECK(vq.pt_root == root0 && vq.pt_size == 4096u);
+
+    /* BO referenced by another context cannot be freed yet. */
+    CHECK(aurora_shim_bo_free(s, ba.handle) == AURORA_IOCTL_ERR_BUSY);
+
+    /* Explicit root, root/size validation and context reset confinement. */
+    struct aurora_ioctl_ctx_create c2;
+    CHECK(aurora_shim_ctx_create(s, 0u, &c2) == AURORA_IOCTL_OK);
+    uint32_t ctx2 = c2.context_id;
+    const uint64_t explicit_root = 0x80000ull;
+    CHECK(aurora_shim_vm_bind(s, ctx2, ba.handle, 0x70000000ull, 0u, 0x1000u,
+                              0u, AURORA_IOCTL_CACHE_DEFAULT, 0x33u,
+                              explicit_root, 4096u, &vb) == AURORA_IOCTL_OK);
+    CHECK(vb.pt_root == explicit_root && vb.vmid == 0x33u);
+    CHECK(aurora_shim_vm_bind(s, ctx2, ba.handle, 0x70001000ull, 0u, 0x1000u,
+                              0u, AURORA_IOCTL_CACHE_DEFAULT, 0u, 0u, 0u,
+                              &vb) == AURORA_IOCTL_OK);
+    CHECK(vb.pt_root == explicit_root && vb.mapping_count == 2u);
+    CHECK(aurora_shim_vm_bind(s, ctx2, b2.handle, 0x70002000ull, 0u, 0x1000u,
+                              0u, AURORA_IOCTL_CACHE_DEFAULT, 0u, 0x90000ull,
+                              4096u, &vb) == AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_vm_query(s, ctx2, &vq) == AURORA_IOCTL_OK);
+    CHECK(vq.mapping_count == 2u && vq.pt_root == explicit_root);
+
+    /* Context destroy auto-unbinds global BO references and releases pages;
+     * private BO ownership still blocks destroy until freed. */
+    CHECK(aurora_shim_ctx_destroy(s, ctx2) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_query(s, ba.handle, &bq) == AURORA_IOCTL_OK);
+    CHECK(bq.vm_count == 1u); /* ctx0 unbound both; ctx2 auto-unbound */
+    CHECK(aurora_shim_vm_unbind(s, ctx1, va0, 0x2000u, &vu) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_vm_unbind(s, ctx1, 0x60000000ull, 0x1000u, &vu) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_vm_query(s, ctx1, &vq) == AURORA_IOCTL_OK);
+    CHECK((vq.state_flags & AURORA_IOCTL_VM_STATE_ENABLED) == 0u);
+    CHECK(aurora_shim_ctx_destroy(s, ctx1) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_ctx_destroy(s, ctx0) == AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_bo_free(s, bp.handle) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_ctx_destroy(s, ctx0) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_free(s, ba.handle) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_free(s, b2.handle) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);
+}
+
+static void test_vm_submit_and_queue_mapping(void) {
+    aurora_shim *s = aurora_shim_open(NULL, NULL);
+    CHECK(s != NULL);
+    if (s == NULL) {
+        return;
+    }
+    struct aurora_ioctl_ctx_create cr;
+    CHECK(aurora_shim_ctx_create(s, 0u, &cr) == AURORA_IOCTL_OK);
+    uint32_t ctx = cr.context_id;
+    struct aurora_ioctl_bo_alloc ring_bo, data_bo, ro_bo;
+    CHECK(aurora_shim_bo_alloc(s, 0u, 0x1000u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                               AURORA_IOCTL_CACHE_DEFAULT, &ring_bo) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_alloc(s, 0u, 0x2000u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                               AURORA_IOCTL_CACHE_DEFAULT, &data_bo) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_alloc(s, 0u, 0x1000u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                               AURORA_IOCTL_CACHE_DEFAULT, &ro_bo) ==
+          AURORA_IOCTL_OK);
+    const uint64_t va_ring = 0x40000000ull;
+    const uint64_t va_data = 0x40001000ull;
+    const uint64_t va_ts = 0x40001800ull;
+    const uint64_t va_ro = 0x40003000ull;
+    struct aurora_ioctl_vm_bind vb;
+    CHECK(aurora_shim_vm_bind(
+              s, ctx, ring_bo.handle, va_ring, 0u, 0x1000u,
+              AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE,
+              AURORA_IOCTL_CACHE_DEFAULT, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_vm_bind(
+              s, ctx, data_bo.handle, va_data, 0u, 0x2000u,
+              AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE |
+                  AURORA_IOCTL_VM_F_EXEC,
+              AURORA_IOCTL_CACHE_DEFAULT, 0u, 0u, 0u, &vb) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_vm_bind(s, ctx, ro_bo.handle, va_ro, 0u, 0x1000u,
+                              AURORA_IOCTL_VM_F_READ,
+                              AURORA_IOCTL_CACHE_DEFAULT, 0u, 0u, 0u,
+                              &vb) == AURORA_IOCTL_OK);
+
+    /* Queue ring_base is a context VA while VM translation is active. */
+    struct aurora_ioctl_queue_create qc;
+    CHECK(aurora_shim_queue_create(s, ctx, 256u, va_ring, 0u, 0u, 0u, 0u,
+                                   &qc) == AURORA_IOCTL_OK);
+    uint32_t qid = qc.queue_id;
+    uint8_t zero_ring[16];
+    memset(zero_ring, 0xaa, sizeof(zero_ring));
+    CHECK(aurora_shim_mem_read(s, ring_bo.gpu_addr, zero_ring,
+                               sizeof(zero_ring)) == AURORA_IOCTL_OK);
+    for (unsigned i = 0; i < sizeof(zero_ring); i++) {
+        CHECK(zero_ring[i] == 0u);
+    }
+
+    /* Descriptor lives in the data BO at VA != PA. */
+    write_dispatch_desc(s, data_bo.gpu_addr, 1u, 32u);
+    struct aurora_ioctl_queue_submit sub;
+    CHECK(aurora_shim_queue_submit(s, ctx, qid, AURORA_IOCTL_WORK_DISPATCH,
+                                   AURORA_IOCTL_WORK_F_FENCE_AFTER, va_data,
+                                   &sub) == AURORA_IOCTL_OK);
+    CHECK(sub.fence_requested == 1u && sub.fence_seq == 1u &&
+          sub.ring_tail == 16u);
+    /* The ring command stores the virtual payload, not the physical BO PA. */
+    uint8_t cmd[16];
+    CHECK(aurora_shim_mem_read(s, ring_bo.gpu_addr, cmd, sizeof(cmd)) ==
+          AURORA_IOCTL_OK);
+    CHECK(get_u32(cmd, 0) == AURORA_IOCTL_WORK_DISPATCH);
+    CHECK(get_u32(cmd, 8) == (uint32_t)va_data &&
+          get_u32(cmd, 12) == (uint32_t)(va_data >> 32));
+
+    CHECK(aurora_shim_queue_submit(s, ctx, qid, AURORA_IOCTL_WORK_TIMESTAMP,
+                                   0u, va_ts, &sub) == AURORA_IOCTL_OK);
+    CHECK(sub.fence_requested == 0u && sub.ring_tail == 32u);
+
+    /* Unmapped descriptor VA latches CP-VM fault 0x4a without ring advance. */
+    struct aurora_ioctl_queue_query qq;
+    CHECK(aurora_shim_queue_submit(s, ctx, qid, AURORA_IOCTL_WORK_DISPATCH,
+                                   AURORA_IOCTL_WORK_F_FENCE_AFTER,
+                                   0x50000000ull, &sub) ==
+          AURORA_IOCTL_ERR_FAULT);
+    struct aurora_ioctl_ctx_query cq;
+    CHECK(aurora_shim_ctx_query(s, ctx, &cq) == AURORA_IOCTL_OK);
+    CHECK((cq.state_flags & AURORA_IOCTL_CTX_F_FAULTED) != 0u);
+    CHECK(cq.fault_code == 0x4au && cq.fault_addr == 0x50000000ull);
+    CHECK(aurora_shim_queue_query(s, ctx, qid, &qq) == AURORA_IOCTL_OK);
+    CHECK(qq.ring_tail == 32u && qq.submitted == 2u);
+    CHECK((qq.state_flags & AURORA_IOCTL_QUEUE_F_FAULTED) != 0u);
+    CHECK(aurora_shim_queue_submit(s, ctx, qid, AURORA_IOCTL_WORK_NOP, 0u, 0u,
+                                   &sub) == AURORA_IOCTL_ERR_BUSY);
+
+    /* Context reset clears the fault/timeline and preserves VM mappings. */
+    CHECK(aurora_shim_ctx_reset(s, ctx) == AURORA_IOCTL_OK);
+    struct aurora_ioctl_vm_query vq;
+    CHECK(aurora_shim_vm_query(s, ctx, &vq) == AURORA_IOCTL_OK);
+    CHECK(vq.mapping_count == 3u &&
+          (vq.state_flags & AURORA_IOCTL_VM_STATE_ENABLED) != 0u);
+    CHECK(aurora_shim_queue_submit(s, ctx, qid, AURORA_IOCTL_WORK_DISPATCH,
+                                   AURORA_IOCTL_WORK_F_FENCE_AFTER, va_data,
+                                   &sub) == AURORA_IOCTL_OK);
+    CHECK(sub.fence_seq == 1u);
+
+    /* TIMESTAMP through read-only mapping and unmapped VA fault 0x4b. */
+    CHECK(aurora_shim_queue_submit(s, ctx, qid, AURORA_IOCTL_WORK_TIMESTAMP,
+                                   0u, va_ro, &sub) ==
+          AURORA_IOCTL_ERR_FAULT);
+    CHECK(aurora_shim_ctx_query(s, ctx, &cq) == AURORA_IOCTL_OK);
+    CHECK(cq.fault_code == 0x4bu && cq.fault_addr == va_ro);
+    CHECK(aurora_shim_ctx_reset(s, ctx) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_queue_submit(s, ctx, qid, AURORA_IOCTL_WORK_TIMESTAMP,
+                                   0u, 0x60000000ull, &sub) ==
+          AURORA_IOCTL_ERR_FAULT);
+    CHECK(aurora_shim_ctx_query(s, ctx, &cq) == AURORA_IOCTL_OK);
+    CHECK(cq.fault_code == 0x4bu && cq.fault_addr == 0x60000000ull);
+    CHECK(aurora_shim_ctx_reset(s, ctx) == AURORA_IOCTL_OK);
+
+    /* Queue create with an unmapped ring VA rejects before ring mutation. */
+    struct aurora_ioctl_ctx_create c2;
+    CHECK(aurora_shim_ctx_create(s, 0u, &c2) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_vm_bind(s, c2.context_id, data_bo.handle,
+                              0x70000000ull, 0u, 0x1000u,
+                              AURORA_IOCTL_VM_F_READ,
+                              AURORA_IOCTL_CACHE_DEFAULT, 0u, 0u, 0u,
+                              &vb) == AURORA_IOCTL_OK);
+    struct aurora_ioctl_queue_create badq;
+    CHECK(aurora_shim_queue_create(s, c2.context_id, 256u, 0x71000000ull,
+                                   0u, 0u, 0u, 0u, &badq) ==
+          AURORA_IOCTL_ERR_FAULT);
+    CHECK(aurora_shim_ctx_destroy(s, c2.context_id) == AURORA_IOCTL_OK);
+
+    CHECK(aurora_shim_queue_destroy(s, ctx, qid) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_ctx_destroy(s, ctx) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_free(s, ring_bo.handle) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_free(s, data_bo.handle) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_free(s, ro_bo.handle) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);
+}
+
 int main(void) {
     test_version_and_abi_errors();
     test_contexts();
@@ -723,6 +1278,9 @@ int main(void) {
     test_submit_fences_and_faults();
     test_protected_doorbell_and_msi();
     test_memory_helpers();
+    test_bo_and_cpu_mmap();
+    test_vm_bind_unbind_and_page_tables();
+    test_vm_submit_and_queue_mapping();
     if (failures != 0) {
         fprintf(stderr, "test_aurora_ioctl: %d/%d checks FAILED\n", failures,
                 checks);

@@ -1,5 +1,5 @@
 /*
- * Real Verilator RTL integration test for the bounded G7.5a ioctl shim.
+ * Real Verilator RTL integration test for the bounded G7.5a/G7.5c ioctl shim.
  *
  * SPDX-License-Identifier: Apache-2.0
  *
@@ -12,7 +12,11 @@
  *   - protected doorbell generation rotation and hardware-negative stale
  *     generation rejection with A2H fault evidence;
  *   - real 16x16 triangle DRAW (VS -> rasterizer -> FS -> ROP) through a
- *     second graphics context/queue with byte-exact pixel checks.
+ *     second graphics context/queue with byte-exact pixel checks;
+ *   - G7.5c BO/VM bind: shim-built Sv39 page tables mapped at VA 0 and
+ *     0x4000_0000, CP_CTX_PT_ENABLE/SATP/VMID + L2 policy readback, and a
+ *     translated vecadd DISPATCH + TIMESTAMP whose ring/descriptor/data all
+ *     traverse the real CP-VM and CU MMU paths.
  *
  * Exit 77 when the simulator or assembled fixtures are unavailable.
  */
@@ -452,6 +456,123 @@ int main(void) {
           AURORA_IOCTL_OK);
     CHECK(aurora_shim_ctx_destroy(s, c0.context_id) == AURORA_IOCTL_OK);
     CHECK(aurora_shim_ctx_destroy(s, c1.context_id) == AURORA_IOCTL_OK);
+
+    /* ---- G7.5c BO + VM mapping through the real CP-VM path. ----
+     * The default profile keeps CU fetch/data physical pass-through
+     * (`useMmu=false`), so kernel code/data stay at their low physical
+     * addresses while the CP ring, DISPATCH descriptor and TIMESTAMP target
+     * live in BOs mapped at VA != PA through shim-built Sv39 page tables. */
+    struct aurora_ioctl_bo_alloc vbo_ring, vbo_ts;
+    CHECK_MSG(aurora_shim_bo_alloc(s, 0u, 0x2000u,
+                                   AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                                   AURORA_IOCTL_CACHE_DEFAULT,
+                                   &vbo_ring) == AURORA_IOCTL_OK,
+              "ring BO alloc failed: %s", aurora_shim_last_error_string(s));
+    CHECK_MSG(aurora_shim_bo_alloc(s, 0u, 0x1000u,
+                                   AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                                   AURORA_IOCTL_CACHE_DEFAULT,
+                                   &vbo_ts) == AURORA_IOCTL_OK,
+              "timestamp BO alloc failed: %s",
+              aurora_shim_last_error_string(s));
+    CHECK(vbo_ring.gpu_addr != vbo_ts.gpu_addr);
+    CHECK(aurora_shim_mem_write(s, 0u, vecadd, vecadd_len) ==
+          AURORA_IOCTL_OK);
+    uint8_t vdesc[64];
+    build_dispatch_desc(vdesc, 0u, 1u, 32u);
+    CHECK(aurora_shim_mem_write(s, vbo_ring.gpu_addr + 0x1000u, vdesc,
+                                sizeof(vdesc)) == AURORA_IOCTL_OK);
+
+    struct aurora_ioctl_ctx_create c2;
+    CHECK(aurora_shim_ctx_create(s, 0u, &c2) == AURORA_IOCTL_OK);
+    const uint64_t VM_RING_VA = 0x40000000ull;
+    const uint64_t VM_DESC_VA = VM_RING_VA + 0x1000ull;
+    const uint64_t VM_TS_VA = 0x40002000ull;
+    struct aurora_ioctl_vm_bind vb;
+    CHECK_MSG(aurora_shim_vm_bind(
+                  s, c2.context_id, vbo_ring.handle, VM_RING_VA, 0u, 0x2000u,
+                  AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE,
+                  AURORA_IOCTL_CACHE_EVICT_FIRST, 0u, 0u, 0u, &vb) ==
+                  AURORA_IOCTL_OK,
+              "ring VM bind failed: %s", aurora_shim_last_error_string(s));
+    uint64_t vm_root = vb.pt_root;
+    CHECK(vm_root != 0u && (vm_root & 4095u) == 0u);
+    CHECK(vb.pt_size == AURORA_IOCTL_VM_PT_ROOT_BYTES);
+    CHECK(vb.vmid == c2.asid && vb.mapping_count == 1u);
+    CHECK_MSG(aurora_shim_vm_bind(
+                  s, c2.context_id, vbo_ts.handle, VM_TS_VA, 0u, 0x1000u,
+                  AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE,
+                  AURORA_IOCTL_CACHE_EVICT_FIRST, 0u, 0u, 0u, &vb) ==
+                  AURORA_IOCTL_OK,
+              "timestamp VM bind failed: %s",
+              aurora_shim_last_error_string(s));
+    CHECK(vb.pt_root == vm_root && vb.mapping_count == 2u);
+    struct aurora_ioctl_vm_query vq;
+    CHECK(aurora_shim_vm_query(s, c2.context_id, &vq) == AURORA_IOCTL_OK);
+    CHECK((vq.state_flags & AURORA_IOCTL_VM_STATE_ENABLED) != 0u);
+    CHECK(vq.pt_root == vm_root && vq.pt_size == 4096u &&
+          vq.mapping_count == 2u);
+    CHECK(vq.cache_policy == AURORA_IOCTL_CACHE_EVICT_FIRST);
+
+    struct aurora_ioctl_queue_create q2;
+    CHECK_MSG(aurora_shim_queue_create(s, c2.context_id, 0x100u, VM_RING_VA,
+                                       3u, 2u, 0u, 0u, &q2) ==
+                  AURORA_IOCTL_OK,
+              "VM queue create failed: %s", aurora_shim_last_error_string(s));
+    CHECK_MSG(aurora_shim_queue_submit(s, c2.context_id, q2.queue_id,
+                                       AURORA_IOCTL_WORK_DISPATCH,
+                                       AURORA_IOCTL_WORK_F_FENCE_AFTER,
+                                       VM_DESC_VA, &sub) == AURORA_IOCTL_OK,
+              "VM vecadd submit failed: %s (%d)",
+              aurora_shim_last_error_string(s), aurora_shim_last_error(s));
+    CHECK(sub.fence_requested == 1u && sub.fence_seq == 1u &&
+          sub.ring_tail == 16u);
+    CHECK(aurora_shim_mem_read(s, 0x2000u, cwords, sizeof(cwords)) ==
+          AURORA_IOCTL_OK);
+    for (unsigned i = 0; i < 32; i++) {
+        CHECK_MSG(cwords[i] == i,
+                  "VM vecadd C[%u]=%u, expected %u", i, cwords[i], i);
+    }
+    CHECK_MSG(aurora_shim_queue_submit(
+                  s, c2.context_id, q2.queue_id,
+                  AURORA_IOCTL_WORK_TIMESTAMP,
+                  AURORA_IOCTL_WORK_F_FENCE_AFTER, VM_TS_VA, &sub) ==
+                  AURORA_IOCTL_OK,
+              "VM timestamp submit failed: %s (%d)",
+              aurora_shim_last_error_string(s), aurora_shim_last_error(s));
+    CHECK(sub.fence_seq == 2u && sub.ring_tail == 32u);
+    uint64_t ts_val = 0u;
+    CHECK(aurora_shim_mem_read(s, vbo_ts.gpu_addr, &ts_val, 8u) ==
+          AURORA_IOCTL_OK);
+    CHECK_MSG(ts_val != 0u, "VM TIMESTAMP did not write translated page");
+    CHECK(aurora_shim_fence_wait(s, c2.context_id, 2u, 1000000u, &fw) ==
+          AURORA_IOCTL_OK);
+    CHECK(fw.signaled == 1u && fw.completed_sequence == 2u);
+    CHECK(aurora_shim_queue_query(s, c2.context_id, q2.queue_id, &qq) ==
+          AURORA_IOCTL_OK);
+    CHECK(qq.ring_head == 32u && qq.ring_tail == 32u &&
+          qq.submitted == 2u && qq.completed == 2u);
+
+    struct aurora_ioctl_bo_query vbq;
+    CHECK(aurora_shim_bo_query(s, vbo_ring.handle, &vbq) ==
+          AURORA_IOCTL_OK);
+    CHECK(vbq.vm_count == 1u);
+    CHECK(aurora_shim_bo_free(s, vbo_ring.handle) ==
+          AURORA_IOCTL_ERR_BUSY);
+    CHECK(aurora_shim_queue_destroy(s, c2.context_id, q2.queue_id) ==
+          AURORA_IOCTL_OK);
+    struct aurora_ioctl_vm_unbind vu;
+    CHECK(aurora_shim_vm_unbind(s, c2.context_id, VM_RING_VA, 0x2000u,
+                                &vu) == AURORA_IOCTL_OK);
+    CHECK(vu.mapping_count == 1u);
+    CHECK(aurora_shim_vm_unbind(s, c2.context_id, VM_TS_VA, 0x1000u,
+                                &vu) == AURORA_IOCTL_OK);
+    CHECK(vu.mapping_count == 0u);
+    CHECK(aurora_shim_vm_query(s, c2.context_id, &vq) == AURORA_IOCTL_OK);
+    CHECK((vq.state_flags & AURORA_IOCTL_VM_STATE_ENABLED) == 0u);
+    CHECK(aurora_shim_ctx_destroy(s, c2.context_id) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_free(s, vbo_ring.handle) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_bo_free(s, vbo_ts.handle) == AURORA_IOCTL_OK);
+
     CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);
 
     free(vecadd);
@@ -462,7 +583,8 @@ int main(void) {
                 failures, checks);
         return 1;
     }
-    printf("test_aurora_ioctl_rtl: PASS (%d checks, real RTL vecadd + triangle)\n",
+    printf("test_aurora_ioctl_rtl: PASS (%d checks, real RTL vecadd + triangle "
+           "+ VM mapping)\n",
            checks);
     return 0;
 }

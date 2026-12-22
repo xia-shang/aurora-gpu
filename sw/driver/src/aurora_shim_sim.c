@@ -648,9 +648,19 @@ static void emit_cp_config(struct sb *sb, const struct shim_context *ctx,
     sb_w(sb, REG_CP_CTX_PRIORITY, q->priority & 3u);
     sb_w(sb, REG_CP_CTX_WATCHDOG, 0u);
     sb_w(sb, REG_CP_CTX_PT_ENABLE, 0u);
-    sb_w(sb, REG_CP_CTX_PT_SATP_LO, 0u);
-    sb_w(sb, REG_CP_CTX_PT_SATP_HI, 0u);
-    sb_w(sb, REG_CP_CTX_PT_VMID, 0u);
+    if (ctx->vm_mapping_count != 0u) {
+        uint64_t satp = aurora_shim_make_satp(ctx->pt_root, ctx->asid);
+        sb_w(sb, REG_CP_CTX_PT_SATP_LO, (uint32_t)(satp & 0xffffffffu));
+        sb_w(sb, REG_CP_CTX_PT_SATP_HI, (uint32_t)(satp >> 32));
+        sb_w(sb, REG_CP_CTX_PT_VMID, ctx->vm_vmid & 0xffu);
+        sb_w(sb, REG_L2_POLICY_CTL, ctx->vm_cache_policy & 3u);
+        sb_w(sb, REG_CP_CTX_PT_ENABLE, 1u);
+    } else {
+        sb_w(sb, REG_CP_CTX_PT_SATP_LO, 0u);
+        sb_w(sb, REG_CP_CTX_PT_SATP_HI, 0u);
+        sb_w(sb, REG_CP_CTX_PT_VMID, 0u);
+        sb_w(sb, REG_CP_CTX_PT_ENABLE, 0u);
+    }
     sb_w(sb, REG_CP_CTX_RING_MODE, 0u);
     sb_w(sb, REG_CP_CTX_ENGINE, q->engine);
     (void)tail;
@@ -901,8 +911,10 @@ static void decode_a2h_fault(uint32_t last_fault, uint32_t *code,
 static int sim_queue_submit(aurora_shim *s, struct shim_queue *q,
                             const uint8_t cmd[16], uint32_t new_tail,
                             uint64_t seq, bool fence_requested,
+                            uint64_t payload_pa,
                             struct shim_submit_result *out) {
     (void)cmd; /* the command bytes are already in s->mem at the ring offset */
+    (void)payload_pa;
     struct shim_context *ctx = aurora_shim_live_context(s, q->context_id);
     if (ctx == NULL) {
         return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
@@ -940,8 +952,8 @@ static int sim_queue_submit(aurora_shim *s, struct shim_queue *q,
             return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOMEM,
                                          "cannot stage ring prefix");
         }
-        memcpy(saved_prefix, s->mem + q->ring_base, off);
-        memset(s->mem + q->ring_base, 0, off);
+        memcpy(saved_prefix, s->mem + q->ring_pa, off);
+        memset(s->mem + q->ring_pa, 0, off);
     }
 
     emit_cp_config(&sb, ctx, q, cp_tail, fence_requested ? seq : 0u);
@@ -990,7 +1002,7 @@ static int sim_queue_submit(aurora_shim *s, struct shim_queue *q,
     int rc = sim_exec(s, &sb, reads, nreads, vals, true);
     sb_free(&sb);
     if (saved_prefix != NULL) {
-        memcpy(s->mem + q->ring_base, saved_prefix, off);
+        memcpy(s->mem + q->ring_pa, saved_prefix, off);
         free(saved_prefix);
     }
     if (rc != AURORA_IOCTL_OK) {
@@ -1226,6 +1238,56 @@ static int sim_msi_ack(aurora_shim *s, uint32_t mask,
     return AURORA_IOCTL_OK;
 }
 
+static int sim_vm_program(aurora_shim *s, struct shim_context *ctx) {
+    bool enabled = ctx->vm_mapping_count != 0u;
+    uint64_t satp = aurora_shim_make_satp(ctx->pt_root, ctx->asid);
+    uint32_t satp_lo = (uint32_t)(satp & 0xffffffffu);
+    uint32_t satp_hi = (uint32_t)(satp >> 32);
+    uint32_t vmid = ctx->vm_vmid & 0xffu;
+    uint32_t policy = enabled ? (ctx->vm_cache_policy & 3u) : 0u;
+    struct sb sb;
+    sb_init(&sb);
+    uint16_t reads[4];
+    uint32_t vals[4];
+    size_t nreads = 0;
+    sb_w(&sb, REG_CP_CTX_SEL, ctx->hw_context);
+    sb_w(&sb, REG_CP_CTX_PT_ENABLE, 0u);
+    sb_w(&sb, REG_CP_CTX_PT_SATP_LO, satp_lo);
+    sb_w(&sb, REG_CP_CTX_PT_SATP_HI, satp_hi);
+    sb_w(&sb, REG_CP_CTX_PT_VMID, vmid);
+    sb_w(&sb, REG_L2_POLICY_CTL, policy);
+    if (enabled) {
+        sb_w(&sb, REG_CP_CTX_PT_ENABLE, 1u);
+        sb_w(&sb, REG_CP_VM_FLUSH, 1u);
+    }
+    sb_delay(&sb, 8u);
+    /* CP_CTX_PT_* readback is shadowed by the existing L2_EXT window at the
+     * same offsets in the default top-level host mux, so the transport
+     * proves the write path behaviorally through translated execution. The
+     * L2 policy status and CP-VM flush counters have distinct read offsets. */
+    sb_rg(&sb, reads, &nreads, 4, REG_L2_POLICY_STATUS);
+    sb_rg(&sb, reads, &nreads, 4, REG_CP_VM_FLUSH_ALL_COUNT);
+    sb_addf(&sb, "E\n");
+    int rc = sim_exec(s, &sb, reads, nreads, vals, false);
+    sb_free(&sb);
+    if (rc != AURORA_IOCTL_OK) {
+        return rc;
+    }
+    if ((vals[0] & 0x4u) != 0u || (vals[0] & 3u) != policy) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_PROTO,
+            "L2_POLICY_STATUS readback 0x%x, expected policy %u with no "
+            "fault",
+            vals[0], policy);
+    }
+    if (enabled && vals[1] == 0u) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_PROTO,
+            "CP_VM_FLUSH did not increment CP_VM_FLUSH_ALL_COUNT");
+    }
+    return AURORA_IOCTL_OK;
+}
+
 static const struct shim_backend_ops sim_ops = {
     .name = "verilator-sim",
     .query_version = sim_query_version,
@@ -1237,6 +1299,7 @@ static const struct shim_backend_ops sim_ops = {
     .doorbell_ring = sim_doorbell_ring,
     .msi_config = sim_msi_config,
     .msi_ack = sim_msi_ack,
+    .vm_program = sim_vm_program,
 };
 
 const struct shim_backend_ops *aurora_shim_backend_sim(void) {

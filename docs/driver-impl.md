@@ -31,12 +31,13 @@ V1/V2 full-system evidence is in
 | Build | `sw/libaurora/Makefile` | `make`, `make test`, `make test-unit`, `make test-integration` |
 | Unit tests | `tests/driver/test_libaurora.c` | 415 checks over the mock API (including G7.5 isolation) |
 | Integration test | `tests/driver/test_vecadd.c` | Runs vecadd on the simulator; checks the G7.5 loud-fail; exits 77 when unavailable |
-| Bounded ioctl ABI + shim | `sw/driver/include/aurora_ioctl.h`, `sw/driver/include/aurora_shim.h`, `sw/driver/src/aurora_shim*.c` | Versioned clean-room ioctl UAPI for contexts/queues/rings/fences/protected doorbell/single-vector MSI, userspace shim over mock + Verilator transports |
-| Bounded ioctl tests | `tests/driver/test_aurora_ioctl.c`, `tests/driver/test_aurora_ioctl_rtl.c` | Mock-transport host unit matrix (283 checks) and real-RTL vecadd+triangle submission (120 checks); exit 77 without simulator |
+| Bounded ioctl ABI + shim | `sw/driver/include/aurora_ioctl.h`, `sw/driver/include/aurora_shim.h`, `sw/driver/src/aurora_shim*.c` | Versioned clean-room ioctl UAPI (ABI v2) for contexts/queues/rings/fences/protected doorbell/single-vector MSI plus bounded BO/CPU-mmap/Sv39 VM bind operations, userspace shim over mock + Verilator transports |
+| Bounded ioctl tests | `tests/driver/test_aurora_ioctl.c`, `tests/driver/test_aurora_ioctl_rtl.c` | Mock-transport host unit matrix (669 checks) and real-RTL vecadd+triangle+BO/VM CP-VM submission (193 checks); exit 77 without simulator |
 
 ABI version: `AURORA_ABI_VERSION == 2` (G7.5 added contexts/VM/queues/fences).
 The bounded ioctl UAPI has its own versioned header (`AURORA_IOCTL_ABI_VERSION
-== 1`) and driver/shim version `0x00010000`.
+== 2`) and driver/shim version `0x00020000`; version-1 request layouts remain
+unchanged and old-version requests are rejected with `PROTO`.
 The device-memory size is
 `AURORA_DEVICE_MEMORY_BYTES == 256 MiB`, matching `sim/main.cpp` and the RTL
 bring-up memory.
@@ -355,23 +356,29 @@ is a bring-up transport only.  The C API calls
 `aurora_fence`, `aurora_wait`) are the stable surface that the Vulkan ICD will
 use; none of them exposes a script.
 
-**Bounded G7.5a ioctl header and submission shim.** The clean-room UAPI header
-`sw/driver/include/aurora_ioctl.h` now pins ABI version 1 and the request
+**Bounded G7.5a/G7.5c ioctl header and submission shim.** The clean-room UAPI
+header `sw/driver/include/aurora_ioctl.h` pins ABI version 2 and the request
 structures/ioctl numbers for `GET_VERSION`, context create/destroy/query/
 reset, queue/ring create/destroy/reset/priority/query, legacy `AuroraCmd`
-submit, fence wait/query, protected-doorbell arm/ring and single-vector MSI
-config/ack/query. `sw/driver/src/` implements the same validation/state machine
-in-process (`aurora_shim_ioctl`) over a deterministic mock transport and a
-Verilator script transport that drives existing `CP_CTX_*`/`A2H_*` registers.
-It records the 256 MiB image through `--save` and re-programs validated
-CP/A2H state per script because MMIO does not persist across simulator
-processes; real-RTL tests submit vecadd `DISPATCH` and a 16×16 triangle `DRAW`
-with fences/MSI and exercise hardware A2H fault evidence. Unsupported forms
+submit, fence wait/query, protected-doorbell arm/ring, single-vector MSI
+config/ack/query and the additive G7.5c buffer-object (alloc/free/query),
+CPU mmap/munmap offset bounds and Sv39 VM bind/unbind/query families.
+`sw/driver/src/` implements the same validation/state machine in-process
+(`aurora_shim_ioctl`) over a deterministic mock transport and a Verilator
+script transport that drives existing `CP_CTX_*`/`CP_CTX_PT_*`/`CP_VM_*`/
+`L2_POLICY_*`/`A2H_*` registers. It records the 256 MiB image through `--save`
+and re-programs validated CP/A2H/CP-VM state per script because MMIO does not
+persist across simulator processes; real-RTL tests submit vecadd `DISPATCH`,
+a 16×16 triangle `DRAW`, protected doorbell/MSI fault evidence, and a bounded
+BO/VM-mapped `DISPATCH`+`TIMESTAMP` through the real CP-VM page walker (default
+profile CU fetch/data remain physical pass-through). Unsupported forms
 (packet rings, >32-bit/multi-vector MSI, >4 contexts, >1 queue per context,
-ring >64 KiB, unsupported opcodes) are rejected loudly; no kernel module, DRM
-ioctl entry, BO/VM ioctl family, asynchronous IRQ wait or NVM/live-update/
-power-fail atomicity is included. See [`docs/driver-ioctl.md`](driver-ioctl.md)
-for the exact UAPI, mapping table, rejection matrix and honest gaps.
+ring >64 KiB, unsupported opcodes, oversized/misaligned/overlapping BO/VM
+requests and conflicting roots/VMIDs/cache policies) are rejected loudly with
+rollback; no kernel module, DRM ioctl entry, hardware IOMMU/per-process memory
+isolation, asynchronous IRQ wait, NVM/live-update or power-fail atomicity is
+included. See [`docs/driver-ioctl.md`](driver-ioctl.md) for the exact UAPI,
+mapping table, rejection matrix and honest gaps.
 
 ## 9. Build, test and run
 
