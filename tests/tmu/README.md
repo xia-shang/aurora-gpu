@@ -142,13 +142,29 @@ without compare, compare with TLD/TXL, legacy cube-compare `TEX.GRAD` without
 `sampler3DShadow`; 3D shadow compare is covered by raw/SPIR-V/TMU/RefBackend
 contracts, while GLSL `sampler3D` implicit sampling propagates smooth W
 gradients into the `rc` pair (`volume_aniso.frag`).
+G6.6r.4 adds bounded 2D-slice compressed 3D ASTC volume sampling (standard 2D
+footprints 16..43, depth 1..256, depth-halving mips, padded edges, nearest/
+linear/trilinear U/V/W, TLD z fetches, sRGB, and code-1 dual-plane/non-standard/
+reserved/HDR faults) plus the shared 104-block volume random corpus (21 valid /
+83 rejected). G6.6r.6 adds bounded ASTC HDR-profile RGBA16F readback/sampling
+via additive internal descriptor formats 64..77: the shared decoder returns
+four binary16 words (`lns_to_half` for LNS, exact `unorm16_to_half(C/65536)`
+for LDR/CEM14-alpha linear channels, raw HDR void-extent half words, and
+`(c<<8)|c` for LDR void-extent), and the TMU/emulator/RefBackend emit exact
+binary16->binary32 nearest TEX/TLD results. The bench compares all 14 standard
+logical footprints (directed HDR/LDR blocks, four-partition HDR, void-extents,
+TEX/TLD) plus a 143-block standard-footprint random corpus (39 valid / 104
+rejected, mostly dual-plane/illegal encodings) against the C++ exact model and
+pins loud code-1 descriptor faults for reserved IDs 60/63/78, bit31/sRGB/
+trilinear/compare/linear/multi-mip/array/cube/volume/anisotropy flags and
+dual-plane blocks.
 
 Last run (one-CU/two-warp SimConfig, 32 lanes, 40-bit addresses):
 
 ```text
-tmu-tb summary: cycles=44484 mem=2170 insts=731 tlds=369 txl=18 texels=12146
-                bilinear=149 trilinear=97 faults=269 hits=11438 misses=2170
-                memReqs=2170
+tmu-tb summary: cycles=65008 mem=3186 insts=1125 tlds=702 txl=19 texels=16002
+                bilinear=153 trilinear=104 faults=485 hits=15066 misses=3186
+                memReqs=3186
 cache-tb summary: cycles=91 mem=9 reqs=12 hits=2 misses=9 merge=1 full=4
                   fill=9 evict=2 inv=1
 shared-cache-tb summary: cycles=6659 mem=1009 reqs=1473 hits=237 misses=985
@@ -189,4 +205,8 @@ shared/class-M/HDR/6x4 blocks and the shared 256-block random corpus
 (57 valid / 199 rejected) for +13,841 cycles / +273 instructions / +263 TLDs /
 +2,313 texel fetches / +5 bilinear lanes / +201 faults / +2,055 hits /
 +804 misses over the G6.6r.2 row; the cache and shared-cache benches stay
-unchanged.
+unchanged. The G6.6r.4/G6.6r.6 runs add the compressed-volume matrix, the
+bounded HDR RGBA16F directed/random matrix (143 random blocks: 39 valid / 104
+rejected) and the loud f16 descriptor/flag/dual-plane negatives for the final
+65,008-cycle summary above while the cache (91 cycles / 12 checks) and
+shared-cache (6,659 cycles / 78 checks) benches stay unchanged.

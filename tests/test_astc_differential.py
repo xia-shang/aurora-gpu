@@ -17,6 +17,9 @@ class TestAstcDifferential(unittest.TestCase):
         self.assertGreater(result["volume_cases"], 500)
         self.assertGreater(result["volume_valid"], 50)
         self.assertGreater(result["volume_rejected"], 100)
+        self.assertGreater(result["f16_cases"], 3000)
+        self.assertGreater(result["f16_valid"], 500)
+        self.assertGreater(result["f16_rejected"], 2000)
 
 
 if __name__ == "__main__":

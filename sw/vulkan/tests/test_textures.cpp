@@ -3326,6 +3326,87 @@ bool test_astc(Ctx& ctx, const char* out_path) {
                 mok = false;
             }
         }
+        // G6.6r.6 bounded ASTC HDR RGBA16F readback decode matrix.
+        {
+            auto chk16 = [&](uint32_t fmt, const std::vector<uint8_t>& blk,
+                             uint32_t x, uint32_t y, uint16_t r,
+                             uint16_t g, uint16_t b, uint16_t a,
+                             const char* label) {
+                aurora::tex::AstcF16 v{};
+                if (!aurora::tex::decode_astc_hdr_f16(
+                        fmt, blk.data(), x, y, &v) ||
+                    v.r != r || v.g != g || v.b != b || v.a != a) {
+                    EXPECT(false, label);
+                    mok = false;
+                }
+            };
+            chk16(64, blk_of("hdr_cem2_4x4"), 0, 0, 0x20f2, 0x20f2, 0x20f2,
+                  0x3c00, "ASTC HDR RGBA16F CEM2 model half words");
+            chk16(64, hdr7, 0, 0, 0x4db4, 0x2751, 0x0ff1, 0x3c00,
+                  "ASTC HDR RGBA16F CEM7 model half words");
+            chk16(64, blk_of("hdr_cem14_4x4"), 0, 0, 0x3b20, 0x37af, 0x38e5,
+                  0x3677, "ASTC HDR RGBA16F CEM14 linear alpha half words");
+            chk16(64, blk_of("hdr_void_4x4"), 0, 0, 0x3c00, 0x3800, 0x3400,
+                  0x0000, "ASTC HDR RGBA16F HDR void half words");
+            chk16(64, blk_of("cem8_mixed_4x4"), 0, 0, 0x3b37, 0x3105, 0x3388,
+                  0x3c00, "ASTC HDR RGBA16F LDR endpoints half words");
+            chk16(64, blk_of("hdr_four_part_4x4"), 2, 1, 0x31c0, 0x31c0,
+                  0x31c0, 0x3c00,
+                  "ASTC HDR RGBA16F four-partition half words");
+            // All 14 additive standard format IDs agree with the direct
+            // standard-footprint mapping and expose standard block dims.
+            for (uint32_t i = 0; i < 14; ++i) {
+                aurora::tex::AstcF16 a{}, b{};
+                const uint32_t add = 64 + i;
+                const uint32_t std = 16 + 2 * i;
+                uint32_t bw = 0, bh = 0, sw = 0, sh = 0;
+                aurora::tex::astc_block_dims(add, &bw, &bh);
+                aurora::tex::astc_block_dims(std, &sw, &sh);
+                if (bw != sw || bh != sh ||
+                    !aurora::tex::decode_astc_hdr_f16(
+                        add, hdr7.data(), 0, 0, &a) ||
+                    !aurora::tex::decode_astc_hdr_f16(
+                        std, hdr7.data(), 0, 0, &b) ||
+                    a.r != b.r || a.g != b.g || a.b != b.b || a.a != b.a) {
+                    EXPECT(false, "ASTC HDR RGBA16F footprint map parity");
+                    mok = false;
+                }
+            }
+            // Exact shared FP16 <-> FP32 / UNORM16 conversion contract.
+            if (aurora::tex::astc_half_to_f32(0x3c00) != 0x3f800000u ||
+                aurora::tex::astc_half_to_f32(0x0001) != 0x33800000u ||
+                aurora::tex::astc_half_to_f32(0x7c00) != 0x7f800000u ||
+                aurora::tex::astc_half_to_f32(0x7e01) != 0x7fc02000u ||
+                aurora::tex::astc_unorm16_to_half(0) != 0x0000 ||
+                aurora::tex::astc_unorm16_to_half(1) != 0x0100 ||
+                aurora::tex::astc_unorm16_to_half(32768) != 0x3800 ||
+                aurora::tex::astc_unorm16_to_half(65535) != 0x3c00) {
+                EXPECT(false, "ASTC HDR RGBA16F shared conversion contract");
+                mok = false;
+            }
+            // Dual-plane / non-standard / reserved IDs reject loudly.
+            for (const char* bn : {"cem12_dualplane_4x4",
+                                   "two_part_dualplane_4x4"}) {
+                const std::vector<uint8_t> db = blk_of(bn);
+                aurora::tex::AstcF16 v{};
+                if (aurora::tex::decode_astc_hdr_f16(64, db.data(), 0, 0,
+                                                     &v)) {
+                    EXPECT(false,
+                           "ASTC HDR RGBA16F dual-plane block rejected");
+                    mok = false;
+                }
+            }
+            const std::vector<uint8_t> mix = blk_of("cem8_mixed_4x4");
+            for (uint32_t fmt : {44u, 58u, 60u, 63u, 78u, 127u}) {
+                aurora::tex::AstcF16 v{};
+                if (aurora::tex::decode_astc_hdr_f16(fmt, mix.data(), 0, 0,
+                                                     &v)) {
+                    EXPECT(false,
+                           "ASTC HDR RGBA16F unsupported format rejected");
+                    mok = false;
+                }
+            }
+        }
         EXPECT(mok, "ASTC 3-partition/non-standard/HDR model matrix exact");
         if (mok) {
             std::printf("ok   ASTC 3-partition/non-standard/HDR model bytes "

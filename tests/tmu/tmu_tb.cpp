@@ -126,8 +126,13 @@ struct Level {
 static bool is_volume(const Desc &d) { return (d.flags & (1u << 28)) != 0; }
 static uint32_t wrap_w(const Desc &d) { return (d.flags >> 29) & 3u; }
 static bool is_bc(uint32_t fmt) { return fmt >= 4 && fmt <= 11; }
-static bool is_astc(uint32_t fmt) { return fmt >= 16 && fmt <= 59; }
+static bool is_astc_ldr(uint32_t fmt) { return fmt >= 16 && fmt <= 59; }
+static bool is_astc_f16(uint32_t fmt) { return fmt >= 64 && fmt <= 77; }
+static bool is_astc(uint32_t fmt) { return is_astc_ldr(fmt) || is_astc_f16(fmt); }
 static bool is_comp(uint32_t fmt) { return is_bc(fmt) || is_astc(fmt); }
+static uint32_t hdr_f16_format(uint32_t std_fmt) {
+  return 64u + (std_fmt - 16u) / 2u;
+}
 static bool is_depth(uint32_t fmt) { return fmt >= 12 && fmt <= 15; }
 static uint32_t fmt_bpp(uint32_t fmt) {
   return fmt == 12 ? 1 : (fmt == 13 || fmt == 14) ? 2 : 4;
@@ -423,7 +428,9 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t dywBits = 0) {
   const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
   const bool bc = is_bc(d.format);
-  const bool astc = is_astc(d.format);
+  const bool astc_ldr = is_astc_ldr(d.format);
+  const bool hdr_f16 = is_astc_f16(d.format);
+  const bool astc = astc_ldr || hdr_f16;
   const bool comp = bc || astc;
   const bool integer_fmt = d.format == 2 || d.format == 3;
   const bool depth = is_depth(d.format);
@@ -432,7 +439,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   const bool hdr_profile = (d.flags & (1u << 31)) != 0;
   const bool srgb = d.format == 1 || d.format == 5 || d.format == 7 ||
                     d.format == 9 ||
-                    (astc && (d.format & 1u) != 0 && !hdr_profile) ||
+                    (astc_ldr && (d.format & 1u) != 0 && !hdr_profile) ||
                     (d.flags & 1u) != 0;
   const uint32_t bb = comp ? block_bytes(d.format) : 0;
   uint32_t bw = 4, bh = 4;
@@ -485,7 +492,7 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       uint8_t block[16] = {0};
       for (uint32_t i = 0; i < bb; i++) block[i] = mem[p + i];
       aurora::tex::Rgba8 c{};
-      if (astc) {
+      if (astc_ldr) {
         if (!aurora::tex::decode_astc(d.format, block, x % bw, y % bh, &c,
                                       hdr_profile, volume)) {
           std::fprintf(stderr, "FAIL model ASTC decode\n");
@@ -509,7 +516,31 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     if (bpp == 2) return mem[p] | (static_cast<uint32_t>(mem[p + 1]) << 8);
     return mem32(p);
   };
+  auto fetch_f16 = [&](uint32_t x, uint32_t y) {
+    Level l = levelOf(d, 0, layer);
+    const uint64_t p = l.base +
+        static_cast<uint64_t>(y / bh) * l.pitch +
+        static_cast<uint64_t>(x / bw) * 16u;
+    uint8_t block[16] = {0};
+    for (uint32_t i = 0; i < 16; ++i) block[i] = mem[p + i];
+    aurora::tex::AstcF16 c{};
+    if (!aurora::tex::decode_astc_hdr_f16(d.format, block, x % bw, y % bh,
+                                          &c)) {
+      std::fprintf(stderr, "FAIL model ASTC HDR RGBA16F decode\n");
+      failures++;
+    }
+    return std::array<uint32_t, 4>{
+        aurora::tex::astc_half_to_f32(c.r),
+        aurora::tex::astc_half_to_f32(c.g),
+        aurora::tex::astc_half_to_f32(c.b),
+        aurora::tex::astc_half_to_f32(c.a)};
+  };
   if (op == 3) {
+    if (hdr_f16) {
+      const uint32_t x = static_cast<uint32_t>(static_cast<int32_t>(uBits));
+      const uint32_t y = static_cast<uint32_t>(static_cast<int32_t>(vBits));
+      return fetch_f16(x, y);
+    }
     uint32_t z = 0;
     if (volume) {
       if (static_cast<int32_t>(layerBits) < 0 ||
@@ -551,6 +582,15 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   const uint32_t qu = cube ? cubeQu : coord_q16(u, d.wrapU);
   const uint32_t qv = cube ? cubeQv : coord_q16(v, d.wrapV);
   const uint32_t qw = volume ? coord_q16(w, ww) : 0u;
+  if (hdr_f16) {
+    const uint32_t x = clampIndex(
+        static_cast<int64_t>((static_cast<uint64_t>(qu) * d.width) >> 16),
+        d.width);
+    const uint32_t y = clampIndex(
+        static_cast<int64_t>((static_cast<uint64_t>(qv) * d.height) >> 16),
+        d.height);
+    return fetch_f16(x, y);
+  }
 
   // G6.6f derivative conversion shared with the RTL/emulator/RefBackend.
   auto deriv_mag = [](uint32_t bits) -> uint32_t {
@@ -1831,6 +1871,185 @@ int main(int argc, char **argv) {
       Sample rhsf = runTmu(true, 0x900, 0x1, u, v);
       check(rhsf.fault && rhsf.code == 1,
             "ASTC HDR profile with sRGB flag faults code 1");
+    }
+    // G6.6r.6 bounded ASTC HDR RGBA16F readback/sampling breadth: additive
+    // internal formats 64..77 over all 14 standard 2D footprints, nearest
+    // TEX/TLD with exact binary16->binary32 output and loud validation.
+    {
+      uint64_t hfBase = 0x50000;
+      for (const AstcTestBlock &tb : kAstcTestBlocks) {
+        if (tb.fmt < 16 || tb.fmt > 43) continue;
+        uint8_t blk[16];
+        hexblk(tb.hex, blk);
+        const uint32_t addfmt = hdr_f16_format(tb.fmt);
+        Desc dh;
+        dh.base = hfBase; dh.width = tb.bw; dh.height = tb.bh;
+        dh.pitch = 16; dh.format = addfmt;
+        putBlock(dh.base, dh.pitch, 0, 0, 16, blk);
+        writeDesc(0x900, dh);
+        pulseInvalidate();
+        hfBase += 0x100;
+        aurora::tex::AstcF16 probe{};
+        const bool ok = aurora::tex::decode_astc_hdr_f16(
+            addfmt, blk, 0, 0, &probe);
+        if (!ok) {
+          for (int l = 0; l < 4; l++) {
+            std::memcpy(&u[l], &l, 4);
+            std::memcpy(&v[l], &l, 4);
+          }
+          Sample bad = runTmu(true, 0x900, 0x1, u, v);
+          char name[160];
+          std::snprintf(name, sizeof name,
+                        "ASTC HDR RGBA16F negative %s faults", tb.name);
+          check(bad.fault && bad.code == 1, name);
+          continue;
+        }
+        uint32_t mask = 0;
+        int count = static_cast<int>(tb.bw * tb.bh);
+        for (int l = 0; l < 32; l++) {
+          int idx = (count <= 32) ? l : ((l * 2 + (l >> 2)) % count);
+          if (l >= count && count <= 32) break;
+          int x = idx % tb.bw, y = idx / tb.bw;
+          std::memcpy(&u[l], &x, 4);
+          std::memcpy(&v[l], &y, 4);
+          mask |= 1u << l;
+        }
+        char name[160];
+        std::snprintf(name, sizeof name,
+                      "ASTC HDR RGBA16F TLD %s", tb.name);
+        runModelCase(name, dh, true, false, mask, u, v);
+        float fu[4] = {0.0f, 0.13f, 0.69f, 0.999f};
+        float fv[4] = {0.0f, 0.77f, 0.33f, 0.001f};
+        for (int l = 0; l < 4; l++) {
+          std::memcpy(&u[l], &fu[l], 4);
+          std::memcpy(&v[l], &fv[l], 4);
+        }
+        std::snprintf(name, sizeof name,
+                      "ASTC HDR RGBA16F TEX %s", tb.name);
+        runModelCase(name, dh, false, false, 0xf, u, v);
+      }
+      // Random standard-footprint HDR RGBA16F corpus (C++ model vs RTL).
+      {
+        int random_bad = 0, random_valid = 0, random_reject = 0;
+        uint32_t idx = 0;
+        for (const AstcRandomBlock &rb : kAstcRandomBlocks) {
+          if (rb.fmt < 16 || rb.fmt > 43) continue;
+          uint8_t blk[16];
+          hexblk(rb.hex, blk);
+          const uint32_t addfmt = hdr_f16_format(rb.fmt);
+          uint32_t bw = 4, bh = 4;
+          aurora::tex::astc_block_dims(addfmt, &bw, &bh);
+          Desc dr;
+          dr.base = 0x68000 + (idx & 0xfu) * 0x40u;
+          dr.width = bw; dr.height = bh; dr.pitch = 16;
+          dr.format = addfmt;
+          putBlock(dr.base, dr.pitch, 0, 0, 16, blk);
+          writeDesc(0x900, dr);
+          pulseInvalidate();
+          uint32_t ru[32]{}, rv[32]{};
+          for (int l = 0; l < 32; l++) {
+            uint32_t x = static_cast<uint32_t>(l) % bw;
+            uint32_t y = (static_cast<uint32_t>(l) / bw) % bh;
+            std::memcpy(&ru[l], &x, 4);
+            std::memcpy(&rv[l], &y, 4);
+          }
+          aurora::tex::AstcF16 probe{};
+          const bool valid = aurora::tex::decode_astc_hdr_f16(
+              addfmt, blk, 0, 0, &probe);
+          Sample got = runTmu(true, 0x900, 0xffffffffu, ru, rv, 200000);
+          if (!valid) {
+            random_reject++;
+            if (!got.fault || got.code != 1) {
+              if (random_bad < 4)
+                std::printf("FAIL ASTC HDR RGBA16F random reject #%u "
+                            "fmt=%u fault=%d code=%u\n",
+                            idx, addfmt, got.fault ? 1 : 0, got.code);
+              random_bad++;
+            }
+          } else {
+            random_valid++;
+            bool lane_ok = !got.fault;
+            for (int l = 0; l < 32 && lane_ok; l++) {
+              auto want = modelSample(dr, 3, false, ru[l], rv[l]);
+              lane_ok = got.r[l] == want[0] && got.g[l] == want[1] &&
+                        got.b[l] == want[2] && got.a[l] == want[3];
+            }
+            if (!lane_ok) {
+              if (random_bad < 4)
+                std::printf("FAIL ASTC HDR RGBA16F random decode #%u "
+                            "fmt=%u fault=%d code=%u\n",
+                            idx, addfmt, got.fault ? 1 : 0, got.code);
+              random_bad++;
+            }
+          }
+          idx++;
+        }
+        char rname[200];
+        std::snprintf(rname, sizeof rname,
+                      "ASTC HDR RGBA16F random corpus %d blocks "
+                      "(%d valid / %d rejected)",
+                      static_cast<int>(idx), random_valid, random_reject);
+        check(random_bad == 0, rname);
+      }
+      // Descriptor/format/flag negative matrix (all fault code 1).
+      {
+        uint8_t hblk[16];
+        hexblk("53e03e9af9ad02fb5e381fcdfc56817d", hblk);
+        Desc base;
+        base.base = 0x70000; base.width = 4; base.height = 4;
+        base.pitch = 16; base.format = 64;
+        putBlock(base.base, base.pitch, 0, 0, 16, hblk);
+        struct F16Neg { const char *what; Desc d; };
+        std::vector<F16Neg> negs;
+        auto addneg = [&](const char *what, Desc d) {
+          negs.push_back({what, d});
+        };
+        Desc t;
+        t = base; t.format = 60;
+        addneg("ASTC HDR RGBA16F reserved format 60 faults code 1", t);
+        t = base; t.format = 63;
+        addneg("ASTC HDR RGBA16F reserved format 63 faults code 1", t);
+        t = base; t.format = 78;
+        addneg("ASTC HDR RGBA16F format 78 faults code 1", t);
+        t = base; t.flags = 1u << 31;
+        addneg("ASTC HDR RGBA16F bit31 profile flag faults code 1", t);
+        t = base; t.flags = 1u << 0;
+        addneg("ASTC HDR RGBA16F sRGB flag faults code 1", t);
+        t = base; t.flags = 1u << 1;
+        addneg("ASTC HDR RGBA16F trilinear flag faults code 1", t);
+        t = base; t.filter = 1;
+        addneg("ASTC HDR RGBA16F linear filter faults code 1", t);
+        t = base; t.mipCount = 2;
+        addneg("ASTC HDR RGBA16F multi-mip faults code 1", t);
+        t = base; t.flags = 1u << 7; t.layerCount = 1;
+        addneg("ASTC HDR RGBA16F arrayed faults code 1", t);
+        t = base; t.flags = 1u << 27; t.layerCount = 6;
+        addneg("ASTC HDR RGBA16F cube faults code 1", t);
+        t = base; t.flags = 1u << 28; t.layerCount = 1;
+        addneg("ASTC HDR RGBA16F volume faults code 1", t);
+        t = base; t.flags = 1u << 4;
+        addneg("ASTC HDR RGBA16F anisotropy faults code 1", t);
+        for (const F16Neg &ng : negs) {
+          writeDesc(0x900, ng.d);
+          pulseInvalidate();
+          for (int l = 0; l < 4; l++) {
+            std::memcpy(&u[l], &l, 4);
+            std::memcpy(&v[l], &l, 4);
+          }
+          Sample r = runTmu(true, 0x900, 0x1, u, v);
+          check(r.fault && r.code == 1, ng.what);
+        }
+        // Dual-plane block under a valid HDR RGBA16F descriptor faults.
+        uint8_t dblk[16];
+        hexblk("418491293ca451b865cc01c0cc33cc33", dblk);
+        Desc dd = base;
+        putBlock(dd.base, dd.pitch, 0, 0, 16, dblk);
+        writeDesc(0x900, dd);
+        pulseInvalidate();
+        Sample rd = runTmu(true, 0x900, 0x1, u, v);
+        check(rd.fault && rd.code == 1,
+              "ASTC HDR RGBA16F dual-plane block faults code 1");
+      }
     }
   }
   writeDesc(0x900, d);

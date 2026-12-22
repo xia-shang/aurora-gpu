@@ -1990,9 +1990,12 @@ class _Sim:
         hdr_profile = bool(flags & (1 << 31))
         integer = bc.is_integer(fmt)
         astc_fmt = astc.is_astc(fmt)
-        compressed = bc.is_compressed(fmt) or astc_fmt
-        block_bytes = (16 if astc_fmt else bc.block_bytes(fmt)) if compressed else 0
-        if astc_fmt:
+        astc_hdr_f16 = astc.is_astc_hdr_f16(fmt)
+        astc_any = astc_fmt or astc_hdr_f16
+        compressed = bc.is_compressed(fmt) or astc_any
+        block_bytes = ((16 if astc_any else bc.block_bytes(fmt))
+                       if compressed else 0)
+        if astc_any:
             bw, bh = astc.block_dims(fmt)
         else:
             bw = bh = 4
@@ -2007,12 +2010,13 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX descriptor is invalid (1..4096, filter 0/1, "
                          "wrap 0..3)")
-        if fmt > 59:
+        if fmt > 77 or 60 <= fmt <= 63:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX format {fmt} is not supported (RGBA8_UNORM=0, "
                          "RGBA8_SRGB=1, RGBA8_UINT=2, RGBA8_SINT=3, "
                          "BC1..BC5=4..11, R8=12, R16=13, D16=14, D32=15, "
-                         "ASTC 2D footprints=16..59; 60..63 reserved)")
+                         "ASTC 2D footprints=16..59; 60..63 reserved; ASTC "
+                         "HDR RGBA16F=64..77)")
         if hdr_profile and (not astc_fmt or (fmt & 1) != 0):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX ASTC HDR-profile flag requires an even (UNORM) "
@@ -2020,6 +2024,9 @@ class _Sim:
         if volume and hdr_profile:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX ASTC HDR profile is not supported for volumes")
+        if volume and astc_hdr_f16:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX ASTC HDR RGBA16F is not supported for volumes")
         row_bytes = ((((width + bw - 1) // bw) * block_bytes)
                      if compressed else width * bpp)
         if pitch < row_bytes:
@@ -2063,6 +2070,16 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip count {mips} exceeds the 4096-level "
                          "ladder (max 13)")
+        if astc_hdr_f16:
+            if (filt != 0 or (flags & ((1 << 0) | (1 << 1) |
+                                       (1 << 6) | (1 << 7) | (1 << 27) |
+                                       (1 << 31))) != 0 or
+                    mips > 1 or txl or grad or aniso_code != 0 or
+                    layer_count_raw != 0):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX ASTC HDR RGBA16F needs nearest filtering, "
+                             "one mip level, 2D TEX/TLD only and no "
+                             "sRGB/compare/aniso/profile/array/cube flags")
         if mip_stride != 0 and mip_stride % 4 != 0:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
@@ -2267,6 +2284,15 @@ class _Sim:
                             FaultCode.ILLEGAL_INSTRUCTION,
                             f"ASTC block at mip {i} ({x // bw},{y // bh}): "
                             f"{exc}", lane)
+                if astc_hdr_f16:
+                    try:
+                        return astc.decode_hdr_f16(
+                            fmt, rawblk, x % bw, y % bh)
+                    except astc.AstcError as exc:
+                        raise _Fault(
+                            FaultCode.ILLEGAL_INSTRUCTION,
+                            f"ASTC HDR RGBA16F block at mip {i} "
+                            f"({x // bw},{y // bh}): {exc}", lane)
                 return bc.decode(fmt, rawblk, (y & 3) * 4 + (x & 3))
             addr = texel_addr(i, x, y, layer, z)
             if addr < 0 or addr + 4 > len(self.memory):
@@ -2815,7 +2841,10 @@ class _Sim:
                                  f"TLD texel ({x},{y}) outside "
                                  f"{width}x{height}", lane)
                 c = texel(0, x, y, lane, layer, z)
-                out = [encode(v) for v in c]
+                if astc_hdr_f16:
+                    out = [astc.half_to_f32_bits(v) for v in c]
+                else:
+                    out = [encode(v) for v in c]
             else:
                 u_bits = (
                     self._read_reg(warp, lane, inst.ra, inst.ra_uni) & MASK32)
@@ -2868,6 +2897,13 @@ class _Sim:
                         out = [encode(v) for v in border_rgba()]
                     else:
                         out = list(border_rgba())
+                elif astc_hdr_f16:
+                    quh = coord_q16(u, wrap_u)
+                    qvh = coord_q16(v, wrap_v)
+                    xh = clamp_index((quh * width) >> 16, width)
+                    yh = clamp_index((qvh * height) >> 16, height)
+                    ch = texel(0, xh, yh, lane, 0)
+                    out = [astc.half_to_f32_bits(v) for v in ch]
                 else:
                     qu = cube_qu if cube else coord_q16(u, wrap_u)
                     qv = cube_qv if cube else coord_q16(v, wrap_v)
