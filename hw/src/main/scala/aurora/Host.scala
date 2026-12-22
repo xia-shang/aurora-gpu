@@ -1968,6 +1968,36 @@ object HostRegs {
   val MEMHINT_DMA_WRITE_REQS = 0x28c0 // RO emitted DMA COPY/FILL write hints
   val MEMHINT_END = 0x28c4
 
+  // G4.4.4c opt-in bounded ATS/PRI-style page-request and invalidation
+  // service window (0x28c4..0x28ff, 15 32-bit registers; last word 0x28fc,
+  // end sentinel 0x2900). It occupies the assigned free reservation directly
+  // after MEMHINT (ends 0x28c4) and is disjoint from every earlier window.
+  // Default builds elaborate no module, read zero in this window and ignore
+  // writes; the opt-in `AURORA_ATS_PRI=1` profile elaborates `AtsPri` with
+  // `ATSPRI_CTL.bit0` reset clear and coordinates PRGI invalidations with the
+  // SharedMmu/TlbInvalidation/graphics/device-IOMMU flush paths. See
+  // docs/mmu-integration.md §12.
+  val ATSPRI_BASE = 0x28c4
+  val ATSPRI_CAP = 0x28c4             // RO capability/geometry/version
+  val ATSPRI_CTL = 0x28c8             // RW bit0 enable, bit1 hold, bit2 IRQ en
+  val ATSPRI_DOORBELL = 0x28cc        // W1P bit0 enqueue current descriptor
+  val ATSPRI_DESC = 0x28d0            // RW opcode/access/perm/form/scope/
+                                      //    ASID/VMID/user/reserved
+  val ATSPRI_VA_LO = 0x28d4           // RW descriptor VA[31:0]
+  val ATSPRI_VA_HI = 0x28d8           // RW descriptor VA[63:32]
+  val ATSPRI_RANGE_TIMEOUT = 0x28dc   // RW [7:0] pages, [23:8] timeout,
+                                      //    [27:24] max retries, [31:28] rsvd
+  val ATSPRI_STATUS = 0x28e0          // RO en/busy/idle/hold/irq/retry/state
+  val ATSPRI_QUEUE = 0x28e4           // RO count/tail/head/peak
+  val ATSPRI_COMPLETED = 0x28e8       // RO retired descriptors
+  val ATSPRI_COUNTERS = 0x28ec        // RO PRG/PRGI ok, timeouts, retries
+  val ATSPRI_EVENTS = 0x28f0          // RO faults, rejects, backpressure, stale
+  val ATSPRI_LAST_COMPLETION = 0x28f4 // RO seq/op/scope/resp/stale/epoch
+  val ATSPRI_LAST_FAULT = 0x28f8      // RO code/seq/op/scope/terminal/attempt
+  val ATSPRI_IRQ = 0x28fc             // RW mask [1:0], W1C pending [9:8]
+  val ATSPRI_END = 0x2900
+  val ATSPRI_CAP_VALUE = 0x014004ff
+
   // G4.4.4a opt-in bounded cross-engine coherent I/O invalidation and fence
   // broadcast coordinator window (0x25a0..0x25ff, 24 registers). Disjoint
   // from the A2h doorbell/MSI window (ends 0x2540), the G6.6q.3 shared L0T

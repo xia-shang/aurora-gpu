@@ -128,11 +128,26 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 > Details and limits (no ATS/PRI/scanout/48-bit VA) are in
 > `docs/mmu-integration.md` §12.
 
+> **G4.4.4c bounded ATS/PRI page-request and invalidation service** adds
+> opt-in `AuroraConfig.atsPri`/`AURORA_ATS_PRI=1` (separate profile requiring
+> `sharedMmu` and `tlbInvalidation`) with host window `ATSPRI_*`
+> (`0x28c4..0x28ff`, 15 words): a four-entry FIFO of PRG page-request and
+> PRGI page-request-group invalidation descriptors with ASID/VMID/VA/
+> permission/access/form/scope validation, ordered PRG responses, explicit
+> backpressure/capacity and peak occupancy, timeout/retry/terminal-fault and
+> stale-epoch evidence, completion/fault IRQ mask/W1C, and PRGI invalidation
+> broadcasts coordinated with the SharedMmu, TlbInvalidation, CP/CU/graphics
+> and device-IOMMU flush paths (serialized with TlbInvalidation start
+> priority). Default builds instantiate nothing, read the window zero and
+> preserve every cycle/ABI contract; details and honest limits (no PCIe TLPs,
+> real host IOMMU, 48-bit VA or scanout translation) are in
+> `docs/mmu-integration.md` §14.
+
 ## 1. Status
 | Area | Current RTL (this revision) | Target |
 |---|---|---|
 | Translation | Sv39 on global LSU accesses and instruction fetch when `useMmu=true` and `MMU_ENABLE=1`; **A1a** per-context Sv39 on CP ring/descriptor/TIMESTAMP when `CP_CTX_PT_ENABLE=1` with `ptEnable=0` physical bypass; **A5b/A5c** CP COPY/FILL descriptor/list-entry and line translation through the same CP-VM record with `0x4a`/`0x5a`/`0x5b` faults; shared/constant physical; code VA is 32-bit | 48-bit VA container, 40-bit PA |
-| MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master, one MMU port shared by LSU/fetch through a round-robin arbiter; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment + G4.4b fetch). **A1a** adds a private CP-VM 32-entry TLB + 8-entry PWC/walker with PTE reads on the shared L2 (`CP_VM_*` window `0x1600..0x1633`). **A1d** opt-in (`sharedMmu=true`) replaces the per-engine units with one shared 64-entry TLB / 16-entry PWC / walker service shared by CP and all CUs, tagged by ASID(PASID)+VMID and provenance context/engine, with drain-and-broadcast flush-all/by-ASID/by-VMID (`SH_MMU_*` window `0x1880..0x18eb`, including `SH_MMU_FAULT_MCU` for the opt-in MCU shared path); **G4.4.4b** opt-in `mcuSharedMmu` adds an MCU engine port (ASID=PASID, VMID/context tags, engine=3). **G4.4 two-stage slice** adds opt-in `TwoStageMmu` on the per-engine graphics translator: stage-1 VA->GPA and stage-2 GPA->HPA with separate walkers/TLB/PWC, stage-attributed faults (codes 0..8 + 10 config/11 range), flush-all/by-ASID/stage-2-only, and `TS_MMU_*` host window `0x1d80..0x1def`. **G4.4.3 nested continuation** adds opt-in (`TS_MMU_CTL` bit1) stage-1 PTE GPA->HPA fetches through the stage-2 walker/TLB/PWC with stage-attributed PTE-fetch faults and code 12 nested-without-stage-2 rejection. **G4.4 continuation** adds opt-in `TlbInvalidation` (`DTLB_*` `0x2100..0x215f`): four-entry global/VMID/ASID/VA-range queue, timeout/retry/stale-epoch/IRQ/completion evidence, exact shared VA-range TLB span matching, conservative PWC drop and device-IOMMU flush ack. Remaining: PCIe-class page-request transport, two-stage on every engine, hardware A/D; default fast build stays per-engine/cycle-identical |
+| MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master, one MMU port shared by LSU/fetch through a round-robin arbiter; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment + G4.4b fetch). **A1a** adds a private CP-VM 32-entry TLB + 8-entry PWC/walker with PTE reads on the shared L2 (`CP_VM_*` window `0x1600..0x1633`). **A1d** opt-in (`sharedMmu=true`) replaces the per-engine units with one shared 64-entry TLB / 16-entry PWC / walker service shared by CP and all CUs, tagged by ASID(PASID)+VMID and provenance context/engine, with drain-and-broadcast flush-all/by-ASID/by-VMID (`SH_MMU_*` window `0x1880..0x18eb`, including `SH_MMU_FAULT_MCU` for the opt-in MCU shared path); **G4.4.4b** opt-in `mcuSharedMmu` adds an MCU engine port (ASID=PASID, VMID/context tags, engine=3). **G4.4 two-stage slice** adds opt-in `TwoStageMmu` on the per-engine graphics translator: stage-1 VA->GPA and stage-2 GPA->HPA with separate walkers/TLB/PWC, stage-attributed faults (codes 0..8 + 10 config/11 range), flush-all/by-ASID/stage-2-only, and `TS_MMU_*` host window `0x1d80..0x1def`. **G4.4.3 nested continuation** adds opt-in (`TS_MMU_CTL` bit1) stage-1 PTE GPA->HPA fetches through the stage-2 walker/TLB/PWC with stage-attributed PTE-fetch faults and code 12 nested-without-stage-2 rejection. **G4.4 continuation** adds opt-in `TlbInvalidation` (`DTLB_*` `0x2100..0x215f`): four-entry global/VMID/ASID/VA-range queue, timeout/retry/stale-epoch/IRQ/completion evidence, exact shared VA-range TLB span matching, conservative PWC drop and device-IOMMU flush ack. **G4.4.4c** opt-in `AtsPri` (`ATSPRI_*` `0x28c4..0x28ff`) adds a four-entry PRG/PRGI page-request/invalidation queue with ASID/VMID/VA/permission/access/form validation, ordered responses, backpressure/timeout/retry/stale/IRQ evidence and serialized flush coordination with `SharedMmu`/`TlbInvalidation`/CP/CU/graphics/device-IOMMU (bounded local service; no PCIe TLPs). Remaining: PCIe-class page-request transport/real host IOMMU, two-stage on every engine, hardware A/D; default fast build stays per-engine/cycle-identical |
 | Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; **G4.4.4b** opt-in (`AURORA_MCU_SHARED_MMU=1`) allows `IOMMU_CTL` bit1 shared-MMU mode using the top-level hierarchy with explicit ASID/VMID tags, coordinated flush/root-reload invalidation and engine=3 fault attribution (`SH_MMU_FAULT_MCU`), while the default legacy private path and bypass stay unchanged; unsupported modes/widths fault codes 10/11/1. **A1a** gives the CP its own per-context translation unit (§3.7 of `docs/mmu-integration.md`) and **A5b/A5c** COPY/FILL uses it for descriptor/list-entry reads and source/destination lines, while rasterizer/ROP and a future independent DMA/copy master remain physical. G4.5 first increment + G4.4.4b opt-in | Shared system MMU for every GPU engine, ATS/PRI, remote device-TLB shootdown, nested two-stage across engines (bounded graphics-path two-stage slice landed) |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | **G3.5 v2 first increment + G3.5d opt-in sector fills:** 32 KiB **2-way set-associative**, 64 B lines with two 32 B sector-valid bits, exact LRU, four MSHR fill entries (same-line merge + hit-under-miss), 512-bit port, write-through/no-write-allocate, request queue that accepts work during a fill (`AuroraConfig.l1Ways/l1MshrEntries`). `AuroraConfig.sectorFill` (`AURORA_SECTOR_FILL=1`, default false) adds bounded sector-granular fill MSHRs, request/response sector masks, in-place sector upgrades, per-sector poisoning and late-sector replay. The line stays 64 B because the L1/L2 transfer ABI is one 512-bit transaction | 32–64 KiB, 128 B lines/32 B sectors, write-back option, tag/data banking |
@@ -1044,13 +1059,52 @@ invalidate MCU entries in the same TLB/PWC.
 
 **Honest gaps.** This is a bounded maintenance coordinator over the existing
 single-L2 path, not a coherent fabric: no per-line ownership/sharing protocol,
-no CPU-cache/peer-device coherence, no ATS/PRI page-request transport, no full
-scanout translation, no 48-bit
+no CPU-cache/peer-device coherence, no PCIe-class ATS/PRI page-request
+transport (the opt-in bounded local `AtsPri` service in §3.4b is a local
+validation/response/invalidation slice, not a TLP/host-IOMMU transport), no
+full scanout translation, no 48-bit
 VA/four-level container, no two-stage translation on CP/CU/MCU, no DMA/copy
 or scanout translation, and no weak/TSO visibility model. FLUSH and FENCE
 share the same L2 writeback+invalidate path (FENCE additionally publishes its
 sequence and has its own counter); the CU-group handshake supports multiple
 CUs but only the default 1-CU build is exercised by the full-RTL differential.
+
+### 3.4b Bounded ATS/PRI page-request and invalidation service (G4.4.4c)
+
+**G4.4.4c** adds an opt-in bounded local ATS/PRI-style service (`AtsPri`,
+`AuroraConfig.atsPri`, `AURORA_ATS_PRI=1`, separate profile requiring
+`sharedMmu` and `tlbInvalidation`) with host window `ATSPRI_*`
+(`0x28c4..0x28ff`) documented in `docs/mmu-integration.md` §14. A
+four-entry FIFO accepts PRG page-request descriptors and PRGI
+page-request-group invalidation descriptors. The descriptor carries opcode,
+access (read/write/exec), permission bits (R/W/X/U), request/response form,
+PRGI scope (global/VMID/ASID/VA-range), 9-bit ASID, 8-bit VMID, user
+privilege, a low 39-bit canonical 4 KiB-aligned VA range of 1..64 pages, a
+wait timeout and a retry budget. Validation rejects disabled doorbells,
+unsupported form/opcode/access, malformed descriptor/range, bad permissions,
+privilege mismatch, denied access and queue-full loudly with exact
+`LAST_FAULT` evidence and no queue/sequence movement.
+
+PRG descriptors produce head-only FIFO-ordered responses through the modeled
+response handshake; hold/backpressure cycles are counted and expire into
+timeout/retry or a terminal response-failure fault. PRGI descriptors emit
+global/VMID/ASID/VA-range invalidation pulses into the same CP/CU/graphics/
+SharedMmu/device-IOMMU flush paths as `TlbInvalidation`, wait for the
+consolidated device-IOMMU/shared applied-flush acknowledgement while counting
+drain backpressure, and suppress stale non-global descriptors queued behind a
+completed global invalidation. `TlbInvalidation` owns start priority
+(`startBlock`/`invActive` serialize the two queues) and `AtsPri` waits for its
+own response/flush completion in order. Reset leaves `CTL.enable=0`; flag-off
+builds instantiate no module, add no ports, read the window zero and ignore
+writes, preserving every default cycle/ABI contract. PRG is a bounded local
+validation/response service (no page-table walk or translated address); there
+is no PCIe TLP transport, real host IOMMU, 48-bit VA or scanout translation.
+
+**Evidence.** Independent cycle-level model `tests/atspr/model.py` + unit
+tests `tests/test_atspr.py`; directed Verilator bench
+`tests/atspr/run_atspr.py`; full-RTL model differential and wired flush/DTLB
+coordination in `tests/run_atspr_sim.py`; details in
+`docs/06-verification.md`.
 
 ### 3.5 L1D v2 (G3.5 first increment)
 

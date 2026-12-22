@@ -120,6 +120,8 @@ class TlbInvalidation(c: AuroraConfig) extends Module {
     val localBusy = Input(Bool())
     /** Consolidated one-cycle client/device acknowledgement. */
     val localAck = Input(Bool())
+    /** Queue or active invalidation busy (used to serialize other services). */
+    val busy = Output(Bool())
     /** Level interrupt output (gated by CTL.irqEnable and IRQ mask). */
     val irq = Output(Bool())
   })
@@ -407,6 +409,7 @@ class TlbInvalidation(c: AuroraConfig) extends Module {
   irqPend := (irqPend & ~irqClearMask) | irqSetMask
 
   io.irq := ctlIrqEnable && (irqPend & irqMask).orR
+  io.busy := (state =/= sIdle) || (qCount =/= 0.U)
 
   // ------------------------------------------------------------- reads
   val statusWord = Cat(

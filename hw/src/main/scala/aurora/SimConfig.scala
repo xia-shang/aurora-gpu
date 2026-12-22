@@ -113,12 +113,20 @@ object SimConfig {
     val simTexMmu = sys.env.get("AURORA_TEX_MMU")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simUseMmu = simSharedMmu || simMcuSharedMmu || simTexMmu ||
+      sys.env.get("AURORA_ATS_PRI")
+      .exists(v => v == "1" || v == "true" || v == "TRUE") ||
       sys.env.get("AURORA_USE_MMU")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G4.4 continuation: opt-in bounded remote/device-TLB invalidation
     // protocol (`AURORA_TLB_INV=1`). Default false keeps the module, its host
     // window and every existing cycle contract out of the default build.
     val simTlbInv = sys.env.get("AURORA_TLB_INV")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G4.4.4c opt-in bounded ATS/PRI page-request/invalidation service
+    // (`AURORA_ATS_PRI=1`). Separate profile: it implies the shared MMU and
+    // device-TLB invalidation hierarchy it coordinates with, and leaves the
+    // default build with no module, no host window state and no extra ports.
+    val simAtsPri = sys.env.get("AURORA_ATS_PRI")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G4.4.4a opt-in bounded cross-engine coherent I/O invalidation/fence
     // broadcast coordinator (`AURORA_COH_IO=1`). Default false keeps the
@@ -187,10 +195,11 @@ object SimConfig {
       rfBanks = simRfBanks, operandCollectorEntries = simRfCollectorEntries,
       scalarExport = simScalarExport,
       useMmu = simUseMmu,
-      sharedMmu = simSharedMmu || simMcuSharedMmu,
+      sharedMmu = simSharedMmu || simMcuSharedMmu || simAtsPri,
       mcuSharedMmu = simMcuSharedMmu,
       textureMmu = simTexMmu,
-      tlbInvalidation = simTlbInv,
+      tlbInvalidation = simTlbInv || simAtsPri,
+      atsPri = simAtsPri,
       cohIo = simCohIo,
       ropWide = simRopWide,
       ropAtom = simRopAtom,

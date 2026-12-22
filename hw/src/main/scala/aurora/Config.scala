@@ -171,6 +171,14 @@ case class AuroraConfig(
       * no module is instantiated, the window reads zero and every existing
       * translation and cycle contract is bit-identical. */
     tlbInvalidation: Boolean = false,
+    /** G4.4.4c: opt-in bounded ATS/PRI-style page-request and invalidation
+      * service (`AURORA_ATS_PRI=1`, separate profile). When true [[AtsPri]]
+      * and its host window (`ATSPRI_*`, `0x28c4..0x28ff`) are elaborated and
+      * coordinate PRGI invalidations with the shared MMU and device-TLB
+      * invalidation hierarchy. Requires `sharedMmu`, `tlbInvalidation` and
+      * `useMmu`; default false instantiates nothing, reads zero in the window
+      * and leaves every checked-in cycle/ABI contract unchanged. */
+    atsPri: Boolean = false,
     /** G4.4.4a: opt-in bounded cross-engine coherent I/O invalidation and
       * fence broadcast coordinator (`AURORA_COH_IO=1`). When true
       * [[CohIoCoordinator]] and its host window (`COH_IO_*`,
@@ -369,6 +377,19 @@ case class AuroraConfig(
   require(!textureMmu || useMmu, "textureMmu requires useMmu=true")
   require(!textureMmu || !sharedL0i,
     "textureMmu does not support sharedL0i (separate opt-in fetch profile)")
+  require(!atsPri || useMmu, "atsPri requires useMmu=true")
+  require(!atsPri || sharedMmu,
+    "atsPri requires sharedMmu=true (shared translation hierarchy)")
+  require(!atsPri || tlbInvalidation,
+    "atsPri requires tlbInvalidation=true (device-TLB invalidation queue)")
+  require(!atsPri || !textureMmu,
+    "atsPri is a separate opt-in profile; unsupported with textureMmu")
+  require(!atsPri || !cohIo,
+    "atsPri is a separate opt-in profile; unsupported with cohIo")
+  require(!atsPri || !mcuSharedMmu,
+    "atsPri is a separate opt-in profile; unsupported with mcuSharedMmu")
+  require(!atsPri || !scalarExport,
+    "atsPri is a separate opt-in profile; unsupported with scalarExport")
   require(sharedL1tWays == 1 || sharedL1tWays == 2 || sharedL1tWays == 4,
     "sharedL1tWays must be 1, 2 or 4")
   require(sharedL1tMshrEntries >= 2 && sharedL1tMshrEntries <= 8,

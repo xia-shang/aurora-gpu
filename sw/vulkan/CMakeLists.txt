@@ -1932,6 +1932,38 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G4.4.4c bounded opt-in ATS/PRI page-request and invalidation service
+  # directed Verilator bench (`AtsPri`): validation fault matrix, ordered
+  # PRG responses/capacity/backpressure, PRGI scopes/flush ack, stale epoch,
+  # timeout/retry/terminal and IRQ semantics. Skips (77) without Verilator.
+  add_test(NAME atspr_unit
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/atspr/run_atspr.py"
+            --skip-if-missing)
+  set_tests_properties(atspr_unit PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
+  # G4.4.4c full-RTL ATS/PRI test on the default simulator (disabled window
+  # reads zero/ignores writes) or the opt-in `AURORA_ATS_PRI=1` simulator
+  # (Phase A model differential + Phase B SharedMmu/CP/graphics/DTLB wired
+  # coordination). Skips (77) when the simulator is absent.
+  add_test(NAME atspr_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_atspr_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(atspr_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G4.4.4c opt-in ATS/PRI full-RTL differential on the dedicated
+  # `AURORA_ATS_PRI=1` build (`build/obj_dir_atspr/aurora_sim`).
+  add_test(NAME atspr_opt_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_atspr_sim.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_atspr/aurora_sim"
+            --skip-if-missing)
+  set_tests_properties(atspr_opt_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G4.4.4a bounded cross-engine coherent I/O invalidation/fence coordinator
   # directed Verilator bench (`CohIoCoordinator`): host window, ordered
   # CP/CU/MCU/DMA acks, L2 writeback flush ordering, stale epochs,
