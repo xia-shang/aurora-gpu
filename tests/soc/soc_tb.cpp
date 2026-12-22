@@ -21,9 +21,24 @@ static constexpr uint32_t STATUS_WORD_ADDR = 0x00003000u;
 // Firmware-published G7 multi-ring evidence block (sw/soc/main.c).
 static constexpr uint32_t RING_EVIDENCE = 0x00003100u;
 static constexpr uint32_t GPU_A = 0x00010000u;
+static constexpr uint32_t GPU_B = 0x00010080u;
 static constexpr uint32_t GPU_C = 0x00011000u;
 static constexpr uint32_t GPU_KERNEL_CODE = 0x00040000u;
+static constexpr uint32_t GPU_FAULT_CODE = 0x00041000u;
 static constexpr uint32_t GPU_ELEMS = 32u;
+static constexpr uint32_t FAULT_EVIDENCE = 0x00003500u;
+static constexpr uint32_t CP_RUN1_C = 0x00018000u;
+static constexpr uint32_t CP_RUN2_C = 0x00018100u;
+static constexpr uint32_t CP_RUN3_C = 0x00018200u;
+static constexpr uint32_t CP_RING_VA = 0x40000000u;
+static constexpr uint32_t CP_DESC_VA = 0x40001000u;
+static constexpr uint32_t DMA_SRC = 0x00030000u;
+static constexpr uint32_t DMA_DST = 0x00031000u;
+static constexpr uint32_t DMA_RING = 0x00032000u;
+static constexpr uint32_t DMA_CQ = 0x00033000u;
+static constexpr uint32_t DMA_RECOVER2 = 0x00034000u;
+static constexpr uint32_t DMA_RING_POST = 0x00035000u;
+static constexpr uint32_t DMA_CQ_POST = 0x00036000u;
 // G4.4c two-warp MMU stage output and evidence block.
 static constexpr uint32_t GPU_C2W = 0x00016000u;
 static constexpr uint32_t GPU_ELEMS2W = 64u;
@@ -168,6 +183,10 @@ int main(int argc, char **argv) {
   bool ring_multi = false;
   bool ring_preempt = false;
   bool boot_mcu = false;
+  bool fault_mem = false;
+  bool fault_cp = false;
+  bool fault_mcu = false;
+  bool fault_dma = false;
   bool mmu = false;
   bool uma = false;
   std::string mcu_fw_path = "build/gpu-fw/gpu_fw.bin";
@@ -194,6 +213,14 @@ int main(int argc, char **argv) {
       ring_preempt = true;
     } else if (a == "--boot-mcu") {
       boot_mcu = true;
+    } else if (a == "--fault-mem") {
+      fault_mem = true;
+    } else if (a == "--fault-cp") {
+      fault_cp = true;
+    } else if (a == "--fault-mcu") {
+      fault_mcu = true;
+    } else if (a == "--fault-dma") {
+      fault_dma = true;
     } else if (a == "--mcu-fw" && i + 1 < argc) {
       mcu_fw_path = argv[++i];
     } else if (a == "--mmu") {
@@ -218,6 +245,14 @@ int main(int argc, char **argv) {
       firmware = "build/soc/soc_ring_preempt.bin";
     } else if (boot_mcu) {
       firmware = "build/soc/soc_boot_mcu.bin";
+    } else if (fault_mem) {
+      firmware = "build/soc/soc_fault_mem.bin";
+    } else if (fault_cp) {
+      firmware = "build/soc/soc_fault_cp.bin";
+    } else if (fault_mcu) {
+      firmware = "build/soc/soc_fault_mcu.bin";
+    } else if (fault_dma) {
+      firmware = "build/soc/soc_fault_dma.bin";
     } else if (ring) {
       firmware = "build/soc/soc_ring.bin";
     } else if (mmu) {
@@ -270,7 +305,7 @@ int main(int argc, char **argv) {
                image.size(), (unsigned long long)cycles);
 
   uint32_t mcu_fw_words = 0;
-  if (boot_mcu) {
+  if (boot_mcu || fault_mcu) {
     std::vector<uint8_t> mcu_image;
     if (!load_file(mcu_fw_path, mcu_image)) {
       std::fprintf(stderr, "soc_tb: cannot open GPU MCU firmware %s\n",
@@ -597,6 +632,338 @@ int main(int argc, char **argv) {
                 ok ? "PASS" : "FAIL", exit_code, status, ev[1], ev[3], ev[4],
                 ev[8], ev[17], ev[13], ev[16], ev[24], GPU_ELEMS, GPU_ELEMS,
                 GPU_ELEMS, c_errors, a_errors, (unsigned long long)cycles);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
+
+
+  if (fault_mem) {
+    const uint32_t evn = 40u;
+    uint32_t ev[40] = {0};
+    for (uint32_t i = 0; i < evn; i += 2) {
+      uint64_t pair = dbg_read_value(FAULT_EVIDENCE + i * 4u);
+      ev[i] = uint32_t(pair & 0xffffffffu);
+      ev[i + 1] = uint32_t(pair >> 32);
+    }
+    unsigned ev_errors = 0;
+    auto chk_ev = [&](uint32_t idx, uint32_t want) {
+      if (ev[idx] != want) {
+        if (ev_errors < 12) {
+          std::fprintf(stderr, "soc_tb: fault-mem ev[%u]=0x%08x want 0x%08x\n",
+                       idx, ev[idx], want);
+        }
+        ++ev_errors;
+      }
+    };
+    chk_ev(0, 0x47384201u); chk_ev(1, 0u); chk_ev(2, 0u);
+    chk_ev(3, 0u); chk_ev(4, 1u); chk_ev(5, 0u); chk_ev(6, 0u);
+    chk_ev(7, 1u); chk_ev(8, 1u); chk_ev(9, 1u); chk_ev(10, 0u);
+    chk_ev(11, 1u); chk_ev(12, 0u); chk_ev(13, 1u); chk_ev(14, 1u);
+    chk_ev(15, 16u); chk_ev(16, 0u); chk_ev(17, 0u); chk_ev(18, 0u);
+    chk_ev(19, 0u); chk_ev(20, 1u); chk_ev(21, 0u); chk_ev(22, 1u);
+    chk_ev(23, 1u); chk_ev(24, 1u); chk_ev(25, 0u); chk_ev(26, 4u);
+    chk_ev(27, 1u); chk_ev(28, 3u); chk_ev(29, 0u); chk_ev(30, 1u);
+    chk_ev(31, 0u); chk_ev(32, 1u); chk_ev(33, 0u); chk_ev(34, 1u);
+    chk_ev(35, 0u); chk_ev(36, 18u); chk_ev(37, 142u); chk_ev(38, 0xc0deu);
+    chk_ev(39, 0u);
+    unsigned a_errors = 0, b_errors = 0, c_errors = 0;
+    for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
+      if (dbg_read_u32(GPU_A + i * 4u) != (i * 3u + 7u)) ++a_errors;
+      if (dbg_read_u32(GPU_B + i * 4u) != (i + 11u)) ++b_errors;
+      if (dbg_read_u32(GPU_C + i * 4u) != (i * 4u + 18u)) ++c_errors;
+    }
+    bool ok = got_exit && exit_code == 0x600D0000u &&
+              ((status >> 16) == 0x600Du) &&
+              uart.find("FAULT MEM L2 OK\n") != std::string::npos &&
+              ev_errors == 0 && a_errors == 0 && b_errors == 0 &&
+              c_errors == 0;
+    std::printf("soc_tb: %s (mode=fault-mem exit=0x%08x status=0x%08x "
+                "cpu_unmapped=%u/%u base_errors=%u single_corr=%u "
+                "single_unc=%u single_fault=%u single_scrub=%u/%u/%u "
+                "single_errors=%u double_unc=%u double_corr=%u "
+                "double_fault=%u double_l2=%u double_errors=%u "
+                "double_scrub=%u/%u double_clear=%u double_recover=%u "
+                "scrub_fault=%u scrub_comp=%u scrub_repair=%u "
+                "scrub_bit=%u scrub_clear=%u scrub_errors=%u "
+                "policy_status=%u policy_count=%u policy_last=%u "
+                "policy_clear=%u policy_valid=%u policy_restore=%u "
+                "coh_ok=%u coh_errors=%u flush_inv=%u legacy_errors=%u "
+                "evidence=%u words=136 cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status, ev[1], ev[2],
+                ev[3], ev[4], ev[5], ev[6], ev[7], ev[8], ev[9], ev[10],
+                ev[11], ev[12], ev[13], ev[14], ev[15], ev[16], ev[17],
+                ev[18], ev[19], ev[20], ev[21], ev[22], ev[23], ev[24],
+                ev[25], ev[26], ev[27], ev[28], ev[29], ev[30], ev[31],
+                ev[32], ev[33], ev[34], ev[35], evn,
+                (unsigned long long)cycles);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
+
+  if (fault_cp) {
+    const uint32_t evn = 64u;
+    uint32_t ev[64] = {0};
+    for (uint32_t i = 0; i < evn; i += 2) {
+      uint64_t pair = dbg_read_value(FAULT_EVIDENCE + i * 4u);
+      ev[i] = uint32_t(pair & 0xffffffffu);
+      ev[i + 1] = uint32_t(pair >> 32);
+    }
+    unsigned ev_errors = 0;
+    auto chk_ev = [&](uint32_t idx, uint32_t want) {
+      if (ev[idx] != want) {
+        if (ev_errors < 16) {
+          std::fprintf(stderr, "soc_tb: fault-cp ev[%u]=0x%08x want 0x%08x\n",
+                       idx, ev[idx], want);
+        }
+        ++ev_errors;
+      }
+    };
+    chk_ev(0, 0x47384202u); chk_ev(1, 4u);
+    chk_ev(2, 0x42u); chk_ev(3, 0u); chk_ev(4, 1u); chk_ev(5, 0u);
+    chk_ev(6, 0u); chk_ev(7, 0u); chk_ev(8, 0x20u); chk_ev(9, 0x90u);
+    chk_ev(10, 0x40u); chk_ev(11, 0u); chk_ev(12, 0xeeu); chk_ev(13, 1u);
+    chk_ev(14, 0u); chk_ev(15, 0u); chk_ev(16, 0x20u); chk_ev(17, 0x90u);
+    chk_ev(18, 0x41u); chk_ev(19, 0u); chk_ev(20, 1u); chk_ev(21, 1u);
+    chk_ev(22, 0u); chk_ev(23, 0u); chk_ev(24, 0x20u); chk_ev(25, 0x90u);
+    chk_ev(26, 0u);
+    chk_ev(27, 0x49u); chk_ev(28, 0u); chk_ev(29, 0u);
+    chk_ev(30, 0x00048001u); chk_ev(31, CP_RING_VA); chk_ev(32, 0u);
+    chk_ev(33, 0x102u); chk_ev(34, CP_RING_VA);
+    chk_ev(35, 0x20u); chk_ev(36, 0x91u);
+    chk_ev(37, 0x4au); chk_ev(38, 0u); chk_ev(39, 1u);
+    chk_ev(40, 0x00048001u); chk_ev(41, CP_DESC_VA); chk_ev(42, 0u);
+    chk_ev(43, 0x102u); chk_ev(44, CP_DESC_VA);
+    chk_ev(45, 0x20u); chk_ev(46, 0x92u); chk_ev(47, 0u);
+    chk_ev(48, 6u); chk_ev(49, 0u); chk_ev(50, GPU_FAULT_CODE + 8u);
+    chk_ev(51, 1u); chk_ev(52, 1u); chk_ev(53, 0u); chk_ev(54, 0u);
+    chk_ev(55, 0x00060001u); chk_ev(56, GPU_FAULT_CODE + 8u);
+    chk_ev(57, 0u); chk_ev(58, 0x20u); chk_ev(59, 0x93u);
+    chk_ev(60, 0u); chk_ev(61, 0x44u); chk_ev(62, 0xc0deu); chk_ev(63, 0u);
+    unsigned run1_errors = 0, run2_errors = 0, run3_errors = 0;
+    unsigned legacy_errors = 0, a_errors = 0, b_errors = 0;
+    for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
+      if (dbg_read_u32(CP_RUN1_C + i * 4u) != (i * 4u + 12u)) ++run1_errors;
+      if (dbg_read_u32(CP_RUN2_C + i * 4u) != (i * 4u + 15u)) ++run2_errors;
+      if (dbg_read_u32(CP_RUN3_C + i * 4u) != (i * 4u + 23u)) ++run3_errors;
+      if (dbg_read_u32(GPU_C + i * 4u) != (i * 4u + 26u)) ++legacy_errors;
+      if (dbg_read_u32(GPU_A + i * 4u) != (i * 3u + 9u)) ++a_errors;
+      if (dbg_read_u32(GPU_B + i * 4u) != (i + 17u)) ++b_errors;
+    }
+    bool ok = got_exit && exit_code == 0x600D0000u &&
+              ((status >> 16) == 0x600Du) &&
+              uart.find("FAULT CP OK\n") != std::string::npos &&
+              ev_errors == 0 && run1_errors == 0 && run2_errors == 0 &&
+              run3_errors == 0 && legacy_errors == 0 && a_errors == 0 &&
+              b_errors == 0;
+    std::printf("soc_tb: %s (mode=fault-cp exit=0x%08x status=0x%08x "
+                "cp_count=%u cfg_code=0x%x cfg_head=0x%x cfg_info=0x%x "
+                "cfg_op=0x%x cfg_addr_lo=0x%x cfg_recover_head=0x%x "
+                "cfg_recover_fence=0x%x cmd_code=0x%x cmd_head=0x%x "
+                "cmd_info=0x%x cmd_op=0x%x cmd_addr_lo=0x%x "
+                "cmd_recover_head=0x%x cmd_recover_fence=0x%x "
+                "desc_code=0x%x desc_head=0x%x desc_info=0x%x desc_op=0x%x "
+                "desc_addr_lo=0x%x desc_recover_head=0x%x "
+                "desc_recover_fence=0x%x desc_errors=%u "
+                "vmr_code=0x%x vmr_head=0x%x vmr_info=0x%x vmr_op=0x%x "
+                "vmr_addr_lo=0x%x vmr_mmu_code=0x%x vmr_mmu_addr=0x%x "
+                "vmr_recover_head=0x%x vmr_recover_fence=0x%x "
+                "vmd_code=0x%x vmd_head=0x%x vmd_info=0x%x vmd_op=0x%x "
+                "vmd_addr_lo=0x%x vmd_mmu_code=0x%x vmd_mmu_addr=0x%x "
+                "vmd_recover_head=0x%x vmd_recover_fence=0x%x "
+                "vmd_errors=%u cu_code=0x%x cu_head=0x%x cu_pc=0x%x "
+                "cu_op=0x%x cu_info=0x%x cu_addr_lo=0x%x cu_window=0x%x "
+                "cu_window_pc=0x%x cu_reset_head=0x%x cu_reset_fence=0x%x "
+                "cu_reset_errors=%u legacy_errors=%u legacy_fence=0x%x "
+                "run1_errors=%u run2_errors=%u run3_errors=%u "
+                "a_errors=%u b_errors=%u evidence=%u words=256 cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status, ev[1], ev[2],
+                ev[3], ev[4], ev[5], ev[6], ev[8], ev[9], ev[10], ev[11],
+                ev[13], ev[12], ev[14], ev[16], ev[17], ev[18], ev[19],
+                ev[21], ev[20], ev[22], ev[24], ev[25], ev[26], ev[27],
+                ev[28], ev[30], ev[29], ev[31], ev[33], ev[34], ev[35],
+                ev[36], ev[37], ev[38], ev[40], ev[39], ev[41], ev[43],
+                ev[44], ev[45], ev[46], ev[47], ev[48], ev[49], ev[50],
+                ev[51], ev[52], ev[53], ev[55], ev[56], ev[58], ev[59],
+                ev[57], ev[60], ev[61], run1_errors, run2_errors,
+                run3_errors, a_errors, b_errors, evn,
+                (unsigned long long)cycles);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
+
+  if (fault_mcu) {
+    const uint32_t evn = 44u;
+    uint32_t ev[44] = {0};
+    for (uint32_t i = 0; i < evn; i += 2) {
+      uint64_t pair = dbg_read_value(FAULT_EVIDENCE + i * 4u);
+      ev[i] = uint32_t(pair & 0xffffffffu);
+      ev[i + 1] = uint32_t(pair >> 32);
+    }
+    unsigned ev_errors = 0;
+    auto chk_ev = [&](uint32_t idx, uint32_t want) {
+      if (ev[idx] != want) {
+        if (ev_errors < 16) {
+          std::fprintf(stderr, "soc_tb: fault-mcu ev[%u]=0x%08x want 0x%08x\n",
+                       idx, ev[idx], want);
+        }
+        ++ev_errors;
+      }
+    };
+    chk_ev(0, 0x47384203u); chk_ev(1, mcu_fw_words);
+    chk_ev(2, 0x5u); chk_ev(3, 0x4u); chk_ev(4, 0u);
+    chk_ev(5, 0u); chk_ev(6, 0x8u); chk_ev(7, 0u); chk_ev(8, 512u);
+    chk_ev(9, 0u); chk_ev(10, 0x3u);
+    if (ev[11] == 0u) ++ev_errors;
+    chk_ev(12, 0x12345678u); chk_ev(13, 0u); chk_ev(14, 0u);
+    chk_ev(15, 0x2468ace0u); chk_ev(16, 0u); chk_ev(17, 0u);
+    if (ev[18] == 0u) ++ev_errors;
+    chk_ev(19, 0u); chk_ev(20, 0u);
+    chk_ev(21, 0xdead0007u); chk_ev(22, 1u); chk_ev(23, 1u);
+    chk_ev(24, 0xffffffffu); chk_ev(25, 1u); chk_ev(26, 1u);
+    chk_ev(27, 0x10000174u); chk_ev(28, 1u); chk_ev(29, 1u);
+    chk_ev(30, 1u); chk_ev(31, 0x101u); chk_ev(32, 1u); chk_ev(33, 1u);
+    chk_ev(34, 0x3u); chk_ev(35, 0x13579bdfu); chk_ev(36, 0u);
+    chk_ev(37, 0u); chk_ev(38, 2u); chk_ev(39, 0u); chk_ev(40, 0x5au);
+    if (ev[41] == 0u) ++ev_errors;
+    chk_ev(42, 0xc0deu); chk_ev(43, 0u);
+    unsigned a_errors = 0, b_errors = 0, c_errors = 0;
+    for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
+      if (dbg_read_u32(GPU_A + i * 4u) != (i * 3u)) ++a_errors;
+      if (dbg_read_u32(GPU_B + i * 4u) != (i + 7u)) ++b_errors;
+      if (dbg_read_u32(GPU_C + i * 4u) != (i * 4u + 7u)) ++c_errors;
+    }
+    bool ok = got_exit && exit_code == 0x600D0000u &&
+              ((status >> 16) == 0x600Du) &&
+              uart.find("FAULT MCU OK\n") != std::string::npos &&
+              ev_errors == 0 && a_errors == 0 && b_errors == 0 &&
+              c_errors == 0;
+    std::printf("soc_tb: %s (mode=fault-mcu exit=0x%08x status=0x%08x "
+                "fw_words=%u trap_status=0x%x trap_irq=0x%x "
+                "trap_heartbeat=%u reset_status=0x%x timeout_status=0x%x "
+                "timeout_out=0x%x timeout_polls=%u cancel_status=0x%x "
+                "boot_status=0x%x heartbeat=%u ping=0x%x/%u/%u "
+                "ping2=0x%x/%u/%u heartbeat_reply=%u/%u/%u "
+                "badop=0x%x/%u/%u badarg=0x%x/%u/%u "
+                "update=0x%x/%u/%u update_last=0x%x/0x%x update_rejected=%u "
+                "boot_count_before=%u warm_status=0x%x warm_ping=0x%x/%u/%u "
+                "boot_count_after=%u legacy_errors=%u legacy_fence=0x%x "
+                "warm_heartbeat=%u a_errors=%u b_errors=%u c_errors=%u "
+                "evidence=%u words=140 cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status, ev[1], ev[2],
+                ev[3], ev[4], ev[5], ev[6], ev[7], ev[8], ev[9], ev[10],
+                ev[11], ev[12], ev[13], ev[14], ev[15], ev[16], ev[17],
+                ev[18], ev[19], ev[20], ev[21], ev[22], ev[23], ev[24],
+                ev[25], ev[26], ev[27], ev[28], ev[29], ev[30], ev[31],
+                ev[32], ev[33], ev[34], ev[35], ev[36], ev[37], ev[38],
+                ev[39], ev[40], ev[41], a_errors, b_errors, c_errors,
+                evn, (unsigned long long)cycles);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
+
+  if (fault_dma) {
+    const uint32_t evn = 40u;
+    uint32_t ev[40] = {0};
+    for (uint32_t i = 0; i < evn; i += 2) {
+      uint64_t pair = dbg_read_value(FAULT_EVIDENCE + i * 4u);
+      ev[i] = uint32_t(pair & 0xffffffffu);
+      ev[i + 1] = uint32_t(pair >> 32);
+    }
+    unsigned ev_errors = 0;
+    auto chk_ev = [&](uint32_t idx, uint32_t want) {
+      if (ev[idx] != want) {
+        if (ev_errors < 16) {
+          std::fprintf(stderr, "soc_tb: fault-dma ev[%u]=0x%08x want 0x%08x\n",
+                       idx, ev[idx], want);
+        }
+        ++ev_errors;
+      }
+    };
+    chk_ev(0, 0x47384204u); chk_ev(1, 0x40104001u);
+    chk_ev(2, 0x5u); chk_ev(3, 1u); chk_ev(4, 0x03000057u);
+    chk_ev(5, DMA_RING + 64u); chk_ev(6, 0u);
+    chk_ev(7, DMA_RING + 64u); chk_ev(8, 0x01005701u);
+    chk_ev(9, 64u); chk_ev(10, 1u); chk_ev(11, 2u); chk_ev(12, 3u);
+    chk_ev(13, 0u); chk_ev(14, 1u); chk_ev(15, 64u);
+    chk_ev(16, 2u); chk_ev(17, 128u); chk_ev(18, 3u); chk_ev(19, 4u);
+    chk_ev(20, 0u); chk_ev(21, 0x80u); chk_ev(22, 0u);
+    chk_ev(23, 0u); chk_ev(24, 0u); chk_ev(25, 0u); chk_ev(26, 0u);
+    chk_ev(27, 0u); chk_ev(28, 0u); chk_ev(29, 1u); chk_ev(30, 0u);
+    chk_ev(31, 0u); chk_ev(32, 1u); chk_ev(33, 64u); chk_ev(34, 1u);
+    chk_ev(35, 2u); chk_ev(36, 0u); chk_ev(37, 0u); chk_ev(38, 0u);
+    chk_ev(39, 0xc0deu);
+    uint8_t pattern[0x100] = {0};
+    for (uint32_t i = 0; i < 0x100u; ++i) {
+      pattern[i] = uint8_t((i * 13u + 7u) & 0xffu);
+    }
+    unsigned mem_errors = 0;
+    for (uint32_t i = 0; i < 64u; ++i) {
+      uint32_t got = dbg_read_u32(DMA_DST + i * 4u);
+      for (uint32_t b = 0; b < 4u; ++b) {
+        if (uint8_t((got >> (8u * b)) & 0xffu) != pattern[i * 4u + b]) {
+          ++mem_errors;
+        }
+      }
+    }
+    for (uint32_t i = 0; i < 16u; ++i) {
+      uint32_t got = dbg_read_u32(DMA_RECOVER2 + i * 4u);
+      for (uint32_t b = 0; b < 4u; ++b) {
+        if (uint8_t((got >> (8u * b)) & 0xffu) != pattern[i * 4u + b]) {
+          ++mem_errors;
+        }
+      }
+    }
+    const uint32_t cq_exp[24] = {
+      0x414d4431u, 0u, 1u, DMA_RING, 0u, 0x80u, 0u, 0u,
+      0x414d4431u, 0x01005701u, 2u, DMA_RING + 64u, 0u, 0u,
+      DMA_RING + 64u, 0u,
+      0x414d4431u, 0u, 3u, DMA_RING + 64u, 0u, 0x80u, 0u, 0u};
+    for (uint32_t i = 0; i < 24u; ++i) {
+      if (dbg_read_u32(DMA_CQ + i * 4u) != cq_exp[i]) ++mem_errors;
+    }
+    const uint32_t cq_post_exp[8] = {
+      0x414d4431u, 0u, 1u, DMA_RING_POST, 0u, 0x40u, 0u, 0u};
+    for (uint32_t i = 0; i < 8u; ++i) {
+      if (dbg_read_u32(DMA_CQ_POST + i * 4u) != cq_post_exp[i]) ++mem_errors;
+    }
+    unsigned a_errors = 0, b_errors = 0, c_errors = 0;
+    for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
+      if (dbg_read_u32(GPU_A + i * 4u) != (i * 3u + 8u)) ++a_errors;
+      if (dbg_read_u32(GPU_B + i * 4u) != (i + 2u)) ++b_errors;
+      if (dbg_read_u32(GPU_C + i * 4u) != (i * 4u + 10u)) ++c_errors;
+    }
+    bool ok = got_exit && exit_code == 0x600D0000u &&
+              ((status >> 16) == 0x600Du) &&
+              uart.find("FAULT DMA OK\n") != std::string::npos &&
+              ev_errors == 0 && mem_errors == 0 && a_errors == 0 &&
+              b_errors == 0 && c_errors == 0;
+    std::printf("soc_tb: %s (mode=fault-dma exit=0x%08x status=0x%08x "
+                "cap=0x%x fault_status=0x%x fault_count=%u "
+                "last_fault=0x%x last_addr_lo=0x%x last_addr_hi=0x%x "
+                "last_desc_lo=0x%x last_op=0x%x head=0x%x completions=%u "
+                "cq_count=%u cq_seq=%u iso_errors=%u fault_after_iso=%u "
+                "head_after_iso=0x%x recover_completions=%u "
+                "recover_head=0x%x recover_cq_count=%u recover_cq_seq=%u "
+                "recover_fault=%u recover_bytes=0x%x recover_last_op=%u "
+                "reset_ctl=%u reset_status=0x%x reset_ring_base=0x%x "
+                "reset_ring_size=0x%x reset_cq_base=0x%x reset_cq_size=0x%x "
+                "reset_cq_seq=%u reset_fault_count=%u reset_completions=%u "
+                "post_completions=%u post_head=0x%x post_cq_count=%u "
+                "post_cq_seq=%u post_fault_count=%u post_fault=%u "
+                "mem_errors=%u legacy_errors=%u a_errors=%u b_errors=%u "
+                "c_errors=%u evidence=%u words=248 cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status, ev[1], ev[2],
+                ev[3], ev[4], ev[5], ev[6], ev[7], ev[8], ev[9], ev[10],
+                ev[11], ev[12], ev[13], ev[14], ev[15], ev[16], ev[17],
+                ev[18], ev[19], ev[20], ev[21], ev[22], ev[23], ev[24],
+                ev[25], ev[26], ev[27], ev[28], ev[29], ev[30], ev[31],
+                ev[32], ev[33], ev[34], ev[35], ev[36], ev[37],
+                mem_errors, ev[38], a_errors, b_errors, c_errors, evn,
+                (unsigned long long)cycles);
     std::printf("soc_tb: uart=%s\n", uart.c_str());
     delete dut;
     return ok ? 0 : 1;

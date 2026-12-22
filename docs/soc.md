@@ -356,7 +356,33 @@ The G8.3a bounded SoC V2 matrix adds two firmware fixtures built by the same
   `CP_STATUS`/`CP_HEAD`), hands ownership back to the host, and re-runs the
   legacy MMIO path. Run with `tests/soc/run_soc.sh --boot-mcu` or the matrix.
 
-The bounded deterministic matrix runner drives all eight SoC rows and
+The G8.3b increment extends the same bounded matrix with four scripted
+fault-injection/recovery firmware fixtures (again no new RTL/MMIO/ISA scope):
+
+- `soc_fault_mem.bin` (`soc_fault_mem.c`, `--fault-mem`) scripts unmapped CPU
+  reads/writes, L2 SECDED single-bit correction + scrub repair, double-bit
+  containment/drop/clear/refill, injected scrub failure + clear, invalid L2
+  policy rejection + clear, a host-coherent write after GPU-cached lines, and
+  an explicit L2 flush/invalidate path, then checks a clean legacy vecadd.
+- `soc_fault_cp.bin` (`soc_fault_cp.c`, `--fault-cp`) scripts bad CP ring
+  configuration (`0x42`), unknown command (`0x40`), bad descriptor (`0x41`),
+  CP-VM ring (`0x49`) and descriptor (`0x4a`) translation faults with detailed
+  walker code `2`, and a CU `TRAP` fault (`6`) with precise CP/CU records;
+  each stage repairs/clears or resets its context, then reruns legacy vecadd.
+- `soc_fault_mcu.bin` (`soc_fault_mcu.c`, `--fault-mcu`) scripts an MCU boot
+  trap on an illegal reset-vector word, a bounded mailbox timeout before boot
+  plus cancellation, streaming/boot of the real GPU MCU firmware, valid PING/
+  HEARTBEAT, invalid opcode and argument error replies, a rejected bad-magic
+  boot/update header with persistent fault evidence, a warm MCU reboot, and a
+  final clean legacy vecadd.
+- `soc_fault_dma.bin` (`soc_fault_dma.c`, `--fault-dma`) scripts an async-DMA
+  successful COPY followed by a reserved-word descriptor fault (`0x57`) with
+  its completion record and non-advancing head, verifies the legacy GPU path
+  still completes while the DMA fault is latched, repairs + clears to resume
+  at the saved head, performs a soft-reset/re-init recovery COPY, and reruns
+  legacy vecadd.
+
+The bounded deterministic matrix runner drives all twelve SoC rows and
 records per-row exact cycles, checked word/pixel/fault counts, firmware/sim
 hashes and raw logs:
 
@@ -499,15 +525,16 @@ address space.
   cycles/second in the `-O0` model, so it is not part of the automated pass
   result yet; an optimized Verilator build is the next step for it.
 
-## 8.1 Bounded SoC V2 integration matrix (G8.3a)
+## 8.1 Bounded SoC V2 integration and scripted fault injection matrix (G8.3a/G8.3b)
 
 `tests/soc/run_matrix.py` is a host-side orchestrator only; every row executes
 the full-system Verilator `AuroraSoC` model (RV32I CPU + GPU RTL/firmware) and
-parses exact testbench evidence. It is **not** a host/model substitute, a
-full fault-injection matrix, a 24 h soak, a board/FPGA run, or a CTS claim.
+parses exact testbench evidence. It is **not** a host/model substitute, not an
+arbitrary hardware fault-injection model, not the full hardware fault-injection
+matrix, a 24 h soak, a board/FPGA run, or a CTS claim.
 The table below records the bounded matrix and is updated with the measured
 cycle evidence in [`06-verification.md` §11](06-verification.md#11-command-processor-integration-verilator)
-after G8.3a verification.
+after G8.3b verification.
 
 | Row | Coverage | Bounded full-system evidence (final default SoC build) |
 |---|---|---|
@@ -519,7 +546,10 @@ after G8.3a verification.
 | `ring-multi` | multi-context CP, per-context PT, fault/hang/reset isolation, L2 invalidate/repair | PASS, **489,550 cycles**, 200 words; isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44; hang fault 0x48 head=0/opcode=6; CU fault code=6 pc=0x40008 info=0x1; per-context page fault code=3; `coh w=100 hit=2 wb=0 inv=2 wait=432 pub0=3 pub1=3` (coherent host-write/L2 invalidate repair active) |
 | `ring-preempt` | multi-context CP mid-grid preemption + cursor restore | PASS, **35,178 cycles**, 464 words (16 evidence + 448 output); saved_wg=1, drain=233 cycles, pause status `0x1` → resume status `0x2`, ctx1 head/fence `0x20`/`0xb1`, ctx0 head/fence `0x20`/`0xa1`, 256 A + 192 B words exact |
 | `boot-mcu` | GPU MCU firmware download/boot, mailbox, CP ownership handoff/handback, legacy fallback | PASS, **184,956 cycles**, 90 words; 3,676 firmware words streamed to MCU SRAM, heartbeat `0x1000`, PING echo `0x12345678`, 7 mailbox commands, `MCU_STATUS` owner `0x83`→handback `0x03`, MCU-owned ring fence `0x21`/head `0x20`, ring/legacy output word errors 0, final legacy C/A words exact |
-
+| `fault-mem-l2` | scripted CPU unmapped access, L2 ECC/scrub fault injection, coherence invalidate | PASS, **27,246 cycles**, 136 words (40 evidence + 96 result words); CPU unmapped read/write returns zero/no-halt; single-bit corrected + scrub repair (`1/1/1`), double-bit uncorrectable fault/clear/refill (`16` injected result errors then `0`), injected scrub failure + clear, invalid policy rejection (`status=4`, `count=1`, `last=3`) + clear/valid/restore, host coherent invalidate counters active, explicit L2 flush/invalidate, final legacy errors 0 |
+| `fault-cp` | CP ring/descriptor/CP-VM/CU-trap faults, precise evidence, clear/reset recovery | PASS, **37,591 cycles**, 256 words (64 evidence + 192 output words); fault codes `0x42/0x40/0x41/0x49/0x4a/0x6`, CP-VM detailed code `0x102` at ring/descriptor VAs, CU window `0x00060001`/PC `0x41008`, repaired/cleared contexts drain to heads `0x20` and fences `0x90..0x93`, all C/A/B checks exact |
+| `fault-mcu` | MCU boot trap, mailbox timeout/cancel, invalid op/arg, rejected boot/update, warm reboot | PASS, **217,355 cycles**, 140 words (44 evidence + 96 result words); trap status `0x5`/IRQ `0x4`, 512-poll unbooted mailbox timeout + cancel, real firmware boot `0x3`, PING/HEARTBEAT, error replies `0xdead0007/0xffffffff`, bad-header reply `0x10000174` with last fault `0x101`/rejected 1, warm reboot boot_count 2 + PING, final legacy errors 0 |
+| `fault-dma` | async-DMA descriptor fault/record, isolation, clear/repair, soft reset/reinit | PASS, **46,315 cycles**, 248 words (40 evidence + 208 data/CQ/result words); fault status `0x5`, `last_fault=0x03000057`, `last_addr=0x32040`, error record `0x01005701`, head stalled `0x40`, legacy GPU isolation errors 0, repair/clear completion `2`/head `0x80`, soft reset clears config/counters, re-init COPY + exact CQ/data, final legacy errors 0 |
 
 The rows are deliberately focused: `ring-preempt` covers workgroup-boundary
 CP preemption and saved-cursor restore (not the opt-in A2f mid-workgroup CU
@@ -528,8 +558,18 @@ spill/restore profile, which remains a separate host-window test);
 handoff/handback in the simulated SoC (not a hardware root of trust, secure
 boot, live-flash update or OS bootloader); `ring-multi` covers coherent
 host-write L2 invalidate/repair plus explicit flush/invalidate diagnostic
-registers; and the UMA/DRAM aperture remains a flat functional/timing model,
-not a DDR controller or board memory system.
+registers; the UMA/DRAM aperture remains a flat functional/timing model, not
+a DDR controller or board memory system. The G8.3b fault rows are explicit
+scripted harness/firmware injections through existing MMIO/descriptor/
+mailbox interfaces with bounded polls, not an arbitrary hardware fault model:
+the RV32I SoC has no AXI SLVERR/DECERR or CPU trap bus-error channel, so
+unmapped CPU accesses are tested only for the documented deterministic
+zero/no-write/no-hang contract, while GPU-visible faults use the existing
+L2 ECC/scrub/policy controls, CP/CP-VM/CU fault paths, async-DMA descriptor
+validation and MCU firmware failure paths. Each fault stage checks its exact
+fault record/status and is followed by clear/reset/repair recovery and a clean
+legacy vecadd rerun; no FPGA/board fault injection, flash/ECC/IOMMU hardware
+fault model, arbitrary memory corruption, 24 h soak or CTS claim is made.
 
 ## 9. Real-hardware gaps
 

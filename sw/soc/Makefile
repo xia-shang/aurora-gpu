@@ -65,6 +65,14 @@ RING_PREEMPT_ELF := $(BUILD)/soc_ring_preempt.elf
 RING_PREEMPT_BIN := $(BUILD)/soc_ring_preempt.bin
 BOOT_MCU_ELF := $(BUILD)/soc_boot_mcu.elf
 BOOT_MCU_BIN := $(BUILD)/soc_boot_mcu.bin
+FAULT_MEM_ELF := $(BUILD)/soc_fault_mem.elf
+FAULT_MEM_BIN := $(BUILD)/soc_fault_mem.bin
+FAULT_CP_ELF := $(BUILD)/soc_fault_cp.elf
+FAULT_CP_BIN := $(BUILD)/soc_fault_cp.bin
+FAULT_MCU_ELF := $(BUILD)/soc_fault_mcu.elf
+FAULT_MCU_BIN := $(BUILD)/soc_fault_mcu.bin
+FAULT_DMA_ELF := $(BUILD)/soc_fault_dma.elf
+FAULT_DMA_BIN := $(BUILD)/soc_fault_dma.bin
 GPU_FW_BIN := $(ROOT)/build/gpu-fw/gpu_fw.bin
 
 ARCH := -march=rv32i -mabi=ilp32 -mno-relax
@@ -76,7 +84,8 @@ LDFLAGS := $(ARCH) -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
 
 all: $(BIN) $(TRI_BIN) $(TRI32_BIN) $(RING_BIN) $(RING_MULTI_BIN) \
      $(RING_TRI32_BIN) $(MMU_BIN) $(UMA_BIN) $(RING_PREEMPT_BIN) \
-     $(BOOT_MCU_BIN)
+     $(BOOT_MCU_BIN) $(FAULT_MEM_BIN) $(FAULT_CP_BIN) $(FAULT_MCU_BIN) \
+     $(FAULT_DMA_BIN)
 
 check-toolchain:
 	@if [ ! -x "$(CC)" ]; then \
@@ -187,6 +196,30 @@ $(BOOT_MCU_ELF): start.S link.ld $(KERNEL_HDR) \
 	$(CC) $(CFLAGS) -I$(FIXTURE_DIR) -T link.ld -o $@ start.S \
 	    $(FIXTURE_DIR)/soc_boot_mcu.c
 
+$(FAULT_MEM_ELF): start.S link.ld $(KERNEL_HDR) \
+                  $(FIXTURE_DIR)/soc_fault_mem.c \
+                  $(FIXTURE_DIR)/soc_fw_common.h check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -I$(FIXTURE_DIR) -T link.ld -o $@ start.S \
+	    $(FIXTURE_DIR)/soc_fault_mem.c
+
+$(FAULT_CP_ELF): start.S link.ld $(KERNEL_HDR) $(CP_FAULT_KERNEL_HDR) \
+                 $(FIXTURE_DIR)/soc_fault_cp.c \
+                 $(FIXTURE_DIR)/soc_fw_common.h check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -I$(FIXTURE_DIR) -T link.ld -o $@ start.S \
+	    $(FIXTURE_DIR)/soc_fault_cp.c
+
+$(FAULT_MCU_ELF): start.S link.ld $(KERNEL_HDR) \
+                  $(FIXTURE_DIR)/soc_fault_mcu.c \
+                  $(FIXTURE_DIR)/soc_fw_common.h check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -I$(FIXTURE_DIR) -T link.ld -o $@ start.S \
+	    $(FIXTURE_DIR)/soc_fault_mcu.c
+
+$(FAULT_DMA_ELF): start.S link.ld $(KERNEL_HDR) \
+                  $(FIXTURE_DIR)/soc_fault_dma.c \
+                  $(FIXTURE_DIR)/soc_fw_common.h check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -I$(FIXTURE_DIR) -T link.ld -o $@ start.S \
+	    $(FIXTURE_DIR)/soc_fault_dma.c
+
 $(GPU_FW_BIN): $(ROOT)/scripts/build_gpu_fw.sh $(wildcard $(ROOT)/sw/gpu-fw/*)
 	$(ROOT)/scripts/build_gpu_fw.sh
 
@@ -243,6 +276,26 @@ $(BOOT_MCU_BIN): $(BOOT_MCU_ELF) $(GPU_FW_BIN)
 	   echo "error: soc_boot_mcu.bin ($$bytes B) overlaps MCU IOMMU self-test scratch at 0x2c00" >&2; \
 	   rm -f $@; exit 1; \
 	 fi
+	@ls -l $@
+
+$(FAULT_MEM_BIN): $(FAULT_MEM_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_fault_mem.lst
+	@ls -l $@
+
+$(FAULT_CP_BIN): $(FAULT_CP_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_fault_cp.lst
+	@ls -l $@
+
+$(FAULT_MCU_BIN): $(FAULT_MCU_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_fault_mcu.lst
+	@ls -l $@
+
+$(FAULT_DMA_BIN): $(FAULT_DMA_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_fault_dma.lst
 	@ls -l $@
 
 clean:
