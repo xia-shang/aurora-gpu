@@ -1523,6 +1523,18 @@ if(AURORA_RF_SIM)
 else()
   set(AURORA_RF_SIM_BIN "${AURORA_ROOT}/build/obj_dir_rf/aurora_sim_rf")
 endif()
+# A3.4b opt-in bounded 64-GPR/lane physical RF + wave64 execution profile
+# (separate directory; build with AURORA_RF_GPRS=64 AURORA_RF_WAVE64=1
+# AURORA_RF_BANKS=2 AURORA_OP_COLLECTOR_ENTRIES=2
+# JOBS=2 scripts/build_sim.sh). The differential row skips 77 when absent.
+set(AURORA_RF_WAVE_SIM "" CACHE FILEPATH
+    "Path to the opt-in 64-GPR/wave64 RF aurora_sim (optional)")
+if(AURORA_RF_WAVE_SIM)
+  set(AURORA_RF_WAVE_SIM_BIN "${AURORA_RF_WAVE_SIM}")
+else()
+  set(AURORA_RF_WAVE_SIM_BIN
+      "${AURORA_ROOT}/build/obj_dir_rf_g64w64b2e2/aurora_sim_rf_g64w64b2e2")
+endif()
 # A3.2 opt-in scalar/uniform datapath and export-bus sim (separate directory;
 # build with AURORA_SCALAR_EXPORT=1 JOBS=2 scripts/build_sim.sh). The
 # differential row skips 77 when the opt-in model is absent.
@@ -1832,6 +1844,30 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(rf_bank_sim_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 1800)
+  # A3.4b opt-in 64-GPR physical RF / wave64 execution: independent model,
+  # config negative matrix, standalone 64x64 policy bench and full-RTL
+  # differential. RTL rows skip 77 when the opt-in simulator is absent.
+  add_test(NAME rfwave_config
+    COMMAND "${AURORA_ROOT}/scripts/sbt.sh" hw
+            "testOnly aurora.RfWaveSpec")
+  set_tests_properties(rfwave_config PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    TIMEOUT 1200)
+  add_test(NAME rfwave_model
+    COMMAND Python3::Interpreter -m unittest tests.rf.test_rfwave)
+  set_tests_properties(rfwave_model PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    ENVIRONMENT "PYTHONPATH=${AURORA_ROOT}/sw:${AURORA_ROOT}")
+  add_test(NAME rfwave_unit
+    COMMAND "${AURORA_ROOT}/tests/rf/run_wave.sh")
+  set_tests_properties(rfwave_unit PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  add_test(NAME rfwave_sim_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_rfwave_sim.py"
+            --sim "${AURORA_RF_WAVE_SIM_BIN}"
+            --default-sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(rfwave_sim_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
   # A3.2 opt-in scalar/uniform datapath and export bus differential: exact
   # scalar corpus and export ring/evidence vs the emulator, host mode/malformed
   # rejection, disabled-bus fault 8, default-build rejection and two-warp

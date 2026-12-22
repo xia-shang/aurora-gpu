@@ -57,6 +57,9 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   if (c.schedulers > 1) {
     io.schedShellPerf.get := core.io.schedShellPerf.get
   }
+  if (c.rfExtended) {
+    io.rfWavePerf.get := core.io.rfWavePerf.get
+  }
   core.io.perfClear := io.perfClear
   core.io.perfPcIndex := io.perfPcIndex
   core.io.gpuFenceAck := io.gpuFenceAck
@@ -162,6 +165,17 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     arb.io.in(1) <> l1iOpt.get.io.mem
   }
   if (c.tmuSlices == 1) {
+    if (c.rfWave64) {
+      // Bounded wave64 profile: SIMTCore rejects texture instructions with
+      // fault code 1, so omit the 64-lane sampler from this opt-in CU. Default
+      // and all other profiles instantiate TextureUnit unchanged.
+      core.io.treq.ready := false.B
+      core.io.tresp.valid := false.B
+      core.io.tresp.bits := 0.U.asTypeOf(new TexResp(c))
+      arb.io.in(2).req.valid := false.B
+      arb.io.in(2).req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+      arb.io.in(2).resp.ready := false.B
+    } else {
     val tmu = Module(new TextureUnit(c))
     core.io.treq <> tmu.io.req
     core.io.tresp <> tmu.io.resp
@@ -201,6 +215,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
       tmuMmuReqOpt = Some(tmu.io.mmuReq.get)
       tmuMmuRespOpt = Some(tmu.io.mmuResp.get)
       tmuMmuStatsOpt = Some(tmu.io.mmuStats.get)
+    }
     }
   } else {
     // G6.6s opt-in bounded multi-slice texture requester contexts: four

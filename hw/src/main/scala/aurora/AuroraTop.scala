@@ -48,6 +48,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       if (c.schedulers > 1) Some(Output(UInt(32.W))) else None
     val schedShellStats =
       if (c.schedulers > 1) Some(Output(Vec(16, UInt(32.W)))) else None
+    /** A3.4b opt-in extended 64-GPR/wave64 RF evidence (only with
+      * `c.rfExtended`; no new MMIO window and default top ABI unchanged).
+      * `rfWaveCfg` = [7:0] gprs, [15:8] lanes, [19:16] banks,
+      * [23:20] collector entries, bit24 wave64; `rfWaveStats` = eight
+      * aggregate per-CU counters: long_insts, long_alu, long_vec,
+      * high_reads, high_writes, vec_groups, vec_wb_cycles, rejects. */
+    val rfWaveCfg =
+      if (c.rfExtended) Some(Output(UInt(32.W))) else None
+    val rfWaveStats =
+      if (c.rfExtended) Some(Output(Vec(8, UInt(32.W)))) else None
   })
 
   // Block-elaboration (docs/20-block-elaboration.md): the CU, the CP and the
@@ -99,6 +109,25 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         cus(i).io.schedShellPerf.get.stalls(slot).pad(32))
         .reduce((a, b) => (a +& b)(31, 0))
     }
+  }
+  // A3.4b opt-in extended 64-GPR/wave64 RF evidence aggregation (optional
+  // top debug ports only; no MMIO window). Default top ABI is unchanged.
+  if (c.rfExtended) {
+    io.rfWaveCfg.get := Cat(0.U(7.W), c.rfWave64.B,
+      c.operandCollectorEntries.U(4.W), c.rfBanks.U(4.W),
+      c.lanes.U(8.W), c.gprs.U(8.W))
+    val ws = io.rfWaveStats.get
+    def waveSum(f: RfWaveCuCounters => UInt): UInt =
+      (0 until c.numCU).map(i => f(cus(i).io.rfWavePerf.get).pad(32))
+        .reduce((a, b) => (a +& b)(31, 0))
+    ws(0) := waveSum(_.longInsts)
+    ws(1) := waveSum(_.longAlu)
+    ws(2) := waveSum(_.longVec)
+    ws(3) := waveSum(_.highReads)
+    ws(4) := waveSum(_.highWrites)
+    ws(5) := waveSum(_.vecGroups)
+    ws(6) := waveSum(_.vecWbCycles)
+    ws(7) := waveSum(_.rejects)
   }
   // A3.2 opt-in scalar/uniform export bus and host control registers. None of
   // the bus/ports are elaborated in the default profile.
@@ -4491,7 +4520,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rfRdata = WireDefault(0.U(32.W))
   when(rfInGlobal) {
     switch(io.host.addr(7, 0)) {
-      is(0xa0.U) { rfRdata := Cat(0.U(23.W), rfCollectorEn,
+      is(0xa0.U) { rfRdata := Cat(0.U(21.W), c.rfWave64.B,
+        (c.gprs > 32).B, rfCollectorEn,
         c.operandCollectorEntries.U(4.W), c.rfBanks.U(4.W)) }
       is(0xa4.U) { rfRdata := Cat(0.U(31.W), rfCollectorEn) }
       is(0xa8.U) { rfRdata := perfSum(_.io.perf.rfReads) }

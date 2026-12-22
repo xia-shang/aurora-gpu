@@ -65,6 +65,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
     /** A3.4a opt-in multi-scheduler shell per-scheduler counters. */
     val schedShellPerf =
       if (c.schedulers > 1) Some(Output(new SchedShellCuStats)) else None
+    /** A3.4b opt-in extended 64-GPR/wave64 RF evidence (only when
+      * `c.rfExtended`; default CU ABI unchanged). */
+    val rfWavePerf =
+      if (c.rfExtended) Some(Output(new RfWaveCuCounters)) else None
 
     val ireq = Decoupled(new ICacheReq(c))
     val iresp = Flipped(Decoupled(new ICacheResp))
@@ -193,11 +197,18 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
   val W = c.warpsPerCU
   val L = c.lanes
+  val GPR = c.gprs
+  val GprBits = math.max(1, log2Ceil(GPR))
+  val LaneBits = math.max(1, log2Ceil(L))
+  val LaneCountBits = math.max(1, log2Ceil(L + 1))
+  val RfExtended = c.rfExtended
+  val Wave64On = c.rfWave64
+  val LongOn = c.gprs > 32
   val allOnes = ((BigInt(1) << L) - 1).U(L.W)
 
   // Architectural state ------------------------------------------------------
   val regs = RegInit(VecInit(Seq.fill(W)(
-    VecInit(Seq.fill(L)(VecInit(Seq.fill(32)(0.U(32.W)))))
+    VecInit(Seq.fill(L)(VecInit(Seq.fill(GPR)(0.U(32.W)))))
   )))
   val uregs = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(16)(0.U(32.W))))))
   val preds = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(8)(allOnes)))))
@@ -251,6 +262,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val faultAccessReg = RegInit(0.U(2.W))
 
   val instReg = Reg(UInt(64.W))
+  /** High half and marker flag for the A3.4b v2-L 128-bit instruction form
+    * (always zero/false for default 64-bit instructions and profiles). */
+  val instHiReg = RegInit(0.U(64.W))
+  val instIsLong = RegInit(false.B)
   val curWarp = Reg(UInt(log2Ceil(W).W))
 
   // G3.2/G3.1b opt-in banked register file / operand collector. `ColOn` is a
@@ -263,11 +278,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val colEntryBits = math.max(1, log2Ceil(math.max(1, ColEntries)))
   val colWarpBits = math.max(1, log2Ceil(math.max(1, W)))
   val colEntries = if (ColOn) Some(RegInit(VecInit(Seq.fill(ColEntries)(
-    0.U.asTypeOf(new RfCollectorEntry(L, ColRoles, colWarpBits)))))) else None
+    0.U.asTypeOf(new RfCollectorEntry(L, ColRoles, colWarpBits, GprBits)))))) else None
   val colPfPending = if (ColOn) Some(RegInit(false.B)) else None
   val colPfWarp = if (ColOn) Some(RegInit(0.U(colWarpBits.W))) else None
   val colPfPc = if (ColOn) Some(RegInit(0.U(32.W))) else None
   val colPfEntry = if (ColOn) Some(RegInit(0.U(colEntryBits.W))) else None
+  val colPfLo = if (ColOn) Some(RegInit(0.U(64.W))) else None
+  val colPfNeedSecondReq = if (ColOn) Some(RegInit(false.B)) else None
+  val colPfIsSecond = if (ColOn) Some(RegInit(false.B)) else None
+  val fetchHiSent = if (LongOn) Some(RegInit(false.B)) else None
   val colExecActive = if (ColOn) Some(RegInit(false.B)) else None
   val colExecIdx = if (ColOn) Some(RegInit(0.U(colEntryBits.W))) else None
   // Role values selected from the executing collector entry (driven in the
@@ -285,6 +304,27 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val rfDiscardCnt = RegInit(0.U(32.W))
   val rfBankedWritesCnt = RegInit(0.U(32.W))
   val rfLastInfoReg = RegInit(0.U(32.W))
+  // A3.4b optional extended-RF/wave64 evidence counters (only elaborated in
+  // the opt-in profile; default hardware and ABI stay unchanged).
+  val rfLongInstCnt = if (RfExtended) Some(RegInit(0.U(32.W))) else None
+  val rfLongAluCnt = if (RfExtended) Some(RegInit(0.U(32.W))) else None
+  val rfLongVecCnt = if (RfExtended) Some(RegInit(0.U(32.W))) else None
+  val rfHighReadCnt = if (RfExtended) Some(RegInit(0.U(32.W))) else None
+  val rfHighWriteCnt = if (RfExtended) Some(RegInit(0.U(32.W))) else None
+  val rfVecGroupCnt = if (RfExtended) Some(RegInit(0.U(32.W))) else None
+  val rfVecWbCyclesCnt = if (RfExtended) Some(RegInit(0.U(32.W))) else None
+  val rfRejectCnt = if (RfExtended) Some(RegInit(0.U(32.W))) else None
+  // A3.4b vector group write buffer (64 lanes x four 32-bit words) and
+  // deterministic per-bank write-port schedule. Only elaborated for the
+  // extended 64-GPR profile; default 32-GPR hardware is unchanged.
+  val vecWbPendingOpt = if (LongOn) Some(RegInit(0.U(4.W))) else None
+  val vecWbBaseOpt = if (LongOn) Some(RegInit(0.U(GprBits.W))) else None
+  val vecWbMaskOpt = if (LongOn) Some(RegInit(0.U(L.W))) else None
+  val vecWbWarpOpt =
+    if (LongOn) Some(RegInit(0.U(math.max(1, log2Ceil(W)).W))) else None
+  val vecWbNextPcOpt = if (LongOn) Some(RegInit(0.U(32.W))) else None
+  val vecWbDataOpt = if (LongOn) Some(RegInit(VecInit(Seq.fill(L)(
+    VecInit(Seq.fill(4)(0.U(32.W))))))) else None
 
   // A3.2 opt-in scalar/uniform datapath and export bus. None of these state
   // or control wires are elaborated in the default profile.
@@ -380,7 +420,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     VecInit(Seq.fill(L)(false.B)))))
   val mServed = RegInit(VecInit(Seq.fill(NS)(
     VecInit(Seq.fill(L)(false.B)))))
-  val mLane = RegInit(VecInit(Seq.fill(NS)(0.U(6.W))))
+  val mLane = RegInit(VecInit(Seq.fill(NS)(0.U(LaneCountBits.W))))
   val mBusy = RegInit(VecInit(Seq.fill(NS)(false.B)))
   val mIsShared = RegInit(VecInit(Seq.fill(NS)(false.B)))
   val mIsConst = RegInit(VecInit(Seq.fill(NS)(false.B)))
@@ -522,7 +562,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // bit7 = an ack was observed. Sticky until the next launch.
   val fenceDbgSeen = RegInit(0.U(3.W))
 
-  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: sPath :: sIFXlate :: sTex :: sFence :: sAluHi :: sAluIter :: Nil = Enum(12)
+  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: sPath :: sIFXlate :: sTex :: sFence :: sAluHi :: sAluIter :: sFetchHi :: sLongVecWb :: Nil = Enum(14)
   // NOTE: `sXlate`, `sIFXlate`, `sTex` and now `sFence` are appended so the
   // encoding of the original states is unchanged. `sFence` waits for the
   // single-outstanding LSU/TEX units (CTA scope) and, for GPU/SYS scope, for
@@ -558,7 +598,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val CkPredLines = (CkPredWords + 15) / 16
   val CkURegWords = W * 16
   val CkURegLines = (CkURegWords + 15) / 16
-  val CkGprLinesPerWarp = 32 * CkLaneLines
+  val CkGprLinesPerWarp = GPR * CkLaneLines
   val CkGprLines = W * CkGprLinesPerWarp
   val CkExitWords = W * L
   val CkExitLines = (CkExitWords + 15) / 16
@@ -580,7 +620,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val LPendPc = LPendMask + CkPendLines
   val CkStateLines = LPendPc + CkPendLines
   val CkStateWords = CkHeaderWords + CkWarpMetaWords + CkPredWords +
-    CkURegWords + W * L * 32 + CkExitWords + CkStackWords * 4 +
+    CkURegWords + W * L * GPR + CkExitWords + CkStackWords * 4 +
     W * 8 * PendDepth * 2
   val CkStatePaddedWords = CkStateLines * 16
   val CkStateBytes = CkStatePaddedWords * 4
@@ -710,6 +750,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
       ckptSizeReg := io.ckptSpillSize
       ckptCtxReg := io.ckptCtx
     }
+    instIsLong := false.B
+    instHiReg := 0.U
+    if (LongOn) {
+      fetchHiSent.get := false.B
+      vecWbPendingOpt.get := 0.U
+    }
     doneReg := false.B
     faultReg := false.B
     faultCodeReg := 0.U
@@ -788,7 +834,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
       active(w) := mask
       for (p <- 0 until 8) { preds(w)(p) := allOnes }
       for (l <- 0 until L) {
-        for (r <- 0 until 32) { regs(w)(l)(r) := 0.U }
+        for (r <- 0 until GPR) { regs(w)(l)(r) := 0.U }
       }
       for (u <- 0 until 16) { uregs(w)(u) := 0.U }
     }
@@ -874,11 +920,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
     // RF_CTL clear (see the clear block after execution).
     when(io.launch.fire || faultReg || doneReg) {
       colPfPending.get := false.B
+      colPfNeedSecondReq.get := false.B
+      colPfIsSecond.get := false.B
+      colPfLo.get := 0.U
       colExecActive.get := false.B
       for (e <- 0 until ColEntries) {
         es(e).state := RfCollectorState.Free.U
         es(e).needed := 0.U
         es(e).pending := 0.U
+        es(e).instHi := 0.U
       }
     }
 
@@ -907,17 +957,25 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
     // ---------- prefetch response decode and first bank batch ----------
     val pfd = Wire(new DecodedInst)
-    pfd.decode(io.iresp.bits.inst)
-    val pfdMemOp = pfd.cls === ISA.CLS_MEM.U && colIsMem(pfd.opBase)
-    val pfdWide128 = pfd.typ === ISA.TYP_128.U
-    val pfdIsAlu = pfd.cls === ISA.CLS_ALU.U
-    val pfdIsFp = pfd.cls === ISA.CLS_FP.U
-    val pfdIsCtl = pfd.cls === ISA.CLS_CTRL.U
-    val pfdIsMisc = pfd.cls === ISA.CLS_MISC.U
-    val pfdIsMem = pfd.cls === ISA.CLS_MEM.U
-    val pfdIsTex = pfd.cls === ISA.CLS_TEX.U
-    val pfdIsMma = pfd.cls === ISA.CLS_MMA.U
-    val pfdIsSys = pfd.cls === ISA.CLS_SYS.U
+    val pfLoRaw = Mux(colPfIsSecond.get, colPfLo.get, io.iresp.bits.inst)
+    val pfHiRaw = Mux(colPfIsSecond.get, io.iresp.bits.inst, 0.U(64.W))
+    val pfLong = LongOn.B && RfLongInst.isLongWord(pfLoRaw)
+    val lfd = Wire(new RfLongInst)
+    lfd.decode(pfLoRaw, pfHiRaw)
+    val lfdAlu = pfLong && lfd.cls === RfLongInst.CLS_ALU.U
+    val lfdVec = pfLong && lfd.cls === RfLongInst.CLS_VECTOR.U
+    val lfdVecB = lfdVec && lfd.op =/= RfLongInst.VEC_MOV.U
+    pfd.decode(pfLoRaw)
+    val pfdMemOp = !pfLong && pfd.cls === ISA.CLS_MEM.U && colIsMem(pfd.opBase)
+    val pfdWide128 = !pfLong && pfd.typ === ISA.TYP_128.U
+    val pfdIsAlu = !pfLong && pfd.cls === ISA.CLS_ALU.U
+    val pfdIsFp = !pfLong && pfd.cls === ISA.CLS_FP.U
+    val pfdIsCtl = !pfLong && pfd.cls === ISA.CLS_CTRL.U
+    val pfdIsMisc = !pfLong && pfd.cls === ISA.CLS_MISC.U
+    val pfdIsMem = !pfLong && pfd.cls === ISA.CLS_MEM.U
+    val pfdIsTex = !pfLong && pfd.cls === ISA.CLS_TEX.U
+    val pfdIsMma = !pfLong && pfd.cls === ISA.CLS_MMA.U
+    val pfdIsSys = !pfLong && pfd.cls === ISA.CLS_SYS.U
     val pfdIsStore = pfdIsMem && (pfd.opBase === ISA.Mem.STG.U ||
       pfd.opBase === ISA.Mem.ST.U || pfd.opBase === ISA.Mem.STS.U ||
       pfd.opBase === ISA.Mem.STS64.U)
@@ -947,49 +1005,71 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val pfdMemB2 = pfdMemB && pfdIsStore && pfdWide128
     val pfdMemC = pfdIsAtomic && (pfd.opBase === ISA.Mem.ATOM.U ||
       pfd.opBase === ISA.Mem.ATOMS.U)
-    val roleAddr = Wire(Vec(ColRoles, UInt(5.W)))
+    val roleAddr = Wire(Vec(ColRoles, UInt(GprBits.W)))
     val roleUni = Wire(Vec(ColRoles, Bool()))
     val roleNeeded = Wire(Vec(ColRoles, Bool()))
-    def a5(base: UInt, off: Int): UInt = (base +& off.U)(4, 0)
-    // Role 0/1/2/3/4/5 = ra, ra+1, rb, rb+1, rc, rc+1; 6/7 = rb+2, rb+3
-    // (128-bit store window); 8 = EXIT code source rd. Only roles the decoded
-    // instruction can consume are collected, so branch/load/unary instructions
-    // do not consume bank ports for unused register fields.
-    roleAddr(0) := pfd.ra
-    roleUni(0) := pfd.raUni
-    roleNeeded(0) := pfdIsAlu || pfdIsFp || pfdIsSys ||
-      (pfdIsCtl && pfd.opBase === ISA.Ctrl.JMP_IND.U) ||
-      pfdMiscA || (pfdIsMem && pfdMemOp)
-    roleAddr(1) := a5(pfd.ra, 1)
-    roleUni(1) := pfd.raUni
-    roleNeeded(1) := pfdAlu64 ||
-      (pfdIsSys && pfd.opBase =/= ISA.Sys.EXT64.U)
-    roleAddr(2) := pfd.rb
-    roleUni(2) := pfd.rbUni
-    roleNeeded(2) := pfdIsAlu || pfdIsFp ||
-      (pfdIsSys && pfdSysB) ||
-      (pfdIsCtl && false.B) || pfdMiscB || (pfdIsMem && pfdMemB) ||
-      pfdIsTex
-    roleAddr(3) := a5(pfd.rb, 1)
-    roleUni(3) := pfd.rbUni
-    roleNeeded(3) := pfdAlu64 || (pfdIsSys && pfdSysB1) ||
-      (pfdIsMem && pfdMemB)
-    roleAddr(4) := pfd.rc
-    roleUni(4) := false.B
-    roleNeeded(4) := pfdAluC || pfdIsFp || pfdMiscC ||
-      (pfdIsMem && pfdMemC)
-    roleAddr(5) := a5(pfd.rc, 1)
-    roleUni(5) := false.B
-    roleNeeded(5) := (pfdIsAlu && pfd.opBase === ISA.Alu.IMAD_WIDE.U) ||
-      (pfdIsMem && pfdMemC)
-    roleAddr(6) := a5(pfd.rb, 2)
-    roleUni(6) := Mux(pfdWide128, pfd.rbUni, false.B)
-    roleNeeded(6) := pfdMemB2
-    roleAddr(7) := a5(pfd.rb, 3)
-    roleUni(7) := Mux(pfdWide128, pfd.rbUni, false.B)
-    roleNeeded(7) := pfdMemB2
-    val pfdIsExit = pfdIsCtl && pfd.opBase === ISA.Ctrl.EXIT.U
-    roleAddr(8) := pfd.rd; roleUni(8) := false.B; roleNeeded(8) := pfdIsExit
+    def aRole(base: UInt, off: Int): UInt =
+      (base.pad(GprBits) +& off.U)(GprBits - 1, 0)
+    // A3.4b v2-L role map: ALU uses roles 0/1 = ra/rb; vector uses roles
+    // 0..3 = V(ra) and 4..7 = V(rb). v1 mapping is unchanged (roles 0/1 =
+    // ra/ra+1, 2/3 = rb/rb+1, 4/5 = rc/rc+1, 6/7 = rb+2/3, 8 = EXIT rd).
+    for (r <- 0 until ColRoles) {
+      roleAddr(r) := 0.U
+      roleUni(r) := false.B
+      roleNeeded(r) := false.B
+    }
+    when(pfLong) {
+      when(lfdAlu) {
+        roleAddr(0) := lfd.ra(GprBits - 1, 0)
+        roleNeeded(0) := lfd.op =/= RfLongInst.ALU_MOV_IMM.U
+        roleAddr(1) := lfd.rb(GprBits - 1, 0)
+        roleNeeded(1) := lfd.op =/= RfLongInst.ALU_MOV_IMM.U
+      }.elsewhen(lfdVec) {
+        for (k <- 0 until 4) {
+          roleAddr(k) := (lfd.ra(GprBits - 1, 0) + k.U)(GprBits - 1, 0)
+          roleNeeded(k) := true.B
+          roleAddr(4 + k) := (lfd.rb(GprBits - 1, 0) + k.U)(GprBits - 1, 0)
+          roleNeeded(4 + k) := lfdVecB
+        }
+      }
+    }.otherwise {
+      roleAddr(0) := pfd.ra.pad(GprBits)
+      roleUni(0) := pfd.raUni
+      roleNeeded(0) := pfdIsAlu || pfdIsFp || pfdIsSys ||
+        (pfdIsCtl && pfd.opBase === ISA.Ctrl.JMP_IND.U) ||
+        pfdMiscA || (pfdIsMem && pfdMemOp)
+      roleAddr(1) := aRole(pfd.ra, 1)
+      roleUni(1) := pfd.raUni
+      roleNeeded(1) := pfdAlu64 ||
+        (pfdIsSys && pfd.opBase =/= ISA.Sys.EXT64.U)
+      roleAddr(2) := pfd.rb.pad(GprBits)
+      roleUni(2) := pfd.rbUni
+      roleNeeded(2) := pfdIsAlu || pfdIsFp ||
+        (pfdIsSys && pfdSysB) ||
+        pfdMiscB || (pfdIsMem && pfdMemB) ||
+        pfdIsTex
+      roleAddr(3) := aRole(pfd.rb, 1)
+      roleUni(3) := pfd.rbUni
+      roleNeeded(3) := pfdAlu64 || (pfdIsSys && pfdSysB1) ||
+        (pfdIsMem && pfdMemB)
+      roleAddr(4) := pfd.rc.pad(GprBits)
+      roleUni(4) := false.B
+      roleNeeded(4) := pfdAluC || pfdIsFp || pfdMiscC ||
+        (pfdIsMem && pfdMemC)
+      roleAddr(5) := aRole(pfd.rc, 1)
+      roleUni(5) := false.B
+      roleNeeded(5) := (pfdIsAlu && pfd.opBase === ISA.Alu.IMAD_WIDE.U) ||
+        (pfdIsMem && pfdMemC)
+      roleAddr(6) := aRole(pfd.rb, 2)
+      roleUni(6) := Mux(pfdWide128, pfd.rbUni, false.B)
+      roleNeeded(6) := pfdMemB2
+      roleAddr(7) := aRole(pfd.rb, 3)
+      roleUni(7) := Mux(pfdWide128, pfd.rbUni, false.B)
+      roleNeeded(7) := pfdMemB2
+      val pfdIsExit = pfdIsCtl && pfd.opBase === ISA.Ctrl.EXIT.U
+      roleAddr(8) := pfd.rd.pad(GprBits); roleUni(8) := false.B
+      roleNeeded(8) := pfdIsExit
+    }
 
     val respPending = Wire(Vec(ColRoles, Bool()))
     val respBanked = Wire(Vec(ColRoles, Bool()))
@@ -997,11 +1077,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
       respPending(r) := colPfPending.get && roleNeeded(r)
       respBanked(r) := respPending(r) && !roleUni(r) && roleAddr(r) =/= 0.U
     }
-    val respSched = Module(new RfBankReadScheduler(ColRoles, c.rfBanks))
+    val respSched = Module(new RfBankReadScheduler(ColRoles, c.rfBanks, GprBits))
     respSched.io.pending := respPending
     respSched.io.addr := roleAddr
     respSched.io.banked := respBanked
-    val pfRespFire = colWork && colPfPending.get && io.iresp.valid
+    val pfRawFire = colWork && colPfPending.get &&
+      !colPfNeedSecondReq.get && io.iresp.valid
+    val pfLongFirst = LongOn.B && pfRawFire && !colPfIsSecond.get &&
+      RfLongInst.isLongWord(io.iresp.bits.inst)
+    val pfRespFire = pfRawFire && !pfLongFirst
     val respLost = PopCount(VecInit((0 until ColRoles).map(r =>
       respPending(r) && respBanked(r) && !respSched.io.grant(r)))).pad(8)
     val respReads = PopCount(VecInit((0 until ColRoles).map(r =>
@@ -1021,8 +1105,17 @@ class SIMTCore(c: AuroraConfig) extends Module {
       !readyEntryForChosen && chosen === colPfWarp.get &&
       pc(chosen) === colPfPc.get && respSched.io.done
 
+    when(pfLongFirst) {
+      // First 64-bit half of a v2-L instruction: issue the second fetch at
+      // PC+8 before decoding/collecting roles. Keep the entry in Fetch and
+      // colPfPending asserted until the second response arrives.
+      colPfLo.get := io.iresp.bits.inst
+      colPfNeedSecondReq.get := true.B
+    }
     when(pfRespFire) {
       colPfPending.get := false.B
+      colPfNeedSecondReq.get := false.B
+      colPfIsSecond.get := false.B
       for (ei <- 0 until ColEntries) {
         when(colPfEntry.get === ei.U) {
           es(ei).state := Mux(respDirect, RfCollectorState.Exec.U,
@@ -1030,7 +1123,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
               RfCollectorState.Ready.U, RfCollectorState.Collect.U))
           es(ei).warp := colPfWarp.get
           es(ei).pc := colPfPc.get
-          es(ei).inst := io.iresp.bits.inst
+          es(ei).inst := pfLoRaw
+          es(ei).instHi := pfHiRaw
           es(ei).needed := roleNeeded.asUInt
           es(ei).pending := respNeeded
           es(ei).cycles := 1.U
@@ -1046,6 +1140,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
               es(ei).cap(r)(l) := Mux(
                 roleNeeded(r) && respSched.io.grant(r), value, 0.U(32.W))
             }
+            when(RfExtended.B && roleNeeded(r) &&
+                 respSched.io.grant(r) && !roleUni(r) &&
+                 roleAddr(r) >= 32.U) {
+              rfHighReadCnt.get := rfHighReadCnt.get + L.U
+            }
           }
           when(respSched.io.done) {
             rfLastInfoReg := packLast(roleNeeded.asUInt, 1.U, respLost,
@@ -1054,7 +1153,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }
       }
       when(respDirect) {
-        instReg := io.iresp.bits.inst
+        instReg := pfLoRaw
+        instHiReg := pfHiRaw
+        instIsLong := pfLong
         curWarp := chosen
         colExecActive.get := true.B
         colExecIdx.get := colPfEntry.get
@@ -1071,7 +1172,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val svcAny = svcVec.asUInt.orR
     val svcIdx = PriorityEncoder(svcVec).pad(colEntryBits)
     val svcPending = Wire(Vec(ColRoles, Bool()))
-    val svcAddr = Wire(Vec(ColRoles, UInt(5.W)))
+    val svcAddr = Wire(Vec(ColRoles, UInt(GprBits.W)))
     val svcUni = Wire(Vec(ColRoles, Bool()))
     val svcBanked = Wire(Vec(ColRoles, Bool()))
     for (r <- 0 until ColRoles) {
@@ -1087,7 +1188,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
       }
       svcBanked(r) := svcPending(r) && !svcUni(r) && svcAddr(r) =/= 0.U
     }
-    val colSched = Module(new RfBankReadScheduler(ColRoles, c.rfBanks))
+    val colSched = Module(new RfBankReadScheduler(ColRoles, c.rfBanks, GprBits))
     colSched.io.pending := svcPending
     colSched.io.addr := svcAddr
     colSched.io.banked := svcBanked
@@ -1111,6 +1212,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 es(e).cap(r)(l) := value
               }
             }
+            when(RfExtended.B && colSched.io.grant(r) &&
+                 !svcUni(r) && svcAddr(r) >= 32.U) {
+              rfHighReadCnt.get := rfHighReadCnt.get + L.U
+            }
           }
           val np = Wire(Vec(ColRoles, Bool()))
           for (r <- 0 until ColRoles) {
@@ -1130,6 +1235,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
               es(e).conflicts + svcLost, es(e).warp.asUInt)
             when(svcDirect) {
               instReg := es(e).inst
+              instHiReg := es(e).instHi
+              instIsLong := LongOn.B && RfLongInst.isLongWord(es(e).inst)
               curWarp := chosen
               colExecActive.get := true.B
               colExecIdx.get := svcIdx
@@ -1190,9 +1297,18 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val normalWant = state === sIdle && anyReady &&
       (!colActive || (!colPfPending.get && !readyMatch && !collectMatch))
 
-    val ireqPrefetch = colActive && state === sExec && prefWant
-    io.ireq.valid := Mux(ireqPrefetch, true.B, normalWant)
-    io.ireq.bits.pc := Mux(ireqPrefetch, pc(prefCand), pc(chosen))
+    val colLongSecondReq = ColOn.B && colWork && colPfPending.get &&
+      colPfNeedSecondReq.get
+    val fetchHiReq = if (LongOn) state === sFetchHi && !fetchHiSent.get
+      else false.B
+    val ireqPrefetch = colActive && state === sExec && prefWant &&
+      !colPfNeedSecondReq.get
+    io.ireq.valid := Mux(colLongSecondReq, true.B,
+      Mux(fetchHiReq, true.B, Mux(ireqPrefetch, true.B, normalWant)))
+    io.ireq.bits.pc := Mux(colLongSecondReq,
+      (if (ColOn) colPfPc.get else 0.U) + 8.U,
+      Mux(fetchHiReq, pc(curWarp) + 8.U,
+        Mux(ireqPrefetch, pc(prefCand), pc(chosen))))
     io.ireq.bits.paddr := Cat(0.U((c.addrBits - 32).W), io.ireq.bits.pc)
 
     val consume = colActive && state === sIdle && anyReady && readyMatch
@@ -1201,13 +1317,19 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
     when(consume) {
       val consumeInst = WireDefault(0.U(64.W))
+      val consumeInstHi = WireDefault(0.U(64.W))
+      val consumeIsLong = WireDefault(false.B)
       for (e <- 0 until ColEntries) {
         when(readyIdx === e.U) {
           consumeInst := es(e).inst
+          consumeInstHi := es(e).instHi
+          consumeIsLong := LongOn.B && RfLongInst.isLongWord(es(e).inst)
           es(e).state := RfCollectorState.Exec.U
         }
       }
       instReg := consumeInst
+      instHiReg := consumeInstHi
+      instIsLong := consumeIsLong
       curWarp := chosen
       colExecActive.get := true.B
       colExecIdx.get := readyIdx
@@ -1217,17 +1339,26 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
 
     when(io.ireq.fire) {
-      when(ireqPrefetch) {
+      when(colLongSecondReq) {
+        colPfNeedSecondReq.get := false.B
+        colPfIsSecond.get := true.B
+      }.elsewhen(fetchHiReq) {
+        if (LongOn) { fetchHiSent.get := true.B }
+      }.elsewhen(ireqPrefetch) {
         colPfPending.get := true.B
         colPfWarp.get := prefCand
         colPfPc.get := pc(prefCand)
         colPfEntry.get := freeIdx
+        colPfLo.get := 0.U
+        colPfNeedSecondReq.get := false.B
+        colPfIsSecond.get := false.B
         for (e <- 0 until ColEntries) {
           when(freeIdx === e.U) {
             es(e).state := RfCollectorState.Fetch.U
             es(e).warp := prefCand
             es(e).pc := pc(prefCand)
             es(e).inst := 0.U
+            es(e).instHi := 0.U
             es(e).needed := 0.U
             es(e).pending := 0.U
           }
@@ -1248,9 +1379,40 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
 
     // ---------- response handshake and counter updates ----------
-    io.iresp.ready := colPfPending.get || state === sFetch
+    io.iresp.ready := (colPfPending.get && !colPfNeedSecondReq.get) ||
+      state === sFetch ||
+      (if (LongOn) state === sFetchHi && fetchHiSent.get else false.B)
     when(!colPfPending.get && state === sFetch && io.iresp.valid) {
-      instReg := io.iresp.bits.inst
+      when(LongOn.B && RfLongInst.isLongWord(io.iresp.bits.inst)) {
+        when(pc(curWarp)(3, 0) =/= 0.U) {
+          when(!faultReg) {
+            faultPcReg := pc(curWarp)
+            faultLaneReg := 0.U
+            faultWarpReg := curWarp.pad(4)
+            faultAddrReg := Cat(0.U(32.W), pc(curWarp))
+            faultAccessReg := 3.U
+          }
+          faultReg := true.B
+          faultCodeReg := 1.U
+          state := sIdle
+        }.otherwise {
+          instReg := io.iresp.bits.inst
+          instHiReg := 0.U
+          instIsLong := true.B
+          if (LongOn) { fetchHiSent.get := false.B }
+          state := sFetchHi
+        }
+      }.otherwise {
+        instReg := io.iresp.bits.inst
+        instHiReg := 0.U
+        instIsLong := false.B
+        state := sExec
+      }
+    }
+    when(LongOn.B && state === sFetchHi && io.iresp.valid) {
+      instHiReg := io.iresp.bits.inst
+      instIsLong := true.B
+      if (LongOn) { fetchHiSent.get := false.B }
       state := sExec
     }
 
@@ -1356,6 +1518,57 @@ class SIMTCore(c: AuroraConfig) extends Module {
       when(state === sFetch && io.ireq.fire) {
         ifPaddrValid.get := false.B
       }
+    } else if (LongOn) {
+      // A3.4b extended-RF fetch: a v2-L prefix word issues a second 64-bit
+      // fetch at PC+8 before execution. The scheduler fires only on the
+      // initial fetch; the second half never counts as another instruction.
+      val fetchHiReq = state === sFetchHi && !fetchHiSent.get
+      val initReq = state === sIdle && anyReady
+      io.ireq.valid := Mux(fetchHiReq, true.B, initReq)
+      io.ireq.bits.pc := Mux(fetchHiReq, pc(curWarp) + 8.U, pc(chosen))
+      io.ireq.bits.paddr := Cat(0.U((c.addrBits - 32).W), io.ireq.bits.pc)
+      val initFire = initReq && io.ireq.fire
+      sched.io.fire := initFire
+      when(initFire) {
+        curWarp := chosen
+        state := sFetch
+      }
+      when(fetchHiReq && io.ireq.fire) { fetchHiSent.get := true.B }
+      io.iresp.ready := state === sFetch ||
+        (state === sFetchHi && fetchHiSent.get)
+      when(state === sFetch && io.iresp.valid) {
+        when(RfLongInst.isLongWord(io.iresp.bits.inst)) {
+          when(pc(curWarp)(3, 0) =/= 0.U) {
+            when(!faultReg) {
+              faultPcReg := pc(curWarp)
+              faultLaneReg := 0.U
+              faultWarpReg := curWarp.pad(4)
+              faultAddrReg := Cat(0.U(32.W), pc(curWarp))
+              faultAccessReg := 3.U
+            }
+            faultReg := true.B
+            faultCodeReg := 1.U
+            state := sIdle
+          }.otherwise {
+            instReg := io.iresp.bits.inst
+            instHiReg := 0.U
+            instIsLong := true.B
+            fetchHiSent.get := false.B
+            state := sFetchHi
+          }
+        }.otherwise {
+          instReg := io.iresp.bits.inst
+          instHiReg := 0.U
+          instIsLong := false.B
+          state := sExec
+        }
+      }
+      when(state === sFetchHi && io.iresp.valid) {
+        instHiReg := io.iresp.bits.inst
+        instIsLong := true.B
+        fetchHiSent.get := false.B
+        state := sExec
+      }
     } else {
       sched.io.fire := io.ireq.fire
       io.ireq.valid := anyReady
@@ -1367,23 +1580,31 @@ class SIMTCore(c: AuroraConfig) extends Module {
       }
     }
 
-    io.iresp.ready := state === sFetch
-    when(state === sFetch && io.iresp.valid) {
-      instReg := io.iresp.bits.inst
-      state := sExec
+    if (!LongOn) {
+      io.iresp.ready := state === sFetch
+      when(state === sFetch && io.iresp.valid) {
+        instReg := io.iresp.bits.inst
+        state := sExec
+      }
     }
   }
 
-  val issueEvent = if (ColOn) colIssueEvent else io.ireq.fire
+  val issueEvent = if (ColOn) colIssueEvent
+    else if (LongOn) io.ireq.fire && state === sIdle else io.ireq.fire
 
   // Decode -------------------------------------------------------------------
   val d = Wire(new DecodedInst)
   d.decode(instReg)
+  val longActive = if (LongOn) instIsLong else false.B
+  val li = Wire(new RfLongInst)
+  li.decode(instReg, instHiReg)
   val w = curWarp
   val activeMask = active(w)
-  val predMask = preds(w)(d.pred)
-  val predVal = Mux(d.predInv, ~predMask, predMask)
-  val execMask = Mux(d.predEn, predVal, allOnes) & activeMask
+  val predMask = Mux(longActive, preds(w)(li.pred), preds(w)(d.pred))
+  val predInvEff = Mux(longActive, li.predInv, d.predInv)
+  val predEnEff = Mux(longActive, li.predEn, d.predEn)
+  val predVal = Mux(predInvEff, ~predMask, predMask)
+  val execMask = Mux(predEnEff, predVal, allOnes) & activeMask
   val imm32 = d.imm.pad(32).asUInt
   val scalarUnitOpt =
     if (scalarOn) Some(Module(new ScalarUniformUnit)) else None
@@ -1479,6 +1700,44 @@ class SIMTCore(c: AuroraConfig) extends Module {
       srcVal((d.rc +& 1.U)(4, 0), false.B, l)), cVal(l))
   }
 
+  // A3.4b bounded v2-L scalar/vector operand read and result computation.
+  // R0 stays hardwired zero in both direct and collected paths; vector ops
+  // alias aligned four-register groups V0..V15 (R4n..R4n+3).
+  val longRes = Wire(Vec(L, UInt(32.W)))
+  val longVecWords = Wire(Vec(L, Vec(4, UInt(32.W))))
+  for (l <- 0 until L) {
+    val aScalar = Mux(execColActive, colRole(0, l),
+      srcVal(li.ra(GprBits - 1, 0), false.B, l))
+    val bScalar = Mux(execColActive, colRole(1, l),
+      srcVal(li.rb(GprBits - 1, 0), false.B, l))
+    longRes(l) := MuxLookup(li.op, 0.U(32.W))(Seq(
+      RfLongInst.ALU_ADD.U -> (aScalar +& bScalar)(31, 0),
+      RfLongInst.ALU_SUB.U -> (aScalar -& bScalar)(31, 0),
+      RfLongInst.ALU_MUL.U -> (aScalar * bScalar)(31, 0),
+      RfLongInst.ALU_MOV_IMM.U -> li.imm32
+    ))
+    val raBase = li.ra(GprBits - 1, 0)
+    val rbBase = li.rb(GprBits - 1, 0)
+    val aWords = Wire(Vec(4, UInt(32.W)))
+    val bWords = Wire(Vec(4, UInt(32.W)))
+    for (k <- 0 until 4) {
+      val ai = (raBase +& k.U)(GprBits - 1, 0)
+      val bi = (rbBase +& k.U)(GprBits - 1, 0)
+      aWords(k) := Mux(execColActive, colRole(k, l),
+        srcVal(ai, false.B, l))
+      bWords(k) := Mux(execColActive, colRole(4 + k, l),
+        srcVal(bi, false.B, l))
+      longVecWords(l)(k) := MuxLookup(li.op, 0.U(32.W))(Seq(
+        RfLongInst.VEC_MOV.U -> aWords(k),
+        RfLongInst.VEC_ADD.U -> (aWords(k) +& bWords(k))(31, 0),
+        RfLongInst.VEC_SUB.U -> (aWords(k) -& bWords(k))(31, 0),
+        RfLongInst.VEC_AND.U -> (aWords(k) & bWords(k)),
+        RfLongInst.VEC_OR.U -> (aWords(k) | bWords(k)),
+        RfLongInst.VEC_XOR.U -> (aWords(k) ^ bWords(k))
+      ))
+    }
+  }
+
   // Execution units ----------------------------------------------------------
   val alu = Seq.fill(L)(Module(new ALU))
   val alu64 = Seq.fill(L)(Module(new ALU64))
@@ -1487,7 +1746,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val alu64IterStart = WireDefault(false.B)
   val alu64IterSel = d.immForm ||
     (d.cls === ISA.CLS_SYS.U && d.opBase === ISA.Sys.WIDE64.U && d.rc(4))
-  val fpu = Seq.fill(L)(Module(new FPU))
+  // The bounded wave64 profile does not instantiate 64 FP datapaths: FP
+  // instructions reject loudly (fault code 1) without changing default RTL.
+  val fpuOpt =
+    if (!Wave64On) Some(Seq.fill(L)(Module(new FPU))) else None
   val mma = if (c.useMMA) Some(Module(new MMAUnit(L))) else None
   val aluY = Wire(Vec(L, UInt(32.W)))
   val aluCmp = Wire(Vec(L, Bool()))
@@ -1523,20 +1785,27 @@ class SIMTCore(c: AuroraConfig) extends Module {
     alu64Y(l) := alu64(l).io.y
     alu64Cmp(l) := alu64(l).io.cmp
 
-    fpu(l).io.op := d.opBase
-    fpu(l).io.typ := d.typ
-    fpu(l).io.a := aVal(l)
-    fpu(l).io.b := bVal(l)
-    fpu(l).io.c := cVal(l)
-    fpu(l).io.pred := predMask(l)
-    fpu(l).io.absA := d.absA
-    fpu(l).io.absB := d.absB
-    fpu(l).io.negA := d.negA
-    fpu(l).io.negB := d.negB
-    fpu(l).io.sat := d.sat
-    fpY(l) := fpu(l).io.y
-    fpCmp(l) := fpu(l).io.cmp
-    fpUnsupported(l) := fpu(l).io.unsupported
+    if (Wave64On) {
+      fpY(l) := 0.U
+      fpCmp(l) := false.B
+      fpUnsupported(l) := true.B
+    } else {
+      val fp = fpuOpt.get(l)
+      fp.io.op := d.opBase
+      fp.io.typ := d.typ
+      fp.io.a := aVal(l)
+      fp.io.b := bVal(l)
+      fp.io.c := cVal(l)
+      fp.io.pred := predMask(l)
+      fp.io.absA := d.absA
+      fp.io.absB := d.absB
+      fp.io.negA := d.negA
+      fp.io.negB := d.negB
+      fp.io.sat := d.sat
+      fpY(l) := fp.io.y
+      fpCmp(l) := fp.io.cmp
+      fpUnsupported(l) := fp.io.unsupported
+    }
   }
 
   val alu64Busy = (0 until L).map(l => alu64(l).io.busy).reduce(_ || _)
@@ -1606,14 +1875,16 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
   val shflVal = Wire(Vec(L, UInt(32.W)))
   for (l <- 0 until L) {
-    val delta = bVal(l)(4, 0)
-    val downSum = l.U(6.W) +& delta
-    val src = Wire(UInt(5.W))
+    val delta = bVal(l)(LaneBits - 1, 0)
+    val downSum = l.U((LaneBits + 1).W) +& delta
+    val src = Wire(UInt(LaneBits.W))
     src := l.U
     switch(d.opBase) {
       is(ISA.Misc.SHFL_IDX.U) { src := delta }
       is(ISA.Misc.SHFL_UP.U) { src := Mux(l.U < delta, l.U, l.U - delta) }
-      is(ISA.Misc.SHFL_DOWN.U) { src := Mux(downSum > 31.U, l.U, downSum(4, 0)) }
+      is(ISA.Misc.SHFL_DOWN.U) {
+        src := Mux(downSum > (L - 1).U, l.U, downSum(LaneBits - 1, 0))
+      }
       is(ISA.Misc.SHFL_XOR.U) { src := l.U ^ delta }
     }
     // The reference semantics keep the source-lane-valid check on the current
@@ -1680,7 +1951,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
         ISA.SR.CLOCK_HI.U(32.W) -> io.clockCount(63, 32),
         ISA.SR.GRIDID.U(32.W) -> sregWg,
         ISA.SR.VERTEXID.U(32.W) -> (launchReg.wgId * launchReg.blockDim + w * L.U + l.U),
-        ISA.SR.LANEMASK.U(32.W) -> activeMask,
+        ISA.SR.LANEMASK.U(32.W) ->
+          (if (L > 32) activeMask(31, 0) else activeMask),
         ISA.SR.EXITCODE.U(32.W) -> exitCodes(w)(l)
       )
     )
@@ -1691,16 +1963,18 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val wrDataHi = Wire(Vec(L, UInt(32.W)))
   val wrEn = Wire(Bool())
   val wrPair = WireDefault(false.B)
-  val wrAddr = d.rd
-  val wrUniform = d.rdUni
+  val wrAddr = Wire(UInt(GprBits.W))
+  wrAddr := Mux(longActive, li.rd(GprBits - 1, 0), d.rd.pad(GprBits))
+  val wrUniform = Mux(longActive, false.B, d.rdUni)
   for (l <- 0 until L) { wrData(l) := 0.U; wrDataHi(l) := 0.U }
   wrEn := false.B
+  val longVecStart = WireDefault(false.B)
   // 64-bit pair writeback uses the single ALU register write port over two
   // cycles (low word in sExec, high word in sAluHi) so the register-file write
   // tree stays bounded.
-  val pairHiAddr = RegInit(0.U(5.W))
+  val pairHiAddr = RegInit(0.U(GprBits.W))
   val pairHiData = RegInit(VecInit(Seq.fill(L)(0.U(32.W))))
-  val pairHiAddrNext = (wrAddr +& 1.U)(4, 0)
+  val pairHiAddrNext = (wrAddr +& 1.U)(GprBits - 1, 0)
 
   def writeAlu64Pair(): Unit = {
     for (l <- 0 until L) {
@@ -1720,7 +1994,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val faultLaneThis = WireDefault(PriorityEncoder(execMask).pad(6))
   val faultAddrThis = WireDefault(0.U(64.W))
   val faultAccessThis = WireDefault(0.U(2.W))
-  val nextPc = pc(w) + 8.U
+  val nextPc = pc(w) + (if (LongOn) Mux(instIsLong, 16.U, 8.U) else 8.U)
   val immOff = (d.imm.pad(32).asUInt << 3)
   // Set by a control instruction that leaves the current path (BSYNC, or a
   // PBREAK/EXIT/KILL that removes every remaining lane). The generic control
@@ -1917,7 +2191,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
     (d.opBase === ISA.Tex.TEX_GRAD.U || d.opBase === ISA.Tex.TEX_CUBE.U)
   val ckptUnsupportedNow = WireDefault(false.B)
   val ckptUnsupportedCode = WireDefault(0.U(8.W))
-  when(memAtomicActive || atomicSlotLive || memAtomicDecode) {
+  when(c.rfWave64.B) {
+    ckptUnsupportedNow := true.B
+    ckptUnsupportedCode := 7.U
+  }.elsewhen(memAtomicActive || atomicSlotLive || memAtomicDecode) {
     ckptUnsupportedNow := true.B
     ckptUnsupportedCode := 1.U
   }.elsewhen(barWait.asUInt.orR || barArrived.asUInt.orR || barInstrNow ||
@@ -2061,8 +2338,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
     gWarp := (gLocal / CkGprLinesPerWarp.U)(CkWarpBits - 1, 0)
     val gRem = Wire(UInt(16.W))
     gRem := gLocal % CkGprLinesPerWarp.U
-    val gReg = Wire(UInt(5.W))
-    gReg := (gRem / CkLaneLines.U)(4, 0)
+    val gReg = Wire(UInt(GprBits.W))
+    gReg := (gRem / CkLaneLines.U)(GprBits - 1, 0)
     val gHalf = Wire(UInt(CkLaneHalfBits.W))
     gHalf := (gRem % CkLaneLines.U)(CkLaneHalfBits - 1, 0)
     for (k <- 0 until 16) {
@@ -2156,12 +2433,17 @@ class SIMTCore(c: AuroraConfig) extends Module {
   }
 
   // Restore apply: write one decoded state line into the architectural state.
+  // A2f checkpoints store 32-bit lane-mask words; wave64 rejects checkpoint
+  // requests at runtime, and this zero-extending view keeps the unused restore
+  // logic well-typed for L=64.
+  def ckptMaskWord(x: UInt): UInt =
+    if (L <= 32) x(L - 1, 0) else Cat(0.U((L - 32).W), x(31, 0))
   when(ckptFsm === cfRstCommit) {
     when(ckptLineIdx === LWarpMeta.U) {
       for (w <- 0 until W) {
         pc(w) := ckptLineBuf(w * 4 + 0)
-        active(w) := ckptLineBuf(w * 4 + 1)(L - 1, 0)
-        exited(w) := ckptLineBuf(w * 4 + 2)(L - 1, 0)
+        active(w) := ckptMaskWord(ckptLineBuf(w * 4 + 1))
+        exited(w) := ckptMaskWord(ckptLineBuf(w * 4 + 2))
         maskDepth(w) := ckptLineBuf(w * 4 + 3)(3, 0)
         barWait(w) := ckptLineBuf(w * 4 + 3)(4)
         barArrived(w) := ckptLineBuf(w * 4 + 3)(5)
@@ -2171,7 +2453,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
       val line = LPred + i / 16
       val pos = i % 16
       when(ckptLineIdx === line.U) {
-        preds(i / 8)(i % 8) := ckptLineBuf(pos)(L - 1, 0)
+        preds(i / 8)(i % 8) := ckptMaskWord(ckptLineBuf(pos))
       }
     }
     for (w <- 0 until W) {
@@ -2185,8 +2467,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
       gWarp := (gLocal / CkGprLinesPerWarp.U)(CkWarpBits - 1, 0)
       val gRem = Wire(UInt(16.W))
       gRem := gLocal % CkGprLinesPerWarp.U
-      val gReg = Wire(UInt(5.W))
-      gReg := (gRem / CkLaneLines.U)(4, 0)
+      val gReg = Wire(UInt(GprBits.W))
+      gReg := (gRem / CkLaneLines.U)(GprBits - 1, 0)
       val gHalf = Wire(UInt(CkLaneHalfBits.W))
       gHalf := (gRem % CkLaneLines.U)(CkLaneHalfBits - 1, 0)
       for (chunk <- 0 until CkLaneLines) {
@@ -2219,11 +2501,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
       }
       val lineS = LSaved + i / 16
       when(ckptLineIdx === lineS.U) {
-        msSaved(i / 8)(i % 8) := ckptLineBuf(posR)(L - 1, 0)
+        msSaved(i / 8)(i % 8) := ckptMaskWord(ckptLineBuf(posR))
       }
       val lineW = LWait + i / 16
       when(ckptLineIdx === lineW.U) {
-        msWait(i / 8)(i % 8) := ckptLineBuf(posR)(L - 1, 0)
+        msWait(i / 8)(i % 8) := ckptMaskWord(ckptLineBuf(posR))
       }
       val lineC = LPendCnt + i / 16
       when(ckptLineIdx === lineC.U) {
@@ -2244,7 +2526,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
       pHalf := (pRem % CkPendHalves.U)(0)
       for (k <- 0 until 16) {
         val pIdx = Cat(pHalf, k.U(4.W))
-        msPendMask(pWarp)(pEntry)(pIdx) := ckptLineBuf(k)(L - 1, 0)
+        msPendMask(pWarp)(pEntry)(pIdx) := ckptMaskWord(ckptLineBuf(k))
       }
     }
     when(ckptLineIdx >= LPendPc.U && ckptLineIdx < CkStateLines.U) {
@@ -2693,6 +2975,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   }
 
   when(state === sExec) {
+    when(!longActive) {
     switch(execCls) {
       is(ISA.CLS_ALU.U) {
         when(d.opBase === ISA.Alu.IMAD_WIDE.U) {
@@ -2728,6 +3011,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }
       }
       is(ISA.CLS_FP.U) {
+        if (Wave64On) {
+          faultThis := true.B
+          faultCodeThis := 1.U
+        } else {
         when(fpUnsupported.asUInt.orR) {
           faultThis := true.B
           faultCodeThis := 1.U
@@ -2736,6 +3023,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }.otherwise {
           wrData := fpY
           wrEn := true.B
+        }
         }
       }
       is(ISA.CLS_CTRL.U) {
@@ -3462,6 +3750,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }
       }
       is(ISA.CLS_TEX.U) {
+        if (Wave64On) {
+          // The texture sampler's per-lane walk is a bounded 32-lane path;
+          // wave64 texture instructions reject loudly rather than truncating
+          // lanes 32..63.
+          faultThis := true.B
+          faultCodeThis := 1.U
+        } else {
         val isTex = d.opBase === ISA.Tex.TEX.U
         val isTxl = d.opBase === ISA.Tex.TXL.U
         val isTld = d.opBase === ISA.Tex.TLD.U
@@ -3537,6 +3832,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
               state := sTex
             }
           }
+        }
         }
       }
       is(ISA.CLS_MMA.U) {
@@ -3637,6 +3933,87 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }
       }
     }
+    }
+
+    // A3.4b bounded v2-L 128-bit scalar/vector execution. R0 is hardwired
+    // zero on reads and writes; vector groups V0..V15 alias R4n..R4n+3 and
+    // commit their four words through the deterministic per-bank write-port
+    // schedule in sLongVecWb.
+    if (LongOn) {
+      when(longActive) {
+        val gprLimit = GPR.U(8.W)
+        val baseOk = li.rd < gprLimit && li.ra < gprLimit &&
+          li.rb < gprLimit && li.rc < gprLimit
+        val commonBad = li.reservedLo =/= 0.U || li.reservedHi =/= 0.U ||
+          li.round =/= 0.U || li.cacheop =/= 0.U || li.absneg =/= 0.U ||
+          li.aux =/= 0.U || !baseOk
+        val badAlu = commonBad || li.cls =/= RfLongInst.CLS_ALU.U ||
+          li.op > RfLongInst.ALU_MOV_IMM.U || li.typ =/= 0.U ||
+          li.scope =/= 0.U || li.flags =/= 0.U ||
+          Mux(li.op === RfLongInst.ALU_MOV_IMM.U,
+            li.ra =/= 0.U || li.rb =/= 0.U || li.rc =/= 0.U,
+            li.rc =/= 0.U)
+        val vBase = li.rd(1, 0) === 0.U && li.ra(1, 0) === 0.U &&
+          li.rb(1, 0) === 0.U && li.rd <= (GPR - 4).U(8.W) &&
+          li.ra <= (GPR - 4).U(8.W) && li.rb <= (GPR - 4).U(8.W)
+        val vTypOk = Mux(li.op === RfLongInst.VEC_ADD.U ||
+            li.op === RfLongInst.VEC_SUB.U, li.typ === 0.U,
+            li.typ === ISA.TYP_128.U)
+        val badVec = commonBad || li.cls =/= RfLongInst.CLS_VECTOR.U ||
+          li.op > RfLongInst.VEC_XOR.U || li.rc =/= 0.U ||
+          li.scope =/= 0.U || li.flags =/= 0.U || !vBase || !vTypOk
+        val isAluLong = li.cls === RfLongInst.CLS_ALU.U
+        val isVecLong = li.cls === RfLongInst.CLS_VECTOR.U
+        val bad = !(isAluLong && !badAlu) && !(isVecLong && !badVec)
+        when(bad) {
+          faultThis := true.B
+          faultCodeThis := 1.U
+          if (RfExtended) { rfRejectCnt.get := rfRejectCnt.get + 1.U }
+        }.elsewhen(isAluLong) {
+          wrData := longRes
+          wrEn := true.B
+          if (RfExtended) {
+            rfLongInstCnt.get := rfLongInstCnt.get + 1.U
+            rfLongAluCnt.get := rfLongAluCnt.get + 1.U
+            when(!execColActive) {
+              val hiA = (li.ra >= 32.U && li.ra < 64.U).asUInt
+              val hiB = (li.rb >= 32.U && li.rb < 64.U).asUInt
+              val hiOps = Mux(li.op === RfLongInst.ALU_MOV_IMM.U, 0.U,
+                hiA +& hiB)
+              rfHighReadCnt.get := rfHighReadCnt.get +
+                (hiOps * PopCount(execMask).pad(32))
+            }
+          }
+        }.otherwise {
+          longVecStart := true.B
+          for (l <- 0 until L) {
+            for (k <- 0 until 4) {
+              vecWbDataOpt.get(l)(k) := longVecWords(l)(k)
+            }
+          }
+          vecWbBaseOpt.get := li.rd(GprBits - 1, 0)
+          vecWbMaskOpt.get := execMask
+          vecWbWarpOpt.get := w
+          vecWbNextPcOpt.get := (pc(w) + 16.U)(31, 0)
+          vecWbPendingOpt.get := 15.U(4.W)
+          if (RfExtended) {
+            rfLongInstCnt.get := rfLongInstCnt.get + 1.U
+            rfLongVecCnt.get := rfLongVecCnt.get + 1.U
+            rfVecGroupCnt.get := rfVecGroupCnt.get + 1.U
+            when(!execColActive) {
+              val hiA = PopCount(VecInit((0 until 4).map(k =>
+                (li.ra +& k.U) >= 32.U && (li.ra +& k.U) < 64.U))).pad(32)
+              val hiB = Mux(li.op === RfLongInst.VEC_MOV.U, 0.U(32.W),
+                PopCount(VecInit((0 until 4).map(k =>
+                  (li.rb +& k.U) >= 32.U && (li.rb +& k.U) < 64.U))).pad(32))
+              rfHighReadCnt.get := rfHighReadCnt.get +
+                ((hiA +& hiB) * PopCount(execMask).pad(32))
+            }
+          }
+          state := sLongVecWb
+        }
+      }
+    }
 
     when(faultThis) {
       when(!faultReg) {
@@ -3678,6 +4055,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
         weakFenceHold.get := 0.U
         for (s <- 0 until NS) { mDrain.get(s) := false.B }
       }
+      if (LongOn) { vecWbPendingOpt.get := 0.U }
       state := sIdle
     }
 
@@ -3704,9 +4082,63 @@ class SIMTCore(c: AuroraConfig) extends Module {
     // advancing here would retire the instruction before sampling completes.
     when(!faultThis && execCls =/= ISA.CLS_CTRL.U && execCls =/= ISA.CLS_MEM.U &&
       execCls =/= ISA.CLS_MMA.U && execCls =/= ISA.CLS_TEX.U && !wrEn &&
-      !alu64IterStart && !scalarExportHold) {
+      !alu64IterStart && !scalarExportHold && !longVecStart) {
       pc(w) := nextPc
       state := sIdle
+    }
+  }
+
+  // A3.4b vector group writeback: commit one word per bank per cycle
+  // (lowest word index wins within a bank), so four registers take one cycle
+  // with >=4 banks and two cycles with 2 banks; R0 writes are discarded.
+  if (LongOn) {
+    when(state === sLongVecWb) {
+      val vp = vecWbPendingOpt.get
+      val vb = vecWbBaseOpt.get
+      val vmask = vecWbMaskOpt.get
+      val vwarp = vecWbWarpOpt.get
+      val bankBits = math.max(1, log2Ceil(c.rfBanks))
+      val grantW = Wire(Vec(4, Bool()))
+      for (k <- 0 until 4) {
+        val blocked = if (k == 0) false.B else {
+          (0 until k).map { j =>
+            vp(j) && (vb + j.U)(bankBits - 1, 0) ===
+              (vb + k.U)(bankBits - 1, 0)
+          }.reduce(_ || _)
+        }
+        grantW(k) := vp(k) && !blocked
+      }
+      when(vp =/= 0.U) {
+        for (k <- 0 until 4) {
+          when(grantW(k)) {
+            val addr = (vb + k.U)(GprBits - 1, 0)
+            when(addr =/= 0.U) {
+              for (l <- 0 until L) {
+                when(vmask(l)) {
+                  regs(vwarp)(l.U)(addr) := vecWbDataOpt.get(l)(k)
+                }
+              }
+            }
+            when(RfExtended.B) {
+              when(addr >= 32.U) {
+                rfHighWriteCnt.get := rfHighWriteCnt.get +
+                  PopCount(vmask).pad(32)
+              }
+            }
+          }
+        }
+        val nextP = Wire(Vec(4, Bool()))
+        for (k <- 0 until 4) { nextP(k) := vp(k) && !grantW(k) }
+        vecWbPendingOpt.get := nextP.asUInt
+        rfBankedWritesCnt := rfBankedWritesCnt + PopCount(grantW).pad(32)
+        if (RfExtended) {
+          rfVecWbCyclesCnt.get := rfVecWbCyclesCnt.get + 1.U
+        }
+        when(nextP.asUInt === 0.U) {
+          pc(vwarp) := vecWbNextPcOpt.get
+          state := sIdle
+        }
+      }
     }
   }
 
@@ -3752,6 +4184,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }.otherwise {
           when(wbAddr =/= 0.U) { regs(w)(l.U)(wbAddr) := wbData(l) }
         }
+      }
+    }
+    if (RfExtended) {
+      when(!wrUniform && wbAddr >= 32.U && wbAddr =/= 0.U) {
+        rfHighWriteCnt.get := rfHighWriteCnt.get +
+          PopCount(execMask).pad(32)
       }
     }
   }
@@ -4663,7 +5101,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
           }
           when(!faultReg) {
             faultPcReg := pc(mWarp(0))
-            faultLaneReg := mLane(0)
+            faultLaneReg := mLane(0)(5, 0)
             faultWarpReg := mWarp(0).pad(4)
             faultAddrReg := mVaddr(0)(laneIdx)
             faultAccessReg := Mux(isStore, 2.U, 1.U)
@@ -4760,6 +5198,16 @@ class SIMTCore(c: AuroraConfig) extends Module {
     rfDiscardCnt := 0.U
     rfBankedWritesCnt := 0.U
     rfLastInfoReg := 0.U
+    if (RfExtended) {
+      rfLongInstCnt.get := 0.U
+      rfLongAluCnt.get := 0.U
+      rfLongVecCnt.get := 0.U
+      rfHighReadCnt.get := 0.U
+      rfHighWriteCnt.get := 0.U
+      rfVecGroupCnt.get := 0.U
+      rfVecWbCyclesCnt.get := 0.U
+      rfRejectCnt.get := 0.U
+    }
   }
 
   // A3.2 scalar/uniform datapath evidence. Cleared by PERF_CTL.clear or the
@@ -4975,6 +5423,17 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.perf.rfCollectorDiscards := rfDiscardCnt
   io.perf.rfBankedWrites := rfBankedWritesCnt
   io.perf.rfLastInfo := rfLastInfoReg
+  if (RfExtended) {
+    val rw = io.rfWavePerf.get
+    rw.longInsts := rfLongInstCnt.get
+    rw.longAlu := rfLongAluCnt.get
+    rw.longVec := rfLongVecCnt.get
+    rw.highReads := rfHighReadCnt.get
+    rw.highWrites := rfHighWriteCnt.get
+    rw.vecGroups := rfVecGroupCnt.get
+    rw.vecWbCycles := rfVecWbCyclesCnt.get
+    rw.rejects := rfRejectCnt.get
+  }
   io.perf.warpIssued := perfWarpIssued
   io.perf.pcTag := perfPcTag(io.perfPcIndex)
   io.perf.pcCount := perfPcCount(io.perfPcIndex).pad(32)

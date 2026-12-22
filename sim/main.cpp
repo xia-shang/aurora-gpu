@@ -5932,6 +5932,12 @@ struct SchedShellPerf {
   uint32_t stalls[4] = {0, 0, 0, 0};
 };
 
+struct RfWavePerf {
+  bool enabled = false;
+  uint32_t cfg = 0;
+  uint32_t stats[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+};
+
 struct PerfCu {
   uint32_t cycles_active = 0, warps_active = 0, issued = 0, issue_slots = 0;
   uint32_t sched_bubble = 0, mem_stall = 0, bar_stall = 0, fetch_stall = 0;
@@ -6102,6 +6108,21 @@ static bool capture_perf(const std::string &path, bool print) {
   sched_shell.stalls[1] = dut->io_schedShellStats_13;
   sched_shell.stalls[2] = dut->io_schedShellStats_14;
   sched_shell.stalls[3] = dut->io_schedShellStats_15;
+#endif
+  RfWavePerf rf_wave;
+#ifdef AURORA_RF_WAVE
+  // A3.4b opt-in extended 64-GPR/wave64 RF evidence from optional top debug
+  // ports (no new MMIO window; omitted from the default top ABI).
+  rf_wave.enabled = true;
+  rf_wave.cfg = dut->io_rfWaveCfg;
+  rf_wave.stats[0] = dut->io_rfWaveStats_0;
+  rf_wave.stats[1] = dut->io_rfWaveStats_1;
+  rf_wave.stats[2] = dut->io_rfWaveStats_2;
+  rf_wave.stats[3] = dut->io_rfWaveStats_3;
+  rf_wave.stats[4] = dut->io_rfWaveStats_4;
+  rf_wave.stats[5] = dut->io_rfWaveStats_5;
+  rf_wave.stats[6] = dut->io_rfWaveStats_6;
+  rf_wave.stats[7] = dut->io_rfWaveStats_7;
 #endif
 
   std::vector<PerfCu> cus(num_cu);
@@ -6427,7 +6448,29 @@ static bool capture_perf(const std::string &path, bool print) {
   o << "    \"collector_stalls\": " << g_rf_stalls << ",\n";
   o << "    \"collector_discards\": " << g_rf_discards << ",\n";
   o << "    \"banked_writes\": " << g_rf_banked_writes << ",\n";
-  o << "    \"last_info\": " << g_rf_last_info << "\n";
+  o << "    \"last_info\": " << g_rf_last_info;
+  if (rf_wave.enabled) {
+    o << ",\n";
+    const uint32_t rw_gprs = rf_wave.cfg & 0xffu;
+    const uint32_t rw_lanes = (rf_wave.cfg >> 8) & 0xffu;
+    const uint32_t rw_banks = (rf_wave.cfg >> 16) & 0xfu;
+    const uint32_t rw_entries = (rf_wave.cfg >> 20) & 0xfu;
+    const bool rw_wave64 = ((rf_wave.cfg >> 24) & 1u) != 0;
+    o << "    \"gprs\": " << rw_gprs << ",\n";
+    o << "    \"lanes\": " << rw_lanes << ",\n";
+    o << "    \"wave64\": " << (rw_wave64 ? "true" : "false") << ",\n";
+    o << "    \"banks\": " << rw_banks << ",\n";
+    o << "    \"collector_entries\": " << rw_entries << ",\n";
+    const char *rw_names[8] = {"long_insts", "long_alu", "long_vec",
+      "high_reads", "high_writes", "vec_groups", "vec_wb_cycles",
+      "rejects"};
+    for (int k = 0; k < 8; k++) {
+      o << "    \"" << rw_names[k] << "\": " << rf_wave.stats[k]
+        << (k == 7 ? "\n" : ",\n");
+    }
+  } else {
+    o << "\n";
+  }
   o << "  },\n";
   o << "  \"scheduler_shell\": {\n";
   const uint32_t sh_sched = sched_shell.enabled

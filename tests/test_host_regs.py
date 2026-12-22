@@ -2225,8 +2225,13 @@ class TestHostMmioWindows(unittest.TestCase):
             if name.startswith("RF_") or name in ("RF_BASE", "RF_END"):
                 continue
             self.assertNotIn(addr, rf, f"{name} overlaps the RF window")
-        # RF_CFG fields are documented: banks [3:0], entries [7:4], enable bit8.
+        # RF_CFG fields are documented: banks [3:0], entries [7:4], enable bit8;
+        # A3.4b extends bits 9/10 (gpr64/wave64) inside the same window with no
+        # new MMIO address or ABI change.
         self.assertEqual(self.regs["RF_BASE"], 0x20A0)
+        top = read(ROOT / "hw/src/main/scala/aurora/AuroraTop.scala")
+        self.assertIn("c.rfWave64.B", top)
+        self.assertIn("(c.gprs > 32).B", top)
 
     def test_a5d2_window_disjoint(self):
         # A5d.2 opt-in overlap window occupies only the disjoint reservation

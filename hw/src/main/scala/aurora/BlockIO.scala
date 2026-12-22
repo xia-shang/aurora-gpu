@@ -697,6 +697,10 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
     * `schedulers > 1`). The default block ABI is unchanged. */
   val schedShellPerf =
     if (c.schedulers > 1) Some(Output(new SchedShellCuStats)) else None
+  /** A3.4b opt-in extended 64-GPR/wave64 RF evidence (only with
+    * `c.rfExtended`). The default CU block ABI is unchanged. */
+  val rfWavePerf =
+    if (c.rfExtended) Some(Output(new RfWaveCuCounters)) else None
   /** One-cycle perf-counter clear pulse (host `PERF_CTL`). */
   val perfClear = Input(Bool())
   /** One-cycle texture-cache invalidate pulse (host `TMU_CTL`). */

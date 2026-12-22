@@ -157,6 +157,7 @@ ROP_SOURCES=(
 CU_SOURCES=(
   "${COMMON_SOURCES[@]}"
   "$SCALA/ComputeUnit.scala"
+  "$SCALA/RegisterFile.scala"
   "$SCALA/SIMTCore.scala"
   "$SCALA/Scheduler.scala"
   "$SCALA/ALU.scala"
