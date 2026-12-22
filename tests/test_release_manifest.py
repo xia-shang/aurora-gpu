@@ -4,17 +4,20 @@
 
 The tests build small throw-away git repositories so they are portable and
 offline: no RTL, Verilator or network is involved.  They cover clean-tree and
-commit-trailer checks, missing/modified/unexpected file detection, forbidden
-vendor/legacy paths and blobs, Apache-2.0-only headers, deterministic ordering
-and reproducible JSON independent of file timestamps.
+commit-trailer checks, missing/modified/unexpected file detection, ignored
+build/environment artifacts, forbidden vendor/legacy paths and blobs,
+Apache-2.0-only headers, deterministic ordering, reproducible JSON independent
+of file timestamps and deterministic normalized source-bundle archives.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,7 +29,10 @@ import release_manifest as rm  # noqa: E402
 
 
 BASE_FILES = {
-    ".gitignore": "build/\n",
+    ".gitignore": (
+        "build/\nbuild_*.log\nsoc_*.out\nring_multi.out\n.agents/\n"
+        "*.log\n*.out\n"
+    ),
     "LICENSE": "Apache License\nVersion 2.0, January 2004\n",
     "README.md": "# Aurora fixture\n",
     "THIRD_PARTY_NOTICES.md": "Aurora is Apache-2.0.\n",
@@ -39,6 +45,23 @@ BASE_FILES = {
     "scripts/run_release_gate.sh": "#!/bin/sh\necho gate\n",
     "tests/test_release_manifest.py": "# SPDX-License-Identifier: Apache-2.0\n",
 }
+
+
+def _refreshed_summary(manifest: dict) -> dict:
+    """Recompute summary counts for a deliberately tampered manifest fixture."""
+    categories: dict[str, int] = {}
+    category_bytes: dict[str, int] = {}
+    for entry in manifest["files"]:
+        cat = entry["category"]
+        categories[cat] = categories.get(cat, 0) + 1
+        category_bytes[cat] = category_bytes.get(cat, 0) + entry["size"]
+    manifest["summary"] = {
+        "categories": {k: categories[k] for k in sorted(categories)},
+        "category_bytes": {k: category_bytes[k] for k in sorted(category_bytes)},
+        "files": len(manifest["files"]),
+        "total_bytes": sum(entry["size"] for entry in manifest["files"]),
+    }
+    return manifest
 
 
 class GitFixture:
@@ -145,13 +168,76 @@ class ReleaseManifestTest(unittest.TestCase):
                 for issue in verify),
             verify,
         )
+        verify2, report = rm.verify_manifest_report(manifest, self.repo.root)
+        self.assertIn("README.md", report["tracked_modifications"])
+        self.assertTrue(
+            any(issue.startswith("modified tracked file: README.md")
+                for issue in verify2),
+            verify2,
+        )
+        self.assertEqual(report["untracked_files"], [])
 
     def test_untracked_file_detected(self) -> None:
         manifest, issues = self.manifest()
         self.assertEqual(issues, [])
         self.repo.write("docs/untracked.txt", "not in the manifest\n")
-        verify = rm.verify_manifest(manifest, self.repo.root)
+        verify, report = rm.verify_manifest_report(manifest, self.repo.root)
         self.assertIn("unexpected file: docs/untracked.txt", verify)
+        self.assertIn("docs/untracked.txt", report["untracked_files"])
+
+        # Ignored build/environment artifacts are allowed and do not make the
+        # tree dirty or change the manifest bytes.
+        untracked = self.repo.root / "docs/untracked.txt"
+        untracked.unlink()
+        clean_text = rm.canonical_json(manifest)
+        ignored_paths = [
+            ".agents/worktrees/session/scratch.txt",
+            "build/release-bundle/old.bin",
+            "build_old.log",
+            "soc_old.out",
+            "ring_multi.out",
+            "local-driver.log",
+            "old-output.out",
+        ]
+        for rel in ignored_paths:
+            self.repo.write(rel, "ignored environment artifact\n")
+        manifest2, issues2 = self.manifest()
+        self.assertEqual(issues2, [])
+        self.assertEqual(clean_text, rm.canonical_json(manifest2))
+        verify2, report2 = rm.verify_manifest_report(manifest2, self.repo.root)
+        self.assertEqual(verify2, [])
+        self.assertTrue(report2["ignored_artifacts"], report2)
+        self.assertTrue(
+            any(path.startswith(".agents/") for path in report2["ignored_artifacts"]),
+            report2["ignored_artifacts"],
+        )
+        self.assertTrue(
+            any(path.startswith("build/") for path in report2["ignored_artifacts"]),
+            report2["ignored_artifacts"],
+        )
+        self.assertEqual(report2["tracked_modifications"], [])
+        self.assertEqual(report2["untracked_files"], [])
+        manifest_file = self.tmp / "ignored-tree-manifest.json"
+        rm.write_manifest(manifest2, manifest_file)
+        tool = ROOT / "scripts" / "release_manifest.py"
+        cli = subprocess.run(
+            [sys.executable, str(tool), "verify",
+             "--manifest", str(manifest_file), "--root", str(self.repo.root),
+             "--check-git"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertIn("ignored_artifacts=", cli.stdout)
+        # Unknown untracked files are never blessed.
+        self.repo.write("docs/unknown.txt", "still unexpected\n")
+        bad = subprocess.run(
+            [sys.executable, str(tool), "verify",
+             "--manifest", str(manifest_file), "--root", str(self.repo.root),
+             "--check-git"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("unexpected file: docs/unknown.txt", bad.stderr)
 
     def test_missing_artifact_detected(self) -> None:
         artifact = self.repo.write("build/gpu-fw/gpu_fw.bin", b"\x00AURORA")
@@ -170,6 +256,43 @@ class ReleaseManifestTest(unittest.TestCase):
         _manifest, issues = self.manifest()
         self.assertIn("missing required path: docs/17-release-gate.md", issues)
 
+        for missing in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+            with self.subTest(missing_required=missing):
+                repo = GitFixture(
+                    self.tmp / ("repo-missing-" + missing.replace(".", "-"))
+                )
+                (repo.root / missing).unlink()
+                repo.commit("remove required " + missing)
+                _manifest, missing_issues = self.manifest(repo)
+                self.assertIn(f"missing required path: {missing}", missing_issues)
+
+        with self.subTest("missing_licence_on_disk"):
+            repo2 = GitFixture(self.tmp / "repo-licence-verify")
+            repo2.commit("base licence fixture")
+            manifest2, issues2 = self.manifest(repo2)
+            self.assertEqual(issues2, [])
+            (repo2.root / "LICENSE").unlink()
+            verify = rm.verify_manifest(manifest2, repo2.root)
+            self.assertIn("missing file: LICENSE", verify)
+            self.assertIn("missing required licence: LICENSE", verify)
+
+        with self.subTest("tampered_missing_licence_and_notice_entries"):
+            repo3 = GitFixture(self.tmp / "repo-tampered-required")
+            repo3.commit("base tampered-required fixture")
+            manifest3, issues3 = self.manifest(repo3)
+            self.assertEqual(issues3, [])
+            for required in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+                tampered = json.loads(json.dumps(manifest3))
+                tampered["files"] = [
+                    entry for entry in tampered["files"]
+                    if entry["path"] != required
+                ]
+                _refreshed_summary(tampered)
+                verify = rm.verify_manifest(tampered, repo3.root)
+                self.assertIn(
+                    f"missing required manifest entry: {required}", verify
+                )
+
     def test_dirty_tree_rejected(self) -> None:
         _manifest, issues = self.manifest()
         self.assertEqual(issues, [])
@@ -179,6 +302,11 @@ class ReleaseManifestTest(unittest.TestCase):
                             for issue in issues), issues)
         # A staged change is just as dirty.
         self.repo.git("add", "README.md")
+        _manifest, issues = self.manifest()
+        self.assertTrue(any(issue.startswith("dirty git tree:")
+                            for issue in issues), issues)
+        # Ignored artifacts do not satisfy or trip the clean-tree check.
+        self.repo.write("build/ignored-only.bin", b"\x00ignored")
         _manifest, issues = self.manifest()
         self.assertTrue(any(issue.startswith("dirty git tree:")
                             for issue in issues), issues)
@@ -305,6 +433,218 @@ class ReleaseManifestTest(unittest.TestCase):
         self.assertEqual(bad.returncode, 1)
         self.assertIn("modified file", bad.stderr)
 
+        # Deterministic source archive digest: normalized mtimes/modes/order,
+        # verified twice and structurally re-read.
+        with self.subTest("reproducible_archive"):
+            archive1 = self.tmp / "bundle-1.tar"
+            archive2 = self.tmp / "bundle-2.tar"
+            for rel in ("README.md", "docs/06-verification.md",
+                        "scripts/run_release_gate.sh"):
+                os.utime(self.repo.root / rel, (123456789, 987654321))
+            digest1 = rm.create_bundle_archive(
+                manifest, self.repo.root, archive1
+            )
+            digest2 = rm.create_bundle_archive(
+                manifest, self.repo.root, archive2
+            )
+            self.assertEqual(digest1, digest2)
+            self.assertEqual(archive1.read_bytes(), archive2.read_bytes())
+            self.assertEqual(
+                hashlib.sha256(archive1.read_bytes()).hexdigest(), digest1
+            )
+            self.assertEqual(
+                rm.verify_bundle_archive(
+                    archive1, manifest, expected_sha256=digest1
+                ),
+                [],
+            )
+            with tarfile.open(archive1, "r:") as tf:
+                members = tf.getmembers()
+                names = [member.name for member in members]
+                self.assertEqual(names, sorted(names))
+                self.assertIn("manifest.json", names)
+                self.assertEqual(len(names), len(manifest["files"]) + 1)
+                for member in members:
+                    self.assertEqual(member.mtime, 0)
+                    self.assertEqual(member.uid, 0)
+                    self.assertEqual(member.gid, 0)
+                    self.assertEqual(member.uname, "")
+                    self.assertEqual(member.gname, "")
+                    self.assertIn(member.mode, (0o644, 0o755))
+            self.assertTrue(any(
+                "digest mismatch" in issue
+                for issue in rm.verify_bundle_archive(
+                    archive1, manifest, expected_sha256="0" * 64
+                )
+            ))
+            archive3 = self.tmp / "bundle-3.tar"
+            cli_archive = subprocess.run(
+                [sys.executable, str(tool), "archive",
+                 "--manifest", str(manifest_path),
+                 "--root", str(self.repo.root),
+                 "--out", str(archive3), "--verify-twice"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertEqual(cli_archive.returncode, 0, cli_archive.stderr)
+            self.assertIn(f"sha256={digest1}", cli_archive.stdout)
+            self.assertEqual(archive3.read_bytes(), archive1.read_bytes())
+            # verify can re-check a supplied archive and expected digest.
+            cli_verify_archive = subprocess.run(
+                [sys.executable, str(tool), "verify",
+                 "--manifest", str(manifest_path),
+                 "--root", str(self.repo.root),
+                 "--archive", str(archive3),
+                 "--archive-sha256", digest1],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertEqual(
+                cli_verify_archive.returncode, 0, cli_verify_archive.stderr
+            )
+            self.assertIn(f"archive_sha256={digest1}", cli_verify_archive.stdout)
+
+        with self.subTest("tampered_and_stale_manifest"):
+            tampered_summary = json.loads(json.dumps(manifest))
+            tampered_summary["summary"]["files"] += 1
+            summary_issues = rm.verify_manifest(
+                tampered_summary, self.repo.root
+            )
+            self.assertTrue(
+                any("summary file count mismatch" in issue
+                    for issue in summary_issues),
+                summary_issues,
+            )
+
+            tampered_digest = json.loads(json.dumps(manifest))
+            tampered_digest["files"][0]["sha256"] = "f" * 64
+            digest_issues = rm.verify_manifest(
+                tampered_digest, self.repo.root
+            )
+            self.assertTrue(
+                any("modified file" in issue and tampered_digest["files"][0]["path"]
+                    in issue for issue in digest_issues),
+                digest_issues,
+            )
+
+            manifest_missing_required = json.loads(json.dumps(manifest))
+            manifest_missing_required["files"] = [
+                entry for entry in manifest_missing_required["files"]
+                if entry["path"] != "LICENSE"
+            ]
+            _refreshed_summary(manifest_missing_required)
+            required_issues = rm.verify_manifest(
+                manifest_missing_required, self.repo.root
+            )
+            self.assertIn(
+                "missing required manifest entry: LICENSE", required_issues
+            )
+
+            stale_repo = GitFixture(self.tmp / "repo-stale")
+            stale_repo.commit("base stale fixture")
+            stale_manifest, stale_issues = self.manifest(stale_repo)
+            self.assertEqual(stale_issues, [])
+            stale_manifest_path = self.tmp / "stale-manifest.json"
+            rm.write_manifest(stale_manifest, stale_manifest_path)
+            stale_repo.write("docs/new-tracked.md", "new tracked\n")
+            stale_repo.write("README.md", "# advanced after manifest\n")
+            stale_repo.commit("advance past manifest")
+            stale_verify, stale_report = rm.verify_manifest_report(
+                stale_manifest, stale_repo.root
+            )
+            self.assertTrue(
+                any("modified file" in issue and "README.md" in issue
+                    for issue in stale_verify),
+                stale_verify,
+            )
+            self.assertIn(
+                "docs/new-tracked.md", stale_report["missing_manifest_entries"]
+            )
+            self.assertTrue(
+                any("missing manifest entry: docs/new-tracked.md" in issue
+                    for issue in stale_verify),
+                stale_verify,
+            )
+            stale_cli = subprocess.run(
+                [sys.executable, str(tool), "verify",
+                 "--manifest", str(stale_manifest_path),
+                 "--root", str(stale_repo.root), "--check-git"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertEqual(stale_cli.returncode, 1)
+            self.assertIn("manifest commit", stale_cli.stderr)
+            self.assertIn("manifest tree", stale_cli.stderr)
+            # Add an untracked file absent from the manifest as an extra check.
+            stale_repo.write("docs/new-untracked.md", "not tracked\n")
+            extra_verify = rm.verify_manifest(stale_manifest, stale_repo.root)
+            self.assertTrue(
+                any(issue.startswith("unexpected file: docs/new-untracked.md")
+                    for issue in extra_verify),
+                extra_verify,
+            )
+
+        with self.subTest("symlink_escape"):
+            outside = self.tmp / "outside-release"
+            outside.mkdir()
+            secret = outside / "secret.txt"
+            secret.write_text("outside secret\n", encoding="utf-8")
+            bundle2 = self.tmp / "bundle-symlink"
+            manifest2_path = rm.stage_bundle(manifest, self.repo.root, bundle2)
+            self.assertEqual(
+                rm.verify_manifest(manifest, bundle2,
+                                   manifest_path=manifest2_path),
+                [],
+            )
+            link_dir = bundle2 / "escape"
+            os.symlink(outside, link_dir, target_is_directory=True)
+            link_issues = rm.verify_manifest(
+                manifest, bundle2, manifest_path=manifest2_path
+            )
+            self.assertIn("unexpected symlink: escape", link_issues)
+
+            # A manifest entry routed through a symlinked parent must never be
+            # read or blessed, even if its digest is otherwise correct.
+            tampered = json.loads(json.dumps(manifest))
+            data = secret.read_bytes()
+            tampered["files"].append({
+                "category": "config",
+                "executable": False,
+                "path": "escape/secret.txt",
+                "required": False,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data),
+            })
+            tampered["files"].sort(key=lambda entry: entry["path"])
+            _refreshed_summary(tampered)
+            trampoline_issues = rm.verify_manifest(
+                tampered, bundle2, manifest_path=manifest2_path
+            )
+            self.assertIn(
+                "unsafe symlink in release path: escape/secret.txt",
+                trampoline_issues,
+            )
+            self.assertFalse(
+                any("missing file: escape/secret.txt" in issue
+                    for issue in trampoline_issues),
+                trampoline_issues,
+            )
+            link_dir.unlink()
+
+            # The source root staging path must reject the same escape.
+            os.symlink(outside, self.repo.root / "escape",
+                       target_is_directory=True)
+            with self.assertRaises(rm.ManifestError) as caught:
+                rm.stage_bundle(tampered, self.repo.root,
+                                self.tmp / "bundle-escape-fail")
+            self.assertIn("unsafe symlink in release path", str(caught.exception))
+            (self.repo.root / "escape").unlink()
+
+            # An unknown untracked symlink in a git root is also rejected.
+            os.symlink(secret, self.repo.root / "docs/escape-link")
+            git_link_issues = rm.verify_manifest(manifest, self.repo.root)
+            self.assertIn(
+                "unexpected symlink: docs/escape-link", git_link_issues
+            )
+            (self.repo.root / "docs/escape-link").unlink()
+
     def test_cli_build_and_failure_exit_codes(self) -> None:
         tool = ROOT / "scripts" / "release_manifest.py"
         out = self.tmp / "manifest.json"
@@ -316,6 +656,7 @@ class ReleaseManifestTest(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, ok.stderr)
         data = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(data["schema"], rm.SCHEMA)
+        self.assertIn("manifest_sha256=", ok.stdout)
 
         self.repo.write("README.md", "# dirty\n")
         failed = subprocess.run(
