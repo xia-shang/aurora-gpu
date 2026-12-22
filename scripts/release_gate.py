@@ -309,6 +309,12 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
         'b="$(basename "$f" .py)"; '
         'case "$b" in test_mma_model) continue ;; esac; '
         'MODULES+=("tests.$b"); done; '
+        'for d in tests/*/; do [ -f "${d}__init__.py" ] || continue; '
+        'pkg="$(basename "$d")"; '
+        'for f in "${d}"test_*.py; do [ -f "$f" ] || continue; '
+        'b="$(basename "$f" .py)"; '
+        'case "$b" in test_mma_model) continue ;; esac; '
+        'MODULES+=("tests.$pkg.$b"); done; done; '
         '"$G0_PYTHON" -m unittest "${MODULES[@]}"'
     )
     specs.append(Spec(
@@ -322,7 +328,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("errors", r"errors=(\d+)", int),
             ("skipped", r"skipped=(\d+)", int),
         ),
-        expect={"tests": 912},
+        expect={"tests": 1018},
         expect_text=("OK",),
         allow_skips=0,
         sub_skips_note="the legacy MMA model suite (tests/test_mma_model.py) "
