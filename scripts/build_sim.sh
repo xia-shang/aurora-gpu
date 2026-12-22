@@ -69,6 +69,11 @@
 # invalidation and fence broadcast coordinator into build/rtl-cohio,
 # build/rtl-blocks-cohio and build/obj_dir_cohio/aurora_sim (default
 # unchanged; COH_IO_CTL still resets clear).
+# AURORA_WEAK_MEM=1 builds the opt-in G5.xd bounded scoped-memory ordering
+# slice (class-7 scoped LDG/STG/ATOM/RED/ATOMS, per-warp store buffer,
+# CTA-vs-GPU ordering points) into build/rtl-weakmem,
+# build/rtl-blocks-weakmem and build/obj_dir_weakmem/aurora_sim (separate
+# profile; default unchanged and still faults class-7 scoped memory).
 # AURORA_MCU_SHARED_MMU=1 builds the opt-in G4.4.4b MCU aperture/device-IOMMU
 # shared-MMU unification profile (implies the shared GPU MMU/TLB hierarchy) into
 # build/rtl-mcuio, build/rtl-blocks-mcuio and build/obj_dir_mcuio/aurora_sim
@@ -164,10 +169,15 @@ ROP_ATOM=0
 TLB_INV=0
 ATS_PRI=0
 COH_IO=0
+WEAK_MEM=0
 MCU_SHARED_MMU=0
 case "${AURORA_COH_IO:-0}" in
   1|true|TRUE|yes|YES) COH_IO=1; export AURORA_COH_IO=1 ;;
   *) COH_IO=0 ;;
+esac
+case "${AURORA_WEAK_MEM:-0}" in
+  1|true|TRUE|yes|YES) WEAK_MEM=1; export AURORA_WEAK_MEM=1 ;;
+  *) WEAK_MEM=0 ;;
 esac
 case "${AURORA_ROP_WIDE:-0}" in
   1|true|TRUE|yes|YES) ROP_WIDE=1; export AURORA_ROP_WIDE=1 ;;
@@ -411,6 +421,23 @@ if [[ "$TEX_MMU" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_L1T" 
   echo "build_sim.sh: AURORA_TEX_MMU is a separate opt-in build profile; combine it only with AURORA_SHARED_MMU" >&2
   exit 2
 fi
+if [[ "$WEAK_MEM" == 1 && ( "$ATS_PRI" == 1 || "$L1_X_PROFILE" == 1 || "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$TEX_MMU" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$MCU_SHARED_MMU" == 1 || "$SCALAR_EXPORT" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_SECTOR_FILL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_PIPE:-0}" == true || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == true || "${AURORA_L2_QOS:-0}" == 1 || "${AURORA_L2_QOS:-0}" == true || "${AURORA_L2_COMP_BACKING:-0}" == 1 || "${AURORA_L2_SIDEBAND:-0}" == 1 || "${AURORA_USE_MMU:-0}" == 1 || "${AURORA_USE_MMU:-0}" == true ) ]]; then
+  echo "build_sim.sh: AURORA_WEAK_MEM is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/TEX/ROP/TLB/COH/SCHED/MEMCTL/sectorFill/L2 pipe/L2X/MMU profiles" >&2
+  exit 2
+fi
+if [[ "$WEAK_MEM" == 1 ]]; then
+  if [[ -n "${AURORA_WARPS:-}" && "${AURORA_WARPS}" != "4" ]]; then
+    echo "build_sim.sh: AURORA_WEAK_MEM requires AURORA_WARPS=4 (four resident role warps)" >&2
+    exit 2
+  fi
+  if [[ -n "${AURORA_NUM_CU:-}" && "${AURORA_NUM_CU}" != "1" ]]; then
+    echo "build_sim.sh: AURORA_WEAK_MEM requires AURORA_NUM_CU=1 (bounded single-CU slice)" >&2
+    exit 2
+  fi
+  # G5.xd opt-in bounded scoped-memory ordering/visibility profile in its own
+  # RTL/block/object directories so the default build and every checked-in
+  # cycle/ABI contract are untouched.
+fi
 if [[ "$ATS_PRI" == 1 ]]; then
   # G4.4.4c opt-in bounded ATS/PRI page-request/invalidation service in its
   # own RTL/block/object directories so the default build and every checked-in
@@ -436,6 +463,14 @@ elif [[ "$L1_X_PROFILE" == 1 ]]; then
   OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_${L1X_TAG//-/_}}"
   BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks${L1X_SUFFIX}}"
   SIM_NAME="${AURORA_SIM_NAME:-aurora_sim_${L1X_TAG//-/_}}"
+  JOBS="${JOBS:-2}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+elif [[ "$WEAK_MEM" == 1 ]]; then
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-weakmem}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_weakmem}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-weakmem}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
   JOBS="${JOBS:-2}"
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
@@ -704,7 +739,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] wide=$WIDE_SIM sched=$SCHEDULERS(${SCHED_WARPS:-2}w) shared_mmu=$SHARED_MMU mcu_shared_mmu=$MCU_SHARED_MMU tex_mmu=$TEX_MMU shared_l1t=$SHARED_L1T shared_l0t=$SHARED_L0T shared_l0i=$SHARED_L0I shared_l0i_hier=$SHARED_L0I_HIER coh_io=$COH_IO ats_pri=$ATS_PRI l1x=$L1_X_PROFILE(line=$L1_LINE sf=$SF_ACTIVE) tmu_slices=$TMU_SLICES rop_wide=$ROP_WIDE rop_atom=$ROP_ATOM tlb_inv=$TLB_INV scalar=$SCALAR_EXPORT mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) l2x=$L2X_PROFILE(line=$L2_LINE comp=$L2_COMP side=$L2_SIDE) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM sched=$SCHEDULERS(${SCHED_WARPS:-2}w) shared_mmu=$SHARED_MMU mcu_shared_mmu=$MCU_SHARED_MMU tex_mmu=$TEX_MMU shared_l1t=$SHARED_L1T shared_l0t=$SHARED_L0T shared_l0i=$SHARED_L0I shared_l0i_hier=$SHARED_L0I_HIER weak_mem=$WEAK_MEM coh_io=$COH_IO ats_pri=$ATS_PRI l1x=$L1_X_PROFILE(line=$L1_LINE sf=$SF_ACTIVE) tmu_slices=$TMU_SLICES rop_wide=$ROP_WIDE rop_atom=$ROP_ATOM tlb_inv=$TLB_INV scalar=$SCALAR_EXPORT mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e) l2x=$L2X_PROFILE(line=$L2_LINE comp=$L2_COMP side=$L2_SIDE) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2

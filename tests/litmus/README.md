@@ -12,6 +12,8 @@ MP, SB, LB, IRIW, WRC and RWC, parameterised by ordering style
 | `corpus.py` | the six tests, their AISA templates, permitted/forbidden outcome sets and the 54-variant generator |
 | `run_litmus.py` | runs every variant under `sw/aurora_asm/emu.py`, checks outcomes, regenerates/verifies the checked-in programs, optionally runs the gem5 L0 gate |
 | `run_litmus.sh` | convenience wrapper |
+| `weak_model.py` | independent bounded store-buffer/visibility operational model (`sc` and `weak` outcome enumeration) for the G5.xd opt-in RTL slice |
+| `weak_cases.py` | canonical MP/SB/IRIW cases and seeded random cases + AISA emitter for the weak-model differential |
 | `programs/*.s` | checked-in representative programs executed by the gem5 arch gate (`sw/aurora_asm/golden.py`) |
 
 Each program runs one role per warp in a single 128-thread workgroup: the four
@@ -65,4 +67,9 @@ run `--emit-programs`, and add a matching `GoldenVector` in
 The model is sequentially consistent.  Observing only the SC outcome is
 expected and is **not** evidence that fences work in hardware.  Real weak
 visibility, TSO, scope-aware coherence and RTL fences are G4; this corpus is
-the reusable gate they will be run against.
+the reusable gate they will be run against.  The G5.xd opt-in bounded slice
+(`AURORA_WEAK_MEM=1`, docs/03 §3.4b) is checked separately by
+`tests/run_weakmem_sim.py` with `weak_model.py` as the independent
+permitted/forbidden oracle; it is a bounded single-CU store-buffer slice, not
+a full production weak/TSO model (IRIW disagreement remains forbidden and
+MP's relaxed weak outcome is not produced).

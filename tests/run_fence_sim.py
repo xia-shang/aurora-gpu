@@ -263,6 +263,27 @@ def main() -> int:
         check(f"{name} fault code", rcode == ref_raw.fault.code == 1,
               f"code={rcode}, reference={ref_raw.fault.code}")
 
+    # The default profile keeps class-7 scoped memory illegal (code 1); the
+    # opt-in AURORA_WEAK_MEM=1 profile is the only one that decodes it.
+    legal_scoped = isa.encode(isa.Instruction(
+        cls=isa.CLS_SYS, op=16, rd=5, ra=10, typ=isa.TYP_U32,
+        abs_a=True, neg_a=False, abs_b=False, neg_b=False))
+    src = os.path.join(build, "class7_scoped_default.s")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(f"    .text\n    .kernel class7_scoped_default\n"
+                 f"    .dword 0x{legal_scoped:016x}\n    EXIT\n")
+    img = os.path.join(build, "class7_scoped_default.img")
+    assemble(src, os.path.join(build, "class7_scoped_default.hex"), img)
+    ref_scoped = emu.run(assembler.assemble_file(src), grid=(1, 1, 1),
+                         block=(32, 1, 1), memory=bytearray(0x10000))
+    check("class7 scoped load reference legal", ref_scoped.ok,
+          ref_scoped.fault.name if ref_scoped.fault else "completed")
+    status, rcode, _ = run_sim_expect_fault(args.sim, img, 32,
+                                            int(args.max_cycles))
+    check("class7 scoped load rejected by default profile",
+          (status & 0x4) != 0 and rcode == 1,
+          f"status={status:#x}, fault code={rcode}")
+
     print(f"\nPASS G4.3 RTL fence slice: litmus_mp_fence "
           f"{litmus_cases['mp']['cycles']} cycles, litmus_sb_fence "
           f"{litmus_cases['sb']['cycles']} cycles, g43_fence_mp "

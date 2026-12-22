@@ -190,6 +190,14 @@ object ISA {
     */
   object Sys {
     val LEA64 = 4
+    // G5.xd opt-in scoped-memory reference encodings (docs/16-aisa-v2.md §7.3).
+    // The default RTL keeps these as illegal instructions; the weakMemory
+    // profile decodes them with scope/order in absA/negA/absB/negB.
+    val SCOPED_LDG = 16
+    val SCOPED_STG = 17
+    val SCOPED_ATOM = 18
+    val SCOPED_RED = 19
+    val SCOPED_ATOMS = 20
     val AND64 = 21
     val OR64 = 22
     val XOR64 = 23

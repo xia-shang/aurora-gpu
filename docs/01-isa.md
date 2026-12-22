@@ -22,7 +22,9 @@ ops, and `LEA.64`) and the class-3 divergence reference slice
 interpreter.  The bounded 64-bit integer ALU slice (the v1 class-0 64-bit
 words below plus class-7 `LEA.64`/`AND64..MOV64`) is implemented in the
 assembler, emulator, gem5 interpreter and RTL; the remaining class-7 numeric
-and scoped-memory forms are not implemented in RTL. The G1.1 v2-L 128-bit word layout is
+forms are not implemented in RTL, and the bounded opt-in `AURORA_WEAK_MEM=1`
+profile decodes the class-7 scoped load/store/atomic slice while the default
+RTL keeps those words illegal. The G1.1 v2-L 128-bit word layout is
 frozen and its reference slice (64 GPRs `R0..R63`, the `V0..V15` alias of
 `R4n..R4n+3`, `IADD/ISUB/IMUL/MOV.S32`, `VLD/VST.128` and the 128-bit
 vector ALU/bitwise ops) is implemented in the assembler, emulator and gem5
@@ -556,9 +558,12 @@ Scoped loads/stores (`LDG`/`STG` with `.ACQ`/`.REL`) and scoped atomics are
 class-7 v2 instructions in
 [`16-aisa-v2.md`](16-aisa-v2.md#5-addressing-and-memory-model) §5.3–5.4 and
 §9.6, not v1 opcodes.  The reference emulator and gem5 interpreter implement
-them in a sequentially consistent model; the v1 RTL still treats `MEMBAR` as
-a no-op and implements only 32-bit `ATOM`/`RED`/`ATOMS` at best-effort
-device scope.  Real weak-memory/scope semantics and RTL fences are G4.
+them in a sequentially consistent model.  The default RTL faults class-7
+scoped memory forms and implements its bounded v1 `MEMBAR`/`FENCE` path plus
+32/64-bit `ATOM`/`RED`/`ATOMS`; the opt-in `AURORA_WEAK_MEM=1` profile adds a
+bounded single-CU scoped decode/store-buffer/acquire-release visibility slice
+with local CTA vs top-level GPU/SYS fence points (docs/03 §3.4b).  Full
+production weak-memory semantics remain G4.
 
 ## 12. Kernel ABI
 

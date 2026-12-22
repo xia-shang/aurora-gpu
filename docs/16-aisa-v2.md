@@ -23,7 +23,7 @@ reserved in v1, is the escape for v2 instructions ([§7](#7-encoding)).
 | Warp ops | `VOTE`/`SHFL` kept; v2 `BALLOT.SYNC`, `MATCH.ANY`, `REDUX.*` over the active mask | verified reference slice; 32-lane only |
 | Capability | `S2R %isa_version`/`%isa_features`/`%warps_per_cta`, `e_flags`/`.note.aurora.isa` | verified in toolchain + models; no loader consumes it |
 | Addressing | 64-bit flat VA/PA, `LEA.64`, `LDG.64`/`STG.64` | verified slice |
-| Memory model | scoped acquire/release (`.cta`/`.gpu`/`.sys`), scoped atomics | reference slice verified in an SC model; weak model spec-only |
+| Memory model | scoped acquire/release (`.cta`/`.gpu`/`.sys`), scoped atomics | reference slice verified in an SC model; optional bounded RTL weak slice (`AURORA_WEAK_MEM=1`, docs/03 §3.4b) is single-CU/store-buffer only; full weak model spec-only |
 | Formats | FP16, BF16, FP8 E4M3/E5M2, TF32, INT8, INT4 (packed) | conversion/pack slice verified; MMA use spec-only |
 | Encoding | 64-bit v2-C extension + 128-bit v2-L | v2-C + v2-L verified |
 
@@ -1223,6 +1223,19 @@ a `MEMBAR` with a non-zero reserved `imm18[17:5]` or scope 3.  The assembler
 rejects every order/scope token combination not listed above, so those cases
 only reachable from a raw word are the runtime faults.
 
+**Opt-in RTL slice (G5.xd).** The default RTL keeps class-7 scoped forms
+illegal and implements its conservative `MEMBAR` path.  The separate
+`AURORA_WEAK_MEM=1` profile (single CU × four warps, physical global
+addresses, default serial 64 B L2, separate build directories) decodes these
+class-7 operations onto the existing LSU/L1/L2 path with a bounded two-entry
+per-warp FIFO store buffer/visibility window, release drain, acquire local
+L1D visibility invalidate and local CTA vs top-level GPU/SYS fence ordering
+points; atomics remain device-scope SC.  It accepts only 32-bit scoped
+`LDG`/`STG` and the existing 32/64-bit scoped atomics, and faults code 1 on
+other widths/scopes/orders/fields (see docs/03 §3.4b).  This is not a full
+production weak/TSO model; see docs/06 §9 for the independent store-buffer
+model, RTL MP/SB/IRIW differentials and honest gaps.
+
 #### Litmus corpus and runner
 
 `tests/litmus/corpus.py` holds MP, SB, LB, IRIW, WRC and RWC as small AISA
@@ -1540,15 +1553,19 @@ Implementation notes:
   (`abs`/`smin`/`smax`/`umin`/`umax`/`fshl`/`fshr`/`usub.sat`/`fabs`) are
   handled by the backend.  The Vulkan ICD therefore advertises
   `shaderInt64`; 64-bit graphics stage I/O, `Float64` conversions, 16-byte
-  atomics, saturating/128-bit results, class-7 scoped RTL forms, vector
-  `OpPhi`, `OpSwitch` and the v2-L 64-bit classes remain loud rejections
+  atomics, saturating/128-bit results, default-profile class-7 scoped RTL
+  forms (the separate opt-in `AURORA_WEAK_MEM=1` profile decodes a bounded
+  scoped slice; docs/03 §3.4b), vector `OpPhi`, `OpSwitch` and the v2-L
+  64-bit classes remain loud rejections
   (128-bit vector global memory landed separately in G2.10).
 
 **Deferred (not part of this slice):** 128-bit multiply/divide results and
 saturating min/max/abs forms, class-7 compare/select immediate forms,
 v1/v2-C access to `R32..R63` (v2-L only), 16-byte atomics, shared/constant
-128-bit memory, scoped class-7 64-bit atomic RTL decode, other 64-bit vector
-memory in the RTL narrow-address path, 64-bit vector/type conversions beyond
+128-bit memory, sub-word/128-bit scoped atomics and scoped 64-bit load/store
+in the opt-in weak slice (32/64-bit scoped atomics map to the existing
+atomic path there), other 64-bit vector memory in the RTL narrow-address
+path, 64-bit vector/type conversions beyond
 the bounded scalar set, v2-L 64-bit classes and `FP64` (spec-only), and gem5
 interpreter coverage for the new class-7 64-bit ALU/memory ops (the gem5
 interpreter is not updated in this slice).  Verification evidence for the RTL differential and the

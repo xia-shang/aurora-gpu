@@ -27,7 +27,9 @@ sys.path.insert(0, str(ROOT / "tests/litmus"))
 
 import corpus  # noqa: E402
 import run_litmus  # noqa: E402
-from aurora_asm import golden  # noqa: E402
+import weak_cases  # noqa: E402
+import weak_model  # noqa: E402
+from aurora_asm import assembler, golden  # noqa: E402
 
 
 class LitmusCorpusTest(unittest.TestCase):
@@ -93,6 +95,97 @@ class LitmusCorpusTest(unittest.TestCase):
             self.assertIsNone(
                 corpus.check_outcome(variant, outcome, model="sc"),
                 f"{name}: {outcome}")
+
+
+class WeakModelTest(unittest.TestCase):
+    """Independent bounded store-buffer model for the G5.xd RTL slice."""
+
+    def test_sc_model_matches_corpus_sc_sets(self) -> None:
+        for test in corpus.TESTS:
+            if test.name not in weak_model.CANONICAL_MAKERS:
+                continue
+            case = weak_model.canonical_case(test.name, "relaxed", "GPU")
+            self.assertEqual(weak_model.permitted_outcomes(case, "sc"),
+                             test.sc_outcomes, test.name)
+
+    def test_weak_model_subset_of_spec_permitted(self) -> None:
+        for test_name in weak_model.CANONICAL_MAKERS:
+            test = corpus.TESTS_BY_NAME[test_name]
+            for style in corpus.STYLES:
+                for scope in corpus.SCOPES:
+                    case = weak_model.canonical_case(test_name, style, scope)
+                    weak = weak_model.permitted_outcomes(case, "weak")
+                    sc = weak_model.permitted_outcomes(case, "sc")
+                    spec = corpus.Variant(test, scope, style)
+                    self.assertTrue(sc <= weak, (test_name, style, scope))
+                    self.assertTrue(weak <= spec.allowed,
+                                    (test_name, style, scope, weak - spec.allowed))
+                    if style != "relaxed":
+                        self.assertEqual(weak, sc, (test_name, style, scope))
+                    self.assertTrue(weak, (test_name, style, scope))
+
+    def test_store_buffering_weak_witness(self) -> None:
+        for scope in weak_model.SCOPES:
+            relaxed = weak_model.canonical_case("sb", "relaxed", scope)
+            self.assertIn((0, 0), weak_model.permitted_outcomes(relaxed, "weak"))
+            self.assertNotIn((0, 0), weak_model.permitted_outcomes(relaxed, "sc"))
+            for style in ("acqrel", "fence"):
+                ordered = weak_model.canonical_case("sb", style, scope)
+                self.assertNotIn(
+                    (0, 0), weak_model.permitted_outcomes(ordered, "weak"),
+                    (style, scope))
+
+    def test_message_passing_forbids_flag_before_data(self) -> None:
+        for style in ("acqrel", "fence"):
+            for scope in weak_model.SCOPES:
+                case = weak_model.canonical_case("mp", style, scope)
+                self.assertNotIn(
+                    (1, 0), weak_model.permitted_outcomes(case, "weak"),
+                    (style, scope))
+
+    def test_iriw_single_coherence_forbids_disagreement(self) -> None:
+        # This bounded single-L1/L2 slice is multi-copy atomic: the classical
+        # IRIW disagreement is forbidden even in relaxed mode (honest gap).
+        self.assertNotIn(
+            (1, 0, 1, 0),
+            weak_model.permitted_outcomes(
+                weak_model.canonical_case("iriw", "relaxed", "GPU"), "weak"))
+
+    def test_illegal_model_inputs_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            weak_model.canonical_case("mp", "bogus", "GPU")
+        with self.assertRaises(ValueError):
+            weak_model.canonical_case("mp", "relaxed", "BOGUS")
+        with self.assertRaises(ValueError):
+            weak_model.Op("load", addr="x", dest=0, order="rel").validated()
+        with self.assertRaises(ValueError):
+            weak_model.LitmusCase(
+                "bad",
+                ((weak_model.Op("load", addr="x", dest=0),),),
+                2,
+            ).validated()
+
+    def test_canonical_assembly_emits_and_assembles(self) -> None:
+        for test_name in weak_model.CANONICAL_MAKERS:
+            for style in corpus.STYLES:
+                for scope in corpus.SCOPES:
+                    case = weak_model.canonical_case(test_name, style, scope)
+                    text = weak_cases.emit_source(case)
+                    program = assembler.assemble(
+                        text, filename=f"<weak:{test_name}:{style}:{scope}>")
+                    self.assertTrue(program.words)
+
+    def test_seeded_random_model_has_permitted_and_forbidden_sets(self) -> None:
+        for seed in range(8):
+            case = weak_cases.random_case(seed)
+            weak = weak_model.permitted_outcomes(case, "weak")
+            sc = weak_model.permitted_outcomes(case, "sc")
+            forbidden = weak_model.forbidden_outcomes(case, "weak")
+            self.assertTrue(weak, seed)
+            self.assertTrue(sc <= weak, seed)
+            self.assertTrue(weak & forbidden == frozenset(), seed)
+            emits = weak_cases.emit_source(case)
+            self.assertIn(".kernel", emits)
 
 
 if __name__ == "__main__":
