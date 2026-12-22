@@ -2599,6 +2599,26 @@ class TestHostMmioWindows(unittest.TestCase):
                 continue
             self.assertNotIn(addr, win, f"{name} overlaps the L0I window")
 
+    def test_l0i_shared_hierarchy_uses_existing_control_bits(self):
+        # G6.6q.4c reuses the existing L0I_SHARED_CTL word (no new MMIO
+        # window): bit2 adds private-L1I-only invalidation and CTL read bit8
+        # reports the hierarchy profile, while default/flat behavior stays.
+        host = read(HOST_SCALA)
+        top = read(ROOT / "hw/src/main/scala/aurora/AuroraTop.scala")
+        cu = read(ROOT / "hw/src/main/scala/aurora/ComputeUnit.scala")
+        cfg = read(ROOT / "hw/src/main/scala/aurora/Config.scala")
+        self.assertIn("private-L1I hierarchy profile, bit2", host)
+        self.assertIn("sharedL0iCtlL1", top)
+        self.assertIn("c.sharedL0iHier.B && io.host.wdata(2)", top)
+        self.assertIn("c.sharedL0iHier.B, c.numCU.U(4.W)", top)
+        self.assertIn("sharedL0iL1InvalidateGlobal", cu)
+        self.assertIn("L1ISharedL0IAdapter", cu)
+        self.assertIn("sharedL0iHier: Boolean = false", cfg)
+        self.assertIn("sharedL0iHier requires sharedL0i=true", cfg)
+        # No extra register was added to the L0I window.
+        l0i_names = [n for n in self.regs if n.startswith("L0I_SHARED")]
+        self.assertEqual(len(l0i_names), 26)
+
 
     def test_tex_mmu_window_disjoint(self):
         # G6.6q.4b opt-in MMU-translated texture-address window occupies the

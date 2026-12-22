@@ -343,6 +343,28 @@ zero when the profile is off. `L0IGen` emits `SharedL0InstructionCache.sv`
 for the standalone four-port bench. Unsupported combinations are rejected
 loudly by `AuroraConfig` and `scripts/build_sim.sh`.
 
+**G6.6q.4c private-L1I-plus-shared-L0I hierarchy ABI note.**
+`AuroraConfig.sharedL0iHier` (default `false`; `AURORA_SHARED_L0I_HIER=1`
+implies `AURORA_SHARED_L0I=1` in the environment/build profile) is a separate
+opt-in profile built into `build/rtl-shared-l0i-hier`,
+`build/rtl-blocks-shared-l0i-hier` and
+`build/obj_dir_shared_l0i_hier/aurora_sim`; the flat G6.6q.4a directories and
+ABI are unchanged. The top still instantiates the same top-only
+`SharedL0InstructionCache` and `SharedL0ILineBridge` modules, but each CU
+retains its private `L1I` and adds `L1ISharedL0IAdapter` internally (not a new
+top or block module). The opt-in hierarchy `CU.sv` keeps the existing
+`sharedL0iReq`/`sharedL0iResp`/`sharedL0iStats` client ports (now driven by the
+private L1I adapter) and adds four hierarchy-only inputs
+(`sharedL0iL1InvalidateGlobal`, `sharedL0iL1InvalidateAddr`,
+`sharedL0iL1InvalidateAddrValid`, `sharedL0iInvalidateDrop`); the private L1I
+module gains an optional `lineInvalidate` port only in this profile. Default
+and flat shared-L0I `CU.sv` port surfaces are unchanged, and no new
+`L0I_SHARED_*` word or other MMIO window is added (`L0I_SHARED_CTL` bit2 and
+read bit8 reuse the existing 24-word window). `AuroraConfig` and
+`scripts/build_sim.sh` reject hierarchy combinations loudly (hierarchy
+requires `sharedL0i`, 2-way private L1I, power-of-two private sets >= 2 and
+2..8 private MSHRs, plus all flat shared-L0I profile exclusions).
+
 **G6.6q.3 shared-L0 texture-cache ABI note.** `AuroraConfig.sharedL0t`
 (default `false`; `AURORA_SHARED_L0T=1`, which implies `AURORA_SHARED_L1T=1`)
 instantiates `SharedL0TextureCache` only inside `AuroraTop.sv` (a top-only
@@ -461,6 +483,7 @@ Files:
 | `hw/build/rtl-tmu<S>`, `hw/build/rtl-blocks-tmu<S>`, `build/obj_dir_tmu<S>/aurora_sim` | `AURORA_TMU_SLICES=2|4` / `AURORA_TMU4=1 scripts/build_sim.sh` (G6.6s opt-in requester slices) |
 | `hw/build/rtl-shared-l1t-l0t[-tmu<S>]`, `hw/build/rtl-blocks-shared-l1t-l0t[-tmu<S>]`, `build/obj_dir_shared_l1t_l0t[_tmu<S>]/aurora_sim` | `AURORA_SHARED_L0T=1 [AURORA_TMU_SLICES=4] scripts/build_sim.sh` (G6.6q.3 opt-in shared L0 over shared L1T) |
 | `hw/build/rtl-shared-l0i`, `hw/build/rtl-blocks-shared-l0i`, `build/obj_dir_shared_l0i/aurora_sim` | `AURORA_SHARED_L0I=1 scripts/build_sim.sh` (G6.6q.4a opt-in shared L0 instruction-line cache) |
+| `hw/build/rtl-shared-l0i-hier`, `hw/build/rtl-blocks-shared-l0i-hier`, `build/obj_dir_shared_l0i_hier/aurora_sim` | `AURORA_SHARED_L0I_HIER=1 scripts/build_sim.sh` (G6.6q.4c opt-in private-L1I plus shared-L0I hierarchy; implies `AURORA_SHARED_L0I=1`) |
 
 `build_sim.sh` adds all five block files and the top to Verilator's file list,
 plus `sim/main.cpp` and `thirdparty/picorv32/picorv32.v` (the PicoRV32 submodule

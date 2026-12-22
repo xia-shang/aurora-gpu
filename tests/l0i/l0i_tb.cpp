@@ -660,6 +660,37 @@ int main(int argc, char **argv) {
         "global invalidation drops resident L0I line");
   checkResp("global invalidation refill data", 2, 0x9B, G);
 
+  // Global invalidate with a downstream fill in flight must drain/discard the
+  // accepted downstream response without leak, install or bridge stall.
+  const uint64_t GI = lineAddr(5, 6);
+  resetPhase();
+  downLatency = 14;
+  enqueue(0, GI, 0x97);
+  check(waitUntil([&] { return !downQ.empty(); }, 200),
+        "global-invalidate target miss issued downstream");
+  const uint32_t gInvBefore = dut->io_stats_invalidations;
+  const uint32_t gPoisonBefore = dut->io_stats_fillPoisoned;
+  dut->io_invalidate = 1;
+  step();
+  dut->io_invalidate = 0;
+  check(dut->io_stats_invalidations == gInvBefore + 1,
+        "global invalidate with in-flight fill counted");
+  for (int p = 0; p < PORTS; p++) {
+    outstanding[p].clear();
+    acceptedCount[p] = consumedCount[p];
+  }
+  check(stepUntilIdle(), "global-invalidate in-flight fill drains");
+  check(dut->io_stats_fillPoisoned == gPoisonBefore + 1,
+        "global-invalidate discarded in-flight fill counted poisoned");
+  check(respLog[0].empty(),
+        "global-invalidate dropped the accepted L0I response");
+  downLatency = 4;
+  baseL1 = downReqsObserved;
+  lookupSync(0, GI, 0x98, "post-global-invalidate lookup");
+  check(downReqsObserved == baseL1 + 1,
+        "global-invalidate discarded fill was not installed");
+  checkResp("post-global-invalidate new data", 0, 0x98, GI);
+
   // Local invalidate (L0I_SHARED_CTL) with a downstream fill in flight: L0
   // resident state drops, the accepted downstream response is still
   // consumed/discarded (no leak, no install) and counted as poisoned.
@@ -710,6 +741,34 @@ int main(int argc, char **argv) {
   check(downReqsObserved == baseL1,
         "perfClear leaves resident L0I lines intact");
   checkResp("post-perfClear hit data", 0, 0x9D, G);
+
+  // ----------------------------- 10b. cross-port round-robin fairness/tags
+  resetPhase();
+  const uint64_t F = lineAddr(9, 2);
+  lookupSync(0, F, 0xA0, "fairness warm line");
+  checkResp("fairness warm response", 0, 0xA0, F);
+  const uint64_t fBefore = downReqsObserved;
+  const uint8_t fairTags[PORTS] = {0xB1, 0xB2, 0xB3, 0xB4};
+  for (int p = 0; p < PORTS; p++) enqueue(p, F, fairTags[p]);
+  std::vector<int> fairOrder;
+  for (int cyc = 0; cyc < 8 && (int)fairOrder.size() < PORTS; cyc++) {
+    StepResult h = step();
+    for (int p = 0; p < PORTS; p++)
+      if (h.reqFire[p]) fairOrder.push_back(p);
+  }
+  check((int)fairOrder.size() == PORTS,
+        "fairness phase granted all four requester ports");
+  bool fairOk = (int)fairOrder.size() == PORTS;
+  for (int i = 0; i < (int)fairOrder.size() && fairOk; i++) {
+    if (fairOrder[i] != ((fairOrder[0] + i) % PORTS)) fairOk = false;
+  }
+  check(fairOk, "eligible requester ports are served in round-robin order");
+  check(stepUntilIdle(), "fairness responses drain");
+  check(downReqsObserved == fBefore,
+        "fairness phase served shared hits without downstream reads");
+  for (int p = 0; p < PORTS; p++) {
+    checkRespTag("fairness echoed tag/source per port", p, fairTags[p], F);
+  }
 
   // ------------------------------------------ 11. seeded random multi-port
   resetPhase();

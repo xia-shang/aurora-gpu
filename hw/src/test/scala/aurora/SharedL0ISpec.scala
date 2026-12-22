@@ -8,11 +8,47 @@ class SharedL0ISpec extends FunSuite {
   test("default configuration keeps the shared L0I cache out of the hierarchy") {
     val c = AuroraConfig.default
     assertEquals(c.sharedL0i, false)
+    assertEquals(c.sharedL0iHier, false)
     assertEquals(c.sharedL0iBytes, 2 * 1024)
     assertEquals(c.sharedL0iWays, 2)
     assertEquals(c.sharedL0iMshrEntries, 2)
     assertEquals(c.sharedL0t, false)
     assertEquals(c.sharedL1t, false)
+  }
+
+  test("shared L0I hierarchy is opt-in, requires sharedL0i and valid private L1I") {
+    val c = AuroraConfig(sharedL0i = true, sharedL0iHier = true)
+    assertEquals(c.sharedL0i, true)
+    assertEquals(c.sharedL0iHier, true)
+    val twoCu = AuroraConfig(numCU = 2, clusterCUs = 2,
+      sharedL0i = true, sharedL0iHier = true,
+      sharedL0iBytes = 4096, sharedL0iWays = 4,
+      sharedL0iMshrEntries = 4, l1iBytes = 64 * 2 * 8,
+      l1iMshrEntries = 2)
+    assertEquals(twoCu.sharedL0iHier, true)
+    assertEquals(twoCu.l1iBytes, 64 * 2 * 8)
+    intercept[IllegalArgumentException] {
+      AuroraConfig(sharedL0i = false, sharedL0iHier = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(sharedL0i = true, sharedL0iHier = true, l1iWays = 1)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(sharedL0i = true, sharedL0iHier = true, l1iWays = 4)
+    }
+    intercept[IllegalArgumentException] {
+      // 64 B x 2 ways x 1 set: private L1I set count must be >= 2.
+      AuroraConfig(sharedL0i = true, sharedL0iHier = true, l1iBytes = 128)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(sharedL0i = true, sharedL0iHier = true, useMmu = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(sharedL0i = true, sharedL0iHier = true, sharedL1t = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(sharedL0i = true, sharedL0iHier = true, l2Pipe = true)
+    }
   }
 
   test("bounded L0I geometry accepts 1/2/4 ways, 2..8 MSHRs and valid byte counts") {

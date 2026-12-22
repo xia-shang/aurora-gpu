@@ -387,7 +387,8 @@ added.  G6.6s adds the separate `TMU_SLICE_*`
 requester-context window (§3.18a) and keeps the shared sampler/cache totals in
 these per-CU rows; G6.6q.3 adds the opt-in `L0T_SHARED_*` shared-L0 window
 (§3.18b) above shared L1T; G6.6q.4a adds the opt-in `L0I_SHARED_*` shared L0
-instruction-line cache window (§3.18c).  The raw `texture_volsurf_diff_sim` row records its cycles
+instruction-line cache window (§3.18c), reused unchanged by the G6.6q.4c
+private-L1I-plus-shared-L0I hierarchy profile (no new window).  The raw `texture_volsurf_diff_sim` row records its cycles
 in the G6.6r/G6.6r.2/G6.6r.3 evidence tables in `docs/06-verification.md`.
 Reading a trace entry: write the entry index to `0x074`, then read
 `0x078..0x08c`. Reading a PC entry: write `0x090`, read `0x094/0x098`.
@@ -1462,11 +1463,14 @@ and is disjoint from every other host aperture (checked by
 `AuroraConfig.sharedL0i` (`AURORA_SHARED_L0I=1`). `L0I_SHARED_CTL` (`0x2840`)
 is W1P bit0: L0-only invalidate (drops resident lines and drains/discards any
 in-flight downstream lookup without install); bit1: global invalidate (drops
-all resident lines/MSHRs/queues and abandons the downstream in-flight marker).
-It reads back RO bit0 enabled and bits `[7:4]` the number of CU requester
-ports. `L0I_SHARED_CAPACITY` (`0x2844`, bytes), `L0I_SHARED_SETS` (`0x2848`),
-`L0I_SHARED_WAYS` (`0x284c`) and `L0I_SHARED_MSHRS` (`0x2850`) are geometry
-constants.
+all resident lines/MSHRs/queues and drains/discards any in-flight downstream
+lookup without install or leak); and in the G6.6q.4c hierarchy profile
+(`sharedL0iHier`/`AURORA_SHARED_L0I_HIER=1`) bit2: L1I-only invalidate (flushes
+every private L1I while preserving shared L0I lines; ignored in the flat
+profile). It reads back RO bit0 enabled, bits `[7:4]` the number of CU
+requester ports, and bit8 hierarchy-enabled. `L0I_SHARED_CAPACITY` (`0x2844`,
+bytes), `L0I_SHARED_SETS` (`0x2848`), `L0I_SHARED_WAYS` (`0x284c`) and
+`L0I_SHARED_MSHRS` (`0x2850`) are geometry constants.
 
 The remaining words expose aggregate evidence: `L0I_SHARED_REQS` (`0x2854`),
 `L0I_SHARED_HITS` (`0x2858`), `L0I_SHARED_MISSES` (`0x285c`),
@@ -1480,7 +1484,7 @@ cycles), `L0I_SHARED_FILLS` (`0x2868`), `L0I_SHARED_EVICTIONS` (`0x286c`),
 `L0I_SHARED_WRITE_INVALIDATIONS` (`0x2884`),
 `L0I_SHARED_INVALIDATED_LINES` (`0x2888`, resident lines and MSHRs dropped),
 `L0I_SHARED_FILL_POISONED` (`0x288c`, in-flight fills not installed after a
-line or local invalidate), `L0I_SHARED_HIT_UNDER_MISS` (`0x2890`),
+line/local/global invalidate), `L0I_SHARED_HIT_UNDER_MISS` (`0x2890`),
 `L0I_SHARED_RESP_STALL_CYCLES` (`0x2894`, upstream request blocked by the
 per-port 8-entry response FIFO/outstanding cap),
 `L0I_SHARED_DOWN_STALL_CYCLES` (`0x2898`, pending miss queued behind the
@@ -1489,8 +1493,10 @@ in-flight/fill-delivery slot or downstream request backpressure) and
 return/delivery or invalidation). `PERF_CTL.clear` clears the counters
 (geometry/CTL fields remain). In the opt-in profile `L2_CTL` invalidate and
 host coherent writes / snooped device writes also invalidate the L0I service;
-the per-CU `L1I_V2_*` window reports the CU's L0I requester-port counters and
-geometry.
+in the flat profile the per-CU `L1I_V2_*` window reports the CU's L0I
+requester-port counters and geometry, while in the G6.6q.4c hierarchy profile
+it reports that CU's private coherent L1I counters/geometry and
+`L0I_SHARED_*` reports the shared L0I fill level.
 
 ### 3.19 G6.5j opt-in wide ROP profile window (`0x1ed8..0x1efc`, `0x20e0..0x20fc`)
 

@@ -1585,6 +1585,16 @@ if(AURORA_L0I_SIM)
 else()
   set(AURORA_L0I_SIM_BIN "${AURORA_ROOT}/build/obj_dir_shared_l0i/aurora_sim")
 endif()
+# G6.6q.4c opt-in private-L1I plus shared-L0I hierarchy simulator (separate
+# profile build/obj_dir_shared_l0i_hier/aurora_sim; skip 77 when absent).
+set(AURORA_L0I_HIER_SIM "" CACHE FILEPATH
+    "Path to the opt-in shared-L0I hierarchy aurora_sim (optional)")
+if(AURORA_L0I_HIER_SIM)
+  set(AURORA_L0I_HIER_SIM_BIN "${AURORA_L0I_HIER_SIM}")
+else()
+  set(AURORA_L0I_HIER_SIM_BIN
+      "${AURORA_ROOT}/build/obj_dir_shared_l0i_hier/aurora_sim")
+endif()
 add_test(NAME demo_vecadd_sim
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim.sh"
           "$<TARGET_FILE:aurora_vk_demo>"
@@ -3046,6 +3056,14 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(texture_l0i_window_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 600)
+  add_test(NAME texture_l0i_hier_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_l0i_sim.py"
+            --sim "${AURORA_L0I_HIER_SIM_BIN}" --mode hier
+            --skip-if-missing)
+  set_tests_properties(texture_l0i_hier_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
 
   # G6.6f: implicit texture LOD pixel test.  The direct RefBackend and RTL
   # images must be byte-identical across nearest/trilinear, both bias signs and

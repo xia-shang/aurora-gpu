@@ -267,6 +267,16 @@ case class AuroraConfig(
     sharedL0iWays: Int = 2,
     /** Shared L0I MSHR fill entries (2..8). */
     sharedL0iMshrEntries: Int = 2,
+    /** G6.6q.4c: opt-in bounded private-L1I-plus-shared-L0I hierarchy
+      * (`AURORA_SHARED_L0I_HIER=1`, requires `sharedL0i = true`).  Each CU
+      * keeps its coherent private L1I (32 KiB, 2-way, 64 B lines, exact LRU,
+      * 4 MSHRs, same fetch contract as the default path) and routes L1I line
+      * fills through a tagged per-CU port into the shared read-only L0I
+      * service.  Host/device line snoops and global/L1I-only invalidations
+      * reach both levels; L0-only invalidation preserves private L1I lines.
+      * Default false keeps the flat shared-L0I profile and the default
+      * per-CU L1I path unchanged. */
+    sharedL0iHier: Boolean = false,
     /** G6.6s: opt-in bounded four-slice texture requester context pool per CU
       * (`AURORA_TMU_SLICES=2|4` / `AURORA_TMU4=1`).  The default 1 keeps the
       * checked-in single-TMU-per-CU path and every cycle contract unchanged.
@@ -455,6 +465,16 @@ case class AuroraConfig(
     (l2LineBytes == 64 && !l2CompBacking && !l2PolicySideband &&
       l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !sectorFill && !memCtl),
     "sharedL0i requires the default 64 B serial L2 path (unsupported with L2 extension, pipe, slice, sectorFill or memCtl)")
+  require(!sharedL0iHier || sharedL0i,
+    "sharedL0iHier requires sharedL0i=true (private L1I over shared L0I hierarchy)")
+  require(!sharedL0iHier || l1iWays == 2,
+    "sharedL0iHier requires the 2-way private L1I implementation (l1iWays=2)")
+  require(!sharedL0iHier || {
+    val l1iSets = l1iBytes / (64 * l1iWays)
+    l1iSets >= 2 && (l1iSets & (l1iSets - 1)) == 0
+  }, "sharedL0iHier requires a power-of-two private L1I set count >= 2")
+  require(!sharedL0iHier || (l1iMshrEntries >= 2 && l1iMshrEntries <= 8),
+    "sharedL0iHier requires private L1I MSHR entries between 2 and 8")
   require(tmuSlices == 1 || tmuSlices == 2 || tmuSlices == 4,
     "tmuSlices must be 1, 2 or 4 (bounded four texture request contexts per CU)")
   require(l2Slices >= 1 && l2Slices <= 16 &&

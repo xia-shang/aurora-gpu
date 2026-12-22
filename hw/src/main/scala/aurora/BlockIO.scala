@@ -654,6 +654,17 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
     if (c.sharedL0i) Some(Flipped(Decoupled(new SharedL0IResp(c)))) else None
   val sharedL0iStats =
     if (c.sharedL0i) Some(Input(new SharedL0IPortStats)) else None
+  /** G6.6q.4c private-L1I-over-shared-L0I hierarchy invalidation control
+    * (only with `c.sharedL0iHier`; default and flat shared-L0I CU ABIs stay
+    * unchanged). */
+  val sharedL0iL1InvalidateGlobal =
+    if (c.sharedL0iHier) Some(Input(Bool())) else None
+  val sharedL0iL1InvalidateAddr =
+    if (c.sharedL0iHier) Some(Input(UInt(c.addrBits.W))) else None
+  val sharedL0iL1InvalidateAddrValid =
+    if (c.sharedL0iHier) Some(Input(Bool())) else None
+  val sharedL0iInvalidateDrop =
+    if (c.sharedL0iHier) Some(Input(Bool())) else None
   /** G6.6q.4b opt-in texture-address MMU control/evidence (only with
     * `textureMmu`). */
   val texMmuCtl = if (c.textureMmu) Some(Input(new TexMmuCtl)) else None

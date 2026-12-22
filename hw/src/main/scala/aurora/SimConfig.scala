@@ -171,7 +171,11 @@ object SimConfig {
       .map(_.toInt).getOrElse(2)
     // G6.6q.4a opt-in shared read-only L0 instruction-line cache over CU
     // instruction fetch.  Separate profile and bounded geometry overrides.
-    val simSharedL0i = sys.env.get("AURORA_SHARED_L0I")
+    // G6.6q.4c adds an opt-in private-L1I-over-shared-L0I hierarchy profile
+    // (`AURORA_SHARED_L0I_HIER=1`, which implies sharedL0i=true).
+    val simSharedL0iHier = sys.env.get("AURORA_SHARED_L0I_HIER")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simSharedL0i = simSharedL0iHier || sys.env.get("AURORA_SHARED_L0I")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simSharedL0iBytes = sys.env.get("AURORA_SHARED_L0I_BYTES")
       .map(_.toInt).getOrElse(2 * 1024)
@@ -216,6 +220,7 @@ object SimConfig {
       sharedL0i = simSharedL0i, sharedL0iBytes = simSharedL0iBytes,
       sharedL0iWays = simSharedL0iWays,
       sharedL0iMshrEntries = simSharedL0iMshrs,
+      sharedL0iHier = simSharedL0iHier,
       tmuSlices = simTmuSlices)
   }
 }

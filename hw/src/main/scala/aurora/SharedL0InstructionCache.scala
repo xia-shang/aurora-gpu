@@ -56,12 +56,16 @@ class SharedL0IStats extends Bundle {
   val downStallCycles = UInt(32.W)
 }
 
-/** G6.6q.4a bounded shared read-only L0 instruction-line cache (opt-in).
+/** G6.6q.4a/q.4c bounded shared read-only L0 instruction-line cache (opt-in).
   *
-  * This service sits on the CU instruction-fetch path: the opt-in profile
-  * routes each CU's instruction fetch through this one shared service instead
-  * of its private L1I.  Each CU sends tagged 64-byte instruction-line lookups
-  * to L0I, and misses issue a single tagged line lookup on the downstream
+  * This service sits behind the CU instruction-fetch hierarchy.  In the flat
+  * G6.6q.4a profile each CU routes instruction fetch directly through this one
+  * shared service instead of its private L1I.  In the G6.6q.4c hierarchy
+  * profile (`sharedL0iHier`) each CU keeps its coherent private L1I and only
+  * L1I line misses issue tagged lookups here, so the service is the shared
+  * read-only L0 fill level behind the private per-CU instruction caches.
+  * Each requester sends tagged 64-byte instruction-line lookups to L0I, and
+  * misses issue a single tagged line lookup on the downstream
   * L1I-style requester port.  It is a bounded
   * set-associative cache (default 2 KiB, 2-way, 16 sets, 2 MSHRs) with exact
   * per-set LRU, cross-port hits, same-line MSHR merges, hit-under-miss,
@@ -78,9 +82,12 @@ class SharedL0IStats extends Bundle {
   * line and poisons a matching in-flight fill so stale code is never installed
   * (already-accepted pre-invalidate responses complete with their original
   * line, matching the existing downstream line-service contract, while
-  * poisoned fills are counted).  Downstream lookups are single-outstanding
-  * with tag echo; `downStallCycles` counts pending misses waiting behind the
-  * in-flight downstream fill/delivery or downstream request backpressure.
+  * poisoned fills are counted).  Both global and L0-only invalidates drain
+  * an in-flight downstream lookup and discard its response without install or
+  * leak, so the single-outstanding downstream bridge never strands.
+  * Downstream lookups are single-outstanding with tag echo;
+  * `downStallCycles` counts pending misses waiting behind the in-flight
+  * downstream fill/delivery or downstream request backpressure.
   */
 class SharedL0InstructionCache(c: AuroraConfig, ports: Int) extends Module {
   require(ports >= 1 && ports <= 16, "SharedL0InstructionCache supports 1..16 requesters")
@@ -283,9 +290,10 @@ class SharedL0InstructionCache(c: AuroraConfig, ports: Int) extends Module {
     Mux(issueValid, mshrAddr(issueIdx), 0.U(c.addrBits.W))(
       c.addrBits - 1, offBits), 0.U(offBits.W))
   io.downReq.bits.tag := downTagNext
-  // Consume the matching downstream response; gate off during a global
-  // invalidate because the requested flush invalidates the whole service.
-  io.downResp.ready := downOutstanding && !io.invalidate
+  // Consume the matching downstream response; keep the bridge draining even
+  // during a global invalidate so its single outstanding transaction is
+  // discarded rather than abandoned.
+  io.downResp.ready := downOutstanding
   val downReqFire = io.downReq.valid && io.downReq.ready
 
   // Fill install target (chosen from current invalid way / LRU rank).
@@ -312,8 +320,8 @@ class SharedL0InstructionCache(c: AuroraConfig, ports: Int) extends Module {
   }.reduce(_ || _)
   val fillLineInvalidated = io.invalidateAddrValid && !anyInv &&
     invLine === fillAddr
-  val fillPoisonNow = fillReturnNow && !io.invalidate &&
-    (downDiscard || io.invalidateLocal ||
+  val fillPoisonNow = fillReturnNow &&
+    (io.invalidate || downDiscard || io.invalidateLocal ||
       (mshrValid(outIdx) &&
         (mshrPoison(outIdx) || fillLineInvalidated)))
   val fillInstall = fillReturnNow && mshrValid(outIdx) &&
@@ -501,9 +509,10 @@ class SharedL0InstructionCache(c: AuroraConfig, ports: Int) extends Module {
     when(downOutstanding && !fillReturnNow) { downDiscard := true.B }
   }
 
-  // Global invalidate: drop all resident/MSHR/pending/fill state and clear
-  // the downstream in-flight marker (the global invalidate edge abandons any
-  // in-flight downstream fill).
+  // Global invalidate: drop all resident/MSHR/pending/fill state and per-port
+  // response queues.  Any in-flight downstream lookup is still drained and
+  // discarded (like the local invalidate) so the downstream bridge never
+  // leaks or strands an unconsumed response.
   when(io.invalidate) {
     for (i <- 0 until lines) { vbits(i) := false.B }
     for (i <- 0 until mshrN) {
@@ -514,8 +523,7 @@ class SharedL0InstructionCache(c: AuroraConfig, ports: Int) extends Module {
     }
     deliverCount := 0.U
     deliverHead := 0.U
-    downOutstanding := false.B
-    downDiscard := false.B
+    when(downOutstanding && !fillReturnNow) { downDiscard := true.B }
     for (r <- 0 until ports) {
       respCount(r) := 0.U
       respHead(r) := 0.U
@@ -708,6 +716,105 @@ class SharedL0ILineBridge(c: AuroraConfig) extends Module {
     tagReg := io.req.bits.tag
   }
   when(io.resp.fire) { busy := false.B }
+}
+
+/** Bridges one CU's private [[L1I]] line-fill port to one tagged requester
+  * port of the top-level [[SharedL0InstructionCache]] (G6.6q.4c hierarchy).
+  *
+  * L1I already keeps its own request/reply queue and MSHRs and uses a
+  * single-outstanding external fill stream, so this adapter forwards one
+  * 64-byte line read at a time with an 8-bit tag and echoes the returned line
+  * to L1I.  When a shared-L0-only or global invalidate drops the L0 response
+  * queues, any accepted L1I fill is replayed from the stored address instead
+  * of stranding the L1I MSHR; a matching line invalidation does not drop the
+  * response (the L1I itself poisons the matching fill and does not install
+  * stale data).
+  */
+class L1ISharedL0IAdapter(c: AuroraConfig) extends Module {
+  require(c.sharedL0iHier, "L1ISharedL0IAdapter requires sharedL0iHier = true")
+  val io = IO(new Bundle {
+    val l1Req = Flipped(Decoupled(new AuroraMemReq(c)))
+    val l1Resp = Decoupled(new AuroraMemResp(c))
+    val l0Req = Decoupled(new SharedL0IReq(c))
+    val l0Resp = Flipped(Decoupled(new SharedL0IResp(c)))
+    /** Pulse from the top when L0I drops accepted requests/responses
+      * (global or L0-only invalidate). */
+    val l0Invalidate = Input(Bool())
+    val stats = Output(new Bundle {
+      val reqs = UInt(32.W)
+      val replays = UInt(32.W)
+      val stalls = UInt(32.W)
+    })
+  })
+
+  val pending = RegInit(false.B)
+  val replay = RegInit(false.B)
+  val l0Outstanding = RegInit(false.B)
+  val storedAddr = RegInit(0.U(c.addrBits.W))
+  val pendingTag = RegInit(0.U(8.W))
+  val nextTag = RegInit(0.U(8.W))
+
+  val lineReqAddr = Cat(io.l1Req.bits.addr(c.addrBits - 1, 6),
+    0.U(6.W))
+  val l0TagMatch = io.l0Resp.bits.tag === pendingTag
+  val respDeliver = pending && l0Outstanding && !io.l0Invalidate &&
+    io.l0Resp.valid && l0TagMatch && io.l1Resp.ready
+
+  val canForward = !pending && !io.l0Invalidate
+  val canReplay = pending && replay && !io.l0Invalidate && !l0Outstanding
+  io.l0Req.valid := (canForward && io.l1Req.valid) || canReplay
+  io.l0Req.bits.addr := Mux(canReplay, storedAddr, lineReqAddr)
+  io.l0Req.bits.tag := nextTag
+  io.l1Req.ready := canForward && io.l0Req.ready
+  val l0ReqFire = io.l0Req.valid && io.l0Req.ready
+
+  io.l1Resp.valid := pending && l0Outstanding && !io.l0Invalidate &&
+    io.l0Resp.valid && l0TagMatch
+  io.l1Resp.bits.data := io.l0Resp.bits.line
+  io.l1Resp.bits.id := 0.U
+  io.l1Resp.bits.sectorMask := MemSector.full(c)
+  io.l0Resp.ready := pending && l0Outstanding && !io.l0Invalidate &&
+    l0TagMatch && io.l1Resp.ready
+
+  val stReqs = RegInit(0.U(32.W))
+  val stReplays = RegInit(0.U(32.W))
+  val stStalls = RegInit(0.U(32.W))
+
+  when(io.l0Invalidate) {
+    when(pending && l0Outstanding) {
+      l0Outstanding := false.B
+      replay := true.B
+    }
+  }.otherwise {
+    when(l0ReqFire) {
+      when(pending && replay) {
+        replay := false.B
+        l0Outstanding := true.B
+        pendingTag := nextTag
+        nextTag := nextTag + 1.U
+        stReplays := stReplays + 1.U
+      }.otherwise {
+        pending := true.B
+        replay := false.B
+        l0Outstanding := true.B
+        storedAddr := lineReqAddr
+        pendingTag := nextTag
+        nextTag := nextTag + 1.U
+        stReqs := stReqs + 1.U
+      }
+    }
+    when(respDeliver) {
+      pending := false.B
+      l0Outstanding := false.B
+      replay := false.B
+    }
+  }
+  when(io.l1Req.valid && !io.l1Req.ready && !io.l0Invalidate) {
+    stStalls := stStalls + 1.U
+  }
+  io.stats.reqs := stReqs
+  io.stats.replays := stReplays
+  io.stats.stalls := stStalls
 }
 
 /** Elaborate the standalone G6.6q.4a shared L0I line cache for its directed
