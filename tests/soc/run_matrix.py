@@ -32,6 +32,10 @@ Rows:
                       rejected boot-update header, warm reboot and legacy rerun
   fault-dma           scripted async-DMA descriptor fault, fault isolation,
                       repair/clear recovery, soft reset/reinit and legacy rerun
+  fault-iommu         real MCU firmware device-IOMMU self-test, host-visible
+                      exact fault/clear, warm reset/reboot and legacy rerun
+  soak-board          bounded repeated CPU/GPU/DRAM UMA coherence iterations
+                      with periodic L2 flush/invalidate and exact checksum
 
 Usage (after building the SoC model + firmware):
   python3 tests/soc/run_matrix.py
@@ -156,6 +160,20 @@ ROWS: tuple[Row, ...] = (
         "GPU isolation, repair/clear, soft reset/reinit and legacy rerun: "
         "40 ev + 208 data/CQ/result words",
     ),
+    Row(
+        "fault-iommu", ("iommu_fault", "iommu_fault_record",
+                        "iommu_reset_recovery", "mcu_fault", "legacy_rerun"),
+        "soc_fault_iommu.bin", ("--fault-iommu",), 20_000_000, 128,
+        "MCU firmware device-IOMMU self-test, host-visible exact fault/clear, "
+        "warm reboot recovery and legacy rerun: 32 ev + 96 result words",
+    ),
+    Row(
+        "soak-board", ("cpu_gpu_dram_soak", "board_soak_proxy",
+                       "coherence", "l2_flush_invalidate", "bounded_runtime"),
+        "soc_board_soak.bin", ("--soak-board",), 20_000_000, 112,
+        "bounded 8-iteration CPU/GPU/DRAM UMA coherence soak with periodic "
+        "L2 flush/invalidate and exact checksum: 16 ev + 96 result words",
+    ),
 )
 
 REQUIRED_COVERAGE = frozenset({
@@ -167,7 +185,10 @@ REQUIRED_COVERAGE = frozenset({
     "cp_descriptor_fault", "cp_vm_fault", "cu_fault", "mcu_boot_fault",
     "mcu_mailbox_timeout", "mcu_mailbox_fault", "mcu_update_fault",
     "mcu_reset_recovery", "dma_fault", "dma_fault_isolation",
-    "dma_reset_recovery", "legacy_rerun",
+    "dma_reset_recovery", "legacy_rerun", "iommu_fault",
+    "iommu_fault_record", "iommu_reset_recovery", "mcu_fault",
+    "cpu_gpu_dram_soak", "board_soak_proxy", "coherence",
+    "l2_flush_invalidate", "bounded_runtime",
 })
 
 ROW_BY_NAME = {row.name: row for row in ROWS}
@@ -515,6 +536,62 @@ def verify_fault_dma(output: str, line: str) -> dict[str, object]:
             "words": 248}
 
 
+def verify_fault_iommu(output: str, line: str) -> dict[str, object]:
+    _need(_field(line, "mode") == "fault-iommu", "mode mismatch")
+    _common_600d(line)
+    _need_uart(output, "FAULT IOMMU OK\n")
+    _need(_int_field(line, "fw_words") > 0, "fw_words == 0")
+    _need(_int_field(line, "heartbeat") > 0, "heartbeat == 0")
+    expected = {
+        "boot_status": 0x3, "test_result": 0xff, "init_status": 0x83,
+        "ctl": 1, "pasid": 0, "table_base": 0x3c00, "table_size": 8,
+        "mapped_word": 0x13572468, "mapped_status": 0,
+        "fault_word": 0xffffffff, "fault_status": 0, "fault_state": 0x287,
+        "fault_lo": 0x00201234, "fault_hi": 0, "fault_code": 2,
+        "fault_pasid": 0, "fault_write": 0, "clear_status": 0x83,
+        "clear_lo": 0x00201234, "warm_status": 0x3, "warm_test": 0xff,
+        "legacy_errors": 0, "a_errors": 0, "b_errors": 0, "c_errors": 0,
+        "evidence": 32, "words": 128,
+    }
+    for name, want in expected.items():
+        _need_int(line, name, want)
+    _need(_slash_ints(line, "badarg", 3) == (0xffffffff, 1, 1),
+          "badarg mismatch")
+    _need(_slash_ints(line, "warm_ping", 3) == (0x13579bdf, 0, 0),
+          "warm_ping mismatch")
+    return {"mode": "fault-iommu", "evidence_words": 32,
+            "iommu_fault": "0x00201234/code2/read",
+            "iommu_reset_recovered": True, "words": 128}
+
+
+def _soak_checksum() -> int:
+    acc = 0x12345678
+    for i in range(32):
+        c = (i << 2) + 91
+        acc = (acc * 131 + c + i) & 0xffffffff
+    return acc
+
+
+def verify_soak_board(output: str, line: str) -> dict[str, object]:
+    _need(_field(line, "mode") == "soak-board", "mode mismatch")
+    _common_600d(line)
+    _need_uart(output, "SOAK BOARD OK\n")
+    expected = {
+        "iterations": 8, "words_verified": 256,
+        "checksum": _soak_checksum(), "c0": 91, "c31": 215,
+        "fence": 8, "flushes": 2, "errors": 0,
+        "evidence": 16, "a_errors": 0, "b_errors": 0, "c_errors": 0,
+        "words": 112,
+    }
+    for name, want in expected.items():
+        _need_int(line, name, want)
+    _need(_slash_ints(line, "alias", 2) == (0x5a5a5a5a, 0xa5a5a5a5),
+          "alias mismatch")
+    return {"mode": "soak-board", "iterations": 8,
+            "words_verified": 256, "checksum": hex(_soak_checksum()),
+            "evidence_words": 16, "words": 112}
+
+
 VERIFIERS: dict[str, Callable[[str, str], dict[str, object]]] = {
     "legacy-vecadd": verify_legacy_vecadd,
     "legacy-ring": verify_legacy_ring,
@@ -528,6 +605,8 @@ VERIFIERS: dict[str, Callable[[str, str], dict[str, object]]] = {
     "fault-cp": verify_fault_cp,
     "fault-mcu": verify_fault_mcu,
     "fault-dma": verify_fault_dma,
+    "fault-iommu": verify_fault_iommu,
+    "soak-board": verify_soak_board,
 }
 
 
@@ -641,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         cmd = [str(sim), "--max-cycles", str(row.max_cycles),
                "--firmware", str(fw), *row.args]
-        if row.name in ("boot-mcu", "fault-mcu"):
+        if row.name in ("boot-mcu", "fault-mcu", "fault-iommu"):
             cmd += ["--mcu-fw", str(mcu_fw)]
         try:
             proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
@@ -680,9 +759,10 @@ def main(argv: list[str] | None = None) -> int:
         "model": "Verilator AuroraSoC full-system RTL (RV32I CPU + GPU)",
         "profile": "default 1 CU x 2 warps, useMmu=true, serial ROP, "
                    "physical pass-through",
-        "scope": "bounded SoC integration and explicit scripted fault-injection/"
-                 "recovery rows; not arbitrary hardware fault injection, "
-                 "CTS, FPGA or board soak evidence",
+        "scope": "bounded SoC board/fault/soak-proxy matrix and explicit "
+                 "scripted fault-injection/recovery rows; not arbitrary "
+                 "hardware fault injection, a 24 h hardware/board soak, "
+                 "CTS, or FPGA evidence",
         "rows": results,
         "failures": failures,
     }

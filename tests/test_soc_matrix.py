@@ -50,7 +50,7 @@ class SocMatrixDefinitionTest(unittest.TestCase):
             "legacy-vecadd", "legacy-ring", "legacy-triangle32",
             "uma-dram", "mmu-sv39", "ring-multi", "ring-preempt",
             "boot-mcu", "fault-mem-l2", "fault-cp", "fault-mcu",
-            "fault-dma",
+            "fault-dma", "fault-iommu", "soak-board",
         })
         covered = {tag for row in matrix.ROWS for tag in row.coverage}
         self.assertEqual(matrix.REQUIRED_COVERAGE - covered, set())
@@ -67,14 +67,17 @@ class SocMatrixDefinitionTest(unittest.TestCase):
                        "soc_boot_mcu.bin", "preempt_grid_kernel.h",
                        "soc_fault_mem.c", "soc_fault_cp.c",
                        "soc_fault_mcu.c", "soc_fault_dma.c",
+                       "soc_fault_iommu.c", "soc_board_soak.c",
                        "soc_fault_mem.bin", "soc_fault_cp.bin",
-                       "soc_fault_mcu.bin", "soc_fault_dma.bin"):
+                       "soc_fault_mcu.bin", "soc_fault_dma.bin",
+                       "soc_fault_iommu.bin", "soc_board_soak.bin"):
             self.assertIn(needle, makefile)
         fixture_dir = ROOT / "tests/soc/fixtures"
         for name in ("soc_fw_common.h", "preempt_grid_soc.s",
                      "soc_ring_preempt.c", "soc_boot_mcu.c",
                      "soc_fault_mem.c", "soc_fault_cp.c",
-                     "soc_fault_mcu.c", "soc_fault_dma.c"):
+                     "soc_fault_mcu.c", "soc_fault_dma.c",
+                     "soc_fault_iommu.c", "soc_board_soak.c"):
             self.assertTrue((fixture_dir / name).is_file(), name)
         for row in matrix.ROWS:
             self.assertRegex(row.firmware, r"^soc_[a-z0-9_]+\.bin$")
@@ -130,6 +133,19 @@ class SocMatrixDefinitionTest(unittest.TestCase):
         for name in ("DMA_SRC", "DMA_DST", "DMA_RING", "DMA_CQ",
                      "DMA_RECOVER2", "DMA_RING_POST", "DMA_CQ_POST"):
             self.assertEqual(fault_dma[name], tb[name], name)
+        fault_iommu = c_defines(
+            ROOT / "tests/soc/fixtures/soc_fault_iommu.c")
+        soak_board = c_defines(
+            ROOT / "tests/soc/fixtures/soc_board_soak.c")
+        self.assertEqual(fault_iommu["FAULT_IOMMU_EVIDENCE_ADDR"],
+                         tb["FAULT_EVIDENCE"])
+        self.assertEqual(fault_iommu["IOMMU_PROBE_ADDR"], 0x00036000)
+        self.assertEqual(fault_iommu["MCU_FW_INFO_ADDR"], tb["BOOT_MCU_INFO"])
+        self.assertEqual(fault_iommu["MCU_FW_PRELOAD_BASE"],
+                         tb["BOOT_MCU_PRELOAD"])
+        self.assertEqual(soak_board["SOAK_EVIDENCE_ADDR"],
+                         tb["FAULT_EVIDENCE"])
+        self.assertEqual(soak_board["SOAK_ITERS"], 8)
 
     def test_ring_preempt_kernel_uses_disjoint_output_regions(self) -> None:
         src = (ROOT / "tests/soc/fixtures/preempt_grid_soc.s").read_text(
@@ -162,6 +178,8 @@ class SocMatrixDefinitionTest(unittest.TestCase):
         self.assertIn("full hardware fault-injection matrix, a 24 h soak", plain)
         self.assertIn("board/FPGA run, or a CTS claim", plain)
         self.assertIn("clean legacy vecadd rerun", plain)
+        self.assertIn("bounded board/fault/soak-proxy matrix", plain)
+        self.assertIn("not a 24 h hardware/board soak", plain)
 
 
 class SocMatrixParserTest(unittest.TestCase):
@@ -446,6 +464,66 @@ class SocMatrixParserTest(unittest.TestCase):
             with self.assertRaises(matrix.MatrixError, msg=f"{old}->{new}"):
                 matrix.verify_row(row, good.replace(old, new))
 
+
+
+    def test_fault_iommu_verifier_checks_exact_fault_clear_and_reset(self) -> None:
+        row = matrix.ROW_BY_NAME["fault-iommu"]
+        good = (
+            "FAULT IOMMU OK\n"
+            "soc_tb: PASS (mode=fault-iommu exit=0x600d0000 status=0x600d0000 "
+            "fw_words=3697 boot_status=0x3 heartbeat=0x1000 "
+            "test_result=0xff init_status=0x83 ctl=1 pasid=0 "
+            "table_base=0x3c00 table_size=8 mapped_word=0x13572468 "
+            "mapped_status=0 fault_word=0xffffffff fault_status=0 "
+            "fault_state=0x287 fault_lo=0x201234 fault_hi=0 fault_code=2 "
+            "fault_pasid=0 fault_write=0 clear_status=0x83 "
+            "clear_lo=0x201234 badarg=0xffffffff/1/1 warm_status=0x3 "
+            "warm_test=0xff warm_ping=0x13579bdf/0/0 legacy_errors=0 "
+            "a_errors=0 b_errors=0 c_errors=0 evidence=32 words=128 "
+            "cycles=123456)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["words_checked"], 128)
+        self.assertEqual(ev["iommu_fault"], "0x00201234/code2/read")
+        for old, new in (
+            ("test_result=0xff", "test_result=0x7f"),
+            ("init_status=0x83", "init_status=0x03"),
+            ("mapped_word=0x13572468", "mapped_word=0x13572469"),
+            ("fault_word=0xffffffff", "fault_word=0x0"),
+            ("fault_lo=0x201234", "fault_lo=0x201230"),
+            ("fault_code=2", "fault_code=3"),
+            ("clear_status=0x83", "clear_status=0x87"),
+            ("warm_test=0xff", "warm_test=0xfe"),
+            ("badarg=0xffffffff/1/1", "badarg=0xffffffff/0/0"),
+            ("legacy_errors=0", "legacy_errors=1"),
+        ):
+            with self.assertRaises(matrix.MatrixError, msg=f"{old}->{new}"):
+                matrix.verify_row(row, good.replace(old, new))
+
+    def test_soak_board_verifier_checks_exact_checksum_and_budget(self) -> None:
+        row = matrix.ROW_BY_NAME["soak-board"]
+        checksum = matrix._soak_checksum()
+        good = (
+            "SOAK BOARD OK\n"
+            "soc_tb: PASS (mode=soak-board exit=0x600d0000 status=0x600d0000 "
+            f"iterations=8 words_verified=256 checksum=0x{checksum:x} "
+            "c0=91 c31=215 fence=8 flushes=2 errors=0 "
+            "alias=0x5a5a5a5a/0xa5a5a5a5 evidence=16 a_errors=0 b_errors=0 "
+            "c_errors=0 words=112 cycles=123456)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["words_checked"], 112)
+        for old, new in (
+            ("iterations=8", "iterations=7"),
+            ("words_verified=256", "words_verified=32"),
+            (f"checksum=0x{checksum:x}", "checksum=0x0"),
+            ("fence=8", "fence=7"),
+            ("flushes=2", "flushes=1"),
+            ("alias=0x5a5a5a5a/0xa5a5a5a5", "alias=0x5a5a5a5a/0x5a5a5a5a"),
+            ("a_errors=0", "a_errors=1"),
+        ):
+            with self.assertRaises(matrix.MatrixError, msg=f"{old}->{new}"):
+                matrix.verify_row(row, good.replace(old, new))
 
 
 if __name__ == "__main__":

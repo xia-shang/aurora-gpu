@@ -381,10 +381,25 @@ fault-injection/recovery firmware fixtures (again no new RTL/MMIO/ISA scope):
   still completes while the DMA fault is latched, repairs + clears to resume
   at the saved head, performs a soft-reset/re-init recovery COPY, and reruns
   legacy vecadd.
+- `soc_fault_iommu.bin` (`soc_fault_iommu.c`, `--fault-iommu`) boots the real
+  MCU firmware, checks its G4.5 device-IOMMU boot self-test bitmap (`0xff`) and
+  host-visible `IOMMU_REG` state through the mailbox, performs an identity
+  aperture read, triggers an exact invalid-PTE fault at IOVA `0x00201234`,
+  checks the sticky code/address/PASID/read record, clears it with
+  `IOMMU_CLEAR`, rejects an out-of-range register argument, warm-resets/reboots
+  the MCU (re-running the self-test) and reruns legacy vecadd. The testbench
+  preloads the two self-test remapped pages at PA `0x0002_0000`/`0x0002_2000`.
+- `soc_board_soak.bin` (`soc_board_soak.c`, `--soak-board`) is a bounded
+  board/soak proxy: eight deterministic CPU/GPU/DRAM UMA coherence iterations
+  with CPU in-place initialisation, GPU vecadd launches, exact output checks,
+  aggregate checksum and periodic explicit L2 flush/invalidate cycles. It is
+  **not** a 24 h hardware/board soak.
 
-The bounded deterministic matrix runner drives all twelve SoC rows and
+The bounded deterministic matrix runner drives all fourteen SoC rows and
 records per-row exact cycles, checked word/pixel/fault counts, firmware/sim
-hashes and raw logs:
+hashes and raw logs; `tests/soc/run_soak.py` repeats the matrix rows for a
+bounded number of deterministic iterations under an overall wall-time budget
+and requires identical evidence digests (schema `aurora-soc-board-soak/1`):
 
 ```sh
 # Build once under the shared build lock, then run the matrix
@@ -392,6 +407,8 @@ flock /tmp/opencode/aurora-build.lock env JOBS=2 VERILATOR_OPT=-O0 scripts/build
 python3 tests/soc/run_matrix.py --json build/soc/soc_matrix.json
 python3 tests/soc/run_matrix.py --list
 python3 tests/soc/run_matrix.py --only legacy-vecadd,ring-preempt,boot-mcu
+python3 tests/soc/run_matrix.py --only fault-iommu,soak-board
+python3 tests/soc/run_soak.py --iterations 2 --out build/soc/board_soak.json
 ```
 
 The firmware builds a 1 GiB identity leaf plus two remapped 4 KiB vecadd pages
@@ -529,12 +546,14 @@ address space.
 
 `tests/soc/run_matrix.py` is a host-side orchestrator only; every row executes
 the full-system Verilator `AuroraSoC` model (RV32I CPU + GPU RTL/firmware) and
-parses exact testbench evidence. It is **not** a host/model substitute, not an
+parses exact testbench evidence. It is not a host/model substitute, not an
 arbitrary hardware fault-injection model, not the full hardware fault-injection
-matrix, a 24 h soak, a board/FPGA run, or a CTS claim.
+matrix, a 24 h soak, a board/FPGA run, or a CTS claim. The bounded
+board/fault/soak-proxy matrix is not a 24 h hardware/board soak and keeps the
+scripted fault rows plus a clean legacy vecadd rerun as its exact evidence.
 The table below records the bounded matrix and is updated with the measured
-cycle evidence in [`06-verification.md` §11](06-verification.md#11-command-processor-integration-verilator)
-after G8.3b verification.
+cycle evidence in
+[`06-verification.md` §11](06-verification.md#11-command-processor-integration-verilator).
 
 | Row | Coverage | Bounded full-system evidence (final default SoC build) |
 |---|---|---|
@@ -550,6 +569,39 @@ after G8.3b verification.
 | `fault-cp` | CP ring/descriptor/CP-VM/CU-trap faults, precise evidence, clear/reset recovery | PASS, **37,591 cycles**, 256 words (64 evidence + 192 output words); fault codes `0x42/0x40/0x41/0x49/0x4a/0x6`, CP-VM detailed code `0x102` at ring/descriptor VAs, CU window `0x00060001`/PC `0x41008`, repaired/cleared contexts drain to heads `0x20` and fences `0x90..0x93`, all C/A/B checks exact |
 | `fault-mcu` | MCU boot trap, mailbox timeout/cancel, invalid op/arg, rejected boot/update, warm reboot | PASS, **217,355 cycles**, 140 words (44 evidence + 96 result words); trap status `0x5`/IRQ `0x4`, 512-poll unbooted mailbox timeout + cancel, real firmware boot `0x3`, PING/HEARTBEAT, error replies `0xdead0007/0xffffffff`, bad-header reply `0x10000174` with last fault `0x101`/rejected 1, warm reboot boot_count 2 + PING, final legacy errors 0 |
 | `fault-dma` | async-DMA descriptor fault/record, isolation, clear/repair, soft reset/reinit | PASS, **46,315 cycles**, 248 words (40 evidence + 208 data/CQ/result words); fault status `0x5`, `last_fault=0x03000057`, `last_addr=0x32040`, error record `0x01005701`, head stalled `0x40`, legacy GPU isolation errors 0, repair/clear completion `2`/head `0x80`, soft reset clears config/counters, re-init COPY + exact CQ/data, final legacy errors 0 |
+| `fault-iommu` | MCU firmware device-IOMMU self-test, exact width/code/address fault, clear, warm reboot, legacy rerun | PASS, bounded full-system row; 32 evidence + 96 result words; `test_result=0xff`, status `0x83`, identity read `0x13572468`, contained fault `0xffffffff` at IOVA `0x00201234`, `fault_state=0x287`/code 2/PASID 0/read, clear to `0x83` with retained address, bad arg `0xffffffff/1/1`, warm reboot `0xff`+PING, final legacy errors 0 |
+| `soak-board` | bounded 8-iteration CPU/GPU/DRAM UMA coherence soak, periodic L2 flush/invalidate | PASS, bounded full-system row; 16 evidence + 96 result words; 256 output words checked, checksum exact, last `C[0]=91`/`C[31]=215`, fence 8, 2 flush/invalidate cycles, alias probes `5a5a5a5a`/`a5a5a5a5`, errors 0 (not a 24 h hardware/board soak) |
+
+### 8.2 Board/soak proxy and external-blocked boundaries
+
+`tests/soc/run_soak.py` is a deterministic host-side orchestrator only: it
+repeats selected/full matrix rows for bounded iterations under a wall-time
+budget, requires identical per-iteration row evidence/cycle digests, and
+records schema `aurora-soc-board-soak/1` (`evidence_sha256`, per-iteration
+hashes, total cycles/words, deterministic/all_ok). The default two-iteration
+run covers all fourteen rows; a mismatch, non-positive evidence, timeout or
+budget overrun fails loudly. It is a bounded soak proxy, not a 24 h hardware
+soak or a board/FPGA result.
+
+- **FPGA feasibility (`tests/fpga/run_fpga_trial.py`)**: without a supplied
+  synthesis toolchain and target board/emulator (set explicit
+  `--synth-cmd`/`AURORA_FPGA_SYNTH` and `--target`/`AURORA_FPGA_BOARD`), the
+  harness always performs a deterministic portable SoC/RTL constraints audit
+  (source inventory/hash, legacy exclusion, forbidden path-token check,
+  memory/clock header scan and simulation-only construct count) and writes an
+  explicit **external-blocked** record with a gap list, exiting 77 (SKIP). It
+  makes no synthesis, timing, power, bitstream, board or conformance claim.
+  Supplying both a command and target runs it under a bounded timeout and
+  records log SHA-256/exit status; only exit 0 with an explicit
+  `SYNTHESIS OK` marker is recorded as feasibility evidence, while physical
+  board/soak gaps remain explicit.
+- **Pinned Vulkan CTS (`tests/cts/run_cts.py`)**: without a user-supplied
+  pinned `DEQP_VK_BIN`, the tracked 43-case subset reports
+  `CTS: SKIP external-blocked ...` (exit 77) with
+  `external_blocker.dependency=DEQP_VK_BIN`, `status=external-blocked`,
+  `conformance_claim=false`; no pass is claimed and no conformance result is
+  inferred. A real run requires the operator's pinned binary and validation
+  layers; see [`17-conformance.md`](17-conformance.md).
 
 The rows are deliberately focused: `ring-preempt` covers workgroup-boundary
 CP preemption and saved-cursor restore (not the opt-in A2f mid-workgroup CU
@@ -569,7 +621,11 @@ L2 ECC/scrub/policy controls, CP/CP-VM/CU fault paths, async-DMA descriptor
 validation and MCU firmware failure paths. Each fault stage checks its exact
 fault record/status and is followed by clear/reset/repair recovery and a clean
 legacy vecadd rerun; no FPGA/board fault injection, flash/ECC/IOMMU hardware
-fault model, arbitrary memory corruption, 24 h soak or CTS claim is made.
+fault model, arbitrary memory corruption, 24 h soak or CTS claim is made. The
+`fault-iommu` row exercises real firmware self-test plus exact host-visible
+contained faults through the existing MCU device-IOMMU; it is not a general
+system IOMMU or arbitrary DMA fault-injection model. The `soak-board` row and
+`run_soak.py` are bounded deterministic proxies, not a 24 h board run.
 
 ## 9. Real-hardware gaps
 

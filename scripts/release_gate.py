@@ -322,11 +322,32 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("errors", r"errors=(\d+)", int),
             ("skipped", r"skipped=(\d+)", int),
         ),
-        expect={"tests": 912},
+        expect={"tests": 1016},
         expect_text=("OK",),
         allow_skips=0,
         sub_skips_note="the legacy MMA model suite (tests/test_mma_model.py) "
                        "is excluded from the required denominator",
+    ))
+    specs.append(Spec(
+        "release-bundle",
+        "Deterministic source/document/licence release bundle, canonical "
+        "manifest and reproducible archive digests verified twice "
+        "(skips on a dirty worktree)",
+        ("V5",),
+        cmd=('python3 scripts/release_manifest.py bundle '
+             '--out-dir "$OUT/release-bundle" '
+             '--archive "$OUT/release-bundle.tar" '
+             '--verify-twice --skip-if-dirty'),
+        timeout=300,
+        skip_return_codes=(77,),
+        skip_markers=("RELEASE-BUNDLE: SKIP",),
+        parse=(
+            ("files", r"release bundle: .*\((\d+) files", int),
+            ("archive_entries", r"bundle archive: sha256=[^ ]+ entries=(\d+)",
+             int),
+        ),
+        expect_min={"files": 1, "archive_entries": 2},
+        expect_text=("bundle archive: sha256=", "manifest_sha256="),
     ))
     specs.append(spec_from_g0(
         base, "libaurora-unit", ("V0",),
@@ -606,18 +627,22 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
                "offline discrete-event hierarchy (L2 burst fit MAPE 0.88% / "
                "held-out exact, peak-outstanding exact, controller contract "
                "exact, deterministic synthetic L1/L2-bank-MSHR/controller/DRAM "
-               "trace; row-locality RTL cycles retained fixtures). V3 stays "
+               "trace); g8timing-v6-integrated offline engine/CQ event "
+               "ordering, recorded-trace replay (749 cycles/523 events) and "
+               "16-seed deterministic sweep with MSHR-waiter fix. V3 stays "
                "open on a full gem5 cache event hierarchy/integration, "
                "coherence/write-back DRAM protocol, bank-aware shared timing "
                "(the RTL probe is observational), divergent-branch coverage, "
                "direction checks and the wider coverage matrix "
-               "(docs/10 sections 5.4-5.7)",
+               "(docs/10 sections 5.4-5.9)",
     ))
     specs.append(Spec(
-        "fpga-emulation", "V4 FPGA/emulation evidence", ("V4",),
+        "fpga-emulation", "V4 FPGA/emulation feasibility trial", ("V4",),
         kind="meta",
-        reason="not started: no synthesis target, bitstream, timing report or "
-               "board soak",
+        reason="external-blocked: no synthesis/place-and-route toolchain or "
+               "FPGA board supplied; tests/fpga/run_fpga_trial.py records the "
+               "portable SoC/RTL constraints audit and explicit gap list; no "
+               "synthesis, bitstream, timing, power or board-soak evidence",
     ))
     specs.append(Spec(
         "deqp-vk-api",
@@ -1452,21 +1477,27 @@ def main(argv=None) -> int:
                     "(fit worst 7.9%, held-out worst -13.2%), offline v4 "
                     "breadth (L2 fit MAPE 1.35% / held-out 3.15%, exact "
                     "controller/atomic/COPY contracts, TMU held-out worst "
-                    "-4.80%) and offline structural v5 event hierarchy (L2 "
+                    "-4.80%), offline v5 structural event hierarchy (L2 "
                     "burst fit MAPE 0.88% / held-out exact, controller exact, "
-                    "deterministic synthetic L1/L2-bank-MSHR/controller/DRAM "
-                    "trace; row-locality RTL cycles retained fixtures) are "
-                    "green on recorded tables; V3 stays open on a full gem5 "
-                    "cache event hierarchy/integration, coherence/write-back "
-                    "DRAM protocol, bank-aware shared timing (the RTL bank "
-                    "probe is observational), divergent-branch coverage, "
-                    "direction checks and the wider coverage matrix "
-                    "(docs/10 sections 5.4-5.7)")
+                    "synthetic L1/L2-bank-MSHR/controller/DRAM trace) and "
+                    "offline v6 integrated event-queue/coherence model "
+                    "(recorded-trace replay 749 cycles/523 events, 16-seed "
+                    "sweep, MSHR-waiter regression fixed) are green on "
+                    "recorded tables; V3 stays open on a full gem5 cache "
+                    "event hierarchy/integration, coherence/write-back DRAM "
+                    "protocol, bank-aware shared timing, divergent-branch "
+                    "coverage, direction checks and the wider coverage matrix "
+                    "(docs/10 sections 5.4-5.9)")
     if levels["V4"]["status"] != "PASS":
-        gaps.append("V4: no FPGA/emulation evidence")
+        gaps.append("V4: external-blocked - no synthesis/place-and-route "
+                    "toolchain or FPGA board supplied; tests/fpga/"
+                    "run_fpga_trial.py records portable constraints audit "
+                    "and gap list; no synthesis/bitstream/board-soak evidence")
     if levels["V5"]["status"] != "PASS":
-        gaps.append("V5: no dEQP-VK CTS result (the tracked harness SKIPs "
-                    "without DEQP_VK_BIN); see docs/17-conformance.md")
+        gaps.append("V5: no dEQP-VK CTS result; the tracked harness reports "
+                    "an explicit external-blocked SKIP (exit 77, "
+                    "conformance_claim=false) without DEQP_VK_BIN; see "
+                    "docs/17-conformance.md")
 
     manifest = {
         "schema": SCHEMA,

@@ -559,6 +559,60 @@ class TimingV6RandomHoldoutTest(TimingV6Base):
             self.assertGreaterEqual(res["cycles"], 0)
 
 
+class TimingV6RecordedReplayTest(TimingV6Base):
+    def test_recorded_trace_replay_and_bounds(self) -> None:
+        replay = timing_v6.validate_recorded_trace_replay(self.data)
+        self.assertTrue(replay["all_ok"], replay["checks"])
+        self.assertEqual(replay["cycles"], 749)
+        self.assertEqual(replay["trace_events"], 523)
+        self.assertEqual(
+            replay["trace_sha256"],
+            "ed5f4c9793e7ff893194472f08b1f1fb79218d097fe4f2dce85df248b3b8139d")
+        for key in ("deterministic", "trace_pairs", "scenario_checks",
+                    "monotonic", "writeback_observed", "snoop_observed",
+                    "invalidation_observed", "flush_observed",
+                    "dram_paired", "lifecycle_order", "levels_present",
+                    "recorded_l2_fit_bound", "recorded_holdout_exact",
+                    "recorded_controller_exact", "recorded_fixtures_exact",
+                    "event_signature_ok"):
+            self.assertTrue(replay["checks"][key], key)
+        self.assertIn("engine.complete", replay["signature"])
+        self.assertIn("wb.l2_wb_complete", replay["signature"])
+        self.assertIn("snoop.snoop_ack", replay["signature"])
+        self.assertIn("coh.flush_complete", replay["signature"])
+
+    def test_deterministic_seed_sweep(self) -> None:
+        sweep = timing_v6.validate_seed_sweep(self.data)
+        self.assertTrue(sweep["ok"], sweep)
+        self.assertEqual(sweep["count"], 16)
+        self.assertEqual(sweep["seeds"], list(range(16)))
+        self.assertEqual(sweep["digests"], [
+            "47c93b49", "df32b677", "30bb8360", "f6e07a9f",
+            "63735ca6", "46b993cc", "68c8511f", "755b0ca6",
+            "f1cfe80e", "73c3e0c5", "ffca6150", "7bb7fc0f",
+            "24a81610", "b67ef98b", "7fc83d89", "6e9bebd1",
+        ])
+        for row in sweep["rows"]:
+            self.assertTrue(row["ok"], row)
+            self.assertGreater(row["cycles"], 0)
+            self.assertGreater(row["trace_events"], 0)
+
+    def test_seed_11_mshr_waiter_regression(self) -> None:
+        # Previously the write waiter overwrote a live L2 MSHR after an
+        # invalidation removed the directory entry, stranding the read waiter
+        # until timeout.  Seed 11 is the deterministic regression.
+        ops = timing_v6.random_workload(11, count=24)
+        res = timing_v6.run_scenario(self.cfg, ops)
+        self.assertTrue(res["checks"]["all_ok"], res["checks"])
+        self.assertTrue(res["deterministic"])
+        self.assertEqual(res["cycles"], 818)
+        self.assertEqual(res["workload"]["completed_ops"], 24)
+        self.assertEqual(res["completion_queue"]["committed"], 9)
+        self.assertEqual(res["coherence_events"]["invalidations"],
+                         res["coherence_events"]["invalidation_acks"])
+        self.assertGreaterEqual(res["coherence_events"]["stale_fill_dropped"], 1)
+
+
 class TimingV6CLITest(TimingV6Base):
     def test_default_cli_report(self) -> None:
         out = io.StringIO()
@@ -578,6 +632,8 @@ class TimingV6CLITest(TimingV6Base):
                 "fault matrix 20/20",
                 "== error bounds ==",
                 "engine queue error bound=None",
+                "deterministic seed sweep seeds=16 ok=True",
+                "recorded trace replay cycles=749 events=523",
                 "PASS: v6 event-queue/coherence integration"):
             self.assertIn(needle, text)
 

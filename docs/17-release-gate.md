@@ -37,9 +37,11 @@ command-level form of the G8.1 row. On every run it:
    triangle/cube graphics demos, the RTL texture differential
    (`tests/run_tex_sim.py`), the TMU module benches (`tests/tmu/run.sh`), the
    G3 and L2 RTL differentials, the gem5 L0 architecture gate, the tracked
-   dEQP-VK subset rows (`tests/cts/run_cts.py`; SKIP without `DEQP_VK_BIN`) and
-   the V3/V4/V5 level meta rows;
-5. checks a fixed **count contract** per row (for example Python `912` tests
+   dEQP-VK subset rows (`tests/cts/run_cts.py`; SKIP without `DEQP_VK_BIN`),
+   the deterministic release-bundle row (`release_manifest.py bundle
+   --verify-twice --skip-if-dirty`; SKIP on a dirty tree) and the V3/V4/V5
+   level meta rows;
+5. checks a fixed **count contract** per row (for example Python `1016` tests
    with no skip allowance for the legacy MMA suite, CTest `12` host
    API/compute + `7` host graphics + `8` RTL, `4` compiler tests, gem5 `32`
    vectors, `48` MCU stages), so a silently shrunken suite is a failure, not a
@@ -154,7 +156,13 @@ python3 scripts/release_manifest.py archive \
     --out build/release-bundle.tar --verify-twice
 python3 scripts/release_manifest.py verify \
     --manifest build/release-bundle/manifest.json --root . \
-    --archive build/release-bundle.tar --archive-sha256 <sha256>
+    --archive build/release-bundle.tar --archive-sha256 <sha256> \
+    --manifest-sha256 <manifest-sha256> --verify-twice
+
+# Release-gate row form: skips with exit 77 if the worktree is dirty.
+python3 scripts/release_manifest.py bundle \
+    --out-dir build/release-bundle --archive build/release-bundle.tar \
+    --verify-twice --skip-if-dirty
 
 # Include an explicitly built release artifact by hash (repeatable).
 python3 scripts/release_manifest.py build \
@@ -205,10 +213,14 @@ without following symlinks.  `--check-git` requires no tracked modifications or
 untracked-unignored files, a matching HEAD commit/tree and the commit trailer
 while allowing ignored environment artifacts.  `bundle` copies the manifest
 files with normalized `0` mtimes and `0644`/`0755` modes and writes
-`manifest.json`; an optional archive is a path-sorted USTAR stream with fixed
-`0` mtime, `0` uid/gid, empty owner names and normalized modes, whose SHA-256
-digest is reproducible and checked twice.  Generated bundle output/archives are
-git-ignored and never checked in.  A successful bundle manifest does not claim a
+`manifest.json`; it verifies the staged manifest file is canonical and
+re-reads its canonical SHA-256 twice; `--skip-if-dirty` returns 77 with an
+explicit skip line for release-gate orchestration.  An optional archive is a
+path-sorted USTAR stream with fixed `0` mtime, `0` uid/gid, empty owner names
+and normalized modes, whose SHA-256 digest is reproducible and checked twice;
+`verify` can pin both `--manifest-sha256` and `--archive-sha256` and verify
+both twice (`--verify-twice`).  Generated bundle output/archives are git-ignored
+and never checked in.  A successful bundle manifest does not claim a
 pinned dEQP-VK CTS result, FPGA/board evidence or a full SoC artifact matrix.
 
 ## 3. Gate policy
@@ -245,7 +257,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 912 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 1016 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `libaurora-unit` | 415 checks |
 | `libaurora-integration` | 109 checks |
 | `litmus-emulator` | 54 variants, only permitted outcomes |
@@ -329,7 +341,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 912-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 1016-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |
@@ -357,8 +369,9 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | `g5-mma-system` | V2/V5 | legacy | MMA system differential; no MMA build is required |
 | `v3-calibrated-timing` | V3 | meta | v1/v2/v3/v4/v5 recorded-table timing evidence exists; offline v5 adds event-queue structural traces, but full gem5 cache-event integration, coherence/DRAM protocol and generalization remain open |
 | `fpga-emulation` | V4 | meta | no synthesis/FPGA/board evidence |
-| `deqp-vk-api` | V5 | core | tracked dEQP-VK host subset (22 cases); SKIP without a user-supplied `DEQP_VK_BIN` |
-| `deqp-vk-sim` | V5 | core | tracked dEQP-VK RTL graphics/compute subset (21 cases); SKIP without `DEQP_VK_BIN` or `aurora_sim` |
+| `release-bundle` | V5 | core | deterministic manifest + archive digests verified twice; SKIP (77) on dirty tree; `--verify-twice --skip-if-dirty` |
+| `deqp-vk-api` | V5 | core | tracked dEQP-VK host subset (22 cases); explicit external-blocked SKIP without a user-supplied `DEQP_VK_BIN` (`conformance_claim=false`) |
+| `deqp-vk-sim` | V5 | core | tracked dEQP-VK RTL graphics/compute subset (21 cases); explicit external-blocked SKIP without `DEQP_VK_BIN` or `aurora_sim`; no conformance claim |
 
 ### 5.1 Level status
 
