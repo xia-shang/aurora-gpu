@@ -29,6 +29,11 @@ object SimConfig {
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simWide = sys.env.get("AURORA_WIDE_SIM")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G5.xd opt-in bounded weak-ordering/visibility slice. Separate profile
+    // and build directories preserve every default contract; it needs four
+    // resident warps so all four litmus roles (MP/SB/IRWR) can run together.
+    val simWeakMem = sys.env.get("AURORA_WEAK_MEM")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G6.6s opt-in bounded four-slice texture requester contexts per CU.
     // `AURORA_TMU_SLICES=2|4` (or `AURORA_TMU4=1` as the four-slice alias)
     // enables the bounded requester slot pool; the default is 1 slice and
@@ -38,7 +43,7 @@ object SimConfig {
     val simTmuSlices = sys.env.get("AURORA_TMU_SLICES").map(_.toInt)
       .getOrElse(if (simTmu4) 4 else 1)
     val simWarps = sys.env.get("AURORA_WARPS").map(_.toInt)
-      .getOrElse(if (simWide) 4 else 2)
+      .getOrElse(if (simWide || simWeakMem) 4 else 2)
     val simCus = sys.env.get("AURORA_NUM_CU").map(_.toInt)
       .getOrElse(if (simWide) 2 else 1)
     val simClusterCus = sys.env.get("AURORA_CLUSTER_CUS").map(_.toInt)
@@ -192,6 +197,7 @@ object SimConfig {
       textureMmu = simTexMmu,
       tlbInvalidation = simTlbInv,
       cohIo = simCohIo,
+      weakMemory = simWeakMem,
       ropWide = simRopWide,
       ropAtom = simRopAtom,
       sharedL1t = simSharedL1tEff, sharedL1tBytes = simSharedL1tBytes,

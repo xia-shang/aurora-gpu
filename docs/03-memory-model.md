@@ -9,13 +9,21 @@ before RTL (`docs/07-roadmap.md` §7, `docs/10-gem5.md`).
 **Verification status:** this is a description of the bring-up model, not a
 proof of it. RTL `MEMBAR`/`FENCE` has a bounded CTA/GPU/SYS ordering path (G4.3
 second increment, §3.4) and passes the RTL MP/SB fence gate. RTL atomics are
-32-bit and the SoC bridge's RMW is best-effort.  The AISA v2
-scoped-memory *operations* are implemented in the reference assembler/emulator
-and the gem5 interpreter, and the G1.4 litmus corpus (`tests/litmus/`) runs
-there, but both models are sequentially consistent: they do not model weak
-visibility or TSO, so fences have no observable ordering there.  The production
-memory model (weak scoped acquire/release, all-width atomics, I/O-coherent L2,
-MMU/IOMMU) is G4 in
+32-bit and the SoC bridge's RMW is best-effort.  **G5.xd** adds an opt-in
+bounded scoped-ordering/visibility slice (`AuroraConfig.weakMemory`,
+`AURORA_WEAK_MEM=1`, §3.4b): class-7 `LDG`/`STG`/`ATOM`/`RED`/`ATOMS` decode,
+a bounded per-warp FIFO store buffer/visibility window for relaxed 32-bit
+global stores, release drain, acquire local-L1D visibility invalidation, and a
+local CTA fence ordering point distinct from the GPU/SYS top-level L2 flush +
+L1D invalidate handshake.  Atomics stay sequentially consistent at device
+scope.  The default build keeps its exact conservative behavior: class-7
+scoped forms fault and every legal `MEMBAR` scope takes the GPU handshake.  The
+AISA v2 scoped-memory *operations* are also implemented in the reference
+assembler/emulator and the gem5 interpreter, and the G1.4 litmus corpus
+(`tests/litmus/`) runs there, but both reference models are sequentially
+consistent: they do not model weak visibility or TSO, so fences have no
+observable ordering there.  The production memory model (full weak scoped
+acquire/release, all-width atomics, I/O-coherent L2, MMU/IOMMU) is G4 in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan);
 the litmus and full-system evidence required for it is in
 [`14-verification-plan.md`](14-verification-plan.md) §3.2 and §5.
@@ -26,9 +34,10 @@ in [`16-aisa-v2.md`](16-aisa-v2.md#5-addressing-and-memory-model).  The
 scoped memory *instructions* are implemented in the reference emulator and
 the gem5 interpreter (G1.4, [`16-aisa-v2.md`](16-aisa-v2.md) §9.6), but both
 models are sequentially consistent; the weak visibility model and cache
-operators remain G4.  The RTL decodes the v1-class-3 `MEMBAR`/`FENCE` word and
-implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
-`RED`/`ATOMS` forms are still reference-only and fault in the CU (§3.4).
+operators remain G4.  The default RTL decodes the v1-class-3
+`MEMBAR`/`FENCE` word and implements its CTA/GPU/SYS ordering; class-7 scoped
+`LDG`/`STG`/`ATOM`/`RED`/`ATOMS` remain illegal in the default CU and are
+decoded only by the bounded opt-in weak-memory profile (§3.4b).
 
 > **Production note.** This is the **bring-up v1** memory model. It is not the
 > final production choice: I/O-coherent L2 with a non-coherent L1, ECC, and a
@@ -141,7 +150,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4|8|16`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same external ABI; the pipelined wrapper uses a 16-entry 4-bit external-id table so up to 16 slice transactions overlap. A3b adds opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, requires `l2Pipe`: even/odd set banks with independent `L2StateArray`/data/compression ports and fill-vs-slot overlap) and an opt-in **external-port FR-FCFS-like scheduler** (`AURORA_L2_QOS=1` or `L2_QOS_CTL.bit0`: 1 KiB row, priority atomic > read > write, wait-age, round-robin tie-break). **G4.2f** adds **ECC scrub-on-read** (corrected read repairs raw codewords and queues one bounded full-line scrub writeback, with sticky fault/counters and host enable/inject/clear in `0x1980..0x19af`) and **bounded global cache-policy hints** (`L2_POLICY_CTL`, reset default 0 = existing write-back/allocate-on-read; 1 = streaming/evict-first; 2 = no-allocate/write-through; value 3 and reserved bits rejected loudly with sticky fault/count/last-value evidence). **G4.2g** adds an opt-in **bounded external memory controller** (`AuroraConfig.memCtl` / `AURORA_MEMCTL=1`, default false) between the L2 external port (or the pre-L2 bypass stream) and `io.mem`, with deterministic open-row bank timing, refresh and aging/priority arbitration and a disjoint host window (`MEMCTL_*` at `0x19b0..0x19ff`). On the default controller the 64 B line ABI is unchanged and controller 128 B line mode/reserved control encodings are rejected loudly; **G4.2g.2** adds an opt-in L2-internal 128 B line mode over two 64 B external beats (four 32 B sectors, coherent ECC/compression/atomic/coherence; slices/pipe/banked/QoS/sector-fill/memCtl combinations rejected loudly), an 8-entry compressed backing sidecar (`CompressedBacking`, zero/constant write absorption/read elision/expand/drain) and per-request `AuroraMemReq.cachePolicy` sideband (inherit/default/evict-first/no-allocate; reserved values loud fault), with `L2X_*` `0x2420..0x247f` evidence; **G4.2g.3** adds opt-in bounded request cache-policy hint emission from the CP COPY/FILL line adapter and the asynchronous DMA COPY/FILL data-line engine through that sideband, selected per-direction in the disjoint `MEMHINT_*` `0x28a0..0x28c3` window (default builds read zero/ignore writes, all control/ring/descriptor/page-walk/CQ traffic stays 0, shader/compiler instruction emission remains open). `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 128 B lines/write-back sectors, framebuffer/DCC and lossy compression, a full multi-bank/refresh DRAM protocol with per-request outstanding reordering, shader/compiler in-instruction policy sideband |
 | Register file / operand read path | Default: 32 GPRs/lane × 2 warps with the legacy monolithic operand-read path (`rfBanks=1`, `operandCollectorEntries=0`, `scalarExport=false`); every checked-in cycle contract is unchanged. Opt-in G3.2/G3.1b (`rfBanks=2|4|8`, `operandCollectorEntries=0|1|2|4`; collector requires banks>1 and is rejected with `useMmu`) adds index-banked vector GPR reads (one role per bank per cycle), separate uniform/R0 role reads, a bounded collector that prefetches a ready non-executing warp during another warp's execute cycle and replays same-bank roles over later cycles, and banked even/odd write ports that commit 64-bit pair results in one cycle instead of `sAluHi`. Opt-in A3.2 branch slice (`scalarExport=true`/`AURORA_SCALAR_EXPORT=1`, rejected with `useMmu` or banked RF/collector) adds a bounded dedicated scalar/uniform ALU executing eight class-4 uniform ops once per warp and a 16-record ordered scalar export bus with exact `SCALAR_*` evidence at `0x2480..0x24dc`. Evidence in `0x20a0..0x20d4` (`RF_*`) and `register_file` perf JSON | 64+ GPRs/lane, 256 KiB/SM class banked RF, independent scalar/uniform scheduler and 64-register file, full timing/area characterization |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte, naturally aligned 8-byte and naturally 16-byte-aligned 128-bit lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and sub-word lanes |
-| Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all selectors, plus all-selector 64-bit global `ATOM`/`RED` and shared `ATOMS` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`; `.S64` signed MIN/MAX via the memory `S` bit, `.U64` unsigned; atomic little-endian word-pair RMW) in the standalone Verilator system; 16-bit/16-byte atomics and malformed 64-bit pairs/modifiers fault code 1, misalignment code 2; SoC/AXI is best-effort RMW (64-bit bridge path included); `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths and 16-byte atomics; cache operators; weak/TSO visibility and per-line coherence protocol |
+| Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all selectors, plus all-selector 64-bit global `ATOM`/`RED` and shared `ATOMS` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`; `.S64` signed MIN/MAX via the memory `S` bit, `.U64` unsigned; atomic little-endian word-pair RMW) in the standalone Verilator system; 16-bit/16-byte atomics and malformed 64-bit pairs/modifiers fault code 1, misalignment code 2; SoC/AXI is best-effort RMW (64-bit bridge path included); `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): default profile CTA drains the per-CU LSU/TEX + scoreboard and conservatively takes the GPU handshake, GPU/SYS drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault. **G5.xd** opt-in `AURORA_WEAK_MEM=1` (§3.4b) decodes class-7 scoped `LDG`/`STG` (32-bit) and `ATOM`/`RED`/`ATOMS` (32/64-bit), adds a bounded two-entry per-warp FIFO store buffer + visibility window with release drain/acquire L1D invalidate and real per-order fence bits/local CTA vs top-level GPU/SYS fence points; atomics remain device-scope SC; default profile unchanged | Full production weak/TSO visibility, non-multi-copy-atomic IRIW behavior, scoped 64-bit load/store and sub-word/128-bit atomics, cache operators and per-line coherence protocol |
 | Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback. **G4.4.4a** adds the opt-in `CohIoCoordinator` (`AURORA_COH_IO=1`, `COH_IO_*` `0x25a0..0x25ff`) for explicit domain/epoch INVALIDATE/FLUSH/FENCE broadcasts with ordered CP/CU/MCU/DMA acks and L2 writeback before local invalidation; default builds read zero and add no traffic | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
 
 ## 2. Address spaces
@@ -977,12 +986,13 @@ protocol; L1Ds are invalidated on a GPU fence rather than kept coherent, and
 there is no per-line sharing state. The CU can have two warp memory
 instructions live (G3.4) but each global/shared request port and the top-level
 arbiter still presents one request at a time.
-The weak model proper (store buffers, scope-aware visibility windows,
-release/acquire without a strong single-writer-at-a-time cache) remains G4.3
-work; this increment makes the fence real and litmus-checkable on the bring-up
-single-L2 design. Class-7 scoped `LDG`/`STG`/`ATOM`/`RED`/`ATOMS` words are
-still not decoded by the RTL (they fault); the RTL litmus uses v1 accesses
-with `MEMBAR` fences.
+The weak model proper (a full production weak/TSO memory model, all-width
+scope-aware visibility and a coherent multi-CU cache protocol) remains G4.3
+work; the G4.3 increment makes the fence real and litmus-checkable on the
+bring-up single-L2 design. In the default build class-7 scoped
+`LDG`/`STG`/`ATOM`/`RED`/`ATOMS` words are still not decoded by the RTL (they
+fault, code 1) and every legal fence scope takes the conservative GPU
+handshake; the opt-in `weakMemory` profile adds a bounded scoped slice (§3.4b).
 
 **Evidence.** `python3 tests/run_fence_sim.py` runs two-warp MP and SB programs
 with v1 stores/loads/atomics and GPU-scope fences, plus a directed
@@ -990,10 +1000,84 @@ producer/consumer program (store, `ATOM.ADD`, fence, flag, acquire-side fence)
 and its CTA-scope twin. It checks the permitted/forbidden outcome sets from
 `tests/litmus/corpus.py`, exact values (writer data and atomic visible), the
 top-level `smsp__membar_gpu_ops`/`smsp__membar_gpu_wait_cycles` counters, and
-illegal scope/reserved-field faults against the reference model. Measured
-numbers are in [`06-verification.md`](06-verification.md) §9. The full 54
-variant emulator corpus remains in `tests/litmus/`; the RTL runner covers the
-subset the current CU can execute.
+illegal scope/reserved-field faults against the reference model, and verifies
+that the default profile still rejects class-7 scoped loads with code 1.
+Measured numbers are in [`06-verification.md`](06-verification.md) §9. The
+full 54 variant emulator corpus remains in `tests/litmus/`; the default RTL
+runner covers the subset the default CU can execute.
+
+### 3.4b Bounded opt-in scoped ordering/visibility slice (G5.xd)
+
+**Profile and scope.** `AuroraConfig.weakMemory` (`AURORA_WEAK_MEM=1`,
+separate `build/rtl-weakmem` / `rtl-blocks-weakmem` /
+`obj_dir_weakmem/aurora_sim` profile) adds a deterministic, opt-in bounded
+weak-ordering/visibility slice. It is restricted to **one CU × four resident
+warps**, physical global addresses (`useMmu=false`) and the default serial
+64 B L2 path; other profile combinations reject at elaboration and in
+`scripts/build_sim.sh`. The default profile is bit-for-bit behaviorally
+unchanged (1 CU × 2 warps, class-7 scoped forms fault code 1, every legal
+fence takes the conservative GPU handshake). No new MMIO window is added.
+
+**Decode and validation.** Class-7 opcodes 16..20
+(`LDG`/`STG`/`ATOM`/`RED`/`ATOMS` with explicit scope/order in
+`abs_a/neg_a/abs_b/neg_b`) map onto the existing memory execution/LSU/L1/L2
+path. The slice supports 32-bit (`U32`/`S32`) scoped `LDG`/`STG` and the
+existing 32/64-bit scoped atomics (`U32`/`S32`/`U64`, unsigned/signed MIN/MAX
+via type bits only; `.S64`/`sat=1` is reserved for scoped forms per §9.6).
+Unsupported scope 3, non-zero reserved `sat`, invalid load/store orders
+(loads accept `RELAXED`/`ACQ`; stores accept `RELAXED`/`REL`), non-zero
+reserved `rd`/`rc`/`rd_uni` fields, 8/16/64/128-bit scoped load/store
+widths, 8/16/128-bit atomics, non-zero atomic byte offsets, and all legacy
+illegal `MEMBAR` fields fault with `ILLEGAL_INSTRUCTION` (code 1) loudly. A
+raw class-7 scoped word remains illegal in the default profile.
+
+**Store buffer and visibility window.** Each warp owns a bounded two-entry
+FIFO of whole store instructions (`WeakStoreEntry`: per-lane address, 32-bit
+data, lane mask, type, scope). `STG.RELAXED.<scope>` enqueues into the FIFO
+and retires immediately (no LSU slot); when the FIFO is full the warp parks
+while the drain engine flushes the oldest entry through a normal LSU slot. A
+load from the same warp whose word address overlaps any buffered store drains
+the FIFO until no overlapping entry remains, preserving per-lane same-address
+coherence. Buffered stores drain at FIFO overflow, release operations,
+release-capable fences, or kernel end (the done latch waits for all FIFOs and
+the drain engine to empty). `STG.REL.<scope>` is not buffered: it first
+drains the issuing warp's FIFO and then commits through the normal store
+path. Emitting `ATOM`/`RED`/`ATOMS` (any order) flushes the warp FIFO before
+the RMW for release-bearing orders, and the existing single-outstanding
+serialized LSU/L1/L2 RMW path keeps all atomics sequentially consistent at
+device scope. An acquire-bearing atomic (`ACQ`/`ACQ_REL`) additionally
+performs the acquire visibility step before issuing the RMW.
+
+**Acquire visibility and CTA-vs-GPU ordering points.** For `LDG.ACQ.<scope>`
+and acquire-bearing atomics the core pulses a CU-local L1D invalidate
+(`weakLocalFlush`, wired to the existing non-coherent L1D flush input) and
+waits a small fixed window before issuing the operation; the L2 remains the
+point of coherence, and release stores have already drained write-through to
+it. Fences in the opt-in profile implement real order bits from
+`MEMBAR.imm18[4:3]` (0=`ACQ_REL`, 1=`RELAXED`, 2=`ACQ`, 3=`REL`):
+`RELAXED` retires as a no-op; `REL`/`ACQ_REL` drain the issuing warp's store
+buffer; `ACQ`/`ACQ_REL` acquire the visibility point. `CTA` fences complete
+at the local CU ordering point (drain + local L1D invalidate, no top-level
+handshake) while `GPU`/`SYS` fences continue through the top-level single
+outstanding L2 drain/writeback and all-CU L1D invalidation handshake. The
+public counters `smsp__membar_gpu_ops`/`wait_cycles` therefore distinguish
+CTA from GPU/SYS fences in this profile. Default-profile fence behavior and
+all v1 atomics are unchanged.
+
+**Model and bounded gaps.** The independent operational store-buffer model
+`tests/litmus/weak_model.py` exhaustively enumerates permitted outcomes for
+MP/SB/IRIW and seeded random programs, and `tests/litmus/weak_cases.py`
+emits matching AISA programs. This slice is **not** a production weak/TSO
+model: it is single-CU with a single shared write-through L1 and one L2 point
+of coherence, so the classical IRIW disagreement (`r1=1,r2=0,r3=1,r4=0`) is
+forbidden even in relaxed mode (the narrower multi-copy-atomic behavior is an
+honest gap relative to the v2 spec's general weak model). Stores are FIFO
+ordered per warp (TSO-like store-store order), so MP's relaxed weak outcome
+`flag=1,data=0` is not produced; the demonstrated weak-only witness is SB
+`(0,0)` with relaxed stores. Scoped 64-bit load/store, sub-word/128-bit
+widths, `.S64` scoped atomics, and multi-CU/multi-slice visibility are
+rejected/out of scope. `SYS` equals `GPU` in this single-device domain.
+Evidence is in [`06-verification.md`](06-verification.md) §9.
 
 ### 3.4a Bounded coherent I/O invalidation and fence broadcast (G4.4.4a)
 
@@ -2012,13 +2096,21 @@ attachment-atomic API. Evidence is in `docs/06-verification.md` §9 and
 
 ## 6. Current RTL gaps
 `MEMBAR`/`FENCE` has a bounded CTA/GPU/SYS request/flush path and passes the
-RTL MP/SB gate (§3.4); all scopes still take the conservative GPU handshake.
-The RTL still has no weak-model visibility (no store buffers or scope-aware per-line windows), no class-7
-scoped `LDG`/`STG`/`ATOM`/`RED`/`ATOMS` decode, and GPU/SYS fences invalidate
-L1Ds and flush the whole L2 rather than tracking per-line ownership.
-Sub-word/16-byte atomics and SoC-scope atomicity are phase 2; 64-bit global
-and shared atomics cover all eight selectors (`.U64`/`.S64` MIN/MAX). No
-`LDGSTS`, `LDL`/`STL`. The
+RTL MP/SB gate (§3.4). The **default** profile still takes the conservative
+GPU handshake for all scopes, has no store buffers or visibility windows, and
+faults class-7 scoped `LDG`/`STG`/`ATOM`/`RED`/`ATOMS`; GPU/SYS fences
+invalidate L1Ds and flush the whole L2 rather than tracking per-line
+ownership. The opt-in `AURORA_WEAK_MEM=1` profile (§3.4b) closes a bounded
+slice of this gap (class-7 decode, two-entry per-warp FIFO store buffer,
+release drain, acquire local-L1D invalidation and local CTA vs top-level
+GPU/SYS fence points) but is not a full production weak/TSO memory model: it
+is single-CU / physical / default-L2 only, forbids IRIW disagreement through
+its single coherence point, keeps per-warp store order (no MP relaxed
+store-store reordering witness), supports only 32-bit scoped load/store and
+existing 32/64-bit atomics, and retains all device-scope atomics on the
+serialized L2/LSU SC RMW path. Sub-word/16-byte atomics and SoC-scope
+atomicity are phase 2; 64-bit global and shared atomics cover all eight
+selectors (`.U64`/`.S64` MIN/MAX). No `LDGSTS`, `LDL`/`STL`. The
 coalescer (§3.2) groups naturally aligned 4-byte, 8-byte and 16-byte global
 accesses (global 128-bit vector only) and serialises same-word store groups;
 1/2-byte and unaligned accesses are word-split/fallback on the serialised lane

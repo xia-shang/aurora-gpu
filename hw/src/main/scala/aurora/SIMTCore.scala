@@ -106,6 +106,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
     // invalidates the non-coherent L1Ds and pulses `gpuFenceAck`.
     val gpuFenceReq = Output(Bool())
     val gpuFenceAck = Input(Bool())
+    /** G5.xd opt-in weak-memory slice: one-cycle local L1D visibility
+      * invalidate for acquire operations and CTA-scope fences. Not a CU block
+      * port (CU consumes it internally on the L1D flush input). */
+    val weakLocalFlush = Output(Bool())
 
     val clockCount = Input(UInt(64.W))
     /** Runtime enable for the lane coalescer (host CSR `COALESCE_CTL`). Only
@@ -396,6 +400,49 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val mXlPaddr = RegInit(VecInit(Seq.fill(NS)(0.U(c.addrBits.W))))
   val mBankCounted = RegInit(VecInit(Seq.fill(NS)(false.B)))
 
+  // G5.xd opt-in bounded weak-ordering/visibility slice state. None of these
+  // registers (or helper state machines) are elaborated in the default build.
+  val weakOn = c.weakMemory
+  val WeakBufDepth = 2
+  class WeakStoreEntry extends Bundle {
+    val valid = Bool()
+    val laneMask = UInt(L.W)
+    val addr = Vec(L, UInt(c.addrBits.W))
+    val data = Vec(L, UInt(32.W))
+    val typ = UInt(3.W)
+    val scope = UInt(2.W)
+  }
+  val weakBuf = if (weakOn) Some(RegInit(VecInit(Seq.fill(W)(
+    VecInit(Seq.fill(WeakBufDepth)(0.U.asTypeOf(new WeakStoreEntry)))))))
+    else None
+  val weakDrainReq = if (weakOn) Some(RegInit(VecInit(Seq.fill(W)(false.B)))) else None
+  val weakDrainActive = if (weakOn) Some(RegInit(false.B)) else None
+  val weakDrainWarp = if (weakOn) Some(RegInit(0.U(log2Ceil(W).W))) else None
+  val weakDrainSlot = if (weakOn) Some(RegInit(0.U(SlotIdxW.W))) else None
+  val weakSyncPending = if (weakOn) Some(RegInit(VecInit(Seq.fill(W)(false.B)))) else None
+  val weakSyncReady = if (weakOn) Some(RegInit(VecInit(Seq.fill(W)(false.B)))) else None
+  val weakSyncActive = if (weakOn) Some(RegInit(false.B)) else None
+  val weakSyncWarp = if (weakOn) Some(RegInit(0.U(log2Ceil(W).W))) else None
+  val weakSyncHold = if (weakOn) Some(RegInit(0.U(3.W))) else None
+  val weakFenceScope = if (weakOn) Some(RegInit(0.U(2.W))) else None
+  val weakFenceOrder = if (weakOn) Some(RegInit(0.U(2.W))) else None
+  val weakFencePhase = if (weakOn) Some(RegInit(0.U(2.W))) else None
+  val weakFenceHold = if (weakOn) Some(RegInit(0.U(3.W))) else None
+  val mDrain = if (weakOn) Some(RegInit(VecInit(Seq.fill(NS)(false.B)))) else None
+  val weakDrainDonePulse = WireDefault(false.B)
+  val weakLocalFlushWire = WireDefault(false.B)
+  io.weakLocalFlush := weakLocalFlushWire
+  // Bound the combined weak-control state into the generic memory admission
+  // gate so drains/syncs cannot collide with a decoded memory allocation.
+  val weakMemBusy = if (weakOn) {
+    weakDrainReq.get.asUInt.orR || weakDrainActive.get ||
+      weakSyncPending.get.asUInt.orR || weakSyncActive.get
+  } else false.B
+  val weakPendingAll = if (weakOn) {
+    ((0 until W).map(w => weakBuf.get(w)(0).valid ||
+      weakBuf.get(w)(1).valid).reduce(_ || _)) || weakDrainActive.get
+  } else false.B
+
   // Warps parked because they decoded a memory instruction while no slot could
   // accept it. Cleared when any slot retires.
   val memBlocked = RegInit(VecInit(Seq.fill(W)(false.B)))
@@ -681,6 +728,25 @@ class SIMTCore(c: AuroraConfig) extends Module {
       mPhase(s) := 0.U
       mXlValid(s) := false.B
       mBankCounted(s) := false.B
+      if (weakOn) { mDrain.get(s) := false.B }
+    }
+    if (weakOn) {
+      for (w <- 0 until W) {
+        for (d <- 0 until WeakBufDepth) {
+          weakBuf.get(w)(d) := 0.U.asTypeOf(new WeakStoreEntry)
+        }
+        weakDrainReq.get(w) := false.B
+        weakSyncPending.get(w) := false.B
+        weakSyncReady.get(w) := false.B
+      }
+      weakDrainActive.get := false.B
+      weakDrainWarp.get := 0.U
+      weakDrainSlot.get := 0.U
+      weakSyncActive.get := false.B
+      weakSyncWarp.get := 0.U
+      weakSyncHold.get := 0.U
+      weakFencePhase.get := 0.U
+      weakFenceHold.get := 0.U
     }
     texActive := false.B
     texIssued := false.B
@@ -735,6 +801,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val noOpenRegions = VecInit((0 until W).map(w => maskDepth(w) === 0.U)).asUInt.andR
   when(started && !doneReg && !io.launch.fire && !lsuBusy && !tmuBusyAny &&
     !gInflight && !sInflight && !ckptFreeze && !io.ckptReq &&
+    !weakPendingAll &&
     (faultReg || (allZero && noOpenRegions && state =/= sPath))) {
     doneReg := true.B
   }
@@ -1335,20 +1402,40 @@ class SIMTCore(c: AuroraConfig) extends Module {
       Mux(d.rb === 0.U, 0.U(32.W), uregs(w)(d.rb(3, 0))))
   }
 
+  // G5.xd opt-in class-7 scoped-memory decode normalization. The default
+  // build keeps these opcodes decoded as SYS/illegal (fault code 1); the
+  // weakMemory profile maps ops 16..20 onto the existing memory execution
+  // path with explicit scope/order metadata.
+  val scopedMemDecode = if (weakOn) {
+    d.cls === ISA.CLS_SYS.U &&
+      d.opBase >= ISA.Sys.SCOPED_LDG.U &&
+      d.opBase <= ISA.Sys.SCOPED_ATOMS.U
+  } else false.B
+  val scopedScope = Cat(d.absA, d.negA)
+  val scopedOrder = Cat(d.absB, d.negB)
+  val scopedMappedOp = MuxLookup(d.opBase, 0.U(5.W))(Seq(
+    ISA.Sys.SCOPED_LDG.U -> ISA.Mem.LDG.U(5.W),
+    ISA.Sys.SCOPED_STG.U -> ISA.Mem.STG.U(5.W),
+    ISA.Sys.SCOPED_ATOM.U -> ISA.Mem.ATOM.U(5.W),
+    ISA.Sys.SCOPED_RED.U -> ISA.Mem.RED.U(5.W),
+    ISA.Sys.SCOPED_ATOMS.U -> ISA.Mem.ATOMS.U(5.W)))
+  val execCls = Mux(scopedMemDecode, ISA.CLS_MEM.U, d.cls)
+  val execOpBase = Mux(scopedMemDecode, scopedMappedOp, d.opBase)
   // A memory instruction decoded while no LSU slot can accept it is parked
   // (the warp is re-fetched when a slot frees). It does not retire and is not
   // counted as an executed instruction. Admission is also blocked while a
   // fence owns the LSU, while an atomic is live, and for a new atomic unless
   // every slot has drained (atomics keep single-outstanding semantics).
-  val memAtomicDecode = d.cls === ISA.CLS_MEM.U &&
-    (d.opBase === ISA.Mem.ATOM.U || d.opBase === ISA.Mem.RED.U ||
-      d.opBase === ISA.Mem.ATOMS.U)
+  val memAtomicDecode = execCls === ISA.CLS_MEM.U &&
+    (execOpBase === ISA.Mem.ATOM.U || execOpBase === ISA.Mem.RED.U ||
+      execOpBase === ISA.Mem.ATOMS.U)
   val memAtomicActive = (0 until NS).map(s => mValid(s) && mAtomic(s))
     .reduce(_ || _)
   val memSlotFull = mValid.asUInt.andR
   val memAdmitBlocked = fenceActive || memSlotFull || memAtomicActive ||
-    (memAtomicDecode && anySlotValid)
-  val memBusyReject = memAdmitBlocked && d.cls === ISA.CLS_MEM.U && isMemOp(d.opBase)
+    (memAtomicDecode && anySlotValid) || weakMemBusy
+  val memBusyReject = memAdmitBlocked && execCls === ISA.CLS_MEM.U &&
+    isMemOp(execOpBase)
   val texBusyReject = texBusyForWarp && d.cls === ISA.CLS_TEX.U
   val execValid = state === sExec && !memBusyReject && !texBusyReject
   when(execValid) {
@@ -2606,7 +2693,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   }
 
   when(state === sExec) {
-    switch(d.cls) {
+    switch(execCls) {
       is(ISA.CLS_ALU.U) {
         when(d.opBase === ISA.Alu.IMAD_WIDE.U) {
           val bad = d.immForm || d.rdUni || !pairOk(d.rd, false.B) ||
@@ -2757,23 +2844,50 @@ class SIMTCore(c: AuroraConfig) extends Module {
             }.otherwise {
               // A fence owns the whole LSU: it waits until every wiring slot
               // has drained. If another access is in flight, park this warp and
-              // retry; otherwise start the bounded GPU flush wait, which
-              // provides the proven PC/scoreboard retire path.  The opt-in
-              // multi-slice profile also waits for all texture slices to drain.
+              // retry; otherwise start the bounded ordering point. The weak
+              // profile makes RELAXED a no-op, implements one-sided ACQ/REL,
+              // drains the issuing warp's store buffer for release, pulses a
+              // local L1D visibility invalidate for CTA-acquire, and uses the
+              // top-level L2 flush + L1D invalidate handshake for GPU/SYS.
               val fenceLsuBusy =
                 if (c.tmuSlices > 1) lsuBusy || tmuBusyAny else lsuBusy
-              when(fenceLsuBusy) {
-                memBlocked(w) := true.B
-                state := sIdle
-              }.otherwise {
-                fenceActive := true.B
-                fenceWarp := w
-                fenceReq(w) := true.B
-                fenceHold(w) := 32767.U
-                fenceDbgSeen := fenceDbgSeen | 1.U
-                sbDispatch(w) := true.B
-                pc(w) := nextPc
-                state := sIdle
+              if (weakOn) {
+                val fenceOrder = d.imm.asUInt(4, 3)
+                when(fenceLsuBusy) {
+                  memBlocked(w) := true.B
+                  state := sIdle
+                }.elsewhen(fenceOrder === 1.U) {
+                  // MEMBAR.RELAXED.<scope>: legal, orders nothing.
+                  pc(w) := nextPc
+                  state := sIdle
+                }.otherwise {
+                  fenceActive := true.B
+                  fenceWarp := w
+                  fenceReq(w) := false.B
+                  fenceHold(w) := 32767.U
+                  weakFenceScope.get := scope
+                  weakFenceOrder.get := fenceOrder
+                  weakFencePhase.get := 0.U
+                  weakFenceHold.get := 0.U
+                  fenceDbgSeen := fenceDbgSeen | 1.U
+                  sbDispatch(w) := true.B
+                  pc(w) := nextPc
+                  state := sIdle
+                }
+              } else {
+                when(fenceLsuBusy) {
+                  memBlocked(w) := true.B
+                  state := sIdle
+                }.otherwise {
+                  fenceActive := true.B
+                  fenceWarp := w
+                  fenceReq(w) := true.B
+                  fenceHold(w) := 32767.U
+                  fenceDbgSeen := fenceDbgSeen | 1.U
+                  sbDispatch(w) := true.B
+                  pc(w) := nextPc
+                  state := sIdle
+                }
               }
             }
           }
@@ -3001,12 +3115,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }
       }
       is(ISA.CLS_MEM.U) {
-        when(d.opBase === ISA.Mem.PREFETCH.U || d.opBase === ISA.Mem.CCTL.U) {
+        when(execOpBase === ISA.Mem.PREFETCH.U || execOpBase === ISA.Mem.CCTL.U) {
           pc(w) := nextPc
           state := sIdle
-        }.elsewhen(isMemOp(d.opBase)) {
-          val isAtomic = d.opBase === ISA.Mem.ATOM.U ||
-            d.opBase === ISA.Mem.RED.U || d.opBase === ISA.Mem.ATOMS.U
+        }.elsewhen(isMemOp(execOpBase)) {
+          val isAtomic = execOpBase === ISA.Mem.ATOM.U ||
+            execOpBase === ISA.Mem.RED.U || execOpBase === ISA.Mem.ATOMS.U
           // The atomic selector shares imm18[2:0] with the byte offset, so
           // bits 17:3 must be zero (docs/01-isa.md §6).  Global 32-bit
           // ATOM/RED/ATOMS support every selector; the bounded 64-bit global
@@ -3032,18 +3146,18 @@ class SIMTCore(c: AuroraConfig) extends Module {
           // The dedicated 64-bit shared opcodes (18/19) are stores/loads just
           // like the `.U64` forms of the ordinary opcodes: they share the
           // 8-byte, even-pair and shared-space rules.
-          val isStoreOp = d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.ST.U ||
-            d.opBase === ISA.Mem.STS.U || d.opBase === ISA.Mem.STS64.U
-          val isLoadOp = d.opBase === ISA.Mem.LDG.U || d.opBase === ISA.Mem.LD.U ||
-            d.opBase === ISA.Mem.LDS.U || d.opBase === ISA.Mem.LDS64.U ||
-            d.opBase === ISA.Mem.LDC.U
-          val isGlobalBaseOp = d.opBase === ISA.Mem.LDG.U ||
-            d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.LD.U ||
-            d.opBase === ISA.Mem.ST.U || d.opBase === ISA.Mem.ATOM.U ||
-            d.opBase === ISA.Mem.RED.U
-          val isScalarBaseOp = d.opBase === ISA.Mem.LDS.U ||
-            d.opBase === ISA.Mem.STS.U || d.opBase === ISA.Mem.LDS64.U ||
-            d.opBase === ISA.Mem.STS64.U || d.opBase === ISA.Mem.ATOMS.U
+          val isStoreOp = execOpBase === ISA.Mem.STG.U || execOpBase === ISA.Mem.ST.U ||
+            execOpBase === ISA.Mem.STS.U || execOpBase === ISA.Mem.STS64.U
+          val isLoadOp = execOpBase === ISA.Mem.LDG.U || execOpBase === ISA.Mem.LD.U ||
+            execOpBase === ISA.Mem.LDS.U || execOpBase === ISA.Mem.LDS64.U ||
+            execOpBase === ISA.Mem.LDC.U
+          val isGlobalBaseOp = execOpBase === ISA.Mem.LDG.U ||
+            execOpBase === ISA.Mem.STG.U || execOpBase === ISA.Mem.LD.U ||
+            execOpBase === ISA.Mem.ST.U || execOpBase === ISA.Mem.ATOM.U ||
+            execOpBase === ISA.Mem.RED.U
+          val isScalarBaseOp = execOpBase === ISA.Mem.LDS.U ||
+            execOpBase === ISA.Mem.STS.U || execOpBase === ISA.Mem.LDS64.U ||
+            execOpBase === ISA.Mem.STS64.U || execOpBase === ISA.Mem.ATOMS.U
           // G2.10 bounds 128-bit memory to the global LDG/STG/LD/ST forms;
           // shared (LDS/STS), constant-bank (LDC) and async 128-bit forms
           // fault loudly with ILLEGAL_INSTRUCTION.
@@ -3066,20 +3180,67 @@ class SIMTCore(c: AuroraConfig) extends Module {
             (!isScalarBaseOp || !d.raUni || d.ra <= 15.U)
           // 64-bit atomics use aligned even pairs: destination old value for
           // ATOM/ATOMS, operand for every form, and CAS compare value.
-          val atomicHasRd = d.opBase === ISA.Mem.ATOM.U ||
-            d.opBase === ISA.Mem.ATOMS.U
+          val atomicHasRd = execOpBase === ISA.Mem.ATOM.U ||
+            execOpBase === ISA.Mem.ATOMS.U
           val atomicWideOk = !isAtomic64 || (
             (!atomicHasRd ||
               (!d.rdUni && !d.rd(0) && d.rd <= 30.U)) &&
             pairOk(d.rb, d.rbUni) &&
             (!(atomicSel === AtomOp.CAS.U) || pairOk(d.rc, false.B)))
-          when(!windowOk || !baseOk || !atomicWideOk || badWide128) {
-            faultThis := true.B
-            faultCodeThis := 1.U
-          }.elsewhen(badAtomic || badAtomic64 || badAtomicOffset) {
-            faultThis := true.B
-            faultCodeThis := 1.U
-          }.otherwise {
+          val scopedLoadOp = scopedMemDecode &&
+            d.opBase === ISA.Sys.SCOPED_LDG.U
+          val scopedStoreOp = scopedMemDecode &&
+            d.opBase === ISA.Sys.SCOPED_STG.U
+          val scopedAtomicOp = scopedMemDecode && (
+            d.opBase === ISA.Sys.SCOPED_ATOM.U ||
+              d.opBase === ISA.Sys.SCOPED_RED.U ||
+              d.opBase === ISA.Sys.SCOPED_ATOMS.U)
+          val scopedLoadStore = scopedMemDecode &&
+            (scopedLoadOp || scopedStoreOp)
+          // The bounded slice supports 32-bit scoped loads/stores and the
+          // existing 32/64-bit scoped atomics; other widths/scopes/orders
+          // fault loudly (code 1).
+          val scopedWidthOk = !scopedLoadStore ||
+            d.typ === ISA.TYP_U32.U || d.typ === ISA.TYP_S32.U
+          val scopedOrderOk = !scopedLoadOp && !scopedStoreOp ||
+            (scopedLoadOp && scopedOrder <= 1.U) ||
+            (scopedStoreOp && (scopedOrder === 0.U || scopedOrder === 2.U))
+          val scopedFieldBad = scopedMemDecode && (
+            d.sat || d.immForm || scopedScope > 2.U || !scopedOrderOk)
+          val scopedLoadStoreBad = scopedLoadStore && (
+            !scopedWidthOk || d.rdUni || d.rc =/= 0.U ||
+              (scopedStoreOp && d.rd =/= 0.U) || !scopedOrderOk)
+          val scopedAtomicBad = scopedAtomicOp && (
+            ((d.opBase === ISA.Sys.SCOPED_ATOM.U ||
+              d.opBase === ISA.Sys.SCOPED_ATOMS.U) && d.rdUni) ||
+              (d.opBase === ISA.Sys.SCOPED_RED.U &&
+                (d.rd =/= 0.U || d.rdUni)))
+          val scopedBad = scopedMemDecode &&
+            (scopedFieldBad || scopedLoadStoreBad || scopedAtomicBad)
+          val weakBaseFault = !windowOk || !baseOk || !atomicWideOk ||
+            badWide128 || scopedBad
+          val weakAtomicFault = badAtomic || badAtomic64 || badAtomicOffset
+          // The opt-in weak profile inserts buffered-store / release-drain /
+          // acquire-visibility steps before the shared memory-slot path.
+          val scopedRelaxedStore = if (weakOn) {
+            scopedStoreOp && scopedOrder === 0.U
+          } else false.B
+          val scopedNeedsRelease = if (weakOn) {
+            scopedMemDecode && (scopedOrder === 2.U || scopedOrder === 3.U)
+          } else false.B
+          val scopedNeedsAcquire = if (weakOn) {
+            scopedMemDecode && (scopedOrder === 1.U || scopedOrder === 3.U)
+          } else false.B
+          val weakBufEmptyW = if (weakOn) {
+            !weakBuf.get(w)(0).valid && !weakBuf.get(w)(1).valid
+          } else true.B
+          val weakBufFullW = if (weakOn) {
+            weakBuf.get(w)(0).valid && weakBuf.get(w)(1).valid
+          } else false.B
+          val weakAcqReadyW = if (weakOn) weakSyncReady.get(w) else true.B
+          val weakDrainActiveW = if (weakOn) weakDrainActive.get else false.B
+          val weakDrainReqW = if (weakOn) weakDrainReq.get(w) else false.B
+          def normalMemPath(): Unit = {
             when(memAdmitBlocked) {
               // No slot can take this access (or atomics/fences need the whole
               // LSU): park this warp and retry once a slot retires.
@@ -3088,12 +3249,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
             }.otherwise {
             val allocSlot = PriorityEncoder(
               VecInit((0 until NS).map(s => !mValid(s)))).pad(SlotIdxW)
-            val isStore = d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.ST.U ||
-              d.opBase === ISA.Mem.STS.U || d.opBase === ISA.Mem.STS64.U
-            val isShared = d.opBase === ISA.Mem.LDS.U || d.opBase === ISA.Mem.LDS64.U ||
-              d.opBase === ISA.Mem.STS.U || d.opBase === ISA.Mem.STS64.U ||
-              d.opBase === ISA.Mem.ATOMS.U
-            val isConst = d.opBase === ISA.Mem.LDC.U
+            val isStore = execOpBase === ISA.Mem.STG.U || execOpBase === ISA.Mem.ST.U ||
+              execOpBase === ISA.Mem.STS.U || execOpBase === ISA.Mem.STS64.U
+            val isShared = execOpBase === ISA.Mem.LDS.U || execOpBase === ISA.Mem.LDS64.U ||
+              execOpBase === ISA.Mem.STS.U || execOpBase === ISA.Mem.STS64.U ||
+              execOpBase === ISA.Mem.ATOMS.U
+            val isConst = execOpBase === ISA.Mem.LDC.U
             val off32 = Mux(isAtomic, 0.U(32.W), imm32)
             val off64 = Mux(isAtomic, 0.U(64.W), d.imm.pad(64).asUInt)
             val badAlign = Wire(Vec(L, Bool()))
@@ -3145,6 +3306,23 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 (d.typ === ISA.TYP_U64.U && addr(2, 0) =/= 0.U) ||
                   (d.typ === ISA.TYP_128.U && addr(3, 0) =/= 0.U))
             }
+            // Same-word own-store coherence: a load from this warp that
+            // overlaps a buffered relaxed store drains that store first (a
+            // per-warp FIFO, so all older entries drain ahead of it).
+            val weakLoadWordHit = if (weakOn) {
+              val hitByEntry = (0 until WeakBufDepth).map { di =>
+                val ent = weakBuf.get(w)(di)
+                val entAny = (0 until L).map { j =>
+                  ent.laneMask(j) && (0 until L).map { l =>
+                    execMask(l) &&
+                      ent.addr(j)(c.addrBits - 1, 2) ===
+                        addrNow(l)(c.addrBits - 1, 2)
+                  }.reduce(_ || _)
+                }.reduce(_ || _)
+                ent.valid && entAny
+              }.reduce(_ || _)
+              isLoadOp && !isAtomic && !isShared && !isConst && hitByEntry
+            } else false.B
             if (c.smemBytes >= 4) {
               val smemWordsTouched = MuxLookup(d.typ, 1.U(3.W))(
                 Seq(6.U -> 2.U(3.W), 7.U -> 4.U(3.W)))
@@ -3163,7 +3341,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 when(capped > smemHighWater) { smemHighWater := capped }
               }
             }
-            mOp(allocSlot) := d.opBase
+            mOp(allocSlot) := execOpBase
             mRd(allocSlot) := d.rd
             mRdUni(allocSlot) := d.rdUni
             mTyp(allocSlot) := d.typ
@@ -3174,7 +3352,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
             mAtomicSigned(allocSlot) := d.typ(0) || (isWide64 && d.sat)
             mLane(allocSlot) := 0.U
             mWord(allocSlot) := 0.U
-            when(badAlign.reduce(_ || _)) {
+            when(weakLoadWordHit) {
+              if (weakOn) {
+                when(!weakDrainActive.get && !weakDrainReq.get(w)) {
+                  weakDrainReq.get(w) := true.B
+                }
+              }
+              memBlocked(w) := true.B
+              state := sIdle
+            }.elsewhen(badAlign.reduce(_ || _)) {
               val firstBad = PriorityEncoder(badAlign.asUInt)
               faultThis := true.B
               faultCodeThis := 2.U
@@ -3192,9 +3378,82 @@ class SIMTCore(c: AuroraConfig) extends Module {
               mXlValid(allocSlot) := false.B
               mXlPaddr(allocSlot) := 0.U
               mBankCounted(allocSlot) := false.B
+              if (weakOn) {
+                mDrain.get(allocSlot) := false.B
+                when(scopedNeedsAcquire) { weakSyncReady.get(w) := false.B }
+              }
               sbDispatch(w) := true.B
             }
             state := sIdle
+            }
+          }
+          if (weakOn) {
+            when(weakBaseFault) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+            }.elsewhen(weakAtomicFault) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+            }.elsewhen(scopedRelaxedStore) {
+              when(execMask === 0.U) {
+                pc(w) := nextPc
+                state := sIdle
+              }.elsewhen(memAdmitBlocked) {
+                memBlocked(w) := true.B
+                state := sIdle
+              }.elsewhen(weakBufFullW) {
+                when(!weakDrainActiveW && !weakDrainReqW) {
+                  weakDrainReq.get(w) := true.B
+                }
+                memBlocked(w) := true.B
+                state := sIdle
+              }.otherwise {
+                val entryWire = Wire(new WeakStoreEntry)
+                entryWire.valid := true.B
+                entryWire.laneMask := execMask
+                entryWire.typ := d.typ
+                entryWire.scope := scopedScope
+                val bufOff64 = d.imm.pad(64).asUInt
+                for (l <- 0 until L) {
+                  val lo = Mux(execColActive, colRole(0, l),
+                    srcVal(d.ra, d.raUni, l))
+                  val hi = Mux(execColActive, colRole(1, l),
+                    srcVal(d.ra + 1.U, d.raUni, l))
+                  val a64 = Cat(hi, lo) + bufOff64
+                  entryWire.addr(l) := a64(c.addrBits - 1, 0)
+                  entryWire.data(l) := Mux(execColActive, colRole(2, l),
+                    srcVal(d.rb, d.rbUni, l))
+                }
+                when(!weakBuf.get(w)(0).valid) {
+                  weakBuf.get(w)(0) := entryWire
+                }.otherwise {
+                  weakBuf.get(w)(1) := entryWire
+                }
+                pc(w) := nextPc
+                state := sIdle
+              }
+            }.elsewhen(scopedNeedsRelease && !weakBufEmptyW) {
+              when(!weakDrainActiveW && !weakDrainReqW) {
+                weakDrainReq.get(w) := true.B
+              }
+              memBlocked(w) := true.B
+              state := sIdle
+            }.elsewhen(scopedNeedsAcquire && !weakAcqReadyW) {
+              weakSyncPending.get(w) := true.B
+              memBlocked(w) := true.B
+              state := sIdle
+            }.otherwise {
+              normalMemPath()
+            }
+          } else {
+            when(weakBaseFault) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+            }.elsewhen(weakAtomicFault) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+            }.otherwise {
+              normalMemPath()
             }
           }
         }.otherwise {
@@ -3403,10 +3662,26 @@ class SIMTCore(c: AuroraConfig) extends Module {
       // because their slots are no longer valid.
       for (s <- 0 until NS) { mValid(s) := false.B; mBusy(s) := false.B }
       fenceActive := false.B
+      if (weakOn) {
+        for (w <- 0 until W) {
+          for (d <- 0 until WeakBufDepth) {
+            weakBuf.get(w)(d).valid := false.B
+          }
+          weakDrainReq.get(w) := false.B
+          weakSyncPending.get(w) := false.B
+          weakSyncReady.get(w) := false.B
+        }
+        weakDrainActive.get := false.B
+        weakSyncActive.get := false.B
+        weakSyncHold.get := 0.U
+        weakFencePhase.get := 0.U
+        weakFenceHold.get := 0.U
+        for (s <- 0 until NS) { mDrain.get(s) := false.B }
+      }
       state := sIdle
     }
 
-    when(wrEn && !faultThis && d.cls =/= ISA.CLS_MEM.U) {
+    when(wrEn && !faultThis && execCls =/= ISA.CLS_MEM.U) {
       when(wrPair) {
         if (c.rfBanks > 1) {
           // Banked RF: even/odd pair words are different banks, so both
@@ -3427,8 +3702,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
     // PC advance for non-control, non-memory, non-branching instructions.
     // TEX/TLD advance in sTex when the TMU returns (or parks if it is busy);
     // advancing here would retire the instruction before sampling completes.
-    when(!faultThis && d.cls =/= ISA.CLS_CTRL.U && d.cls =/= ISA.CLS_MEM.U &&
-      d.cls =/= ISA.CLS_MMA.U && d.cls =/= ISA.CLS_TEX.U && !wrEn &&
+    when(!faultThis && execCls =/= ISA.CLS_CTRL.U && execCls =/= ISA.CLS_MEM.U &&
+      execCls =/= ISA.CLS_MMA.U && execCls =/= ISA.CLS_TEX.U && !wrEn &&
       !alu64IterStart && !scalarExportHold) {
       pc(w) := nextPc
       state := sIdle
@@ -3779,6 +4054,64 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // operations are ordered too. The wait is bounded by the 16-bit timeout and
   // by the L2 geometry (docs/13 G4.3).
   val fenceDone = WireDefault(false.B)
+  if (weakOn) {
+    val fw = fenceWarp
+    val fScope = weakFenceScope.get
+    val fOrder = weakFenceOrder.get
+    val fRelease = fOrder === 0.U || fOrder === 3.U
+    val fAcquire = fOrder === 0.U || fOrder === 2.U
+    val ownBufEmpty = !weakBuf.get(fw)(0).valid &&
+      !weakBuf.get(fw)(1).valid
+    val timeout = fenceHold(fw) === 0.U
+    val weakFenceFinish = WireDefault(false.B)
+    when(fenceActive && !faultReg) {
+      fenceDbgSeen := fenceDbgSeen | 2.U
+      when(!timeout) { fenceHold(fw) := fenceHold(fw) - 1.U }
+      switch(weakFencePhase.get) {
+        is(0.U) {
+          when(fRelease && !ownBufEmpty) {
+            when(!weakDrainActive.get && !weakDrainReq.get(fw)) {
+              weakDrainReq.get(fw) := true.B
+            }
+          }.otherwise {
+            weakFencePhase.get := 1.U
+            weakFenceHold.get := 3.U
+          }
+        }
+        is(1.U) {
+          when(fScope === 0.U && fAcquire) {
+            when(weakFenceHold.get === 3.U) {
+              weakLocalFlushWire := true.B
+              weakFenceHold.get := weakFenceHold.get - 1.U
+            }.elsewhen(weakFenceHold.get === 0.U) {
+              weakFencePhase.get := 2.U
+            }.otherwise {
+              weakFenceHold.get := weakFenceHold.get - 1.U
+            }
+          }.otherwise {
+            weakFencePhase.get := 2.U
+          }
+        }
+        is(2.U) {
+          when(fScope === 0.U) {
+            weakFenceFinish := true.B
+          }.otherwise {
+            io.gpuFenceReq := true.B
+            fenceDbgSeen := fenceDbgSeen | 4.U
+            when(io.gpuFenceAck) { weakFenceFinish := true.B }
+          }
+        }
+      }
+      when(timeout || weakFenceFinish) {
+        fenceReq(fw) := false.B
+        fenceHold(fw) := 0.U
+        fenceActive := false.B
+        weakFencePhase.get := 0.U
+        weakFenceHold.get := 0.U
+        fenceDone := true.B
+      }
+    }
+  } else {
   when(fenceActive && !faultReg) {
     val mw = fenceWarp
     io.gpuFenceReq := fenceReq(mw)
@@ -3793,6 +4126,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }.otherwise {
       fenceHold(mw) := fenceHold(mw) - 1.U
     }
+  }
   }
 
   // Memory state machines ----------------------------------------------------
@@ -3820,6 +4154,107 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
   }
 
+  if (weakOn) {
+    // Bounded weak-memory store-buffer drain engine: moves the oldest
+    // buffered store instruction into a free LSU slot and runs the normal
+    // per-lane store lane walk to the L1D/L2 path. Completion shifts the
+    // per-warp FIFO and releases parked warps/fences.
+    val drainReqVec = weakDrainReq.get
+    val freeSlotVec = VecInit((0 until NS).map(s => !mValid(s)))
+    val freeSlotAny = freeSlotVec.asUInt.orR
+    val freeSlotSel = PriorityEncoder(freeSlotVec.asUInt).pad(SlotIdxW)
+    val wSel = PriorityEncoder(drainReqVec.asUInt).pad(log2Ceil(W))
+    val ent = weakBuf.get(wSel)(0)
+    when(!weakDrainActive.get && drainReqVec.asUInt.orR &&
+      freeSlotAny && !faultReg) {
+      when(ent.valid) {
+        mValid(freeSlotSel) := true.B
+        mWarp(freeSlotSel) := wSel
+        mOp(freeSlotSel) := ISA.Mem.STG.U
+        mRd(freeSlotSel) := 0.U
+        mRdUni(freeSlotSel) := false.B
+        mTyp(freeSlotSel) := ent.typ
+        mAddr(freeSlotSel) := ent.addr
+        mStore(freeSlotSel) := ent.data
+        for (l <- 0 until L) {
+          for (k <- 0 until 4) {
+            mStoreW(freeSlotSel)(l)(k) := 0.U
+            mLdW(freeSlotSel)(l)(k) := 0.U
+          }
+          mStoreW(freeSlotSel)(l)(0) := ent.data(l)
+          mCmp(freeSlotSel)(l) := 0.U
+          mLd(freeSlotSel)(l) := 0.U
+          mExec(freeSlotSel)(l) := ent.laneMask(l)
+          mServed(freeSlotSel)(l) := false.B
+        }
+        mLane(freeSlotSel) := 0.U
+        mWord(freeSlotSel) := 0.U
+        mBusy(freeSlotSel) := false.B
+        mIsShared(freeSlotSel) := false.B
+        mIsConst(freeSlotSel) := false.B
+        mAtomic(freeSlotSel) := false.B
+        mAtomicOp(freeSlotSel) := 0.U
+        mAtomicSigned(freeSlotSel) := false.B
+        mInst(freeSlotSel) := 0.U
+        mPhase(freeSlotSel) := 0.U
+        mXlValid(freeSlotSel) := false.B
+        mXlPaddr(freeSlotSel) := 0.U
+        mBankCounted(freeSlotSel) := false.B
+        mDrain.get(freeSlotSel) := true.B
+        weakDrainReq.get(wSel) := false.B
+        weakDrainActive.get := true.B
+        weakDrainWarp.get := wSel
+        weakDrainSlot.get := freeSlotSel
+      }.otherwise {
+        weakDrainReq.get(wSel) := false.B
+      }
+    }
+    val drainSlot = weakDrainSlot.get
+    val drainSlotDone = weakDrainActive.get && mValid(drainSlot) &&
+      mDrain.get(drainSlot) && finishGrant(drainSlot)
+    when(drainSlotDone) {
+      val dw = weakDrainWarp.get
+      weakBuf.get(dw)(0) := weakBuf.get(dw)(1)
+      weakBuf.get(dw)(1) := 0.U.asTypeOf(new WeakStoreEntry)
+      weakDrainActive.get := false.B
+      weakDrainDonePulse := true.B
+    }
+    // Bounded acquire local-L1D visibility sync: pulse the CU-local L1D
+    // invalidate, wait a small fixed drain window, then mark the requesting
+    // warp ready to re-execute its acquire operation.
+    when(!weakSyncActive.get && weakSyncPending.get.asUInt.orR) {
+      val sw = PriorityEncoder(weakSyncPending.get.asUInt)
+        .pad(log2Ceil(W))
+      weakSyncActive.get := true.B
+      weakSyncWarp.get := sw
+      weakSyncHold.get := 3.U
+      weakLocalFlushWire := true.B
+    }
+    when(weakSyncActive.get) {
+      when(weakSyncHold.get === 0.U) {
+        weakSyncActive.get := false.B
+        weakSyncWarp.get := 0.U
+        weakSyncReady.get(weakSyncWarp.get) := true.B
+        weakSyncPending.get(weakSyncWarp.get) := false.B
+        memBlocked(weakSyncWarp.get) := false.B
+      }.otherwise {
+        weakSyncHold.get := weakSyncHold.get - 1.U
+      }
+    }
+    // Kernel-end drain: once every warp is finished, flush remaining buffered
+    // stores so the backing image reflects all completed program stores.
+    when(started && !doneReg && !faultReg && allZero && noOpenRegions &&
+      state =/= sPath) {
+      for (w <- 0 until W) {
+        when(weakBuf.get(w)(0).valid &&
+          !(weakDrainActive.get && weakDrainWarp.get === w.U) &&
+          !weakDrainReq.get(w)) {
+          weakDrainReq.get(w) := true.B
+        }
+      }
+    }
+  }
+
   // A single register-file write port: at most one slot retires per cycle, so
   // the selected slot captures its destination words here and the writes are
   // emitted once outside the per-slot block. Keeping one write site is also
@@ -3842,6 +4277,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   for (s <- 0 until NS) {
     when(mValid(s) && !faultReg) {
       val mw = mWarp(s)
+      val isDrainSlot = if (weakOn) mDrain.get(s) else false.B
       val lane = mLane(s)
       val laneIdx = lane(log2Ceil(L) - 1, 0)
       val validLane = lane < L.U
@@ -4031,7 +4467,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
         // never driven by two instructions at once.
         when(finishGrant(s)) {
           // RED has no destination; ATOM/ATOMS return the old word in mLd.
-          wbValid := !isStore && !noReturn
+          wbValid := !isDrainSlot && !isStore && !noReturn
           when(!isStore && !noReturn) {
             wbWarp := mw
             wbTyp := mTyp(s)
@@ -4066,13 +4502,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
               }
             }
           }
-          pc(mw) := pc(mw) + 8.U
+          when(!isDrainSlot) { pc(mw) := pc(mw) + 8.U }
           mValid(s) := false.B
           mBusy(s) := false.B
           mPhase(s) := 0.U
           mXlValid(s) := false.B
           mBankCounted(s) := false.B
-          slotRetire(s) := true.B
+          slotRetire(s) := !isDrainSlot
+          if (weakOn) { when(isDrainSlot) { mDrain.get(s) := false.B } }
         }
       }.elsewhen(mIsConst(s)) {
         slotDreqValid(s) := true.B
@@ -4265,7 +4702,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   for (s <- 0 until NS) {
     when(slotRetire(s)) { sbComplete(mWarp(s)) := true.B }
   }
-  when(slotRetire.asUInt.orR || fenceDone) {
+  when(slotRetire.asUInt.orR || fenceDone || weakDrainDonePulse) {
     for (w <- 0 until W) { memBlocked(w) := false.B }
   }
   when(fenceDone) { sbComplete(fenceWarp) := true.B }

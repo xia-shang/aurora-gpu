@@ -242,7 +242,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.l1Mem := l1MemCnt
 
   l1d.io.perfClear := io.perfClear
-  l1d.io.flush := io.l1Invalidate || cohInv
+  l1d.io.flush := io.l1Invalidate || cohInv || core.io.weakLocalFlush
   l1iOpt.foreach(_.io.perfClear := io.perfClear)
   if (c.cohIo) {
     val cohAckReg = RegInit(false.B)

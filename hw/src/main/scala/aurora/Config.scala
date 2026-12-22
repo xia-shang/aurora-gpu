@@ -327,6 +327,21 @@ case class AuroraConfig(
       * the owning warp not-ready. `false` restores the original blocking
       * memory state machine (no other warp issues until the access retires). */
     backgroundMemory: Boolean = true,
+    /** G5.xd opt-in bounded weak-ordering/visibility slice
+      * (`AURORA_WEAK_MEM=1`, separate profile/build directories). When false
+      * (default) class-7 scoped memory opcodes still fault and every existing
+      * fence/atomic/cycle/ABI contract is unchanged. When true the CU decodes
+      * the class-7 scoped `LDG`/`STG`/`ATOM`/`RED`/`ATOMS` forms, buffers
+      * relaxed 32-bit global stores in a bounded two-entry per-warp store
+      * buffer, drains on release/fence/atomic/buffer-full/kernel-end, applies a
+      * local L1D visibility invalidation on acquire operations/fences and uses
+      * a local CTA fence ordering point versus the top-level GPU/SYS L2
+      * drain/flush handshake. Atomics stay sequentially consistent at device
+      * scope through the existing serialized L2/LSU RMW path. The slice is
+      * bounded to a single CU, physical global addresses (`!useMmu`) and the
+      * default serial 64 B L2 path; unsupported profiles/widths/orders/scopes
+      * reject loudly. This is not a full production weak/TSO memory model. */
+    weakMemory: Boolean = false,
     /** G7: number of hardware command-ring contexts in the command
       * processor. Each context owns its own base/size/head/tail, fence
       * sequence/ack, IRQ status/mask, fault and debug scratch; the scheduler
@@ -468,6 +483,18 @@ case class AuroraConfig(
     "scalarExport does not support useMmu")
   require(!scalarExport || (rfBanks == 1 && operandCollectorEntries == 0),
     "scalarExport does not support banked RF/operand-collector state")
+  require(!weakMemory || (numCU == 1 && !useMmu && warpsPerCU == 4),
+    "weakMemory requires the bounded single-CU four-warp physical-address slice (numCU=1, warpsPerCU=4, useMmu=false)")
+  require(!weakMemory ||
+    (useL2 && l2LineBytes == 64 && l2Slices == 1 && !l2Pipe && !l2Banked &&
+      !l2Qos && !sectorFill && !memCtl && !l2CompBacking && !l2PolicySideband),
+    "weakMemory requires the default serial 64 B L2 path")
+  require(!weakMemory ||
+    (!scalarExport && rfBanks == 1 && operandCollectorEntries == 0 &&
+      schedulers == 1 && tmuSlices == 1 && !sharedL1t && !sharedL0t &&
+      !sharedL0i && !textureMmu && !tlbInvalidation && !cohIo &&
+      !ropWide && !ropAtom && !useMMA),
+    "weakMemory is a separate opt-in profile; unsupported with scalar/RF/scheduler/TMU/MMA/MMU/coherence/ROP profiles")
   /** Number of shader clusters (`numCU / clusterCUs`). */
   def numClusters: Int = numCU / clusterCUs
   /** Shader-cluster id of a CU index. */
