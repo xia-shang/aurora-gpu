@@ -640,8 +640,11 @@ RGBA8 source word for pass 4.
   `LINE_STRIP_WITH_ADJACENCY`, `TRIANGLE_LIST_WITH_ADJACENCY` and
   `TRIANGLE_STRIP_WITH_ADJACENCY`, with or without a UINT16/UINT32 index
   buffer (`vkCmdDraw`/`vkCmdDrawIndexed`, `firstIndex`, signed
-  `vertexOffset`), one static viewport and scissor, `FILL`, `lineWidth` in
-  `[1, 8]` in 1/16-pixel steps for line topologies (width 1.0 unchanged;
+  `vertexOffset`), one viewport and scissor (static in the pipeline or set by
+  the bounded dynamic-state commands), bounded dynamic cull mode/front face/
+  line width/depth test/write/compare snapshotted at draw record time,
+  `FILL`, `lineWidth` in `[1, 8]` in 1/16-pixel steps for line topologies
+  (width 1.0 unchanged;
   wider lines are butt-capped rectangles), no depth bias/clamp/discard;
   primitive restart (G6.1c) for indexed
   strips/fans and G6.11 line strips plus adjacency strips with the index
@@ -2071,8 +2074,14 @@ The same G5.4 shader kernels execute on RefBackend and the RTL model:
   `SimBackend::relocate_constant_addresses` relocates both pointers through
   `map_address` exactly like other descriptor pointers.  In-range accesses
   execute unchanged; out-of-range/null reads return zero and stores/atomics
-  are discarded (atomic results masked to zero).  A 64/128-bit access is
-  all-or-nothing.
+  are discarded (atomic results masked to zero).  Plain scalar/64-bit
+  accesses are all-or-nothing; S6.4 `robustBufferAccess2` scalarises 128-bit
+  vector loads/stores into four guarded 32-bit components so each component
+  independently zeroes/discards (a 24-byte vector descriptor range leaves
+  out-of-range components untouched while in-range components execute).
+  `robustImageAccess2` and core `robustImageAccess` use the same per-format
+  predicated storage-image guards; both share the RTL `LDG`/`STG`/`ATOM`
+  path with no new RTL or ISA word.
 - **Sampled-image descriptor arrays** (2..32 elements) calculate a dynamic
   TEX descriptor offset (`base + index*48`, out-of-range selects the trailing
   null descriptor).  The RTL TMU still requires the descriptor offset to be
@@ -2099,38 +2108,56 @@ block with fewer active lanes than that number (for example the G5.4
 descriptor.  The latch is combinational on the issue path, adds no pipeline
 cycle and does not change any TEX/TLD encoding.
 
-No new RTL port, MMIO window or block ABI is added for R32_UINT, R32_SINT or
-RGBA16F: the compiled kernels emit the existing guarded `LDG.U32`/`STG.U32`
-(plus predicated `ATOM.{ADD,MIN,MAX,AND,OR,XOR,EXCH,CAS}.U32` only for
-R32_UINT) against the same 32-byte storage-image descriptor.  R32_SINT uses
-the identical 4-byte address stride and raw word path with signed result
-typing (image atomics rejected at compile time).  RGBA16F uses two predicated
-32-bit `LDG`/`STG` at +0/+4 with an 8-byte texel stride and emits the exact
-f16↔f32 conversion as integer ALU (`CLZ`/shifts/masks/selects) because the
-RTL has no `F2F.F16`/`F2F.F32` unit; the RTL SimBackend relocates the
-descriptor base through the same `pitch * height` scan (the row pitch is
-bytes, so 8-byte texels are covered unchanged).  The bounded G5.xa/G5.xc
-differential is driven by `sw/vulkan/tests/run_storage_images_rtl.py`: on
-RefBackend and RTL it validates R32_UINT (32×1, 11,241 cycles), R32_SINT
-(32×1, 3,049 cycles) and RGBA16F (32×1, 7,145 cycles), requiring byte-identical
-address/format checks, a byte-exact 5,824-byte concatenated image/buffer dump
-(0 RefBackend-vs-RTL differences) and loud unsupported format/op/descriptor
+No new RTL port, MMIO window or block ABI is added for RGBA8_UNORM,
+RGBA8_UINT, RGBA8_SINT, R32_UINT, R32_SINT or RGBA16F: the compiled kernels
+emit the existing guarded `LDG.U32`/`STG.U32` against the same 32-byte
+storage-image descriptor, plus predicated `ATOM.{ADD,MIN,MAX,AND,OR,XOR,EXCH,CAS}.U32`
+for R32_UINT and `ATOM.{ADD,SUB,MIN,MAX,AND,OR,XOR,EXCH,CAS}.S32` for
+R32_SINT.  RGBA8_UINT/SINT unpack/sign-extend the four bytes and pack with
+per-component saturation in AISA ALU words, with no image atomics; R32_SINT
+uses the identical 4-byte address stride and signed result typing.  RGBA16F
+uses two predicated 32-bit `LDG`/`STG` at +0/+4 with an 8-byte texel stride
+and emits the exact f16↔f32 conversion as integer ALU (`CLZ`/shifts/masks/
+selects) because the RTL has no `F2F.F16`/`F2F.F32` unit; the RTL SimBackend
+relocates the descriptor base through the same `pitch * height` scan (the
+row pitch is bytes, so 8-byte texels are covered unchanged).  The bounded
+G5.xa/G5.xc/S6.1 differential is driven by
+`sw/vulkan/tests/run_storage_images_rtl.py`: on RefBackend and RTL it
+validates the 64×1 RGBA8 baseline (3,049 cycles) and six 32×1 kernels —
+R32_UINT load/store + eight atomics (11,241 cycles), R32_SINT load/store
+(3,049), R32_SINT signed atomics (10,217), RGBA8_UINT (3,049), RGBA8_SINT
+(3,049) and RGBA16F (7,145) — requiring byte-identical address/format checks,
+a byte-exact **11,328-byte** concatenated image/buffer dump (0
+RefBackend-vs-RTL differences) and loud unsupported format/op/descriptor
 mismatch monitor rows, without changing any default cycle contract or
-RTL/Scala source.
+RTL/Scala source.  RGBA8/RGBA16F image atomics and unsigned image atomics on
+R32_SINT are rejected at compile time.
 
 `robust_descriptor_rtl` runs `test_robust_descriptor` under
 `AURORA_VK_BACKEND=sim`: exact uint output words, normalized image outputs,
 byte-exact storage-image readbacks, explicit null descriptor, dynamic
-out-of-range index, update-after-bind and variable-count checks all match the
-host RefBackend expected values.  The CTest row passes in 223.24 s with a
-byte-identical 464-word RefBackend/RTL dump: `robust_descriptor.spv` runs eight
-dispatches at 5,097 RTL cycles each (1 workgroup x 1 thread) and
-`image_arrays.spv` runs one 1-workgroup x 2-thread dispatch in 8,169 cycles.
-No new MMIO window, RTL module or ISA word is added; default cycle contracts
-are unaffected.  Still deferred and rejected
-loudly: runtime descriptor arrays, separate-sampler arrays, 1-element image
-arrays, dynamic descriptor offsets, `robustImageAccess`, `robustBufferAccess2`
-and `robustImageAccess2`.
+out-of-range index, update-after-bind, variable-count, S6.4
+`robustBufferAccess2` partial 128-bit vector and `robustImageAccess2`
+OOB-zero/discard checks all match the host RefBackend expected values.  Batch
+13's RTL rerun passed with a byte-identical 852-word RefBackend/RTL dump; the
+new partial-vector dispatch executes in 6,121 RTL cycles and the
+robustImageAccess2 dispatch in 2,025 cycles (1 workgroup x 1 thread), while
+the existing null/image-array checks keep their prior cycles.  No new MMIO
+window, RTL module or ISA word is added; default cycle contracts are
+unaffected.  Still deferred and rejected loudly: separate-sampler arrays,
+1-element image arrays, uniform-buffer `robustBufferAccess2` remapping,
+robust access beyond the bounded storage-buffer/image/count window, and
+descriptor classes outside the documented subset.
+
+Batch-13 S6.3 BDA pointer graphs also stay on the existing RTL path
+(`bda_graphs.comp` pointer loop/phi, `bda_atomics.comp` physical atomic +
+barrier, `bda_ptr_ops.spvasm` compare/diff/PtrAccessChain): `run_bda_rtl.py`
+passes with a **612-byte** RefBackend-vs-RTL byte-exact dump (0 differences)
+at RTL cycles **7,145 / 3,049 / 2,025 / 4,073** for the breadth/graph/atomics/
+pointer-ops dispatches, including null/misaligned BDA atomic `TRAP` negatives.
+The S6.5 dynamic-state/multi-draw host test uses the same RTL draw path with
+no new RTL encoding, and the storage-image S6.1 differential adds the six
+format dump described above.
 
 ## 6. Build and simulator discovery
 

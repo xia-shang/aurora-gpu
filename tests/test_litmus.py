@@ -175,6 +175,76 @@ class WeakModelTest(unittest.TestCase):
                         text, filename=f"<weak:{test_name}:{style}:{scope}>")
                     self.assertTrue(program.words)
 
+
+    def test_tso_model_and_seq_cst_scope(self) -> None:
+        for test_name in weak_model.CANONICAL_MAKERS:
+            for style in corpus.STYLES:
+                for scope in corpus.SCOPES:
+                    case = weak_model.canonical_case(test_name, style, scope)
+                    sc = weak_model.permitted_outcomes(case, "sc")
+                    weak = weak_model.permitted_outcomes(case, "weak")
+                    tso = weak_model.permitted_outcomes(case, "tso")
+                    self.assertTrue(sc <= tso, (test_name, style, scope))
+                    self.assertEqual(tso, weak, (test_name, style, scope))
+                    spec = corpus.Variant(
+                        corpus.TESTS_BY_NAME[test_name], scope, style)
+                    self.assertTrue(tso <= spec.allowed,
+                                    (test_name, style, scope))
+        for scope in weak_model.SCOPES:
+            seq_sb = weak_model.make_seq_cst_sb(scope)
+            self.assertNotIn((0, 0),
+                             weak_model.permitted_outcomes(seq_sb, "tso"))
+            self.assertNotIn((0, 0),
+                             weak_model.permitted_outcomes(seq_sb, "sc"))
+            self.assertEqual(
+                weak_model.permitted_outcomes(seq_sb, "tso"),
+                weak_model.permitted_outcomes(seq_sb, "sc"))
+            seq_mp = weak_model.make_seq_cst_mp(scope)
+            self.assertNotIn((1, 0),
+                             weak_model.permitted_outcomes(seq_mp, "tso"))
+            # seq_cst source lowers through the AISA ACQ_REL/ACQ/REL tokens
+            src = weak_cases.emit_source(seq_sb)
+            asm = assembler.assemble(src, filename=f"<seq:{scope}>")
+            self.assertTrue(asm.text_words)
+            # Relaxed SB admits the weak store-buffered outcome.
+            sb = weak_model.canonical_case("sb", "relaxed", scope)
+            self.assertIn((0, 0), weak_model.permitted_outcomes(sb, "tso"))
+            self.assertNotIn((0, 0), weak_model.permitted_outcomes(sb, "sc"))
+
+    def test_scope_order_field_faults(self) -> None:
+        for bad in ("rel", "acq_rel"):
+            with self.assertRaises(ValueError):
+                weak_model.Op("load", addr="x", dest=0, order=bad).validated()
+        for bad in ("acq", "acq_rel"):
+            with self.assertRaises(ValueError):
+                weak_model.Op("store", addr="x", value=1,
+                              order=bad).validated()
+        for kind in ("store", "load", "fence"):
+            with self.assertRaises(ValueError):
+                weak_model.Op(kind, addr="x",
+                              dest=0 if kind == "load" else None,
+                              scope="BOGUS").validated()
+        with self.assertRaises(ValueError):
+            weak_model.Op("barrier").validated()
+        with self.assertRaises(ValueError):
+            weak_model.Op("store", addr="x", value=1, order="rel",
+                          scoped=False).validated()
+        with self.assertRaises(ValueError):
+            weak_model.Op("load", addr="x", dest=0, order="acq",
+                          scoped=False).validated()
+        # Valid boundary controls: CTA seq_cst and legal v1 fence.
+        op = weak_model.Op("store", addr="x", value=1, scope="CTA",
+                           order="seq_cst").validated()
+        self.assertEqual(op.scope, "CTA")
+        weak_model.Op("fence", order="acq_rel", scoped=False,
+                      scope="SYS").validated()
+        weak_model.Op("fence", order="relaxed", scoped=False,
+                      scope="GPU").validated()
+        with self.assertRaises(ValueError):
+            weak_model.permitted_outcomes(
+                weak_model.canonical_case("mp", "relaxed", "GPU"),
+                "invalid_model")
+
     def test_seeded_random_model_has_permitted_and_forbidden_sets(self) -> None:
         for seed in range(8):
             case = weak_cases.random_case(seed)

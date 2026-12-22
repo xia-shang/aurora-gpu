@@ -496,14 +496,21 @@ interpreter (§9.6), **but both models are still sequentially consistent**.
 They have one single-copy-atomic store and no per-scope visibility window, so
 `MEMBAR` is an ordering no-op and the runners observe only an SC outcome.
 `--model sc` in the litmus runner therefore requires the observed outcome to be
-SC-producible; a future weak/TSO model uses `--model weak`, which accepts any
-permitted outcome and still fails on a forbidden one.  Implementing the weak
-model (store buffers, scope-aware visibility, real RTL fences) is G4, not part
-of G1.4.  **RTL note (G4.3):** the bring-up CU now implements the CTA/GPU/SYS
-`MEMBAR`/`FENCE` ordering (CTA drains the per-CU LSU, GPU/SYS drain/write back
-the L2 and invalidate the L1Ds); the weak visibility model and class-7 RTL
-decode are still missing.  See
-[`03-memory-model.md`](03-memory-model.md#34-scoped-rtl-fences-g43-second-increment).
+SC-producible; a weak/TSO-aware model uses `--model weak`, which accepts any
+permitted outcome and still fails on a forbidden one.  The independent
+bounded model in `tests/litmus/weak_model.py` now implements `sc`, `tso`
+(bounded FIFO per-thread store buffer with forwarding and release/acquire
+fence semantics) and `weak` (the conservative bounded store-buffer slice;
+equals `tso` here), adds LB and WRC canonical cases plus explicit `seq_cst`
+MP/SB stand-ins lowered to AISA `ACQ_REL`/`ACQ`/`REL`, and validates
+scope/order/field faults.  **RTL note (G4.3 + G5.xd):** the bring-up CU
+implements the CTA/GPU/SYS `MEMBAR`/`FENCE` ordering (CTA drains the per-CU
+LSU, GPU/SYS drain/write back the L2 and invalidate the L1Ds); the opt-in
+G5.xd profile (`AURORA_WEAK_MEM=1`) adds the bounded class-7 RTL decode and
+weak visibility/store-buffer slice on the existing LSU/L1/L2 path, while the
+default profile still rejects legal class-7 scoped loads code 1.  See
+[`03-memory-model.md`](03-memory-model.md#34-scoped-rtl-fences-g43-second-increment)
+and §9.6 for the RTL slice and its honest gaps.
 
 ### 5.5 Cache operators
 

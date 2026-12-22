@@ -1083,8 +1083,21 @@ all v1 atomics are unchanged.
 
 **Model and bounded gaps.** The independent operational store-buffer model
 `tests/litmus/weak_model.py` exhaustively enumerates permitted outcomes for
-MP/SB/IRIW and seeded random programs, and `tests/litmus/weak_cases.py`
-emits matching AISA programs. This slice is **not** a production weak/TSO
+MP/SB/IRIW, the added LB/WRC cases, canonical seq_cst MP/SB, and seeded
+random programs, and `tests/litmus/weak_cases.py` emits matching AISA
+programs. The model exposes three semantics: `sc` (one global memory),
+`tso` (bounded FIFO per-thread store buffer with same-address forwarding,
+release flush and acquire/fence ordering), and `weak` (the conservative
+bounded store-buffer slice). In this bounded single-CU slice `tso` and `weak`
+coincide (the model treats the weak store buffer conservatively as FIFO
+store-store ordered), and a relaxed SB weak outcome `(0,0)` is permitted while
+seq_cst MP/SB forbid the same outcomes as `sc`. `seq_cst` is explicitly
+lowered to release-on-store/acquire-on-load/full-fence semantics in the
+operational model and through the AISA `ACQ_REL`/`ACQ`/`REL` tokens in
+`weak_cases.py`; the class-7 ISA has no separate `seq_cst` token, so this is
+the documented bounded stand-in. Scope/order/field validation rejects
+non-relaxed unscoped v1 loads/stores, invalid field combinations and unknown
+models/scopes. This slice is **not** a production weak/TSO
 model: it is single-CU with a single shared write-through L1 and one L2 point
 of coherence, so the classical IRIW disagreement (`r1=1,r2=0,r3=1,r4=0`) is
 forbidden even in relaxed mode (the narrower multi-copy-atomic behavior is an
@@ -1094,7 +1107,9 @@ ordered per warp (TSO-like store-store order), so MP's relaxed weak outcome
 `(0,0)` with relaxed stores. Scoped 64-bit load/store, sub-word/128-bit
 widths, `.S64` scoped atomics, and multi-CU/multi-slice visibility are
 rejected/out of scope. `SYS` equals `GPU` in this single-device domain.
-Evidence is in [`06-verification.md`](06-verification.md) §9.
+Evidence is in [`06-verification.md`](06-verification.md) §9; the bounded
+weak RTL differential re-run in batch 13 passed 95 checks with 3 weak-only
+canonical outcomes on the existing opt-in weak simulator (no RTL change).
 
 ### 3.4a Bounded coherent I/O invalidation and fence broadcast (G4.4.4a)
 

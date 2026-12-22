@@ -433,6 +433,223 @@ bool verify_breadth(BreadthState* s, const char* label) {
     return ok;
 }
 
+
+bool setup_simple_state(Ctx& ctx, BreadthState* s,
+                        const std::vector<uint8_t>& spv,
+                        VkDeviceSize root_size, VkDeviceSize out_size) {
+    VkDescriptorSetLayoutBinding binds[2]{};
+    for (int i = 0; i < 2; ++i) {
+        binds[i].binding = static_cast<uint32_t>(i);
+        binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binds[i].descriptorCount = 1;
+        binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 2;
+    sli.pBindings = binds;
+    if (vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                    &s->set_layout) != VK_SUCCESS)
+        return false;
+    if (!create_breadth_pipeline(ctx, s->set_layout, &s->layout, &s->pipeline,
+                                 spv))
+        return false;
+    VkDescriptorPoolSize ps{};
+    ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    ps.descriptorCount = 2;
+    VkDescriptorPoolCreateInfo pi{};
+    pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pi.maxSets = 1;
+    pi.poolSizeCount = 1;
+    pi.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(ctx.device, &pi, nullptr, &s->pool) !=
+        VK_SUCCESS)
+        return false;
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = s->pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &s->set_layout;
+    if (vkAllocateDescriptorSets(ctx.device, &ai, &s->set) != VK_SUCCESS)
+        return false;
+    if (!make_buffer(ctx, root_size, 0, true, &s->root)) return false;
+    if (!make_buffer(ctx, out_size, 0, false, &s->out)) return false;
+    VkDescriptorBufferInfo bi[2] = {
+        {s->root.buffer, 0, VK_WHOLE_SIZE},
+        {s->out.buffer, 0, VK_WHOLE_SIZE},
+    };
+    VkWriteDescriptorSet w[2]{};
+    for (int i = 0; i < 2; ++i) {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = s->set;
+        w[i].dstBinding = static_cast<uint32_t>(i);
+        w[i].descriptorCount = 1;
+        w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w[i].pBufferInfo = &bi[i];
+    }
+    vkUpdateDescriptorSets(ctx.device, 2, w, 0, nullptr);
+    return true;
+}
+
+bool test_graph_shader(Ctx& ctx) {
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/bda_graphs.spv");
+    EXPECT(!spv.empty(), "bda_graphs.spv present");
+    if (spv.empty()) return false;
+    BreadthState s;
+    if (!setup_simple_state(ctx, &s, spv, 32, 64)) {
+        destroy_state(ctx, &s);
+        return false;
+    }
+    if (!make_buffer(ctx, 64, 0, true, &s.node)) {
+        destroy_state(ctx, &s);
+        return false;
+    }
+    put_u64(s.root.mapped, 0, s.node.address);
+    auto* node = static_cast<uint8_t*>(s.node.mapped);
+    for (uint32_t i = 0; i < 4; ++i) {
+        uint8_t* n = node + i * 16;
+        put_u64(n, 0, s.node.address + ((i + 1u) % 4u) * 16u);
+        put_u32(n, 8, 10u * (i + 1u));
+        put_u32(n, 12, 0);
+    }
+    bool ok = dispatch_breadth(ctx, &s, 0, 0, true);
+    if (ok) {
+        const auto* out = static_cast<const uint8_t*>(s.out.mapped);
+        uint32_t sum = 0;
+        std::memcpy(&sum, out, 4);
+        bool match = sum == 100;
+        EXPECT(match, (std::string("BDA graph loop/pointer phi outputs exact (") +
+                       (ctx.sim ? "RTL" : "ref") + ")").c_str());
+        if (match) {
+            g_dump.insert(g_dump.end(), out, out + 4);
+            std::printf("BDA graph loop/pointer phi exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_atomics_shader(Ctx& ctx) {
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/bda_atomics.spv");
+    EXPECT(!spv.empty(), "bda_atomics.spv present");
+    if (spv.empty()) return false;
+    BreadthState s;
+    if (!setup_simple_state(ctx, &s, spv, 32, 64)) {
+        destroy_state(ctx, &s);
+        return false;
+    }
+    if (!make_buffer(ctx, 64, 0, true, &s.node)) {
+        destroy_state(ctx, &s);
+        return false;
+    }
+    put_u64(s.root.mapped, 0, s.node.address);
+    auto* node = static_cast<uint8_t*>(s.node.mapped);
+    put_u64(node, 0, s.node.address);
+    put_u32(node, 8, 7);
+    put_u32(node, 12, 0);
+    bool ok = dispatch_breadth(ctx, &s, 0, 0, true);
+    if (ok) {
+        const auto* out = static_cast<const uint8_t*>(s.out.mapped);
+        uint32_t fin = 0, counter = 0;
+        std::memcpy(&fin, out, 4);
+        std::memcpy(&counter, node + 12, 4);
+        bool match = fin == 32 && counter == 32;
+        EXPECT(match, (std::string("BDA atomic/barrier outputs exact (") +
+                       (ctx.sim ? "RTL" : "ref") + ")").c_str());
+        if (match) {
+            g_dump.insert(g_dump.end(), out, out + 4);
+            std::printf("BDA atomic/barrier exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_pointer_ops_shader(Ctx& ctx) {
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/bda_ptr_ops.spv");
+    if (spv.empty()) {
+        std::printf("BDA pointer ops: skip (bda_ptr_ops.spv unavailable)\n");
+        return true;
+    }
+    BreadthState s;
+    if (!setup_simple_state(ctx, &s, spv, 16, 64)) {
+        destroy_state(ctx, &s);
+        return false;
+    }
+    if (!make_buffer(ctx, 64, 0, true, &s.node)) {
+        destroy_state(ctx, &s);
+        return false;
+    }
+    put_u64(s.root.mapped, 0, s.node.address);
+    put_u64(s.root.mapped, 8, s.node.address + 16);
+    auto* node = static_cast<uint8_t*>(s.node.mapped);
+    put_u32(node, 8, 11);
+    put_u32(node, 12, 22);
+    put_u32(node + 16, 8, 33);
+    put_u32(node + 16, 12, 44);
+    bool ok = dispatch_breadth(ctx, &s, 0, 0, true);
+    if (ok) {
+        const auto* out = static_cast<const uint8_t*>(s.out.mapped);
+        const uint32_t want[9] = {11, 1, 0, 1, 1, 1, 1, 33, 44};
+        bool match = true;
+        for (int i = 0; i < 9; ++i) {
+            uint32_t v = 0;
+            std::memcpy(&v, out + 4 * i, 4);
+            if (v != want[i]) {
+                std::fprintf(stderr, "  ptr_ops out[%d]=%u want=%u\n",
+                             i, v, want[i]);
+                match = false;
+            }
+        }
+        EXPECT(match, (std::string("BDA pointer ops outputs exact (") +
+                       (ctx.sim ? "RTL" : "ref") + ")").c_str());
+        if (match) {
+            g_dump.insert(g_dump.end(), out, out + 36);
+            std::printf("BDA pointer ops (compare/diff/PtrAccessChain) exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_atomic_invalid_address(bool misaligned) {
+    Ctx neg;
+    if (!neg.init()) {
+        neg.destroy();
+        return false;
+    }
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/bda_atomic.spv");
+    BreadthState s;
+    bool ok = !spv.empty() && setup_simple_state(neg, &s, spv, 16, 16);
+    if (ok) {
+        if (!make_buffer(neg, 32, 0, true, &s.node)) ok = false;
+    }
+    if (ok) {
+        put_u64(s.root.mapped, 0,
+                misaligned ? s.node.address + 1 : 0);
+        ok = dispatch_breadth(neg, &s, 0, 0, false);
+    }
+    destroy_state(neg, &s);
+    neg.destroy();
+    if (ok)
+        std::printf("BDA atomic negative: %s address rejected\n",
+                    misaligned ? "misaligned" : "null");
+    return ok;
+}
+
 bool test_feature_gating(Ctx& ctx) {
     uint32_t n = 0;
     VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
@@ -645,11 +862,16 @@ int main() {
     if (ok) {
         ok = test_feature_gating(ctx);
         if (ok) ok = test_breadth(ctx);
+        if (ok) ok = test_graph_shader(ctx);
+        if (ok) ok = test_atomics_shader(ctx);
+        if (ok) ok = test_pointer_ops_shader(ctx);
         std::printf("BDA API: extension/feature gating ok\n");
         ctx.destroy();
     }
     ok = ok && test_invalid_address(false);
     ok = ok && test_invalid_address(true);
+    ok = ok && test_atomic_invalid_address(false);
+    ok = ok && test_atomic_invalid_address(true);
     if (const char* dump = std::getenv("AURORA_BDA_DUMP")) {
         std::ofstream f(dump, std::ios::binary);
         if (f)

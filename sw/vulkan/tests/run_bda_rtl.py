@@ -22,7 +22,7 @@ import subprocess
 import sys
 
 TIMEOUT = 3600
-DUMP_BYTES = 288 + 256 + 24  # out + arrays + node q/wide (no addresses)
+DUMP_BYTES = 288 + 256 + 24 + 4 + 4 + 36  # breadth + graph + atomics + ptr ops (no addresses)
 
 
 def skip(message: str) -> "None":
@@ -92,8 +92,13 @@ def main() -> int:
         for marker in (
             "BDA API: extension/feature gating ok",
             "BDA breadth: 32 lanes",
+            "BDA graph loop/pointer phi exact",
+            "BDA atomic/barrier exact",
+            "BDA pointer ops (compare/diff/PtrAccessChain) exact",
             "BDA negative: null address rejected",
             "BDA negative: misaligned address rejected",
+            "BDA atomic negative: null address rejected",
+            "BDA atomic negative: misaligned address rejected",
         ):
             if marker not in log:
                 failures.append(f"{backend} run did not execute {marker}")

@@ -1,0 +1,117 @@
+; S6.3 PhysicalStorageBuffer pointer comparison/difference and
+; OpPtrAccessChain/OpInBoundsPtrAccessChain differential shader.
+; One invocation reads two BDA addresses from Root, emits:
+;   out.value   = value field of p0
+;   out.eq00    = p0 == p0
+;   out.eq01    = p0 == p1
+;   out.ne01    = p0 != p1
+;   out.diff    = OpPtrDiff(p1, p0) in Node elements
+;   out.eq_arith= (p0 + 1) == p1
+;   out.ne_arith= (p0 + 1) != p0
+;   out.value1  = value field of p0 + 1 (OpPtrAccessChain)
+;   out.counter = counter field of p0 + 1 (OpInBoundsPtrAccessChain)
+               OpCapability Shader
+               OpCapability Int64
+               OpCapability PhysicalStorageBufferAddresses
+               OpCapability Addresses
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel PhysicalStorageBuffer64 GLSL450
+               OpEntryPoint GLCompute %main "main" %root %out
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %Node Block
+               OpMemberDecorate %Node 0 Offset 0
+               OpMemberDecorate %Node 1 Offset 8
+               OpMemberDecorate %Node 2 Offset 12
+               OpDecorate %Root Block
+               OpMemberDecorate %Root 0 Offset 0
+               OpMemberDecorate %Root 1 Offset 8
+               OpDecorate %root DescriptorSet 0
+               OpDecorate %root Binding 0
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpMemberDecorate %Out 1 Offset 4
+               OpMemberDecorate %Out 2 Offset 8
+               OpMemberDecorate %Out 3 Offset 12
+               OpMemberDecorate %Out 4 Offset 16
+               OpMemberDecorate %Out 5 Offset 20
+               OpMemberDecorate %Out 6 Offset 24
+               OpMemberDecorate %Out 7 Offset 28
+               OpMemberDecorate %Out 8 Offset 32
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+       %void = OpTypeVoid
+     %fnvoid = OpTypeFunction %void
+      %ulong = OpTypeInt 64 0
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+      %int_2 = OpConstant %int 2
+      %int_3 = OpConstant %int 3
+      %int_4 = OpConstant %int 4
+      %int_5 = OpConstant %int 5
+      %int_6 = OpConstant %int 6
+      %int_7 = OpConstant %int 7
+      %int_8 = OpConstant %int 8
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+       %Node = OpTypeStruct %ulong %uint %uint
+    %ptrNode = OpTypePointer PhysicalStorageBuffer %Node
+   %ptrUintP = OpTypePointer PhysicalStorageBuffer %uint
+       %Root = OpTypeStruct %ulong %ulong
+    %ptrRoot = OpTypePointer StorageBuffer %Root
+       %root = OpVariable %ptrRoot StorageBuffer
+  %ptrUlongS = OpTypePointer StorageBuffer %ulong
+        %Out = OpTypeStruct %uint %uint %uint %uint %int %uint %uint %uint %uint
+     %ptrOut = OpTypePointer StorageBuffer %Out
+        %out = OpVariable %ptrOut StorageBuffer
+   %ptrUintS = OpTypePointer StorageBuffer %uint
+    %ptrIntS = OpTypePointer StorageBuffer %int
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+      %a0ptr = OpAccessChain %ptrUlongS %root %int_0
+         %a0 = OpLoad %ulong %a0ptr
+      %a1ptr = OpAccessChain %ptrUlongS %root %int_1
+         %a1 = OpLoad %ulong %a1ptr
+         %p0 = OpConvertUToPtr %ptrNode %a0
+         %p1 = OpConvertUToPtr %ptrNode %a1
+      %v0ptr = OpAccessChain %ptrUintP %p0 %int_1
+         %v0 = OpLoad %uint %v0ptr Aligned 4
+       %eq00 = OpPtrEqual %bool %p0 %p0
+       %eq01 = OpPtrEqual %bool %p0 %p1
+       %ne01 = OpPtrNotEqual %bool %p0 %p1
+       %diff = OpPtrDiff %int %p1 %p0
+      %p1ar  = OpPtrAccessChain %ptrNode %p0 %int_1
+    %eqar    = OpPtrEqual %bool %p1ar %p1
+      %p1ib  = OpInBoundsPtrAccessChain %ptrNode %p0 %uint_1
+    %near    = OpPtrNotEqual %bool %p1ib %p0
+    %v1ptr   = OpAccessChain %ptrUintP %p1ar %int_1
+       %v1    = OpLoad %uint %v1ptr Aligned 4
+    %c1ptr   = OpAccessChain %ptrUintP %p1ib %int_2
+       %c1    = OpLoad %uint %c1ptr Aligned 4
+     %eq00u  = OpSelect %uint %eq00 %uint_1 %uint_0
+     %eq01u  = OpSelect %uint %eq01 %uint_1 %uint_0
+     %ne01u  = OpSelect %uint %ne01 %uint_1 %uint_0
+     %eqaru  = OpSelect %uint %eqar %uint_1 %uint_0
+     %nearu  = OpSelect %uint %near %uint_1 %uint_0
+     %o0p    = OpAccessChain %ptrUintS %out %int_0
+               OpStore %o0p %v0
+     %o1p    = OpAccessChain %ptrUintS %out %int_1
+               OpStore %o1p %eq00u
+     %o2p    = OpAccessChain %ptrUintS %out %int_2
+               OpStore %o2p %eq01u
+     %o3p    = OpAccessChain %ptrUintS %out %int_3
+               OpStore %o3p %ne01u
+     %o4p    = OpAccessChain %ptrIntS %out %int_4
+               OpStore %o4p %diff
+     %o5p    = OpAccessChain %ptrUintS %out %int_5
+               OpStore %o5p %eqaru
+     %o6p    = OpAccessChain %ptrUintS %out %int_6
+               OpStore %o6p %nearu
+     %o7p    = OpAccessChain %ptrUintS %out %int_7
+               OpStore %o7p %v1
+     %o8p    = OpAccessChain %ptrUintS %out %int_8
+               OpStore %o8p %c1
+               OpReturn
+               OpFunctionEnd

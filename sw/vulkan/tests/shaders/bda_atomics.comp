@@ -1,0 +1,28 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// S6.3 PhysicalStorageBuffer 32-bit atomic RMW plus CTA barrier visibility.
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Node {
+    uint64_t next;   // @0
+    uint value;      // @8
+    uint counter;    // @12
+};
+
+layout(set = 0, binding = 0, std430) buffer Root {
+    uint64_t head;
+} root;
+
+layout(set = 0, binding = 1, std430) buffer Out {
+    uint atom_final;
+} outb;
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    barrier();
+    Node target = Node(root.head);
+    atomicAdd(target.counter, 1u);
+    barrier();
+    if (lane == 0u) outb.atom_final = target.counter;
+}
