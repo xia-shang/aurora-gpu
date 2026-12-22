@@ -964,6 +964,13 @@ class L1D(c: AuroraConfig) extends Module {
 
 }
 
+/** Optional per-line coherent invalidation port for the private L1I used by
+  * the G6.6q.4c private-L1I-over-shared-L0I hierarchy. */
+class L1ILineInvalidate(c: AuroraConfig) extends Bundle {
+  val valid = Bool()
+  val addr = UInt(c.addrBits.W)
+}
+
 /** Per-CU instruction cache, G3.5 v2: 32 KiB, 2-way set-associative, 64-byte
   * lines, exact LRU and four MSHR fill entries.
   *
@@ -1002,6 +1009,9 @@ class L1I(c: AuroraConfig) extends Module {
       * accepted before the flush still complete (a runtime MMU flush must not
       * strand the core), but their lines are not installed. */
     val flush = Input(Bool())
+    /** G6.6q.4c hierarchy only: coherent host/device line invalidation. */
+    val lineInvalidate =
+      if (c.sharedL0iHier) Some(Input(new L1ILineInvalidate(c))) else None
     val stats = Output(new Bundle {
       val reqs = UInt(32.W)
       val hits = UInt(32.W)
@@ -1304,11 +1314,18 @@ class L1I(c: AuroraConfig) extends Module {
   val fillWords = VecInit(Seq.tabulate(words)(i =>
     io.mem.resp.bits.data(32 * i + 31, 32 * i)))
   val fillDone = memRespFire
+  val lineInvValid = io.lineInvalidate.map(_.valid).getOrElse(false.B)
+  val lineInvAddr = io.lineInvalidate.map(_.addr).getOrElse(0.U(c.addrBits.W))
+  val lineInvLine = Cat(lineInvAddr(c.addrBits - 1, offBits),
+    0.U(offBits.W))
+  val lineInvSet = lineInvLine(offBits + idxBits - 1, offBits)
+  val lineInvTag = lineInvLine(c.addrBits - 1, offBits + idxBits)
   when(fillDone) {
     val idx = memRespOp.mshrIdx
     val set = mshrs(idx).set
     val way = mshrs(idx).way
-    when(!mshrs(idx).poisoned) {
+    val invSameFill = lineInvValid && lineInvLine === mshrs(idx).lineAddr
+    when(!mshrs(idx).poisoned && !invSameFill) {
       data.write(set * ways.U + way, fillWords)
       tags(set)(way) := mshrs(idx).tag
       valid(set)(way) := true.B
@@ -1323,6 +1340,22 @@ class L1I(c: AuroraConfig) extends Module {
       }
     }
     mshrs(idx).valid := false.B
+  }
+
+  // G6.6q.4c coherent line invalidation: drop the matching private line and
+  // poison matching in-flight fills (already-accepted requests still complete
+  // with their original line, like the L0I and L1I flush contracts).
+  when(lineInvValid) {
+    for (w <- 0 until ways) {
+      when(valid(lineInvSet)(w) && tags(lineInvSet)(w) === lineInvTag) {
+        valid(lineInvSet)(w) := false.B
+      }
+    }
+    for (m <- 0 until mshrEntries) {
+      when(mshrs(m).valid && mshrs(m).lineAddr === lineInvLine) {
+        mshrs(m).poisoned := true.B
+      }
+    }
   }
 
   // ------------------------------------------------------------- flush

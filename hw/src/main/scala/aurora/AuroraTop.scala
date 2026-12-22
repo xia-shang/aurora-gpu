@@ -527,6 +527,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   sharedL0iCtlLocal := false.B
   val sharedL0iCtlGlobal = RegInit(false.B)
   sharedL0iCtlGlobal := false.B
+  val sharedL0iCtlL1 = RegInit(false.B)
+  sharedL0iCtlL1 := false.B
   val kernelSeq = RegInit(0.U(8.W))
   val perfGridStart = RegInit(0.U(64.W))
   val perfGridCycles = RegInit(0.U(32.W))
@@ -1494,14 +1496,20 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val sharedL0iWriteSnoop = arb.io.out.req.valid &&
     arb.io.out.req.ready && arb.io.out.req.bits.write
   val sharedL0iGlobalInv = l2HostInvalidate || sharedL0iCtlGlobal
+  val sharedL0iLocalInv = sharedL0iCtlLocal && !sharedL0iGlobalInv
+  val sharedL0iLineInvAddr =
+    Mux(sharedL0iHostLineInv, io.coh.addr, arb.io.out.req.bits.addr)
+  val sharedL0iLineInvValid = sharedL0iHostLineInv || sharedL0iWriteSnoop
+  val sharedL0iLineInvKind =
+    Mux(sharedL0iHostLineInv, 1.U(2.W), 2.U(2.W))
+  val sharedL0iHierGlobalInv = sharedL0iGlobalInv || sharedL0iCtlL1
+  val sharedL0iReplayInv = sharedL0iGlobalInv || sharedL0iLocalInv
   sharedL0iOpt.foreach { l0i =>
     l0i.io.invalidate := sharedL0iGlobalInv
-    l0i.io.invalidateLocal := sharedL0iCtlLocal && !sharedL0iGlobalInv
-    l0i.io.invalidateAddr :=
-      Mux(sharedL0iHostLineInv, io.coh.addr, arb.io.out.req.bits.addr)
-    l0i.io.invalidateAddrValid := sharedL0iHostLineInv || sharedL0iWriteSnoop
-    l0i.io.invalidateAddrKind :=
-      Mux(sharedL0iHostLineInv, 1.U(2.W), 2.U(2.W))
+    l0i.io.invalidateLocal := sharedL0iLocalInv
+    l0i.io.invalidateAddr := sharedL0iLineInvAddr
+    l0i.io.invalidateAddrValid := sharedL0iLineInvValid
+    l0i.io.invalidateAddrKind := sharedL0iLineInvKind
     l0i.io.perfClear := perfClear
     for (i <- 0 until c.numCU) {
       val creq = cus(i).io.sharedL0iReq.get
@@ -1513,6 +1521,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       cresp.bits := l0i.io.resp(i).bits
       l0i.io.resp(i).ready := cresp.ready
       cus(i).io.sharedL0iStats.get := l0i.io.portStats(i)
+      if (c.sharedL0iHier) {
+        cus(i).io.sharedL0iL1InvalidateGlobal.get := sharedL0iHierGlobalInv
+        cus(i).io.sharedL0iL1InvalidateAddr.get := sharedL0iLineInvAddr
+        cus(i).io.sharedL0iL1InvalidateAddrValid.get := sharedL0iLineInvValid
+        cus(i).io.sharedL0iInvalidateDrop.get := sharedL0iReplayInv
+      }
     }
   }
   val l2RawFlushDone = l2.map(_.io.flushDone).getOrElse(false.B)
@@ -2584,6 +2598,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         when(c.sharedL0i.B) {
           when(io.host.wdata(0)) { sharedL0iCtlLocal := true.B }
           when(io.host.wdata(1)) { sharedL0iCtlGlobal := true.B }
+          when(c.sharedL0iHier.B && io.host.wdata(2)) {
+            sharedL0iCtlL1 := true.B
+          }
         }
       }
       is(HostRegs.FB_BASE.U(16.W)) { fbBase := io.host.wdata }
@@ -4005,8 +4022,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     when(l0iInGlobal) {
       switch(io.host.addr(7, 0)) {
         is(0x40.U) {
-          l0iRdata := Cat(0.U(24.W), c.numCU.U(4.W), 0.U(3.W),
-            c.sharedL0i.B)
+          l0iRdata := Cat(0.U(23.W), c.sharedL0iHier.B, c.numCU.U(4.W),
+            0.U(3.W), c.sharedL0i.B)
         }
         is(0x44.U) { l0iRdata := c.sharedL0iBytes.U(32.W) }
         is(0x48.U) { l0iRdata :=

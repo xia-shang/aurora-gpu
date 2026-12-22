@@ -20,11 +20,14 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
 
   val core = Module(new SIMTCore(c))
   val l1d = Module(new L1D(c))
-  val l1iOpt = if (!c.sharedL0i) Some(Module(new L1I(c))) else None
+  val l1iOpt =
+    if (!c.sharedL0i || c.sharedL0iHier) Some(Module(new L1I(c))) else None
   val smem = Module(new SharedMem(c))
   // G4.4.4a opt-in coherent-I/O invalidation: one pulse drops every local
   // read cache (L1D, L1I, private texture cache) and acks one cycle later.
   val cohInv = if (c.cohIo) io.cohInvalidate.get else false.B
+  val l1iHierGlobalFlush =
+    if (c.sharedL0iHier) io.sharedL0iL1InvalidateGlobal.get else false.B
   // Renamed module so `CU.sv` does not define a second `MemArbiter`
   // (the top has its own); see Memory.scala.
   val arb = Module(new CuMemArbiter(c))
@@ -84,7 +87,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.ckptRestorePc := core.io.ckptRestorePc
   core.io.dreq <> l1d.io.req
   core.io.dresp <> l1d.io.resp
-  if (c.sharedL0i) {
+  if (c.sharedL0i && !c.sharedL0iHier) {
     // G6.6q.4a: route this CU's instruction fetch through the top-level shared
     // L0 instruction-line cache.  The core fetches one instruction pair per
     // accepted ICacheReq and waits for its reply, so a single outstanding
@@ -122,6 +125,30 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     val l1i = l1iOpt.get
     core.io.ireq <> l1i.io.req
     core.io.iresp <> l1i.io.resp
+    if (c.sharedL0iHier) {
+      // G6.6q.4c: keep the coherent private L1I in front of the shared L0I
+      // fill service. L1I line fills become tagged L0I lookups; shared-L0I
+      // invalidation replays any accepted fill instead of stranding L1I.
+      val ad = Module(new L1ISharedL0IAdapter(c))
+      ad.io.l1Req.valid := l1i.io.mem.req.valid
+      ad.io.l1Req.bits := l1i.io.mem.req.bits
+      l1i.io.mem.req.ready := ad.io.l1Req.ready
+      l1i.io.mem.resp.valid := ad.io.l1Resp.valid
+      l1i.io.mem.resp.bits := ad.io.l1Resp.bits
+      ad.io.l1Resp.ready := l1i.io.mem.resp.ready
+      val creq = io.sharedL0iReq.get
+      creq.valid := ad.io.l0Req.valid
+      creq.bits := ad.io.l0Req.bits
+      ad.io.l0Req.ready := creq.ready
+      val cresp = io.sharedL0iResp.get
+      ad.io.l0Resp.valid := cresp.valid
+      ad.io.l0Resp.bits := cresp.bits
+      cresp.ready := ad.io.l0Resp.ready
+      ad.io.l0Invalidate := io.sharedL0iInvalidateDrop.get
+      val linv = l1i.io.lineInvalidate.get
+      linv.valid := io.sharedL0iL1InvalidateAddrValid.get
+      linv.addr := io.sharedL0iL1InvalidateAddr.get
+    }
   }
   core.io.sreq <> smem.io.req
   core.io.sresp <> smem.io.resp
@@ -375,7 +402,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.perf.l1SectorInstalls := l1d.io.stats.sectorInstalls
   io.perf.l1SectorReplays := l1d.io.stats.sectorReplays
   io.perf.l1SectorPartialFills := l1d.io.stats.sectorPartialFills
-  if (c.sharedL0i) {
+  if (c.sharedL0i && !c.sharedL0iHier) {
     val ps = io.sharedL0iStats.get
     io.perf.iReqs := ps.reqs
     io.perf.iHits := ps.hits
@@ -423,7 +450,8 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
 
     // A new kernel or a host TLB shootdown may have rewritten code or page
     // tables; drop the L1I (PA-tagged, so this is not needed for VA aliasing).
-    l1iOpt.foreach(_.io.flush := cfg.flush || cfg.flushAsid || io.launch.fire || cohInv)
+    l1iOpt.foreach(_.io.flush := cfg.flush || cfg.flushAsid ||
+      io.launch.fire || cohInv || l1iHierGlobalFlush)
 
     if (c.textureMmu) {
       val ar = texMmuArb.get
@@ -569,7 +597,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     fault.write := coreFault.write
     fault.exec := coreFault.exec
   } else {
-    l1iOpt.foreach(_.io.flush := cohInv)
+    l1iOpt.foreach(_.io.flush := cohInv || l1iHierGlobalFlush)
   }
 
   val curWg = Reg(UInt(32.W))

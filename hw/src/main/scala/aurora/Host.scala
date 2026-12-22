@@ -1038,10 +1038,11 @@ object HostRegs {
   // window (0x2840..0x289f, assigned free reservation; disjoint from DMAQ
   // ending at 0x2840, MEMHINT at 0x28a0 and every earlier window). Reads
   // return zero when the opt-in L0I cache is not elaborated.
-  // `L0I_SHARED_CTL` is W1P bit0 (L0I-only invalidate) and bit1 (global
-  // invalidate); reading back [0] enabled + [7:4] requester ports. Geometry
-  // mirrors the shared L0I configuration; remaining words are aggregate
-  // instruction-line evidence.
+  // `L0I_SHARED_CTL` is W1P bit0 (L0I-only invalidate), bit1 (global
+  // invalidate) and, in the G6.6q.4c private-L1I hierarchy profile, bit2
+  // (private-L1I-only invalidate); reading back [0] enabled, [7:4] requester
+  // ports and [8] hierarchy-enabled. Geometry mirrors the shared L0I
+  // configuration; remaining words are aggregate instruction-line evidence.
   val L0I_SHARED_BASE = 0x2840
   val L0I_SHARED_CTL = 0x2840
   val L0I_SHARED_CAPACITY = 0x2844
