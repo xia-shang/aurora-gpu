@@ -299,7 +299,7 @@ class SocMatrixParserTest(unittest.TestCase):
         good = (
             "shared-reduce: copying kernel\nSHARED REDUCE OK\n"
             "soc_tb: PASS (mode=shared-reduce exit=0x600d0000 status=0x600d0000 "
-            "sum=496 kernel_words=19 fence=0x33 errors=0 evidence=8 words=9 "
+            "sum=496 kernel_words=18 fence=0x33 errors=0 evidence=8 words=9 "
             "cycles=12345)\n"
         )
         ev = matrix.verify_row(row, good)
@@ -309,7 +309,7 @@ class SocMatrixParserTest(unittest.TestCase):
         self.assertEqual(ev["evidence_words"], 8)
         for old, new in (
             ("sum=496", "sum=495"),
-            ("kernel_words=19", "kernel_words=0"),
+            ("kernel_words=18", "kernel_words=0"),
             ("fence=0x33", "fence=0x32"),
             ("errors=0", "errors=1"),
             ("evidence=8", "evidence=7"),
@@ -335,8 +335,7 @@ class SocMatrixParserTest(unittest.TestCase):
         try:
             self.assertEqual(proc.returncode, 0, proc.stdout)
             data = out.read_bytes()
-            self.assertGreater(len(data), 0)
-            self.assertEqual(len(data) % 4, 0)
+            self.assertEqual(len(data), 18 * 8)
         finally:
             out.unlink(missing_ok=True)
 
@@ -360,6 +359,7 @@ class SocMatrixParserTest(unittest.TestCase):
             "profile": "default",
             "rows": [entry],
             "rows_sha256": matrix.canonical_digest([entry]),
+            "resource_bounds": matrix.resource_bounds(),
             "failures": 0,
         }
         report = matrix.validate_summary(summary)
@@ -375,6 +375,7 @@ class SocMatrixParserTest(unittest.TestCase):
             "missing_sha": {**summary, "rows": [
                 {k: v for k, v in entry.items() if k != "log_sha256"}
             ]},
+            "bounds": {**summary, "resource_bounds": {}},
         }
         for name, bad in cases.items():
             with self.assertRaises(matrix.MatrixError, msg=name):
@@ -421,6 +422,7 @@ class SocMatrixParserTest(unittest.TestCase):
             "schema": "aurora-soc-v2-matrix/1",
             "rows": [entry],
             "rows_sha256": matrix.canonical_digest([entry]),
+            "resource_bounds": matrix.resource_bounds(),
             "failures": 0,
         }
         tool = ROOT / "tests/soc/run_matrix.py"

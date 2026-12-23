@@ -696,6 +696,14 @@ def _is_hex_digest(value: object) -> bool:
             all(c in "0123456789abcdef" for c in value))
 
 
+def resource_bounds() -> dict[str, dict[str, float | int]]:
+    return {
+        row.name: {"max_wall_seconds": row.max_wall_seconds,
+                   "max_log_bytes": row.max_log_bytes}
+        for row in ROWS
+    }
+
+
 def validate_summary(summary: object) -> dict[str, object]:
     """Re-validate a recorded matrix summary and all row evidence digests."""
     if not isinstance(summary, dict):
@@ -743,6 +751,8 @@ def validate_summary(summary: object) -> dict[str, object]:
         total_words += int(entry["words_checked"])
     if summary.get("rows_sha256") != canonical_digest(rows):
         raise MatrixError("summary rows_sha256 mismatch")
+    if summary.get("resource_bounds") != resource_bounds():
+        raise MatrixError("summary resource_bounds mismatch")
     return {"rows": len(rows), "total_cycles": total_cycles,
             "total_words": total_words}
 
@@ -904,11 +914,7 @@ def main(argv: list[str] | None = None) -> int:
                  "CTS, or FPGA evidence",
         "rows": results,
         "rows_sha256": canonical_digest(results),
-        "resource_bounds": {
-            row.name: {"max_wall_seconds": row.max_wall_seconds,
-                       "max_log_bytes": row.max_log_bytes}
-            for row in ROWS
-        },
+        "resource_bounds": resource_bounds(),
         "failures": failures,
     }
     if json_path is not None:
