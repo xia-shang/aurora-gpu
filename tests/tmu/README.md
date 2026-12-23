@@ -12,8 +12,7 @@ shared-L0/L1T requester ports under `sharedL1t`/`sharedL0t`/`sharedHier`),
 and the G6.9g/rptmux 8- and 16-requester scale-out wrappers
 `SharedTextureCache8/16`, `SharedL0TextureCache8/16` and
 `SharedL0InstructionCache8/16` (the default 4-port modules and benches keep
-their exact names/contracts; the 16-port wrappers elaborate the bounded
-maximum-port contract and are model-covered).  `run.sh` builds and runs three Verilator
+their exact names/contracts; the 16-port wrappers are wired for the bounded maximum-port contract and are source/model-covered).  `run.sh` builds and runs three Verilator
 benches; `run_slices.sh`, `run_l0.sh`, `run_physical.sh` and `run_shared8.sh`
 build/run the bounded slice, shared-L0, physical-TMU and 8-requester scale-out
 benches:

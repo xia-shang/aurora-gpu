@@ -2164,8 +2164,7 @@ combined shared L0T/L1T texture hierarchy and shared L0I instruction hierarchy
 in one build (default separate profiles still reject cross-combination). The
 8-requester `SharedTextureCache8`/`SharedL0TextureCache8`/
 `SharedL0InstructionCache8` wrappers preserve the default 4-port module names
-and contracts, and 16-requester wrappers (`*16`) elaborate the bounded
-maximum-port scale-out contract. Multi-requester capacity/backpressure/FIFO
+and contracts, and 16-requester wrappers (`*16`) are defined in `TmuGen` for the bounded maximum-port scale-out contract (source/model checked; standalone elaboration not rerun). Multi-requester capacity/backpressure/FIFO
 ordering, cross-port same-line merges, host/device/global invalidation,
 in-flight fill poisoning and exact cache/requester counter sums are covered by
 the 8-port standalone L1T bench and the 8/16-requester Python transaction
