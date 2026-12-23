@@ -274,6 +274,9 @@ private:
     std::map<std::string, Val> vals_;
     std::map<std::string, Phi> phis_by_result_;
     std::map<std::string, std::vector<std::string>> block_phis_;
+    // Pred/successor phi-edge copies are emitted once; switch cases (or a
+    // degenerate conditional branch) may name the same successor repeatedly.
+    std::set<std::pair<std::string, std::string>> emitted_phi_edges_;
     std::map<std::string, int> labels_;
     std::string current_block_;
     aisa::Builder b_;
@@ -705,21 +708,20 @@ bool Backend::analyze_uses(const std::string& ir) {
         }
         lines.push_back(ln);
     }
-    // Phi results and phi incoming operands are always pinned: their values
-    // are read on control-flow edges, not at the textual phi position.
+    // Phi results stay pinned because they are loop/branch-carried values.
+    // Phi incoming operands are consumed on control-flow edges; they are
+    // counted like normal uses and released by emit_edges after the copy.
     for (const Line& ln : lines) {
         if (ln.lhs.empty()) continue;
-        if (ln.text.rfind("phi ", 0) == 0) {
-            pinned_.insert(ln.lhs);
-            for (const std::string& op : ssa_operands(ln.text)) pinned_.insert(op);
-        }
+        if (ln.text.rfind("phi ", 0) == 0) pinned_.insert(ln.lhs);
     }
     for (const Line& ln : lines) {
+        const bool is_phi = ln.text.rfind("phi ", 0) == 0;
         for (const std::string& op : ssa_operands(ln.text)) {
             auto dit = def_block.find(op);
             if (dit == def_block.end()) continue;
             ++uses_left_[op];
-            if (dit->second != ln.block) pinned_.insert(op);
+            if (!is_phi && dit->second != ln.block) pinned_.insert(op);
         }
     }
     for (const auto& kv : def_block) {
@@ -861,6 +863,29 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
     }
     int rd = alloc_regs(1);
     if (rd < 0) return false;
+    if ((ty == "i8" || ty == "i16") && (op == "ashr" || op == "lshr")) {
+        int ra = -1;
+        if (!reg_of(a, kScratchA, &ra)) return false;
+        const int width = ty == "i8" ? 8 : 16;
+        const uint8_t sh = (op == "ashr") ? aisa::alu::SAR : aisa::alu::SHR;
+        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, rd, ra, 32 - width,
+                                   aisa::TYP_U32));
+        b_.emit(aisa::make_alu_imm(sh, rd, rd, 32 - width, aisa::TYP_U32));
+        if (b.kind == Val::ImmInt && b.imm >= -(1LL << 17) &&
+            b.imm <= ((1LL << 17) - 1)) {
+            b_.emit(aisa::make_alu_imm(sh, rd, rd,
+                                       static_cast<int32_t>(b.imm),
+                                       aisa::TYP_U32));
+        } else {
+            int rb = -1;
+            if (!reg_of(b, kScratchB, &rb)) return false;
+            b_.emit(aisa::make_alu(sh, rd, rd, rb, aisa::TYP_U32));
+        }
+        materialize_int(kScratchA, ty == "i8" ? 0xFF : 0xFFFF);
+        b_.emit(aisa::make_alu(aisa::alu::AND, rd, rd, kScratchA));
+        vals_[lhs] = Val{Val::Reg, ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     if (op == "fadd" || op == "fsub" || op == "fmul" || op == "fdiv") {
         int ra = -1, rb = -1;
         if (!reg_of(a, kScratchA, &ra) || !reg_of(b, kScratchB, &rb))
@@ -986,7 +1011,34 @@ bool Backend::lower_icmp(const std::string& lhs, const std::string& rest) {
     int ra = -1, rb = -1;
     if (!reg_of(a, kScratchA, &ra) || !reg_of(b, kScratchB, &rb))
         return false;
+    int narrow_a = -1, narrow_b = -1;
+    if (ty == "i8" || ty == "i16") {
+        narrow_a = alloc_regs(1);
+        narrow_b = alloc_regs(1);
+        if (narrow_a < 0 || narrow_b < 0) return false;
+        const int width = ty == "i8" ? 8 : 16;
+        if (uns) {
+            materialize_int(kScratchC, ty == "i8" ? 0xFF : 0xFFFF);
+            b_.emit(aisa::make_alu(aisa::alu::AND, narrow_a, ra, kScratchC,
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_alu(aisa::alu::AND, narrow_b, rb, kScratchC,
+                                   aisa::TYP_U32));
+        } else {
+            b_.emit(aisa::make_alu_imm(aisa::alu::SHL, narrow_a, ra,
+                                       32 - width, aisa::TYP_U32));
+            b_.emit(aisa::make_alu_imm(aisa::alu::SAR, narrow_a, narrow_a,
+                                       32 - width, aisa::TYP_U32));
+            b_.emit(aisa::make_alu_imm(aisa::alu::SHL, narrow_b, rb,
+                                       32 - width, aisa::TYP_U32));
+            b_.emit(aisa::make_alu_imm(aisa::alu::SAR, narrow_b, narrow_b,
+                                       32 - width, aisa::TYP_U32));
+        }
+        ra = narrow_a;
+        rb = narrow_b;
+    }
     b_.emit(aisa::make_alu(aop, pred_no, ra, rb, typ));
+    if (narrow_a >= 0) free_regs(narrow_a, 1);
+    if (narrow_b >= 0) free_regs(narrow_b, 1);
     vals_[lhs] = Val{Val::Pred, "i1", pred_no, 1, 0, 0, 0};
     return true;
 }
@@ -1162,7 +1214,9 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
             vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
             return true;
         }
-        if ((from_ty == "i8" || from_ty == "i16") && to_ty == "i32") {
+        if ((from_ty == "i8" || from_ty == "i16") &&
+            (to_ty == "i32" || to_ty == "i16" || to_ty == "i8") &&
+            type_size(to_ty) >= type_size(from_ty)) {
             int ra = -1;
             if (!reg_of(v, kScratchA, &ra)) return false;
             int rd = alloc_regs(1);
@@ -1177,7 +1231,7 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
                 b_.emit(aisa::make_alu_imm(aisa::alu::SHL, rd, ra, 16));
                 b_.emit(aisa::make_alu_imm(aisa::alu::SAR, rd, rd, 16));
             }
-            vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+            vals_[lhs] = Val{Val::Reg, to_ty, rd, 1, 0, 0, 0};
             return true;
         }
         return fail("LLVM backend: " + op + " from " + from_ty + " to " +
@@ -1207,12 +1261,24 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
             vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
             return true;
         }
-        if (from_ty == "i32" && (to_ty == "i8" || to_ty == "i16")) {
+        if ((from_ty == "i64" || from_ty == "i32" ||
+             from_ty == "i16" || from_ty == "i8") &&
+            (to_ty == "i8" || to_ty == "i16") &&
+            (from_ty == "i64" || type_size(to_ty) <= type_size(from_ty))) {
             int ra = -1;
             if (!reg_of(v, kScratchA, &ra)) return false;
             int rd = alloc_regs(1);
             if (rd < 0) return false;
             b_.emit(aisa::make_mov(rd, ra));
+            if (to_ty == "i8") {
+                materialize_int(kScratchB, 0xFF);
+                b_.emit(aisa::make_alu(aisa::alu::AND, rd, rd, kScratchB,
+                                       aisa::TYP_U32));
+            } else {
+                materialize_int(kScratchB, 0xFFFF);
+                b_.emit(aisa::make_alu(aisa::alu::AND, rd, rd, kScratchB,
+                                       aisa::TYP_U32));
+            }
             vals_[lhs] = Val{Val::Reg, to_ty, rd, 1, 0, 0, 0};
             return true;
         }
@@ -2085,18 +2151,19 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (args[0].kind != Val::Ptr)
             return fail("LLVM backend: atomic address is not a pointer");
         const Val& p = args[0];
-        if (p.space != Val::Space::Global &&
-            p.space != Val::Space::Shared &&
-            p.space != Val::Space::Physical)
+        const bool physical32 = p.space == Val::Space::Physical;
+        if (p.space != Val::Space::Global && p.space != Val::Space::Shared &&
+            !physical32)
             return fail("LLVM backend: atomics require a global (storage "
-                        "buffer), PhysicalStorageBuffer or shared pointer");
-        int physical_guard = -1;
-        if (!physical_guard_begin(p, 4, p.const_offset, &physical_guard))
-            return false;
+                        "buffer), shared or PhysicalStorageBuffer pointer");
         if (p.const_offset % 4 != 0)
             return fail("LLVM backend: atomic address is not 4-byte aligned "
                         "(constant offset " +
                         std::to_string(p.const_offset) + ")");
+        int physical_guard32 = -1;
+        if (physical32 &&
+            !physical_guard_begin(p, 4, p.const_offset, &physical_guard32))
+            return false;
         int64_t selector = 0, typ = 0, scope = 0, semantics = 0;
         if (!int_arg(3, &selector) || !int_arg(4, &typ) ||
             !int_arg(5, &scope) || !int_arg(6, &semantics))
@@ -2128,8 +2195,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (p.space == Val::Space::Global ||
             p.space == Val::Space::Physical) {
             if (ra < 0 || (ra & 1) != 0)
-                return fail("LLVM backend: global/BDA atomic address pair must "
-                            "be an aligned register pair");
+                return fail("LLVM backend: global/physical atomic address "
+                            "pair must be an aligned register pair");
             if (p.const_offset != 0) {
                 const int tmp = alloc_regs(2);
                 if (tmp < 0) return false;
@@ -2172,7 +2239,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                     ? aisa::make_atoms(rd, ra, rv, rcmp, atyp, asel)
                     : aisa::make_atom(rd, ra, rv, rcmp, atyp, asel));
         if (addr_temp >= 0) free_regs(addr_temp, addr_temp_n);
-        physical_guard_end(physical_guard);
+        physical_guard_end(physical_guard32);
         vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
         return true;
     }
@@ -2183,19 +2250,20 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (args[0].kind != Val::Ptr)
             return fail("LLVM backend: atomic address is not a pointer");
         const Val& p = args[0];
-        if (p.space != Val::Space::Global &&
-            p.space != Val::Space::Shared &&
-            p.space != Val::Space::Physical)
+        const bool physical64 = p.space == Val::Space::Physical;
+        if (p.space != Val::Space::Global && p.space != Val::Space::Shared &&
+            !physical64)
             return fail("LLVM backend: 64-bit atomics require a global "
-                        "(storage buffer), PhysicalStorageBuffer or shared "
+                        "(storage buffer), shared or PhysicalStorageBuffer "
                         "pointer");
-        int physical_guard = -1;
-        if (!physical_guard_begin(p, 8, p.const_offset, &physical_guard))
-            return false;
         if (p.const_offset % 8 != 0)
             return fail("LLVM backend: 64-bit atomic address is not 8-byte "
                         "aligned (constant offset " +
                         std::to_string(p.const_offset) + ")");
+        int physical_guard64 = -1;
+        if (physical64 &&
+            !physical_guard_begin(p, 8, p.const_offset, &physical_guard64))
+            return false;
         int64_t selector = 0, typ = 0, scope = 0, semantics = 0;
         if (!int_arg(3, &selector) || !int_arg(4, &typ) ||
             !int_arg(5, &scope) || !int_arg(6, &semantics))
@@ -2283,7 +2351,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             b_.emit(aisa::make_atom(rd, ra, rv, rcmp, aisa::TYP_U64, atsel,
                                     signed_arg));
         if (addr_temp >= 0) free_regs(addr_temp, addr_temp_n);
-        physical_guard_end(physical_guard);
+        physical_guard_end(physical_guard64);
         vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
         return true;
     }
@@ -2481,6 +2549,29 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_bar_sync());
         return true;
     }
+    if (name == "@aurora.barrier_scoped") {
+        int64_t scope = 0, order = 0;
+        if (!int_arg(0, &scope) || !int_arg(1, &order))
+            return false;
+        if (scope < 0 || scope > 2 || order < 0 || order > 3)
+            return fail("LLVM backend: invalid scoped barrier scope/order");
+        if (order != 1)
+            b_.emit(aisa::make_membar(static_cast<uint32_t>(scope),
+                                      static_cast<uint32_t>(order)));
+        b_.emit(aisa::make_bar_sync());
+        return true;
+    }
+    if (name == "@aurora.memory_barrier") {
+        int64_t scope = 0, order = 0;
+        if (!int_arg(0, &scope) || !int_arg(1, &order))
+            return false;
+        if (scope < 0 || scope > 2 || order < 0 || order > 3)
+            return fail("LLVM backend: invalid memory_barrier scope/order");
+        if (order != 1)
+            b_.emit(aisa::make_membar(static_cast<uint32_t>(scope),
+                                      static_cast<uint32_t>(order)));
+        return true;
+    }
     if (name == "@aurora.f16_to_f32") {
         int ra = -1;
         if (!reg_arg(0, kScratchA, &ra)) return false;
@@ -2571,6 +2662,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         name == "@aurora.storage_image_store_rgba16f" ||
         name == "@aurora.storage_image_load_rgba16f_array" ||
         name == "@aurora.storage_image_store_rgba16f_array" ||
+        name == "@aurora.storage_image_load_pair" ||
+        name == "@aurora.storage_image_store_pair" ||
+        name == "@aurora.storage_image_load_pair_array" ||
+        name == "@aurora.storage_image_store_pair_array" ||
         name == "@aurora.storage_image_atomic" ||
         name == "@aurora.storage_image_atomic_array" ||
         name == "@aurora.storage_image_atomic_s32" ||
@@ -2583,6 +2678,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             name == "@aurora.storage_image_store_u32_array" ||
             name == "@aurora.storage_image_load_rgba16f_array" ||
             name == "@aurora.storage_image_store_rgba16f_array" ||
+            name == "@aurora.storage_image_load_pair_array" ||
+            name == "@aurora.storage_image_store_pair_array" ||
             name == "@aurora.storage_image_atomic_array" ||
             name == "@aurora.storage_image_atomic_s32_array";
         const bool is_atomic = name == "@aurora.storage_image_atomic" ||
@@ -2596,7 +2693,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             name == "@aurora.storage_image_load_rgba16f" ||
             name == "@aurora.storage_image_store_rgba16f" ||
             name == "@aurora.storage_image_load_rgba16f_array" ||
-            name == "@aurora.storage_image_store_rgba16f_array";
+            name == "@aurora.storage_image_store_rgba16f_array" ||
+            name == "@aurora.storage_image_load_pair" ||
+            name == "@aurora.storage_image_store_pair" ||
+            name == "@aurora.storage_image_load_pair_array" ||
+            name == "@aurora.storage_image_store_pair_array";
         int64_t desc = 0, count = 1;
         if (!int_arg(0, &desc)) return false;
         if (is_array && !int_arg(1, &count)) return false;
@@ -2616,6 +2717,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                               name == "@aurora.storage_image_store_u32" ||
                               name == "@aurora.storage_image_store_u32_array" ||
                               name == "@aurora.storage_image_store_rgba16f" ||
+                              name == "@aurora.storage_image_store_pair" ||
+                              name == "@aurora.storage_image_store_pair_array" ||
                               name ==
                                   "@aurora.storage_image_store_rgba16f_array";
         if (is_dim) {
@@ -2801,13 +2904,39 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             free_coords();
             return false;
         }
+        // The address pair is live in kImplScratch0/1 from this point on, so
+        // immediate operands must be materialised without materialize_int's
+        // kImplScratch1 scratch (which would clobber the address high word).
+        // materialize_u32 uses only its target register.
+        auto safe_reg_arg = [&](size_t i, int scratch, int* out) -> bool {
+            if (i >= args.size())
+                return fail("LLVM backend: missing call argument");
+            const Val& v = args[i];
+            if (v.kind == Val::ImmInt) {
+                materialize_u32(scratch, static_cast<uint32_t>(v.imm));
+                *out = scratch;
+                return true;
+            }
+            if (v.kind == Val::ImmFloat) {
+                const float f32 = static_cast<float>(v.fimm);
+                uint32_t bits = 0;
+                std::memcpy(&bits, &f32, 4);
+                materialize_u32(scratch, bits);
+                *out = scratch;
+                return true;
+            }
+            return reg_of(v, scratch, out);
+        };
         if (is_atomic) {
-            if (args.size() != (is_array ? 8u : 6u)) {
+            const bool modern_arity = args.size() == (is_array ? 9u : 7u);
+            const bool legacy_arity = args.size() == (is_array ? 8u : 6u);
+            if (!modern_arity && !legacy_arity) {
                 free_coords();
                 return fail("LLVM backend: malformed storage-image atomic "
                             "intrinsic");
             }
-            int64_t selector = 0;
+            int64_t selector = 0, atyp_arg = is_atomic_s32
+                ? aisa::TYP_S32 : aisa::TYP_U32;
             if (!int_arg(yarg + 3, &selector) || selector < 0 ||
                 selector > 7) {
                 free_coords();
@@ -2815,40 +2944,34 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                             "selector " +
                             std::to_string(selector));
             }
+            if (modern_arity &&
+                (!int_arg(yarg + 4, &atyp_arg) ||
+                 (atyp_arg != aisa::TYP_U32 && atyp_arg != aisa::TYP_S32))) {
+                free_coords();
+                return fail("LLVM backend: unsupported storage-image atomic "
+                            "type " +
+                            std::to_string(atyp_arg) +
+                            " (TYP_U32/TYP_S32 only)");
+            }
             int rd = alloc_regs(1);
             if (rd < 0) {
                 free_coords();
                 return false;
             }
-            // The address pair is live in kImplScratch0/1 here, so an
-            // immediate atomic operand must be materialised without
-            // materialize_int's kImplScratch1 scratch (which would clobber
-            // the address high word).  materialize_u32 uses only its target.
-            auto atomic_reg = [&](size_t i, int scratch, int* out) -> bool {
-                if (i >= args.size())
-                    return fail("LLVM backend: missing call argument");
-                if (args[i].kind == Val::ImmInt) {
-                    materialize_u32(scratch,
-                                    static_cast<uint32_t>(args[i].imm));
-                    *out = scratch;
-                    return true;
-                }
-                return reg_of(args[i], scratch, out);
-            };
             int rv = -1, rcmp = 0;
-            if (!atomic_reg(yarg + 1, kScratchC, &rv)) {
+            if (!safe_reg_arg(yarg + 1, kScratchC, &rv)) {
                 free_coords();
                 return false;
             }
             if (selector == aisa::atom::CAS &&
-                !atomic_reg(yarg + 2, kScratchD, &rcmp)) {
+                !safe_reg_arg(yarg + 2, kScratchD, &rcmp)) {
                 free_coords();
                 return false;
             }
             b_.emit(aisa::make_mov_imm(rd, 0));
             aisa::Instr at = aisa::make_atom(
                 rd, kImplScratch0, rv, rcmp,
-                is_atomic_s32 ? aisa::TYP_S32 : aisa::TYP_U32,
+                static_cast<uint8_t>(atyp_arg),
                 static_cast<uint8_t>(selector));
             at.pe = true;
             at.pred = kPredCmp;
@@ -2900,8 +3023,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const size_t varg = yarg + 1;
         if (is_rgba16f) {
             int vlo = -1, vhi = -1;
-            if (!reg_arg(varg, kScratchC, &vlo) ||
-                !reg_arg(varg + 1, kScratchD, &vhi)) {
+            if (!safe_reg_arg(varg, kScratchC, &vlo) ||
+                !safe_reg_arg(varg + 1, kScratchD, &vhi)) {
                 free_coords();
                 return false;
             }
@@ -2919,7 +3042,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             return true;
         }
         int vr = -1;
-        if (!reg_arg(varg, kScratchD, &vr)) {
+        if (!safe_reg_arg(varg, kScratchD, &vr)) {
             free_coords();
             return false;
         }
@@ -4357,9 +4480,14 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
         words(rest.substr(0, first_bracket));
     if (head.empty()) return fail("LLVM backend: malformed phi type");
     const std::string ty = head.back();
-    if (ty != "i64" && ty != "i32" && ty != "float" && ty != "i8" &&
-        ty != "i16" && ty != "ptr")
-        return fail("LLVM backend: unsupported phi type '" + ty + "'");
+    if (ty == "ptr") {
+        // Generic BDA pointer graphs use opaque 64-bit pointer pairs in the
+        // bounded PhysicalStorageBuffer subset.  The pair is carried like an
+        // i64 phi; uses remain guarded by the BDA validation guard.
+    } else if (ty != "i32" && ty != "i64" && ty != "float" &&
+               ty != "i1" && ty != "i8" && ty != "i16") {
+        return fail("LLVM backend: unsupported phi type " + ty);
+    }
     Phi phi;
     phi.name = lhs;
     phi.ty = ty;
@@ -4384,11 +4512,12 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
     }
     phis_by_result_[lhs] = phi;
     block_phis_[block].push_back(lhs);
-    if (ty == "ptr")
+    if (ty == "ptr") {
         vals_[lhs] = Val{Val::Ptr, "ptr", phi.reg, nregs, 0, 0, 0,
                          Val::Space::Physical};
-    else
+    } else {
         vals_[lhs] = Val{Val::Reg, ty, phi.reg, nregs, 0, 0, 0};
+    }
     return true;
 }
 
@@ -4646,7 +4775,11 @@ bool Backend::analyze_cfg(const std::string& ir) {
         std::string best;
         for (const std::string& p : it->second) {
             if (p == b) continue;
-            if (best.empty() || pdom_[p].size() < pdom_[best].size())
+            // The closest strict post-dominator has the largest
+            // post-dominator set (it contains itself plus every ancestor up
+            // to the exit); picking the smallest would choose the farthest
+            // exit and delay BSYNC past an inner merge/barrier.
+            if (best.empty() || pdom_[p].size() > pdom_[best].size())
                 best = p;
         }
         return best;
@@ -5238,6 +5371,7 @@ bool Backend::collect_phis(const std::string& ir) {
 bool Backend::emit_edges(const std::string& pred, const std::string& succ) {
     auto it = block_phis_.find(succ);
     if (it == block_phis_.end()) return true;
+    if (!emitted_phi_edges_.insert({pred, succ}).second) return true;
     for (const std::string& name : it->second) {
         auto pit = phis_by_result_.find(name);
         if (pit == phis_by_result_.end())
@@ -5258,11 +5392,22 @@ bool Backend::emit_edges(const std::string& pred, const std::string& succ) {
             int sr = -1;
             if (!reg_pair_of(v, kImplScratch0, &sr)) return false;
             if (sr != phi.reg) b_.emit(aisa::make_sys_mov64(phi.reg, sr));
+            // A GEP pointer may carry a constant byte offset separately from
+            // its register pair; fold it into the carried pointer value so
+            // the phi result (used as a pointer on the next edge) includes it.
+            if (phi.ty == "ptr" && v.kind == Val::Ptr &&
+                v.const_offset != 0) {
+                materialize_i64(kImplScratch0,
+                                static_cast<uint64_t>(v.const_offset));
+                b_.emit(aisa::make_alu(aisa::alu::IADD64, phi.reg, phi.reg,
+                                       kImplScratch0, aisa::TYP_U32));
+            }
         } else {
             int sr = -1;
             if (!reg_of(v, kScratchA, &sr)) return false;
             if (sr != phi.reg) b_.emit(aisa::make_mov(phi.reg, sr));
         }
+        maybe_release(edge->first);
     }
     return true;
 }
@@ -5649,10 +5794,14 @@ bool Backend::lower_line(const std::string& raw) {
     }
     // Release the operands after the instruction consumes them.  A value is
     // freed when its last textual use has been lowered; cross-block values
-    // and phi operands are pinned by analyze_uses().
+    // are pinned by analyze_uses().  Phi operands are consumed on CFG edges by
+    // emit_edges(), not at the textual phi line, so leave their use counts
+    // intact here (releasing them early would free a loop-carried producer at
+    // its definition before the backedge copy).
+    const bool is_phi = instr.rfind("phi ", 0) == 0;
     const std::vector<std::string> operands = ssa_operands(instr);
     if (!lower_instr(lhs, instr)) return false;
-    release_operands(operands);
+    if (!is_phi) release_operands(operands);
     if (!lhs.empty()) release_if_unused(lhs);
     return true;
 }

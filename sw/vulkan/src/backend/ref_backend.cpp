@@ -1771,13 +1771,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         "volume IDs 78..91");
                 }
             } else {
-                if (!astc_fmt) {
-                    return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                                 "TEX 3D BC compressed formats are not "
-                                 "supported (only bounded 2D-slice ASTC "
-                                 "volumes)");
-                }
-                if (!tex::is_astc_volume_format(format)) {
+                if (astc_fmt && !tex::is_astc_volume_format(format)) {
                     return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                                  "TEX ASTC volume footprint " +
                                      std::to_string(format) +
@@ -1789,6 +1783,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                  "TEX ASTC HDR profile is not supported for "
                                  "volumes");
                 }
+            }
+            if (!astc_fmt && !tex::is_bc_format(format)) {
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX volume compressed format " +
+                                 std::to_string(format) + " is not supported");
             }
         }
         if (layer_count_raw < 1 ||
@@ -1814,20 +1813,6 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX ASTC HDR RGBA16F volume IDs 78..91 require the "
                      "volume flag");
-    }
-    if (astc_hdr_f16) {
-        const uint32_t bad_flags =
-            abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR |
-            abi::TEXTURE_FLAG_COMPARE | abi::TEXTURE_FLAG_ARRAYED |
-            abi::TEXTURE_FLAG_CUBE | abi::TEXTURE_FLAG_ASTC_HDR;
-        if (filter != 0 || (flags & bad_flags) != 0 ||
-            (mip_count_raw > 1) || op == aisa::tex::TXL || grad_op ||
-            aniso_code != 0 || (!volume && layer_count_raw != 0)) {
-            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                         "TEX ASTC HDR RGBA16F needs nearest filtering, one "
-                         "mip level, 2D/volume TEX/TLD only and no sRGB/"
-                         "trilinear/compare/aniso/array/cube/profile flags");
-        }
     }
     if (cube) {
         if (width != height) {
@@ -1887,16 +1872,15 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint32_t bad_flags =
             abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR |
             abi::TEXTURE_FLAG_COMPARE | abi::TEXTURE_FLAG_ARRAYED |
-            abi::TEXTURE_FLAG_CUBE | abi::TEXTURE_FLAG_VOLUME |
-            abi::TEXTURE_FLAG_ASTC_HDR;
-        if (arrayed || cube || volume || filter != 0 ||
-            (flags & bad_flags) != 0 || mips > 1 ||
-            op == aisa::tex::TXL || grad_op || aniso_code != 0 ||
-            layer_count_raw != 0) {
+            abi::TEXTURE_FLAG_CUBE | abi::TEXTURE_FLAG_ASTC_HDR;
+        if (filter != 0 || (flags & bad_flags) != 0 ||
+            (mip_count_raw > 1) || op == aisa::tex::TXL ||
+            aniso_code != 0 || (!volume && layer_count_raw != 0)) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX ASTC HDR RGBA16F needs nearest filtering, one "
-                         "mip level, 2D TEX/TLD only and no sRGB/compare/"
-                         "aniso/profile/array/cube flags");
+                         "mip level, 2D/volume TEX/TEX.GRAD/TLD only and no "
+                         "sRGB/trilinear/compare/aniso/array/cube/profile "
+                         "flags");
         }
     }
     if (mip_stride != 0 && (mip_stride % 4) != 0) {

@@ -2154,9 +2154,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val astcHdrF16 = format >= 64.U && format <= 91.U
       val astcHdrF16Vol = format >= 78.U && format <= 91.U
       val astcAny = astcFmt || astcHdrF16
+      val bcFmt = format >= 4.U && format <= 11.U
       val astcVolumeFmt = (astcFmt && format >= 16.U && format <= 43.U) ||
         (astcHdrF16 && astcHdrF16Vol)
-      val compressed = (format >= 4.U && format <= 11.U) || astcAny
+      val compressed = bcFmt || astcAny
       val texMmuFmtBad: Bool =
         if (c.textureMmu) extMode === 1.U && compressed else false.B
       // G6.6e depth/shadow formats: 12 R8_UNORM, 13 R16_UNORM,
@@ -2262,14 +2263,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
           Mux(volume, !astcHdrF16Vol || format < 78.U || format > 91.U,
             astcHdrF16Vol || (format < 64.U || format > 77.U)))) ||
         (compressed && blockAlign) ||
-        // G6.6l/G6.6r.4: volume descriptors reject array/cube combinations
-        // and W address bits outside a volume; compressed volumes are bounded
-        // to 2D-slice ASTC with standard 2D footprints (format IDs 16..43,
-        // UNORM/sRGB), rejecting BC, non-standard footprints and HDR-profile
-        // volumes loudly.  G6.6p supports bounded volume anisotropy.
+        // G6.6l/G6.6r.4/Batch14 X1: volume descriptors reject array/cube
+        // combinations and W address bits outside a volume; compressed
+        // volumes are bounded to 2D-slice BC1..BC5 (4x4 blocks) and standard
+        // 2D ASTC footprints (format IDs 16..43 UNORM/sRGB), plus bounded
+        // ASTC HDR RGBA16F 2D-slice volumes (78..91); non-standard ASTC and
+        // HDR-profile volumes reject loudly.  G6.6p supports bounded volume anisotropy.
         (volume && (arrayed || cube || astcHdr ||
-          (compressed && !astcHdrF16 && !astcVolumeFmt) ||
-          (compressed && astcHdrF16 && !astcHdrF16Vol))) ||
+          (compressed && !(bcFmt || astcVolumeFmt)))) ||
         (!volume && wrapW =/= 0.U) ||
         // Integer formats support only unfiltered texel fetch (TLD) and
         // nearest coordinate sampling (TEX) with a single mip level: no

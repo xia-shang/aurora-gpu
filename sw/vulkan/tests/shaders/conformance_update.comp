@@ -1,0 +1,8 @@
+// Batch-14 K5 descriptor update-after-bind/lifetime conformance kernel.
+#version 450
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) buffer A { uint v; } a;
+layout(std430, set = 0, binding = 1) buffer B { uint v; } b;
+void main() {
+    b.v = a.v + 1u;
+}

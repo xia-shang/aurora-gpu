@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <vector>
 #include <string>
 #include <vector>
 
@@ -1927,6 +1928,19 @@ int main(int argc, char **argv) {
         std::snprintf(name, sizeof name,
                       "ASTC HDR RGBA16F TEX %s", tb.name);
         runModelCase(name, dh, false, false, 0xf, u, v);
+        // Batch 14 X1: implicit fragment sampling lowers to TEX.GRAD; with one
+        // nearest mip this is exactly the single-texel HDR sample.
+        uint32_t hdxu[32]{}, hdxv[32]{}, hdyu[32]{}, hdyv[32]{};
+        for (int l = 0; l < 4; l++) {
+          hdxu[l] = f2b(0.0125f);
+          hdxv[l] = f2b(0.00390625f);
+          hdyu[l] = f2b(-0.00390625f);
+          hdyv[l] = f2b(0.025f);
+        }
+        std::snprintf(name, sizeof name,
+                      "ASTC HDR RGBA16F TEX.GRAD nearest %s", tb.name);
+        runModelCase(name, dh, false, false, 0xf, u, v, false, nullptr,
+                     nullptr, true, hdxu, hdxv, hdyu, hdyv);
       }
       // Random standard-footprint HDR RGBA16F corpus (C++ model vs RTL).
       {
@@ -3586,10 +3600,11 @@ int main(int argc, char **argv) {
                    nullptr, wF);
     }
 
-    // G6.6r.4: bounded compressed 3D ASTC volume sampling.  2D-slice
-    // standard footprints (4x4..12x12 UNORM/sRGB), mips/nearest/linear/
-    // trilinear z-slice sampling, padded edge blocks, and loud rejection of
-    // unsupported BC/non-standard/HDR/dual-plane volume combinations.
+    // G6.6r.4/Batch14 X1: bounded compressed 3D volume sampling.  2D-slice
+    // BC1..BC5 (4x4 blocks) and standard-footprint ASTC (4x4..12x12
+    // UNORM/sRGB), mips/nearest/linear/trilinear z-slice sampling, padded
+    // edge blocks, and loud rejection of non-standard/HDR/dual-plane volume
+    // combinations.
     {
       auto hexblk = [](const char *hex, uint8_t out[16]) {
         auto nib = [](char c) {
@@ -3893,13 +3908,61 @@ int main(int argc, char **argv) {
                          wF);
     check(!rvan.fault,
           "volume anisotropy descriptor accepted");
-    badv = dv; badv.layerCount = 4; badv.format = 4;
-    writeDesc(0x900, badv);
-    pulseInvalidate();
-    Sample rvc = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
-                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
-                        wF);
-    check(rvc.fault && rvc.code == 1, "volume BC format faults code 1");
+    // Batch 14 X1: BC1..BC5 2D-slice volumes are supported (4x4 blocks,
+    // block bytes 8/16, per-slice block grid).  Use solid per-slice BC1
+    // blocks so nearest/linear U/V/W and z-slice indexing are exact.
+    {
+      auto bc1Solid = [](uint16_t rgb565, uint8_t blk[8]) {
+        blk[0] = static_cast<uint8_t>(rgb565 & 0xff);
+        blk[1] = static_cast<uint8_t>(rgb565 >> 8);
+        blk[2] = blk[0];
+        blk[3] = blk[1];
+        for (int i = 4; i < 8; i++) blk[i] = 0;
+      };
+      Desc dbc;
+      dbc.base = 0x4c000; dbc.width = 8; dbc.height = 8; dbc.pitch = 16;
+      dbc.mipCount = 1; dbc.layerCount = 3; dbc.format = 4;
+      dbc.flags = (1u << 28) | (15u << 23);
+      const uint16_t sliceColors[3] = {0xf800u, 0x07e0u, 0x001fu};
+      for (uint32_t z = 0; z < 3; z++) {
+        Level l = levelOf(dbc, 0, 0);
+        uint8_t blk[8];
+        bc1Solid(sliceColors[z], blk);
+        for (uint32_t by = 0; by < 2; by++)
+          for (uint32_t bx = 0; bx < 2; bx++)
+            putBlock(l.base + z * l.slice, l.pitch, bx, by, 8, blk);
+      }
+      uint32_t bu[8], bv[8], bw[8];
+      float cu[8] = {0.03f, 0.17f, 0.33f, 0.51f, 0.67f, 0.83f, 0.93f, 0.99f};
+      float cv[8] = {0.91f, 0.27f, 0.61f, 0.12f, 0.48f, 0.76f, 0.34f, 0.89f};
+      float cw[8] = {0.04f, 0.20f, 0.34f, 0.49f, 0.51f, 0.66f, 0.82f, 0.96f};
+      for (int l = 0; l < 8; l++) {
+        std::memcpy(&bu[l], &cu[l], 4);
+        std::memcpy(&bv[l], &cv[l], 4);
+        bw[l] = f2b(cw[l]);
+      }
+      writeDesc(0x900, dbc);
+      pulseInvalidate();
+      runModelCase("BC1 volume nearest z slices", dbc, false, false, kMask,
+                   bu, bv, false, nullptr, nullptr, false, nullptr, nullptr,
+                   nullptr, nullptr, bw);
+      Desc dbcl = dbc;
+      dbcl.filter = 1;
+      writeDesc(0x900, dbcl);
+      pulseInvalidate();
+      runModelCase("BC1 volume linear U/V/W", dbcl, false, true, kMask, bu,
+                   bv, false, nullptr, nullptr, false, nullptr, nullptr,
+                   nullptr, nullptr, bw);
+      Desc dbct = dbcl;
+      dbct.flags |= 2u;  // trilinear mip path with one mip
+      writeDesc(0x900, dbct);
+      pulseInvalidate();
+      runModelCase("BC1 volume trilinear single mip", dbct, false, true,
+                   kMask, bu, bv, false, nullptr, nullptr, false, nullptr,
+                   nullptr, nullptr, nullptr, bw);
+    }
+    // TLD z out of range / negative faults code 3.
+    writeDesc(0x900, dv);
     // TLD z out of range / negative faults code 3.
     writeDesc(0x900, dv);
     pulseInvalidate();
@@ -4114,6 +4177,190 @@ int main(int argc, char **argv) {
       check(planar.w_taps == 1 && planar.uv_taps * planar.w_taps <= 4,
             "volume zero W derivative keeps one W slice");
     }
+  }
+  // ------------------------------------------------------------------
+  // Batch 14 X2: anisotropy/mip/LOD/cube/array/volume/shadow-compare
+  // matrix closure (exact model-vs-RTL semantics + negative format matrix).
+  // ------------------------------------------------------------------
+  {
+    const uint32_t kMask = 0xff;
+    uint32_t u[32]{}, v[32]{}, gz[32]{}, refs[32]{};
+    uint32_t dxu[32]{}, dxv[32]{}, dyu[32]{}, dyv[32]{};
+    uint32_t layers[32]{}, lods[32]{};
+
+    // 8x8 RGBA8 packed 4-level mip ladder for LOD clamp/bias/border/aniso.
+    Desc dm;
+    dm.base = 0x98000; dm.width = 8; dm.height = 8; dm.pitch = 32;
+    dm.mipCount = 4; dm.format = 0; dm.flags = (15u << 23);
+    for (uint32_t m = 0; m < 4; m++) {
+      Level l = levelOf(dm, m, 0);
+      for (uint32_t y = 0; y < l.h; y++)
+        for (uint32_t x = 0; x < l.w; x++)
+          putTexel(l.base, l.pitch, x, y,
+                   static_cast<uint8_t>(19 + m * 47 + x * 31 + y * 11),
+                   static_cast<uint8_t>(201 - m * 29 - x * 17 + y * 23),
+                   static_cast<uint8_t>(43 + m * 19 + x * 13 + y * 37),
+                   static_cast<uint8_t>(255 - m * 17 - x * 7 - y * 5));
+    }
+    for (int l = 0; l < 32; l++) {
+      float fu = (l % 5) * 0.22f;
+      float fv = (l % 7) * 0.14f;
+      std::memcpy(&u[l], &fu, 4);
+      std::memcpy(&v[l], &fv, 4);
+      float m = (l & 1) ? 0.25f : 0.0625f;
+      dxu[l] = f2b(m); dxv[l] = f2b(0.0f);
+      dyu[l] = f2b(0.0f); dyv[l] = f2b((l & 2) ? 0.25f : 0.125f);
+      float lod = 0.0f + 0.25f * (l & 7);
+      lods[l] = f2b(lod);
+    }
+    writeDesc(0x900, dm);
+    pulseInvalidate();
+    runModelCase("matrix mip TXL nearest base", dm, false, false, kMask, u, v,
+                 true, lods);
+    Desc dmax = dm;
+    dmax.filter = 1; dmax.flags = 2u | (3u << 19) | (3u << 23);
+    writeDesc(0x900, dmax);
+    pulseInvalidate();
+    runModelCase("matrix LOD min=max=3 clamp trilinear", dmax, false, true,
+                 kMask, u, v, true, lods);
+    Desc dmin = dm;
+    dmin.filter = 1; dmin.flags = 2u | (0u << 19) | (0u << 23) |
+                                  (0x80u << 8);
+    writeDesc(0x900, dmin);
+    pulseInvalidate();
+    runModelCase("matrix LOD clamp 0 + bias -8", dmin, false, true, kMask, u,
+                 v, true, lods);
+    Desc dborder = dmax;
+    dborder.flags = 2u | (2u << 2) | (15u << 23);
+    dborder.wrapU = 3; dborder.wrapV = 3;
+    writeDesc(0x900, dborder);
+    pulseInvalidate();
+    runModelCase("matrix opaque-white border + trilinear", dborder, false,
+                 true, kMask, u, v, true, lods);
+    Desc daniso = dm;
+    daniso.filter = 1;
+    daniso.flags = (3u << 4) | (2u << 2) | 2u | (15u << 23);
+    daniso.wrapU = 3; daniso.wrapV = 3;
+    writeDesc(0x900, daniso);
+    pulseInvalidate();
+    runModelCase("matrix aniso 8x + white border TEX.GRAD", daniso, false,
+                 true, kMask, u, v, false, nullptr, nullptr, true, dxu, dxv,
+                 dyu, dyv);
+    for (int l = 0; l < 32; l++) {
+      float east = 0.9f, north = 0.4f;
+      std::memcpy(&u[l], &east, 4);
+      std::memcpy(&v[l], &north, 4);
+      layers[l] = static_cast<uint32_t>(l % 3);
+    }
+    // 4x4x3 2D-array R8 shadow compare (all eight compare ops nearest).
+    Desc da;
+    da.base = 0x9a000; da.width = 4; da.height = 4; da.pitch = 4;
+    da.mipCount = 1; da.layerCount = 3; da.format = 12; da.filter = 0;
+    da.flags = (1u << 7) | (1u << 6) | (15u << 23);
+    for (uint32_t ly = 0; ly < 3; ly++) {
+      Level l = levelOf(da, 0, ly);
+      for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 4; x++)
+          mem[l.base + y * l.pitch + x] =
+              static_cast<uint8_t>((31u + ly * 71u + x * 43u + y * 19u) &
+                                   0xffu);
+    }
+    for (int l = 0; l < 32; l++) refs[l] = f2b(0.2f + 0.02f * (l & 15));
+    for (uint32_t op = 0; op < 8; op++) {
+      Desc d = da;
+      d.flags = (1u << 7) | (1u << 6) | (op << 16) | (15u << 23);
+      writeDesc(0x900, d);
+      pulseInvalidate();
+      char nm[96];
+      std::snprintf(nm, sizeof nm,
+                    "matrix array R8 shadow compare op %u nearest", op);
+      runModelCase(nm, d, false, false, kMask, u, v, false, nullptr, refs,
+                   false, nullptr, nullptr, nullptr, nullptr, layers);
+    }
+    Desc dal = da;
+    dal.filter = 1;
+    dal.flags = (1u << 7) | (1u << 6) | (3u << 16) | (15u << 23);
+    writeDesc(0x900, dal);
+    pulseInvalidate();
+    runModelCase("matrix array R8 shadow compare LEQUAL linear", dal, false,
+                 true, kMask, u, v, false, nullptr, refs, false, nullptr,
+                 nullptr, nullptr, nullptr, layers);
+
+    // Loud negative format/flag matrix (every case must fault code 1).
+    struct BadDesc {
+      const char *what;
+      Desc d;
+      bool tld;
+      bool txl;
+    };
+    uint32_t zeroU[32]{}, zeroV[32]{};
+    auto badBase = [&]() {
+      Desc d;
+      d.base = 0x9c000; d.width = 8; d.height = 8; d.pitch = 32;
+      d.mipCount = 1; d.layerCount = 0; d.format = 0; d.filter = 0;
+      d.flags = 0;
+      for (uint32_t y = 0; y < 8; y++)
+        for (uint32_t x = 0; x < 8; x++)
+          putTexel(d.base, d.pitch, x, y, 10, 20, 30, 255);
+      return d;
+    };
+    std::vector<BadDesc> bads;
+    {
+      Desc d = badBase(); d.flags = 1u << 6;
+      bads.push_back({"compare on colour RGBA8", d, false, false});
+      d = badBase(); d.format = 12;
+      bads.push_back({"depth format 12 without compare", d, false, false});
+      d = badBase(); d.format = 2; d.flags = 1u << 4;
+      bads.push_back({"anisotropy on integer format", d, false, false});
+      d = badBase(); d.format = 4; d.width = 8; d.height = 8; d.pitch = 16;
+      d.flags = 1u << 4;
+      bads.push_back({"anisotropy on BC1 format", d, false, false});
+      d = badBase(); d.format = 16; d.width = 8; d.height = 8; d.pitch = 32;
+      d.flags = 1u << 4;
+      bads.push_back({"anisotropy on ASTC format", d, false, false});
+      d = badBase(); d.flags = 1u << 4;
+      bads.push_back({"anisotropy with TLD", d, true, false});
+      d = badBase(); d.format = 12; d.flags = 1u << 6;
+      bads.push_back({"compare with TLD", d, true, false});
+      d = badBase(); d.format = 12; d.flags = 1u << 6;
+      bads.push_back({"compare with TXL", d, false, true});
+      d = badBase(); d.width = 4; d.height = 4; d.pitch = 16;
+      d.layerCount = 6; d.flags = (1u << 27);
+      bads.push_back({"cube TLD fetch", d, true, false});
+      d = badBase(); d.width = 8; d.height = 4; d.pitch = 32;
+      d.layerCount = 6; d.flags = (1u << 27);
+      bads.push_back({"non-square cube descriptor", d, false, false});
+      d = badBase(); d.flags = (3u << 19) | (1u << 23);
+      bads.push_back({"minLod greater than maxLod", d, false, false});
+      d = badBase(); d.flags = 3u << 2;
+      bads.push_back({"reserved border mode 3", d, false, false});
+      d = badBase(); d.mipCount = 14;
+      bads.push_back({"mip count 14 exceeds ladder", d, false, false});
+      d = badBase(); d.format = 64; d.width = 4; d.height = 4; d.pitch = 16;
+      d.filter = 1;
+      bads.push_back({"ASTC HDR RGBA16F linear filter", d, false, false});
+      d = badBase(); d.format = 64; d.width = 4; d.height = 4; d.pitch = 16;
+      d.flags = 1u << 7; d.layerCount = 2;
+      bads.push_back({"ASTC HDR RGBA16F arrayed", d, false, false});
+      d = badBase(); d.width = 4; d.height = 4; d.pitch = 16;
+      d.flags = 1u << 7; d.layerCount = 0;
+      bads.push_back({"array layer count 0", d, false, false});
+      d = badBase(); d.width = 4; d.height = 4; d.pitch = 16;
+      d.flags = 1u << 7; d.layerCount = 65;
+      bads.push_back({"array layer count 65", d, false, false});
+      d = badBase(); d.flags = 1u << 29;
+      bads.push_back({"reserved flag bit 29 on non-volume", d, false, false});
+      d = badBase(); d.format = 4; d.pitch = 16; d.flags = 1u << 6;
+      bads.push_back({"compare on BC1 colour format", d, false, false});
+    }
+    for (const BadDesc &b : bads) {
+      writeDesc(0x900, b.d);
+      pulseInvalidate();
+      Sample s = runTmu(b.tld, 0x900, 0x1, zeroU, zeroV, 200000, b.txl);
+      check(s.fault && s.code == 1, b.what);
+    }
+    std::printf("ok   matrix closure: %zu negative format/flag cases fault "
+                "code 1\n", bads.size());
   }
   std::printf("tmu-tb summary: cycles=%llu mem=%llu insts=%u tlds=%u "
               "txl=%u texels=%u bilinear=%u trilinear=%u faults=%u hits=%u "
