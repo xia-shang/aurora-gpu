@@ -199,6 +199,33 @@ run; `triangle-rtl` is covered by the `perf` step, which invokes the full
 `tests/graphics/run_triangle.py` (single and depth demos) and validates the
 pixels/ROP through that runner's checks.
 
+## 5.1 Structured coverage/regression matrix (batch 14 G5)
+
+`scripts/coverage_matrix.py` is an offline inventory/reporting tool (not
+structural code coverage).  It discovers Python `def test_*` methods and
+`sw/vulkan/CMakeLists.txt` CTest names, matches them against explicit
+per-feature module/CTest/script selectors, classifies names into
+positive/negative/combo counts, and prints explicit per-feature gaps.
+
+Current checked-in report: **14 features, 1,074 matched test entries** (689
+positive, 224 negative, 161 combo), **20 explicit gaps**, `missing_selectors=0`,
+`matrix_digest=39dd98842d662a24…`.  It covers the G1–G5 batch slices plus ISA,
+memory/L1/L2/controller, MMU/IOMMU/ATS, coherence/atomics/ordering,
+CP/DMA/MCU/driver, ROP/MSAA, TMU/texture/ASTC, Vulkan host/RTL rows.  The
+report honestly records missing category combinations (for example the RTL
+SimBackend entry has no name-matched negative/combo tests in this inventory)
+and opt-in/heavy/external gaps.
+
+```sh
+python3 scripts/coverage_matrix.py --check
+python3 scripts/coverage_matrix.py --check --json-out build/coverage-matrix.json
+PYTHONPATH=sw:tests python3 -m unittest -v tests.test_coverage_matrix
+```
+
+The release gate includes this as `coverage-matrix` (V0/V5).  Counts are
+transparent name-derived inventory labels, not line/branch/toggle coverage;
+no coverage-instrumented rebuild is claimed.
+
 ## 6. Known gaps
 
 - **AISA fault injection is not a dedicated RTL step.**  The MMU/IOMMU and ROP

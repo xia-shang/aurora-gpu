@@ -1,0 +1,5 @@
+H5TRACE {"seed":1,"ops":44,"compressed_writes":4,"avoided_writes":4,"read_hits":0,"expansions":4,"evictions":0,"backing_reqs":44,"backing_reads":23,"backing_writes":21,"occupancy":0,"digest":"5c7b566e1c302fd8"}
+H5TRACE {"seed":7,"ops":55,"compressed_writes":2,"avoided_writes":2,"read_hits":1,"expansions":2,"evictions":0,"backing_reqs":53,"backing_reads":31,"backing_writes":22,"occupancy":0,"digest":"83930ef43bdfc1e0"}
+H5TRACE {"seed":42,"ops":47,"compressed_writes":2,"avoided_writes":2,"read_hits":1,"expansions":2,"evictions":0,"backing_reqs":46,"backing_reads":26,"backing_writes":20,"occupancy":0,"digest":"3a7b318e27c0bcb2"}
+H5TRACE {"seed":123,"ops":47,"compressed_writes":3,"avoided_writes":3,"read_hits":0,"expansions":3,"evictions":0,"backing_reqs":45,"backing_reads":24,"backing_writes":21,"occupancy":0,"digest":"76306ebad3e6f305"}
+H5TRACE {"seed":4919,"ops":45,"compressed_writes":3,"avoided_writes":3,"read_hits":0,"expansions":3,"evictions":0,"backing_reqs":45,"backing_reads":29,"backing_writes":16,"occupancy":0,"digest":"49b52ddd40edf869"}

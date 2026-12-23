@@ -630,6 +630,32 @@ contained faults through the existing MCU device-IOMMU; it is not a general
 system IOMMU or arbitrary DMA fault-injection model. The `soak-board` row and
 `run_soak.py` are bounded deterministic proxies, not a 24 h board run.
 
+## 8.2 Portable/board/fault/24h-plan/FPGA-lint runner (batch 14 G3)
+
+`tests/soc/run_portable.py` is the host-side deterministic companion to the
+12-row full-system matrix.  It does **not** substitute for RTL/board/FPGA
+evidence; its rows are explicitly scoped contracts with per-row wall/log
+bounds and SHA-256 log/evidence digests:
+
+| Row | Coverage | Evidence |
+|---|---|---|
+| `portable-matrix-contract` | 12 matrix rows / 31 coverage tags / 12 verifiers / bounds | PASS; all rows have positive cycle/word/wall/log bounds |
+| `portable-board` | firmware/testbench/fixture address agreement, RV32I flags, clean-room scan | PASS; 8 fixtures, 6,682 source lines, 0 host-absolute paths, 0 vendor tokens; `board_evidence=false` |
+| `portable-fault` | fault rows/tags/verifiers and malformed-evidence rejection | PASS; 4 fault rows / 22 tags, 8/8 negative rejections; host contract only |
+| `portable-soak-24h` | deterministic 24 h schedule/resource-bound plan | PASS; 24 buckets / 1,440 slots, cycle bound 15,000,000,000, log bound 2,880,000,000 B, wall bound 86,400 s; `executed=false`, `claims_24h_soak=false` |
+| `portable-fpga` | static SoC/top-level portability lint | PASS; 6,669 source lines, 0 vendor tokens, 0 external blackboxes, 5 internal block-elaboration stubs; `synthesis_claim=false`, `board_claim=false` |
+
+`tests/soc/run_matrix.py` now also enforces per-row `max_wall_seconds` and
+`max_log_bytes`, checks the cycle bound, records raw-log/evidence SHA-256
+digests and emits `resource_bounds` plus row order in its JSON summary.  Exact
+logging is reproducible: repeated runs with separate log directories produce
+identical row/evidence/log digests.
+
+Honest gaps: these portable rows are planning/contract/static-lint evidence
+only.  They are not an executed 24 h soak, board run, FPGA synthesis/bitstream
+or arbitrary hardware fault injection; the full SoC matrix still needs the
+fresh Verilator `AuroraSoC` build and is not replaced by host-side rows.
+
 ## 9. Real-hardware gaps
 
 - No DDR controller or external memory: the UMA aperture is a 16 MiB flat

@@ -129,7 +129,7 @@ AISA GPR holds one 32-bit value.  Mapping:
 | vertex/fragment `Input`/`Output` | `@aurora.stage_in`/`@aurora.stage_out` + scalar loads/stores at the canonical staging offsets |
 | builtins | `@aurora.global_id_x/y/z`, `local_id_*`, `workgroup_id_*`, `num_workgroups_*`, `@aurora.local_index`, `@aurora.vertex_index` |
 | arithmetic/compare/convert | `add`, `mul`, `fadd`, `fmul`, `icmp`, `fcmp`, `sext`/`zext`/`trunc`, … |
-| `OpControlBarrier`/`OpMemoryBarrier` | `call void @aurora.barrier()` |
+| `OpControlBarrier`/`OpMemoryBarrier` | `@aurora.memory_barrier(i32 scope, i32 order)` + `@aurora.barrier()`; Workgroup/Device/CrossDevice scopes map to CTA/GPU/SYS `MEMBAR`, order bits map to ACQ/REL/ACQ_REL/RELAXED/SC, QueueFamily and Volatile/MakeAvailable/MakeVisible are rejected |
 | fp16 load/store | raw `i16`; arithmetic goes `i16 -> f32 -> op -> f32 -> i16` through `@aurora.f16_to_f32`/`@aurora.f32_to_f16` |
 | `OpSDot`/`OpUDot` packed | `@aurora.dot_i8`/`dot_u8`; saturating forms `dot_*_sat(a,b,c)` |
 | vector int8 dot | `@aurora.dot_i8x4`/`dot_u8x4` with 4+4 scalar components |
@@ -295,24 +295,25 @@ Executed and tested (all through the LLVM path):
   32-byte fragment output record when a discard status is present;
 - `GLSL.std.450` `FClamp`, `FMin`, `FMax`, `Sqrt`, `FAbs`, `Floor`, `Ceil`,
   `Trunc`, `Fract`, `SAbs`, and signed/unsigned `Min`/`Max`/`Clamp`;
-- 32-bit integer atomics on storage buffers and workgroup memory:
-  `OpAtomicIAdd`, `OpAtomicISub`, `OpAtomicSMin`, `OpAtomicUMin`,
-  `OpAtomicSMax`, `OpAtomicUMax`, `OpAtomicAnd`, `OpAtomicOr`, `OpAtomicXor`,
-  `OpAtomicExchange` and `OpAtomicCompareExchange` (strong form).  The front
-  end emits `@aurora.atomic_i32(ptr, value, compare, selector, typ, scope,
-  semantics)` and `@aurora.atomic_i64(ptr, value, compare, selector, typ,
-  scope, semantics[, signed])`; the optional 64-bit signed flag selects
-  `.S64` MIN/MAX (the memory `S` bit).  `OpAtomicISub` is lowered to an ADD
-  of the two's-complement negation because AISA has no atomic-subtract
-  selector.  The AISA v1
-  `ATOM`/`ATOMS` word is sequentially consistent at device scope, which
-  subsumes the SPIR-V Device/Workgroup/Subgroup/Invocation scopes and the
-  Relaxed/Acquire/Release/AcquireRelease/SequentiallyConsistent orders it
-  accepts.  The return value is the pre-update word.  `ATOM` is used for
-  `StorageBuffer` pointers and `ATOMS` for `Workgroup` pointers;
-  `OpAtomicLoad`/`Store`/`IIncrement`/`IDecrement`/flag ops, 8/16-bit,
-  16-byte and floating-point atomics are rejected (32/64-bit `ATOM`/`ATOMS`
-  and 64-bit global `RED` cover all selectors per the RTL);
+- 32/64-bit integer atomics on storage buffers, workgroup memory and bounded
+  `PhysicalStorageBuffer` pointers: `OpAtomicIAdd`, `OpAtomicISub`,
+  `OpAtomicIIncrement`/`IDecrement`, `OpAtomicSMin`, `OpAtomicUMin`,
+  `OpAtomicSMax`/`UMax`, `OpAtomicAnd`, `OpAtomicOr`, `OpAtomicXor`,
+  `OpAtomicExchange`, `OpAtomicCompareExchange` and weak form,
+  `OpAtomicLoad`/`OpAtomicStore`.  RMWs emit
+  `@aurora.atomic_i32(ptr, value, compare, selector, typ, scope, semantics)`
+  / `@aurora.atomic_i64(..., signed)`; `OpAtomicISub`/`IDecrement` lower to ADD
+  of the two's-complement negation, `OpAtomicIIncrement` to ADD 1, and
+  `OpAtomicLoad`/`Store` validate acquire/release/SC semantics and lower to
+  naturally aligned guarded loads/stores.  The AISA v1 `ATOM`/`ATOMS` word is
+  sequentially consistent at device scope, subsuming Device/Workgroup/Subgroup/
+  Invocation scopes and Relaxed/Acquire/Release/AcquireRelease/
+  SequentiallyConsistent orders; CrossDevice/QueueFamily scopes and
+  Volatile/MakeAvailable/MakeVisible or contradictory order bits are rejected.
+  `ATOM` is used for `StorageBuffer` and `PhysicalStorageBuffer` pointers with
+  the BDA range/alignment guard, and `ATOMS` for `Workgroup` pointers.
+  `OpAtomicFlagTestAndSet`/`OpAtomicFlagClear`, 8/16-bit, 16-byte and
+  floating-point atomics remain loud rejections;
 - subgroup operations (compute, wave32): `subgroupElect`, `subgroupAll/Any/
   AllEqual`, `subgroupBallot` and the ballot bit/count/find operations,
   `subgroupBroadcast/BroadcastFirst`, `subgroupShuffle/Xor/Up/Down`, the quad
@@ -555,13 +556,14 @@ std430.  64-bit graphics stage I/O, `Float64` conversions, vector `OpPhi` and
 Explicitly rejected with a diagnostic (no partial lowering):
 
 - SPIR-V capabilities outside the shader subset (e.g. `Kernel`);
-- atomics outside the supported integer RMW set: `OpAtomicLoad`/`OpAtomicStore`,
-  `OpAtomicIIncrement`/`IDecrement`, flag atomics, 8/16-bit widths,
-  16-byte widths and floating-point atomics (32/64-bit `ATOM`/`ATOMS` and
-  64-bit global `RED` cover all selectors);
+- atomics outside the supported integer forms: `OpAtomicFlag*`, 8/16-bit
+  widths, 16-byte widths and floating-point atomics (32/64-bit
+  `ATOM`/`ATOMS`/`RED` cover RMW selectors plus
+  `OpAtomicLoad`/`Store`/`IIncrement`/`IDecrement`/weak CAS);
 - specialization-constant `OpSpecConstantOp`/`OpExecutionModeId`, mipmapped
-  sampling, storage-image atomics and non-RGBA8 storage formats,
-  lane-varying `OpSwitch`, and the deferred 64-bit forms listed above
+  sampling, storage-image atomics beyond R32_UINT/R32_SINT and storage-image
+  formats outside the nine-format matrix, lane-varying `OpSwitch`, and the
+  deferred 64-bit forms listed above
   (saturating/128-bit results, 16-byte atomics, 64-bit graphics stage I/O,
   `Float64` conversions, vector `OpPhi`, unstructured i64 CFG);
   32-bit integer division/remainder also remains rejected (only the bounded
@@ -812,9 +814,11 @@ These are instruction counts and functional checks, not performance claims.
 
 ## Remaining gaps
 
-1. **Front-end breadth:** storage-image formats beyond RGBA8, image atomics,
-   mipmaps/LOD selection, saturating/128-bit 64-bit integer forms, 16-byte
-   atomics, shared/constant 128-bit memory, vector 64-bit memory and
+1. **Front-end breadth:** storage-image formats beyond the nine-format matrix
+   and R32 integer atomics (e.g. RGBA32F/UI, RGBA8_SNORM, float/packed-RGBA/
+   64-bit/16-byte image atomics), image atomic flag ops, mipmaps/LOD selection,
+   saturating/128-bit 64-bit integer forms, 16-byte atomics,
+   shared/constant 128-bit memory, vector 64-bit memory and
    unstructured i64 CFG,
    `OpSpecConstantOp`, the remaining
    GLSL.std.450 ops (transcendentals,
@@ -824,10 +828,14 @@ These are instruction counts and functional checks, not performance claims.
    quad/reduction/scan lowering and subgroup builtins are implemented for
    compute on both backends.  Matrices, helper functions,
    default-valued specialization constants, `OpDot` and constant
-   `OpVectorShuffle` are implemented.  32-bit integer RMW atomics are
-   implemented; atomic load/store/flag ops, floating-point atomics,
-  16-byte atomics and scoped (AISA v2 class-7) RTL atomic encodings remain
-   deferred to the weak-memory increment (G4).  The bounded 64-bit integer
+   `OpVectorShuffle` are implemented.  Integer RMW atomics plus
+   `OpAtomicLoad`/`OpAtomicStore`/`IIncrement`/`IDecrement`/weak CAS are
+   implemented for storage/workgroup/PhysicalStorageBuffer pointers;
+   `OpAtomicFlag*`, floating-point atomics, 16-byte atomics and non-Physical
+   pointer-graph forms remain deferred/rejected.  BDA
+   `OpPtrAccessChain`/`OpPtrEqual`/`OpPtrDiff`, pointer select/phi and scoped
+   barrier lowering landed in Batch-14 K2/K3; `shaderInt16` and the
+   nine-format storage-image matrix landed in K1/K4.  The bounded 64-bit integer
    ALU slice (add/sub/mul/div/rem/bitwise/shifts/compare/select/negate/not/
   extend and structured loop phis), bounded scalar 64-bit global/shared
   memory loads/stores (`int64_mem`, `int64_shared`) and all-selector 64-bit

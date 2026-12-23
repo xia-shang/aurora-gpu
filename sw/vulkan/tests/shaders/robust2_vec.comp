@@ -1,0 +1,17 @@
+// P3 robustBufferAccess2 per-component vector test: a uvec4 source/destination
+// descriptor range can stop mid-vector.  Under robustBufferAccess2 the
+// in-range components load/store while out-of-range components read zero or
+// discard; under core robustBufferAccess the whole 128-bit access is guarded.
+#version 450
+layout(local_size_x = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer In { uvec4 v[]; } src;
+layout(std430, set = 0, binding = 1) buffer Dst { uvec4 v[]; } dst;
+layout(std430, set = 0, binding = 2) buffer Out { uvec4 v[]; } outb;
+
+void main() {
+    uvec4 x = src.v[0];
+    dst.v[0] = x;
+    outb.v[0] = x;
+    outb.v[1] = src.v[1];
+}

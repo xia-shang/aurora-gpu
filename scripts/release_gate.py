@@ -328,7 +328,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("errors", r"errors=(\d+)", int),
             ("skipped", r"skipped=(\d+)", int),
         ),
-        expect={"tests": 1117},
+        expect={"tests": 1235},
         expect_text=("OK",),
         allow_skips=0,
         sub_skips_note="the legacy MMA model suite (tests/test_mma_model.py) "
@@ -574,6 +574,47 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
         expect_text=("PASS: gem5 architecture gate",),
     ))
     specs.append(Spec(
+        "timing-v7-trace",
+        "Offline v7 gem5-style event-queue trace/replay integration",
+        ("V3",),
+        cmd=("python3 thirdparty/aurora-gem5/tests/timing_v7.py "
+             "--baseline thirdparty/aurora-gem5/tests/timing_baseline_v7.json"),
+        timeout=300,
+        expect_text=("PASS: v7 gem5-style event-queue trace/replay integration",
+                     "gem5 adapter checks="),
+    ))
+    specs.append(Spec(
+        "calibration-v7",
+        "Offline v7 cross-engine calibration/holdout annotations and bounds",
+        ("V3",),
+        cmd=("python3 thirdparty/aurora-gem5/tests/calibration_v7.py "
+             "--strict"),
+        timeout=300,
+        expect_text=("PASS: v7 calibration/holdout report",),
+    ))
+    specs.append(Spec(
+        "soc-portable-matrix",
+        "Host-side SoC V2 portable/board/fault/24h-plan/FPGA-lint contracts",
+        ("V2",),
+        cmd=('python3 tests/soc/run_portable.py --json "$OUT/portable_matrix.json" '
+             '--log-dir "$OUT/portable_logs"'),
+        timeout=120,
+        parse=(("rows", r"PORTABLE MATRIX PASS rows=(\d+)", int),),
+        expect={"rows": 5},
+        expect_text=("PORTABLE MATRIX PASS",),
+    ))
+    specs.append(Spec(
+        "coverage-matrix",
+        "Structured per-feature positive/negative/combo coverage/gap report",
+        ("V0", "V5"),
+        cmd=('python3 scripts/coverage_matrix.py --check '
+             '--json-out "$OUT/coverage-matrix.json"'),
+        timeout=120,
+        parse=(("features", r"PASS coverage matrix \((\d+) features,", int),),
+        expect={"features": 14},
+        expect_text=("PASS coverage matrix",),
+    ))
+    specs.append(Spec(
         "module-tbs",
         "Standalone module Verilator TBs (SharedMem, MMU, ROP, CP, CP contexts); "
         "opt-in, rebuilds RTL",
@@ -794,6 +835,66 @@ def run_row(spec: Spec, env: dict, out_dir: Path, seq: int) -> dict:
     return entry
 
 
+def skip_category(spec: Spec, reason: str) -> str:
+    """Stable machine-readable reason category for every SKIP row."""
+    text = (reason or "").lower()
+    if spec.kind == "legacy":
+        return "legacy_excluded"
+    if spec.kind == "meta":
+        return "meta_open"
+    if "not selected by --only" in text:
+        return "not_selected"
+    if "not included in the g0 sub-run" in text:
+        return "g0_not_included"
+    if "slow rtl row" in text:
+        return "slow_opt_in"
+    if "opt-in heavy row" in text or "module-tbs" in text:
+        return "opt_in"
+    if "count contract:" in text:
+        return "count_contract"
+    if "outside this worktree" in text:
+        return "external_artifact"
+    if "missing artifact" in text:
+        return "artifact_missing"
+    if "stale artifact" in text:
+        return "artifact_stale"
+    if "missing tool" in text:
+        return "missing_tool"
+    if "strict:" in text:
+        return "strict_policy"
+    return "other"
+
+
+def skip_category_by_reason(entry: dict) -> str:
+    """Classify a SKIP entry after late stale/strict status rewrites."""
+    reason = (entry.get("reason") or "").lower()
+    if entry.get("kind") == "legacy":
+        return "legacy_excluded"
+    if entry.get("kind") == "meta":
+        return "meta_open"
+    if "not selected by --only" in reason:
+        return "not_selected"
+    if "not included in the g0 sub-run" in reason:
+        return "g0_not_included"
+    if "slow rtl row" in reason:
+        return "slow_opt_in"
+    if "opt-in heavy row" in reason or "module-tbs" in reason:
+        return "opt_in"
+    if "count contract:" in reason:
+        return "count_contract"
+    if "outside this worktree" in reason:
+        return "external_artifact"
+    if "missing artifact" in reason:
+        return "artifact_missing"
+    if "stale artifact" in reason:
+        return "artifact_stale"
+    if "missing tool" in reason:
+        return "missing_tool"
+    if "strict:" in reason:
+        return "strict_policy"
+    return "other"
+
+
 def skip_entry(spec: Spec, reason: str) -> dict:
     return {
         "id": spec.id,
@@ -814,6 +915,7 @@ def skip_entry(spec: Spec, reason: str) -> dict:
         "counts": {},
         "notes": [],
         "reason": reason,
+        "skip_category": skip_category(spec, reason),
         "artifacts": [],
         "count_check": None,
         "sub_skips": 0,
@@ -823,13 +925,15 @@ def skip_entry(spec: Spec, reason: str) -> dict:
 def convert_g0(spec: Spec, g0_entry: dict, g0_dir: Path) -> dict:
     log = g0_entry.get("log")
     log_path = str((g0_dir / log).resolve()) if log else None
+    status = g0_entry.get("status", "SKIP")
+    reason = g0_entry.get("reason")
     return {
         "id": spec.id,
         "title": spec.title,
         "levels": list(spec.levels),
         "kind": spec.kind,
         "informational": spec.informational,
-        "status": g0_entry.get("status", "SKIP"),
+        "status": status,
         "observed_status": None,
         "command": g0_entry.get("command", spec.cmd),
         "requires": list(spec.requires),
@@ -841,12 +945,62 @@ def convert_g0(spec: Spec, g0_entry: dict, g0_dir: Path) -> dict:
         "log": log_path,
         "counts": dict(g0_entry.get("counts") or {}),
         "notes": list(g0_entry.get("notes") or []),
-        "reason": g0_entry.get("reason"),
+        "reason": reason,
+        "skip_category": (skip_category(spec, reason or "")
+                          if status == "SKIP" else None),
         "artifacts": list(g0_entry.get("artifacts") or []),
         "source": "g0",
         "g0_id": g0_entry.get("id"),
         "count_check": None,
         "sub_skips": 0,
+    }
+
+
+def build_bundle_proof(root: Path | None = None) -> dict:
+    """Deterministic source-bundle manifest/reproducibility proof.
+
+    This is independent of the execution verdict: it records a clean-tree
+    flag, the canonical source/document/licence manifest digest, whether two
+    consecutive constructions are byte-identical, and any non-dirty policy
+    issue.  The dirty-tree issue itself is already reported by revision.
+    """
+    root = Path(root) if root is not None else ROOT
+    try:
+        import release_manifest as rm
+    except Exception as exc:  # pragma: no cover - import failure is a gate error
+        return {
+            "available": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "reproducible": False,
+        }
+    try:
+        m1, i1 = rm.build_manifest(root, require_clean=False,
+                                   check_trailer=True)
+        m2, i2 = rm.build_manifest(root, require_clean=False,
+                                   check_trailer=True)
+    except Exception as exc:
+        return {
+            "available": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "reproducible": False,
+        }
+    canonical1 = rm.canonical_json(m1)
+    canonical2 = rm.canonical_json(m2)
+    dirty_issues = [issue for issue in i1 if issue.startswith("dirty git tree")]
+    policy_issues = [issue for issue in i1 if issue not in dirty_issues]
+    return {
+        "available": True,
+        "schema": rm.SCHEMA,
+        "manifest_sha256": rm.manifest_digest(m1),
+        "files": m1.get("summary", {}).get("files"),
+        "total_bytes": m1.get("summary", {}).get("total_bytes"),
+        "legacy_excluded": m1.get("policy", {}).get("legacy_excluded_count"),
+        "revision": m1.get("revision", {}),
+        "reproducible": bool(canonical1 == canonical2 and i1 == i2),
+        "clean_tree": bool(m1.get("revision", {}).get("clean")),
+        "policy_issues": sorted(set(policy_issues)),
+        "dirty_issue_present": bool(dirty_issues),
+        "bundle_issues_count": len(i1),
     }
 
 
@@ -1380,6 +1534,20 @@ def main(argv=None) -> int:
             strict_failures.append(f"build artifacts are outside this worktree ({build_dir})")
 
     # ---- level mapping ------------------------------------------------------
+    for entry in entries:
+        if entry["status"] == "SKIP":
+            entry["skip_category"] = entry.get("skip_category") or \
+                skip_category_by_reason(entry)
+        else:
+            entry["skip_category"] = None
+    skip_categories: dict[str, int] = {}
+    for entry in entries:
+        if entry["status"] == "SKIP" and entry["kind"] != "legacy":
+            cat = entry.get("skip_category") or "other"
+            skip_categories[cat] = skip_categories.get(cat, 0) + 1
+    bundle_proof = build_bundle_proof()
+    if bundle_proof.get("available") and not bundle_proof.get("reproducible"):
+        strict_failures.append("release-bundle manifest is not reproducible")
     end_fingerprint = artifact_fingerprint(artifacts)
     skip_change_keys = {"gpu_fw"} if args.build_firmware else set()
     changed_artifacts = sorted(
@@ -1483,17 +1651,18 @@ def main(argv=None) -> int:
                     "(fit worst 7.9%, held-out worst -13.2%), offline v4 "
                     "breadth (L2 fit MAPE 1.35% / held-out 3.15%, exact "
                     "controller/atomic/COPY contracts, TMU held-out worst "
-                    "-4.80%), offline v5 structural event hierarchy (L2 "
+                    "-4.80%), offline structural v5 event hierarchy (L2 "
                     "burst fit MAPE 0.88% / held-out exact, controller exact, "
-                    "synthetic L1/L2-bank-MSHR/controller/DRAM trace) and "
-                    "offline v6 integrated event-queue/coherence model "
-                    "(recorded-trace replay 749 cycles/523 events, 16-seed "
-                    "sweep, MSHR-waiter regression fixed) are green on "
-                    "recorded tables; V3 stays open on a full gem5 cache "
-                    "event hierarchy/integration, coherence/write-back DRAM "
-                    "protocol, bank-aware shared timing, divergent-branch "
-                    "coverage, direction checks and the wider coverage matrix "
-                    "(docs/10 sections 5.4-5.9)")
+                    "deterministic synthetic L1/L2-bank-MSHR/controller/DRAM "
+                    "trace; row-locality RTL cycles retained fixtures), v7 "
+                    "trace/replay equivalence and cross-engine calibration "
+                    "annotations are green on recorded tables; V3 stays open "
+                    "on a full gem5 binary/cache event hierarchy integration, "
+                    "coherence/write-back DRAM protocol, bank-aware shared "
+                    "timing (the RTL bank probe is observational), "
+                    "divergent-branch coverage, fitted engine-stage error "
+                    "bounds and the wider coverage matrix "
+                    "(docs/10 sections 5.4-5.8)")
     if levels["V4"]["status"] != "PASS":
         gaps.append("V4: external-blocked - no synthesis/place-and-route "
                     "toolchain or FPGA board supplied; tests/fpga/"
@@ -1538,11 +1707,28 @@ def main(argv=None) -> int:
         "g0": g0_info,
         "steps": entries,
         "levels": levels,
+        "clean_tree_proof": {
+            "clean": not revision["dirty"],
+            "dirty": revision["dirty"],
+            "dirty_files": revision["dirty_files"],
+            "head_sha": revision["sha"],
+            "branch": revision["branch"],
+            "submodules": revision["submodules"],
+            "enforced_on_strict": True,
+        },
+        "manifest_reproducibility": bundle_proof,
         "summary": {
             "pass": passed, "fail": failed, "skip": skipped, "total": len(entries),
             "legacy": legacy,
             "in_suite_skips": sub_skips,
+            "skip_categories": {k: skip_categories[k]
+                                for k in sorted(skip_categories)},
             "level_statuses": {l: levels[l]["status"] for l in LEVELS},
+            "skipped_rows_detail": [
+                {"id": e["id"], "category": e.get("skip_category"),
+                 "reason": e.get("reason")}
+                for e in entries if e["status"] == "SKIP"
+            ],
         },
         "gaps": gaps,
     }

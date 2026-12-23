@@ -11,7 +11,11 @@ counts and measured cycles.  Cases:
   * ASTC 4x4 partial-footprint image (6x5, 2x2 blocks) TEX/TLD nearest
   * G6.6r.4 bounded compressed 3D ASTC volumes: 4x4/6x6/8x8 UNORM/sRGB,
     mips/nearest/linear/trilinear z-slice sampling, padded edge blocks and
-    loud rejection of BC/non-standard/reserved/HDR/dual-plane combinations.
+    loud rejection of non-standard/reserved/HDR/dual-plane combinations.
+  * G6.6r.4/Batch14 X1 bounded compressed 3D BC1..BC5 volumes (4x4 blocks) and
+    standard 2D-slice ASTC footprints: mips/nearest/linear/trilinear z-slice
+    sampling, padded edge blocks and loud rejection of non-standard/reserved/
+    HDR/dual-plane combinations.
   * G6.9g/rptmux S3.3 additive ASTC HDR RGBA16F internal formats 64..77
     (2D) and 78..91 (2D-slice volumes): exact half->float32 TEX/TLD output
     vs the emulator plus loud rejection of linear filtering, flags, mips,
@@ -29,7 +33,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 sys.path.insert(0, os.path.join(ROOT, "sw"))
 
 import run_tex_sim as rt  # noqa: E402
-from aurora_asm import assembler  # noqa: E402
+from aurora_asm import assembler, astc, bc  # noqa: E402
 
 TXL3D_SRC = os.path.join(ROOT, "tests/programs/tex_txl3d.s")
 ASTC_HEX = {
@@ -239,9 +243,6 @@ def run_astc_volume(sim, tmp):
     base_image = bytearray(image_base)
     fill_uv_lod_ref_w(base_image, uvs, lods, refs[:len(lods)], ws)
     for label, over, code in [
-        ("ASTC volume BC format faults code 1",
-         dict(fmt=4, width=8, height=8, pitch=32, mip_count=1,
-              layer_count=2, base=0x3000, flags=1 << 28), 1),
         ("ASTC volume non-standard footprint faults code 1",
          dict(fmt=44, width=6, height=4, pitch=16, mip_count=1,
               layer_count=1, base=0x3000, flags=1 << 28), 1),
@@ -271,6 +272,104 @@ def run_astc_volume(sim, tmp):
     cycles += expect_fault("ASTC volume dual-plane block faults code 1",
                            image, b, 1)
     return cycles
+
+
+
+
+def fill_bc_volume(image, base, fmt, width, height, depth, mips, blocks):
+    """Write packed 2D-slice BC1..BC5 volume mip levels; return bytes used."""
+    bb = bc.block_bytes(fmt)
+    off = base
+    for mip in range(mips):
+        w = max(1, width >> mip)
+        h = max(1, height >> mip)
+        d = max(1, depth >> mip)
+        nxb = (w + 3) // 4
+        nyb = (h + 3) // 4
+        pitch = nxb * bb
+        slice_bytes = pitch * nyb
+        for z in range(d):
+            for by in range(nyb):
+                for bx in range(nxb):
+                    blk = blocks[(mip * 3 + z * 2 + by + bx) % len(blocks)]
+                    pos = off + z * slice_bytes + by * pitch + bx * bb
+                    image[pos:pos + bb] = blk
+        off += slice_bytes * d
+    return off - base
+
+
+def run_bc_volume(sim, tmp):
+    prog = assembler.assemble_file(TXL3D_SRC)
+    image_base = bytearray(prog.image())
+    if len(image_base) < 0x5000:
+        image_base.extend(b"\0" * (0x5000 - len(image_base)))
+    bank = bytearray(0x10000)
+    struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+    struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+    struct.pack_into("<I", bank, 0x20, 32 * 1024)
+    uvs = [(0.0, 0.0), (0.17, 0.29), (0.5, 0.5), (0.83, 0.71),
+           (0.99, 0.03), (0.04, 0.97), (0.31, 0.67), (0.68, 0.12),
+           (0.22, 0.43), (0.57, 0.88), (0.91, 0.36), (0.41, 0.74)]
+    lods = [0.0, 0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 0.25, 1.1, 0.9]
+    ws = [-0.25, 0.0, 0.13, 0.24, 0.26, 0.49, 0.51, 0.74, 0.76, 0.99, 1.0,
+          1.25]
+    refs = [0.0] * len(ws)
+
+    def blocks_for(fmt):
+        bb = bc.block_bytes(fmt)
+        return [bytes((seed * 37 + i * 53 + 11) & 0xFF for i in range(bb))
+                for seed in range(3)]
+
+    cases = [
+        ("BC1 volume nearest z slices",
+         dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=16, mip_count=1,
+              layer_count=3, fmt=4, base=0x3000,
+              flags=(1 << 28) | (15 << 23))),
+        ("BC1 volume linear U/V/W",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=16, mip_count=1,
+              layer_count=3, fmt=4, base=0x3000,
+              flags=(1 << 28) | (15 << 23))),
+        ("BC1 volume trilinear mip depth",
+         dict(filt=1, wu=1, wv=1, width=8, height=8, pitch=16, mip_count=2,
+              layer_count=3, fmt=4, base=0x3000,
+              flags=(1 << 28) | 2 | (15 << 23))),
+        ("BC2 volume linear 16-byte blocks",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32, mip_count=1,
+              layer_count=2, fmt=6, base=0x3000,
+              flags=(1 << 28) | (15 << 23))),
+        ("BC4 volume nearest single channel",
+         dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=16, mip_count=1,
+              layer_count=2, fmt=10, base=0x3000,
+              flags=(1 << 28) | (15 << 23))),
+        ("BC5 volume linear two channels",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32, mip_count=1,
+              layer_count=2, fmt=11, base=0x3000,
+              flags=(1 << 28) | (15 << 23))),
+    ]
+    cycles = 0
+    for label, desc in cases:
+        image = bytearray(image_base)
+        fmt = desc["fmt"]
+        fill_bc_volume(image, desc["base"], fmt, desc["width"],
+                       desc["height"], desc["layer_count"],
+                       desc["mip_count"], blocks_for(fmt))
+        fill_uv_lod_ref_w(image, uvs, lods, refs[:len(lods)], ws)
+        b = bytearray(bank)
+        rt.put_desc(image, b, **desc)
+        cycles += run_diff(sim, label, prog, image, b, tmp)
+    return cycles
+
+
+def expect_fault(sim, tmp, label, prog, image, bank, code):
+    rt.run_emulator(prog, bytes(image), bank, expect_fault=True, tld_oob=False)
+    dump = os.path.join(tmp, "volsurf_fault.dump")
+    cyc, status, fcode, out = rt.run_rtl(sim, bytes(image), dump, tmp)
+    if not (status & 0x4 != 0 and fcode == code):
+        raise SystemExit(
+            f"FAIL {label}: status=0x{status:x} fault={fcode} want {code}\n"
+            f"{out}")
+    rt.check(label, True, f"cycles={cyc} fault={fcode}")
+    return cyc
 
 
 def run_astc_hdr_f16(sim, tmp):
@@ -462,7 +561,9 @@ def main() -> int:
     four_class = bytes.fromhex("435880385ea65297db1f110000000000")
     cycles += run_astc_case(args.sim, args.build, "4-part class", 16, 4, 4,
                             16, four_class, (0, 1))
-    # G6.6r.4: bounded compressed 3D ASTC volumes through raw TXL/TLD.
+    # G6.6r.4/Batch14 X1: bounded compressed 3D BC and ASTC volumes through
+    # raw TXL/TLD.
+    cycles += run_bc_volume(args.sim, args.build)
     cycles += run_astc_volume(args.sim, args.build)
     # G6.9g/rptmux S3.3: ASTC HDR RGBA16F 2D/volume differential + rejects.
     cycles += run_astc_hdr_f16(args.sim, args.build)

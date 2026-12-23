@@ -537,6 +537,119 @@ void run_i64_breadth_rtl(aurora::AuroraBackend* backend,
     }
 }
 
+void run_int16_rtl(aurora::AuroraBackend* backend,
+                   const aurora::CompileOptions& opts, std::string* err) {
+#ifdef AURORA_SPV_DIR
+    const std::string dir = std::string(AURORA_SPV_DIR) + "/";
+#else
+    const std::string dir;
+#endif
+    std::vector<uint8_t> spv;
+    CHECK(read_file((dir + "int16_ops.spv").c_str(), &spv));
+    aurora::CompileResult cr =
+        aurora::compile_spirv(spv.data(), spv.size(), opts);
+    CHECK(cr.ok);
+    if (!cr.ok) {
+        std::fprintf(stderr, "test_sim_backend: int16_ops: %s\n",
+                     cr.error.c_str());
+        return;
+    }
+    CHECK(cr.bindings.size() == 2);
+    aurora::Memory mem;
+    const uint64_t in = mem.allocate(128, 16, err);
+    const uint64_t out = mem.allocate(1024, 16, err);
+    CHECK(in != 0 && out != 0);
+    if (!in || !out) return;
+    std::vector<uint8_t> in_bytes(128, 0);
+    int16_t a[32], b[32];
+    for (int i = 0; i < 32; ++i) {
+        a[i] = static_cast<int16_t>((i * 4321 - 16000) ^ (i << 9));
+        b[i] = static_cast<int16_t>(i * -987 - 12345 + i * i * 17);
+        std::memcpy(in_bytes.data() + 2 * i, &a[i], 2);
+        std::memcpy(in_bytes.data() + 64 + 2 * i, &b[i], 2);
+    }
+    CHECK(mem.write(in, in_bytes.data(), in_bytes.size(), err));
+    aurora::Kernel k;
+    k.name = "int16_ops";
+    k.code = cr.code;
+    k.entry_pc = cr.entry_pc[0];
+    k.smem_bytes = cr.smem_bytes;
+    k.num_gprs = cr.num_gprs;
+    k.launch.grid[0] = 1;
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = 32;
+    k.launch.block[1] = 1;
+    k.launch.block[2] = 1;
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    put(&k.constants, aurora::abi::HEADER_GRID, 1u);
+    put(&k.constants, aurora::abi::HEADER_GRID + 4, 1u);
+    put(&k.constants, aurora::abi::HEADER_GRID + 8, 1u);
+    put(&k.constants, aurora::abi::HEADER_BLOCK, 32u);
+    put(&k.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+    put(&k.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+    put(&k.constants, aurora::abi::HEADER_SMEM, 0u);
+    for (const auto& bd : cr.bindings) {
+        const uint64_t addr = bd.binding == 0 ? in : out;
+        put(&k.constants, bd.const_bank_offset, addr);
+        put(&k.constants, bd.const_bank_offset + 8,
+            static_cast<uint64_t>(bd.binding == 0 ? 128 : 1024));
+    }
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    CHECK(r.ok);
+    if (!r.ok) {
+        std::fprintf(stderr, "test_sim_backend: int16_ops dispatch: %s\n",
+                     r.fault.message.c_str());
+        return;
+    }
+    std::vector<uint8_t> got(1024, 0);
+    CHECK(mem.read(out, got.data(), got.size(), err));
+    auto rd16 = [&](uint32_t off) {
+        int16_t v = 0;
+        std::memcpy(&v, got.data() + off, 2);
+        return v;
+    };
+    auto rdu16 = [&](uint32_t off) {
+        uint16_t v = 0;
+        std::memcpy(&v, got.data() + off, 2);
+        return v;
+    };
+    auto rd32 = [&](uint32_t off) {
+        int32_t v = 0;
+        std::memcpy(&v, got.data() + off, 4);
+        return v;
+    };
+    uint32_t bad = 0;
+    for (int i = 0; i < 32; ++i) {
+        const int32_t ai = a[i], bi = b[i];
+        const uint16_t lsr = static_cast<uint16_t>(
+            (static_cast<uint32_t>(static_cast<uint16_t>(ai)) +
+             static_cast<uint32_t>(static_cast<uint16_t>(bi))) &
+            0xffffu) >> 2;
+        const int8_t sum8 = static_cast<int8_t>(
+            static_cast<int8_t>(ai) + static_cast<int8_t>(bi));
+        const uint8_t sumu8 = static_cast<uint8_t>(
+            static_cast<uint8_t>(static_cast<uint16_t>(ai)) +
+            static_cast<uint8_t>(static_cast<uint16_t>(bi)));
+        if (rd16(2 * i) != static_cast<int16_t>(ai + bi) ||
+            rd16(64 + 2 * i) != static_cast<int16_t>(ai - bi) ||
+            rd16(128 + 2 * i) != static_cast<int16_t>(ai * bi) ||
+            rd16(192 + 2 * i) != static_cast<int16_t>(ai >> 3) ||
+            rdu16(256 + 2 * i) != lsr ||
+            rd32(320 + 4 * i) != ai ||
+            rd32(448 + 4 * i) !=
+                static_cast<int32_t>(static_cast<uint16_t>(ai)) -
+                    static_cast<int32_t>(static_cast<uint16_t>(bi)) ||
+            static_cast<int8_t>(got[576 + i]) != sum8 ||
+            got[608 + i] != sumu8)
+            ++bad;
+    }
+    CHECK(bad == 0);
+    if (bad == 0)
+        std::printf("int16_ops RTL: %llu cycles, 32 lanes x 9 outputs exact\n",
+                    static_cast<unsigned long long>(r.cycles));
+}
+
 }  // namespace
 
 int main() {
@@ -2838,6 +2951,7 @@ int main() {
     }
 
     run_i64_breadth_rtl(backend.get(), opts, &err);
+    run_int16_rtl(backend.get(), opts, &err);
 
     if (failures) {
         std::fprintf(stderr, "test_sim_backend: FAIL (%d/%d checks)\n",

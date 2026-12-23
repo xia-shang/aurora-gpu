@@ -2095,30 +2095,20 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip count {mips} exceeds the 4096-level "
                          "ladder (max 13)")
-        if astc_hdr_f16:
-            if (filt != 0 or (flags & ((1 << 0) | (1 << 1) |
-                                       (1 << 6) | (1 << 7) | (1 << 27) |
-                                       (1 << 31))) != 0 or
-                    mips > 1 or txl or grad or aniso_code != 0 or
-                    layer_count_raw != 0):
-                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                             "TEX ASTC HDR RGBA16F needs nearest filtering, "
-                             "one mip level, 2D TEX/TLD only and no "
-                             "sRGB/compare/aniso/profile/array/cube flags")
         if mip_stride != 0 and mip_stride % 4 != 0:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
         if astc_hdr_f16:
-            if (filt != 0 or mips > 1 or txl or grad or aniso_code != 0 or
+            if (filt != 0 or mips > 1 or txl or
                     (flags & ((1 << 0) | (1 << 1) | (1 << 6) | (1 << 7) |
                               (1 << 27) | (1 << 31))) != 0 or
-                    (not volume and layer_count_raw != 0)):
+                    aniso_code != 0 or (not volume and layer_count_raw != 0)):
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX ASTC HDR RGBA16F needs nearest filtering, "
-                             "one mip level, 2D/volume TEX/TLD only and no "
-                             "sRGB/trilinear/compare/aniso/array/cube/profile "
-                             "flags")
+                             "one mip level, 2D/volume TEX/TEX.GRAD/TLD only "
+                             "and no sRGB/trilinear/compare/aniso/array/cube/"
+                             "profile flags")
         # Bits 28..30 (volume flag + W address mode) are valid only for
         # volume descriptors; bit 31 is the bounded ASTC HDR-profile selector
         # validated above.  Older descriptors keep the strict 0..27 contract.
@@ -2142,15 +2132,14 @@ class _Sim:
                         raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                                      "TEX ASTC HDR RGBA16F volumes require "
                                      "IDs 78..91")
-                elif not astc_fmt:
-                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                                 "TEX 3D BC compressed formats are not "
-                                 "supported (only bounded 2D-slice ASTC "
-                                 "volumes)")
-                elif not astc.is_volume_format(fmt):
+                elif astc_fmt and not astc.is_volume_format(fmt):
                     raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                                  f"TEX ASTC volume footprint {fmt} is not a "
                                  "standard 2D footprint (16..43 UNORM/sRGB)")
+                if not astc_fmt and not bc.is_compressed(fmt):
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 f"TEX volume compressed format {fmt} is not "
+                                 "supported")
             if layer_count_raw < 1 or layer_count_raw > 256:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"TEX 3D depth {layer_count_raw} is outside "
@@ -3103,6 +3092,10 @@ class _Sim:
             if inst.imm18 >> 3:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "atomic immediate byte offset must be zero", lane)
+            if inst.typ not in (isa.TYP_U32, isa.TYP_S32, isa.TYP_U64):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "scoped atomics support only 32/64-bit integer "
+                             "widths", lane)
             size, _ = self._mem_type(inst.typ)
             if size == 16:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,

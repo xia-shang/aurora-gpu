@@ -1,0 +1,67 @@
+// Batch-14 storage-image atomic matrix: R32_UINT and R32_SINT all selectors.
+#version 450
+layout(local_size_x = 32) in;
+layout(r32ui, set = 0, binding = 0) uniform uimage2D atomU;
+layout(r32i, set = 0, binding = 1) uniform iimage2D atomS;
+layout(std430, set = 0, binding = 2) buffer Out {
+    uint atom_u_old[32 * 9];
+    uint atom_u_final[32];
+    uint atom_s_old[32 * 9];
+    uint atom_s_final[32];
+    uint oob_atom_u;
+    uint oob_atom_s;
+} outb;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    ivec2 p = ivec2(int(i & 7u), int(i >> 3u));
+    ivec2 oob = ivec2(100, 100);
+
+    uint au0 = imageAtomicAdd(atomU, p, 0x01020304u);
+    uint au1 = imageAtomicMin(atomU, p, 0x7ffffff0u);
+    uint au2 = imageAtomicMax(atomU, p, 0x80000010u);
+    uint au3 = imageAtomicAnd(atomU, p, 0xf0f0f0f0u);
+    uint au4 = imageAtomicOr(atomU, p, 0x0f0f0005u);
+    uint au5 = imageAtomicXor(atomU, p, 0xa5a5000fu);
+    uint exu = 0xdeadbeefu ^ i;
+    uint au6 = imageAtomicExchange(atomU, p, exu);
+    uint au7 = imageAtomicCompSwap(atomU, p, exu, 0x12345678u + i);
+    uint au8 = imageAtomicCompSwap(atomU, p, exu, 0xffffffffu);
+    outb.atom_u_old[i * 9u + 0u] = au0;
+    outb.atom_u_old[i * 9u + 1u] = au1;
+    outb.atom_u_old[i * 9u + 2u] = au2;
+    outb.atom_u_old[i * 9u + 3u] = au3;
+    outb.atom_u_old[i * 9u + 4u] = au4;
+    outb.atom_u_old[i * 9u + 5u] = au5;
+    outb.atom_u_old[i * 9u + 6u] = au6;
+    outb.atom_u_old[i * 9u + 7u] = au7;
+    outb.atom_u_old[i * 9u + 8u] = au8;
+    outb.atom_u_final[i] = imageLoad(atomU, p).x;
+
+    int as0 = imageAtomicAdd(atomS, p, 1000);
+    int as1 = imageAtomicMin(atomS, p, -5);
+    int as2 = imageAtomicMax(atomS, p, 500);
+    int as3 = imageAtomicAnd(atomS, p, 0x0f0f0f0f);
+    int as4 = imageAtomicOr(atomS, p, 0x10100001);
+    int as5 = imageAtomicXor(atomS, p, 0x00ff0ff0);
+    int exs = 0x0badf00d ^ int(i);
+    int as6 = imageAtomicExchange(atomS, p, exs);
+    int as7 = imageAtomicCompSwap(atomS, p, exs, 0x12345678 + int(i));
+    int as8 = imageAtomicCompSwap(atomS, p, exs, -1);
+    outb.atom_s_old[i * 9u + 0u] = uint(as0);
+    outb.atom_s_old[i * 9u + 1u] = uint(as1);
+    outb.atom_s_old[i * 9u + 2u] = uint(as2);
+    outb.atom_s_old[i * 9u + 3u] = uint(as3);
+    outb.atom_s_old[i * 9u + 4u] = uint(as4);
+    outb.atom_s_old[i * 9u + 5u] = uint(as5);
+    outb.atom_s_old[i * 9u + 6u] = uint(as6);
+    outb.atom_s_old[i * 9u + 7u] = uint(as7);
+    outb.atom_s_old[i * 9u + 8u] = uint(as8);
+    outb.atom_s_final[i] = uint(imageLoad(atomS, p).x);
+
+    uint ou = imageAtomicAdd(atomU, oob, 1u);
+    int os = imageAtomicAdd(atomS, oob, 1);
+    if (i == 0u) {
+        outb.oob_atom_u = ou;
+        outb.oob_atom_s = uint(os);
+    }
+}

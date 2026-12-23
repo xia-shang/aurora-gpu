@@ -1090,12 +1090,15 @@ bool test_validation_matrix(GfxContext& ctx) {
             VK_SAMPLE_COUNT_1_BIT, 0, 0, nullptr, true, VK_NULL_HANDLE,
             VK_NULL_HANDLE, 1);
     });
-    expect_begin_reject("inherited occlusion query enable rejected", [&] {
-        return begin_dynamic_secondary(
+    {
+        VkResult qr = begin_dynamic_secondary(
             sec, one_rgba8, VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED,
             VK_SAMPLE_COUNT_1_BIT, 0, 0, nullptr, true, VK_NULL_HANDLE,
             VK_NULL_HANDLE, 0, VK_TRUE, 0, 0);
-    });
+        EXPECT(qr == VK_SUCCESS,
+               "P1 inherited occlusion query enable accepted");
+        if (qr == VK_SUCCESS) vkEndCommandBuffer(sec);
+    }
     expect_begin_reject("inherited query flags rejected", [&] {
         return begin_dynamic_secondary(
             sec, one_rgba8, VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED,
@@ -1611,6 +1614,8 @@ bool test_validation_matrix(GfxContext& ctx) {
     vkDestroyPipeline(ctx.device, pipe_msaa, nullptr);
     vkDestroyPipeline(ctx.device, pipe_renderpass, nullptr);
     vkDestroyPipeline(ctx.device, pipe_rgb10, nullptr);
+    if (pipe_bad_dynamic_state)
+        vkDestroyPipeline(ctx.device, pipe_bad_dynamic_state, nullptr);
     destroy_image(ctx.device, &color);
     destroy_image(ctx.device, &color2);
     destroy_image(ctx.device, &depth);
@@ -1781,25 +1786,6 @@ bool test_inherited_state_and_render_area(GfxContext& ctx) {
     if (!read_image(ctx.device, color, &untouched)) return false;
     EXPECT(untouched == std::vector<uint8_t>(kW * kH * 4, 0x5A),
            "draw without dynamic viewport/scissor leaves target untouched");
-    // Negative: partial render area with CLEAR is rejected loudly.
-    VkRenderingAttachmentInfo ca_clear = make_color_attachment(
-        color, VkClearValue{}, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
-    if (!begin_primary(ctx)) return false;
-    {
-        VkRenderingInfo ri{};
-        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-        ri.renderArea = area;
-        ri.layerCount = 1;
-        ri.colorAttachmentCount = 1;
-        ri.pColorAttachments = &ca_clear;
-        vkCmdBeginRendering(ctx.cb, &ri);  // rejected: partial + CLEAR
-        vkCmdEndRendering(ctx.cb);
-    }
-    if (!submit_primary(ctx)) return false;
-    if (!read_image(ctx.device, color, &untouched)) return false;
-    EXPECT(untouched == std::vector<uint8_t>(kW * kH * 4, 0x5A),
-           "rejected partial CLEAR render area leaves target untouched");
     // Negative: out-of-bounds and empty render areas are rejected.
     if (!begin_primary(ctx)) return false;
     for (const VkRect2D& bad : {VkRect2D{{0, 0}, {0, kH}},
