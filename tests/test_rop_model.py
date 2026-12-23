@@ -214,6 +214,10 @@ ATOM_CAS = 7
 
 ATOM_FORMAT_RGBA8_UINT = 0
 ATOM_FORMAT_R32_UINT = 1
+ATOM_FORMAT_R16_UINT = 2
+ATOM_FORMAT_R32_SINT = 3
+ATOM_FORMAT_R16_SINT = 4
+ATOM_FORMAT_RGBA16F = 5
 
 ATOM_MODE_OFF = 0
 ATOM_MODE_ON = 1
@@ -317,11 +321,15 @@ class Fragment:
     color64: int = 0  # shaded RGBA16 (R|G<<16, B|A<<16), words 7/8
     coverage: int = 0  # MSAA side-line coverage mask
     sample_depths: tuple[int, ...] = ()  # MSAA per-sample 24-bit depths
+    color1: int = 0  # MRT target 1 source, word 9
+    color2: int = 0  # MRT target 2 source, word 10
+    color3: int = 0  # MRT target 3 source, word 11
 
     def words(self) -> list[int]:
         words = [self.x, self.y, self.depth, self.tri,
                  self.vertex_color, self.invw, self.color,
-                 self.color64 & _M32, (self.color64 >> 32) & _M32]
+                 self.color64 & _M32, (self.color64 >> 32) & _M32,
+                 self.color1, self.color2, self.color3]
         return [w & _M32 for w in words] + [0] * (FRAG_WORDS - len(words))
 
     def record(self) -> bytes:
@@ -346,7 +354,8 @@ def fragment_from_record(record: bytes) -> Fragment:
     words = struct.unpack_from("<16I", record)
     color64 = (words[7] & _M32) | ((words[8] & _M32) << 32)
     return Fragment(words[0], words[1], words[2], words[3],
-                    words[4], words[5], words[6], color64)
+                    words[4], words[5], words[6], color64,
+                    color1=words[9], color2=words[10], color3=words[11])
 
 
 @dataclass
@@ -434,6 +443,45 @@ class RopConfig:
     # Target count field used only to select the serial fallback for early-Z
     # tests (the reference model evaluates the test-only pass target-agnostically).
     color_count: int = 1
+    # G6.9 MRT per-target configuration (target 0 aliases the legacy fields).
+    color_base1: int = 0
+    color_base2: int = 0
+    color_base3: int = 0
+    color_format1: int = COLOR_RGBA8
+    color_format2: int = COLOR_RGBA8
+    color_format3: int = COLOR_RGBA8
+    blend_mode1: int = BLEND_NONE
+    blend_mode2: int = BLEND_NONE
+    blend_mode3: int = BLEND_NONE
+    write_mask1: int = 0xF
+    write_mask2: int = 0xF
+    write_mask3: int = 0xF
+    clear_color0_1: int = 0
+    clear_color0_2: int = 0
+    clear_color0_3: int = 0
+    resolve_base1: int = 0
+    resolve_base2: int = 0
+    resolve_base3: int = 0
+    # G6.5j.4b opt-in atomic format/op guard (see atom constants above).
+    # G6 full-width breadth (batch 13) opt-in controls. These map to the
+    # disjoint ROP_FULL_* window in the opt-in AURORA_ROP_WIDE profile and
+    # are inert/zero in the default build.
+    ext_blend_enable: bool = False
+    # Per-target extended blend config: (srcFactor, dstFactor, blendOp,
+    # logicOp, logicEnable). Factors 0..14, ops 0..4, logic ops 0..15.
+    ext_blend: tuple = ((0, 0, 0, 0, False),) * 4
+    ext_const_color: int = 0xFFFFFFFF
+    full_group_lanes: int = 0  # 0 legacy, 1 oct normal, 2 oct early-Z/Hi-Z, 3 reserved
+    full_reserved: bool = False
+    stencil_shadow: bool = False
+    partial_enable: bool = False
+    alias_check: bool = False
+    # Partial attachment row-band rectangle packed as x|y<<8|w<<16|h<<24.
+    # Bounded contract: x==0 and w==width (full-width row band); w==h==0
+    # means the full attachment.
+    partial_rect: int = 0
+    resolve_sample_mask: int = 0  # 0 = all samples
+    skip_zero_resolve_base: bool = False
 
 
 @dataclass
@@ -489,17 +537,229 @@ class RopResult:
     atom_rejects: int = 0
 
 
+def _color_target_list(cfg: RopConfig):
+    """Active colour attachments as (base, format, blend_mode, write_mask)."""
+    vals = [(cfg.color_base, cfg.color_format, cfg.blend_mode, cfg.write_mask)]
+    if getattr(cfg, "color_count", 1) > 1:
+        vals.append((cfg.color_base1, cfg.color_format1,
+                     cfg.blend_mode1, cfg.write_mask1))
+    if getattr(cfg, "color_count", 1) > 2:
+        vals.append((cfg.color_base2, cfg.color_format2,
+                     cfg.blend_mode2, cfg.write_mask2))
+    if getattr(cfg, "color_count", 1) > 3:
+        vals.append((cfg.color_base3, cfg.color_format3,
+                     cfg.blend_mode3, cfg.write_mask3))
+    return vals
+
+
+def _clear_color_list(cfg: RopConfig):
+    vals = [cfg.clear_color0]
+    if getattr(cfg, "color_count", 1) > 1:
+        vals.append(cfg.clear_color0_1)
+    if getattr(cfg, "color_count", 1) > 2:
+        vals.append(cfg.clear_color0_2)
+    if getattr(cfg, "color_count", 1) > 3:
+        vals.append(cfg.clear_color0_3)
+    return vals
+
+
+def _resolve_base_list(cfg: RopConfig):
+    vals = [cfg.resolve_base]
+    if getattr(cfg, "color_count", 1) > 1:
+        vals.append(cfg.resolve_base1)
+    if getattr(cfg, "color_count", 1) > 2:
+        vals.append(cfg.resolve_base2)
+    if getattr(cfg, "color_count", 1) > 3:
+        vals.append(cfg.resolve_base3)
+    return vals
+
+
+def _partial_rect(cfg: RopConfig):
+    """Decode the row-band partial rect into (y0, rows); full when disabled."""
+    if not getattr(cfg, "partial_enable", False):
+        return 0, cfg.height
+    raw = getattr(cfg, "partial_rect", 0) & 0xFFFFFFFF
+    if raw == 0:
+        return 0, cfg.height
+    y = (raw >> 8) & 0xFF
+    h = (raw >> 24) & 0xFF
+    return y, h
+
+
+def _partial_bad(cfg: RopConfig) -> bool:
+    if not getattr(cfg, "partial_enable", False):
+        return False
+    raw = getattr(cfg, "partial_rect", 0) & 0xFFFFFFFF
+    if raw == 0:
+        pass
+    else:
+        x = raw & 0xFF
+        y = (raw >> 8) & 0xFF
+        w = (raw >> 16) & 0xFF
+        h = (raw >> 24) & 0xFF
+        if w == 0 or h == 0 or x != 0 or w != cfg.width:
+            return True
+        if y + h > cfg.height:
+            return True
+    samples = cfg.samples
+    mask = getattr(cfg, "resolve_sample_mask", 0) & 0xFF
+    full_mask = (1 << samples) - 1 if samples >= 4 else 0xFF
+    if mask:
+        if samples < 4:
+            return True
+        if mask & ~full_mask:
+            return True
+        if (mask & full_mask) == 0:
+            return True
+    return False
+
+
+def _ranges_overlap(a_base: int, a_size: int, b_base: int, b_size: int) -> bool:
+    if a_size <= 0 or b_size <= 0:
+        return False
+    return a_base < b_base + b_size and b_base < a_base + a_size
+
+
+def _alias_bad(cfg: RopConfig) -> bool:
+    if not getattr(cfg, "alias_check", False):
+        return False
+    samples = cfg.samples if cfg.samples >= 4 else 1
+    pix = cfg.width * cfg.height
+    colors = []
+    for base, fmt, _mode, _mask in _color_target_list(cfg):
+        size = pix * samples * color_stride(fmt)
+        for ob, osz in colors:
+            if _ranges_overlap(base, size, ob, osz):
+                return True
+        colors.append((base, size))
+    depth_used = (cfg.clear_mask & 0x2) or cfg.depth_enable or \
+        (cfg.stencil_enable and cfg.depth_format == DEPTH_D24S8) or \
+        cfg.resolve_depth_mode != 0 or cfg.resolve_stencil_mode != 0
+    depth_size = pix * samples * 4
+    stencil_used = cfg.depth_format == DEPTH_D32 and (
+        cfg.stencil_enable or (cfg.clear_mask & 0x4) or
+        cfg.resolve_stencil_mode != 0)
+    stencil_size = pix * samples
+    if depth_used:
+        for base, size in colors:
+            if _ranges_overlap(cfg.depth_base, depth_size, base, size):
+                return True
+    if stencil_used:
+        for base, size in colors:
+            if _ranges_overlap(cfg.stencil_base, stencil_size, base, size):
+                return True
+        if depth_used and _ranges_overlap(cfg.stencil_base, stencil_size,
+                                          cfg.depth_base, depth_size):
+            return True
+    outputs = []
+    skip_zero = getattr(cfg, "skip_zero_resolve_base", False)
+    if cfg.resolve_enable and samples >= 4:
+        for (base, fmt, _mode, _mask), rb in zip(_color_target_list(cfg),
+                                                 _resolve_base_list(cfg)):
+            if rb == 0 and skip_zero:
+                continue
+            size = pix * color_stride(fmt)
+            for ob, osz in outputs:
+                if _ranges_overlap(rb, size, ob, osz):
+                    return True
+            for sb, ssz in colors:
+                if _ranges_overlap(rb, size, sb, ssz):
+                    return True
+            if depth_used and _ranges_overlap(rb, size, cfg.depth_base,
+                                              depth_size):
+                return True
+            if stencil_used and _ranges_overlap(rb, size, cfg.stencil_base,
+                                                stencil_size):
+                return True
+            outputs.append((rb, size))
+    if cfg.resolve_depth_mode != 0 and samples >= 4:
+        rb = cfg.resolve_depth_base
+        if not (rb == 0 and skip_zero):
+            size = pix * 4
+            for ob, osz in outputs:
+                if _ranges_overlap(rb, size, ob, osz):
+                    return True
+            for sb, ssz in colors:
+                if _ranges_overlap(rb, size, sb, ssz):
+                    return True
+            if depth_used and _ranges_overlap(rb, size, cfg.depth_base,
+                                              depth_size):
+                return True
+            if stencil_used and _ranges_overlap(rb, size, cfg.stencil_base,
+                                                stencil_size):
+                return True
+            outputs.append((rb, size))
+    if cfg.resolve_stencil_mode != 0 and samples >= 4:
+        rb = cfg.resolve_stencil_base
+        if not (rb == 0 and skip_zero):
+            size = pix
+            for ob, osz in outputs:
+                if _ranges_overlap(rb, size, ob, osz):
+                    return True
+            for sb, ssz in colors:
+                if _ranges_overlap(rb, size, sb, ssz):
+                    return True
+            if depth_used and _ranges_overlap(rb, size, cfg.depth_base,
+                                              depth_size):
+                return True
+            if stencil_used and _ranges_overlap(rb, size, cfg.stencil_base,
+                                                stencil_size):
+                return True
+            outputs.append((rb, size))
+    return False
+
+
+def _ext_blend_bad(cfg: RopConfig) -> bool:
+    if not getattr(cfg, "ext_blend_enable", False):
+        return False
+    cfg_list = getattr(cfg, "ext_blend", ())
+    for t in range(cfg.color_count):
+        ent = cfg_list[t] if t < len(cfg_list) else (0, 0, 0, 0, False)
+        if len(ent) != 5:
+            return True
+        sf, df, op, logic, logic_en = ent
+        if not (0 <= sf <= 14) or not (0 <= df <= 14):
+            return True
+        if not (0 <= op <= 4):
+            return True
+        if not (0 <= logic <= 15):
+            return True
+        if not isinstance(logic_en, bool):
+            return True
+    return False
+
+
+def _full_bad(cfg: RopConfig) -> bool:
+    if getattr(cfg, "full_reserved", False):
+        return True
+    gl = getattr(cfg, "full_group_lanes", 0)
+    if gl not in (0, 1, 2):
+        return True
+    if gl != 0 and getattr(cfg, "wide_mode", 0) != 1:
+        return True
+    if _ext_blend_bad(cfg):
+        return True
+    if _partial_bad(cfg):
+        return True
+    if _alias_bad(cfg):
+        return True
+    return False
+
+
 def valid_config(cfg: RopConfig) -> bool:
     """Structural checks only (dimensions and buffer alignment)."""
     if not (0 < cfg.width <= MAX_DIM and 0 < cfg.height <= MAX_DIM):
         return False
+    if not (1 <= getattr(cfg, "color_count", 1) <= 4):
+        return False
     if not cfg.clear_mask and cfg.frag_base & 0x3F:
         return False
-    if cfg.color_format == COLOR_RGBA16:
-        if cfg.color_base & 0x7:
+    for base, fmt, _mode, _mask in _color_target_list(cfg):
+        if fmt == COLOR_RGBA16:
+            if base & 0x7:
+                return False
+        elif base & 0x3:
             return False
-    elif cfg.color_base & 0x3:
-        return False
     if cfg.clear_mask:
         if cfg.clear_mask & 0x2 and cfg.depth_base & 0x3:
             return False
@@ -515,17 +775,25 @@ def valid_config(cfg: RopConfig) -> bool:
     if cfg_depth_res and (getattr(cfg, "resolve_depth_base", 0) & 3):
         return False
     if getattr(cfg, "resolve_enable", False):
-        rb = getattr(cfg, "resolve_base", 0)
-        if cfg.color_format == COLOR_RGBA16:
-            if rb & 7:
+        for (_base, fmt, _mode, _mask), rb in zip(
+                _color_target_list(cfg), _resolve_base_list(cfg)):
+            if fmt == COLOR_RGBA16:
+                if rb & 7:
+                    return False
+            elif rb & 3:
                 return False
-        elif rb & 3:
+    if getattr(cfg, "atom_mode", 0) == 1 and not _atom_bad(cfg):
+        fmt = cfg.atom_format
+        align = 8 if fmt == ATOM_FORMAT_RGBA16F else (2 if fmt in (
+            ATOM_FORMAT_R16_UINT, ATOM_FORMAT_R16_SINT) else 4)
+        if cfg.color_base & (align - 1):
             return False
     if samples >= 4:
         stride_mask = 31 if samples == 8 else 15
-        color_align = samples * color_stride(cfg.color_format) - 1
-        if cfg.color_base & color_align:
-            return False
+        for base, fmt, _mode, _mask in _color_target_list(cfg):
+            color_align = samples * color_stride(fmt) - 1
+            if base & color_align:
+                return False
         depth_used = (cfg.clear_mask & 0x2) or             ((cfg.clear_mask & 0x4) and cfg.depth_format == DEPTH_D24S8) or             cfg.depth_enable or             (cfg.stencil_enable and cfg.depth_format == DEPTH_D24S8) or             cfg_depth_res or cfg_stencil_res
         if depth_used and (cfg.depth_base & stride_mask):
             return False
@@ -541,6 +809,10 @@ def unsupported_config(cfg: RopConfig) -> bool:
     """Stencil storage requires D24S8 or D32; D24 has no stencil byte."""
     if cfg.depth_format not in (DEPTH_D24, DEPTH_D24S8, DEPTH_D32):
         return True
+    if getattr(cfg, "color_count", 1) > 1:
+        for _base, fmt, _mode, _mask in _color_target_list(cfg)[1:]:
+            if fmt == COLOR_RGBA16:
+                return True
     # G6.5j wide profile selector: mode 1 is semantics-preserving, 2/3
     # reserved. The G6.5j.3 early-Z selector modes 0..2 are semantics-
     # preserving (0 serial fallback, 1 pair, 2 quad); mode 3 is reserved.
@@ -567,16 +839,31 @@ def unsupported_config(cfg: RopConfig) -> bool:
         return True
     if _atom_bad(cfg):
         return True
+    if getattr(cfg, "atom_mode", 0) == 1:
+        # Batch 13: mode 1 rejects unsupported attachment/job combinations
+        # loudly before any memory access instead of silently falling back.
+        if (cfg.color_format != COLOR_RGBA8 or cfg.color_count != 1 or
+                cfg.samples != 1 or cfg.clear_mask or cfg.early_z or
+                cfg.hiz_enable or getattr(cfg, "resolve_enable", False) or
+                getattr(cfg, "resolve_depth_mode", 0) != 0 or
+                getattr(cfg, "resolve_stencil_mode", 0) != 0 or
+                getattr(cfg, "alpha_to_coverage", False) or
+                getattr(cfg, "alpha_to_one", False)):
+            return True
+    if _full_bad(cfg):
+        return True
     if cfg.early_z and cfg.clear_mask:
         return True
     # Stencil-aware early-Z is conservative only when the stencil attachment
     # is invariant across the pass (write mask zero or all three ops KEEP);
-    # mutating stencil state is rejected loudly.
+    # mutating stencil state is rejected loudly unless the opt-in shadow
+    # mode is enabled, which writes stencil mutations through during the pass.
     stencil_noop = (cfg.stencil_write_mask == 0 or
                     (cfg.stencil_sfail == STENCIL_KEEP and
                      cfg.stencil_zfail == STENCIL_KEEP and
                      cfg.stencil_zpass == STENCIL_KEEP))
-    if cfg.early_z and cfg.stencil_enable and not stencil_noop:
+    shadow = getattr(cfg, "stencil_shadow", False)
+    if cfg.early_z and cfg.stencil_enable and not stencil_noop and not shadow:
         return True
     if cfg.early_z and getattr(cfg, "query_addr", 0):
         return True
@@ -586,14 +873,17 @@ def unsupported_config(cfg: RopConfig) -> bool:
         return True
     # G6.3f: all eight depth compares are exact point tests in early-Z. Hi-Z
     # remains limited to the four monotone depth compares and invariant
-    # stencil state (D24S8/D32S8); any other Hi-Z combination faults loudly.
+    # stencil state (D24S8/D32S8), or shadow-stencil mode with only zpass
+    # mutating (sfail/zfail KEEP so depth-only tile skips lose no stencil op).
     if cfg.hiz_enable:
         tiles_x = (cfg.width + 7) // 8
         tiles_y = (cfg.height + 7) // 8
         samples = getattr(cfg, "samples", 1)
+        shadow_hiz_ok = (not cfg.stencil_enable) or stencil_noop or (
+            shadow and cfg.stencil_sfail == STENCIL_KEEP and
+            cfg.stencil_zfail == STENCIL_KEEP)
         hiz_ok = (cfg.early_z and cfg.depth_enable and not cfg.depth_write and
-                  samples in (1, 4, 8) and
-                  (not cfg.stencil_enable or stencil_noop) and
+                  samples in (1, 4, 8) and shadow_hiz_ok and
                   not cfg.clear_mask and not getattr(cfg, "resolve_enable", False) and
                   cfg.depth_func in (DEPTH_LESS, DEPTH_LEQUAL,
                                      DEPTH_ALWAYS, DEPTH_GREATER,
@@ -905,6 +1195,218 @@ def blend_color(mode: int, src: int, dst: int, write_mask: int,
     return out & _M32
 
 
+def _logic_op(op: int, src: int, dst: int, bits: int) -> int:
+    mask = (1 << bits) - 1
+    s = src & mask
+    d = dst & mask
+    if op == 0:
+        r = 0
+    elif op == 1:
+        r = s & d
+    elif op == 2:
+        r = s & (~d & mask)
+    elif op == 3:
+        r = s
+    elif op == 4:
+        r = (~s & mask) & d
+    elif op == 5:
+        r = d
+    elif op == 6:
+        r = s ^ d
+    elif op == 7:
+        r = s | d
+    elif op == 8:
+        r = (~(s | d)) & mask
+    elif op == 9:
+        r = (~(s ^ d)) & mask
+    elif op == 10:
+        r = (~d) & mask
+    elif op == 11:
+        r = (s | (~d & mask)) & mask
+    elif op == 12:
+        r = (~s) & mask
+    elif op == 13:
+        r = ((~s & mask) | d) & mask
+    elif op == 14:
+        r = (~(s & d)) & mask
+    else:
+        r = mask
+    return r
+
+
+def _ext_entry(cfg: RopConfig, t: int):
+    entries = getattr(cfg, "ext_blend", ())
+    if t < len(entries):
+        return entries[t]
+    return (0, 0, 0, 0, False)
+
+
+def _ext_factor(f: int, s: int, d: int, a: int, da: int, c: int, ca: int,
+                M: int) -> int:
+    if f == 0:
+        return 0
+    if f == 1:
+        return M
+    if f == 2:
+        return s
+    if f == 3:
+        return M - s
+    if f == 4:
+        return d
+    if f == 5:
+        return M - d
+    if f == 6:
+        return a
+    if f == 7:
+        return M - a
+    if f == 8:
+        return da
+    if f == 9:
+        return M - da
+    if f == 10:
+        return c
+    if f == 11:
+        return M - c
+    if f == 12:
+        return ca
+    if f == 13:
+        return M - ca
+    if f == 14:
+        return min(a, M - da)
+    return 0
+
+
+def _div_round_signed(num: int, M: int) -> int:
+    if num >= 0:
+        return (num + M // 2) // M
+    return -((-num + M // 2) // M)
+
+
+def _ext_channel(sf: int, df: int, op: int, s: int, d: int, a: int,
+                 da: int, c: int, ca: int, M: int) -> int:
+    if op == 3:
+        return min(s, d)
+    if op == 4:
+        return max(s, d)
+    fs = _ext_factor(sf, s, d, a, da, c, ca, M)
+    fd = _ext_factor(df, s, d, a, da, c, ca, M)
+    if op == 0:
+        v = (s * fs + d * fd + M // 2) // M
+    elif op == 1:
+        v = _div_round_signed(s * fs - d * fd, M)
+    elif op == 2:
+        v = _div_round_signed(d * fd - s * fs, M)
+    else:
+        v = s
+    return max(0, min(M, v))
+
+
+def _const_rgba8(cfg: RopConfig):
+    c = getattr(cfg, "ext_const_color", 0xFFFFFFFF) & _M32
+    return (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF, (c >> 24) & 0xFF)
+
+
+def blend_color_ext(cfg: RopConfig, target: int, src: int, dst: int,
+                    write_mask: int, color_format: int) -> int:
+    """Blend one packed colour value with the opt-in extended matrix.
+
+    When ``ext_blend_enable`` is false this is exactly the legacy
+    ``blend_color``. When enabled, per-target (srcFactor, dstFactor, blendOp,
+    logicOp, logicEnable) selects the exact factor/op or raw-bit logic-op
+    path. Logic ops bypass sRGB decode/encode and operate on stored raw bits.
+    """
+    if not getattr(cfg, "ext_blend_enable", False):
+        return blend_color(cfg.blend_mode if target == 0 else
+                           getattr(cfg, f"blend_mode{target}", 0),
+                           src, dst, write_mask, color_format)
+    sf, df, op, logic, logic_en = _ext_entry(cfg, target)
+    mask = write_mask & 0xF
+    cr, cg, cb, ca8 = _const_rgba8(cfg)
+    if logic_en:
+        if color_format == COLOR_RGBA16:
+            r = _logic_op(logic, src & _M64, dst & _M64, 64)
+            out = 0
+            for ch in range(4):
+                v = (r >> (16 * ch)) & 0xFFFF
+                d = (dst >> (16 * ch)) & 0xFFFF
+                out |= ((v if (mask >> ch) & 1 else d) << (16 * ch))
+            return out & _M64
+        r = _logic_op(logic, src & _M32, dst & _M32, 32)
+        if color_format == COLOR_RGB10A2:
+            out = 0
+            for ch, (off, width) in enumerate(((0, 10), (10, 10),
+                                               (20, 10), (30, 2))):
+                fm = (1 << width) - 1
+                v = (r >> off) & fm
+                d = (dst >> off) & fm
+                out |= ((v if (mask >> ch) & 1 else d) << off)
+            return out & _M32
+        out = 0
+        for ch in range(4):
+            v = (r >> (8 * ch)) & 0xFF
+            d = (dst >> (8 * ch)) & 0xFF
+            out |= ((v if (mask >> ch) & 1 else d) << (8 * ch))
+        return out & _M32
+    if color_format == COLOR_RGB10A2:
+        sr, sg, sb, sa = unpack_rgb10a2(src)
+        dr, dg, db, da = unpack_rgb10a2(dst)
+        a_scale = sa * 341
+        da_scale = da * 341
+        cc = (cr * 1023 // 255, cg * 1023 // 255, cb * 1023 // 255)
+        ca_c = ca8 * 1023 // 255
+        out = 0
+        for ch, (s, d, c) in enumerate(((sr, dr, cc[0]),
+                                        (sg, dg, cc[1]),
+                                        (sb, db, cc[2]))):
+            b = _ext_channel(sf, df, op, s, d, a_scale, da_scale, c, ca_c,
+                             1023)
+            out |= ((b if (mask >> ch) & 1 else d) & 0x3FF) << (10 * ch)
+        ac = ca8 * 3 // 255
+        b = _ext_channel(sf, df, op, sa, da, sa, da, ac, ac, 3)
+        out |= ((b if (mask >> 3) & 1 else da) & 0x3) << 30
+        return out & _M32
+    if color_format == COLOR_RGBA16:
+        sr, sg, sb, sa = unpack_rgba16(src)
+        dr, dg, db, da = unpack_rgba16(dst)
+        cc = (cr * 65535 // 255, cg * 65535 // 255, cb * 65535 // 255)
+        ca_c = ca8 * 65535 // 255
+        out = 0
+        for ch, (s, d, c) in enumerate(((sr, dr, cc[0]),
+                                        (sg, dg, cc[1]),
+                                        (sb, db, cc[2]),
+                                        (sa, da, ca_c))):
+            b = _ext_channel(sf, df, op, s, d, sa, da, c, ca_c, 65535)
+            out |= ((b if (mask >> ch) & 1 else d) & 0xFFFF) << (16 * ch)
+        return out & _M64
+    sr, sg, sb, sa = unpack_rgba(src)
+    dr, dg, db, da = unpack_rgba(dst)
+    if color_format == COLOR_SRGB8A8:
+        cc = (cr * 257, cg * 257, cb * 257)
+        ca_c = ca8 * 257
+        out = 0
+        for ch, (s, d, c) in enumerate(((sr, dr, cc[0]),
+                                        (sg, dg, cc[1]),
+                                        (sb, db, cc[2]))):
+            s16 = s * 257
+            d16 = SRGB_DECODE16[d]
+            b16 = _ext_channel(sf, df, op, s16, d16, sa * 257, da * 257,
+                               c, ca_c, 65535)
+            value = srgb_encode16(b16) if (mask >> ch) & 1 else d
+            out |= value << (8 * ch)
+        b = _ext_channel(sf, df, op, sa, da, sa, da, ca8, ca8, 255)
+        out |= (b if (mask >> 3) & 1 else da) << 24
+        return out & _M32
+    cc = (cr, cg, cb, ca8)
+    out = 0
+    for ch, (s, d, c) in enumerate(((sr, dr, cc[0]),
+                                    (sg, dg, cc[1]),
+                                    (sb, db, cc[2]),
+                                    (sa, da, cc[3]))):
+        b = _ext_channel(sf, df, op, s, d, sa, da, c, ca8, 255)
+        out |= ((b if (mask >> ch) & 1 else d) & 0xFF) << (8 * ch)
+    return out & _M32
+
+
 def _get_u32(mem: bytearray, addr: int) -> int:
     return struct.unpack_from("<I", mem, addr)[0]
 
@@ -943,17 +1445,23 @@ def put_sample_depth(mem: bytearray, cfg: RopConfig, pixel: int,
         _put_u32(mem, addr, (word & 0xFF000000) | (value & 0xFFFFFF))
 
 
-def get_pixel_color(mem: bytearray, cfg: RopConfig, x: int, y: int) -> int:
-    if cfg.color_format == COLOR_RGBA16:
-        return _get_u64(mem, cfg.color_base + 8 * (y * cfg.width + x))
-    return _get_u32(mem, cfg.color_base + 4 * (y * cfg.width + x))
+def get_pixel_color(mem: bytearray, cfg: RopConfig, x: int, y: int,
+                    fmt: int | None = None, base: int | None = None) -> int:
+    fmt = cfg.color_format if fmt is None else fmt
+    base = cfg.color_base if base is None else base
+    if fmt == COLOR_RGBA16:
+        return _get_u64(mem, base + 8 * (y * cfg.width + x))
+    return _get_u32(mem, base + 4 * (y * cfg.width + x))
 
 
-def put_pixel_color(mem: bytearray, cfg: RopConfig, x: int, y: int, value: int) -> None:
-    if cfg.color_format == COLOR_RGBA16:
-        _put_u64(mem, cfg.color_base + 8 * (y * cfg.width + x), value)
+def put_pixel_color(mem: bytearray, cfg: RopConfig, x: int, y: int, value: int,
+                    fmt: int | None = None, base: int | None = None) -> None:
+    fmt = cfg.color_format if fmt is None else fmt
+    base = cfg.color_base if base is None else base
+    if fmt == COLOR_RGBA16:
+        _put_u64(mem, base + 8 * (y * cfg.width + x), value)
     else:
-        _put_u32(mem, cfg.color_base + 4 * (y * cfg.width + x), value)
+        _put_u32(mem, base + 4 * (y * cfg.width + x), value)
 
 
 def get_pixel_depth(mem: bytearray, cfg: RopConfig, x: int, y: int) -> int:
@@ -1013,33 +1521,38 @@ def put_sample_stencil(mem: bytearray, cfg: RopConfig, pixel: int,
 
 
 def get_sample_color(mem: bytearray, cfg: RopConfig, pixel: int,
-                     sample: int) -> int:
-    if cfg.color_format == COLOR_RGBA16:
-        return _get_u64(mem, cfg.color_base +
-                        8 * (pixel * cfg.samples + sample))
-    return _get_u32(mem, cfg.color_base + 4 * (pixel * cfg.samples + sample))
+                     sample: int, fmt: int | None = None,
+                     base: int | None = None) -> int:
+    fmt = cfg.color_format if fmt is None else fmt
+    base = cfg.color_base if base is None else base
+    if fmt == COLOR_RGBA16:
+        return _get_u64(mem, base + 8 * (pixel * cfg.samples + sample))
+    return _get_u32(mem, base + 4 * (pixel * cfg.samples + sample))
 
 
 def put_sample_color(mem: bytearray, cfg: RopConfig, pixel: int,
-                     sample: int, value: int) -> None:
-    if cfg.color_format == COLOR_RGBA16:
-        _put_u64(mem, cfg.color_base + 8 * (pixel * cfg.samples + sample),
-                 value)
+                     sample: int, value: int, fmt: int | None = None,
+                     base: int | None = None) -> None:
+    fmt = cfg.color_format if fmt is None else fmt
+    base = cfg.color_base if base is None else base
+    if fmt == COLOR_RGBA16:
+        _put_u64(mem, base + 8 * (pixel * cfg.samples + sample), value)
     else:
-        _put_u32(mem, cfg.color_base + 4 * (pixel * cfg.samples + sample),
-                 value)
+        _put_u32(mem, base + 4 * (pixel * cfg.samples + sample), value)
 
 
-def resolve_color_value(cfg: RopConfig, samples: list[int]) -> int:
+def resolve_color_value(cfg: RopConfig, samples: list[int],
+                        fmt: int | None = None) -> int:
     """Exact Nx->1x colour average in the stored format representation."""
+    fmt = cfg.color_format if fmt is None else fmt
     n = len(samples)
-    if cfg.color_format == COLOR_RGB10A2:
+    if fmt == COLOR_RGB10A2:
         def field(off: int, width: int) -> int:
             total = sum((s >> off) & ((1 << width) - 1) for s in samples)
             return ((total + n // 2) // n) & ((1 << width) - 1)
         return (field(0, 10) | (field(10, 10) << 10) |
                 (field(20, 10) << 20) | (field(30, 2) << 30))
-    if cfg.color_format == COLOR_RGBA16:
+    if fmt == COLOR_RGBA16:
         out = 0
         for ch in range(4):
             total = sum((v >> (16 * ch)) & 0xFFFF for v in samples)
@@ -1086,53 +1599,77 @@ def _clear_lines_for(base: int, size: int) -> int:
 def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
     pixels = cfg.width * cfg.height
     samples = getattr(cfg, "samples", 1)
-    values = pixels * samples if samples >= 4 else pixels
+    s_mult = samples if samples >= 4 else 1
+    y0, rows = _partial_rect(cfg)
+    partial = (getattr(cfg, "partial_enable", False) and
+               (getattr(cfg, "partial_rect", 0) & 0xFFFFFFFF) != 0)
+    count_pixels = cfg.width * rows if partial else pixels
+    values = count_pixels * s_mult
+    base_pix = cfg.width * y0
     lines = 0
     if cfg.clear_mask & 0x1:
-        stride = color_stride(cfg.color_format)
-        if samples >= 4:
-            # MSAA stores N samples per pixel in the selected colour format;
-            # RGBA16 is two u32 words per sample (lo/hi alternating).
-            for i in range(values):
-                if cfg.color_format == COLOR_RGBA16:
-                    _put_u32(mem, cfg.color_base + 8 * i, cfg.clear_color0)
-                    _put_u32(mem, cfg.color_base + 8 * i + 4,
-                             cfg.clear_color1)
-                else:
-                    _put_u32(mem, cfg.color_base + 4 * i, cfg.clear_color0)
-            lines += _clear_lines_for(
-                cfg.color_base, values * color_stride(cfg.color_format))
-        else:
-            for i in range(pixels):
-                addr = cfg.color_base + i * stride
-                if stride == 8:
-                    _put_u32(mem, addr, cfg.clear_color0)
-                    _put_u32(mem, addr + 4, cfg.clear_color1)
-                else:
-                    _put_u32(mem, addr, cfg.clear_color0)
-            lines += _clear_lines_for(cfg.color_base, pixels * stride)
+        targets = _color_target_list(cfg)
+        clears = _clear_color_list(cfg)
+        for t, ((base, fmt, _mode, _mask), c0) in enumerate(zip(targets,
+                                                               clears)):
+            stride = color_stride(fmt)
+            off = base_pix * s_mult * stride
+            if samples >= 4:
+                for i in range(values):
+                    if fmt == COLOR_RGBA16:
+                        _put_u32(mem, base + off + 8 * i, c0)
+                        _put_u32(mem, base + off + 8 * i + 4,
+                                 cfg.clear_color1)
+                    else:
+                        _put_u32(mem, base + off + 4 * i, c0)
+                lines += _clear_lines_for(
+                    base + off, values * stride)
+            else:
+                for i in range(count_pixels):
+                    addr = base + off + i * stride
+                    if stride == 8:
+                        _put_u32(mem, addr, c0)
+                        _put_u32(mem, addr + 4, cfg.clear_color1)
+                    else:
+                        _put_u32(mem, addr, c0)
+                lines += _clear_lines_for(base + off, count_pixels * stride)
     if cfg.clear_mask & 0x2:
         if samples >= 4:
+            off = base_pix * s_mult * 4
             for i in range(values):
-                _write_depth(mem, cfg, i, cfg.clear_depth)
-            lines += _clear_lines_for(cfg.depth_base, values * 4)
+                _put_u32(mem, cfg.depth_base + off + 4 * i,
+                         (_get_u32(mem, cfg.depth_base + off + 4 * i) &
+                          (0xFF000000 if cfg.depth_format != DEPTH_D32 else 0)) |
+                         (cfg.clear_depth & (0xFFFFFFFF if cfg.depth_format ==
+                                             DEPTH_D32 else 0xFFFFFF)))
+            lines += _clear_lines_for(cfg.depth_base + off, values * 4)
         else:
-            for i in range(pixels):
-                _write_depth(mem, cfg, i, cfg.clear_depth)
-            lines += _clear_lines_for(cfg.depth_base, pixels * 4)
+            off = base_pix * 4
+            for i in range(count_pixels):
+                addr = cfg.depth_base + off + i * 4
+                old = _get_u32(mem, addr)
+                val = cfg.clear_depth & (0xFFFFFFFF if cfg.depth_format ==
+                                         DEPTH_D32 else 0xFFFFFF)
+                if cfg.depth_format == DEPTH_D32:
+                    _put_u32(mem, addr, val)
+                else:
+                    _put_u32(mem, addr, (old & 0xFF000000) | val)
+            lines += _clear_lines_for(cfg.depth_base + off, count_pixels * 4)
     if cfg.clear_mask & 0x4:
         if cfg.depth_format == DEPTH_D24S8:
+            off = base_pix * s_mult * 4
             for i in range(values):
-                word = _get_u32(mem, cfg.depth_base + 4 * i)
-                _put_u32(mem, cfg.depth_base + 4 * i,
+                addr = cfg.depth_base + off + 4 * i
+                word = _get_u32(mem, addr)
+                _put_u32(mem, addr,
                          (word & 0xFFFFFF) | ((cfg.clear_stencil & 0xFF) << 24))
-            lines += _clear_lines_for(cfg.depth_base, values * 4)
+            lines += _clear_lines_for(cfg.depth_base + off, values * 4)
         elif cfg.depth_format == DEPTH_D32:
-            base = cfg.stencil_base
+            base = cfg.stencil_base + base_pix * s_mult
             for i in range(values):
                 mem[base + i] = cfg.clear_stencil & 0xFF
             lines += _clear_lines_for(base, values)
-    return pixels, lines
+    return count_pixels, lines
 
 
 def alpha_field(color_format: int, color: int) -> tuple[int, int]:
@@ -1168,12 +1705,40 @@ def apply_alpha_to_one(color_format: int, color: int) -> int:
     return color | (0xFF << 24)
 
 
+def _resolve_sample_indices(cfg: RopConfig, samples: int) -> list[int]:
+    if getattr(cfg, "partial_enable", False):
+        mask = getattr(cfg, "resolve_sample_mask", 0) & 0xFF
+        if mask:
+            return [s for s in range(samples) if (mask >> s) & 1]
+    return list(range(samples))
+
+
+def _resolve_pixel_range(cfg: RopConfig) -> range:
+    if (getattr(cfg, "partial_enable", False) and
+            (getattr(cfg, "partial_rect", 0) & 0xFFFFFFFF) != 0):
+        y0, rows = _partial_rect(cfg)
+        start = y0 * cfg.width
+        return range(start, start + rows * cfg.width)
+    return range(cfg.width * cfg.height)
+
+
+def _target_source(frag: Fragment, t: int, fmt: int) -> int:
+    if t == 0:
+        return frag.color64 if fmt == COLOR_RGBA16 else frag.color
+    if t == 1:
+        return frag.color1
+    if t == 2:
+        return frag.color2
+    return frag.color3
+
+
 def _run_rop_msaa(mem: bytearray, cfg: RopConfig) -> RopResult:
     """Bounded 4x/8x MSAA ROP: per-sample stencil+depth, colour and resolve."""
     samples = cfg.samples
     coverage_limit = (1 << samples) - 1
     passed = 0
     query_samples = 0
+    targets = _color_target_list(cfg)
     for i in range(cfg.frag_count):
         base = cfg.frag_base + i * 128
         record = mem[base:base + 128]
@@ -1227,36 +1792,45 @@ def _run_rop_msaa(mem: bytearray, cfg: RopConfig) -> RopResult:
                     addr = sample_word_addr(cfg, pixel, s)
                     word = _get_u32(mem, addr)
                     _put_u32(mem, addr, (word & 0xFF000000) | (src & 0xFFFFFF))
-            dst_color = get_sample_color(mem, cfg, pixel, s)
-            src_color = (frag.color64 if cfg.color_format == COLOR_RGBA16
-                         else frag.color)
-            if getattr(cfg, "alpha_to_one", False):
-                src_color = apply_alpha_to_one(cfg.color_format, src_color)
-            out_color = blend_color(cfg.blend_mode, src_color, dst_color,
-                                    cfg.write_mask, cfg.color_format)
-            if cfg.write_mask:
-                put_sample_color(mem, cfg, pixel, s, out_color)
+            for t, (tbase, tfmt, _tmode, tmask) in enumerate(targets):
+                dst_color = get_sample_color(mem, cfg, pixel, s, tfmt, tbase)
+                src_color = _target_source(frag, t, tfmt)
+                if getattr(cfg, "alpha_to_one", False):
+                    src_color = apply_alpha_to_one(tfmt, src_color)
+                out_color = blend_color_ext(cfg, t, src_color, dst_color,
+                                            tmask, tfmt)
+                if tmask:
+                    put_sample_color(mem, cfg, pixel, s, out_color, tfmt,
+                                     tbase)
         if frag_passed:
             passed += 1
+    skip_zero = getattr(cfg, "skip_zero_resolve_base", False)
+    pix_range = _resolve_pixel_range(cfg)
+    sel_samples = _resolve_sample_indices(cfg, samples)
     if getattr(cfg, "resolve_enable", False):
-        for p in range(cfg.width * cfg.height):
-            n_samples = [get_sample_color(mem, cfg, p, s)
-                         for s in range(samples)]
-            out_color = resolve_color_value(cfg, n_samples)
-            if cfg.color_format == COLOR_RGBA16:
-                _put_u64(mem, cfg.resolve_base + 8 * p, out_color)
-            else:
-                _put_u32(mem, cfg.resolve_base + 4 * p, out_color)
+        rbs = _resolve_base_list(cfg)
+        for t, ((tbase, tfmt, _tmode, _tmask), rb) in enumerate(
+                zip(targets, rbs)):
+            if rb == 0 and skip_zero:
+                continue
+            for p in pix_range:
+                n_samples = [get_sample_color(mem, cfg, p, s, tfmt, tbase)
+                             for s in sel_samples]
+                out_color = resolve_color_value(cfg, n_samples, tfmt)
+                if tfmt == COLOR_RGBA16:
+                    _put_u64(mem, rb + 8 * p, out_color)
+                else:
+                    _put_u32(mem, rb + 4 * p, out_color)
     d_mode = getattr(cfg, "resolve_depth_mode", 0)
-    if d_mode:
+    if d_mode and not (skip_zero and cfg.resolve_depth_base == 0):
         maxv = 0xFFFFFFFF if cfg.depth_format == DEPTH_D32 else 0xFFFFFF
-        for p in range(cfg.width * cfg.height):
+        for p in pix_range:
             vals = [get_sample_depth(mem, cfg, p, s) & maxv
-                    for s in range(samples)]
+                    for s in sel_samples]
             if d_mode == RESOLVE_SAMPLE_ZERO:
                 out = vals[0]
             elif d_mode == RESOLVE_AVERAGE:
-                out = (sum(vals) + samples // 2) // samples
+                out = (sum(vals) + len(vals) // 2) // len(vals)
             elif d_mode == RESOLVE_MIN:
                 out = min(vals)
             elif d_mode == RESOLVE_MAX:
@@ -1265,10 +1839,9 @@ def _run_rop_msaa(mem: bytearray, cfg: RopConfig) -> RopResult:
                 out = vals[0]
             _put_u32(mem, cfg.resolve_depth_base + 4 * p, out & maxv)
     s_mode = getattr(cfg, "resolve_stencil_mode", 0)
-    if s_mode:
-        for p in range(cfg.width * cfg.height):
-            vals = [get_sample_stencil(mem, cfg, p, s)
-                    for s in range(samples)]
+    if s_mode and not (skip_zero and cfg.resolve_stencil_base == 0):
+        for p in pix_range:
+            vals = [get_sample_stencil(mem, cfg, p, s) for s in sel_samples]
             if s_mode == RESOLVE_SAMPLE_ZERO:
                 out = vals[0]
             elif s_mode == RESOLVE_MIN:
@@ -1293,37 +1866,38 @@ def _atom_bad(cfg: RopConfig) -> bool:
         return False
     if getattr(cfg, "atom_reserved", False):
         return True
-    if getattr(cfg, "atom_format", 0) not in (ATOM_FORMAT_RGBA8_UINT,
-                                               ATOM_FORMAT_R32_UINT):
+    fmt = getattr(cfg, "atom_format", 0)
+    if fmt not in (ATOM_FORMAT_RGBA8_UINT, ATOM_FORMAT_R32_UINT,
+                   ATOM_FORMAT_R16_UINT, ATOM_FORMAT_R32_SINT,
+                   ATOM_FORMAT_R16_SINT, ATOM_FORMAT_RGBA16F):
         return True
-    if not (0 <= getattr(cfg, "atom_op", 0) <= ATOM_CAS):
+    op = getattr(cfg, "atom_op", 0)
+    if not (0 <= op <= ATOM_CAS):
+        return True
+    if fmt == ATOM_FORMAT_RGBA16F and op not in (ATOM_EXCH, ATOM_CAS):
         return True
     return False
 
 
+ATOM_FORMAT_BYTES = {
+    ATOM_FORMAT_RGBA8_UINT: 4,
+    ATOM_FORMAT_R32_UINT: 4,
+    ATOM_FORMAT_R16_UINT: 2,
+    ATOM_FORMAT_R32_SINT: 4,
+    ATOM_FORMAT_R16_SINT: 2,
+    ATOM_FORMAT_RGBA16F: 8,
+}
+
+
 def _atom_job_ok(cfg: RopConfig) -> bool:
-    """Bounded eligibility for the per-fragment colour-atomic RMW path."""
-    if getattr(cfg, "atom_mode", 0) != ATOM_MODE_ON:
-        return False
-    if _atom_bad(cfg):
-        return False
-    if cfg.color_format != COLOR_RGBA8:
-        return False
-    if cfg.color_count != 1 or cfg.samples != 1:
-        return False
-    if cfg.clear_mask or cfg.early_z or cfg.hiz_enable:
-        return False
-    if getattr(cfg, "resolve_enable", False):
-        return False
-    if getattr(cfg, "resolve_depth_mode", 0) != 0:
-        return False
-    if getattr(cfg, "resolve_stencil_mode", 0) != 0:
-        return False
-    if getattr(cfg, "alpha_to_coverage", False):
-        return False
-    if getattr(cfg, "alpha_to_one", False):
-        return False
-    return True
+    """Bounded eligibility for the per-fragment colour-atomic RMW path.
+
+    Mode 1 rejects unsupported combinations loudly in unsupported_config();
+    every accepted mode-1 job runs either the 4-fragment group path (when
+    depth/stencil are disabled and >=4 fragments) or the strict serial
+    atomic path (depth/stencil jobs and 1..3 tails).
+    """
+    return getattr(cfg, "atom_mode", 0) == ATOM_MODE_ON and not _atom_bad(cfg)
 
 
 def atom_apply_word(dst: int, src: int, cmp_value: int, atom_format: int,
@@ -1332,12 +1906,15 @@ def atom_apply_word(dst: int, src: int, cmp_value: int, atom_format: int,
 
     RGBA8_UINT (format 0) applies unsigned 8-bit operations independently to
     each byte; R32_UINT (format 1) applies a 32-bit unsigned operation to the
-    whole word. CAS compares the full 32-bit destination word with ``cmp``
-    and replaces on equality. ``mask`` bit i enables byte i in the final
-    merged word; disabled bytes keep the destination value.
+    whole word; R16_UINT (format 2) is a 16-bit unsigned element; R32_SINT
+    (format 3) and R16_SINT (format 4) use signed min/max and wrapping add;
+    RGBA16F (format 5) is a bounded 64-bit raw half-float payload supporting
+    EXCH and CAS only. CAS compares the full destination element with ``cmp``
+    and replaces on equality. ``mask`` selects bytes (formats 0..4) or
+    16-bit lanes (format 5); disabled bytes/lanes keep the destination value.
     """
-    mask &= 0xF
     if atom_format == ATOM_FORMAT_RGBA8_UINT:
+        mask &= 0xF
         res = 0
         for i in range(4):
             d = (dst >> (8 * i)) & 0xFF
@@ -1359,7 +1936,96 @@ def atom_apply_word(dst: int, src: int, cmp_value: int, atom_format: int,
             else:  # CAS
                 v = s if (dst & _M32) == (cmp_value & _M32) else d
             res |= v << (8 * i)
-    else:
+        out = 0
+        for i in range(4):
+            if (mask >> i) & 1:
+                out |= ((res >> (8 * i)) & 0xFF) << (8 * i)
+            else:
+                out |= ((dst >> (8 * i)) & 0xFF) << (8 * i)
+        return out & _M32
+    if atom_format in (ATOM_FORMAT_R16_UINT, ATOM_FORMAT_R16_SINT):
+        mask &= 0x3
+        bits = 16
+        mod = 1 << bits
+        signed = atom_format == ATOM_FORMAT_R16_SINT
+        d = dst & (mod - 1)
+        s = src & (mod - 1)
+        cmpv = cmp_value & (mod - 1)
+        if signed:
+            ds = d - mod if d & (1 << (bits - 1)) else d
+            ss = s - mod if s & (1 << (bits - 1)) else s
+            if atom_op == ATOM_ADD:
+                r = (d + s) & (mod - 1)
+            elif atom_op == ATOM_MIN:
+                r = (min(ds, ss)) & (mod - 1)
+            elif atom_op == ATOM_MAX:
+                r = (max(ds, ss)) & (mod - 1)
+            elif atom_op == ATOM_AND:
+                r = d & s
+            elif atom_op == ATOM_OR:
+                r = d | s
+            elif atom_op == ATOM_XOR:
+                r = d ^ s
+            elif atom_op == ATOM_EXCH:
+                r = s
+            else:
+                r = s if d == cmpv else d
+        else:
+            if atom_op == ATOM_ADD:
+                r = (d + s) & (mod - 1)
+            elif atom_op == ATOM_MIN:
+                r = min(d, s)
+            elif atom_op == ATOM_MAX:
+                r = max(d, s)
+            elif atom_op == ATOM_AND:
+                r = d & s
+            elif atom_op == ATOM_OR:
+                r = d | s
+            elif atom_op == ATOM_XOR:
+                r = d ^ s
+            elif atom_op == ATOM_EXCH:
+                r = s
+            else:
+                r = s if d == cmpv else d
+        out = 0
+        for i in range(2):
+            if (mask >> i) & 1:
+                out |= ((r >> (8 * i)) & 0xFF) << (8 * i)
+            else:
+                out |= ((d >> (8 * i)) & 0xFF) << (8 * i)
+        return out & (mod - 1)
+    if atom_format == ATOM_FORMAT_R32_SINT:
+        mask &= 0xF
+        d = dst & _M32
+        s = src & _M32
+        cmpv = cmp_value & _M32
+        ds = d - (1 << 32) if d & (1 << 31) else d
+        ss = s - (1 << 32) if s & (1 << 31) else s
+        if atom_op == ATOM_ADD:
+            r = (d + s) & _M32
+        elif atom_op == ATOM_MIN:
+            r = min(ds, ss) & _M32
+        elif atom_op == ATOM_MAX:
+            r = max(ds, ss) & _M32
+        elif atom_op == ATOM_AND:
+            r = d & s
+        elif atom_op == ATOM_OR:
+            r = d | s
+        elif atom_op == ATOM_XOR:
+            r = d ^ s
+        elif atom_op == ATOM_EXCH:
+            r = s
+        else:
+            r = s if d == cmpv else d
+        out = 0
+        for i in range(4):
+            if (mask >> i) & 1:
+                out |= ((r >> (8 * i)) & 0xFF) << (8 * i)
+            else:
+                out |= ((d >> (8 * i)) & 0xFF) << (8 * i)
+        return out & _M32
+    if atom_format == ATOM_FORMAT_R32_UINT:
+        mask &= 0xF
         d = dst & _M32
         s = src & _M32
         if atom_op == ATOM_ADD:
@@ -1378,30 +2044,103 @@ def atom_apply_word(dst: int, src: int, cmp_value: int, atom_format: int,
             res = s
         else:
             res = s if d == (cmp_value & _M32) else d
+        out = 0
+        for i in range(4):
+            if (mask >> i) & 1:
+                out |= ((res >> (8 * i)) & 0xFF) << (8 * i)
+            else:
+                out |= ((d >> (8 * i)) & 0xFF) << (8 * i)
+        return out & _M32
+    # RGBA16F bounded raw 64-bit EXCH/CAS, mask selects 16-bit lanes.
+    mask &= 0xF
+    d = dst & _M64
+    s = src & _M64
+    if atom_op == ATOM_EXCH:
+        res = s
+    else:
+        res = s if d == (cmp_value & _M64) else d
     out = 0
     for i in range(4):
         if (mask >> i) & 1:
-            out |= ((res >> (8 * i)) & 0xFF) << (8 * i)
+            out |= ((res >> (16 * i)) & 0xFFFF) << (16 * i)
         else:
-            out |= ((dst >> (8 * i)) & 0xFF) << (8 * i)
-    return out & _M32
+            out |= ((d >> (16 * i)) & 0xFFFF) << (16 * i)
+    return out & _M64
+
+
+def _atom_src_cmp(frag: Fragment, fmt: int) -> tuple[int, int]:
+    if fmt == ATOM_FORMAT_R16_UINT or fmt == ATOM_FORMAT_R16_SINT:
+        return frag.color & 0xFFFF, frag.vertex_color & 0xFFFF
+    if fmt == ATOM_FORMAT_RGBA16F:
+        cmp64 = (frag.vertex_color & _M32) | ((frag.invw & _M32) << 32)
+        return frag.color64 & _M64, cmp64
+    return frag.color & _M32, frag.vertex_color & _M32
+
+
+def _atom_apply_bytes(dst_bytes: bytearray, off: int, frag: Fragment,
+                      cfg: RopConfig, mask: int) -> tuple[bytes, int, bool, bool]:
+    """Apply one atomic element in a line buffer.
+
+    Returns (new_bytes, byte_strobe, cas_ok, cas_fail). ``byte_strobe`` is a
+    bitmask over the element bytes (bit 0 = first byte at ``off``).
+    """
+    fmt = cfg.atom_format
+    op = cfg.atom_op
+    nbytes = ATOM_FORMAT_BYTES[fmt]
+    dst = int.from_bytes(dst_bytes[off:off + nbytes], "little")
+    src, cmpv = _atom_src_cmp(frag, fmt)
+    if fmt in (ATOM_FORMAT_R16_UINT, ATOM_FORMAT_R16_SINT):
+        eff = mask & 0x3
+    elif fmt == ATOM_FORMAT_RGBA16F:
+        eff = mask & 0xF
+    else:
+        eff = mask & 0xF
+    if eff == 0:
+        return b"", 0, False, False
+    cas_ok = False
+    cas_fail = False
+    if op == ATOM_CAS:
+        if fmt == ATOM_FORMAT_RGBA16F:
+            eq = (dst & _M64) == (cmpv & _M64)
+        elif fmt in (ATOM_FORMAT_R16_UINT, ATOM_FORMAT_R16_SINT):
+            eq = (dst & 0xFFFF) == (cmpv & 0xFFFF)
+        else:
+            eq = (dst & _M32) == (cmpv & _M32)
+        cas_ok = eq
+        cas_fail = not eq
+    out = atom_apply_word(dst, src, cmpv, fmt, op, eff)
+    old_b = dst.to_bytes(nbytes, "little")
+    new_b = out.to_bytes(nbytes, "little")
+    if fmt == ATOM_FORMAT_RGBA16F:
+        bmask = 0
+        for lane in range(4):
+            if (eff >> lane) & 1:
+                bmask |= 0x3 << (2 * lane)
+    else:
+        bmask = eff & ((1 << nbytes) - 1)
+    merged = bytearray(nbytes)
+    for i in range(nbytes):
+        merged[i] = new_b[i] if (bmask >> i) & 1 else old_b[i]
+    return bytes(merged), bmask, cas_ok, cas_fail
 
 
 def _run_rop_atom(mem: bytearray, cfg: RopConfig) -> RopResult:
-    """Bounded per-fragment colour-atomic RMW path (G6.5j.4b).
+    """Bounded per-fragment colour-atomic RMW path (G6.5j.4b + batch 13).
 
-    Eligible 1x RGBA8-storage jobs with no depth/stencil process full
-    4-fragment groups through four lane-local line buffers: each unique
+    Eligible 1x single-target jobs with no depth/stencil process full
+    4-fragment groups through four lane-local line buffers. Each unique
     64-byte colour line is loaded once per group, lanes apply their atomic
     RMWs in strict stream order (same-line/same-pixel lanes observe the
     updated buffer), and each touched unique line is written back once with
-    the union of the lane byte strobes. 1..3 tails and depth/stencil jobs use
-    the strict serial atomic path; clear/early-Z/Hi-Z/MSAA/MRT/resolve/alpha
-    and non-RGBA8 formats stay on the existing serial path via the wrapper.
+    the union of the lane byte strobes. Depth/stencil jobs and 1..3 tails use
+    the strict serial atomic path. Unsupported combinations (clear, MSAA,
+    MRT, resolve, early-Z, Hi-Z, alpha, non-RGBA8 marker format) are rejected
+    loudly by unsupported_config before any memory access.
     """
     atom_format = cfg.atom_format
     atom_op = cfg.atom_op
     mask = cfg.write_mask & 0xF
+    nbytes = ATOM_FORMAT_BYTES[atom_format]
     res = RopResult(0, FAULT_NONE, atom_jobs=1)
     passed = 0
     i = 0
@@ -1420,14 +2159,13 @@ def _run_rop_atom(mem: bytearray, cfg: RopConfig) -> RopResult:
                     break
                 frags.append(frag)
             if len(frags) < 4:
-                # Out-of-range lane: whole group falls back to serial at the
-                # same stream index (preserving earlier effects and fault 2).
                 break
             res.atom_groups += 1
             res.atom_fast_frags += 4
             pixels = [f.y * cfg.width + f.x for f in frags]
-            addrs = [cfg.color_base + 4 * p for p in pixels]
+            addrs = [cfg.color_base + nbytes * p for p in pixels]
             lines = [a & ~0x3F for a in addrs]
+            offs = [a & 0x3F for a in addrs]
             same_line = any(lines[a] == lines[b]
                             for a in range(4) for b in range(a + 1, 4))
             same_pixel = any(pixels[a] == pixels[b]
@@ -1448,22 +2186,21 @@ def _run_rop_atom(mem: bytearray, cfg: RopConfig) -> RopResult:
                     res.atom_line_hits += 1
             for k, frag in enumerate(frags):
                 line = lines[k]
-                widx = (addrs[k] >> 2) & 15
-                buf = loaded[line]
-                dst = struct.unpack_from("<I", buf, widx * 4)[0]
+                off = offs[k]
                 if mask == 0:
                     res.atom_mask_skips += 1
                     continue
+                new_b, bmask, cas_ok, cas_fail = _atom_apply_bytes(
+                    loaded[line], off, frag, cfg, mask)
+                if cas_ok:
+                    res.atom_cas_ok += 1
+                if cas_fail:
+                    res.atom_cas_fail += 1
                 res.atom_updates += 1
-                if atom_op == ATOM_CAS:
-                    if dst == (frag.vertex_color & _M32):
-                        res.atom_cas_ok += 1
-                    else:
-                        res.atom_cas_fail += 1
-                out = atom_apply_word(dst, frag.color, frag.vertex_color,
-                                      atom_format, atom_op, mask)
-                struct.pack_into("<I", buf, widx * 4, out & _M32)
-                strb[line] |= (mask & 0xF) << (widx * 4)
+                for b in range(nbytes):
+                    if (bmask >> b) & 1:
+                        loaded[line][off + b] = new_b[b]
+                strb[line] |= bmask << off
             seen = set()
             for line in lines:
                 if line in seen:
@@ -1471,14 +2208,13 @@ def _run_rop_atom(mem: bytearray, cfg: RopConfig) -> RopResult:
                 seen.add(line)
                 if strb[line] == 0:
                     continue
-                base = line
                 for b in range(64):
                     if (strb[line] >> b) & 1:
-                        mem[base + b] = loaded[line][b]
+                        mem[line + b] = loaded[line][b]
                 res.atom_line_writes += 1
             passed += 4
             i += 4
-    # Strict serial path (also handles depth/stencil jobs and 1..3 tails).
+    # Strict serial path (depth/stencil jobs and 1..3 tails).
     for idx in range(i, cfg.frag_count):
         off = cfg.frag_base + idx * FRAG_STRIDE
         record = mem[off:off + FRAG_STRIDE]
@@ -1490,7 +2226,6 @@ def _run_rop_atom(mem: bytearray, cfg: RopConfig) -> RopResult:
             res.fault = FAULT_OUT_OF_RANGE
             if res.atom_groups:
                 res.atom_fast_jobs = 1
-            # Query accumulation does not run on a faulted job.
             return res
         res.atom_serial_frags += 1
         pixel = frag.y * cfg.width + frag.x
@@ -1530,21 +2265,22 @@ def _run_rop_atom(mem: bytearray, cfg: RopConfig) -> RopResult:
             put_pixel_stencil(mem, cfg, frag.x, frag.y, new_stencil)
         if cfg.depth_enable and cfg.depth_write:
             _write_depth(mem, cfg, pixel, final_depth_value(cfg, frag.depth))
-        color_addr = cfg.color_base + 4 * pixel
+        color_addr = cfg.color_base + nbytes * pixel
         if mask == 0:
             res.atom_mask_skips += 1
         else:
-            dst_color = _get_u32(mem, color_addr)
+            old_bytes = bytearray(mem[color_addr:color_addr + nbytes])
             res.atom_line_loads += 1
             res.atom_updates += 1
-            if atom_op == ATOM_CAS:
-                if dst_color == (frag.vertex_color & _M32):
-                    res.atom_cas_ok += 1
-                else:
-                    res.atom_cas_fail += 1
-            out = atom_apply_word(dst_color, frag.color, frag.vertex_color,
-                                  atom_format, atom_op, mask)
-            _put_u32(mem, color_addr, out)
+            new_b, bmask, cas_ok, cas_fail = _atom_apply_bytes(
+                old_bytes, 0, frag, cfg, mask)
+            if cas_ok:
+                res.atom_cas_ok += 1
+            if cas_fail:
+                res.atom_cas_fail += 1
+            for b in range(nbytes):
+                if (bmask >> b) & 1:
+                    mem[color_addr + b] = new_b[b]
             res.atom_line_writes += 1
     res.passed = passed
     if res.atom_groups:
@@ -1629,6 +2365,12 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
         samples = cfg.samples if getattr(cfg, "samples", 1) >= 4 else 1
         stride = 128 if samples >= 4 else FRAG_STRIDE
         coverage_limit = (1 << samples) - 1
+        shadow = getattr(cfg, "stencil_shadow", False)
+        stencil_noop = (cfg.stencil_write_mask == 0 or
+                        (cfg.stencil_sfail == STENCIL_KEEP and
+                         cfg.stencil_zfail == STENCIL_KEEP and
+                         cfg.stencil_zpass == STENCIL_KEEP))
+        shadow_mutating = shadow and cfg.stencil_enable and not stencil_noop
         for i in range(cfg.frag_count):
             base = cfg.frag_base + i * stride
             record = mem[base:base + stride]
@@ -1670,7 +2412,8 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
 
                 def all_reject(lo: int, hi: int,
                                slo: int, shi: int) -> bool:
-                    st_fail = _stencil_tile_all_fail(cfg, slo, shi)
+                    st_fail = (False if shadow_mutating else
+                               _stencil_tile_all_fail(cfg, slo, shi))
                     return st_fail or all(
                         _hiz_reject(cfg.depth_func, src, lo, hi)
                         for src in srcs)
@@ -1696,6 +2439,7 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
                 frag_passed = False
                 for s in covered:
                     stencil_ok = True
+                    sv = 0
                     if cfg.stencil_enable:
                         sv = get_sample_stencil(mem, cfg, pixel, s)
                         stencil_ok = stencil_passes(
@@ -1707,13 +2451,22 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
                         sd = _get_u32(mem, base + 4 * (17 + s))
                         dst_depth = get_sample_depth(mem, cfg, pixel, s)
                         depth_ok = depth_test_passes(cfg, sd, dst_depth)
+                    if shadow_mutating:
+                        op = (cfg.stencil_sfail if not stencil_ok else
+                              (cfg.stencil_zpass if depth_ok
+                               else cfg.stencil_zfail))
+                        raw = stencil_op(op, sv, cfg.stencil_ref)
+                        merged = ((raw & cfg.stencil_write_mask) |
+                                  (sv & ~cfg.stencil_write_mask & 0xFF))
+                        if merged != sv:
+                            put_sample_stencil(mem, cfg, pixel, s, merged)
                     if stencil_ok and depth_ok:
                         frag_passed = True
-                        break
                 if not frag_passed:
                     continue
             else:
                 stencil_ok = True
+                stencil_val = 0
                 if cfg.stencil_enable:
                     stencil_val = get_pixel_stencil(mem, cfg, frag.x, frag.y)
                     stencil_ok = stencil_passes(
@@ -1724,6 +2477,14 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
                 if cfg.depth_enable:
                     dst_depth = _read_depth(mem, cfg, pixel)
                     depth_ok = depth_test_passes(cfg, frag.depth, dst_depth)
+                if shadow_mutating:
+                    op = (cfg.stencil_sfail if not stencil_ok else
+                          (cfg.stencil_zpass if depth_ok else cfg.stencil_zfail))
+                    raw = stencil_op(op, stencil_val, cfg.stencil_ref)
+                    merged = ((raw & cfg.stencil_write_mask) |
+                              (stencil_val & ~cfg.stencil_write_mask & 0xFF))
+                    if merged != stencil_val:
+                        put_pixel_stencil(mem, cfg, frag.x, frag.y, merged)
                 if not (stencil_ok and depth_ok):
                     continue
             dst = cfg.frag_base + passed * stride
@@ -1806,20 +2567,22 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
         if cfg.depth_enable and cfg.depth_write:
             _write_depth(mem, cfg, pixel, final_depth_value(cfg, frag.depth))
 
-        color_addr = cfg.color_base + color_stride(cfg.color_format) * pixel
-        if cfg.color_format == COLOR_RGBA16:
-            dst_color = _get_u64(mem, color_addr)
-            src_color = frag.color64
-        else:
-            dst_color = _get_u32(mem, color_addr)
-            src_color = frag.color
-        out_color = blend_color(cfg.blend_mode, src_color, dst_color,
-                                cfg.write_mask, cfg.color_format)
-        if cfg.write_mask:
-            if cfg.color_format == COLOR_RGBA16:
-                _put_u64(mem, color_addr, out_color)
+        for t, (tbase, tfmt, _tmode, tmask) in enumerate(_color_target_list(cfg)):
+            color_addr = tbase + color_stride(tfmt) * pixel
+            if tfmt == COLOR_RGBA16:
+                dst_color = _get_u64(mem, color_addr)
             else:
-                _put_u32(mem, color_addr, out_color)
+                dst_color = _get_u32(mem, color_addr)
+            src_color = _target_source(frag, t, tfmt)
+            if getattr(cfg, "alpha_to_one", False):
+                src_color = apply_alpha_to_one(tfmt, src_color)
+            out_color = blend_color_ext(cfg, t, src_color, dst_color,
+                                        tmask, tfmt)
+            if tmask:
+                if tfmt == COLOR_RGBA16:
+                    _put_u64(mem, color_addr, out_color)
+                else:
+                    _put_u32(mem, color_addr, out_color)
 
     # G6.9b occlusion query: normal (non-early-Z) jobs add the passed-fragment
     # count to the little-endian u64 at query_addr.
@@ -4397,66 +5160,61 @@ class TestRopAtom(unittest.TestCase):
         self.assertEqual(run_rop(copy, cfg1).passed, 2)
         self.assertEqual(bytes(mem), bytes(copy))
 
-    def test_strict_serial_fallbacks(self):
-        # Non-RGBA8 format, MSAA, clear, early-Z, resolve, MRT and alpha flags
-        # stay on the existing serial path, counted as fallback.
+    def test_reject_unsupported_combinations(self):
+        # Batch 13: mode-1 atom jobs reject unsupported attachment/job
+        # combinations loudly (fault 3, no memory writes) instead of silently
+        # falling back to the serial ROP.
         base_frags = [Fragment(i, 0, color=rgba(10 + i, 20, 30, 0xFF))
                       for i in range(4)]
         cases = [
-            (dict(color_format=COLOR_RGB10A2), 4),
-            (dict(color_format=COLOR_SRGB8A8), 4),
-            (dict(color_format=COLOR_RGBA16), 4),
-            (dict(samples=4, sample_mask=0xF), 4),
-            (dict(clear_mask=0x1), 0),
-            (dict(early_z=True, depth_enable=True), 4),
-            (dict(resolve_enable=True, samples=4, sample_mask=0xF), 4),
-            (dict(color_count=2), 4),
-            (dict(alpha_to_coverage=True, samples=4), 4),
+            dict(color_format=COLOR_RGB10A2),
+            dict(color_format=COLOR_SRGB8A8),
+            dict(color_format=COLOR_RGBA16),
+            dict(samples=4, sample_mask=0xF),
+            dict(clear_mask=0x1),
+            dict(early_z=True, depth_enable=True),
+            dict(early_z=True, depth_enable=True, hiz_enable=True),
+            dict(resolve_enable=True, samples=4, sample_mask=0xF),
+            dict(color_count=2),
+            dict(alpha_to_coverage=True, samples=4),
+            dict(alpha_to_one=True, samples=4),
         ]
-        for extra, n in cases:
+        for extra in cases:
             with self.subTest(extra=extra):
-                kwargs = dict(width=4, height=2, samples=1, sample_mask=0xFF)
-                kwargs.update(extra)
-                mem0 = _mem(0x8000)
-                write_fragments(mem0, 0, base_frags)
-                mem1 = bytearray(mem0)
-                args = dict(frag_base=0, color_base=0x4000, depth_base=0x6000,
+                mem = _mem(0x8000)
+                if extra.get("samples", 1) == 4:
+                    mf = [Fragment(f.x, f.y, color=f.color, coverage=0xF,
+                                   sample_depths=(1, 2, 3, 4))
+                          for f in base_frags]
+                    write_msaa_fragments(mem, 0, mf, 4)
+                else:
+                    write_fragments(mem, 0, base_frags)
+                before = bytes(mem)
+                args = dict(frag_base=0, color_base=0x4000,
+                            depth_base=0x6000, width=4, height=2,
                             frag_count=len(base_frags),
-                            width=kwargs["width"], height=kwargs["height"],
-                            samples=kwargs.get("samples", 1),
-                            sample_mask=kwargs.get("sample_mask", 0xFF),
-                            color_format=kwargs.get("color_format", 0),
-                            clear_mask=kwargs.get("clear_mask", 0),
-                            early_z=kwargs.get("early_z", False),
-                            depth_enable=kwargs.get("depth_enable", False),
-                            resolve_enable=kwargs.get("resolve_enable", False),
-                            color_count=kwargs.get("color_count", 1),
-                            alpha_to_coverage=kwargs.get("alpha_to_coverage", False))
-                cfg0 = RopConfig(**args)
-                cfg1 = RopConfig(**{**args, "atom_mode": ATOM_MODE_ON,
-                                    "atom_op": ATOM_ADD})
-                if kwargs.get("samples", 1) == 4:
-                    write_msaa_fragments(mem0, 0, base_frags, 4)
-                    write_msaa_fragments(mem1, 0, base_frags, 4)
-                r0 = run_rop(mem0, cfg0)
-                r1 = run_rop(mem1, cfg1)
-                self.assertEqual(r1.fault, r0.fault)
-                self.assertEqual(bytes(mem1), bytes(mem0))
-                self.assertEqual(r1.atom_jobs, 1)
-                self.assertEqual(r1.atom_fallback_jobs, 1)
-                self.assertEqual(r1.atom_fallback_frags, r0.passed if False else len(base_frags))
-                self.assertEqual(r1.atom_groups, 0)
+                            atom_mode=ATOM_MODE_ON, atom_op=ATOM_ADD)
+                args.update(extra)
+                res = run_rop(mem, RopConfig(**args))
+                self.assertEqual(res.fault, FAULT_UNSUPPORTED)
+                self.assertEqual(bytes(mem), before)
+                self.assertEqual(res.atom_jobs, 0)
+                self.assertEqual(res.atom_rejects, 0)
 
     def test_reserved_and_invalid_reject_loudly(self):
         frags = [Fragment(0, 0, color=0x12345678)]
         bad = [
             dict(atom_mode=2),
             dict(atom_mode=3),
-            dict(atom_mode=1, atom_format=2),
-            dict(atom_mode=1, atom_format=3),
+            dict(atom_mode=1, atom_format=6),
+            dict(atom_mode=1, atom_format=7),
             dict(atom_mode=1, atom_op=8),
             dict(atom_mode=1, atom_op=15),
             dict(atom_mode=1, atom_reserved=True),
+            dict(atom_mode=1, atom_format=ATOM_FORMAT_RGBA16F,
+                 atom_op=ATOM_ADD),
+            dict(atom_mode=1, atom_format=ATOM_FORMAT_RGBA16F,
+                 atom_op=ATOM_MIN),
         ]
         for kw in bad:
             with self.subTest(kw=kw):
@@ -4467,7 +5225,7 @@ class TestRopAtom(unittest.TestCase):
                 self.assertEqual(bytes(mem), before)
                 self.assertEqual(res.atom_rejects, 1)
         # Mode 0 ignores format/op/reserved selectors and stays serial.
-        mem, cfg = self._scene(frags, atom_mode=0, atom_format=3,
+        mem, cfg = self._scene(frags, atom_mode=0, atom_format=5,
                                atom_op=15, atom_reserved=True)
         before = bytes(mem)
         res = run_rop(mem, cfg)
@@ -4560,6 +5318,331 @@ class TestRopAtom(unittest.TestCase):
             self.assertEqual((r1.fault, r1.passed),
                              (r0.fault, r0.passed), seed)
             self.assertEqual(bytes(mem), bytes(serial_mem), seed)
+
+
+
+class TestRopFullBreadth(unittest.TestCase):
+    def _mem(self, size=0x10000):
+        return bytearray(size)
+
+    def test_atom_non_integer_formats_group_vs_serial(self):
+        for fmt, stride in ((ATOM_FORMAT_R16_UINT, 2),
+                            (ATOM_FORMAT_R16_SINT, 2),
+                            (ATOM_FORMAT_R32_SINT, 4),
+                            (ATOM_FORMAT_RGBA16F, 8)):
+            ops = (ATOM_EXCH, ATOM_CAS) if fmt == ATOM_FORMAT_RGBA16F else range(8)
+            for op in ops:
+                for mask in ((0xF, 0x5) if fmt == ATOM_FORMAT_RGBA16F else
+                             ((0x3, 0x1) if stride == 2 else (0xF, 0x5))):
+                    frags = [
+                        Fragment(0, 0, color=0x13579BDF,
+                                 color64=0x3C00BC003C00BC00,
+                                 vertex_color=0x2468ACE0, invw=0x4000),
+                        Fragment(1, 0, color=0x01020304,
+                                 color64=0x3C003C00BC00BC00,
+                                 vertex_color=0x12345678, invw=0x4000),
+                        Fragment(0, 0, color=0xFEDCBA98,
+                                 color64=0x3C003C003C003C00,
+                                 vertex_color=0x2468ACE0, invw=0x4000),
+                        Fragment(2, 0, color=0x55AA33CC,
+                                 color64=0xBC00BC00BC00BC00,
+                                 vertex_color=0x3C003C00, invw=0x8000),
+                    ]
+                    base = bytearray(0x10000)
+                    for i in range(len(base) // 4):
+                        struct.pack_into("<I", base, i * 4,
+                                         ((i * 2654435761) ^ (i << 7)) & _M32)
+                    # Ensure the compared element holds a known pattern for CAS.
+                    if fmt in (ATOM_FORMAT_R16_UINT, ATOM_FORMAT_R16_SINT):
+                        for i in range(0x200):
+                            struct.pack_into("<H", base, 0x4000 + 2 * i,
+                                             (0x1234 + i) & 0xFFFF)
+                    elif fmt == ATOM_FORMAT_RGBA16F:
+                        for i in range(0x100):
+                            struct.pack_into("<Q", base, 0x4000 + 8 * i,
+                                             0x3C003C003C003C00)
+                    args = dict(frag_base=0, color_base=0x4000,
+                                depth_base=0x6000, width=16, height=8,
+                                frag_count=4, atom_mode=ATOM_MODE_ON,
+                                atom_format=fmt, atom_op=op,
+                                write_mask=mask)
+                    m0 = bytearray(base)
+                    write_fragments(m0, 0, frags)
+                    m1 = bytearray(m0)
+                    r0 = run_rop(m0, RopConfig(**args))
+                    r1 = run_rop(m1, RopConfig(**args, depth_enable=True,
+                                               depth_func=DEPTH_ALWAYS))
+                    self.assertEqual(r0.fault, 0, (fmt, op, mask))
+                    self.assertEqual(r1.fault, 0, (fmt, op, mask))
+                    self.assertEqual(bytes(m0), bytes(m1),
+                                     (fmt, op, mask))
+                    self.assertEqual(r0.atom_groups, 1)
+                    self.assertEqual(r0.atom_fast_frags, 4)
+                    self.assertEqual(r1.atom_groups, 0)
+                    self.assertEqual(r1.atom_serial_frags, 4)
+
+    def test_mrt_serial_color_and_msaa_resolve(self):
+        mem = bytearray(0x10000)
+        struct.pack_into("<I", mem, 0x4000, 0x01020304)
+        struct.pack_into("<I", mem, 0x6000, 0x10203040)
+        write_fragments(mem, 0, [Fragment(0, 0, color=0x11223344,
+                                          color1=0x55667788)])
+        cfg = RopConfig(frag_base=0, color_base=0x4000, color_base1=0x6000,
+                        depth_base=0x8000, frag_count=1, width=4, height=2,
+                        color_count=2, blend_mode=BLEND_ADDITIVE,
+                        blend_mode1=BLEND_NONE, write_mask=0xF,
+                        write_mask1=0xF)
+        res = run_rop(mem, cfg)
+        self.assertEqual((res.fault, res.passed), (0, 1))
+        self.assertEqual(struct.unpack_from("<I", mem, 0x4000)[0],
+                         (0x11223344 + 0x01020304) & _M32)
+        self.assertEqual(struct.unpack_from("<I", mem, 0x6000)[0], 0x55667788)
+        # MSAA MRT per-sample color + per-target resolve.
+        mem = bytearray(0x10000)
+        for t, base in enumerate((0x4000, 0x5000, 0x6000)):
+            for s in range(4):
+                struct.pack_into("<I", mem, base + 4 * s,
+                                 (0x10 * (t + 1) + s))
+        frags = [Fragment(0, 0, color=rgba(0x10, 0x20, 0x30, 0xFF),
+                          color1=rgba(0x40, 0x50, 0x60, 0xFF),
+                          color2=rgba(0x70, 0x80, 0x90, 0xFF),
+                          coverage=0xF,
+                          sample_depths=(1, 2, 3, 4))]
+        write_msaa_fragments(mem, 0, frags, 4)
+        cfg = RopConfig(frag_base=0, color_base=0x4000,
+                        color_base1=0x5000, color_base2=0x6000,
+                        depth_base=0x8000, frag_count=1, width=4, height=2,
+                        samples=4, sample_mask=0xF, color_count=3,
+                        write_mask=0xF, write_mask1=0xF, write_mask2=0xF,
+                        resolve_enable=True, resolve_base=0xA000,
+                        resolve_base1=0xA400, resolve_base2=0xA800,
+                        resolve_base3=0)
+        res = run_rop(mem, cfg)
+        self.assertEqual((res.fault, res.passed), (0, 1))
+        for t, (cbase, rbase, src) in enumerate((
+                (0x4000, 0xA000, rgba(0x10, 0x20, 0x30, 0xFF)),
+                (0x5000, 0xA400, rgba(0x40, 0x50, 0x60, 0xFF)),
+                (0x6000, 0xA800, rgba(0x70, 0x80, 0x90, 0xFF)))):
+            for s in range(4):
+                self.assertEqual(struct.unpack_from(
+                    "<I", mem, cbase + 4 * s)[0], src)
+            self.assertEqual(struct.unpack_from("<I", mem, rbase)[0], src)
+
+    def test_extended_blend_matrix(self):
+        # Direct model matrix: factors/ops/logic vs an independent formula
+        # check on RGBA8 and RGBA16, plus sRGB decode/encode.
+        mem = bytearray(0x10000)
+        struct.pack_into("<I", mem, 0x4000, rgba(100, 150, 200, 128))
+        write_fragments(mem, 0, [Fragment(0, 0, color=rgba(50, 100, 150, 64))])
+        cfg = RopConfig(frag_base=0, color_base=0x4000, depth_base=0x8000,
+                        frag_count=1, width=2, height=2,
+                        ext_blend_enable=True,
+                        ext_blend=((6, 1, 0, 0, False),) * 4)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.fault, 0)
+        exp = blend_color_ext(cfg, 0, rgba(50, 100, 150, 64),
+                              rgba(100, 150, 200, 128), 0xF, COLOR_RGBA8)
+        self.assertEqual(struct.unpack_from("<I", mem, 0x4000)[0], exp)
+        # Logic op bypasses blend and operates on raw bits.
+        mem = bytearray(0x10000)
+        struct.pack_into("<I", mem, 0x4000, 0x0F0F0F0F)
+        write_fragments(mem, 0, [Fragment(0, 0, color=0x00FF00FF)])
+        cfg = RopConfig(frag_base=0, color_base=0x4000, depth_base=0x8000,
+                        frag_count=1, width=2, height=2,
+                        ext_blend_enable=True,
+                        ext_blend=((0, 0, 0, 6, True),) * 4)
+        run_rop(mem, cfg)
+        self.assertEqual(struct.unpack_from("<I", mem, 0x4000)[0],
+                         0x00FF00FF ^ 0x0F0F0F0F)
+        # Invalid factor/op rejects loudly before memory writes.
+        for bad in (((15, 0, 0, 0, False),), ((0, 15, 0, 0, False),),
+                    ((0, 0, 5, 0, False),)):
+            mem = bytearray(0x4000)
+            before = bytes(mem)
+            cfg = RopConfig(frag_base=0, color_base=0x4000,
+                            depth_base=0x8000, frag_count=1,
+                            width=2, height=2, ext_blend_enable=True,
+                            ext_blend=bad * 4)
+            self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
+            self.assertEqual(bytes(mem), before)
+
+    def test_stencil_shadow_early_z_and_hiz(self):
+        # Shadow early-Z writes stencil mutations through in stream order;
+        # stencil matches a serial normal ROP, survivors compact in order.
+        for dfmt in (DEPTH_D24S8, DEPTH_D32):
+            frags = [
+                Fragment(0, 0, depth=0x200),
+                Fragment(0, 0, depth=0x100),
+                Fragment(1, 0, depth=0x300),
+            ]
+            mem = bytearray(0x10000)
+            for i in range(8):
+                struct.pack_into("<I", mem, 0x8000 + 4 * i, 0x200000)
+                if dfmt == DEPTH_D24S8:
+                    struct.pack_into("<I", mem, 0x8000 + 4 * i,
+                                     0x200000 | (0x30 + i))
+                else:
+                    mem[0x9000 + i] = 0x30 + i
+            write_fragments(mem, 0, frags)
+            base = dict(frag_base=0, color_base=0x4000, depth_base=0x8000,
+                        stencil_base=0x9000, width=4, height=2,
+                        frag_count=3, depth_format=dfmt,
+                        depth_enable=True, depth_write=True,
+                        depth_func=DEPTH_LESS, stencil_enable=True,
+                        stencil_func=STENCIL_ALWAYS, stencil_ref=0x5A,
+                        stencil_write_mask=0xFF,
+                        stencil_sfail=STENCIL_INCR_SAT,
+                        stencil_zfail=STENCIL_INCR_SAT,
+                        stencil_zpass=STENCIL_REPLACE)
+            serial = bytearray(mem)
+            run_rop(serial, RopConfig(**base))
+            shadow = bytearray(mem)
+            res = run_rop(shadow, RopConfig(**base, early_z=True,
+                                            stencil_shadow=True))
+            self.assertEqual((res.fault, res.passed), (0, 3))
+            # Stencil attachment matches serial (all three fragments applied
+            # their zpass/zfail mutations); depth/color remain untouched.
+            if dfmt == DEPTH_D24S8:
+                self.assertEqual(
+                    [struct.unpack_from("<I", shadow, 0x8000 + 4 * i)[0] >> 24
+                     for i in range(8)],
+                    [struct.unpack_from("<I", serial, 0x8000 + 4 * i)[0] >> 24
+                     for i in range(8)])
+                self.assertEqual(
+                    [struct.unpack_from("<I", shadow, 0x8000 + 4 * i)[0] &
+                     0xFFFFFF for i in range(8)],
+                    [struct.unpack_from("<I", mem, 0x8000 + 4 * i)[0] &
+                     0xFFFFFF for i in range(8)])
+            else:
+                self.assertEqual(shadow[0x9000:0x9008], serial[0x9000:0x9008])
+                self.assertEqual(
+                    [struct.unpack_from("<I", shadow, 0x8000 + 4 * i)[0]
+                     for i in range(8)],
+                    [struct.unpack_from("<I", mem, 0x8000 + 4 * i)[0]
+                     for i in range(8)])
+            # Rejected fragment record is compacted out in stream order.
+            self.assertEqual(fragment_from_record(
+                shadow[0:64]).depth, frags[0].depth)
+            self.assertEqual(fragment_from_record(
+                shadow[64:128]).depth, frags[1].depth)
+        # Hi-Z shadow requires only zpass mutating (sfail/zfail KEEP).
+        base = dict(frag_base=0, color_base=0x4000, depth_base=0x8000,
+                    stencil_base=0x9000, width=8, height=8, frag_count=1,
+                    depth_format=DEPTH_D24S8, depth_enable=True,
+                    depth_write=False, depth_func=DEPTH_LESS,
+                    early_z=True, hiz_enable=True, stencil_enable=True,
+                    stencil_func=STENCIL_ALWAYS, stencil_ref=0x5A,
+                    stencil_write_mask=0xFF, stencil_zpass=STENCIL_REPLACE,
+                    stencil_sfail=STENCIL_INCR_SAT)
+        mem = bytearray(0x10000)
+        write_fragments(mem, 0, [Fragment(0, 0, depth=1)])
+        before = bytes(mem)
+        self.assertEqual(run_rop(mem, RopConfig(**base,
+                         stencil_shadow=True)).fault, FAULT_UNSUPPORTED)
+        self.assertEqual(bytes(mem), before)
+        ok = run_rop(mem, RopConfig(**{**base,
+                     "stencil_sfail": STENCIL_KEEP}, stencil_shadow=True))
+        self.assertEqual(ok.fault, 0)
+
+    def test_partial_clear_resolve_and_alias(self):
+        # Row-band partial clear preserves rows outside the band and reports
+        # only the cleared pixels/lines.
+        mem = bytearray(0x10000)
+        for i in range(0x10000 // 4):
+            struct.pack_into("<I", mem, i * 4, 0xA5A5A5A5)
+        cfg = RopConfig(color_base=0x4000, depth_base=0x8000,
+                        width=4, height=4, clear_mask=0x1,
+                        clear_color0=0x11223344, partial_enable=True,
+                        partial_rect=(0 | (1 << 8) | (4 << 16) | (2 << 24)))
+        res = run_rop(mem, cfg)
+        self.assertEqual((res.fault, res.cleared), (0, 8))
+        self.assertEqual(struct.unpack_from("<I", mem, 0x4000)[0], 0xA5A5A5A5)
+        self.assertEqual(struct.unpack_from("<I", mem, 0x4000 + 16)[0],
+                         0x11223344)
+        self.assertEqual(struct.unpack_from("<I", mem, 0x4000 + 44)[0],
+                         0x11223344)
+        self.assertEqual(struct.unpack_from("<I", mem, 0x4000 + 48)[0],
+                         0xA5A5A5A5)
+        # Partial sample-mask resolve (samples 0 and 2 only) + row band.
+        mem = bytearray(0x10000)
+        for p in range(4 * 4):
+            for s in range(4):
+                struct.pack_into("<I", mem, 0x4000 + 4 * (p * 4 + s),
+                                 (p * 10 + s * 4) & 0xFF)
+        cfg = RopConfig(frag_base=0, color_base=0x4000, depth_base=0x8000,
+                        width=4, height=4, samples=4, sample_mask=0xF,
+                        frag_count=0, resolve_enable=True,
+                        resolve_base=0xA000, partial_enable=True,
+                        partial_rect=(0 | (1 << 8) | (4 << 16) | (2 << 24)),
+                        resolve_sample_mask=0x5)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.fault, 0)
+        self.assertEqual(struct.unpack_from("<I", mem, 0xA000)[0], 0)
+        for p in range(4, 12):
+            want = (((p * 10 + 0) & 0xFF) + ((p * 10 + 8) & 0xFF) + 1) // 2
+            self.assertEqual(
+                struct.unpack_from("<I", mem, 0xA000 + 4 * p)[0], want)
+        self.assertEqual(struct.unpack_from("<I", mem, 0xA000 + 4 * 12)[0], 0)
+        # Aliasing resolve output with a source attachment rejects loudly.
+        mem = bytearray(0x10000)
+        before = bytes(mem)
+        cfg = RopConfig(frag_base=0, color_base=0x4000,
+                        depth_base=0x8000, width=4, height=4, samples=4,
+                        sample_mask=0xF, frag_count=0, resolve_enable=True,
+                        resolve_base=0x4000, alias_check=True)
+        self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
+        self.assertEqual(bytes(mem), before)
+        # Invalid partial rect (x != 0) rejects loudly.
+        cfg = RopConfig(color_base=0x4000, depth_base=0x8000,
+                        width=4, height=4, clear_mask=1,
+                        partial_enable=True,
+                        partial_rect=(1 | (1 << 8) | (4 << 16) | (2 << 24)))
+        self.assertEqual(run_rop(bytearray(0x10000), cfg).fault,
+                         FAULT_UNSUPPORTED)
+
+    def test_oct_lane_and_reserved_controls(self):
+        frags = [Fragment(i % 4, i // 4, depth=0x100 + i,
+                          color=rgba(10 + i, 20 + i, 30 + i, 0x80))
+                 for i in range(10)]
+        base = dict(frag_base=0, color_base=0x4000, depth_base=0x8000,
+                    frag_count=len(frags), width=4, height=4,
+                    depth_enable=True, depth_write=True,
+                    depth_func=DEPTH_LESS, blend_mode=BLEND_SRC_ALPHA,
+                    write_mask=0xF)
+        for gl in (1, 2):
+            m0 = bytearray(0x10000)
+            m1 = bytearray(0x10000)
+            write_fragments(m0, 0, frags)
+            write_fragments(m1, 0, frags)
+            r0 = run_rop(m0, RopConfig(**base))
+            r1 = run_rop(m1, RopConfig(**base, wide_mode=1,
+                                       full_group_lanes=gl))
+            self.assertEqual(r1.fault, 0)
+            self.assertEqual(bytes(m0), bytes(m1))
+            self.assertEqual(r1.passed, r0.passed)
+        # Early-Z oct mode equivalence.
+        efrags = [Fragment(i % 4, i // 4, depth=0x100 + (i * 37) % 0x200)
+                  for i in range(8)]
+        m0 = bytearray(0x10000)
+        m1 = bytearray(0x10000)
+        write_fragments(m0, 0, efrags)
+        write_fragments(m1, 0, efrags)
+        eb = dict(base, frag_count=8, early_z=True, depth_write=False,
+                  count_out=0x9000)
+        r0 = run_rop(m0, RopConfig(**eb))
+        r1 = run_rop(m1, RopConfig(**eb, wide_mode=1,
+                                   full_group_lanes=2))
+        self.assertEqual(bytes(m0), bytes(m1))
+        self.assertEqual(r1.passed, r0.passed)
+        # Reserved group selector and group selector without wide mode fault.
+        for kw in (dict(wide_mode=1, full_group_lanes=3),
+                   dict(wide_mode=0, full_group_lanes=1),
+                   dict(wide_mode=1, full_reserved=True)):
+            mem = bytearray(0x4000)
+            before = bytes(mem)
+            self.assertEqual(run_rop(mem, RopConfig(**base, **kw)).fault,
+                             FAULT_UNSUPPORTED)
+            self.assertEqual(bytes(mem), before)
 
 
 if __name__ == "__main__":

@@ -365,6 +365,14 @@ class ROPIO(c: AuroraConfig) extends Bundle {
   val wide4HazardGroups = if (c.ropWide) Some(Output(UInt(32.W))) else None
   val wide4Collisions = if (c.ropWide) Some(Output(UInt(32.W))) else None
   val wide4HzSkips = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  /** Batch 13 G6 full-width ROP breadth per-job evidence (opt-in wide profile). */
+  val fullJobs = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullGroups = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullFastFrags = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullFallbackFrags = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullHazards = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullCollisions = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullRejects = if (c.ropWide) Some(Output(UInt(32.W))) else None
   /** G6.5j.4b opt-in per-fragment colour-atomic RMW per-job evidence.
     * Present only in the opt-in AURORA_ROP_ATOM profile so the default ROP
     * block port list and checked-in ABI stay unchanged. */

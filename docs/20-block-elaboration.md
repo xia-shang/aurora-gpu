@@ -412,8 +412,13 @@ the opt-in profile regenerated `L2 12.867 s / GpuMcu 2.247 s / CP 2.750 s /
 ROP 19.069 s / CU 199.002 s`, reported the same ABI and Verilator
 **562.148 s** (elab 11.249 / cvt 30.530 / bld 499.551; 73 modules,
 274.355 MB sources -> 245.527 MB in 333 C++ files, 2,543.715 MB alloc).
-outputs, so the ROP interface is 124 ports in the default block elaboration;
-the opt-in wide elaboration uses the same `RopConfig`/`ROPIO` inputs/outputs.
+outputs, so the ROP interface stays at the default block port count (134 in
+the current merged ABI); the opt-in wide elaboration adds the optional
+`ROP_WIDE4_*` and batch-13 `ROP_FULL_*` inputs/outputs only when
+`AuroraConfig.ropWide` is true, and the opt-in atom elaboration widens
+`atomFormat` to three bits only when `ropAtom` is true. Default block ABI,
+cycle contracts and host windows remain unchanged; the new `ROP_FULL_*`
+window at `0x2a00..0x2a3c` is checked disjoint by `tests/test_host_regs.py`.
 The combined batch-8 default build row records the final measured counts. The G3.2/G3.1b increment adds two RF control inputs and twelve RF perf-counter
 outputs to `ComputeUnitIO`, hence CU 222 -> 236 after the A2f/rfbank merges. The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
 `AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`). The standalone blocks keep ports that

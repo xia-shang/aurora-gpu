@@ -36,6 +36,10 @@ from test_rop_model import (  # noqa: E402
     ATOM_CAS,
     ATOM_EXCH,
     ATOM_FORMAT_R32_UINT,
+    ATOM_FORMAT_R16_UINT,
+    ATOM_FORMAT_R32_SINT,
+    ATOM_FORMAT_R16_SINT,
+    ATOM_FORMAT_RGBA16F,
     ATOM_FORMAT_RGBA8_UINT,
     ATOM_MAX,
     ATOM_MIN,
@@ -187,7 +191,9 @@ def grouped_frags(n: int, *, seed: int = 1) -> list[Fragment]:
         y = rng.randrange(4)
         out.append(Fragment(x, y, depth=rng.randrange(0x200, 0x900),
                             color=rng.getrandbits(32),
-                            vertex_color=rng.getrandbits(32)))
+                            color64=rng.getrandbits(64),
+                            vertex_color=rng.getrandbits(32),
+                            invw=rng.getrandbits(32)))
     return out
 
 
@@ -258,9 +264,51 @@ def make_cases() -> list[Case]:
         depth_format=DEPTH_D24S8, stencil_enable=True, stencil_func=2,
         stencil_ref=0x20, stencil_write_mask=0x7F, stencil_zpass=2,
         stencil_zfail=3, stencil_sfail=2, atom_op=ATOM_ADD))
-    # Strict serial fallback for unsupported formats/MSAA/clear/resolve/MRT/
-    # early-Z/Hi-Z/alpha; byte-identical to mode-0 normal path.
-    fall_frags = grouped_frags(4, seed=11)
+    # Batch 13 non-integer atomic formats: R16_UINT/SINT, R32_SINT and
+    # bounded RGBA16F (EXCH/CAS only), including same-pixel chains, masks,
+    # tails and line-buffer hazards.
+    for fmt, tag in ((ATOM_FORMAT_R16_UINT, "r16u"),
+                     (ATOM_FORMAT_R16_SINT, "r16s"),
+                     (ATOM_FORMAT_R32_SINT, "r32s")):
+        for op in range(8):
+            frags = [
+                Fragment(2, 1, color=0x13579BDF, vertex_color=0x2468ACE0),
+                Fragment(2, 1, color=0x01020304, vertex_color=0x12345678),
+                Fragment(2, 1, color=0xFEDCBA98, vertex_color=0x0F1E2D3C),
+                Fragment(2, 1, color=0x55AA33CC, vertex_color=0x80000001),
+            ]
+            masks = (0x3, 0x1, 0x2) if fmt in (
+                ATOM_FORMAT_R16_UINT, ATOM_FORMAT_R16_SINT) else (
+                0xF, 0x5, 0xA)
+            for mask in masks:
+                cases.append(Case(
+                    f"{tag}_op{op}_mask{mask:02x}", frags,
+                    atom_format=fmt, atom_op=op, write_mask=mask))
+    f16frags = [
+        Fragment(2, 1, color64=0x3C003C003C003C00, invw=0x4000,
+                 vertex_color=0x3C003C00),
+        Fragment(2, 1, color64=0xBC00BC00BC00BC00, invw=0x4000,
+                 vertex_color=0x3C003C00),
+        Fragment(2, 1, color64=0x3C00BC003C00BC00, invw=0x8000,
+                 vertex_color=0x3C00BC00),
+        Fragment(3, 1, color64=0x0000FFFF0000FFFF, invw=0x0000,
+                 vertex_color=0x0000FFFF),
+    ]
+    for op in (ATOM_EXCH, ATOM_CAS):
+        for mask in (0xF, 0x5, 0x3, 0xA):
+            cases.append(Case(
+                f"rgba16f_op{op}_mask{mask:02x}", f16frags,
+                atom_format=ATOM_FORMAT_RGBA16F, atom_op=op,
+                write_mask=mask))
+    f16line = [Fragment(x, 0, color64=(0x3C00 * (x + 1)) |
+                        (0x4000 * (x + 1) << 32),
+                        invw=0x4000, vertex_color=0x3C003C00)
+               for x in range(8)]
+    cases.append(Case("rgba16f_line_buffer", f16line,
+                      atom_format=ATOM_FORMAT_RGBA16F, atom_op=ATOM_EXCH))
+    # Batch 13: unsupported attachment/job combinations are rejected loudly
+    # (fault 3, no memory writes) instead of silently falling back.
+    rej_frags = grouped_frags(4, seed=11)
     for tag, extra in (
         ("fmt_rgb10a2", dict(color_format=COLOR_RGB10A2)),
         ("fmt_srgb", dict(color_format=COLOR_SRGB8A8)),
@@ -276,37 +324,47 @@ def make_cases() -> list[Case]:
     ):
         kw = dict(atom_op=ATOM_ADD)
         kw.update(extra)
-        fset = fall_frags
+        fset = rej_frags
         if kw.get("samples", 1) >= 4:
             fset = [Fragment(
                 f.x, f.y, depth=f.depth, color=f.color,
                 vertex_color=f.vertex_color, coverage=0xF,
                 sample_depths=(f.depth, f.depth + 1, f.depth + 2,
-                               f.depth + 3)) for f in fall_frags]
-        cases.append(Case(f"fallback_{tag}", fset, **kw))
+                               f.depth + 3)) for f in rej_frags]
+        cases.append(Case(f"reject_{tag}", fset, **kw))
     # Reserved/invalid atom encodings: fault 3 and no memory writes.
     one = [Fragment(0, 0, color=0x12345678)]
     for tag, kw in (
         ("mode2", dict(atom_mode=2)),
         ("mode3", dict(atom_mode=3)),
-        ("format2", dict(atom_format=2)),
-        ("format3", dict(atom_format=3)),
+        ("format6", dict(atom_format=6)),
+        ("format7", dict(atom_format=7)),
         ("op8", dict(atom_op=8)),
         ("op15", dict(atom_op=15)),
         ("reserved", dict(atom_reserved=True)),
+        ("rgba16f_add", dict(atom_format=ATOM_FORMAT_RGBA16F,
+                             atom_op=ATOM_ADD)),
+        ("rgba16f_min", dict(atom_format=ATOM_FORMAT_RGBA16F,
+                             atom_op=ATOM_MIN)),
     ):
         cases.append(Case(f"neg_{tag}", one, **kw))
     cases.append(Case("mode0_ignores_selectors", one, atom_mode=0,
-                      atom_format=3, atom_op=15, atom_reserved=True))
+                      atom_format=5, atom_op=15, atom_reserved=True))
     # Seeded random 1..13 fragment group/serial ordering differentials.
     for seed in range(24):
         rng = random.Random(0xBEEF + seed)
         n = rng.randrange(1, 14)
+        rfmt = rng.choice((ATOM_FORMAT_RGBA8_UINT,
+                           ATOM_FORMAT_R32_UINT,
+                           ATOM_FORMAT_R16_UINT,
+                           ATOM_FORMAT_R32_SINT,
+                           ATOM_FORMAT_R16_SINT,
+                           ATOM_FORMAT_RGBA16F))
+        rop = rng.choice((6, 7)) if rfmt == ATOM_FORMAT_RGBA16F else rng.randrange(8)
         cases.append(Case(
             f"rand{seed:02d}_n{n}", grouped_frags(n, seed=seed + 100),
-            atom_format=rng.choice((ATOM_FORMAT_RGBA8_UINT,
-                                    ATOM_FORMAT_R32_UINT)),
-            atom_op=rng.randrange(8), write_mask=rng.randrange(16),
+            atom_format=rfmt, atom_op=rop,
+            write_mask=rng.randrange(16),
             query_addr=QUERY_ADDR if seed % 3 == 0 else 0))
     return cases
 

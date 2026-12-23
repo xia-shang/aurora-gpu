@@ -70,3 +70,25 @@ byte-exact memory against the model.
 `ROP_ATOM_*` `0x2540..0x258c` window readbacks, mode/format/op reserved
 fault-3 negative matrix, byte-exact job dumps and counters, and default-build
 window-zero/inert serial behavior with `--default-ok`.
+
+Batch 13 extends the same two opt-in profiles without new build profiles:
+
+* `AURORA_ROP_WIDE=1` also exposes the disjoint `ROP_FULL_*` window
+  (`0x2a00..0x2a3c`, 16 registers, `END=0x2a40`): `ROP_FULL_CTL` enables the
+  extended per-target blend/logic matrix, stencil-shadow early-Z/Hi-Z
+  write-through, row-band partial clear/resolve with resolve sample mask and
+  zero-base skip, attachment alias rejection, and oct-lane (8-fragment) 1×
+  normal/early-Z/Hi-Z grouping; `ROP_FULL_BLEND0..3`, `CONST`, `PARTIAL` and
+  `RESOLVE` carry the operands and the seven `ROP_FULL_*` counters report
+  jobs/groups/fast-fragments/fallback/hazards/collisions/rejects. The 8× MSAA
+  normal path (`ROP_WIDE4_CTL` bits `[3:2]`) now also supports 1..4 MRT colour
+  attachments with per-target formats/blends/masks and per-sample
+  line-buffered RMW/forwarding. `tb_rop.cpp` appends the MRT/full tokens after
+  the existing scenario fields and prints `full=...` counters; default builds
+  keep the ROP block ABI at 134 ports and read/write the window as zero/inert.
+* `AURORA_ROP_ATOM=1` expands `ROP_ATOM_OP` format to three bits (`0..5`):
+  RGBA8_UINT, R32_UINT, R16_UINT, R32_SINT, R16_SINT and bounded RGBA16F
+  (64-bit raw EXCH/CAS only). Mode 1 now rejects unsupported attachment/job
+  combinations (non-RGBA8 marker format, MSAA, MRT, clear, early-Z/Hi-Z,
+  resolve, alpha) loudly with fault 3 instead of falling back to serial; mode
+  0 remains the serial default.

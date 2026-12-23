@@ -225,6 +225,24 @@ static constexpr uint16_t REG_ROP_ATOM_CAS_OK = 0x2584;
 static constexpr uint16_t REG_ROP_ATOM_CAS_FAIL = 0x2588;
 static constexpr uint16_t REG_ROP_ATOM_REJECTS = 0x258c;
 static constexpr uint16_t REG_ROP_ATOM_END = 0x2590;
+static constexpr uint16_t REG_ROP_FULL_BASE = 0x2a00;
+static constexpr uint16_t REG_ROP_FULL_CFG = 0x2a00;
+static constexpr uint16_t REG_ROP_FULL_CTL = 0x2a04;
+static constexpr uint16_t REG_ROP_FULL_BLEND0 = 0x2a08;
+static constexpr uint16_t REG_ROP_FULL_BLEND1 = 0x2a0c;
+static constexpr uint16_t REG_ROP_FULL_BLEND2 = 0x2a10;
+static constexpr uint16_t REG_ROP_FULL_BLEND3 = 0x2a14;
+static constexpr uint16_t REG_ROP_FULL_CONST = 0x2a18;
+static constexpr uint16_t REG_ROP_FULL_PARTIAL = 0x2a1c;
+static constexpr uint16_t REG_ROP_FULL_RESOLVE = 0x2a20;
+static constexpr uint16_t REG_ROP_FULL_JOBS = 0x2a24;
+static constexpr uint16_t REG_ROP_FULL_GROUPS = 0x2a28;
+static constexpr uint16_t REG_ROP_FULL_FAST_FRAGS = 0x2a2c;
+static constexpr uint16_t REG_ROP_FULL_FALLBACK_FRAGS = 0x2a30;
+static constexpr uint16_t REG_ROP_FULL_HAZARDS = 0x2a34;
+static constexpr uint16_t REG_ROP_FULL_COLLISIONS = 0x2a38;
+static constexpr uint16_t REG_ROP_FULL_REJECTS = 0x2a3c;
+static constexpr uint16_t REG_ROP_FULL_END = 0x2a40;
 static constexpr uint16_t REG_ROP_EARLY_Z = 0x14e0;
 static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x14e4;
 static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
@@ -5494,6 +5512,16 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       // G6.5j.4b optional tokens 68/69: raw ROP_ATOM_CTL and ROP_ATOM_OP.
       host_write(REG_ROP_ATOM_CTL, (uint32_t)num(68, 0));
       host_write(REG_ROP_ATOM_OP, (uint32_t)num(69, 0));
+      // Batch 13 G6 full-width ROP breadth optional tokens 72..79:
+      // fullCtl, fullBlend0..3, fullConst, fullPartial, fullResolve.
+      host_write(REG_ROP_FULL_CTL, (uint32_t)num(72, 0));
+      host_write(REG_ROP_FULL_BLEND0, (uint32_t)num(73, 0));
+      host_write(REG_ROP_FULL_BLEND1, (uint32_t)num(74, 0));
+      host_write(REG_ROP_FULL_BLEND2, (uint32_t)num(75, 0));
+      host_write(REG_ROP_FULL_BLEND3, (uint32_t)num(76, 0));
+      host_write(REG_ROP_FULL_CONST, (uint32_t)num(77, 0));
+      host_write(REG_ROP_FULL_PARTIAL, (uint32_t)num(78, 0));
+      host_write(REG_ROP_FULL_RESOLVE, (uint32_t)num(79, 0));
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {

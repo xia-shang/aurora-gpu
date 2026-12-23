@@ -41,10 +41,16 @@ from test_rop_model import (  # noqa: E402
     ATOM_ADD,
     ATOM_CAS,
     ATOM_FORMAT_R32_UINT,
+    ATOM_FORMAT_R16_UINT,
+    ATOM_FORMAT_R32_SINT,
+    ATOM_FORMAT_R16_SINT,
+    ATOM_FORMAT_RGBA16F,
     ATOM_FORMAT_RGBA8_UINT,
     ATOM_MODE_OFF,
     ATOM_MODE_ON,
+    ATOM_MAX,
     ATOM_OR,
+    ATOM_XOR,
     COLOR_RGB10A2,
     DEPTH_D24S8,
     DEPTH_D32,
@@ -89,7 +95,7 @@ def build_base(case: atom.Case) -> bytearray:
 
 def raw_ctl_op(case: atom.Case) -> tuple[int, int]:
     ctl = (case.atom_mode & 0x3) | (0x4 if case.atom_reserved else 0)
-    op = (case.atom_format & 0x3) | ((case.atom_op & 0xF) << 4)
+    op = (case.atom_format & 0x7) | ((case.atom_op & 0xF) << 4)
     return ctl, op
 
 
@@ -138,9 +144,18 @@ def is_negative(case: atom.Case) -> bool:
     if case.atom_mode == 1:
         if case.atom_reserved:
             return True
-        if case.atom_format not in (0, 1):
+        if case.atom_format not in (0, 1, 2, 3, 4, 5):
             return True
         if case.atom_op > 7:
+            return True
+        if case.atom_format == 5 and case.atom_op not in (6, 7):
+            return True
+        if (case.color_format != 0 or case.color_count != 1 or
+                case.samples != 1 or case.clear_mask or case.early_z or
+                case.hiz_enable or case.resolve_enable or
+                case.resolve_depth_mode != 0 or
+                case.resolve_stencil_mode != 0 or
+                case.alpha_to_coverage or case.alpha_to_one):
             return True
     return any(f.x >= case.width or f.y >= case.height
                for f in case.fragments)
@@ -184,7 +199,30 @@ def host_cases() -> list[atom.Case]:
     oor = list(frags[:4])
     oor[2] = Fragment(16, 0, color=0xDEADBEEF, vertex_color=0)
     cases.append(atom.Case("oor_group_fallback", oor, atom_op=ATOM_ADD))
-    # Strict serial fallback for unsupported format/MSAA/clear/resolve/MRT.
+    # Batch 13 non-integer format breadth: R16_UINT/R16_SINT/R32_SINT and
+    # bounded RGBA16F EXCH/CAS.
+    cases.append(atom.Case(
+        "add_r16u_group", frags[:4], atom_format=ATOM_FORMAT_R16_UINT,
+        atom_op=ATOM_ADD, write_mask=0x3))
+    cases.append(atom.Case(
+        "smax_r16s_group", frags[:4], atom_format=ATOM_FORMAT_R16_SINT,
+        atom_op=ATOM_MAX, write_mask=0x3))
+    cases.append(atom.Case(
+        "xor_r32s_group", frags[:4], atom_format=ATOM_FORMAT_R32_SINT,
+        atom_op=ATOM_XOR, write_mask=0x5))
+    f16 = [Fragment(2, 1, color64=0x3C003C003C003C00, invw=0x4000,
+                    vertex_color=0x3C003C00),
+           Fragment(2, 1, color64=0xBC00BC00BC00BC00, invw=0x4000,
+                    vertex_color=0x3C003C00),
+           Fragment(3, 1, color64=0x0000FFFF0000FFFF, invw=0,
+                    vertex_color=0x0000FFFF)]
+    cases.append(atom.Case(
+        "exch_rgba16f_group", f16, atom_format=ATOM_FORMAT_RGBA16F,
+        atom_op=6, write_mask=0xF))
+    cases.append(atom.Case(
+        "cas_rgba16f_group", f16, atom_format=ATOM_FORMAT_RGBA16F,
+        atom_op=7, write_mask=0x5))
+    # Batch 13: unsupported combinations reject loudly (fault 3, no writes).
     for tag, extra in (
         ("fmt_rgb10a2", dict(color_format=COLOR_RGB10A2)),
         ("msaa4", dict(samples=4, sample_mask=0xF)),
@@ -202,21 +240,23 @@ def host_cases() -> list[atom.Case]:
                              coverage=0xF,
                              sample_depths=(0x100, 0x200, 0x300, 0x400))
                     for f in fset]
-        cases.append(atom.Case(f"fallback_{tag}", fset, **kw))
+        cases.append(atom.Case(f"reject_{tag}", fset, **kw))
     # Mode 0 ignores format/op/reserved selectors.
     cases.append(atom.Case("mode0_ignores", frags[:4], atom_mode=ATOM_MODE_OFF,
-                           atom_format=3, atom_op=15,
+                           atom_format=5, atom_op=15,
                            atom_reserved=True))
     # Reserved/invalid rejects fault 3 loudly.
     one = [Fragment(0, 0, color=0x12345678)]
     for tag, kw in (
         ("mode2", dict(atom_mode=2)),
         ("mode3", dict(atom_mode=3)),
-        ("format2", dict(atom_format=2)),
-        ("format3", dict(atom_format=3)),
+        ("format6", dict(atom_format=6)),
+        ("format7", dict(atom_format=7)),
         ("op8", dict(atom_op=8)),
         ("op15", dict(atom_op=15)),
         ("reserved", dict(atom_reserved=True)),
+        ("rgba16f_add", dict(atom_format=ATOM_FORMAT_RGBA16F,
+                             atom_op=ATOM_ADD)),
     ):
         cases.append(atom.Case(f"neg_{tag}", one, **kw))
     return cases
@@ -266,7 +306,7 @@ def main() -> int:
         default_cases = [c for c in cases
                          if c.label in ("add_rgba8_group", "cas_rgba8_group",
                                         "or_r32_mask5_tail5", "mask_zero_query",
-                                        "fallback_msaa4", "fallback_clear",
+                                        "reject_msaa4", "reject_clear",
                                         "mode0_ignores", "neg_mode2")]
         for idx, case in enumerate(default_cases):
             normal, cfg_model = default_case_for(case)
@@ -307,10 +347,11 @@ def main() -> int:
 
     # Opt-in atom profile: verify CFG geometry.
     fmt_mask = (cfg >> 1) & 0x7
+    fmt_ext = (cfg >> 24) & 0xFF
     version = (cfg >> 4) & 0xF
     maxfrags = (cfg >> 8) & 0xFF
     op_mask = (cfg >> 16) & 0xFF
-    if (fmt_mask, version, maxfrags, op_mask) != (3, 1, 4, 0xFF):
+    if (fmt_mask, fmt_ext, version, maxfrags, op_mask) != (7, 0x3F, 1, 4, 0xFF):
         print(f"[rop-atom-raw] FAIL CFG geometry 0x{cfg:x}")
         failures += 1
     results = [(c, run_rop(bytearray(build_base(c)), c.config()))

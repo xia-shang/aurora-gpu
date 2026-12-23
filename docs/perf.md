@@ -1640,38 +1640,50 @@ claim; measured cycle deltas and byte-exact differentials are in
 [docs/06-verification.md](06-verification.md) §9. No new MMIO reservation is
 used; `0x2590..0x259f` remains free.
 
-The G6.5j.4b continuation adds the disjoint 20-register atomic colour RMW
-window inside the reserved free range `0x2540..0x259f` (`ROP_ATOM_BASE=0x2540`,
-`ROP_ATOM_END=0x2590`; `0x2590..0x25a0` remains free). `ROP_ATOM_CFG` reads
-`{op_mask=0xff, max_frags_per_group=4, version=1, format_mask=3,
-build_supported}` (`0x00ff0417` in the opt-in profile, `0` on a default
-build). `ROP_ATOM_CTL` bits `[1:0]` select `0` off/serial default (reset),
-`1` atomic RMW, `2/3` reserved; bits `[31:2]` are reserved. `ROP_ATOM_OP`
-bits `[1:0]` select format `0 RGBA8_UINT`, `1 R32_UINT`, `2/3` reserved;
-bits `[7:4]` select op `0 ADD`, `1 MIN`, `2 MAX`, `3 AND`, `4 OR`, `5 XOR`,
-`6 EXCH`, `7 CAS`, `8..15` reserved; bits `[3:2]` and `[31:8]` are reserved.
-Reserved/invalid mode/format/op/reserved-bit combinations in mode 1 fault 3
-before touching memory; mode 0 ignores format/op/reserved selectors. The 17
-per-job counters reset at each `ROP_START` and read zero on a default build or
-mode 0: `ROP_ATOM_JOBS`, `ROP_ATOM_FAST_JOBS` (at least one 4-fragment group),
-`ROP_ATOM_GROUPS`, `ROP_ATOM_FAST_FRAGS` (`4*groups`),
-`ROP_ATOM_SERIAL_FRAGS` (strict serial atomic path fragments),
-`ROP_ATOM_FALLBACK_JOBS`/`ROP_ATOM_FALLBACK_FRAGS` (unsupported-format/MSAA/
-clear/resolve/MRT/alpha jobs routed to the existing serial path; fallback
-fragments is the declared job count), `ROP_ATOM_LINE_LOADS` (unique line
-loads, including group lines loaded even for a zero mask),
-`ROP_ATOM_LINE_HITS` (same-group reused-line hits), `ROP_ATOM_LINE_WRITES`
-(dirty/touched line writebacks), `ROP_ATOM_HAZARD_GROUPS` (groups sharing a
-line or pixel), `ROP_ATOM_COLLISIONS` (groups with a same-pixel pair),
-`ROP_ATOM_UPDATES` (nonzero-mask RMW attempts), `ROP_ATOM_MASK_SKIPS`
-(zero-mask RMW skips), `ROP_ATOM_CAS_OK`/`ROP_ATOM_CAS_FAIL`, and
-`ROP_ATOM_REJECTS` (0/1 invalid/reserved atom selection). The opt-in profile
-builds the ROP with `AURORA_ROP_ATOM=1 scripts/build_sim.sh` into separate
-`build/rtl-rop-atom`/`build/rtl-blocks-rop-atom`/`build/obj_dir_rop_atom`
-directories; the default build keeps `ROP_ATOM_CFG.bit0=0`, reads zero in the
-window, ignores writes and leaves all cycles/ABI/pixels unchanged. The
-format/op semantics and exact serial/group/fallback contract are in
+The G6.5j.4b/batch-13 continuation adds the disjoint 20-register atomic
+colour RMW window inside the reserved free range `0x2540..0x259f`
+(`ROP_ATOM_BASE=0x2540`, `ROP_ATOM_END=0x2590`; `0x2590..0x25a0` remains
+free). `ROP_ATOM_CFG` reads `{op_mask=0xff, max_frags_per_group=4, version=1,
+format_mask=7 + extended format mask bits[31:24]=0x3f,
+build_supported}` (`0x3fff041f` in the opt-in profile, `0` on a default build). `ROP_ATOM_CTL` bits `[1:0]` select `0` off/serial default
+(reset), `1` atomic RMW, `2/3` reserved; bits `[31:2]` are reserved.
+`ROP_ATOM_OP` bits `[2:0]` select format `0 RGBA8_UINT`, `1 R32_UINT`,
+`2 R16_UINT`, `3 R32_SINT`, `4 R16_SINT`, `5` bounded `RGBA16F` raw 64-bit
+EXCH/CAS, `6/7` reserved; bits `[7:4]` select op `0 ADD`, `1 MIN`, `2 MAX`,
+`3 AND`, `4 OR`, `5 XOR`, `6 EXCH`, `7 CAS`, `8..15` reserved; bit 3 and
+`[31:8]` are reserved. Reserved/invalid encodings and unsupported mode-1
+attachment/job combinations (non-RGBA8 marker, MSAA, MRT, clear, early-Z/
+Hi-Z, resolve, alpha, RGBA16F non-EXCH/CAS ops) fault 3 before touching
+memory; mode 0 ignores format/op/reserved selectors. The 17 per-job counters
+reset at each `ROP_START` and read zero on a default build or mode 0:
+`ROP_ATOM_JOBS`, `ROP_ATOM_FAST_JOBS`, `ROP_ATOM_GROUPS`,
+`ROP_ATOM_FAST_FRAGS`, `ROP_ATOM_SERIAL_FRAGS`, `ROP_ATOM_FALLBACK_JOBS`/
+`FALLBACK_FRAGS` (kept for ABI compatibility and zero under batch-13 loud
+rejection), `ROP_ATOM_LINE_LOADS`/`LINE_HITS`/`LINE_WRITES`,
+`ROP_ATOM_HAZARD_GROUPS`, `ROP_ATOM_COLLISIONS`, `ROP_ATOM_UPDATES`,
+`ROP_ATOM_MASK_SKIPS`, `ROP_ATOM_CAS_OK`/`CAS_FAIL` and `ROP_ATOM_REJECTS`.
+The opt-in profile builds into separate `build/rtl-rop-atom*`/
+`build/obj_dir_rop_atom` directories; default builds keep the window zero/
+inert and all cycles/ABI/pixels unchanged. Exact semantics are in
 [docs/03-memory-model.md](03-memory-model.md) §4; evidence is in
+[docs/06-verification.md](06-verification.md) §9.
+
+Batch 13 adds the disjoint 16-register `ROP_FULL_*` window at
+`0x2a00..0x2a3c` (`END=0x2a40`, inside the assigned free `0x2a00..0x2a3f`
+range), gated by the existing opt-in `AURORA_ROP_WIDE` profile. `ROP_FULL_CFG`
+reads `0x00ff0181` on opt-in builds and `0` on default builds; default reads
+of the window are zero and writes are ignored while the ROP block ABI stays
+134 ports. `ROP_FULL_CTL` bits enable extended blend/logic (bit0),
+stencil-shadow early-Z/Hi-Z (bit1), row-band partial clear/resolve (bit2),
+attachment alias rejection (bit3) and the oct-lane 1x selector bits[5:4]
+(1 normal, 2 early-Z/Hi-Z, 3 reserved); reserved bits fault 3.
+`ROP_FULL_BLEND0..3`, `CONST`, `PARTIAL` and `RESOLVE` hold the per-target
+blend/logic matrix, RGBA8 constant, row-band rectangle and resolve sample
+mask/skip-zero bit. Seven per-job counters
+(`JOBS/GROUPS/FAST_FRAGS/FALLBACK_FRAGS/HAZARDS/COLLISIONS/REJECTS`) report
+the new paths; the 8x MSAA normal MRT path continues to use `ROP_WIDE4_*`
+counters. Exact window fields and semantics are in
+[docs/03-memory-model.md](03-memory-model.md) §4 and evidence in
 [docs/06-verification.md](06-verification.md) §9.
 
 ### 3.20 G3.2/G3.1b banked register file / operand collector window (`0x20a0..0x20d4`)
