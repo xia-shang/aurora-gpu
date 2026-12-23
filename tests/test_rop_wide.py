@@ -114,7 +114,14 @@ class TestRopWideConfig(unittest.TestCase):
                      "ROP_ATOM_COLLISIONS", "ROP_ATOM_UPDATES",
                      "ROP_ATOM_MASK_SKIPS", "ROP_ATOM_CAS_OK",
                      "ROP_ATOM_CAS_FAIL", "ROP_ATOM_REJECTS",
-                     "ROP_ATOM_END"):
+                     "ROP_ATOM_END", "ROP_FULL_BASE", "ROP_FULL_CFG",
+                     "ROP_FULL_CTL", "ROP_FULL_BLEND0", "ROP_FULL_BLEND1",
+                     "ROP_FULL_BLEND2", "ROP_FULL_BLEND3",
+                     "ROP_FULL_CONST", "ROP_FULL_PARTIAL",
+                     "ROP_FULL_RESOLVE", "ROP_FULL_JOBS", "ROP_FULL_GROUPS",
+                     "ROP_FULL_FAST_FRAGS", "ROP_FULL_FALLBACK_FRAGS",
+                     "ROP_FULL_HAZARDS", "ROP_FULL_COLLISIONS",
+                     "ROP_FULL_REJECTS", "ROP_FULL_END"):
             self.assertIn(f"val {name} = 0x", host, name)
         rop = (ROOT / "hw/src/main/scala/aurora/ROP.scala").read_text()
         self.assertIn("val wideGroup = UInt(2.W)", rop)
@@ -128,6 +135,15 @@ class TestRopWideConfig(unittest.TestCase):
         self.assertIn("val atomFormat", rop)
         self.assertIn("val atomOp", rop)
         self.assertIn("val atomReserved", rop)
+        self.assertIn("val fullCtl", rop)
+        self.assertIn("val fullBlend0", rop)
+        self.assertIn("val fullConst", rop)
+        self.assertIn("val fullPartial", rop)
+        self.assertIn("val fullResolve", rop)
+        self.assertIn("sO8FragReq", rop)
+        self.assertIn("sEzStencilWr", rop)
+        self.assertIn("extBlend8Word", rop)
+        self.assertIn("atomApply64", rop)
         self.assertIn("sAGFragReq", rop)
         self.assertIn("atomApplyWord", rop)
         self.assertIn("sQFragReq", rop)
@@ -153,6 +169,11 @@ class TestRopWideConfig(unittest.TestCase):
             self.assertIn(f"val {name}", block, name)
         self.assertIn("if (c.ropWide) Some(Output", block)
         self.assertIn("if (c.ropAtom) Some(Output", block)
+        for name in ("fullJobs", "fullGroups", "fullFastFrags",
+                     "fullFallbackFrags", "fullHazards", "fullCollisions",
+                     "fullRejects"):
+            self.assertIn(f"val {name}", block, name)
+        self.assertIn("if (c.ropWide) Some(Output", block)
         top = (ROOT / "hw/src/main/scala/aurora/AuroraTop.scala").read_text()
         self.assertIn("ropWide4Mode", top)
         self.assertIn("ropWide4CtlRaw", top)
@@ -320,6 +341,38 @@ class TestRopWideConfig(unittest.TestCase):
             self.assertEqual(copy_result(r1), copy_result(r0))
             self.assertEqual(bytes(mem1), bytes(mem0))
 
+
+    def test_reserved_full_controls_fault_without_writes(self):
+        frags = [Fragment(0, 0, color=rgba(1, 2, 3, 4))]
+        cases = [
+            dict(wide_mode=1, full_reserved=True),
+            dict(wide_mode=1, full_group_lanes=3),
+            dict(wide_mode=0, full_group_lanes=1),
+            dict(wide_mode=1, ext_blend_enable=True,
+                 ext_blend=((15, 0, 0, 0, False),) * 4),
+            dict(wide_mode=1, ext_blend_enable=True,
+                 ext_blend=((0, 0, 5, 0, False),) * 4),
+            dict(wide_mode=1, partial_enable=True, partial_rect=1),
+            dict(wide_mode=1, partial_enable=True,
+                 partial_rect=(0 | (1 << 8) | (16 << 16) | (8 << 24))),
+            dict(wide_mode=1, partial_enable=True,
+                 partial_rect=(0 | (0 << 8) | (16 << 16) | (8 << 24)),
+                 resolve_sample_mask=0x20),
+            dict(wide_mode=1, alias_check=True, samples=4,
+                 sample_mask=0xF, resolve_enable=True, resolve_base=0x1000),
+        ]
+        for kw in cases:
+            with self.subTest(kw=kw):
+                mem = config_mem(0x20000)
+                write_fragments(mem, 0, frags)
+                before = bytes(mem)
+                base = dict(frag_base=0, color_base=0x1000,
+                            depth_base=0x2000, frag_count=1,
+                            width=16, height=8)
+                base.update(kw)
+                res = run_rop(mem, RopConfig(**base))
+                self.assertEqual(res.fault, FAULT_UNSUPPORTED, kw)
+                self.assertEqual(bytes(mem), before)
 
 class TestRopWideModel(unittest.TestCase):
     def run_pair(self, fragments, wide_group=0, wide3_mode=0, wide4_mode=0,

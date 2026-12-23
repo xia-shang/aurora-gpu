@@ -802,6 +802,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // always readable; only wired into the opt-in AURORA_ROP_ATOM ROP profile).
   val ropAtomCtlRaw = RegInit(0.U(32.W))
   val ropAtomOpRaw = RegInit(0.U(32.W))
+  // Batch 13 G6 full-width ROP breadth raw window registers (host always
+  // readable; wired only into the opt-in AURORA_ROP_WIDE ROP profile).
+  val ropFullCtlRaw = RegInit(0.U(32.W))
+  val ropFullBlend0Raw = RegInit(0.U(32.W))
+  val ropFullBlend1Raw = RegInit(0.U(32.W))
+  val ropFullBlend2Raw = RegInit(0.U(32.W))
+  val ropFullBlend3Raw = RegInit(0.U(32.W))
+  val ropFullConstRaw = RegInit(0.U(32.W))
+  val ropFullPartialRaw = RegInit(0.U(32.W))
+  val ropFullResolveRaw = RegInit(0.U(32.W))
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -2164,11 +2174,29 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_WIDE4_CTL.U(16.W) -> ropWide4CtlRaw,
       // G6.5j.4b opt-in atomic colour RMW window (0x2540..0x258c).
       HostRegs.ROP_ATOM_CFG.U(16.W) ->
-        Mux(c.ropAtom.B, "h00ff0417".U(32.W), 0.U(32.W)),
+        Mux(c.ropAtom.B, "h3fff041f".U(32.W), 0.U(32.W)),
       HostRegs.ROP_ATOM_CTL.U(16.W) ->
         Mux(c.ropAtom.B, ropAtomCtlRaw, 0.U(32.W)),
       HostRegs.ROP_ATOM_OP.U(16.W) ->
         Mux(c.ropAtom.B, ropAtomOpRaw, 0.U(32.W)),
+      HostRegs.ROP_FULL_CFG.U(16.W) ->
+        Mux(c.ropWide.B, "h00ff0181".U(32.W), 0.U(32.W)),
+      HostRegs.ROP_FULL_CTL.U(16.W) ->
+        Mux(c.ropWide.B, ropFullCtlRaw, 0.U(32.W)),
+      HostRegs.ROP_FULL_BLEND0.U(16.W) ->
+        Mux(c.ropWide.B, ropFullBlend0Raw, 0.U(32.W)),
+      HostRegs.ROP_FULL_BLEND1.U(16.W) ->
+        Mux(c.ropWide.B, ropFullBlend1Raw, 0.U(32.W)),
+      HostRegs.ROP_FULL_BLEND2.U(16.W) ->
+        Mux(c.ropWide.B, ropFullBlend2Raw, 0.U(32.W)),
+      HostRegs.ROP_FULL_BLEND3.U(16.W) ->
+        Mux(c.ropWide.B, ropFullBlend3Raw, 0.U(32.W)),
+      HostRegs.ROP_FULL_CONST.U(16.W) ->
+        Mux(c.ropWide.B, ropFullConstRaw, 0.U(32.W)),
+      HostRegs.ROP_FULL_PARTIAL.U(16.W) ->
+        Mux(c.ropWide.B, ropFullPartialRaw, 0.U(32.W)),
+      HostRegs.ROP_FULL_RESOLVE.U(16.W) ->
+        Mux(c.ropWide.B, ropFullResolveRaw, 0.U(32.W)),
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -2605,6 +2633,23 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_ATOM_CAS_OK.U(16.W) -> 0.U(32.W),
       HostRegs.ROP_ATOM_CAS_FAIL.U(16.W) -> 0.U(32.W),
       HostRegs.ROP_ATOM_REJECTS.U(16.W) -> 0.U(32.W)
+    )) ++ (if (c.ropWide) Seq(
+      HostRegs.ROP_FULL_JOBS.U(16.W) -> rop.io.fullJobs.get,
+      HostRegs.ROP_FULL_GROUPS.U(16.W) -> rop.io.fullGroups.get,
+      HostRegs.ROP_FULL_FAST_FRAGS.U(16.W) -> rop.io.fullFastFrags.get,
+      HostRegs.ROP_FULL_FALLBACK_FRAGS.U(16.W) ->
+        rop.io.fullFallbackFrags.get,
+      HostRegs.ROP_FULL_HAZARDS.U(16.W) -> rop.io.fullHazards.get,
+      HostRegs.ROP_FULL_COLLISIONS.U(16.W) -> rop.io.fullCollisions.get,
+      HostRegs.ROP_FULL_REJECTS.U(16.W) -> rop.io.fullRejects.get
+    ) else Seq(
+      HostRegs.ROP_FULL_JOBS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_GROUPS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_FAST_FRAGS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_FALLBACK_FRAGS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_HAZARDS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_COLLISIONS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_REJECTS.U(16.W) -> 0.U(32.W)
     ))
   )
     rdata
@@ -2858,6 +2903,30 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.ROP_ATOM_OP.U(16.W)) {
         when(c.ropAtom.B) { ropAtomOpRaw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_CTL.U(16.W)) {
+        when(c.ropWide.B) { ropFullCtlRaw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_BLEND0.U(16.W)) {
+        when(c.ropWide.B) { ropFullBlend0Raw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_BLEND1.U(16.W)) {
+        when(c.ropWide.B) { ropFullBlend1Raw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_BLEND2.U(16.W)) {
+        when(c.ropWide.B) { ropFullBlend2Raw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_BLEND3.U(16.W)) {
+        when(c.ropWide.B) { ropFullBlend3Raw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_CONST.U(16.W)) {
+        when(c.ropWide.B) { ropFullConstRaw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_PARTIAL.U(16.W)) {
+        when(c.ropWide.B) { ropFullPartialRaw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_RESOLVE.U(16.W)) {
+        when(c.ropWide.B) { ropFullResolveRaw := io.host.wdata }
       }
       is(HostRegs.ROP_RESOLVE_BASE.U(16.W)) { ropResolveBase := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_BASE1.U(16.W)) { ropResolveBase1 := io.host.wdata }
@@ -3582,12 +3651,20 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       Mux(cpEnableSrc, 0.U, ropWide4NormalMode)
     rop.io.cfg.wide4Reserved :=
       Mux(cpEnableSrc, false.B, ropWide4Reserved)
+    rop.io.cfg.fullCtl := Mux(cpEnableSrc, 0.U, ropFullCtlRaw)
+    rop.io.cfg.fullBlend0 := Mux(cpEnableSrc, 0.U, ropFullBlend0Raw)
+    rop.io.cfg.fullBlend1 := Mux(cpEnableSrc, 0.U, ropFullBlend1Raw)
+    rop.io.cfg.fullBlend2 := Mux(cpEnableSrc, 0.U, ropFullBlend2Raw)
+    rop.io.cfg.fullBlend3 := Mux(cpEnableSrc, 0.U, ropFullBlend3Raw)
+    rop.io.cfg.fullConst := Mux(cpEnableSrc, 0.U, ropFullConstRaw)
+    rop.io.cfg.fullPartial := Mux(cpEnableSrc, 0.U, ropFullPartialRaw)
+    rop.io.cfg.fullResolve := Mux(cpEnableSrc, 0.U, ropFullResolveRaw)
   }
   if (c.ropAtom) {
     val atomReservedBits = ropAtomCtlRaw(31, 2).orR ||
-      ropAtomOpRaw(3, 2).orR || ropAtomOpRaw(31, 8).orR
+      ropAtomOpRaw(3) || ropAtomOpRaw(31, 8).orR
     rop.io.cfg.atomMode := Mux(cpEnableSrc, 0.U, ropAtomCtlRaw(1, 0))
-    rop.io.cfg.atomFormat := Mux(cpEnableSrc, 0.U, ropAtomOpRaw(1, 0))
+    rop.io.cfg.atomFormat := Mux(cpEnableSrc, 0.U, ropAtomOpRaw(2, 0))
     rop.io.cfg.atomOp := Mux(cpEnableSrc, 0.U, ropAtomOpRaw(7, 4))
     rop.io.cfg.atomReserved := Mux(cpEnableSrc, false.B, atomReservedBits)
   }

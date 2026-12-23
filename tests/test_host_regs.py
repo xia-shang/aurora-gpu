@@ -104,6 +104,13 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_ATOM_COLLISIONS", "ROP_ATOM_UPDATES",
             "ROP_ATOM_MASK_SKIPS", "ROP_ATOM_CAS_OK", "ROP_ATOM_CAS_FAIL",
             "ROP_ATOM_REJECTS", "ROP_ATOM_END",
+            "ROP_FULL_BASE", "ROP_FULL_CFG", "ROP_FULL_CTL",
+            "ROP_FULL_BLEND0", "ROP_FULL_BLEND1", "ROP_FULL_BLEND2",
+            "ROP_FULL_BLEND3", "ROP_FULL_CONST", "ROP_FULL_PARTIAL",
+            "ROP_FULL_RESOLVE", "ROP_FULL_JOBS", "ROP_FULL_GROUPS",
+            "ROP_FULL_FAST_FRAGS", "ROP_FULL_FALLBACK_FRAGS",
+            "ROP_FULL_HAZARDS", "ROP_FULL_COLLISIONS", "ROP_FULL_REJECTS",
+            "ROP_FULL_END",
             "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
             "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
             "L1_V2_END", "L1I_V2_BASE", "L1I_REQS", "L1I_LINE_BYTES",
@@ -2675,6 +2682,33 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(
             [a for a in used if 0x2940 <= a < 0x2980],
             "L1 line128 must not allocate new MMIO in 0x2940..0x297f")
+
+
+    def test_rop_full_window_disjoint(self):
+        # Batch 13 G6 full-width ROP breadth window occupies the assigned
+        # disjoint 0x2a00..0x2a3f free range (16 words, end 0x2a40).
+        win = set(self.window("ROP_FULL_BASE", "ROP_FULL_END"))
+        self.assertEqual(len(win), 0x40)
+        self.assertEqual(self.regs["ROP_FULL_BASE"], 0x2A00)
+        self.assertEqual(self.regs["ROP_FULL_CFG"], 0x2A00)
+        self.assertEqual(self.regs["ROP_FULL_CTL"], 0x2A04)
+        self.assertEqual(self.regs["ROP_FULL_BLEND0"], 0x2A08)
+        self.assertEqual(self.regs["ROP_FULL_BLEND3"], 0x2A14)
+        self.assertEqual(self.regs["ROP_FULL_CONST"], 0x2A18)
+        self.assertEqual(self.regs["ROP_FULL_PARTIAL"], 0x2A1C)
+        self.assertEqual(self.regs["ROP_FULL_RESOLVE"], 0x2A20)
+        self.assertEqual(self.regs["ROP_FULL_JOBS"], 0x2A24)
+        self.assertEqual(self.regs["ROP_FULL_REJECTS"], 0x2A3C)
+        self.assertEqual(self.regs["ROP_FULL_END"], 0x2A40)
+        self.assertTrue(all(0x2A00 <= a < 0x2A40 for a in win))
+        self.assertEqual(self.regs["ROP_FULL_BASE"], 0x2A00)
+        self.assertFalse(
+            [n for n, a in self.regs.items()
+             if not n.startswith("ROP_FULL") and not n.endswith("_END")
+             and a in win], "another register overlaps ROP_FULL")
+        self.assertEqual(self.regs["ROP_FULL_END"], 0x2A40)
+        self.assertGreaterEqual(self.regs["ROP_FULL_BASE"], 0x2A00)
+        self.assertLessEqual(self.regs["ROP_FULL_END"], 0x2A40)
 
 
 if __name__ == "__main__":

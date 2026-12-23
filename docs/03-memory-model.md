@@ -2333,68 +2333,112 @@ ABI, cycles and pixels are unchanged; opt-in `AURORA_ROP_WIDE=1` builds grow
 the ROP block port list by two inputs while misleading host writes on default
 builds remain inert/zero.
 
-**G6.5j.4b opt-in bounded per-fragment atomic colour RMW (`ropAtom`,
+**G6.5j.4b/batch-13 opt-in bounded per-fragment atomic colour RMW (`ropAtom`,
 `AURORA_ROP_ATOM=1`).** A separate opt-in profile (`AuroraConfig.ropAtom`,
 default false, own `build/rtl-rop-atom*`/`build/rtl-blocks-rop-atom*`/
 `build/obj_dir_rop_atom` directories) adds a bounded hardware ROP colour-atomic
-primitive for integer targets; it is not a Vulkan fragment-shader attachment
-atomic API and makes no such claim. The default build omits the atom config
-inputs and evidence outputs from the ROP block ABI, keeps `ROP_ATOM_CFG.bit0=0`,
-all counters zero, the host window inert (reads zero/ignores writes), and every
-checked-in cycle/ABI/pixel contract unchanged. The disjoint `ROP_ATOM_*` window
-is at `0x2540..0x258c` (`END 0x2590`, inside the reserved `0x2540..0x259f`
-range): `ROP_ATOM_CFG` (RO: supported, format mask, ver=1, max frags/group=4,
-op mask 0xff), `ROP_ATOM_CTL` (RW: mode bits[1:0] 0 off/serial default, 1
-atomic RMW, 2/3 reserved; upper bits reserved), `ROP_ATOM_OP` (RW: format
-bits[1:0] 0 `RGBA8_UINT` / 1 `R32_UINT`, 2/3 reserved; op bits[7:4] 0 ADD, 1
-MIN, 2 MAX, 3 AND, 4 OR, 5 XOR, 6 EXCH, 7 CAS, 8..15 reserved; bits[3:2] and
+primitive; it is not a Vulkan fragment-shader attachment atomic API and makes
+no such claim. The default build omits the atom config inputs and evidence
+outputs from the ROP block ABI, keeps `ROP_ATOM_CFG.bit0=0`, all counters zero,
+the host window inert (reads zero/ignores writes), and every checked-in
+cycle/ABI/pixel contract unchanged. The disjoint `ROP_ATOM_*` window is at
+`0x2540..0x258c` (`END 0x2590`, inside the reserved `0x2540..0x259f` range):
+`ROP_ATOM_CFG` (RO: supported, format-field sentinel 7, ver=1, max
+frags/group=4, op mask 0xff, extended format mask bits[31:24]=0x3f, value
+`0x3fff041f`), `ROP_ATOM_CTL` (RW: mode bits[1:0] 0 off/serial default, 1 atomic RMW,
+2/3 reserved; upper bits reserved), `ROP_ATOM_OP` (RW: format bits[2:0] 0
+`RGBA8_UINT`, 1 `R32_UINT`, 2 `R16_UINT`, 3 `R32_SINT`, 4 `R16_SINT`, 5
+bounded `RGBA16F` raw 64-bit EXCH/CAS, 6/7 reserved; op bits[7:4] 0 ADD, 1
+MIN, 2 MAX, 3 AND, 4 OR, 5 XOR, 6 EXCH, 7 CAS, 8..15 reserved; bit 3 and
 [31:8] reserved), plus 17 per-job counters reset at each `ROP_START` (jobs,
 fast jobs, groups, fast fragments, serial atomic fragments, fallback
 jobs/fragments, line loads/hits/writes, hazard groups, same-pixel collisions,
 RMW updates, mask skips, CAS ok/fail and atom rejects 0/1).
 
 The exact format contract uses the existing 64-byte fragment record with the
-legacy `colorFormat=0` (RGBA8 storage layout, 4 bytes/pixel, 4-byte-aligned
-`colorBase`, single target) reinterpreted as either `RGBA8_UINT` or
-`R32_UINT`. Fragment word 6 is the operation source (`src`); word 4 (the
-otherwise-ignored vertex colour) is the full 32-bit compare value for CAS and
-is ignored by all other ops. `RGBA8_UINT` applies unsigned 8-bit operations
-independently to each byte with wrapping ADD (mod 256); `R32_UINT` applies one
-unsigned 32-bit operation with wrapping ADD (mod 2^32). MIN/MAX are unsigned;
-AND/OR/XOR are bitwise; EXCH writes `src`; CAS compares the full 32-bit
-destination word to the compare value and replaces it with `src` only on
-equality. The job's 4-bit `writeMask` selects enabled bytes (bit i = byte i,
-R/G/B/A order in a packed pixel word) for every format/op; disabled bytes keep
-the destination value; `writeMask=0` performs no colour read/RMW and counts a
-mask skip.
+legacy `colorFormat=0` (RGBA8 marker, single target) and an atom format that
+determines the attachment element stride: `RGBA8_UINT`/`R32_UINT`/`R32_SINT`
+4 bytes/pixel (4-byte aligned), `R16_UINT`/`R16_SINT` 2 bytes/pixel (2-byte
+aligned), and `RGBA16F` 8 bytes/pixel (8-byte aligned). Fragment word 6 is the
+32-bit operation source (low 16 bits for R16 formats); word 4 is the compare
+value (low 16 bits for R16, full 32-bit word for 32-bit formats). `RGBA16F`
+uses words 7/8 as the 64-bit source payload and `{word5, word4}` as the 64-bit
+compare value, and supports only EXCH and CAS on the raw 64-bit payload (no
+float arithmetic, rounding, NaN or canonicalisation is performed). `RGBA8_UINT`
+applies unsigned 8-bit ops per byte with wrapping ADD; `R32_UINT`/`R16_UINT`
+apply unsigned word ops; `R32_SINT`/`R16_SINT` use signed MIN/MAX and wrapping
+ADD (AND/OR/XOR/CAS are bitwise/full-width). `writeMask` selects enabled bytes
+(bits 0..3 for 4-byte formats, bits 0..1 for 2-byte formats) or 16-bit lanes
+(bits 0..3 for RGBA16F); disabled bytes/lanes keep destination bits;
+`writeMask=0` performs no colour read/RMW and counts a mask skip. CAS compares
+the full element and replaces with source only on equality.
 
-An atomic job is eligible when `atomMode=1`, the format/op/reserved validation
+An atomic job is accepted when `atomMode=1`, format/op/reserved validation
 passes, `colorFormat=0`, `colorCount=1`, `samples=1`, and clear, early-Z/Hi-Z,
 colour/depth/stencil resolve and alpha-to-coverage/one are all disabled.
-Eligible jobs with depth/stencil disabled and at least four fragments process
-full 4-fragment groups over four lane-local 64-byte colour-line buffers: each
-group loads its four records, prechecks all four lanes in range before any
-write, loads each unique colour line once, applies the four atomic RMWs in
-strict stream order with forwarding for same-line and same-pixel lanes (later
-lanes observe earlier updates), and writes each touched unique line once with
-the union of lane byte strobes. Out-of-range groups fall back to the serial
-atomic path at the same index preserving earlier partial effects and fault 2;
-1..3 trailing records and depth/stencil-enabled eligible jobs use the strict
-serial per-fragment atomic path (one read/modify/write per passing fragment,
-exact existing depth/stencil test/write ordering). Jobs with unsupported
-non-integer formats (`RGB10A2`/`sRGB8_ALPHA8`/`RGBA16`), MSAA 4×/8×, clear,
-early-Z/Hi-Z, resolve, MRT (`colorCount>1`) or alpha flags use the exact
-existing serial ROP path with normal semantics and report
-`fallback_jobs`/`fallback_fragments` (declared fragment count). Reserved modes
-2/3, format 2/3, ops 8..15 or reserved CTL/OP bits in mode 1 fault code 3
-before touching memory and set `atom_rejects=1`; mode 0 ignores the
-format/op/reserved selectors and stays the unchanged serial default. Occlusion
-query accumulation uses the same passed-fragment rule after the atomic writes
-(and is not applied on a faulted job). All memory traffic remains
-single-outstanding 64-byte lines with byte strobes; the ROP-atomic primitive is
-bounded to 1× single-target integer colour and is not wired to any Vulkan
-attachment-atomic API. Evidence is in `docs/06-verification.md` §9 and
-`docs/perf.md` §3.19.
+Unsupported attachment/job combinations (non-RGBA8 marker, MSAA, MRT, clear,
+early-Z/Hi-Z, resolve, alpha) are rejected loudly with fault 3 and no memory
+writes instead of silently falling back. Eligible jobs with depth/stencil
+disabled and at least four fragments process full 4-fragment groups over four
+lane-local 64-byte colour-line buffers: each group loads its four records,
+prechecks all four lanes in range before any write, loads each unique colour
+line once, applies the four atomic RMWs in strict stream order with forwarding
+for same-line and same-pixel lanes (later lanes observe earlier updates), and
+writes each touched unique line once with the union of lane byte strobes.
+Out-of-range groups fall back to the serial atomic path at the same index
+preserving earlier partial effects and fault 2; 1..3 trailing records and
+depth/stencil-enabled accepted jobs use the strict serial per-fragment atomic
+path (one read/modify/write per passing fragment, exact existing depth/stencil
+test/write ordering). Reserved modes 2/3, formats 6/7, ops 8..15, RGBA16F
+ADD/MIN/MAX/AND/OR/XOR, or reserved CTL/OP bits in mode 1 fault code 3 before
+touching memory and set `atom_rejects=1`; mode 0 ignores the format/op/reserved
+selectors and stays the unchanged serial default. Occlusion query accumulation
+uses the same passed-fragment rule after the atomic writes (not on a faulted
+job). All memory traffic remains single-outstanding 64-byte lines with byte
+strobes.
+
+**Batch 13 G6 full-width ROP breadth (`ROP_FULL_*`, opt-in `AURORA_ROP_WIDE`).**
+The disjoint 16-register `ROP_FULL_*` window at `0x2a00..0x2a3c`
+(`ROP_FULL_END=0x2a40`, inside the assigned free `0x2a00..0x2a3f` range) is
+gated by the opt-in `AURORA_ROP_WIDE` profile; default builds read zero and
+ignore writes and keep the ROP block ABI at 134 ports. `ROP_FULL_CFG` is
+`0x00ff0181` on opt-in builds (supported, max lanes 8, ver 1, feature mask
+0xff). `ROP_FULL_CTL`: bit0 extended per-target blend/logic matrix, bit1
+stencil-shadow early-Z/Hi-Z write-through, bit2 row-band partial clear/resolve
+with resolve sample mask and zero-base skip, bit3 attachment alias check,
+bits[5:4] oct-lane (8-fragment) 1x selector (0 legacy, 1 normal, 2
+early-Z/Hi-Z, 3 reserved); bits[31:6] reserved fault 3. `ROP_FULL_BLEND0..3`
+carry per-target `{logicEnable bit15, logicOp bits14:11, blendOp bits10:8,
+dstFactor bits7:4, srcFactor bits3:0}` (factors 0..14: ZERO/ONE/SRC_COLOR/
+ONE_MINUS_SRC_COLOR/DST_COLOR/ONE_MINUS_DST_COLOR/SRC_ALPHA/
+ONE_MINUS_SRC_ALPHA/DST_ALPHA/ONE_MINUS_DST_ALPHA/CONSTANT_COLOR/
+ONE_MINUS_CONSTANT_COLOR/CONSTANT_ALPHA/ONE_MINUS_CONSTANT_ALPHA/
+SRC_ALPHA_SATURATE; blend ops 0 ADD, 1 SUBTRACT, 2 REVERSE_SUBTRACT, 3 MIN,
+4 MAX; logic ops 0..15 standard raw-bit ops; factor 15, op 5..7 or reserved
+bits fault 3). `ROP_FULL_CONST` is the RGBA8 constant expanded exactly to the
+target channel maximum; logic ops bypass sRGB decode/encode and operate on
+stored raw bits. `ROP_FULL_PARTIAL` packs `{h[31:24],w[23:16],y[15:8],x[7:0]}`
+and supports full-width row bands only (`x=0`, `w=width`, `y+h<=height`; any
+other non-zero rect faults 3). `ROP_FULL_RESOLVE` carries the 8-bit partial
+resolve sample mask (0 = all samples; bits outside the active sample count
+fault 3) and bit8 skip-zero-resolve-base. `ROP_FULL_JOBS/GROUPS/FAST_FRAGS/
+FALLBACK_FRAGS/HAZARDS/COLLISIONS/REJECTS` report per-job evidence. Alias
+checking rejects overlapping colour targets, depth/stencil source arrays,
+resolve outputs and source attachments with fault 3 before memory.
+
+The 8x MSAA normal wide path (`ROP_WIDE4_CTL` bits[3:2]) now supports 1..4
+MRT colour targets with per-target bases/formats/blends/masks and per-sample
+line-buffered RMW/forwarding (secondary RGBA16 targets remain loud-faulted).
+Oct-lane 1x grouping loads 8 consecutive records, prechecks bounds, uses
+per-owner line buffers with exact lane-order forwarding and union strobes for
+normal jobs, and compacts survivors in stream order for early-Z/Hi-Z jobs;
+unsupported oct jobs, tails and out-of-range groups fall back to the exact
+serial path with fallback evidence. Stencil-shadow early-Z writes stencil
+mutations through in stream order while leaving depth/colour untouched and
+compacting survivors; shadow Hi-Z requires sfail/zfail KEEP (only zpass may
+mutate) and disables stencil tile rejection so depth-only skips lose no
+mutation. Partial clear/resolve apply the row-band rectangle and sample mask
+with exact rounding; resolve/clear output outside the band is preserved.
 
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.

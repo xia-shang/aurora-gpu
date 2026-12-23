@@ -760,11 +760,12 @@ object HostRegs {
   // [15:8] max fragments/group=4, [23:16] op mask low 8 bits (all 8 ops).
   // `ROP_ATOM_CTL` bits[1:0] select 0 off/serial default, 1 atomic RMW, 2/3
   // reserved (fault 3); upper bits are reserved and fault 3 when mode != 0.
-  // `ROP_ATOM_OP` selects format bits[1:0] (0 RGBA8_UINT, 1 R32_UINT, 2/3
+  // `ROP_ATOM_OP` selects format bits[2:0] (0 RGBA8_UINT, 1 R32_UINT,
+  // 2 R16_UINT, 3 R32_SINT, 4 R16_SINT, 5 bounded RGBA16F EXCH/CAS; 6/7
   // reserved) and op bits[7:4] (0 ADD, 1 MIN, 2 MAX, 3 AND, 4 OR, 5 XOR,
-  // 6 EXCH, 7 CAS; 8..15 reserved); bits[3:2] and [31:8] are reserved. All
-  // atom counters are per-job, reset at each ROP start and read zero on a
-  // default build or mode 0.
+  // 6 EXCH, 7 CAS; 8..15 reserved); bit3 and [31:8] are reserved. All atom
+  // counters are per-job, reset at each ROP start and read zero on a default
+  // build or mode 0.
   val ROP_ATOM_BASE = 0x2540
   val ROP_ATOM_CFG = 0x2540          // RO capability/geometry
   val ROP_ATOM_CTL = 0x2544          // RW [1:0] mode, reserved bits fault 3
@@ -787,6 +788,34 @@ object HostRegs {
   val ROP_ATOM_CAS_FAIL = 0x2588     // RO CAS compares mismatching
   val ROP_ATOM_REJECTS = 0x258c      // RO invalid/reserved atom rejects (0/1)
   val ROP_ATOM_END = 0x2590
+  // Batch 13 G6 full-width ROP breadth window in the assigned disjoint
+  // `0x2a00..0x2a3f` free range (16 registers, END 0x2a40; disjoint from all
+  // earlier windows and from the next batch-13 reservation at 0x2a40).
+  // Gated by the opt-in AURORA_ROP_WIDE profile: default builds read zero and
+  // ignore writes. CFG bit0 supported, [7:4] max lanes=8, [11:8] version=1,
+  // [23:16] feature mask; CTL bit0 ext blend, bit1 stencil shadow, bit2
+  // partial attachment, bit3 alias check, bits[5:4] oct-lane selector;
+  // BLEND0..3 per-target extended blend config; CONST RGBA8 constant;
+  // PARTIAL row-band rect; RESOLVE sample mask/skip-zero; seven per-job
+  // counters.
+  val ROP_FULL_BASE = 0x2a00
+  val ROP_FULL_CFG = 0x2a00
+  val ROP_FULL_CTL = 0x2a04
+  val ROP_FULL_BLEND0 = 0x2a08
+  val ROP_FULL_BLEND1 = 0x2a0c
+  val ROP_FULL_BLEND2 = 0x2a10
+  val ROP_FULL_BLEND3 = 0x2a14
+  val ROP_FULL_CONST = 0x2a18
+  val ROP_FULL_PARTIAL = 0x2a1c
+  val ROP_FULL_RESOLVE = 0x2a20
+  val ROP_FULL_JOBS = 0x2a24
+  val ROP_FULL_GROUPS = 0x2a28
+  val ROP_FULL_FAST_FRAGS = 0x2a2c
+  val ROP_FULL_FALLBACK_FRAGS = 0x2a30
+  val ROP_FULL_HAZARDS = 0x2a34
+  val ROP_FULL_COLLISIONS = 0x2a38
+  val ROP_FULL_REJECTS = 0x2a3c
+  val ROP_FULL_END = 0x2a40
   // G3.2/G3.1b opt-in banked vector RF / operand-collector evidence and
   // control window (0x20a0..0x20d4), in the free tail between the sector-fill
   // window and the COPY/FILL window. `RF_CFG` reports configured banks /
