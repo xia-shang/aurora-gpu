@@ -2682,6 +2682,23 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME l2_compbacking_rtl
     COMMAND "${AURORA_ROOT}/tests/l2comp/run.sh")
   set_tests_properties(l2_compbacking_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # Batch 14 H1-H5 bounded memory/MMU/ATS/DRAM/coherence race and calibration
+  # benches: standalone RTL modules (AtsPri, TwoStageMmu, MemController,
+  # CohIoCoordinator, CompressedBacking) plus deterministic JSONL traces.
+  # Builds run under /tmp/opencode/aurora-build.lock with JOBS=2.
+  add_test(NAME memclose_rtl_unit
+    COMMAND ${CMAKE_COMMAND} -E env JOBS=2
+            "$<TARGET_FILE:Python3::Interpreter>"
+            "${AURORA_ROOT}/tests/memclose/run_rtl.py")
+  set_tests_properties(memclose_rtl_unit PROPERTIES
+    TIMEOUT 3600 RUN_SERIAL TRUE)
+  # Loud reject matrix for unsupported cache/MMU/coherence profile combos
+  # (scripts/build_sim.sh pre-elaboration guards, rc 2 + explicit diagnostic).
+  add_test(NAME memclose_negative_matrix
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/memclose/run_negative_matrix.py")
+  set_tests_properties(memclose_negative_matrix PROPERTIES
+    TIMEOUT 900 RUN_SERIAL TRUE)
   # Host MMIO default (window too zero) and opt-in (validated controls +
   # integrated kernel differential) rows; both skip 77 when the simulator is
   # absent.
