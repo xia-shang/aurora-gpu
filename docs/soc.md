@@ -382,13 +382,16 @@ fault-injection/recovery firmware fixtures (again no new RTL/MMIO/ISA scope):
   at the saved head, performs a soft-reset/re-init recovery COPY, and reruns
   legacy vecadd.
 - `soc_fault_iommu.bin` (`soc_fault_iommu.c`, `--fault-iommu`) boots the real
-  MCU firmware, checks its G4.5 device-IOMMU boot self-test bitmap (`0xff`) and
-  host-visible `IOMMU_REG` state through the mailbox, performs an identity
-  aperture read, triggers an exact invalid-PTE fault at IOVA `0x00201234`,
-  checks the sticky code/address/PASID/read record, clears it with
-  `IOMMU_CLEAR`, rejects an out-of-range register argument, warm-resets/reboots
-  the MCU (re-running the self-test) and reruns legacy vecadd. The testbench
-  preloads the two self-test remapped pages at PA `0x0002_0000`/`0x0002_2000`.
+  MCU firmware, verifies its G4.5 device-IOMMU boot self-test bitmap (`0xff`:
+  identity/remapped read+write, read-only permission fault 3, invalid-PTE
+  fault 2, PASID isolation, missing-PASID fault 9/PASID7, flush-by-PASID),
+  reads the host-visible `IOMMU_REG` state through the mailbox, performs an
+  identity aperture read, checks the retained post-mortem fault record
+  (code 9/PASID 7/read at IOVA `0x40000000`, status `0x70983`), clears the
+  sticky valid bit with `IOMMU_CLEAR` (fields retained), rejects an
+  out-of-range register argument, warm-resets/reboots the MCU (re-running the
+  self-test) and reruns legacy vecadd. The testbench preloads the two
+  self-test remapped pages at PA `0x0002_0000`/`0x0002_2000`.
 - `soc_board_soak.bin` (`soc_board_soak.c`, `--soak-board`) is a bounded
   board/soak proxy: eight deterministic CPU/GPU/DRAM UMA coherence iterations
   with CPU in-place initialisation, GPU vecadd launches, exact output checks,
@@ -569,8 +572,8 @@ cycle evidence in
 | `fault-cp` | CP ring/descriptor/CP-VM/CU-trap faults, precise evidence, clear/reset recovery | PASS, **37,591 cycles**, 256 words (64 evidence + 192 output words); fault codes `0x42/0x40/0x41/0x49/0x4a/0x6`, CP-VM detailed code `0x102` at ring/descriptor VAs, CU window `0x00060001`/PC `0x41008`, repaired/cleared contexts drain to heads `0x20` and fences `0x90..0x93`, all C/A/B checks exact |
 | `fault-mcu` | MCU boot trap, mailbox timeout/cancel, invalid op/arg, rejected boot/update, warm reboot | PASS, **217,355 cycles**, 140 words (44 evidence + 96 result words); trap status `0x5`/IRQ `0x4`, 512-poll unbooted mailbox timeout + cancel, real firmware boot `0x3`, PING/HEARTBEAT, error replies `0xdead0007/0xffffffff`, bad-header reply `0x10000174` with last fault `0x101`/rejected 1, warm reboot boot_count 2 + PING, final legacy errors 0 |
 | `fault-dma` | async-DMA descriptor fault/record, isolation, clear/repair, soft reset/reinit | PASS, **46,315 cycles**, 248 words (40 evidence + 208 data/CQ/result words); fault status `0x5`, `last_fault=0x03000057`, `last_addr=0x32040`, error record `0x01005701`, head stalled `0x40`, legacy GPU isolation errors 0, repair/clear completion `2`/head `0x80`, soft reset clears config/counters, re-init COPY + exact CQ/data, final legacy errors 0 |
-| `fault-iommu` | MCU firmware device-IOMMU self-test, exact width/code/address fault, clear, warm reboot, legacy rerun | PASS, bounded full-system row; 32 evidence + 96 result words; `test_result=0xff`, status `0x83`, identity read `0x13572468`, contained fault `0xffffffff` at IOVA `0x00201234`, `fault_state=0x287`/code 2/PASID 0/read, clear to `0x83` with retained address, bad arg `0xffffffff/1/1`, warm reboot `0xff`+PING, final legacy errors 0 |
-| `soak-board` | bounded 8-iteration CPU/GPU/DRAM UMA coherence soak, periodic L2 flush/invalidate | PASS, bounded full-system row; 16 evidence + 96 result words; 256 output words checked, checksum exact, last `C[0]=91`/`C[31]=215`, fence 8, 2 flush/invalidate cycles, alias probes `5a5a5a5a`/`a5a5a5a5`, errors 0 (not a 24 h hardware/board soak) |
+| `fault-iommu` | MCU firmware device-IOMMU self-test/fault record, host clear, warm reboot, legacy rerun | PASS, **201,032 cycles / 128 words** (max 1,000,000); 32 evidence + 96 result words; `test_result=0xff`, status `0x70983` (code 9/PASID 7/read retained, IOVA `0x40000000`), identity read `0x13572468`, clear reply 0 with post state `0x70983`, bad arg `0xffffffff/1/1`, warm reboot `0xff`+PING, final legacy errors 0 |
+| `soak-board` | bounded 8-iteration CPU/GPU/DRAM UMA coherence soak, periodic L2 flush/invalidate | PASS, **74,655 cycles / 112 words** (max 200,000); 16 evidence + 96 result words; 256 output words checked, checksum `0x308ac408`, last `C[0]=91`/`C[31]=215`, fence 8, 2 flush/invalidate cycles, alias probes `5a5a5a5a`/`a5a5a5a5`, errors 0 (not a 24 h hardware/board soak) |
 
 ### 8.2 Board/soak proxy and external-blocked boundaries
 

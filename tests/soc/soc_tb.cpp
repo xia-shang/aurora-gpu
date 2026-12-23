@@ -831,12 +831,12 @@ int main(int argc, char **argv) {
     chk_ev(0, 0x47384205u); chk_ev(1, mcu_fw_words);
     chk_ev(2, 0x3u);
     if (ev[3] == 0u) ++ev_errors;
-    chk_ev(4, 0xffu); chk_ev(5, 0x83u); chk_ev(6, 1u); chk_ev(7, 0u);
+    chk_ev(4, 0xffu); chk_ev(5, 0x70983u); chk_ev(6, 1u); chk_ev(7, 0u);
     chk_ev(8, 0x3c00u); chk_ev(9, 8u); chk_ev(10, 0x13572468u);
-    chk_ev(11, 0u); chk_ev(12, 0xffffffffu); chk_ev(13, 0u);
-    chk_ev(14, 0x287u); chk_ev(15, 0x00201234u); chk_ev(16, 0u);
-    chk_ev(17, 2u); chk_ev(18, 0u); chk_ev(19, 0u);
-    chk_ev(20, 0x83u); chk_ev(21, 0x00201234u);
+    chk_ev(11, 0u); chk_ev(12, 0u); chk_ev(13, 0u);
+    chk_ev(14, 0x70983u); chk_ev(15, 0x40000000u); chk_ev(16, 0u);
+    chk_ev(17, 9u); chk_ev(18, 7u); chk_ev(19, 0u);
+    chk_ev(20, 0x70983u); chk_ev(21, 0x40000000u);
     chk_ev(22, 0xffffffffu); chk_ev(23, 1u); chk_ev(24, 1u);
     chk_ev(25, 0x3u); chk_ev(26, 0xffu); chk_ev(27, 0x13579bdfu);
     chk_ev(28, 0u); chk_ev(29, 0u); chk_ev(30, 0u); chk_ev(31, 0xc0deu);
@@ -855,10 +855,10 @@ int main(int argc, char **argv) {
                 "fw_words=%u boot_status=0x%x heartbeat=%u "
                 "test_result=0x%x init_status=0x%x ctl=%u pasid=%u "
                 "table_base=0x%x table_size=%u mapped_word=0x%x "
-                "mapped_status=%u fault_word=0x%x fault_status=%u "
-                "fault_state=0x%x fault_lo=0x%x fault_hi=0x%x "
+                "mapped_status=%u clear_reply=%u clear_status=%u "
+                "post_status=0x%x fault_lo=0x%x fault_hi=0x%x "
                 "fault_code=%u fault_pasid=%u fault_write=%u "
-                "clear_status=0x%x clear_lo=0x%x badarg=0x%x/%u/%u "
+                "post_state=0x%x post_lo=0x%x badarg=0x%x/%u/%u "
                 "warm_status=0x%x warm_test=0x%x warm_ping=0x%x/%u/%u "
                 "legacy_errors=%u a_errors=%u b_errors=%u c_errors=%u "
                 "evidence=%u words=128 cycles=%llu)\n",

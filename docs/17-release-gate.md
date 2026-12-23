@@ -368,7 +368,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | `vulkan-ctest-legacy` | V5 | legacy | `llm_extensions`, `coopmat_lowering`, `demo_llm`, `demo_coopmat`; not scored |
 | `g5-mma-system` | V2/V5 | legacy | MMA system differential; no MMA build is required |
 | `v3-calibrated-timing` | V3 | meta | v1/v2/v3/v4/v5 recorded-table timing evidence exists; offline v5 adds event-queue structural traces, but full gem5 cache-event integration, coherence/DRAM protocol and generalization remain open |
-| `fpga-emulation` | V4 | meta | no synthesis/FPGA/board evidence |
+| `fpga-emulation` | V4 | meta | explicit external-blocked record: no synthesis toolchain/board supplied; `tests/fpga/run_fpga_trial.py` records portable constraints audit (74 product files, legacy excluded) and 6-item gap list; no synthesis/bitstream/timing/board-soak evidence |
 | `release-bundle` | V5 | core | deterministic manifest + archive digests verified twice; SKIP (77) on dirty tree; `--verify-twice --skip-if-dirty` |
 | `deqp-vk-api` | V5 | core | tracked dEQP-VK host subset (22 cases); explicit external-blocked SKIP without a user-supplied `DEQP_VK_BIN` (`conformance_claim=false`) |
 | `deqp-vk-sim` | V5 | core | tracked dEQP-VK RTL graphics/compute subset (21 cases); explicit external-blocked SKIP without `DEQP_VK_BIN` or `aurora_sim`; no conformance claim |
@@ -381,7 +381,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | V1 | SKIP | litmus passes on the emulator; RTL atomics/coalescer/CP/TMU rows are SKIPs without an in-tree simulator; no RTL memory-model claim |
 | V2 | SKIP | no in-tree RTL/SoC artifacts; the SoC/RTL/graphics rows need a rebuild at this revision |
 | V3 | SKIP | gem5 **L0** passes 32 vectors; offline recorded-table v1–v5 timing evidence exists, but full gem5 event-queue/cache-hierarchy integration remains open |
-| V4 | SKIP | no FPGA/emulation work |
+| V4 | SKIP | external-blocked: no synthesis/FPGA toolchain or board supplied; static portable-constraints audit and explicit gap list only |
 | V5 | SKIP | host API/graphics CTest and LLVM compiler rows are available; the dEQP-VK harness exists and SKIPs without `DEQP_VK_BIN`; RTL CTest, texture/MSAA coverage and a real Vulkan 1.3 graphics + general-compute CTS result are SKIPs |
 
 `V0 = PASS` here means the V0 rows that ran passed. It does **not** mean V0
@@ -398,7 +398,7 @@ authority.
   external binary, recorded by SHA-256 but not built here.
 - The legacy MMA model suite is excluded from the Python denominator; no MMA
   skip is counted as evidence.
-- Full gem5-integrated calibrated timing (offline v1–v5 recorded-table evidence exists), V4 FPGA and a real V5 CTS result are absent; the CTS
+- Full gem5-integrated calibrated timing (offline v1–v6 recorded-table/event-queue evidence exists), V4 FPGA (external-blocked static feasibility audit only) and a real V5 CTS result (explicit external-blocked SKIP) are absent; the CTS
   harness is present and SKIPs without a user-supplied `DEQP_VK_BIN`.
 - A development diagnostic against the shared main-checkout `build/` executed
   stale rows. The gate now (a) rejects foreign project artifacts unless
@@ -433,7 +433,7 @@ authority.
 | V1 | CU pipeline, L2 and IOMMU/TMU subsystem TBs, constrained-random, formal arbiters/MMU/ring invariants, RTL litmus (MEMBAR is a no-op today) |
 | V2 | Full-system UMA/DRAM, IOMMU, contexts/preemption, fault matrix (AXI/ECC/IOMMU/hang), 24 h soak; the current SoC is 4 MiB on-chip SRAM and a bring-up rasterizer |
 | V3 | L1/L2 timing model, calibration report `model vN ↔ RTL commit`, held-out benchmark error table; no performance claim is possible from L0 |
-| V4 | Synthesis target, FPGA flow, bitstream, frequency/utilization/power estimate, 24 h board soak |
+| V4 | External-blocked: synthesis toolchain/board/emulator not supplied; static portable constraints audit + gap list recorded (`tests/fpga/run_fpga_trial.py`); no bitstream/frequency/utilization/power or 24 h board soak |
 | V5 | A real run of the tracked dEQP-VK **Vulkan 1.3 graphics + general-compute** subset with no unexplained failure, a validation-layer-clean result, and RTL graphics/texture/MSAA coverage beyond the current ICD demos; the harness and expected-failure policy exist, the result does not |
 
 G8.2–G8.7 remain open. This increment only makes the current evidence

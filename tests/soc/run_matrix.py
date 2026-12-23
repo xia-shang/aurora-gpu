@@ -32,8 +32,8 @@ Rows:
                       rejected boot-update header, warm reboot and legacy rerun
   fault-dma           scripted async-DMA descriptor fault, fault isolation,
                       repair/clear recovery, soft reset/reinit and legacy rerun
-  fault-iommu         real MCU firmware device-IOMMU self-test, host-visible
-                      exact fault/clear, warm reset/reboot and legacy rerun
+  fault-iommu         real MCU firmware device-IOMMU self-test/fault record,
+                      host clear, warm reset/reboot and legacy rerun (bounded)
   soak-board          bounded repeated CPU/GPU/DRAM UMA coherence iterations
                       with periodic L2 flush/invalidate and exact checksum
 
@@ -161,16 +161,16 @@ ROWS: tuple[Row, ...] = (
         "40 ev + 208 data/CQ/result words",
     ),
     Row(
-        "fault-iommu", ("iommu_fault", "iommu_fault_record",
+        "fault-iommu", ("iommu_selftest_faults", "iommu_fault_record",
                         "iommu_reset_recovery", "mcu_fault", "legacy_rerun"),
-        "soc_fault_iommu.bin", ("--fault-iommu",), 20_000_000, 128,
-        "MCU firmware device-IOMMU self-test, host-visible exact fault/clear, "
+        "soc_fault_iommu.bin", ("--fault-iommu",), 1_000_000, 128,
+        "MCU firmware device-IOMMU self-test bitmap/fault record, host clear, "
         "warm reboot recovery and legacy rerun: 32 ev + 96 result words",
     ),
     Row(
         "soak-board", ("cpu_gpu_dram_soak", "board_soak_proxy",
                        "coherence", "l2_flush_invalidate", "bounded_runtime"),
-        "soc_board_soak.bin", ("--soak-board",), 20_000_000, 112,
+        "soc_board_soak.bin", ("--soak-board",), 200_000, 112,
         "bounded 8-iteration CPU/GPU/DRAM UMA coherence soak with periodic "
         "L2 flush/invalidate and exact checksum: 16 ev + 96 result words",
     ),
@@ -185,7 +185,7 @@ REQUIRED_COVERAGE = frozenset({
     "cp_descriptor_fault", "cp_vm_fault", "cu_fault", "mcu_boot_fault",
     "mcu_mailbox_timeout", "mcu_mailbox_fault", "mcu_update_fault",
     "mcu_reset_recovery", "dma_fault", "dma_fault_isolation",
-    "dma_reset_recovery", "legacy_rerun", "iommu_fault",
+    "dma_reset_recovery", "legacy_rerun", "iommu_selftest_faults",
     "iommu_fault_record", "iommu_reset_recovery", "mcu_fault",
     "cpu_gpu_dram_soak", "board_soak_proxy", "coherence",
     "l2_flush_invalidate", "bounded_runtime",
@@ -543,13 +543,13 @@ def verify_fault_iommu(output: str, line: str) -> dict[str, object]:
     _need(_int_field(line, "fw_words") > 0, "fw_words == 0")
     _need(_int_field(line, "heartbeat") > 0, "heartbeat == 0")
     expected = {
-        "boot_status": 0x3, "test_result": 0xff, "init_status": 0x83,
+        "boot_status": 0x3, "test_result": 0xff, "init_status": 0x70983,
         "ctl": 1, "pasid": 0, "table_base": 0x3c00, "table_size": 8,
         "mapped_word": 0x13572468, "mapped_status": 0,
-        "fault_word": 0xffffffff, "fault_status": 0, "fault_state": 0x287,
-        "fault_lo": 0x00201234, "fault_hi": 0, "fault_code": 2,
-        "fault_pasid": 0, "fault_write": 0, "clear_status": 0x83,
-        "clear_lo": 0x00201234, "warm_status": 0x3, "warm_test": 0xff,
+        "clear_reply": 0, "clear_status": 0, "post_status": 0x70983,
+        "fault_lo": 0x40000000, "fault_hi": 0, "fault_code": 9,
+        "fault_pasid": 7, "fault_write": 0, "post_state": 0x70983,
+        "post_lo": 0x40000000, "warm_status": 0x3, "warm_test": 0xff,
         "legacy_errors": 0, "a_errors": 0, "b_errors": 0, "c_errors": 0,
         "evidence": 32, "words": 128,
     }
@@ -560,7 +560,8 @@ def verify_fault_iommu(output: str, line: str) -> dict[str, object]:
     _need(_slash_ints(line, "warm_ping", 3) == (0x13579bdf, 0, 0),
           "warm_ping mismatch")
     return {"mode": "fault-iommu", "evidence_words": 32,
-            "iommu_fault": "0x00201234/code2/read",
+            "iommu_selftest_bitmap": "0xff",
+            "iommu_last_fault": "0x40000000/code9/PASID7/read",
             "iommu_reset_recovered": True, "words": 128}
 
 

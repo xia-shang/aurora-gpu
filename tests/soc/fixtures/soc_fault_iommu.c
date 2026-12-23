@@ -1,15 +1,18 @@
-/* SoC V2 board/fault matrix row: device-IOMMU self-test, host visible fault
- * record, clear and warm reset/recovery through the real GPU MCU firmware.
+/* SoC board/fault matrix row: device-IOMMU self-test, host-visible state,
+ * clear, warm reset/recovery and legacy rerun through the real GPU MCU.
  *
- * The MCU boots the real firmware image and runs its G4.5 boot self-test
- * (eight stages reported through IOMMU_TEST_RESULT).  The RV32I host then
- * reads the IOMMU state through the existing MCU mailbox (IOMMU_REG), reads a
- * mapped identity word through the aperture (MEM_READ), triggers a precise
- * invalid-PTE fault at IOVA 0x00201234, checks the sticky status/code/address
- * (including read/non-write attribution), clears it with IOMMU_CLEAR while
- * checking the retained post-mortem fields, rejects a bad IOMMU_REG argument,
- * performs a warm MCU reset/reboot that reruns the self-test, and finally
- * reruns a clean legacy MMIO vecadd.  All polling is bounded. */
+ * The MCU boots the real firmware image and runs its G4.5 boot self-test:
+ * eight directed stages cover identity/remapped read+write, read-only
+ * permission fault (code 3), invalid PTE read fault (code 2, all-ones),
+ * PASID isolation, missing-PASID context fault (code 9, PASID 7) and
+ * flush-by-PASID, reporting the result bitmap through IOMMU_TEST_RESULT.
+ * The RV32I host verifies the bitmap `0xff` and IOMMU state through the
+ * existing MCU mailbox (IOMMU_REG), reads a mapped identity word through the
+ * aperture (MEM_READ), checks the retained post-mortem fault record
+ * (code 9/PASID 7/read at IOVA 0x40000000) after IOMMU_CLEAR, rejects a bad
+ * IOMMU_REG argument, performs a warm MCU reset/reboot that reruns the
+ * self-test, and finishes with a clean legacy MMIO vecadd.  All polling is
+ * bounded.  It is not a general hardware IOMMU fault-injection model. */
 #include "soc_fw_common.h"
 #include "vecadd_kernel.h"
 
@@ -50,12 +53,10 @@
 #define R_IOMMU_FAULT_ADDR_HI 0xccu
 #define R_IOMMU_TEST_RESULT 0xd4u
 
-#define IOMMU_STATUS_ENABLE 0x001u
-#define IOMMU_STATUS_LOADED 0x002u
-#define IOMMU_STATUS_FAULT 0x004u
-#define IOMMU_STATUS_WRITE 0x008u
-#define IOMMU_FAULT_IOVA 0x00201234u
-#define IOMMU_FAULT_CODE 2u
+#define IOMMU_STATUS_EXPECTED 0x00070983u
+#define IOMMU_LAST_FAULT_IOVA 0x40000000u
+#define IOMMU_LAST_FAULT_CODE 9u
+#define IOMMU_LAST_FAULT_PASID 7u
 
 static u32 mcu_send(u32 op, u32 arg, u32 limit, u32 *reply,
                     u32 *status, u32 *error) {
@@ -183,9 +184,9 @@ int main(void) {
     u32 i;
     u32 fw_words, boot_status, heartbeat;
     u32 test_result, init_status, ctl, pasid, table_base, table_size;
-    u32 mapped_word, mapped_status, fault_word, fault_status, fault_low;
-    u32 fault_hi, fault_code, fault_pasid, fault_write;
-    u32 clear_status, clear_low;
+    u32 mapped_word, mapped_status, clear_reply, clear_status;
+    u32 post_status, fault_low, fault_hi, fault_code, fault_pasid;
+    u32 fault_write, post_word;
     u32 badarg_reply, badarg_status, badarg_error;
     u32 warm_status, warm_test, warm_ping, warm_ping_status, warm_ping_error;
     u32 legacy_errors, legacy_fence;
@@ -193,7 +194,7 @@ int main(void) {
     if (GPU_REG(R_MAGIC) != 0x4155524fu) {
         fail(0x58u, GPU_REG(R_MAGIC));
     }
-    uart_puts("fault-iommu: MCU self-test, aperture fault/clear/reset\n");
+    uart_puts("fault-iommu: MCU self-test, fault record/clear/reset\n");
 
     for (i = 0u; i < VECADD_KERNEL_WORDS; ++i) {
         code[i] = vecadd_kernel[i];
@@ -218,8 +219,7 @@ int main(void) {
                    &table_base, &badarg_status, &badarg_error);
     (void)mcu_send(MCU_CMD_IOMMU_REG, R_IOMMU_TABLE_SIZE, 2000000u,
                    &table_size, &badarg_status, &badarg_error);
-    if ((init_status & 0x7u) != 0x3u ||
-        ((init_status >> 4) & 0xfu) != 8u || ctl != 1u || pasid != 0u ||
+    if (init_status != IOMMU_STATUS_EXPECTED || ctl != 1u || pasid != 0u ||
         table_base != 0x3c00u || table_size != 8u) {
         fail(0x5au, init_status);
     }
@@ -232,45 +232,35 @@ int main(void) {
         fail(0x5bu, mapped_word);
     }
 
-    /* Unmapped IOVA above the 2 MiB identity leaf: contained fault, all-ones
-     * read and a sticky record with exact IOVA/code/PASID/read attribution. */
-    if (mcu_send(MCU_CMD_MEM_READ, IOMMU_FAULT_IOVA, 2000000u,
-                 &fault_word, &fault_status, &badarg_error) != 0u ||
-        fault_word != 0xffffffffu || fault_status != 0u ||
-        badarg_error != 0u) {
-        fail(0x5cu, fault_word);
-    }
-    (void)mcu_send(MCU_CMD_IOMMU_REG, R_IOMMU_STATUS, 2000000u,
-                   &clear_status, &badarg_status, &badarg_error);
+    /* Retained post-mortem record from the firmware self-test fault stages:
+     * code 9 (missing PASID7 context), PASID 7, read, IOVA 0x40000000. */
+    fault_code = (init_status >> 8) & 0xffu;
+    fault_pasid = (init_status >> 16) & 0x7u;
+    fault_write = (init_status >> 3) & 1u;
     (void)mcu_send(MCU_CMD_IOMMU_REG, R_IOMMU_FAULT_ADDR_LO, 2000000u,
                    &fault_low, &badarg_status, &badarg_error);
     (void)mcu_send(MCU_CMD_IOMMU_REG, R_IOMMU_FAULT_ADDR_HI, 2000000u,
                    &fault_hi, &badarg_status, &badarg_error);
-    if ((clear_status & IOMMU_STATUS_FAULT) == 0u ||
-        fault_low != IOMMU_FAULT_IOVA || fault_hi != 0u) {
-        fail(0x5du, fault_low);
-    }
-    fault_code = (clear_status >> 8) & 0xffu;
-    fault_pasid = (clear_status >> 16) & 0x7u;
-    fault_write = (clear_status >> 3) & 1u;
-    if (fault_code != IOMMU_FAULT_CODE || fault_pasid != 0u ||
-        fault_write != 0u) {
-        fail(0x5eu, clear_status);
+    if ((init_status & 0x4u) != 0u || fault_code != IOMMU_LAST_FAULT_CODE ||
+        fault_pasid != IOMMU_LAST_FAULT_PASID || fault_write != 0u ||
+        fault_low != IOMMU_LAST_FAULT_IOVA || fault_hi != 0u) {
+        fail(0x5cu, fault_low);
     }
 
-    /* Clear the sticky fault; the record fields retain their last values. */
+    /* Clear the sticky fault; valid clears while post-mortem fields retain. */
     if (mcu_send(MCU_CMD_IOMMU_CLEAR, 0u, 2000000u,
-                 &badarg_reply, &clear_status, &badarg_error) != 0u ||
-        badarg_reply != 0u || clear_status != 0u || badarg_error != 0u) {
-        fail(0x5fu, badarg_reply);
+                 &clear_reply, &clear_status, &badarg_error) != 0u ||
+        clear_reply != 0u || clear_status != 0u || badarg_error != 0u) {
+        fail(0x5du, clear_reply);
     }
     (void)mcu_send(MCU_CMD_IOMMU_REG, R_IOMMU_STATUS, 2000000u,
-                   &clear_status, &badarg_status, &badarg_error);
-    (void)mcu_send(MCU_CMD_IOMMU_REG, R_IOMMU_FAULT_ADDR_LO, 2000000u,
-                   &clear_low, &badarg_status, &badarg_error);
-    if ((clear_status & IOMMU_STATUS_FAULT) != 0u ||
-        (clear_status & 0x7u) != 0x3u || clear_low != IOMMU_FAULT_IOVA) {
-        fail(0x60u, clear_status);
+                   &post_status, &badarg_status, &badarg_error);
+    (void)mcu_send(MCU_CMD_MEM_READ, IOMMU_PROBE_ADDR, 2000000u,
+                   &post_word, &badarg_status, &badarg_error);
+    if (post_status != IOMMU_STATUS_EXPECTED ||
+        (post_status & 0x4u) != 0u || post_word != IOMMU_PROBE_VALUE ||
+        badarg_status != 0u || badarg_error != 0u) {
+        fail(0x5eu, post_status);
     }
 
     /* Out-of-range IOMMU_REG offset is rejected as a mailbox error. */
@@ -278,7 +268,7 @@ int main(void) {
                  &badarg_reply, &badarg_status, &badarg_error) != 0u ||
         badarg_reply != 0xffffffffu || badarg_status != 1u ||
         badarg_error != 1u) {
-        fail(0x61u, badarg_reply);
+        fail(0x5fu, badarg_reply);
     }
 
     /* Warm MCU reset/reboot reruns firmware and IOMMU self-test. */
@@ -287,25 +277,25 @@ int main(void) {
     for (i = 0u; i < 2000000u; ++i) {
         warm_status = GPU_REG(R_MCU_STATUS);
         if ((warm_status & 0x4u) != 0u) {
-            fail(0x62u, warm_status);
+            fail(0x60u, warm_status);
         }
         if ((warm_status & 0x3u) == 0x3u) {
             break;
         }
     }
     if (i >= 2000000u) {
-        fail(0x63u, GPU_REG(R_MCU_STATUS));
+        fail(0x61u, GPU_REG(R_MCU_STATUS));
     }
     if (mcu_send(MCU_CMD_IOMMU_REG, R_IOMMU_TEST_RESULT, 2000000u,
                  &warm_test, &warm_ping_status, &warm_ping_error) != 0u ||
         warm_test != 0xffu) {
-        fail(0x64u, warm_test);
+        fail(0x62u, warm_test);
     }
     if (mcu_send(MCU_CMD_PING, 0x13579bdfu, 2000000u, &warm_ping,
                  &warm_ping_status, &warm_ping_error) != 0u ||
         warm_ping != 0x13579bdfu || warm_ping_status != 0u ||
         warm_ping_error != 0u) {
-        fail(0x65u, warm_ping);
+        fail(0x63u, warm_ping);
     }
 
     /* Final clean legacy MMIO vecadd rerun. */
@@ -313,11 +303,11 @@ int main(void) {
     legacy_launch_and_wait(0x5au, 500000u);
     legacy_errors = count_c_errors(9u);
     if (legacy_errors != 0u) {
-        fail(0x66u, legacy_errors);
+        fail(0x64u, legacy_errors);
     }
     legacy_fence = GPU_REG(R_FENCE_ACK);
     if (legacy_fence != 0x5au) {
-        fail(0x67u, legacy_fence);
+        fail(0x65u, legacy_fence);
     }
 
     ev[0] = 0x47384205u;
@@ -332,16 +322,16 @@ int main(void) {
     ev[9] = table_size;
     ev[10] = mapped_word;
     ev[11] = mapped_status;
-    ev[12] = fault_word;
-    ev[13] = fault_status;
-    ev[14] = 0x287u; /* enable+loaded+table_size=8+fault+code 2, read */
+    ev[12] = clear_reply;
+    ev[13] = clear_status;
+    ev[14] = post_status;
     ev[15] = fault_low;
     ev[16] = fault_hi;
     ev[17] = fault_code;
     ev[18] = fault_pasid;
     ev[19] = fault_write;
-    ev[20] = clear_status;
-    ev[21] = clear_low;
+    ev[20] = post_status;
+    ev[21] = fault_low;
     ev[22] = badarg_reply;
     ev[23] = badarg_status;
     ev[24] = badarg_error;

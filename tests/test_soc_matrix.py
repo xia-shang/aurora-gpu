@@ -472,27 +472,29 @@ class SocMatrixParserTest(unittest.TestCase):
             "FAULT IOMMU OK\n"
             "soc_tb: PASS (mode=fault-iommu exit=0x600d0000 status=0x600d0000 "
             "fw_words=3697 boot_status=0x3 heartbeat=0x1000 "
-            "test_result=0xff init_status=0x83 ctl=1 pasid=0 "
+            "test_result=0xff init_status=0x70983 ctl=1 pasid=0 "
             "table_base=0x3c00 table_size=8 mapped_word=0x13572468 "
-            "mapped_status=0 fault_word=0xffffffff fault_status=0 "
-            "fault_state=0x287 fault_lo=0x201234 fault_hi=0 fault_code=2 "
-            "fault_pasid=0 fault_write=0 clear_status=0x83 "
-            "clear_lo=0x201234 badarg=0xffffffff/1/1 warm_status=0x3 "
-            "warm_test=0xff warm_ping=0x13579bdf/0/0 legacy_errors=0 "
-            "a_errors=0 b_errors=0 c_errors=0 evidence=32 words=128 "
-            "cycles=123456)\n"
+            "mapped_status=0 clear_reply=0 clear_status=0 "
+            "post_status=0x70983 fault_lo=0x40000000 fault_hi=0 "
+            "fault_code=9 fault_pasid=7 fault_write=0 "
+            "post_state=0x70983 post_lo=0x40000000 "
+            "badarg=0xffffffff/1/1 warm_status=0x3 warm_test=0xff "
+            "warm_ping=0x13579bdf/0/0 legacy_errors=0 a_errors=0 "
+            "b_errors=0 c_errors=0 evidence=32 words=128 cycles=123456)\n"
         )
         ev = matrix.verify_row(row, good)
         self.assertEqual(ev["words_checked"], 128)
-        self.assertEqual(ev["iommu_fault"], "0x00201234/code2/read")
+        self.assertEqual(ev["iommu_last_fault"],
+                         "0x40000000/code9/PASID7/read")
         for old, new in (
             ("test_result=0xff", "test_result=0x7f"),
-            ("init_status=0x83", "init_status=0x03"),
+            ("init_status=0x70983", "init_status=0x70982"),
             ("mapped_word=0x13572468", "mapped_word=0x13572469"),
-            ("fault_word=0xffffffff", "fault_word=0x0"),
-            ("fault_lo=0x201234", "fault_lo=0x201230"),
-            ("fault_code=2", "fault_code=3"),
-            ("clear_status=0x83", "clear_status=0x87"),
+            ("clear_status=0", "clear_status=1"),
+            ("post_status=0x70983", "post_status=0x70987"),
+            ("fault_lo=0x40000000", "fault_lo=0x40001000"),
+            ("fault_code=9", "fault_code=2"),
+            ("fault_pasid=7", "fault_pasid=0"),
             ("warm_test=0xff", "warm_test=0xfe"),
             ("badarg=0xffffffff/1/1", "badarg=0xffffffff/0/0"),
             ("legacy_errors=0", "legacy_errors=1"),
