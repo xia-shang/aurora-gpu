@@ -365,6 +365,14 @@ class ROPIO(c: AuroraConfig) extends Bundle {
   val wide4HazardGroups = if (c.ropWide) Some(Output(UInt(32.W))) else None
   val wide4Collisions = if (c.ropWide) Some(Output(UInt(32.W))) else None
   val wide4HzSkips = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  /** Batch 13 G6 full-width ROP breadth per-job evidence (opt-in wide profile). */
+  val fullJobs = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullGroups = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullFastFrags = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullFallbackFrags = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullHazards = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullCollisions = if (c.ropWide) Some(Output(UInt(32.W))) else None
+  val fullRejects = if (c.ropWide) Some(Output(UInt(32.W))) else None
   /** G6.5j.4b opt-in per-fragment colour-atomic RMW per-job evidence.
     * Present only in the opt-in AURORA_ROP_ATOM profile so the default ROP
     * block port list and checked-in ABI stay unchanged. */
@@ -678,6 +686,9 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   /** G6.6s opt-in multi-slice texture requester evidence. */
   val tmuSliceStats =
     if (c.tmuSlices > 1) Some(Output(new TmuSliceSchedStats(c))) else None
+  /** G6.9g/rptmux physical 4-TMU/SM memory-arbitration evidence. */
+  val physTmuStats =
+    if (c.physicalTmus > 1) Some(Output(new TmuPhysicalArbStats)) else None
   val clockCount = Input(UInt(64.W))
   /** Lane-coalescer enable, broadcast from the host CSR file. */
   val coalesceEn = Input(Bool())
@@ -685,14 +696,14 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   val rfCollectorEn = Input(Bool())
   val rfClear = Input(Bool())
   /** A3.2 opt-in scalar/uniform datapath and export-bus ports (only with
-    * `c.scalarExport`). The default CU port list is unchanged. */
+    * `c.scalarOn`). The default CU port list is unchanged. */
   val scalarExportReq =
-    if (c.scalarExport) Some(Decoupled(new ScalarExportReq)) else None
+    if (c.scalarOn) Some(Decoupled(new ScalarExportReq)) else None
   val scalarExportEnable =
-    if (c.scalarExport) Some(Input(Bool())) else None
-  val scalarClear = if (c.scalarExport) Some(Input(Bool())) else None
+    if (c.scalarOn) Some(Input(Bool())) else None
+  val scalarClear = if (c.scalarOn) Some(Input(Bool())) else None
   val scalarPerf =
-    if (c.scalarExport) Some(Output(new ScalarCuCounters)) else None
+    if (c.scalarOn) Some(Output(new ScalarCuCounters)) else None
   /** A3.4a opt-in multi-scheduler warp shell per-CU evidence (only with
     * `schedulers > 1`). The default block ABI is unchanged. */
   val schedShellPerf =
@@ -716,6 +727,8 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
     * the texture cache; the default CU port list is unchanged. */
   val cohInvalidate = if (c.cohIo) Some(Input(Bool())) else None
   val cohAck = if (c.cohIo) Some(Output(Bool())) else None
+  /** S5.4 opt-in write-back L1D evidence (ports only with l1WriteBack). */
+  val l1WbStats = if (c.l1WriteBack) Some(Output(new L1WbStats)) else None
   /** Kernel sequence number, so a trace entry can be grouped into a kernel. */
   val kernelId = Input(UInt(8.W))
   /** Trace-ring read index selected by `PERF_CU_TRACE_INDEX`. */

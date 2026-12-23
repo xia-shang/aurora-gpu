@@ -496,14 +496,21 @@ interpreter (§9.6), **but both models are still sequentially consistent**.
 They have one single-copy-atomic store and no per-scope visibility window, so
 `MEMBAR` is an ordering no-op and the runners observe only an SC outcome.
 `--model sc` in the litmus runner therefore requires the observed outcome to be
-SC-producible; a future weak/TSO model uses `--model weak`, which accepts any
-permitted outcome and still fails on a forbidden one.  Implementing the weak
-model (store buffers, scope-aware visibility, real RTL fences) is G4, not part
-of G1.4.  **RTL note (G4.3):** the bring-up CU now implements the CTA/GPU/SYS
-`MEMBAR`/`FENCE` ordering (CTA drains the per-CU LSU, GPU/SYS drain/write back
-the L2 and invalidate the L1Ds); the weak visibility model and class-7 RTL
-decode are still missing.  See
-[`03-memory-model.md`](03-memory-model.md#34-scoped-rtl-fences-g43-second-increment).
+SC-producible; a weak/TSO-aware model uses `--model weak`, which accepts any
+permitted outcome and still fails on a forbidden one.  The independent
+bounded model in `tests/litmus/weak_model.py` now implements `sc`, `tso`
+(bounded FIFO per-thread store buffer with forwarding and release/acquire
+fence semantics) and `weak` (the conservative bounded store-buffer slice;
+equals `tso` here), adds LB and WRC canonical cases plus explicit `seq_cst`
+MP/SB stand-ins lowered to AISA `ACQ_REL`/`ACQ`/`REL`, and validates
+scope/order/field faults.  **RTL note (G4.3 + G5.xd):** the bring-up CU
+implements the CTA/GPU/SYS `MEMBAR`/`FENCE` ordering (CTA drains the per-CU
+LSU, GPU/SYS drain/write back the L2 and invalidate the L1Ds); the opt-in
+G5.xd profile (`AURORA_WEAK_MEM=1`) adds the bounded class-7 RTL decode and
+weak visibility/store-buffer slice on the existing LSU/L1/L2 path, while the
+default profile still rejects legal class-7 scoped loads code 1.  See
+[`03-memory-model.md`](03-memory-model.md#34-scoped-rtl-fences-g43-second-increment)
+and §9.6 for the RTL slice and its honest gaps.
 
 ### 5.5 Cache operators
 
@@ -1330,10 +1337,34 @@ generates the expected windows, the standalone C++ interpreter matches all 25
 vectors, and the native gem5 L0 gate runs them with `--strict` (§9.3).  No RTL
 was changed or is claimed.
 
-**Not covered by this slice.** The v2-L FP/CTRL/MISC/TEX/MMA/UNIFORM/SYSTEM
-classes, `round`/`cacheop`/`aux`/`absneg`, `.F32x4`/`.F16x8`/`.S8x16`/`.S4x32`,
+**Not covered by this slice.** The v2-L FP/CTRL/MISC/TEX/MMA/SYSTEM classes,
+`round`/`cacheop`/`aux`/`absneg`, `.F32x4`/`.F16x8`/`.S8x16`/`.S4x32`,
 128-bit atomics and a separate vector file are spec-only.  ELF integration,
 per-thread PCs and the remaining misnamed classes remain open G1/G2 items.
+
+**A3.4c opt-in scale-out extension (64/128-GPR RF, wave64 memory/uniform).**
+The frozen v2-L class-2 `VLD.128`/`VST.128` memory forms now execute in the
+opt-in RTL `SIMTCore` path as well as the reference models: 16-byte-aligned
+64-bit base pair + signed imm32, `.RELAXED`/`.ACQ` load and
+`.RELAXED`/`.REL` store orders, CTA/GPU/SYS scope validation, four-register
+aligned vector destination/source on the existing bounded 128-bit global
+memory LSU path, misalignment fault 2 and page-bounds fault 3.  The opt-in
+UNIFORM class (`AURORA_UNIFORM_SCHED=1` with `uregs=64|128`) implements
+`UMOV.S32` (imm32) and uniform ALU `UADD/USUB/UAND/UOR/UXOR/USHL/USHR/USAR`
+plus `UCOPY.S32` (`UR0..UR127`, `UR0` hardwired zero) once per warp through
+the dedicated `UniformScheduler`; these words remain opt-in and loud fault 1
+in the default profile/71-way emulator configuration.  The 8-bit v2-L
+register fields accept `R0..R127` under the opt-in 128-GPR profile (vector
+view `V0..V31`, base `<= 124`); the default 32/64-GPR profiles retain their
+existing `R0..R31`/`R0..R63` bounds and invalid indices fault code 1.  The
+emulator adds `lanes=32|64`, `gprs=32|64|128`, `uniform_regs=16|64|128`
+parameters; the C++ RefBackend executes compiled v1 wave64 kernels with
+64-bit lane masks and `Kernel.lanes=64` but rejects v2-L long words loudly
+(no long memory/uniform execution in RefBackend).  The `wave64=true`
+`CompileOptions` target emits v1 register instructions with 64-lane
+`local_invocation_index`/`num_subgroups` math and rejects wide subgroup
+primitives that require a 64-bit lane mask; no v2-L compiler lowering is
+claimed.  `%lanemask`/warp ballot destinations remain 32-bit (low 32 lanes).
 
 **Distinct G2.10 128-bit global memory contract.** In addition to the v2-L
 16-byte-instruction `VLD.128`/`VST.128` reference slice above, the AISA v1

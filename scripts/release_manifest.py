@@ -1538,6 +1538,49 @@ def _file_sha256(path: Path) -> str | None:
         return None
 
 
+def verify_manifest_file_digest(
+    manifest_path: Path, expected_sha256: str | None = None
+) -> tuple[str | None, list[str]]:
+    """Verify canonical manifest bytes and return (sha256, issues).
+
+    The manifest digest is the SHA-256 of the canonical sorted JSON written by
+    ``write_manifest`` (including the trailing LF).  Recomputing it from disk
+    twice must produce the same value, and optional *expected_sha256* pins
+    the digest for a reproducible release bundle.
+    """
+    issues: list[str] = []
+    try:
+        raw1 = manifest_path.read_bytes()
+    except OSError as exc:
+        return None, [f"cannot read manifest file: {exc}"]
+    try:
+        manifest = json.loads(raw1.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, [f"cannot parse manifest file: {exc}"]
+    canonical = canonical_json(manifest).encode("utf-8")
+    if raw1 != canonical:
+        issues.append("manifest file is not canonical deterministic JSON")
+    digest = hashlib.sha256(canonical).hexdigest()
+    try:
+        raw2 = manifest_path.read_bytes()
+    except OSError as exc:
+        issues.append(f"cannot re-read manifest file: {exc}")
+        raw2 = b""
+    if raw2 != raw1:
+        issues.append("manifest file changed while verifying")
+    manifest2 = json.loads(raw2.decode("utf-8")) if raw2 else None
+    digest2 = hashlib.sha256(
+        canonical_json(manifest2).encode("utf-8")
+    ).hexdigest() if manifest2 is not None else None
+    if digest2 != digest:
+        issues.append("manifest digest is not reproducible across two reads")
+    if expected_sha256 is not None and digest != expected_sha256:
+        issues.append(
+            f"manifest digest mismatch: {digest} != {expected_sha256}"
+        )
+    return digest, issues
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     manifest_path = Path(args.manifest).resolve()
     manifest, load_error = _load_manifest(args.manifest)
@@ -1550,6 +1593,15 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         skip_unexpected=args.skip_unexpected,
         manifest_path=manifest_path,
     )
+    manifest_sha, digest_issues = verify_manifest_file_digest(
+        manifest_path, args.manifest_sha256
+    )
+    issues.extend(digest_issues)
+    if args.verify_twice and manifest_sha is not None:
+        _sha2, issues2 = verify_manifest_file_digest(
+            manifest_path, args.manifest_sha256
+        )
+        issues.extend(issues2)
     archive_digest_value: str | None = None
     if args.archive:
         archive_path = Path(args.archive).resolve()
@@ -1557,6 +1609,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             archive_path, manifest, expected_sha256=args.archive_sha256
         ))
         archive_digest_value = _file_sha256(archive_path)
+        if args.verify_twice:
+            archive_digest2 = _file_sha256(archive_path)
+            if archive_digest2 != archive_digest_value:
+                issues.append("bundle archive changed while verifying")
     elif args.archive_sha256:
         issues.append("--archive-sha256 requires --archive")
     if args.check_git:
@@ -1599,7 +1655,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     ignored = len(report.get("ignored_artifacts", []))
     line = (
         f"release manifest verified: files={files} bytes={total_bytes} "
-        f"manifest_sha256={manifest_digest(manifest)} "
+        f"manifest_sha256={manifest_sha or manifest_digest(manifest)} "
         f"tracked_modifications={tracked_mods} untracked={untracked} "
         f"ignored_artifacts={ignored}"
     )
@@ -1612,6 +1668,16 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 def _cmd_bundle(args: argparse.Namespace) -> int:
     source_root = Path(args.root).resolve()
+    if args.skip_if_dirty:
+        try:
+            rev = git_revision(source_root)
+        except ManifestError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if rev["dirty"]:
+            print("RELEASE-BUNDLE: SKIP dirty worktree: "
+                  + ", ".join(rev["dirty_files"][:8]))
+            return 77
     manifest, issues = build_manifest(
         source_root,
         artifacts=args.artifact or (),
@@ -1639,6 +1705,20 @@ def _cmd_bundle(args: argparse.Namespace) -> int:
     )
     if verify:
         for issue in verify:
+            print(f"ERROR: {issue}", file=sys.stderr)
+        return 1
+    manifest_sha, manifest_issues = verify_manifest_file_digest(manifest_path)
+    if manifest_issues:
+        for issue in manifest_issues:
+            print(f"ERROR: {issue}", file=sys.stderr)
+        return 1
+    # Always verify the staged manifest digest twice from disk; --verify-twice
+    # additionally repeats the independent archive digest.
+    _manifest_sha2, manifest_issues2 = verify_manifest_file_digest(
+        manifest_path, manifest_sha
+    )
+    if manifest_issues2:
+        for issue in manifest_issues2:
             print(f"ERROR: {issue}", file=sys.stderr)
         return 1
     archive_path: Path | None = None
@@ -1693,17 +1773,23 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         )
         return 1
     out = Path(args.out).resolve()
+    manifest_path = Path(args.manifest).resolve()
+    manifest_sha, manifest_file_issues = verify_manifest_file_digest(manifest_path)
     try:
         digest = create_bundle_archive(manifest, Path(args.root).resolve(), out)
-        issues = verify_bundle_archive(
+        issues = list(manifest_file_issues)
+        issues.extend(verify_bundle_archive(
             out, manifest, expected_sha256=args.expected_sha256 or digest
-        )
+        ))
         if args.verify_twice:
             second = archive_digest(manifest, Path(args.root).resolve())
             if second != digest:
                 issues.append(
                     f"non-reproducible bundle archive digest: {digest} != {second}"
                 )
+            _manifest_sha2, manifest_issues2 = verify_manifest_file_digest(
+                manifest_path, manifest_sha)
+            issues.extend(manifest_issues2)
         if issues:
             raise ManifestError("; ".join(issues))
     except (ManifestError, OSError) as exc:
@@ -1712,7 +1798,7 @@ def _cmd_archive(args: argparse.Namespace) -> int:
     print(
         f"bundle archive: {out} sha256={digest} "
         f"entries={len(manifest.get('files', [])) + 1} "
-        f"manifest_sha256={manifest_digest(manifest)}"
+        f"manifest_sha256={manifest_sha or manifest_digest(manifest)}"
     )
     return 0
 
@@ -1764,6 +1850,10 @@ def main(argv: list[str] | None = None) -> int:
                              "the manifest")
     verify.add_argument("--archive-sha256", default=None,
                         help="expected SHA-256 for --archive")
+    verify.add_argument("--manifest-sha256", default=None,
+                        help="expected canonical manifest SHA-256")
+    verify.add_argument("--verify-twice", action="store_true",
+                        help="verify manifest/archive digests twice")
     verify.add_argument("--trailer", default=DEFAULT_TRAILER)
     verify.set_defaults(func=_cmd_verify)
 
@@ -1775,8 +1865,8 @@ def main(argv: list[str] | None = None) -> int:
     archive.add_argument("--out", required=True)
     archive.add_argument("--expected-sha256", default=None)
     archive.add_argument("--verify-twice", action="store_true",
-                         help="recompute the archive digest independently and "
-                              "require an identical result")
+                         help="recompute the archive and manifest digests "
+                              "independently and require identical results")
     archive.set_defaults(func=_cmd_archive)
 
     bundle = sub.add_parser(
@@ -1791,6 +1881,8 @@ def main(argv: list[str] | None = None) -> int:
     bundle.add_argument("--verify-twice", action="store_true",
                         help="recompute the archive digest independently and "
                              "require an identical result")
+    bundle.add_argument("--skip-if-dirty", action="store_true",
+                        help="exit 77 with SKIP when the git worktree is dirty")
     bundle.set_defaults(func=_cmd_bundle)
 
     args = ap.parse_args(argv)

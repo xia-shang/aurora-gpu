@@ -6,16 +6,20 @@ bounded storage-image breadth:
 
 * R32_UINT (8x5 model): little-endian 32-bit words at
   ``base + y * row_pitch + x * 4``, unsigned RMW atomics.
-* R32_SINT: the same 4-byte layout with signed component interpretation and
-  raws-bit stores; image atomics are rejected loudly.
+* R32_SINT: the same 4-byte layout with signed component interpretation,
+  raw-bit stores and signed R32_SINT image atomics (ADD/SUB/SMIN/SMAX/AND/OR/
+  XOR/EXCH/CAS; signed MIN/MAX semantics).
 * RGBA16F: little-endian packed binary16 texels at
   ``base + y * row_pitch + x * 8`` (row_pitch = width * 8); imageLoad widens
   each half exactly to binary32 (preserving NaN payloads/subnormals/signed
   zeros) and imageStore rounds binary32 to binary16 with round-to-nearest-even,
   overflow to infinity and canonical quiet NaN (sign preserved, payload 0x200).
   Out-of-range loads return ``+0.0`` bits and out-of-range stores are dropped.
+* RGBA8_UINT/RGBA8_SINT: one 4-byte little-endian packed texel, component 0
+  in the low byte; imageLoad unpacks each byte (uint 0..255 or signed -128..127)
+  and imageStore saturates each component then packs the low 8 bits.
 * All supported formats accept only STORAGE/TRANSFER usage with STORAGE
-  required; image atomics are limited to unsigned R32_UINT.
+  required; image atomics are limited to scalar R32_UINT/R32_SINT.
 """
 
 from __future__ import annotations
@@ -31,15 +35,20 @@ SUPPORTED_FORMATS = frozenset({
     "R32_UINT", "R32_SINT", "RGBA16F", "RGBA16_UINT", "RGBA16_SINT",
 })
 ATOMIC_FORMATS = frozenset({"R32_UINT", "R32_SINT"})
-SUPPORTED_ATOMIC_OPS = frozenset({
-    "ADD", "SUB", "MIN", "MAX", "AND", "OR", "XOR", "EXCH", "CAS",
+UNSIGNED_ATOMIC_OPS = frozenset({
+    "ADD", "MIN", "MAX", "AND", "OR", "XOR", "EXCH", "CAS",
 })
+SIGNED_ATOMIC_OPS = frozenset({
+    "ADD", "SUB", "SMIN", "SMAX", "AND", "OR", "XOR", "EXCH", "CAS",
+})
+SUPPORTED_ATOMIC_OPS = UNSIGNED_ATOMIC_OPS | SIGNED_ATOMIC_OPS
 UNSUPPORTED_FORMATS = (
     "RGBA32F", "RGBA8_SNORM", "RGBA32UI", "R8_UINT",
     "R16G16B16A16_UNORM", "R32F64",
 )
 UNSUPPORTED_ATOMIC_OPS = (
-    "FADD", "EXCH64", "LOAD", "STORE", "MIN64",
+    "UMIN_ON_SIGNED", "SMAX_ON_UNSIGNED", "FADD", "EXCH64", "LOAD", "STORE",
+    "MIN64",
 )
 STORAGE_USAGE_ALLOWED = frozenset({
     "STORAGE", "TRANSFER_SRC", "TRANSFER_DST",
@@ -54,11 +63,17 @@ def validate_storage_format(fmt: str) -> None:
             "RGBA16F/UINT/SINT)")
 
 
-def validate_atomic_op(op: str) -> None:
-    if op not in SUPPORTED_ATOMIC_OPS:
+def validate_atomic_op(op: str, fmt: str = "R32_UINT",
+                       signed: bool | None = None) -> None:
+    if signed is None:
+        signed = fmt == "R32_SINT"
+    allowed = SIGNED_ATOMIC_OPS if signed else UNSIGNED_ATOMIC_OPS
+    if op not in allowed:
         raise ValueError(
-            f"storage image atomic {op} is not supported "
-            "(integer ADD/SUB/MIN/MAX/AND/OR/XOR/EXCH/CAS only)")
+            f"storage image atomic {op} is not supported for "
+            f"{'R32_SINT' if signed else 'R32_UINT'} "
+            "(signed: ADD/SUB/SMIN/SMAX/AND/OR/XOR/EXCH/CAS; "
+            "unsigned: ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS)")
 
 
 def validate_texel_pointer(fmt: str, sample: int = 0) -> None:
@@ -66,8 +81,8 @@ def validate_texel_pointer(fmt: str, sample: int = 0) -> None:
     if fmt not in ATOMIC_FORMATS:
         raise ValueError(
             "storage image atomics require R32_UINT or R32_SINT; "
-            "floating-point and packed RGBA8/RGBA16 image atomics "
-            "are not supported")
+            "floating-point RGBA8_UNORM/RGBA16F, packed RGBA8_UINT/"
+            "RGBA8_SINT and 64-bit image atomics are not supported")
     if sample != 0:
         raise ValueError(
             "OpImageTexelPointer sample must be constant 0 for "
@@ -188,7 +203,7 @@ class R32Image:
 
     def atomic(self, x: int, y: int, op: str, value: int,
                compare: int = 0) -> int:
-        validate_atomic_op(op)
+        validate_atomic_op(op, signed=self.signed)
         if not self.in_range(x, y):
             return 0
         value &= MASK32
@@ -199,13 +214,14 @@ class R32Image:
             new = (old + value) & MASK32
         elif op == "SUB":
             new = (old - value) & MASK32
-        elif op in ("MIN", "MAX"):
-            if self.signed:
-                a, b = signed32(old), signed32(value)
-            else:
-                a, b = old, value
-            chosen = min(a, b) if op == "MIN" else max(a, b)
-            new = chosen & MASK32
+        elif op == "MIN":
+            new = min(old, value)
+        elif op == "MAX":
+            new = max(old, value)
+        elif op == "SMIN":
+            new = (min(signed32(old), signed32(value)) & MASK32)
+        elif op == "SMAX":
+            new = (max(signed32(old), signed32(value)) & MASK32)
         elif op == "AND":
             new = old & value
         elif op == "OR":
@@ -276,6 +292,61 @@ class RGBA16FImage:
         return b"".join(h.to_bytes(2, "little") for h in self.halfs)
 
 
+class RGBA8IntImage:
+    """Independent RGBA8_UINT / RGBA8_SINT packed byte storage image model."""
+
+    def __init__(self, width: int, height: int, words=None,
+                 signed: bool = False):
+        if width <= 0 or height <= 0:
+            raise ValueError("image dimensions must be positive")
+        self.width = width
+        self.height = height
+        self.row_pitch = width * 4
+        self.signed = bool(signed)
+        if words is None:
+            self.words = [0] * (width * height)
+        else:
+            self.words = [int(w) & MASK32 for w in words]
+            if len(self.words) != width * height:
+                raise ValueError("initial word count mismatch")
+
+    def in_range(self, x: int, y: int) -> bool:
+        return 0 <= x < self.width and 0 <= y < self.height
+
+    @staticmethod
+    def _unpack_byte(byte: int, signed: bool) -> int:
+        byte &= 0xFF
+        if signed and byte & 0x80:
+            return byte - 256
+        return byte
+
+    @staticmethod
+    def _clamp_component(value: int, signed: bool) -> int:
+        value = int(value)
+        if signed:
+            return max(-128, min(127, value))
+        return max(0, min(255, value))
+
+    def load(self, x: int, y: int) -> tuple[int, int, int, int]:
+        raw = self.words[y * self.width + x] if self.in_range(x, y) else 0
+        return tuple(self._unpack_byte((raw >> (8 * c)) & 0xFF, self.signed)
+                     for c in range(4))
+
+    def store(self, x: int, y: int, texel) -> None:
+        if not isinstance(texel, (tuple, list)) or len(texel) != 4:
+            raise ValueError("RGBA8 integer store requires 4 components")
+        if not self.in_range(x, y):
+            return
+        word = 0
+        for c in range(4):
+            v = self._clamp_component(texel[c], self.signed) & 0xFF
+            word |= v << (8 * c)
+        self.words[y * self.width + x] = word
+
+    def bytes(self) -> bytes:
+        return b"".join(w.to_bytes(4, "little") for w in self.words)
+
+
 class TestR32StorageImageModel(unittest.TestCase):
     def test_layout_and_load_store_components(self) -> None:
         words = [0x10000000 + i * 0x01020304 for i in range(8 * 5)]
@@ -301,7 +372,7 @@ class TestR32StorageImageModel(unittest.TestCase):
         self.assertEqual(img.load(0, 3), (0, 0, 0, 1))
         img.store(100, 100, (0xFFFFFFFF, 1, 2, 3))
         self.assertEqual(img.words, before)
-        for op in sorted(SUPPORTED_ATOMIC_OPS):
+        for op in sorted(UNSIGNED_ATOMIC_OPS):
             self.assertEqual(img.atomic(100, 100, op, 7, 0), 0)
         self.assertEqual(img.words, before)
         # Null descriptor: width == 0 / height == 0 (no valid texels).
@@ -424,15 +495,34 @@ class TestR32SintStorageImageModel(unittest.TestCase):
         self.assertEqual(img.load(-1, 0), (0, 0, 0, 1))
         img.store(100, 100, (1, 2, 3, 4))
         self.assertEqual(img.words, before)
-        img.words[0] = 10
-        self.assertEqual(img.atomic(0, 0, "MIN", -5), 10)
-        self.assertEqual(img.words[0], -5 & MASK32)
-        self.assertEqual(img.atomic(0, 0, "MAX", 7), -5)
-        self.assertEqual(img.words[0], 7)
-        self.assertEqual(img.atomic(0, 0, "SUB", 10), 7)
-        self.assertEqual(img.words[0], -3 & MASK32)
-        self.assertEqual(img.atomic(100, 100, "ADD", 1), 0)
+        # S6.1 signed R32_SINT atomics: signed MIN/MAX, wrap ADD/SUB.
+        self.assertEqual(img.atomic(0, 0, "ADD", -1), -2147483648)
+        self.assertEqual(img.load(0, 0)[0], 2147483647)
+        self.assertEqual(img.atomic(0, 0, "SUB", -1), 2147483647)
+        self.assertEqual(img.load(0, 0)[0], -2147483648)
+        # Signed MIN/MAX differ from unsigned on 0x80000000.
+        self.assertEqual(img.atomic(1, 0, "SMIN", -1), -1)
+        self.assertEqual(img.load(1, 0)[0], -1)
+        self.assertEqual(img.atomic(1, 0, "SMAX", 7), -1)
+        self.assertEqual(img.load(1, 0)[0], 7)
+        self.assertEqual(img.atomic(1, 0, "AND", 0xFF), 7)
+        self.assertEqual(img.atomic(1, 0, "OR", 0x100), 7)
+        self.assertEqual(img.atomic(1, 0, "XOR", 3), 0x107)
+        self.assertEqual(img.atomic(1, 0, "EXCH", 0xCAFEBABE), 0x104)
+        self.assertEqual(img.load(1, 0)[0], signed32(0xCAFEBABE))
+        self.assertEqual(img.atomic(1, 0, "CAS", 0x1234, 0xCAFEBABE),
+                         signed32(0xCAFEBABE))
+        self.assertEqual(img.atomic(1, 0, "CAS", 0x1234, 0xCAFEBABE),
+                         0x1234)
+        self.assertEqual(img.atomic(100, 100, "SMIN", 1), 0)
+        with self.assertRaises(ValueError):
+            img.atomic(0, 0, "MIN", 1)  # unsigned selector on signed format
         validate_texel_pointer("R32_SINT", 0)
+        with self.assertRaises(ValueError):
+            validate_texel_pointer("R32_SINT", 1)
+        with self.assertRaises(ValueError):
+            img.atomic(0, 0, "UMIN", 1)
+
 
     def test_shader_sequence_reference(self) -> None:
         lanes = 32
@@ -470,6 +560,102 @@ class TestR32SintStorageImageModel(unittest.TestCase):
             self.assertEqual(out_words[256 + i * 2: 256 + i * 2 + 2],
                              [8, 4])
             self.assertEqual(dst.words[i], (src_words[i] + i) & MASK32)
+
+
+    def test_signed_atomic_shader_sequence_reference(self) -> None:
+        lanes = 32
+        width, height = 8, 4
+        atom_words = [(0x80000000 + i) & MASK32 for i in range(width * height)]
+        atom = R32Image(width, height, atom_words, signed=True)
+        old = [[0] * 9 for _ in range(lanes)]
+        final = [0] * lanes
+        for i in range(lanes):
+            x, y = i & 7, i >> 3
+            o = old[i]
+            o[0] = atom.atomic(x, y, "ADD", 0x01020304)
+            o[1] = atom.atomic(x, y, "SMIN", 0x7FFFFFF0)
+            o[2] = atom.atomic(x, y, "SMAX", -2147483648)
+            o[3] = atom.atomic(x, y, "AND", 0x70F0F0F0)
+            o[4] = atom.atomic(x, y, "OR", 0x0F0F0005)
+            o[5] = atom.atomic(x, y, "XOR", 0x05A5000F)
+            o[6] = atom.atomic(x, y, "EXCH", 0x5EADBEEF ^ i)
+            o[7] = atom.atomic(x, y, "CAS", 0x12345678 + i, 0x5EADBEEF ^ i)
+            o[8] = atom.atomic(x, y, "CAS", 0x7FFFFFFF, 0x5EADBEEF ^ i)
+            final[i] = atom.load(x, y)[0]
+        for i in range(lanes):
+            signed_min = min(signed32((0x80000000 + i + 0x01020304) & MASK32),
+                             0x7FFFFFF0)
+            self.assertEqual(old[i][1], signed_min)
+            self.assertEqual(old[i][2], signed_min)
+            self.assertEqual(final[i],
+                             signed32((0x12345678 + i) & MASK32))
+        self.assertEqual(atom.atomic(100, 100, "ADD", 1), 0)
+
+
+class TestRGBA8IntStorageImageModel(unittest.TestCase):
+    def test_unsigned_layout_load_store_and_oob(self) -> None:
+        img = RGBA8IntImage(2, 2, [0x04030201, 0xE1D2C3B4,
+                                   0x7F80FF00, 0x12345678])
+        self.assertEqual(img.row_pitch, 8)
+        self.assertEqual(img.load(0, 0), (1, 2, 3, 4))
+        self.assertEqual(img.load(1, 0), (0xB4, 0xC3, 0xD2, 0xE1))
+        self.assertEqual(img.load(100, 100), (0, 0, 0, 0))
+        img.store(0, 0, (300, 255, 256, -1))
+        self.assertEqual(img.load(0, 0), (255, 255, 255, 0))
+        self.assertEqual(img.words[0], (0 << 24) | (255 << 16) |
+                         (255 << 8) | 255)
+        before = list(img.words)
+        img.store(-1, 0, (1, 2, 3, 4))
+        self.assertEqual(img.words, before)
+        with self.assertRaises(ValueError):
+            validate_texel_pointer("RGBA8_UINT", 0)
+
+    def test_signed_layout_load_store_and_oob(self) -> None:
+        img = RGBA8IntImage(2, 1, [0x04030201, 0x81FF7F80], signed=True)
+        self.assertEqual(img.row_pitch, 8)
+        self.assertEqual(img.load(0, 0), (1, 2, 3, 4))
+        self.assertEqual(img.load(1, 0), (-128, 127, -1, -127))
+        self.assertEqual(img.load(2, 0), (0, 0, 0, 0))
+        # Signed saturation to [-128, 127].
+        img.store(0, 0, (300, -300, 127, -128))
+        self.assertEqual(img.load(0, 0), (127, -128, 127, -128))
+        self.assertEqual(img.words[0], 0x807F807F)
+        before = list(img.words)
+        img.store(100, 100, (1, 2, 3, 4))
+        self.assertEqual(img.words, before)
+        with self.assertRaises(ValueError):
+            validate_texel_pointer("RGBA8_SINT", 0)
+
+    def test_shader_sequence_reference(self) -> None:
+        width, height = 8, 4
+        src_words = [(0x10203040 + i * 0x01030507) & MASK32
+                     for i in range(width * height)]
+        src_u = RGBA8IntImage(width, height, src_words)
+        dst_u = RGBA8IntImage(width, height, [0xCCCCCCCC] * width * height)
+        src_s = RGBA8IntImage(width, height, src_words, signed=True)
+        dst_s = RGBA8IntImage(width, height, [0xCCCCCCCC] * width * height,
+                              signed=True)
+        for i in range(32):
+            x, y = i & 7, i >> 3
+            v = src_u.load(x, y)
+            dst_u.store(x, y, (v[0] + i, v[1] ^ 0xFF, 300 + i, 0xFFFFFFF0))
+            self.assertEqual(src_u.load(100, 100), (0, 0, 0, 0))
+            sv = src_s.load(x, y)
+            dst_s.store(x, y, (sv[0] - i, -sv[1], 300 - i, -300 - i))
+        dst_u.store(100, 100, (1, 2, 3, 4))
+        dst_s.store(100, 100, (1, 2, 3, 4))
+        for i in range(32):
+            x, y = i & 7, i >> 3
+            v = src_u.load(x, y)
+            self.assertEqual(dst_u.load(x, y),
+                             (min(255, v[0] + i), v[1] ^ 0xFF,
+                              min(255, 300 + i), 255))
+            sv = src_s.load(x, y)
+            self.assertEqual(dst_s.load(x, y),
+                             (max(-128, min(127, sv[0] - i)),
+                              max(-128, min(127, -sv[1])),
+                              max(-128, min(127, 300 - i)),
+                              max(-128, min(127, -300 - i))))
 
 
 class TestRGBA16FStorageImageModel(unittest.TestCase):
@@ -675,11 +861,11 @@ class R32SintFloatAtomicModelTest(unittest.TestCase):
             validate_storage_format("RGBA32F")
         with self.assertRaises(ValueError):
             validate_atomic_op("FADD")
-        # R32_SINT supports signed MIN/MAX and SUB; R32_UINT unsigned MIN/MAX.
+        # R32_SINT supports signed SMAX/SMIN/SUB; R32_UINT unsigned MIN/MAX.
         simg = R32Image(2, 1, [0x80000000, 0x7FFFFFFF], signed=True)
-        self.assertEqual(simg.atomic(0, 0, "MAX", 0), -2147483648)
+        self.assertEqual(simg.atomic(0, 0, "SMAX", 0), -2147483648)
         self.assertEqual(simg.words[0], 0)
-        self.assertEqual(simg.atomic(1, 0, "MIN", 0), 2147483647)
+        self.assertEqual(simg.atomic(1, 0, "SMIN", 0), 2147483647)
         self.assertEqual(simg.words[1], 0)
         uimg = R32Image(2, 1, [0x80000000, 0x7FFFFFFF])
         self.assertEqual(uimg.atomic(0, 0, "MAX", 0xFFFFFFFF), 0x80000000)
@@ -741,10 +927,16 @@ class TestStorageImagePolicy(unittest.TestCase):
                     validate_storage_format(fmt)
                 with self.assertRaises(ValueError):
                     validate_image_usage(fmt, {"STORAGE"})
-        for op in UNSUPPORTED_ATOMIC_OPS:
+        for op in ("FADD", "EXCH64", "LOAD", "STORE"):
             with self.subTest(op=op):
                 with self.assertRaises(ValueError):
-                    validate_atomic_op(op)
+                    validate_atomic_op(op, fmt="R32_UINT")
+        with self.assertRaises(ValueError):
+            validate_atomic_op("SMIN", fmt="R32_UINT")
+        with self.assertRaises(ValueError):
+            validate_atomic_op("UMIN", fmt="R32_SINT")
+        with self.assertRaises(ValueError):
+            validate_atomic_op("MIN", fmt="R32_SINT")
         with self.assertRaises(ValueError):
             validate_texel_pointer("R32_UINT", sample=1)
         for fmt in ("RGBA8_UNORM", "RGBA8_UINT", "RGBA8_SINT",
@@ -766,8 +958,10 @@ class TestStorageImagePolicy(unittest.TestCase):
                 with self.subTest(format=fmt, usage=bad_usage):
                     with self.assertRaises(ValueError):
                         validate_image_usage(fmt, bad_usage)
-        for op in SUPPORTED_ATOMIC_OPS:
-            validate_atomic_op(op)
+        for op in UNSIGNED_ATOMIC_OPS:
+            validate_atomic_op(op, fmt="R32_UINT")
+        for op in SIGNED_ATOMIC_OPS:
+            validate_atomic_op(op, fmt="R32_SINT")
 
 
 if __name__ == "__main__":

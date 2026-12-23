@@ -17,183 +17,204 @@ class LsuReqMeta(val slots: Int, val warps: Int, val lanes: Int) extends Bundle 
 }
 
 /** A 32-lane SIMT core: round-robin warp scheduling, in-order per-warp execution. */
-class SIMTCore(c: AuroraConfig) extends Module {
-  val io = IO(new Bundle {
-    val launch = Flipped(Decoupled(new KernelLaunch(c)))
-    /** A2f checkpoint spill/restore memory stream (64-byte lines). */
-    val spill = new AuroraMemPort(c)
-    /** A2f mid-workgroup checkpoint request and configuration. */
-    val ckptReq = Input(Bool())
-    val ckptSpillBase = Input(UInt(c.addrBits.W))
-    val ckptSpillSize = Input(UInt(32.W))
-    val ckptCtx = Input(UInt(4.W))
-    val ckptBusy = Output(Bool())
-    val ckptDone = Output(Bool())
-    val ckptAccept = Output(Bool())
-    val ckptFaultCode = Output(UInt(8.W))
-    val ckptMetaWg = Output(UInt(32.W))
-    val ckptMetaPc = Output(UInt(32.W))
-    val ckptMetaActive = Output(UInt(32.W))
-    val ckptMetaWarps = Output(UInt(4.W))
-    val ckptMetaStateWords = Output(UInt(32.W))
-    val ckptMetaSmemWords = Output(UInt(32.W))
-    val ckptMetaBytes = Output(UInt(32.W))
-    val ckptMetaCycles = Output(UInt(32.W))
-    val ckptRestoreDone = Output(Bool())
-    val ckptRestoreFault = Output(Bool())
-    val ckptRestoreFaultCode = Output(UInt(8.W))
-    val ckptRestoreBytes = Output(UInt(32.W))
-    val ckptRestoreWg = Output(UInt(32.W))
-    val ckptRestorePc = Output(UInt(32.W))
-    val done = Output(Bool())
-    val fault = Output(Bool())
-    val faultCode = Output(UInt(8.W))
-    // G7.6b precise first-fault record (sticky until the next launch).
-    val faultPc = Output(UInt(32.W))
-    val faultLane = Output(UInt(6.W))
-    val faultWarp = Output(UInt(4.W))
-    val faultAddr = Output(UInt(64.W))
-    val faultAccess = Output(UInt(2.W))
-    /** A3.2 opt-in scalar/uniform datapath and export-bus evidence/ports. */
-    val scalarPerf = if (c.scalarExport) Some(Output(new ScalarCuCounters))
-      else None
-    val scalarExportReq =
-      if (c.scalarExport) Some(Decoupled(new ScalarExportReq)) else None
-    val scalarExportEnable =
-      if (c.scalarExport) Some(Input(Bool())) else None
-    val scalarClear = if (c.scalarExport) Some(Input(Bool())) else None
-    /** A3.4a opt-in multi-scheduler shell per-scheduler counters. */
-    val schedShellPerf =
-      if (c.schedulers > 1) Some(Output(new SchedShellCuStats)) else None
-    /** A3.4b opt-in extended 64-GPR/wave64 RF evidence (only when
-      * `c.rfExtended`; default CU ABI unchanged). */
-    val rfWavePerf =
-      if (c.rfExtended) Some(Output(new RfWaveCuCounters)) else None
+class SimtCoreIO(c: AuroraConfig,
+                 uniformPorts: Boolean = false,
+                 externalBarrier: Boolean = false) extends Bundle {
+  val launch = Flipped(Decoupled(new KernelLaunch(c)))
+  /** A2f checkpoint spill/restore memory stream (64-byte lines). */
+  val spill = new AuroraMemPort(c)
+  /** A2f mid-workgroup checkpoint request and configuration. */
+  val ckptReq = Input(Bool())
+  val ckptSpillBase = Input(UInt(c.addrBits.W))
+  val ckptSpillSize = Input(UInt(32.W))
+  val ckptCtx = Input(UInt(4.W))
+  val ckptBusy = Output(Bool())
+  val ckptDone = Output(Bool())
+  val ckptAccept = Output(Bool())
+  val ckptFaultCode = Output(UInt(8.W))
+  val ckptMetaWg = Output(UInt(32.W))
+  val ckptMetaPc = Output(UInt(32.W))
+  val ckptMetaActive = Output(UInt(32.W))
+  val ckptMetaWarps = Output(UInt(4.W))
+  val ckptMetaStateWords = Output(UInt(32.W))
+  val ckptMetaSmemWords = Output(UInt(32.W))
+  val ckptMetaBytes = Output(UInt(32.W))
+  val ckptMetaCycles = Output(UInt(32.W))
+  val ckptRestoreDone = Output(Bool())
+  val ckptRestoreFault = Output(Bool())
+  val ckptRestoreFaultCode = Output(UInt(8.W))
+  val ckptRestoreBytes = Output(UInt(32.W))
+  val ckptRestoreWg = Output(UInt(32.W))
+  val ckptRestorePc = Output(UInt(32.W))
+  val done = Output(Bool())
+  val fault = Output(Bool())
+  val faultCode = Output(UInt(8.W))
+  // G7.6b precise first-fault record (sticky until the next launch).
+  val faultPc = Output(UInt(32.W))
+  val faultLane = Output(UInt(6.W))
+  val faultWarp = Output(UInt(4.W))
+  val faultAddr = Output(UInt(64.W))
+  val faultAccess = Output(UInt(2.W))
+  /** A3.2 opt-in scalar/uniform datapath and export-bus evidence/ports. */
+  val scalarPerf = if (c.scalarOn) Some(Output(new ScalarCuCounters))
+    else None
+  val scalarExportReq =
+    if (c.scalarOn) Some(Decoupled(new ScalarExportReq)) else None
+  val scalarExportEnable =
+    if (c.scalarOn) Some(Input(Bool())) else None
+  val scalarClear = if (c.scalarOn) Some(Input(Bool())) else None
+  /** A3.4a opt-in multi-scheduler shell per-scheduler counters. */
+  val schedShellPerf =
+    if (c.schedulers > 1) Some(Output(new SchedShellCuStats)) else None
+  /** A3.4b opt-in extended 64-GPR/wave64 RF evidence (only when
+    * `c.rfExtended`; default CU ABI unchanged). */
+  val rfWavePerf =
+    if (c.rfExtended) Some(Output(new RfWaveCuCounters)) else None
 
-    val ireq = Decoupled(new ICacheReq(c))
-    val iresp = Flipped(Decoupled(new ICacheResp))
-    val dreq = Decoupled(new L1Req(c))
-    val dresp = Flipped(Decoupled(new L1Resp(c)))
-    /** Texture-unit request/response (one warp instruction in flight). */
-    val treq = Decoupled(new TexReq(c))
-    val tresp = Flipped(Decoupled(new TexResp(c)))
-    /** G6.6s opt-in multi-slice texture request/response ports (only with
-      * `c.tmuSlices > 1`); the legacy single ports above are tied off then. */
-    val tmuReqVec =
-      if (c.tmuSlices > 1) Some(Vec(c.tmuSlices, Decoupled(new TexReq(c))))
-      else None
-    val tmuRespVec =
-      if (c.tmuSlices > 1) Some(Vec(c.tmuSlices, Flipped(Decoupled(new TexResp(c)))))
-      else None
-    val sreq = Decoupled(new SmemReq(c))
-    val sresp = Flipped(Decoupled(new SmemResp))
+  val ireq = Decoupled(new ICacheReq(c))
+  val iresp = Flipped(Decoupled(new ICacheResp))
+  val dreq = Decoupled(new L1Req(c))
+  val dresp = Flipped(Decoupled(new L1Resp(c)))
+  /** Texture-unit request/response (one warp instruction in flight). */
+  val treq = Decoupled(new TexReq(c))
+  val tresp = Flipped(Decoupled(new TexResp(c)))
+  /** G6.6s opt-in multi-slice texture request/response ports (only with
+    * `c.tmuSlices > 1`); the legacy single ports above are tied off then. */
+  val tmuReqVec =
+    if (c.tmuSlices > 1) Some(Vec(c.tmuSlices, Decoupled(new TexReq(c))))
+    else None
+  val tmuRespVec =
+    if (c.tmuSlices > 1) Some(Vec(c.tmuSlices, Flipped(Decoupled(new TexResp(c)))))
+    else None
+  val sreq = Decoupled(new SmemReq(c))
+  val sresp = Flipped(Decoupled(new SmemResp))
 
-    // MMU request/response (present only with `c.useMmu`). The LSU issues one
-    // translation per global lane access after the virtual address is formed
-    // and before the L1D request. Shared and constant accesses stay untranslated.
-    val mmuReq = if (c.useMmu) Some(Decoupled(new MmuReq)) else None
-    val mmuResp = if (c.useMmu) Some(Flipped(Decoupled(new MmuResp))) else None
-    /** Instruction-fetch translation channel (shares the MMU with the LSU
-      * through [[MmuPortArbiter]]). */
-    val ifMmuReq = if (c.useMmu) Some(Decoupled(new MmuReq)) else None
-    val ifMmuResp = if (c.useMmu) Some(Flipped(Decoupled(new MmuResp))) else None
-    /** MMU_ENABLE broadcast: when low, fetch bypasses translation and keeps
-      * the original identity/physical path. */
-    val mmuEnable = if (c.useMmu) Some(Input(Bool())) else None
-    val mmuFlush = if (c.useMmu) Some(Input(Bool())) else None
-    /** Requester privilege for the translation: 1 = U-mode, 0 = S-mode. */
-    val mmuUser = if (c.useMmu) Some(Input(Bool())) else None
-    val mmuFault = if (c.useMmu) Some(Output(new MmuFault)) else None
+  // MMU request/response (present only with `c.useMmu`). The LSU issues one
+  // translation per global lane access after the virtual address is formed
+  // and before the L1D request. Shared and constant accesses stay untranslated.
+  val mmuReq = if (c.useMmu) Some(Decoupled(new MmuReq)) else None
+  val mmuResp = if (c.useMmu) Some(Flipped(Decoupled(new MmuResp))) else None
+  /** Instruction-fetch translation channel (shares the MMU with the LSU
+    * through [[MmuPortArbiter]]). */
+  val ifMmuReq = if (c.useMmu) Some(Decoupled(new MmuReq)) else None
+  val ifMmuResp = if (c.useMmu) Some(Flipped(Decoupled(new MmuResp))) else None
+  /** MMU_ENABLE broadcast: when low, fetch bypasses translation and keeps
+    * the original identity/physical path. */
+  val mmuEnable = if (c.useMmu) Some(Input(Bool())) else None
+  val mmuFlush = if (c.useMmu) Some(Input(Bool())) else None
+  /** Requester privilege for the translation: 1 = U-mode, 0 = S-mode. */
+  val mmuUser = if (c.useMmu) Some(Input(Bool())) else None
+  val mmuFault = if (c.useMmu) Some(Output(new MmuFault)) else None
 
-    // G4.3 GPU-scope fence handshake. The core asserts `gpuFenceReq` after its
-    // own prior memory ops have drained; the top drains/writes back the L2,
-    // invalidates the non-coherent L1Ds and pulses `gpuFenceAck`.
-    val gpuFenceReq = Output(Bool())
-    val gpuFenceAck = Input(Bool())
-    /** G5.xd opt-in weak-memory slice: one-cycle local L1D visibility
-      * invalidate for acquire operations and CTA-scope fences. Not a CU block
-      * port (CU consumes it internally on the L1D flush input). */
-    val weakLocalFlush = Output(Bool())
+  // G4.3 GPU-scope fence handshake. The core asserts `gpuFenceReq` after its
+  // own prior memory ops have drained; the top drains/writes back the L2,
+  // invalidates the non-coherent L1Ds and pulses `gpuFenceAck`.
+  val gpuFenceReq = Output(Bool())
+  val gpuFenceAck = Input(Bool())
+  /** G5.xd opt-in weak-memory slice: one-cycle local L1D visibility
+    * invalidate for acquire operations and CTA-scope fences. Not a CU block
+    * port (CU consumes it internally on the L1D flush input). */
+  val weakLocalFlush = Output(Bool())
 
-    val clockCount = Input(UInt(64.W))
-    /** Runtime enable for the lane coalescer (host CSR `COALESCE_CTL`). Only
-      * consulted when `c.coalesce` is true. */
-    val coalesceEn = Input(Bool())
-    /** G3.2/G3.1b opt-in banked RF/operand collector runtime enable and
-      * evidence-clear pulse (host `RF_CTL`). Ignored by the default build. */
-    val rfCollectorEn = Input(Bool())
-    val rfClear = Input(Bool())
-    /** Re-usable cycle-accurate performance counters (docs/perf.md). `perfClear`
-      * is a one-cycle pulse from the host `PERF_CTL` register; the counters are
-      * free-running between clears so a whole script (several kernels) can be
-      * sampled once, exactly like a PMU snapshot. */
-    val perfClear = Input(Bool())
-    val perfPcIndex = Input(UInt(6.W))
-    val perf = Output(new Bundle {
-      val cyclesActive = UInt(32.W)
-      val warpsActiveCycles = UInt(32.W)
-      val issued = UInt(32.W)
-      val issueSlots = UInt(32.W)
-      val schedBubble = UInt(32.W)
-      val memStall = UInt(32.W)
-      val barStall = UInt(32.W)
-      val fetchStall = UInt(32.W)
-      val execCycles = UInt(32.W)
-      val aluInsts = UInt(32.W)
-      val fpInsts = UInt(32.W)
-      val memInsts = UInt(32.W)
-      val ctrlInsts = UInt(32.W)
-      val miscInsts = UInt(32.W)
-      val mmaInsts = UInt(32.W)
-      val texInsts = UInt(32.W)
-      val sysInsts = UInt(32.W)
-      // G3.1 scoreboard/scheduler and G3.6 shared-memory bank counters.
-      val sbDispatches = UInt(32.W)
-      val sbCompletes = UInt(32.W)
-      val sbPendingCycles = UInt(32.W)
-      val sbMaxPending = UInt(8.W)
-      val schedEligible = UInt(32.W)
-      val schedGrants = UInt(32.W)
-      val smemBankConflicts = UInt(32.W)
-      val smemBankAccesses = UInt(32.W)
-      val smemBankCycles = UInt(32.W)
-      val smemWarpAccesses = UInt(32.W)
-      // G3.2/G3.1b opt-in RF banking / operand-collector evidence.
-      val rfReads = UInt(32.W)
-      val rfUniformReads = UInt(32.W)
-      val rfBankConflicts = UInt(32.W)
-      val rfConflictCycles = UInt(32.W)
-      val rfCollectCycles = UInt(32.W)
-      val rfCollectorEntered = UInt(32.W)
-      val rfCollectorIssued = UInt(32.W)
-      val rfCollectorBypass = UInt(32.W)
-      val rfCollectorStalls = UInt(32.W)
-      val rfCollectorDiscards = UInt(32.W)
-      val rfBankedWrites = UInt(32.W)
-      val rfLastInfo = UInt(32.W)
-      val warpIssued = Vec(c.warpsPerCU, UInt(32.W))
-      val pcTag = UInt(32.W)
-      val pcCount = UInt(32.W)
-      val pcEntries = UInt(8.W)
-    })
-    val dbg = Output(new Bundle {
-      val pc = UInt(32.W)
-      val state = UInt(3.W)
-      val inst = UInt(64.W)
-      val active = UInt(32.W)
-      val flags = UInt(8.W)
-      val gpr1 = UInt(32.W)
-      val gpr2 = UInt(32.W)
-      val gpr8 = UInt(32.W)
-      val gpr10 = UInt(32.W)
-      val retired = UInt(32.W)
-      val storeAddr = UInt(40.W)
-      val storeData = UInt(32.W)
-      val storeInst = UInt(64.W)
-      val pcHist = Vec(8, UInt(32.W))
-      val instHist = Vec(8, UInt(64.W))
-    })
+  val clockCount = Input(UInt(64.W))
+  /** Runtime enable for the lane coalescer (host CSR `COALESCE_CTL`). Only
+    * consulted when `c.coalesce` is true. */
+  val coalesceEn = Input(Bool())
+  /** G3.2/G3.1b opt-in banked RF/operand collector runtime enable and
+    * evidence-clear pulse (host `RF_CTL`). Ignored by the default build. */
+  val rfCollectorEn = Input(Bool())
+  val rfClear = Input(Bool())
+  /** Re-usable cycle-accurate performance counters (docs/perf.md). `perfClear`
+    * is a one-cycle pulse from the host `PERF_CTL` register; the counters are
+    * free-running between clears so a whole script (several kernels) can be
+    * sampled once, exactly like a PMU snapshot. */
+  val perfClear = Input(Bool())
+  val perfPcIndex = Input(UInt(6.W))
+  val perf = Output(new Bundle {
+    val cyclesActive = UInt(32.W)
+    val warpsActiveCycles = UInt(32.W)
+    val issued = UInt(32.W)
+    val issueSlots = UInt(32.W)
+    val schedBubble = UInt(32.W)
+    val memStall = UInt(32.W)
+    val barStall = UInt(32.W)
+    val fetchStall = UInt(32.W)
+    val execCycles = UInt(32.W)
+    val aluInsts = UInt(32.W)
+    val fpInsts = UInt(32.W)
+    val memInsts = UInt(32.W)
+    val ctrlInsts = UInt(32.W)
+    val miscInsts = UInt(32.W)
+    val mmaInsts = UInt(32.W)
+    val texInsts = UInt(32.W)
+    val sysInsts = UInt(32.W)
+    // G3.1 scoreboard/scheduler and G3.6 shared-memory bank counters.
+    val sbDispatches = UInt(32.W)
+    val sbCompletes = UInt(32.W)
+    val sbPendingCycles = UInt(32.W)
+    val sbMaxPending = UInt(8.W)
+    val schedEligible = UInt(32.W)
+    val schedGrants = UInt(32.W)
+    val smemBankConflicts = UInt(32.W)
+    val smemBankAccesses = UInt(32.W)
+    val smemBankCycles = UInt(32.W)
+    val smemWarpAccesses = UInt(32.W)
+    // G3.2/G3.1b opt-in RF banking / operand-collector evidence.
+    val rfReads = UInt(32.W)
+    val rfUniformReads = UInt(32.W)
+    val rfBankConflicts = UInt(32.W)
+    val rfConflictCycles = UInt(32.W)
+    val rfCollectCycles = UInt(32.W)
+    val rfCollectorEntered = UInt(32.W)
+    val rfCollectorIssued = UInt(32.W)
+    val rfCollectorBypass = UInt(32.W)
+    val rfCollectorStalls = UInt(32.W)
+    val rfCollectorDiscards = UInt(32.W)
+    val rfBankedWrites = UInt(32.W)
+    val rfLastInfo = UInt(32.W)
+    val warpIssued = Vec(c.warpsPerCU, UInt(32.W))
+    val pcTag = UInt(32.W)
+    val pcCount = UInt(32.W)
+    val pcEntries = UInt(8.W)
   })
+  val dbg = Output(new Bundle {
+    val pc = UInt(32.W)
+    val state = UInt(3.W)
+    val inst = UInt(64.W)
+    val active = UInt(32.W)
+    val flags = UInt(8.W)
+    val gpr1 = UInt(32.W)
+    val gpr2 = UInt(32.W)
+    val gpr8 = UInt(32.W)
+    val gpr10 = UInt(32.W)
+    val retired = UInt(32.W)
+    val storeAddr = UInt(40.W)
+    val storeData = UInt(32.W)
+    val storeInst = UInt(64.W)
+    val pcHist = Vec(8, UInt(32.W))
+    val instHist = Vec(8, UInt(64.W))
+  })
+
+  // A3.4c dedicated scalar/uniform scheduler request/response (only when
+  // `uniformScheduler`; outer wrapper omits these ports).
+  val uniformReq =
+    if (uniformPorts) Some(Decoupled(new UniformOpReq)) else None
+  val uniformResp =
+    if (uniformPorts) Some(Flipped(Decoupled(new UniformOpResp))) else None
+  // A3.4c cross-slice barrier and fault abort (only for inner physical
+  // scheduler slices).
+  val extBarWait = if (externalBarrier) Some(Output(Bool())) else None
+  val extBarAck = if (externalBarrier) Some(Input(Bool())) else None
+  val extAbort = if (externalBarrier) Some(Input(Bool())) else None
+}
+
+trait HasSimtCoreIO { def io: SimtCoreIO }
+
+class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
+               val externalBarrier: Boolean = false) extends Module
+    with HasSimtCoreIO {
+  val io = IO(new SimtCoreIO(c, c.uniformScheduler, externalBarrier))
+
 
   val W = c.warpsPerCU
   val L = c.lanes
@@ -203,14 +224,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val LaneCountBits = math.max(1, log2Ceil(L + 1))
   val RfExtended = c.rfExtended
   val Wave64On = c.rfWave64
-  val LongOn = c.gprs > 32
+  val LongOn = c.gprs > 32 || c.uniformScheduler
   val allOnes = ((BigInt(1) << L) - 1).U(L.W)
 
   // Architectural state ------------------------------------------------------
   val regs = RegInit(VecInit(Seq.fill(W)(
     VecInit(Seq.fill(L)(VecInit(Seq.fill(GPR)(0.U(32.W)))))
   )))
-  val uregs = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(16)(0.U(32.W))))))
+  val uregs = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(c.uregs)(0.U(32.W))))))
   val preds = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(8)(allOnes)))))
   val pc = RegInit(VecInit(Seq.fill(W)(0.U(32.W))))
   val active = RegInit(VecInit(Seq.fill(W)(0.U(L.W))))
@@ -266,7 +287,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     * (always zero/false for default 64-bit instructions and profiles). */
   val instHiReg = RegInit(0.U(64.W))
   val instIsLong = RegInit(false.B)
-  val curWarp = Reg(UInt(log2Ceil(W).W))
+  val curWarp = Reg(UInt(math.max(1, log2Ceil(W)).W))
 
   // G3.2/G3.1b opt-in banked register file / operand collector. `ColOn` is a
   // compile-time switch: with the default `operandCollectorEntries=0` none of
@@ -328,7 +349,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
   // A3.2 opt-in scalar/uniform datapath and export bus. None of these state
   // or control wires are elaborated in the default profile.
-  val scalarOn = c.scalarExport
+  val scalarOn = c.scalarExport || c.uniformScheduler
+  val uniformDed = c.uniformScheduler
   val scalarInstsCnt = if (scalarOn) Some(RegInit(0.U(32.W))) else None
   val scalarReadsCnt = if (scalarOn) Some(RegInit(0.U(32.W))) else None
   val scalarExportsCnt = if (scalarOn) Some(RegInit(0.U(32.W))) else None
@@ -340,15 +362,28 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val scalarReqTag = WireDefault(0.U(16.W))
   val scalarReqWarp = WireDefault(0.U(4.W))
   val scalarReqReady =
-    if (scalarOn) io.scalarExportReq.get.ready else false.B
+    if (scalarOn && !uniformDed) io.scalarExportReq.get.ready else false.B
   val scalarExportEnable =
     if (scalarOn) io.scalarExportEnable.get else false.B
-  if (scalarOn) {
+  if (scalarOn && !uniformDed) {
     val req = io.scalarExportReq.get
     req.valid := scalarReqValid
     req.bits.value := scalarReqValue
     req.bits.tag := scalarReqTag
     req.bits.warp := scalarReqWarp
+  } else if (scalarOn) {
+    val req = io.scalarExportReq.get
+    req.valid := false.B
+    req.bits := 0.U.asTypeOf(req.bits)
+  }
+  val UniformBits = math.max(1, log2Ceil(c.uregs))
+  val uniformReqValid = if (uniformDed) Some(WireDefault(false.B)) else None
+  val uniformReqBits =
+    if (uniformDed) Some(WireDefault(0.U.asTypeOf(new UniformOpReq))) else None
+  if (uniformDed) {
+    val ur = io.uniformReq.get
+    ur.valid := uniformReqValid.get
+    ur.bits := uniformReqBits.get
   }
   val scalarAluExec = WireDefault(false.B)
   val scalarAluReads = WireDefault(0.U(3.W))
@@ -360,6 +395,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val scalarLastOp = WireDefault(0.U(5.W))
   val scalarLastAux = WireDefault(0.U(4.W))
   val scalarLastData = WireDefault(0.U(16.W))
+  val uniformWarp = if (uniformDed) Some(RegInit(0.U(math.max(1, log2Ceil(W)).W))) else None
+  val uniformRd = if (uniformDed) Some(RegInit(0.U(7.W))) else None
+  val uniformNextPc = if (uniformDed) Some(RegInit(0.U(32.W))) else None
+  val uniformIsExport = if (uniformDed) Some(RegInit(false.B)) else None
 
   // G3.1: per-warp scoreboard and ready-mask scheduler. The scoreboard is the
   // single source of truth for "this warp has an outstanding memory access";
@@ -403,9 +442,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val reqQDepth = math.max(2, NS)
 
   val mValid = RegInit(VecInit(Seq.fill(NS)(false.B)))
-  val mWarp = RegInit(VecInit(Seq.fill(NS)(0.U(log2Ceil(W).W))))
+  val mWarp = RegInit(VecInit(Seq.fill(NS)(0.U(math.max(1, log2Ceil(W)).W))))
   val mOp = RegInit(VecInit(Seq.fill(NS)(ISA.Mem.LDG.U(5.W))))
-  val mRd = RegInit(VecInit(Seq.fill(NS)(0.U(5.W))))
+  val mRd = RegInit(VecInit(Seq.fill(NS)(0.U(GprBits.W))))
   val mRdUni = RegInit(VecInit(Seq.fill(NS)(false.B)))
   val mTyp = RegInit(VecInit(Seq.fill(NS)(0.U(3.W))))
   val mAddr = RegInit(VecInit(Seq.fill(NS)(
@@ -427,6 +466,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val mAtomic = RegInit(VecInit(Seq.fill(NS)(false.B)))
   val mAtomicOp = RegInit(VecInit(Seq.fill(NS)(0.U(3.W))))
   val mAtomicSigned = RegInit(VecInit(Seq.fill(NS)(false.B)))
+  val mCachePolicy = RegInit(VecInit(Seq.fill(NS)(0.U(3.W))))
   val mWord = RegInit(VecInit(Seq.fill(NS)(0.U(2.W))))
   val mStoreW = RegInit(VecInit(Seq.fill(NS)(
     VecInit(Seq.fill(L)(VecInit(Seq.fill(4)(0.U(32.W))))))))
@@ -457,12 +497,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
     else None
   val weakDrainReq = if (weakOn) Some(RegInit(VecInit(Seq.fill(W)(false.B)))) else None
   val weakDrainActive = if (weakOn) Some(RegInit(false.B)) else None
-  val weakDrainWarp = if (weakOn) Some(RegInit(0.U(log2Ceil(W).W))) else None
+  val weakDrainWarp = if (weakOn) Some(RegInit(0.U(math.max(1, log2Ceil(W)).W))) else None
   val weakDrainSlot = if (weakOn) Some(RegInit(0.U(SlotIdxW.W))) else None
   val weakSyncPending = if (weakOn) Some(RegInit(VecInit(Seq.fill(W)(false.B)))) else None
   val weakSyncReady = if (weakOn) Some(RegInit(VecInit(Seq.fill(W)(false.B)))) else None
   val weakSyncActive = if (weakOn) Some(RegInit(false.B)) else None
-  val weakSyncWarp = if (weakOn) Some(RegInit(0.U(log2Ceil(W).W))) else None
+  val weakSyncWarp = if (weakOn) Some(RegInit(0.U(math.max(1, log2Ceil(W)).W))) else None
   val weakSyncHold = if (weakOn) Some(RegInit(0.U(3.W))) else None
   val weakFenceScope = if (weakOn) Some(RegInit(0.U(2.W))) else None
   val weakFenceOrder = if (weakOn) Some(RegInit(0.U(2.W))) else None
@@ -489,7 +529,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // G6.6b: the texture unit is a second single-outstanding unit. A warp that
   // decodes TEX/TLD while it is busy is parked and re-fetched on completion.
   val texActive = RegInit(false.B)
-  val texWarp = Reg(UInt(log2Ceil(W).W))
+  val texWarp = Reg(UInt(math.max(1, log2Ceil(W)).W))
   val texIssued = RegInit(false.B)
   val texBlocked = RegInit(VecInit(Seq.fill(W)(false.B)))
   // Descriptor-bank address captured from the uniform descriptor operand of
@@ -513,7 +553,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     if (c.tmuSlices > 1) Some(RegInit(0.U(tmuSliceBits.W))) else None
   val tmuWarpOpt =
     if (c.tmuSlices > 1)
-      Some(RegInit(VecInit(Seq.fill(c.tmuSlices)(0.U(log2Ceil(W).W)))))
+      Some(RegInit(VecInit(Seq.fill(c.tmuSlices)(0.U(math.max(1, log2Ceil(W)).W)))))
     else None
   val tmuRdOpt =
     if (c.tmuSlices > 1)
@@ -554,7 +594,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // retire releases the following instruction at the correct address without a
   // re-fetch race.
   val fenceActive = RegInit(false.B)
-  val fenceWarp = Reg(UInt(log2Ceil(W).W))
+  val fenceWarp = Reg(UInt(math.max(1, log2Ceil(W)).W))
   val fenceReq = RegInit(VecInit(Seq.fill(W)(false.B)))
   val fenceHold = RegInit(VecInit(Seq.fill(W)(0.U(16.W))))
   // G4.3 post-mortem evidence, visible in `DBG_FLAGS[7:5]`: bit5 = a GPU/SYS
@@ -562,7 +602,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // bit7 = an ack was observed. Sticky until the next launch.
   val fenceDbgSeen = RegInit(0.U(3.W))
 
-  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: sPath :: sIFXlate :: sTex :: sFence :: sAluHi :: sAluIter :: sFetchHi :: sLongVecWb :: Nil = Enum(14)
+  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: sPath :: sIFXlate :: sTex :: sFence :: sAluHi :: sAluIter :: sFetchHi :: sLongVecWb :: sUniformWait :: Nil = Enum(15)
   // NOTE: `sXlate`, `sIFXlate`, `sTex` and now `sFence` are appended so the
   // encoding of the original states is unchanged. `sFence` waits for the
   // single-outstanding LSU/TEX units (CTA scope) and, for GPU/SYS scope, for
@@ -829,14 +869,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
           msPendPc(w)(e)(p) := 0.U
         }
       }
-      val base = w * L
+      val base = (warpBase + w) * L
       val mask = VecInit((0 until L).map(l => (base + l).U < io.launch.bits.blockDim)).asUInt
       active(w) := mask
       for (p <- 0 until 8) { preds(w)(p) := allOnes }
       for (l <- 0 until L) {
         for (r <- 0 until GPR) { regs(w)(l)(r) := 0.U }
       }
-      for (u <- 0 until 16) { uregs(w)(u) := 0.U }
+      for (u <- 0 until c.uregs) { uregs(w)(u) := 0.U }
     }
   }
 
@@ -965,6 +1005,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val lfdAlu = pfLong && lfd.cls === RfLongInst.CLS_ALU.U
     val lfdVec = pfLong && lfd.cls === RfLongInst.CLS_VECTOR.U
     val lfdVecB = lfdVec && lfd.op =/= RfLongInst.VEC_MOV.U
+    val lfdMem = pfLong && lfd.cls === RfLongInst.CLS_MEM.U
+    val lfdMemStore = lfdMem && lfd.op === RfLongInst.MEM_VST.U
     pfd.decode(pfLoRaw)
     val pfdMemOp = !pfLong && pfd.cls === ISA.CLS_MEM.U && colIsMem(pfd.opBase)
     val pfdWide128 = !pfLong && pfd.typ === ISA.TYP_128.U
@@ -1031,6 +1073,24 @@ class SIMTCore(c: AuroraConfig) extends Module {
           roleAddr(4 + k) := (lfd.rb(GprBits - 1, 0) + k.U)(GprBits - 1, 0)
           roleNeeded(4 + k) := lfdVecB
         }
+      }.elsewhen(lfdMem) {
+        // v2-L VLD/VST.128: roles 0/1 capture the 64-bit base pair; roles
+        // 2/3/6/7 capture the four source-vector words for a store (the same
+        // role slots the shared LSU path consumes when colExecActive).
+        val memRaLong = lfd.ra(GprBits - 1, 0)
+        val memRbLong = lfd.rb(GprBits - 1, 0)
+        roleAddr(0) := memRaLong
+        roleNeeded(0) := true.B
+        roleAddr(1) := (memRaLong + 1.U)(GprBits - 1, 0)
+        roleNeeded(1) := true.B
+        roleAddr(2) := memRbLong
+        roleNeeded(2) := lfdMemStore
+        roleAddr(3) := (memRbLong + 1.U)(GprBits - 1, 0)
+        roleNeeded(3) := lfdMemStore
+        roleAddr(6) := (memRbLong + 2.U)(GprBits - 1, 0)
+        roleNeeded(6) := lfdMemStore
+        roleAddr(7) := (memRbLong + 3.U)(GprBits - 1, 0)
+        roleNeeded(7) := lfdMemStore
       }
     }.otherwise {
       roleAddr(0) := pfd.ra.pad(GprBits)
@@ -1140,10 +1200,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
               es(ei).cap(r)(l) := Mux(
                 roleNeeded(r) && respSched.io.grant(r), value, 0.U(32.W))
             }
-            when(RfExtended.B && roleNeeded(r) &&
-                 respSched.io.grant(r) && !roleUni(r) &&
-                 roleAddr(r) >= 32.U) {
-              rfHighReadCnt.get := rfHighReadCnt.get + L.U
+            if (RfExtended) {
+              when(roleNeeded(r) && respSched.io.grant(r) && !roleUni(r) &&
+                   roleAddr(r) >= 32.U) {
+                rfHighReadCnt.get := rfHighReadCnt.get + L.U
+              }
             }
           }
           when(respSched.io.done) {
@@ -1212,9 +1273,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 es(e).cap(r)(l) := value
               }
             }
-            when(RfExtended.B && colSched.io.grant(r) &&
-                 !svcUni(r) && svcAddr(r) >= 32.U) {
-              rfHighReadCnt.get := rfHighReadCnt.get + L.U
+            if (RfExtended) {
+              when(colSched.io.grant(r) && !svcUni(r) &&
+                   svcAddr(r) >= 32.U) {
+                rfHighReadCnt.get := rfHighReadCnt.get + L.U
+              }
             }
           }
           val np = Wire(Vec(ColRoles, Bool()))
@@ -1272,7 +1335,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
           es(e).pending := 0.U
         }
       }
-      rfDiscardCnt := rfDiscardCnt + PopCount(staleVec).pad(32)
+      val staleCount = if (ColEntries == 1) staleVec(0).asUInt
+        else PopCount(staleVec)
+      rfDiscardCnt := rfDiscardCnt + staleCount.pad(32)
     }
 
     // ---------- prefetch candidate and issue ----------
@@ -1640,8 +1705,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
     ISA.Sys.SCOPED_ATOM.U -> ISA.Mem.ATOM.U(5.W),
     ISA.Sys.SCOPED_RED.U -> ISA.Mem.RED.U(5.W),
     ISA.Sys.SCOPED_ATOMS.U -> ISA.Mem.ATOMS.U(5.W)))
-  val execCls = Mux(scopedMemDecode, ISA.CLS_MEM.U, d.cls)
-  val execOpBase = Mux(scopedMemDecode, scopedMappedOp, d.opBase)
+  val longMem = LongOn.B && longActive &&
+    li.cls === RfLongInst.CLS_MEM.U && !weakOn.B
+  val execCls = Mux(longMem, ISA.CLS_MEM.U,
+    Mux(scopedMemDecode, ISA.CLS_MEM.U, d.cls))
+  val execOpBase = Mux(longMem,
+    Mux(li.op === RfLongInst.MEM_VST.U, ISA.Mem.STG.U, ISA.Mem.LDG.U),
+    Mux(scopedMemDecode, scopedMappedOp, d.opBase))
   // A memory instruction decoded while no LSU slot can accept it is parked
   // (the warp is re-fetched when a slot frees). It does not retire and is not
   // counted as an executed instruction. Admission is also blocked while a
@@ -1676,6 +1746,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
   def srcVal(addr: UInt, uni: Bool, lane: Int): UInt =
     Mux(uni, uregs(w)(addr(3, 0)), Mux(addr === 0.U, 0.U(32.W), regs(w)(lane.U)(addr)))
+
+  def uniSrc(addr: UInt): UInt =
+    uregs(w)(addr(UniformBits - 1, 0))
 
   def colRole(r: Int, lane: Int): UInt =
     if (ColOn) colRoleVal.get(r)(lane) else 0.U(32.W)
@@ -1926,7 +1999,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val sregCtaY = sregWgOverX % sregGridY
   val sregCtaZ = sregWgOverX / sregGridY
   def sreg(id: UInt, l: Int): UInt = {
-    val linTid = (w * L.U + l.U).pad(32)
+    val globalWarp = (w +& warpBase.U).pad(32)
+    val linTid = (globalWarp * L.U + l.U).pad(32)
     val tidOverX = linTid / sregBlockX
     val tidX = linTid % sregBlockX
     val tidY = tidOverX % sregBlockY
@@ -1934,7 +2008,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     MuxLookup(id, 0.U(32.W))(
       Seq(
         ISA.SR.LANEID.U(32.W) -> l.U(32.W),
-        ISA.SR.WARPGID.U(32.W) -> w.pad(32),
+        ISA.SR.WARPGID.U(32.W) -> globalWarp,
         ISA.SR.TID_X.U(32.W) -> tidX,
         ISA.SR.TID_Y.U(32.W) -> tidY,
         ISA.SR.TID_Z.U(32.W) -> tidZ,
@@ -1950,7 +2024,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
         ISA.SR.CLOCK_LO.U(32.W) -> io.clockCount(31, 0),
         ISA.SR.CLOCK_HI.U(32.W) -> io.clockCount(63, 32),
         ISA.SR.GRIDID.U(32.W) -> sregWg,
-        ISA.SR.VERTEXID.U(32.W) -> (launchReg.wgId * launchReg.blockDim + w * L.U + l.U),
+        ISA.SR.VERTEXID.U(32.W) -> (launchReg.wgId * launchReg.blockDim + globalWarp * L.U + l.U),
         ISA.SR.LANEMASK.U(32.W) ->
           (if (L > 32) activeMask(31, 0) else activeMask),
         ISA.SR.EXITCODE.U(32.W) -> exitCodes(w)(l)
@@ -2233,8 +2307,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val ckptStateBudgetOk = ckptSizeReg >= CkStateBytes.U(32.W)
   val ckptTotalBudgetOk = ckptSizeReg >=
     (CkStateBytes.U(32.W) + ckptSmemPaddedBytesNow)
-  val ckptActiveWarpsNow = PopCount(VecInit((0 until W).map(w =>
-    active(w) =/= 0.U))).pad(4)
+  val ckptActiveWarpsNow = (0 until W).map(w =>
+    Mux(active(w).orR, 1.U(4.W), 0.U(4.W)))
+    .reduce((a, b) => (a + b)(3, 0))
 
   // Capture metadata and start quiesce on a fresh request.
   when(!io.ckptReq) { ckptReqHandled := false.B }
@@ -2972,10 +3047,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
       // TEX.GRAD, signed i32 for TLD).  Non-arrayed descriptors ignore it.
       bits.layer(l) := srcVal((d.ra +& 7.U)(4, 0), d.raUni, l)
     }
+    bits.cachePolicy := (if (c.shaderCachePolicy) {
+      Cat(d.sat, d.absA, d.negA)
+    } else 0.U(3.W))
   }
 
   when(state === sExec) {
-    when(!longActive) {
+    when(!longActive || longMem) {
     switch(execCls) {
       is(ISA.CLS_ALU.U) {
         when(d.opBase === ISA.Alu.IMAD_WIDE.U) {
@@ -3341,6 +3419,33 @@ class SIMTCore(c: AuroraConfig) extends Module {
           val expBad = commonBad || d.immForm || !d.raUni || d.ra > 15.U ||
             d.rd =/= 0.U || d.rdUni || d.rb =/= 0.U || d.rbUni ||
             d.imm.asUInt > 0xFFFF.U
+          if (uniformDed) {
+            // Dedicated uniform scheduler: present the pre-read operands on
+            // the per-slice request port; the response writes URd and advances
+            // the PC.
+            val uBad = Mux(isExport, expBad, aluBad)
+            when(uBad) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+              scalarRejectEvent := true.B
+              scalarLastEvent := true.B
+              scalarLastKind := 2.U
+              scalarLastOp := op
+              scalarLastData := d.imm.asUInt(15, 0)
+            }.otherwise {
+              uniformReqValid.get := true.B
+              val urq = uniformReqBits.get
+              urq.op := op
+              urq.a := scalarAVal
+              urq.b := scalarBVal
+              urq.rd := (Mux(isExport, 0.U, d.rd(3, 0))).pad(7)
+              urq.warp := (w + warpBase.U).pad(4)
+              urq.reads := (Mux(!isExport && d.ra =/= 0.U, 1.U(2.W), 0.U) +
+                Mux(!isExport && !d.immForm && d.rb =/= 0.U, 1.U(2.W), 0.U))
+              urq.isExport := isExport
+              urq.tag := d.imm.asUInt(15, 0)
+            }
+          } else {
           when(isExport) {
             when(expBad) {
               faultThis := true.B
@@ -3397,6 +3502,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
               scalarLastData := scalarResult(15, 0)
             }
           }
+          }
         }.otherwise {
           faultThis := true.B
           faultCodeThis := 1.U
@@ -3407,6 +3513,17 @@ class SIMTCore(c: AuroraConfig) extends Module {
           pc(w) := nextPc
           state := sIdle
         }.elsewhen(isMemOp(execOpBase)) {
+          val memRa = Mux(longMem, li.ra(GprBits - 1, 0), d.ra.pad(GprBits))
+          val memRaUni = Mux(longMem, false.B, d.raUni)
+          val memRb = Mux(longMem, li.rb(GprBits - 1, 0), d.rb.pad(GprBits))
+          val memRbUni = Mux(longMem, false.B, d.rbUni)
+          val memRc = Mux(longMem, 0.U(GprBits.W), d.rc.pad(GprBits))
+          val memRd = Mux(longMem, li.rd(GprBits - 1, 0), d.rd.pad(GprBits))
+          val memRdUni = Mux(longMem, false.B, d.rdUni)
+          val memTyp = Mux(longMem, ISA.TYP_128.U, d.typ)
+          val memImm32 = Mux(longMem, li.imm32, d.imm.pad(32).asUInt)
+          val memImm64 = Mux(longMem, li.imm32.asSInt.pad(64).asUInt,
+            d.imm.pad(64).asUInt)
           val isAtomic = execOpBase === ISA.Mem.ATOM.U ||
             execOpBase === ISA.Mem.RED.U || execOpBase === ISA.Mem.ATOMS.U
           // The atomic selector shares imm18[2:0] with the byte offset, so
@@ -3415,8 +3532,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
           // subset is ADD/EXCH/CAS for ATOM and ADD/EXCH for RED.  Shared
           // 64-bit atomics and other widths/selectors fault loudly (code 1).
           val isAtomic32 = isAtomic &&
-            (d.typ === ISA.TYP_U32.U || d.typ === ISA.TYP_S32.U)
-          val isAtomic64 = isAtomic && d.typ === ISA.TYP_U64.U
+            (memTyp === ISA.TYP_U32.U || memTyp === ISA.TYP_S32.U)
+          val isAtomic64 = isAtomic && memTyp === ISA.TYP_U64.U
           val atomicSel = d.imm.asUInt(2, 0)
           // All eight selectors are implemented for 64-bit ATOM/RED/ATOMS;
           // the `.S64` signed modifier (sat bit) is defined for MIN/MAX only.
@@ -3429,8 +3546,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
           // window and must be naturally aligned (docs/01-isa.md §6).  The
           // emulator rejects misaligned wide accesses with MISALIGNED_ACCESS;
           // narrow sub-word accesses keep the permissive RTL shift path.
-          val isWide64 = d.typ === ISA.TYP_U64.U
-          val isWide128 = d.typ === ISA.TYP_128.U
+          val isWide64 = memTyp === ISA.TYP_U64.U
+          val isWide128 = memTyp === ISA.TYP_128.U
           // The dedicated 64-bit shared opcodes (18/19) are stores/loads just
           // like the `.U64` forms of the ordinary opcodes: they share the
           // 8-byte, even-pair and shared-space rules.
@@ -3462,10 +3579,36 @@ class SIMTCore(c: AuroraConfig) extends Module {
             quadOk(d.rb, d.rbUni),
             Mux(isWide64, pairOk(d.rb, d.rbUni),
               scalarOk(d.rb, d.rbUni)))
-          val windowOk = Mux(isStoreOp, storeWindowOk,
-            Mux(isLoadOp, loadWindowOk, true.B))
-          val baseOk = (!isGlobalBaseOp || pairOk(d.ra, d.raUni)) &&
-            (!isScalarBaseOp || !d.raUni || d.ra <= 15.U)
+          val longVecOkRd = li.rd(1, 0) === 0.U &&
+            li.rd <= (GPR - 4).U(8.W)
+          val longVecOkRb = li.rb(1, 0) === 0.U &&
+            li.rb <= (GPR - 4).U(8.W)
+          val longPairOk = li.ra(0) === 0.U &&
+            li.ra <= (GPR - 2).U(8.W)
+          val longWinOk = longPairOk &&
+            Mux(li.op === RfLongInst.MEM_VLD.U, longVecOkRd, longVecOkRb)
+          val longFlagsOk = Mux(li.op === RfLongInst.MEM_VLD.U,
+            (li.flags === RfLongInst.MEM_ORDER_RELAXED.U ||
+              li.flags === RfLongInst.MEM_ORDER_ACQ.U) &&
+              li.rb === 0.U && li.rc === 0.U,
+            Mux(li.op === RfLongInst.MEM_VST.U,
+              (li.flags === RfLongInst.MEM_ORDER_RELAXED.U ||
+                li.flags === RfLongInst.MEM_ORDER_REL.U) &&
+                li.rd === 0.U && li.rc === 0.U,
+              false.B))
+          val longMemBad = longMem && (
+            li.typ =/= ISA.TYP_128.U || li.op > RfLongInst.MEM_VST.U ||
+              li.scope > 2.U || li.rd >= GPR.U || li.ra >= GPR.U ||
+              li.rb >= GPR.U || li.rc >= GPR.U ||
+              li.round =/= 0.U || li.cacheop =/= 0.U ||
+              li.aux =/= 0.U || li.absneg =/= 0.U ||
+              !longWinOk || !longFlagsOk)
+          val windowOk = Mux(longMem, longWinOk,
+            Mux(isStoreOp, storeWindowOk,
+              Mux(isLoadOp, loadWindowOk, true.B)))
+          val baseOk = Mux(longMem, longPairOk,
+            (!isGlobalBaseOp || pairOk(d.ra, d.raUni)) &&
+              (!isScalarBaseOp || !d.raUni || d.ra <= 15.U))
           // 64-bit atomics use aligned even pairs: destination old value for
           // ATOM/ATOMS, operand for every form, and CAS compare value.
           val atomicHasRd = execOpBase === ISA.Mem.ATOM.U ||
@@ -3505,9 +3648,26 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 (d.rd =/= 0.U || d.rdUni)))
           val scopedBad = scopedMemDecode &&
             (scopedFieldBad || scopedLoadStoreBad || scopedAtomicBad)
+          // S5.3: in-instruction cache-policy sideband. Logical global
+          // non-atomic LDG/STG/LD/ST carry it in rc[2:0] (rc[4:3] reserved
+          // zero); TEX/TLD/TXL/TEX.GRAD/TEX.CUBE carry it in
+          // {sat, absA, negA} with {absB, negB} reserved zero. Only the
+          // opt-in shaderCachePolicy profile decodes these bits; reserved
+          // encodings/fields fault loudly code 1.
+          val isGlobalLogical = !isAtomic && (
+            execOpBase === ISA.Mem.LDG.U || execOpBase === ISA.Mem.STG.U ||
+              execOpBase === ISA.Mem.LD.U || execOpBase === ISA.Mem.ST.U ||
+              execOpBase === ISA.Mem.LDG128.U || execOpBase === ISA.Mem.STG128.U)
+          val memPolicyRaw = if (c.shaderCachePolicy) {
+            Mux(isGlobalLogical, d.rc(2, 0), 0.U(3.W))
+          } else 0.U(3.W)
+          val memPolicyBad = if (c.shaderCachePolicy) {
+            isGlobalLogical && (d.rc(4, 3) =/= 0.U || d.rc(2, 0) >= 4.U)
+          } else false.B
           val weakBaseFault = !windowOk || !baseOk || !atomicWideOk ||
-            badWide128 || scopedBad
-          val weakAtomicFault = badAtomic || badAtomic64 || badAtomicOffset
+            badWide128 || scopedBad || longMemBad
+          val weakAtomicFault = badAtomic || badAtomic64 || badAtomicOffset ||
+            memPolicyBad
           // The opt-in weak profile inserts buffered-store / release-drain /
           // acquire-visibility steps before the shared memory-slot path.
           val scopedRelaxedStore = if (weakOn) {
@@ -3543,18 +3703,18 @@ class SIMTCore(c: AuroraConfig) extends Module {
               execOpBase === ISA.Mem.STS.U || execOpBase === ISA.Mem.STS64.U ||
               execOpBase === ISA.Mem.ATOMS.U
             val isConst = execOpBase === ISA.Mem.LDC.U
-            val off32 = Mux(isAtomic, 0.U(32.W), imm32)
-            val off64 = Mux(isAtomic, 0.U(64.W), d.imm.pad(64).asUInt)
+            val off32 = Mux(isAtomic, 0.U(32.W), memImm32)
+            val off64 = Mux(isAtomic, 0.U(64.W), memImm64)
             val badAlign = Wire(Vec(L, Bool()))
             val addrNow = Wire(Vec(L, UInt(c.addrBits.W)))
             for (l <- 0 until L) { badAlign(l) := false.B }
             for (l <- 0 until L) {
               val lo = Mux(execColActive, colRole(0, l),
-                srcVal(d.ra, d.raUni, l))
+                srcVal(memRa, memRaUni, l))
               val hi = Mux(execColActive, colRole(1, l),
-                srcVal(d.ra + 1.U, d.raUni, l))
+                srcVal((memRa +& 1.U)(GprBits - 1, 0), memRaUni, l))
               val addr64 = Cat(hi, lo) + off64
-              val addr = Mux(isConst, launchReg.constAddr + imm32,
+              val addr = Mux(isConst, launchReg.constAddr + memImm32,
                 Mux(isShared, lo + off32, addr64(c.addrBits - 1, 0)))
               addrNow(l) := addr
               mAddr(allocSlot)(l) := addr
@@ -3565,34 +3725,33 @@ class SIMTCore(c: AuroraConfig) extends Module {
               // Source words for a 64/128-bit store.  A 128-bit store reads
               // all four registers per lane; a 64-bit store honours rbUni.
               for (k <- 0 until 4) {
-                val uni = Mux(isWide128, d.rbUni,
-                  if (k == 0) d.rbUni else Mux(isWide64, d.rbUni, false.B))
-                // The index is truncated to five bits for narrow accesses,
-                // where words 1..3 are don't-care; wide accesses are window
-                // checked so the truncation never loses a real register.
+                val uni = Mux(longMem, false.B,
+                  Mux(isWide128, d.rbUni,
+                    if (k == 0) d.rbUni else Mux(isWide64, d.rbUni, false.B)))
                 val colBRole = if (k == 0) 2 else if (k == 1) 3 else if (k == 2) 6 else 7
                 mStoreW(allocSlot)(l)(k) := Mux(execColActive,
-                  colRole(colBRole, l), srcVal((d.rb +& k.U)(4, 0), uni, l))
+                  colRole(colBRole, l),
+                  srcVal((memRb +& k.U)(GprBits - 1, 0), uni, l))
               }
               // Narrow stores read their data combinationally from the
               // register file: `mStoreW` is a register, so reading it back
               // in the same decode would latch the previous instruction's
               // word.  Wide stores use the captured quad/pair above.
               mStore(allocSlot)(l) := Mux(execColActive, colRole(2, l),
-                srcVal(d.rb, d.rbUni, l))
+                srcVal(memRb, memRbUni, l))
               // 64-bit CAS compares an aligned pair; the low word is all a
               // 32-bit CAS consumes.
               mCmp(allocSlot)(l) := Mux(execColActive,
                 Cat(colRole(5, l), colRole(4, l)),
-                Cat(srcVal((d.rc +& 1.U)(4, 0), false.B, l),
-                  srcVal(d.rc, false.B, l)))
+                Cat(srcVal((memRc +& 1.U)(GprBits - 1, 0), false.B, l),
+                  srcVal(memRc, false.B, l)))
               mExec(allocSlot)(l) := execMask(l)
               mServed(allocSlot)(l) := false.B
               mLd(allocSlot)(l) := 0.U
               for (k <- 0 until 4) { mLdW(allocSlot)(l)(k) := 0.U }
               badAlign(l) := execMask(l) && (
-                (d.typ === ISA.TYP_U64.U && addr(2, 0) =/= 0.U) ||
-                  (d.typ === ISA.TYP_128.U && addr(3, 0) =/= 0.U))
+                (memTyp === ISA.TYP_U64.U && addr(2, 0) =/= 0.U) ||
+                  (memTyp === ISA.TYP_128.U && addr(3, 0) =/= 0.U))
             }
             // Same-word own-store coherence: a load from this warp that
             // overlaps a buffered relaxed store drains that store first (a
@@ -3612,7 +3771,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
               isLoadOp && !isAtomic && !isShared && !isConst && hitByEntry
             } else false.B
             if (c.smemBytes >= 4) {
-              val smemWordsTouched = MuxLookup(d.typ, 1.U(3.W))(
+              val smemWordsTouched = MuxLookup(memTyp, 1.U(3.W))(
                 Seq(6.U -> 2.U(3.W), 7.U -> 4.U(3.W)))
               val smemEnd = Wire(Vec(L, UInt(SmemWordBits.W)))
               for (l <- 0 until L) {
@@ -3630,14 +3789,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
               }
             }
             mOp(allocSlot) := execOpBase
-            mRd(allocSlot) := d.rd
-            mRdUni(allocSlot) := d.rdUni
-            mTyp(allocSlot) := d.typ
+            mRd(allocSlot) := memRd
+            mRdUni(allocSlot) := memRdUni
+            mTyp(allocSlot) := memTyp
             mIsShared(allocSlot) := isShared
             mIsConst(allocSlot) := isConst
             mAtomic(allocSlot) := isAtomic
             mAtomicOp(allocSlot) := d.imm.asUInt(2, 0)
-            mAtomicSigned(allocSlot) := d.typ(0) || (isWide64 && d.sat)
+            mAtomicSigned(allocSlot) := memTyp(0) || (isWide64 && d.sat)
+            mCachePolicy(allocSlot) := memPolicyRaw
             mLane(allocSlot) := 0.U
             mWord(allocSlot) := 0.U
             when(weakLoadWordHit) {
@@ -3699,18 +3859,18 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 val entryWire = Wire(new WeakStoreEntry)
                 entryWire.valid := true.B
                 entryWire.laneMask := execMask
-                entryWire.typ := d.typ
+                entryWire.typ := memTyp
                 entryWire.scope := scopedScope
-                val bufOff64 = d.imm.pad(64).asUInt
+                val bufOff64 = memImm64
                 for (l <- 0 until L) {
                   val lo = Mux(execColActive, colRole(0, l),
-                    srcVal(d.ra, d.raUni, l))
+                    srcVal(memRa, memRaUni, l))
                   val hi = Mux(execColActive, colRole(1, l),
-                    srcVal(d.ra + 1.U, d.raUni, l))
+                    srcVal((memRa +& 1.U)(GprBits - 1, 0), memRaUni, l))
                   val a64 = Cat(hi, lo) + bufOff64
                   entryWire.addr(l) := a64(c.addrBits - 1, 0)
                   entryWire.data(l) := Mux(execColActive, colRole(2, l),
-                    srcVal(d.rb, d.rbUni, l))
+                    srcVal(memRb, memRbUni, l))
                 }
                 when(!weakBuf.get(w)(0).valid) {
                   weakBuf.get(w)(0) := entryWire
@@ -3763,6 +3923,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
         val isGrad = d.opBase === ISA.Tex.TEX_GRAD.U ||
           d.opBase === ISA.Tex.TEX_CUBE.U
         val rdOk = d.rd <= 28.U && !d.rdUni
+        val texPolicyRaw = if (c.shaderCachePolicy) {
+          Cat(d.sat, d.absA, d.negA)
+        } else 0.U(3.W)
+        val texPolicyBad = if (c.shaderCachePolicy) {
+          d.absB || d.negB || texPolicyRaw >= 4.U
+        } else false.B
         val firstLane = PriorityEncoder(execMask)
         val descFirst = bVal(firstLane)
         val descAddr = launchReg.constAddr + descFirst.pad(c.addrBits)
@@ -3774,7 +3940,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
         when(!isTex && !isTxl && !isTld && !isGrad) {
           faultThis := true.B
           faultCodeThis := 1.U
-        }.elsewhen(!rdOk) {
+        }.elsewhen(!rdOk || texPolicyBad) {
           faultThis := true.B
           faultCodeThis := 1.U
         }.elsewhen(execMask === 0.U) {
@@ -3942,8 +4108,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
     if (LongOn) {
       when(longActive) {
         val gprLimit = GPR.U(8.W)
-        val baseOk = li.rd < gprLimit && li.ra < gprLimit &&
-          li.rb < gprLimit && li.rc < gprLimit
+        // v2-L UNIFORM addresses the uniform file (UR0..UR63/127), not the
+        // per-lane GPR file; its indices are validated by uniBase below.
+        val baseOk = li.cls === RfLongInst.CLS_UNIFORM.U ||
+          (li.rd < gprLimit && li.ra < gprLimit &&
+            li.rb < gprLimit && li.rc < gprLimit)
         val commonBad = li.reservedLo =/= 0.U || li.reservedHi =/= 0.U ||
           li.round =/= 0.U || li.cacheop =/= 0.U || li.absneg =/= 0.U ||
           li.aux =/= 0.U || !baseOk
@@ -3962,13 +4131,60 @@ class SIMTCore(c: AuroraConfig) extends Module {
         val badVec = commonBad || li.cls =/= RfLongInst.CLS_VECTOR.U ||
           li.op > RfLongInst.VEC_XOR.U || li.rc =/= 0.U ||
           li.scope =/= 0.U || li.flags =/= 0.U || !vBase || !vTypOk
+        val uniBase = li.rd < c.uregs.U && li.ra < c.uregs.U &&
+          li.rb < c.uregs.U && li.rc < c.uregs.U
+        val badUni = commonBad || li.cls =/= RfLongInst.CLS_UNIFORM.U ||
+          !uniBase || li.typ =/= 0.U || li.scope =/= 0.U ||
+          li.flags =/= 0.U || li.predEn || li.predInv || li.pred =/= 0.U ||
+          li.op > RfLongInst.UNI_COPY.U || li.rc =/= 0.U ||
+          Mux(li.op === RfLongInst.UNI_MOV.U,
+            li.ra =/= 0.U || li.rb =/= 0.U || li.rc =/= 0.U,
+            Mux(li.op === RfLongInst.UNI_COPY.U,
+              li.rb =/= 0.U || li.rc =/= 0.U, false.B))
         val isAluLong = li.cls === RfLongInst.CLS_ALU.U
         val isVecLong = li.cls === RfLongInst.CLS_VECTOR.U
-        val bad = !(isAluLong && !badAlu) && !(isVecLong && !badVec)
+        val isUniLong = uniformDed.B && li.cls === RfLongInst.CLS_UNIFORM.U
+        val isMemLong = (!weakOn).B && li.cls === RfLongInst.CLS_MEM.U
+        val bad = !isMemLong &&
+          !(isAluLong && !badAlu) && !(isVecLong && !badVec) &&
+          !(isUniLong && !badUni)
         when(bad) {
           faultThis := true.B
           faultCodeThis := 1.U
           if (RfExtended) { rfRejectCnt.get := rfRejectCnt.get + 1.U }
+        }.elsewhen(isMemLong) {
+          // v2-L VLD.128/VST.128 use the shared LSU slot path (CLS_MEM).
+        }.elsewhen(isUniLong) {
+          if (uniformDed) {
+            val uniA = Mux(li.op === RfLongInst.UNI_MOV.U, li.imm32,
+              uniSrc(li.ra))
+            val uniB = Mux(li.op === RfLongInst.UNI_MOV.U ||
+              li.op === RfLongInst.UNI_COPY.U, 0.U(32.W), uniSrc(li.rb))
+            uniformReqValid.get := true.B
+            val urq = uniformReqBits.get
+            urq.op := Mux(li.op === RfLongInst.UNI_MOV.U, 0.U,
+              Mux(li.op === RfLongInst.UNI_COPY.U, 22.U,
+                (li.op + 22.U)(5, 0)))
+            urq.a := uniA
+            urq.b := uniB
+            urq.rd := li.rd.pad(7)
+            urq.warp := (w + warpBase.U).pad(4)
+            urq.reads := Mux(li.op === RfLongInst.UNI_MOV.U, 0.U(2.W),
+              (Mux(li.ra =/= 0.U, 1.U(2.W), 0.U) +
+                Mux(li.op === RfLongInst.UNI_COPY.U, 0.U(2.W),
+                  Mux(li.rb =/= 0.U, 1.U(2.W), 0.U))))
+            urq.isExport := false.B
+            urq.tag := 0.U
+            if (RfExtended) {
+              rfLongInstCnt.get := rfLongInstCnt.get + 1.U
+              when(li.ra >= 32.U || li.rb >= 32.U) {
+                rfHighReadCnt.get := rfHighReadCnt.get + 1.U
+              }
+            }
+          } else {
+            faultThis := true.B
+            faultCodeThis := 1.U
+          }
         }.elsewhen(isAluLong) {
           wrData := longRes
           wrEn := true.B
@@ -3976,8 +4192,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
             rfLongInstCnt.get := rfLongInstCnt.get + 1.U
             rfLongAluCnt.get := rfLongAluCnt.get + 1.U
             when(!execColActive) {
-              val hiA = (li.ra >= 32.U && li.ra < 64.U).asUInt
-              val hiB = (li.rb >= 32.U && li.rb < 64.U).asUInt
+              val hiA = (li.ra >= 32.U).asUInt
+              val hiB = (li.rb >= 32.U).asUInt
               val hiOps = Mux(li.op === RfLongInst.ALU_MOV_IMM.U, 0.U,
                 hiA +& hiB)
               rfHighReadCnt.get := rfHighReadCnt.get +
@@ -4002,10 +4218,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
             rfVecGroupCnt.get := rfVecGroupCnt.get + 1.U
             when(!execColActive) {
               val hiA = PopCount(VecInit((0 until 4).map(k =>
-                (li.ra +& k.U) >= 32.U && (li.ra +& k.U) < 64.U))).pad(32)
+                (li.ra +& k.U) >= 32.U))).pad(32)
               val hiB = Mux(li.op === RfLongInst.VEC_MOV.U, 0.U(32.W),
                 PopCount(VecInit((0 until 4).map(k =>
-                  (li.rb +& k.U) >= 32.U && (li.rb +& k.U) < 64.U))).pad(32))
+                  (li.rb +& k.U) >= 32.U))).pad(32))
               rfHighReadCnt.get := rfHighReadCnt.get +
                 ((hiA +& hiB) * PopCount(execMask).pad(32))
             }
@@ -4059,6 +4275,16 @@ class SIMTCore(c: AuroraConfig) extends Module {
       state := sIdle
     }
 
+    if (uniformDed) {
+      when(uniformReqValid.get && io.uniformReq.get.ready && !faultThis) {
+        uniformWarp.get := w
+        uniformRd.get := uniformReqBits.get.rd
+        uniformNextPc.get := nextPc
+        uniformIsExport.get := uniformReqBits.get.isExport
+        state := sUniformWait
+      }
+    }
+
     when(wrEn && !faultThis && execCls =/= ISA.CLS_MEM.U) {
       when(wrPair) {
         if (c.rfBanks > 1) {
@@ -4080,11 +4306,49 @@ class SIMTCore(c: AuroraConfig) extends Module {
     // PC advance for non-control, non-memory, non-branching instructions.
     // TEX/TLD advance in sTex when the TMU returns (or parks if it is busy);
     // advancing here would retire the instruction before sampling completes.
+    val holdUniform = if (uniformDed) uniformReqValid.get else false.B
     when(!faultThis && execCls =/= ISA.CLS_CTRL.U && execCls =/= ISA.CLS_MEM.U &&
       execCls =/= ISA.CLS_MMA.U && execCls =/= ISA.CLS_TEX.U && !wrEn &&
-      !alu64IterStart && !scalarExportHold && !longVecStart) {
+      !alu64IterStart && !scalarExportHold && !longVecStart && !holdUniform) {
       pc(w) := nextPc
       state := sIdle
+    }
+  }
+
+  if (uniformDed) {
+    io.uniformResp.get.ready := false.B
+    when(state === sUniformWait) {
+      io.uniformResp.get.ready := true.B
+      when(io.uniformResp.get.valid) {
+        when(io.uniformResp.get.bits.fault) {
+          when(!faultReg) {
+            faultPcReg := pc(uniformWarp.get)
+            faultLaneReg := 0.U
+            faultWarpReg := uniformWarp.get.pad(4)
+            faultAddrReg := 0.U
+            faultAccessReg := 0.U
+          }
+          faultReg := true.B
+          faultCodeReg := io.uniformResp.get.bits.faultCode
+          for (wb <- 0 until W) {
+            exited(wb) := exited(wb) | active(wb)
+            active(wb) := 0.U
+            maskDepth(wb) := 0.U
+            fenceReq(wb) := false.B
+            fenceHold(wb) := 0.U
+          }
+          for (s <- 0 until NS) { mValid(s) := false.B; mBusy(s) := false.B }
+          fenceActive := false.B
+          state := sIdle
+        }.otherwise {
+          when(!uniformIsExport.get && uniformRd.get =/= 0.U) {
+            uregs(uniformWarp.get)(uniformRd.get(UniformBits - 1, 0)) :=
+              io.uniformResp.get.bits.result
+          }
+          pc(uniformWarp.get) := uniformNextPc.get
+          state := sIdle
+        }
+      }
     }
   }
 
@@ -4119,7 +4383,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 }
               }
             }
-            when(RfExtended.B) {
+            if (RfExtended) {
               when(addr >= 32.U) {
                 rfHighWriteCnt.get := rfHighWriteCnt.get +
                   PopCount(vmask).pad(32)
@@ -4287,6 +4551,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.treq.bits.cubeGrad := false.B
   io.treq.bits.descAddr := 0.U
   io.treq.bits.laneMask := 0.U
+  io.treq.bits.cachePolicy := 0.U(3.W)
   for (l <- 0 until L) {
     io.treq.bits.u(l) := 0.U; io.treq.bits.v(l) := 0.U
     io.treq.bits.z(l) := 0.U
@@ -4375,7 +4640,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
     val respBits = Wire(new TexResp(c))
     respBits := respVec(respSel).bits
-    val selWarp = WireDefault(0.U(log2Ceil(W).W))
+    val selWarp = WireDefault(0.U(math.max(1, log2Ceil(W)).W))
     val selRd = WireDefault(0.U(5.W))
     val selMask = WireDefault(0.U(L.W))
     val selDesc = WireDefault(0.U(c.addrBits.W))
@@ -4601,7 +4866,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val freeSlotVec = VecInit((0 until NS).map(s => !mValid(s)))
     val freeSlotAny = freeSlotVec.asUInt.orR
     val freeSlotSel = PriorityEncoder(freeSlotVec.asUInt).pad(SlotIdxW)
-    val wSel = PriorityEncoder(drainReqVec.asUInt).pad(log2Ceil(W))
+    val wSel = PriorityEncoder(drainReqVec.asUInt).pad(math.max(1, log2Ceil(W)))
     val ent = weakBuf.get(wSel)(0)
     when(!weakDrainActive.get && drainReqVec.asUInt.orR &&
       freeSlotAny && !faultReg) {
@@ -4633,6 +4898,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
         mAtomic(freeSlotSel) := false.B
         mAtomicOp(freeSlotSel) := 0.U
         mAtomicSigned(freeSlotSel) := false.B
+        mCachePolicy(freeSlotSel) := 0.U
         mInst(freeSlotSel) := 0.U
         mPhase(freeSlotSel) := 0.U
         mXlValid(freeSlotSel) := false.B
@@ -4662,7 +4928,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     // warp ready to re-execute its acquire operation.
     when(!weakSyncActive.get && weakSyncPending.get.asUInt.orR) {
       val sw = PriorityEncoder(weakSyncPending.get.asUInt)
-        .pad(log2Ceil(W))
+        .pad(math.max(1, log2Ceil(W)))
       weakSyncActive.get := true.B
       weakSyncWarp.get := sw
       weakSyncHold.get := 3.U
@@ -4699,9 +4965,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // what keeps the elaborated RTL bounded (two independent dynamic writes into
   // the 32x32 register file expand the write muxes super-linearly).
   val wbValid = WireDefault(false.B)
-  val wbWarp = WireDefault(0.U(log2Ceil(W).W))
+  val wbWarp = WireDefault(0.U(math.max(1, log2Ceil(W)).W))
   val wbTyp = WireDefault(0.U(3.W))
-  val wbRd = WireDefault(0.U(5.W))
+  val wbRd = WireDefault(0.U(GprBits.W))
   val wbRdUni = WireDefault(false.B)
   val wbLaneMask = WireDefault(0.U(L.W))
   val wbWords = WireInit(VecInit(Seq.fill(L)(
@@ -4948,7 +5214,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
               }
             }
           }
-          when(!isDrainSlot) { pc(mw) := pc(mw) + 8.U }
+          when(!isDrainSlot) {
+            pc(mw) := pc(mw) + Mux(RfLongInst.isLongWord(mInst(s)), 16.U, 8.U)
+          }
           mValid(s) := false.B
           mBusy(s) := false.B
           mPhase(s) := 0.U
@@ -4961,6 +5229,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
         slotDreqValid(s) := true.B
         slotDreqBits(s).write := false.B
         slotDreqBits(s).addr := wordAddr
+        slotDreqBits(s).cachePolicy := mCachePolicy(s)
         when(gEnq && gSel === s.U) {
           mBusy(s) := true.B
           mXlValid(s) := false.B
@@ -4999,6 +5268,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
               mStoreW(s)(laneIdx)(1), mStoreW(s)(laneIdx)(0))
             slotDreqBits(s).atomicCmp := mCmp(s)(laneIdx)
             slotDreqBits(s).atomicSigned := mAtomicSigned(s)
+            slotDreqBits(s).cachePolicy := mCachePolicy(s)
             when(gEnq && gSel === s.U) {
               mBusy(s) := true.B
               mXlValid(s) := false.B
@@ -5012,6 +5282,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
             slotDreqBits(s).lineData := lineData
             slotDreqBits(s).lineStrb := lineStrb
             slotDreqBits(s).atomic := false.B
+            slotDreqBits(s).cachePolicy := mCachePolicy(s)
             when(gEnq && gSel === s.U) {
               mBusy(s) := true.B
               mXlValid(s) := false.B
@@ -5064,13 +5335,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
         when(wbTyp === ISA.TYP_128.U) {
           // Four destination registers per lane; writes to R0 are discarded.
           for (k <- 0 until 4) {
-            val idx = (wbRd +& k.U)(4, 0)
+            val idx = (wbRd +& k.U)(GprBits - 1, 0)
             when(idx =/= 0.U) { regs(wbWarp)(l.U)(idx) := wbWords(l)(k) }
           }
         }.elsewhen(wbTyp === ISA.TYP_U64.U) {
           // Even register pair per lane (window checked at decode).
           when(wbRd =/= 0.U) { regs(wbWarp)(l.U)(wbRd) := wbWords(l)(0) }
-          val hi = (wbRd +& 1.U)(4, 0)
+          val hi = (wbRd +& 1.U)(GprBits - 1, 0)
           when(hi =/= 0.U) { regs(wbWarp)(l.U)(hi) := wbWords(l)(1) }
         }.otherwise {
           when(wbRd =/= 0.U) {
@@ -5181,14 +5452,40 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.dbg.retired := retired
 
   // Barrier release ----------------------------------------------------------
-  val allArrived = VecInit((0 until W).map(wb =>
-    barWait(wb) || barArrived(wb) ||
-      (active(wb) === 0.U && maskDepth(wb) === 0.U)
-  )).asUInt.andR
-  when(allArrived && (barWait.asUInt.orR || barArrived.asUInt.orR)) {
-    for (wb <- 0 until W) {
-      barWait(wb) := false.B
-      barArrived(wb) := false.B
+  if (externalBarrier) {
+    io.extBarWait.get := barWait.asUInt.orR || barArrived.asUInt.orR
+    when(io.extBarAck.get) {
+      for (wb <- 0 until W) {
+        barWait(wb) := false.B
+        barArrived(wb) := false.B
+      }
+    }
+  } else {
+    val allArrived = VecInit((0 until W).map(wb =>
+      barWait(wb) || barArrived(wb) ||
+        (active(wb) === 0.U && maskDepth(wb) === 0.U)
+    )).asUInt.andR
+    when(allArrived && (barWait.asUInt.orR || barArrived.asUInt.orR)) {
+      for (wb <- 0 until W) {
+        barWait(wb) := false.B
+        barArrived(wb) := false.B
+      }
+    }
+  }
+
+  if (externalBarrier) {
+    when(io.extAbort.get && !faultReg) {
+      for (wb <- 0 until W) {
+        exited(wb) := exited(wb) | active(wb)
+        active(wb) := 0.U
+        maskDepth(wb) := 0.U
+        memBlocked(wb) := false.B
+        fenceReq(wb) := false.B
+        fenceHold(wb) := 0.U
+      }
+      for (s <- 0 until NS) { mValid(s) := false.B; mBusy(s) := false.B }
+      fenceActive := false.B
+      state := sIdle
     }
   }
 
@@ -5300,7 +5597,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // when the LSU frees, so counting it would double-count the instruction mix.
   val perfExec = perfOn && execValid
   val perfIssueFire = issueEvent
-  val activeWarps = PopCount(VecInit((0 until W).map(wb => active(wb) =/= 0.U)))
+  val activeWarps = (0 until W).map(wb =>
+    Mux(active(wb).orR, 1.U(32.W), 0.U(32.W)))
+    .reduce((a, b) => (a + b)(31, 0))
 
   when(io.perfClear) {
     perfCyclesActive := 0.U

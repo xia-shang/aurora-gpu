@@ -109,6 +109,24 @@ aurora::CompileResult compile_file(const std::string& path,
     return aurora::compile_spirv(blob.data(), blob.size(), opts);
 }
 
+bool patch_spirv_type_image_format(std::vector<uint8_t>& blob,
+                                   uint32_t format) {
+    if (blob.size() < 20 || (blob.size() % 4) != 0) return false;
+    std::vector<uint32_t> w(blob.size() / 4);
+    std::memcpy(w.data(), blob.data(), blob.size());
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t wc = w[i] >> 16;
+        if (wc == 0 || i + wc > w.size()) return false;
+        if ((w[i] & 0xffffu) == 25 && wc >= 9) {  // OpTypeImage
+            w[i + 8] = format;
+            std::memcpy(blob.data(), w.data(), blob.size());
+            return true;
+        }
+        i += wc;
+    }
+    return false;
+}
+
 bool patch_spirv_opcode(std::vector<uint8_t>& blob, uint16_t from,
                         uint16_t to) {
     if (blob.size() < 20 || (blob.size() % 4) != 0) return false;
@@ -712,18 +730,73 @@ void test_buffer_device_address() {
               "BDA atomic emits ATOM plus the BDA guard TRAP");
     }
     for (const char* name : {"bda_graph.spv", "bda_select.spv",
-                             "bda_atomics.spv"}) {
+                             "bda_atomics_k3.spv"}) {
         aurora::CompileResult br =
             compile_file(std::string(AURORA_SPV_DIR) + "/" + name, narrow);
         CHECK(br.ok, (std::string(name) + ": " + error_text(br)).c_str());
     }
     aurora::CompileResult ga =
-        compile_file(std::string(AURORA_SPV_DIR) + "/bda_atomics.spv", narrow);
+        compile_file(std::string(AURORA_SPV_DIR) + "/bda_atomics_k3.spv", narrow);
     if (ga.ok) {
         CHECK(ga.listing.find("ATOM") != std::string::npos &&
                   ga.listing.find("MEMBAR") != std::string::npos &&
                   ga.listing.find("BAR.SYNC") != std::string::npos,
               "BDA atomics/barriers emit ATOM + MEMBAR + BAR.SYNC");
+    // S6.3: PhysicalStorageBuffer atomics, pointer graphs/loops and
+    // comparison/difference/pointer-arithmetic ops compile in wide and
+    // narrow modes; null/misaligned runtime guards stay active.
+    const std::string aspv = std::string(AURORA_SPV_DIR) + "/bda_atomic.spv";
+    aurora::CompileResult atom = compile_file(aspv);
+    aurora::CompileResult atomn = compile_file(aspv, narrow);
+    CHECK(atom.ok, ("BDA atomic shader: " + atom.error).c_str());
+    CHECK(atomn.ok, ("BDA atomic narrow: " + atomn.error).c_str());
+    if (atom.ok) {
+        CHECK(atom.listing.find("ATOM") != std::string::npos,
+              "BDA atomic shader emits ATOM");
+        CHECK(atom.listing.find("BSSY") != std::string::npos &&
+                  atom.listing.find("CTRL.7") != std::string::npos,
+              "BDA atomic shader carries the pointer range/alignment guard");
+    }
+    const std::string gspv = std::string(AURORA_SPV_DIR) + "/bda_graphs.spv";
+    aurora::CompileResult graph = compile_file(gspv);
+    aurora::CompileResult graphn = compile_file(gspv, narrow);
+    CHECK(graph.ok, ("BDA graph shader: " + graph.error).c_str());
+    CHECK(graphn.ok, ("BDA graph narrow: " + graphn.error).c_str());
+    if (graph.ok) {
+        CHECK(graph.listing.find("MOV64") != std::string::npos ||
+                  graph.listing.find("SEL64") != std::string::npos,
+              "BDA pointer loop lowers through 64-bit pointer phi moves");
+        CHECK(graph.listing.find("BSSY") != std::string::npos &&
+                  graph.listing.find("CTRL.7") != std::string::npos,
+              "BDA graph accesses carry runtime range/alignment guards");
+    }
+    const std::string apspv = std::string(AURORA_SPV_DIR) + "/bda_atomics.spv";
+    aurora::CompileResult batom = compile_file(apspv);
+    CHECK(batom.ok, ("BDA atomics/barrier shader: " + batom.error).c_str());
+    if (batom.ok) {
+        CHECK(batom.listing.find("ATOM.ADD.U32") != std::string::npos &&
+                  batom.listing.find("BAR.SYNC") != std::string::npos,
+              "BDA atomics shader emits PhysicalStorageBuffer atomic + barrier");
+    }
+    const std::string pspv = std::string(AURORA_SPV_DIR) + "/bda_ptr_ops.spv";
+    const std::vector<uint8_t> pblob = read_file(pspv);
+    if (!pblob.empty()) {
+        aurora::CompileResult pop = aurora::compile_spirv(
+            pblob.data(), pblob.size(), {});
+        CHECK(pop.ok, ("BDA pointer ops shader: " + pop.error).c_str());
+        if (pop.ok) {
+            CHECK(pop.listing.find("SETP.EQ64") != std::string::npos &&
+                      pop.listing.find("SETP.NE64") != std::string::npos,
+                  "BDA pointer compares lower to 64-bit SETP");
+            CHECK(pop.listing.find("DIV64") != std::string::npos ||
+                      pop.listing.find("ISUB64") != std::string::npos,
+                  "BDA OpPtrDiff lowers to 64-bit difference/division");
+            CHECK(pop.listing.find("IADD64") != std::string::npos,
+                  "BDA OpPtrAccessChain scales/adds the 64-bit address");
+        }
+    } else {
+        std::printf("  NOTE: bda_ptr_ops.spv absent (spirv-as unavailable)\n");
+
     }
 }
 
@@ -1127,11 +1200,71 @@ void test_storage_image_g5xc() {
         std::string(AURORA_SPV_DIR) +
         "/storage_image_r32sint_atomic.spv");
     if (!satomic.empty()) {
-        aurora::CompileResult ok =
+        aurora::CompileResult okc =
             aurora::compile_spirv(satomic.data(), satomic.size());
-        CHECK(ok.ok, error_text(ok).c_str());
-        CHECK(ok.listing.find("ATOM.ADD.U32") != std::string::npos,
-              "R32_SINT image atomic lowers to ATOM");
+        CHECK(okc.ok, "R32_SINT image atomics compile");
+        if (okc.ok) {
+            CHECK(okc.bindings.size() == 4 &&
+                      okc.bindings[2].kind ==
+                          aurora::BindingSlot::Kind::StorageImage &&
+                      okc.bindings[2].storage_format ==
+                          aurora::BindingSlot::StorageFormat::R32Sint,
+                  "R32_SINT atomic binding metadata");
+            CHECK(okc.listing.find("ATOM.ADD.S32") != std::string::npos &&
+                      okc.listing.find("ATOM.MIN.S32") != std::string::npos &&
+                      okc.listing.find("ATOM.MAX.S32") != std::string::npos,
+                  "R32_SINT lowering emits signed ATOM.S32 selectors");
+        }
+        std::vector<uint8_t> badblob = satomic;
+        CHECK(patch_spirv_opcode(badblob, 234, 237),  // Add -> UMin
+              "patch R32_SINT AtomicIAdd to AtomicUMin");
+        aurora::CompileResult bad =
+            aurora::compile_spirv(badblob.data(), badblob.size());
+        CHECK(!bad.ok, "unsigned selector on R32_SINT rejected");
+        CHECK(bad.error.find("R32_SINT storage images") != std::string::npos,
+              "R32_SINT atomic rejection names the signed op matrix");
+    }
+    // S6.1 packed RGBA8 integer formats: metadata/lowering and negatives.
+    for (const auto& c : std::vector<std::pair<const char*, bool>>{
+             {"storage_image_rgba8_uint.spv", false},
+             {"storage_image_rgba8_sint.spv", true}}) {
+        const std::vector<uint8_t> blob =
+            read_file(std::string(AURORA_SPV_DIR) + "/" + c.first);
+        if (blob.empty()) continue;
+        aurora::CompileResult r =
+            aurora::compile_spirv(blob.data(), blob.size());
+        CHECK(r.ok, (std::string(c.first) + ": " + error_text(r)).c_str());
+        if (!r.ok) continue;
+        CHECK(r.bindings.size() == 3 &&
+                  r.bindings[0].storage_format ==
+                      (c.second
+                           ? aurora::BindingSlot::StorageFormat::Rgba8Sint
+                           : aurora::BindingSlot::StorageFormat::Rgba8Uint) &&
+                  r.bindings[1].storage_format ==
+                      (c.second
+                           ? aurora::BindingSlot::StorageFormat::Rgba8Sint
+                           : aurora::BindingSlot::StorageFormat::Rgba8Uint),
+              "RGBA8 integer binding format metadata");
+        CHECK(r.listing.find("LDG.U32") != std::string::npos &&
+                  r.listing.find("STG.U32") != std::string::npos &&
+                  r.listing.find("ATOM") == std::string::npos,
+              "RGBA8 integer lowering uses guarded LDG/STG.U32 and no atomics");
+    }
+    {
+        std::vector<uint8_t> blob = read_file(
+            std::string(AURORA_SPV_DIR) + "/storage_image_r32.spv");
+        if (!blob.empty() &&
+            patch_spirv_type_image_format(blob, 32)) {  // Rgba8ui
+            aurora::CompileResult bad =
+                aurora::compile_spirv(blob.data(), blob.size());
+            CHECK(!bad.ok, "RGBA8_UINT image atomic rejected loudly");
+            CHECK(bad.error.find("R32_UINT") != std::string::npos &&
+                      bad.error.find("R32_SINT") != std::string::npos,
+                  "RGBA8 atomic diagnostic names the scalar-R32 atomic slice");
+        } else {
+            CHECK(false, "could not patch R32 SPIR-V OpTypeImage format");
+        }
+
     }
     const std::vector<uint8_t> fatomic = read_file(
         std::string(AURORA_SPV_DIR) +
@@ -1144,7 +1277,7 @@ void test_storage_image_g5xc() {
                   bad.error.find("atomics") != std::string::npos,
               "RGBA16F atomic diagnostic names the bounded atomics slice");
     }
-    std::printf("  storage_image_g5xc: R32_SINT + RGBA16F metadata/lowering/negatives ok\n");
+    std::printf("  storage_image_g5xc: R32_SINT + RGBA16F + RGBA8 integer metadata/lowering/negatives ok\n");
 }
 
 int main() {

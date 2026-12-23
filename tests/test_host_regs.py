@@ -104,6 +104,13 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_ATOM_COLLISIONS", "ROP_ATOM_UPDATES",
             "ROP_ATOM_MASK_SKIPS", "ROP_ATOM_CAS_OK", "ROP_ATOM_CAS_FAIL",
             "ROP_ATOM_REJECTS", "ROP_ATOM_END",
+            "ROP_FULL_BASE", "ROP_FULL_CFG", "ROP_FULL_CTL",
+            "ROP_FULL_BLEND0", "ROP_FULL_BLEND1", "ROP_FULL_BLEND2",
+            "ROP_FULL_BLEND3", "ROP_FULL_CONST", "ROP_FULL_PARTIAL",
+            "ROP_FULL_RESOLVE", "ROP_FULL_JOBS", "ROP_FULL_GROUPS",
+            "ROP_FULL_FAST_FRAGS", "ROP_FULL_FALLBACK_FRAGS",
+            "ROP_FULL_HAZARDS", "ROP_FULL_COLLISIONS", "ROP_FULL_REJECTS",
+            "ROP_FULL_END",
             "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
             "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
             "L1_V2_END", "L1I_V2_BASE", "L1I_REQS", "L1I_LINE_BYTES",
@@ -398,6 +405,14 @@ class TestHostMmioWindows(unittest.TestCase):
             "MEMHINT_FAULTS", "MEMHINT_LAST", "MEMHINT_CP_READ_REQS",
             "MEMHINT_CP_WRITE_REQS", "MEMHINT_DMA_READ_REQS",
             "MEMHINT_DMA_WRITE_REQS", "MEMHINT_END",
+            "FABRIC_BASE", "FABRIC_CAP", "FABRIC_CTL", "FABRIC_STATUS",
+            "FABRIC_FAULTS", "FABRIC_LAST", "FABRIC_SNOOP_ADDR_LO",
+            "FABRIC_SNOOP_ADDR_HI", "FABRIC_MEMCTL_PACK",
+            "FABRIC_MEMCTL_BANK_WAIT", "FABRIC_SNOOPS",
+            "FABRIC_POLICY_EMITS", "FABRIC_L1_WRITEBACKS",
+            "FABRIC_L1_EVICTIONS", "FABRIC_COMP_GENERAL",
+            "FABRIC_COMP_FAULTS", "FABRIC_COMP_ADDR", "FABRIC_END",
+            "FABRIC_CAP_VALUE",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -2069,6 +2084,24 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ATSPRI_LAST_FAULT": "ATSPRI_LAST_FAULT",
             "REG_ATSPRI_IRQ": "ATSPRI_IRQ",
             "REG_ATSPRI_END": "ATSPRI_END",
+            "REG_VAIOMMU_BASE": "VAIOMMU_BASE",
+            "REG_VAIOMMU_CAP": "VAIOMMU_CAP",
+            "REG_VAIOMMU_CTL": "VAIOMMU_CTL",
+            "REG_VAIOMMU_CMD": "VAIOMMU_CMD",
+            "REG_VAIOMMU_DESC": "VAIOMMU_DESC",
+            "REG_VAIOMMU_VA_LO": "VAIOMMU_VA_LO",
+            "REG_VAIOMMU_VA_HI": "VAIOMMU_VA_HI",
+            "REG_VAIOMMU_SATP1_LO": "VAIOMMU_SATP1_LO",
+            "REG_VAIOMMU_SATP1_HI": "VAIOMMU_SATP1_HI",
+            "REG_VAIOMMU_SATP2_LO": "VAIOMMU_SATP2_LO",
+            "REG_VAIOMMU_SATP2_HI": "VAIOMMU_SATP2_HI",
+            "REG_VAIOMMU_CFG": "VAIOMMU_CFG",
+            "REG_VAIOMMU_RANGE": "VAIOMMU_RANGE",
+            "REG_VAIOMMU_STATUS": "VAIOMMU_STATUS",
+            "REG_VAIOMMU_RESULT_LO": "VAIOMMU_RESULT_LO",
+            "REG_VAIOMMU_GPA_LO": "VAIOMMU_GPA_LO",
+            "REG_VAIOMMU_DIAG": "VAIOMMU_DIAG",
+            "REG_VAIOMMU_END": "VAIOMMU_END",
             "REG_L0I_SHARED_BASE": "L0I_SHARED_BASE",
             "REG_L0I_SHARED_CTL": "L0I_SHARED_CTL",
             "REG_L0I_SHARED_CAPACITY": "L0I_SHARED_CAPACITY",
@@ -2538,6 +2571,31 @@ class TestHostMmioWindows(unittest.TestCase):
             "static constexpr uint32_t REG_ATSPRI_CAP_VALUE = 0x014004ff;",
             sim)
 
+    def test_fabric_window_disjoint(self):
+        # S5.x memfabric combined evidence/control window occupies the assigned
+        # disjoint free reservation 0x2ac0..0x2aff (16 words, end 0x2b00).
+        win = set(self.window("FABRIC_BASE", "FABRIC_END"))
+        self.assertEqual(len(win), 0x40)
+        self.assertEqual(self.regs["FABRIC_BASE"], 0x2AC0)
+        self.assertEqual(self.regs["FABRIC_CAP"], 0x2AC0)
+        self.assertEqual(self.regs["FABRIC_COMP_ADDR"], 0x2AFC)
+        self.assertEqual(self.regs["FABRIC_END"], 0x2B00)
+        self.assertEqual(self.regs["FABRIC_CAP_VALUE"], 0x0000011F)
+        peers = {
+            "L2X": set(self.window("L2X_BASE", "L2X_END")),
+            "MEMCTL": set(self.window("MEMCTL_BASE", "MEMCTL_END")),
+            "MEMHINT": set(self.window("MEMHINT_BASE", "MEMHINT_END")),
+            "COH_IO": set(self.window("COH_IO_BASE", "COH_IO_END")),
+            "ATSPRI": set(self.window("ATSPRI_BASE", "ATSPRI_END")),
+            "SCALAR": set(self.window("SCALAR_BASE", "SCALAR_END")),
+        }
+        for name, w in peers.items():
+            self.assertFalse(win & w, f"FABRIC overlaps {name}")
+        for name, addr in self.regs.items():
+            if name.startswith("FABRIC") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps FABRIC window")
+
     def test_l0t_shared_window_disjoint(self):
         # G6.6q.3 opt-in shared read-only L0 texture-cache window occupies the
         # assigned free reservation 0x2600..0x265f (24 32-bit registers).
@@ -2663,6 +2721,29 @@ class TestHostMmioWindows(unittest.TestCase):
                              f"TEX_MMU window overlaps {name}")
 
 
+    def test_vaiommu_window_disjoint(self):
+        # G4.4.4d opt-in 48-bit/four-level VA, hardware A/D, nested two-stage
+        # and scanout translation window uses the free disjoint reservation
+        # 0x2a80..0x2abf (16 words, end 0x2ac0).
+        win = set(self.window("VAIOMMU_BASE", "VAIOMMU_END"))
+        self.assertEqual(len(win), 0x40)
+        self.assertEqual(self.regs["VAIOMMU_BASE"], 0x2A80)
+        self.assertEqual(self.regs["VAIOMMU_CAP"], 0x2A80)
+        self.assertEqual(self.regs["VAIOMMU_DIAG"], 0x2ABC)
+        self.assertEqual(self.regs["VAIOMMU_END"], 0x2AC0)
+        self.assertEqual(self.regs["VAIOMMU_CAP_VALUE"], 0x014040FF)
+        for name, addr in self.regs.items():
+            if name.startswith("VAIOMMU_") or name.endswith("_END") or                     name.endswith("_VALUE"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps VAIOMMU window")
+        for name, block in {
+            "ATSPRI": set(self.window("ATSPRI_BASE", "ATSPRI_END")),
+            "TS_MMU": set(self.window("TS_MMU_BASE", "TS_MMU_END")),
+            "DTLB": set(self.window("DTLB_BASE", "DTLB_END")),
+            "SH_MMU": set(self.window("SH_MMU_BASE", "SH_MMU_END")),
+        }.items():
+            self.assertFalse(win & block, f"VAIOMMU overlaps {name}")
+
     def test_l1_line128_reuses_existing_windows(self):
         # G4.2g.4 opt-in 128 B L1D line mode reports geometry/evidence through
         # the existing L1_V2 and SECTOR windows and allocates no new MMIO
@@ -2675,6 +2756,58 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(
             [a for a in used if 0x2940 <= a < 0x2980],
             "L1 line128 must not allocate new MMIO in 0x2940..0x297f")
+
+
+    def test_rop_full_window_disjoint(self):
+        # Batch 13 G6 full-width ROP breadth window occupies the assigned
+        # disjoint 0x2a00..0x2a3f free range (16 words, end 0x2a40).
+        win = set(self.window("ROP_FULL_BASE", "ROP_FULL_END"))
+        self.assertEqual(len(win), 0x40)
+        self.assertEqual(self.regs["ROP_FULL_BASE"], 0x2A00)
+        self.assertEqual(self.regs["ROP_FULL_CFG"], 0x2A00)
+        self.assertEqual(self.regs["ROP_FULL_CTL"], 0x2A04)
+        self.assertEqual(self.regs["ROP_FULL_BLEND0"], 0x2A08)
+        self.assertEqual(self.regs["ROP_FULL_BLEND3"], 0x2A14)
+        self.assertEqual(self.regs["ROP_FULL_CONST"], 0x2A18)
+        self.assertEqual(self.regs["ROP_FULL_PARTIAL"], 0x2A1C)
+        self.assertEqual(self.regs["ROP_FULL_RESOLVE"], 0x2A20)
+        self.assertEqual(self.regs["ROP_FULL_JOBS"], 0x2A24)
+        self.assertEqual(self.regs["ROP_FULL_REJECTS"], 0x2A3C)
+        self.assertEqual(self.regs["ROP_FULL_END"], 0x2A40)
+        self.assertTrue(all(0x2A00 <= a < 0x2A40 for a in win))
+        self.assertEqual(self.regs["ROP_FULL_BASE"], 0x2A00)
+        self.assertFalse(
+            [n for n, a in self.regs.items()
+             if not n.startswith("ROP_FULL") and not n.endswith("_END")
+             and a in win], "another register overlaps ROP_FULL")
+        self.assertEqual(self.regs["ROP_FULL_END"], 0x2A40)
+        self.assertGreaterEqual(self.regs["ROP_FULL_BASE"], 0x2A00)
+        self.assertLessEqual(self.regs["ROP_FULL_END"], 0x2A40)
+    def test_cq_multiring_window_disjoint(self):
+        # G7.4b scatter-gather multi-ring CQ writer/DMA in the assigned free
+        # reservation 0x2b40..0x2b7f (16 32-bit registers).
+        win = set(self.window("CQ_BASE", "CQ_END"))
+        self.assertEqual(len(win), 0x40)
+        self.assertEqual(self.regs["CQ_BASE"], 0x2B40)
+        self.assertEqual(self.regs["CQ_CAP"], 0x2B40)
+        self.assertEqual(self.regs["CQ_SG_CTL"], 0x2B7C)
+        self.assertEqual(self.regs["CQ_END"], 0x2B80)
+        self.assertEqual(self.regs["CQ_CAP_VALUE"], 0x00108401)
+        self.assertTrue(all(0x2B40 <= a < 0x2B80 for a in win))
+        for name, addr in self.regs.items():
+            if name.startswith("CQ_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps CQ window")
+        # Respect the assigned neighbour reservations/tails.
+        for lo, hi, owner in (
+            (0x2900, 0x2B40, "free pre-CQ tail"),
+            (0x2B80, 0x2C00, "free post-CQ tail"),
+        ):
+            self.assertFalse(win & set(range(lo, hi)),
+                             f"CQ window overlaps {owner}")
+        top = read(ROOT / "hw/src/main/scala/aurora/AuroraTop.scala")
+        self.assertIn("HostRegs.CQ_BASE", top)
+        self.assertIn("HostRegs.CQ_END", top)
 
 
 if __name__ == "__main__":

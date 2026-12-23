@@ -1,0 +1,41 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// S6.3 generic PhysicalStorageBuffer pointer graph kernel:
+//   * pointer load/store fields through linked nodes,
+//   * pointer variables/loops (LLVM pointer phis),
+//   * byte-exact RefBackend/RTL output with the range/alignment guard.
+// The companion bda_atomics.comp shader covers PhysicalStorageBuffer atomics
+// and CTA barriers so both fit the bounded 23-GPR SSA budget with robust
+// buffer access enabled.
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Node {
+    uint64_t next;   // @0 (next node address, or head for the tail)
+    uint value;      // @8
+    uint counter;    // @12
+};
+
+layout(set = 0, binding = 0, std430) buffer Root {
+    uint64_t head;
+} root;
+
+layout(set = 0, binding = 1, std430) buffer Out {
+    uint sum;
+} outb;
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+
+    // Pointer graph loop: chase four nodes; the pointer variable becomes a
+    // backend pointer phi across the loop header/branch edge.
+    Node cur = Node(root.head);
+    uint sum = 0u;
+    for (int i = 0; i < 4; ++i) {
+        sum += cur.value;
+        Node nxt = Node(cur.next);
+        cur = nxt;
+    }
+    if (lane == 0u) outb.sum = sum;
+}

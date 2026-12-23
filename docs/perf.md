@@ -798,6 +798,29 @@ cycles, early-Z on with 980 ez cycles and 1 Hi-Z tile; subpass 1 input
 attachment: raster 1,943 / FS 2,025 / ROP 917 cycles, early-Z off), plus
 917-cycle clear ROP jobs.
 
+Batch-13 rptmux S3.1–S3.5 keeps the MMIO map unchanged (no new window; free
+`0x2a40..0x2a7f` untouched). Dynamic viewport/scissor, partial render areas,
+1..8 subpasses, inherited secondary render area/viewport/scissor, partial
+multi-rectangle resolves and aliasing checks (S3.1/S3.2) add no ROP/CP draw
+command or register; partial RTL resolves use the existing ROP resolve job
+into a scratch destination plus exact rectangle copyback. S3.3 adds additive
+internal ASTC HDR RGBA16F descriptor IDs `64..77` (2D) and `78..91` (2D-slice
+volumes) with exact integer-LNS→binary16 conversion in the shared
+Python/RefBackend/RTL decoder; nearest-only 2D/volume `TEX`/`TLD` restrictions
+apply and BC6H/BC7 IDs `92..95` plus true 3D ASTC blocks remain loud
+rejections. S3.4 (`AURORA_PHYS_TMU=4`) adds four independent physical
+`TextureUnit` samplers with private caches and a deterministic round-robin
+single-outstanding memory arbiter; it reuses the existing `TMU_SLICE_*`
+window (`0x2160..0x21bf`) for per-TMU request/response/texel/fault/stall
+counters (slot `i` == physical TMU `i`) and exposes arbiter
+grant/wait/contention/starvation/max-wait-age evidence through the optional
+`physTmuStats` CU output used by the standalone bench rather than a new host
+window. S3.5 adds `AURORA_SHARED_HIER=1` for the combined shared L0T/L1T +
+L0I hierarchy and 8-requester cache wrappers with the default 4-port modules
+unchanged. Exact measured standalone/physical/scale-out numbers and default
+contract proofs are in docs/06 §9; these opt-in profiles are isolated from the
+default build directories and default smoke/G3/L1/L2/timing contracts.
+
 ### 3.6 Early-Z and Hi-Z pass (`0x14e0..0x14f4`, `0x150c..0x151c`, `0x15a0..0x15ac`, `0x15ec..0x15fc`, G6.3)
 
 The ROP's test-only early-Z pass has its own control/counter window. It sits at
@@ -1640,38 +1663,50 @@ claim; measured cycle deltas and byte-exact differentials are in
 [docs/06-verification.md](06-verification.md) §9. No new MMIO reservation is
 used; `0x2590..0x259f` remains free.
 
-The G6.5j.4b continuation adds the disjoint 20-register atomic colour RMW
-window inside the reserved free range `0x2540..0x259f` (`ROP_ATOM_BASE=0x2540`,
-`ROP_ATOM_END=0x2590`; `0x2590..0x25a0` remains free). `ROP_ATOM_CFG` reads
-`{op_mask=0xff, max_frags_per_group=4, version=1, format_mask=3,
-build_supported}` (`0x00ff0417` in the opt-in profile, `0` on a default
-build). `ROP_ATOM_CTL` bits `[1:0]` select `0` off/serial default (reset),
-`1` atomic RMW, `2/3` reserved; bits `[31:2]` are reserved. `ROP_ATOM_OP`
-bits `[1:0]` select format `0 RGBA8_UINT`, `1 R32_UINT`, `2/3` reserved;
-bits `[7:4]` select op `0 ADD`, `1 MIN`, `2 MAX`, `3 AND`, `4 OR`, `5 XOR`,
-`6 EXCH`, `7 CAS`, `8..15` reserved; bits `[3:2]` and `[31:8]` are reserved.
-Reserved/invalid mode/format/op/reserved-bit combinations in mode 1 fault 3
-before touching memory; mode 0 ignores format/op/reserved selectors. The 17
-per-job counters reset at each `ROP_START` and read zero on a default build or
-mode 0: `ROP_ATOM_JOBS`, `ROP_ATOM_FAST_JOBS` (at least one 4-fragment group),
-`ROP_ATOM_GROUPS`, `ROP_ATOM_FAST_FRAGS` (`4*groups`),
-`ROP_ATOM_SERIAL_FRAGS` (strict serial atomic path fragments),
-`ROP_ATOM_FALLBACK_JOBS`/`ROP_ATOM_FALLBACK_FRAGS` (unsupported-format/MSAA/
-clear/resolve/MRT/alpha jobs routed to the existing serial path; fallback
-fragments is the declared job count), `ROP_ATOM_LINE_LOADS` (unique line
-loads, including group lines loaded even for a zero mask),
-`ROP_ATOM_LINE_HITS` (same-group reused-line hits), `ROP_ATOM_LINE_WRITES`
-(dirty/touched line writebacks), `ROP_ATOM_HAZARD_GROUPS` (groups sharing a
-line or pixel), `ROP_ATOM_COLLISIONS` (groups with a same-pixel pair),
-`ROP_ATOM_UPDATES` (nonzero-mask RMW attempts), `ROP_ATOM_MASK_SKIPS`
-(zero-mask RMW skips), `ROP_ATOM_CAS_OK`/`ROP_ATOM_CAS_FAIL`, and
-`ROP_ATOM_REJECTS` (0/1 invalid/reserved atom selection). The opt-in profile
-builds the ROP with `AURORA_ROP_ATOM=1 scripts/build_sim.sh` into separate
-`build/rtl-rop-atom`/`build/rtl-blocks-rop-atom`/`build/obj_dir_rop_atom`
-directories; the default build keeps `ROP_ATOM_CFG.bit0=0`, reads zero in the
-window, ignores writes and leaves all cycles/ABI/pixels unchanged. The
-format/op semantics and exact serial/group/fallback contract are in
+The G6.5j.4b/batch-13 continuation adds the disjoint 20-register atomic
+colour RMW window inside the reserved free range `0x2540..0x259f`
+(`ROP_ATOM_BASE=0x2540`, `ROP_ATOM_END=0x2590`; `0x2590..0x25a0` remains
+free). `ROP_ATOM_CFG` reads `{op_mask=0xff, max_frags_per_group=4, version=1,
+format_mask=7 + extended format mask bits[31:24]=0x3f,
+build_supported}` (`0x3fff041f` in the opt-in profile, `0` on a default build). `ROP_ATOM_CTL` bits `[1:0]` select `0` off/serial default
+(reset), `1` atomic RMW, `2/3` reserved; bits `[31:2]` are reserved.
+`ROP_ATOM_OP` bits `[2:0]` select format `0 RGBA8_UINT`, `1 R32_UINT`,
+`2 R16_UINT`, `3 R32_SINT`, `4 R16_SINT`, `5` bounded `RGBA16F` raw 64-bit
+EXCH/CAS, `6/7` reserved; bits `[7:4]` select op `0 ADD`, `1 MIN`, `2 MAX`,
+`3 AND`, `4 OR`, `5 XOR`, `6 EXCH`, `7 CAS`, `8..15` reserved; bit 3 and
+`[31:8]` are reserved. Reserved/invalid encodings and unsupported mode-1
+attachment/job combinations (non-RGBA8 marker, MSAA, MRT, clear, early-Z/
+Hi-Z, resolve, alpha, RGBA16F non-EXCH/CAS ops) fault 3 before touching
+memory; mode 0 ignores format/op/reserved selectors. The 17 per-job counters
+reset at each `ROP_START` and read zero on a default build or mode 0:
+`ROP_ATOM_JOBS`, `ROP_ATOM_FAST_JOBS`, `ROP_ATOM_GROUPS`,
+`ROP_ATOM_FAST_FRAGS`, `ROP_ATOM_SERIAL_FRAGS`, `ROP_ATOM_FALLBACK_JOBS`/
+`FALLBACK_FRAGS` (kept for ABI compatibility and zero under batch-13 loud
+rejection), `ROP_ATOM_LINE_LOADS`/`LINE_HITS`/`LINE_WRITES`,
+`ROP_ATOM_HAZARD_GROUPS`, `ROP_ATOM_COLLISIONS`, `ROP_ATOM_UPDATES`,
+`ROP_ATOM_MASK_SKIPS`, `ROP_ATOM_CAS_OK`/`CAS_FAIL` and `ROP_ATOM_REJECTS`.
+The opt-in profile builds into separate `build/rtl-rop-atom*`/
+`build/obj_dir_rop_atom` directories; default builds keep the window zero/
+inert and all cycles/ABI/pixels unchanged. Exact semantics are in
 [docs/03-memory-model.md](03-memory-model.md) §4; evidence is in
+[docs/06-verification.md](06-verification.md) §9.
+
+Batch 13 adds the disjoint 16-register `ROP_FULL_*` window at
+`0x2a00..0x2a3c` (`END=0x2a40`, inside the assigned free `0x2a00..0x2a3f`
+range), gated by the existing opt-in `AURORA_ROP_WIDE` profile. `ROP_FULL_CFG`
+reads `0x00ff0181` on opt-in builds and `0` on default builds; default reads
+of the window are zero and writes are ignored while the ROP block ABI stays
+134 ports. `ROP_FULL_CTL` bits enable extended blend/logic (bit0),
+stencil-shadow early-Z/Hi-Z (bit1), row-band partial clear/resolve (bit2),
+attachment alias rejection (bit3) and the oct-lane 1x selector bits[5:4]
+(1 normal, 2 early-Z/Hi-Z, 3 reserved); reserved bits fault 3.
+`ROP_FULL_BLEND0..3`, `CONST`, `PARTIAL` and `RESOLVE` hold the per-target
+blend/logic matrix, RGBA8 constant, row-band rectangle and resolve sample
+mask/skip-zero bit. Seven per-job counters
+(`JOBS/GROUPS/FAST_FRAGS/FALLBACK_FRAGS/HAZARDS/COLLISIONS/REJECTS`) report
+the new paths; the 8x MSAA normal MRT path continues to use `ROP_WIDE4_*`
+counters. Exact window fields and semantics are in
+[docs/03-memory-model.md](03-memory-model.md) §4 and evidence in
 [docs/06-verification.md](06-verification.md) §9.
 
 ### 3.20 G3.2/G3.1b banked register file / operand collector window (`0x20a0..0x20d4`)
@@ -2822,3 +2857,35 @@ integrated differential `tests/run_policy_hint_sim.py`.
 Limits: bounded master-request emission only; no shader ISA/compiler
 instruction encoding or per-command descriptor policy field, no new L1 hint
 path, and no claim about silicon bandwidth.
+
+### 3.29 S5.x coarse memfabric evidence/control window (`0x2ac0..0x2aff`)
+
+The disjoint 16-word `FABRIC_*` window is populated only by the opt-in
+`AuroraConfig.memFabric` / `AURORA_MEMFABRIC=1` profile; default builds read
+zero and ignore writes. It is the assigned free reservation `0x2ac0..0x2aff`
+(end `0x2b00`), disjoint from L2X/MEMCTL/MEMHINT/COH_IO and all earlier
+windows (`tests/test_host_regs.py`).
+
+| Offset | Name | R/W | Meaning |
+|---|---|---|---|
+| `0x2ac0` | `FABRIC_CAP` | RO | `[4:0]` five slice-built flags, `[11:8]` version 1; value `0x0000011f` |
+| `0x2ac4` | `FABRIC_CTL` | RW | bit0 fabric snoop mode, bit1 general class-2 compression enable (reset = build flag), bit2 clear sticky fault/meta-fault W1P, bit3 inject metadata parity fault at `FABRIC_COMP_ADDR` W1P; `[31:4]` reserved reject; read bit2 = sticky control fault |
+| `0x2ac8` | `FABRIC_STATUS` | RO | bit0 MEMCTL busy, bit1 refresh active, `[7:4]` open-row mask, bit8 snoop active, bit9 L1 write-back built, bit10 fabric mode, bit16 sticky fabric fault |
+| `0x2acc` | `FABRIC_FAULTS` | RO | rejected FABRIC control writes + compressed metadata faults |
+| `0x2ad0` | `FABRIC_LAST` | RO | last rejected raw control word |
+| `0x2ad4` | `FABRIC_SNOOP_ADDR_LO` | RW | snoop line address `[31:0]` |
+| `0x2ad8` | `FABRIC_SNOOP_ADDR_HI` | RW | snoop line address `[39:32]`; `[31:8]` reserved reject |
+| `0x2adc` | `FABRIC_MEMCTL_PACK` | RO | `[7:0]` peak outstanding, `[15:8]` max queue, `[23:16]` reordered grants low8, `[31:24]` fairness picks low8 |
+| `0x2ae0` | `FABRIC_MEMCTL_BANK_WAIT` | RO | cycles requests waited on a busy bank |
+| `0x2ae4` | `FABRIC_SNOOPS` | RO | clean fabric SNOOP commands completed |
+| `0x2ae8` | `FABRIC_POLICY_EMITS` | RO | L2 sideband-carrying requests (mirrors shader policy emission in this profile) |
+| `0x2aec` | `FABRIC_L1_WRITEBACKS` | RO | summed L1D writeback requests (all CUs) |
+| `0x2af0` | `FABRIC_L1_EVICTIONS` | RO | summed dirty L1D eviction writebacks |
+| `0x2af4` | `FABRIC_COMP_GENERAL` | RO | general class-2 compressed writes absorbed by the sidecar |
+| `0x2af8` | `FABRIC_COMP_FAULTS` | RO | compressed-backing metadata corruption faults |
+| `0x2afc` | `FABRIC_COMP_ADDR` | RW | metadata-injection target address low 32 bits |
+
+All other controls use the existing windows: `MEMCTL_*` (S5.1 capability
+`[27:24]=4`), `COH_IO_*` (S5.2 cmd 3 SNOOP in fabric mode and `FABRIC_SNOOPS`),
+`L2X_*` (sideband/compressed counters), `L2_POLICY_CTL`, `L2_ECC_*` and
+`MEMHINT_*` remain the evidence surfaces; no existing window is redefined.

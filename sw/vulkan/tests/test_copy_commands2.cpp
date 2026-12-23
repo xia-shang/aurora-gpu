@@ -1299,6 +1299,137 @@ bool test_resolve_image2(Ctx& ctx, uint32_t samples,
     return true;
 }
 
+// G6.9g.4 partial/unmatched resolve breadth across all four ROP colour
+// formats: multiple non-overlapping source/destination rectangles, exact
+// per-format per-field average, destination pixels outside the regions
+// untouched, and a clean RefBackend/RTL dump.
+bool test_resolve_partial_formats(Ctx& ctx, std::vector<uint8_t>& dump) {
+    struct Case {
+        VkFormat fmt;
+        const char* name;
+    };
+    const Case cases[] = {
+        {VK_FORMAT_R8G8B8A8_UNORM, "RGBA8"},
+        {VK_FORMAT_R8G8B8A8_SRGB, "sRGB8"},
+        {VK_FORMAT_A2B10G10R10_UNORM_PACK32, "RGB10A2"},
+        {VK_FORMAT_R16G16B16A16_UNORM, "RGBA16"},
+    };
+    auto bpp_of = [](VkFormat f) -> uint32_t {
+        return f == VK_FORMAT_R16G16B16A16_UNORM ? 8u : 4u;
+    };
+    bool all_ok = true;
+    for (const Case& cse : cases) {
+        const uint32_t bpp = bpp_of(cse.fmt);
+        Image src{}, dst{};
+        if (!create_image(ctx, VK_IMAGE_TYPE_2D, cse.fmt, 8, 8, 1, 1, 1,
+                          VK_SAMPLE_COUNT_4_BIT,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &src) ||
+            !create_image(ctx, VK_IMAGE_TYPE_2D, cse.fmt, 8, 8, 1, 1, 1,
+                          VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                          &dst)) {
+            destroy_image(ctx, &dst);
+            destroy_image(ctx, &src);
+            return false;
+        }
+        std::memset(dst.mapped, 0xCC, dst.size);
+        for (uint32_t y = 0; y < 8; ++y)
+            for (uint32_t x = 0; x < 8; ++x)
+                for (uint32_t s = 0; s < 4; ++s)
+                    for (uint32_t b = 0; b < bpp; ++b)
+                        src.mapped[(y * 8 * 4 + x * 4 + s) * bpp + b] =
+                            static_cast<uint8_t>((x * 31 + y * 17 + s * 53 +
+                                                  b * 23 + 7) & 0xFF);
+        VkImageResolve2 regs[2]{};
+        for (auto& r : regs) {
+            r.sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2;
+            r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.extent.depth = 1;
+        }
+        regs[0].srcOffset = {1, 1, 0};
+        regs[0].dstOffset = {4, 2, 0};
+        regs[0].extent = {3, 2, 1};
+        regs[1].srcOffset = {5, 4, 0};
+        regs[1].dstOffset = {0, 0, 0};
+        regs[1].extent = {2, 2, 1};
+        VkResolveImageInfo2 info{};
+        info.sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2;
+        info.srcImage = src.image;
+        info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        info.dstImage = dst.image;
+        info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        info.regionCount = 2;
+        info.pRegions = regs;
+        bool ok = begin_cb(ctx);
+        vkCmdResolveImage2(ctx.cb, &info);
+        ok = ok && end_submit(ctx);
+        std::vector<uint8_t> want(dst.size, 0xCC);
+        auto average_pixel = [&](uint32_t sx, uint32_t sy,
+                                 uint8_t* out) {
+            const uint8_t* base = src.mapped + (sy * 8 + sx) * 4 * bpp;
+            if (cse.fmt == VK_FORMAT_R16G16B16A16_UNORM) {
+                uint32_t ch[4] = {0, 0, 0, 0};
+                for (uint32_t s = 0; s < 4; ++s) {
+                    uint16_t v[4]{};
+                    std::memcpy(v, base + s * 8, 8);
+                    for (int q = 0; q < 4; ++q) ch[q] += v[q];
+                }
+                uint16_t o[4]{};
+                for (int q = 0; q < 4; ++q)
+                    o[q] = static_cast<uint16_t>((ch[q] + 2) / 4);
+                std::memcpy(out, o, 8);
+            } else if (cse.fmt ==
+                       VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+                uint32_t outw = 0;
+                for (int f = 0; f < 4; ++f) {
+                    const int off = f == 3 ? 30 : f * 10;
+                    const uint32_t mask = f == 3 ? 3u : 0x3FFu;
+                    uint32_t sum = 0;
+                    for (uint32_t s = 0; s < 4; ++s) {
+                        uint32_t w = 0;
+                        std::memcpy(&w, base + s * 4, 4);
+                        sum += (w >> off) & mask;
+                    }
+                    outw |= (((sum + 2) / 4) & mask) << off;
+                }
+                std::memcpy(out, &outw, 4);
+            } else {
+                for (uint32_t b = 0; b < 4; ++b) {
+                    uint32_t sum = 0;
+                    for (uint32_t s = 0; s < 4; ++s)
+                        sum += base[s * 4 + b];
+                    out[b] = static_cast<uint8_t>((sum + 2) / 4);
+                }
+            }
+        };
+        for (const auto& r : regs)
+            for (uint32_t y = 0; y < r.extent.height; ++y)
+                for (uint32_t x = 0; x < r.extent.width; ++x)
+                    average_pixel(static_cast<uint32_t>(r.srcOffset.x) + x,
+                                  static_cast<uint32_t>(r.srcOffset.y) + y,
+                                  want.data() +
+                                      ((static_cast<uint32_t>(r.dstOffset.y) + y) *
+                                           8 +
+                                       static_cast<uint32_t>(r.dstOffset.x) + x) *
+                                          bpp);
+        const bool exact =
+            ok && std::memcmp(dst.mapped, want.data(), want.size()) == 0;
+        EXPECT(exact, (std::string("partial resolve exact ") + cse.name).c_str());
+        if (!exact) {
+            std::fprintf(stderr, "FAIL: partial resolve %s\n", cse.name);
+            all_ok = false;
+        }
+        if (ok) append_dump(dump, dst.mapped, dst.size);
+        destroy_image(ctx, &dst);
+        destroy_image(ctx, &src);
+    }
+    if (all_ok)
+        ::printf("ok   partial resolve matrix: RGBA8/sRGB/RGB10A2/RGBA16 "
+                 "multi-rect exact, outside untouched\n");
+    return all_ok;
+}
+
 // ---------------- copy2 <-> RTL compute interop ----------------------------
 struct StoragePipeline {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
@@ -1509,6 +1640,7 @@ bool run_positive() {
     ok = test_blit_image2(ctx, dump) && ok;
     ok = test_resolve_image2(ctx, 4, dump) && ok;
     ok = test_resolve_image2(ctx, 8, dump) && ok;
+    ok = test_resolve_partial_formats(ctx, dump) && ok;
     ok = test_copy_compute_interop(ctx, dump) && ok;
     ok = test_bc_partial_copies(ctx, dump) && ok;
     const char* out = std::getenv("AURORA_VK_COPY2_OUT");
@@ -2397,13 +2529,23 @@ bool run_negative() {
         bad = info;
         bad.srcImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         vkCmdResolveImage2(ctx.cb, &bad);
+        bad = info;
+        bad.dstImage = fourx.image;  // source/destination alias rejected
+        vkCmdResolveImage2(ctx.cb, &bad);
         VkImageResolve2 sub = r;
-        sub.extent = {4, 4, 1};
+        sub.srcOffset = {5, 0, 0};  // out of bounds with full extent
         bad = info;
         bad.pRegions = &sub;
-        vkCmdResolveImage2(ctx.cb, &bad);  // partial extent
+        vkCmdResolveImage2(ctx.cb, &bad);
         sub = r;
-        sub.srcOffset = {1, 0, 0};
+        sub.extent = {9, 9, 1};  // out of bounds
+        bad = info;
+        bad.pRegions = &sub;
+        vkCmdResolveImage2(ctx.cb, &bad);
+        sub = r;
+        sub.srcOffset = {1, 0, 0};  // negative/out of range destination offset
+        sub.dstOffset = {-1, 0, 0};
+        bad = info;
         bad.pRegions = &sub;
         vkCmdResolveImage2(ctx.cb, &bad);
         sub = r;
@@ -2415,6 +2557,16 @@ bool run_negative() {
         bad.regionCount = 2;
         bad.pRegions = pair;
         vkCmdResolveImage2(ctx.cb, &bad);  // overlapping full-image regions
+        VkImageResolve2 ov[2] = {r, r};
+        ov[0].extent = {4, 4, 1};
+        ov[0].dstOffset = {0, 0, 0};
+        ov[1].srcOffset = {2, 2, 0};
+        ov[1].extent = {4, 4, 1};
+        ov[1].dstOffset = {2, 2, 0};
+        bad = info;
+        bad.regionCount = 2;
+        bad.pRegions = ov;
+        vkCmdResolveImage2(ctx.cb, &bad);  // overlapping partial regions
         UnsupportedPNext chain{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
                                nullptr, 5};
         bad = info;

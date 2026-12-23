@@ -108,6 +108,7 @@ struct Kernel {
     std::vector<uint8_t> constants;   // constant bank (KERNEL_CONST_BANK_BYTES)
     uint32_t smem_bytes = 0;
     uint32_t num_gprs = 32;           // AISA v1: 32 GPRs per lane
+    uint32_t lanes = 32;              // 32 default or opt-in 64 (wave64)
     uint64_t max_instructions = 50'000'000;
     LaunchConfig launch;
     std::string listing;  // optional human-readable disassembly (diagnostics)
@@ -251,17 +252,21 @@ constexpr uint32_t TEXTURE_FORMAT_ASTC_12X12_SRGB = 43;
 // G6.6r.2 bounded non-standard 2D ASTC footprints: even UNORM, odd sRGB.
 // 44/45 6x4, 46/47 4x6, 48/49 7x5, 50/51 8x7, 52/53 9x8, 54/55 9x9,
 // 56/57 11x9, 58/59 11x11.  Descriptor IDs 60..63 are reserved/rejected.
-// G6.6r.6 additive internal ASTC HDR RGBA16F formats: IDs 64..77 select the
-// 14 standard 2D footprints (64=4x4, 65=6x6, 66=8x8, 67=5x4, 68=5x5,
-// 69=6x5, 70=8x5, 71=8x6, 72=10x5, 73=10x6, 74=10x8, 75=10x10, 76=12x10,
-// 77=12x12).  They are decoded with the HDR profile and sampled as exact
-// binary16->binary32 float values in a bounded 2D nearest TEX/TLD slice
-// (one mip, no sRGB/trilinear/anisotropy/compare/array/cube/volume/bit31
-// profile flag); unsupported combinations fault/reject code 1 loudly.  They
-// are internal descriptor IDs, not Vulkan VkFormat tokens.
-constexpr uint32_t TEXTURE_FORMAT_ASTC_4X4_HDR_RGBA16F = 64;
-constexpr uint32_t TEXTURE_FORMAT_ASTC_12X12_HDR_RGBA16F = 77;
-constexpr uint32_t TEXTURE_FORMAT_MAX = 77;
+// G6.9g/rptmux additive internal ASTC HDR RGBA16F IDs: 64..77 select the 14
+// standard 2D footprints (64=4x4 ... 77=12x12) as nearest 2D RGBA16F
+// surfaces; 78..91 select the same footprints as bounded 2D-slice HDR
+// RGBA16F volumes.  They are internal descriptor IDs, not Vulkan VkFormat
+// tokens.  BC6H/BC7 IDs 92..95 are outside the bounded subset and are
+// rejected loudly (no vendor tables/decoders).
+constexpr uint32_t TEXTURE_FORMAT_ASTC_HDR_F16_BASE = 64;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_HDR_F16_MAX = 77;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_HDR_F16_VOLUME_BASE = 78;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_HDR_F16_VOLUME_MAX = 91;
+constexpr uint32_t TEXTURE_FORMAT_BC6H_UF16 = 92;
+constexpr uint32_t TEXTURE_FORMAT_BC6H_SF16 = 93;
+constexpr uint32_t TEXTURE_FORMAT_BC7_UNORM = 94;
+constexpr uint32_t TEXTURE_FORMAT_BC7_SRGB = 95;
+constexpr uint32_t TEXTURE_FORMAT_MAX = 91;
 
 constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
 constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
@@ -935,17 +940,22 @@ constexpr uint32_t STORAGE_IMAGE_ROW_PITCH = 0x10;  // u32 bytes/row (mip 0)
 constexpr uint32_t STORAGE_IMAGE_FORMAT = 0x14;     // u32 see FORMAT_* below
 constexpr uint32_t STORAGE_IMAGE_FLAGS = 0x18;      // u32 reserved, must be 0
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_UNORM = 0;
-// Reserved/legacy formats that remain deliberately rejected.
+// Formats the storage-image path deliberately rejects: RGBA32F and the
+// remaining matrix stay encoded as unsupported format IDs.
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA32F = 1;
-// G5.xa/G5.xc: 32-bit integer and packed 16-bit float storage images.
+// S6.1: RGBA8_UINT/RGBA8_SINT 8-bit integer component formats (load/store
+// only, no image atomics).  Dimension-1 format ID 2 is added to the layout.
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_UINT = 2;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_R32_UINT = 3;
+// G5.xc: signed 32-bit integer load/store and packed IEEE binary16 RGBA
+// load/store.  S6.1 adds signed R32_SINT image atomics; descriptor IDs 4..6
+// extend the existing 32-byte descriptor without changing its layout.
 constexpr uint32_t STORAGE_IMAGE_FORMAT_R32_SINT = 4;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA16F = 5;
-// Batch-14 format matrix: packed 8-bit signed, raw 32-bit float and packed
-// 16-bit signed/unsigned integer storage images.  Descriptor IDs 6..9 extend
-// the existing 32-byte descriptor without changing its layout.
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_SINT = 6;
+// Batch-14 format matrix: raw 32-bit float and packed 16-bit signed/unsigned
+// integer storage images.  Descriptor IDs 7..9 extend the existing 32-byte
+// descriptor without changing its layout.
 constexpr uint32_t STORAGE_IMAGE_FORMAT_R32_SFLOAT = 7;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA16_UINT = 8;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA16_SINT = 9;

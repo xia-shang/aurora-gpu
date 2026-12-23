@@ -1,0 +1,1302 @@
+// P4/P5 pipeline, layout, descriptor, format and feature-query negative
+// validation matrix.  Every unsupported form must fail loudly with the
+// expected VkResult and leave no newly created object behind.
+#include <vulkan/vulkan.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+extern "C" int aurora_icd_live_objects(void);
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT(cond, msg)                                                   \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__,       \
+                         __LINE__);                                         \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+#define EXPECT_RESULT(expr, want, msg)                                      \
+    do {                                                                    \
+        VkResult _r = (expr);                                               \
+        if (_r != (want)) {                                                 \
+            std::fprintf(stderr, "FAIL: %s: %s -> %d (expected %d) "         \
+                                 "(%s:%d)\n", msg, #expr,                    \
+                         static_cast<int>(_r), static_cast<int>(want),       \
+                         __FILE__, __LINE__);                               \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+std::vector<uint8_t> read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                std::istreambuf_iterator<char>());
+}
+
+struct Ctx {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+
+    bool init() {
+        EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        EXPECT_RESULT(vkCreateInstance(&ici, nullptr, &instance), VK_SUCCESS,
+                      "vkCreateInstance");
+        uint32_t count = 0;
+        vkEnumeratePhysicalDevices(instance, &count, nullptr);
+        EXPECT(count == 1, "exactly one physical device");
+        vkEnumeratePhysicalDevices(instance, &count, &phys);
+        VkPhysicalDeviceFeatures f{};
+        f.occlusionQueryPrecise = VK_TRUE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.pEnabledFeatures = &f;
+        EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &device),
+                      VK_SUCCESS, "vkCreateDevice");
+        vkGetDeviceQueue(device, 0, 0, &queue);
+        return device != VK_NULL_HANDLE;
+    }
+    void destroy() {
+        if (device) vkDestroyDevice(device, nullptr);
+        if (instance) vkDestroyInstance(instance, nullptr);
+    }
+};
+
+VkShaderModule load_shader(Ctx& ctx, const std::string& name) {
+    auto blob = read_file(std::string(AURORA_SPV_DIR) + "/" + name);
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (blob.empty()) {
+        ++g_failures;
+        return m;
+    }
+    VkShaderModuleCreateInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    si.codeSize = blob.size();
+    si.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+    if (vkCreateShaderModule(ctx.device, &si, nullptr, &m) != VK_SUCCESS) {
+        ++g_failures;
+        return VK_NULL_HANDLE;
+    }
+    return m;
+}
+
+bool test_device_and_queries(Ctx& ctx) {
+    // Extension/proc query: transform feedback/geometry/tessellation absent.
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                             exts.data());
+        for (const auto& e : exts) {
+            EXPECT(std::strcmp(e.extensionName, "VK_EXT_transform_feedback") !=
+                       0,
+                   "transform feedback extension not advertised");
+        }
+        EXPECT(vkGetDeviceProcAddr(ctx.device,
+                                   "vkCmdBindTransformFeedbackBuffersEXT") ==
+                   nullptr,
+               "transform feedback entry point is not exposed");
+    }
+    // Feature queries: unsupported optional features remain false.
+    {
+        VkPhysicalDeviceFeatures f{};
+        vkGetPhysicalDeviceFeatures(ctx.phys, &f);
+        EXPECT(f.geometryShader == VK_FALSE &&
+                   f.tessellationShader == VK_FALSE &&
+                   f.shaderFloat64 == VK_FALSE &&
+                   f.shaderInt16 == VK_FALSE &&
+                   f.sparseBinding == VK_FALSE &&
+                   f.shaderStorageImageExtendedFormats == VK_TRUE,
+               "feature query reports implemented/unsupported core features "
+               "truthfully");
+    }
+    // Format property and image-format queries.
+    {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(ctx.phys,
+                                            VK_FORMAT_R32G32B32A32_SFLOAT, &fp);
+        EXPECT(fp.linearTilingFeatures == 0 && fp.optimalTilingFeatures == 0 &&
+                   fp.bufferFeatures == 0,
+               "unsupported image format reports zero features");
+        vkGetPhysicalDeviceFormatProperties(ctx.phys,
+                                            VK_FORMAT_R8G8B8A8_UNORM, &fp);
+        EXPECT((fp.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+                   (fp.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT),
+               "supported RGBA8 format reports attachment/storage features");
+        VkImageFormatProperties ifp{};
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0,
+                &ifp),
+            VK_ERROR_FORMAT_NOT_SUPPORTED,
+            "optimal tiling image format query rejected");
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_LINEAR, 0, 0, &ifp),
+            VK_ERROR_FORMAT_NOT_SUPPORTED,
+            "zero-usage image format query rejected");
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                VK_IMAGE_CREATE_SPARSE_BINDING_BIT, &ifp),
+            VK_ERROR_FORMAT_NOT_SUPPORTED,
+            "unsupported image create flags query rejected");
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0,
+                &ifp),
+            VK_SUCCESS, "supported image format query accepted");
+        VkPhysicalDeviceImageFormatInfo2 ifi{};
+        ifi.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        ifi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ifi.type = VK_IMAGE_TYPE_2D;
+        ifi.tiling = VK_IMAGE_TILING_LINEAR;
+        ifi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkImageFormatProperties2 ifp2{};
+        ifp2.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        EXPECT_RESULT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                                &ifp2),
+                      VK_SUCCESS, "image format properties2 accepted");
+        ifi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        EXPECT_RESULT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                                &ifp2),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "bad image format info2 sType rejected");
+        ifi.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        VkBaseInStructure bad_chain{};
+        bad_chain.sType = static_cast<VkStructureType>(0x7fff0001);
+        ifi.pNext = &bad_chain;
+        EXPECT_RESULT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                                &ifp2),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unsupported image format info2 pNext rejected");
+        ifi.pNext = nullptr;
+        ifp2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        EXPECT_RESULT(vkGetPhysicalDeviceImageFormatProperties2(ctx.phys, &ifi,
+                                                                &ifp2),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "bad image format output sType rejected");
+    }
+    // Device creation negatives.
+    {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo base{};
+        base.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        base.queueCreateInfoCount = 1;
+        base.pQueueCreateInfos = &qci;
+        const char* bad_ext[] = {"VK_EXT_transform_feedback"};
+        VkDeviceCreateInfo d = base;
+        d.enabledExtensionCount = 1;
+        d.ppEnabledExtensionNames = bad_ext;
+        VkDevice dev = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &d, nullptr, &dev),
+                      VK_ERROR_EXTENSION_NOT_PRESENT,
+                      "unsupported device extension rejected");
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.features.tessellationShader = VK_TRUE;
+        d = base;
+        d.pNext = &f2;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &d, nullptr, &dev),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unsupported core feature rejected");
+        VkPhysicalDeviceTransformFeedbackFeaturesEXT tf{};
+        tf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT;
+        tf.transformFeedback = VK_TRUE;
+        f2.features = {};
+        f2.pNext = &tf;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &d, nullptr, &dev),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "transform feedback pNext rejected");
+        VkPhysicalDeviceRobustness2FeaturesEXT rob2{};
+        rob2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+        rob2.robustBufferAccess2 = VK_TRUE;
+        f2.pNext = &rob2;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &d, nullptr, &dev),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "robustness2 feature without extension rejected");
+        VkPhysicalDeviceConditionalRenderingFeaturesEXT cond{};
+        cond.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+        cond.conditionalRendering = VK_TRUE;
+        f2.pNext = &cond;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &d, nullptr, &dev),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "conditional rendering feature without extension "
+                      "rejected");
+    }
+    return true;
+}
+
+bool test_buffer_image_sampler(Ctx& ctx) {
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = 64;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    {
+        VkBufferCreateInfo b = bci;
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        EXPECT_RESULT(vkCreateBuffer(ctx.device, &b, nullptr, &buf),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "buffer bad sType rejected");
+        b = bci;
+        b.pNext = reinterpret_cast<const void*>(&bci);
+        EXPECT_RESULT(vkCreateBuffer(ctx.device, &b, nullptr, &buf),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "buffer pNext rejected");
+        b = bci;
+        b.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+        EXPECT_RESULT(vkCreateBuffer(ctx.device, &b, nullptr, &buf),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "buffer flags rejected");
+        b = bci;
+        b.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        EXPECT_RESULT(vkCreateBuffer(ctx.device, &b, nullptr, &buf),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "concurrent buffer sharing rejected");
+        b = bci;
+        b.usage = 0;
+        EXPECT_RESULT(vkCreateBuffer(ctx.device, &b, nullptr, &buf),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "zero buffer usage rejected");
+        b = bci;
+        b.usage = VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+        EXPECT_RESULT(vkCreateBuffer(ctx.device, &b, nullptr, &buf),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unsupported buffer usage rejected");
+        b = bci;
+        b.size = 0;
+        EXPECT_RESULT(vkCreateBuffer(ctx.device, &b, nullptr, &buf),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "zero-sized buffer rejected");
+    }
+    VkImage img = VK_NULL_HANDLE;
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {8, 4, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_LINEAR;
+    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    {
+        VkImageCreateInfo i = ici;
+        i.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &i, nullptr, &img),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "image bad sType rejected");
+        i = ici;
+        i.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &i, nullptr, &img),
+                      VK_ERROR_FORMAT_NOT_SUPPORTED,
+                      "unsupported image format rejected");
+        i = ici;
+        i.tiling = VK_IMAGE_TILING_OPTIMAL;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &i, nullptr, &img),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "optimal image tiling rejected");
+        i = ici;
+        i.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &i, nullptr, &img),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "concurrent image sharing rejected");
+        i = ici;
+        i.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &i, nullptr, &img),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "sparse image flag rejected");
+    }
+    // Valid image for view negatives.
+    EXPECT_RESULT(vkCreateImage(ctx.device, &ici, nullptr, &img), VK_SUCCESS,
+                  "valid image created");
+    VkImageView view = VK_NULL_HANDLE;
+    VkImageViewCreateInfo vci{};
+    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.image = img;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    {
+        VkImageViewCreateInfo v = vci;
+        v.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        EXPECT_RESULT(vkCreateImageView(ctx.device, &v, nullptr, &view),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "image view bad sType rejected");
+        v = vci;
+        v.flags = static_cast<VkImageViewCreateFlags>(0x100);
+        EXPECT_RESULT(vkCreateImageView(ctx.device, &v, nullptr, &view),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "image view flags rejected");
+        v = vci;
+        v.pNext = reinterpret_cast<const void*>(&vci);
+        EXPECT_RESULT(vkCreateImageView(ctx.device, &v, nullptr, &view),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "image view pNext rejected");
+        v = vci;
+        v.format = VK_FORMAT_R32_UINT;
+        EXPECT_RESULT(vkCreateImageView(ctx.device, &v, nullptr, &view),
+                      VK_ERROR_FORMAT_NOT_SUPPORTED,
+                      "image view format mismatch rejected");
+    }
+    VkSampler sampler = VK_NULL_HANDLE;
+    VkSamplerCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sci.magFilter = VK_FILTER_NEAREST;
+    sci.minFilter = VK_FILTER_NEAREST;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    {
+        VkSamplerCreateInfo s = sci;
+        s.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        EXPECT_RESULT(vkCreateSampler(ctx.device, &s, nullptr, &sampler),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "sampler bad sType rejected");
+        s = sci;
+        s.pNext = reinterpret_cast<const void*>(&sci);
+        EXPECT_RESULT(vkCreateSampler(ctx.device, &s, nullptr, &sampler),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "sampler pNext rejected");
+        s = sci;
+        s.flags = static_cast<VkSamplerCreateFlags>(0x1);
+        EXPECT_RESULT(vkCreateSampler(ctx.device, &s, nullptr, &sampler),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "sampler flags rejected");
+        s = sci;
+        s.magFilter = VK_FILTER_LINEAR;
+        EXPECT_RESULT(vkCreateSampler(ctx.device, &s, nullptr, &sampler),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "sampler mag/min mismatch rejected");
+        s = sci;
+        s.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+        EXPECT_RESULT(vkCreateSampler(ctx.device, &s, nullptr, &sampler),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unsupported sampler address mode rejected");
+        s = sci;
+        s.anisotropyEnable = VK_TRUE;
+        s.maxAnisotropy = 16.0f;
+        EXPECT_RESULT(vkCreateSampler(ctx.device, &s, nullptr, &sampler),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "sampler anisotropy above 8 rejected");
+    }
+    {
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        VkFence fence = VK_NULL_HANDLE;
+        fci.flags = static_cast<VkFenceCreateFlags>(0x4);
+        EXPECT_RESULT(vkCreateFence(ctx.device, &fci, nullptr, &fence),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "fence unknown flags rejected");
+        fci.flags = 0;
+        fci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        EXPECT_RESULT(vkCreateFence(ctx.device, &fci, nullptr, &fence),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "fence bad sType rejected");
+        VkEventCreateInfo eci{};
+        eci.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+        VkEvent event = VK_NULL_HANDLE;
+        eci.flags = static_cast<VkEventCreateFlags>(1);
+        EXPECT_RESULT(vkCreateEvent(ctx.device, &eci, nullptr, &event),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "event flags rejected");
+        VkQueryPoolCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qci.queryType = VK_QUERY_TYPE_OCCLUSION;
+        qci.queryCount = 1;
+        qci.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT;
+        VkQueryPool qp = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateQueryPool(ctx.device, &qci, nullptr, &qp),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "pipeline statistics query pool rejected");
+        qci.pipelineStatistics = 0;
+        qci.queryType = static_cast<VkQueryType>(99);
+        EXPECT_RESULT(vkCreateQueryPool(ctx.device, &qci, nullptr, &qp),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unsupported query type rejected");
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.queueFamilyIndex = 0;
+        cpci.flags = static_cast<VkCommandPoolCreateFlags>(0x8);
+        VkCommandPool cp = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateCommandPool(ctx.device, &cpci, nullptr, &cp),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "command pool unknown flags rejected");
+        VkSamplerCreateInfo bad_s = sci;
+        bad_s.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        EXPECT_RESULT(vkCreateSampler(ctx.device, &bad_s, nullptr, &sampler),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "sampler bad sType rejected (second)");
+    }
+    {
+        VkShaderModuleCreateInfo smci{};
+        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        uint32_t word = 0x07230203u;
+        smci.codeSize = 4;
+        smci.pCode = &word;
+        VkShaderModule sm = VK_NULL_HANDLE;
+        smci.flags = 1;
+        EXPECT_RESULT(vkCreateShaderModule(ctx.device, &smci, nullptr, &sm),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "shader module flags rejected");
+        smci.flags = 0;
+        smci.pNext = reinterpret_cast<const void*>(&smci);
+        EXPECT_RESULT(vkCreateShaderModule(ctx.device, &smci, nullptr, &sm),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "shader module pNext rejected");
+        smci.pNext = nullptr;
+        smci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        EXPECT_RESULT(vkCreateShaderModule(ctx.device, &smci, nullptr, &sm),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "shader module bad sType rejected");
+    }
+    if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+    if (view) vkDestroyImageView(ctx.device, view, nullptr);
+    if (img) vkDestroyImage(ctx.device, img, nullptr);
+    if (buf) vkDestroyBuffer(ctx.device, buf, nullptr);
+    return true;
+}
+
+bool test_layout_descriptors(Ctx& ctx) {
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayoutBinding bind{};
+    bind.binding = 0;
+    bind.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bind.descriptorCount = 1;
+    bind.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 1;
+    sli.pBindings = &bind;
+    EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr, &dsl),
+                  VK_SUCCESS, "valid descriptor set layout");
+    {
+        VkDescriptorSetLayoutCreateInfo s = sli;
+        s.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        VkDescriptorSetLayout l = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "descriptor layout bad sType rejected");
+        s = sli;
+        s.flags = 1;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "descriptor layout flags rejected");
+        s = sli;
+        s.pNext = reinterpret_cast<const void*>(&sli);
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "descriptor layout pNext rejected");
+        s = sli;
+        s.pBindings = nullptr;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "descriptor layout null bindings rejected");
+        VkDescriptorSetLayoutBinding b = bind;
+        b.stageFlags = 0;
+        s = sli;
+        s.pBindings = &b;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "descriptor binding zero stageFlags rejected");
+        b = bind;
+        b.stageFlags = VK_SHADER_STAGE_GEOMETRY_BIT;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "descriptor binding geometry stage rejected");
+        b = bind;
+        b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "descriptor binding unsupported type rejected");
+        b = bind;
+        b.descriptorCount = 0;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "descriptor binding zero count rejected");
+        b = bind;
+        VkSampler dummy = VK_NULL_HANDLE;
+        b.pImmutableSamplers = &dummy;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "immersive sampler rejected");
+        b = bind;
+        VkDescriptorSetLayoutBinding dup[2] = {bind, bind};
+        s.bindingCount = 2;
+        s.pBindings = dup;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate descriptor binding rejected");
+        b = bind;
+        VkDescriptorSetLayoutBindingFlagsCreateInfo bf{};
+        bf.sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        bf.bindingCount = 1;
+        VkDescriptorBindingFlags flag =
+            VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+        bf.pBindingFlags = &flag;
+        s = sli;
+        s.pBindings = &b;
+        s.pNext = &bf;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "variable count on non-array binding rejected");
+        flag = static_cast<VkDescriptorBindingFlags>(0x20);
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unsupported descriptor binding flag rejected");
+    }
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcr.offset = 0;
+    pcr.size = 8;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pcr;
+    EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout),
+                  VK_SUCCESS, "valid pipeline layout created");
+    {
+        VkPipelineLayoutCreateInfo p = pli;
+        p.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        VkPipelineLayout l = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "pipeline layout bad sType rejected");
+        p = pli;
+        p.flags = 1;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "pipeline layout flags rejected");
+        p = pli;
+        p.pNext = reinterpret_cast<const void*>(&pli);
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "pipeline layout pNext rejected");
+        p = pli;
+        p.pSetLayouts = nullptr;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "pipeline layout null set layouts rejected");
+        p = pli;
+        p.pPushConstantRanges = nullptr;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "pipeline layout null push ranges rejected");
+        p = pli;
+        p.setLayoutCount = 9;
+        VkDescriptorSetLayout nine[9] = {dsl, dsl, dsl, dsl, dsl,
+                                         dsl, dsl, dsl, dsl};
+        p.pSetLayouts = nine;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "pipeline layout >8 sets rejected");
+        VkPushConstantRange bad_pc = pcr;
+        bad_pc.stageFlags = 0;
+        p = pli;
+        p.pPushConstantRanges = &bad_pc;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "push range zero stage rejected");
+        bad_pc = pcr;
+        bad_pc.stageFlags = VK_SHADER_STAGE_GEOMETRY_BIT;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "push range geometry stage rejected");
+        bad_pc = pcr;
+        bad_pc.size = 0;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "push range zero size rejected");
+        bad_pc = pcr;
+        bad_pc.offset = 2;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "push range misaligned offset rejected");
+        bad_pc = pcr;
+        bad_pc.offset = 252;
+        bad_pc.size = 8;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "push range beyond 256 bytes rejected");
+        VkPushConstantRange overlap[2] = {pcr, pcr};
+        overlap[1].offset = 4;
+        p = pli;
+        p.pushConstantRangeCount = 2;
+        p.pPushConstantRanges = overlap;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "overlapping push ranges rejected");
+    }
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorPoolSize psz{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 2;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &psz;
+    EXPECT_RESULT(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &pool),
+                  VK_SUCCESS, "valid descriptor pool created");
+    {
+        VkDescriptorPoolCreateInfo p = dpi;
+        p.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        VkDescriptorPool bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDescriptorPool(ctx.device, &p, nullptr, &bad),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "descriptor pool bad sType rejected");
+        p = dpi;
+        p.flags = static_cast<VkDescriptorPoolCreateFlags>(0x100);
+        EXPECT_RESULT(vkCreateDescriptorPool(ctx.device, &p, nullptr, &bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "descriptor pool unsupported flags rejected");
+        p = dpi;
+        p.maxSets = 0;
+        EXPECT_RESULT(vkCreateDescriptorPool(ctx.device, &p, nullptr, &bad),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "descriptor pool maxSets=0 rejected");
+        p = dpi;
+        p.pPoolSizes = nullptr;
+        EXPECT_RESULT(vkCreateDescriptorPool(ctx.device, &p, nullptr, &bad),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "descriptor pool null sizes rejected");
+        VkDescriptorPoolSize bad_sz{VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1};
+        p = dpi;
+        p.pPoolSizes = &bad_sz;
+        EXPECT_RESULT(vkCreateDescriptorPool(ctx.device, &p, nullptr, &bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "descriptor pool unsupported type rejected");
+        bad_sz = psz;
+        bad_sz.descriptorCount = 0;
+        EXPECT_RESULT(vkCreateDescriptorPool(ctx.device, &p, nullptr, &bad),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "descriptor pool zero descriptorCount rejected");
+    }
+    // Allocate sets and exhaust the pool.
+    VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSetAllocateInfo dai{};
+    dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dai.descriptorPool = pool;
+    dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &dsl;
+    EXPECT_RESULT(vkAllocateDescriptorSets(ctx.device, &dai, &sets[0]),
+                  VK_SUCCESS, "first descriptor set allocated");
+    {
+        VkDescriptorSetAllocateInfo bad = dai;
+        bad.descriptorSetCount = 2;
+        VkDescriptorSetLayout layouts[2] = {dsl, dsl};
+        bad.pSetLayouts = layouts;
+        EXPECT_RESULT(vkAllocateDescriptorSets(ctx.device, &bad, sets),
+                      VK_ERROR_OUT_OF_POOL_MEMORY,
+                      "descriptor pool exhaustion rejected");
+        VkDescriptorSetVariableDescriptorCountAllocateInfo vd{};
+        vd.sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO;
+        vd.descriptorSetCount = 1;
+        uint32_t badcnt = 99;
+        vd.pDescriptorCounts = &badcnt;
+        VkDescriptorSetLayoutBinding vb = bind;
+        vb.descriptorCount = 4;
+        VkDescriptorBindingFlags vflag =
+            VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+        VkDescriptorSetLayoutBindingFlagsCreateInfo vbf{};
+        vbf.sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        vbf.bindingCount = 1;
+        vbf.pBindingFlags = &vflag;
+        VkDescriptorSetLayoutCreateInfo vsli{};
+        vsli.sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        vsli.bindingCount = 1;
+        vsli.pBindings = &vb;
+        vsli.pNext = &vbf;
+        VkDescriptorSetLayout vdsl = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &vsli, nullptr,
+                                                  &vdsl),
+                      VK_SUCCESS, "variable-count descriptor layout created");
+        bad = dai;
+        bad.pSetLayouts = &vdsl;
+        bad.pNext = &vd;
+        EXPECT_RESULT(vkAllocateDescriptorSets(ctx.device, &bad, &sets[1]),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "variable count outside bound rejected");
+        if (vdsl)
+            vkDestroyDescriptorSetLayout(ctx.device, vdsl, nullptr);
+    }
+    // Update negatives (void return, no crash; copy writes are rejected).
+    {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = 32;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer buf = VK_NULL_HANDLE;
+        vkCreateBuffer(ctx.device, &bci, nullptr, &buf);
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(ctx.device, buf, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        vkAllocateMemory(ctx.device, &mai, nullptr, &mem);
+        vkBindBufferMemory(ctx.device, buf, mem, 0);
+        VkDescriptorBufferInfo dbi{buf, 0, 32};
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = sets[0];
+        w.dstBinding = 0;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w.pBufferInfo = &dbi;
+        vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+        // Copy descriptor set is unsupported and must be ignored loudly.
+        VkCopyDescriptorSet cp{};
+        cp.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+        cp.srcSet = sets[0];
+        cp.srcBinding = 0;
+        cp.dstSet = sets[0];
+        cp.dstBinding = 0;
+        cp.descriptorCount = 1;
+        vkUpdateDescriptorSets(ctx.device, 0, nullptr, 1, &cp);
+        // Malformed writes are rejected loudly.
+        VkWriteDescriptorSet badw = w;
+        badw.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        vkUpdateDescriptorSets(ctx.device, 1, &badw, 0, nullptr);
+        badw = w;
+        badw.pNext = reinterpret_cast<const void*>(&w);
+        vkUpdateDescriptorSets(ctx.device, 1, &badw, 0, nullptr);
+        badw = w;
+        badw.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        vkUpdateDescriptorSets(ctx.device, 1, &badw, 0, nullptr);
+        badw = w;
+        badw.dstBinding = 9;
+        vkUpdateDescriptorSets(ctx.device, 1, &badw, 0, nullptr);
+        vkUpdateDescriptorSets(ctx.device, 1, nullptr, 0, nullptr);
+        vkDestroyBuffer(ctx.device, buf, nullptr);
+        vkFreeMemory(ctx.device, mem, nullptr);
+    }
+    vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+    return true;
+}
+
+bool test_pipelines(Ctx& ctx) {
+    VkShaderModule vs = load_shader(ctx, "depth_tri.vert.spv");
+    VkShaderModule fs = load_shader(ctx, "depth_tri.frag.spv");
+    VkShaderModule cs = load_shader(ctx, "vecadd.spv");
+    if (!vs || !fs || !cs) return false;
+    VkDescriptorSetLayoutBinding bind{0,
+                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                      1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutBinding cbind[3] = {bind, bind, bind};
+    cbind[1].binding = 1;
+    cbind[2].binding = 2;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 3;
+    sli.pBindings = cbind;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr, &dsl);
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pcr;
+    VkPipelineLayout clayout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(ctx.device, &pli, nullptr, &clayout);
+    // Compute pipeline baseline and negatives.
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = cs;
+    cpi.stage.pName = "main";
+    cpi.layout = clayout;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                           &cpi, nullptr, &pipe),
+                  VK_SUCCESS, "valid compute pipeline created");
+    if (pipe) {
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        pipe = VK_NULL_HANDLE;
+    }
+    {
+        VkComputePipelineCreateInfo c = cpi;
+        c.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "compute pipeline bad sType rejected");
+        c = cpi;
+        c.flags = VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "compute pipeline flags rejected");
+        c = cpi;
+        c.basePipelineIndex = 1;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "compute pipeline base index rejected");
+        c = cpi;
+        c.pNext = reinterpret_cast<const void*>(&cpi);
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "compute pipeline pNext rejected");
+        c = cpi;
+        c.stage.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "compute stage bad sType rejected");
+        c = cpi;
+        c.stage.pNext = reinterpret_cast<const void*>(&cpi);
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "compute stage pNext rejected");
+        c = cpi;
+        c.stage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "compute pipeline non-compute stage rejected");
+        c = cpi;
+        c.layout = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "compute pipeline null layout rejected");
+        c = cpi;
+        c.stage.pName = "";
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "compute pipeline empty entry point rejected");
+        VkSpecializationInfo spec{};
+        spec.mapEntryCount = 1;
+        c = cpi;
+        c.stage.pSpecializationInfo = &spec;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "compute pipeline specialization rejected");
+    }
+    // Graphics pipeline baseline and negatives.
+    VkPipelineLayoutCreateInfo gpli{};
+    gpli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout glayout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(ctx.device, &gpli, nullptr, &glayout);
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+    VkVertexInputBindingDescription vbind{0, 24,
+                                          VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription vattr[2] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &vbind;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = vattr;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0, 0, 8, 4, 0, 1};
+    VkRect2D sc{{0, 0}, {8, 4}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo pri{};
+    pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    pri.colorAttachmentCount = 1;
+    pri.pColorAttachmentFormats = &color_fmt;
+    VkGraphicsPipelineCreateInfo gpi{};
+    gpi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpi.pNext = &pri;
+    gpi.stageCount = 2;
+    gpi.pStages = stages;
+    gpi.pVertexInputState = &vis;
+    gpi.pInputAssemblyState = &ias;
+    gpi.pViewportState = &vps;
+    gpi.pRasterizationState = &rs;
+    gpi.pMultisampleState = &ms;
+    gpi.pColorBlendState = &cbs;
+    gpi.layout = glayout;
+    VkPipeline gpipe = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                            &gpi, nullptr, &gpipe),
+                  VK_SUCCESS, "valid graphics pipeline created");
+    if (gpipe) {
+        vkDestroyPipeline(ctx.device, gpipe, nullptr);
+        gpipe = VK_NULL_HANDLE;
+    }
+    auto expect_gfx_reject = [&](VkGraphicsPipelineCreateInfo& c,
+                                 VkResult want, const char* msg) {
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                &c, nullptr, &p),
+                      want, msg);
+        EXPECT(p == VK_NULL_HANDLE, "rejected graphics pipeline is null");
+    };
+    {
+        VkGraphicsPipelineCreateInfo c = gpi;
+        c.flags = VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "graphics pipeline flags rejected");
+        c = gpi;
+        c.basePipelineHandle = reinterpret_cast<VkPipeline>(0x1);
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "graphics pipeline base handle rejected");
+        c = gpi;
+        c.basePipelineIndex = 1;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "graphics pipeline base index rejected");
+        c = gpi;
+        VkBaseInStructure unknown{};
+        unknown.sType = static_cast<VkStructureType>(0x7fff0002);
+        c.pNext = &unknown;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "graphics pipeline unknown pNext rejected");
+        c = gpi;
+        c.pNext = nullptr;
+        c.renderPass = reinterpret_cast<VkRenderPass>(ctx.queue);
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "graphics pipeline missing RenderingCreateInfo "
+                          "rejected");
+        // Transform feedback rasterization pNext.
+        c = gpi;
+        VkPipelineRasterizationStateStreamCreateInfoEXT stream{};
+        stream.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT;
+        VkPipelineRasterizationStateCreateInfo rs_tf = rs;
+        rs_tf.pNext = &stream;
+        c.pRasterizationState = &rs_tf;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "transform feedback stream pNext rejected");
+        // Tessellation pointer.
+        c = gpi;
+        VkPipelineTessellationStateCreateInfo tess{};
+        tess.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+        c.pTessellationState = &tess;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "tessellation state rejected");
+        // Bad state sTypes.
+        c = gpi;
+        VkPipelineVertexInputStateCreateInfo bad_vis = vis;
+        bad_vis.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        c.pVertexInputState = &bad_vis;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "vertex input bad sType rejected");
+        c = gpi;
+        VkPipelineInputAssemblyStateCreateInfo bad_ias = ias;
+        bad_ias.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        c.pInputAssemblyState = &bad_ias;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "input assembly bad sType rejected");
+        c = gpi;
+        VkPipelineViewportStateCreateInfo bad_vps = vps;
+        bad_vps.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        c.pViewportState = &bad_vps;
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "viewport state bad sType rejected");
+        c = gpi;
+        VkPipelineRasterizationStateCreateInfo bad_rs = rs;
+        bad_rs.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        c.pRasterizationState = &bad_rs;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "rasterization state bad sType rejected");
+        c = gpi;
+        VkPipelineMultisampleStateCreateInfo bad_ms = ms;
+        bad_ms.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        c.pMultisampleState = &bad_ms;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "multisample state bad sType rejected");
+        c = gpi;
+        VkPipelineColorBlendStateCreateInfo bad_cbs = cbs;
+        bad_cbs.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        c.pColorBlendState = &bad_cbs;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "colour blend state bad sType rejected");
+        // State validation.
+        c = gpi;
+        VkPipelineRasterizationStateCreateInfo rs2 = rs;
+        rs2.rasterizerDiscardEnable = VK_TRUE;
+        c.pRasterizationState = &rs2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "rasterizer discard rejected");
+        rs2 = rs;
+        rs2.polygonMode = VK_POLYGON_MODE_LINE;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "non-fill polygon mode rejected");
+        rs2 = rs;
+        rs2.depthBiasEnable = VK_TRUE;
+        rs2.depthBiasSlopeFactor = 1.0f;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "depth bias slope factor rejected");
+        rs2 = rs;
+        rs2.lineWidth = 9.0f;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "lineWidth above range rejected");
+        c = gpi;
+        VkPipelineInputAssemblyStateCreateInfo ias2 = ias;
+        ias2.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+        c.pInputAssemblyState = &ias2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "patch list topology rejected");
+        ias2 = ias;
+        ias2.primitiveRestartEnable = VK_TRUE;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "primitive restart on triangle list rejected");
+        c = gpi;
+        VkPipelineViewportStateCreateInfo vps2 = vps;
+        VkViewport bad_vp = vp;
+        bad_vp.width = 0;
+        vps2.pViewports = &bad_vp;
+        c.pViewportState = &vps2;
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "zero-width viewport rejected");
+        vps2 = vps;
+        VkRect2D bad_sc{{-1, 0}, {8, 4}};
+        vps2.pScissors = &bad_sc;
+        c.pViewportState = &vps2;
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "negative scissor rejected");
+        vps2 = vps;
+        vps2.pViewports = nullptr;
+        c.pViewportState = &vps2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "null static viewport rejected");
+        c = gpi;
+        VkPipelineColorBlendStateCreateInfo cbs2 = cbs;
+        cbs2.logicOpEnable = VK_TRUE;
+        c.pColorBlendState = &cbs2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "logic op rejected");
+        VkPipelineColorBlendAttachmentState bad_cba = cba;
+        bad_cba.blendEnable = VK_TRUE;
+        bad_cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+        bad_cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        bad_cba.colorBlendOp = VK_BLEND_OP_ADD;
+        bad_cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+        bad_cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        bad_cba.alphaBlendOp = VK_BLEND_OP_ADD;
+        cbs2 = cbs;
+        cbs2.pAttachments = &bad_cba;
+        c = gpi;
+        c.pColorBlendState = &cbs2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "unsupported blend factor rejected");
+        bad_cba = cba;
+        bad_cba.colorWriteMask = 0x10;
+        cbs2 = cbs;
+        cbs2.pAttachments = &bad_cba;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "colour write mask outside RGBA bits rejected");
+        c = gpi;
+        VkPipelineMultisampleStateCreateInfo ms2 = ms;
+        ms2.rasterizationSamples = VK_SAMPLE_COUNT_2_BIT;
+        c.pMultisampleState = &ms2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "2x sample count rejected");
+        ms2 = ms;
+        ms2.alphaToCoverageEnable = VK_TRUE;
+        c.pMultisampleState = &ms2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "alphaToCoverage at 1x rejected");
+        ms2 = ms;
+        ms2.sampleShadingEnable = VK_TRUE;
+        ms2.minSampleShading = 0.0f;
+        c.pMultisampleState = &ms2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "minSampleShading=0 rejected");
+        // Dynamic rendering format rules.
+        c = gpi;
+        VkFormat bad_fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
+        VkPipelineRenderingCreateInfo pri2 = pri;
+        pri2.pColorAttachmentFormats = &bad_fmt;
+        c.pNext = &pri2;
+        expect_gfx_reject(c, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                          "unsupported dynamic colour format rejected");
+        pri2 = pri;
+        pri2.colorAttachmentCount = 0;
+        c.pNext = &pri2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "zero dynamic colour attachments rejected");
+        pri2 = pri;
+        VkFormat two_fmts[2] = {VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_FORMAT_R16G16B16A16_UNORM};
+        pri2.colorAttachmentCount = 2;
+        pri2.pColorAttachmentFormats = two_fmts;
+        c.pNext = &pri2;
+        expect_gfx_reject(c, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                          "RGBA16 at attachment 1 rejected");
+        pri2 = pri;
+        pri2.depthAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT;
+        pri2.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+        c.pNext = &pri2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "combined dynamic depth without matching stencil "
+                          "rejected");
+        // Vertex input errors.
+        c = gpi;
+        VkVertexInputBindingDescription bd = vbind;
+        bd.stride = 0;
+        VkPipelineVertexInputStateCreateInfo vis2 = vis;
+        vis2.pVertexBindingDescriptions = &bd;
+        c.pVertexInputState = &vis2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "zero vertex stride rejected");
+        c = gpi;
+        VkVertexInputAttributeDescription bad_attr[2] = {vattr[0], vattr[1]};
+        bad_attr[1].location = 16;
+        vis2 = vis;
+        vis2.pVertexAttributeDescriptions = bad_attr;
+        c.pVertexInputState = &vis2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "attribute location 16 rejected");
+        // Missing graphics stage / duplicate stage.
+        c = gpi;
+        VkPipelineShaderStageCreateInfo one_stage[1] = {stages[0]};
+        c.stageCount = 1;
+        c.pStages = one_stage;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "missing fragment stage rejected");
+        c = gpi;
+        VkPipelineShaderStageCreateInfo dup_stage[2] = {stages[0], stages[0]};
+        c.pStages = dup_stage;
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "duplicate vertex stage rejected");
+        c = gpi;
+        VkPipelineShaderStageCreateInfo geom[2] = {stages[0], stages[1]};
+        geom[1].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+        c.pStages = geom;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "geometry stage rejected");
+        // Pipeline cache negatives.
+        VkPipelineCacheCreateInfo pcci{};
+        pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        VkPipelineCache cache = VK_NULL_HANDLE;
+        pcci.flags = 1;
+        EXPECT_RESULT(vkCreatePipelineCache(ctx.device, &pcci, nullptr,
+                                            &cache),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "pipeline cache flags rejected");
+        pcci.flags = 0;
+        pcci.initialDataSize = 8;
+        EXPECT_RESULT(vkCreatePipelineCache(ctx.device, &pcci, nullptr,
+                                            &cache),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "pipeline cache null initial data rejected");
+    }
+    vkDestroyPipelineLayout(ctx.device, glayout, nullptr);
+    vkDestroyPipelineLayout(ctx.device, clayout, nullptr);
+    vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    vkDestroyShaderModule(ctx.device, cs, nullptr);
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    Ctx ctx;
+    if (!ctx.init()) return 1;
+    bool ok = true;
+    ok = test_device_and_queries(ctx) && ok;
+    ok = test_buffer_image_sampler(ctx) && ok;
+    ok = test_layout_descriptors(ctx) && ok;
+    ok = test_pipelines(ctx) && ok;
+    ctx.destroy();
+    EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");
+    if (g_failures || !ok) {
+        std::fprintf(stderr, "test_validation_matrix: %d failure(s)\n",
+                     g_failures);
+        return 1;
+    }
+    std::printf("test_validation_matrix: PASS\n");
+    return 0;
+}

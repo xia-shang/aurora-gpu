@@ -147,6 +147,19 @@ Legacy matrix entries are listed under
   storage-image compute dispatch → `CopyImageToBuffer2` round trip.  Prints a
   deterministic 6,464-byte dump (`AURORA_VK_COPY2_OUT`) for the RTL
   differential.
+- `render_breadth_host` / `render_breadth_rtl` — partial render areas,
+  per-attachment partial/unmatched resolves, colour/depth-stencil load/store
+  operations, attachment alias rejection and secondary query/conditional
+  inheritance (24 byte-exact RefBackend/RTL dumps).
+- `robustness2_host` / `robustness2_rtl` — `robustBufferAccess2` per-component
+  vector guards, core `robustImageAccess`/`robustImageAccess2` and
+  `nullDescriptor` in compute and fragment paths, plus feature gating.
+- `dynamic_state_host` / `dynamic_state_rtl` — bounded core viewport, scissor
+  and line-width dynamic state across inline/render-pass/dynamic/secondary
+  paths with loud rejection of unsupported/missing state.
+- `validation_matrix_host` — pipeline/layout/descriptor/format/feature-query
+  loud negative matrix (including transform feedback/unsupported dynamic
+  state rejection).
 - `texture_bcpartial_host` — bounded BC1..BC5 partial-copy texture-side host
   matrix: padded bufferRowLength/bufferImageHeight across two-layer arrays,
   buffer↔image and image↔image subrects, edge-block padding, UNORM/sRGB exact
@@ -578,9 +591,10 @@ claim.
 | `VK_KHR_copy_commands2` | yes (no feature struct; promoted to Vulkan 1.3 core) | Vulkan 1.3 core + KHR aliases for `vkCmdCopyBuffer2`, `vkCmdCopyImage2`, `vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer2`, `vkCmdBlitImage2`, `vkCmdResolveImage2` (plus core `vkCmdCopyImage`/`vkCmdBlitImage`): multi-region buffer copy, 2D/array/3D mip/layer/z-slice buffer↔image and image↔image copies with padded row/height pitches, block-aligned partial compressed BC1..BC5/ASTC copies and full-mip compressed copies, nearest RGBA8 UNORM/SRGB/UINT/SINT blits, linear RGBA8_UNORM Q16.16 bilinear blit, full-image 4×/8×→1× colour resolve (real RTL ROP resolve on `AURORA_VK_BACKEND=sim`), full offset/stride/aspect/usage/sample/overlap/sType validation | non-null pNext chains (copy transforms/extensions), format conversion, 2D↔3D copy mixing, depth/stencil copies or resolves, multisampled copies, non-block-aligned/misaligned/out-of-range/overlapping compressed copies, compressed 3D BC volumes, and blits outside 2D 4-byte RGBA8 are rejected loudly at record time. Copy/blit moves execute in the ICD UMA memory glue on both backends; `copy_commands2_rtl` proves interop with a real RTL storage-image dispatch and two RTL ROP resolve jobs |
 | `VK_EXT_vertex_attribute_divisor` | yes (`vertexAttributeInstanceRateDivisor`; `maxVertexAttribDivisor = 32`) | `VkPipelineVertexInputDivisorStateCreateInfoEXT`/KHR per binding, divisor 1..32, `floor((firstInstance + i) / divisor) * stride` fetch, `gl_InstanceIndex` in the vertex stage, instanceCount/firstInstance on direct and indirect draws | divisor 0 on an INSTANCE-rate binding, vertex-rate bindings with a divisor, divisor > 32, 64 instances per draw, and 1,048,576 staged instance-vertex records; `vertexAttributeInstanceRateZeroDivisor` is false. Executes on RefBackend and RTL |
 | `VK_EXT_descriptor_indexing` | yes, storage-buffer + fixed/runtime sampled/storage-image slice (`runtimeDescriptorArray`, `descriptorBindingPartiallyBound`, `descriptorBindingVariableDescriptorCount`, `descriptorBindingStorageBufferUpdateAfterBind`, `descriptorBindingSampledImageUpdateAfterBind`, `descriptorBindingStorageImageUpdateAfterBind`, `shaderStorageBufferArrayNonUniformIndexing`, `shaderStorageImageArrayNonUniformIndexing`; core `shaderSampledImageArrayDynamicIndexing`/`shaderStorageImageArrayDynamicIndexing`) | fixed/runtime 1..32 storage/uniform-buffer and 2..32 sampled/storage image descriptor arrays in consecutive constant-bank slots (runtime `OpTypeRuntimeArray` length comes from the pipeline-layout `descriptorCount`, 1..32 buffers / 2..32 images); dynamic buffer/storage-image indices lower to bounded `LDC`+`SETP`+predicated `MOV`; sampled-image arrays use a warp-uniform dynamic TEX descriptor offset with a trailing null slot; variable count allocated 1..layoutCount and unwritten slots stay zero/null; `dstArrayElement` updates and update-after-bind observed at submit; fixed-count `STORAGE_BUFFER_DYNAMIC`/`UNIFORM_BUFFER_DYNAMIC` scalar or array bindings consume aligned `pDynamicOffsets` and apply them to base+range with submit-time bounds validation | separate-sampler arrays, 1-element image arrays, image/texel-buffer update-unused-while-pending, non-uniform sampled-image arrays, variable-count dynamic buffers, missing layout runtime bound, wrong/misaligned/out-of-range dynamic offsets; all rejected loudly (uniform block shaders remain outside the compiler subset) |
-| core `robustBufferAccess` + `VK_EXT_robustness2::nullDescriptor` | yes (`robustBufferAccess` core feature; `VK_EXT_robustness2` spec 1 with `nullDescriptor=TRUE`, `robustBufferAccess2=robustImageAccess2=FALSE`) | every storage-buffer load/store/atomic checks `offset <= range && range-offset >= size` and selects zero-load/discard-store scratch pointers; all-or-nothing scalar/64/128-bit vector semantics; out-of-range reads zero, writes/atomics discard (atomic result zero); null buffer/storage-image/sampled-image descriptors read zero/discard, storage `imageSize=(0,0)`, sampled uses a valid 1x1 zero device page descriptor matching sampled type and array/cube/volume shape | `robustBufferAccess2`, `robustImageAccess2`, core `robustImageAccess` remain false; null sampled volume/layer out-of-range coordinates retain the deterministic code-3 fault; request without extension/feature rejected loudly |
-| `VK_KHR_buffer_device_address` | yes on both RefBackend and RTL SimBackend (`bufferDeviceAddress`, Vulkan 1.2 aggregate too; G5.xb + Batch-14 bounded path) | `vkGetBufferDeviceAddress` (16-byte aligned, feature-gated), `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, SPIR-V `PhysicalStorageBuffer`/`buffer_reference` compute scalar/vector loads/stores via `OpConvertUToPtr`/`OpConvertPtrToU`/`OpBitcast`, `OpPtrAccessChain`/`OpInBoundsPtrAccessChain`, `OpPtrEqual`/`OpPtrNotEqual`/`OpPtrDiff`, pointer select/phi, 32/64-bit integer PhysicalStorageBuffer atomics and scoped barriers, 64-bit `LDG`/`STG`/`LDG.128`/`STG.128`/`IMAD.WIDE`/`IADD64`, natural-alignment + live-allocation-window guard (`BDA_VALID_BASE`/`BDA_VALID_LIMIT`, no MMIO), RTL image-address allocation | capture replay/multi-device/graphics BDA false; non-Physical pointer phis, floating-point/16-byte BDA atomics, misaligned constants, illegal barrier scope/semantics and query/pipeline use without enabled feature rejected loudly; no full production generic BDA or `robustBufferAccess2` claim |
-| `VK_EXT_conditional_rendering` | yes (`conditionalRendering`; `inheritedConditionalRendering` false) | 32-bit device-memory predicate from a buffer/offset, nonzero runs / zero skips, `VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT` flips, skips draws/dispatches/copies/clears/fills/updates while queries/barriers/fences still execute; nested/end-without-begin/cross-render-pass/dynamic-rendering/secondary cases rejected; CP `COND_BEGIN`/`COND_END` on RTL and RefBackend memory-image evaluation | only the 32-bit EXT predicate (no 64-bit/compare-op or secondary inheritance); predicates are sampled at `vkCmdBeginConditionalRenderingEXT` execution; `vkCmdCopyQueryPoolResults` supports bounded 32/64-bit result copies |
+| core `robustBufferAccess` + `VK_EXT_robustness2` + core `robustImageAccess` | yes (`robustBufferAccess`; `VK_EXT_robustness2` spec 1 with `nullDescriptor=TRUE`, `robustBufferAccess2=TRUE`, `robustImageAccess2=TRUE`; Vulkan 1.3 `robustImageAccess=TRUE`) | core buffer guards check `offset <= range && range-offset >= size` all-or-nothing; `robustBufferAccess2` guards 32-bit vector components independently (partial vec4 load/stores zero/discard only OOB components; scalar 64-bit/atomic widths stay natural-width); storage-image OOB guards clamp/predicate reads zero and discard stores/atomics in compute and fragment stages; null buffer/storage-image/sampled-image descriptors read zero/discard, storage `imageSize=(0,0)`, sampled uses a valid 1x1 zero device page descriptor matching sampled type and array/cube/volume shape | unsupported image formats/multisample and misaligned 128-bit references remain rejected loudly; null sampled volume/layer out-of-range coordinates retain the deterministic code-3 fault; nullDescriptor/robustness2 request without the extension rejected loudly |
+| Graphics dynamic state (core) | yes (`VK_DYNAMIC_STATE_VIEWPORT`, `VK_DYNAMIC_STATE_SCISSOR`, `VK_DYNAMIC_STATE_LINE_WIDTH`) | `vkCmdSetViewport`/`vkCmdSetScissor`/`vkCmdSetLineWidth` with one viewport/scissor, bounds validation, per-command snapshots, inline/render-pass/dynamic-rendering/secondary parity, missing-state draws rejected loudly | all other dynamic states, pipeline derivatives/flags and transform feedback/geometry/tessellation remain rejected loudly |
+| `VK_KHR_buffer_device_address` | yes on both RefBackend and RTL SimBackend (`bufferDeviceAddress`, Vulkan 1.2 aggregate too; G5.xb bounded path) | `vkGetBufferDeviceAddress` (16-byte aligned, feature-gated), `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, SPIR-V `PhysicalStorageBuffer`/`buffer_reference` compute scalar/vector loads/stores via `OpConvertUToPtr`/`OpConvertPtrToU`/`OpBitcast` (`inttoptr`/`ptrtoint`), 64-bit `LDG`/`STG`/`LDG.128`/`STG.128`/`IMAD.WIDE`/`IADD64` lowering, pointer load/store, natural-alignment + live-allocation-window guard (`BDA_VALID_BASE`/`BDA_VALID_LIMIT` constant-bank offsets, no MMIO), RTL image-address allocation when enabled | capture replay and multi-device false; graphics BDA, `OpPtrAccessChain`/`OpInBoundsPtrAccessChain` and pointer compare/diff, pointer phis, `PhysicalStorageBuffer` atomics, misaligned constant offsets, and query/pipeline use without the enabled `bufferDeviceAddress` feature are rejected loudly; no full generic BDA pointer graph/loop/barrier/atomic or `robustBufferAccess2` claim |
+| `VK_EXT_conditional_rendering` | yes (`conditionalRendering=TRUE`, `inheritedConditionalRendering=TRUE`) | 32-bit device-memory predicate from a buffer/offset, nonzero runs / zero skips, `VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT` flips, skips draws/dispatches/copies/clears/fills/updates while queries/barriers/fences still execute; inherited conditional state in secondary command buffers gated by the primary predicate with strict match validation; CP `COND_BEGIN`/`COND_END` on RTL and RefBackend memory-image evaluation | only the 32-bit EXT predicate (no 64-bit/compare-op); nested/end-without-begin/cross-render-pass/dynamic-rendering/secondary-record cases rejected; predicates are sampled at `vkCmdBeginConditionalRenderingEXT` execution; `vkCmdCopyQueryPoolResults` supports bounded 32/64-bit result copies |
 
 Deliberately **not advertised**, with feature queries reporting false and
 extension enablement failing:
@@ -847,8 +861,9 @@ arrayed/3D/cube/multisample storage images, float/packed-RGBA/64-bit/16-byte
 image atomics and image atomic flag ops (`OpImageTexelPointer` beyond
 R32_UINT/R32_SINT), separate-sampler
 arrays, 1-element image arrays, variable-count dynamic buffers, non-uniform
-sampled arrays, `robustImageAccess`, robustness2 `*2` modes and sparse
-images.
+sampled arrays and sparse images (core `robustImageAccess` and
+robustness2 `nullDescriptor`/`robustBufferAccess2`/`robustImageAccess2` guard
+the bounded storage-image and null-descriptor paths).
 
 ### Multisample anti-aliasing (G6.5)
 
@@ -899,8 +914,8 @@ written only if their sample index is within the record's threshold mask.
 | Raster/FS | One edge test per sample. Without sample shading: one fragment per pixel with ≥1 covered sample, shaded once at the pixel centre (centroid inputs at the averaged covered-sample centroid), colour written to every covered sample. With `sampleShadingEnable = VK_TRUE` and `minSampleShading` in `(0, 1]`: one fragment per selected covered sample (`N = max(1, ceil(minSampleShading * samples))`, lowest N covered ids), sample-position depth/smooth/noperspective/centroid interpolation, sample-id/position/sample-mask builtins, per-sample ROP depth test/write and colour writes, and replication of the first selected sample to the remaining covered samples. Bounded 1×/4×/8× derivatives use the unqualified plane forward difference at the pixel-centre or selected-sample anchor (centroid does not change the derivative plane; helper extrapolation) |
 | Stencil / clear | Per-sample 8-bit stencil on D24S8/D32S8 (all compare ops, pass/fail/depth-fail ops, read/write masks) and MSAA fast clear for 1..4 colour targets in any supported format and D24/D24S8/D32/D32S8 depth/stencil; render-pass, `vkCmdClear*Image` and dynamic-rendering clears use the ROP fast-clear on RTL |
 | Alpha / coverage | `alphaToCoverageEnable`/`alphaToOneEnable` at 4×/8×: ordered target-0 alpha threshold mask `a*N >= (s+1)*amax` (RGBA8/sRGB8_ALPHA8 8-bit, RGB10A2 2-bit, RGBA16 16-bit), intersected with raster coverage, pipeline sample mask and `gl_SampleMask`; applied to every MRT target uniformly with target-0 alpha only. Under per-sample/fractional shading each record uses its own alpha; replicated unshaded bits and depth/colour updates follow the same intersection. `alphaToOneEnable` replaces each target's source alpha with its format maximum before blend/store (coverage still uses the original alpha when both are set) |
-| Resolve | `VkSubpassDescription::pResolveAttachments` (1× matching format, after the colour/depth attachments) resolves at `vkCmdEndRenderPass`; dynamic rendering accepts the same all-or-none per-attachment 1× AVERAGE colour resolve via `VkRenderingAttachmentInfo::resolveMode`/`resolveImageView`/`resolveImageLayout` (4×/8× source, 1× matching-format bound view, no source alias); `vkCmdResolveImage` performs the same full-image colour resolve. Every 1× colour texel is the exact per-field average `round((s0+...+sN-1)/N)` in the stored format: RGBA8/sRGB8_ALPHA8 average each stored 8-bit channel byte (sRGB stays encoded), RGB10A2 its 10:10:10:2 fields, RGBA16 its four 16-bit fields. `vkCreateRenderPass2` with `VkSubpassDescriptionDepthStencilResolve` and dynamic `pDepthAttachment`/`pStencilAttachment` resolve modes resolve depth/stencil into a 1× matching-format attachment (depth SAMPLE_ZERO/AVERAGE/MIN/MAX on the 24-bit depth quantization, stencil SAMPLE_ZERO/MIN/MAX on 8-bit storage; stencil AVERAGE is rejected); combined D24S8/D32S8 dynamic depth/stencil attachments require `pStencilAttachment` to reference the same non-arrayed 2D view/layout as `pDepthAttachment`, and when both dynamic aspects resolve they share one `resolveImageView`/layout. Uncovered samples keep the clear/load value; alpha-to-coverage only changes which samples are updated before resolve |
-| Validation | Colour/depth sample counts must match; colour and depth/stencil resolves require 4×/8× attachments; RGBA16 is target 0 only; resolve attachments must be 1× matching format/extent, bound, use the right usage and a supported non-UNDEFINED layout; dynamic colour resolve is all-or-none AVERAGE and colour resolve views cannot alias a source; combined dynamic depth/stencil needs a matching stencil attachment view/layout and dual resolve aspects need one shared resolve view; framebuffer views must match the render-pass samples; `minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one, derivatives of flat/third/host-interpolated inputs, point/line derivatives, unsupported resolve modes, mismatched/bad resolve attachments or stencil on D24/D32_SFLOAT are rejected loudly |
+| Resolve | `VkSubpassDescription::pResolveAttachments` (1× matching format, after the colour/depth attachments) resolves at `vkCmdEndRenderPass` with per-colour `VK_ATTACHMENT_UNUSED` partial slots; dynamic rendering accepts per-attachment partial 1× AVERAGE/NONE colour resolves via `VkRenderingAttachmentInfo::resolveMode`/`resolveImageView`/`resolveImageLayout` (4×/8× source, 1× matching-format bound view, no source alias); `vkCmdResolveImage` performs the same full-image colour resolve. Every 1× colour texel is the exact per-field average `round((s0+...+sN-1)/N)` in the stored format: RGBA8/sRGB8_ALPHA8 average each stored 8-bit channel byte (sRGB stays encoded), RGB10A2 its 10:10:10:2 fields, RGBA16 its four 16-bit fields. `vkCreateRenderPass2` with `VkSubpassDescriptionDepthStencilResolve` and dynamic `pDepthAttachment`/`pStencilAttachment` resolve modes resolve depth/stencil into a 1× matching-format attachment (depth SAMPLE_ZERO/AVERAGE/MIN/MAX on the 24-bit depth quantization, stencil SAMPLE_ZERO/MIN/MAX on 8-bit storage; stencil AVERAGE is rejected); combined D24S8/D32S8 dynamic depth/stencil attachments require `pStencilAttachment` to reference the same non-arrayed 2D view/layout as `pDepthAttachment`, and when both dynamic aspects resolve they share one `resolveImageView`/layout. Uncovered samples keep the clear/load value; alpha-to-coverage only changes which samples are updated before resolve |
+| Validation | Colour/depth sample counts must match; colour and depth/stencil resolves require 4×/8× attachments; RGBA16 is target 0 only; resolve attachments must be 1× matching format/extent, bound, use the right usage and a supported non-UNDEFINED layout; dynamic colour resolve slots are independently AVERAGE or NONE and resolved colour views cannot alias a source; combined dynamic depth/stencil needs a matching stencil attachment view/layout and dual resolve aspects need one shared resolve view; framebuffer views must match the render-pass samples; `minSampleShading <= 0`/`> 1`/NaN/infinity, 1× alpha-to-coverage/alpha-to-one, derivatives of flat/third/host-interpolated inputs, point/line derivatives, unsupported resolve modes, mismatched/bad resolve attachments or stencil on D24/D32_SFLOAT are rejected loudly |
 
 The 1× path is unchanged (one fragment per covered pixel centre, no resolve).
 Limits: no 2×, fractional shading uses the deterministic lowest-N covered
@@ -916,14 +931,16 @@ resolves only on the last subpass), no unsupported/backwards/zero/duplicate-
 external subpass dependencies or dependency flags/stages/accesses outside the
 bounded chain subset, no aliased framebuffer attachment storage (all attachment
 slot aliases rejected), no dynamic-rendering secondary query/conditional/suspend-resume
-inheritance (per-subpass render-pass and dynamic-rendering draw-only secondary
-command buffers exist under G6.9g/G6.9g.2/G6.9g.3), and
+inheritance beyond the bounded matching query/conditional inheritance
+(per-subpass render-pass and dynamic-rendering secondary command buffers exist
+under G6.9g/G6.9g.2/G6.9g.3), and
 depth/stencil resolve is bounded to the render-pass depth/stencil resolve
 attachment path and the dynamic depth/stencil/combined resolve contract
 described above (core Vulkan has no depth/stencil `vkCmdResolveImage`).
 Dynamic rendering supports the same bounded depth/stencil/combined resolve
-contract and all-or-none AVERAGE colour resolves; partial/unmatched resolves,
-mismatched dual resolve views and unsupported modes are rejected loudly. `gl_FragCoord` stays at the pixel centre;
+contract plus per-attachment partial AVERAGE/NONE colour resolves and partial
+render areas; unmatched slots/views, storage aliases, mismatched dual resolve
+views and unsupported modes are rejected loudly. `gl_FragCoord` stays at the pixel centre;
 `gl_SamplePosition` reports the sample offset.  The top-left rule applies to each fixed sample
 position.  See
 [`docs/05-vulkan.md` §5.2](../../docs/05-vulkan.md#52-4-msaa-g65) and
@@ -1084,11 +1101,11 @@ texture unit (`TEX`/`TLD`), `vkCmdClearColorImage`,
 `vkCmdBindVertexBuffers`, `vkCmdDraw`, `vkCmdCopyImageToBuffer`,
 `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), validated
 no-op image layout transitions, Vulkan 1.3 dynamic rendering
-(`vkCmdBeginRendering`/`vkCmdEndRendering` with a full-extent render area,
+(`vkCmdBeginRendering`/`vkCmdEndRendering` with partial render areas,
 1–4 colour attachments + optional shared D32/D24S8/D32S8 depth/stencil,
-per-attachment clear/load/store, all-or-none per-attachment 1× AVERAGE colour
+per-attachment clear/load/store, per-attachment 1× AVERAGE/NONE colour
 resolves, bounded depth/stencil resolve with one shared view for dual aspects
-and 4x/8x MSAA MRT; partial/mismatched resolves and unsupported resolve modes
+and 4x/8x MSAA MRT; unmatched/aliased resolves and unsupported resolve modes
 rejected), and query pools: timestamps (`vkCreateQueryPool`/`vkDestroyQueryPool`,
 `vkResetQueryPool`/`vkCmdResetQueryPool`, `vkCmdWriteTimestamp`,
 `vkGetQueryPoolResults` with 32/64-bit values and availability) and bounded
@@ -1131,16 +1148,16 @@ variable-count dynamic buffers, non-uniform sampled-image descriptor arrays,
 uniform/storage texel buffers,
 pipeline-statistics query pools (creation is rejected loudly because no
 bounded statistics counter exists; occlusion pools are implemented),
-64-bit/compare-op conditional predicates and secondary conditional
-inheritance, `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`, unsupported
-multi-subpass dependency/preserve/input forms, dynamic rendering with
-secondary query/conditional/suspend-resume inheritance (per-subpass
-render-pass and dynamic-rendering draw-only secondary command buffers are
-implemented in the render-pass row above), secondary
+64-bit/compare-op conditional predicates, `vkCmdWriteTimestamp2`/
+`vkCmdWaitEvents2`, unsupported multi-subpass dependency/preserve/input forms,
+mismatched dynamic-rendering secondary query/conditional/suspend-resume
+inheritance (matching query/conditional inheritance and per-subpass
+render-pass/dynamic-rendering secondary command buffers are implemented in the
+render-pass row above), secondary
 queries/copies/dispatch/clears/barriers/
-timestamps/conditional commands, partial or unsupported resolve modes,
-mismatched resolve views, combined depth/stencil without a matching stencil
-attachment or a non-full render area, and queue-family ownership transfers.  Descriptor arrays are limited to bounded 1..32 storage/uniform-buffer and
+timestamps/conditional commands, unmatched/unsupported resolve modes,
+storage aliases, mismatched resolve views, combined depth/stencil without a
+matching stencil attachment or invalid render areas, and queue-family ownership transfers.  Descriptor arrays are limited to bounded 1..32 storage/uniform-buffer and
 2..32 sampled/storage-image arrays, fixed or runtime-sized with a layout
 `descriptorCount`; separate-sampler arrays and variable-count dynamic buffers
 stay rejected.  Uniform block shader compilation remains unsupported (storage

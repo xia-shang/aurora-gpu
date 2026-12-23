@@ -16,10 +16,13 @@ cc_library(
         "src/aurora_shim.c",
         "src/aurora_shim_internal.h",
         "src/aurora_shim_sim.c",
+        "src/aurora_shim_v3.c",
+        "src/aurora_uapi.c",
     ],
     hdrs = [
         "include/aurora_ioctl.h",
         "include/aurora_shim.h",
+        "include/aurora_uapi.h",
     ],
     copts = _WARN_COPTS,
     includes = ["include"],
@@ -46,5 +49,6 @@ filegroup(
     srcs = [
         "include/aurora_ioctl.h",
         "include/aurora_shim.h",
+        "include/aurora_uapi.h",
     ],
 )

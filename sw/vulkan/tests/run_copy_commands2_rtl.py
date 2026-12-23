@@ -12,7 +12,8 @@ to execute the real RTL paths:
 * the explicit 4x/8x vkCmdResolveImage2 ROP resolve jobs
   (``aurora-rtl: rop``).
 
-The 6,464-byte dump includes the G6.6r.5 BC1..BC5 block-aligned partial-copy
+The 7,744-byte dump includes the G6.9g.4 partial multi-rect resolve matrix
+(RGBA8/sRGB/RGB10A2/RGBA16), plus the G6.6r.5 BC1..BC5 block-aligned partial-copy
 matrix (padded uploads/readbacks, edge blocks and image-to-image subrects).
 
 Usage: run_copy_commands2_rtl.py <test_copy_commands2> <icd.json> <outdir>
@@ -27,7 +28,7 @@ import subprocess
 import sys
 
 TIMEOUT = 3600
-DUMP_BYTES = 6464
+DUMP_BYTES = 7744
 
 
 def skip(message: str) -> "None":

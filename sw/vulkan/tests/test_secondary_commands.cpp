@@ -764,9 +764,11 @@ bool test_positive_and_dumps(GfxContext& ctx) {
         EXPECT(inheritance_begin(rp, fb2, 0, VK_FALSE, 0, 0, nullptr) !=
                    VK_SUCCESS,
                "secondary inherited framebuffer mismatch rejected");
-        EXPECT(inheritance_begin(rp, fb, 0, VK_TRUE, 0, 0, nullptr) !=
+        EXPECT(inheritance_begin(rp, fb, 0, VK_TRUE, 0, 0, nullptr) ==
                    VK_SUCCESS,
-               "secondary inheritance occlusion query enable rejected");
+               "secondary inheritance occlusion query enable accepted");
+        EXPECT(vkEndCommandBuffer(sec) == VK_SUCCESS,
+               "accepted secondary inheritance recording closes");
         EXPECT(inheritance_begin(rp, fb, 0, VK_FALSE, 1, 0, nullptr) !=
                    VK_SUCCESS,
                "secondary inheritance query flags rejected");
@@ -1008,7 +1010,7 @@ bool test_positive_and_dumps(GfxContext& ctx) {
             0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         VkAttachmentReference dref{
             1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-        VkSubpassDescription subs[5]{};
+        VkSubpassDescription subs[9]{};
         for (auto& s : subs) {
             s.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
             s.colorAttachmentCount = 1;
@@ -1019,12 +1021,12 @@ bool test_positive_and_dumps(GfxContext& ctx) {
         rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
         rpi.attachmentCount = 2;
         rpi.pAttachments = atts;
-        rpi.subpassCount = 5;
+        rpi.subpassCount = 9;
         rpi.pSubpasses = subs;
         VkRenderPass bad_rp_handle = VK_NULL_HANDLE;
         EXPECT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &bad_rp_handle) !=
                    VK_SUCCESS,
-               "five-subpass render pass rejected");
+               "nine-subpass render pass rejected");
         EXPECT(bad_rp_handle == VK_NULL_HANDLE,
                "rejected multi-subpass render pass returns no handle");
         VkAttachmentReference inref{

@@ -59,6 +59,11 @@ struct Pending {
 
 static Pending pend;
 
+#ifdef AURORA_ROP_WIDE_TB
+static uint32_t full_jobs = 0, full_groups = 0, full_fast_frags = 0;
+static uint32_t full_fallback_frags = 0, full_hazards = 0;
+static uint32_t full_collisions = 0, full_rejects = 0;
+#endif
 #ifdef AURORA_ROP_ATOM_TB
 static uint32_t atom_jobs = 0, atom_fast_jobs = 0, atom_groups = 0;
 static uint32_t atom_fast_frags = 0, atom_serial_frags = 0;
@@ -210,6 +215,14 @@ static void clear_cfg() {
   dut->io_cfg_wide4Mode = 0;
   dut->io_cfg_wide4NormalMode = 0;
   dut->io_cfg_wide4Reserved = 0;
+  dut->io_cfg_fullCtl = 0;
+  dut->io_cfg_fullBlend0 = 0;
+  dut->io_cfg_fullBlend1 = 0;
+  dut->io_cfg_fullBlend2 = 0;
+  dut->io_cfg_fullBlend3 = 0;
+  dut->io_cfg_fullConst = 0;
+  dut->io_cfg_fullPartial = 0;
+  dut->io_cfg_fullResolve = 0;
 #endif
 #ifdef AURORA_ROP_ATOM_TB
   dut->io_cfg_atomMode = 0;
@@ -297,6 +310,24 @@ struct Job {
   uint32_t depth_bounds_max = 0xFFFFFFFFu;
   int32_t depth_bias = 0;
   uint32_t hiz_enable = 0;
+  uint32_t color_base2 = 0;
+  uint32_t color_base3 = 0;
+  uint32_t color_format1 = 0;
+  uint32_t color_format2 = 0;
+  uint32_t color_format3 = 0;
+  uint32_t blend_mode1 = 0;
+  uint32_t blend_mode2 = 0;
+  uint32_t blend_mode3 = 0;
+  uint32_t write_mask2 = 0xF;
+  uint32_t write_mask3 = 0xF;
+  uint32_t full_ctl = 0;
+  uint32_t full_blend0 = 0;
+  uint32_t full_blend1 = 0;
+  uint32_t full_blend2 = 0;
+  uint32_t full_blend3 = 0;
+  uint32_t full_const = 0;
+  uint32_t full_partial = 0;
+  uint32_t full_resolve = 0;
 };
 
 static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
@@ -362,7 +393,17 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_sampleMask = job.sample_mask;
   dut->io_cfg_colorCount = job.color_count;
   dut->io_cfg_colorBase1 = job.color_base1;
+  dut->io_cfg_colorBase2 = job.color_base2;
+  dut->io_cfg_colorBase3 = job.color_base3;
+  dut->io_cfg_colorFormat1 = job.color_format1;
+  dut->io_cfg_colorFormat2 = job.color_format2;
+  dut->io_cfg_colorFormat3 = job.color_format3;
+  dut->io_cfg_blendMode1 = job.blend_mode1;
+  dut->io_cfg_blendMode2 = job.blend_mode2;
+  dut->io_cfg_blendMode3 = job.blend_mode3;
   dut->io_cfg_writeMask1 = job.write_mask1;
+  dut->io_cfg_writeMask2 = job.write_mask2;
+  dut->io_cfg_writeMask3 = job.write_mask3;
   dut->io_cfg_resolveBase = job.resolve_base;
   dut->io_cfg_resolveBase1 = job.resolve_base1;
   dut->io_cfg_resolveBase2 = job.resolve_base2;
@@ -392,10 +433,18 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_wide4Mode = job.wide4_mode;
   dut->io_cfg_wide4NormalMode = job.wide4_normal_mode;
   dut->io_cfg_wide4Reserved = job.wide4_reserved != 0;
+  dut->io_cfg_fullCtl = job.full_ctl;
+  dut->io_cfg_fullBlend0 = job.full_blend0;
+  dut->io_cfg_fullBlend1 = job.full_blend1;
+  dut->io_cfg_fullBlend2 = job.full_blend2;
+  dut->io_cfg_fullBlend3 = job.full_blend3;
+  dut->io_cfg_fullConst = job.full_const;
+  dut->io_cfg_fullPartial = job.full_partial;
+  dut->io_cfg_fullResolve = job.full_resolve;
 #endif
 #ifdef AURORA_ROP_ATOM_TB
   dut->io_cfg_atomMode = job.atom_mode & 3u;
-  dut->io_cfg_atomFormat = job.atom_format & 3u;
+  dut->io_cfg_atomFormat = job.atom_format & 7u;
   dut->io_cfg_atomOp = job.atom_op & 0xFu;
   dut->io_cfg_atomReserved = job.atom_reserved & 1u;
 #endif
@@ -457,6 +506,13 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
       wide4_hazard_groups = dut->io_wide4HazardGroups;
       wide4_collisions = dut->io_wide4Collisions;
       wide4_hz_skips = dut->io_wide4HzSkips;
+      full_jobs = dut->io_fullJobs;
+      full_groups = dut->io_fullGroups;
+      full_fast_frags = dut->io_fullFastFrags;
+      full_fallback_frags = dut->io_fullFallbackFrags;
+      full_hazards = dut->io_fullHazards;
+      full_collisions = dut->io_fullCollisions;
+      full_rejects = dut->io_fullRejects;
 #endif
 #ifdef AURORA_ROP_ATOM_TB
       atom_jobs = dut->io_atomJobs;
@@ -598,6 +654,24 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   job.wide4_normal_mode = (uint32_t)v;
   v = job.wide4_reserved; opt_u64(ss, v);
   job.wide4_reserved = (uint32_t)v;
+  v = job.color_base2; opt_u64(ss, v); job.color_base2 = (uint32_t)v;
+  v = job.color_base3; opt_u64(ss, v); job.color_base3 = (uint32_t)v;
+  v = job.color_format1; opt_u64(ss, v); job.color_format1 = (uint32_t)v;
+  v = job.color_format2; opt_u64(ss, v); job.color_format2 = (uint32_t)v;
+  v = job.color_format3; opt_u64(ss, v); job.color_format3 = (uint32_t)v;
+  v = job.blend_mode1; opt_u64(ss, v); job.blend_mode1 = (uint32_t)v;
+  v = job.blend_mode2; opt_u64(ss, v); job.blend_mode2 = (uint32_t)v;
+  v = job.blend_mode3; opt_u64(ss, v); job.blend_mode3 = (uint32_t)v;
+  v = job.write_mask2; opt_u64(ss, v); job.write_mask2 = (uint32_t)v;
+  v = job.write_mask3; opt_u64(ss, v); job.write_mask3 = (uint32_t)v;
+  v = job.full_ctl; opt_u64(ss, v); job.full_ctl = (uint32_t)v;
+  v = job.full_blend0; opt_u64(ss, v); job.full_blend0 = (uint32_t)v;
+  v = job.full_blend1; opt_u64(ss, v); job.full_blend1 = (uint32_t)v;
+  v = job.full_blend2; opt_u64(ss, v); job.full_blend2 = (uint32_t)v;
+  v = job.full_blend3; opt_u64(ss, v); job.full_blend3 = (uint32_t)v;
+  v = job.full_const; opt_u64(ss, v); job.full_const = (uint32_t)v;
+  v = job.full_partial; opt_u64(ss, v); job.full_partial = (uint32_t)v;
+  v = job.full_resolve; opt_u64(ss, v); job.full_resolve = (uint32_t)v;
   return true;
 }
 
@@ -694,7 +768,8 @@ int main(int argc, char **argv) {
                   "wide=%u/%u/%u/%u/%u/%u/%u/%u "
                   "wide2=%u/%u/%u/%u/%u/%u "
                   "wide3=%u/%u/%u/%u/%u/%u/%u/%u "
-                  "wide4=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u\n",
+                  "wide4=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u "
+                  "full=%u/%u/%u/%u/%u/%u/%u\n",
                   job_index, passed, fault, cleared, lines,
                   (unsigned long long)job_cycles, z_tested, z_rejected,
                   z_shaded, z_cycles, hz_tiles, hz_tiles_rejected, hz_skipped,
@@ -710,7 +785,10 @@ int main(int argc, char **argv) {
                   wide3_collisions, wide4_jobs, wide4_fast_jobs,
                   wide4_groups, wide4_fast_frags, wide4_passed_frags,
                   wide4_rejected_frags, wide4_fallback_frags,
-                  wide4_hazard_groups, wide4_collisions, wide4_hz_skips);
+                  wide4_hazard_groups, wide4_collisions, wide4_hz_skips,
+                  full_jobs, full_groups, full_fast_frags,
+                  full_fallback_frags, full_hazards, full_collisions,
+                  full_rejects);
 #else
       std::printf("job %d passed=%u fault=%u cleared=%u lines=%u cycles=%llu "
                   "ez=%u/%u/%u ezcycles=%u hz=%u/%u/%u/%u "

@@ -553,6 +553,7 @@ static int mock_doorbell_ring(aurora_shim *s, struct shim_queue *q,
     memset(&tmp, 0, sizeof(tmp));
     mock_msi_deliver_if_ready(s, &tmp, AURORA_IOCTL_MSI_SRC_DOORBELL);
     out->msi_delivered_delta = tmp.msi_delivered_delta;
+    aurora_shim_v3_msix_event(s, q->doorbell_slot & 7u);
     return AURORA_IOCTL_OK;
 }
 
@@ -676,6 +677,7 @@ aurora_shim *aurora_shim_open(const char *sim_path, const char *workdir) {
         free(s);
         return NULL;
     }
+    aurora_shim_v3_init(s);
     return s;
 }
 
@@ -751,11 +753,12 @@ const char *aurora_shim_strerror(int status) {
 static int check_hdr(aurora_shim *s, const struct aurora_ioctl_hdr *h,
                      size_t expect_size, uint32_t allowed_flags,
                      uint32_t unsupported_flags) {
-    if (h->abi_version != AURORA_IOCTL_ABI_VERSION) {
+    if (h->abi_version < s->active_min_abi ||
+        h->abi_version > AURORA_IOCTL_ABI_VERSION) {
         return aurora_shim_set_error(
             s, AURORA_IOCTL_ERR_PROTO,
-            "unsupported ioctl ABI version %u (expected %u)", h->abi_version,
-            AURORA_IOCTL_ABI_VERSION);
+            "unsupported ioctl ABI version %u (request needs >=%u, max %u)",
+            h->abi_version, s->active_min_abi, AURORA_IOCTL_ABI_VERSION);
     }
     if (h->size != (uint32_t)expect_size) {
         return aurora_shim_set_error(
@@ -1383,6 +1386,18 @@ static uint32_t next_nonzero_id(uint32_t *next) {
 /* Ioctl dispatch                                                            */
 /* ------------------------------------------------------------------------- */
 
+static uint32_t v3_request_min_abi(uint32_t request) {
+    uint32_t nr = AURORA_IOC_NR(request);
+    if ((nr >= 0x60u && nr <= 0x64u) || (nr >= 0x70u && nr <= 0x72u)) {
+        return AURORA_IOCTL_ABI_VERSION_V2;
+    }
+    if ((nr >= 0xa0u && nr <= 0xa3u) || (nr >= 0xb0u && nr <= 0xb2u) ||
+        nr == 0xc0u || nr == 0xd0u || nr == 0xe0u) {
+        return AURORA_IOCTL_ABI_VERSION;
+    }
+    return AURORA_IOCTL_ABI_VERSION_V1;
+}
+
 int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
     if (s == NULL) {
         return AURORA_IOCTL_ERR_INVAL;
@@ -1396,6 +1411,7 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOSYS,
                                      "unknown ioctl request 0x%x", request);
     }
+    s->active_min_abi = v3_request_min_abi(request);
     struct aurora_ioctl_hdr *hdr = (struct aurora_ioctl_hdr *)arg;
     switch (request) {
     case AURORA_IOCTL_GET_VERSION: {
@@ -1413,8 +1429,8 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             return rc;
         }
         req->kernel_abi_version = AURORA_IOCTL_ABI_VERSION;
-        req->driver_version = 0x00020000u;
-        req->capability_flags =
+        req->driver_version = AURORA_IOCTL_DRIVER_VERSION;
+        uint32_t caps =
             AURORA_IOCTL_CAP_CONTEXTS | AURORA_IOCTL_CAP_QUEUE_RING |
             AURORA_IOCTL_CAP_LEGACY_COMMAND_RING |
             AURORA_IOCTL_CAP_FENCE_TIMELINE |
@@ -1422,6 +1438,19 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             AURORA_IOCTL_CAP_MSI_SINGLE | AURORA_IOCTL_CAP_MCU_MAILBOX_ABI |
             AURORA_IOCTL_CAP_BUFFER_OBJECTS | AURORA_IOCTL_CAP_CPU_MMAP |
             AURORA_IOCTL_CAP_VM_BIND | AURORA_IOCTL_CAP_VM_PT_ROOT;
+        if (s->ops == aurora_shim_backend_sim()) {
+            caps |= AURORA_IOCTL_CAP_PROCESS_DOMAINS |
+                AURORA_IOCTL_CAP_SYS_TRANSPORT;
+        } else {
+            caps |= AURORA_IOCTL_CAP_PROCESS_DOMAINS |
+                AURORA_IOCTL_CAP_MSI_MULTIVECTOR |
+                AURORA_IOCTL_CAP_NVM_ROOT_OF_TRUST |
+                AURORA_IOCTL_CAP_CQ_MULTIRING |
+                AURORA_IOCTL_CAP_SERVICE_SPLIT_EXT |
+                AURORA_IOCTL_CAP_SYS_TRANSPORT |
+                AURORA_IOCTL_CAP_GRAPHICS_CHECKPOINT;
+        }
+        req->capability_flags = caps;
         req->max_contexts = AURORA_IOCTL_MAX_CONTEXTS;
         req->max_queues_per_context = AURORA_IOCTL_MAX_QUEUES_PER_CONTEXT;
         req->max_ring_bytes = AURORA_IOCTL_MAX_RING_BYTES;
@@ -1717,6 +1746,17 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         q.engine = req->engine;
         q.flags = req->hdr.flags;
         uint32_t owner = req->owner;
+        struct shim_process *pp = aurora_shim_proc_for_context(s, ctx->id);
+        if (pp != NULL && (q.flags & AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL)) {
+            if ((pp->queue_mask & (1u << db_slot)) == 0u ||
+                (owner != 0u && owner != pp->owner_key)) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_PERM,
+                    "protected queue slot %u/owner %u outside process %u",
+                    db_slot, owner, pp->id);
+            }
+            owner = pp->owner_key;
+        }
         if (owner == 0u) {
             owner = ((q.id * 37u) % 255u) + 1u;
         }
@@ -2093,6 +2133,7 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             s->msi.fault_addr = res.doorbell_fault_addr;
             s->msi.fault_data = res.doorbell_fault_data;
             s->msi.fault_latched = true;
+            aurora_shim_v3_msix_event(s, AURORA_IOCTL_MSIX_SRC_FAULT);
         }
         s->msi.pending |= res.msi_pending_new & 3u;
         s->msi.delivered += res.msi_delivered_delta;
@@ -2180,6 +2221,12 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
                                          "unknown queue %u in context %u",
                                          req->queue_id, req->context_id);
+        }
+        if ((rc = aurora_shim_proc_check_queue(s, req->context_id,
+                                               q->doorbell_slot,
+                                               req->owner)) !=
+            AURORA_IOCTL_OK) {
+            return rc;
         }
         if ((q->flags & AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL) == 0u) {
             return aurora_shim_set_error(
@@ -3016,9 +3063,7 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         return AURORA_IOCTL_OK;
     }
     default:
-        return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOSYS,
-                                     "unsupported ioctl request 0x%x",
-                                     request);
+        return aurora_shim_v3_ioctl(s, request, arg);
     }
 }
 

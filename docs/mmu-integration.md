@@ -2271,3 +2271,150 @@ reordering beyond the four-entry FIFO, no external requester port beyond the
 modeled response handshake, and no per-VA-range exact invalidation on the
 per-engine CP/CU/graphics MMUs (they keep their conservative widening). The
 8-bit evidence counters wrap and are intended for bounded verification runs.
+
+## 15. G4.4.4d bounded 48-bit VA, scanout, hardware A/D, nested two-stage and ATS/PRI transport (`feature/vaiommu`)
+
+This batch adds an opt-in **Vaiommu** service plus an extended **AtsPriVai**
+transport view while keeping the default physical/MMU profiles and every
+checked-in cycle/ABI contract unchanged. The profile is selected by
+`AuroraConfig.vaiommu = true` (`AURORA_VAIOMMU=1`), requires `useMmu`,
+`sharedMmu`, `tlbInvalidation` and `atsPri`, and is rejected as a separate
+profile with `textureMmu`, `cohIo`, `mcuSharedMmu`, `scalarExport` and the
+wide/atomic ROP profiles. Default builds elaborate neither `Vaiommu` nor
+`AtsPriVai`: the free `VAIOMMU_*` window reads zero and ignores writes, and
+the existing `ATSPRI_*` window keeps its original `AtsPri` behavior.
+
+### 15.1 Host MMIO window (`VAIOMMU_*`, `0x2a80..0x2abf`, 16 words)
+
+The reservation is disjoint from `ATSPRI_*` (`0x28c4..0x28ff`), `DTLB_*`
+(`0x2100..0x215f`), `TS_MMU_*` (`0x1d80..0x1def`), `SH_MMU_*`
+(`0x1880..0x18eb`) and every other checked-in window; default builds return
+zero for all 16 words and ignore writes. `ATSPRI_*` remains at
+`0x28c4..0x28ff`; `AtsPriVai` reuses it and adds no new window.
+
+| Word | Name | Access | Contract |
+|---|---|---|---|
+| 0 | `CAP` | RO | bits 0..7 present/Sv48/four-level/hardware-A/D/nested/scanout/flush/range, `[15:8]` max pages 64, `[23:16]` TLB entries 64, `[31:24]` version 1 (`0x014040ff`) |
+| 1 | `CTL` | RW | bit0 enable, bit1 hold response, bit2 IRQ enable, bit3 hardware A/D, bit4 A/D atomic mode (1 = atomic OR64; 0 = full-line writeback), bit5 stage-2 enable, bit6 nested stage-1 PTE GPA translation, bit7 shared cross-engine TLB/PWC tag matching, bit8 SUM, bit9 MXR |
+| 2 | `CMD` | W1P | bit0 translate, bit1 scanout, bit2 flush all, bit3 flush ASID, bit4 flush VMID, bit5 flush VA range, bit6 fence, bit7 abort, bit8 clear sticky fault/status; multiple action bits 0..6 in one write reject with `FAULT_BAD_DESC` |
+| 3 | `DESC` | RW | `[2:0]` engine (0 CP, 1 CU, 2 DMA, 3 MCU, 4 Raster, 5 ROP; 6 internal scanout, 7 rejected), `[5:3]` access (0 read, 1 write, 2 exec; 3..7 rejected), bit6 user, `[14:7]` context, `[23:15]` ASID/PASID, `[31:24]` VMID |
+| 4/5 | `VA_LO/HI` | RW | 64-bit VA container |
+| 6/7 | `SATP1_LO/HI` | RW | stage-1 satp; MODE 8 Sv39 or 9 Sv48; root PPN `[27:0]`; `[43:28]` and `[59:44]` must be zero |
+| 8/9 | `SATP2_LO/HI` | RW | stage-2 satp (same MODE/root contract) |
+| 10 | `CFG` | RW | scanout `[3:0]` format (0 RGBA8, 1 BGRA8, 2 RGB565, 3 R8), `[7:4]` feature (0 linear only), `[31:8]` reserved zero |
+| 11 | `RANGE` | RW | `[7:0]` pages 1..64 for VA-range flush/scanout; `[27:8]` reserved zero; flush scope flags `[31:28]`: bit28 stage1-only, bit29 stage2-only (`[29:28]==3` bad), bit30 engine-filter enable, bit31 include-global; translation/scanout require high bits zero |
+| 12 | `STATUS` | RO | bit0 enable, bit1 busy, bit2 idle, bit3 hold, bit4 done, bit5 fault, bit6 irq, bit7 scanout-done, `[9:8]` fault stage, `[12:10]` state category, `[23:16]` paddr high, `[31:24]` fault code |
+| 13 | `RESULT_LO` | RO | last successful paddr `[31:0]` (zero on fault) |
+| 14 | `GPA_LO` | RO | stage-1 GPA `[31:0]` (faulting GPA evidence on fault) |
+| 15 | `DIAG` | RO | `[7:0]` GPA high, `[13:8]` translations, `[19:14]` faults, `[25:20]` A/D updates, `[31:26]` flushes (six-bit wrapping) |
+
+### 15.2 S4.1: 48-bit/four-level container and Sv39 compatibility
+
+`s1Mode=8` uses three levels with 9+9+9+12 VA split; `s1Mode=9` uses Sv48
+four levels with 9+9+9+9+12 split. Canonical checks require bits `[63:48]`
+to replicate bit47 in Sv48 and bits `[63:39]` to replicate bit38 in Sv39
+(both low and sign-extended high halves are accepted for translation).
+PTE shape remains clean-room Sv39-compatible: `V R W X U G A D`, `PPN[27:0]`
+at `[37:10]`, reserved `[53:38]==0`, `W=1,R=0` rejected, and leaves allowed
+at 4 KiB, 2 MiB, 1 GiB and (Sv48) 512 GiB with superpage alignment checks.
+A non-leaf PTE at level 0 is a loud `FAULT_INVALID_LEVEL` (code 13). Engine 6/7
+on a translation descriptor rejects code 9; access 3..7 rejects code 14;
+unsupported satp MODE/root/ASID-field bits reject code 6; non-canonical VA
+rejects code 1.
+
+The TLB (64 entries) and PWC (32 entries) are fully tagged by stage, MODE,
+ASID, VMID, root, engine, context and leaf global/span. Non-global entries
+match only when all tags match (or `CTL.bit7` explicitly permits cross-engine
+sharing); a `G` leaf matches every ASID/VMID/root/engine within its stage.
+Per-engine default matching is proven by the RTL differential. Flush-all/
+ASID/VMID/VA-range/engine/stage scopes drain the active request, apply the
+invalidation, increment the epoch and `DIAG` flush counter; flush acceptance
+increments the epoch immediately so in-flight walks/updates cannot refill or
+persist stale TLB/PWC entries. A stage-2 flush conservatively drops all PWC
+entries because nested stage-1 PWC entries cache the stage-2-translated HPA
+of stage-1 PTE lines.
+
+### 15.3 S4.3: hardware A/D update
+
+With `CTL.bit3=0`, missing `A` (or missing `D` on a write) faults loudly with
+code 7 and leaves memory untouched. With `CTL.bit3=1` the walk computes the
+leaf update `pte | A | (write ? D : 0)` and persists it before filling the
+TLB/PWC; a TLB hit whose cached entry lacks the needed A/D bit performs the
+same persistence update on the hit without walking. `CTL.bit4=0` writes the
+full modified 64-byte PTE line with full strobes; `CTL.bit4=1` issues a real
+64-bit atomic OR (`AtomOp.OR`, size 8 B) at the physical PTE address. The
+service tracks the translated physical PTE address even when the stage-1
+page-table page lives in GPA space, so nested A/D updates land at the HPA.
+If a flush changes the epoch while an update is in flight, the update still
+completes in memory but TLB/PWC refill is suppressed; subsequent walks see a
+fresh mapping. `FAULT_ABORTED=18`, `FAULT_BUSY=19`, `FAULT_DISABLED=20` and
+`FAULT_BAD_DESC=21` complete the validation matrix.
+
+### 15.4 S4.4: nested stage-1 -> stage-2 translation across engine classes
+
+With `CTL.bit5=1`, stage-1 leaf GPAs are translated through the stage-2 unit
+(supervisor data, SUM=1/MXR=0, write/exec preserved) to final HPA; with
+`CTL.bit6=1`, every stage-1 PTE line fetch is itself translated GPA->HPA
+through stage 2 (supervisor read, SUM=1/MXR=0, D not required). Stage-1
+tables/pointers/leaves are GPAs while stage-2 tables are physical. Bad stage-2
+MODE/root rejects code 10 stage 2; nested without stage 2 rejects code 12;
+a stage-1 GPA with bit39 set when stage 2 is Sv39 (bounded 39-bit input)
+rejects code 11 with the faulting PTE/leaf GPA. A fault during a stage-2
+walk or PTE-fetch stage-2 translation is attributed to stage 2 with the
+original VA retained and the faulting PTE/leaf GPA exposed in `GPA_LO`/DIAG.
+Stage-1 and stage-2 TLB entries are distinguished by the stage tag; stage-1
+leaf TLB entries cache the GPA (so a stage-2 remap+flush can re-translate the
+same stage-1 translation), while stage-2 entries cache the final HPA. The
+service accepts explicit engine tags for CP (0), CU (1), DMA (2), MCU (3),
+Raster (4) and ROP (5) and proves all six in the directed/random differential;
+it is a bounded service-level integration, not a claim that every existing
+engine datapath was rewired (honest gap in `docs/06-verification.md`).
+
+### 15.5 S4.2: scanout/display translation path
+
+`CMD.bit1` translates and fetches `RANGE.pages` consecutive 4 KiB scanout
+pages starting at the page-aligned low-half canonical VA (bounded per-mode
+page limit) using engine tag 6 (internal scanout) and supervisor read
+permissions, preserving request order in the single memory master and issuing
+a 64-byte fetch at each translated HPA. Supported formats are RGBA8, BGRA8,
+RGB565 and R8 with the linear feature only. Unsupported format (code 15),
+unsupported feature (code 16), reserved CFG/RANGE bits (21/17), pages 0/65
+(17), unaligned/overflowing VA (17) and non-canonical VA (1) reject loudly
+before any memory fetch; a fault on page N reports stage/code/GPA and leaves
+`scanout-done=0`, with earlier completed page translations counted. `CMD.fence`
+completes only after drain and clears current fault status; CMD flush
+commands may be queued while a scanout is active and apply after drain with
+stale-epoch refill suppression.
+
+### 15.6 S4.5: extended ATS/PRI page-request/invalidation/response transport
+
+`AtsPriVai` reuses `ATSPRI_*` and adds bounded transport behavior under
+`AURORA_VAIOMMU=1`: a four-entry request FIFO (existing descriptor queue) plus
+a four-entry ordered response FIFO decoupling descriptor retirement from the
+`prgValid/prgReady` transport handshake, preserving sequence order and tags
+(seq/ASID/PASID/VMID/VA/pages/access/permission). `CTL.bit3` is a W1P abort
+pulse: a held/active PRG retires as abort with `responseCode=3` (pushed if
+the response queue has space), and an active PRGI in dispatch/ack wait
+retires with `FAULT_ABORTED=12` without emitting an invalidation pulse.
+Existing timeout/retry/terminal-response-failure/validation/four-entry
+request-queue-full evidence remains; response-queue full applies backpressure
+and uses the same timeout/retry budget. `STATUS[15:12]` reports response queue
+count and `[23:16]` peak; `CAP` adds bits 11..13
+(`CAP_TRANSPORT|CAP_RESPONSE_QUEUE|CAP_ABORT`, value `0x01403cff`). The
+existing `startBlock`/`invBusy`/`invAck` drain coordination serializes with
+`TlbInvalidation`/shared-MMU flush hierarchy. This is a bounded local
+PCIe-class transport model (no TLPs/PHY, no real host IOMMU, no PASID table
+walk in PRG) as recorded in the honest gaps.
+
+### 15.7 Evidence command surface
+
+- `PYTHONPATH=sw:tests python3 -m unittest tests.test_mmu_model tests.test_two_stage_mmu_model tests.test_tlb_invalidation_model tests.test_atspr tests.test_vaiommu_model tests.test_atspri_vai_model tests.test_host_regs tests.test_scope_docs`
+- `python3 tests/vaiommu/run_vaiommu.py` (standalone Vaiommu Verilator + independent Python model differential)
+- `python3 tests/vaiommu/run_atspri_vai.py` (standalone AtsPriVai Verilator + cycle model differential)
+- `AURORA_VAIOMMU=1 JOBS=2 scripts/build_sim.sh` (opt-in full-system profile)
+- `python3 tests/run_vaiommu_sim.py --sim build/obj_dir_vaiommu/aurora_sim` (full-RTL window/Sv48/A-D/scanout/fence integration)
+- `JOBS=2 scripts/build_sim.sh` (fresh default build; default contracts + `run_vaiommu_sim.py` disabled-window proof)
+- `cmake -S sw/vulkan -B build/vulkan -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim` and `ctest --test-dir build/vulkan -R '^(vaiommu_unit|atspri_vai_unit|vaiommu_rtl|vaiommu_opt_rtl)$' --output-on-failure`
+- `PYTHONPATH=sw python3 -m unittest discover -s tests`
+
+Standalone unit Tbenches reuse an existing binary only when it is newer than the listed RTL/generator/TB inputs; otherwise they regenerate and compile under the shared build lock. The opt-in full-system build was not run in this batch; the default build proves the disabled window and unchanged contracts while the standalone RTL differentials cover S4.1-S4.5.

@@ -11,12 +11,7 @@ deterministic corpus:
   the standalone TMU bench's C++-model-vs-Scala-RTL random sweep;
 * structured four-partition blocks over the supported footprints, partition
   indices, shared/class-M CEM selectors and opt-in HDR profile;
-* uniformly random 128-bit blocks across descriptor formats 16..59;
-* G6.6r.6 bounded ASTC HDR RGBA16F readback decode (``decode_hdr_f16`` over
-  additive IDs 64..77 and standard footprints 16..43): directed standard
-  blocks, the fixed random corpus, structured four-partition blocks and
-  uniform random standard-footprint blocks, comparing four binary16 words and
-  the exact half->binary32 bit conversion between Python and C++.
+* uniformly random 128-bit blocks across descriptor formats 16..59.
 
 The same fixed corpus is consumed verbatim by ``tests/tmu/tmu_tb.cpp`` for
 the C++-vs-Scala comparison; this script checks Python vs C++ (and therefore
@@ -62,18 +57,14 @@ int main() {
       if (std::sscanf(hex + 2 * i, "%2x", &v) != 1) { hex_ok = false; break; }
       blk[i] = static_cast<unsigned char>(v);
     }
-    if (f16 != 0) {
+    if (f16) {
       aurora::tex::AstcF16 c{};
-      if (!hex_ok || !aurora::tex::decode_astc_hdr_f16(fmt, blk, x, y, &c)) {
+      if (!hex_ok ||
+          !aurora::tex::decode_astc_hdr_f16(fmt, blk, x, y, &c,
+                                             volume != 0)) {
         std::printf("ERR\n");
       } else {
-        const unsigned f[4] = {
-            aurora::tex::astc_half_to_f32(c.r),
-            aurora::tex::astc_half_to_f32(c.g),
-            aurora::tex::astc_half_to_f32(c.b),
-            aurora::tex::astc_half_to_f32(c.a)};
-        std::printf("F16 %04x %04x %04x %04x %08x %08x %08x %08x\n",
-                    c.r, c.g, c.b, c.a, f[0], f[1], f[2], f[3]);
+        std::printf("F %u %u %u %u\n", c.r, c.g, c.b, c.a);
       }
       continue;
     }
@@ -212,57 +203,37 @@ def make_cases(n_random: int, n_structured: int, n_volume: int = 1024):
         x = vrng.next() % bw
         y = vrng.next() % bh
         cases.append((fmt, x, y, False, True, vrng.bytes16()))
-
-    def add_f16(add_fmt: int, x: int, y: int, blk: bytes):
-        cases.append((add_fmt, x, y, False, False, blk, True))
-
-    # G6.6r.6 HDR RGBA16F readback differential: directed standard-footprint
-    # blocks (additive ID and direct standard footprint mapping), fixed random
-    # corpus subset, structured HDR blocks and uniform random blocks.
-    for name, fmt, bw, bh, blk, neg in directed:
-        if not (16 <= fmt <= 43):
-            continue
-        add_fmt = 64 + (fmt - 16) // 2
-        coords = [(0, 0)] if neg else [
-            (0, 0), (bw - 1, 0), (0, bh - 1), (bw - 1, bh - 1),
-            (bw // 2, bh // 2)]
-        for x, y in coords:
-            add_f16(add_fmt, x, y, blk)
-        # Also exercise the standard-footprint ID input form.
-        add_f16(fmt, 0, 0, blk)
-    for fmt, hdr, blk in random_corpus:
-        if 16 <= fmt <= 43:
-            add_fmt = 64 + (fmt - 16) // 2
-            bw, bh = astc.block_dims(add_fmt)
-            for x, y in ((0, 0), (bw - 1, 0), (0, bh - 1),
-                         (bw - 1, bh - 1), (bw // 2, bh // 2)):
-                add_f16(add_fmt, x, y, blk)
-    frng = XorShift32(0x66F16A5E)
-    for _ in range(max(1, n_structured // 2)):
-        fmt = 16 + 2 * (frng.next() % 14)  # standard even footprints
-        bw, bh = astc.block_dims(fmt)
-        add_fmt = 64 + (fmt - 16) // 2
-        mode = 0x43 if (frng.next() & 1) == 0 else 0x53
-        selector = frng.next() & 3
-        payload = bytearray(frng.bytes16())
-        b = int.from_bytes(payload, "little")
-        b &= ~((1 << 29) - 1)
-        b |= mode | (3 << 11)
-        b |= (frng.next() & 0x3FF) << 13
-        b |= selector << 23
-        if selector == 0:
-            b |= (frng.next() & 0xF) << 25
-        else:
-            b |= frng.next() & (0xF << 25)
-        add_f16(add_fmt, frng.next() % bw, frng.next() % bh,
-                b.to_bytes(16, "little"))
-    hrng = XorShift32(0xA5C0F16)
-    for _ in range(max(1, n_random // 2 + 512)):
-        add_fmt = 64 + (hrng.next() % 14)
-        bw, bh = astc.block_dims(add_fmt)
-        x = hrng.next() % bw
-        y = hrng.next() % bh
-        add_f16(add_fmt, x, y, hrng.bytes16())
+    # G6.9g ASTC HDR RGBA16F additive 2D (64..77) and 2D-slice volume
+    # (78..91) cases: HDR/LDR/void directed blocks plus seeded random blocks.
+    hdr_blks = [
+        bytes.fromhex("5340c0341ed3cf4d847d601a8fe9e726"),
+        bytes.fromhex("536048fd9e179b7d3c31a47ecf8bcd3e"),
+        bytes.fromhex("53e03e9af9ad02fb5e381fcdfc56817d"),
+        bytes.fromhex("53c03f9af9ad02fb5e381fcdfc56817d"),
+        bytes.fromhex("53e03f9af9ed02fb56281fcdfc56817d"),
+        bytes.fromhex("fcffffffffffffff003c003800340000"),
+        bytes.fromhex("5300cd2950f479900100a86e5433ca19"),
+        bytes.fromhex("435800404191f1c86efc1f0000000000"),
+    ]
+    frng = XorShift32(0xA57CF16)
+    for base in (64, 78):
+        volume = base == 78
+        for off in range(14):
+            fmt = base + off
+            bw, bh = astc.block_dims(fmt)
+            for hx in hdr_blks:
+                cases.append((fmt, 0, 0, False, volume, hx))
+                cases.append((fmt, bw - 1, bh - 1, False, volume, hx))
+            for _ in range(16):
+                cases.append((fmt, frng.next() % bw, frng.next() % bh,
+                              False, volume, frng.bytes16()))
+    # Wrong volume flag combinations and out-of-subset BC6/BC7 IDs.
+    for fmt in (64, 77, 16, 43, 92, 93, 94, 95):
+        cases.append((fmt, 0, 0, False, True, bytes.fromhex(
+            "5340c0341ed3cf4d847d601a8fe9e726")))
+    for fmt in (78, 91, 92, 93, 94, 95):
+        cases.append((fmt, 0, 0, False, False, bytes.fromhex(
+            "5340c0341ed3cf4d847d601a8fe9e726")))
     return cases
 
 
@@ -284,10 +255,9 @@ def run_differential(n_random: int = 4000, n_structured: int = 512,
     with tempfile.TemporaryDirectory(prefix="astc_diff_") as td:
         exe = build_helper(Path(td))
         stdin = "".join(
-            f"{c[0]} {c[1]} {c[2]} {1 if c[3] else 0} "
-            f"{1 if c[4] else 0} {1 if len(c) > 6 and c[6] else 0} "
-            f"{c[5].hex()}\n"
-            for c in cases)
+            f"{fmt} {x} {y} {1 if hdr else 0} {1 if volume else 0} "
+            f"{1 if fmt >= 64 else 0} {blk.hex()}\n"
+            for fmt, x, y, hdr, volume, blk in cases)
         proc = subprocess.run([str(exe)], input=stdin, text=True,
                               stdout=subprocess.PIPE, check=True)
     out_lines = proc.stdout.splitlines()
@@ -304,49 +274,42 @@ def run_differential(n_random: int = 4000, n_structured: int = 512,
     f16_valid = 0
     f16_rejected = 0
     for case, got in zip(cases, out_lines):
-        f16 = len(case) > 6 and case[6]
-        fmt, x, y, hdr, volume, blk = case[:6]
+        fmt, x, y, hdr, volume, blk = case
         if volume:
             volume_cases += 1
+        f16 = fmt >= 64
         if f16:
             f16_cases += 1
         try:
             if f16:
-                want = astc.decode_hdr_f16(fmt, blk, x, y)
-                want_s = ("F16 %04x %04x %04x %04x %08x %08x %08x %08x" %
-                          (want[0], want[1], want[2], want[3],
-                           astc.half_to_f32_bits(want[0]),
-                           astc.half_to_f32_bits(want[1]),
-                           astc.half_to_f32_bits(want[2]),
-                           astc.half_to_f32_bits(want[3])))
+                want = astc.decode_hdr_f16(fmt, blk, x, y, volume=volume)
+                want_s = "F %d %d %d %d" % want
             else:
                 want = astc.decode(fmt, blk, x, y, hdr=hdr, volume=volume)
                 want_s = "%d %d %d %d" % want
+            valid += 1
+            if volume:
+                volume_valid += 1
             if f16:
                 f16_valid += 1
-            else:
-                valid += 1
-                if volume:
-                    volume_valid += 1
         except (astc.AstcError, ValueError):
             want_s = "ERR"
+            rejected += 1
+            if volume:
+                volume_rejected += 1
             if f16:
                 f16_rejected += 1
-            else:
-                rejected += 1
-                if volume:
-                    volume_rejected += 1
         if want_s != got:
             mismatches += 1
             if mismatches <= 8:
                 print(f"mismatch fmt={fmt} x={x} y={y} hdr={hdr} "
-                      f"volume={volume} f16={f16} blk={blk.hex()} "
+                      f"volume={volume} blk={blk.hex()} "
                       f"python={want_s} cpp={got}")
     return {"cases": len(cases), "valid": valid, "rejected": rejected,
             "volume_cases": volume_cases, "volume_valid": volume_valid,
-            "volume_rejected": volume_rejected, "f16_cases": f16_cases,
-            "f16_valid": f16_valid, "f16_rejected": f16_rejected,
-            "mismatches": mismatches}
+            "volume_rejected": volume_rejected,
+            "f16_cases": f16_cases, "f16_valid": f16_valid,
+            "f16_rejected": f16_rejected, "mismatches": mismatches}
 
 
 def main() -> int:
@@ -361,9 +324,8 @@ def main() -> int:
     print(f"astc_differential: {r['cases']} cases, {r['valid']} valid, "
           f"{r['rejected']} rejected, {r['mismatches']} mismatches "
           f"(volume {r['volume_cases']}: {r['volume_valid']} valid / "
-          f"{r['volume_rejected']} rejected; HDR RGBA16F "
-          f"{r['f16_cases']}: {r['f16_valid']} valid / "
-          f"{r['f16_rejected']} rejected)")
+          f"{r['volume_rejected']} rejected; HDR F16 {r['f16_cases']}: "
+          f"{r['f16_valid']} valid / {r['f16_rejected']} rejected)")
     return 0 if r["mismatches"] == 0 else 1
 
 

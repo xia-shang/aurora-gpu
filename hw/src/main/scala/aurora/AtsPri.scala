@@ -125,7 +125,13 @@ object AtsPri {
   val FAULT_ACK_TIMEOUT = 10
   /** Descriptor retired after its retry budget was exhausted. */
   val FAULT_RETRY_EXHAUSTED = 11
+  /** Active descriptor aborted by the opt-in VAIOM mu transport extension. */
+  val FAULT_ABORTED = 12
 
+  val RESP_ABORTED = 3
+  val CAP_TRANSPORT = 0x800
+  val CAP_RESPONSE_QUEUE = 0x1000
+  val CAP_ABORT = 0x2000
   val CAP_PRESENT = 0x001
   val CAP_PRG = 0x002
   val CAP_PRGI = 0x004
@@ -144,13 +150,10 @@ object AtsPri {
       (CAP_VERSION.toLong << 24)
 }
 
-class AtsPri(c: AuroraConfig) extends Module {
-  import AtsPri._
-
-  require(c.addrBits == MMU.PA_BITS, s"AtsPri requires addrBits=${MMU.PA_BITS}")
-  require(c.atsPri, "AtsPri requires atsPri=true")
-
-  val io = IO(new Bundle {
+/** Shared structural port type for the base and VAIOM mu extended ATS/PRI
+  * service modules. Both expose the same 15-word host window and response /
+  * invalidation handshake signals. */
+class AtsPriIo(c: AuroraConfig) extends Bundle {
     /** Host register write/read interface (window-local word index). */
     val hostWr = Input(Bool())
     val hostAddr = Input(UInt(5.W))
@@ -183,7 +186,17 @@ class AtsPri(c: AuroraConfig) extends Module {
     val busy = Output(Bool())
     /** Level interrupt output (gated by CTL.irqEnable and IRQ mask). */
     val irq = Output(Bool())
-  })
+}
+
+trait AtsPriIoProvider { val io: AtsPriIo }
+
+class AtsPri(c: AuroraConfig) extends Module with AtsPriIoProvider {
+  import AtsPri._
+
+  require(c.addrBits == MMU.PA_BITS, s"AtsPri requires addrBits=${MMU.PA_BITS}")
+  require(c.atsPri, "AtsPri requires atsPri=true")
+
+  val io = IO(new AtsPriIo(c))
 
   // ------------------------------------------------------------- controls
   val ctlEnable = RegInit(false.B)

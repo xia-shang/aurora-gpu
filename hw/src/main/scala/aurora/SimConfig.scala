@@ -34,14 +34,22 @@ object SimConfig {
     // resident warps so all four litmus roles (MP/SB/IRWR) can run together.
     val simWeakMem = sys.env.get("AURORA_WEAK_MEM")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // S5.x coarse memory/coherence/DRAM fabric combined opt-in profile.
+    // Separate RTL/block/object directories; enables the five bounded slices
+    // together with 128 B L1D lines over the 64 B L2/fabric ABI.
+    val simMemFabric = sys.env.get("AURORA_MEMFABRIC")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G6.6s opt-in bounded four-slice texture requester contexts per CU.
     // `AURORA_TMU_SLICES=2|4` (or `AURORA_TMU4=1` as the four-slice alias)
     // enables the bounded requester slot pool; the default is 1 slice and
     // keeps the checked-in one-TMU-per-CU model and 2-warp fast CU unchanged.
     val simTmu4 = sys.env.get("AURORA_TMU4")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // G6.9g/rptmux opt-in physical 4-TMU/SM sampler replication
+    // (`AURORA_PHYS_TMU=4`). Default 1 preserves the single shared sampler.
+    val simPhysTmu = sys.env.get("AURORA_PHYS_TMU").map(_.toInt).getOrElse(1)
     val simTmuSlices = sys.env.get("AURORA_TMU_SLICES").map(_.toInt)
-      .getOrElse(if (simTmu4) 4 else 1)
+      .getOrElse(if (simTmu4 || simPhysTmu == 4) 4 else 1)
     val simWarps = sys.env.get("AURORA_WARPS").map(_.toInt)
       .getOrElse(if (simWide || simWeakMem) 4 else 2)
     val simCus = sys.env.get("AURORA_NUM_CU").map(_.toInt)
@@ -97,6 +105,8 @@ object SimConfig {
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simL2Sideband = sys.env.get("AURORA_L2_SIDEBAND")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simL2CompGeneral = simMemFabric || sys.env.get("AURORA_L2_COMP_GENERAL")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G3.4 A/B: `AURORA_LSU_SLOTS=1` builds the single-outstanding LSU for a
     // direct cycle/stall comparison; the checked-in default is two slots.
     val simLsuSlots = sys.env.get("AURORA_LSU_SLOTS").map(_.toInt)
@@ -116,6 +126,14 @@ object SimConfig {
     val simRfGprs = sys.env.get("AURORA_RF_GPRS").map(_.toInt)
       .getOrElse(if (simRfWave64) 64 else 32)
     val simLanes = if (simRfWave64) 64 else 32
+    // A3.4c opt-in dedicated scalar/uniform scheduler + 64+ uniform file.
+    val simUniformScheduler = sys.env.get("AURORA_UNIFORM_SCHED")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simUregs = sys.env.get("AURORA_UNIFORM_REGS").map(_.toInt)
+      .getOrElse(if (simUniformScheduler) 64 else 16)
+    // A3.4c opt-in physical 4-scheduler SIMD issue profile.
+    val simSchedulerSimd = sys.env.get("AURORA_SCHED_SIMD")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // A3.2 opt-in scalar/uniform datapath and export bus profile
     // (`AURORA_SCALAR_EXPORT=1`, separate rtl/blocks/obj directories).
     val simScalarExport = sys.env.get("AURORA_SCALAR_EXPORT")
@@ -129,7 +147,9 @@ object SimConfig {
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simTexMmu = sys.env.get("AURORA_TEX_MMU")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
-    val simUseMmu = simSharedMmu || simMcuSharedMmu || simTexMmu ||
+    val simVaiommu = sys.env.get("AURORA_VAIOMMU")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simUseMmu = simSharedMmu || simMcuSharedMmu || simTexMmu || simVaiommu ||
       sys.env.get("AURORA_ATS_PRI")
       .exists(v => v == "1" || v == "true" || v == "TRUE") ||
       sys.env.get("AURORA_USE_MMU")
@@ -175,7 +195,9 @@ object SimConfig {
     // shared L1T hierarchy. Enabling L0T implies shared L1T so the profile is
     // always a coherent two-level hierarchy; geometry overrides are bounded
     // by AuroraConfig.
-    val simSharedL0t = sys.env.get("AURORA_SHARED_L0T")
+    val simSharedHier = sys.env.get("AURORA_SHARED_HIER")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simSharedL0t = simSharedHier || sys.env.get("AURORA_SHARED_L0T")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simSharedL0tBytes = sys.env.get("AURORA_SHARED_L0T_BYTES")
       .map(_.toInt).getOrElse(2 * 1024)
@@ -189,7 +211,7 @@ object SimConfig {
     // (`AURORA_SHARED_L0I_HIER=1`, which implies sharedL0i=true).
     val simSharedL0iHier = sys.env.get("AURORA_SHARED_L0I_HIER")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
-    val simSharedL0i = simSharedL0iHier || sys.env.get("AURORA_SHARED_L0I")
+    val simSharedL0i = simSharedL0iHier || simSharedHier || sys.env.get("AURORA_SHARED_L0I")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simSharedL0iBytes = sys.env.get("AURORA_SHARED_L0I_BYTES")
       .map(_.toInt).getOrElse(2 * 1024)
@@ -198,7 +220,7 @@ object SimConfig {
     val simSharedL0iMshrs = sys.env.get("AURORA_SHARED_L0I_MSHRS")
       .map(_.toInt).getOrElse(2)
     // L0T is always layered over the shared L1T service.
-    val simSharedL1tEff = simSharedL1t || simSharedL0t
+    val simSharedL1tEff = simSharedL1t || simSharedL0t || simSharedHier
     // The synthesis default is 2 CUs x 4 warps in one 2-CU shader cluster;
     // the fast simulation model is pinned to one CU so the Verilator C++
     // stays inside the host budget. The wide simulation profile changes all
@@ -207,23 +229,35 @@ object SimConfig {
       numCU = simCus, clusterCUs = simClusterCus, warpsPerCU = simWarps,
       useMMA = simMma, gto = simGto, schedulers = simSchedulers,
       useL2 = simL2, l2Ways = simL2Ways, l2Slices = simL2Slices,
-      l2LineBytes = simL2Line, l2CompBacking = simL2CompBacking,
-      l2PolicySideband = simL2Sideband,
-      l1LineBytes = simL1Line,
+      l2LineBytes = if (simMemFabric) 64 else simL2Line,
+      l2CompBacking = simL2CompBacking || simMemFabric,
+      l2CompGeneral = simL2CompGeneral,
+      l2PolicySideband = simL2Sideband || simMemFabric,
+      l1LineBytes = if (simMemFabric) 128 else simL1Line,
+      l1WriteBack = simMemFabric,
+      shaderCachePolicy = simMemFabric,
       sectorFill = simSectorFill,
       l2Pipe = simL2Pipe, l2PipeDepth = simL2PipeDepth,
-      l2Banked = simL2Banked, l2Qos = simL2Qos, memCtl = simMemCtl,
+      l2Banked = simL2Banked, l2Qos = simL2Qos,
+      memCtl = simMemCtl || simMemFabric,
+      memCtlMulti = simMemFabric,
       lsuSlots = simLsuSlots,
       lanes = simLanes, gprs = simRfGprs, rfWave64 = simRfWave64,
       rfBanks = simRfBanks, operandCollectorEntries = simRfCollectorEntries,
       scalarExport = simScalarExport,
+      uniformScheduler = simUniformScheduler,
+      uregs = simUregs,
+      schedulerSimd = simSchedulerSimd,
       useMmu = simUseMmu,
-      sharedMmu = simSharedMmu || simMcuSharedMmu || simAtsPri,
+      sharedMmu = simSharedMmu || simMcuSharedMmu || simAtsPri || simVaiommu,
       mcuSharedMmu = simMcuSharedMmu,
       textureMmu = simTexMmu,
-      tlbInvalidation = simTlbInv || simAtsPri,
-      atsPri = simAtsPri,
-      cohIo = simCohIo,
+      tlbInvalidation = simTlbInv || simAtsPri || simVaiommu,
+      atsPri = simAtsPri || simVaiommu,
+      vaiommu = simVaiommu,
+      cohIo = simCohIo || simMemFabric,
+      cohFabric = simMemFabric,
+      memFabric = simMemFabric,
       weakMemory = simWeakMem,
       ropWide = simRopWide,
       ropAtom = simRopAtom,
@@ -231,12 +265,14 @@ object SimConfig {
       sharedL1tWays = simSharedL1tWays,
       sharedL1tMshrEntries = simSharedL1tMshrs,
       sharedL0t = simSharedL0t, sharedL0tBytes = simSharedL0tBytes,
+      sharedHier = simSharedHier,
       sharedL0tWays = simSharedL0tWays,
       sharedL0tMshrEntries = simSharedL0tMshrs,
       sharedL0i = simSharedL0i, sharedL0iBytes = simSharedL0iBytes,
       sharedL0iWays = simSharedL0iWays,
       sharedL0iMshrEntries = simSharedL0iMshrs,
       sharedL0iHier = simSharedL0iHier,
-      tmuSlices = simTmuSlices)
+      tmuSlices = simTmuSlices,
+      physicalTmus = simPhysTmu)
   }
 }

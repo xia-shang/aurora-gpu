@@ -509,6 +509,8 @@ def main(argv=None) -> int:
         "dry_run": bool(args.dry_run),
         "verdict": None,
         "exit_code": None,
+        "conformance_claim": False,
+        "external_blocker": None,
         "deqp": {
             "path": str(deqp) if deqp else None,
             "present": deqp is not None,
@@ -561,15 +563,22 @@ def main(argv=None) -> int:
         return EXIT_PASS
 
     if deqp is None:
-        reason = ("deqp-vk not found; set DEQP_VK_BIN or pass --deqp "
-                  "(the CTS binary is not vendored)")
+        reason = ("external-blocked: deqp-vk not found; set DEQP_VK_BIN or "
+                  "pass --deqp (the CTS binary is not vendored)")
         report["verdict"] = "SKIP"
         report["exit_code"] = EXIT_SKIP
         report["skip_reason"] = reason
+        report["external_blocker"] = {
+            "dependency": "DEQP_VK_BIN",
+            "status": "external-blocked",
+            "conformance_claim": False,
+            "reason": reason,
+        }
         report["finished_utc"] = utc_now()
         path = write_report(out_dir, report)
         print(f"CTS: SKIP {reason}")
-        print(f"  tracked cases={len(cases)} report={path}")
+        print(f"  external_blocker=DEQP_VK_BIN conformance_claim=false "
+              f"tracked cases={len(cases)} report={path}")
         return EXIT_SKIP
 
     runs: list[dict] = []

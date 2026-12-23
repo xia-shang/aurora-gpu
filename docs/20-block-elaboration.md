@@ -412,8 +412,13 @@ the opt-in profile regenerated `L2 12.867 s / GpuMcu 2.247 s / CP 2.750 s /
 ROP 19.069 s / CU 199.002 s`, reported the same ABI and Verilator
 **562.148 s** (elab 11.249 / cvt 30.530 / bld 499.551; 73 modules,
 274.355 MB sources -> 245.527 MB in 333 C++ files, 2,543.715 MB alloc).
-outputs, so the ROP interface is 124 ports in the default block elaboration;
-the opt-in wide elaboration uses the same `RopConfig`/`ROPIO` inputs/outputs.
+outputs, so the ROP interface stays at the default block port count (134 in
+the current merged ABI); the opt-in wide elaboration adds the optional
+`ROP_WIDE4_*` and batch-13 `ROP_FULL_*` inputs/outputs only when
+`AuroraConfig.ropWide` is true, and the opt-in atom elaboration widens
+`atomFormat` to three bits only when `ropAtom` is true. Default block ABI,
+cycle contracts and host windows remain unchanged; the new `ROP_FULL_*`
+window at `0x2a00..0x2a3c` is checked disjoint by `tests/test_host_regs.py`.
 The combined batch-8 default build row records the final measured counts. The G3.2/G3.1b increment adds two RF control inputs and twelve RF perf-counter
 outputs to `ComputeUnitIO`, hence CU 222 -> 236 after the A2f/rfbank merges. The A4a/A1e top also elaborates `GfxMemTranslator`/`GfxVMU` inside
 `AuroraTop.sv` (no duplicate module with `GpuMcu.sv`'s `MMU`). The standalone blocks keep ports that
@@ -1077,3 +1082,23 @@ python3 tests/run_l2_sim.py
 python3 tests/run_atomics_sim.py
 python3 tests/run_gpu_mcu_sim.py
 ```
+
+Batch-13 rptmux S3.1/S3.2 (dynamic viewport/scissor, partial render areas,
+1..8 subpasses, partial/multi-rectangle colour resolves, aliasing rejection)
+are ICD command-recording/validation and copyback changes only: they add no
+RTL block, port, configuration or MMIO window, and the free tail
+`0x22d0..0x22ff` plus `0x2a40..0x2a7f` remain unused. S3.3 extends the existing
+ASTC decoder in `AstcDecode.scala`/`TextureUnit.scala` with additive internal
+RGBA16F IDs `64..91` and 8-bit `texFormat` handling; it does not change the
+default block ports or ABI. S3.4 adds the opt-in `TmuPhysicalUnit` module
+(emitted by `TmuGen` as `TmuPhysicalUnit.sv` for the standalone bench and
+synthesized inside `ComputeUnit` only when `physicalTmus=4`; default builds
+instantiate no new module and keep `CU 238` ports). Its private per-TMU arbiter
+evidence bundle is an optional CU output (`physTmuStats`) and is not wired to
+a new host MMIO window; the existing `TMU_SLICE_*` window reports per-slot
+counts. S3.5 adds `sharedHier` configuration (combining the already-present
+shared L0T/L1T and L0I paths) and `TmuGen` emits distinct 8-requester wrappers
+`SharedTextureCache8.sv`, `SharedL0TextureCache8.sv` and
+`SharedL0InstructionCache8.sv` for the standalone scale-out benches while
+preserving the default 4-port SV module names. Exact default/opt-in ABI and
+module-count results are recorded in docs/06 §9.
