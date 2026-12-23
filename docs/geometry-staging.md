@@ -401,3 +401,22 @@ that fits the documented RTL/ABI and test budget.  Until then, the decision is
 deferred and `geometry_staging_host`/`geometry_staging_rtl` continue to assert
 that geometry/tessellation stages and `pTessellationState` are rejected
 loudly, while plain adjacency topologies remain accepted without a stage.
+
+## 8. Batch-15 residual closure (decision unchanged)
+
+Re-baselined on merged post-batch-14 master (`bb11b05`).  No hardware geometry
+or tessellation stage is added and no feature is advertised:
+`geometryShader`/`tessellationShader` stay `VK_FALSE`.  The residual closure
+re-verifies the loud boundary for dynamic primitive topology: a pipeline
+declaring `VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY` rejects
+`VK_PRIMITIVE_TOPOLOGY_PATCH_LIST` at setter/effective-state validation and
+draws no fragments (`test_dynamic_state`, host RefBackend plus RTL SimBackend differential),
+while the ten list/strip/fan/point/line/adjacency
+topologies remain supported and restart stays strip-only.  `geometry_staging_host`
+is re-run PASS on the merged tree (0.17 s) and the Batch-14 X3 fresh
+default-RTL measurement (11,241-cycle dispatch, 65,231-cycle staged total
+versus 53,990 direct, 0 byte differences) remains the recorded measurement;
+the RTL `geometry_staging_rtl` row was not rerun in this bounded residual
+slice because no RTL source changed.  The compute-staging path and loud
+rejection matrix are unchanged; no hardware GS/TS ISA/ABI/MMIO/module is
+claimed.

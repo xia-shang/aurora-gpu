@@ -1117,8 +1117,12 @@ have a 3600 s timeout.
   interpolation, depth test/write are RTL.
 - The fragment shader is launched as 32-thread blocks (one warp per block),
   because the ROP walks the same fragment stream; the host reference uses 64.
-- Instancing and bounded core dynamic viewport/scissor/line-width state are
-  supported; other dynamic states remain unsupported. Multiple colour
+- Instancing and bounded core dynamic state (viewport/scissor/count forms,
+  line width, cull/front face, depth test/write/compare/bounds/bias, stencil
+  test/op/masks/reference, primitive topology/restart and vertex binding
+  stride) are supported through the same per-draw snapshot on both backends;
+  blend/logic/extended-dynamic-state3 and geometry/tessellation remain
+  unsupported. Multiple colour
   attachments are supported on the 1x render-pass path and, for 1..4
   RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 (RGBA16 attachment 0 only) targets with
   shared D24/D24S8/D32/D32S8 depth/stencil, at fixed-pattern 4x/8x MSAA
@@ -2309,7 +2313,7 @@ Useful environment knobs:
 | Concurrency | Every dispatch is a synchronous `fork`/`exec` of `aurora_sim`; no queue overlap, no async compute. |
 | Memory scale | 254 MiB usable (2 MiB reserved); every dispatch moves the full 256 MiB image. |
 | Relocation / BDA | Default relocated-image addresses are unchanged for non-BDA devices; with `bufferDeviceAddress` enabled, image-address allocation makes device addresses directly valid in the simulator image, with compiler range/alignment guards and no generic pointer-graph rewrite. |
-| Descriptor indexing/robustness | Fixed/runtime 1..32 storage-buffer and 2..32 sampled/storage image descriptor arrays, partial binding, variable count, update-after-bind, conservative `robustBufferAccess`/`nullDescriptor`, per-component `robustBufferAccess2`, storage-image `robustImageAccess`/`robustImageAccess2` and bounded dynamic viewport/scissor/line-width state execute on both backends; unserialized/unmatched descriptor forms, transform feedback and geometry/tessellation remain loudly rejected. |
+| Descriptor indexing/robustness | Fixed/runtime 1..32 storage-buffer and 2..32 sampled/storage image descriptor arrays, partial binding, variable count, update-after-bind, conservative `robustBufferAccess`/`nullDescriptor`, per-component `robustBufferAccess2`, storage-image `robustImageAccess`/`robustImageAccess2` and bounded core dynamic state (viewport/scissor/count forms, line width, cull/front face, depth test/write/compare/bounds/bias, stencil test/op/masks/reference, primitive topology/restart, vertex binding stride) execute on both backends; unserialized/unmatched descriptor forms, blend/extended-dynamic-state3 states, transform feedback and geometry/tessellation remain loudly rejected. |
 | Compiler subset | The compiler accepts combined 2D sampled images (`sampler2D`, `usampler2D`, `isampler2D`) with `texelFetch`, explicit Lod 0, explicit Grad/nonzero TXL and (for float formats) implicit LOD, and the same TEX/TLD/TEX.GRAD ops execute on the RTL TMU. Integer formats require `uvec4`/`ivec4` results and reject implicit LOD/linear filtering/mips. The bounded 64-bit integer ALU/control-flow lowering, scalar 64-bit global/shared memory loads/stores (`int64_t`/`uint64_t`, `int64_mem.spv`, `int64_shared.spv`), all-selector 64-bit global/shared atomics (`atomic64.spv` ADD/EXCH/CAS, `atomic64_breadth.spv` all selectors with `.S64`/`.U64` MIN/MAX and shared contention) and bounded 128-bit vector global memory (`vec128_mem.spv`: whole `<4 x i32>`/`<4 x float>` storage-buffer `LDG.128`/`STG.128` lowering with dynamic/constant 16-byte indices) run on the RTL `SimBackend`; 16-byte atomics, shared/constant 128-bit memory, saturating/128-bit ALU forms, function calls (outside the bounded helper path) and unstructured divergent control flow remain unsupported (the latter enforced by the LLVM front-end). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
 ## 10. Files

@@ -8061,10 +8061,10 @@ bool test_state_breadth(GfxContext& ctx) {
         return out;
     };
     {
-        VkPipeline bad = make_pipe({VK_DYNAMIC_STATE_DEPTH_BIAS}, false);
+        VkPipeline bad = make_pipe({VK_DYNAMIC_STATE_BLEND_CONSTANTS}, false);
         if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
-        VkPipeline bad2 =
-            make_pipe({VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT}, false);
+        VkPipeline bad2 = make_pipe(
+            {VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE}, false);
         if (bad2) vkDestroyPipeline(ctx.device, bad2, nullptr);
     }
     const std::vector<VkDynamicState> all_dyn = {

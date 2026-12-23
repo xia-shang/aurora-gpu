@@ -1338,3 +1338,64 @@ at the slice commit: 1070 tests / 5 skipped OK; merged-tree clean run:
 1169 tests / 5 skipped OK. CTest JSON configuration: **229 rows / 139
 `SKIP_RETURN_CODE` properties**; targeted new CTest rows were run directly via
 their underlying commands (not a full CTest sweep).
+
+## 13. Batch 15 residual graphics-v2 pipeline breadth and geometry decision closure
+
+Status: **PASS (bounded ICD/state breadth; no RTL/Scala/ISA/MMIO/block-ABI
+change; hardware geometry/tessellation explicitly deferred).** Re-baselined on
+merged post-batch-14 master `bb11b05`. Owned files: `sw/vulkan/src/icd/icd.cpp`,
+`sw/vulkan/tests/test_dynamic_state.cpp`,
+`sw/vulkan/tests/test_graphics.cpp` (state-breadth negative cases switched to
+still-unsupported dynamic states), `sw/vulkan/README.md`,
+`docs/{05-vulkan,06-verification,13-real-gpu-roadmap,21-graphics-gpu-plan,22-modern-gpu-architecture,geometry-staging,vulkan-rtl-backend}.md`.
+No new CTest row was added (the existing `dynamic_state_host`/`dynamic_state_rtl`
+rows exercise the extended suite), no new MMIO window or register was added,
+and `docs/07`/board files were not edited.
+
+| Slice / scope | Exact commands | Result / functional contract / owned files |
+|---|---|---|
+| **S1 dynamic stencil state** — `STENCIL_TEST_ENABLE`, `STENCIL_OP`, `STENCIL_COMPARE_MASK`, `STENCIL_WRITE_MASK`, `STENCIL_REFERENCE` | `cmake -S sw/vulkan -B build/vulkan -DCMAKE_BUILD_TYPE=Release -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim -DAURORA_GLSLANG=/home/aq/ws/gpu/.tools/glslang/bin/glslangValidator -DAURORA_LLVM_DIR=/home/aq/ws/gpu/.tools/llvm -DAURORA_LLVM_OPT=/home/aq/ws/gpu/.tools/llvm/bin/opt -DAURORA_VULKAN_INCLUDE=/home/aq/ws/gpu/.tools/vulkan/include`; `cmake --build build/vulkan --target test_dynamic_state test_geometry_staging test_graphics test_validation_matrix -j2`; `ctest --test-dir build/vulkan -R '^(dynamic_state_host\|geometry_staging_host\|validation_matrix_host)$' --output-on-failure -j1`; `AURORA_SIM=/home/aq/.local/share/opencode/worktree/f21598/xval/build/obj_dir/aurora_sim AURORA_VK_BACKEND=sim VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json ./build/vulkan/test_dynamic_state`; `PYTHONPATH=sw:tests python3 -m unittest tests.test_scope_docs tests.test_host_regs` | **PASS.** `icd.cpp` accepts the five states, validates `VkStencilOpState`/enum/face-mask (`FRONT_AND_BACK` only; one shared front/back ROP state exists), stores per-command latest values and applies them through the existing `Cmd::graphics` snapshot on both RefBackend and RTL. `test_dynamic_state` draws red with REPLACE/reference 0xA0/writeMask 0xF0 over cleared stencil 0x05 (→0xA5), then draws green only if EQUAL/reference 0xA5/compareMask 0xFF passes; invalid face/op/compare calls are ignored without corrupting state; compare-fail gating leaves clear; missing state and duplicate pipeline state reject loudly. RTL early-Z is gated on depth-test enable, so stencil-only dynamic pipelines use the exact late-Z ROP. No split front/back stencil ops or stencil on depth-only formats claimed. |
+| **S2 dynamic depth bounds and constant depth bias** — `DEPTH_BOUNDS_TEST_ENABLE`, `DEPTH_BOUNDS`, `DEPTH_BIAS_ENABLE`, `DEPTH_BIAS` | same build/test commands; `ctest`/direct RefBackend execution as above | **PASS.** `icd.cpp` validates finite `0 <= min <= max <= 1` bounds and constant-only bias (finite int32 raw factor, slopeFactor 0 and clamp 0; other values loudly ignored), zeros bias when disabled, rejects depth bounds/effective depth use without a depth attachment, and uses the existing ROP/early-Z fields. Host `test_dynamic_state`: D32 bounds `[0.4,0.6]` accept depth 0.5 and `[0.6,0.9]` reject; invalid bounds calls ignored; D24S8 constant `-1000000` raw bias makes LESS pass against clear 0.5 and bias disable restores rejection; missing bounds/enable value and missing depth attachment reject loudly. No depth-bias slope/clamp, dynamic depth clamp or D24-only stencil claimed. |
+| **S3 dynamic topology and primitive restart** — `PRIMITIVE_TOPOLOGY`, `PRIMITIVE_RESTART_ENABLE` | same commands | **PASS.** `icd.cpp` accepts only the ten list/strip/fan/point/line/adjacency topologies; patch list is rejected loudly (geometry/tessellation boundary), restart is strip-only at draw time, and point/line cull/MSAA checks are applied to the effective state. `test_dynamic_state` renders exact POINT_LIST pixels at three chosen sample centers on RefBackend and differential path, draws an indexed TRIANGLE_STRIP with index `0xFFFF` restart covering the full quad, and rejects restart-on-list, patch topology and missing restart state leaving clear. No geometry/tessellation stage, arbitrary sample-shape or MSAA point/line/wide-line claim. |
+| **S4 dynamic vertex binding stride and viewport/scissor count forms** — `VERTEX_INPUT_BINDING_STRIDE` via `vkCmdBindVertexBuffers2`, `VIEWPORT_WITH_COUNT`/`SCISSOR_WITH_COUNT` via `vkCmdSetViewportWithCount`/`vkCmdSetScissorWithCount` | same commands | **PASS.** `icd.cpp` validates `pStrides` (1..2048, attribute offset+size coverage at draw; `pSizes`/robust vertex fetch rejected), accepts exactly one viewport/scissor in count forms, and updates the effective snapshot used by both backends. `test_dynamic_state` overrides a static stride 32 pipeline to packed stride 24 with null static viewport/scissor arrays and renders the full green quad; invalid counts/arrays/extents are ignored; missing stride, too-small stride, zero stride, `pSizes`, missing viewport-count state reject loudly leaving clear. No general `vkCmdSetVertexInputEXT` dynamic layout, multiple viewports/scissors or robust `pSizes` fetch claimed. |
+| **S5 geometry/tessellation decision closure** — explicit deferral retained; loud patch-topology boundary verified | `ctest --test-dir build/vulkan -R '^geometry_staging_host$' --output-on-failure`; `./build/vulkan/test_dynamic_state`; docs updates in `docs/geometry-staging.md` §8 and subsystem docs | **PASS (decision record, not hardware implementation).** `geometry_staging_host` PASS **0.17 s** on the merged tree; `test_dynamic_state` `geometry decision boundary: PASS` (dynamic patch topology rejected; no fragment writes); `geometryShader`/`tessellationShader` remain false, GS/TS/`pTessellationState` reject with `VK_ERROR_FEATURE_NOT_PRESENT`, plain adjacency accepted without a stage, and compute staging retained. Batch-14 X3 fresh default-RTL decision evidence remains the measured basis (11,241-cycle dispatch, 65,231-cycle staged total vs 53,990 direct, 0 byte differences); `geometry_staging_rtl` was not rerun in this residual slice because no RTL source changed. Hardware GS/TS remains deferred with the documented cost/revisit triggers; no GS/TS ISA/ABI/MMIO/module or feature claim. |
+
+**Evidence summary.** Host targeted CTest `dynamic_state_host` PASS **0.38 s**,
+`geometry_staging_host` PASS **0.17 s**, `validation_matrix_host` PASS
+**0.07 s**, `state_breadth_host` PASS **0.06 s** (existing negative rows
+updated to still-unsupported blend-constant/discard states); direct host
+`test_dynamic_state` reports all seven slice markers
+(`test_dynamic_state`, `dynamic stencil`, `dynamic depth bounds`, `dynamic
+depth bias`, `dynamic topology/restart`, `dynamic stride/viewport-count`,
+`geometry decision boundary`) PASS with zero leaked ICD objects.
+RTL differential (same built binary; `AURORA_SIM=/home/aq/.local/share/opencode/worktree/f21598/xval/build/obj_dir/aurora_sim
+AURORA_VK_BACKEND=sim VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json
+./build/vulkan/test_dynamic_state`): **PASS (exit 0)** with 14 RTL draws / 14
+simulator dispatches (RefBackend-positive sequences replayed through the RTL
+SimBackend and ROP, including early-Z/Hi-Z, stencil, depth bounds/bias,
+topology/restart and stride/viewport-count draws) and all seven slice markers
+PASS with zero leaked ICD objects. Configured CTest JSON on this re-baselined
+tree: **270 rows / 161 `SKIP_RETURN_CODE` properties** (no rows added by this
+slice). Default-contract proof: no RTL/Scala/ISA/MMIO or block-ABI source
+changed; `git diff --name-only` is limited to `icd.cpp`,
+`test_dynamic_state.cpp`, `test_graphics.cpp` (unsupported dynamic-state
+negative rows moved to still-unsupported blend-constant/discard states) and
+docs. Prebuilt unchanged-source standalone L1D
+**410** / L1I **306** / L2 **1,064** cycles PASS; smoke **1,018 / 6,138 /
+3,066** and G3 `g3_warp_dual` 1,016 / `g3_dual_mem` **297 grid cycles /
+`max_pending=2`** / `g3_smem_bank` 1,016 / divergence+peel 1,016 / fault code
+1 PASS on the prebuilt post-batch-14-era RTL simulator used for the differential
+(it differs from `bb11b05` only in the unrelated compclose `SIMTCore` global
+store-strobe fix; no graphics pipeline RTL differs); no fresh default build
+was run because no RTL/Scala/ISA/MMIO/ABI source changed and the shared build
+lock was saturated. `PYTHONPATH=sw:tests python3 -m unittest
+tests.test_scope_docs tests.test_host_regs` **34 tests OK**. Full Python suite
+on the clean committed tree: **1,252 tests / 5 skipped OK**.
+**Honest gaps:** no split front/back stencil state or stencil on depth-only
+formats; no dynamic depth-bias slope/clamp, depth-clamp extension, blend/logic
+constants or extended-dynamic-state3 colour-write/blend-enable/sample-mask
+forms; no rasterizer-discard state; no general dynamic vertex-input layout,
+multiple viewports/scissors or robust `pSizes` vertex fetch; no MSAA point/line
+or wide-line MSAA (existing G6.1/G6.11 gaps); hardware geometry/tessellation
+remains explicitly deferred and `geometry_staging_rtl` was not rerun in this
+residual slice; no full CTest sweep or fresh full RTL rebuild was performed.
