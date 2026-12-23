@@ -332,8 +332,31 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val memCtlFault = RegInit(false.B)
   val memCtlFaults = RegInit(0.U(32.W))
   val memCtlLastReject = RegInit(0.U(32.W))
-  val memCtlOpt: Option[MemController] =
-    if (c.memCtl) Some(Module(new MemController(c))) else None
+  val memCtlOpt: Option[MemControllerBase] =
+    if (!c.memCtl) None
+    else if (c.memCtlMulti) Some(Module(new MemControllerMulti(c)))
+    else Some(Module(new MemController(c)))
+  // S5.2 fabric snoop request from the opt-in CohIoCoordinator. Declared
+  // before the L2 wiring below and driven later after the coordinator exists.
+  val fabricSnoopReqW = WireDefault(false.B)
+  val fabricSnoopAddrW = WireDefault(0.U(c.addrBits.W))
+  val fabricSnoopOwnsW = WireDefault(false.B)
+  // S5.x combined memfabric profile controls/evidence registers (0x2ac0..).
+  val fabricBuilt = c.memFabric.B
+  val fabricModeReg = RegInit(false.B)
+  val fabricCompGeneralEn = RegInit(c.l2CompGeneral.B)
+  val fabricSnoopAddrLo = RegInit(0.U(32.W))
+  val fabricSnoopAddrHi = RegInit(0.U(8.W))
+  val fabricCompAddrLo = RegInit(0.U(32.W))
+  val fabricFault = RegInit(false.B)
+  val fabricFaults = RegInit(0.U(32.W))
+  val fabricLastReject = RegInit(0.U(32.W))
+  val fabricMetaInjectPulse = WireDefault(false.B)
+  val fabricMetaFaultClear = WireDefault(false.B)
+  val fabricInWindow = fabricBuilt &&
+    io.host.addr >= HostRegs.FABRIC_BASE.U &&
+    io.host.addr < HostRegs.FABRIC_END.U
+  val fabricSnoopAddr64 = Cat(fabricSnoopAddrHi, fabricSnoopAddrLo)
   // G4.2b ECC injection controls (`L2_ECC_CTL`/`L2_ECC_ADDR`). The target bit
   // is a 9-bit index into the 64-byte line, addressed by the low 32 bits of a
   // line address. `l2EccClearFault` is a one-cycle host pulse.
@@ -473,8 +496,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       arb.io.out.resp.valid := Mux(l2En, m.io.in.resp.valid, extMem.resp.valid)
       arb.io.out.resp.bits := Mux(l2En, m.io.in.resp.bits, extMem.resp.bits)
     }
-    m.io.coh.valid := io.coh.valid && l2En
-    m.io.coh.addr := io.coh.addr
+    m.io.coh.valid := Mux(fabricSnoopOwnsW, l2En, io.coh.valid && l2En)
+    m.io.coh.addr := Mux(fabricSnoopOwnsW, fabricSnoopAddrW, io.coh.addr)
     m.io.eccInject.valid := l2EccInjectValid && l2En
     m.io.eccInject.double := l2EccInjectDouble
     m.io.eccInject.addr := l2EccInjectAddr
@@ -491,10 +514,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   compBackingOpt.foreach { cb =>
     cb.io.enable := l2xCompEnable && l2En
     cb.io.drainStart := cbDrainStartPulse
-    cb.io.cohValid := io.coh.valid && l2En
-    cb.io.cohAddr := io.coh.addr
+    cb.io.cohValid := Mux(fabricSnoopOwnsW, l2En, io.coh.valid && l2En)
+    cb.io.cohAddr := Mux(fabricSnoopOwnsW, fabricSnoopAddrW, io.coh.addr)
     cb.io.l2CohDone := l2.map(_.io.coh.done).getOrElse(false.B)
     cb.io.clearCounters := l2xClearCounters
+    cb.io.generalEnable := fabricCompGeneralEn && c.l2CompGeneral.B
+    cb.io.policy := l2Policy
+    cb.io.metaInject := fabricMetaInjectPulse
+    cb.io.metaInjectAddr := Cat(0.U((c.addrBits - 32).W), fabricCompAddrLo)
+    cb.io.metaFaultClear := fabricMetaFaultClear
   }
   if (!c.useL2) {
     extMem <> arb.io.out
@@ -516,7 +544,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   if (c.useL2) {
     val l2CohDone = l2.get.io.coh.done
     val cbCohDone = compBackingOpt.map(_.io.cohDone).getOrElse(true.B)
-    io.coh.done := Mux(l2En, l2CohDone && cbCohDone, true.B)
+    io.coh.done := Mux(l2En, l2CohDone && cbCohDone && !fabricSnoopOwnsW, true.B)
     io.dbgCohState := Mux(l2En, l2.get.io.dbgCohState, 0.U)
   } else {
     io.coh.done := true.B
@@ -1431,6 +1459,19 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cohIoHostAddr = cohIoOff(6, 2)
   val cohIoOpt: Option[CohIoCoordinator] =
     if (c.cohIo) Some(Module(new CohIoCoordinator(c))) else None
+  val cohSnoopReq = cohIoOpt.map(_.io.snoopReq).getOrElse(false.B)
+  val cohSnoopAddrOut = cohIoOpt.map(_.io.snoopAddrOut).getOrElse(0.U(c.addrBits.W))
+  val fabricSnoopReqLive = c.cohFabric.B && cohSnoopReq
+  val fabricSnoopOwns = fabricSnoopReqLive && !io.coh.valid
+  fabricSnoopReqW := fabricSnoopReqLive
+  fabricSnoopAddrW := cohSnoopAddrOut
+  fabricSnoopOwnsW := fabricSnoopOwns
+  val fabricSnoopDone = if (c.useL2) {
+    val l2CohDone = l2.map(_.io.coh.done).getOrElse(true.B)
+    val cbCohDone = compBackingOpt.map(_.io.cohDone).getOrElse(true.B)
+    Mux(l2En, l2CohDone && cbCohDone, true.B)
+  } else true.B
+  val cohSnoopAck = c.cohFabric.B && fabricSnoopOwns && fabricSnoopDone
   val cohMstStart = cohIoOpt.map(_.io.mstStart).getOrElse(false.B)
   val cohMstBusy = cohIoOpt.map(_.io.mstBusy).getOrElse(false.B)
   val cohMstSel = cohIoOpt.map(_.io.mstSel).getOrElse(0.U(2.W))
@@ -1530,6 +1571,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     coh.io.mstAck := cohMstAck
     coh.io.l2Active := l2Active
     coh.io.l2FlushAck := cohL2FlushDonePulse
+    coh.io.fabricMode := fabricModeReg && c.cohFabric.B
+    coh.io.snoopAddr := (if (c.addrBits > 40)
+      Cat(0.U((c.addrBits - 40).W), fabricSnoopAddr64)
+    else fabricSnoopAddr64)
+    coh.io.snoopAck := cohSnoopAck
   }
   val cohIoIrq = cohIoOpt.map(_.io.irq).getOrElse(false.B)
   val atsPriIrq = atsPriOpt.map(_.io.irq).getOrElse(false.B)
@@ -3274,6 +3320,42 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
           }
         }
       }
+      is(HostRegs.FABRIC_CTL.U(16.W)) {
+        if (c.memFabric) {
+          val w = io.host.wdata
+          val valid = !w(31, 4).orR
+          when(valid) {
+            fabricModeReg := w(0)
+            fabricCompGeneralEn := w(1)
+            when(w(2)) {
+              fabricFault := false.B
+              fabricMetaFaultClear := true.B
+            }
+            when(w(3)) { fabricMetaInjectPulse := true.B }
+          }.otherwise {
+            fabricFault := true.B
+            fabricFaults := fabricFaults + 1.U
+            fabricLastReject := w
+          }
+        }
+      }
+      is(HostRegs.FABRIC_COMP_ADDR.U(16.W)) {
+        if (c.memFabric) { fabricCompAddrLo := io.host.wdata }
+      }
+      is(HostRegs.FABRIC_SNOOP_ADDR_LO.U(16.W)) {
+        if (c.memFabric) { fabricSnoopAddrLo := io.host.wdata }
+      }
+      is(HostRegs.FABRIC_SNOOP_ADDR_HI.U(16.W)) {
+        if (c.memFabric) {
+          when(io.host.wdata(31, 8) =/= 0.U) {
+            fabricFault := true.B
+            fabricFaults := fabricFaults + 1.U
+            fabricLastReject := io.host.wdata
+          }.otherwise {
+            fabricSnoopAddrHi := io.host.wdata(7, 0)
+          }
+        }
+      }
       is(HostRegs.MEMCTL_CTL.U(16.W)) {
         if (c.memCtl) {
           val w = io.host.wdata
@@ -4316,7 +4398,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     val st = mc.io.stats
     when(memCtlInGlobal) {
       switch(io.host.addr(7, 0)) {
-        is(0xb0.U) { memCtlRdata := MemCtlConfig.Capability.U(32.W) }
+        is(0xb0.U) {
+          memCtlRdata := Mux(c.memCtlMulti.B,
+            MemCtlMultiConfig.Capability.U(32.W),
+            MemCtlConfig.Capability.U(32.W))
+        }
         is(0xb4.U) {
           memCtlRdata := Cat(0.U(29.W), memCtlAgingEnable,
             memCtlRefreshEnable, memCtlEnable)
@@ -4704,6 +4790,55 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
     }
   }
+  val fabricRdata = WireDefault(0.U(32.W))
+  if (c.memFabric) {
+    val mcSt = memCtlOpt.map(_.io.stats)
+    val snoopCntW = cohIoOpt.map(_.io.snoopCnt).getOrElse(0.U(32.W))
+    val cbSt = compBackingOpt.map(_.io.stats)
+    when(fabricInWindow) {
+      switch(io.host.addr(7, 0)) {
+        is(0xc0.U) { fabricRdata := HostRegs.FABRIC_CAP_VALUE.U(32.W) }
+        is(0xc4.U) { fabricRdata := Cat(0.U(29.W), fabricFault,
+          fabricCompGeneralEn, fabricModeReg) }
+        is(0xc8.U) {
+          val mcBusy = mcSt.map(_.busy).getOrElse(false.B)
+          val mcRef = mcSt.map(_.refreshActive).getOrElse(false.B)
+          val mcRows = mcSt.map(_.openRowMask).getOrElse(0.U(4.W))
+          fabricRdata := Cat(0.U(15.W), fabricFault, 0.U(5.W), fabricModeReg,
+            c.l1WriteBack.B, cohSnoopReq, mcRows, 0.U(2.W), mcRef, mcBusy)
+        }
+        is(0xcc.U) {
+          val cbF = cbSt.map(_.metaFaults).getOrElse(0.U(32.W))
+          fabricRdata := fabricFaults + cbF
+        }
+        is(0xd0.U) { fabricRdata := fabricLastReject }
+        is(0xd4.U) { fabricRdata := fabricSnoopAddrLo }
+        is(0xd8.U) { fabricRdata := Cat(0.U(24.W), fabricSnoopAddrHi) }
+        is(0xdc.U) {
+          fabricRdata := Cat(mcSt.map(_.fairnessPicks(7, 0)).getOrElse(0.U(8.W)),
+            mcSt.map(_.reorderedGrants(7, 0)).getOrElse(0.U(8.W)),
+            mcSt.map(_.maxQueue(7, 0)).getOrElse(0.U(8.W)),
+            mcSt.map(_.peakOutstanding(7, 0)).getOrElse(0.U(8.W)))
+        }
+        is(0xe0.U) { fabricRdata :=
+          mcSt.map(_.bankReadyWait).getOrElse(0.U(32.W)) }
+        is(0xe4.U) { fabricRdata := snoopCntW }
+        is(0xe8.U) { fabricRdata :=
+          l2.map(_.io.stats.policySidebandReqs).getOrElse(0.U(32.W)) }
+        is(0xec.U) { fabricRdata :=
+          (0 until c.numCU).map(i => cus(i).io.l1WbStats.get.writebackReqs)
+            .reduce((a, b) => (a +& b)(31, 0)) }
+        is(0xf0.U) { fabricRdata :=
+          (0 until c.numCU).map(i => cus(i).io.l1WbStats.get.evictionWritebacks)
+            .reduce((a, b) => (a +& b)(31, 0)) }
+        is(0xf4.U) { fabricRdata :=
+          cbSt.map(_.generalWrites).getOrElse(0.U(32.W)) }
+        is(0xf8.U) { fabricRdata :=
+          cbSt.map(_.metaFaults).getOrElse(0.U(32.W)) }
+        is(0xfc.U) { fabricRdata := fabricCompAddrLo }
+      }
+    }
+  }
   // Kept in helper method so the giant host CSR toplevel mux does not
   // exceed the JVM 64 KiB constructor bytecode limit.
   private def hostRdataMux(): UInt = {
@@ -4737,7 +4872,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   io.host.rdata := Mux(texMmuInGlobal, texMmuRdata,
     Mux(atsPriWindowSel, atsPriRdata,
       Mux(cohIoWindowSel, cohIoRdata,
-        Mux(dtiWindowSel, dtiRdata, hostRdataMux()))))
+        Mux(fabricInWindow, fabricRdata,
+          Mux(dtiWindowSel, dtiRdata, hostRdataMux())))))
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
   // diagnostics; the ring path uses the CP status ports below.

@@ -2512,6 +2512,43 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME memctl_rtl
     COMMAND "${AURORA_ROOT}/tests/memctl/run.sh")
   set_tests_properties(memctl_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # S5.1 opt-in multi-outstanding bank-aware controller standalone RTL bench
+  # (four banks/slots, refresh/aging/fairness, random reference, JSON calib).
+  add_test(NAME memctl_multi_rtl
+    COMMAND "${AURORA_ROOT}/tests/memctl/run.sh" --multi)
+  set_tests_properties(memctl_multi_rtl PROPERTIES
+    TIMEOUT 1800 RUN_SERIAL TRUE)
+  # S5.4 opt-in write-back L1D standalone benches (64 B and 128 B line
+  # variants: dirty tracking, eviction/atomic/flush writeback, counters).
+  add_test(NAME l1_wb_rtl
+    COMMAND "${AURORA_ROOT}/tests/l1/run_wb.sh" all)
+  set_tests_properties(l1_wb_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # S5.x independent Python/contract model rows.
+  add_test(NAME memfabric_model
+    COMMAND ${CMAKE_COMMAND} -E env
+            "PYTHONPATH=${AURORA_ROOT}/sw:${AURORA_ROOT}:${AURORA_ROOT}/tests"
+            "$<TARGET_FILE:Python3::Interpreter>" -m unittest tests.test_memfabric_model)
+  add_test(NAME coh_io_fabric_model
+    COMMAND ${CMAKE_COMMAND} -E env
+            "PYTHONPATH=${AURORA_ROOT}/sw:${AURORA_ROOT}:${AURORA_ROOT}/tests"
+            "$<TARGET_FILE:Python3::Interpreter>" -m unittest tests.test_coh_io_model)
+  # S5.x coarse memfabric window/functional rows: default probe (windows
+  # absent/read zero) and opt-in AURORA_MEMFABRIC=1 full-RTL differential.
+  add_test(NAME memfabric_probe_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_memfabric_sim.py"
+            --sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(memfabric_probe_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 900
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME memfabric_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_memfabric_sim.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_memfabric/aurora_sim_memfabric"
+            --expect-opt-in --skip-if-missing)
+  set_tests_properties(memfabric_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # Host MMIO default (capability bit0=0, window reads zero) and opt-in
   # (validated control + integrated L2/controller kernel differential) rows.
   add_test(NAME memctl_mmio_rtl

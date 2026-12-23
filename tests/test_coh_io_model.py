@@ -20,13 +20,16 @@ QUEUE_DEPTH = 4
 NUM_MASTERS = 4
 MAX_DOMAINS = 4
 CMD_INVALIDATE, CMD_FLUSH, CMD_FENCE, CMD_UNSUPPORTED = 0, 1, 2, 3
+CMD_SNOOP = 3
 MST_CP, MST_CU, MST_MCU, MST_DMA = 0, 1, 2, 3
 MST_ID_NONE, MST_ID_CP, MST_ID_CU, MST_ID_MCU, MST_ID_DMA, MST_ID_L2 = (
     0, 1, 2, 3, 4, 5)
+MST_ID_SNOOP = 6
 FAULT_NONE = 0
 FAULT_BAD_DESC, FAULT_DISABLED, FAULT_QUEUE_FULL = 1, 2, 3
 FAULT_UNSUPPORTED_CMD, FAULT_UNSUPPORTED_MASTER = 4, 5
 FAULT_ACK_TIMEOUT, FAULT_RETRY_EXHAUSTED, FAULT_UNSUPPORTED_DOMAIN = 6, 7, 8
+FAULT_SNOOP_ADDR = 9
 CAP_VALUE = 0x010F04FF
 
 
@@ -64,6 +67,9 @@ class CohIoModel:
         self.last_request_epoch = 0
         self.domain_valid = [False] * MAX_DOMAINS
         self.domain_epoch = [0] * MAX_DOMAINS
+        self.fabric_mode = False
+        self.snoop_addr = 0
+        self.snoop_count = 0
         self.last_fault = dict(code=0, seq=0, master=0, domain=0, cmd=0,
                                terminal=False, attempt=0)
         self.last_comp = dict(seq=0, cmd=0, domain=0, stale=False,
@@ -103,6 +109,9 @@ class CohIoModel:
     def l2_req(self) -> bool:
         return self.state == "l2" and self.l2_active()
 
+    def snoop_req(self) -> bool:
+        return self.state == "snoop"
+
     def irq(self) -> bool:
         return self.irq_enable and bool(self.irq_pend & self.irq_mask)
 
@@ -110,6 +119,8 @@ class CohIoModel:
         active = 0
         if self.state == "l2":
             active = MST_ID_L2
+        elif self.state == "snoop":
+            active = MST_ID_SNOOP
         elif self.state == "wait":
             active = self.active_sel + 1
         elif self.state == "dispatch" and (self.rem_mask & 0xF) != 0:
@@ -136,8 +147,10 @@ class CohIoModel:
         f = self.desc_fields()
         if f["rsvd_lo"] or f["rsvd_hi"]:
             return FAULT_BAD_DESC
-        if f["cmd"] == CMD_UNSUPPORTED:
+        if f["cmd"] == CMD_SNOOP and not self.fabric_mode:
             return FAULT_UNSUPPORTED_CMD
+        if f["cmd"] == CMD_SNOOP and self.fabric_mode and (self.snoop_addr & 63):
+            return FAULT_SNOOP_ADDR
         if (f["mask"] & 0xF) == 0 or (f["mask"] >> 4):
             return FAULT_UNSUPPORTED_MASTER
         if f["domain"] >= MAX_DOMAINS:
@@ -146,6 +159,7 @@ class CohIoModel:
 
     # ------------------------------------------------------------- tick
     def tick(self, *, mst_ack: bool = False, l2_ack: bool = False,
+             snoop_ack: bool = False,
              host_wr: int | None = None, host_data: int = 0) -> dict:
         """Advance one clock. ``host_wr`` is the word index written this cycle.
         Returns the combinational outputs seen during the cycle."""
@@ -157,6 +171,8 @@ class CohIoModel:
         eff_timeout = head["timeout"] if head_avail and head["timeout"] else 1
         needs_l2 = bool(head_avail and head["cmd"] in (CMD_FLUSH, CMD_FENCE)
                         and self.l2_active())
+        is_snoop = bool(head_avail and self.fabric_mode and
+                        head["cmd"] == CMD_SNOOP)
 
         doorbell = host_wr == 2 and (host_data & 1) != 0
         dfault = self.desc_fault_code()
@@ -180,12 +196,17 @@ class CohIoModel:
         l2_ack_fire = self.state == "l2" and l2_ack
         l2_timeout = bool(self.state == "l2" and self.l2_active() and
                           not l2_ack and self.timer + 1 >= eff_timeout)
+        snoop_ack_fire = self.state == "snoop" and snoop_ack
+        snoop_timeout = bool(self.state == "snoop" and not snoop_ack and
+                             self.timer + 1 >= eff_timeout)
         dispatch_fire = self.state == "dispatch" and (self.rem_mask & 0xF) != 0
         ack_accept = self.state == "wait" and mst_ack and not self.hold_ack
         ack_timeout = bool(self.state == "wait" and not ack_accept and
                            self.timer + 1 >= eff_timeout)
-        timeout_event = l2_timeout or ack_timeout
-        timeout_master = MST_ID_L2 if l2_timeout else self.active_sel + 1
+        timeout_event = l2_timeout or snoop_timeout or ack_timeout
+        timeout_master = (MST_ID_L2 if l2_timeout else
+                          (MST_ID_SNOOP if snoop_timeout
+                           else self.active_sel + 1))
         retry_left = bool(head_avail and self.retry < head["retries"])
         retry_fire = timeout_event and retry_left
         fail_fire = timeout_event and not retry_left
@@ -195,7 +216,8 @@ class CohIoModel:
 
         outputs = dict(mst_start=dispatch_fire, mst_busy=self.mst_busy(),
                        mst_sel=self.mst_sel(), mst_cmd=self.mst_cmd(),
-                       l2_req=self.l2_req(), irq=self.irq())
+                       l2_req=self.l2_req(), snoop_req=self.snoop_req(),
+                       irq=self.irq())
 
         # Snapshot old head fields and counters for simultaneous updates.
         old_retry = self.retry
@@ -216,7 +238,8 @@ class CohIoModel:
             self.timer = 0
             self.active_sel = 0
             self.rem_mask = h_mask
-            self.state = "l2" if needs_l2 else "dispatch"
+            self.state = ("l2" if needs_l2 else
+                          ("snoop" if is_snoop else "dispatch"))
 
         # 2. L2 wait state.
         if self.state == "l2":
@@ -227,6 +250,14 @@ class CohIoModel:
                 self.state = "dispatch"
                 self.timer = 0
             elif not l2_timeout:
+                self.timer += 1
+
+        # 2b. snoop wait state.
+        if self.state == "snoop":
+            if snoop_ack_fire:
+                self.state = "dispatch"
+                self.timer = 0
+            elif not snoop_timeout:
                 self.timer += 1
 
         # 3. dispatch pulse.
@@ -260,7 +291,8 @@ class CohIoModel:
                 self.timer = 0
                 self.rem_mask = h_mask
                 self.active_sel = 0
-                self.state = "l2" if needs_l2 else "dispatch"
+                self.state = ("l2" if needs_l2 else
+                              ("snoop" if is_snoop else "dispatch"))
 
         if retire:
             self.head_seq = (self.head_seq + 1) & 0xFF
@@ -288,9 +320,11 @@ class CohIoModel:
                 self.inv_count += 1
             elif h_cmd == CMD_FLUSH:
                 self.flush_count += 1
-            else:
+            elif h_cmd == CMD_FENCE:
                 self.fence_count += 1
                 self.fence_ack = h_fence
+            else:
+                self.snoop_count += 1
 
         # 5. enqueue.
         if enq_accept:
@@ -299,6 +333,7 @@ class CohIoModel:
                 mask=df["mask"], fence=self.fence_seq,
                 timeout=self.timeout_reg & 0xFFFF,
                 retries=(self.timeout_reg >> 16) & 0xF,
+                snoop_addr=self.snoop_addr,
                 seq=self.tail_seq))
             self.tail_seq = (self.tail_seq + 1) & 0xFF
         if retire:
@@ -417,6 +452,9 @@ class Driver:
         self.l2_events: list[int] = []
         self.ack_at: dict[int, int] = {}
         self.l2_ack_at: int | None = None
+        self.snoop_delay: int | None = 2
+        self.snoop_ack_at: int | None = None
+        self.snoop_events: list[int] = []
         self.cycle = 0
 
     def run_until(self, cond, limit: int = 200) -> None:
@@ -440,7 +478,12 @@ class Driver:
         if self.m.state == "l2" and self.l2_ack_at is not None:
             if self.l2_ack_at <= self.cycle:
                 l2_ack = True
+        snoop_ack = False
+        if self.m.state == "snoop" and self.snoop_ack_at is not None:
+            if self.snoop_ack_at <= self.cycle:
+                snoop_ack = True
         out = self.m.tick(mst_ack=mst_ack, l2_ack=l2_ack,
+                          snoop_ack=snoop_ack,
                           host_wr=host_wr, host_data=host_data)
         # Schedule responses to broadcasts/pulses observed this cycle.
         if out["mst_start"]:
@@ -452,11 +495,17 @@ class Driver:
             self.l2_events.append(self.cycle)
             if self.l2_delay is not None:
                 self.l2_ack_at = self.cycle + self.l2_delay
+        if out["snoop_req"] and self.m.state == "snoop" and self.snoop_ack_at is None:
+            self.snoop_events.append(self.cycle)
+            if self.snoop_delay is not None:
+                self.snoop_ack_at = self.cycle + self.snoop_delay
         # Clear one-cycle scheduled acknowledgements once emitted.
         if mst_ack:
             self.ack_at.pop(old_active, None)
         if l2_ack:
             self.l2_ack_at = None
+        if snoop_ack:
+            self.snoop_ack_at = None
         self.cycle += 1
         return out
 
@@ -719,6 +768,52 @@ class CohIoModelTests(unittest.TestCase):
         m.write(23, 1 | (1 << 8))
         self.assertFalse(m.irq())
         self.assertEqual((m.read(23) >> 8) & 3, 0)
+
+    def test_fabric_snoop_writeback_shootdown_and_per_device(self):
+        m, d = self.make(l2_enabled=True, l2_delay=2)
+        m.fabric_mode = True
+        m.snoop_addr = 0x00401000
+        d.snoop_delay = 3
+        d.doorbell(cmd=CMD_SNOOP, domain=0, epoch=1, mask=0x5)
+        d.wait_idle()
+        self.assertEqual(len(d.snoop_events), 1)
+        self.assertEqual(len(d.l2_events), 0)
+        self.assertEqual([(s, c) for _, s, c in d.events],
+                         [(0, CMD_SNOOP), (2, CMD_SNOOP)])
+        self.assertLessEqual(d.snoop_events[0], d.events[0][0])
+        self.assertEqual(m.snoop_count, 1)
+        self.assertEqual(m.read(14), 1)
+        self.assertEqual(m.read(15), 0)
+        self.assertEqual(m.read(16), 1)
+        self.assertEqual(m.read(17), 0)
+        self.assertEqual((m.read(21) >> 8) & 3, CMD_SNOOP)
+        events = len(d.events)
+        d.doorbell(cmd=CMD_SNOOP, domain=0, epoch=1, mask=0xF)
+        d.wait_idle()
+        self.assertEqual(len(d.events), events)
+        self.assertEqual(m.snoop_count, 1)
+        self.assertEqual((m.read(22) >> 16) & 0xFF, 1)
+
+    def test_fabric_snoop_validation_and_timeout(self):
+        m, d = self.make(l2_enabled=False)
+        d.doorbell(cmd=CMD_SNOOP, domain=0, epoch=1, mask=0xF)
+        self.assertEqual(m.read(20) & 0xFF, FAULT_UNSUPPORTED_CMD)
+        m.fabric_mode = True
+        m.snoop_addr = 0x1004
+        d.doorbell(cmd=CMD_SNOOP, domain=0, epoch=1, mask=0xF)
+        self.assertEqual(m.read(20) & 0xFF, FAULT_SNOOP_ADDR)
+        self.assertEqual(m.read(8), 0)
+        m.snoop_addr = 0x2000
+        d.snoop_delay = None
+        d.doorbell(cmd=CMD_SNOOP, domain=1, epoch=4, mask=0xF,
+                   timeout=5, retries=0)
+        d.wait_idle(200)
+        lf = m.read(20)
+        self.assertEqual(lf & 0xFF, FAULT_RETRY_EXHAUSTED)
+        self.assertEqual((lf >> 16) & 0xF, MST_ID_SNOOP)
+        self.assertEqual((lf >> 24) & 3, CMD_SNOOP)
+        self.assertEqual(m.last_comp["faulted"], True)
+        self.assertEqual(m.snoop_count, 0)
 
     def test_seeded_random_invariants(self):
         rng = random.Random(0xC0FFEE)

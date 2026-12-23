@@ -806,13 +806,54 @@ private:
             }
             case OpMemberName:
             case OpSource:
-            case OpSourceExtension:
             case OpString:
             case OpLine:
             case OpNoLine:
             case OpExtension:
             case OpModuleProcessed:
                 return true;
+            case OpSourceExtension: {
+                // S5.3 clean-room compiler metadata: a module-level source
+                // extension naming the default cache policy for global
+                // load/store and texture instructions.  The numeric value is
+                // emitted into the instruction sideband by the AISA backend:
+                // 0 inherit, 1 default, 2 evict_first, 3 no_allocate; 4..7
+                // and unknown/malformed spellings are rejected loudly here.
+                size_t pos = 0;
+                const std::string ext = decode_string(a, &pos);
+                const std::string prefix = "AURORA.cache_policy=";
+                if (ext.rfind(prefix, 0) != 0) return true;
+                const std::string val = ext.substr(prefix.size());
+                uint32_t code = 0;
+                bool parsed = false;
+                if (val == "inherit") { code = 0; parsed = true; }
+                else if (val == "default") { code = 1; parsed = true; }
+                else if (val == "evict_first") { code = 2; parsed = true; }
+                else if (val == "no_allocate") { code = 3; parsed = true; }
+                else if (!val.empty() &&
+                         val.find_first_not_of("0123456789") ==
+                             std::string::npos &&
+                         val.size() <= 2) {
+                    code = static_cast<uint32_t>(std::strtoul(val.c_str(),
+                                                              nullptr, 10));
+                    parsed = true;
+                }
+                if (!parsed || code >= 4) {
+                    return fail(error,
+                                "invalid AURORA.cache_policy SPIR-V metadata "
+                                "'" + ext + "' (supported: inherit/default/"
+                                "evict_first/no_allocate or 0..3; reserved 4..7 "
+                                "and malformed values are rejected)");
+                }
+                if (has_cache_policy_ && cache_policy_ != code) {
+                    return fail(error,
+                                "conflicting AURORA.cache_policy metadata "
+                                "declarations");
+                }
+                has_cache_policy_ = true;
+                cache_policy_ = code;
+                return true;
+            }
             case OpExtInstImport: {
                 if (a.empty()) return fail(error, "malformed OpExtInstImport");
                 size_t pos = 1;
@@ -2459,12 +2500,15 @@ private:
         os_ << ")" << (entry ? "" : " alwaysinline") << " {\n";
 
         bind_parameters(f, param_tys, error);
-
         bool first = true;
         for (const Block& b : f.blocks) {
             os_ << "bb" << b.id << ":\n";
             if (first) {
                 if (!emit_function_prologue(f, entry, error)) return false;
+                if (entry && has_cache_policy_) {
+                    os_ << "  call void @aurora.cache_policy(i32 "
+                        << cache_policy_ << ")\n";
+                }
                 first = false;
             }
             for (const Insn& ins : b.insns) {
@@ -2559,6 +2603,7 @@ private:
                  "declare ptr @aurora.stage_out(i32)",
                  "declare void @aurora.barrier()",
                  "declare void @aurora.discard()",
+                 "declare void @aurora.cache_policy(i32)",
                  "declare float @aurora.f16_to_f32(i16)",
                  "declare i16 @aurora.f32_to_f16(float)",
                  "declare i32 @aurora.dot_i8(i32, i32)",
@@ -9701,6 +9746,8 @@ private:
     bool uses_sample_position_ = false;
     bool uses_sample_mask_in_ = false;
     bool has_sample_mask_ = false;
+    bool has_cache_policy_ = false;
+    uint32_t cache_policy_ = 0;
     uint32_t sample_builtins_offset_ = 0;
     uint32_t sample_mask_offset_ = 0;
     uint32_t deriv_base_ = 0;

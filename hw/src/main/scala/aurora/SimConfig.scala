@@ -34,6 +34,11 @@ object SimConfig {
     // resident warps so all four litmus roles (MP/SB/IRWR) can run together.
     val simWeakMem = sys.env.get("AURORA_WEAK_MEM")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
+    // S5.x coarse memory/coherence/DRAM fabric combined opt-in profile.
+    // Separate RTL/block/object directories; enables the five bounded slices
+    // together with 128 B L1D lines over the 64 B L2/fabric ABI.
+    val simMemFabric = sys.env.get("AURORA_MEMFABRIC")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G6.6s opt-in bounded four-slice texture requester contexts per CU.
     // `AURORA_TMU_SLICES=2|4` (or `AURORA_TMU4=1` as the four-slice alias)
     // enables the bounded requester slot pool; the default is 1 slice and
@@ -99,6 +104,8 @@ object SimConfig {
     val simL2CompBacking = sys.env.get("AURORA_L2_COMP_BACKING")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simL2Sideband = sys.env.get("AURORA_L2_SIDEBAND")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simL2CompGeneral = simMemFabric || sys.env.get("AURORA_L2_COMP_GENERAL")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     // G3.4 A/B: `AURORA_LSU_SLOTS=1` builds the single-outstanding LSU for a
     // direct cycle/stall comparison; the checked-in default is two slots.
@@ -220,12 +227,18 @@ object SimConfig {
       numCU = simCus, clusterCUs = simClusterCus, warpsPerCU = simWarps,
       useMMA = simMma, gto = simGto, schedulers = simSchedulers,
       useL2 = simL2, l2Ways = simL2Ways, l2Slices = simL2Slices,
-      l2LineBytes = simL2Line, l2CompBacking = simL2CompBacking,
-      l2PolicySideband = simL2Sideband,
-      l1LineBytes = simL1Line,
+      l2LineBytes = if (simMemFabric) 64 else simL2Line,
+      l2CompBacking = simL2CompBacking || simMemFabric,
+      l2CompGeneral = simL2CompGeneral,
+      l2PolicySideband = simL2Sideband || simMemFabric,
+      l1LineBytes = if (simMemFabric) 128 else simL1Line,
+      l1WriteBack = simMemFabric,
+      shaderCachePolicy = simMemFabric,
       sectorFill = simSectorFill,
       l2Pipe = simL2Pipe, l2PipeDepth = simL2PipeDepth,
-      l2Banked = simL2Banked, l2Qos = simL2Qos, memCtl = simMemCtl,
+      l2Banked = simL2Banked, l2Qos = simL2Qos,
+      memCtl = simMemCtl || simMemFabric,
+      memCtlMulti = simMemFabric,
       lsuSlots = simLsuSlots,
       lanes = simLanes, gprs = simRfGprs, rfWave64 = simRfWave64,
       rfBanks = simRfBanks, operandCollectorEntries = simRfCollectorEntries,
@@ -239,7 +252,9 @@ object SimConfig {
       textureMmu = simTexMmu,
       tlbInvalidation = simTlbInv || simAtsPri,
       atsPri = simAtsPri,
-      cohIo = simCohIo,
+      cohIo = simCohIo || simMemFabric,
+      cohFabric = simMemFabric,
+      memFabric = simMemFabric,
       weakMemory = simWeakMem,
       ropWide = simRopWide,
       ropAtom = simRopAtom,

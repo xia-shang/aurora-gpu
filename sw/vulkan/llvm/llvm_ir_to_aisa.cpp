@@ -264,6 +264,7 @@ private:
     };
 
     CompileOptions opts_;
+    uint32_t cache_policy_ = 0;
     GraphicsInfo graphics_;
     bool graphics_enabled_ = false;
     uint32_t smem_bytes_ = 0;
@@ -1593,6 +1594,20 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         *temp_pred = p;
         return true;
     };
+
+    if (name == "@aurora.cache_policy") {
+        int64_t v = 0;
+        if (args.size() != 1 || !int_arg(0, &v))
+            return fail("LLVM backend: @aurora.cache_policy expects one "
+                        "constant i32 policy");
+        if (v < 0 || v >= 4)
+            return fail("LLVM backend: reserved cache-policy value " +
+                        std::to_string(v) + " (supported 0..3)");
+        if (v != cache_policy_)
+            return fail("LLVM backend: conflicting cache-policy metadata");
+        cache_policy_ = static_cast<uint32_t>(v);
+        return true;
+    }
 
     // ----- subgroup / warp primitives (SPIR-V GroupNonUniform) ------------
     if (opts_.wave64 &&
@@ -5611,12 +5626,71 @@ bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
     }
     if (ir.find("call void @aurora.coop_") != std::string::npos)
         value_limit_ = kCoopValueEnd;
+    // S5.3 prescan module-level cache-policy metadata before lowering any
+    // helper/entry instruction so loads/stores/textures in helper functions
+    // see the same policy. Reserved values reject loudly.
+    {
+        const std::string key = "call void @aurora.cache_policy(i32 ";
+        size_t pos = 0;
+        bool seen = false;
+        while ((pos = joined.find(key, pos)) != std::string::npos) {
+            const size_t a = pos + key.size();
+            const size_t b = joined.find(')', a);
+            if (b == std::string::npos)
+                return fail("LLVM backend: malformed cache_policy call");
+            const std::string num = trim(joined.substr(a, b - a));
+            if (num.empty() ||
+                num.find_first_not_of("0123456789") != std::string::npos)
+                return fail("LLVM backend: malformed cache_policy value");
+            const long v = std::strtol(num.c_str(), nullptr, 10);
+            if (v < 0 || v >= 4)
+                return fail("LLVM backend: reserved cache-policy value " +
+                            num + " (supported 0..3)");
+            if (seen && cache_policy_ != static_cast<uint32_t>(v))
+                return fail("LLVM backend: conflicting cache-policy metadata");
+            cache_policy_ = static_cast<uint32_t>(v);
+            seen = true;
+            pos = b;
+        }
+    }
     if (!analyze_cfg(joined)) return false;
     if (!analyze_uses(joined)) return false;
     if (!parse_and_lower(joined)) return false;
     std::string err;
     if (!b_.finish(&err)) return fail("AISA branch layout: " + err);
     *code = b_.words();
+    // S5.3 encode the module cache policy into the in-instruction sideband:
+    // class-2 non-atomic global LDG/STG/LD/ST -> rc[2:0] (rc[4:3]=0);
+    // class-5 TEX/TLD/TXL/TEX.GRAD/TEX.CUBE -> {sat,absA,negA} with
+    // {absB,negB}=0. Policy 0 (inherit) leaves every word unchanged.
+    if (cache_policy_ != 0) {
+        for (uint64_t &w : *code) {
+            aisa::Instr ins = aisa::Instr::decode(w);
+            bool changed = false;
+            if (ins.cls == aisa::CLS_MEM) {
+                const uint8_t op = ins.op_base();
+                if (op == aisa::mem::LDG || op == aisa::mem::STG ||
+                    op == aisa::mem::LD || op == aisa::mem::ST ||
+                    op == aisa::mem::LDG_128 || op == aisa::mem::STG_128) {
+                    ins.rc = static_cast<uint8_t>(cache_policy_ & 7u);
+                    changed = true;
+                }
+            } else if (ins.cls == aisa::CLS_TEX) {
+                const uint8_t op = ins.op_base();
+                if (op == aisa::tex::TEX || op == aisa::tex::TXL ||
+                    op == aisa::tex::TLD || op == aisa::tex::TEX_GRAD ||
+                    op == aisa::tex::TEX_CUBE) {
+                    ins.sat = (cache_policy_ >> 2) & 1u;
+                    ins.abs_a = (cache_policy_ >> 1) & 1u;
+                    ins.neg_a = cache_policy_ & 1u;
+                    ins.abs_b = false;
+                    ins.neg_b = false;
+                    changed = true;
+                }
+            }
+            if (changed) w = ins.encode();
+        }
+    }
     if (listing) {
         std::ostringstream os;
         for (size_t i = 0; i < code->size(); ++i) {

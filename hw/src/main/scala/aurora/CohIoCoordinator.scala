@@ -75,6 +75,9 @@ object CohIoCoordinator {
   val CMD_FLUSH = 1
   val CMD_FENCE = 2
   val CMD_UNSUPPORTED = 3
+  /** cohFabric extension: cmd 3 is line SNOOP/writeback+shootdown when the
+    * runtime FABRIC_CTL fabric mode is enabled. */
+  val CMD_SNOOP = 3
 
   val MST_CP = 0
   val MST_CU = 1
@@ -87,6 +90,7 @@ object CohIoCoordinator {
   val MST_ID_MCU = 3
   val MST_ID_DMA = 4
   val MST_ID_L2 = 5
+  val MST_ID_SNOOP = 6
 
   val FAULT_NONE = 0
   /** Malformed descriptor (reserved bits). */
@@ -105,6 +109,8 @@ object CohIoCoordinator {
   val FAULT_RETRY_EXHAUSTED = 7
   /** Descriptor coherence domain is outside the four supported domains. */
   val FAULT_UNSUPPORTED_DOMAIN = 8
+  /** cohFabric SNOOP address is not 64-byte line aligned. */
+  val FAULT_SNOOP_ADDR = 9
 
   val CAP_PRESENT = 0x001
   val CAP_QUEUE = 0x002
@@ -144,6 +150,14 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
     val l2Active = Input(Bool())
     val l2FlushReq = Output(Bool())
     val l2FlushAck = Input(Bool())
+    /** S5.2 cohFabric extension: runtime line-snoop mode, line address,
+      * L2 host-coherence line clean/writeback request and completion. */
+    val fabricMode = Input(Bool())
+    val snoopAddr = Input(UInt(c.addrBits.W))
+    val snoopAddrOut = Output(UInt(c.addrBits.W))
+    val snoopReq = Output(Bool())
+    val snoopAck = Input(Bool())
+    val snoopCnt = Output(UInt(32.W))
     /** Level interrupt output (gated by CTL.irqEnable and IRQ mask). */
     val irq = Output(Bool())
   })
@@ -167,6 +181,7 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
   val qFenceSeq = Reg(Vec(QUEUE_DEPTH, UInt(32.W)))
   val qTimeout = Reg(Vec(QUEUE_DEPTH, UInt(16.W)))
   val qRetries = Reg(Vec(QUEUE_DEPTH, UInt(4.W)))
+  val qSnoopAddr = Reg(Vec(QUEUE_DEPTH, UInt(c.addrBits.W)))
 
   val qHeadPtr = RegInit(0.U(2.W))
   val qTailPtr = RegInit(0.U(2.W))
@@ -183,6 +198,7 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
   val invCnt = RegInit(0.U(32.W))
   val flushCnt = RegInit(0.U(32.W))
   val fenceCnt = RegInit(0.U(32.W))
+  val snoopCnt = RegInit(0.U(32.W))
   val ackCpCnt = RegInit(0.U(32.W))
   val ackCuCnt = RegInit(0.U(32.W))
   val ackMcuCnt = RegInit(0.U(32.W))
@@ -212,12 +228,15 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
   val lastCompEpoch = RegInit(0.U(8.W))
 
   // ------------------------------------------------------------- FSM state
-  val sIdle :: sL2 :: sDispatch :: sWaitAck :: Nil = Enum(4)
+  val sIdle :: sL2 :: sSnoop :: sDispatch :: sWaitAck :: Nil = Enum(5)
   val state = RegInit(sIdle)
   val timer = RegInit(0.U(16.W))
   val retryCnt = RegInit(0.U(4.W))
   val remMask = RegInit(0.U(8.W))
   val activeSel = RegInit(0.U(2.W))
+  // One-cycle snoopReq drop on a snoop timeout retry so the edge-triggered
+  // L2 line-coherence aperture sees a fresh request edge.
+  val snoopDrop = RegInit(false.B)
 
   // ------------------------------------------------------ descriptor view
   val descCmd = descReg(1, 0)
@@ -225,12 +244,15 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
   val descEpoch = descReg(15, 8)
   val descMask = descReg(23, 16)
   val descReservedBad = descReg(7, 6).orR || descReg(31, 24).orR
-  val descCmdBad = descCmd === CMD_UNSUPPORTED.U
+  val descCmdBad = descCmd === CMD_UNSUPPORTED.U && !io.fabricMode
+  val descSnoopAddrBad = io.fabricMode && descCmd === CMD_SNOOP.U &&
+    io.snoopAddr(5, 0) =/= 0.U
   val descMaskBad = descMask(3, 0) === 0.U || descMask(7, 4).orR
   val descDomainBad = descDomain >= MAX_DOMAINS.U
   val descFaultCode = WireDefault(FAULT_NONE.U(8.W))
   when(descReservedBad) { descFaultCode := FAULT_BAD_DESC.U }
     .elsewhen(descCmdBad) { descFaultCode := FAULT_UNSUPPORTED_CMD.U }
+    .elsewhen(descSnoopAddrBad) { descFaultCode := FAULT_SNOOP_ADDR.U }
     .elsewhen(descMaskBad) { descFaultCode := FAULT_UNSUPPORTED_MASTER.U }
     .elsewhen(descDomainBad) { descFaultCode := FAULT_UNSUPPORTED_DOMAIN.U }
   val descValid = descFaultCode === FAULT_NONE.U
@@ -243,6 +265,7 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
   val hFenceSeq = qFenceSeq(qHeadPtr)
   val hTimeoutRaw = qTimeout(qHeadPtr)
   val hRetries = qRetries(qHeadPtr)
+  val hSnoopAddr = qSnoopAddr(qHeadPtr)
   val headAvail = qCount =/= 0.U
   val headDomainIdx = hDomain(1, 0)
   val headStale = headAvail && domainValid(headDomainIdx) &&
@@ -262,8 +285,12 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
   val staleFire = (state === sIdle) && headStale
   val startExec = (state === sIdle) && headAvail && !headStale
   val needsL2 = (hCmd === CMD_FLUSH.U || hCmd === CMD_FENCE.U) && io.l2Active
+  val isSnoopCmd = io.fabricMode && hCmd === CMD_SNOOP.U
   val l2AckFire = (state === sL2) && io.l2FlushAck
   val l2Timeout = (state === sL2) && io.l2Active && !io.l2FlushAck &&
+    ((timer + 1.U) >= effTimeout)
+  val snoopAckFire = (state === sSnoop) && io.snoopAck
+  val snoopTimeout = (state === sSnoop) && !io.snoopAck &&
     ((timer + 1.U) >= effTimeout)
   val lowMask = remMask(3, 0)
   val dispSel = PriorityEncoder(lowMask)
@@ -271,9 +298,10 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
   val ackAccept = (state === sWaitAck) && io.mstAck && !ctlHoldAck
   val ackTimeout = (state === sWaitAck) && !ackAccept &&
     ((timer + 1.U) >= effTimeout)
-  val timeoutEvent = l2Timeout || ackTimeout
+  val timeoutEvent = l2Timeout || snoopTimeout || ackTimeout
   val activeMasterSel = (activeSel +& 1.U).pad(4)
-  val timeoutMaster = Mux(l2Timeout, MST_ID_L2.U(4.W), activeMasterSel)
+  val timeoutMaster = Mux(l2Timeout, MST_ID_L2.U(4.W),
+    Mux(snoopTimeout, MST_ID_SNOOP.U(4.W), activeMasterSel))
   val retryLeft = retryCnt < hRetries
   val retryFire = timeoutEvent && retryLeft
   val failFire = timeoutEvent && !retryLeft
@@ -289,6 +317,9 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
   io.mstSel := Mux(state === sDispatch, dispSel, activeSel)
   io.mstCmd := hCmd
   io.l2FlushReq := (state === sL2) && io.l2Active
+  io.snoopAddrOut := hSnoopAddr
+  io.snoopReq := (state === sSnoop) && !snoopDrop
+  io.snoopCnt := snoopCnt
 
   // -------------------------------------------------------- sequential FSM
   when(startExec) {
@@ -296,7 +327,8 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
     timer := 0.U
     activeSel := 0.U
     remMask := hMask
-    state := Mux(needsL2, sL2, sDispatch)
+    snoopDrop := false.B
+    state := Mux(needsL2, sL2, Mux(isSnoopCmd, sSnoop, sDispatch))
   }
 
   when(state === sL2) {
@@ -318,6 +350,18 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
     remMask := remMask & ~(1.U << dispSel)
     state := sWaitAck
     timer := 0.U
+  }
+
+  when(snoopDrop) { snoopDrop := false.B }
+  when(state === sSnoop) {
+    when(snoopAckFire) {
+      state := sDispatch
+      timer := 0.U
+    }.elsewhen(snoopDrop) {
+      // Hold the timer during the request-edge reset cycle.
+    }.elsewhen(!snoopTimeout) {
+      timer := timer + 1.U
+    }
   }
 
   when(state === sWaitAck) {
@@ -351,7 +395,8 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
       timer := 0.U
       remMask := hMask
       activeSel := 0.U
-      state := Mux(needsL2, sL2, sDispatch)
+      snoopDrop := isSnoopCmd && !needsL2
+      state := Mux(needsL2, sL2, Mux(isSnoopCmd, sSnoop, sDispatch))
     }
   }
 
@@ -394,6 +439,9 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
         fenceCnt := fenceCnt + 1.U
         fenceAckReg := hFenceSeq
       }
+      is(CMD_SNOOP.U) {
+        when(io.fabricMode) { snoopCnt := snoopCnt + 1.U }
+      }
     }
   }
 
@@ -406,6 +454,7 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
     qFenceSeq(qTailPtr) := fenceSeqReg
     qTimeout(qTailPtr) := timeoutReg(15, 0)
     qRetries(qTailPtr) := timeoutReg(19, 16)
+    qSnoopAddr(qTailPtr) := io.snoopAddr
     qTailPtr := qTailPtr + 1.U
     tailSeq := tailSeq + 1.U
   }
@@ -475,6 +524,7 @@ class CohIoCoordinator(c: AuroraConfig) extends Module {
   // ------------------------------------------------------------- reads
   val activeMasterId = WireDefault(0.U(4.W))
   when(state === sL2) { activeMasterId := MST_ID_L2.U }
+  when(state === sSnoop) { activeMasterId := MST_ID_SNOOP.U }
   when(state === sWaitAck) { activeMasterId := activeMasterSel }
   when(state === sDispatch) {
     activeMasterId := (dispSel +& 1.U).pad(4)

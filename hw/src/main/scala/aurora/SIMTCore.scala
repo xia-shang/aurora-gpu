@@ -466,6 +466,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
   val mAtomic = RegInit(VecInit(Seq.fill(NS)(false.B)))
   val mAtomicOp = RegInit(VecInit(Seq.fill(NS)(0.U(3.W))))
   val mAtomicSigned = RegInit(VecInit(Seq.fill(NS)(false.B)))
+  val mCachePolicy = RegInit(VecInit(Seq.fill(NS)(0.U(3.W))))
   val mWord = RegInit(VecInit(Seq.fill(NS)(0.U(2.W))))
   val mStoreW = RegInit(VecInit(Seq.fill(NS)(
     VecInit(Seq.fill(L)(VecInit(Seq.fill(4)(0.U(32.W))))))))
@@ -3046,6 +3047,9 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
       // TEX.GRAD, signed i32 for TLD).  Non-arrayed descriptors ignore it.
       bits.layer(l) := srcVal((d.ra +& 7.U)(4, 0), d.raUni, l)
     }
+    bits.cachePolicy := (if (c.shaderCachePolicy) {
+      Cat(d.sat, d.absA, d.negA)
+    } else 0.U(3.W))
   }
 
   when(state === sExec) {
@@ -3644,9 +3648,26 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
                 (d.rd =/= 0.U || d.rdUni)))
           val scopedBad = scopedMemDecode &&
             (scopedFieldBad || scopedLoadStoreBad || scopedAtomicBad)
+          // S5.3: in-instruction cache-policy sideband. Logical global
+          // non-atomic LDG/STG/LD/ST carry it in rc[2:0] (rc[4:3] reserved
+          // zero); TEX/TLD/TXL/TEX.GRAD/TEX.CUBE carry it in
+          // {sat, absA, negA} with {absB, negB} reserved zero. Only the
+          // opt-in shaderCachePolicy profile decodes these bits; reserved
+          // encodings/fields fault loudly code 1.
+          val isGlobalLogical = !isAtomic && (
+            execOpBase === ISA.Mem.LDG.U || execOpBase === ISA.Mem.STG.U ||
+              execOpBase === ISA.Mem.LD.U || execOpBase === ISA.Mem.ST.U ||
+              execOpBase === ISA.Mem.LDG128.U || execOpBase === ISA.Mem.STG128.U)
+          val memPolicyRaw = if (c.shaderCachePolicy) {
+            Mux(isGlobalLogical, d.rc(2, 0), 0.U(3.W))
+          } else 0.U(3.W)
+          val memPolicyBad = if (c.shaderCachePolicy) {
+            isGlobalLogical && (d.rc(4, 3) =/= 0.U || d.rc(2, 0) >= 4.U)
+          } else false.B
           val weakBaseFault = !windowOk || !baseOk || !atomicWideOk ||
             badWide128 || scopedBad || longMemBad
-          val weakAtomicFault = badAtomic || badAtomic64 || badAtomicOffset
+          val weakAtomicFault = badAtomic || badAtomic64 || badAtomicOffset ||
+            memPolicyBad
           // The opt-in weak profile inserts buffered-store / release-drain /
           // acquire-visibility steps before the shared memory-slot path.
           val scopedRelaxedStore = if (weakOn) {
@@ -3776,6 +3797,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
             mAtomic(allocSlot) := isAtomic
             mAtomicOp(allocSlot) := d.imm.asUInt(2, 0)
             mAtomicSigned(allocSlot) := memTyp(0) || (isWide64 && d.sat)
+            mCachePolicy(allocSlot) := memPolicyRaw
             mLane(allocSlot) := 0.U
             mWord(allocSlot) := 0.U
             when(weakLoadWordHit) {
@@ -3901,6 +3923,12 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
         val isGrad = d.opBase === ISA.Tex.TEX_GRAD.U ||
           d.opBase === ISA.Tex.TEX_CUBE.U
         val rdOk = d.rd <= 28.U && !d.rdUni
+        val texPolicyRaw = if (c.shaderCachePolicy) {
+          Cat(d.sat, d.absA, d.negA)
+        } else 0.U(3.W)
+        val texPolicyBad = if (c.shaderCachePolicy) {
+          d.absB || d.negB || texPolicyRaw >= 4.U
+        } else false.B
         val firstLane = PriorityEncoder(execMask)
         val descFirst = bVal(firstLane)
         val descAddr = launchReg.constAddr + descFirst.pad(c.addrBits)
@@ -3912,7 +3940,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
         when(!isTex && !isTxl && !isTld && !isGrad) {
           faultThis := true.B
           faultCodeThis := 1.U
-        }.elsewhen(!rdOk) {
+        }.elsewhen(!rdOk || texPolicyBad) {
           faultThis := true.B
           faultCodeThis := 1.U
         }.elsewhen(execMask === 0.U) {
@@ -4523,6 +4551,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
   io.treq.bits.cubeGrad := false.B
   io.treq.bits.descAddr := 0.U
   io.treq.bits.laneMask := 0.U
+  io.treq.bits.cachePolicy := 0.U(3.W)
   for (l <- 0 until L) {
     io.treq.bits.u(l) := 0.U; io.treq.bits.v(l) := 0.U
     io.treq.bits.z(l) := 0.U
@@ -4869,6 +4898,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
         mAtomic(freeSlotSel) := false.B
         mAtomicOp(freeSlotSel) := 0.U
         mAtomicSigned(freeSlotSel) := false.B
+        mCachePolicy(freeSlotSel) := 0.U
         mInst(freeSlotSel) := 0.U
         mPhase(freeSlotSel) := 0.U
         mXlValid(freeSlotSel) := false.B
@@ -5191,6 +5221,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
         slotDreqValid(s) := true.B
         slotDreqBits(s).write := false.B
         slotDreqBits(s).addr := wordAddr
+        slotDreqBits(s).cachePolicy := mCachePolicy(s)
         when(gEnq && gSel === s.U) {
           mBusy(s) := true.B
           mXlValid(s) := false.B
@@ -5229,6 +5260,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
               mStoreW(s)(laneIdx)(1), mStoreW(s)(laneIdx)(0))
             slotDreqBits(s).atomicCmp := mCmp(s)(laneIdx)
             slotDreqBits(s).atomicSigned := mAtomicSigned(s)
+            slotDreqBits(s).cachePolicy := mCachePolicy(s)
             when(gEnq && gSel === s.U) {
               mBusy(s) := true.B
               mXlValid(s) := false.B
@@ -5242,6 +5274,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
             slotDreqBits(s).lineData := lineData
             slotDreqBits(s).lineStrb := lineStrb
             slotDreqBits(s).atomic := false.B
+            slotDreqBits(s).cachePolicy := mCachePolicy(s)
             when(gEnq && gSel === s.U) {
               mBusy(s) := true.B
               mXlValid(s) := false.B
