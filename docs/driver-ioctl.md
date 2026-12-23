@@ -285,3 +285,44 @@ G7.5c BO/VM bind where shim-built Sv39 page tables map two BOs at VA
 `CP_VM_FLUSH` counter checks) and a real `DISPATCH` + `TIMESTAMP` runs through
 the CP-VM walker with exact 32-word vecadd output and nonzero translated
 timestamp.
+
+## 8. Additive ABI v3: syscall boundary, process domains, MSI-X, NVM, CQ and extended services (G7.4)
+
+ABI version 3 keeps every v1/v2 request structure and ioctl number unchanged.
+`sw/driver/include/aurora_uapi.h` + `src/aurora_uapi.c` add a clean-room
+userspace Linux/DRM-style open/ioctl/close transport boundary over the shim:
+open validates read/write/nonblock flags and maps `NULL`/`""`/`/dev/aurora` to
+the deterministic mock (or a simulator path to the Verilator transport);
+ioctl rejects bad descriptors/arguments/unknown requests loudly; get-version
+reports kernel ABI 3, driver `0x00030000` and a per-backend capability matrix.
+Legacy v1 requests are accepted for every v1 family and rejected with `PROTO`
+for v2/v3-only families; v2 requests are accepted for BO/VM and v1 families and
+rejected for v3-only families; v3 requests require version 3. `tests/
+driver/test_aurora_ioctl.c` covers the capability/version/size matrix, v1/v2
+compatibility, v3 mock semantics and the transport boundary (811 checks).
+
+New v3 request families (all structures fixed-width and version-3 stamped):
+
+| Ioctl | Service | Bounded contract / mapping |
+|---|---|---|
+| `PROC_CREATE/DESTROY/QUERY/MMIO` (`0xa0..0xa3`) | per-process domain policy | binds a live context to a domain, owner key (1..255), 8-bit queue/vector masks, 64 KiB-bounded MMIO window and MSI target aperture; cross-process/queue/window accesses reject with `PERM`; mock register window is bounded to 64 words |
+| `MSIX_CONFIG/ACK/QUERY` (`0xb0..0xb2`) | A2H_MV multi-vector interrupt table | eight 32-bit vectors, 10-source 3-bit route table, per-vector enable/mask, sticky pending/W1C ack, delivered/coalesced counters, fault evidence; process vector mask/aperture and reserved bits reject loudly |
+| `NVM` (`0xc0`) | bounded NVM/root-of-trust model | `INFO`, `ERASE`, `PROGRAM`, `SIGN_VERIFY`, `BOOT`, `POWER_CUT`, `RECOVER`, `TORN_WRITE`; two slots, signed manifest layout (magic `GPUS`, 128-byte payload offset, SHA-256 digest/signature over 72-byte header prefix, anti-rollback floor), torn/power-cut injection |
+| `CQ` (`0xd0`) | scatter-gather multi-ring CQ writer/DMA | `ENABLE`, `CONFIG_RING`, `WIPE_RING/ALL`, `RESET`, `CLEAR_FAULT/IRQ`, `SUBMIT`, `ABORT`, `GET_STATE`; four rings, 1..16 32-byte SG entries, 1..8 dwords per entry, exact fault codes and partial-prefix semantics |
+| `SVC` (`0xe0`) | extended service split | legacy PM/SEC control `0x80..0x84` and extended NVM/TELEM control `0x85..0x8a` (claim/auth/release/query/clear/cap = `0x301`), per-service owner/one-shot auth/isolated counters/last/domain evidence |
+
+**Backend capability matrix and honest limits:** the mock transport implements
+all v3 state machines and advertises all v3 capability bits; the Verilator shim
+transport advertises process-domain and transport capabilities and rejects
+new hardware-facing v3 requests it does not wire with `NOSYS` (no silent
+fallback). Real hardware behavior is verified directly by directed full-RTL
+differentials (`tests/run_g72_iso_sim.py`, `tests/run_g73_nvm_sim.py`,
+`tests/run_cq_sg_sim.py`, `tests/run_preempt_gfx_sim.py`). Flat host MMIO has
+no hardware per-process page-permission boundary: process MMIO/MSI windows and
+queue/vector masks are enforced by the driver/transport boundary, while CP-VM
+page tables provide per-process virtual-memory isolation and A2H hardware
+enforces owner/generation and A2H_MV routing/masks. The NVM signature/root-of-
+trust and torn-write injection are bounded model gates (real firmware verifies
+SHA-256 payload digests and persistent slot/anti-rollback/boot recovery); no
+hardware asymmetric key store, real flash cell/DMA engine or production secure
+boot ROM is claimed.

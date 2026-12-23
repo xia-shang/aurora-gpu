@@ -2876,3 +2876,15 @@ command, an idle armed ring must not re-trip, and `CP_CTX_RESET` must recover
 a second hang on a fresh ring. The evidence block carries the fault, the
 evidence registers and both contexts' recovery heads/fences for the
 testbench.
+
+### G7.4c scoped mid-DRAW graphics checkpoint boundary
+
+`CP_CTX_PREEMPT_STATUS` bit5 reports a scoped graphics checkpoint: a preempt
+requested during a DRAW before fragment shading stops the engine at the
+vertex/raster (or early-Z) -> fragment stage boundary, saves the descriptor
+and fragment-stage cursor (`svPhase=pFs`, saved launch/frag counts, `svIdx=0`),
+and holds the ring head at the DRAW. `CP_CTX_RESUME` resumes directly at the
+fragment stage and retires the DRAW/FENCE normally. Mid-vertex/mid-ROP
+boundaries remain unsupported and continue to use the command-boundary
+deferred/unsupported reporting; every legacy compute/DISPATCH preemption
+contract and default cycle count is unchanged.

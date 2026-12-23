@@ -2677,5 +2677,32 @@ class TestHostMmioWindows(unittest.TestCase):
             "L1 line128 must not allocate new MMIO in 0x2940..0x297f")
 
 
+    def test_cq_multiring_window_disjoint(self):
+        # G7.4b scatter-gather multi-ring CQ writer/DMA in the assigned free
+        # reservation 0x2b40..0x2b7f (16 32-bit registers).
+        win = set(self.window("CQ_BASE", "CQ_END"))
+        self.assertEqual(len(win), 0x40)
+        self.assertEqual(self.regs["CQ_BASE"], 0x2B40)
+        self.assertEqual(self.regs["CQ_CAP"], 0x2B40)
+        self.assertEqual(self.regs["CQ_SG_CTL"], 0x2B7C)
+        self.assertEqual(self.regs["CQ_END"], 0x2B80)
+        self.assertEqual(self.regs["CQ_CAP_VALUE"], 0x00108401)
+        self.assertTrue(all(0x2B40 <= a < 0x2B80 for a in win))
+        for name, addr in self.regs.items():
+            if name.startswith("CQ_") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps CQ window")
+        # Respect the assigned neighbour reservations/tails.
+        for lo, hi, owner in (
+            (0x2900, 0x2B40, "free pre-CQ tail"),
+            (0x2B80, 0x2C00, "free post-CQ tail"),
+        ):
+            self.assertFalse(win & set(range(lo, hi)),
+                             f"CQ window overlaps {owner}")
+        top = read(ROOT / "hw/src/main/scala/aurora/AuroraTop.scala")
+        self.assertIn("HostRegs.CQ_BASE", top)
+        self.assertIn("HostRegs.CQ_END", top)
+
+
 if __name__ == "__main__":
     unittest.main()
