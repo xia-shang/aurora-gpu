@@ -4,7 +4,7 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
 
-Vulkan loader (249 CTest entries with AURORA_SIM configured, 151 of them
+Vulkan loader (270 CTest entries with AURORA_SIM configured, 161 of them
 `SKIP_RETURN_CODE 77` rows that skip when their optional simulator/special
 build/`DEQP_VK_BIN` prerequisite is absent; vecadd + saxpy + triangle +
 depth-tested cube + textured cube demos, plus compute **and a 64×64
