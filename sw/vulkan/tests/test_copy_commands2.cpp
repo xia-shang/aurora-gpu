@@ -1845,7 +1845,8 @@ bool run_negative() {
         any_ok = make_img(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 4,
                           1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &d3d, 0x99) &&
                  any_ok;
-        // No compressed 3D BC volumes: BC1/BC5 3D creation must be rejected.
+        // G6.6r.5/Batch 14 X1: BC1..BC5 3D images are bounded 2D-slice
+        // compressed volumes; BC6H/BC7 compressed volumes must reject.
         {
             VkImageCreateInfo vi{};
             vi.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -1861,8 +1862,16 @@ bool run_negative() {
             vi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             VkImage vol = VK_NULL_HANDLE;
             const VkResult vr = vkCreateImage(ctx.device, &vi, nullptr, &vol);
-            EXPECT(vr != VK_SUCCESS, "3D BC1 compressed volume rejected");
+            EXPECT(vr == VK_SUCCESS, "3D BC1 compressed volume accepted");
             if (vr == VK_SUCCESS)
+                vkDestroyImage(ctx.device, vol, nullptr);
+            vi.format = VK_FORMAT_BC6H_UFLOAT_BLOCK;
+            vol = VK_NULL_HANDLE;
+            const VkResult bad =
+                vkCreateImage(ctx.device, &vi, nullptr, &vol);
+            EXPECT(bad != VK_SUCCESS,
+                   "3D BC6H compressed volume rejected");
+            if (bad == VK_SUCCESS)
                 vkDestroyImage(ctx.device, vol, nullptr);
         }
         any_ok = make_img(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_SRGB, 8, 8, 1,
