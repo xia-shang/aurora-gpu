@@ -645,6 +645,86 @@ class ReleaseManifestTest(unittest.TestCase):
             )
             (self.repo.root / "docs/escape-link").unlink()
 
+    def test_manifest_and_archive_digests_verified_twice_and_negative(self) -> None:
+        manifest, issues = self.manifest()
+        self.assertEqual(issues, [])
+        manifest_path = self.tmp / "digest-manifest.json"
+        rm.write_manifest(manifest, manifest_path)
+        digest = rm.manifest_digest(manifest)
+        sha, digest_issues = rm.verify_manifest_file_digest(
+            manifest_path, digest
+        )
+        self.assertEqual(sha, digest)
+        self.assertEqual(digest_issues, [])
+
+        tool = ROOT / "scripts" / "release_manifest.py"
+        ok = subprocess.run(
+            [sys.executable, str(tool), "verify",
+             "--manifest", str(manifest_path),
+             "--root", str(self.repo.root),
+             "--manifest-sha256", digest, "--verify-twice"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn(f"manifest_sha256={digest}", ok.stdout)
+
+        # Wrong pinned digest is rejected loudly.
+        bad_pin = subprocess.run(
+            [sys.executable, str(tool), "verify",
+             "--manifest", str(manifest_path),
+             "--root", str(self.repo.root),
+             "--manifest-sha256", "0" * 64],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(bad_pin.returncode, 1)
+        self.assertIn("manifest digest mismatch", bad_pin.stderr)
+
+        # Non-canonical whitespace is rejected, as is a tampered entry.
+        canonical = manifest_path.read_text(encoding="utf-8")
+        manifest_path.write_text(canonical + "\n", encoding="utf-8")
+        noncanon = rm.verify_manifest_file_digest(manifest_path)
+        self.assertTrue(any("not canonical" in i for i in noncanon[1]),
+                        noncanon)
+        tampered = json.loads(canonical)
+        tampered["summary"]["files"] += 1
+        manifest_path.write_text(rm.canonical_json(tampered), encoding="utf-8")
+        tampered_issues = rm.verify_manifest(
+            json.loads(manifest_path.read_text(encoding="utf-8")),
+            self.repo.root,
+        )
+        self.assertTrue(any("summary file count mismatch" in i
+                            for i in tampered_issues), tampered_issues)
+        manifest_path.write_text(canonical, encoding="utf-8")
+
+        # Bundle CLI shows canonical manifest + reproducible archive digests
+        # and refuses/skips a dirty tree with the documented 77 code.
+        bundle_dir = self.tmp / "digest-bundle"
+        archive = self.tmp / "digest-bundle.tar"
+        bundled = subprocess.run(
+            [sys.executable, str(tool), "bundle",
+             "--root", str(self.repo.root),
+             "--out-dir", str(bundle_dir),
+             "--archive", str(archive), "--verify-twice"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(bundled.returncode, 0, bundled.stderr)
+        self.assertIn("bundle archive: sha256=", bundled.stdout)
+        self.assertIn(f"manifest_sha256={digest}", bundled.stdout)
+        self.assertEqual(rm.verify_manifest_file_digest(
+            bundle_dir / "manifest.json", digest)[1], [])
+
+        self.repo.write("docs/dirty-for-bundle.md", "dirty\n")
+        skipped = subprocess.run(
+            [sys.executable, str(tool), "bundle",
+             "--root", str(self.repo.root),
+             "--out-dir", str(self.tmp / "dirty-bundle"),
+             "--skip-if-dirty"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(skipped.returncode, 77, skipped.stdout)
+        self.assertIn("RELEASE-BUNDLE: SKIP dirty worktree", skipped.stdout)
+        (self.repo.root / "docs/dirty-for-bundle.md").unlink()
+
     def test_cli_build_and_failure_exit_codes(self) -> None:
         tool = ROOT / "scripts" / "release_manifest.py"
         out = self.tmp / "manifest.json"
