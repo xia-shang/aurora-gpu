@@ -997,6 +997,198 @@ int main(void) {
         CHECK(aurora_shim_ctx_destroy(s, cb.context_id) == AURORA_IOCTL_OK);
     }
 
+    /* ---- Batch-15 residual S3: v3 multi-vector MSI-X ioctl wired to the
+     * real A2H_MV window through the Verilator transport.  Queue doorbells
+     * and a hardware fault event route to two distinct 32-bit target words;
+     * mask/ack/query and process aperture/vector-mask negatives are checked
+     * against real RTL readback. ---- */
+    {
+        struct aurora_ioctl_version v3caps;
+        CHECK(aurora_shim_get_version(s, &v3caps) == AURORA_IOCTL_OK);
+        CHECK((v3caps.capability_flags & AURORA_IOCTL_CAP_MSI_MULTIVECTOR) != 0u);
+        struct aurora_ioctl_ctx_create cm;
+        CHECK(aurora_shim_ctx_create(s, 0u, &cm) == AURORA_IOCTL_OK);
+        struct aurora_ioctl_proc_create pm;
+        memset(&pm, 0, sizeof(pm));
+        pm.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        pm.hdr.size = (uint32_t)sizeof(pm);
+        pm.context_id = cm.context_id;
+        pm.owner_key = 0x55u;
+        pm.queue_mask = 0x03u;
+        pm.vector_mask = 0x03u;
+        pm.msi_base = 0x3A000u;
+        pm.msi_size = 0x100u;
+        CHECK_MSG(aurora_shim_ioctl(s, AURORA_IOCTL_PROC_CREATE, &pm) ==
+                      AURORA_IOCTL_OK,
+                  "msix proc create failed: %s",
+                  aurora_shim_last_error_string(s));
+        struct aurora_ioctl_queue_create qm;
+        CHECK_MSG(aurora_shim_queue_create(
+                      s, cm.context_id, 0x100u, 0x43000u, 1u, 2u,
+                      AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL, 0u, &qm) ==
+                      AURORA_IOCTL_OK,
+                  "msix queue create failed: %s",
+                  aurora_shim_last_error_string(s));
+        const uint32_t MV_T0 = 0x3A000u, MV_T1 = 0x3A040u;
+        uint32_t mv_route = 0u;
+        mv_route |= 0u << (3u * (qm.doorbell_slot & 7u)); /* q -> vector0 */
+        mv_route |= 1u << (3u * 8u);                     /* fault -> vector1 */
+        struct aurora_ioctl_msix_config mx;
+        memset(&mx, 0, sizeof(mx));
+        mx.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        mx.hdr.size = (uint32_t)sizeof(mx);
+        mx.hdr.flags = AURORA_IOCTL_MSIX_F_SET_ROUTE |
+                       AURORA_IOCTL_MSIX_F_SET_SRC_MASK;
+        mx.process_id = pm.process_id;
+        mx.vector = 0u;
+        mx.address = MV_T0;
+        mx.data = 0x13572468u;
+        mx.enable = 1u;
+        mx.mask = 0u;
+        mx.enable_engine = 1u;
+        mx.clear_fault = 1u;
+        mx.src_route = mv_route;
+        mx.src_mask = 0u;
+        CHECK_MSG(aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_CONFIG, &mx) ==
+                      AURORA_IOCTL_OK,
+                  "msix config v0 failed: %s",
+                  aurora_shim_last_error_string(s));
+        CHECK((mx.status & 0x07u) != 0u);
+        mx.vector = 1u;
+        mx.address = MV_T1;
+        mx.data = 0x24681357u;
+        mx.enable = 1u;
+        mx.mask = 1u;
+        mx.clear_fault = 0u;
+        mx.hdr.flags = 0u;
+        mx.src_route = 0u;
+        mx.src_mask = 0u;
+        CHECK_MSG(aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_CONFIG, &mx) ==
+                      AURORA_IOCTL_OK,
+                  "msix config v1 failed: %s",
+                  aurora_shim_last_error_string(s));
+        /* Negative process vector-mask and aperture checks (loud). */
+        struct aurora_ioctl_msix_config badmx = mx;
+        badmx.vector = 5u;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_CONFIG, &badmx) ==
+              AURORA_IOCTL_ERR_PERM);
+        badmx = mx;
+        badmx.vector = 0u;
+        badmx.address = 0x3B000u;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_CONFIG, &badmx) ==
+              AURORA_IOCTL_ERR_PERM);
+        badmx = mx;
+        badmx.vector = 0u;
+        badmx.address = MV_T0 + 2u;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_CONFIG, &badmx) ==
+              AURORA_IOCTL_ERR_FAULT);
+        badmx = mx;
+        badmx.process_id = 0u;
+        badmx.vector = 0u;
+        badmx.address = 0x100000000ull;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_CONFIG, &badmx) ==
+              AURORA_IOCTL_ERR_FAULT);
+
+        /* Real queue doorbell event -> vector0 -> target word. */
+        CHECK_MSG(aurora_shim_queue_submit(
+                      s, cm.context_id, qm.queue_id, AURORA_IOCTL_WORK_NOP,
+                      AURORA_IOCTL_WORK_F_FENCE_AFTER, 0u, &sub) ==
+                      AURORA_IOCTL_OK,
+                  "msix queue submit failed: %s (%d)",
+                  aurora_shim_last_error_string(s), aurora_shim_last_error(s));
+        uint32_t mv_word = 0u;
+        CHECK(aurora_shim_mem_read(s, MV_T0, &mv_word, 4u) ==
+              AURORA_IOCTL_OK);
+        CHECK_MSG(mv_word == 0x13572468u, "mv target0=0x%x", mv_word);
+        struct aurora_ioctl_msix_query qx;
+        memset(&qx, 0, sizeof(qx));
+        qx.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        qx.hdr.size = (uint32_t)sizeof(qx);
+        qx.process_id = pm.process_id;
+        qx.vector = 0u;
+        CHECK_MSG(aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_QUERY, &qx) ==
+                      AURORA_IOCTL_OK,
+                  "msix query failed: %s",
+                  aurora_shim_last_error_string(s));
+        CHECK(qx.address == MV_T0 && qx.data == 0x13572468u);
+        CHECK_MSG(qx.vec_enable_mask == 0x03u && qx.vec_mask == 0xfeu,
+                  "msix masks en=0x%x mask=0x%x", qx.vec_enable_mask,
+                  qx.vec_mask);
+        CHECK(qx.src_route == mv_route && qx.src_mask == 0u);
+        CHECK((qx.pending & 1u) != 0u && qx.delivered >= 1u);
+        CHECK((qx.status & 1u) != 0u && (qx.status & 2u) != 0u);
+        struct aurora_ioctl_msix_ack ma;
+        memset(&ma, 0, sizeof(ma));
+        ma.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        ma.hdr.size = (uint32_t)sizeof(ma);
+        ma.process_id = pm.process_id;
+        ma.vector = 0u;
+        ma.ack_mask = 1u;
+        CHECK_MSG(aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_ACK, &ma) ==
+                      AURORA_IOCTL_OK,
+                  "msix ack failed: %s",
+                  aurora_shim_last_error_string(s));
+        CHECK((ma.pending & 1u) == 0u);
+
+        /* Fault-source event -> masked vector1 holds pending, no delivery. */
+        struct aurora_ioctl_doorbell_arm dba;
+        CHECK(aurora_shim_doorbell_arm(s, cm.context_id, qm.queue_id, &dba) ==
+              AURORA_IOCTL_OK);
+        struct aurora_ioctl_doorbell_ring dbr;
+        CHECK_MSG(aurora_shim_doorbell_ring(
+                      s, cm.context_id, qm.queue_id, 1u, 0u, 16u, &dbr) ==
+                      AURORA_IOCTL_ERR_FAULT,
+                  "stale doorbell did not fault");
+        CHECK(dbr.fault_code == AURORA_IOCTL_A2H_FAULT_STALE_GENERATION);
+        memset(&qx, 0, sizeof(qx));
+        qx.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        qx.hdr.size = (uint32_t)sizeof(qx);
+        qx.process_id = pm.process_id;
+        qx.vector = 1u;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_QUERY, &qx) ==
+              AURORA_IOCTL_OK);
+        CHECK((qx.pending & 2u) != 0u && qx.delivered == 0u);
+        CHECK(aurora_shim_mem_read(s, MV_T1, &mv_word, 4u) ==
+              AURORA_IOCTL_OK);
+        CHECK(mv_word == 0u);
+        /* Clear fault, unmask vector1 and generate a new fault event: the
+         * real hardware delivers the second target word. */
+        mx.hdr.flags = 0u;
+        mx.process_id = pm.process_id;
+        mx.vector = 1u;
+        mx.address = MV_T1;
+        mx.data = 0x24681357u;
+        mx.enable = 1u;
+        mx.mask = 0u;
+        mx.enable_engine = 1u;
+        mx.clear_fault = 1u;
+        mx.src_route = 0u;
+        mx.src_mask = 0u;
+        CHECK_MSG(aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_CONFIG, &mx) ==
+                      AURORA_IOCTL_OK,
+                  "msix unmask v1 failed: %s",
+                  aurora_shim_last_error_string(s));
+        CHECK(aurora_shim_doorbell_ring(s, cm.context_id, qm.queue_id, 1u,
+                                        0u, 16u, &dbr) ==
+              AURORA_IOCTL_ERR_FAULT);
+        CHECK(aurora_shim_mem_read(s, MV_T1, &mv_word, 4u) ==
+              AURORA_IOCTL_OK);
+        CHECK_MSG(mv_word == 0x24681357u, "mv target1=0x%x", mv_word);
+        CHECK(aurora_shim_mem_read(s, MV_T0, &mv_word, 4u) ==
+              AURORA_IOCTL_OK);
+        CHECK_MSG(mv_word == 0x13572468u, "mv target0 changed=0x%x", mv_word);
+        CHECK(aurora_shim_queue_destroy(s, cm.context_id, qm.queue_id) ==
+              AURORA_IOCTL_OK);
+        struct aurora_ioctl_proc_destroy pdm;
+        memset(&pdm, 0, sizeof(pdm));
+        pdm.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        pdm.hdr.size = (uint32_t)sizeof(pdm);
+        pdm.process_id = pm.process_id;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_PROC_DESTROY, &pdm) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_ctx_destroy(s, cm.context_id) == AURORA_IOCTL_OK);
+    }
+
     CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);
 
     free(vecadd);

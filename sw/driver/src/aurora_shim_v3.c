@@ -714,6 +714,7 @@ static int v3_msix(aurora_shim *s, uint32_t request, void *arg) {
             return v3_err(s, AURORA_IOCTL_ERR_INVAL,
                           "reserved source mask bits");
         }
+        struct shim_msix old = s->msix;
         if (r->clear_fault) {
             m->fault_latched = false;
             m->last_fault = 0u;
@@ -725,9 +726,7 @@ static int v3_msix(aurora_shim *s, uint32_t request, void *arg) {
             return v3_err(s, AURORA_IOCTL_ERR_FAULT,
                           "invalid MSI-X target address");
         }
-        if (r->enable_engine && !m->engine_enable) {
-            /* Enable may only turn on once at least this vector has a target. */
-        }
+        m->configured = true;
         m->address[r->vector] = r->address;
         m->data[r->vector] = r->data;
         if (r->enable) m->vec_enable_mask |= 1u << r->vector;
@@ -739,7 +738,30 @@ static int v3_msix(aurora_shim *s, uint32_t request, void *arg) {
         if ((r->hdr.flags & AURORA_IOCTL_MSIX_F_SET_SRC_MASK) != 0u)
             m->src_mask = r->src_mask & 0x3ffu;
         m->engine_enable = r->enable_engine != 0u;
-        v3_msix_try_deliver(s);
+        if (s->ops != NULL && s->ops->msix_config != NULL) {
+            struct shim_msix_result res;
+            memset(&res, 0, sizeof(res));
+            rc = s->ops->msix_config(s, r->vector, r->clear_fault != 0u, &res);
+            if (rc != V3_OK) {
+                s->msix = old;
+                return rc;
+            }
+            if (res.faults_delta != 0u) {
+                s->msix = old;
+                s->msix.faults += res.faults_delta;
+                s->msix.last_fault = res.last_fault;
+                s->msix.fault_addr =
+                    ((uint64_t)res.fault_addr_hi << 32) | res.fault_addr_lo;
+                s->msix.fault_data = res.fault_data;
+                s->msix.fault_latched = true;
+                return v3_err(s, AURORA_IOCTL_ERR_FAULT,
+                              "A2H_MV rejected MSI-X configuration: fault 0x%x",
+                              res.last_fault);
+            }
+            m->vec_pending |= res.pending & 0xffu;
+        } else {
+            v3_msix_try_deliver(s);
+        }
         v3_msix_refresh_status(s);
         r->status = m->status;
         r->pending = m->vec_pending;
@@ -763,14 +785,36 @@ static int v3_msix(aurora_shim *s, uint32_t request, void *arg) {
         rc = v3_proc_required(s, r->process_id);
         if (rc != V3_OK) return rc;
         struct shim_msix *m = &s->msix;
+        struct shim_msix old = *m;
         m->vec_pending &= ~r->ack_mask;
         m->vec_sent &= ~r->ack_mask;
+        if (s->ops != NULL && s->ops->msix_ack != NULL) {
+            struct shim_msix_result res;
+            memset(&res, 0, sizeof(res));
+            rc = s->ops->msix_ack(s, r->vector, r->ack_mask, &res);
+            if (rc != V3_OK) {
+                *m = old;
+                return rc;
+            }
+            if (res.faults_delta != 0u) {
+                *m = old;
+                m->faults += res.faults_delta;
+                m->last_fault = res.last_fault;
+                m->fault_addr =
+                    ((uint64_t)res.fault_addr_hi << 32) | res.fault_addr_lo;
+                m->fault_data = res.fault_data;
+                m->fault_latched = true;
+                return v3_err(s, AURORA_IOCTL_ERR_FAULT,
+                              "A2H_MV rejected MSI-X acknowledge: fault 0x%x",
+                              res.last_fault);
+            }
+        }
+        v3_msix_refresh_status(s);
         r->pending = m->vec_pending;
         r->delivered = m->delivered[r->vector];
         r->delivered_total = m->delivered_total;
         r->faults = m->faults;
         r->last_fault = m->last_fault;
-        v3_msix_refresh_status(s);
         return V3_OK;
     }
     if (request == AURORA_IOCTL_MSIX_QUERY) {
@@ -784,6 +828,21 @@ static int v3_msix(aurora_shim *s, uint32_t request, void *arg) {
         rc = v3_proc_required(s, r->process_id);
         if (rc != V3_OK) return rc;
         struct shim_msix *m = &s->msix;
+        if (s->ops != NULL && s->ops->msix_query != NULL) {
+            struct shim_msix_result res;
+            memset(&res, 0, sizeof(res));
+            rc = s->ops->msix_query(s, r->vector, &res);
+            if (rc != V3_OK) return rc;
+            if (res.faults_delta != 0u) {
+                m->faults += res.faults_delta;
+                m->last_fault = res.last_fault;
+                m->fault_addr =
+                    ((uint64_t)res.fault_addr_hi << 32) | res.fault_addr_lo;
+                m->fault_data = res.fault_data;
+                m->fault_latched = true;
+            }
+        }
+        v3_msix_refresh_status(s);
         r->address = m->address[r->vector];
         r->data = m->data[r->vector];
         r->vec_enable_mask = m->vec_enable_mask;

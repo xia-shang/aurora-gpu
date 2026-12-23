@@ -1440,6 +1440,7 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             AURORA_IOCTL_CAP_VM_BIND | AURORA_IOCTL_CAP_VM_PT_ROOT;
         if (s->ops == aurora_shim_backend_sim()) {
             caps |= AURORA_IOCTL_CAP_PROCESS_DOMAINS |
+                AURORA_IOCTL_CAP_MSI_MULTIVECTOR |
                 AURORA_IOCTL_CAP_SYS_TRANSPORT;
         } else {
             caps |= AURORA_IOCTL_CAP_PROCESS_DOMAINS |

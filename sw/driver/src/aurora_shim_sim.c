@@ -705,6 +705,60 @@ static void emit_a2h_msi_and_ctl(struct sb *sb, const aurora_shim *s,
     sb_w(sb, REG_A2H_CTL, ctl);
 }
 
+static void emit_a2h_mv_config(struct sb *sb, const aurora_shim *s,
+                               bool clear_fault) {
+    const struct shim_msix *m = &s->msix;
+    if (!m->configured) {
+        return;
+    }
+    for (uint32_t v = 0; v < AURORA_IOCTL_MAX_MSIX_VECTORS; v++) {
+        if (m->address[v] == 0u) {
+            continue;
+        }
+        sb_w(sb, REG_A2H_MV_VEC_SEL, v);
+        sb_w(sb, REG_A2H_MV_VEC_ADDR_LO, m->address[v]);
+        sb_w(sb, REG_A2H_MV_VEC_ADDR_HI, 0u);
+        sb_w(sb, REG_A2H_MV_VEC_DATA, m->data[v]);
+    }
+    sb_w(sb, REG_A2H_MV_VEC_ENABLE, m->vec_enable_mask & 0xffu);
+    sb_w(sb, REG_A2H_MV_VEC_MASK, m->vec_mask & 0xffu);
+    sb_w(sb, REG_A2H_MV_SRC_ROUTE, m->src_route & 0x3fffffffu);
+    sb_w(sb, REG_A2H_MV_SRC_MASK, m->src_mask & 0x3ffu);
+    uint32_t ctl = (m->engine_enable ? 1u : 0u) |
+                   (clear_fault ? 2u : 0u);
+    sb_w(sb, REG_A2H_MV_CTL, ctl);
+}
+
+static void emit_mv_event_reads(struct sb *sb, uint16_t *reads,
+                                size_t *nreads, size_t max_reads,
+                                size_t *base_out) {
+    *base_out = *nreads;
+    sb_rg(sb, reads, nreads, max_reads, REG_A2H_MV_FAULTS);
+    sb_rg(sb, reads, nreads, max_reads, REG_A2H_MV_VEC_PENDING);
+    sb_rg(sb, reads, nreads, max_reads, REG_A2H_MV_DELIVERED_TOTAL);
+    sb_rg(sb, reads, nreads, max_reads, REG_A2H_MV_STATUS);
+    for (uint32_t v = 0; v < AURORA_IOCTL_MAX_MSIX_VECTORS; v++) {
+        sb_w(sb, REG_A2H_MV_VEC_SEL, v);
+        sb_rg(sb, reads, nreads, max_reads, REG_A2H_MV_VEC_DELIVERED);
+        sb_rg(sb, reads, nreads, max_reads, REG_A2H_MV_VEC_STATE);
+    }
+}
+
+static void sim_merge_mv_events(aurora_shim *s, const uint32_t *vals,
+                                size_t base) {
+    struct shim_msix *m = &s->msix;
+    m->faults += vals[base + 0u];
+    m->vec_pending |= vals[base + 1u] & 0xffu;
+    m->delivered_total += vals[base + 2u];
+    for (uint32_t v = 0; v < AURORA_IOCTL_MAX_MSIX_VECTORS; v++) {
+        m->delivered[v] += vals[base + 4u + 2u * v];
+        uint32_t state = vals[base + 5u + 2u * v];
+        if ((state & 0x8u) != 0u) {
+            m->vec_sent |= 1u << v;
+        }
+    }
+}
+
 static uint32_t a2h_doorbell_word(const struct shim_queue *q, uint32_t gen,
                                   uint32_t owner, uint32_t tail) {
     return ((tail & 0xffffu) << 16) | ((owner & 0xffu) << 8) |
@@ -929,9 +983,11 @@ static int sim_queue_submit(aurora_shim *s, struct shim_queue *q,
     }
     struct sb sb;
     sb_init(&sb);
-    uint16_t reads[32];
-    uint32_t vals[32];
+    uint16_t reads[64];
+    uint32_t vals[64];
     size_t nreads = 0;
+    size_t mv_base = 0;
+    bool mv_used = false;
 
     /* The simulator process starts with CP head = 0.  Execute only the new
      * command by staging NOPs in earlier 16-byte ring slots (and restoring
@@ -960,6 +1016,7 @@ static int sim_queue_submit(aurora_shim *s, struct shim_queue *q,
     if (protected_mode) {
         emit_a2h_arm_to_gen(&sb, q, q->generation);
         emit_a2h_msi_and_ctl(&sb, s, s->msi.enable_doorbell != 0u, false);
+        emit_a2h_mv_config(&sb, s, false);
         uint32_t word = a2h_doorbell_word(q, q->generation, q->owner,
                                           db_tail);
         sb_w(&sb, REG_A2H_DB_RING, word);
@@ -995,8 +1052,12 @@ static int sim_queue_submit(aurora_shim *s, struct shim_queue *q,
         sb_rg(&sb, reads, &nreads, 32, REG_A2H_FAULT_DATA);
         sb_rg(&sb, reads, &nreads, 32, REG_A2H_DB_ACCEPTED);
         sb_rg(&sb, reads, &nreads, 32, REG_A2H_STATUS);
-        sb_rg(&sb, reads, &nreads, 32, REG_A2H_MSI_PENDING);
-        sb_rg(&sb, reads, &nreads, 32, REG_A2H_MSI_DELIVERED);
+        sb_rg(&sb, reads, &nreads, 64, REG_A2H_MSI_PENDING);
+        sb_rg(&sb, reads, &nreads, 64, REG_A2H_MSI_DELIVERED);
+        if (s->msix.configured) {
+            emit_mv_event_reads(&sb, reads, &nreads, 64, &mv_base);
+            mv_used = true;
+        }
     }
     sb_addf(&sb, "E\n");
     int rc = sim_exec(s, &sb, reads, nreads, vals, true);
@@ -1054,6 +1115,9 @@ static int sim_queue_submit(aurora_shim *s, struct shim_queue *q,
         out->msi_pending_new = pending & 3u;
         out->msi_delivered_delta = delivered;
         out->msi_status = status;
+        if (mv_used) {
+            sim_merge_mv_events(s, vals, mv_base);
+        }
     }
     return AURORA_IOCTL_OK;
 }
@@ -1072,24 +1136,31 @@ static int sim_doorbell_ring(aurora_shim *s, struct shim_queue *q,
     }
     struct sb sb;
     sb_init(&sb);
-    uint16_t reads[16];
-    uint32_t vals[16];
+    uint16_t reads[64];
+    uint32_t vals[64];
     size_t nreads = 0;
+    size_t mv_base = 0;
+    bool mv_used = false;
     emit_a2h_arm_to_gen(&sb, q, q->generation);
     emit_a2h_msi_and_ctl(&sb, s, s->msi.enable_doorbell != 0u, false);
+    emit_a2h_mv_config(&sb, s, false);
     uint32_t word = a2h_doorbell_word(q, generation, owner, tail);
     sb_w(&sb, REG_A2H_DB_RING, word);
     sb_delay(&sb, 64u);
-    sb_rg(&sb, reads, &nreads, 16, REG_A2H_Q_STATE);
-    sb_rg(&sb, reads, &nreads, 16, REG_A2H_FAULTS);
-    sb_rg(&sb, reads, &nreads, 16, REG_A2H_LAST_FAULT);
-    sb_rg(&sb, reads, &nreads, 16, REG_A2H_FAULT_ADDR_LO);
-    sb_rg(&sb, reads, &nreads, 16, REG_A2H_FAULT_ADDR_HI);
-    sb_rg(&sb, reads, &nreads, 16, REG_A2H_FAULT_DATA);
-    sb_rg(&sb, reads, &nreads, 16, REG_A2H_DB_ACCEPTED);
-    sb_rg(&sb, reads, &nreads, 16, REG_A2H_STATUS);
-    sb_rg(&sb, reads, &nreads, 16, REG_A2H_MSI_PENDING);
-    sb_rg(&sb, reads, &nreads, 16, REG_A2H_MSI_DELIVERED);
+    sb_rg(&sb, reads, &nreads, 64, REG_A2H_Q_STATE);
+    sb_rg(&sb, reads, &nreads, 64, REG_A2H_FAULTS);
+    sb_rg(&sb, reads, &nreads, 64, REG_A2H_LAST_FAULT);
+    sb_rg(&sb, reads, &nreads, 64, REG_A2H_FAULT_ADDR_LO);
+    sb_rg(&sb, reads, &nreads, 64, REG_A2H_FAULT_ADDR_HI);
+    sb_rg(&sb, reads, &nreads, 64, REG_A2H_FAULT_DATA);
+    sb_rg(&sb, reads, &nreads, 64, REG_A2H_DB_ACCEPTED);
+    sb_rg(&sb, reads, &nreads, 64, REG_A2H_STATUS);
+    sb_rg(&sb, reads, &nreads, 64, REG_A2H_MSI_PENDING);
+    sb_rg(&sb, reads, &nreads, 64, REG_A2H_MSI_DELIVERED);
+    if (s->msix.configured) {
+        emit_mv_event_reads(&sb, reads, &nreads, 64, &mv_base);
+        mv_used = true;
+    }
     sb_addf(&sb, "E\n");
     int rc = sim_exec(s, &sb, reads, nreads, vals, true);
     sb_free(&sb);
@@ -1113,6 +1184,9 @@ static int sim_doorbell_ring(aurora_shim *s, struct shim_queue *q,
     out->msi_pending_new = vals[8] & 3u;
     out->msi_delivered_delta = vals[9];
     out->msi_status = vals[7];
+    if (mv_used) {
+        sim_merge_mv_events(s, vals, mv_base);
+    }
     if (faults == 0u && out->accepted == 0u) {
         return aurora_shim_set_error(
             s, AURORA_IOCTL_ERR_PROTO,
@@ -1288,6 +1362,142 @@ static int sim_vm_program(aurora_shim *s, struct shim_context *ctx) {
     return AURORA_IOCTL_OK;
 }
 
+static int sim_msix_config(aurora_shim *s, uint32_t vector,
+                           bool clear_fault,
+                           struct shim_msix_result *out) {
+    struct sb sb;
+    sb_init(&sb);
+    uint16_t reads[24];
+    uint32_t vals[24];
+    size_t nreads = 0;
+    emit_a2h_mv_config(&sb, s, clear_fault);
+    sb_w(&sb, REG_A2H_MV_VEC_SEL, vector);
+    sb_delay(&sb, 16u);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_CAP);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_CTL);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_STATUS);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_FAULTS);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_LAST_FAULT);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_FAULT_ADDR_LO);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_FAULT_ADDR_HI);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_FAULT_DATA);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_VEC_ENABLE);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_VEC_MASK);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_VEC_PENDING);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_SRC_ROUTE);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_SRC_MASK);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_DELIVERED_TOTAL);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_VEC_SEL);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_VEC_ADDR_LO);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_VEC_ADDR_HI);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_VEC_DATA);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_VEC_DELIVERED);
+    sb_rg(&sb, reads, &nreads, 24, REG_A2H_MV_VEC_STATE);
+    sb_addf(&sb, "E\n");
+    int rc = sim_exec(s, &sb, reads, nreads, vals, false);
+    sb_free(&sb);
+    if (rc != AURORA_IOCTL_OK) {
+        return rc;
+    }
+    memset(out, 0, sizeof(*out));
+    if (vals[0] != AURORA_A2H_MV_CAP_EXPECTED) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_PROTO,
+            "A2H_MV_CAP mismatch 0x%x (expected 0x%x)", vals[0],
+            AURORA_A2H_MV_CAP_EXPECTED);
+    }
+    out->address = vals[15];
+    out->data = vals[17];
+    out->vec_enable_mask = vals[8] & 0xffu;
+    out->vec_mask = vals[9] & 0xffu;
+    out->src_route = vals[11] & 0x3fffffffu;
+    out->src_mask = vals[12] & 0x3ffu;
+    out->delivered_vec = vals[18];
+    if (vals[3] != 0u) {
+        out->faults_delta = vals[3];
+        out->last_fault = vals[4];
+        out->fault_addr_lo = vals[5];
+        out->fault_addr_hi = vals[6];
+        out->fault_data = vals[7];
+        return AURORA_IOCTL_OK;
+    }
+    if (vals[1] != (s->msix.engine_enable ? 1u : 0u) ||
+        vals[8] != (s->msix.vec_enable_mask & 0xffu) ||
+        vals[9] != (s->msix.vec_mask & 0xffu) ||
+        vals[11] != (s->msix.src_route & 0x3fffffffu) ||
+        vals[12] != (s->msix.src_mask & 0x3ffu)) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_PROTO,
+            "A2H_MV readback mismatch (ctl=0x%x en=0x%x mask=0x%x route=0x%x "
+            "srcmask=0x%x)",
+            vals[1], vals[8], vals[9], vals[11], vals[12]);
+    }
+    if (vals[15] != (s->msix.address[vector] & 0xffffffffu) ||
+        vals[16] != 0u || vals[17] != s->msix.data[vector]) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_PROTO,
+            "A2H_MV vector %u readback mismatch addr=0x%x/0x%x data=0x%x",
+            vector, vals[15], vals[16], vals[17]);
+    }
+    if (((s->msix.vec_enable_mask >> vector) & 1u) != 0u &&
+        (vals[19] & 1u) == 0u) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_PROTO,
+            "A2H_MV enabled vector %u state=0x%x", vector, vals[19]);
+    }
+    out->status = vals[2];
+    out->pending = vals[10] & 0xffu;
+    out->delivered_total = vals[13];
+    return AURORA_IOCTL_OK;
+}
+
+static int sim_msix_ack(aurora_shim *s, uint32_t vector, uint32_t ack_mask,
+                        struct shim_msix_result *out) {
+    struct sb sb;
+    sb_init(&sb);
+    uint16_t reads[16];
+    uint32_t vals[16];
+    size_t nreads = 0;
+    emit_a2h_mv_config(&sb, s, false);
+    sb_w(&sb, REG_A2H_MV_VEC_SEL, vector);
+    sb_w(&sb, REG_A2H_MV_VEC_ACK, ack_mask & 0xffu);
+    sb_delay(&sb, 16u);
+    sb_rg(&sb, reads, &nreads, 16, REG_A2H_MV_STATUS);
+    sb_rg(&sb, reads, &nreads, 16, REG_A2H_MV_FAULTS);
+    sb_rg(&sb, reads, &nreads, 16, REG_A2H_MV_LAST_FAULT);
+    sb_rg(&sb, reads, &nreads, 16, REG_A2H_MV_FAULT_ADDR_LO);
+    sb_rg(&sb, reads, &nreads, 16, REG_A2H_MV_FAULT_ADDR_HI);
+    sb_rg(&sb, reads, &nreads, 16, REG_A2H_MV_FAULT_DATA);
+    sb_rg(&sb, reads, &nreads, 16, REG_A2H_MV_VEC_PENDING);
+    sb_rg(&sb, reads, &nreads, 16, REG_A2H_MV_DELIVERED_TOTAL);
+    sb_rg(&sb, reads, &nreads, 16, REG_A2H_MV_VEC_DELIVERED);
+    sb_addf(&sb, "E\n");
+    int rc = sim_exec(s, &sb, reads, nreads, vals, false);
+    sb_free(&sb);
+    if (rc != AURORA_IOCTL_OK) {
+        return rc;
+    }
+    memset(out, 0, sizeof(*out));
+    if (vals[1] != 0u) {
+        out->faults_delta = vals[1];
+        out->last_fault = vals[2];
+        out->fault_addr_lo = vals[3];
+        out->fault_addr_hi = vals[4];
+        out->fault_data = vals[5];
+        return AURORA_IOCTL_OK;
+    }
+    out->status = vals[0];
+    out->pending = vals[6] & 0xffu;
+    out->delivered_total = vals[7];
+    out->delivered_vec = vals[8];
+    return AURORA_IOCTL_OK;
+}
+
+static int sim_msix_query(aurora_shim *s, uint32_t vector,
+                          struct shim_msix_result *out) {
+    return sim_msix_config(s, vector, false, out);
+}
+
 static const struct shim_backend_ops sim_ops = {
     .name = "verilator-sim",
     .query_version = sim_query_version,
@@ -1300,6 +1510,9 @@ static const struct shim_backend_ops sim_ops = {
     .msi_config = sim_msi_config,
     .msi_ack = sim_msi_ack,
     .vm_program = sim_vm_program,
+    .msix_config = sim_msix_config,
+    .msix_ack = sim_msix_ack,
+    .msix_query = sim_msix_query,
 };
 
 const struct shim_backend_ops *aurora_shim_backend_sim(void) {
