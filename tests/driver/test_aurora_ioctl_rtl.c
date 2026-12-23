@@ -573,6 +573,211 @@ int main(void) {
     CHECK(aurora_shim_bo_free(s, vbo_ring.handle) == AURORA_IOCTL_OK);
     CHECK(aurora_shim_bo_free(s, vbo_ts.handle) == AURORA_IOCTL_OK);
 
+    /* ---- Batch-15 residual S1: real-RTL dual-process/context same-VA
+     * CP-VM isolation.  Two process domains own private contexts/BOs that
+     * map the *same* Sv39 VA range to distinct physical BO pages.  The CP
+     * ring, DISPATCH descriptor and TIMESTAMP target all traverse the real
+     * CP-VM walker; distinct timestamp target pages and exact vecadd output
+     * prove the per-context page tables/walker isolate the processes. ---- */
+    {
+        const uint64_t ISO_VA = 0x60000000ull;
+        struct aurora_ioctl_ctx_create ca, cb;
+        CHECK(aurora_shim_ctx_create(s, 0u, &ca) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_ctx_create(s, 0u, &cb) == AURORA_IOCTL_OK);
+        CHECK(ca.hw_context != cb.hw_context);
+
+        struct aurora_ioctl_proc_create pa, pb;
+        memset(&pa, 0, sizeof(pa));
+        pa.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        pa.hdr.size = (uint32_t)sizeof(pa);
+        pa.context_id = ca.context_id;
+        pa.owner_key = 0x21u;
+        pa.queue_mask = 0x03u;
+        CHECK_MSG(aurora_shim_ioctl(s, AURORA_IOCTL_PROC_CREATE, &pa) ==
+                      AURORA_IOCTL_OK,
+                  "proc A create failed: %s",
+                  aurora_shim_last_error_string(s));
+        memset(&pb, 0, sizeof(pb));
+        pb.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        pb.hdr.size = (uint32_t)sizeof(pb);
+        pb.context_id = cb.context_id;
+        pb.owner_key = 0x42u;
+        pb.queue_mask = 0x03u;
+        CHECK_MSG(aurora_shim_ioctl(s, AURORA_IOCTL_PROC_CREATE, &pb) ==
+                      AURORA_IOCTL_OK,
+                  "proc B create failed: %s",
+                  aurora_shim_last_error_string(s));
+        CHECK(pa.domain == ca.hw_context && pb.domain == cb.hw_context);
+
+        struct aurora_ioctl_bo_alloc boa, bob;
+        CHECK_MSG(aurora_shim_bo_alloc(s, ca.context_id, 0x3000u,
+                                       AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                                       AURORA_IOCTL_CACHE_DEFAULT, &boa) ==
+                      AURORA_IOCTL_OK,
+                  "private BO A failed: %s",
+                  aurora_shim_last_error_string(s));
+        CHECK_MSG(aurora_shim_bo_alloc(s, cb.context_id, 0x3000u,
+                                       AURORA_IOCTL_BO_F_HOST_VISIBLE,
+                                       AURORA_IOCTL_CACHE_DEFAULT, &bob) ==
+                      AURORA_IOCTL_OK,
+                  "private BO B failed: %s",
+                  aurora_shim_last_error_string(s));
+        CHECK(boa.gpu_addr != bob.gpu_addr);
+
+        /* Re-stage the shared physical vecadd image; CU fetch/data stay
+         * physical pass-through in the default profile. */
+        CHECK(aurora_shim_mem_write(s, 0u, vecadd, vecadd_len) ==
+              AURORA_IOCTL_OK);
+        uint8_t iso_desc[64];
+        build_dispatch_desc(iso_desc, 0u, 1u, 32u);
+        CHECK(aurora_shim_mem_write(s, boa.gpu_addr + 0x1000u, iso_desc,
+                                    sizeof(iso_desc)) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_mem_write(s, bob.gpu_addr + 0x1000u, iso_desc,
+                                    sizeof(iso_desc)) == AURORA_IOCTL_OK);
+
+        struct aurora_ioctl_vm_bind vba, vbb;
+        struct aurora_ioctl_vm_bind badvb;
+        CHECK_MSG(aurora_shim_vm_bind(
+                      s, cb.context_id, boa.handle, ISO_VA, 0u, 0x3000u,
+                      AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE,
+                      AURORA_IOCTL_CACHE_DEFAULT, 0u, 0u, 0u, &badvb) ==
+                      AURORA_IOCTL_ERR_PERM,
+                  "foreign private BO bind did not reject: %s",
+                  aurora_shim_last_error_string(s));
+        CHECK_MSG(aurora_shim_vm_bind(
+                      s, ca.context_id, boa.handle, ISO_VA, 0u, 0x3000u,
+                      AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE,
+                      AURORA_IOCTL_CACHE_DEFAULT, 0u, 0u, 0u, &vba) ==
+                      AURORA_IOCTL_OK,
+                  "VM bind A failed: %s", aurora_shim_last_error_string(s));
+        CHECK_MSG(aurora_shim_vm_bind(
+                      s, cb.context_id, bob.handle, ISO_VA, 0u, 0x3000u,
+                      AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE,
+                      AURORA_IOCTL_CACHE_DEFAULT, 0u, 0u, 0u, &vbb) ==
+                      AURORA_IOCTL_OK,
+                  "VM bind B failed: %s", aurora_shim_last_error_string(s));
+        CHECK(vba.pt_root != 0u && vbb.pt_root != 0u &&
+              vba.pt_root != vbb.pt_root);
+
+        struct aurora_ioctl_queue_create badq;
+        CHECK_MSG(aurora_shim_queue_create(
+                      s, cb.context_id, 0x100u, ISO_VA, 1u, 2u,
+                      AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL, 0x21u, &badq) ==
+                      AURORA_IOCTL_ERR_PERM,
+                  "foreign queue owner did not reject: %s",
+                  aurora_shim_last_error_string(s));
+        struct aurora_ioctl_queue_create qa, qb;
+        CHECK_MSG(aurora_shim_queue_create(
+                      s, ca.context_id, 0x100u, ISO_VA, 1u, 2u,
+                      AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL, 0u, &qa) ==
+                      AURORA_IOCTL_OK,
+                  "iso queue A failed: %s", aurora_shim_last_error_string(s));
+        CHECK_MSG(aurora_shim_queue_create(
+                      s, cb.context_id, 0x100u, ISO_VA, 2u, 2u,
+                      AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL, 0u, &qb) ==
+                      AURORA_IOCTL_OK,
+                  "iso queue B failed: %s", aurora_shim_last_error_string(s));
+        CHECK(qa.owner == 0x21u && qb.owner == 0x42u);
+        CHECK(qa.doorbell_slot != qb.doorbell_slot);
+
+        const uint64_t ISO_TS_VA = ISO_VA + 0x2000u;
+        const uint64_t ISO_DESC_VA = ISO_VA + 0x1000u;
+        CHECK_MSG(aurora_shim_queue_submit(
+                      s, ca.context_id, qa.queue_id,
+                      AURORA_IOCTL_WORK_TIMESTAMP,
+                      AURORA_IOCTL_WORK_F_FENCE_AFTER, ISO_TS_VA, &sub) ==
+                      AURORA_IOCTL_OK,
+                  "iso timestamp A failed: %s (%d)",
+                  aurora_shim_last_error_string(s), aurora_shim_last_error(s));
+        uint64_t ts_a = 0u, ts_b = 0u;
+        CHECK(aurora_shim_mem_read(s, boa.gpu_addr + 0x2000u, &ts_a, 8u) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_mem_read(s, bob.gpu_addr + 0x2000u, &ts_b, 8u) ==
+              AURORA_IOCTL_OK);
+        CHECK_MSG(ts_a != 0u, "iso A timestamp did not write BO A");
+        CHECK_MSG(ts_b == 0u, "iso A timestamp leaked into BO B: 0x%llx",
+                  (unsigned long long)ts_b);
+        const uint64_t ts_a_first = ts_a;
+        CHECK_MSG(aurora_shim_queue_submit(
+                      s, cb.context_id, qb.queue_id,
+                      AURORA_IOCTL_WORK_TIMESTAMP,
+                      AURORA_IOCTL_WORK_F_FENCE_AFTER, ISO_TS_VA, &sub) ==
+                      AURORA_IOCTL_OK,
+                  "iso timestamp B failed: %s (%d)",
+                  aurora_shim_last_error_string(s), aurora_shim_last_error(s));
+        CHECK(aurora_shim_mem_read(s, boa.gpu_addr + 0x2000u, &ts_a, 8u) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_mem_read(s, bob.gpu_addr + 0x2000u, &ts_b, 8u) ==
+              AURORA_IOCTL_OK);
+        CHECK_MSG(ts_a == ts_a_first, "iso B timestamp modified BO A");
+        CHECK_MSG(ts_b != 0u, "iso B timestamp did not write BO B");
+
+        uint32_t sentinel32[32];
+        for (unsigned i = 0; i < 32u; i++) sentinel32[i] = 0xDEADBEEFu;
+        CHECK(aurora_shim_mem_write(s, 0x2000u, sentinel32,
+                                    sizeof(sentinel32)) == AURORA_IOCTL_OK);
+        CHECK_MSG(aurora_shim_queue_submit(
+                      s, ca.context_id, qa.queue_id,
+                      AURORA_IOCTL_WORK_DISPATCH,
+                      AURORA_IOCTL_WORK_F_FENCE_AFTER, ISO_DESC_VA, &sub) ==
+                      AURORA_IOCTL_OK,
+                  "iso vecadd A failed: %s (%d)",
+                  aurora_shim_last_error_string(s), aurora_shim_last_error(s));
+        CHECK(aurora_shim_mem_read(s, 0x2000u, cwords, sizeof(cwords)) ==
+              AURORA_IOCTL_OK);
+        for (unsigned i = 0; i < 32u; i++)
+            CHECK_MSG(cwords[i] == i, "iso A C[%u]=%u expected %u", i,
+                      cwords[i], i);
+        CHECK(aurora_shim_mem_write(s, 0x2000u, sentinel32,
+                                    sizeof(sentinel32)) == AURORA_IOCTL_OK);
+        CHECK_MSG(aurora_shim_queue_submit(
+                      s, cb.context_id, qb.queue_id,
+                      AURORA_IOCTL_WORK_DISPATCH,
+                      AURORA_IOCTL_WORK_F_FENCE_AFTER, ISO_DESC_VA, &sub) ==
+                      AURORA_IOCTL_OK,
+                  "iso vecadd B failed: %s (%d)",
+                  aurora_shim_last_error_string(s), aurora_shim_last_error(s));
+        CHECK(aurora_shim_mem_read(s, 0x2000u, cwords, sizeof(cwords)) ==
+              AURORA_IOCTL_OK);
+        for (unsigned i = 0; i < 32u; i++)
+            CHECK_MSG(cwords[i] == i, "iso B C[%u]=%u expected %u", i,
+                      cwords[i], i);
+        CHECK(aurora_shim_fence_wait(s, ca.context_id, 2u, 1000000u, &fw) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_fence_wait(s, cb.context_id, 2u, 1000000u, &fw) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_queue_query(s, ca.context_id, qa.queue_id, &qq) ==
+              AURORA_IOCTL_OK);
+        CHECK(qq.ring_head == 32u && qq.ring_tail == 32u && qq.completed == 2u);
+        CHECK(aurora_shim_queue_query(s, cb.context_id, qb.queue_id, &qq) ==
+              AURORA_IOCTL_OK);
+        CHECK(qq.ring_head == 32u && qq.ring_tail == 32u && qq.completed == 2u);
+
+        CHECK(aurora_shim_queue_destroy(s, ca.context_id, qa.queue_id) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_queue_destroy(s, cb.context_id, qb.queue_id) ==
+              AURORA_IOCTL_OK);
+        struct aurora_ioctl_vm_unbind vu;
+        CHECK(aurora_shim_vm_unbind(s, ca.context_id, ISO_VA, 0x3000u,
+                                    &vu) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_vm_unbind(s, cb.context_id, ISO_VA, 0x3000u,
+                                    &vu) == AURORA_IOCTL_OK);
+        struct aurora_ioctl_proc_destroy pd;
+        memset(&pd, 0, sizeof(pd));
+        pd.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        pd.hdr.size = (uint32_t)sizeof(pd);
+        pd.process_id = pa.process_id;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_PROC_DESTROY, &pd) ==
+              AURORA_IOCTL_OK);
+        pd.process_id = pb.process_id;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_PROC_DESTROY, &pd) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_bo_free(s, boa.handle) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_bo_free(s, bob.handle) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_ctx_destroy(s, ca.context_id) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_ctx_destroy(s, cb.context_id) == AURORA_IOCTL_OK);
+    }
+
     CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);
 
     free(vecadd);
