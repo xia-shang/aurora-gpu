@@ -1,6 +1,6 @@
 # Aurora GPU — Building and Running
 Status: the toolchain, Chisel elaboration, Verilator build, assembler, emulator
-and all 227 Python tests work in this checkout; the RTL system tests (vecadd,
+and all 1,134 Python tests work in this checkout; the RTL system tests (vecadd,
 atomics, coalescer, triangle/cube, CP ring, SoC/MMU) pass in Verilator. See
 [`docs/06-verification.md`](06-verification.md) for the bring-up commands and
 [`docs/14-verification-plan.md`](14-verification-plan.md) for what the tests do
@@ -11,7 +11,7 @@ and do not verify.
 | Toolchain under `.tools/` | Implemented |
 | Chisel compile / RTL emission | Implemented |
 | Verilator simulator build | Implemented |
-| Assembler / emulator / 227 tests | Implemented |
+| Assembler / emulator / 1,134 tests (1,105 non-legacy release-gate denominator) | Implemented |
 | RTL system tests | Implemented (vecadd, atomics, coalescer, triangle/cube, CP, SoC/MMU) |
 | Re-bootstrap script | `scripts/bootstrap-toolchain.sh` (rootless, network required) |
 | Optional Bazel host build | Implemented (Bazel 7.4.1): `libaurora`, `aurora-prof`, Vulkan core; see [`bazel.md`](bazel.md) |
@@ -118,7 +118,7 @@ MCU SRAM. The host downloads it through `MCU_RAM_ADDR`/`MCU_RAM_DATA`/
 
 ## 3. Assemble, emulate, simulate
 ```sh
-# Python unit tests (227 tests)
+# Python unit tests (1,134 tests; legacy accelerator test module excluded)
 mkdir -p build
 PYTHONPATH=sw python3 -m unittest discover -s tests
 
@@ -154,8 +154,8 @@ The ICD can run its compute dispatches on the simulator built above:
 sw/vulkan/scripts/fetch-vulkan.sh                  # Vulkan headers + glslang
 cmake -S sw/vulkan -B build/vulkan -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim
 cmake --build build/vulkan -j"$(nproc)"
-ctest --test-dir build/vulkan --output-on-failure  # 22 tests; the 5 *_sim
-                                                   # tests skip without aurora_sim
+ctest --test-dir build/vulkan --output-on-failure  # 249 configured entries;
+                                                   # 151 SKIP_RETURN_CODE rows
 
 AURORA_VK_BACKEND=sim AURORA_SIM=$PWD/build/obj_dir/aurora_sim \
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \

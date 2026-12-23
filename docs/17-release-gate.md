@@ -8,7 +8,7 @@ but are labelled `legacy`, excluded from the required denominator and not
 failed by `--strict`. The gate executes the available evidence, records what is
 stale or missing as `SKIP`, and maps each row to V0–V5. It is **not** a release:
 V1–V5 are open, the reused build artifacts are older than the checked-out
-revision, and there is no CTS, full gem5 calibrated timing-model integration or FPGA evidence (offline recorded-table v1–v5 timing evidence exists).
+revision, and there is no CTS, full gem5 calibrated timing-model integration or FPGA evidence (offline recorded-table/event-queue v1–v6 timing evidence exists).
 Nothing in this document turns a skip into a pass.
 
 The companion Vulkan subset plan is
@@ -43,7 +43,7 @@ command-level form of the G8.1 row. On every run it:
    level meta rows;
 5. checks a fixed **count contract** per row (for example Python `1105` tests
    with no skip allowance for the legacy MMA suite, CTest `12` host
-   API/compute + `7` host graphics + `8` RTL, `4` compiler tests, gem5 `32`
+   API/compute + `7` host graphics + `9` RTL, `4` compiler tests, gem5 `32`
    vectors, `48` MCU stages), so a silently shrunken suite is a failure, not a
    smaller pass;
 6. writes `build/release/<UTC timestamp>/manifest.json` with per-row
@@ -333,11 +333,13 @@ changes, and the normalized archive digest verified twice.
 
 ## 5. Current matrix
 
-This P0 revision changes the matrix and the count contract; **no fresh
-end-to-end run is claimed here**. The table records the required row inventory
-and the last known status for each row family. Re-run the gate before quoting
-any status as evidence. A previous no-build run on in-tree artifacts had no
-`aurora_sim`, SoC simulator or gem5 submodule, so every RTL row was a `SKIP`.
+This table records the required row inventory and the last known status for
+each row family. Re-run the gate before quoting any status as evidence; the
+fresh Batch-15 release-candidate build/host/RTL/Python regressions are recorded
+separately in [`06-verification.md`](06-verification.md) §12, and a full strict
+release-gate run is still not claimed. A previous no-build run on stale
+in-tree artifacts had no fresh artifact provenance for every row, so the
+corresponding RTL rows were `SKIP`s.
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
@@ -367,8 +369,8 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | `python-suite-legacy-mma` | V0 | legacy | excluded MMA model/coopmat suite; not scored |
 | `vulkan-ctest-legacy` | V5 | legacy | `llm_extensions`, `coopmat_lowering`, `demo_llm`, `demo_coopmat`; not scored |
 | `g5-mma-system` | V2/V5 | legacy | MMA system differential; no MMA build is required |
-| `v3-calibrated-timing` | V3 | meta | v1/v2/v3/v4/v5 recorded-table timing evidence exists; offline v5 adds event-queue structural traces, but full gem5 cache-event integration, coherence/DRAM protocol and generalization remain open |
-| `fpga-emulation` | V4 | meta | explicit external-blocked record: no synthesis toolchain/board supplied; `tests/fpga/run_fpga_trial.py` records portable constraints audit (74 product files, legacy excluded) and 6-item gap list; no synthesis/bitstream/timing/board-soak evidence |
+| `v3-calibrated-timing` | V3 | meta | v1/v2/v3/v4/v5/v6 recorded-table and offline event-queue/coherence timing evidence exists (v5 structural traces, v6 engine/CQ event ordering and recorded-trace replay); full gem5 cache-event integration, DRAM protocol and generalization remain open |
+| `fpga-emulation` | V4 | meta | explicit external-blocked record: no synthesis toolchain/board supplied; `tests/fpga/run_fpga_trial.py` records portable constraints audit (82 product files, legacy excluded; `source_tree_sha256=d22853dd5f70def522501e3fe9b9f9d600c2281e4714b0a420bb691109d4bbc3`) and 6-item gap list; no synthesis/bitstream/timing/board-soak evidence |
 | `release-bundle` | V5 | core | deterministic manifest + archive digests verified twice; SKIP (77) on dirty tree; `--verify-twice --skip-if-dirty` |
 | `deqp-vk-api` | V5 | core | tracked dEQP-VK host subset (22 cases); explicit external-blocked SKIP without a user-supplied `DEQP_VK_BIN` (`conformance_claim=false`) |
 | `deqp-vk-sim` | V5 | core | tracked dEQP-VK RTL graphics/compute subset (21 cases); explicit external-blocked SKIP without `DEQP_VK_BIN` or `aurora_sim`; no conformance claim |
@@ -378,11 +380,11 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | Level | Gate status | What is actually established |
 |---|---|---|
 | V0 | **PASS** (partial, closure open) | Python ISA suite and libaurora pass; module TBs/formal/coverage are not in the default run |
-| V1 | SKIP | litmus passes on the emulator; RTL atomics/coalescer/CP/TMU rows are SKIPs without an in-tree simulator; no RTL memory-model claim |
-| V2 | SKIP | no in-tree RTL/SoC artifacts; the SoC/RTL/graphics rows need a rebuild at this revision |
-| V3 | SKIP | gem5 **L0** passes 32 vectors; offline recorded-table v1–v5 timing evidence exists, but full gem5 event-queue/cache-hierarchy integration remains open |
+| V1 | SKIP (release gate) | litmus passes 54 permitted variants on the emulator (not RTL memory-model evidence); the RC run re-ran default-profile RTL/standalone contracts recorded in `docs/06` §12; full release-gate RTL subsystem rows and RTL memory-model litmus remain open |
+| V2 | SKIP (release gate) | fresh default build and selected SoC/RC rows pass in `docs/06` §12; full 249-row CTest, full 14-row SoC rerun, arbitrary fault injection and 24 h soak remain open |
+| V3 | SKIP | gem5 **L0** passes 32 vectors; offline recorded-table/event-queue v1–v6 timing evidence exists, but full gem5 event-queue/cache-hierarchy integration remains open |
 | V4 | SKIP | external-blocked: no synthesis/FPGA toolchain or board supplied; static portable-constraints audit and explicit gap list only |
-| V5 | SKIP | host API/graphics CTest and LLVM compiler rows are available; the dEQP-VK harness exists and SKIPs without `DEQP_VK_BIN`; RTL CTest, texture/MSAA coverage and a real Vulkan 1.3 graphics + general-compute CTS result are SKIPs |
+| V5 | SKIP (release gate) | configured CTest **249 rows / 151 `SKIP_RETURN_CODE` properties**; host API/graphics CTest and LLVM compiler rows pass; the dEQP-VK harness exists and SKIPs (exit 77) without `DEQP_VK_BIN`; long full-RTL CTest rows and a real Vulkan 1.3 graphics + general-compute CTS result remain open |
 
 `V0 = PASS` here means the V0 rows that ran passed. It does **not** mean V0
 closure: the missing list in the manifest (`levels.V0.missing`) is the
@@ -390,12 +392,16 @@ authority.
 
 ### 5.2 Gaps recorded by this run
 
-- The worktree has no in-tree RTL/SoC simulator, SoC firmware or
-  `thirdparty/gem5`; the corresponding rows are SKIPs. Project artifacts
-  from another checkout are rejected by default, so the main checkout's
-  stale `build/` tree cannot make them evidence.
-- `thirdparty/gem5` is not checked out in this worktree; `gem5.opt` is an
-  external binary, recorded by SHA-256 but not built here.
+- A previous no-build run had no in-tree RTL/SoC simulator, SoC firmware or
+  `thirdparty/gem5`, so the corresponding rows were SKIPs. The Batch-15 RC
+  worktree now has a fresh default build, fresh Vulkan build/CTest config and
+  selected SoC rows recorded in `docs/06` §12, but no complete strict release
+  gate run has been claimed; project artifacts from another checkout remain
+  rejected by default.
+- `thirdparty/gem5` source is present in the RC worktree, but no fresh
+  `gem5.opt` binary was rebuilt in the RC run; the V3 L0 architecture gate is
+  not claimed as re-run here, and full gem5-integrated calibrated timing
+  remains open.
 - The legacy MMA model suite is excluded from the Python denominator; no MMA
   skip is counted as evidence.
 - Full gem5-integrated calibrated timing (offline v1–v6 recorded-table/event-queue evidence exists), V4 FPGA (external-blocked static feasibility audit only) and a real V5 CTS result (explicit external-blocked SKIP) are absent; the CTS

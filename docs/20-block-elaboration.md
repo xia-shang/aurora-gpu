@@ -817,15 +817,15 @@ bench below. Evidence on the block-flow build:
 | Check | Command | Result |
 |---|---|---|
 | Chisel compile | `scripts/sbt.sh hw compile` | pass |
-| Module partition / port ABI | `python3 scripts/check_block_abi.py --top hw/build/rtl/AuroraTop.sv --block …/L2.sv --block …/GpuMcu.sv --block …/CP.sv --block …/ROP.sv --block …/CU.sv --monolithic hw/build/rtl-monolithic/AuroraTop.sv` | pass: 76/147/179/35/121 ports, every instance fully name-connected, no duplicate modules, all five monolithic tables match |
-| Verilator build | `JOBS=2 scripts/build_sim.sh` (clean) | pass, `build/obj_dir/aurora_sim` (186.8 s, 44 modules) |
+| Module partition / port ABI | `python3 scripts/check_block_abi.py --top hw/build/rtl/AuroraTop.sv --block …/L2.sv --block …/GpuMcu.sv --block …/CP.sv --block …/ROP.sv --block …/CU.sv --monolithic hw/build/rtl-monolithic/AuroraTop.sv` | pass: current default ABI `L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`, every instance fully name-connected, no duplicate modules, all five monolithic tables match (historical pilot port counts 76/147/179/35/121 retained in history) |
+| Verilator build | `JOBS=2 scripts/build_sim.sh` (clean) | pass, `build/obj_dir/aurora_sim` (Verilator wall 519.755 s; 75 modules; 339 C++ files; full RC1 metrics in `docs/06` §12) |
 | L2 integration differential | `python3 tests/run_l2_sim.py` | **PASS**: 9 kernels (vecadd, saxpy_f32, shared_reduce, atomic_sum, l2_wbstore, coalesce_contig, l2_bench, l2_assoc, l2_zero), L2 on/off data byte-identical, counters/geometry/hit-miss benchmark/compression as expected |
 | L2 unit bench (MSHRs, hit-under-miss, flush/invalidate, coherence, atomics) | `tests/l2/run.sh` | **PASS**: 44 checks, cycle-identical 349 cycles |
 | Atomics | `python3 tests/run_atomics_sim.py` | **PASS**: 1 344 words match the emulator (RTL 3 066 cycles) |
 | Coalescer | `python3 tests/run_coalesce_sim.py` | **PASS**: 9 kernels (7 existing + 2 64-bit), coalesced vs serialised byte-identical |
-| Smoke (vecadd/saxpy/shared reduce) | `python3 tests/run_smoke_sim.py` | **PASS**: 1 536 words each, 1 018/7 162/3 066 cycles |
+| Smoke (vecadd/saxpy/shared reduce) | `python3 tests/run_smoke_sim.py` | **PASS**: 1 536 words each, 1 018/6 138/3 066 cycles |
 | G3 slice | `python3 tests/run_g3_sim.py` | **PASS**: two-warp scheduler and shared-bank probe counters |
-| MCU firmware (CP ring via MCU, IOMMU, preemption, A2 queue scheduler) | `python3 tests/run_gpu_mcu_sim.py` | **PASS**: 120 stages, 165 556 cycles |
+| MCU firmware (CP ring via MCU, IOMMU, preemption, A2 queue scheduler) | `python3 tests/run_gpu_mcu_sim.py` | **PASS**: current 202-stage firmware evidence in `docs/06` §9 (14,788-byte firmware; historical A2d 1,337,984-cycle run); block-flow pilot row retained as history |
 | A2f mid-WG checkpoint/restore + spill master plumbing | `python3 tests/run_preempt_ckpt_sim.py` | **PASS**: repeated multi-context mid-WG resume, spill dump/evidence and rejection matrix (see docs/06 §9) |
 | CP unit bench (`CP.sv`'s module class) | `tests/cp/run.sh` | **PASS**: 0 failures, 131 cycles, 8 launches, 1 raster start, 1 ROP start |
 | A3 wide shader-cluster model (`AURORA_WIDE_SIM=1`) | `AURORA_WIDE_SIM=1 scripts/build_sim.sh`; `python3 tests/run_cluster_sim.py` | **PASS**: wide `CU.sv` 544.4 s / 222 MB; ABI check `CU: 169 ports, 2 top instance(s)`, `[abi] OK`; fast ABI `CU: 167 ports, 1 top instance(s)`; corpus 1,536 words per smoke/G3 kernel + 256 `cluster_grid` + 256 `cluster_warps` (wide-only block 128) + 384 mixed match the emulator on both models; `cluster_grid` grid 8 x block 32 fast 10,055 / wide 5,052 grid cycles (1.99x); `cluster_warps` grid 2 x block 128 wide 440 grid cycles, both CUs `warp_issued=[16,16,16,16]` and `max_pending=4`; 27 aggregate counters equal the sum of both CU windows |
@@ -848,9 +848,11 @@ the regenerated CU block and fresh-build evidence are recorded in
 `docs/06-verification.md` §9.
 
 Not re-run in this batch, and why: the Vulkan CTest matrix
-(`ctest --test-dir build/vulkan`, 22 tests, ~21 min in the pilot) and the
-`tests/graphics/run_triangle.py` render (a 128x128 triangle needs over a
-million modelled cycles in this model, tens of minutes). Both exercise the
+(currently 249 configured entries / 151 `SKIP_RETURN_CODE` rows with
+`AURORA_SIM` configured; see `docs/06-verification.md` §12 for the RC
+regression evidence) and the `tests/graphics/run_triangle.py` render (a
+128x128 triangle needs over a million modelled cycles in this model, tens of
+minutes). Both exercise the
 graphics path end to end, i.e. the rasterizer -> shaded fragment -> `ROP`
 route through the block-flow top. The ROP's function is covered by its unit
 bench above, the CP ring path by the MCU firmware test, and the
