@@ -29,6 +29,11 @@ struct BindingSlot {
         // fragment's pixel coordinate through the same 48-byte texture
         // descriptor; bounded to 1x RGBA8_UNORM colour attachments.
         InputAttachment = 3,
+        // Batch-15 residual: compute uniform block (StorageClass Uniform, Block
+        // struct) bound to UNIFORM_BUFFER/UNIFORM_BUFFER_DYNAMIC.  The shader
+        // path is read-only and uses the same constant-bank {base,size} slot
+        // and robust range guard as storage buffers.
+        UniformBuffer = 4,
     };
     // SPIR-V sampled-image component type for a SampledImage binding.  The
     // ICD checks it against the bound VkImageView format so a usampler2D
@@ -60,6 +65,15 @@ struct BindingSlot {
         R32Sfloat = 6,
         Rgba16Uint = 7,
         Rgba16Sint = 8,
+        // Batch-15 residual R2: scalar/2-component 8/16-bit storage formats.
+        R8Uint = 9,
+        R8Sint = 10,
+        R16Uint = 11,
+        R16Sint = 12,
+        R16Sfloat = 13,
+        Rg16Uint = 14,
+        Rg16Sint = 15,
+        Rg16Sfloat = 16,
     };
     uint32_t set = 0;
     uint32_t binding = 0;

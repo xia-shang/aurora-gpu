@@ -1426,10 +1426,19 @@ bool is_storage_rgba8_integer_format(VkFormat format) {
     return format == VK_FORMAT_R8G8B8A8_UINT ||
            format == VK_FORMAT_R8G8B8A8_SINT;
 }
+bool is_storage_r8r16_format(VkFormat format) {
+    return format == VK_FORMAT_R8_UINT || format == VK_FORMAT_R8_SINT ||
+           format == VK_FORMAT_R16_UINT || format == VK_FORMAT_R16_SINT ||
+           format == VK_FORMAT_R16_SFLOAT ||
+           format == VK_FORMAT_R16G16_UINT ||
+           format == VK_FORMAT_R16G16_SINT ||
+           format == VK_FORMAT_R16G16_SFLOAT;
+}
 bool is_storage_only_format(VkFormat format) {
     return is_storage_r32_integer_format(format) ||
            is_storage_rgba16f_format(format) ||
            is_storage_rgba8_integer_format(format) ||
+           is_storage_r8r16_format(format) ||
            format == VK_FORMAT_R32_SFLOAT ||
            format == VK_FORMAT_R16G16B16A16_UINT ||
            format == VK_FORMAT_R16G16B16A16_SINT;
@@ -1505,10 +1514,18 @@ uint32_t format_bytes_per_pixel(VkFormat format) {
         case VK_FORMAT_D32_SFLOAT_S8_UINT:
             return 8;
         case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8_UINT:
+        case VK_FORMAT_R8_SINT:
             return 1;
         case VK_FORMAT_R16_UNORM:
         case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16_SFLOAT:
             return 2;
+        case VK_FORMAT_R16G16_UINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16_SFLOAT:
         case VK_FORMAT_R32_UINT:
         case VK_FORMAT_R32_SINT:
             return 4;
@@ -2096,6 +2113,9 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_timeline_semaphore", 1},
     {"VK_KHR_synchronization2", 1},
     {"VK_KHR_copy_commands2", 1},
+    // Batch-15 residual R4: bounded 8/16-bit subgroup extended result types
+    // (wave32 compute only; 64-bit/clustered forms remain loud rejections).
+    {"VK_KHR_shader_subgroup_extended_types", 1},
     // Bounded: the count is read from a device buffer at submit time and is
     // clamped against maxDrawIndirectCount (reported as 64).
     {"VK_KHR_draw_indirect_count", 1},
@@ -2111,9 +2131,10 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_EXT_texture_compression_astc_hdr", 1},
 };
 // Subgroup operations executed by the bounded wave32 compiler/backends:
-// one 32-lane wave is one subgroup (compute stage only).  Clustered/partitioned
-// forms and 64-bit extended types are rejected by the compiler and are not
-// advertised.
+// one 32-lane wave is one subgroup (compute stage only).  Batch-15 R4
+// advertises VK_KHR_shader_subgroup_extended_types for bounded 8/16-bit
+// result types; clustered/partitioned forms and 64-bit extended types remain
+// compiler rejections.
 constexpr VkSubgroupFeatureFlags kSubgroupOperations =
     VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
     VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
@@ -2959,10 +2980,13 @@ bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
         switch (b.kind) {
             case aurora::BindingSlot::Kind::Buffer:
                 ok = lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-                     lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                     lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+                     lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+                want = "storage buffer";
+                break;
+            case aurora::BindingSlot::Kind::UniformBuffer:
+                ok = lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
                      lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-                want = "storage/uniform buffer";
+                want = "uniform buffer";
                 break;
             case aurora::BindingSlot::Kind::SampledImage:
                 ok = lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
@@ -3796,6 +3820,46 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     expect_format = VK_FORMAT_R16G16B16A16_SINT;
                     fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA16_SINT;
                     expect_name = "RGBA16_SINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::R8Uint:
+                    expect_format = VK_FORMAT_R8_UINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R8_UINT;
+                    expect_name = "R8_UINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::R8Sint:
+                    expect_format = VK_FORMAT_R8_SINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R8_SINT;
+                    expect_name = "R8_SINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::R16Uint:
+                    expect_format = VK_FORMAT_R16_UINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R16_UINT;
+                    expect_name = "R16_UINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::R16Sint:
+                    expect_format = VK_FORMAT_R16_SINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R16_SINT;
+                    expect_name = "R16_SINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::R16Sfloat:
+                    expect_format = VK_FORMAT_R16_SFLOAT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R16_SFLOAT;
+                    expect_name = "R16_SFLOAT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rg16Uint:
+                    expect_format = VK_FORMAT_R16G16_UINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RG16_UINT;
+                    expect_name = "RG16_UINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rg16Sint:
+                    expect_format = VK_FORMAT_R16G16_SINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RG16_SINT;
+                    expect_name = "RG16_SINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rg16Sfloat:
+                    expect_format = VK_FORMAT_R16G16_SFLOAT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RG16_SFLOAT;
+                    expect_name = "RG16_SFLOAT";
                     break;
                 default:
                     *error = "unknown storage-image format metadata " +
@@ -10945,7 +11009,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
                 f->storageBuffer16BitAccess = VK_TRUE;
                 f->uniformAndStorageBuffer16BitAccess = VK_TRUE;
-                f->storagePushConstant16 = VK_FALSE;
+                f->storagePushConstant16 = VK_TRUE;
                 f->storageInputOutput16 = VK_FALSE;
                 break;
             }
@@ -10959,7 +11023,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->shaderInt8 = VK_TRUE;
                 f->storageBuffer8BitAccess = VK_TRUE;
                 f->uniformAndStorageBuffer8BitAccess = VK_TRUE;
-                f->storagePushConstant8 = VK_FALSE;
+                f->storagePushConstant8 = VK_TRUE;
                 // Descriptor arrays are implemented for storage buffers;
                 // sampled/storage image arrays and runtime arrays are not.
                 f->descriptorIndexing = VK_TRUE;
@@ -10978,6 +11042,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // OpGroupNonUniformBroadcast/Shuffle accept a non-constant
                 // per-lane source id through the AISA SHFL register form.
                 f->subgroupBroadcastDynamicId = VK_TRUE;
+                // Batch-15 R4: bounded 8/16-bit subgroup result types are
+                // advertised; 64-bit/clustered subgroup operations stay loud
+                // compile rejections.
+                f->shaderSubgroupExtendedTypes = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
@@ -11002,6 +11070,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->shaderInt8 = VK_TRUE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+                f->shaderSubgroupExtendedTypes = VK_TRUE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDevice16BitStorageFeatures*>(
                     s);
@@ -11010,6 +11086,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
                 f->storageBuffer16BitAccess = VK_TRUE;
                 f->uniformAndStorageBuffer16BitAccess = VK_TRUE;
+                f->storagePushConstant16 = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES: {
@@ -11020,6 +11097,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
                 f->storageBuffer8BitAccess = VK_TRUE;
                 f->uniformAndStorageBuffer8BitAccess = VK_TRUE;
+                f->storagePushConstant8 = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: {
@@ -11729,6 +11807,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 VkPhysicalDeviceVulkan11Features allowed{};
                 allowed.storageBuffer16BitAccess = VK_TRUE;
                 allowed.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+                allowed.storagePushConstant16 = VK_TRUE;
                 const auto* want =
                     reinterpret_cast<const VkBool32*>(&f->storageBuffer16BitAccess);
                 const auto* ok =
@@ -11754,6 +11833,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.shaderInt8 = VK_TRUE;
                 allowed.storageBuffer8BitAccess = VK_TRUE;
                 allowed.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+                allowed.storagePushConstant8 = VK_TRUE;
                 allowed.descriptorIndexing = VK_TRUE;
                 allowed.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
                 allowed.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
@@ -11766,6 +11846,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.bufferDeviceAddress = VK_TRUE;
                 if (f->bufferDeviceAddress) bda_requested = true;
                 allowed.subgroupBroadcastDynamicId = VK_TRUE;
+                allowed.shaderSubgroupExtendedTypes = VK_TRUE;
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->samplerMirrorClampToEdge);  // first feature field
                 const auto* ok = reinterpret_cast<const VkBool32*>(
@@ -11814,26 +11895,26 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES:
+                // shaderSubgroupExtendedTypes (bounded 8/16-bit subgroup
+                // result types) is implemented; 64-bit/clustered ops remain
+                // compile-time rejections.
+                break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDevice16BitStorageFeatures*>(s);
-                if (f->storagePushConstant16 || f->storageInputOutput16) {
-                    ICD_ERROR("vkCreateDevice: storagePushConstant16 and "
-                              "storageInputOutput16 are not supported");
+                if (f->storageInputOutput16) {
+                    ICD_ERROR("vkCreateDevice: storageInputOutput16 is not "
+                              "supported (16-bit graphics stage I/O remains "
+                              "rejected)");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES: {
-                const auto* f = reinterpret_cast<
-                    const VkPhysicalDevice8BitStorageFeatures*>(s);
-                if (f->storagePushConstant8) {
-                    ICD_ERROR("vkCreateDevice: storagePushConstant8 is not "
-                              "supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES:
+                // storagePushConstant8 is advertised and implemented; there
+                // are no other flags in this feature struct.
                 break;
-            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
                 // Exactly one supported flag; any true value is the
                 // advertised dynamicRendering feature.
@@ -13025,7 +13106,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   "TRANSFER_SRC|DST/SAMPLED/STORAGE; sRGB: "
                   "+COLOR_ATTACHMENT; RGB10A2/RGBA16: COLOR_ATTACHMENT "
                   "only; RGBA8_UINT/SINT also SAMPLED|TRANSFER; R32_UINT/SINT/"
-                  "SFLOAT, RGBA16F/UINT/SINT: STORAGE|TRANSFER_SRC|"
+                  "SFLOAT, RGBA16F/UINT/SINT, R8/R16/RG16 UINT/SINT/SFLOAT: STORAGE|TRANSFER_SRC|"
                   "TRANSFER_DST with STORAGE required; depth: "
                   "DEPTH_STENCIL_ATTACHMENT only)",
                   static_cast<int>(pCreateInfo->format),
@@ -13075,12 +13156,29 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             array_layers != 1) {
             ICD_ERROR("vkCreateImage: STORAGE usage requires a 1x, mipLevels=1, "
                       "arrayLayers=1 RGBA8_UNORM, RGBA8_UINT/SINT, "
-                      "R32_UINT/SINT/SFLOAT, RGBA16F or RGBA16_UINT/SINT "
+                      "R32_UINT/SINT/SFLOAT, RGBA16F, RGBA16_UINT/SINT or R8/R16/RG16 UINT/SINT/SFLOAT "
                       "2D image (format %d, %u mips, layers %u, 4x=%d)",
                       static_cast<int>(pCreateInfo->format),
                       pCreateInfo->mipLevels, array_layers,
                       multisampled ? 1 : 0);
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if (is_storage_r8r16_format(pCreateInfo->format)) {
+            // Narrow storage-image stores update the containing 32-bit word
+            // with bounded 32-bit atomics; require a whole image byte count
+            // divisible by four so the tail word never exceeds the allocation.
+            const uint64_t bytes =
+                static_cast<uint64_t>(pCreateInfo->extent.width) *
+                pCreateInfo->extent.height *
+                format_bytes_per_pixel(pCreateInfo->format);
+            if (bytes == 0 || (bytes % 4u) != 0) {
+                ICD_ERROR("vkCreateImage: narrow 8/16-bit storage format %d "
+                          "requires a 4-byte-multiple image size (got %llu "
+                          "bytes)",
+                          static_cast<int>(pCreateInfo->format),
+                          static_cast<unsigned long long>(bytes));
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
         }
     }
     if (multisampled) {
@@ -15433,7 +15531,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                                   "binding %u element %u requires a 1x, "
                                   "mipLevels=1, arrayLayers=1 2D view of an "
                                   "RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/"
-                                  "SFLOAT, RGBA16F or RGBA16_UINT/SINT image",
+                                  "SFLOAT, RGBA16F, RGBA16_UINT/SINT or "
+                                  "R8/R16/RG16 UINT/SINT/SFLOAT image",
                                   w.dstBinding, e);
                         set->images.erase(key);
                         continue;

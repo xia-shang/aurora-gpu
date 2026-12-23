@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std140) uniform U {
+    uvec4 v[2];
+} u;
+layout(set = 0, binding = 1, std430) buffer Out {
+    uvec4 o[32];
+} outb;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    outb.o[i] = u.v[i & 1u];
+}
