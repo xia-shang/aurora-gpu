@@ -9,7 +9,7 @@ Instead it provides deterministic, resource-bounded rows that check the
 portable contracts needed before those external steps:
 
 * ``portable-matrix-contract`` -- row/coverage/verifier/bounds completeness of
-  the 12-row full-system matrix;
+  the 14-row full-system matrix;
 * ``portable-board`` -- bare-metal RV32I firmware/testbench/fixture address
   agreement, portability flags (no host-only paths) and clean-room token scan;
 * ``portable-fault`` -- fault-row coverage/tag/verifier presence and loud
@@ -139,8 +139,8 @@ def row_matrix_contract() -> dict:
     names = [row.name for row in matrix.ROWS]
     if len(names) != len(set(names)):
         raise PortableError("duplicate matrix row name")
-    if len(names) != 12:
-        raise PortableError(f"expected 12 matrix rows, found {len(names)}")
+    if len(names) != 14:
+        raise PortableError(f"expected 14 matrix rows, found {len(names)}")
     if matrix.REQUIRED_COVERAGE - {
             tag for row in matrix.ROWS for tag in row.coverage}:
         raise PortableError("matrix required coverage missing tags")
@@ -404,7 +404,7 @@ ROWS: tuple[PortableRow, ...] = (
         "portable-matrix-contract",
         ("matrix", "bounds", "determinism"),
         20.0, 200_000,
-        "12-row matrix row/coverage/verifier/resource-bound contract",
+        "14-row matrix row/coverage/verifier/resource-bound contract",
         row_matrix_contract,
     ),
     PortableRow(

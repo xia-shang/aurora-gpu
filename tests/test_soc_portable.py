@@ -53,7 +53,7 @@ class SocPortableDefinitionTest(unittest.TestCase):
         a = run_portable.row_matrix_contract()
         b = run_portable.row_matrix_contract()
         self.assertEqual(a, b)
-        self.assertEqual(a["rows"], 12)
+        self.assertEqual(a["rows"], 14)
         self.assertTrue(a["bounds_ok"])
         board = run_portable.row_board_portable()
         self.assertEqual(board["absolute_path_hits"], 0)
@@ -112,7 +112,7 @@ class SocPortableEvidenceTest(unittest.TestCase):
     def test_soak_plan_is_bounded_and_self_digested(self) -> None:
         soak = run_portable.row_soak_24h_portable()
         self.assertEqual(soak["buckets"], 24)
-        self.assertEqual(soak["rows"], 12)
+        self.assertEqual(soak["rows"], 14)
         self.assertEqual(soak["wall_bound_seconds"], 86400)
         self.assertEqual(soak["log_bytes_bound"],
                          1440 * run_matrix.ROWS[0].max_log_bytes)
