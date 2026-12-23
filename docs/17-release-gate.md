@@ -258,6 +258,10 @@ same change.
 | Row | Expected |
 |---|---|
 | `python-suite` | 1105 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `timing-v7-trace` | PASS line + `gem5 adapter checks=` (offline event-queue trace/replay) |
+| `calibration-v7` | `PASS: v7 calibration/holdout report` (explicit fitted/exact/structural annotations) |
+| `soc-portable-matrix` | `PORTABLE MATRIX PASS rows=5` (host-side portable/contract checks) |
+| `coverage-matrix` | `PASS coverage matrix (14 features, ...)` (positive/negative/combo inventory + gaps) |
 | `libaurora-unit` | 415 checks |
 | `libaurora-integration` | 109 checks |
 | `litmus-emulator` | 54 variants, only permitted outcomes |
@@ -311,7 +315,10 @@ summary/hash, not the bulky log tree).
 | `g0` | G0 manifest path, verdict, summary, reuse/error state |
 | `steps` | per row: levels, kind (`core`/`optional`/`meta`/`legacy`), status, `observed_status`, command, requires, counts, `count_check`, log, reason, copied artifacts |
 | `levels` | per V-level: `status`, scored rows, informational rows, scope, `closure: open`, missing evidence |
-| `summary` | PASS/FAIL/SKIP counts, legacy-row count, in-suite skips, level statuses |
+| `summary` | PASS/FAIL/SKIP counts, legacy-row count, in-suite skips, `skip_categories`, `skipped_rows_detail` (id/category/reason), level statuses |
+| `skip_category` | per SKIP row: `not_selected`, `meta_open`, `legacy_excluded`, `artifact_missing`, `artifact_stale`, `external_artifact`, `missing_tool`, `slow_opt_in`, `opt_in`, `g0_not_included`, `count_contract`, `strict_policy` or `other` |
+| `clean_tree_proof` | HEAD/branch/dirty files/submodules and strict-policy clean-tree enforcement |
+| `manifest_reproducibility` | deterministic source/document/licence bundle manifest digest built twice (`manifest_sha256`, files/bytes, `reproducible`, policy issues, `clean_tree`); non-reproducible bundle fails the gate |
 | `gaps` | human-readable list: failures, non-legacy skips, stale/external artifacts, unchecked submodules, dirty tree, unstarted levels |
 
 ### 4.1 Release-bundle manifest (separate schema)
@@ -363,6 +370,10 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | `soc-ring` | V2 | core | `soc_tb: PASS` (no in-tree SoC build in the last run) |
 | `soc-mmu` | V2 | core | `soc_tb: PASS` (no in-tree SoC build in the last run) |
 | `gem5-arch-gate` | V3 | core | 32/32 golden vectors; external `gem5.opt` tool, SHA-256 recorded, build revision not provable here |
+| `timing-v7-trace` | V3 | core | PASS: offline gem5-style event-queue trace/replay + 16/16 adapter checks (no gem5 binary run) |
+| `calibration-v7` | V3 | core | PASS: CPU/CU/L2/DRAM/ROP/TMU fitted/exact bounds + structural CU/DMA/MCU annotations + 5-seed stability |
+| `soc-portable-matrix` | V2 | core | PASS: 5 host-side portable/board/fault/24h-plan/FPGA-lint rows (not board/FPGA/soak execution) |
+| `coverage-matrix` | V0/V5 | core | PASS: 14 features / 1,074 matched entries / 20 explicit gaps (name-derived inventory, not structural coverage) |
 | `module-tbs` | V1 | optional | SharedMem/MMU/ROP/CP/CP-context TBs rebuild RTL; pass `--module-tbs` |
 | `python-suite-legacy-mma` | V0 | legacy | excluded MMA model/coopmat suite; not scored |
 | `vulkan-ctest-legacy` | V5 | legacy | `llm_extensions`, `coopmat_lowering`, `demo_llm`, `demo_coopmat`; not scored |

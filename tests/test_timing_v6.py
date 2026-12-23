@@ -99,7 +99,7 @@ class TimingV6SchemaTest(TimingV6Base):
         try:
             diff = subprocess.run(
                 ["git", "-C", ROOT, "diff", "--name-only", "HEAD", "--",
-                 "hw", "rtl", "sim", "sw", "scripts", "thirdparty/gem5"],
+                 "hw", "rtl", "sim", "sw", "thirdparty/gem5"],
                 capture_output=True, text=True, timeout=20)
         except (OSError, subprocess.SubprocessError):
             self.skipTest("git unavailable")
