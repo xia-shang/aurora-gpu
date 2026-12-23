@@ -148,6 +148,8 @@ enum aurora_ioctl_status {
 #define AURORA_IOCTL_CAP_SERVICE_SPLIT_EXT (1u << 16)
 #define AURORA_IOCTL_CAP_SYS_TRANSPORT (1u << 17)
 #define AURORA_IOCTL_CAP_GRAPHICS_CHECKPOINT (1u << 18)
+#define AURORA_IOCTL_CAP_FW_MAILBOX (1u << 19)
+#define AURORA_IOCTL_CAP_FW_UPDATE_VALIDATE (1u << 20)
 
 /* BO allocation/query flags (carried in aurora_ioctl_hdr.flags for ALLOC and
  * returned in bo_query.flags).  These mirror the libaurora BO flags. */
@@ -802,6 +804,41 @@ struct aurora_ioctl_cq {
     uint32_t reserved[2];
 };
 
+/* Bounded firmware mailbox query selectors and update-image validation. */
+#define AURORA_IOCTL_FW_QUERY_PING 0u
+#define AURORA_IOCTL_FW_QUERY_HEARTBEAT 1u
+#define AURORA_IOCTL_FW_QUERY_BOOT_INFO 2u
+#define AURORA_IOCTL_FW_QUERY_IRQ_STATS 3u
+#define AURORA_IOCTL_FW_QUERY_SCHED 4u
+#define AURORA_IOCTL_FW_QUERY_SERVICE 5u
+#define AURORA_IOCTL_FW_QUERY_MAX 5u
+#define AURORA_IOCTL_FW_MAX_SCHED_FIELD 4u
+#define AURORA_IOCTL_FW_MAX_SVC_FIELD 8u
+#define AURORA_IOCTL_FW_SCHED_QUEUES 8u
+#define AURORA_IOCTL_FW_SVC_PM 0u
+#define AURORA_IOCTL_FW_SVC_SEC 1u
+#define AURORA_IOCTL_FW_MAX_UPDATE_BYTES 0x4000u
+#define AURORA_IOCTL_FW_UPDATE_HEADER_BYTES 64u
+
+struct aurora_ioctl_fw_query {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t query;     /* in: AURORA_IOCTL_FW_QUERY_* */
+    uint32_t arg;       /* in: query-specific argument */
+    uint32_t reply;     /* out: firmware mailbox reply word */
+    uint32_t fw_status; /* out: 0 accepted, nonzero firmware status */
+    uint32_t reserved[4];
+};
+
+struct aurora_ioctl_fw_update_validate {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t header_addr_lo; /* in: 4-byte aligned device-image address */
+    uint32_t header_addr_hi; /* in: must be zero (256 MiB image) */
+    uint32_t length;         /* out: header payload length word */
+    uint32_t reply;          /* out: firmware boot/update reply word */
+    uint32_t fw_status;      /* out: 0 accepted, nonzero firmware status */
+    uint32_t reserved[3];
+};
+
 struct aurora_ioctl_svc {
     struct aurora_ioctl_hdr hdr;
     uint32_t opcode;      /* AURORA_IOCTL_SVC_* */
@@ -891,6 +928,10 @@ struct aurora_ioctl_svc {
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0xd0u, struct aurora_ioctl_cq)
 #define AURORA_IOCTL_SVC \
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0xe0u, struct aurora_ioctl_svc)
+#define AURORA_IOCTL_FW_QUERY \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0xf0u, struct aurora_ioctl_fw_query)
+#define AURORA_IOCTL_FW_UPDATE_VALIDATE \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0xf1u, struct aurora_ioctl_fw_update_validate)
 
 #ifdef __cplusplus
 }

@@ -419,6 +419,9 @@ struct shim_backend_ops {
                     struct shim_msix_result *out);
     int (*msix_query)(aurora_shim *s, uint32_t vector,
                       struct shim_msix_result *out);
+    /* Existing MCU mailbox opcode/arg (firmware image configured by env). */
+    int (*fw_mailbox)(aurora_shim *s, uint32_t op, uint32_t arg,
+                      uint32_t *reply, uint32_t *fw_status);
 };
 
 struct aurora_shim {
@@ -477,6 +480,8 @@ struct shim_process *aurora_shim_proc_for_context(aurora_shim *s,
 int aurora_shim_proc_check_queue(aurora_shim *s, uint32_t ctx_id,
                                  uint32_t slot, uint32_t owner);
 void aurora_shim_v3_msix_event(aurora_shim *s, uint32_t source);
+int aurora_shim_mock_fw_mailbox(aurora_shim *s, uint32_t op, uint32_t arg,
+                                uint32_t *reply, uint32_t *fw_status);
 
 /* Backend constructors/destructors. */
 const struct shim_backend_ops *aurora_shim_backend_mock(void);

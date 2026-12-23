@@ -125,6 +125,104 @@ static void v3_sha256(const uint8_t *msg, size_t len, uint32_t out[8]) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Firmware mailbox / update validation mock                                */
+/* ------------------------------------------------------------------------- */
+int aurora_shim_mock_fw_mailbox(aurora_shim *s, uint32_t op, uint32_t arg,
+                                uint32_t *reply, uint32_t *fw_status) {
+    uint32_t rep = 0u, st = 0u;
+    switch (op) {
+    case 0x01u: /* PING */
+        rep = arg;
+        break;
+    case 0x02u: /* HEARTBEAT (dynamic nonzero) */
+        rep = 1u;
+        break;
+    case 0x19u: /* IRQ_STATS */
+        rep = 0u;
+        break;
+    case 0x1du: /* BOOT_INFO */
+        rep = 0x00000074u;
+        break;
+    case 0x43u: { /* SCHED_QUERY: arg = field<<8 | queue */
+        uint32_t id = arg & 0xffu;
+        uint32_t field = (arg >> 8) & 0xffu;
+        if (id >= AURORA_IOCTL_FW_SCHED_QUEUES ||
+            field > AURORA_IOCTL_FW_MAX_SCHED_FIELD) {
+            rep = 7u; /* QERR_DESC */
+            st = 1u;
+        } else {
+            rep = field == 0u ? 0x000000F0u : 0u;
+        }
+        break;
+    }
+    case 0x83u: { /* SVC_QUERY: arg = svc<<24 | field<<16 */
+        uint32_t svc = (arg >> 24) & 0xffu;
+        uint32_t field = (arg >> 16) & 0xffu;
+        if ((arg & 0xffffu) != 0u || svc > 1u || field > 8u) {
+            rep = 1u;
+            st = 1u;
+        } else if (svc == 1u && field == 7u) {
+            rep = 0x00007474u;
+        } else {
+            rep = 0u;
+        }
+        break;
+    }
+    case 0x61u: { /* SVC_UPDATE_CHECK: real firmware SHA-256 validation */
+        uint32_t hdr = arg & 0x0ffffffcu;
+        uint32_t status = 0u;
+        if (hdr > AURORA_IOCTL_DEVICE_MEMORY_BYTES - 64u) {
+            rep = 0xdead0061u;
+            st = 1u;
+            break;
+        }
+        const uint8_t *p = s->mem + (size_t)hdr;
+        uint32_t magic = v3_rd32(p + 0u);
+        uint32_t version = v3_rd32(p + 4u);
+        uint32_t length = v3_rd32(p + 8u);
+        uint32_t entry = v3_rd32(p + 12u);
+        uint32_t checksum = v3_rd32(p + 16u);
+        if (magic != 0x47505546u) {
+            status = 1u; /* BAD_MAGIC */
+        } else if (length == 0u || length > AURORA_IOCTL_FW_MAX_UPDATE_BYTES ||
+                   (length & 3u) != 0u) {
+            status = 2u; /* BAD_LENGTH */
+        } else if (v3_rd32(p + 20u) != 0u || v3_rd32(p + 24u) != 0u ||
+                   v3_rd32(p + 28u) != 0u) {
+            status = 8u; /* BAD_HDR */
+        } else if (((magic + version + length + entry) & 0xffffffffu) !=
+                   checksum) {
+            status = 3u; /* BAD_CHECKSUM */
+        } else if (version <= 0x74u) {
+            status = 5u; /* BAD_VERSION */
+        } else if ((uint64_t)hdr + 64u + length >
+                   AURORA_IOCTL_DEVICE_MEMORY_BYTES) {
+            status = 2u;
+        } else {
+            uint32_t digest[8];
+            v3_sha256(p + 64u, length, digest);
+            for (unsigned i = 0; i < 8u; i++) {
+                if (digest[i] != v3_rd32(p + 32u + 4u * i)) {
+                    status = 4u; /* BAD_HASH */
+                    break;
+                }
+            }
+        }
+        rep = (length << 16) | ((status & 0xffu) << 8) | 0x74u;
+        st = status == 0u ? 0u : 1u;
+        break;
+    }
+    default:
+        rep = 0xdead0000u | op;
+        st = 1u;
+        break;
+    }
+    if (reply != NULL) *reply = rep;
+    if (fw_status != NULL) *fw_status = st;
+    return V3_OK;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Process/domain state                                                      */
 /* ------------------------------------------------------------------------- */
 static struct shim_process *proc_by_id(aurora_shim *s, uint32_t id) {
@@ -1163,8 +1261,130 @@ static int v3_svc(aurora_shim *s, uint32_t request, void *arg) {
     return err == 0u ? V3_OK : AURORA_IOCTL_ERR_FAULT;
 }
 
+static int v3_fw(aurora_shim *s, uint32_t request, void *arg) {
+    if (request == AURORA_IOCTL_FW_QUERY) {
+        struct aurora_ioctl_fw_query *r = arg;
+        int rc = v3_hdr(s, &r->hdr, sizeof(*r), 0u);
+        if (rc != V3_OK) return rc;
+        rc = v3_reserved(s, r->reserved, 4u);
+        if (rc != V3_OK) return rc;
+        if (r->query > AURORA_IOCTL_FW_QUERY_MAX)
+            return v3_err(s, AURORA_IOCTL_ERR_RANGE,
+                          "firmware query %u out of range", r->query);
+        uint32_t op = 0u, op_arg = r->arg;
+        switch (r->query) {
+        case AURORA_IOCTL_FW_QUERY_PING:
+            op = 0x01u;
+            break;
+        case AURORA_IOCTL_FW_QUERY_HEARTBEAT:
+            if (op_arg != 0u)
+                return v3_err(s, AURORA_IOCTL_ERR_INVAL,
+                              "heartbeat query requires arg 0");
+            op = 0x02u;
+            break;
+        case AURORA_IOCTL_FW_QUERY_BOOT_INFO:
+            if (op_arg != 0u)
+                return v3_err(s, AURORA_IOCTL_ERR_INVAL,
+                              "boot-info query requires arg 0");
+            op = 0x1du;
+            break;
+        case AURORA_IOCTL_FW_QUERY_IRQ_STATS:
+            if (op_arg != 0u)
+                return v3_err(s, AURORA_IOCTL_ERR_INVAL,
+                              "irq-stats query requires arg 0");
+            op = 0x19u;
+            break;
+        case AURORA_IOCTL_FW_QUERY_SCHED: {
+            uint32_t queue = op_arg & 0xffu;
+            uint32_t field = (op_arg >> 8) & 0xffu;
+            if ((op_arg >> 16) != 0u)
+                return v3_err(s, AURORA_IOCTL_ERR_INVAL,
+                              "sched query arg 0x%x has reserved bits",
+                              op_arg);
+            if (queue >= AURORA_IOCTL_FW_SCHED_QUEUES ||
+                field > AURORA_IOCTL_FW_MAX_SCHED_FIELD)
+                return v3_err(s, AURORA_IOCTL_ERR_RANGE,
+                              "sched query queue/field out of range");
+            op = 0x43u;
+            break;
+        }
+        case AURORA_IOCTL_FW_QUERY_SERVICE: {
+            uint32_t svc = (op_arg >> 24) & 0xffu;
+            uint32_t field = (op_arg >> 16) & 0xffu;
+            if ((op_arg & 0xffffu) != 0u)
+                return v3_err(s, AURORA_IOCTL_ERR_INVAL,
+                              "service query arg 0x%x has reserved bits",
+                              op_arg);
+            if (svc > AURORA_IOCTL_FW_SVC_SEC ||
+                field > AURORA_IOCTL_FW_MAX_SVC_FIELD)
+                return v3_err(s, AURORA_IOCTL_ERR_RANGE,
+                              "service query id/field out of range");
+            op = 0x83u;
+            break;
+        }
+        default:
+            return v3_err(s, AURORA_IOCTL_ERR_RANGE,
+                          "unsupported firmware query %u", r->query);
+        }
+        if (s->ops == NULL || s->ops->fw_mailbox == NULL)
+            return v3_err(s, AURORA_IOCTL_ERR_NOSYS,
+                          "firmware mailbox transport unavailable");
+        uint32_t reply = 0u, fw_status = 0u;
+        rc = s->ops->fw_mailbox(s, op, op_arg, &reply, &fw_status);
+        if (rc != V3_OK) return rc;
+        r->reply = reply;
+        r->fw_status = fw_status;
+        return V3_OK;
+    }
+    if (request == AURORA_IOCTL_FW_UPDATE_VALIDATE) {
+        struct aurora_ioctl_fw_update_validate *r = arg;
+        int rc = v3_hdr(s, &r->hdr, sizeof(*r), 0u);
+        if (rc != V3_OK) return rc;
+        rc = v3_reserved(s, r->reserved, 3u);
+        if (rc != V3_OK) return rc;
+        uint64_t addr = (uint64_t)r->header_addr_lo |
+                        ((uint64_t)r->header_addr_hi << 32);
+        if ((addr & 3u) != 0u)
+            return v3_err(s, AURORA_IOCTL_ERR_INVAL,
+                          "update header address 0x%llx is not 4-byte aligned",
+                          (unsigned long long)addr);
+        if (addr > AURORA_IOCTL_DEVICE_MEMORY_BYTES - 64u)
+            return v3_err(s, AURORA_IOCTL_ERR_FAULT,
+                          "update header 0x%llx is outside device image",
+                          (unsigned long long)addr);
+        uint32_t length = v3_rd32(s->mem + (size_t)addr + 8u);
+        r->length = length;
+        if (length != 0u && length <= AURORA_IOCTL_FW_MAX_UPDATE_BYTES &&
+            (length & 3u) == 0u &&
+            addr + 64u + (uint64_t)length >
+                AURORA_IOCTL_DEVICE_MEMORY_BYTES)
+            return v3_err(s, AURORA_IOCTL_ERR_FAULT,
+                          "update payload 0x%llx/+%u exceeds device image",
+                          (unsigned long long)addr, length);
+        if (s->ops == NULL || s->ops->fw_mailbox == NULL)
+            return v3_err(s, AURORA_IOCTL_ERR_NOSYS,
+                          "firmware mailbox transport unavailable");
+        uint32_t reply = 0u, fw_status = 0u;
+        rc = s->ops->fw_mailbox(s, 0x61u, (uint32_t)addr, &reply, &fw_status);
+        if (rc != V3_OK) return rc;
+        r->reply = reply;
+        r->fw_status = fw_status;
+        return V3_OK;
+    }
+    return V3_ERR(9999);
+}
+
 int aurora_shim_v3_ioctl(aurora_shim *s, uint32_t request, void *arg) {
     if (s == NULL) return AURORA_IOCTL_ERR_INVAL;
+    if (s->ops == aurora_shim_backend_sim()) {
+        uint32_t nr = AURORA_IOC_NR(request);
+        if (nr == 0xc0u || nr == 0xd0u || nr == 0xe0u) {
+            return v3_err(s, AURORA_IOCTL_ERR_NOSYS,
+                          "v3 request 0x%x is not wired to the Verilator "
+                          "transport (use the directed full-RTL differential)",
+                          request);
+        }
+    }
     int rc = v3_proc(s, request, arg);
     if (rc != V3_ERR(9999)) return rc;
     rc = v3_msix(s, request, arg);
@@ -1174,6 +1394,8 @@ int aurora_shim_v3_ioctl(aurora_shim *s, uint32_t request, void *arg) {
     rc = v3_cq(s, request, arg);
     if (rc != V3_ERR(9999)) return rc;
     rc = v3_svc(s, request, arg);
+    if (rc != V3_ERR(9999)) return rc;
+    rc = v3_fw(s, request, arg);
     if (rc != V3_ERR(9999)) return rc;
     return v3_err(s, AURORA_IOCTL_ERR_NOSYS,
                   "unsupported ioctl request 0x%x", request);

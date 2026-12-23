@@ -77,9 +77,15 @@ _Static_assert(sizeof(struct aurora_ioctl_msix_query) == 96u, "msix query");
 _Static_assert(sizeof(struct aurora_ioctl_nvm) == 144u, "nvm");
 _Static_assert(sizeof(struct aurora_ioctl_cq) == 120u, "cq");
 _Static_assert(sizeof(struct aurora_ioctl_svc) == 64u, "svc");
+_Static_assert(sizeof(struct aurora_ioctl_fw_query) == 48u, "fw query");
+_Static_assert(sizeof(struct aurora_ioctl_fw_update_validate) == 48u,
+               "fw update validate");
 _Static_assert(AURORA_IOCTL_ABI_VERSION == 3u, "ABI v3");
 _Static_assert(AURORA_IOC_NR(AURORA_IOCTL_PROC_CREATE) == 0xa0u, "proc nr");
 _Static_assert(AURORA_IOC_NR(AURORA_IOCTL_CQ) == 0xd0u, "cq nr");
+_Static_assert(AURORA_IOC_NR(AURORA_IOCTL_FW_QUERY) == 0xf0u, "fw query nr");
+_Static_assert(AURORA_IOC_NR(AURORA_IOCTL_FW_UPDATE_VALIDATE) == 0xf1u,
+               "fw update nr");
 _Static_assert(AURORA_IOC_TYPE(AURORA_IOCTL_GET_VERSION) == AURORA_IOCTL_MAGIC,
                "ioctl magic");
 _Static_assert(AURORA_IOC_NR(AURORA_IOCTL_GET_VERSION) == 0x00u, "version nr");
@@ -96,6 +102,35 @@ static void put_u32(uint8_t *mem, size_t off, uint32_t value) {
 static uint32_t get_u32(const uint8_t *mem, size_t off) {
     return (uint32_t)mem[off] | ((uint32_t)mem[off + 1] << 8) |
            ((uint32_t)mem[off + 2] << 16) | ((uint32_t)mem[off + 3] << 24);
+}
+
+static const uint32_t FW_ZERO_DIGEST[8] = {
+    0xdf3f6198u, 0x04a92fdbu, 0x4057192du, 0xc43dd748u,
+    0xea778adcu, 0x52bc498cu, 0xe80524c0u, 0x14b81119u
+};
+
+static void write_fw_manifest(aurora_shim *s, uint64_t addr,
+                              uint32_t version, uint32_t length,
+                              uint32_t magic, uint32_t reserved_word,
+                              uint32_t checksum_delta, int tamper) {
+    uint8_t hdr[64];
+    uint32_t w[16];
+    memset(w, 0, sizeof(w));
+    w[0] = magic;
+    w[1] = version;
+    w[2] = length;
+    w[3] = 0u;
+    w[4] = (magic + version + length + checksum_delta) & 0xffffffffu;
+    w[5] = reserved_word;
+    for (unsigned i = 0; i < 8u; i++) w[8u + i] = FW_ZERO_DIGEST[i];
+    for (unsigned i = 0; i < 16u; i++) put_u32(hdr, 4u * i, w[i]);
+    CHECK(aurora_shim_mem_write(s, addr, hdr, sizeof(hdr)) ==
+          AURORA_IOCTL_OK);
+    if (length == 4u) {
+        uint32_t payload = tamper ? 1u : 0u;
+        CHECK(aurora_shim_mem_write(s, addr + 64u, &payload, 4u) ==
+              AURORA_IOCTL_OK);
+    }
 }
 
 static void write_dispatch_desc(aurora_shim *s, uint64_t addr, uint32_t grid,
@@ -1865,6 +1900,120 @@ static void test_v3_same_va_vm_isolation(void) {
     CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);
 }
 
+static void test_v3_fw_mailbox_and_update(void) {
+    aurora_shim *s = aurora_shim_open(NULL, NULL);
+    CHECK(s != NULL);
+    if (s == NULL) return;
+    struct aurora_ioctl_version ver;
+    CHECK(aurora_shim_get_version(s, &ver) == AURORA_IOCTL_OK);
+    CHECK((ver.capability_flags & AURORA_IOCTL_CAP_FW_MAILBOX) != 0u);
+    CHECK((ver.capability_flags & AURORA_IOCTL_CAP_FW_UPDATE_VALIDATE) != 0u);
+
+    struct aurora_ioctl_fw_query fq;
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_PING, 0x12345678u,
+                               &fq) == AURORA_IOCTL_OK);
+    CHECK(fq.fw_status == 0u && fq.reply == 0x12345678u);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_HEARTBEAT, 0u,
+                               &fq) == AURORA_IOCTL_OK);
+    CHECK(fq.fw_status == 0u && fq.reply != 0u);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_BOOT_INFO, 0u,
+                               &fq) == AURORA_IOCTL_OK);
+    CHECK(fq.fw_status == 0u && fq.reply == 0x00000074u);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_IRQ_STATS, 0u,
+                               &fq) == AURORA_IOCTL_OK);
+    CHECK(fq.fw_status == 0u && fq.reply == 0u);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SCHED, 0u, &fq) ==
+          AURORA_IOCTL_OK);
+    CHECK(fq.fw_status == 0u && fq.reply == 0x000000F0u);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SCHED,
+                               (3u << 8) | 2u, &fq) == AURORA_IOCTL_OK);
+    CHECK(fq.fw_status == 0u && fq.reply == 0u);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SERVICE,
+                               (AURORA_IOCTL_FW_SVC_PM << 24) |
+                                   (0u << 16),
+                               &fq) == AURORA_IOCTL_OK);
+    CHECK(fq.fw_status == 0u && fq.reply == 0u);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SERVICE,
+                               (AURORA_IOCTL_FW_SVC_SEC << 24) |
+                                   (7u << 16),
+                               &fq) == AURORA_IOCTL_OK);
+    CHECK(fq.fw_status == 0u && fq.reply == 0x00007474u);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SERVICE,
+                               (AURORA_IOCTL_FW_SVC_SEC << 24) |
+                                   (9u << 16),
+                               &fq) == AURORA_IOCTL_ERR_RANGE);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SERVICE,
+                               (2u << 24), &fq) == AURORA_IOCTL_ERR_RANGE);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SERVICE, 1u, &fq) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SCHED, 8u, &fq) ==
+          AURORA_IOCTL_ERR_RANGE);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SCHED, 5u << 8,
+                               &fq) == AURORA_IOCTL_ERR_RANGE);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SCHED, 1u << 16,
+                               &fq) == AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_fw_query(s, 6u, 0u, &fq) == AURORA_IOCTL_ERR_RANGE);
+    CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_HEARTBEAT, 1u,
+                               &fq) == AURORA_IOCTL_ERR_INVAL);
+
+    const uint64_t HDR = 0x10000u;
+    struct aurora_ioctl_fw_update_validate fu;
+    write_fw_manifest(s, HDR, 0x75u, 4u, 0x47505546u, 0u, 0u, 0);
+    CHECK_MSG(aurora_shim_fw_update_validate(s, HDR, &fu) ==
+                  AURORA_IOCTL_OK,
+              "fw validate failed: %s", aurora_shim_last_error_string(s));
+    CHECK(fu.fw_status == 0u && fu.length == 4u &&
+          fu.reply == 0x00040074u);
+    write_fw_manifest(s, HDR, 0x75u, 4u, 0x47505546u, 0u, 0u, 1);
+    CHECK(aurora_shim_fw_update_validate(s, HDR, &fu) == AURORA_IOCTL_OK);
+    CHECK(fu.fw_status == 1u && fu.length == 4u &&
+          fu.reply == 0x00040474u);
+    write_fw_manifest(s, HDR, 0x75u, 4u, 0x12345678u, 0u, 0u, 0);
+    CHECK(aurora_shim_fw_update_validate(s, HDR, &fu) == AURORA_IOCTL_OK);
+    CHECK(fu.fw_status == 1u && fu.reply == 0x00040174u);
+    write_fw_manifest(s, HDR, 0x75u, 4u, 0x47505546u, 1u, 0u, 0);
+    CHECK(aurora_shim_fw_update_validate(s, HDR, &fu) == AURORA_IOCTL_OK);
+    CHECK(fu.fw_status == 1u && fu.reply == 0x00040874u);
+    write_fw_manifest(s, HDR, 0x75u, 4u, 0x47505546u, 0u, 1u, 0);
+    CHECK(aurora_shim_fw_update_validate(s, HDR, &fu) == AURORA_IOCTL_OK);
+    CHECK(fu.fw_status == 1u && fu.reply == 0x00040374u);
+    write_fw_manifest(s, HDR, 0x74u, 4u, 0x47505546u, 0u, 0u, 0);
+    CHECK(aurora_shim_fw_update_validate(s, HDR, &fu) == AURORA_IOCTL_OK);
+    CHECK(fu.fw_status == 1u && fu.reply == 0x00040574u);
+    write_fw_manifest(s, HDR, 0x75u, 0u, 0x47505546u, 0u, 0u, 0);
+    CHECK(aurora_shim_fw_update_validate(s, HDR, &fu) == AURORA_IOCTL_OK);
+    CHECK(fu.fw_status == 1u && fu.length == 0u &&
+          fu.reply == 0x00000274u);
+    write_fw_manifest(s, HDR, 0x75u, 0x4004u, 0x47505546u, 0u, 0u, 0);
+    CHECK(aurora_shim_fw_update_validate(s, HDR, &fu) == AURORA_IOCTL_OK);
+    CHECK(fu.fw_status == 1u && fu.reply == 0x40040274u);
+    CHECK(aurora_shim_fw_update_validate(s, HDR + 2u, &fu) ==
+          AURORA_IOCTL_ERR_INVAL);
+    CHECK(aurora_shim_fw_update_validate(s, 0x10000000ull, &fu) ==
+          AURORA_IOCTL_ERR_FAULT);
+    {
+        struct aurora_ioctl_fw_query badq;
+        memset(&badq, 0, sizeof(badq));
+        badq.hdr.abi_version = AURORA_IOCTL_ABI_VERSION_V2;
+        badq.hdr.size = (uint32_t)sizeof(badq);
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_FW_QUERY, &badq) ==
+              AURORA_IOCTL_ERR_PROTO);
+        badq.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        badq.hdr.size = (uint32_t)sizeof(badq) - 4u;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_FW_QUERY, &badq) ==
+              AURORA_IOCTL_ERR_PROTO);
+        badq.hdr.size = (uint32_t)sizeof(badq);
+        badq.hdr.reserved = 1u;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_FW_QUERY, &badq) ==
+              AURORA_IOCTL_ERR_INVAL);
+        badq.hdr.reserved = 0u;
+        badq.reserved[0] = 1u;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_FW_QUERY, &badq) ==
+              AURORA_IOCTL_ERR_INVAL);
+    }
+    CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);
+}
+
 int main(void) {
     test_version_and_abi_errors();
     test_contexts();
@@ -1880,6 +2029,7 @@ int main(void) {
     test_v3_cq_and_svc();
     test_uapi_transport_boundary();
     test_v3_same_va_vm_isolation();
+    test_v3_fw_mailbox_and_update();
     if (failures != 0) {
         fprintf(stderr, "test_aurora_ioctl: %d/%d checks FAILED\n", failures,
                 checks);

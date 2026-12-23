@@ -107,6 +107,35 @@ static uint32_t get_u32(const uint8_t *p, size_t off) {
            ((uint32_t)p[off + 2] << 16) | ((uint32_t)p[off + 3] << 24);
 }
 
+static const uint32_t FW_ZERO_DIGEST[8] = {
+    0xdf3f6198u, 0x04a92fdbu, 0x4057192du, 0xc43dd748u,
+    0xea778adcu, 0x52bc498cu, 0xe80524c0u, 0x14b81119u
+};
+
+static void write_fw_manifest(aurora_shim *s, uint64_t addr,
+                              uint32_t version, uint32_t length,
+                              uint32_t magic, uint32_t reserved_word,
+                              uint32_t checksum_delta, int tamper) {
+    uint8_t hdr[64];
+    uint32_t w[16];
+    memset(w, 0, sizeof(w));
+    w[0] = magic;
+    w[1] = version;
+    w[2] = length;
+    w[3] = 0u;
+    w[4] = (magic + version + length + checksum_delta) & 0xffffffffu;
+    w[5] = reserved_word;
+    for (unsigned i = 0; i < 8u; i++) w[8u + i] = FW_ZERO_DIGEST[i];
+    for (unsigned i = 0; i < 16u; i++) put_u32(hdr, 4u * i, w[i]);
+    CHECK(aurora_shim_mem_write(s, addr, hdr, sizeof(hdr)) ==
+          AURORA_IOCTL_OK);
+    if (length == 4u) {
+        uint32_t payload = tamper ? 1u : 0u;
+        CHECK(aurora_shim_mem_write(s, addr + 64u, &payload, 4u) ==
+              AURORA_IOCTL_OK);
+    }
+}
+
 static void put_f32(uint8_t *p, size_t off, float value) {
     uint32_t bits = 0;
     memcpy(&bits, &value, sizeof(bits));
@@ -247,6 +276,18 @@ int main(void) {
         free(vs);
         free(fs);
         return 77;
+    }
+    {
+        const char *fw = getenv("AURORA_GPU_FW");
+        if ((fw == NULL || access(fw, R_OK) != 0) &&
+            access("build/gpu-fw/gpu_fw.bin", R_OK) != 0) {
+            fprintf(stderr, "test_aurora_ioctl_rtl: SKIP: firmware image "
+                            "missing (set AURORA_GPU_FW)\n");
+            free(vecadd);
+            free(vs);
+            free(fs);
+            return 77;
+        }
     }
 
     const char *workdir = getenv("AURORA_TEST_WORKDIR");
@@ -1187,6 +1228,88 @@ int main(void) {
         CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_PROC_DESTROY, &pdm) ==
               AURORA_IOCTL_OK);
         CHECK(aurora_shim_ctx_destroy(s, cm.context_id) == AURORA_IOCTL_OK);
+    }
+
+    /* ---- Batch-15 residual S4: real firmware mailbox runtime path and
+     * bounded update-image SHA-256 validation through the Verilator
+     * transport (existing MCU mailbox opcodes, no firmware/RTL change). ---- */
+    {
+        struct aurora_ioctl_version fcaps;
+        CHECK(aurora_shim_get_version(s, &fcaps) == AURORA_IOCTL_OK);
+        CHECK((fcaps.capability_flags & AURORA_IOCTL_CAP_FW_MAILBOX) != 0u);
+        CHECK((fcaps.capability_flags &
+               AURORA_IOCTL_CAP_FW_UPDATE_VALIDATE) != 0u);
+        struct aurora_ioctl_fw_query fq;
+        /* One real-RTL service query proves the firmware mailbox transport
+         * and existing G74 query surface; other selector mappings are covered
+         * by the mock matrix and directed g73/g74 RTL rows. */
+        CHECK_MSG(aurora_shim_fw_query(
+                      s, AURORA_IOCTL_FW_QUERY_SERVICE,
+                      (AURORA_IOCTL_FW_SVC_SEC << 24) | (7u << 16),
+                      &fq) == AURORA_IOCTL_OK,
+                  "fw service query failed: %s",
+                  aurora_shim_last_error_string(s));
+        CHECK(fq.fw_status == 0u && fq.reply == 0x00007474u);
+        CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SERVICE,
+                                   2u << 24, &fq) == AURORA_IOCTL_ERR_RANGE);
+        CHECK(aurora_shim_fw_query(s, AURORA_IOCTL_FW_QUERY_SCHED, 8u, &fq) ==
+              AURORA_IOCTL_ERR_RANGE);
+
+        const uint64_t HDR = 0x10000u;
+        struct aurora_ioctl_fw_update_validate fu;
+        write_fw_manifest(s, HDR, 0x75u, 4u, 0x47505546u, 0u, 0u, 0);
+        CHECK_MSG(aurora_shim_fw_update_validate(s, HDR, &fu) ==
+                      AURORA_IOCTL_OK,
+                  "fw update validate failed: %s",
+                  aurora_shim_last_error_string(s));
+        CHECK(fu.fw_status == 0u && fu.length == 4u &&
+              fu.reply == 0x00040074u);
+        write_fw_manifest(s, HDR, 0x75u, 4u, 0x47505546u, 0u, 0u, 1);
+        CHECK_MSG(aurora_shim_fw_update_validate(s, HDR, &fu) ==
+                      AURORA_IOCTL_OK,
+                  "fw tampered validate failed: %s",
+                  aurora_shim_last_error_string(s));
+        CHECK(fu.fw_status == 1u && fu.length == 4u &&
+              fu.reply == 0x00040474u);
+        /* Validation-only negative matrix rejected by the shim before any
+         * mailbox boot; full hash/header matrix is in the mock suite. */
+        CHECK(aurora_shim_fw_update_validate(s, HDR + 1u, &fu) ==
+              AURORA_IOCTL_ERR_INVAL);
+        CHECK(aurora_shim_fw_update_validate(s, 0x10000000ull, &fu) ==
+              AURORA_IOCTL_ERR_FAULT);
+    }
+
+    /* ---- Batch-15 residual S5: honest simulator capability matrix.  The
+     * Verilator transport wires PROC/MSIX/FW but rejects unwired hardware-
+     * facing v3 families (NVM/CQ/SVC) with NOSYS instead of faking them in
+     * host shadow state; mock retains those models. ---- */
+    {
+        struct aurora_ioctl_version hc;
+        CHECK(aurora_shim_get_version(s, &hc) == AURORA_IOCTL_OK);
+        CHECK((hc.capability_flags & AURORA_IOCTL_CAP_NVM_ROOT_OF_TRUST) == 0u);
+        CHECK((hc.capability_flags & AURORA_IOCTL_CAP_CQ_MULTIRING) == 0u);
+        CHECK((hc.capability_flags & AURORA_IOCTL_CAP_SERVICE_SPLIT_EXT) == 0u);
+        struct aurora_ioctl_nvm nv;
+        memset(&nv, 0, sizeof(nv));
+        nv.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        nv.hdr.size = (uint32_t)sizeof(nv);
+        nv.command = AURORA_IOCTL_NVM_CMD_INFO;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_NVM, &nv) ==
+              AURORA_IOCTL_ERR_NOSYS);
+        struct aurora_ioctl_cq cq;
+        memset(&cq, 0, sizeof(cq));
+        cq.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        cq.hdr.size = (uint32_t)sizeof(cq);
+        cq.command = AURORA_IOCTL_CQ_CMD_INFO;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_CQ, &cq) ==
+              AURORA_IOCTL_ERR_NOSYS);
+        struct aurora_ioctl_svc sv;
+        memset(&sv, 0, sizeof(sv));
+        sv.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        sv.hdr.size = (uint32_t)sizeof(sv);
+        sv.opcode = AURORA_IOCTL_SVC_EXT_CAP;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_SVC, &sv) ==
+              AURORA_IOCTL_ERR_NOSYS);
     }
 
     CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);

@@ -38,6 +38,7 @@ struct sim_backend {
     char *script_path;
     char *device_path;
     char *log_path;
+    char *fw_path;
     unsigned runs;
     unsigned long long last_cycles;
 };
@@ -205,6 +206,7 @@ static void sim_backend_free(struct sim_backend *st) {
     free(st->script_path);
     free(st->device_path);
     free(st->log_path);
+    free(st->fw_path);
     free(st);
 }
 
@@ -232,6 +234,12 @@ int aurora_shim_backend_sim_open(aurora_shim *s, const char *sim_path,
         sim_backend_free(st);
         return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOMEM,
                                      "cannot allocate simulator paths");
+    }
+    const char *env_fw = getenv("AURORA_GPU_FW");
+    if (env_fw != NULL && env_fw[0] != '\0') {
+        st->fw_path = sim_strdup(env_fw);
+    } else if (access("build/gpu-fw/gpu_fw.bin", R_OK) == 0) {
+        st->fw_path = sim_strdup("build/gpu-fw/gpu_fw.bin");
     }
     s->ops = aurora_shim_backend_sim();
     s->backend_data = st;
@@ -512,8 +520,11 @@ static int sim_load_image(aurora_shim *s) {
  * save_image controls --save/device-image reload (only needed when the script
  * can write device memory through CP/CU/A2H).
  */
-static int sim_exec(aurora_shim *s, struct sb *script, const uint16_t *reads,
-                    size_t nreads, uint32_t *values, bool save_image) {
+static int sim_exec_ex(aurora_shim *s, struct sb *script,
+                       const uint16_t *reads, size_t nreads, uint32_t *values,
+                       bool save_image, bool use_fw, uint32_t expect_op,
+                       uint32_t expect_arg, uint32_t *mb_reply,
+                       uint32_t *mb_status) {
     if (script->failed || script->buf == NULL) {
         return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOMEM,
                                      "script builder ran out of memory");
@@ -526,7 +537,9 @@ static int sim_exec(aurora_shim *s, struct sb *script, const uint16_t *reads,
     (void)unlink(st->device_path);
     (void)unlink(st->log_path);
 
-    char max_cycles[32] = "2000000";
+    char max_cycles[32];
+    snprintf(max_cycles, sizeof(max_cycles), "%s",
+             use_fw ? "30000000" : "2000000");
     const char *env_cycles = getenv("AURORA_SIM_MAX_CYCLES");
     if (env_cycles != NULL && env_cycles[0] != '\0') {
         char *end = NULL;
@@ -535,7 +548,7 @@ static int sim_exec(aurora_shim *s, struct sb *script, const uint16_t *reads,
             snprintf(max_cycles, sizeof(max_cycles), "%llu", v);
         }
     }
-    char *argv[12];
+    char *argv[16];
     int argc = 0;
     argv[argc++] = st->sim_path;
     argv[argc++] = (char *)"--image";
@@ -545,6 +558,15 @@ static int sim_exec(aurora_shim *s, struct sb *script, const uint16_t *reads,
     if (save_image) {
         argv[argc++] = (char *)"--save";
         argv[argc++] = st->device_path;
+    }
+    if (use_fw) {
+        if (st->fw_path == NULL || access(st->fw_path, R_OK) != 0) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_NODEV,
+                "no readable firmware image (set AURORA_GPU_FW)");
+        }
+        argv[argc++] = (char *)"--gpu-fw";
+        argv[argc++] = st->fw_path;
     }
     argv[argc++] = (char *)"--max-cycles";
     argv[argc++] = max_cycles;
@@ -613,6 +635,30 @@ static int sim_exec(aurora_shim *s, struct sb *script, const uint16_t *reads,
         free(log);
         return rc2;
     }
+    if (use_fw) {
+        const char *mp = strstr(log, "script: mcu op=");
+        unsigned op = 0u, arg = 0u, rep = 0u, st = 0u;
+        if (mp == NULL ||
+            sscanf(mp, "script: mcu op=0x%x arg=0x%x reply=0x%x status=0x%x",
+                   &op, &arg, &rep, &st) != 4) {
+            int rc2 = aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_PROTO,
+                "simulator returned no parseable MCU mailbox reply");
+            free(log);
+            return rc2;
+        }
+        if (op != expect_op || arg != expect_arg) {
+            int rc2 = aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_PROTO,
+                "simulator mailbox reply mismatch op=0x%x arg=0x%x "
+                "(expected 0x%x/0x%x)",
+                op, arg, expect_op, expect_arg);
+            free(log);
+            return rc2;
+        }
+        if (mb_reply != NULL) *mb_reply = rep;
+        if (mb_status != NULL) *mb_status = st;
+    }
     const char *cyc = strstr(log, "cycles=");
     if (cyc != NULL) {
         st->last_cycles = strtoull(cyc + 7, NULL, 10);
@@ -622,6 +668,25 @@ static int sim_exec(aurora_shim *s, struct sb *script, const uint16_t *reads,
     if (save_image) {
         rc = sim_load_image(s);
     }
+    return rc;
+}
+
+static int sim_exec(aurora_shim *s, struct sb *script, const uint16_t *reads,
+                    size_t nreads, uint32_t *values, bool save_image) {
+    return sim_exec_ex(s, script, reads, nreads, values, save_image, false,
+                       0u, 0u, NULL, NULL);
+}
+
+static int sim_fw_mailbox(aurora_shim *s, uint32_t op, uint32_t arg,
+                          uint32_t *reply, uint32_t *fw_status) {
+    struct sb sb;
+    sb_init(&sb);
+    sb_addf(&sb, "E\n");
+    sb_addf(&sb, "X 0x02c4 0x2 0x2 5000000\n");
+    sb_addf(&sb, "MB 0x%x 0x%x 20000000\n", op, arg);
+    int rc = sim_exec_ex(s, &sb, NULL, 0u, NULL, false, true, op, arg, reply,
+                         fw_status);
+    sb_free(&sb);
     return rc;
 }
 
@@ -1513,6 +1578,7 @@ static const struct shim_backend_ops sim_ops = {
     .msix_config = sim_msix_config,
     .msix_ack = sim_msix_ack,
     .msix_query = sim_msix_query,
+    .fw_mailbox = sim_fw_mailbox,
 };
 
 const struct shim_backend_ops *aurora_shim_backend_sim(void) {
