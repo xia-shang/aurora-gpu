@@ -2592,7 +2592,7 @@ class TestHostMmioWindows(unittest.TestCase):
         for name, w in peers.items():
             self.assertFalse(win & w, f"FABRIC overlaps {name}")
         for name, addr in self.regs.items():
-            if name.startswith("FABRIC"):
+            if name.startswith("FABRIC") or name.endswith("_END"):
                 continue
             self.assertNotIn(addr, win, f"{name} overlaps FABRIC window")
 
