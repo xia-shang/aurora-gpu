@@ -51,6 +51,43 @@ class ReleaseGateSocRowTest(unittest.TestCase):
         self.assertIn("soc-shared-rtl", a.stdout)
         self.assertIn("V2", a.stdout)
 
+    def test_fake_soc_artifacts_run_and_pass_with_skip_marker_in_command(self) -> None:
+        import stat
+        with tempfile.TemporaryDirectory(prefix="aurora-relgate-socpass-") as tmp:
+            tmp_path = Path(tmp)
+            build = tmp_path / "build"
+            (build / "soc").mkdir(parents=True)
+            (build / "soc_obj").mkdir(parents=True)
+            (build / "soc" / "soc_firmware.bin").write_bytes(b"\0" * 8)
+            (build / "soc" / "soc_shared_reduce.bin").write_bytes(b"\0" * 8)
+            sim = build / "soc_obj" / "aurora_soc_sim"
+            sim.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "sys.stdout.write('SHARED REDUCE OK\\n"
+                "soc_tb: PASS (mode=shared-reduce exit=0x600d0000 "
+                "status=0x600d0000 sum=496 kernel_words=36 fence=0x33 "
+                "errors=0 evidence=8 words=9 cycles=6775)\\n')\n",
+                encoding="utf-8",
+            )
+            sim.chmod(sim.stat().st_mode | stat.S_IXUSR)
+            out = tmp_path / "out"
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/release_gate.py"),
+                 "--build-dir", str(build), "--out-dir", str(out),
+                 "--only", "soc-shared-rtl", "--allow-external-artifacts"],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=120,
+            )
+            manifest = json.loads((out / "manifest.json").read_text())
+            row = next(e for e in manifest["steps"]
+                       if e["id"] == "soc-shared-rtl")
+            self.assertEqual(row["status"], "PASS", proc.stdout)
+            self.assertEqual(row["observed_status"], "PASS")
+            self.assertIsNone(row["reason"])
+            self.assertEqual(row["counts"], {
+                "rows": 1, "total_cycles": 6775, "total_words": 9})
+            self.assertEqual(row["count_check"]["issues"], [])
+
     def test_missing_soc_artifacts_record_honest_skip_not_pass(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aurora-relgate-soc-") as tmp:
             tmp_path = Path(tmp)

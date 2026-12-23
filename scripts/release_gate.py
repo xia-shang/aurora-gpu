@@ -568,7 +568,8 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
         "(legacy-shared; 8 evidence + 1 output word, SKIP when absent)",
         ("V2",),
         cmd=('if [ ! -f "$BUILD/soc/soc_shared_reduce.bin" ]; then '
-             'echo "SOC SHARED SKIP missing build/soc/soc_shared_reduce.bin"; '
+             'msg="SOC SHARED"; '
+             'echo "$msg SKIP missing build/soc/soc_shared_reduce.bin"; '
              'exit 77; fi; '
              f'{py} tests/soc/run_matrix.py --only legacy-shared '
              '--sim "$SOC_SIM" --firmware-dir "$BUILD/soc" '

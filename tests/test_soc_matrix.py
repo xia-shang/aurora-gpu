@@ -299,7 +299,7 @@ class SocMatrixParserTest(unittest.TestCase):
         good = (
             "shared-reduce: copying kernel\nSHARED REDUCE OK\n"
             "soc_tb: PASS (mode=shared-reduce exit=0x600d0000 status=0x600d0000 "
-            "sum=496 kernel_words=18 fence=0x33 errors=0 evidence=8 words=9 "
+            "sum=496 kernel_words=36 fence=0x33 errors=0 evidence=8 words=9 "
             "cycles=12345)\n"
         )
         ev = matrix.verify_row(row, good)
@@ -309,7 +309,7 @@ class SocMatrixParserTest(unittest.TestCase):
         self.assertEqual(ev["evidence_words"], 8)
         for old, new in (
             ("sum=496", "sum=495"),
-            ("kernel_words=18", "kernel_words=0"),
+            ("kernel_words=36", "kernel_words=0"),
             ("fence=0x33", "fence=0x32"),
             ("errors=0", "errors=1"),
             ("evidence=8", "evidence=7"),
@@ -335,7 +335,7 @@ class SocMatrixParserTest(unittest.TestCase):
         try:
             self.assertEqual(proc.returncode, 0, proc.stdout)
             data = out.read_bytes()
-            self.assertEqual(len(data), 18 * 8)
+            self.assertEqual(len(data), 36 * 4)
         finally:
             out.unlink(missing_ok=True)
 
@@ -344,7 +344,7 @@ class SocMatrixParserTest(unittest.TestCase):
         good = (
             "SHARED REDUCE OK\n"
             "soc_tb: PASS (mode=shared-reduce exit=0x600d0000 status=0x600d0000 "
-            "sum=496 kernel_words=18 fence=0x33 errors=0 evidence=8 words=9 "
+            "sum=496 kernel_words=36 fence=0x33 errors=0 evidence=8 words=9 "
             "cycles=12345)\n"
         )
         evidence = matrix.verify_row(row, good)
@@ -410,7 +410,7 @@ class SocMatrixParserTest(unittest.TestCase):
         good = (
             "SHARED REDUCE OK\n"
             "soc_tb: PASS (mode=shared-reduce exit=0x600d0000 status=0x600d0000 "
-            "sum=496 kernel_words=18 fence=0x33 errors=0 evidence=8 words=9 "
+            "sum=496 kernel_words=36 fence=0x33 errors=0 evidence=8 words=9 "
             "cycles=12345)\n"
         )
         evidence = matrix.verify_row(row, good)
@@ -455,7 +455,7 @@ class SocMatrixParserTest(unittest.TestCase):
         good = (
             "SHARED REDUCE OK\n"
             "soc_tb: PASS (mode=shared-reduce exit=0x600d0000 "
-            "status=0x600d0000 sum=496 kernel_words=18 fence=0x33 errors=0 "
+            "status=0x600d0000 sum=496 kernel_words=36 fence=0x33 errors=0 "
             "evidence=8 words=9 cycles=12345)\n"
         )
         with tempfile.TemporaryDirectory(prefix="aurora-soc-bounds-") as tmp:
