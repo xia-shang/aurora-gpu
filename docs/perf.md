@@ -2426,6 +2426,36 @@ not RTL measurements for synthetic scenarios and no performance claim.
 Defaults are unchanged: smoke 1,018/6,138/3,066; G3 `g3_dual_mem` 297 grid
 cycles / `max_pending=2`; L1D 410 / L1I 306 / L2 1,064 cycles.
 
+### 6.7.2 Batch-14 H3 bounded controller trace calibration (measured standalone RTL)
+
+`tests/memclose/h3_dram_trace_tb.cpp` drives the existing opt-in
+`MemController` RTL generator (`MemControllerGen`) with deterministic directed
+row-locality, priority/aging, refresh/forced-refresh-deferral and five seeded
+random request queues (seeds 1, 7, 42, 123, 0x1337). It emits one JSONL record
+per scenario with cycles, accepted requests, row hits/misses, bank conflicts,
+refresh/deferral counts, aging/class grants, queue occupancy/cycles,
+active/refresh-active cycles, grant order and a sequential-reference memory
+digest. `tests/memclose/dram_model.py` is an independent cycle model of the
+4-entry table, 4-bank open-row/refresh/aging/priority scheduler and 64 B
+external harness; `tests/test_memclose_h3.py` checks every recorded row for
+exact agreement (cycles, all counters, grant order and digest; 0% error bound,
+deterministic repeat) plus conservation `requests = read+write+atomic =
+row_hits+row_misses` and `max_queue <= 4`. This calibrates the bounded
+open-row/refresh/aging/class-QoS controller with multiple queued requests
+(external port remains single-outstanding); it does not claim a full DRAM
+bank-group protocol or a new L2 pipe/QoS wrapper calibration.
+
+| scenario | seed | cycles | reqs | row_hit/miss | refresh/defer | aging | grant_order | digest |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| row_locality | 1 | 81 | 12 | 4/8 | 0/0 | 0 | `1,2,5,3,4,6,7,8,12,9,10,11` | `bbfcbbb687534dc3` |
+| priority_aging | 2 | 49 | 6 | 0/6 | 0/0 | 4 | `1,4,2,3,5,6` | `5370ae273c9b8cc4` |
+| refresh_defer | 3 | 66 | 8 | 1/7 | 1/3 | 7 | `1,2,3,4,5,6,7,8` | `772587787bc66eea` |
+| seed | 1 | 41 | 5 | 0/5 | 0/0 | 3 | `1,5,2,3,4` | `0c986ef2b68db09d` |
+| seed | 7 | 86 | 11 | 2/9 | 1/1 | 9 | `1,2,3,4,5,6,7,8,9,10,11` | `da27d64b630920a0` |
+| seed | 42 | 82 | 10 | 1/9 | 1/5 | 0 | `1,2,5,7,3,8,9,4,6,10` | `b7d63b614961c73d` |
+| seed | 123 | 57 | 7 | 0/7 | 0/0 | 5 | `1,2,3,4,5,6,7` | `abf114a95e0aa6d1` |
+| seed | 4919 | 94 | 11 | 0/11 | 1/1 | 9 | `1,3,2,4,5,6,7,8,9,10,11` | `f8d762de2bfcca5a` |
+
 ### 6.8 G5.4 robust access and image descriptor arrays (no new counters)
 
 G5.4 is a compiler/ICD semantics increment, not a memory-hierarchy or RTL

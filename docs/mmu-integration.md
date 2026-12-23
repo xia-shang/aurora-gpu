@@ -2271,3 +2271,55 @@ reordering beyond the four-entry FIFO, no external requester port beyond the
 modeled response handshake, and no per-VA-range exact invalidation on the
 per-engine CP/CU/graphics MMUs (they keep their conservative widening). The
 8-bit evidence counters wrap and are intended for bounded verification runs.
+
+## 15. Batch 14 H1/H2 ATS/PRI and two-stage/48-bit race closure (verification-only contract)
+
+No MMIO window, ISA word, block port or RTL/scala source changed for this
+closure; default profiles and ABI remain identical. The bounded contracts in
+§9 (two-stage/nested translation), §10 (device-TLB invalidation), §12 (MCU
+shared MMU) and §14 (ATS/PRI) are exercised by new standalone Verilator
+benches in `tests/memclose/` and independent Python models/tests:
+
+- **H1 ATS/PRI race/timeout/retry/per-VMID closure.**
+  `tests/memclose/h1_ats_race_tb.cpp` drives `AtsPri` RTL and checks strictly
+  ordered head-only PRG response FIFO with stable payload under backpressure
+  and no duplicate/late emission after retire; unsupported unordered response
+  forms (`DESC.form=1..3`) reject loudly with code `4` without queue/sequence
+  movement; response timeout/retry/terminal evidence (code `10`/`11`,
+  `LAST_FAULT` attempt/terminal, `LAST_COMPLETION` response `2`/faulted/
+  exhausted/retry count); per-VMID PRGI pulses with exact VMID tag interleaved
+  with PRGs; global-before-non-global stale epoch suppression with zero pulses;
+  duplicate/late invalidation acks ignored while idle; `startBlock`/`invBusy`
+  drain/fence deferral and ownership protection once a descriptor is active;
+  CTL hold/drain ordering and completion/fault IRQ pending/W1C. The independent
+  model is `tests/atspr/model.py` plus the race scoreboard in
+  `tests/test_memclose_h1.py` (seeded mixed PRG/PRGI/hold/timeout/start-block
+  runs). The RTL service remains a bounded local page-request/invalidation
+  service: no unordered-response ingress, no multi-queue reordering beyond the
+  four-entry FIFO, no PCIe TLP or page-table walk/translated address return.
+- **H2 scanout/engine nested two-stage + 48-bit VA fault/recovery matrix.**
+  `tests/memclose/h2_two_stage_race_tb.cpp` drives `TwoStageMmu` RTL and
+  checks 48-bit container VAs (bits >= 39 set) reject non-canonical stage-1
+  code `1` without a walk and recover on a clean rerun; stage-1/stage-2
+  permission (`3`), privilege (`8`), A/D (`7`), invalid-PTE (`2`), reserved
+  (`4`), bad-satp (`6`), stage-2 config (`10`) and GPA-bit39 range (`11`)
+  faults with per-stage attribution and sticky fault evidence; nested
+  GPA->HPA PTE-fetch faults attributed to stage 2 with faulting PTE GPA;
+  nested-without-stage-2 (`12`); stage-2-only vs full flush remap, flush-by-
+  ASID reload of remapped nested table/leaf mappings, and clean reruns after
+  every fault matrix. Independent models/tests are
+  `tests/test_two_stage_mmu_model.py` and `tests/test_memclose_h2.py`
+  (including a bounded scanout/engine alias wrapper and seeded random
+  nested/non-nested fault/recovery matrix). The existing default-simulator
+  full-RTL `tests/run_two_stage_sim.py` remains the top-level graphics-path
+  evidence. Honest limits remain: v1 translates 39 bits (no Sv48/four-level
+  decoder), no scanout pipeline module/top-level port exists (scanout is
+  verified at the model/alias contract only), no hardware A/D update and no
+  nested two-stage on CP/CU/MCU/DMA; unsupported 48-bit VAs fault loudly.
+
+Measured: H1 standalone RTL bench `PASS h1_ats_race: checks=79 cycles=299`
+(model tests 5/5); H2 standalone RTL bench
+`PASS h2_two_stage_race: checks=69 cycles=1194 req=49 trans=13 s1fault=15
+s2fault=13 rejects=8 flush=10 flushAsid=1` (model tests 5/5; default-sim
+`run_two_stage_sim.py` PASS `req=82 s1hit=72 s1miss=10 s1walk=10 s2hit=72
+s2miss=10 s2walk=10 lines=28 trans=82 flushes=1 flushAsids=1`).
