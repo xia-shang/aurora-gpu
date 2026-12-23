@@ -2028,6 +2028,30 @@ object HostRegs {
   val ATSPRI_END = 0x2900
   val ATSPRI_CAP_VALUE = 0x014004ff
 
+  // G4.4.4d opt-in 48-bit/four-level VA, hardware A/D, nested two-stage and
+  // scanout translation window (free disjoint 0x2a80..0x2abf, 16 words).
+  // Default builds elaborate no Vaiommu service: reads return zero and
+  // writes are ignored.
+  val VAIOMMU_BASE = 0x2a80
+  val VAIOMMU_CAP = 0x2a80
+  val VAIOMMU_CTL = 0x2a84
+  val VAIOMMU_CMD = 0x2a88
+  val VAIOMMU_DESC = 0x2a8c
+  val VAIOMMU_VA_LO = 0x2a90
+  val VAIOMMU_VA_HI = 0x2a94
+  val VAIOMMU_SATP1_LO = 0x2a98
+  val VAIOMMU_SATP1_HI = 0x2a9c
+  val VAIOMMU_SATP2_LO = 0x2aa0
+  val VAIOMMU_SATP2_HI = 0x2aa4
+  val VAIOMMU_CFG = 0x2aa8
+  val VAIOMMU_RANGE = 0x2aac
+  val VAIOMMU_STATUS = 0x2ab0
+  val VAIOMMU_RESULT_LO = 0x2ab4
+  val VAIOMMU_GPA_LO = 0x2ab8
+  val VAIOMMU_DIAG = 0x2abc
+  val VAIOMMU_END = 0x2ac0
+  val VAIOMMU_CAP_VALUE = 0x014040ff
+
   // G4.4.4a opt-in bounded cross-engine coherent I/O invalidation and fence
   // broadcast coordinator window (0x25a0..0x25ff, 24 registers). Disjoint
   // from the A2h doorbell/MSI window (ends 0x2540), the G6.6q.3 shared L0T

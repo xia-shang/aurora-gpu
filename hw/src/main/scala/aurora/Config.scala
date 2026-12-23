@@ -234,6 +234,14 @@ case class AuroraConfig(
       * `useMmu`; default false instantiates nothing, reads zero in the window
       * and leaves every checked-in cycle/ABI contract unchanged. */
     atsPri: Boolean = false,
+    /** G4.4.4d coarse batch: opt-in 48-bit/four-level virtual-address/IOMMU
+      * service (`VAIOMMU_*`, `0x2a80..0x2abf`) with hardware A/D updates,
+      * nested two-stage translation and scanout fetch translation. It is a
+      * separate opt-in profile (requires the existing shared-MMU, TLB
+      * invalidation and ATS/PRI scaffolding); the default false elaborates no
+      * service, leaves all default ABIs/cycle contracts and the new window
+      * reading zero. */
+    vaiommu: Boolean = false,
     /** G4.4.4a: opt-in bounded cross-engine coherent I/O invalidation and
       * fence broadcast coordinator (`AURORA_COH_IO=1`). When true
       * [[CohIoCoordinator]] and its host window (`COH_IO_*`,
@@ -526,6 +534,23 @@ case class AuroraConfig(
     "atsPri is a separate opt-in profile; unsupported with mcuSharedMmu")
   require(!atsPri || !scalarExport,
     "atsPri is a separate opt-in profile; unsupported with scalarExport")
+  require(!vaiommu || useMmu, "vaiommu requires useMmu=true")
+  require(!vaiommu || sharedMmu,
+    "vaiommu requires sharedMmu=true (shared translation hierarchy)")
+  require(!vaiommu || tlbInvalidation,
+    "vaiommu requires tlbInvalidation=true (device-TLB invalidation)")
+  require(!vaiommu || atsPri,
+    "vaiommu requires atsPri=true (ATS/PRI page-request/transport)")
+  require(!vaiommu || !textureMmu,
+    "vaiommu is a separate opt-in profile; unsupported with textureMmu")
+  require(!vaiommu || !cohIo,
+    "vaiommu is a separate opt-in profile; unsupported with cohIo")
+  require(!vaiommu || !mcuSharedMmu,
+    "vaiommu is a separate opt-in profile; unsupported with mcuSharedMmu")
+  require(!vaiommu || !scalarExport,
+    "vaiommu is a separate opt-in profile; unsupported with scalarExport")
+  require(!vaiommu || (!ropWide && !ropAtom),
+    "vaiommu is a separate opt-in profile; unsupported with wide/atomic ROP")
   require(sharedL1tWays == 1 || sharedL1tWays == 2 || sharedL1tWays == 4,
     "sharedL1tWays must be 1, 2 or 4")
   require(sharedL1tMshrEntries >= 2 && sharedL1tMshrEntries <= 8,

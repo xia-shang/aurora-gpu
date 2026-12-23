@@ -547,6 +547,28 @@ static constexpr uint16_t REG_ATSPRI_LAST_FAULT = 0x28f8;
 static constexpr uint16_t REG_ATSPRI_IRQ = 0x28fc;
 static constexpr uint16_t REG_ATSPRI_END = 0x2900;
 static constexpr uint32_t REG_ATSPRI_CAP_VALUE = 0x014004ff;
+
+// G4.4.4d opt-in Vaiommu window (0x2a80..0x2abf, 16 words); mirrors
+// HostRegs.VAIOMMU_*.
+static constexpr uint16_t REG_VAIOMMU_BASE = 0x2a80;
+static constexpr uint16_t REG_VAIOMMU_CAP = 0x2a80;
+static constexpr uint16_t REG_VAIOMMU_CTL = 0x2a84;
+static constexpr uint16_t REG_VAIOMMU_CMD = 0x2a88;
+static constexpr uint16_t REG_VAIOMMU_DESC = 0x2a8c;
+static constexpr uint16_t REG_VAIOMMU_VA_LO = 0x2a90;
+static constexpr uint16_t REG_VAIOMMU_VA_HI = 0x2a94;
+static constexpr uint16_t REG_VAIOMMU_SATP1_LO = 0x2a98;
+static constexpr uint16_t REG_VAIOMMU_SATP1_HI = 0x2a9c;
+static constexpr uint16_t REG_VAIOMMU_SATP2_LO = 0x2aa0;
+static constexpr uint16_t REG_VAIOMMU_SATP2_HI = 0x2aa4;
+static constexpr uint16_t REG_VAIOMMU_CFG = 0x2aa8;
+static constexpr uint16_t REG_VAIOMMU_RANGE = 0x2aac;
+static constexpr uint16_t REG_VAIOMMU_STATUS = 0x2ab0;
+static constexpr uint16_t REG_VAIOMMU_RESULT_LO = 0x2ab4;
+static constexpr uint16_t REG_VAIOMMU_GPA_LO = 0x2ab8;
+static constexpr uint16_t REG_VAIOMMU_DIAG = 0x2abc;
+static constexpr uint16_t REG_VAIOMMU_END = 0x2ac0;
+static constexpr uint32_t REG_VAIOMMU_CAP_VALUE = 0x014040ff;
 // G6.6q.4a opt-in shared read-only L0 instruction-cache window (0x2840..0x289f).
 static constexpr uint16_t REG_L0I_SHARED_BASE = 0x2840;
 static constexpr uint16_t REG_L0I_SHARED_CTL = 0x2840;

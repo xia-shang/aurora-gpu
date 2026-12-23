@@ -267,7 +267,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val pdm = Module(new ProtectedDoorbell(c))
   val pdmArbSlot = dmaArbSlot + 1
   val sharedL0iArbSlot = pdmArbSlot + 1
-  val arb = Module(new MemArbiter(c, sharedL0iArbSlot + 1))
+  // G4.4.4d opt-in Vaiommu service master (only when c.vaiommu, so the default
+  // arbiter port count and round-robin cycle contracts are unchanged).
+  val vaiommuArbSlot = sharedL0iArbSlot + 1
+  val vaiOpt: Option[Vaiommu] =
+    if (c.vaiommu) Some(Module(new Vaiommu(c))) else None
+  val arbPorts = sharedL0iArbSlot + 1 + (if (c.vaiommu) 1 else 0)
+  val arb = Module(new MemArbiter(c, arbPorts))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -310,6 +316,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       arb.io.in(sharedL0iArbSlot).req.valid := false.B
       arb.io.in(sharedL0iArbSlot).req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
       arb.io.in(sharedL0iArbSlot).resp.ready := false.B
+  }
+  if (c.vaiommu) {
+    arb.io.in(vaiommuArbSlot) <> vaiOpt.get.io.mem
   }
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
@@ -1085,8 +1094,20 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val atsPriHostWr = io.host.valid && io.host.write && atsPriWindowSel
   val atsPriOff = io.host.addr - HostRegs.ATSPRI_BASE.U(16.W)
   val atsPriHostAddr = atsPriOff(6, 2)
-  val atsPriOpt: Option[AtsPri] =
-    if (c.atsPri) Some(Module(new AtsPri(c))) else None
+  val atsPriOpt: Option[AtsPriIoProvider] =
+    if (c.vaiommu) Some(Module(new AtsPriVai(c)))
+    else if (c.atsPri) Some(Module(new AtsPri(c))) else None
+  // G4.4.4d opt-in Vaiommu host window (free disjoint 0x2a80..0x2abf).
+  val vaiWindowSel = io.host.addr >= HostRegs.VAIOMMU_BASE.U(16.W) &&
+    io.host.addr < HostRegs.VAIOMMU_END.U(16.W)
+  val vaiHostWr = io.host.valid && io.host.write && vaiWindowSel
+  val vaiOff = io.host.addr - HostRegs.VAIOMMU_BASE.U(16.W)
+  val vaiHostAddr = vaiOff(5, 2)
+  vaiOpt.foreach { v =>
+    v.io.hostWr := vaiHostWr
+    v.io.hostAddr := vaiHostAddr
+    v.io.hostWdata := io.host.wdata
+  }
   val priInvAll = atsPriOpt.map(_.io.invAll).getOrElse(false.B)
   val priInvAsid = atsPriOpt.map(_.io.invAsid).getOrElse(false.B)
   val priInvAsidVal = atsPriOpt.map(_.io.invAsidVal)
@@ -1579,6 +1600,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   }
   val cohIoIrq = cohIoOpt.map(_.io.irq).getOrElse(false.B)
   val atsPriIrq = atsPriOpt.map(_.io.irq).getOrElse(false.B)
+  val vaiIrq = vaiOpt.map(_.io.irq).getOrElse(false.B)
 
   val l2InFlight = RegInit(false.B)
   val l2FlushMask = RegInit(0.U(6.W))
@@ -4869,11 +4891,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   val cohIoRdata = cohIoOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   val atsPriRdata = atsPriOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
+  val vaiRdata = vaiOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   io.host.rdata := Mux(texMmuInGlobal, texMmuRdata,
-    Mux(atsPriWindowSel, atsPriRdata,
-      Mux(cohIoWindowSel, cohIoRdata,
-        Mux(fabricInWindow, fabricRdata,
-          Mux(dtiWindowSel, dtiRdata, hostRdataMux())))))
+    Mux(vaiWindowSel, vaiRdata,
+      Mux(atsPriWindowSel, atsPriRdata,
+        Mux(cohIoWindowSel, cohIoRdata,
+          Mux(fabricInWindow, fabricRdata,
+          Mux(dtiWindowSel, dtiRdata, hostRdataMux()))))))
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
   // diagnostics; the ring path uses the CP status ports below.
@@ -4884,5 +4908,5 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     cp.io.irq.asUInt.orR || mcu.io.irq || dma.io.irq
   pdm.io.extIrq := deviceIrqLine
   io.irq := deviceIrqLine || pdm.io.irq || pdm.io.mvIrq || cohIoIrq ||
-    atsPriIrq
+    atsPriIrq || vaiIrq
 }
