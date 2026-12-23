@@ -5011,6 +5011,14 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
         (addr + (mWord(s) << 2.U))(c.addrBits - 1, 0))
       val wordStoreData = Mux(multiWord, mStoreW(s)(laneIdx)(mWord(s)), storeData)
       val wordStrb = Mux(multiWord, "hf".U(4.W), strb)
+      // Global word-mode requests use the L1D/L2 convention: byte address plus
+      // a word-relative 4-bit strobe/data (the L2 shifts it by addr[5:0] for
+      // line merges, and the backing store applies it at the unaligned byte
+      // address on write-through misses).  The shifted form above is for
+      // SharedMem, whose word array ignores byte strobes.
+      val globalStoreData =
+        Mux(multiWord, mStoreW(s)(laneIdx)(mWord(s)), mStore(s)(laneIdx))
+      val globalStrb = Mux(multiWord, "hf".U(4.W), maskBits)
 
       def completeWord(idx: UInt, data: UInt, dataHi: UInt = 0.U): Unit = {
         when(isAtomic64) {
@@ -5250,8 +5258,8 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
             slotDreqValid(s) := true.B
             slotDreqBits(s).write := isStore
             slotDreqBits(s).addr := (paddr + (mWord(s) << 2.U))(c.addrBits - 1, 0)
-            slotDreqBits(s).data := wordStoreData
-            slotDreqBits(s).strb := wordStrb
+            slotDreqBits(s).data := globalStoreData
+            slotDreqBits(s).strb := globalStrb
             slotDreqBits(s).atomic := isAtomic
             slotDreqBits(s).atomicOp := mAtomicOp(s)
             slotDreqBits(s).atomicSize := Mux(mTyp(s) === ISA.TYP_U64.U,

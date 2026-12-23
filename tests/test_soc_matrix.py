@@ -339,6 +339,36 @@ class SocMatrixParserTest(unittest.TestCase):
         finally:
             out.unlink(missing_ok=True)
 
+    def _summary_fixture(self, entry: dict, row, sim_sha: str = "0" * 64):
+        bounds = matrix.summary_resource_bounds(
+            [row], 1800.0, 16 * 1024 * 1024, sim_sha)
+        fixed = dict(entry)
+        fixed.update({
+            "sim_sha256": sim_sha,
+            "firmware_sha256": "1" * 64,
+            "log_sha256": "2" * 64,
+            "log_bytes": 400,
+            "resource_bounds": {
+                "max_cycles": row.max_cycles,
+                "max_wall_seconds": bounds["per_row_wall_timeout_s"][row.name],
+                "max_log_bytes": bounds["per_row_max_log_bytes"][row.name],
+            },
+        })
+        fixed = matrix.finalize_row(fixed)
+        return {
+            "schema": "aurora-soc-v2-matrix/1",
+            "rows": [fixed],
+            "rows_sha256": matrix.canonical_digest([fixed]),
+            "resource_bounds": bounds,
+            "evidence": {
+                "row_order": [row.name],
+                "per_row_log_sha256": {row.name: fixed["log_sha256"]},
+                "per_row_evidence_sha256": {
+                    row.name: fixed["evidence_sha256"]},
+            },
+            "failures": 0,
+        }
+
     def test_matrix_summary_digest_rejects_tampering_and_bad_rows(self) -> None:
         row = matrix.ROW_BY_NAME["legacy-shared"]
         good = (
@@ -348,20 +378,8 @@ class SocMatrixParserTest(unittest.TestCase):
             "cycles=12345)\n"
         )
         evidence = matrix.verify_row(row, good)
-        evidence["sim_sha256"] = "0" * 64
-        evidence["firmware_sha256"] = "1" * 64
-        evidence["log_sha256"] = "2" * 64
-        entry = matrix.finalize_row(evidence)
-        summary = {
-            "schema": "aurora-soc-v2-matrix/1",
-            "model": "test",
-            "scope": "test",
-            "profile": "default",
-            "rows": [entry],
-            "rows_sha256": matrix.canonical_digest([entry]),
-            "resource_bounds": matrix.resource_bounds(),
-            "failures": 0,
-        }
+        summary = self._summary_fixture(evidence, row)
+        entry = summary["rows"][0]
         report = matrix.validate_summary(summary)
         self.assertEqual(report, {"rows": 1, "total_cycles": 12345,
                                   "total_words": 9})
@@ -376,15 +394,17 @@ class SocMatrixParserTest(unittest.TestCase):
                 {k: v for k, v in entry.items() if k != "log_sha256"}
             ]},
             "bounds": {**summary, "resource_bounds": {}},
+            "evidence": {**summary, "evidence": {}},
         }
         for name, bad in cases.items():
             with self.assertRaises(matrix.MatrixError, msg=name):
                 matrix.validate_summary(bad)
         for field, value in (
-            ("cycles", 0), ("cycles", True), ("words_checked", 10),
+            ("cycles", 0), ("cycles", True), ("cycles", row.max_cycles + 1),
+            ("words_checked", 10),
             ("coverage", ["legacy"]), ("firmware", "other.bin"),
             ("args", ["--other"]), ("evidence_sha256", "f" * 64),
-            ("sim_sha256", "xyz"),
+            ("sim_sha256", "xyz"), ("resource_bounds", {}),
         ):
             tampered = dict(entry)
             tampered[field] = value
@@ -414,17 +434,8 @@ class SocMatrixParserTest(unittest.TestCase):
             "cycles=12345)\n"
         )
         evidence = matrix.verify_row(row, good)
-        evidence.update({"sim_sha256": "0" * 64,
-                         "firmware_sha256": "1" * 64,
-                         "log_sha256": "2" * 64})
-        entry = matrix.finalize_row(evidence)
-        summary = {
-            "schema": "aurora-soc-v2-matrix/1",
-            "rows": [entry],
-            "rows_sha256": matrix.canonical_digest([entry]),
-            "resource_bounds": matrix.resource_bounds(),
-            "failures": 0,
-        }
+        summary = self._summary_fixture(evidence, row)
+        entry = summary["rows"][0]
         tool = ROOT / "tests/soc/run_matrix.py"
         with tempfile.TemporaryDirectory(prefix="aurora-soc-summary-") as tmp:
             path = Path(tmp) / "summary.json"

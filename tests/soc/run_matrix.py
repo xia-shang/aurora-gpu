@@ -81,7 +81,7 @@ class Row:
     words: int
     description: str
     max_wall_seconds: float = 1800.0
-    max_log_bytes: int = 8 * 1024 * 1024
+    max_log_bytes: int = 2_000_000
 
 
 ROWS: tuple[Row, ...] = (
@@ -696,11 +696,21 @@ def _is_hex_digest(value: object) -> bool:
             all(c in "0123456789abcdef" for c in value))
 
 
-def resource_bounds() -> dict[str, dict[str, float | int]]:
+def summary_resource_bounds(selected: list[Row], timeout: float,
+                            max_log_bytes: int, sim_sha: str) -> dict:
     return {
-        row.name: {"max_wall_seconds": row.max_wall_seconds,
-                   "max_log_bytes": row.max_log_bytes}
-        for row in ROWS
+        "per_row_wall_timeout_s": {
+            row.name: min(float(timeout), float(row.max_wall_seconds))
+            for row in selected
+        },
+        "per_row_max_cycles": {
+            row.name: row.max_cycles for row in selected
+        },
+        "per_row_max_log_bytes": {
+            row.name: min(int(max_log_bytes), int(row.max_log_bytes))
+            for row in selected
+        },
+        "simulator_sha256": sim_sha,
     }
 
 
@@ -739,6 +749,21 @@ def validate_summary(summary: object) -> dict[str, object]:
         cycles = entry.get("cycles")
         if not isinstance(cycles, int) or isinstance(cycles, bool) or cycles <= 0:
             raise MatrixError(f"{name}: invalid cycles {cycles!r}")
+        if cycles > row.max_cycles:
+            raise MatrixError(f"{name}: cycles exceed row max_cycles")
+        rb_row = entry.get("resource_bounds")
+        if not isinstance(rb_row, dict):
+            raise MatrixError(f"{name}: missing resource_bounds")
+        if rb_row.get("max_cycles") != row.max_cycles:
+            raise MatrixError(f"{name}: row resource_bounds.max_cycles mismatch")
+        wall = rb_row.get("max_wall_seconds")
+        logb = rb_row.get("max_log_bytes")
+        if (not isinstance(wall, (int, float)) or isinstance(wall, bool) or
+                wall <= 0 or wall > float(row.max_wall_seconds)):
+            raise MatrixError(f"{name}: invalid row max_wall_seconds")
+        if (not isinstance(logb, int) or isinstance(logb, bool) or
+                logb <= 0 or logb > int(row.max_log_bytes)):
+            raise MatrixError(f"{name}: invalid row max_log_bytes")
         for key in ("sim_sha256", "firmware_sha256", "log_sha256",
                     "evidence_sha256"):
             if not _is_hex_digest(entry.get(key)):
@@ -749,10 +774,53 @@ def validate_summary(summary: object) -> dict[str, object]:
             raise MatrixError(f"{name}: evidence_sha256 mismatch")
         total_cycles += cycles
         total_words += int(entry["words_checked"])
+    names = [str(entry["row"]) for entry in rows]
     if summary.get("rows_sha256") != canonical_digest(rows):
         raise MatrixError("summary rows_sha256 mismatch")
-    if summary.get("resource_bounds") != resource_bounds():
-        raise MatrixError("summary resource_bounds mismatch")
+    rb = summary.get("resource_bounds")
+    if not isinstance(rb, dict):
+        raise MatrixError("summary resource_bounds missing")
+    want_keys = {"per_row_wall_timeout_s", "per_row_max_cycles",
+                 "per_row_max_log_bytes", "simulator_sha256"}
+    if set(rb) != want_keys:
+        raise MatrixError("summary resource_bounds keys mismatch")
+    sim_sha = rb.get("simulator_sha256")
+    sim_vals = {entry.get("sim_sha256") for entry in rows}
+    if not _is_hex_digest(sim_sha) or sim_vals != {sim_sha}:
+        raise MatrixError("summary simulator sha mismatch")
+    for key, row_key in (("per_row_wall_timeout_s", "max_wall_seconds"),
+                         ("per_row_max_cycles", "max_cycles"),
+                         ("per_row_max_log_bytes", "max_log_bytes")):
+        table = rb.get(key)
+        if not isinstance(table, dict) or list(table) != names:
+            raise MatrixError(f"summary {key} row set/order mismatch")
+        for entry in rows:
+            row = ROW_BY_NAME[str(entry["row"])]
+            val = table[str(entry["row"])]
+            if key == "per_row_wall_timeout_s":
+                ok = (isinstance(val, (int, float)) and not isinstance(val, bool)
+                      and 0 < val <= float(row.max_wall_seconds))
+            elif key == "per_row_max_cycles":
+                ok = val == row.max_cycles
+            else:
+                ok = (isinstance(val, int) and not isinstance(val, bool)
+                      and 0 < val <= int(row.max_log_bytes))
+            if not ok:
+                raise MatrixError(f"summary {key} invalid for {row.name}")
+            if entry["resource_bounds"][row_key] != val:
+                raise MatrixError(
+                    f"{row.name}: entry/summary {row_key} mismatch")
+    ev = summary.get("evidence")
+    if not isinstance(ev, dict):
+        raise MatrixError("summary evidence index missing")
+    if ev.get("row_order") != names:
+        raise MatrixError("summary evidence row_order mismatch")
+    if ev.get("per_row_log_sha256") != {
+            str(entry["row"]): entry["log_sha256"] for entry in rows}:
+        raise MatrixError("summary per_row_log_sha256 mismatch")
+    if ev.get("per_row_evidence_sha256") != {
+            str(entry["row"]): entry["evidence_sha256"] for entry in rows}:
+        raise MatrixError("summary per_row_evidence_sha256 mismatch")
     return {"rows": len(rows), "total_cycles": total_cycles,
             "total_words": total_words}
 
@@ -850,22 +918,24 @@ def main(argv: list[str] | None = None) -> int:
                "--firmware", str(fw), *row.args]
         if row.name in ("boot-mcu", "fault-mcu", "fault-iommu"):
             cmd += ["--mcu-fw", str(mcu_fw)]
-        eff_timeout = min(args.timeout, row.max_wall_seconds)
-        eff_log_bytes = min(args.max_log_bytes, row.max_log_bytes)
-        if eff_timeout <= 0 or eff_log_bytes <= 0:
+        effective_timeout = min(float(args.timeout),
+                                float(row.max_wall_seconds))
+        eff_log_bytes = min(int(args.max_log_bytes),
+                            int(row.max_log_bytes))
+        if effective_timeout <= 0 or eff_log_bytes <= 0:
             failures += 1
             print(f"FAIL {row.name}: invalid resource bound "
-                  f"timeout={eff_timeout} max_log_bytes={eff_log_bytes}",
+                  f"timeout={effective_timeout} max_log_bytes={eff_log_bytes}",
                   file=sys.stderr)
             continue
         try:
             proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True,
-                                  timeout=eff_timeout)
+                                  timeout=effective_timeout)
             output = proc.stdout
         except subprocess.TimeoutExpired as exc:
             failures += 1
-            print(f"FAIL {row.name}: wall timeout after {eff_timeout}s",
+            print(f"FAIL {row.name}: wall timeout after {effective_timeout}s",
                   file=sys.stderr)
             output = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
             if log_dir is not None:
@@ -883,9 +953,15 @@ def main(argv: list[str] | None = None) -> int:
         if log_dir is not None:
             (log_dir / f"{row.name}.log").write_text(output, encoding="utf-8")
         try:
+            if log_bytes > row.max_log_bytes:
+                raise MatrixError(
+                    f"log bytes {log_bytes} > bound {row.max_log_bytes}")
             if proc.returncode != 0:
                 raise MatrixError(f"simulator exit={proc.returncode}")
             evidence = verify_row(row, output)
+            if int(evidence["cycles"]) > row.max_cycles:
+                raise MatrixError(
+                    f"cycles {evidence['cycles']} > bound {row.max_cycles}")
         except MatrixError as exc:
             failures += 1
             print(f"FAIL {row.name}: {exc}", file=sys.stderr)
@@ -894,9 +970,14 @@ def main(argv: list[str] | None = None) -> int:
             continue
         evidence["sim_sha256"] = sim_sha
         evidence["firmware_sha256"] = _sha256(fw)
-        evidence["log_sha256"] = hashlib.sha256(output.encode("utf-8")).hexdigest()
+        evidence["log_sha256"] = hashlib.sha256(
+            output.encode("utf-8")).hexdigest()
         evidence["log_bytes"] = log_bytes
-        evidence["timeout_s"] = eff_timeout
+        evidence["resource_bounds"] = {
+            "max_cycles": row.max_cycles,
+            "max_wall_seconds": effective_timeout,
+            "max_log_bytes": eff_log_bytes,
+        }
         evidence = finalize_row(evidence)
         results.append(evidence)
         print(f"PASS {row.name:17s} cycles={evidence['cycles']:>8d} "
@@ -912,9 +993,19 @@ def main(argv: list[str] | None = None) -> int:
                  "scripted fault-injection/recovery rows; not arbitrary "
                  "hardware fault injection, a 24 h hardware/board soak, "
                  "CTS, or FPGA evidence",
+        "resource_bounds": summary_resource_bounds(
+            selected, args.timeout, args.max_log_bytes, sim_sha),
+        "evidence": {
+            "row_order": [row.name for row in selected],
+            "per_row_log_sha256": {
+                str(r["row"]): r.get("log_sha256") for r in results
+            },
+            "per_row_evidence_sha256": {
+                str(r["row"]): r.get("evidence_sha256") for r in results
+            },
+        },
         "rows": results,
         "rows_sha256": canonical_digest(results),
-        "resource_bounds": resource_bounds(),
         "failures": failures,
     }
     if json_path is not None:

@@ -1,0 +1,38 @@
+// Batch-14 K3 bounded BDA pointer-graph traversal (pointer phi over a linked
+// node list loaded through PhysicalStorageBuffer).
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Node {
+    uint value;
+    uint pad;
+    uint64_t next;
+};
+
+layout(set = 0, binding = 0, std430) buffer Root {
+    uint64_t head;
+    uint64_t second;
+} root;
+
+layout(set = 0, binding = 1, std430) buffer Out {
+    uint sum[32];
+    uint selected[32];
+    uint same_head[32];
+} outb;
+
+layout(push_constant) uniform PC { uint steps; } pc;
+
+void main() {
+    Node cur = Node(root.head);
+    uint sum = 0u;
+    for (uint s = 0u; s < pc.steps; ++s) {
+        sum += cur.value;
+        cur = Node(cur.next);
+    }
+    uint lane = gl_GlobalInvocationID.x & 31u;
+    outb.sum[lane] = sum;
+    outb.selected[lane] = cur.value;
+    outb.same_head[lane] = (uint64_t(cur) == uint64_t(Node(root.head))) ? 1u : 0u;
+}

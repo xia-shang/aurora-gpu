@@ -211,8 +211,8 @@ int main() {
         EXPECT(core.shaderInt64 == VK_TRUE,
                "core feature query advertises shaderInt64");
         EXPECT(core.shaderFloat64 == VK_FALSE &&
-                   core.shaderInt16 == VK_FALSE,
-               "Float64/Int16 remain unadvertised");
+                   core.shaderInt16 == VK_TRUE,
+               "Float64 remains unadvertised; shaderInt16 is advertised");
     }
 
     // ---- cooperative matrix properties -----------------------------------
